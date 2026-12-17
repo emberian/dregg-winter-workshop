@@ -32,7 +32,7 @@
 //!    - When the client's witness `w` is secret, [`VrfWorkLeaseBook::select_diverse_blind_seats`]
 //!      selects `N` VRF-ranked workpool seats enforcing operator/vendor diversity
 //!      (`max_per_operator <= floor(t / k_ops) <= t`), secret-shares `[w]_0..[w]_{N-1}` across the
-//!      seats, and runs either `coAkita71` (`Standard128`, `< 64 KiB` standalone receipt,
+//!      seats, and runs either `coOuterLab71` (`Standard128`, `< 64 KiB` standalone receipt,
 //!      `t`-of-`N` witness privacy + `0`-of-`N` public soundness) or `coZoda` (`Qrom128` carry-free
 //!      binary collaborative proving).
 //!    - Active seat tampering (or false MAC accusation) triggers `IdentifiableAbort { culprit }`,
@@ -53,10 +53,10 @@ use dsig_binfield::transcript::BinTranscript;
 use dsig_binfield::zoda::TensorZodaPlan;
 use dsig_field::keccak::TurboShake256;
 use dsig_field::rng::XofRng;
-use dsig_lattice_pcs::co_akita71::{
-    CoAkitaError, CoAkitaFault, CoAkitaParams, CoAkitaReceipt, CoAkitaStatement, CoAkitaTelemetry,
-    CoAkitaVerifyError, CoAkitaWitnessShare, prove_co_akita71_audited, share_witness_smudged40,
-    share_witness_smudged40_with_rng, verify_co_akita71,
+use dsig_lattice_pcs::co_outerlab71::{
+    CoOuterLabError, CoOuterLabFault, CoOuterLabParams, CoOuterLabReceipt, CoOuterLabStatement, CoOuterLabTelemetry,
+    CoOuterLabVerifyError, CoOuterLabWitnessShare, prove_co_outerlab71_audited, share_witness_smudged40,
+    share_witness_smudged40_with_rng, verify_co_outerlab71,
 };
 
 use crate::pq_adaptor_sig::{
@@ -121,10 +121,10 @@ pub enum WorkpoolError {
     SettlementMismatch,
     /// Underlying `pq_adaptor_sig` cryptographic error.
     Adaptor(AdaptorError),
-    /// Underlying `coAkita71` collaborative prover error.
-    CoAkita(CoAkitaError),
-    /// Underlying `coAkita71` standalone receipt verification error.
-    CoAkitaVerify(CoAkitaVerifyError),
+    /// Underlying `coOuterLab71` collaborative prover error.
+    CoOuterLab(CoOuterLabError),
+    /// Underlying `coOuterLab71` standalone receipt verification error.
+    CoOuterLabVerify(CoOuterLabVerifyError),
     /// Underlying `coZoda` collaborative prover/verifier error.
     CoSnark(CoSnarkError),
     /// Invalid `(t, N, k_ops, max_per_operator)` threshold or diversity policy.
@@ -143,15 +143,15 @@ impl From<AdaptorError> for WorkpoolError {
     }
 }
 
-impl From<CoAkitaError> for WorkpoolError {
-    fn from(e: CoAkitaError) -> Self {
-        Self::CoAkita(e)
+impl From<CoOuterLabError> for WorkpoolError {
+    fn from(e: CoOuterLabError) -> Self {
+        Self::CoOuterLab(e)
     }
 }
 
-impl From<CoAkitaVerifyError> for WorkpoolError {
-    fn from(e: CoAkitaVerifyError) -> Self {
-        Self::CoAkitaVerify(e)
+impl From<CoOuterLabVerifyError> for WorkpoolError {
+    fn from(e: CoOuterLabVerifyError) -> Self {
+        Self::CoOuterLabVerify(e)
     }
 }
 
@@ -309,8 +309,8 @@ pub enum EpochPhase {
 /// Reason recorded when slashing a deviating worker's lease bond.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SlashReason {
-    /// Active tampering or false MAC accusation caught by `coAkita71::IdentifiableAbort`.
-    CoAkitaIdentifiableAbort {
+    /// Active tampering or false MAC accusation caught by `coOuterLab71::IdentifiableAbort`.
+    CoOuterLabIdentifiableAbort {
         job_id: [u8; 32],
         shard_idx: u32,
         seat: usize,
@@ -1217,18 +1217,18 @@ pub struct SealedMultiSeatPayload {
     pub ciphertext: Vec<u8>,
 }
 
-/// Outcome of executing a `coAkita71` blind delegated job across diverse `(t, N)` seats.
+/// Outcome of executing a `coOuterLab71` blind delegated job across diverse `(t, N)` seats.
 #[derive(Clone, Debug)]
-pub enum BlindAkitaOutcome {
+pub enum BlindOuterLabOutcome {
     /// All `N` diverse seats honestly produced a standalone `< 64 KiB` (`Standard128`) receipt,
     /// settled their per-seat `pq_adaptor_sig` payments, and the buyer atomically extracted all
-    /// release keys and verified the decoded [`CoAkitaReceipt`].
+    /// release keys and verified the decoded [`CoOuterLabReceipt`].
     Settled {
-        receipt: CoAkitaReceipt,
+        receipt: CoOuterLabReceipt,
         receipt_bytes: usize,
         sealed_payload: SealedMultiSeatPayload,
         seat_settlements: Vec<BlindSeatSettlement>,
-        telemetry: CoAkitaTelemetry,
+        telemetry: CoOuterLabTelemetry,
     },
     /// Active seat tampering or false MAC accusation triggered `IdentifiableAbort { culprit }`,
     /// immediately slashing the culprit's lease bond with zero pre-signatures issued.
@@ -1236,11 +1236,11 @@ pub enum BlindAkitaOutcome {
         culprit_seat: usize,
         culprit_worker: WorkerId,
         slashed_bond: u64,
-        telemetry: CoAkitaTelemetry,
+        telemetry: CoOuterLabTelemetry,
     },
     /// Combined client witness violated the public statement in Phase 0 (`0` commitments opened,
     /// `0` sumcheck rounds opened, zero workers falsely slashed).
-    InvalidClientWitness { telemetry: CoAkitaTelemetry },
+    InvalidClientWitness { telemetry: CoOuterLabTelemetry },
 }
 
 /// Outcome of executing a `coZoda` (`Qrom128`) blind delegated job across diverse `(t, N)` seats.
@@ -1310,10 +1310,10 @@ impl BlindDelegatedJob {
 
     /// Client secret-shares a bounded integer witness `w` across the `N` selected seats via
     /// 40-bit-smudged telescoping shares (OS `/dev/urandom` CSPRNG default).
-    pub fn share_akita_witness(
+    pub fn share_outerlab_witness(
         &self,
         witness: &[i64],
-    ) -> Result<Vec<CoAkitaWitnessShare>, WorkpoolError> {
+    ) -> Result<Vec<CoOuterLabWitnessShare>, WorkpoolError> {
         Ok(share_witness_smudged40(
             witness,
             self.policy.threshold_t,
@@ -1321,12 +1321,12 @@ impl BlindDelegatedJob {
         )?)
     }
 
-    /// Deterministic-RNG variant of [`Self::share_akita_witness`].
-    pub fn share_akita_witness_with_rng(
+    /// Deterministic-RNG variant of [`Self::share_outerlab_witness`].
+    pub fn share_outerlab_witness_with_rng(
         &self,
         witness: &[i64],
         rng: &mut XofRng,
-    ) -> Result<Vec<CoAkitaWitnessShare>, WorkpoolError> {
+    ) -> Result<Vec<CoOuterLabWitnessShare>, WorkpoolError> {
         Ok(share_witness_smudged40_with_rng(
             witness,
             self.policy.threshold_t,
@@ -1350,23 +1350,23 @@ impl BlindDelegatedJob {
         split_additive_binary_shares_with_rng(witness, self.policy.num_seats, rng)
     }
 
-    /// Execute `coAkita71` collaborative proving across the `N` diverse seats using OS `/dev/urandom`
+    /// Execute `coOuterLab71` collaborative proving across the `N` diverse seats using OS `/dev/urandom`
     /// CSPRNG, slashing any `IdentifiableAbort { culprit }` seat's bond and settling honest seats
     /// atomically via per-seat `pq_adaptor_sig`.
-    pub fn execute_and_settle_co_akita71(
+    pub fn execute_and_settle_co_outerlab71(
         &self,
         book: &mut VrfWorkLeaseBook,
         buyer_sk: &PqSecretKey,
-        akita_params: &CoAkitaParams,
-        stmt: &CoAkitaStatement,
-        shares: &[CoAkitaWitnessShare],
+        outerlab_params: &CoOuterLabParams,
+        stmt: &CoOuterLabStatement,
+        shares: &[CoOuterLabWitnessShare],
         payment_nonce_base: u64,
-    ) -> Result<BlindAkitaOutcome, WorkpoolError> {
+    ) -> Result<BlindOuterLabOutcome, WorkpoolError> {
         let mut rng = XofRng::from_os().map_err(|_| WorkpoolError::Entropy)?;
-        self.execute_and_settle_co_akita71_audited(
+        self.execute_and_settle_co_outerlab71_audited(
             book,
             buyer_sk,
-            akita_params,
+            outerlab_params,
             stmt,
             shares,
             payment_nonce_base,
@@ -1375,28 +1375,28 @@ impl BlindDelegatedJob {
         )
     }
 
-    /// Audited variant of [`Self::execute_and_settle_co_akita71`] supporting explicit active
-    /// [`CoAkitaFault`] injection and deterministic CSPRNG for adversarial tests.
+    /// Audited variant of [`Self::execute_and_settle_co_outerlab71`] supporting explicit active
+    /// [`CoOuterLabFault`] injection and deterministic CSPRNG for adversarial tests.
     #[allow(clippy::too_many_arguments)]
-    pub fn execute_and_settle_co_akita71_audited(
+    pub fn execute_and_settle_co_outerlab71_audited(
         &self,
         book: &mut VrfWorkLeaseBook,
         buyer_sk: &PqSecretKey,
-        akita_params: &CoAkitaParams,
-        stmt: &CoAkitaStatement,
-        shares: &[CoAkitaWitnessShare],
+        outerlab_params: &CoOuterLabParams,
+        stmt: &CoOuterLabStatement,
+        shares: &[CoOuterLabWitnessShare],
         payment_nonce_base: u64,
-        fault: Option<CoAkitaFault>,
+        fault: Option<CoOuterLabFault>,
         rng: &mut XofRng,
-    ) -> Result<BlindAkitaOutcome, WorkpoolError> {
+    ) -> Result<BlindOuterLabOutcome, WorkpoolError> {
         self.verify_seats_active_and_diverse(book)?;
         if shares.len() != self.policy.num_seats {
             return Err(WorkpoolError::InvalidThresholdParams);
         }
 
-        let mut telemetry = CoAkitaTelemetry::default();
-        let receipt = match prove_co_akita71_audited(
-            akita_params,
+        let mut telemetry = CoOuterLabTelemetry::default();
+        let receipt = match prove_co_outerlab71_audited(
+            outerlab_params,
             stmt,
             shares,
             rng,
@@ -1404,7 +1404,7 @@ impl BlindDelegatedJob {
             &mut telemetry,
         ) {
             Ok(r) => r,
-            Err(CoAkitaError::IdentifiableAbort { culprit }) => {
+            Err(CoOuterLabError::IdentifiableAbort { culprit }) => {
                 let culprit_worker = self
                     .seats
                     .get(culprit)
@@ -1413,27 +1413,27 @@ impl BlindDelegatedJob {
                 let slashed_bond = book.slash_worker(
                     culprit_worker,
                     self.slash_penalty,
-                    SlashReason::CoAkitaIdentifiableAbort {
+                    SlashReason::CoOuterLabIdentifiableAbort {
                         job_id: self.job_id,
                         shard_idx: self.shard_idx,
                         seat: culprit,
                     },
                 )?;
-                return Ok(BlindAkitaOutcome::Slashed {
+                return Ok(BlindOuterLabOutcome::Slashed {
                     culprit_seat: culprit,
                     culprit_worker,
                     slashed_bond,
                     telemetry,
                 });
             }
-            Err(CoAkitaError::InvalidWitness) => {
-                return Ok(BlindAkitaOutcome::InvalidClientWitness { telemetry });
+            Err(CoOuterLabError::InvalidWitness) => {
+                return Ok(BlindOuterLabOutcome::InvalidClientWitness { telemetry });
             }
-            Err(e) => return Err(WorkpoolError::CoAkita(e)),
+            Err(e) => return Err(WorkpoolError::CoOuterLab(e)),
         };
 
         // `0`-of-`N` public soundness verification before atomic settlement.
-        verify_co_akita71(akita_params, stmt, &receipt)?;
+        verify_co_outerlab71(outerlab_params, stmt, &receipt)?;
         let raw_receipt_bytes = receipt.to_bytes();
 
         // Atomic N-seat `pq_adaptor_sig` release: seal `raw_receipt_bytes` under combined key
@@ -1447,11 +1447,11 @@ impl BlindDelegatedJob {
                 rng,
             )?;
 
-        let decoded = CoAkitaReceipt::from_bytes(&akita_params.shape, &recovered_bytes)
+        let decoded = CoOuterLabReceipt::from_bytes(&outerlab_params.shape, &recovered_bytes)
             .ok_or(WorkpoolError::ProofVerificationFailed)?;
-        verify_co_akita71(akita_params, stmt, &decoded)?;
+        verify_co_outerlab71(outerlab_params, stmt, &decoded)?;
 
-        Ok(BlindAkitaOutcome::Settled {
+        Ok(BlindOuterLabOutcome::Settled {
             receipt_bytes: raw_receipt_bytes.len(),
             receipt: decoded,
             sealed_payload,
@@ -1758,7 +1758,7 @@ fn compute_blind_seat_offer_digest(
 
 fn combine_multi_seat_key(job_id: &[u8; 32], shard_idx: u32, seat_keys: &[[u8; 32]]) -> [u8; 32] {
     let mut h = TurboShake256::new(TURBOSHAKE_DOMAIN);
-    h.absorb(b"DRGWPOOL/COAKITA-COMBINE/v1");
+    h.absorb(b"DRGWPOOL/COOUTERLAB-COMBINE/v1");
     h.absorb(job_id);
     h.absorb_u32(shard_idx);
     h.absorb_u64(seat_keys.len() as u64);
@@ -1843,7 +1843,7 @@ mod tests {
     use dsig_binfield::poly::mle_eval_gf64;
     use dsig_binfield::zoda::ZodaSecurityTarget;
     use dsig_field::ext5::Ext5;
-    use dsig_lattice_pcs::co_akita71::{CoAkitaLinearClaim, CoAkitaRelation};
+    use dsig_lattice_pcs::co_outerlab71::{CoOuterLabLinearClaim, CoOuterLabRelation};
     use dsig_lattice_pcs::ring71::{SecurityTier, fp_from_signed};
 
     fn op_tag(label: u8) -> OperatorId {
@@ -1867,7 +1867,7 @@ mod tests {
         (wid, pk, sk)
     }
 
-    fn eval_akita_claim(witness: &[i64], seed: u8) -> CoAkitaLinearClaim {
+    fn eval_outerlab_claim(witness: &[i64], seed: u8) -> CoOuterLabLinearClaim {
         let mut rng = XofRng::from_seed([seed; 32]);
         let weights: Vec<Ext5> = (0..witness.len())
             .map(|_| Ext5([(); 5].map(|_| rng.fp())))
@@ -1876,7 +1876,7 @@ mod tests {
         for (&w, &wt) in witness.iter().zip(&weights) {
             target += wt * Ext5::from_base(fp_from_signed(w));
         }
-        CoAkitaLinearClaim { weights, target }
+        CoOuterLabLinearClaim { weights, target }
     }
 
     #[test]
@@ -2196,7 +2196,7 @@ mod tests {
     }
 
     #[test]
-    fn pillar3_blind_delegated_co_akita71_diversity_settlement_and_identifiable_abort_slashing() {
+    fn pillar3_blind_delegated_co_outerlab71_diversity_settlement_and_identifiable_abort_slashing() {
         let adaptor_params = PqAdaptorParams::new(SecurityTier::Everyday80);
         let mut rng = XofRng::from_seed([0x61; 32]);
         let mut book = VrfWorkLeaseBook::new(21, adaptor_params).expect("new book");
@@ -2236,31 +2236,31 @@ mod tests {
             Err(WorkpoolError::OperatorDiversityViolation)
         );
 
-        // 1. Honest `(2, 3)` `Standard128` `coAkita71` blind proving (`< 64 KiB` receipt!) + atomic
+        // 1. Honest `(2, 3)` `Standard128` `coOuterLab71` blind proving (`< 64 KiB` receipt!) + atomic
         //    per-seat `pq_adaptor_sig` settlement via production OS `/dev/urandom` CSPRNG path!
-        let akita_params = CoAkitaParams::setup_standard128(6, 5, [0x71; 32]).expect("Standard128");
+        let outerlab_params = CoOuterLabParams::setup_standard128(6, 5, [0x71; 32]).expect("Standard128");
         let secret_witness: Vec<i64> = (0..64).map(|i| ((i * 7 + 3) % 2) as i64).collect();
-        let stmt = CoAkitaStatement {
-            relation: CoAkitaRelation::BooleanActivation,
-            linear_claims: vec![eval_akita_claim(&secret_witness, 19)],
+        let stmt = CoOuterLabStatement {
+            relation: CoOuterLabRelation::BooleanActivation,
+            linear_claims: vec![eval_outerlab_claim(&secret_witness, 19)],
         };
         let shares = job
-            .share_akita_witness(&secret_witness)
+            .share_outerlab_witness(&secret_witness)
             .expect("OS share witness");
 
         let outcome = job
-            .execute_and_settle_co_akita71(
+            .execute_and_settle_co_outerlab71(
                 &mut book,
                 &buyer_sk,
-                &akita_params,
+                &outerlab_params,
                 &stmt,
                 &shares,
                 1_000,
             )
-            .expect("honest blind coAkita71");
+            .expect("honest blind coOuterLab71");
 
         match outcome {
-            BlindAkitaOutcome::Settled {
+            BlindOuterLabOutcome::Settled {
                 receipt,
                 receipt_bytes,
                 sealed_payload,
@@ -2269,11 +2269,11 @@ mod tests {
             } => {
                 assert!(
                     receipt_bytes < 65_536,
-                    "Standard128 coAkita71 receipt {receipt_bytes} B >= 64 KiB"
+                    "Standard128 coOuterLab71 receipt {receipt_bytes} B >= 64 KiB"
                 );
                 assert_eq!(seat_settlements.len(), 3);
                 assert_eq!(telemetry.commitments_opened, 3);
-                verify_co_akita71(&akita_params, &stmt, &receipt).expect("0-of-N public verify");
+                verify_co_outerlab71(&outerlab_params, &stmt, &receipt).expect("0-of-N public verify");
                 // Missing even one seat's release key cannot decrypt `sealed_payload`!
                 let fake_keys = [[0x11; 32], [0x22; 32], [0x33; 32]];
                 assert_eq!(
@@ -2289,10 +2289,10 @@ mod tests {
         bad_shares[0].values[0] += 3;
         let slash_count_before = book.slash_log().len();
         match job
-            .execute_and_settle_co_akita71_audited(
+            .execute_and_settle_co_outerlab71_audited(
                 &mut book,
                 &buyer_sk,
-                &akita_params,
+                &outerlab_params,
                 &stmt,
                 &bad_shares,
                 2_000,
@@ -2301,7 +2301,7 @@ mod tests {
             )
             .expect("invalid witness path")
         {
-            BlindAkitaOutcome::InvalidClientWitness { telemetry } => {
+            BlindOuterLabOutcome::InvalidClientWitness { telemetry } => {
                 assert_eq!(telemetry.commitments_opened, 0);
                 assert_eq!(telemetry.sumcheck_rounds_opened, 0);
                 assert_eq!(book.slash_log().len(), slash_count_before);
@@ -2314,19 +2314,19 @@ mod tests {
         let culprit_wid = job.seats[1].worker_id;
         let bond_before = book.worker(&culprit_wid).unwrap().bond;
         match job
-            .execute_and_settle_co_akita71_audited(
+            .execute_and_settle_co_outerlab71_audited(
                 &mut book,
                 &buyer_sk,
-                &akita_params,
+                &outerlab_params,
                 &stmt,
                 &shares,
                 3_000,
-                Some(CoAkitaFault::TamperSumcheckRoundShare { seat: 1, round: 2 }),
+                Some(CoOuterLabFault::TamperSumcheckRoundShare { seat: 1, round: 2 }),
                 &mut rng,
             )
             .expect("slash tampering seat")
         {
-            BlindAkitaOutcome::Slashed {
+            BlindOuterLabOutcome::Slashed {
                 culprit_seat,
                 culprit_worker,
                 slashed_bond,
@@ -2352,14 +2352,14 @@ mod tests {
         let accuser_wid = job2.seats[2].worker_id;
         let target_wid = job2.seats[0].worker_id;
         match job2
-            .execute_and_settle_co_akita71_audited(
+            .execute_and_settle_co_outerlab71_audited(
                 &mut book,
                 &buyer_sk,
-                &akita_params,
+                &outerlab_params,
                 &stmt,
                 &shares,
                 4_000,
-                Some(CoAkitaFault::FalseMacAccusation {
+                Some(CoOuterLabFault::FalseMacAccusation {
                     accuser: 2,
                     target: 0,
                     round: 1,
@@ -2368,7 +2368,7 @@ mod tests {
             )
             .expect("slash false accuser")
         {
-            BlindAkitaOutcome::Slashed {
+            BlindOuterLabOutcome::Slashed {
                 culprit_seat,
                 culprit_worker,
                 ..
