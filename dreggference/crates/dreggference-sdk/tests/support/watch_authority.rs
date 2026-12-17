@@ -7,7 +7,7 @@ use panzk_zkvm::bushel_host::{
 pub type Host = BushelHost<MacKeyring, observer::Fixed>;
 pub const OWNER: u64 = 1;
 pub const WATCHER: u64 = 2;
-pub const TARGET: Target = (71, 42);
+pub const TARGET: Target = Target::index(71, 42);
 pub const SLOT: u32 = 3;
 pub fn now(slot: u64) -> WatchTime {
     WatchTime {
@@ -68,7 +68,7 @@ pub fn delegate(
     let child = AuthGrant {
         root: OWNER,
         holder: WATCHER,
-        scope: GrantScope::Object(target.0, target.1),
+        scope: GrantScope::on(target),
         ops_mask,
         offset: 0,
         cap: 0,

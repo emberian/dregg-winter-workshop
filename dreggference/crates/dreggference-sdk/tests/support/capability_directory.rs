@@ -224,7 +224,7 @@ impl Fixture {
             dst_slot: p.slot,
             child: AuthGrant {
                 holder: self.holders[i],
-                scope: GrantScope::Object(service().target.0, service().target.1),
+                scope: GrantScope::on(service().target),
                 ops_mask: 1 << ENDORSE_ORDER,
                 cap: 0,
                 expiry_era: 80,

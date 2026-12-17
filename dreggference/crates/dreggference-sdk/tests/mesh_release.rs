@@ -38,7 +38,7 @@ use qsag_cred::cap_fold::{CapChain, CapFoldCircuit, CapPresentation, CapRecord, 
 use qsag_cred::tab::{PqVerifierKey, TabSigner};
 use qsag_cred::{ml_dsa_keygen_from_seed, ml_dsa_sign_deterministic, MlDsaLevel, MlDsaSigningKey};
 
-const TAB: Target = (71, 42);
+const TAB: Target = Target::index(71, 42);
 const OPS: u64 = 1 << TAB_SETTLE_BIT;
 const EXPIRY: u64 = 50;
 const PAYEE_PRF: [u8; 32] = [0xA2; 32];
@@ -51,7 +51,7 @@ fn policy_ids_differ_by_scope_and_a_policy_requires_an_operation() {
     for scope in [
         RegionScope::Any,
         RegionScope::Bushel(TAB.0),
-        RegionScope::Object(TAB.0, TAB.1),
+        RegionScope::Object(TAB.bushel, TAB.instance),
         RegionScope::Region {
             bushel_id: TAB.0,
             instance_id: TAB.1,
@@ -176,7 +176,7 @@ fn link(host: &Host, p: &Parties, holder: PrincipalId, ops: u64) -> DelegationLi
     let grant = AuthGrant {
         root: p.payer.id,
         holder,
-        scope: GrantScope::Object(TAB.0, TAB.1),
+        scope: GrantScope::on(TAB),
         ops_mask: ops,
         offset: 0,
         cap: 500,
@@ -222,7 +222,7 @@ fn presentation(
 #[test]
 fn role_and_two_seats_deliver_one_bounded_delegation() {
     let (mut host, p) = open_tab();
-    let scope = RegionScope::Object(TAB.0, TAB.1);
+    let scope = RegionScope::Object(TAB.bushel, TAB.instance);
     let settle_link = link(&host, &p, p.payee.id, OPS);
     let policy_id =
         compute_authmesh_policy_id(p.payer.id, &scope.canonical_bytes(), OPS, EXPIRY).unwrap();
@@ -284,7 +284,7 @@ fn role_and_two_seats_deliver_one_bounded_delegation() {
     let gate = AuthmeshGate::of_root_key(
         *host.host_id(),
         &p.payer.public,
-        GrantScope::Object(TAB.0, TAB.1),
+        GrantScope::on(TAB),
         OPS,
         EXPIRY,
     );
@@ -518,7 +518,7 @@ fn a_folded_claim_releases_through_two_seats_without_showing_its_chain() {
     let mut payee = TabSigner::mldsa44([0x33; 32]);
     let mut auditor = TabSigner::mldsa44([0x34; 32]);
     let expire = 1 << TabOp::Expire.bit();
-    let scope = GrantScope::Object(TAB.0, TAB.1);
+    let scope = GrantScope::on(TAB);
 
     // The payer's root capability, its grant to an intermediate holder, and that holder's two
     // grants to the payee on this tab: one to settle, one only to expire.

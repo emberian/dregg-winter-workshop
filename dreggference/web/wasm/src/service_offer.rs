@@ -59,7 +59,7 @@ pub unsafe extern "C" fn dw_verify_offer(ptr: *const u8, len: usize) -> i32 {
         .map_err(|e| format!("Offer refused by the registry: {e:?}"))?;
         let claim = signed.serving_claim();
         grant
-            .grant_to(&claim.host, &serve_root, &signed.mldsa44_pk, claim.target, SERVE, &claim.message, now)
+            .grant_to(&claim.host, &serve_root, &signed.mldsa44_pk, dregg_authmesh::Target::index(claim.target.0, claim.target.1), SERVE, &claim.message, now)
             .map_err(|e| format!("The serving root's grant does not let this operator serve the model: {e:?}"))?;
         Ok(signed.describe_json().into_bytes())
     })

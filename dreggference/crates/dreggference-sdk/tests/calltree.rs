@@ -132,7 +132,7 @@ fn endow(host: &mut Host, issuer: &MlDsaSigningKey) {
     let grant = AuthGrant {
         root: ADMIN,
         holder: ADMIN,
-        scope: GrantScope::Object(TARGET.0, TARGET.1),
+        scope: GrantScope::on(TARGET),
         ops_mask: 1,
         offset: 0,
         cap: LIMIT,

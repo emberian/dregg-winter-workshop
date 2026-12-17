@@ -74,8 +74,7 @@ impl Checked {
             &authority.owner.to_le_bytes(),
             &authority.holder.to_le_bytes(),
             &authority.slot.to_le_bytes(),
-            &authority.target.0.to_le_bytes(),
-            &authority.target.1.to_le_bytes(),
+            &authority.target.bytes(),
         ]);
         Ok(Self {
             view,

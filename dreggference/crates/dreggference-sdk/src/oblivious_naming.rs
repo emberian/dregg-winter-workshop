@@ -71,7 +71,7 @@ use dark_pouw::stream_reinspire::{
 use dark_pouw::xof::{Digest as PouwDigest, SeedSource};
 use dregg_authmesh::{
     compact_index, host_bound_message, AuthFailure, BushelId, CallAuthority, CallEvidence,
-    ConsumedDischarges, GrantScope, IdCommit, Mldsa44Keyring, PolicyGate, Presentation,
+    ConsumedDischarges, GrantScope, IdCommit, Mldsa44Keyring, ObjectName, PolicyGate, Presentation,
     PrincipalGenesis, PrincipalId, Target, Verifier, UNBOUND_HOST_ID,
 };
 use dregg_onion::hornet::{
@@ -1141,8 +1141,8 @@ pub fn pinned_principal(pin: &PrincipalPin) -> PrincipalId {
 }
 
 /// The Authmesh bushel whose objects are the names of a directory. Grants about names are
-/// scoped `Bushel(NAMING_BUSHEL)` (every name of a directory) or `Object(NAMING_BUSHEL, i)`
-/// with `i` from [`name_target`]. Tags are bound to one directory by its scope, which is the
+/// scoped `Bushel(NAMING_BUSHEL)` (every name of a directory) or to one name, the object
+/// [`name_target`] names. Tags are bound to one directory by its scope, which is the
 /// directory verifier's [`dregg_authmesh::HostId`], so the bushel id is the same everywhere.
 pub const NAMING_BUSHEL: BushelId = u64::from_le_bytes(*b"DRGNAME1");
 /// Operation bit: replace a scoped name's record, keeping its controller.
@@ -1151,12 +1151,10 @@ pub const NAME_UPDATE: u32 = 0;
 /// transfer of the name).
 pub const NAME_ROTATE: u32 = 1;
 
-/// The Authmesh object a name is: [`NAMING_BUSHEL`], and the first eight bytes of its
-/// `name_key` as the instance. Two names of one directory share an instance only when their
-/// 400-bit keys agree on 64 bits; a grant for one then covers the other only if both have the
-/// same controller, since the directory decides for the controller of the name being changed.
+/// The Authmesh object a name is: its whole 50-byte `name_key`, in [`NAMING_BUSHEL`]. Two names
+/// of one directory are one object only when their keys are equal.
 pub fn name_target(name_key: &Digest50) -> Target {
-    (NAMING_BUSHEL, u64::from_le_bytes(name_key[..8].try_into().expect("eight bytes")))
+    Target::new(NAMING_BUSHEL, ObjectName(*name_key))
 }
 
 /// What a directory entry publishes about the principal that controls a scoped name: the pin,
@@ -2647,7 +2645,7 @@ impl ObliviousDirectory {
             .map_err(NamingError::Authmesh)?;
         let gate = PolicyGate {
             root: owner,
-            scope: GrantScope::Object(target.0, target.1),
+            scope: GrantScope::on(target),
             required_ops_mask: 1 << bit,
             max_era: era,
         };
@@ -5839,7 +5837,7 @@ mod tests {
             let grant = AuthGrant {
                 root: alice_id,
                 holder: bob_id,
-                scope: GrantScope::Object(VAULT, 8),
+                scope: GrantScope::Object(VAULT, dregg_authmesh::ObjectName::index(8)),
                 ops_mask: 1 << READ,
                 offset: 0,
                 cap: 10,
@@ -5905,7 +5903,7 @@ mod tests {
             let slot = dir.slot_by_name_key[&name_key];
             let (alice_id, bob_id) = (alice.id(), bob.id());
             let target = name_target(&name_key);
-            assert_eq!(target.0, NAMING_BUSHEL);
+            assert_eq!(target.bushel, NAMING_BUSHEL);
 
             // Alice lets Bob refresh her record (who also holds the salt), not rotate it.
             let delegation = |ops_mask: u64, scope_of: GrantScope| {
@@ -5921,7 +5919,7 @@ mod tests {
                 };
                 CallAuthority::Chain(vec![alice.link(&scope, &AuthGrant::own(alice_id), grant)])
             };
-            let on_name = GrantScope::Object(target.0, target.1);
+            let on_name = GrantScope::on(target);
             let chain = delegation(1 << NAME_UPDATE, on_name);
             let evidence = CallEvidence::default();
             let next = |pin_of: &Key, seq: u64, lease: u64| {
@@ -5957,7 +5955,10 @@ mod tests {
                 dir.update_scoped(&take, &both, bob_id, &chain, &evidence, &tagged(&take, &bob, alice_id, &chain), 20),
                 Err(NamingError::NotAuthorized)
             );
-            let elsewhere = delegation(1 << NAME_UPDATE, GrantScope::Object(NAMING_BUSHEL, target.1 ^ 1));
+            // A name that agrees with this one on all but its last byte is another object.
+            let mut beside = target.instance;
+            beside.0[49] ^= 1;
+            let elsewhere = delegation(1 << NAME_UPDATE, GrantScope::Object(NAMING_BUSHEL, beside));
             assert_eq!(
                 dir.update_scoped(&refresh, &both, bob_id, &elsewhere, &evidence, &tagged(&refresh, &bob, alice_id, &elsewhere), 20),
                 Err(NamingError::NotAuthorized)

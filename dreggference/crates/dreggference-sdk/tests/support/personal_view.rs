@@ -86,7 +86,7 @@ pub fn prepare(root: &Path) {
         child: AuthGrant {
             root: 1,
             holder: 2,
-            scope: GrantScope::Object(71, 42),
+            scope: GrantScope::Object(71, dregg_authmesh::ObjectName::index(42)),
             ops_mask: (1 << OBSERVE) | (1 << REQUEST_COLLECTION),
             offset: 0,
             cap: 0,

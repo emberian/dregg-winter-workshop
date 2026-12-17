@@ -260,7 +260,7 @@ fn authorized(report: &[u8], serve_root: Option<&[u8; 32]>, now_unix_s: u64) -> 
     let claim = signed.serving_claim();
     signed.verify_signature().is_ok()
         && grant
-            .grant_to(&claim.host, root, &signed.mldsa44_pk, claim.target, authority::SERVE, &claim.message, now_unix_s)
+            .grant_to(&claim.host, root, &signed.mldsa44_pk, dregg_authmesh::Target::index(claim.target.0, claim.target.1), authority::SERVE, &claim.message, now_unix_s)
             .is_ok()
 }
 
@@ -835,7 +835,7 @@ mod tests {
             let child = AuthGrant {
                 root,
                 holder: PrincipalGenesis::of_key(operator.pk()).id(),
-                scope: GrantScope::Object(bushel, object),
+                scope: GrantScope::Object(bushel, dregg_authmesh::ObjectName::index(object)),
                 ops_mask: 1 << authority::SERVE,
                 offset: 0,
                 cap: 0,

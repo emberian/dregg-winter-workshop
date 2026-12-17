@@ -4618,17 +4618,26 @@ fn json_array<'a>(val: &'a Value, field: &str, what: &str) -> Result<&'a [Value]
     }
 }
 
-/// `{"kind":"any"}`, `{"kind":"bushel","bushel":b}` or `{"kind":"object","bushel":b,"instance":i}`.
+/// `{"kind":"any"}`, `{"kind":"bushel","bushel":b}`, `{"kind":"object","bushel":b,"instance":i}`
+/// for a compact instance index, or `{"kind":"object","bushel":b,"name":"<hex>"}` for an object
+/// named by up to 50 bytes.
 fn parse_grant_scope_json(val: &Value, field: &str, what: &str) -> Result<GrantScope, String> {
     let scope = json_field(val, field, what)?;
     let what = format!("{what}.{field}");
     match json_str(scope, "kind", &what)? {
         "any" => Ok(GrantScope::Any),
         "bushel" => Ok(GrantScope::Bushel(json_u64(scope, "bushel", &what)?)),
-        "object" => Ok(GrantScope::Object(
-            json_u64(scope, "bushel", &what)?,
-            json_u64(scope, "instance", &what)?,
-        )),
+        "object" => {
+            let bushel = json_u64(scope, "bushel", &what)?;
+            let name = match scope.get("name") {
+                Some(_) => {
+                    let bytes = hex_decode_vec_bounded(json_str(scope, "name", &what)?, dregg_authmesh::OBJECT_NAME_LEN)?;
+                    dregg_authmesh::ObjectName::from_bytes(&bytes).ok_or_else(|| format!("{what}.name longer than 50 bytes"))?
+                }
+                None => dregg_authmesh::ObjectName::index(json_u64(scope, "instance", &what)?),
+            };
+            Ok(GrantScope::Object(bushel, name))
+        }
         other => Err(format!("unsupported {what}.kind '{other}'")),
     }
 }
@@ -4720,7 +4729,7 @@ fn parse_authmesh_claim_json(
     }
     Ok(AuthmeshClaim {
         caller: json_u64(val, "caller", what)?,
-        target: (
+        target: dregg_authmesh::Target::index(
             json_u64(target, "bushel", "witness.target")?,
             json_u64(target, "instance", "witness.target")?,
         ),
@@ -7326,7 +7335,7 @@ mod tests {
         let gate = AuthmeshGate::of_root_key(
             [0x4D; 32],
             &root_key,
-            GrantScope::Object(71, 42),
+            GrantScope::Object(71, dregg_authmesh::ObjectName::index(42)),
             1 << 3,
             50,
         );

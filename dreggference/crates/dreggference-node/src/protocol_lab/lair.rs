@@ -46,7 +46,7 @@ use serde_json::{json, Value};
 use super::{bad_request, bool_field, hex, ms_since, str_field};
 
 /// The cell the lab tree and the lab class answer for.
-const LAB_TARGET: Target = (7, 1);
+const LAB_TARGET: Target = Target::index(7, 1);
 /// The lab class object (an instance of `MetaBushel`).
 const LAB_CLASS: u64 = 7;
 const ADMIN: PrincipalId = 10;
@@ -360,7 +360,7 @@ fn umem_turn(lab: &mut LairLab, body: &Value) -> (u16, Value) {
     let diff_ms = ms_since(diff_t);
     let (gen_diffs, gen_visited) = u.genesis.diff_since(&post, &RegionScope::Any, LAB_TARGET);
     let sibling_half = active.sibling_at(0).expect("depth >= 1");
-    let disjoint_scope = RegionScope::Region { bushel_id: LAB_TARGET.0, instance_id: LAB_TARGET.1, prefix: sibling_half.clone() };
+    let disjoint_scope = RegionScope::Region { bushel_id: LAB_TARGET.bushel, instance_id: LAB_TARGET.instance, prefix: sibling_half.clone() };
     let (disjoint_diffs, disjoint_visited) = pre.diff_since(&post, &disjoint_scope, LAB_TARGET);
 
     let mut tampered = frame.clone();
@@ -386,7 +386,7 @@ fn umem_turn(lab: &mut LairLab, body: &Value) -> (u16, Value) {
             "tree_reset": tree_reset,
             "depth": depth,
             "leaves": 1u64 << depth,
-            "target": [LAB_TARGET.0, LAB_TARGET.1],
+            "target": [LAB_TARGET.bushel, LAB_TARGET.instance.as_index().expect("a compact name")],
             "active_prefix": bits_str(&active),
             "page_log_words": PAGE_LOG_WORDS,
             "twist_init_root_hex": hex(init_root.as_bytes()),

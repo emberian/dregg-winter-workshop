@@ -78,8 +78,7 @@ impl FinishRight {
             &self.owner.to_le_bytes(),
             &sha256(&[&self.holder_key]),
             &self.slot.to_le_bytes(),
-            &self.target.0.to_le_bytes(),
-            &self.target.1.to_le_bytes(),
+            &self.target.bytes(),
             &cap_digest(slot),
             &approval,
         ]))
