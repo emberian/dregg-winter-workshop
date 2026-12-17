@@ -3,7 +3,7 @@
 
 use std::time::Instant;
 
-use dsig_hypergraph::clear_infer::{CLEAR_INFER_NANO_PIN, ClearError, Model, State, StepInput};
+use dsig_hypergraph::clear_infer::{CLEAR_INFER_NANO_PIN, ClearError, Model, State, StepInput, StepReceipt};
 
 fn nano() -> Model {
     let path = concat!(env!("CARGO_MANIFEST_DIR"), "/descriptors/clear_infer_nano.dsig.cbor");
@@ -137,6 +137,31 @@ fn a_block_of_tokens_is_one_proof() {
     assert!(matches!(model.verify_block(kat.inv_t + 1, &kat.prompt, &kat.draws, &tokens, &proof), Err(ClearError::Proof(_))));
     // An input outside what the program admits has no proof to check.
     assert_eq!(model.verify_block(1025, &kat.prompt, &kat.draws, &tokens, &proof), Err(ClearError::Admit { index: 0 }));
+}
+
+#[test]
+fn a_step_proof_is_the_evidence_against_a_wrong_step_receipt() {
+    let model = nano();
+    let kat = model.kat().clone();
+    let (steps, _) = session(&model, kat.inv_t, &kat.prompt, &kat.draws);
+    let (input, before, after, token) = &steps[2];
+    let honest = model.step_receipt(input, before).unwrap();
+    assert_eq!((honest.token, honest.state_out), (*token, after.digest(model.step())));
+    let (_, _, proof) = model.prove_step(input, before).unwrap();
+    // The proof confirms the honest receipt and contradicts one that names another token or
+    // another next state.
+    assert_eq!(model.step_contradicts(&honest, before, after, *token, &proof), Ok(false));
+    let wrong_token = StepReceipt { token: (*token + 1) % model.vocab() as u32, ..honest };
+    assert_eq!(model.step_contradicts(&wrong_token, before, after, *token, &proof), Ok(true));
+    let wrong_state = StepReceipt { state_out: before.digest(model.step()), ..honest };
+    assert_eq!(model.step_contradicts(&wrong_state, before, after, *token, &proof), Ok(true));
+    // Evidence has to be about the receipt's own state and input, and has to check.
+    let (_, earlier, _, _) = &steps[1];
+    assert_eq!(model.step_contradicts(&wrong_token, earlier, after, *token, &proof), Err(ClearError::Statement));
+    let other_draw = StepReceipt { input: StepInput { draw: input.draw ^ 1, ..*input }, ..wrong_token };
+    assert!(matches!(model.step_contradicts(&other_draw, before, after, *token, &proof), Err(ClearError::Proof(_))));
+    // No proof shows the wrong token: a claimed outcome the step does not have fails to check.
+    assert!(model.step_contradicts(&honest, before, after, wrong_token.token, &proof).is_err());
 }
 
 #[test]
