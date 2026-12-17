@@ -2635,12 +2635,13 @@ theorem panEvaluateEquations_of_article_export {M : Model} (hStd : StdBase M)
 
 /-- **End-to-end concrete linked-article port theorem**:
 Given any OpenTheory article closure `arts` (such as `articles/pancake/ORDER`, all 101 articles)
-verified by `checkText` and linked by `linkFastSem` with `noBaseRedefB Dx = true`, assuming ONLY
-`Sat` of `residualOpenF Dx u` in `M := linkModel (eLD Dx) V`, whenever `panSem.ot.art` exports a
+verified by `checkText` and linked by `linkFastSem` with `noBaseRedefB Dx = true`, assuming
+`Sat` of `residualOpenF Dx u` in `M := linkModel (eLD Dx) V` and a `PanSemArticleModel` `A` over
+`M` (which interprets the helper constants `eval`, `lookup_code`, `mem_stores`, ... by the Lean
+functions; no instance is constructed in the tree), whenever `panSem.ot.art` exports a
 theorem `th` passing `checkPanSemEvaluateExact th = true` (checked live by `panzk-art --check-port`
-on export `[139]`), EVERY `noShMem` Pancake execution agrees bi-directionally with
-`HOL4.panSem.evaluate` in `linkModel (eLD Dx) V` — with **ZERO** abstract `PanEvaluateEquations`
-assumption! -/
+on export `[139]`), every `noShMem` Pancake execution agrees bi-directionally with
+`HOL4.panSem.evaluate` in `linkModel (eLD Dx) V`. `PanEvaluateEquations` is derived, not assumed. -/
 theorem linked_article_pan_evaluate_port
     {arts : List (String × Report)}
     (hchk : ∀ p, p ∈ arts → checkText p.1 = .ok p.2)

@@ -33,7 +33,10 @@ actual Pancake compiler construct emitted by the `panzk` toolchain:
    composes `PanSemArticleBridge.linked_article_pan_evaluate_port` (`checkText` + `linkFastSem` +
    `noBaseRedefB` + `residualOpenF` + exact AST+type checker `checkPanSemEvaluateExact` verified
    live on `articles/pancake/panSem.ot.art.xz` export `[139]` by `panzk-art --check-port`) directly
-   with Sections 1–4, **eliminating the abstract `PanEvaluateEquations` hypothesis**.
+   with Sections 1–4. These theorems derive `PanEvaluateEquations` instead of assuming it, and
+   assume in its place a `PanSemArticleModel` over the link model (the meanings of the HOL4
+   helper constants `eval`, `lookup_code`, `mem_stores`, ... as the Lean ones) and `Sat` of the
+   residual axioms `residualOpenF Dx u`. No `PanSemArticleModel` is constructed in the tree.
 -/
 
 namespace PanZk.HolMeta.CompilerBridge

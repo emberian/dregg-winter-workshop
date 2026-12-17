@@ -4,9 +4,11 @@
 //!
 //! Because Hop 2 has zero private segments, the receipt carries NO ZK proof for Hop 2. The
 //! verifier checks the pinned manifest digest, decodes canonical RFC 8949 §4.2 dCBOR, runs
-//! [`PolicyRun::honest`] directly against the pinned Lean-emitted `aut_delta` table (equivalent
-//! to `acceptsCbor zkPolicyAut` by `callTreePolicy_sat_iff`), and extracts the [`Manifest`] via
-//! [`read_manifest`].
+//! [`PolicyRun::honest`] directly against the pinned Lean-emitted `aut_delta` table, and extracts
+//! the [`Manifest`] via [`read_manifest`]. Lean's `callTreePolicy_sat_iff` says the pinned
+//! descriptor is satisfiable on a tree's public columns iff `acceptsCbor zkPolicyAut` accepts the
+//! tree. This verifier evaluates no descriptor: its linearization and its table walk are Rust,
+//! checked against Lean on the sample manifest by `tests/lean_kat.rs`, with no theorem about them.
 
 use dsig_field::Fp;
 use dsig_field::keccak::turboshake256;
