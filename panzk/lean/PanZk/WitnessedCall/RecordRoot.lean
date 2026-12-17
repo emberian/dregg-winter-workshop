@@ -199,11 +199,8 @@ theorem root_satisfies (H : Hash8) :
     fun i hi => (kfBlock_sound w53 hsat53 i hi).trans
       (PanZk.Keccak.Keccak256Slab.keccakFRounds_congr hlanes 24 i hi)
   have hk := keccak_root (a1.getLsbD 0) v3 v4 v7 v8
-  obtain ⟨rep, hsp, e0, e1, e2, e3⟩ := hhash59
-  have hrep : rep = H [v66, v67, v68, v69, v39, v40, v43, v44] := by
-    have := hsp
-    simp only [spongeOf] at this
-    simpa using this
+  have hrep : [v96, v97, v98, v99] = H [v66, v67, v68, v69, v39, v40, v43, v44] := by
+    simpa [spongeOf] using hhash59
   refine ⟨bytesOfWords [v3, v4, v7, v8], hsec, ?_, hdir, ?_⟩
   · rw [show leWords 4 (bytesOfWords [v3, v4, v7, v8]) = [v3, v4, v7, v8] from leWords_bytesOfWords [v3, v4, v7, v8]]
     show [adviceWord mem a0 0, adviceWord mem a0 1, adviceWord mem a0 2, adviceWord mem a0 3] = _
@@ -216,11 +213,43 @@ theorem root_satisfies (H : Hash8) :
       rw [hout 0 (by decide), hout 1 (by decide), hout 2 (by decide), hout 3 (by decide)]
       rfl
     simp only []
-    rw [hin, ← hrep, ← e0, ← e1, ← e2, ← e3]
+    rw [hin, ← hrep]
     exact halloc60
+
+theorem forall_mem5 {α : Type} {P : α → Prop} {a b c d e : α} (ha : P a) (hb : P b) (hc : P c) (hd : P d)
+    (he : P e) : ∀ x ∈ [a, b, c, d, e], P x := by
+  intro x hx
+  simp only [List.mem_cons, List.not_mem_nil, or_false] at hx
+  rcases hx with rfl | rfl | rfl | rfl | rfl <;> assumption
+
+theorem recordBook_srcs : recordBook.srcs = [rootSrc, kdfSrc, recStartSrc, chunkSrc, recEndSrc] := by
+  unfold recordBook; rfl
+
+attribute [local irreducible] RegionSatisfiesContract in
+/-- **The record book from its regions.** When every record region satisfies its contract and the
+book passes `checkBookAnchors`, every status-0 root record of `recordBook` satisfies `rootC`.
+`root_satisfies` supplies `dir_root`; the other hypotheses are discharged by the theorems of the
+other record regions (`kdf` in `RecordKdf.lean`, `rec_start`, `chunk`, `rec_end` by `records-chain`)
+and `hanch` by deciding `checkBookAnchors recordBook 0`, whose kernel evaluation of
+`compile chunkSrc` needs more than 12 GB. -/
+theorem recordBook_sound_of (H : Hash8) (hanch : checkBookAnchors recordBook 0 = true)
+    (hkdf : RegionSatisfiesContract recordBook (spongeOf H) (recordContracts H) kdfSrc)
+    (hstart : RegionSatisfiesContract recordBook (spongeOf H) (recordContracts H) recStartSrc)
+    (hchunk : RegionSatisfiesContract recordBook (spongeOf H) (recordContracts H) chunkSrc)
+    (hend : RegionSatisfiesContract recordBook (spongeOf H) (recordContracts H) recEndSrc)
+    (mem : Heap) (rec : PanZk.Zkvm.SemVmRefine.SRec)
+    (hsem : PanZk.Zkvm.SemVmRefine.BookSem recordBook mem (spongeOf H) rec)
+    (hentry : rec.region = 0#64) (hok : rec.status = 0#64) :
+    rootC H mem rec.arg0 rec.arg1 rec.carry rec.ret := by
+  have hR : ∀ src ∈ recordBook.srcs, RegionSatisfiesContract recordBook (spongeOf H) (recordContracts H) src := by
+    rw [recordBook_srcs]
+    exact forall_mem5 (P := RegionSatisfiesContract recordBook (spongeOf H) (recordContracts H))
+      (root_satisfies H) hkdf hstart hchunk hend
+  exact prove_sembook_sound recordBook 0 hanch (spongeOf H) (recordContracts H) hR mem rec hsem hentry hok
 
 end PanZk.WitnessedCall.RecordBook
 
 #assert_std_axioms
   PanZk.WitnessedCall.RecordBook.keccak_root
   PanZk.WitnessedCall.RecordBook.root_satisfies
+  PanZk.WitnessedCall.RecordBook.recordBook_sound_of
