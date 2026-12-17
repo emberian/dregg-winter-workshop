@@ -1,20 +1,29 @@
-// Verify › Chain finality: the browser finality checks on their own page.
+// Interchain › Chain finality: the browser finality checks on their own page.
+import { badge, claims, deeper, h } from "./bench";
 import { mountFinality } from "./flows/finality";
 
 export function mountFinalityPage(root: HTMLElement, capture?: string): () => void {
   const life = new AbortController();
-  root.innerHTML = `<div class="df-protocol">
-    <div class="pr-head"><h1>Check chain finality</h1></div>
-    <p class="pr-muted">A finality check starts from a fixed anchor, follows signed consensus messages to a block,
-      and opens one transaction or account inside it. Each check below runs on a recorded capture with Rust and Lean
-      compiled to WebAssembly. None reads live Solana Devnet or Ethereum Sepolia: the anchors are a historical Ethereum
-      mainnet beacon root, a private test committee and one local Solana voter. The wallet and Activity pages report
-      finality as their RPC provider states it.</p>
-    <section class="pr-tools" aria-label="Finality check"></section>
-    <nav class="pr-related" aria-label="Related">
-      <a href="#protocol/interchain/sol-eth-paid">The interchain payment these captures come from →</a>
-    </nav>
-  </div>`;
-  mountFinality(root.querySelector<HTMLElement>(".pr-tools")!, "sol-eth-paid", life.signal, capture ?? "mainnet");
+  const tool = h("div", { class: "bn-body fn-tool" });
+  root.replaceChildren(h("div", { class: "bn" },
+    h("header", { class: "bn-head" },
+      h("div", {},
+        h("h1", {}, "Check chain finality"),
+        h("p", {}, "Start from an anchor you trust, follow signed consensus messages to a finalized block, and open one transaction or account inside it."))),
+    h("section", { class: "bn-panel fn-panel", "aria-label": "Finality check" },
+      h("header", {}, h("h2", {}, "A recorded capture, checked here"), badge("browser")),
+      tool),
+    claims(
+      ["Nothing on this page is proved about the verifier code; it is Rust and Lean compiled to WebAssembly and checked by running it."],
+      ["Each capture from its anchor: committee handoffs and aggregate signatures to a finalized block, then the opened transaction, account or bank records.",
+        "Your own copy of a capture, opened from a file, the same way."],
+      ["The anchor: a beacon root, slot and time you supply for Ethereum; a private test committee for the SOL escrow; one local voter for the Solana banks.",
+        "Ethereum consensus and the sync committee's honesty. Every capture is recorded: none reads live Devnet or Sepolia, and the wallet and Activity pages report finality as their RPC provider states it."]),
+    deeper([
+      ["#interchain", "Interchain journeys", "The payments these captures come from"],
+      ["#protocol/interchain", "Recorded events", "Each step of the interchain runs"],
+      ["#proofs", "Proofs gallery", "Every proof artifact, checked here or recorded"],
+    ])));
+  mountFinality(tool, "sol-eth-paid", life.signal, capture ?? "mainnet");
   return () => { life.abort(); root.replaceChildren(); };
 }

@@ -8,6 +8,7 @@ import grantsStyle from "./pages/grants.css?url";
 import agentStyle from "./pages/agent.css?url";
 import interchainStyle from "./pages/interchain.css?url";
 import proofsStyle from "./pages/proofs.css?url";
+import finalityStyle from "./pages/finality.css?url";
 import noticeStyle from "./notice.css?url";
 import walletStyle from "./styles.css?url";
 import computeStyle from "./compute.css?url";
@@ -59,7 +60,7 @@ const groups = {
   interchain: ["Interchain", interchainStyle],
   proofs: ["Proofs", proofsStyle],
   receipt: ["Check a receipt", noticeStyle],
-  finality: ["Check chain finality", researchStyle],
+  finality: ["Check chain finality", finalityStyle],
   pool: ["Activity", poolStyle],
   explorer: ["Solana transaction", receiptStyle],
   image: ["Walkthroughs", imageStyle],
