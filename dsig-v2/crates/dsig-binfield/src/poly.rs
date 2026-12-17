@@ -84,7 +84,7 @@ const TRANSPOSE_8X8_BYTES: Align64 = {
 /// `out_bit` in matrix byte `7 - out_bit`.
 #[cfg(target_arch = "x86_64")]
 #[inline(always)]
-pub(crate) fn pack_gfni_8x8(cols: [u8; 8]) -> u64 {
+pub fn pack_gfni_8x8(cols: [u8; 8]) -> u64 {
     let mut x = u64::from_le_bytes(cols);
     let t = (x ^ (x >> 7)) & 0x00AA_00AA_00AA_00AA;
     x ^= t ^ (t << 7);

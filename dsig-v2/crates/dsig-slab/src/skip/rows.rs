@@ -27,12 +27,9 @@ use dsig_field::Field as _;
 use dsig_field::par;
 use dsig_field::sumcheck::encode_round_evals;
 
+use super::fold::{BLOCK, WordFold};
 use super::{BITS, WORDS};
-use crate::bit_stream::ByteLut;
 use crate::hidden::Tx;
-
-/// Positions folded at a time: sixteen quads.
-const BLOCK: usize = 64;
 /// `log2` of the low factor of a pass's `eq` weight; a task covers one high index.
 const EQ_LO: usize = 10;
 
@@ -43,57 +40,6 @@ pub(crate) struct RowsRegion {
     pub claim: BinExt,
     pub a: Vec<u64>,
     pub b: Vec<u64>,
-}
-
-/// The packed rows read through byte tables: position `p` is rows `p 2^L .. (p + 1) 2^L`, row `i`
-/// of it weighed by `eq[i]` and its bit `j` by `bitw[j]`.
-struct WordFold {
-    luts: Vec<ByteLut>,
-}
-
-impl WordFold {
-    fn new(bitw: &[BinExt; BITS], eq: &[BinExt]) -> Self {
-        let luts = eq
-            .iter()
-            .flat_map(|&e| (0..WORDS).map(move |h| (e, h)))
-            .map(|(e, h)| ByteLut::new(&core::array::from_fn(|j| e * bitw[64 * h + j])))
-            .collect();
-        Self { luts }
-    }
-
-    /// `A`, `B` and `C = A & B` of positions `pos0 .. pos0 + n` into `out[side][..n]`.
-    fn fold(&self, a: &[u64], b: &[u64], pos0: usize, n: usize, out: &mut [[BinExt; BLOCK]; 3]) {
-        let slots = self.luts.len();
-        for (side, vals) in out.iter_mut().enumerate() {
-            let word = |i: usize| match side {
-                0 => a[i],
-                1 => b[i],
-                _ => a[i] & b[i],
-            };
-            let vals = &mut vals[..n];
-            vals.fill(BinExt::ZERO);
-            let mut p = 0;
-            while p + 8 <= n {
-                for (s, lut) in self.luts.iter().enumerate() {
-                    let w8: [u64; 8] = core::array::from_fn(|k| word((pos0 + p + k) * slots + s));
-                    if w8.iter().any(|&w| w != 0) {
-                        for (o, v) in vals[p..p + 8].iter_mut().zip(lut.eval8(&w8)) {
-                            *o ^= v;
-                        }
-                    }
-                }
-                p += 8;
-            }
-            for (k, o) in vals.iter_mut().enumerate().skip(p) {
-                for (s, lut) in self.luts.iter().enumerate() {
-                    let w = word((pos0 + k) * slots + s);
-                    if w != 0 {
-                        *o ^= lut.eval(w);
-                    }
-                }
-            }
-        }
-    }
 }
 
 /// The eight sums of two rounds over `nq` quads of `vals` (positions `4i + u + 2w`), quad `i`
@@ -134,6 +80,7 @@ fn quad_sums(w: &[BinExt], vals: &[[BinExt; BLOCK]; 3], nq: usize) -> [BinExt; 8
 fn pass(
     n_pos: usize,
     tau_rest: &[BinExt],
+    read_bytes: usize,
     store: bool,
     values: &(dyn Fn(usize, usize, &mut [[BinExt; BLOCK]; 3]) + Sync),
 ) -> ([BinExt; 8], Option<[Vec<BinExt>; 3]>) {
@@ -143,7 +90,7 @@ fn pass(
     let lo_q = lo.len();
     let mut outs: Option<[Vec<BinExt>; 3]> = store.then(|| core::array::from_fn(|_| Vec::with_capacity(n_pos)));
     let dst: Option<[par::DisjointOut<'_, BinExt>; 3]> = outs.as_mut().map(|o| o.each_mut().map(|v| par::DisjointOut::new(v, n_pos)));
-    dsig_field::traffic::stream(0, if store { 3 * n_pos * dsig_binfield::BIN_EXT_BYTES } else { 0 });
+    dsig_field::traffic::stream(read_bytes, if store { 3 * n_pos * dsig_binfield::BIN_EXT_BYTES } else { 0 });
     let sums = par::fold_range(
         hi.len(),
         1,
@@ -302,7 +249,8 @@ impl Region {
                     debug_assert!(t == 0 || t == 2);
                     let fold = WordFold::new(&self.bitw, &eq_table(&self.chis));
                     let n_pos = (a.len() / WORDS) >> t;
-                    let (s, outs) = pass(n_pos, &self.tau[t + 2..], t == 2, &|pos0, n, out| fold.fold(&a, &b, pos0, n, out));
+                    let words = 2 * a.len() * core::mem::size_of::<u64>();
+                    let (s, outs) = pass(n_pos, &self.tau[t + 2..], words, t == 2, &|pos0, n, out| fold.fold(&a, &b, pos0, n, out));
                     self.src = match outs {
                         Some(tables) => Src::Tables(tables),
                         None => Src::Words { a, b },
@@ -334,7 +282,8 @@ impl Region {
                                 }
                             }
                         };
-                        let (s, outs) = pass(n_pos, &self.tau[t + 2..], true, &fold_block);
+                        let bytes = 3 * tables[0].len() * dsig_binfield::BIN_EXT_BYTES;
+                        let (s, outs) = pass(n_pos, &self.tau[t + 2..], bytes, true, &fold_block);
                         self.src = Src::Tables(outs.expect("a table pass stores"));
                         self.pending.clear();
                         self.first_of(s)
@@ -407,6 +356,7 @@ pub(crate) fn prove_rows(
     for q in (0..vars).rev() {
         suf[q] = suf[q + 1] * (BinExt::ONE ^ tau[q]);
     }
+    let mut phase = crate::slab::PhaseTimer::start();
     let mut finals = vec![[BinExt::ZERO; 3]; regions.len()];
     let mut finished = BinExt::ZERO;
     let mut active: Vec<(usize, BinExt, BinExt, Region)> = Vec::with_capacity(regions.len());
@@ -423,6 +373,7 @@ pub(crate) fn prove_rows(
             active.push((m, reg.weight, reg.weight * suf[v], region));
         }
     }
+    phase.lap("rows: rounds 0-1 from the words");
     let mut rounds = Vec::with_capacity(vars);
     let mut challenges = Vec::with_capacity(vars);
     for round_idx in 0..vars {
@@ -454,6 +405,10 @@ pub(crate) fn prove_rows(
                 true
             }
         });
+        if round_idx == 1 {
+            phase.lap("rows: rounds 2-3 from the words, tables stored");
+        }
     }
+    phase.lap("rows: table passes");
     (rounds, challenges, finals)
 }
