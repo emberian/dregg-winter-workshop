@@ -11,7 +11,7 @@ import Dsig.Crypto.Phi71Packed
 * `R71.instLawfulIntegralDomain`: hence `K m71` is an integral domain.
 * `fold_error`: a nonzero polynomial identity of degree at most `d` over `K m71` holds for at most
   `d` of the challenges `chalSet w` (`Dsig.Crypto.Phi71Chal`).
-* `labrador_fold_error`: the LaBRADOR fold of `lab.rs` (arity 3) checks a degree-4 identity at a
+* `labrador_fold_error`: the LaBRADOR fold of the retired `lab.rs` (arity 3; `outer_lab.rs` replaced it) checks a degree-4 identity at a
   weight-34 challenge. At most 4 of the `chalCount 70 34` challenges pass a false one, and
   `4 * 2^132 <= chalCount 70 34`, so the error is at most `2^-132` (exactly `2^-132.564`).
 * `tier_fold_error`: a tier fold checks a degree-1 identity at a weight-32 challenge: at most 1 of
