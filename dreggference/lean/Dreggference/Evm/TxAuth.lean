@@ -480,6 +480,23 @@ def atop (t : Address) (ws : List AuthW) : Option Address → Frame
 
 end
 
+/-- How the top-level frame exits: its code runs (`Frame.run`), or, for a precompile target
+(`pc`), Jaune runs the precompile at entry (`enterWith`, `runPrecompile`). -/
+def aexit (t : Address) : Bool → Frame.Running → Except Fault Frame.Exit
+  | false, r => Frame.run r
+  | true, r => runPrecompile r t
+
+/-- The running frame the top level keeps: none for a precompile. -/
+def aroot : Bool → Frame.Running → Option Frame.Running
+  | false, r => some r
+  | true, _ => none
+
+/-- What entering the top-level frame gives. -/
+def aentryRes (t : Address) (pc : Bool) (r : Frame.Running) (f : Frame) : Frame.Entry :=
+  match pc with
+  | false => .run r
+  | true => .done (runPrecompile r t >>= settle f)
+
 theorem atop_facts (block : BlockContext) (st : State) (a : Transaction.Admitted) (tx : Jaune.Transaction)
     (t : Address) (ws : List AuthW) (dl : Option Address) :
     TopFacts block st a tx t (atop block st a tx t ws dl) (acp block st a tx t ws).world.state := by
@@ -508,9 +525,11 @@ theorem topRuns_auth {block : BlockContext} {st : State} {bout : BlockOutput}
     (hen : tx.authorizationList ≠ [] → block.rules.delegationEnabled = true)
     (hv : Acc.steps (view (charged block st a tx)) (authAcc ws) = some g)
     (hnt : ¬ Written ws t) (hnd : ∀ d, dl = some d → ¬ Written ws d)
-    (hdel : block.rules.delegatedCodeAddress (st.getCode t) = dl) (hpre : ¬ block.rules.isPrecompile t)
+    (hdel : block.rules.delegatedCodeAddress (st.getCode t) = dl) {pc : Bool}
+    (hpc : pc = true ↔ dl = none ∧ block.rules.isPrecompile t)
     (hadm : Transaction.admit block st bout tx index = .ok a) :
-    TopRuns block st a tx t (atop block st a tx t ws dl) (arunning block st a tx t ws dl) (authR block.rules ws) := by
+    TopRuns block st a tx t (atop block st a tx t ws dl) (aexit t pc (arunning block st a tx t ws dl))
+      (aroot pc (arunning block st a tx t ws dl)) (authR block.rules ws) := by
   -- the loop
   have happ : TopLevel.applyAuthorizations (prepared block st a tx t).input =
       .ok ({ (prepared block st a tx t).input with checkpoint := acp block st a tx t ws }, authR block.rules ws) := by
@@ -559,20 +578,39 @@ theorem topRuns_auth {block : BlockContext} {st : State} {bout : BlockOutput}
   have htr0 := transfer_bal (block := block) (st := st) (tx := tx) t hsg hadm _ hbal
   have hacp := authApply_eq ws (checkpoint block st a tx t)
   have hent : enterWith (atop block st a tx t ws dl) (atop block st a tx t ws dl).checkpoint =
-      .run (arunning block st a tx t ws dl) := by
+      aentryRes t pc (arunning block st a tx t ws dl) (atop block st a tx t ws dl) := by
     cases dl with
     | none =>
       have htr : (aframe block st a tx t ws).message.transfer (aframe block st a tx t ws).enteredWorld =
           .ok (aworld block st a tx t ws) := htr0
+      have hE : Frame.entered (aframe block st a tx t ws) (aframe block st a tx t ws).checkpoint
+          (aworld block st a tx t ws) = arunning block st a tx t ws none := by
+        simp only [arunning, Frame.entered, aframe, aentry, awarm, message, context]
+        rw [acp, hacp]
+        simp only [checkpoint, Message.initialCheckpoint, message, context, hsg, entryState,
+          Frame.enteredCreatedAccounts]
       unfold enterWith
       simp only [atop] at htr ⊢
       rw [htr]
-      simp only [arunning, Frame.entered, aframe, aentry, awarm, Message.initialCheckpoint,
-        message, context, Bool.not_false, Bool.true_and, decide_eq_true_eq, hpre, ite_false]
-      rw [acp, hacp]
-      simp only [checkpoint, Message.initialCheckpoint, message, context, hsg, entryState,
-        Frame.enteredCreatedAccounts]
+      dsimp only
+      rw [hE]
+      have hca : (aframe block st a tx t ws).message.codeAddress = some t := rfl
+      have hdp : (aframe block st a tx t ws).message.disablePrecompiles = false := rfl
+      have hbk : (aframe block st a tx t ws).message.context.block = block := rfl
+      simp only [hca, hdp, hbk, Bool.not_false, Bool.true_and]
+      cases pc with
+      | false =>
+        have hp : ¬ block.rules.isPrecompile t := fun h => by simpa using hpc.mpr ⟨rfl, h⟩
+        simp only [hp, decide_false, Bool.false_eq_true, ite_false, aentryRes]
+      | true =>
+        have hp : block.rules.isPrecompile t := (hpc.mp rfl).2
+        simp only [hp, decide_true, ite_true, aentryRes, atop]
     | some d =>
+      have hpc' : pc = false := by
+        cases pc with
+        | false => rfl
+        | true => exact absurd (hpc.mp rfl).1 (by simp)
+      subst hpc'
       have htr : (adframe block st a tx t d ws).message.transfer (adframe block st a tx t d ws).enteredWorld =
           .ok (aworld block st a tx t ws) := htr0
       unfold enterWith
@@ -580,7 +618,7 @@ theorem topRuns_auth {block : BlockContext} {st : State} {bout : BlockOutput}
       rw [htr]
       have hca : (adframe block st a tx t d ws).message.codeAddress = some d := rfl
       have hdp : (adframe block st a tx t d ws).message.disablePrecompiles = true := rfl
-      simp only [hca, hdp, Bool.not_true, Bool.false_and, Bool.false_eq_true, ite_false]
+      simp only [hca, hdp, Bool.not_true, Bool.false_and, Bool.false_eq_true, ite_false, aentryRes]
       simp only [arunning, Frame.entered, adframe, adentry, aentry, awarm, dcontext,
         Frame.State.addAccessedAddress, Frame.State.withSubstate, Substate.addAccessedAddress]
       rw [acp, hacp]
@@ -589,10 +627,17 @@ theorem topRuns_auth {block : BlockContext} {st : State} {bout : BlockOutput}
   have hf : (⟨(atop block st a tx t ws dl).message, (atop block st a tx t ws dl).checkpoint⟩ : Frame) =
       atop block st a tx t ws dl := rfl
   rw [hf, hent]
-  show Except.map _ (Except.map _ (Frame.run (arunning block st a tx t ws dl) >>=
-      settle (atop block st a tx t ws dl))) = Except.map _ (Frame.run (arunning block st a tx t ws dl) >>=
-      settle (atop block st a tx t ws dl))
-  cases (Frame.run (arunning block st a tx t ws dl) >>= settle (atop block st a tx t ws dl)) <;> rfl
+  cases pc with
+  | false =>
+    show Except.map _ (Except.map _ (Frame.run (arunning block st a tx t ws dl) >>=
+        settle (atop block st a tx t ws dl))) = Except.map _ (Frame.run (arunning block st a tx t ws dl) >>=
+        settle (atop block st a tx t ws dl))
+    cases (Frame.run (arunning block st a tx t ws dl) >>= settle (atop block st a tx t ws dl)) <;> rfl
+  | true =>
+    show Except.map _ (Except.map _ (runPrecompile (arunning block st a tx t ws dl) t >>=
+        settle (atop block st a tx t ws dl))) = Except.map _ (runPrecompile (arunning block st a tx t ws dl) t >>=
+        settle (atop block st a tx t ws dl))
+    cases (runPrecompile (arunning block st a tx t ws dl) t >>= settle (atop block st a tx t ws dl)) <;> rfl
 
 #assert_std_axioms authApply_eq atop_facts topRuns_auth
 

@@ -33,7 +33,7 @@ namespace Dreggference.Evm.TxTreeStmt
 open Jaune
 open Dreggference.Evm.BlockLog Dreggference.Evm.TxEnvelope Dreggference.Evm.Sym Dreggference.Evm.StateTrie
 open Dreggference.Evm.TxAuth (Auths AuthW authAcc authR authR_nil authSnd authSnd_nonce Written acp aworld
-  arunning atop atop_facts topRuns_auth authLoop authApply_getCode authApply_balance transfer_bal acctW_of_view)
+  arunning aexit atop atop_facts topRuns_auth authLoop authApply_getCode authApply_balance transfer_bal acctW_of_view)
 set_option autoImplicit false
 
 /-! ## Account words the envelope writes -/
@@ -95,30 +95,32 @@ holds no storage. -/
 def SweepOk (l : List Address) (w : State) : Prop :=
   ∀ x ∈ l, (w.get x).isEmpty → ∀ k, (w.get x).storage.get k = 0
 
-/-- What the top-level frame's run is, for a view `g` its accesses replay to. -/
+/-- What the top-level frame's run is, for a view `g` its accesses replay to: its code's run, or,
+for a precompile target (`pc`), the precompile's (`TxAuth.aexit`). -/
 def RootEnd.Holds (block : BlockContext) (st : State) (a : Transaction.Admitted) (tx : Jaune.Transaction)
-    (t : Address) (g : Key → Val) (dl : Option Address) (ws : List AuthW) : RootEnd → Prop
+    (t : Address) (g : Key → Val) (dl : Option Address) (ws : List AuthW) (pc : Bool) : RootEnd → Prop
   | .finished gl rf L => ∃ out e,
-      Frame.run (arunning block st a tx t ws dl) = .ok (.finished out e) ∧
+      aexit t pc (arunning block st a tx t ws dl) = .ok (.finished out e) ∧
       view e.world.state = g ∧ e.machine.gasLeft = gl ∧ e.substate.refund = (rf : Int) ∧
       e.substate.logs = L ∧ e.substate.selfDestructs.toList = [] ∧
       SweepOk (e.recordTouch block.rules true t).substate.touchedAccounts.toList e.world.state
   | .reverted gl => ∃ out e,
-      Frame.run (arunning block st a tx t ws dl) = .ok (.reverted out e) ∧ e.machine.gasLeft = gl
-  | .halted => ∃ reason e, Frame.run (arunning block st a tx t ws dl) = .ok (.halted reason e)
+      aexit t pc (arunning block st a tx t ws dl) = .ok (.reverted out e) ∧ e.machine.gasLeft = gl
+  | .halted => ∃ reason e, aexit t pc (arunning block st a tx t ws dl) = .ok (.halted reason e)
 
 /-- **What a transaction's top-level frame does, on every state.** For every state the transaction
 is admitted on (with an admission meeting `A`) whose target `t` (or, for a target that delegates,
 the delegate `d`: `dl = some d`) has the code `code`, and every view `g` the frame's accesses `evs`
 replay to from the view of the frame's entry world, the frame ends as `o` says. The frame runs
 from the world after a set-code transaction's authorization tuples `ws` (`TxAuth.arunning`: the
-authorities warm, the applied delegations written; none for any other transaction). -/
+authorities warm, the applied delegations written; none for any other transaction). For a
+precompile target (`pc`) Jaune runs the precompile at the frame's entry instead of code. -/
 def RootRuns (block : BlockContext) (tx : Jaune.Transaction) (t : Address) (code : ByteArray)
     (A : Transaction.Admitted → Prop) (evs : List Acc) (o : RootEnd) (dl : Option Address := none)
-    (ws : List AuthW := []) : Prop :=
+    (ws : List AuthW := []) (pc : Bool := false) : Prop :=
   ∀ (st : State) (bout : BlockOutput) (index : Nat) (a : Transaction.Admitted) (g : Key → Val),
     ¬ Collision → Transaction.admit block st bout tx index = .ok a → A a → st.getCode (dl.getD t) = code →
-    Acc.steps (view (aworld block st a tx t ws).state) evs = some g → o.Holds block st a tx t g dl ws
+    Acc.steps (view (aworld block st a tx t ws).state) evs = some g → o.Holds block st a tx t g dl ws pc
 
 /-- **The transaction's accesses on the block's view**: preparation, the target's account, the
 top-level frame (value transfer, then the frame's accesses), the refund and the fee. `S`, `T`, `Sf`,
@@ -301,7 +303,8 @@ theorem getCode_of_view (hc : ¬ Collision) {st : State} {x : Address} {W : Acct
   exact code_eq_of_kec h0 hc
 
 /-- **A transaction that runs code inhabits `TxStmt`**, the target's own code or the code its
-designator delegates to, after a set-code transaction's authorization tuples. For a top-level
+designator delegates to, or the precompile at the target (`pc`), after a set-code transaction's
+authorization tuples. For a top-level
 frame that runs as `o` says on every state (`RootRuns`), with the transaction's accesses (`txAcc`:
 preparation, the tuples' reads and writes, the target's account, the delegate's when `dl` names
 one, the frame with its value transfer, the refund and the fee) consistent in themselves with net
@@ -327,7 +330,8 @@ delegate's, whose code hash `D` holds; `hne`, that the value transfer leaves the
 words, the authorities' signature recovery from the signature circuit, and the authorities' words,
 which the transaction reads after preparation), `hen`, that the fork admits them, and `hnt`, `hnd`,
 that neither the target nor the delegate is an authority a tuple writes (comparisons of
-addresses); `hsg`, `hto`, `hpre`, the fork and the transaction's decoding; `hSf`, `hCf`, that the
+addresses); `hsg`, `hto`, the fork and the transaction's decoding; `hpc`, that `pc` says whether the target is
+a precompile Jaune runs (a read of the fork's precompile list); `hSf`, `hCf`, that the
 sender and the coinbase are not empty after settlement (checks on words); `hdep`, that the frame's
 published logs that are deposit events of the deposit contract parse (`BlockLog.depOf`, a
 computation on the published words; `depOf_none` when none is). -/
@@ -339,14 +343,14 @@ def rootCore {block : BlockContext} {tx : Jaune.Transaction} (snd t : Address)
     (hsk : Auths block.chainId tx.authorizationList ws)
     (hen : tx.authorizationList ≠ [] → block.rules.delegationEnabled = true)
     (hnt : ¬ Written ws t) (hnd : ∀ d D, dl = some (d, D) → ¬ Written ws d)
-    (hpre : ¬ block.rules.isPrecompile t)
+    (pc : Bool) (hpc : pc = true ↔ dl = none ∧ block.rules.isPrecompile t)
     (hne : C.size ≠ 0 ∨ (tx.value.toU256 ≠ 0 → (credit T tx.value.toU256).balance ≠ 0))
     (hdelC : block.rules.delegatedCodeAddress C = dl.map Prod.fst) (hTc : T.code = kec C.data.toList)
     (hcode : match dl with | none => C = code | some (_, D) => D.code = kec code.data.toList)
     (hadmit : ∀ (st : State) (bout : BlockOutput), ¬ Collision → m.Holds bout →
       acctW (st.get snd) = S → ∃ a, Transaction.admit block st bout tx m.txs = .ok a ∧
         a.sender = snd ∧ a.effectiveGasPrice = p ∧ A a)
-    (hR : RootRuns block tx t code A evs o (dl.map Prod.fst) ws)
+    (hR : RootRuns block tx t code A evs o (dl.map Prod.fst) ws pc)
     (hnet : Acc.net (txAcc block tx snd t p S T Sf Cf evs o (delAcc dl) ws) = some (reads, writes))
     (hSf : credit Sf (o.left block.rules tx.gasLimit (Transaction.intrinsicGas block.rules tx 0).2
       (authR block.rules ws) * p).toU256 ≠ emptyW)
@@ -405,7 +409,7 @@ def rootCore {block : BlockContext} {tx : Jaune.Transaction} (snd t : Address)
         cases dl with
         | none => cases hd
         | some dD => obtain ⟨d', D⟩ := dD; cases hd; exact hnd _ D rfl)
-      hdelA hpre hadm
+      hdelA (pc := pc) (by rw [hpc, Option.map_eq_none_iff]) hadm
     have htf := atop_facts block st a tx t ws (dl.map Prod.fst)
     -- the frame's entry
     obtain ⟨g0, hx0, hev⟩ := Option.bind_eq_some_iff.mp (by rw [← steps_append]; exact hfr)
@@ -477,6 +481,14 @@ def rootCore {block : BlockContext} {tx : Jaune.Transaction} (snd t : Address)
         simp only [hap] at hvCf hSf hCf ⊢
         rw [view_settle hc hvSf hvCf hSf hCf]
 
+theorem delegated_none {rules : ForkRules} {code : ByteArray} (hdel : ¬ isValidDelegation code) :
+    rules.delegatedCodeAddress code = none := by
+  simp only [ForkRules.delegatedCodeAddress]
+  split
+  · unfold getDelegatedCodeAddress
+    rw [ite_eq_right_of_eq_false _ _ (eq_false hdel)]
+  · rfl
+
 /-- **A transaction that runs its target's own code inhabits `TxStmt`**: `rootCore` with no
 delegate. Who discharges the hypotheses: as in `rootCore`; `hdel`, that the target's code is not a
 delegation designator. -/
@@ -498,15 +510,9 @@ def rootStmt {block : BlockContext} {tx : Jaune.Transaction} (snd t : Address)
     (hdep : depOf o.logs m.deps = .ok D') :
     TxStmt block tx m.txs :=
   rootCore snd t code code none [] m p S T Sf Cf evs o A reads writes D' hsg hto (by rw [hauth]; exact .nil)
-    (fun h => absurd hauth h) (fun ⟨_, h, _⟩ => by cases h) (fun _ _ _ ⟨_, h, _⟩ => by cases h) hpre hne
-    (by
-      show block.rules.delegatedCodeAddress code = none
-      simp only [ForkRules.delegatedCodeAddress]
-      split
-      · unfold getDelegatedCodeAddress
-        rw [ite_eq_right_of_eq_false _ _ (eq_false hdel)]
-      · rfl)
-    hTc rfl hadmit hR hnet (by rw [authR_nil]; exact hSf) (by rw [authR_nil]; exact hCf) hdep
+    (fun h => absurd hauth h) (fun ⟨_, h, _⟩ => by cases h) (fun _ _ _ ⟨_, h, _⟩ => by cases h) false
+    ⟨fun h => (by cases h), fun ⟨_, h⟩ => absurd h hpre⟩ hne
+    (delegated_none hdel) hTc rfl hadmit hR hnet (by rw [authR_nil]; exact hSf) (by rw [authR_nil]; exact hCf) hdep
 
 /-- **A call to a target that delegates its code inhabits `TxStmt`** (EIP-7702): `rootCore` with
 the delegate `d`, whose account words `D` the transaction reads; the frame runs `d`'s code `code`
@@ -531,7 +537,8 @@ def delStmt {block : BlockContext} {tx : Jaune.Transaction} (snd t d : Address)
     (hdep : depOf o.logs m.deps = .ok D') :
     TxStmt block tx m.txs :=
   rootCore snd t C code (some (d, D)) [] m p S T Sf Cf evs o A reads writes D' hsg hto (by rw [hauth]; exact .nil)
-    (fun h => absurd hauth h) (fun ⟨_, h, _⟩ => by cases h) (fun _ _ _ ⟨_, h, _⟩ => by cases h) hpre
+    (fun h => absurd hauth h) (fun ⟨_, h, _⟩ => by cases h) (fun _ _ _ ⟨_, h, _⟩ => by cases h) false
+    ⟨fun h => (by cases h), fun ⟨h, _⟩ => (by cases h)⟩
     (.inl fun h => by
       have : block.rules.delegatedCodeAddress C = none := by
         simp only [ForkRules.delegatedCodeAddress, getDelegatedCodeAddress, isValidDelegation, h,
@@ -540,8 +547,64 @@ def delStmt {block : BlockContext} {tx : Jaune.Transaction} (snd t d : Address)
       rw [hdelC] at this; cases this)
     hdelC hTc hDc hadmit hR hnet (by rw [authR_nil]; exact hSf) (by rw [authR_nil]; exact hCf) hdep
 
+/-- **A call to a precompile inhabits `TxStmt`**: `rootCore` with the precompile Jaune runs at
+the frame's entry (`pc`, `TxAuth.aexit`). The frame hypothesis `hR` is `RootRuns`' form for the
+precompile in place of code: on every admitted state on whose entry view the accesses `evs` replay
+(for a precompile that reads no state, the target's words at entry, as `emptyRuns` reads them), the
+precompile's run ends as `o` says, with its gas left, no refund and no logs. Who discharges the
+hypotheses: `hR`, a circuit per precompile (none is built); `hpre`, that the target is one of the
+fork's precompiles (a read of the fork's list); `hdel`, `hTc`, that the target's code `C`, which
+the precompile does not run, is not a designator and has the published hash; the rest as in
+`rootStmt`. -/
+def preStmt {block : BlockContext} {tx : Jaune.Transaction} (snd t : Address)
+    (C : ByteArray) (m : OutW) (p : Nat) (S T Sf Cf : AcctW) (evs : List Acc) (o : RootEnd)
+    (A : Transaction.Admitted → Prop) (reads writes : List (Key × Val)) (D' : Bytes)
+    (hsg : block.rules.stateGas = none) (hto : tx.type.to? = some t)
+    (hauth : tx.authorizationList = []) (hpre : block.rules.isPrecompile t)
+    (hne : C.size ≠ 0 ∨ (tx.value.toU256 ≠ 0 → (credit T tx.value.toU256).balance ≠ 0))
+    (hdel : ¬ isValidDelegation C) (hTc : T.code = kec C.data.toList)
+    (hadmit : ∀ (st : State) (bout : BlockOutput), ¬ Collision → m.Holds bout →
+      acctW (st.get snd) = S → ∃ a, Transaction.admit block st bout tx m.txs = .ok a ∧
+        a.sender = snd ∧ a.effectiveGasPrice = p ∧ A a)
+    (hR : RootRuns block tx t C A evs o none [] true)
+    (hnet : Acc.net (txAcc block tx snd t p S T Sf Cf evs o) = some (reads, writes))
+    (hSf : credit Sf (o.left block.rules tx.gasLimit (Transaction.intrinsicGas block.rules tx 0).2 * p).toU256 ≠ emptyW)
+    (hCf : credit Cf (o.used block.rules tx.gasLimit (Transaction.intrinsicGas block.rules tx 0).2 *
+      (p - block.baseFeePerGas)).toU256 ≠ emptyW)
+    (hdep : depOf o.logs m.deps = .ok D') :
+    TxStmt block tx m.txs :=
+  rootCore snd t C C none [] m p S T Sf Cf evs o A reads writes D' hsg hto (by rw [hauth]; exact .nil)
+    (fun h => absurd hauth h) (fun ⟨_, h, _⟩ => by cases h) (fun _ _ _ ⟨_, h, _⟩ => by cases h) true
+    ⟨fun _ => ⟨rfl, hpre⟩, fun _ => rfl⟩ hne (delegated_none hdel) hTc rfl hadmit hR hnet
+    (by rw [authR_nil]; exact hSf) (by rw [authR_nil]; exact hCf) hdep
+
+/-- A call to the identity precompile on the sample state, with an admission built by hand (the
+sample's signature is for another target): the precompile's exit, run at the frame's entry
+(`aexit`), finishes with the call data as output, and `Transaction.settle` of Jaune's `TopLevel.run`
+of the prepared input uses the gas `RootEnd.used` computes from that exit's gas left. -/
+def preSampleTx : Jaune.Transaction :=
+  { sampleTx with gasLimit := 30000, data := [1, 2, 3, 4],
+                  type := .eip1559 31337 1000000000 2000000000 (some 4) [] }
+
+def preSampleA : Transaction.Admitted :=
+  ⟨BlockOutput.init, sampleSender, 1875000000, [], 0, 21064, 21160⟩
+
+#guard (Transaction.intrinsicGas sampleBlock.rules preSampleTx 0) == (21064, 21160)
+
+#guard decide (sampleBlock.rules.isPrecompile 4) &&
+  match aexit 4 true (arunning sampleBlock sampleState preSampleA preSampleTx 4 [] none),
+      TopLevel.run (prepared sampleBlock sampleState preSampleA preSampleTx 4).input with
+  | .ok (.finished out e), .ok res =>
+    out == [1, 2, 3, 4] && e.machine.gasLeft == 30000 - 21064 - 18 &&
+    match Transaction.settle preSampleA (prepared sampleBlock sampleState preSampleA preSampleTx 4) preSampleTx 0 res with
+    | .ok (r, _) => r.gasSettlement.gasUsed ==
+        (RootEnd.finished e.machine.gasLeft 0 e.substate.logs).used sampleBlock.rules 30000 21160 &&
+        r.receipt.2.status
+    | .error _ => false
+  | _, _ => false
+
 #assert_std_axioms view_addBalance view_charged view_erase_empty view_sweep view_settle sweepOk_settle rootCore
-  rootStmt delStmt
+  rootStmt delStmt preStmt
 
 /-! ## A target without code -/
 

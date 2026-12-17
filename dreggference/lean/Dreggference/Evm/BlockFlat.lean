@@ -23,6 +23,7 @@ The forms, by operation (each a `BlockLog.OpStmt`, the transactions' through `Tx
 | a call that runs code | `TxTreeStmt.rootStmt`, `treeStmt` (a call tree), `TxCallStmt.callStmt` (a frame circuit) |
 | a set-code call, its tuples skipped or applied to a nonempty authority other than the target and delegate | `TxTreeStmt.rootCore` with `TxAuth.Auths` |
 | a call to a delegating target (EIP-7702) | `TxTreeStmt.delStmt` |
+| a call to a precompile | `TxTreeStmt.preStmt` (`rootCore` with `pc`; its `RootRuns` is the precompile's run) |
 | a call to a codeless target | `TxTreeStmt.noCodeStmt`, `TxPlainTmpl.plainStmt`, `tmplStmt`, `tmplStmt_legacy` |
 | withdrawals | `BlockLog.withdrawalsStmt` with `Q := m.Holds` (`OutW.Holds.withWd`) |
 | deposit requests | `SysStmt.depositStmt` (no hypothesis) |
@@ -92,7 +93,9 @@ who discharges it:
     `frameRuns_rootRuns`; one frame, WETH9's `transfer` instantiated), or a call tree
     (`TxTreeStmt.treeStmt`, whose `hdet` on every admitted state no theorem yet discharges: the
     call tree's determinism in its reads and its gas as a constrained word); none for a codeless
-    target (`TxTreeStmt.emptyRuns` is proved); for a delegating target, the delegate's frame;
+    target (`TxTreeStmt.emptyRuns` is proved); for a delegating target, the delegate's frame; for
+    a precompile target (`preStmt`), the precompile's run at entry, a circuit per precompile (none
+    built);
   - admission, `hadmit`, over every state with the sender's words and every block output holding
     the chained words: `TxEnvelope.admit_eip1559`, `TxPlainCircuit.admit_legacy` and (Berlin on)
     `TxAdmit.admit_eip2930`, `TxAdmit.admit_eip4844`, `TxAdmit.admit_eip7702`, from checks on words
