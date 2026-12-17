@@ -99,7 +99,7 @@ export function mountDesk(root: HTMLElement): () => void {
       h("div", { class: "bn-row dk-also" }, h("span", { class: "bn-label" }, "Also bundled"), finality)),
     verifyLog.el,
     h("footer", {},
-      h("span", {}, ...proofRecords.filter(r => r.status !== "browser").slice(0, 2).flatMap((r, i) => [i ? " · " : "", r.short + ": " + r.headline])),
+      h("span", {}, ...proofRecords.filter(r => r.status === "recorded").slice(0, 2).flatMap((r, i) => [i ? " · " : "", r.short + ": " + r.headline])),
       h("a", { href: "#proofs" }, "Every proof artifact →")));
 
   // Ledger feed.

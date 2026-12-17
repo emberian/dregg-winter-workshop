@@ -14,10 +14,12 @@ import { flows, paymentBatch } from "./flows/records";
 import { cases, reserveSplit } from "./flows/recovery";
 import { offerObject, type Inspectable } from "./image";
 import { decodeSolanaOrder } from "./solana-opening";
+import { captured } from "./site";
 
 export function coverage(flow: Flow, run: Run): string {
   switch (flow.id) {
-    case "swap": return "Includes the Devnet transaction, proof, verification key and upload history.";
+    case "swap": return captured("swap") ? "Includes the recorded transaction, its proofs, verification keys and upload history."
+      : "No swap was recorded on this deployment; there is nothing to include.";
     case "recursion": return "Includes the complete SSP1 frame, payment book and replayed final frontier.";
     case "interchain": return run.id.startsWith("sol-")
       ? "Includes a separate Osaka test capture with public proof, orders, headers and checkpoint. The recorded bank run has no archived proof here."
