@@ -25,8 +25,8 @@ the header names (`qpEntryMerged_fieldP`, `opening_fieldP`), the record of the r
 status `0` (`opening_fin`), the rounds' messages and coins are the arena's at the field shape's
 offsets (`roundsAt_coins`, from the coin positions `coinPos_fold`, `coinPos_tail`), and
 `obligations_sumcheck` proves `sumcheckOk` from the derivation and the three advice values, which
-`TransparentOpeningSound.Obligations` holds (`sig`, `w`) and `TransparentOpeningFe.obligations_fe`
-proves (`fe`). -/
+`TransparentOpeningSig.obligations_sig`, `TransparentOpeningFe.obligations_fe` and
+`TransparentOpeningW.obligations_w` prove from the derivation. -/
 
 namespace PanZk.Zkvm.TransparentOpeningField
 
