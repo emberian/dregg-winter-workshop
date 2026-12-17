@@ -239,12 +239,13 @@ def shapeChecked (r : Row) (p : TxPlan) : Bool :=
     p.offsets.innerRoots.length == r.folds.length - 1 && p.offsets.terms.length == Dsig.Spine.BinPcsVerify.totalFolds r
 
 /-- **What the emitter decides of the opening's query phase**, on its row and plan: there is a
-stage, the folds of the stages are the row's fold rounds and each folds at least one variable; every stage's tree
+stage, the folds of the stages are the row's fold rounds and each folds from `1` to `56` variables (a
+fiber's `2 ^ (k - 1)` cells are addressed by a 64-bit shift, `leaf0Src`); every stage's tree
 has a height from `1` to `56` (a leaf's index and its tree byte share no bit of the address word,
 `leafAddrWord`); the plan samples the row's queries, at least one; the query list's cells fit
 below `2 ^ 64` (`SemVmTranscriptSound.q_chain_sound`). -/
 def queryChecked (r : Row) (p : TxPlan) : Bool :=
-  !r.folds.isEmpty && r.folds.sum == Dsig.Spine.BinPcsVerify.totalFolds r && r.folds.all (1 ≤ ·) &&
+  !r.folds.isEmpty && r.folds.sum == Dsig.Spine.BinPcsVerify.totalFolds r && r.folds.all (fun k => 1 ≤ k && k ≤ 56) &&
     (qpStages r p).all (fun st => 1 ≤ st.h && st.h ≤ 56) && decide (0 < p.nq) && p.nq == r.queries &&
     decide (p.arena.qW + p.nq < 2 ^ 64) && decide (p.arena.pCell + p.nq < 2 ^ 64) &&
     decide (p.arena.sCell + p.nq + 1 < 2 ^ 64)
