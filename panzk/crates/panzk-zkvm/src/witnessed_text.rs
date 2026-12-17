@@ -31,6 +31,12 @@
 //! holes (`HoleAgrees realPrimitives`), and header-safe credentials. A verifier holding the
 //! template compares the public root with the digest of the template's layout.
 //!
+//! **The value commitment** ([`value_commit_program`], `witnessed_call_value_commit.sembook`, Lean
+//! `ValueCommit.commitBook`). Entry `commit_example` on `(pos, len)` runs `val_commit` on bytes
+//! `pos .. pos + len` of the stream at cell [`COMMIT_STREAM_CELL`] with the salt in cells `0, 1`,
+//! and returns the hash record of `TurboSHAKE256(salt ‖ run, 0x2A)[0..32]` as four little-endian
+//! words (Lean `commitBook_sound`). The request book runs the same two regions on committed holes.
+//!
 //! Rust holds no copy of the automaton or of the layout: the table comes out of the loaded book and
 //! the layout blocks out of Lean.
 
@@ -55,6 +61,14 @@ pub const REQUEST_EXAMPLE_LAYOUT: &[u8] = include_bytes!("../artifacts/sem_vm/wi
 /// The example's salts, 32 bytes a run in the layout's order (Lean `ReqExample.runSalts`): the
 /// system prompt's commitment salt, zeros for the runs that are not committed.
 pub const REQUEST_EXAMPLE_SALTS: &[u8] = include_bytes!("../artifacts/sem_vm/witnessed_call_request_example.salts");
+
+/// The Lean-emitted value commitment book (Lean `ValueCommit.commitBook`).
+pub const VALUE_COMMIT_SEMBOOK: &[u8] = include_bytes!("../artifacts/sem_vm/witnessed_call_value_commit.sembook");
+/// SHA-256 of [`VALUE_COMMIT_SEMBOOK`].
+pub const VALUE_COMMIT_SEMBOOK_SHA256: &str = "e739c38b5e8838848e4541a2abe66e136c24ca39837633738c88744ce87e0fd8";
+/// The cell where the value commitment book's stream starts (Lean `commitStreamBase`); its salt is
+/// in cells `0` and `1`.
+pub const COMMIT_STREAM_CELL: u64 = 16;
 
 /// The cell where the string-body check reads its transition table (Lean: the entry's `tb`).
 pub const TABLE_CELL: u64 = 0;
@@ -81,6 +95,14 @@ pub fn request_program() -> Result<SemVmProgram, SemVmError> {
         return Err(SemVmError::InvalidProgram("pinned Lean book 'witnessed_call_request' SHA-256 mismatch".into()));
     }
     SemVmProgram::from_lean_book_bytes(REQUEST_SEMBOOK)
+}
+
+/// Load the pinned value commitment book.
+pub fn value_commit_program() -> Result<SemVmProgram, SemVmError> {
+    if sha256_hex(VALUE_COMMIT_SEMBOOK) != VALUE_COMMIT_SEMBOOK_SHA256 {
+        return Err(SemVmError::InvalidProgram("pinned Lean book 'witnessed_call_value_commit' SHA-256 mismatch".into()));
+    }
+    SemVmProgram::from_lean_book_bytes(VALUE_COMMIT_SEMBOOK)
 }
 
 /// A layout's blocks from their little-endian bytes (four words a block).
