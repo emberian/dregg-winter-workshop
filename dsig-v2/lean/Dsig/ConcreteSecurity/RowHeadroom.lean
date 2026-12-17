@@ -8,7 +8,7 @@ Neither the hiding rank nor the cryptographic reductions are proved here. -/
 namespace Dsig.ConcreteSecurity.RowHeadroom
 set_option exponentiation.threshold 8192
 
-open BinZkPlan (qromEnvelopeAt)
+open Dsig.Spine (qromEnvelopeAt)
 open QuarterRowBound (projected credit height Plan)
 
 def width (q : Nat) := 384 + q + 16

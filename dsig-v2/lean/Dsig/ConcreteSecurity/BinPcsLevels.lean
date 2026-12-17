@@ -72,7 +72,7 @@ set_option exponentiation.threshold 8192
 
 open Dsig.ConcreteSecurity
 open Dsig.ConcreteSecurity.BinPcsPlan
-open Dsig.Spine (BinPcsShape binPcsRbrErrorPow binPcsQueryTerm classicalRomEnvelope qromEnvelope)
+open Dsig.Spine (BinPcsShape binPcsRbrErrorPow binPcsQueryTerm classicalEnvelopeAt qromEnvelopeAt)
 
 /-- A placeholder row for out-of-range reads. -/
 def noRow : Row := ⟨0, .classical128, 0, [], 0, 0, 0, 0, 0, 0⟩
@@ -197,10 +197,10 @@ def soundnessBits (lr : LevelRow) : Nat := lr.head.soundnessBits
 /-- The target's envelope at `k` challenge rounds (`Row.soundness`'s, by target). -/
 def envelope (t : Target) (k : Nat) (e : Frac) : Frac :=
   match t with
-  | .classical128 => classicalRomEnvelope e
-  | .qrom128 | .qrom148 => qromEnvelope k e
+  | .classical128 => classicalEnvelopeAt 384 e
+  | .qrom128 | .qrom148 => qromEnvelopeAt 64 k 384 e
   | .common128 => e
-  | .everyday80 => Row.everyday80Envelope k e
+  | .everyday80 => Row.everyday80Envelope 256 k e
 
 def soundness (lr : LevelRow) : Frac := envelope lr.target lr.challengeRounds lr.rbr
 
@@ -246,9 +246,9 @@ theorem levelOk_single {r : Row} (h : r.levelOk = true) : (⟨[r]⟩ : LevelRow)
   unfold soundness envelope
   rw [show (⟨[r]⟩ : LevelRow).target = r.target from rfl, challengeRounds_single]
   cases ht : r.target <;> simp only [ht] at h2 ⊢
-  · exact Frac.le_trans (Dsig.Spine.classicalRomEnvelope_mono hr) h2
-  · exact Frac.le_trans (Dsig.Spine.qromEnvelope_mono (Nat.le_refl _) hr) h2
-  · exact Frac.le_trans (Dsig.Spine.qromEnvelope_mono (Nat.le_refl _) hr) h2
+  · exact Frac.le_trans (Dsig.Spine.classicalEnvelopeAt_mono (Nat.le_refl _) hr) h2
+  · exact Frac.le_trans (Dsig.Spine.qromEnvelopeAt_mono (Nat.le_refl _) (Nat.le_refl _) (Nat.le_refl _) hr) h2
+  · exact Frac.le_trans (Dsig.Spine.qromEnvelopeAt_mono (Nat.le_refl _) (Nat.le_refl _) (Nat.le_refl _) hr) h2
   · exact Frac.le_trans hr h2
   · exact Frac.le_trans (Row.everyday80Envelope_mono hr) h2
 

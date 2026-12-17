@@ -84,7 +84,7 @@ theorem standard128_budget :
     319 * 2 ^ 128 < 2 ^ 137 ∧ 2 ^ 137 < p61 ^ 5 := by decide
 
 open Dsig.BinField Dsig.Piop.Ext5Field Dsig.ConcreteSecurity
-open Dsig.ConcreteSecurity.BinZkPlan (qromEnvelopeAt)
+open Dsig.Spine (qromEnvelopeAt)
 
 private def unpack (v : K m5) : Ext5 :=
   match v.val with

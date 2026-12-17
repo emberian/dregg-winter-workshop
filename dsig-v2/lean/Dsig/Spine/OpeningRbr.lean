@@ -9,7 +9,7 @@ may try many messages and coins for one round before going on. What carries inte
 soundness over is a *round-by-round* bound: a state function on transcript prefixes, false
 (doomed) on a false statement, such that from every doomed prefix and **whatever message the prover
 sends next**, few coins of the round make it live, and an accepting transcript is live. With it the
-Fiat–Shamir error is at most `t · ε_rbr` plus the hash terms (`Dsig.Spine.classicalRomEnvelope`).
+Fiat–Shamir error is at most `t · ε_rbr` plus the hash terms (`Dsig.Spine.classicalEnvelopeAt`).
 
 * `FlipBound S state N err`: that bound, over every message, for rounds `0 .. N - 1` with coins in
   `S`. `Twist.rbr_count`'s `hflip` is the special case where the message is fixed by the coins.

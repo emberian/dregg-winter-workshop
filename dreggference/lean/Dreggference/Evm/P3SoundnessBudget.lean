@@ -21,6 +21,7 @@ namespace Dreggference.Evm.P3SoundnessBudget
 set_option autoImplicit false
 set_option exponentiation.threshold 512
 open Dsig.ConcreteSecurity Dsig.ConcreteSecurity.BinZkPlan Dsig.Piop
+open Dsig.Spine (qromEnvelopeAt classicalEnvelopeAt)
 
 inductive Relation where
   | s03 | exitP

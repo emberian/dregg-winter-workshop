@@ -22,8 +22,8 @@ model in `Dsig.Spine.Batch` is stated over.
 * the round-by-round error `binPcsRbrErrorPow` at `l` list members and `1024` claims (the most
   `bind_pcs_statement` accepts): `max(l (K - 1)/q, 319 l/q, 2 l/q, theta^t 2^-credit + mca/q^2)`;
 * the grinding credit: the full `powBits` classically, `⌊powBits / 2⌋` in the QROM;
-* `Classical128`: `classicalRomEnvelope` (`t eps + 4 t^2 / 2^384` at `t = 2^64`) at most `2^-128`;
-* `Qrom128`: `qromEnvelope k` (`slack (320 (t + k + 1)(t + k) eps + 6380 t^3 / 2^384)`) at most
+* `Classical128`: `classicalEnvelopeAt 384` (`t eps + 4 t^2 / 2^384` at `t = 2^64`) at most `2^-128`;
+* `Qrom128`: `qromEnvelopeAt 64 k 384` (`slack (320 (t + k + 1)(t + k) eps + 6380 t^3 / 2^384)`) at most
   `2^-128`, with `k = Row.challengeRounds`, the same function of the shape as
   `BinPcsParams::challenge_rounds_of`;
 * `Qrom148`: the same envelope at most `2^-148` (`accounting::meets_qrom_bits` at `148`).
@@ -46,7 +46,7 @@ namespace Dsig.ConcreteSecurity.BinPcsPlan
 set_option exponentiation.threshold 8192
 
 open Dsig.ConcreteSecurity
-open Dsig.Spine (BinPcsShape binPcsRbrErrorPow classicalRomEnvelope qromEnvelope)
+open Dsig.Spine (BinPcsShape binPcsRbrErrorPow classicalEnvelopeAt qromEnvelopeAt)
 
 /-- The security targets (`BinTarget::Classical128`, `BinTarget::Qrom128`, `BinTarget::Qrom148`).
 `qrom148` is the QROM target with `20` bits of headroom for a recursive `DagPcd` causal cone of at
@@ -160,36 +160,37 @@ def soundnessBits (r : Row) : Nat :=
   | .qrom148 => 148
   | .everyday80 => 80
 
-/-- `Everyday80`'s two envelopes at 32-byte digests, as one number against `2^-80`: the larger of
-the `[CDHZ25]` QROM envelope at `2^40` queries and the classical ROM envelope at `2^64` queries
-times `2^24` (so that it is at most `2^-80` exactly when the classical envelope is at most
-`2^-104`). -/
-def everyday80Envelope (k : Nat) (eps : Frac) : Frac :=
-  Frac.max (BinZkPlan.qromEnvelopeAt 40 k 256 eps)
-    (⟨2 ^ 24, 1, Nat.one_pos⟩ * BinZkPlan.classicalEnvelopeAt 256 eps)
+/-- `Everyday80`'s two envelopes at `digestBits`-bit digests (`256`: 32 bytes), as one number
+against `2^-80`: the larger of the `[CDHZ25]` QROM envelope at `2^40` queries and the classical ROM
+envelope at `2^64` queries times `2^24` (so that it is at most `2^-80` exactly when the classical
+envelope is at most `2^-104`). -/
+def everyday80Envelope (digestBits k : Nat) (eps : Frac) : Frac :=
+  Frac.max (Dsig.Spine.qromEnvelopeAt 40 k digestBits eps)
+    (⟨2 ^ 24, 1, Nat.one_pos⟩ * Dsig.Spine.classicalEnvelopeAt digestBits eps)
 
-theorem everyday80Envelope_mono {k : Nat} {e₁ e₂ : Frac} (he : e₁ ≤ e₂) :
-    everyday80Envelope k e₁ ≤ everyday80Envelope k e₂ := by
+theorem everyday80Envelope_mono {digestBits k : Nat} {e₁ e₂ : Frac} (he : e₁ ≤ e₂) :
+    everyday80Envelope digestBits k e₁ ≤ everyday80Envelope digestBits k e₂ := by
   unfold everyday80Envelope
   rw [Dsig.Tactics.SoundnessBound.Frac.max_le_iff]
   constructor
   · refine Frac.le_trans ?_ (Dsig.ConcreteSecurity.Whir.Frac.le_max_left _ _)
-    unfold BinZkPlan.qromEnvelopeAt
+    unfold Dsig.Spine.qromEnvelopeAt
     apply Dsig.Spine.frac_mul_le_mul (Frac.le_refl _)
     exact Frac.add_le_add (Dsig.Spine.frac_mul_le_mul (Frac.le_refl _) he) (Frac.le_refl _)
   · refine Frac.le_trans ?_ (Dsig.ConcreteSecurity.Whir.Frac.le_max_right _ _)
     apply Dsig.Spine.frac_mul_le_mul (Frac.le_refl _)
-    unfold BinZkPlan.classicalEnvelopeAt
+    unfold Dsig.Spine.classicalEnvelopeAt
     exact Frac.add_le_add (Dsig.Spine.frac_mul_le_mul (Frac.le_refl _) he) (Frac.le_refl _)
 
-/-- The soundness error at `2^64` adversary queries for the row's target; at `common128`, the
-round-by-round error, with no envelope; at `everyday80`, `everyday80Envelope`. -/
+/-- The soundness error at `2^64` adversary queries for the row's target, its digests the target's
+width (`8 * Target.digestBytes` bits); at `common128`, the round-by-round error, with no envelope;
+at `everyday80`, `everyday80Envelope`. -/
 def soundness (r : Row) : Frac :=
   match r.target with
-  | .classical128 => classicalRomEnvelope r.rbr
-  | .qrom128 | .qrom148 => qromEnvelope r.challengeRounds r.rbr
+  | .classical128 => classicalEnvelopeAt (8 * r.target.digestBytes) r.rbr
+  | .qrom128 | .qrom148 => qromEnvelopeAt 64 r.challengeRounds (8 * r.target.digestBytes) r.rbr
   | .common128 => r.rbr
-  | .everyday80 => everyday80Envelope r.challengeRounds r.rbr
+  | .everyday80 => everyday80Envelope (8 * r.target.digestBytes) r.challengeRounds r.rbr
 
 /-- The shape limits of `BinPcsParams::new_with_schedule`, and at least one query. -/
 def shapeOk (r : Row) : Bool :=
@@ -260,8 +261,8 @@ theorem rounds_le_256_of_meets {r : Row} (h : r.meets = true) : 3 + r.shape.word
   omega
 
 theorem soundness_of_classical {r : Row} (h : r.target = .classical128) :
-    r.soundness = classicalRomEnvelope r.rbr := by
-  unfold soundness; rw [h]
+    r.soundness = classicalEnvelopeAt 384 r.rbr := by
+  unfold soundness; rw [h]; rfl
 
 theorem rbrBits_eq (r : Row) : r.rbrBits = r.openingBits + 8 := by
   unfold rbrBits openingBits; cases r.target <;> rfl
