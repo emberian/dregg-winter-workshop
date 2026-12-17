@@ -45,6 +45,7 @@ open PanZk.Bushel
 open PanZk.Bushel.Kit (W Name pubs joinStep)
 open PanZk.Zkvm.WordCompile
 open PanZk.Zkvm.CycleSound
+open PanZk.Zkvm.CycleLanes (Hashed)
 
 set_option autoImplicit false
 
@@ -158,7 +159,7 @@ theorem sound_join {pl pr : List (List W)} {p c : St} (invp : Sound pl p) (invc 
   · exact .inl ⟨none, own, m.same same⟩
   · exact .inr (made.same same)
 
-variable {start : List W → Prop}
+variable {start : List W → Prop} {h : List W → List W}
 
 /-- **Every capability a history can use has a lineage in that history.**
     Along any history of the registered relations, Steps of the compiled
@@ -167,7 +168,8 @@ variable {start : List W → Prop}
     the history published. -/
 theorem run_lineage (zeros : ∀ s, start s → s = List.replicate 36 0#64) {log : Log}
     {t : List W}
-    (h : Run (Relation cls.circuit cls.ports) (JoinRelation join.circuit join.ports) start log t) :
+    (hr : Run (Hashed.Relation h cls.circuit cls.ports cls.hashPorts)
+      (JoinRelation join.circuit join.ports) start log t) :
     ∃ st : St, t = st.cells ∧ Sound (pubs log) st :=
   join.tree_inv (fun log st => Sound (pubs log) st)
     (fun s hs => ⟨cls.vacant, (zeros s hs).trans cls.cells_vacant.symm,
@@ -176,7 +178,7 @@ theorem run_lineage (zeros : ∀ s, start s → s = List.replicate 36 0#64) {log
     (fun _ _ _ _ _ _ invp invc js => by
       obtain ⟨d, rfl⟩ := joined js
       exact sound_join invp invc d)
-    h
+    hr
 
 /-- **What an accepted exercise rests on.** On a state that satisfies
     `Sound` of the turns `ps`, an accepted exercise is by the holder of a
@@ -224,11 +226,11 @@ variable {A ι : Type} {L : Leaf} {H : Compress} {G : Combine} {keys : KeyList �
     `zeros`, which `CycleBase.base_constant` proves for a registration at
     `Start::Constant` of thirty-six zero words. -/
 theorem receipt_lineage
-    (res : Residual (Relation cls.circuit cls.ports) (JoinRelation join.circuit join.ports) L H G
-      keys play e)
+    (res : Residual (Hashed.Relation h cls.circuit cls.ports cls.hashPorts)
+      (JoinRelation join.circuit join.ports) L H G keys play e)
     (accepted : Decision keys e a f κ count coins)
-    (clean : ¬ Failure A (Relation cls.circuit cls.ports) (JoinRelation join.circuit join.ports)
-      L H G keys play κ count coins)
+    (clean : ¬ Failure A (Hashed.Relation h cls.circuit cls.ports cls.hashPorts)
+      (JoinRelation join.circuit join.ports) L H G keys play κ count coins)
     (zeros : ∀ s, e.start a s → s = List.replicate 36 0#64) :
     ∃ (log : Log) (st : St), log.size = PanZk.Zkvm.CycleCounter.value count ∧
       log.digest L H G = f.digest ∧ f.state = st.cells ∧ Sound (pubs log) st := by
