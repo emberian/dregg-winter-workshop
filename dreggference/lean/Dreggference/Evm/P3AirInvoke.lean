@@ -376,6 +376,70 @@ theorem invoke_spec (hR : HaltOk R) (hE : ∀ e, R (.error e)) (hRev : ∀ o, Is
 
 end Dsl
 
-#assert_std_axioms step_cases run_cases line_call invoke_spec
+/-! ## A child that writes no world -/
+
+/-- Every primitive of a statement is a push or an opcode that writes no world
+(`Tactics.isWorldPureCoreOp`); subroutine calls are checked at their bodies. Structural, so the
+kernel evaluates it on a compiled program. -/
+def opsPure : EvmStmt → Bool
+  | .skip => true
+  | .halt _ => true
+  | .prim (.pushBytes _) => true
+  | .prim (.coreOp op) => Tactics.isWorldPureCoreOp op
+  | .seq a b => opsPure a && opsPure b
+  | .ifNz a b => opsPure a && opsPure b
+  | .whileNz a b => opsPure a && opsPure b
+  | .callFn _ => true
+
+theorem opsPure_world (fns : Array EvmFn) (hf : fns.all (fun f => opsPure f.body) = true) :
+    ∀ rank stmt, opsPure stmt = true → Tactics.stmtWorldPure fns rank stmt = true := by
+  have hb : ∀ (i : Nat) (fn : EvmFn), fns[i]? = some fn → opsPure fn.body = true := fun i fn h => by
+    rw [Array.all_eq_true] at hf
+    obtain ⟨hi, e⟩ := Array.getElem?_eq_some_iff.mp h
+    have := hf i hi
+    rwa [e] at this
+  intro rank
+  induction rank using Nat.strongRecOn with
+  | ind rank ih =>
+    intro stmt
+    induction stmt with
+    | skip => intro _; simp [Tactics.stmtPureBy]
+    | halt _ => intro _; simp [Tactics.stmtPureBy]
+    | prim p => cases p <;> intro h <;> simp_all [Tactics.stmtPureBy, opsPure]
+    | seq a c iha ihc =>
+      intro h; simp only [opsPure, Bool.and_eq_true] at h
+      simp [Tactics.stmtPureBy, iha h.1, ihc h.2]
+    | ifNz a c iha ihc =>
+      intro h; simp only [opsPure, Bool.and_eq_true] at h
+      simp [Tactics.stmtPureBy, iha h.1, ihc h.2]
+    | whileNz a c iha ihc =>
+      intro h; simp only [opsPure, Bool.and_eq_true] at h
+      simp [Tactics.stmtPureBy, iha h.1, ihc h.2]
+    | callFn idx =>
+      intro _
+      cases rank with
+      | zero => simp [Tactics.stmtPureBy]
+      | succ r =>
+        unfold Tactics.stmtPureBy
+        split
+        · rename_i hlt
+          split
+          · rfl
+          · rename_i fn hget
+            exact ih idx hlt fn.body (hb idx fn hget)
+        · rfl
+
+/-- **A compiled program whose operations write no world keeps it**: a frame of it that finishes
+leaves the world it started in. -/
+theorem run_world {prog : EvmProg} {code : ByteArray} (hc : prog.compile = .ok code)
+    (hm : opsPure prog.main = true) (hf : prog.fns.all (fun f => opsPure f.body) = true)
+    {ctxC : CallContext} (hcode : ctxC.code = code) {sC : Frame.State} (hE : sC.machine.stack = [])
+    {o : Bytes} {x : Frame.State} (hrun : Frame.run ⟨0, ctxC, sC⟩ = .ok (.finished o x)) :
+    x.world = sC.world := by
+  have h := Tactics.jaune_run_worldPure hc (opsPure_world _ hf _ _ hm) ctxC hcode sC hE
+  rw [hrun] at h
+  exact h
+
+#assert_std_axioms step_cases run_cases line_call invoke_spec opsPure_world run_world
 
 end Dreggference.Evm.P3AirInvoke
