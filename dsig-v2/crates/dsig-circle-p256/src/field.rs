@@ -521,15 +521,31 @@ impl<const N: usize, P: MontParams<N>> MontFp<N, P> {
         sub_limbs(&P::MODULUS, &kk).0
     }
 
-    /// `1` if a nonzero square, `-1` if a non-square, `0` for zero.
+    /// `1` if a nonzero square, `-1` if a non-square, `0` for zero: the Jacobi symbol by the binary
+    /// algorithm (shifts and subtractions, no exponentiation).
     pub fn legendre(self) -> i32 {
-        if self.is_zero_const() {
-            return 0;
+        let mut a = self.to_canonical();
+        let mut n = P::MODULUS;
+        let mut t = 1i32;
+        let is_zero = |x: &[u64; N]| x.iter().all(|&l| l == 0);
+        while !is_zero(&a) {
+            while a[0] & 1 == 0 {
+                shr1(&mut a);
+                if matches!(n[0] & 7, 3 | 5) {
+                    t = -t;
+                }
+            }
+            if !limbs_ge_n(&a, &n) {
+                core::mem::swap(&mut a, &mut n);
+                if a[0] & 3 == 3 && n[0] & 3 == 3 {
+                    t = -t;
+                }
+            }
+            a = sub_limbs(&a, &n).0;
         }
-        let mut e = Self::modulus_minus(1);
-        shr1(&mut e);
-        let r = self.pow_limbs(&e);
-        if r == Self::ONE { 1 } else { -1 }
+        let mut one = [0u64; N];
+        one[0] = 1;
+        if n == one { t } else { 0 }
     }
 
     /// A square root (Tonelli–Shanks), `None` for non-squares.
