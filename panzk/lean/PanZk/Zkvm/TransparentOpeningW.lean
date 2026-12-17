@@ -1243,4 +1243,247 @@ theorem tri_colsW (E : Env) (rid wId : Nat) (fd : FdShape) (la : AdvLay) (tP : N
 
 #assert_std_axioms tri_colsW
 
+/-! ## The chain's sum is the model's `W` -/
+
+open Dsig.Spine.BinPcsVerifyEval (cAt_eq frobEval_eq prodT foldl_prodT)
+open Dsig.Spine.BinPcsVerify (wEvalOf frobEval frobCoeffs powersAlpha)
+
+theorem gSum_rsum (α : BinExt320) (wv : Nat) (rp zs : Nat → BinExt320) (w : BinExt320) (n : Nat) :
+    gSum α wv rp zs w n = rsum n fun i =>
+      CommRingOps.mul (CommRingOps.mul (sT α (i % 64)) (tT α (i % 5))) (wQ wv rp zs w i) := by
+  induction n with
+  | zero => unfold gSum; rw [List.range_zero, List.foldl_nil]; rfl
+  | succ n ih => rw [gSum_succ, ih]; rfl
+
+/-- Term `i`'s product is `w^(2^i)` times `Π_t (1 + r'_t + z_t^(2^i))` (`prodT`). -/
+theorem wQ_prodT (wv : Nat) (rp zs : Nat → BinExt320) (w : BinExt320) (i : Nat) :
+    wQ wv rp zs w i = CommRingOps.mul (Dsig.BinField.sqIter w i)
+      (prodT ((List.range wv).map fun t => CommRingOps.add CommRingOps.one (rp t))
+        ((List.range wv).map fun t => Dsig.BinField.sqIter (zs t) i)) := by
+  rw [← foldl_prodT (fun p (oz : BinExt320 × BinExt320) => CommRingOps.mul p (CommRingOps.add oz.1 oz.2))
+    (fun _ _ _ => rfl), List.zip_map', List.foldl_map]
+  rfl
+
+/-- **The sum of the `320` terms is `wEvalOf`** of one claim whose coordinates after the sixth are
+`zs` (`frobEval_eq`, `cAt_eq`). -/
+theorem wEvalOf_gSum (α η : BinExt320) (wv : Nat) (rpf zs : Nat → BinExt320) (cl : List BinExt320 × BinExt320)
+    (hcl : cl.1.drop 6 = (List.range wv).map zs) :
+    wEvalOf [cl] η α ((List.range wv).map rpf) = gSum α wv rpf zs CommRingOps.one 320 := by
+  show CommRingOps.add CommRingOps.zero
+    (frobEval (frobCoeffs (powersAlpha α)) ((List.range wv).map rpf) (cl.1.drop 6) CommRingOps.one) = _
+  rw [LawfulCommRing.zero_add, frobEval_eq, gSum_rsum, hcl]
+  refine rsum_congr' 320 fun i _ => ?_
+  rw [cAt_eq, wQ_prodT, List.map_map, List.map_map, LawfulCommRing.mul_comm (tT α (i % 5))]
+  rfl
+
+theorem cExt_append_ge (A B : List (BitVec 64)) (o : Nat) (h : A.length ≤ o) :
+    cExt (A ++ B) o = cExt B (o - A.length) := by
+  unfold cExt
+  congr 1
+  apply List.map_congr_left
+  intro j _
+  rw [getD_append_ge _ _ _ _ (by omega)]
+  congr 1
+  omega
+
+/-- The weight chain's first record: the point's coordinates after the sixth, the weight `1`, the
+zero sum, counter `0` and the codeword cell. -/
+theorem wStart (W : Nat → BitVec 64) (tP wv : Nat) (p : BitVec 64) (cs : List (BitVec 64))
+    (hcs : cs = ((List.range (5 * wv)).map fun j => W (tP + 30 + j)) ++
+      [1#64, 0#64, 0#64, 0#64, 0#64, 0#64, 0#64, 0#64, 0#64, 0#64, 0#64, p]) :
+    cs.getD (5 * wv + 10) 0#64 = 0#64 ∧ cs.getD (5 * wv + 11) 0#64 = p ∧
+      (∀ t < wv, cExt cs (5 * t) = extW W (tP + 5 * (6 + t))) ∧ cExt cs (5 * wv) = CommRingOps.one ∧
+      cExt cs (5 * wv + 5) = CommRingOps.zero := by
+  have hl : ((List.range (5 * wv)).map fun j => W (tP + 30 + j)).length = 5 * wv := by simp
+  subst hcs
+  refine ⟨?_, ?_, fun t ht => ?_, ?_, ?_⟩
+  · rw [getD_append_ge _ _ _ _ (by omega), hl, show 5 * wv + 10 - 5 * wv = 10 by omega]; rfl
+  · rw [getD_append_ge _ _ _ _ (by omega), hl, show 5 * wv + 11 - 5 * wv = 11 by omega]; rfl
+  · unfold cExt
+    rw [List.map_congr_left (g := fun j => W (tP + 5 * (6 + t) + j)) fun j hj => by
+      have hj := List.mem_range.mp hj
+      rw [getD_append_lt _ _ _ _ (by omega), PanZk.Zkvm.TransparentReplay.getD_map_range _ _ _ _ (by omega)]
+      congr 1
+      omega]
+    rfl
+  · rw [cExt_append_ge _ _ _ (by omega), hl, Nat.sub_self]
+    show BinExt320.ofWords 1 0 0 0 0 = CommRingOps.one
+    decide
+  · rw [cExt_append_ge _ _ _ (by omega), hl, show 5 * wv + 5 - 5 * wv = 5 by omega]
+    show BinExt320.ofWords 0 0 0 0 0 = CommRingOps.zero
+    decide
+
+#assert_std_axioms gSum_rsum wQ_prodT wEvalOf_gSum cExt_append_ge wStart
+
+/-! ## `W` from the derivation -/
+
+open PanZk.Zkvm.TransparentOpening (openingPlan claimWord bindProg bindPairs stateWord rootWord openingBook)
+open PanZk.Zkvm.TransparentEmit (Step Opening book bookChecked nRegions)
+open PanZk.Zkvm.TransparentDuplex (realSponge)
+open PanZk.Zkvm.TransparentOpeningSound (arenaProof coinsAt pfcOf advLay claimAt)
+open Dsig.ConcreteSecurity.BinPcsPlan (Row)
+
+/-- The opening's source after its stage regions and 3 field regions is `wSrc`. -/
+theorem openingBook_w (r : Row) (desc : List Nat) (o : Nat) :
+    (openingBook r desc o).srcs[3 + 2 * r.folds.length + 3]? = some (wSrc
+      (o + 3 + 2 * r.folds.length + 3) (fdShape r (openingPlan r))
+      ⟨2 ^ ((fcShape r (openingPlan r)).fv + (fcShape r (openingPlan r)).lir), (fdShape r (openingPlan r)).K⟩ {}) := by
+  unfold openingBook
+  show (List.set _ 0 _)[_]? = _
+  rw [List.getElem?_set_ne (by omega)]
+  unfold SemVmQueryPhase.vpBook
+  simp only [show (openingPlan r).encoding = .merged from rfl]
+  rw [List.getElem?_append_right (by
+    rw [List.length_append, TransparentOpeningEntry.flatMap_two_length, List.length_zipIdx,
+      TransparentOpeningEntry.qpStages_length]; simp)]
+  rw [List.length_append, TransparentOpeningEntry.flatMap_two_length, List.length_zipIdx,
+    TransparentOpeningEntry.qpStages_length]
+  simp only [List.length_cons, List.length_nil,
+    show 3 + 2 * r.folds.length + 3 - (0 + 1 + 1 + 1 + 2 * r.folds.length) = 3 by omega]
+  rfl
+
+/-- The opening's source after its stage regions and 4 field regions is `frobSrc`. -/
+theorem openingBook_frob (r : Row) (desc : List Nat) (o : Nat) :
+    (openingBook r desc o).srcs[3 + 2 * r.folds.length + 4]? = some (frobSrc
+      (o + 3 + 2 * r.folds.length + 4) (fdShape r (openingPlan r))
+      ⟨2 ^ ((fcShape r (openingPlan r)).fv + (fcShape r (openingPlan r)).lir), (fdShape r (openingPlan r)).K⟩ {}) := by
+  unfold openingBook
+  show (List.set _ 0 _)[_]? = _
+  rw [List.getElem?_set_ne (by omega)]
+  unfold SemVmQueryPhase.vpBook
+  simp only [show (openingPlan r).encoding = .merged from rfl]
+  rw [List.getElem?_append_right (by
+    rw [List.length_append, TransparentOpeningEntry.flatMap_two_length, List.length_zipIdx,
+      TransparentOpeningEntry.qpStages_length]; simp)]
+  rw [List.length_append, TransparentOpeningEntry.flatMap_two_length, List.length_zipIdx,
+    TransparentOpeningEntry.qpStages_length]
+  simp only [List.length_cons, List.length_nil,
+    show 3 + 2 * r.folds.length + 4 - (0 + 1 + 1 + 1 + 2 * r.folds.length) = 4 by omega]
+  rfl
+
+/-- **A field region's sources, from the emitter's check**: the book's sources with the id of the
+opening's source `3 + 2 · stages + j` are that source. -/
+theorem opening_srcAt (steps : List Step) (calls : List (Nat × Bool)) (op : Opening) (r : Row)
+    (desc : List Nat) (rootPos claimOff : Nat)
+    (hop : op = ⟨bindProg (bindPairs (TransparentEmit.drawnWords calls) rootPos claimOff r.bitVars
+      (stateWord r) (rootWord r) (claimWord r)), openingBook r desc (4 + nRegions steps), openingPlan r, r⟩)
+    (hchk : bookChecked steps calls op = true) (j : Nat) (X : SemSrc)
+    (hX : (openingBook r desc (4 + nRegions steps)).srcs[3 + 2 * r.folds.length + j]? = some X) :
+    ∀ src ∈ (book steps calls op).srcs, BitVec.ofNat 64 src.regionId =
+      BitVec.ofNat 64 (4 + nRegions steps + 3 + 2 * r.folds.length + j) → src = X := by
+  intro src hs hid
+  obtain ⟨-, -, -, -, -, -, -, -, hoc, hsize, -⟩ := TransparentDuplex.bookChecked_facts steps calls op hchk
+  rw [hop] at hoc hsize
+  obtain ⟨-, -, -, hids⟩ := TransparentOpeningEntry.openingChecked_facts _ _ _ _ hoc
+  have hb := TransparentOpeningEntry.book_opening_at steps calls op (by rw [hop]; exact hids) (by rw [hop]; exact hsize)
+  rw [List.getElem?_eq_some_iff] at hX
+  obtain ⟨hlt, e⟩ := hX
+  have := hb (3 + 2 * r.folds.length + j) (by rw [hop]; exact hlt) src hs
+    (by rw [show 4 + nRegions steps + (3 + 2 * r.folds.length + j) = 4 + nRegions steps + 3 + 2 * r.folds.length + j
+      by omega]; exact hid)
+  rw [this]
+  simp only [hop]
+  exact e
+
+#assert_std_axioms openingBook_w openingBook_frob opening_srcAt
+
+set_option maxHeartbeats 2000000 in
+/-- **The open lemma `w`, from the derivation**: the advice cell the sum-check's end reads as `W`
+holds `wEvalOf` of the arena's claim at the coins. The Frobenius region's record on the header's
+codeword cell derives with status `0` (`TransparentOpeningField.opening_fieldP`), so its run puts the
+tables `sT`, `tT` of the coin `alpha` in the advice (`tri_frobProg`). The claims region's lane `0`
+calls the weight region's first lane (`tri_colsW`) on the claim's coordinates after the sixth and
+the weight `1` (`wStart`); along the chain (`w_chain`) the advice cell holds the sum of the `320`
+terms, which is `wEvalOf` (`wEvalOf_gSum`), with the sum-check's coins the arena's
+(`TransparentOpeningField.roundsAt_coins`). Hypotheses as `TransparentOpeningEntry.opening_chain`'s. -/
+theorem obligations_w (steps : List Step) (calls : List (Nat × Bool)) (op : Opening) (r : Row)
+    (desc : List Nat) (rootPos claimOff : Nat)
+    (hop : op = ⟨bindProg (bindPairs (TransparentEmit.drawnWords calls) rootPos claimOff r.bitVars
+      (stateWord r) (rootWord r) (claimWord r)), openingBook r desc (4 + nRegions steps), openingPlan r, r⟩)
+    (hchk : bookChecked steps calls op = true)
+    (heap : BitVec 64 → BitVec 64 × BitVec 64) (r0 : SRec)
+    (hder : BookSem (book steps calls op) heap (realSponge 12 0x1F) r0)
+    (hreg : r0.region = 0#64) (hsel : r0.arg1 = 0#64) (hstatus : r0.status = 0#64) :
+    advVal heap (pfcOf r heap + BitVec.ofNat 64 (advLay r).w) =
+      wEvalOf [claimAt (heapStream heap 0#64) (claimWord r) 5 r.bitVars] (coinsAt r (heapStream heap 0#64)).eta
+        (coinsAt r (heapStream heap 0#64)).alpha ((coinsAt r (heapStream heap 0#64)).rs.map Prod.fst) := by
+  let fd := fdShape r (openingPlan r)
+  let W := heapStream heap 0#64
+  obtain ⟨-, -, -, -, -, -, -, -, hoc, -, -⟩ := TransparentDuplex.bookChecked_facts steps calls op hchk
+  rw [hop] at hoc
+  dsimp only at hoc
+  obtain ⟨-, hwv, htf, -, hsc, hte⟩ := TransparentOpeningField.openingChecked_field _ _ _ _ hoc
+  have haddr : claimWord r + 5 * r.bitVars + 5 < 2 ^ 64 ∧ ∀ o ∈ (openingPlan r).offsets.lanes, o + 320 < 2 ^ 64 :=
+    (TransparentOpeningField.openingChecked_field _ _ _ _ hoc).1
+  obtain ⟨-, -, hcrec, hfrec, -, -, -⟩ := TransparentOpeningField.opening_fieldP steps calls op r desc rootPos
+    claimOff hop hchk heap r0 hder hreg hsel hstatus
+  -- the Frobenius tables
+  obtain ⟨ff, fret, ffuel, hfrec⟩ := hfrec
+  have hfsrc := opening_srcAt steps calls op r desc rootPos claimOff hop hchk 4 _ (openingBook_frob r desc _)
+  obtain ⟨-, Ef, hEf, -, -, -, htrif⟩ := region_tri _ heap _ _ "binpcs_frob" 1 0 _
+    (fun src hs hid => (hfsrc src hs hid).trans (frobSrc_eq _ _ _ _)) _ hfrec rfl rfl
+  let Hf : Prop := ∀ i < 2 + 0, Ef.w i = ([pfcOf r heap, 0#64] ++ []).getD i 0#64
+  obtain ⟨_, _, _, ⟨hfrob, hfin⟩, -⟩ := htrif _ (fun _ _ _ => _ ∧ Hf)
+    (tri_frame Ef (tri_frobProg Ef fd (advLay r)) (fun _ _ => Hf) fun _ _ _ _ _ _ h => h)
+    fun hin => ⟨Nat.le_refl _, hin⟩
+  have hf0 : Ef.w 0 = pfcOf r heap := hfin 0 (by omega)
+  rw [hf0, hEf] at hfrob
+  -- the claims region's lane `0` and the chain's first record
+  obtain ⟨hcsrc, -⟩ := TransparentOpeningEntry.opening_cols steps calls op r desc rootPos claimOff hop hchk heap r0
+    hder hreg hsel hstatus
+  obtain ⟨cf, cret, cfuel, hcrec⟩ := hcrec
+  obtain ⟨-, -, hsh, -⟩ := TransparentOpeningEntry.opening_chain steps calls op r desc rootPos claimOff hop hchk heap r0
+    hder hreg hsel hstatus
+  have hne : (openingPlan r).offsets.lanes ≠ [] := by
+    intro h
+    simp [TransparentOpening.shapeChecked, h] at hsh
+  obtain ⟨hpp, -⟩ := TransparentOpeningField.fdShape_points r hne
+  obtain ⟨-, Ec, hEc, -, -, hcalls, htric⟩ := region_tri _ heap _ _ "binpcs_claims" 1 8 _ hcsrc _ hcrec rfl rfl
+  let Hc : Prop := ∀ i < 2 + 8, Ec.w i = ([0#64, BitVec.ofNat 64 fd.K] ++
+    [BitVec.ofNat 64 (fd.points.headD 0), BitVec.ofNat 64 (fd.lanes.headD 0), 1#64, 0#64, 0#64, 0#64, 0#64,
+      pfcOf r heap]).getD i 0#64
+  obtain ⟨_, _, _, ⟨hcall, hcin⟩, -⟩ := htric _ (fun _ _ _ => _ ∧ Hc)
+    (tri_frame Ec (tri_colsW Ec _ _ _ _ (claimWord r) (by have := haddr.1; omega) hpp)
+      (fun _ _ => Hc) fun _ _ _ _ _ _ h => h)
+    fun hin => ⟨⟨by rw [hin 2 (by omega), ← hpp]; rfl, Nat.le_refl _⟩, hin⟩
+  obtain ⟨wf, rep, hmem, hst⟩ := hcall
+  have hwrec := hcalls _ _ _ _ _ _ hmem
+  have hc0 : Ec.w 0 = 0#64 := hcin 0 (by omega)
+  have hc4 : Ec.w 4 = 1#64 := hcin 4 (by omega)
+  have hc5 : Ec.w 5 = 0#64 := hcin 5 (by omega)
+  have hc6 : Ec.w 6 = 0#64 := hcin 6 (by omega)
+  have hc7 : Ec.w 7 = 0#64 := hcin 7 (by omega)
+  have hc8 : Ec.w 8 = 0#64 := hcin 8 (by omega)
+  have hc9 : Ec.w 9 = pfcOf r heap := hcin 9 (by omega)
+  have hbv : 5 * fd.bitVars - 30 = 5 * fd.wv := by
+    show 5 * r.bitVars - 30 = 5 * (r.bitVars - 6)
+    omega
+  rw [hc0, hc4, hc5, hc6, hc7, hc8, hc9, hEc, hbv] at hwrec
+  -- along the chain
+  obtain ⟨g10, g11, gz, gw, gacc⟩ := wStart W (claimWord r) fd.wv (pfcOf r heap) _ rfl
+  have hwsrc := opening_srcAt steps calls op r desc rootPos claimOff hop hchk 3 _ (openingBook_w r desc _)
+  have hchain := w_chain _ heap _ _ fd (advLay r) hwsrc (pfcOf r heap) hfrob
+    (fun t => extW W (claimWord r + 5 * (6 + t))) CommRingOps.one _ hwrec rfl hst rfl (by show (0#64 : BitVec 64).toNat < 320; decide)
+    (by rw [g10]; rfl) g11 (fun t ht => gz t ht) gw gacc
+  dsimp only at hchain
+  rw [show (0#64 : BitVec 64).toNat = 0 from rfl, Nat.mul_zero, BitVec.add_zero] at hchain
+  -- the model
+  obtain ⟨hrsl, hrs⟩ := TransparentOpeningField.roundsAt_coins r heap htf hwv hsc hte
+  have hrp : (coinsAt r W).rs.map Prod.fst = (List.range fd.wv).map fun t => extW W (fd.rp t) := by
+    apply List.ext_getElem (by rw [List.length_map, List.length_map, List.length_range]; exact hrsl)
+    intro k h1 h2
+    simp only [List.length_map, List.length_range] at h1 h2
+    have := (hrs k h2).1
+    rw [List.getD_eq_getElem?_getD, List.getElem?_eq_getElem h1, Option.getD_some] at this
+    simp only [List.getElem_map, List.getElem_range]
+    exact this
+  have hcl : (claimAt W (claimWord r) 5 r.bitVars).1.drop 6 =
+      (List.range fd.wv).map fun t => extW W (claimWord r + 5 * (6 + t)) := by
+    apply List.ext_getElem (by simp [claimAt]; rfl)
+    intro k h1 h2
+    simp [claimAt]
+  rw [hchain, hrp, TransparentOpeningSig.coinsAt_alpha, wEvalOf_gSum _ _ _ _ _ _ hcl]
+
+#assert_std_axioms obligations_w
+
 end PanZk.Zkvm.TransparentOpeningW
