@@ -6,6 +6,7 @@ Research on inference with private linear operators, local nonlinear computation
 
 The [published survey](https://doi.org/10.5281/zenodo.25310651) freezes the earlier evidence. The following results belong to the next round.
 
+* **Does the table pay across prompts?** [One release, four fresh answers](reuse.md) certified two with the large dictionary and three with direct proofs. A separate pair-product construction reduces enrollment to 17,472 additional bytes for the two-case predicate.
 * **Can we reuse the new DCR and LPN construction?** [Part I cost and a 64-byte decision proof](hexagon.md) · [Full-trunk CPU comparison](dcr-setup.md#measured-follow-up-on-all-256-public-projections) · [Key derivation reuse](dcr-contract.md) · [Low-degree limits](dcr-basis.md).
 * **What can a block buy?** A [public compiler](observable-budget.md) reasons over 64 decisions together. A [128-byte OR proof](prefix-receipt.md) checks that one registered set of signs suffices for the entire answer on both archived reranker fixtures. It can decline valid releases. A 192-byte variant admits more. The [live experiment](prefix-receipt.md#held-out-results) recorded one acceptance and one abstention on two held-out test releases. The stock trunk remains public and requires replay.
 * **How much does the encrypted buyer retain?** [Compact window](phase32.md) · [Machine-word recovery theorem](phase32-lean.md). The encrypted-input experiment uses stock public projections. It does not rely on a secret adapter.

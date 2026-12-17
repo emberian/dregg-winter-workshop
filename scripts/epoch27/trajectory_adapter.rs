@@ -1,4 +1,4 @@
-//! Three modes of trajectory_replay for the public coffee prompt.
+//! Three modes of trajectory_replay for the default coffee prompt or optional public token IDs.
 //!   MODEL 64 --adapter NEW_OUTPUT  < 128_sign_bits_as_bytes
 //!   MODEL 64 --features NEW_OUTPUT < 64_token_ids_u32le
 //!   MODEL 64 --produce NEW_OUTPUT < 128_sign_bits_as_bytes
@@ -84,6 +84,7 @@ fn read_exactly(n: usize) -> ResultBox<Vec<u8>> {
     Ok(data)
 }
 fn generate(
+    prompt: &[u32],
     m: &BonsaiGgufModel,
     weights: &[Packed],
     signs: [i32; K],
@@ -95,41 +96,70 @@ fn generate(
     let mut rescued = 0;
     let mut residual_counts = [0usize; 3];
     let mut min_slack = i32::MAX;
-    let trace = run_with_policy(m, N, 1, weights, None, None, capture, |row, t| {
-        let c = Candidates::extract(row)?;
-        let (i, gap, max_abs) = c.choose(&signs);
-        residual_counts[max_abs as usize] += 1;
-        min_slack = min_slack.min(gap - 2 * max_abs);
-        rescued += (gap <= 4) as usize;
-        min_gap = min_gap.min(gap);
-        if gap <= 2 * max_abs {
-            return Err(
-                format!("insufficient margin of {gap} ticks at draw {t} (zero based)").into(),
-            );
-        }
-        changed += (i != 0) as usize;
-        let winner = c.ids[i];
-        features.push(c);
-        Ok(winner)
-    })?;
+    let trace = run_head(
+        prompt,
+        m,
+        N,
+        1,
+        weights,
+        None,
+        None,
+        capture,
+        Head::Local,
+        |row, t| {
+            let c = Candidates::extract(row)?;
+            let (i, gap, max_abs) = c.choose(&signs);
+            residual_counts[max_abs as usize] += 1;
+            min_slack = min_slack.min(gap - 2 * max_abs);
+            rescued += (gap <= 4) as usize;
+            min_gap = min_gap.min(gap);
+            if gap <= 2 * max_abs {
+                return Err(
+                    format!("insufficient margin of {gap} ticks at draw {t} (zero based)").into(),
+                );
+            }
+            changed += (i != 0) as usize;
+            let winner = c.ids[i];
+            features.push(c);
+            Ok(winner)
+        },
+    )?;
     eprintln!("minimum_margin_ticks={min_gap} nongreedy={changed} residual_counts={residual_counts:?} minimum_slack={min_slack} newly_admitted={rescued}");
     Ok((trace, features))
 }
 
 fn reconstruct(
+    prompt: &[u32],
     m: &BonsaiGgufModel,
     weights: &[Packed],
     ids: &[u32],
     capture: bool,
 ) -> ResultBox<(Trace, Vec<Candidates>)> {
     let mut features = Vec::new();
-    let trace = run_with_policy(m, N, N, weights, None, Some(ids), capture, |row, t| {
-        features.push(Candidates::extract(row)?);
-        Ok(ids[t])
-    })?;
+    let trace = run_head(
+        prompt,
+        m,
+        N,
+        N,
+        weights,
+        None,
+        Some(ids),
+        capture,
+        Head::Local,
+        |row, t| {
+            features.push(Candidates::extract(row)?);
+            Ok(ids[t])
+        },
+    )?;
     Ok((trace, features))
 }
-pub(super) fn execute(m: &BonsaiGgufModel, n: usize, mode: &str, path: &Path) -> ResultBox<()> {
+pub(super) fn execute(
+    m: &BonsaiGgufModel,
+    n: usize,
+    mode: &str,
+    path: &Path,
+    prompt: &[u32],
+) -> ResultBox<()> {
     if n != N {
         return Err("adapter requires 64 draws".into());
     }
@@ -140,6 +170,7 @@ pub(super) fn execute(m: &BonsaiGgufModel, n: usize, mode: &str, path: &Path) ->
         }
         let weights = pack(m);
         let a = generate(
+            prompt,
             m,
             &weights,
             std::array::from_fn(|i| 2 * i32::from(bytes[i]) - 1),
@@ -160,7 +191,7 @@ pub(super) fn execute(m: &BonsaiGgufModel, n: usize, mode: &str, path: &Path) ->
         }
         (pack(m), None, ids)
     };
-    let (trace, features) = reconstruct(m, &weights, &ids, reference.is_some())?;
+    let (trace, features) = reconstruct(prompt, m, &weights, &ids, reference.is_some())?;
     assert_eq!(features.len(), N);
     if let Some((a, serial)) = reference {
         assert!(serial == features);

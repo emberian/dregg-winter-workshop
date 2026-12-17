@@ -94,6 +94,7 @@ fn run_with_policy(
     choose: impl FnMut(&[f32], usize) -> Result<u32, Box<dyn std::error::Error>>,
 ) -> Result<Trace, Box<dyn std::error::Error>> {
     run_head(
+        PROMPT,
         m,
         n,
         width,
@@ -107,6 +108,7 @@ fn run_with_policy(
 }
 
 fn run_head(
+    prompt: &[u32],
     m: &BonsaiGgufModel,
     n: usize,
     width: usize,
@@ -159,7 +161,7 @@ fn run_head(
         let claim = requested.unwrap_or(&tokens);
         let mut ids = Vec::new();
         if first == 0 {
-            ids.extend_from_slice(PROMPT);
+            ids.extend_from_slice(prompt);
         }
         ids.extend_from_slice(&claim[first.saturating_sub(1)..end - 1]);
         b.trunk.hidden = m.embed(&ids)?;
@@ -211,7 +213,7 @@ fn run_head(
         }
     }
     let seconds = start.elapsed().as_secs_f64();
-    let rows = PROMPT.len() + n - 1;
+    let rows = prompt.len() + n - 1;
     assert_eq!(
         (
             state.pos,
@@ -270,10 +272,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         args.get(3).map(String::as_str),
         Some("--adapter" | "--produce" | "--features")
     ) {
-        if args.len() != 5 {
-            return Err("expected MODEL 64 (--adapter | --produce | --features) NEW_OUTPUT".into());
+        if !(5..=6).contains(&args.len()) {
+            return Err(
+                "expected MODEL 64 (--adapter | --produce | --features) NEW_OUTPUT [PROMPT_CSV]"
+                    .into(),
+            );
         }
-        return trajectory_adapter::execute(&model, n, &args[3], Path::new(&args[4]));
+        let prompt = match args.get(5) {
+            None => PROMPT.to_vec(),
+            Some(s) => s
+                .split(',')
+                .map(str::parse)
+                .collect::<Result<Vec<u32>, _>>()?,
+        };
+        if !(1..=64).contains(&prompt.len())
+            || prompt.iter().any(|&t| t as usize >= model.lm_head.n)
+        {
+            return Err("invalid public prompt".into());
+        }
+        return trajectory_adapter::execute(&model, n, &args[3], Path::new(&args[4]), &prompt);
     }
     #[cfg(history)]
     if args.get(3).is_some_and(|a| a == "--seam") {
@@ -309,6 +326,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let check = args[3] == "--check-head";
             let reference = if check {
                 Some(run_head(
+                    PROMPT,
                     &model,
                     n,
                     width,
@@ -330,6 +348,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 packed.bytes()
             );
             run_head(
+                PROMPT,
                 &model,
                 n,
                 width,
