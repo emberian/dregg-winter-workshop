@@ -898,4 +898,82 @@ theorem obligations_sigOfComb (steps : List Step) (calls : List (Nat × Bool)) (
 
 #assert_std_axioms openingBook_sig opening_sig coinsAt_alpha combinedProverLane_one obligations_sigOfComb
 
+/-- **The comb table from the derivation**: the claims region's lane `0` derives with status `0`
+on the header's codeword cell (`TransparentOpeningField.opening_fieldP`), and with the opening's one
+claim its run writes lane `u` of the arena's lane block to the cell `pFC + comb + 3 u`
+(`TransparentOpeningField.tri_colsProg`). Hypotheses as `TransparentOpeningEntry.opening_chain`'s. -/
+theorem obligations_comb (steps : List Step) (calls : List (Nat × Bool)) (op : Opening) (r : Row)
+    (desc : List Nat) (rootPos claimOff : Nat)
+    (hop : op = ⟨bindProg (bindPairs (TransparentEmit.drawnWords calls) rootPos claimOff r.bitVars
+      (stateWord r) (rootWord r) (claimWord r)), openingBook r desc (4 + nRegions steps), openingPlan r, r⟩)
+    (hchk : bookChecked steps calls op = true)
+    (heap : BitVec 64 → BitVec 64 × BitVec 64) (r0 : SRec)
+    (hder : BookSem (book steps calls op) heap (realSponge 12 0x1F) r0)
+    (hreg : r0.region = 0#64) (hsel : r0.arg1 = 0#64) (hstatus : r0.status = 0#64) :
+    ∀ u < 64, advVal heap (pfcOf r heap + BitVec.ofNat 64 (advLay r).comb + BitVec.ofNat 64 (3 * u)) =
+      Dsig.Spine.BinPcsVerify.laneEvalsOf (arenaProof r heap) 0 u := by
+  obtain ⟨-, -, -, -, -, -, -, -, hoc, -, -⟩ := TransparentDuplex.bookChecked_facts steps calls op hchk
+  rw [hop] at hoc
+  dsimp only at hoc
+  obtain ⟨-, -, -, hK1, -, -⟩ := TransparentOpeningField.openingChecked_field _ _ _ _ hoc
+  have haddr : claimWord r + 5 * r.bitVars + 5 < 2 ^ 64 ∧ ∀ o ∈ (openingPlan r).offsets.lanes, o + 320 < 2 ^ 64 :=
+    (TransparentOpeningField.openingChecked_field _ _ _ _ hoc).1
+  have hK : (fdShape r (openingPlan r)).K = 1 := hK1
+  obtain ⟨hsrc, -⟩ := TransparentOpeningEntry.opening_cols steps calls op r desc rootPos claimOff hop hchk heap r0
+    hder hreg hsel hstatus
+  obtain ⟨-, -, ⟨f, ret, fuel, hrec⟩, -⟩ := TransparentOpeningField.opening_fieldP steps calls op r desc rootPos
+    claimOff hop hchk heap r0 hder hreg hsel hstatus
+  obtain ⟨-, -, hsh, -⟩ := TransparentOpeningEntry.opening_chain steps calls op r desc rootPos claimOff hop hchk heap r0
+    hder hreg hsel hstatus
+  have hne : (openingPlan r).offsets.lanes ≠ [] := by
+    intro h
+    simp [TransparentOpening.shapeChecked, h] at hsh
+  obtain ⟨hpp, hvv⟩ := TransparentOpeningField.fdShape_points r hne
+  obtain ⟨o, os, hos⟩ := List.exists_cons_of_ne_nil hne
+  have hL : (openingPlan r).offsets.lanes.headD 0 + 320 < 2 ^ 64 := by
+    have := haddr.2 o (by rw [hos]; exact List.mem_cons_self)
+    rw [hos]
+    exact this
+  obtain ⟨-, E, hE, -, -, -, htri⟩ := region_tri _ heap _ _ "binpcs_claims" 1 8 _ hsrc _ hrec rfl rfl
+  let Hin : Prop := ∀ i < 2 + 8, E.w i = ([0#64, BitVec.ofNat 64 (fdShape r (openingPlan r)).K] ++
+    [BitVec.ofNat 64 ((fdShape r (openingPlan r)).points.headD 0),
+      BitVec.ofNat 64 ((fdShape r (openingPlan r)).lanes.headD 0), 1#64, 0#64, 0#64, 0#64, 0#64,
+      pfcOf r heap]).getD i 0#64
+  obtain ⟨_, _, _, ⟨⟨-, hcomb⟩, hin⟩, -⟩ := htri _ (fun _ _ _ => _ ∧ Hin)
+    (tri_frame E (TransparentOpeningField.tri_colsProg E _ _ _ _ (claimWord r)
+      ((openingPlan r).offsets.lanes.headD 0)
+      (by have := haddr.1; show claimWord r + 5 * r.bitVars < 2 ^ 64; omega) (by omega) hpp hvv rfl)
+      (fun _ _ => Hin) fun _ _ _ _ _ _ h => h)
+    fun hin => ⟨⟨⟨by rw [hin 2 (by omega), ← hpp]; rfl, by rw [hin 3 (by omega)]; rfl⟩, Nat.le_refl _⟩, hin⟩
+  have h0 : E.w 0 = 0#64 := hin 0 (by omega)
+  have h9 : E.w 9 = pfcOf r heap := hin 9 (by omega)
+  have hc := hcomb hK h0
+  rw [h9, hE] at hc
+  intro u hu
+  refine (hc u hu).trans ?_
+  have hl : (arenaProof r heap).lanes = (openingPlan r).offsets.lanes.map fun o =>
+      (List.range 64).map fun u => extW (heapStream heap 0#64) (o + 5 * u) := rfl
+  unfold Dsig.Spine.BinPcsVerify.laneEvalsOf
+  rw [hl, hos]
+  simp [List.getD_eq_getElem?_getD, hu]
+
+/-- **The open lemma `sig`, from the derivation**: the advice cell the sum-check's end reads as
+`sigma` holds `sigmaOf` of the arena's proof at the coins (`obligations_sigOfComb` with the comb
+table of `obligations_comb`). Hypotheses as `TransparentOpeningEntry.opening_chain`'s. -/
+theorem obligations_sig (steps : List Step) (calls : List (Nat × Bool)) (op : Opening) (r : Row)
+    (desc : List Nat) (rootPos claimOff : Nat)
+    (hop : op = ⟨bindProg (bindPairs (TransparentEmit.drawnWords calls) rootPos claimOff r.bitVars
+      (stateWord r) (rootWord r) (claimWord r)), openingBook r desc (4 + nRegions steps), openingPlan r, r⟩)
+    (hchk : bookChecked steps calls op = true)
+    (heap : BitVec 64 → BitVec 64 × BitVec 64) (r0 : SRec)
+    (hder : BookSem (book steps calls op) heap (realSponge 12 0x1F) r0)
+    (hreg : r0.region = 0#64) (hsel : r0.arg1 = 0#64) (hstatus : r0.status = 0#64) :
+    advVal heap (pfcOf r heap + BitVec.ofNat 64 (advLay r).sig) =
+      Dsig.Spine.BinPcsVerify.sigmaOf (arenaProof r heap) 1 (coinsAt r (heapStream heap 0#64)).eta
+        (coinsAt r (heapStream heap 0#64)).alpha :=
+  obligations_sigOfComb steps calls op r desc rootPos claimOff hop hchk heap r0 hder hreg hsel hstatus
+    (obligations_comb steps calls op r desc rootPos claimOff hop hchk heap r0 hder hreg hsel hstatus)
+
+#assert_std_axioms obligations_comb obligations_sig
+
 end PanZk.Zkvm.TransparentOpeningSig
