@@ -138,6 +138,11 @@ dreggference/web/public/*.wasm
 /solana-lift/artifacts/spl_token_transfer.wprg
 /solana-lift/artifacts/spl_token_transfer.chain
 /solana-lift/artifacts/spl_token_transfer_checked.chain
+/solana-lift/artifacts/spl_token_checked_path.slbc
+/solana-lift/artifacts/spl_token_checked_path.slrn
+/solana-lift/artifacts/spl_token_checked_path_elim.slbc
+/solana-lift/artifacts/spl_token_checked_path_elim.slrn
+/solana-lift/artifacts/spl_token_checked_path.lanes
 /aikwua/crates/aikwua-telemetry/artifacts/state_chain.dsig.cbor
 /aikwua/crates/aikwua-telemetry/artifacts/envelope.dsig.cbor
 /consensus/compiler/receipt_activity.table
