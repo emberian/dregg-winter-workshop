@@ -53,7 +53,7 @@ use crate::transcript::BinTranscript;
 #[path = "pcs_merkle.rs"]
 mod pcs_merkle;
 mod merged_budget;
-mod first_stage;
+pub mod first_stage;
 pub use merged_budget::merged_sibling_max;
 use pcs_merkle::MerkleOpeningCheck;
 pub use pcs_merkle::{KeccakMerkleWitness, with_keccak_merkle_witness};
@@ -1514,10 +1514,10 @@ fn ring_sigma(combined_s: &[BinExt; 64], pows: &[BinExt; 320]) -> BinExt {
 /// Apply an `F_2`-linear map `phi : BinExt -> BinExt` (`gamma_k -> pows[k]`) via five limb
 /// [`crate::poly::WordBitMap`]s (`12.8 KiB` GFNI+VBMI bit-matrix on AVX-512+GFNI CPUs, or
 /// sparse-aware byte LUTs on fallback targets).
-pub(crate) struct PhiLut([crate::poly::WordBitMap; 5]);
+pub struct PhiLut([crate::poly::WordBitMap; 5]);
 
 impl PhiLut {
-    pub(crate) fn new(pows: &[BinExt; 320]) -> Self {
+    pub fn new(pows: &[BinExt; 320]) -> Self {
         let maps = core::array::from_fn(|limb| {
             let slice: &[BinExt; 64] = pows[64 * limb..64 * (limb + 1)].try_into().expect("64 entries");
             crate::poly::WordBitMap::new(slice)

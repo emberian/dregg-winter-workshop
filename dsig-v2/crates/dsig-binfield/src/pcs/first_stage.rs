@@ -37,15 +37,55 @@
 //! delta_k(h)` and `W_k(h) = sum_i psi_i(z_hi^h)`, `psi_i = sum_b G_k[b] phi(eta^i z_lo^b .)` one more
 //! `F_2`-linear map. The transcript, every message and the proof are those of the dense prover
 //! (`super::first_round` and `super::fold_round`), which a test checks byte for byte.
+//!
+//! Only three kinds of pass read the committed words: the block lanes, a row of the stage's fold
+//! matrix dotted with each block, and the folded table's dots. They are the [`StageCoeffs`] of
+//! the prover state, so a state whose words live on a device runs them there and this module's
+//! algebra, on tables of `2^(n-k)` entries, as it is.
 
 use super::{
     BinExt, BinTranscript, GF2_64, OpeningCoins, PhiLut, RoundMessage, StreamingEq, block_message, dot, dot_gf64,
     fold_challenge, lane_evals_by, mul_add_slice, par, times_y_odd_ext, xor_messages,
 };
 
+/// The passes of the first stage over the committed coefficients `p` (`2^n` `GF(2^64)` words),
+/// an index split `c = (h, b)` with `b` its low `k` bits. A prover state runs them where its
+/// words are: the CPU on the slice, a GPU state in device memory.
+pub trait StageCoeffs {
+    /// `2^n`, the number of words.
+    fn words(&self) -> usize;
+    /// The block lanes `lanes[b][u] = sum_h bit_u(p(h, b)) hi(h)` for each `b < 2^k`, `hi` the
+    /// weights of the `2^(n-k)` blocks.
+    fn banks(&self, hi: &StreamingEq, k: usize) -> Vec<[BinExt; 64]>;
+    /// `out[h] = sum_(from <= b < 2^k) row[b] p(h, b)` for each block `h` (`row.len() = 2^k`).
+    fn block_dots(&self, row: &[BinExt], from: usize, k: usize) -> Vec<BinExt>;
+}
+
+impl StageCoeffs for [GF2_64] {
+    fn words(&self) -> usize {
+        self.len()
+    }
+
+    fn banks(&self, hi: &StreamingEq, k: usize) -> Vec<[BinExt; 64]> {
+        lane_evals_by(self.len() >> k, 1 << k, |c| self[c].0, hi)
+    }
+
+    fn block_dots(&self, row: &[BinExt], from: usize, k: usize) -> Vec<BinExt> {
+        let kk = 1usize << k;
+        let h_len = self.len() >> k;
+        dsig_field::traffic::stream(h_len * (kk - from) * core::mem::size_of::<GF2_64>(), h_len * core::mem::size_of::<BinExt>());
+        par::fill_vec(h_len, BinExt::ZERO, 1 << 10, |off, part| {
+            for (i, o) in part.iter_mut().enumerate() {
+                let at = (off + i) * kk;
+                *o = dot_gf64(&row[from..], &self[at + from..at + kk]);
+            }
+        })
+    }
+}
+
 /// One claim's per-block lanes: `lanes[b][u] = sum_h bit_u(p(h, b)) z_hi^h`, the monomials
 /// `lo[b] = z_lo^b` of the stage's variables and the streaming monomials of the rest.
-pub(super) struct ClaimBanks {
+pub struct ClaimBanks {
     lanes: Vec<[BinExt; 64]>,
     lo: Vec<BinExt>,
     hi: StreamingEq,
@@ -54,14 +94,14 @@ pub(super) struct ClaimBanks {
 impl ClaimBanks {
     /// The banks of the claim at `z` (`z[..6]` the bit variables) on the coefficients `coeffs`, the
     /// stage binding `k` variables; one pass over the words.
-    pub(super) fn new(coeffs: &[GF2_64], z: &[BinExt], k: usize) -> Self {
+    pub fn new<C: StageCoeffs + ?Sized>(coeffs: &C, z: &[BinExt], k: usize) -> Self {
         let hi = StreamingEq::new_monomial(&z[6 + k..]);
-        let lanes = lane_evals_by(coeffs.len() >> k, 1 << k, |c| coeffs[c].0, &hi);
+        let lanes = coeffs.banks(&hi, k);
         Self { lanes, lo: crate::poly::monomial_table(&z[6..6 + k]), hi }
     }
 
     /// The lanes the transcript absorbs: `s_u = sum_b z_lo^b lanes[b][u]`.
-    pub(super) fn lanes(&self) -> [BinExt; 64] {
+    pub fn lanes(&self) -> [BinExt; 64] {
         let mut s = [BinExt::ZERO; 64];
         for (l, &z) in self.lanes.iter().zip(&self.lo) {
             mul_add_slice(z, l, &mut s);
@@ -101,7 +141,7 @@ fn add_scaled(a: &[BinExt], s: BinExt, b: &[BinExt]) -> Vec<BinExt> {
 }
 
 /// The round after the stage, whose message is read off the folded tables.
-pub(super) enum After<'a> {
+pub enum After<'a> {
     Fold(&'a [GF2_64]),
     Tail,
     End,
@@ -109,7 +149,7 @@ pub(super) enum After<'a> {
 
 /// What the stage leaves: the folded tables, the next round's message, the stage's coins and the
 /// fold's running high coefficient.
-pub(super) struct Stage {
+pub struct Stage {
     pub p: Vec<BinExt>,
     pub w: Vec<BinExt>,
     pub msg: RoundMessage,
@@ -120,8 +160,8 @@ pub(super) struct Stage {
 /// Run the stage's `k = scales.len()` fold rounds (`scales[j]` the `times_y` scales of round `j`)
 /// on the transcript, as the dense prover does, and fold the tables to `2^(n-k)` entries.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn run(
-    coeffs: &[GF2_64],
+pub fn run<C: StageCoeffs + ?Sized>(
+    coeffs: &C,
     banks: &[ClaimBanks],
     eta_pows: &[BinExt],
     phi: &PhiLut,
@@ -135,8 +175,8 @@ pub(super) fn run(
 ) -> Stage {
     let k = scales.len();
     let kk = 1usize << k;
-    let h_len = coeffs.len() >> k;
-    let n = coeffs.len().trailing_zeros() as usize;
+    let h_len = coeffs.words() >> k;
+    let n = coeffs.words().trailing_zeros() as usize;
 
     // Gamma[b][b'] = sum_h p(h, b) W(h, b').
     let gamma: Vec<BinExt> = par::map_range(kk * kk, 1, |bb| {
@@ -159,13 +199,7 @@ pub(super) fn run(
         // L_j(g): block g's last level-j entry, from the words its row reaches.
         let last = &f[m - 1];
         let from = last.iter().position(|&x| x != BinExt::ZERO).unwrap_or(kk);
-        dsig_field::traffic::stream(h_len * (kk - from) * core::mem::size_of::<GF2_64>(), h_len * core::mem::size_of::<BinExt>());
-        let l_tab = par::fill_vec(h_len, BinExt::ZERO, 1 << 10, |off, part| {
-            for (i, o) in part.iter_mut().enumerate() {
-                let at = (off + i) * kk;
-                *o = dot_gf64(&last[from..], &coeffs[at + from..at + kk]);
-            }
-        });
+        let l_tab = coeffs.block_dots(last, from, k);
         // tau_j(h): the block's first pair's low(Y p_o), from two other blocks' last entries.
         let lg_pairs = pairs.trailing_zeros() as usize;
         let tau = par::fill_vec(h_len, BinExt::ZERO, 1 << 10, |off, part| {
@@ -241,13 +275,11 @@ pub(super) fn run(
 
     // The folded tables at 2^(n-k).
     let (fk, gk) = (&f[0], &g[0]);
-    dsig_field::traffic::stream(core::mem::size_of_val(coeffs), 2 * h_len * core::mem::size_of::<BinExt>());
-    let p = par::fill_vec(h_len, BinExt::ZERO, 1 << 10, |off, part| {
-        for (i, o) in part.iter_mut().enumerate() {
-            let h = off + i;
-            *o = dot_gf64(fk, &coeffs[h * kk..(h + 1) * kk]) ^ delta[h];
-        }
-    });
+    let mut p = coeffs.block_dots(fk, 0, k);
+    for (x, &d) in p.iter_mut().zip(&delta) {
+        *x ^= d;
+    }
+    dsig_field::traffic::stream(0, h_len * core::mem::size_of::<BinExt>());
     let psis: Vec<PhiLut> = banks
         .iter()
         .zip(eta_pows)
@@ -349,7 +381,7 @@ mod tests {
             let subs = Subspaces::on_coset(n + 1, n + 1, GF2_64(0x5A5A_0000_1234 + case as u64));
             let scales_at = |step: usize| subs.times_y_scales(step + 1, n - step - 1);
 
-            let banks: Vec<ClaimBanks> = zs.iter().map(|z| ClaimBanks::new(&coeffs, z, k)).collect();
+            let banks: Vec<ClaimBanks> = zs.iter().map(|z| ClaimBanks::new(&coeffs[..], z, k)).collect();
             let mut combined = [BinExt::ZERO; 64];
             for ((cb, z), &ep) in banks.iter().zip(&zs).zip(&eta_pows) {
                 let dense = lane_evals_by(1 << n, 1, |c| coeffs[c].0, &StreamingEq::new_monomial(&z[6..]))[0];
@@ -405,7 +437,7 @@ mod tests {
             };
             let (mut sc2, mut ft2) = (Vec::new(), Vec::new());
             let mut coins = OpeningCoins { eta, ring_alpha: alpha, folds: Vec::new(), queries: Vec::new() };
-            let out = run(&coeffs, &banks, &eta_pows, &phi, &stage_scales, after2, &mut t2, &mut claim2, &mut sc2, &mut ft2, &mut coins);
+            let out = run(&coeffs[..], &banks, &eta_pows, &phi, &stage_scales, after2, &mut t2, &mut claim2, &mut sc2, &mut ft2, &mut coins);
 
             assert_eq!(sc1, sc2, "case {case}: sum-check messages");
             assert_eq!(ft1, ft2, "case {case}: fold terms");
