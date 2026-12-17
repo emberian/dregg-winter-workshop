@@ -157,41 +157,32 @@ successful standalone opening check addresses only part of that test.
 ## Node admission and recovery
 
 The optional [native node stream](../../panzk/crates/panzk-zkvm/src/spined/transition.rs)
-registers the WPRG, number of logical lanes per block, initial state and
-advice positions at genesis. Anyone may submit a valid extension.
-The node reconstructs the latest block with the public advice and checks
-its rows against the current local endpoint. Independently it verifies
-the cumulative proof against the registered key, genesis, count and new
-endpoint. A nondeterministic application may admit several paths between
-two endpoints. Exact history identity needs an application commitment
-to the messages and ordering in its state.
+registers the WPRG, the number of applications per block, the initial
+state and the advice positions at genesis, and registers a recursive
+cycle (`word_ivc::WordIvc`) from that constant state. Every advice word
+is published: each application rolls its advice and new state into the
+cycle's digest (`PanZk.Zkvm.CycleMixer.mixer_step` for the mixer).
+Anyone may submit the next block. The node replays it from the public
+advice and its current tip, which gives the new state and digest, and
+accepts the cycle receipt only if it proves exactly that state and
+digest at the next block count. The digest fixes the whole sequence of
+messages, so two paths between the same endpoints are distinct
+histories.
 
-A record consists of the opcode, count, four words, public advice and
-a 50-byte receipt digest. With 64 one-word advice values and 54 bytes
-of journal framing the increment is 657 bytes. The node writes the
-inactive proof file before appending and syncing the compact record.
-Keep the journal and its two rotating `.ivc.0` and `.ivc.1` files
-together. A snapshot can skip old host mutations. Application opening
-replays its compact records and verifies the most recent receipt.
-An identical retry at the tip is idempotent. A stale count, inconsistent
-local transition, mismatched receipt or missing active proof is refused.
-
-On loopback, two processes proved 64 mixer updates apiece. After each
-submission the same request was retried, the daemon stopped without a
-graceful shutdown, and the producer's witness and receipt files removed.
-A new node exported the exact prior receipt. The second producer consumed
-the exported bytes. A fresh verifier accepted the last receipt in
-21.76 ms plus 61.36 ms for setup and refused it under the store key.
-The two proof files measured 527,400 and 527,688 bytes. A second
-test against the Cargo-built daemon used three updates per block and
-169 journal bytes per acceptance. It rejected different advice, recovered
-the current generation after a torn journal tail and an uncommitted
-inactive file, and refused to open a damaged active generation. The native
+A record consists of the opcode, block count, state words, public
+advice and a 50-byte receipt digest. The node writes the inactive proof
+file before appending and syncing the compact record. Keep the journal
+and its two rotating `.ivc.0` and `.ivc.1` files together. A snapshot
+can skip old host mutations. Application opening replays its compact
+records and verifies the most recent receipt. An identical retry at the
+tip is idempotent. A stale count, inconsistent local transition,
+mismatched receipt or missing active proof is refused. The native
 node's checkpoint, consensus, nullifier, vault and Lair decisions remain
-separate. This stream grants no permission to spend or change those facts.
+separate. This stream grants no permission to spend or change those
+facts.
 
 ```sh
-# Proves the two three-lane mixer blocks once (word_ivc::tests::mixer_history), then submits them.
+# Proves the leaf and two three-lane mixer blocks once (word_ivc::tests::mixer_history), then submits them.
 cargo test --locked -j2 -p panzk-zkvm --lib -- spined::transition word_ivc::tests
 ```
 

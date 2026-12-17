@@ -20,22 +20,23 @@ panzk-spined init --state-file PATH --chain-id HEX64 --controller ID
                   [--weight-registry-root HEX64] [--meta-floor-spec HEX100] [--meta-layout HEX100]
                   [--native-asset N] [--era-len N] [--nft-depth N] [--tct-log2-capacity N]
                   [--initial-target N] [--genesis-time-ms N] [--min-bond N]
-                  [--transition-wprg FILE --transition-lanes N --transition-initial a,b,c,d
+                  [--transition-wprg FILE --transition-lanes N --transition-initial a,b,...
                    [--transition-advice i,j,...]]
     Write a new state file holding the genesis. An existing file is never overwritten.
     --principal enrolls a principal with its 1,312-byte ML-DSA-44 verifying key, as 2,624 hex
     digits or a file containing raw bytes or hex; --zklean-face adds the floor of a ZLFACE
     interface that class registrations are checked against.
-    Register a Lean word program with N transitions per block, four initial unsigned decimal
-    words and optional advice word indices in the order supplied by each lane.
+    Register a Lean word program as a recursive cycle with N applications per block, its
+    initial state as unsigned decimal words and optional advice word indices, which each
+    application publishes, in the order supplied by each lane.
 
-panzk-spined submit-transition --connect ADDR --steps N --end a,b,c,d --receipt FILE [--advice FILE]
-    Submit the cumulative proof and expected four-word endpoint after N logical transitions.
-    The node receives the latest block's advice in clear. Supply whitespace-separated unsigned
-    decimal words, one lane after another, in the order registered at genesis.
+panzk-spined submit-transition --connect ADDR --blocks N --end a,b,... --receipt FILE [--advice FILE]
+    Submit the cycle receipt after N blocks and the state it ends in. The node replays the
+    latest block from its advice: whitespace-separated unsigned decimal words, one lane after
+    another, in the order registered at genesis.
 
 panzk-spined export-transition --connect ADDR --out FILE
-    Write the current recursive receipt to a new file and print its count and endpoint.
+    Write the current cycle receipt to a new file and print its block count, state and digest.
 
 panzk-spined --listen ADDR --state-file PATH [--snapshot-every N] [--gpu-policy auto|off]
     Load PATH's verified snapshot when present, replay only its journal tail, and serve the spine
@@ -51,10 +52,9 @@ fn number<T: std::str::FromStr>(args: &mut impl Iterator<Item = String>, flag: &
     value(args, flag)?.parse().map_err(|_| format!("{flag} is not a number"))
 }
 
-fn state_words(text: &str, flag: &str) -> Result<[u64; 4], String> {
-    let bad = || format!("{flag} expects four comma-separated unsigned decimal words");
+fn state_words(text: &str, flag: &str) -> Result<Vec<u64>, String> {
     text.split(',').map(str::parse::<u64>).collect::<Result<Vec<_>, _>>()
-        .map_err(|_| bad())?.try_into().map_err(|_| bad())
+        .map_err(|_| format!("{flag} expects comma-separated unsigned decimal words"))
 }
 
 fn hex<const N: usize>(s: &str, flag: &str) -> Result<[u8; N], String> {
@@ -147,14 +147,14 @@ fn init(mut args: impl Iterator<Item = String>) -> Result<(), String> {
 
 fn submit_transition(mut args: impl Iterator<Item = String>) -> Result<(), String> {
     let mut address = None;
-    let mut steps = None;
+    let mut blocks = None;
     let mut end = None;
     let mut advice = Vec::new();
     let mut receipt = None;
     while let Some(flag) = args.next() {
         match flag.as_str() {
             "--connect" => address = Some(value(&mut args, &flag)?),
-            "--steps" => steps = Some(number(&mut args, &flag)?),
+            "--blocks" => blocks = Some(number(&mut args, &flag)?),
             "--end" => end = Some(state_words(&value(&mut args, &flag)?, &flag)?),
             "--advice" => {
                 let path = value(&mut args, &flag)?;
@@ -167,13 +167,13 @@ fn submit_transition(mut args: impl Iterator<Item = String>) -> Result<(), Strin
         }
     }
     let address = address.ok_or("submit-transition needs --connect")?;
-    let steps = steps.ok_or("submit-transition needs --steps")?;
+    let blocks = blocks.ok_or("submit-transition needs --blocks")?;
     let end = end.ok_or("submit-transition needs --end")?;
     let path = receipt.ok_or("submit-transition needs --receipt")?;
     let bytes = std::fs::read(&path).map_err(|e| format!("{path}: {e}"))?;
     let mut client = SpineRpcClient::connect(&address).map_err(|e| format!("{address}: {e}"))?;
-    client.submit_transition(steps, end, &advice, &bytes).map_err(|e| e.to_string())?;
-    println!("accepted steps={steps} state={end:?}");
+    client.submit_transition(blocks, &end, &advice, &bytes).map_err(|e| e.to_string())?;
+    println!("accepted blocks={blocks} state={end:?}");
     Ok(())
 }
 
@@ -194,7 +194,11 @@ fn export_transition(mut args: impl Iterator<Item = String>) -> Result<(), Strin
         .ok_or("the node has no accepted recursive transition yet")?;
     let mut file = std::fs::File::create_new(&path).map_err(|e| format!("{path}: {e}"))?;
     file.write_all(&tip.receipt).and_then(|()| file.sync_all()).map_err(|e| format!("{path}: {e}"))?;
-    println!("exported steps={} state={:?} bytes={} path={path}", tip.steps, tip.state, tip.receipt.len());
+    let digest: String = tip.tip.digest.iter().map(|w| format!("{w:016x}")).collect();
+    println!(
+        "exported blocks={} state={:?} digest={digest} bytes={} path={path}",
+        tip.tip.blocks, tip.tip.state, tip.receipt.len()
+    );
     Ok(())
 }
 

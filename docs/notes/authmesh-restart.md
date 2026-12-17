@@ -53,7 +53,7 @@ the journal's request bytes identical.
    the deployment material.
 3. **Generalizing beyond the fixed handoff.** Bind the policy commitment into genesis.
    An optional tagged extension must coexist with the existing optional
-   `WIVC0001` suffix. Keep old empty-policy encodings stable. Compare the
+   `WCYC0001` suffix. Keep old empty-policy encodings stable. Compare the
    genesis frame tag to a trusted deployment pin covering the chain ID,
    principal keys, policy and proof configuration. At creation and every
    open, install the declarations after the Bushel adopts the chain ID and

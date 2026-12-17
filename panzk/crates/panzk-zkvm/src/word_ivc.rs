@@ -1,15 +1,21 @@
-//! Generate every intermediate witness from a Lean WPRG and per-step
-//! advice, then prove the whole block under its registered Sheetpan key.
-//! Advice is existential. Sheetpan's recursive proof is transparent.
+//! A Lean WPRG applied `lanes` times per block as the Step of a recursive
+//! cycle, with every witness word generated from the state and each
+//! application's advice. The advice words are published: each application
+//! rolls its advice and its new state into the cycle's digest, so a
+//! receipt binds the whole history of advice, and a holder of the advice
+//! recomputes the digest it must carry ([`WordIvc::check_block`]).
+//! `PanZk.Zkvm.CycleMixer.mixer_step` states what a Step of the mixer
+//! registered this way proves. Receipts are transparent.
 
 pub mod arena;
 pub mod calls;
 pub mod cycle;
 pub mod sem;
 
-use crate::simd_jit::{CompiledWordWitness, SimdJitError};
+use crate::simd_jit::SimdJitError;
+use cycle::StepProgram;
 use dsig_sheetpan::StepError;
-use dsig_sheetpan::transition::{State, Transition, VerifiedTransition};
+use dsig_sheetpan::transition::join::prefix::{Count, Cycle, Digest, Ports, Program};
 use dsig_slab::word_ops::WordCircuitBundle;
 
 #[derive(Debug)]
@@ -25,88 +31,153 @@ impl From<StepError> for WordIvcError {
     }
 }
 
-/// An executable instance of the registered four-word transition relation.
-/// Verification alone only needs [`Transition::from_lean_wprg`].
+/// The statement of a receipt after `blocks` blocks: the state after the
+/// last application and the digest of every application's advice and
+/// state. The receipt is decided at cycle count `blocks`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Tip {
+    pub blocks: u64,
+    pub state: Vec<u64>,
+    pub digest: Digest,
+}
+
+impl Tip {
+    /// The statement of the cycle's leaf: the registered start, no blocks,
+    /// the zero digest.
+    pub fn genesis(initial: Vec<u64>) -> Self {
+        Self {
+            blocks: 0,
+            state: initial,
+            digest: [0; 4],
+        }
+    }
+
+    pub fn count(&self) -> Count {
+        [self.blocks, 0, 0, 0, 0]
+    }
+
+    /// Decide `receipt` under `cycle` at this tip's count and accept it
+    /// only if it proves this state and digest.
+    pub fn verify(&self, cycle: &Cycle<'_, '_>, receipt: &[u8]) -> Result<(), StepError> {
+        let accepted = cycle.verify(self.count(), receipt)?;
+        if accepted.state != self.state || accepted.digest != self.digest {
+            return Err(StepError::BadStatement("receipt proves another history"));
+        }
+        Ok(())
+    }
+}
+
+/// A registered WPRG with its native witness compiler. Its declared inputs
+/// are the state, its declared outputs the next state, and the words at
+/// the advice indices are published. A block is `lanes` applications.
 pub struct WordIvc {
-    relation: Transition,
-    evaluator: CompiledWordWitness,
+    step: StepProgram,
+    arity: usize,
 }
 
 impl WordIvc {
-    /// Each advice row supplies the words at `advice_indices`, in order.
-    /// The current state supplies the four declared input words. The
-    /// remaining words must be solvable by the native witness compiler.
+    /// Each lane's advice supplies the words at `advice_indices`, in order.
+    /// The current state supplies the declared inputs. The remaining words
+    /// must be solvable by the native witness compiler.
     pub fn register(
         wprg: &[u8],
         lanes: usize,
         advice_indices: &[usize],
     ) -> Result<Self, WordIvcError> {
         let bundle = WordCircuitBundle::from_lean_wprg_bytes(wprg).map_err(|_| StepError::Codec)?;
-        let relation = Transition::from_bundle(bundle.clone(), lanes)?;
-        let mut inputs = relation.ports().input.to_vec();
-        inputs.extend_from_slice(advice_indices);
-        let evaluator = CompiledWordWitness::compile(&bundle.and_system, &inputs)
-            .map_err(WordIvcError::Witness)?;
+        let state = bundle.output_words;
+        if bundle.input_words != state || advice_indices.iter().any(|&i| i < state) {
+            return Err(StepError::BadStatement("declared inputs must be exactly the state").into());
+        }
+        let ports = Ports {
+            state_in: (0..state).collect(),
+            state_out: (bundle.output_offset..bundle.output_offset + state).collect(),
+            public: advice_indices.to_vec(),
+            fixed: vec![],
+        };
+        let given: Vec<usize> = ports.state_in.iter().chain(advice_indices).copied().collect();
         Ok(Self {
-            relation,
-            evaluator,
+            step: StepProgram::new(bundle, ports, &given)?.repeated(lanes)?,
+            arity: advice_indices.len(),
         })
     }
 
-    pub fn relation(&self) -> &Transition {
-        &self.relation
+    pub fn program(&self) -> &Program {
+        self.step.program()
     }
 
-    fn trace<A: AsRef<[u64]>>(
-        &self,
-        start: State,
-        advice: &[A],
-    ) -> Result<(State, Vec<Vec<u64>>), WordIvcError> {
-        let ports = self.relation.ports();
-        if advice.len() != ports.lanes {
+    /// Applications per block.
+    pub fn lanes(&self) -> usize {
+        self.program().copies()
+    }
+
+    /// Advice words per application.
+    pub fn arity(&self) -> usize {
+        self.arity
+    }
+
+    /// Register this program's cycle from the constant start `initial`.
+    /// Building its keys is the expensive part of a receiver's setup.
+    pub fn cycle(&self, initial: Vec<u64>) -> Result<Cycle<'static, 'static>, StepError> {
+        Cycle::register(self.program().clone(), initial)
+    }
+
+    fn witness<A: AsRef<[u64]>>(&self, state: &[u64], advice: &[A]) -> Result<Vec<u64>, WordIvcError> {
+        if advice.len() != self.lanes() || state.len() != self.program().state_words() {
             return Err(WordIvcError::AdviceShape);
         }
-        let mut inputs = vec![0; self.evaluator.input_words().len()];
-        let mut state = start;
-        let mut rows = Vec::with_capacity(ports.lanes);
-        for step in advice {
-            let words = step.as_ref();
-            if words.len() != inputs.len() - 4 {
+        let mut given = state.to_vec();
+        for lane in advice {
+            let words = lane.as_ref();
+            if words.len() != self.arity {
                 return Err(WordIvcError::AdviceShape);
             }
-            inputs[..4].copy_from_slice(&state);
-            inputs[4..].copy_from_slice(words);
-            let mut row = vec![0; self.relation.lane_words()];
-            self.evaluator.eval_1(&inputs, &mut row);
-            state = ports.output.map(|i| row[i]);
-            rows.push(row);
+            given.extend_from_slice(words);
         }
-        Ok((state, rows))
+        self.step.witness(&given)
     }
 
-    /// Reconstruct and check the next block from its public advice.
-    pub fn check_block<A: AsRef<[u64]>>(
-        &self,
-        start: State,
-        advice: &[A],
-    ) -> Result<State, WordIvcError> {
-        let (_, rows) = self.trace(start, advice)?;
-        Ok(self.relation.check_block(start, &rows)?)
+    fn next<A: AsRef<[u64]>>(&self, tip: &Tip, advice: &[A]) -> Result<(Tip, Vec<u64>), WordIvcError> {
+        let p = self.program();
+        let witness = self.witness(&tip.state, advice)?;
+        p.check(&tip.state, &witness)?;
+        let mut digest = tip.digest;
+        for copy in 0..p.copies() {
+            digest = p.digest(digest, &p.public_at(&witness, copy), &p.state_at(&witness, copy))?;
+        }
+        let blocks = tip
+            .blocks
+            .checked_add(1)
+            .ok_or(StepError::BadStatement("block count exhausted"))?;
+        let next = Tip {
+            blocks,
+            state: p.state_of(&witness),
+            digest,
+        };
+        Ok((next, witness))
     }
 
-    /// The underlying prover checks every generated row and the state links.
-    /// The caller can pass the bytes to a new verifier with independent pins.
+    /// Replay the next block from `tip` and its public advice, one row of
+    /// advice per lane, and return the statement its receipt must prove.
+    pub fn check_block<A: AsRef<[u64]>>(&self, tip: &Tip, advice: &[A]) -> Result<Tip, WordIvcError> {
+        self.next(tip, advice).map(|(next, _)| next)
+    }
+
+    /// Prove the next block from `receipt`, the receipt of `tip` under
+    /// `cycle` (the cycle's leaf at the genesis tip). The predecessor is
+    /// not decided here. Any receiver decides the result with
+    /// [`Tip::verify`] against the returned tip.
     pub fn append<A: AsRef<[u64]>>(
         &self,
-        initial: State,
-        prior: Option<&VerifiedTransition>,
+        cycle: &Cycle<'_, '_>,
+        tip: &Tip,
+        receipt: &[u8],
         advice: &[A],
         seed: [u8; 32],
-    ) -> Result<(State, Vec<u8>), WordIvcError> {
-        let start = prior.map_or(initial, VerifiedTransition::state);
-        let (end, rows) = self.trace(start, advice)?;
-        let proof = self.relation.append_wide(initial, prior, &rows, seed)?;
-        Ok((end, proof))
+    ) -> Result<(Tip, Vec<u8>), WordIvcError> {
+        let (next, witness) = self.next(tip, advice)?;
+        let proof = cycle.advance(tip.count(), receipt, &witness, seed)?;
+        Ok((next, proof))
     }
 }
 
@@ -119,23 +190,35 @@ pub(crate) mod tests {
     const PERM: &[u8] = include_bytes!(
         "../../../../dsig-v2/crates/dsig-sheetpan/descriptors/transition_permutation.wprg"
     );
-    const INIT: State = [1, 17, 23, 41];
+    const INIT: [u64; 4] = [1, 17, 23, 41];
 
     #[test]
     fn generates_lanes_from_advice_and_state() {
         let mix = WordIvc::register(MIX, 3, &[8]).unwrap();
-        let (end, rows) = mix.trace(INIT, &[[1], [2], [3]]).unwrap();
-        assert_eq!(end, [41, 17, 18, 21]);
-        assert_eq!(&rows[1][..4], &rows[0][4..8]);
-        assert!(mix.trace(INIT, &[[0; 0]; 3]).is_err());
-        assert!(mix.trace(INIT, &[[0]; 2]).is_err());
+        let genesis = Tip::genesis(INIT.to_vec());
+        let w = mix.witness(&INIT, &[[1], [2], [3]]).unwrap();
+        let p = mix.program();
+        assert_eq!(p.state_at(&w, 0), &p.trace(&w, 1)[..4]);
+        let next = mix.check_block(&genesis, &[[1], [2], [3]]).unwrap();
+        assert_eq!((next.blocks, &next.state[..]), (1, &[41, 17, 18, 21][..]));
+        // CycleMixer.mixer_step: one digest extension per application,
+        // over its message and the state it leaves.
+        let mut digest = [0; 4];
+        for (m, s) in [(1, [17, 23, 41, 17]), (2, [23, 41, 17, 18]), (3, [41, 17, 18, 21])] {
+            digest = p.digest(digest, &[m], &s).unwrap();
+        }
+        assert_ne!(digest, [0; 4]);
+        assert_eq!(next.digest, digest);
+        assert!(mix.check_block(&genesis, &[[0; 0]; 3]).is_err());
+        assert!(mix.check_block(&genesis, &[[0]; 2]).is_err());
         assert!(WordIvc::register(MIX, 3, &[]).is_err());
+        assert!(WordIvc::register(MIX, 3, &[2]).is_err());
 
         let perm = WordIvc::register(PERM, 16, &[]).unwrap();
-        let (out, rows) = perm.trace(INIT, &[[0; 0]; 16]).unwrap();
-        assert_eq!(rows[0].len(), 256);
+        assert_eq!(perm.program().capacity().words, 256);
+        let out = perm.check_block(&genesis, &[[0; 0]; 16]).unwrap();
         assert_eq!(
-            out,
+            out.state,
             [
                 16221613969796058386,
                 6646969270507724991,
@@ -145,40 +228,54 @@ pub(crate) mod tests {
         );
     }
 
-    /// Two three-lane mixer blocks generated from public advice 1..=3 and
-    /// 4..=6, the second extending the first. Each receipt is accepted by a
-    /// verifier built separately from the Lean program before it is returned.
-    /// Proved once per test process.
-    pub(crate) fn mixer_history() -> &'static [Vec<u8>; 2] {
-        static HISTORY: std::sync::OnceLock<[Vec<u8>; 2]> = std::sync::OnceLock::new();
+    /// The leaf and two three-lane mixer blocks generated from public advice
+    /// 1..=3 and 4..=6, the second extending the first. Each receipt is
+    /// accepted by a cycle registered separately from the Lean program
+    /// before it is returned. Proved once per test process.
+    pub(crate) fn mixer_history() -> &'static [(Tip, Vec<u8>); 2] {
+        static HISTORY: std::sync::OnceLock<[(Tip, Vec<u8>); 2]> = std::sync::OnceLock::new();
         HISTORY.get_or_init(|| {
             let program = WordIvc::register(MIX, 3, &[8]).unwrap();
-            let verifier = Transition::from_lean_wprg(MIX, 3).unwrap();
-            let (end, first) = program
-                .append(INIT, None, &[[1], [2], [3]], [13; 32])
+            let cycle = program.cycle(INIT.to_vec()).unwrap();
+            let verifier = WordIvc::register(MIX, 3, &[8])
+                .unwrap()
+                .cycle(INIT.to_vec())
                 .unwrap();
-            assert_eq!(end, [41, 17, 18, 21]);
-            let predecessor = verifier.verify(&first, INIT, 3, end).unwrap();
+            let genesis = Tip::genesis(INIT.to_vec());
+            let leaf = cycle.leaf([12; 32]).unwrap();
+            genesis.verify(&verifier, &leaf).unwrap();
+            let (tip, first) = program
+                .append(&cycle, &genesis, &leaf, &[[1], [2], [3]], [13; 32])
+                .unwrap();
+            assert_eq!(tip.state, [41, 17, 18, 21]);
+            tip.verify(&verifier, &first).unwrap();
             let (end, second) = program
-                .append(INIT, Some(&predecessor), &[[4], [5], [6]], [14; 32])
+                .append(&cycle, &tip, &first, &[[4], [5], [6]], [14; 32])
                 .unwrap();
-            let accepted = verifier.verify(&second, INIT, 6, [21, 61, 4, 1]).unwrap();
-            assert_eq!(end, accepted.state());
-            assert_eq!(accepted.steps(), 6);
+            assert_eq!((end.blocks, &end.state[..]), (2, &[21, 61, 4, 1][..]));
+            end.verify(&verifier, &second).unwrap();
             eprintln!("generated history receipts={} B, {} B", first.len(), second.len());
-            [first, second]
+            [(tip, first), (end, second)]
         })
     }
 
-    /// Two recursive mixer blocks from advice, each accepted by a separate
-    /// verifier: `cargo test --locked -j4 -p panzk-zkvm --lib -- word_ivc::tests --nocapture`
-    /// with `DSIG_THREADS=4 RAYON_NUM_THREADS=4`: on hbox (2026-12-17), together
-    /// with the node test below, 21 s and 1.19 GiB peak RSS; receipts 526 KB.
+    /// Two recursive mixer blocks from advice, each accepted by a separately
+    /// registered cycle, and each accepted only at its own count, start and
+    /// digest: `cargo test --locked -j4 -p panzk-zkvm --lib -- word_ivc::tests --nocapture`
+    /// with `DSIG_THREADS=4 RAYON_NUM_THREADS=4`.
     #[test]
     fn independently_verify_generated_history() {
-        let [first, second] = mixer_history();
-        let verifier = Transition::from_lean_wprg(MIX, 3).unwrap();
-        assert!(verifier.verify(second, INIT, 3, [21, 61, 4, 1]).is_err());
-        assert!(verifier.verify(first, INIT, 6, [21, 61, 4, 1]).is_err());
+        let [(tip, first), (end, second)] = mixer_history();
+        let program = WordIvc::register(MIX, 3, &[8]).unwrap();
+        let verifier = program.cycle(INIT.to_vec()).unwrap();
+        assert!(tip.verify(&verifier, second).is_err());
+        assert!(end.verify(&verifier, first).is_err());
+        // The right count and state with the digest of another last
+        // message.
+        let mut other = end.clone();
+        other.digest = program.check_block(tip, &[[4], [5], [7]]).unwrap().digest;
+        assert!(other.verify(&verifier, second).is_err());
+        let elsewhere = program.cycle(vec![2, 17, 23, 41]).unwrap();
+        assert!(end.verify(&elsewhere, second).is_err());
     }
 }
