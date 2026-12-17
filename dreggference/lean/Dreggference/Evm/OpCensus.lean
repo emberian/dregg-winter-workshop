@@ -15,8 +15,8 @@ The forms and the hypotheses tested here are those of:
 * `TxTreeStmt.rootStmt` (a transaction whose top-level frame is a `RootRuns` hypothesis):
   `hto` (not a creation), `hauth` (no authorization list), `hpre` (the target is not a
   precompile), `hdel` (the target's code is not a delegation designator);
-* `TxTreeStmt.rootCore` for a set-code transaction whose authorization tuples all skip
-  (`TxAuth.AuthSkips`);
+* `TxTreeStmt.rootCore` for a set-code transaction whose authorization tuples skip or apply to
+  nonempty authorities other than the target and its delegate (`TxAuth.Auths`);
 * `TxPlainTmpl.plainStmt` (a value transfer to a codeless account): sender, target and coinbase
   distinct, no blob fee, the target not left empty;
 * `TxPlainTmpl.tmplStmt` / `tmplStmt_legacy` (an instance of the one plain-transfer template):
@@ -41,7 +41,7 @@ open Jaune Recording
 structure TxShape where
   create : Bool
   auth : Bool
-  authSkip : Bool
+  authWhy : Option String
   precompile : Bool
   delegatedTarget : Bool
   code : Bool
@@ -64,20 +64,30 @@ def txKind (tx : Jaune.Transaction) : String :=
   | .eip4844 .. => "4844"
   | .eip7702 .. => "7702"
 
-/-- Whether every authorization tuple skips (`TxAuth.AuthSkips`), on the state after preparation
-(the tuples skip on their own words or their authorities' words, which preparation changes only
-for the sender). -/
-def authSkips (block : BlockContext) (st : State) (snd : Option Address) (tx : Jaune.Transaction) : Bool :=
-  tx.authorizationList.all fun auth =>
-    if auth.chainId != block.chainId.toU256 && auth.chainId != 0 then true
-    else if auth.nonce = UInt64.max then true
-    else match recoverAuthority auth with
-      | .error (.invalidSignature _) => true
-      | .error _ => false
-      | .ok a =>
-        let acc := st.get a
-        let n := if snd = some a then acc.nonce + 1 else acc.nonce
-        !(acc.code.isEmpty || decide (isValidDelegation acc.code)) || n != auth.nonce
+/-- Whether `rootCore` covers a set-code transaction's tuples (`TxAuth.Auths`), as Jaune's
+`authorizationStep` reads them on the state after preparation: each tuple is skipped, or applies
+to an authority that is not the empty account, whose code write does not erase it, and that is
+neither the target nor the target's delegate (`hnt`, `hnd`). `none` when covered, else why not. -/
+def authCover (block : BlockContext) (st : State) (snd : Option Address) (tx : Jaune.Transaction) :
+    Option String := Id.run do
+  let mut w := match snd with | some s => st.incrementNonce s | none => st
+  let t := tx.type.to?
+  let dl := match t with | some x => block.rules.delegatedCodeAddress (st.getCode x) | none => none
+  for auth in tx.authorizationList do
+    if auth.chainId != block.chainId.toU256 && auth.chainId != 0 then continue
+    if auth.nonce = UInt64.max then continue
+    match recoverAuthority auth with
+    | .error (.invalidSignature _) => continue
+    | .error _ => return some "an authority's recovery faults"
+    | .ok a =>
+      let acc := w.get a
+      if !(acc.code.isEmpty || decide (isValidDelegation acc.code)) || acc.nonce != auth.nonce then continue
+      if decide acc.isEmpty then return some "a tuple applies to an empty authority (EIP-161 invariant)"
+      if auth.address = 0 && acc.nonce = 0 && acc.balance = 0 then return some "a tuple's code write erases its authority"
+      if t == some a || dl == some a then return some "hnt/hnd: a tuple writes the target or its delegate"
+      let code := if auth.address = 0 then .empty else (eoaDelegationMarker ++ auth.address.toBytes).toByteArray
+      w := (w.setCode a code).incrementNonce a
+  return none
 
 def shape (block : BlockContext) (st : State) (tx : Jaune.Transaction) : TxShape :=
   let snd := (recoverSender block.chainId tx).toOption
@@ -87,7 +97,7 @@ def shape (block : BlockContext) (st : State) (tx : Jaune.Transaction) : TxShape
   let tAcc := match t with | some a => st.get a | none => Account.nil
   { create := t.isNone
     auth := !tx.authorizationList.isEmpty
-    authSkip := authSkips block st snd tx
+    authWhy := authCover block st snd tx
     precompile := match t with | some a => decide (block.rules.isPrecompile a) | none => false
     delegatedTarget := decide (isValidDelegation tCode)
     code := tCode.size != 0
@@ -105,9 +115,10 @@ def shape (block : BlockContext) (st : State) (tx : Jaune.Transaction) : TxShape
 /-- The covering form and, where none covers, the hypotheses the nearest form fails. -/
 def classifyTx (s : TxShape) : String × List String :=
   if s.create then ("none", ["hto: creation"]) else
-  if s.auth && !s.authSkip then ("none", ["hsk: an authorization tuple applies"]) else
   if s.auth then
-    (if s.precompile then ("none", ["hpre: precompile target"]) else ("rootCore", ["tuples skip"])) else
+    match s.authWhy with
+    | some why => ("none", [why])
+    | none => if s.precompile then ("none", ["hpre: precompile target"]) else ("rootCore", ["set-code tuples"]) else
   if s.precompile then ("none", ["hpre: precompile target"]) else
   if s.delegatedTarget then ("delStmt", []) else
   if s.code then ("rootStmt", []) else
