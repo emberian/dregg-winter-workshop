@@ -398,4 +398,70 @@ theorem tri_frobProg (E : Env) (fd : FdShape) (la : AdvLay) :
 
 #assert_std_axioms frobSrc_eq tri_frobProg
 
+/-! ## The weight region's lane -/
+
+/-- `idx3 b i` is `b + 3 i`. -/
+theorem tri_idx3v (E : Env) (R : Nat → Nat → Prop) (hR : Mono R) (b i : Nat) :
+    Tri E (fun n e => R n e ∧ b < n ∧ i < n) (idx3 b i)
+      (fun a n e => R n e ∧ a < n ∧ E.w a = E.w b + BitVec.ofNat 64 (3 * (E.w i).toNat)) := by
+  unfold idx3
+  refine tri_bind E (tri_shift E _ i _) fun i2 => ?_
+  refine tri_bind E (tri_add E _ i2 i) fun i3 => ?_
+  refine tri_conseq E (tri_add E _ b i3) (fun _ _ h => h)
+    fun a n e ⟨⟨⟨⟨hR', hb, hi⟩, hn2, hw2⟩, hn3, hw3⟩, hn, hw⟩ => ⟨hR _ _ _ _ (by omega) (Nat.le_refl _) hR', by omega,
+      ?_⟩
+  rw [hw (by omega) (by omega), hw3 (by omega) (by omega), hw2 (by omega),
+    show (PanZk.Zkvm.WordCompile.ShiftOp.sll 1).eval (E.w i) = E.w i <<< 1 from
+      PanZk.Zkvm.TransparentOpeningFe.eval_sll (E.w i) 1 (by decide)]
+  congr 1
+  apply BitVec.eq_of_toNat_eq
+  simp only [BitVec.toNat_add, BitVec.toNat_shiftLeft, BitVec.toNat_ofNat]
+  omega
+
+theorem tri_carryOff (E : Env) (P : Nat → Nat → Prop) (o : Nat) : ∀ l : List Nat,
+    Tri E P (l.mapM fun k => SP.carryIn (o + k)) (fun ws n e => P n e ∧ ws = l.map fun k => 2 + (o + k))
+  | [] => tri_ret E [] fun _ _ h => ⟨h, rfl⟩
+  | k :: l => by
+    rw [List.mapM_cons]
+    refine tri_pure_bind E ?_
+    exact tri_bind E (tri_carryOff E P o l) fun xs => tri_ret E _ fun n e ⟨h, hx⟩ => ⟨h, by rw [hx]; rfl⟩
+
+/-- The field value of the carried words `o .. o + 4`. -/
+def carriedExt (E : Env) (o : Nat) : BinExt320 := ofW ((List.range 5).map fun j => E.w (2 + (o + j)))
+
+/-- Field values from the carried words `5 t .. 5 t + 4`, `t` in `l`. -/
+theorem tri_carryExts (E : Env) (R : Nat → Nat → Prop) (hR : Mono R) :
+    ∀ l : List Nat, (∀ n e, R n e → ∀ t ∈ l, 2 + (5 * t + 5) ≤ n) → Tri E R (l.mapM fun t => do
+        let ws ← (List.range 5).mapM fun k => SP.carryIn (5 * t + k)
+        SP.extFromWords ws)
+      (fun xs n e => R n e ∧ xs.length = l.length ∧ (∀ y ∈ xs, y < e) ∧
+        ∀ k (hk : k < l.length), E.x (xs.getD k 0) = carriedExt E (5 * l[k]))
+  | [], _ => tri_ret E [] fun _ _ h => ⟨h, rfl, fun _ hy => absurd hy List.not_mem_nil,
+      fun _ hk => absurd hk (Nat.not_lt_zero _)⟩
+  | t :: l, hb => by
+    rw [List.mapM_cons]
+    refine tri_bind E (tri_bind E (tri_carryOff E R (5 * t) (List.range 5)) fun ws =>
+      tri_conseq E (tri_extFromWords E _ ws) (fun _ _ h => h)
+        (Q' := fun x n e => R n e ∧ x < e ∧ E.x x = carriedExt E (5 * t))
+        fun x n e ⟨⟨hRn, hws⟩, he, hx⟩ => ⟨hR n x n e (Nat.le_refl _) (by omega) hRn, by omega, by
+          rw [hx (fun i hi => by
+            rw [hws] at hi
+            simp only [List.mem_map, List.mem_range] at hi
+            obtain ⟨k, hk, rfl⟩ := hi
+            have := hb n x hRn t List.mem_cons_self; omega), hws, List.map_map]
+          rfl⟩) fun x => ?_
+    have hR' : Mono fun n e => R n e ∧ x < e ∧ E.x x = carriedExt E (5 * t) :=
+      fun n e n' e' hn he ⟨h1, h2, h3⟩ => ⟨hR n e n' e' hn he h1, by omega, h3⟩
+    refine tri_bind E (tri_carryExts E _ hR' l fun n e h t' ht' => hb n e h.1 t' (List.mem_cons_of_mem _ ht'))
+      fun xs => ?_
+    refine tri_ret E _ fun n e ⟨⟨hRn, hx, hxv⟩, hl, hxs, hk⟩ => ⟨hRn, by simp [hl], fun y hy => ?_, fun k hk' => ?_⟩
+    · rcases List.mem_cons.mp hy with rfl | hy
+      · exact hx
+      · exact hxs y hy
+    · cases k with
+      | zero => exact hxv
+      | succ k => exact hk k (by simp at hk'; omega)
+
+#assert_std_axioms tri_idx3v tri_carryOff tri_carryExts
+
 end PanZk.Zkvm.TransparentOpeningW
