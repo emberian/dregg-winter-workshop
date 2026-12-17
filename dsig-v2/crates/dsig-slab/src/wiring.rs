@@ -41,8 +41,9 @@ use dsig_field::rng::XofRng;
 
 use crate::hidden::{Algebra, Coprocessor, HiddenShape, Plain, PublicHeader, Tx, verify_quad_rounds};
 use crate::layout::Layout;
-use crate::wiring_lean::{Arena, words};
+use crate::lean_arena::Arena;
 use crate::slab::{Claim, CoProver, CoVerifier, Bits};
+use crate::wiring_lean::words;
 
 const LABEL: &[u8] = b"dsig-spine/wiring";
 const LABEL_COMPACT: &[u8] = b"dsig-spine/wiring/compact/v1";
