@@ -1,0 +1,429 @@
+import Dsig.Compiler.Trace
+import Dsig.Verifier.WiringCEval
+
+/-! # The compiled wiring weight as a straight-line program
+
+`Dsig.Verifier.WiringC.evalAt` reads the statement's words and `UInt64`
+arguments for its control flow and a field value only through `isZero`. So
+for a fixed statement it is a straight-line program in the operations; this
+module records it and proves the program computes `W~`.
+
+* `Hom φ ψ`: a map of handles `φ` and of scratch tokens `ψ` that commutes with
+  every operation of `WiringC.Ops` (the scratch list's `push`, `get` and `len`
+  included) and reads the same words. Each definition of `WiringC` is carried
+  through it (`*_hom`), up to `evalAt_hom`: `ψ (evalAt tgt t mu n) = evalAt tgt
+  (ψ t) mu n`. The `isZero` field asks both instances to answer alike, which
+  is why `WiringCSound.Env` takes any sound zero test.
+* `instTree w`: the recording instance over the words `w`, the free instance of
+  `Dsig.Compiler.Trace`: handles are operation trees, the scratch list is an
+  `Array` of trees, and `isZero` is `false`, so the recorded program is the one
+  with no product skipped and is the same at every point. Products and sums with
+  a structural zero or one fold (`Trace.mkMul`, `Trace.mkAdd`).
+* `evalHom x w`: tree evaluation at the point `x` is a `Hom` from `instTree w`
+  to the model at `x` whose zero test is `false` (`envAt`).
+* `record w mu n`: the program, `Trace.linearize` of the pushed result: only
+  the steps the result depends on (the scratch list also holds rows and table
+  entries the result never reads; for `exampleKey` 366 steps against 8,305).
+* `record_eval`: **for every point**, replaying `record w μ n` gives, at its
+  result register, `(decode w).weightAt r ρ` (`WiringCEval.evalAt_weight_eq`),
+  and `record_mle` the multilinear extension of the expanded constraint list's
+  weights (`WiringCEval.evalAt_mle`). Hypotheses: `WordsOk w` and
+  `(decode w).ok`, which the receiver checks on the words before it records.
+-/
+
+namespace Dsig.Verifier.WiringCRecord
+
+open Dsig.Verifier.WiringC Dsig.Verifier.WiringCSound Dsig.Verifier.WiringSpec
+open Dsig.Verifier.WiringCWords Dsig.Verifier.WiringCEval
+open Dsig.Compiler.Trace
+open Dsig.Piop Dsig.Piop.Twist CommRingOps LawfulCommRing
+open Dsig.Compiler.UniformRowBlockSound (eqVec)
+
+set_option autoImplicit false
+set_option linter.unusedSimpArgs false
+
+/-- A map between two instances that commutes with every operation, the scratch list's
+    included, and reads the same words. -/
+structure Hom {H₁ T₁ H₂ T₂ : Type} [Ops H₁ T₁] [Ops H₂ T₂] (φ : H₁ → H₂) (ψ : T₁ → T₂) : Prop where
+  mul : ∀ a b, φ (Ops.mul a b) = Ops.mul (φ a) (φ b)
+  add : ∀ a b, φ (Ops.add a b) = Ops.add (φ a) (φ b)
+  zero : φ (Ops.zero (H := H₁)) = Ops.zero
+  one : φ (Ops.one (H := H₁)) = Ops.one
+  coord : ∀ i, φ (Ops.coord i) = Ops.coord i
+  eq : ∀ b n i, φ (Ops.eq b n i) = Ops.eq b n i
+  word : ∀ i, Ops.word H₁ i = Ops.word H₂ i
+  push : ∀ t h, ψ (Ops.push t h) = Ops.push (ψ t) (φ h)
+  get : ∀ t i, φ (Ops.get t i) = Ops.get (ψ t) i
+  len : ∀ t, Ops.len (H := H₂) (ψ t) = Ops.len (H := H₁) t
+  isZero : ∀ h, Ops.isZero (φ h) = Ops.isZero h
+  addEqMul : ∀ a h b n i, φ (Ops.addEqMul a h b n i) = Ops.addEqMul (φ a) (φ h) b n i
+
+theorem loop_unfold {α : Type} (n : UInt64) (f : α → UInt64 → α) (i : UInt64) (acc : α) :
+    loop n f i acc = if i < n then loop n f (i + 1) (f acc i) else acc := by
+  conv => lhs; rw [loop]
+  by_cases h : i < n <;> simp [h]
+
+/-- `g` carried through a loop whose step `g` commutes with. -/
+theorem loop_map {α β : Type} (g : α → β) (n : UInt64) (f : α → UInt64 → α) (f' : β → UInt64 → β)
+    (h : ∀ a i, g (f a i) = f' (g a) i) (i : UInt64) (acc : α) (acc' : β) (ha : g acc = acc') :
+    g (loop n f i acc) = loop n f' i acc' := by
+  subst ha
+  induction i, acc using loop.induct n f with
+  | case1 i acc hi ih =>
+    rw [loop_unfold n f i acc, loop_unfold n f' i (g acc)]
+    simp only [hi, ↓reduceIte, ih, h]
+  | case2 i acc hi =>
+    rw [loop_unfold n f i acc, loop_unfold n f' i (g acc)]
+    simp only [hi, ↓reduceIte]
+
+section hom
+
+variable {H₁ T₁ H₂ T₂ : Type} [Ops H₁ T₁] [Ops H₂ T₂] {φ : H₁ → H₂} {ψ : T₁ → T₂} (hφ : Hom φ ψ)
+include hφ
+
+local infixl:65 " ⊞ " => Ops.add
+local infixl:70 " ⊠ " => Ops.mul
+
+/-! ## Handles and the scratch list -/
+
+theorem rd_hom (i : UInt64) : rd H₁ i = rd H₂ i := hφ.word i
+
+theorem zero_hom : φ (WiringC.zero (H := H₁)) = WiringC.zero := hφ.zero
+theorem one_hom : φ (WiringC.one (H := H₁)) = WiringC.one := hφ.one
+
+theorem top_hom (t : T₁) : φ (top (H := H₁) t) = top (H := H₂) (ψ t) := by
+  unfold top; rw [hφ.get, hφ.len]
+
+theorem mulz_hom (a b : H₁) : φ (mulz a b) = mulz (φ a) (φ b) := by
+  unfold mulz; rw [hφ.isZero]; split <;> simp only [zero_hom hφ, hφ.mul]
+
+theorem eqBit_hom (x : H₁) (b : Bool) : φ (WiringC.eqBit x b) = WiringC.eqBit (φ x) b := by
+  unfold WiringC.eqBit; cases b <;> simp [hφ.add, one_hom hφ]
+
+theorem sum_hom (n : UInt64) (f : UInt64 → H₁) : φ (sum n f) = sum n fun i => φ (f i) := by
+  unfold sum
+  exact loop_map φ n _ _ (fun a i => hφ.add a (f i)) 0 _ _ (zero_hom hφ)
+
+theorem sumEq_hom (n bV kV : UInt64) (g : UInt64 → H₁) :
+    φ (sumEq n bV kV g) = sumEq n bV kV fun k => φ (g k) := by
+  unfold sumEq
+  exact loop_map φ n _ _ (fun a k => hφ.addEqMul a (g k) bV kV k) 0 _ _ (zero_hom hφ)
+
+theorem sumIf_hom (n : UInt64) (p : UInt64 → Bool) (f : UInt64 → H₁) :
+    φ (sumIf n p f) = sumIf n p fun i => φ (f i) := by
+  unfold sumIf
+  exact loop_map φ n _ _ (fun a i => by by_cases h : p i <;> simp [h, hφ.add]) 0 _ _ (zero_hom hφ)
+
+/-! ## The automaton -/
+
+theorem cell_hom (t : T₁) (row L : UInt64) (cmp : Bool) (c : UInt64) :
+    φ (cell (H := H₁) t row L cmp c) = cell (H := H₂) (ψ t) row L cmp c := by
+  unfold cell; rw [hφ.get]
+
+theorem src_hom (t : T₁) (row L : UInt64) (cb u ncmp : Bool) (c : UInt64) :
+    φ (src (H := H₁) t row L cb u ncmp c) = src (H := H₂) (ψ t) row L cb u ncmp c := by
+  unfold src; simp only [apply_ite φ, hφ.add, cell_hom hφ, zero_hom hφ]
+
+theorem term_hom (t : T₁) (row L s : UInt64) (bb cb ncmp : Bool) (nc : UInt64) (u e : Bool) (p : H₁) :
+    φ (term t row L s bb cb ncmp nc u e p) = term (ψ t) row L s bb cb ncmp nc u e (φ p) := by
+  unfold term; simp only [apply_ite φ, mulz_hom hφ, src_hom hφ, zero_hom hφ]
+
+theorem next_hom (t : T₁) (row L s : UInt64) (bb cb ncmp : Bool) (p00 p01 p10 p11 : H₁) (nc : UInt64) :
+    φ (next t row L s bb cb ncmp p00 p01 p10 p11 nc) =
+      next (ψ t) row L s bb cb ncmp (φ p00) (φ p01) (φ p10) (φ p11) nc := by
+  unfold next; simp only [hφ.add, term_hom hφ]
+
+theorem step_hom (t : T₁) (row L s : UInt64) (bb cb full : Bool) (zk wk : H₁) :
+    ψ (step t row L s bb cb full zk wk) = step (ψ t) row L s bb cb full (φ zk) (φ wk) := by
+  unfold step
+  apply loop_map
+  · intro a i; simp only [hφ.push, apply_ite φ, zero_hom hφ, next_hom hφ, hφ.mul, eqBit_hom hφ]
+  · apply loop_map
+    · intro a i; simp only [hφ.push, next_hom hφ, hφ.mul, eqBit_hom hφ]
+    · rfl
+
+theorem run_hom (t : T₁) (zb wb K L s base cnt : UInt64) (full : Bool) :
+    ψ (run (H := H₁) t zb wb K L s base cnt full) = run (H := H₂) (ψ t) zb wb K L s base cnt full := by
+  unfold run
+  apply loop_map
+  · intro a j; simp only [step_hom hφ, hφ.coord, hφ.len]
+  · apply loop_map
+    · intro a i; simp only [hφ.push, zero_hom hφ]
+    · apply loop_map
+      · intro a c; simp only [hφ.push, apply_ite φ, one_hom hφ, zero_hom hφ]
+      · rfl
+
+theorem affine_hom (t : T₁) (zb K wb n base s count : UInt64) :
+    ψ (affine (H := H₁) t zb K wb n base s count) = affine (H := H₂) (ψ t) zb K wb n base s count := by
+  unfold affine
+  simp only [← run_hom hφ]
+  simp only [hφ.push, sum_hom hφ, mulz_hom hφ, cell_hom hφ, hφ.eq, hφ.len]
+
+theorem strideSum_hom (t : T₁) (zb K wb n base stride count : UInt64) :
+    ψ (strideSum (H := H₁) t zb K wb n base stride count) = strideSum (H := H₂) (ψ t) zb K wb n base stride count := by
+  unfold strideSum
+  simp only [apply_ite ψ, hφ.push, affine_hom hφ, hφ.mul, hφ.eq, top_hom hφ, sum_hom hφ, mulz_hom hφ]
+
+theorem bitRun_hom (t : T₁) (rbb wb B lo width : UInt64) :
+    ψ (bitRun (H := H₁) t rbb wb B lo width) = bitRun (H := H₂) (ψ t) rbb wb B lo width := by
+  unfold bitRun; exact run_hom hφ _ _ _ _ _ _ _ _ _
+
+theorem stridedSideCore_hom (t : T₁) (rkb K rbb B wb n start stride count width : UInt64) :
+    ψ (stridedSideCore (H := H₁) t rkb K rbb B wb n start stride count width) =
+      stridedSideCore (H := H₂) (ψ t) rkb K rbb B wb n start stride count width := by
+  unfold stridedSideCore
+  simp only [← bitRun_hom hφ, ← strideSum_hom hφ]
+  simp only [apply_ite ψ, hφ.push, hφ.add, hφ.mul, cell_hom hφ, top_hom hφ, zero_hom hφ, hφ.len,
+    sum_hom hφ, mulz_hom hφ, hφ.eq]
+
+theorem stridedSide_hom (t : T₁) (rkb K rbb B wb n start stride count width : UInt64) :
+    ψ (stridedSide (H := H₁) t rkb K rbb B wb n start stride count width) =
+      stridedSide (H := H₂) (ψ t) rkb K rbb B wb n start stride count width := by
+  unfold stridedSide
+  simp only [apply_ite ψ, hφ.push, zero_hom hφ, stridedSideCore_hom hφ, hφ.isZero, hφ.eq]
+  simp only [← hφ.eq, hφ.isZero]
+
+/-! ## The statement's words -/
+
+theorem cnt_hom (k : UInt64) : cnt H₁ k = cnt H₂ k := rd_hom hφ _
+
+theorem offsets_hom : oFx H₁ = oFx H₂ ∧ oWc H₁ = oWc H₂ ∧ oFw H₁ = oFw H₂ ∧ oSc H₁ = oSc H₂ ∧
+    oSf H₁ = oSf H₂ ∧ oSt H₁ = oSt H₂ ∧ oSz H₁ = oSz H₂ ∧ oSl H₁ = oSl H₂ := by
+  simp only [oSl, oSz, oSt, oSf, oSc, oFw, oWc, oFx, cnt_hom hφ, and_self]
+
+theorem nItems_hom : nItems H₁ = nItems H₂ := by simp only [nItems, cnt_hom hφ]
+
+theorem legacyFlat_hom : legacyFlat H₁ = legacyFlat H₂ := by simp only [legacyFlat, cnt_hom hφ]
+
+theorem itemCountAt_hom (c6 c7 o6 o7 o8 j : UInt64) :
+    itemCountAt H₁ c6 c7 o6 o7 o8 j = itemCountAt H₂ c6 c7 o6 o7 o8 j := by
+  simp only [itemCountAt, cnt_hom hφ, rd_hom hφ]
+
+theorem itemWidthAt_hom (c6 c7 o6 o7 o8 j : UInt64) :
+    itemWidthAt H₁ c6 c7 o6 o7 o8 j = itemWidthAt H₂ c6 c7 o6 o7 o8 j := by
+  simp only [itemWidthAt, rd_hom hφ]
+
+theorem itemVarsAt_hom (c6 c7 o6 o7 o8 j : UInt64) :
+    itemVarsAt H₁ c6 c7 o6 o7 o8 j = itemVarsAt H₂ c6 c7 o6 o7 o8 j := by
+  simp only [itemVarsAt, itemCountAt_hom hφ, itemWidthAt_hom hφ]
+
+theorem itemVars_hom (j : UInt64) : itemVars H₁ j = itemVars H₂ j := by
+  obtain ⟨-, -, -, -, -, h6, h7, h8⟩ := offsets_hom hφ
+  simp only [itemVars, cnt_hom hφ, h6, h7, h8, itemVarsAt_hom hφ]
+
+theorem sizeFrom_hom (nI j acc : UInt64) : sizeFrom H₁ nI j acc = sizeFrom H₂ nI j acc := by
+  conv => lhs; rw [sizeFrom]
+  conv => rhs; rw [sizeFrom]
+  by_cases h : j < nI
+  · simp only [h, ↓reduceDIte, itemVars_hom hφ, sizeFrom_hom nI (j + 1)]
+  · simp only [h, ↓reduceDIte]
+termination_by (nI - j).toNat
+decreasing_by exact sub_succ_lt h
+
+theorem maxFrom_hom (c6 c7 o6 o7 o8 nI j acc : UInt64) :
+    maxFrom H₁ c6 c7 o6 o7 o8 nI j acc = maxFrom H₂ c6 c7 o6 o7 o8 nI j acc := by
+  conv => lhs; rw [maxFrom]
+  conv => rhs; rw [maxFrom]
+  by_cases h : j < nI
+  · simp only [h, ↓reduceDIte, itemVarsAt_hom hφ, maxFrom_hom c6 c7 o6 o7 o8 nI (j + 1)]
+  · simp only [h, ↓reduceDIte]
+termination_by (nI - j).toNat
+decreasing_by exact sub_succ_lt h
+
+/-- The number of challenges reads only the words. -/
+theorem muOf_hom : muOf H₁ = muOf H₂ := by
+  unfold muOf; simp only [legacyFlat_hom hφ, cnt_hom hφ, nItems_hom hφ, sizeFrom_hom hφ]
+
+/-! ## A key's wiring -/
+
+theorem runTable_hom (t : T₁) (wb : UInt64) : ψ (runTable (H := H₁) t wb) = runTable (H := H₂) (ψ t) wb := by
+  unfold runTable
+  simp only [hφ.len]
+  apply loop_map
+  · intro a i
+    simp only [hφ.push, apply_ite φ, hφ.add, hφ.get, hφ.mul, hφ.eq, zero_hom hφ]
+  · rfl
+
+theorem runAt_hom (acc : H₁) (t : T₁) (tb wb n p len : UInt64) :
+    φ (runAt acc t tb wb n p len) = runAt (φ acc) (ψ t) tb wb n p len := by
+  unfold runAt; simp only [apply_ite φ, hφ.addEqMul, hφ.get]
+
+theorem bitsAt_hom (v len : UInt64) : φ (bitsAt (H := H₁) v len) = bitsAt (H := H₂) v len := by
+  unfold bitsAt; simp only [sumIf_hom hφ, hφ.eq]
+
+theorem listAt_hom (tgt : Bool) (t : T₁) (tb wb n j bV kV : UInt64) :
+    φ (listAt tgt t tb wb n j bV kV) = listAt tgt (ψ t) tb wb n j bV kV := by
+  obtain ⟨h1, h2, h3, h4, h5, -, -, -⟩ := offsets_hom hφ
+  unfold listAt
+  simp only [apply_ite φ, zero_hom hφ, sumEq_hom hφ, sumIf_hom hφ, sum_hom hφ, hφ.eq, hφ.add, hφ.mul,
+    hφ.get, bitsAt_hom hφ, runAt_hom hφ, rd_hom hφ, cnt_hom hφ, h1, h2, h3, h4, h5]
+
+theorem blockAt_hom (tgt : Bool) (t : T₁) (mu n tb c6 c7 o6 o7 o8 j base : UInt64) :
+    ψ (blockAt (H := H₁) tgt t mu n tb c6 c7 o6 o7 o8 j base) =
+      blockAt (H := H₂) tgt (ψ t) mu n tb c6 c7 o6 o7 o8 j base := by
+  unfold blockAt
+  simp only [itemWidthAt_hom hφ, itemCountAt_hom hφ]
+  simp only [apply_ite ψ, hφ.push, hφ.mul, hφ.add, hφ.eq, listAt_hom hφ, zero_hom hφ, stridedSide_hom hφ,
+    top_hom hφ, rd_hom hφ, sum_hom hφ, bitsAt_hom hφ]
+
+theorem walk_hom (tgt : Bool) (mu n nI tb c6 c7 o6 o7 o8 : UInt64) (t : T₁) (v j nxt cursor : UInt64)
+    (acc : H₁) :
+    ψ (walk (H := H₁) tgt mu n nI tb c6 c7 o6 o7 o8 t v j nxt cursor acc) =
+      walk (H := H₂) tgt mu n nI tb c6 c7 o6 o7 o8 (ψ t) v j nxt cursor (φ acc) := by
+  conv => lhs; rw [walk]
+  conv => rhs; rw [walk]
+  by_cases h : j < nI
+  · simp only [h, ↓reduceDIte, itemVarsAt_hom hφ]
+    split
+    · rw [walk_hom tgt mu n nI tb c6 c7 o6 o7 o8 _ v (j + 1), blockAt_hom hφ, hφ.add, top_hom hφ,
+        blockAt_hom hφ]
+    · rw [walk_hom tgt mu n nI tb c6 c7 o6 o7 o8 _ v (j + 1)]
+  · simp only [h, ↓reduceDIte]
+    by_cases hv : nxt < v
+    · simp only [hv, ↓reduceDIte]
+      rw [walk_hom tgt mu n nI tb c6 c7 o6 o7 o8 _ _ 0]
+    · simp only [hv, ↓reduceDIte]
+      rw [hφ.push]
+termination_by (v.toNat, (nI - j).toNat)
+decreasing_by
+  all_goals first
+    | exact Prod.Lex.right _ (sub_succ_lt h)
+    | exact Prod.Lex.left _ _ (UInt64.lt_iff_toNat_lt.1 hv)
+
+/-- **The wiring evaluation is straight-line in the operations.** -/
+theorem evalAt_hom (tgt : Bool) (t : T₁) (mu n : UInt64) :
+    ψ (evalAt (H := H₁) tgt t mu n) = evalAt (H := H₂) tgt (ψ t) mu n := by
+  obtain ⟨h1, -, -, -, -, h6, h7, h8⟩ := offsets_hom hφ
+  unfold evalAt
+  simp only [legacyFlat_hom hφ, nItems_hom hφ, cnt_hom hφ, h1, h6, h7, h8, hφ.len, maxFrom_hom hφ]
+  split
+  · simp only [apply_ite ψ, hφ.push, sumIf_hom hφ, sum_hom hφ, hφ.eq, hφ.add, hφ.mul, rd_hom hφ, cnt_hom hφ,
+      h1]
+  · rw [walk_hom hφ, zero_hom hφ, apply_ite ψ, runTable_hom hφ]
+
+end hom
+
+/-! ## The recording instance -/
+
+/-- The recording instance over the statement's words `w`: handles are operation trees. -/
+def TreeOf (_ : UInt64 → UInt64) : Type := Tree
+
+instance instTree (w : UInt64 → UInt64) : Ops (TreeOf w) (Array Tree) where
+  mul := mkMul
+  add := mkAdd
+  zero := zeroT
+  one := oneT
+  coord i := .leaf (.coord i)
+  eq b n i := .leaf (.eq b n i)
+  word := w
+  push t h := t.push h
+  get t i := t.getD i.toNat zeroT
+  len t := UInt64.ofNat t.size
+  isZero _ := false
+  addEqMul a h b n i := mkAdd a (mkMul h (.leaf (.eq b n i)))
+
+/-- The program of `W~` for the words `w` at `μ = mu` and `n` table coordinates: its steps and
+    the register of its result. -/
+def record (w : UInt64 → UInt64) (mu n : UInt64) : Array Step × Nat :=
+  linearize [] (top (H := TreeOf w) (evalAt (H := TreeOf w) false #[] mu n))
+
+/-- `record` at the statement's own `μ`. -/
+def recordWeight (w : UInt64 → UInt64) (n : UInt64) : Array Step × Nat :=
+  record w (muOf (TreeOf w)) n
+
+variable {F : Type} [LawfulCommRing F]
+
+/-- The leaves at the point `x` (constraint point, then table point), as the model reads them. -/
+def interp (x : List F) : Interp F :=
+  ⟨fun i => x.getD i.toNat CommRingOps.zero, fun b n i => eqVec (vec x b n) i.toNat, fun _ => CommRingOps.zero,
+    fun _ => CommRingOps.zero⟩
+
+/-- The model at `x` and words `w` whose zero test is `false`. -/
+def envAt (x : List F) (w : UInt64 → UInt64) : Env F := ⟨x, w, fun _ => false, fun _ h => nomatch h⟩
+
+/-- **Tree evaluation at a point is a map of instances.** -/
+theorem evalHom (x : List F) (w : UInt64 → UInt64) :
+    Hom (H₁ := TreeOf w) (T₁ := Array Tree) (H₂ := Model (envAt x w)) (T₂ := List F)
+      (Tree.eval (interp x)) (fun t => t.toList.map (Tree.eval (interp x))) where
+  mul a b := mkMul_eval _ a b
+  add a b := mkAdd_eval _ a b
+  zero := rfl
+  one := rfl
+  coord _ := rfl
+  eq _ _ _ := rfl
+  word _ := rfl
+  push t h := (congrArg (List.map _) Array.toList_push).trans (List.map_append ..)
+  get t i := by
+    show Tree.eval (interp x) (t.getD i.toNat zeroT) = (t.toList.map (Tree.eval (interp x))).getD i.toNat CommRingOps.zero
+    rw [Array.getD_eq_getD_getElem?, List.getD_eq_getElem?_getD, List.getElem?_map, Array.getElem?_toList]
+    cases t[i.toNat]? <;> rfl
+  len t := by simp [Ops.len]
+  isZero _ := rfl
+  addEqMul a h b n i :=
+    (mkAdd_eval (interp x) a _).trans (congrArg _ (mkMul_eval (interp x) h _))
+
+/-- **The recorded program computes `W~`.** For every point `x` (the constraint point `r` in the
+    first `μ` coordinates, the table point `ρ` in the `n` after them), replaying `recordWeight w n`
+    gives, at its result register, `(decode w).weightAt r ρ`. Hypotheses: `WordsOk w` and
+    `(decode w).ok` (the receiver checks both on the words), `6 ≤ n ≤ 64` (the caller's point). -/
+theorem record_eval (x : List F) (w : UInt64 → UInt64) (hw : WordsOk w) (hok : (decode w).ok) (n : UInt64)
+    (hn6 : 6 ≤ n.toNat) (hn : n.toNat ≤ 64) :
+    (replay (interp x) (recordWeight w n).1).getD (recordWeight w n).2 CommRingOps.zero =
+      (decode w).weightAt (vec x 0 (muOf (TreeOf w))) (vec x (muOf (TreeOf w)) n) := by
+  have hH := evalHom x w
+  obtain ⟨tl, e1, -, e3⟩ := evalAt_weight_eq (env := envAt x w) hw hok [] n (by simp) hn6 hn
+  rw [← muOf_hom hH] at e1 e3
+  have e2 := evalAt_hom hH false #[] (muOf (TreeOf w)) n
+  simp only [Array.toList_empty, List.map_nil] at e2
+  refine (linearize_getD (interp x) _ _).trans ((top_hom hH _).trans ?_)
+  show top (H := Model (envAt x w))
+    ((evalAt (H := TreeOf w) false #[] (muOf (TreeOf w)) n).toList.map (Tree.eval (interp x))) = _
+  rw [e2, e1]
+  exact e3
+
+/-- **The recorded program computes the multilinear extension of the wiring weights.** In
+    characteristic two and at `n = bitVars`, replaying `recordWeight w n` gives the multilinear
+    extension at `ρ` of `Spine.Wiring.wiringWeight (decode w).constraints r`. Hypotheses: as
+    `record_eval`, `Char2 F`, and `n = bitVars` (the caller's point). -/
+theorem record_mle (h2 : Char2 F) (x : List F) (w : UInt64 → UInt64) (hw : WordsOk w) (hok : (decode w).ok)
+    (n : UInt64) (hn : n.toNat = (decode w).bitVars) :
+    (replay (interp x) (recordWeight w n).1).getD (recordWeight w n).2 CommRingOps.zero =
+      mle (Dsig.Spine.Wiring.wiringWeight (decode w).constraints (vec x 0 (muOf (TreeOf w))))
+        (vec x (muOf (TreeOf w)) n) := by
+  have hH := evalHom x w
+  obtain ⟨⟨tl, e1, -, e3⟩, -⟩ := evalAt_mle (env := envAt x w) hw hok h2 [] n (by simp) hn
+  rw [← muOf_hom hH] at e1 e3
+  have e2 := evalAt_hom hH false #[] (muOf (TreeOf w)) n
+  simp only [Array.toList_empty, List.map_nil] at e2
+  refine (linearize_getD (interp x) _ _).trans ((top_hom hH _).trans ?_)
+  show top (H := Model (envAt x w))
+    ((evalAt (H := TreeOf w) false #[] (muOf (TreeOf w)) n).toList.map (Tree.eval (interp x))) = _
+  rw [e2, e1]
+  exact e3
+
+#assert_std_axioms evalAt_hom record_eval record_mle
+
+/-! ## Example: `WiringSpec.exampleKey`
+
+Three equal pairs, one word copy and a strided copy of four 64-bit runs, `bitVars = 12`. -/
+
+/-- `exampleKey`'s words. -/
+def exampleWords : List UInt64 :=
+  [12, 3, 0, 1, 0, 0, 0, 1, 0, 0, 1, 2, 3, 4, 5, 6, 1, 2, 0, 64, 1024, 64, 4, 64]
+
+def exampleW (i : UInt64) : UInt64 := exampleWords.getD i.toNat 0
+
+#guard decide (WordsOk exampleW)
+#guard (decode exampleW).bitVars == exampleKey.bitVars && (decode exampleW).equal == exampleKey.equal
+#guard muOf (TreeOf exampleW) == 9
+
+/-- Steps, products and sums of a program. -/
+def counts (p : Array Step) : Nat × Nat × Nat :=
+  (p.size, (p.filter fun s => match s with | .mul .. => true | _ => false).size,
+    (p.filter fun s => match s with | .add .. => true | _ => false).size)
+
+/- `exampleKey`'s `W~` at its 12 table coordinates: 366 steps, of which 106 products, 96 sums and
+   164 inputs (coordinates, `eq` reads, constants). -/
+#guard counts (recordWeight exampleW 12).1 == (366, 106, 96)
+
+end Dsig.Verifier.WiringCRecord

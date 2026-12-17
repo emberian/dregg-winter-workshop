@@ -237,9 +237,10 @@ def linAll (st : St) : List Tree → St
   | [] => st
   | t :: ts => linAll (lin st t).1 ts
 
-/-- The program of `root`, after the trees `pre` (each tree is emitted once however often it
-    occurs): the steps and the register of `root`. Emitting the scratch entries of a recording in
-    order first keeps `lin`'s recursion as shallow as the operations between two entries. -/
+/-- The program of `root`, after the trees `pre` (other outputs, such as asserted values; each
+    tree is emitted once however often it occurs): the steps and the register of `root`. Only the
+    subtrees of `pre` and `root` are emitted. `lin` recurses as deep as the tree (a sum of `count`
+    terms is `count` deep). -/
 def linearize (pre : List Tree) (root : Tree) : Array Step × Nat :=
   let p := lin (linAll St.empty pre) root
   (p.1.prog, p.2)
