@@ -30,10 +30,13 @@ Proved here, standard axioms only:
   the same write or removal on the whole trie, up to stubs.
 * `storage_transition`: writes in order on an opened path give the root of the whole storage
   after those writes, and that storage reads as before updated by the writes (`readAfter`).
+* `canon_unique`, `put_canon`, `del_canon`: tries in the shape Ethereum hashes (`Canon`) are
+  determined by what they hold, and writes and removals keep that shape.
+* `storage_root_after`: from an opened path of a storage trie in Ethereum's shape, the root
+  after writes is the root of every trie in that shape holding the updated contents.
 
-Not yet here: canonical shape and its uniqueness (so that the trie of equal contents has one
-root), and deriving `Refines P T` from equal roots (RLP injectivity, with a Keccak-256
-collision among the opened nodes as the only exception).
+Not yet here: deriving `Refines P T` from equal roots (RLP injectivity of `enc`, with a
+Keccak-256 collision among the opened nodes as the only exception).
 -/
 
 namespace Dreggference.Evm.StateTrie
@@ -1341,6 +1344,355 @@ theorem canon_unique {n : Nat} {t : Node} (h : Canon n t) :
       simpa [List.getD_eq_getElem?_getD, List.getElem?_eq_getElem hm, List.getElem?_eq_getElem hm'] using hcm
 
 #assert_std_axioms canon_unique
+
+/-! ## Writes keep the canonical shape -/
+
+theorem canon_shaped {n : Nat} {t : Node} (h : Canon n t) : Shaped n t := by
+  induction h with
+  | leaf hp hpn => exact .leaf hp hpn
+  | ext hne hle hpn _ ih => exact .ext hne hle hpn ih
+  | @branch n cs hl hch _ ih =>
+    refine .branch hl fun c hc => ?_
+    obtain ⟨i, hi, rfl⟩ := List.getElem_of_mem hc
+    have hg : cs.getD i .empty = cs[i] := by
+      rw [List.getD_eq_getElem?_getD, List.getElem?_eq_getElem hi]; rfl
+    cases he : cs[i].isEmpty with
+    | true => cases hci : cs[i] <;> simp_all [Node.isEmpty]; exact .empty n
+    | false => exact hg ▸ ih i (hg ▸ he)
+
+theorem canon_branch2 {m a b : Nat} {x y : Node} (hab : a ≠ b) (ha : a < 16) (hb : b < 16)
+    (hx : Canon m x) (hy : Canon m y) : Canon (m + 1) (branch2 a x b y) := by
+  have hget : ∀ i, (((emptyKids.set a x).set b y).getD i .empty) =
+      if i = b then y else if i = a then x else .empty := by
+    intro i
+    simp only [List.getD_eq_getElem?_getD, List.getElem?_set, List.length_set, emptyKids_length]
+    by_cases hib : i = b
+    · subst hib; simp [hb]
+    · by_cases hia : i = a
+      · subst hia; simp [ha, Ne.symm hib, hib]
+      · simp only [Ne.symm hib, Ne.symm hia, hib, hia, ite_false, emptyKids_getD]
+  refine .branch (by simp [emptyKids_length]) (fun i hi => ?_) ⟨a, b, hab, ?_, ?_⟩
+  · rw [hget] at hi ⊢
+    split
+    · exact hy
+    · split
+      · exact hx
+      · simp_all [Node.isEmpty]
+  · rw [hget, if_neg hab, if_pos rfl]; exact canon_not_empty hx
+  · rw [hget, if_pos rfl]; exact canon_not_empty hy
+
+theorem canon_wrap_branch {n : Nat} {c : List Nat} {cs : List Node} (hc : c.length ≤ n) (hn : Nibs c)
+    (h : Canon (n - c.length) (.branch cs)) : Canon n (wrap c (.branch cs)) := by
+  unfold wrap; split
+  · next he => subst he; simpa using h
+  · next he => exact .ext he hc hn h
+
+theorem canon_wrap_leaf_branch {n : Nat} {c : List Nat} {a b : Nat} {x y : Node} (hab : a ≠ b)
+    (ha : a < 16) (hb : b < 16) (hc : c.length + 1 ≤ n) (hn : Nibs c)
+    (hx : Canon (n - c.length - 1) x) (hy : Canon (n - c.length - 1) y) :
+    Canon n (wrap c (branch2 a x b y)) := by
+  unfold branch2
+  refine canon_wrap_branch (by omega) hn ?_
+  have := canon_branch2 hab ha hb hx hy
+  rwa [show n - c.length - 1 + 1 = n - c.length by omega] at this
+
+theorem put_isEmpty {t t' : Node} {k : List Nat} {v : Raw} (h : t.put k v = some t') :
+    t'.isEmpty = false := by
+  cases t with
+  | stub => simp [Node.put] at h
+  | empty => simp [Node.put] at h; subst h; rfl
+  | leaf p w =>
+    simp only [Node.put] at h
+    split at h
+    · cases h; rfl
+    · split at h
+      · cases h; unfold wrap; split <;> rfl
+      · cases h
+  | ext p c =>
+    simp only [Node.put] at h
+    split at h
+    · obtain ⟨_, _, rfl⟩ := Option.map_eq_some_iff.mp h; rfl
+    · cases h; unfold wrap; split <;> rfl
+    · cases h
+  | branch cs =>
+    cases k with
+    | nil => simp [Node.put] at h
+    | cons j r => simp only [Node.put] at h; obtain ⟨_, _, rfl⟩ := Option.map_eq_some_iff.mp h; rfl
+
+theorem put_canon {n : Nat} {t : Node} (ht : Canon n t) :
+    ∀ (k : List Nat) (v : Raw) (t' : Node), k.length = n → Nibs k → t.put k v = some t' → Canon n t' := by
+  induction ht with
+  | @leaf n p w hp hpn =>
+    intro k v t' hk hkn hput
+    simp only [Node.put] at hput
+    split at hput
+    · cases hput; subst ‹p = k›; exact .leaf hp hpn
+    · obtain ⟨e1, e2, e3⟩ := split_spec p k
+      split at hput
+      · next c a p' b k' hs =>
+        cases hput
+        rw [hs] at e1 e2 e3
+        simp only at e1 e2 e3
+        have hab := e3 a b p' k' rfl rfl
+        subst e1 e2
+        rw [nibs_append, nibs_cons] at hpn hkn
+        simp only [List.length_append, List.length_cons] at hp hk
+        exact canon_wrap_leaf_branch hab hpn.2.1 hkn.2.1 (by omega) hpn.1
+          (.leaf (by omega) hpn.2.2) (.leaf (by omega) hkn.2.2)
+      · cases hput
+  | @ext n p cs hne hle hpn hb ih =>
+    intro k v t' hk hkn hput
+    obtain ⟨e1, e2, e3⟩ := split_spec p k
+    simp only [Node.put] at hput
+    split at hput
+    · next c K hs =>
+      rw [hs] at e1 e2
+      simp only [List.append_nil] at e1 e2
+      subst e1 e2
+      obtain ⟨c'', hc'', rfl⟩ := Option.map_eq_some_iff.mp hput
+      rw [nibs_append] at hkn
+      have hcan := ih K v c'' (by simp at hk; omega) hkn.2 hc''
+      cases K with
+      | nil => simp [Node.put] at hc''
+      | cons j r =>
+        simp only [Node.put] at hc''
+        obtain ⟨cs'', _, rfl⟩ := Option.map_eq_some_iff.mp hc''
+        exact .ext hne hle hpn hcan
+    · next c a p' b k' hs =>
+      cases hput
+      rw [hs] at e1 e2 e3
+      simp only at e1 e2 e3
+      have hab := e3 a b p' k' rfl rfl
+      subst e1 e2
+      rw [nibs_append, nibs_cons] at hpn hkn
+      simp only [List.length_append, List.length_cons] at hle hk hb
+      have hpos := canon_branch_pos hb
+      refine canon_wrap_leaf_branch hab hpn.2.1 hkn.2.1 (by omega) hpn.1 ?_ (.leaf (by omega) hkn.2.2)
+      exact canon_wrap_branch (by omega) hpn.2.2
+        (by rwa [show n - c.length - 1 - p'.length = n - (c.length + (p'.length + 1)) by omega])
+    · cases hput
+  | @branch n cs hl hch htwo ih =>
+    intro k v t' hk hkn hput
+    cases k with
+    | nil => simp at hk
+    | cons j r =>
+      rw [nibs_cons] at hkn
+      have hj : j < cs.length := by omega
+      simp only [Node.put] at hput
+      rw [putKids_eq cs j r v hj] at hput
+      obtain ⟨cs2, hcs2, rfl⟩ := Option.map_eq_some_iff.mp hput
+      obtain ⟨c'', hc'', rfl⟩ := Option.map_eq_some_iff.mp hcs2
+      have hcan : Canon n c'' := by
+        cases he : (cs.getD j .empty).isEmpty with
+        | false => exact ih j he r v c'' (by simpa using hk) hkn.2 hc''
+        | true =>
+          generalize hcj : cs.getD j .empty = cj at he hc''
+          cases cj <;> simp [Node.isEmpty] at he
+          simp [Node.put] at hc''; subst hc''
+          exact .leaf (by simpa using hk) hkn.2
+      have hget : ∀ i, (cs.set j c'').getD i .empty = if i = j then c'' else cs.getD i .empty := by
+        intro i
+        simp only [List.getD_eq_getElem?_getD, List.getElem?_set]
+        by_cases hij : i = j
+        · subst hij; simp [hj]
+        · simp [hij, Ne.symm hij]
+      obtain ⟨i0, j0, hij0, hi0, hj0⟩ := htwo
+      refine .branch (by simp [hl]) (fun i hi => ?_) ⟨i0, j0, hij0, ?_, ?_⟩
+      · rw [hget] at hi ⊢
+        split
+        · exact hcan
+        · next hij => rw [if_neg hij] at hi; exact hch i hi
+      · rw [hget]; split
+        · exact canon_not_empty hcan
+        · exact hi0
+      · rw [hget]; split
+        · exact canon_not_empty hcan
+        · exact hj0
+
+#assert_std_axioms put_canon
+
+theorem lt_of_getD_ne {cs : List Node} {x : Nat} (h : (cs.getD x .empty).isEmpty = false) :
+    x < cs.length := by
+  rcases Nat.lt_or_ge x cs.length with hx | hx
+  · exact hx
+  · rw [List.getD_eq_getElem?_getD, List.getElem?_eq_none hx] at h; cases h
+
+theorem two_of_sole_none {cs : List Node} (hs : sole cs = none) {x : Nat}
+    (hne : (cs.getD x .empty).isEmpty = false) :
+    ∃ i j, i ≠ j ∧ (cs.getD i .empty).isEmpty = false ∧ (cs.getD j .empty).isEmpty = false := by
+  have hx := lt_of_getD_ne hne
+  have hmem : ∀ y, y ∈ (List.range cs.length).filter (fun i => !(cs.getD i .empty).isEmpty) ↔
+      y < cs.length ∧ (cs.getD y .empty).isEmpty = false := by
+    intro y; simp [List.mem_filter]
+  have hnd : ((List.range cs.length).filter (fun i => !(cs.getD i .empty).isEmpty)).Nodup :=
+    (List.nodup_range).filter _
+  unfold sole at hs
+  generalize hl : (List.range cs.length).filter (fun i => !(cs.getD i .empty).isEmpty) = l at hs hmem hnd
+  have hxl : x ∈ l := (hmem x).mpr ⟨hx, hne⟩
+  match l, hs, hxl, hnd, hmem with
+  | [a], hs, _, _, _ => simp at hs
+  | a :: b :: t, _, _, hnd, hmem =>
+    have hab : a ≠ b := fun h => by subst h; simp at hnd
+    exact ⟨a, b, hab, ((hmem a).mp (by simp)).2, ((hmem b).mp (by simp)).2⟩
+
+theorem canon_lift {n i : Nat} {c : Node} (hi : i < 16) (hc : Canon n c) :
+    ∃ L, lift i c = some L ∧ Canon (n + 1) L := by
+  cases hc with
+  | leaf hp hpn => exact ⟨_, rfl, .leaf (by simp [hp]) (nibs_cons.mpr ⟨hi, hpn⟩)⟩
+  | ext hne hle hpn hb =>
+    exact ⟨_, rfl, .ext (by simp) (by simp; omega) (nibs_cons.mpr ⟨hi, hpn⟩) (by simpa using hb)⟩
+  | branch hl hch htwo =>
+    exact ⟨_, rfl, .ext (by simp) (by simp) (nibs_cons.mpr ⟨hi, by simp [Nibs]⟩)
+      (by simpa using Canon.branch hl hch htwo)⟩
+
+theorem del_canon {n : Nat} {t : Node} (ht : Canon n t) :
+    ∀ (k : List Nat) (t' : Node), t.del k = some t' →
+      (t' = .empty ∧ ∃ p v, t = .leaf p v) ∨ Canon n t' := by
+  induction ht with
+  | @leaf n p w hp hpn =>
+    intro k t' hd
+    simp only [Node.del] at hd
+    cases hd
+    split
+    · exact .inl ⟨rfl, _, _, rfl⟩
+    · exact .inr (.leaf hp hpn)
+  | @ext n p cs hne hle hpn hb ih =>
+    intro k t' hd
+    simp only [Node.del] at hd
+    split at hd
+    · obtain ⟨D, hD, hj⟩ := Option.bind_eq_some_iff.mp hd
+      rcases ih _ D hD with ⟨_, _, _, h⟩ | hcan
+      · cases h
+      · right
+        generalize hm : n - p.length = m at hcan
+        cases hcan with
+        | leaf hq hqn =>
+          simp [join] at hj; subst hj
+          exact .leaf (by simp [hq]; omega) (nibs_append.mpr ⟨hpn, hqn⟩)
+        | ext hqne hqle hqn hb' =>
+          simp [join] at hj; subst hj
+          exact .ext (by simp [hne]) (by simp; omega) (nibs_append.mpr ⟨hpn, hqn⟩)
+            (by rw [← hm] at hb'; simpa [Nat.sub_sub] using hb')
+        | branch hl' hch' htwo' =>
+          simp [join] at hj; subst hj
+          exact .ext hne hle hpn (hm ▸ Canon.branch hl' hch' htwo')
+    · cases hd; exact .inr (.ext hne hle hpn hb)
+  | @branch n cs hl hch htwo ih =>
+    intro k t' hd
+    right
+    cases k with
+    | nil => simp only [Node.del] at hd; cases hd; exact .branch hl hch htwo
+    | cons j r =>
+      simp only [Node.del] at hd
+      obtain ⟨cs2, hcs2, hset⟩ := Option.bind_eq_some_iff.mp hd
+      by_cases hj : j < cs.length
+      · rw [delKids_eq cs j r hj] at hcs2
+        obtain ⟨D, hD, rfl⟩ := Option.map_eq_some_iff.mp hcs2
+        have hDc : D.isEmpty = true ∨ Canon n D := by
+          cases he : (cs.getD j .empty).isEmpty with
+          | false =>
+            rcases ih j he r D hD with ⟨rfl, _⟩ | hc
+            · exact .inl rfl
+            · exact .inr hc
+          | true =>
+            generalize hcj : cs.getD j .empty = cj at he hD
+            cases cj <;> simp [Node.isEmpty] at he
+            simp [Node.del] at hD; subst hD; exact .inl rfl
+        have hget : ∀ i, (cs.set j D).getD i .empty = if i = j then D else cs.getD i .empty := by
+          intro i
+          simp only [List.getD_eq_getElem?_getD, List.getElem?_set]
+          by_cases hij : i = j
+          · subst hij; simp [hj]
+          · simp [hij, Ne.symm hij]
+        have hch' : ∀ i, ((cs.set j D).getD i .empty).isEmpty = false → Canon n ((cs.set j D).getD i .empty) := by
+          intro i hi
+          rw [hget] at hi ⊢
+          split
+          · next h => rw [if_pos h] at hi; rcases hDc with he | hc
+                      · rw [he] at hi; cases hi
+                      · exact hc
+          · next h => rw [if_neg h] at hi; exact hch i hi
+        unfold settle at hset
+        split at hset
+        · next i hi =>
+          have hne := (sole_spec hi).1
+          have hil := lt_of_getD_ne hne
+          obtain ⟨L, hL, hcanL⟩ := canon_lift (i := i) (by simpa [hl] using hil) (hch' i hne)
+          rw [hL] at hset; cases hset; exact hcanL
+        · next hnone =>
+          cases hset
+          obtain ⟨i0, j0, hij0, hi0, hj0⟩ := htwo
+          have hx : ∃ x, ((cs.set j D).getD x .empty).isEmpty = false := by
+            by_cases h : i0 = j
+            · exact ⟨j0, by rw [hget, if_neg (fun e => hij0 (h.trans e.symm))]; exact hj0⟩
+            · exact ⟨i0, by rw [hget, if_neg h]; exact hi0⟩
+          obtain ⟨x, hxne⟩ := hx
+          exact .branch (by simp [hl]) hch' (two_of_sole_none hnone hxne)
+      · exfalso
+        rw [kids_none (fun cs j => Node.delKids cs j r) (fun _ => by simp [Node.delKids])
+          (fun _ _ _ h => by simp [Node.delKids, h]) cs j (by omega)] at hcs2
+        cases hcs2
+
+#assert_std_axioms del_canon
+
+/-- A trie in the shape Ethereum hashes: empty, or a canonical subtree. -/
+def CanonRoot (n : Nat) (t : Node) : Prop := t = .empty ∨ Canon n t
+
+theorem canonRoot_unique {n : Nat} {t t' : Node} (h : CanonRoot n t) (h' : CanonRoot n t')
+    (hg : ∀ k, k.length = n → t.get k = t'.get k) : t = t' := by
+  rcases h with rfl | hc <;> rcases h' with rfl | hc'
+  · rfl
+  · exfalso; obtain ⟨k, v, hk, hgv⟩ := canon_key hc'; rw [← hg k hk] at hgv; simp at hgv
+  · exfalso; obtain ⟨k, v, hk, hgv⟩ := canon_key hc; rw [hg k hk] at hgv; simp at hgv
+  · exact canon_unique hc hc' hg
+
+theorem store_canonRoot {n : Nat} {T T' : Node} (hT : CanonRoot n T) {k : List Nat} (hk : k.length = n)
+    (hkn : Nibs k) {v : Nat} (hs : T.store k v = some T') : CanonRoot n T' := by
+  unfold Node.store at hs
+  rcases hT with rfl | hc
+  · split at hs
+    · simp [Node.del] at hs; exact .inl hs.symm
+    · simp [Node.put] at hs; subst hs; exact .inr (.leaf hk hkn)
+  · split at hs
+    · rcases del_canon hc k T' hs with ⟨rfl, _⟩ | h
+      · exact .inl rfl
+      · exact .inr h
+    · exact .inr (put_canon hc k _ T' hk hkn hs)
+
+theorem storeAll_canonRoot {n : Nat} : ∀ (ws : List (List Nat × Nat)) {T T' : Node}, CanonRoot n T →
+    (∀ w ∈ ws, w.1.length = n ∧ Nibs w.1) → T.storeAll ws = some T' → CanonRoot n T'
+  | [], _, _, h, _, hs => by cases hs; exact h
+  | (k, v) :: ws, T, T', h, hws, hs => by
+    obtain ⟨U, hU, hUs⟩ := Option.bind_eq_some_iff.mp hs
+    obtain ⟨hk, hkn⟩ := hws (k, v) (List.mem_cons_self ..)
+    exact storeAll_canonRoot ws (store_canonRoot h hk hkn hU)
+      (fun w hw => hws w (List.mem_cons_of_mem _ hw)) hUs
+
+theorem canonRoot_shaped {n : Nat} {t : Node} (h : CanonRoot n t) : Shaped n t := by
+  rcases h with rfl | hc
+  · exact .empty n
+  · exact canon_shaped hc
+
+/-- **The post-state storage root from an opened path.** Let `T` be an account's storage trie
+in the shape Ethereum hashes, `P` the same trie with subtrees left as stubs (`Refines P T`),
+its root opened. If writes in order succeed on `P`, giving `P'`, then `rootOf P = rootOf T`,
+and `rootOf P'` is the root of every trie in the shape Ethereum hashes that holds `T`'s
+contents updated by the writes: the storage root Ethereum assigns to the account after them.
+Who discharges `Refines P T`: it holds when the opened nodes are the nodes of `T` on the
+written paths; deriving it from `rootOf P = rootOf T` alone needs RLP injectivity of `enc`
+and that no two opened nodes collide under Keccak-256 (next in this module). -/
+theorem storage_root_after {n : Nat} {P T : Node} (hT : CanonRoot n T) (h : Refines P T)
+    (hP : P.isStub = false) {ws : List (List Nat × Nat)} (hws : ∀ w ∈ ws, w.1.length = n ∧ Nibs w.1)
+    {P' : Node} (hs : P.storeAll ws = some P') :
+    rootOf P = rootOf T ∧ ∀ U, CanonRoot n U →
+      (∀ k, k.length = n → U.get k = readAfter ws T.get k) → rootOf P' = rootOf U := by
+  obtain ⟨hroot, T', hT', hr', _, hget⟩ := storage_transition (canonRoot_shaped hT) h hP hws hs
+  refine ⟨hroot, fun U hU hUg => ?_⟩
+  have hT'c := storeAll_canonRoot ws hT hws hT'
+  have : T' = U := canonRoot_unique hT'c hU (fun k hk => (hget k hk).trans (hUg k hk).symm)
+  rw [hr', this]
+
+#assert_std_axioms storage_root_after
 
 /-! ## A recorded storage trie
 
