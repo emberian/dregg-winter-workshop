@@ -543,13 +543,14 @@ fn cycle_layout(programs: cycle::Programs<'_>, vars: usize) -> Result<Layout, St
     }
     let fan = programs.fan();
     let counter = cycle_key::counter_vars(form.tree.then_some(fan));
+    let claims = claims::vars(fan);
     // Every key of the registration has a statement of the same length.
     let header = dynamic_header::vars(programs.step.statement_words() + form.extra());
     segments.extend([
         ("kg", SEGMENT_VARS),
         ("ss", ss),
         ("main", uni::SEGMENT_VARS),
-        ("claims", claims::VARS),
+        ("claims", claims),
         ("header", header),
         ("counter", counter),
         ("line", line_gate::VARS),
@@ -580,7 +581,7 @@ fn cycle_layout(programs: cycle::Programs<'_>, vars: usize) -> Result<Layout, St
                 (n.kg, SEGMENT_VARS),
                 (n.ss, ss),
                 (n.main, uni::SEGMENT_VARS),
-                (n.claims, claims::VARS),
+                (n.claims, claims),
                 (n.header, header),
                 (n.pin, pin_gate::VARS),
                 (n.line, line_gate::VARS),

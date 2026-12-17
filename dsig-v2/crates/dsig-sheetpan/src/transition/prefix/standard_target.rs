@@ -3,7 +3,7 @@
 //! public matrix constants, dynamic pin weights and the transcript target.
 //! Four prior claims enter separately through standard_claims::finish.
 use super::{
-    standard_claims::{TARGET_WORD, VARS},
+    standard_claims::{self, TARGET_WORD},
     standard_fft::{COEFFS_WORD, CW_WORD},
     standard_unified::{SEGMENT_VARS, Slots},
 };
@@ -58,7 +58,7 @@ pub fn finish(
         || layout
             .segments()
             .get(claims.0)
-            .is_none_or(|s| s.vars != VARS)
+            .is_none_or(|s| !standard_claims::fits(s.vars))
         || n > MAX_TRIPLES
     {
         return Err("inner target layout".into());
@@ -111,7 +111,7 @@ fn compare_target(with_lookup: bool) {
     use dsig_binfield::BinTranscript;
     use dsig_slab::Bits;
 
-    let layout = Layout::new(&[("main", SEGMENT_VARS), ("claims", VARS)]).unwrap();
+    let layout = Layout::new(&[("main", SEGMENT_VARS), ("claims", standard_claims::VARS)]).unwrap();
     let main = layout.id("main").unwrap();
     let claims = layout.id("claims").unwrap();
     let mut tx = BinTranscript::new(b"sfr2/target-test");
