@@ -1,4 +1,5 @@
 import Dsig.Sidecar.Ed25519
+import Dsig.Curves.Spec
 
 /-!
 # `Dsig.Sidecar.Ed25519Witness` — the input vector of `Ed25519.circuit` for a signature
@@ -15,11 +16,9 @@ namespace Dsig.Sidecar.Ed25519.Witness
 
 open Dsig.Curves Dsig.Curves.Fp25519 Dsig.Curves.FpOps Dsig.Curves.Edwards Dsig.Curves.Ladder
 open Dsig.Curves.Verify Dsig.Curves.Core
+open Dsig.Curves.Spec (leNat challenge)
 
 set_option autoImplicit false
-
-/-- Little-endian integer of bytes. -/
-def leNat (bs : List UInt8) : Nat := bs.foldr (fun b acc => b.toNat + 256 * acc) 0
 
 /-- A square root of `-1` modulo `p`. -/
 def sqrtM1 : Nat := Nat.powMod 2 ((p - 1) / 4) p
@@ -35,12 +34,6 @@ def decodeX (enc : Nat) : Option Nat :=
   let x := if v * x * x % p == u then some x
     else if v * x * x % p == (p - u) % p then some (x * sqrtM1 % p) else none
   x.bind fun x => if x == 0 && sign == 1 then none else some (if x % 2 == sign then x else p - x)
-
-/-- `k = SHA-512(R || A || M)` read little-endian, modulo `L`. -/
-def challenge (msg key sig : List UInt8) : Nat :=
-  let words := Ed25519.beWords (Ed25519.hashedBytes msg key sig)
-  let blocks := (List.range (words.length / 16)).map fun j => (words.drop (16 * j)).take 16
-  Ed25519.digestLE (Ed25519.hashBlocks blocks) % ModL.ellNat
 
 def ofN (x : Nat) : Fin p := Fin.ofNat p x
 
