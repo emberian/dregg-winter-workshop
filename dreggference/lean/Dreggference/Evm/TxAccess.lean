@@ -36,6 +36,14 @@ inductive Acc where
   /-- A child frame's accesses; `keep = false` where it reverts or halts. -/
   | frame (evs : List Acc) (keep : Bool)
 
+/-- The words the block's table gives a frame's accesses that the frame's own circuit does not
+compute: per observation index, the word an observing instruction's key holds; per call index, the
+caller's and the callee's account words before the value moves (`Sym.Tree.acc`). -/
+structure Words where
+  obs : Nat → Val := fun _ => .word 0
+  caller : Nat → AcctW := fun _ => emptyW
+  callee : Nat → AcctW := fun _ => emptyW
+
 /-- A view with one key set. -/
 def setV (f : Key → Val) (k : Key) (v : Val) : Key → Val := fun x => if x = k then v else f x
 

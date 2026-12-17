@@ -27,6 +27,16 @@ What one instruction does to the world:
 * `resumeCaller_world`, `resumeCaller_halted`, `enter_run_world`, `enter_done_world`,
   `settle_finished_world`: a child starts in the world its transfer leaves; a caller resumes in
   the world its successful child leaves, or in its checkpoint's.
+
+A frame's accesses (`Tree.acc`), along the linked run of its tree: an `SLOAD` reads its slot, an
+`SSTORE` writes it, an observing instruction of one key reads the table's word for it
+(`BlockLog.Words`), a call is its child's frame (the value transfer and the child's own accesses,
+kept when the child succeeds). `Tree.Linked` is what the accesses leave to other checks: guards,
+the frame-to-table links of observed words, the other observations, the call records, and that
+the frame calls without creating or self-destructing. `Tree.acc_view`: if the accesses replay on
+the view of the frame's world, the links hold and the children are settled as their own
+statements say (`ChildOk`), then `Tree.Observed` holds, the run is not a fault, and a finished run
+leaves the world whose view the replay gives.
 -/
 
 namespace Dreggference.Evm.Sym
@@ -561,5 +571,388 @@ theorem settle_finished_world {child : Frame} (hk : child.message.kind = .call) 
 #assert_std_axioms stepCore_state effRun_state effStep_state effStep_sstore_state view_setStorageValue
   view_setBalance effRun_push effRun_obs view_transfer step_callPost resumeCaller_world resumeCaller_halted
   enter_run_world enter_done_world settle_finished_world
+
+/-! ## Replaying accesses, one at a time -/
+
+theorem steps_rd {f g : Key → Val} {k : Key} {v : Val} {es : List Acc}
+    (h : Acc.steps f (.rd k v :: es) = some g) : f k = v ∧ Acc.steps f es = some g := by
+  simp only [Acc.steps, Acc.step] at h
+  by_cases hk : f k = v
+  · simp [hk] at h; exact ⟨hk, h⟩
+  · simp [hk] at h
+
+theorem steps_wr {f : Key → Val} {k : Key} {v : Val} {es : List Acc} :
+    Acc.steps f (.wr k v :: es) = Acc.steps (setV f k v) es := by
+  simp [Acc.steps, Acc.step]
+
+theorem steps_frame {f g : Key → Val} {evs : List Acc} {keep : Bool} {es : List Acc}
+    (h : Acc.steps f (.frame evs keep :: es) = some g) :
+    ∃ g1, Acc.steps f evs = some g1 ∧ Acc.steps (if keep then g1 else f) es = some g := by
+  simp only [Acc.steps, Acc.step] at h
+  cases h1 : Acc.steps f evs with
+  | none => simp [h1] at h
+  | some g1 => simp [h1] at h; exact ⟨g1, rfl, h⟩
+
+theorem steps_append : ∀ (f : Key → Val) (as bs : List Acc),
+    Acc.steps f (as ++ bs) = (Acc.steps f as).bind fun g => Acc.steps g bs
+  | f, [], bs => by simp [Acc.steps]
+  | f, a :: as, bs => by
+    simp only [List.cons_append, Acc.steps]
+    cases Acc.step f a with
+    | none => rfl
+    | some g => exact steps_append g as bs
+
+/-! ## A frame's accesses along its linked run -/
+
+/-- Whether a settled child's writes survive: a result that did not fail. -/
+def keepOf : Option (Except Fault Frame.Result) → Bool
+  | some (.ok r) => !r.failed
+  | _ => false
+
+/-- **A frame's accesses on the block's view**, along the run of its tree with children settled by
+`sub`: an `SLOAD` reads its slot's word (`cur`, the entry storage with the frame's own writes), an
+`SSTORE` writes its word, an observing instruction of one key reads the table's word for it, and a
+call is its child's frame: the value transfer and the child's accesses (`subAcc`), kept when the
+child succeeds. Logs are outside the view. -/
+def Tree.acc (subAcc : Frame → List Acc) (sub : Frame → Option (Except Fault Frame.Result)) (wd : Words)
+    (env : Env) : Tree → (U256 → U256) → Frame.State → List Acc
+  | .charge n k, cur, e =>
+    if n ≤ e.machine.gasLeft then k.acc subAcc sub wd env cur (setGas e (e.machine.gasLeft - n)) else []
+  | .sload key k, cur, e =>
+    match effStep env.ctx .sload [key.eval env] e with
+    | .ok e' => .rd (.slot env.ctx.recipient (key.eval env)) (.word (cur (key.eval env)).toNat) ::
+        k.acc subAcc sub wd env cur e'
+    | .error _ => []
+  | .sstore key val k, cur, e =>
+    match effStep env.ctx .sstore [key.eval env, val.eval env] e with
+    | .ok e' => .wr (.slot env.ctx.recipient (key.eval env)) (.word (val.eval env).toNat) ::
+        k.acc subAcc sub wd env (fun x => if x = key.eval env then val.eval env else cur x) e'
+    | .error _ => []
+  | .log topics data k, cur, e =>
+    if env.ctx.isStatic then []
+    else k.acc subAcc sub wd env cur (e.addLog ⟨env.ctx.recipient, topics.map (·.eval env), data.bytes env⟩)
+  | .branch c nz z, cur, e =>
+    if c.eval env = 0 then z.acc subAcc sub wd env cur e else nz.acc subAcc sub wd env cur e
+  | .guard c d k, cur, e => if decide (c.eval env ≠ 0) = d then k.acc subAcc sub wd env cur e else []
+  | .eff op args out k, cur, e =>
+    match effRun env.ctx op (args.map (·.eval env)) e with
+    | .error _ => []
+    | .ok (e', _) =>
+      (match obsKey env.ctx op (args.map (·.eval env)), out with
+       | some key, [i] => [.rd key (wd.obs i)]
+       | _, _ => []) ++ k.acc subAcc sub wd env cur e'
+  | .extcopy args msize _ k, cur, e =>
+    match PlainOp.stepCore 0 env.ctx (bareCall e (args.map (·.eval env)) msize 0 []) .extcodecopy with
+    | .error _ => []
+    | .ok s => k.acc subAcc sub wd env cur (strip s)
+  | .call op args msize input i _ k, cur, e =>
+    let vs := args.map (·.eval env)
+    match MessageOp.step env.ctx (bareCall e vs msize (callArg op vs 0) (input.bytes env)) op with
+    | .done (.error _) => []
+    | .done (.ok s) => k.acc subAcc sub wd env cur (strip s)
+    | .spawn child p =>
+      .frame (xferAcc child.message (wd.caller i) (wd.callee i) ++ subAcc child) (keepOf (sub child)) ::
+        match sub child with
+        | none => []
+        | some x =>
+          match resumeCaller env.ctx.block.rules child p x with
+          | .error _ => []
+          | .ok s => k.acc subAcc sub wd env cur (strip s)
+  | .ret _ _, _, _ | .revert _ _, _, _ | .stop, _, _ | .selfdestruct _ _, _, _ | .invalid, _, _ => []
+
+/-- **What the frame's accesses leave to other checks**, node by node along the linked run: every
+guard holds; an observing instruction of one key has the table's word linked to its observation
+(`ObsLink`: the frame-to-table link and, for code, the code table), any other observing instruction
+returns the environment's words; every `EXTCODECOPY` copies the environment's bytes; every call is a
+call instruction (not a creation), its child is linked (`subOk`), its transfer leaves no account
+empty, its settled result is not a fault, and the caller resumes with the environment's status
+word and return data; the frame ends without `SELFDESTRUCT`. -/
+def Tree.Linked (subOk : Frame → Prop) (sub : Frame → Option (Except Fault Frame.Result)) (wd : Words)
+    (env : Env) : Tree → Frame.State → Prop
+  | .charge n k, e => n ≤ e.machine.gasLeft → k.Linked subOk sub wd env (setGas e (e.machine.gasLeft - n))
+  | .sload key k, e => ∀ e', effStep env.ctx .sload [key.eval env] e = .ok e' → k.Linked subOk sub wd env e'
+  | .sstore key val k, e =>
+    ∀ e', effStep env.ctx .sstore [key.eval env, val.eval env] e = .ok e' → k.Linked subOk sub wd env e'
+  | .log topics data k, e =>
+    env.ctx.isStatic = false →
+      k.Linked subOk sub wd env (e.addLog ⟨env.ctx.recipient, topics.map (·.eval env), data.bytes env⟩)
+  | .branch c nz z, e => if c.eval env = 0 then z.Linked subOk sub wd env e else nz.Linked subOk sub wd env e
+  | .guard c d k, e => decide (c.eval env ≠ 0) = d ∧ k.Linked subOk sub wd env e
+  | .eff op args out k, e =>
+    op ≠ .sstore ∧ ∀ e' outs, effRun env.ctx op (args.map (·.eval env)) e = .ok (e', outs) →
+      (match obsKey env.ctx op (args.map (·.eval env)), out with
+       | some _, [i] => ObsLink op (wd.obs i) (env.obs i)
+       | _, _ => outs = out.map env.obs) ∧ k.Linked subOk sub wd env e'
+  | .extcopy args msize j k, e =>
+    let vs := args.map (·.eval env)
+    ∀ s, PlainOp.stepCore 0 env.ctx (bareCall e vs msize 0 []) .extcodecopy = .ok s →
+      (s.machine.memory.data.sliceD (vs.getD 1 0).toNat (vs.getD 3 0).toNat 0 = env.rd j ∧
+        (env.rd j).length = (vs.getD 3 0).toNat) ∧ k.Linked subOk sub wd env (strip s)
+  | .call op args msize input i n k, e =>
+    let vs := args.map (·.eval env)
+    let after : Frame.State → Prop := fun s =>
+      (s.machine.stack = [env.obs i] ∧ s.machine.returnData = env.rd i ∧ (env.rd i).length < W ∧
+        min (callArg op vs 3) (env.rd i).length = n) ∧ k.Linked subOk sub wd env (strip s)
+    (∃ m, callArity op = some m) ∧
+    match MessageOp.step env.ctx (bareCall e vs msize (callArg op vs 0) (input.bytes env)) op with
+    | .done (.error _) => True
+    | .done (.ok s) => after s
+    | .spawn child p =>
+      subOk child ∧ XferOk child.message (wd.caller i) (wd.callee i) ∧
+        ∀ x, sub child = some x → (∃ r, x = .ok r) ∧
+          ∀ s, resumeCaller env.ctx.block.rules child p x = .ok s → after s
+  | .ret _ _, _ | .revert _ _, _ | .stop, _ | .invalid, _ => True
+  | .selfdestruct _ _, _ => False
+
+/-- **What a frame needs of its children**: every linked call child whose transfer leaves no
+account empty and whose accesses (transfer, then its own) replay on the view of its checkpoint's
+world is settled by `sub`, and a settled success leaves the world whose view the replay gives. -/
+def ChildOk (subOk : Frame → Prop) (sub : Frame → Option (Except Fault Frame.Result))
+    (subAcc : Frame → List Acc) (block : BlockContext) : Prop :=
+  ∀ (child : Frame) (Wc We : AcctW) (g : Key → Val), child.message.kind = .call →
+    child.message.context.block = block → subOk child → XferOk child.message Wc We →
+    Acc.steps (view child.checkpoint.world.state) (xferAcc child.message Wc We ++ subAcc child) = some g →
+    ∃ x, sub child = some x ∧ ∀ r, x = .ok r → r.failed = false → ∃ w, resWorld r = some w ∧ view w.state = g
+
+theorem resWorld_failed {r : Frame.Result} (h : r.failed = true) : resWorld r = none := by
+  cases r <;> first | rfl | cases h
+
+theorem steps_nil {f g : Key → Val} (h : Acc.steps f [] = some g) : g = f := by
+  simp only [Acc.steps, Option.some.injEq] at h; exact h.symm
+
+/-- **A frame's accesses replaying on the view settle its observations, and its world.** Unless
+Keccak-256 has a collision, without state gas: along the linked run of `t` from `e`, if the
+frame's accesses replay on the view of `e`'s world to `g`, the residual links hold (`Tree.Linked`),
+and the children are settled as `ChildOk` says, then every observation of the run is the word
+Jaune's instruction returns (`Tree.Observed`), the run is not a fault, and where it finishes, the
+view of its world is `g`.
+
+Who discharges the hypotheses: `hs`, the block's read/write table (the frame's accesses as table
+rows, valid as memory); `hl`, the frame-to-table links, the code table and the call records;
+`hch`, the children's own statements (`KeyTree.acc_view`). -/
+theorem Tree.acc_view (hc : ¬ Collision) {subOk : Frame → Prop} {sub : Frame → Option (Except Fault Frame.Result)}
+    {subAcc : Frame → List Acc} {wd : Words} {env : Env} (hsg : env.ctx.block.rules.stateGas = none)
+    (hch : ChildOk subOk sub subAcc env.ctx.block) :
+    ∀ (t : Tree) (cur : U256 → U256) (e : Frame.State) (g : Key → Val),
+      t.Linked subOk sub wd env e → Acc.steps (view e.world.state) (t.acc subAcc sub wd env cur e) = some g →
+      t.Observed sub env e ∧ t.runWith sub env e ≠ .fault ∧
+        ∀ out s, t.runWith sub env e = .finished out s → view s.world.state = g := by
+  intro t
+  induction t with
+  | charge n k ih =>
+    intro cur e g hl hs
+    simp only [Tree.acc] at hs
+    by_cases hn : n ≤ e.machine.gasLeft
+    · rw [if_pos hn] at hs
+      obtain ⟨ho, hf, hv⟩ := ih cur _ g (hl hn) hs
+      refine ⟨fun _ => ho, ?_, ?_⟩ <;> simp only [Tree.runWith, if_pos hn]
+      · exact hf
+      · exact hv
+    · refine ⟨fun h => absurd h hn, ?_, ?_⟩ <;> simp only [Tree.runWith, if_neg hn]
+      · intro h; cases h
+      · intro _ _ h; cases h
+  | sload key k ih =>
+    intro cur e g hl hs
+    simp only [Tree.acc] at hs
+    cases he : effStep env.ctx .sload [key.eval env] e with
+    | error v =>
+      refine ⟨fun e' h => (by rw [he] at h; cases h), ?_, ?_⟩ <;> simp only [Tree.runWith, he]
+      · intro h; cases h
+      · intro _ _ h; cases h
+    | ok e' =>
+      rw [he] at hs
+      obtain ⟨_, hs'⟩ := steps_rd hs
+      rw [← effStep_state he (by intro h; cases h)] at hs'
+      obtain ⟨ho, hf, hv⟩ := ih cur e' g (hl e' he) hs'
+      refine ⟨fun e'' h => (by rw [he] at h; cases h; exact ho), ?_, ?_⟩ <;> simp only [Tree.runWith, he]
+      · exact hf
+      · exact hv
+  | sstore key val k ih =>
+    intro cur e g hl hs
+    simp only [Tree.acc] at hs
+    cases he : effStep env.ctx .sstore [key.eval env, val.eval env] e with
+    | error v =>
+      refine ⟨fun e' h => (by rw [he] at h; cases h), ?_, ?_⟩ <;> simp only [Tree.runWith, he]
+      · intro h; cases h
+      · intro _ _ h; cases h
+    | ok e' =>
+      rw [he, steps_wr, ← view_setStorageValue, ← effStep_sstore_state he] at hs
+      obtain ⟨ho, hf, hv⟩ := ih _ e' g (hl e' he) hs
+      refine ⟨fun e'' h => (by rw [he] at h; cases h; exact ho), ?_, ?_⟩ <;> simp only [Tree.runWith, he]
+      · exact hf
+      · exact hv
+  | log topics data k ih =>
+    intro cur e g hl hs
+    simp only [Tree.acc] at hs
+    cases hst : env.ctx.isStatic with
+    | true =>
+      refine ⟨fun h => (by rw [hst] at h; cases h), ?_, ?_⟩ <;> simp only [Tree.runWith, hst, ite_true]
+      · intro h; cases h
+      · intro _ _ h; cases h
+    | false =>
+      simp only [hst, Bool.false_eq_true, ite_false] at hs
+      obtain ⟨ho, hf, hv⟩ := ih cur _ g (hl hst) hs
+      refine ⟨fun _ => ho, ?_, ?_⟩ <;> simp only [Tree.runWith, hst, Bool.false_eq_true, ite_false]
+      · exact hf
+      · exact hv
+  | branch c nz z ihnz ihz =>
+    intro cur e g hl hs
+    simp only [Tree.acc] at hs
+    simp only [Tree.Linked] at hl
+    simp only [Tree.Observed, Tree.runWith]
+    by_cases h0 : c.eval env = 0
+    · rw [if_pos h0] at hs hl ⊢; rw [if_pos h0]; exact ihz cur e g hl hs
+    · rw [if_neg h0] at hs hl ⊢; rw [if_neg h0]; exact ihnz cur e g hl hs
+  | guard c d k ih =>
+    intro cur e g hl hs
+    obtain ⟨hd, hl⟩ := hl
+    simp only [Tree.acc, if_pos hd] at hs
+    obtain ⟨ho, hf, hv⟩ := ih cur e g hl hs
+    refine ⟨⟨hd, ho⟩, ?_, ?_⟩ <;> simp only [Tree.runWith, if_pos hd]
+    · exact hf
+    · exact hv
+  | eff op args out k ih =>
+    intro cur e g hl hs
+    obtain ⟨hop, hl⟩ := hl
+    simp only [Tree.acc] at hs
+    cases he : effRun env.ctx op (args.map (·.eval env)) e with
+    | error v =>
+      refine ⟨fun e' outs h => (by rw [he] at h; cases h), ?_, ?_⟩ <;> simp only [Tree.runWith, he]
+      · intro h; cases h
+      · intro _ _ h; cases h
+    | ok p =>
+      obtain ⟨e', outs⟩ := p
+      rw [he] at hs
+      dsimp only at hs
+      obtain ⟨hlink, hk⟩ := hl e' outs he
+      have hw := effRun_state he hop
+      have hout : outs = out.map env.obs ∧
+          Acc.steps (view e'.world.state) (k.acc subAcc sub wd env cur e') = some g := by
+        rw [hw]
+        cases hkey : obsKey env.ctx op (args.map (·.eval env)) with
+        | none =>
+          simp only [hkey] at hlink hs
+          exact ⟨hlink, by simpa using hs⟩
+        | some key =>
+          rcases out with _ | ⟨i, _ | ⟨i', rest⟩⟩
+          · simp only [hkey] at hlink hs; exact ⟨hlink, by simpa using hs⟩
+          · simp only [hkey] at hlink hs
+            obtain ⟨hrd, hs'⟩ := steps_rd hs
+            exact ⟨by rw [effRun_obs hc hkey hrd hlink he]; rfl, hs'⟩
+          · simp only [hkey] at hlink hs; exact ⟨hlink, by simpa using hs⟩
+      obtain ⟨ho, hf, hv⟩ := ih cur e' g hk hout.2
+      refine ⟨fun e'' outs' h => (by rw [he] at h; cases h; exact ⟨hout.1, ho⟩), ?_, ?_⟩ <;>
+        simp only [Tree.runWith, he, if_pos hout.1]
+      · exact hf
+      · exact hv
+  | extcopy args msize j k ih =>
+    intro cur e g hl hs
+    simp only [Tree.acc] at hs
+    simp only [Tree.Linked] at hl
+    cases he : PlainOp.stepCore 0 env.ctx (bareCall e (args.map (·.eval env)) msize 0 []) .extcodecopy with
+    | error p =>
+      obtain ⟨_, s⟩ := p
+      refine ⟨fun s h => (by rw [he] at h; cases h), ?_, ?_⟩ <;> simp only [Tree.runWith, he]
+      · intro h; cases h
+      · intro _ _ h; cases h
+    | ok s =>
+      rw [he] at hs
+      dsimp only at hs
+      obtain ⟨hcp, hk⟩ := hl s he
+      have hw0 := stepCore_state he (by intro h; cases h)
+      have hw : (strip s).world.state = e.world.state := hw0
+      rw [← hw] at hs
+      obtain ⟨ho, hf, hv⟩ := ih cur _ g hk hs
+      refine ⟨fun s' h => (by rw [he] at h; cases h; exact ⟨hcp, ho⟩), ?_, ?_⟩ <;>
+        simp only [Tree.runWith, he, if_pos hcp]
+      · exact hf
+      · exact hv
+  | call op args msize input i n k ih =>
+    intro cur e g hl hs
+    obtain ⟨⟨m, hm⟩, hl⟩ := hl
+    have hpost := step_callPost hsg hm
+      (bareCall e (args.map (·.eval env)) msize (callArg op (args.map (·.eval env)) 0) (input.bytes env))
+    simp only [Tree.acc] at hs
+    simp only [Tree.Observed, Tree.runWith]
+    have hctx := @MessageOp.step_spawn_context env.ctx
+      (bareCall e (args.map (·.eval env)) msize (callArg op (args.map (·.eval env)) 0) (input.bytes env)) op
+    generalize MessageOp.step env.ctx (bareCall e (args.map (·.eval env)) msize
+      (callArg op (args.map (·.eval env)) 0) (input.bytes env)) op = o at hl hs hpost hctx ⊢
+    rcases o with (⟨_, s⟩ | s) | ⟨child, p⟩ <;> dsimp only at hl hs hpost ⊢
+    · refine ⟨trivial, ?_, ?_⟩
+      · intro h; cases h
+      · intro _ _ h; cases h
+    · obtain ⟨hloc, hk⟩ := hl
+      have hw : (strip s).world.state = e.world.state := congrArg World.state hpost
+      rw [← hw] at hs
+      obtain ⟨ho, hf, hv⟩ := ih cur _ g hk hs
+      refine ⟨⟨hloc, ho⟩, ?_, ?_⟩ <;> simp only [if_pos hloc]
+      · exact hf
+      · exact hv
+    · obtain ⟨hcw, hkind⟩ := hpost
+      obtain ⟨hsubOk, hxok, hres⟩ := hl
+      obtain ⟨g1, hs1, hs2⟩ := steps_frame hs
+      have hcw' : child.checkpoint.world.state = e.world.state := congrArg World.state hcw
+      rw [← hcw'] at hs1
+      obtain ⟨x, hx, hwld⟩ := hch child (wd.caller i) (wd.callee i) g1 hkind (hctx rfl).1 hsubOk hxok hs1
+      obtain ⟨⟨r, rfl⟩, hafter⟩ := hres _ hx
+      rw [hx] at hs2
+      simp only [keepOf] at hs2
+      cases hrc : resumeCaller env.ctx.block.rules child p (.ok r) with
+      | error out =>
+        obtain ⟨reason, st, rfl⟩ := resumeCaller_halted hsg hrc
+        refine ⟨⟨.ok r, hx, fun s h => (by rw [hrc] at h; cases h)⟩, ?_, ?_⟩ <;> simp only [hx, hrc, Res.of]
+        · intro h; cases h
+        · intro _ _ h; cases h
+      | ok s' =>
+        rw [hrc] at hs2
+        obtain ⟨hloc, hk⟩ := hafter s' hrc
+        have hws := resumeCaller_world hsg hrc
+        have hview : Acc.steps (view (strip s').world.state) (k.acc subAcc sub wd env cur (strip s')) = some g := by
+          cases hfl : r.failed with
+          | false =>
+            obtain ⟨w, hw1, hw2⟩ := hwld r rfl hfl
+            simp only [hfl, Bool.not_false, ite_true] at hs2
+            show Acc.steps (view s'.world.state) _ = some g
+            rw [hws, hw1, Option.getD_some, hw2]
+            simpa using hs2
+          | true =>
+            simp only [hfl, Bool.not_true, Bool.false_eq_true, ite_false] at hs2
+            show Acc.steps (view s'.world.state) _ = some g
+            rw [hws, resWorld_failed hfl, Option.getD_none, hcw']
+            simpa using hs2
+        obtain ⟨ho, hf, hv⟩ := ih cur _ g hk hview
+        refine ⟨⟨.ok r, hx, fun s h => (by rw [hrc] at h; cases h; exact ⟨hloc, ho⟩)⟩, ?_, ?_⟩ <;>
+          simp only [hx, hrc, if_pos hloc]
+        · exact hf
+        · exact hv
+  | ret d len =>
+    intro cur e g hl hs
+    simp only [Tree.acc] at hs
+    have := steps_nil hs
+    refine ⟨trivial, ?_, ?_⟩ <;> simp only [Tree.runWith]
+    · intro h; cases h
+    · intro _ _ h; cases h; rw [this]
+  | revert d len =>
+    intro cur e g hl hs
+    refine ⟨trivial, ?_, ?_⟩ <;> simp only [Tree.runWith]
+    · intro h; cases h
+    · intro _ _ h; cases h
+  | stop =>
+    intro cur e g hl hs
+    simp only [Tree.acc] at hs
+    have := steps_nil hs
+    refine ⟨trivial, ?_, ?_⟩ <;> simp only [Tree.runWith]
+    · intro h; cases h
+    · intro _ _ h; cases h; rw [this]
+  | selfdestruct _ _ => intro _ _ _ hl; exact hl.elim
+  | invalid =>
+    intro cur e g hl hs
+    refine ⟨trivial, ?_, ?_⟩ <;> simp only [Tree.runWith]
+    · intro h; cases h
+    · intro _ _ h; cases h
+
+#assert_std_axioms steps_append Tree.acc_view
+
 
 end Dreggference.Evm.Sym
