@@ -35,8 +35,9 @@
 //! kept in the rows rather than split off (Flock 4.4): the prover sends `Q` on `Lambda` only (128
 //! elements), the receiver takes `Q(lambda)` from them and zeros on `S` (the weights
 //! [`SkipDomain::point_weights`]), and a degree-3 sum-check over the `V` row variables of
-//! `eq(tau, x) (A_m B_m + C_m)(lambda, x)` ([`crate::word_ops::prove_product_rows`]) ends in each
-//! region's `A_m, B_m, C_m` at `(lambda, r)`, all at one point.
+//! `eq(tau, x) (A_m B_m + C_m)(lambda, x)` ([`rows::prove_rows`], two rounds to a pass) ends in
+//! each region's `A_m, B_m, C_m` at `(lambda, r)`, all at one point. The prover never reads a `C`
+//! side: on an honest table `C = A & B` bit by bit, and its kernels form those bits.
 //!
 //! Round by round: `V - min(8, V)` for `tau`, `M - 1` for `alpha`, `255` for `lambda` (the
 //! receiver's interpolant has degree at most 255), `3 V` for the row rounds, over `|E| = 2^320`:
@@ -62,7 +63,7 @@ use dsig_binfield::{BinExt, BinTranscript, GF2_64};
 use dsig_field::par;
 
 use crate::hidden::{self, Algebra, Tx, Val};
-use crate::word_ops::{ProductRegion, prove_product_rows};
+use rows::{RowsRegion, prove_rows};
 
 const PARAMS: &[u8] = include_bytes!("../descriptors/arx_skip.params");
 
@@ -309,25 +310,26 @@ impl SkipDomain {
 
     /// One block of at most 256 rows (`WORDS` words each): `out[i]` gains the coefficients `0..4`
     /// of `sum_b theta^i X^j Y^k (A[b] B[b] + C[b])(Lambda_i)`, `b = i + 8 j + 64 k` the row in the
-    /// block.
-    fn block(&self, a: &[u64], b: &[u64], c: &[u64], out: &mut [BinExt; BITS]) {
-        debug_assert!(a.len() == b.len() && a.len() == c.len() && a.len() <= 256 * WORDS);
+    /// block and `C[b] = A[b] & B[b]`.
+    fn block(&self, a: &[u64], b: &[u64], out: &mut [BinExt; BITS]) {
+        debug_assert!(a.len() == b.len() && a.len() <= 256 * WORDS);
         #[cfg(target_arch = "x86_64")]
         if x86::available() {
             // SAFETY: the features `x86::block` is compiled for were detected.
-            unsafe { x86::block(self, a, b, c, out) };
+            unsafe { x86::block(self, a, b, out) };
             return;
         }
-        self.block_portable(a, b, c, out);
+        self.block_portable(a, b, out);
     }
 
-    fn block_portable(&self, a: &[u64], b: &[u64], c: &[u64], out: &mut [BinExt; BITS]) {
-        for (k, ((a64, b64), c64)) in a.chunks(64 * WORDS).zip(b.chunks(64 * WORDS)).zip(c.chunks(64 * WORDS)).enumerate() {
+    fn block_portable(&self, a: &[u64], b: &[u64], out: &mut [BinExt; BITS]) {
+        for (k, (a64, b64)) in a.chunks(64 * WORDS).zip(b.chunks(64 * WORDS)).enumerate() {
             let mut limb = [0u64; BITS];
-            for (j, ((a8, b8), c8)) in a64.chunks(8 * WORDS).zip(b64.chunks(8 * WORDS)).zip(c64.chunks(8 * WORDS)).enumerate() {
+            for (j, (a8, b8)) in a64.chunks(8 * WORDS).zip(b64.chunks(8 * WORDS)).enumerate() {
                 let mut y = [0u8; BITS];
                 let mut any = false;
-                for (t, ((ar, br), cr)) in a8.chunks_exact(WORDS).zip(b8.chunks_exact(WORDS)).zip(c8.chunks_exact(WORDS)).enumerate() {
+                for (t, (ar, br)) in a8.chunks_exact(WORDS).zip(b8.chunks_exact(WORDS)).enumerate() {
+                    let cr: [u64; WORDS] = core::array::from_fn(|h| ar[h] & br[h]);
                     let weight = &self.mul[1usize << t];
                     if !ar.iter().all(|&x| x == 0) && !br.iter().all(|&x| x == 0) {
                         any = true;
@@ -338,7 +340,7 @@ impl SkipDomain {
                     }
                     if !cr.iter().all(|&x| x == 0) {
                         any = true;
-                        let ec = self.extend(cr);
+                        let ec = self.extend(&cr);
                         for i in 0..BITS {
                             y[i] ^= weight[ec[i] as usize];
                         }
@@ -358,16 +360,17 @@ impl SkipDomain {
     }
 
     /// `sum_x eq(tau, x) (A[x] B[x] + C[x])(Lambda_i)` for the 128 points, over the `2^v` rows of
-    /// [`WORDS`] words (`v = tau.len()`, whose first `min(8, v)` coordinates are the pinned ones).
-    pub fn products(&self, tau: &[BinExt], a: &[u64], b: &[u64], c: &[u64]) -> [BinExt; BITS] {
+    /// [`WORDS`] words (`v = tau.len()`, whose first `min(8, v)` coordinates are the pinned ones)
+    /// with `C[x] = A[x] & B[x]`.
+    pub fn products(&self, tau: &[BinExt], a: &[u64], b: &[u64]) -> [BinExt; BITS] {
         let v = tau.len();
-        assert!(a.len() == WORDS << v && b.len() == a.len() && c.len() == a.len(), "2^v rows");
+        assert!(a.len() == WORDS << v && b.len() == a.len(), "2^v rows");
         let d = v.min(PINNED);
         debug_assert_eq!(&tau[..d], &self.pin_point[..d], "the pinned prefix");
         let block_rows = 1usize << d;
         let blocks = (1usize << v) / block_rows;
         let eq_hi = eq_table(&tau[d..]);
-        dsig_field::traffic::stream(3 * a.len() * 8, 0);
+        dsig_field::traffic::stream(2 * a.len() * 8, 0);
         // Blocks in runs of `RUN`: each run's 128 sums are dot products with the blocks' weights.
         const RUN: usize = 64;
         let acc = par::fold_range(
@@ -383,7 +386,7 @@ impl SkipDomain {
                     let mut m = [BinExt::ZERO; BITS];
                     if eq_hi[first + q] != BinExt::ZERO {
                         let r = at..at + block_rows * WORDS;
-                        self.block(&a[r.clone()], &b[r.clone()], &c[r], &mut m);
+                        self.block(&a[r.clone()], &b[r], &mut m);
                     }
                     for i in 0..BITS {
                         by_point[i * RUN + q] = m[i];
@@ -409,7 +412,7 @@ impl SkipDomain {
         core::array::from_fn(|i| unit * acc[i])
     }
 
-    /// The same sums by the definition, in `E` throughout: for tests of the kernel.
+    /// The same sums by the definition, in `E` throughout, for any `C` side: for tests of the kernel.
     pub fn products_by_definition(&self, tau: &[BinExt], a: &[u64], b: &[u64], c: &[u64]) -> [BinExt; BITS] {
         let eq = eq_table(tau);
         let weights: Vec<[BinExt; BITS]> = (0..BITS).map(|i| self.bit_weights(self.points[BITS + i])).collect();
@@ -464,19 +467,20 @@ mod x86 {
     }
 
     #[target_feature(enable = "avx512f,avx512bw,gfni")]
-    pub(super) unsafe fn block(d: &SkipDomain, a: &[u64], b: &[u64], c: &[u64], out: &mut [BinExt; BITS]) {
+    pub(super) unsafe fn block(d: &SkipDomain, a: &[u64], b: &[u64], out: &mut [BinExt; BITS]) {
         // SAFETY: the caller detected the features; loads and stores are of whole local arrays.
         unsafe {
             let perm: [__m512i; 8] = core::array::from_fn(|c| {
                 let c = c as i64;
                 _mm512_setr_epi64(c, 1 ^ c, 2 ^ c, 3 ^ c, 4 ^ c, 5 ^ c, 6 ^ c, 7 ^ c)
             });
-            for (k, ((a64, b64), c64)) in a.chunks(64 * WORDS).zip(b.chunks(64 * WORDS)).zip(c.chunks(64 * WORDS)).enumerate() {
+            for (k, (a64, b64)) in a.chunks(64 * WORDS).zip(b.chunks(64 * WORDS)).enumerate() {
                 let mut limb = [0u64; BITS];
-                for (j, ((a8, b8), c8)) in a64.chunks(8 * WORDS).zip(b64.chunks(8 * WORDS)).zip(c64.chunks(8 * WORDS)).enumerate() {
+                for (j, (a8, b8)) in a64.chunks(8 * WORDS).zip(b64.chunks(8 * WORDS)).enumerate() {
                     let mut y = [_mm512_setzero_si512(); 2];
                     let mut any = false;
-                    for (t, ((ar, br), cr)) in a8.chunks_exact(WORDS).zip(b8.chunks_exact(WORDS)).zip(c8.chunks_exact(WORDS)).enumerate() {
+                    for (t, (ar, br)) in a8.chunks_exact(WORDS).zip(b8.chunks_exact(WORDS)).enumerate() {
+                        let cr: [u64; WORDS] = core::array::from_fn(|h| ar[h] & br[h]);
                         let ab = !ar.iter().all(|&x| x == 0) && !br.iter().all(|&x| x == 0);
                         let has_c = !cr.iter().all(|&x| x == 0);
                         if !ab && !has_c {
@@ -491,7 +495,7 @@ mod x86 {
                             }
                         }
                         if has_c {
-                            let ec = extend(d, &perm, cr);
+                            let ec = extend(d, &perm, &cr);
                             for h in 0..2 {
                                 row[h] = _mm512_xor_si512(row[h], ec[h]);
                             }
@@ -519,12 +523,11 @@ mod x86 {
     }
 }
 
-/// One region of a skip zerocheck, for the prover: `2^v` rows `a`, `b`, `c` of [`WORDS`] words
-/// each.
+/// One region of a skip zerocheck, for the prover: `2^v` rows `a`, `b` of [`WORDS`] words each;
+/// its `C` side is `a & b`.
 pub struct SkipRegion {
     pub a: Vec<u64>,
     pub b: Vec<u64>,
-    pub c: Vec<u64>,
 }
 
 /// The messages of a skip zerocheck, as sent.
@@ -575,7 +578,7 @@ pub fn prove(
     let scalars = region_scalars(tau, alpha, &vars);
     let mut phase = crate::slab::PhaseTimer::start();
     // Each region's Q on Lambda.
-    let on_coset: Vec<[BinExt; BITS]> = regions.iter().zip(&vars).map(|(r, &v)| d.products(&tau[..v], &r.a, &r.b, &r.c)).collect();
+    let on_coset: Vec<[BinExt; BITS]> = regions.iter().zip(&vars).map(|(r, &v)| d.products(&tau[..v], &r.a, &r.b)).collect();
     phase.lap("skip: products on the coset");
     let mut msg = vec![BinExt::ZERO; BITS];
     for (u, &w) in on_coset.iter().zip(&scalars) {
@@ -591,9 +594,9 @@ pub fn prove(
         .into_iter()
         .zip(&on_coset)
         .zip(&alpha_powers)
-        .map(|((r, u), &weight)| ProductRegion { weight, claim: dot(&all[BITS..], u), a: r.a, b: r.b, c: r.c })
+        .map(|((r, u), &weight)| RowsRegion { weight, claim: dot(&all[BITS..], u), a: r.a, b: r.b })
         .collect();
-    let (rows, point, finals) = prove_product_rows(tau, &bitw[..], product_regions, label_rows, tx);
+    let (rows, point, finals) = prove_rows(tau, &bitw, product_regions, label_rows, tx);
     phase.lap("skip: row rounds");
     (SkipProof { skip, rows }, SkipOutcome { lambda, point, finals })
 }
@@ -648,6 +651,8 @@ pub fn final_weights(tau: &[BinExt], alpha: BinExt, point: &[BinExt], vars: &[us
 pub fn final_claim<V: Val>(weights: &[BinExt], products: Vec<V>) -> V {
     products.into_iter().zip(weights).fold(V::from(BinExt::ZERO), |acc, (p, &w)| acc + p * w)
 }
+
+mod rows;
 
 #[cfg(test)]
 mod tests;
