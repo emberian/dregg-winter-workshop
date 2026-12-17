@@ -79,7 +79,7 @@ const ROUNDS: usize = 20;
 const ZERO: F = F::new([K::new(0); 3]);
 const ONE: F = F::new([K::new(1), K::new(0), K::new(0)]);
 #[cfg(not(exit_private))]
-const PROFILE: &[u8] = b"DWW/Exit2/19x24/quad16/Poly64-192/21/63/104/8/salt8";
+const PROFILE: &[u8] = b"DWW/Exit2/19x24/quad16/Poly64-192/22/64/104/8/salt8";
 #[cfg(not(exit_private))]
 type Hash = [u64; 4];
 #[cfg(not(exit_private))]
@@ -1109,20 +1109,19 @@ mod measured {
         let sides = |emit: &mut dyn FnMut(usize, usize, &[Term])| forms(&cs, emit);
         let screen = hiding::rank(&hiding::EXIT, &sides, used(&cs), &tape);
         eprintln!("ExitP high side: {ranks}; screen {screen:?}");
-        // The challenger messages that carry protocol labels, for the EVM
-        // transcript kernel, as the payment test prints them.
+        // Every challenger message, for the labels and offsets of the EVM
+        // transcript kernel (P3ExitTranscript.lean).
         let trace = recorder.recorded();
         let mut rest = &trace[..];
         let mut call = 0;
         while !rest.is_empty() {
             let n = u32::from_le_bytes(rest[..4].try_into().unwrap()) as usize;
-            if n <= 1200 {
-                let hex: String = rest[4..4 + n].iter().map(|b| format!("{b:02x}")).collect();
-                eprintln!("ExitP challenger call {call} ({n} bytes): {hex}");
-            }
+            let hex: String = rest[4..4 + n].iter().map(|b| format!("{b:02x}")).collect();
+            eprintln!("ExitP challenger call {call} ({n} bytes): {hex}");
             rest = &rest[36 + n..];
             call += 1;
         }
+        assert!(screen.is_ok(), "the screen refuses the fixed-seed packet");
     }
 
     #[test]

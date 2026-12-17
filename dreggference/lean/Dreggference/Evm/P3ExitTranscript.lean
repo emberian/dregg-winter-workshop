@@ -3,12 +3,12 @@ import Dreggference.Evm.CompileSound
 import Dsig.Tactics.StdAxioms
 
 /-!
-Exit2 Plonky3 binary WHIR transcript. Input is a 4,408-byte opening header
+Exit2 Plonky3 binary WHIR transcript. Input is a 4,480-byte opening header
 and the exact 168-byte Exit2 or 352-byte ExitP public request. The ring expands six
-low coordinates into 64 weights. The other 15 coordinates enter the
+low coordinates into 64 weights. The other 16 coordinates enter the
 transcript directly with the 192-word tensor.
 
-Returns 28 little-endian Poly192 draws and 45 big-endian query indices
+Returns 29 little-endian Poly192 draws and 45 big-endian query indices
 in transcript order, including repetitions.
 -/
 namespace Dreggference.Evm.P3ExitTranscript
@@ -19,7 +19,7 @@ open Dreggference.Evm EvmDsl
 -- by p3_exit.rs. This prefix precedes the public withdrawal request.
 def contextTag : List Nat := [
   0x4457572f45786974322f31397832342f7175616431362f506f6c7936342d3139,
-  0x322f32312f36332f3130342f382f73616c743801000000000000008280000000,
+  0x322f32322f36342f3130342f382f73616c743801000000000000008280000000,
   0x0000008a8000000000008000800080000000808b800000000000000100008000,
   0x000000818000800000008009800000000000808a000000000000008800000000,
   0x00000009800080000000000a000080000000008b800080000000008b00000000,
@@ -29,10 +29,10 @@ def contextTag : List Nat := [
   0x1927292d0f150812023d380e0000000000000000000000000000000000000000]
 
 -- The private dummy profile binds the entire 352-byte S03 request to
--- the same 21-coordinate two-tree schedule (folds 6, 3, then 6 sent).
+-- the same 22-coordinate two-tree schedule (folds 6, 4, then 6 sent).
 def privateContextTag : List Nat := [
   0x4457572f45786974502f3532382f7175616431362f506f6c7936342d3139322f,
-  0x32312f36332f3130342f382f73616c7438010000000000000082800000000000,
+  0x32322f36342f3130342f382f73616c7438010000000000000082800000000000,
   0x008a8000000000008000800080000000808b8000000000000001000080000000,
   0x00818000800000008009800000000000808a0000000000000088000000000000,
   0x0009800080000000000a000080000000008b800080000000008b000000000000,
@@ -51,36 +51,36 @@ private def commitTag : List Nat := [
 private def claimsTag : List Nat := [
   0x81000000000000000170332d73756d636865636b2d6269742d72696e672d7377,
   0x697463682d636c61696d73000000000000000000000000000000000000000000,
-  0x00000000000000229f797eef2eab3248c0e21345dff8e271a8031130e65ad0e5,
-  0x47997e469e2fee8a0000001c0000000800000000000000010000000864656665,
+  0x0000000000000022ed6933e5c8f173752a9b5d000b8a51774bbc1ad23adf6204,
+  0x1c22d9f479b21b2d0000001c0000000800000000000000010000000864656665,
   0x7272656400000000800000000000000000000000000000000000000000000000]
 
 private def oodTag : List Nat := [
   0x9f000000000000000170332d73756d636865636b2d6c61796f75742d6f6f6400,
   0x0000000000000000000000000000000000000000000000000000000000000000,
   0x0000000000000016569d6ec81944896727d06922bf1fa0e10072e5bc5129a668,
-  0x90329b5c95eea3440000003a00000008000000000000000f0000000100000000,
-  0x010100000008000000000000000100000008000000000000000f000000080000,
+  0x90329b5c95eea3440000003a0000000800000000000000100000000100000000,
+  0x0101000000080000000000000001000000080000000000000010000000080000,
   0x0000000000018000000000000000000000000000000000000000000000000000]
 
 private def whirTag : List Nat := [
   0x76010000000000000370332d7768697200000000000000000000000000000000,
   0x0000000000000000000000000000000000000000000000000000000000000000,
-  0x00000000000000075fe6f760eb9d747fb644e602bbb41a432790a53d6de7af68,
-  0xa86d93c415860b150000011100000008000000000000000f0000000800000000,
+  0x0000000000000007684a41ece50a7d1758aec5bef2ac615da76ccd317d332e8b,
+  0x049113b1ec5590a6000001110000000800000000000000100000000800000000,
   0x0000000100000008000000000000000000000008000000000000004000000008,
   0x0000000000000068000000080000000000000000000000080000000000000008,
   0x0000000800000000000000010000002470332d776869722d646f6d61696e3a63,
   0x616e746f722d6e6f76656c2d62617369732d7631000000010100000008000000,
-  0x0000000001000000080000000000000006000000080000000000000003000000,
+  0x0000000001000000080000000000000006000000080000000000000004000000,
   0x0800000000000000060000000800000000000000000000000800000000000000,
   0x0600000008000000000000000000000008000000000000000100000008000000,
-  0x000000000c000000080000000000000003000000080000000000000000800000,
+  0x000000000c000000080000000000000004000000080000000000000000800000,
   0xb7000000000000000170332d73756d636865636b2d6c61796f75742d62617463,
   0x68696e6700000000000000000000000000000000000000000000000000000000,
   0x000000000000001bc5b08fb9601db47b9b2985bcaf2bc0295c2b6bdadc132df1,
-  0xddf83f88cdbaad9c0000005200000008000000000000000f0000000100000000,
-  0x010100000008000000000000000100000008000000000000000f000000080000,
+  0xddf83f88cdbaad9c000000520000000800000000000000100000000100000000,
+  0x0101000000080000000000000001000000080000000000000010000000080000,
   0x0000000000010000000800000000000000000000000800000000000000018000]
 
 private def quad6Tag : List Nat := [
@@ -89,11 +89,11 @@ private def quad6Tag : List Nat := [
   0x0000000000000015e4ec18912a35d7fd585496a5ccc853bba0d8bd5afbe3746e,
   0x278dc500e7b4443d000000050000000100800000000000000000000000000000]
 
-private def quad3Tag : List Nat := [
+private def quad4Tag : List Nat := [
   0x6a000000000000000170332d73756d636865636b2d7175616472617469630000,
   0x0000000000000000000000000000000000000000000000000000000000000000,
-  0x00000000000000152c871c051a1e3924ce10277dfb951993c12fc33fee5b04aa,
-  0x8fee6498d6fbc610000000050000000100800000000000000000000000000000]
+  0x0000000000000015735109baf6f0236f2b7586f9a8c82f51162c83e4a6217b1d,
+  0x156e33767e3e8818000000050000000100800000000000000000000000000000]
 
 private def lastTag : List Nat := [
   0x6a000000000000000170332d73756d636865636b2d7175616472617469630000,
@@ -108,7 +108,7 @@ private def read (dst src len : Nat) := calldataCopy (c dst) (c src) (c len)
 private def need (ok : EvmStmt) := require ok "InvalidP3ExitTranscript()"
 private def op (n : Nat) : EvmStmt := .prim (.coreOp (UInt8.ofNat n))
 
--- The largest preimage occupies 4,339 bytes before its domain tag. Subsequent absorptions
+-- The largest preimage occupies 4,362 bytes before its domain tag. Subsequent absorptions
 -- reuse its first 32 bytes as state. The longest squeeze is 240 bytes.
 private def ok := 0x80
 private def low := 0x100
@@ -143,7 +143,7 @@ private def positions (count height offset : Nat) : EvmStmt :=
     let random := if k%4 = 0 then word else eShr word (c (64*(k%4)))
     let within := eAnd random (c (2^width-1))
     let index := if j = 0 then within else eOr (c (j*2^width)) within
-    put (result+672+4*(offset+k)) (eShl index (c 224)))
+    put (result+696+4*(offset+k)) (eShl index (c 224)))
 
 -- Consecutive draws share a digest. A new absorption discards any
 -- unused bytes. At a query boundary, position draws precede a field
@@ -170,16 +170,16 @@ private def initial (ring : Nat) (wallet : Bool) : EvmStmt :=
   let extra := if wallet then 182 else 0
   seqList [
   tag 0 (if wallet then privateContextTag else contextTag),
-  read (buf + if wallet then 266 else 268) 4408 (if wallet then 352 else 168),
+  read (buf + if wallet then 266 else 268) 4480 (if wallet then 352 else 168),
   tag (436+extra) commitTag, read (buf+548+extra) 0 32,
-  tag (580+extra) claimsTag, read (buf+724+extra) 32 360,
-  read low 392 144,
-  c 1536, c (buf+1084+extra), c 144, c low, c ring, eGas, op 0xfa,
+  tag (580+extra) claimsTag, read (buf+724+extra) 32 384,
+  read low 416 144,
+  c 1536, c (buf+1108+extra), c 144, c low, c ring, eGas, op 0xfa,
   c ok, op 0x52, need (eAnd (get ok) (eEq eReturndataSize (c 1536))),
-  read (buf+2620+extra) 536 1536, squeeze (4156+extra) 0 9]
+  read (buf+2644+extra) 560 1536, squeeze (4180+extra) 0 9]
 
--- The first pair in each group absorbs a protocol label, including
--- the distinct label for the final five quadratic rounds.
+-- The first pair in each group absorbs a protocol label: one per round
+-- count, so the first group and the final six rounds share theirs.
 private def quadratic (src start n : Nat) (label : List Nat) : EvmStmt :=
   seqList ((List.range n).map fun i =>
     let pos := if i=0 then 152 else 32
@@ -195,16 +195,16 @@ private def commitRound (src start count height offset : Nat) : EvmStmt :=
 def profile (ring : Nat) (wallet : Bool) : EvmProg :=
   { fns := #[reverseDigest]
     main := if 0 < ring ∧ ring < 2^160 then seqList [
-      need (eIsZero eCallvalue), need (eEq eCalldataSize (c (if wallet then 4760 else 4576))),
+      need (eIsZero eCallvalue), need (eEq eCalldataSize (c (if wallet then 4832 else 4648))),
       initial ring wallet,
       tag 32 oodTag, squeeze 200 9 1,
-      read (buf+32) 2072 24, tag 56 whirTag, squeeze 632 10 1,
-      quadratic 2096 11 6 quad6Tag,
-      commitRound 2384 17 27 17 0,
-      quadratic 2440 19 3 quad3Tag,
-      read (buf+32) 2584 1536, squeeze 1568 22 0 18 18 27,
-      quadratic 4120 22 6 lastTag,
-      c 852, c result, .halt .returnOp]
+      read (buf+32) 2096 24, tag 56 whirTag, squeeze 632 10 1,
+      quadratic 2120 11 6 quad6Tag,
+      commitRound 2408 17 27 18 0,
+      quadratic 2464 19 4 quad4Tag,
+      read (buf+32) 2656 1536, squeeze 1568 23 0 18 18 27,
+      quadratic 4192 23 6 lastTag,
+      c 876, c result, .halt .returnOp]
     else revertErr "InvalidP3ExitConfig()" }
 
 def prog (ring : Nat) := profile ring false
