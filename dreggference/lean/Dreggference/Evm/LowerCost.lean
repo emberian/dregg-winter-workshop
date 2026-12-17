@@ -240,8 +240,7 @@ unsafe def sharedCostImpl (roots : List Expr) : SharedCost := Id.run do
         missing := if lowered then out.missing else bump out.missing (opKind e) }
     | .keccak d =>
       let pm := PanZk.Keccak.Keccak256Slab.k256Blocks d.size
-      let ms := if d.whole then out.missing else bump out.missing "keccak of bytes"
-      out := { out with keccaks := out.keccaks + 1, perms := out.perms + pm, missing := ms }
+      out := { out with keccaks := out.keccaks + 1, perms := out.perms + pm }
     | .load .init _ => out := { out with reads := out.reads + 1 }
     | .word d =>
       if d.size > 32 then out := { out with missing := bump out.missing "word of more than 32 bytes" }
