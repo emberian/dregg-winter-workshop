@@ -191,6 +191,12 @@ root = "PanZk.Zkvm.CycleTabEmit"
 name = "panzk-class-emit"
 root = "PanZk.Bushel.ClassEmit"
 
+# Each class step before and after the passes (slab form, linear witness elimination, lane form):
+# `lake exe panzk-class-lanes-emit ../crates/panzk-zkvm/artifacts`.
+[[lean_exe]]
+name = "panzk-class-lanes-emit"
+root = "PanZk.Bushel.ClassLanesEmit"
+
 # tool_journal.wprog and tool_journal.ports, an agent's journal of tool calls as a cell class
 # (PanZk.ToolCall.JournalCell): `lake exe panzk-tool-journal-emit ../crates/panzk-zkvm/artifacts`.
 [[lean_exe]]
