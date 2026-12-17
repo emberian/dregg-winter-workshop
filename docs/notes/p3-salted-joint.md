@@ -158,7 +158,7 @@ The leaf hash covers all 1,520 bytes. The index selects the path
 directions. The separate trade stage calls the default freshness
 check on both pairs of nullifiers. Kimi's review prompted the
 [ordered-attempt model](p3-salted-simulation.md) and stronger
-[receiver decision checks](receipt-terminal.md).
+receiver decision checks.
 
 ## Replay
 

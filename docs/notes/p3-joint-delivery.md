@@ -110,7 +110,7 @@ Five deputies also delivered separate results in this cycle.
 * [Opening cost](p3-opening-bill.md) meters all remaining stages against
   independently evaluated host inputs. The rate-8 opening alone costs
   6.11M gas. Full compression still needs a complete new certificate.
-* [Receipt policy](receipt-policy.md) reconstructs the receiver's exact
+* Receipt policy reconstructs the receiver's exact
   graph and public pins. A delivered recursive proof does not by itself
   authorize an EVM withdrawal. Registered keys can change as the sibling
   VM evolves. Archived artifacts require their matching verifier.

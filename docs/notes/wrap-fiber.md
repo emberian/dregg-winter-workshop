@@ -1,6 +1,6 @@
 # SDW1 opening folds
 
-15 December 2026 · [Wrap shapes](wrap-shapes.md) · [Gadget](../../dsig-v2/crates/dsig-sheetpan/src/gadgets/wrap_fiber.rs)
+15 December 2026 · [Gadget](../../dsig-v2/crates/dsig-sheetpan/src/gadgets/wrap_fiber.rs)
 
 For a 29-bit-variable joint table, the Slab schedule `[7,4]` folds a
 128-symbol base-field leaf to one extension symbol. The first fold

@@ -45,7 +45,7 @@ inside a new Slab receipt. Fresh receivers accepted 607,296 and
 false source arithmetic failed the new outer final equation. Query
 coordinates and native PCS verification remain in the receiver.
 
-[SFQ1](projected-successor.md) consumes the complete SFR2 verifier
+SFQ1 consumes the complete SFR2 verifier
 messages. The two-key receipt measured 308,624 bytes. A separately
 registered projected journal advanced payments 4 to 12 with 306,464
 bytes and one local Anchorcall. The receiver computes two public
@@ -56,13 +56,13 @@ a nonwrapping 32-bit count.
 The ThreeStage opening remains the
 control with a native prefix.
 
-[Resumed journal and successor](folded-successor.md) connects SFR2 to
+Resumed journal and successor connects SFR2 to
 one local Anchorcall at payment 12. The next terminal verifier consumes
 the actual SFR2 opening messages with one shared FFT and tuple lookup.
 The [Lean lemma](../../panzk/lean/PanZk/Zkvm/FoldedWeight.lean) covers
 the packed terminal equation.
 
-The [folded join](folded-join.md) now checks the original two-key
+The folded join now checks the original two-key
 SDW1 reductions and opening inside one proof. A cold reader accepted
 428,696 bytes by default, 374,560 for the shorter receipt and
 380,368 for fewer authentication paths. All three profiles share one
@@ -193,7 +193,7 @@ We have no basis for claiming superiority over Mina.
 
 ## Aftlog
 
-* **What packed.** [SDG2](wrap-shapes.md) brought the same four-seal
+* **What packed.** SDG2 brought the same four-seal
   diamond down to 590,304 bytes, with little change in decision time.
   A pair now ends with one 29-round inner reduction and one PCS claim.
   This does not yet make the resulting proof recursively consumable.

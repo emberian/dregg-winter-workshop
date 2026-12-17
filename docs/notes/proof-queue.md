@@ -62,7 +62,7 @@ current accepted cycle repeats verification of one statement.
 The payment tree wrap proves the SFT2 arithmetic in one
 new Slab receipt for two or three leaves. Its opening and public query
 interface still grow, so a tree parent is not yet a reusable Step child.
-The [single projection](projected-successor.md) remains the Lair
+The single projection remains the Lair
 admission route. SCW1
 now carries four new payments per successor, binds initial balances
 and original history to the SemVM graph tip, and checks the ordered
@@ -72,9 +72,9 @@ Generalizing the book compiler to arbitrary application transitions,
 removing the 32-bit count cap and proving the Rust lowering remain work.
 
 The authenticated opening and the original
-[segmented journal](folded-successor.md) remain separate controls.
+segmented journal remain separate controls.
 
-[SFR2](folded-join.md) has taken the two-key SDW1 prefix and
+SFR2 has taken the two-key SDW1 prefix and
 opening into a single 29-variable proof. Both outer verifiers, the
 ordered reduction and the alignment into the PCS are constrained.
 All 187 external opening words of SDC1 have been
@@ -88,7 +88,7 @@ reduction and the terminal PCS. Equal table widths do not make those
 verifiers interchangeable. Keep the typed relation, the schedule and
 the final acceptance test together.
 
-[Six-round streaming](inner-stream.md) landed. The [sharper frame](merged-frame.md)
+Six-round streaming landed. The [sharper frame](merged-frame.md)
 is an explicit transport choice. [Bank planning](bank-planning.md)
 and [per-hop recovery](relay-recovery.md) exercised two more
 [transfers](technique-transfer.md) in other consumers.
