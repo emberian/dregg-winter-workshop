@@ -1,0 +1,3 @@
+3 processes exited, identical receipts. Proof 336387 B, receipt 336585 B, evaluation + proof 20.18847725s
+independent decode, verify and post 2.084167s
+64 slots. Redeemed 128 X, 64 Y. Three wallet totals match. Invalid receipt, roster, epoch and repeats rejected.

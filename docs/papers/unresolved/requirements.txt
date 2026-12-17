@@ -1,0 +1,6 @@
+# Rebuild either document from its extracted archive.
+reportlab==4.4.10
+# Optional numerical graph checks and eager allocation replay.
+# scipy==1.18.1
+# numpy==2.5.4
+# cryptography==50.0.2
