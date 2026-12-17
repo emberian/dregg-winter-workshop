@@ -1,0 +1,109 @@
+# Solana mainnet through the Helius RPC
+
+`helius` records real mainnet data for the Solana consensus proofs and says, item by item,
+what the RPC gives of what the proofs need. It is a small blocking client (`ureq` with rustls,
+`serde_json`, `base64`, `bs58`) that decodes the few wire formats it needs by hand (`wire`).
+Every response is kept verbatim under `RAW/` and reused on later runs, so a capture re-derives
+offline; `RAW/requests.log` counts the requests. The API key is read from a file at start and
+exists only in the request URL (see `rpc`).
+
+What follows was established on 2026-12-17 against Helius mainnet (Agave `solana-core` 4.5.1,
+epoch 1117) and Agave 4.5's own sources: the RPC method table in `solana-rpc` 4.5.0
+`src/rpc.rs`, the block type `UiConfirmedBlock` in `solana-transaction-status-client-types`
+4.5.0, `BLSPubkeyToRankMap` in `solana-runtime` 4.5.0 `src/epoch_stakes.rs`.
+
+## Mainnet runs Alpenglow
+
+The Alpenglow migration certified block 459,652,999 (`getAgGenesisCert`: the block id and a BLS
+aggregate with its signer bitmap). The finalized chain continues at 459,653,008 with that block
+as parent; 459,653,000 to 459,653,007 hold no blocks. From there on blocks contain no vote
+transactions (448 and 443 transactions in 482,625,006 and 482,625,338, none for the Vote
+program; none in the 15 blocks after the migration block either): validators vote with BLS
+messages sent to each other, certificates sign `(slot, block id)`, and the bank hash travels in
+the block footer inside the shreds. No Agave 4.5 RPC method returns a certificate other than the
+migration one, a footer, a block id or a bank hash; `getBlock` has no such field;
+`getBlockCommitment` answers `{"commitment": null, "totalStake": 0}`.
+
+## The proofs' inputs, one by one
+
+Status: **observed** (in a response), **derived** (computed here from responses, the rule
+cited), **unavailable** (no method serves it to this key), with the method.
+
+A bank (`solana-lift/lean/SolanaLift/Consensus/Emit.lean`, `structure Bank`):
+
+* last blockhash — observed: `getBlock` `blockhash` (also `previousBlockhash`, `parentSlot`).
+* signature count — derived: the sum of the signatures of the block's transactions, all of which
+  the bank committed (failed ones paid fees). Not cross-checked against a bank hash, since the
+  lattice hash is unavailable.
+* the bank hash, and the parent's — observed for TowerBFT slots from tower votes (`votes`):
+  the `hash` of a `TowerSync` whose last lockout is the slot. Slot 459,652,998: 528 vote
+  accounts with 528 distinct signing authorities name bank hash
+  `59auDJDoQ4nfhgF9BR1c9DCMMKvymMmaiHAzhe82D6fZ` and block id
+  `6uCUaA6KS4L7GTdsuzeMyJ7akQb5PNTrfuZN1BXtT1mM`, no vote names another; its parent
+  459,652,997 is named `5PbuLVYNoxUMKFBAhKgoJGahkSRKAUzeHN672dXjYzGW` by 648. Unavailable for
+  every Alpenglow slot (above).
+* `inner` = SHA-256(parent bank hash ‖ LE64 signature count ‖ last blockhash) — derivable for
+  TowerBFT slots from the three items above (for 459,652,998 all three are recorded); not
+  computed by this tool.
+* the parent's accounts lattice hash (2,048 bytes) — unavailable: no method returns it, nor the
+  bank hash preimage. Hence no bank hash can be recomputed from RPC data alone.
+* the changed accounts before and after, as SIMD-0215 images — partly:
+  - lamports before and after the block of every loaded account: observed (`getBlock`
+    `preBalances`/`postBalances`). Per account they chain from transaction to transaction (the
+    post balance of one is the pre balance of the next that loads it); `block` checks this:
+    no break in 482,625,006 (1,169 accounts written) or 482,625,338 (1,306);
+  - SPL Token and Token-2022 amounts: observed (`preTokenBalances`/`postTokenBalances`);
+  - data, owner and executable: not in a block. Current state: observed (`getMultipleAccounts`
+    with `minContextSlot`, the context slot recorded); it is the state after the block's last
+    write when `getSignaturesForAddress` lists nothing newer up to that context slot and the
+    block holds no later writer. State before a past transaction: Helius
+    `getHistoricalAccountInfo` (`{slot, transactionIndex}`, history from slot 444,959,999)
+    serves it on Business plans only; this key gets -32001 "Method not available on your
+    current plan", so unavailable here;
+  - writes not made by transactions: the leader's fee credit is observed (`getBlock`
+    `rewards`, type `Fee`, with the post balance); sysvar updates (Clock, SlotHashes,
+    SlotHistory, …), epoch rewards and Alpenglow's reward credits are in no block field.
+* Svm's block context (the pre-state of every account the block loads, read or written, program
+  accounts included) — unavailable to this key; with the historical API it would be one
+  `getHistoricalAccountInfo {slot: S-1}` per account, about 1,500 to 2,000 per mainnet block.
+
+Consensus (`dreggference/lean/Dreggference/Finality/SolanaChain.lean`):
+
+* tower votes with their exact signed bytes — observed for TowerBFT slots (`votes`): variant,
+  root, lockouts, bank hash, block id, timestamp, vote account, authority, signature and message
+  bytes. Signatures are recorded, not verified here. Stake is `getVoteAccounts` of the run's
+  epoch (1117), not of the voted slot's epoch (1064): 528 voters hold 89.1% of the 1117 stake.
+* the migration certificate — observed (`getAgGenesisCert`): slot 459,652,999, block id
+  `4q1ScaDS6x3diDLCSTrEt6GWVyJ5oHKVCPmMb1LBH9iL`, 192-byte signature, 87-byte bitmap. Checking it
+  needs epoch 1064's rank map, which nothing serves now.
+* Alpenglow finalization and notarization certificates — unavailable through RPC.
+* the voter table of an epoch (`Checkpoint.schedule`) — derived for the current epoch
+  (`voters`): Agave 4.5 serves it as `getVatActiveSetRankMap`, which Helius answers with -32601;
+  rebuilt from `getVoteAccounts` stakes and the BLS key in each vote account (vote state V4)
+  under Agave's rank rule. Epoch 1117: 683 vote accounts, 680 ranked; the other three carry no
+  BLS key (two are still vote state V3) and hold 0.0002% of the stake.
+
+The per-transaction leaves (`solana-lift`):
+
+* one SPL Token `Transfer`, single instruction, owner signing alone (`transfer`) — slot
+  482,625,338, transaction 66: transaction bytes and message observed; each written account's
+  post-state observed with `getMultipleAccounts` at context slot 482,627,520 with no transaction
+  on it in between, matching the block's post balances and token amounts; its pre-state
+  reconstructed from that image by setting lamports and the token amount to the block's pre
+  values (the only fields a Transfer changes), with the changed image offsets recorded.
+
+Proof of history:
+
+* entries (`num_hashes`, hash, transactions per entry) — unavailable through JSON-RPC: no Agave
+  4.5 method returns them, and `getBlock` flattens a slot's entries into one transaction list in
+  entry order. Helius LaserStream (gRPC) streams `entry` updates with slot, index, num_hashes,
+  hash, executed_transaction_count and starting_transaction_index
+  (<https://www.helius.dev/docs/api-reference/laserstream/grpc/subscribe>); together with
+  `getBlock`'s order that is enough to recompute every entry hash up to the blockhash. Not
+  captured: it needs an HTTP/2 gRPC client, and whether its replay reaches past slots for
+  entries is not documented.
+
+## Commands
+
+`block`, `votes`, `transfer`, `voters`, `call` and `summary`; `helius --help` lists the files each
+writes. Checked-in captures are in `consensus/helius/mainnet/`.

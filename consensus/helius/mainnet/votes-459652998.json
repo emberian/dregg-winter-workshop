@@ -1,0 +1,637 @@
+{
+  "alpenglow_genesis_certificate": {
+    "block_id": "4q1ScaDS6x3diDLCSTrEt6GWVyJ5oHKVCPmMb1LBH9iL",
+    "raw_response": "getAgGenesisCert-now.json",
+    "slot": 459652999
+  },
+  "block": {
+    "block_height": 437687745,
+    "block_time": 1792590839,
+    "blockhash": "BjbEs4w3hAdDkBFJXBw9zvQnAWDxYyBiz7T3mSDYvAuP",
+    "parent_slot": 459652997,
+    "previous_blockhash": "D4sAMsaD6HmtGH2n5iQa2gm9XztJk3naKJtLSyeKJoWe",
+    "signature_count": 1025,
+    "slot": 459652998
+  },
+  "blocks_scanned": [
+    459652998,
+    459652999
+  ],
+  "direct_voters": 528,
+  "direct_votes_by_bank_hash": [
+    {
+      "at_least_two_thirds": true,
+      "bank_hash": "59auDJDoQ4nfhgF9BR1c9DCMMKvymMmaiHAzhe82D6fZ",
+      "block_ids_by_stake": {
+        "6uCUaA6KS4L7GTdsuzeMyJ7akQb5PNTrfuZN1BXtT1mM": 368265770209082774
+      },
+      "distinct_signing_authorities": 528,
+      "fraction_of_total": 0.8913963483677794,
+      "stake": 368265770209082774,
+      "voters": 528
+    }
+  ],
+  "genesis_block_id_check": null,
+  "other_vote_program_variants": {},
+  "parent_direct_votes_by_bank_hash": [
+    {
+      "at_least_two_thirds": true,
+      "bank_hash": "5PbuLVYNoxUMKFBAhKgoJGahkSRKAUzeHN672dXjYzGW",
+      "block_ids_by_stake": {
+        "AFxHWoGK8DiSXFWHMrD9Kw3KwwfMPxCMS5wCtvfzsRrh": 402030481793367642
+      },
+      "distinct_signing_authorities": 648,
+      "fraction_of_total": 0.9731246626578498,
+      "stake": 402030481793367642,
+      "voters": 648
+    }
+  ],
+  "raw_responses": [
+    "getBlock-459652998.json",
+    "getBlock-459652999.json"
+  ],
+  "stake_source": {
+    "absolute_slot_at_read": 482625923,
+    "epoch": 1117,
+    "method": "getVoteAccounts (finalized), activatedStake of current and delinquent",
+    "note": "stake of the epoch at the time of the run, not of SLOT's epoch when they differ",
+    "raw_response": "getVoteAccounts-now.json"
+  },
+  "top_voters": [
+    {
+      "authority_signed": true,
+      "bank_hash": "59auDJDoQ4nfhgF9BR1c9DCMMKvymMmaiHAzhe82D6fZ",
+      "bank_hash_hex": "3da1b9aaee697b690ea2c4f2ce600b375131fb086a406cd574b2603fd194af00",
+      "block_id": "6uCUaA6KS4L7GTdsuzeMyJ7akQb5PNTrfuZN1BXtT1mM",
+      "landed_in_slot": 459652999,
+      "lockouts": [
+        [
+          459652968,
+          31
+        ],
+        [
+          459652969,
+          30
+        ],
+        [
+          459652970,
+          29
+        ],
+        [
+          459652971,
+          28
+        ],
+        [
+          459652972,
+          27
+        ],
+        [
+          459652973,
+          26
+        ],
+        [
+          459652974,
+          25
+        ],
+        [
+          459652975,
+          24
+        ],
+        [
+          459652976,
+          23
+        ],
+        [
+          459652977,
+          22
+        ],
+        [
+          459652978,
+          21
+        ],
+        [
+          459652979,
+          20
+        ],
+        [
+          459652980,
+          19
+        ],
+        [
+          459652981,
+          18
+        ],
+        [
+          459652982,
+          17
+        ],
+        [
+          459652983,
+          16
+        ],
+        [
+          459652984,
+          15
+        ],
+        [
+          459652985,
+          14
+        ],
+        [
+          459652986,
+          13
+        ],
+        [
+          459652987,
+          12
+        ],
+        [
+          459652988,
+          11
+        ],
+        [
+          459652989,
+          10
+        ],
+        [
+          459652990,
+          9
+        ],
+        [
+          459652991,
+          8
+        ],
+        [
+          459652992,
+          7
+        ],
+        [
+          459652993,
+          6
+        ],
+        [
+          459652994,
+          5
+        ],
+        [
+          459652995,
+          4
+        ],
+        [
+          459652996,
+          3
+        ],
+        [
+          459652997,
+          2
+        ],
+        [
+          459652998,
+          1
+        ]
+      ],
+      "message_base64": "AQABA9lD/ZKJaBDugnCETxwN2YoetEY0HOF2P9ubvem6fIrFrI2Fe44bPOL8WP1bdlKZU+w83fo7Oep2RolJcVi/VqoHYUgdNXR0u3xNdiTr072z2DVec9EQQ/wNo1OAAAAAAJ99+jjSUi9xtXNS6u1wtf1t3ZdK258MeKuad7lrlIUaAQICAQCUAQ4AAABnv2UbAAAAAB8BHwEeAR0BHAEbARoBGQEYARcBFgEVARQBEwESAREBEAEPAQ4BDQEMAQsBCgEJAQgBBwEGAQUBBAEDAQIBAT2huaruaXtpDqLE8s5gCzdRMfsIakBs1XSyYD/RlK8AAfjD2GoAAAAAV6mcqMBwQeEhfBPfiEoJkplMB4JGDtWywMMgudrr+Iw=",
+      "root": 459652967,
+      "signature": "2nnZ6vWoEUhSh5i28zocGgajYH7jCxt6wjZTMa9TawnnSSYkX5vQKJPs8spMHpwxfYEYT32y8KHRnRjz8QEfLdhm",
+      "stake": 16516919331450381,
+      "switch_proof_hash": null,
+      "timestamp": 1792590840,
+      "transaction_index": 581,
+      "variant": "TowerSync",
+      "vote_account": "CcaHc2L43ZWjwCHART3oZoJvHLAe9hzT2DJNUpBzoTN1",
+      "vote_authority": "Fd7btgySsrjuo25CJCj7oE7VPMyezDhnx7pZkj2v69Nk"
+    },
+    {
+      "authority_signed": true,
+      "bank_hash": "59auDJDoQ4nfhgF9BR1c9DCMMKvymMmaiHAzhe82D6fZ",
+      "bank_hash_hex": "3da1b9aaee697b690ea2c4f2ce600b375131fb086a406cd574b2603fd194af00",
+      "block_id": "6uCUaA6KS4L7GTdsuzeMyJ7akQb5PNTrfuZN1BXtT1mM",
+      "landed_in_slot": 459652999,
+      "lockouts": [
+        [
+          459652968,
+          31
+        ],
+        [
+          459652969,
+          30
+        ],
+        [
+          459652970,
+          29
+        ],
+        [
+          459652971,
+          28
+        ],
+        [
+          459652972,
+          27
+        ],
+        [
+          459652973,
+          26
+        ],
+        [
+          459652974,
+          25
+        ],
+        [
+          459652975,
+          24
+        ],
+        [
+          459652976,
+          23
+        ],
+        [
+          459652977,
+          22
+        ],
+        [
+          459652978,
+          21
+        ],
+        [
+          459652979,
+          20
+        ],
+        [
+          459652980,
+          19
+        ],
+        [
+          459652981,
+          18
+        ],
+        [
+          459652982,
+          17
+        ],
+        [
+          459652983,
+          16
+        ],
+        [
+          459652984,
+          15
+        ],
+        [
+          459652985,
+          14
+        ],
+        [
+          459652986,
+          13
+        ],
+        [
+          459652987,
+          12
+        ],
+        [
+          459652988,
+          11
+        ],
+        [
+          459652989,
+          10
+        ],
+        [
+          459652990,
+          9
+        ],
+        [
+          459652991,
+          8
+        ],
+        [
+          459652992,
+          7
+        ],
+        [
+          459652993,
+          6
+        ],
+        [
+          459652994,
+          5
+        ],
+        [
+          459652995,
+          4
+        ],
+        [
+          459652996,
+          3
+        ],
+        [
+          459652997,
+          2
+        ],
+        [
+          459652998,
+          1
+        ]
+      ],
+      "message_base64": "AQABA/ElCK+nBx/sX9R/ZxadtPlutZsbWuwDCkVPEZAXDabLCmkVHaaM3ZkYGn/bssPbUnPLqvzkDSaQKDEI47ZhFVEHYUgdNXR0u3xNdiTr072z2DVec9EQQ/wNo1OAAAAAAJ99+jjSUi9xtXNS6u1wtf1t3ZdK258MeKuad7lrlIUaAQICAQCUAQ4AAABnv2UbAAAAAB8BHwEeAR0BHAEbARoBGQEYARcBFgEVARQBEwESAREBEAEPAQ4BDQEMAQsBCgEJAQgBBwEGAQUBBAEDAQIBAT2huaruaXtpDqLE8s5gCzdRMfsIakBs1XSyYD/RlK8AAfjD2GoAAAAAV6mcqMBwQeEhfBPfiEoJkplMB4JGDtWywMMgudrr+Iw=",
+      "root": 459652967,
+      "signature": "w7m8JCCG24Ff7URJw8T588yHTpmvbDP1GdpPp9rVYqdHupDuW3KmEanrhXCCCjtx7uaHYi84DWVoyZ9rC3vVbEX",
+      "stake": 16375157977902576,
+      "switch_proof_hash": null,
+      "timestamp": 1792590840,
+      "transaction_index": 573,
+      "variant": "TowerSync",
+      "vote_account": "he1iusunGwqrNtafDtLdhsUQDFvo13z9sUa36PauBtk",
+      "vote_authority": "HEL1USMZKAL2odpNBj2oCjffnFGaYwmbGmyewGv1e2TU"
+    },
+    {
+      "authority_signed": true,
+      "bank_hash": "59auDJDoQ4nfhgF9BR1c9DCMMKvymMmaiHAzhe82D6fZ",
+      "bank_hash_hex": "3da1b9aaee697b690ea2c4f2ce600b375131fb086a406cd574b2603fd194af00",
+      "block_id": "6uCUaA6KS4L7GTdsuzeMyJ7akQb5PNTrfuZN1BXtT1mM",
+      "landed_in_slot": 459652999,
+      "lockouts": [
+        [
+          459652968,
+          31
+        ],
+        [
+          459652969,
+          30
+        ],
+        [
+          459652970,
+          29
+        ],
+        [
+          459652971,
+          28
+        ],
+        [
+          459652972,
+          27
+        ],
+        [
+          459652973,
+          26
+        ],
+        [
+          459652974,
+          25
+        ],
+        [
+          459652975,
+          24
+        ],
+        [
+          459652976,
+          23
+        ],
+        [
+          459652977,
+          22
+        ],
+        [
+          459652978,
+          21
+        ],
+        [
+          459652979,
+          20
+        ],
+        [
+          459652980,
+          19
+        ],
+        [
+          459652981,
+          18
+        ],
+        [
+          459652982,
+          17
+        ],
+        [
+          459652983,
+          16
+        ],
+        [
+          459652984,
+          15
+        ],
+        [
+          459652985,
+          14
+        ],
+        [
+          459652986,
+          13
+        ],
+        [
+          459652987,
+          12
+        ],
+        [
+          459652988,
+          11
+        ],
+        [
+          459652989,
+          10
+        ],
+        [
+          459652990,
+          9
+        ],
+        [
+          459652991,
+          8
+        ],
+        [
+          459652992,
+          7
+        ],
+        [
+          459652993,
+          6
+        ],
+        [
+          459652994,
+          5
+        ],
+        [
+          459652995,
+          4
+        ],
+        [
+          459652996,
+          3
+        ],
+        [
+          459652997,
+          2
+        ],
+        [
+          459652998,
+          1
+        ]
+      ],
+      "message_base64": "AQABA7in/f/4ixjMJZhSnQ2tm/lpeoogjulo1E5hiwMuBGUQIyBVNHVeZ8XQhasMHPPoJcP9cH3ayGCxb+DwUKirCBcHYUgdNXR0u3xNdiTr072z2DVec9EQQ/wNo1OAAAAAAJ99+jjSUi9xtXNS6u1wtf1t3ZdK258MeKuad7lrlIUaAQICAQCUAQ4AAABnv2UbAAAAAB8BHwEeAR0BHAEbARoBGQEYARcBFgEVARQBEwESAREBEAEPAQ4BDQEMAQsBCgEJAQgBBwEGAQUBBAEDAQIBAT2huaruaXtpDqLE8s5gCzdRMfsIakBs1XSyYD/RlK8AAfjD2GoAAAAAV6mcqMBwQeEhfBPfiEoJkplMB4JGDtWywMMgudrr+Iw=",
+      "root": 459652967,
+      "signature": "2fyqARPVcs9sFDpCVmUH5XcXYq9U8y6Q3sdkYgJ1HfeXgo7b2aJ6JECX2DXpKMF5gJc4sEsCNTrT15g8hGAdQFXF",
+      "stake": 11059285647845685,
+      "switch_proof_hash": null,
+      "timestamp": 1792590840,
+      "transaction_index": 0,
+      "variant": "TowerSync",
+      "vote_account": "3N7s9zXMZ4QqvHQR15t5GNHyqc89KduzMP7423eWiD5g",
+      "vote_authority": "DRpbCBMxVnDK7maPM5tGv6MvB3v1sRMC86PZ8okm21hy"
+    },
+    {
+      "authority_signed": true,
+      "bank_hash": "59auDJDoQ4nfhgF9BR1c9DCMMKvymMmaiHAzhe82D6fZ",
+      "bank_hash_hex": "3da1b9aaee697b690ea2c4f2ce600b375131fb086a406cd574b2603fd194af00",
+      "block_id": "6uCUaA6KS4L7GTdsuzeMyJ7akQb5PNTrfuZN1BXtT1mM",
+      "landed_in_slot": 459652999,
+      "lockouts": [
+        [
+          459652968,
+          31
+        ],
+        [
+          459652969,
+          30
+        ],
+        [
+          459652970,
+          29
+        ],
+        [
+          459652971,
+          28
+        ],
+        [
+          459652972,
+          27
+        ],
+        [
+          459652973,
+          26
+        ],
+        [
+          459652974,
+          25
+        ],
+        [
+          459652975,
+          24
+        ],
+        [
+          459652976,
+          23
+        ],
+        [
+          459652977,
+          22
+        ],
+        [
+          459652978,
+          21
+        ],
+        [
+          459652979,
+          20
+        ],
+        [
+          459652980,
+          19
+        ],
+        [
+          459652981,
+          18
+        ],
+        [
+          459652982,
+          17
+        ],
+        [
+          459652983,
+          16
+        ],
+        [
+          459652984,
+          15
+        ],
+        [
+          459652985,
+          14
+        ],
+        [
+          459652986,
+          13
+        ],
+        [
+          459652987,
+          12
+        ],
+        [
+          459652988,
+          11
+        ],
+        [
+          459652989,
+          10
+        ],
+        [
+          459652990,
+          9
+        ],
+        [
+          459652991,
+          8
+        ],
+        [
+          459652992,
+          7
+        ],
+        [
+          459652993,
+          6
+        ],
+        [
+          459652994,
+          5
+        ],
+        [
+          459652995,
+          4
+        ],
+        [
+          459652996,
+          3
+        ],
+        [
+          459652997,
+          2
+        ],
+        [
+          459652998,
+          1
+        ]
+      ],
+      "message_base64": "AQABA6XyztlH9XQJ0CWhyZwcrPDa3a7SDpL+eS33MGGudOyBO4IvFYEi9NUNWyjXdgMuIBnyLo6iK+s/F8a87T+G6XIHYUgdNXR0u3xNdiTr072z2DVec9EQQ/wNo1OAAAAAAJ99+jjSUi9xtXNS6u1wtf1t3ZdK258MeKuad7lrlIUaAQICAQCUAQ4AAABnv2UbAAAAAB8BHwEeAR0BHAEbARoBGQEYARcBFgEVARQBEwESAREBEAEPAQ4BDQEMAQsBCgEJAQgBBwEGAQUBBAEDAQIBAT2huaruaXtpDqLE8s5gCzdRMfsIakBs1XSyYD/RlK8AAfjD2GoAAAAAV6mcqMBwQeEhfBPfiEoJkplMB4JGDtWywMMgudrr+Iw=",
+      "root": 459652967,
+      "signature": "3w4aUuU5uAA5pPu8eaBsTbmz4VcDsmMQrDVroi5hrTGCnCCrDdwZkpc8wKCWA4xCJpNcbMX477N9AA4tUsqfe2y7",
+      "stake": 10366289069314833,
+      "switch_proof_hash": null,
+      "timestamp": 1792590840,
+      "transaction_index": 448,
+      "variant": "TowerSync",
+      "vote_account": "51JBzSTU5rAM8gLAVQKgp4WoZerQcSqWC7BitBzgUNAm",
+      "vote_authority": "CAo1dCGYrB6NhHh5xb1cGjUiu86iyCfMTENxgHumSve4"
+    }
+  ],
+  "total_stake": 413133586292346771,
+  "voters_seen_only_voting_later_slots": 0,
+  "voters_whose_root_reached_slot": 0
+}
