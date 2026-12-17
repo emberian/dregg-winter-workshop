@@ -522,7 +522,7 @@ its own lane when its input words are known; the block's own rows define the res
 constants, the two digests of the empty string and of `0x80`). Every row is then checked: the own
 rows, every instance's template rows on its lane, every Keccak-f call. -/
 
-instance : Inhabited Entry := ⟨⟨.akey, 0, 0, ⟨default, []⟩, wv4 0, false⟩⟩
+instance : Inhabited Entry := ⟨⟨.akey, 0, 0, ⟨default, []⟩, wv4 0, false, 0⟩⟩
 
 def rd (W : Array UInt64) : Nat → BitVec 64 := fun i => (W.getD i 0).toBitVec
 

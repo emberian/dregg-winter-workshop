@@ -87,6 +87,8 @@ theorem extSegsW_len (pw : List Nat) (l : Nat) (below : List Nat) :
 
 /-! ## Templates -/
 
+deriving instance Hashable for Cls
+
 /-- A node template. -/
 inductive Tmpl where
   | br (js : List Nat)
@@ -98,7 +100,7 @@ inductive Tmpl where
   | skey
   /-- Keccak-256 of the constant bytes `bs` (the empty string's and the empty trie's digests). -/
   | lit (bs : Raw)
-  deriving DecidableEq, Repr, Inhabited
+  deriving DecidableEq, Repr, Inhabited, Hashable
 
 /-- The number of input words, which come first. -/
 def Tmpl.nIn : Tmpl → Nat
@@ -610,6 +612,8 @@ structure Entry where
   c : SlabCall.Circuit
   out : WVec 4
   called : Bool
+  /-- `hash t`: `lane` compares it before the template. -/
+  h : UInt64
 
 def Entry.n (e : Entry) : Nat := e.c.base.numWords
 
@@ -618,8 +622,8 @@ def layout (s : Nat) : List (Tmpl × Nat) → List Entry
   | [] => []
   | (t, k) :: rest =>
     match t.direct with
-    | some (c, d) => ⟨t, k, s, c, d, true⟩ :: layout (s + k * c.base.numWords) rest
-    | none => ⟨t, k, s, ⟨default, []⟩, wv4 0, false⟩ :: layout s rest
+    | some (c, d) => ⟨t, k, s, c, d, true, hash t⟩ :: layout (s + k * c.base.numWords) rest
+    | none => ⟨t, k, s, ⟨default, []⟩, wv4 0, false, hash t⟩ :: layout s rest
 
 theorem mem_layout : ∀ {s : Nat} {lib : List (Tmpl × Nat)} {e : Entry}, e ∈ layout s lib →
     e.called = true → e.t.direct = some (e.c, e.out)
@@ -730,7 +734,7 @@ theorem lanesHold_of_blocks (w : Nat → BitVec 64) (s : Nat) (lib : List (Tmpl 
 
 /-- Instance `r` of template `t`: its offset and digest words. -/
 def lane (L : List Entry) (t : Tmpl) (r : Nat) : Option (Nat × WVec 4) :=
-  match L.find? (·.t == t) with
+  match L.find? (fun e => e.h == hash t && e.t == t) with
   | some e => if r < e.count then some (e.base + r * e.n, e.out) else none
   | none => none
 
@@ -740,7 +744,10 @@ theorem lane_fact {w : Nat → BitVec 64} {L : List Entry} (hL : LanesHold w L) 
   split at h
   · next e he =>
     have hm := List.mem_of_find?_eq_some he
-    have ht : e.t = t := by simpa using List.find?_some he
+    have ht : e.t = t := by
+      have := List.find?_some he
+      simp only [Bool.and_eq_true, beq_iff_eq] at this
+      exact this.2
     split at h
     · next hr =>
       simp only [Option.some.injEq, Prod.mk.injEq] at h
