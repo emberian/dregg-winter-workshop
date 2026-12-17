@@ -100,7 +100,7 @@ theorem finalized_binds {r : Regime} {held : r.Held} (safe : r.Safe held) {cp : 
   have same := safe e e' slot x y fx fy
   subst same
   rcases chain_binds o o' ch ch' len (hs.trans hs'.symm) with ⟨_, all⟩ | c | rel
-  · exact .inl all
+  · exact .inl fun k b b' hb hb' => (all k b b' hb hb').1
   · exact .inr (.inl c)
   · exact .inr (.inr rel)
 

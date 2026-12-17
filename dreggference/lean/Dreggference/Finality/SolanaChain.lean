@@ -177,15 +177,20 @@ theorem inner_binds {p p' l l' : Bytes} {s s' : UInt64} (hp : p.length = p'.leng
 theorem step_hash_length {p c : State} {b : Block} (h : Step p b c) : c.hash.length = 32 := by
   rw [h.hash, bankHash, sha256_length]
 
+/-- What two blocks share when they are the same bank: the images the table removes and adds,
+the signature count and the last blockhash. -/
+def Same (b b' : Block) : Prop :=
+  delta b.changes = delta b'.changes ∧ b.signatures = b'.signatures ∧ b.last = b'.last
+
 /-- **A chain receipt binds every bank's change table.** Two chains of equal length from
-openings of the same checkpoint that end at the same bank hash agree on the final vector and
-on the images every bank removes and adds, unless a SHA-256 collision or a lattice relation
-between the two tables of some bank is exhibited. -/
+openings of the same checkpoint that end at the same bank hash agree on the final vector and,
+at every bank, on the images it removes and adds, its signature count and its last blockhash,
+unless a SHA-256 collision or a lattice relation between the two tables of some bank is
+exhibited. -/
 theorem chain_binds {cp : Checkpoint} {s0 s0' s s' : State} {bs bs' : List Block}
     (o : Opens cp s0) (o' : Opens cp s0') (hc : Chain s0 bs s) (hc' : Chain s0' bs' s')
     (len : bs.length = bs'.length) (eq : s.hash = s'.hash) :
-    (s.raw = s'.raw ∧ ∀ (k : Nat) (b b' : Block), bs[k]? = some b → bs'[k]? = some b' →
-        delta b.changes = delta b'.changes) ∨
+    (s.raw = s'.raw ∧ ∀ (k : Nat) (b b' : Block), bs[k]? = some b → bs'[k]? = some b' → Same b b') ∨
       Collision ∨
       ∃ k : Nat, ∃ b b' : Block, bs[k]? = some b ∧ bs'[k]? = some b' ∧ Relation b.changes b'.changes := by
   induction hc generalizing bs' s' with
@@ -212,7 +217,7 @@ theorem chain_binds {cp : Checkpoint} {s0 s0' s s' : State} {bs bs' : List Block
             | nil => rw [o.1]; obtain ⟨_, i, _, hb⟩ := o; rw [hb, sha256_length]
             | snoc _ st => exact step_hash_length st
           rw [a _ m bs pre o, a _ m' bs'' pre' o']
-        rcases inner_binds mlen inner with ⟨hp, _, _⟩ | c
+        rcases inner_binds mlen inner with ⟨hp, hsig, hlast⟩ | c
         · rcases ih pre' len' hp with ⟨mr, earlier⟩ | c | ⟨k, x, y, hx, hy, rel⟩
           · have adv : SignedDifference.advance (rawInt m.raw) (delta b.changes) L =
                 SignedDifference.advance (rawInt m.raw) (delta b'.changes) L := by
@@ -227,7 +232,7 @@ theorem chain_binds {cp : Checkpoint} {s0 s0' s s' : State} {bs bs' : List Block
                 simp only [List.getElem?_append_right (Nat.le_refl _), Nat.sub_self,
                   List.getElem?_cons_zero, Option.some.injEq] at hy
                 subst hx hy
-                exact d
+                exact ⟨d, hsig, hlast⟩
               · have lt : k < bs.length := by
                   have := (List.getElem?_eq_some_iff.1 hx).1
                   simp at this; omega
