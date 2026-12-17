@@ -309,6 +309,8 @@ dreggference/web/public/*.wasm
 /dsig-v2/crates/dsig-sidecar/circuits/bls_pairing.qcir
 /dsig-v2/crates/dsig-sidecar/circuits/bls_pairing_sepolia.wit
 /dsig-v2/crates/dsig-sidecar/circuits/ed25519.qcir
+/dsig-v2/crates/dsig-sidecar/circuits/ed25519_482658242.wit
+/dsig-v2/crates/dsig-sidecar/circuits/ed25519_482658308.wit
 /dsig-v2/crates/dsig-sidecar/circuits/ed25519_tv1.wit
 /dsig-v2/crates/dsig-sidecar/circuits/ed25519_vectors.wit
 /dsig-v2/crates/dsig-sidecar/circuits/secp256k1_ecdsa.qcir
