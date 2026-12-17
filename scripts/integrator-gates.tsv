@@ -74,7 +74,7 @@ pyret-g5b	dreggference-node	example:private_step	-	delivery::tests	light	-	-
 pyret-g5b	dreggference-sdk	example:private_purchase	-	tender::tests	light	-	-
 semvm	panzk-zkvm	test:sem_vm_state	-	-	light	-	--test-threads=1 --nocapture
 semvm-cert	panzk-zkvm	test:zkhol_library_theorem	-	-	heavy	-	--include-ignored --nocapture --test-threads=1
-semvm-emit	panzk-zkvm	test:transparent_child	-	-	light	-	--nocapture
+semvm-shrink	panzk-zkvm	test:transparent_child	-	-	light	-	--nocapture
 sp-cleanup	dsig-sheetpan	lib	-	transition::	light	-	-
 sp-cleanup	dsig-sheetpan	test:cycle	-	-	light	-	--nocapture
 sp-hiding	dsig-slab	lib	-	keccak::hidden_tests	light	-	-
@@ -106,6 +106,7 @@ hiding	dreggference-p3	lib	-	s03_packet_and_screen_report_at_a_fixed_seed	heavy	
 hiding	dreggference-p3	lib	-	exitp_opening_ignores_the_modeled_kernel exitp_sampled_views_are_real_prover_outputs	heavy	-	--nocapture --test-threads=1
 hiding	dreggference-p3	lib	-	opening_targets_do_not_certify_workshop_profiles	light	-	--nocapture
 hiding	dreggference-p3	lib	-	exitp_high_ranks_at_a_fixed_seed	light	-	--nocapture
+hiding	dreggference-p3	lib	-	used_words_are_placed_as_the_lean_graph_proves	light	-	--nocapture
 hiding	dreggference-p3	lib	-	p3_native_hiding::tests::opening_ignores_the_modeled_kernel p3_native_hiding::tests::sampled_views_are_real_prover_outputs	heavy	-	--nocapture --test-threads=1
 keygate-authmesh	keygate-broker	test:tooth	-	tooth_edited_tokens_are_refused_and_narrowing_binds tooth_token_spend_cap_is_cumulative_across_attenuations tooth_provider_and_service_tables_are_disjoint tooth_unix_socket_protocol_end_to_end tooth_http_gateway_bearer_forward_and_sse git_land_reconciles_lost_replies_and_retries_only_with_the_original_cas tooth_uid_binding_and_seat_revocation	light	-	-
 keygate-authmesh	keygate	bin:keygate-worker	-	grant_ tooth_pod_claim_token every_grant_matches	light	-	-
@@ -268,3 +269,5 @@ zkinfer	panzk-zkvm	test:infer_cycle	-	a_block_of_nano_tokens_folds_into_one_rece
 sp-evaluator	dsig-sheetpan	test:cycle	-	mixer_cycle_compiled_key_weight	light	-	--nocapture
 sp-evaluator	panzk-zkvm	test:cycle_merge	-	tree_compiled_key_weight	light	-	--nocapture --exact
 solana-lift-checked	panzk-zkvm	test:cycle_spl_transfer_checked	-	-	heavy	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--nocapture
+evmlift-data	path:consensus/ethcap	test:recording	-	committed_recordings_verify_offline	light	-	-
+evmlift-data	path:consensus/ethcap	lib	-	trie::tests::	light	-	-
