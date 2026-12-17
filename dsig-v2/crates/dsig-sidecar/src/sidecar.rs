@@ -631,7 +631,7 @@ impl<B: PrimeField> Sidecar<B> {
 mod tests {
     use super::*;
     use crate::fields::{Fp25519, Fp25519Ext2};
-    use crate::qcir::tests::toy_bytes;
+    use crate::qcir::tests::{flat_toy_bytes, toy_bytes};
 
     /// Every virtual input index lands on its own committed slot above the pads and masks, and the
     /// form of `V_in~(u)` on `V_D` is the extension of the virtual input at `u`.
@@ -668,10 +668,17 @@ mod tests {
         assert_eq!(form.eval_dense(&v_d), want);
     }
 
+    /// The toy (depth 2) and the depth-1 toy, each with copies `x = 2, y = 3` (and `w = 6`).
     fn roundtrip<S: Scalar<Base = Fp25519>>(profile: CircleP256Profile) {
+        for (bytes, slots) in [(toy_bytes(), vec![2, 3]), (flat_toy_bytes(), vec![2, 3, 6])] {
+            roundtrip_one::<S>(&bytes, &slots, profile);
+        }
+    }
+
+    fn roundtrip_one<S: Scalar<Base = Fp25519>>(bytes: &[u8], slots: &[u64], profile: CircleP256Profile) {
         for n in [1, 5, 8] {
-            let sc = Sidecar::<Fp25519>::new::<S>(&toy_bytes(), n, profile).unwrap();
-            let copies: Vec<Vec<Fp25519>> = (0..n).map(|_| vec![Fp25519::from_u64(2), Fp25519::from_u64(3)]).collect();
+            let sc = Sidecar::<Fp25519>::new::<S>(bytes, n, profile).unwrap();
+            let copies: Vec<Vec<Fp25519>> = (0..n).map(|_| slots.iter().map(|&v| Fp25519::from_u64(v)).collect()).collect();
             let mut rng = XofRng::from_seed([0x5c; 32]);
             let (pubs, proof) = sc.prove::<S>(&copies, &mut rng).unwrap();
             sc.verify(&pubs, &proof).unwrap();

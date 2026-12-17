@@ -268,6 +268,92 @@ pub(crate) mod tests {
         toy()
     }
 
+    /// A depth-1 circuit over 2^255 - 19 (the shape of the BLS circuits: one layer, its only
+    /// wire the one, every check over the input): slots 1, 2, 3 are `x`, `y`, `w`; the checks are
+    /// `x * y - w` and `x * x - 4`.
+    pub(crate) fn flat_toy_bytes() -> Vec<u8> {
+        let coeff = |v: Fp25519| {
+            let mut b = vec![0u8; 32];
+            v.write_le(&mut b);
+            b
+        };
+        let mut out = b"QCR1".to_vec();
+        let term = |out: &mut Vec<u8>, l: u32, r: u32, c: Fp25519| {
+            out.extend(le32(l));
+            out.extend(le32(r));
+            out.extend(coeff(c));
+        };
+        out.extend(le32(32));
+        out.push(0xed);
+        out.extend([0xff; 30]);
+        out.push(0x7f);
+        for w in [1, 4, 1, 1] {
+            out.extend(le32(w)); // depth, inSize, layer 0 wires, layer 0 entries
+        }
+        out.extend(le32(0));
+        term(&mut out, 0, 0, Fp25519::ONE);
+        out.extend(le32(2)); // checks
+        out.extend(le32(2));
+        term(&mut out, 1, 2, Fp25519::ONE);
+        term(&mut out, 3, 0, -Fp25519::ONE);
+        out.extend(le32(2));
+        term(&mut out, 1, 1, Fp25519::ONE);
+        term(&mut out, 0, 0, -Fp25519::from_u64(4));
+        for w in [1, 3, 0] {
+            out.extend(le32(w)); // linkStart, linkCount, no public bits
+        }
+        out
+    }
+
+    /// The depth-1 toy, whose checks read nonzero input slots 1 and 2, compiles to a template
+    /// whose output vanishes exactly when every copy holds, as the loaded checks say.
+    #[test]
+    fn qcr1_depth_one_circuit_checks_the_input_directly() {
+        let c = QCircuit::<Fp25519>::from_bytes(&flat_toy_bytes()).expect("parse");
+        assert_eq!((c.depth(), c.sizes.clone(), c.layers[0].checks.len()), (1, vec![1], 2));
+        let n = 3;
+        let tmpl = c.compile().stacked(n);
+        let (z1, z2) = build_z_powers(tmpl.num_checks(), Fp25519::from_u64(7), Fp25519::from_u64(11));
+        let views = make_layer_views(&tmpl, &z1, &z2);
+        let mut input = vec![Fp25519::ZERO; 16];
+        for i in 0..n {
+            input[4 * i..4 * i + 4].copy_from_slice(&[1, 2, 3, 6].map(Fp25519::from_u64));
+            assert!(failing_checks(&c, &input[4 * i..4 * i + 4]).is_empty());
+        }
+        let vals = eval_all(&views, input.clone());
+        assert!(vals[0].iter().all(|v| PrimeField::is_zero(*v)), "every copy holds");
+        let mut bad = input;
+        bad[4 + 3] = Fp25519::from_u64(7);
+        assert_eq!(failing_checks(&c, &bad[4..8]), vec![(0, 0)]);
+        let vals = eval_all(&views, bad);
+        assert!(vals[0][..2].iter().chain(&vals[0][4..]).all(|v| PrimeField::is_zero(*v)), "copies 0 and 2 hold");
+        assert!(vals[0][2..4].iter().all(|v| !PrimeField::is_zero(*v)), "copy 1 changed");
+    }
+
+    /// The `(layer, check)` pairs whose zero check does not vanish when `c` runs on one copy's
+    /// input (slot 0 the one), computed from the loaded layers themselves, before
+    /// [`QCircuit::compile`] (Lean `Holds`).
+    pub(crate) fn failing_checks<B: PrimeField>(c: &QCircuit<B>, input: &[B]) -> Vec<(usize, usize)> {
+        let d = c.depth();
+        let mut below = input.to_vec();
+        let mut failing = Vec::new();
+        for j in (0..d).rev() {
+            let l = &c.layers[j];
+            let term = |t: &Term<B>| t.coeff * below[t.left as usize] * below[t.right as usize];
+            for (k, chk) in l.checks.iter().enumerate() {
+                if !chk.iter().map(term).fold(B::ZERO, |a, b| a + b).is_zero() {
+                    failing.push((j, k));
+                }
+            }
+            let mut here = vec![B::ZERO; c.sizes[j]];
+            for (out, t) in &l.entries {
+                here[*out as usize] += term(t);
+            }
+            below = here;
+        }
+        failing
+    }
+
     #[test]
     fn qcr1_toy_circuit_loads_stacks_and_evaluates() {
         let c = QCircuit::<Fp25519>::from_bytes(&toy()).expect("parse");
