@@ -2112,7 +2112,7 @@ macro_rules! visit_hidden {
         $visit!(1, &$cos.regions, &$proof.regions, "regions");
         visit_hidden!(@group $cos, $proof, $visit, 2, fields, "field");
         visit_hidden!(@group $cos, $proof, $visit, 6, keccak, "keccak");
-        visit_hidden!(@group $cos, $proof, $visit, 0, intmul, "intmul");
+        visit_hidden!(@group $cos, $proof, $visit, 11, intmul, "intmul");
         visit_hidden!(@group $cos, $proof, $visit, 3, arena_link, "arena_link");
         visit_hidden!(@group $cos, $proof, $visit, 3, hash_link, "hash_link");
         $visit!(3, &$cos.exec_link, &$proof.exec_link, "exec_link");
