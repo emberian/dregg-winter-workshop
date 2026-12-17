@@ -29,6 +29,17 @@
 //! a disabled access gets `src = 0`, `gap = time - 1`, so the publisher's rows hold for it too.
 //! [`MemTable::check`] says, without a proof, whether the published words are consistent memory
 //! and which read is not.
+//!
+//! **Cells the table supplies** ([`ZeroCells`]; Lean `MemLayout.valid_of_sat_zero`,
+//! `zero_nodup_of_lane_rows`): a memory that starts at zero on a region (svmexec's stack and
+//! heap) needs no publisher for those keys. Every enabled access of a one-word key in the region
+//! field that no publisher's initial entry holds gets a lane of its own: `(en, key, next, gap,
+//! zero, val, time)`, where the initial entry is `key ++ [zero; vw]` (emitted after the
+//! publishers'), the final entry `key ++ val ++ [time]` (received after the publishers'), `zero`
+//! is a word the lanes fix to zero, and the lanes' rows are `gtRows next gap key` (keys strictly
+//! decreasing by lane) and the region `fieldRow` on `key`, with `next` lane `r + 1`'s key by the
+//! adjacent link (zero past the last lane). Unused lanes are disabled cells above the touched
+//! ones. Publishers' keys must lie outside the region.
 
 use std::collections::HashMap;
 
@@ -53,6 +64,11 @@ pub enum MemTableError {
     NoInitial { group: usize, row: usize },
     /// Two enabled initial entries of one key (`check`).
     InitialTwice { group: usize, row: usize },
+    /// A publisher's enabled initial entry holds a key of the table's zero region (`check`).
+    InitialInRegion { group: usize, row: usize },
+    /// The table's cells cannot hold the touched cells: more of them than lanes, or no keys of
+    /// the region left above them for the unused lanes.
+    ZeroLanes,
     Channel(ChannelError),
 }
 
@@ -94,6 +110,35 @@ pub struct AccessGroup {
     pub gap: usize,
 }
 
+/// A key field: one-word keys `k` with `(k >> shift) & mask == value` (Lean `fieldRow`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KeyField {
+    pub shift: u32,
+    pub mask: u64,
+    pub value: u64,
+}
+
+impl KeyField {
+    pub fn holds(&self, key: u64) -> bool {
+        (key >> self.shift) & self.mask == self.value
+    }
+}
+
+/// Cells the table supplies at value zero, one per lane (Lean `ZeroPort`, `zeroLanes`): the
+/// table's own `(en, key, next, gap, zero)` and the cell's final entry `(val, time)`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ZeroCells {
+    pub lanes: Lanes,
+    pub en: usize,
+    pub key: usize,
+    pub next: usize,
+    pub gap: usize,
+    pub zero: usize,
+    pub val: Vec<usize>,
+    pub time: usize,
+    pub field: KeyField,
+}
+
 /// A read/write memory of `kw`-word keys and `vw`-word values (Lean `MemLayout`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MemTable {
@@ -102,6 +147,7 @@ pub struct MemTable {
     pub init: Vec<EntryGroup>,
     pub acc: Vec<AccessGroup>,
     pub fin: Vec<EntryGroup>,
+    pub zero: Option<ZeroCells>,
 }
 
 /// Where an enabled access sits: `(group, row)`.
@@ -124,7 +170,17 @@ impl MemTable {
         if !ok {
             return Err(MemTableError::Shape);
         }
-        Ok(Self { kw, vw, init, acc, fin })
+        Ok(Self { kw, vw, init, acc, fin, zero: None })
+    }
+
+    /// The same table with cells it supplies at value zero on the region `cells.field` (one-word
+    /// keys only).
+    pub fn with_zero_cells(mut self, cells: ZeroCells) -> Result<Self, MemTableError> {
+        if self.kw != 1 || cells.val.len() != self.vw || !(cells.lanes.rows == 0 || cells.lanes.rows.is_power_of_two()) {
+            return Err(MemTableError::Shape);
+        }
+        self.zero = Some(cells);
+        Ok(self)
     }
 
     /// The multiset channel (Lean `MemLayout.call`): emit ports `init` then `acc`, receive ports
@@ -138,6 +194,9 @@ impl MemTable {
         for g in &self.init {
             emit.push(port(&g.lanes, g.en, cat(&[&g.key, &g.val]))?);
         }
+        if let Some(z) = &self.zero {
+            emit.push(port(&z.lanes, z.en, cat(&[&[z.key], &vec![z.zero; self.vw]]))?);
+        }
         for g in &self.acc {
             emit.push(port(&g.lanes, g.en, cat(&[&g.key, &g.wr, &[g.time]]))?);
         }
@@ -148,6 +207,9 @@ impl MemTable {
         for g in &self.fin {
             let time = g.time.ok_or(MemTableError::Shape)?;
             recv.push(port(&g.lanes, g.en, cat(&[&g.key, &g.val, &[time]]))?);
+        }
+        if let Some(z) = &self.zero {
+            recv.push(port(&z.lanes, z.en, cat(&[&[z.key], &z.val, &[z.time]]))?);
         }
         ChannelCo::new(emit, recv).map_err(MemTableError::Channel)
     }
@@ -182,9 +244,61 @@ impl MemTable {
         Ok(by_key)
     }
 
+    /// The publishers' enabled initial entries by key; refuses a key twice and, with zero cells,
+    /// a key of their region.
+    fn initial(&self, layout: &Layout, words: &[u64]) -> Result<HashMap<Vec<u64>, Vec<u64>>, MemTableError> {
+        let mut initial: HashMap<Vec<u64>, Vec<u64>> = HashMap::new();
+        for (g, grp) in self.init.iter().enumerate() {
+            let l = &grp.lanes;
+            for r in 0..l.rows {
+                if words[l.word(layout, r, grp.en)] & 1 == 1 {
+                    let key = Self::read(layout, words, l, r, &grp.key);
+                    if self.zero.as_ref().is_some_and(|z| z.field.holds(key[0])) {
+                        return Err(MemTableError::InitialInRegion { group: g, row: r });
+                    }
+                    if initial.insert(key, Self::read(layout, words, l, r, &grp.val)).is_some() {
+                        return Err(MemTableError::InitialTwice { group: g, row: r });
+                    }
+                }
+            }
+        }
+        Ok(initial)
+    }
+
+    /// The table's cells, lane by lane: the touched keys of the region no publisher holds, in
+    /// decreasing order after the unused lanes' keys (the next keys of the region above them).
+    fn zero_keys(z: &ZeroCells, by_key: &HashMap<Vec<u64>, Vec<(u64, Loc)>>, initial: &HashMap<Vec<u64>, Vec<u64>>) -> Result<Vec<(u64, bool)>, MemTableError> {
+        let mut touched: Vec<u64> = by_key.keys().filter(|k| z.field.holds(k[0]) && !initial.contains_key(*k)).map(|k| k[0]).collect();
+        touched.sort_unstable_by(|a, b| b.cmp(a));
+        let rows = z.lanes.rows;
+        if touched.len() > rows {
+            return Err(MemTableError::ZeroLanes);
+        }
+        // Unused lanes take the region's next keys above the touched ones (from the region's
+        // first key when nothing is touched); the last lane's key must be above zero.
+        let start = match touched.first() {
+            Some(&t) => t.checked_add(1).ok_or(MemTableError::ZeroLanes)?,
+            None => z.field.value.checked_shl(z.field.shift).ok_or(MemTableError::ZeroLanes)?,
+        };
+        let mut keys = Vec::with_capacity(rows);
+        for i in (0..rows - touched.len()).rev() {
+            let k = start.checked_add(i as u64).ok_or(MemTableError::ZeroLanes)?;
+            if !z.field.holds(k) {
+                return Err(MemTableError::ZeroLanes);
+            }
+            keys.push((k, false));
+        }
+        keys.extend(touched.into_iter().map(|k| (k, true)));
+        if keys.last().is_some_and(|&(k, _)| k == 0) {
+            return Err(MemTableError::ZeroLanes);
+        }
+        Ok(keys)
+    }
+
     /// Write the checker words (Lean `MemCheck.srcOf`, `lastOf`): each access's `src` and `gap`,
-    /// each final entry's `time`. Satisfies the channel exactly when the published words are
-    /// consistent memory ([`Self::check`]), and the order rows always.
+    /// each final entry's `time`, and the table's own cells' lanes. Satisfies the channel exactly
+    /// when the published words are consistent memory ([`Self::check`]), and the order rows
+    /// always.
     pub fn fill(&self, layout: &Layout, words: &mut [u64]) -> Result<(), MemTableError> {
         let by_key = self.accesses_by_key(layout, words)?;
         for grp in &self.acc {
@@ -213,6 +327,30 @@ impl MemTable {
                 words[l.word(layout, r, t)] = last;
             }
         }
+        if let Some(z) = &self.zero {
+            let initial = self.initial(layout, words)?;
+            let keys = Self::zero_keys(z, &by_key, &initial)?;
+            let l = &z.lanes;
+            for (r, &(key, en)) in keys.iter().enumerate() {
+                let next = keys.get(r + 1).map_or(0, |&(k, _)| k);
+                let (val, time) = match by_key.get(&vec![key]).and_then(|v| v.last()) {
+                    Some(&(time, (g, ar))) => {
+                        let grp = &self.acc[g];
+                        (Self::read(layout, words, &grp.lanes, ar, &grp.wr), time)
+                    }
+                    None => (vec![0; self.vw], 0),
+                };
+                words[l.word(layout, r, z.en)] = en as u64;
+                words[l.word(layout, r, z.key)] = key;
+                words[l.word(layout, r, z.next)] = next;
+                words[l.word(layout, r, z.gap)] = key - next - 1;
+                words[l.word(layout, r, z.zero)] = 0;
+                for (&j, x) in z.val.iter().zip(val) {
+                    words[l.word(layout, r, j)] = x;
+                }
+                words[l.word(layout, r, z.time)] = time;
+            }
+        }
         Ok(())
     }
 
@@ -220,22 +358,15 @@ impl MemTable {
     /// initial keys and distinct final keys): no proof, the first read or final entry that is
     /// not, for a witness generator to report.
     pub fn check(&self, layout: &Layout, words: &[u64]) -> Result<(), MemTableError> {
-        let mut initial: HashMap<Vec<u64>, Vec<u64>> = HashMap::new();
-        for (g, grp) in self.init.iter().enumerate() {
-            let l = &grp.lanes;
-            for r in 0..l.rows {
-                if words[l.word(layout, r, grp.en)] & 1 == 1 {
-                    let key = Self::read(layout, words, l, r, &grp.key);
-                    if initial.insert(key, Self::read(layout, words, l, r, &grp.val)).is_some() {
-                        return Err(MemTableError::InitialTwice { group: g, row: r });
-                    }
-                }
-            }
-        }
+        let initial = self.initial(layout, words)?;
         let by_key = self.accesses_by_key(layout, words)?;
+        if let Some(z) = &self.zero {
+            Self::zero_keys(z, &by_key, &initial)?;
+        }
         let mut last: HashMap<&Vec<u64>, Vec<u64>> = HashMap::new();
         for (key, list) in &by_key {
-            let Some(mut cur) = initial.get(key).cloned() else {
+            let supplied = self.zero.as_ref().is_some_and(|z| z.field.holds(key[0])).then(|| vec![0; self.vw]);
+            let Some(mut cur) = initial.get(key).cloned().or(supplied) else {
                 let (group, row) = list[0].1;
                 return Err(MemTableError::NoInitial { group, row });
             };
@@ -411,6 +542,106 @@ mod tests {
             f.words[acc.lanes.word(&f.layout, b, j)] = v;
         }
         assert!(matches!(f.table.fill(&f.layout, &mut f.words), Err(MemTableError::SameTime { .. })));
+    }
+
+    /// svmexec's shape: one-word keys `run << 48 | address`, one-word values; published cells in
+    /// the input region (address bits 33-35 = 0b010), stack and heap cells (0b001) supplied by the
+    /// table at zero. Lanes of 16 words for accesses (`en, key, time, rd, wr, src, gap`), 8 for
+    /// entries (`en, key, val, time`) and for the table's cells (`en, key, next, gap, zero, val,
+    /// time`).
+    fn zero_fixture(log_acc: usize, seed: u64) -> Fixture {
+        let na = 1usize << log_acc;
+        let (np, nz) = (16usize, 64usize);
+        let layout = Layout::new(&[("init", 6 + 3 + 4), ("acc", 6 + 4 + log_acc), ("fin", 6 + 3 + 4), ("zero", 6 + 3 + 6)]).unwrap();
+        let lanes = |name: &str, rows: usize, word_vars: usize| Lanes { seg: layout.id(name).unwrap(), rows, word_vars };
+        let entry = |l: Lanes, time: Option<usize>| EntryGroup { lanes: l, en: 0, key: vec![1], val: vec![2], time };
+        let acc = AccessGroup { lanes: lanes("acc", na, 4), en: 0, key: vec![1], time: 2, rd: vec![3], wr: vec![4], src: 5, gap: 6 };
+        let field = KeyField { shift: 33, mask: 0b111, value: 0b001 };
+        let cells = ZeroCells { lanes: lanes("zero", nz, 3), en: 0, key: 1, next: 2, gap: 3, zero: 4, val: vec![5], time: 6, field };
+        let table = MemTable::new(1, 1, vec![entry(lanes("init", np, 3), None)], vec![acc.clone()], vec![entry(lanes("fin", np, 3), Some(3))])
+            .unwrap()
+            .with_zero_cells(cells)
+            .unwrap();
+        let mut rng = XofRng::from_seed([seed as u8; 32]);
+        let run = |i: u64| (i % 3) << 48;
+        let published = |i: usize| run(i as u64) | 0x4_0000_0000 | (8 * i as u64);
+        let stack = |i: usize| run(i as u64) | 0x2_0000_0000 | (8 * (i as u64 % 20));
+        let mut mem: HashMap<u64, u64> = HashMap::new();
+        let mut words = vec![0u64; layout.words()];
+        let init = &table.init[0].lanes;
+        for i in 0..np {
+            let v = rng.next_u64();
+            mem.insert(published(i), v);
+            for (j, x) in [1, published(i), v].into_iter().enumerate() {
+                words[init.word(&layout, i, j)] = x;
+            }
+        }
+        // One access per operation, time `2 * a + 1`; every other access is to a stack cell;
+        // every third writes; every fifth is disabled.
+        for a in 0..na {
+            let k = if a % 2 == 0 { stack(rng.next_u64() as usize % 40) } else { published(rng.next_u64() as usize % np) };
+            let en = a % 5 != 4;
+            let rd = if en { mem.get(&k).copied().unwrap_or(0) } else { rng.next_u64() };
+            let wr = if en && a % 3 == 0 { rng.next_u64() } else { rd };
+            if en {
+                mem.insert(k, wr);
+            }
+            for (j, x) in [en as u64, k, 2 * a as u64 + 1, rd, wr].into_iter().enumerate() {
+                words[acc.lanes.word(&layout, a, j)] = x;
+            }
+        }
+        let fin = &table.fin[0].lanes;
+        for i in 0..np {
+            for (j, x) in [1, published(i), mem[&published(i)]].into_iter().enumerate() {
+                words[fin.word(&layout, i, j)] = x;
+            }
+        }
+        table.fill(&layout, &mut words).unwrap();
+        Fixture { layout, table, words }
+    }
+
+    #[test]
+    fn zero_cells_fill_decreasing_lanes_in_their_region_and_prove() {
+        let f = zero_fixture(8, 13);
+        f.table.check(&f.layout, &f.words).unwrap();
+        let z = f.table.zero.as_ref().unwrap();
+        let w = |r: usize, j: usize| f.words[z.lanes.word(&f.layout, r, j)];
+        let mut enabled = 0;
+        for r in 0..z.lanes.rows {
+            let next = if r + 1 < z.lanes.rows { w(r + 1, z.key) } else { 0 };
+            assert_eq!(w(r, z.next), next, "the adjacent link's word");
+            assert_eq!(w(r, z.next) + w(r, z.gap) + 1, w(r, z.key), "gtRows next gap key");
+            assert!(z.field.holds(w(r, z.key)), "fieldRow on the key");
+            assert_eq!(w(r, z.zero), 0);
+            enabled += w(r, z.en) as usize;
+        }
+        assert!(enabled > 0 && enabled < z.lanes.rows);
+        roundtrip(&f);
+    }
+
+    #[test]
+    fn a_first_read_of_a_zero_cell_that_is_not_zero_unbalances_the_channel() {
+        let mut f = zero_fixture(7, 17);
+        let acc = f.table.acc[0].clone();
+        let z = f.table.zero.clone().unwrap();
+        let r = (0..acc.lanes.rows)
+            .find(|&r| {
+                let w = |j| f.words[acc.lanes.word(&f.layout, r, j)];
+                w(acc.en) & 1 == 1 && w(acc.src) == 0 && z.field.holds(w(acc.key[0]))
+            })
+            .unwrap();
+        f.words[acc.lanes.word(&f.layout, r, acc.rd[0])] ^= 1;
+        assert!(matches!(f.table.check(&f.layout, &f.words), Err(MemTableError::Read { .. })));
+        f.table.fill(&f.layout, &mut f.words).unwrap();
+        assert_eq!(prove_channel(&f), Err(ChannelError::ProductMismatch));
+    }
+
+    #[test]
+    fn a_published_key_in_the_zero_region_is_refused() {
+        let mut f = zero_fixture(6, 19);
+        let init = f.table.init[0].lanes;
+        f.words[init.word(&f.layout, 3, 1)] = 0x2_0000_1000;
+        assert!(matches!(f.table.check(&f.layout, &f.words), Err(MemTableError::InitialInRegion { .. })));
     }
 
     #[test]
