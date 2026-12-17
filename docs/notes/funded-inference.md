@@ -13,14 +13,13 @@ The [loader](../../dreggference/crates/dreggference-sdk/examples/funded_inferenc
 
 **The worker sees the prompt.** This example uses cleartext verified replay with sampled output. The [confidential 2B benchmark](../../dreggference/README.md) uses a separate encrypted backend and a local head. Everyday80 selects the pool proof tier here. The replay weight commitments use Standard128 Akita.
 
-To run a quick greedy FP32 check of the installed file or purchase just one verified token, respectively, use
+To run a quick greedy FP32 check of the installed file, use
 
 ```sh
 cargo test -p dreggference-sdk --example funded_inference pinned_2b -- --ignored --nocapture
-python3 scripts/check-funded-inference.py --single
 ```
 
-For a quick rehearsal without weights, unset `DREGG_BONSAI_2B_GGUF` and append `-- --synthetic` to the cargo run command or `--synthetic` to the Python command. The synthetic fixture uses four layers and 17 projections.
+For a quick rehearsal without weights, unset `DREGG_BONSAI_2B_GGUF` and append `-- --synthetic` to the cargo run command. The synthetic fixture uses four layers and 17 projections.
 
 Open the loopback URL printed by the [controller](../../dreggference/crates/dreggference-sdk/examples/funded_inference.rs). Fund 10 quote, verify one token and choose **Test lost payment**. The native client accepts the second token but its payment never reaches the worker. The worker process exits. Choose **Resume & retry** and compare the new process ID with the old one. Two tokens should still cost four quote. Generate a third, disconnect and collect six. The buyer recovers 134 including change.
 
@@ -28,7 +27,7 @@ The controller can also collect an interrupted last payment without resuming gen
 
 The browser shows the decoded 2B continuation, token IDs, response digests and balances. The native client verifies the proofs. A [separate worker](../../dreggference/crates/dreggference-sdk/examples/funded_inference/worker.rs) receives its opening and service terms over a bounded local pipe. The controller keeps the payment authority and handles the two test wallets. The process boundary exercises restart and independent model computation. Local processes share an OS account and the example uses public fixture identities.
 
-After building, `python3 scripts/check-funded-inference.py` exercises the browser API on a new private loopback instance. It covers stale requests, changed worker PID, interrupted payment, partial payout, exhaustion and no-service recovery. The [two-worker regression](../../dreggference/crates/dreggference-sdk/tests/funded_pool5.rs) uses the same auction, but reserves 20 quote and also proves withdrawals.
+The [two-worker regression](../../dreggference/crates/dreggference-sdk/tests/funded_pool5.rs) runs the same auction and meter with worker journals on disk: a worker reopens its outstanding offer instead of drawing again, a lost payment is retried once from a fresh process, and each worker collects after the client departs. It reserves 20 quote and also proves withdrawals.
 
 ## Test recovery across controllers
 
@@ -62,7 +61,7 @@ The local service example also exercises [worker exits](market-log-dec15.md#spot
 
 A fresh audit process replayed four responses against separately supplied job and payout expectations. It rejected redistributing the same overall payment to different leases. The auditor needs the prompt and responses. The continuation depends on the retained controller and independently expected prefix. Neither authenticates a remote operator by itself. The [pricing simulation](token-auction.rs) remains separate.
 
-To reproduce a mid-proof interruption run `python3 scripts/check-funded-inference.py --synthetic --interrupt`. The challenge can survive despite a zero paid frontier. Resume must finish that request once. To measure controller and worker separately run `python3 scripts/measure-funded-inference.py --synthetic --single`. Omit `--synthetic` and set the registered model path to measure the 2B instead.
+A mid-proof interruption leaves the challenge outstanding even with a zero paid frontier. Resume must finish that request once. The controller state reports setup, response and verification milliseconds for each token.
 
 ## Two workers and a shared cap
 
@@ -148,7 +147,12 @@ The [SDK wallet](../../dreggference/crates/dreggference-sdk/src/dreggfi_router.r
 Both PayWord verification keys changed. Only new pools pinned to these keys have this guarantee. Reproduce with warm Lean dependencies and the scoped Rust tests.
 
 ```sh
-scripts/check-payword-keys
+cd panzk/lean   # after lake build PanZk; checks both shipped PayWord programs against the Lean emitter
+for d in 2 12; do
+  printf 'import PanZk.Authmesh.Pool5PayWordSlabEmit\n#eval PanZk.Authmesh.Pool5PayWord.emitPool5PayWordWprg %s 16 "/tmp/payword_d%s.wprg"\n' $d $d | lake env lean -M 8000 --stdin
+  gzip -dc ../../dreggference/crates/dreggference-wire/artifacts/pool5_payword_d${d}_s16.wprg.gz | cmp - /tmp/payword_d$d.wprg
+done
+cd ../..
 DSIG_THREADS=2 cargo test --offline --locked -j2 -p dreggference-wire --features std --lib -- pool5_payword::tests --test-threads=1
 ```
 

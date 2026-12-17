@@ -40,16 +40,9 @@ Everyday80 is the default Pool5 tier. Select `--tier Standard128` for the strong
 
 In the [funded encrypted decode](compute-log.md), the buyer kept prefill, token selection and the vocabulary head local. The worker answered 96 encrypted trunk projections. Each consecutive group of 24 checked projections earned two quote units. This paid four ticks on one D12 lease. A successful local head was not required to earn an already checked group. The buyer retained 132.
 
-On hbox the receiver reopened the worker's encrypted receipt and produced a **267,496-byte exit proof**. The local vault fell from **250 to 242**. Retrying confirmed the same withdrawal. Claim replay, withdrawal replay and redirect failed. The [independent ledger checker](../../scripts/check-earned-exit.py) also examined a separate exit capture with a 267,344-byte spend proof. It matched the pinned channel, endpoints and public spend inputs and observed vault balances 250 → 250 → 242. The claim allocated notes. Withdrawal debited the vault. This second checker treats proof bodies as opaque.
+On hbox the receiver reopened the worker's encrypted receipt and produced a **267,496-byte exit proof**. The local vault fell from **250 to 242**. Retrying confirmed the same withdrawal. Claim replay, withdrawal replay and redirect failed. An independent ledger checker also examined a separate exit capture with a 267,344-byte spend proof. It matched the pinned channel, endpoints and public spend inputs and observed vault balances 250 → 250 → 242. The claim allocated notes. Withdrawal debited the vault. This second checker treats proof bodies as opaque.
 
-With a private ledger export and separate trusted authority directory, check the eight-unit accounting offline.
-
-```sh
-python3 -B scripts/check-earned-exit.py "$ledger" --authority "$authority" \
-  --tier Everyday80 --due 8 --require-spend --self-test
-```
-
-The authority directory needs the original `pin.bin` and terminal `end.bin`. This is a local fixture. Neither withdrawal is a public transfer and the two captures are not additive.
+This is a local fixture. Neither withdrawal is a public transfer and the two captures are not additive.
 
 ## What to reserve, schedule and price
 

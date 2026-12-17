@@ -24,15 +24,11 @@ The fixed continuation is a test input. The three paid-path outputs above were m
 
 ## Measure the paid path through collection
 
-Run the [lease driver](../../scripts/measure-funded-inference.py) twice with the pinned GGUF and current funded example. The second run loses the payment after draw two. It must restart the worker, recover the exact receipt history and acknowledge that draw before it counts toward throughput.
+Run the [funded example](../../dreggference/crates/dreggference-sdk/examples/funded_inference.rs) with the pinned GGUF. Its state reports setup, response and verification milliseconds and response bytes for each paid token. Choose **Test lost payment** after draw two: the worker must restart, recover the exact receipt history and acknowledge that draw before generation continues. Collection checks that paid and recovered amounts sum to the lease.
 
 ```sh
-DSIG_THREADS=2 python3 -B scripts/measure-funded-inference.py --registered --tokens 3
-DSIG_THREADS=2 python3 -B scripts/measure-funded-inference.py --registered --tokens 3 --retry-at 2
-python3 -B scripts/test-measure-funded-inference.py
+DSIG_THREADS=2 cargo run --locked --profile test -j2 -p dreggference-sdk --example funded_inference -- --registered
 ```
-
-The summary appears only after balanced local settlement. It includes startup through first acknowledgement, mean subsequent step time, replay response bytes per accepted token, elapsed time from last acknowledgement through collection, total time per token and settled tokens per second. Polling and retry delay count toward elapsed time. Byte counts cover each unique replay response once and exclude protocol overhead. The driver checks the model pin, cursor, receipt history, restarted process and final balances. It trusts the native verifier and local host for the computations behind those receipts.
 
 This measures sequential sampled service. Independent executions may select different tokens. The fixed-continuation logit comparison above remains a separate arithmetic control. A paid window benchmark still needs proof and payment for a committed accepted prefix before its numbers can be compared here.
 

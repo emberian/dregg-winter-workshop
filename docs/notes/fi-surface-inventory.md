@@ -34,4 +34,4 @@ I built the snapshot with Vite in a temporary directory using existing WASM. [Ro
 
 With external requests blocked, Chrome verified three ticks and rejected a changed preimage, recovered a 32-column product and rejected tampering, accepted the HFHSS vector and rejected a changed output, and reproduced the droplet product. After correcting the auction example, I compared all five presets in Chrome with the Rust certificate constructor. Only dual 35 with the original fills passed.
 
-The [buyer check](../../scripts/check-funded-inference.py) stopped on its freshness guard because the local executable predates a dependency. Buyer behavior above comes from code and the [run guide](funded-inference.md). No payment, public RPC, hardware credential or new model run was tested.
+Buyer behavior above comes from code and the [run guide](funded-inference.md). No payment, public RPC, hardware credential or new model run was tested.

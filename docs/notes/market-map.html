@@ -145,7 +145,6 @@ function render(){
    if(cold){
     const locate='set -- '+pathFor('private-full-')+'*\ntest "$#" -eq 1 && test -d "$1" || exit 1\n';
     step('Withdraw in a fresh process',shell(base+'\n'+locate+'set -C\nDREGG_AUCTION_TIER=Everyday80 '+exe('earned_exit')+' --withdraw "$1" < '+pathFor('authority/pin.bin')+' > '+pathFor('authority/end.bin')),'The 32-byte final pin goes to a new file. Keep it separate from the provider ledger. An existing end.bin stops this command.');
-    step('Check the recorded effects',shell(locate+'python3 scripts/check-earned-exit.py "$1" --require-spend --authority '+pathFor('authority')+' --due 8 --tier Everyday80 --self-test'),'Checks file consistency and the supplied pins. The Python tool treats proof bodies as opaque.');
     link('Exit host',sdk+'earned_exit.rs');
    }
    link('What is verified','market-guarantees.md');link('Mailbox and payment logic',sdk+'private_purchase.rs');link('Cold claim',sdk+'private_purchase/cold.rs');break}
@@ -162,8 +161,7 @@ function render(){
    show([4,136,246],['worker withdrawal','buyer quote','vault after exit'],'This is a payment receipt fixture with two authorized ticks. No model runs. A copied ledger has no independent chain finality.','Look for a fresh host confirming vault 246 and buyer 136. Check that the worker withdrew 4 and that duplicate claim, withdrawal and redirection attempts were refused.');
    step('Build the exit program',build('earned_exit'),'Use this route to isolate funding, claim verification, independent discovery and withdrawal.');
    step('Run separate participants',tmp+' &&\nDREGG_AUCTION_TIER='+tier+' '+exe('earned_exit')+' --fixture '+pathFor('exit'),'The fixture creates its own directory beneath the printed path. Do not reuse these test identities or ledger files for real funds.');
-   step('Check the saved effects','python3 scripts/check-earned-exit.py '+pathFor('exit')+' --require-spend --tier '+tier+' --due 4 --self-test','Without independently supplied pins, this checks consistency only. For a real service run on local balances, choose Encrypted service → Four + independent exit.');
-   link('Effects check',helpers+'check-earned-exit.py');link('Exit host',sdk+'earned_exit.rs');link('Worker wallet',sdk+'earned_exit/wallet.rs');break;
+   link('Exit host',sdk+'earned_exit.rs');link('Worker wallet',sdk+'earned_exit/wallet.rs');break;
  case 'agent':
    show([budget,2,0],['quote limit','max unit price','funds moved'],'A comparison has no payment authority. It cannot authenticate the unsigned bill, check a proof or determine finality.',budget<20?'A standard 20-quote reservation must be rejected under this limit.':'Expect comparison “matched” and proof_verified false for a matching local bill. The optional purchase reference must come from your own records.');
    step('Check the available flags','node scripts/service-receipt.mjs --help','Use Node.js. For a new bill start with Delegate a budget. Keep the same model, tier and cap.');

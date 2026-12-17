@@ -37,7 +37,7 @@ Finalized `getAccountInfo` at Devnet slot **533532924** returned pool `2gYTLsbLG
 | Source | Keccak digest |
 | --- | --- |
 | Live pool and flat hash of the artifact at `6a99742e6` | `3af824279879abaa65e4d5b46a82406a3ea62e36dcf7a7123cb5e0d1b5b78187` |
-| Current host, also pinned in [the local exit checker](../../scripts/check-earned-exit.py#L230) | `bdccff1b0c29feb7aa792cda5f95b826f653efa9a1ec2ffd2566775ae5e4e579` |
+| Current host | `bdccff1b0c29feb7aa792cda5f95b826f653efa9a1ec2ffd2566775ae5e4e579` |
 | Current [SBF settlement pin](../../dreggference/crates/dreggference-sdk/src/pool_tab/payword.rs#L6) | `aec13b76f22bd2def69b255296540486b7cba8486d6e2242dd02ed4e7a04a3c6` |
 
 Recomputed independently with `@noble/hashes` Keccak-256. Inflate `dreggference/crates/dreggference-wire/artifacts/pool5_payword_d12_s16.wprg.gz`. [Encode](../../dsig-v2/crates/dsig-solana-wire/src/prover.rs#L1028) the little-endian u32 size, program and four zero bytes. Both payloads are 2,810,064 bytes. The SBF [two-leaf rule](../../dsig-v2/crates/dsig-solana-wire/src/keccak.rs#L61) applies above 2,790,000 bytes. The [driver](../../dreggference/crates/dreggference-node/src/chain/payword.rs#L491) rejects a different pool pin. [Current initialization](../../dreggference/crates/dreggference-node/src/bin/dreggfi-devnetd.rs#L2430) still chooses the host digest and its default uploads cover fill and JoinSplit only. A fresh run unchanged would also fail. Provision a compatible pool and freeze the corresponding PayWord VK before funding. Preserve the existing wallet pool.
