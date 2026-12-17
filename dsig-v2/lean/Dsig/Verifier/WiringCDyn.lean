@@ -21,6 +21,13 @@ operations compute these is the contract of `dsig-slab/src/wiring_lean.rs` and
 * `rounds_model`: the rounds push four entries each, draw one challenge each, keep the verdict,
   and end at `Dsig.Spine.IntMulSound.scRunC` of the messages along the challenges.
 * `drawN_model`: drawing `k` challenges pushes them and keeps the verdict.
+* `focusPoint`, `Env.fenv`: the point a block's weight is evaluated at, `r ‖ ρ_B ‖ bits(sel)`, and
+  the evaluator's environment there. `focusEq_model` (with `Char2`): `WiringC.focusEq` is `eq` on
+  that point for every run, inside `r`, past it, or neither. `focusHom`: the identity on values and
+  `s ↦ ⟨s, d, ok⟩` on states carry `WiringCSound.instModel` at `focusPoint` to
+  `WiringC.instFocus` over `model`; `evalAt_focus`: a block's weight at the receiver's model is
+  `WiringCSound`'s evaluation at the focused point, the challenges drawn and the verdict kept.
+  `homBack`, `evalAt_model`: the same at the challenges themselves (the target).
 -/
 
 namespace Dsig.Verifier.WiringCDyn
@@ -263,6 +270,384 @@ theorem rounds_model (h2 : Char2 F) (Q : List F → List F) :
 
 end rounds
 
-#assert_std_axioms hom drawN_model roundNext_eval rounds_model
+/-! ## The focused point -/
+
+section focus
+
+open Dsig.Compiler.UniformRowBlockSound (eqVec_append)
+open Dsig.Verifier.WiringCSound (vec u_add u_sub u_ofNat u_shr low_toNat)
+
+variable {F : Type} [LawfulCommRing F]
+
+/-- The point a block's weight is evaluated at (`WiringC.Focus`): the first `μ` challenges, the
+block's `v` challenges from `pb`, then the bits of `sel` (zero past bit 63). -/
+def focusPoint (ch : List F) (mu pb v sel : UInt64) : List F :=
+  (List.range mu.toNat).map (fun i => ch.getD i zero) ++
+  (List.range v.toNat).map (fun j => ch.getD (pb.toNat + j) zero) ++
+  (List.range 64).map (fun k => bitVal (sel.toNat.testBit k))
+
+/-- The evaluator's environment at the focused point. -/
+def Env.fenv (env : Env F) (mu pb v sel : UInt64) : WiringCSound.Env F :=
+  ⟨focusPoint env.ch mu pb v sel, env.w, env.isZ, env.isZ_ok⟩
+
+theorem testBit_ge64 (x : UInt64) (k : Nat) (hk : 64 ≤ k) : x.toNat.testBit k = false :=
+  Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le x.toNat_lt (Nat.pow_le_pow_right (by omega) hk))
+
+theorem focusPoint_getD (ch : List F) (mu pb v sel : UInt64) (j : Nat) :
+    (focusPoint ch mu pb v sel).getD j zero =
+      if j < mu.toNat then ch.getD j zero
+      else if j < mu.toNat + v.toNat then ch.getD (pb.toNat + (j - mu.toNat)) zero
+      else bitVal (sel.toNat.testBit (j - (mu.toNat + v.toNat))) := by
+  unfold focusPoint
+  simp only [List.getD_eq_getElem?_getD]
+  by_cases h1 : j < mu.toNat
+  · rw [List.append_assoc, List.getElem?_append_left (by simpa using h1)]
+    simp [h1]
+  · by_cases h2 : j < mu.toNat + v.toNat
+    · rw [List.getElem?_append_left (by simp; omega), List.getElem?_append_right (by simp; omega)]
+      simp only [List.length_map, List.length_range, h1, h2, ite_false, ite_true]
+      rw [List.getElem?_map, List.getElem?_range (by omega)]
+      rfl
+    · rw [List.getElem?_append_right (by simp; omega)]
+      simp only [List.length_append, List.length_map, List.length_range, h1, h2, ite_false]
+      by_cases h3 : j - (mu.toNat + v.toNat) < 64
+      · rw [List.getElem?_map, List.getElem?_range h3]
+        rfl
+      · rw [List.getElem?_eq_none (by simp; omega), testBit_ge64 _ _ (by omega)]
+        rfl
+
+theorem bit_toNat (x u : UInt64) : WiringC.bit x u = x.toNat.testBit u.toNat := by
+  by_cases hu : u.toNat < 64
+  · have h := WiringCSound.bit_eq x u.toNat hu
+    rwa [UInt64.ofNat_toNat] at h
+  · rw [testBit_ge64 x _ (by omega)]
+    have : ¬ u < 64 := fun h => hu (UInt64.lt_iff_toNat_lt.1 h)
+    simp [WiringC.bit, this]
+
+theorem focusCoord_model (env : Env F) (mu pb v sel : UInt64) (hmv : mu.toNat + v.toNat < 2 ^ 64)
+    (hpv : pb.toNat + v.toNat < 2 ^ 64) (i : UInt64) :
+    (focusCoord (H := Model env) mu pb v sel i : F) = (focusPoint env.ch mu pb v sel).getD i.toNat zero := by
+  rw [focusPoint_getD]
+  have hmv' : (mu + v).toNat = mu.toNat + v.toNat := u_add hmv
+  unfold focusCoord
+  by_cases h1 : i < mu
+  · have h1' := UInt64.lt_iff_toNat_lt.1 h1
+    simp only [h1, h1', ite_true, coord_def]
+  · have h1' : ¬ i.toNat < mu.toNat := fun h => h1 (UInt64.lt_iff_toNat_lt.2 h)
+    by_cases h2 : i < mu + v
+    · have h2' : i.toNat < mu.toNat + v.toNat := by rw [← hmv']; exact UInt64.lt_iff_toNat_lt.1 h2
+      simp only [h1, h2, h1', h2', ite_false, ite_true, coord_def]
+      rw [u_add (by rw [u_sub (by omega)]; omega), u_sub (by omega)]
+    · have h2' : ¬ i.toNat < mu.toNat + v.toNat := fun h => h2 (UInt64.lt_iff_toNat_lt.2 (by rw [hmv']; exact h))
+      simp only [h1, h2, h1', h2', ite_false]
+      rw [bit_toNat, u_sub (by omega), hmv']
+      cases sel.toNat.testBit (i.toNat - (mu.toNat + v.toNat)) <;> rfl
+
+theorem toNat_succ' {j k : UInt64} (h : j < k) : (j + 1).toNat = j.toNat + 1 := by
+  have h' : j.toNat < k.toNat := UInt64.lt_iff_toNat_lt.1 h
+  have hk : k.toNat < 2 ^ 64 := k.toNat_lt
+  rw [UInt64.toNat_add]; simp; omega
+
+theorem eqVec_cons' (z : F) (zs : List F) (idx : Nat) :
+    eqVec (z :: zs) idx = mul (if idx % 2 = 1 then z else add one z) (eqVec zs (idx / 2)) := rfl
+
+theorem focusProd_model (env : Env F) (mu pb v sel b n i : UInt64) (hmv : mu.toNat + v.toNat < 2 ^ 64)
+    (hpv : pb.toNat + v.toNat < 2 ^ 64) :
+    ∀ (m : Nat) (u : UInt64) (acc : F), n.toNat - u.toNat = m → u.toNat ≤ n.toNat →
+      (focusProd (H := Model env) mu pb v sel b n i u acc : F)
+        = mul acc (eqVec ((List.range m).map fun k =>
+            (focusPoint env.ch mu pb v sel).getD (b + UInt64.ofNat (u.toNat + k)).toNat zero)
+            (i.toNat / 2 ^ u.toNat))
+  | 0, u, acc, hm, hu => by
+    have h : ¬ u < n := fun h => by have := UInt64.lt_iff_toNat_lt.1 h; omega
+    rw [focusProd, dite_eq_right_of_eq_false (eq_false h)]
+    show acc = mul acc one
+    rw [LawfulCommRing.mul_one]
+  | m + 1, u, acc, hm, hu => by
+    have h : u < n := UInt64.lt_iff_toNat_lt.2 (by omega)
+    have hu1 : (u + 1).toNat = u.toNat + 1 := toNat_succ' h
+    rw [focusProd, dite_eq_left_of_eq_true (eq_true h), focusProd_model env mu pb v sel b n i hmv hpv m (u + 1) _ (by rw [hu1]; omega)
+      (by rw [hu1]; omega)]
+    rw [List.range_succ_eq_map, List.map_cons, List.map_map, eqVec_cons', hu1, ← mul_assoc]
+    have hb : (focusCoord (H := Model env) mu pb v sel (b + u) : F)
+        = (focusPoint env.ch mu pb v sel).getD (b + UInt64.ofNat (u.toNat + 0)).toNat zero := by
+      rw [focusCoord_model env mu pb v sel hmv hpv, Nat.add_zero, UInt64.ofNat_toNat]
+    have hd : i.toNat / 2 ^ (u.toNat + 1) = i.toNat / 2 ^ u.toNat / 2 := by
+      rw [Nat.div_div_eq_div_mul, Nat.pow_succ]
+    have hf : ((fun k => (focusPoint env.ch mu pb v sel).getD (b + UInt64.ofNat (u.toNat + k)).toNat zero)
+        ∘ Nat.succ) = fun k => (focusPoint env.ch mu pb v sel).getD (b + UInt64.ofNat (u.toNat + 1 + k)).toNat zero := by
+      funext k; simp only [Function.comp, Nat.add_assoc, Nat.add_comm 1 k, Nat.succ_eq_add_one]
+    rw [hd, hf]
+    congr 2
+    rw [hb, bit_toNat, Nat.testBit_eq_decide_div_mod_eq]
+    show (if decide _ then _ else add one _) = _
+    by_cases hc : i.toNat / 2 ^ u.toNat % 2 = 1 <;> simp [hc]
+
+
+theorem add_noov {b n : UInt64} (h : b ≤ b + n) : (b + n).toNat = b.toNat + n.toNat := by
+  have h' := UInt64.le_iff_toNat_le.1 h
+  have hb := b.toNat_lt
+  have hn := n.toNat_lt
+  rw [UInt64.toNat_add] at h' ⊢
+  by_cases hc : b.toNat + n.toNat < 2 ^ 64
+  · exact Nat.mod_eq_of_lt hc
+  · exfalso
+    have e : (b.toNat + n.toNat) % 2 ^ 64 = b.toNat + n.toNat - 2 ^ 64 := by
+      rw [Nat.mod_eq_sub_mod (by omega), Nat.mod_eq_of_lt (by omega)]
+    rw [e] at h'
+    omega
+
+theorem shr_toNat (x s : UInt64) : (shr x s).toNat = x.toNat / 2 ^ s.toNat := by
+  unfold shr
+  by_cases hs : s ≥ 64
+  · have hs' : 64 ≤ s.toNat := UInt64.le_iff_toNat_le.1 hs
+    rw [ite_eq_left_of_eq_true _ _ (eq_true hs), Nat.div_eq_of_lt (Nat.lt_of_lt_of_le x.toNat_lt (Nat.pow_le_pow_right (by omega) hs'))]
+    rfl
+  · have hs' : s.toNat < 64 := by
+      have : ¬ 64 ≤ s.toNat := fun h => hs (UInt64.le_iff_toNat_le.2 h)
+      omega
+    rw [ite_eq_right_of_eq_false _ _ (eq_false hs), u_shr x s hs']
+
+theorem lowEq_iff (a b l : UInt64) (hl : l.toNat ≤ 64) :
+    lowEq a b l = true ↔ a.toNat % 2 ^ l.toNat = b.toNat % 2 ^ l.toNat := by
+  unfold lowEq
+  by_cases h : l ≥ 64
+  · have h' : l.toNat = 64 := by have := UInt64.le_iff_toNat_le.1 h; simp at this; omega
+    rw [ite_eq_left_of_eq_true _ _ (eq_true h), h', Nat.mod_eq_of_lt a.toNat_lt, Nat.mod_eq_of_lt b.toNat_lt]
+    simp [← UInt64.toNat_inj]
+  · have h' : l.toNat < 64 := by
+      have : ¬ 64 ≤ l.toNat := fun hh => h (UInt64.le_iff_toNat_le.2 hh)
+      omega
+    rw [ite_eq_right_of_eq_false _ _ (eq_false h), ← low_toNat a l h', ← low_toNat b l h']
+    simp [← UInt64.toNat_inj]
+
+theorem mod_two_pow_succ_iff (j s m : Nat) :
+    j % 2 ^ (m + 1) = s % 2 ^ (m + 1) ↔ j % 2 = s % 2 ∧ j / 2 % 2 ^ m = s / 2 % 2 ^ m := by
+  rw [Nat.pow_succ, Nat.mul_comm, Nat.mod_mul, Nat.mod_mul]
+  omega
+
+/-- `eq` at the bits of `s` is the indicator that the low `m` bits of the index are `s`'s. -/
+theorem eqVec_bits (h2 : Char2 F) : ∀ (m s j : Nat),
+    eqVec ((List.range m).map fun u => (bitVal (s.testBit u) : F)) j
+      = if j % 2 ^ m = s % 2 ^ m then one else zero
+  | 0, s, j => by simp [Nat.mod_one]; rfl
+  | m + 1, s, j => by
+    rw [List.range_succ_eq_map, List.map_cons, List.map_map, eqVec_cons']
+    have hf : ((fun u => (bitVal (s.testBit u) : F)) ∘ Nat.succ) = fun u => bitVal ((s / 2).testBit u) := by
+      funext u
+      simp only [Function.comp, Nat.succ_eq_add_one]
+      rw [show s / 2 = s / 2 ^ 1 by rfl, Nat.testBit_div_two_pow]
+    rw [hf, eqVec_bits h2 m (s / 2) (j / 2), Nat.testBit_zero]
+    simp only [mod_two_pow_succ_iff]
+    have hs := Nat.mod_two_eq_zero_or_one s
+    have hj := Nat.mod_two_eq_zero_or_one j
+    by_cases hq : j / 2 % 2 ^ m = s / 2 % 2 ^ m
+    · simp only [hq, and_true, ite_true, LawfulCommRing.mul_one]
+      rcases hs with hs | hs <;> rcases hj with hj | hj <;>
+        simp [hs, hj, bitVal, add_self_char2 h2, add_zero]
+    · simp only [hq, and_false, ite_false, LawfulCommRing.mul_zero]
+
+theorem vec_toNat_add (x : List F) (b n : UInt64) (hbn : b.toNat + n.toNat < 2 ^ 64) :
+    vec x b n = (List.range n.toNat).map fun u => x.getD (b.toNat + u) zero := by
+  unfold vec
+  refine List.map_congr_left (fun u hu => ?_)
+  have hu' := List.mem_range.1 hu
+  rw [u_add (by rw [u_ofNat (by omega)]; omega), u_ofNat (by omega)]
+
+theorem nInB_toNat (mu v b n : UInt64) (hmv : mu.toNat + v.toNat < 2 ^ 64) (hbn : b.toNat + n.toNat < 2 ^ 64) :
+    (nInB mu v b n).toNat = if b.toNat < mu.toNat + v.toNat then
+      (if b.toNat + n.toNat ≤ mu.toNat + v.toNat then n.toNat else mu.toNat + v.toNat - b.toNat) else 0 := by
+  have hmv' : (mu + v).toNat = mu.toNat + v.toNat := u_add hmv
+  have hbn' : (b + n).toNat = b.toNat + n.toNat := u_add hbn
+  unfold nInB
+  by_cases h1 : b < mu + v
+  · have h1' : b.toNat < mu.toNat + v.toNat := by rw [← hmv']; exact UInt64.lt_iff_toNat_lt.1 h1
+    by_cases h2 : b + n ≤ mu + v
+    · have h2' : b.toNat + n.toNat ≤ mu.toNat + v.toNat := by
+        rw [← hmv', ← hbn']; exact UInt64.le_iff_toNat_le.1 h2
+      simp only [h1, h2, h1', h2', ite_true]
+    · have h2' : ¬ b.toNat + n.toNat ≤ mu.toNat + v.toNat := fun h =>
+        h2 (UInt64.le_iff_toNat_le.2 (by rw [hmv', hbn']; exact h))
+      simp only [h1, h2, h1', h2', ite_true, ite_false]
+      rw [u_sub (by rw [hmv']; omega), hmv']
+  · have h1' : ¬ b.toNat < mu.toNat + v.toNat := fun h => h1 (UInt64.lt_iff_toNat_lt.2 (by rw [hmv']; exact h))
+    simp only [h1, h1', ite_false]
+    rfl
+
+/-- **`focusEq` is `eq` on the focused point**, for every run. -/
+theorem focusEq_model (h2 : Char2 F) (env : Env F) (mu pb v sel : UInt64) (hmv : mu.toNat + v.toNat < 2 ^ 64)
+    (hpv : pb.toNat + v.toNat < 2 ^ 64) (b n i : UInt64) :
+    (focusEq (H := Model env) mu pb v sel b n i : F) = eqVec (vec (focusPoint env.ch mu pb v sel) b n) i.toNat := by
+  unfold focusEq
+  by_cases c1 : (plainRun b n && b + n ≤ mu) = true
+  · rw [ite_eq_left_of_eq_true _ _ (eq_true c1)]
+    simp only [plainRun, Bool.and_eq_true, decide_eq_true_eq] at c1
+    obtain ⟨⟨-, hbb⟩, hbm⟩ := c1
+    have hbn := add_noov hbb
+    have hbm' := UInt64.le_iff_toNat_le.1 hbm
+    rw [hbn] at hbm'
+    show eqVec (vec env.ch b n) i.toNat = _
+    rw [vec_toNat_add _ _ _ (by rw [← hbn]; exact UInt64.toNat_lt _),
+      vec_toNat_add _ _ _ (by rw [← hbn]; exact UInt64.toNat_lt _)]
+    congr 1
+    refine List.map_congr_left (fun u hu => ?_)
+    have hu' := List.mem_range.1 hu
+    rw [focusPoint_getD, WiringCSound.ite_t _ _ (by omega)]
+  · rw [ite_eq_right_of_eq_false _ _ (eq_false c1)]
+    by_cases c2 : (plainRun b n && mu ≤ b) = true
+    · rw [ite_eq_left_of_eq_true _ _ (eq_true c2)]
+      simp only [plainRun, Bool.and_eq_true, decide_eq_true_eq] at c2
+      obtain ⟨⟨hn64, hbb⟩, hmb⟩ := c2
+      have hn64' : n.toNat ≤ 64 := UInt64.le_iff_toNat_le.1 hn64
+      have hbn := add_noov hbb
+      have hbn2 : b.toNat + n.toNat < 2 ^ 64 := by rw [← hbn]; exact UInt64.toNat_lt _
+      have hmb' := UInt64.le_iff_toNat_le.1 hmb
+      have hK := nInB_toNat mu v b n hmv hbn2
+      generalize hk : nInB mu v b n = k at hK ⊢
+      generalize hKn : k.toNat = K at hK
+      have hKN : K ≤ n.toNat := by (split at hK) <;> (try split at hK) <;> omega
+      have hKb : K = 0 ∨ b.toNat + K ≤ mu.toNat + v.toNat := by (split at hK) <;> (try split at hK) <;> omega
+      have hKb' : n.toNat - K = 0 ∨ mu.toNat + v.toNat ≤ b.toNat + K := by (split at hK) <;> (try split at hK) <;> omega
+      -- the focused coordinates split into the block's and the selector's
+      have hsplit : vec (focusPoint env.ch mu pb v sel) b n
+          = vec env.ch (pb + (b - mu)) k ++ (List.range (n.toNat - K)).map
+              (fun u => (bitVal ((sel.toNat / 2 ^ (b.toNat + K - (mu.toNat + v.toNat))).testBit u) : F)) := by
+        rw [vec_toNat_add _ _ _ hbn2, show n.toNat = K + (n.toNat - K) by omega, List.range_add, List.map_append,
+          List.map_map, Nat.add_sub_cancel_left]
+        congr 1
+        · rcases hKb with h0 | hle
+          · have hk0 : k = 0 := by rw [← UInt64.toNat_inj, hKn, h0]; rfl
+            rw [hk0, h0]; rfl
+          · have hpb : (pb + (b - mu)).toNat = pb.toNat + (b.toNat - mu.toNat) := by
+              rw [u_add (by rw [u_sub hmb']; omega), u_sub hmb']
+            rw [vec_toNat_add _ _ _ (by rw [hpb, hKn]; omega), hpb, hKn]
+            refine List.map_congr_left (fun u hu => ?_)
+            have hu' := List.mem_range.1 hu
+            rw [focusPoint_getD, WiringCSound.ite_f _ _ (by omega), WiringCSound.ite_t _ _ (by omega)]
+            congr 1
+            omega
+        · refine List.map_congr_left (fun u hu => ?_)
+          have hu' := List.mem_range.1 hu
+          simp only [Function.comp]
+          rw [focusPoint_getD, WiringCSound.ite_f _ _ (by omega), WiringCSound.ite_f _ _ (by omega), Nat.testBit_div_two_pow]
+          congr 2
+          omega
+      have hlen : (vec env.ch (pb + (b - mu)) k).length = K := by rw [WiringCSound.vec_length, hKn]
+      rw [hsplit, eqVec_append, hlen, eqVec_bits h2]
+      -- the selector test
+      have hsm : selMatch mu v sel b n i = true ↔
+          i.toNat / 2 ^ K % 2 ^ (n.toNat - K)
+            = sel.toNat / 2 ^ (b.toNat + K - (mu.toNat + v.toNat)) % 2 ^ (n.toNat - K) := by
+        unfold selMatch
+        rw [hk, lowEq_iff _ _ _ (by rw [u_sub (by omega), hKn]; omega), shr_toNat, shr_toNat, hKn,
+          u_sub (by omega), hKn]
+        rcases hKb' with h | h
+        · rw [h]; simp [Nat.mod_one]
+        · have hbk : (b + k).toNat = b.toNat + K := by rw [u_add (by rw [hKn]; omega), hKn]
+          rw [u_sub (by rw [hbk, u_add hmv]; omega), hbk, u_add hmv]
+      by_cases hm : selMatch mu v sel b n i = true
+      · rw [WiringCSound.ite_t _ _ (hsm.1 hm), LawfulCommRing.mul_one]
+        simp only [hm, Bool.not_true, Bool.false_eq_true, ite_false]
+        by_cases hk0 : k = 0
+        · subst hk0
+          simp only [beq_self_eq_true, ite_true]
+          show (one : F) = eqVec (vec env.ch (pb + (b - mu)) 0) i.toNat
+          rfl
+        · simp only [beq_iff_eq, hk0, ite_false]
+          rfl
+      · have hm' : selMatch mu v sel b n i = false := by simpa using hm
+        rw [WiringCSound.ite_f _ _ (fun h => hm (hsm.2 h)), LawfulCommRing.mul_zero]
+        simp only [hm', Bool.not_false, ite_true]
+        rfl
+    · rw [ite_eq_right_of_eq_false _ _ (eq_false c2)]
+      refine (focusProd_model env mu pb v sel b n i hmv hpv n.toNat 0 (one : F) (by simp) (by simp)).trans ?_
+      simp only [UInt64.toNat_zero, Nat.zero_add, Nat.pow_zero, Nat.div_one, LawfulCommRing.one_mul]
+      rfl
+
+theorem focusAddEqMul_model (env : Env F) (mu pb v sel : UInt64) (a h : F) (b n i : UInt64) :
+    (focusAddEqMul (H := Model env) mu pb v sel a h b n i : F)
+      = add a (mul h (focusEq (H := Model env) mu pb v sel b n i : F)) := by
+  unfold focusAddEqMul focusEq
+  by_cases c1 : (plainRun b n && b + n ≤ mu) = true
+  · simp only [c1, ite_true]; rfl
+  · simp only [c1, Bool.false_eq_true, ite_false]
+    by_cases c2 : (plainRun b n && mu ≤ b) = true
+    · simp only [c2, ite_true]
+      by_cases hm : selMatch mu v sel b n i = true
+      · simp only [hm, Bool.not_true, Bool.false_eq_true, ite_false]
+        by_cases hk : nInB mu v b n = 0
+        · simp only [hk, beq_self_eq_true, ite_true]
+          show add a h = add a (mul h one)
+          rw [LawfulCommRing.mul_one]
+        · simp only [beq_iff_eq, hk, ite_false]; rfl
+      · have hm' : selMatch mu v sel b n i = false := by simpa using hm
+        simp only [hm', Bool.not_false, ite_true]
+        show a = add a (mul h zero)
+        rw [LawfulCommRing.mul_zero, add_zero]
+    · simp only [c2, Bool.false_eq_true, ite_false]; rfl
+
+/-- **The run's operations at the focused point are `WiringCSound`'s there.** The identity on
+values and `s ↦ ⟨s, d, ok⟩` on states carry every evaluator operation of `WiringCSound.instModel`
+at `focusPoint` to `WiringC.instFocus` over `model`, so `WiringCRecord.evalAt_hom` runs a block's
+weight at the model of the receiver: it pushes `WiringCSound`'s entries and keeps `d` and `ok`.
+Hypotheses: `Char2 F`; `hmv`, `hpv`: the block's coordinates `μ + v` and `pb + v` do not wrap
+(`recvOk` bounds `μ` and `v` below 64, and the receiver's `pb` is `μ` plus the variables of the
+blocks before). -/
+theorem focusHom (h2 : Char2 F) (env : Env F) (mu pb v sel : UInt64) (hmv : mu.toNat + v.toNat < 2 ^ 64)
+    (hpv : pb.toNat + v.toNat < 2 ^ 64) (d : Nat) (ok : Bool) :
+    WiringCRecord.Hom (H₁ := WiringCSound.Model (env.fenv mu pb v sel)) (T₁ := List F)
+      (H₂ := Focus (Model env) mu pb v sel) (T₂ := St F) (fun x => (x : F)) (fun s => ⟨s, d, ok⟩) where
+  mul _ _ := rfl
+  add _ _ := rfl
+  zero := rfl
+  one := rfl
+  coord i := (focusCoord_model env mu pb v sel hmv hpv i).symm
+  eq b n i := (focusEq_model h2 env mu pb v sel hmv hpv b n i).symm
+  word _ := rfl
+  push _ _ := rfl
+  get _ _ := rfl
+  len _ := rfl
+  isZero _ := rfl
+  addEqMul a h b n i := by
+    show add a (mul h (eqVec (vec (focusPoint env.ch mu pb v sel) b n) i.toNat))
+      = (focusAddEqMul (H := Model env) mu pb v sel a h b n i : F)
+    rw [focusAddEqMul_model, focusEq_model h2 env mu pb v sel hmv hpv]
+
+/-- The model's evaluator operations from `WiringCSound`'s at the challenges, with `s ↦ ⟨s, d, ok⟩`
+on states (`hom` the other way). -/
+theorem homBack (env : Env F) (d : Nat) (ok : Bool) :
+    WiringCRecord.Hom (H₁ := WiringCSound.Model env.wenv) (T₁ := List F) (H₂ := Model env) (T₂ := St F)
+      (fun x => (x : F)) (fun s => ⟨s, d, ok⟩) where
+  mul _ _ := rfl
+  add _ _ := rfl
+  zero := rfl
+  one := rfl
+  coord _ := rfl
+  eq _ _ _ := rfl
+  word _ := rfl
+  push _ _ := rfl
+  get _ _ := rfl
+  len _ := rfl
+  isZero _ := rfl
+  addEqMul _ _ _ _ _ := rfl
+
+/-- **A block's weight at the receiver's model** pushes `WiringCSound`'s entries at the focused
+point and keeps the challenges drawn and the verdict. -/
+theorem evalAt_focus (h2 : Char2 F) (env : Env F) (mu pb v sel : UInt64) (hmv : mu.toNat + v.toNat < 2 ^ 64)
+    (hpv : pb.toNat + v.toNat < 2 ^ 64) (tgt : Bool) (t : St F) (mu' n : UInt64) :
+    evalAt (H := Focus (Model env) mu pb v sel) tgt t mu' n
+      = ⟨evalAt (H := WiringCSound.Model (env.fenv mu pb v sel)) tgt t.s mu' n, t.d, t.ok⟩ :=
+  (WiringCRecord.evalAt_hom (focusHom h2 env mu pb v sel hmv hpv t.d t.ok) tgt t.s mu' n).symm
+
+/-- **The target at the receiver's model** pushes `WiringCSound`'s entries at the challenges and
+keeps the challenges drawn and the verdict. -/
+theorem evalAt_model (env : Env F) (tgt : Bool) (t : St F) (mu' n : UInt64) :
+    evalAt (H := Model env) tgt t mu' n = ⟨evalAt (H := WiringCSound.Model env.wenv) tgt t.s mu' n, t.d, t.ok⟩ :=
+  (WiringCRecord.evalAt_hom (homBack env t.d t.ok) tgt t.s mu' n).symm
+
+end focus
+
+#assert_std_axioms hom drawN_model roundNext_eval rounds_model focusEq_model focusHom homBack evalAt_focus
+  evalAt_model
 
 end Dsig.Verifier.WiringCDyn
