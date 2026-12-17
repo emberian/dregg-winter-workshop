@@ -96,8 +96,9 @@ to the shipped file byte for byte and audits the proof dependencies.
   original fee. A terminal success can mean an empty lease or expiry.
   Require a confirmed receipt and the safe paid tick to assert payment.
 
-The Rust compiler, the code that records the calls and the physical host
-operations still require trust. The schedule comparison includes neither
+The Rust compiler, the Lean printer of the generated functions (checked
+by the Cargo test, not proved), the code that records the calls and the
+physical host operations still require trust. The schedule comparison includes neither
 cryptographic payload verification nor filesystem behavior. No proof covers
 rollback of the operator's whole disk, competing signers, network progress
 or correctness of the inference.

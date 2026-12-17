@@ -12,7 +12,8 @@ including refusals. It may use all previous observations and the packet.
 
 This is a conditional comparison of executions in one environment. It
 does not say a live worker and a later relay see the same bank, that a
-lease is always admitted, or that the Python adapter realizes this model.
+lease is always admitted, or that the Rust adapter in dreggference-lease
+realizes this model.
 For changed environments and partial effects see Recovery.lean.
 -/
 namespace Lease.Handoff
@@ -156,11 +157,14 @@ private theorem entry {T : Type} (f : T → Op → Bool × T)
   simp only [continueFrom,loc,Option.bind_some,sim.correct f u sim.bound] at residual
   rw [compile_correct,joinRun f control replay,Option.some.inj residual]
 
-/-- Agreement of compiled runs after successful ordinary admission.
-The relay may start with unrelated scratch and no worker signing result.
-Only the worker's private legacy probe stutters. All subsequent public
-operations, answers, the terminal outcome and the actual broadcast
-operands agree. The script can adapt to its own prior observations. -/
+/-- Agreement of compiled runs after successful ordinary admission,
+under the model responder `respond`, whose `localBit` answers every
+admission check in the admitting direction and decides claim, read and key operations
+from the model journal. The relay may start with unrelated scratch and no
+worker signing result. Only the worker's private legacy probe stutters.
+All subsequent public operations, answers, the terminal outcome and
+the actual broadcast operands agree. The script can adapt to its own
+prior observations. -/
 theorem compiled_from_entry (w oldScratch newScratch : W) (e : S) (script : Script W S) :
     ∃ a b : Outcome (Frame W D S),
       exec (respond (some w) script) (compile worker) (fresh .empty oldScratch e) =
