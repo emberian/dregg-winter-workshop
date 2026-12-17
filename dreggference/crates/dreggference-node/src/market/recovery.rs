@@ -20,6 +20,7 @@ type Word = [u8; 32];
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Order {
+    pub mandate_pin: Word,
     pub prompt: Vec<u32>,
     pub temperature: u32,
     pub steps: u32,
@@ -43,6 +44,7 @@ pub(super) enum Progress {
     Active(Vec<u8>, Word),
 }
 pub(super) struct Reopened {
+    pub admission: super::mandate::Admission,
     pub request: PurchaseRequest,
     pub reservation: ReservationRequest,
     pub acceptance: Acceptance,
@@ -146,6 +148,9 @@ fn publish_head(path: &Path, expected: Option<Word>, pin: Word) -> Result<()> {
 }
 
 pub(super) fn reopen(dir: &Path, read_only: bool) -> Result<Reopened> {
+    open(dir, read_only, false)
+}
+fn open(dir: &Path, read_only: bool, reserve_only: bool) -> Result<Reopened> {
     if !read_only
         && (dir.join("exit/claim.bin").try_exists()?
             || dir.join("timeout-claim.bin").try_exists()?)
@@ -169,7 +174,6 @@ pub(super) fn reopen(dir: &Path, read_only: bool) -> Result<Reopened> {
     {
         return Err("changed order or wallet".into());
     }
-    super::access::check(dir, reservation.plan.request.id)?;
     escrow::worker_descriptor(terms.payee_owner_root)?;
     if read(&dir.join("operator.pin"), 32)? != reservation.operator {
         return Err("operator changed".into());
@@ -199,6 +203,20 @@ pub(super) fn reopen(dir: &Path, read_only: bool) -> Result<Reopened> {
         buyer: terms.payer_refund_owner_root,
     };
     let amount = request.reservation()?;
+    let admission = super::mandate::reopen(
+        dir,
+        &request,
+        &reservation,
+        &order.socket,
+        &acceptance,
+        order.recovered,
+        order.mandate_pin,
+        if body == b"APPROVED" {
+            Some(inner.try_into()?)
+        } else {
+            None
+        },
+    )?;
     let progress = if body == b"APPROVED" {
         Progress::Approved(dreggference_node::paid_service::FundingSummary {
             scope,
@@ -216,6 +234,9 @@ pub(super) fn reopen(dir: &Path, read_only: bool) -> Result<Reopened> {
         order.funded_pin,
     )?;
     let (o, t) = codec::read_opening(dir, terms.max_ticks, terms.unit_price, terms.expiry_slot)?;
+    if escrow::verify_reserve_source(&pool, o.index, &terms)? != order.recovered {
+        return Err("buyer reserve amount differs from spent auction quote".into());
+    }
     if t != terms || pool.current_root() != o.root {
         return Err("funded order changed".into());
     }
@@ -224,7 +245,7 @@ pub(super) fn reopen(dir: &Path, read_only: bool) -> Result<Reopened> {
         if !market.contains(order.funded_pin)? {
             return Err("order outside accepted history".into());
         }
-        if !matches!(progress, Progress::Active(..)) {
+        if !reserve_only && !matches!(progress, Progress::Active(..)) {
             return Err("no completed controller record".into());
         }
     } else {
@@ -248,13 +269,14 @@ pub(super) fn reopen(dir: &Path, read_only: bool) -> Result<Reopened> {
         20,
     )?;
     let funding = dir.join("funded.pin");
-    if !funding.try_exists()? && matches!(progress, Progress::Approved(_)) {
+    if !read_only && !funding.try_exists()? && matches!(progress, Progress::Approved(_)) {
         close::retain(dir, "funded.pin", &order.funded_pin)?;
     }
     if read(&funding, 32)? != order.funded_pin {
         return Err("funding pin changed".into());
     }
     Ok(Reopened {
+        admission,
         request,
         reservation,
         acceptance,
@@ -308,4 +330,29 @@ mod tests {
         );
         Ok(())
     }
+}
+
+/// An inspection can read a funded reservation before the first inference,
+/// and cannot issue a lease, settle a tick or repair a missing checkpoint.
+pub(super) fn check_reserve(dir: &Path) -> Result<()> {
+    let buyer = open(dir, true, true)?;
+    let host = &buyer.admission.home;
+    let amount = buyer.request.reservation()?;
+    let report = serde_json::json!({
+        "operation":"funded_reservation",
+        "tier":format!("{:?}",super::tier()),
+        "recovered":buyer.recovered,
+        "ceiling":buyer.request.budget.min(super::workshop::EXPECTED_PROCEEDS),
+        "reserved":amount,
+        "change":buyer.recovered.checked_sub(amount).ok_or("invalid buyer change")?,
+        "capacity":buyer.request.max_ticks,
+        "price":buyer.request.unit_price,
+        "book_sha256":bs58::encode(super::mandate::book_id()?).into_string(),
+        "bushel_head":bs58::encode(host.bushel.log_head()).into_string(),
+        "anchor_head":bs58::encode(host.latch.head()).into_string(),
+        "authority":bs58::encode(buyer.admission.constraint).into_string(),
+        "evidence":bs58::encode(buyer.admission.pin).into_string(),
+    });
+    println!("{report}");
+    Ok(())
 }

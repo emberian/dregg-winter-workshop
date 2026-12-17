@@ -43,6 +43,7 @@ fn job_id(pk_hash: Word, nonce: &Word) -> Word {
 /// A quote needs a stable tender ID even when the buyer declines every bid.
 /// Only persist the signing material once the buyer commits to an order.
 pub(super) struct PendingKey {
+    pub(super) owner: ReceiptPqKey,
     seed: Zeroizing<Word>,
     nonce: Word,
     id: Word,
@@ -52,11 +53,23 @@ impl PendingKey {
     pub(super) fn new() -> Result<Self> {
         let seed =
             Zeroizing::new(draw_os_bytes::<32>().map_err(|_| "buyer key entropy unavailable")?);
-        let nonce = draw_os_bytes::<32>().map_err(|_| "buyer nonce entropy unavailable")?;
+        let mut owner_seed =
+            Zeroizing::new(draw_os_bytes::<32>().map_err(|_| "buyer mandate entropy unavailable")?);
+        let owner = ReceiptPqKey::from_xi(&owner_seed);
+        owner_seed.fill(0);
+        let nonce = owner.pk_hash();
         let id = job_id(ReceiptPqKey::from_xi(&seed).pk_hash(), &nonce);
-        Ok(Self { seed, nonce, id })
+        Ok(Self {
+            seed,
+            nonce,
+            id,
+            owner,
+        })
     }
 
+    pub(super) fn delegate(&self) -> ReceiptPqKey {
+        ReceiptPqKey::from_xi(&self.seed)
+    }
     pub(super) fn id(&self) -> Word {
         self.id
     }
@@ -86,7 +99,7 @@ pub(super) fn create(dir: &Path) -> Result<Word> {
     Ok(id)
 }
 
-fn signer(dir: &Path, id: Word) -> Result<(ReceiptPqKey, Word)> {
+pub(super) fn signer(dir: &Path, id: Word) -> Result<(ReceiptPqKey, Word)> {
     let mut file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -111,6 +124,7 @@ fn signer(dir: &Path, id: Word) -> Result<(ReceiptPqKey, Word)> {
     Ok((key, nonce))
 }
 
+#[cfg(test)]
 pub(super) fn check(dir: &Path, id: Word) -> Result<()> {
     signer(dir, id).map(|_| ())
 }

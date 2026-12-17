@@ -46,7 +46,7 @@ fn is_iroh(path: &Path) -> Result<bool, String> {
     Ok(false)
 }
 
-fn endpoints(directory: &Path) -> Result<Vec<(PathBuf, WorkerPin)>, String> {
+pub(super) fn endpoints(directory: &Path) -> Result<Vec<(PathBuf, WorkerPin)>, String> {
     let mut input = String::new();
     File::open(directory)
         .map_err(|e| e.to_string())?
@@ -311,7 +311,7 @@ pub(super) fn select(
         .ok_or_else(|| "missing award".into())
 }
 
-fn check_selection(r: &ReservationRequest) -> Result<(), String> {
+pub(super) fn check_selection(r: &ReservationRequest) -> Result<(), String> {
     check_tender(&r.plan.request)?;
     let [lease] = r.plan.leases.as_slice() else {
         return Err("expected one whole lease".into());
