@@ -116,6 +116,7 @@ import PanZk.Zkvm.ThreeStageFold
 import PanZk.Zkvm.TreeSound
 import PanZk.Zkvm.StraightlineIvcReduction
 import PanZk.Zkvm.SheetpanStepSound
+import PanZk.Zkvm.ScopedSheetpan
 import PanZk.Zkvm.SortedGapNft
 import PanZk.Zkvm.SortedGapNftSlabEmit
 import PanZk.Zkvm.SemVmRegionsEmit
