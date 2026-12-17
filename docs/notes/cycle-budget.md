@@ -59,6 +59,58 @@ seven-bit cut are occupied. This costs 93,264 bytes of symbols and
 describes possible indices, without assuming a particular Fiat–Shamir
 transcript generates them.
 
+## Other registrations: measured
+
+The frame above is for a chain over a 27-variable table. A registration
+over a 28-variable table (`Size::Wide`, and every tree: a leaf, a Step and
+a Join key) has Merkle heights 20, 17 and 14, so the variable part of the
+bound above becomes 93,264 + 48 (1,172 + 911 + 650) = 224,448 bytes, 12,528
+more. Its fixed terms have not been recomputed, so no sharp frame is stated
+for it; the measured receipts are below.
+
+Measured on hbox from the integrator's test build of the tree synced at
+07:25 on 2026-12-17, `DSIG_THREADS=4`, one test at a time, with the box at
+a load average of 38 to 77 on 24 threads. The times are therefore upper
+readings, not a quiet-box measurement; bytes, rows and memory do not depend
+on load. Peak memory is of the whole test process.
+
+| Registration | Key | Prove | Verify | Receipt bytes | Peak memory |
+|---|---|---:|---:|---:|---:|
+| Chain, 27 variables (mixer) | leaf | 1.8 s | 0.07 s mean | 309,848 | 0.72 GB |
+| | Step | 4.8 to 5.1 s | | 309,832 to 310,176 | |
+| Chain, 28 variables (mixer) | leaf | 5.1 s | 0.12 s mean | 342,384 | 1.23 GB |
+| | Step | 9.1 to 10.8 s | | 341,200 to 345,408 | |
+| Tree, 28 variables (payments) | leaf | 4.0 s | 0.12 s | 344,696 | 1.43 GB |
+| | Step | 8.9 to 10.9 s | 0.17 to 0.18 s | 346,376 to 351,272 | |
+| | Join | 21.4 to 22.9 s | 0.21 s | 348,360 to 351,704 | |
+
+The chain rows are `dsig-sheetpan` test `cycle`
+(`mixer_cycle_from_constant_leaf` and its `_wide` twin); the tree rows are
+`panzk-zkvm` test `cycle_merge`, three payment histories joined into one
+receipt that a fresh receiver accepts. A receipt has the same length at
+every depth of a tree. A Join verifies two children and folds three times,
+and costs a little over twice a Step.
+
+Keccak rows of each key, from `Cycle::hash_rows` (the Merkle-path rows are
+reserved for every key of a registration, whether it verifies a child or
+not):
+
+| Registration | Rows | Merkle paths | Transcript calls | Free |
+|---|---:|---:|---:|---:|
+| Chain, 27 variables, Step | 8,192 | 5,092 | 1,372 | 1,727 |
+| Chain, 28 variables, Step | 16,384 | 5,307 | 1,390 | 9,686 |
+| Tree, Step | 16,384 | 10,614 | 1,440 | 4,329 |
+| Tree, Join | 16,384 | 10,614 | 3,046 | 2,723 |
+
+One opening at 28 variables takes 5,307 rows: 87 draws, each ten leaf
+blocks and 51 path nodes. A tree's table has 83,738,624 of its 2^28 bits
+free; a 27-variable chain has 43,442,176 of 2^27 free.
+
+Nodes proved without their own opening and opened together
+(`Cycle::bundle`, `panzk-zkvm` test `cycle_bundle`): two Steps of the
+payment tree are 536,624 bytes with one opening of 358,592 bytes, against
+697,648 bytes as two receipts; a receiver decides the bundle in 0.34 s.
+
 ## Reproduce
 
 `cargo test --locked -p panzk-zkvm --test cycle_payment -- --nocapture`

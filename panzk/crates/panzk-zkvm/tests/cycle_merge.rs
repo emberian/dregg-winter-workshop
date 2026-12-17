@@ -16,8 +16,8 @@
 //! DSIG_THREADS=4 RAYON_NUM_THREADS=4 cargo test --locked -p panzk-zkvm --test cycle_merge -- --nocapture
 //! ```
 //!
-//! Wall time, peak memory and receipt bytes are printed by the test. They
-//! are recorded in docs/notes/cycle-budget.md once measured on hbox.
+//! Wall time, receipt bytes, the table's segments and each key's Keccak
+//! rows are printed by the test and recorded in docs/notes/cycle-budget.md.
 use dsig_sheetpan::StepError;
 use dsig_sheetpan::transition::join::prefix::{Count, Cycle, Digest, Program};
 use panzk_zkvm::word_ivc::cycle::{PAYMENT_WPRG, StepProgram};
