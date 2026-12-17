@@ -265,6 +265,7 @@ certcall-response	panzk-zkvm	test:witnessed_response	-	the_fixture_response_body
 certcall-response	panzk-zkvm	lib	-	witnessed_response::	light	-	-
 toolcalls	keygate-witness	test:tool_call	-	-	heavy	-	--nocapture
 toolcalls	dreggference-node	test:open_agent_tool_episode	-	-	heavy	-	--nocapture
+toolcalls	dreggference-node	lib	-	toolcall_episode::	heavy	-	--nocapture
 mesh-market	dreggference-node	test:market_pool5	-	market_settles_on_pool5_deposit_retain_onward_and_withdraw	heavy	-	--ignored --nocapture --exact
 sp-leaf	dsig-sheetpan	test:cycle	-	mixer_cycle_from_stated_leaves	light	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--nocapture
 ethlc	panzk-zkvm	test:eth_light_step	-	recorded_mainnet_bootstraps_and_updates_prove_one_by_one	light	DSIG_THREADS=4	--nocapture

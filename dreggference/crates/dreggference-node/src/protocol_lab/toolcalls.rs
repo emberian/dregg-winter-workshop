@@ -24,6 +24,9 @@
 //!   response, and a fresh receiver's verdict ([`keygate_witness::verify_call`]).
 //! - `journal`: every record so far, refusals included, in order.
 //! - `reset`: a new desk (empty meters and journal) and a new run.
+//! - `episode` (`mail`, `scope`, `cap`, `beacon`): an operatorless agent's episode of tool calls,
+//!   from genesis under a plan the visitor narrows to a fresh receiver's verdict
+//!   ([`super::toolcall_episode`]).
 //!
 //! The era of a call is the bench's era. The notary's seat runs in this process: a receiver pins
 //! the seat key digests the reply names, which here only shows the check; a deployment pins seats
@@ -275,8 +278,14 @@ fn status(b: &Bench, lab: &Lab) -> Value {
 /// `POST /v1/lab/toolcalls/step`.
 pub fn handle_step(body: &Value) -> (u16, Value) {
     let Some(action) = str_field(body, "action") else {
-        return bad_request("missing \"action\" (status | call | journal | reset)");
+        return bad_request("missing \"action\" (status | call | journal | reset | episode)");
     };
+    if action == "episode" {
+        return match super::toolcall_episode::episode(body) {
+            Ok(v) => (200, v),
+            Err(e) => bad_request(e),
+        };
+    }
     let b = grants::bench();
     let mut guard = match lab(&b) {
         Ok(g) => g,
@@ -297,6 +306,6 @@ pub fn handle_step(body: &Value) -> (u16, Value) {
             Ok(v) => (200, v),
             Err(e) => bad_request(e),
         },
-        other => bad_request(format!("unknown action {other:?} (status | call | journal | reset)")),
+        other => bad_request(format!("unknown action {other:?} (status | call | journal | reset | episode)")),
     }
 }
