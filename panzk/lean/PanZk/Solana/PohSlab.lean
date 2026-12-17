@@ -532,4 +532,13 @@ theorem verify_of_receipts : ∀ {s : Bytes} {es : List Entry} {xss : List (List
   | _, [], _ :: _, h => nomatch h
   | _, _ :: _, [], h => nomatch h
 
+/-- **What the receipts give the bank.** Receipts for every entry from the parent's last
+blockhash, and the slot rules on the entries' structure (`ticksOk`, a check of `num_hashes` and
+which entries are ticks): the slot's entries give its bank the hash they end at as last blockhash
+(`Poh.slot_last`: its last tick's), and their signature count. -/
+theorem gives_of_receipts {r : Regime} {p : Bytes} {es : List Entry} {xss : List (List Receipt)}
+    (h : SlotReceipts p es xss) (ticks : ticksOk r es = true) {n : UInt64}
+    (count : n.toNat = signatureCount es) : Gives r p es (final p es) n :=
+  ⟨by simp [SlotOk, verify_of_receipts h, ticks], rfl, count⟩
+
 end PanZk.Solana.PohSlab
