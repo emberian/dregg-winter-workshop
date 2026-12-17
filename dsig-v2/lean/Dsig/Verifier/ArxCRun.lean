@@ -26,7 +26,7 @@ namespace Dsig.Verifier.ArxCRun
 
 open Dsig.Piop Dsig.Piop.Twist CommRingOps LawfulCommRing
 open Dsig.Verifier.ArxCSound
-open Dsig.Verifier.ArxCLag (getD_cur getD_old pre_congr)
+open Dsig.Verifier.ArxCLag (getD_cur getD_old pre_congr lagList lagList_pw pwOf_eq)
 
 set_option autoImplicit false
 
@@ -348,7 +348,71 @@ theorem eqVec_eq (t : Tok env) (xb yb n : UInt64) (hn : n.toNat < 2 ^ 32)
   exact mul_one _
 
 
-#assert_std_axioms eqTerm_eq eqPoints_snoc eqFrom_eq eqVec_eq top_eq getD_flatMap pins_eq draws_eq recvs_eq loop_inv cubicRounds_eq pointOf_eq
+/-! ## The outer zerocheck's first pushes -/
+
+variable (env) in
+/-- Challenge `i` in the order drawn. -/
+def chAt (i : Nat) : F := env.ch.getD i zero
+
+variable (env) in
+/-- What `outer` pushes before its tables, from a state with nothing drawn or received: `τ`
+(`d` pinned coordinates, then `V - d` challenges), `α`, the skip message's 128 values, `λ`. -/
+def headList (d V : Nat) : List F :=
+  (List.range d).map env.pinPt ++ (List.range (V - d)).map (chAt env) ++ [chAt env (V - d)]
+    ++ msgK env 128 (V - d + 1) 0 ++ [chAt env (V - d + 1)]
+
+theorem headList_length (d V : Nat) (h : d ≤ V) : (headList env d V).length = V + 130 := by
+  simp [headList, msgK]; omega
+
+/-- **`τ`, `α`, the skip message and `λ`.** -/
+theorem head_eq (t0 : Tok env) (h0 : t0.d = 0 ∧ t0.n = 0) (d V : UInt64) (hdV : d ≤ V) :
+    ArxC.Ops.draw (H := Model env) (ArxC.Ops.recv (H := Model env) (ArxC.Ops.draw (H := Model env)
+      (ArxC.loop (V - d) (fun (t' : Tok env) _ => ArxC.Ops.draw (H := Model env) t') 0
+        (ArxC.pushAll (H := Model env) t0 d fun _ i => ArxC.Ops.pinPt i))) 0 128)
+      = (⟨t0.s ++ headList env d.toNat V.toNat, V.toNat - d.toNat + 2, 1, t0.ok⟩ : St F) := by
+  have hsub : (V - d).toNat = V.toNat - d.toNat := UInt64.toNat_sub_of_le _ _ hdV
+  rw [pins_eq, draws_eq]
+  simp only [draw_def, recv_def, hsub, h0.1, h0.2, Nat.zero_add, UInt64.reduceToNat]
+  simp only [St.mk.injEq, and_true]
+  simp only [headList, chAt, msgK, List.append_assoc]
+  rfl
+
+
+/-! ## `Q(λ)` -/
+
+section qlam
+
+open Dsig.Compiler.ArxSkipSound (E qAt)
+
+/-- **The compiled `Q(λ)` is `ArxSkipSound.qAt`**: on a list whose entries `al + 1 + i` are the
+skip message's values and which ends in `lagTab`'s table at `z` (from `lg`), the sum
+`Σ_{i<128} sent_i pw_i` the receiver forms is `qAt msg z`, the receiver's claim of
+`ArxSkipSound.skipRun`, when the environment's skip points are `ArxSkip.skipPoint`. -/
+theorem qlam_eq (env : Env E) (hs : env.skipPt = Dsig.Compiler.ArxSkip.skipPoint) (t : Tok env) (S : List E)
+    (z : E) (msg : List E) (al lg : UInt64) (ht : t.s = S ++ lagList env z) (hlg : lg.toNat = S.length)
+    (hS : S.length + 1027 < 2 ^ 64) (hal : al.toNat + 129 ≤ S.length)
+    (hmsg : ∀ i, i < 128 → S.getD (al.toNat + 1 + i) zero = msg.getD i zero) :
+    (ArxC.sum (H := Model env) 128 (fun i => ArxC.Ops.mul (ArxC.Ops.get t (al + 1 + i))
+      (ArxC.Ops.get t (lg + ArxC.lagPW + i))) : E) = qAt msg z := by
+  rw [sum_eq]
+  unfold qAt
+  refine sumTo_congr _ fun i hi => ?_
+  have hi' : i < 128 := by simpa using hi
+  simp only [mul_def, get_def]
+  have h1 : (al + 1 + UInt64.ofNat i).toNat = al.toNat + 1 + i := by
+    rw [u_add (by rw [u_add (by simp; omega), u_ofNat (by omega)]; simp; omega), u_add (by simp; omega),
+      u_ofNat (by omega)]; simp
+  have h2 : (lg + ArxC.lagPW + UInt64.ofNat i).toNat = S.length + 899 + i := by
+    unfold ArxC.lagPW
+    rw [u_add (by rw [u_add (by simp; omega), u_ofNat (by omega)]; simp; omega), u_add (by simp; omega),
+      u_ofNat (by omega), hlg]; simp
+  rw [h1, h2, ht, getD_old _ _ _ (by omega), hmsg i hi',
+    show S ++ lagList env z = S ++ lagList env z ++ [] by simp, lagList_pw S [] z i hi', pwOf_eq env hs z i hi']
+
+end qlam
+
+
+#assert_std_axioms head_eq qlam_eq eqTerm_eq eqPoints_snoc eqFrom_eq eqVec_eq top_eq getD_flatMap pins_eq draws_eq recvs_eq loop_inv cubicRounds_eq pointOf_eq
   pow_eq onePlus_eq
 
 end Dsig.Verifier.ArxCRun
