@@ -20,8 +20,10 @@ computed from height `h` by `layers[h]`. In the numbering of the GKR prover (`j 
   values when the circuit is proved on its own.
 
 `Holds c input` is `input 0 = 1` and every zero check vanishes; `WF` is what the loader relies
-on (index ranges, one wires). `replicate n c` lays `n` copies side by side and `replicate_holds`
-shows that the batch holds exactly when every copy holds on its own block.
+on (index ranges, one wires). `stack n c lg` lays `n` copies in power-of-two blocks, copy `i`'s
+index `w` at height `h` at `w + 2 ^ (lg h) * i`, each copy with its own one; `stack_holds` shows
+that the batch, with every copy's slot `0` pinned to one, holds exactly when every copy holds on
+its own block. The prover uses `lg = c.lgStride`, `⌈log2⌉` of each height's stride.
 
 ## Byte format (`encode`), all integers little-endian
 
@@ -43,7 +45,8 @@ nPub       u32, then nPub × u32 input slots
 Entries of a layer come wire by wire (`out` ascending) and, within a wire, in term order; the
 loader may sort and merge them. Every coefficient is the canonical residue below `q`. Input
 indices (`left`, `right` of GKR layer `D - 1`) are slot numbers, with slot `0` the one; the prover
-places slot `0` at the commitment's pad boundary and offsets every input index by it.
+lays each copy's input block (slot `0` its one) in the committed vector as described in
+`dsig-circle-p256/src/sidecar.rs`.
 
 `fnv1a64` (FNV-1a, 64-bit) is the digest the emitter pins.
 -/
@@ -146,16 +149,40 @@ instance (c : QCircuit q) : Decidable c.WF := by
 
 end QCircuit
 
-/-! ## Batching: `n` copies side by side -/
+/-! ## Batching: `n` copies in power-of-two blocks
 
-/-- Copy `i` of index `w` at a height of `stride` wires: wire `0` is shared, the others of copy
-`i` follow those of copies `0 .. i - 1`. -/
-def shiftIdx (stride i w : Nat) : Nat := if w = 0 then 0 else w + i * (stride - 1)
+At height `h` copy `i` occupies the block of `2 ^ lg h` indices starting at `2 ^ (lg h) * i`, so
+an index is a copy number above `lg h` low bits. Each copy keeps its own one: slot `0` of its
+input block, and wire `0` of its block at every height. -/
 
-def Term.shift {q : Nat} (stride i : Nat) (t : Term q) : Term q :=
-  ⟨shiftIdx stride i t.left, shiftIdx stride i t.right, t.coeff⟩
+/-- `⌈log2 n⌉`: the least `k` with `n ≤ 2 ^ k`. -/
+def clog2 (n : Nat) : Nat := if n ≤ 1 then 0 else Nat.log2 (n - 1) + 1
 
-section Replicate
+theorem le_two_pow_clog2 (n : Nat) : n ≤ 2 ^ clog2 n := by
+  unfold clog2
+  split
+  · simp only [Nat.pow_zero]; omega
+  · have := Nat.lt_log2_self (n := n - 1); omega
+
+theorem clog2_le {n k : Nat} (h : n ≤ 2 ^ k) : clog2 n ≤ k := by
+  unfold clog2
+  split
+  · omega
+  · have := (Nat.log2_lt (n := n - 1) (k := k) (by omega)).2 (by omega); omega
+
+#guard clog2 3343 == 12
+#guard clog2 4096 == 12
+#guard clog2 4097 == 13
+#guard clog2 1 == 0
+#guard clog2 0 == 0
+
+/-- Index `w` of copy `i` in blocks of `2 ^ lg`. -/
+def stackIdx (lg i w : Nat) : Nat := w + 2 ^ lg * i
+
+def Term.stack {q : Nat} (lg i : Nat) (t : Term q) : Term q :=
+  ⟨stackIdx lg i t.left, stackIdx lg i t.right, t.coeff⟩
+
+section Stack
 
 variable {q : Nat} [NeZero q]
 
@@ -191,34 +218,40 @@ theorem le_maxRef_of {l : Layer q} {ts : List (Term q)} (hts : ts ∈ l.wires �
 For a circuit satisfying `WF` this is `sizeAt h`. -/
 def QCircuit.stride (c : QCircuit q) (h : Nat) : Nat := max (c.sizeAt h) ((c.layerAt h).maxRef + 1)
 
-/-- Every layer's wire `0` is the one. -/
-def QCircuit.OneWires (c : QCircuit q) : Prop :=
-  ∀ h, h < c.layers.length → (c.layerAt h).wires.head? = some [oneTerm]
+/-- The prover's block sizes: `⌈log2⌉` of each height's stride. -/
+def QCircuit.lgStride (c : QCircuit q) (h : Nat) : Nat := clog2 (c.stride h)
+
+theorem lgStride_spec (c : QCircuit q) (h : Nat) : c.stride h ≤ 2 ^ c.lgStride h :=
+  le_two_pow_clog2 _
 
 /-- `l` padded with empty wires to length `k`. -/
 def padTo (k : Nat) (l : List (List (Term q))) : List (List (Term q)) := l ++ List.replicate (k - l.length) []
 
-/-- `n` copies of a layer reading `sb` wires per copy and computing `so` wires per copy: the
-shared one wire, then each copy's other wires (padded to `so - 1`); each copy's zero checks. -/
-def replicateLayer (n : Nat) (l : Layer q) (sb so : Nat) : Layer q :=
-  { wires := [oneTerm] :: (List.range n).flatMap (fun i => (padTo (so - 1) (l.wires.drop 1)).map (·.map (Term.shift sb i)))
-    checks := (List.range n).flatMap (fun i => l.checks.map (·.map (Term.shift sb i))) }
+theorem padTo_getD (k : Nat) (l : List (List (Term q))) (w : Nat) : (padTo k l).getD w [] = l.getD w [] := by
+  simp only [padTo, List.getD_eq_getElem?_getD]
+  by_cases hl : w < l.length
+  · rw [List.getElem?_append_left hl]
+  · rw [List.getElem?_append_right (by omega), List.getElem?_replicate, List.getElem?_eq_none (by omega)]
+    split <;> rfl
 
-/-- **`n` copies of `c` side by side.** Input slot `0` and wire `0` of every height are shared;
-copy `i` of the other indices at height `h` is offset by `i (stride h - 1)`, so copy `i`
-occupies input slots `1 + i (inSize - 1) .. (i + 1) (inSize - 1)` when `c` satisfies `WF`.
-Its linked bits are `linkRange` offset the same way (the field names copy `0`'s), and `pubBits`
-lists every copy's. -/
-def replicate (n : Nat) (c : QCircuit q) : QCircuit q :=
-  { inSize := 1 + n * (c.stride 0 - 1)
-    layers := (List.range c.layers.length).map fun h =>
-      replicateLayer n (c.layerAt h) (c.stride h) (c.stride (h + 1))
+/-- `n` copies of a layer reading blocks of `2 ^ lb` wires and computing blocks of `2 ^ lo`. -/
+def stackLayer (n : Nat) (l : Layer q) (lb lo : Nat) : Layer q :=
+  { wires := (List.range n).flatMap fun i => (padTo (2 ^ lo) l.wires).map (·.map (Term.stack lb i))
+    checks := (List.range n).flatMap fun i => l.checks.map (·.map (Term.stack lb i)) }
+
+/-- **`n` copies of `c` in power-of-two blocks.** Copy `i`'s index `w` at height `h` is
+`w + 2 ^ (lg h) * i`; each copy keeps its own one (slot `0` of its input block, wire `0` of its
+block at every height). `linkRange` names copy `0`'s linked bits, and `pubBits` lists every
+copy's. -/
+def stack (n : Nat) (c : QCircuit q) (lg : Nat → Nat) : QCircuit q :=
+  { inSize := n * 2 ^ lg 0
+    layers := (List.range c.layers.length).map fun h => stackLayer n (c.layerAt h) (lg h) (lg (h + 1))
     linkRange := c.linkRange
-    pubBits := (List.range n).flatMap fun i => c.pubBits.map (shiftIdx (c.stride 0) i) }
+    pubBits := (List.range n).flatMap fun i => c.pubBits.map (stackIdx (lg 0) i) }
 
 /-- The input copy `i` sees. -/
-def block (c : QCircuit q) (i : Nat) (input : Nat → Fin q) : Nat → Fin q :=
-  fun s => input (shiftIdx (c.stride 0) i s)
+def sblock (_c : QCircuit q) (lg : Nat → Nat) (i : Nat) (input : Nat → Fin q) : Nat → Fin q :=
+  fun s => input (stackIdx (lg 0) i s)
 
 theorem getD_flatMap_range {α : Type} (f : Nat → List α) (k : Nat) (hf : ∀ i, (f i).length = k)
     (d : α) : ∀ (n i j : Nat), i < n → j < k → ((List.range n).flatMap f).getD (i * k + j) d = (f i).getD j d
@@ -242,19 +275,19 @@ theorem getD_flatMap_range {α : Type} (f : Nat → List α) (k : Nat) (hf : ∀
       rw [List.getElem?_append_right (by rw [hl]; omega), hl]
       simp
 
-theorem sumTerms_shift (V V' : Nat → Fin q) (stride i : Nat)
-    (hV : ∀ w, w < stride → V' (shiftIdx stride i w) = V w) :
-    ∀ ts : List (Term q), (∀ t ∈ ts, t.left < stride ∧ t.right < stride) →
-      sumTerms V' (ts.map (Term.shift stride i)) = sumTerms V ts
+theorem sumTerms_stack (V V' : Nat → Fin q) (lg i B : Nat)
+    (hV : ∀ w, w < B → V' (stackIdx lg i w) = V w) :
+    ∀ ts : List (Term q), (∀ t ∈ ts, t.left < B ∧ t.right < B) →
+      sumTerms V' (ts.map (Term.stack lg i)) = sumTerms V ts
   | [], _ => rfl
   | t :: ts, h => by
-    simp only [List.map_cons, sumTerms_cons, Term.shift]
+    simp only [List.map_cons, sumTerms_cons, Term.stack]
     have ht := h t (List.mem_cons_self ..)
-    rw [hV _ ht.1, hV _ ht.2, sumTerms_shift V V' stride i hV ts (fun t' h' => h t' (List.mem_cons_of_mem _ h'))]
+    rw [hV _ ht.1, hV _ ht.2, sumTerms_stack V V' lg i B hV ts (fun t' h' => h t' (List.mem_cons_of_mem _ h'))]
 
-theorem replicate_layerAt (n : Nat) (c : QCircuit q) {h : Nat} (hh : h < c.layers.length) :
-    (replicate n c).layerAt h = replicateLayer n (c.layerAt h) (c.stride h) (c.stride (h + 1)) := by
-  simp [QCircuit.layerAt, replicate, List.getD_eq_getElem?_getD, hh]
+theorem stack_layerAt (n : Nat) (c : QCircuit q) (lg : Nat → Nat) {h : Nat} (hh : h < c.layers.length) :
+    (stack n c lg).layerAt h = stackLayer n (c.layerAt h) (lg h) (lg (h + 1)) := by
+  simp [QCircuit.layerAt, stack, List.getD_eq_getElem?_getD, hh]
 
 theorem terms_lt_stride (c : QCircuit q) (h : Nat) {ts : List (Term q)}
     (hts : ts ∈ (c.layerAt h).wires ∨ ts ∈ (c.layerAt h).checks) :
@@ -263,92 +296,78 @@ theorem terms_lt_stride (c : QCircuit q) (h : Nat) {ts : List (Term q)}
   have := le_maxRef_of hts ht
   simp only [QCircuit.stride]; omega
 
-/-- Values of copy `i` in the batch are the values of `c` on block `i`. -/
-theorem replicate_val (n : Nat) (c : QCircuit q) (hone : c.OneWires) (input : Nat → Fin q) {i : Nat}
-    (hi : i < n) : ∀ h, h ≤ c.layers.length → ∀ w, w < c.stride h →
-      (replicate n c).val input h (shiftIdx (c.stride h) i w) = c.val (block c i input) h w
-  | 0, _, w, _ => rfl
+/-- **Values of copy `i` in the batch are the values of `c` on block `i`**, at every index of
+its block of every height (indices past `c`'s own wires read `0` in both). -/
+theorem stack_val (n : Nat) (c : QCircuit q) (lg : Nat → Nat) (hlg : ∀ h, c.stride h ≤ 2 ^ lg h)
+    (input : Nat → Fin q) {i : Nat} (hi : i < n) :
+    ∀ h, h ≤ c.layers.length → ∀ w, w < 2 ^ lg h →
+      (stack n c lg).val input h (stackIdx (lg h) i w) = c.val (sblock c lg i input) h w
+  | 0, _, _, _ => rfl
   | h + 1, hh, w, hw => by
     have hlt : h < c.layers.length := hh
-    have ih := replicate_val n c hone input hi h (Nat.le_of_lt hlt)
+    have ih := stack_val n c lg hlg input hi h (Nat.le_of_lt hlt)
     simp only [QCircuit.val]
-    rw [replicate_layerAt n c hlt]
-    simp only [replicateLayer]
-    have hS : c.sizeAt (h + 1) = (c.layerAt h).wires.length := rfl
-    have hs0 : 0 < c.stride h := by simp only [QCircuit.stride]; omega
-    by_cases hw0 : w = 0
-    · subst hw0
-      have h0 : (c.layerAt h).wires.getD 0 [] = [oneTerm] := by
-        have := hone h hlt
-        cases e : (c.layerAt h).wires with
-        | nil => rw [e] at this; simp at this
-        | cons a l => rw [e] at this; simp at this; simp [this]
-      have e0 := ih 0 hs0
-      simp only [shiftIdx, ite_true] at e0
-      simp only [shiftIdx, ite_true, List.getD_cons_zero, h0, sumTerms_cons, sumTerms_nil, oneTerm, e0]
-    · have hle : (c.layerAt h).wires.length ≤ c.stride (h + 1) := by
-        simp only [QCircuit.stride] at *; omega
-      have hw' : w - 1 < c.stride (h + 1) - 1 := by omega
-      have hidx : shiftIdx (c.stride (h + 1)) i w = (i * (c.stride (h + 1) - 1) + (w - 1)) + 1 := by
-        simp only [shiftIdx, hw0, ite_false]; omega
-      rw [hidx]
-      have hlen : ∀ i, ((padTo (c.stride (h + 1) - 1) ((c.layerAt h).wires.drop 1)).map
-          (·.map (Term.shift (c.stride h) i))).length = c.stride (h + 1) - 1 := by
-        intro i; simp [padTo]; omega
-      have hflat := getD_flatMap_range
-        (fun i => (padTo (c.stride (h + 1) - 1) ((c.layerAt h).wires.drop 1)).map (·.map (Term.shift (c.stride h) i)))
-        (c.stride (h + 1) - 1) hlen [] n i (w - 1) hi hw'
-      rw [List.getD_cons_succ, hflat]
-      have hpad : (padTo (c.stride (h + 1) - 1) ((c.layerAt h).wires.drop 1)).getD (w - 1) [] =
-          (c.layerAt h).wires.getD w [] := by
-        simp only [padTo, List.getD_eq_getElem?_getD]
-        by_cases hl : w - 1 < ((c.layerAt h).wires.drop 1).length
-        · rw [List.getElem?_append_left hl, List.getElem?_drop]; congr 2; omega
-        · rw [List.getElem?_append_right (by omega), List.getElem?_replicate]
-          have : (c.layerAt h).wires[w]? = none := List.getElem?_eq_none (by simp at hl; omega)
-          rw [this]; split <;> rfl
-      have hmap : ((padTo (c.stride (h + 1) - 1) ((c.layerAt h).wires.drop 1)).map
-          (·.map (Term.shift (c.stride h) i))).getD (w - 1) [] =
-          ((c.layerAt h).wires.getD w []).map (Term.shift (c.stride h) i) := by
-        rw [← hpad]; simp only [List.getD_eq_getElem?_getD, List.getElem?_map]
-        cases (padTo (c.stride (h + 1) - 1) ((c.layerAt h).wires.drop 1))[w - 1]? <;> rfl
-      rw [hmap]
-      apply sumTerms_shift _ _ _ _ ih
-      by_cases hm : w < (c.layerAt h).wires.length
-      · apply terms_lt_stride c h (Or.inl ?_)
+    rw [stack_layerAt n c lg hlt]
+    simp only [stackLayer]
+    have hle : (c.layerAt h).wires.length ≤ 2 ^ lg (h + 1) := by
+      have := hlg (h + 1); simp only [QCircuit.stride, QCircuit.sizeAt] at this; omega
+    have hlen : ∀ i, ((padTo (2 ^ lg (h + 1)) (c.layerAt h).wires).map
+        (·.map (Term.stack (lg h) i))).length = 2 ^ lg (h + 1) := by
+      intro i; simp [padTo]; omega
+    have hflat := getD_flatMap_range _ _ hlen [] n i w hi hw
+    have hidx : stackIdx (lg (h + 1)) i w = i * 2 ^ lg (h + 1) + w := by
+      unfold stackIdx; rw [Nat.add_comm, Nat.mul_comm]
+    rw [hidx, hflat]
+    have hmap : ((padTo (2 ^ lg (h + 1)) (c.layerAt h).wires).map (·.map (Term.stack (lg h) i))).getD w [] =
+        ((c.layerAt h).wires.getD w []).map (Term.stack (lg h) i) := by
+      rw [← padTo_getD (2 ^ lg (h + 1)) (c.layerAt h).wires w]
+      simp only [List.getD_eq_getElem?_getD, List.getElem?_map]
+      cases (padTo (2 ^ lg (h + 1)) (c.layerAt h).wires)[w]? <;> rfl
+    rw [hmap]
+    apply sumTerms_stack _ _ _ _ _ ih
+    intro t ht
+    by_cases hm : w < (c.layerAt h).wires.length
+    · have hmem : (c.layerAt h).wires.getD w [] ∈ (c.layerAt h).wires := by
         rw [List.getD_eq_getElem?_getD, List.getElem?_eq_getElem hm]; exact List.getElem_mem _
-      · rw [List.getD_eq_getElem?_getD, List.getElem?_eq_none (by omega)]; intro t ht; simp at ht
+      have := terms_lt_stride c h (Or.inl hmem) t ht
+      have := hlg h
+      omega
+    · rw [List.getD_eq_getElem?_getD, List.getElem?_eq_none (by omega)] at ht; simp at ht
 
-/-- **Batching is free**: `n ≥ 1` copies hold together exactly when each copy holds on its own
-block of the input. The one hypothesis, `OneWires`, holds of every compiled circuit
-(`compile_oneWires`). -/
-theorem replicate_holds (n : Nat) (hn : 0 < n) (c : QCircuit q) (hone : c.OneWires) (input : Nat → Fin q) :
-    (replicate n c).Holds input ↔ ∀ i, i < n → c.Holds (block c i input) := by
-  have hlen : (replicate n c).layers.length = c.layers.length := by simp [replicate]
+/-- **Copies in blocks hold together exactly when each holds on its block**, given each copy's
+one is pinned (the prover's linear claim pins slot `0` of every input block to `1`). -/
+theorem stack_holds (n : Nat) (hn : 0 < n) (c : QCircuit q) (lg : Nat → Nat)
+    (hlg : ∀ h, c.stride h ≤ 2 ^ lg h) (input : Nat → Fin q) :
+    ((stack n c lg).Holds input ∧ ∀ i, i < n → input (stackIdx (lg 0) i 0) = 1) ↔
+      ∀ i, i < n → c.Holds (sblock c lg i input) := by
+  have hlen : (stack n c lg).layers.length = c.layers.length := by simp [stack]
   have key : ∀ i, i < n → ∀ h, h < c.layers.length → ∀ chk ∈ (c.layerAt h).checks,
-      sumTerms ((replicate n c).val input h) (chk.map (Term.shift (c.stride h) i)) =
-        sumTerms (c.val (block c i input) h) chk := by
+      sumTerms ((stack n c lg).val input h) (chk.map (Term.stack (lg h) i)) =
+        sumTerms (c.val (sblock c lg i input) h) chk := by
     intro i hi h hh chk hc
-    exact sumTerms_shift _ _ _ _ (replicate_val n c hone input hi h (Nat.le_of_lt hh)) _
-      (terms_lt_stride c h (Or.inr hc))
+    refine sumTerms_stack _ _ _ _ _ (stack_val n c lg hlg input hi h (Nat.le_of_lt hh)) _ fun t ht => ?_
+    have := terms_lt_stride c h (Or.inr hc) t ht
+    have := hlg h
+    omega
   constructor
-  · rintro ⟨h1, hc⟩ i hi
-    refine ⟨by simpa [block, shiftIdx] using h1, fun h hh chk hchk => ?_⟩
+  · rintro ⟨⟨_, hc⟩, hones⟩ i hi
+    refine ⟨hones i hi, fun h hh chk hchk => ?_⟩
     rw [← key i hi h hh chk hchk]
     apply hc h (by rw [hlen]; exact hh)
-    rw [replicate_layerAt n c hh]
-    simp only [replicateLayer, List.mem_flatMap, List.mem_range, List.mem_map]
+    rw [stack_layerAt n c lg hh]
+    simp only [stackLayer, List.mem_flatMap, List.mem_range, List.mem_map]
     exact ⟨i, hi, chk, hchk, rfl⟩
   · intro hall
-    refine ⟨by simpa [block, shiftIdx] using (hall 0 hn).1, fun h hh chk hchk => ?_⟩
+    refine ⟨⟨by simpa [sblock, stackIdx] using (hall 0 hn).1, fun h hh chk hchk => ?_⟩,
+      fun i hi => (hall i hi).1⟩
     rw [hlen] at hh
-    rw [replicate_layerAt n c hh] at hchk
-    simp only [replicateLayer, List.mem_flatMap, List.mem_range, List.mem_map] at hchk
+    rw [stack_layerAt n c lg hh] at hchk
+    simp only [stackLayer, List.mem_flatMap, List.mem_range, List.mem_map] at hchk
     obtain ⟨i, hi, c0, hc0, rfl⟩ := hchk
     rw [key i hi h hh c0 hc0]
     exact (hall i hi).2 h hh c0 hc0
 
-end Replicate
+end Stack
 
 /-! ## Bytes -/
 

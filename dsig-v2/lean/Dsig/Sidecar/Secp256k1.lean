@@ -13,8 +13,8 @@ packing and less-than checks on committed bits. It checks `e G + r Q - s R = O` 
 `secp256k1Sidecar_sound`: on every input on which `circuit` holds, `Rel` (`Dsig.Curves.Secp256k1`)
 holds of the committed `Q = (Q_x, Q_y)`, `e`, `r`, `s` and parity `v`; with the group-law step
 (`Secp256k1.GroupLaw`) that is `ecdsaVerify Q e r s` and `ecrecover e r s v = some Q`
-(`secp256k1Sidecar_ecrecover`). `secp256k1Sidecar_batch_sound` is the same for `n` signatures side
-by side (`replicate`).
+(`secp256k1Sidecar_ecrecover`). `secp256k1Sidecar_batch_sound` is the same for `n` signatures in
+power-of-two blocks (`stack n circuit circuit.lgStride`), each copy with its own one.
 
 ## Input slots (one signature)
 
@@ -534,13 +534,23 @@ theorem secp256k1Sidecar_ecrecover (hG : GroupLaw) (h : circuit.Holds input) :
         (bitsVal input sSlots) = true :=
   ⟨ecrecover_of_rel hG (secp256k1Sidecar_sound h), ecdsaVerify_of_rel hG (secp256k1Sidecar_sound h)⟩
 
-/-- **Batches.** `n ≥ 1` signatures side by side (`replicate k circuit`): on every input on which
-the batch holds, each copy's block satisfies `Rel`. -/
-theorem secp256k1Sidecar_batch_sound (k : Nat) (hk : 0 < k) (h : (replicate k circuit).Holds input) :
-    ∀ i, i < k → Rel (bitsVal (block circuit i input) qxSlots, bitsVal (block circuit i input) qySlots)
-      (bitsVal (block circuit i input) eSlots) (bitsVal (block circuit i input) rSlots)
-      (bitsVal (block circuit i input) sSlots) (block circuit i input vSlot).val := fun i hi =>
-  secp256k1Sidecar_sound (((replicate_holds k hk circuit (compile_oneWires _ _ _ _ _) input).1 h) i hi)
+/-- **Batches.** `n ≥ 1` signatures in power-of-two blocks (`stack n circuit circuit.lgStride`):
+on every input on which the batch holds and every copy's slot `0` is one, each copy's block
+satisfies `Rel`. `h` is discharged by a sidecar proof of the batch, `hones` by the sidecar's
+linear claim pinning slot `0` of every input block to `1` (`dsig-circle-p256/src/sidecar.rs`),
+each up to that proof system's soundness error. -/
+theorem secp256k1Sidecar_batch_sound (n : Nat) (hn : 0 < n)
+    (h : (stack n circuit circuit.lgStride).Holds input)
+    (hones : ∀ i, i < n → input (stackIdx (circuit.lgStride 0) i 0) = 1) :
+    ∀ i, i < n →
+      Rel (bitsVal (sblock circuit circuit.lgStride i input) qxSlots,
+          bitsVal (sblock circuit circuit.lgStride i input) qySlots)
+        (bitsVal (sblock circuit circuit.lgStride i input) eSlots)
+        (bitsVal (sblock circuit circuit.lgStride i input) rSlots)
+        (bitsVal (sblock circuit circuit.lgStride i input) sSlots)
+        (sblock circuit circuit.lgStride i input vSlot).val := fun i hi =>
+  secp256k1Sidecar_sound
+    ((stack_holds n hn circuit circuit.lgStride (lgStride_spec circuit) input).1 ⟨h, hones⟩ i hi)
 
 end Main
 
@@ -552,6 +562,7 @@ def artifact : ByteArray := encode circuit
 #guard circuit.layers.length == 9
 #guard circuit.layers.map (fun l => l.wires.length) == [4766, 2954, 2689, 1921, 1537, 1921, 1921, 1153, 1]
 #guard circuit.stride 0 == inSize
+#guard circuit.lgStride 0 == 12
 #guard decide circuit.WF
 #guard artifact.size == 2368600
 #guard fnv1a64 artifact == 5318099407062752957

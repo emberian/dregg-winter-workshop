@@ -11,7 +11,8 @@ import Dsig.Curves.Core
 less-than checks on committed bits. `circuit_sound`: on every input on which it holds,
 `Core.Core` holds of the committed encodings of `A` and `R`, the challenge `k` and `S`, the
 proposition `Core.core_of_circuit` derives from the binary circuit. `batch_sound` is the same for
-`n` signatures side by side (`replicate`).
+`n` signatures in power-of-two blocks (`stack n circuit circuit.lgStride`), each copy with its own
+one.
 
 ## Input slots (one signature)
 
@@ -558,12 +559,19 @@ theorem ed25519Sidecar_sound (h : circuit.Holds input) :
     Core (bitsVal input aSlots) (bitsVal input rSlots) (bitsVal input kSlots) (bitsVal input sSlots) :=
   sound_of_idem (fun _ hb => Prime.fin_idem Prime.p25519_prime hb) h
 
-/-- **Batches.** `n ≥ 1` signatures side by side (`replicate n circuit`, which the prover loads as
-one copy): on every input on which the batch holds, each copy's block satisfies `Core`. -/
-theorem ed25519Sidecar_batch_sound (n : Nat) (hn : 0 < n) (h : (replicate n circuit).Holds input) :
-    ∀ i, i < n → Core (bitsVal (block circuit i input) aSlots) (bitsVal (block circuit i input) rSlots)
-      (bitsVal (block circuit i input) kSlots) (bitsVal (block circuit i input) sSlots) := fun i hi =>
-  ed25519Sidecar_sound (((replicate_holds n hn circuit (compile_oneWires _ _ _ _ _) input).1 h) i hi)
+/-- **Batches.** `n ≥ 1` signatures in power-of-two blocks (`stack n circuit circuit.lgStride`,
+which the prover loads as one copy): on every input on which the batch holds and every copy's
+slot `0` is one, each copy's block satisfies `Core`. `h` is discharged by a sidecar proof of the
+batch, `hones` by the sidecar's linear claim pinning slot `0` of every input block to `1`
+(`dsig-circle-p256/src/sidecar.rs`), each up to that proof system's soundness error. -/
+theorem ed25519Sidecar_batch_sound (n : Nat) (hn : 0 < n) (h : (stack n circuit circuit.lgStride).Holds input)
+    (hones : ∀ i, i < n → input (stackIdx (circuit.lgStride 0) i 0) = 1) :
+    ∀ i, i < n → Core (bitsVal (sblock circuit circuit.lgStride i input) aSlots)
+      (bitsVal (sblock circuit circuit.lgStride i input) rSlots)
+      (bitsVal (sblock circuit circuit.lgStride i input) kSlots)
+      (bitsVal (sblock circuit circuit.lgStride i input) sSlots) := fun i hi =>
+  ed25519Sidecar_sound
+    ((stack_holds n hn circuit circuit.lgStride (lgStride_spec circuit) input).1 ⟨h, hones⟩ i hi)
 
 end Main
 
@@ -574,6 +582,7 @@ def artifact : ByteArray := encode circuit
 
 #guard circuit.layers.length == 8
 #guard circuit.stride 0 == inSize
+#guard circuit.lgStride 0 == 12
 #guard decide circuit.WF
 #guard artifact.size == 1493532
 #guard fnv1a64 artifact == 5870082147464256039
