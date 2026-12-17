@@ -29,7 +29,7 @@ Integers are CBOR integers (major type `0` or `1`).
 analysis, the step's state is closed, both nets are well formed and ordered, each net evaluated
 with its hints gives the program's outputs and zero wires on the known-answer run, and the
 block's tokens are the tokens of the chained steps on it; and the hypergraph written, which
-stores equal payloads once, has the net's edges (`Compiled.toHgFaithful`).
+stores equal payloads once, has the net's edges (`Compiled.faithful`).
 -/
 namespace Dsig.Infer
 
@@ -57,10 +57,10 @@ def segBounds (s : Step) : List (String × Nat × Int × Int) :=
     let b := bs.getD acc.2 (0, 0)
     (acc.1 ++ [(seg.1, seg.2, b.1, b.2)], acc.2 + seg.2)) ([], 0)).1
 
-def encodeCircuit (s : Step) (c : Compiled) : Dcbor.Cbor :=
+def encodeCircuit (s : Step) (c : Compiled) (g : Hg) : Dcbor.Cbor :=
   Dcbor.mkCanonicalMap
     [(txt "in", .array ((segBounds s).map fun (n, k, lo, hi) => .array [txt n, .uint k, encodeInt lo, encodeInt hi])),
-     (txt "net", encodeHg c.toHg),
+     (txt "net", encodeHg g),
      (txt "out", .array (s.outs.map fun (n, k) => .array [txt n, .uint k])),
      (txt "hints", .array (c.hints.map encodeHint))]
 
@@ -86,6 +86,8 @@ def inferBundle (cfg : Cfg) (seed : UInt64) (k n : Nat) : Bundle :=
   let block := blockProg cfg seed k n
   let cs := compile step.prog
   let cb := compile block.prog
+  let gs := cs.toHg
+  let gb := cb.toHg
   let kt := kat k n
   let prompt := kt.prompt.map (· % cfg.vocab)
   let toks := chain step step.prog.run kt.invT prompt kt.draws
@@ -97,14 +99,14 @@ def inferBundle (cfg : Cfg) (seed : UInt64) (k n : Nat) : Bundle :=
   { cbor := Dcbor.mkCanonicalMap
       [(txt "kat", .array [encodeInt kt.invT, .array (prompt.map .uint), .array (kt.draws.map encodeInt),
           .array (toks.map .uint)]),
-       (txt "step", encodeCircuit step cs),
-       (txt "block", encodeCircuit block cb),
+       (txt "step", encodeCircuit step cs gs),
+       (txt "block", encodeCircuit block cb gb),
        (txt "version", .uint 1)]
     checks :=
       [("step program", step.err.isNone && step.prog.ok && step.closed),
        ("block program", block.err.isNone && block.prog.ok),
-       ("step net", cs.net.payloadsOk && cs.net.ordered && cs.toHg.wf && cs.toHgFaithful),
-       ("block net", cb.net.payloadsOk && cb.net.ordered && cb.toHg.wf && cb.toHgFaithful),
+       ("step net", cs.net.payloadsOk && cs.net.ordered && gs.wf && cs.faithful gs),
+       ("block net", cb.net.payloadsOk && cb.net.ordered && gb.wf && cb.faithful gb),
        ("step net computes the step", cs.runInt stepIn == some (step.prog.run stepIn, true)),
        ("chained nets give the chained tokens", netToks == toks),
        ("block net computes the block", bNet == some (bRun, true)),
