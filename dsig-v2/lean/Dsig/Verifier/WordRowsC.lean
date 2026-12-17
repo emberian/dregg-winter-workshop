@@ -38,12 +38,14 @@ a block's instances has one definition.
 
 For the step weight: `r_j` (coordinates `0 .. 6`), `r_i` (`6 .. 6 + rv`), `ρ_j` (`6 + rv ..
 12 + rv`), `ρ_w` (`wv` coordinates from `12 + rv`), then the three side weights. For the constant
-offset: `r_j`, `r_i`, then the side weights (from `6 + rv`).
+offset: `r_j`, `r_i`, then the side weights (from `6 + rv`). For the row weight (`rowDotAt`,
+`WordSys.rowDot`): `τ_i` (`0 .. rv`), then `r_i` (`rv .. 2 rv`).
 
 ## The placement
 
 Item `0` is the flat rows (`ceil_log2 f` variables, when `f > 0`), item `1 + b` block `b`
-(`ceil_log2 T + ceil_log2 count`, when both are nonzero); `walk` visits them by variables
+(`ceil_log2 T + ceil_log2 count`, when both are nonzero); `walk` (one definition for the three
+values, each item's value pushed by a function the entry point passes) visits them by variables
 descending and in order within a level, each at the running cursor, which is
 `WordRowsSpec.WordSys.placed` (`List.mergeSort` is stable).
 -/
@@ -421,20 +423,56 @@ decreasing_by exact sub_succ_lt h
       Ops.push t1 (hi ⊠ (own ⊞ indexAuto t1 (6 + tv) iv (rd H (r + 1)) count wb0))
     else Ops.push t (hi ⊠ own)
 
+/-! ## The row weight -/
+
+/-- `Σ_{x < count} eq(a, x) · eq(b, x)`, `a` the `n` coordinates from `ab`, `b` from `bb`, low bit
+first (`WordRowsSpec.innerRun`): `s` the sum below `count mod 2^k`, `f` over all `2^k`. -/
+def innerRun (ab bb n count k : UInt64) (s f : H) : H :=
+  if h : k < n then
+    let a : H := Ops.coord (ab + k)
+    let b : H := Ops.coord (bb + k)
+    let w0 := (one ⊞ a) ⊠ (one ⊞ b)
+    let w1 := a ⊠ b
+    innerRun ab bb n count (k + 1) (if bit count k then w0 ⊠ f ⊞ w1 ⊠ s else w0 ⊠ s) ((w0 ⊞ w1) ⊠ f)
+  else if count == pow2 n then f else s
+termination_by (n - k).toNat
+decreasing_by exact sub_succ_lt h
+
+/-- `eqInnerPrefix`. -/
+@[inline] def innerPrefix (ab bb n count : UInt64) : H := innerRun ab bb n count 0 zero one
+
+/-- Item `j`'s row weight (`WordSys.itemDotAt`) placed at `base`: `τ_i` the `rv` coordinates from
+`0`, `r_i` the `rv` from `rv`. -/
+@[inline] def itemDot (rv j base : UInt64) : H :=
+  if j == 0 then
+    let f := rd H 2
+    let tv := clog f
+    let hi : H := Ops.eq tv (rv - tv) (base >>> tv) ⊠ Ops.eq (rv + tv) (rv - tv) (base >>> tv)
+    mulz hi (innerPrefix 0 rv tv f)
+  else
+    let r := rd H 6 + 5 * (j - 1)
+    let count := rd H r
+    let n := rd H (rd H (r + 4))
+    let tv := clog n
+    let iv := clog count
+    let v := tv + iv
+    let hi : H := Ops.eq v (rv - v) (base >>> v) ⊠ Ops.eq (rv + v) (rv - v) (base >>> v)
+    mulz hi (innerPrefix 0 rv tv n ⊠ innerPrefix tv (rv + tv) iv count)
+
 /-! ## The walk -/
 
 /-- Walk the items in placement order (variables descending, items in order within a level, as
-`WordRowsSpec.WordSys.placed`), each at the running `cursor`, adding their pushed step weights to
-`acc`; push the total. -/
-@[specialize] def walkW (kb rv wb wv sb nI : UInt64) (t : T) (v j nxt cursor : UInt64) (acc : H) : T :=
+`WordRowsSpec.WordSys.placed`), each at the running `cursor`; `item t j cursor` pushes item `j`'s
+value, which is added to `acc`; push the total. -/
+@[specialize] def walk (nI : UInt64) (item : T → UInt64 → UInt64 → T) (t : T) (v j nxt cursor : UInt64)
+    (acc : H) : T :=
   if h : j < nI then
     let x := itemVars H j
     if x == v then
-      let t' := if j == 0 then Ops.push t (flatWeight t kb rv wb wv sb cursor : H)
-        else blockWeight (H := H) t kb rv wb wv sb (j - 1) cursor
-      walkW kb rv wb wv sb nI t' v (j + 1) nxt (cursor + pow2 v) (acc ⊞ top t')
-    else walkW kb rv wb wv sb nI t v (j + 1) (nextLevel v x nxt) cursor acc
-  else if _hv : nxt < v then walkW kb rv wb wv sb nI t nxt 0 nxt cursor acc
+      let t' := item t j cursor
+      walk nI item t' v (j + 1) nxt (cursor + pow2 v) (acc ⊞ top t')
+    else walk nI item t v (j + 1) (nextLevel v x nxt) cursor acc
+  else if _hv : nxt < v then walk nI item t nxt 0 nxt cursor acc
   else Ops.push t acc
 termination_by (v.toNat, (nI - j).toNat)
 decreasing_by
@@ -442,39 +480,33 @@ decreasing_by
   · exact Prod.Lex.right _ (sub_succ_lt h)
   · exact Prod.Lex.left _ _ (UInt64.lt_iff_toNat_lt.1 _hv)
 
-/-- `walkW` for the constant offsets. -/
-@[specialize] def walkC (pb rv sb nI : UInt64) (t : T) (v j nxt cursor : UInt64) (acc : H) : T :=
-  if h : j < nI then
-    let x := itemVars H j
-    if x == v then
-      let t' := if j == 0 then Ops.push t (flatConst rv sb cursor : H) else blockConst (H := H) t pb rv sb (j - 1) cursor
-      walkC pb rv sb nI t' v (j + 1) nxt (cursor + pow2 v) (acc ⊞ top t')
-    else walkC pb rv sb nI t v (j + 1) (nextLevel v x nxt) cursor acc
-  else if _hv : nxt < v then walkC pb rv sb nI t nxt 0 nxt cursor acc
-  else Ops.push t acc
-termination_by (v.toNat, (nI - j).toNat)
-decreasing_by
-  · exact Prod.Lex.right _ (sub_succ_lt h)
-  · exact Prod.Lex.right _ (sub_succ_lt h)
-  · exact Prod.Lex.left _ _ (UInt64.lt_iff_toNat_lt.1 _hv)
+/-- `walk` from the largest level. -/
+@[inline] def walkAll (H : Type) {T : Type} [Ops H T] (t : T) (item : T → UInt64 → UInt64 → T) : T :=
+  let nI := 1 + rd H 3
+  let v := maxFrom H nI 0 0
+  walk (H := H) nI item t v 0 v 0 zero
 
 /-- Push the step weight `WordSys.weight` at the point laid out as the module doc says, `rv` the
 row variables, `wv` the word variables. -/
 @[specialize] def weightAt (t : T) (rv wv : UInt64) : T :=
   let kb := Ops.len (H := H) t
-  let t0 := kernels (H := H) t (6 + rv)
-  let nI := 1 + rd H 3
-  let v := maxFrom H nI 0 0
-  walkW (H := H) kb rv (12 + rv) wv (12 + rv + wv) nI t0 v 0 v 0 zero
+  let wb := 12 + rv
+  let sb := 12 + rv + wv
+  walkAll H (kernels (H := H) t (6 + rv)) fun t' j c =>
+    if j == 0 then Ops.push t' (flatWeight t' kb rv wb wv sb c : H)
+    else blockWeight (H := H) t' kb rv wb wv sb (j - 1) c
 
 /-- Push the constant offset `WordSys.constSum` at `r_j`, `r_i` (`rv` coordinates) and the side
 weights. -/
 @[specialize] def constAt (t : T) (rv : UInt64) : T :=
   let pb := Ops.len (H := H) t
-  let t0 := profiles (H := H) t
-  let nI := 1 + rd H 3
-  let v := maxFrom H nI 0 0
-  walkC (H := H) pb rv (6 + rv) nI t0 v 0 v 0 zero
+  walkAll H (profiles (H := H) t) fun t' j c =>
+    if j == 0 then Ops.push t' (flatConst rv (6 + rv) c : H)
+    else blockConst (H := H) t' pb rv (6 + rv) (j - 1) c
+
+/-- Push the row weight `WordSys.rowDot` at `τ_i` (coordinates `0 .. rv`) and `r_i` (`rv .. 2 rv`). -/
+@[specialize] def rowDotAt (t : T) (rv : UInt64) : T :=
+  walkAll H t fun t' j c => Ops.push t' (itemDot rv j c : H)
 
 end ops
 
@@ -490,5 +522,9 @@ end ops
 /-- The constant offset for the evaluation `cx`. -/
 @[export wr_const] def constC (cx t rv : UInt64) : UInt64 :=
   constAt (H := Hd cx) (T := Tk cx) t rv
+
+/-- The row weight for the evaluation `cx`. -/
+@[export wr_row_dot] def rowDotC (cx t rv : UInt64) : UInt64 :=
+  rowDotAt (H := Hd cx) (T := Tk cx) t rv
 
 end Dsig.Verifier.WordRowsC
