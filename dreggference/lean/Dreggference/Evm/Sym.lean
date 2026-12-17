@@ -212,8 +212,10 @@ inductive Tree where
   | log (topics : List Expr) (data : Data) (k : Tree)
   /-- `nz` when `c` is nonzero. -/
   | branch (c : Expr) (nz z : Tree)
-  | ret (data : Data)
-  | revert (data : Data)
+  /-- Return the first `len` bytes of the words. -/
+  | ret (data : Data) (len : Nat)
+  /-- Revert with the first `len` bytes of the words. -/
+  | revert (data : Data) (len : Nat)
   | stop
   /-- An undefined instruction. -/
   | invalid
@@ -261,8 +263,8 @@ def Tree.run (env : Env) : Tree → Frame.State → Res
     if env.ctx.isStatic then .halted
     else k.run env (e.addLog ⟨env.ctx.recipient, topics.map (·.eval env), data.bytes env⟩)
   | .branch c nz z, e => if c.eval env = 0 then z.run env e else nz.run env e
-  | .ret data, e => .finished (data.bytes env) e
-  | .revert data, e => .reverted (data.bytes env) e
+  | .ret data len, e => .finished ((data.bytes env).take len) e
+  | .revert data len, e => .reverted ((data.bytes env).take len) e
   | .stop, e => .finished [] e
   | .invalid, _ => .halted
 
@@ -331,6 +333,10 @@ def readWords (mem : List (Nat × Expr)) : Nat → Nat → Option Data
 /-- The words of a memory range whose length is a multiple of 32. -/
 def readRange (mem : List (Nat × Expr)) (off len : Nat) : Option Data :=
   if len % 32 = 0 then readWords mem off (len / 32) else none
+
+/-- The words covering a memory range of any length. -/
+def readSpan (mem : List (Nat × Expr)) (off len : Nat) : Option Data :=
+  readWords mem off ((len + 31) / 32)
 
 /-- The price of extending memory of `msize` bytes over one range. -/
 def expCost (msize off len : Nat) : Nat :=
@@ -450,15 +456,15 @@ def exec (cfg : Cfg) (getOp : Nat → Option Op) (jumpOk : Nat → Bool) :
     | some (.halt .return_) =>
       match σ.stack with
       | .lit off :: .lit len :: _ =>
-        match readRange σ.mem (off % W) (len % W) with
-        | some data => some (.charge (expCost σ.msize (off % W) (len % W)) (.ret data))
+        match readSpan σ.mem (off % W) (len % W) with
+        | some data => some (.charge (expCost σ.msize (off % W) (len % W)) (.ret data (len % W)))
         | none => none
       | _ => none
     | some (.halt .revert) =>
       match σ.stack with
       | .lit off :: .lit len :: _ =>
-        match readRange σ.mem (off % W) (len % W) with
-        | some data => some (.charge (expCost σ.msize (off % W) (len % W)) (.revert data))
+        match readSpan σ.mem (off % W) (len % W) with
+        | some data => some (.charge (expCost σ.msize (off % W) (len % W)) (.revert data (len % W)))
         | none => none
       | _ => none
     | some (.halt .selfdestruct) => none

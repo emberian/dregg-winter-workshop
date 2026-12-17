@@ -102,9 +102,9 @@ theorem linear_run_cases (env : Env) : ∀ (t : Tree), t.noBranch = true → t.r
     split
     · exact Or.inl rfl
     · exact linear_run_cases env k hb hr _
-  | .ret d, _, _, e => Or.inr ⟨_, _, rfl⟩
+  | .ret d n, _, _, e => Or.inr ⟨_, _, rfl⟩
   | .branch _ _ _, hb, _, _ => by cases hb
-  | .revert _, _, hr, _ => by cases hr
+  | .revert _ _, _, hr, _ => by cases hr
   | .stop, _, hr, _ => by cases hr
   | .invalid, _, hr, _ => by cases hr
 
@@ -155,7 +155,7 @@ theorem path_statement {t : Tree} {ds : List Bool} {cs : List (Expr × Bool)} {t
     (e : Frame.State) (hst : storeOf env.ctx e = env.store) :
     t.run env e = .halted ∨ ∃ out e', t.run env e = .finished out e' ∧
       storeOf env.ctx e' = applyPairs (pubWrites pubIo (P.nb + 2 * P.nl) t'.writes.length) env.store ∧
-      out = ((t'.retData).map (·.bytes env)).getD [] := by
+      out = ((t'.retData).map fun (d, n) => (d.bytes env).take n).getD [] := by
   obtain ⟨hpub, hP⟩ := SlabM.run_sound (lowerPath_sound w P hok) hsat
   generalize hpubDef : ((lowerPath P).run SlabSt.empty).1 = pub at hpub hP
   have hvals : pubIo = pub.words.map (·.val w) := hpub

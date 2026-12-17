@@ -186,7 +186,7 @@ theorem invalid_cont {env : Env} {σ : SymState} (hop : env.ctx.code.getOp σ.pc
 /-- `RETURN` and `REVERT` of whole symbolic words. -/
 theorem data_cont {env : Env} {σ : SymState} {l : HaltOp}
     (mkExit : Bytes → Frame.State → Frame.Exit) (mkRes : Bytes → Frame.State → Res)
-    (leaf : Data → Tree)
+    (leaf : Data → Nat → Tree)
     (hstep : ∀ s : Frame.State, HaltOp.step env.ctx s l = Frame.Exit.catchHalt (do
       let (start, s) ← s.popToNat
       let (size, s) ← s.popToNat
@@ -194,11 +194,11 @@ theorem data_cont {env : Env} {σ : SymState} {l : HaltOp}
       let (output, s) := s.readMemory start size
       return .ok (mkExit output s)))
     (hres : ∀ out s, Res.of (.ok (mkExit out s)) = mkRes out (strip s))
-    (hleaf : ∀ ws e, (leaf ws).run env e = mkRes (ws.bytes env) e)
+    (hleaf : ∀ ws n e, (leaf ws n).run env e = mkRes ((ws.bytes env).take n) e)
     (hat : HaltOp.At env.ctx.code σ.pc l)
     {off len : Nat} {rest : List Expr} (hσ : σ.stack = .lit off :: .lit len :: rest)
-    {ws : Data} (hws : readRange σ.mem (off % W) (len % W) = some ws) :
-    Cont env σ (.charge (expCost σ.msize (off % W) (len % W)) (leaf ws)) := by
+    {ws : Data} (hws : readSpan σ.mem (off % W) (len % W) = some ws) :
+    Cont env σ (.charge (expCost σ.msize (off % W) (len % W)) (leaf ws (len % W))) := by
   intro s hm
   have hs : s.machine.stack = Nat.toU256 off :: Nat.toU256 len :: rest.map (Expr.eval env) := by
     rw [hm.stack, hσ]; rfl
@@ -215,22 +215,22 @@ theorem data_cont {env : Env} {σ : SymState} {l : HaltOp}
     rw [res_halt (r := ⟨σ.pc, env.ctx, s⟩) hat he, hres, hleaf]
     congr 1
     · show (s.machine.memory.read (off % W) (len % W)).1 = _
-      exact read_of_match hm.mem hws
+      exact read_of_match_span hm.mem hws
   · simp only [hg, ite_false, Frame.Exit.catchHalt] at he ⊢
     rw [res_halt (r := ⟨σ.pc, env.ctx, s⟩) hat he]
     try rfl
 
 theorem return_cont {env : Env} {σ : SymState} (hat : HaltOp.At env.ctx.code σ.pc .return_)
     {off len : Nat} {rest : List Expr} (hσ : σ.stack = .lit off :: .lit len :: rest)
-    {ws : Data} (hws : readRange σ.mem (off % W) (len % W) = some ws) :
-    Cont env σ (.charge (expCost σ.msize (off % W) (len % W)) (.ret ws)) :=
-  data_cont .finished .finished .ret (fun _ => rfl) (fun _ _ => rfl) (fun _ _ => rfl) hat hσ hws
+    {ws : Data} (hws : readSpan σ.mem (off % W) (len % W) = some ws) :
+    Cont env σ (.charge (expCost σ.msize (off % W) (len % W)) (.ret ws (len % W))) :=
+  data_cont .finished .finished .ret (fun _ => rfl) (fun _ _ => rfl) (fun _ _ _ => rfl) hat hσ hws
 
 theorem revert_cont {env : Env} {σ : SymState} (hat : HaltOp.At env.ctx.code σ.pc .revert)
     {off len : Nat} {rest : List Expr} (hσ : σ.stack = .lit off :: .lit len :: rest)
-    {ws : Data} (hws : readRange σ.mem (off % W) (len % W) = some ws) :
-    Cont env σ (.charge (expCost σ.msize (off % W) (len % W)) (.revert ws)) :=
-  data_cont .reverted .reverted .revert (fun _ => rfl) (fun _ _ => rfl) (fun _ _ => rfl) hat hσ hws
+    {ws : Data} (hws : readSpan σ.mem (off % W) (len % W) = some ws) :
+    Cont env σ (.charge (expCost σ.msize (off % W) (len % W)) (.revert ws (len % W))) :=
+  data_cont .reverted .reverted .revert (fun _ => rfl) (fun _ _ => rfl) (fun _ _ _ => rfl) hat hσ hws
 
 /-! ## Logs -/
 
