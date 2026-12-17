@@ -625,12 +625,17 @@ def plain (dag : Dag) (bits : Array Nat) (c m : Nat) : Program :=
     constant := c
     matrix := m }
 
-/-- The scheduled program when replaying it reproduces the results, and the
-unscheduled one otherwise. -/
-def program : Program :=
-  let ((bits, c, m), dag) := compile.run {}
-  let p := schedule dag bits c m
-  if agrees dag bits c m p then p else plain dag bits c m
+/-- The scheduled program of compiled results when replaying it reproduces
+them, and the unscheduled one otherwise. -/
+def programOf : (Array Nat × Nat × Nat) × Dag → Program
+  | ((bits, c, m), dag) =>
+    let p := schedule dag bits c m
+    if agrees dag bits c m p then p else plain dag bits c m
+
+/-- The program of the compiled forms. Written through `programOf` so that a
+proof about `program` unfolds it to `programOf (compile.run {})` and never
+reduces the compiler's run. -/
+def program : Program := programOf (compile.run {})
 
 def pushU16BE (buf : ByteArray) (v : Nat) : ByteArray :=
   (buf.push (UInt8.ofNat (v / 256 % 256))).push (UInt8.ofNat (v % 256))
