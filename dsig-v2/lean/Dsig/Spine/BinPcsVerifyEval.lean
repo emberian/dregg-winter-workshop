@@ -1,4 +1,5 @@
 import Dsig.Spine.BinPcsVerify
+import Dsig.BinField.GF64Spread
 
 /-!
 # `Dsig.Spine.BinPcsVerifyEval` — the verifier's two evaluations are the true ones
@@ -655,8 +656,77 @@ theorem xPow_eq_npow : ∀ l : Nat, l < 64 → xPow l = npow GF2_64.X l
     have h := List.all_eq_true.mp xPow_succ_ok l (List.mem_range.mpr (by omega))
     rw [beq_iff_eq.mp h, xPow_eq_npow l (by omega), npow_succ']
 
-theorem tau_ok : ((List.range 127).all fun n => trace (npow GF2_64.X n) == tauG n) = true := by
+/-! The trace table is evaluated on spread words (`Dsig.BinField.GF64Spread`): a `GF2_64`
+product is one integer product and one reduction there, where `rmul` takes one kernel step per
+bit of the multiplier. -/
+
+section Spread
+
+open Dsig.BinField.GF64 (spread spread_xor spread_zero testBit_spread mulP redS redS_mulP_spread)
+
+theorem spread_inj {x y : Nat} (hx : x < 2 ^ 128) (hy : y < 2 ^ 128) (h : spread x = spread y) :
+    x = y := by
+  apply Nat.eq_of_testBit_eq
+  intro m
+  by_cases hm : m < 128
+  · have hb := congrArg (Nat.testBit · (8 * m)) h
+    have e1 : 8 * m % 8 = 0 := by omega
+    have e2 : 8 * m / 8 = m := by omega
+    simp only [testBit_spread, e1, e2, hm, decide_true, Bool.true_and] at hb
+    exact hb
+  · have hp : 2 ^ 128 ≤ 2 ^ m := Nat.pow_le_pow_right (by decide) (by omega)
+    rw [Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le hx hp),
+      Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le hy hp)]
+
+theorem spread_mul_val (x y : G) :
+    redS (mulP (spread x.val) (spread y.val)) = spread (mul x y).val :=
+  redS_mulP_spread x.isLt y.isLt
+
+/-- `npow` on spread words. -/
+def npowS (z : Nat) : Nat → Nat
+  | 0 => 1
+  | n + 1 => redS (mulP z (npowS z n))
+
+theorem npowS_spread (g : G) : ∀ n, npowS (spread g.val) n = spread (npow g n).val
+  | 0 => show (1 : Nat) = spread 1 by decide +kernel
+  | n + 1 => by rw [npowS, npowS_spread g n, spread_mul_val]; rfl
+
+/-- `traceGo` on spread words. -/
+def traceGoS : Nat → Nat → Nat → Nat
+  | 0, _, acc => acc
+  | n + 1, cur, acc => traceGoS n (redS (mulP cur cur)) (Nat.xor acc cur)
+
+theorem traceGoS_spread : ∀ (n : Nat) (cur acc : G),
+    traceGoS n (spread cur.val) (spread acc.val) = spread (traceGo n cur acc).val
+  | 0, _, _ => rfl
+  | n + 1, cur, acc => by
+    rw [traceGoS, spread_mul_val, show Nat.xor (spread acc.val) (spread cur.val) =
+      spread (add acc cur).val from (spread_xor acc.val cur.val).symm, traceGoS_spread n]
+    rfl
+
+theorem tau_okS : ((List.range 127).all fun n =>
+    traceGoS 64 (npowS 256 n) 0 == if (tauMask >>> n) % 2 = 1 then 1 else 0) = true := by
   decide +kernel
+
+end Spread
+
+theorem tau_ok : ((List.range 127).all fun n => trace (npow GF2_64.X n) == tauG n) = true := by
+  refine List.all_eq_true.mpr fun n hn => beq_iff_eq.mpr ?_
+  have h := beq_iff_eq.mp (List.all_eq_true.mp tau_okS n hn)
+  have h2 : npowS 256 n = Dsig.BinField.GF64.spread (npow GF2_64.X n).val :=
+    (congrArg (npowS · n) (by decide +kernel : (256 : Nat) = Dsig.BinField.GF64.spread GF2_64.X.val)).trans
+      (npowS_spread GF2_64.X n)
+  have h0 : (0 : Nat) = Dsig.BinField.GF64.spread (zero : G).val :=
+    Dsig.BinField.GF64.spread_zero.symm
+  have ht : (if (tauMask >>> n) % 2 = 1 then 1 else 0) = Dsig.BinField.GF64.spread (tauG n).val := by
+    unfold tauG
+    split
+    · show (1 : Nat) = Dsig.BinField.GF64.spread 1
+      decide +kernel
+    · exact Dsig.BinField.GF64.spread_zero.symm
+  rw [ht, h2, h0, traceGoS_spread] at h
+  exact GF2_64.ext (spread_inj (Nat.lt_trans (traceGo 64 (npow GF2_64.X n) zero).isLt (by decide))
+    (Nat.lt_trans (tauG n).isLt (by decide)) h)
 
 theorem trace_xPow_mul (i l : Nat) (hi : i < 64) (hl : l < 64) :
     trace (mul (xPow i) (xPow l)) = tauG (i + l) := by
