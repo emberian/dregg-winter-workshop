@@ -79,13 +79,13 @@ hbox_job() {
 export CARGO_TARGET_DIR=${JOB_TARGET:-$T} CARGO_TERM_COLOR=never
 SWARM_MEM_MAX=$cap swarm-build bash -c 'cg=/sys/fs/cgroup\$(cut -d: -f3 /proc/self/cgroup); $q; rc=\$?; cat \$cg/memory.peak > $L/$id.peak 2>/dev/null; grep oom_kill \$cg/memory.events > $L/$id.oom 2>/dev/null; exit \$rc'"
   printf '%s\n' "$cmd" | "${SSH[@]}" "cat > $L/$id.sh" || { RC=255; PEAK=0; return; }
-  "${SSH[@]}" "cd $L && nohup setsid bash -c 'timeout $tl bash $id.sh > $id.log 2>&1 < /dev/null; echo \$? > $id.rc' > /dev/null 2>&1 < /dev/null & echo \$! > $id.pid" \
+  "${SSH[@]}" "cd $L && nohup setsid bash -c 'timeout $tl bash $id.sh > $id.log 2>&1 < /dev/null; echo \$? > $id.rc' > /dev/null 2>&1 < /dev/null & echo \$! > $id.pid" < /dev/null \
     || { RC=255; PEAK=0; return; }
-  while ! "${SSH[@]}" "test -f $L/$id.rc" 2>/dev/null; do sleep 4; done
-  RC=$("${SSH[@]}" "cat $L/$id.rc")
-  PEAK=$(( $("${SSH[@]}" "cat $L/$id.peak 2>/dev/null || echo 0") / 1048576 ))
-  scp -q "hbox:$L/$id.log" "$ST/logs/$id.log" 2>/dev/null
-  scp -q "hbox:$L/$id.oom" "$ST/logs/$id.log.oom" 2>/dev/null
+  while ! "${SSH[@]}" "test -f $L/$id.rc" < /dev/null 2>/dev/null; do sleep 4; done
+  RC=$("${SSH[@]}" "cat $L/$id.rc" < /dev/null)
+  PEAK=$(( $("${SSH[@]}" "cat $L/$id.peak 2>/dev/null || echo 0" < /dev/null) / 1048576 ))
+  scp -q "hbox:$L/$id.log" "$ST/logs/$id.log" < /dev/null 2>/dev/null
+  scp -q "hbox:$L/$id.oom" "$ST/logs/$id.log.oom" < /dev/null 2>/dev/null
 }
 
 # Errors from a --message-format=short cargo log: "path:line:col: error...", plus the summary
@@ -198,7 +198,12 @@ parse_request() {
       const env = w.filter(t => ENV.test(t)); w = w.filter(t => !ENV.test(t) && t !== "with" && t !== "and" && t !== "please");
       const bad = w.findIndex(t => !SAFE.test(t)); if (bad >= 0) w = w.slice(0, bad);   // prose follows
       const pre = env.length ? ["env", ...env] : [];
-      if (verb === "check" || verb === "build") {
+      if (verb === "build") {
+        if (!w.every(t => SAFE.test(t))) { out.push("MANUAL"); continue; }
+        out.push("heavy\t" + [...pre, "cargo", "build", ...w.filter(t => t !== "--locked"), "--locked"].join(" "));
+        continue;
+      }
+      if (verb === "check") {
         const ps = [], flags = [];
         for (let i = 0; i < w.length; i++) {
           const t = w[i];
@@ -240,16 +245,21 @@ parse_request() {
         const which = manifest ? ["--manifest-path", manifest] : ["-p", crate];
         out.push("heavy\t" + [...pre, "cargo", "test", "--locked", ...which, ...sel, ...flags, "--", ...filters, ...targs].join(" "));
       } else if (verb === "run") {
-        let pkg = [], ex = null, args = [];
+        let pkg = [], ex = null, kind = "--example", args = [], feats = [], after = false;
         for (let i = 0; i < w.length; i++) {
           const t = w[i];
+          if (after) { args.push(t); continue; }
+          if (t === "--") { after = true; continue; }
+          if (t === "--locked" || t === "--release") continue;
+          if (t === "--profile") { i++; continue; }
           if (!ex && t === "-p") { pkg = ["-p", w[++i]]; continue; }
-          if (!ex && t === "--example") { ex = w[++i]; continue; }
+          if (t === "--features") { feats = ["--features", w[++i]]; continue; }
+          if (!ex && (t === "--example" || t === "--bin")) { kind = t; ex = w[++i]; continue; }
           if (!ex) { ex = t; continue; }
-          if (t !== "--") args.push(t);
+          args.push(t);
         }
         if (!ex) { out.push("MANUAL"); continue; }
-        out.push("heavy\t" + [...pre, "cargo", "run", "--locked", "--profile", "test", ...pkg, "--example", ex, "--", ...args].join(" "));
+        out.push("heavy\t" + [...pre, "cargo", "run", "--locked", "--profile", "test", ...pkg, ...feats, kind, ex, "--", ...args].join(" "));
       }
     }
     if (!out.length) out.push("MANUAL");
@@ -295,6 +305,44 @@ reply() { # id status summary-file
   jset "$id" state done; date +%s > "$JOBS/$id/t_done"; jset "$id" status "$status"
 }
 
+# A test request becomes a registered gate: "env A=1 cargo test --locked -p X --test T -- f --nocapture"
+# -> lane, crate, target, features, filters, class, env, args.
+words_to_gate() { # lane words
+  local lane=$1 w=$2 env="-" crate="" target=all feat="-" filters="" args="" class=light after=0 x prev=""
+  if [[ "$w" == env\ * ]]; then env=$(sed -E 's/^env ((([A-Z0-9_]+=[^ ]+) )+)cargo.*/\1/' <<< "$w"); env=${env% }; w=${w#"env $env "}; fi
+  for x in $w; do
+    if [ "$after" = 1 ]; then case "$x" in -*) args="$args $x" ;; *) filters="$filters $x" ;; esac; continue; fi
+    case "$prev" in
+      -p) crate=$x ;; --manifest-path) crate=path:${x%/Cargo.toml} ;; --test) target=test:$x ;; --bin) target=bin:$x ;;
+      --example) target=example:$x ;; --features) feat=$x ;;
+    esac
+    case "$x" in --) after=1 ;; --lib) target=lib ;; esac
+    prev=$x
+  done
+  case "$args" in *--ignored*|*--include-ignored*) class=heavy ;; esac
+  filters=${filters# }; args=${args# }
+  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$lane" "$crate" "$target" "$feat" "${filters:--}" "$class" "$env" "${args:--}"
+}
+
+register_gate() { # gate line; prints "added" or "present"
+  local line=$1
+  touch "$GATES"
+  if grep -qxF "$line" "$GATES"; then echo present; return; fi
+  "${XBUS[@]}" lock "$ME" file:scripts/integrator-gates.tsv --ttl-s 30 > /dev/null
+  printf '%s\n' "$line" >> "$GATES"
+  "${XBUS[@]}" release "$ME" file:scripts/integrator-gates.tsv > /dev/null
+  echo added
+}
+
+crate_status() { # crate -> its status in the last workspace check
+  local c=$1 lid dir out; lid=$(cat "$ST/last-loop-id" 2>/dev/null)
+  dir=$(crate_dir_rel "$c")
+  out=$(grep -E "^$dir/[^ ]*:[0-9]+:[0-9]+: error" "$ST/logs/$lid.log" 2>/dev/null | sort -u | head -8 | tr '\n' ' ')
+  if [ -n "$out" ] || grep -q "could not compile \`$c\`" "$ST/logs/$lid.log" 2>/dev/null; then echo "$c red at $lid: $out"
+  elif grep -qE "^ *(Checking|Compiling) $c v" "$ST/logs/$lid.log" 2>/dev/null; then echo "$c green at $lid"
+  else echo "$c not checked at $lid (a dependency did not compile, or unchanged since: see $ST/verdict.txt)"; fi
+}
+
 take_requests() {
   local from text line kind words n id
   while IFS=$'\t' read -r from text; do
@@ -316,7 +364,19 @@ take_requests() {
         continue
       fi
       kind=${line%%$'\t'*}; words=${line#*$'\t'}
-      case "$kind" in heavy) kind=$(awk '{print $2}' <<< "$words"); [ "$kind" = test ] || [ "$kind" = run ] || kind=$( [[ "$words" == *" test "* ]] && echo test || echo run) ;; esac
+      case "$kind" in heavy) case " $words " in *" cargo test "*) kind=test ;; *" cargo build "*) kind=build ;; *) kind=run ;; esac ;; esac
+      # Checks are answered by the convergence loop; tests become standing gates.
+      if [ "$kind" = check ] && ! grep -q -- '--manifest-path\|--features' <<< "$words"; then
+        local c st=""
+        for c in $(grep -oE -- '-p [^ ]+' <<< "$words" | awk '{print $2}'); do st="$st $(crate_status "$c");"; done
+        "${XBUS[@]}" send "$ME" "$from" "checks are continuous now; no request needed. Last workspace check:$st The whole verdict: $ST/verdict.txt" > /dev/null
+        n=$((n + 1)); continue
+      fi
+      if [ "$kind" = test ]; then
+        local gl r; gl=$(words_to_gate "$from" "$words"); r=$(register_gate "$gl")
+        "${XBUS[@]}" send "$ME" "$from" "registered as your gate ($r): $(tr '\t' ' ' <<< "$gl"). It runs in every cycle in which its crate or anything it depends on changed; its status is in $ST/verdict.txt and you hear of a red once. Remove or edit your gates in scripts/integrator-gates.tsv (xbus lock file:scripts/integrator-gates.tsv)." > /dev/null
+        n=$((n + 1)); continue
+      fi
       # The same command already open (any lane): one run answers both.
       id=$(for j in $(ls "$JOBS"); do [ "$(jf "$j" state)" != done ] && [ "$(jf "$j" words)" = "$words" ] && { echo "$j"; break; }; done)
       if [ -n "$id" ]; then
@@ -477,7 +537,7 @@ crate_dir_rel() { local d; d=$(awk -F'\t' -v c="$1" '$1==c{print $2}' "$ST/crate
 
 build_key() { # the cargo build a test or run job needs: its command without env, filters and args
   local w=$1
-  w=${w%% -- *}
+  w=${w%% -- *}; w=${w% --}
   [[ "$w" == env\ * ]] && w=$(sed -E 's/^env (([A-Z0-9_]+=[^ ]+ )+)//' <<< "$w")
   echo "$w"
 }
@@ -491,11 +551,11 @@ builder() { # family, target dir: test and example builds (test profile); one bu
   local fam=$1 tdir=$2  # queued job that needs the same build
   local j k words crate exes pre g batch post envs
   while :; do
-    j=$(fair_next "$( (jobs_in queued test; jobs_in queued run) | sort | while read -r x; do in_family "$x" "$fam" && echo "$x"; done)")
+    j=$(fair_next "$( (jobs_in queued test; jobs_in queued run; jobs_in queued build) | sort | while read -r x; do in_family "$x" "$fam" && echo "$x"; done)")
     if [ -z "$j" ] || ! claim "$j" build; then sleep 3; continue; fi
     k=$(build_key "$(jf "$j" words)")
     batch=("$j")
-    for g in $(jobs_in queued test; jobs_in queued run); do
+    for g in $(jobs_in queued test; jobs_in queued run; jobs_in queued build); do
       [ "$g" != "$j" ] && [ "$(build_key "$(jf "$g" words)")" = "$k" ] && claim "$g" build && batch+=("$g")
     done
     for g in "${batch[@]}"; do
@@ -506,7 +566,7 @@ builder() { # family, target dir: test and example builds (test profile); one bu
       echo "$post" > "$JOBS/$g/args"; echo "$envs" > "$JOBS/$g/env"
     done
     [ $(( $(date +%s) - $(stat -f %m "$ST/last-sync" 2>/dev/null || echo 0) )) -ge 60 ] && sync_tree > /dev/null
-    if [ "$(jf "$j" kind)" = run ]; then pre=$(sed -E 's/^cargo run /cargo build /' <<< "$k"); else pre="$k --no-run"; fi
+    case "$(jf "$j" kind)" in run) pre=$(sed -E 's/^cargo run /cargo build /' <<< "$k") ;; build) pre=$k ;; *) pre="$k --no-run" ;; esac
     crate=$(grep -oE -- '-p [^ ]+' <<< "$pre" | head -1 | awk '{print $2}')
     [ -z "$crate" ] && crate=path:$(grep -oE -- '--manifest-path [^ ]+' <<< "$pre" | awk '{print $2}' | sed 's#/*Cargo.toml$##')
     log "builder: $pre for ${#batch[@]} job(s)"
@@ -522,6 +582,13 @@ builder() { # family, target dir: test and example builds (test profile); one bu
           grep -vE '^\{' "$ST/logs/b-$j.log" | grep -E '^error|^ *--> ' | head -40
         } > "$JOBS/$g/summary"
         reply "$g" fail "$JOBS/$g/summary"
+      elif [ "$(jf "$g" kind)" = build ]; then
+        {
+          echo "$(jf "$g" from): $(jf "$g" words) -> ok (wall $(( $(date +%s) - $(jf "$g" t_start) )) s, peak ${PEAK} MiB)"
+          echo "binaries on hbox (CARGO_TARGET_DIR $tdir; tree /home/hbox/lanes/dww-integ/wt): $exes"
+          echo "log: $ST/logs/b-$j.log"
+        } > "$JOBS/$g/summary"
+        reply "$g" ok "$JOBS/$g/summary"
       else
         echo "$exes" > "$JOBS/$g/exes"; jset "$g" build_s $(( $(date +%s) - $(jf "$g" t_start) ))
         jset "$g" state ready
@@ -551,7 +618,7 @@ finish_run() { # job id
   [ "$(jf "$j" kind)" = test ] && [ "$status" = ok ] && ! grep -qE '^running [1-9]' "$ST/logs/r-$j.log" && status=no-tests-matched
   {
     echo "$(jf "$j" from): $(jf "$j" words) -> $status (rc $RC, build $(jf "$j" build_s) s, run $(( $(date +%s) - $(cat "$JOBS/$j/t_run") )) s, run peak ${PEAK} MiB, class $(jf "$j" class))"
-    echo "log: $ST/logs/r-$j.log (build: $ST/logs/b-$j.log)"
+    echo "log: $ST/logs/r-$j.log (build: $ST/logs/b-$j.log); binaries on hbox: $(jf "$j" exes)"
     grep -E '^test result:|^failures:|^    [A-Za-z0-9_:]+$|panicked at|^error: test failed|^running [0-9]+ test' "$ST/logs/r-$j.log" | head -40
   } > "$JOBS/$j/summary"
   reply "$j" "$status" "$JOBS/$j/summary"
@@ -573,11 +640,12 @@ runner() { # light runs: 6 GB, 20 minutes; a run that hits its cap moves to the 
   done
 }
 
-big() { # heavy runs (32 GB, 3 hours) and Lean builds, one at a time
+big() { # heavy gates and heavy runs (32 GB, 3 hours) and Lean builds, one at a time
   local j words dir
   while :; do
     j=$( (jobs_in ready "" heavy; jobs_in queued lean) | sort | head -1)
-    if [ -z "$j" ] || ! claim "$j" big; then sleep 3; continue; fi
+    if [ -z "$j" ]; then heavy_gates || sleep 5; continue; fi
+    claim "$j" big || continue
     if [ "$(jf "$j" kind)" = lean ]; then
       jset "$j" state running; date +%s > "$JOBS/$j/t_start"
       # Lean requests build in their own copy of the tree, so that they never share a .lake with
@@ -597,6 +665,305 @@ big() { # heavy runs (32 GB, 3 hours) and Lean builds, one at a time
   done
 }
 
+# ---------------------------------------------------------------------------------------------
+# Convergence. One loop over the whole tree: sync the Mac working tree, check the workspace,
+# build and run every registered gate whose crate (or anything it depends on) changed since its
+# last run, publish one verdict, tell owners of new reds once, and tell lanes whose files are
+# green to commit them. Gates are scripts/integrator-gates.tsv (lane, crate, target, features,
+# filters, class, env, args; "-" for none); heavy gates go to the `big` worker against the cycle's build.
+# ---------------------------------------------------------------------------------------------
+GATES=$REPO/scripts/integrator-gates.tsv
+GS=$ST/gates
+
+gate_lines() { grep -vE '^\s*(#|$)' "$GATES" 2>/dev/null; }
+gate_id() { printf '%s' "$1" | md5 -q | cut -c1-10; }
+gset() { mkdir -p "$GS/$1"; echo "$3" > "$GS/$1/$2"; }
+gget() { cat "$GS/$1/$2" 2>/dev/null; }
+
+# The cargo selection of a gate: "-p crate" or "--manifest-path P", the target and features.
+gate_build() { # crate target features
+  local crate=$1 target=$2 feat=$3 which sel=""
+  case "$crate" in path:*) which="--manifest-path ${crate#path:}/Cargo.toml" ;; *) which="-p $crate" ;; esac
+  case "$target" in lib) sel=--lib ;; test:*) sel="--test ${target#test:}" ;; bin:*) sel="--bin ${target#bin:}" ;;
+    example:*) sel="--example ${target#example:}" ;; all|-|"") sel="" ;; esac
+  [ -n "$feat" ] && [ "$feat" != - ] && sel="$sel --features $feat"
+  echo "cargo test --locked $which $sel"
+}
+
+# Crates affected by the files changed in this sync: the packages that hold them and every
+# workspace package that depends on those, from cargo metadata (refreshed when a manifest changes).
+affected_crates() { # changed-files file
+  node -e '
+    const fs = require("fs"); const [metaF, changedF, root] = process.argv.slice(1);
+    const meta = JSON.parse(fs.readFileSync(metaF, "utf8"));
+    const changed = fs.readFileSync(changedF, "utf8").split("\n").filter(Boolean);
+    const pk = new Map(meta.packages.map(p => [p.id, p]));
+    const dirs = meta.packages.filter(p => p.manifest_path.startsWith(root + "/"))
+      .map(p => [p.manifest_path.slice(root.length + 1).replace(/\/?Cargo\.toml$/, ""), p.id])
+      .sort((a, b) => b[0].length - a[0].length);
+    const rev = new Map();
+    for (const n of meta.resolve.nodes) for (const d of n.deps) { if (!rev.has(d.pkg)) rev.set(d.pkg, []); rev.get(d.pkg).push(n.id); }
+    const hit = new Set();
+    if (changed.some(f => f === "Cargo.lock" || f === "Cargo.toml" || f === "rust-toolchain.toml")) meta.packages.forEach(p => hit.add(p.id));
+    for (const f of changed) { const d = dirs.find(([dir]) => dir === "" || f === dir || f.startsWith(dir + "/")); if (d) hit.add(d[1]); }
+    // Lean sources feed build scripts: a change under a Lean project marks the crates whose
+    // build.rs mentions that project directory.
+    const stack = [...hit];
+    while (stack.length) { const x = stack.pop(); for (const r of rev.get(x) || []) if (!hit.has(r)) { hit.add(r); stack.push(r); } }
+    for (const id of hit) console.log(pk.get(id).name);' "$ST/metadata.json" "$1" "$W"
+}
+
+converge() {
+  local cyc t0 changed lid g line lane crate target features filters class env args gid key fam ok
+  mkdir -p "$GS"
+  while :; do
+    cyc=$(date +%Y%m%d-%H%M%S); t0=$(date +%s)
+    # 1. sync, with the list of changed paths
+    until mkdir "$ST/sync.lock" 2>/dev/null; do sleep 1; done
+    rsync -rlc --no-times --delete --itemize-changes "${EXCLUDES[@]}" -e "ssh -o ConnectTimeout=10 -o ServerAliveInterval=15" \
+      "$REPO/" "hbox:$W/" 2>> "$ST/serve.log" | awk '/^[<>ch*]/{ $1=""; sub(/^ /,""); print }' > "$ST/changed.$cyc"
+    touch "$ST/last-sync"; rmdir "$ST/sync.lock"
+    cat "$ST/changed.$cyc" >> "$ST/changed.pending"
+    if [ ! -s "$ST/changed.pending" ] && [ -f "$ST/cycle-done" ] && ! grep -qx 1 "$GS"/*/stale 2>/dev/null; then sleep 20; continue; fi
+    log "cycle $cyc: $(wc -l < "$ST/changed.pending" | tr -d ' ') changed path(s)"
+    # 2. workspace check
+    workspace_loop; lid=$(cat "$ST/last-loop-id")
+    if grep -q 'cannot update the lock file' "$ST/logs/$lid.log"; then lock_resolve; continue; fi
+    # 2b. standalone workspaces (their own Cargo.lock) whose files changed
+    standalone_checks "$cyc" >> "$ST/serve.out" 2>&1 & local sap=$!
+    # 3. which crates changed, and so which gates are stale
+    if [ ! -s "$ST/metadata.json" ] || grep -qE '(^|/)Cargo\.(toml|lock)$' "$ST/changed.pending"; then
+      "${SSH[@]}" "cd $W && cargo metadata --format-version 1 --locked 2>/dev/null" > "$ST/metadata.json.new" && mv "$ST/metadata.json.new" "$ST/metadata.json"
+    fi
+    affected_crates "$ST/changed.pending" | sort -u > "$ST/affected.$cyc"
+    : > "$ST/changed.pending"
+    : > "$ST/run.$cyc"
+    while IFS=$'\t' read -r lane crate target features filters class env args; do
+      line="$lane	$crate	$target	$features	$filters	$class	$env	$args"; gid=$(gate_id "$line")
+      gset "$gid" line "$line"
+      local cname=${crate#path:}; cname=${cname##*/}
+      if [ -z "$(gget "$gid" status)" ] || grep -qx "$cname" "$ST/affected.$cyc" || [[ "$crate" == path:* ]]; then gset "$gid" stale 1; fi
+      [ "$(gget "$gid" stale)" = 1 ] || continue
+      # a gate on a crate that does not check is blocked, not run
+      # Blocked when the crate's library, or this gate's own target, does not compile.
+      local tn=${target#*:} pat="lib"
+      case "$target" in test:*) pat="lib|test \"$tn\"" ;; bin:*) pat="lib|bin \"$tn\"( test)?" ;; example:*) pat="lib|example \"$tn\"( test)?" ;; lib) pat="lib( test)?" ;; esac
+      if grep -qE "could not compile \`$cname\` \(($pat)\)" "$ST/logs/$lid.log"; then
+        gset "$gid" status blocked; gset "$gid" cycle "$cyc"; gset "$gid" stale 1
+        gset "$gid" note "$(grep -E "could not compile \`$cname\` \(($pat)\)" "$ST/logs/$lid.log" | head -1)"; continue
+      fi
+      echo "$gid" >> "$ST/run.$cyc"
+    done < <(gate_lines)
+    # 4. build, one cargo build per distinct selection, two families in parallel targets
+    gate_builds "$cyc"
+    # 5. run light gates three at a time; heavy gates go to the big worker
+    gate_runs "$cyc"
+    # 6. verdict, owners, commit nudges
+    wait "$sap"
+    write_verdict "$cyc" "$lid" $(( $(date +%s) - t0 ))
+    commit_nudges "$cyc"
+    touch "$ST/cycle-done"; echo "$cyc $(( $(date +%s) - t0 ))" >> "$ST/cycles.log"
+  done
+}
+
+exes_for() { # cargo json log, key: the test executables of the key's target selection
+  node -e '
+          const fs = require("fs"); const [log, sel] = process.argv.slice(1);
+          const m = sel.match(/--(lib|test|bin|example)(?: (\S+))?/);
+          for (const line of fs.readFileSync(log, "utf8").split("\n")) {
+            if (!line.startsWith("{")) continue; let e; try { e = JSON.parse(line); } catch { continue; }
+            if (e.reason !== "compiler-artifact" || !e.executable || !e.profile.test) continue;
+            const kind = e.target.kind;
+            if (!m) { console.log(e.executable); continue; }
+            if (m[1] === "lib" ? kind.some(k => /lib/.test(k)) : kind.includes(m[1]) && e.target.name === m[2]) console.log(e.executable);
+          }' "$1" "$2" | sort -u
+}
+
+standalone_checks() { # cycle
+  local cyc=$1 d m id st o
+  mkdir -p "$ST/standalone"
+  for d in $(cd "$REPO" && git ls-files '*Cargo.toml' | while read -r m; do grep -q '^\[workspace\]' "$m" && [ "$m" != Cargo.toml ] && [ -f "$(dirname "$m")/Cargo.lock" ] && dirname "$m"; done); do
+    case "$d" in dreggference/web/*) ;; esac
+    if [ -f "$ST/standalone/$(tr / _ <<< "$d").status" ] && ! grep -q "^$d/" "$ST/changed.pending"; then continue; fi
+    id=sa-$cyc-$(tr / _ <<< "$d")
+    JOB_TARGET=$H/target-standalone hbox_job "$id" 8G 30m cargo check --locked --manifest-path "$d/Cargo.toml" --all-targets --keep-going --message-format=short
+    st=$( [ "$RC" = 0 ] && echo green || echo red )
+    echo "$st $cyc $ST/logs/$id.log" > "$ST/standalone/$(tr / _ <<< "$d").status"
+    if [ "$st" = red ]; then
+      errors_of "$ST/logs/$id.log" | head -20 > "$ST/standalone/$(tr / _ <<< "$d").errors"
+      o=$(owner_of "$d/")
+      if ! cmp -s "$ST/standalone/$(tr / _ <<< "$d").errors" "$ST/standalone/$(tr / _ <<< "$d").sent" 2>/dev/null; then
+        [ "$o" != unowned ] && "${XBUS[@]}" send "$ME" "$o" "standalone workspace $d does not check at $cyc: $(head -c 1200 "$ST/standalone/$(tr / _ <<< "$d").errors" | tr '\n' ' ') log: $ST/logs/$id.log" > /dev/null
+        cp "$ST/standalone/$(tr / _ <<< "$d").errors" "$ST/standalone/$(tr / _ <<< "$d").sent"
+      fi
+    else rm -f "$ST/standalone/$(tr / _ <<< "$d").errors"; fi
+  done
+}
+
+gate_builds() { # cycle: one `cargo test --no-run` per crate (all its gated targets at once),
+  local cyc=$1 gid key                       # the two crate families in parallel targets
+  : > "$ST/keys.$cyc"
+  for gid in $(cat "$ST/run.$cyc"); do
+    IFS=$'\t' read -r lane crate target features filters class env args <<< "$(gget "$gid" line)"
+    key=$(gate_build "$crate" "$target" "$features")
+    gset "$gid" key "$key"
+    printf '%s\n' "$key" >> "$ST/keys.$cyc"
+  done
+  sort -u "$ST/keys.$cyc" -o "$ST/keys.$cyc"
+  # group: the key without its target selection
+  awk '{g=$0; gsub(/ --(lib|test [^ ]+|bin [^ ]+|example [^ ]+)/, "", g); print g "\t" $0}' "$ST/keys.$cyc" | sort > "$ST/groups.$cyc"
+  build_family() { # family target-dir
+    local g sels gk all
+    for g in $(cut -f1 "$ST/groups.$cyc" | sort -u | tr ' ' '\001'); do
+      g=$(tr '\001' ' ' <<< "$g")
+      if grep -qE -- '-p (panzk|dsig)' <<< "$g"; then [ "$1" = a ] || continue; else [ "$1" = b ] || continue; fi
+      sels=$(awk -F'\t' -v g="$g" '$1==g{k=$2; sub(/^.*--locked /,"",k); print $2}' "$ST/groups.$cyc" | grep -oE -- '--(lib|test [^ ]+|bin [^ ]+|example [^ ]+)' | sort -u | tr '\n' ' ')
+      # a gate on every target of the crate builds every target
+      all=$(awk -F'\t' -v g="$g" '$1==g && $2==g' "$ST/groups.$cyc")
+      [ -n "$all" ] && sels=""
+      gk=$(printf '%s' "$g" | md5 -q | cut -c1-8)
+      # shellcheck disable=SC2086
+      JOB_TARGET=$2 hbox_job "gb-$cyc-$gk" 18G 1h $g $sels --no-run --message-format=json-render-diagnostics
+      local brc=$RC k kid
+      for k in $(awk -F'\t' -v g="$g" '$1==g{print $2}' "$ST/groups.$cyc" | tr ' ' '\001'); do
+        k=$(tr '\001' ' ' <<< "$k"); kid=$(printf '%s' "$k" | md5 -q | cut -c1-8)
+        exes_for "$ST/logs/gb-$cyc-$gk.log" "$k" > "$ST/exes.$kid"
+        echo "$brc" > "$ST/buildrc.$kid"; echo "gb-$cyc-$gk" > "$ST/buildlog.$kid"
+        # One failing target stops cargo for the crate: then each gated target builds alone, so
+        # one red target does not hold back the crate's other gates.
+        if [ "$brc" != 0 ] && [ -n "$sels" ] && [ "$(wc -w <<< "$sels")" -gt 1 ]; then
+          # shellcheck disable=SC2086
+          JOB_TARGET=$2 hbox_job "gb-$cyc-$kid" 18G 1h $k --no-run --message-format=json-render-diagnostics
+          exes_for "$ST/logs/gb-$cyc-$kid.log" "$k" > "$ST/exes.$kid"
+          echo "$RC" > "$ST/buildrc.$kid"; echo "gb-$cyc-$kid" > "$ST/buildlog.$kid"
+        fi
+      done
+    done
+  }
+  build_family a "$TT" & local pa=$!
+  build_family b "$TT-b" & local pb=$!
+  wait "$pa" "$pb"
+}
+
+gate_cmd() { # gid -> the bash snippet that runs its executables on hbox
+  local gid=$1 kid crate dir e script
+  IFS=$'\t' read -r lane crate target features filters class env args <<< "$(gget "$gid" line)"
+  kid=$(printf '%s' "$(gget "$gid" key)" | md5 -q | cut -c1-8)
+  case "$crate" in path:*) dir=${crate#path:} ;; *) dir=$(crate_dir_rel "$crate") ;; esac
+  [ "$filters" = - ] && filters=""; [ "$env" = - ] && env=""; [ "$args" = - ] && args=""
+  script="cd $W/$dir; rc=0; n=0"
+  for e in $(cat "$ST/exes.$kid"); do
+    script="$script; echo ==== $e; env CARGO_MANIFEST_DIR=$W/$dir CARGO_PKG_NAME=${crate##*[:/]} $env $e $filters $args || rc=\$?"
+  done
+  echo "$script; exit \$rc"
+}
+
+gate_result() { # gid cycle logid rc peak
+  local gid=$1 cyc=$2 lid=$3 rc=$4 peak=$5 st
+  if [ "$rc" = 0 ]; then st=green; elif [ "$rc" = 124 ]; then st=timeout; else st=red; fi
+  [ "$st" = green ] && ! grep -qE '^running [1-9]' "$ST/logs/$lid.log" && st=no-tests-matched
+  local was; was=$(gget "$gid" status)
+  gset "$gid" status "$st"; gset "$gid" cycle "$cyc"; gset "$gid" log "$ST/logs/$lid.log"; gset "$gid" peak "$peak"; gset "$gid" stale 0
+  gset "$gid" note "$(grep -E '^test result:' "$ST/logs/$lid.log" | head -3 | tr '\n' ' ')"
+  if [ "$st" != green ] && [ "$st" != "$was" ]; then
+    IFS=$'\t' read -r lane _ <<< "$(gget "$gid" line)"
+    "${XBUS[@]}" send "$ME" "$lane" "gate $st at cycle $cyc: $(gget "$gid" line | tr '\t' ' '). $(grep -E '^failures:|^    [A-Za-z0-9_:]+$|panicked at|^test result:' "$ST/logs/$lid.log" | head -12 | tr '\n' ' ') log: $ST/logs/$lid.log" > /dev/null
+  fi
+}
+
+gate_runs() { # cycle
+  local cyc=$1 gid kid running=0 rc
+  for gid in $(cat "$ST/run.$cyc"); do
+    kid=$(printf '%s' "$(gget "$gid" key)" | md5 -q | cut -c1-8)
+    if [ "$(cat "$ST/buildrc.$kid" 2>/dev/null)" != 0 ] || [ ! -s "$ST/exes.$kid" ]; then
+      gset "$gid" status build-red; gset "$gid" cycle "$cyc"; gset "$gid" log "$ST/logs/$(cat "$ST/buildlog.$kid").log"
+      gset "$gid" note "$(grep -vE '^\{' "$ST/logs/$(cat "$ST/buildlog.$kid").log" | grep -E '^error' | head -3 | tr '\n' ' ')"
+      continue
+    fi
+    if [ "$(cut -f6 <<< "$(gget "$gid" line)")" = heavy ]; then
+      gset "$gid" heavy-pending "$cyc"; cp "$ST/exes.$kid" "$GS/$gid/exes"; gset "$gid" cmd "$(gate_cmd "$gid")"; continue
+    fi
+    (
+      JOB_TARGET=$TT hbox_job "gr-$cyc-$gid" 6G 20m bash -c "$(gate_cmd "$gid")"
+      if [ "$RC" = 137 ] || grep -q 'oom_kill [1-9]' "$ST/logs/gr-$cyc-$gid.log.oom" 2>/dev/null; then
+        gset "$gid" heavy-pending "$cyc"; cp "$ST/exes.$kid" "$GS/$gid/exes"; gset "$gid" cmd "$(gate_cmd "$gid")"; gset "$gid" note "passed 6 GB; runs on the big worker"
+      else
+        gate_result "$gid" "$cyc" "gr-$cyc-$gid" "$RC" "$PEAK"
+      fi
+    ) &
+    running=$((running + 1))
+    if [ "$running" -ge 3 ]; then wait -n; running=$((running - 1)); fi
+  done
+  wait
+}
+
+heavy_gates() { # in the big worker: run pending heavy gates, newest cycle's build, one at a time
+  local gid
+  for gid in $(ls "$GS" 2>/dev/null); do
+    [ -n "$(gget "$gid" heavy-pending)" ] || continue
+    local cyc; cyc=$(gget "$gid" heavy-pending); rm -f "$GS/$gid/heavy-pending"
+    hbox_job "gh-$cyc-$gid" 32G 3h bash -c "$(gget "$gid" cmd)"
+    gate_result "$gid" "$cyc" "gh-$cyc-$gid" "$RC" "$PEAK"
+    return 0
+  done
+  return 1
+}
+
+write_verdict() { # cycle loop-id seconds
+  local cyc=$1 lid=$2 secs=$3 gid st lane
+  {
+    echo "TREE VERDICT, cycle $cyc (synced $(date -r "$ST/last-sync" '+%H:%M:%S'), cycle took ${secs} s)"
+    echo
+    echo "Workspace check: $(head -1 "$ST/latest-errors.txt" | sed 's/^workspace check [^:]*: //')"
+    sed -n '3,400p' "$ST/latest-errors.txt"
+    echo
+    echo "Standalone workspaces (cargo check --all-targets of their own manifest):"
+    for f in "$ST"/standalone/*.status; do [ -f "$f" ] && printf '  %-48s %s\n' "$(basename "$f" .status | tr _ /)" "$(cat "$f")"; done
+    echo
+    echo "Gates (lane, crate, target, filters: status at cycle; note):"
+    for gid in $(ls "$GS"); do
+      [ -f "$GS/$gid/line" ] || continue
+      grep -qxF "$(gget "$gid" line)" <(gate_lines) || continue
+      printf '%s\t%s@%s\t%s%s\n' "$(cut -f1-5 <<< "$(gget "$gid" line)" | tr '\t' ' ' | sed 's/ - / /g')" "$(gget "$gid" status)" "$(gget "$gid" cycle)" \
+        "$( [ -n "$(gget "$gid" heavy-pending)" ] && echo "heavy run pending; " )" "$(gget "$gid" note)"
+    done | sort
+    echo
+    echo "Uncommitted files by lane (count, oldest age):"
+    uncommitted_by_lane
+  } > "$ST/verdict.txt.new"
+  mv "$ST/verdict.txt.new" "$ST/verdict.txt"
+}
+
+uncommitted_by_lane() {
+  local now; now=$(date +%s)
+  (cd "$REPO" && git status --porcelain --untracked-files=all 2>/dev/null) | cut -c4- | while read -r f; do
+    [ -e "$REPO/$f" ] && m=$(stat -f %m "$REPO/$f") || m=$now
+    printf '%s\t%s\t%s\n' "$(owner_of "$f")" "$f" "$m"
+  done | sort > "$ST/uncommitted.tsv"
+  awk -F'\t' -v now="$now" '{c[$1]++; if (!($1 in o) || $3 < o[$1]) o[$1]=$3} END {for (l in c) printf "  %-18s %4d files, oldest %d min\n", l, c[l], (now-o[l])/60}' "$ST/uncommitted.tsv" | sort
+}
+
+commit_nudges() { # cycle: a lane whose files all sit in crates that check green and whose gates are green
+  local cyc=$1 lane files bad gid
+  for lane in $(cut -f1 "$ST/uncommitted.tsv" | sort -u); do
+    [ "$lane" = unowned ] && continue
+    files=$(awk -F'\t' -v l="$lane" '$1==l{print $2}' "$ST/uncommitted.tsv")
+    bad=0
+    grep -q "^== $lane\$" "$ST/latest-errors.txt" && bad=1
+    for gid in $(ls "$GS"); do
+      [ "$(cut -f1 <<< "$(gget "$gid" line)")" = "$lane" ] || continue
+      grep -qxF "$(gget "$gid" line)" <(gate_lines) || continue
+      case "$(gget "$gid" status)" in green) ;; *) bad=1 ;; esac
+      [ "$(gget "$gid" stale)" = 1 ] && bad=1
+    done
+    [ "$bad" = 0 ] || continue
+    local sig; sig=$(printf '%s' "$files" | md5 -q)
+    [ "$(cat "$ST/nudged.$lane" 2>/dev/null)" = "$sig" ] && continue
+    echo "$sig" > "$ST/nudged.$lane"
+    "${XBUS[@]}" send "$ME" "$lane" "cycle $cyc: your files check green and your gates are green. Commit them now, by path: $(printf '%s' "$files" | head -c 1200 | tr '\n' ' ')" > /dev/null
+  done
+}
+
 next_requests() { # print "from<TAB>text" for bus messages to integrator after our offset
   [ -f "$ST/bus-offset" ] || stat -f %z "$BUSFILE" > "$ST/bus-offset"
   # Complete lines only: the offset advances to the last newline read.
@@ -610,7 +977,7 @@ next_requests() { # print "from<TAB>text" for bus messages to integrator after o
     for (const line of buf.subarray(0, end).toString("utf8").split("\n")) {
       if (!line.trim()) continue;
       let e; try { e = JSON.parse(line); } catch { continue; }
-      if (e.type === "msg" && e.to === "integrator" && e.from !== "integrator")
+      if ((e.type === "msg" || e.type === "ask") && e.to === "integrator" && e.from !== "integrator")
         console.log(e.from + "\t" + String(e.text).replace(/\s+/g, " ").trim());
     }
     fs.writeFileSync(offFile, String(off + end + 1));' "$BUSFILE" "$ST/bus-offset"
@@ -633,11 +1000,10 @@ serve() { # intake and queue file; the workers run beside it in the same process
   done
   local w
   for w in checker builder runner big; do :; done
-  checker >> "$ST/serve.out" 2>&1 &
-  builder a "$TT" >> "$ST/serve.out" 2>&1 &
+  converge >> "$ST/serve.out" 2>&1 &
+  builder a "$TT" >> "$ST/serve.out" 2>&1 &      # the door: one-off runs and examples
   builder b "$TT-b" >> "$ST/serve.out" 2>&1 &
   WORKER=runner-1 runner >> "$ST/serve.out" 2>&1 &
-  WORKER=runner-2 runner >> "$ST/serve.out" 2>&1 &
   big >> "$ST/serve.out" 2>&1 &
   while :; do
     take_requests
