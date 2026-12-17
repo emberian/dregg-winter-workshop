@@ -218,35 +218,52 @@ structure Change.WF (c : Change) : Prop where
   new : ∀ l, c.new = some l → 73 ≤ l ∧ l ≤ maxImage
   diff : ∀ l, c.old = some l → c.new = some l → 4 * c.diff < l
 
-/-- Words of one change's checks, after its terms: `sb + i` is byte `i` of its address, `sb + 32 ..`
-the borrow chain to the next address, `sb + 64` the difference carry, `sb + 65 + 8 k ..` the
-executable byte and lamport words of side `k` (`0` old, `1` new). -/
-def shapeWords : Nat := 96
-
-/-- A change with each image's length and term base, and its check words. -/
+/-- A change with each image's length and term base, and its check words after its terms: `sb ..
+sb + 31` the address bytes, `fo` and `fn` five words for each present side (executable byte,
+masked lamport words and their carries), `db` the difference carry (two images of equal length),
+`ob ..` the borrow chain to the next change's address (all but the last change), `next` the first
+word after the change. No word is left unused. -/
 structure Placed where
   old : Option (Nat × Nat)
   new : Option (Nat × Nat)
   diff : Nat
   sb : Nat
+  fo : Nat
+  fn : Nat
+  db : Nat
+  ob : Nat
+  next : Nat
 
 def sideWords : Option Nat → Nat
   | none => 0
   | some l => termWords l
 
-/-- One change's old term from `b`, then its new term, then its check words. -/
-def placeOne (c : Change) (b : Nat) : Placed :=
-  ⟨c.old.map (·, b), c.new.map (·, b + sideWords c.old), c.diff, b + sideWords c.old + sideWords c.new⟩
+/-- Both images are present and have the same length. -/
+def Change.sameLen (c : Change) : Bool :=
+  match c.old, c.new with
+  | some l, some l' => l == l'
+  | _, _ => false
 
-/-- Each change's old term, new term and check words, from `b`. -/
+/-- One change from `b`: its old term, its new term, then its check words; `more` when a change
+follows (whose address this one's chain compares). -/
+def placeOne (c : Change) (more : Bool) (b : Nat) : Placed :=
+  let nb := b + sideWords c.old
+  let sb := nb + sideWords c.new
+  let fo := sb + 32
+  let fn := fo + (if c.old.isSome then 5 else 0)
+  let db := fn + (if c.new.isSome then 5 else 0)
+  let ob := db + (if c.sameLen then 1 else 0)
+  ⟨c.old.map (·, b), c.new.map (·, nb), c.diff, sb, fo, fn, db, ob, ob + (if more then 32 else 0)⟩
+
+/-- Each change from `b`. -/
 def place : List Change → Nat → List Placed
   | [], _ => []
-  | c :: cs, b => placeOne c b :: place cs ((placeOne c b).sb + shapeWords)
+  | c :: cs, b => placeOne c (!cs.isEmpty) b :: place cs (placeOne c (!cs.isEmpty) b).next
 
 /-- The first word after the changes placed from `b`. -/
 def placeEnd : List Change → Nat → Nat
   | [], b => b
-  | c :: cs, b => placeEnd cs (b + sideWords c.old + sideWords c.new + shapeWords)
+  | c :: cs, b => placeEnd cs (placeOne c (!cs.isEmpty) b).next
 
 /-! ## Rows of one change -/
 
@@ -255,17 +272,18 @@ def sideImage (w : Nat → BitVec 64) : Option (Nat × Nat) → Option Bytes
   | none => none
   | some (l, b) => some (imageOf w (imageBase b) l)
 
+/-- The present sides: their check words, image length and term base. -/
 def Placed.sides (p : Placed) : List (Nat × Nat × Nat) :=
-  (p.old.map fun x => (0, x.1, x.2)).toList ++ (p.new.map fun x => (1, x.1, x.2)).toList
+  (p.old.map fun x => (p.fo, x.1, x.2)).toList ++ (p.new.map fun x => (p.fn, x.1, x.2)).toList
 
 /-- Every image's address bytes are the words `sb + i`. -/
 def keyRows (p : Placed) : List SlabAndRow :=
   p.sides.flatMap fun x => (List.range 32).map fun i => byteRow (imageBase x.2.2) (x.2.1 - 32 + i) (p.sb + i)
 
-/-- Side `k`'s image (length `l`, term base `b`): its executable byte is `0` or `1`, and its
-lamports (the first two image words) are not zero. -/
-def liveRows (sb : Nat) (x : Nat × Nat × Nat) : List SlabAndRow :=
-  let f := sb + 65 + 8 * x.1
+/-- A side's image (check words `f`, length `l`, term base `b`): its executable byte is `0` or
+`1`, and its lamports (the first two image words) are not zero. -/
+def liveRows (x : Nat × Nat × Nat) : List SlabAndRow :=
+  let f := x.1
   let ib := imageBase x.2.2
   [byteRow ib (x.2.1 - 65) f,
    SlabAndRow.eqLin (SlabLin.shift f (.srl 1)) SlabLin.zero,
@@ -283,15 +301,15 @@ def diffRows (p : Placed) : List SlabAndRow :=
     if l = l' then
       [carryRow ((SlabLin.shift (imageBase b + p.diff) (.sll 32)).xor
           (SlabLin.shift (imageBase b' + p.diff) (.sll 32)))
-        (SlabLin.const (BitVec.allOnes 64)) SlabLin.zero (p.sb + 64),
-       SlabAndRow.eqLin (sr63 (p.sb + 64)) (SlabLin.const 1#64)]
+        (SlabLin.const (BitVec.allOnes 64)) SlabLin.zero p.db,
+       SlabAndRow.eqLin (sr63 p.db) (SlabLin.const 1#64)]
     else []
   | _, _ => []
 
 /-- The address of `p` is below the address of `q`. -/
 def orderRows (p q : Placed) : List SlabAndRow :=
-  ltRows ((List.range 32).map fun i => (wd (p.sb + i), wd (q.sb + i))) (p.sb + 32) ++
-    [SlabAndRow.eqLin (sr63 (p.sb + 32)) (SlabLin.const 1#64)]
+  ltRows ((List.range 32).map fun i => (wd (p.sb + i), wd (q.sb + i))) p.ob ++
+    [SlabAndRow.eqLin (sr63 p.ob) (SlabLin.const 1#64)]
 
 /-- One side's lattice term from the accumulator `acc`, and the accumulator after it. -/
 def termAt (add : Bool) (acc : Fin 1024 → Nat) : Option (Nat × Nat) → List SlabAndRow × (Fin 1024 → Nat)
@@ -301,7 +319,7 @@ def termAt (add : Bool) (acc : Fin 1024 → Nat) : Option (Nat × Nat) → List 
 def changeRows (acc : Fin 1024 → Nat) (p : Placed) : List SlabAndRow × (Fin 1024 → Nat) :=
   let o := termAt false acc p.old
   let n := termAt true o.2 p.new
-  (o.1 ++ n.1 ++ keyRows p ++ p.sides.flatMap (liveRows p.sb) ++ diffRows p, n.2)
+  (o.1 ++ n.1 ++ keyRows p ++ p.sides.flatMap liveRows ++ diffRows p, n.2)
 
 /-- All changes from the accumulator `acc`: their rows, and the final accumulator. -/
 def stepRows : List Placed → (Fin 1024 → Nat) → List SlabAndRow × (Fin 1024 → Nat)
@@ -386,21 +404,21 @@ theorem lamportsOf_image (w : Nat → BitVec 64) (ib l : Nat) (hl : 8 ≤ l) :
   simp [List.range, List.range.loop, imgByte, UInt8.toNat_ofNat']
   omega
 
-theorem live_of (w : Nat → BitVec 64) (sb k l b : Nat) (hl : 73 ≤ l ∧ l ≤ maxImage)
-    (h : ∀ r ∈ liveRows sb (k, l, b), r.Sat w) : Live (imageOf w (imageBase b) l) := by
+theorem live_of (w : Nat → BitVec 64) (f l b : Nat) (hl : 73 ≤ l ∧ l ≤ maxImage)
+    (h : ∀ r ∈ liveRows (f, l, b), r.Sat w) : Live (imageOf w (imageBase b) l) := by
   simp only [liveRows, List.mem_cons, List.mem_nil_iff, or_false, forall_eq_or_imp, forall_eq] at h
   obtain ⟨hf, hs, hm0, hm1, hadd, hcar, htop⟩ := h
   refine ⟨by rw [imageOf_length]; exact hl, ?_, ?_⟩
   · have fb := byteRow_sound hf
     have sh := (eqLin_sat_iff w _ _).1 hs
     rw [eval_shift, eval_srl _ _ (by decide), eval_zero] at sh
-    have lt2 : (w (sb + 65 + 8 * k)).toNat < 2 := by
+    have lt2 : (w f).toNat < 2 := by
       have := congrArg BitVec.toNat sh
       rw [BitVec.toNat_ushiftRight, Nat.shiftRight_eq_div_pow] at this
       simp at this
       omega
     rw [imageOf_length, imageOf_getElem w _ l _ (by omega), ← fb]
-    rcases (by omega : (w (sb + 65 + 8 * k)).toNat = 0 ∨ (w (sb + 65 + 8 * k)).toNat = 1) with e | e <;>
+    rcases (by omega : (w f).toNat = 0 ∨ (w f).toNat = 1) with e | e <;>
       simp [e]
   · rw [lamportsOf_image w _ l (by omega)]
     have e0 := andRow_eq hm0
@@ -419,13 +437,13 @@ theorem live_of (w : Nat → BitVec 64) (sb k l b : Nat) (hl : 73 ≤ l ∧ l �
     split at c <;> omega
 
 theorem side_ok (w : Nat → BitVec 64) (p : Placed)
-    (hk : ∀ r ∈ keyRows p, r.Sat w) (hl : ∀ r ∈ p.sides.flatMap (liveRows p.sb), r.Sat w)
+    (hk : ∀ r ∈ keyRows p, r.Sat w) (hl : ∀ r ∈ p.sides.flatMap liveRows, r.Sat w)
     (k l b : Nat) (mem : (k, l, b) ∈ p.sides) (hlen : 73 ≤ l ∧ l ≤ maxImage) :
     Live (imageOf w (imageBase b) l) ∧ keyOf (imageOf w (imageBase b) l) = keyWords w p ∧
       ∀ i, i < 32 → (w (p.sb + i)).toNat < 256 := by
   have bytes : ∀ i, i < 32 → (w (p.sb + i)).toNat = imgByte w (imageBase b) (l - 32 + i) := fun i hi =>
     byteRow_sound (hk _ (List.mem_flatMap.2 ⟨(k, l, b), mem, List.mem_map.2 ⟨i, List.mem_range.2 hi, rfl⟩⟩))
-  refine ⟨live_of w p.sb k l b hlen (fun r hr => hl r (List.mem_flatMap.2 ⟨_, mem, hr⟩)), ?_, ?_⟩
+  refine ⟨live_of w k l b hlen (fun r hr => hl r (List.mem_flatMap.2 ⟨_, mem, hr⟩)), ?_, ?_⟩
   · rw [keyOf_image w _ l (by omega), keyWords]
     apply List.map_congr_left
     intro i hi
@@ -466,19 +484,19 @@ theorem differ_of (w : Nat → BitVec 64) (l b b' j : Nat) (hj : 4 * j < l)
   rw [z, BitVec.xor_self, eval_const, eval_zero] at cr
   simp at cr
 
-theorem changeRows_sound (w : Nat → BitVec 64) (c : Change) (hc : c.WF) (b : Nat) (acc : Fin 1024 → Nat)
-    (h : ∀ r ∈ (changeRows acc (placeOne c b)).1, r.Sat w) :
-    ChangeOk w (placeOne c b) ∧
-    ∀ i : Fin 1024, ((w ((changeRows acc (placeOne c b)).2 i)).toNat % 65536 : Int) =
+theorem changeRows_sound (w : Nat → BitVec 64) (c : Change) (hc : c.WF) (more : Bool) (b : Nat)
+    (acc : Fin 1024 → Nat) (h : ∀ r ∈ (changeRows acc (placeOne c more b)).1, r.Sat w) :
+    ChangeOk w (placeOne c more b) ∧
+    ∀ i : Fin 1024, ((w ((changeRows acc (placeOne c more b)).2 i)).toNat % 65536 : Int) =
       (((w (acc i)).toNat % 65536 : Int) +
-        (latOpt ((placeOne c b).newImage w) i - latOpt ((placeOne c b).oldImage w) i)) % 65536 := by
-  let p := placeOne c b
+        (latOpt ((placeOne c more b).newImage w) i - latOpt ((placeOne c more b).oldImage w) i)) % 65536 := by
+  let p := placeOne c more b
   simp only [changeRows, List.mem_append] at h
   have ho : ∀ r ∈ (termAt false acc p.old).1, r.Sat w := fun r hr => h r (.inl (.inl (.inl (.inl hr))))
   have hn : ∀ r ∈ (termAt true (termAt false acc p.old).2 p.new).1, r.Sat w :=
     fun r hr => h r (.inl (.inl (.inl (.inr hr))))
   have hk : ∀ r ∈ keyRows p, r.Sat w := fun r hr => h r (.inl (.inl (.inr hr)))
-  have hl : ∀ r ∈ p.sides.flatMap (liveRows p.sb), r.Sat w := fun r hr => h r (.inl (.inr hr))
+  have hl : ∀ r ∈ p.sides.flatMap liveRows, r.Sat w := fun r hr => h r (.inl (.inr hr))
   have hd : ∀ r ∈ diffRows p, r.Sat w := fun r hr => h r (.inr hr)
   have lo : ∀ l b', p.old = some (l, b') → 73 ≤ l ∧ l ≤ maxImage := by
     intro l b' e
@@ -513,7 +531,7 @@ theorem changeRows_sound (w : Nat → BitVec 64) (c : Change) (hc : c.WF) (b : N
     | some (l, b'), hx =>
       simp only [sideImage, Option.some.injEq] at hx
       subst hx
-      have s := side 0 l b' (by simp [Placed.sides, e]) (lo l b' e)
+      have s := side p.fo l b' (by simp [Placed.sides, e]) (lo l b' e)
       exact ⟨s.1, s.2.1⟩
   · intro x hx
     change sideImage w p.new = some x at hx
@@ -521,7 +539,7 @@ theorem changeRows_sound (w : Nat → BitVec 64) (c : Change) (hc : c.WF) (b : N
     | some (l, b'), hx =>
       simp only [sideImage, Option.some.injEq] at hx
       subst hx
-      have s := side 1 l b' (by simp [Placed.sides, e]) (ln l b' e)
+      have s := side p.fn l b' (by simp [Placed.sides, e]) (ln l b' e)
       exact ⟨s.1, s.2.1⟩
   · change sideImage w p.old ≠ sideImage w p.new
     match eo : p.old, en : p.new, hd with
@@ -558,12 +576,12 @@ theorem changeRows_sound (w : Nat → BitVec 64) (c : Change) (hc : c.WF) (b : N
       | none => exact absurd e o
       | some l =>
         have e' : p.old = some (l, b) := by simp [p, placeOne, e]
-        exact (side 0 l b (by simp [Placed.sides, e']) (hc.old l e)).2.2 i hi
+        exact (side p.fo l b (by simp [Placed.sides, e']) (hc.old l e)).2.2 i hi
     · cases e : c.new with
       | none => exact absurd e n
       | some l =>
         have e' : p.new = some (l, b + sideWords c.old) := by simp [p, placeOne, e]
-        exact (side 1 l (b + sideWords c.old) (by simp [Placed.sides, e']) (hc.new l e)).2.2 i hi
+        exact (side p.fn l (b + sideWords c.old) (by simp [Placed.sides, e']) (hc.new l e)).2.2 i hi
   · intro i
     have a := termAt_sound w false acc p.old lo ho i
     have a' := termAt_sound w true _ p.new ln hn i
@@ -592,7 +610,7 @@ theorem order_sound (w : Nat → BitVec 64) (p q : Placed) (hp : ∀ i, i < 32 �
     (hq : ∀ i, i < 32 → (w (q.sb + i)).toNat < 256) (h : ∀ r ∈ orderRows p q, r.Sat w) :
     keyWords w p < keyWords w q := by
   simp only [orderRows, List.mem_append, List.mem_singleton] at h
-  have chain := ltRows_sound w ((List.range 32).map fun i => (wd (p.sb + i), wd (q.sb + i))) (p.sb + 32)
+  have chain := ltRows_sound w ((List.range 32).map fun i => (wd (p.sb + i), wd (q.sb + i))) p.ob
     (by simp) (fun r hr => h r (.inl hr))
   have top := (eqLin_sat_iff w _ _).1 (h _ (.inr rfl))
   rw [eval_sr63, eval_const] at top
@@ -616,8 +634,9 @@ theorem stepRows_sound (w : Nat → BitVec 64) : ∀ (s : List Change) (b : Nat)
   | c :: cs, b, acc, hwf, h => by
     have hc := hwf c List.mem_cons_self
     simp only [place, stepRows, List.mem_append] at h ⊢
-    have one := changeRows_sound w c hc b acc (fun r hr => h r (.inl (.inl hr)))
-    have rest := stepRows_sound w cs ((placeOne c b).sb + shapeWords) (changeRows acc (placeOne c b)).2
+    have one := changeRows_sound w c hc _ b acc (fun r hr => h r (.inl (.inl hr)))
+    have rest := stepRows_sound w cs (placeOne c (!cs.isEmpty) b).next
+      (changeRows acc (placeOne c (!cs.isEmpty) b)).2
       (fun c' hc' => hwf c' (List.mem_cons_of_mem _ hc')) (fun r hr => h r (.inr hr))
     refine ⟨?_, ?_, fun i => ?_⟩
     · intro p hp
