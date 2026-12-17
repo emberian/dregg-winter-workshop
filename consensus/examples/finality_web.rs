@@ -12,7 +12,8 @@ unsafe extern "C" {
 #[no_mangle]
 pub extern "C" fn check(mode: u32, size: usize) -> u32 {
     let limit = match mode {
-        0 | 1 => ethereum::UPDATE_LIMIT,
+        0 => ethereum::UPDATE_LIMIT + 4096,
+        1 => ethereum::UPDATE_LIMIT,
         2 => 8 << 20,
         _ => return 0,
     };

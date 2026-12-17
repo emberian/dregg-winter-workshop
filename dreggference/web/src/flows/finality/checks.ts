@@ -10,14 +10,25 @@ export const captures = {
     scope: "The verifier pins a private committee and this order’s opening account. The Solana balances come from the recorded test VM, without an independent bank proof.",
     steps: ["Test committee", "Vault receipt", "Recorded VM balances"],
   },
+  sepolia: {
+    title: "Ethereum Sepolia · Captured 2026-12-17",
+    name: "sepolia-2026-12-17.json",
+    mode: 0,
+    chain: "Ethereum Sepolia · Gloas",
+    summary: "Start at the beacon root you trust and follow the sync committee to a finalized execution block.",
+    scope: "You supply the starting beacon root, its slot and the time of the check. The verifier assumes the sync committee and Ethereum consensus. Paste a newer bootstrap and finality update from any beacon node to check today's head.",
+    steps: ["Starting committee", "Signed finality", "Finalized block"],
+    anchor: { network: "sepolia", beaconRoot: "a2949c336ef7afdec35c5856885977562dfc569fd57184915bb1c72c1fef15f9", slot: 11812896, observedAt: 1797497691 },
+  },
   mainnet: {
     title: "Ethereum mainnet · Historical",
     name: "mainnet.json",
     mode: 0,
     chain: "Ethereum · Fulu",
-    summary: "Start at the retained beacon root, change committees and open a transaction in the finalized history.",
-    scope: "The verifier starts at a built-in beacon root and assumes registered keys and Ethereum consensus. This transfer is historical and unrelated to a workshop payout.",
-    steps: ["Committee handoff", "Finalized block", "Transfer receipt"],
+    summary: "Start at the beacon root you trust, change committees and reach a finalized execution block.",
+    scope: "You supply the starting beacon root, its slot and the time of the check. The values filled in are those of this historical capture. The verifier assumes registered keys and Ethereum consensus.",
+    steps: ["Committee handoff", "Signed finality", "Finalized block"],
+    anchor: { network: "mainnet", beaconRoot: "173df03aed0a96410ca4008cfd5b571d7ec951c0fe5ebbf6bd1fc63f8e0b4e44", slot: 15867904, observedAt: 1797376583 },
   },
   bank: {
     title: "Solana banks · Private test",
@@ -31,11 +42,12 @@ export const captures = {
 } as const;
 export type Capture = keyof typeof captures;
 
+export type Anchor = { network: "sepolia" | "mainnet"; beaconRoot: string; slot: number; observedAt: number };
 type Ethereum = {
-  checkpoint: { slot: number; beaconRoot: string; observedSlot: number };
+  profile: string;
+  checkpoint: { slot: number; beaconRoot: string; observedSlot: number; window: number; forkSlot: number; version: string; genesis: string };
   updates: { finalizedSlot: number; participants: number; memberCount: number; beaconRoot: string; attestedSlot: number; bitmap: string }[];
-  execution: { blockNumber: number; blockHash: string };
-  transfer: { blockNumber: number; transactionHash: string; recipient: string; valueWei: string; index: number };
+  execution: { blockNumber: number | null; blockHash: string };
 };
 type Escrow = {
   vault: string; code_hash: string; opening_hash: string; record: string;
@@ -59,21 +71,23 @@ function units(amount: string | number, places: number) {
 }
 
 export function reading({ report: r }: Check): Reading {
-  if ("transfer" in r) {
-    const [first, last] = r.updates;
-    if (!first || !last) throw Error("Missing committee transition");
+  if ("updates" in r) {
+    const last = r.updates[r.updates.length - 1];
+    if (!last) throw Error("Missing finality update");
+    const first = r.updates.length > 1 ? r.updates[0]! : undefined;
+    const block = r.execution.blockNumber === null ? "the execution block" : "block " + n(r.execution.blockNumber);
     return {
-      verdict: units(r.transfer.valueWei, 18) + " ETH in finalized history",
+      verdict: "Finalized slot " + n(last.finalizedSlot) + " · " + n(last.participants) + " / 512 signed",
       steps: [
-        n(first.participants) + " / 512 signed. The attested state at slot " + n(first.attestedSlot) + " commits to the next committee.",
+        first ? n(first.participants) + " / 512 signed. The attested state at slot " + n(first.attestedSlot) + " commits to the next committee."
+          : "The starting state at slot " + n(r.checkpoint.slot) + " opens the committee that signed.",
         n(last.participants) + " / 512 signed. Slot " + n(last.attestedSlot) + " attests to finalized slot " + n(last.finalizedSlot) + ".",
-        "Block " + n(r.execution.blockNumber) + " links to block " + n(r.transfer.blockNumber) +
-          ". The transaction at index " + r.transfer.index + " succeeded there.",
+        "The finalized beacon block commits to " + block + " " + r.execution.blockHash.slice(0, 16) + "…",
       ],
-      anchors: [["Initial slot", n(r.checkpoint.slot)], ["Initial beacon root · built into verifier", r.checkpoint.beaconRoot],
-        ["Observation ceiling", n(r.checkpoint.observedSlot)]],
-      details: [["Handoff · finalized slot", n(first.finalizedSlot)], ["Finalized beacon", last.beaconRoot], ["Execution hash", r.execution.blockHash],
-        ["Transaction", "0x" + r.transfer.transactionHash], ["Recipient", "0x" + r.transfer.recipient]],
+      anchors: [["Network · fork", r.profile + " · version " + r.checkpoint.version], ["Starting slot · you supplied", n(r.checkpoint.slot)],
+        ["Starting beacon root · you supplied", r.checkpoint.beaconRoot], ["Observation slot · from your date", n(r.checkpoint.observedSlot)],
+        ["Trust window · slots", n(r.checkpoint.window)], ["Signing fork from slot", n(r.checkpoint.forkSlot)], ["Genesis validators root", r.checkpoint.genesis]],
+      details: [...(first ? [["Handoff · finalized slot", n(first.finalizedSlot)] as Pair] : []), ["Finalized beacon", last.beaconRoot], ["Execution hash", r.execution.blockHash]],
     };
   }
   if ("solver" in r) return {

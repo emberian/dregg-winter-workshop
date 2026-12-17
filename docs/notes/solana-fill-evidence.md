@@ -105,12 +105,19 @@ resumable upload. In either case, the temporary account must be funded.
 ## Optional Solana adapter
 
 The [standalone SBF program](../../dreggference/crates/dreggference-fill-adapter/src/lib.rs)
-moves the modeled boundary to a **checkpoint account**. The test harness
-assigns the read-only account to the fixed demo authority `[0xce; 32]`.
-Its 132 bytes contain `DRGXCP01`, the configured Spine scope and the
-92-byte pin. The adapter checks ownership, tag, size and scope. The
-operator must arrange for this account to represent a finalized block
-under that policy. No consensus client is included.
+moves the modeled boundary to a **head account** the adapter itself owns
+and advances ([light.rs](../../dreggference/crates/dreggference-fill-adapter/src/light.rs)).
+Its first 212 bytes carry `DRGXCP02`, the Spine scope, the 92-byte pin
+(execution block, chain id, vault, code hash), the finalized beacon root
+and slot, the genesis validators root and the observation ceiling; 53
+more hold the network (current sync committee root, trust window, fork
+slot, signing version, layout). The adapter's upgrade authority anchors
+a head at a beacon bootstrap it trusts (opcode 9). Anyone may seal a
+committee (10) and advance the head (12) with a sync-committee update the
+program checks on chain: SSZ openings, the BLS aggregate through the
+SIMD-0388 syscalls and the compiled Lean admission decision. A pending
+`DRGXIN02` head, or any other account, is not a tip. The receipt checks
+read the tag, size and pin.
 
 The [SDK packet builder](../../dreggference/crates/dreggference-sdk/src/spine_vault/origin/adapter.rs)
 has the relayer and a fresh ephemeral key sign a single v1 packet. They
@@ -130,6 +137,9 @@ that same packet. See [storage and costs](solana-origin.md#checking-the-target-w
 | 4 with u32 LE offset and chunk | Append to an ephemeral signed `DRGXUP01` stage |
 | 5 with u32 LE offset and final chunk | Verify complete fill evidence, then shrink the stage to its authenticated record |
 | 6 with the same framing | Verify post-expiry absence and shrink to a gap record |
+| 9 with lane, anchor header, committee root and branch, network | Upgrade authority anchors a head |
+| 10 | Seal a staged `DRGXSC01` committee under the SSZ root of its keys |
+| 12 with committee count and expected block | Advance a head by a checked light-client step staged as `DRGXLU01` |
 
 The nonzero record uses `DRGXC102`. The first four padding bytes carry
 the position as u32 BE. Occupied left siblings follow the 104-byte header.

@@ -15,6 +15,11 @@ open Lean
 set_option autoImplicit false
 abbrev Check := Except String
 
+/-- The clock and signing fork version of the captured mainnet Fulu updates.
+The private test committee signs under the same version. -/
+def clock : Clock := ⟨16384, 411392 * 32⟩
+def version : UInt64 := 6
+
 def ensure (b : Bool) (why : String) : Check Unit := if b then pure () else throw why
 
 def field (j : Json) (name : String) : Check Json := j.getObjVal? name
@@ -162,7 +167,7 @@ def project (wrapper : Json) (rotate : Bool) (keys : Ssz.Committee)
   let vote : Vote := ⟨sig.toNat,a.slot.toNat,Fulu.number root,f.slot.toNat,
     Fulu.number (f.root hash),Fulu.number e.blockHash,selected.length⟩
   return ⟨⟨vote,⟨fork,finality,attested,false,shape⟩⟩,
-    Fulu.message hash genesis root,selected,signature,next⟩
+    Fulu.message hash version genesis root,selected,signature,next⟩
 
 /-- The subprocess accepts only these exact bytes. It implements the same blst
 aggregate primitive used by the native receiver; no decision bit is supplied.
@@ -181,7 +186,7 @@ def verifyBls (binary : System.FilePath) (u : Update) : IO Bool := do
 private def check (binary : System.FilePath) (a : Head) (prev stage : Nat)
     (u : Update) : IO Program.Report := do
   let complete := {u.report with facts := {u.report.facts with bls := ← verifyBls binary u}}
-  unless Program.pass a prev stage complete do throw (IO.userError "Fulu admission")
+  unless Program.pass clock a prev stage complete do throw (IO.userError "Fulu admission")
   return complete
 
 /-- All public checks for both routes precede construction of Program.Input.

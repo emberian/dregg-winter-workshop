@@ -1,25 +1,136 @@
-//! Strict Fulu updates for the native checkpoint writer and offline replay.
-//! The receiver supplies the anchor and cutoff. Only the CLI fixes the
-//! historical mainnet checkpoint and transaction question.
-//! Trust requires a fresh independent checkpoint, Ethereum sync-committee/PoP
-//! assumptions and data availability; this historical replay establishes no live freshness.
+//! Strict sync-committee light-client updates under a receiver-supplied
+//! anchor. The receiver chooses the network (fork layout, signing version,
+//! fork slot, trust window, genesis validators root), the finalized beacon
+//! root and slot it trusts, and the observation slot. Nothing in an update
+//! selects any of them. Trust requires a fresh independent checkpoint,
+//! Ethereum's sync-committee and proof-of-possession assumptions and data
+//! availability. The historical mainnet capture and its transfer question
+//! are a named test fixture of the CLI, not a trust root.
 mod bls;
 mod lean;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod onchain;
+#[cfg(not(target_arch = "wasm32"))]
 mod rlp;
 use bls::Key;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+#[cfg(not(target_arch = "wasm32"))]
 use sha3::Keccak256;
 type Check<T> = Result<T, &'static str>;
 type Word = [u8; 32];
-const ANCHOR: u64 = 15867904;
-const OBSERVED: u64 = 15879380;
 #[cfg(not(target_arch = "wasm32"))]
 const PERIOD: u64 = 8192;
 pub const UPDATE_LIMIT: usize = 192 * 1024;
-const CHECKPOINT: &str = "173df03aed0a96410ca4008cfd5b571d7ec951c0fe5ebbf6bd1fc63f8e0b4e44";
-const GENESIS: &str = "4b363db94e286120d76eb905340fdd4e54bfe9f06bf33ff6cf5ad27f511bfe95";
-const TX: &str = "b9464fb6d3fdd4539d7fae7f3d854cf94eda093b65b06079b5eb289a4db0b143";
+const SLOT_SECONDS: u64 = 12;
+
+/// The light-client container layout of one consensus fork: the JSON
+/// version label, and the generalized indices of the current and next
+/// sync committee and the finalized root in the attested state, and of
+/// the execution block hash in the block body.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fork {
+    /// Electra and Fulu: the header carries the full execution payload
+    /// header, opened at index 25 of the body.
+    Fulu,
+    /// Gloas: the header carries only the execution block hash, the bid's
+    /// parent block hash, opened at index 2856 of the body.
+    Gloas,
+}
+
+impl Fork {
+    pub fn label(self) -> &'static str {
+        match self {
+            Fork::Fulu => "fulu",
+            Fork::Gloas => "gloas",
+        }
+    }
+    fn current(self) -> u64 {
+        match self {
+            Fork::Fulu => 86,
+            Fork::Gloas => 2945,
+        }
+    }
+    fn next(self) -> u64 {
+        match self {
+            Fork::Fulu => 87,
+            Fork::Gloas => 2946,
+        }
+    }
+    fn finality(self) -> u64 {
+        match self {
+            Fork::Fulu => 169,
+            Fork::Gloas => 735,
+        }
+    }
+}
+
+/// One network as the receiver enrolls it. `fork_slot` is the first slot
+/// of the signing fork's first epoch; every signature slot must follow it,
+/// so `version` is what the committee signed under. `window` bounds how
+/// far past the installed head the observation slot may lie.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Network {
+    pub fork: Fork,
+    pub version: [u8; 4],
+    pub fork_slot: u64,
+    pub window: u64,
+    pub genesis: Word,
+    pub genesis_time: u64,
+}
+
+impl Network {
+    /// Ethereum Sepolia under Gloas (fork epoch 353024, version 0x90000076),
+    /// read from its beacon API spec and genesis on 2026-12-17.
+    pub const SEPOLIA: Network = Network {
+        fork: Fork::Gloas,
+        version: [0x90, 0, 0, 0x76],
+        fork_slot: 353_024 * 32,
+        window: 16_384,
+        genesis: hex_word("d8ea171f3c94aea21ebc42a1ed61052acf3f9209c00e4efbaaddac09ed9b8078"),
+        genesis_time: 1_655_733_600,
+    };
+    /// Ethereum mainnet under Fulu (fork epoch 411392, version 0x06000000).
+    pub const MAINNET: Network = Network {
+        fork: Fork::Fulu,
+        version: [6, 0, 0, 0],
+        fork_slot: 411_392 * 32,
+        window: 16_384,
+        genesis: hex_word("4b363db94e286120d76eb905340fdd4e54bfe9f06bf33ff6cf5ad27f511bfe95"),
+        genesis_time: 1_606_824_023,
+    };
+
+    pub fn named(name: &str) -> Option<Network> {
+        match name {
+            "sepolia" => Some(Network::SEPOLIA),
+            "mainnet" => Some(Network::MAINNET),
+            _ => None,
+        }
+    }
+
+    /// The slot in progress at a Unix time, or none before genesis.
+    pub fn slot_at(self, unix: u64) -> Option<u64> {
+        Some(unix.checked_sub(self.genesis_time)? / SLOT_SECONDS)
+    }
+}
+
+const fn hex_word(s: &str) -> Word {
+    let s = s.as_bytes();
+    let mut out = [0; 32];
+    let mut i = 0;
+    while i < 32 {
+        out[i] = nibble(s[2 * i]) << 4 | nibble(s[2 * i + 1]);
+        i += 1;
+    }
+    out
+}
+const fn nibble(c: u8) -> u8 {
+    match c {
+        b'0'..=b'9' => c - b'0',
+        b'a'..=b'f' => c - b'a' + 10,
+        _ => panic!("lowercase hex"),
+    }
+}
 fn require(b: bool, e: &'static str) -> Check<()> {
     if b {
         Ok(())
@@ -38,9 +149,6 @@ fn bytes(v: &Value, n: usize) -> Check<Vec<u8>> {
 }
 fn word(v: &Value) -> Check<Word> {
     Ok(bytes(v, 32)?.try_into().unwrap())
-}
-fn fixed(s: &str) -> Word {
-    hex(s).unwrap().try_into().unwrap()
 }
 fn number(v: &Value) -> Check<u64> {
     v.as_str()
@@ -64,6 +172,7 @@ fn pair(a: Word, b: Word) -> Word {
     h.update(b);
     h.finalize().into()
 }
+#[cfg(not(target_arch = "wasm32"))]
 fn keccak(b: &[u8]) -> Word {
     Keccak256::digest(b).into()
 }
@@ -130,6 +239,10 @@ fn uint256(v: &Value) -> Check<Word> {
     Ok(out)
 }
 fn payload(e: &Value) -> Check<Word> {
+    Ok(tree(payload_leaves(e)?))
+}
+/// The 17 field roots of an execution payload header, in SSZ order.
+fn payload_leaves(e: &Value) -> Check<Vec<Word>> {
     let bloom = bytes(&e["logs_bloom"], 256)?;
     let extra = hex(e["extra_data"]
         .as_str()
@@ -137,7 +250,7 @@ fn payload(e: &Value) -> Check<Word> {
         .strip_prefix("0x")
         .ok_or("hex prefix")?)?;
     require(extra.len() <= 32, "extra_data length")?;
-    Ok(tree(vec![
+    Ok(vec![
         word(&e["parent_hash"])?,
         padded(&bytes(&e["fee_recipient"], 20)?),
         word(&e["state_root"])?,
@@ -155,16 +268,17 @@ fn payload(e: &Value) -> Check<Word> {
         word(&e["withdrawals_root"])?,
         chunk(number(&e["blob_gas_used"])?),
         chunk(number(&e["excess_blob_gas"])?),
-    ]))
+    ])
 }
-fn header(h: &Value) -> Check<Word> {
+/// The beacon root of a light-client header, after opening its execution
+/// block hash in the body under the fork's layout.
+fn header(h: &Value, fork: Fork) -> Check<Word> {
     let b = &h["beacon"];
-    branch(
-        payload(&h["execution"])?,
-        &h["execution_branch"],
-        25,
-        word(&b["body_root"])?,
-    )?;
+    let (leaf, index) = match fork {
+        Fork::Fulu => (payload(&h["execution"])?, 25),
+        Fork::Gloas => (word(&h["execution_block_hash"])?, 2856),
+    };
+    branch(leaf, &h["execution_branch"], index, word(&b["body_root"])?)?;
     Ok(tree(vec![
         chunk(number(&b["slot"])?),
         chunk(number(&b["proposer_index"])?),
@@ -173,44 +287,75 @@ fn header(h: &Value) -> Check<Word> {
         word(&b["body_root"])?,
     ]))
 }
-fn fulu(w: &Value) -> Check<&Value> {
-    require(w["version"] == "fulu", "fork")?;
+/// The execution block hash a checked header commits to.
+fn block_hash(h: &Value, fork: Fork) -> Check<Word> {
+    match fork {
+        Fork::Fulu => word(&h["execution"]["block_hash"]),
+        Fork::Gloas => word(&h["execution_block_hash"]),
+    }
+}
+fn versioned(w: &Value, fork: Fork) -> Check<&Value> {
+    require(w["version"] == fork.label(), "fork")?;
     Ok(&w["data"])
 }
-/// Receiver-owned finalized beacon checkpoint, genesis validators root and
-/// cutoff. Limit acceptance to the Fulu fork and a short trusted interval.
+/// Receiver-owned finalized beacon checkpoint, its network and the
+/// observation slot. Acceptance is limited to the network's signing fork
+/// and its trust window.
 #[derive(Debug, Clone, Copy)]
 pub struct Anchor {
     pub beacon: Word,
     pub slot: u64,
-    pub genesis: Word,
     pub observed: u64,
+    pub network: Network,
 }
 
+impl Anchor {
+    /// A checkpoint the receiver trusts, observed at a Unix time it chooses
+    /// (the time of the check; for a recorded capture, the capture time).
+    pub fn dated(network: Network, beacon: Word, slot: u64, unix: u64) -> Check<Anchor> {
+        let observed = network.slot_at(unix).ok_or("date before genesis")?;
+        require(slot < observed, "anchor after observation")?;
+        Ok(Anchor {
+            beacon,
+            slot,
+            observed,
+            network,
+        })
+    }
+}
+
+/// Named test fixture: the mainnet checkpoint of the historical capture
+/// consensus/research/eth/mainnet.json, observed at slot 15879380.
 pub fn historical_mainnet() -> Anchor {
     Anchor {
-        beacon: fixed(CHECKPOINT),
-        slot: ANCHOR,
-        genesis: fixed(GENESIS),
-        observed: OBSERVED,
+        beacon: hex_word("173df03aed0a96410ca4008cfd5b571d7ec951c0fe5ebbf6bd1fc63f8e0b4e44"),
+        slot: 15_867_904,
+        observed: 15_879_380,
+        network: Network::MAINNET,
     }
 }
 
 fn bootstrap(w: &Value, pin: Anchor) -> Check<Vec<Key>> {
-    let d = fulu(w)?;
+    let fork = pin.network.fork;
+    let d = versioned(w, fork)?;
     let h = &d["header"];
-    require(header(h)? == pin.beacon, "anchor")?;
+    require(header(h, fork)? == pin.beacon, "anchor")?;
     require(number(&h["beacon"]["slot"])? == pin.slot, "slot")?;
     committee(
         d,
         word(&h["beacon"]["state_root"])?,
         "current_sync_committee",
-        86,
+        fork.current(),
     )
 }
 struct Advance<'a> {
     slot: u64,
-    execution: &'a Value,
+    attested: u64,
+    signature: u64,
+    beacon: Word,
+    block: Word,
+    finalized: &'a Value,
+    bits: Vec<u8>,
     next: Option<Vec<Key>>,
     participants: usize,
 }
@@ -221,18 +366,20 @@ fn advance<'a>(
     stage: u8,
     pin: Anchor,
 ) -> Check<Advance<'a>> {
-    let fork_check = require(w["version"] == "fulu", "fork");
+    let fork = pin.network.fork;
+    let fork_check = require(w["version"] == fork.label(), "fork");
     let d = &w["data"];
     let a = &d["attested_header"];
     let f = &d["finalized_header"];
     let sig = number(&d["signature_slot"])?;
     let att = number(&a["beacon"]["slot"])?;
     let fin = number(&f["beacon"]["slot"])?;
+    let finalized_root = header(f, fork);
     let finalized_check = (|| {
         branch(
-            header(f)?,
+            *finalized_root.as_ref().map_err(|e| *e)?,
             &d["finality_branch"],
-            169,
+            fork.finality(),
             word(&a["beacon"]["state_root"])?,
         )
     })();
@@ -241,7 +388,7 @@ fn advance<'a>(
             d,
             word(&a["beacon"]["state_root"])?,
             "next_sync_committee",
-            87,
+            fork.next(),
         )
         .map(Some)
     } else {
@@ -258,11 +405,11 @@ fn advance<'a>(
         .filter(|(i, _)| bits[i / 8] & (1 << (i % 8)) != 0)
         .map(|(_, k)| k)
         .collect();
-    let fork = pair(padded(&[6, 0, 0, 0]), pin.genesis);
+    let version = pair(padded(&pin.network.version), pin.network.genesis);
     let mut domain = [0; 32];
     domain[0] = 7;
-    domain[4..].copy_from_slice(&fork[..28]);
-    let attested_check = header(a);
+    domain[4..].copy_from_slice(&version[..28]);
+    let attested_check = header(a, fork);
     let aggregate_check = (|| {
         let msg = pair(*attested_check.as_ref().map_err(|e| *e)?, domain);
         let signature = bytes(&d["sync_aggregate"]["sync_committee_signature"], 96)?;
@@ -288,13 +435,19 @@ fn advance<'a>(
     )?;
     Ok(Advance {
         slot: fin,
-        execution: &f["execution"],
+        attested: att,
+        signature: sig,
+        beacon: finalized_root?,
+        block: block_hash(f, fork)?,
+        finalized: f,
+        bits,
         next: next?,
         participants: participating.len(),
     })
 }
-/// Returned only after authenticating the finalized SSZ branch, execution
-/// payload and aggregate signature. An attested execution hash is insufficient.
+/// Returned only after authenticating the finalized SSZ branch, the
+/// execution opening and the aggregate signature. An attested execution
+/// hash is insufficient.
 #[derive(Debug)]
 pub struct Finalized {
     pub participants: usize,
@@ -322,18 +475,81 @@ fn checked<'a>(pin: Anchor, d: &'a Value) -> Check<(Option<Advance<'a>>, Advance
     Ok((first, last))
 }
 
+/// Check a bootstrap for the anchor, an optional handoff update in the
+/// anchor's period, and a finality update.
 pub fn finalized(pin: Anchor, evidence: &[u8]) -> Check<Finalized> {
     require(evidence.len() <= UPDATE_LIMIT, "update budget")?;
     let d: Value = serde_json::from_slice(evidence).map_err(|_| "update JSON")?;
     let (_, last) = checked(pin, &d)?;
     Ok(Finalized {
         slot: last.slot,
-        beacon: header(&d["finality"]["data"]["finalized_header"])?,
+        beacon: last.beacon,
         participants: last.participants,
-        block: word(&last.execution["block_hash"])?,
+        block: last.block,
     })
 }
 
+/// The finalized details a receiver shows: anchor, each update and the
+/// finalized execution block. Hashes are lowercase hex without a prefix.
+fn report(pin: Anchor, first: Option<&Advance<'_>>, last: &Advance<'_>) -> Value {
+    let update = |u: &Advance<'_>| {
+        serde_json::json!({
+            "finalizedSlot": u.slot,
+            "beaconRoot": hex::encode(u.beacon),
+            "attestedSlot": u.attested,
+            "signatureSlot": u.signature,
+            "attestationGap": u.attested - u.slot,
+            "bitmap": hex::encode(&u.bits),
+            "participants": u.participants,
+            "memberCount": 512
+        })
+    };
+    let network = pin.network;
+    serde_json::json!({
+        "profile": network.fork.label(),
+        "checkpoint": {
+            "slot": pin.slot,
+            "beaconRoot": hex::encode(pin.beacon),
+            "observedSlot": pin.observed,
+            "window": network.window,
+            "forkSlot": network.fork_slot,
+            "version": hex::encode(network.version),
+            "genesis": hex::encode(network.genesis)
+        },
+        "updates": first.into_iter().chain([last]).map(update).collect::<Vec<_>>(),
+        "execution": {
+            "blockNumber": last.finalized["execution"]["block_number"]
+                .as_str()
+                .and_then(|n| n.parse::<u64>().ok()),
+            "blockHash": hex::encode(last.block)
+        }
+    })
+}
+
+/// The receiver's anchor as the browser supplies it: a named network, the
+/// beacon root and slot it trusts, and the Unix time of the observation.
+pub fn anchor(v: &Value) -> Check<Anchor> {
+    let network = Network::named(v["network"].as_str().ok_or("network")?).ok_or("network")?;
+    let beacon = bytes(&Value::String(format!("0x{}", v["beaconRoot"].as_str().ok_or("beacon root")?)), 32)?;
+    Anchor::dated(
+        network,
+        beacon.try_into().unwrap(),
+        v["slot"].as_u64().ok_or("anchor slot")?,
+        v["observedAt"].as_u64().ok_or("observation time")?,
+    )
+}
+
+/// Verify a capture `{"anchor": ..., "evidence": {bootstrap, update?, finality}}`.
+/// Every trust input comes from the anchor; the evidence supplies none.
+pub fn browser(input: &[u8]) -> Result<Value, String> {
+    require(input.len() <= UPDATE_LIMIT + 4096, "update budget")?;
+    let d: Value = serde_json::from_slice(input).map_err(|_| "capture JSON")?;
+    let pin = anchor(&d["anchor"])?;
+    let (first, last) = checked(pin, &d["evidence"])?;
+    Ok(report(pin, first.as_ref(), &last))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn be_u64(b: &[u8]) -> Check<u64> {
     require(
         b.len() <= 8 && b.first() != Some(&0),
@@ -341,6 +557,7 @@ fn be_u64(b: &[u8]) -> Check<u64> {
     )?;
     Ok(b.iter().fold(0, |v, &x| v * 256 + u64::from(x)))
 }
+#[cfg(not(target_arch = "wasm32"))]
 fn parent(e: &Value, hs: &Value) -> Check<Vec<Vec<u8>>> {
     let hs = array(hs)?;
     require(hs.len() == 2, "ancestry length")?;
@@ -366,6 +583,7 @@ fn parent(e: &Value, hs: &Value) -> Check<Vec<Vec<u8>>> {
     }
     Ok(result)
 }
+#[cfg(not(target_arch = "wasm32"))]
 fn open(root: &[u8], p: &Value) -> Check<Vec<u8>> {
     let nodes = array(p)?
         .iter()
@@ -378,16 +596,15 @@ fn open(root: &[u8], p: &Value) -> Check<Vec<u8>> {
             .to_vec(),
     )
 }
-struct Transfer {
-    value: u64,
-    recipient: [u8; 20],
-    transaction: Word,
-}
-fn transfer(fields: &[Vec<u8>], d: &Value) -> Check<Transfer> {
+/// Named test fixture: the transaction the historical capture opens.
+#[cfg(not(target_arch = "wasm32"))]
+const TX: Word = hex_word("b9464fb6d3fdd4539d7fae7f3d854cf94eda093b65b06079b5eb289a4db0b143");
+#[cfg(not(target_arch = "wasm32"))]
+fn transfer(fields: &[Vec<u8>], d: &Value) -> Check<u64> {
     let tx = open(&fields[4], &d["transaction"])?;
     let receipt = open(&fields[5], &d["receipt"])?;
     require(
-        keccak(&tx) == fixed(TX) && tx.first() == Some(&2) && receipt.first() == Some(&2),
+        keccak(&tx) == TX && tx.first() == Some(&2) && receipt.first() == Some(&2),
         "transaction",
     )?;
     let body = rlp::Item::parse(&tx[1..])?.fields::<12>()?;
@@ -397,78 +614,23 @@ fn transfer(fields: &[Vec<u8>], d: &Value) -> Check<Transfer> {
     )?;
     let status = rlp::Item::parse(&receipt[1..])?.fields::<4>()?;
     require(status[0].bytes()? == [1], "execution status")?;
-    Ok(Transfer {
-        value: be_u64(body[6].bytes()?)?,
-        recipient: body[5].bytes()?.try_into().map_err(|_| "recipient")?,
-        transaction: keccak(&tx),
-    })
+    be_u64(body[6].bytes()?)
 }
+/// The historical mainnet capture: handoff, finality, execution ancestry
+/// and the pinned transaction, under the named fixture anchor.
 #[cfg(not(target_arch = "wasm32"))]
 fn replay(d: &Value) -> Check<String> {
     let (first, last) = checked(historical_mainnet(), d)?;
     let first = first.ok_or("handoff")?;
-    let p = parent(last.execution, &d["headers"])?;
-    let value = transfer(&p, d)?.value;
-    Ok(format!("Finalized beacon slots {} ({}/512), {} ({}/512)\nFinalized EL {} {}\nEL {} index 2, success, {} wei",first.slot,first.participants,last.slot,last.participants,number(&last.execution["block_number"])?,last.execution["block_hash"].as_str().ok_or("block hash")?,be_u64(&p[8])?,value))
-}
-
-/// Verify an uploaded historical capture under the receiver-owned mainnet
-/// checkpoint, including both updates, execution ancestry and the pinned
-/// transaction/receipt openings. The fixture supplies evidence, not trust roots.
-/// Amounts are decimal strings to avoid JavaScript integer precision loss.
-/// All output hashes and addresses are lowercase hex without a prefix.
-pub fn browser(evidence: &[u8]) -> Result<Value, String> {
-    require(evidence.len() <= UPDATE_LIMIT, "update budget")?;
-    let d: Value = serde_json::from_slice(evidence).map_err(|_| "update JSON")?;
-    let pin = historical_mainnet();
-    let (first, last) = checked(pin, &d)?;
-    let first = first.ok_or("handoff")?;
-    let parent_fields = parent(last.execution, &d["headers"])?;
-    let transfer = transfer(&parent_fields, &d)?;
-    let parent_raw = hex(d["headers"][1].as_str().ok_or("header hex")?)?;
-    let update_details = |wrapper: &Value, update: &Advance<'_>| -> Check<Value> {
-        let data = &wrapper["data"];
-        let attested = number(&data["attested_header"]["beacon"]["slot"])?;
-        Ok(serde_json::json!({
-            "finalizedSlot": update.slot,
-            "beaconRoot": hex::encode(header(&data["finalized_header"])?),
-            "attestedSlot": attested,
-            "signatureSlot": number(&data["signature_slot"])?,
-            "attestationGap": attested.checked_sub(update.slot).ok_or("slots")?,
-            "bitmap": hex::encode(bytes(&data["sync_aggregate"]["sync_committee_bits"], 64)?),
-            "participants": update.participants,
-            "memberCount": 512
-        }))
-    };
-    Ok(serde_json::json!({
-        "profile": "historical-mainnet-fulu",
-        "checkpoint": {
-            "slot": pin.slot,
-            "beaconRoot": hex::encode(pin.beacon),
-            "observedSlot": pin.observed
-        },
-        "updates": [
-            update_details(&d["update"], &first)?,
-            update_details(&d["finality"], &last)?
-        ],
-        "execution": {
-            "blockNumber": number(&last.execution["block_number"])?,
-            "blockHash": hex::encode(word(&last.execution["block_hash"])?)
-        },
-        "transfer": {
-            "blockNumber": be_u64(&parent_fields[8])?,
-            "blockHash": hex::encode(keccak(&parent_raw)),
-            "transactionHash": hex::encode(transfer.transaction),
-            "index": 2,
-            "status": 1,
-            "valueWei": transfer.value.to_string(),
-            "recipient": hex::encode(transfer.recipient)
-        }
-    }))
+    let execution = &last.finalized["execution"];
+    let p = parent(execution, &d["headers"])?;
+    let value = transfer(&p, d)?;
+    Ok(format!("Finalized beacon slots {} ({}/512), {} ({}/512)\nFinalized EL {} 0x{}\nEL {} index 2, success, {} wei",first.slot,first.participants,last.slot,last.participants,number(&execution["block_number"])?,hex::encode(last.block),be_u64(&p[8])?,value))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 fn controls(d: &Value) -> Check<()> {
+    let pin = historical_mainnet();
     let zero = Value::String(format!("0x{}", "00".repeat(32)));
     let edits: [(&str, &str); 8] = [
         ("/bootstrap/data/header/beacon/parent_root", "anchor"),
@@ -490,8 +652,8 @@ fn controls(d: &Value) -> Check<()> {
             3 => {
                 v.as_array_mut().ok_or("control array")?.pop();
             }
-            4 => *v = Value::String((ANCHOR + PERIOD).to_string()),
-            5 => *v = Value::String((OBSERVED + 1).to_string()),
+            4 => *v = Value::String((pin.slot + PERIOD).to_string()),
+            5 => *v = Value::String((pin.observed + 1).to_string()),
             6 => {
                 let mut bits = [0; 64];
                 for j in 0..341 {
@@ -506,9 +668,8 @@ fn controls(d: &Value) -> Check<()> {
             "negative control classification",
         )?;
     }
-    let pin = historical_mainnet();
     let keys = bootstrap(&d["bootstrap"], pin)?;
-    let first = advance(&d["update"], ANCHOR, &keys, 1, pin)?;
+    let first = advance(&d["update"], pin.slot, &keys, 1, pin)?;
     require(
         matches!(
             advance(&d["finality"], first.slot, &keys, 2, pin),
@@ -598,5 +759,86 @@ mod tests {
     fn decimal_uint256() {
         assert_eq!(uint256(&Value::String("256".into())).unwrap()[..2], [0, 1]);
         assert!(uint256(&Value::String("9".repeat(79))).is_err());
+    }
+
+    /// Sepolia under Gloas, captured from a public beacon API on
+    /// 2026-12-17 at 08:54:51 UTC: the bootstrap of the finalized checkpoint
+    /// at slot 11812896 and the finality update served at that moment.
+    const SEPOLIA: &str = include_str!("../../../research/eth/sepolia-2026-12-17.json");
+    const SEPOLIA_ROOT: Word =
+        hex_word("a2949c336ef7afdec35c5856885977562dfc569fd57184915bb1c72c1fef15f9");
+    const SEPOLIA_SLOT: u64 = 11_812_896;
+    const CAPTURED_AT: u64 = 1_797_497_691;
+
+    fn sepolia() -> (Anchor, Value) {
+        let pin = Anchor::dated(Network::SEPOLIA, SEPOLIA_ROOT, SEPOLIA_SLOT, CAPTURED_AT).unwrap();
+        (pin, serde_json::from_str(SEPOLIA).unwrap())
+    }
+
+    #[test]
+    fn sepolia_gloas_capture_finalizes_under_a_dated_anchor() {
+        let (pin, d) = sepolia();
+        assert_eq!(pin.observed, 11_813_674);
+        let f = finalized(pin, SEPOLIA.as_bytes()).unwrap();
+        assert_eq!(f.slot, 11_813_600);
+        assert!(f.participants >= 342);
+        assert_eq!(
+            f.block,
+            word(&d["finality"]["data"]["finalized_header"]["execution_block_hash"]).unwrap()
+        );
+        let input = serde_json::json!({
+            "anchor": {"network": "sepolia", "beaconRoot": hex::encode(SEPOLIA_ROOT),
+                "slot": SEPOLIA_SLOT, "observedAt": CAPTURED_AT},
+            "evidence": d
+        });
+        let report = browser(input.to_string().as_bytes()).unwrap();
+        assert_eq!(report["profile"], "gloas");
+        assert_eq!(report["updates"][0]["finalizedSlot"], 11_813_600);
+        assert_eq!(report["execution"]["blockNumber"], Value::Null);
+    }
+
+    #[test]
+    fn sepolia_receiver_inputs_decide() {
+        let (pin, d) = sepolia();
+        let bytes = d.to_string();
+        // Another anchor root, an anchor one slot off, the mainnet network,
+        // an observation before the signature, and one long after the window.
+        let other = Anchor { beacon: [1; 32], ..pin };
+        assert_eq!(finalized(other, bytes.as_bytes()).unwrap_err(), "anchor");
+        let shifted = Anchor { slot: pin.slot + 1, ..pin };
+        assert_eq!(finalized(shifted, bytes.as_bytes()).unwrap_err(), "slot");
+        let mainnet = Anchor { network: Network { genesis: Network::SEPOLIA.genesis, ..Network::MAINNET }, ..pin };
+        assert_eq!(finalized(mainnet, bytes.as_bytes()).unwrap_err(), "fork");
+        let early = Anchor { observed: 11_813_673, ..pin };
+        assert_eq!(finalized(early, bytes.as_bytes()).unwrap_err(), "slots");
+        let late = Anchor { observed: pin.slot + 16_385, ..pin };
+        assert_eq!(finalized(late, bytes.as_bytes()).unwrap_err(), "trust interval");
+        let narrow = Anchor { network: Network { window: 700, ..Network::SEPOLIA }, ..pin };
+        assert_eq!(finalized(narrow, bytes.as_bytes()).unwrap_err(), "trust interval");
+        // The Fulu signing version under the same genesis root.
+        let version = Anchor { network: Network { version: [0x90, 0, 0, 0x75], ..Network::SEPOLIA }, ..pin };
+        assert_eq!(finalized(version, bytes.as_bytes()).unwrap_err(), "aggregate");
+        let late_fork = Anchor { network: Network { fork_slot: 11_813_674, ..Network::SEPOLIA }, ..pin };
+        assert_eq!(finalized(late_fork, bytes.as_bytes()).unwrap_err(), "domain fork");
+    }
+
+    #[test]
+    fn sepolia_openings_are_checked() {
+        let (pin, d) = sepolia();
+        let zero = Value::String(format!("0x{}", "00".repeat(32)));
+        for (path, want) in [
+            ("/bootstrap/data/current_sync_committee_branch/3", "branch"),
+            ("/finality/data/finality_branch/2", "branch"),
+            ("/finality/data/finalized_header/execution_block_hash", "branch"),
+            ("/finality/data/attested_header/execution_branch/0", "branch"),
+        ] {
+            let mut bad = d.clone();
+            *bad.pointer_mut(path).unwrap() = zero.clone();
+            assert_eq!(finalized(pin, bad.to_string().as_bytes()).unwrap_err(), want, "{path}");
+        }
+        let mut bad = d.clone();
+        bad["finality"]["data"]["sync_aggregate"]["sync_committee_bits"] =
+            Value::String(format!("0x{}", "ff".repeat(64)));
+        assert_eq!(finalized(pin, bad.to_string().as_bytes()).unwrap_err(), "aggregate");
     }
 }

@@ -27,8 +27,8 @@ local instance (h : Head) : Decidable (Fits h) := by unfold Fits; infer_instance
 
 /-- The caller supplies actual verified cryptographic observations and a
 pinned local escrow. This checks their agreement at each representation. -/
-def run (w : Witness) : Option Result := do
-  let out ← Program.publish w.prior w.expected w.update
+def run (k : Clock) (w : Witness) : Option Result := do
+  let out ← Program.publish k w.prior w.expected w.update
   let t ← Funded.decodePaid w.payment
   guard (out = encode true t.head ∧ Fits t.head ∧ t.chains.Nodup)
   let receipt ← Receipt.verify (projection t.head).2 w.bundle
@@ -75,7 +75,7 @@ theorem sound_given_attribution (prior : decode w.prior = some (f,a))
     (link : Program.Linked (Fulu.authority p) a w.update)
     (trust : Fulu.Attribution registry p) (projectionOK : Fulu.Projection registry p)
     (enrolled : Fork.Enrolled registry a)
-    (success : run w = some r) :
+    (success : run p.clock w = some r) :
     Step (Fulu.authority p) a r.reader.head ∧ Fork.Enrolled registry r.reader.head ∧
     FromReceipt w r ∧ FundedEffect r ∧ Irrevocable r := by
   have guard_ok : ∀ (q : Prop) [Decidable q] (u : Unit), (guard q : Option Unit) = some u ↔ q := by
@@ -92,7 +92,7 @@ theorem sound_given_attribution (prior : decode w.prior = some (f,a))
   rw [← wrote, matchOut] at decoded
   have equality : a.install w.update.route.last = t.head := by
     obtain ⟨_,_,vote,read,ev,fit',_,_⟩ := commit_exact.mp
-      (show commit w.prior w.expected (Program.evaluate a w.update) = some out by
+      (show commit w.prior w.expected (Program.evaluate p.clock a w.update) = some out by
         simpa only [Program.publish, prior, Option.bind_eq_bind, Option.bind_some] using pub)
     rw [prior] at read
     cases read

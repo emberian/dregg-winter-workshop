@@ -1,85 +1,83 @@
-//! The only installed trust is the bootstrap. The writer runs inside the SVM.
-//! The supplied proof account is untrusted, just like an uploaded witness.
-use dreggference_eth_checkpoint::{self as eth, Anchor, ETH_FINAL, ETH_HEAD, ETH_WRITER};
+//! The fill adapter holds the checked Ethereum head. Its upgrade authority
+//! anchors a head at a bootstrap it trusts (op 9); anyone seals a sync
+//! committee (op 10) and advances the head with a light-client step the
+//! program checks in full (op 12): SSZ openings, the BLS aggregate through
+//! the SIMD-0388 syscalls, and Lean's compiled admission decision. No
+//! built-in is installed; the VM enables only the BLS12-381 syscall feature
+//! beyond LiteSVM's defaults, as Devnet does (activated at slot 457,488,000).
+use checkpoint_relay::ethereum::{self as eth, onchain, Anchor, Network};
 use dreggference_sdk::pool_tab::build_zk_tx_v1;
-use dreggference_wire::solana_fill::{evidence::Checkpoint, SolanaFillLane};
-use litesvm::LiteSVM;
-use solana_account::Account;
-use solana_address::Address;
-use solana_instruction::{AccountMeta, Instruction};
-use solana_keypair::Keypair;
-use solana_program_runtime::{
-    __private::InstructionError, solana_sbpf::program::BuiltinFunctionDefinition,
+use dreggference_sdk::spine_vault::origin::adapter::ethereum;
+use dreggference_wire::solana_fill::{
+    evidence::{Checkpoint, ETH_FINAL, ETH_HEAD_BYTES, ETH_PENDING},
+    SolanaFillLane,
 };
+use litesvm::LiteSVM;
+use solana_address::Address;
+use solana_instruction::Instruction;
+use solana_keypair::Keypair;
+use solana_program_runtime::__private::InstructionError;
 use solana_signer::Signer;
 use solana_transaction_error::TransactionError;
 
 const MAINNET: &[u8] = include_bytes!("../../../../../consensus/research/eth/mainnet.json");
+const SEPOLIA: &[u8] =
+    include_bytes!("../../../../../consensus/research/eth/sepolia-2026-12-17.json");
 
-fn trace(name: &str, chain: &[&Account]) {
-    if let Some(dir) = std::env::var_os("DWW_FINALITY_TRACE") {
-        use std::io::Write;
-        let mut out = std::fs::File::create_new(std::path::PathBuf::from(dir).join(name)).unwrap();
-        for pair in chain.windows(2) {
-            for account in pair {
-                assert_eq!(account.owner.to_bytes(), ETH_WRITER);
-                out.write_all(&account.data).unwrap();
-            }
-        }
-        out.sync_all().unwrap();
+/// A VM with the BLS12-381 syscalls on.
+pub fn vm() -> LiteSVM {
+    let mut features = agave_feature_set::FeatureSet::default();
+    features.activate(&agave_feature_set::enable_bls12_381_syscall::id(), 0);
+    LiteSVM::new().with_feature_set(features)
+}
+
+fn key(adapter: Address, role: &[u8]) -> Keypair {
+    let seed: [u8; 32] = Sha256::new()
+        .chain_update(adapter)
+        .chain_update(role)
+        .finalize()
+        .into();
+    Keypair::new_from_array(seed)
+}
+
+/// The test's fixed head account for this adapter.
+pub fn head(adapter: Address) -> Address {
+    key(adapter, b"head").pubkey()
+}
+
+/// LiteSVM installs programs without an upgrade authority. Record one, as a
+/// deployment's `solana program deploy` does.
+fn authority(vm: &mut LiteSVM, adapter: Address) -> Keypair {
+    let owner = key(adapter, b"upgrade authority");
+    let (programdata, _) = Address::find_program_address(
+        &[adapter.as_ref()],
+        &dreggference_sdk::loader_program_address(),
+    );
+    let mut account = vm.get_account(&programdata).expect("adapter program data");
+    if account.data[12] == 0 {
+        account.data[12] = 1;
+        account.data[13..45].copy_from_slice(owner.pubkey().as_ref());
+        vm.set_account(programdata, account).unwrap();
+        vm.airdrop(&owner.pubkey(), 1_000_000_000).unwrap();
     }
+    owner
 }
 
-fn install(vm: &mut LiteSVM, pin: Anchor, spine: [u8; 32], policy: Checkpoint) {
-    vm.add_builtin(ETH_WRITER.into(), eth::EthereumCheckpoint::register);
-    let data = eth::genesis(pin, spine, policy.chain_id, policy.vault, policy.code_hash);
-    assert_ne!(&data[..8], ETH_FINAL);
-    vm.set_account(
-        ETH_HEAD.into(),
-        Account {
-            lamports: vm.minimum_balance_for_rent_exemption(data.len()),
-            data: data.to_vec(),
-            owner: ETH_WRITER.into(),
-            ..Account::default()
-        },
-    )
-    .unwrap();
-}
-
-fn publish(
+pub(super) fn tx(
     vm: &mut LiteSVM,
-    payer: &Keypair,
-    evidence: &[u8],
-    target: [u8; 32],
+    ixs: &[Instruction],
+    keys: &[&Keypair],
 ) -> Result<(), TransactionError> {
-    let archive = Address::new_unique();
-    vm.set_account(
-        archive,
-        Account {
-            lamports: vm.minimum_balance_for_rent_exemption(evidence.len()),
-            data: evidence.to_vec(),
-            owner: Address::new_unique(),
-            ..Account::default()
-        },
-    )
-    .unwrap();
     vm.expire_blockhash();
-    let ix = Instruction {
-        program_id: ETH_WRITER.into(),
-        accounts: vec![
-            AccountMeta::new(ETH_HEAD.into(), false),
-            AccountMeta::new_readonly(archive, false),
-        ],
-        data: target.to_vec(),
-    };
     let tx = build_zk_tx_v1(
-        &[ix],
-        &payer.pubkey(),
-        &[payer],
+        ixs,
+        &keys[0].pubkey(),
+        keys,
         vm.latest_blockhash(),
         Some(1_400_000),
     )
     .unwrap();
+    assert!(tx.message.serialize().len() + tx.signatures.len() * 64 <= 4096);
     vm.send_transaction(tx).map(|_| ()).map_err(|e| e.err)
 }
 
@@ -90,20 +88,247 @@ fn refused(result: Result<(), TransactionError>, code: u32) {
     );
 }
 
-#[test]
-fn mainnet_attested_execution_is_not_a_finalized_checkpoint() {
-    let mut vm = LiteSVM::new();
+fn lane(spine: [u8; 32], p: &Checkpoint) -> [u8; 92] {
+    let mut l = [0; 92];
+    l[..32].copy_from_slice(&spine);
+    l[32..40].copy_from_slice(&p.chain_id.to_be_bytes());
+    l[40..60].copy_from_slice(&p.vault);
+    l[60..].copy_from_slice(&p.code_hash);
+    l
+}
+
+/// Anchor the adapter's head at `bootstrap` (a beacon API light-client
+/// bootstrap) under `pin`, for this lane policy.
+fn install(
+    vm: &mut LiteSVM,
+    adapter: Address,
+    pin: Anchor,
+    bootstrap: &Value,
+    spine: [u8; 32],
+    policy: Checkpoint,
+) -> Address {
+    let owner = authority(vm, adapter);
+    let account = key(adapter, b"head");
+    let data = onchain::anchor(&lane(spine, &policy), bootstrap, pin).unwrap();
+    let ixs = ethereum::anchor(adapter, owner.pubkey(), account.pubkey(), &data, |n| {
+        vm.minimum_balance_for_rent_exemption(n)
+    });
+    // Only the upgrade authority anchors.
+    let other = Keypair::new();
+    vm.airdrop(&other.pubkey(), 1_000_000_000).unwrap();
+    let mut wrong = ixs[1].clone();
+    wrong.accounts[0].pubkey = other.pubkey();
+    let mut copy = vm.clone();
+    tx(&mut copy, &ixs[..1], &[&owner, &account]).unwrap();
+    assert!(tx(&mut copy, &[wrong], &[&other]).is_err());
+    tx(vm, &ixs, &[&owner, &account]).unwrap();
+    let address = account.pubkey();
+    assert_eq!(&vm.get_account(&address).unwrap().data[..8], ETH_PENDING);
+    address
+}
+
+fn local() -> Network {
+    Network {
+        genesis: LOCAL_GENESIS,
+        ..Network::MAINNET
+    }
+}
+
+/// The current head as the adapter holds it, as an anchor for the next step.
+fn current(vm: &LiteSVM, head: &Address, network: Network) -> Anchor {
+    let d = vm.get_account(head).unwrap().data;
+    Anchor {
+        beacon: d[132..164].try_into().unwrap(),
+        slot: u64::from_be_bytes(d[164..172].try_into().unwrap()),
+        observed: u64::from_be_bytes(d[204..212].try_into().unwrap()),
+        network,
+    }
+}
+
+fn seal(vm: &mut LiteSVM, adapter: Address, keys: &[u8]) -> Address {
     let payer = Keypair::new();
-    vm.airdrop(&payer.pubkey(), 10_000_000).unwrap();
+    vm.airdrop(&payer.pubkey(), 2_000_000_000).unwrap();
+    let account = Keypair::new();
+    let (page, seal) = ethereum::committee(adapter, payer.pubkey(), account.pubkey(), keys, |n| {
+        vm.minimum_balance_for_rent_exemption(n)
+    })
+    .unwrap();
+    for packet in &page.upload {
+        tx(vm, packet, &[&payer, &account]).unwrap();
+    }
+    tx(vm, &[seal], &[&payer, &account]).unwrap();
+    account.pubkey()
+}
+
+/// Seal the committees a step needs, stage it, and advance the head. The
+/// step is encoded against `pin`, normally the head as it stands.
+fn send_step(
+    vm: &mut LiteSVM,
+    adapter: Address,
+    head: Address,
+    pin: Anchor,
+    evidence: &[u8],
+    target: [u8; 32],
+    edit: &dyn Fn(&mut [u8]),
+) -> Result<(), TransactionError> {
+    let mut step = onchain::advance(pin, evidence).expect("a capture that checks natively");
+    let committees: Vec<_> = step
+        .committees
+        .iter_mut()
+        .map(|keys| {
+            edit(keys);
+            seal(vm, adapter, keys)
+        })
+        .collect();
+    let payer = Keypair::new();
+    vm.airdrop(&payer.pubkey(), 2_000_000_000).unwrap();
+    let pages: Vec<_> = (0..ethereum::page_count(step.update.len()).unwrap())
+        .map(|_| Keypair::new())
+        .collect();
+    let ids: Vec<_> = pages.iter().map(Signer::pubkey).collect();
+    let (staged, write) = ethereum::stage(
+        adapter,
+        payer.pubkey(),
+        head,
+        &committees,
+        &ids,
+        &step.update,
+        target,
+        |n| vm.minimum_balance_for_rent_exemption(n),
+    )
+    .unwrap();
+    for (page, signer) in staged.iter().zip(&pages) {
+        for packet in &page.upload {
+            tx(vm, packet, &[&payer, signer]).unwrap();
+        }
+    }
+    vm.expire_blockhash();
+    let t = build_zk_tx_v1(
+        &[write],
+        &payer.pubkey(),
+        &[&payer],
+        vm.latest_blockhash(),
+        Some(1_400_000),
+    )
+    .unwrap();
+    let result = vm.send_transaction(t);
+    match &result {
+        Ok(meta) => eprintln!(
+            "light-client step: {} bytes, {} committee(s), {} compute units",
+            step.update.len(),
+            committees.len(),
+            meta.compute_units_consumed
+        ),
+        Err(failed) => eprintln!(
+            "light-client step refused after {} compute units: {:?}",
+            failed.meta.compute_units_consumed, failed.err
+        ),
+    }
+    for (page, signer) in staged.into_iter().zip(&pages) {
+        tx(vm, &[page.close], &[&payer, signer]).unwrap();
+    }
+    result.map(|_| ()).map_err(|e| e.err)
+}
+
+fn publish(
+    vm: &mut LiteSVM,
+    adapter: Address,
+    head: Address,
+    network: Network,
+    evidence: &[u8],
+    target: [u8; 32],
+) -> Result<(), TransactionError> {
+    let pin = current(vm, &head, network);
+    send_step(vm, adapter, head, pin, evidence, target, &|_| {})
+}
+
+fn trace(name: &str, chain: &[&[u8]]) {
+    if let Some(dir) = std::env::var_os("DWW_FINALITY_TRACE") {
+        use std::io::Write;
+        let mut out = std::fs::File::create_new(std::path::PathBuf::from(dir).join(name)).unwrap();
+        for pair in chain.windows(2) {
+            for image in pair {
+                out.write_all(&image[..ETH_HEAD_BYTES]).unwrap();
+            }
+        }
+        out.sync_all().unwrap();
+    }
+}
+
+fn adapter_so() -> std::path::PathBuf {
+    std::env::var_os("DREGG_FILL_ADAPTER_SO")
+        .map(Into::into)
+        .unwrap_or_else(|| {
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../dreggference-fill-adapter/target/deploy/dreggference_fill_adapter.so")
+        })
+}
+
+fn loaded() -> (LiteSVM, Address) {
+    let mut v = vm();
+    let adapter = Address::new_unique();
+    v.add_program_from_file(adapter, adapter_so()).unwrap();
+    (v, adapter)
+}
+
+/// Ethereum Sepolia, captured today: anchor the head at the bootstrap the
+/// capture opens, dated at capture time, and advance it with the finality
+/// update served at that moment.
+#[test]
+#[ignore = "requires the fill adapter SBF binary (DREGG_FILL_ADAPTER_SO)"]
+fn sepolia_capture_advances_the_head_on_chain() {
+    let (mut vm, adapter) = loaded();
+    let d: Value = serde_json::from_slice(SEPOLIA).unwrap();
+    let root = hex::decode("a2949c336ef7afdec35c5856885977562dfc569fd57184915bb1c72c1fef15f9")
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let pin = Anchor::dated(Network::SEPOLIA, root, 11_812_896, 1_797_497_691).unwrap();
+    let policy = Checkpoint {
+        chain_id: 11_155_111,
+        vault: [9; 20],
+        code_hash: [10; 32],
+        block_hash: [0; 32],
+    };
+    let head = install(&mut vm, adapter, pin, &d["bootstrap"], [8; 32], policy);
+    let initial = vm.get_account(&head).unwrap();
+    let target: [u8; 32] = eth::finalized(pin, SEPOLIA).unwrap().block;
+    refused(
+        publish(&mut vm, adapter, head, Network::SEPOLIA, SEPOLIA, [0; 32]),
+        2,
+    );
+    assert_eq!(vm.get_account(&head).unwrap(), initial);
+    let mut corrupt = d.clone();
+    corrupt["finality"]["data"]["sync_aggregate"]["sync_committee_signature"] =
+        json!(format!("0x{}", "00".repeat(96)));
+    assert!(onchain::advance(pin, &serde_json::to_vec(&corrupt).unwrap()).is_err());
+    publish(&mut vm, adapter, head, Network::SEPOLIA, SEPOLIA, target).unwrap();
+    let after = vm.get_account(&head).unwrap();
+    assert_eq!(&after.data[..8], ETH_FINAL);
+    assert_eq!(&after.data[40..72], target);
+    assert_eq!(&after.data[164..172], &11_813_600u64.to_be_bytes());
+    // The same step does not apply twice: its finalized slot is no longer later.
+    refused(
+        send_step(&mut vm, adapter, head, pin, SEPOLIA, target, &|_| {}),
+        1,
+    );
+    assert_eq!(vm.get_account(&head).unwrap(), after);
+}
+
+#[test]
+#[ignore = "requires the fill adapter SBF binary (DREGG_FILL_ADAPTER_SO)"]
+fn mainnet_attested_execution_is_not_a_finalized_checkpoint() {
+    let (mut vm, adapter) = loaded();
+    let d: Value = serde_json::from_slice(MAINNET).unwrap();
     let policy = Checkpoint {
         chain_id: 1,
         vault: [9; 20],
         code_hash: [10; 32],
         block_hash: [0; 32],
     };
-    install(&mut vm, eth::historical_mainnet(), [8; 32], policy);
-    let address = Address::from(ETH_HEAD);
-    let initial = vm.get_account(&address).unwrap();
+    let pin = eth::historical_mainnet();
+    let head = install(&mut vm, adapter, pin, &d["bootstrap"], [8; 32], policy);
+    let initial = vm.get_account(&head).unwrap();
     // Both hashes occur in the same valid, signed 511-participant update.
     let attested = hex::decode("79c0e49d046e4f1c542e108b81cad38d611da4005c68acff01a93ea9a52e591a")
         .unwrap()
@@ -113,23 +338,13 @@ fn mainnet_attested_execution_is_not_a_finalized_checkpoint() {
         .unwrap()
         .try_into()
         .unwrap();
-    refused(publish(&mut vm, &payer, MAINNET, attested), 2);
-    assert_eq!(vm.get_account(&address).unwrap(), initial);
-    let mut corrupt: serde_json::Value = serde_json::from_slice(MAINNET).unwrap();
-    corrupt["finality"]["data"]["sync_aggregate"]["sync_committee_signature"] =
-        serde_json::json!(format!("0x{}", "00".repeat(96)));
     refused(
-        publish(
-            &mut vm,
-            &payer,
-            &serde_json::to_vec(&corrupt).unwrap(),
-            finalized,
-        ),
-        1,
+        publish(&mut vm, adapter, head, Network::MAINNET, MAINNET, attested),
+        2,
     );
-    assert_eq!(vm.get_account(&address).unwrap(), initial);
-    publish(&mut vm, &payer, MAINNET, finalized).unwrap();
-    let published = vm.get_account(&address).unwrap();
+    assert_eq!(vm.get_account(&head).unwrap(), initial);
+    publish(&mut vm, adapter, head, Network::MAINNET, MAINNET, finalized).unwrap();
+    let published = vm.get_account(&head).unwrap();
     assert_eq!(&published.data[..8], ETH_FINAL);
     assert_eq!(
         Checkpoint::decode(&published.data[40..132]),
@@ -139,8 +354,7 @@ fn mainnet_attested_execution_is_not_a_finalized_checkpoint() {
         })
     );
     assert_eq!(&published.data[164..172], &15_876_128u64.to_be_bytes());
-    refused(publish(&mut vm, &payer, MAINNET, finalized), 1);
-    assert_eq!(vm.get_account(&address).unwrap(), published);
+    trace("mainnet.head", &[&initial.data, &published.data]);
 }
 
 // Test consensus only. The Osaka execution hash and the SBF's RLP, storage
@@ -195,7 +409,7 @@ struct Local {
     committee: Value,
     state: Word,
 }
-fn local() -> &'static Local {
+fn local_committee() -> &'static Local {
     static INSTANCE: OnceLock<Local> = OnceLock::new();
     INSTANCE.get_or_init(|| {
         let keys: Vec<_> = (0u32..512)
@@ -245,21 +459,30 @@ fn header(slot: u64, block: Word, state: Word) -> (Value, Word) {
     )
 }
 
-pub fn enroll(vm: &mut LiteSVM, lane: &SolanaFillLane) {
+fn bootstrap(slot: u64, block: Word) -> Value {
+    let c = local_committee();
+    json!({"version":"fulu","data":{"header":header(slot, block, c.state).0,
+        "current_sync_committee":c.committee,"current_sync_committee_branch":vec![enc(ZERO);6]}})
+}
+
+/// Anchor the adapter's head for a lane under the private test committee.
+pub fn enroll(vm: &mut LiteSVM, adapter: Address, lane: &SolanaFillLane) -> Address {
     // Read only the pinned runtime digest. The fixture block hash is
     // deliberately discarded. The reservation supplies chain and vault.
     let approved =
         include_bytes!("../../../dreggference-wire/tests/fixtures/solana-fill-evidence/pin.bin");
     let code_hash = Checkpoint::decode(approved).unwrap().code_hash;
-    let anchor = Anchor {
-        beacon: header(FIRST, ZERO, local().state).1,
+    let pin = Anchor {
+        beacon: header(FIRST, ZERO, local_committee().state).1,
         slot: FIRST,
-        genesis: LOCAL_GENESIS,
         observed: FIRST + 512,
+        network: local(),
     };
     install(
         vm,
-        anchor,
+        adapter,
+        pin,
+        &bootstrap(FIRST, ZERO),
         lane.spine_scope,
         Checkpoint {
             chain_id: lane.chain_id,
@@ -267,15 +490,18 @@ pub fn enroll(vm: &mut LiteSVM, lane: &SolanaFillLane) {
             code_hash,
             block_hash: ZERO,
         },
-    );
+    )
 }
 
-fn update(prior: &Account, offset: u64, finalized: Word, attested: Word) -> Vec<u8> {
-    let c = local();
-    let old = u64::from_be_bytes(prior.data[164..172].try_into().unwrap());
-    let block = prior.data[40..72].try_into().unwrap();
+/// One synthetic update of the private committee: `finalized` at `offset`
+/// slots past the head, attested one slot later. The head's own header
+/// (slot and block) is the bootstrap it opens.
+fn update(prior: &[u8], offset: u64, finalized: Word, attested: Word) -> Vec<u8> {
+    let c = local_committee();
+    let old = u64::from_be_bytes(prior[164..172].try_into().unwrap());
+    let block = prior[40..72].try_into().unwrap();
     let (previous, root) = header(old, block, c.state);
-    assert_eq!(root, prior.data[132..164]);
+    assert_eq!(root, prior[132..164]);
     let (f, leaf) = header(old + offset, finalized, c.state);
     let (a, att) = header(old + offset + 1, attested, path(leaf, 169));
     let mut version = ZERO;
@@ -302,19 +528,20 @@ fn update(prior: &Account, offset: u64, finalized: Word, attested: Word) -> Vec<
 }
 
 #[test]
+#[ignore = "requires the fill adapter SBF binary (DREGG_FILL_ADAPTER_SO)"]
 fn second_update_must_open_the_published_beacon_root() {
-    let mut vm = LiteSVM::new();
-    let payer = Keypair::new();
-    vm.airdrop(&payer.pubkey(), 10_000_000).unwrap();
+    let (mut vm, adapter) = loaded();
     let pin = Anchor {
-        beacon: header(FIRST, ZERO, local().state).1,
+        beacon: header(FIRST, ZERO, local_committee().state).1,
         slot: FIRST,
-        genesis: LOCAL_GENESIS,
         observed: FIRST + 80,
+        network: local(),
     };
-    install(
+    let head = install(
         &mut vm,
+        adapter,
         pin,
+        &bootstrap(FIRST, ZERO),
         [1; 32],
         Checkpoint {
             chain_id: 31337,
@@ -323,175 +550,65 @@ fn second_update_must_open_the_published_beacon_root() {
             block_hash: ZERO,
         },
     );
-    let addr = Address::from(ETH_HEAD);
-    let initial = vm.get_account(&addr).unwrap();
+    let initial = vm.get_account(&head).unwrap();
     let target = [4; 32];
     publish(
         &mut vm,
-        &payer,
-        &update(&initial, 32, target, [5; 32]),
+        adapter,
+        head,
+        local(),
+        &update(&initial.data, 32, target, [5; 32]),
         target,
     )
     .unwrap();
-    let prior = vm.get_account(&addr).unwrap();
-    // A signed, later-slot update from a different checkpoint at the
-    // same prior slot must fail even though it uses the same committee.
-    let mut fork = prior.clone();
-    fork.data[40..72].copy_from_slice(&[6; 32]);
-    fork.data[132..164].copy_from_slice(&header(FIRST + 32, [6; 32], local().state).1);
+    let prior = vm.get_account(&head).unwrap();
+    // The same signed step checked against a committee whose sealed root
+    // is not the head's (one key's x coordinate changed) is refused.
     let target = [7; 32];
+    let pin = current(&vm, &head, local());
     refused(
-        publish(&mut vm, &payer, &update(&fork, 32, target, [8; 32]), target),
-        1,
-    );
-    assert_eq!(vm.get_account(&addr).unwrap(), prior);
-    let second = update(&prior, 32, target, [8; 32]);
-    let mut bad: Value = serde_json::from_slice(&second).unwrap();
-    // This leaves the signed attestation intact and changes only the
-    // purported opening of its finalized checkpoint.
-    bad["finality"]["data"]["finality_branch"][0] = json!(enc([9; 32]));
-    refused(
-        publish(&mut vm, &payer, &serde_json::to_vec(&bad).unwrap(), target),
-        1,
-    );
-    assert_eq!(vm.get_account(&addr).unwrap(), prior);
-    publish(&mut vm, &payer, &second, target).unwrap();
-    let current = vm.get_account(&addr).unwrap();
-    trace("succession.head", &[&initial, &prior, &current]);
-    assert_eq!(&current.data[40..72], target);
-    assert_eq!(&current.data[164..172], &(FIRST + 64).to_be_bytes());
-    // Cutoff is independent of submitted slots and cannot slide with progress.
-    refused(
-        publish(
+        send_step(
             &mut vm,
-            &payer,
-            &update(&current, 32, [10; 32], [11; 32]),
-            [10; 32],
+            adapter,
+            head,
+            pin,
+            &update(&prior.data, 32, target, [8; 32]),
+            target,
+            &|keys| keys[47] ^= 1,
         ),
         1,
     );
-    assert_eq!(vm.get_account(&addr).unwrap(), current);
-}
-
-pub(super) fn tx(
-    vm: &mut LiteSVM,
-    ixs: &[Instruction],
-    keys: &[&Keypair],
-) -> Result<(), TransactionError> {
-    vm.expire_blockhash();
-    let tx = build_zk_tx_v1(
-        ixs,
-        &keys[0].pubkey(),
-        keys,
-        vm.latest_blockhash(),
-        Some(1_400_000),
+    assert_eq!(vm.get_account(&head).unwrap(), prior);
+    publish(
+        &mut vm,
+        adapter,
+        head,
+        local(),
+        &update(&prior.data, 32, target, [8; 32]),
+        target,
     )
     .unwrap();
-    assert!(tx.message.serialize().len() + tx.signatures.len() * 64 <= 4096);
-    vm.send_transaction(tx).map(|_| ()).map_err(|e| e.err)
-}
-
-fn upload(
-    vm: &mut LiteSVM,
-    adapter: Address,
-    evidence: &[u8],
-    target: Word,
-) -> Result<(), TransactionError> {
-    use dreggference_sdk::spine_vault::origin::adapter::ethereum;
-    let payer = Keypair::new();
-    vm.airdrop(&payer.pubkey(), 2_000_000_000).unwrap();
-    let keys: Vec<_> = (0..ethereum::page_count(evidence.len()).unwrap())
-        .map(|_| Keypair::new())
-        .collect();
-    let ids: Vec<_> = keys.iter().map(Signer::pubkey).collect();
-    let (pages, write) = ethereum::stage(adapter, payer.pubkey(), &ids, evidence, target, |n| {
-        vm.minimum_balance_for_rent_exemption(n)
-    })
-    .unwrap();
-    let before = vm.get_balance(&payer.pubkey()).unwrap();
-    let mut packets = 0;
-    for (page, key) in pages.iter().zip(&keys) {
-        for packet in &page.upload {
-            tx(vm, packet, &[&payer, key]).unwrap();
-            packets += 1;
-        }
-    }
-    let peak_rent: u64 = ids.iter().map(|id| vm.get_balance(id).unwrap()).sum();
-    let head = Address::from(ETH_HEAD);
-    let prior = vm.get_account(&head).unwrap();
-    if pages.len() > 1 {
-        let mut controls = vm.clone();
-        let mut writable = write.clone();
-        writable.accounts[1].is_writable = true;
-        assert!(matches!(
-            tx(&mut controls, &[writable], &[&payer]),
-            Err(TransactionError::InstructionError(
-                _,
-                InstructionError::InvalidAccountData
-            ))
-        ));
-        assert_eq!(controls.get_account(&head).unwrap(), prior);
-        let mut swapped = write.clone();
-        swapped.accounts.swap(1, 2);
-        refused(tx(&mut controls, &[swapped], &[&payer]), 1);
-        assert_eq!(controls.get_account(&head).unwrap(), prior);
-    }
-    let start = std::time::Instant::now();
-    let result = tx(vm, &[write], &[&payer]);
-    eprintln!(
-        "Ethereum writer {} bytes, {} signed upload packets, {} pages, publication {:?} {:?}",
-        evidence.len(),
-        packets,
-        pages.len(),
-        start.elapsed(),
-        result
-    );
-    for (page, key) in pages.into_iter().zip(&keys) {
-        tx(vm, &[page.close], &[&payer, key]).unwrap();
-        assert_eq!(vm.get_balance(&page.signer).unwrap_or_default(), 0);
-    }
-    let fees = before - vm.get_balance(&payer.pubkey()).unwrap();
-    let signatures = 2 * (packets + keys.len()) + 1;
-    eprintln!(
-        "{} transactions, {signatures} signatures, peak rent {peak_rent}, fees {fees}",
-        packets + keys.len() + 1
-    );
-    assert_eq!(fees, signatures as u64 * 5000);
-    result
-}
-
-#[test]
-#[ignore = "requires the workshop fill adapter SBF binary"]
-fn signed_mainnet_upload() {
-    let adapter = Address::new_unique();
-    let mut vm = LiteSVM::new();
-    vm.add_program_from_file(adapter, std::env::var_os("DREGG_FILL_ADAPTER_SO").unwrap())
-        .unwrap();
-    install(
-        &mut vm,
-        eth::historical_mainnet(),
-        [8; 32],
-        Checkpoint {
-            chain_id: 1,
-            vault: [9; 20],
-            code_hash: [10; 32],
-            block_hash: ZERO,
-        },
-    );
-    let target = hex::decode("86df9345961b5da27d7f75a1db0d95f1d04e2c28d6aaaf9d6d6c34da695054b3")
-        .unwrap()
-        .try_into()
-        .unwrap();
-    let before = vm.get_account(&ETH_HEAD.into()).unwrap();
-    upload(&mut vm, adapter, MAINNET, target).unwrap();
+    let after = vm.get_account(&head).unwrap();
     trace(
-        "mainnet.head",
-        &[&before, &vm.get_account(&ETH_HEAD.into()).unwrap()],
+        "succession.head",
+        &[&initial.data, &prior.data, &after.data],
     );
-    assert_eq!(
-        &vm.get_account(&ETH_HEAD.into()).unwrap().data[40..72],
-        target
+    assert_eq!(&after.data[40..72], target);
+    assert_eq!(&after.data[164..172], &(FIRST + 64).to_be_bytes());
+    // The cutoff is independent of submitted slots and cannot slide with
+    // progress: a step past it is refused natively and on chain.
+    let stale = current(&vm, &head, local());
+    let late = update(&after.data, 32, [10; 32], [11; 32]);
+    assert!(onchain::advance(stale, &late).is_err());
+    let unbounded = Anchor {
+        observed: stale.slot + 64,
+        ..stale
+    };
+    refused(
+        send_step(&mut vm, adapter, head, unbounded, &late, [10; 32], &|_| {}),
+        1,
     );
+    assert_eq!(vm.get_account(&head).unwrap(), after);
 }
 
 #[allow(dead_code, reason = "personal harness has no paid trace")]
@@ -500,15 +617,15 @@ pub fn write(vm: &mut LiteSVM, adapter: Address, raw: &[u8]) -> Address {
 }
 
 pub fn write_capture(vm: &mut LiteSVM, adapter: Address, raw: &[u8], paid: bool) -> Address {
-    let addr = Address::from(ETH_HEAD);
-    let old = vm.get_account(&addr).unwrap();
+    let address = head(adapter);
+    let old = vm.get_account(&address).unwrap();
     let target = Checkpoint::decode(raw).unwrap().block_hash;
-    let evidence = update(&old, 32, target, [0xaa; 32]);
-    upload(vm, adapter, &evidence, target).unwrap();
-    let head = vm.get_account(&addr).unwrap();
-    assert_eq!(&head.data[40..132], raw);
+    let evidence = update(&old.data, 32, target, [0xaa; 32]);
+    publish(vm, adapter, address, local(), &evidence, target).unwrap();
+    let new = vm.get_account(&address).unwrap();
+    assert_eq!(&new.data[40..132], raw);
     if paid {
-        trace("paid.head", &[&old, &head]);
+        trace("paid.head", &[&old.data, &new.data]);
         if let Some(dir) = std::env::var_os("DWW_FINALITY_TRACE") {
             use std::io::Write;
             std::fs::File::create_new(std::path::PathBuf::from(dir).join("paid.update"))
@@ -517,7 +634,7 @@ pub fn write_capture(vm: &mut LiteSVM, adapter: Address, raw: &[u8], paid: bool)
                 .unwrap();
         }
     }
-    addr
+    address
 }
 
 /// These are actual, mutually exclusive Osaka block 3 captures.
@@ -570,8 +687,8 @@ fn captured_siblings() {
 /// attested. The exact same upload and payout must fail on this fork.
 #[allow(dead_code, reason = "only the origin harness tests competing branches")]
 pub fn optimistic(vm: &mut LiteSVM, adapter: Address, raw: &[u8]) {
-    let addr = Address::from(ETH_HEAD);
-    let before = vm.get_account(&addr).unwrap();
+    let address = head(adapter);
+    let before = vm.get_account(&address).unwrap();
     let target = Checkpoint::decode(raw).unwrap().block_hash;
     let sibling = Checkpoint::decode(include_bytes!(
         "../../../dreggference-wire/tests/fixtures/solana-fill-evidence/at-expiry-pin.bin"
@@ -593,9 +710,9 @@ pub fn optimistic(vm: &mut LiteSVM, adapter: Address, raw: &[u8]) {
         .pin
         .block_hash;
     // A committee signs the fill at height 3 with only its parent finalized.
-    let evidence = update(&before, 32, parent, target);
-    refused(upload(vm, adapter, &evidence, target), 2);
-    assert_eq!(vm.get_account(&addr).unwrap(), before);
+    let evidence = update(&before.data, 32, parent, target);
+    refused(publish(vm, adapter, address, local(), &evidence, target), 2);
+    assert_eq!(vm.get_account(&address).unwrap(), before);
     // The subsequent update finalizes the competing height 3. Its own
     // attested payload is the captured child of that fork.
     let child = Checkpoint::decode(include_bytes!(
@@ -613,7 +730,7 @@ pub fn optimistic(vm: &mut LiteSVM, adapter: Address, raw: &[u8]) {
         )
         .unwrap();
     assert_eq!(prior.pin.block_hash, sibling);
-    let later = update(&before, 64, sibling, child.block_hash);
-    upload(vm, adapter, &later, sibling).unwrap();
-    assert_eq!(&vm.get_account(&addr).unwrap().data[40..72], sibling);
+    let later = update(&before.data, 64, sibling, child.block_hash);
+    publish(vm, adapter, address, local(), &later, sibling).unwrap();
+    assert_eq!(&vm.get_account(&address).unwrap().data[40..72], sibling);
 }

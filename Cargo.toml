@@ -66,10 +66,11 @@ members = [
     # dreggference (edition 2021)
     "dreggference/crates/dreggference-wire",
     "dreggference/crates/dreggference-lease",
-    "dreggference/crates/dreggference-eth-checkpoint",
+    "dreggference/crates/dreggference-eth-decision",
     "dreggference/crates/dreggference-p3",
     "dreggference/crates/dreggference-sdk",
     "dreggference/crates/dreggference-node",
+    "dreggference/crates/dreggference-sync-bls",
 
     # dragons-breath (edition 2021)
     "dragons-breath/crates/dragons-breath-core",

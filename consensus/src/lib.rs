@@ -15,8 +15,6 @@ pub mod bank;
 #[cfg(any(not(target_arch = "wasm32"), feature = "browser-finality"))]
 pub mod delta;
 #[cfg(any(not(target_arch = "wasm32"), feature = "browser-finality"))]
-mod decision;
-#[cfg(any(not(target_arch = "wasm32"), feature = "browser-finality"))]
 pub mod deployment;
 #[cfg(any(not(target_arch = "wasm32"), feature = "browser-finality"))]
 #[path = "bin/eth_replay/mod.rs"]
@@ -25,6 +23,8 @@ pub mod ethereum;
 pub mod footer;
 #[cfg(any(not(target_arch = "wasm32"), feature = "browser-finality"))]
 pub mod paid;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod votor;
 pub mod query;
 
 type Hash = [u8; 32];

@@ -22,11 +22,11 @@ def document (file : System.FilePath) : IO Json := do
 private def publish (path : System.FilePath) (anchor : Head) (input : Program.Input)
     (expected : Bytes) : IO Head := do
   let prior := encode false anchor
-  let some post := Program.publish prior expected input
+  let some post := Program.publish Mainnet.clock prior expected input
     | throw (IO.userError "finality decision")
   let some (true,head) := decode post | throw (IO.userError "published head")
   unless (← bytes path) == prior ++ post do throw (IO.userError "VM/Lean head bytes differ")
-  LiveHead.fixtureAgainst path anchor [LiveHead.payload input.route.last]
+  LiveHead.fixtureAgainst Mainnet.clock.window path anchor [LiveHead.payload input.route.last]
   return head
 
 def historical (fixture binary trace : System.FilePath) : IO Unit := do
@@ -58,7 +58,7 @@ def escrow (dir binary trace : System.FilePath) : IO Unit := do
   unless (projection head).2 == pin do throw (IO.userError "deployment binding")
   let w : Linked.Witness := ⟨encode false privateAnchor,pin.take 32,plan,
     ← bytes (dir / "fill.bin"),← bytes (trace / "paid.bin")⟩
-  let some result := Linked.run w | throw (IO.userError "funded receipt or ledger effect")
+  let some result := Linked.run Mainnet.clock w | throw (IO.userError "funded receipt or ledger effect")
   unless result.reader.head == head do throw (IO.userError "wrong settlement root")
   Funded.fixtureAgainst (trace / "paid.bin") head
   IO.println s!"BLS → signed head → ordered vault receipt → outbox → paid solver, {result.receipt.count} insertion"

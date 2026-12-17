@@ -650,12 +650,12 @@ fn exercise(root: &Path, refund_only: bool) {
         },
     };
     let address = origin::reservation(program, watch.intent);
-    let mut vm = LiteSVM::new();
-    finality::enroll(&mut vm, &p.lane);
+    let mut vm = finality::vm();
     vm.add_program_from_file(program, std::env::var_os("DREGG_PROGRAM_SO").unwrap())
         .unwrap();
     vm.add_program_from_file(adapter, std::env::var_os("DREGG_FILL_ADAPTER_SO").unwrap())
         .unwrap();
+    finality::enroll(&mut vm, adapter, &p.lane);
     for who in [&maker, &payer] {
         vm.airdrop(&who.pubkey(), 100_000_000).unwrap();
     }

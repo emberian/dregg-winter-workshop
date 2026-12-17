@@ -1,7 +1,7 @@
 //! Signed v1 transactions for a checkpoint-backed response. The fee
 //! payer and a fresh ephemeral result key sign. Neither party to the
-//! reservation needs to come back online. The ethereum module submits a
-//! separate finalized checkpoint update to the private cluster writer.
+//! reservation needs to come back online. The ethereum module advances the
+//! adapter's own checked Ethereum head with a light-client step.
 
 use super::{
     recovery::{Next, Observation, Snapshot},

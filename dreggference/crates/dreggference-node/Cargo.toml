@@ -47,6 +47,8 @@ dark-pouw = { workspace = true }
 dregg-authmesh = { workspace = true }
 dregg-id = { path = "../../../identity/crates/dregg-id" }
 dregg-onion = { workspace = true }
+checkpoint-relay = { path = "../../../consensus" }
+hex = "0.4"
 dreggference-sdk = { path = "../dreggference-sdk" }
 dreggference-wire = { path = "../dreggference-wire", features = ["std", "pq-sign"] }
 dsig-binfield = { workspace = true }
