@@ -26,7 +26,7 @@ words as naturals (`portWords`: the port's value words, then its indexed coordin
 
 | link | Rust (`sem_vm.rs`) | hosts | entry `j` |
 |---|---|---|---|
-| `execLink T W` | `exec_link`, `wide_exec_links` (`LinkKind::Exec(W)`) | the entry (its root call, `W = 8`) and every region's `lookupExecPorts` of `W` words | `entryAt` over the Rust placement of the regions whose record has `W` words: a lane's record, zeros in a gap |
+| `execLink T W` | `exec_link`, `wide_exec_links` (`LinkKind::Exec(W)`) | the entry (its root call, `W = 8`) and every region's `lookupExecPorts` of `W` words | `entryAt` over the Rust placement of the regions whose record has `W` words: a lane's record, zeros in a gap, zeros everywhere when no region has such records (`empty_target_ports`) |
 | `arenaLink T` | `build_link(LinkKind::Arena)`, `arena_target` | the entry's `entryArenaPorts`, every region's `arenaPorts` | `(fst, snd, j)` of cell `j` |
 | `hashLink T` | `build_link(LinkKind::Hash)` | every region's `lookupHashPorts` | sponge record `j mod 2^spongeLg` |
 | `adjLink t` | `adjacent_co`, `StaticTarget::Shift(1)`, `RecordSource::Host` | region `t`'s `adjPorts` | lane `j`'s record, zeros past the last lane; pointer `u ↦ u + 1` |
@@ -36,7 +36,8 @@ words as naturals (`portWords`: the port's value words, then its indexed coordin
 
 A table of the trace may have any number of lanes; its host has `2^⌈log2 n⌉` lanes, and past the
 last lane a record is the zero tuple. `sem_vm.rs` only builds tables of `2^lv` lanes, every one of
-them constrained by the region's circuit, where there is no such record.
+them constrained by the region's circuit, where there is no such record. The hiding mode builds
+the same links (`exec_zk_link`, `build_zk_link`).
 
 ## What is proved
 
@@ -216,8 +217,6 @@ structure Trace where
   sponge : Nat → Nat → BitVec 64
   /-- The companion of an aligned sponge port of a region: one record for every lane. -/
   comp : SemSrc → Port → Nat → Nat → BitVec 64
-  /-- The regions whose adjacent link also runs the single-chain check (`AdjacentHost::chain`). -/
-  chain : SemSrc → Bool
   /-- The pointer words: of the exec link of each record width, by host, port and lane. -/
   execPtr : Nat → Nat → Nat → Nat → BitVec 64
   arenaPtr : Nat → Nat → Nat → BitVec 64
@@ -338,7 +337,8 @@ def heapOf (arena : List (BitVec 64 × BitVec 64)) : BitVec 64 → BitVec 64 × 
   fun a => arena.getD a.toNat (0#64, 0#64)
 
 /-- The arena link's entry `j`: the pair of cell `j`, then `j` (an indexed target,
-`arena_target`). -/
+`arena_target`). A pointer here is a word; the Rust's has the arena's `w` bits, and below `2^w`
+the entries are the same. -/
 def arenaEntry (arena : List (BitVec 64 × BitVec 64)) (j : Nat) : List Nat :=
   [(heapOf arena (BitVec.ofNat 64 j)).1.toNat, (heapOf arena (BitVec.ofNat 64 j)).2.toNat,
     (BitVec.ofNat 64 j).toNat]
@@ -413,7 +413,9 @@ def Trace.spongeRel (T : Trace) (io : List (BitVec 64)) : Prop :=
   (∃ t ∈ T.tabs, ∃ p ∈ (compile t.1).alignedPorts, ¬ isPerm p ∧ ∃ i, i < t.2.length ∧ io = compRec T t.1 p i) ∨
   (∃ t ∈ T.tabs, ∃ p ∈ (compile t.1).alignedPorts, isPerm p ∧ ∃ w ∈ t.2, io = p.vals.map w)
 
-/-- The hash link's entry `j`: the sponge record its `spongeLg` pointer bits name. -/
+/-- The hash link's entry `j`: the sponge record its `spongeLg` pointer bits name. `sem_vm.rs`
+keeps a sponge table of at least two instances (`spongeLg ≥ 1`), so its entry space is the table
+and has no gap: the sponge record has no column that an enabled port keeps nonzero. -/
 def hashEntry (T : Trace) (j : Nat) : List Nat := (spongeRec T (j % 2 ^ T.spongeLg)).map BitVec.toNat
 
 /-- The hosts of the hash link: every region with lookup hash ports. -/
