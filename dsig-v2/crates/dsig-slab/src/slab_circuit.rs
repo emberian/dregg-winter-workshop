@@ -15,6 +15,12 @@
 //!   `.witnessSlice` arena is equated to `w (off + idx * tupleWords + j)`;
 //! * `pubIoWords` are fixed to the caller's `pub_io`.
 //!
+//! `SLBC` v3 (Lean `Dsig.Curves.Limbs.encodeWide`) is a v2 layout whose header also counts *wide
+//! multiplication rows*, written after the blocks as eight linear forms each: `(lhs0 + 2^64 lhs1) *
+//! (rhs0 + 2^64 rhs1) = p0 + 2^64 p1 + 2^128 p2 + 2^192 p3`. Each takes one [`IntMulCo`] slot after
+//! the 64-bit rows, with 128 bits of each operand and 256 of the product wired and the rest fixed
+//! to 0. A v3 circuit may have no blocks.
+//!
 //! `SLBC` v2 adds `blocks` (Lean `UniformRowBlock`): `count` instances of a template of AND rows
 //! and reads whose term indices are *codes*. Code `k` names `refs[k]`, which in instance `r` is
 //! witness word `off + r * stride` (`.affine off stride`) or the constant `idxBase + r`
@@ -54,6 +60,7 @@ use crate::zk::{ZkSlabError, ZkSlabOpening, ZkSlabProver, ZkSlabVerifier};
 const SLBC_MAGIC: &[u8; 4] = b"SLBC";
 const SLBC_V1: usize = 1;
 const SLBC_V2: usize = 2;
+const SLBC_V3: usize = 3;
 const WORD_OUT_OF_RANGE: &str = "term word index out of range";
 const CODE_OUT_OF_RANGE: &str = "template code out of range";
 const STATEMENT_TAG: &[u8] = b"dsig-slab/slab-circuit/statement/v1";
@@ -246,6 +253,9 @@ pub struct LoadedSlabCircuit {
     projections: Vec<WordLin>,
     /// `[lhs, rhs, lo, hi]` word indices per `mulRows` entry.
     mul_slots: Vec<[usize; 4]>,
+    /// `[lhs0, lhs1, rhs0, rhs1, p0, p1, p2, p3]` word indices per v3 wide multiplication row
+    /// `(lhs0 + 2^64 lhs1) * (rhs0 + 2^64 rhs1) = p0 + 2^64 p1 + 2^128 p2 + 2^192 p3`.
+    wide_slots: Vec<[usize; 8]>,
     tables: Vec<ShoutTable>,
     /// `allShoutReads`, lowered.
     reads: Vec<ShoutRead>,
@@ -355,6 +365,21 @@ impl Reader<'_> {
     }
 }
 
+/// `a * b` for 128-bit `a`, `b` as two little-endian words each, as four words.
+fn wide_product(a: [u64; 2], b: [u64; 2]) -> [u64; 4] {
+    let mut out = [0u64; 4];
+    for i in 0..2 {
+        let mut carry = 0u128;
+        for j in 0..2 {
+            let t = u128::from(a[i]) * u128::from(b[j]) + u128::from(out[i + j]) + carry;
+            out[i + j] = t as u64;
+            carry = t >> 64;
+        }
+        out[i + 2] = carry as u64;
+    }
+    out
+}
+
 impl LoadedSlabCircuit {
     /// Decode, validate (`SlabCircuit.WF`) and lower Lean `encodeSlabCircuitSlbc` output.
     pub fn from_slbc_bytes(bytes: &[u8]) -> Result<Self, SlabCircuitError> {
@@ -363,13 +388,14 @@ impl LoadedSlabCircuit {
             return Err(SlabCircuitError::Malformed("magic or version"));
         }
         let version = r.u32()?;
-        if version != SLBC_V1 && version != SLBC_V2 {
+        if !(SLBC_V1..=SLBC_V3).contains(&version) {
             return Err(SlabCircuitError::Malformed("magic or version"));
         }
         let num_words = r.u32()?;
         let [n_pub, n_and, n_mul, n_tables, n_reads] =
             [r.u32()?, r.u32()?, r.u32()?, r.u32()?, r.u32()?];
-        let n_blocks = if version == SLBC_V2 { r.u32()? } else { 0 };
+        let n_blocks = if version >= SLBC_V2 { r.u32()? } else { 0 };
+        let n_wide = if version == SLBC_V3 { r.u32()? } else { 0 };
         if version == SLBC_V2 && n_blocks == 0 {
             return Err(SlabCircuitError::Malformed("v2 circuit without blocks"));
         }
@@ -422,12 +448,20 @@ impl LoadedSlabCircuit {
         let reads: Vec<ReadRow> =
             (0..n_reads).map(|_| r.read(&tables, num_words, WORD_OUT_OF_RANGE)).collect::<Result<_, _>>()?;
         let blocks: Vec<RowBlock> = (0..n_blocks).map(|_| r.block(num_words, &tables)).collect::<Result<_, _>>()?;
+        let mut wide_rows = Vec::new();
+        for _ in 0..n_wide {
+            let mut lins = Vec::with_capacity(8);
+            for _ in 0..8 {
+                lins.push(r.lin(num_words, WORD_OUT_OF_RANGE)?);
+            }
+            wide_rows.push(lins);
+        }
         if r.pos != bytes.len() {
             return Err(SlabCircuitError::Malformed("trailing bytes"));
         }
 
         // Flat sections are bounded by the input length; blocks multiply by `count`.
-        let flat_cost = and_rows.iter().flatten().chain(mul_rows.iter().flatten()).map(lin_cost).sum::<usize>()
+        let flat_cost = and_rows.iter().flatten().chain(mul_rows.iter().flatten()).chain(wide_rows.iter().flatten()).map(lin_cost).sum::<usize>()
             + reads.iter().map(ReadRow::cost).sum::<usize>();
         let total_cost = blocks.iter().try_fold(flat_cost, |acc, b| b.cost().and_then(|cost| acc.checked_add(cost)));
         if total_cost.is_none_or(|cost| cost > u32::MAX as usize) {
@@ -441,6 +475,7 @@ impl LoadedSlabCircuit {
             system: WordSystem::new(num_words),
             projections: Vec::new(),
             mul_slots: Vec::new(),
+            wide_slots: Vec::new(),
             tables,
             reads: Vec::new(),
             shout_batches: Vec::new(),
@@ -460,6 +495,10 @@ impl LoadedSlabCircuit {
         for lins in mul_rows {
             let slots = lins.map(|lin| c.slot(lin));
             c.mul_slots.push(slots);
+        }
+        for lins in wide_rows {
+            let slots: Vec<usize> = lins.into_iter().map(|lin| c.slot(lin)).collect();
+            c.wide_slots.push(slots.try_into().expect("eight operands"));
         }
         // Lean `allShoutReads`: every block's instances, then `shoutReads`.
         let instance_reads =
@@ -541,6 +580,7 @@ impl LoadedSlabCircuit {
     /// (no integer-multiplication coprocessor rows, lookup tables/reads, or projection words).
     pub fn is_word_and_only(&self) -> bool {
         self.mul_slots.is_empty()
+            && self.wide_slots.is_empty()
             && self.tables.is_empty()
             && self.reads.is_empty()
             && self.projections.is_empty()
@@ -556,6 +596,7 @@ impl LoadedSlabCircuit {
         let pure = self.pub_io_words.is_empty()
             && self.projections.is_empty()
             && self.mul_slots.is_empty()
+            && self.wide_slots.is_empty()
             && self.tables.is_empty()
             && self.reads.is_empty()
             && self.system.word_count == self.num_words;
@@ -607,6 +648,11 @@ impl LoadedSlabCircuit {
                 return Err(SlabCircuitError::MulRowUnsatisfied(i));
             }
         }
+        for (i, s) in self.wide_slots.iter().enumerate() {
+            if wide_product([ext[s[0]], ext[s[1]]], [ext[s[2]], ext[s[3]]]) != [ext[s[4]], ext[s[5]], ext[s[6]], ext[s[7]]] {
+                return Err(SlabCircuitError::MulRowUnsatisfied(self.mul_slots.len() + i));
+            }
+        }
         for (i, rd) in self.reads.iter().enumerate() {
             let table = &self.tables[rd.table];
             let ok = ext[rd.addr] >> table.addr_bits == 0
@@ -619,8 +665,9 @@ impl LoadedSlabCircuit {
     }
 
     fn mul_mode(&self) -> Option<IntMulMode> {
-        let log_n = self.mul_slots.len().next_power_of_two().trailing_zeros() as usize;
-        (!self.mul_slots.is_empty()).then_some(IntMulMode::General { log_n })
+        let n = self.mul_slots.len() + self.wide_slots.len();
+        let log_n = n.next_power_of_two().trailing_zeros() as usize;
+        (n > 0).then_some(IntMulMode::General { log_n })
     }
 
     fn shout_base(&self, batch: &ShoutTableBatch) -> ShoutDigitBase {
@@ -778,6 +825,29 @@ impl LoadedSlabCircuit {
                         mul(0, MUL_OFF[field], used),
                         slot_stride,
                         n_mul,
+                        MUL_BITS[field] - used,
+                    );
+                }
+            }
+            // v3 wide rows take the slots after the 64-bit rows and use 128 bits of each operand.
+            let n_wide = self.wide_slots.len();
+            for (k, s) in self.wide_slots.iter().enumerate() {
+                let at = |field: usize, bit: usize| mul(n_mul + k, MUL_OFF[field], bit);
+                for (j, &w) in s.iter().enumerate() {
+                    let (field, bit) = match j {
+                        0 | 1 => (0, 64 * j),
+                        2 | 3 => (1, 64 * (j - 2)),
+                        _ => (2, 64 * (j - 4)),
+                    };
+                    wiring.equal_run(word(w, 0), at(field, bit), 64);
+                }
+            }
+            if n_wide > 0 {
+                for (field, used) in [(0, 128), (1, 128), (2, 256)] {
+                    wiring.fix_zero_strided(
+                        mul(n_mul, MUL_OFF[field], used),
+                        IntMulCo::SLOT_BITS,
+                        n_wide,
                         MUL_BITS[field] - used,
                     );
                 }
@@ -1019,6 +1089,11 @@ impl LoadedSlabCircuit {
                     )
                 })
                 .collect();
+            instances.extend(self.wide_slots.iter().map(|s| IntMulInstance {
+                a: [ext[s[0]], ext[s[1]], 0],
+                b: [ext[s[2]], ext[s[3]], 0],
+                c: [ext[s[4]], ext[s[5]], ext[s[6]], ext[s[7]], 0],
+            }));
             instances.resize(mul.mode.count(), IntMulInstance::from_u64(0, 0));
             mul.fill(layout, &instances, data);
         }
@@ -2668,9 +2743,9 @@ mod tests {
         no_blocks[4] = 2;
         no_blocks.splice(32..32, 0u32.to_le_bytes());
         assert_eq!(load(&no_blocks), malformed("v2 circuit without blocks"));
-        let mut v3 = bytes.clone();
-        v3[4] = 3;
-        assert_eq!(load(&v3), malformed("magic or version"));
+        let mut v4 = bytes.clone();
+        v4[4] = 4;
+        assert_eq!(load(&v4), malformed("magic or version"));
         let mut trailing = bytes.clone();
         trailing.push(0);
         assert_eq!(load(&trailing), malformed("trailing bytes"));
