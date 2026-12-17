@@ -136,4 +136,116 @@ theorem ofSlabArx_sat (c : SlabArxCircuit) (pubIo : List (BitVec 64)) (w : Nat �
     obtain ⟨b0, hb0, rfl⟩ := List.mem_map.1 hb'
     exact (ofArxBlock_sat b0 w).2 (hc b0 hb0)
 
+/-! ## Packed calls: two 32-bit values a word
+
+`arxCoPacked prog` is the call of a 32-bit program whose ports hold two values a word: port `k`
+holds value `2 k` in bits `0 .. 31` and value `2 k + 1` in bits `32 .. 63`, and every bit of a
+port word is a value bit, so a port word is pinned whole. A program with an even number of inputs
+and of outputs has `inputs / 2` and `outputs / 2` ports. A BLAKE3 compression is then 14 input
+words (chaining value 4, message 8, the 64-bit counter, block length and flags) and 8 output
+words; its message words are the 64-bit little-endian words of the bytes, and a root output word
+holds four 16-bit lanes. `dsig_slab::slab_circuit` loads it under the tag `arx2` and wires port
+`k` to the slot's values `2 k`, `2 k + 1` with 64-bit copies.
+
+`packed_eval` is what a consumer uses: the output words' values are the program's evaluation at
+the input words' values, so every theorem about `prog.eval` (`Blake3Arx`, `Sha256Arx`) applies to
+the values `unpackList` reads off the port words. -/
+
+/-- The word holding `lo` in bits `0 .. 31` and `hi` in bits `32 .. 63`. -/
+def pack2 (lo hi : BitVec 32) : BitVec 64 := hi ++ lo
+
+/-- Values two a word (a final odd value with a zero high half). -/
+def packList : List (BitVec 32) → List (BitVec 64)
+  | a :: b :: rest => pack2 a b :: packList rest
+  | [a] => [pack2 a 0]
+  | [] => []
+
+/-- The two values every word holds, low half first. -/
+def unpackList (ws : List (BitVec 64)) : List (BitVec 32) :=
+  ws.flatMap fun (x : BitVec 64) => [x.setWidth 32, (x >>> 32).setWidth 32]
+
+theorem pack2_lo (lo hi : BitVec 32) : (pack2 lo hi).setWidth 32 = lo := by
+  unfold pack2; bv_decide
+
+theorem pack2_hi (lo hi : BitVec 32) : ((pack2 lo hi) >>> 32).setWidth 32 = hi := by
+  unfold pack2; bv_decide
+
+theorem pack2_unpack (x : BitVec 64) : pack2 (x.setWidth 32) ((x >>> 32).setWidth 32) = x := by
+  unfold pack2; bv_decide
+
+/-- Unpacking a packed list of even length returns it. -/
+theorem unpack_packList : ∀ vs : List (BitVec 32), vs.length % 2 = 0 → unpackList (packList vs) = vs
+  | [], _ => rfl
+  | [_], h => by simp at h
+  | a :: b :: rest, h => by
+    have ih := unpack_packList rest (by simp at h; omega)
+    simp only [packList, unpackList, List.flatMap_cons] at ih ⊢
+    rw [pack2_lo, pack2_hi, ih]
+    rfl
+
+/-- Every word list is the packing of its values. -/
+theorem packList_unpack : ∀ ws : List (BitVec 64), packList (unpackList ws) = ws
+  | [] => rfl
+  | x :: ws => by
+    have ih := packList_unpack ws
+    simp only [unpackList, List.flatMap_cons] at ih ⊢
+    simp only [List.cons_append, List.nil_append, packList, pack2_unpack]
+    rw [ih]
+
+/-- A 32-bit program whose ports hold two values a word (`inputs` and `outputs.length` even). -/
+def arxCoPacked (prog : Arx.Prog 32) : Coprocessor where
+  tag := "arx2"
+  params := (Arx.encode prog).data.toList
+  ins := prog.inputs / 2
+  outs := prog.outputs.length / 2
+  Rel := fun i o => o = packList (prog.eval (unpackList i))
+
+/-- **The output words' values are the program at the input words' values** (an even number of
+outputs; `arxCoPacked` is declared only for such programs). -/
+theorem packed_eval (prog : Arx.Prog 32) (hout : prog.outputs.length % 2 = 0) (i o : List (BitVec 64)) :
+    (arxCoPacked prog).Rel i o ↔ unpackList o = prog.eval (unpackList i) := by
+  show o = packList _ ↔ _
+  constructor
+  · rintro rfl
+    exact unpack_packList _ (by simpa [Arx.Prog.eval] using hout)
+  · intro h
+    rw [← h, packList_unpack]
+
+/-- A packed block: the instances (port words) written as strided families. -/
+def ofPackedBlock (prog : Arx.Prog 32) (instances : List (List Nat × List Nat)) : CallBlock :=
+  ⟨arxCoPacked prog, group instances⟩
+
+theorem ofPackedBlock_sat (prog : Arx.Prog 32) (hout : prog.outputs.length % 2 = 0)
+    (instances : List (List Nat × List Nat)) (w : Nat → BitVec 64) :
+    (ofPackedBlock prog instances).Sat w ↔
+      ∀ x ∈ instances, unpackList (x.2.map w) = prog.eval (unpackList (x.1.map w)) := by
+  unfold ofPackedBlock
+  rw [sat_iff_expand, group_expand]
+  exact forall₂_congr fun x _ => packed_eval prog hout _ _
+
+/-- One SHA-256 compression as a packed call: words `0 .. 11` hold `H ++ M` two values a word,
+words `12 .. 15` the compression two values a word, which are the public words. `arx-emit` writes
+it as `sha256_one_block_packed.slcl`. -/
+def sha256OneBlockPacked : Circuit where
+  base := { numWords := 16, pubIoWords := (List.range 4).map (12 + ·), andRows := [] }
+  calls := [ofPackedBlock Dsig.Curves.Sha256Arx.prog [(List.range 12, (List.range 4).map (12 + ·))]]
+
+/-- **A satisfying witness of `sha256OneBlockPacked` has public words packing
+`sha256Compress H M`**, for the `H`, `M` its words `0 .. 11` pack. -/
+theorem sha256OneBlockPacked_sound (pubIo : List (BitVec 64)) (w : Nat → BitVec 64)
+    (h : sha256OneBlockPacked.Sat pubIo w) (H : Vector UInt32 8) (M : Vector UInt32 16)
+    (hin : unpackList ((List.range 12).map w) = H.toList.map UInt32.toBitVec ++ M.toList.map UInt32.toBitVec) :
+    unpackList pubIo = (Dsig.Emit.RealCrypto.sha256Compress H M).toList.map UInt32.toBitVec := by
+  obtain ⟨⟨hlen, hpub, _⟩, hcalls⟩ := h
+  have hb := (ofPackedBlock_sat _ (by decide) _ w).1 (hcalls _ (List.mem_singleton_self _)) _
+    (List.mem_singleton_self _)
+  have hio : pubIo = ((List.range 4).map (12 + ·)).map w := by
+    simp only [sha256OneBlockPacked, List.length_map, List.length_range] at hlen
+    apply List.ext_getElem (by simp [hlen])
+    intro k h1 h2
+    have := hpub k h1 (by simpa [sha256OneBlockPacked] using h2)
+    simp only [sha256OneBlockPacked, List.getElem_map, List.getElem_range] at this ⊢
+    exact this.symm
+  rw [hio, hb, hin, Dsig.Curves.Sha256Arx.prog_eval]
+
 end Dsig.Compiler.SlabCall

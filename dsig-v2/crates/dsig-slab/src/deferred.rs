@@ -409,6 +409,15 @@ struct Placement<'c> {
     ranges: Vec<Vec<Vec<Range>>>,
 }
 
+/// The deferred link is stated for `arx` ports (Lean `Linked lowWord`): a step with an `arx2`
+/// block (two values a port word) is proved inline.
+fn unpacked_only(circuits: &[&LoadedSlabCircuit]) -> Result<(), DeferredError> {
+    match circuits.iter().position(|c| c.has_packed_arx()) {
+        Some(s) => Err(DeferredError::Step(s, SlabCircuitError::Unsupported("arx2 blocks are proved inline, not deferred"))),
+        None => Ok(()),
+    }
+}
+
 fn place<'c>(circuits: &[&'c LoadedSlabCircuit]) -> Placement<'c> {
     let mut programs: Vec<&'c ArxProgram> = Vec::new();
     let mut ranges: Vec<Vec<Vec<Range>>> = Vec::with_capacity(circuits.len());
@@ -692,6 +701,7 @@ pub fn prove_deferred_block_unchecked(
     let mut times = DeferredTimes::default();
     let clock = Stopwatch::start();
     let circuits: Vec<&LoadedSlabCircuit> = steps.iter().map(|s| s.0).collect();
+    unpacked_only(&circuits)?;
     let pl = place(&circuits);
     if pl.programs.is_empty() {
         return Err(DeferredError::NothingDeferred);
@@ -804,6 +814,7 @@ pub fn verify_deferred_block(
         return Err(DeferredError::ProofShape);
     }
     let circuits: Vec<&LoadedSlabCircuit> = steps.iter().map(|s| s.0).collect();
+    unpacked_only(&circuits)?;
     let pl = place(&circuits);
     if pl.programs.is_empty() {
         return Err(DeferredError::NothingDeferred);

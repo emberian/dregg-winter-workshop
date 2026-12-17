@@ -8,7 +8,9 @@ import Dsig.Compiler.ArxSkip
 `sha512_compress.arxp` (`Sha512Arx.prog`, proved by `Sha512Arx.prog_eval`), and the circuit
 `sha256_one_block.slcl` (`SlabArx.sha256OneBlock` with its block as an `arx` call: one SHA-256
 compression with public outputs, `SlabArx.sha256OneBlock_sound` through
-`SlabCall.ofSlabArx_sat`), and prints each file's size and its advice words per instance; and
+`SlabCall.ofSlabArx_sat`), the same compression as a packed call
+`sha256_one_block_packed.slcl` (`SlabCall.sha256OneBlockPacked`, two values a port word,
+`SlabCall.sha256OneBlockPacked_sound`), and prints each file's size and its advice words per instance; and
 `arx_skip.params` (`ArxSkip.paramsBytes`: `θ` and the pinned low row coordinates of the
 zerocheck, whose weights `ArxSkip.pinned_independent` proves `GF(2)`-independent). -/
 
@@ -19,6 +21,9 @@ def artifacts : List (String × ByteArray × Nat) :=
     ("sha512_compress.arxp", encode Dsig.Curves.Sha512Arx.prog, Dsig.Curves.Sha512Arx.prog.adviceWords),
     ("sha256_one_block.slcl",
       Dsig.Compiler.SlabCall.encode (Dsig.Compiler.SlabCall.ofSlabArx Dsig.Compiler.SlabArx.sha256OneBlock),
+      Dsig.Curves.Sha256Arx.prog.adviceWords),
+    ("sha256_one_block_packed.slcl",
+      Dsig.Compiler.SlabCall.encode Dsig.Compiler.SlabCall.sha256OneBlockPacked,
       Dsig.Curves.Sha256Arx.prog.adviceWords) ]
 
 def main (args : List String) : IO UInt32 := do

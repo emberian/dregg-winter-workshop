@@ -62,6 +62,13 @@
 //!   input and output slot words with the low `w` bits of their witness words. Lean
 //!   `ArxBlock.sat_of_rel` turns the per-instance `Arx.Rel` these enforce into `ArxBlock.Sat`,
 //!   which `SlabCall.ofArxBlock_sat` says is the call block's meaning.
+//! * `arx2` with a 32-bit `ARXP` program of an even number of inputs and outputs (Lean
+//!   `SlabCall.arxCoPacked`): ports hold two values a word, value `2 k` in bits `0 .. 31` of port
+//!   `k` and value `2 k + 1` in bits `32 .. 63`, so the program has `inputs / 2` input and
+//!   `outputs / 2` output ports and every bit of a port word is pinned (Lean `packed_eval`: the
+//!   output words' values are the program at the input words' values). Lowered as `arx`, each
+//!   port wired by one 64-bit copy to its two adjacent slot words. Proved inline only: the
+//!   deferred table's link ([`crate::deferred`]) is stated for `arx` ports.
 //!
 //! A coprocessor new to the format is an arm of [`CallCo`], of [`CallProof`] and of the loader.
 //! The digest is of the whole `SLCL` bytes. Proofs of a circuit with call proofs are `SLPC`
@@ -309,11 +316,16 @@ const ARX_STRIDED_FAMILY: usize = 64;
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct SlabArxBlock {
     program: ArxProgram,
+    /// Per instance its input and output port words.
     instances: Vec<(Vec<usize>, Vec<usize>)>,
     /// The block's families as written: the instance count and, per port (inputs, then
     /// outputs), `(off, stride)`: instance `r` of the family reads word `off + r stride`.
     /// `instances` is their expansion in order.
     families: Vec<(usize, Vec<(usize, usize)>)>,
+    /// Tag `arx2` (Lean `SlabCall.arxCoPacked`, `w = 32`): port `k` holds the program's values
+    /// `2 k` (bits `0 .. 31`) and `2 k + 1` (bits `32 .. 63`), every bit pinned. Tag `arx`: port
+    /// `k` is value `k` in the low `w` bits of its word, the bits above free.
+    packed: bool,
 }
 
 impl SlabArxBlock {
@@ -327,9 +339,61 @@ impl SlabArxBlock {
         if self.program.width == 64 { u64::MAX } else { (1u64 << self.program.width) - 1 }
     }
 
+    /// The program's input values of `instance`, read off its input port words.
     fn inputs_of(&self, words: &[u64], instance: usize) -> Vec<u64> {
-        self.instances[instance].0.iter().map(|&i| words[i] & self.mask()).collect()
+        let ins = &self.instances[instance].0;
+        if self.packed {
+            ins.iter().flat_map(|&i| [words[i] & 0xffff_ffff, words[i] >> 32]).collect()
+        } else {
+            ins.iter().map(|&i| words[i] & self.mask()).collect()
+        }
     }
+
+    /// The output port words' contents for the program's output values: each value whole in its
+    /// word (zero above `w` bits), or packed two a word.
+    fn output_words(&self, values: &[u64]) -> Vec<u64> {
+        if self.packed { values.chunks(2).map(|p| p[0] | (p[1] << 32)).collect() } else { values.to_vec() }
+    }
+
+    /// Whether `instance`'s output port words carry the program's outputs on its inputs.
+    fn holds(&self, words: &[u64], instance: usize) -> bool {
+        let outs = self.output_words(&self.program.outputs_of(&self.inputs_of(words, instance)));
+        let mask = if self.packed { u64::MAX } else { self.mask() };
+        self.instances[instance].1.iter().zip(outs).all(|(&o, v)| words[o] & mask == v)
+    }
+
+    /// Run `instance` on its input words and write its output words.
+    fn run(&self, words: &mut [u64], instance: usize) {
+        let outs = self.output_words(&self.program.outputs_of(&self.inputs_of(words, instance)));
+        for (&o, v) in self.instances[instance].1.iter().zip(outs) {
+            words[o] = v;
+        }
+    }
+}
+
+/// Per port of `b` (inputs, then outputs), the runs `(bit, slot word, len)` that wire it: bits
+/// `bit .. bit + len` of the port's witness word equal the first `len` bits of that slot word of
+/// the instance in `co`. An `arx` port is one run of `width` bits; an `arx2` port is its two
+/// 32-bit halves, one 64-bit run when the second half's slot word follows the first's in every
+/// part of `co`.
+fn port_pieces(b: &SlabArxBlock, co: &ArxCo<'_>, layout: &Layout) -> Vec<Vec<(usize, usize, usize)>> {
+    let p = &b.program;
+    let slot_word = |v: usize| if v < p.inputs { v } else { co.output_word(v - p.inputs) };
+    let ports = if b.packed { (p.inputs + p.outputs.len()) / 2 } else { p.inputs + p.outputs.len() };
+    (0..ports)
+        .map(|j| {
+            if !b.packed {
+                return vec![(0, slot_word(j), p.width)];
+            }
+            // Port `j` holds values `2 j`, `2 j + 1` of its side (inputs, or outputs).
+            let v = if 2 * j < p.inputs { 2 * j } else { p.inputs + 2 * (j - p.inputs / 2) };
+            let (s0, s1) = (slot_word(v), slot_word(v + 1));
+            let adjacent = co.parts.iter().all(|part| {
+                co.word_position(layout, part.first, s1, 0) == co.word_position(layout, part.first, s0, 0) + 32
+            });
+            if adjacent { vec![(0, s0, 64)] } else { vec![(0, s0, 32), (32, s1, 32)] }
+        })
+        .collect()
 }
 
 /// The instances of one called coprocessor of an `SLCL` circuit (Lean `SlabCall.CallBlock`),
@@ -796,14 +860,21 @@ impl LoadedSlabCircuit {
                         }
                     }
                 }
-                b"arx" => {
+                tag @ (b"arx" | b"arx2") => {
                     let program = ArxProgram::from_bytes(&bytes[params]).map_err(SlabCircuitError::Arx)?;
-                    if ins != program.inputs || outs != program.outputs.len() {
+                    let packed = tag == b"arx2";
+                    let (n_in, n_out) = (program.inputs, program.outputs.len());
+                    let ports_ok = if packed {
+                        program.width == 32 && n_in % 2 == 0 && n_out % 2 == 0 && ins == n_in / 2 && outs == n_out / 2
+                    } else {
+                        ins == n_in && outs == n_out
+                    };
+                    if !ports_ok {
                         return Err(SlabCircuitError::Malformed("arx port counts are not the program's"));
                     }
                     check_wire_count(c.arx.len() + 1, "too many arx blocks for wire format")?;
                     c.call_index.push(CallIndex::Arx(c.arx.len()));
-                    c.arx.push(SlabArxBlock { program, instances, families });
+                    c.arx.push(SlabArxBlock { program, instances, families, packed });
                 }
                 _ => return Err(SlabCircuitError::Unsupported("unknown coprocessor tag")),
             }
@@ -887,11 +958,7 @@ impl LoadedSlabCircuit {
                             }
                         }
                         Some(&CallIndex::Arx(k)) if instance < self.arx[k].instances.len() => {
-                            let b = &self.arx[k];
-                            let outs = b.program.outputs_of(&b.inputs_of(&w, instance));
-                            for (&o, v) in b.instances[instance].1.iter().zip(outs) {
-                                w[o] = v;
-                            }
+                            self.arx[k].run(&mut w, instance);
                         }
                         _ => return Err(out_of_range),
                     }
@@ -955,6 +1022,11 @@ impl LoadedSlabCircuit {
         self.arx.len()
     }
 
+    /// Whether an arx call block has packed ports (tag `arx2`).
+    pub(crate) fn has_packed_arx(&self) -> bool {
+        self.arx.iter().any(|b| b.packed)
+    }
+
     /// The instances of each arx call block, in block order: the circuit's compressions, before
     /// any padding of a proof's coprocessor.
     pub fn arx_instances(&self) -> Vec<usize> {
@@ -968,15 +1040,13 @@ impl LoadedSlabCircuit {
     }
 
     /// Run every arx block's instances in order (blocks in order, instances in order, so an
-    /// instance may read an earlier one's outputs) on the low `w` bits of their input words, and
-    /// write each output to its word, whole: the output in the low `w` bits, zero above.
+    /// instance may read an earlier one's outputs) on the values of their input words, and write
+    /// each output word whole: an `arx` output in the low `w` bits, zero above; an `arx2` word
+    /// two outputs.
     pub fn fill_arx(&self, witness: &mut [u64]) {
         for b in &self.arx {
-            for (i, (_, outs)) in b.instances.iter().enumerate() {
-                let values = b.program.outputs_of(&b.inputs_of(witness, i));
-                for (&o, v) in outs.iter().zip(values) {
-                    witness[o] = v;
-                }
+            for i in 0..b.instances.len() {
+                b.run(witness, i);
             }
         }
     }
@@ -1138,11 +1208,8 @@ impl LoadedSlabCircuit {
             }
         }
         for (k, b) in self.arx.iter().enumerate() {
-            for (i, (_, outs)) in b.instances.iter().enumerate() {
-                let values = b.program.outputs_of(&b.inputs_of(witness, i));
-                if outs.iter().zip(values).any(|(&o, v)| witness[o] & b.mask() != v) {
-                    return Err(SlabCircuitError::ArxUnsatisfied(k, i));
-                }
+            if let Some(i) = (0..b.instances.len()).find(|&i| !b.holds(witness, i)) {
+                return Err(SlabCircuitError::ArxUnsatisfied(k, i));
             }
         }
         for (k, b) in self.calls.iter().enumerate() {
@@ -1251,14 +1318,14 @@ impl LoadedSlabCircuit {
         let mut arx_cos = Vec::with_capacity(self.arx.len());
         for (k, b) in self.arx.iter().enumerate() {
             let co = ArxCo::in_layout(&b.program, layout, &format!("{prefix}arx_{k}"), b.capacity()).map_err(SlabCircuitError::Arx)?;
-            // Every port of every instance equals the low `width` bits of its witness word. A
-            // long family's instances inside one part of the coprocessor are one strided run per
-            // port (the witness words step by the port's stride and the slot words by the
-            // instance's slot), which the wiring verifier evaluates in closed form; a shorter
-            // family is one copy per instance and port.
-            let width = b.program.width;
-            let n_in = b.program.inputs;
-            let slot_word = |j: usize| if j < n_in { j } else { co.output_word(j - n_in) };
+            // Every port of every instance equals its values in the slot: an `arx` port's low
+            // `width` bits are one slot word; an `arx2` port's two halves are two slot words, one
+            // 64-bit run when the two are adjacent in the slot (they are in a split slot, whose
+            // ports are committed in order). A long family's instances inside one part of the
+            // coprocessor are one strided run per run of a port (the witness words step by the
+            // port's stride and the slot words by the instance's slot), which the wiring verifier
+            // evaluates in closed form; a shorter family is one copy per instance and run.
+            let pieces = port_pieces(b, &co, layout);
             let mut first = 0;
             for (count, ports) in &b.families {
                 for part in &co.parts {
@@ -1268,18 +1335,22 @@ impl LoadedSlabCircuit {
                     }
                     if hi - lo < ARX_STRIDED_FAMILY {
                         for i in lo..hi {
-                            for (j, &(off, stride)) in ports.iter().enumerate() {
-                                let src = word_co.bit_position(layout, off + (i - first) * stride, 0);
-                                wiring.equal_run(src, co.word_position(layout, i, slot_word(j), 0), width);
+                            for (&(off, stride), runs) in ports.iter().zip(&pieces) {
+                                for &(bit, slot, len) in runs {
+                                    let src = word_co.bit_position(layout, off + (i - first) * stride, bit);
+                                    wiring.equal_run(src, co.word_position(layout, i, slot, 0), len);
+                                }
                             }
                         }
                         continue;
                     }
-                    for (j, &(off, stride)) in ports.iter().enumerate() {
-                        let src = word_co.bit_position(layout, off + (lo - first) * stride, 0);
-                        let dst = co.word_position(layout, lo, slot_word(j), 0);
-                        let dst_stride = co.word_position(layout, lo + 1, slot_word(j), 0) - dst;
-                        wiring.equal_strided(src, stride << 6, dst, dst_stride, hi - lo, width);
+                    for (&(off, stride), runs) in ports.iter().zip(&pieces) {
+                        for &(bit, slot, len) in runs {
+                            let src = word_co.bit_position(layout, off + (lo - first) * stride, bit);
+                            let dst = co.word_position(layout, lo, slot, 0);
+                            let dst_stride = co.word_position(layout, lo + 1, slot, 0) - dst;
+                            wiring.equal_strided(src, stride << 6, dst, dst_stride, hi - lo, len);
+                        }
                     }
                 }
                 first += count;

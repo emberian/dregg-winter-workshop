@@ -3,6 +3,11 @@
 //! one SHA-256 compression as an arx block whose inputs are witness words `0 .. 23` and whose
 //! outputs, words `24 .. 31`, are the public words. Lean `sha256OneBlock_sound` says a satisfying
 //! witness has public words equal to `sha256Compress` of its inputs.
+//!
+//! The same compression as an `arx2` call (`Dsig.Compiler.SlabCall.sha256OneBlockPacked`): two
+//! values a port word, inputs in words `0 .. 11` and outputs in words `12 .. 15`, the public
+//! words. Lean `sha256OneBlockPacked_sound` says their values are `sha256Compress` of the values
+//! the input words pack.
 
 use dsig_binfield::{BinTranscript, BinZkProfile};
 use dsig_field::rng::XofRng;
@@ -13,6 +18,7 @@ use dsig_slab::slab_circuit::{
 use dsig_slab::{ZkSlabError, ZkSlabProver};
 
 const SLCL: &[u8] = include_bytes!("../descriptors/sha256_one_block.slcl");
+const SLCL_PACKED: &[u8] = include_bytes!("../descriptors/sha256_one_block_packed.slcl");
 
 const IV: [u64; 8] = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];
 const ABC: [u64; 16] = [0x61626380, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x18];
@@ -30,6 +36,69 @@ fn witness(c: &LoadedSlabCircuit) -> Vec<u64> {
     w[8..24].copy_from_slice(&ABC);
     c.fill_arx(&mut w);
     w
+}
+
+/// Values two a word: value `2 k` in bits `0 .. 31` of word `k`, value `2 k + 1` above.
+fn pack(values: &[u64]) -> Vec<u64> {
+    values.chunks(2).map(|p| p[0] | (p[1] << 32)).collect()
+}
+
+fn packed_circuit() -> LoadedSlabCircuit {
+    LoadedSlabCircuit::from_slcl_bytes(SLCL_PACKED).expect("sha256_one_block_packed.slcl loads")
+}
+
+/// The packed block's input words, then `fill_arx` writes the packed compression.
+fn packed_witness(c: &LoadedSlabCircuit) -> Vec<u64> {
+    let mut w = vec![0u64; c.num_words()];
+    w[..4].copy_from_slice(&pack(&IV));
+    w[4..12].copy_from_slice(&pack(&ABC));
+    c.fill_arx(&mut w);
+    w
+}
+
+/// Prove `w` against `pub_io` skipping the prover's witness check. Where the arx segment's honest
+/// run disagrees with the witness's output words, the wiring between them does not hold: the
+/// hiding prover refuses to send it, and any proof it did send is not accepted.
+fn assert_wiring_binds_outputs(c: &LoadedSlabCircuit, w: &[u64], pub_io: &[u64]) {
+    let profile = BinZkProfile::Everyday80;
+    let plan = c.build_plan(pub_io).unwrap();
+    let shapes = plan.shapes();
+    let statement = c.statement_bytes(pub_io, b"ctx");
+    let mut rng = XofRng::from_seed([9; 32]);
+    let data = c.fill_table_words(&plan, w, &statement, &mut rng);
+    let proof = loop {
+        let mut t = BinTranscript::new(SLAB_CIRCUIT_TRANSCRIPT_TAG);
+        let mut prover =
+            ZkSlabProver::commit_uniform(plan.layout.clone(), &data, &shapes, &statement, profile, &mut rng, &mut t)
+                .unwrap();
+        let and_proof = prover.run_hidden(&plan.word_co, &mut rng, &mut t).unwrap();
+        let arx_proofs = plan.arx_cos.iter().map(|co| prover.run_hidden(co, &mut rng, &mut t).unwrap()).collect();
+        // The hiding prover evaluates its own linear checks on the bank before sending them: a
+        // wiring that does not hold is refused there (`ZkSlabError::Masks`), and no proof exists.
+        let wiring_proof = match prover.run_hidden(&plan.wiring, &mut rng, &mut t) {
+            Ok(p) => p,
+            Err(e) => {
+                assert!(matches!(e, ZkSlabError::Masks), "{e:?}");
+                return;
+            }
+        };
+        match prover.open_slab(&mut t) {
+            Ok(opening) => {
+                break SlabCircuitProof {
+                    and_proof,
+                    mul_proofs: Vec::new(),
+                    shout_proofs: Vec::new(),
+                    arx_proofs,
+                    call_proofs: Vec::new(),
+                    wiring_proof,
+                    opening,
+                };
+            }
+            Err(ZkSlabError::GeneralPosition) => continue,
+            Err(e) => panic!("{e:?}"),
+        }
+    };
+    assert!(verify_slab_circuit(c, pub_io, b"ctx", profile, &proof).is_err());
 }
 
 #[test]
@@ -72,53 +141,54 @@ fn slab_arx_circuit_witness_check_names_the_instance() {
     assert_eq!(c.check_witness(&pub_io, &w), Ok(()));
 }
 
-/// Prove with a table whose output word is not the program's output (the witness and the public
-/// words agree with each other but not with SHA-256), skipping the prover's witness check: the
-/// arx segment holds the honest run of the inputs, so the wiring between it and the output word
-/// does not hold: the hiding prover refuses to send it, and any proof it did send is not accepted.
+/// A table whose output word is not the program's output (the witness and the public words agree
+/// with each other but not with SHA-256) has no proof.
 #[test]
 fn slab_arx_circuit_output_word_is_bound_to_the_program() {
     let c = circuit();
     let mut w = witness(&c);
     w[24] ^= 1;
     let pub_io = w[24..32].to_vec();
-    let profile = BinZkProfile::Everyday80;
-    let plan = c.build_plan(&pub_io).unwrap();
-    let shapes = plan.shapes();
-    let statement = c.statement_bytes(&pub_io, b"ctx");
-    let mut rng = XofRng::from_seed([9; 32]);
-    let data = c.fill_table_words(&plan, &w, &statement, &mut rng);
-    let proof = loop {
-        let mut t = BinTranscript::new(SLAB_CIRCUIT_TRANSCRIPT_TAG);
-        let mut prover =
-            ZkSlabProver::commit_uniform(plan.layout.clone(), &data, &shapes, &statement, profile, &mut rng, &mut t)
-                .unwrap();
-        let and_proof = prover.run_hidden(&plan.word_co, &mut rng, &mut t).unwrap();
-        let arx_proofs = plan.arx_cos.iter().map(|co| prover.run_hidden(co, &mut rng, &mut t).unwrap()).collect();
-        // The hiding prover evaluates its own linear checks on the bank before sending them: a
-        // wiring that does not hold is refused there (`ZkSlabError::Masks`), and no proof exists.
-        let wiring_proof = match prover.run_hidden(&plan.wiring, &mut rng, &mut t) {
-            Ok(p) => p,
-            Err(e) => {
-                assert!(matches!(e, ZkSlabError::Masks), "{e:?}");
-                return;
-            }
-        };
-        match prover.open_slab(&mut t) {
-            Ok(opening) => {
-                break SlabCircuitProof {
-                    and_proof,
-                    mul_proofs: Vec::new(),
-                    shout_proofs: Vec::new(),
-                    arx_proofs,
-                    call_proofs: Vec::new(),
-                    wiring_proof,
-                    opening,
-                };
-            }
-            Err(ZkSlabError::GeneralPosition) => continue,
-            Err(e) => panic!("{e:?}"),
-        }
+    assert_wiring_binds_outputs(&c, &w, &pub_io);
+}
+
+#[test]
+fn packed_arx_circuit_proves_one_sha256_compression() {
+    let c = packed_circuit();
+    assert_eq!(c.arx_block_count(), 1);
+    assert_eq!(c.arx_output_words(), (12..16).collect::<Vec<_>>());
+    let w = packed_witness(&c);
+    assert_eq!(w[12..16], pack(&DIGEST));
+    let pub_io = pack(&DIGEST);
+    assert_eq!(c.check_witness(&pub_io, &w), Ok(()));
+    // Sixteen 64-bit copies (12 input and 4 output words), against 32 copies of 32 bits unpacked.
+    let copies = |c: &LoadedSlabCircuit, io: &[u64]| {
+        let p = c.build_plan(io).unwrap();
+        (p.wiring.word_copies.len(), p.wiring.subword_copies.len())
     };
-    assert!(verify_slab_circuit(&c, &pub_io, b"ctx", profile, &proof).is_err());
+    assert_eq!(copies(&c, &pub_io), (16, 0));
+    assert_eq!(copies(&circuit(), &DIGEST), (0, 32));
+
+    let profile = BinZkProfile::Everyday80;
+    let proof = prove_slab_circuit(&c, &pub_io, &w, b"ctx", profile, &mut XofRng::from_seed([7; 32])).unwrap();
+    assert_eq!(verify_slab_circuit(&c, &pub_io, b"ctx", profile, &proof), Ok(()));
+    let mut other = pub_io.clone();
+    other[1] ^= 1 << 32;
+    assert!(verify_slab_circuit(&c, &other, b"ctx", profile, &proof).is_err());
+}
+
+/// Every bit of a packed port word is a value bit: a flipped high half of an output word, or of an
+/// input word, is a different instance (unlike `arx`, whose ports leave the high half free).
+#[test]
+fn packed_arx_circuit_pins_both_halves() {
+    let c = packed_circuit();
+    let mut w = packed_witness(&c);
+    w[13] ^= 1 << 40;
+    let pub_io = w[12..16].to_vec();
+    assert_eq!(c.check_witness(&pub_io, &w), Err(SlabCircuitError::ArxUnsatisfied(0, 0)));
+    assert_wiring_binds_outputs(&c, &w, &pub_io);
+    let mut w = packed_witness(&c);
+    w[5] ^= 1 << 33;
+    let pub_io = w[12..16].to_vec();
+    assert_eq!(c.check_witness(&pub_io, &w), Err(SlabCircuitError::ArxUnsatisfied(0, 0)));
 }
