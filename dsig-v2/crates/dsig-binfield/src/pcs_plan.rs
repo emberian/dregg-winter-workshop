@@ -11,6 +11,10 @@
 //!
 //! The table carries every integer the wire depends on (rate, folds, final size, grinding,
 //! queries), so the opening's parameters are rebuilt from it without floating point.
+//!
+//! [`BinTarget::Common128`] has two rows a size, one per [`Destination`], written with the Lean
+//! rows (`Dsig.ConcreteSecurity.CommonRows`) by `cost-model profile-rows-write`
+//! ([`common_rows`]). The other targets have one row a size and take no notice of the destination.
 
 use crate::pcs::{BinPcsError, BinPcsParams, BinTarget};
 
@@ -19,6 +23,38 @@ pub mod rows;
 
 #[path = "pcs_uniform_rows.rs"]
 pub mod hiding_rows;
+
+#[path = "pcs_common_rows.rs"]
+pub mod common_rows;
+
+/// Where a proof goes, which decides what its opening's row minimises (Lean
+/// `Dsig.Cost.Profile.Destination`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Destination {
+    /// Posted to or verified on a chain: fewest bytes and queries, one-core proving valued at
+    /// 10 ms a kilobyte.
+    Chain,
+    /// Only folded or joined off chain: prover time first, at 0.3 ms a kilobyte.
+    Offchain,
+}
+
+/// The transparent rows of `target` for `dest`, every size.
+fn transparent_table(target: BinTarget, dest: Destination) -> &'static [BinPlan] {
+    match (target, dest) {
+        (BinTarget::Common128, Destination::Chain) => common_rows::COMMON_CHAIN_ROWS,
+        (BinTarget::Common128, Destination::Offchain) => common_rows::COMMON_OFFCHAIN_ROWS,
+        _ => rows::BIN_PLANS,
+    }
+}
+
+/// The hiding rows of `target` for `dest`, every size.
+fn hiding_table(target: BinTarget, dest: Destination) -> &'static [BinPlan] {
+    match (target, dest) {
+        (BinTarget::Common128, Destination::Chain) => common_rows::COMMON_HIDING_CHAIN_ROWS,
+        (BinTarget::Common128, Destination::Offchain) => common_rows::COMMON_HIDING_OFFCHAIN_ROWS,
+        _ => hiding_rows::HIDING_ROWS,
+    }
+}
 
 /// One shipped shape: everything [`BinPcsParams`] needs, queries included.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -37,16 +73,23 @@ pub struct BinPlan {
     pub queries: usize,
 }
 
-/// The table row for `(bit_vars, target)`.
-pub fn plan(bit_vars: usize, target: BinTarget) -> Option<&'static BinPlan> {
-    rows::BIN_PLANS.iter().find(|p| p.bit_vars == bit_vars && p.target == target)
+/// The table row for `(bit_vars, target)` at `dest`.
+pub fn plan(bit_vars: usize, target: BinTarget, dest: Destination) -> Option<&'static BinPlan> {
+    transparent_table(target, dest).iter().find(|p| p.bit_vars == bit_vars && p.target == target)
 }
 
-/// The hiding plan's rows for `(bit_vars, target)`, in the order a hiding table tries them
-/// ([`hiding_rows::HIDING_ROWS`], Lean `Dsig.ConcreteSecurity.HidingRows`): each a first fold of
-/// its own, the later ones holding more data at more bytes.
-pub fn hiding_plans(bit_vars: usize, target: BinTarget) -> impl Iterator<Item = &'static BinPlan> {
-    hiding_rows::HIDING_ROWS.iter().filter(move |p| p.bit_vars == bit_vars && p.target == target)
+/// Every destination's transparent row for `(bit_vars, target)`: the rows a verifier recognises
+/// by their shape ([`BinPcsParams::canonical`]).
+pub fn transparent_plans(bit_vars: usize, target: BinTarget) -> impl Iterator<Item = &'static BinPlan> {
+    [Destination::Chain, Destination::Offchain].into_iter().filter_map(move |d| plan(bit_vars, target, d))
+}
+
+/// The hiding plan's rows for `(bit_vars, target)` at `dest`, in the order a hiding table tries
+/// them ([`hiding_rows::HIDING_ROWS`], Lean `Dsig.ConcreteSecurity.HidingRows`;
+/// [`common_rows`], Lean `Dsig.ConcreteSecurity.CommonRows`): each a first fold of its own, the
+/// later ones holding more data at more bytes.
+pub fn hiding_plans(bit_vars: usize, target: BinTarget, dest: Destination) -> impl Iterator<Item = &'static BinPlan> {
+    hiding_table(target, dest).iter().filter(move |p| p.bit_vars == bit_vars && p.target == target)
 }
 
 impl BinPcsParams {
@@ -109,11 +152,59 @@ mod tests {
         }
     }
 
+    /// Every common row, transparent and hiding, at both destinations: built from its integers it
+    /// is what the accounting's search gives for its shape (so `canonical` recognises it), its
+    /// round-by-round error is at most `2^-128` with grinding credited in full, and one query
+    /// fewer misses that.
+    #[test]
+    fn every_common_row_is_the_accountings_least_query_count() {
+        let tables = [
+            common_rows::COMMON_CHAIN_ROWS,
+            common_rows::COMMON_OFFCHAIN_ROWS,
+            common_rows::COMMON_HIDING_CHAIN_ROWS,
+            common_rows::COMMON_HIDING_OFFCHAIN_ROWS,
+        ];
+        for row in tables.into_iter().flatten() {
+            assert_eq!(row.target, BinTarget::Common128);
+            let p = BinPcsParams::from_row(row).unwrap_or_else(|e| panic!("{row:?}: {e:?}"));
+            let searched =
+                BinPcsParams::new_with_schedule(row.bit_vars, row.log_inv_rate, row.folds.to_vec(), row.final_vars, row.target, row.pow_bits)
+                    .unwrap();
+            assert_eq!(searched, p, "{row:?}");
+            let prox = p.proximity();
+            assert!(accounting::meets_common(&accounting::rbr(&prox, row.queries, row.pow_bits, crate::pcs::MAX_CLAIMS)), "{row:?}");
+            assert!(!accounting::meets_common(&accounting::rbr(&prox, row.queries - 1, row.pow_bits, crate::pcs::MAX_CLAIMS)), "{row:?}");
+            assert!(p.rbr_bits >= 128.0, "{row:?}");
+            assert_eq!(p.canonical().unwrap(), p, "{row:?}");
+        }
+    }
+
+    /// The destination picks the common row, and only for `Common128`; one transparent row per
+    /// destination and size.
+    #[test]
+    fn destination_selects_common_rows_only() {
+        for n in 13..=40 {
+            let chain = plan(n, BinTarget::Common128, Destination::Chain).unwrap();
+            let off = plan(n, BinTarget::Common128, Destination::Offchain).unwrap();
+            assert_eq!((chain.bit_vars, off.bit_vars), (n, n));
+            assert_eq!(BinPcsParams::for_destination(n, BinTarget::Common128, Destination::Chain).unwrap(), BinPcsParams::from_row(chain).unwrap());
+            for t in TARGETS {
+                assert_eq!(plan(n, t, Destination::Chain), plan(n, t, Destination::Offchain));
+            }
+        }
+        assert_eq!(plan(12, BinTarget::Common128, Destination::Chain), None);
+        assert_eq!(plan(41, BinTarget::Common128, Destination::Offchain), None);
+    }
+
     /// One row per size and target, for every size the legacy shape accepted, and none outside.
     #[test]
     fn rows_cover_every_supported_size_once() {
         for target in TARGETS {
             let sizes: Vec<usize> = rows::BIN_PLANS.iter().filter(|p| p.target == target).map(|p| p.bit_vars).collect();
+            for table in [common_rows::COMMON_CHAIN_ROWS, common_rows::COMMON_OFFCHAIN_ROWS] {
+                let common: Vec<usize> = table.iter().map(|p| p.bit_vars).collect();
+                assert_eq!(common, (13..=40).collect::<Vec<_>>());
+            }
             let want: Vec<usize> = (13..=66).filter(|&n| BinPcsParams::new(n, 2, 3, target).is_ok()).collect();
             assert_eq!(sizes, want, "{target:?}");
             assert_eq!(BinPcsParams::for_target(12, target), Err(BinPcsError::Size));

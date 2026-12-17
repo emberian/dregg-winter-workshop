@@ -692,10 +692,15 @@ pub fn meets_qrom_bits(eps: &Rat, qrom_rounds: usize, target_qrom_bits: u64) -> 
         && qrom_envelope(qrom_rounds, eps).le(&Rat::two_neg(target_qrom_bits))
 }
 
-/// The least query count meeting the target, searched up to `MAX_QUERIES`.
-pub fn least_affine_queries(p: &Proximity, credit: u32, claims: usize, qrom_rounds: Option<usize>) -> Option<usize> {
+/// Whether a round-by-round error meets `Common128`: at most `2^-128` round by round, with no
+/// adversary query budget and no envelope (Lean `Row.levelOk` at `Target.common128`).
+pub fn meets_common(eps: &Rat) -> bool {
+    eps.le(&Rat::two_neg(128))
+}
+
+/// The least query count `t` with `ok(t)`, searched up to 4096; `ok` is monotone in `t`.
+fn least_queries_by(ok: impl Fn(usize) -> bool) -> Option<usize> {
     const MAX_QUERIES: usize = 4096;
-    let ok = |t: usize| meets(&rbr(p, t, credit, claims), qrom_rounds);
     if !ok(MAX_QUERIES) {
         return None;
     }
@@ -707,8 +712,18 @@ pub fn least_affine_queries(p: &Proximity, credit: u32, claims: usize, qrom_roun
     Some(hi)
 }
 
+/// The least query count meeting the target, searched up to 4096.
+pub fn least_affine_queries(p: &Proximity, credit: u32, claims: usize, qrom_rounds: Option<usize>) -> Option<usize> {
+    least_queries_by(|t| meets(&rbr(p, t, credit, claims), qrom_rounds))
+}
+
+/// The least query count meeting `Common128` ([`meets_common`]), searched up to 4096.
+pub fn least_common_queries(p: &Proximity, credit: u32, claims: usize) -> Option<usize> {
+    least_queries_by(|t| meets_common(&rbr(p, t, credit, claims)))
+}
+
 /// The least query count meeting `target_qrom_bits` under `[CDHZ25]` at `t = 2^64` queries and
-/// 384-bit digests (`meets_qrom_bits`), searched up to `MAX_QUERIES`.
+/// 384-bit digests (`meets_qrom_bits`), searched up to 4096.
 pub fn least_affine_queries_for_qrom_bits(
     p: &Proximity,
     credit: u32,
@@ -716,17 +731,7 @@ pub fn least_affine_queries_for_qrom_bits(
     qrom_rounds: usize,
     target_qrom_bits: u64,
 ) -> Option<usize> {
-    const MAX_QUERIES: usize = 4096;
-    let ok = |t: usize| meets_qrom_bits(&rbr(p, t, credit, claims), qrom_rounds, target_qrom_bits);
-    if !ok(MAX_QUERIES) {
-        return None;
-    }
-    let (mut lo, mut hi) = (1usize, MAX_QUERIES);
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2;
-        if ok(mid) { hi = mid } else { lo = mid + 1 }
-    }
-    Some(hi)
+    least_queries_by(|t| meets_qrom_bits(&rbr(p, t, credit, claims), qrom_rounds, target_qrom_bits))
 }
 
 // ---------------------------------------------------------------------------------------------

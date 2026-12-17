@@ -109,6 +109,13 @@ pub enum BinTarget {
     /// `>= 128`-bit QROM knowledge soundness with zero security degradation;
     /// [`accounting::meets_qrom_bits`]).
     Qrom148,
+    /// The level deployed hash-based proof systems report and the Ethereum Foundation's zkEVM
+    /// requirement asks (128-bit provable security as `soundcalc` counts it): every round's
+    /// round-by-round error at most `2^-128` at the Johnson radius with the `[CWYZ26]` affine fold,
+    /// grinding credited in full, no adversary query budget ([`accounting::meets_common`]; Lean
+    /// `Target.common128`). Its rows depend on where the proof goes
+    /// ([`crate::pcs_plan::Destination`], [`BinPcsParams::for_destination`]).
+    Common128,
     /// **For comparison only. Not a security target of this crate; never deploy it.**
     ///
     /// The accounting most hash-based proof systems quote as "128-bit": round-by-round
@@ -128,7 +135,8 @@ pub enum BinTarget {
 impl BinTarget {
     /// The byte that binds the target into transcripts and parameter descriptors: `0` for
     /// [`BinTarget::Classical128`], `1` for [`BinTarget::Qrom128`], `2` for the comparison-only
-    /// target, and `3` for [`BinTarget::Qrom148`].
+    /// target, `3` for [`BinTarget::Qrom148`] and `4` for [`BinTarget::Common128`] (Lean
+    /// `Dsig.Spine.BinPcsVerify.tag`).
     pub const fn transcript_tag(self) -> u8 {
         match self {
             BinTarget::Classical128 => 0,
@@ -136,6 +144,7 @@ impl BinTarget {
             #[cfg(feature = "comparison-params")]
             BinTarget::Conventional128 => 2,
             BinTarget::Qrom148 => 3,
+            BinTarget::Common128 => 4,
         }
     }
 
@@ -143,7 +152,7 @@ impl BinTarget {
     /// stands for a security claim. `false` only for the comparison-only target.
     pub const fn is_deployable(self) -> bool {
         match self {
-            BinTarget::Classical128 | BinTarget::Qrom128 | BinTarget::Qrom148 => true,
+            BinTarget::Classical128 | BinTarget::Qrom128 | BinTarget::Qrom148 | BinTarget::Common128 => true,
             #[cfg(feature = "comparison-params")]
             BinTarget::Conventional128 => false,
         }
@@ -398,6 +407,9 @@ impl BinPcsParams {
                 accounting::least_affine_queries_for_qrom_bits(&prox, credit, MAX_CLAIMS, rounds, 148)
                     .ok_or(BinPcsError::Size)?
             }
+            (None, BinTarget::Common128) => {
+                accounting::least_common_queries(&prox, credit, MAX_CLAIMS).ok_or(BinPcsError::Size)?
+            }
             (None, _) => accounting::least_affine_queries(&prox, credit, MAX_CLAIMS, qrom_rounds).ok_or(BinPcsError::Size)?,
         };
         let rbr = accounting::rbr(&prox, queries, credit, MAX_CLAIMS);
@@ -442,16 +454,27 @@ impl BinPcsParams {
     /// proximity witness and the query count, pinned in Lean (`Dsig.ConcreteSecurity.BinPcsShipped`).
     /// Sizes the table does not cover are [`BinPcsError::Size`]. The comparison-only
     /// [`BinTarget::Conventional128`] takes the `Classical128` row's shape and sizes its queries by
-    /// the conventional accounting.
+    /// the conventional accounting. [`BinTarget::Common128`] has a row per destination and is
+    /// chosen with [`Self::for_destination`]; here it is [`BinPcsError::Size`].
     pub fn for_target(bit_vars: usize, target: BinTarget) -> Result<Self, BinPcsError> {
+        if target == BinTarget::Common128 {
+            return Err(BinPcsError::Size);
+        }
+        Self::for_destination(bit_vars, target, crate::pcs_plan::Destination::Chain)
+    }
+
+    /// The parameters an opening of a `2^bit_vars`-bit table uses at `target` for a proof that
+    /// goes to `dest` ([`crate::pcs_plan::plan`]): the common rows differ by destination, the
+    /// other targets have one row a size.
+    pub fn for_destination(bit_vars: usize, target: BinTarget, dest: crate::pcs_plan::Destination) -> Result<Self, BinPcsError> {
         match target {
             #[cfg(feature = "comparison-params")]
             BinTarget::Conventional128 => {
-                let row = crate::pcs_plan::plan(bit_vars, BinTarget::Classical128).ok_or(BinPcsError::Size)?;
+                let row = crate::pcs_plan::plan(bit_vars, BinTarget::Classical128, dest).ok_or(BinPcsError::Size)?;
                 Self::new_with_schedule(bit_vars, row.log_inv_rate, row.folds.to_vec(), row.final_vars, target, row.pow_bits)
             }
             BinTarget::Qrom148 => {
-                let row = crate::pcs_plan::plan(bit_vars, BinTarget::Qrom128).ok_or(BinPcsError::Size)?;
+                let row = crate::pcs_plan::plan(bit_vars, BinTarget::Qrom128, dest).ok_or(BinPcsError::Size)?;
                 Self::build_params(
                     bit_vars,
                     row.log_inv_rate,
@@ -463,7 +486,7 @@ impl BinPcsParams {
                     None,
                 )
             }
-            _ => Self::from_row(crate::pcs_plan::plan(bit_vars, target).ok_or(BinPcsError::Size)?),
+            _ => Self::from_row(crate::pcs_plan::plan(bit_vars, target, dest).ok_or(BinPcsError::Size)?),
         }
     }
 
@@ -536,14 +559,14 @@ impl BinPcsParams {
             }
             return if self == &row { Ok(row) } else { Err(BinPcsError::Shape) };
         }
-        if let Some(row) = crate::pcs_plan::plan(self.bit_vars, self.target)
-            && (row.log_inv_rate, row.folds, row.final_vars, row.pow_bits)
+        if let Some(row) = crate::pcs_plan::transparent_plans(self.bit_vars, self.target).find(|row| {
+            (row.log_inv_rate, row.folds, row.final_vars, row.pow_bits)
                 == (self.log_inv_rate, self.fold_schedule.as_slice(), self.final_vars, self.pow_bits)
-        {
+        }) {
             return Ok(Self::from_row(row)?.with_format_of(self));
         }
         if self.target == BinTarget::Qrom148
-            && let Some(row) = crate::pcs_plan::plan(self.bit_vars, BinTarget::Qrom128)
+            && let Some(row) = crate::pcs_plan::plan(self.bit_vars, BinTarget::Qrom128, crate::pcs_plan::Destination::Chain)
             && (row.log_inv_rate, row.folds, row.final_vars, row.pow_bits)
                 == (self.log_inv_rate, self.fold_schedule.as_slice(), self.final_vars, self.pow_bits)
         {
