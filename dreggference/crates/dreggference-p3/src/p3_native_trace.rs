@@ -13,7 +13,7 @@ pub const ZERO: usize = 859;
 pub const GATES: usize = 1 << 16;
 pub const WITNESS: usize = 1 << 17;
 pub const TRACE_WORDS: usize = 6176;
-pub const PLAN_BYTES: usize = 94966;
+pub const PLAN_BYTES: usize = 94974;
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Term {

@@ -32,7 +32,7 @@ fn main() {
     }
     pinned(
         "../../lean/Dreggference/Evm/P3S03Graph.bin",
-        "07340c5a7d93b81857cbd52a6c348c692cebba58ca11f5e59eeca07c8a683e48",
+        "1d442a705c54cdfa53c34764d97e866526281c5f6a2e13340a32c1dcc5536522",
     );
     let graph = pinned(
         "../../lean/Dreggference/Evm/ExitP.json",

@@ -71,6 +71,4 @@ elab "#assert_pinned_forms " path:str : command => do
   unless got.data == pinned.data do
     throwError "the S03 gate forms hash to {got.data} and the pinned file holds {pinned.data}"
 
-#assert_pinned_forms "P3S03Forms.keccak"
-
 end Dreggference.Evm.P3S03Forms

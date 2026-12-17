@@ -356,7 +356,7 @@ pub(crate) fn prove_terms<const N: usize>(
     Ok(w[0])
 }
 
-#[cfg(all(test, not(workshop_p3)))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::path::Path;
@@ -438,6 +438,84 @@ mod tests {
             claim = msg[0] + t * (claim + c + t * c);
         }
         claim
+    }
+
+    /// Run an ordinary wiring tape on field elements the way
+    /// `P3NativeOrdinary.progLayout` runs it on the EVM: registers 0 and 1
+    /// hold zero and one, then `u`, `v`, `gamma` and the statement words
+    /// projected on the bit weights the tape's prefix computes; after the
+    /// prefix, runs of XORs and products alternate, each behind its length.
+    fn run_tape(tape: &[u8], fields: &[usize], u: &[F], v: &[F], gamma: F, public: &[u64]) -> (F, F) {
+        const REG_BASE: usize = 261;
+        let &[n, first, slots, bits0, bits1, constant_at, matrix_at] = fields else {
+            panic!("seven ordinary fields")
+        };
+        let mut regs = vec![Z; slots];
+        regs[1] = I;
+        regs[2..24].copy_from_slice(u);
+        regs[24..47].copy_from_slice(v);
+        regs[47] = gamma;
+        for k in 0..first / 4 {
+            let ins = u32::from_be_bytes(tape[4 * k..4 * k + 4].try_into().unwrap());
+            let (a, b) = ((ins >> 16 & 0x7fff) as usize, (ins & 0x7fff) as usize);
+            regs[n + k] = if ins >> 31 == 1 { regs[a] * regs[b] } else { regs[a] + regs[b] };
+        }
+        let weights: Vec<F> = (0..64)
+            .map(|k| if k < 32 { regs[bits0 + k] } else { regs[bits1 + k - 32] })
+            .collect();
+        for (i, &w) in public.iter().enumerate() {
+            regs[48 + i] = (0..64).filter(|k| w >> k & 1 == 1).fold(Z, |s, k| s + weights[k]);
+        }
+        let reg = |at: usize| u16::from_be_bytes([tape[at], tape[at + 1]]) as usize - REG_BASE;
+        let (mut pos, mut dst, mut product) = (first, n + first / 4, false);
+        while pos < tape.len() {
+            let len = u16::from_be_bytes([tape[pos], tape[pos + 1]]) as usize;
+            pos += 2;
+            for at in (pos..pos + len).step_by(4) {
+                let (x, y) = (regs[reg(at)], regs[reg(at + 2)]);
+                regs[dst] = if product { x * y } else { x + y };
+                dst += 1;
+            }
+            pos += len;
+            product = !product;
+        }
+        assert_eq!((pos, dst), (tape.len(), slots));
+        (regs[constant_at], regs[matrix_at])
+    }
+
+    /// The S03 tape `P3OrdinaryTape.lean` compiles returns, at sampled
+    /// points, the constant and matrix of the ordinary gates that
+    /// `evaluate` adds to the Keccak and mask parts.
+    #[test]
+    fn ordinary_tape_matches_the_ordinary_terms() {
+        let book: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../lean/Dreggference/Evm/P3S03Ordinary.json"
+        ))
+        .unwrap();
+        let text = book["ordinaryTape"].as_str().unwrap();
+        let tape: Vec<u8> = (0..text.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&text[i..i + 2], 16).unwrap())
+            .collect();
+        let fields: Vec<usize> = book["ordinaryFields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|x| x.as_u64().unwrap() as usize)
+            .collect();
+        let plan = Plan::parse(include_bytes!(
+            "../../../lean/Dreggference/Evm/P3S03Graph.bin"
+        ))
+        .unwrap();
+        let mut rng = TestRng(0x0a7d_1a5e);
+        for _ in 0..4 {
+            let u = [(); 22].map(|_| rng.draw());
+            let v = [(); 23].map(|_| rng.draw());
+            let gamma = rng.draw();
+            let public: Vec<u64> = (0..44).map(|_| rng.raw()).collect();
+            let want = terminal(&[ordinary(&plan, &public, &u, gamma)], &v[..22]);
+            assert_eq!(run_tape(&tape, &fields, &u, &v, gamma, &public), want);
+        }
     }
 
     #[test]
