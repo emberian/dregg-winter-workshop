@@ -31,6 +31,8 @@ import Dsig.Spine.SheetpanReceiptSlabEmit
 import Dsig.Crypto.QromSigAggSlabEmit
 import Dsig.Spine.SheetpanObligationDemo
 import Dsig.Compiler.SlabCircuitKat
+import Dsig.Certs.RankedReasonsSlabEmit
+import Dsig.Logic.WfsDualRank
 
 open Dsig.Ir
 open Dsig.Emit
@@ -72,6 +74,14 @@ Writes every Lean-emitted artifact under `WORKSPACE_ROOT/crates` (default: the r
   `Dsig.Emit.MlDsa.mlDsaEmittedDescriptors`, `mldsa65_residue`
   (`Dsig.Emit.MlDsa.mlDsa65ResidueDescriptor`) and `p256_link_r1`, `p256_link_r3`
   (`Dsig.Emit.P256.Link.linkEmittedDescriptors`);
+* the `SLBC` slab circuits: `dsig-slab/descriptors` and `dsig-slab/tests/descriptors`
+  (`Dsig.Category.BlindedPortSlab`, `Dsig.Compiler.SlabCircuit.slbcKatArtifacts`, and
+  `wfs_dual_rank_demo.slbc`, `Dsig.Logic.WfsDualRank.emitWfsDualRankCircuit` of
+  `reasonsDemoProgram`), `dsig-certs/descriptors` and `dsig-certs/tests/descriptors`
+  (`Dsig.Coalgebra.SymbolicBisimSlabEmit`, and the `ranked_reasons_{gl,wfs}_*.slbc` of
+  `Dsig.Certs.RankedReasonsSlabEmit.slbcArtifacts`), `dsig-sheetpan/descriptors` and
+  `dsig-sheetpan/tests/descriptors` (`Dsig.Spine.SheetpanReceiptSlabEmit`,
+  `Dsig.Spine.SheetpanObligationDemo`) and `dsig-agg/descriptors` (`Dsig.Crypto.QromSigAggSlab`);
 * `dsig-hypergraph/descriptors/*.dsig.cbor` and `dsig-hypergraph/tests/kat/*.txt`
   (`Dsig.Hypergraph.hgArtifacts`; `lake exe hg-emit` writes these alone).
 
@@ -169,12 +179,16 @@ private def allArtifacts (root : System.FilePath) :
        (root / "crates" / "dsig-certs" / "descriptors", Dsig.Coalgebra.SymbolicBisimSlabEmit.slbcArtifacts),
        (root / "crates" / "dsig-certs" / "tests" / "descriptors",
          Dsig.Coalgebra.SymbolicBisimSlabEmit.slbcTestArtifacts),
+       (root / "crates" / "dsig-certs" / "descriptors", Dsig.Certs.RankedReasonsSlabEmit.slbcArtifacts),
        (root / "crates" / "dsig-sheetpan" / "descriptors",
          Dsig.Spine.SheetpanReceiptSlabEmit.slbcArtifacts),
        (root / "crates" / "dsig-sheetpan" / "tests" / "descriptors",
          Dsig.Spine.SheetpanObligationDemo.slbcTestArtifacts),
        (agg / "descriptors", Dsig.Crypto.QromSigAggSlab.slbcArtifacts),
-       (slab / "tests" / "descriptors", Dsig.Compiler.SlabCircuit.slbcKatArtifacts)] do
+       (slab / "tests" / "descriptors", Dsig.Compiler.SlabCircuit.slbcKatArtifacts),
+       (slab / "tests" / "descriptors",
+         [("wfs_dual_rank_demo.slbc", Dsig.Compiler.SlabCircuit.encodeSlabCircuitSlbc
+           (Dsig.Logic.WfsDualRank.emitWfsDualRankCircuit Dsig.Logic.WfsDualRank.reasonsDemoProgram))])] do
     for (name, bytes) in arts do
       files := files ++ [(dir / name, bytes)]
       report := report ++ [s!"{name}\tslbc_bytes={bytes.size}"]
