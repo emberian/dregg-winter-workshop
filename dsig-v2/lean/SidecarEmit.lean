@@ -1,5 +1,6 @@
 import Dsig.Sidecar.Ed25519Witness
 import Dsig.Sidecar.Secp256k1Witness
+import Dsig.Sidecar.P256Witness
 import Dsig.Sidecar.Bls.PairingWitness
 import Dsig.Sidecar.Bls.KeyWitness
 
@@ -11,7 +12,10 @@ vector (3343 field elements, 32 little-endian bytes each), on which the circuit 
 `ed25519_vectors.wit` the input vectors of that test, a Solana mainnet transaction signature and
 RFC 8032 `TEST SHA(abc)`, one after another. `secp256k1_ecdsa.qcir` is the secp256k1 ECDSA and
 key-recovery circuit (`Dsig.Sidecar.Secp256k1`), `secp256k1_eip155.wit` its input vector for
-EIP-155's example transaction (3228 elements of 32 little-endian bytes). `bls_pairing.qcir` is the
+EIP-155's example transaction (3228 elements of 32 little-endian bytes). `p256_ecdsa.qcir` is the P-256
+ECDSA circuit (`Dsig.Sidecar.P256`), `p256_rfc6979.wit` and `p256_passkey.wit` its input vectors
+for RFC 6979 A.2.5's signature and the `valid` passkey assertion of `panzk-passkey`'s vectors
+(3228 elements of 32 little-endian bytes each). `bls_pairing.qcir` is the
 pairing check of BLS12-381 aggregate verification (`Dsig.Sidecar.Bls.PairingCircuit`, over
 BLS12-381's base field), `bls_pairing_sepolia.wit` its input vector for the Sepolia
 sync-committee aggregate of `Dsig.Bls12381.Vectors` (elements of 48 little-endian bytes).
@@ -32,6 +36,9 @@ def artifacts : List (String × ByteArray) :=
       [("ed25519_vectors.wit", vs.foldl (fun b a => b ++ encodeWitness a) ByteArray.empty)]).getD [] ++
     [("secp256k1_ecdsa.qcir", Secp256k1.artifact)] ++
     (Secp256k1.Witness.eip155.map fun a => [("secp256k1_eip155.wit", encodeWitness a)]).getD [] ++
+    [("p256_ecdsa.qcir", P256.artifact)] ++
+    (P256.Witness.rfc6979.map fun a => [("p256_rfc6979.wit", encodeWitness a)]).getD [] ++
+    (P256.Witness.passkey.map fun a => [("p256_passkey.wit", encodeWitness a)]).getD [] ++
     [("bls_pairing.qcir", Bls.PairingCircuit.artifact)] ++
     (Bls.PairingWitness.sepolia.map fun a => [("bls_pairing_sepolia.wit", encodeWitness a)]).getD []
 
