@@ -2479,6 +2479,7 @@ dependencies = [
  "dsig-ring-switch",
  "dsig-twist",
  "dsig-vulkan",
+ "lean-c-link",
 ]
 
 [[package]]
