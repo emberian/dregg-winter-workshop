@@ -5,6 +5,9 @@
 //!   both profiles. Every iteration re-seeds the prover RNG, so the printed proof digest is a
 //!   byte-exact reproducibility check across runs, thread counts and builds; `BENCH_ITERS`
 //!   (default 9) sets the iteration count; latencies are medians.
+//! * `measure_ed25519_batch`: `n` Ed25519 signatures in one sidecar proof over `GF(2^255 - 19)`
+//!   (the three real vectors of `circuits/ed25519_vectors.wit`, repeated), for each `n` in
+//!   `ED25519_N` (default `1,16,64,256`) and both profiles: prove, verify, proof bytes, `log_deg`.
 //! * `ecfft_search_*`: find an elliptic-curve FFT tree over each prime (a Legendre curve
 //!   `y^2 = x (x - 1) (x - lambda)` with a point of order `2^K`, `K` from `ECFFT_TARGET`, default
 //!   26), print the `EcfftRaw` constant to pin in `src/fields.rs`, and build a `2^20` domain from it.
@@ -106,6 +109,49 @@ fn measure_circle_p256() {
             median(lpt),
             median(lvt),
         );
+    }
+}
+
+#[test]
+#[ignore = "measurement"]
+fn measure_ed25519_batch() {
+    use dsig_circle_p256::ed25519::{batch, parse_witnesses};
+    use dsig_circle_p256::fields::{Fp25519, Fp25519Ext2};
+    use dsig_circle_p256::Scalar;
+
+    let real = parse_witnesses(include_bytes!("../circuits/ed25519_vectors.wit")).unwrap();
+    let ns: Vec<usize> = std::env::var("ED25519_N")
+        .ok()
+        .map(|s| s.split(',').filter_map(|x| x.trim().parse().ok()).collect())
+        .unwrap_or_else(|| vec![1, 16, 64, 256]);
+
+    fn run<S: Scalar<Base = Fp25519>>(real: &[Vec<Fp25519>], n: usize, profile: CircleP256Profile) {
+        let copies: Vec<Vec<Fp25519>> = (0..n).map(|i| real[i % real.len()].clone()).collect();
+        let t0 = Instant::now();
+        let sc = batch::<S>(n, profile).unwrap();
+        let setup = t0.elapsed().as_secs_f64() * 1e3;
+        let mut rng = XofRng::from_seed([0x42; 32]);
+        // Warm the domain cache once.
+        let _ = sc.prove::<S>(&copies, &mut rng).unwrap();
+        let mut rng = XofRng::from_seed([0x42; 32]);
+        let t1 = Instant::now();
+        let (pubs, proof) = sc.prove::<S>(&copies, &mut rng).unwrap();
+        let prove = t1.elapsed().as_secs_f64() * 1e3;
+        let t2 = Instant::now();
+        sc.verify(&pubs, &proof).unwrap();
+        let verify = t2.elapsed().as_secs_f64() * 1e3;
+        let bytes = proof.byte_len(&sc.params);
+        println!(
+            "ed25519 sidecar {:12} n={n:5}: log_deg {:2} | setup {setup:9.1} ms | prove {prove:9.1} ms ({:7.2} ms/sig) | verify {verify:8.1} ms | {bytes:9} B ({:7.1} B/sig)",
+            profile.name(),
+            sc.params.log_deg,
+            prove / n as f64,
+            bytes as f64 / n as f64,
+        );
+    }
+    for &n in &ns {
+        run::<Fp25519>(&real, n, CircleP256Profile::Everyday80);
+        run::<Fp25519Ext2>(&real, n, CircleP256Profile::Standard128);
     }
 }
 

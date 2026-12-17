@@ -16,6 +16,7 @@ pub mod basefold;
 pub mod circle;
 pub mod domain;
 pub mod ecdsa;
+pub mod ed25519;
 pub mod ecfft;
 pub mod field;
 pub mod fields;
