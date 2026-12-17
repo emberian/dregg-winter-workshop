@@ -487,7 +487,7 @@ words. A home has `N` argument words and `1 + K + R` cells: one class word, `K` 
 then `R` result words. `lay` sends
 
 * argument `0` to `a0` (`0`, or a word the home binds before the class's program runs),
-* argument `i` to `i`,
+* argument `i` to `α i` (the identity for a class whose arguments are a prefix of the home's),
 * state cell `j` to home cell `1 + j`, after the class word,
 * result cell `j` to home result `π j`,
 * the accept flag to the home's,
@@ -498,20 +498,22 @@ program leaves them as they were. -/
 
 /-- The slot map of a class with `n` arguments, `k` state and `r` result cells into a home with
 `N` arguments, a class word, `K` state and `R` result cells. -/
-def lay (n k r N K R : Nat) (π : Nat → Nat) (a0 e : Nat) (i : Nat) : Nat :=
+def lay (n k r N K R : Nat) (π α : Nat → Nat) (a0 e : Nat) (i : Nat) : Nat :=
   if i = 0 then a0
-  else if i < n then i
+  else if i < n then α i
   else if i < n + k then N + 1 + (i - n)
   else if i < n + k + r then N + 1 + K + π (i - (n + k))
   else if i = n + k + r then N + 1 + K + R
   else i - (n + k + r + 1) + (N + 1 + K + R + 1 + e)
 
-/-- A class fits a home: it has an argument word, no more arguments or state words than the
-home, its results land on distinct home results, and argument `0` goes to argument `0` or to a
-word the home binds. -/
-structure LayFit (n k r N K R : Nat) (π : Nat → Nat) (a0 e : Nat) : Prop where
+/-- A class fits a home: it has an argument word and no more than the home, its other arguments
+land on distinct home arguments other than `0`, it has no more state words than the home, its results land on distinct
+home results, and argument `0` goes to argument `0` or to a word the home binds. -/
+structure LayFit (n k r N K R : Nat) (π α : Nat → Nat) (a0 e : Nat) : Prop where
   n_pos : 1 ≤ n
   n_le : n ≤ N
+  α_lt : ∀ i, i < n → 1 ≤ i → 1 ≤ α i ∧ α i < N
+  α_inj : ∀ a, a < n → ∀ b, b < n → 1 ≤ a → 1 ≤ b → α a = α b → a = b
   k_le : k ≤ K
   π_lt : ∀ j, j < r → π j < R
   π_inj : ∀ a, a < r → ∀ b, b < r → π a = π b → a = b
@@ -519,49 +521,43 @@ structure LayFit (n k r N K R : Nat) (π : Nat → Nat) (a0 e : Nat) : Prop wher
 
 section lay
 
-variable {n k r N K R : Nat} {π : Nat → Nat} {a0 e : Nat}
+variable {n k r N K R : Nat} {π α : Nat → Nat} {a0 e : Nat}
 
 /-- **The layout map fits**: it is injective, sends the class's starting environment of
 `n + k + r + 1` slots into the home's of `N + 1 + K + R + 1 + e`, and its bound slots to the
 home's. -/
-theorem lay_fits (hf : LayFit n k r N K R π a0 e) :
-    Fits (lay n k r N K R π a0 e) (n + k + r + 1) (N + 1 + K + R + 1 + e) := by
+theorem lay_fits (hf : LayFit n k r N K R π α a0 e) :
+    Fits (lay n k r N K R π α a0 e) (n + k + r + 1) (N + 1 + K + R + 1 + e) := by
   have np := hf.n_pos
   have nl := hf.n_le
   have kl := hf.k_le
   refine ⟨fun a b h => ?_, fun i hi => ?_, fun j => ?_⟩
-  · rcases hf.a0_at with z | ⟨lo, hi⟩
-    · subst z
-      simp only [lay] at h
-      repeat' split at h
-      all_goals first
-        | omega
-        | (have := hf.π_lt (a - (n + k)) (by omega); omega)
-        | (have := hf.π_lt (b - (n + k)) (by omega); omega)
-        | (have := hf.π_inj (a - (n + k)) (by omega) (b - (n + k)) (by omega) (by omega); omega)
-    · simp only [lay] at h
-      repeat' split at h
-      all_goals first
-        | omega
-        | (have := hf.π_lt (a - (n + k)) (by omega); omega)
-        | (have := hf.π_lt (b - (n + k)) (by omega); omega)
-        | (have := hf.π_inj (a - (n + k)) (by omega) (b - (n + k)) (by omega) (by omega); omega)
-  · rcases hf.a0_at with z | ⟨lo, hi'⟩
-    · subst z
-      simp only [lay]
-      repeat' split
-      all_goals first | omega | (have := hf.π_lt (i - (n + k)) (by omega); omega)
-    · simp only [lay]
-      repeat' split
-      all_goals first | omega | (have := hf.π_lt (i - (n + k)) (by omega); omega)
+  · have a0 := hf.a0_at
+    simp only [lay] at h
+    repeat' split at h
+    all_goals
+      (try have := hf.α_lt a (by omega) (by omega))
+      (try have := hf.α_lt b (by omega) (by omega))
+      (try have := hf.π_lt (a - (n + k)) (by omega))
+      (try have := hf.π_lt (b - (n + k)) (by omega))
+      (try have := hf.α_inj a (by omega) b (by omega) (by omega) (by omega) (by omega))
+      (try have := hf.π_inj (a - (n + k)) (by omega) (b - (n + k)) (by omega) (by omega))
+      omega
+  · have a0 := hf.a0_at
+    simp only [lay]
+    repeat' split
+    all_goals
+      (try have := hf.α_lt i (by omega) (by omega))
+      (try have := hf.π_lt (i - (n + k)) (by omega))
+      omega
   · simp only [lay]
     repeat' split
     all_goals omega
 
 /-- **The layout map keeps unassigned slots unassigned**: a slot the class's program may assign
 (not an argument, not the accept flag) goes to one the home's may assign. -/
-theorem lay_frozen (hf : LayFit n k r N K R π a0 e) (b b' : Word) :
-    ∀ v, v ∉ frozenOf ⟨n, k + r, b⟩ → lay n k r N K R π a0 e v ∉ frozenOf ⟨N, 1 + K + R, b'⟩ := by
+theorem lay_frozen (hf : LayFit n k r N K R π α a0 e) (b b' : Word) :
+    ∀ v, v ∉ frozenOf ⟨n, k + r, b⟩ → lay n k r N K R π α a0 e v ∉ frozenOf ⟨N, 1 + K + R, b'⟩ := by
   have np := hf.n_pos
   have nl := hf.n_le
   have kl := hf.k_le
@@ -569,7 +565,10 @@ theorem lay_frozen (hf : LayFit n k r N K R π a0 e) (b b' : Word) :
   simp only [frozenOf, List.mem_cons, List.mem_range, not_or] at hv ⊢
   simp only [lay]
   repeat' split
-  all_goals first | omega | (have := hf.π_lt (v - (n + k)) (by omega); omega)
+  all_goals
+    (try have := hf.α_lt v (by omega) (by omega))
+    (try have := hf.π_lt (v - (n + k)) (by omega))
+    omega
 
 theorem getD_app (a b : List Word) (i : Nat) :
     (a ++ b).getD i 0 = if i < a.length then a.getD i 0 else b.getD (i - a.length) 0 := by
@@ -598,13 +597,13 @@ theorem getD_opEnv (a b : List Word) (i : Nat) :
 class's call words `ca` (argument `0` read where `a0` points) and state `cs`, zero results, the
 accept flag; and the home's call words `ha`, its state `hs` after the class word, zero results,
 the accept flag, and `e` bound words. -/
-theorem lay_agree (hf : LayFit n k r N K R π a0 e) (ca cs ha hs ext : List Word)
+theorem lay_agree (hf : LayFit n k r N K R π α a0 e) (ca cs ha hs ext : List Word)
     (hca : ca.length = n) (hcs : cs.length = k) (hha : ha.length = N) (hhs : hs.length = 1 + K)
     (hext : ext.length = e)
     (a0v : (opEnv ha (hs ++ List.replicate R 0) ++ ext).getD a0 0 = ca.getD 0 0)
-    (args : ∀ i, 1 ≤ i → i < n → ha.getD i 0 = ca.getD i 0)
+    (args : ∀ i, 1 ≤ i → i < n → ha.getD (α i) 0 = ca.getD i 0)
     (state : ∀ j, j < k → hs.getD (1 + j) 0 = cs.getD j 0) :
-    Agree (lay n k r N K R π a0 e) (opEnv ca (cs ++ List.replicate r 0))
+    Agree (lay n k r N K R π α a0 e) (opEnv ca (cs ++ List.replicate r 0))
       (opEnv ha (hs ++ List.replicate R 0) ++ ext) := by
   have np := hf.n_pos
   have nl := hf.n_le
@@ -625,7 +624,9 @@ theorem lay_agree (hf : LayFit n k r N K R π a0 e) (ca cs ha hs ext : List Word
     simp only [getD_app, getD_opEnv, opEnv_length, List.length_append, List.length_replicate, hca,
       hcs, hha, hhs, getD_zeros]
     repeat' split
-    all_goals first
+    all_goals
+      (try have := hf.α_lt i (by omega) (by omega))
+      first
       | rfl
       | omega
       | (apply args <;> omega)
@@ -647,10 +648,10 @@ def place (k r K R : Nat) (π : Nat → Nat) (hs cs : List Word) : List Word :=
 moved program agrees with the class's final `e` through the layout map and holds the home's
 starting word at every slot outside its image, the home cells it commits are `place` of the
 class's cells and the home's starting state. -/
-theorem lay_cells (hf : LayFit n k r N K R π a0 e) (b b' : Word) (ha hs ext f f' : List Word)
+theorem lay_cells (hf : LayFit n k r N K R π α a0 e) (b b' : Word) (ha hs ext f f' : List Word)
     (hha : ha.length = N) (hhs : hs.length = 1 + K)
-    (ag : Agree (lay n k r N K R π a0 e) f f')
-    (off : Off (lay n k r N K R π a0 e) (opEnv ha (hs ++ List.replicate R 0) ++ ext) f') :
+    (ag : Agree (lay n k r N K R π α a0 e) f f')
+    (off : Off (lay n k r N K R π α a0 e) (opEnv ha (hs ++ List.replicate R 0) ++ ext) f') :
     cellsOf ⟨N, 1 + K + R, b'⟩ f' = place k r K R π hs (cellsOf ⟨n, k + r, b⟩ f) := by
   have np := hf.n_pos
   have nl := hf.n_le
@@ -682,12 +683,13 @@ theorem lay_cells (hf : LayFit n k r N K R π a0 e) (b b' : Word) (ha hs ext f f
     · simp only [t, ite_true]
       rw [off (N + p) ?_, home p (by omega), ite_eq_left t]
       intro i hi
+      have a0 := hf.a0_at
       simp only [lay] at hi
       repeat' split at hi
-      all_goals first
-        | omega
-        | (have := hf.π_lt (i - (n + k)) (by omega); omega)
-        | (rcases hf.a0_at with z | z <;> omega)
+      all_goals
+        (try have := hf.α_lt i (by omega) (by omega))
+        (try have := hf.π_lt (i - (n + k)) (by omega))
+        omega
     · simp only [t, ite_false]
       split
       · rename_i j hj
@@ -702,12 +704,14 @@ theorem lay_cells (hf : LayFit n k r N K R π a0 e) (b b' : Word) (ha hs ext f f
       · rename_i hn
         rw [off (N + p) ?_, home p (by omega), ite_eq_right t]
         intro i hi
+        have a0 := hf.a0_at
         simp only [lay] at hi
         repeat' split at hi
-        all_goals first
+        all_goals
+          (try have := hf.α_lt i (by omega) (by omega))
+          (try have := hf.π_lt (i - (n + k)) (by omega))
+          first
           | omega
-          | (rcases hf.a0_at with z | z <;> omega)
-          | (have := hf.π_lt (i - (n + k)) (by omega); omega)
           | (have := List.find?_eq_none.mp hn (i - (n + k)) (List.mem_range.mpr (by omega))
              simp only [beq_iff_eq] at this
              omega)

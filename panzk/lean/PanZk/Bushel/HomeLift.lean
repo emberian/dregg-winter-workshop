@@ -1,7 +1,5 @@
 import PanZk.Bushel.ClassCell
 import PanZk.Bushel.Relocate
-import PanZk.Bushel.VoiceCell
-import PanZk.Bushel.CapCell
 
 /-!
 # A class of the kit moved into a home layout
@@ -38,8 +36,7 @@ over the union from `Lift.run` (home tags distinct across classes: distinct `X`,
 `256`), the home's `Arm`s whose step on a cell of class `X` is the class's step on its view, and
 `ok` from `arm_wf` with the dispatch's tag tests.
 
-`voiceLift` and `capLift` instantiate it for the voice and the capability in one home of 38
-argument words, 36 state words and 4 result words.
+`PanZk.Bushel.Home` builds the home of the voice, the capability and the escrow from these.
 -/
 
 namespace PanZk.Bushel.Kit
@@ -266,7 +263,7 @@ theorem guards_set0 {C S R Y : Type} (K : Shape C S R Y) (b : BBody) (x : W) (e 
 /-! ## Moving a class into a home -/
 
 /-- **A class moved into a home.** `X` is the class word, `π` places the class's result words
-among the home's, `opens` names the tags of the arms that open a cell, and `miss` is the code
+among the home's, `α` its argument words other than the tag, `opens` names the tags of the arms that open a cell, and `miss` is the code
 of the home's refusal of a call on a cell of another class. Each field is a fact about the
 class's own small syntax or numbers, decided where the lift is made: `fits` and `why_at` (the
 class's refusal code lands on the home's) by `decide`, `tags_lt` and `tags` by `decide` on the
@@ -275,11 +272,12 @@ body leaves the refusal code alone) by `decide` on the body syntax. -/
 structure Lift {C S R Y : Type} (cl : Class C S R Y) (H : Home) where
   X : Nat
   π : Nat → Nat
+  α : Nat → Nat
   opens : Nat → Bool
   miss : W
-  fits : LayFit cl.K.sg.nargs cl.k (cl.K.sg.ncells - cl.k) H.N H.K H.R π
+  fits : LayFit cl.K.sg.nargs cl.k (cl.K.sg.ncells - cl.k) H.N H.K H.R π α
     (H.N + 1 + H.K + H.R + 1) 1
-  why_at : lay cl.K.sg.nargs cl.k (cl.K.sg.ncells - cl.k) H.N H.K H.R π
+  why_at : lay cl.K.sg.nargs cl.k (cl.K.sg.ncells - cl.k) H.N H.K H.R π α
     (H.N + 1 + H.K + H.R + 1) 1 cl.K.why = H.why
   tags_lt : ∀ pa ∈ cl.parms, pa.tag < 256
   tags : (cl.parms.map (·.tag)).Nodup
@@ -293,7 +291,7 @@ variable {C S R Y : Type} {cl : Class C S R Y} {H : Home} (L : Lift cl H)
 /-- The class's slots at the home's: `lay`, with argument `0` at the word the moved arm binds
 first. -/
 def slot : Nat → Nat :=
-  lay cl.K.sg.nargs cl.k (cl.K.sg.ncells - cl.k) H.N H.K H.R L.π (H.N + 1 + H.K + H.R + 1) 1
+  lay cl.K.sg.nargs cl.k (cl.K.sg.ncells - cl.k) H.N H.K H.R L.π L.α (H.N + 1 + H.K + H.R + 1) 1
 
 /-- The class's tag: the home tag less `X * 256`. -/
 def opE : BExp := .sub (.var 0) (.lit (L.X * 256))
@@ -312,8 +310,9 @@ def arm (pa : PArm Y) : PArm W where
     else pa.body.rename L.slot
 
 /-- The class's view of a home call that names its operation `t`: argument `0` is `t`, the
-others are the home call's. -/
-def call (_L : Lift cl H) (t : Nat) (a : List W) : C := cl.ofWords fun i => if i = 0 then BitVec.ofNat 64 t else a.getD i 0
+others are the home call's words where `α` sends them. -/
+def call (L : Lift cl H) (t : Nat) (a : List W) : C :=
+  cl.ofWords fun i => if i = 0 then BitVec.ofNat 64 t else a.getD (L.α i) 0
 
 /-- The class's view of a home state: the `k` words after the class word. -/
 def view (_L : Lift cl H) (hs : List W) : S := cl.ofCells fun j => hs.getD (1 + j) 0
@@ -431,7 +430,7 @@ theorem run (pa : PArm Y) (mem : pa ∈ cl.parms) (a hs : List W) (ha : a.length
   rw [unfoldArm]
   generalize hE1 : opEnv a (hs ++ List.replicate H.R 0) ++ [BitVec.ofNat 64 pa.tag] = E1
   -- the class's environment
-  generalize hg : (fun i => if i = 0 then BitVec.ofNat 64 pa.tag else a.getD i 0) = g
+  generalize hg : (fun i => if i = 0 then BitVec.ofNat 64 pa.tag else a.getD (L.α i) 0) = g
   generalize hg' : (fun j => hs.getD (1 + j) 0) = g'
   have ec : cl.K.env (L.call pa.tag a) (L.view hs) =
       opEnv ((List.range cl.K.sg.nargs).map g)
@@ -777,77 +776,6 @@ theorem arm_wf (pa : PArm Y) (mem : pa ∈ cl.parms) :
       exact ⟨whyD, frozen_contains H (H.N + 1 + H.K) (by omega) (by omega), rfl⟩
 
 end Lift
-
-/-! ## The voice and the capability in one home -/
-
-/-- A home of 38 argument words, a class word, 36 state words and 4 result words: the
-capability's sizes, which the voice's fit. -/
-def home38 : Home := ⟨38, 36, 4, 8192#64, by decide, by decide⟩
-
-/-- The voice as class `1` of `home38`: its one result word, the refusal code, is home result
-`0`; `open` (tag `0`) opens a cell. -/
-def voiceLift : Lift Voice.cls home38 where
-  X := 1
-  π := id
-  opens t := t == 0
-  miss := 32
-  fits := ⟨by decide, by decide, by decide, by decide, by decide, by decide⟩
-  why_at := by decide
-  tags_lt := by decide
-  tags := by decide
-  codes := Voice.Why.code_ne_zero
-  open_why := by decide
-
-/-- The capability as class `2` of `home38`: its four result words are home results `0 .. 3`,
-the refusal code first; `mint` and `derive` (tags `0`, `1`) open a cell. -/
-def capLift : Lift Cap.cls home38 where
-  X := 2
-  π := id
-  opens t := t == 0 || t == 1
-  miss := 32
-  fits := ⟨by decide, by decide, by decide, by decide, by decide, by decide⟩
-  why_at := by decide
-  tags_lt := by decide
-  tags := by decide
-  codes := Cap.Why.code_ne_zero
-  open_why := by decide
-
-/-- A statement of a voice, moved into the home: on a home cell of class `1` whose state words
-are a voice state `s`, it commits the home cells of the voice's own step on `s`. -/
-example (a : List W) (s : Voice.St) (ha : a.length = 38)
-    (tag : a.getD 0 0 = BitVec.ofNat 64 (1 * 256 + 1)) :
-    (((voiceLift.arm Voice.sayP).prog home38.shape).run home38.sg
-        (home38.shape.env a (1#64 :: s.cells ++ List.replicate 27 0))).1 =
-      (Voice.step (voiceLift.call 1 a) s).map
-        (voiceLift.cells (1#64 :: s.cells ++ List.replicate 27 0)) :=
-  voiceLift.run_view Voice.sayP (.tail _ (.head _)) a s ha tag
-
-/-- The same arm on a cell of another class (class word `2`) is refused with the home's code
-and leaves the state as it was. -/
-example (a hs : List W) (ha : a.length = 38) (hhs : hs.length = 37) (other : hs.getD 0 0 = 2#64)
-    (tag : a.getD 0 0 = BitVec.ofNat 64 (1 * 256 + 1)) :
-    (((voiceLift.arm Voice.sayP).prog home38.shape).run home38.sg (home38.shape.env a hs)).1 =
-      some (home38.refuse hs 32) := by
-  rw [voiceLift.run Voice.sayP (.tail _ (.head _)) a hs ha hhs tag, other, ite_eq_right (by decide)]
-  rfl
-
-/-- A capability's `mint`, moved into the home, on a vacant home cell: it commits the home
-cells of the capability's own `mint` on the vacant capability state, with class word `2` when
-the mint is accepted. -/
-example (a : List W) (ha : a.length = 38) (tag : a.getD 0 0 = BitVec.ofNat 64 (2 * 256 + 0)) :
-    (((capLift.arm Cap.mintP).prog home38.shape).run home38.sg
-        (home38.shape.env a (List.replicate 37 0))).1 =
-      (Cap.step (capLift.call 0 a) (capLift.view (List.replicate 37 0))).map
-        (capLift.cells (List.replicate 37 0)) := by
-  rw [capLift.run Cap.mintP (.head _) a _ ha (by simp [home38]) tag, ite_eq_left (.inr ⟨rfl, by simp⟩)]
-  rfl
-
-example : ∀ pa ∈ Voice.cls.parms, ((voiceLift.arm pa).prog home38.shape).maxTicks ≤ 3 :=
-  voiceLift.arm_ticks
-
-example : ∀ pa ∈ Cap.cls.parms,
-    ((capLift.arm pa).prog home38.shape).wf home38.sg (home38.N + (1 + home38.K + home38.R) + 1) = true :=
-  capLift.arm_wf
 
 #assert_std_axioms dispatch_first guards_set0 Lift.prog_rename Lift.parm_run Lift.run Lift.run_view
 #assert_std_axioms Lift.arm_maxTicks Lift.arm_ticks Lift.arm_maxLoop Lift.arm_wf
