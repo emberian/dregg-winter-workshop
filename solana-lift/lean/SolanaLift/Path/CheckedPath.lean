@@ -83,7 +83,7 @@ theorem checkedPath_run {elf : ByteArray} (c : CheckedCertificate elf)
     (hknown : ∀ j v, lookup checkedKnown j = some v → b.get! j = v)
     (hbud : (checkedBudget : Int) ≤ cu.toInt)
     (hin : AtomsHold pubIo (envOf c.prog b r2) (runSpec (checkedCtx c) final conds).atoms) :
-    ∃ out k, (∀ F, runFuel c.prog SvmSyscalls.solanaBuiltinSyscallHandler (k + F)
+    ∃ out k, (∀ F, runFuel c.prog (SvmSyscalls.solanaBuiltinSyscallHandler (.ofProgram c.prog)) (k + F)
         (scenarioVm c.image c.prog b cu r2) = .halt .ok out) ∧
       out.regs[0]!.toBitVec = ((runSpec (checkedCtx c) final conds).outputs pubIo).getD 0 0#64 ∧
       out.cu.toInt = cu.toInt - final.used ∧
@@ -96,7 +96,7 @@ theorem checkedPath_run {elf : ByteArray} (c : CheckedCertificate elf)
       (∀ j, j < checkedSize → (∀ p ∈ writes final, ¬ (p.1 ≤ j ∧ j < p.1 + p.2.bytes.toNat)) →
         out.mem.input.data.get! j = b.get! j) :=
   lowerPath_run (size := checkedSize) (known := checkedKnown) (budget := checkedBudget)
-    (fuel := checkedFuel) (hints := checkedHints) slots sys_ok_builtin ran hc hsat cu r2 hsize
+    (fuel := checkedFuel) (hints := checkedHints) slots (sys_ok_builtin (.ofProgram c.prog)) ran hc hsat cu r2 hsize
     hknown hbud hin
 
 end SolanaLift.Path

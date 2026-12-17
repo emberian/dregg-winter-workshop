@@ -133,7 +133,7 @@ has no public word), whose units are `cu` less the path's charge, whose
 input region keeps its size, holds byte `i` of the `k`-th written region's output word at that
 region's offset plus `i`, and holds `b`'s byte at every offset no store of the path covers. -/
 theorem lowerPath_run {loaded : LoadedElf} {prog : VerifiedProgram} {sys : SyscallHandler}
-    (slots : prog.insns.size = prog.numSlots) (hsys : SysOk sys) {size : Nat}
+    (slots : prog.insns.size = prog.numSlots) (hsys : SysOk prog.cfg sys) {size : Nat}
     {known : List (Nat × UInt8)} {budget fuel : Nat} {hints rest : List Bool} {final : St}
     {conds : List Cond}
     (ran : run (entryCtx loaded prog size known) none (fun _ => false) budget fuel

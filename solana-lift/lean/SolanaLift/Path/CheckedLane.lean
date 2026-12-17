@@ -229,7 +229,7 @@ theorem checkedLane_run {elf : ByteArray} (c : CheckedCertificate elf)
     (hknown : ∀ j v, lookup checkedKnown j = some v → b.get! j = v)
     (hbud : (checkedBudget : Int) ≤ cu.toInt)
     (hin : AtomsHold pub (envOf c.prog b r2) (runSpec (checkedCtx c) final conds).atoms) :
-    ∃ out k, (∀ F, runFuel c.prog SvmSyscalls.solanaBuiltinSyscallHandler (k + F)
+    ∃ out k, (∀ F, runFuel c.prog (SvmSyscalls.solanaBuiltinSyscallHandler (.ofProgram c.prog)) (k + F)
         (scenarioVm c.image c.prog b cu r2) = .halt .ok out) ∧
       out.regs[0]!.toBitVec = ((runSpec (checkedCtx c) final conds).outputs pub).getD 0 0#64 ∧
       out.cu.toInt = cu.toInt - final.used ∧

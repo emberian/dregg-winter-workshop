@@ -75,7 +75,7 @@ path = "../../dsig-v2/lean"
 [[require]]
 name = "trjitt"
 git = "https://github.com/emberian/trjitt.git"
-rev = "7b64ac53e1af3b3a62ed4abded28662a5b39be4d"
+rev = "527e40961ce60c222c5d89715c2ce46cbdc41c9e"
 
 # The Solana runtime specification (asymmetric-research/lean-svm) through the
 # fork emberian/ar-lean-svm, at upstream 23b1d07. SolanaLift.Refine relates
