@@ -31,6 +31,10 @@ its own). Operations are a type class specialised at each use and are
   pushes it. The order of `recv` and `draw` calls is the transcript's order.
 * `assertZero t h`: the evaluation is marked failed unless `h` is zero; the
   token is unchanged. A failed check does not branch the code.
+* `tw d0 n step i` and `basis d0 n step u`: twiddle `i` of FFT step `step`
+  and entry `u` of its basis (zero past the basis) in
+  `Subspaces::coset(d0, n)`, embedded in the field; an implementation serves
+  them from tables, as `WiringC` serves `eq`.
 
 ## The kernels
 
@@ -69,6 +73,8 @@ set_option autoImplicit false
 @[extern "su_recv", never_extract] opaque cRecv : UInt64 → UInt64 → UInt64
 @[extern "su_draw", never_extract] opaque cDraw : UInt64 → UInt64 → UInt64
 @[extern "su_assert_zero", never_extract] opaque cAssertZero : UInt64 → UInt64 → UInt64 → UInt64
+@[extern "su_tw", never_extract] opaque cTw : UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → UInt64
+@[extern "su_basis", never_extract] opaque cBasis : UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → UInt64
 
 /-- The operations the kernels are written over: handles `H`, scratch tokens `T`. -/
 class Ops (H : Type) (T : outParam Type) where
@@ -87,6 +93,8 @@ class Ops (H : Type) (T : outParam Type) where
   recv : T → T
   draw : T → T
   assertZero : T → H → T
+  tw : UInt64 → UInt64 → UInt64 → UInt64 → H
+  basis : UInt64 → UInt64 → UInt64 → UInt64 → H
 
 /-- A handle of the evaluation whose state the caller passes as `cx`. -/
 def Hd (_ : UInt64) : Type := UInt64
@@ -96,7 +104,7 @@ def Tk (_ : UInt64) : Type := UInt64
 
 instance instHd (cx : UInt64) : Ops (Hd cx) (Tk cx) :=
   ⟨cMul cx, cAdd cx, cSub cx, cZero cx, cOne cx, cInv cx, cNode cx, cWord cx, cPush cx, cGet cx, fun t => t,
-    cIsZero cx, cRecv cx, cDraw cx, cAssertZero cx⟩
+    cIsZero cx, cRecv cx, cDraw cx, cAssertZero cx, cTw cx, cBasis cx⟩
 
 theorem sub_succ_lt {i n : UInt64} (h : i < n) : (n - (i + 1)).toNat < (n - i).toNat := by
   have h' : i.toNat < n.toNat := UInt64.lt_iff_toNat_lt.1 h
@@ -215,6 +223,24 @@ decreasing_by exact pred_lt h
     `c0 c2 c3 c4 r claim'`. The layer's claim is the last entry. -/
 @[specialize] def quartRounds (t : T) (claim : H) (q : UInt64) : T :=
   loop q (fun (t' : T) _ => quartRound (H := H) t') 0 (Ops.push t claim)
+
+/-- `acc + Σ_{u < q} rho_u · basis(step, u + off)` over the `q` entries from `rb`: the fold of
+    `verify_in` that computes `a_val` (`off = 1`) and `b_val` (`off = 0`). -/
+@[specialize] def interpK (t : T) (rb q d0 n step off : UInt64) (acc : H) : H :=
+  loop q (fun a u => a ⊞ Ops.get t (rb + u) ⊠ Ops.basis d0 n step (u + off)) 0 acc
+
+/-- The right side of an FFT-GKR layer's final check (`verify_in`): `r_j` the `q` entries from
+    `rjb`, the round challenges `rho` the `q` from `rhob`, `rU0`, `rU1` the point's first two
+    coordinates and `v00 … v11` the finals, at FFT steps `step0`, `step0 + 1`. -/
+@[inline] def layerRhsK (t : T) (rjb rhob q d0 n step0 : UInt64) (rU0 rU1 v00 v01 v10 v11 : H) : H :=
+  let aVal := interpK t rhob q d0 n step0 1 (rU0 ⊞ Ops.tw d0 n step0 0)
+  let bVal := interpK t rhob q d0 n (step0 + 1) 0 (Ops.tw d0 n (step0 + 1) 0)
+  let u1k := rU1 ⊠ Ops.basis d0 n step0 0
+  let bU1 := bVal ⊞ rU1
+  let aU1k := aVal ⊞ u1k
+  let c11 := aVal ⊠ bU1 ⊞ u1k ⊠ (bVal ⊞ one)
+  let eq : H := eqVec t rjb rhob q
+  v00 ⊠ eq ⊞ v01 ⊠ (bU1 ⊠ eq) ⊞ v10 ⊠ (aU1k ⊠ eq) ⊞ v11 ⊠ (c11 ⊠ eq)
 
 end ops
 

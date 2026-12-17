@@ -24,6 +24,10 @@ The kernels equal their `Dsig.Spine.Sumcheck` functions for every input:
   is the claim `Sumcheck.verifyRounds` at degree three returns for the
   messages it received, at the challenges it drew (`cubicRounds_verify`).
 * `quadRounds_eq`, `quadRounds_verify`: the same for `Sumcheck.verifyQuad`.
+* `interpK_eq`, `layerRhsK_eq`: `interpK` is `Radix4FftGkr.interp` against
+  a step's basis and `layerRhsK` is `Radix4FftGkr.layerRhs`, the right side
+  of an FFT-GKR layer's final check, with `tw` and `basis` the embedded
+  twiddles and bases of `Subspaces::coset`.
 * `quartRounds_eq`, `quartRounds_chain`: `quartRounds` appends `quartTail`
   and its last entry is `Radix4FftGkr.chain` of the claim through the
   messages it received at the challenges it drew: the rounds of one FFT-GKR
@@ -89,6 +93,8 @@ variable {F : Type} [CommRing F] [DecidableEq F]
 structure Env (F : Type) where
   node : Nat → F
   inv : F → F
+  /-- The embedding of `GF(2^64)` (`BinExt::from_gf64`). -/
+  emb : Dsig.BinField.GF2_64 → F
   w : UInt64 → UInt64
   rs : Nat → F
   ch : Nat → F
@@ -125,6 +131,9 @@ instance model : Ops (Model env) (Tok env) where
   recv t := { t with s := t.s ++ [env.rs t.i], i := t.i + 1 }
   draw t := { t with s := t.s ++ [env.ch t.j], j := t.j + 1 }
   assertZero t h := { t with ok := t.ok && decide (h = 0) }
+  tw d0 n step i := env.emb (BinPcsVerify.twiddle (BinPcsVerify.twBases d0.toNat n.toNat) step.toNat i.toNat)
+  basis d0 n step u :=
+    ((Radix4FftGkr.stepBasis (BinPcsVerify.twBases d0.toNat n.toNat) step.toNat).map env.emb).getD u.toNat 0
 
 /-! ## Reading the scratch list -/
 
@@ -570,8 +579,72 @@ theorem quartRounds_chain (t : Tok env) (claim : F) (q : UInt64) (h : t.s.length
   simp only [List.getLast?_append, List.getLast?_singleton, Option.some_or] at hl
   exact Option.some.inj hl
 
+/-! ## An FFT-GKR layer's final check -/
+
+omit [DecidableEq F] in
+theorem interp_fold (B : Nat → F) : ∀ (xs : List F) (j : Nat) (acc : F),
+    Radix4FftGkr.interp B j xs acc = (List.range xs.length).foldl (fun a u => a + xs.getD u 0 * B (j + u)) acc := by
+  intro xs
+  induction xs with
+  | nil => intro j acc; rfl
+  | cons x xs ih =>
+    intro j acc
+    rw [Radix4FftGkr.interp, ih, List.length_cons, List.range_succ_eq_map, List.foldl_cons, List.foldl_map]
+    simp only [List.getD_cons_zero, List.getD_cons_succ, Nat.add_zero]
+    congr 1
+    funext a u
+    rw [show j + 1 + u = j + (u + 1) by omega]
+
+theorem foldl_mem_congr {α β : Type} (f g : α → β → α) : ∀ (l : List β) (a : α),
+    (∀ a u, u ∈ l → f a u = g a u) → l.foldl f a = l.foldl g a
+  | [], _, _ => rfl
+  | x :: l, a, h => by
+    rw [List.foldl_cons, List.foldl_cons, h a x (List.mem_cons_self ..)]
+    exact foldl_mem_congr f g l _ fun a u hu => h a u (List.mem_cons_of_mem _ hu)
+
+/-- Entry `u` of step `step`'s basis in `Subspaces::coset(d0, n)`, embedded; zero past it. -/
+def basisAt (d0 n step u : Nat) : F :=
+  ((Radix4FftGkr.stepBasis (BinPcsVerify.twBases d0 n) step).map env.emb).getD u 0
+
+/-- **`interpK` is `verify_in`'s fold.** For every state and every `q` entries from `rb` whose
+    positions fit in `UInt64`, `interpK` is `Radix4FftGkr.interp` of them against the step's
+    basis from entry `off`. -/
+theorem interpK_eq (t : Tok env) (rb q d0 n step off : UInt64) (acc : F) (hr : rb.toNat + q.toNat < 2 ^ 64)
+    (ho : q.toNat + off.toNat < 2 ^ 64) :
+    interpK (H := Model env) t rb q d0 n step off acc =
+      Radix4FftGkr.interp (fun u => basisAt env d0.toNat n.toNat step.toNat (u + off.toNat)) 0
+        (vec t.s rb.toNat q.toNat) acc := by
+  unfold interpK
+  rw [loop_eq, interp_fold]
+  simp only [vec, List.length_map, List.length_range, Nat.zero_add]
+  refine foldl_mem_congr _ _ _ _ fun a u hu => ?_
+  have hu' := List.mem_range.1 hu
+  have h1 : (rb + UInt64.ofNat u).toNat = rb.toNat + u := by
+    rw [u_add (by rw [u_ofNat (by omega)]; omega), u_ofNat (by omega)]
+  have h2 : (UInt64.ofNat u + off).toNat = u + off.toNat := by
+    rw [u_add (by rw [u_ofNat (by omega)]; omega), u_ofNat (by omega)]
+  simp only [Ops.get, Ops.basis, Ops.add, Ops.mul, h1, h2]
+  simp [List.getD_eq_getElem?_getD, hu', basisAt]
+
+/-- **The final check of an FFT-GKR layer.** For every state, every `q` entries `r_j` from `rjb`
+    and `rho` from `rhob` whose positions fit in `UInt64`, `layerRhsK` is `Radix4FftGkr.layerRhs`
+    at `Subspaces::coset(d0, n)`, steps `step0` and `step0 + 1`. -/
+theorem layerRhsK_eq (t : Tok env) (rjb rhob q d0 n step0 : UInt64) (rU0 rU1 v00 v01 v10 v11 : F)
+    (hj : rjb.toNat + q.toNat < 2 ^ 64) (hr : rhob.toNat + q.toNat < 2 ^ 64) (hq : q.toNat + 1 < 2 ^ 64)
+    (hs : step0.toNat + 1 < 2 ^ 64) :
+    layerRhsK (H := Model env) t rjb rhob q d0 n step0 rU0 rU1 v00 v01 v10 v11 =
+      Radix4FftGkr.layerRhs env.emb (BinPcsVerify.twBases d0.toNat n.toNat) step0.toNat rU0 rU1
+        (vec t.s rjb.toNat q.toNat) (vec t.s rhob.toNat q.toNat) (v00, v01, v10, v11) := by
+  have hs' : (step0 + 1).toNat = step0.toNat + 1 := u_add (by simpa using hs)
+  unfold layerRhsK
+  rw [interpK_eq env t rhob q d0 n step0 1 _ hr (by simpa using hq),
+    interpK_eq env t rhob q d0 n (step0 + 1) 0 _ hr (by simp; omega),
+    eqVec_eq env t rjb rhob q hj hr]
+  simp only [Radix4FftGkr.layerRhs, Ops.tw, Ops.basis, Ops.add, Ops.mul, Ops.one, UnifiedC.one, hs', basisAt]
+  rfl
+
 #assert_std_axioms loop_iter top_eq eqFrom_eq foldr_eqEval eqVec_eq cubicNext_eq cubicRound_eq cubicRounds_eq
   cubic_last cubic_rounds cubicRounds_verify quadRound_eq quadRounds_eq quad_last quadRounds_verify quartRound_eq
-  quartRounds_eq quart_last quartRounds_chain
+  quartRounds_eq quart_last quartRounds_chain interp_fold interpK_eq layerRhsK_eq
 
 end Dsig.Verifier.UnifiedCSound
