@@ -1,9 +1,11 @@
 # <selector> <step> <first absorbed word> <one past its last absorbed word>
 1 header 0 296
+2 entry 296 578
 4 field 1285 1490
 5 field 1490 1720
 6 arena_link 1720 3276
 7 exec_link 3276 3737
 8 wide_exec_link 3737 4258
 9 wide_exec_link 4258 4959
+900 end 60006 60517
 1000 replay 0 61329

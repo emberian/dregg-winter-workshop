@@ -19,7 +19,7 @@
 //!   [`run_book_on_trace`] executes a book on it.
 //! * [`q22_leaf_child`] and [`TransparentChild::fixture_files`] are the fixture the Lean emitter
 //!   reads (`artifacts/sem_vm/transparent_q22/`, written by the
-//!   `transparent_child_fixture` example and compared by this module's tests).
+//!   `transparent_child_fixture` example and compared by the `transparent_child` integration tests).
 //!
 //! The run positions and claims are collected by a thread-local log that the verifier's
 //! coprocessor runs append to only while a recording is active.
@@ -27,7 +27,7 @@
 use std::cell::RefCell;
 use std::fmt::Write as _;
 
-use dsig_binfield::{BinPcsParams, BinTranscript};
+use dsig_binfield::{BinExt, BinPcsParams, BinTranscript};
 use dsig_field::duplex::{DUPLEX_BLOCK, DUPLEX_RATE, duplex_tap_cursor, with_duplex_tap};
 use dsig_field::keccak::{DOMAIN_DUPLEX, keccak_p12};
 use dsig_slab::Claim;
@@ -87,6 +87,13 @@ pub struct TransparentChildTrace {
     /// `SimdBinExtMulCo::transparent_shape` (a field run whose system is bound by its segment;
     /// one bound by its digest has no parameters and no entry).
     pub run_shapes: Vec<(usize, String, Vec<u64>)>,
+    /// The claim batch's inputs a parent reads from the exports stream: per table claim, in
+    /// claim order, its tiling weight at the batch's point (`SlabVerifier::collect_tiling_advice`;
+    /// empty when the layout batches nothing).
+    pub tiling: Vec<BinExt>,
+    /// The claims the opening is checked against (`SlabVerifier::opening_claims`): under a
+    /// batched layout one, the batch's point (`committed_vars` coordinates) and value.
+    pub opening_claims: Vec<Claim>,
 }
 
 #[derive(Default)]
@@ -97,6 +104,8 @@ struct RunLog {
     end: Option<RunCursor>,
     opening_start: Option<RunCursor>,
     run_shapes: Vec<(usize, String, Vec<u64>)>,
+    tiling: Option<Vec<BinExt>>,
+    opening_claims: Vec<Claim>,
 }
 
 thread_local! {
@@ -149,14 +158,23 @@ pub(crate) fn run_shape(family: &str, shape: impl FnOnce() -> Option<Vec<u64>>) 
     });
 }
 
-/// Every coprocessor run was accepted; the claim batch follows on `t`.
-pub(crate) fn runs_end(t: &BinTranscript) {
-    log(|l| l.end = Some(RunCursor::at("end", t)));
+/// Every coprocessor run was accepted; the claim batch follows on `t`. `tiling` gives each
+/// table claim's tiling weight at the batch's point (computed on a copy of the transcript, off
+/// the tap); evaluated only while a recording is active.
+pub(crate) fn runs_end(t: &BinTranscript, tiling: impl FnOnce() -> Option<Vec<BinExt>>) {
+    log(|l| {
+        l.end = Some(RunCursor::at("end", t));
+        l.tiling = tiling();
+    });
 }
 
-/// The claim batch was accepted and `t` is aligned; the opening follows.
-pub(crate) fn opening_starts(t: &BinTranscript) {
-    log(|l| l.opening_start = Some(RunCursor::at("opening_start", t)));
+/// The claim batch was accepted, giving `claims` for the opening, and `t` is aligned; the
+/// opening follows.
+pub(crate) fn opening_starts(t: &BinTranscript, claims: &[Claim]) {
+    log(|l| {
+        l.opening_start = Some(RunCursor::at("opening_start", t));
+        l.opening_claims = claims.to_vec();
+    });
 }
 
 impl SemVmProgram {
@@ -196,6 +214,8 @@ impl SemVmProgram {
             end: log.end.expect("an accepted verification passed the end of its runs"),
             opening_start: log.opening_start.expect("an accepted verification reached its opening"),
             run_shapes: log.run_shapes,
+            tiling: log.tiling.expect("an accepted claim batch has its tiling weights"),
+            opening_claims: log.opening_claims,
         })
     }
 }
@@ -240,22 +260,32 @@ impl TransparentChildTrace {
         words.next().is_none() && blocks.next().is_none()
     }
 
-    /// The exports stream and each run's first word in it. A run's part is, for each of its
-    /// table claims in order, the point's coordinates and then the value, each field element as
-    /// its five limbs, `c0` first. Whatever else a run exports later follows its table claims,
-    /// before the next run's first word.
+    /// The exports stream and each run's first word in it, each field element as its five limbs,
+    /// `c0` first. A run's part is, for each of its table claims in order, the point's
+    /// coordinates and then the value; whatever else a run exports later follows its table
+    /// claims, before the next run's first word. After the last run's part comes the claim
+    /// batch's part ([`Self::closing_export_start`]): the tiling weights ([`Self::tiling`]), then
+    /// each opening claim's point and value ([`Self::opening_claims`]).
     pub fn exports(&self) -> (Vec<u64>, Vec<usize>) {
         let mut words = Vec::new();
+        let push = |words: &mut Vec<u64>, x: &BinExt| words.extend(x.0.iter().map(|limb| limb.0));
         let mut starts = Vec::with_capacity(self.claims.len());
         for run in &self.claims {
             starts.push(words.len());
             for (point, value) in run {
-                for x in point.iter().chain([value]) {
-                    words.extend(x.0.iter().map(|limb| limb.0));
-                }
+                point.iter().chain([value]).for_each(|x| push(&mut words, x));
             }
         }
+        self.tiling.iter().for_each(|x| push(&mut words, x));
+        for (point, value) in &self.opening_claims {
+            point.iter().chain([value]).for_each(|x| push(&mut words, x));
+        }
         (words, starts)
+    }
+
+    /// The first word of the claim batch's part of the exports stream: past every run's part.
+    pub fn closing_export_start(&self) -> usize {
+        5 * self.claims.iter().flatten().map(|(point, _)| point.len() + 1).sum::<usize>()
     }
 
     /// The heap a book reads this trace from, as arena words (cell `c` is words `2c, 2c + 1`),
@@ -318,7 +348,8 @@ impl TransparentChild<'_> {
         self.program.record_binpcs_child(&self.statement, &self.policy, &self.proof)
     }
 
-    fn layout(&self) -> Result<dsig_slab::Layout, SemVmError> {
+    /// The child's plain table layout, as its verifier builds it from the proof's trace shape.
+    pub fn layout(&self) -> Result<dsig_slab::Layout, SemVmError> {
         self.program.build_plain_layout(&self.proof.trace_shape)
     }
 
@@ -377,7 +408,8 @@ impl TransparentChild<'_> {
             pending: 0,
             squeeze_pos: None,
         };
-        for c in [&trace.end, &trace.opening_start, &close] {
+        row(&trace.end, 0, trace.closing_export_start());
+        for c in [&trace.opening_start, &close] {
             row(c, 0, exports.len());
         }
 
@@ -399,6 +431,8 @@ impl TransparentChild<'_> {
         writeln!(shape, "squeeze_blocks {}", trace.squeezed.len()).unwrap();
         writeln!(shape, "calls {}", trace.calls.len()).unwrap();
         writeln!(shape, "export_words {}", exports.len()).unwrap();
+        let batch_vars = trace.opening_claims.first().map_or(0, |(point, _)| point.len());
+        writeln!(shape, "closing {} {batch_vars} {}", layout.bit_vars(), trace.tiling.len()).unwrap();
         let mut at = 0;
         for (name, words) in self.header_parts()? {
             writeln!(shape, "header {name} {at} {words}").unwrap();
@@ -431,340 +465,5 @@ impl TransparentChild<'_> {
         writeln!(shape, "trace_shape {:?}", self.proof.trace_shape).unwrap();
 
         Ok(vec![("header.txt", header), ("cursors.txt", cursors), ("calls.txt", calls), ("shape.txt", shape)])
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::collections::BTreeSet;
-    use std::path::PathBuf;
-    use std::sync::OnceLock;
-
-    use dsig_field::Duplex;
-
-    use super::*;
-
-    fn fixture() -> &'static (TransparentChild<'static>, TransparentChildTrace) {
-        static FIXTURE: OnceLock<(TransparentChild<'static>, TransparentChildTrace)> = OnceLock::new();
-        FIXTURE.get_or_init(|| {
-            let child = q22_leaf_child().unwrap();
-            let trace = child.record().unwrap();
-            (child, trace)
-        })
-    }
-
-    fn fixture_dir() -> PathBuf {
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("artifacts/sem_vm/transparent_q22")
-    }
-
-    /// A trace of a duplex driven directly: `ops` absorbs a word (`Some`) or draws one (`None`).
-    fn driven(ops: &[Option<u64>], align_at: &[usize]) -> TransparentChildTrace {
-        let cursor = |name: &str| RunCursor { name: name.into(), absorbed: 0, squeeze_blocks: 0, calls: 0, pending: 0, squeeze_pos: None };
-        let (_, tap) = with_duplex_tap(|| {
-            let mut d = Duplex::new();
-            for (i, op) in ops.iter().enumerate() {
-                if align_at.contains(&i) {
-                    d.align();
-                }
-                match op {
-                    Some(w) => d.absorb(*w),
-                    None => {
-                        d.draw();
-                    }
-                }
-            }
-            d.align();
-        });
-        TransparentChildTrace {
-            absorbed: tap.absorbed,
-            squeezed: tap.squeezed,
-            calls: tap.calls.iter().map(|c| (c.blk_len, c.is_squeeze)).collect(),
-            runs: Vec::new(),
-            claims: Vec::new(),
-            end: cursor("end"),
-            opening_start: cursor("opening_start"),
-            run_shapes: Vec::new(),
-        }
-    }
-
-    /// `replay` agrees with [`Duplex`] on a schedule with full blocks, a block boundary before a
-    /// draw, draws past one block, alignment with and without pending words, and trailing words;
-    /// it follows every absorbed word a draw comes after, every exposed word and the schedule.
-    #[test]
-    fn replay_agrees_with_the_duplex() {
-        let mut ops: Vec<Option<u64>> = Vec::new();
-        let mut next = 0x9e37_79b9_7f4a_7c15u64;
-        let mut absorb = |ops: &mut Vec<Option<u64>>, n: usize| {
-            for _ in 0..n {
-                next = next.wrapping_mul(0x2545_f491_4f6c_dd1d).wrapping_add(1);
-                ops.push(Some(next));
-            }
-        };
-        absorb(&mut ops, 5);
-        ops.push(None);
-        absorb(&mut ops, 16);
-        ops.push(None);
-        absorb(&mut ops, 37);
-        ops.extend([None; 40]);
-        absorb(&mut ops, 3);
-        let aligned = ops.len();
-        absorb(&mut ops, 16);
-        let aligned_at_boundary = ops.len();
-        absorb(&mut ops, 2);
-        ops.extend([None; 5]);
-        absorb(&mut ops, 7);
-
-        let trace = driven(&ops, &[aligned, aligned_at_boundary]);
-        assert_eq!(trace.absorbed.len(), ops.iter().flatten().count());
-        assert_eq!(trace.calls.iter().map(|c| c.0).sum::<usize>(), trace.absorbed.len());
-        assert!(trace.replay());
-
-        let followed = trace.absorbed.len() - 7;
-        for i in 0..trace.absorbed.len() {
-            let mut changed = trace.clone();
-            changed.absorbed[i] ^= 1 << (i % 64);
-            assert_eq!(changed.replay(), i >= followed, "absorbed word {i}");
-        }
-        for b in 0..trace.squeezed.len() {
-            for w in 0..DUPLEX_RATE {
-                let mut changed = trace.clone();
-                changed.squeezed[b][w] ^= 1;
-                assert!(!changed.replay(), "block {b} word {w}");
-            }
-        }
-        for i in 0..trace.calls.len() {
-            let mut changed = trace.clone();
-            changed.calls[i].1 ^= true;
-            assert!(!changed.replay(), "call {i}");
-        }
-        let mut short = trace.clone();
-        short.absorbed.pop();
-        assert!(!short.replay());
-        let mut long = trace.clone();
-        long.absorbed.push(0);
-        assert!(!long.replay());
-    }
-
-    /// Word `w` of a stream is half `w % 2` of cell `ptr + w / 2`, for each of the three
-    /// streams, whatever the parities of their lengths; no stream starts at cell 0.
-    #[test]
-    fn arena_streams_start_on_cells() {
-        for (n_abs, n_blocks, n_exp) in [(0, 0, 0), (1, 1, 1), (2, 2, 3), (5, 1, 0), (16, 3, 4)] {
-            let mut trace = driven(&[], &[]);
-            trace.absorbed = (0..n_abs).map(|i| 0x1000 + i as u64).collect();
-            trace.squeezed = (0..n_blocks).map(|b| core::array::from_fn(|w| 0x2000 + (17 * b + w) as u64)).collect();
-            let exports: Vec<u64> = (0..n_exp).map(|i| 0x3000 + i as u64).collect();
-            let (arena, descriptor) = trace.arena(&exports);
-            assert!(arena.len().is_multiple_of(2));
-            assert_eq!(arena[..2], [0, 0]);
-            let cell = |c: u64| [arena[2 * c as usize], arena[2 * c as usize + 1]];
-            let word = |ptr: u64, w: usize| cell(ptr + (w / 2) as u64)[w % 2];
-            let [absorbed, squeezed] = cell(descriptor);
-            let [exported, zero] = cell(descriptor + 1);
-            assert_eq!(zero, 0);
-            assert!(descriptor != 0 && absorbed > descriptor + 1 && squeezed >= absorbed && exported >= squeezed);
-            assert!(exported as usize * 2 + n_exp <= arena.len());
-            for (w, x) in trace.absorbed.iter().enumerate() {
-                assert_eq!(word(absorbed, w), *x);
-            }
-            for (w, x) in trace.squeezed.iter().flatten().enumerate() {
-                assert_eq!(word(squeezed, w), *x);
-            }
-            for (w, x) in exports.iter().enumerate() {
-                assert_eq!(word(exported, w), *x);
-            }
-        }
-    }
-
-    /// The recorded transcript of a real q22 RAM leaf is one duplex run; its runs are the
-    /// transparent verifier's, in its order, each starting at the run's counter word; the first
-    /// starts where the header ends.
-    #[test]
-    fn transparent_leaf_trace_replays() {
-        let (child, trace) = fixture();
-        let (exports, starts) = trace.exports();
-        let close = RunCursor {
-            name: "close".into(),
-            absorbed: trace.absorbed.len(),
-            squeeze_blocks: trace.squeezed.len(),
-            calls: trace.calls.len(),
-            pending: 0,
-            squeeze_pos: None,
-        };
-        let cursors: Vec<&RunCursor> = trace.runs.iter().chain([&trace.end, &trace.opening_start, &close]).collect();
-        eprintln!("{:<16} {:>9} {:>14} {:>7} {:>7} {:>11} {:>6}", "run", "absorbed", "squeeze_blocks", "calls", "pending", "squeeze_pos", "claims");
-        for (i, c) in cursors.iter().enumerate() {
-            eprintln!(
-                "{:<16} {:>9} {:>14} {:>7} {:>7} {:>11} {:>6}",
-                c.name,
-                c.absorbed,
-                c.squeeze_blocks,
-                c.calls,
-                c.pending,
-                c.squeeze_pos.map_or("-".to_string(), |p| p.to_string()),
-                trace.claims.get(i).map_or("-".to_string(), |c| c.len().to_string())
-            );
-        }
-        eprintln!(
-            "totals: {} absorbed words, {} squeeze blocks, {} calls, {} export words; proof {} bytes; last call {:?}",
-            trace.absorbed.len(),
-            trace.squeezed.len(),
-            trace.calls.len(),
-            exports.len(),
-            child.proof.to_bytes().len(),
-            trace.calls.last()
-        );
-
-        assert!(trace.replay());
-        let names: Vec<&str> = trace.runs.iter().map(|r| r.name.as_str()).collect();
-        assert_eq!(names, RUN_NAMES);
-        let header_words: usize = child.header_parts().unwrap().iter().map(|p| p.1).sum();
-        assert_eq!(trace.runs[0].absorbed, header_words);
-        assert_eq!(trace.absorbed[0], dsig_binfield::transcript::FORMAT_WORD);
-        for (i, run) in trace.runs.iter().enumerate() {
-            assert_eq!(trace.absorbed[run.absorbed], i as u64, "run {i} starts at its counter word");
-        }
-
-        for pair in cursors.windows(2) {
-            assert!(pair[0].absorbed <= pair[1].absorbed && pair[0].squeeze_blocks <= pair[1].squeeze_blocks && pair[0].calls <= pair[1].calls);
-        }
-        assert_eq!((trace.opening_start.pending, trace.opening_start.squeeze_pos), (0, None));
-        assert_eq!(trace.calls.iter().map(|c| c.0).sum::<usize>(), trace.absorbed.len());
-        assert_eq!(trace.calls.iter().filter(|c| c.1).count(), trace.squeezed.len());
-
-        let links: Vec<usize> = trace.run_shapes.iter().filter(|s| s.1 == "pointer_link").map(|s| s.0).collect();
-        let link_runs: Vec<usize> = (0..trace.runs.len())
-            .filter(|&i| ["arena_link", "hash_link", "exec_link", "wide_exec_link"].contains(&trace.runs[i].name.as_str()))
-            .collect();
-        assert_eq!(links, link_runs, "every pointer-link run has its shape, and no other run");
-
-        let bit_vars = child.layout().unwrap().bit_vars();
-        assert_eq!(trace.claims.len(), trace.runs.len());
-        assert!(trace.claims.iter().flatten().all(|(point, _)| point.len() == bit_vars));
-        let claims: usize = trace.claims.iter().map(Vec::len).sum();
-        assert_eq!(exports.len(), claims * 5 * (bit_vars + 1));
-        assert_eq!(starts.len(), trace.runs.len());
-    }
-
-    /// The q22 leaf's runs: its entry and regions, two field regions, the arena, call and two
-    /// carried-call links, the adjacent link, the in-place permutation, nine companion sponge
-    /// tables, the aligned link and the wiring. It has no sponge table of its own.
-    const RUN_NAMES: &[&str] = &[
-        "entry", "regions", "field", "field", "arena_link", "exec_link", "wide_exec_link", "wide_exec_link",
-        "adjacent_link", "perm", "companion", "companion", "companion", "companion", "companion", "companion",
-        "companion", "companion", "companion", "aligned_link", "wiring",
-    ];
-
-    /// `replay` follows the proof: a change of one absorbed word, in the header, in each run or
-    /// in the opening, leaves a trace that is no duplex run. And the recorder returns the native
-    /// verifier's error when that verifier returns one.
-    #[test]
-    fn transparent_leaf_trace_follows_the_proof() {
-        let (child, trace) = fixture();
-        // Words a draw comes after: those of every call up to the last drawing one.
-        let last_draw = trace.calls.iter().rposition(|c| c.1).unwrap();
-        let followed: usize = trace.calls[..=last_draw].iter().map(|c| c.0).sum();
-        let mut picks: BTreeSet<usize> = (0..followed).step_by(followed / 256 + 1).collect();
-        picks.extend(trace.runs.iter().map(|r| r.absorbed + 1));
-        picks.extend([trace.opening_start.absorbed, followed - 1]);
-        for i in picks {
-            let mut changed = trace.clone();
-            changed.absorbed[i] ^= 1 << (i % 64);
-            assert!(!changed.replay(), "absorbed word {i}");
-        }
-
-        let mut other = child.statement.clone();
-        other.arg0 ^= 1;
-        let native = child.program.verify(&other, &child.proof, &child.policy);
-        let recorded = child.program.record_binpcs_child(&other, &child.policy, &child.proof);
-        assert!(native.is_err());
-        assert_eq!(recorded.err(), native.err());
-    }
-
-    /// The committed fixture files are what the recorder produces now, and every
-    /// `<run> <family> <words>` line of the hand-kept `runs.txt` whose family the recorder knows
-    /// names a run of that family with exactly the words the recorder gives it.
-    #[test]
-    fn transparent_fixture_files_match() {
-        let (child, trace) = fixture();
-        for (name, text) in child.fixture_files(trace).unwrap() {
-            let path = fixture_dir().join(name);
-            let committed = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-            let line = committed.lines().zip(text.lines()).position(|(a, b)| a != b);
-            assert!(
-                committed == text,
-                "{name} differs from the recorder at line {:?}; rewrite with \
-                 `transparent_child_fixture dump <dir>`",
-                line.map(|l| l + 1)
-            );
-        }
-        let Ok(runs) = std::fs::read_to_string(fixture_dir().join("runs.txt")) else { return };
-        for line in runs.lines() {
-            let tokens: Vec<&str> = line.split_whitespace().collect();
-            let [run, family, words @ ..] = &tokens[..] else { continue };
-            if run.starts_with('#') || !trace.run_shapes.iter().any(|s| s.1 == *family) {
-                continue;
-            }
-            let run: usize = run.parse().unwrap_or_else(|e| panic!("runs.txt {line:?}: {e}"));
-            let words: Vec<u64> = words.iter().map(|w| number(w)).collect();
-            let recorded = trace.run_shapes.iter().find(|s| s.0 == run && s.1 == *family).map(|s| &s.2);
-            assert_eq!(recorded, Some(&words), "runs.txt line {line:?}");
-        }
-    }
-
-    fn number(token: &str) -> u64 {
-        match token.strip_prefix("0x") {
-            Some(hex) => u64::from_str_radix(hex, 16),
-            None => token.parse(),
-        }
-        .unwrap_or_else(|e| panic!("manifest number {token:?}: {e}"))
-    }
-
-    /// The Lean-emitted run regions accept the recorded trace and follow its absorbed words.
-    /// For each line `<selector> <run name> <first absorbed word> <one-past-last absorbed word>`
-    /// of `manifest.txt`: the book run with that selector ends `Ok` on the trace, and ends in a
-    /// trap when one bit of an absorbed word in the line's range is changed, at eight words
-    /// spread over the range. The book and the manifest are read when the test runs.
-    #[test]
-    #[ignore = "proves a q22 leaf and runs transparent_runs.sembook, which Lean emits"]
-    fn emitted_run_regions_follow_the_trace() {
-        let dir = fixture_dir();
-        let Ok(manifest) = std::fs::read_to_string(dir.join("manifest.txt")) else {
-            eprintln!("no {}: nothing was run", dir.join("manifest.txt").display());
-            return;
-        };
-        let book_path = dir.join("transparent_runs.sembook");
-        let book_bytes = std::fs::read(&book_path).unwrap_or_else(|e| panic!("{}: {e}", book_path.display()));
-        let book = SemVmProgram::from_lean_book_bytes(&book_bytes).unwrap();
-        let (_, trace) = fixture();
-        let exports = trace.exports().0;
-
-        let mut lines = 0;
-        let mut failures = Vec::new();
-        for (n, line) in manifest.lines().enumerate() {
-            let tokens: Vec<&str> = line.split_whitespace().collect();
-            if tokens.first().is_none_or(|t| t.starts_with('#')) {
-                continue;
-            }
-            let [selector, name, first, last] = tokens[..] else { panic!("manifest line {}: {line:?}", n + 1) };
-            let (selector, first, last) = (number(selector), number(first) as usize, number(last) as usize);
-            assert!(first < last && last <= trace.absorbed.len(), "manifest line {}: {line:?}", n + 1);
-            lines += 1;
-            match run_book_on_trace(&book, trace, &exports, selector) {
-                Ok(SemOutcome::Ok) => {}
-                other => failures.push(format!("line {} ({name}): the recorded trace ended {other:?}", n + 1)),
-            }
-            let words: BTreeSet<usize> = (0..8).map(|j| first + j * (last - first) / 8).collect();
-            for (j, w) in words.into_iter().enumerate() {
-                let mut changed = trace.clone();
-                changed.absorbed[w] ^= 1 << ((11 * j + w) % 64);
-                match run_book_on_trace(&book, &changed, &exports, selector) {
-                    Ok(SemOutcome::Trap) => {}
-                    other => failures.push(format!("line {} ({name}): with absorbed word {w} changed the run ended {other:?}", n + 1)),
-                }
-            }
-        }
-        eprintln!("{lines} manifest lines run, {} failures", failures.len());
-        assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 }

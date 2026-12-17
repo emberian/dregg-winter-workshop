@@ -227,6 +227,39 @@ impl AlignedLinkCo {
         self
     }
 
+    /// The shape a transparent verifier of this link reads, as the natural numbers
+    /// `PanZk.Zkvm.TransparentHash.parseAligned` takes; `None` for a link whose `bind` absorbs its
+    /// description (not [`Self::bound`]). A segment is `vars sel`, with `sel = offset >> vars` the
+    /// bits [`Layout::lift`] appends; a port's target has `entry_vars = lane_vars`:
+    ///
+    /// ```text
+    /// bit_vars hosts
+    ///   per host: seg lane_vars stride_vars ports
+    ///     per port: columns val_word.. target_seg slot_vars column..
+    /// ```
+    pub fn transparent_shape(&self, layout: &Layout) -> Option<Vec<u64>> {
+        if self.described {
+            return None;
+        }
+        let seg = |id: SegId| {
+            let s = &layout.segments()[id.0];
+            [s.vars as u64, (s.offset >> s.vars) as u64]
+        };
+        let mut out = vec![layout.bit_vars() as u64, self.hosts.len() as u64];
+        for h in &self.hosts {
+            out.extend(seg(h.seg));
+            out.extend([h.lane_vars as u64, h.stride_vars as u64, h.ports.len() as u64]);
+            for p in &h.ports {
+                out.push(p.val_words.len() as u64);
+                out.extend(p.val_words.iter().map(|&w| w as u64));
+                out.extend(seg(p.target.seg));
+                out.push(p.target.slot_vars as u64);
+                out.extend(p.target.columns.iter().map(|&c| c as u64));
+            }
+        }
+        Some(out)
+    }
+
     fn bind(&self, layout: &Layout, t: &mut PublicHeader<'_>) -> Result<(Vec<BinExt>, Vec<Vec<BinExt>>), AlignedLinkError> {
         self.check(layout)?;
         let mut desc: Vec<u64> = if self.described { vec![self.hosts.len() as u64] } else { Vec::new() };

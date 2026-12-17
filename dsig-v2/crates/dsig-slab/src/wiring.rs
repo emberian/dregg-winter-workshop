@@ -1868,6 +1868,61 @@ impl Wiring {
         GeneratedWiring { wiring: self, key }
     }
 
+    /// The parameters of the Lean verifier family `wiring` (`PanZk.Zkvm.TransparentWiring`) for
+    /// [`Coprocessor::verify_in`] on `layout`: `bit_vars`, the number of segments and each one's
+    /// `offset vars` (what [`cover`] reads), then the numbers [`Self::bind_explicit`] writes, in
+    /// its order: the nine list lengths, then every list's entries (a `fixed` bit as 0 or 1, a
+    /// subword constant unmasked, a word slice as `start_bit stride_words count values..`).
+    pub fn transparent_shape(&self, layout: &Layout) -> Vec<u64> {
+        let mut out = vec![layout.bit_vars() as u64, layout.segments().len() as u64];
+        for s in layout.segments() {
+            out.extend([s.offset as u64, s.vars as u64]);
+        }
+        out.extend(
+            [
+                self.equal.len(),
+                self.fixed.len(),
+                self.word_copies.len(),
+                self.fixed_words.len(),
+                self.subword_copies.len(),
+                self.subword_fixed.len(),
+                self.strided_copies.len(),
+                self.strided_zeros.len(),
+                self.fixed_word_slices.len(),
+            ]
+            .map(|n| n as u64),
+        );
+        for &(p, q) in &self.equal {
+            out.extend([p as u64, q as u64]);
+        }
+        for &(p, c) in &self.fixed {
+            out.extend([p as u64, u64::from(c)]);
+        }
+        for &(wp, wq) in &self.word_copies {
+            out.extend([wp as u64, wq as u64]);
+        }
+        for &(wp, v) in &self.fixed_words {
+            out.extend([wp as u64, v]);
+        }
+        for &(p, q, len) in &self.subword_copies {
+            out.extend([p as u64, q as u64, u64::from(len)]);
+        }
+        for &(p, v, len) in &self.subword_fixed {
+            out.extend([p as u64, v, u64::from(len)]);
+        }
+        for sc in &self.strided_copies {
+            out.extend([sc.src_bit, sc.src_stride, sc.dst_bit, sc.dst_stride, sc.count, sc.bit_width].map(|v| v as u64));
+        }
+        for sz in &self.strided_zeros {
+            out.extend([sz.start_bit, sz.stride, sz.count, sz.bit_width].map(|v| v as u64));
+        }
+        for fs in &self.fixed_word_slices {
+            out.extend([fs.start_bit as u64, fs.stride_words as u64, fs.values.len() as u64]);
+            out.extend(&fs.values);
+        }
+        out
+    }
+
     fn prove_bound(&self, recipe: Option<&[u8; 32]>, table: &Bits<'_>, _rng: &mut XofRng, tx: &mut Tx<'_>) -> Result<(WiringProof, Vec<Claim>), WiringError> {
         let n = table.layout.bit_vars();
         let ch = tx.bind_public_header(|h| self.weights_in(table.layout, h, recipe))?;
