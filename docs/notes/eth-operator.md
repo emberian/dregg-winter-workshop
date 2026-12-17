@@ -102,7 +102,11 @@ selected observer are trusted for this local service. The command
 requires the payer-authorized observer
 signature over the original reply time. The verifier checks the
 signed R1 query and receipt and recomputes the encrypted answer from
-the pinned model. The operator persists the response before
+the pinned model. Before releasing payment, the operator copies the
+request, receipt and signed observation into private deputy custody
+with file and directory syncs. A later retry may use that custody
+directory for `--capture` after the original ingress files are gone.
+The operator persists the response before
 crediting the exact voucher through its ordinary delivery program,
 then reconciles collection. A repeat after settlement checks the
 original claim and chain receipt without sending a transaction.

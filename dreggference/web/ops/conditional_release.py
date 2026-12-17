@@ -377,6 +377,19 @@ def bounded_json(path, limit):
         raise Refused from None
 
 
+def retain_evidence(custody, request, receipt, observation):
+    """Keep the evidence needed to verify a paid release after ingress loss."""
+    with locked(custody):
+        for name, value in (("request.json", request), ("receipt.json", receipt),
+                            ("observation.json", observation)):
+            data = json.dumps(value, sort_keys=True, separators=(",", ":")).encode()
+            path = custody / name
+            if path.exists():
+                require(path.read_bytes() == data)
+            else:
+                atomic(path, data)
+
+
 def approved_verifier(root, path):
     pin = read_json(Path(root) / "conditional-verifier.json")
     require(type(pin) is dict and pin.keys() == {"sha256"})
@@ -458,10 +471,16 @@ async def resume_conditional(service, custody, capture, verifier, eth):
         "max_slot_skew": 64, "security": 80, "crs_seed": config["crs_seed"]}
     with tempfile.TemporaryDirectory(dir=service.root) as tmp:
         pin_path = Path(tmp) / "pins.json"
+        request_path = Path(tmp) / "request.json"
+        receipt_path = Path(tmp) / "receipt.json"
         pin_path.write_text(json.dumps(verifier_pins, sort_keys=True))
         pin_path.chmod(0o600)
+        request_path.write_text(json.dumps(request, sort_keys=True))
+        receipt_path.write_text(json.dumps(receipt, sort_keys=True))
+        request_path.chmod(0o600)
+        receipt_path.chmod(0o600)
         checked = subprocess.run(
-            [verifier, "verify", capture / "request.json", capture / "receipt.json",
+            [verifier, "verify", request_path, receipt_path,
              pin_path, service.model], capture_output=True, timeout=90)
     require(checked.returncode == 0 and len(checked.stdout) < 4096)
     report = json.loads(checked.stdout)
@@ -471,6 +490,14 @@ async def resume_conditional(service, custody, capture, verifier, eth):
             and report.get("seq") == seq and report.get("matrix") == seq - 1)
     st = verifier.stat()
     require(verifier_file == (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns))
+    current_latest = await service.bank.lease(channel, "latest")
+    current_safe = await service.bank.lease(channel, service.bank.safe)
+    require(current_latest == current_safe
+            and current_safe[:5] == safe[:5]
+            and current_safe.closed == safe.closed
+            and current_safe.paid == safe.paid)
+    if not closed:
+        require(not current_safe.refunded and __import__("time").time() < body["deadline"])
 
     def accepted(outstanding, original_request, original_response):
         require(outstanding == body and original_request == request_bytes
@@ -481,6 +508,7 @@ async def resume_conditional(service, custody, capture, verifier, eth):
             "session": body["session"], "worker": body["worker"],
             "model_sha256": body["model_sha256"]}
 
+    retain_evidence(custody, request, receipt, observation)
     released = publish(custody, request_bytes, response, accepted)
     require(released == voucher == release(custody))
     service.lease = safe
@@ -508,6 +536,9 @@ async def resume_conditional(service, custody, capture, verifier, eth):
             return True
 
     async with service.job:
+        if not closed:
+            current = await service.bank.lease(channel, service.bank.safe)
+            require(current == safe and __import__("time").time() < body["deadline"])
         if not credited(worker_dir, body):
             require((worker_dir / "credit").read_bytes()
                     == channel + bytes([body["tick"] - 1]))

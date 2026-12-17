@@ -10,6 +10,21 @@ import conditional_release as c
 
 
 class ConditionalRelease(unittest.TestCase):
+    def test_retained_capture_is_complete_and_immutable(self):
+        with tempfile.TemporaryDirectory() as temp:
+            custody = Path(temp) / "custody"
+            custody.mkdir(mode=0o700)
+            request, receipt, observation = ({"qauth_wire_hex": "aa"},
+                                             {"response_wire_hex": "bb"},
+                                             {"observed_slot": 500})
+            c.retain_evidence(custody, request, receipt, observation)
+            self.assertEqual(c.bounded_json(custody / "request.json", 4096), request)
+            self.assertEqual(c.bounded_json(custody / "receipt.json", 4096), receipt)
+            self.assertEqual(c.bounded_json(custody / "observation.json", 4096), observation)
+            c.retain_evidence(custody, request, receipt, observation)
+            with self.assertRaises(c.Refused):
+                c.retain_evidence(custody, request, receipt, {"observed_slot": 501})
+
     def test_paid_refund_keeps_original_receipt_authority(self):
         sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "scripts"))
         from test_conditional_mandate import Mandate
