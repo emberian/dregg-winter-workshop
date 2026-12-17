@@ -1,97 +1,98 @@
-#!/usr/bin/env python3
-"""Advance a projected twelve-call journal with four new payments per receipt."""
-import argparse
-import os
-from pathlib import Path
-import shutil
-import struct
-import subprocess
-import tempfile
+#!/bin/sh
+# Run the Rust payment proof with separate issuers and receivers.
+set -eu
+usage() {
+    echo "usage: $0 CYCLE_WORK PROJECTED_JOURNAL [--steps N] [--negative] [--journal]" >&2
+    exit 2
+}
+[ "$#" -ge 2 ] || usage
+binary="$(cd "$(dirname "$1")" && pwd)/$(basename "$1")"
+fixture=$(cd "$2" && pwd)
+shift 2
+steps=2 negative=no publish=no
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --steps) [ "$#" -ge 2 ] || usage; steps=$2; shift 2 ;;
+        --negative) negative=yes; shift ;;
+        --journal) publish=yes; shift ;;
+        *) usage ;;
+    esac
+done
+case "$steps" in ''|*[!0-9]*) usage ;; esac
+[ -x "$binary" ] && [ "$steps" -ge 2 ] || usage
+export DSIG_THREADS=2 RAYON_NUM_THREADS=2
+out=$(mktemp -d "${TMPDIR:-/tmp}/sheetpan-cycle-work.XXXXXXXX")
+echo "Artifacts in $out"
 
+prepare_checkpoint() {
+    mkdir "$1"
+    cp "$fixture/checkpoint/image" "$1/image"
+    cp "$fixture/checkpoint/pin" "$1/checkpoint-pin"
+}
 
-def account(receipt, count):
-    wire = receipt.read_bytes()
-    if len(wire) != 334_632:
-        raise ValueError("wrong payment frame length")
-    size, = struct.unpack_from("<Q", wire)
-    if not 16 <= size <= len(wire) - 8 or any(wire[8 + size:]):
-        raise ValueError("noncanonical payment frame")
-    packet = wire[8:8 + size]
-    # Header and one non-tip output, balances, latest operations and
-    # history, then two original
-    # anchor coordinates and the fixed-width claim. No intermediate proofs.
-    offset = 16 + 32 + 120 + (207 + 151 + 224) * 40
-    if (packet[:16] != struct.pack("<8sQ", b"SCW1", count)
-            or packet[offset:offset + 8] != b"SFP1" + bytes(4)):
-        raise ValueError("unexpected evolving cycle frame")
-    offset += 8
-    sizes = []
-    for _ in range(4):
-        size, = struct.unpack_from("<Q", packet, offset)
-        sizes.append(size)
-        offset += 8 + size
-    if offset != len(packet):
-        raise ValueError("trailing or missing proof data")
-    return len(wire), sizes
+derive_pin() (
+    kind=$1
+    prepare_checkpoint "$out/$kind-pin"
+    cd "$out/$kind-pin"
+    cp "$fixture/checkpoint/first" first
+    "$binary" pin 0 "$kind"
+)
 
+issue() (
+    kind=$1 count=$2 child=$3
+    mkdir "$out/$kind-$count-issuer"
+    cd "$out/$kind-$count-issuer"
+    cp "$child" child
+    "$binary" issue "$count" "$kind"
+)
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("binary", type=Path, help="compiled cycle_work example")
-    parser.add_argument("run", type=Path, help="check-folded-journal --project artifact directory")
-    parser.add_argument("--steps", type=int, default=2, help="number of four-payment successors")
-    parser.add_argument("--negative", action="store_true",
-                        help="also consume a detached projected history and issue a zero-amount payment")
-    args = parser.parse_args()
-    if not 2 <= args.steps < 2**32:
-        parser.error("use at least two successors to cover the step self-edge")
-    source = args.run / "anchor" / "projected"
-    detached = args.run / "disconnected" / "reject-detached" / "projected"
-    if args.negative and not detached.is_file():
-        parser.error("--negative requires a journal run with --project --negative")
-    binary = args.binary.resolve(strict=True)
-    root = Path(tempfile.mkdtemp(prefix="sheetpan-cycle-work-"))
-    print("Artifacts in", root, flush=True)
-    env = dict(os.environ, DSIG_THREADS="2", RAYON_NUM_THREADS="2", LEAN_NUM_THREADS="2")
+decide() (
+    kind=$1 count=$2 trust=$3
+    mkdir "$out/$kind-$count-receiver"
+    cd "$out/$kind-$count-receiver"
+    cp "$out/$kind-$count-issuer/candidate" candidate
+    cp "$out/$trust-pin/pin" pin
+    "$binary" check "$count" "$kind"
+)
 
-    def run(role, branch, count, **inputs):
-        folder = root / f"{branch}-{count}-{role}"
-        folder.mkdir()
-        for name, path in inputs.items():
-            shutil.copyfile(path, folder / name.replace("_", "-"))
-        subprocess.run([binary, role, str(count), branch], cwd=folder, env=env, check=True)
-        return folder
+derive_pin live
+issue live 0 "$fixture/anchor/projected"
+count=1
+while [ "$count" -le "$steps" ]; do
+    issue live "$count" "$out/live-$((count - 1))-issuer/candidate"
+    count=$((count + 1))
+done
+# Check the latest receipt first, then the earlier controls separately.
+decide live "$steps" live
+count=0
+while [ "$count" -lt "$steps" ]; do
+    decide live "$count" live
+    count=$((count + 1))
+done
+(cd "$out/live-0-issuer" && "$binary" reference 0 live)
 
-    def pin(branch):
-        return run("pin", branch, 0, first=args.run / "checkpoint" / "first",
-                   checkpoint_pin=args.run / "checkpoint" / "pin") / "pin"
+if [ "$negative" = yes ]; then
+    for kind in zero reordered; do
+        issue "$kind" 1 "$out/live-0-issuer/candidate"
+        decide "$kind" 1 live
+    done
+    for kind in anchor-balance anchor-history; do
+        issue "$kind" 0 "$fixture/anchor/projected"
+        decide "$kind" 0 live
+    done
+    derive_pin detached
+    issue detached 0 "$fixture/disconnected/reject-detached/projected"
+    issue detached 1 "$out/detached-0-issuer/candidate"
+    decide detached 1 detached
+    decide detached 0 detached
+    (cd "$out/detached-0-issuer" && "$binary" reference 0 detached)
+fi
 
-    def chain(branch, child, first, last, trusted):
-        # Give every issuer just one prior, before any decision on it.
-        issued = {}
-        for count in range(first, last + 1):
-            child = run("issue", branch, count, child=child) / "candidate"
-            issued[count] = child
-        fixed = None
-        for count, candidate in issued.items():
-            # Only the independent pin, local expected count and latest
-            # candidate enter this process. The program supplies the request.
-            run("check", branch, count, pin=trusted, candidate=candidate)
-            size, parts = account(candidate, count)
-            if fixed is not None and parts[:3] != fixed:
-                raise ValueError("changed reduction shape")
-            fixed = parts[:3]
-            print(branch, count, size, "bytes, hash/lookup/unified/opening", *parts, flush=True)
-        return issued
-
-    trusted = pin("live")
-    live = chain("live", source, 0, args.steps, trusted)
-    run("reference", "live", 0, child=source)
-    if args.negative:
-        chain("zero", live[0], 1, 1, trusted)
-        chain("detached", detached, 0, 1, pin("detached"))
-        run("reference", "detached", 0, child=detached)
-
-
-if __name__ == "__main__":
-    main()
+if [ "$publish" = yes ]; then
+    prepare_checkpoint "$out/order"
+    (cd "$out/order" && "$binary" order "$steps")
+    prepare_checkpoint "$out/journal"
+    cp "$out/order/order" "$out/order/order-pin" "$out/journal/"
+    cp "$out/live-$steps-receiver/candidate" "$out/journal/"
+    (cd "$out/journal" && "$binary" journal "$steps")
+fi
