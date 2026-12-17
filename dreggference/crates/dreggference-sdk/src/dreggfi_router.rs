@@ -329,6 +329,26 @@ pub struct ChainShieldedPool {
     published_memos: Vec<Vec<u8>>,
 }
 
+/// The refusal an admission code of D12Room.credit64 or D12Room.debit64
+/// names; zero admits. The codes and their order are listed in D12Room.lean.
+fn admitted(code: u8) -> Result<(), DreggFiRouterError> {
+    use DreggFiRouterError as E;
+    Err(match code {
+        0 => return Ok(()),
+        1 => E::InvalidConfig("credited amount must be positive"),
+        2 => E::TamperDetected("spend statement pool_scope does not match this pool".into()),
+        3 => Pool5Error::UnknownRoot.into(),
+        4 => Pool5Error::ZeroNullifier.into(),
+        5 => Pool5Error::DuplicateNullifier.into(),
+        6 => Pool5Error::NullifierAlreadySpent.into(),
+        7 => Pool5Error::PoolFull.into(),
+        8 => Pool5Error::InsufficientVaultFunds.into(),
+        9 => Pool5Error::ZeroLeaf.into(),
+        10 => Pool5Error::Overflow.into(),
+        _ => E::InvalidConfig("unknown ledger admission code"),
+    })
+}
+
 impl ChainShieldedPool {
     /// Initialize an empty depth-`depth` (`1..=12`) 4-ary `TurboSHAKE256` shielded pool.
     pub fn new(chain: ChainDomain, depth: usize) -> Result<Self, DreggFiRouterError> {
@@ -468,27 +488,23 @@ impl ChainShieldedPool {
         self.published_memos.push(envelope_bytes);
     }
 
+    /// Positions of this pool's tree, `1 << (2 * depth)`.
+    fn capacity(&self) -> u64 {
+        1u64 << (2 * self.tree.depth())
+    }
+
     /// Atomically deposit public funds into this chain's shielded vault and insert the `135 B` note.
-    /// Prevalidates amount, vault overflow, and tree capacity before any mutation so `Err` leaves
-    /// the pool byte-for-byte unchanged.
+    /// D12Room.credit64 admits the amount, the tree capacity and the vault balance before any
+    /// mutation, so `Err` leaves the pool byte-for-byte unchanged.
     pub fn deposit_note(
         &mut self,
         note: DrgPool5Note,
     ) -> Result<(u32, [u8; 32]), DreggFiRouterError> {
-        if note.amount == 0 {
-            return Err(DreggFiRouterError::InvalidConfig(
-                "deposit note amount must be positive",
-            ));
-        }
-        let capacity = 1u64 << (2 * self.tree.depth());
-        if u64::from(self.tree.len()) + 1 > capacity {
-            return Err(Pool5Error::PoolFull.into());
-        }
-        let cur_bal = self.vault_balance(&note.asset_id);
-        let new_bal = cur_bal.checked_add(note.amount).ok_or(Pool5Error::Overflow)?;
+        let bal = self.vault_balance(&note.asset_id);
+        admitted(ledger::credit_code(self.tree.len(), self.capacity(), 1, bal, note.amount))?;
         let cm = note.commitment();
         let (leaf_idx, new_root) = self.tree.insert(cm).ok_or(Pool5Error::PoolFull)?;
-        self.vault_balances.insert(note.asset_id, new_bal);
+        self.vault_balances.insert(note.asset_id, bal + note.amount);
         self.leaf_commitments.push(cm);
         self.record_root(self.tree.len(), new_root);
         Ok((leaf_idx, new_root))
@@ -578,6 +594,21 @@ impl ChainShieldedPool {
         }
         dsig_solana_wire::prover::verify_solana_slab_host_min_tier(vk, proof, min_tier)
             .map_err(|e| DreggFiRouterError::RelayerRejected(format!("{e:?}")))?;
+        self.apply_verified_payword(stmt, envelopes)
+    }
+
+    /// The ledger effect of a PayWord settlement whose proof, binding and
+    /// envelope framing `settle_payword` has already checked: burn the
+    /// channel, append its nonzero outputs (refund last), index the refund
+    /// and store the envelopes.
+    fn apply_verified_payword(
+        &mut self,
+        stmt: &dreggference_wire::pool5_payword::Pool5PayWordSettlePublic,
+        envelopes: Vec<Vec<u8>>,
+    ) -> Result<(u32, usize), DreggFiRouterError> {
+        let pay = stmt.payee_proceeds_cm;
+        let refund = stmt.payer_refund_cm;
+        let n = usize::from(pay != [0; 32]) + usize::from(refund != [0; 32]);
         let first = self.tree.len();
         if n == 1 {
             // The mode check above requires at least one output.
@@ -607,42 +638,21 @@ impl ChainShieldedPool {
         pub_out: u64,
         outputs: [[u8; 32]; N],
     ) -> Result<([u32; N], [u8; 32]), DreggFiRouterError> {
-        if !ct_eq_32(&scope, &self.pool_scope) {
-            return Err(DreggFiRouterError::TamperDetected(
-                "spend statement pool_scope does not match this pool".into(),
-            ));
-        }
-        if !self.is_known_root(&root) {
-            return Err(Pool5Error::UnknownRoot.into());
-        }
-        if nullifiers.contains(&[0; 32]) {
-            return Err(Pool5Error::ZeroNullifier.into());
-        }
-        if nullifiers.iter().enumerate().any(|(i, nf)| nullifiers[..i].contains(nf)) {
-            return Err(Pool5Error::DuplicateNullifier.into());
-        }
-        if nullifiers.iter().any(|nf| self.spent_nullifiers.contains(nf)) {
-            return Err(Pool5Error::NullifierAlreadySpent.into());
-        }
-        let new_bal = if pub_out > 0 {
-            Some(
-                self.vault_balance(&asset)
-                    .checked_sub(pub_out)
-                    .ok_or(Pool5Error::InsufficientVaultFunds)?,
-            )
-        } else {
-            None
+        let facts = ledger::Facts {
+            scope: ct_eq_32(&scope, &self.pool_scope),
+            root: self.is_known_root(&root),
+            nonzero: !nullifiers.contains(&[0; 32]),
+            distinct: !nullifiers
+                .iter()
+                .enumerate()
+                .any(|(i, nf)| nullifiers[..i].contains(nf)),
+            unspent: !nullifiers.iter().any(|nf| self.spent_nullifiers.contains(nf)),
+            cms: !outputs.contains(&[0; 32]),
         };
-        let capacity = 1u64 << (2 * self.tree.depth());
-        if u64::from(self.tree.len()) + N as u64 > capacity {
-            return Err(Pool5Error::PoolFull.into());
-        }
-
-        if outputs.contains(&[0; 32]) {
-            return Err(Pool5Error::ZeroLeaf.into());
-        }
-        if let Some(bal) = new_bal {
-            self.vault_balances.insert(asset, bal);
+        let bal = self.vault_balance(&asset);
+        admitted(ledger::debit_code(facts, self.tree.len(), self.capacity(), N, bal, pub_out))?;
+        if pub_out > 0 {
+            self.vault_balances.insert(asset, bal - pub_out);
         }
         self.spent_nullifiers.extend(nullifiers);
         let mut indices = [0u32; N];
@@ -666,24 +676,18 @@ impl ChainShieldedPool {
         sold_amount: u64,
         remainder_note: Option<DrgPool5Note>,
     ) -> Result<(Option<u32>, [u8; 32]), DreggFiRouterError> {
-        if !self.is_known_root(pool_root) {
-            return Err(Pool5Error::UnknownRoot.into());
-        }
-        if nullifier == [0u8; 32] {
-            return Err(Pool5Error::ZeroNullifier.into());
-        }
-        if self.spent_nullifiers.contains(&nullifier) {
-            return Err(Pool5Error::NullifierAlreadySpent.into());
-        }
-        let capacity = 1u64 << (2 * self.tree.depth());
-        if remainder_note.is_some() && u64::from(self.tree.len()) + 1 > capacity {
-            return Err(Pool5Error::PoolFull.into());
-        }
-        let cur_bal = self.vault_balance(sell_asset);
-        let new_bal = cur_bal
-            .checked_sub(sold_amount)
-            .ok_or(Pool5Error::InsufficientVaultFunds)?;
-        self.vault_balances.insert(*sell_asset, new_bal);
+        let facts = ledger::Facts {
+            scope: true,
+            root: self.is_known_root(pool_root),
+            nonzero: nullifier != [0u8; 32],
+            distinct: true,
+            unspent: !self.spent_nullifiers.contains(&nullifier),
+            cms: true,
+        };
+        let n = usize::from(remainder_note.is_some());
+        let bal = self.vault_balance(sell_asset);
+        admitted(ledger::debit_code(facts, self.tree.len(), self.capacity(), n, bal, sold_amount))?;
+        self.vault_balances.insert(*sell_asset, bal - sold_amount);
         self.spent_nullifiers.insert(nullifier);
         let rem_idx = if let Some(rem) = remainder_note {
             let cm = rem.commitment();
@@ -785,8 +789,10 @@ impl ChainShieldedPool {
     }
 
     /// Atomically credit incoming settlement proceeds into this chain's shielded vault and insert
-    /// all bucketed shielded output notes. Prevalidates every note, overflow, and remaining tree
-    /// capacity before any mutation so `Err` leaves the pool byte-for-byte unchanged.
+    /// all bucketed shielded output notes. The loop below is D12Ledger.notesCode (each note of
+    /// this asset, positive, with a `u64` running total); D12Room.credit64 then admits the total,
+    /// the tree capacity and the vault balance. Nothing changes before both pass, so `Err` leaves
+    /// the pool byte-for-byte unchanged. A credit of no notes is refused, as the Lean ledger does.
     pub fn settle_shielded_proceeds(
         &mut self,
         buy_asset: &[u8; 32],
@@ -799,24 +805,16 @@ impl ChainShieldedPool {
             }
             if note.amount == 0 {
                 return Err(DreggFiRouterError::InvalidConfig(
-                    "proceeds note amount must be positive",
+                    "credited amount must be positive",
                 ));
             }
             total = total.checked_add(note.amount).ok_or(Pool5Error::Overflow)?;
         }
-        let capacity = 1u64 << (2 * self.tree.depth());
-        let needed = u64::try_from(notes.len()).map_err(|_| Pool5Error::PoolFull)?;
-        let next_len = u64::from(self.tree.len())
-            .checked_add(needed)
-            .ok_or(Pool5Error::PoolFull)?;
-        if next_len > capacity {
-            return Err(Pool5Error::PoolFull.into());
-        }
-        let cur_bal = self.vault_balance(buy_asset);
-        let new_bal = cur_bal.checked_add(total).ok_or(Pool5Error::Overflow)?;
+        let bal = self.vault_balance(buy_asset);
+        admitted(ledger::credit_code(self.tree.len(), self.capacity(), notes.len(), bal, total))?;
 
         // Commit all notes & balance atomically after full prevalidation.
-        self.vault_balances.insert(*buy_asset, new_bal);
+        self.vault_balances.insert(*buy_asset, bal + total);
         let mut inserted = Vec::with_capacity(notes.len());
         for &note in notes {
             let cm = note.commitment();
