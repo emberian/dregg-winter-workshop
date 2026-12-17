@@ -8,7 +8,11 @@
 //! `prod_final = eq(tau_i, r_i) * Π prod_finals`,
 //! `oh_final = (eq(tau_m, z_m) + Π tau_m Π z_m) * eq(tau_i2, z_i) * hot`, and
 //! the indicator target is `Σ_k gamma^k x_k` over the seven product and six
-//! one-hot finals.
+//! one-hot finals. `Dsig.Sheetpan.BsSound.verifies` states that with the
+//! transcript recorded where the parameters point and the round chains
+//! reducing to the final cells, the Lean model of `verify`
+//! (`Dsig.Spine.BinExtShout.verify`) accepts and returns the obligation
+//! those cells hold.
 use super::standard_unified::{SEGMENT_VARS, Slots};
 use crate::lean_piece::{BS, Template, consts};
 use crate::unified::UnifiedStepSpec;

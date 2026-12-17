@@ -1,5 +1,6 @@
 import Dsig.Sheetpan.Gates
 import Dsig.Sheetpan.RegionSem
+import Dsig.Spine.Sumcheck
 
 /-!
 # `Dsig.Sheetpan.GatesSound`: what the rows of `Dsig.Sheetpan.Gates` state
@@ -45,6 +46,16 @@ theorem hornerEval_append (g y : F) : ∀ xs : List F,
   | x :: xs => by
     simp only [List.cons_append, hornerEval, List.reverse_cons, List.foldl_append, List.foldl_cons,
       List.foldl_nil, hornerEval_append g y xs]; grind
+
+/-- In characteristic two, `poly::eq_eval` (`Sumcheck.eqEval`) is `eqProd 1`. -/
+theorem eqEval_eq (h2 : ∀ x : F, x + x = 0) : ∀ xs ys : List F,
+    Dsig.Spine.Sumcheck.eqEval xs ys = eqProd 1 xs ys
+  | x :: xs, y :: ys => by
+    rw [Dsig.Spine.Sumcheck.eqEval, eqProd, eqEval_eq h2 xs ys]
+    have := h2 x; have := h2 y; have := h2 (x * y)
+    congr 1; grind
+  | [], _ => by simp [Dsig.Spine.Sumcheck.eqEval, eqProd]
+  | _ :: _, [] => by simp [Dsig.Spine.Sumcheck.eqEval, eqProd]
 
 end spec
 

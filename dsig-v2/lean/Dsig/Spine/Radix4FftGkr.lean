@@ -1,4 +1,5 @@
 import Dsig.Spine.BinPcsVerify
+import Dsig.Spine.Sumcheck
 
 /-!
 # `Dsig.Spine.Radix4FftGkr`: the transparent radix-four FFT-GKR verifier
@@ -82,11 +83,6 @@ def chain : F → List (F × F × F × F) → List F → F
   | claim, m :: ms, r :: rs => chain (roundNext claim m r) ms rs
   | claim, _, _ => claim
 
-/-- `dsig_field::poly::eq_eval`: `Π (1 - x - y + 2 x y)`. -/
-def eqEval : List F → List F → F
-  | x :: xs, y :: ys => (1 - x - y + x * y + x * y) * eqEval xs ys
-  | _, _ => 1
-
 /-- `xs.enumerate().fold(acc, |acc, (u, x)| acc + x * B(j + u))`. -/
 def interp (B : Nat → F) : Nat → List F → F → F
   | _, [], acc => acc
@@ -105,7 +101,7 @@ def layerRhs (emb : GF2_64 → F) (subs : BinPcsVerify.Subspaces) (step0 : Nat) 
   let bU1 := bVal + rU1
   let aU1k := aVal + u1k
   let c11 := aVal * bU1 + u1k * (bVal + 1)
-  let eq := eqEval rJ rho
+  let eq := Sumcheck.eqEval rJ rho
   v.1 * eq + v.2.1 * (bU1 * eq) + v.2.2.1 * (aU1k * eq) + v.2.2.2 * (c11 * eq)
 
 /-- The next layer's claim from the finals and the two betas. -/

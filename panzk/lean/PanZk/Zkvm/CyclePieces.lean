@@ -121,4 +121,40 @@ theorem bs_finals (ps : List Nat) (seg : Nat → Seg) (h : (Bs.template.piece ps
       GatesSound.hornerEval (pv 6) ((Bs.prodFinals ++ Bs.ohFinals).map v) :=
   BsSound.finals reading_lawful seg rfl h
 
+/-- `Field::domain_node` of `BinExt`: `from_gf64(GF2_64(i))`. -/
+def node (i : Nat) : E := BinExt320.ofWords i 0 0 0 0
+
+/-- **The BinExtShout finals of a registered SFR2 key finish
+    `BinExtShoutSpec::verify`, over `BinExt320`.** Any table that satisfies
+    `Bs.template` at parameter words `ps`, with a proof's transcript recorded
+    where the parameter words point and its three round chains reducing to
+    the final cells, makes `BinExtShout.verify` (at `BinExt`'s nodes and
+    inverse) accept and return the obligation those cells hold.
+    `BsSound.verifies` names who discharges each hypothesis. -/
+theorem bs_verifies (ps : List Nat) (seg : Nat → Seg) (h : (Bs.template.piece ps).Holds reading seg)
+    (pf : Dsig.Spine.BinExtShout.Proof E) (ch : Nat → E)
+    (ht : pf.tVal = GatesSound.pv reading (seg 0) ps 0) (he : pf.eVal = GatesSound.pv reading (seg 0) ps 1)
+    (hpf : pf.prodFinals = Bs.prodFinals.map (GatesSound.V reading (seg 0) ps))
+    (hoh : ∀ i : Fin 6, pf.ohFinals i = GatesSound.pv reading (seg 0) ps (14 + i))
+    (htauI : Bs.tauI.map (GatesSound.V reading (seg 0) ps) = Dsig.Spine.BinExtShout.draws ch 0 10)
+    (hrI : Bs.rI.map (GatesSound.V reading (seg 0) ps) = Dsig.Spine.BinExtShout.draws ch 24 10)
+    (htauM : Bs.tauM.map (GatesSound.V reading (seg 0) ps) = Dsig.Spine.BinExtShout.draws ch 34 3)
+    (htauI2 : Bs.tauI2.map (GatesSound.V reading (seg 0) ps) = Dsig.Spine.BinExtShout.draws ch 37 10)
+    (hz : (Bs.zM ++ Bs.zI).map (GatesSound.V reading (seg 0) ps) = Dsig.Spine.BinExtShout.draws ch 48 13)
+    (hbeta : GatesSound.pv reading (seg 0) ps 5 = ch 47) (hgamma : GatesSound.pv reading (seg 0) ps 6 = ch 61)
+    (hk : (Dsig.Spine.Sumcheck.verifyQuad pf.read pf.kRounds 14 ch 10).map (·.2) =
+      some (GatesSound.pv reading (seg 0) ps 2))
+    (hprod : (Dsig.Spine.Sumcheck.verifyRounds node BinExt320.inv pf.eVal pf.prodRounds 10 8 ch 24).map (·.2) =
+      some (GatesSound.pv reading (seg 0) ps 3))
+    (hoh' : (Dsig.Spine.Sumcheck.verifyRounds node BinExt320.inv 0 pf.ohRounds 13 3 ch 48).map (·.2) =
+      some (GatesSound.pv reading (seg 0) ps 4)) :
+    Dsig.Spine.BinExtShout.verify node BinExt320.inv BsSound.spec ch pf = some
+      { tauI := Bs.tauI.map (GatesSound.V reading (seg 0) ps), rK := Dsig.Spine.BinExtShout.draws ch 10 14,
+        rI := Bs.rI.map (GatesSound.V reading (seg 0) ps), zM := Bs.zM.map (GatesSound.V reading (seg 0) ps),
+        zI := Bs.zI.map (GatesSound.V reading (seg 0) ps), gammaInd := GatesSound.pv reading (seg 0) ps 6,
+        read := pf.read, tVal := GatesSound.pv reading (seg 0) ps 0,
+        indTarget := GatesSound.X reading (seg 0) Bs.indTarget } :=
+  BsSound.verifies reading_lawful gates_one seg rfl h node BinExt320.inv pf ch ht he hpf hoh htauI hrI htauM
+    htauI2 hz hbeta hgamma hk hprod hoh'
+
 end PanZk.Zkvm.CyclePieces
