@@ -429,6 +429,7 @@ fn verify_child<'a>(
         input,
     } = *child;
     let names = successor::SLOTS.get(slot).ok_or("no such child slot")?;
+    let exposed = spec.dynamic_positions.len();
     let (size, mut public) = packed_header(child, &digest, pins);
     let header = public.len();
     let compact = matches!(child.pcs.bit_vars, 27 | 28);
@@ -620,6 +621,13 @@ fn verify_child<'a>(
             spec.dynamic_positions.extend(at..at + 5);
         }
         append_query(&mut public, &coords, [correction, weight]);
+    }
+    if slot != 0 {
+        // Only the first child's statement positions become this key's
+        // statement. A further child's words stay internal: its head is
+        // linked to the gate, its carry to its line segment, and its
+        // state and digest to the join program.
+        spec.dynamic_positions.truncate(exposed);
     }
     Ok(Verified {
         ports,
