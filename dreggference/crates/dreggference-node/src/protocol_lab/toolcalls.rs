@@ -96,7 +96,9 @@ impl Lab {
         }
         let stand_in = StandIn::new(STAND_IN_HOST, STAND_IN_RESPONSE);
         let stand_in_root = stand_in.root.clone();
-        let witness = PqtlsnWitness { connect: Box::new(stand_in.connector()), roots: vec![stand_in_root.clone()], now_unix: Box::new(now_unix) };
+        let witness = PqtlsnWitness { connect: Box::new(stand_in.connector()), roots: vec![stand_in_root.clone()], now_unix: Box::new(now_unix),
+            seat: PqtlsnWitness::seat_from_seed(&dregg_toolcall::keccak(b"dregg.lab.toolcalls.seat.v1", &[])),
+        };
         let mut desk = ToolDesk::new(broker, HOST_ID, Box::new(witness));
         let owner = PrincipalGenesis::of_key(b.member_key(OWNER).ok_or("the bench has no owner")?).pin();
         let shapes = shapes::all();

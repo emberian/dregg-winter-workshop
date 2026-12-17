@@ -46,6 +46,7 @@ use dregg_toolcall::{CallRecord, Capability, Episode, Filled, Outcome, ToolPlan,
 use keygate_broker::toolcall::{Witness, Witnessed};
 use panzk_zktls::pqtlsn_receipt::{verify_chain, verify_receipt};
 use pqtlsn_crypto::keccak::sha3_256;
+use pqtlsn_crypto::mldsa;
 use pqtlsn_crypto::tls13::{CipherSuite, NamedGroup};
 use pqtlsn_mpc::notarize::{Request, Timing, notarize};
 use pqtlsn_mpc::receipt::{Disclose, Receipt, ReceiptExt};
@@ -55,14 +56,27 @@ use pqtlsn_tls::webpki::{P256CaPolicy, Roots};
 
 /// A notary session per call, with the seats in this process (a two-party session of pqtlsn's
 /// authenticated engine). `connect` opens the TCP connection to a server name; `roots` are the
-/// trust anchors the session checks the server's chain against.
+/// trust anchors the session checks the server's chain against; `seat` is the notary seat's
+/// long-term ML-DSA-87 identity, the same in every session, so a receiver pins it once
+/// ([`PqtlsnWitness::seat_pins`]).
 pub struct PqtlsnWitness {
     pub connect: Box<dyn Fn(&str) -> std::io::Result<TcpStream> + Send + Sync>,
     pub roots: Vec<Vec<u8>>,
     pub now_unix: Box<dyn Fn() -> u64 + Send + Sync>,
+    pub seat: Arc<mldsa::SigningKey>,
 }
 
 impl PqtlsnWitness {
+    /// The seat identity derived from `seed`.
+    pub fn seat_from_seed(seed: &[u8; 32]) -> Arc<mldsa::SigningKey> {
+        Arc::new(mldsa::SigningKey::from_seed(seed))
+    }
+
+    /// The SHA3-256 pins of this witness's seat keys: what a receiver of its receipts pins.
+    pub fn seat_pins(&self) -> Vec<[u8; 32]> {
+        vec![sha3_256(&self.seat.public_key())]
+    }
+
     /// The SHA3-256 pins of the seat keys of a receipt this witness made (what a receiver pins).
     pub fn pins(receipt: &[u8]) -> Result<Vec<[u8; 32]>, String> {
         let r = pqtlsn_wire::receipt::Receipt::from_bytes(receipt).map_err(|e| format!("{e:?}"))?;
@@ -83,7 +97,10 @@ impl Witness for PqtlsnWitness {
         cfg.engine = Engine::Authenticated;
         cfg.max_request_len = request.text.len();
         cfg.context = context;
-        let mut session = Session::new(cfg, policy).map_err(|e| format!("session: {e}"))?;
+        let mut session = Session::unprepared(cfg, policy).map_err(|e| format!("session: {e}"))?;
+        // Party 0 is the prover (the broker); party 1 the seat.
+        session.set_identity(1, self.seat.clone());
+        session.prepare().map_err(|e| format!("session: {e}"))?;
         let mut tcp = (self.connect)(server).map_err(|e| format!("connect {server}: {e}"))?;
         let n = notarize(&mut session, &mut tcp, server, &[Request::new(&request.text, &request.private)], Timing::default())
             .map_err(|e| format!("notarize: {e}"))?;

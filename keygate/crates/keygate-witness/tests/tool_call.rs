@@ -109,7 +109,7 @@ fn a_tool_call_inside_its_grant_is_witnessed_and_outside_it_is_refused_by_clause
     broker.set(Namespace::Service, "mail", SecretBytes::new(b"re_mail_secret_000".to_vec()), false, false, OPERATOR).unwrap();
 
     let servers = StandIn::new("notes.example.test", RESPONSE);
-    let witness = PqtlsnWitness { connect: Box::new(servers.connector()), roots: vec![servers.root.clone()], now_unix: Box::new(now) };
+    let witness = PqtlsnWitness { connect: Box::new(servers.connector()), roots: vec![servers.root.clone()], now_unix: Box::new(now), seat: PqtlsnWitness::seat_from_seed(&[0x5e; 32]) };
     let mut desk = ToolDesk::new(broker, HOST, Box::new(witness));
     let owner_pin = PrincipalGenesis::of_key(&owner.pk).pin();
     for (cap, row) in [(&notes, "notes"), (&mail, "mail")] {
