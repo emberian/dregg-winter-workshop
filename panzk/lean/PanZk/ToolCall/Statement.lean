@@ -159,13 +159,11 @@ theorem argsClause_eq_none_iff (cap : Capability) (args : List (Bytes × HoleVie
         simp [he] at this
 
 /-- The spend clauses hold exactly when the compiled `spendAdmits64` admits the charge on the
-grant's words (`spendAdmits64_iff`). -/
+grant's words (`spendAdmitsWords`, `spendAdmits64_iff`). -/
 theorem spendClause_eq_none_iff (g : AuthGrant) (t : Target) (era : BitVec 64) (bit : Nat)
     (spent price : UInt64) (hbit : bit < 2 ^ 64) :
     spendClause g t era bit spent price = none ↔
-      Decision.spendAdmits64 (w era) (w g.expiryEra) (scopeTag g.scope) (scopeB g.scope)
-        (scopeI g.scope) (w t.bushelId) (w t.instanceId) (w g.opsMask) (UInt64.ofNat bit)
-        (w g.cap) spent price = true := by
+      spendAdmitsWords g t era (UInt64.ofNat bit) spent price = true := by
   rw [spendAdmits64_iff]
   have hb : (UInt64.ofNat bit).toNat = bit := by simp [Nat.mod_eq_of_lt hbit]
   rw [hb]
@@ -199,9 +197,7 @@ function returns the code of the clause `spendClause` names (`Clause.code`), and
 none; the broker and a receiver call it and walk the slot fills as `argsClause` says. -/
 theorem spendClause64_code (g : AuthGrant) (t : Target) (era : BitVec 64) (bit : Nat)
     (spent price : UInt64) (hbit : bit < 2 ^ 64) :
-    (Decision.spendClause64 (w era) (w g.expiryEra) (scopeTag g.scope) (scopeB g.scope)
-        (scopeI g.scope) (w t.bushelId) (w t.instanceId) (w g.opsMask) (UInt64.ofNat bit)
-        (w g.cap) spent price).toNat =
+    (spendClauseWords g t era (UInt64.ofNat bit) spent price).toNat =
       ((spendClause g t era bit spent price).map Clause.code).getD 0 := by
   have hb : (UInt64.ofNat bit).toNat = bit := by simp [Nat.mod_eq_of_lt hbit]
   rw [spendClause64_eq, hb]

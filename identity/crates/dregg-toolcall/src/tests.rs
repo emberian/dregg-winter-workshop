@@ -48,7 +48,11 @@ fn capability_bytes_digest_and_object_are_leans() {
     let cap = notes();
     assert_eq!(hex(&cap.bytes()), NOTES_APPEND);
     assert_eq!(hex(&cap.digest()), "2814bced0de50fe02cadf836777a951e9e224c8a16cdcb3d3f013e933b6bbb55");
-    assert_eq!(cap.object(), (18392347506161314862, 16145375037132379176));
+    assert_eq!(cap.object().bushel, 18392347506161314862);
+    assert_eq!(
+        hex(cap.object().instance.as_bytes()),
+        "2814bced0de50fe02cadf836777a951e9e224c8a16cdcb3d3f013e933b6bbb55000000000000000000000000000000000000"
+    );
     assert_eq!(cap.op(), Some(2));
     let mut longer = unhex(NOTES_APPEND);
     longer.push(0);
@@ -59,14 +63,14 @@ fn capability_bytes_digest_and_object_are_leans() {
 fn record_digests_and_context_are_leans() {
     let cap = notes();
     let a = auth(&cap);
-    assert_eq!(hex(&a.digest()), "b1942476413d88849ae9820cb737c07d64accb57b30513c06a5bc5c7bcebe2d2");
+    assert_eq!(hex(&a.digest()), "b0591e4cb310bedc9016ee761677e73bd66f8ba79c76a3f859a8d37e8e55a7c5");
     let refused = CallRecord { auth: a.clone(), outcome: Outcome::Refused(Clause::MissingSlot(b"text".to_vec())) };
-    assert_eq!(hex(&refused.digest()), "e38748468b22d75aafd7e63043cdb52c133ebd57c17609e34acd3da07e8d0e41");
+    assert_eq!(hex(&refused.digest()), "3f10dfac551b7fbefab3242474e4add338c0472320cb423883bd2a54b95a78c0");
     let w = refused.words();
     assert_eq!(w[0].to_le_bytes(), refused.digest()[..8]);
     assert_eq!(
         hex(&witnessed_context(&[3; 32], 2, &[4; 32], &a.digest())),
-        "a146adfdc5a42dabc46f630fe237ca46570d90eeaf1461f65831239842e6d296"
+        "c32959e72f70f8708a4d0d93953ddf75460fbe7bd6162cf5adb2a63ee3e20507"
     );
 }
 
@@ -101,8 +105,13 @@ fn each_clause_is_named() {
     assert_eq!(with(&|a| a.agent = 8), Err(Clause::Presentation));
     assert_eq!(with(&|a| a.era = 1001), Err(Clause::Expired));
     assert_eq!(with(&|a| a.grant.scope = GrantScope::Bushel(Capability::host_bushel(b"api.github.com"))), Err(Clause::Scope));
-    assert_eq!(with(&|a| a.grant.scope = GrantScope::Object(cap.object().0, cap.object().1 ^ 1)), Err(Clause::Scope));
-    assert_eq!(with(&|a| a.grant.scope = GrantScope::Object(cap.object().0, cap.object().1)), Ok(()));
+    let other = {
+        let mut name = cap.name();
+        name.0[0] ^= 1;
+        GrantScope::Object(cap.object().bushel, name)
+    };
+    assert_eq!(with(&|a| a.grant.scope = other), Err(Clause::Scope));
+    assert_eq!(with(&|a| a.grant.scope = GrantScope::on(cap.object())), Ok(()));
     assert_eq!(with(&|a| a.grant.ops_mask = 1), Err(Clause::Operation));
     assert_eq!(with(&|a| a.spent = 45), Ok(()));
     assert_eq!(with(&|a| a.spent = 46), Err(Clause::Budget));

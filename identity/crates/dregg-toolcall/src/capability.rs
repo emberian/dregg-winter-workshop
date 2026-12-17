@@ -1,6 +1,6 @@
 //! `PanZk.ToolCall.Capability` and the witnessed-call template parts it is made of.
 
-use dregg_authmesh::Target;
+use dregg_authmesh::{ObjectName, Target};
 
 use crate::wire::{Reader, WireError, framed, le8};
 use crate::{index, keccak};
@@ -209,9 +209,16 @@ impl Capability {
         index(&keccak(b"toolcall/host/v1", server))
     }
 
-    /// `Capability.objectOf`: the Authmesh object of the capability.
+    /// `Capability.name`: the capability's digest as an Authmesh object name, zero-extended to
+    /// 50 bytes.
+    pub fn name(&self) -> ObjectName {
+        ObjectName::from_bytes(&self.digest()).expect("32 of 50 bytes")
+    }
+
+    /// `Capability.objectOf`: the Authmesh object of the capability, its host's bushel and its
+    /// name.
     pub fn object(&self) -> Target {
-        (Self::host_bushel(&self.server), index(&self.digest()))
+        Target::new(Self::host_bushel(&self.server), self.name())
     }
 
     /// `Capability.op`: the operation bit of the method.
