@@ -6904,7 +6904,7 @@ mod tests {
         sv.finish(&opening, &mut tv).unwrap();
 
         // The false product is refused by the multiplier: by the prover's replay under debug
-        // assertions, otherwise by the verifier, at the trees from the root.
+        // assertions, otherwise by the verifier.
         let bad_words = fill(&false_ext, &mut rng);
         let mut tp_bad = BinTranscript::new(b"test-lean-wprg-plain-bad");
         let mut sp_bad = SlabProver::commit(layout.clone(), bad_words, BinTarget::Classical128, b"wprg", &mut tp_bad).unwrap();
@@ -6912,7 +6912,7 @@ mod tests {
         match sp_bad.run(&mul_co, &mut rng, &mut tp_bad) {
             Err(e) => {
                 assert!(cfg!(debug_assertions), "only the debug replay refuses in the prover");
-                assert_eq!(e, SlabError::Coprocessor(IntMulError::RootTrees));
+                assert_eq!(e, SlabError::Coprocessor(IntMulError::Rejected));
             }
             Ok(mp_bad) => {
                 assert!(!cfg!(debug_assertions), "the debug replay refuses a false product");
@@ -6920,7 +6920,7 @@ mod tests {
                 let mut sv_bad =
                     SlabVerifier::new(layout.clone(), sp_bad.commitment(), BinTarget::Classical128, b"wprg", &mut tv_bad).unwrap();
                 sv_bad.run(&word_co, &wp_bad, &mut tv_bad).unwrap();
-                assert_eq!(sv_bad.run(&mul_co, &mp_bad, &mut tv_bad), Err(SlabError::Coprocessor(IntMulError::RootTrees)));
+                assert_eq!(sv_bad.run(&mul_co, &mp_bad, &mut tv_bad), Err(SlabError::Coprocessor(IntMulError::Rejected)));
             }
         }
 
