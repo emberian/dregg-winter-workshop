@@ -5319,9 +5319,21 @@ def codecBook (tbl : List (List (BitVec 64))) : SemBook :=
   { name := "codec_table", hashKind := .keccak256, rootMode := .retWord,
     srcs := [codecSrc tbl] }
 
+/-- The codec book is a book with one table read, for every table. -/
+private theorem codecBook_eq (tbl : List (List (BitVec 64))) :
+    codecBook tbl = bookWithTread "codec_table" .keccak256 .retWord [] 0 "codec_table" 1
+      [.const 1#64, .const 0#64] 2 3 (.row 0) 1 [] 4 0 0 [] tbl := rfl
+
+/-- The two tables' encodings differ: equal encodings would give equal normalized tables
+(`encodeSemBook_tread_normTbl_eq`), and `[[0], [10]]` is not `[[10], [20]]`. -/
 theorem tooth_encodeSemBook_ragged_vs_rectangular :
     encodeSemBook (codecBook codecRowsA) ≠ encodeSemBook (codecBook codecRowsB) := by
-  decide +kernel
+  intro h
+  rw [codecBook_eq, codecBook_eq] at h
+  have hn := encodeSemBook_tread_normTbl_eq _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+    (by decide) (by decide) h
+  revert hn
+  decide
 
 end TableCodecInjectivity
 
