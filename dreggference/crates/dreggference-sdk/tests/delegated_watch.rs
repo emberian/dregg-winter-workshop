@@ -16,14 +16,14 @@ use dreggference_wire::{
     pool5_payword::{Pool5PayWordChannelTerms, ShieldedPayWordPayer},
 };
 use panzk_passkey::prf_custody::FaceIdPrfCustody;
-use panzk_zkvm::bushel_host::{CapTurn, MacKeyring};
+use panzk_zkvm::bushel_host::CapTurn;
 #[path = "support/watch_authority.rs"]
 mod watch_authority;
 use watch_authority::*;
 
 fn reply(
     host: &Host,
-    sender: &MacKeyring,
+    sender: &Sender,
     control: &mut Controller,
     pool: &ChainShieldedPool,
     terms: Pool5PayWordChannelTerms,
