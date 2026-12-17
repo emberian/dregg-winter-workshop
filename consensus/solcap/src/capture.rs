@@ -122,6 +122,15 @@ fn load_chain(shreds: &Path, parent: u64, first: u64, last: u64) -> Result<Vec<B
         if b.footer().is_none() {
             return Err(format!("block {slot} has no footer"));
         }
+        for (i, t) in b.transactions().enumerate() {
+            for (k, sig) in t.keys.iter().zip(&t.signatures) {
+                use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+                let ok = VerifyingKey::from_bytes(k).is_ok_and(|vk| vk.verify(t.message(), &Signature::from_bytes(sig)).is_ok());
+                if !ok {
+                    return Err(format!("block {slot} transaction {i}: a signature does not verify"));
+                }
+            }
+        }
         tip = slot;
         chain.push(b);
     }
@@ -469,4 +478,78 @@ fn transfer_checked_leaves(b: &Block, state: &dyn Fn(&Key) -> Option<Account>) -
         ));
     }
     out
+}
+
+/// An account side of an `SBNK` record (Svm `BlockTest.encodeBankChange`): `0`, or `1`,
+/// lamports, owner, executable, length and data.
+fn sbnk_account(b: &[u8], at: &mut usize) -> Result<Option<Account>, String> {
+    let take = |at: &mut usize, n: usize| -> Result<&[u8], String> {
+        let s = b.get(*at..*at + n).ok_or("truncated bank change")?;
+        *at += n;
+        Ok(s)
+    };
+    match take(at, 1)?[0] {
+        0 => Ok(None),
+        1 => {
+            let lamports = u64::from_le_bytes(take(at, 8)?.try_into().unwrap());
+            let owner: Key = take(at, 32)?.try_into().unwrap();
+            let executable = take(at, 1)?[0] != 0;
+            let n = u64::from_le_bytes(take(at, 8)?.try_into().unwrap()) as usize;
+            Ok(Some(Account { lamports, owner, executable, data: take(at, n)?.to_vec() }))
+        }
+        t => Err(format!("account tag {t}")),
+    }
+}
+
+/// The accounts an `SBNK` record says the block changed: address, before and after.
+pub fn read_bank_change(b: &[u8]) -> Result<(u64, [u8; 32], Vec<(Key, Option<Account>, Option<Account>)>), String> {
+    if b.get(..4) != Some(b"SBNK") {
+        return Err("not an SBNK record".into());
+    }
+    let slot = u64::from_le_bytes(b[8..16].try_into().unwrap());
+    let bank_hash: [u8; 32] = b[96..128].try_into().unwrap();
+    let mut at = 4 + 4 + 8 + 8 + 8 + 32 + 32 + 32 + 8 + 2048 + 2048;
+    let n = u64::from_le_bytes(b.get(at..at + 8).ok_or("truncated bank change")?.try_into().unwrap());
+    at += 8;
+    let mut out = Vec::new();
+    for _ in 0..n {
+        let k: Key = b.get(at..at + 32).ok_or("truncated bank change")?.try_into().unwrap();
+        at += 32;
+        let before = sbnk_account(b, &mut at)?;
+        let after = sbnk_account(b, &mut at)?;
+        out.push((k, before, after));
+    }
+    Ok((slot, bank_hash, out))
+}
+
+/// Add to a TransferChecked leaf each account's image after the block, from the replay's
+/// bank change: an account the bank change does not list is unchanged. The leaf's accounts
+/// are written by no other transaction of the block, so after the block is after it.
+pub fn cmd_leaf_after(leaf: &Path, bank: &Path) -> Result<(), String> {
+    let mut j: serde_json::Value =
+        serde_json::from_slice(&fs::read(leaf).map_err(|e| format!("reading {}: {e}", leaf.display()))?).map_err(|e| e.to_string())?;
+    let (slot, bank_hash, changes) = read_bank_change(&fs::read(bank).map_err(|e| format!("reading {}: {e}", bank.display()))?)?;
+    if j["slot"].as_u64() != Some(slot) {
+        return Err(format!("the bank change is for slot {slot}, the leaf for {}", j["slot"]));
+    }
+    let hex = |d: &[u8]| -> String { d.iter().map(|x| format!("{x:02x}")).collect() };
+    let changed: HashMap<String, Option<Account>> = changes.into_iter().map(|(k, _, a)| (show(&k), a)).collect();
+    for acc in j["accounts"].as_array_mut().ok_or("leaf without accounts")? {
+        let addr = acc["address"].as_str().unwrap_or_default().to_string();
+        let after = match changed.get(&addr) {
+            None => acc["before"].clone(),
+            Some(None) => serde_json::Value::Null,
+            Some(Some(a)) => serde_json::json!({
+                "lamports": a.lamports, "owner": show(&a.owner), "executable": a.executable, "data_len": a.data.len(),
+                "data_hex": if a.executable || a.data.len() > 4096 { serde_json::Value::Null } else { serde_json::json!(hex(&a.data)) } }),
+        };
+        acc["after"] = after;
+        acc["changed"] = serde_json::json!(changed.contains_key(&addr));
+    }
+    j["after"] = serde_json::json!(format!(
+        "each account after the block, from Svm's replay, whose bank hash {} is the block footer's",
+        show(&bank_hash)
+    ));
+    fs::write(leaf, serde_json::to_string_pretty(&j).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    Ok(())
 }
