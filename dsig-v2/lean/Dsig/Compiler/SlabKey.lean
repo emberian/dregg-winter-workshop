@@ -85,6 +85,14 @@ its digest of (code, public words) is the one the caller bound, the callee's spe
 of the very record the caller used, or one of the two digests collides. Nothing has to cancel
 under a challenge, so the two proofs share no randomness.
 
+## A key known by its digest
+
+A per-instance key is not registered before the instance exists, and a node that verifies many
+children should not have to hold each child's key. `committed_child` and `committed_accepts`
+state what a node establishes when it takes the one key-dependent value of a verification with
+an opening of the key's digest; `Registry.Admits` is the registry invariant they use
+(`admit_admits`), and `direct` is the reading in which the node holds the key.
+
 ## What stays outside
 
 `Hk` (the digest of a key) and `R` (what each coprocessor name enforces) are parameters. That a
@@ -520,6 +528,124 @@ theorem call_linked {R : Rels} {Code : Type} [DecidableEq Code] {C : Canon R Cod
   · by_cases he : rec = ⟨callee.code, callee.pubIo⟩
     · exact .inr (.inr (he ▸ hspec))
     · exact .inr (.inl ⟨⟨rec, ⟨callee.code, callee.pubIo⟩, he, hlink⟩⟩)
+
+/-! ## A child proved under a key the node does not hold
+
+A verifier reads a key in one place: the value of the key's wiring map at a point its coins fix.
+`wiring k x` is that value, `point pub π` the point a proof fixes, and `check pub π v` the rest of
+the verification given the value. A node that holds the key computes the value. A node that holds
+only the key's digest takes the value with evidence `opened id x v o` that the key of that digest
+has it.
+
+`committed_child`: if the registry admitted `id` for a statement (`Admitted`: some key of that
+digest refines it, which either evidence of `admits` gives: `admits_admitted`), the child's
+verification accepts with value `v`, and `v` is opened from `id` at the proof's point, then the
+statement holds of the child's public words, or the event `Bad` occurred. No collision
+resistance of `Hk` is used: the opening binds the value to the admitted key itself.
+
+Two readings of `opened`, one definition of acceptance:
+
+* the node holds the key (`direct`): the evidence is the key, and the check is that it has the
+  digest and the value. This is what a receiver does today (`dsig_slab::slab_circuit` builds the
+  plan from the circuit; the cycle's final receiver evaluates each registered key's maps once);
+  its cost is the key's weight per child. `direct_binding` discharges `binding` for it up to a
+  collision of `Hk`.
+* the digest is a commitment to the key's wiring table under the polynomial commitment the
+  proofs use, and the evidence is an opening at the point. The node's cost is then one opening,
+  shared by all its children when they are opened together, and does not grow with the key.
+  `binding` is that commitment's evaluation binding.
+
+Who discharges the hypotheses: `sound` is the proof system's soundness with the key entering as
+this one value (for slab circuits, the verifier of `dsig_slab::slab_circuit`; for cycle nodes,
+`PanZk.Zkvm.CycleSound`, where the value is the claim a line fold carries); `binding` as above;
+`Bad` is the union of their failure events. -/
+
+/-- Some key with digest `id` refines `S`. -/
+def Admitted (R : Rels) (Hk : Key → Digest50) (S : Statement) (id : Digest50) : Prop :=
+  ∃ k, Hk k = id ∧ Refines (k.proves R) S
+
+/-- **Either evidence gives a key of the entry's digest that refines the specification.** -/
+theorem admits_admitted {R : Rels} {Code : Type} {C : Canon R Code} {Hk : Key → Digest50} {c : Code}
+    {id : Digest50} {ev : Evidence} (h : admits C Hk c id ev = true) :
+    Admitted R Hk (C.spec c) id := by
+  cases ev with
+  | recomputed =>
+    obtain ⟨k, hk, hid⟩ := (admits_recomputed_iff C Hk c id).1 h
+    exact ⟨k, hid, C.sound c k hk⟩
+  | certified k' s =>
+    simp only [admits] at h
+    cases hk : C.key c with
+    | none => simp [hk] at h
+    | some k =>
+      simp only [hk, Bool.and_eq_true, beq_iff_eq] at h
+      exact ⟨k', h.1, (simCheck_sound R k' k s h.2).trans (C.sound c k hk)⟩
+
+/-- Every entry has a key of its digest that refines its code's specification. -/
+def Registry.Admits {R : Rels} {Code : Type} (C : Canon R Code) (Hk : Key → Digest50)
+    (reg : Registry Code) : Prop :=
+  ∀ e ∈ reg, Admitted R Hk (C.spec e.code) e.id
+
+theorem admit_admits {R : Rels} {Code : Type} {C : Canon R Code} {Hk : Key → Digest50}
+    {reg reg' : Registry Code} {c : Code} {id : Digest50} {ev : Evidence}
+    (hreg : Registry.Admits C Hk reg) (h : Registry.admit C Hk reg c id ev = some reg') :
+    Registry.Admits C Hk reg' := by
+  unfold Registry.admit at h
+  split at h
+  · next ha =>
+    cases h
+    intro e he
+    rcases List.mem_cons.1 he with rfl | he
+    · exact admits_admitted ha
+    · exact hreg e he
+  · cases h
+
+/-- **What a node establishes of a child whose key it knows by digest.** -/
+theorem committed_child {R : Rels} {Hk : Key → Digest50} {Proof Pt Val Opening : Type} {Bad : Prop}
+    {wiring : Key → Pt → Val} {point : List Word → Proof → Pt}
+    {check : List Word → Proof → Val → Prop} {opened : Digest50 → Pt → Val → Opening → Prop}
+    (sound : ∀ k pub π, check pub π (wiring k (point pub π)) → Bad ∨ k.proves R pub)
+    (binding : ∀ k x v o, opened (Hk k) x v o → Bad ∨ wiring k x = v)
+    {S : Statement} {id : Digest50} (hadm : Admitted R Hk S id)
+    {pub : List Word} {π : Proof} {v : Val} {o : Opening}
+    (hcheck : check pub π v) (hopen : opened id (point pub π) v o) : Bad ∨ S pub := by
+  obtain ⟨k, hk, href⟩ := hadm
+  rcases binding k _ v o (hk ▸ hopen) with bad | e
+  · exact .inl bad
+  · exact (sound k pub π (e ▸ hcheck)).imp (fun b => b) (href pub)
+
+/-- **An accepted claim under a key known by digest means the code's specification.** Who
+discharges the hypotheses: `hreg` is the invariant `admit_admits` keeps from the empty registry;
+`hacc` the node's lookup; `hcheck` and `hopen` the node's two checks; `sound` and `binding` as in
+the section's text. -/
+theorem committed_accepts {R : Rels} {Code : Type} [DecidableEq Code] {C : Canon R Code}
+    {Hk : Key → Digest50} {Proof Pt Val Opening : Type} {Bad : Prop}
+    {wiring : Key → Pt → Val} {point : List Word → Proof → Pt}
+    {check : List Word → Proof → Val → Prop} {opened : Digest50 → Pt → Val → Opening → Prop}
+    (sound : ∀ k pub π, check pub π (wiring k (point pub π)) → Bad ∨ k.proves R pub)
+    (binding : ∀ k x v o, opened (Hk k) x v o → Bad ∨ wiring k x = v)
+    {reg : Registry Code} (hreg : Registry.Admits C Hk reg) {cl : Claim Code}
+    (hacc : reg.accepts cl = true) {π : Proof} {v : Val} {o : Opening}
+    (hcheck : check cl.pubIo π v) (hopen : opened cl.key (point cl.pubIo π) v o) :
+    Bad ∨ C.spec cl.code cl.pubIo := by
+  unfold Registry.accepts at hacc
+  obtain ⟨e, he, hm⟩ := List.any_eq_true.1 hacc
+  obtain ⟨hc, hid⟩ := Bool.and_eq_true_iff.1 hm
+  have hc : e.code = cl.code := of_decide_eq_true hc
+  have hid : e.id = cl.key := by simpa using hid
+  exact committed_child sound binding (hc ▸ hid ▸ hreg e he) hcheck hopen
+
+/-- The node holds the key: the evidence is a key with the digest and the value. -/
+def direct {Pt Val : Type} (Hk : Key → Digest50) (wiring : Key → Pt → Val) :
+    Digest50 → Pt → Val → Key → Prop :=
+  fun id x v k => Hk k = id ∧ wiring k x = v
+
+/-- A node that holds the key binds the value, or the key digest collides. -/
+theorem direct_binding {Pt Val : Type} (Hk : Key → Digest50) (wiring : Key → Pt → Val) :
+    ∀ k x v o, direct Hk wiring (Hk k) x v o → Nonempty (Digest50.Collision Hk) ∨ wiring k x = v := by
+  intro k x v o ⟨hd, hv⟩
+  by_cases e : o = k
+  · exact .inr (e ▸ hv)
+  · exact .inl ⟨⟨o, k, e, hd⟩⟩
 
 /-! ## A small case
 
