@@ -39,15 +39,18 @@ Lake executable `d12-ledger-vectors`, which prints the transitions of
 `step` on a scenario, and the test `d12_ledger_replays_lean_vectors`
 replays them on `ChainShieldedPool`.
 
-What a proof states about a spend is the premise `Proved`.
-`D12LedgerCircuit.spend_proved` derives it for a spend from
+What a proof states about a spend is the premise `Exact` (and its weaker
+part `Proved`). `D12LedgerCircuit.spend_exact` derives it for a spend from
 `PanZk.Pool.Pool5Spend.pool5SpendCircuit_sound`, and
-`D12LedgerCircuit.collect_proved` for a PayWord collection from
+`D12LedgerCircuit.collect_exact` for a PayWord collection from
 `PanZk.Pool.Pool5PayWord.pool5PayWordSettleCircuit_sound`, for a ledger whose
 positions are the openings the wallets hold, unless a hash collision, a
 repeated node digest on every authenticated path, or an all-zero commitment
-occurred. The stronger premise `Exact` of `conserved` is not stated by the
-spend circuit, whose dummy inputs may burn a live note's nullifier.
+occurred. A dummy input of the spend circuit burns the nullifier of a leaf
+index with bit 63 set, which no position has. `D12LedgerCircuit.step_fresh`
+derives `Fresh` the same way, and `D12LedgerCircuit.conserved_of_verified`
+is `conserved` for every sequence of appends whose proofs satisfy the
+circuits.
 -/
 namespace Dreggference.D12Ledger
 open D12Room
@@ -420,9 +423,9 @@ and the inputs' sum is the outputs' sum plus the public debit, which is
 of `tx` when nonzero. For a collection: the channel is a position of the
 tree whose nullifier is burned, and the outputs share its asset and sum
 to its deposit. Credits carry no proof: the host receives the funds.
-`D12LedgerCircuit.spend_proved` and `collect_proved` derive these facts
-from the spend and PayWord circuits' soundness for the proof the host
-verified. -/
+`D12LedgerCircuit.spend_exact` and `collect_exact` derive these facts (and
+`Exact`) from the spend and PayWord circuits' soundness for the proof the
+host verified. -/
 def Proved (s : State) : Op → Prop
   | .credit .. => True
   | .spend _ _ burn asset debit outs _ _ =>
@@ -666,14 +669,15 @@ theorem solvent (ops : List Op) (proofs : AllProved init ops) (asset : Nat) :
 
 /-! ## Exact value
 
-`solvent` is an inequality because a spend's proof does not say that the
-nullifiers it burns belong only to its inputs: a dummy input of the spend
-circuit carries no amount but may carry the opening, and so the nullifier,
-of a live note, which the append then burns without counting its value.
-The vault then keeps that value and no note claims it. When every live note
-whose nullifier an append burns is one of its inputs (`Exact`), and the new
+`Proved` does not say that the nullifiers a spend burns belong only to its
+inputs: were one a live note's that is not an input, the append would burn
+it without counting its value, the vault would keep that value and no note
+would claim it, and only `solvent` would hold. When every live note whose
+nullifier an append burns is one of its inputs (`Exact`), and the new
 positions bring nullifiers of their own (`Fresh`), the vault holds exactly
-what the unspent notes claim. -/
+what the unspent notes claim. The spend circuit states `Exact`: a dummy
+input has amount zero and burns the nullifier of a leaf index with bit 63
+set, which no position has (`D12LedgerCircuit.spend_exact`). -/
 
 def Op.outs : Op → List Note
   | .credit _ outs => outs
@@ -684,8 +688,8 @@ def Op.outs : Op → List Note
 /-- The new positions' nullifiers are distinct from every position's, and
 neither spent nor burned by the append. The nullifier of a position is
 `note5Nullifier` of its key, commitment, index and the pool's scope, so two
-positions share one only through a collision of that hash; the host
-discharges it for the outputs it appends. -/
+positions share one only through a collision of that hash
+(`D12LedgerCircuit.step_fresh` derives it). -/
 def Fresh (s : State) (op : Op) : Prop :=
   ((s.leaves ++ op.outs).map Note.nf).Nodup ∧ ∀ o ∈ op.outs, o.nf ∉ op.burn ++ s.spent
 
