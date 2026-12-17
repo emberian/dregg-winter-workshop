@@ -292,4 +292,106 @@ theorem root_eq (b : ByteArray) (pos : 0 < b.size) (lt : b.size ≤ 1024 * 2 ^ 6
   rw [n, LatticeSlab.rootOutput_chunks (bytes b) (by rw [length_bytes]; exact pos), length_bytes]
   rfl
 
+/-! ## The extended output, byte by byte -/
+
+theorem bytes_push (a : ByteArray) (x : UInt8) : bytes (a.push x) = bytes a ++ [x] := by
+  simp [bytes, ByteArray.data_push]
+
+theorem bytes_append (a b : ByteArray) : bytes (a ++ b) = bytes a ++ bytes b := by
+  simp [bytes, ByteArray.data_append]
+
+theorem get!_bytes (b : ByteArray) (p : Nat) : b.get! p = ((bytes b)[p]?).getD 0 := by
+  rw [ByteArray.get!, getElem!_def, bytes, Array.getElem?_toList]
+  cases b.data[p]? <;> rfl
+
+theorem bytes_extract (b : ByteArray) (n : Nat) : bytes (b.extract 0 n) = (bytes b).take n := by
+  simp [bytes, ByteArray.data_extract]
+
+/-- Bytes of a concatenation of pieces of one length: piece `t`, byte `r`. -/
+theorem getElem?_flatMap_uniform {α β : Type} (f : β → List α) (m : Nat) (hm : ∀ x, (f x).length = m) :
+    ∀ (l : List β) (t r : Nat), r < m → (l.flatMap f)[m * t + r]? = (l[t]?).bind fun x => (f x)[r]?
+  | [], t, r, _ => by simp
+  | x :: l, 0, r, hr => by
+    rw [List.flatMap_cons, Nat.mul_zero, Nat.zero_add, List.getElem?_append_left (by rw [hm]; exact hr)]
+    rfl
+  | x :: l, t + 1, r, hr => by
+    rw [List.flatMap_cons, List.getElem?_append_right (by rw [hm, Nat.mul_succ]; omega), hm,
+      show m * (t + 1) + r - m = m * t + r by rw [Nat.mul_succ]; omega,
+      getElem?_flatMap_uniform f m hm l t r hr]
+    rfl
+
+theorem length_flatMap_uniform {α β : Type} (f : β → List α) (m : Nat) (hm : ∀ x, (f x).length = m)
+    (l : List β) : (l.flatMap f).length = m * l.length := by
+  induction l with
+  | nil => simp
+  | cons x l ih => rw [List.flatMap_cons, List.length_append, hm, ih, List.length_cons, Nat.mul_succ]; omega
+
+theorem bytes_words (l : List UInt32) (acc : ByteArray) :
+    bytes (l.foldl (fun acc (w : UInt32) =>
+      (((acc.push w.toUInt8).push (w >>> 8).toUInt8).push (w >>> 16).toUInt8).push (w >>> 24).toUInt8) acc) =
+      bytes acc ++ l.flatMap Blake3.wordBytes := by
+  induction l generalizing acc with
+  | nil => simp
+  | cons w l ih => rw [List.foldl_cons, ih]; simp [bytes_push, Blake3.wordBytes]
+
+theorem bytes_wordsToBytes (ws : Blake3.W16) :
+    bytes (Svm.Crypto.Blake3.wordsToBytes ws) = ws.toList.flatMap Blake3.wordBytes := by
+  rw [Svm.Crypto.Blake3.wordsToBytes, ← Vector.foldl_toList, bytes_words]
+  rfl
+
+theorem bytes_blocks (g : Nat → ByteArray) (l : List Nat) (acc : ByteArray) :
+    bytes (l.foldl (fun acc i => acc ++ g i) acc) = bytes acc ++ l.flatMap fun i => bytes (g i) := by
+  induction l generalizing acc with
+  | nil => simp
+  | cons i l ih => rw [List.foldl_cons, ih, bytes_append]; simp
+
+/-- **Byte `p` of `n` bytes of extended output**: byte `p mod 4` of word `(p mod 64) / 4` of the
+root compression with output counter `p / 64`. -/
+theorem rootBytes_get (o : Svm.Crypto.Blake3.Output) (n p : Nat) (hp : p < n) :
+    (o.rootBytes n).get! p =
+      ((Blake3.wordBytes ((((conv o).root (p / 64)).toList)[p % 64 / 4]?.getD 0))[p % 64 % 4]?).getD 0 := by
+  have len4 : ∀ x : UInt32, (Blake3.wordBytes x).length = 4 := fun _ => rfl
+  have len64 : ∀ t : Nat, (((conv o).root t).toList.flatMap Blake3.wordBytes).length = 64 := by
+    intro t; rw [length_flatMap_uniform _ 4 len4, Vector.length_toList]
+  have outer := getElem?_flatMap_uniform (fun t => ((conv o).root t).toList.flatMap Blake3.wordBytes) 64
+    len64 (List.range ((n + 64 - 1) / 64)) (p / 64) (p % 64) (Nat.mod_lt _ (by decide))
+  have inner := getElem?_flatMap_uniform Blake3.wordBytes 4 len4 ((conv o).root (p / 64)).toList
+    (p % 64 / 4) (p % 64 % 4) (Nat.mod_lt _ (by decide))
+  rw [Nat.div_add_mod] at outer inner
+  rw [get!_bytes, Svm.Crypto.Blake3.Output.rootBytes]
+  simp only [Svm.Crypto.Blake3.blockLen, bytes_extract, bytes_blocks, bytes_wordsToBytes, ← conv_root]
+  rw [List.getElem?_take_of_lt hp, show bytes ByteArray.empty = [] from rfl, List.nil_append, outer,
+    List.getElem?_range (by omega), Option.bind_some, inner,
+    List.getElem?_eq_getElem (by rw [Vector.length_toList]; omega)]
+  rfl
+
+/-- **The lattice hash is `Svm`'s.** Coordinate `i` of `Blake3.lattice`, the function the lattice
+circuits are proved against, is the `i`-th little-endian `u16` of the 2048 bytes
+`Svm.Crypto.Blake3.hashXof` gives for the same input: the lane `Svm.LtHash.ofAccount` adds for an
+account whose hashed bytes are `b`. For every input of at least one byte. -/
+theorem lattice_eq (b : ByteArray) (pos : 0 < b.size) (lt : b.size ≤ 1024 * 2 ^ 64) (i : Fin 1024) :
+    (Blake3.lattice (bytes b) i).val =
+      ((Svm.Crypto.Blake3.hashXof b 2048).get! (2 * i.val)).toNat +
+        256 * ((Svm.Crypto.Blake3.hashXof b 2048).get! (2 * i.val + 1)).toNat := by
+  obtain ⟨i, hi⟩ := i
+  have hv : ∀ (v : Blake3.W16) (j : Nat) (h : j < 16), v.toList[j]?.getD 0 = v[j] := by
+    intro v j h; simp [h]
+  have d0 : 2 * i / 64 = i / 32 := by omega
+  have d1 : (2 * i + 1) / 64 = i / 32 := by omega
+  have w0 : 2 * i % 64 / 4 = i % 32 / 2 := by omega
+  have w1 : (2 * i + 1) % 64 / 4 = i % 32 / 2 := by omega
+  rw [Svm.Crypto.Blake3.hashXof, rootBytes_get _ 2048 (2 * i) (by omega),
+    rootBytes_get _ 2048 (2 * i + 1) (by omega), root_eq b pos lt, d0, d1, w0, w1,
+    hv _ _ (show i % 32 / 2 < 16 by omega)]
+  simp only [Blake3.lattice, Blake3.xofBlock]
+  generalize ((Blake3.rootOutput (bytes b)).root (i / 32))[i % 32 / 2] = x
+  have hx := x.toNat_lt
+  rcases Nat.mod_two_eq_zero_or_one i with h | h
+  · rw [show 2 * i % 64 % 4 = 0 by omega, show (2 * i + 1) % 64 % 4 = 1 by omega, h]
+    simp [Blake3.wordBytes, UInt32.toNat_shiftRight, Nat.shiftRight_eq_div_pow]
+    omega
+  · rw [show 2 * i % 64 % 4 = 2 by omega, show (2 * i + 1) % 64 % 4 = 3 by omega, h]
+    simp [Blake3.wordBytes, UInt32.toNat_shiftRight, Nat.shiftRight_eq_div_pow]
+    omega
+
 end SolanaLift.Consensus.Hash
