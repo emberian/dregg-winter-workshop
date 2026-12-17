@@ -2,6 +2,8 @@
 
 The [constructive simulator and Lean distribution theorem](p3-privacy.md) now test the actual mask corrections and formalize their fixed-tape distribution under explicit map assumptions. The accelerated wallet rank check takes about 8.8 seconds in Chrome. General privacy of the hashed packet remains open.
 
+**December 17.** The statement of hiding and the list of open hypotheses now live in [P3Hiding](../../dreggference/lean/Dreggference/Evm/P3Hiding.lean). The measurement argument of section 2 below was prose. It is now checked on the stock opening by cargo tests in [the rank module](../../dreggference/crates/dreggference-p3/src/p3_native_hiding.rs): at a real S03 packet's coins the opening is unchanged on uniform samples of the kernel of the high and low projections, and sampled witness-free views are reproduced by the real gate, wiring and opening code. The S03 build always runs the rank screen. The option described below no longer exists. The Python drivers in the reproduction section are historical.
+
 **Fixed challenge tapes only.** I found sufficient linear conditions for shifting one valid direct wallet witness to another while keeping the algebraic messages fixed. All seven checked tapes meet them. This includes the two browser transfers and two independent withdrawals at log inverse rates 5 and 8. There is no zero-knowledge theorem for the hashed protocol here. Do not treat a passing rank screen as permission to put real credentials in the prover.
 
 The test reads the program, 352-byte statement and public proof. It does not read wallet secrets. The [Python replay](../../dreggference/scripts/p3_native_hiding.py) recovers the challenges and ordered sample positions. The [Rust diagnostic](../../dreggference/scripts/p3_native_hiding.rs) checks the ranks in the actual Plonky3 Poly64 and Poly192 fields. The test is neither an admission check nor an independent verifier of the proof.
@@ -66,11 +68,10 @@ A raw Merkle commitment can reveal data through guesses even when the opened alg
 
 At a conditioned high position the stronger high measurement already fixes all its low readings. At an unconditioned high position, allow a general E preserving the second fold, then use the preceding wire correction. For the base tree the first four corresponding low positions per group remain available. Varying them while restoring the first fold through the other twelve positions leaves 4 × 64 = 256 free bits in that row, even after restoring the wire. For the second tree each of the 16 first-fold outputs can vary over F, subject to the one F-valued second fold. The wire correction leaves these outputs unchanged. The third tree is already fixed. These arguments concern a hidden row taken individually before observing hashes. They do not establish that every hidden row is simultaneously uniform after disclosing hashes.
 
-## Optional check before releasing a packet
+## Check before releasing a packet
 
-The native test is now a library called by an optional wallet build. Add
-`--rank-check` to `scripts/check-direct-p3-payment` while building a new
-wallet. It replays the proposed public transcript, checks the low and high
+The native test is a library called by every S03 proof in
+[the crate](../../dreggference/crates/dreggference-p3/build.rs). It replays the proposed public transcript, checks the low and high
 projection ranks, the endpoint determinant, the 8,256-bit wiring rank and
 the unused high-point condition. A refusal returns an error before proof
 bytes leave WASM. It does not retry automatically.
@@ -80,7 +81,7 @@ proving time from roughly 1.23 seconds to 18.53 and 18.61 seconds. Both
 checked packets settled through the all-Lean verifier. Native replay of two
 public packets took 0.79 and 0.70 seconds and matched the independent Python
 challenge tape. Deliberately degenerate gate, high and low challenges were
-refused. The browser cost keeps this check opt-in for the experiment.
+refused. The check was opt-in when these timings were taken.
 
 A successful sufficient rank screen has the conditioning described above.
 It does not supply a Fiat–Shamir simulator or a joint privacy proof. A

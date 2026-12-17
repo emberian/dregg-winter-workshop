@@ -7,6 +7,12 @@ linear-map hypotheses, the whole fixed-tape algebraic view has the same
 distribution as a sampler that takes no payment witness. Lean checked
 `P3Privacy.exact` with only propext, Classical.choice and Quot.sound.
 
+The same coupling now runs as the cargo test `sampled_views_are_real_prover_outputs`
+in [the crate](../../dreggference/crates/dreggference-p3/src/p3_native_hiding.rs),
+against the stock opening's own fields and rows at a salted packet's coins.
+[P3Hiding](../../dreggference/lean/Dreggference/Evm/P3Hiding.lean) lists what is
+still assumed.
+
 This is not a zero-knowledge theorem for the actual DWWP3N01 packet.
 Its Keccak commitments determine the tape. Conditioning on those hashes
 is different from externally fixing the coins. The exact theorem covers
@@ -102,7 +108,8 @@ about 18.6 seconds. A fresh funded browser payment then used 12,959,505 gas and 
 withdrawal used 13,026,186. Including 76,021 for publication, the path
 cost 26,061,712 gas. Both calls refused 19 alterations. Their proof calls
 took 9,031 and 8,934 ms. The [measurement record](p3-privacy.json) contains
-the public receipt and the algebraic summaries. The rank check is still an explicit build option.
+the public receipt and the algebraic summaries. The rank check was an explicit build option then.
+The crate now runs it on every S03 proof.
 It does not turn a passing packet into a certified privacy profile.
 
 ## What remains for general privacy
