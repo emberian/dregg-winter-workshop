@@ -843,7 +843,7 @@ theorem driver_sound_real_of (steps : List Step) (calls : List (Nat × Bool)) (o
     (hdraw : ∀ s ∈ steps, readsBelow 1 (17 * drawn calls) s.prog = true) (hbind : wellFormed 2 op.bind = true)
     (hne : calls ≠ []) (hlen16 : ∀ c ∈ calls, c.1 ≤ 16) (hn : calls.length < 2 ^ 64)
     (hdense : ∀ s ∈ op.book.srcs, s.regionId < op.book.srcs.length)
-    (hsize : steps.length + 4 + op.book.srcs.length < 2 ^ 64)
+    (hsize : TransparentEmit.nRegions steps + 4 + op.book.srcs.length < 2 ^ 64)
     (heap : BitVec 64 → BitVec 64 × BitVec 64) (rounds : Nat) (dom : UInt8) (r : SRec)
     (hder : BookSem (book steps calls op) heap (realSponge rounds dom) r) (hreg : r.region = 0#64)
     (hsel : r.arg1 = 0#64) (hstatus : r.status = 0#64) :
@@ -858,7 +858,7 @@ theorem driver_sound_real_of (steps : List Step) (calls : List (Nat × Bool)) (o
       [(heap (r.arg0 + 1#64)).1, (heap (r.arg0 + 1#64)).2]) ∧
     ((heap (r.arg0 + 1#64)).2.getLsbD 0 = false ∧ (heap (r.arg0 + 1#64)).2 >>> 32 = 0#64) ∧
     ∃ f ret fuel, PanZk.Zkvm.ExecLookup.Derives (Runs (book steps calls op) heap (realSponge rounds dom))
-      ⟨BitVec.ofNat 64 (4 + steps.length), 0#64, 0#64, f, ret, fuel, 0#64, [(heap (r.arg0 + 1#64)).2]⟩ := by
+      ⟨BitVec.ofNat 64 (4 + TransparentEmit.nRegions steps), 0#64, 0#64, f, ret, fuel, 0#64, [(heap (r.arg0 + 1#64)).2]⟩ := by
   obtain ⟨hrep, hacc, hb, hopen, hentry⟩ :=
     TransparentDriver.driver_sound steps calls op hwf hbind hne hlen16 hn hdense hsize heap _ r hder hreg hsel hstatus
   obtain ⟨hQ, hT⟩ := (replays_real rounds dom calls _ _).mp hrep
@@ -877,7 +877,7 @@ theorem bookChecked_facts (steps : List Step) (calls : List (Nat × Bool)) (op :
       wellFormed 2 op.bind = true ∧ calls ≠ [] ∧ (∀ c ∈ calls, c.1 ≤ 16) ∧ calls.length < 2 ^ 64 ∧
       (∀ s ∈ op.book.srcs, s.regionId < op.book.srcs.length) ∧
       (∀ s ∈ op.book.srcs, 1 ≤ s.cost ∧ s.cost < 2 ^ 64) ∧
-      steps.length + 4 + op.book.srcs.length < 2 ^ 64 ∧ SemVmLinks.LinksWF (book steps calls op) := by
+      TransparentEmit.nRegions steps + 4 + op.book.srcs.length < 2 ^ 64 ∧ SemVmLinks.LinksWF (book steps calls op) := by
   simp only [bookChecked, Bool.and_eq_true, List.all_eq_true, Bool.not_eq_true', List.isEmpty_eq_false_iff,
     decide_eq_true_eq] at h
   obtain ⟨⟨⟨⟨⟨⟨⟨hs, hb⟩, hne⟩, h16⟩, hn⟩, hd⟩, hsz⟩, hwf⟩ := h
@@ -894,7 +894,8 @@ first pointer and `Q` the drawn stream at its second:
   draws, and the 25 words after them are `stateOf (perm rounds) calls A`, the
   state of the duplex run of `calls` on `A` under `Keccak-p[1600, rounds]`;
 * every step's program accepts on the lane streams with stream 1 replaced by
-  `squeezed (perm rounds) calls A`;
+  `squeezed (perm rounds) calls A` (steps that share a region included: each
+  is its region's program read from the step's origin);
 * the binding step accepts on the absorbed, drawn and exports streams and the
   opening's arena (the second word of the descriptor's second cell);
 * the arena's cell is even and below `2 ^ 32`, and a record of the opening's
@@ -922,7 +923,7 @@ theorem driver_sound_real (steps : List Step) (calls : List (Nat × Bool)) (op :
       [(heap (r.arg0 + 1#64)).1, (heap (r.arg0 + 1#64)).2]) ∧
     ((heap (r.arg0 + 1#64)).2.getLsbD 0 = false ∧ (heap (r.arg0 + 1#64)).2 >>> 32 = 0#64) ∧
     ∃ f ret fuel, PanZk.Zkvm.ExecLookup.Derives (Runs (book steps calls op) heap (realSponge rounds dom))
-      ⟨BitVec.ofNat 64 (4 + steps.length), 0#64, 0#64, f, ret, fuel, 0#64, [(heap (r.arg0 + 1#64)).2]⟩ := by
+      ⟨BitVec.ofNat 64 (4 + TransparentEmit.nRegions steps), 0#64, 0#64, f, ret, fuel, 0#64, [(heap (r.arg0 + 1#64)).2]⟩ := by
   obtain ⟨hwf, hdraw, hbind, hne, hlen16, hn, hdense, -, hsize, -⟩ := bookChecked_facts steps calls op hchk
   exact driver_sound_real_of steps calls op hwf hdraw hbind hne hlen16 hn hdense hsize heap rounds dom r hder hreg
     hsel hstatus
@@ -958,7 +959,7 @@ theorem opening_inputs (steps : List Step) (calls : List (Nat × Bool)) (op : Op
     (∀ i < 5 * (cv + 1),
       heapStream heap (heap (r.arg0 + 1#64)).2 (claimW + i) = heapStream heap (heap (r.arg0 + 1#64)).1 (claimOff + i)) ∧
     ∃ f ret fuel, PanZk.Zkvm.ExecLookup.Derives (Runs (book steps calls op) heap (realSponge rounds dom))
-      ⟨BitVec.ofNat 64 (4 + steps.length), 0#64, 0#64, f, ret, fuel, 0#64, [(heap (r.arg0 + 1#64)).2]⟩ := by
+      ⟨BitVec.ofNat 64 (4 + TransparentEmit.nRegions steps), 0#64, 0#64, f, ret, fuel, 0#64, [(heap (r.arg0 + 1#64)).2]⟩ := by
   obtain ⟨-, hT, -, hb, -, hentry⟩ := driver_sound_real steps calls op hchk heap rounds dom r hder hreg hsel hstatus
   rw [hop] at hb
   have B := bind_accepts _ _ hb
@@ -994,7 +995,7 @@ theorem opening_inputs (steps : List Step) (calls : List (Nat × Bool)) (op : Op
 
 /-! ## 5. From a satisfied parent trace to the child's steps -/
 
-theorem driverSrc_cost (steps : List (Nat × Nat)) (replayId : Nat) (calls : List (Nat × Bool)) :
+theorem driverSrc_cost (steps : List (Nat × Nat × TransparentRun.Origin)) (replayId : Nat) (calls : List (Nat × Bool)) :
     (TransparentEmit.driverSrc steps replayId calls).cost = 1 := TransparentReplay.regionC_cost ..
 
 theorem runSrc_cost (regionId : Nat) (name : String) (ncarry : Nat) (prog : List VOp) :
@@ -1108,7 +1109,7 @@ theorem child_steps_of_trace (S : List R) (hS : S.Nodup) (steps : List Step) (ca
       ((heapOf T.arena (T.entry entryWArg0 + 1#64)).2.getLsbD 0 = false ∧
         (heapOf T.arena (T.entry entryWArg0 + 1#64)).2 >>> 32 = 0#64) ∧
       ∃ f ret fuel, PanZk.Zkvm.ExecLookup.Derives (Runs (book steps calls op) (heapOf T.arena) (realSponge 12 0x1F))
-        ⟨BitVec.ofNat 64 (4 + steps.length), 0#64, 0#64, f, ret, fuel, 0#64,
+        ⟨BitVec.ofNat 64 (4 + TransparentEmit.nRegions steps), 0#64, 0#64, f, ret, fuel, 0#64,
           [(heapOf T.arena (T.entry entryWArg0 + 1#64)).2]⟩) := by
   obtain ⟨-, -, -, -, -, -, -, hcost, -, hwf⟩ := bookChecked_facts steps calls op hchk
   have hc : turboShake12Sponge64Circuit = keccakSponge64Circuit 12 0x1F := rfl

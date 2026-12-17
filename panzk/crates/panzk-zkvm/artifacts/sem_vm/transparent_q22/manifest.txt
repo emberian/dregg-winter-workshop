@@ -1,4 +1,4 @@
-# <selector> <step> <first absorbed word> <one past its last absorbed word>
+# <selector> <step> <first absorbed word> <one past its last absorbed word>; the step of pinned words: 800 pins <absorbed word>..
 1 header 0 296
 2 entry 296 578
 3 regions 578 1285
@@ -9,9 +9,19 @@
 8 wide_exec_link 3737 4258
 9 wide_exec_link 4258 4959
 10 adjacent_link 4959 5375
+11 perm 5375 10803
 12 companion 10803 16029
+13 companion 16029 21255
+14 companion 21255 26481
+15 companion 26481 31707
+16 companion 31707 36933
+17 companion 36933 42159
+18 companion 42159 47385
+19 companion 47385 52631
+20 companion 52631 57877
 21 aligned_link 57877 59843
 22 wiring 59843 60006
 900 end 60006 60517
+800 pins 10803 15913 16029 21139 21255 26365 26481 31591 31707 36817 36933 42043 42159 47269
 1000 replay 0 60517
 # opening 1100: the binding step and the opening, 97 duplex calls; root at absorbed word 290, claim at export word 6365

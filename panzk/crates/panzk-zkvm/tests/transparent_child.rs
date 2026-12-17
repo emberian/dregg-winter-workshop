@@ -348,7 +348,11 @@ fn number(token: &str) -> u64 {
 /// For each line `<selector> <run name> <first absorbed word> <one-past-last absorbed word>`
 /// of `manifest.txt`: the book run with that selector ends `Ok` on the trace, and ends in a
 /// trap when one bit of an absorbed word in the line's range is changed, at eight words
-/// spread over the range. The book and the manifest are read when the test runs.
+/// spread over the range. A word the line's step leaves to the step of pinned words (runs
+/// that share one region absorb their index and segment words unchecked; the line
+/// `<selector> pins <absorbed word>..` lists them) must trap under that step's selector
+/// instead; the step of pinned words ends `Ok` on the trace and traps when any word it
+/// lists is changed. The book and the manifest are read when the test runs.
 #[test]
 fn emitted_run_regions_follow_the_trace() {
     let dir = fixture_dir();
@@ -362,29 +366,59 @@ fn emitted_run_regions_follow_the_trace() {
     let (child, trace) = fixture();
     let exports = trace.exports().0;
     let opening = opening_arena(child, trace, &child.proof.opening.pcs).expect("the opening's arena");
+    let traps = |w: usize, bit: usize, selector: u64| {
+        let mut changed = trace.clone();
+        changed.absorbed[w] ^= 1 << (bit % 64);
+        run_book_on_trace(&book, &changed, &exports, &opening, selector)
+    };
+
+    let tokens = |line: &str| -> Vec<String> { line.split_whitespace().map(str::to_owned).collect() };
+    let pins_line = manifest.lines().map(tokens).find(|t| t.get(1).is_some_and(|name| name == "pins"));
+    let (pins_selector, pinned): (Option<u64>, BTreeSet<usize>) = match &pins_line {
+        Some(t) => (Some(number(&t[0])), t[2..].iter().map(|w| number(w) as usize).collect()),
+        None => (None, BTreeSet::new()),
+    };
 
     let mut lines = 0;
     let mut failures = Vec::new();
     for (n, line) in manifest.lines().enumerate() {
-        let tokens: Vec<&str> = line.split_whitespace().collect();
+        let tokens = tokens(line);
         if tokens.first().is_none_or(|t| t.starts_with('#')) {
             continue;
         }
-        let [selector, name, first, last] = tokens[..] else { panic!("manifest line {}: {line:?}", n + 1) };
-        let (selector, first, last) = (number(selector), number(first) as usize, number(last) as usize);
-        assert!(first < last && last <= trace.absorbed.len(), "manifest line {}: {line:?}", n + 1);
         lines += 1;
+        let selector = number(&tokens[0]);
+        let name = &tokens[1];
         match run_book_on_trace(&book, trace, &exports, &opening, selector) {
             Ok(SemOutcome::Ok) => {}
             other => failures.push(format!("line {} ({name}): the recorded trace ended {other:?}", n + 1)),
         }
+        if name == "pins" {
+            assert!(!pinned.is_empty(), "manifest line {}: a step of pinned words without words", n + 1);
+            for (j, &w) in pinned.iter().enumerate() {
+                assert!(w < trace.absorbed.len(), "manifest line {}: pinned word {w}", n + 1);
+                match traps(w, 11 * j + w, selector) {
+                    Ok(SemOutcome::Trap) => {}
+                    other => failures.push(format!("line {} (pins): with pinned word {w} changed the run ended {other:?}", n + 1)),
+                }
+            }
+            continue;
+        }
+        let [_, _, first, last] = &tokens[..] else { panic!("manifest line {}: {line:?}", n + 1) };
+        let (first, last) = (number(first) as usize, number(last) as usize);
+        assert!(first < last && last <= trace.absorbed.len(), "manifest line {}: {line:?}", n + 1);
         let words: BTreeSet<usize> = (0..8).map(|j| first + j * (last - first) / 8).collect();
         for (j, w) in words.into_iter().enumerate() {
-            let mut changed = trace.clone();
-            changed.absorbed[w] ^= 1 << ((11 * j + w) % 64);
-            match run_book_on_trace(&book, &changed, &exports, &opening, selector) {
+            let checker = match pins_selector {
+                Some(pins) if pinned.contains(&w) => pins,
+                _ => selector,
+            };
+            match traps(w, 11 * j + w, checker) {
                 Ok(SemOutcome::Trap) => {}
-                other => failures.push(format!("line {} ({name}): with absorbed word {w} changed the run ended {other:?}", n + 1)),
+                other => failures.push(format!(
+                    "line {} ({name}): with absorbed word {w} changed the run with selector {checker} ended {other:?}",
+                    n + 1
+                )),
             }
         }
     }

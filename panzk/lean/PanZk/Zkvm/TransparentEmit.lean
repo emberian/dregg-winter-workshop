@@ -36,9 +36,18 @@ arena out from) there.
 **The book.** Region 0 (the driver) reads the stream pointers from the
 descriptor cells at `arg0`, stops with status 2 unless each is below the
 bound (`ptrBound`) that keeps the replay chain's word addresses from wrapping,
-and calls one region per registered step on them; `arg1 = k > 0` runs only
-step `k` (step 1 is the header, step `i + 2` is run `i`, `closingSelector` the
-claim batch). Then:
+and calls one region per registered step; `arg1 = k > 0` runs only step `k`
+(step 1 is the header, step `i + 2` is run `i`, `closingSelector` the claim
+batch, `pinsSelector` the pinned words). A step's region holds its program
+less its origin (`TransparentRun.relProg`), and the driver calls it on the
+three pointers advanced by the origin (`TransparentRun.accepts_shift`), so
+steps whose relative programs are equal, such as the companion sponges of one
+shape, call one region (`regionProgs`). The words in which such runs differ
+(the run's index, a segment's index) are absorbed unchecked by their programs
+(`TransparentVm.absorbPinned`) and checked by the step of pinned words; a step
+that shares its region with no other checks its own. A selector coordinate a
+run exports is left unread (`TransparentVm.skipExport`) only where the closing
+step checks it against the same constant, which the emitter confirms. Then:
 
 * `replaySelector`: the duplex replay of `TransparentReplay` over the call
   table up to the opening (`calls.take opening_start.calls`), which hands the
@@ -133,6 +142,10 @@ def headerProg (words : List Nat) (free : Nat → Bool) : VM Unit :=
     else
       absorbConst (BitVec.ofNat 64 w)
 
+/-- The selector of the step of pinned words: the words runs that share a
+region absorb but do not check (`TransparentVm.absorbPinned`). -/
+def pinsSelector : Nat := 800
+
 /-- The selector of the closing step (the claim batch after the last run). -/
 def closingSelector : Nat := 900
 
@@ -153,14 +166,16 @@ def absorbedWords (calls : List (Nat × Bool)) : Nat := (calls.map (·.1)).sum
 def drawnWords (calls : List (Nat × Bool)) : Nat := 17 * (calls.filter (·.2)).length
 
 /-- One step at value id `nw`: enabled when the selector is `0` or `sel`, a
-call of region `region` on the two stream pointers and the exports pointer. -/
-def stepOps (nw sel region : Nat) : List SOp :=
+call of region `region` on the absorbed, drawn and exports pointers, each
+advanced by the step's origin `o` (cells). -/
+def stepOps (nw sel region : Nat) (o : Origin) : List SOp :=
   [.const (BitVec.ofNat 64 sel), .xor 1 nw, .isZero (nw + 1), .or 10 (nw + 2), .const (BitVec.ofNat 64 region),
-    .call (nw + 3) (nw + 4) 4 5 [8] false]
+    .const (BitVec.ofNat 64 o.1), .add 4 (nw + 5), .const (BitVec.ofNat 64 o.2.1), .add 5 (nw + 7),
+    .const (BitVec.ofNat 64 o.2.2), .add 8 (nw + 9), .call (nw + 3) (nw + 4) (nw + 6) (nw + 8) [nw + 10] false]
 
-def stepsOps : Nat → List (Nat × Nat) → List SOp
+def stepsOps : Nat → List (Nat × Nat × Origin) → List SOp
   | _, [] => []
-  | nw, (sel, region) :: rest => stepOps nw sel region ++ stepsOps (nw + 6) rest
+  | nw, (sel, region, o) :: rest => stepOps nw sel region o ++ stepsOps (nw + 12) rest
 
 /-- Region 0's operations. Values `0` and `1` are the descriptor's cell
 pointer and the selector; `2` is one, `3` zero, `4` and `5` the stream
@@ -170,27 +185,27 @@ replay chain's word addresses from wrapping. After the steps: the replay chain
 (region `replayId`, its hand-off region `replayId + 1`), then the binding step
 (region `replayId + 2`) and the opening's entry (region `replayId + 3`), whose
 arena must start at an even cell below `2 ^ 32`. -/
-def driverOps (steps : List (Nat × Nat)) (replayId : Nat) (calls : List (Nat × Bool)) : List SOp :=
+def driverOps (steps : List (Nat × Nat × Origin)) (replayId : Nat) (calls : List (Nat × Bool)) : List SOp :=
   let n := steps.length
   [.const 1#64, .const 0#64, .consRead 2 0, .const 1#64, .add 0 6, .consRead 2 7, .isZero 1,
     .const (BitVec.ofNat 64 (ptrBound (absorbedWords calls))), .ltu 4 11, .not 12, .trap 13,
     .const (BitVec.ofNat 64 (ptrBound (drawnWords calls))), .ltu 5 14, .not 15, .trap 16] ++
   stepsOps 17 steps ++
-  [.const (BitVec.ofNat 64 replaySelector), .xor 1 (17 + 6 * n), .isZero (18 + 6 * n),
-    .or 10 (19 + 6 * n), .const (BitVec.ofNat 64 calls.length),
-    .callRow0 (20 + 6 * n) replayId 3 (21 + 6 * n) (List.replicate 27 3 ++ [4, 5])] ++
-  [.const (BitVec.ofNat 64 openingSelector), .xor 1 (23 + 6 * n), .isZero (24 + 6 * n), .or 10 (25 + 6 * n),
-    .const (BitVec.ofNat 64 (replayId + 2)), .call (26 + 6 * n) (27 + 6 * n) 4 5 [8, 9] false,
-    .bit0 9, .shift 9 (.srl 32), .neZero (30 + 6 * n), .or (29 + 6 * n) (31 + 6 * n), .and (26 + 6 * n) (32 + 6 * n),
-    .trap (33 + 6 * n), .const (BitVec.ofNat 64 (replayId + 3)), .call (26 + 6 * n) (34 + 6 * n) 3 3 [9] false]
+  [.const (BitVec.ofNat 64 replaySelector), .xor 1 (17 + 12 * n), .isZero (18 + 12 * n),
+    .or 10 (19 + 12 * n), .const (BitVec.ofNat 64 calls.length),
+    .callRow0 (20 + 12 * n) replayId 3 (21 + 12 * n) (List.replicate 27 3 ++ [4, 5])] ++
+  [.const (BitVec.ofNat 64 openingSelector), .xor 1 (23 + 12 * n), .isZero (24 + 12 * n), .or 10 (25 + 12 * n),
+    .const (BitVec.ofNat 64 (replayId + 2)), .call (26 + 12 * n) (27 + 12 * n) 4 5 [8, 9] false,
+    .bit0 9, .shift 9 (.srl 32), .neZero (30 + 12 * n), .or (29 + 12 * n) (31 + 12 * n), .and (26 + 12 * n) (32 + 12 * n),
+    .trap (33 + 12 * n), .const (BitVec.ofNat 64 (replayId + 3)), .call (26 + 12 * n) (34 + 12 * n) 3 3 [9] false]
 
 /-- Region 0: read the stream pointers, check their bounds and call the
-selected steps. `steps` pairs each step's selector with its region; the
+selected steps. `steps` gives each step's selector, region and origin; the
 replay chain is region `replayId` over the call table `calls`. -/
-def driverSrc (steps : List (Nat × Nat)) (replayId : Nat) (calls : List (Nat × Bool)) : SemSrc :=
+def driverSrc (steps : List (Nat × Nat × Origin)) (replayId : Nat) (calls : List (Nat × Bool)) : SemSrc :=
   SP.region 0 "transparent_runs" 1 do
     modify fun st => { st with
-      nvals := st.nvals + 34 + 6 * steps.length
+      nvals := st.nvals + 34 + 12 * steps.length
       ops := (driverOps steps replayId calls).reverse ++ st.ops }
     pure 2
 
@@ -201,11 +216,30 @@ structure Step where
   last : Nat
   prog : List VOp
 
-/-- Each step's selector with its region: step `i` is region `i + 1`. -/
-def stepPairs (steps : List Step) : List (Nat × Nat) := (steps.zipIdx 1).map fun (s, region) => (s.selector, region)
+/-- `acc` with the step's program less its origin (`relProg`) added, named
+after the step, unless `acc` holds that program already. -/
+def addRegion (acc : List (String × List VOp)) (s : Step) : List (String × List VOp) :=
+  let p := relProg s.prog
+  if acc.any (·.2 == p) then acc else acc ++ [(s.name, p)]
 
-/-- Each step's region. -/
-def stepSrcs (steps : List Step) : List SemSrc := (steps.zipIdx 1).map fun (s, region) => runSrc region s.name 1 s.prog
+/-- The programs of the step regions: every step's program less its origin,
+each distinct program once, in the order of the first step that has it. Runs
+of one coprocessor with one shape differ only in their origins (and in words
+pinned out of their programs), so they share one region. -/
+def regionProgs (steps : List Step) : List (String × List VOp) := steps.foldl addRegion []
+
+/-- The number of step regions. -/
+def nRegions (steps : List Step) : Nat := (regionProgs steps).length
+
+/-- Each step's call: its selector, its region (`1 +` the index of its
+relative program in `regionProgs`) and its origin. -/
+def stepCalls (steps : List Step) : List (Nat × Nat × Origin) :=
+  let regs := regionProgs steps
+  steps.map fun s => (s.selector, regs.findIdx (·.2 == relProg s.prog) + 1, origin s.prog)
+
+/-- The step regions: region `j + 1` runs program `j` of `regionProgs`. -/
+def stepSrcs (steps : List Step) : List SemSrc :=
+  ((regionProgs steps).zipIdx 1).map fun ((name, p), region) => runSrc region name 1 p
 
 /-- What the book runs after the replay: the binding step's program and the
 opening's verifier book (regions numbered from `0`). -/
@@ -213,27 +247,27 @@ structure Opening where
   bind : List VOp
   book : SemBook
 
-/-- The book: region 0 the driver, region `i + 1` step `i`, region
-`1 + steps.length` the replay chain over `calls`, `2 + steps.length` its
-hand-off, `3 + steps.length` the binding step, and the opening's regions from
-`4 + steps.length` on. -/
+/-- The book: region 0 the driver, regions `1 ..= nRegions steps` the step
+regions (`stepSrcs`), region `1 + nRegions steps` the replay chain over
+`calls`, `2 + nRegions steps` its hand-off, `3 + nRegions steps` the binding
+step, and the opening's regions from `4 + nRegions steps` on. -/
 def book (steps : List Step) (calls : List (Nat × Bool)) (op : Opening) : SemBook :=
   { name := "transparent_runs", hashKind := .turboShake12, rootMode := .retWord,
-    srcs := driverSrc (stepPairs steps) (1 + steps.length) calls :: stepSrcs steps ++
-      [TransparentReplay.replaySrc (1 + steps.length) calls,
-        TransparentReplay.finishSrc (2 + steps.length) (drawnWords calls),
-        runSrc (3 + steps.length) "transparent_bind" 2 op.bind] ++
-      FpPcsLink.relocate (4 + steps.length) op.book }
+    srcs := driverSrc (stepCalls steps) (1 + nRegions steps) calls :: stepSrcs steps ++
+      [TransparentReplay.replaySrc (1 + nRegions steps) calls,
+        TransparentReplay.finishSrc (2 + nRegions steps) (drawnWords calls),
+        runSrc (3 + nRegions steps) "transparent_bind" 2 op.bind] ++
+      FpPcsLink.relocate (4 + nRegions steps) op.book }
 
 /-- **What the emitter checks of a book before writing it**, and what
 `TransparentDuplex.driver_sound_real` takes as given: every step's program
 names only the lane's streams (`wellFormed 1`) and reads stream 1 only below
 the `drawnWords calls` words the call table draws (`readsBelow`); the binding
 step names only its four streams; the table is not empty and every block has
-at most 16 words; the table and the step list are shorter than `2 ^ 64`; the
+at most 16 words; the table is shorter than `2 ^ 64`; the
 opening's regions are numbered `0 ..` below their count, each costs at least
-one step and less than `2 ^ 64`, and the book's region count is below
-`2 ^ 64`; and the widths of the book's ports agree with their
+one step and less than `2 ^ 64`, and the book's region count
+(`nRegions steps + 4` and the opening's) is below `2 ^ 64`; and the widths of the book's ports agree with their
 links' records (`SemVmLinks.LinksWF`, what `sem_vm.rs` checks when it loads a
 book), the hypothesis `SemVmLinks.trace_sound_real` takes. -/
 def bookChecked (steps : List Step) (calls : List (Nat × Bool)) (op : Opening) : Bool :=
@@ -242,7 +276,7 @@ def bookChecked (steps : List Step) (calls : List (Nat × Bool)) (op : Opening) 
     !calls.isEmpty && calls.all (·.1 ≤ 16) && decide (calls.length < 2 ^ 64) &&
     op.book.srcs.all (fun s => decide (s.regionId < op.book.srcs.length) && decide (1 ≤ s.cost) &&
       decide (s.cost < 2 ^ 64)) &&
-    decide (steps.length + 4 + op.book.srcs.length < 2 ^ 64) && decide (SemVmLinks.LinksWF (book steps calls op))
+    decide (nRegions steps + 4 + op.book.srcs.length < 2 ^ 64) && decide (SemVmLinks.LinksWF (book steps calls op))
 
 /-- `bookChecked` on the book `b` and its compiled regions `regs`, as `emit` decides it: the book
 is built once and each region compiled once, for this check and for the file
@@ -254,7 +288,7 @@ def bookCheckedWith (b : SemBook) (regs : List CompiledSemRegion) (steps : List 
     !calls.isEmpty && calls.all (·.1 ≤ 16) && decide (calls.length < 2 ^ 64) &&
     op.book.srcs.all (fun s => decide (s.regionId < op.book.srcs.length) && decide (1 ≤ s.cost) &&
       decide (s.cost < 2 ^ 64)) &&
-    decide (steps.length + 4 + op.book.srcs.length < 2 ^ 64) && regs.all (fun r => decide (SemVmLinks.RegionWF b r))
+    decide (nRegions steps + 4 + op.book.srcs.length < 2 ^ 64) && regs.all (fun r => decide (SemVmLinks.RegionWF b r))
 
 theorem bookCheckedWith_eq (steps : List Step) (calls : List (Nat × Bool)) (op : Opening) :
     bookCheckedWith (book steps calls op) (book steps calls op).regions steps calls op = bookChecked steps calls op := by
@@ -301,12 +335,17 @@ def emit (dir : String) : IO Unit := do
   unless st.calls == allCalls.take first.ncalls do
     throw (IO.userError "the header's duplex calls are not the native verifier's")
   let mut steps : List Step := [⟨1, "header", 0, st.cur.apos, st.prog⟩]
-  let mut closing : Option (Nat × Nat) := none
+  -- Each step's pinned words, in the order of `steps`, and the constant export coordinates the
+  -- runs pass unread.
+  let mut pins : List (List (Nat × BitVec 64)) := [st.pins.reverse]
+  let mut consts : List (Nat × Bool) := []
+  let mut closing : Option (Nat × Nat × TransparentClosing.Closing) := none
   for r in runRows do
     let idx :: fam :: params := r | throw (IO.userError "runs.txt: expected <run index> <family> <parameter>..")
     let some ps := params.mapM parseNat | throw (IO.userError s!"runs.txt: bad parameters for {idx} {fam}")
-    -- A run starts at its cursor and absorbs its index first (`SlabVerifier::run`); the
-    -- closing step `end closing ..` runs from the cursor named `end` to `opening_start`.
+    -- A run starts at its cursor and absorbs its index first (`SlabVerifier::run`), pinned so that
+    -- equal runs share a region; the closing step `end closing ..` runs from the cursor named
+    -- `end` to `opening_start`.
     let (selector, start, next, body) ←
       if idx == "end" then
         let some start := cursors.find? (·.name == "end") | throw (IO.userError "cursors.txt: no end line")
@@ -319,7 +358,7 @@ def emit (dir : String) : IO Unit := do
         let some next := cursors[i + 1]? | throw (IO.userError s!"runs.txt: run {i} has no successor cursor")
         let some family := families.lookup fam | throw (IO.userError s!"runs.txt: unknown family {fam}")
         let some body := family ps | throw (IO.userError s!"runs.txt: family {fam} rejects {ps}")
-        pure (i + 2, start, next, (do absorbConst (BitVec.ofNat 64 i); body : VM Unit))
+        pure (i + 2, start, next, (do absorbPinned (BitVec.ofNat 64 i); body : VM Unit))
     let (_, st) := body.run { cur := start.cur, epos := start.epos }
     unless st.cur == next.cur do
       throw (IO.userError s!"{idx} ({fam}) ends at {repr st.cur}, the next step starts at {repr next.cur}")
@@ -329,9 +368,38 @@ def emit (dir : String) : IO Unit := do
       throw (IO.userError s!"{idx} ({fam}) leaves the exports stream at word {st.epos}, the next step's part starts at {next.epos}")
     if idx == "end" then
       -- `closing` exports its claim last: `committedVars` coordinates, then the value.
-      closing := some (st.epos - 5 * (ps.getD 1 0 + 1), ps.getD 1 0)
+      let some C := TransparentClosing.parse ps | throw (IO.userError s!"runs.txt: closing rejects {ps}")
+      closing := some (st.epos - 5 * (C.committedVars + 1), C.committedVars, C)
     steps := steps ++ [⟨selector, start.name, start.cur.apos, next.cur.apos, st.prog⟩]
-  let some (claimOff, cv) := closing | throw (IO.userError "runs.txt: no closing step; the opening needs its claim")
+    pins := pins ++ [st.pins.reverse]
+    consts := consts ++ st.consts.reverse
+  let some (claimOff, cv, C) := closing | throw (IO.userError "runs.txt: no closing step; the opening needs its claim")
+  -- Every constant a run leaves unread in the exports stream is a coordinate of a claim whose
+  -- value the closing step checks against that constant (`TransparentClosing.claimPoint`).
+  for (off, b) in consts do
+    let f := off / 5
+    let (k, i) := (f / (C.claimVars + 1), f % (C.claimVars + 1))
+    let checked := off % 5 == 0 && i < C.claimVars && match C.claims[k]? with
+      | some (mask, bits) => mask.testBit i && bits.testBit i == b
+      | none => false
+    unless checked do
+      throw (IO.userError s!"exports word {off}: a run leaves the constant {b} there to the closing step, which does not check it")
+  -- A step whose relative program no other step has checks its own pinned words; the pinned
+  -- words of steps that share a region are checked by one step of their own.
+  let rels := steps.map fun s => relProg s.prog
+  let mut shared : List (Nat × BitVec 64) := []
+  let mut withPins : List Step := []
+  for (s, ps) in steps.zip pins do
+    let p := relProg s.prog
+    if (rels.filter (· == p)).length == 1 then
+      withPins := withPins ++ [{ s with prog := s.prog ++ ps.map fun (o, w) => .word 0 o w }]
+    else
+      shared := shared ++ ps
+      withPins := withPins ++ [s]
+  steps := withPins
+  if let some lo := (shared.map (·.1)).min? then
+    let hi := (shared.map (·.1)).foldl max lo
+    steps := steps ++ [⟨pinsSelector, "pins", lo, hi + 1, shared.map fun (o, w) => .word 0 o w⟩]
   -- The replay chain covers the transcript up to the opening, which resumes an aligned duplex.
   unless !openStart.cur.squeezing && openStart.cur.pend == 0 do
     throw (IO.userError s!"the opening resumes at {repr openStart.cur}, not an aligned duplex")
@@ -365,13 +433,17 @@ def emit (dir : String) : IO Unit := do
   IO.FS.writeBinFile s!"{dir}/opening.txplan" (SemVmTranscript.encodeTxPlan p)
   IO.FS.writeBinFile s!"{dir}/opening.qpplan"
     (SemVmQueryPhase.encodeQpPlan p.arena r.powBits .merged true (SemVmQueryPhase.qpStages r p))
-  let lines := (steps.map fun s => s!"{s.selector} {s.name} {s.first} {s.last}") ++
+  let lines := (steps.map fun s =>
+      if s.selector == pinsSelector then s!"{s.selector} pins {" ".intercalate (shared.map (toString ·.1))}"
+      else s!"{s.selector} {s.name} {s.first} {s.last}") ++
     [s!"{replaySelector} replay 0 {absorbedWords calls}"]
   IO.FS.writeFile s!"{dir}/manifest.txt"
-    ("# <selector> <step> <first absorbed word> <one past its last absorbed word>\n" ++
+    ("# <selector> <step> <first absorbed word> <one past its last absorbed word>; the step of pinned words: " ++
+      s!"{pinsSelector} pins <absorbed word>..\n" ++
       "\n".intercalate lines ++ "\n" ++
       s!"# opening {openingSelector}: the binding step and the opening, {p.lanes.length} duplex calls; " ++
       s!"root at absorbed word {rootPos}, claim at export word {claimOff}\n")
-  IO.println s!"Emitted transparent_runs with {book.srcs.length} regions ({op.book.srcs.length} the opening's)"
+  IO.println (s!"Emitted transparent_runs with {book.srcs.length} regions ({op.book.srcs.length} the opening's); " ++
+    s!"its {steps.length} steps share {nRegions steps} regions, {shared.length} words pinned")
 
 end PanZk.Zkvm.TransparentEmit
