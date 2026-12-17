@@ -11,7 +11,7 @@ pub mod issuer;
 use crate::{delegated_watch::OBSERVE, dreggfi_router::draw_os_bytes, recovery_shards};
 use dreggference_wire::receipt::sha256;
 use panzk_passkey::prf_custody::{
-    open_audit_note_opening, open_authmesh_rabe1, seal_audit_note_opening, seal_authmesh_rabe1,
+    compute_authmesh_policy_id, open_audit_note_opening, open_authmesh_rabe1, seal_audit_note_opening, seal_authmesh_rabe1,
     AuthmeshRabe1Envelope, AuthmeshRoleKeypair, AuthmeshRolePublicKey, AUDIT_NONCE_BYTES,
     AUDIT_OPENING_MAGIC,
 };
@@ -85,11 +85,13 @@ impl DeliveryPolicy {
             instance_id: form.instance_id,
             prefix: form.result_cell.clone(),
         };
-        let policy = scope.authmesh_policy_id(
+        let policy = compute_authmesh_policy_id(
             form.owner,
+            &scope.canonical_bytes(),
             1 << OBSERVE,
             form.expiry_era.unwrap_or(u64::MAX),
-        );
+        )
+        .ok_or("a delivery policy requires an operation")?;
         // form.digest() covers the signed recipient and therefore the roster.
         Ok((policy, sha256(&[domain, &form.digest(), &policy])))
     }

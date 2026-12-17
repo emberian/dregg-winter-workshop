@@ -200,23 +200,6 @@ impl RegionScope {
         }
         out
     }
-
-    /// Compute the canonical `32 B` `DRGRABE1` `Authmesh` policy identifier binding
-    /// `(root, self, required_ops, max_era)` — bit-identical to
-    /// `panzk_passkey::prf_custody::compute_authmesh_policy_id`.
-    pub fn authmesh_policy_id(&self, root: PrincipalId, required_ops: u64, max_era: u64) -> [u8; 32] {
-        let scope_bytes = self.canonical_bytes();
-        let mut pre = Vec::with_capacity(19 + 8 + 8 + scope_bytes.len() + 8 + 8);
-        pre.extend_from_slice(b"DRG/AUTHMESH-POL/v1");
-        pre.extend_from_slice(&root.to_le_bytes());
-        pre.extend_from_slice(&(scope_bytes.len() as u64).to_le_bytes());
-        pre.extend_from_slice(&scope_bytes);
-        pre.extend_from_slice(&required_ops.to_le_bytes());
-        pre.extend_from_slice(&max_era.to_le_bytes());
-        let mut out = [0u8; 32];
-        turboshake256(&pre, 0x1F, &mut out);
-        out
-    }
 }
 
 // ---------------------------------------------------------------------------------------------

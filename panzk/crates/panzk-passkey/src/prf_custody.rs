@@ -2111,24 +2111,31 @@ pub fn authmesh_mlkem1024_rho() -> [u8; 32] {
 }
 
 /// Canonical `32 B` `Authmesh` policy digest binding `(root, region_scope_bytes, required_ops, max_era)`.
+///
+/// `None` for a policy that requires no operation (`AuthmeshPolicyGate.RequiresOps`, decided by
+/// [`dregg_authmesh::word::gate_requires_ops`]): such a policy is satisfied whatever its root is
+/// (`satisfiedBy_root_irrelevant`), so it names no one to seal to.
 pub fn compute_authmesh_policy_id(
     root: u64,
     region_scope_bytes: &[u8],
     required_ops: u64,
     max_era: u64,
-) -> [u8; 32] {
+) -> Option<[u8; 32]> {
+    if !dregg_authmesh::word::gate_requires_ops(required_ops) {
+        return None;
+    }
     let root_le = root.to_le_bytes();
     let scope_len_le = (region_scope_bytes.len() as u64).to_le_bytes();
     let ops_le = required_ops.to_le_bytes();
     let era_le = max_era.to_le_bytes();
-    tshake32(&[
+    Some(tshake32(&[
         AUTHMESH_POLICY_ID_TAG,
         &root_le,
         &scope_len_le,
         region_scope_bytes,
         &ops_le,
         &era_le,
-    ])
+    ]))
 }
 
 /// Public `Authmesh` role / delegate key registered on the `Spine` (`0` PKG: self-generated under
@@ -3193,7 +3200,8 @@ mod tests {
 
     #[test]
     fn drgrabe1_zero_pkg_multislot_policy_kem_wire_budgets_and_fallback() {
-        let policy_id = compute_authmesh_policy_id(77, b"region/bushel=9/inst=3/pfx=101", 0b1011, 500);
+        let policy_id = compute_authmesh_policy_id(77, b"region/bushel=9/inst=3/pfx=101", 0b1011, 500).unwrap();
+        assert_eq!(compute_authmesh_policy_id(77, b"region/bushel=9/inst=3/pfx=101", 0, 500), None);
         let payload = b"AuthGrant(root=77,scope=prefix:101,ops=0b1011,era<=500)+SealCarrier";
 
         // Derive 12 independent self-custodied role keys + 1 unauthorized outsider.

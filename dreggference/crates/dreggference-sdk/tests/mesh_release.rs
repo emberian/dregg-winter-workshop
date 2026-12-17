@@ -45,7 +45,7 @@ const PAYEE_PRF: [u8; 32] = [0xA2; 32];
 const HOST: HostId = [0x4D; 32];
 
 #[test]
-fn vm_and_role_keys_agree_on_canonical_scopes() {
+fn policy_ids_differ_by_scope_and_a_policy_requires_an_operation() {
     const ROOT: PrincipalId = 1;
     let mut ids = std::collections::HashSet::new();
     for scope in [
@@ -58,11 +58,11 @@ fn vm_and_role_keys_agree_on_canonical_scopes() {
             prefix: BitPrefix::from_bits([true, false, true]),
         },
     ] {
-        let id = scope.authmesh_policy_id(ROOT, OPS, EXPIRY);
+        let id = compute_authmesh_policy_id(ROOT, &scope.canonical_bytes(), OPS, EXPIRY).unwrap();
         assert!(ids.insert(id));
         assert_eq!(
-            id,
-            compute_authmesh_policy_id(ROOT, &scope.canonical_bytes(), OPS, EXPIRY)
+            compute_authmesh_policy_id(ROOT, &scope.canonical_bytes(), 0, EXPIRY),
+            None
         );
     }
 }
@@ -224,7 +224,8 @@ fn role_and_two_seats_deliver_one_bounded_delegation() {
     let (mut host, p) = open_tab();
     let scope = RegionScope::Object(TAB.0, TAB.1);
     let settle_link = link(&host, &p, p.payee.id, OPS);
-    let policy_id = scope.authmesh_policy_id(p.payer.id, OPS, EXPIRY);
+    let policy_id =
+        compute_authmesh_policy_id(p.payer.id, &scope.canonical_bytes(), OPS, EXPIRY).unwrap();
     // The payer's instruction: the call for tick 350, without its authority or the caller's
     // tag. The payee holds the payer's tagged link (`settle_link`), which is also what entitles
     // it to claim below; a 2,420-byte ML-DSA-44 link tag beside the call would not fit the
@@ -252,10 +253,7 @@ fn role_and_two_seats_deliver_one_bounded_delegation() {
     .unwrap();
     let wire = envelope.encode().unwrap();
     let envelope = AuthmeshRabe1Envelope::decode(&wire).unwrap();
-    assert_eq!(
-        envelope.policy_id,
-        compute_authmesh_policy_id(p.payer.id, &scope.canonical_bytes(), OPS, EXPIRY)
-    );
+    assert_eq!(envelope.policy_id, policy_id);
     let mut read =
         decode_signed_call(&open_authmesh_rabe1(&auditor_role, &envelope).unwrap()).unwrap();
     assert_eq!(read, draft);

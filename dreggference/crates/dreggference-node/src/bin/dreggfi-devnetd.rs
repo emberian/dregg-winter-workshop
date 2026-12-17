@@ -8158,7 +8158,7 @@ mod tests {
         assert!(opened_grad.len() >= 8 && &opened_grad[..8] == b"DRGPM5\x02\0");
 
         // 6. `DRGRABE1` `< 4 KB` Multi-Slot Policy Memo (S=4 roles, 2,644 B) + `DRGWIBE1` fallback + dedup/size cap (`M-21`)!
-        let policy_id = compute_authmesh_policy_id(77, b"bushel=1/inst=2/pfx=101", 0b11, 1_000);
+        let policy_id = compute_authmesh_policy_id(77, b"bushel=1/inst=2/pfx=101", 0b11, 1_000).unwrap();
         let role_kps: Vec<_> = (0..4u8)
             .map(|i| {
                 FaceIdPrfCustody::from_prf_secret([0xD0 + i; 32])
