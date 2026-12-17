@@ -1,5 +1,6 @@
 import SolanaLift.CheckedRows
 import PanZk.Zkvm.WordSlab
+import PanZk.Zkvm.LaneBytes
 
 /-!
 # TransferChecked with its linear words eliminated
@@ -58,7 +59,7 @@ theorem checkedElim_relation {c2 : Circuit} {kept : Array Nat}
 /-- The two artifacts `solana-lift-emit` writes: the circuit (`SLBC`) and its word map. -/
 def checkedElimBytes : Option (ByteArray × ByteArray) :=
   checkedElim.map fun (c, kept) =>
-    (encodeSlabCircuitSlbc c.base, kept.foldl pushU32LE ByteArray.empty)
+    (encodeSlabCircuitSlbc c.base, PanZk.Zkvm.LaneBytes.keptBytes kept)
 
 /-! ## The lane form
 
@@ -90,19 +91,50 @@ theorem checkedLanes_relation {c3 : Circuit} {forms : List PortForm} {kept : Arr
 
 #assert_std_axioms checkedLanes_relation
 
-/-- A port form as nine bytes: kind (`0` word, `1` constant, `2` free value) and a u64 LE
-payload (the lane word, the constant, or the free value's number). -/
-def encodeForm (b : ByteArray) : PortForm → ByteArray
-  | .word i => pushU64LE (b.push 0) (BitVec.ofNat 64 i)
-  | .const c => pushU64LE (b.push 1) c
-  | .free v => pushU64LE (b.push 2) (BitVec.ofNat 64 v)
+open PanZk.Zkvm.WordSlab (formAt chainOk receiverOk boundary stepLanes_chain)
 
-/-- The lane form's three artifacts: the circuit (`SLBC`, no public words), its word map, and
-the port forms in port order (input state, published words, output state, the constant one). -/
+-- Every state position of the emitted forms is a word on both sides, one constant on both
+-- sides, or one free value on both sides.
+#guard (checkedLanes.map fun q => chainOk q.2.1 83 7) = some true
+
+/-- **A chain of TransferChecked lanes in the lane form is a chain of TransferChecked steps.**
+`xs.length` lanes, lane `u` publishing `xs[u]`, the receiver given the start state `start` and the
+end state `stop`: lane `u` is a step of `Relation checkedStep checkedPorts` from `boundary u` to
+`boundary (u + 1)`, `boundary 0 = start` and `boundary xs.length = stop`, so
+`checked_relation_executes` makes each lane a run of the certified program bytes.
+
+Who discharges each hypothesis (`PanZk.Zkvm.WordSlab.stepLanes_chain`): `h`, the emitter;
+`shape` and `recv`, the receiver, evaluating `chainOk` and `receiverOk` on the emitted
+`.forms` and its statement (`panzk-zkvm/tests/lane_kit/mod.rs`, `Template::new` and
+`Template::receiver`);
+`sat`, the SIMD word-AND proof of the 22 rows in every lane; `link`, `pubs`, `first`, `last`,
+the adjacent links (lane to lane, the instruction table, the start row, the end row). -/
+theorem checkedLanes_chain {c3 : Circuit} {forms : List PortForm} {kept : Array Nat}
+    (h : checkedLanes = some (c3, forms, kept)) {start stop : List Word}
+    {xs : List (List Word)} {w : Nat → Nat → Word}
+    (shape : chainOk forms 83 7 = true) (recv : receiverOk forms 83 7 start stop xs = true)
+    (hstart : start.length = 83) (hstop : stop.length = 83) (hxs : ∀ x ∈ xs, x.length = 7)
+    (sat : ∀ u, u < xs.length → c3.Sat [] (w u))
+    (link : ∀ u, u + 1 < xs.length → ∀ j, j < 83 → ∀ i o, formAt forms j = .word i →
+      formAt forms (83 + 7 + j) = .word o → w (u + 1) i = w u o)
+    (pubs : ∀ u (hu : u < xs.length), ∀ k, k < 7 → ∀ i, formAt forms (83 + k) = .word i →
+      w u i = xs[u].getD k 0)
+    (first : ∀ j, j < 83 → ∀ i, formAt forms j = .word i → w 0 i = start.getD j 0)
+    (last : ∀ j, j < 83 → ∀ o, formAt forms (83 + 7 + j) = .word o →
+      w (xs.length - 1) o = stop.getD j 0)
+    (u : Nat) (hu : u < xs.length) :
+    Relation checkedStep checkedPorts (boundary forms 83 7 xs.length start stop w u) xs[u]
+      (boundary forms 83 7 xs.length start stop w (u + 1)) :=
+  stepLanes_chain h (by simp [checkedPorts]) (by simp [checkedPorts]) (by simp [checkedPorts])
+    shape recv hstart hstop hxs sat link pubs first last u hu
+
+#assert_std_axioms checkedLanes_chain
+
+/-- The lane form's three artifacts (`PanZk.Zkvm.LaneBytes.lanesBytes`): the circuit (`SLBC`, no
+public words), its word map, and the port forms in port order (input state, published words,
+output state, the constant one). -/
 def checkedLanesBytes : Option (ByteArray × ByteArray × ByteArray) :=
-  checkedLanes.map fun (c, forms, kept) =>
-    (encodeSlabCircuitSlbc c.base, kept.foldl pushU32LE ByteArray.empty,
-      forms.foldl encodeForm ByteArray.empty)
+  checkedLanes.map fun (c, forms, kept) => PanZk.Zkvm.LaneBytes.lanesBytes c forms kept
 
 end Checked
 end SolanaLift
