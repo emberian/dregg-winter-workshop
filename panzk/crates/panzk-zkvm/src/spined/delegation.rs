@@ -173,7 +173,7 @@ impl Deployment {
         auth.pin_root(
             self.owner,
             &self.root,
-            GrantScope::Object(self.object.0, self.object.1),
+            GrantScope::on(crate::bushel_host::cell_target(self.object.0, self.object.1)),
         )
         .map_err(invalid)?;
         let bushel = host.bushel_host_mut();
@@ -186,7 +186,12 @@ impl Deployment {
             caveat_id: self.terms.caveat_id,
         };
         bushel
-            .require_delegated_oracle(self.owner, self.object, condition, &self.terms.digest())
+            .require_delegated_oracle(
+                self.owner,
+                crate::bushel_host::cell_target(self.object.0, self.object.1),
+                condition,
+                &self.terms.digest(),
+            )
             .map_err(invalid)?;
         *bushel = BushelHost::restore_checkpoint(bushel, checkpoint, &self.initial)?;
         bushel.set_anchor(AnchorView {

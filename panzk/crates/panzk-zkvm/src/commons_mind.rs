@@ -350,7 +350,7 @@ pub struct CommonsMindSpec {
 
 impl CommonsMindSpec {
     pub fn target(&self) -> Target {
-        (self.bushel_id, self.instance_id)
+        Target::index(self.bushel_id, self.instance_id)
     }
 
     /// The agent's whole spending authority in `epoch`: itself as root and holder, on itself,
@@ -361,7 +361,7 @@ impl CommonsMindSpec {
         AuthGrant {
             root: self.instance_id,
             holder: self.instance_id,
-            scope: GrantScope::Object(self.bushel_id, self.instance_id),
+            scope: GrantScope::on(Target::index(self.bushel_id, self.instance_id)),
             ops_mask: 1 << COMMONS_SPEND_BIT,
             offset: 0,
             cap: self.max_epoch_spend,

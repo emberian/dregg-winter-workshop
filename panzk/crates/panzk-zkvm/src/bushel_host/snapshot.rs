@@ -408,10 +408,9 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
         registry(&mut out, &self.pqtlsn_caveats, |c| c.digest());
         registry(&mut out, &self.zkml_caveats, |c| c.caveat.digest());
         count(&mut out, self.delegated_oracles.len());
-        for (&(root, (bushel, object)), conditions) in &self.delegated_oracles {
+        for (&(root, target), conditions) in &self.delegated_oracles {
             put_u64(&mut out, root);
-            put_u64(&mut out, bushel);
-            put_u64(&mut out, object);
+            out.extend_from_slice(&target.bytes());
             let mut keys: Vec<_> = conditions.iter().map(|c| (c.verifier, c.caveat_id)).collect();
             keys.sort_unstable();
             count(&mut out, keys.len());

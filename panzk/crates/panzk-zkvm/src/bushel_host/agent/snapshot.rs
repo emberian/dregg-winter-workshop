@@ -6,7 +6,7 @@
 use super::super::snapshot::{count, get_blob, get_count, put_blob};
 use super::{
     AgentPendingForm, AgentSlot, AgentTable, BTreeMap, BTreeSet, BushelHost, CallAuthenticator,
-    Digest50, FloorChecker, ToolCallSpec, ToolKernels, UmemBoundary,
+    Digest50, FloorChecker, ToolCallSpec, ToolKernels, UmemBoundary, cell_target, target_cell,
 };
 use crate::agent_continuation::{ParkedAnswer, ToolEvidence};
 use crate::spined::{Dec, SpinedError, get_table, put_table, put_u64};
@@ -14,11 +14,12 @@ use crate::spined::{Dec, SpinedError, get_table, put_table, put_u64};
 impl AgentTable {
     fn valid_for<A: CallAuthenticator, F: FloorChecker>(&self, host: &BushelHost<A, F>) -> bool {
         self.slots.iter().all(|(&target, slot)| {
-            host.classes.contains_key(&target.0)
-                && host.anchors.contains_key(&target)
-                && !host.tabs.contains_key(&target)
-                && !host.class_instances.contains_key(&target)
-                && !host.peer_cohorts.contains_key(&target)
+            let Some(cell) = target_cell(target) else { return false };
+            host.classes.contains_key(&target.bushel)
+                && host.anchors.contains_key(&cell)
+                && !host.tabs.contains_key(&cell)
+                && !host.class_instances.contains_key(&cell)
+                && !host.peer_cohorts.contains_key(&cell)
                 && slot
                     .handlers
                     .keys()
@@ -68,7 +69,8 @@ impl AgentTable {
             .map_err(|_| SpinedError::Unencodable("agent verifier registry"))?;
         put_blob(out, &registry);
         count(out, self.slots.len());
-        for (&(class, instance), slot) in &self.slots {
+        for (&target, slot) in &self.slots {
+            let (class, instance) = target_cell(target).ok_or(SpinedError::Unencodable("agent slot off the host"))?;
             for word in [class, instance, slot.owner, slot.mailbox_bits] {
                 put_u64(out, word);
             }
@@ -123,7 +125,7 @@ impl AgentTable {
         };
         let n = get_count(d, 56)?;
         for _ in 0..n {
-            let target = (d.u64()?, d.u64()?);
+            let target = cell_target(d.u64()?, d.u64()?);
             if agents
                 .slots
                 .last_key_value()

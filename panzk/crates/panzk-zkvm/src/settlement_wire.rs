@@ -174,26 +174,14 @@ fn get_deltas(r: &mut WireReader<'_>) -> Result<Vec<AssetDelta>, WireError> {
 }
 
 fn put_scope(out: &mut WireWriter, scope: &GrantScope) {
-    match scope {
-        GrantScope::Any => out.u8(0),
-        GrantScope::Bushel(bushel) => {
-            out.u8(1);
-            out.u64(*bushel);
-        }
-        GrantScope::Object(bushel, instance) => {
-            out.u8(2);
-            out.u64(*bushel);
-            out.u64(*instance);
-        }
-    }
+    out.raw(&scope.bytes());
 }
 
 fn get_scope(r: &mut WireReader<'_>) -> Result<GrantScope, WireError> {
-    match r.u8()? {
-        0 => Ok(GrantScope::Any),
-        1 => Ok(GrantScope::Bushel(r.u64()?)),
-        2 => Ok(GrantScope::Object(r.u64()?, r.u64()?)),
-        _ => invalid("grant scope"),
+    let bytes = r.take(dregg_authmesh::SCOPE_BYTES)?.try_into().expect("length taken");
+    match GrantScope::from_bytes(bytes) {
+        Some(scope) => Ok(scope),
+        None => invalid("grant scope"),
     }
 }
 

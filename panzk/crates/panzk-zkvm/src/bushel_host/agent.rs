@@ -16,7 +16,7 @@ use dsig_hypergraph::kernel_receipt::{ChainKernel, KernelDigest, RegionKernel};
 
 use super::{
     AcceptedReceipt, AssetDelta, BushelHost, BushelId, CallAuthenticator, Digest50, FloorChecker,
-    HostError, InstanceId, LogEntry, MethodEntry, NotifyCap, PrincipalId, Submitted, Target, cap_turn_message,
+    HostError, InstanceId, LogEntry, MethodEntry, NotifyCap, PrincipalId, Submitted, Target, cap_turn_message, cell_target, target_cell,
     digest50, net_deltas, words_bytes,
 };
 use crate::agent_continuation::{
@@ -117,7 +117,7 @@ pub fn agent_twist_message(
 ) -> Digest50 {
     digest50(
         b"bushel.agent.twist.v1",
-        &[&words_bytes(&[owner, target.0, target.1]), pre_root, &turn.digest()],
+        &[&words_bytes(&[owner]), &target.bytes(), pre_root, &turn.digest()],
     )
 }
 
@@ -192,7 +192,7 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
         turn: &TwistPageTurn,
         tag: &[u8],
     ) -> Result<Submitted, HostError> {
-        let target = (bushel_id, instance_id);
+        let target = cell_target(bushel_id, instance_id);
         let Some(slot) = self.agents.slots.get(&target) else {
             return no("agent instance is not open");
         };
@@ -242,7 +242,7 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
         }
         let cell_dom = ms.default_domain.unwrap_or(self.home);
         self.agents.slots.insert(
-            (bushel_id, instance_id),
+            cell_target(bushel_id, instance_id),
             AgentSlot {
                 owner,
                 boundary: genesis,
@@ -263,14 +263,14 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
 
     /// The boundary of an open agent instance.
     pub fn agent_boundary(&self, bushel_id: BushelId, instance_id: InstanceId) -> Option<&UmemBoundary> {
-        self.agents.slots.get(&(bushel_id, instance_id)).map(|s| &s.boundary)
+        self.agents.slots.get(&cell_target(bushel_id, instance_id)).map(|s| &s.boundary)
     }
 
     /// The first pending hole of an open agent instance (convenience for single-hole callers).
     pub fn agent_pending(&self, bushel_id: BushelId, instance_id: InstanceId) -> Option<&AgentPendingForm> {
         self.agents
             .slots
-            .get(&(bushel_id, instance_id))?
+            .get(&cell_target(bushel_id, instance_id))?
             .pending_holes
             .values()
             .next()
@@ -284,7 +284,7 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
     ) -> Option<&BTreeMap<Digest50, AgentPendingForm>> {
         self.agents
             .slots
-            .get(&(bushel_id, instance_id))
+            .get(&cell_target(bushel_id, instance_id))
             .map(|s| &s.pending_holes)
     }
 
@@ -297,7 +297,7 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
     ) -> Option<&AgentPendingForm> {
         self.agents
             .slots
-            .get(&(bushel_id, instance_id))?
+            .get(&cell_target(bushel_id, instance_id))?
             .pending_holes
             .get(hole_id)
     }
@@ -306,7 +306,7 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
     pub fn agent_mailbox_bits(&self, bushel_id: BushelId, instance_id: InstanceId) -> Option<u64> {
         self.agents
             .slots
-            .get(&(bushel_id, instance_id))
+            .get(&cell_target(bushel_id, instance_id))
             .map(|s| s.mailbox_bits)
     }
 
@@ -317,7 +317,7 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
         if !cap.admits_signal(cap.target, badge) {
             return no("notify cap refuses signal right or badge mask");
         }
-        let Some(slot) = self.agents.slots.get_mut(&cap.target) else {
+        let Some(slot) = self.agents.slots.get_mut(&cell_target(cap.target.0, cap.target.1)) else {
             return no("agent instance is not open");
         };
         slot.mailbox_bits |= badge;
@@ -334,7 +334,7 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
         bucket_idx: u64,
     ) -> Vec<Digest50> {
         let now_era = self.anchor.root_era;
-        let Some(slot) = self.agents.slots.get_mut(&(bushel_id, instance_id)) else {
+        let Some(slot) = self.agents.slots.get_mut(&cell_target(bushel_id, instance_id)) else {
             return Vec::new();
         };
         let Some(candidates) = slot.expiry_buckets.get(&bucket_idx).cloned() else {
@@ -536,13 +536,14 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
         next_commit: Digest50,
         deltas: &[AssetDelta],
     ) -> Submitted {
+        let (bushel_id, instance_id) = target_cell(target).expect("an agent slot is a host cell");
         let receipt = AcceptedReceipt {
-            bushel_id: target.0,
-            instance_id: target.1,
+            bushel_id,
+            instance_id,
             nullifier,
             next_commit,
             deltas: net_deltas(deltas),
-            domain: self.cell_domain(target.0, target.1),
+            domain: self.cell_domain(bushel_id, instance_id),
             stale_lag_eras: None,
         };
         self.append(LogEntry::Accepted(receipt))
@@ -556,7 +557,7 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
         hole_id: &Digest50,
         fill: &ToolFill,
     ) -> Result<Submitted, HostError> {
-        let target = (bushel_id, instance_id);
+        let target = cell_target(bushel_id, instance_id);
         let Some(pre) = self.agents.slots.get(&target).map(|s| s.boundary.root()) else {
             return Err(HostError::PeerDisagrees { what: "agent instance is not open" });
         };
@@ -571,7 +572,7 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
         instance_id: InstanceId,
         fill: &ToolFill,
     ) -> Result<Submitted, HostError> {
-        let target = (bushel_id, instance_id);
+        let target = cell_target(bushel_id, instance_id);
         let Some(pre) = self.agents.slots.get(&target).map(|s| s.boundary.root()) else {
             return Err(HostError::PeerDisagrees { what: "agent instance is not open" });
         };

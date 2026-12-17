@@ -23,7 +23,7 @@ use dsig_slab::slab_circuit::SlabCircuitProof;
 use dsig_twist::{UmemBoundary as TwistUmemBoundary, UmemRoot};
 
 use crate::bushel_host::{
-    AssetDelta, BushelId, Digest50, InstanceId, PrincipalId, Target, digest50, words_bytes,
+    AssetDelta, BushelId, Digest50, ObjectName, PrincipalId, Target, digest50, words_bytes,
 };
 use crate::prefix_umem_circuit::{PrivSpineCircuit, PrivSpineStatement};
 
@@ -139,10 +139,10 @@ impl BitPrefix {
 pub enum RegionScope {
     Any,
     Bushel(BushelId),
-    Object(BushelId, InstanceId),
+    Object(BushelId, ObjectName),
     Region {
         bushel_id: BushelId,
-        instance_id: InstanceId,
+        instance_id: ObjectName,
         prefix: BitPrefix,
     },
 }
@@ -151,10 +151,10 @@ impl RegionScope {
     pub fn covers_region(&self, target: Target, prefix: &BitPrefix) -> bool {
         match self {
             Self::Any => true,
-            Self::Bushel(b) => target.0 == *b,
-            Self::Object(b, i) => target == (*b, *i),
+            Self::Bushel(b) => target.bushel == *b,
+            Self::Object(b, i) => target == Target::new(*b, *i),
             Self::Region { bushel_id, instance_id, prefix: scope_pfx } => {
-                target == (*bushel_id, *instance_id) && scope_pfx.is_prefix_of(prefix)
+                target == Target::new(*bushel_id, *instance_id) && scope_pfx.is_prefix_of(prefix)
             }
         }
     }
@@ -189,12 +189,12 @@ impl RegionScope {
             Self::Object(b, i) => {
                 out.push(2);
                 out.extend_from_slice(&b.to_le_bytes());
-                out.extend_from_slice(&i.to_le_bytes());
+                out.extend_from_slice(i.as_bytes());
             }
             Self::Region { bushel_id, instance_id, prefix } => {
                 out.push(3);
                 out.extend_from_slice(&bushel_id.to_le_bytes());
-                out.extend_from_slice(&instance_id.to_le_bytes());
+                out.extend_from_slice(instance_id.as_bytes());
                 out.extend_from_slice(&prefix.canonical_bytes());
             }
         }
@@ -636,19 +636,19 @@ impl PrefixRadixUmem {
         let scope_prefix: Option<&BitPrefix> = match frustum_scope {
             RegionScope::Any => None,
             RegionScope::Bushel(b) => {
-                if target.0 != *b {
+                if target.bushel != *b {
                     return (Vec::new(), 0);
                 }
                 None
             }
             RegionScope::Object(b, i) => {
-                if target != (*b, *i) {
+                if target != Target::new(*b, *i) {
                     return (Vec::new(), 0);
                 }
                 None
             }
             RegionScope::Region { bushel_id, instance_id, prefix } => {
-                if target != (*bushel_id, *instance_id) {
+                if target != Target::new(*bushel_id, *instance_id) {
                     return (Vec::new(), 0);
                 }
                 Some(prefix)
@@ -871,7 +871,7 @@ impl BlindFrameSpine {
         digest50(
             b"bushel.umem.blind_frame_spine.v1",
             &[
-                &words_bytes(&[self.target.0, self.target.1]),
+                &self.target.bytes(),
                 &pfx,
                 &self.pre_tree_root,
                 &self.post_tree_root,

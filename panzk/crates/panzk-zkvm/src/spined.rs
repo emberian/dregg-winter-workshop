@@ -291,27 +291,12 @@ impl<'a> Dec<'a> {
 }
 
 fn put_scope(out: &mut Vec<u8>, s: &GrantScope) {
-    match s {
-        GrantScope::Any => out.push(0),
-        GrantScope::Bushel(b) => {
-            out.push(1);
-            put_u64(out, *b);
-        }
-        GrantScope::Object(b, i) => {
-            out.push(2);
-            put_u64(out, *b);
-            put_u64(out, *i);
-        }
-    }
+    out.extend_from_slice(&s.bytes());
 }
 
 fn get_scope(d: &mut Dec<'_>) -> Result<GrantScope, SpinedError> {
-    match d.u8()? {
-        0 => Ok(GrantScope::Any),
-        1 => Ok(GrantScope::Bushel(d.u64()?)),
-        2 => Ok(GrantScope::Object(d.u64()?, d.u64()?)),
-        _ => Err(SpinedError::Malformed("grant scope tag")),
-    }
+    let bytes = d.take(dregg_authmesh::SCOPE_BYTES)?.try_into().expect("length taken");
+    GrantScope::from_bytes(bytes).ok_or(SpinedError::Malformed("grant scope"))
 }
 
 pub(crate) fn put_domain(out: &mut Vec<u8>, dom: &OrderingDomain) {
