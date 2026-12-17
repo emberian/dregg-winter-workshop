@@ -16,7 +16,7 @@ use std::time::Instant;
 
 use dsig_binfield::{BinExt, BinTarget, BinTranscript, BinZkProfile};
 use dsig_curves::{
-    Artifact, BENCH_ADC_4096, BENCH_ADC_16384, BENCH_MUL_1024, BENCH_MUL_4096, BENCH_READ_4096, BENCH_READ_16384,
+    Artifact, BENCH_ADC_4096, BENCH_ADC_16384, BENCH_MUL_1024, BENCH_MUL_4096, BENCH_READ_4096, BENCH_READ_16384, BENCH_WIDE_1024, BENCH_WIDE_4096,
     FIELDMUL_CHAIN_32, FIELDMUL_CHAIN_128, Recipe, no_hints,
 };
 use dsig_field::rng::XofRng;
@@ -100,6 +100,13 @@ fn measure_mul_rows() {
 
 #[test]
 #[ignore = "measurement: run on a quiet machine with --ignored --nocapture"]
+fn measure_wide_mul_rows() {
+    let (r1, r2) = (run_slbc(BENCH_WIDE_1024, &any_word, 3), run_slbc(BENCH_WIDE_4096, &any_word, 3));
+    report("128x128 multiplication row (IntMulCo, SLBC v3)", "row", 1024, &r1, 4096, &r2);
+}
+
+#[test]
+#[ignore = "measurement: run on a quiet machine with --ignored --nocapture"]
 fn measure_carry_rows() {
     let (r1, r2) = (run_slbc(BENCH_ADC_4096, &any_word, 3), run_slbc(BENCH_ADC_16384, &any_word, 3));
     report("carry row (WordAndCo)", "row", 4096, &r1, 16384, &r2);
@@ -116,7 +123,7 @@ fn measure_byte_lookups() {
 #[ignore = "measurement: run on a quiet machine with --ignored --nocapture"]
 fn measure_field_multiplications() {
     let (r1, r2) = (run_slbc(FIELDMUL_CHAIN_32, &any_word, 3), run_slbc(FIELDMUL_CHAIN_128, &any_word, 3));
-    report("multiplication mod 2^255-19 (16 mul rows, 67 AND rows)", "field multiplication", 32, &r1, 128, &r2);
+    report("multiplication mod 2^255-19 (4 wide mul rows, 62 AND rows)", "field multiplication", 32, &r1, 128, &r2);
 }
 
 /// Transparent prover of one coprocessor on a fresh table: commit, coprocessor, opening.

@@ -75,7 +75,7 @@ fn fieldmul_proof_binds_the_product() {
             .is_err()
     );
     let mut w2 = w.clone();
-    w2[109] ^= 1;
+    w2[70] ^= 1;
     assert!(matches!(c.check_witness(&pub_io(&c, &w2), &w2), Err(SlabCircuitError::AndRowUnsatisfied(_))));
 }
 
