@@ -5,7 +5,7 @@ import { execFileSync } from "node:child_process";
 import { readFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { resolve } from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { pathToFileURL } from "node:url";
 import { createServer, preview } from "vite";
 
 const { chromium } = createRequire(import.meta.url)("playwright");
@@ -17,53 +17,57 @@ const now = 1_800_000_000;
 const pins = createRequire(import.meta.url)("../src/flows/service-pins.json");
 const valid = { ...pins, available: true, status: "ready", observed_unix_s: now, checked_unix_s: now };
 const closed = (status, observed_unix_s = now) => ({ version: 1, available: false, status, observed_unix_s });
-// Check the copyable commands against the actual CLI without evaluating
-// shell syntax or entering any of the launcher's spending paths.
+// Check the copyable commands the page builds for the native buyer
+// (dreggference-node src/bin/buy-confidential.rs, whose tests parse the
+// same argument shapes) without running any of them.
 function checkCommands(commands, offer, count, customized = false, lease = 1) {
-  execFileSync(
-    "python3",
-    [
-      "-I",
-      "-c",
-      `
-import json, runpy, shlex, sys
-cli = runpy.run_path("scripts/buy-confidential")
-offer, commands, count, customized, lease = json.load(sys.stdin)
-cli["check_offer"](json.dumps(offer), offer["worker_owner"], offer["checked_unix_s"])
-actions = []
-for command in commands:
-    program, *args = shlex.split(command.replace(chr(92) + chr(10), ""))
-    assert program == "scripts/buy-confidential"
-    parsed = cli["parser"]().parse_args(args)
-    actions.append(parsed.action)
-    if parsed.action in ("buy", "use-funded"):
-        assert parsed.worker_owner == offer["worker_owner"]
-        n = count if parsed.action == "buy" else min(4, count - 4 * (lease - 1))
-        assert int(parsed.tokens) == n
-    if parsed.action == "buy":
-        assert int(parsed.max_lamports) == count * offer["ticks_per_token"] * int(offer["unit_price"])
-        assert "DEVNET_PAYER:?" in str(parsed.devnet_payer)
-    if hasattr(parsed, "directory"):
-        root = "job_17" if customized else "purchase"
-        if lease > 1 and parsed.action in ("status", "use-funded", "refund"):
-            assert parsed.directory.name == f"lease-{lease}"
-            assert parsed.directory.parent.name == root
-        else:
-            assert parsed.directory.name == root
-    if hasattr(parsed, "ids"):
-        assert parsed.ids == customized
-        file = "restart" if parsed.action == "use-funded" and lease > 1 else "prompt"
-        assert parsed.prompt.name == file + (".json" if customized else ".txt")
-    if hasattr(parsed, "helius"):
-        assert parsed.helius == customized
-assert actions == ["prepare", "buy", "status", "verify", "use-funded", "refund"]
-`,
-    ],
-    {
-      cwd: fileURLToPath(new URL("../../../", import.meta.url)),
-      input: JSON.stringify([offer, commands, count, customized, lease]),
-    },
-  );
+  const words = (command) =>
+    command.replace(/\\\n/g, "").match(/"[^"]*"|\S+/g).map((w) => w.replace(/^"(.*)"$/, "$1"));
+  const base = (path) => path.split("/").pop();
+  const parent = (path) => base(path.split("/").slice(0, -1).join("/"));
+  const actions = [];
+  for (const command of commands) {
+    const [program, action, ...rest] = words(command);
+    assert.equal(program, "buy-confidential");
+    actions.push(action);
+    const flags = new Map();
+    const positional = [];
+    for (let i = 0; i < rest.length; i++) {
+      if (["--ids", "--helius"].includes(rest[i])) flags.set(rest[i], true);
+      else if (rest[i].startsWith("--")) flags.set(rest[i], rest[++i]);
+      else positional.push(rest[i]);
+    }
+    const prompted = !["status", "refund"].includes(action);
+    assert.equal(positional.length, action === "prepare" || !prompted ? 1 : 2);
+    if (action === "buy" || action === "use-funded") {
+      assert.equal(flags.get("--worker-owner"), offer.worker_owner);
+      const n = action === "buy" ? count : Math.min(4, count - 4 * (lease - 1));
+      assert.equal(Number(flags.get("--tokens")), n);
+    }
+    if (action === "buy") {
+      assert.equal(Number(flags.get("--max-lamports")), count * offer.ticks_per_token * Number(offer.unit_price));
+      assert.match(flags.get("--devnet-payer"), /DEVNET_PAYER:\?/);
+    }
+    if (action !== "prepare") {
+      const directory = positional[positional.length - 1];
+      const root = customized ? "job_17" : "purchase";
+      if (lease > 1 && ["status", "use-funded", "refund"].includes(action)) {
+        assert.equal(base(directory), `lease-${lease}`);
+        assert.equal(parent(directory), root);
+      } else {
+        assert.equal(base(directory), root);
+      }
+    }
+    if (prompted) {
+      assert.equal(flags.has("--ids"), customized);
+      const file = action === "use-funded" && lease > 1 ? "restart" : "prompt";
+      assert.equal(base(positional[0]), file + (customized ? ".json" : ".txt"));
+    }
+    if (["buy", "use-funded", "status", "refund"].includes(action)) {
+      assert.equal(flags.has("--helius"), customized);
+    }
+  }
+  assert.deepEqual(actions, ["prepare", "buy", "status", "verify", "use-funded", "refund"]);
 }
 for (const [name, length] of [
   ["worker_owner", 64],
@@ -204,7 +208,7 @@ try {
     for (const input of await panel.locator("[data-view=setup] pre").allTextContents()) {
       execFileSync("/bin/sh", ["-n"], { input });
       if (input.startsWith("git clone")) continue;
-      assert.ok(input.includes('export PATH="$JOB/venv/bin:$PWD/target/debug:$PWD/target/debug/examples:$PATH"'));
+      assert.ok(input.includes('export PATH="$PWD/target/debug:$PWD/target/debug/examples:$PATH"'));
       if (input.includes("cargo build")) assert.ok(input.includes('--target-dir "$PWD/target"'));
     }
     await layout();
@@ -297,7 +301,7 @@ try {
       await layout();
       await panel.locator("summary").click();
       const directory = panel.locator("[data-dir]");
-      for (const bad of ["", "../wrong", "-opt", "venv", "a".repeat(41), "$(do-not-display)"]) {
+      for (const bad of ["", "../wrong", "-opt", "sketches", "a".repeat(41), "$(do-not-display)"]) {
         await directory.fill(bad);
         assert.equal(await directory.getAttribute("aria-invalid"), "true");
         assert.equal(await command.textContent(), "");

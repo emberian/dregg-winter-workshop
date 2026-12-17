@@ -1,4 +1,4 @@
-//! Buyer side of scripts/buy-confidential. The local wallet controller owns
+//! Buyer side of the buy-confidential binary. The local wallet controller owns
 //! the bank checks and voucher transport. Only the encrypted DPW stream
 //! reaches the compute connection. Stdout carries only DTIK and the local
 //! end-of-lease marker during buy.
