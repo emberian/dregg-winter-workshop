@@ -1901,25 +1901,39 @@ impl IntMulCo {
         let mut w = w;
         let mut u = par::map_range(1usize << n, 64, |x| w[x * lb..(x + 1) * lb].iter().fold(BinExt::ZERO, |acc, &v| acc ^ v));
         let mut ab: Vec<Vec<BinExt>> = abar.to_vec();
-        // The bit columns after the first round, `bf[x lb + c]`.
-        let mut bf: Vec<BinExt> = Vec::new();
         let mut rounds = Vec::with_capacity(n);
-        let mut point = Vec::with_capacity(n);
+        let mut point: Vec<BinExt> = Vec::with_capacity(n);
         let grain = (GRAIN / lb).max(4);
+        // A pair's terms of one product from its `G(X) = sum_c W_c(X) b_c(X)` at 0, 1 and the leading
+        // coefficient, and its `Abar_k` at the pair's two rows: `(a0 + da X)` is `Abar_k(X) + 1`.
+        let product_terms = |g0: BinExt, g_one: BinExt, g2: BinExt, a_lo: BinExt, a_hi: BinExt| {
+            let g1 = g_one ^ g0 ^ g2;
+            let (a0, da) = (a_lo ^ BinExt::ONE, a_lo ^ a_hi);
+            [a0 * g0, (a0 * g2) ^ (da * g1), da * g2]
+        };
+        // The rounds after the first write the folded weights and bit columns (`[x lb + c]`) as they
+        // sum over them, alternating between two buffers each: the weights' first is `w`.
+        let half = if n >= 1 { lb << (n - 1) } else { 0 };
+        let mut w_b = vec![BinExt::ZERO; half];
+        let mut b_a = vec![BinExt::ZERO; half];
+        let mut b_b = vec![BinExt::ZERO; half / 2];
+        struct TwistTask<'a> {
+            p0: usize,
+            w: &'a mut [BinExt],
+            b: &'a mut [BinExt],
+            msg: [BinExt; 3],
+        }
         for round in 0..n {
-            let pairs = u.len() / 2;
-            let msg = par::fold_range(
-                pairs,
-                grain,
-                || [BinExt::ZERO; 3],
-                |acc, p| {
-                    let (w0, w1) = (&w[2 * p * lb..(2 * p + 1) * lb], &w[(2 * p + 1) * lb..(2 * p + 2) * lb]);
-                    let (mut c0, mut c2, mut c3) = (u[2 * p], BinExt::ZERO, BinExt::ZERO);
-                    for (k, &(lo, bits)) in spans.iter().enumerate() {
-                        let hi = lo + bits;
-                        // `G(X) = sum_c W_c(X) b_c(X) = g0 + g1 X + g2 X^2` over the product's
-                        // columns on this pair of rows.
-                        let (g0, g_one, g2) = if round == 0 {
+            let pairs = 1usize << (n - 1 - round);
+            let msg = if round == 0 {
+                par::fold_range(
+                    pairs,
+                    grain,
+                    || [BinExt::ZERO; 3],
+                    |acc, p| {
+                        let (w0, w1) = (&w[2 * p * lb..(2 * p + 1) * lb], &w[(2 * p + 1) * lb..(2 * p + 2) * lb]);
+                        let mut c = [u[2 * p], BinExt::ZERO, BinExt::ZERO];
+                        for (k, &(lo, bits)) in spans.iter().enumerate() {
                             let (mut g0, mut g_one, mut g2) = (BinExt::ZERO, BinExt::ZERO, BinExt::ZERO);
                             for i in 0..bits {
                                 let (b0, b1) = (bw[k][i / 64][2 * p], bw[k][i / 64][2 * p + 1]);
@@ -1927,54 +1941,76 @@ impl IntMulCo {
                                 g_one ^= masked(bit_mask(b1, i % 64), w1[lo + i]);
                                 g2 ^= masked(bit_mask(b0 ^ b1, i % 64), w0[lo + i] ^ w1[lo + i]);
                             }
-                            (g0, g_one, g2)
-                        } else {
-                            let (b0, b1) = (&bf[2 * p * lb + lo..2 * p * lb + hi], &bf[(2 * p + 1) * lb + lo..(2 * p + 1) * lb + hi]);
-                            let [g0, g2] = pair_dot_diff(&w0[lo..hi], &w1[lo..hi], b0, b1);
-                            (g0, dot(&w1[lo..hi], b1), g2)
-                        };
-                        let g1 = g_one ^ g0 ^ g2;
-                        // `(a0 + da X)` is `Abar_k(X) + 1`.
-                        let (a0, da) = (ab[k][2 * p] ^ BinExt::ONE, ab[k][2 * p] ^ ab[k][2 * p + 1]);
-                        c0 ^= a0 * g0;
-                        c2 ^= (a0 * g2) ^ (da * g1);
-                        c3 ^= da * g2;
-                    }
-                    [acc[0] ^ c0, acc[1] ^ c2, acc[2] ^ c3]
-                },
-                |p, q| [p[0] ^ q[0], p[1] ^ q[1], p[2] ^ q[2]],
-            );
-            let sent = tx.send(LABEL_TWIST, &msg);
-            let r = tx.draw_challenge();
-            rounds.push([sent[0], sent[1], sent[2]]);
-            point.push(r);
-
-            let fold_rows = |src: &[BinExt]| {
-                par::fill_vec_aligned(pairs * lb, BinExt::ZERO, lb, 8, |off, chunk| {
-                    for (q, row) in chunk.chunks_exact_mut(lb).enumerate() {
-                        let p = off / lb + q;
-                        fold_pair_slice(&src[2 * p * lb..(2 * p + 1) * lb], &src[(2 * p + 1) * lb..(2 * p + 2) * lb], r, row);
-                    }
-                })
-            };
-            bf = if round == 0 {
-                // `b0 + r (b0 + b1)` for the four values of `(b0, b1)`.
-                let sel = [BinExt::ZERO, BinExt::ONE ^ r, r, BinExt::ONE];
-                par::fill_vec_aligned(pairs * lb, BinExt::ZERO, lb, 8, |off, chunk| {
-                    for (q, row) in chunk.chunks_exact_mut(lb).enumerate() {
-                        let p = off / lb + q;
-                        for (slot, col) in row.iter_mut().zip(cols) {
-                            let word = &bw[col.prod][col.bit / 64];
-                            let (b0, b1) = (word[2 * p] >> (col.bit % 64), word[2 * p + 1] >> (col.bit % 64));
-                            *slot = sel[((b0 & 1) | ((b1 & 1) << 1)) as usize];
+                            c = add3(c, product_terms(g0, g_one, g2, ab[k][2 * p], ab[k][2 * p + 1]));
                         }
-                    }
-                })
+                        add3(acc, c)
+                    },
+                    add3,
+                )
             } else {
-                fold_rows(&bf)
+                let r = point[round - 1];
+                u = fold_par(&u, r);
+                for a in &mut ab {
+                    *a = fold_par(a, r);
+                }
+                let (w_src, w_dst): (&[BinExt], &mut [BinExt]) = if round % 2 == 1 { (&w, &mut w_b) } else { (&w_b, &mut w) };
+                let (b_src, b_dst): (&[BinExt], &mut [BinExt]) = if round % 2 == 1 { (&b_b, &mut b_a) } else { (&b_a, &mut b_b) };
+                let tasks_n = par::threads().min(pairs.div_ceil(grain)).max(1);
+                let per = pairs.div_ceil(tasks_n);
+                let (mut w_rest, mut b_rest) = (&mut w_dst[..2 * pairs * lb], &mut b_dst[..2 * pairs * lb]);
+                let mut tasks: Vec<TwistTask<'_>> = Vec::with_capacity(tasks_n);
+                for p0 in (0..pairs).step_by(per) {
+                    let len = 2 * (per.min(pairs - p0)) * lb;
+                    let (tw, wr) = core::mem::take(&mut w_rest).split_at_mut(len);
+                    let (tb, br) = core::mem::take(&mut b_rest).split_at_mut(len);
+                    (w_rest, b_rest) = (wr, br);
+                    tasks.push(TwistTask { p0, w: tw, b: tb, msg: [BinExt::ZERO; 3] });
+                }
+                // `b0 + r0 (b0 + b1)` for the four values of the first round's bits `(b0, b1)`.
+                let sel = [BinExt::ZERO, BinExt::ONE ^ point[0], point[0], BinExt::ONE];
+                let (u, ab) = (&u, &ab);
+                par::for_each_chunk_mut(&mut tasks, 1, |_, part| {
+                    for task in part {
+                        let mut acc = [BinExt::ZERO; 3];
+                        for (q, p) in (task.p0..task.p0 + task.w.len() / (2 * lb)).enumerate() {
+                            // This round's rows `2p` and `2p + 1`, each folded from two rows of the last.
+                            for e in 0..2 {
+                                let (x, at) = (2 * p + e, (2 * q + e) * lb);
+                                let src = &w_src[2 * x * lb..(2 * x + 2) * lb];
+                                fold_pair_slice(&src[..lb], &src[lb..], r, &mut task.w[at..at + lb]);
+                                let row = &mut task.b[at..at + lb];
+                                if round == 1 {
+                                    for (slot, col) in row.iter_mut().zip(cols) {
+                                        let word = &bw[col.prod][col.bit / 64];
+                                        let (b0, b1) = (word[2 * x] >> (col.bit % 64), word[2 * x + 1] >> (col.bit % 64));
+                                        *slot = sel[((b0 & 1) | ((b1 & 1) << 1)) as usize];
+                                    }
+                                } else {
+                                    let src = &b_src[2 * x * lb..(2 * x + 2) * lb];
+                                    fold_pair_slice(&src[..lb], &src[lb..], r, row);
+                                }
+                            }
+                            let (w0, w1) = task.w[2 * q * lb..(2 * q + 2) * lb].split_at(lb);
+                            let (b0, b1) = task.b[2 * q * lb..(2 * q + 2) * lb].split_at(lb);
+                            let mut c = [u[2 * p], BinExt::ZERO, BinExt::ZERO];
+                            for (k, &(lo, bits)) in spans.iter().enumerate() {
+                                let hi = lo + bits;
+                                let [g0, g2] = pair_dot_diff(&w0[lo..hi], &w1[lo..hi], &b0[lo..hi], &b1[lo..hi]);
+                                let g_one = dot(&w1[lo..hi], &b1[lo..hi]);
+                                c = add3(c, product_terms(g0, g_one, g2, ab[k][2 * p], ab[k][2 * p + 1]));
+                            }
+                            acc = add3(acc, c);
+                        }
+                        task.msg = acc;
+                    }
+                });
+                tasks.iter().fold([BinExt::ZERO; 3], |acc, task| add3(acc, task.msg))
             };
-            w = fold_rows(&w);
-            u = fold_par(&u, r);
+            let sent = tx.send(LABEL_TWIST, &msg);
+            rounds.push([sent[0], sent[1], sent[2]]);
+            point.push(tx.draw_challenge());
+        }
+        if let Some(&r) = point.last() {
             for a in &mut ab {
                 *a = fold_par(a, r);
             }
