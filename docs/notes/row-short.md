@@ -15,7 +15,7 @@ The factors include 191 for ring switching, ten for five quadratic rounds and tw
 
 Use seven fully random physical rows at 0, 4, 6, 7, 11, 13 and 30. Of the other 25 rows, 19 can hold 6,176 live words and six can hold 578 three-word slots. Each starts with 176 reserved coefficients, leaving 336 active positions. There are 14 unused pad coordinates even with 162 distinct samples. This is a capacity count. Real address polynomials, mask dependencies and commitment roots must be rebuilt.
 
-The [Rust rank diagnostic](../../dreggference/scripts/row_short.rs) computes the sampled evaluation kernel, the three-coordinate projection kernel and their joint effect on the 192 packed lane coordinates and ten cubic round elements. The final scalar fixes three components, leaving 219 required dimensions out of 222. On six seeded synthetic trials the original eight row positions produced rank 213. The seven new positions gave 219 on all six. The search used seed 23 for layout selection. The others are checks of that fixed selection. This is evidence for the fixed-coin algebraic shift, with no guarantee for every draw or for the complete transcript. One should check the rank at proving time and separately justify retries. There is no claim of a hiding payment proof at this width.
+The [Rust rank diagnostic](../../dsig-v2/crates/dsig-binfield/examples/row_short_rank.rs) computes the sampled evaluation kernel, the three-coordinate projection kernel and their joint effect on the 192 packed lane coordinates and ten cubic round elements. The final scalar fixes three components, leaving 219 required dimensions out of 222. On six seeded synthetic trials the original eight row positions produced rank 213. The seven new positions gave 219 on all six. The search used seed 23 for layout selection. The others are checks of that fixed selection. This is evidence for the fixed-coin algebraic shift, with no guarantee for every draw or for the complete transcript. One should check the rank at proving time and separately justify retries. There is no claim of a hiding payment proof at this width.
 
 A Merkle tree on 4,096 slots can carry the unused quarter without sampling there. The six full-column packet estimates range from 82,648 to 84,280 bytes. They include the lane and round messages, full GF64 barycentric weights and an eight-byte nonce. They exclude the earlier proof. A concrete verifier can sample without replacement via bounded rejection of out-of-range and duplicate positions, rejecting if the attempt limit is exhausted. The resulting all-agree probability for a fixed agreement set is bounded by the with-replacement sampling term. This needs no nonce grinding credit.
 
@@ -39,14 +39,8 @@ The arithmetic and masking controls motivate using short codes selectively. My p
 
 ## Reproduce
 
-Use the warm row-lab library matching the checkout. These commands touch no shared artifacts.
-
 ```sh
 export DSIG_THREADS=2 LEAN_NUM_THREADS=1
 (cd dreggference/lean && lean -j1 Dreggference/Evm/RowShort.lean)
-lib=target/debug/deps/libdsig_binfield-06e621f831cb3f37.rlib
-out=$(mktemp -d)
-rustc --edition=2024 -C codegen-units=1 -O -L dependency=target/debug/deps \
-  --extern dsig_binfield="$lib" dreggference/scripts/row_short.rs -o "$out/short"
-"$out/short"
+cargo run --locked -p dsig-binfield --example row_short_rank
 ```
