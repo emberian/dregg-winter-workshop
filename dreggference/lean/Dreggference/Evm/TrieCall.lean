@@ -65,16 +65,25 @@ theorem acct_root (U : AcctUpdate) (hU : U.ok = true) (hk : U.key.length = 64) (
 #assert_std_axioms update_proved update_root acct_root
 
 /-- Write `<dir>/<name>.slcl`, the circuit `c` with its Keccak permutations as calls
-(`SlabCall.encode` of `liftKeccak c`), and `<dir>/<name>.keep`: one little-endian `u32` per word of
-the new witness, the word of `c`'s witness it is. Refuses when the lift does. -/
-def emitCalls (dir name : String) (c : Dsig.Compiler.SlabCircuit.SlabCircuit) : IO Unit := do
+(`SlabCall.encode` of `liftKeccak c`), and `<dir>/<name>.run`, its definitions in order
+(`SlabCall.encodeRun`): the inputs are the words of `c` below `inputWords`, each with its index
+there as the source of its value, and running the definitions from them gives the witness
+(`KeccakCall.liftKeccak_run_eq`). Refuses when the lift does or when `Circuit.runOk` does not
+accept the order found. -/
+def emitCalls (dir name : String) (c : Dsig.Compiler.SlabCircuit.SlabCircuit) (inputWords : Nat) :
+    IO Unit := do
   match liftKeccakWith c with
   | none => throw (IO.userError s!"{name}: the Keccak lift refused the circuit")
   | some (c', keep) =>
+    let inputs := (List.range keep.size).filter fun k => keep.getD k 0 < inputWords
+    let ds := c'.schedule inputs
+    unless c'.runOk fns inputs ds do
+      throw (IO.userError s!"{name}: no order of definitions reaches every word from the inputs")
     let bytes := encode c'
+    let run := encodeRun c' (inputs.map fun k => (k, keep.getD k 0)) ds
     IO.FS.writeBinFile s!"{dir}/{name}.slcl" bytes
-    IO.FS.writeBinFile s!"{dir}/{name}.keep" (keep.foldl Dsig.Compiler.SlabCircuit.pushU32LE ByteArray.empty)
+    IO.FS.writeBinFile s!"{dir}/{name}.run" run
     let a := c'.cost
-    IO.println s!"{name} with calls: words {c.numWords} -> {a.words}, rows {c.andRows.length} -> {a.andRows}, calls {repr a.calls}, {bytes.size} bytes"
+    IO.println s!"{name} with calls: words {c.numWords} -> {a.words}, rows {c.andRows.length} -> {a.andRows}, calls {repr a.calls}, {bytes.size} bytes; {inputs.length} inputs, {ds.length} definitions, {run.size} bytes"
 
 end Dreggference.Evm.TrieCall
