@@ -281,7 +281,7 @@ fn measure_bls12381_aggregate() {
                 let t2 = Instant::now();
                 agg.verify(&public, &proof).unwrap();
                 let verify = t2.elapsed().as_secs_f64() * 1e3;
-                let bytes = proof.keys.byte_len(&agg.keys.params) + proof.pairing.byte_len(&agg.pairing.params);
+                let bytes = proof.byte_len(&agg);
                 println!(
                     "bls12381 both     {:12} n={n:5}: prove {prove:9.1} ms | verify {verify:8.1} ms | {bytes:9} B | peak RSS {}",
                     profile.name(),
