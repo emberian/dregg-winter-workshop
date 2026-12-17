@@ -20,3 +20,8 @@ def main (args : List String) : IO Unit := do
     | throw (IO.userError "linear elimination of checkedStep did not apply")
   IO.FS.writeBinFile s!"{dir}/spl_token_transfer_checked_elim.slbc" slbc
   IO.FS.writeBinFile s!"{dir}/spl_token_transfer_checked_elim.keep" keep
+  let some (lslbc, lkeep, lforms) := SolanaLift.Checked.checkedLanesBytes
+    | throw (IO.userError "the lane form of checkedStep did not apply")
+  IO.FS.writeBinFile s!"{dir}/spl_token_transfer_checked_lanes.slbc" lslbc
+  IO.FS.writeBinFile s!"{dir}/spl_token_transfer_checked_lanes.keep" lkeep
+  IO.FS.writeBinFile s!"{dir}/spl_token_transfer_checked_lanes.forms" lforms

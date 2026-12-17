@@ -60,5 +60,49 @@ def checkedElimBytes : Option (ByteArray × ByteArray) :=
   checkedElim.map fun (c, kept) =>
     (encodeSlabCircuitSlbc c.base, kept.foldl pushU32LE ByteArray.empty)
 
+/-! ## The lane form
+
+`checkedLanes` goes on: ports pinned to a constant (the program-id and flag words of the images,
+the constant one) and ports no row reads (state words the step neither reads nor writes) are no
+longer words. 23 words and 22 rows remain: the 13 AND rows of the additions with carries, the
+masks by constants, and the rows binding the sums. Of the 174 port positions, 28 are words, 30
+constants and 116 free values (a state word passed through unchanged: its input and output
+positions name one free value). -/
+
+open Dsig.Compiler.SlabLinElim (PortForm)
+
+def checkedLanes : Option (Circuit × List PortForm × Array Nat) :=
+  stepLanes checkedStep checkedPorts [oneW]
+
+#guard (checkedLanes.map fun p => p.1.cost) =
+  some { words := 23, andRows := 22, mulRows := 0, reads := 0, calls := [] }
+
+/-- **The lane form of TransferChecked registers the same relation**: a step exactly when a
+lane witness satisfies the 22 rows and some free values make every port form hold its value. -/
+theorem checkedLanes_relation {c3 : Circuit} {forms : List PortForm} {kept : Array Nat}
+    (h : checkedLanes = some (c3, forms, kept)) {s x t : List Word} (hs : s.length = 83)
+    (hx : x.length = 7) (ht : t.length = 83) :
+    Relation checkedStep checkedPorts s x t ↔
+      ∃ w f, c3.Sat [] w ∧ s ++ x ++ t ++ [1#64] = forms.map (·.eval w f) :=
+  stepLanes_relation (fun w hc => by simp [checkedStep_one hc]) h
+    (by simpa [checkedPorts] using hs) (by simpa [checkedPorts] using hx)
+    (by simpa [checkedPorts] using ht)
+
+#assert_std_axioms checkedLanes_relation
+
+/-- A port form as nine bytes: kind (`0` word, `1` constant, `2` free value) and a u64 LE
+payload (the lane word, the constant, or the free value's number). -/
+def encodeForm (b : ByteArray) : PortForm → ByteArray
+  | .word i => pushU64LE (b.push 0) (BitVec.ofNat 64 i)
+  | .const c => pushU64LE (b.push 1) c
+  | .free v => pushU64LE (b.push 2) (BitVec.ofNat 64 v)
+
+/-- The lane form's three artifacts: the circuit (`SLBC`, no public words), its word map, and
+the port forms in port order (input state, published words, output state, the constant one). -/
+def checkedLanesBytes : Option (ByteArray × ByteArray × ByteArray) :=
+  checkedLanes.map fun (c, forms, kept) =>
+    (encodeSlabCircuitSlbc c.base, kept.foldl pushU32LE ByteArray.empty,
+      forms.foldl encodeForm ByteArray.empty)
+
 end Checked
 end SolanaLift
