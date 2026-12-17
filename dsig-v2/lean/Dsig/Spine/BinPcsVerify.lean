@@ -40,6 +40,7 @@ open Dsig.BinField Dsig.Piop CommRingOps Dsig.Emit Dsig.Crypto.RingSwitchSubfiel
 open Dsig.ConcreteSecurity.BinPcsPlan (Row Target shippedRows)
 open Dsig.Piop.Twist (tuples)
 open Dsig.ConcreteSecurity (Frac words)
+open Dsig.Emit.Duplex (Permutation)
 
 abbrev E := BinExt320
 abbrev Bytes := List UInt8
@@ -94,42 +95,42 @@ namespace Transcript
 def formatWord : Nat := leNat (lbl "dsig/w1" ++ [0])
 
 /-- `BinTranscript::absorb_word`. -/
-def absorbWord (t : Transcript) (w : Nat) : Transcript :=
+def absorbWord [Permutation] (t : Transcript) (w : Nat) : Transcript :=
   ⟨Dsig.Emit.Duplex.absorb t.d (UInt64.ofNat w)⟩
 
 /-- `BinTranscript::absorb_words`. -/
-def absorbWords (t : Transcript) (ws : List Nat) : Transcript :=
+def absorbWords [Permutation] (t : Transcript) (ws : List Nat) : Transcript :=
   ws.foldl absorbWord t
 
 /-- `Duplex::absorb_bytes`: one length word, then the bytes zero-padded to little-endian words. -/
-def absorbBytes (t : Transcript) (bs : Bytes) : Transcript :=
+def absorbBytes [Permutation] (t : Transcript) (bs : Bytes) : Transcript :=
   (t.absorbWord bs.length).absorbWords ((chunks 8 bs).map leNat)
 
 /-- `Duplex::align`: permute pending words if absorbing and non-empty, drop unread output. -/
-def align (t : Transcript) : Transcript :=
+def align [Permutation] (t : Transcript) : Transcript :=
   let d := t.d
   let d := if !d.squeezing && !d.pending.isEmpty then d.doCall d.pending else d
   ⟨{ d with pending := [], squeezing := false, pos := 0 }⟩
 
 /-- `Duplex::absorb_digest48`: six little-endian words. -/
-def absorbDigest48 (t : Transcript) (d : Bytes) : Transcript :=
+def absorbDigest48 [Permutation] (t : Transcript) (d : Bytes) : Transcript :=
   t.absorbWords ((List.range 6).map fun i => leNat ((d.drop (8 * i)).take 8))
 
 /-- `BinTranscript::absorb_ext` for one element: five limb words, `c₀` first. -/
-def absorbExt (t : Transcript) (a : E) : Transcript :=
+def absorbExt [Permutation] (t : Transcript) (a : E) : Transcript :=
   t.absorbWords (a.1.map (·.val))
 
 /-- `BinTranscript::absorb_ext` for a slice of elements. -/
-def absorbExts (t : Transcript) (as : List E) : Transcript :=
+def absorbExts [Permutation] (t : Transcript) (as : List E) : Transcript :=
   as.foldl absorbExt t
 
 /-- `BinTranscript::draw_word`. -/
-def drawWord (t : Transcript) : Nat × Transcript :=
+def drawWord [Permutation] (t : Transcript) : Nat × Transcript :=
   let (w, d) := Dsig.Emit.Duplex.draw t.d
   (w.toNat, ⟨d⟩)
 
 /-- `BinTranscript::challenge_ext`: five drawn words, `c₀` first. -/
-def challengeExt (t : Transcript) : E × Transcript :=
+def challengeExt [Permutation] (t : Transcript) : E × Transcript :=
   let (a, t) := t.drawWord
   let (b, t) := t.drawWord
   let (c, t) := t.drawWord
@@ -138,12 +139,12 @@ def challengeExt (t : Transcript) : E × Transcript :=
   (BinExt320.ofWords a b c d e, t)
 
 /-- `BinTranscript::challenge_index(bits)`: the low `bits` bits of one drawn word. -/
-def challengeIndex (t : Transcript) (bits : Nat) : Nat × Transcript :=
+def challengeIndex [Permutation] (t : Transcript) (bits : Nat) : Nat × Transcript :=
   let (w, t) := t.drawWord
   (if bits = 0 then 0 else w % 2 ^ bits, t)
 
 /-- `BinTranscript::new(context)`. -/
-def new (context : Bytes) : Transcript :=
+def new [Permutation] (context : Bytes) : Transcript :=
   ((⟨Dsig.Emit.Duplex.init⟩ : Transcript).absorbWord formatWord).absorbBytes context
 
 end Transcript
@@ -489,24 +490,24 @@ def foldFiber (tws : Subspaces) (fc : Array (E × E)) (q k step : Nat) (fiber : 
 /-- `bin_leaf_addr(tree, index) = (tree << 56) | index` as little-endian bytes. -/
 def leafAddr (tree idx : Nat) : Bytes := le64 (((tree % 256) <<< 56) ||| idx)
 
-def hashLeafGf (tree idx : Nat) (vals : List GF2_64) : Bytes :=
-  turboShake256List (vals.flatMap gfBytes ++ leafAddr tree idx) 0x1A 48
+def hashLeafGf [Permutation] (tree idx : Nat) (vals : List GF2_64) : Bytes :=
+  Permutation.sponge (vals.flatMap gfBytes ++ leafAddr tree idx) 0x1A 48
 
-def hashLeafExt (tree idx : Nat) (vals : List E) : Bytes :=
-  turboShake256List (extsBytes vals ++ leafAddr tree idx) 0x1A 48
+def hashLeafExt [Permutation] (tree idx : Nat) (vals : List E) : Bytes :=
+  Permutation.sponge (extsBytes vals ++ leafAddr tree idx) 0x1A 48
 
-def hashNode (tree lvl idx : Nat) (l r : Bytes) : Bytes :=
-  turboShake256List (l ++ r ++ le64 tree ++ le64 lvl ++ le64 idx) 0x1B 48
+def hashNode [Permutation] (tree lvl idx : Nat) (l r : Bytes) : Bytes :=
+  Permutation.sponge (l ++ r ++ le64 tree ++ le64 lvl ++ le64 idx) 0x1B 48
 
 /-- A lone node at heap index `n` climbs to level `lvl` (`half = 2 ^ (h - lvl)`) with the next sibling. -/
-def climbOne (tree lvl half n : Nat) (d : Bytes) : List Bytes → Option ((Nat × Bytes) × List Bytes)
+def climbOne [Permutation] (tree lvl half n : Nat) (d : Bytes) : List Bytes → Option ((Nat × Bytes) × List Bytes)
   | [] => none
   | s :: ss =>
     let p := n / 2
     some ((p, if n % 2 == 0 then hashNode tree lvl (p - half) d s else hashNode tree lvl (p - half) s d), ss)
 
 /-- One level `lvl` (`half = 2 ^ (h - lvl)`) of the climb: a node with its partner, or with the next sibling. -/
-def climb (tree lvl half : Nat) : List (Nat × Bytes) → List Bytes → Option (List (Nat × Bytes) × List Bytes)
+def climb [Permutation] (tree lvl half : Nat) : List (Nat × Bytes) → List Bytes → Option (List (Nat × Bytes) × List Bytes)
   | [], sibs => some ([], sibs)
   | [(n, d)], sibs => (climbOne tree lvl half n d sibs).map fun (x, s) => ([x], s)
   | (n, d) :: tl@((m, e) :: rest), sibs =>
@@ -517,7 +518,7 @@ def climb (tree lvl half : Nat) : List (Nat × Bytes) → List Bytes → Option 
       | some (x, s) => (climb tree lvl half tl s).map fun (l, s) => (x :: l, s)
       | none => none
 
-def climbAll (tree : Nat) : Nat → Nat → List (Nat × Bytes) → List Bytes → Option (List (Nat × Bytes) × List Bytes)
+def climbAll [Permutation] (tree : Nat) : Nat → Nat → List (Nat × Bytes) → List Bytes → Option (List (Nat × Bytes) × List Bytes)
   | 0, _, level, sibs => some (level, sibs)
   | rem + 1, lvl, level, sibs => match climb tree lvl (2 ^ rem) level sibs with
     | some (level, sibs) => climbAll tree rem (lvl + 1) level sibs
@@ -528,7 +529,7 @@ def increasing : List Nat → Bool
   | _ => true
 
 /-- `bin_root_from_opening(tree, height, leaves, siblings)`. -/
-def rootFromOpening (tree h : Nat) (leaves : List (Nat × Bytes)) (sibs : List Bytes) : Option Bytes :=
+def rootFromOpening [Permutation] (tree h : Nat) (leaves : List (Nat × Bytes)) (sibs : List Bytes) : Option Bytes :=
   if leaves.isEmpty || !increasing (leaves.map (·.1)) then none
   else if h = 0 then
     if leaves.length = 1 ∧ (leaves.headD (0, [])).1 = 0 ∧ sibs.isEmpty then some (leaves.headD (0, [])).2
@@ -592,7 +593,7 @@ def rebuildGo (tws : Subspaces) (fc : Array (E × E)) (pf : Proof) :
     | .ok (st, lq, lf) => .ok ((nextQ, fibers) :: st, lq, lf)
 
 /-- The Merkle check of the stages after `0`, tree `s` at height `h - k`. -/
-def merkleGo (pf : Proof) : List Nat → Nat → Nat → List (List Nat × List E) → Except Err Unit
+def merkleGo [Permutation] (pf : Proof) : List Nat → Nat → Nat → List (List Nat × List E) → Except Err Unit
   | k :: ks, s, d, (qs, fibers) :: rest =>
     let leaves := (qs.zip (chunks (2 ^ k) fibers)).map fun (q, f) => (q, hashLeafExt s q f)
     if rootFromOpening s (d - k) leaves (pf.openings.getD s default).sibs != some (pf.roots.getD (s - 1) [])
@@ -602,7 +603,7 @@ def merkleGo (pf : Proof) : List Nat → Nat → Nat → List (List Nat × List 
 /-- The query phase on the fold challenges `rFold`, the final polynomial `fin` and the sampled
 stage-`0` fiber indices `qIdx`: `OpenedFibers::rebuild`, every stage's Merkle opening, and the last
 stage's folds on `final_codeword`. -/
-def queryPhase (r : Row) (root : Bytes) (pf : Proof) (rFold : List (E × E)) (fin : List E)
+def queryPhase [Permutation] (r : Row) (root : Bytes) (pf : Proof) (rFold : List (E × E)) (fin : List E)
     (qIdx : List Nat) : Except Err Unit :=
   let tws := twBases (d0 r) (wordVars r + 1)
   let fcw := finalCodeword r tws fin
@@ -638,14 +639,14 @@ structure Coins where
 
 /-- `bind_pcs_statement` (bare opening, without a word claim): descriptor words, claim count,
 each claim's point and value, then the commitment root. -/
-def bindStatement (r : Row) (root : Bytes) (claims : List (Claim E)) (t : Transcript) : Transcript :=
+def bindStatement [Permutation] (r : Row) (root : Bytes) (claims : List (Claim E)) (t : Transcript) : Transcript :=
   let t := (t.absorbWords (descriptorWords r)).absorbWord claims.length
   let t := claims.foldl (fun t cl => (t.absorbExts cl.1).absorbExt cl.2) t
   t.absorbDigest48 root
 
 /-- `bind_statement` for an opening inside a proof (`Binding::InProof`): align to a block boundary
 and absorb nothing of the statement. -/
-def bindBound (t : Transcript) : Transcript := t.align
+def bindBound [Permutation] (t : Transcript) : Transcript := t.align
 
 def runRounds (f : Nat → Transcript → (E × E) × Transcript) : Nat → Nat → Transcript → List (E × E) × Transcript
   | _, 0, t => ([], t)
@@ -655,7 +656,7 @@ def runRounds (f : Nat → Transcript → (E × E) × Transcript) : Nat → Nat 
     (x :: xs, t)
 
 /-- `fold_challenge`: round `i`'s `(c0, c2)` and `(e0, e1)`, then `(alpha, beta)`. -/
-def foldRound (pf : Proof) (i : Nat) (t : Transcript) : (E × E) × Transcript :=
+def foldRound [Permutation] (pf : Proof) (i : Nat) (t : Transcript) : (E × E) × Transcript :=
   let (c0, c2) := pf.sumcheck.getD i (zero, zero)
   let (e0, e1) := pf.terms.getD i (zero, zero)
   let t := (t.absorbExts [c0, c2]).absorbExts [e0, e1]
@@ -664,13 +665,13 @@ def foldRound (pf : Proof) (i : Nat) (t : Transcript) : (E × E) × Transcript :
   ((a, b), t)
 
 /-- `sumcheck_challenge`: round `i`'s `(c0, c2)`, then `r`. -/
-def tailRound (pf : Proof) (i : Nat) (t : Transcript) : (E × E) × Transcript :=
+def tailRound [Permutation] (pf : Proof) (i : Nat) (t : Transcript) : (E × E) × Transcript :=
   let (c0, c2) := pf.sumcheck.getD i (zero, zero)
   let (r, t) := (t.absorbExts [c0, c2]).challengeExt
   ((r, zero), t)
 
 /-- The fold rounds stage by stage, an inner root absorbed after every stage but the last. -/
-def foldStages (pf : Proof) (nStages : Nat) : List Nat → Nat → Nat → Transcript → List (E × E) × Transcript
+def foldStages [Permutation] (pf : Proof) (nStages : Nat) : List Nat → Nat → Nat → Transcript → List (E × E) × Transcript
   | [], _, _, t => ([], t)
   | k :: ks, s, i, t =>
     let (xs, t) := runRounds (foldRound pf) i k t
@@ -678,7 +679,7 @@ def foldStages (pf : Proof) (nStages : Nat) : List Nat → Nat → Nat → Trans
     let (ys, t) := foldStages pf nStages ks (s + 1) (i + k) t
     (xs ++ ys, t)
 
-def sampleQueries (bits : Nat) : Nat → Transcript → List Nat × Transcript
+def sampleQueries [Permutation] (bits : Nat) : Nat → Transcript → List Nat × Transcript
   | 0, t => ([], t)
   | n + 1, t =>
     let (q, t) := t.challengeIndex bits
@@ -686,7 +687,7 @@ def sampleQueries (bits : Nat) : Nat → Transcript → List Nat × Transcript
     (q :: qs, t)
 
 /-- The transcript of `verify_inner` (bare, internal PoW), replayed from `t`. -/
-def coins (r : Row) (root : Bytes) (claims : List (Claim E)) (pf : Proof) (t : Transcript) : Coins :=
+def coins [Permutation] (r : Row) (root : Bytes) (claims : List (Claim E)) (pf : Proof) (t : Transcript) : Coins :=
   let t := bindStatement r root claims t
   let t := pf.lanes.foldl (fun t s => t.absorbExts s) t
   let (eta, t) := t.challengeExt
@@ -701,7 +702,7 @@ def coins (r : Row) (root : Bytes) (claims : List (Claim E)) (pf : Proof) (t : T
 /-- The transcript of `verify_bound` (`Binding::InProof`): the duplex of the proof that holds the
 opening, aligned to a block boundary (`bindBound`) and with nothing of the statement absorbed, then
 the rounds and queries of `coins`. -/
-def coinsBound (r : Row) (pf : Proof) (t : Transcript) : Coins :=
+def coinsBound [Permutation] (r : Row) (pf : Proof) (t : Transcript) : Coins :=
   let t := bindBound t
   let t := pf.lanes.foldl (fun t s => t.absorbExts s) t
   let (eta, t) := t.challengeExt
@@ -715,7 +716,7 @@ def coinsBound (r : Row) (pf : Proof) (t : Transcript) : Coins :=
 
 /-- A bound opening draws the coins of a bare one whose bound statement leaves the transcript
 where the alignment does. -/
-theorem coinsBound_eq_coins (r : Row) (root : Bytes) (claims : List (Claim E))
+theorem coinsBound_eq_coins [Permutation] (r : Row) (root : Bytes) (claims : List (Claim E))
     (pf : Proof) (t tBare : Transcript)
     (hAlign : bindBound t = bindStatement r root claims tBare) :
     coinsBound r pf t = coins r root claims pf tBare := by
@@ -773,7 +774,7 @@ def wEvalOf (claims : List (Claim E)) (η α : E) (rp : List E) : E :=
   (claims.foldl (fun (acc, ep) cl => (add acc (frobEval fc rp (cl.1.drop 6) ep), mul ep η)) (zero, one)).1
 
 /-- The query phase as `binPcsVerifyAt`'s `baseFoldAccepts`. -/
-def baseFoldOf (r : Row) (root : Bytes) (pf : Proof) (_ _ : E) (rFold : List (E × E)) (fin : List E)
+def baseFoldOf [Permutation] (r : Row) (root : Bytes) (pf : Proof) (_ _ : E) (rFold : List (E × E)) (fin : List E)
     (qIdx : List Nat) : Bool :=
   match queryPhase r root pf rFold fin qIdx with
   | .ok () => true
@@ -795,7 +796,7 @@ def shapeBad (r : Row) (claims : List (Claim E)) (pf : Proof) : Bool :=
     pf.final.length != 2 ^ r.finalVars + 1 || pf.openings.length != r.folds.length
 
 /-- **The verifier** (`verify_inner` without an external PoW header), at a plan-table row. -/
-def verify (r : Row) (root : Bytes) (claims : List (Claim E)) (pf : Proof) (t : Transcript) :
+def verify [Permutation] (r : Row) (root : Bytes) (claims : List (Claim E)) (pf : Proof) (t : Transcript) :
     Except Err Unit :=
   if claimsBad r claims then .error .claims else
   if shapeBad r claims pf then .error .shape else
@@ -811,7 +812,7 @@ def verify (r : Row) (root : Bytes) (claims : List (Claim E)) (pf : Proof) (t : 
 `Binding::InProof`): the checks of `verify`, on the coins the transcript `t` of the proof that
 holds the opening draws after aligning (`coinsBound`). The statement (root and claims) is not
 absorbed: the proof's transcript has bound it before. -/
-def verifyBound (r : Row) (root : Bytes) (claims : List (Claim E)) (pf : Proof) (t : Transcript) :
+def verifyBound [Permutation] (r : Row) (root : Bytes) (claims : List (Claim E)) (pf : Proof) (t : Transcript) :
     Except Err Unit :=
   if claimsBad r claims then .error .claims else
   if shapeBad r claims pf then .error .shape else
@@ -825,7 +826,7 @@ def verifyBound (r : Row) (root : Bytes) (claims : List (Claim E)) (pf : Proof) 
 
 /-- **What an accept of the bound verifier is**: each of its checks, on the coins `coinsBound`
 draws. -/
-theorem verifyBound_ok_iff (r : Row) (root : Bytes) (claims : List (Claim E)) (pf : Proof)
+theorem verifyBound_ok_iff [Permutation] (r : Row) (root : Bytes) (claims : List (Claim E)) (pf : Proof)
     (t : Transcript) :
     verifyBound r root claims pf t = .ok () ↔
       claimsBad r claims = false ∧ shapeBad r claims pf = false ∧ colsOk claims pf = true ∧
@@ -862,7 +863,7 @@ theorem verifyBound_ok_iff (r : Row) (root : Bytes) (claims : List (Claim E)) (p
 
 /-- `BinPcsProof::from_bytes` and then `verify` at the parameters the descriptor names, which must
 be the plan table's row for its size and target (`BinPcsParams::canonical`). -/
-def verifyDescriptor (desc root : Bytes) (claims : List (Claim E)) (proof : Bytes) (t : Transcript) :
+def verifyDescriptor [Permutation] (desc root : Bytes) (claims : List (Claim E)) (proof : Bytes) (t : Transcript) :
     Except Err Unit :=
   match decodeProof proof with
   | none => .error .decode
@@ -958,7 +959,7 @@ read from the proof (`laneEvalsOf`, `ringPOf`, `finalOf`) and the verifier's own
 (`finalEvalOf`, `wEvalOf`) and query phase (`baseFoldOf`); the final polynomial's length, which
 `binPcsVerifyAt` checks, is the one `shapeBad` passed. This is the predicate
 `Row.OpeningSound` bounds over the grinding words and coins. -/
-theorem verify_accept_binPcsVerifyAt (r : Row) (root : Bytes) (claims : List (Claim E)) (pf : Proof)
+theorem verify_accept_binPcsVerifyAt [Permutation] (r : Row) (root : Bytes) (claims : List (Claim E)) (pf : Proof)
     (t : Transcript) (h : verify r root claims pf t = .ok ()) :
     let c := coins r root claims pf t
     (c.powWord % 2 ^ r.powBits == 0 &&
@@ -1013,7 +1014,7 @@ soundness model accept on at most `2^-184` (classical) or `2^-256` (QROM) of the
 words and coins, under `[CWYZ26]` for the query phase `baseFoldOf`, honest list members for the
 verifier's `finalEvalOf` and `wEvalOf`, every member false on some claim, and no Merkle
 collision. -/
-theorem verify_opening_sound (r : Row) (hr : r ∈ shippedRows) (root : Bytes) (pf : Proof)
+theorem verify_opening_sound [Permutation] (r : Row) (hr : r ∈ shippedRows) (root : Bytes) (pf : Proof)
     (N : Nat) (hN : 0 < N) (claims : List (Claim E)) (hK : claims.length ≤ Dsig.ConcreteSecurity.BinPcsPlan.Row.maxClaims)
     (hclLen : ∀ cl ∈ claims, cl.1.length = 6 + r.shape.wordVars)
     (merkleCollision : Prop) (members : List BinPcsMember)
@@ -1037,6 +1038,32 @@ theorem verify_opening_sound (r : Row) (hr : r ∈ shippedRows) (root : Bytes) (
     (laneEvalsOf pf) (ringPOf r claims pf) (finalOf pf) (finalEvalOf r.finalVars) (wEvalOf claims)
     (baseFoldOf r root pf) merkleCollision members hhonest hbf hfalse hnocoll
 
+/-! ## The verifier over a permutation
+
+Every definition above that permutes takes the instance `[Permutation]`: the transcript's calls
+(`Dsig.Emit.Duplex.call`) and every Merkle hash (`hashLeafGf`, `hashLeafExt`, `hashNode`, through
+`Permutation.sponge`). Without the argument they are the deployed verifier over
+`Keccak-p[1600, 12]` (the instance `Permutation.keccak`), which they unfold to definitionally; the
+theorems above hold for every instance. -/
+
+/-- The coins `coinsBound` draws with the transcript over the permutation `p`. -/
+abbrev coinsBoundP (p : KeccakState → KeccakState) : Row → Proof → Transcript → Coins :=
+  @coinsBound (Permutation.of p)
+
+/-- **The bound verifier over the permutation `p`**: the transcript's calls and every Merkle hash
+over `p`, and the sponge over `p` in place of `TurboSHAKE256`. -/
+abbrev verifyBoundP (p : KeccakState → KeccakState) :
+    Row → Bytes → List (Claim E) → Proof → Transcript → Except Err Unit :=
+  @verifyBound (Permutation.of p)
+
+/-- The deployed bound verifier is the one over `Keccak-p[1600, 12]`. -/
+theorem verifyBound_eq_verifyBoundP : @verifyBound Permutation.keccak = verifyBoundP keccakP12 := by
+  rw [verifyBoundP, ← Dsig.Emit.Duplex.keccak_eq_of]
+
+theorem coinsBound_eq_coinsBoundP : @coinsBound Permutation.keccak = coinsBoundP keccakP12 := by
+  rw [coinsBoundP, ← Dsig.Emit.Duplex.keccak_eq_of]
+
 #assert_std_axioms coinsBound_eq_coins verifyBound_ok_iff verify_accept_binPcsVerifyAt verify_opening_sound
+  verifyBound_eq_verifyBoundP coinsBound_eq_coinsBoundP
 
 end Dsig.Spine.BinPcsVerify
