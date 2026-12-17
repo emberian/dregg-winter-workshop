@@ -500,11 +500,14 @@ fn run_direct(co: &ArxCo<'_>, layout: &Layout, words: &[u64]) -> Result<(), Stri
     let mut tv = BinTranscript::new(b"arx-direct");
     let mut sv = SlabVerifier::new(layout.clone(), &opening.commitment, BinTarget::Classical128, b"s", &mut tv).unwrap();
     sv.run(co, &proof, &mut tv).map_err(|e| format!("{e:?}"))?;
-    // The batched check does not accept a direct opening of two claims or more.
-    let mut tb = BinTranscript::new(b"arx-direct");
-    let mut sb = SlabVerifier::new(layout.clone(), &opening.commitment, BinTarget::Classical128, b"s", &mut tb).unwrap();
-    sb.run(co, &proof, &mut tb).map_err(|e| format!("{e:?}"))?;
-    assert!(sb.finish(&opening, &mut tb).is_err());
+    // The batched check does not accept a direct opening of two claims or more (one claim per
+    // sub-slot and part; a single claim's direct opening is its batched one).
+    if co.parts.len() * (1 + co.program.sub_slots().1.is_some() as usize) >= 2 {
+        let mut tb = BinTranscript::new(b"arx-direct");
+        let mut sb = SlabVerifier::new(layout.clone(), &opening.commitment, BinTarget::Classical128, b"s", &mut tb).unwrap();
+        sb.run(co, &proof, &mut tb).map_err(|e| format!("{e:?}"))?;
+        assert!(sb.finish(&opening, &mut tb).is_err());
+    }
     sv.finish_direct(&opening, &mut tv).map_err(|e| format!("{e:?}"))
 }
 
