@@ -144,12 +144,13 @@ partial def encInto (c : Dcbor.Cbor) (out : ByteArray) : ByteArray :=
   | .array xs => xs.foldl (fun o x => encInto x o) (headInto 4 xs.length out)
   | .map kvs => kvs.foldl (fun o kv => encInto kv.2 (encInto kv.1 o)) (headInto 5 kvs.length out)
 
-/-- The bytes and pin of a bundle whose checks pass. -/
-def bundleBytes (b : Bundle) : Except String (ByteArray × String) := do
+/-- The bytes and pin of a bundle whose checks pass. With `pin := false` the pin is not
+computed (the loader computes it from the bytes). -/
+def bundleBytes (b : Bundle) (pin : Bool := true) : Except String (ByteArray × String) := do
   for (name, ok) in b.checks do
     unless ok do throw s!"clear_infer: {name} fails"
   unless Dcbor.WF b.cbor do throw "clear_infer: non-canonical CBOR"
   let bytes := encInto b.cbor ByteArray.empty
-  pure (bytes, byteListToHexLower (turboShake256List bytes.data.toList pinDomain 32))
+  pure (bytes, if pin then byteListToHexLower (turboShake256List bytes.data.toList pinDomain 32) else "-")
 
 end Dsig.Infer

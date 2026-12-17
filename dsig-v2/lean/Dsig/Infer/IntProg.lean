@@ -98,7 +98,9 @@ def execAll (tabs : List (List Int)) : List Instr → Array Int → List Int →
 def Prog.regs (p : Prog) (ins : List Int) : Array Int := execAll p.tables p.code #[] ins
 
 /-- **The canonical computation.** -/
-def Prog.run (p : Prog) (ins : List Int) : List Int := p.outs.map fun r => (p.regs ins).getD r 0
+def Prog.run (p : Prog) (ins : List Int) : List Int :=
+  let regs := p.regs ins
+  p.outs.map fun r => regs.getD r 0
 
 /-! ## Interval analysis -/
 

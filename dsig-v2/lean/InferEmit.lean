@@ -22,8 +22,10 @@ def cfgOf : String → Option Cfg
   | "tiny" => some Cfg.tiny
   | _ => none
 
-def emitTo (path : System.FilePath) (b : Bundle) (check : Bool) : IO UInt32 := do
-  match bundleBytes b with
+def emitTo (path : System.FilePath) (b : Bundle) (check : Bool) (pin : Bool := true) : IO UInt32 := do
+  for (name, ok) in b.checks do
+    IO.eprintln s!"check: {name}: {ok}"
+  match bundleBytes b pin with
   | .error err =>
     IO.eprintln s!"infer-emit: {err}"
     for line in b.report do IO.eprintln line
@@ -48,7 +50,7 @@ def main (args : List String) : IO UInt32 := do
     | some cfg =>
       let k := (rest.head?.bind String.toNat?).getD 2
       let n := ((rest.drop 1).head?.bind String.toNat?).getD 3
-      emitTo ⟨out⟩ (inferBundle cfg nanoSeed k n) false
+      emitTo ⟨out⟩ (inferBundle cfg nanoSeed k n) false (pin := false)
     | none => IO.eprintln s!"infer-emit: no stack named {name}" *> pure 2
   | ["--census", name] =>
     match cfgOf name with
