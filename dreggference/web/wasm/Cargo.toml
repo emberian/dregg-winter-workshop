@@ -7,6 +7,10 @@ publish = false
 [lib]
 crate-type = ["cdylib"]
 
+[features]
+# Private single-threaded experiment. Existing MicroVOLE exports remain unchanged.
+poi-pair-lab = []
+
 [dependencies]
 panzk-passkey-wasm = { path = "../../../panzk/crates/panzk-passkey-wasm", features = ["evm-row-lab"] }
 panzk-passkey = { path = "../../../panzk/crates/panzk-passkey" }

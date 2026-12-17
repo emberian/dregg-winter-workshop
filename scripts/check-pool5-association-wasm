@@ -1,0 +1,176 @@
+#!/usr/bin/env node
+// Low-level ABI and proof-shape checks. No wallet keys, network or policy issuer.
+// Supply an ST Wasm file built with poi-pair-lab. All notes here are synthetic.
+"use strict";
+const assert = require("node:assert/strict");
+const {readFileSync} = require("node:fs");
+const {randomBytes,createHash} = require("node:crypto");
+const {resolve} = require("node:path");
+const requireWeb = require("node:module").createRequire(resolve(__dirname,"../dreggference/web/package.json"));
+const {turboshake256} = requireWeb("@noble/hashes/sha3-addons.js");
+const path = process.argv[2] || (process.env.DREGGFI_WASM_OUT && resolve(process.env.DREGGFI_WASM_OUT,"dreggfi_vault.wasm"));
+assert.ok(path,"Pass the private single-threaded Wasm path");
+const wasm = readFileSync(path), moduleBytes = new WebAssembly.Module(wasm);
+const byte = n => Buffer.of(n);
+const len = n => {const b=Buffer.alloc(4); b.writeUInt32LE(n); return b;};
+const u64 = n => {const b=Buffer.alloc(8); b.writeBigUInt64LE(BigInt(n)); return b;};
+const pack = fields => Buffer.concat(fields.flatMap(f=>[len(f.length),f]));
+function unpack(bytes) {
+  const fields = [];
+  while (bytes.length) {
+    const n=bytes.readUInt32LE();
+    assert.ok(n<=bytes.length-4);
+    fields.push(bytes.subarray(4,4+n));
+    bytes=bytes.subarray(4+n);
+  }
+  return fields;
+}
+function fresh() {
+  const x = new WebAssembly.Instance(moduleBytes).exports;
+  const call = (name,fields) => {
+    assert.equal(typeof x[name],"function",name);
+    const req=pack(fields), ptr=x.dw_alloc(req.length);
+    try {
+      new Uint8Array(x.memory.buffer,ptr,req.length).set(req);
+      const rc=x[name](ptr,req.length);
+      const result=Buffer.from(new Uint8Array(x.memory.buffer,x.dw_result_ptr(),x.dw_result_len()));
+      if (rc!==0) throw new Error(name+": "+result.toString());
+      return result;
+    } finally {
+      x.dw_free(ptr,req.length);
+      x.dw_result_clear();
+      req.fill(0);
+    }
+  };
+  return {call, bytes:()=>x.memory.buffer.byteLength};
+}
+
+const hash = (label,...data) => Buffer.from(turboshake256(
+  Buffer.concat([Buffer.from(label),...data]),{D:31,dkLen:32}));
+const zero = Buffer.alloc(32), scope=randomBytes(32), schema=u64(0x504f493500000001n);
+function tree(leaves,i) {
+  const path=[];
+  let empty=zero;
+  for (let h=0; h<6; h++) {
+    const row=[...leaves,...Array(4-leaves.length).fill(empty)];
+    path.push(byte(i), ...row.filter((_,j)=>j!==i));
+    leaves=[hash("DRGPQN1",...row)];
+    empty=hash("DRGPQN1",empty,empty,empty,empty);
+    i=0;
+  }
+  return {root:leaves[0],path:Buffer.concat(path)};
+}
+const indices=[u64(2),u64(4)], cms=indices.map(()=>randomBytes(32)), salts=indices.map(()=>randomBytes(32));
+const clean=cms.map((cm,i)=>hash("DRGPOI/CLN/v1",indices[i],cm));
+// Distinct exclusion gaps on opposite sides of the disallowed index 3.
+const intervals=[[u64(0),u64(4)],[u64(4),u64((1n<<64n)-1n)]];
+const gaps=intervals.map(pair=>hash("DRGPOI/GAP/v1",...pair));
+const inputs=cms.map((cm,i)=>[byte(0),cm,indices[i],salts[i],u64(i),tree(clean,i).path,
+  ...intervals[i],u64(i),tree(gaps,i).path,randomBytes(32)]);
+const policy=[scope,tree(clean,0).root,tree(gaps,0).root];
+const links=cms.map((cm,i)=>hash("DRGLINK/BUS/v1",schema,cm,indices[i],scope,u64(0),salts[i]));
+const req=[byte(6),...policy,byte(2),...inputs.flat()];
+const prover=fresh();
+const prove = fields=>unpack(prover.call("dw_prove_poi_pair",fields));
+const before=performance.now();
+const pair=prove(req);
+const proveMs=performance.now()-before;
+assert.equal(pair.length,6);
+assert.deepEqual(pair.slice(0,5),[...policy,...links]);
+assert.equal(pair[5].subarray(0,4).toString(),"SLB1");
+const verifier=fresh();
+const verify=fields=>verifier.call("dw_verify_poi_pair",fields);
+const start=performance.now();
+assert.equal(verify([...policy,...links,pair[5]]).length,0);
+const verifyMs=performance.now()-start;
+const replace=(fields,i,value)=>fields.map((f,j)=>i===j ? value : f);
+for (let i=0;i<pair.length;i++) {
+  const b=Buffer.from(pair[i]); b[b.length-1]^=1;
+  assert.throws(()=>verify(replace(pair,i,b)),/dw_verify_poi_pair/);
+}
+assert.throws(()=>verify([...pair,zero]),/Trailing/);
+assert.throws(()=>verify([...policy,links[1],links[0],pair[5]]),/Pair verification/);
+assert.throws(()=>prove(replace(req,0,byte(12))),/depth/);
+assert.throws(()=>prove(replace(req,4,byte(1))),/Both/);
+assert.throws(()=>prove(replace(req,15,zero)),/entropy/);
+assert.throws(()=>prove(replace(req,26,req[15])),/entropy/);
+assert.throws(()=>prove(replace(req,2,randomBytes(32))),/trace/);
+assert.throws(()=>prove(replace(req,3,randomBytes(32))),/trace/);
+// Keep the normal browser export in the same build. Resample its witness entropy.
+const normal=unpack(prover.call("dw_prove_poi",replace(replace(req,15,randomBytes(32)),26,randomBytes(32)))).map(unpack);
+assert.equal(normal.length,2);
+normal.forEach(([pool,v1,link,c,g,mode,proof],i)=>{
+  assert.deepEqual([pool,v1,link,c,g,mode],[scope,schema,links[i],policy[1],policy[2],u64(2)]);
+  assert.equal(proof.subarray(0,4).toString(),"MVH1");
+});
+console.log(JSON.stringify({wasmSha256:createHash("sha256").update(wasm).digest("hex"),legacyBytes:normal.map(f=>f[6].length),
+  pairedQrom148Bytes:pair[5].length,proveAndCheckMs:proveMs,verifyMs,
+  proverMemoryAfterBothBytes:prover.bytes(),freshVerifierMemoryBytes:verifier.bytes()}));
+
+// Optional offline real Chrome timing with fresh entropy per invocation.
+// Only synthetic data enters the disposable, isolated page.
+async function chrome() {
+  const {chromium}=require("playwright");
+  const browser=await chromium.launch({channel:process.env.CHROME_CHANNEL||"chrome",
+    args:["--host-resolver-rules=MAP * ~NOTFOUND","--no-proxy-server"]});
+  try {
+    const page=await browser.newPage();
+    await page.route("**/*",r=>r.abort());
+    const timings=await page.evaluate(async ({binary,request,expected})=>{
+      const module=await WebAssembly.compile(Uint8Array.fromBase64(binary));
+      const prover=(await WebAssembly.instantiate(module)).exports;
+      const verifier=(await WebAssembly.instantiate(module)).exports;
+      const baseline=(await WebAssembly.instantiate(module)).exports;
+      const fields=request.map(v=>Uint8Array.fromBase64(v));
+      const header=Uint8Array.fromBase64(expected);
+      function call(w,name,input) {
+        const ptr=w.dw_alloc(input.length);
+        try {
+          new Uint8Array(w.memory.buffer,ptr,input.length).set(input);
+          const rc=w[name](ptr,input.length);
+          const output=new Uint8Array(w.memory.buffer,w.dw_result_ptr(),w.dw_result_len()).slice();
+          if (rc) throw new Error(new TextDecoder().decode(output));
+          return output;
+        } finally { w.dw_free(ptr,input.length); w.dw_result_clear(); }
+      }
+      function fixture() {
+        crypto.getRandomValues(fields[15]);
+        crypto.getRandomValues(fields[26]);
+        const bytes=new Uint8Array(fields.reduce((total,b)=>total+4+b.length,0));
+        const view=new DataView(bytes.buffer);
+        let off=0;
+        for (const b of fields) {
+          view.setUint32(off,b.length,true);
+          bytes.set(b,off+4);
+          off+=4+b.length;
+        }
+        return bytes;
+      }
+      const samples=[];
+      for (let i=0;i<3;i++) {
+        const input=fixture();
+        const began=performance.now();
+        const paired=call(prover,"dw_prove_poi_pair",input);
+        const pairMs=performance.now()-began;
+        if (!header.every((v,j)=>v===paired[j])) throw new Error("Wrong public inputs");
+        const proofBytes=new DataView(paired.buffer).getUint32(header.length,true);
+        if (paired.length!==header.length+4+proofBytes) throw new Error("Wrong proof length");
+        const start=performance.now();
+        if (call(verifier,"dw_verify_poi_pair",paired).length!==0) throw new Error("Expected empty result");
+        const verifyMs=performance.now()-start;
+        const other=fixture();
+        const before=performance.now();
+        const original=call(baseline,"dw_prove_poi",other);
+        const originalMs=performance.now()-before;
+        samples.push({proofBytes,pairMs,verifyMs,originalPackedBytes:original.length,originalMs});
+        input.fill(0);
+        other.fill(0);
+      }
+      return {samples,pairedMemory:prover.memory.buffer.byteLength,
+        verifierMemory:verifier.memory.buffer.byteLength,originalMemory:baseline.memory.buffer.byteLength};
+    },{binary:wasm.toString("base64"),request:req.map(x=>x.toString("base64")),
+      expected:pack([...policy,...links]).toString("base64")});
+    console.log(JSON.stringify({chrome:browser.version(),...timings}));
+  } finally { await browser.close(); }
+}
+if (process.argv.includes("--chrome")) chrome().catch(e=>{console.error(e); process.exitCode=1;});
