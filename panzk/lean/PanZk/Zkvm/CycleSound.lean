@@ -881,16 +881,27 @@ variable {A : Type}
       the fourth key, each table's claim, weight and stage-0 paths, and once
       the rounds, later trees and final codeword of an opening of one table.
       Its rows that are particular to several tables are two Lean pieces,
-      `Dsig.Sheetpan.Forest.head` and `fibers`. On every table satisfying
-      them, the claim after the index rounds, the index weights, the final
-      check and the combination of the tables' stage-0 folds are those of
-      the protocol (`Dsig.Sheetpan.ForestSound.head_claim`, `head_weights`,
+      `Dsig.Sheetpan.Forest.head` and `fibers`, and every table's lane fold
+      and the rounds of the one opening are a third,
+      `Dsig.Sheetpan.Opening.rounds`. On every table satisfying them, the
+      claim after the index rounds, the index weights, the final check and
+      the combination of the tables' stage-0 folds are those of the
+      protocol (`Dsig.Sheetpan.ForestSound.head_claim`, `head_weights`,
       `head_check`, `fibers_sound`; in this project's terms
       `ForestIndex.head_claim_rounds`, `head_weights_coef`,
-      `head_check_remaining`). Not Lean statements: that the hand-written
-      rows of the opening verifier (transcript, sum-check, paths, folds)
-      are those equations, and that the key registers these pieces at the
-      cells the stream's coins occupy. The Rust keys register two children.
+      `head_check_remaining`), each table's value is the multilinear
+      extension of its 64 lane evaluations at the point's six low
+      coordinates (`Dsig.Sheetpan.OpeningSound.lanes_value`,
+      `lanes_value_eq`), and the claim after the opening's rounds is the
+      start claim carried through `pcs::fold_challenge` and
+      `pcs::sumcheck_challenge` (`OpeningSound.rounds_claim`,
+      `sent_foldC0`). Still hand-written rows, and not Lean statements:
+      the transcript that binds these cells to the stream's coins, each
+      table's sigma at alpha, the ring coefficients and the packed weight,
+      the final polynomial's value, the paths and leaf hashes, the folds of
+      the opened fibers and the selectors; and that the key registers the
+      pieces at the cells the stream's coins occupy. The Rust keys register
+      two or four children (`Cycle::register_tree_with`).
     * `resolve`: a child's proof-dependent equations together with the two
       exact static answers are a full acceptance of the child. This is the
       completeness direction of the split of the child verifier into a
@@ -909,9 +920,14 @@ variable {A : Type}
       `exc_bound`; counted over adaptive messages by `rounds_count`;
       `ForestRound.round_bound` is one round of one pair); and the table
       that remains is the index-weighted sum of the tables
-      (`ForestIndex.remaining`). Not in Lean: the opening of that combined
-      table, and the proximity of the combined stage-0 word (the line
-      proximity gap the Rust module documentation cites).
+      (`ForestIndex.remaining`). Of the in-circuit verifier of that
+      opening, the lane checks and the sum-check rounds are Lean statements
+      about the rows the key loads (`Dsig.Sheetpan.OpeningSound.lanes_value_eq`,
+      `rounds_claim`); its transcript binding, ring coefficients, packed
+      weight, paths, leaf hashes, folds and selectors are hand-written rows
+      (`shared`). Not in Lean: the opening of that combined table, and the
+      proximity of the combined stage-0 word (the line proximity gap the
+      Rust module documentation cites).
 
     Empty experiments satisfy all six fields. The theorems below are
     therefore about whatever experiments do satisfy them, and say nothing
