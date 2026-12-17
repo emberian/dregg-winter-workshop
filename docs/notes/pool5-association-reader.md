@@ -11,11 +11,12 @@ verification function. Those timings exclude request decoding, account
 lookup, settlement and the independent memo checks. The binary case ran
 second, so the difference does not establish a speedup.
 
-The [offline receiver](../../scripts/check-pool5-association-reader)
-compiles the current Rust binary decoder and extracts the daemon's
-`parse_joinsplit_request` and `verify_joinsplit_request` verbatim. It
-links the actual D12 wire verifier and PanZK association verifier. Its
-fixture accepts hex addresses only and independently validates both
+The cargo test
+[`browser_joinsplit_request_verifies_on_the_native_receiver`](../../dreggference/crates/dreggference-node/src/bin/devnet/association_fixture.rs)
+runs the daemon's own binary decoder, `parse_joinsplit_request` and
+`verify_joinsplit_request` on a checked-in fixture from the browser Wasm
+(`dreggference-node/tests/fixtures/pool5-association`). It
+links the actual D12 wire verifier and PanZK association verifier and independently validates both
 ordered v3 envelopes and the memo hash using the wire library. It checks
 equality of the raw proof payloads across both encodings. No browser keys,
 link salts or witness paths enter this process. Swapping the association
@@ -55,24 +56,26 @@ not run the HTTP server, actual ledger, SBF or a transaction.
 
 ## Reproduce
 
-Use the workshop's warm native Rust dependencies under
-`target/debug/deps`, the existing Solana wire tables and the release
-directory containing the compatible flate2 library. Set
-`POOL5_RELEASE_DEPS` to that path to override the workshop's warm
-`dww-eth-abi` location. The checker invokes rustc in a temporary
-directory and never runs Cargo.
+The checked-in fixture runs with
+
+```sh
+cargo test --locked -p dreggference-node --bin dreggfi-devnetd association_fixture
+```
+
+A fresh fixture from the current browser Wasm replaces it with
 
 ```sh
 work=$(mktemp -d)
 DSIG_THREADS=2 scripts/check-pool5-association-wire --fixture "$work"
-DSIG_THREADS=2 scripts/check-pool5-association-reader "$work"
+POOL5_ASSOCIATION_FIXTURE="$work" cargo test --locked -p dreggference-node \
+  --bin dreggfi-devnetd association_fixture
 ```
 
 ## Optional paired association experiment
 
-The [experimental receiver](../../dreggference/scripts/pool5_association_reader.rs)
-starts in a second fresh process. Its temporary input directory contains
-the original Flat JoinSplit, metadata, two discovery frames, the
+The [experimental receiver](../../dreggference/crates/dreggference-node/src/bin/devnet/association_fixture.rs)
+(`pair_sidecar_verifies_under_the_pinned_policy`, feature `pool5-pair-lab`) reads
+only the original Flat JoinSplit, metadata, two discovery frames, the
 experimental Slab pair and three public fixture pins. Neither old
 association proof nor any previous verdict enters that directory.
 The supplier tree computes the pool, clean and gap roots separately
@@ -106,10 +109,12 @@ additional check. The ordinary daemon still requires both Qrom128 proofs.
 ```sh
 work=$(mktemp -d)
 DSIG_THREADS=2 scripts/check-pool5-association-wire --fixture "$work" --pair-lab
-DSIG_THREADS=2 scripts/check-pool5-association-reader "$work" --pair-lab
+POOL5_ASSOCIATION_FIXTURE="$work" POOL5_ASSOCIATION_PAIR="$work" cargo test --locked \
+  -p dreggference-node --features pool5-pair-lab --bin dreggfi-devnetd association_fixture -- \
+  --include-ignored browser_joinsplit_request pair_sidecar
 ```
 
-For the [local Chrome wallet rehearsal](pool5-browser-wire.md) use `--chrome-wallet --pair-lab`
+For the [local Chrome wallet rehearsal](pool5-browser-wire.md) set `POOL5_ASSOCIATION_CHROME=1`
 to select the fixture's deployment scope. This route checks the declared
 fee against the proved fee. The one-real-input plus dummy case passed
 the ordinary daemon verification functions in both encodings. The
