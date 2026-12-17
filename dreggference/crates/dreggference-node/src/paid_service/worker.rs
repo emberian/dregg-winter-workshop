@@ -28,6 +28,8 @@ pub struct PaidWorker<'a> {
     serving_key: Option<crate::receipt_pq::ReceiptPqKey>,
     signed_replay: bool,
     session_lease: [u8; 32],
+    /// The lease every signed receipt names: the funded lease's binding, or an open run's own.
+    receipt_lease: [u8; 32],
     /// An open run: the buyer's `(client, server)` draw nonces for each step.
     open: Option<Vec<([u8; 32], [u8; 32])>>,
 }
@@ -71,7 +73,7 @@ impl<'a> PaidWorker<'a> {
     /// give the same receipt bytes before the signature, as `open::OpenRun` issues them.
     pub fn with_open_run(mut self, lease: [u8; 32], draws: Vec<([u8; 32], [u8; 32])>) -> Self {
         self = self.with_signed_replay();
-        self.session_lease = lease;
+        self.receipt_lease = lease;
         self.open = Some(draws);
         self
     }
@@ -128,6 +130,7 @@ impl<'a> PaidWorker<'a> {
             signed_replay: false,
             serving_key: None,
             session_lease: super::session::lease_binding(lease),
+            receipt_lease: super::session::lease_binding(lease),
             open: None,
         })
     }
@@ -193,7 +196,7 @@ impl<'a> PaidWorker<'a> {
                             &mut self.meter,
                             &job.prompt,
                             job.temp,
-                            self.session_lease,
+                            self.receipt_lease,
                             key,
                             &model.registration,
                         )
@@ -230,7 +233,7 @@ impl<'a> PaidWorker<'a> {
                     .ok_or("signed replay requires an operator key")?;
                 job.model
                     .weights
-                    .signed_session(&self.meter, &job.prompt, job.temp, self.session_lease, key)
+                    .signed_session(&self.meter, &job.prompt, job.temp, self.receipt_lease, key)
                     .map_err(|e| e.to_string())?;
                 return self.meter.pinned_offer().map_err(|e| e.to_string());
             }
@@ -262,7 +265,7 @@ impl<'a> PaidWorker<'a> {
                 let job = self.job.as_ref().ok_or("collection-only worker")?;
                 job.model
                     .weights
-                    .signed_session(&self.meter, &job.prompt, job.temp, self.session_lease, key)
+                    .signed_session(&self.meter, &job.prompt, job.temp, self.receipt_lease, key)
                     .map_err(|e| e.to_string())?;
                 return self
                     .meter
@@ -270,7 +273,7 @@ impl<'a> PaidWorker<'a> {
                         &job.prompt,
                         job.temp,
                         nonce,
-                        self.session_lease,
+                        self.receipt_lease,
                         key,
                         &job.model.registration,
                     )

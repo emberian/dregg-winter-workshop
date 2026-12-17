@@ -958,8 +958,9 @@ mod tests {
                 buyer: [id; 32],
                 deadline: 500,
             };
-            let bytes = quote(&net(), &tender.to_bytes(), &seller, 3, 5).unwrap();
-            let signed = ServedBid::from_bytes(&bytes).unwrap().bid;
+            let served = quote(&net(), &tender.to_bytes(), &seller, 3, 5).unwrap();
+            let signed = ServedBid::from_bytes(&served).unwrap().bid;
+            let bytes = signed.to_bytes();
             let pin = WorkerPin {
                 key_hash: key.pk_hash(),
                 payee: super::super::escrow::worker_root().unwrap(),
