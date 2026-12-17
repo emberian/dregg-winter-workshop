@@ -9,6 +9,8 @@
   .dk-top>.bn-panel {grid-template-rows:auto auto 1fr auto}
   .dk-ledger {grid-template-rows:auto 1fr auto!important}
   .dk-verify .bn-body p {max-width:72ch}
+  .dk-also {align-items:center}
+  .dk-also .bn-key {font-size:12.5px;min-height:30px;padding:5px 10px}
   .dk-verify .bn-log {--bn-log-height:230px;min-height:96px;align-content:start}
   .dk-tiles {display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:16px}
   .dk-foot {display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:16px;align-items:start}

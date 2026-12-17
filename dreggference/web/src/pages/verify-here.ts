@@ -87,7 +87,14 @@ export function verifyHere(capture: Capture, { log, signal, name, onVerdict }: V
       onVerdict?.({ ok: false, ms: total, bytes, ...(changed && { changed: { stage: where, at } }) });
     } catch (error) {
       if (signal.aborted) return;
-      log.add({ kind: "refused", title: title("could not run"), detail: [error instanceof Error ? error.message : String(error)] });
+      const reason = error instanceof Error ? error.message : String(error);
+      // The capture's pool account is read with the layout this build was made for.
+      if (reason === "Unexpected Pool5 deployment") {
+        log.add({ kind: "note", title: title("not checked: the capture is of an earlier deployment"),
+          detail: ["This build reads the pool account of the deployment it was made for, and the bundled capture was recorded on the one before it. The verifier did not run. The captures are recorded again with each deployment."] });
+        return;
+      }
+      log.add({ kind: "refused", title: title("could not run"), detail: [reason] });
     }
   }
   busy(verify, () => run(false));
