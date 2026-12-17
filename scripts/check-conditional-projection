@@ -1,0 +1,346 @@
+#!/usr/bin/env python3
+"""Private R1 projection-24 conditional voucher experiment on loopback Anvil."""
+import asyncio
+from hashlib import sha256
+import inspect
+import json
+import os
+from pathlib import Path
+import runpy
+import shutil
+import signal
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+from types import SimpleNamespace
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path[:0] = [str(ROOT / "dreggference/web/ops"), str(ROOT / "dreggference/scripts"),
+                str(ROOT / "scripts")]
+import bonsai_eth as eth
+from bonsai_eth import bw, digest, encode, word, turbo
+import conditional_mandate as mandate
+from conditional_projection_capture import Capture
+
+fixture = SimpleNamespace(**runpy.run_path(str(ROOT / "scripts/check-activity-buyer")))
+client = SimpleNamespace(**runpy.run_path(str(ROOT / "scripts/buy-confidential")))
+
+
+def check(ok, message):
+    if not ok:
+        raise RuntimeError(message)
+
+
+def request_bytes(record):
+    return mandate.request_wire(*(bytes.fromhex(record[name]) for name in
+                                  ("qauth_wire_hex", "query_wire_hex", "ksk_wire_hex")))
+
+
+def voucher_for(private, lease, owner, tick):
+    seed = private[:32]
+    domain = turbo(b"DRGPWDOM/1" + struct.pack("<QQQ", lease.ticks, 1, lease.expiry)
+                   + owner + lease.scope)
+    preimage = seed
+    for _ in range(lease.ticks - tick):
+        preimage = turbo(b"DRGPW12\x01" + domain + preimage)
+    frame = (b"DTIK0001" + turbo(b"DRGPAYW/v1" + lease.root + domain)
+             + lease.scope + struct.pack("<I", tick) + preimage)
+    lease.verify(frame, tick, owner)
+    return frame
+
+
+def receipt_pins(request, lease, offer, channel, index):
+    # The cold verifier must additionally bind these to the payer mandate.
+    qauth = bytes.fromhex(request["qauth_wire_hex"])
+    return dict(request_sha256=mandate.digest(request_bytes(request)),
+                channel=channel.hex(), client_ed448=qauth[120:177].hex(),
+                worker_ed448=offer["worker_ed448_pk"],
+                mldsa44_pin=offer["worker_mldsa44_hash"],
+                seq=index, matrix_idx=index - 1, model_id=1,
+                min_slot=int.from_bytes(qauth[104:112], "little"),
+                observed_slot=int(time.time()), expiry_slot=lease.expiry,
+                max_slot_skew=64, security=80,
+                crs_seed=b"dreggference/stream-reinspire/v1".hex())
+
+
+async def bought_and_cut(operator, channel, grant, private, payer, buyer, model, root, verifier,
+                         capture_out=None, fault24=False, index=24, fence_cut=False):
+    capture_dir = root / "capture"
+    capture_dir.mkdir(mode=0o700)
+    custody_dir = root / "custody" / channel.hex()
+    capture = Capture(capture_dir, index=index)
+    session = private[-32:]
+    lease = await operator.bank.lease(channel, "latest")
+    target_tick = index // 24
+    voucher = voucher_for(private, lease, operator.bank.owner, target_tick)
+    prefix = sha256()
+    got_request = asyncio.Event()
+    got_reply = asyncio.Event()
+    incoming = asyncio.get_running_loop().create_future()
+    source = root / "prompt"
+    box = root / "buyer"
+    operator.ready_at = int(time.time())
+
+    async def accept(reader, writer):
+        if incoming.done():
+            writer.close()
+            return
+        incoming.set_result((reader, writer))
+
+    async with bw.serve(operator.handle, "127.0.0.1", 0, process_request=operator.request,
+                        origins=bw.WS_ORIGINS, compression=None, max_size=65536,
+                        max_queue=8, open_timeout=5, close_timeout=3, server_header=None) as ws:
+        endpoint = f"ws://127.0.0.1:{ws.sockets[0].getsockname()[1]}/eth/bonsai"
+        offer = operator.offer()
+        check(offer["available"], "worker not available")
+        async with await asyncio.start_server(accept, "127.0.0.1", 0) as listener:
+            async with client.channel(endpoint + "/control", 125) as control:
+                await control.send(grant + session)
+                await client.acknowledge(control, 0)
+                env = dict(os.environ, POOL5_PORT=str(listener.sockets[0].getsockname()[1]),
+                           DPW_WORKER_ED448_PK=offer["worker_ed448_pk"],
+                           DPW_WORKER_MLDSA44_HASH=offer["worker_mldsa44_hash"])
+                proc = await asyncio.create_subprocess_exec(
+                    buyer, "buy", source, box, "--tokens", "1",
+                    stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, env=env)
+                writer = None
+                try:
+                    proc.stdin.write(private)
+                    await proc.stdin.drain()
+                    reader, writer = await incoming
+                    check(await reader.readexactly(32) == session, "wrong native session")
+                    async with client.channel(endpoint + "/compute", 65536) as compute:
+                        await compute.send(session)
+
+                        async def upload():
+                            while chunk := await reader.read(65536):
+                                if capture.request(chunk):
+                                    check(capture.queries == index, "wrong selected request")
+                                    record = json.loads((capture_dir / "request.json").read_bytes())
+                                    request = request_bytes(record)
+                                    prefix_hash = prefix.hexdigest()
+                                    signed = mandate.signed(
+                                        payer, channel=channel.hex(), payer=payer.address,
+                                        worker=operator.bank.signer, model_sha256=bw.MODEL_SHA,
+                                        worker_ed448=offer["worker_ed448_pk"],
+                                        mldsa44_pin=offer["worker_mldsa44_hash"],
+                                        session=session.hex(), scope=lease.scope.hex(),
+                                        request=request, prefix_sha256=prefix_hash,
+                                        voucher=voucher, tick=target_tick, price=operator.bank.price,
+                                        max_ticks=lease.ticks, lease_expiry=lease.expiry,
+                                        deadline=lease.expiry)
+                                    mandate.admit(
+                                        custody_dir, operator.leases / channel.hex(), signed, voucher, channel=channel,
+                                        lease=lease, owner=operator.bank.owner, bank=operator.bank,
+                                        request=request, prefix_sha256=prefix_hash,
+                                        now=int(time.time()), expected_session=session,
+                                        expected_model=bytes.fromhex(bw.MODEL_SHA),
+                                        expected_worker_ed448=bytes.fromhex(offer["worker_ed448_pk"]),
+                                        expected_mldsa44_pin=bytes.fromhex(offer["worker_mldsa44_hash"]))
+                                    check(not mandate.may_collect(operator.leases / channel.hex()),
+                                          "prior-tick close allowed")
+                                    check(not eth._conditional_allows(
+                                        operator.leases / channel.hex(), lease, operator.bank,
+                                        target_tick - 1), "worker could select lower claim")
+                                    got_request.set()
+                                await compute.send(chunk)
+
+                        async def download():
+                            pending = bytearray()
+                            async for chunk in compute:
+                                pending.extend(chunk)
+                                while len(pending) >= 16:
+                                    length = 16 + struct.unpack_from("<Q", pending, 8)[0]
+                                    check(length <= (8 << 20) + 16, "oversize worker frame")
+                                    if len(pending) < length:
+                                        break
+                                    frame = bytes(pending[:length])
+                                    del pending[:length]
+                                    request_kind, request_index = capture.pending[0]
+                                    selected = capture.reply(frame)
+                                    if request_kind == 19 and request_index < index:
+                                        prefix.update(frame)
+                                    if selected:
+                                        check(got_request.is_set(), "answer before durable mandate")
+                                        got_reply.set()
+                                        return
+                                    writer.write(frame)
+                                    await writer.drain()
+
+                        async def earlier_voucher():
+                            if index == 48:
+                                original = await proc.stdout.readexactly(108)
+                                lease.verify(original, 1, operator.bank.owner)
+                                await control.send(original)
+                                await client.acknowledge(control, 1)
+                                proc.stdin.write(b"\x01")
+                                await proc.stdin.drain()
+
+                        tasks = [asyncio.create_task(upload()), asyncio.create_task(download()),
+                                 asyncio.create_task(earlier_voucher())]
+                        await asyncio.wait_for(got_reply.wait(), timeout=80)
+                        proc.kill()
+                        check(await proc.wait() == -signal.SIGKILL, "buyer did not die")
+                        for task in tasks:
+                            task.cancel()
+                        await asyncio.gather(*tasks, return_exceptions=True)
+                    check(capture.queries == index and len(capture.receipts) == 2,
+                          "incorrect capture position")
+                    request = json.loads((capture_dir / "request.json").read_bytes())
+                    receipt = json.loads((capture_dir / "receipt.json").read_bytes())
+                    pins = receipt_pins(request, lease, offer, channel, index)
+                    pin_path = root / "pins.json"
+                    eth.record(pin_path, **pins)
+                    if capture_out is not None:
+                        capture_out.mkdir(mode=0o700)
+                        for item in (*capture_dir.iterdir(), pin_path):
+                            shutil.copy2(item, capture_out / item.name)
+                    if fence_cut:
+                        check(not mandate.may_collect(operator.leases / channel.hex()),
+                              "pending mandate allowed collection")
+                        print("Disconnecting worker at earned tick one with tick two pending",
+                              flush=True)
+                        return custody_dir
+                    decision = subprocess.run(
+                        [verifier, "verify", capture_dir / "request.json",
+                         capture_dir / "receipt.json", pin_path, model],
+                        capture_output=True, text=True, timeout=90)
+                    if fault24:
+                        check(decision.returncode != 0
+                              and "signed answer fails independent model replay" in decision.stderr,
+                              "signed wrong answer was accepted")
+                        check(not (custody_dir / "released.json").exists(),
+                              "wrong answer released voucher")
+                        print("Worker-signed wrong answer rejected, voucher withheld", flush=True)
+                        return custody_dir
+                    check(decision.returncode == 0, decision.stderr[-300:])
+                    report = decision.stdout
+                    print(report.strip(), flush=True)
+                    earlier = subprocess.run(
+                        [verifier, "verify", capture_dir / f"request-{index-1}.json",
+                         capture_dir / f"receipt-{index-1}.json", pin_path, model],
+                        capture_output=True, text=True, timeout=60)
+                    check(earlier.returncode != 0 and "wrong authorized request" in earlier.stderr,
+                          "accepted a separately valid earlier request")
+                    deputy = ROOT / "scripts/conditional_deputy.py"
+                    released = subprocess.check_output(
+                        [sys.executable, "-I", deputy, custody_dir, capture_dir, pin_path,
+                         root / "operator/deployment.json", model, verifier],
+                        env={}, timeout=120)
+                    check(released == voucher == mandate.release(custody_dir),
+                          "cold deputy released a different voucher")
+                    await control.send(released)
+                    await client.acknowledge(control, target_tick)
+                    check(mandate.may_collect(operator.leases / channel.hex()),
+                          "earned cursor did not lift signing fence")
+                finally:
+                    if writer is not None:
+                        writer.close()
+                    if proc.returncode is None:
+                        proc.kill()
+                        await proc.wait()
+                    proc.stdin.close()
+    return custody_dir
+
+
+def main():
+    import argparse
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("buyer", type=Path)
+    parser.add_argument("worker", type=Path)
+    parser.add_argument("gguf", type=Path)
+    parser.add_argument("verifier", type=Path)
+    parser.add_argument("--capture-out", type=Path)
+    parser.add_argument("--fault24", action="store_true")
+    parser.add_argument("--fence-cut", action="store_true")
+    parser.add_argument("--reattach", action="store_true")
+    parser.add_argument("--index", type=int, choices=(24, 48), default=24)
+    args = parser.parse_args()
+    check(not args.fault24 or args.index == 24, "fault injection is for request 24")
+    check(not args.fence_cut or args.index == 48, "fence cut needs an earned prior tick")
+    check(not args.reattach or args.fence_cut, "reattach follows a worker fence cut")
+    buyer, worker, model, verifier = (x.resolve(strict=True) for x in
+                                      (args.buyer, args.worker, args.gguf, args.verifier))
+    os.umask(0o077)
+    os.environ.update(DREGG_BONSAI_2B_GGUF=str(model), RAYON_NUM_THREADS="2",
+                      OMP_NUM_THREADS="2", DSIG_THREADS="2")
+    with tempfile.TemporaryDirectory() as tmp, fixture.local_osaka() as rpc:
+        root = Path(tmp)
+        (root / "operator").mkdir()
+        (root / "bin").mkdir()
+        if args.fault24:
+            launcher = root / "bin/llama-dark-pouw-worker"
+            launcher.write_text(f'#!/bin/sh\nexec "{worker}" "$@" --inject-fault-call 24\n')
+            launcher.chmod(0o700)
+        else:
+            shutil.copy2(worker, root / "bin/llama-dark-pouw-worker")
+        shutil.copy2(worker.with_name("libggml-base.so.0"), root / "bin/libggml-base.so.0")
+        (root / "prompt").write_text("The capital of France is")
+        port = inspect.getclosurevars(rpc).nonlocals["port"]
+        config = fixture.deploy(rpc, port, root / "operator")
+        class Traced(eth.Operator):
+            async def collect(self, directory):
+                self.collection_trace = []
+                return await super().collect(directory, trace=self.collection_trace)
+
+        operator = Traced(root / "operator", model)
+        asyncio.run(operator.prepare())
+        bank = operator.bank
+        _, base = asyncio.run(bank.pin(getters=True))
+        asyncio.run(operator.capacity(base))
+        payer = eth.Account.create()
+        with patch.object(eth.Account, "create", return_value=payer):
+            channel, grant, private = fixture.fund(rpc, bank, os.urandom(32))
+        signer_before = eth.qty(rpc("eth_getBalance", bank.signer, "latest"))
+        custody = asyncio.run(bought_and_cut(
+            operator, channel, grant, private, payer, buyer, model, root, verifier,
+            args.capture_out, args.fault24, args.index, args.fence_cut))
+        paid = asyncio.run(bank.lease(channel, "latest"))
+        if args.fence_cut:
+            check(not paid.closed and paid.paid == 0
+                  and ("canSelect", False) in operator.collection_trace
+                  and not (operator.leases / channel.hex() / "claim.json").exists()
+                  and not (custody / "released.json").exists(),
+                  "worker selected an earlier claim through the fence")
+            print("Worker attempted lower-tick selection, refused before signing",
+                  flush=True)
+            if not args.reattach:
+                return
+            recovery = subprocess.check_output(
+                [sys.executable, "-I", ROOT / "scripts/conditional_reattach.py",
+                 root / "operator", custody, root / "capture", root / "pins.json",
+                 model, verifier], env={}, timeout=120)
+            check(json.loads(recovery)["paid"] == 2, "cold worker did not reattach")
+            paid = asyncio.run(bank.lease(channel, "latest"))
+            print("Fresh worker process accepted deputy voucher and completed payment",
+                  flush=True)
+        if args.fault24:
+            check(not paid.closed and paid.paid == 0
+                  and not (operator.leases / channel.hex() / "claim.json").exists(),
+                  "wrong answer caused a collection")
+            return
+        check(paid.closed and paid.paid == args.index // 24, "wrong terminal payment")
+        check((custody / "response.bin").is_file(), "missing collectible ciphertext")
+        claim = json.loads((operator.leases / channel.hex() / "claim.json").read_bytes())
+        receipt = rpc("eth_getTransactionReceipt", claim["hash"])
+        check(receipt["status"] == "0x1" and receipt["transactionHash"] == claim["hash"],
+              "missing collection receipt")
+        fee = eth.qty(receipt["gasUsed"]) * eth.qty(receipt["effectiveGasPrice"])
+        check(eth.qty(rpc("eth_getBalance", bank.signer, "latest")) + fee
+              == signer_before + paid.paid * bank.price,
+              "collection proceeds differ")
+        check(eth.qty(rpc("eth_getTransactionCount", bank.signer, "latest")) == 1,
+              "unexpected signer nonce")
+        restarted = eth.Operator(root / "operator", model)
+        asyncio.run(restarted.prepare())
+        asyncio.run(restarted.collect(operator.leases / channel.hex()))
+        check(eth.qty(rpc("eth_getTransactionCount", bank.signer, "latest")) == 1,
+              "restart spent the signer nonce again")
+        print(f"Local collection {paid.paid} ticks, one signed request, buyer absent", flush=True)
+
+
+if __name__ == "__main__":
+    main()
