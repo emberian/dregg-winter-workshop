@@ -369,4 +369,44 @@ theorem twiddle_split (tws : Subspaces) (step L n x jc : Nat) (hjc : jc < 2 ^ L)
 
 #assert_std_axioms foldl_id foldl_range_extend foldl_zipIdx_range twiddle_split
 
+/-! ## Where the regions read and write -/
+
+/-- Before the layers, position `c` of coset `β` is index `c 2^C + β`: `finalCodeword` reads the
+coefficient `bitRev c V` there. -/
+theorem fcIdx_zero (C β c : Nat) : fcIdx C 0 β c = c * 2 ^ C + β := by
+  simp [fcIdx, rev]
+
+/-- After all `V` layers, position `c < 2^V` of coset `β` is index `β 2^V + rev V c`. -/
+theorem fcIdx_top (C V β c : Nat) (hc : c < 2 ^ V) : fcIdx C V β c = β * 2 ^ V + rev V c := by
+  simp [fcIdx, Nat.div_eq_of_lt hc]
+
+/-- A position split as `l + 2^A g` (`l < 2^A`) reverses to `rev A l` above `rev B g`. -/
+theorem rev_split (A B l g : Nat) (hl : l < 2 ^ A) : rev (A + B) (l + 2 ^ A * g) = rev A l * 2 ^ B + rev B g := by
+  rw [rev_add, ← rev_mod (l + 2 ^ A * g) A, Nat.add_mul_mod_self_left, Nat.mod_eq_of_lt hl,
+    Nat.add_mul_div_left _ _ (Nat.two_pow_pos A), Nat.div_eq_of_lt hl, Nat.zero_add]
+
+/-- The coefficient the first region's lane `(β, g)` reads at slot `l`: `bitRev` of position
+`l + 2^A rev B g` on `A + B` bits is `rev A l 2^B + g`. -/
+theorem coef_fca (A B l g : Nat) (hl : l < 2 ^ A) (hg : g < 2 ^ B) :
+    bitRev (l + 2 ^ A * rev B g) (A + B) = rev A l * 2 ^ B + g := by
+  rw [bitRev_eq_rev, rev_split A B l _ hl, rev_rev B g hg]
+
+/-- The codeword index the second region's lane `(β, t)` writes at slot `m`: position
+`rev A t + 2^A m` of coset `β` ends at `β 2^(A+B) + t 2^B + rev B m`. -/
+theorem idx_fcb (C A B β t m : Nat) (ht : t < 2 ^ A) (hm : m < 2 ^ B) :
+    fcIdx C (A + B) β (rev A t + 2 ^ A * m) = β * 2 ^ (A + B) + (t * 2 ^ B + rev B m) := by
+  have hr := rev_lt t A
+  have hc : rev A t + 2 ^ A * m < 2 ^ (A + B) := by
+    have : 2 ^ A * m + 2 ^ A ≤ 2 ^ A * 2 ^ B := by rw [← Nat.mul_succ]; exact Nat.mul_le_mul_left _ hm
+    rw [Nat.pow_add]; omega
+  rw [fcIdx_top C _ β _ hc, rev_split A B _ m hr, rev_rev A t ht]
+
+/-- The advice table `i1` the first region writes at `β 2^V + g + rev A l 2^B` is what the second
+reads at `β 2^V + t 2^B + rev B m` when `g = rev B m` and `t = rev A l`: position
+`l + 2^A m` of coset `β` after `A` layers. -/
+theorem i1_pos (A B l m : Nat) (hm : m < 2 ^ B) : l + 2 ^ A * rev B (rev B m) = l + 2 ^ A * m := by
+  rw [rev_rev B m hm]
+
+#assert_std_axioms fcIdx_zero fcIdx_top rev_split coef_fca idx_fcb i1_pos
+
 end PanZk.Zkvm.TransparentOpeningFc
