@@ -156,6 +156,27 @@ unsafe extern "C" {
         spent: u64,
         amount: u64,
     ) -> u8;
+    safe fn dww_authmesh_delegate_slot(
+        attenuates: u8,
+        cap_holder: u64,
+        actor: u64,
+        child_holder: u64,
+        via_root: u64,
+        dst_slot: u64,
+        slots: u64,
+        dst_empty: u8,
+    ) -> u8;
+    safe fn dww_authmesh_invoke_slot(
+        holder: u64,
+        actor: u64,
+        mask: u64,
+        bit: u64,
+        tag: u64,
+        b: u64,
+        i: u64,
+        tb: u64,
+        ti: u64,
+    ) -> u8;
 }
 
 /// `permits64`: operation `bit` is in `mask`. No word has a bit 64.
@@ -315,6 +336,60 @@ pub struct SpendWords {
 pub fn spend_admits(g: &SpendWords, era: u64, target: Target, bit: u64, spent: u64, amount: u64) -> bool {
     let [tag, b, i] = g.scope.words();
     dww_authmesh_spend_admits(era, g.expiry_era, tag, b, i, target.0, target.1, g.ops_mask, bit, g.cap, spent, amount) != 0
+}
+
+/// Why a turn on a capability table is refused: the first clause of `delegateSlot64` or
+/// `invokeSlot64` that fails.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SlotRefusal {
+    /// The child does not attenuate the capability it is cut from.
+    NotAnAttenuation,
+    /// The capability in the slot is not the actor's.
+    NotHolder,
+    /// The child names a holder other than the object the `via` capability points to.
+    WrongRecipient,
+    SlotOutOfRange,
+    SlotTaken,
+    NotPermitted,
+    OutOfScope,
+}
+
+/// `delegateSlot64` (`delegateSlot_isSome_iff`): the guard of a delegation turn of a capability
+/// table. `attenuates` is whether the child attenuates the capability in the actor's cap slot,
+/// `cap_holder` that capability's holder, `child_holder` the child's holder, `via_root` the root
+/// of the capability in the actor's via slot, `dst_slot` the recipient's slot of `slots`, and
+/// `dst_empty` whether it is empty.
+#[allow(clippy::too_many_arguments)]
+pub fn delegate_slot(
+    attenuates: bool,
+    cap_holder: PrincipalId,
+    actor: PrincipalId,
+    child_holder: PrincipalId,
+    via_root: PrincipalId,
+    dst_slot: u64,
+    slots: u64,
+    dst_empty: bool,
+) -> Result<(), SlotRefusal> {
+    match dww_authmesh_delegate_slot(attenuates as u8, cap_holder, actor, child_holder, via_root, dst_slot, slots, dst_empty as u8) {
+        0 => Ok(()),
+        1 => Err(SlotRefusal::NotAnAttenuation),
+        2 => Err(SlotRefusal::NotHolder),
+        3 => Err(SlotRefusal::WrongRecipient),
+        4 => Err(SlotRefusal::SlotOutOfRange),
+        _ => Err(SlotRefusal::SlotTaken),
+    }
+}
+
+/// `invokeSlot64` (`invokeViaSlot_isSome_iff`): the guard of an invocation through a slot whose
+/// grant has holder `holder`, mask `mask` and `scope`, by `actor`, of operation `bit` on `target`.
+pub fn invoke_slot(holder: PrincipalId, actor: PrincipalId, mask: u64, bit: u64, scope: &GrantScope, target: Target) -> Result<(), SlotRefusal> {
+    let [tag, b, i] = scope.words();
+    match dww_authmesh_invoke_slot(holder, actor, mask, bit, tag, b, i, target.0, target.1) {
+        0 => Ok(()),
+        1 => Err(SlotRefusal::NotHolder),
+        2 => Err(SlotRefusal::NotPermitted),
+        _ => Err(SlotRefusal::OutOfScope),
+    }
 }
 
 /// The used prefix of a grant's budget slice (`Decision.meter`): `spent` units of its `cap`.
