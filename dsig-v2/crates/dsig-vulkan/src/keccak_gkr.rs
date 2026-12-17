@@ -204,14 +204,18 @@ impl GpuKeccakTrace {
         let dev = &self.accel.dev;
         let gpw = groups.div_ceil(groups.min(MAX_RANGES));
         let ranges = groups.div_ceil(gpw);
-        let n = groups * STATE_BITS;
         let b = &self.bufs;
         let push = [self.layers as u32, layer as u32, crate::to_u32(groups, "groups")?, gpw as u32];
         let scale = [
             Step::Upload(&b.weights, binexts_as_bytes(weights)),
             Step::Upload(&b.eq_hi, binexts_as_bytes(eq_hi)),
             Step::TimerStart,
-            Step::Dispatch(Kernel::KeccakGkrScale, vec![&b.weights, &b.eq_hi, &b.scaled], [crate::to_u32(n, "weights")?, 0, 0, 0], crate::groups64(n)?),
+            Step::Dispatch(
+                Kernel::KeccakGkrScale,
+                vec![&b.weights, &b.eq_hi, &b.scaled],
+                [crate::to_u32(groups, "groups")?, 0, 0, 0],
+                crate::to_u32(STATE_BITS * groups.div_ceil(640), "workgroups")?,
+            ),
             Step::TimerStop,
         ];
         dev.run_with(&scale, |_| ())?;
