@@ -7,13 +7,13 @@ import Dsig.Sidecar.Bls.PairingWitness
 /-!
 # The BLS sidecar witnesses of a mainnet Alpenglow certificate
 
-`alpenglow-cert-emit VOTERS FOOTER OUT` reads an epoch's voter table (`VOTERS`, the capture
-`consensus/helius/mainnet/voters-epoch1117.json`: rows `[rank, vote account, node,
-bls_pubkey_compressed_hex, stake]`) and a block footer (`FOOTER`, a capture such as
-`consensus/helius/mainnet/block-482658310.footer.json`), reads the footer's final certificate at
-slot `S` of epoch `E` as a `Votor.Certificate` (`finalCert`: a footer certificate without a
-`notarize` aggregate is a fast one, whose `finalize` aggregate signs the notarize payload), and
-writes into `OUT`:
+`alpenglow-cert-emit OUT (FOOTER SOLCAP)...` reads captured block footers of one epoch `E`
+(`FOOTER`, such as `consensus/helius/mainnet/block-482658310.footer.json`: bitmaps, rank lists,
+signatures, BlockId, shred version) with each block's `SOLCAP01` sidecar (`SOLCAP`: the snapshot's
+epoch stakes, from which `admitted` takes the voters as Agave's rank map does), reads each footer's
+final certificate at its slot `S` as a `Votor.Certificate` (`finalCert`: a footer certificate
+without a `notarize` aggregate is a fast one, whose `finalize` aggregate signs the notarize
+payload), and writes into `OUT`:
 
 * `alpenglow_keys_E.wit`: the epoch's key copies (`Dsig.Sidecar.Bls.Key.Witness.epoch`), one per
   ranked voter, the keys of `Consensus.keyTable (Votor.ranks s) bits` for every bitmap
@@ -28,9 +28,8 @@ These are the copies `Dsig.Sidecar.Bls.Received msg (keyTable (ranks s) bits) si
 receiver of their proofs passes `Consensus.circuitChecks`' BLS check of Votor's vote
 (`Consensus.received_bls`).
 
-Before writing, it checks: the schedule `s` of the table's voters is `Votor.wellFormed`; Votor's
-ranking (`Votor.ranks`) is the capture's row order; every key is 48 bytes, the big-endian bytes of
-its integer; the footer's slot is in the table's epoch (`Votor.matchesTarget`'s
+Before writing, it checks: the footers give one schedule `s`, which is `Votor.wellFormed`; each
+certified slot is in its carrier's epoch (`Votor.matchesTarget`'s
 `epoch = slot / width`); every bitmap decodes (`Votor.decodeBitmap`) to exactly the footer's rank
 list; `Votor.quorum` accepts the certificate with `Consensus.checks`' BLS check, the executable
 specification `Dsig.Bls12381.blsVerify` on the vote's wire payload (`blsChecks`: the stake
@@ -189,15 +188,18 @@ def aggWitnesses (s : Schedule) (ks : Array (Array Dsig.Bls12381.Fp)) (v : Vote)
     fail "the pairing copy does not satisfy the pairing circuit"
   return (Bls.Key.Witness.encodeAll cs, encodeWitness pw)
 
-/-- Check the certificate against the table and write the witnesses. -/
-def emit (footerPath solcapPath : System.FilePath) (dir : System.FilePath) : IO Unit := do
+/-- A captured footer's final certificate with its epoch's schedule, checked: the admitted voters
+are `wellFormed`, the certified slot is in the carrier's epoch, every bitmap decodes to the
+footer's rank list and the sidecar's, and `Votor.quorum` accepts the certificate with `blsChecks`.
+With it, the signature bytes of the notarize aggregate and of the finalize aggregate if any. -/
+def certificate (footerPath solcapPath : System.FilePath) :
+    IO (Schedule × Certificate × List UInt8 × Option (List UInt8)) := do
   let (version, slot, block, notar, final) ←
     ok (finalCert (← ok (Lean.Json.parse (← IO.FS.readFile footerPath))))
   let (carrier, certs, rows) ← ok (solcap (← IO.FS.readBinFile solcapPath))
   let epoch := carrier / width
   unless slot / width == epoch do fail s!"the certified slot {slot} is not in the carrier's epoch {epoch}"
   let vs := admitted rows
-  line s!"block {carrier}: {rows.length} staked vote accounts of epoch {epoch}, {vs.length} admitted"
   let s : Schedule := ⟨0, version, width, epoch, 0, vs⟩
   unless wellFormed s do fail "the voter table is not wellFormed"
   let decode (a : Agg) : IO Aggregate := do
@@ -213,20 +215,32 @@ def emit (footerPath solcapPath : System.FilePath) (dir : System.FilePath) : IO 
     | none => pure none
   let c : Certificate := ⟨slot, block, n, f⟩
   unless quorum blsChecks s c do fail "Votor's quorum check with blsVerify rejects the certificate"
-  line s!"slot {slot} (epoch {epoch}, shred version {version}, {if f.isSome then "slow" else "fast"} \
-    path): Votor.quorum with blsVerify accepts it over {(ranks s).length} ranked voters"
+  line s!"block {carrier}: slot {slot} (epoch {epoch}, shred version {version}, \
+    {if f.isSome then "slow" else "fast"} path); {rows.length} staked vote accounts, {vs.length} \
+    admitted; Votor.quorum with blsVerify accepts it"
+  return (s, c, notar.sig, final.map (·.sig))
+
+/-- Check each footer's certificate and write the witnesses: the epoch's key copies once, which
+every certificate's copies are chained over, and each aggregate's certificate and pairing copies.
+The footers' schedules must be one schedule. -/
+def emit (dir : System.FilePath) (footers : List (System.FilePath × System.FilePath)) : IO Unit := do
+  let cs ← footers.mapM fun (f, c) => certificate f c
+  let (s, _) :: _ := cs | fail "no footer"
+  unless cs.all (·.1 == s) do fail "the footers' schedules differ"
   let some ks := Bls.Key.Witness.epoch ((keyTable (ranks s) []).map (·.1)) | fail "a key does not decode"
   unless ks.size == (ranks s).length && ks.all (checksVanish Bls.Key.circuit) do
     fail "a key copy does not satisfy the key circuit"
-  let mut out := [(s!"alpenglow_keys_{epoch}.wit", Bls.Key.Witness.encodeAll ks)]
-  for (v, a, name, sig) in [(Vote.notarize slot block version, n, "notarize", notar.sig)] ++
-      (match final, f with
-        | some fa, some fd => [(Vote.finalize slot version, fd, "finalize", fa.sig)]
-        | _, _ => []) do
-    let (cw, pw) ← aggWitnesses s ks v a.bits sig
-    line s!"{name} aggregate: {(select (ranks s) a.bits).length} of {(ranks s).length} voters, \
-      {weight (select (ranks s) a.bits)} of {weight (ranks s)} stake; every copy satisfies its circuit"
-    out := out ++ [(s!"alpenglow_cert_{slot}_{name}.wit", cw), (s!"alpenglow_pairing_{slot}_{name}.wit", pw)]
+  let mut out := [(s!"alpenglow_keys_{s.epoch}.wit", Bls.Key.Witness.encodeAll ks)]
+  for (_, c, nsig, fsig) in cs do
+    for (v, a, name, sig) in [(Vote.notarize c.slot c.block s.version, c.notar, "notarize", nsig)] ++
+        (match c.finalize, fsig with
+          | some fd, some fs => [(Vote.finalize c.slot s.version, fd, "finalize", fs)]
+          | _, _ => []) do
+      let (cw, pw) ← aggWitnesses s ks v a.bits sig
+      line s!"slot {c.slot} {name} aggregate: {(select (ranks s) a.bits).length} of \
+        {(ranks s).length} voters, {weight (select (ranks s) a.bits)} of {weight (ranks s)} stake; \
+        every copy satisfies its circuit"
+      out := out ++ [(s!"alpenglow_cert_{c.slot}_{name}.wit", cw), (s!"alpenglow_pairing_{c.slot}_{name}.wit", pw)]
   IO.FS.createDirAll dir
   for (file, bytes) in out do
     IO.FS.writeBinFile (dir / file) bytes
@@ -234,8 +248,14 @@ def emit (footerPath solcapPath : System.FilePath) (dir : System.FilePath) : IO 
 
 end Solana.AlpenglowCertEmit
 
+/-- `OUT_DIR`, then each footer as its JSON and its `SOLCAP01` sidecar. -/
+def pairs : List String → Option (List (System.FilePath × System.FilePath))
+  | [] => some []
+  | f :: c :: rest => (pairs rest).map (((f : System.FilePath), (c : System.FilePath)) :: ·)
+  | _ => none
+
 def main (args : List String) : IO UInt32 := do
-  let [footer, solcap, out] := args
-    | IO.eprintln "usage: alpenglow-cert-emit FOOTER.json FOOTER.solcap OUT_DIR"; return 2
-  Solana.AlpenglowCertEmit.emit footer solcap out
+  let out :: rest := args | IO.eprintln "usage: alpenglow-cert-emit OUT_DIR (FOOTER.json FOOTER.solcap)..."; return 2
+  let some ps := pairs rest | IO.eprintln "usage: alpenglow-cert-emit OUT_DIR (FOOTER.json FOOTER.solcap)..."; return 2
+  Solana.AlpenglowCertEmit.emit out ps
   return 0
