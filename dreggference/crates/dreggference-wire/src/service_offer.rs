@@ -731,6 +731,24 @@ mod tests {
         wire.push(0);
         assert!(SignedServiceOffer::from_bytes(&wire).is_err());
     }
+
+    #[test]
+    fn escrow_code_identity_ignores_only_the_immutable_ranges() {
+        let ranges = [(4, 32), (40, 20)];
+        let code: Vec<u8> = (0..80u8).collect();
+        let mut other = code.clone();
+        other[10] ^= 0xff; // inside the first immutable
+        other[59] ^= 0xff; // last byte of the second
+        let masked = escrow_masked_code_hash(&code, &ranges).unwrap();
+        assert_eq!(escrow_masked_code_hash(&other, &ranges), Some(masked));
+        other[60] ^= 0xff; // just past it
+        assert_ne!(escrow_masked_code_hash(&other, &ranges), Some(masked));
+        let mut zeroed = code.clone();
+        zeroed[4..36].fill(0);
+        zeroed[40..60].fill(0);
+        assert_eq!(masked, dsig_field::keccak::keccak256(&zeroed));
+        assert_eq!(escrow_masked_code_hash(&code, &[(70, 11)]), None);
+    }
 }
 
 /// The code identity of an Ethereum inference escrow (`InferenceLease`): keccak256 of its
