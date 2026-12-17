@@ -20,8 +20,9 @@ const TAPS: usize = SELECT - 37;
 // bound the widest term by 1 + 7 + 28 + 43 = 79.
 const DEGREE: usize = 80;
 type Quotient<'a> = dyn Fn(&[E], &[E], &mut [E]) -> Result<(), String> + 'a;
-/// Step key digest, five counter words and the carried line claim.
-pub(super) const EXTRA: usize = 7 + 5 + 5 * WIDTH;
+/// The kind word, the Step key digest, five size words and the carried
+/// line claim.
+pub(super) const EXTRA: usize = 1 + 7 + 5 + 5 * WIDTH;
 const WIRE: &[u8; 4] = b"SCYC";
 pub type Count = [u64; 5];
 pub(super) const SEGMENTS: [(&str, usize); 3] = [
@@ -46,6 +47,8 @@ pub(super) enum Phase<'a> {
 pub(super) struct Job<'a> {
     pub base: [u8; 50],
     pub step: [u8; 50],
+    /// The child's kind word: `cycle_key::LEAF` or `cycle_key::STEP`.
+    pub kind: u64,
     pub old: Count,
     maps: Option<&'a Maps>,
     quotient: Option<&'a Quotient<'a>>,
@@ -155,12 +158,15 @@ pub(super) fn base_bind(
     let line = layout.id("line").unwrap();
     let at = layout.word_range(counter).start;
     a.words[at..at + 7].copy_from_slice(&digest_words(step));
+    // A leaf publishes kind zero and size zero.
+    spec.dynamic_positions.push(at + ck::ONE_WORD);
     spec.dynamic_positions.extend(at..at + 7);
     let new_word = ck::NEW_WORD;
     let count_words = 5;
     spec.dynamic_positions
         .extend(at + new_word..at + new_word + count_words);
     let mut first = StructWordRegion::new(counter, 0, ck::VARS - 6);
+    first.push_xor(0, 1, W::same(ck::ONE_WORD as u32));
     for i in 0..count_words {
         first.push_xor(0, 1, W::same((new_word + i) as u32));
     }
@@ -173,6 +179,7 @@ pub(super) fn base_bind(
         spec.dynamic_positions
             .extend(start + i * 8..start + i * 8 + 5);
     }
+    public.push(ck::LEAF);
     public.extend(digest_words(step));
     public.resize(public.len() + count_words + 5 * WIDTH, 0);
     spec.validate(layout).map_err(reason)
@@ -253,12 +260,16 @@ impl Fold<'_> {
         if spec.dynamic_positions.len() != public.len() {
             return Err("child cycle port count".into());
         }
-        spec.dynamic_positions.truncate(base + 7);
-        public.truncate(base + 7);
+        spec.dynamic_positions.truncate(base + 8);
+        public.truncate(base + 8);
         let counter = key
             .layout
             .word_range(key.layout.id("counter").unwrap())
             .start;
+        // The Step's own kind is the gate's constant one. The child's kind
+        // stays linked to the gate and is no longer published.
+        spec.dynamic_positions[base] = counter + ck::ONE_WORD;
+        public[base] = ck::STEP;
         for i in 0..5 {
             spec.dynamic_positions.push(counter + ck::NEW_WORD + i);
             public.push(a.words[counter + ck::NEW_WORD + i]);
@@ -310,7 +321,7 @@ pub(super) fn prepare<'a>(
     let base = pins.len() - EXTRA;
     let line = layout.id("line").unwrap();
     let counter = layout.id("counter").unwrap();
-    let old = decode(&pins[base + 7 + count_words..]);
+    let old = decode(&pins[base + 8 + count_words..]);
     let mut fresh = vec![E::ZERO; WIDTH];
     let inputs = &words[layout.word_range(main)];
     for (j, &slot) in q.slots.iter().enumerate() {
@@ -340,8 +351,8 @@ pub(super) fn prepare<'a>(
         reg.push_lin(f + q.len(), TAPS - q.len(), L::same(0));
     }
     spec.binext_regions.push(reg);
-    let nonzero = job.old != [0; 5];
-    fresh[SELECT] = E::from_bit(nonzero);
+    let step = job.kind == ck::STEP;
+    fresh[SELECT] = E::from_bit(step);
     let mut flag = StructWordRegion::new(line, gate::VARS - 9, 3);
     for w in 1..5 {
         flag.push_xor(f + SELECT, 1, W::same(w));
@@ -351,20 +362,21 @@ pub(super) fn prepare<'a>(
         spec,
         counter,
         line,
-        &[(ck::SELECTOR_WORD, (f + SELECT) * 8)],
+        &[(ck::KIND_WORD, (f + SELECT) * 8)],
     );
-    let mut pairs: Vec<_> = (0..7)
-        .map(|i| (uni::compact_pin_word(base + i), ck::STEP_WORD + i))
-        .collect();
+    let mut pairs = vec![(uni::compact_pin_word(base), ck::KIND_WORD)];
+    for i in 0..7 {
+        pairs.push((uni::compact_pin_word(base + 1 + i), ck::STEP_WORD + i));
+    }
     for i in 0..count_words {
-        pairs.push((uni::compact_pin_word(base + 7 + i), ck::OLD_WORD + i));
+        pairs.push((uni::compact_pin_word(base + 8 + i), ck::OLD_WORD + i));
     }
     copy(spec, main, counter, &pairs);
     pairs.clear();
     for j in 0..WIDTH {
         for limb in 0..5 {
             pairs.push((
-                uni::compact_pin_word(base + 7 + count_words + j * 5 + limb),
+                uni::compact_pin_word(base + 8 + count_words + j * 5 + limb),
                 gate::OLD_WORD + 8 * j + limb,
             ));
         }
@@ -385,7 +397,7 @@ pub(super) fn prepare<'a>(
         q.evaluate_at(
             &child.layout,
             &child.spec,
-            if nonzero { job.step } else { job.base },
+            if step { job.step } else { job.base },
             &[],
             &fresh[..q.len()],
             None,
@@ -533,9 +545,10 @@ impl<'g, 'a> Cycle<'g, 'a> {
         let raw = base.spec.clone();
         let blank = vec![0; base.spec.dynamic_positions.len()];
         let mut shape = None;
-        let job = |base: [u8; 50], step: [u8; 50], old: Count| Job {
+        let job = |base: [u8; 50], step: [u8; 50], kind: u64, old: Count| Job {
             base,
             step,
+            kind,
             old,
             maps: None,
             quotient: None,
@@ -550,7 +563,7 @@ impl<'g, 'a> Cycle<'g, 'a> {
                 &blank,
                 &Input::dummy(&base)?,
                 true,
-                Phase::Step(job(base_id, [0; 50], [0; 5])),
+                Phase::Step(job(base_id, [0; 50], ck::LEAF, [0; 5])),
             )?;
             let union = Shape::union(&raw, &next.assembly.key.spec)?;
             if shape.as_ref() == Some(&union) {
@@ -563,7 +576,7 @@ impl<'g, 'a> Cycle<'g, 'a> {
                     &blank,
                     &Input::dummy(&step)?,
                     true,
-                    Phase::Step(job(base_id, step_id, [1, 0, 0, 0, 0])),
+                    Phase::Step(job(base_id, step_id, ck::STEP, [1, 0, 0, 0, 0])),
                 )?;
                 normalized(&mut check, &union)?;
                 if !step.same_registration(&check.assembly.key)
@@ -674,6 +687,7 @@ impl<'g, 'a> Cycle<'g, 'a> {
             .map_err(StepError::Verifier)?;
         append_query(&mut public, b, answer);
         public.extend(work);
+        public.push(kind(count));
         public.extend(digest_words(&self.maps.step_id));
         public.extend(count);
         encode(&mut public, carry);
@@ -686,6 +700,11 @@ struct Frame<'a> {
     carry: Vec<E>,
     work: Vec<u64>,
     proof: &'a [u8],
+}
+// Without a Join key a receipt of size zero is a leaf and every other
+// receipt is a Step.
+fn kind(count: Count) -> u64 {
+    if count == [0; 5] { ck::LEAF } else { ck::STEP }
 }
 fn increment(old: Count) -> Result<Count, StepError> {
     let mut out = old;
@@ -910,6 +929,7 @@ impl Cycle<'_, '_> {
         let job = Job {
             base: m.base_id,
             step: m.step_id,
+            kind: kind(count),
             old: count,
             maps: Some(m),
             quotient: Some(&fill),

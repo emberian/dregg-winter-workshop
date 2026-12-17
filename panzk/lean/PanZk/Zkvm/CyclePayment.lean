@@ -30,7 +30,7 @@ Regenerate from panzk/lean with
 namespace PanZk.Zkvm.CyclePayment
 
 open PanZk.Zkvm.WordCompile
-open PanZk.Zkvm.CycleCounter (Word value)
+open PanZk.Zkvm.CycleCounter (Word value top_carry)
 open PanZk.Zkvm.CycleSound
 
 set_option autoImplicit false
@@ -132,41 +132,6 @@ def flagRows (a scan flag : Nat) : List WordAndRow :=
   [⟨wd a, (wd a).xor (sl scan), (sl scan).xor (wd scan)⟩,
    WordAndRow.eqLin (wd flag) (sr scan)]
 
-/-- An exact sum has no carry out of the top bit, and conversely. -/
-theorem top_carry (x y : Word) :
-    ((x >>> 63 ^^^ (x + y) >>> 63) &&& (y >>> 63 ^^^ (x + y) >>> 63)) ^^^
-        (x >>> 63 ^^^ y >>> 63 ^^^ (x + y) >>> 63) = 0#64 ↔
-      x.toNat + y.toNat < 2 ^ 64 := by
-  have bit : (x + y).getLsbD 63 = (x.getLsbD 63 ^^ (y.getLsbD 63 ^^ BitVec.carry 63 x y false)) :=
-    BitVec.getLsbD_add (show 63 < 64 by decide) x y
-  have width : BitVec.carry 64 x y false = false ↔ x.toNat + y.toNat < 2 ^ 64 := by
-    rw [BitVec.carry_width]
-    simp
-  have step : BitVec.carry 64 x y false =
-      (x.getLsbD 63).atLeastTwo (y.getLsbD 63) (BitVec.carry 63 x y false) :=
-    BitVec.carry_succ 63 x y false
-  rw [← width, step]
-  constructor
-  · intro h
-    have h0 := congrArg (fun v : Word => v.getLsbD 0) h
-    simp only [BitVec.getLsbD_xor, BitVec.getLsbD_and, BitVec.getLsbD_ushiftRight,
-      BitVec.getLsbD_zero, Nat.add_zero, bit] at h0
-    revert h0
-    cases x.getLsbD 63 <;> cases y.getLsbD 63 <;> cases BitVec.carry 63 x y false <;> decide
-  · intro h
-    apply BitVec.eq_of_getLsbD_eq
-    intro i hi
-    simp only [BitVec.getLsbD_xor, BitVec.getLsbD_and, BitVec.getLsbD_ushiftRight,
-      BitVec.getLsbD_zero]
-    by_cases z : i = 0
-    · subst z
-      simp only [Nat.add_zero, bit]
-      revert h
-      cases x.getLsbD 63 <;> cases y.getLsbD 63 <;> cases BitVec.carry 63 x y false <;> decide
-    · have out : ∀ v : Word, v.getLsbD (63 + i) = false := fun v =>
-        BitVec.getLsbD_of_ge v (63 + i) (by omega)
-      simp [out]
-
 theorem addRows_iff (x y s : Nat) (w : Nat → Word) :
     (∀ r ∈ addRows x y s, r.Sat w) ↔ (w s).toNat = (w x).toNat + (w y).toNat := by
   simp only [addRows, List.mem_cons, List.not_mem_nil, or_false, forall_eq_or_imp, forall_eq,
@@ -250,7 +215,6 @@ theorem paymentStep_sound (w : Nat → Word) (h : paymentStep.Sat w) :
   exact ⟨_, _, _, callRows_sound one a, callRows_sound one b, callRows_sound one c,
     callRows_sound one d⟩
 
-#assert_std_axioms top_carry
 #assert_std_axioms addRows_iff
 #assert_std_axioms flagRows_sound
 #assert_std_axioms callRows_sound
