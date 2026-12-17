@@ -48,9 +48,37 @@ def Data.whole : Data → Bool
   | .cons _ ws => ws.whole
   | _ => false
 
+/-- How a branch-free path through state reads and calls ends: its leaf, past `eff`, `extcopy`
+and `call` nodes (`Tree.leaf` stops at them). -/
+def Tree.ends : Tree → Option (Ending × Data × Nat)
+  | .charge _ k | .sload _ k | .sstore _ _ k | .log _ _ k | .eff _ _ _ k | .extcopy _ _ _ k
+  | .call _ _ _ _ _ _ k => k.ends
+  | .ret d n => some (.ret, d, n)
+  | .revert d n => some (.revert, d, n)
+  | .stop => some (.ret, .nil, 0)
+  | _ => none
+
+/-- The storage writes of a path through state reads and calls, in order (`Tree.writes` stops at
+them). -/
+def Tree.allWrites : Tree → List (Expr × Expr)
+  | .charge _ k | .sload _ k | .log _ _ k | .eff _ _ _ k | .extcopy _ _ _ k
+  | .call _ _ _ _ _ _ k => k.allWrites
+  | .sstore key v k => (key, v) :: k.allWrites
+  | _ => []
+
+theorem Tree.ends_of_leaf : ∀ {t : Tree} {x : Ending × Data × Nat}, t.leaf = some x →
+    t.ends = some x ∧ t.allWrites = t.writes
+  | .charge _ k, _, h | .sload _ k, _, h | .log _ _ k, _, h => Tree.ends_of_leaf (t := k) h
+  | .sstore key v k, _, h => by
+    obtain ⟨h1, h2⟩ := Tree.ends_of_leaf (t := k) h
+    exact ⟨h1, by simp only [Tree.allWrites, Tree.writes, h2]⟩
+  | .ret _ _, _, h | .revert _ _, _, h | .stop, _, h => ⟨h, rfl⟩
+  | .branch _ _ _, _, h | .guard _ _ _, _, h | .eff _ _ _ _, _, h | .extcopy _ _ _ _, _, h
+  | .call _ _ _ _ _ _ _, _, h | .invalid, _, h | .selfdestruct _ _, _, h => by cases h
+
 /-- The outputs of a branch-free path: each write's key and value, then the leaf's data words. -/
 def outsOf (t : Tree) : List Expr :=
-  (t.writes.flatMap fun (k, v) => [k, v]) ++ ((t.leaf.map (·.2.1.toList)).getD [])
+  (t.allWrites.flatMap fun (k, v) => [k, v]) ++ ((t.ends.map (·.2.1.toList)).getD [])
 
 /-- The observations a tree's state-reading instructions and calls bind. -/
 def Tree.bound : Tree → List Nat
@@ -324,6 +352,159 @@ theorem path_statement {t : Tree} {ds : List Bool} {cs : List (Expr × Bool)} {t
   subst hvals
   exact path_statement_of hw P hcs rd houts hleaf pub.words pub.len_eq hP env hdefs hatoms hreads e hst
 
-#assert_std_axioms path_run_concl path_statement_of path_statement
+/-! ## Paths through state reads and calls -/
+
+/-- A run that the tree does not describe, that faults or halts exceptionally, or that ends as
+`o` with output `out`. -/
+def Res.EndsAs (o : Ending) (out : Bytes) (r : Res) : Prop :=
+  r = .off ∨ r = .fault ∨ (∃ v, r = .halted v) ∨ ∃ e', r = o.res out e'
+
+theorem resumeCaller_error {rules : ForkRules} {child : Frame} {p : Pending}
+    {res : Except Fault Frame.Result} {out : Except Fault Frame.Exit}
+    (h : resumeCaller rules child p res = .error out) :
+    Res.of out = .fault ∨ ∃ v, Res.of out = .halted v := by
+  unfold resumeCaller at h
+  split at h
+  · cases h; exact Or.inl rfl
+  · split at h
+    · cases h; exact Or.inl rfl
+    · cases h; exact Or.inr ⟨_, rfl⟩
+    · cases h
+
+/-- **A path through state reads and calls ends as its leaf.** A branch-free tree that ends
+(`Tree.ends`) runs to an outcome its tree does not describe, a fault, an exceptional halt, or
+its leaf's ending with the leaf's data. -/
+theorem run_ends (env : Env) : ∀ (t : Tree) {o : Ending} {d : Data} {n : Nat},
+    t.ends = some (o, d, n) → ∀ e, (t.run env e).EndsAs o ((d.bytes env).take n) := by
+  intro t
+  induction t with
+  | charge m k ih =>
+    intro o d n hl e
+    simp only [Tree.run]
+    split
+    · exact ih hl _
+    · exact Or.inr (Or.inr (Or.inl ⟨_, rfl⟩))
+  | sload key k ih =>
+    intro o d n hl e
+    simp only [Tree.run]
+    split
+    · exact ih hl _
+    · exact Or.inr (Or.inr (Or.inl ⟨_, rfl⟩))
+  | sstore key v k ih =>
+    intro o d n hl e
+    simp only [Tree.run]
+    split
+    · exact ih hl _
+    · exact Or.inr (Or.inr (Or.inl ⟨_, rfl⟩))
+  | log ts dd k ih =>
+    intro o d n hl e
+    simp only [Tree.run]
+    split
+    · exact Or.inr (Or.inr (Or.inl ⟨_, rfl⟩))
+    · exact ih hl _
+  | eff op args out k ih =>
+    intro o d n hl e
+    simp only [Tree.run]
+    split
+    · exact Or.inr (Or.inr (Or.inl ⟨_, rfl⟩))
+    · split
+      · exact ih hl _
+      · exact Or.inl rfl
+  | extcopy args msize j k ih =>
+    intro o d n hl e
+    simp only [Tree.run]
+    split
+    · exact Or.inr (Or.inr (Or.inl ⟨_, rfl⟩))
+    · split
+      · exact ih hl _
+      · exact Or.inl rfl
+  | call op args msize input i nn k ih =>
+    intro o d n hl e
+    simp only [Tree.run]
+    split
+    · exact Or.inr (Or.inr (Or.inl ⟨_, rfl⟩))
+    · split
+      · exact ih hl _
+      · exact Or.inl rfl
+    · split
+      · next out hres =>
+        rcases resumeCaller_error hres with h | ⟨v, h⟩
+        · exact Or.inr (Or.inl h)
+        · exact Or.inr (Or.inr (Or.inl ⟨v, h⟩))
+      · split
+        · exact ih hl _
+        · exact Or.inl rfl
+  | ret dd nn =>
+    intro o d n hl e
+    simp only [Tree.ends, Option.some.injEq, Prod.mk.injEq] at hl
+    obtain ⟨rfl, rfl, rfl⟩ := hl
+    exact Or.inr (Or.inr (Or.inr ⟨e, rfl⟩))
+  | revert dd nn =>
+    intro o d n hl e
+    simp only [Tree.ends, Option.some.injEq, Prod.mk.injEq] at hl
+    obtain ⟨rfl, rfl, rfl⟩ := hl
+    exact Or.inr (Or.inr (Or.inr ⟨e, rfl⟩))
+  | stop =>
+    intro o d n hl e
+    simp only [Tree.ends, Option.some.injEq, Prod.mk.injEq] at hl
+    obtain ⟨rfl, rfl, rfl⟩ := hl
+    exact Or.inr (Or.inr (Or.inr ⟨e, rfl⟩))
+  | branch _ _ _ _ _ => intro o d n hl; cases hl
+  | guard _ _ _ _ => intro o d n hl; cases hl
+  | invalid => intro o d n hl; cases hl
+  | selfdestruct _ _ => intro o d n hl; cases hl
+
+/-- **The circuit of a path through state reads and calls, against Jaune's run.** For a tree
+`trace` lifted from a frame's first instruction, the path of it along `ds` and the circuit of
+that path: if a witness satisfies the circuit with public words `pubIo`, then for every
+environment of the call whose atoms are the published atom words, whose storage at entry holds
+the published words at the published keys and whose guard-defined observations are their
+definitions' values, the published outputs are the path's writes and returned words
+(`PathConcl`), and either the tree does not describe the frame's run in that environment (an
+observation is not what the run's instruction returned: the environment is not the run's) or
+Jaune's `Frame.run` of the frame faults, halts exceptionally, or ends as the path's leaf with the
+leaf's data.
+
+Who discharges what: `h`, `hw`, `hend`, `hcs` (`specOf_cover`) are facts of the lifted tree,
+checked when the tree is built (`emit-evm-path`); `hc` and `hcfg` that the getter reads the
+frame's code and the configuration's features hold (`Code.getOp_eq`, `Code.jumpable`); `hs`,
+`hm`, `hst` that the frame is at its first instruction with its storage; `hsat` is the proof's
+verification; `hdefs`, `hatoms` and `hreads` relate the environment to the published words: the
+verifier checks the atoms against the call and the state access (the observed words against
+the state, the read words against the pre-state trie), and the environment of the run takes the
+guard-defined observations as the run's own words. -/
+theorem trace_path_statement {cfg : Cfg} {getOp : Nat → Option Jaune.Op} {jumpOk : Nat → Bool}
+    {ev : Steps} {fuel : Nat} {t : Tree} (h : trace cfg getOp jumpOk ev fuel .entry = .ok t)
+    (env : Env) (hc : Reads env.ctx.code getOp jumpOk) (hcfg : cfg.Holds env.ctx)
+    (s : Frame.State) (hs : s.machine.stack = []) (hm : s.machine.memory = .empty)
+    (hst : env.store = storeOf env.ctx s)
+    {ds : List Bool} {cs : List (Expr × Bool)} {t' : Tree} (hw : t.walk ds = some (cs, t'))
+    (P : PathSpec) (hcs : CondsCover P cs) {o : Ending} {d : Data} {n : Nat}
+    (hend : t'.ends = some (o, d, n))
+    {pubIo : List (BitVec 64)} {w : Nat → BitVec 64}
+    (hsat : (SlabM.build (lowerPath P)).Sat pubIo w) (hdefs : DefsHold env P.defs)
+    (hatoms : ∀ j e, P.plan.base[j]? = some e → pubNat pubIo j = (e.eval env).toNat)
+    (hreads : ∀ j, j < P.nl →
+      (env.store (Nat.toU256 (pubNat pubIo (P.nb + j)))).toNat = pubNat pubIo (P.nb + P.nl + j)) :
+    (∀ e c, (e, c) ∈ mkIns (((lowerPath P).run SlabSt.empty).1.words) (P.nb + 2 * P.nl) P.outs →
+      linsVal w c = (e.eval env).toNat) ∧
+    (t.run env (strip s) = .off ∨
+      (Res.of (Frame.run ⟨0, env.ctx, s⟩)).EndsAs o ((d.bytes env).take n)) := by
+  obtain ⟨hpub, hP⟩ := SlabM.run_sound (lowerPath_sound w P) hsat
+  generalize hpb : ((lowerPath P).run SlabSt.empty).1 = pub at hpub hP
+  have hvals : pubIo = pub.words.map (·.val w) := hpub
+  subst hvals
+  obtain ⟨hrun, hconc⟩ := path_run_concl hw P hcs pub.words pub.len_eq hP env hdefs hatoms hreads
+  refine ⟨hconc.outs, ?_⟩
+  have hag := trace_cont (env := env) hcfg hc ev fuel .entry t h s (match_entry env s hs hm hst)
+  rcases hag with hoff | heq
+  · exact Or.inl hoff
+  · right
+    have h0 : (SymState.entry).pc = 0 := rfl
+    rw [h0] at heq
+    rw [heq, hrun]
+    exact run_ends env t' hend _
+
+#assert_std_axioms path_run_concl path_statement_of path_statement run_ends trace_path_statement
 
 end Dreggference.Evm.Sym

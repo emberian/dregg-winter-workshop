@@ -187,7 +187,8 @@ theorem revert_run {t : Tree} {ds : List Bool} {P : PathSpec} (hw : (t.walk ds).
   have houts : (specAt t ds).outs = ((pathOf t ds).2.writes.flatMap fun (k, v) => [k, v]) ++ [] := by
     show outsOf _ = _
     unfold outsOf
-    rw [hleaf]
+    obtain ⟨he, hwa⟩ := Tree.ends_of_leaf hleaf
+    rw [he, hwa]
     rfl
   rw [hrel]
   rcases path_statement (cs := (pathOf t ds).1) (t' := (pathOf t ds).2) (walk_pathOf hw)
