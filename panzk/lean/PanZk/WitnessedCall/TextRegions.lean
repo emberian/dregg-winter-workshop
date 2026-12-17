@@ -1,5 +1,5 @@
 import PanZk.Zkvm.SemBookWP
-import PanZk.Zkvm.SemBookFacts
+import PanZk.Zkvm.SemBookFactsCache
 import PanZk.WitnessedCall.TextScan
 import Dsig.Tactics.StdAxioms
 
@@ -1081,10 +1081,13 @@ theorem check_satisfies (sponge : SpongeRel) :
     simpa [strScanRun_eq] using h1.symm
   exact (strScan_iff _ (streamBytes_byteRange _ _ _ _)).mp hrun
 
+-- The facts of `strCheckBook`'s regions, each checked by the kernel over its own region.
+book_facts strCheckFacts := strCheckBook
+
 /-- The book passes the anchor gate and makes one row-0 call a target, decided over its regions'
 facts (`SemBookFacts.anchors_of_facts`), which compile no region. -/
 theorem strCheckBook_anchors : checkBookAnchors strCheckBook 0 = true ∧ row0Once strCheckBook 0 = true :=
-  PanZk.Zkvm.SemBookFacts.anchors_of_facts _ _ (by decide +kernel)
+  PanZk.Zkvm.SemBookFacts.anchors_of_facts _ _ (by rw [strCheckFacts_eq]; decide +kernel)
 
 set_option maxRecDepth 8000 in
 /-- **Soundness of the string-body check.** On any heap, every run of the entry region

@@ -530,7 +530,7 @@ theorem holds_of_facts (inst : CallInstance) (d : CallCheck) (hd : d.Ok inst) (m
       bodyLens credLens) := by
     have hq := congrArg List.head? hlay
     simp only [layoutBlocksAt, layoutBlocks, List.head?_cons, Option.some.injEq, quad, List.cons.injEq] at hq
-    rw [hq.2.1, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by have := hok.2.2.1; omega)]
+    rw [hq.2.1, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by have := hok.2.1; omega)]
   -- the response and its reveals
 
   obtain ⟨hR1, hR2⟩ := hr_pair hno (Hr_length _) rfl (Hr_length _) (leWords4_length _) hRW

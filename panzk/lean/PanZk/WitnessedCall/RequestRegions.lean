@@ -1370,10 +1370,13 @@ theorem main_satisfies (sponge : SpongeRel) :
     List.map_cons, List.map_nil, hzv, hbv, hlv] at hc
   exact hc htab
 
+-- The facts of `reqBook`'s regions, each checked by the kernel over its own region.
+book_facts reqFacts := reqBook
+
 /-- The book passes the anchor gate and makes one row-0 call a target, decided over its regions'
 facts (`SemBookFacts.anchors_of_facts`), which compile no region. -/
 theorem reqBook_anchors : checkBookAnchors reqBook 0 = true ∧ row0Once reqBook 0 = true :=
-  PanZk.Zkvm.SemBookFacts.anchors_of_facts _ _ (by decide +kernel)
+  PanZk.Zkvm.SemBookFacts.anchors_of_facts _ _ (by rw [reqFacts_eq]; decide +kernel)
 
 set_option maxRecDepth 8000 in
 /-- **Soundness of the request book.** On any heap, every run of the entry `req_main` on
@@ -1418,11 +1421,11 @@ theorem reqBook_checked (mem : Heap) (sponge : SpongeRel)
 
 /-! ## 9. What a checked layout says about the request -/
 
-/-- What a layout needs for its checks to determine the request: literal positions distinct and
-bytes below `256`, a short request, each hole and credential used once, and counts that fit the
-header (decided on the public layout). -/
+/-- What a layout needs for its checks to determine the request: literal bytes below `256`, a
+short request, each hole and credential used once, and counts that fit the header (decided on the
+public layout). The literal positions of every layout are distinct (`litBytes_nodup`). -/
 def LayoutOk (ps : List RPiece) : Prop :=
-  ((litBytes 0 ps).map (·.1)).Nodup ∧ (∀ q ∈ litBytes 0 ps, q.2 < 256) ∧ piecesLen ps < 2 ^ 60 ∧
+  (∀ q ∈ litBytes 0 ps, q.2 < 256) ∧ piecesLen ps < 2 ^ 60 ∧
     (bodyIdx ps).Nodup ∧ (credIdx ps).Nodup ∧ (litBlocks ps).length < 2 ^ 60 ∧
     (offsets 0 ps).length < 2 ^ 60
 
@@ -1630,7 +1633,8 @@ theorem request_of_checked (method target host : Bytes) (headers : List (Bytes �
         requestBytes method target host headers cred (render σ skel) ∧
       (∀ i ∈ skelHoles skel, HoleAgrees realPrimitives (views i) (σ i) (salt i)) ∧
       (∀ i, HeaderSafe (cred i)) := by
-  obtain ⟨hnd, hlt, hlen, hbnd, hcnd, hlb, hof⟩ := hok
+  obtain ⟨hlt, hlen, hbnd, hcnd, hlb, hof⟩ := hok
+  have hnd := litBytes_nodup 0 (requestPieces method target host headers skel views bodyLens credLens)
   obtain ⟨_, _, _, hlits, hruns, _⟩ := hchk
   obtain ⟨hL, hR⟩ := layout_split mem lay views _ hlb
     (Nat.lt_of_le_of_lt (runPairs_length_le _ _) hof) hlay
