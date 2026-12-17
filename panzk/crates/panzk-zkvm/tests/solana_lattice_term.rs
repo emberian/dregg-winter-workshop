@@ -317,7 +317,7 @@ fn inline_transparent(circuit: &LoadedSlabCircuit, io: &[u64], witness: &[u64], 
     (prove_ms, t0.elapsed().as_secs_f64() * 1e3, bytes)
 }
 
-/// The bank step (6,076 BLAKE3 and 35 SHA-256 compressions) and the 174-byte lattice term (34
+/// The bank step (6,041 BLAKE3 and 68 SHA-256 compressions) and the 174-byte lattice term (34
 /// BLAKE3 compressions) as one block whose arx blocks are all deferred into one table proved once
 /// (`dsig_slab::deferred`, Lean `Dsig.Compiler.SlabCallDefer.block_sat`), beside each circuit
 /// proved inline, both transparent at `Classical128` (the PCS target of `Everyday80`). Prints the
@@ -433,7 +433,8 @@ fn prove_named_bank(dir: &str, name: &str, seed: u8) -> (BankClaim, f64) {
     // `BankStep.stepCircuit` has two arx blocks: every lattice term's BLAKE3 compressions, then the
     // bank hash's and the parent opening's SHA-256 compressions.
     let plan = circuit.build_plan(&io).unwrap();
-    assert_eq!(plan.arx_cos.len(), 2);
+    let compressions = circuit.arx_instances();
+    assert_eq!(compressions.len(), 2);
     let (changes, images) = shape_counts(&shape);
     let proof = proof.to_bytes();
     println!(
@@ -441,8 +442,8 @@ fn prove_named_bank(dir: &str, name: &str, seed: u8) -> (BankClaim, f64) {
          compressions, table 2^{} bits, key {} B; witness {solve_ms:.0} ms, prove {prove_ms:.1} ms, proof {} B",
         circuit.num_words(),
         circuit.word_system().num_rows(),
-        plan.arx_cos[0].instances,
-        plan.arx_cos[1].instances,
+        compressions[0],
+        compressions[1],
         plan.layout.bit_vars(),
         slcl.len(),
         proof.len(),
