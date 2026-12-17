@@ -23,6 +23,8 @@ use spl_token_2022_interface::{
     state::{Account, AccountState},
 };
 
+pub mod workshop;
+
 /// A worker may collect an earned tick even after expiry, until the
 /// payer spends the same leaf. This capability cannot start new service.
 pub struct CollectionLease {

@@ -1,4 +1,5 @@
 use super::*;
+use dreggference_node::chain::payword::sbf_key_digest;
 use dreggference_wire::pool5_payword::ShieldedPayWordPayer;
 #[path = "../../inference_funding/bank.rs"]
 #[allow(dead_code)]

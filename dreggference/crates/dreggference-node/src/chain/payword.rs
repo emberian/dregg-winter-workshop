@@ -56,6 +56,7 @@ pub enum Progress {
     Closed,
 }
 
+mod collection;
 mod risk;
 use risk::Journal;
 pub use risk::SponsorBook;

@@ -25,7 +25,9 @@ fn cold_scan_neither_reopens_lease_nor_fabricates_a_package() -> Result<()> {
         root.join("deployment.json"),
         json!({
             "pool_id":"5b44915c71bb70797d952473313475f8e4a501cfdc8ca508d14c5358d21b047a",
-            "max_ticks":4,"worker_owner":"12".repeat(32),"unit_price":1
+            "max_ticks":4,"worker_owner":"12".repeat(32),"unit_price":1,
+            "sponsor_key":"3b6a27bcceb6a42d62a3a8d02a6f0d73653215771de243a63ac048a18b59da29",
+            "sponsor_peer":"100.64.0.2"
         })
         .to_string(),
     )?;

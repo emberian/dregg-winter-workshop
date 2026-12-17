@@ -1,6 +1,13 @@
 //! Explicit signed driver, independent of paid-inference and the daemon.
 #[path = "devnet/helius.rs"]
 mod helius;
+#[path = "payword-settlement/sponsor.rs"]
+mod sponsor;
+// The supervisor's half of the sponsor routes runs in dreggference-lease;
+// this binary signs requests to it and exercises it in tests.
+#[path = "../../../dreggference-lease/src/sponsor.rs"]
+#[cfg_attr(not(test), allow(dead_code))]
+mod wire;
 use dreggference_node::{
     chain::{
         load_keypair_file,
@@ -19,7 +26,22 @@ payword-settlement (init|raise-limit) JOURNAL PAYER_ADDRESS SIGNATURE_FEE_LIMIT_
 payword-settlement observe PACKAGE JOURNAL RPC PROGRAM VERIFIER\n\
 payword-settlement prefix POOL_ROOT COMMITMENTS OUTPUT\n\
 payword-settlement status JOURNAL\n\
-payword-settlement (settle|close-stage) PACKAGE JOURNAL RPC KEYPAIR PROGRAM VERIFIER POLLS [PREFIX_PROOF_FOR_SETTLE]";
+payword-settlement (settle|close-stage) PACKAGE JOURNAL RPC KEYPAIR PROGRAM VERIFIER POLLS [PREFIX_PROOF_FOR_SETTLE]\n\
+payword-settlement sponsor --worker URL --state DIR --max-tabs N --fee-limit LAMPORTS --worker-owner HEX --devnet-payer KEYPAIR [--helius | --rpc-url URL] [--check]";
+
+/// A Pool5 prefix proof file, exactly [`PREFIX_PROOF_BYTES`] long.
+fn read_prefix(
+    file: &Path,
+) -> Result<[u8; dreggference_wire::pool5::refresh::PREFIX_PROOF_BYTES], String> {
+    use std::io::Read;
+    let mut proof = [0; dreggference_wire::pool5::refresh::PREFIX_PROOF_BYTES];
+    let mut input = std::fs::File::open(file).map_err(|e| e.to_string())?;
+    input.read_exact(&mut proof).map_err(|e| e.to_string())?;
+    if input.read(&mut [0]).map_err(|e| e.to_string())? != 0 {
+        return Err("trailing Pool5 prefix proof bytes".into());
+    }
+    Ok(proof)
+}
 
 /// Offline mirror input is exactly the ordered public commitments from
 /// genesis. The old count is discovered by matching the public root.
@@ -66,6 +88,7 @@ fn run(args: &[String]) -> Result<(), String> {
         return Ok(());
     }
     let package = match args {
+        [cmd, rest @ ..] if cmd == "sponsor" => return sponsor::main(rest),
         [cmd, root, input, output] if cmd == "prefix" => return build_prefix(root, input, output),
         [cmd, file, public_key, limit] if cmd == "init" || cmd == "raise-limit" => {
             let payer: Address = public_key.parse().map_err(|_| "invalid payer address")?;
@@ -132,15 +155,7 @@ fn run(args: &[String]) -> Result<(), String> {
         Action::CloseStage
     };
     if let Some(file) = args.get(8) {
-        use dreggference_wire::pool5::refresh::PREFIX_PROOF_BYTES;
-        use std::io::Read;
-        let mut proof = [0; PREFIX_PROOF_BYTES];
-        let mut input = std::fs::File::open(file).map_err(|e| e.to_string())?;
-        input.read_exact(&mut proof).map_err(|e| e.to_string())?;
-        if input.read(&mut [0]).map_err(|e| e.to_string())? != 0 {
-            return Err("trailing Pool5 prefix proof bytes".into());
-        }
-        job.attach_prefix(proof);
+        job.attach_prefix(read_prefix(Path::new(file))?);
     }
     let mut client = connection(&args[3])?;
     let payer = load_keypair_file(Path::new(&args[4])).map_err(|e| e.to_string())?;
@@ -258,6 +273,10 @@ mod tests {
         for cmd in ["settle", "close-stage", "send", "verify"] {
             assert_eq!(super::run(&[cmd.into()]).unwrap_err(), super::USAGE);
         }
+        assert_eq!(
+            super::run(&["sponsor".into()]).unwrap_err(),
+            super::sponsor::USAGE
+        );
     }
 }
 
