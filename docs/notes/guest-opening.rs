@@ -214,7 +214,13 @@ pub fn main() {
             if dv != BinExt::ZERO {
                 touched.push((i, h.terms.len()));
             }
-            weight ^= power * k.iter().fold(BinExt::ZERO, |v, t| v ^ t.weight_at(&rho));
+            // A term's weight at `rho`, written out from its public fields: the six lane pairs at
+            // `rho[..6]`, then `eq(point, rho[6..])`. The verifier takes this from the compiled Lean.
+            let term_weight = |t: &dsig_slab::claim_batch::Term| {
+                let lane = t.lane.iter().zip(&rho).fold(BinExt::ONE, |acc, ([a, b], &rj)| acc * (*a ^ (rj * (*a ^ *b))));
+                t.coef * lane * dsig_binfield::poly::eq_eval(&t.point, &rho[t.lane.len()..])
+            };
+            weight ^= power * k.iter().fold(BinExt::ZERO, |v, t| v ^ term_weight(t));
             power *= gamma;
         }
         assert_eq!(touched, [(3, 1)]);
