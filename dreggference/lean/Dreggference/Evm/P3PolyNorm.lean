@@ -16,7 +16,7 @@ sub-expressions.
 For the round evaluators' straight-line code: `toPx` reads a field expression as a `Px` over the
 addresses it loads, and `lsub` substitutes a block's stores into expressions, so
 `Ln.run L ρ a = Fx.eval ρ (lsub L .ld a)` (`run_sub_ld`) and a block's output is decided as a
-polynomial identity in the words it reads (`ln_px`).
+polynomial identity in the words it reads (`ln_px`, for blocks that push no constant word).
 -/
 
 namespace Dreggference.Evm.P3PolyNorm
@@ -208,26 +208,38 @@ end Eval
 open Dreggference.Evm.P3WideLine
 open Dreggference.Evm.P3GateField (F)
 
-/-- A field expression as a polynomial in the words it loads. -/
+/-- A field expression as a polynomial in the words it loads (a constant word `n` is the variable
+`2^64 + n`, past every `Good` address). -/
 def toPx : Fx → Px
   | .ld a => .v a
   | .zero => .z
   | .one => .o
+  | .k n => .v (2 ^ 64 + n)
   | .xor x y => .a (toPx x) (toPx y)
   | .mul x y => .m (toPx x) (toPx y)
 
-theorem eval_px (ρ : Nat → F) : ∀ x : Fx, (toPx x).eval ρ = Fx.eval ρ x
-  | .ld _ => rfl
-  | .zero => rfl
-  | .one => rfl
-  | .xor x y => by show add _ _ = add _ _; rw [eval_px ρ x, eval_px ρ y]
-  | .mul x y => by show mul _ _ = mul _ _; rw [eval_px ρ x, eval_px ρ y]
+theorem consts_append {x y : Fx} (h : x.consts ++ y.consts = []) : x.consts = [] ∧ y.consts = [] :=
+  List.append_eq_nil_iff.1 h
+
+/-- An expression that pushes no constant word is its polynomial. -/
+theorem eval_px (ρ : Nat → F) : ∀ x : Fx, x.consts = [] → (toPx x).eval ρ = Fx.eval ρ x
+  | .ld _, _ => rfl
+  | .zero, _ => rfl
+  | .one, _ => rfl
+  | .k _, h => nomatch h
+  | .xor x y, h => by
+    have h' := consts_append h
+    show add _ _ = add _ _; rw [eval_px ρ x h'.1, eval_px ρ y h'.2]
+  | .mul x y, h => by
+    have h' := consts_append h
+    show mul _ _ = mul _ _; rw [eval_px ρ x h'.1, eval_px ρ y h'.2]
 
 /-- Substitute the expressions `σ a` for the loads. -/
 def fsub (σ : Nat → Fx) : Fx → Fx
   | .ld a => σ a
   | .zero => .zero
   | .one => .one
+  | .k n => .k n
   | .xor x y => .xor (fsub σ x) (fsub σ y)
   | .mul x y => .mul (fsub σ x) (fsub σ y)
 
@@ -236,6 +248,7 @@ theorem eval_sub (ρ : Nat → F) (σ : Nat → Fx) :
   | .ld _ => rfl
   | .zero => rfl
   | .one => rfl
+  | .k _ => rfl
   | .xor x y => by show add _ _ = add _ _; rw [eval_sub ρ σ x, eval_sub ρ σ y]
   | .mul x y => by show mul _ _ = mul _ _; rw [eval_sub ρ σ x, eval_sub ρ σ y]
 
@@ -248,6 +261,40 @@ def lsub : Ln → (Nat → Fx) → Nat → Fx
 def lsubs : List Ln → (Nat → Fx) → Nat → Fx
   | [], σ => σ
   | x :: l, σ => lsubs l (lsub x σ)
+end
+
+theorem fsub_consts (σ : Nat → Fx) (hσ : ∀ a, (σ a).consts = []) :
+    ∀ x : Fx, x.consts = [] → (fsub σ x).consts = []
+  | .ld a, _ => hσ a
+  | .zero, _ => rfl
+  | .one, _ => rfl
+  | .k _, h => nomatch h
+  | .xor x y, h => by
+    have h' := consts_append h
+    show (fsub σ x).consts ++ (fsub σ y).consts = []
+    rw [fsub_consts σ hσ x h'.1, fsub_consts σ hσ y h'.2]; rfl
+  | .mul x y, h => by
+    have h' := consts_append h
+    show (fsub σ x).consts ++ (fsub σ y).consts = []
+    rw [fsub_consts σ hσ x h'.1, fsub_consts σ hσ y h'.2]; rfl
+
+mutual
+/-- A block that pushes no constant word substitutes none into the expressions. -/
+theorem lsub_consts : ∀ (L : Ln) (σ : Nat → Fx), (∀ a, (σ a).consts = []) → L.consts = [] →
+    ∀ b, (lsub L σ b).consts = []
+  | .put a x, σ, hσ, h, b => by
+    show (if b = a then fsub σ x else σ b).consts = []
+    split
+    · exact fsub_consts σ hσ x h
+    · exact hσ b
+  | .seq l, σ, hσ, h, b => lsubs_consts l σ hσ h b
+
+theorem lsubs_consts : ∀ (l : List Ln) (σ : Nat → Fx), (∀ a, (σ a).consts = []) → Ln.constss l = [] →
+    ∀ b, (lsubs l σ b).consts = []
+  | [], _, hσ, _, b => hσ b
+  | x :: l, σ, hσ, h, b => by
+    have h' := List.append_eq_nil_iff.1 h
+    exact lsubs_consts l (lsub x σ) (lsub_consts x σ hσ h'.1) h'.2 b
 end
 
 mutual
@@ -280,10 +327,11 @@ theorem two_F (x : F) : add x x = zero :=
     rw [Dreggference.Evm.P3WideField.rep_add, Nat.xor_self, Dreggference.Evm.P3OrdinaryFront.rep_zero])
 
 /-- **A block's output as a polynomial identity**: when the substituted expression at `b` has the
-normal form of `e`, the block leaves `e`'s value there. -/
-theorem ln_px (ρ : Nat → F) (L : Ln) (b : Nat) (e : Px) (h : (toPx (lsub L .ld b)).nf = e.nf) :
+normal form of `e`, a block that pushes no constant word leaves `e`'s value there. -/
+theorem ln_px (ρ : Nat → F) (L : Ln) (b : Nat) (e : Px) (h : (toPx (lsub L .ld b)).nf = e.nf)
+    (hc : L.consts = [] := by decide) :
     Ln.run L ρ b = e.eval ρ := by
-  rw [run_sub_ld, ← eval_px, px_eq two_F ρ _ _ h]
+  rw [run_sub_ld, ← eval_px ρ _ (lsub_consts L .ld (fun _ => rfl) hc b), px_eq two_F ρ _ _ h]
 
 end Dreggference.Evm.P3PolyNorm
 

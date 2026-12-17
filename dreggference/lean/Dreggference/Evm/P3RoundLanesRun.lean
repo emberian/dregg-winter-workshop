@@ -40,6 +40,7 @@ theorem eval_congr {ρ ρ' : Nat → F} : ∀ x : Fx, (∀ a ∈ x.reads, ρ a =
   | .ld a, h => h a (List.mem_singleton_self a)
   | .zero, _ => rfl
   | .one, _ => rfl
+  | .k _, _ => rfl
   | .xor x y, h => by
     show add _ _ = add _ _
     rw [eval_congr x fun a ha => h a (List.mem_append_left _ ha),

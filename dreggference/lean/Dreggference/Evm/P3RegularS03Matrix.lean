@@ -208,7 +208,7 @@ theorem ports_at (a : Nat) (S : Px) (n : Nat) (hs : toPx (lsub P3NativeRegular.p
     (hn : (S.subst splitE).nf = (Px.sum ((List.range n).map (pw (List.range 6)))).nf) :
     Ln.run P3NativeRegular.ports ρ a =
       portSum ((List.range 6).map fun i => ρ (xA i)) ((List.range 6).map fun i => ρ (yA i)) n := by
-  rw [run_sub_ld, ← eval_px, hs, eval_subst, show (fun i => (portAtom i).eval ρ) = atomV ρ from rfl,
+  rw [run_sub_ld, ← eval_px ρ _ (lsub_consts _ .ld (fun _ => rfl) (by decide) a), hs, eval_subst, show (fun i => (portAtom i).eval ρ) = atomV ρ from rfl,
     ← eval_subst_fix (atomV ρ) splitE (splitE_fix ρ) S, px_eq two_F _ _ _ hn, P3PolyNorm.eval_sum, List.map_map]
   exact total_map_congr fun p _ => pw_eval ρ _ (fun i hi => List.mem_range.1 hi) p
 
