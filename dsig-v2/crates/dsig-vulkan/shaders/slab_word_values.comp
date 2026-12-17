@@ -8,7 +8,7 @@
 // no multiplication. Bit-identical to dsig_binfield::poly::WordBitMap::eval.
 //
 // Bindings: 0 words (2 uint per word, little-endian), 1 eq6 (64 x 10 uint), 2 m (10 uint per word).
-// Push: count = number of words.
+// Push: count = number of words, out_at / in_at = first entry of m / words that this dispatch uses.
 
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
@@ -18,6 +18,8 @@ layout(std430, set = 0, binding = 2) writeonly buffer BufM { uint m_out[]; };
 
 layout(push_constant) uniform Push {
     uint count;
+    uint out_at;
+    uint in_at;
 } pc;
 
 shared uint tab[16u * 16u * 10u];
@@ -41,8 +43,8 @@ void main() {
     barrier();
     uint stride = gl_NumWorkGroups.x * 256u;
     for (uint i = gl_GlobalInvocationID.x; i < pc.count; i += stride) {
-        uint lo = words[2u * i];
-        uint hi = words[2u * i + 1u];
+        uint lo = words[2u * (pc.in_at + i)];
+        uint hi = words[2u * (pc.in_at + i) + 1u];
         uint acc[10];
         [[unroll]] for (uint l = 0u; l < 10u; ++l) acc[l] = 0u;
         if ((lo | hi) != 0u) {
@@ -52,6 +54,6 @@ void main() {
                 [[unroll]] for (uint l = 0u; l < 10u; ++l) acc[l] ^= tab[at + l];
             }
         }
-        [[unroll]] for (uint l = 0u; l < 10u; ++l) m_out[10u * i + l] = acc[l];
+        [[unroll]] for (uint l = 0u; l < 10u; ++l) m_out[10u * (pc.out_at + i) + l] = acc[l];
     }
 }

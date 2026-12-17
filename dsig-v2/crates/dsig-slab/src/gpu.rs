@@ -20,7 +20,7 @@ use dsig_binfield::BinExt;
 pub use dsig_vulkan;
 pub use dsig_vulkan::binpcs::{BinPcsGpuStats, GpuBinPcsAccelerator};
 pub use dsig_vulkan::pointer_link::{MAX_POINTER_LINK_CHUNKS, POINTER_LINK_ROW_CPU_TAIL, PointerLinkRowStats};
-pub use dsig_vulkan::service::{GpuClient, GpuService, ServiceDenseSumcheck, ServicePointerLinkRowSumcheck};
+pub use dsig_vulkan::service::{GpuClient, GpuService, ServiceDenseSumcheck, ServicePointerLinkRowSumcheck, ServiceZerocheck};
 pub use dsig_vulkan::{Device, TransferStats, VulkanError};
 use dsig_vulkan::sumcheck::{CHIMERA_CPU_TAIL_ELEMS, SumcheckStats};
 
@@ -55,6 +55,9 @@ pub struct GpuScopeStats {
     pub pointer_link_row_sessions: usize,
     pub pointer_link_row_gpu_rounds: usize,
     pub pointer_link_row_gpu_kernel_ms: f64,
+    /// Outer-zerocheck regions whose dense rounds ran on the GPU, and their kernel time.
+    pub zerocheck_regions: usize,
+    pub zerocheck_gpu_kernel_ms: f64,
     /// Automatically dispatched operations that hit a Vulkan error and finished on the CPU.
     pub cpu_fallbacks: usize,
 }
@@ -269,6 +272,35 @@ pub(crate) fn maybe_start_dense_gpu_on_words(
     };
     record(|s| s.dense_sessions_started += 1);
     Some((session, auto))
+}
+
+/// Regions of the outer zerocheck from this many rows keep their tables on the GPU.
+pub const ZEROCHECK_GPU_MIN_ROWS: usize = 1 << 14;
+
+/// Rows at which a GPU zerocheck region hands its tables to the CPU.
+pub const ZEROCHECK_CPU_TAIL_ROWS: usize = 1 << 10;
+
+/// The client of the calling thread's [`try_with_gpu`] scope, for work that runs on the GPU only
+/// inside one.
+fn scoped_client() -> Option<GpuClient> {
+    ACTIVE_GPU.with(|slot| slot.borrow().as_ref().map(|s| s.client.clone()))
+}
+
+/// Start a GPU zerocheck region from packed words (one a row) at the bit point `eq6`, inside a
+/// scope and from [`ZEROCHECK_GPU_MIN_ROWS`] rows.
+pub(crate) fn maybe_start_zerocheck_words(a: &[u64], b: &[u64], c: &[u64], eq6: &[BinExt; 64]) -> Option<ServiceZerocheck> {
+    if a.len() < ZEROCHECK_GPU_MIN_ROWS {
+        return None;
+    }
+    let client = scoped_client()?;
+    let session = ServiceZerocheck::start_words(&client, a, b, c, eq6)
+        .unwrap_or_else(|e| panic!("Vulkan zerocheck start failed inside try_with_gpu scope: {e}"));
+    record(|s| s.zerocheck_regions += 1);
+    Some(session)
+}
+
+pub(crate) fn record_zerocheck_kernel_ms(ms: f64) {
+    record(|s| s.zerocheck_gpu_kernel_ms += ms);
 }
 
 pub(crate) fn record_dense_session_stats(session_stats: SumcheckStats) {

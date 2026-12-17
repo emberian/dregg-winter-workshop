@@ -54,6 +54,7 @@ use crate::binpcs::{BinPcsGpuStats, GpuBinPcsAccelerator};
 use crate::keccak_gkr::{GpuKeccakGkrAccelerator, GpuKeccakTrace, KeccakGkrGpuStats};
 use crate::pointer_link::{GpuPointerLinkRowSumcheck, PointerLinkRowStats, RowRoundEval, RowTailTables};
 use crate::sumcheck::{GpuDenseSumcheck, SumcheckStats};
+use crate::zerocheck::GpuZerocheck;
 use crate::{Device, DeviceInfo, Error, TransferStats};
 
 type Job = Box<dyn FnOnce(&mut Server) + Send>;
@@ -99,6 +100,7 @@ pub struct Server {
     bin: HashMap<u64, (u64, Box<dyn AcceleratedBinProverState>)>,
     prefix: HashMap<u64, (u64, Box<dyn AcceleratedPrefixProverState>)>,
     dense: HashMap<u64, GpuDenseSumcheck<Rc<Device>>>,
+    zero: HashMap<u64, GpuZerocheck<Rc<Device>>>,
     rows: HashMap<u64, GpuPointerLinkRowSumcheck<Rc<Device>>>,
     /// The Keccak GKR kernels' accelerator, made on first use, and the traces it holds.
     keccak_gkr: Option<GpuKeccakGkrAccelerator>,
@@ -204,6 +206,7 @@ impl GpuService {
                     bin: HashMap::new(),
                     prefix: HashMap::new(),
                     dense: HashMap::new(),
+            zero: HashMap::new(),
                     rows: HashMap::new(),
                     keccak_gkr: None,
                     keccak_traces: HashMap::new(),
@@ -774,6 +777,76 @@ impl Drop for ServiceDenseSumcheck {
         let id = self.id;
         self.client.post(true, move |s| {
             s.dense.remove(&id);
+        });
+    }
+}
+
+/// A [`GpuZerocheck`] on the service thread, driven round by round from a prover thread.
+pub struct ServiceZerocheck {
+    client: GpuClient,
+    id: u64,
+    len: usize,
+}
+
+impl ServiceZerocheck {
+    fn start(client: &GpuClient, len: usize, start: impl FnOnce(Rc<Device>) -> Result<GpuZerocheck<Rc<Device>>, Error> + Send + 'static) -> Result<Self, Error> {
+        let id = client.call(false, move |s| -> Result<u64, Error> {
+            let session = start(s.dev.clone())?;
+            let id = s.id();
+            s.zero.insert(id, session);
+            Ok(id)
+        })?;
+        Ok(Self { client: client.clone(), id, len })
+    }
+
+    /// [`GpuZerocheck::start_words`] on the service's device.
+    pub fn start_words(client: &GpuClient, a: &[u64], b: &[u64], c: &[u64], eq6: &[BinExt; 64]) -> Result<Self, Error> {
+        let (la, lb, lc, eq6) = (Lent::new(a), Lent::new(b), Lent::new(c), *eq6);
+        // SAFETY: the lender blocks in `call` until this job has finished.
+        Self::start(client, a.len(), move |dev| unsafe { GpuZerocheck::start_words(dev, la.get(), lb.get(), lc.get(), &eq6) })
+    }
+
+    fn with<T: Send + 'static>(&self, f: impl FnOnce(&mut GpuZerocheck<Rc<Device>>) -> T + Send + 'static) -> T {
+        let id = self.id;
+        self.client.call(true, move |s| f(s.zero.get_mut(&id).expect("zerocheck session live")))
+    }
+
+    /// The tables' current length.
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// [`GpuZerocheck::sums`].
+    pub fn sums(&mut self, lo: &[BinExt], hi: &[BinExt]) -> Result<[BinExt; 2], Error> {
+        let (lo, hi) = (Lent::new(lo), Lent::new(hi));
+        // SAFETY: the lender blocks in `call` until this job has finished.
+        self.with(move |z| unsafe { z.sums(lo.get(), hi.get()) })
+    }
+
+    /// [`GpuZerocheck::bind`].
+    pub fn bind(&mut self, r: BinExt, next: Option<(&[BinExt], &[BinExt])>) -> Result<Option<[BinExt; 2]>, Error> {
+        let next = next.map(|(lo, hi)| (Lent::new(lo), Lent::new(hi)));
+        // SAFETY: the lender blocks in `call` until this job has finished.
+        let out = self.with(move |z| unsafe { z.bind(r, next.as_ref().map(|(lo, hi)| (lo.get(), hi.get()))) })?;
+        self.len /= 2;
+        Ok(out)
+    }
+
+    /// [`GpuZerocheck::download`] and the session's kernel milliseconds.
+    pub fn download(&self) -> Result<([Vec<BinExt>; 3], f64), Error> {
+        self.with(|z| z.download().map(|t| (t, z.kernel_ms())))
+    }
+}
+
+impl Drop for ServiceZerocheck {
+    fn drop(&mut self) {
+        let id = self.id;
+        self.client.post(true, move |s| {
+            s.zero.remove(&id);
         });
     }
 }
