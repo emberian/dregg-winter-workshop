@@ -5,19 +5,21 @@ use super::authenticated::PathLayout;
 use dsig_binfield::{
     BinDigest, BinExt, BinPcsParams, BinPcsProof,
     merkle::{bin_hash_node, hash_leaf_ext, hash_leaf_gf64},
-    pcs::OpenedFibers,
+    pcs::{OpenedFibers, TreeOpening},
 };
 use dsig_slab::Layout;
 
 use super::fold_arith::{STRIDE, payload};
 
 pub(super) fn dummy(shape: PathLayout) -> Vec<Vec<Vec<BinDigest>>> {
-    shape
-        .heights
-        .map(|h| vec![vec![[0; 48]; h]; shape.draws])
-        .into()
+    shape.heights[..shape.trees]
+        .iter()
+        .map(|&h| vec![vec![[0; 48]; h]; shape.draws])
+        .collect()
 }
 
+/// The payloads and paths of every tree of the opening `proof`, at the
+/// draws `raw` and the fold challenges `folds`.
 pub(super) fn build(
     layout: &Layout,
     words: &mut [u64],
@@ -27,12 +29,57 @@ pub(super) fn build(
     folds: &[(BinExt, BinExt)],
     shape: PathLayout,
 ) -> Result<Vec<Vec<Vec<BinDigest>>>, String> {
+    if !proof.canopies.is_empty() || proof.openings.len() != shape.heights.len() {
+        return Err("invalid ThreeStage opening shape".into());
+    }
+    let rebuilt = OpenedFibers::rebuild(
+        p,
+        proof,
+        distinct(raw, shape),
+        folds,
+        &p.subspaces(p.word_vars + 1),
+    )
+    .map_err(|e| format!("ThreeStage fibers: {e:?}"))?;
+    fill(
+        layout,
+        words,
+        p,
+        &proof.openings[0],
+        Some((&rebuilt, &proof.openings[1..])),
+        raw,
+        shape,
+    )
+}
+
+// The stage-0 leaf indices of the draws, sorted and distinct: the order in
+// which an opening sends its fibers.
+fn distinct(raw: &[u64], shape: PathLayout) -> Vec<usize> {
+    let mask = (1 << shape.heights[0]) - 1;
+    let mut unique: Vec<usize> = raw.iter().map(|&r| r as usize & mask).collect();
+    unique.sort_unstable();
+    unique.dedup();
+    unique
+}
+
+/// The payloads and paths of the trees `shape` authenticates. `base` is
+/// the opening of the stage-0 tree at the distinct leaf indices of the
+/// draws. `later` gives, for a slot that authenticates the later trees,
+/// their fibers with the folded symbols put back and their openings.
+pub(super) fn fill(
+    layout: &Layout,
+    words: &mut [u64],
+    p: &BinPcsParams,
+    base: &TreeOpening,
+    later: Option<(&OpenedFibers, &[TreeOpening])>,
+    raw: &[u64],
+    shape: PathLayout,
+) -> Result<Vec<Vec<Vec<BinDigest>>>, String> {
     let seg = layout.id(shape.names.affine).ok_or("missing affine segment")?;
     if layout.segment(seg).vars != 24
         || words.len() != layout.words()
         || p.stage_leaf_bits() != shape.heights
         || raw.len() != shape.draws
-        || !proof.canopies.is_empty()
+        || (shape.trees > 1 && later.is_none())
     {
         return Err("invalid ThreeStage opening shape".into());
     }
@@ -42,24 +89,32 @@ pub(super) fn build(
     // groups equal positions at every level of all three trees.
     let mut order: Vec<_> = (0..shape.draws).collect();
     order.sort_unstable_by_key(|&q| positions[q]);
-    let mut unique: Vec<_> = order.iter().map(|&q| positions[q]).collect();
-    unique.dedup();
-    let rebuilt = OpenedFibers::rebuild(p, proof, unique, folds, &p.subspaces(p.word_vars + 1))
-        .map_err(|e| format!("ThreeStage fibers: {e:?}"))?;
+    let unique = distinct(raw, shape);
+    if base.base_fibers.len() != unique.len() << p.fold_schedule[0] {
+        return Err("ThreeStage base fibers".into());
+    }
 
     let payloads = &mut words[layout.word_range(seg)];
     let mut paths = dummy(shape);
-    for (tree, stage) in rebuilt.stages.iter().enumerate() {
+    for tree in 0..shape.trees {
         let width = 1 << p.fold_schedule[tree];
-        let opening = &proof.openings[tree];
+        let (queries, fibers, siblings) = match (tree, later) {
+            (0, _) => (&unique[..], &[][..], &base.siblings[..]),
+            (_, Some((rebuilt, openings))) => {
+                let stage = rebuilt.stages.get(tree).ok_or("missing ThreeStage fibers")?;
+                let opening = openings.get(tree - 1).ok_or("missing ThreeStage opening")?;
+                (&stage.queries[..], &stage.fibers[..], &opening.siblings[..])
+            }
+            _ => return Err("missing ThreeStage fibers".into()),
+        };
         if tree != 0 {
             for pos in &mut positions {
                 *pos >>= p.fold_schedule[tree];
             }
         }
-        let mut leaves = Vec::with_capacity(stage.queries.len());
+        let mut leaves = Vec::with_capacity(queries.len());
         let mut end = 0;
-        for (rank, &index) in stage.queries.iter().enumerate() {
+        for (rank, &index) in queries.iter().enumerate() {
             let start = end;
             while end < shape.draws && positions[order[end]] == index {
                 end += 1;
@@ -70,13 +125,13 @@ pub(super) fn build(
             let span = rank * width..(rank + 1) * width;
             let mut row = [0; 80];
             let digest = if tree == 0 {
-                let fiber = &opening.base_fibers[span];
+                let fiber = &base.base_fibers[span];
                 for (w, x) in row.iter_mut().zip(fiber) {
                     *w = x.0;
                 }
                 hash_leaf_gf64(tree as u64, index as u64, fiber)
             } else {
-                let fiber = &stage.fibers[span];
+                let fiber = fibers.get(span).ok_or("short ThreeStage fibers")?;
                 for (w, x) in row.chunks_exact_mut(5).zip(fiber) {
                     w.copy_from_slice(&x.0.map(|limb| limb.0));
                 }
@@ -93,7 +148,7 @@ pub(super) fn build(
         if end != shape.draws {
             return Err("missing ThreeStage payload".into());
         }
-        expand(tree, &order, leaves, &opening.siblings, &mut paths[tree])?;
+        expand(tree, &order, leaves, siblings, &mut paths[tree])?;
     }
     Ok(paths)
 }
