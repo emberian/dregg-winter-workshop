@@ -571,7 +571,7 @@ def replay (r : Loaded) : IO (State × State) := do
 
 `BlockStateKey.receive` step by step, each step's wall time printed: decoding the bytes, placing
 the input words, deriving the tries after, assigning lanes, each conjunct of `BlockS.ok`, the
-template layout (`BlockS.lanes`, every template lifted once), `Entry.ok` of each, and the circuit
+template layout (`BlockS.lanes`, every template's call form built once, `NodeTmpl.Tmpl.direct`), `Entry.ok` of each, and the circuit
 `stateOf B L` (the key the verifier is built from) with its SLCL bytes. -/
 
 def msSince (t : Nat) : IO Nat := return ((← IO.monoNanosNow) - t) / 1000000
@@ -596,7 +596,7 @@ def receiveTimed (bytes : ByteArray) : IO (Option (BlockS × List Entry × Dsig.
     | Except.error e => e
   let Except.ok B2 := B2 | return none
   let B ← timed "assign lanes" (fun _ => assignLanes B2) fun B => s!"{B.lib.length} templates"
-  let L ← timed "template layout (lanes, each template lifted)" (fun _ => B.lanes) fun L => s!"{L.length} entries"
+  let L ← timed "template layout (lanes, each template's call form)" (fun _ => B.lanes) fun L => s!"{L.length} entries"
   let B ← timed "label holes by their ports" (fun _ => labelHoles L B) fun B => s!"{B.tB.holes.length} holes in the state trie"
   let a1 ← timed "ok: accounts" (fun _ => (List.range B.accts.length).all (fun i => (B.acct i).ok)) toString
   let a2 ← timed "ok: trie before" (fun _ => treeOk (some B.tB) (fun i => decide (i < B.accts.length) &&
@@ -685,7 +685,7 @@ def run (dir : String) (out : Option String) (count : Option Nat) : IO UInt32 :=
     match xs.min?, xs.max? with
     | some a, some b => if a == b then s!"{a}" else s!"{a}..{b}"
     | _, _ => "-"
-  IO.println s!"node templates: {L.length} distinct, {(L.map (·.count)).sum} instances; {(L.filter (!·.lifted)).length} not lifted"
+  IO.println s!"node templates: {L.length} distinct, {(L.map (·.count)).sum} instances; {(L.filter (!·.called)).length} without a call form"
   IO.println "  kind: templates, instances; per instance words, glue rows, Keccak-f calls; over all instances rows, words, calls; terms of each template once"
   for k in ["branch", "extension", "account leaf", "storage leaf", "address key", "slot key", "constant digest"] do
     let es := L.filter fun e => kind e.t == k
