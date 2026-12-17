@@ -120,8 +120,9 @@ theorem liftKeccak_carries (c : SlabCircuit) (c' : Circuit) (h : liftKeccak c = 
     exact compact_carries c1 c' h pubIo Spec
       (fun w1 h1 => lift_carries gadget (slotBases c) c c1 hl pubIo Spec hspec w1 h1) w hs
 
-/-- `liftKeccak c` together with, for each of its words, the word of `c` it is: a witness of `c`
-restricted to those words is the lifted circuit's witness. -/
+/-- `liftKeccak c` together with, for each of its words, the word of `c` it is. A prover takes a
+witness of `c` restricted to those words; that the restriction satisfies the lifted circuit is
+not proved here, and `dsig_slab::slab_circuit` checks the witness it is given. -/
 def liftKeccakWith (c : SlabCircuit) : Option (Circuit × Array Nat) :=
   (lift gadget (slotBases c) c).bind fun c1 => c1.compact.map fun c2 => (c2, c1.keep)
 
