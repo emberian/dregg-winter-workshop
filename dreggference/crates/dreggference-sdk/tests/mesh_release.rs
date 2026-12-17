@@ -38,7 +38,9 @@ use qsag_cred::cap_fold::{CapChain, CapFoldCircuit, CapPresentation, CapRecord, 
 use qsag_cred::tab::{PqVerifierKey, TabSigner};
 use qsag_cred::{ml_dsa_keygen_from_seed, ml_dsa_sign_deterministic, MlDsaLevel, MlDsaSigningKey};
 
-const TAB: Target = Target::index(71, 42);
+const TAB_BUSHEL: u64 = 71;
+const TAB_INSTANCE: u64 = 42;
+const TAB: Target = Target::index(TAB_BUSHEL, TAB_INSTANCE);
 const OPS: u64 = 1 << TAB_SETTLE_BIT;
 const EXPIRY: u64 = 50;
 const PAYEE_PRF: [u8; 32] = [0xA2; 32];
@@ -50,11 +52,11 @@ fn policy_ids_differ_by_scope_and_a_policy_requires_an_operation() {
     let mut ids = std::collections::HashSet::new();
     for scope in [
         RegionScope::Any,
-        RegionScope::Bushel(TAB.0),
+        RegionScope::Bushel(TAB_BUSHEL),
         RegionScope::Object(TAB.bushel, TAB.instance),
         RegionScope::Region {
-            bushel_id: TAB.0,
-            instance_id: TAB.1,
+            bushel_id: TAB.bushel,
+            instance_id: TAB.instance,
             prefix: BitPrefix::from_bits([true, false, true]),
         },
     ] {
@@ -146,14 +148,14 @@ fn open_tab() -> (Host, Parties) {
         genesis: class,
     };
     let open = HostOp::OpenTab(TabParams {
-        asset: TAB.0,
+        asset: TAB_BUSHEL,
         budget: 1000,
         grace: 10,
         expiry: 100,
         payer: p.payer.id,
         payee: p.payee.id,
     });
-    for ((bushel_id, instance_id), op) in [((META_BUSHEL_ID, TAB.0), register), (TAB, open)] {
+    for ((bushel_id, instance_id), op) in [((META_BUSHEL_ID, TAB_BUSHEL), register), ((TAB_BUSHEL, TAB_INSTANCE), open)] {
         let mut call = SignedCall {
             caller: p.payer.id,
             root: p.payer.id,
@@ -233,9 +235,9 @@ fn role_and_two_seats_deliver_one_bounded_delegation() {
     let draft = SignedCall {
         caller: p.payee.id,
         root: p.payer.id,
-        bushel_id: TAB.0,
-        instance_id: TAB.1,
-        seq: host.tab_seq(TAB.0, TAB.1).unwrap(),
+        bushel_id: TAB_BUSHEL,
+        instance_id: TAB_INSTANCE,
+        seq: host.tab_seq(TAB_BUSHEL, TAB_INSTANCE).unwrap(),
         authority: CallAuthority::Chain(vec![]),
         evidence: Default::default(),
         op: HostOp::Tab(TabOp::Settle { tick: 350 }),
@@ -390,10 +392,10 @@ fn role_and_two_seats_deliver_one_bounded_delegation() {
     tag(&host, &p.payee, &mut call);
     let (ctx, _) = host.authenticate_call(&call).unwrap();
     assert_eq!(ctx.acts_for_self(TAB, TAB_SETTLE_BIT), p.payer.id);
-    assert_eq!(ctx.acts_for_on((TAB.0, TAB.1 + 1), TAB_SETTLE_BIT), p.payee.id);
+    assert_eq!(ctx.acts_for_on(Target::index(TAB_BUSHEL, TAB_INSTANCE + 1), TAB_SETTLE_BIT), p.payee.id);
     assert_eq!(ctx.acts_for(TabOp::Expire.bit()), p.payee.id);
     assert!(host.submit(&call).unwrap().accepted().is_some());
-    assert_eq!(host.tab(TAB.0, TAB.1).unwrap().settled, 350);
+    assert_eq!(host.tab(TAB_BUSHEL, TAB_INSTANCE).unwrap().settled, 350);
     assert_eq!(
         host.submit(&call).unwrap().refusal(),
         Some(Refusal::Auth(AuthFailure::WrongSequence))
@@ -404,14 +406,14 @@ fn role_and_two_seats_deliver_one_bounded_delegation() {
         root_era: EXPIRY + 1,
         now_era: EXPIRY + 1,
     });
-    call.seq = host.tab_seq(TAB.0, TAB.1).unwrap();
+    call.seq = host.tab_seq(TAB_BUSHEL, TAB_INSTANCE).unwrap();
     call.op = HostOp::Tab(TabOp::Settle { tick: 400 });
     tag(&host, &p.payee, &mut call);
     assert_eq!(
         host.submit(&call).unwrap().refusal(),
         Some(Refusal::Auth(AuthFailure::GrantExpired))
     );
-    assert_eq!(host.tab(TAB.0, TAB.1).unwrap().settled, 350);
+    assert_eq!(host.tab(TAB_BUSHEL, TAB_INSTANCE).unwrap().settled, 350);
     assert!(host.verify_log());
 }
 
