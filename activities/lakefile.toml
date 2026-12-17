@@ -10,6 +10,10 @@ path = "../dsig-v2/lean"
 name = "panzk"
 path = "../panzk/lean"
 
+[[require]]
+name = "hfhss"
+path = "../hfhss/lean"
+
 [[lean_lib]]
 name = "RecoveryInputs"
 srcDir = "../docs/notes"
@@ -17,7 +21,7 @@ roots = ["ExitLiquidity", "RecoveryRights"]
 
 [[lean_lib]]
 name = "ActivityAudit"
-roots = ["Core", "Native", "Lease", "Delivery", "Handoff", "Safety", "Projection", "Recovery", "Resources", "Conditional", "Main", "Audit", "ConditionalAudit", "ChargedLease", "ChargedLeaseAudit", "LeaseArguments", "ChargedProjection", "Statement", "StatementAudit"]
+roots = ["Core", "Native", "Lease", "Delivery", "Handoff", "Safety", "Projection", "Recovery", "Resources", "Conditional", "Main", "Audit", "ConditionalAudit", "ChargedLease", "ChargedLeaseAudit", "LeaseArguments", "ChargedProjection", "Statement", "StatementAudit", "PrivateContinuation", "PrivateContinuationAudit", "PrivateTrace"]
 
 [[lean_exe]]
 name = "lease-decision"
