@@ -223,9 +223,12 @@ def stateM (B : BlockS) : SlabM (WVec 8) := do
   stateBody B L pub
   pure pub
 
-/-- The block's state circuit: its own rows, and one uniform row block per node template. -/
-def stateCircuit (B : BlockS) : SlabCircuit :=
-  { SlabM.build (stateM B) with blocks := B.lanes.map Entry.block }
+/-- The block's state circuit: its own rows, one uniform row block per node template (the
+template's glue rows), and one Keccak-f call family per permutation of each template, over all of
+its instances. -/
+def stateCircuit (B : BlockS) : Dsig.Compiler.SlabCall.Circuit :=
+  { base := { SlabM.build (stateM B) with blocks := B.lanes.map Entry.block }
+    calls := [⟨PanZk.Keccak.KeccakCall.keccakFCo, B.lanes.flatMap Entry.fams⟩] }
 
 /-! ## No public words past the first eight -/
 
@@ -753,13 +756,14 @@ Who discharges `hB`: the emitter, which writes the circuit of `B` only when `B.o
 `true` (which includes `NodeTmpl.Entry.ok` of every template the block uses). -/
 theorem state_proved (B : BlockS) (hB : B.ok = true) {pubIo : List (BitVec 64)} {w : Nat → BitVec 64}
     (hsat : (stateCircuit B).Sat pubIo w) : StateOk B w pubIo := by
-  obtain ⟨hio, hblk, hand, hmul, hrd⟩ := (sat_iff_blocks _ pubIo w).1 hsat
+  obtain ⟨hio, hblk, hand, hmul, hrd⟩ := (sat_iff_blocks _ pubIo w).1 hsat.1
   have hok : ∀ e ∈ B.lanes, e.ok = true := by
     have := hB
     simp only [BlockS.ok, Bool.and_eq_true, List.all_eq_true] at this
     exact this.2
   have hL : LanesHold w B.lanes :=
     lanesHold_of_blocks w (8 + B.nIns) B.lib hok (fun e he => hblk e.block (List.mem_map_of_mem he))
+      (fun e he f hf r hr => hsat.2 _ (List.mem_singleton_self _) f (List.mem_flatMap.2 ⟨e, he, hf⟩) r hr)
   have hflat : (SlabM.build (stateM B)).Sat pubIo w :=
     (sat_iff_blocks _ pubIo w).2 ⟨hio, fun b hb => by simp [SlabM.build, SlabSt.toCircuit] at hb, hand, hmul, hrd⟩
   obtain ⟨hpub, h⟩ := SlabM.run_sound (stateM_sound w B hB hL) hflat
