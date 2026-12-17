@@ -737,6 +737,10 @@ dreggference/web/public/*.wasm
 /dreggference/crates/weth-transfer-rs/artifacts/weth_transfer_lean.so
 /dreggference/crates/weth-transfer-rs/artifacts/weth_transfer_lean.so.stepbound
 /dreggference/crates/weth-transfer-rs/artifacts/weth_transfer_rs.so
+/dreggference/crates/voice-cell-rs/artifacts/voice_cell_lean.so
+/dreggference/crates/voice-cell-rs/artifacts/voice_cell_lean.so.stepbound
+/dreggference/crates/voice-cell-rs/artifacts/voice_cell.vectors
+/dreggference/crates/voice-cell-rs/artifacts/voice_cell_rs.so
 /panzk/crates/panzk-zkvm/descriptors/eth_light/eth_step.slcl
 /panzk/crates/panzk-zkvm/descriptors/eth_light/eth_boot.slcl
 /panzk/crates/panzk-zkvm/descriptors/eth_light/eth_step.slbc
