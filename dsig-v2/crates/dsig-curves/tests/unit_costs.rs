@@ -131,7 +131,7 @@ fn transparent<C>(layout: &Layout, words: Vec<u64>, co: &C) -> (f64, f64, f64, f
 where
     C: dsig_slab::CoProver + dsig_slab::CoVerifier<Proof = <C as dsig_slab::CoProver>::Proof>,
 {
-    let target = BinTarget::Classical128;
+    let target = BinTarget::Everyday80;
     let mut t = BinTranscript::new(b"unit-costs");
     let t0 = Instant::now();
     let mut sp = SlabProver::commit(layout.clone(), words, target, b"stmt", &mut t).unwrap();
