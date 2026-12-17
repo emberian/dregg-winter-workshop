@@ -20,16 +20,21 @@ pub fn first_draws(trace: &[u8], rate: usize) -> Vec<u8> {
         8 => [27, 22, 17],
         _ => return Vec::new(),
     };
-    extract(trace, q, [4, 4, 4], 5).unwrap_or_default()
+    extract(trace, q, [4, 4, 4], 5)
+        .map(|(draws, _)| draws)
+        .unwrap_or_default()
 }
 
-fn extract<const N: usize>(
+/// The field draws of a recorded opening, and the raw index word of each
+/// query in transcript order (the screen before release reads both).
+pub(crate) fn extract<const N: usize>(
     mut trace: &[u8],
     q: [usize; N],
     folds: [usize; N],
     tail: usize,
-) -> Option<Vec<u8>> {
+) -> Option<(Vec<u8>, Vec<u64>)> {
     let mut out = Vec::with_capacity(768);
+    let mut words = Vec::with_capacity(q.iter().sum());
     let mut read = |n: usize, queries: usize| -> Option<()> {
         let skip = queries * 8;
         let mut buffer = Vec::with_capacity(skip + 24 * n + 31);
@@ -39,6 +44,11 @@ fn extract<const N: usize>(
             buffer.extend(trace.get(..32)?.iter().rev().copied());
             trace = trace.get(32..)?;
         }
+        words.extend(
+            buffer[..skip]
+                .chunks_exact(8)
+                .map(|b| u64::from_le_bytes(b.try_into().unwrap())),
+        );
         out.extend_from_slice(&buffer[skip..skip + 24 * n]);
         Some(())
     };
@@ -60,7 +70,7 @@ fn extract<const N: usize>(
         read(1, 0)?;
     }
     (trace.is_empty() && out.len() == 24 * (9 + 2 * N + tail + folds.iter().sum::<usize>()))
-        .then_some(out)
+        .then_some((out, words))
 }
 
 fn field(bytes: &[u8]) -> F {
@@ -176,7 +186,7 @@ pub fn exit_advice(
     if opening.len() != 2064 {
         return None;
     }
-    let draws = extract(trace, [27, 18], [6, 3], 6)?;
+    let (draws, _) = extract(trace, [27, 18], [6, 3], 6)?;
     let input = [opening, &draws].concat();
     fold_advice::<15>(&input, b"P3Ring/exit6/v03", (11..17).chain(19..28), hash)
 }

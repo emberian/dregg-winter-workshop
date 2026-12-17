@@ -21,7 +21,7 @@ use p3_symmetric::CryptographicHasher;
 #[path = "p3_native_hiding_tags.rs"]
 mod tags;
 use p3_binary_field::{Poly64 as K, Poly192 as F, TowerLevel};
-use p3_native_trace::Plan;
+use p3_native_trace::{Plan, Term};
 
 const O: K = K::new(0);
 const J: K = K::new(1);
@@ -102,11 +102,92 @@ fn select(index: u32) -> Vec<K> {
     m
 }
 
-// 512 blocks of 256 packed words. Each row is one high-coordinate
-// factor of a public reading. The first two groups of 4 folds reveal
-// 2 OOD readings plus selections indexed by q0 >> 4 and q1.
-fn high(v: &[F], draws: &[F], indices: &[u32], n0: usize, n1: usize) -> Vec<Vec<K>> {
-    let h = eq(&v[14..]);
+/// The sizes of one relation that the screen depends on. The committed
+/// table is two shares of `words` logical words; the opening sees it as
+/// 512 high positions (8 word variables and the share) times blocks of
+/// `2^low` words, and the screen's low side is the WHIR folds over a block.
+pub(crate) struct Shape {
+    /// Logical words of one share.
+    words: usize,
+    /// Word variables inside one low block.
+    low: usize,
+    /// Folds of the first WHIR group: one opened base row has `2^group` lanes.
+    group: usize,
+    /// Gate variables of the gate sumcheck.
+    gates: usize,
+    /// First word of the gate masks, three of every four words each.
+    mask_at: usize,
+    masks: usize,
+    /// Kernel vectors D whose shifts D ⊗ E restore the wiring messages.
+    vectors: usize,
+}
+
+/// S03: 2^16 words, two fold groups of 4 below the high positions.
+pub(crate) const S03: Shape = Shape {
+    words: 1 << 16,
+    low: 8,
+    group: 4,
+    gates: 22,
+    mask_at: 65024,
+    masks: 71,
+    vectors: 1,
+};
+
+/// ExitP: 2^14 words, one fold group of 6 below the high positions. One
+/// kernel vector gives 57 × 64 = 3,648 correction bits against 39 × 192 =
+/// 7,488 wiring bits, so the screen takes three (P3ExitGraph.lean, "Layout
+/// and the screen before release").
+pub(crate) const EXIT: Shape = Shape {
+    words: 1 << 14,
+    low: 6,
+    group: 6,
+    gates: 20,
+    mask_at: 15872,
+    masks: 65,
+    vectors: 3,
+};
+
+impl Shape {
+    /// Word variables of the table.
+    fn word_vars(&self) -> usize {
+        self.words.trailing_zeros() as usize
+    }
+    /// Wiring fields sent before the determined last pair: the selector
+    /// coefficient, six bit pairs, then the word pairs except the last.
+    fn fields(&self) -> usize {
+        13 + 2 * (self.low + 7)
+    }
+    fn width(&self) -> usize {
+        3 * self.fields()
+    }
+    /// Lanes of one low block.
+    fn block(&self) -> usize {
+        1 << self.low
+    }
+}
+
+/// The public coins of one packet the screen reads.
+pub(crate) struct Tape {
+    /// Gate coins u, gamma, eta, then the wiring point v with the share
+    /// selector last.
+    meta: Vec<F>,
+    /// Each out-of-domain point the opening answers before the low side is
+    /// folded, with the squarings that reach its first high variable.
+    ood: Vec<(F, usize)>,
+    /// High positions of the rows the opening returns before the low fold.
+    selected: Vec<u32>,
+    /// The low fold coins, least significant variable first.
+    low: Vec<F>,
+    /// Bits of the high Cantor domain the unopened rows sit on.
+    depth: usize,
+}
+
+// 512 high positions times one low block. Each row is one high-coordinate
+// factor of a public reading: the switching tensor, each out-of-domain
+// reading and each row the opening returns before the low fold.
+fn high(shape: &Shape, tape: &Tape) -> Vec<Vec<K>> {
+    let v = &tape.meta[shape.gates + 2..];
+    let h = eq(&v[6 + shape.low..]);
     // Every K-coordinate of the switching tensor and of the bit opening.
     let mut m: Vec<Vec<K>> = (0..192)
         .map(|j| {
@@ -115,8 +196,8 @@ fn high(v: &[F], draws: &[F], indices: &[u32], n0: usize, n1: usize) -> Vec<Vec<
                 .collect()
         })
         .collect();
-    for (o, depth) in [(9, 8), (15, 4)] {
-        let mut z = draws[o];
+    for &(point, depth) in &tape.ood {
+        let mut z = point;
         for _ in 0..depth {
             z = z * z;
         }
@@ -127,14 +208,7 @@ fn high(v: &[F], draws: &[F], indices: &[u32], n0: usize, n1: usize) -> Vec<Vec<
         }
         m.extend(expand(&eq(&q)));
     }
-    let mut sel: Vec<u32> = indices[..n0]
-        .iter()
-        .map(|i| i >> 4)
-        .chain(indices[n0..n0 + n1].iter().copied())
-        .collect();
-    sel.sort_unstable();
-    sel.dedup();
-    for i in sel {
+    for &i in &tape.selected {
         m.push(select(i))
     }
     m
@@ -150,11 +224,16 @@ struct Sparse {
     stencil: Vec<[F; 64]>,
     hi: Vec<F>,
     masks: Vec<[F; 64]>,
+    mask_at: usize,
 }
 impl Sparse {
+    fn mask(&self, i: usize) -> Option<&[F; 64]> {
+        i.checked_sub(self.mask_at)
+            .and_then(|j| self.masks.get(j))
+    }
     fn cell(&self, i: usize) -> [F; 64] {
-        if i >= 65024 && i < 65024 + 284 {
-            return self.masks[i - 65024];
+        if let Some(m) = self.mask(i) {
+            return *m;
         }
         let mut out = [Z; 64];
         for &word in &self.terms[self.offsets[i]..self.offsets[i + 1]] {
@@ -170,10 +249,10 @@ impl Sparse {
         let low = eq(&v[..6]);
         let dot = |st: &[F; 64]| st.iter().zip(&low).fold(Z, |s, (&x, &y)| s + x * y);
         let first: Vec<_> = self.stencil.iter().map(dot).collect();
-        (0..65536)
+        (0..self.offsets.len() - 1)
             .map(|i| {
-                if i >= 65024 && i < 65024 + 284 {
-                    return dot(&self.masks[i - 65024]);
+                if let Some(m) = self.mask(i) {
+                    return dot(m);
                 }
                 self.terms[self.offsets[i]..self.offsets[i + 1]]
                     .iter()
@@ -185,12 +264,16 @@ impl Sparse {
     }
 }
 
-fn wire_coefficients(plan: &Plan, meta: &[F]) -> Sparse {
-    let (u, gamma, eta) = (&meta[..22], meta[22], meta[23]);
+/// The gate sides of a relation, statement-free: `emit(gate, side, terms)`.
+pub(crate) type Forms<'a> = &'a dyn Fn(&mut dyn FnMut(usize, usize, &[Term]));
+
+fn wire_coefficients(shape: &Shape, forms: Forms, meta: &[F]) -> Sparse {
+    let g = shape.gates;
+    let (u, gamma, eta) = (&meta[..g], meta[g], meta[g + 1]);
     let lo = eq(&u[..6]);
     let hi = eq(&u[6..]);
-    let mut offsets = vec![0usize; 65537];
-    plan.forms(&[0; 44], |_, _, _, terms| {
+    let mut offsets = vec![0usize; shape.words + 1];
+    forms(&mut |_, _, terms| {
         for term in terms {
             offsets[term.word + 1] += 1
         }
@@ -198,32 +281,20 @@ fn wire_coefficients(plan: &Plan, meta: &[F]) -> Sparse {
     for i in 1..offsets.len() {
         offsets[i] += offsets[i - 1]
     }
-    let mut codes = vec![0u32; offsets[65536]];
+    let mut codes = vec![0u32; offsets[shape.words]];
     let mut pos = offsets.clone();
     let mut stencil = Vec::new();
     let mut table = [[255u8; 64]; 6];
     let powers = [I, gamma, gamma * gamma];
 
-    plan.forms(&[0; 44], |i, side, _, terms| {
-        for t in terms {
+    forms(&mut |i, side, terms| {
+        for &t in terms {
             let id = &mut table[t.tag as usize][t.arg as usize];
             if *id == 255 {
                 *id = stencil.len() as u8;
                 stencil.push(core::array::from_fn::<_, 64, _>(|b| {
-                    let x = match t.tag {
-                        0 => 1 << b,
-                        1 => (1u64 << b) << t.arg,
-                        2 => (1u64 << b) >> t.arg,
-                        3 => {
-                            if b == 63 {
-                                !0
-                            } else {
-                                0
-                            }
-                        }
-                        5 => (1u64 << b).rotate_right(t.arg as u32),
-                        _ => 0, // Plan::parse rejects other tags.
-                    };
+                    // The term's shift applied to input bit b alone.
+                    let x = Term { word: 0, ..t }.eval(&[1 << b]);
                     lo.iter()
                         .enumerate()
                         .filter(|(k, _)| x >> k & 1 == 1)
@@ -234,13 +305,13 @@ fn wire_coefficients(plan: &Plan, meta: &[F]) -> Sparse {
             pos[t.word] += 1;
         }
     });
-    let mut words = vec![[Z; 64]; 284];
-    let mut masks = [Z; 71];
+    let mut words = vec![[Z; 64]; 4 * shape.masks];
+    let mut masks = vec![Z; shape.masks];
     masks[0] = u[0] * (I + u[0]);
     masks[1] = masks[0] * gamma;
     masks[2] = masks[1] * gamma;
     let mut suffix = eta;
-    for i in (0..22).rev() {
+    for i in (0..g).rev() {
         let start = if i == 0 { 3 } else { 5 + 3 * i };
         masks[start] = suffix;
         let mut p = u[i];
@@ -263,6 +334,7 @@ fn wire_coefficients(plan: &Plan, meta: &[F]) -> Sparse {
         terms: codes,
         offsets,
         hi: hi.into_iter().flat_map(|m| powers.map(|p| m * p)).collect(),
+        mask_at: shape.mask_at,
     }
 }
 
@@ -276,9 +348,10 @@ fn to_bits(x: F) -> [u64; 3] {
     x.coefficients().map(K::to_bits)
 }
 
-// These are the 43 coordinates transmitted before the final wire round.
-// The 2 omitted coefficients follow from the preceding sum and the final
-// witness reading as long as the 2 x 2 endpoint determinant is nonzero.
+// The wiring coordinates transmitted before the final wire round (S03 43,
+// ExitP 39), three Poly64 limbs each; a narrower relation leaves the tail
+// zero. The 2 omitted coefficients follow from the preceding sum and the
+// final witness reading as long as the 2 x 2 endpoint determinant is nonzero.
 const NF: usize = 43;
 const WIDTH: usize = 3 * NF;
 type Col = [u64; WIDTH];
@@ -302,6 +375,7 @@ struct WordResponses {
     triangles: Vec<Vec<Vec<F>>>,
     tails: Vec<[[F; 2]; 7]>,
     prefix: Vec<Vec<F>>,
+    low: usize,
 }
 
 fn selected(mut bits: u64, weights: &[F]) -> F {
@@ -314,11 +388,13 @@ fn selected(mut bits: u64, weights: &[F]) -> F {
 }
 
 impl WordResponses {
-    fn new(d: &[K], ws: &[Vec<F>], v: &[F], e: &[F]) -> Self {
-        let prefix = (0..=8).map(|i| eq(&v[6..6 + i])).collect();
-        let high: Vec<_> = (0..7).map(|i| eq(&v[14..14 + i])).collect();
+    fn new(shape: &Shape, d: &[K], ws: &[Vec<F>], v: &[F], e: &[F]) -> Self {
+        let low = shape.low;
+        let share = v[6 + shape.word_vars()];
+        let prefix = (0..=low).map(|i| eq(&v[6..6 + i])).collect();
+        let high: Vec<_> = (0..7).map(|i| eq(&v[6 + low..6 + low + i])).collect();
         let response = |q: usize| {
-            let mut table = vec![Z; 256];
+            let mut table = vec![Z; 1 << low];
             let mut tail = [[Z; 2]; 7];
             let shift = K::new(1 << q);
             for g in 0..256 {
@@ -329,9 +405,9 @@ impl WordResponses {
                 }
                 let mut w = selected((a * shift).to_bits(), e);
                 if a != b {
-                    w += v[22] * selected(((a + b) * shift).to_bits(), e);
+                    w += share * selected(((a + b) * shift).to_bits(), e);
                 }
-                for (x, &y) in table.iter_mut().zip(&ws[0][256 * g..]) {
+                for (x, &y) in table.iter_mut().zip(&ws[0][g << low..]) {
                     if y != Z {
                         *x += w * y
                     }
@@ -343,7 +419,7 @@ impl WordResponses {
                     } else {
                         w * high[k][g & ((1 << k) - 1)]
                     };
-                    let pair = &ws[8 + k][bin..bin + 2];
+                    let pair = &ws[low + k][bin..bin + 2];
                     if (g >> k) & 1 == 0 {
                         tail[k][0] += z * pair[0]
                     }
@@ -351,7 +427,7 @@ impl WordResponses {
                 }
             }
             let mut levels = vec![table];
-            for k in 0..7 {
+            for k in 0..low - 1 {
                 levels.push(collapse(&levels[k], v[6 + k]))
             }
             (levels, tail)
@@ -365,19 +441,21 @@ impl WordResponses {
             triangles,
             tails,
             prefix,
+            low,
         }
     }
 
     fn write(&self, j: usize, q: usize, out: &mut Col) {
-        for k in 0..15 {
-            let terms = if k < 8 {
+        let low = self.low;
+        for k in 0..low + 7 {
+            let terms = if k < low {
                 let bin = (j >> k) & !1;
                 let pair = &self.triangles[q][k][bin..bin + 2];
                 [if j >> k & 1 == 0 { pair[0] } else { Z }, pair[0] + pair[1]]
             } else {
-                self.tails[q][k - 8]
+                self.tails[q][k - low]
             };
-            let i = k.min(8);
+            let i = k.min(low);
             let scale = self.prefix[i][j & ((1 << i) - 1)];
             for (side, x) in terms.into_iter().enumerate() {
                 let off = (13 + 2 * k + side) * 3;
@@ -389,6 +467,7 @@ impl WordResponses {
 
 // The selector and six low rounds still read each sparse gate form.
 fn make_rows(
+    shape: &Shape,
     sparse: &Sparse,
     d: &[K],
     v: &[F],
@@ -396,8 +475,9 @@ fn make_rows(
     prefix: &[Vec<F>],
     words: &WordResponses,
 ) -> Result<Vec<Col>, Error> {
-    let mut rows = vec![[0; WIDTH]; 16 * 64];
-    for i in 4..16 {
+    let lanes = 1 << shape.group;
+    let mut rows = vec![[0; WIDTH]; lanes * 64];
+    for i in 4..lanes {
         let out = &mut rows[64 * i..][..64];
         for g in 0..256 {
             let a = d[g];
@@ -405,7 +485,7 @@ fn make_rows(
             if a == O && b == O {
                 continue;
             }
-            let j = 256 * g + block * 16 + i;
+            let j = (g << shape.low) + block * lanes + i;
             let mut word = sparse.cell(j);
             if word.iter().all(|&x| x == Z) {
                 continue;
@@ -449,7 +529,7 @@ fn make_rows(
             }
         }
         for (q, r) in out.iter_mut().enumerate() {
-            words.write(16 * block + i, q, r);
+            words.write(lanes * block + i, q, r);
         }
     }
     Ok(rows)
@@ -462,6 +542,7 @@ fn add(a: &mut Col, b: &Col) {
 }
 
 fn filtered(
+    shape: &Shape,
     d: &[K],
     ws: &[Vec<F>],
     v: &[F],
@@ -477,12 +558,14 @@ fn filtered(
     }
 
     let prefix: Vec<_> = (0..7).map(|i| eq(&v[..i])).collect();
-    let words = WordResponses::new(d, ws, v, &prefix[6]);
+    let words = WordResponses::new(shape, d, ws, v, &prefix[6]);
+    let lanes = 1usize << shape.group;
+    let groups = 1usize << (shape.low - shape.group);
     let block = |b: usize| -> Result<Vec<Col>, Error> {
-        let mut out = Vec::with_capacity(9 * 64);
-        let raw = make_rows(sparse, d, v, b, &prefix, &words)?;
+        let mut out = Vec::with_capacity((lanes - 7) * 64);
+        let raw = make_rows(shape, sparse, d, v, b, &prefix, &words)?;
         let off = 4;
-        for i in 0..12 {
+        for i in 0..lanes - 4 {
             if piv.contains(&i) {
                 continue;
             }
@@ -501,20 +584,20 @@ fn filtered(
         Ok(out)
     };
     #[cfg(any(p3_cosets, all(workshop_p3, target_os = "wasi")))]
-    let blocks = dsig_field::par::map_range(16, 1, block).into_iter();
+    let blocks = dsig_field::par::map_range(groups, 1, block).into_iter();
     #[cfg(not(any(p3_cosets, all(workshop_p3, target_os = "wasi"))))]
-    let blocks = (0..16).map(block);
-    let mut out = Vec::with_capacity(9216);
+    let blocks = (0..groups).map(block);
+    let mut out = Vec::with_capacity(groups * (lanes - 7) * 64);
     for part in blocks {
         out.extend(part?);
     }
     Ok(out)
 }
 // 8 pivot bits at a time, table of all subsets of each pivot panel.
-fn binary_rank(rows: &mut [Col]) -> usize {
+fn binary_rank(rows: &mut [Col], width: usize) -> usize {
     let mut rank = 0;
     let mut maps = vec![[0; WIDTH]; 256];
-    for b in 0..WIDTH * 8 {
+    for b in 0..width * 8 {
         let col = b / 8;
         let shift = (b % 8) * 8;
         let code = |a: &Col| ((a[col] >> shift) & 255) as usize;
@@ -564,13 +647,7 @@ fn binary_rank(rows: &mut [Col]) -> usize {
 // to the conditioning used above, every unobserved high point has
 // a nonzero and distinct evaluation of D on the Cantor domain.
 // This checks individual row entropy, not a random-oracle reduction.
-fn test_extra(
-    d: &[K],
-    indices: &[u32],
-    count: usize,
-    next: usize,
-    depth: usize,
-) -> Result<(), Error> {
+fn test_extra(d: &[K], selected: &[u32], depth: usize) -> Result<(), Error> {
     let n = 1usize << depth;
     #[cfg(p3_cosets)]
     let mut table = {
@@ -605,11 +682,7 @@ fn test_extra(
         table
     };
     let mut known = vec![false; n];
-    for i in indices[..count]
-        .iter()
-        .map(|x| x >> 4)
-        .chain(indices[count..count + next].iter().copied())
-    {
+    for &i in selected {
         known[i as usize] = true;
     }
     let mut n = 0;
@@ -659,34 +732,35 @@ pub struct Report {
     pub high_positions: usize,
 }
 
-pub(super) fn rank(
-    plan: &Plan,
-    m: &[F],
-    draws: &[F],
-    indices: &[u32],
-    n0: usize,
-    n1: usize,
+/// The screen at one tape: `forms` are the relation's gate sides and `used`
+/// marks the logical words they read.
+pub(crate) fn rank(
+    shape: &Shape,
+    forms: Forms,
+    mut used: Vec<bool>,
+    tape: &Tape,
 ) -> Result<Report, Error> {
-    let mut used = plan.used_words();
-    for i in 0..71 {
+    let block = shape.block();
+    for i in 0..shape.masks {
         for j in 0..3 {
-            let h = 65024 + 4 * i + j;
+            let h = shape.mask_at + 4 * i + j;
             if used[h] {
                 return Err(Error::MaskOverlap);
             }
             used[h] = true;
         }
     }
-    let v = &m[24..];
+    let m = &tape.meta;
+    let v = &m[shape.gates + 2..];
     if m[0] == Z || m[0] == I {
         return Err(Error::GateChallenge);
     }
-    let high = high(v, &draws, &indices, n0, n1);
+    let high = high(shape, tape);
     // For the high recovery, arbitrary S blocks give columns
     // i XOR (i+256). X yields a further column i only for entirely
     // free blocks. Compare this map against all 512 original columns.
     let free: Vec<_> = used
-        .chunks_exact(256)
+        .chunks_exact(block)
         .enumerate()
         .filter_map(|(i, b)| (!b.contains(&true)).then_some(i))
         .collect();
@@ -701,17 +775,12 @@ pub(super) fn rank(
         .collect();
     let mut matrix = restricted;
     let piv = reduce(&mut matrix);
-    let coins: Vec<_> = draws[11..15]
-        .iter()
-        .chain(&draws[17..21])
-        .copied()
-        .collect();
     // For the low recovery, the projection must be onto in *every*
-    // 256-word X block on the free words alone. Equivalently we can
-    // preserve the complete second folded polynomial.
-    let low = expand(&eq(&coins));
+    // X block on the free words alone. Equivalently we can preserve the
+    // complete folded polynomial after the low side.
+    let low = expand(&eq(&tape.low));
     let mut min = 3;
-    for b in used.chunks_exact(256) {
+    for b in used.chunks_exact(block) {
         let mut a: Vec<Vec<_>> = low
             .iter()
             .map(|w| {
@@ -729,42 +798,52 @@ pub(super) fn rank(
     if piv.len() != matrix.len() {
         return Err(Error::HighRank);
     }
-    let sparse = wire_coefficients(plan, m);
+    let sparse = wire_coefficients(shape, forms, m);
+    let words = shape.word_vars();
     let mut ws = vec![sparse.folded(v)];
-    for i in 0..16 {
+    for i in 0..words {
         ws.push(collapse(&ws[i], v[6 + i]));
     }
-    if v[21] * ws[15][0] + (I + v[21]) * ws[15][1] == Z {
+    let last = v[5 + words];
+    if last * ws[words - 1][0] + (I + last) * ws[words - 1][1] == Z {
         return Err(Error::Endpoint);
     }
-    let f = (0..matrix[0].len())
+    // The last free columns of the eliminated system, one per vector.
+    let chosen: Vec<_> = (0..matrix[0].len())
         .rev()
-        .find(|x| !piv.contains(x))
-        .ok_or(Error::HighRank)?;
-    let x = kernel_row(&matrix, &piv, f);
-    let mut d = x[..256].to_vec();
-    d.extend_from_slice(&x[..256]);
-    for (&i, &t) in free.iter().zip(&x[256..]) {
-        d[i] += t;
-    }
-    if !high
-        .iter()
-        .all(|r| r.iter().zip(&d).fold(O, |s, (&a, &b)| s + a * b) == O)
-    {
+        .filter(|x| !piv.contains(x))
+        .take(shape.vectors)
+        .collect();
+    if chosen.len() != shape.vectors {
         return Err(Error::HighRank);
     }
-    let depth = if n0 == 43 { 16 } else { 19 };
-    test_extra(&d, indices, n0, n1, depth)?;
-    let mut basis = filtered(&d, &ws, v, &expand(&eq(&coins[..4])), &sparse)?;
-    let wire_rank = binary_rank(&mut basis);
-    if wire_rank != WIDTH * 64 {
+    let first = expand(&eq(&tape.low[..shape.group]));
+    let mut basis = Vec::new();
+    for &f in &chosen {
+        let x = kernel_row(&matrix, &piv, f);
+        let mut d = x[..256].to_vec();
+        d.extend_from_slice(&x[..256]);
+        for (&i, &t) in free.iter().zip(&x[256..]) {
+            d[i] += t;
+        }
+        if !high
+            .iter()
+            .all(|r| r.iter().zip(&d).fold(O, |s, (&a, &b)| s + a * b) == O)
+        {
+            return Err(Error::HighRank);
+        }
+        test_extra(&d, &tape.selected, tape.depth)?;
+        basis.extend(filtered(shape, &d, &ws, v, &first, &sparse)?);
+    }
+    let wire_rank = binary_rank(&mut basis, shape.width());
+    if wire_rank != shape.width() * 64 {
         return Err(Error::WireRank);
     }
     Ok(Report {
         high_rank: piv.len(),
         wire_rank,
-        vector: f,
-        high_positions: 1 << depth,
+        vector: chosen[0],
+        high_positions: 1 << tape.depth,
     })
 }
 
@@ -803,18 +882,12 @@ fn squeeze(
         }
         stream.extend(h.iter().rev().copied());
     }
-    let mut cursor = 0;
-    for k in (0..6).rev() {
-        if n >> k & 1 == 0 {
-            continue;
-        }
-        let bits = width - k;
-        for i in 0..1 << k {
-            let x = u64::from_le_bytes(core::array::from_fn(|j| stream[cursor + j]));
-            cursor += 8;
-            indices.push((i << bits) | (x as u32 & ((1 << bits) - 1)));
-        }
-    }
+    let words: Vec<u64> = stream[..8 * n]
+        .chunks_exact(8)
+        .map(|b| u64::from_le_bytes(b.try_into().unwrap()))
+        .collect();
+    indices.extend(stratify(n, width, &words));
+    let cursor = 8 * n;
     fields.extend(
         stream[cursor..cursor + count * 24]
             .chunks_exact(24)
@@ -994,7 +1067,75 @@ pub fn prepublication(
 ) -> Result<Report, Error> {
     let parsed = Plan::parse(plan).map_err(|_| Error::Plan)?;
     let (m, d, i, n0, n1) = transcript(plan, program, statement, proof, rate, folded)?;
-    rank(&parsed, &m, &d, &i, n0, n1)
+    s03_rank(&parsed, &s03_tape(m, &d, &i, n0, n1))
+}
+
+/// Query positions from the challenger's index words, in WHIR's order:
+/// groups of 2^k positions, largest first, the group number in the high bits.
+fn stratify(n: usize, width: usize, words: &[u64]) -> Vec<u32> {
+    let mut words = words.iter();
+    let mut out = Vec::with_capacity(n);
+    for k in (0..6).rev() {
+        if n >> k & 1 == 0 {
+            continue;
+        }
+        let bits = width - k;
+        for i in 0..1u32 << k {
+            let x = *words.next().expect("one index word per query");
+            out.push((i << bits) | (x as u32 & ((1 << bits) - 1)));
+        }
+    }
+    out
+}
+
+/// S03's coins: the two out-of-domain points, squared past the 8 low
+/// variables and past the second group's 4; the first tree's positions
+/// shifted past the second fold group and the second tree's positions; the
+/// 8 low fold coins.
+fn s03_tape(meta: Vec<F>, draws: &[F], indices: &[u32], n0: usize, n1: usize) -> Tape {
+    let mut selected: Vec<u32> = indices[..n0]
+        .iter()
+        .map(|i| i >> 4)
+        .chain(indices[n0..n0 + n1].iter().copied())
+        .collect();
+    selected.sort_unstable();
+    selected.dedup();
+    Tape {
+        meta,
+        ood: vec![(draws[9], 8), (draws[15], 4)],
+        selected,
+        low: draws[11..15].iter().chain(&draws[17..21]).copied().collect(),
+        depth: if n0 == 43 { 16 } else { 19 },
+    }
+}
+
+fn s03_rank(plan: &Plan, tape: &Tape) -> Result<Report, Error> {
+    let forms = |emit: &mut dyn FnMut(usize, usize, &[Term])| {
+        plan.forms(&[0; 44], |i, side, _, terms| emit(i, side, terms))
+    };
+    rank(&S03, &forms, plan.used_words(), tape)
+}
+
+/// ExitP's coins, read from the verifier's recorded challenger: `draws` are
+/// its 28 field draws and `index_words` the raw words of the first tree's 27
+/// queries (`p3_native_ring::extract`). The tree's index width is 17 bits
+/// (15 packed variables, rate 8, 64-lane rows). One out-of-domain point,
+/// squared past the 6 low variables; the 6 first-group fold coins.
+pub(crate) fn exit_tape(meta: Vec<F>, draws: &[u8], index_words: &[u64]) -> Result<Tape, Error> {
+    if draws.len() != 28 * 24 || index_words.len() < 27 || meta.len() != EXIT.gates + 23 {
+        return Err(Error::Length);
+    }
+    let draws: Vec<F> = draws.chunks_exact(24).map(field).collect();
+    let mut selected = stratify(27, 17, &index_words[..27]);
+    selected.sort_unstable();
+    selected.dedup();
+    Ok(Tape {
+        meta,
+        ood: vec![(draws[9], EXIT.low)],
+        selected,
+        low: draws[11..17].to_vec(),
+        depth: 17,
+    })
 }
 
 #[cfg(all(test, workshop_p3, p3_salted, p3_folded, p3_rate8))]
@@ -1111,14 +1252,17 @@ mod tests {
         fn v(&self) -> &[F] {
             &self.m[24..]
         }
-        fn high(&self) -> Vec<Vec<K>> {
-            high(
-                self.v(),
+        fn tape(&self) -> Tape {
+            s03_tape(
+                self.m.clone(),
                 &self.draws,
                 &self.indices,
                 self.sizes.0,
                 self.sizes.1,
             )
+        }
+        fn high(&self) -> Vec<Vec<K>> {
+            high(&S03, &self.tape())
         }
         fn folds(&self) -> Vec<F> {
             let d = &self.draws;
@@ -1339,13 +1483,19 @@ mod tests {
             for (&i, &val) in free.iter().zip(&x[L..width]) {
                 d[i] += val;
             }
-            let sparse = wire_coefficients(&self.plan, &self.m);
+            let forms = |emit: &mut dyn FnMut(usize, usize, &[Term])| {
+                self.plan.forms(&[0; 44], |i, side, _, terms| emit(i, side, terms))
+            };
+            let sparse = wire_coefficients(&S03, &forms, &self.m);
             let mut ws = vec![sparse.folded(v)];
             for i in 0..16 {
                 ws.push(collapse(&ws[i], v[6 + i]));
             }
             let first = expand(&eq(&folds[..4]));
-            let coeffs = solve(filtered(&d, &ws, v, &first, &sparse).unwrap(), target);
+            let coeffs = solve(
+                filtered(&S03, &d, &ws, v, &first, &sparse).unwrap(),
+                target,
+            );
             let mut low: Vec<Vec<_>> = first.iter().map(|r| r[4..].to_vec()).collect();
             let lp = reduce(&mut low);
             let mut e = vec![O; L];
