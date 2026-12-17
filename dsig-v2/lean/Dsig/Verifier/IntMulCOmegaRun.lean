@@ -486,4 +486,151 @@ theorem weightsC (g j : Nat) (hg : g < (decode env.w).G) (hj : j < ((decode env.
 
 end Weights
 
+/-! ## One run's gather -/
+
+section Gather
+
+variable {F : Type} [LawfulIntegralDomain F] [DecidableEq F] {env : Env F} (hW : WordsOk env.w)
+  {y : LeafC F} {η : F} {θ ρw : List F} {thN epN rwN r2N wcN : Nat} {lp0 lp1 : Nat → Nat}
+  (t : Tok env) (hR : Reads env y η θ ρw thN epN rwN r2N wcN lp0 lp1 t.s) (hL : t.s.length < 2 ^ 41)
+include hW hR hL
+
+/-- **One run's gather**: with the run's weights pushed after `pre`, `gatherListed` or
+`gatherStrided` (by the group's kind) pushes run `r` of group `g`'s part of `Ω~(ρ_w)`, `runVal`,
+the row point read at `xN`. -/
+theorem gather_eq (g r : Nat) (hg : g < (decode env.w).G) (hr : r < ((decode env.w).grp g).M)
+    (pre : List F) (hpre : pre.length ≤ 2 ^ 13) (xN wbN : Nat) (hwb : wbN = t.s.length + pre.length)
+    (hx : xN + (decode env.w).n ≤ t.s.length) (hxv : vec t.s xN (decode env.w).n = (decode env.w).segPts y g r) :
+    (if IntMulC.kindOf (Model env) (IntMulC.grp (Model env) (UInt64.ofNat g)) == 0 then
+      IntMulC.gatherListed (H := Model env)
+        (St.mk (t.s ++ pre ++ (List.range (((decode env.w).grp g).W r)).map (wts env y η θ g r)) t.d t.ok)
+        (UInt64.ofNat rwN) (IntMulC.mOf (Model env)) (UInt64.ofNat xN) (IntMulC.nOf (Model env))
+        (IntMulC.cntOf (Model env) (IntMulC.grp (Model env) (UInt64.ofNat g)))
+        (IntMulC.atOf (Model env) (IntMulC.grp (Model env) (UInt64.ofNat g)))
+        (IntMulC.rowW (Model env) (IntMulC.grp (Model env) (UInt64.ofNat g)))
+        (UInt64.ofNat (runOff env.w (grpAt env.w g) r)) (UInt64.ofNat (((decode env.w).grp g).W r)) (UInt64.ofNat wbN)
+    else
+      IntMulC.gatherStrided (H := Model env)
+        (St.mk (t.s ++ pre ++ (List.range (((decode env.w).grp g).W r)).map (wts env y η θ g r)) t.d t.ok)
+        (UInt64.ofNat rwN) (IntMulC.mOf (Model env))
+        (IntMulC.sOf (Model env) (IntMulC.grp (Model env) (UInt64.ofNat g)))
+        (IntMulC.iOf (Model env) (IntMulC.grp (Model env) (UInt64.ofNat g)))
+        (IntMulC.hiOf (Model env) (IntMulC.grp (Model env) (UInt64.ofNat g)))
+        (UInt64.ofNat xN) (IntMulC.nOf (Model env))
+        (IntMulC.pOf (Model env) (IntMulC.grp (Model env) (UInt64.ofNat g)))
+        (IntMulC.atOf (Model env) (IntMulC.grp (Model env) (UInt64.ofNat g)))
+        (IntMulC.rowW (Model env) (IntMulC.grp (Model env) (UInt64.ofNat g)))
+        (UInt64.ofNat (runOff env.w (grpAt env.w g) r)) (UInt64.ofNat (((decode env.w).grp g).W r)) (UInt64.ofNat wbN))
+    = St.mk (t.s ++ pre ++ (List.range (((decode env.w).grp g).W r)).map (wts env y η θ g r)
+        ++ [runVal (decode env.w) env.g y η θ ρw g r]) t.d t.ok := by
+  have hG := hg; rw [decode_G] at hG
+  have hO := grpOk hW g hg
+  have hRec := recOk hW g hg
+  have hrow := rowW_lt env.w _ hRec
+  have hMr : r < 2 * wd env.w (grpAt env.w g + 1) + wd env.w (grpAt env.w g + 2) := by
+    unfold Shape.M at hr; rwa [K_g hW g hg, J_g hW g hg] at hr
+  have hle := runOff_le env.w _ r hMr
+  have hWr : ((decode env.w).grp g).W r = IntMulCDyn.wordsOf (runBits env.w (grpAt env.w g) r) := by
+    unfold Shape.W; rw [decode_grp _ g hG, shape_bits]; rfl
+  have hWb : ((decode env.w).grp g).W r ≤ 65 := by
+    rw [hWr]; exact wordsOf_le _ (by
+      rcases run_cases _ _ r hMr with ⟨k, hk, rfl⟩ | ⟨k, hk, rfl⟩ | ⟨j, hj, rfl⟩
+      · rw [runBits_a _ _ k hk]; have := hRec.la k hk; omega
+      · rw [runBits_b _ _ k hk]; have := hRec.lb k hk; omega
+      · rw [runBits_c _ _ j hj]; exact hRec.lc j hj)
+  have hn := n_le hW; have hm := m_le hW
+  have hrw := hR.rw
+  have hcnt : ((decode env.w).grp g).count = wd env.w (grpAt env.w g) := by rw [decode_grp _ g hG]; rfl
+  have hrd : ((decode env.w).grp g).rd r = rdAt env.w (grpAt env.w g) r := by rw [decode_grp _ g hG]; rfl
+  -- the weights, read at `wbN + u`
+  have hwts : ∀ u, u < ((decode env.w).grp g).W r →
+      (t.s ++ pre ++ (List.range (((decode env.w).grp g).W r)).map (wts env y η θ g r)).getD (wbN + u) zero
+        = wts env y η θ g r u := fun u hu => by
+    rw [hwb, show t.s.length + pre.length + u = (t.s ++ pre).length + u by simp, getD_mid,
+      IntMulCSound.getD_range_map _ _ _ hu]
+  have hvx : vec (t.s ++ pre ++ (List.range (((decode env.w).grp g).W r)).map (wts env y η θ g r)) xN (decode env.w).n
+      = (decode env.w).segPts y g r := by rw [List.append_assoc, vec_left _ _ _ _ hx, hxv]
+  have hvr : vec (t.s ++ pre ++ (List.range (((decode env.w).grp g).W r)).map (wts env y η θ g r)) rwN (decode env.w).m
+      = ρw := by rw [List.append_assoc, vec_left _ _ _ _ hrw.1, hrw.2]
+  have hwl := wd_lt env.w (grpAt env.w g)
+  rw [grp_at, kindOf_at, cntOf_at, atOf_at, rowW_at _ hRec, mOf_eq, nOf_eq]
+  rcases hO.rows with ⟨hk, hc, ha0, hrd'⟩ | ⟨hk, hs, hin, hsi, hP, hc, hhi, ha0, hP20, hrd'⟩
+  · rw [hk, if_pos (by rfl), gatherListed_eq _ _ _ _ _ _ _ _ _ _ _ (by rw [u_ofNat (by omega), u_ofNat (by omega)]; omega)]
+    simp (disch := omega) only [u_ofNat]
+    congr 3
+    unfold runVal
+    rw [hcnt]
+    apply sumTo_congr
+    intro u hu
+    rw [hwts u hu, hvx, hvr]
+    congr 1
+    apply sumTo_congr
+    intro x hx'
+    have := Nat.mul_le_mul_right (rowW env.w (grpAt env.w g)) (show x + 1 ≤ wd env.w (grpAt env.w g) from hx')
+    rw [Nat.add_mul, Nat.one_mul] at this
+    rw [← UInt64.ofNat_mul, ← UInt64.ofNat_add, ← UInt64.ofNat_add, ← UInt64.ofNat_add, hrd]
+    unfold rdAt
+    rw [if_pos hk, ← Nat.add_assoc]
+    rfl
+  · have hn0 : wd env.w 0 ≤ 40 := hn
+    have hm0 : wd env.w 1 ≤ 40 := hm
+    have hmm : (decode env.w).m = wd env.w 1 := rfl
+    have hnn : (decode env.w).n = wd env.w 0 := rfl
+    have w4 := wd_lt env.w (grpAt env.w g + 4); have w5 := wd_lt env.w (grpAt env.w g + 5)
+    have w6 := wd_lt env.w (grpAt env.w g + 6); have w7 := wd_lt env.w (grpAt env.w g + 7)
+    have w8 := wd_lt env.w (grpAt env.w g + 8)
+    have hP' : wd env.w (grpAt env.w g + 8) ≤ 2 ^ 20 := by omega
+    have hi2 : 2 ^ wd env.w (grpAt env.w g + 6) ≤ 2 ^ 40 := Nat.pow_le_pow_right (by omega) (by omega)
+    have hPi := Nat.mul_le_mul hP' hi2
+    have hrw' := Nat.mul_le_mul_right (rowW env.w (grpAt env.w g)) hP'
+    have htm : ∀ p, p < wd env.w (grpAt env.w g + 8) → ∀ u, u < ((decode env.w).grp g).W r →
+        tmpl env (UInt64.ofNat (wd env.w (grpAt env.w g + 4))) (UInt64.ofNat (rowW env.w (grpAt env.w g)))
+          (UInt64.ofNat (runOff env.w (grpAt env.w g) r)) p u
+          = wd env.w (wd env.w (grpAt env.w g + 4) + (p * rowW env.w (grpAt env.w g) + (runOff env.w (grpAt env.w g) r + u))) := by
+      intro p hp u hu
+      have := Nat.mul_le_mul_right (rowW env.w (grpAt env.w g)) (show p + 1 ≤ wd env.w (grpAt env.w g + 8) from hp)
+      rw [Nat.add_mul, Nat.one_mul] at this
+      unfold tmpl
+      rw [← UInt64.ofNat_mul, ← UInt64.ofNat_add, ← UInt64.ofNat_add, ← UInt64.ofNat_add,
+        show wd env.w (grpAt env.w g + 4) + p * rowW env.w (grpAt env.w g) + runOff env.w (grpAt env.w g) r + u
+          = wd env.w (grpAt env.w g + 4) + (p * rowW env.w (grpAt env.w g) + (runOff env.w (grpAt env.w g) r + u)) by omega]
+      rfl
+    rw [hk, if_neg (by decide), sOf_at, iOf_at, hiOf_at, pOf_at,
+      gatherStrided_rows _ _ _ _ _ _ _ _ _ _ _ _ _ _
+        (by rw [u_ofNat (by omega), u_ofNat (by omega), u_ofNat (by omega)]; omega)
+        (by rw [u_ofNat (by omega), u_ofNat (by omega)]; omega)
+        (by rw [u_ofNat (by omega), u_ofNat (by omega)]; omega)
+        (by rw [u_ofNat (by omega), u_ofNat (by omega)]; omega)
+        (by rw [u_ofNat (by omega), u_ofNat (by omega)]; omega)
+        (by
+          intro p hp u hu
+          rw [u_ofNat (by omega)] at hp; rw [u_ofNat (by omega)] at hu
+          rw [htm p hp u hu, u_ofNat (by omega)]
+          have := Nat.mul_le_mul_right (rowW env.w (grpAt env.w g)) (show p + 1 ≤ wd env.w (grpAt env.w g + 8) from hp)
+          rw [Nat.add_mul, Nat.one_mul] at this
+          exact hrd' _ (by omega))]
+    simp (disch := omega) only [u_ofNat]
+    congr 3
+    unfold runVal
+    rw [hcnt, hc, Nat.mul_comm (wd env.w (grpAt env.w g + 8)), hvx, hvr]
+    simp only [sumTo_split, ← sumTo_mul_left']
+    conv => rhs; rw [sumTo_comm]
+    apply sumTo_congr
+    intro p hp
+    conv => rhs; rw [sumTo_comm]
+    apply sumTo_congr
+    intro x hx'
+    apply sumTo_congr
+    intro u hu
+    rw [hwts u hu, htm p hp u hu, hrd]
+    unfold rdAt
+    rw [if_neg (by omega)]
+    dsimp only
+    rw [Nat.add_mul_mod_self_left, Nat.mod_eq_of_lt hx', Nat.add_mul_div_left _ _ (Nat.two_pow_pos _),
+      Nat.div_eq_of_lt hx', Nat.zero_add, Nat.mul_comm p, Nat.add_comm (2 ^ _ * p) x,
+      ← mul_assoc, mul_comm (eqTab _ _) (wts env y η θ g r u), mul_assoc, ← Nat.add_assoc]
+    rfl
+
+end Gather
+
 end Dsig.Verifier.IntMulCOmegaRun
