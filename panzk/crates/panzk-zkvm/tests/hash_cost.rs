@@ -20,9 +20,15 @@
 //!   `hidden_tests` run it, for `Variant::TurboShake12` and `Variant::Keccak24`. Committed bits are
 //!   the segment, `2 x 2048` per permutation.
 //!
-//! A case for a dedicated coprocessor goes beside the generic one: a function `blake3_after(n) ->
-//! Cost` next to [`blake3_before`], called from the same test over the same [`SIZES`] and printed by
-//! [`report`] with mode `after`.
+//! * After: `ArxCo` (`dsig_slab::arx`) on its own segment of `N` runs of the Lean-emitted
+//!   add-rotate-xor program of the compression (`dsig-slab/descriptors/{blake3,sha256,sha512}_compress.arxp`,
+//!   Lean `Blake3Arx.prog_eval`, `Sha256Arx.prog_eval`, `Sha512Arx.prog_eval`), under the same
+//!   hiding run as `KeccakCo`, on random inputs; run 0 hashes the same known message as the
+//!   circuits' compression 0, checked against the same references. Committed bits are the segment:
+//!   per run, the inputs, carries, AND values and outputs padded to a power of two.
+//!
+//! Each hash has one function per mode (`blake3_before` and `blake3_after`, ...), called from the
+//! same test over the same sizes and printed by [`report`].
 //!
 //! The circuits are tens of megabytes and are not committed. On a quiet machine:
 //!
@@ -37,14 +43,20 @@ use std::time::Instant;
 use dsig_binfield::{BinTranscript, BinZkProfile};
 use dsig_field::rng::XofRng;
 use dsig_slab::Layout;
+use dsig_slab::arx::{ArxCo, ArxProgram};
 use dsig_slab::hidden::{Coprocessor, HiddenProof};
-use dsig_slab::keccak::{GkrProof, KeccakCo, Variant};
+use dsig_slab::keccak::{KeccakCo, Variant};
 use dsig_slab::slab_circuit::{LoadedSlabCircuit, prove_slab_circuit, verify_slab_circuit};
 use dsig_slab::zk::{ZkSlabError, ZkSlabProver, ZkSlabVerifier, ZkUniformOpening};
 use panzk_zkvm::simd_jit::CompiledWordWitness;
 
 /// Compressions per proof.
 const SIZES: [usize; 3] = [16, 64, 256];
+/// Runs per proof of the BLAKE3 coprocessor, one size beyond the circuits'.
+const BLAKE3_AFTER_SIZES: [usize; 4] = [16, 64, 256, 1024];
+const BLAKE3_ARXP: &[u8] = include_bytes!("../../../../dsig-v2/crates/dsig-slab/descriptors/blake3_compress.arxp");
+const SHA256_ARXP: &[u8] = include_bytes!("../../../../dsig-v2/crates/dsig-slab/descriptors/sha256_compress.arxp");
+const SHA512_ARXP: &[u8] = include_bytes!("../../../../dsig-v2/crates/dsig-slab/descriptors/sha512_compress.arxp");
 /// Provings per size; the best time is reported.
 const REPS: usize = 3;
 const PROFILE: BinZkProfile = BinZkProfile::Everyday80;
@@ -221,14 +233,17 @@ fn sha512_before(n: usize) -> Cost {
     cost
 }
 
-/// Commit, run `KeccakCo` hidden and open, retrying on the general-position check.
-fn prove_keccak(
+/// Commit, run `co` hidden and open, retrying on the general-position check.
+fn prove_hidden<C: Coprocessor>(
     layout: &Layout,
     words: &[u64],
     shapes: &[Vec<Vec<usize>>],
-    co: &KeccakCo,
+    co: &C,
     rng: &mut XofRng,
-) -> (HiddenProof<GkrProof>, ZkUniformOpening) {
+) -> (HiddenProof<C::Proof>, ZkUniformOpening)
+where
+    C::Error: std::fmt::Debug,
+{
     for _ in 0..16 {
         let mut t = BinTranscript::new(CONTEXT);
         let mut p = ZkSlabProver::commit_uniform(layout.clone(), words, shapes, CONTEXT, PROFILE, rng, &mut t).unwrap();
@@ -240,6 +255,48 @@ fn prove_keccak(
         }
     }
     panic!("general-position retries exhausted");
+}
+
+/// Prove and verify `co`, the only coprocessor of `layout`, on `words` in the hiding mode; best
+/// of [`REPS`]. Committed bits are the whole table.
+fn hidden_cost<C: Coprocessor>(
+    layout: &Layout,
+    words: &[u64],
+    co: &C,
+    n: usize,
+    witness_ms: f64,
+    inner_bytes: impl Fn(&C::Proof) -> usize,
+) -> Cost
+where
+    C::Error: std::fmt::Debug,
+{
+    let shapes = vec![co.hidden_shape(layout).mask_shape()];
+    let mut rng = XofRng::from_seed([0x4C; 32]);
+    let mut prove_ms = f64::MAX;
+    let mut verify_ms = f64::MAX;
+    let mut proof_bytes = 0;
+    for _ in 0..REPS {
+        let t = Instant::now();
+        let (proof, opening) = prove_hidden(layout, words, &shapes, co, &mut rng);
+        prove_ms = prove_ms.min(t.elapsed().as_secs_f64() * 1e3);
+        let t = Instant::now();
+        let mut vt = BinTranscript::new(CONTEXT);
+        let mut v = ZkSlabVerifier::new_uniform(layout.clone(), &shapes, &opening, CONTEXT, PROFILE, &mut vt).unwrap();
+        v.run_hidden(co, &proof, &mut vt).unwrap();
+        v.finish_uniform(&opening, &mut vt).unwrap();
+        verify_ms = verify_ms.min(t.elapsed().as_secs_f64() * 1e3);
+        proof_bytes = inner_bytes(proof.inner()) + proof.added_bytes() + opening.byte_len();
+    }
+    Cost {
+        n,
+        prove_ms,
+        verify_ms,
+        proof_bytes,
+        committed_bits: layout.words() * 64,
+        rows: None,
+        table_bits: layout.bit_vars(),
+        witness_ms,
+    }
 }
 
 /// `KeccakCo` on a segment of `n` permutations of random states.
@@ -265,33 +322,78 @@ fn keccak_before(variant: Variant, n: usize) -> Cost {
         words[range.start + half + i * stride..][..25].copy_from_slice(&state);
     }
     let witness_ms = t.elapsed().as_secs_f64() * 1e3;
-    let shapes = vec![co.hidden_shape(&layout).mask_shape()];
+    hidden_cost(&layout, &words, &co, n, witness_ms, |p| p.to_bytes().len())
+}
 
-    let mut prove_ms = f64::MAX;
-    let mut verify_ms = f64::MAX;
-    let mut proof_bytes = 0;
-    for _ in 0..REPS {
-        let t = Instant::now();
-        let (proof, opening) = prove_keccak(&layout, &words, &shapes, &co, &mut rng);
-        prove_ms = prove_ms.min(t.elapsed().as_secs_f64() * 1e3);
-        let t = Instant::now();
-        let mut vt = BinTranscript::new(CONTEXT);
-        let mut v = ZkSlabVerifier::new_uniform(layout.clone(), &shapes, &opening, CONTEXT, PROFILE, &mut vt).unwrap();
-        v.run_hidden(&co, &proof, &mut vt).unwrap();
-        v.finish_uniform(&opening, &mut vt).unwrap();
-        verify_ms = verify_ms.min(t.elapsed().as_secs_f64() * 1e3);
-        proof_bytes = proof.inner().to_bytes().len() + proof.added_bytes() + opening.byte_len();
-    }
-    Cost {
-        n,
-        prove_ms,
-        verify_ms,
-        proof_bytes,
-        committed_bits: range.len() * 64,
-        rows: None,
-        table_bits: layout.bit_vars(),
-        witness_ms,
-    }
+/// `ArxCo` on a segment of `n` runs of `program`: run 0 on `first`, the others on random inputs.
+/// Returns the cost and run 0's outputs.
+fn arx_after(program: &[u8], n: usize, first: &[u64]) -> (Cost, Vec<u64>) {
+    let p = ArxProgram::from_bytes(program).unwrap();
+    let layout = Layout::new(&[("arx", ArxCo::vars(&p, n))]).unwrap();
+    let co = ArxCo::new(&p, layout.id("arx").unwrap(), n).unwrap();
+    let mask = if p.width == 64 { u64::MAX } else { (1u64 << p.width) - 1 };
+    let mut rng = XofRng::from_seed([0x41; 32]);
+    let mut inputs: Vec<Vec<u64>> = (0..n).map(|_| (0..p.inputs).map(|_| rng.next_u64() & mask).collect()).collect();
+    inputs[0] = first.to_vec();
+    let mut words = vec![0u64; layout.words()];
+    let t = Instant::now();
+    co.fill(&layout, &inputs, &mut words);
+    let witness_ms = t.elapsed().as_secs_f64() * 1e3;
+    let out = p.outputs_of(first);
+    (hidden_cost(&layout, &words, &co, n, witness_ms, |proof| proof.to_bytes().len()), out)
+}
+
+/// BLAKE3 IV words.
+const BLAKE3_IV: [u64; 8] = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];
+
+/// `blake3_compress.arxp` per compression; run 0 is the root chunk of the 64 bytes `0 .. 63`
+/// (chaining value, block, counter low and high, block length, flags).
+fn blake3_after(n: usize) -> Cost {
+    let message: Vec<u8> = (0u8..64).collect();
+    let mut first = BLAKE3_IV.to_vec();
+    first.extend(message.chunks(4).map(|c| u32::from_le_bytes(c.try_into().unwrap()) as u64));
+    first.extend([0, 0, 64, 1 | 2 | 8]);
+    let (cost, out) = arx_after(BLAKE3_ARXP, n, &first);
+    let words: Vec<u64> =
+        blake3::hash(&message).as_bytes().chunks(4).map(|c| u32::from_le_bytes(c.try_into().unwrap()) as u64).collect();
+    assert_eq!(out[..8], words[..], "BLAKE3 of 0..63");
+    cost
+}
+
+/// The initial hash value `h0`, then the block of `"abc"` padded, as words of `bytes_per_word` bytes.
+fn abc_inputs(h0: &str, bytes_per_word: usize) -> Vec<u64> {
+    let mut v = be_words(h0, bytes_per_word);
+    v.push(0x6162_6380u64 << (8 * (bytes_per_word - 4)));
+    v.extend([0u64; 14]);
+    v.push(0x18);
+    v
+}
+
+/// `sha256_compress.arxp` per compression; run 0 is SHA-256 of `"abc"`.
+fn sha256_after(n: usize) -> Cost {
+    let first = abc_inputs("6a09e667bb67ae853c6ef372a54ff53a510e527f9b05688c1f83d9ab5be0cd19", 4);
+    let (cost, out) = arx_after(SHA256_ARXP, n, &first);
+    assert_eq!(out, be_words("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", 4));
+    cost
+}
+
+/// `sha512_compress.arxp` per compression; run 0 is SHA-512 of `"abc"`.
+fn sha512_after(n: usize) -> Cost {
+    let first = abc_inputs(
+        "6a09e667f3bcc908bb67ae8584caa73b3c6ef372fe94f82ba54ff53a5f1d36f1\
+         510e527fade682d19b05688c2b3e6c1f1f83d9abfb41bd6b5be0cd19137e2179",
+        8,
+    );
+    let (cost, out) = arx_after(SHA512_ARXP, n, &first);
+    assert_eq!(
+        out,
+        be_words(
+            "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a\
+             2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f",
+            8
+        )
+    );
+    cost
 }
 
 #[test]
@@ -299,6 +401,8 @@ fn keccak_before(variant: Variant, n: usize) -> Cost {
 fn blake3_compression() {
     let before: Vec<Cost> = SIZES.iter().map(|&n| blake3_before(n)).collect();
     report("BLAKE3", "before (Blake3Slab.compressRows)", &before);
+    let after: Vec<Cost> = BLAKE3_AFTER_SIZES.iter().map(|&n| blake3_after(n)).collect();
+    report("BLAKE3", "after (ArxCo blake3_compress.arxp)", &after);
 }
 
 #[test]
@@ -306,6 +410,8 @@ fn blake3_compression() {
 fn sha256_compression() {
     let before: Vec<Cost> = SIZES.iter().map(|&n| sha256_before(n)).collect();
     report("SHA-256", "before (Sha256Slab.compressRows)", &before);
+    let after: Vec<Cost> = SIZES.iter().map(|&n| sha256_after(n)).collect();
+    report("SHA-256", "after (ArxCo sha256_compress.arxp)", &after);
 }
 
 #[test]
@@ -313,6 +419,8 @@ fn sha256_compression() {
 fn sha512_compression() {
     let before: Vec<Cost> = SIZES.iter().map(|&n| sha512_before(n)).collect();
     report("SHA-512", "before (WordProg Sha512.compressProg)", &before);
+    let after: Vec<Cost> = SIZES.iter().map(|&n| sha512_after(n)).collect();
+    report("SHA-512", "after (ArxCo sha512_compress.arxp)", &after);
 }
 
 #[test]
