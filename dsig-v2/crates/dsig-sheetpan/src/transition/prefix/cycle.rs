@@ -12,15 +12,8 @@ use crate::unified::Powers;
 use dsig_binfield::{BinExt as E, GF2_64};
 
 const WIDTH: usize = 224;
-const SELECT: usize = WIDTH - 3;
 const B: usize = WIDTH - 2;
 const S: usize = WIDTH - 1;
-const TAPS: usize = SELECT - 37;
-// See docs/notes/cycle-degree.md. Independent power coordinates
-// bound the widest term by 1 + 7 + 28 + 43 = 79 over a 27-variable
-// table, and by 80 over a 28-variable one, whose weight has one more
-// table coordinate.
-const DEGREE: usize = 80;
 
 /// The table every key of a registration is proved over.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -40,21 +33,81 @@ impl Size {
         }
     }
 }
+
+/// What the keys of a registration are: a leaf and a Step (a chain), or
+/// a leaf, a Step and a Join (a tree). A tree statement also carries the
+/// Join key digest, and its fresh claims have two selector coordinates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Form {
+    pub tree: bool,
+}
+
+impl Form {
+    /// The selector coordinate that is one at a Step child.
+    const fn lo(self) -> usize {
+        if self.tree { WIDTH - 4 } else { WIDTH - 3 }
+    }
+    /// The selector coordinate that is one at a Join child.
+    const fn hi(self) -> Option<usize> {
+        if self.tree { Some(WIDTH - 3) } else { None }
+    }
+    // The three power ladders (7, 15 and 15 fields) end at the selectors.
+    const fn taps(self) -> usize {
+        self.lo() - 37
+    }
+    // The kind word, the carried key digests and five size words.
+    const fn head(self) -> usize {
+        1 + 7 + if self.tree { 7 } else { 0 } + 5
+    }
+    /// Statement words after the program's: the head and the carried
+    /// line claim.
+    pub(super) const fn extra(self) -> usize {
+        self.head() + 5 * WIDTH
+    }
+    // See docs/notes/cycle-degree.md. Independent power coordinates
+    // bound the widest term of a chain by 1 + 7 + 28 + 43 = 79 over a
+    // 27-variable table and by 80 over a 28-variable one, whose weight has
+    // one more table coordinate. A tree blends three keys with two
+    // selectors, one degree more: 81, the degree
+    // `PanZk.Zkvm.CycleSound.budget` charges.
+    const fn degree(self) -> usize {
+        if self.tree { 81 } else { 80 }
+    }
+    /// The gate of a key with `children` children.
+    pub(super) fn gate(self, children: usize) -> ck::Gate {
+        match (self.tree, children) {
+            (false, _) => ck::Gate::Chain,
+            (true, 2) => ck::Gate::Join,
+            (true, _) => ck::Gate::Step,
+        }
+    }
+}
+
 type Quotient<'a> = dyn Fn(&[E], &[E], &mut [E]) -> Result<(), String> + 'a;
-/// The kind word, the Step key digest, five size words and the carried
-/// line claim.
-pub(super) const EXTRA: usize = 1 + 7 + 5 + 5 * WIDTH;
 const WIRE: &[u8; 4] = b"SCYC";
 pub type Count = [u64; 5];
-pub(super) const SEGMENTS: [(&str, usize); 3] = [
-    ("counter", ck::VARS),
-    ("line", gate::VARS),
-    ("pin", pin_gate::VARS),
-];
-/// The registered program and where its first state comes from.
+/// The line segment of the fold of a Join's two folded claims.
+pub(super) const MERGE: &str = "line2";
+
+/// The registered programs: the Step's, and the Join's in a tree.
+#[derive(Clone, Copy)]
+pub(super) struct Programs<'a> {
+    pub step: &'a Program,
+    pub join: Option<&'a Program>,
+}
+
+impl Programs<'_> {
+    pub(super) fn form(&self) -> Form {
+        Form {
+            tree: self.join.is_some(),
+        }
+    }
+}
+
+/// The registered programs and where the first state comes from.
 #[derive(Clone, Copy)]
 pub(super) struct Work<'a> {
-    pub program: &'a Program,
+    pub programs: Programs<'a>,
     pub start: &'a Start,
     pub tip_pin: usize,
 }
@@ -62,38 +115,66 @@ pub(super) struct Work<'a> {
 pub(super) enum Phase<'a> {
     Plain,
     Base([u8; 50], Work<'a>),
-    Step(Job<'a>),
+    Node(Job<'a>),
 }
+/// A Step (one child) or a Join (two).
 #[derive(Clone, Copy)]
 pub(super) struct Job<'a> {
     pub base: [u8; 50],
     pub step: [u8; 50],
-    /// The child's kind word: `cycle_key::LEAF` or `cycle_key::STEP`.
-    pub kind: u64,
-    pub old: Count,
+    /// Read only in a tree.
+    pub join: [u8; 50],
+    /// Each child's kind word and size.
+    pub children: &'a [(u64, Count)],
     maps: Option<&'a Maps>,
     quotient: Option<&'a Quotient<'a>>,
-    pub program: &'a Program,
+    pub programs: Programs<'a>,
     /// Absent while registering. The key does not depend on it.
     pub witness: Option<&'a [u64]>,
 }
-impl Phase<'_> {
-    pub(super) fn program(&self) -> Option<&Program> {
+impl<'a> Job<'a> {
+    pub(super) fn form(&self) -> Form {
+        self.programs.form()
+    }
+    pub(super) fn gate(&self) -> ck::Gate {
+        self.form().gate(self.children.len())
+    }
+    /// The program this key applies.
+    pub(super) fn program(&self) -> &'a Program {
+        match (self.gate(), self.programs.join) {
+            (ck::Gate::Join, Some(join)) => join,
+            _ => self.programs.step,
+        }
+    }
+    // The digest a child of kind `kind` is verified under.
+    fn digest(&self, kind: u64) -> [u8; 50] {
+        match kind {
+            ck::LEAF => self.base,
+            ck::STEP => self.step,
+            _ => self.join,
+        }
+    }
+}
+impl<'a> Phase<'a> {
+    pub(super) fn programs(&self) -> Option<Programs<'a>> {
         match self {
             Phase::Plain => None,
-            Phase::Base(_, work) => Some(work.program),
-            Phase::Step(job) => Some(job.program),
+            Phase::Base(_, work) => Some(work.programs),
+            Phase::Node(job) => Some(job.programs),
         }
     }
 }
 struct Maps {
+    form: Form,
     base: Key,
     step: Key,
+    join: Option<Key>,
     shape: Shape,
     q: Query,
     taps: [usize; 3],
     base_id: [u8; 50],
     step_id: [u8; 50],
+    join_id: [u8; 50],
 }
 fn digest_words(id: &[u8; 50]) -> [u64; 7] {
     let mut out = [0; 7];
@@ -132,21 +213,39 @@ impl Maps {
                 .as_ref()
                 .is_none_or(|f| f.final_vars != 10 || f.d_final() != 13)
         {
-            return Err("outside compact line degree budget".into());
+            return Err(format!(
+                "outside compact line degree budget: links {}, regions {}, outer {}",
+                r + l + p,
+                spec.word_regions.len() + spec.binext_regions.len(),
+                spec.max_outer_vars()
+            ));
         }
         Ok(())
     }
     fn power(&self, x: &[E]) -> Powers {
         let [a, z, q] = self.taps;
+        let taps = self.form.taps();
         let ladder = |i: usize, base: usize| {
             core::array::from_fn(|k| if k == 0 { x[i] } else { x[base + k - 1] })
         };
         Powers {
-            alpha: core::array::from_fn(|k| if k == 0 { x[a] } else { x[TAPS + k - 1] }),
-            zeta: ladder(z, TAPS + 7),
-            squeeze: ladder(q, TAPS + 22),
+            alpha: core::array::from_fn(|k| if k == 0 { x[a] } else { x[taps + k - 1] }),
+            zeta: ladder(z, taps + 7),
+            squeeze: ladder(q, taps + 22),
         }
     }
+    // The registered key of a receipt or child of kind `kind`.
+    fn key(&self, kind: u64) -> Option<(&Key, [u8; 50])> {
+        match kind {
+            ck::LEAF => Some((&self.base, self.base_id)),
+            ck::STEP => Some((&self.step, self.step_id)),
+            ck::JOIN => self.join.as_ref().map(|k| (k, self.join_id)),
+            _ => None,
+        }
+    }
+    /// The registered line polynomial: each key's weight plus `b` times
+    /// its correction, blended by the selector coordinates. It is
+    /// `CycleSound.Keys.maps` of the two or three keys.
     fn at(&self, x: &[E]) -> Result<E, String> {
         if x.len() != S {
             return Err("cycle point length".into());
@@ -164,15 +263,27 @@ impl Maps {
             Ok(w ^ x[B] * a)
         };
         let a = value(&self.base, self.base_id)?;
-        Ok(a ^ x[SELECT] * (a ^ value(&self.step, self.step_id)?))
+        let mut v = a ^ x[self.form.lo()] * (a ^ value(&self.step, self.step_id)?);
+        if let (Some(hi), Some(join)) = (self.form.hi(), &self.join) {
+            v = v ^ x[hi] * (v ^ value(join, self.join_id)?);
+        }
+        Ok(v)
     }
 }
 
+/// The head and neutral carry of a leaf statement: kind zero, the Step
+/// digest `step` (and the Join digest of a tree), size zero.
 pub(super) fn base_bind(
     a: &mut successor::Assembly,
     public: &mut Vec<u64>,
     step: &[u8; 50],
+    join: Option<&[u8; 50]>,
 ) -> Result<(), String> {
+    let form = Form {
+        tree: join.is_some(),
+    };
+    // A leaf runs no gate. It keeps its head where a Step's gate has it.
+    let gate = form.gate(1);
     let layout = &a.key.layout;
     let spec = &mut a.key.spec;
     let counter = layout.id("counter").unwrap();
@@ -180,14 +291,18 @@ pub(super) fn base_bind(
     let at = layout.word_range(counter).start;
     a.words[at..at + 7].copy_from_slice(&digest_words(step));
     // A leaf publishes kind zero and size zero.
-    spec.dynamic_positions.push(at + ck::ONE_WORD);
+    spec.dynamic_positions.push(at + gate.kind_word());
     spec.dynamic_positions.extend(at..at + 7);
-    let new_word = ck::NEW_WORD;
+    if let (Some(join), Some(word)) = (join, gate.join_word()) {
+        a.words[at + word..at + word + 7].copy_from_slice(&digest_words(join));
+        spec.dynamic_positions.extend(at + word..at + word + 7);
+    }
+    let new_word = gate.new_word();
     let count_words = 5;
     spec.dynamic_positions
         .extend(at + new_word..at + new_word + count_words);
-    let mut first = StructWordRegion::new(counter, 0, ck::VARS - 6);
-    first.push_xor(0, 1, W::same(ck::ONE_WORD as u32));
+    let mut first = StructWordRegion::new(counter, 0, gate.vars() - 6);
+    first.push_xor(0, 1, W::same(gate.kind_word() as u32));
     for i in 0..count_words {
         first.push_xor(0, 1, W::same((new_word + i) as u32));
     }
@@ -202,9 +317,14 @@ pub(super) fn base_bind(
     }
     public.push(ck::LEAF);
     public.extend(digest_words(step));
+    if let Some(join) = join {
+        public.extend(digest_words(join));
+    }
     public.resize(public.len() + count_words + 5 * WIDTH, 0);
     spec.validate(layout).map_err(reason)
 }
+/// One verified child's line fold: its carried claim `old` with the
+/// fresh claim of its verification.
 pub(super) struct Fold<'a> {
     old: Vec<E>,
     fresh: Vec<E>,
@@ -232,6 +352,19 @@ fn draw(
     });
     rec.challenge_ext().0
 }
+// The claim the line rows compute from two claims, a quotient and the
+// challenge: every field interpolated at `t`, and the answer corrected by
+// t(t + 1) times the quotient at `t`.
+fn folded(old: &[E], fresh: &[E], quotient: &[E], t: E) -> Vec<E> {
+    let mut out: Vec<_> = old
+        .iter()
+        .zip(fresh)
+        .map(|(&a, &b)| a ^ t * (a ^ b))
+        .collect();
+    let value = quotient.iter().rev().fold(E::ZERO, |v, &c| c ^ t * v);
+    out[S] ^= t * (t ^ E::ONE) * value;
+    out
+}
 impl Fold<'_> {
     pub(super) fn record(
         &mut self,
@@ -258,13 +391,10 @@ impl Fold<'_> {
         Ok(())
     }
 
-    pub(super) fn finish(
-        self,
-        a: &mut successor::Assembly,
-        public: &mut Vec<u64>,
-    ) -> Result<(), String> {
+    // The fold's rows and assignment. Returns the folded claim.
+    fn rows(&self, a: &mut successor::Assembly) -> Result<Vec<E>, String> {
         let key = &mut a.key;
-        let out = gate::build(
+        gate::build(
             &key.layout,
             self.line,
             &self.old,
@@ -275,34 +405,132 @@ impl Fold<'_> {
             self.responses[1],
             &mut a.words,
             &mut key.spec,
-        )?;
-        let base = public.len() - EXTRA;
-        let spec = &mut key.spec;
-        if spec.dynamic_positions.len() != public.len() {
-            return Err("child cycle port count".into());
-        }
-        spec.dynamic_positions.truncate(base + 8);
-        public.truncate(base + 8);
-        let counter = key
-            .layout
-            .word_range(key.layout.id("counter").unwrap())
-            .start;
-        // The Step's own kind is the gate's constant one. The child's kind
-        // stays linked to the gate and is no longer published.
-        spec.dynamic_positions[base] = counter + ck::ONE_WORD;
-        public[base] = ck::STEP;
-        for i in 0..5 {
-            spec.dynamic_positions.push(counter + ck::NEW_WORD + i);
-            public.push(a.words[counter + ck::NEW_WORD + i]);
-        }
-        let start = key.layout.word_range(self.line).start + gate::OUT_WORD;
-        for i in 0..WIDTH {
-            spec.dynamic_positions
-                .extend(start + i * 8..start + i * 8 + 5);
-        }
-        encode(public, &out);
-        spec.validate(&key.layout).map_err(reason)
+        )
     }
+}
+
+/// The third fold of a Join: the two children's folded claims, with no
+/// projection of a fresh query. It is the last `Rows` of
+/// `CycleSound.Fork`, at weight the right claim's answer and correction
+/// zero.
+pub(super) struct Merge {
+    left: Vec<E>,
+    right: Vec<E>,
+    quotient: Vec<E>,
+    t: E,
+    line: SegId,
+}
+
+/// Record every fold of a Step or Join after its children's streams: the
+/// left child's projection and fold, the right child's, then the fold of
+/// the two results. This is the coin order of `CycleSound.Residual`.
+pub(super) fn close(
+    job: Job<'_>,
+    layout: &Layout,
+    folds: &mut [Fold<'_>],
+    rec: &mut TranscriptRecorder,
+    dst: &mut Vec<SqueezeDstSpan>,
+) -> Result<Option<Merge>, String> {
+    for fold in folds.iter_mut() {
+        fold.record(rec, dst)?;
+    }
+    let [left, right] = folds else {
+        return Ok(None);
+    };
+    let line = layout.id(MERGE).ok_or("missing merge line")?;
+    let (left, right) = (
+        folded(&left.old, &left.fresh, &left.quotient, left.t),
+        folded(&right.old, &right.fresh, &right.quotient, right.t),
+    );
+    let mut quotient = vec![E::ZERO; job.form().degree() - 1];
+    if let Some(fill) = job.quotient {
+        fill(&left, &right, &mut quotient)?;
+    }
+    rec.absorb_const_header(b"dsig-sheetpan/cycle/merge/v1");
+    rec.absorb_witness_exts(line, gate::OLD_WORD, &left);
+    rec.absorb_witness_exts(line, gate::FRESH_WORD, &right);
+    rec.absorb_witness_exts(line, gate::QUOTIENT_WORD, &quotient);
+    let t = draw(rec, dst, line, gate::T_WORD);
+    Ok(Some(Merge {
+        left,
+        right,
+        quotient,
+        t,
+        line,
+    }))
+}
+
+/// Register the fold rows and publish the head and carry of a Step or
+/// Join statement. `public` holds the first child's pins, with the work
+/// words already replaced by this key's.
+pub(super) fn publish(
+    job: Job<'_>,
+    folds: Vec<Fold<'_>>,
+    merge: Option<Merge>,
+    a: &mut successor::Assembly,
+    public: &mut Vec<u64>,
+) -> Result<(), String> {
+    let (form, gate) = (job.form(), job.gate());
+    let mut lines = vec![];
+    let mut out = vec![];
+    for fold in &folds {
+        out = fold.rows(a)?;
+        lines.push(fold.line);
+    }
+    let mut line = *lines.first().ok_or("a node folds a child")?;
+    if let Some(m) = merge {
+        let key = &mut a.key;
+        out = gate::build(
+            &key.layout,
+            m.line,
+            &m.left,
+            &m.right,
+            &m.quotient,
+            m.t,
+            E::ZERO,
+            m.right[S],
+            &mut a.words,
+            &mut key.spec,
+        )?;
+        // Its two claims are the children's folded claims.
+        for (from, to) in lines.iter().zip([gate::OLD_WORD, gate::FRESH_WORD]) {
+            let pairs: Vec<_> = (0..WIDTH)
+                .flat_map(|j| (0..5).map(move |limb| 8 * j + limb))
+                .map(|w| (gate::OUT_WORD + w, to + w))
+                .collect();
+            copy(&mut key.spec, *from, m.line, &pairs);
+        }
+        line = m.line;
+    }
+    let key = &mut a.key;
+    let base = public.len() - form.extra();
+    let spec = &mut key.spec;
+    if spec.dynamic_positions.len() != public.len() {
+        return Err("child cycle port count".into());
+    }
+    // Keep the kind word and the carried digests.
+    let keep = base + form.head() - 5;
+    spec.dynamic_positions.truncate(keep);
+    public.truncate(keep);
+    let counter = key
+        .layout
+        .word_range(key.layout.id("counter").unwrap())
+        .start;
+    // The key's own kind is a constant of its gate. A child's kind stays
+    // linked to the gate and is no longer published.
+    spec.dynamic_positions[base] = counter + gate.kind_word();
+    public[base] = gate.kind();
+    for i in 0..5 {
+        spec.dynamic_positions.push(counter + gate.new_word() + i);
+        public.push(a.words[counter + gate.new_word() + i]);
+    }
+    let start = key.layout.word_range(line).start + gate::OUT_WORD;
+    for i in 0..WIDTH {
+        spec.dynamic_positions
+            .extend(start + i * 8..start + i * 8 + 5);
+    }
+    encode(public, &out);
+    spec.validate(&key.layout).map_err(reason)
 }
 
 fn copy(spec: &mut UnifiedStepSpec, a: SegId, b: SegId, pairs: &[(usize, usize)]) {
@@ -322,10 +550,25 @@ fn copy(spec: &mut UnifiedStepSpec, a: SegId, b: SegId, pairs: &[(usize, usize)]
 pub(super) fn indices(q: &Query, s: &uni::Slots) -> [usize; 3] {
     [s.alpha_in, s.tr_zeta, s.sq_zeta].map(|slot| q.slots.iter().position(|&i| i == slot).unwrap())
 }
+
+/// The segments of one child slot that the fold reads.
+#[derive(Clone, Copy)]
+pub(super) struct Seat {
+    pub main: SegId,
+    pub claims: SegId,
+    pub pin: SegId,
+    pub line: SegId,
+}
+
+/// Bind child `index` of a Step or Join: copy its head into the gate and
+/// its carried claim into the line segment, read the fresh claim of its
+/// verification, bind the selector coordinates to the gate's selector
+/// words and fold its public words.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn prepare<'a>(
     layout: &Layout,
-    main: SegId,
+    seat: Seat,
+    index: usize,
     words: &mut [u64],
     spec: &mut UnifiedStepSpec,
     job: Job<'a>,
@@ -335,14 +578,23 @@ pub(super) fn prepare<'a>(
     child: &Key,
     registration: bool,
 ) -> Result<Fold<'a>, String> {
-    let count_words = 5;
-    if pins.len() < EXTRA || q.len() > TAPS {
+    let form = job.form();
+    let ck_gate = job.gate();
+    let slot = *ck_gate.slots().get(index).ok_or("no such child of the gate")?;
+    let (kind, _) = *job.children.get(index).ok_or("missing child size")?;
+    let (head, taps_at) = (form.head(), form.taps());
+    let Seat {
+        main,
+        claims: weights,
+        pin,
+        line,
+    } = seat;
+    if pins.len() < form.extra() || q.len() > taps_at {
         return Err(format!("cycle geometry {} {}", pins.len(), q.len()));
     }
-    let base = pins.len() - EXTRA;
-    let line = layout.id("line").unwrap();
+    let base = pins.len() - form.extra();
     let counter = layout.id("counter").unwrap();
-    let old = decode(&pins[base + 8 + count_words..]);
+    let old = decode(&pins[base + head..]);
     let mut fresh = vec![E::ZERO; WIDTH];
     let inputs = &words[layout.word_range(main)];
     for (j, &slot) in q.slots.iter().enumerate() {
@@ -353,9 +605,9 @@ pub(super) fn prepare<'a>(
     reg.tail_lane_end = 0;
     let f = gate::FRESH_WORD / 8;
     for (tap, start, bits) in [
-        (taps[0], TAPS, 7),
-        (taps[1], TAPS + 7, 15),
-        (taps[2], TAPS + 22, 15),
+        (taps[0], taps_at, 7),
+        (taps[1], taps_at + 7, 15),
+        (taps[2], taps_at + 22, 15),
     ] {
         let mut v = fresh[tap];
         for i in 0..bits {
@@ -368,36 +620,43 @@ pub(super) fn prepare<'a>(
             );
         }
     }
-    if q.len() < TAPS {
-        reg.push_lin(f + q.len(), TAPS - q.len(), L::same(0));
+    if q.len() < taps_at {
+        reg.push_lin(f + q.len(), taps_at - q.len(), L::same(0));
     }
     spec.binext_regions.push(reg);
-    let step = job.kind == ck::STEP;
-    fresh[SELECT] = E::from_bit(step);
+    // The selector coordinates are the gate's selector words as field
+    // elements: one word each, the other four limbs zero.
+    let lo = form.lo();
+    fresh[lo] = E::from_bit(kind == ck::STEP);
+    let mut selectors = vec![(slot.lo, (f + lo) * 8)];
+    if let (Some(hi), Some(word)) = (form.hi(), slot.hi) {
+        fresh[hi] = E::from_bit(kind == ck::JOIN);
+        selectors.push((word, (f + hi) * 8));
+    }
     let mut flag = StructWordRegion::new(line, gate::VARS - 9, 3);
     for w in 1..5 {
-        flag.push_xor(f + SELECT, 1, W::same(w));
+        flag.push_xor(f + lo, selectors.len(), W::same(w));
     }
     spec.word_regions.push(flag);
-    copy(
-        spec,
-        counter,
-        line,
-        &[(ck::KIND_WORD, (f + SELECT) * 8)],
-    );
-    let mut pairs = vec![(uni::compact_pin_word(base), ck::KIND_WORD)];
+    copy(spec, counter, line, &selectors);
+    let mut pairs = vec![(uni::compact_pin_word(base), slot.kind)];
     for i in 0..7 {
         pairs.push((uni::compact_pin_word(base + 1 + i), ck::STEP_WORD + i));
     }
-    for i in 0..count_words {
-        pairs.push((uni::compact_pin_word(base + 8 + i), ck::OLD_WORD + i));
+    if let Some(word) = ck_gate.join_word() {
+        for i in 0..7 {
+            pairs.push((uni::compact_pin_word(base + 8 + i), word + i));
+        }
+    }
+    for i in 0..5 {
+        pairs.push((uni::compact_pin_word(base + head - 5 + i), slot.old + i));
     }
     copy(spec, main, counter, &pairs);
     pairs.clear();
     for j in 0..WIDTH {
         for limb in 0..5 {
             pairs.push((
-                uni::compact_pin_word(base + 8 + count_words + j * 5 + limb),
+                uni::compact_pin_word(base + head + j * 5 + limb),
                 gate::OLD_WORD + 8 * j + limb,
             ));
         }
@@ -418,22 +677,17 @@ pub(super) fn prepare<'a>(
         q.evaluate_at(
             &child.layout,
             &child.spec,
-            if step { job.step } else { job.base },
+            job.digest(kind),
             &[],
             &fresh[..q.len()],
             None,
             Some(m.power(&fresh)),
         )?
     };
-    let pin = layout.id("pin").unwrap();
     let correction = pin_gate::finish(layout, main, pin, s, pins.len(), a, words, spec)?;
     for (src, from, to) in [
         (pin, pin_gate::STATIC_WORD, gate::CORRECTION_WORD),
-        (
-            layout.id("claims").unwrap(),
-            claims::WEIGHT_WORD,
-            gate::WEIGHT_WORD,
-        ),
+        (weights, claims::WEIGHT_WORD, gate::WEIGHT_WORD),
     ] {
         copy(
             spec,
@@ -445,7 +699,7 @@ pub(super) fn prepare<'a>(
     Ok(Fold {
         old,
         fresh,
-        quotient: vec![E::ZERO; DEGREE - 1],
+        quotient: vec![E::ZERO; form.degree() - 1],
         t: E::ZERO,
         line,
         oracle: job.quotient,
@@ -455,7 +709,9 @@ pub(super) fn prepare<'a>(
 }
 
 
-/// One registered [`Program`] repeated from a leaf.
+/// One registered [`Program`] repeated from a leaf, and in a tree
+/// registration ([`Cycle::register_tree`]) a second program that joins
+/// two histories.
 ///
 /// A leaf is either the registered constant state with no child
 /// ([`Cycle::register`]) or the continuation of an SFQ1 anchor
@@ -471,6 +727,8 @@ pub struct Cycle<'g, 'a> {
     anchor: Option<Anchor<'g, 'a>>,
     maps: Maps,
     program: Program,
+    /// The join program of a tree registration.
+    join: Option<Program>,
     start: Start,
 }
 
@@ -557,12 +815,14 @@ const LEAF: &[u8] = b"dsig-sheetpan/cycle/leaf/v1";
 /// codeword relation of the Step key that verifies it, so the two share
 /// one message schedule. Its transcript is one header and one draw.
 fn leaf(
-    program: &Program,
+    programs: Programs<'_>,
     initial: &[u64],
     step: &[u8; 50],
+    join: Option<&[u8; 50]>,
     vars: usize,
 ) -> Result<(successor::Assembly, Vec<u64>), String> {
-    let layout = cycle_layout(program, vars)?;
+    let program = programs.step;
+    let layout = cycle_layout(programs, vars)?;
     let mut words = vec![0; layout.words()];
     let mut spec = opening::empty();
     let line = layout.id("line").unwrap();
@@ -593,7 +853,7 @@ fn leaf(
         &mut public,
     )?;
     let mut a = successor::childless(layout, words, spec)?;
-    base_bind(&mut a, &mut public, step)?;
+    base_bind(&mut a, &mut public, step, join)?;
     Ok((a, public))
 }
 
@@ -612,9 +872,48 @@ impl Cycle<'static, 'static> {
         initial: Vec<u64>,
         size: Size,
     ) -> Result<Self, StepError> {
-        let (a, _) =
-            leaf(&program, &initial, &[0; 50], size.vars()).map_err(StepError::Verifier)?;
-        Self::settle(None, a.key, program, Start::Constant(initial)).map_err(StepError::Verifier)
+        let programs = Programs {
+            step: &program,
+            join: None,
+        };
+        let (a, _) = leaf(programs, &initial, &[0; 50], None, size.vars())
+            .map_err(StepError::Verifier)?;
+        Self::settle(None, a.key, program, None, Start::Constant(initial))
+            .map_err(StepError::Verifier)
+    }
+
+    /// Register a tree: leaves at `initial`, Steps that apply `step` to
+    /// one child and Joins that apply `join` to two. The declared input
+    /// state of `join` is the left child's state followed by the right
+    /// child's, and its output state has the length of one. Any receipt
+    /// of the registration is a child of a Step ([`Cycle::advance`]) or
+    /// of a Join ([`Cycle::join`]), so independently advanced histories
+    /// meet in any tree shape. Every key is 28 variables. The statement
+    /// has as many public words as the wider of the two programs: a node
+    /// of the other program publishes zeros after its own.
+    pub fn register_tree(
+        step: Program,
+        join: Program,
+        initial: Vec<u64>,
+    ) -> Result<Self, StepError> {
+        if join.state_words() != 2 * step.state_words()
+            || join.ports().state_out.len() != step.state_words()
+            || join.copies() != 1
+        {
+            return Err(StepError::BadStatement(
+                "a join program takes two states and leaves one",
+            ));
+        }
+        let public = step.public_words().max(join.public_words());
+        let (step, join) = (step.padded(public)?, join.padded(public)?);
+        let programs = Programs {
+            step: &step,
+            join: Some(&join),
+        };
+        let (a, _) = leaf(programs, &initial, &[0; 50], Some(&[0; 50]), Size::Wide.vars())
+            .map_err(StepError::Verifier)?;
+        Self::settle(None, a.key, step, Some(join), Start::Constant(initial))
+            .map_err(StepError::Verifier)
     }
 }
 
@@ -628,15 +927,20 @@ impl<'g, 'a> Cycle<'g, 'a> {
         let id = first.key.spec.spec_digest();
         let blank = vec![0; first.key.spec.dynamic_positions.len()];
         let work = Work {
-            program: &program,
+            programs: Programs {
+                step: &program,
+                join: None,
+            },
             start: &start,
             tip_pin,
         };
         let seed = compile_mode(
-            &first.key,
-            id,
-            &blank,
-            &Input::dummy(&first.key)?,
+            &[Child {
+                key: &first.key,
+                digest: id,
+                pins: &blank,
+                input: &Input::dummy(&first.key)?,
+            }],
             true,
             Phase::Base([0; 50], work),
         )?;
@@ -646,70 +950,124 @@ impl<'g, 'a> Cycle<'g, 'a> {
             id,
             tip_pin,
         };
-        Self::settle(Some(anchor), seed.assembly.key, program, start)
+        Self::settle(Some(anchor), seed.assembly.key, program, None, start)
     }
 
-    // Find the common message schedule of the leaf key and the Step key
-    // that verifies either kind of child.
+    // Find the common message schedule of the leaf key and the keys that
+    // verify any kind of child: the Step key, and in a tree the Join key.
     fn settle(
         anchor: Option<Anchor<'g, 'a>>,
         mut base: Key,
         program: Program,
+        join: Option<Program>,
         start: Start,
     ) -> Result<Self, String> {
+        let programs = Programs {
+            step: &program,
+            join: join.as_ref(),
+        };
+        let form = programs.form();
         let raw = base.spec.clone();
         let blank = vec![0; base.spec.dynamic_positions.len()];
         let mut shape = None;
-        let job = |base: [u8; 50], step: [u8; 50], kind: u64, old: Count| Job {
-            base,
-            step,
-            kind,
-            old,
-            maps: None,
-            quotient: None,
-            program: &program,
-            witness: None,
+        // A registration compile of a node over children of the given
+        // keys, kinds and sizes. The key does not depend on the digests.
+        let node = |children: &[(&Key, u64, Count)],
+                    ids: [[u8; 50]; 3]|
+         -> Result<Compiled, String> {
+            let inputs = children
+                .iter()
+                .map(|(key, ..)| Input::dummy(key))
+                .collect::<Result<Vec<_>, _>>()?;
+            let sizes: Vec<_> = children.iter().map(|&(_, kind, size)| (kind, size)).collect();
+            let job = Job {
+                base: ids[0],
+                step: ids[1],
+                join: ids[2],
+                children: &sizes,
+                maps: None,
+                quotient: None,
+                programs,
+                witness: None,
+            };
+            let children: Vec<_> = children
+                .iter()
+                .zip(&inputs)
+                .map(|(&(key, kind, _), input)| Child {
+                    key,
+                    digest: job.digest(kind),
+                    pins: &blank,
+                    input,
+                })
+                .collect();
+            compile_mode(&children, true, Phase::Node(job))
         };
+        let zero = [0; 5];
+        let one = [1, 0, 0, 0, 0];
         for _ in 0..10 {
             let base_id = base.spec.spec_digest();
-            let mut next = compile_mode(
-                &base,
-                base_id,
-                &blank,
-                &Input::dummy(&base)?,
-                true,
-                Phase::Step(job(base_id, [0; 50], ck::LEAF, [0; 5])),
-            )?;
-            let union = Shape::union(&raw, &next.assembly.key.spec)?;
+            let ids = [base_id, [0; 50], [0; 50]];
+            let mut next = node(&[(&base, ck::LEAF, zero)], ids)?;
+            let mut pair = if form.tree {
+                Some(node(&[(&base, ck::LEAF, zero), (&base, ck::LEAF, zero)], ids)?)
+            } else {
+                None
+            };
+            let mut specs = vec![&raw, &next.assembly.key.spec];
+            specs.extend(pair.as_ref().map(|c| &c.assembly.key.spec));
+            let union = Shape::union(&specs)?;
             if shape.as_ref() == Some(&union) {
                 normalized(&mut next, &union)?;
+                if let Some(pair) = &mut pair {
+                    normalized(pair, &union)?;
+                }
                 let step = next.assembly.key;
                 let step_id = step.spec.spec_digest();
-                let mut check = compile_mode(
-                    &step,
-                    step_id,
-                    &blank,
-                    &Input::dummy(&step)?,
-                    true,
-                    Phase::Step(job(base_id, step_id, ck::STEP, [1, 0, 0, 0, 0])),
-                )?;
-                normalized(&mut check, &union)?;
-                if !step.same_registration(&check.assembly.key)
-                    || next.query != check.query
-                    || next.taps != check.taps
-                {
-                    return Err("recursive step did not reproduce its registration".into());
+                let (join_key, join_id) = match pair {
+                    Some(c) => {
+                        if c.query != next.query || c.taps != next.taps {
+                            return Err("the Join key reads another fresh query".into());
+                        }
+                        let id = c.assembly.key.spec.spec_digest();
+                        (Some(c.assembly.key), id)
+                    }
+                    None => (None, [0; 50]),
+                };
+                let ids = [base_id, step_id, join_id];
+                // Every key is the same key over every kind of child.
+                let mut cases: Vec<(&Key, Vec<(&Key, u64, Count)>)> =
+                    vec![(&step, vec![(&step, ck::STEP, one)])];
+                if let Some(join) = &join_key {
+                    cases.push((&step, vec![(join, ck::JOIN, one)]));
+                    cases.push((join, vec![(&step, ck::STEP, one), (join, ck::JOIN, one)]));
+                    cases.push((join, vec![(join, ck::JOIN, one), (&base, ck::LEAF, zero)]));
+                }
+                for (key, children) in cases {
+                    let mut check = node(&children, ids)?;
+                    normalized(&mut check, &union)?;
+                    if !key.same_registration(&check.assembly.key)
+                        || next.query != check.query
+                        || next.taps != check.taps
+                    {
+                        return Err("a recursive key did not reproduce its registration".into());
+                    }
                 }
                 Maps::check(&step)?;
                 Maps::check(&base)?;
+                if let Some(join) = &join_key {
+                    Maps::check(join)?;
+                }
                 let maps = Maps {
+                    form,
                     base,
                     step,
+                    join: join_key,
                     shape: union,
                     q: next.query,
                     taps: next.taps,
                     base_id,
                     step_id,
+                    join_id,
                 };
                 if maps.at(&[E::ZERO; S])? != E::ZERO {
                     return Err("cycle base has no neutral carry".into());
@@ -718,6 +1076,7 @@ impl<'g, 'a> Cycle<'g, 'a> {
                     anchor,
                     maps,
                     program,
+                    join,
                     start,
                 });
             }
@@ -732,10 +1091,20 @@ impl<'g, 'a> Cycle<'g, 'a> {
         &self.program
     }
 
+    /// The join program of a tree registration.
+    pub fn join_program(&self) -> Option<&Program> {
+        self.join.as_ref()
+    }
+
     /// Digests of the registered Base and Step keys. Two registrations
     /// with equal digests enforce the same equations.
     pub fn key_digests(&self) -> [[u8; 50]; 2] {
         [self.maps.base_id, self.maps.step_id]
+    }
+
+    /// Digest of the registered Join key of a tree registration.
+    pub fn join_key_digest(&self) -> Option<[u8; 50]> {
+        self.maps.join.as_ref().map(|_| self.maps.join_id)
     }
 
     /// Table variables, public words, local query fields, transcript
@@ -784,6 +1153,7 @@ impl<'g, 'a> Cycle<'g, 'a> {
         &self,
         outputs: &[State],
         coords: &[E],
+        kind: u64,
         count: Count,
         carry: &[E],
         work: &[u64],
@@ -794,8 +1164,11 @@ impl<'g, 'a> Cycle<'g, 'a> {
             None => return Err(StepError::Codec),
         };
         public.extend(work);
-        public.push(kind(count));
+        public.push(kind);
         public.extend(digest_words(&self.maps.step_id));
+        if self.maps.form.tree {
+            public.extend(digest_words(&self.maps.join_id));
+        }
         public.extend(count);
         encode(&mut public, carry);
         Ok(public)
@@ -849,6 +1222,8 @@ enum Ending {
     Sealed,
 }
 struct Frame<'a> {
+    /// The kind word of the receipt's statement.
+    kind: u64,
     outputs: Vec<State>,
     anchor: Vec<E>,
     carry: Vec<E>,
@@ -860,18 +1235,22 @@ struct Frame<'a> {
 fn kind(count: Count) -> u64 {
     if count == [0; 5] { ck::LEAF } else { ck::STEP }
 }
-fn increment(old: Count) -> Result<Count, StepError> {
-    let mut out = old;
-    let mut carry = 1u64;
-    for word in &mut out {
-        let (sum, overflow) = word.overflowing_add(carry);
-        *word = sum;
-        carry = overflow as u64;
+// left + right + 1 as five-word unsigned integers, without wrap.
+fn sum(left: Count, right: Count) -> Result<Count, StepError> {
+    let mut out = [0; 5];
+    let mut carry = 1u128;
+    for i in 0..5 {
+        let v = left[i] as u128 + right[i] as u128 + carry;
+        out[i] = v as u64;
+        carry = v >> 64;
     }
     if carry != 0 {
         return Err(StepError::BadStatement("cycle counter exhausted"));
     }
     Ok(out)
+}
+fn increment(old: Count) -> Result<Count, StepError> {
+    sum(old, [0; 5])
 }
 impl Cycle<'_, '_> {
     fn read<'a>(&self, count: Count, bytes: &'a [u8]) -> Result<Frame<'a>, StepError> {
@@ -881,6 +1260,16 @@ impl Cycle<'_, '_> {
             if r.word() != Some(expected) {
                 return Err(StepError::BadStatement("wrong cycle count"));
             }
+        }
+        // A tree receipt says which key it is under. Size zero is a leaf
+        // and nothing else is.
+        let kind = if self.maps.form.tree {
+            r.word().ok_or(StepError::Codec)?
+        } else {
+            kind(count)
+        };
+        if (kind == ck::LEAF) != (count == [0; 5]) || self.maps.key(kind).is_none() {
+            return Err(StepError::BadStatement("wrong cycle kind"));
         }
         let nodes = self
             .anchor
@@ -899,6 +1288,7 @@ impl Cycle<'_, '_> {
             .ok_or(StepError::Codec)?;
         let carry = r.exts(WIDTH).ok_or(StepError::Codec)?;
         Ok(Frame {
+            kind,
             outputs,
             anchor,
             carry,
@@ -920,15 +1310,12 @@ impl Cycle<'_, '_> {
         let pins = self.public(
             &frame.outputs,
             &frame.anchor,
+            frame.kind,
             count,
             &frame.carry,
             &frame.work,
         )?;
-        let key = if count == [0; 5] {
-            &self.maps.base
-        } else {
-            &self.maps.step
-        };
+        let (key, _) = self.maps.key(frame.kind).ok_or(StepError::Codec)?;
         match ending {
             Ending::Open => key.verify_values(&pins, frame.proof),
             Ending::Lattice => terminal::verify(key, &pins, frame.proof),
@@ -943,12 +1330,19 @@ impl Cycle<'_, '_> {
         {
             return Err(StepError::Verifier("cycle terminal scalar".into()));
         }
-        let (s, m) = (self.program.state_words(), self.program.public_words());
+        // The words the receipt's own program publishes. A statement
+        // wider than them holds zeros up to the digest.
+        let s = self.program.state_words();
+        let m = match (frame.kind, &self.join) {
+            (ck::JOIN, Some(join)) => join.public_words(),
+            _ => self.program.public_words(),
+        };
+        let digest = frame.work.len() - 4;
         Ok(Accepted {
             outputs: frame.outputs,
             state: frame.work[..s].to_vec(),
             public: frame.work[s..s + m].to_vec(),
-            digest: frame.work[s + m..].try_into().unwrap(),
+            digest: frame.work[digest..].try_into().unwrap(),
         })
     }
 
@@ -956,6 +1350,7 @@ impl Cycle<'_, '_> {
     fn issue(
         &self,
         outputs: &[State],
+        kind: u64,
         count: Count,
         anchor: &[E],
         mut a: successor::Assembly,
@@ -968,18 +1363,14 @@ impl Cycle<'_, '_> {
             .shape
             .apply(&k.layout, &mut k.spec)
             .map_err(StepError::Prover)?;
-        let key = if count == [0; 5] {
-            &self.maps.base
-        } else {
-            &self.maps.step
-        };
+        let (key, _) = self.maps.key(kind).ok_or(StepError::Codec)?;
         if !key.same_registration(&a.key) {
             return Err(StepError::BadStatement("cycle registration drift"));
         }
         let carry = decode(&public[public.len() - WIDTH * 5..]);
-        let end = public.len() - EXTRA;
+        let end = public.len() - self.maps.form.extra();
         let work = public[end - self.program.statement_words()..end].to_vec();
-        if self.public(outputs, anchor, count, &carry, &work)? != public {
+        if self.public(outputs, anchor, kind, count, &carry, &work)? != public {
             return Err(StepError::BadStatement("cycle statement drift"));
         }
         // Four words of the line segment that no row reads. With them the
@@ -1003,6 +1394,9 @@ impl Cycle<'_, '_> {
         w.tag(WIRE);
         for value in count {
             w.word(value);
+        }
+        if self.maps.form.tree {
+            w.word(kind);
         }
         for &x in outputs.iter().flatten() {
             w.word(x);
@@ -1030,24 +1424,43 @@ impl Cycle<'_, '_> {
         let pins = first.first_values(&outputs, &anchor)?;
         let input = Input::read(&mut r, true)?;
         let work = Work {
-            program: &self.program,
+            programs: self.programs(),
             start: &self.start,
             tip_pin: first.tip_pin,
         };
         let c = compile_mode(
-            &first.first.key,
-            first.id,
-            &pins,
-            &input,
+            &[Child {
+                key: &first.first.key,
+                digest: first.id,
+                pins: &pins,
+                input: &input,
+            }],
             false,
             Phase::Base(self.maps.step_id, work),
         )
         .map_err(StepError::Prover)?;
         anchor.extend_from_slice(&c.coords);
-        self.issue(&outputs, [0; 5], &anchor, c.assembly, c.public, seed, Ending::Open)
+        self.issue(
+            &outputs,
+            ck::LEAF,
+            [0; 5],
+            &anchor,
+            c.assembly,
+            c.public,
+            seed,
+            Ending::Open,
+        )
     }
 
-    /// Prove the leaf of a cycle registered with [`Cycle::register`].
+    fn programs(&self) -> Programs<'_> {
+        Programs {
+            step: &self.program,
+            join: self.join.as_ref(),
+        }
+    }
+
+    /// Prove the leaf of a cycle registered with [`Cycle::register`] or
+    /// [`Cycle::register_tree`].
     pub fn leaf(&self, seed: [u8; 32]) -> Result<Vec<u8>, StepError> {
         let Start::Constant(initial) = &self.start else {
             return Err(StepError::BadStatement("cycle starts at an anchor"));
@@ -1056,15 +1469,16 @@ impl Cycle<'_, '_> {
             return Err(StepError::BadStatement("cycle starts at an anchor"));
         }
         let vars = self.maps.step.layout.bit_vars();
-        let (a, public) =
-            leaf(&self.program, initial, &self.maps.step_id, vars).map_err(StepError::Prover)?;
-        self.issue(&[], [0; 5], &[], a, public, seed, Ending::Open)
+        let join = self.maps.join.as_ref().map(|_| &self.maps.join_id);
+        let (a, public) = leaf(self.programs(), initial, &self.maps.step_id, join, vars)
+            .map_err(StepError::Prover)?;
+        self.issue(&[], ck::LEAF, [0; 5], &[], a, public, seed, Ending::Open)
     }
 
     /// The line restriction's quotient by T(T+1), as an honest issuer
     /// computes it for [`Self::advance_with_quotient`].
     pub fn quotient(&self, old: &[E], fresh: &[E], out: &mut [E]) -> Result<(), String> {
-        let q = line_poly::prove(old, fresh, DEGREE, |x| self.maps.at(x))?;
+        let q = line_poly::prove(old, fresh, self.maps.form.degree(), |x| self.maps.at(x))?;
         out.copy_from_slice(&q);
         Ok(())
     }
@@ -1127,30 +1541,102 @@ impl Cycle<'_, '_> {
         let pins = self.public(
             &frame.outputs,
             &frame.anchor,
+            frame.kind,
             count,
             &frame.carry,
             &frame.work,
         )?;
         let input = Input::read(&mut Reader::new(frame.proof), true)?;
         let m = &self.maps;
-        let (child, id) = if count == [0; 5] {
-            (&m.base, m.base_id)
-        } else {
-            (&m.step, m.step_id)
-        };
+        let (child, id) = m.key(frame.kind).ok_or(StepError::Codec)?;
         let job = Job {
             base: m.base_id,
             step: m.step_id,
-            kind: kind(count),
-            old: count,
+            join: m.join_id,
+            children: &[(frame.kind, count)],
             maps: Some(m),
             quotient: Some(&fill),
-            program: &self.program,
+            programs: self.programs(),
             witness: Some(witness),
         };
-        let c = compile_mode(child, id, &pins, &input, false, Phase::Step(job))
-            .map_err(StepError::Prover)?;
-        self.issue(&frame.outputs, next, &frame.anchor, c.assembly, c.public, seed, ending)
+        let c = compile_mode(
+            &[Child {
+                key: child,
+                digest: id,
+                pins: &pins,
+                input: &input,
+            }],
+            false,
+            Phase::Node(job),
+        )
+        .map_err(StepError::Prover)?;
+        self.issue(
+            &frame.outputs,
+            ck::STEP,
+            next,
+            &frame.anchor,
+            c.assembly,
+            c.public,
+            seed,
+            ending,
+        )
+    }
+
+    /// Join two receipts of a tree registration into one of size
+    /// `left + right + 1`. `witness` assigns every word of the join
+    /// program and starts at the left state followed by the right state.
+    /// Neither receipt is decided here: both claims are merged into the
+    /// new terminal equation. The joined receipt is an ordinary child of
+    /// a later [`Self::advance`] or [`Self::join`].
+    pub fn join(
+        &self,
+        left: (Count, &[u8]),
+        right: (Count, &[u8]),
+        witness: &[u64],
+        seed: [u8; 32],
+    ) -> Result<Vec<u8>, StepError> {
+        let program = self
+            .join
+            .as_ref()
+            .ok_or(StepError::BadStatement("cycle has no Join key"))?;
+        if witness.len() != program.witness_words() {
+            return Err(StepError::BadStatement("cycle witness length"));
+        }
+        let frames = [self.read(left.0, left.1)?, self.read(right.0, right.1)?];
+        let s = self.program.state_words();
+        let old: Vec<u64> = frames.iter().flat_map(|f| &f.work[..s]).copied().collect();
+        program.check(&old, witness)?;
+        let count = sum(left.0, right.0)?;
+        let m = &self.maps;
+        let mut pins = vec![];
+        let mut inputs = vec![];
+        for (frame, size) in frames.iter().zip([left.0, right.0]) {
+            pins.push(self.public(&[], &[], frame.kind, size, &frame.carry, &frame.work)?);
+            inputs.push(Input::read(&mut Reader::new(frame.proof), true)?);
+        }
+        let fill = |old: &[E], fresh: &[E], out: &mut [E]| self.quotient(old, fresh, out);
+        let job = Job {
+            base: m.base_id,
+            step: m.step_id,
+            join: m.join_id,
+            children: &[(frames[0].kind, left.0), (frames[1].kind, right.0)],
+            maps: Some(m),
+            quotient: Some(&fill),
+            programs: self.programs(),
+            witness: Some(witness),
+        };
+        let mut children = vec![];
+        for (i, frame) in frames.iter().enumerate() {
+            let (key, digest) = m.key(frame.kind).ok_or(StepError::Codec)?;
+            children.push(Child {
+                key,
+                digest,
+                pins: &pins[i],
+                input: &inputs[i],
+            });
+        }
+        let c = compile_mode(&children, false, Phase::Node(job)).map_err(StepError::Prover)?;
+        self.issue(&[], ck::JOIN, count, &[], c.assembly, c.public, seed, Ending::Open)
     }
 }
 

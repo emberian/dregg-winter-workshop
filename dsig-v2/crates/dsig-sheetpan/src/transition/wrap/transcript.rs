@@ -54,10 +54,10 @@ pub struct Ports {
 }
 
 struct Tape<'a> {
-    rec: TranscriptRecorder,
+    rec: &'a mut TranscriptRecorder,
     seg: SegId,
     data: &'a mut [u64],
-    dst: Vec<SqueezeDstSpan>,
+    dst: &'a mut Vec<SqueezeDstSpan>,
 }
 
 impl Tape<'_> {
@@ -143,15 +143,56 @@ pub(in crate::transition::join) fn compile_with_tail(
     params: &BinPcsParams,
     tail: Option<&mut Trailer<'_>>,
 ) -> Result<(Ports, usize), String> {
-    let Origin::Joined(mut recorder, dst) = origin;
+    let Origin::Joined(mut rec, mut dst) = origin;
+    let opened = record(layout, segs, &mut rec, &mut dst, op, words, spec, params)?;
+    if let Some(append) = tail {
+        append(&mut rec, &mut dst)?;
+    }
+    let mut opened = opened;
+    let auth_start = seal(
+        layout,
+        segs.keccak,
+        rec,
+        &dst,
+        &mut [&mut opened],
+        words,
+        spec,
+        params,
+    )?;
+    Ok((opened.0, auth_start))
+}
+
+// Whether `params` is one of the compact schedules, whose transcript is
+// bounded by the rows below the opening hashes.
+fn compact(params: &BinPcsParams) -> Result<bool, String> {
+    match (params.word_vars, params.total_folds(), params.final_vars) {
+        (23, 11, 12) | (23, 14, 9) => Ok(false),
+        (21, 12, 9) if params.fold_schedule == [6, 3, 3] => Ok(true),
+        (22, 13, 9) if params.fold_schedule == [6, 4, 3] => Ok(true),
+        _ => Err("unsupported verifier schedule".into()),
+    }
+}
+
+/// Record the stream of one opening on `rec`, which stands at the end of
+/// the prefix verifier of the same child. Returns the ports and the
+/// number of permutation calls before the stream. The data segment is
+/// filled and its pins are appended to `spec.dynamic_positions`. Several
+/// openings may be recorded on one tape, each after a
+/// `TranscriptRecorder::restart`, before the one [`seal`].
+#[allow(clippy::too_many_arguments)]
+pub(in crate::transition::join) fn record(
+    layout: &Layout,
+    segs: Segs,
+    recorder: &mut TranscriptRecorder,
+    dst: &mut Vec<SqueezeDstSpan>,
+    op: &SlabOpening,
+    words: &mut [u64],
+    spec: &mut UnifiedStepSpec,
+    params: &BinPcsParams,
+) -> Result<(Ports, usize), String> {
     let (state, prior) = recorder.checkpoint();
     let n_folds = params.total_folds();
-    let compact = match (params.word_vars, n_folds, params.final_vars) {
-        (23, 11, 12) | (23, 14, 9) => false,
-        (21, 12, 9) if params.fold_schedule == [6, 3, 3] => true,
-        (22, 13, 9) if params.fold_schedule == [6, 4, 3] => true,
-        _ => return Err("unsupported verifier schedule".into()),
-    };
+    let compact = compact(params)?;
     // The compact tree uses fewer rows, so its prefix may run past
     // INSTANCES. Bound the complete tape below instead.
     if prior == 0 || (!compact && prior > INSTANCES) {
@@ -238,14 +279,6 @@ pub(in crate::transition::join) fn compile_with_tail(
     t.rec.absorb_witness_words(data, nonce, &[p.pow_nonce]);
     t.word(pow);
     let raw_queries = (0..params.queries).map(|i| t.word(query + i)).collect();
-    if let Some(append) = tail {
-        append(&mut t.rec, &mut t.dst)?;
-    }
-    let rec = t.rec.finish();
-    let calls = rec.call_inputs.len() - prior;
-    if calls > INSTANCES || calls > layout.word_range(keccak).len() / 64 {
-        return Err("PCS transcript call overflow".into());
-    }
     let mut ctrl = StructWordRegion::new(data, 11, 5);
     ctrl.push_and(
         pow / 32,
@@ -255,33 +288,6 @@ pub(in crate::transition::join) fn compile_with_tail(
         Lin::zero(),
     );
     spec.word_regions.push(ctrl);
-
-    if compact || n_folds == 14 {
-        let limit = super::rows(layout, keccak, params)?.base;
-        if prior + calls > limit {
-            return Err("projected transcript exceeds reserved rows".into());
-        }
-    } else {
-        crate::gadgets::wrap_fiber::auth::check_space(prior + calls, params.queries)
-            .map_err(|_| "insufficient Keccak rows for opening authentication")?;
-    }
-    // A single argument covers every absorb, squeeze and capacity
-    // handoff, including the prefix-to-PCS permutation.
-    let auth_start = crate::transition::join::prefix::tape::compile_recorded(
-        layout, keccak, rec, &t.dst, words, spec,
-    )?
-    .calls;
-    let out = layout.word_range(keccak).len() / 2;
-    spec.link_ranges.push(LinkRangeRule {
-        src_seg: keccak,
-        src_word_base: out + 32 * (prior - 1),
-        src_stride_log: 0,
-        dst_seg: data,
-        dst_word_base: PREFIX,
-        dst_stride_log: 0,
-        count: 1,
-        word_pairs: (0..25).map(|i| (i, i)).collect(),
-    });
     Ok((
         Ports {
             tape,
@@ -300,10 +306,72 @@ pub(in crate::transition::join) fn compile_with_tail(
             folds,
             raw_queries,
             pins,
-            calls,
+            calls: 0,
         },
-        auth_start,
+        prior,
     ))
+}
+
+/// Close the tape after the last recorded opening and whatever the
+/// enclosing key appended: one transcript argument over the Keccak
+/// segment covers every absorb, squeeze and capacity handoff, including
+/// each prefix-to-opening permutation. Sets every opening's `calls` to
+/// the length of its own stream and returns the total number of calls.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::transition::join) fn seal(
+    layout: &Layout,
+    keccak: SegId,
+    recorder: TranscriptRecorder,
+    dst: &[SqueezeDstSpan],
+    opened: &mut [&mut (Ports, usize)],
+    words: &mut [u64],
+    spec: &mut UnifiedStepSpec,
+    params: &BinPcsParams,
+) -> Result<usize, String> {
+    let rec = recorder.finish();
+    let total = rec.call_inputs.len();
+    for stream in opened.iter_mut() {
+        let (ports, prior) = &mut **stream;
+        // A stream ends where the next duplex starts, or with the tape.
+        let end = rec
+            .restarts
+            .iter()
+            .copied()
+            .find(|&next| next > *prior)
+            .unwrap_or(total);
+        ports.calls = end - *prior;
+        if ports.calls > INSTANCES || ports.calls > layout.word_range(keccak).len() / 64 {
+            return Err("PCS transcript call overflow".into());
+        }
+    }
+    if compact(params)? || params.total_folds() == 14 {
+        let limit = super::rows(layout, keccak, params)?.base;
+        if total > limit {
+            return Err("projected transcript exceeds reserved rows".into());
+        }
+    } else {
+        crate::gadgets::wrap_fiber::auth::check_space(total, params.queries)
+            .map_err(|_| "insufficient Keccak rows for opening authentication")?;
+    }
+    let auth_start = crate::transition::join::prefix::tape::compile_recorded(
+        layout, keccak, rec, dst, words, spec,
+    )?
+    .calls;
+    let out = layout.word_range(keccak).len() / 2;
+    for stream in opened.iter() {
+        let (ports, prior) = &**stream;
+        spec.link_ranges.push(LinkRangeRule {
+            src_seg: keccak,
+            src_word_base: out + 32 * (*prior - 1),
+            src_stride_log: 0,
+            dst_seg: ports.seg,
+            dst_word_base: PREFIX,
+            dst_stride_log: 0,
+            count: 1,
+            word_pairs: (0..25).map(|i| (i, i)).collect(),
+        });
+    }
+    Ok(auth_start)
 }
 
 #[cfg(test)]

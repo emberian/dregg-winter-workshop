@@ -18,6 +18,7 @@ pub(super) const SEGMENTS: [(&str, usize); 4] = [
 ];
 const PROFILE: FoldProfile = FoldProfile::ThreeStage;
 use super::Rows;
+use super::successor::{Names, SLOTS};
 #[cfg(test)]
 use super::{DRAWS, HEIGHTS, INSTANCES, TREE_BASE};
 
@@ -36,6 +37,12 @@ pub(super) struct PathLayout {
     pub instances: usize,
     /// First row of this opening's leaf hashes. Its path hashes follow.
     pub base: usize,
+    /// First row of any opening: the transcripts end below it.
+    pub limit: usize,
+    /// The segments of this opening's child slot.
+    pub names: &'static Names,
+    /// First of this opening's 128 rows in the shared reads segment.
+    pub reads: usize,
 }
 
 impl PathLayout {
@@ -47,10 +54,11 @@ impl PathLayout {
             instances: INSTANCES,
             base: TREE_BASE,
         };
-        Self::build(heights, depths, DRAWS, compact, rows)
+        Self::build(heights, depths, DRAWS, compact, rows, 0)
     }
 
-    pub fn for_params(p: &BinPcsParams, rows: Rows) -> Result<Self, String> {
+    /// The rows of the opening in child slot `slot`.
+    pub fn for_params(p: &BinPcsParams, rows: Rows, slot: usize) -> Result<Self, String> {
         let depths: [usize; 3] = p
             .fold_schedule
             .as_slice()
@@ -60,7 +68,10 @@ impl PathLayout {
             .stage_leaf_bits()
             .try_into()
             .map_err(|_| "expected three PCS heights")?;
-        Ok(Self::build(heights, depths, p.queries, p.bit_vars != 29, rows))
+        if slot >= SLOTS.len() {
+            return Err("no such child slot".into());
+        }
+        Ok(Self::build(heights, depths, p.queries, p.bit_vars != 29, rows, slot))
     }
 
     /// Keccak rows of one opening under `p`: the leaf blocks and the
@@ -70,7 +81,7 @@ impl PathLayout {
             instances: 0,
             base: 0,
         };
-        Ok(Self::for_params(p, rows)?.extent())
+        Ok(Self::for_params(p, rows, 0)?.extent())
     }
 
     fn extent(self) -> usize {
@@ -83,6 +94,7 @@ impl PathLayout {
         draws: usize,
         compact: bool,
         rows: Rows,
+        slot: usize,
     ) -> Self {
         let widths = [1 << depths[0], 5 << depths[1], 5 << depths[2]];
         let mut blocks = 0;
@@ -90,7 +102,7 @@ impl PathLayout {
             blocks += (width + 1) / leaves::RATE + 1;
             blocks - 1
         });
-        Self {
+        let mut shape = Self {
             heights,
             depths,
             widths,
@@ -99,13 +111,18 @@ impl PathLayout {
             compact,
             instances: rows.instances,
             base: rows.base,
-        }
+            limit: rows.base,
+            names: &SLOTS[slot],
+            reads: 128 * slot,
+        };
+        shape.base += slot * shape.extent();
+        shape
     }
 
-    /// The transcript ends below the opening rows, which end inside the
-    /// segment.
+    /// The transcripts end below the opening rows, and this opening's
+    /// rows end inside the segment.
     fn fits(self, calls: usize) -> bool {
-        calls <= self.base && self.extent() <= self.instances.saturating_sub(self.base)
+        calls <= self.limit && self.extent() <= self.instances.saturating_sub(self.base)
     }
 }
 
@@ -117,9 +134,10 @@ pub(super) fn wire(
     op: &SlabOpening,
     t: &Ports,
     registration: bool,
+    slot: usize,
 ) -> Result<(), String> {
     let tree = layout.id("tree").ok_or("missing tree segment")?;
-    let shape = PathLayout::for_params(p, super::rows(layout, tree, p)?)?;
+    let shape = PathLayout::for_params(p, super::rows(layout, tree, p)?, slot)?;
     let compact = shape.compact;
     let heights = shape.heights;
     let expected = if compact {
@@ -143,8 +161,8 @@ pub(super) fn wire(
         return Err("invalid ThreeStage ports".into());
     }
     let id = |s: &str| layout.id(s).unwrap();
-    let route = id("route");
-    let affine = id("affine");
+    let route = id(shape.names.route);
+    let affine = id(shape.names.affine);
     let data = layout.word_range(t.seg).start;
     // Drop only the inner roots. Each is absorbed in the transcript
     // and constrained against the corresponding tree at all draws.
@@ -213,7 +231,7 @@ pub(super) fn wire(
         fold_arith::OUT[2] * 8,
         fold_arith::STRIDE,
         id("reads"),
-        0,
+        8 * shape.reads,
         3,
         shape.draws,
         5,
@@ -279,7 +297,11 @@ mod tests {
             let shape = PathLayout::new(compact);
             assert_eq!(shape.heights, heights);
             assert_eq!(shape.last, last);
-            let at = |base| PathLayout { base, ..shape };
+            let at = |base| PathLayout {
+                base,
+                limit: base,
+                ..shape
+            };
             assert!(at(room).fits(room));
             assert!(!at(room + 1).fits(room));
             assert!(!at(room).fits(room + 1));
