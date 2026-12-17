@@ -1,0 +1,1062 @@
+//! The field interface the prover is written against, and generic Montgomery prime fields.
+//!
+//! * [`PrimeField`]: a base field `F_p` the circuit's committed input lives in. `F_{p_256}`
+//!   ([`crate::fp256::Fp256`]) keeps its hand-scheduled CIOS kernels; every other prime is a
+//!   [`MontFp`], generic CIOS Montgomery arithmetic over `N` 64-bit limbs.
+//! * [`Scalar`]: the field the protocol's challenges, sumchecks and folded codewords live in, a
+//!   base field itself or its quadratic extension ([`Ext2`]); `Base` names the base field.
+//! * Each base field names its folding domain ([`PrimeField::domain`]): the circle group for
+//!   `p_256` (`2^96 | p_256 + 1`), an elliptic-curve FFT tree ([`crate::ecfft`]) for primes without
+//!   two-adic structure.
+
+use core::fmt;
+use core::marker::PhantomData;
+use core::ops::{Add, AddAssign, Mul, MulAssign, Neg, Sub, SubAssign};
+
+use dsig_field::Transcript;
+use dsig_field::rng::XofRng;
+
+use crate::domain::FoldDomain;
+
+/// A prime field the committed input vector lives in.
+pub trait PrimeField:
+    Copy
+    + Default
+    + PartialEq
+    + Eq
+    + fmt::Debug
+    + Send
+    + Sync
+    + Add<Output = Self>
+    + Sub<Output = Self>
+    + Neg<Output = Self>
+    + Mul<Output = Self>
+    + AddAssign
+    + SubAssign
+    + MulAssign
+    + 'static
+{
+    const ZERO: Self;
+    const ONE: Self;
+    const NEG_ONE: Self;
+    const INV2: Self;
+    /// `6^-1`.
+    const INV6: Self;
+    /// `INV_FACT[k] = (k!)^-1` for `k <= 15`.
+    const INV_FACT: [Self; 16];
+    /// Length of the canonical little-endian encoding.
+    const BYTES: usize;
+    /// Bit length of the modulus.
+    const MODULUS_BITS: u32;
+    /// Lazy unreduced accumulator for inner products.
+    type WideAcc: Copy + Default + Send;
+
+    fn from_u64(v: u64) -> Self;
+    fn is_zero(self) -> bool;
+    fn square(self) -> Self;
+    fn double(self) -> Self;
+    /// `self^-1`, with `0^-1 = 0`.
+    fn inverse(self) -> Self;
+    fn batch_inverse(vals: &mut [Self]) {
+        if vals.is_empty() {
+            return;
+        }
+        let mut prefix = Vec::with_capacity(vals.len());
+        let mut acc = Self::ONE;
+        for &v in vals.iter() {
+            prefix.push(acc);
+            if !v.is_zero() {
+                acc *= v;
+            }
+        }
+        let mut inv_acc = acc.inverse();
+        for i in (0..vals.len()).rev() {
+            let v = vals[i];
+            if !v.is_zero() {
+                vals[i] = inv_acc * prefix[i];
+                inv_acc *= v;
+            }
+        }
+    }
+    /// Write the canonical little-endian encoding into `out[..BYTES]`.
+    fn write_le(self, out: &mut [u8]);
+    /// Parse a canonical little-endian encoding (`None` if not below the modulus).
+    fn read_le(bytes: &[u8]) -> Option<Self>;
+    fn sample_transcript(t: &mut Transcript) -> Self;
+    fn sample_rng(rng: &mut XofRng) -> Self;
+
+    fn wide_zero() -> Self::WideAcc;
+    fn wide_add_prod(acc: &mut Self::WideAcc, a: Self, b: Self);
+    fn wide_merge(dst: &mut Self::WideAcc, src: &Self::WideAcc);
+    fn wide_reduce(acc: Self::WideAcc) -> Self;
+
+    /// The cached folding domain of size `2^log_size`.
+    fn domain(log_size: usize) -> &'static FoldDomain<Self>;
+}
+
+/// The field challenges, sumcheck messages and folded codewords live in.
+pub trait Scalar:
+    Copy
+    + Default
+    + PartialEq
+    + Eq
+    + fmt::Debug
+    + Send
+    + Sync
+    + Add<Output = Self>
+    + Sub<Output = Self>
+    + Neg<Output = Self>
+    + Mul<Output = Self>
+    + AddAssign
+    + SubAssign
+    + MulAssign
+    + 'static
+{
+    type Base: PrimeField + Scalar<Base = Self::Base>;
+    const ZERO: Self;
+    const ONE: Self;
+    const BYTES: usize;
+    /// Number of base-field slots one scalar occupies (`1` or `2`).
+    const BASE_SLOTS: usize;
+    type WideAcc: Copy + Default + Send;
+
+    fn from_base(x: Self::Base) -> Self;
+    fn mul_base(self, x: Self::Base) -> Self;
+    fn square(self) -> Self;
+    fn inverse(self) -> Self;
+    fn is_zero(self) -> bool;
+    fn double(self) -> Self;
+    fn wide_zero() -> Self::WideAcc;
+    fn wide_add_prod(acc: &mut Self::WideAcc, a: Self, b: Self);
+    fn wide_add_prod_base(acc: &mut Self::WideAcc, a: Self, b: Self::Base);
+    fn wide_merge(dst: &mut Self::WideAcc, src: &Self::WideAcc);
+    fn wide_reduce(acc: Self::WideAcc) -> Self;
+    /// Symmetric DIF butterfly over a block: `(lo + tw hi, lo - tw hi)`.
+    fn butterfly_block(lo: &mut [Self], hi: &mut [Self], tw: Self::Base) {
+        for (l, h) in lo.iter_mut().zip(hi.iter_mut()) {
+            let u = *l;
+            let t = h.mul_base(tw);
+            *l = u + t;
+            *h = u - t;
+        }
+    }
+    /// The bottom `block_twiddles.len()` symmetric DIF layers of one tile.
+    fn fft_tile(tile: &mut [Self], block_twiddles: &[&[Self::Base]], tile_idx: usize) {
+        let num_layers = block_twiddles.len();
+        for s in (0..num_layers).rev() {
+            let half = 1usize << s;
+            let sub_blocks = 1usize << (num_layers - 1 - s);
+            let tws = block_twiddles[s];
+            for (local, block) in tile.chunks_exact_mut(2 * half).enumerate() {
+                let (lo, hi) = block.split_at_mut(half);
+                Self::butterfly_block(lo, hi, tws[tile_idx * sub_blocks + local]);
+            }
+        }
+    }
+    fn write_base_slots(self, dst: &mut [Self::Base]);
+    fn add_slot_weight(weight: Self, slot: usize, weights: &mut [Self]);
+    fn append_bytes(&self, out: &mut Vec<u8>);
+    fn read_bytes(input: &mut &[u8]) -> Option<Self>;
+    fn sample_transcript(t: &mut Transcript) -> Self;
+    fn sample_rng(rng: &mut XofRng) -> Self;
+    fn absorb_slice(t: &mut Transcript, label: &[u8], vals: &[Self]) {
+        let mut buf = Vec::with_capacity(vals.len() * Self::BYTES);
+        for v in vals {
+            v.append_bytes(&mut buf);
+        }
+        t.absorb(label, &buf);
+    }
+}
+
+// ------------------------------------------------------------------------------------------------
+// Generic CIOS Montgomery prime fields
+// ------------------------------------------------------------------------------------------------
+
+#[inline(always)]
+const fn adc(a: u64, b: u64, carry: u64) -> (u64, u64) {
+    let t = (a as u128) + (b as u128) + (carry as u128);
+    (t as u64, (t >> 64) as u64)
+}
+
+#[inline(always)]
+const fn sbb(a: u64, b: u64, borrow: u64) -> (u64, u64) {
+    let t = (a as u128).wrapping_sub((b as u128) + ((borrow >> 63) as u128));
+    (t as u64, (t >> 64) as u64)
+}
+
+#[inline(always)]
+const fn mac(a: u64, b: u64, c: u64, carry: u64) -> (u64, u64) {
+    let t = (a as u128) + (b as u128) * (c as u128) + (carry as u128);
+    (t as u64, (t >> 64) as u64)
+}
+
+/// `a >= b` on little-endian limbs.
+pub const fn limbs_ge_n<const N: usize>(a: &[u64; N], b: &[u64; N]) -> bool {
+    let mut i = N;
+    while i > 0 {
+        i -= 1;
+        if a[i] > b[i] {
+            return true;
+        }
+        if a[i] < b[i] {
+            return false;
+        }
+    }
+    true
+}
+
+/// `a - b` (wrapping) on little-endian limbs, with the final borrow.
+const fn sub_limbs<const N: usize>(a: &[u64; N], b: &[u64; N]) -> ([u64; N], u64) {
+    let mut out = [0u64; N];
+    let mut borrow = 0u64;
+    let mut i = 0;
+    while i < N {
+        let (d, bw) = sbb(a[i], b[i], borrow);
+        out[i] = d;
+        borrow = bw;
+        i += 1;
+    }
+    (out, borrow)
+}
+
+/// `2 x mod m` for `x < m`.
+const fn double_mod<const N: usize>(x: &[u64; N], m: &[u64; N]) -> [u64; N] {
+    let mut out = [0u64; N];
+    let mut carry = 0u64;
+    let mut i = 0;
+    while i < N {
+        out[i] = (x[i] << 1) | carry;
+        carry = x[i] >> 63;
+        i += 1;
+    }
+    if carry == 1 || limbs_ge_n(&out, m) {
+        sub_limbs(&out, m).0
+    } else {
+        out
+    }
+}
+
+/// `2^k mod m` (`m` odd, `m > 1`).
+pub const fn pow2_mod<const N: usize>(k: usize, m: &[u64; N]) -> [u64; N] {
+    let mut x = [0u64; N];
+    x[0] = 1;
+    let mut i = 0;
+    while i < k {
+        x = double_mod(&x, m);
+        i += 1;
+    }
+    x
+}
+
+/// The canonical integer `d^-1 mod m` for a small `d` coprime to the prime `m`:
+/// `(k m + 1) / d` for the `k < d` that makes it integral.
+pub const fn inv_small<const N: usize>(m: &[u64; N], d: u64) -> [u64; N] {
+    let mut k = 1u64;
+    while k < d {
+        // r = (k m + 1) mod d, limb by limb from the top.
+        let mut r = 0u128;
+        let mut i = N;
+        while i > 0 {
+            i -= 1;
+            r = ((r << 64) | (m[i] as u128)) % (d as u128);
+        }
+        if ((k as u128) * r + 1) % (d as u128) == 0 {
+            break;
+        }
+        k += 1;
+    }
+    // q = (k m + 1) / d with limbwise long division (k m + 1 < 2^(64 N) d).
+    let mut prod = [0u64; N];
+    let mut carry = 1u128;
+    let mut i = 0;
+    while i < N {
+        let t = (m[i] as u128) * (k as u128) + carry;
+        prod[i] = t as u64;
+        carry = t >> 64;
+        i += 1;
+    }
+    let mut out = [0u64; N];
+    let mut rem = carry;
+    let mut i = N;
+    while i > 0 {
+        i -= 1;
+        let cur = (rem << 64) | (prod[i] as u128);
+        out[i] = (cur / (d as u128)) as u64;
+        rem = cur % (d as u128);
+    }
+    out
+}
+
+/// `-m^-1 mod 2^64` for odd `m0`.
+pub const fn neg_inv_u64(m0: u64) -> u64 {
+    let mut inv = 1u64;
+    let mut i = 0;
+    while i < 6 {
+        inv = inv.wrapping_mul(2u64.wrapping_sub(m0.wrapping_mul(inv)));
+        i += 1;
+    }
+    inv.wrapping_neg()
+}
+
+/// The constants of one Montgomery prime field over `N` limbs.
+pub trait MontParams<const N: usize>:
+    'static + Copy + Default + PartialEq + Eq + fmt::Debug + Send + Sync
+{
+    const MODULUS: [u64; N];
+    const MODULUS_BITS: u32;
+    /// A quadratic non-residue `nr` (a small signed integer), so `F_p[i] / (i^2 - nr)` is a field.
+    const EXT2_NR: i64;
+    /// The pinned elliptic-curve FFT tree ([`crate::ecfft`]); `None` until one is pinned.
+    const ECFFT: Option<EcfftRaw<N>>;
+    const NAME: &'static str;
+    const R: [u64; N] = pow2_mod(64 * N, &Self::MODULUS);
+    const R2: [u64; N] = pow2_mod(128 * N, &Self::MODULUS);
+    const INV: u64 = neg_inv_u64(Self::MODULUS[0]);
+}
+
+/// An ECFFT tree as canonical little-endian integers: the curve `y^2 = x^3 + a2 x^2 + a4 x + a6`,
+/// a point `g` of order `2^log_order`, a coset offset `p`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EcfftRaw<const N: usize> {
+    pub a2: [u64; N],
+    pub a4: [u64; N],
+    pub a6: [u64; N],
+    pub gx: [u64; N],
+    pub gy: [u64; N],
+    pub px: [u64; N],
+    pub py: [u64; N],
+    pub log_order: usize,
+}
+
+impl<const N: usize, P: MontParams<N>> MontFp<N, P> {
+    /// The pinned ECFFT tree in field form.
+    pub fn ecfft_params() -> crate::ecfft::EcfftParams<Self> {
+        let raw = P::ECFFT.unwrap_or_else(|| panic!("no ECFFT tree is pinned for {}", P::NAME));
+        let f = |l: [u64; N]| Self::from_canonical(l).expect("pinned ECFFT constant below the modulus");
+        crate::ecfft::EcfftParams {
+            curve: crate::ecfft::Curve { a2: f(raw.a2), a4: f(raw.a4), a6: f(raw.a6) },
+            g: (f(raw.gx), f(raw.gy)),
+            p: (f(raw.px), f(raw.py)),
+            log_order: raw.log_order,
+        }
+    }
+}
+
+/// Domains built from pinned ECFFT trees, cached per (field, size).
+fn cached_ecfft_domain<const N: usize, P: MontParams<N>>(log_size: usize) -> &'static FoldDomain<MontFp<N, P>> {
+    use std::any::{Any, TypeId};
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    type Cache = Mutex<HashMap<(TypeId, usize), &'static (dyn Any + Send + Sync)>>;
+    static CACHE: OnceLock<Cache> = OnceLock::new();
+    let key = (TypeId::of::<P>(), log_size);
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(&d) = cache.lock().unwrap().get(&key) {
+        return d.downcast_ref::<FoldDomain<MontFp<N, P>>>().expect("cache entry type");
+    }
+    let dom = crate::ecfft::ecfft_domain(&MontFp::<N, P>::ecfft_params(), log_size);
+    let leaked: &'static FoldDomain<MontFp<N, P>> = Box::leak(Box::new(dom));
+    cache.lock().unwrap().entry(key).or_insert(leaked);
+    leaked
+}
+
+/// An element of `F_p` in Montgomery form (`a R mod p`, fully reduced).
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct MontFp<const N: usize, P: MontParams<N>>(pub [u64; N], PhantomData<P>);
+
+impl<const N: usize, P: MontParams<N>> Default for MontFp<N, P> {
+    fn default() -> Self {
+        Self::ZERO
+    }
+}
+
+impl<const N: usize, P: MontParams<N>> MontFp<N, P> {
+    pub const ZERO: Self = Self([0; N], PhantomData);
+    pub const ONE: Self = Self(P::R, PhantomData);
+
+    #[inline(always)]
+    const fn raw(limbs: [u64; N]) -> Self {
+        Self(limbs, PhantomData)
+    }
+
+    /// CIOS Montgomery product `a b R^-1 mod p`.
+    #[inline(always)]
+    const fn mont_mul(a: &[u64; N], b: &[u64; N]) -> [u64; N] {
+        let p = &P::MODULUS;
+        let mut t = [0u64; N];
+        let mut t_n = 0u64;
+        let mut i = 0;
+        while i < N {
+            let mut c = 0u64;
+            let mut j = 0;
+            while j < N {
+                let (lo, hi) = mac(t[j], a[j], b[i], c);
+                t[j] = lo;
+                c = hi;
+                j += 1;
+            }
+            let (s, t_n1) = adc(t_n, c, 0);
+            t_n = s;
+            let m = t[0].wrapping_mul(P::INV);
+            let (_, mut c2) = mac(t[0], m, p[0], 0);
+            let mut j = 1;
+            while j < N {
+                let (lo, hi) = mac(t[j], m, p[j], c2);
+                t[j - 1] = lo;
+                c2 = hi;
+                j += 1;
+            }
+            let (s, c3) = adc(t_n, c2, 0);
+            t[N - 1] = s;
+            t_n = t_n1 + c3;
+            i += 1;
+        }
+        if t_n != 0 || limbs_ge_n(&t, p) { sub_limbs(&t, p).0 } else { t }
+    }
+
+    /// The element with canonical integer value `limbs` (`None` if `>= p`).
+    pub const fn from_canonical(limbs: [u64; N]) -> Option<Self> {
+        if limbs_ge_n(&limbs, &P::MODULUS) {
+            return None;
+        }
+        Some(Self::raw(Self::mont_mul(&limbs, &P::R2)))
+    }
+
+    /// The canonical integer value, little-endian limbs.
+    pub const fn to_canonical(self) -> [u64; N] {
+        let mut one = [0u64; N];
+        one[0] = 1;
+        Self::mont_mul(&self.0, &one)
+    }
+
+    pub const fn from_u64_const(v: u64) -> Self {
+        let mut limbs = [0u64; N];
+        limbs[0] = v;
+        match Self::from_canonical(limbs) {
+            Some(x) => x,
+            None => Self::ZERO,
+        }
+    }
+
+    pub const fn mul_const(self, rhs: Self) -> Self {
+        Self::raw(Self::mont_mul(&self.0, &rhs.0))
+    }
+
+    pub const fn add_const(self, rhs: Self) -> Self {
+        let mut out = [0u64; N];
+        let mut carry = 0u64;
+        let mut i = 0;
+        while i < N {
+            let (s, c) = adc(self.0[i], rhs.0[i], carry);
+            out[i] = s;
+            carry = c;
+            i += 1;
+        }
+        if carry != 0 || limbs_ge_n(&out, &P::MODULUS) {
+            Self::raw(sub_limbs(&out, &P::MODULUS).0)
+        } else {
+            Self::raw(out)
+        }
+    }
+
+    pub const fn sub_const(self, rhs: Self) -> Self {
+        let (d, borrow) = sub_limbs(&self.0, &rhs.0);
+        if borrow != 0 {
+            let mut out = [0u64; N];
+            let mut carry = 0u64;
+            let mut i = 0;
+            while i < N {
+                let (s, c) = adc(d[i], P::MODULUS[i], carry);
+                out[i] = s;
+                carry = c;
+                i += 1;
+            }
+            Self::raw(out)
+        } else {
+            Self::raw(d)
+        }
+    }
+
+    pub const fn is_zero_const(self) -> bool {
+        let mut i = 0;
+        while i < N {
+            if self.0[i] != 0 {
+                return false;
+            }
+            i += 1;
+        }
+        true
+    }
+
+    /// `self^e` for an `N`-limb little-endian exponent, in const context.
+    pub const fn pow_const(self, exp: &[u64; N]) -> Self {
+        let mut acc = Self::ONE;
+        let mut i = 64 * N;
+        while i > 0 {
+            i -= 1;
+            acc = acc.mul_const(acc);
+            if (exp[i / 64] >> (i % 64)) & 1 == 1 {
+                acc = acc.mul_const(self);
+            }
+        }
+        acc
+    }
+
+    /// `self^e` for a little-endian exponent.
+    pub fn pow_limbs(self, exp: &[u64]) -> Self {
+        let mut acc = Self::ONE;
+        for i in (0..exp.len() * 64).rev() {
+            acc = acc.mul_const(acc);
+            if (exp[i / 64] >> (i % 64)) & 1 == 1 {
+                acc = acc.mul_const(self);
+            }
+        }
+        acc
+    }
+
+    /// `p - 2`, `(p - 1) / 2`.
+    fn modulus_minus(k: u64) -> [u64; N] {
+        let mut kk = [0u64; N];
+        kk[0] = k;
+        sub_limbs(&P::MODULUS, &kk).0
+    }
+
+    /// `1` if a nonzero square, `-1` if a non-square, `0` for zero.
+    pub fn legendre(self) -> i32 {
+        if self.is_zero_const() {
+            return 0;
+        }
+        let mut e = Self::modulus_minus(1);
+        shr1(&mut e);
+        let r = self.pow_limbs(&e);
+        if r == Self::ONE { 1 } else { -1 }
+    }
+
+    /// A square root (Tonelli–Shanks), `None` for non-squares.
+    pub fn sqrt(self) -> Option<Self> {
+        if self.is_zero_const() {
+            return Some(Self::ZERO);
+        }
+        if self.legendre() != 1 {
+            return None;
+        }
+        // p - 1 = q 2^s, q odd.
+        let mut q = Self::modulus_minus(1);
+        let mut s = 0u32;
+        while q[0] & 1 == 0 {
+            shr1(&mut q);
+            s += 1;
+        }
+        let mut z = Self::from_u64_const(2);
+        while z.legendre() != -1 {
+            z = z.add_const(Self::ONE);
+        }
+        let mut c = z.pow_limbs(&q);
+        let mut q1 = q;
+        add_small(&mut q1, 1);
+        shr1(&mut q1);
+        let mut x = self.pow_limbs(&q1);
+        let mut t = self.pow_limbs(&q);
+        let mut m = s;
+        while t != Self::ONE {
+            let mut i = 0u32;
+            let mut tt = t;
+            while tt != Self::ONE {
+                tt = tt.mul_const(tt);
+                i += 1;
+            }
+            let mut b = c;
+            for _ in 0..(m - i - 1) {
+                b = b.mul_const(b);
+            }
+            x = x.mul_const(b);
+            c = b.mul_const(b);
+            t = t.mul_const(c);
+            m = i;
+        }
+        Some(x)
+    }
+
+    /// Whether the canonical integer value is odd.
+    pub fn is_odd(self) -> bool {
+        self.to_canonical()[0] & 1 == 1
+    }
+}
+
+fn shr1<const N: usize>(x: &mut [u64; N]) {
+    for i in 0..N {
+        let hi = if i + 1 < N { x[i + 1] & 1 } else { 0 };
+        x[i] = (x[i] >> 1) | (hi << 63);
+    }
+}
+
+fn add_small<const N: usize>(x: &mut [u64; N], v: u64) {
+    let mut carry = v;
+    for limb in x.iter_mut() {
+        let (s, c) = adc(*limb, carry, 0);
+        *limb = s;
+        carry = c;
+        if carry == 0 {
+            break;
+        }
+    }
+}
+
+impl<const N: usize, P: MontParams<N>> fmt::Debug for MontFp<N, P> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let c = self.to_canonical();
+        write!(f, "0x")?;
+        for limb in c.iter().rev() {
+            write!(f, "{limb:016x}")?;
+        }
+        Ok(())
+    }
+}
+
+impl<const N: usize, P: MontParams<N>> Add for MontFp<N, P> {
+    type Output = Self;
+    #[inline(always)]
+    fn add(self, rhs: Self) -> Self {
+        self.add_const(rhs)
+    }
+}
+impl<const N: usize, P: MontParams<N>> Sub for MontFp<N, P> {
+    type Output = Self;
+    #[inline(always)]
+    fn sub(self, rhs: Self) -> Self {
+        self.sub_const(rhs)
+    }
+}
+impl<const N: usize, P: MontParams<N>> Neg for MontFp<N, P> {
+    type Output = Self;
+    #[inline(always)]
+    fn neg(self) -> Self {
+        Self::ZERO.sub_const(self)
+    }
+}
+impl<const N: usize, P: MontParams<N>> Mul for MontFp<N, P> {
+    type Output = Self;
+    #[inline(always)]
+    fn mul(self, rhs: Self) -> Self {
+        self.mul_const(rhs)
+    }
+}
+impl<const N: usize, P: MontParams<N>> AddAssign for MontFp<N, P> {
+    #[inline(always)]
+    fn add_assign(&mut self, rhs: Self) {
+        *self = *self + rhs;
+    }
+}
+impl<const N: usize, P: MontParams<N>> SubAssign for MontFp<N, P> {
+    #[inline(always)]
+    fn sub_assign(&mut self, rhs: Self) {
+        *self = *self - rhs;
+    }
+}
+impl<const N: usize, P: MontParams<N>> MulAssign for MontFp<N, P> {
+    #[inline(always)]
+    fn mul_assign(&mut self, rhs: Self) {
+        *self = *self * rhs;
+    }
+}
+
+impl<const N: usize, P: MontParams<N>> MontFp<N, P> {
+    fn sample_limbs(mut next: impl FnMut() -> u64) -> Self {
+        let top_bits = P::MODULUS_BITS as usize - 64 * (N - 1);
+        let mask = if top_bits >= 64 { u64::MAX } else { (1u64 << top_bits) - 1 };
+        loop {
+            let mut limbs = [0u64; N];
+            for limb in limbs.iter_mut() {
+                *limb = next();
+            }
+            limbs[N - 1] &= mask;
+            if let Some(x) = Self::from_canonical(limbs) {
+                return x;
+            }
+        }
+    }
+}
+
+impl<const N: usize, P: MontParams<N>> PrimeField for MontFp<N, P> {
+    const ZERO: Self = Self::ZERO;
+    const ONE: Self = Self::ONE;
+    const NEG_ONE: Self = Self::ZERO.sub_const(Self::ONE);
+    const INV2: Self = {
+        // (p + 1) / 2 as a canonical integer, then into Montgomery form.
+        let mut h = [0u64; N];
+        let mut carry = 1u64;
+        let mut i = 0;
+        while i < N {
+            let (s, c) = adc(P::MODULUS[i], carry, 0);
+            h[i] = s;
+            carry = c;
+            i += 1;
+        }
+        let mut out = [0u64; N];
+        let mut i = 0;
+        while i < N {
+            let hi = if i + 1 < N { h[i + 1] & 1 } else { carry };
+            out[i] = (h[i] >> 1) | (hi << 63);
+            i += 1;
+        }
+        match Self::from_canonical(out) {
+            Some(x) => x,
+            None => Self::ZERO,
+        }
+    };
+    const INV6: Self = match Self::from_canonical(inv_small(&P::MODULUS, 6)) {
+        Some(x) => x,
+        None => Self::ZERO,
+    };
+    const INV_FACT: [Self; 16] = {
+        let mut fact = Self::ONE;
+        let mut k = 1;
+        while k <= 15 {
+            fact = fact.mul_const(Self::from_u64_const(k as u64));
+            k += 1;
+        }
+        let mut out = [Self::ZERO; 16];
+        out[15] = fact.pow_const(&sub_limbs(&P::MODULUS, &{
+            let mut two = [0u64; N];
+            two[0] = 2;
+            two
+        }).0);
+        let mut k = 15;
+        while k > 0 {
+            out[k - 1] = out[k].mul_const(Self::from_u64_const(k as u64));
+            k -= 1;
+        }
+        out
+    };
+    const BYTES: usize = (P::MODULUS_BITS as usize).div_ceil(8);
+    const MODULUS_BITS: u32 = P::MODULUS_BITS;
+    type WideAcc = Self;
+
+    #[inline(always)]
+    fn from_u64(v: u64) -> Self {
+        Self::from_u64_const(v)
+    }
+    #[inline(always)]
+    fn is_zero(self) -> bool {
+        self.is_zero_const()
+    }
+    #[inline(always)]
+    fn square(self) -> Self {
+        self.mul_const(self)
+    }
+    #[inline(always)]
+    fn double(self) -> Self {
+        self.add_const(self)
+    }
+    fn inverse(self) -> Self {
+        if self.is_zero_const() {
+            return Self::ZERO;
+        }
+        self.pow_limbs(&Self::modulus_minus(2))
+    }
+    fn write_le(self, out: &mut [u8]) {
+        let c = self.to_canonical();
+        for (i, b) in out[..<Self as PrimeField>::BYTES].iter_mut().enumerate() {
+            *b = (c[i / 8] >> (8 * (i % 8))) as u8;
+        }
+    }
+    fn read_le(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() < <Self as PrimeField>::BYTES {
+            return None;
+        }
+        let mut limbs = [0u64; N];
+        for (i, &b) in bytes[..<Self as PrimeField>::BYTES].iter().enumerate() {
+            limbs[i / 8] |= (b as u64) << (8 * (i % 8));
+        }
+        Self::from_canonical(limbs)
+    }
+    fn sample_transcript(t: &mut Transcript) -> Self {
+        Self::sample_limbs(|| t.next_u64())
+    }
+    fn sample_rng(rng: &mut XofRng) -> Self {
+        Self::sample_limbs(|| rng.next_u64())
+    }
+    #[inline(always)]
+    fn wide_zero() -> Self {
+        Self::ZERO
+    }
+    #[inline(always)]
+    fn wide_add_prod(acc: &mut Self, a: Self, b: Self) {
+        *acc += a * b;
+    }
+    #[inline(always)]
+    fn wide_merge(dst: &mut Self, src: &Self) {
+        *dst += *src;
+    }
+    #[inline(always)]
+    fn wide_reduce(acc: Self) -> Self {
+        acc
+    }
+    fn domain(log_size: usize) -> &'static FoldDomain<Self> {
+        cached_ecfft_domain::<N, P>(log_size)
+    }
+}
+
+/// A base field used as its own scalar field.
+macro_rules! base_scalar_body {
+    () => {
+        type Base = Self;
+        const ZERO: Self = <Self as PrimeField>::ZERO;
+        const ONE: Self = <Self as PrimeField>::ONE;
+        const BYTES: usize = <Self as PrimeField>::BYTES;
+        const BASE_SLOTS: usize = 1;
+        type WideAcc = <Self as PrimeField>::WideAcc;
+
+        #[inline(always)]
+        fn from_base(x: Self) -> Self {
+            x
+        }
+        #[inline(always)]
+        fn mul_base(self, x: Self) -> Self {
+            self * x
+        }
+        #[inline(always)]
+        fn square(self) -> Self {
+            <Self as PrimeField>::square(self)
+        }
+        #[inline]
+        fn inverse(self) -> Self {
+            <Self as PrimeField>::inverse(self)
+        }
+        #[inline(always)]
+        fn is_zero(self) -> bool {
+            <Self as PrimeField>::is_zero(self)
+        }
+        #[inline(always)]
+        fn double(self) -> Self {
+            <Self as PrimeField>::double(self)
+        }
+        #[inline(always)]
+        fn wide_zero() -> Self::WideAcc {
+            <Self as PrimeField>::wide_zero()
+        }
+        #[inline(always)]
+        fn wide_add_prod(acc: &mut Self::WideAcc, a: Self, b: Self) {
+            <Self as PrimeField>::wide_add_prod(acc, a, b)
+        }
+        #[inline(always)]
+        fn wide_add_prod_base(acc: &mut Self::WideAcc, a: Self, b: Self) {
+            <Self as PrimeField>::wide_add_prod(acc, a, b)
+        }
+        #[inline(always)]
+        fn wide_merge(dst: &mut Self::WideAcc, src: &Self::WideAcc) {
+            <Self as PrimeField>::wide_merge(dst, src)
+        }
+        #[inline(always)]
+        fn wide_reduce(acc: Self::WideAcc) -> Self {
+            <Self as PrimeField>::wide_reduce(acc)
+        }
+        #[inline(always)]
+        fn write_base_slots(self, dst: &mut [Self]) {
+            dst[0] = self;
+        }
+        #[inline(always)]
+        fn add_slot_weight(weight: Self, slot: usize, weights: &mut [Self]) {
+            weights[slot] += weight;
+        }
+        fn append_bytes(&self, out: &mut Vec<u8>) {
+            let at = out.len();
+            out.resize(at + <Self as PrimeField>::BYTES, 0);
+            self.write_le(&mut out[at..]);
+        }
+        fn read_bytes(input: &mut &[u8]) -> Option<Self> {
+            let n = <Self as PrimeField>::BYTES;
+            if input.len() < n {
+                return None;
+            }
+            let v = Self::read_le(&input[..n])?;
+            *input = &input[n..];
+            Some(v)
+        }
+        fn sample_transcript(t: &mut Transcript) -> Self {
+            <Self as PrimeField>::sample_transcript(t)
+        }
+        fn sample_rng(rng: &mut XofRng) -> Self {
+            <Self as PrimeField>::sample_rng(rng)
+        }
+    };
+}
+
+impl<const N: usize, P: MontParams<N>> Scalar for MontFp<N, P> {
+    base_scalar_body!();
+}
+
+// ------------------------------------------------------------------------------------------------
+// Quadratic extensions `F_p[i] / (i^2 - nr)`
+// ------------------------------------------------------------------------------------------------
+
+/// A base field with a fixed quadratic non-residue.
+pub trait HasExt2: PrimeField + Scalar<Base = Self> {
+    /// The non-residue `nr` with `i^2 = nr`.
+    const NR: Self;
+}
+
+impl<const N: usize, P: MontParams<N>> HasExt2 for MontFp<N, P> {
+    const NR: Self = if P::EXT2_NR >= 0 {
+        Self::from_u64_const(P::EXT2_NR as u64)
+    } else {
+        Self::ZERO.sub_const(Self::from_u64_const(P::EXT2_NR.unsigned_abs()))
+    };
+}
+
+/// `c0 + c1 i` with `i^2 = B::NR`.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct Ext2<B: HasExt2> {
+    pub c0: B,
+    pub c1: B,
+}
+
+impl<B: HasExt2> fmt::Debug for Ext2<B> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "({:?} + {:?} i)", self.c0, self.c1)
+    }
+}
+
+impl<B: HasExt2> Add for Ext2<B> {
+    type Output = Self;
+    #[inline(always)]
+    fn add(self, rhs: Self) -> Self {
+        Self { c0: self.c0 + rhs.c0, c1: self.c1 + rhs.c1 }
+    }
+}
+impl<B: HasExt2> Sub for Ext2<B> {
+    type Output = Self;
+    #[inline(always)]
+    fn sub(self, rhs: Self) -> Self {
+        Self { c0: self.c0 - rhs.c0, c1: self.c1 - rhs.c1 }
+    }
+}
+impl<B: HasExt2> Neg for Ext2<B> {
+    type Output = Self;
+    #[inline(always)]
+    fn neg(self) -> Self {
+        Self { c0: -self.c0, c1: -self.c1 }
+    }
+}
+impl<B: HasExt2> Mul for Ext2<B> {
+    type Output = Self;
+    #[inline(always)]
+    fn mul(self, rhs: Self) -> Self {
+        let a = self.c0 * rhs.c0;
+        let b = self.c1 * rhs.c1;
+        let c = (self.c0 + self.c1) * (rhs.c0 + rhs.c1);
+        Self { c0: a + B::NR * b, c1: c - a - b }
+    }
+}
+impl<B: HasExt2> AddAssign for Ext2<B> {
+    #[inline(always)]
+    fn add_assign(&mut self, rhs: Self) {
+        *self = *self + rhs;
+    }
+}
+impl<B: HasExt2> SubAssign for Ext2<B> {
+    #[inline(always)]
+    fn sub_assign(&mut self, rhs: Self) {
+        *self = *self - rhs;
+    }
+}
+impl<B: HasExt2> MulAssign for Ext2<B> {
+    #[inline(always)]
+    fn mul_assign(&mut self, rhs: Self) {
+        *self = *self * rhs;
+    }
+}
+
+impl<B: HasExt2> Scalar for Ext2<B> {
+    type Base = B;
+    const ZERO: Self = Self { c0: <B as PrimeField>::ZERO, c1: <B as PrimeField>::ZERO };
+    const ONE: Self = Self { c0: <B as PrimeField>::ONE, c1: <B as PrimeField>::ZERO };
+    const BYTES: usize = 2 * <B as PrimeField>::BYTES;
+    const BASE_SLOTS: usize = 2;
+    type WideAcc = Self;
+
+    #[inline(always)]
+    fn from_base(x: B) -> Self {
+        Self { c0: x, c1: <B as PrimeField>::ZERO }
+    }
+    #[inline(always)]
+    fn mul_base(self, x: B) -> Self {
+        Self { c0: self.c0 * x, c1: self.c1 * x }
+    }
+    #[inline(always)]
+    fn square(self) -> Self {
+        self * self
+    }
+    fn inverse(self) -> Self {
+        // (c0 - c1 i) / (c0^2 - nr c1^2)
+        let norm = PrimeField::square(self.c0) - B::NR * PrimeField::square(self.c1);
+        let inv = PrimeField::inverse(norm);
+        Self { c0: self.c0 * inv, c1: -(self.c1 * inv) }
+    }
+    #[inline(always)]
+    fn is_zero(self) -> bool {
+        PrimeField::is_zero(self.c0) && PrimeField::is_zero(self.c1)
+    }
+    #[inline(always)]
+    fn double(self) -> Self {
+        self + self
+    }
+    #[inline(always)]
+    fn wide_zero() -> Self {
+        <Self as Scalar>::ZERO
+    }
+    #[inline(always)]
+    fn wide_add_prod(acc: &mut Self, a: Self, b: Self) {
+        *acc += a * b;
+    }
+    #[inline(always)]
+    fn wide_add_prod_base(acc: &mut Self, a: Self, b: B) {
+        *acc += a.mul_base(b);
+    }
+    #[inline(always)]
+    fn wide_merge(dst: &mut Self, src: &Self) {
+        *dst += *src;
+    }
+    #[inline(always)]
+    fn wide_reduce(acc: Self) -> Self {
+        acc
+    }
+    #[inline(always)]
+    fn write_base_slots(self, dst: &mut [B]) {
+        dst[0] = self.c0;
+        dst[1] = self.c1;
+    }
+    #[inline(always)]
+    fn add_slot_weight(weight: Self, slot: usize, weights: &mut [Self]) {
+        // A scalar stored as two base slots `(c0, c1)` contributes `w c0 + (w i) c1`.
+        weights[slot] += weight;
+        weights[slot + 1] += weight * Self { c0: <B as PrimeField>::ZERO, c1: <B as PrimeField>::ONE };
+    }
+    fn append_bytes(&self, out: &mut Vec<u8>) {
+        let at = out.len();
+        out.resize(at + 2 * <B as PrimeField>::BYTES, 0);
+        self.c0.write_le(&mut out[at..]);
+        self.c1.write_le(&mut out[at + <B as PrimeField>::BYTES..]);
+    }
+    fn read_bytes(input: &mut &[u8]) -> Option<Self> {
+        let n = <B as PrimeField>::BYTES;
+        if input.len() < 2 * n {
+            return None;
+        }
+        let c0 = <B as PrimeField>::read_le(&input[..n])?;
+        let c1 = <B as PrimeField>::read_le(&input[n..2 * n])?;
+        *input = &input[2 * n..];
+        Some(Self { c0, c1 })
+    }
+    fn sample_transcript(t: &mut Transcript) -> Self {
+        let c0 = <B as PrimeField>::sample_transcript(t);
+        let c1 = <B as PrimeField>::sample_transcript(t);
+        Self { c0, c1 }
+    }
+    fn sample_rng(rng: &mut XofRng) -> Self {
+        let c0 = <B as PrimeField>::sample_rng(rng);
+        let c1 = <B as PrimeField>::sample_rng(rng);
+        Self { c0, c1 }
+    }
+}
+

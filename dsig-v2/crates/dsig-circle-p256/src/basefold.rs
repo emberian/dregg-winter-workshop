@@ -32,8 +32,8 @@ use dsig_field::par;
 use dsig_field::rng::XofRng;
 use dsig_field::Transcript;
 
-use crate::circle::{CircleDomain, cached_domain, fold_scalar_in_place};
-use crate::fp256::{CircleScalar, Fp256};
+use crate::domain::{FoldDomain, fold_scalar_in_place};
+use crate::field::{PrimeField, Scalar};
 
 /// Pad slots of the unit tests' fixed toy layouts (`quad_gkr`, `mac_link` tests). Deployed layouts
 /// reserve [`CircleBaseFoldParams::pad_slots`], which grows with the query count.
@@ -224,24 +224,25 @@ fn hash_bytes(digest_bytes: usize, input: &[u8]) -> Vec<u8> {
 }
 
 /// Byte length of an interleaved leaf message `LEAF_PREFIX || fiber || R(idx) || salt`.
-const fn leaf_message_len<S: CircleScalar>(fiber_len: usize, salt_bytes: usize) -> usize {
-    1 + fiber_len * Fp256::BYTES + S::BYTES + salt_bytes
+const fn leaf_message_len<S: Scalar>(fiber_len: usize, salt_bytes: usize) -> usize {
+    1 + fiber_len * <S::Base as PrimeField>::BYTES + S::BYTES + salt_bytes
 }
 
 /// Write the interleaved leaf message `LEAF_PREFIX || fiber || R(idx) || salt` into `buf`
 /// (exactly [`leaf_message_len`] bytes).
-fn write_leaf_message<S: CircleScalar>(fiber: &[Fp256], r_val: S, salt: &[u8], buf: &mut [u8]) {
+fn write_leaf_message<S: Scalar>(fiber: &[S::Base], r_val: S, salt: &[u8], buf: &mut [u8]) {
+    let fb = <S::Base as PrimeField>::BYTES;
     let (prefix, rest) = buf.split_first_mut().expect("non-empty leaf message");
     *prefix = LEAF_PREFIX;
-    let (fib_bytes, rest) = rest.split_at_mut(fiber.len() * Fp256::BYTES);
-    for (dst, f) in fib_bytes.chunks_exact_mut(Fp256::BYTES).zip(fiber) {
-        dst.copy_from_slice(&f.to_le_bytes());
+    let (fib_bytes, rest) = rest.split_at_mut(fiber.len() * fb);
+    for (dst, f) in fib_bytes.chunks_exact_mut(fb).zip(fiber) {
+        f.write_le(dst);
     }
     let (r_bytes, salt_dst) = rest.split_at_mut(S::BYTES);
-    let mut slots = [Fp256::ZERO; 2];
+    let mut slots = [<S::Base as PrimeField>::ZERO; 2];
     r_val.write_base_slots(&mut slots[..S::BASE_SLOTS]);
-    for (dst, f) in r_bytes.chunks_exact_mut(Fp256::BYTES).zip(&slots) {
-        dst.copy_from_slice(&f.to_le_bytes());
+    for (dst, f) in r_bytes.chunks_exact_mut(fb).zip(&slots) {
+        f.write_le(dst);
     }
     salt_dst.copy_from_slice(salt);
 }
@@ -580,18 +581,18 @@ pub struct CircleCommitment {
     pub root: Vec<u8>,
 }
 
-pub struct CircleProverState<S: CircleScalar> {
+pub struct CircleProverState<S: Scalar> {
     pub params: CircleBaseFoldParams,
-    pub domain: &'static CircleDomain,
-    pub coeffs: Vec<Fp256>,
-    pub code0: Vec<Fp256>,
+    pub domain: &'static FoldDomain<S::Base>,
+    pub coeffs: Vec<S::Base>,
+    pub code0: Vec<S::Base>,
     pub mask_r: Vec<S>,
     pub code_r: Vec<S>,
     salts: Vec<u8>,
     tree: VarMerkleTree,
 }
 
-impl<S: CircleScalar> CircleProverState<S> {
+impl<S: Scalar> CircleProverState<S> {
     pub fn commitment(&self) -> CircleCommitment {
         CircleCommitment { root: self.tree.root() }
     }
@@ -599,7 +600,7 @@ impl<S: CircleScalar> CircleProverState<S> {
 
 /// 1-Round Interleaved Hiding Circle-BaseFold opening proof.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CircleBaseFoldProof<S: CircleScalar> {
+pub struct CircleBaseFoldProof<S: Scalar> {
     /// `fold0` degree-2 sumcheck round polynomials `(p(0), p(2))` (`p(1) = claim - p(0)`).
     pub fold_sumcheck: Vec<[S; 2]>,
     /// Claimed inner product `<R, W_folded>`.
@@ -609,7 +610,7 @@ pub struct CircleBaseFoldProof<S: CircleScalar> {
     /// PoW grinding nonce.
     pub pow_nonce: u64,
     /// Opened base-field fibers (`queries * 2^fold0` `Fp256` elements).
-    pub opened_fibers: Vec<Fp256>,
+    pub opened_fibers: Vec<S::Base>,
     /// Opened folded mask symbols `R[idx]` (`queries` elements of `S`).
     pub opened_r: Vec<S>,
     /// Opened per-leaf salts (`queries * salt_bytes` bytes).
@@ -618,7 +619,7 @@ pub struct CircleBaseFoldProof<S: CircleScalar> {
     pub merkle_siblings: Vec<u8>,
 }
 
-impl<S: CircleScalar> CircleBaseFoldProof<S> {
+impl<S: Scalar> CircleBaseFoldProof<S> {
     pub fn to_bytes(&self, params: &CircleBaseFoldParams) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.byte_len(params));
         out.extend_from_slice(WIRE_MAGIC);
@@ -636,7 +637,9 @@ impl<S: CircleScalar> CircleBaseFoldProof<S> {
         }
         out.extend_from_slice(&self.pow_nonce.to_le_bytes());
         for f in &self.opened_fibers {
-            out.extend_from_slice(&f.to_le_bytes());
+            let at = out.len();
+            out.resize(at + <S::Base as PrimeField>::BYTES, 0);
+            f.write_le(&mut out[at..]);
         }
         for r in &self.opened_r {
             r.append_bytes(&mut out);
@@ -679,14 +682,14 @@ impl<S: CircleScalar> CircleBaseFoldProof<S> {
         rest = &rest[8..];
 
         let fib_count = expected.queries * expected.fiber_len();
-        if rest.len() < fib_count * 32 {
+        let fb = <S::Base as PrimeField>::BYTES;
+        if rest.len() < fib_count * fb {
             return None;
         }
         let mut opened_fibers = Vec::with_capacity(fib_count);
         for _ in 0..fib_count {
-            let arr: [u8; 32] = rest[..32].try_into().ok()?;
-            opened_fibers.push(Fp256::from_le_bytes(&arr)?);
-            rest = &rest[32..];
+            opened_fibers.push(<S::Base as PrimeField>::read_le(&rest[..fb])?);
+            rest = &rest[fb..];
         }
         let mut opened_r = Vec::with_capacity(expected.queries);
         for _ in 0..expected.queries {
@@ -723,7 +726,7 @@ impl<S: CircleScalar> CircleBaseFoldProof<S> {
             + S::BYTES
             + self.final_g.len() * S::BYTES
             + 8
-            + self.opened_fibers.len() * 32
+            + self.opened_fibers.len() * <S::Base as PrimeField>::BYTES
             + self.opened_r.len() * S::BYTES
             + self.opened_salts.len()
             + 4
@@ -735,9 +738,9 @@ impl<S: CircleScalar> CircleBaseFoldProof<S> {
 /// Commit a `2^log_deg`-element `Fp256` coefficient vector (whose low `PAD_SLOTS` entries are
 /// uniform random `Fp256` pads) together with a fresh folded mask polynomial `R` into ONE
 /// interleaved Octopus-deduplicated Merkle tree.
-pub fn commit<S: CircleScalar>(
+pub fn commit<S: Scalar>(
     params: &CircleBaseFoldParams,
-    coeffs: Vec<Fp256>,
+    coeffs: Vec<S::Base>,
     rng: &mut XofRng,
 ) -> Result<(CircleCommitment, CircleProverState<S>), BaseFoldError> {
     params.validate()?;
@@ -745,7 +748,7 @@ pub fn commit<S: CircleScalar>(
     if coeffs.len() != deg {
         return Err(BaseFoldError::Shape);
     }
-    let domain = cached_domain(params.log_domain());
+    let domain = <S::Base as PrimeField>::domain(params.log_domain());
     let code0 = domain.fft_base(&coeffs);
 
     let r_deg = params.folded_deg();
@@ -794,10 +797,10 @@ pub fn commit<S: CircleScalar>(
 /// Evaluate univariate degree-2 polynomial given `p(0), p(1), p(2)` at point `r`:
 /// `p(r) = p0*(1-r)(2-r)/2 + p1*r*(2-r) + p2*r*(r-1)/2`.
 #[inline]
-fn eval_deg2<S: CircleScalar>(p0: S, p1: S, p2: S, r: S) -> S {
+fn eval_deg2<S: Scalar>(p0: S, p1: S, p2: S, r: S) -> S {
     let one = S::ONE;
     let two = one + one;
-    let inv2 = S::from_base(Fp256::INV2);
+    let inv2 = S::from_base(<S::Base as PrimeField>::INV2);
     let l0 = (one - r) * (two - r) * inv2;
     let l1 = r * (two - r);
     let l2 = r * (r - one) * inv2;
@@ -807,7 +810,7 @@ fn eval_deg2<S: CircleScalar>(p0: S, p1: S, p2: S, r: S) -> S {
 /// Open a single linear query `<coeffs, weights> = claim` against a committed Circle-BaseFold
 /// state (1 round: `fold0` lockstep sumcheck + folding steps, clear masked folded poly `g`,
 /// PoW grinding, and Octopus Merkle fiber openings).
-pub fn open<S: CircleScalar>(
+pub fn open<S: Scalar>(
     state: &CircleProverState<S>,
     weights: &[S],
     claim: S,
@@ -834,7 +837,7 @@ pub fn open<S: CircleScalar>(
             let (w0, w1) = (w_pair[0], w_pair[1]);
             S::wide_add_prod_base(&mut a0, w0, c0);
             S::wide_add_prod_base(&mut a1, w1, c1);
-            let c2 = c1.double_fast() - c0;
+            let c2 = PrimeField::double(c1) - c0;
             let w2 = w1.double() - w0;
             S::wide_add_prod_base(&mut a2, w2, c2);
         }
@@ -939,7 +942,7 @@ pub fn open<S: CircleScalar>(
 }
 
 /// Verify a 1-Round Interleaved Hiding Circle-BaseFold opening proof.
-pub fn verify<S: CircleScalar>(
+pub fn verify<S: Scalar>(
     params: &CircleBaseFoldParams,
     commitment: &CircleCommitment,
     weights: &[S],
@@ -1029,7 +1032,7 @@ pub fn verify<S: CircleScalar>(
     }
 
     // Verify `Fold_r(fiber) + beta * R[idx] == g(idx)` at every queried fiber using pruned DIF FFT.
-    let domain = cached_domain(params.log_domain());
+    let domain = <S::Base as PrimeField>::domain(params.log_domain());
     let g_evals = domain.eval_folded_batch(&proof.final_g, params.fold0, &indices);
     for (k, &idx) in indices.iter().enumerate() {
         let fib = &proof.opened_fibers[k * fiber_len..(k + 1) * fiber_len];
@@ -1045,7 +1048,7 @@ pub fn verify<S: CircleScalar>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fp256::Fp256Ext2;
+    use crate::fp256::{Fp256, Fp256Ext2};
 
     #[test]
     fn lockstep_hashing_matches_scalar_turboshake() {
@@ -1075,7 +1078,7 @@ mod tests {
         }
     }
 
-    fn run_roundtrip<S: CircleScalar>(profile: CircleP256Profile) -> usize {
+    fn run_roundtrip<S: Scalar<Base = Fp256>>(profile: CircleP256Profile) -> usize {
         let mut params = CircleBaseFoldParams::for_profile(profile, 12);
         params.grind_bits = 10; // fast unit-test grinding (real grind tested in bench)
         let mut rng = XofRng::from_seed([0x21; 32]);

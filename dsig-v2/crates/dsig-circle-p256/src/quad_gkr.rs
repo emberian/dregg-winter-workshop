@@ -1,4 +1,4 @@
-//! Zero-Knowledge Layered Quad-GKR over `CircleScalar` (`Fp256` for `Everyday80`, `Fp256Ext2`
+//! Zero-Knowledge Layered Quad-GKR over `Scalar` (`Fp256` for `Everyday80`, `Fp256Ext2`
 //! for `Standard128`), with Libra univariate-separable sumcheck masks and randomized internal layer
 //! extensions committed directly inside the single `CircleBaseFold` vector `V_D`.
 //!
@@ -13,30 +13,30 @@ use dsig_field::rng::XofRng;
 use dsig_field::Transcript;
 
 use crate::basefold::PAD_SLOTS;
-use crate::circle::{PAR_MIN_PAIRS, eq_table, eq_table_scaled, fold_scalar_in_place};
-use crate::fp256::{CircleScalar, Fp256};
+use crate::domain::{PAR_MIN_PAIRS, eq_table, eq_table_scaled, fold_scalar_in_place};
+use crate::field::{PrimeField, Scalar};
 
 /// Input-layer index holding the pinned constant `1` (just above the MDS pad slots).
 pub const ONE_WIRE: usize = PAD_SLOTS;
 
 /// One sparse quadratic term `V_out[out] += coeff * V_in[left] * V_in[right]`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct QuadEntry {
+pub struct QuadEntry<B: PrimeField> {
     pub out: u32,
     pub left: u32,
     pub right: u32,
-    pub coeff: Fp256,
+    pub coeff: B,
 }
 
 /// One layer of a layered quadratic circuit (`V_out` of size `2^log_out`, `V_in` of size `2^log_in`).
 #[derive(Clone, Debug)]
-pub struct QuadLayer {
+pub struct QuadLayer<B: PrimeField> {
     pub log_out: usize,
     pub log_in: usize,
-    pub entries: Vec<QuadEntry>,
+    pub entries: Vec<QuadEntry<B>>,
 }
 
-impl QuadLayer {
+impl<B: PrimeField> QuadLayer<B> {
     #[inline]
     pub fn out_len(&self) -> usize {
         1usize << self.log_out
@@ -47,15 +47,15 @@ impl QuadLayer {
         1usize << self.log_in
     }
 
-    /// Evaluate `V_out` from `V_in` over `Fp256`.
-    pub fn eval_base(&self, v_in: &[Fp256]) -> Vec<Fp256> {
+    /// Evaluate `V_out` from `V_in` over the base field.
+    pub fn eval_base(&self, v_in: &[B]) -> Vec<B> {
         debug_assert_eq!(v_in.len(), self.in_len());
-        let mut out = vec![Fp256::ZERO; self.out_len()];
+        let mut out = vec![B::ZERO; self.out_len()];
         for e in &self.entries {
             let prod = v_in[e.left as usize] * v_in[e.right as usize];
-            if e.coeff == Fp256::ONE {
+            if e.coeff == B::ONE {
                 out[e.out as usize] += prod;
-            } else if e.coeff == Fp256::NEG_ONE {
+            } else if e.coeff == B::NEG_ONE {
                 out[e.out as usize] -= prod;
             } else {
                 out[e.out as usize] += e.coeff * prod;
@@ -67,15 +67,15 @@ impl QuadLayer {
 
 /// Internal abstraction allowing precompiled static/parametric circuits to drive Quad-GKR
 /// without materializing `Vec<QuadEntry>` on every prove/verify.
-pub(crate) trait QuadLayerOps {
+pub(crate) trait QuadLayerOps<B: PrimeField> {
     fn log_out(&self) -> usize;
     fn log_in(&self) -> usize;
-    fn accumulate_phase1<S: CircleScalar>(&self, w_g: &[S], v_next_base: &[Fp256], a_tbl: &mut [S]);
-    fn accumulate_phase2<S: CircleScalar>(&self, w_g: &[S], eq_u: &[S], h_tbl: &mut [S]);
-    fn eval_c_uv<S: CircleScalar>(&self, w_g: &[S], eq_u: &[S], eq_v: &[S]) -> S;
+    fn accumulate_phase1<S: Scalar<Base = B>>(&self, w_g: &[S], v_next_base: &[B], a_tbl: &mut [S]);
+    fn accumulate_phase2<S: Scalar<Base = B>>(&self, w_g: &[S], eq_u: &[S], h_tbl: &mut [S]);
+    fn eval_c_uv<S: Scalar<Base = B>>(&self, w_g: &[S], eq_u: &[S], eq_v: &[S]) -> S;
 }
 
-impl QuadLayerOps for QuadLayer {
+impl<B: PrimeField> QuadLayerOps<B> for QuadLayer<B> {
     #[inline]
     fn log_out(&self) -> usize {
         self.log_out
@@ -85,7 +85,7 @@ impl QuadLayerOps for QuadLayer {
         self.log_in
     }
 
-    fn accumulate_phase1<S: CircleScalar>(&self, w_g: &[S], v_next_base: &[Fp256], a_tbl: &mut [S]) {
+    fn accumulate_phase1<S: Scalar<Base = B>>(&self, w_g: &[S], v_next_base: &[B], a_tbl: &mut [S]) {
         let entries = &self.entries;
         let mut i = 0;
         while i < entries.len() {
@@ -93,14 +93,14 @@ impl QuadLayerOps for QuadLayer {
             let wg = w_g[out as usize];
             while i < entries.len() && entries[i].out == out {
                 let left = entries[i].left;
-                let mut v_sum = Fp256::ZERO;
+                let mut v_sum = B::ZERO;
                 while i < entries.len() && entries[i].out == out && entries[i].left == left {
                     let e = &entries[i];
                     let vr = v_next_base[e.right as usize];
                     if !vr.is_zero() {
-                        if e.coeff == Fp256::ONE {
+                        if e.coeff == B::ONE {
                             v_sum += vr;
-                        } else if e.coeff == Fp256::NEG_ONE {
+                        } else if e.coeff == B::NEG_ONE {
                             v_sum -= vr;
                         } else {
                             v_sum += e.coeff * vr;
@@ -109,9 +109,9 @@ impl QuadLayerOps for QuadLayer {
                     i += 1;
                 }
                 if !v_sum.is_zero() {
-                    if v_sum == Fp256::ONE {
+                    if v_sum == B::ONE {
                         a_tbl[left as usize] += wg;
-                    } else if v_sum == Fp256::NEG_ONE {
+                    } else if v_sum == B::NEG_ONE {
                         a_tbl[left as usize] -= wg;
                     } else {
                         a_tbl[left as usize] += wg.mul_base(v_sum);
@@ -121,7 +121,7 @@ impl QuadLayerOps for QuadLayer {
         }
     }
 
-    fn accumulate_phase2<S: CircleScalar>(&self, w_g: &[S], eq_u: &[S], h_tbl: &mut [S]) {
+    fn accumulate_phase2<S: Scalar<Base = B>>(&self, w_g: &[S], eq_u: &[S], h_tbl: &mut [S]) {
         let entries = &self.entries;
         let mut i = 0;
         while i < entries.len() {
@@ -132,9 +132,9 @@ impl QuadLayerOps for QuadLayer {
                 let w_ol = wg * eq_u[left as usize];
                 while i < entries.len() && entries[i].out == out && entries[i].left == left {
                     let e = &entries[i];
-                    if e.coeff == Fp256::ONE {
+                    if e.coeff == B::ONE {
                         h_tbl[e.right as usize] += w_ol;
-                    } else if e.coeff == Fp256::NEG_ONE {
+                    } else if e.coeff == B::NEG_ONE {
                         h_tbl[e.right as usize] -= w_ol;
                     } else {
                         h_tbl[e.right as usize] += w_ol.mul_base(e.coeff);
@@ -145,7 +145,7 @@ impl QuadLayerOps for QuadLayer {
         }
     }
 
-    fn eval_c_uv<S: CircleScalar>(&self, w_g: &[S], eq_u: &[S], eq_v: &[S]) -> S {
+    fn eval_c_uv<S: Scalar<Base = B>>(&self, w_g: &[S], eq_u: &[S], eq_v: &[S]) -> S {
         let entries = &self.entries;
         let mut total = S::wide_zero();
         let mut i = 0;
@@ -158,9 +158,9 @@ impl QuadLayerOps for QuadLayer {
                 while i < entries.len() && entries[i].out == out && entries[i].left == left {
                     let e = &entries[i];
                     let ev = eq_v[e.right as usize];
-                    if e.coeff == Fp256::ONE {
+                    if e.coeff == B::ONE {
                         r_acc += ev;
-                    } else if e.coeff == Fp256::NEG_ONE {
+                    } else if e.coeff == B::NEG_ONE {
                         r_acc -= ev;
                     } else {
                         r_acc += ev.mul_base(e.coeff);
@@ -178,12 +178,12 @@ impl QuadLayerOps for QuadLayer {
 /// A depth-`D` layered quadratic program (`layers[0]` produces the zero-checked output layer `V_0`;
 /// `layers[D - 1]` reads the committed input layer `V_D`, with `one_wire` pinned to `1`).
 #[derive(Clone, Debug)]
-pub struct QuadProgram {
+pub struct QuadProgram<B: PrimeField> {
     pub one_wire: usize,
-    pub layers: Vec<QuadLayer>,
+    pub layers: Vec<QuadLayer<B>>,
 }
 
-impl QuadProgram {
+impl<B: PrimeField> QuadProgram<B> {
     pub fn depth(&self) -> usize {
         self.layers.len()
     }
@@ -194,7 +194,7 @@ impl QuadProgram {
 
     /// Evaluate all layers from bottom (`V_D = input`) up to top (`V_0`), returning
     /// `[V_0, V_1, ..., V_D]`.
-    pub fn eval_all(&self, input: Vec<Fp256>) -> Vec<Vec<Fp256>> {
+    pub fn eval_all(&self, input: Vec<B>) -> Vec<Vec<B>> {
         let d = self.layers.len();
         let mut vals = vec![Vec::new(); d + 1];
         vals[d] = input;
@@ -230,12 +230,12 @@ pub struct MaskLayout {
 }
 
 impl MaskLayout {
-    pub fn compute<S: CircleScalar>(prog: &QuadProgram, base_slot: usize) -> Self {
+    pub fn compute<S: Scalar>(prog: &QuadProgram<S::Base>, base_slot: usize) -> Self {
         let log_ins: Vec<usize> = prog.layers.iter().map(|l| l.log_in).collect();
         Self::compute_from_log_ins::<S>(&log_ins, base_slot)
     }
 
-    pub(crate) fn compute_from_log_ins<S: CircleScalar>(log_ins: &[usize], base_slot: usize) -> Self {
+    pub(crate) fn compute_from_log_ins<S: Scalar>(log_ins: &[usize], base_slot: usize) -> Self {
         let d = log_ins.len();
         let stride = S::BASE_SLOTS;
         let mut cur = base_slot;
@@ -262,14 +262,14 @@ impl MaskLayout {
 
 /// One univariate-separable Libra mask `M(x) = m0 + sum_k (c1[k] x_k + c2[k] x_k^2) + c3_last x_{n-1}^3`.
 #[derive(Clone, Debug)]
-struct LibraMask<S: CircleScalar> {
+struct LibraMask<S: Scalar> {
     m0: S,
     c1: Vec<S>,
     c2: Vec<S>,
     c3_last: Option<S>,
 }
 
-impl<S: CircleScalar> LibraMask<S> {
+impl<S: Scalar> LibraMask<S> {
     fn sample(n: usize, cubic_last: bool, rng: &mut XofRng) -> Self {
         let m0 = S::sample_rng(rng);
         let c1 = (0..n).map(|_| S::sample_rng(rng)).collect();
@@ -278,7 +278,7 @@ impl<S: CircleScalar> LibraMask<S> {
         Self { m0, c1, c2, c3_last }
     }
 
-    fn write_into(&self, base_slot: usize, input: &mut [Fp256]) {
+    fn write_into(&self, base_slot: usize, input: &mut [S::Base]) {
         let stride = S::BASE_SLOTS;
         let mut pos = base_slot;
         self.m0.write_base_slots(&mut input[pos..pos + stride]);
@@ -378,32 +378,31 @@ impl<S: CircleScalar> LibraMask<S> {
 }
 
 #[inline]
-fn pow2_scalar<S: CircleScalar>(exp: usize) -> S {
-    let mut acc = Fp256::ONE;
+fn pow2_scalar<S: Scalar>(exp: usize) -> S {
+    let mut acc = <S::Base as PrimeField>::ONE;
     for _ in 0..exp {
-        acc = acc.double_fast();
+        acc = PrimeField::double(acc);
     }
     S::from_base(acc)
 }
 
 /// Evaluate degree-2 polynomial given `p(0), p(1), p(2)` at `r`.
 #[inline]
-fn eval_deg2<S: CircleScalar>(p0: S, p1: S, p2: S, r: S) -> S {
+fn eval_deg2<S: Scalar>(p0: S, p1: S, p2: S, r: S) -> S {
     let one = S::ONE;
     let two = one + one;
-    let inv2 = S::from_base(Fp256::INV2);
+    let inv2 = S::from_base(<S::Base as PrimeField>::INV2);
     p0 * (one - r) * (two - r) * inv2 + p1 * r * (two - r) + p2 * r * (r - one) * inv2
 }
 
 /// Evaluate degree-3 polynomial given `p(0), p(1), p(2), p(3)` at `r`.
 #[inline]
-fn eval_deg3<S: CircleScalar>(p0: S, p1: S, p2: S, p3: S, r: S) -> S {
+fn eval_deg3<S: Scalar>(p0: S, p1: S, p2: S, p3: S, r: S) -> S {
     let one = S::ONE;
     let two = one + one;
     let three = two + one;
-    let inv2 = S::from_base(Fp256::INV2);
-    const INV6: Fp256 = Fp256::from_u64(6).inverse();
-    let inv6 = S::from_base(INV6);
+    let inv2 = S::from_base(<S::Base as PrimeField>::INV2);
+    let inv6 = S::from_base(<S::Base as PrimeField>::INV6);
     let rm1 = r - one;
     let rm2 = r - two;
     let rm3 = r - three;
@@ -415,19 +414,19 @@ fn eval_deg3<S: CircleScalar>(p0: S, p1: S, p2: S, p3: S, r: S) -> S {
 }
 
 /// All sampled masks for one proof (written into `V_D` BEFORE `CircleBaseFold::commit`!).
-pub struct QuadGkrMasks<S: CircleScalar> {
+pub struct QuadGkrMasks<S: Scalar> {
     pub layout: MaskLayout,
     rand_ab: Vec<Option<[S; 2]>>,
     phase1: Vec<LibraMask<S>>,
     phase2: Vec<LibraMask<S>>,
 }
 
-impl<S: CircleScalar> QuadGkrMasks<S> {
+impl<S: Scalar> QuadGkrMasks<S> {
     /// Sample all masks for `prog` and write their base-field limbs into `input[base_slot..]`.
     pub fn sample_and_write(
-        prog: &QuadProgram,
+        prog: &QuadProgram<S::Base>,
         base_slot: usize,
-        input: &mut [Fp256],
+        input: &mut [S::Base],
         rng: &mut XofRng,
     ) -> Result<Self, GkrError> {
         let log_ins: Vec<usize> = prog.layers.iter().map(|l| l.log_in).collect();
@@ -437,7 +436,7 @@ impl<S: CircleScalar> QuadGkrMasks<S> {
     pub(crate) fn sample_and_write_log_ins(
         log_ins: &[usize],
         base_slot: usize,
-        input: &mut [Fp256],
+        input: &mut [S::Base],
         rng: &mut XofRng,
     ) -> Result<Self, GkrError> {
         let layout = MaskLayout::compute_from_log_ins::<S>(log_ins, base_slot);
@@ -475,14 +474,14 @@ impl<S: CircleScalar> QuadGkrMasks<S> {
 /// Proof for one sumcheck phase (rounds `0..n-1` degree 2 `[p0, p2]`; last round `n-1` either
 /// degree 2 or degree 3 `[p0, p2, p3]`).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PhaseSumcheckProof<S: CircleScalar> {
+pub struct PhaseSumcheckProof<S: Scalar> {
     pub deg2_rounds: Vec<[S; 2]>,
     pub last_cubic: Option<S>,
 }
 
 /// Proof for one GKR layer transition `j`.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct QuadLayerProof<S: CircleScalar> {
+pub struct QuadLayerProof<S: Scalar> {
     pub s1: S,
     pub phase1: PhaseSumcheckProof<S>,
     pub y_u: S,
@@ -493,11 +492,11 @@ pub struct QuadLayerProof<S: CircleScalar> {
 
 /// Full Zero-Knowledge Quad-GKR proof across all `D` layers.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct QuadGkrProof<S: CircleScalar> {
+pub struct QuadGkrProof<S: Scalar> {
     pub layers: Vec<QuadLayerProof<S>>,
 }
 
-impl<S: CircleScalar> QuadGkrProof<S> {
+impl<S: Scalar> QuadGkrProof<S> {
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut out = Vec::new();
         out.extend_from_slice(&(self.layers.len() as u16).to_le_bytes());
@@ -524,7 +523,7 @@ impl<S: CircleScalar> QuadGkrProof<S> {
         }
     }
 
-    pub fn read_bytes(input: &mut &[u8], prog: &QuadProgram) -> Option<Self> {
+    pub fn read_bytes(input: &mut &[u8], prog: &QuadProgram<S::Base>) -> Option<Self> {
         let log_ins: Vec<usize> = prog.layers.iter().map(|l| l.log_in).collect();
         Self::read_bytes_log_ins(input, &log_ins)
     }
@@ -583,7 +582,7 @@ pub enum GkrError {
 
 /// Output of `prove` / `verify`: the single combined linear query `<V_D, weights> = claim`
 /// to discharge via `CircleBaseFold`.
-pub struct FinalLinearClaim<S: CircleScalar> {
+pub struct FinalLinearClaim<S: Scalar> {
     pub weights: Vec<S>,
     pub claim: S,
 }
@@ -591,9 +590,9 @@ pub struct FinalLinearClaim<S: CircleScalar> {
 /// Run one masked sumcheck phase for `sum_x F(x) * V'(x) + M(x) = total_claim`, taking
 /// base-field `v_base: &[Fp256]` directly so Round 0 uses `wide_add_prod_base` with zero initial
 /// `Vec<S>` conversion/cloning, and Rounds 1+ fold in-place with lazy `WideAcc`.
-fn prove_phase<S: CircleScalar>(
+fn prove_phase<S: Scalar>(
     mut f_tbl: Vec<S>,
-    v_base: &[Fp256],
+    v_base: &[S::Base],
     rand_ab: Option<[S; 2]>,
     mask: &LibraMask<S>,
     mut claim: S,
@@ -667,14 +666,14 @@ fn prove_phase<S: CircleScalar>(
                         let i1 = i0 + 1;
                         let (f0, f1) = (f_tbl[i0], f_tbl[i1]);
                         let (v0, v1) = (v_base[i0], v_base[i1]);
-                        if !v0.is_zero() {
+                        if !PrimeField::is_zero(v0) {
                             S::wide_add_prod_base(&mut a0, f0, v0);
                         }
-                        if !v1.is_zero() {
+                        if !PrimeField::is_zero(v1) {
                             S::wide_add_prod_base(&mut a1, f1, v1);
                         }
-                        let v2 = v1.double_fast() - v0;
-                        if !v2.is_zero() {
+                        let v2 = PrimeField::double(v1) - v0;
+                        if !PrimeField::is_zero(v2) {
                             S::wide_add_prod_base(&mut a2, f1.double() - f0, v2);
                         }
                         (a0, a1, a2)
@@ -781,7 +780,7 @@ fn prove_phase<S: CircleScalar>(
 }
 
 /// Verify one masked sumcheck phase, returning `(challenges, final_claim)`.
-fn verify_phase<S: CircleScalar>(
+fn verify_phase<S: Scalar>(
     proof: &PhaseSumcheckProof<S>,
     n: usize,
     expect_cubic: bool,
@@ -812,14 +811,14 @@ fn verify_phase<S: CircleScalar>(
 }
 
 /// Accumulator that batches linear checks `<V_D, w_i> = target_i` with powers of `eta`.
-struct LinearBatch<S: CircleScalar> {
+struct LinearBatch<S: Scalar> {
     weights: Vec<S>,
     claim: S,
     eta: S,
     eta_pow: S,
 }
 
-impl<S: CircleScalar> LinearBatch<S> {
+impl<S: Scalar> LinearBatch<S> {
     fn new(len: usize, eta: S) -> Self {
         Self { weights: vec![S::ZERO; len], claim: S::ZERO, eta, eta_pow: S::ONE }
     }
@@ -837,7 +836,7 @@ impl<S: CircleScalar> LinearBatch<S> {
 }
 
 /// Recorded mask linear relation to fold into the single final `CircleBaseFold` query.
-enum MaskRelation<S: CircleScalar> {
+enum MaskRelation<S: Scalar> {
     Phase1Sum {
         layer_idx: usize,
         s1: S,
@@ -850,19 +849,19 @@ enum MaskRelation<S: CircleScalar> {
 }
 
 /// Prove all layers of `prog` in zero knowledge, returning `(QuadGkrProof, FinalLinearClaim)`.
-pub fn prove<S: CircleScalar>(
-    prog: &QuadProgram,
-    layer_vals: &[Vec<Fp256>],
+pub fn prove<S: Scalar>(
+    prog: &QuadProgram<S::Base>,
+    layer_vals: &[Vec<S::Base>],
     masks: &QuadGkrMasks<S>,
     t: &mut Transcript,
 ) -> Result<(QuadGkrProof<S>, FinalLinearClaim<S>), GkrError> {
     prove_layers(prog.one_wire, &prog.layers, layer_vals, masks, t)
 }
 
-pub(crate) fn prove_layers<S: CircleScalar, L: QuadLayerOps>(
+pub(crate) fn prove_layers<S: Scalar, L: QuadLayerOps<S::Base>>(
     one_wire: usize,
     layers: &[L],
-    layer_vals: &[Vec<Fp256>],
+    layer_vals: &[Vec<S::Base>],
     masks: &QuadGkrMasks<S>,
     t: &mut Transcript,
 ) -> Result<(QuadGkrProof<S>, FinalLinearClaim<S>), GkrError> {
@@ -870,7 +869,7 @@ pub(crate) fn prove_layers<S: CircleScalar, L: QuadLayerOps>(
     if layer_vals.len() != d + 1 {
         return Err(GkrError::Shape);
     }
-    if layer_vals[0].iter().any(|x| !x.is_zero()) {
+    if layer_vals[0].iter().any(|x| !PrimeField::is_zero(*x)) {
         return Err(GkrError::NonZeroOutput);
     }
 
@@ -1001,8 +1000,8 @@ pub(crate) fn prove_layers<S: CircleScalar, L: QuadLayerOps>(
 }
 
 /// Verify all layers of `prog`, returning the single `FinalLinearClaim`.
-pub fn verify<S: CircleScalar>(
-    prog: &QuadProgram,
+pub fn verify<S: Scalar>(
+    prog: &QuadProgram<S::Base>,
     mask_base_slot: usize,
     proof: &QuadGkrProof<S>,
     t: &mut Transcript,
@@ -1010,7 +1009,7 @@ pub fn verify<S: CircleScalar>(
     verify_layers(prog.one_wire, &prog.layers, mask_base_slot, proof, t)
 }
 
-pub(crate) fn verify_layers<S: CircleScalar, L: QuadLayerOps>(
+pub(crate) fn verify_layers<S: Scalar, L: QuadLayerOps<S::Base>>(
     one_wire: usize,
     layers: &[L],
     mask_base_slot: usize,
@@ -1112,7 +1111,7 @@ pub(crate) fn verify_layers<S: CircleScalar, L: QuadLayerOps>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn build_final_linear_claim<S: CircleScalar>(
+fn build_final_linear_claim<S: Scalar>(
     one_wire: usize,
     log_ins: &[usize],
     layout: &MaskLayout,
@@ -1194,9 +1193,9 @@ fn build_final_linear_claim<S: CircleScalar>(
 mod tests {
     use super::*;
     use crate::basefold::{self, CircleBaseFoldParams, CircleP256Profile};
-    use crate::fp256::Fp256Ext2;
+    use crate::fp256::{Fp256, Fp256Ext2};
 
-    fn sample_program() -> QuadProgram {
+    fn sample_program() -> QuadProgram<Fp256> {
         let l1 = QuadLayer {
             log_out: 2,
             log_in: 11,
@@ -1218,7 +1217,7 @@ mod tests {
         QuadProgram { one_wire: ONE_WIRE, layers: vec![l0, l1] }
     }
 
-    fn run_gkr_test<S: CircleScalar>(profile: CircleP256Profile) {
+    fn run_gkr_test<S: Scalar<Base = Fp256>>(profile: CircleP256Profile) {
         let prog = sample_program();
         let mut params = CircleBaseFoldParams::for_profile(profile, 11);
         params.grind_bits = 8;

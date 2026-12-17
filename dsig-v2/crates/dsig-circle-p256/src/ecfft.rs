@@ -1,0 +1,335 @@
+//! Elliptic-curve FFT domains (Ben-Sasson, Carmon, Kopparty, Levit: ECFFT part I, arXiv
+//! 2107.08473; part II, ECCC TR22-110) for prime fields without two-adic structure.
+//!
+//! A curve `E_0 : y^2 = x^3 + a2 x^2 + a4 x + a6` over `F_p` carries a point `g` of order `2^K` and
+//! a point `P` with `[2^(K+1)] P != O`. For a domain of size `2^m` the chain is walked `K - m`
+//! 2-isogenies down, to `E` with `g'` of order `2^m` and `P'`; the domain is the `x`-coordinates of
+//! the coset `P' + <g'>`,
+//!
+//! ```text
+//!     x_0(i) = x(P' + [bitrev_m(i)] g'),
+//! ```
+//!
+//! so positions `2b` and `2b + 1` differ by the order-2 point `[2^(m-1)] g'`, the kernel of the
+//! next 2-isogeny `phi`, whose `x`-map `psi` (a degree-2 rational function) sends both to
+//! `x_1(b)`. Layer `s` twiddles are `x_s(2b)` and `x_s(2b + 1)`.
+//!
+//! The code at each layer is a generalized Reed–Solomon code on the layer's `x`-coordinates: with
+//! `psi = u / v`, `deg u = 2`, `deg v = 1`, every polynomial `f` of degree `< n` is uniquely
+//! `v^(n/2-1) (f_0(psi) + x f_1(psi))` with `deg f_i < n/2` (ECFFT part II, eq. 34), so the
+//! codeword `c(i) = c_lo(i >> 1) + x_0(i) c_hi(i >> 1)` that [`FoldDomain`] encodes is the
+//! evaluation of a degree-`< 2^d` polynomial times a fixed nonzero column weight, and its fold is
+//! the fold of ECFFT part II, Appendix B. The Reed–Solomon proximity analysis ([BCIKS20]) applies
+//! unchanged; only `|F|` differs from the circle instance.
+//!
+//! The coset `C = P' + <g'>` satisfies `C != -C` because `2 P'` has a component of odd order, so
+//! the `2^m` `x`-coordinates are distinct, no pair's members coincide, and no domain point is a
+//! pole of `psi` (a pole is the kernel point's `x`, which lies in `<g'>`). [`ecfft_domain`]
+//! asserts all three while building.
+
+use crate::domain::FoldDomain;
+use crate::field::{MontFp, MontParams, PrimeField, Scalar};
+
+/// A Weierstrass curve `y^2 = x^3 + a2 x^2 + a4 x + a6`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Curve<B: PrimeField> {
+    pub a2: B,
+    pub a4: B,
+    pub a6: B,
+}
+
+/// An affine point, `None` the point at infinity.
+pub type Pt<B> = Option<(B, B)>;
+
+impl<B: PrimeField> Curve<B> {
+    pub fn rhs(&self, x: B) -> B {
+        ((x + self.a2) * x + self.a4) * x + self.a6
+    }
+
+    pub fn on_curve(&self, p: Pt<B>) -> bool {
+        match p {
+            None => true,
+            Some((x, y)) => y * y == self.rhs(x),
+        }
+    }
+
+    pub fn neg(&self, p: Pt<B>) -> Pt<B> {
+        p.map(|(x, y)| (x, -y))
+    }
+
+    pub fn add(&self, p: Pt<B>, q: Pt<B>) -> Pt<B> {
+        let (Some((x1, y1)), Some((x2, y2))) = (p, q) else {
+            return p.or(q);
+        };
+        let lambda = if x1 == x2 {
+            if y1 == -y2 {
+                return None;
+            }
+            let three = B::from_u64(3);
+            (three * x1 * x1 + PrimeField::double(self.a2 * x1) + self.a4) * PrimeField::inverse(PrimeField::double(y1))
+        } else {
+            (y2 - y1) * PrimeField::inverse(x2 - x1)
+        };
+        let x3 = lambda * lambda - self.a2 - x1 - x2;
+        Some((x3, lambda * (x1 - x3) - y1))
+    }
+
+    pub fn dbl(&self, p: Pt<B>) -> Pt<B> {
+        self.add(p, p)
+    }
+
+    /// `[2^k] p`.
+    pub fn dbl_n(&self, mut p: Pt<B>, k: usize) -> Pt<B> {
+        for _ in 0..k {
+            p = self.dbl(p);
+        }
+        p
+    }
+}
+
+/// One 2-isogeny with kernel `(xk, 0)`: writing `X = x - xk`, the curve is
+/// `y^2 = X (X^2 + A X + B)`, the image `Y^2 = X'^3 - 2 A X'^2 + (A^2 - 4 B) X'`, and
+/// `phi(x, y) = (y^2 / X^2, y (B - X^2) / X^2)`, `psi(x) = (X^2 + A X + B) / X`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Iso2<B: PrimeField> {
+    pub xk: B,
+    pub a: B,
+    pub b: B,
+}
+
+impl<B: PrimeField> Iso2<B> {
+    /// The isogeny of `curve` whose kernel is the order-2 point with `x`-coordinate `xk`.
+    pub fn new(curve: &Curve<B>, xk: B) -> Self {
+        assert!(PrimeField::is_zero(curve.rhs(xk)), "kernel point must have order 2");
+        let three = B::from_u64(3);
+        let a = three * xk + curve.a2;
+        let b = three * xk * xk + PrimeField::double(curve.a2 * xk) + curve.a4;
+        Self { xk, a, b }
+    }
+
+    pub fn image(&self) -> Curve<B> {
+        Curve { a2: -PrimeField::double(self.a), a4: self.a * self.a - PrimeField::double(PrimeField::double(self.b)), a6: B::ZERO }
+    }
+
+    pub fn map(&self, p: Pt<B>) -> Pt<B> {
+        let (x, y) = p?;
+        let xx = x - self.xk;
+        if PrimeField::is_zero(xx) {
+            return None;
+        }
+        let inv = PrimeField::inverse(xx * xx);
+        Some((y * y * inv, y * (self.b - xx * xx) * inv))
+    }
+
+    /// `psi` on many `x` at once (one inversion).
+    pub fn psi_batch(&self, xs: &[B]) -> Vec<B> {
+        let mut den: Vec<B> = xs.iter().map(|&x| x - self.xk).collect();
+        assert!(den.iter().all(|d| !PrimeField::is_zero(*d)), "domain point at a pole of psi");
+        let num: Vec<B> = den.iter().map(|&xx| (xx + self.a) * xx + self.b).collect();
+        B::batch_inverse(&mut den);
+        num.iter().zip(&den).map(|(&n, &d)| n * d).collect()
+    }
+}
+
+/// The pinned data of an ECFFT tree over `B`.
+#[derive(Clone, Copy, Debug)]
+pub struct EcfftParams<B: PrimeField> {
+    pub curve: Curve<B>,
+    /// A point of order exactly `2^log_order`.
+    pub g: (B, B),
+    /// The coset offset, with `[2^(log_order + 1)] p != O`.
+    pub p: (B, B),
+    pub log_order: usize,
+}
+
+impl<B: PrimeField> EcfftParams<B> {
+    /// Check the pinned data: both points on the curve, `g` of order exactly `2^log_order`,
+    /// `[2^(log_order + 1)] p != O`.
+    pub fn check(&self) -> bool {
+        let c = &self.curve;
+        let g = Some(self.g);
+        let p = Some(self.p);
+        if !c.on_curve(g) || !c.on_curve(p) {
+            return false;
+        }
+        let half = c.dbl_n(g, self.log_order - 1);
+        half.is_some() && c.dbl(half).is_none() && c.dbl_n(p, self.log_order + 1).is_some()
+    }
+}
+
+/// Indices `0..2^m` in bit-reversed order.
+fn bitrev(i: usize, m: usize) -> usize {
+    if m == 0 { 0 } else { i.reverse_bits() >> (usize::BITS as usize - m) }
+}
+
+/// `P + [j] g` for `j in 0..2^m` (affine, one batch inversion per doubling of the table).
+fn coset_points<B: PrimeField>(curve: &Curve<B>, p: (B, B), g: (B, B), m: usize) -> Vec<(B, B)> {
+    let mut pts = vec![p];
+    let mut step = g;
+    for _ in 0..m {
+        let (sx, sy) = step;
+        let mut den: Vec<B> = pts.iter().map(|&(x, _)| sx - x).collect();
+        assert!(den.iter().all(|d| !PrimeField::is_zero(*d)), "coset point equals a step multiple");
+        B::batch_inverse(&mut den);
+        let added: Vec<(B, B)> = pts
+            .iter()
+            .zip(&den)
+            .map(|(&(x, y), &inv)| {
+                let lambda = (sy - y) * inv;
+                let x3 = lambda * lambda - curve.a2 - x - sx;
+                (x3, lambda * (x - x3) - y)
+            })
+            .collect();
+        pts.extend(added);
+        step = curve.dbl(Some(step)).expect("g has order 2^K > 2^m");
+    }
+    pts
+}
+
+/// The folding domain of size `2^m` (`1 <= m <= log_order`) from the pinned tree.
+pub fn ecfft_domain<B: PrimeField + Scalar<Base = B>>(params: &EcfftParams<B>, m: usize) -> FoldDomain<B> {
+    assert!(m >= 1 && m <= params.log_order, "domain size 2^{m} beyond the tree's 2^{}", params.log_order);
+    assert!(params.check(), "pinned ECFFT parameters fail their check");
+    let mut curve = params.curve;
+    let mut g = Some(params.g);
+    let mut p = Some(params.p);
+    let mut order = params.log_order;
+    // Walk down to the curve whose image of `<g>` has order `2^m`.
+    while order > m {
+        let k = curve.dbl_n(g, order - 1).expect("order-2 point").0;
+        let iso = Iso2::new(&curve, k);
+        g = iso.map(g);
+        p = iso.map(p);
+        curve = iso.image();
+        order -= 1;
+        debug_assert!(curve.on_curve(g) && curve.on_curve(p));
+    }
+    let pts = coset_points(&curve, p.expect("coset offset"), g.expect("generator"), m);
+    let mut xs: Vec<B> = (0..1usize << m).map(|i| pts[bitrev(i, m)].0).collect();
+
+    let mut tw0 = Vec::with_capacity(m);
+    let mut tw1 = Vec::with_capacity(m);
+    for s in 0..m {
+        tw0.push(xs.iter().step_by(2).copied().collect::<Vec<B>>());
+        tw1.push(xs.iter().skip(1).step_by(2).copied().collect::<Vec<B>>());
+        if s + 1 == m {
+            break;
+        }
+        // Kernel of the next isogeny: the order-2 point of the current `<g>`.
+        let k = curve.dbl_n(g, m - s - 1).expect("order-2 point").0;
+        let iso = Iso2::new(&curve, k);
+        let images = iso.psi_batch(&xs);
+        let next: Vec<B> = images.iter().step_by(2).copied().collect();
+        for (b, pair) in images.chunks_exact(2).enumerate() {
+            assert_eq!(pair[0], pair[1], "pair {b} of layer {s} does not share its image");
+        }
+        g = iso.map(g);
+        curve = iso.image();
+        xs = next;
+    }
+    let mut distinct = tw0[0].clone();
+    distinct.extend_from_slice(&tw1[0]);
+    distinct.sort_by_key(|x| {
+        let mut buf = vec![0u8; <B as PrimeField>::BYTES];
+        x.write_le(&mut buf);
+        buf
+    });
+    assert!(distinct.windows(2).all(|w| w[0] != w[1]), "domain x-coordinates must be distinct");
+    FoldDomain::general(m, tw0, tw1)
+}
+
+// ------------------------------------------------------------------------------------------------
+// Curve search
+// ------------------------------------------------------------------------------------------------
+
+/// Search outcome: a Legendre-form curve `y^2 = x (x - 1) (x - lambda)` with a point of order
+/// `2^log_order`.
+#[derive(Clone, Copy, Debug)]
+pub struct Found<const N: usize, P: MontParams<N>> {
+    pub lambda: MontFp<N, P>,
+    pub params: EcfftParams<MontFp<N, P>>,
+}
+
+/// The halves of `q` on `curve` (points `h` with `2 h = q`), given the curve's three 2-torsion
+/// abscissae. A point is halvable iff `x(q) - e_i` is a square for every root `e_i`
+/// (Washington, Theorem 4.2).
+fn halves<const N: usize, P: MontParams<N>>(
+    curve: &Curve<MontFp<N, P>>,
+    roots: &[MontFp<N, P>; 3],
+    q: (MontFp<N, P>, MontFp<N, P>),
+) -> Vec<(MontFp<N, P>, MontFp<N, P>)> {
+    let mut r = [MontFp::<N, P>::ZERO; 3];
+    for i in 0..3 {
+        match (q.0 - roots[i]).sqrt() {
+            Some(s) => r[i] = s,
+            None => return Vec::new(),
+        }
+    }
+    let mut out = Vec::new();
+    for signs in 0..4u32 {
+        let r1 = r[0];
+        let r2 = if signs & 1 == 1 { -r[1] } else { r[1] };
+        let r3 = if signs & 2 == 2 { -r[2] } else { r[2] };
+        let x = q.0 + r1 * r2 + r1 * r3 + r2 * r3;
+        if let Some(y) = curve.rhs(x).sqrt() {
+            for cand in [(x, y), (x, -y)] {
+                if curve.dbl(Some(cand)) == Some(q) && !out.contains(&cand) {
+                    out.push(cand);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Whether `x(q) - e_i` is a square for all three roots (so `q` has halves in `E(F_p)`).
+fn halvable<const N: usize, P: MontParams<N>>(roots: &[MontFp<N, P>; 3], x: MontFp<N, P>) -> bool {
+    roots.iter().all(|&e| (x - e).legendre() >= 0)
+}
+
+/// A halving chain from `q`, up to `limit` steps, taking a halvable half whenever one exists:
+/// returns `h` with `[2^depth] h = q` and `depth`. In `E(F_p)[2^inf] = Z/2^a x Z/2^b` the halvable
+/// halves of a point all reach the same depth, so the first one is as good as any.
+fn deepest_half<const N: usize, P: MontParams<N>>(
+    curve: &Curve<MontFp<N, P>>,
+    roots: &[MontFp<N, P>; 3],
+    q: (MontFp<N, P>, MontFp<N, P>),
+    limit: usize,
+) -> ((MontFp<N, P>, MontFp<N, P>), usize) {
+    let mut cur = q;
+    let mut depth = 0;
+    while depth < limit && halvable(roots, cur.0) {
+        let hs = halves(curve, roots, cur);
+        let Some(&first) = hs.first() else { break };
+        cur = hs.iter().copied().find(|h| halvable(roots, h.0)).unwrap_or(first);
+        depth += 1;
+    }
+    (cur, depth)
+}
+
+/// Try `lambda`: a point of order `2^target` above one of the three 2-torsion points, if any.
+pub fn try_lambda<const N: usize, P: MontParams<N>>(lambda: MontFp<N, P>, target: usize) -> Option<Found<N, P>> {
+    let one = MontFp::<N, P>::ONE;
+    if PrimeField::is_zero(lambda) || lambda == one {
+        return None;
+    }
+    let curve = Curve { a2: -(one + lambda), a4: lambda, a6: MontFp::<N, P>::ZERO };
+    let roots = [MontFp::<N, P>::ZERO, one, lambda];
+    for &e in &roots {
+        let (g, depth) = deepest_half(&curve, &roots, (e, MontFp::<N, P>::ZERO), target - 1);
+        if depth + 1 >= target {
+            // A coset offset: the first `x = 2, 3, ...` on the curve with `[2^(target+1)] p != O`.
+            let mut x = MontFp::<N, P>::from_u64_const(2);
+            loop {
+                if let Some(y) = curve.rhs(x).sqrt() {
+                    let params = EcfftParams { curve, g, p: (x, y), log_order: target };
+                    if params.check() {
+                        return Some(Found { lambda, params });
+                    }
+                }
+                x = x + one;
+            }
+        }
+    }
+    None
+}
