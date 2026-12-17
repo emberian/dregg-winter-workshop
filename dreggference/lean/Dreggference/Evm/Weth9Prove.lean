@@ -1,6 +1,7 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import Dreggference.Evm.Weth9Relation
 import Dreggference.Evm.LowerStatement
+import PanZk.Keccak.KeccakCall
 
 /-!
 # The circuits of WETH9's `transfer`, `approve` and `transferFrom` paths
@@ -460,5 +461,36 @@ theorem transferFromAllowanceRevert_proved {pubIo : List (BitVec 64)} {w : Nat �
     | 1, _ => exact hreadB
 
 #assert_std_axioms transferFromAllowanceRevert_proved
+
+/-! ## The transfer circuit with its Keccak permutations as calls -/
+
+/-- `transferCircuit` with each of its two Keccak-f slots a call of `KeccakCall.keccakFCo`
+(`KeccakCall.liftKeccak`). This is the circuit the prover runs. -/
+def transferCalls : Option Dsig.Compiler.SlabCall.Circuit := PanZk.Keccak.KeccakCall.liftKeccak transferCircuit
+
+set_option maxRecDepth 100000 in
+/-- `transfer_proved` for `transferCalls`, with the same hypotheses. Who discharges `hc`: the
+emitter, which writes the circuit only when `transferCalls` returns it. -/
+theorem transfer_proved_calls {c : Dsig.Compiler.SlabCall.Circuit} (hc : transferCalls = some c)
+    {pubIo : List (BitVec 64)} {w : Nat → BitVec 64} (hsat : c.Sat pubIo w)
+    (ctx : CallContext) (hcode : ctx.code = code) (args : Bytes) (hargs : args.length = 64)
+    (hcd : ctx.calldata = [0xa9, 0x05, 0x9c, 0xbb] ++ args)
+    (s : Frame.State) (hs : s.machine.stack = []) (hm : s.machine.memory = .empty)
+    (hvalue : pubNat pubIo 0 = ctx.value.toNat)
+    (hcaller : pubNat pubIo 1 = ctx.caller.toU256.toNat)
+    (hwad : pubNat pubIo 2 = (Bytes.toU256 (ctx.calldata.sliceD 36 32 0)).toNat)
+    (hto : pubNat pubIo 3 = (Bytes.toU256 (ctx.calldata.sliceD 4 32 0)).toNat)
+    (hreadA : (storeOf ctx s (Nat.toU256 (pubNat pubIo 4))).toNat = pubNat pubIo 6)
+    (hreadB : (storeOf ctx s (Nat.toU256 (pubNat pubIo 5))).toNat = pubNat pubIo 7) :
+    Res.of (Frame.run ⟨0, ctx, s⟩) = .halted ∨
+      ∃ e', Res.of (Frame.run ⟨0, ctx, s⟩) = .finished (Nat.toU256 1).toBytes e' ∧
+        storeOf ctx e' = applyPairs
+          [(Nat.toU256 (pubNat pubIo 8), Nat.toU256 (pubNat pubIo 9)),
+           (Nat.toU256 (pubNat pubIo 10), Nat.toU256 (pubNat pubIo 11))] (storeOf ctx s) :=
+  PanZk.Keccak.KeccakCall.liftKeccak_carries _ c hc pubIo _
+    (fun _ h => transfer_proved h ctx hcode args hargs hcd s hs hm hvalue hcaller hwad hto hreadA hreadB)
+    w hsat
+
+#assert_std_axioms transfer_proved_calls
 
 end Dreggference.Evm.Weth9

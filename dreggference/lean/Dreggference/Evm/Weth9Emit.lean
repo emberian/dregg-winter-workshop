@@ -30,7 +30,9 @@ mainnet depth, and `weth9_account_deep.*`: the token's account under seven full 
 state trie (`Weth9Trie.acctDeep`), its storage root moving from the deep write's root before to
 its root after; `weth9_storage_deep.slcl` and `weth9_account_deep.slcl` are those two circuits with
 every Keccak permutation a coprocessor call (`TrieCall.emitCalls`), each with a `.keep` map from
-its witness words to the row circuit's. And for each of the transfer's two storage writes in order (`Weth9Trie.updA`, then
+its witness words to the row circuit's. `weth9_transfer.slcl` and `weth9_storage_<a|b>.slcl` (with
+their `.keep` maps) are the transfer circuit and the two fixture writes in the same form
+(`Weth9.transferCalls`, `transfer_proved_calls`). And for each of the transfer's two storage writes in order (`Weth9Trie.updA`, then
 `updB`), `weth9_storage_<a|b>.wprg` (`TrieCircuit.updateCircuit`; words `0 ..< 16` public,
 then 64 private stub-digest words), `.pub` (the storage root before and after the write, the
 balance before and after) and `.sec` (the stub digests). The words are computed from the trie
@@ -150,6 +152,7 @@ def run (fixture outDir : String) : ExceptT String IO Unit := do
     (List.range 8).foldl (fun b i => b.push (UInt8.ofNat (x.toNat / 256 ^ i))) b) ByteArray.empty
   IO.FS.writeBinFile s!"{outDir}/weth9_transfer.pub" pubBytes
   IO.println s!"public words {words.length * 4}, circuit words {transferCircuit.numWords}, rows {transferCircuit.andRows.length}"
+  TrieCall.emitCalls outDir "weth9_transfer" transferCircuit
   IO.println s!"pre-state root {preRoot} opens {preVals}; post-state root {postRoot} opens the writes {writes}"
   -- The storage writes as update circuits, from the trie holding the whole storage.
   let some t0 := preVals.foldlM (fun t (k, v) => t.store (StateTrie.slotKey k) v) StateTrie.Node.empty
@@ -178,6 +181,7 @@ def run (fixture outDir : String) : ExceptT String IO Unit := do
     IO.FS.writeBinFile s!"{outDir}/weth9_storage_{name}.pub" (bytesOf pw)
     IO.FS.writeBinFile s!"{outDir}/weth9_storage_{name}.sec" (bytesOf sw)
     IO.println s!"storage write {name}: slot {k} {v} -> {v'}; circuit words {c.numWords}, rows {c.andRows.length}"
+    TrieCall.emitCalls outDir s!"weth9_storage_{name}" c
     t := t'
   unless StateTrie.rootOf t = Trie.word postRoot do
     throw "the root after both writes is not the fixture's post-state storage root"
