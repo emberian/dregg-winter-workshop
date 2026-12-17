@@ -45,7 +45,7 @@ pub struct Observation<'a> {
 }
 
 impl Proposal<'_> {
-    fn checked(&self, obs: Observation<'_>, hold_slot: u64) -> Result<Digest, String> {
+    pub(super) fn checked(&self, obs: Observation<'_>, hold_slot: u64) -> Result<Digest, String> {
         let t = self.tender;
         let now = obs.slot;
         let req = t.request();

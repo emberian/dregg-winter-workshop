@@ -8,6 +8,8 @@
 //! A quote does not reserve capacity or prove that a worker served anything.
 
 pub mod queue;
+mod decision;
+pub use decision::ReservationTask;
 
 #[cfg(test)]
 mod discovery_tests;

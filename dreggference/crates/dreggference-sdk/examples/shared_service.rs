@@ -1,6 +1,7 @@
 //! Local pre-funding broker. Run with --synthetic. The directory, identities,
 //! clock and prices are fixtures. Signed asks, signed buyer choices, Pool5
 //! commitments and persistent queue reservations use the actual libraries.
+//! Each selected buyer delegates receipt collection through a parent Lair.
 //! No wallet spends, model passes or payment ticks occur in this example.
 //! One controller owns a locked award journal. Its independent head must
 //! survive restart. Different controllers or a lost journal cannot enforce
@@ -10,7 +11,7 @@ use dreggference_node::{
     receipt_pq::ReceiptPqKey,
     worker_discovery::full_pass::{
         fixture::{directory, provider},
-        queue::{Observation, Proposal, Queue},
+        queue::{Observation, Queue},
         AdmissionError, Bidder, FullPassTender,
     },
 };
@@ -24,6 +25,10 @@ use dreggference_sdk::{
 use dreggference_wire::{
     mldsa44::mldsa44_verify, pool5::pool5_scope, pool5_payword::ShieldedPayWordPayer,
     pq_receipt::PqAttestation, receipt::sha256,
+};
+use panzk_zkvm::{
+    captp_vat::{MlDsa44VatSigner, WormholeSigner},
+    lair::obligations::{portal, Authority, Book},
 };
 use std::{
     cmp::Reverse,
@@ -361,6 +366,7 @@ fn run() -> Result<()> {
     };
     let signers = [&key0, &key1];
     let mut owners = BTreeMap::new();
+    let mut authorizers = BTreeMap::new();
     let mut jobs = Vec::new();
     // A is flexible, B needs the faster operator, C can use the solo route.
     // D fits the raw bid but misses collection slack. E cannot afford delivery.
@@ -373,6 +379,9 @@ fn run() -> Result<()> {
     ] {
         let buyer = ReceiptPqKey::from_xi(&[id; 32]);
         owners.insert(owner(id), buyer.pk_hash());
+        let signer = MlDsa44VatSigner::from_seed([id; 32]);
+        assert_eq!(signer.public_key(), *buyer.pk());
+        authorizers.insert(owner(id), signer);
         jobs.push(invite(obs, signers, &buyer, id, ticks, cap, deadline)?);
     }
     let ids: Vec<_> = jobs.iter().map(|j| j.tender.request().id).collect();
@@ -498,20 +507,36 @@ fn run() -> Result<()> {
         let wire = ReservationRequest::new(&award.plan, 0, hold)?.to_bytes()?;
         let req = ReservationRequest::from_bytes(&wire)?;
         assert_eq!(req.plan, award.plan);
-        let proposal = Proposal {
-            tender: &job.tender,
-            award: &award,
-            lease_index: 0,
-            offer: &req.offer,
-            terms: req.terms,
-            leaf: req.leaf,
-            activate_before: req.activate_before,
+        let task =
+            job.tender
+                .reservation_task(&award, &job.policy(), std::slice::from_ref(&req))?;
+        // The award log excludes a second selection for this tender.
+        // The buyer's Lair separately tracks the precise holds still owed.
+        let owner_key = authorizers.remove(&r.buyer).ok_or("missing buyer")?;
+        let delegate = MlDsa44VatSigner::from_seed([81 + i as u8; 32]);
+        let executor = MlDsa44VatSigner::from_seed([91 + i as u8; 32]);
+        let authority = Authority {
+            lair_id: 1 + i as u64,
+            owner: owner_key.public_key(),
+            executor: executor.public_key(),
         };
         log.write_all(&c.request)?;
         log.sync_all()?;
         let previous = head;
         head = sha256(&[b"award-log/v1", &previous, &c.request]);
         drop((log, awarded));
+        let mut parent = Book::new(authority.clone());
+        assert!(task.admit(
+            obs,
+            &mut parent,
+            &dir.0,
+            &owner_key,
+            delegate.public_key(),
+            &executor
+        )?);
+        let checkpoint = (parent.encode(), parent.tip());
+        drop((parent, owner_key));
+        let proposal = task.proposal(0).ok_or("missing selected hold")?;
         let ack = queue.reserve(&proposal, obs)?;
         // Losing a reply is not permission to switch routes. Reopen and
         // retry the same reservation, keeping the buyer's local pins.
@@ -534,6 +559,23 @@ fn run() -> Result<()> {
         let retry = queue.reserve(&proposal, obs)?;
         award.plan.verify_reservations(&[hold], &[retry], NOW)?;
         assert_eq!(proposal.verify(obs, &retry)?, proposal.verify(obs, &ack)?);
+        let mut parent = Book::restore(authority.clone(), &checkpoint.0, checkpoint.1)?;
+        assert!(task.finish(obs, &[retry], &mut parent, &dir.0, &delegate, &executor)?);
+        drop((parent, delegate));
+        let mut cold = Book::restore(authority, &checkpoint.0, checkpoint.1)?;
+        assert_eq!(cold.catch_up(&portal()?, &dir.0, &executor)?, 1);
+        task.check_current(obs, &[retry], &cold, &dir.0)?;
+        assert!(task
+            .check_current(
+                Observation {
+                    slot: NOW + HOLD,
+                    ..obs
+                },
+                &[retry],
+                &cold,
+                &dir.0
+            )
+            .is_err());
         assert_eq!(queue.observe(NOW)?.held, 1);
         assert_eq!(queue.observe(NOW)?.available, 0);
         queues[i] = Some(queue);
@@ -567,7 +609,7 @@ fn run() -> Result<()> {
         12
     );
     assert_eq!(selected.iter().flatten().map(|c| c.total).sum::<u64>(), 19);
-    println!("Held 12 quote, forecast 19 including external expenses. D misses collection margin, E exceeds all-in cap, A waits. Both unused holds expired. Paid 0.");
+    println!("Recovered both Lair decisions after buyer departure. Held 12 quote, forecast 19 including external expenses. D misses collection margin, E exceeds all-in cap, A waits. Both unused holds expired. Paid 0.");
     Ok(())
 }
 
