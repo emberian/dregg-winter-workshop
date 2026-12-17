@@ -91,7 +91,7 @@ multiplier row 23 µs in the hiding mode (`intmul`, same core). -/
 def circuitIr : Prices :=
   { commitPerStrideWord := 133000, openPerStrideWord := 280000, perRow := 320000,
     perTerm := 14000, perLink := 300000, perLinkPort := 20000, perMulRow := 23000000,
-    verifierPerTerm := 37,
+    verifierPerTerm := 37000,
     calibration := "persvati Zen 5 4.0 GHz, one core, dsig-slab 56392896f (circuit-ir, intmul, 2026-12-17)" }
 
 /-- The prover's time: per lane, the stride's commitment and opening, the rows, the terms, the
@@ -189,5 +189,9 @@ def svmexecLane : Shape :=
 
 #guard stride 180 = 256
 #guard proverPs circuitIr svmexecLane = 149608000
+
+-- Units: every price is picoseconds. `evmlift`'s block of 33.1M verifier terms reads in 1.22 s at
+-- 37 ns a term (the price once stood at 37 ps, a thousandfold slip `evmlift` found).
+#guard verifierPs circuitIr { words := 0, rows := 0, terms := 0, verifierTerms := 33100000 } / 10 ^ 9 = 1224
 
 end Dsig.Cost.Circuit

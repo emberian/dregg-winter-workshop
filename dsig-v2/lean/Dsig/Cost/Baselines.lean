@@ -42,8 +42,8 @@ def runs : List HashRun :=
 
 /- Where ours spends a BLAKE3 compression against Flock's (µs): commit 33.7 against 3.9, the
 constraint argument 23.0 against 6.8 + 0.24, the opening 51.6 (15 of it grinding) against 7.8.
-Our commit at rate 1/8 is priced at 2.2 ns per committed bit and at rate 1/2 at 0.69
-(`Dsig.Cost.LevelRates.encodePs`): rate 1/2 alone would bring it to about 10.6 µs, still 2.7
-times Flock's. -/
+Our commit at `2^30` bits measures 2.07 ns per committed bit at rate 1/8 and 0.67 at rate 1/2
+(`Dsig.Cost.Timing.run20261217`, same core): rate 1/2 alone would bring it to about 10.8 µs, still
+2.8 times Flock's. -/
 
 end Dsig.Cost.Baselines
