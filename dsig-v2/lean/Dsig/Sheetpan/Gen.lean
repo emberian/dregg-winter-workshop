@@ -177,6 +177,15 @@ structure TWLin where
   const : Ex := 0
   deriving Repr, Inhabited
 
+structure TCross where
+  seg : Ex
+  word : Ex
+  wordVars : Ex
+  laneVars : Ex
+  laneBase : Ex := 0
+  op : Ex := 0
+  deriving Repr, Inhabited
+
 structure TWRow where
   start : Ex
   count : Ex
@@ -184,6 +193,7 @@ structure TWRow where
   b : TWLin := {}
   c : TWLin := {}
   dst : Option Ex := none
+  cross : Option TCross := none
   deriving Repr, Inhabited
 
 structure TWRegion where
@@ -213,6 +223,7 @@ inductive TItem where
   | perm (p : TPerm)
   | publish (p : TPublish)
   | fill (l : TLink)
+  | assign (r : TWRegion)
   deriving Repr, Inhabited
 
 /-- A piece template. -/
@@ -263,9 +274,14 @@ def TWTerm.inst (ps env : List Nat) (t : TWTerm) : WTerm :=
 def TWLin.inst (ps env : List Nat) (l : TWLin) : WLin :=
   { terms := l.terms.eval TWTerm.inst ps env, const := l.const.eval ps env }
 
+def TCross.inst (ps env : List Nat) (x : TCross) : Cross :=
+  { seg := x.seg.eval ps env, word := x.word.eval ps env, wordVars := x.wordVars.eval ps env,
+    laneVars := x.laneVars.eval ps env, laneBase := x.laneBase.eval ps env, op := x.op.eval ps env }
+
 def TWRow.inst (ps env : List Nat) (r : TWRow) : WRow :=
   { start := r.start.eval ps env, count := r.count.eval ps env, a := r.a.inst ps env,
-    b := r.b.inst ps env, c := r.c.inst ps env, dst := r.dst.map (·.eval ps env) }
+    b := r.b.inst ps env, c := r.c.inst ps env, dst := r.dst.map (·.eval ps env),
+    cross := r.cross.map (·.inst ps env) }
 
 def TWRegion.inst (ps env : List Nat) (r : TWRegion) : WRegion :=
   { seg := r.seg.eval ps env, laneVars := r.laneVars.eval ps env,
@@ -285,6 +301,7 @@ def TItem.inst (ps env : List Nat) : TItem → Item
   | .perm p => .perm (p.inst ps env)
   | .publish p => .publish (p.inst ps env)
   | .fill l => .fill (l.inst ps env)
+  | .assign r => .assign (r.inst ps env)
 
 /-- The piece a template denotes at parameter words `ps`. -/
 def Tmpl.piece (t : Tmpl) (ps : List Nat) : Piece := ⟨t.eval TItem.inst ps []⟩
@@ -383,8 +400,14 @@ def TWTerm.put (o : Out) (t : TWTerm) : Out := t.lane.put (t.op.put (t.word.put 
 
 def TWLin.put (o : Out) (l : TWLin) : Out := l.terms.put TWTerm.put (l.const.put o)
 
+def TCross.put (o : Out) (x : TCross) : Out :=
+  x.op.put (x.laneBase.put (x.laneVars.put (x.wordVars.put (x.word.put (x.seg.put o)))))
+
 def TWRow.put (o : Out) (r : TWRow) : Out :=
-  putOpt (r.c.put (r.b.put (r.a.put (r.count.put (r.start.put o))))) r.dst
+  let o := putOpt (r.c.put (r.b.put (r.a.put (r.count.put (r.start.put o))))) r.dst
+  match r.cross with
+  | none => o.push 0
+  | some x => x.put (o.push 1)
 
 def TWRegion.put (o : Out) (r : TWRegion) : Out :=
   r.rows.put TWRow.put (r.wordVars.put (r.laneVars.put (r.seg.put o)))
@@ -402,6 +425,7 @@ def TItem.put (o : Out) : TItem → Out
   | .perm p => p.put (o.push 3)
   | .publish p => p.put (o.push 4)
   | .fill l => l.put (o.push 5)
+  | .assign r => r.put (o.push 6)
 
 /-- ASCII `SPG1`, little-endian. -/
 def magic : UInt64 := 0x31475053

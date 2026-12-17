@@ -398,7 +398,7 @@ variable (ops : Nat → UInt64 → UInt64) (r : Reg) (seg : Nat → Seg)
 
 /-- The work rows of a table satisfying the template's word rows. -/
 theorem work_rows (h : (template.piece r.params).WordsHold ops seg) :
-    ∀ row ∈ workRows.eval TWRow.inst r.params [], row.Holds ops r.wordVars (seg 0) := by
+    ∀ row ∈ workRows.eval TWRow.inst r.params [], row.Holds ops r.wordVars seg 0 := by
   have := h (TWRegion.inst r.params [] { seg := 0, laneVars, wordVars, rows := workRows })
     (word_mem (by rw [items_eq]; simp [workRegion, TItem.inst]))
   simpa [WRegion.Holds, TWRegion.inst, Ex.eval] using this
@@ -415,7 +415,7 @@ theorem rows_hold (h : (template.piece r.params).WordsHold ops seg) :
     (by simp only [workRows, Many.eval, List.mem_append]
         exact .inl (.inl (.inl (mem_range_one _ _ _ _ _ i (by simpa using hi)))))
   have := hr l (by simp [progRow, TWRow.inst]) (by simpa [progRow, TWRow.inst] using hl)
-  simp only [progRow, TWRow.inst] at this
+  simp only [progRow, TWRow.inst, WRow.crossVal, Option.map, UInt64.xor_zero] at this
   rw [form_eval ops r _ l i 0 hi (by decide), form_eval ops r _ l i 1 hi (by decide),
     form_eval ops r _ l i 2 hi (by decide)] at this
   exact this
@@ -437,7 +437,7 @@ theorem fixed_hold (hid : ∀ x, ops 0 x = x) (h : (template.piece r.params).Wor
     (by simp only [workRows, Many.eval, List.mem_append]
         exact .inl (.inl (.inr (mem_range_one _ _ _ _ _ j (by simpa using hj)))))
   have := hr l (by simp [fixedRow, TWRow.inst]) (by simpa [fixedRow, TWRow.inst] using hl)
-  simp only [fixedRow, TWRow.inst, one_term ops hid, lin_zero, UInt64.and_zero, UInt64.zero_xor,
+  simp only [fixedRow, TWRow.inst, one_term ops hid, lin_zero, WRow.crossVal, Option.map, UInt64.xor_zero, UInt64.zero_and, UInt64.and_zero, UInt64.zero_xor,
     UInt64.xor_eq_zero_iff] at this
   have ev : (Ex.var 0).eval r.params [j] = j := rfl
   rw [fixedWord_eval r _ _ (by rw [ev]; exact hj), fixedValue_eval r _ _ (by rw [ev]; exact hj), ev] at this
@@ -453,7 +453,7 @@ theorem zero_hold (hid : ∀ x, ops 0 x = x) (h : (template.piece r.params).Word
         exact .inl (.inr (mem_range_one _ _ _ _ _ j (by simpa [Ex.eval] using hj))))
   have := hr 0 (by simp [zeroRow, TWRow.inst]) (by simp [zeroRow, TWRow.inst, Ex.eval])
   have ev : (Ex.var 0).eval r.params [j] = j := rfl
-  simp only [zeroRow, TWRow.inst, one_term ops hid, lin_zero, UInt64.and_zero, UInt64.zero_xor,
+  simp only [zeroRow, TWRow.inst, one_term ops hid, lin_zero, WRow.crossVal, Option.map, UInt64.xor_zero, UInt64.zero_and, UInt64.and_zero, UInt64.zero_xor,
     UInt64.xor_eq_zero_iff, eval_add, words_eval, eval_ofNat, ev, ofNat_zero] at this
   simp only [lane]
   rw [← this]
@@ -473,7 +473,7 @@ theorem carry_hold (hid : ∀ x, ops 0 x = x) (hin : r.s ≤ r.stateIn.length)
         exact mem_range_one _ _ _ _ _ j (by simpa using hj))
   have := hr (l + 1) (by simp [carryRow, TWRow.inst]) (by simp [carryRow, TWRow.inst, Ex.eval]; omega)
   have ev : (Ex.var 0).eval r.params [j] = j := rfl
-  simp only [carryRow, TWRow.inst, lin_zero, UInt64.and_zero, UInt64.zero_xor, TWLin.inst, WLin.eval,
+  simp only [carryRow, TWRow.inst, lin_zero, WRow.crossVal, Option.map, UInt64.xor_zero, UInt64.zero_and, UInt64.and_zero, UInt64.zero_xor, TWLin.inst, WLin.eval,
     Many.eval, TWTerm.inst, TLane.inst, List.singleton_append, List.foldl_cons, List.foldl_nil, hid,
     eval_ofNat, ofNat_zero, LaneRef.resolve, UInt64.and_zero] at this
   rw [stateIn_eval r _ _ (by rw [ev]; simp only [Reg.s] at hj hin; omega),
@@ -680,7 +680,7 @@ theorem chain_perm (h : (template.piece r.params).Permuted perm seg) :
   simpa [TPerm.inst, chainInstance, Ex.eval] using this
 
 theorem constants_rows (h : (template.piece r.params).WordsHold ops seg) :
-    ∀ row ∈ (Many.app padRows portRows).eval TWRow.inst r.params [], row.Holds ops 5 (seg 1) := by
+    ∀ row ∈ (Many.app padRows portRows).eval TWRow.inst r.params [], row.Holds ops 5 seg 1 := by
   have := h _ (word_mem (in_constants (ps := r.params)))
   simpa [constants, TItem.inst, TWRegion.inst, WRegion.Holds, Ex.eval] using this
 
@@ -700,7 +700,7 @@ theorem pad_hold (hid : ∀ x, ops 0 x = x) (h : (template.piece r.params).Words
       have := Nat.mul_le_mul_right r.copies (show j + 1 ≤ r.mlen / 16 by omega)
       rw [Nat.succ_mul] at this; omega
     have := hr (r.first + j * r.copies + c) (by simp [TWRow.inst]; omega) (by simp [TWRow.inst]; omega)
-    simp only [TWRow.inst, one_term ops hid, lin_zero, UInt64.and_zero, UInt64.zero_xor,
+    simp only [TWRow.inst, one_term ops hid, lin_zero, WRow.crossVal, Option.map, UInt64.xor_zero, UInt64.zero_and, UInt64.and_zero, UInt64.zero_xor,
       UInt64.xor_eq_zero_iff, padConst, Ex.eval, eqE_eval, eval_add, eval_ofNat, domain_eval,
       List.getD_cons_zero] at this
     rw [show 20 + (t - 20) = t by omega] at this
@@ -714,7 +714,7 @@ theorem pad_hold (hid : ∀ x, ops 0 x = x) (h : (template.piece r.params).Words
       simp only [Many.eval, padRows, List.mem_append, hw, ite_false]
       exact .inl (.inr (mem_range _ _ _ _ _ (t - 4 - r.mlen % 16) (by simp; omega) (mem_one _ _ _ _))))
     have := hr (r.first + r.mlen / 16 * r.copies + c) (by simp [TWRow.inst]) (by simp [TWRow.inst]; omega)
-    simp only [TWRow.inst, one_term ops hid, lin_zero, UInt64.and_zero, UInt64.zero_xor,
+    simp only [TWRow.inst, one_term ops hid, lin_zero, WRow.crossVal, Option.map, UInt64.xor_zero, UInt64.zero_and, UInt64.and_zero, UInt64.zero_xor,
       UInt64.xor_eq_zero_iff, padConst, Ex.eval, eqE_eval, eval_add, eval_ofNat, domain_eval, rem_eval,
       List.getD_cons_zero] at this
     rw [show 4 + r.mlen % 16 + (t - 4 - r.mlen % 16) = t by omega] at this
@@ -844,7 +844,7 @@ theorem port_pad (hid : ∀ x, ops 0 x = x) (h : (template.piece r.params).Words
     rw [Nat.succ_mul] at this; omega
   have hlt' : q * r.copies + c < r.copies * r.hashes.length := by rw [Nat.mul_comm r.copies]; exact hlt
   have := hr (r.hash0 + q * r.copies + c) (by simp [TWRow.inst]; omega) (by simp [TWRow.inst]; omega)
-  simp only [TWRow.inst, one_term ops hid, lin_zero, UInt64.and_zero, UInt64.zero_xor,
+  simp only [TWRow.inst, one_term ops hid, lin_zero, WRow.crossVal, Option.map, UInt64.xor_zero, UInt64.zero_and, UInt64.and_zero, UInt64.zero_xor,
     UInt64.xor_eq_zero_iff, portConst, Ex.eval, eqE_eval, eval_add, eval_ofNat, List.getD_cons_zero] at this
   rw [show 8 + (t - 8) = t by omega] at this
   rw [show (r.hash0 + q * r.copies + c) * 32 + t = (r.hash0 + q * r.copies + c) * 2 ^ 5 + t by rfl, ← this]
@@ -1278,12 +1278,12 @@ theorem items_eq' (ps : List Nat) : (Base.template.piece ps).items =
     [Base.region.inst ps []] ++ (Many.when tip (.one tipLink)).eval TItem.inst ps [] ++
       [Base.publish.inst ps []] := rfl
 
-theorem assign_holds (ops : Nat → UInt64 → UInt64) (hid : ∀ x, ops 0 x = x) (wv : Nat) (w : Seg)
+theorem assign_holds (ops : Nat → UInt64 → UInt64) (hid : ∀ x, ops 0 x = x) (wv : Nat) (seg : Nat → Seg)
     (ps env : List Nat) (word const : Ex)
-    (h : ∀ row ∈ (assign word const).eval TWRow.inst ps env, row.Holds ops wv w) :
-    w (word.eval ps env) = UInt64.ofNat (const.eval ps env) := by
+    (h : ∀ row ∈ (assign word const).eval TWRow.inst ps env, row.Holds ops wv seg 0) :
+    seg 0 (word.eval ps env) = UInt64.ofNat (const.eval ps env) := by
   have := h _ (mem_one _ _ _ _) 0 (by simp [TWRow.inst]) (by simp [TWRow.inst])
-  simp only [TWRow.inst, one_term ops hid, lin_zero, UInt64.and_zero, UInt64.zero_xor,
+  simp only [TWRow.inst, one_term ops hid, lin_zero, WRow.crossVal, Option.map, UInt64.xor_zero, UInt64.zero_and, UInt64.and_zero, UInt64.zero_xor,
     UInt64.xor_eq_zero_iff, Nat.zero_mul, Nat.zero_add] at this
   exact this.symm
 
@@ -1323,7 +1323,7 @@ theorem base_holds (ops : Nat → UInt64 → UInt64) (seg : Nat → Seg) (x : Na
     rw [hx]
     cases ht : r.tip
     · have hw : (1 - tip : Ex).eval r.params [] ≠ 0 := by simp [Ex.eval, ht]
-      have := assign_holds ops hid r.wordVars (seg 0) r.params [j] _ _ (fun y hy =>
+      have := assign_holds ops hid r.wordVars seg r.params [j] _ _ (fun y hy =>
         hreg y (by
           simp only [Many.eval, List.mem_append, hw, ite_false]
           exact .inl (.inl (mem_range _ _ _ _ _ j (by simpa using hj) hy))))
@@ -1348,7 +1348,7 @@ theorem base_holds (ops : Nat → UInt64 → UInt64) (seg : Nat → Seg) (x : Na
       exact .inl (.inl (.inr (mem_range _ _ _ _ _ j (by simpa using hj) (mem_one _ _ _ _)))))
     simp only [pairInst, eval_add, pos_eval, state_eval', Ex.eval, List.getD_cons_zero, pubv j hj] at hx
     rw [hx]
-    have := assign_holds ops hid r.wordVars (seg 0) r.params [j] _ _ (fun y hy =>
+    have := assign_holds ops hid r.wordVars seg r.params [j] _ _ (fun y hy =>
       hreg y (by
         simp only [Many.eval, List.mem_append]
         exact .inl (.inr (mem_range _ _ _ _ _ j (by simpa using hj) hy))))
@@ -1356,7 +1356,7 @@ theorem base_holds (ops : Nat → UInt64 → UInt64) (seg : Nat → Seg) (x : Na
     simpa [Ex.eval] using this
   · intro j hj
     have zero : ∀ i < 4 + r.pad, seg 0 (r.words + i) = 0 := fun i hi => by
-      have := assign_holds ops hid r.wordVars (seg 0) r.params [i] _ _ (fun y hy =>
+      have := assign_holds ops hid r.wordVars seg r.params [i] _ _ (fun y hy =>
         hreg y (by
           simp only [Many.eval, List.mem_append]
           exact .inr (mem_range _ _ _ _ _ i (by simpa [Ex.eval] using hi) hy)))
