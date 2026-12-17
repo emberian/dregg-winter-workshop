@@ -45,6 +45,7 @@ use crate::pq_tab;
 use crate::scan_slash;
 use crate::spine_vault;
 use dreggference_wire::coreceipt_flash::{accounts as cf_accounts, ix as cf_ix};
+use dreggference_wire::pool5_association as association;
 use dreggference_wire::spine_vault::{accounts as spine_accounts, ix as spine_ix};
 use dreggference_wire::ed448_slash::ix as ed448_ix;
 use dreggference_wire::pq_receipt::ix as mldsa_ix;
@@ -109,6 +110,7 @@ pub fn process_instruction(
         cf_ix::SETTLE_OR_REFUND_POOL5_PAYWORD => Some(cf_accounts::PAYWORD_SYSTEM),
         cf_ix::EXECUTE_POOL5_JOINSPLIT => Some(cf_accounts::JOINSPLIT_SYSTEM),
         cf_ix::EXECUTE_POOL5_RFQ => Some(cf_accounts::RFQ_SYSTEM),
+        association::ix::PUBLISH_POOL5_ASSOCIATION_ROOTS => Some(association::accounts::PUBLISH_SYSTEM),
         memo_ix::WRITE_POOL5_MEMO => Some(memo_accounts::WRITE_SYSTEM),
         _ => None,
     };
@@ -255,6 +257,12 @@ pub fn process_instruction(
         memo_ix::PUBLISH_POOL5_MEMO => pool5_memo::publish_pool5_memo(program_id, accounts, body),
         cf_ix::EXECUTE_POOL5_JOINSPLIT => {
             coreceipt_flash::execute_pool5_joinsplit(program_id, accounts, body)
+        }
+        association::ix::PUBLISH_POOL5_ASSOCIATION_ROOTS => {
+            coreceipt_flash::pool5_association::publish(program_id, accounts, body)
+        }
+        association::ix::VERIFY_POOL5_ASSOCIATION => {
+            coreceipt_flash::pool5_association::verify(program_id, accounts, body)
         }
         _ => Err(err(DreggError::InvalidInstruction)),
     }

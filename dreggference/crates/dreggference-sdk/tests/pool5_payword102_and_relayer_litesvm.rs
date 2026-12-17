@@ -1163,6 +1163,9 @@ fn funded_ordered_joinsplit_pair() {
 #[path = "support/rfq.rs"]
 mod rfq;
 
+#[path = "support/association.rs"]
+mod association;
+
 #[test]
 #[ignore = "four independent D12 revisions, a competing exit and four cold D12 withdrawals"]
 fn independent_rfq_d12() {
@@ -1175,7 +1178,15 @@ fn short_close_d12() {
     exercise_joinsplit_case(Pool5DepthMode::ProductionD12, Pool5JoinSplitForm::Banked, 76, Case::Short);
 }
 
-enum Case { Single, Pair, Rfq, Short }
+/// The JoinSplit of `litesvm_sbfv3_opcode103_pool5_joinsplit_gasless_relayer_e2e` with both inputs'
+/// association proofs checked on chain (`VERIFY_POOL5_ASSOCIATION`, `121`) against roots a
+/// publisher put on chain (`120`), in the transaction of the JoinSplit.
+#[test]
+fn litesvm_opcode121_association_checked_with_its_joinsplit() {
+    exercise_joinsplit_case(Pool5DepthMode::FastD2, Pool5JoinSplitForm::Flat, 51, Case::Associated)
+}
+
+enum Case { Single, Pair, Rfq, Short, Associated }
 
 fn exercise_joinsplit(mode: Pool5DepthMode, form: Pool5JoinSplitForm, budget: usize) {
     exercise_joinsplit_case(mode, form, budget, Case::Single)
@@ -1514,9 +1525,22 @@ fn exercise_joinsplit_case(
     ).0;
     let token_accounts = [vault_tok, recipient_tok, relayer_tok, depositor_tok, attacker_tok];
     let before = token_accounts.map(|key| token22_balance(&svm, &key));
+    let association = matches!(case, Case::Associated).then(|| {
+        association::verify_ix(&mut svm, association::Fixture {
+            program: program_id,
+            verifier: verifier_id,
+            writer: &relayer_kp,
+            pool_id,
+            pool5: pool5_addr,
+            scope: pool_scope,
+            deposits: [(u64::from(idx0), note0.commitment()), (u64::from(idx1), note1.commitment())],
+            bus_salts: [[0xB1; 32], [0xB2; 32]],
+            links: [stmt.poi_link_commit0, stmt.poi_link_commit1],
+        })
+    });
     let meta = send_meta(
         &mut svm,
-        &[ix_execute_pool5_joinsplit(
+        &[association.into_iter().collect::<Vec<_>>(), vec![ix_execute_pool5_joinsplit(
             &program_id,
             &relayer_kp.pubkey(),
             &verifier_id,
@@ -1529,7 +1553,7 @@ fn exercise_joinsplit_case(
                 relayer_tok: &relayer_tok,
                 token_program: &tok_prog,
             }),
-        )],
+        )]].concat(),
         &relayer_kp,
         &[&relayer_kp],
     );
@@ -1556,6 +1580,9 @@ fn exercise_joinsplit_case(
     let vault_st =
         Pool5AssetVault::unpack(svm.get_account(&vault_addr).unwrap().data.as_slice()).unwrap();
     assert_eq!(vault_st.liability, 1_100);
+    if matches!(case, Case::Associated) {
+        association::assert_event(&meta.logs);
+    }
     assert!(
         meta.logs.iter().any(|l| l.starts_with("Program data: ")),
         "expected DRGDISC2 sol_log_data event in logs"
