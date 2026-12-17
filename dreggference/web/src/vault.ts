@@ -204,11 +204,27 @@ export interface PoiProveInput {
   entropy: [Uint8Array, Uint8Array];
 }
 
+/** Both inputs' association statements, proven as one batch for the Solana verifier. */
+export interface AssociationProveInput {
+  depth: number;
+  tier: number;
+  poolScope: Uint8Array;
+  cleanAssociationRoot: Uint8Array;
+  badGapRoot: Uint8Array;
+  witnesses: [PoiWitnessInput, PoiWitnessInput];
+  entropy: Uint8Array;
+}
+
+/** The receipt opcode 121 consumes beside the JoinSplit's opcode 103. */
 export interface AssociationProof {
-  statement: Record<string, string>;
+  vkDigest: Uint8Array;
+  statementsRoot: Uint8Array;
+  batchCount: number;
+  tier: number;
   proofBytes: Uint8Array;
   depth: number;
-  profile: "Qrom128";
+  cleanAssociationRoot: Uint8Array;
+  badGapRoot: Uint8Array;
 }
 
 /** Local benchmark and preferred Pool5 demo tier. Existing relay pins still apply. */
@@ -374,6 +390,15 @@ function confirmedTier(tag: Uint8Array, requested: number): number {
   return requested;
 }
 
+function witnessFields(witness: PoiWitnessInput, depth: number): Uint8Array[] {
+  return [
+    new Uint8Array([witness.isDummy ? 1 : 0]), witness.noteCommitment,
+    u64le(witness.depositLeafIndex), witness.busSalt, u64le(witness.associationLeafIndex),
+    encodePath(witness.cleanPath, depth), u64le(witness.badGapLow), u64le(witness.badGapHigh),
+    u64le(witness.gapSlotIndex), encodePath(witness.gapPath, depth),
+  ];
+}
+
 function batchCount(bytes: Uint8Array): number {
   expectLength(bytes, 2, "Batch count");
   return new DataView(bytes.buffer, bytes.byteOffset, 2).getUint16(0, true);
@@ -394,10 +419,15 @@ export function spendProofHeader(proof: SpendProof, depth: number): Record<strin
 }
 
 export function associationProofHeader(proof: AssociationProof): Record<string, unknown> {
+  if (proof.tier !== 1 && proof.tier !== 2) throw new Error("This proof tier cannot be submitted to the Pool5 relay.");
   return {
     depth: proof.depth,
-    profile: proof.profile,
-    statement: proof.statement,
+    security_tier: proof.tier === 2 ? "Standard128" : "Everyday80",
+    vk_digest: bytesToHex(proof.vkDigest),
+    statements_root: bytesToHex(proof.statementsRoot),
+    batch_count: proof.batchCount,
+    clean_assoc_root: bytesToHex(proof.cleanAssociationRoot),
+    bad_gap_root: bytesToHex(proof.badGapRoot),
   };
 }
 
@@ -406,7 +436,7 @@ export function spendProofToJson(proof: SpendProof, depth: number): Record<strin
 }
 
 export function associationProofToJson(proof: AssociationProof): Record<string, unknown> {
-  return { ...associationProofHeader(proof), proof_bytes:bytesToBase64(proof.proofBytes), proof_encoding:"base64", locally_verified:true };
+  return { ...associationProofHeader(proof), proof_bytes:bytesToBase64(proof.proofBytes), proof_encoding:"base64" };
 }
 
 /** How the vault proves: in this page on one thread, or in a worker over a shared-memory pool. */
@@ -1059,12 +1089,7 @@ export class VaultWasm {
       input.badGapRoot, new Uint8Array([mode]),
     ];
     input.witnesses.forEach((witness, index) => {
-      fields.push(
-        new Uint8Array([witness.isDummy ? 1 : 0]), witness.noteCommitment,
-        u64le(witness.depositLeafIndex), witness.busSalt, u64le(witness.associationLeafIndex),
-        encodePath(witness.cleanPath, input.depth), u64le(witness.badGapLow), u64le(witness.badGapHigh),
-        u64le(witness.gapSlotIndex), encodePath(witness.gapPath, input.depth), input.entropy[index]!,
-      );
+      fields.push(...witnessFields(witness, input.depth), input.entropy[index]!);
     });
     return fields;
   }
@@ -1082,20 +1107,20 @@ export class VaultWasm {
     return wire;
   }
 
-  async provePoi(input: PoiProveInput): Promise<[AssociationProof, AssociationProof]> {
-    const records = unpackFields(await this.call("dw_prove_poi", this.poiFields(input)));
-    if (records.length !== 2) throw new Error("PoI prover did not return exactly two proofs.");
-    return records.map((record): AssociationProof => {
-      const out = fieldsExactly(record, 7, "Association proof");
-      return {
-        statement: {
-          pool_scope: bytesToHex(out[0]!), bus_schema: readU64le(out[1]!).toString(),
-          poi_link_commit: bytesToHex(out[2]!), clean_assoc_root: bytesToHex(out[3]!),
-          bad_gap_root: bytesToHex(out[4]!), mode: input.mode,
-        },
-        proofBytes: out[6]!, depth: input.depth, profile: "Qrom128",
-      };
-    }) as [AssociationProof, AssociationProof];
+  /** Prove and self-check both inputs' association statements as one batch for opcode 121. */
+  async proveAssociation(input: AssociationProveInput): Promise<AssociationProof> {
+    const fields = [
+      new Uint8Array([input.depth]), new Uint8Array([input.tier]), input.poolScope,
+      input.cleanAssociationRoot, input.badGapRoot,
+      ...witnessFields(input.witnesses[0], input.depth), ...witnessFields(input.witnesses[1], input.depth),
+      input.entropy,
+    ];
+    const out = fieldsExactly(await this.call("dw_prove_association_sbf", fields), 5, "Association proof");
+    return {
+      vkDigest: expectLength(out[0]!, 32, "Association key"), statementsRoot: expectLength(out[1]!, 32, "Association statements"),
+      batchCount: batchCount(out[2]!), tier: confirmedTier(out[3]!, input.tier), proofBytes: out[4]!,
+      depth: input.depth, cleanAssociationRoot: input.cleanAssociationRoot, badGapRoot: input.badGapRoot,
+    };
   }
 
   async openPaywordTab(tabId: Uint8Array, poolScope: Uint8Array, maxTicks: number, unitPrice: bigint): Promise<Uint8Array> {

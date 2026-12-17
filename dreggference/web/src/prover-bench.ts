@@ -4,8 +4,8 @@
 import { concatBytes, randomBytes } from "./encoding";
 import { associationWitness } from "./sync";
 import {
-  type EvmJoinSplit, type EvmSchedule, evmProfile, type JoinSplitProveInput, type PoiProveInput, type ProverInfo, type QuadPathStep, VaultWasm,
-  type WalletDescriptor, defaultProverThreads, makeStandardNote, multiThreadAvailable,
+  type EvmJoinSplit, type EvmSchedule, evmProfile, type JoinSplitProveInput, type AssociationProveInput, type ProverInfo, type QuadPathStep, VaultWasm,
+  type WalletDescriptor, WALLET_PROOF_TIER, defaultProverThreads, makeStandardNote, multiThreadAvailable,
 } from "./vault";
 
 export type BenchWorkload =
@@ -22,7 +22,7 @@ export function workloadLabel(workload: BenchWorkload): string {
     const label = { transfer: "2 notes · self", fee: "2 notes · fee note", withdraw: "2 notes · ETH exit + fee", single: "1 note · self" };
     return `Ethereum · ${label[workload.action]} · BinPcs ${evmProfile(workload.schedule).tier} · d16 · ${workload.schedule}`;
   }
-  if (workload.kind === "poi") return `PoI · MicroVoleith Qrom128 · depth ${workload.depth} · 2 statements`;
+  if (workload.kind === "poi") return `Association · Solana verifier batch Everyday80 · depth ${workload.depth} · 2 statements`;
   const tier = JOINSPLIT_TIERS.find(([tag]) => tag === workload.tier)?.[1];
   if (!tier) throw new Error(`Unknown Pool5 proof tier ${workload.tier}`);
   return `Pool5JoinSplit · ${tier} · depth ${workload.depth} · dummy inputs`;
@@ -107,15 +107,15 @@ function joinSplitInput(owner: WalletDescriptor, depth: number, tier: number): J
   };
 }
 
-async function poiInput(vault: VaultWasm, owner: WalletDescriptor, depth: number): Promise<PoiProveInput> {
+async function poiInput(vault: VaultWasm, owner: WalletDescriptor, depth: number): Promise<AssociationProveInput> {
   const asset = randomBytes(32);
   const witness = async () => ({
     ...associationWitness([], undefined, true, randomBytes(32), depth),
     noteCommitment: await vault.noteCommitment(makeStandardNote(asset, 0n, owner.ownerRoot)),
   });
   return {
-    depth, poolScope: randomBytes(32), cleanAssociationRoot: randomBytes(32), badGapRoot: randomBytes(32),
-    mode: "Both", witnesses: [await witness(), await witness()], entropy: [randomBytes(32), randomBytes(32)],
+    depth, tier: WALLET_PROOF_TIER, poolScope: randomBytes(32), cleanAssociationRoot: randomBytes(32),
+    badGapRoot: randomBytes(32), witnesses: [await witness(), await witness()], entropy: randomBytes(32),
   };
 }
 
@@ -150,8 +150,10 @@ async function proveOnce(vault: VaultWasm, owner: WalletDescriptor, workload: Be
   if (workload.kind === "poi") {
     const input = await poiInput(vault, owner, workload.depth);
     const started = performance.now();
-    const proofs = await vault.provePoi(input);
-    return { ms: performance.now() - started, proofs };
+    const proof = await vault.proveAssociation(input);
+    return { ms: performance.now() - started,
+      proofs: [{ proofBytes: proof.proofBytes, statement: proof.statementsRoot, vkDigest: proof.vkDigest,
+        statementsRoot: proof.statementsRoot }] };
   }
   const input = joinSplitInput(owner, workload.depth, workload.tier);
   const started = performance.now();

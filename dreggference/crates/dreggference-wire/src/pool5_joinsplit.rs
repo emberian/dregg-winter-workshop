@@ -1102,7 +1102,7 @@ static POOL5_JOINSPLIT_D16_VK: std::sync::OnceLock<(Vec<u8>, [u8; 32])> =
     std::sync::OnceLock::new();
 
 #[cfg(feature = "std")]
-fn inflate_gz(gz_bytes: &[u8], expected_raw: usize) -> Vec<u8> {
+pub(crate) fn inflate_gz(gz_bytes: &[u8], expected_raw: usize) -> Vec<u8> {
     use std::io::Read;
     let mut dec = flate2::read::GzDecoder::new(gz_bytes);
     let mut raw = Vec::with_capacity(expected_raw);

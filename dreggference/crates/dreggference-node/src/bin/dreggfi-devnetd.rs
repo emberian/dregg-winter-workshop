@@ -56,6 +56,8 @@ mod native_history;
 mod joinsplit_pair;
 #[path = "devnet/joinsplit_wire.rs"]
 mod joinsplit_wire;
+#[path = "devnet/association.rs"]
+mod association;
 #[cfg(test)]
 #[path = "devnet/association_fixture.rs"]
 mod association_fixture;
@@ -155,10 +157,7 @@ use panzk_zktls::pqtlsn_bridge::{
     JORTS_EV80_PK_LEN, PQTLSN_STATEMENT_MLDSA_CONTEXT,
 };
 use panzk_zkvm::co_receipt::pqtlsn_statement_commit48;
-use panzk_zkvm::pool5_joinsplit_poi::{
-    prove_poi_micro_voleith, verify_poi_micro_voleith, BadDepositGapTree, CleanAssociationTree,
-    PoiMode, Pool5PoiPublic, Pool5PoiWitness,
-};
+use panzk_zkvm::pool5_joinsplit_poi::{BadDepositGapTree, CleanAssociationTree, PoiMode, Pool5PoiWitness};
 use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -250,6 +249,9 @@ struct DevnetConfig {
     payword_vk_pda: Option<String>,
     /// The association circuit's key account (opcode `121`).
     association_vk_pda: Option<String>,
+    /// The association publisher (`association_publisher.key`): the one key whose roots account
+    /// the relay's association checks name.
+    association_publisher: Option<String>,
     wsol: AssetConfig,
     usdc: AssetConfig,
     dregg: AssetConfig,
@@ -565,6 +567,10 @@ struct PersistedLedger {
     wibe_graduations: Vec<PersistedWibeGraduation>,
     #[serde(default)]
     sanctioned_leaves: Vec<u64>,
+    /// A sanction is recorded but the publisher has not yet revoked the earlier roots on chain;
+    /// the next publication revokes them.
+    #[serde(default)]
+    association_revoke_pending: bool,
     // Preserve historic local channel records on ledger rewrites. They never authorize service.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     payword_channels: Vec<Value>,
@@ -1021,6 +1027,8 @@ struct DaemonState {
     admin_token: String,
     allowed_origin: String,
     relayer: Keypair,
+    /// The association publisher ([`association`]).
+    publisher: Keypair,
     rpc: RpcChainClient,
     ledger: PersistedLedger,
     tree: SparsePool5Tree,
@@ -2589,6 +2597,19 @@ fn cmd_init_devnet(
         explorer_url(&pool_tx.signature)
     );
 
+    // 6. The association publisher: its own key, funded for the rent of its roots account.
+    let publisher = association::load_or_init_publisher(state_dir)?;
+    let publisher_rent = rpc
+        .minimum_balance_for_rent_exemption(dreggference_wire::pool5_association::Pool5AssociationRoots::LEN)
+        .map_err(|e| e.to_string())?;
+    rpc.send_and_confirm(
+        &[system_ix::transfer(&relayer.pubkey(), &publisher.pubkey(), publisher_rent + 10_000_000)],
+        &relayer,
+        &[&relayer],
+    )
+    .map_err(|e| format!("fund association publisher: {e}"))?;
+    eprintln!("[init-devnet] Association publisher {}", publisher.pubkey());
+
     // 7. Create & extend Solana v0 Address Lookup Table (ALT) for 1-tx atomic FlashBegin->Swap->FlashSettle!
     let slot = rpc.get_slot().map_err(|e| e.to_string())?.saturating_sub(4);
     let (create_alt_ix, alt_addr) = ix_create_alt(&relayer.pubkey(), &relayer.pubkey(), slot);
@@ -2658,6 +2679,7 @@ fn cmd_init_devnet(
         spend_vk_pda: None,
         payword_vk_pda: None,
         association_vk_pda: None,
+        association_publisher: Some(publisher.pubkey().to_string()),
         wsol: AssetConfig {
             mint: wsol_mint.to_string(),
             decimals: 9,
@@ -3012,7 +3034,15 @@ fn handle_status(state: &Arc<Mutex<DaemonState>>) -> (u16, Value) {
             "fiat_escrows": fiat_escrows_json,
             "cross_layer_spent_l1_nullifiers": cross_layer_count,
         });
-    status["joinsplit_wire"] = json!("DRGJSB01");
+    status["joinsplit_wire"] = json!("DRGJSB02");
+    {
+        // The association check (opcode 121): the pool's pinned key, once its account is
+        // uploaded, and the one publisher whose roots the relay names.
+        let st = state.lock().unwrap();
+        status["association_vk_digest"] =
+            json!(st.cfg.association_vk_pda.as_ref().map(|_| hex_encode(&Registration::Association.key().1)));
+        status["association_publisher"] = json!(st.publisher.pubkey().to_string());
+    }
     #[cfg(feature = "pool5-pair-lab")]
     if state.lock().unwrap().pair_enabled {
         status["joinsplit_pair_wire"] = json!(joinsplit_pair::WIRE);
@@ -4114,27 +4144,10 @@ fn handle_intent_swap(state: &Arc<Mutex<DaemonState>>, body: &Value) -> (u16, Va
     )
 }
 
-fn parse_poi_mode(v: &Value) -> Result<PoiMode, String> {
-    if let Some(s) = v.as_str() {
-        return match s {
-            "CleanInclusion" | "0" => Ok(PoiMode::CleanInclusion),
-            "BadGapExclusion" | "1" => Ok(PoiMode::BadGapExclusion),
-            "Both" | "2" => Ok(PoiMode::Both),
-            other => Err(format!("invalid poi_mode '{other}'")),
-        };
-    }
-    match v.as_u64() {
-        Some(0) => Ok(PoiMode::CleanInclusion),
-        Some(1) => Ok(PoiMode::BadGapExclusion),
-        Some(2) => Ok(PoiMode::Both),
-        _ => Err("missing/invalid poi_mode".into()),
-    }
-}
-
 /// A relayed `Pool5JoinSplit` request, decoded without touching daemon state: the `joinsplit`
 /// object, `memo_hash` over the ordered envelopes, `recipient`, `target_chain_scope`, the optional
 /// declared `input_tree`. [`verify_joinsplit_request`]
-/// checks `poi_mode` and `association_proofs` against the daemon's association roots.
+/// checks the `association` batch against the publisher's current roots ([`association::check`]).
 struct JoinSplitRequest {
     depth: usize,
     tier: SolanaSecurityTier,
@@ -4144,6 +4157,8 @@ struct JoinSplitRequest {
     recipient: [u8; 32],
     target_chain_scope: Option<[u8; 32]>,
     declared_input_tree: Option<LeafTree>,
+    /// The wallet's association batch for opcode 121 (`association`).
+    association: Option<association::AssociationEvidence>,
 }
 
 fn getu64_field(obj: &Value, key: &str) -> Result<u64, String> {
@@ -4152,8 +4167,14 @@ fn getu64_field(obj: &Value, key: &str) -> Result<u64, String> {
         .ok_or_else(|| format!("missing/invalid {key}"))
 }
 
-fn parse_joinsplit_request(body: &Value, binary: Option<&[u8]>) -> Result<JoinSplitRequest, (u16, Value)> {
+/// `binary` holds the JoinSplit proof and the association batch proof of a `DRGJSB02` frame.
+fn parse_joinsplit_request(
+    body: &Value,
+    binary: Option<&[u8]>,
+    association_binary: Option<&[u8]>,
+) -> Result<JoinSplitRequest, (u16, Value)> {
     let bad = |e: String| (400, json!({"error": e}));
+    let association = association::parse(body, association_binary).map_err(bad)?;
     let js = body.get("joinsplit").ok_or_else(|| bad("missing joinsplit object".into()))?;
     let depth = js.get("depth").and_then(Value::as_u64).unwrap_or(POOL_DEPTH as u64) as usize;
     let tier = parse_security_tier(js.get("security_tier").and_then(Value::as_str).unwrap_or("Standard128"))
@@ -4256,6 +4277,7 @@ fn parse_joinsplit_request(body: &Value, binary: Option<&[u8]>) -> Result<JoinSp
         recipient,
         target_chain_scope,
         declared_input_tree,
+        association,
     })
 }
 
@@ -4264,9 +4286,9 @@ fn parse_joinsplit_request(body: &Value, binary: Option<&[u8]>) -> Result<JoinSp
 fn parse_relay_request(
     body: &Value,
     settlement: JoinSplitSettlement,
-    binary: Option<&[u8]>,
+    binary: Option<(&[u8], Option<&[u8]>)>,
 ) -> Result<(JoinSplitRequest, Box<DiscoveryPair>), (u16, Value)> {
-    let req = parse_joinsplit_request(body, binary)?;
+    let req = parse_joinsplit_request(body, binary.map(|b| b.0), binary.and_then(|b| b.1))?;
     // Only opcode 103 pays a public amount. A Spine block has no payout leg,
     // so a withdrawal proven for it would remove value that nobody receives.
     if settlement == JoinSplitSettlement::LayerlessSpine && req.stmt.public_withdraw_amount != 0 {
@@ -4415,121 +4437,30 @@ fn verify_joinsplit_request(
 
     // Only the separately framed lab route can select the pinned paired
     // receiver. Both paths consume the same already verified JoinSplit.
-    let associations = match associations {
-        #[cfg(feature = "pool5-pair-lab")]
-        Some(joinsplit_wire::Evidence::Pair(pair)) => {
-            if body["association_profile"] != joinsplit_pair::PROFILE_NAME
-                || body["poi_mode"] != "Both" || body.get("association_proofs").is_some()
-                || getu64_field(body, "relayer_fee") != Ok(stmt.relayer_fee)
-                || getu64_field(body, "public_withdraw_amount") != Ok(stmt.public_withdraw_amount)
-            {
-                return Err((400, json!({"error": "inconsistent paired JoinSplit metadata"})));
-            }
-            return joinsplit_pair::verify(ctx, req, pair).map_err(|e| (400, json!({"error": e})));
+    #[cfg(feature = "pool5-pair-lab")]
+    if let Some(joinsplit_wire::Evidence::Pair(pair)) = associations {
+        if body["association_profile"] != joinsplit_pair::PROFILE_NAME
+            || body["poi_mode"] != "Both" || body.get("association").is_some()
+            || getu64_field(body, "relayer_fee") != Ok(stmt.relayer_fee)
+            || getu64_field(body, "public_withdraw_amount") != Ok(stmt.public_withdraw_amount)
+        {
+            return Err((400, json!({"error": "inconsistent paired JoinSplit metadata"})));
         }
-        Some(joinsplit_wire::Evidence::Independent(pair)) => Some(pair),
-        None => None,
-    };
+        return joinsplit_pair::verify(ctx, req, pair).map_err(|e| (400, json!({"error": e})));
+    }
+    let _ = associations;
     if body.get("association_profile").is_some() {
         return Err((400, json!({"error": "unexpected paired association profile"})));
     }
-    // Default policy requires two independent Qrom128 association proofs.
-    let req_mode = match body.get("poi_mode").map(parse_poi_mode) {
-        Some(Ok(PoiMode::Both)) => PoiMode::Both,
-        Some(Ok(other)) => {
-            return Err((
-                400,
-                json!({"error": format!("poi_mode {other:?} rejected; daemon policy requires Both (CleanInclusion + BadGapExclusion)")}),
-            ));
-        }
-        _ => return Err((400, json!({"error": "missing or invalid required poi_mode (expected Both)"}))),
+    // The wallet's batch is checked here as opcode 121 will check it; on chain it is the
+    // program that decides, in the transaction of the JoinSplit.
+    let Some(evidence) = &req.association else {
+        return Err((
+            400,
+            json!({"error": "association is mandatory: one batch proving both inputs' association statements"}),
+        ));
     };
-    let arr = match body.get("association_proofs").and_then(Value::as_array) {
-        Some(a) if a.len() == 2 => a,
-        _ => {
-            return Err((
-                400,
-                json!({"error": "association_proofs is mandatory and must contain exactly 2 proofs (one per JoinSplit input)"}),
-            ));
-        }
-    };
-    let expected_links = [stmt.poi_link_commit0, stmt.poi_link_commit1];
-    let (expected_clean_root, expected_bad_root) = ctx.roots;
-    for (idx, item) in arr.iter().enumerate() {
-        let p_depth = item
-            .get("depth")
-            .and_then(Value::as_u64)
-            .unwrap_or(ctx.poi_depth as u64) as usize;
-        if p_depth != ctx.poi_depth {
-            return Err((400, json!({"error": format!("PoI #{idx} depth {p_depth} != poi_depth {}", ctx.poi_depth)})));
-        }
-        let profile_str = item.get("profile").and_then(Value::as_str).unwrap_or("");
-        if profile_str != "Qrom128" {
-            return Err((400, json!({"error": "PoI profile must be Qrom128"})));
-        }
-        let ps = match item.get("statement") {
-            Some(v) => v,
-            None => return Err((400, json!({"error": "missing association_proof statement"}))),
-        };
-        let field32 = |key: &str| ps.get(key).and_then(Value::as_str).and_then(|s| hex_decode_fixed::<32>(s).ok());
-        let p_scope = match field32("pool_scope") {
-            Some(v) if v == pool_scope => v,
-            _ => return Err((400, json!({"error": format!("PoI #{idx} pool_scope mismatch")}))),
-        };
-        let p_schema = getu64_field(ps, "bus_schema").unwrap_or(0);
-        if p_schema != POOL5_POI_BUS_SCHEMA_V1 {
-            return Err((400, json!({"error": format!("PoI #{idx} bus_schema mismatch")})));
-        }
-        let p_link = match field32("poi_link_commit") {
-            Some(v) if v == expected_links[idx] => v,
-            _ => {
-                return Err((
-                    400,
-                    json!({"error": format!("PoI #{idx} bus link commit does not match JoinSplit input {idx}")}),
-                ));
-            }
-        };
-        let p_clean = match field32("clean_assoc_root") {
-            Some(v) if v == expected_clean_root => v,
-            _ => return Err((400, json!({"error": format!("PoI #{idx} clean_assoc_root mismatch")}))),
-        };
-        let p_bad = match field32("bad_gap_root") {
-            Some(v) if v == expected_bad_root => v,
-            _ => return Err((400, json!({"error": format!("PoI #{idx} bad_gap_root mismatch")}))),
-        };
-        let p_mode = match ps.get("mode").and_then(|v| parse_poi_mode(v).ok()) {
-            Some(m) if m == req_mode => m,
-            _ => return Err((400, json!({"error": format!("PoI #{idx} mode mismatch (expected Both)")}))),
-        };
-        let decoded;
-        let p_bytes = match associations {
-            Some(pair) => pair[idx],
-            None => {
-                decoded = item.get("proof_bytes")
-                    .and_then(Value::as_str)
-                    .ok_or("missing PoI proof_bytes".to_string())
-                    .and_then(|b| BASE64.decode(b).map_err(|e| e.to_string()))
-                    .map_err(|e| (400, json!({"error": e})))?;
-                decoded.as_slice()
-            }
-        };
-        let mv_proof = match MicroVoleithProof::from_bytes(p_bytes) {
-            Some(p) => p,
-            None => return Err((400, json!({"error": format!("PoI #{idx} malformed MicroVoleithProof")}))),
-        };
-        let poi_stmt = Pool5PoiPublic {
-            pool_scope: p_scope,
-            bus_schema: p_schema,
-            poi_link_commit: p_link,
-            clean_assoc_root: p_clean,
-            bad_gap_root: p_bad,
-            mode: p_mode,
-        };
-        if let Err(e) = verify_poi_micro_voleith(p_depth, &poi_stmt, MicroVoleithProfile::Qrom128, &mv_proof) {
-            return Err((400, json!({"error": format!("PoI #{idx} verification failed: {e:?}")})));
-        }
-    }
-    Ok(())
+    association::check(ctx, stmt, evidence)
 }
 
 fn verify_before_settlement<'a>(
@@ -4624,7 +4555,12 @@ fn handle_joinsplit_payload(
         Some(s) => s,
         None => return (400, json!({"error": "settlement_mode must be layerless_spine or direct_l1"})),
     };
-    let (req, pair) = match parse_relay_request(body, settlement, proofs.map(|p| p.0)) {
+    let binary = proofs.map(|(spend, evidence)| match evidence {
+        joinsplit_wire::Evidence::Batch(batch) => (spend, Some(batch)),
+        #[cfg(feature = "pool5-pair-lab")]
+        joinsplit_wire::Evidence::Pair(_) => (spend, None),
+    });
+    let (req, pair) = match parse_relay_request(body, settlement, binary) {
         Ok(parsed) => parsed,
         Err(e) => return e,
     };
@@ -4671,7 +4607,7 @@ fn handle_joinsplit_payload(
 /// sit at the mirrored positions.
 fn settle_joinsplit_on_l1<'a>(
     state: &'a Arc<Mutex<DaemonState>>,
-    st: std::sync::MutexGuard<'a, DaemonState>,
+    mut st: std::sync::MutexGuard<'a, DaemonState>,
     req: &JoinSplitRequest,
     memos: &[String],
     recheck: &dyn Fn(&DaemonState) -> Result<(), (u16, Value)>,
@@ -4691,7 +4627,13 @@ fn settle_joinsplit_on_l1<'a>(
         return Err((400, json!({"error": "JoinSplit outflow overflow"})));
     };
     let recip_addr = Address::new_from_array(recipient);
-    let mut execution = vec![ix_compute_unit_limit(500_000)];
+    let association = req.association.as_ref();
+    let mut execution = vec![ix_compute_unit_limit(if association.is_some() {
+        association::ASSOCIATED_JOINSPLIT_CU
+    } else {
+        500_000
+    })];
+    let mut setup = Vec::new();
     let (decimals, spl_info) = if outflow > 0 && stmt.pub_asset != [0; 32] {
         let mint = Address::new_from_array(stmt.pub_asset);
         let Some(asset) = [&st.cfg.wsol, &st.cfg.usdc, &st.cfg.dregg].into_iter()
@@ -4701,13 +4643,40 @@ fn settle_joinsplit_on_l1<'a>(
         let tp = Address::from_str(&asset.token_program).unwrap();
         // Both destination accounts are checked by opcode 103 even for a zero fee.
         match missing_ata_ixs(&st.rpc, &relayer_pk, &mint, &tp, &[recip_addr, relayer_pk]) {
-            Ok(setup) => execution.extend(setup),
+            Ok(ixs) => setup = ixs,
             Err(e) => return Err((502, json!({"error": format!("payout account lookup failed: {e}")}))),
         }
         (asset.decimals, Some((derive_ata(&recip_addr, &mint, &tp), derive_ata(&relayer_pk, &mint, &tp), tp)))
     } else {
         (0, None)
     };
+    // The association check names the publisher's roots account, which must hold the batch's
+    // roots: they are the relay's current roots (checked before), published now if they are not
+    // on chain yet, with the earlier roots revoked after a sanction.
+    let association_key = match association {
+        Some(evidence) => {
+            let Some(vk_pda) = st.cfg.association_vk_pda.as_deref().and_then(|s| Address::from_str(s).ok()) else {
+                return Err((503, json!({"error": "association key not uploaded yet"})));
+            };
+            let revoke = st.ledger.association_revoke_pending;
+            let roots_account = association::publish(&mut st, (evidence.clean_root, evidence.bad_gap_root), revoke)
+                .map_err(|e| (502, json!({"error": e})))?;
+            if revoke {
+                st.ledger.association_revoke_pending = false;
+                st.save_ledger().map_err(|e| (500, json!({"error": e})))?;
+            }
+            Some((vk_pda, roots_account))
+        }
+        None => None,
+    };
+    if association.is_none() {
+        execution.append(&mut setup);
+    } else if !setup.is_empty() {
+        // With opcode 121 the settlement transaction has no room for account creation.
+        st.rpc
+            .send_and_confirm(&setup, &relayer_copy, &[&relayer_copy])
+            .map_err(|e| (502, json!({"error": format!("payout account creation failed: {e}")})))?;
+    }
     let rpc_url = st.cfg.rpc_url.clone();
     // Staging uses a fresh salt and makes no ledger or nullifier changes.
     drop(st);
@@ -4731,19 +4700,51 @@ fn settle_joinsplit_on_l1<'a>(
         Ok(s) => s,
         Err(e) => return Err((502, json!({"error": format!("stage/crank JoinSplit failed: {e}")}))),
     };
+    let association_stage = match (association, &association_key) {
+        (Some(evidence), Some((vk_pda, _))) => match stage_and_crank_proof_devnet(
+            &rpc_url,
+            &verifier_id,
+            &relayer_copy,
+            vk_pda,
+            Registration::Association.key().0,
+            &evidence.proved.statements_root,
+            evidence.proved.security_tier,
+            &evidence.proved.proof_bytes,
+            "pool5_association",
+        ) {
+            Ok(s) => Some(s),
+            Err(e) => {
+                let mut st = state.lock().unwrap();
+                let mut reason = json!({"error": format!("stage/crank association failed: {e}")});
+                if let Err(e) = st.rpc.send_and_confirm(
+                    &[ix_zk_close_stage(&verifier_id, &relayer_pk, &stage_pda)],
+                    &relayer_copy, &[&relayer_copy],
+                ) {
+                    reason["cleanup_error"] = json!(e.to_string());
+                }
+                return Err((502, reason));
+            }
+        },
+        _ => None,
+    };
+    let stages: Vec<Address> = std::iter::once(stage_pda).chain(association_stage).collect();
     let mut st = state.lock().unwrap();
     let current = native_history::refresh(&mut st)
         .map_err(|e| (503, json!({"error": e})))
         .and_then(|_| recheck(&st));
     if let Err((status, mut reason)) = current {
         reason["stage_pda"] = json!(stage_pda.to_string());
-        if let Err(e) = st.rpc.send_and_confirm(
-            &[ix_zk_close_stage(&verifier_id, &relayer_pk, &stage_pda)],
-            &relayer_copy, &[&relayer_copy],
-        ) {
+        let close: Vec<_> = stages.iter().map(|s| ix_zk_close_stage(&verifier_id, &relayer_pk, s)).collect();
+        if let Err(e) = st.rpc.send_and_confirm(&close, &relayer_copy, &[&relayer_copy]) {
             reason["cleanup_error"] = json!(e.to_string());
         }
         return Err((status, reason));
+    }
+    if let (Some(evidence), Some(stage), Some((_, roots_account))) = (association, association_stage, association_key) {
+        match association::verify_ix(&st, &stage, &roots_account, stmt, evidence) {
+            Ok(ix) => execution.push(ix),
+            Err(e) => return Err((500, json!({"error": e}))),
+        }
     }
     let args = ExecutePool5JoinSplitArgs::from_public(stmt, memo_hash, decimals);
     execution.push(ix_execute_pool5_joinsplit(
@@ -4764,10 +4765,8 @@ fn settle_joinsplit_on_l1<'a>(
         Ok(r) => (r.signature, r.logs),
         Err(e) => {
             let failed = stage_failure("EXECUTE_POOL5_JOINSPLIT", e, &stage_pda, || {
-                st.rpc.send_and_confirm(
-                    &[ix_zk_close_stage(&verifier_id, &relayer_pk, &stage_pda)],
-                    &relayer_copy, &[&relayer_copy],
-                ).map(|_| ())
+                let close: Vec<_> = stages.iter().map(|s| ix_zk_close_stage(&verifier_id, &relayer_pk, s)).collect();
+                st.rpc.send_and_confirm(&close, &relayer_copy, &[&relayer_copy]).map(|_| ())
             });
             if failed.1["stage_status"] == "retained_for_reconciliation" {
                 st.quarantine(failed.1.clone());
@@ -4859,9 +4858,24 @@ fn handle_admin_sanction(
     if !st.ledger.sanctioned_leaves.contains(&deposit_leaf_idx) {
         st.ledger.sanctioned_leaves.push(deposit_leaf_idx);
     }
+    st.ledger.association_revoke_pending = true;
     if let Err(e) = st.save_ledger() {
         return (500, json!({"error": format!("failed to persist sanction: {e}")}));
     }
+    // On chain the sanction is the publisher's new pair with every earlier pair revoked. Until
+    // that lands the relay names no roots, and its next publication revokes.
+    let roots = st.association_roots_of(LeafTree::Pool5L1);
+    let published = match st.submit_deposits_onchain {
+        false => Ok(None),
+        true => association::publish(&mut st, roots, true).map(Some),
+    };
+    let published = match published {
+        Ok(account) => {
+            st.ledger.association_revoke_pending = false;
+            st.save_ledger().map(|_| account)
+        }
+        Err(e) => Err(e),
+    };
     (
         200,
         json!({
@@ -4869,6 +4883,8 @@ fn handle_admin_sanction(
             "deposit_leaf_idx": deposit_leaf_idx.to_string(),
             "bad_gap_root": hex_encode(&st.bad_gap.root()),
             "sanctioned_count": st.ledger.sanctioned_leaves.len(),
+            "association_roots_account": published.as_ref().ok().flatten().map(|a| a.to_string()),
+            "publish_error": published.as_ref().err(),
         }),
     )
 }
@@ -4962,7 +4978,7 @@ fn handle_fiat_escrow(state: &Arc<Mutex<DaemonState>>, body: &Value) -> (u16, Va
             );
         }
     };
-    let funding = match parse_joinsplit_request(funding_body, None) {
+    let funding = match parse_joinsplit_request(funding_body, None, None) {
         Ok(r) => r,
         Err(e) => return e,
     };
@@ -7697,8 +7713,8 @@ fn handle_connection(mut stream: TcpStream, state: Arc<Mutex<DaemonState>>) {
         }
         ("POST", "/v1/relay/joinsplit") if raw_body.starts_with(joinsplit_wire::MAGIC) => {
             match joinsplit_wire::decode(&raw_body) {
-                Ok((body, [spend, first, second])) => handle_joinsplit_payload(
-                    &state, &body, Some((spend, joinsplit_wire::Evidence::Independent([first, second]))),
+                Ok((body, [spend, association])) => handle_joinsplit_payload(
+                    &state, &body, Some((spend, joinsplit_wire::Evidence::Batch(association))),
                 ),
                 Err(e) => (400, json!({"error": e})),
             }
@@ -7973,6 +7989,10 @@ fn cmd_serve(
     let wibe_cohort = WibeCohortState::load_or_init_os_keyfiles(state_dir)?;
     let pqtlsn_committee = PinnedPqTlsnCommittee::load(state_dir, cfg.pqtlsn_committee.as_ref())?;
     let admin_token = load_or_init_admin_token(state_dir)?;
+    let publisher = association::load_or_init_publisher(state_dir)?;
+    if cfg.association_publisher.as_deref() != Some(publisher.pubkey().to_string().as_str()) {
+        return Err("config.json association_publisher is not the key in association_publisher.key".into());
+    }
     let allowed_origin = std::env::var("DREGGFI_ALLOWED_ORIGIN")
         .unwrap_or_else(|_| DEFAULT_ALLOWED_ORIGIN.to_string());
     let operator = match std::env::var("DREGGFI_MIN_SECURITY_TIER") {
@@ -7990,6 +8010,7 @@ fn cmd_serve(
         admin_token,
         allowed_origin,
         relayer,
+        publisher,
         rpc,
         ledger,
         tree,
@@ -8249,28 +8270,12 @@ fn cmd_smoke(api_base: &str) -> Result<(), String> {
         inp1.leaf_idx,
         bus1,
     );
-    let (poi_s0, poi_p0) = prove_poi_micro_voleith(&poi_wit0, MicroVoleithProfile::Qrom128)
-        .map_err(|e| format!("poi0: {e:?}"))?;
-    let (poi_s1, poi_p1) = prove_poi_micro_voleith(&poi_wit1, MicroVoleithProfile::Qrom128)
-        .map_err(|e| format!("poi1: {e:?}"))?;
-
-    let poi_json = |s: &Pool5PoiPublic, p: &MicroVoleithProof| {
-        json!({
-            "depth": poi_depth,
-            "profile": "Qrom128",
-            "statement": {
-                "pool_scope": hex_encode(&s.pool_scope),
-                "bus_schema": s.bus_schema.to_string(),
-                "poi_link_commit": hex_encode(&s.poi_link_commit),
-                "clean_assoc_root": hex_encode(&s.clean_assoc_root),
-                "bad_gap_root": hex_encode(&s.bad_gap_root),
-                "mode": "Both",
-            },
-            "proof_bytes": BASE64.encode(p.to_bytes()),
-            "proof_encoding": "base64",
-            "locally_verified": true,
-        })
-    };
+    let mut association_entropy = [0u8; 32];
+    OsRng.fill_bytes(&mut association_entropy);
+    let association_proved = panzk_zkvm::pool5_joinsplit_poi::prove_pool5_association_sbf(
+        [&poi_wit0, &poi_wit1], tier, &association_entropy,
+    )
+    .map_err(|e| format!("association batch: {e:?}"))?;
 
     let relay_resp = http_json(
         &agent,
@@ -8302,8 +8307,7 @@ fn cmd_smoke(api_base: &str) -> Result<(), String> {
             },
             "memo_hash": hex_encode(&memo_hash),
             "drgdisc3_memos": [BASE64.encode(&env0), BASE64.encode(&env1)],
-            "association_proofs": [poi_json(&poi_s0, &poi_p0), poi_json(&poi_s1, &poi_p1)],
-            "poi_mode": "Both",
+            "association": association::evidence_json(poi_depth, &clean_root, &bad_root, &association_proved),
             "settlement_mode": "direct_l1",
             "recipient": hex_encode(&relayer_pk.to_bytes()),
             "relayer_fee": "100000",
@@ -8312,8 +8316,8 @@ fn cmd_smoke(api_base: &str) -> Result<(), String> {
         })),
     )?;
     println!(
-        "[SMOKE 3+4] Gasless 2x2 JoinSplit + Qrom128 PoI settled by EXECUTE_POOL5_JOINSPLIT: {} | poi_verified={}",
-        relay_resp["explorer_url"], relay_resp["poi_verified"]
+        "[SMOKE 3+4] JoinSplit settled by EXECUTE_POOL5_JOINSPLIT with its association checked by opcode 121: {}",
+        relay_resp["explorer_url"]
     );
 
     Ok(())
@@ -8557,6 +8561,7 @@ mod tests {
             spend_vk_pda: None,
             payword_vk_pda: None,
             association_vk_pda: None,
+            association_publisher: None,
             wsol: AssetConfig {
                 mint: wsol_mint.to_string(),
                 decimals: 9,
@@ -8605,6 +8610,7 @@ mod tests {
             admin_token,
             allowed_origin: DEFAULT_ALLOWED_ORIGIN.to_string(),
             relayer,
+            publisher: Keypair::new(),
             rpc,
             ledger: PersistedLedger::default(),
             tree,
@@ -10048,7 +10054,7 @@ mod tests {
         assert_eq!(sanc_resp["sanctioned"], json!(true));
         let expected_bad_gap_root = sanc_resp["bad_gap_root"].as_str().unwrap().to_string();
 
-        // Missing `association_proofs` on `/v1/relay/joinsplit` MUST return 400!
+        // A JoinSplit without its association batch is refused.
         assert!(
             http_json(
                 &agent,
@@ -10059,7 +10065,7 @@ mod tests {
                 })),
             )
             .is_err(),
-            "joinsplit without mandatory association_proofs must be rejected"
+            "joinsplit without its association batch must be refused"
         );
 
         // Retired endpoints cannot register a note or consume a payment.
@@ -10806,20 +10812,14 @@ mod tests {
         })
     }
 
-    fn poi_proof_json(s: &Pool5PoiPublic, p: &MicroVoleithProof) -> Value {
-        json!({
-            "depth": POI_DEPTH,
-            "profile": "Qrom128",
-            "statement": {
-                "pool_scope": hex_encode(&s.pool_scope),
-                "bus_schema": s.bus_schema.to_string(),
-                "poi_link_commit": hex_encode(&s.poi_link_commit),
-                "clean_assoc_root": hex_encode(&s.clean_assoc_root),
-                "bad_gap_root": hex_encode(&s.bad_gap_root),
-                "mode": "Both",
-            },
-            "proof_bytes": BASE64.encode(p.to_bytes()),
-        })
+    /// The `association` field of a request: both witnesses proven as one batch for opcode 121.
+    fn association_json(witnesses: [&Pool5PoiWitness; 2]) -> Value {
+        let w = witnesses[0];
+        let proved = panzk_zkvm::pool5_joinsplit_poi::prove_pool5_association_sbf(
+            witnesses, SolanaSecurityTier::Standard128, &[0x5a; 32],
+        )
+        .unwrap();
+        association::evidence_json(w.depth, &w.clean_assoc_root, &w.bad_gap_root, &proved)
     }
 
     /// The `funding_joinsplit` a maker's wallet builds for a fiat escrow: a fresh `DRGPOOL5` deposit
@@ -10914,13 +10914,10 @@ mod tests {
             inp1.leaf_idx,
             bus1,
         );
-        let (s0, p0) = prove_poi_micro_voleith(&poi0, MicroVoleithProfile::Qrom128).unwrap();
-        let (s1, p1) = prove_poi_micro_voleith(&poi1, MicroVoleithProfile::Qrom128).unwrap();
         let body = json!({
             "joinsplit": joinsplit_json(&stmt, &proved),
             "memo_hash": hex_encode(&memo_hash),
-            "poi_mode": "Both",
-            "association_proofs": [poi_proof_json(&s0, &p0), poi_proof_json(&s1, &p1)],
+            "association": association_json([&poi0, &poi1]),
         });
         (body, stmt)
     }
@@ -11031,10 +11028,7 @@ mod tests {
                 },
             };
             let (stmt, _, proof) = prove_pool5_joinsplit(&witness, SolanaSecurityTier::Standard128).unwrap();
-            let proofs = poi.map(|w| {
-                let (s, p) = prove_poi_micro_voleith(&w, MicroVoleithProfile::Qrom128).unwrap();
-                poi_proof_json(&s, &p)
-            });
+            let association = association_json([&poi[0], &poi[1]]);
             if i == 0 {
                 let mut direct = witness.clone();
                 direct.relayer_terms.recipient = direct.relayer_terms.relayer;
@@ -11044,34 +11038,36 @@ mod tests {
                 let body = json!({
                     "joinsplit": joinsplit_json(&public, &sbf),
                     "recipient": hex_encode(&direct.relayer_terms.recipient),
-                    "memo_hash": hex_encode(&memo_hash), "poi_mode": "Both", "association_proofs": proofs,
+                    "memo_hash": hex_encode(&memo_hash), "association": association.clone(),
                 });
-                let request = parse_joinsplit_request(&body, None).unwrap();
+                let request = parse_joinsplit_request(&body, None, None).unwrap();
                 let mut ctx = joinsplit_context(&st, &request, JoinSplitSettlement::DirectL1).unwrap();
                 verify_joinsplit_request(&ctx, &request, &body, None).unwrap();
-                // Each association proof answers only its own statement, under
-                // the Qrom128 profile and the receiver's own roots.
-                let refuse = |ctx: &JoinSplitContext, body: &Value, expected: &str| {
-                    let (code, message) = verify_joinsplit_request(ctx, &request, body, None).unwrap_err();
-                    assert_eq!(code, 400);
+                // The batch answers only for this JoinSplit's links, the pool scope, the
+                // publisher's current roots, the pool's key depth and two members.
+                let refuse = |ctx: &JoinSplitContext, body: &Value, code: u16, expected: &str| {
+                    let request = parse_joinsplit_request(body, None, None).unwrap();
+                    let (got, message) = verify_joinsplit_request(ctx, &request, body, None).unwrap_err();
+                    assert_eq!(got, code, "{message}");
                     assert!(message["error"].as_str().unwrap().contains(expected), "{message}");
                 };
-                let proof = |i: usize| body["association_proofs"][i]["proof_bytes"].clone();
-                let mut swapped = body.clone();
-                swapped["association_proofs"][0]["proof_bytes"] = proof(1);
-                swapped["association_proofs"][1]["proof_bytes"] = proof(0);
-                refuse(&ctx, &swapped, "PoI #0 verification failed");
-                let mut repeated = body.clone();
-                repeated["association_proofs"][1]["proof_bytes"] = proof(0);
-                refuse(&ctx, &repeated, "PoI #1 verification failed");
-                let mut profile = body.clone();
-                profile["association_proofs"][1]["profile"] = json!("Fast128");
-                refuse(&ctx, &profile, "Qrom128");
+                let mut other = body.clone();
+                other["joinsplit"]["statement"]["poi_link_commit0"] = body["joinsplit"]["statement"]["poi_link_commit1"].clone();
+                refuse(&ctx, &other, 400, "do not name this JoinSplit's links");
+                let mut shallow = body.clone();
+                shallow["association"]["depth"] = json!(2);
+                refuse(&ctx, &shallow, 400, "association depth");
+                let mut single = body.clone();
+                single["association"]["batch_count"] = json!(1);
+                refuse(&ctx, &single, 400, "association batch refused");
+                let mut missing = body.clone();
+                missing.as_object_mut().unwrap().remove("association");
+                refuse(&ctx, &missing, 400, "association is mandatory");
                 ctx.roots.0[0] ^= 1;
-                refuse(&ctx, &body, "clean_assoc_root mismatch");
+                refuse(&ctx, &body, 409, "current roots");
                 ctx.roots.0[0] ^= 1;
                 ctx.roots.1[0] ^= 1;
-                refuse(&ctx, &body, "bad_gap_root mismatch");
+                refuse(&ctx, &body, 409, "current roots");
                 ctx.roots.1[0] ^= 1;
                 verify_joinsplit_request(&ctx, &request, &body, None).unwrap();
                 ctx.settlement = JoinSplitSettlement::LayerlessSpine;
@@ -11083,8 +11079,7 @@ mod tests {
                 "drgdisc3_memos": [BASE64.encode(&frames[0]), BASE64.encode(&frames[1])],
                 "input_tree": "layerless_spine",
                 "memo_hash": hex_encode(&memo_hash),
-                "poi_mode": "Both",
-                "association_proofs": proofs,
+                "association": association,
             })
         });
         let settlement = JoinSplitSettlement::LayerlessSpine;

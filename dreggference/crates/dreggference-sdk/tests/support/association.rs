@@ -61,7 +61,7 @@ pub(super) fn verify_ix(svm: &mut LiteSVM, f: Fixture<'_>) -> Instruction {
     svm.airdrop(&publisher.pubkey(), 2 * SOL).unwrap();
     send_meta(
         svm,
-        &[ix_publish_pool5_association_roots(&f.program, &publisher.pubkey(), &f.pool5, &f.pool_id, &clean_root, &bad_root)],
+        &[ix_publish_pool5_association_roots(&f.program, &publisher.pubkey(), &f.pool5, &f.pool_id, &clean_root, &bad_root, false)],
         &publisher,
         &[&publisher],
     );

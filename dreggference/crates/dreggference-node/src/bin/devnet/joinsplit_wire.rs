@@ -1,13 +1,15 @@
-//! Binary transport for a JoinSplit and its association evidence. Only
-//! the small discovery frames are re-encoded for the journal and sync API.
+//! Binary transport for a JoinSplit and its association batch (`DRGJSB02`: metadata, the
+//! JoinSplit proof, the association batch proof for opcode 121, two discovery frames). Only the
+//! small discovery frames are re-encoded for the journal and sync API.
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde_json::{json, Value};
 
-pub(super) const MAGIC: &[u8; 8] = b"DRGJSB01";
+pub(super) const MAGIC: &[u8; 8] = b"DRGJSB02";
 
 #[derive(Clone, Copy)]
 pub(super) enum Evidence<'a> {
-    Independent([&'a [u8]; 2]),
+    /// The association batch proof opcode 121 checks.
+    Batch(&'a [u8]),
     #[cfg(feature = "pool5-pair-lab")]
     Pair(&'a [u8]),
 }
@@ -50,20 +52,18 @@ fn fields<'a, const N: usize>(
     Ok((body, fields))
 }
 
-pub(super) fn decode(bytes: &[u8]) -> Result<(Value, [&[u8]; 3]), String> {
-    let (body, [_, spend, first, second, _, _]) = fields(bytes, MAGIC)?;
-    let pair = body["association_proofs"]
-        .as_array()
-        .filter(|a| a.len() == 2)
-        .ok_or("expected two association statements")?;
+pub(super) fn decode(bytes: &[u8]) -> Result<(Value, [&[u8]; 2]), String> {
+    let (body, [_, spend, association, _, _]) = fields(bytes, MAGIC)?;
+    let header = &body["association"];
     if body.get("association_profile").is_some()
-        || pair
-            .iter()
-            .any(|p| p.get("proof_bytes").is_some() || p["proof_encoding"] != "binary")
+        || body.get("association_proofs").is_some()
+        || !header.is_object()
+        || header.get("proof_bytes").is_some()
+        || header["proof_encoding"] != "binary"
     {
         return Err("ambiguous JoinSplit metadata".into());
     }
-    Ok((body, [spend, first, second]))
+    Ok((body, [spend, association]))
 }
 
 #[cfg(feature = "pool5-pair-lab")]
@@ -77,7 +77,7 @@ pub(super) fn decode_pair(
     }
     let (body, [_, spend, pair, _, _]) = fields(bytes, WIRE.as_bytes())?;
     if body["association_profile"] != PROFILE_NAME
-        || body.get("association_proofs").is_some()
+        || body.get("association").is_some()
         || body["poi_mode"] != "Both"
         || body["settlement_mode"] != "direct_l1"
         || body["input_tree"] != "pool5_l1"
@@ -97,10 +97,10 @@ mod tests {
     fn frame() -> Vec<u8> {
         let meta = serde_json::to_vec(&json!({
             "joinsplit": {"proof_encoding": "binary"},
-            "association_proofs": [{"proof_encoding": "binary"}, {"proof_encoding": "binary"}],
+            "association": {"proof_encoding": "binary"},
         }))
         .unwrap();
-        let fields = [meta, vec![1; 40], vec![2; 30], vec![3; 20], vec![4; 2136], vec![5; 2136]];
+        let fields = [meta, vec![1; 40], vec![2; 30], vec![4; 2136], vec![5; 2136]];
         let mut out = MAGIC.to_vec();
         for f in &fields {
             out.extend_from_slice(&(f.len() as u32).to_le_bytes());
@@ -117,14 +117,14 @@ mod tests {
     #[test]
     fn frame_decodes_only_exact_lengths() {
         let frame = frame();
-        let (body, [spend, first, second]) = decode(&frame).unwrap();
-        assert_eq!((spend.len(), first.len(), second.len()), (40, 30, 20));
+        let (body, [spend, association]) = decode(&frame).unwrap();
+        assert_eq!((spend.len(), association.len()), (40, 30));
         assert_eq!(body["drgdisc3_memos"].as_array().unwrap().len(), 2);
         for at in [0, 7, 8, 31, 32, frame.len() - 1] {
             assert!(decode(&frame[..at]).is_err(), "truncated at {at}");
         }
         assert!(decode(&[&frame[..], &[0]].concat()).is_err());
-        for start in (8..32).step_by(4) {
+        for start in (8..28).step_by(4) {
             for n in [0u32, u32::MAX] {
                 let mut bad = frame.clone();
                 bad[start..start + 4].copy_from_slice(&n.to_le_bytes());

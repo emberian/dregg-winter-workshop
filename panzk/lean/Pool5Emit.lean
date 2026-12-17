@@ -1,5 +1,6 @@
 import PanZk.Pool.Pool5PayWordSlabEmit
 import PanZk.Pool.Pool5JoinSplitEvmSlabEmit
+import PanZk.Pool.Pool5AssociationWprg
 
 /-! `pool5-emit OUTDIR`: write every Pool5 program that `dreggference-wire` ships
 gzip-compressed in `crates/dreggference-wire/artifacts`, each from its Lean circuit:
@@ -10,7 +11,9 @@ gzip-compressed in `crates/dreggference-wire/artifacts`, each from its Lean circ
 * `pool5_payword_d{2,12}_s16.wprg` (`Pool5PayWord.pool5PayWordWprg d 16`),
 * `pool5_joinsplit_d{2,12,16}.wprg` and `pool5_joinsplit_banked_d{2,12,16}.slbc`
   (`Pool5JoinSplitAndPoi.pool5JoinSplitWprg`, `pool5JoinSplitBankedSlbc`),
-* `pool5_joinsplit_evm_keccak256_d{2,6}.wprg` (`Pool5JoinSplitEvm.pool5JoinSplitEvmWprg`).
+* `pool5_joinsplit_evm_keccak256_d{2,6}.wprg` (`Pool5JoinSplitEvm.pool5JoinSplitEvmWprg`),
+* `pool5_association_d{2,6}.wprg` (`Pool5JoinSplitAndPoi.pool5AssociationProofWprg`, the
+  association circuit with its Keccak bank unrolled for the Solana verifier).
 
 The EVM JoinSplit port descriptors `pool5_joinsplit_evm_d16{,_q}.jsp` come from
 `pool5-evm-ports-emit`.
@@ -39,4 +42,5 @@ def main (args : List String) : IO UInt32 := do
   for d in [2, 6] do
     Pool5JoinSplitEvm.emitPool5JoinSplitEvmWprg d
       s!"{out}/pool5_joinsplit_evm_keccak256_d{d}.wprg"
+    Pool5JoinSplitAndPoi.emitPool5AssociationWprg d s!"{out}/pool5_association_d{d}.wprg"
   return 0

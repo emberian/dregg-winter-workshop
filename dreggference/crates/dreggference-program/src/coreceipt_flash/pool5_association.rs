@@ -16,15 +16,16 @@ use dreggference_wire::coreceipt_flash::accounts::JOINSPLIT_POOL5;
 use pinocchio::cpi::Seed;
 use pinocchio::sysvars::instructions::Instructions;
 
-/// `[publisher (signer, w), pool5, roots (w), system]`, body `clean_root || bad_gap_root`. The
-/// publisher's account of the pool, `[SEED_POOL5_ASSOCIATION, pool_id, publisher]`, is created on
-/// its first publication; the pair is appended to its ring.
+/// `[publisher (signer, w), pool5, roots (w), system]`, body `clean_root || bad_gap_root ||
+/// flags`. The publisher's account of the pool, `[SEED_POOL5_ASSOCIATION, pool_id, publisher]`, is
+/// created on its first publication; the pair is appended to its ring, after every earlier pair is
+/// forgotten when the flags say so.
 #[inline(never)]
 pub(crate) fn publish(program_id: &Address, accounts: &mut [AccountView], body: &[u8]) -> ProgramResult {
     if accounts.len() != acc::PUBLISH_LEN {
         return Err(ProgramError::NotEnoughAccountKeys);
     }
-    let (clean, bad) = decode_publish(body).ok_or(err(DreggError::InvalidInstruction))?;
+    let (clean, bad, revoke) = decode_publish(body).ok_or(err(DreggError::InvalidInstruction))?;
     let publisher = &accounts[acc::PUBLISH_PUBLISHER];
     if !publisher.is_signer() || !publisher.is_writable() {
         return Err(ProgramError::MissingRequiredSignature);
@@ -53,6 +54,9 @@ pub(crate) fn publish(program_id: &Address, accounts: &mut [AccountView], body: 
     };
     if roots.publisher != publisher_key {
         return Err(err(DreggError::Unauthorized));
+    }
+    if revoke {
+        roots.revoke_earlier();
     }
     roots.publish(clean, bad).ok_or(err(DreggError::InvalidInstruction))?;
     roots
