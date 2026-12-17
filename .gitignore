@@ -386,6 +386,9 @@ dreggference/web/public/*.wasm
 /dreggference/crates/dreggference-sdk/artifacts/evm/weth9_tx.sec
 /dreggference/crates/dreggference-sdk/artifacts/evm/weth9_tx.slcl
 /dreggference/crates/dreggference-sdk/artifacts/evm/weth9_tx_step.wprg
+/dreggference/crates/dreggference-sdk/artifacts/evm/path_15_0x88e6a0c2.pub
+/dreggference/crates/dreggference-sdk/artifacts/evm/path_15_0x88e6a0c2.slbc
+/dreggference/crates/dreggference-sdk/artifacts/evm/path_15_0x88e6a0c2.wit
 /dreggference/crates/dreggference-sdk/artifacts/evm/plain_24.pub
 /dreggference/crates/dreggference-sdk/artifacts/evm/plain_24.run
 /dreggference/crates/dreggference-sdk/artifacts/evm/plain_24.sec
