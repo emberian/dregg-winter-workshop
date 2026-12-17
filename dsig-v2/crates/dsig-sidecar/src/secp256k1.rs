@@ -11,9 +11,10 @@
 //! (`secp256k1Sidecar_ecrecover`).
 //!
 //! Public bits per signature (input slots `1 .. 1281`, each integer least significant bit first):
-//! `Q_x | Q_y | e` (256 each, the 768 bits the MAC link ties to the binary prover), then `r`, `s`
-//! and the parity `v`.  For `n` copies linked to a binary-side proof, the Lean statement is
-//! `Dsig.Sidecar.Secp256k1.linked_ecrecover` over the string `linkString`. Witnesses come from the Lean witness generator (`Dsig.Sidecar.Secp256k1.Witness.witness`),
+//! `Q_x | Q_y | e | r | s` (256 each), then the parity `v`. Stand-alone the verifier pins them; in
+//! linked mode ([`linked`]) the MAC link ties all of them, copy after copy, to the binary prover:
+//! the string is [`public_bits`] of each copy concatenated (`Dsig.Sidecar.Secp256k1.linkString`),
+//! and `Dsig.Sidecar.Secp256k1.linked_ecrecover` gives `ecrecover` of the binary side's integers. Witnesses come from the Lean witness generator (`Dsig.Sidecar.Secp256k1.Witness.witness`),
 //! `IN_SIZE` field elements of 32 little-endian bytes per signature (`circuits/*.wit`).
 
 use crate::basefold::{BatchRate, CircleP256Profile};
@@ -21,7 +22,7 @@ use crate::field::{PrimeField, Scalar};
 use crate::fields::FpSecp256k1;
 use crate::sidecar::{Opening, Sidecar, SidecarError};
 
-/// The circuit, `QCR1` bytes (FNV-1a-64 14144512438939459657, pinned by `#guard` in Lean).
+/// The circuit, `QCR1` bytes (FNV-1a-64 13756847649785477454, pinned by `#guard` in Lean).
 pub const SECP256K1_QCIR: &[u8] = include_bytes!("../circuits/secp256k1_ecdsa.qcir");
 
 /// Input slots of one signature, the one included.
@@ -30,8 +31,8 @@ pub const IN_SIZE: usize = 1943;
 /// Public bits per signature: `Q_x`, `Q_y`, `e`, `r`, `s`, `v`.
 pub const PUBLIC_BITS: usize = 1281;
 
-/// Bits tied to the binary prover by the MAC link: `Q_x | Q_y | e`.
-pub const LINKED_BITS: usize = 768;
+/// Bits per copy tied to the binary prover by the MAC link: every public bit.
+pub const LINKED_BITS: usize = PUBLIC_BITS;
 
 /// Split a witness file into per-signature slot vectors (slots `1 .. IN_SIZE`, the one dropped).
 pub fn parse_witnesses(bytes: &[u8]) -> Result<Vec<Vec<FpSecp256k1>>, SidecarError> {
@@ -83,10 +84,10 @@ pub fn batch<S: Scalar<Base = FpSecp256k1>>(
     Sidecar::new::<S>(SECP256K1_QCIR, n, profile)
 }
 
-/// A prover for one signature in linked mode ([`crate::linked`]): `Q_x | Q_y | e` (the circuit's
-/// `linkRange`) tied to the binary prover by the MAC, `r`, `s`, `v` pinned.
-pub fn linked<S: Scalar<Base = FpSecp256k1>>(profile: CircleP256Profile) -> Result<Sidecar<FpSecp256k1>, SidecarError> {
-    Sidecar::new_linked::<S>(SECP256K1_QCIR, profile, Opening::Batch(BatchRate::Sixteenth))
+/// A prover for `n` signatures in linked mode ([`crate::linked`]): every copy's public bits (the
+/// circuit's `linkRange`) tied to the binary prover by one MAC, nothing pinned.
+pub fn linked<S: Scalar<Base = FpSecp256k1>>(n: usize, profile: CircleP256Profile) -> Result<Sidecar<FpSecp256k1>, SidecarError> {
+    Sidecar::new_linked::<S>(SECP256K1_QCIR, n, profile, Opening::Batch(BatchRate::Sixteenth))
 }
 
 #[cfg(test)]
@@ -151,21 +152,24 @@ mod tests {
         prove_eip155::<FpSecp256k1Ext2>(CircleP256Profile::Standard128);
     }
 
-    /// Linked mode on EIP-155's example: the MACs are the passkey's MACs of `Q_x | Q_y | e` under
-    /// the link challenge; the proof verifies against the same root and MACs and returns that
-    /// challenge, and does not verify against another root, another MAC or another pinned bit.
+    /// Linked mode on two copies of EIP-155's example: the MACs are those of the two copies'
+    /// public bits, copy after copy, under the link challenge; the proof verifies against the same
+    /// root and MACs and returns that challenge, and does not verify against another root or
+    /// another MAC.
     fn linked_eip155<S: Scalar<Base = FpSecp256k1>>(profile: CircleP256Profile) {
-        use crate::mac_link::{compute_macs, mac_challenges, shared_bits};
+        use crate::mac_link::{compute_macs, mac_challenges};
         let copy = parse_witnesses(EIP155_WIT).unwrap().remove(0);
-        let sc = linked::<S>(profile).unwrap();
-        assert_eq!(sc.pins.len(), PUBLIC_BITS - LINKED_BITS);
+        let copies = vec![copy.clone(), copy];
+        let sc = linked::<S>(2, profile).unwrap();
+        assert!(sc.pins.is_empty());
+        let g = sc.link_groups().unwrap();
         let masks = [0x0123_4567_89ab_cdef_fedc_ba98_7654_3210u128, 0x5555_aaaa_0f0f_f0f0_3333_cccc_9999_6666, 7];
         let mut rng = XofRng::from_seed([0x1d; 32]);
-        let p2 = sc.commit_linked::<S>(&copy, &masks, &mut rng).unwrap().draw_phase2(b"binary root");
+        let p2 = sc.commit_linked::<S>(&copies, &masks, &mut rng).unwrap().draw_phase2(b"binary root");
         let (macs, ch, pubs) = (*p2.macs(), p2.link_challenge(), p2.public_bits().to_vec());
-        assert_eq!(pubs[..], eip155_public()[LINKED_BITS..]);
-        let shared = shared_bits(&hex32(QX), &hex32(QY), &hex32(E));
-        assert_eq!(compute_macs(&mac_challenges(&ch), &shared, &masks), macs);
+        assert!(pubs.is_empty());
+        let string: Vec<bool> = [eip155_public(), eip155_public()].concat();
+        assert_eq!(compute_macs(&mac_challenges(&ch, g), &string, &masks), macs);
         let proof = p2.finish().unwrap();
         let back = sc.linked_proof_from_bytes::<S>(&sc.linked_proof_bytes(&proof)).unwrap();
         assert_eq!(back, proof);
@@ -174,10 +178,12 @@ mod tests {
         let mut other = macs;
         other[2] ^= 1 << 77;
         assert!(sc.verify_linked(&pubs, b"binary root", &other, &proof).is_err());
-        let mut other = pubs.clone();
-        other[1] ^= true;
-        assert!(sc.verify_linked(&pubs[..pubs.len() - 1], b"binary root", &macs, &proof).is_err());
-        assert!(sc.verify_linked(&other, b"binary root", &macs, &proof).is_err());
+        // The second copy's parity in the binary side's string: other MACs, which the proof
+        // does not verify against.
+        let mut flipped = string;
+        flipped[LINKED_BITS + 1280] ^= true;
+        let other = compute_macs(&mac_challenges(&ch, g), &flipped, &masks);
+        assert!(sc.verify_linked(&pubs, b"binary root", &other, &proof).is_err());
     }
 
     #[test]

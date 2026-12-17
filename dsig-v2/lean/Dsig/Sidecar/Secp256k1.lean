@@ -30,9 +30,10 @@ The layout of `Dsig.Sidecar.Weierstrass` with:
 | `1282 .. 1536` | bits `1 .. 255` of `y_R` |
 | `1537 .. 1942` | field elements, table and accumulators |
 
-`linkRange = (1, 768)`: `Q_x | Q_y | e` (the binary side hashes `Q` to the sender address and
-computes `e` from the transaction). `pubBits` are slots `1 .. 1281`: proved on its own, the
-verifier pins `Q`, `e`, `r`, `s` and `v`.
+`pubBits` and `linkRange` are both slots `1 .. 1281`, `Q_x | Q_y | e | r | s | v`: proved on its
+own, the verifier pins them; in linked mode the MAC link ties all of them to the binary side,
+which hashes `Q` to the sender address, computes `e` from the transaction and reads `r`, `s`
+and `v` from its signature (`Linked`, `linked_ecrecover`).
 -/
 
 namespace Dsig.Sidecar.Secp256k1
@@ -295,8 +296,9 @@ def artifact : ByteArray := encode circuit
 #guard circuit.stride 0 == inSize
 #guard inSize == 1943
 #guard circuit.lgStride 0 == 11
+#guard circuit.linkRange == (1, 1281)
 #guard decide circuit.WF
 #guard artifact.size == 2388996
-#guard fnv1a64 artifact == 14144512438939459657
+#guard fnv1a64 artifact == 13756847649785477454
 
 end Dsig.Sidecar.Secp256k1

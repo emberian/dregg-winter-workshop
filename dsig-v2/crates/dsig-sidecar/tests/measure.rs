@@ -201,6 +201,49 @@ fn measure_secp256k1_batch() {
     }
 }
 
+/// `n` secp256k1 copies in linked mode (`SECP256K1_N`, both profiles): every copy's 1,281 public
+/// bits tied to the binary side by one MAC over `2^g` groups. Prove (commit, MACs, GKR and MAC
+/// link, opening; cold, then warm) and verify times, proof bytes, peak RSS.
+#[test]
+#[ignore = "measurement"]
+fn measure_secp256k1_linked() {
+    use dsig_sidecar::fields::{FpSecp256k1, FpSecp256k1Ext2};
+    use dsig_sidecar::secp256k1::{linked, parse_witnesses};
+
+    fn one<S: dsig_sidecar::Scalar<Base = FpSecp256k1>>(real: &[Vec<FpSecp256k1>], n: usize, profile: CircleP256Profile) {
+        let copies: Vec<Vec<FpSecp256k1>> = (0..n).map(|i| real[i % real.len()].clone()).collect();
+        let sc = linked::<S>(n, profile).unwrap();
+        let masks = [1u128, 2, 3];
+        let run = || {
+            let mut rng = XofRng::from_seed([0x42; 32]);
+            let t = Instant::now();
+            let p2 = sc.commit_linked::<S>(&copies, &masks, &mut rng).unwrap().draw_phase2(b"binary root");
+            let (macs, pubs) = (*p2.macs(), p2.public_bits().to_vec());
+            let proof = p2.finish().unwrap();
+            (t.elapsed().as_secs_f64() * 1e3, macs, pubs, proof)
+        };
+        let (cold, ..) = run();
+        let (warm, macs, pubs, proof) = run();
+        let t = Instant::now();
+        sc.verify_linked(&pubs, b"binary root", &macs, &proof).unwrap();
+        let verify = t.elapsed().as_secs_f64() * 1e3;
+        let bytes = sc.linked_proof_bytes(&proof).len();
+        println!(
+            "secp256k1 linked {:12} n={n:5}: log_deg {:2} g {:2} | prove cold {cold:9.1} ms, warm {warm:9.1} ms ({:7.2} ms/sig) | verify {verify:8.1} ms | {bytes:9} B | peak RSS {}",
+            profile.name(),
+            sc.params.log_deg,
+            sc.link_groups().unwrap(),
+            warm / n as f64,
+            peak_rss(),
+        );
+    }
+    let real = parse_witnesses(include_bytes!("../circuits/secp256k1_eip155.wit")).unwrap();
+    for n in batch_sizes("SECP256K1_N") {
+        one::<FpSecp256k1>(&real, n, CircleP256Profile::Everyday80);
+        one::<FpSecp256k1Ext2>(&real, n, CircleP256Profile::Standard128);
+    }
+}
+
 /// The process's peak resident set so far (`VmHWM`, Linux), for the BLS measurement's lines.
 fn peak_rss() -> String {
     std::fs::read_to_string("/proc/self/status")
