@@ -60,17 +60,7 @@ name = "EvmWrite"
 srcDir = "../research/evm-write"
 roots = ["Fill"]
 
-# research/evm-read: the read relation's differential, emitter and slab tools.
-[[lean_exe]]
-name = "evm-read-diff"
-srcDir = "../research/evm-read"
-root = "ReadDiff"
-
-[[lean_exe]]
-name = "evm-read-emit"
-srcDir = "../research/evm-read"
-root = "EvmReadEmit"
-
+# research/evm-read: the fused read compiled to a slab (the lifted views are in Dreggference.Evm.VaultLift).
 [[lean_exe]]
 name = "evm-read-slab"
 srcDir = "../research/evm-read"
