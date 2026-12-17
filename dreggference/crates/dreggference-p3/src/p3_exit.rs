@@ -448,19 +448,57 @@ fn fold(sum: F, msg: &[F], t: F) -> F {
     msg[0] + t * (linear + t * high)
 }
 
-fn prove(
+/// The logical words the gate sides read.
+fn used(cs: &Circuit) -> Vec<bool> {
+    let mut used = vec![false; WORDS];
+    for side in cs.gates.iter().flatten() {
+        for term in &side.terms {
+            used[term.word] = true;
+        }
+    }
+    used
+}
+
+/// The gate sides, statement-free: `emit(gate, side, terms)`.
+#[cfg(workshop_p3)]
+fn forms(cs: &Circuit, emit: &mut dyn FnMut(usize, usize, &[Term])) {
+    for (i, gate) in cs.gates.iter().enumerate() {
+        for (side, s) in gate.iter().enumerate() {
+            emit(i, side, &s.terms);
+        }
+    }
+}
+
+/// The gate rows of a logical table, padded to the gate domain.
+fn gate_rows(cs: &Circuit, logical: &[u64]) -> Vec<[u64; 3]> {
+    let mut gates: Vec<_> = cs
+        .gates
+        .iter()
+        .map(|row| std::array::from_fn(|j| eval(&row[j], logical)))
+        .collect();
+    gates.resize(WORDS, [0; 3]);
+    gates
+}
+
+/// What the prover commits for one withdrawal: the gate rows, the gate
+/// masks, the two XOR shares of the logical table, and the seed of the
+/// commitment's leaf salts.
+struct Committed {
+    cs: Circuit,
+    gates: Vec<[u64; 3]>,
+    masks: Vec<F>,
+    words: Vec<u64>,
+    salts: [u8; 32],
+}
+
+fn committed(
     plan: &Permutation,
     public: &Request,
     opening: &Opening,
     seed: [u8; 32],
-) -> Result<Vec<u8>, String> {
+) -> Result<Committed, String> {
     let cs = Circuit::build(plan, public, Some(opening));
-    let mut gates: Vec<_> = cs
-        .gates
-        .iter()
-        .map(|row| std::array::from_fn(|j| eval(&row[j], &cs.values)))
-        .collect();
-    gates.resize(WORDS, [0; 3]);
+    let gates = gate_rows(&cs, &cs.values);
     // The local private issuer can reject a mismatched witness before
     // committing. prove_rows also checks every gate after commitment.
     #[cfg(exit_private)]
@@ -477,12 +515,7 @@ fn prove(
     bound.fill(0);
     let mut words = cs.values.clone();
     // Randomize every unused coordinate, including the explicit masks.
-    let mut used = vec![false; WORDS];
-    for side in cs.gates.iter().flatten() {
-        for term in &side.terms {
-            used[term.word] = true;
-        }
-    }
+    let used = used(&cs);
     assert!(!used[MASK_AT..MASK_AT + 4 * 65].contains(&true));
     for (x, live) in words.iter_mut().zip(used) {
         if !live {
@@ -496,9 +529,32 @@ fn prove(
     for i in 0..WORDS {
         words[i] ^= words[i + WORDS];
     }
+    let salts = rng.random();
+    Ok(Committed {
+        cs,
+        gates,
+        masks,
+        words,
+        salts,
+    })
+}
+
+fn prove(
+    plan: &Permutation,
+    public: &Request,
+    opening: &Opening,
+    seed: [u8; 32],
+) -> Result<Vec<u8>, String> {
+    let Committed {
+        cs,
+        gates,
+        masks,
+        words,
+        salts,
+    } = committed(plan, public, opening, seed)?;
     let ctx = context(public, plan);
     let mut ch = Challenger::from_hasher(ctx.clone(), salted::Tag::<2>);
-    let pcs = pcs(rng.random());
+    let pcs = pcs(salts);
     let (cap, data) = pcs
         .commit(words.clone(), &mut ch)
         .map_err(|e| format!("{e:?}"))?;
@@ -553,20 +609,8 @@ fn screen(
     let (draws, words) = p3_native_ring::extract(&recorder.recorded(), [27, 18], [6, 3], 6)
         .ok_or("unexpected opening transcript")?;
     let tape = hiding::exit_tape(verified.meta, &draws, &words).map_err(|e| format!("{e:?}"))?;
-    let mut used = vec![false; WORDS];
-    for side in cs.gates.iter().flatten() {
-        for term in &side.terms {
-            used[term.word] = true;
-        }
-    }
-    let forms = |emit: &mut dyn FnMut(usize, usize, &[Term])| {
-        for (i, gate) in cs.gates.iter().enumerate() {
-            for (side, s) in gate.iter().enumerate() {
-                emit(i, side, &s.terms);
-            }
-        }
-    };
-    hiding::rank(&hiding::EXIT, &forms, used, &tape).map_err(|e| format!("{e:?}"))
+    let sides = |emit: &mut dyn FnMut(usize, usize, &[Term])| forms(cs, emit);
+    hiding::rank(&hiding::EXIT, &sides, used(cs), &tape).map_err(|e| format!("{e:?}"))
 }
 
 // Verification takes no secret input or externally supplied challenges.
@@ -919,4 +963,113 @@ pub(crate) fn evm_body(statement: &[u8; 352], packet: &[u8]) -> Result<Vec<u8>, 
     let recorder = p3_exit_wire::Recorder::default();
     let checked = verify(&KECCAK, &request_words(statement), packet, recorder.clone())?;
     Ok(p3_exit_wire::frame(packet, &checked, recorder)?.body)
+}
+
+/// ExitP's real prover paths at one released withdrawal, for the two
+/// measurements of its screen before release (`p3_native_hiding::measured`).
+#[cfg(all(test, workshop_p3, p3_salted, p3_folded, p3_rank_check, p3_rate8))]
+mod measured {
+    use super::*;
+    use crate::p3_native::p3_native_hiding::{
+        self as hiding,
+        measured::{self, Fixed, Paths, Round},
+    };
+    use p3_exit_wire::Recorder;
+
+    struct Withdrawal {
+        cs: Circuit,
+        ctx: Vec<u8>,
+        /// The opening's claim point, most significant coordinate first.
+        point: Vec<F>,
+        root: [u8; 32],
+        /// The digests of the released packet's opening, as its verifier
+        /// drew them.
+        digests: Vec<[u8; 32]>,
+    }
+
+    impl Paths for Withdrawal {
+        fn gates(&self, logical: &[u64], r: &[F], masks: &[F], round: Round) -> [F; 3] {
+            p3_native_gate::prove_rows(&gate_rows(&self.cs, logical), r, masks, round).unwrap()
+        }
+        fn wire(&self, shares: &[u64], u: &[F], gamma: F, eta: F, round: Round) -> F {
+            wire::prove_terms(self.cs.terms(u, gamma, eta), shares, round).unwrap()
+        }
+        fn terminal(&self, u: &[F], gamma: F, eta: F, point: &[F]) -> (F, F) {
+            wire::terminal(&self.cs.terms(u, gamma, eta), point)
+        }
+        // Commit the shares under the prover's own challenger, then answer
+        // the opening's hash calls with the released packet's digests.
+        fn open(&self, shares: &[u64], value: F, salts: u8) -> Vec<u8> {
+            let recorder = Recorder::default();
+            let mut ch = Challenger::from_hasher(self.ctx.clone(), recorder.clone());
+            let pcs = pcs::<Recorder>([salts; 32]);
+            let (cap, data) = pcs.commit(shares.to_vec(), &mut ch).unwrap();
+            assert_ne!(cap.roots()[0], self.root);
+            recorder.fix(&self.digests[recorder.digests().len()..]);
+            let proof = pcs
+                .open(data, &[claim(&self.point, value)], &[], &mut ch)
+                .unwrap();
+            assert!(recorder.drained(), "unused fixed coins");
+            p3_exit_wire::algebra(&self.point, &proof).unwrap()
+        }
+        fn forms(&self, emit: &mut dyn FnMut(usize, usize, &[Term])) {
+            forms(&self.cs, emit)
+        }
+    }
+
+    /// One real ExitP packet for the payment test's withdrawal, its public
+    /// tape and the prover's committed table rebuilt from the same inputs.
+    fn released(entropy: [u8; 32]) -> Fixed<Withdrawal> {
+        let (statement, opening) = crate::exit_opening(&crate::p3_native::sample_exit()).unwrap();
+        let public = request_words(&crate::encode(&statement));
+        let plan = &KECCAK;
+        let packet = prove(plan, &public, &opening, entropy).unwrap();
+        let Committed { cs, words, .. } = committed(plan, &public, &opening, entropy).unwrap();
+        let recorder = Recorder::default();
+        let verified = verify(plan, &public, &packet, recorder.clone()).unwrap();
+        let (draws, index) =
+            p3_native_ring::extract(&recorder.recorded(), [27, 18], [6, 3], 6).unwrap();
+        let tape = hiding::exit_tape(verified.meta.clone(), &draws, &index).unwrap();
+        let root: [u8; 32] = packet[..32].try_into().unwrap();
+        let ctx = context(&public, plan);
+        let mut outer = Tape::new(&ctx, &root);
+        let r = (0..ROUNDS).map(|_| outer.draw(&[])).collect();
+        let mut witness = cs.values.clone();
+        witness.resize(2 * WORDS, 0);
+        let fixed = Fixed {
+            shape: &hiding::EXIT,
+            meta: verified.meta,
+            r,
+            tape,
+            table: words,
+            witness,
+            used: used(&cs),
+            fields: packet[32..OUTER_BYTES].chunks_exact(24).map(field).collect(),
+            value: verified.value,
+            algebra: p3_exit_wire::algebra(&verified.point, &verified.opening).unwrap(),
+            paths: Withdrawal {
+                cs,
+                ctx,
+                point: verified.point,
+                root,
+                digests: recorder.digests(),
+            },
+        };
+        // The packet's own table at its own coins reproduces its opening.
+        assert_eq!(
+            fixed.paths.open(&fixed.table, fixed.value, 1),
+            fixed.algebra
+        );
+        fixed
+    }
+
+    #[test]
+    fn exitp_opening_ignores_the_modeled_kernel() {
+        measured::opening_ignores_the_modeled_kernel(&released([198; 32]), "ExitP");
+    }
+
+    #[test]
+    fn exitp_sampled_views_are_real_prover_outputs() {
+        measured::sampled_views_are_real_prover_outputs(&released([198; 32]), "ExitP");
+    }
 }

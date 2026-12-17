@@ -7,8 +7,8 @@
 //! and ExitP screen the condition before release, and the crate's tests
 //! reproduce sampled witness-free S03 views with the real prover paths at one
 //! tape. Neither is a proof. ExitP's screen is the S03 screen at ExitP's shape
-//! (one fold group of 6, three kernel vectors); no ExitP sampled-view test
-//! exists yet.
+//! (one fold group of 6, three kernel vectors); its two measurements, the
+//! same tests at ExitP's shape, have no recorded run yet.
 pub use dreggference_wire::pool5_joinsplit_evm::{
     EvmNote, Pool5JoinSplitEvmInput as Input, Pool5JoinSplitEvmPublic as Statement,
     Pool5JoinSplitEvmWitness as Witness,
@@ -81,6 +81,14 @@ pub fn verify_s03(statement: &[u8; 352], packet: &[u8]) -> Result<(), String> {
 /// shape: checked before release, not proved, and not yet measured by a
 /// sampled-view test. A refusal must not release any of the attempted packet.
 pub fn prove_exit(input: &Witness, entropy: [u8; 32]) -> Result<(Statement, Vec<u8>), String> {
+    let (statement, opening) = exit_opening(input)?;
+    let proof = p3_exit::issue_exit(&encode(&statement), &opening, entropy)?;
+    Ok((statement, proof))
+}
+
+/// The statement of a single-note exit and the 1,668-byte opening ExitP
+/// proves: key, policy, both salts, the leaf index and 16 path steps.
+fn exit_opening(input: &Witness) -> Result<(Statement, Zeroizing<[u8; 1668]>), String> {
     let [real, dummy] = &input.inputs;
     if real.is_dummy
         || !dummy.is_dummy
@@ -101,8 +109,7 @@ pub fn prove_exit(input: &Witness, entropy: [u8; 32]) -> Result<(Statement, Vec<
         bytes[0] = step.position;
         bytes[1..].copy_from_slice(step.siblings.as_flattened());
     }
-    let proof = p3_exit::issue_exit(&encode(&statement), &opening, entropy)?;
-    Ok((statement, proof))
+    Ok((statement, opening))
 }
 
 /// Verify a canonical native packet without the issuer, opening or private trace.
