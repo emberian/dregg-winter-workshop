@@ -1,0 +1,214 @@
+import PanZk.Zkvm.CycleSound
+import Dsig.Compiler.SlabLinElim
+
+/-!
+# Word circuits in the slab form, and the elimination pass on a registered step
+
+A `WordCircuit` (`PanZk.Zkvm.WordCompile`) and a `SlabCircuit` (`Dsig.Compiler.SlabCircuit`)
+are the same rows over the same words with the same shift tags; the word form also has the
+32-bit lane rotations (`ShiftOp.laneRot32`), which the slab form lacks. `toSlab? c
+ports` is `c` in the slab form with `ports` as its public words, for every circuit without lane
+rotations (`toSlab?_sat`: the slab circuit holds at `w` on public values `v` exactly when `c`
+holds at `w` and `v` is the ports' values).
+
+So the verified passes over slab circuits apply to the step circuits of the recursive cycle,
+the Bushel classes and the lifted paths. `stepElim c p extra` runs linear witness elimination
+(`Dsig.Compiler.SlabLinElim.elimCompact`) on the step `c` with its ports `p` (and `extra` words
+a prover needs to see, such as a constant-one word) as public words, and `stepElim_relation`
+states what a satisfying witness of the result is: exactly a step of `Relation c p`.
+-/
+
+namespace PanZk.Zkvm.WordSlab
+
+open PanZk.Zkvm.WordCompile PanZk.Zkvm.CycleSound
+open Dsig.Compiler.SlabCircuit Dsig.Compiler.SlabCall Dsig.Compiler.SlabGadgets
+open Dsig.Compiler.SlabLinElim
+
+set_option autoImplicit false
+
+/-! ## Rows -/
+
+def shiftToSlab? : ShiftOp → Option SlabShiftOp
+  | .id => some .id
+  | .sll s => some (.sll s)
+  | .srl s => some (.srl s)
+  | .sar s => some (.sar s)
+  | .rotr32 s => some (.rotr32 s)
+  | .rotr64 s => some (.rotr64 s)
+  | .sll32 s => some (.sll32 s)
+  | .srl32 s => some (.srl32 s)
+  | .laneRot32 .. => none
+
+theorem shiftToSlab?_inv {op : ShiftOp} {s : SlabShiftOp} (h : shiftToSlab? op = some s) :
+    slabShiftToWord s = op := by
+  cases op <;> simp [shiftToSlab?] at h <;> subst h <;> rfl
+
+/-- `f` on every element, when it gives one for each. -/
+def optMap {α β : Type} (f : α → Option β) : List α → Option (List β)
+  | [] => some []
+  | a :: as =>
+    match f a, optMap f as with
+    | some b, some bs => some (b :: bs)
+    | _, _ => none
+
+theorem optMap_inv {α β : Type} {f : α → Option β} {g : β → α} (hfg : ∀ a b, f a = some b → g b = a) :
+    ∀ (l : List α) (l' : List β), optMap f l = some l' → l'.map g = l
+  | [], l', h => by simp [optMap] at h; subst h; rfl
+  | a :: as, l', h => by
+    unfold optMap at h
+    split at h
+    · rename_i b bs hb hbs
+      cases h
+      rw [List.map_cons, hfg a b hb, optMap_inv hfg as bs hbs]
+    · cases h
+
+def termToSlab? (t : Nat × ShiftOp) : Option (Nat × SlabShiftOp) :=
+  (shiftToSlab? t.2).map (t.1, ·)
+
+def linToSlab? (l : WordLin) : Option SlabLin :=
+  (optMap termToSlab? l.terms).map (⟨l.constWord, ·⟩)
+
+theorem linToSlab?_inv {l : WordLin} {s : SlabLin} (h : linToSlab? l = some s) :
+    slabLinToWord s = l := by
+  unfold linToSlab? at h
+  cases ho : optMap termToSlab? l.terms with
+  | none => simp [ho] at h
+  | some ts =>
+    simp only [ho, Option.map_some, Option.some.injEq] at h
+    subst h
+    have := optMap_inv (g := fun t => (t.1, slabShiftToWord t.2)) (fun a b hab => by
+      unfold termToSlab? at hab
+      cases hs : shiftToSlab? a.2 with
+      | none => simp [hs] at hab
+      | some s =>
+        simp only [hs, Option.map_some, Option.some.injEq] at hab
+        subst hab
+        rw [shiftToSlab?_inv hs]) l.terms ts ho
+    obtain ⟨c, terms⟩ := l
+    simp only [slabLinToWord]
+    rw [this]
+
+def rowToSlab? (r : WordAndRow) : Option SlabAndRow :=
+  match linToSlab? r.a, linToSlab? r.b, linToSlab? r.c with
+  | some a, some b, some c => some ⟨a, b, c⟩
+  | _, _, _ => none
+
+theorem rowToSlab?_inv {r : WordAndRow} {s : SlabAndRow} (h : rowToSlab? r = some s) :
+    slabRowToWord s = r := by
+  unfold rowToSlab? at h
+  split at h
+  · rename_i a b c ha hb hc
+    cases h
+    obtain ⟨ra, rb, rc⟩ := r
+    simp only [slabRowToWord, linToSlab?_inv ha, linToSlab?_inv hb, linToSlab?_inv hc]
+  · cases h
+
+def slabMulToWord (r : SlabMul64Row) : IntMul64Row :=
+  ⟨slabLinToWord r.lhs, slabLinToWord r.rhs, slabLinToWord r.lo, slabLinToWord r.hi⟩
+
+theorem slabMulToWord_sat_iff (r : SlabMul64Row) (w : Nat → BitVec 64) :
+    (slabMulToWord r).Sat w ↔ r.Sat w := by
+  simp only [IntMul64Row.Sat, SlabMul64Row.Sat, slabMulToWord, slabLinToWord_eval]
+
+def mulToSlab? (r : IntMul64Row) : Option SlabMul64Row :=
+  match linToSlab? r.lhs, linToSlab? r.rhs, linToSlab? r.lo, linToSlab? r.hi with
+  | some a, some b, some c, some d => some ⟨a, b, c, d⟩
+  | _, _, _, _ => none
+
+theorem mulToSlab?_inv {r : IntMul64Row} {s : SlabMul64Row} (h : mulToSlab? r = some s) :
+    slabMulToWord s = r := by
+  unfold mulToSlab? at h
+  split at h
+  · rename_i a b c d ha hb hc hd
+    cases h
+    obtain ⟨ra, rb, rc, rd⟩ := r
+    simp only [slabMulToWord, linToSlab?_inv ha, linToSlab?_inv hb, linToSlab?_inv hc,
+      linToSlab?_inv hd]
+  · cases h
+
+/-! ## Circuits -/
+
+/-- `c` in the slab form, with `ports` as its public words. -/
+def toSlab? (c : WordCircuit) (ports : List Nat) : Option SlabCircuit :=
+  match optMap rowToSlab? c.andRows, optMap mulToSlab? c.mulRows with
+  | some rows, some muls =>
+    some ⟨c.numWords, ports, rows, muls, [], [], []⟩
+  | _, _ => none
+
+theorem toSlab?_sat {c : WordCircuit} {ports : List Nat} {s : SlabCircuit}
+    (h : toSlab? c ports = some s) (v : List (BitVec 64)) (w : Nat → BitVec 64) :
+    s.Sat v w ↔ c.Sat w ∧ v = ports.map w := by
+  unfold toSlab? at h
+  split at h
+  · rename_i rows muls hr hm
+    cases h
+    have er := optMap_inv (g := slabRowToWord) (fun _ _ hab => rowToSlab?_inv hab) _ _ hr
+    have em := optMap_inv (g := slabMulToWord) (fun _ _ hab => mulToSlab?_inv hab) _ _ hm
+    rw [sat_iff_pubIo]
+    simp only [SlabCircuit.allAndRows, SlabCircuit.allShoutReads, List.flatMap_nil,
+      List.nil_append, List.not_mem_nil, false_imp_iff, implies_true, and_true]
+    unfold WordCircuit.Sat
+    rw [← er, ← em]
+    simp only [List.forall_mem_map, slabRowToWord_sat_iff, slabMulToWord_sat_iff]
+    constructor
+    · rintro ⟨h1, h2, h3⟩
+      exact ⟨⟨h2, h3⟩, h1⟩
+    · rintro ⟨⟨h2, h3⟩, h1⟩
+      exact ⟨h1, h2, h3⟩
+  · cases h
+
+/-! ## A registered step, eliminated -/
+
+/-- The public words of a step in the slab form: its input state, its published words, its
+output state, then `extra`. -/
+def portWords (p : Ports) (extra : List Nat) : List Nat := p.stateIn ++ p.pub ++ p.stateOut ++ extra
+
+/-- `c` with ports `p` in the slab form, then linearly eliminated and compacted; the array maps
+each word of the result to the word of `c` it is. -/
+def stepElim (c : WordCircuit) (p : Ports) (extra : List Nat) : Option (Circuit × Array Nat) :=
+  (toSlab? c (portWords p extra)).bind fun s => elimCompact [] ⟨s, []⟩
+
+theorem map_ports_eq {p : Ports} {extra : List Nat} {w : Nat → BitVec 64}
+    {s x t vals : List (BitVec 64)} (hs : s.length = p.stateIn.length)
+    (hx : x.length = p.pub.length) (ht : t.length = p.stateOut.length) :
+    s ++ x ++ t ++ vals = (portWords p extra).map w ↔
+      p.stateIn.map w = s ∧ p.pub.map w = x ∧ p.stateOut.map w = t ∧ extra.map w = vals := by
+  simp only [portWords, List.map_append]
+  constructor
+  · intro h
+    obtain ⟨h1, h4⟩ := List.append_inj h (by simp [hs, hx, ht])
+    obtain ⟨h2, h3⟩ := List.append_inj h1 (by simp [hs, hx])
+    obtain ⟨h5, h6⟩ := List.append_inj h2 (by simp [hs])
+    exact ⟨h5.symm, h6.symm, h3.symm, h4.symm⟩
+  · rintro ⟨h1, h2, h3, h4⟩
+    rw [h1, h2, h3, h4]
+
+/-- **The eliminated step registers the same relation.** For a step without fixed words, whose
+`extra` words hold `vals` on every satisfying witness (`hextra`; for a constant-one word, its
+defining row), a state `s`, published words `x` and state `t` are a step of `Relation c p` exactly
+when the eliminated circuit has a satisfying witness on public words `s ++ x ++ t ++ vals`.
+Who discharges `h`: the emitter, which writes the circuit only when `stepElim` returns it. -/
+theorem stepElim_relation {c : WordCircuit} {p : Ports} {extra : List Nat}
+    {vals : List (BitVec 64)} (hfix : p.fixed = [])
+    (hextra : ∀ w, c.Sat w → extra.map w = vals)
+    {c2 : Circuit} {kept : Array Nat} (h : stepElim c p extra = some (c2, kept))
+    {s x t : List (BitVec 64)} (hs : s.length = p.stateIn.length)
+    (hx : x.length = p.pub.length) (ht : t.length = p.stateOut.length) :
+    Relation c p s x t ↔ ∃ w, c2.Sat (s ++ x ++ t ++ vals) w := by
+  unfold stepElim at h
+  cases h0 : toSlab? c (portWords p extra) with
+  | none => simp [h0] at h
+  | some sc =>
+    simp only [h0, Option.bind_some] at h
+    constructor
+    · rintro ⟨w, hc, -, h1, h2, h3⟩
+      refine ⟨_, elimCompact_complete h _ w ?_⟩
+      rw [Circuit.sat_base, toSlab?_sat h0, map_ports_eq hs hx ht]
+      exact ⟨hc, h1, h2, h3, hextra w hc⟩
+    · rintro ⟨w, hw⟩
+      have := elimCompact_sound h _ w hw
+      rw [Circuit.sat_base, toSlab?_sat h0, map_ports_eq hs hx ht] at this
+      obtain ⟨hc, h1, h2, h3, -⟩ := this
+      exact ⟨_, hc, by simp [hfix], h1, h2, h3⟩
+
+end PanZk.Zkvm.WordSlab

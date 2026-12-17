@@ -129,6 +129,8 @@ dreggference/web/public/*.wasm
 # emit-all (small): written by scripts/emit-all, listed in scripts/artifacts.tsv
 /onion/crates/dregg-onion/descriptors/onion_stamp_d16.slbc
 /solana-lift/artifacts/spl_token_transfer_checked.wprg
+/solana-lift/artifacts/spl_token_transfer_checked_elim.slbc
+/solana-lift/artifacts/spl_token_transfer_checked_elim.keep
 /solana-lift/artifacts/spl_token_transfer_lattice.wprg
 /solana-lift/artifacts/spl_token_transfer.wprg
 /solana-lift/artifacts/spl_token_transfer.chain
