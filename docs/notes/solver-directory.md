@@ -16,15 +16,18 @@ grants no rights.
 
 ## From a contact to a payment
 
-1. The solver commits its `SolverProfile` in the scoped-secret record's
-   `owner_cap_commit`. This opens to the deployment, issuer, service
-   object, holder, slot, EVM payout address and introduction tick. Use a
-   dedicated name for this role. Other record types may already use this
-   field for a guardian policy.
-2. The issuer delegates only `ENDORSE_ORDER` on that exact object to the
-   holder. The grant carries zero spend budget. The SDK refuses undischarged
-   caveats. The signing principal comes from the trusted Bushel deployment.
-   Its enrolled key and the contact's ML-KEM key serve different purposes.
+1. The solver's scoped-secret name resolves to its Authmesh principal: the
+   record's `owner_cap_commit` is the principal pin of its ML-DSA-44 key
+   (`oblivious_naming::principal_pin`), and the first eight bytes are the
+   holder id. The `SolverProfile` (service, slot, EVM payout address and
+   introduction tick) is a proposal; the solver signs its commitment, with
+   the holder id, in every reply.
+2. The issuer delegates `ENDORSE_ORDER` on the service object to the
+   holder, with zero spend budget. The wallet asks Authmesh whether the
+   holder's slot grant acts for the issuer on that object at its era
+   (`AuthCtx::of_grant`, `acts_for`). A reply counts only when signed by
+   the key the name pins. That key and the contact's ML-KEM key serve
+   different purposes.
 3. The maker pins the service, principal, invoice and order template. The
    template's sell amount caps the total. `RoutePolicy::solicit` resolves
    the [pinned wallet](../../dreggference/crates/dreggference-sdk/src/named_recipient.rs)

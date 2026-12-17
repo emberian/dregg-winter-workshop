@@ -3,17 +3,23 @@
 //! pin in the context of one scoped directory entry. A single entry can
 //! serve many payments without publishing an invoice identifier per sale.
 //!
-//! Authenticate the directory checkpoint, era, contact and invoice key at
-//! enrollment. Scoped registration by itself accepts a supplied owner root.
+//! The invoice key is the Authmesh principal the scoped entry's name resolves
+//! to: the record's owner_cap_commit is its principal pin, so the payer pins
+//! one value for the name, the billing key and its grants, and the same
+//! principal controls updates of the entry. Authenticate the directory
+//! checkpoint, era, contact and pin at enrollment. Scoped registration by
+//! itself accepts a supplied owner root.
 //! Keep the signature, alias and approval snapshot private. A reverse
 //! order's public deposit publishes DRGINV02, including owner and salt.
 //! Forward funding publishes the order, including the EVM note owner.
 //! An ordinary shielded send publishes its commitment and capsule.
 use super::*;
 use crate::{
-    dreggfi_router::ChainDomain, oblivious_naming::petname_confusable_skeleton,
+    dreggfi_router::ChainDomain,
+    oblivious_naming::{petname_confusable_skeleton, principal_pin, pinned_principal},
     pool_tab::row::RowVault,
 };
+use dregg_authmesh::PrincipalId;
 use dreggference_wire::{mldsa44::mldsa44_verify, pq_receipt::PqAttestation, receipt::sha256};
 use dsig_solana_wire::{
     keccak::{HostKeccak256, Keccak256Oracle},
@@ -32,12 +38,6 @@ const MAX_ALIAS: usize = 256;
 const HEADER: usize = 8 + 1568 + 32 * 6 + 50 + 8 * 3;
 /// ML-DSA-44 context, separate from receipts, orders and spending authority.
 pub const INVOICE_CONTEXT: &[u8] = b"dreggference/named-row-invoice/v1";
-
-/// Commit a dedicated billing key in the scoped record's owner_cap_commit.
-/// The payer also pins this value independently of the mirror.
-pub fn invoice_authority(pk: &[u8]) -> Hash {
-    sha256(&[b"DRG/InvoiceAuthority/v1", pk])
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InvoiceError {
@@ -103,9 +103,19 @@ impl InvoiceIssuer {
         }
     }
 
-    /// Register this commitment and provide it to the payer at enrollment.
+    /// The principal pin to register as the scoped record's owner_cap_commit
+    /// and to give the payer at enrollment.
     pub fn authority(&self) -> Hash {
-        invoice_authority(&self.pk)
+        principal_pin(&self.pk)
+    }
+
+    /// The Authmesh principal of the billing key.
+    pub fn principal(&self) -> PrincipalId {
+        pinned_principal(&self.authority())
+    }
+
+    pub fn verifying_key(&self) -> &[u8; dreggference_wire::mldsa44::MLDSA44_PK_LEN] {
+        &self.pk
     }
 
     /// Confirm an invoice issued locally by the recipient wallet. The
@@ -270,7 +280,7 @@ impl UnifiedAddressResolver {
         {
             return Err(Contact(ContactError::WrongName));
         }
-        if issuer != invoice_authority(&signature.pk) {
+        if issuer != principal_pin(&signature.pk) {
             return Err(WrongIssuer);
         }
         let raw: [u8; N] = invoice.try_into().map_err(|_| InvalidInvoice)?;
@@ -282,7 +292,7 @@ impl UnifiedAddressResolver {
         let (descriptor, resolved) =
             Self::resolve_pinned_record(&mut staged, contact, mode, current_era, pir)
                 .map_err(Contact)?;
-        if resolved.record.owner_cap_commit != issuer {
+        if resolved.principal(&signature.pk).is_none() {
             return Err(WrongIssuer);
         }
         let review = Reviewed {

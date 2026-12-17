@@ -7,12 +7,13 @@ wallet unlock. The billing service holds a separate ML-DSA-44 signing key.
 
 ## Enrollment
 
-1. The recipient gives the payer the billing key commitment
+1. The recipient gives the payer the billing key's Authmesh principal pin
    `InvoiceIssuer::authority()`, directory scope, private scoped name and
    independently authenticated wallet descriptor. Use a fresh high-entropy
    salt for each pair. Keep the secret and the payer's local alias off chain.
-2. Use a dedicated scoped record with this authority as
-   `NamingRecord.owner_cap_commit`. Register through the existing
+2. Use a dedicated scoped record with this pin as
+   `NamingRecord.owner_cap_commit`, so the name resolves to the billing
+   key's principal, which also controls updates of the entry. Register through the existing
    `ObliviousDirectory`. Enroll the exact local alias, owner root, scoped
    name key and minimum record sequence in `PetnameBook`.
 3. Pin the descriptor's ML-KEM directory ID and guardian policy root

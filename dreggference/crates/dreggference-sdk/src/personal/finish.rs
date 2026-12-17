@@ -10,7 +10,7 @@ use dreggference_wire::{
 };
 use panzk_zkvm::{
     bushel_host::{
-        cap_digest, BushelHost, CallAuthenticator, Digest50, FloorChecker, GrantScope, HostId,
+        cap_digest, AuthCtx, BushelHost, CallAuthenticator, Digest50, FloorChecker, HostId,
         PrincipalId, Target,
     },
     captp_vat::WormholeSigner,
@@ -53,20 +53,19 @@ impl FinishRight {
             return Err("wrong finish host or principal".into());
         }
         let caps = grants.caps();
-        let g = caps
-            .invoke_via_slot(self.holder, self.slot, self.target, FINISH)
-            .map_err(|_| "finish right missing")?;
-        if g.root != self.owner
-            || g.scope != GrantScope::Object(self.target.0, self.target.1)
-            || g.ops_mask != 1u64 << FINISH
-            || g.offset != 0
-            || g.cap != 0
-            || !g.caveats.is_empty()
-            || now > g.expiry_era
-        {
+        let slot = caps
+            .slot(self.holder, self.slot)
+            .ok_or("finish right missing")?;
+        // A nonfinancial right: no budget slice. Whether it lets the holder
+        // finish on the target for the owner now is Authmesh's decision.
+        if slot.grant.holder != self.holder || slot.grant.offset != 0 || slot.grant.cap != 0 {
+            return Err("invalid finish right".into());
+        }
+        let acts_for = AuthCtx::of_grant(slot.grant.clone(), self.target, now)
+            .map(|ctx| ctx.acts_for(FINISH));
+        if acts_for != Some(self.owner) {
             return Err("invalid or expired finish right".into());
         }
-        let slot = caps.slot(self.holder, self.slot).ok_or("missing slot")?;
         Ok(sha256(&[
             OWNER_DOMAIN,
             &self.host_id,

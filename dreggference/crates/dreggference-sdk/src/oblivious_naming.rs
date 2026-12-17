@@ -37,6 +37,26 @@
 //! 3. **Sprague–Miller Petname Book (`PetnameBook`):**
 //!    - Maintains locally unique human petnames pinned bidirectionally to `(owner_auth_root, name_key)`
 //!      with Unicode/homograph/lookalike confusable-skeleton refusal and unexpected-owner-swap alarms.
+//! 4. **A scoped name is an Authmesh principal (`PrincipalPin`, `ScopedUpdate`):**
+//!    - A `ScopedSecret` or `ScopedPublic` record's `owner_cap_commit` is the first 32 bytes of
+//!      `PrincipalGenesis::of_key(pk).commit()` for the ML-DSA-44 key the name stands for. A
+//!      resolved record gives the `PrincipalId` (the first 8 bytes) with no key, and
+//!      [`ResolvedNameRecord::enroll`] admits a presented key into a `Mldsa44Keyring` only if its
+//!      commitment starts with the pin. Grants are then issued to and by the principal a name
+//!      resolves to, and checked with `dregg_authmesh::Verifier::authorize`.
+//!    - The directory entry publishes [`name_controller`] of that pin (blinded by the directory
+//!      scope and the name key), and a resolver refuses an entry whose controller its record
+//!      does not pin. [`ObliviousDirectory::update_scoped`] replaces a scoped record only when
+//!      the caller acts for that controller on the name's object (`NAMING_BUSHEL`, first 8 bytes
+//!      of `name_key`) for [`NAME_UPDATE`], or [`NAME_ROTATE`] when the controller changes.
+//!    - A global handle names no principal: its `owner_cap_commit` is the guardian policy root
+//!      inside `owner_auth_root`, and its registration and update are authorized by the
+//!      zero-knowledge proof of the owner's spending secret against the pinned circuit. A
+//!      web-attested domain is authorized by its `pqtlsn` attestation, a graduated gate by its
+//!      escrow. Who may resolve a scoped-secret name is whoever holds its salt; no grant
+//!      governs it, because the mirror cannot tell which name a PIR query asks for.
+//!    - What the embedder still trusts: the `DirectoryRoot` it resolves against, the era it
+//!      passes, and its `PetnameBook` (the record sequence and epoch it has seen).
 
 use core::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
@@ -49,9 +69,15 @@ use dark_pouw::stream_reinspire::{
     StreamError, StreamReject,
 };
 use dark_pouw::xof::{Digest as PouwDigest, SeedSource};
+use dregg_authmesh::{
+    compact_index, host_bound_message, AuthFailure, BushelId, CallAuthority, CallEvidence,
+    ConsumedDischarges, GrantScope, IdCommit, Mldsa44Keyring, PolicyGate, Presentation,
+    PrincipalGenesis, PrincipalId, Target, Verifier, UNBOUND_HOST_ID,
+};
 use dregg_onion::hornet::{
     AffineSurbEnvelope, AffineSurbMode, AFFINE_SURB_LEN_1MAC, AFFINE_SURB_LEN_2MAC,
 };
+use dreggference_wire::mldsa44::MLDSA44_PK_LEN;
 use dsig_binfield::BinZkProfile;
 use dsig_dark_coord::cuckoo_module_ble::{
     BleDirectoryRoot, BleError, CuckooBleCiphertext, CuckooBleContext, DaEscrowReceipt,
@@ -145,6 +171,8 @@ const SCOPED_PUBLIC_KEY_TAG: &[u8] = b"DRGNAME/SCOPED-PUBLIC-KEY/v1";
 const SCOPED_PUBLIC_READER_TAG: &[u8] = b"DRGNAME/SCOPED-PUBLIC-READER/v1";
 const WEB_ATTESTED_KEY_TAG: &[u8] = b"DRGNAME/WEB-ATTESTED-KEY/v1";
 const WEB_ATTESTED_AEAD_TAG: &[u8] = b"DRGNAME/WEB-ATTESTED-AEAD/v1";
+const CONTROLLER_TAG: &[u8] = b"DRGNAME/CONTROLLER/v1";
+const UPDATE_ACTION_TAG: &[u8] = b"dreggference.naming.update.v1";
 
 /// Fixed nonce length (`24 B`, 192-bit OS entropy) for `AEAD_{K_enc(name)}`.
 pub const NAMING_AEAD_NONCE_BYTES: usize = 24;
@@ -223,6 +251,18 @@ pub enum NamingError {
     PirDecodeFailed(&'static str),
     LyingMirror(String),
     Petname(PetnameError),
+    /// A name of a namespace whose records do not name an Authmesh principal (a global handle,
+    /// a web-attested domain, a graduated gate), or an entry with no controller.
+    NotAPrincipalName,
+    /// A presented verifying key that is not the one the name pins.
+    PrincipalKeyMismatch,
+    /// A scoped entry whose published controller is not the one its record pins.
+    ControllerMismatch,
+    /// The Authmesh verifier refused the presentation of a name operation.
+    Authmesh(AuthFailure),
+    /// The presentation verified, but its grant does not let the caller do this operation on
+    /// this name for the name's controller.
+    NotAuthorized,
 }
 
 impl From<SlabCircuitError> for NamingError {
@@ -1062,6 +1102,203 @@ impl NamingRecord {
         rec.validate()?;
         Ok(rec)
     }
+
+    /// The Authmesh principal this record names: the first eight bytes of
+    /// [`Self::owner_cap_commit`]. Meaningful for scoped records only (see
+    /// [`NameNamespace::names_a_principal`]).
+    pub fn principal_id(&self) -> PrincipalId {
+        pinned_principal(&self.owner_cap_commit)
+    }
+
+    /// The principal and full commitment of `verifying_key` when its commitment starts with
+    /// the record's pin; `None` for any other key.
+    pub fn principal(&self, verifying_key: &[u8]) -> Option<(PrincipalId, IdCommit)> {
+        let commit = PrincipalGenesis::of_key(verifying_key).commit();
+        let pin: &PrincipalPin = commit[..32].try_into().expect("32 of 50 bytes");
+        ct_eq_32(pin, &self.owner_cap_commit).then(|| (compact_index(&commit), commit))
+    }
+}
+
+// ------------------------------------------------------------------------------------------------
+// 3A. A Scoped Name Is an Authmesh Principal
+// ------------------------------------------------------------------------------------------------
+
+/// The 32 bytes a scoped record carries in [`NamingRecord::owner_cap_commit`]: the first 32
+/// bytes of the Authmesh commitment of the verifying key the name stands for
+/// ([`PrincipalGenesis::of_key`]). Its first eight bytes are that principal's [`PrincipalId`],
+/// so a resolved record gives the id with no key, and a presented key is checked against all
+/// 256 bits.
+pub type PrincipalPin = [u8; 32];
+
+/// The pin of the principal whose ML-DSA-44 verifying key has canonical bytes `verifying_key`.
+pub fn principal_pin(verifying_key: &[u8]) -> PrincipalPin {
+    PrincipalGenesis::of_key(verifying_key).commit()[..32]
+        .try_into()
+        .expect("32 of 50 bytes")
+}
+
+/// The [`PrincipalId`] a pin names: its first eight bytes, little-endian, as
+/// [`compact_index`] reads every Authmesh commitment.
+pub fn pinned_principal(pin: &PrincipalPin) -> PrincipalId {
+    u64::from_le_bytes(pin[..8].try_into().expect("eight bytes"))
+}
+
+/// The Authmesh bushel whose objects are the names of a directory. Grants about names are
+/// scoped `Bushel(NAMING_BUSHEL)` (every name of a directory) or `Object(NAMING_BUSHEL, i)`
+/// with `i` from [`name_target`]. Tags are bound to one directory by its scope, which is the
+/// directory verifier's [`dregg_authmesh::HostId`], so the bushel id is the same everywhere.
+pub const NAMING_BUSHEL: BushelId = u64::from_le_bytes(*b"DRGNAME1");
+/// Operation bit: replace a scoped name's record, keeping its controller.
+pub const NAME_UPDATE: u32 = 0;
+/// Operation bit: replace a scoped name's record and its controller (a key rotation or a
+/// transfer of the name).
+pub const NAME_ROTATE: u32 = 1;
+
+/// The Authmesh object a name is: [`NAMING_BUSHEL`], and the first eight bytes of its
+/// `name_key` as the instance. Two names of one directory share an instance only when their
+/// 400-bit keys agree on 64 bits; a grant for one then covers the other only if both have the
+/// same controller, since the directory decides for the controller of the name being changed.
+pub fn name_target(name_key: &Digest50) -> Target {
+    (NAMING_BUSHEL, u64::from_le_bytes(name_key[..8].try_into().expect("eight bytes")))
+}
+
+/// What a directory entry publishes about the principal that controls a scoped name: the pin,
+/// hashed with the directory scope and the name key, so two names with one controller publish
+/// unrelated values until an update shows the key.
+pub fn name_controller(
+    directory_scope: &[u8; 32],
+    name_key: &Digest50,
+    pin: &PrincipalPin,
+) -> [u8; 32] {
+    tshake32(&[CONTROLLER_TAG, directory_scope, name_key, pin])
+}
+
+/// A new record for a registered scoped name, sealed by whoever writes it (the owner, or a
+/// principal holding the owner's grant and the name's opening secret: the salt of a
+/// `ScopedSecret` name, the reader key of a `ScopedPublic` one).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScopedUpdate {
+    pub name_key: Digest50,
+    /// The record sequence the update replaces; the new record carries the next one.
+    pub expected_record_seq: u64,
+    pub owner_auth_root: [u8; 32],
+    pub lease_era: u64,
+    /// The controller after the update ([`name_controller`] of the new record's pin). The same
+    /// as the entry's for [`NAME_UPDATE`]; another for [`NAME_ROTATE`].
+    pub controller: [u8; 32],
+    pub sealed_record: SealedNamingRecord,
+    /// The reader encapsulation of a re-sealed `ScopedPublic` record; `None` for `ScopedSecret`.
+    pub reader_kem_ct: Option<[u8; MLKEM1024_CT_BYTES]>,
+}
+
+impl ScopedUpdate {
+    fn new(
+        name_key: Digest50,
+        directory_scope: &[u8; 32],
+        owner_auth_root: [u8; 32],
+        record: &NamingRecord,
+        sealed_record: SealedNamingRecord,
+        reader_kem_ct: Option<[u8; MLKEM1024_CT_BYTES]>,
+    ) -> Result<Self, NamingError> {
+        let expected_record_seq = record.record_seq.checked_sub(1).ok_or(
+            NamingError::ExpectedRecordSeqMismatch { expected: 1, got: record.record_seq },
+        )?;
+        Ok(Self {
+            name_key,
+            expected_record_seq,
+            owner_auth_root,
+            lease_era: record.lease_era,
+            controller: name_controller(directory_scope, &name_key, &record.owner_cap_commit),
+            sealed_record,
+            reader_kem_ct,
+        })
+    }
+
+    /// The update replacing a `ScopedSecret` record with `record`, whose `record_seq` is the
+    /// next one and whose `owner_cap_commit` pins the controller after the update.
+    pub fn scoped_secret(
+        secret_salt: &[u8; 32],
+        label: &str,
+        directory_scope: &[u8; 32],
+        owner_auth_root: [u8; 32],
+        record: &NamingRecord,
+    ) -> Result<Self, NamingError> {
+        let sealed = SealedNamingRecord::seal_for_scoped_secret(
+            secret_salt,
+            label,
+            directory_scope,
+            &owner_auth_root,
+            record,
+        )?;
+        let name_key = derive_scoped_secret_name_key(secret_salt, label)?;
+        Self::new(name_key, directory_scope, owner_auth_root, record, sealed, None)
+    }
+
+    /// The update replacing a `ScopedPublic` record with `record`, sealed again to the reader.
+    pub fn scoped_public(
+        owner_root: &[u8; 32],
+        label: &str,
+        directory_scope: &[u8; 32],
+        owner_auth_root: [u8; 32],
+        reader_ek_mlkem1024: &[u8; MLKEM1024_EK_BYTES],
+        record: &NamingRecord,
+    ) -> Result<Self, NamingError> {
+        let (sealed, kem_ct) = SealedNamingRecord::seal_for_reader_kem(
+            owner_root,
+            label,
+            directory_scope,
+            &owner_auth_root,
+            reader_ek_mlkem1024,
+            record,
+        )?;
+        let name_key = derive_scoped_public_name_key(owner_root, label)?;
+        Self::new(name_key, directory_scope, owner_auth_root, record, sealed, Some(kem_ct))
+    }
+
+    /// The digest of what the update does, the action of its Authmesh presentation.
+    pub fn action(&self, directory_scope: &[u8; 32]) -> Digest50 {
+        let kem: &[u8] = self.reader_kem_ct.as_ref().map_or(&[], |c| &c[..]);
+        dregg_authmesh::digest50(
+            UPDATE_ACTION_TAG,
+            &[
+                directory_scope,
+                &self.name_key,
+                &self.expected_record_seq.to_le_bytes(),
+                &self.owner_auth_root,
+                &self.lease_era.to_le_bytes(),
+                &self.controller,
+                &self.sealed_record.ct_digest(),
+                kem,
+            ],
+        )
+    }
+
+    /// The presentation of this update by `caller`, acting for the name's controller `owner`
+    /// under `authority`. The caller tags [`Presentation::message`] with its ML-DSA-44 key, under
+    /// [`dregg_authmesh::MLDSA44_AUTH_CONTEXT`], over
+    /// `host_bound_message(directory_scope, message)`.
+    pub fn presentation<'a>(
+        &self,
+        directory_scope: &[u8; 32],
+        caller: PrincipalId,
+        owner: PrincipalId,
+        authority: &'a CallAuthority<core::convert::Infallible>,
+        evidence: &'a CallEvidence,
+    ) -> Presentation<'a, core::convert::Infallible> {
+        Presentation {
+            caller,
+            root: owner,
+            target: name_target(&self.name_key),
+            action: self.action(directory_scope),
+            authority,
+            evidence,
+        }
+    }
+}
+
+/// The 50 bytes a principal signs to tag `message` for the directory of `directory_scope`.
+pub fn naming_tag_message(directory_scope: &[u8; 32], message: &Digest50) -> Digest50 {
+    host_bound_message(directory_scope, message)
 }
 
 /// Constant-width AEAD-sealed naming record stored publicly in the directory (`0` cleartext name or
@@ -1527,25 +1764,31 @@ impl SealedNamingRecord {
 pub struct SealedDirectoryEntry {
     pub slot_idx: u64,
     pub name_key: Digest50,
+    /// For a scoped name, [`name_controller`] of the principal its record pins: whom
+    /// [`ObliviousDirectory::update_scoped`] decides for. Zero for the other namespaces, whose
+    /// updates are authorized by the zero-knowledge proof or by the gate that registered them.
+    pub controller: [u8; 32],
     pub owner_auth_root: [u8; 32],
     pub lease_era: u64,
     pub record_seq: u64,
     pub sealed_record: SealedNamingRecord,
 }
 
-/// Fixed wire size of a serialized [`SealedDirectoryEntry`] (`8 + 50 + 32 + 8 + 8 + 1976 = 2,082 B`).
-pub const SEALED_ENTRY_WIRE_BYTES: usize = 8 + DIGEST_BYTES + 32 + 8 + 8 + SEALED_RECORD_WIRE_BYTES;
+/// Fixed wire size of a serialized [`SealedDirectoryEntry`] (`8 + 50 + 32 + 32 + 8 + 8 + 1976 = 2,114 B`).
+pub const SEALED_ENTRY_WIRE_BYTES: usize =
+    8 + DIGEST_BYTES + 32 + 32 + 8 + 8 + SEALED_RECORD_WIRE_BYTES;
 
 impl SealedDirectoryEntry {
     /// 400-bit (`Digest50`) canonical leaf commitment for the record Merkle tree.
     pub fn leaf_hash(&self) -> Digest50 {
         let ct_dig = self.sealed_record.ct_digest();
         let mut pre = Vec::with_capacity(
-            RECORD_LEAF_TAG.len() + 8 + DIGEST_BYTES + 32 + 32 + 8 + 8,
+            RECORD_LEAF_TAG.len() + 8 + DIGEST_BYTES + 32 + 32 + 32 + 8 + 8,
         );
         pre.extend_from_slice(RECORD_LEAF_TAG);
         pre.extend_from_slice(&self.slot_idx.to_le_bytes());
         pre.extend_from_slice(&self.name_key);
+        pre.extend_from_slice(&self.controller);
         pre.extend_from_slice(&self.owner_auth_root);
         pre.extend_from_slice(&ct_dig);
         pre.extend_from_slice(&self.lease_era.to_le_bytes());
@@ -1557,6 +1800,7 @@ impl SealedDirectoryEntry {
         let mut out = Vec::with_capacity(SEALED_ENTRY_WIRE_BYTES);
         out.extend_from_slice(&self.slot_idx.to_le_bytes());
         out.extend_from_slice(&self.name_key);
+        out.extend_from_slice(&self.controller);
         out.extend_from_slice(&self.owner_auth_root);
         out.extend_from_slice(&self.lease_era.to_le_bytes());
         out.extend_from_slice(&self.record_seq.to_le_bytes());
@@ -1577,6 +1821,9 @@ impl SealedDirectoryEntry {
         let mut name_key = [0u8; DIGEST_BYTES];
         name_key.copy_from_slice(&bytes[p..p + DIGEST_BYTES]);
         p += DIGEST_BYTES;
+        let mut controller = [0u8; 32];
+        controller.copy_from_slice(&bytes[p..p + 32]);
+        p += 32;
         let mut owner_auth_root = [0u8; 32];
         owner_auth_root.copy_from_slice(&bytes[p..p + 32]);
         p += 32;
@@ -1588,6 +1835,7 @@ impl SealedDirectoryEntry {
         Ok(Self {
             slot_idx,
             name_key,
+            controller,
             owner_auth_root,
             lease_era,
             record_seq,
@@ -1658,7 +1906,34 @@ pub enum NamingScopeMode {
     },
 }
 
+/// The four namespaces of [`NamingScopeMode`], without their secrets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NameNamespace {
+    ScopedSecret,
+    ScopedPublic,
+    WebAttested,
+    GlobalHandle,
+}
+
+impl NameNamespace {
+    /// Whether a record of this namespace names an Authmesh principal: the scoped ones, whose
+    /// `owner_cap_commit` is a [`PrincipalPin`]. A global handle's and a web-attested domain's
+    /// `owner_cap_commit` is the guardian policy root inside their owner root.
+    pub const fn names_a_principal(self) -> bool {
+        matches!(self, Self::ScopedSecret | Self::ScopedPublic)
+    }
+}
+
 impl NamingScopeMode {
+    pub const fn namespace(&self) -> NameNamespace {
+        match self {
+            Self::ScopedSecret { .. } => NameNamespace::ScopedSecret,
+            Self::ScopedPublic { .. } => NameNamespace::ScopedPublic,
+            Self::WebAttested { .. } => NameNamespace::WebAttested,
+            Self::GlobalHandle { .. } => NameNamespace::GlobalHandle,
+        }
+    }
+
     /// Returns `true` ONLY for [`NamingScopeMode::ScopedSecret`], which injects 256-bit secret salt
     /// entropy against offline dictionary attacks (`AUDIT_W5_09 C1`).
     pub const fn has_offline_dictionary_resistance(&self) -> bool {
@@ -2108,6 +2383,8 @@ pub struct ObliviousDirectory {
     slot_by_name_key: BTreeMap<Digest50, u64>,
     scoped_public_kem_ct: BTreeMap<u64, [u8; MLKEM1024_CT_BYTES]>,
     spent_fee_nullifiers: BTreeSet<[u8; 32]>,
+    /// One-shot Authmesh discharges consumed by scoped-name operations.
+    name_discharges: ConsumedDischarges,
     forced_box: VecDeque<ForcedInclusionItem>,
     force_inclusion_window: u64,
     current_slot: u64,
@@ -2132,6 +2409,7 @@ impl ObliviousDirectory {
             slot_by_name_key: BTreeMap::new(),
             scoped_public_kem_ct: BTreeMap::new(),
             spent_fee_nullifiers: BTreeSet::new(),
+            name_discharges: ConsumedDischarges::default(),
             forced_box: VecDeque::new(),
             force_inclusion_window: force_inclusion_window.max(1),
             current_slot: 0,
@@ -2274,6 +2552,7 @@ impl ObliviousDirectory {
                 let entry = SealedDirectoryEntry {
                     slot_idx: new_slot,
                     name_key: stmt.name_key,
+                    controller: [0u8; 32],
                     owner_auth_root: stmt.auth_root,
                     lease_era: stmt.lease_era,
                     record_seq: 0,
@@ -2310,6 +2589,7 @@ impl ObliviousDirectory {
                 let updated = SealedDirectoryEntry {
                     slot_idx,
                     name_key: stmt.name_key,
+                    controller: [0u8; 32],
                     owner_auth_root: stmt.new_owner_auth_root,
                     lease_era: stmt.lease_era,
                     record_seq: next_seq,
@@ -2324,9 +2604,122 @@ impl ObliviousDirectory {
         }
     }
 
+    /// Replace the record of a registered scoped name on the authority of its controller.
+    ///
+    /// `keys` are the ML-DSA-44 verifying keys of the principals the presentation names: the
+    /// controller's, the issuer of every link and the caller's. Each is enrolled as the
+    /// principal its bytes name, and the controller is the one whose [`principal_pin`] the
+    /// entry's [`SealedDirectoryEntry::controller`] commits to. The decision is
+    /// [`Verifier::authorize`] under this directory's scope, followed by a [`PolicyGate`] that
+    /// requires the caller to act for the controller on [`name_target`] for [`NAME_UPDATE`],
+    /// or [`NAME_ROTATE`] when `update.controller` differs from the entry's. The caller tags
+    /// the presentation [`ScopedUpdate::presentation`] builds; the controller acting itself
+    /// presents an empty chain. `era` is the directory's clock for grant and discharge expiry.
+    ///
+    /// The directory cannot open a scoped record, so it does not see that the new record pins
+    /// the new controller; a resolver refuses an entry whose controller its record does not pin.
+    /// Global handles are not updated here: their authority is the zero-knowledge proof of the
+    /// owner's spending secret ([`Self::apply_tx`]).
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_scoped(
+        &mut self,
+        update: &ScopedUpdate,
+        keys: &[[u8; MLDSA44_PK_LEN]],
+        caller: PrincipalId,
+        authority: &CallAuthority<core::convert::Infallible>,
+        evidence: &CallEvidence,
+        tag: &[u8],
+        era: u64,
+    ) -> Result<u64, NamingError> {
+        if update.sealed_record.ciphertext.len() != RECORD_PLAINTEXT_BYTES {
+            return Err(NamingError::MalformedRecord(
+                "sealed_record ciphertext length must equal RECORD_PLAINTEXT_BYTES",
+            ));
+        }
+        if self.directory_scope == UNBOUND_HOST_ID {
+            return Err(NamingError::ScopeMismatch);
+        }
+        if update.controller == [0u8; 32] {
+            return Err(NamingError::NotAPrincipalName);
+        }
+        let &slot_idx = self
+            .slot_by_name_key
+            .get(&update.name_key)
+            .ok_or(NamingError::NameNotRegistered)?;
+        let entry = self
+            .entries_by_slot
+            .get(&slot_idx)
+            .ok_or(NamingError::NameNotRegistered)?;
+        let (controller, record_seq, lease_era) = (entry.controller, entry.record_seq, entry.lease_era);
+        if controller == [0u8; 32] {
+            return Err(NamingError::NotAPrincipalName);
+        }
+        if update.expected_record_seq != record_seq {
+            return Err(NamingError::ExpectedRecordSeqMismatch {
+                expected: record_seq,
+                got: update.expected_record_seq,
+            });
+        }
+        let next_seq = record_seq.checked_add(1).ok_or(NamingError::RecordSeqOverflow)?;
+        if update.lease_era < lease_era {
+            return Err(NamingError::LeaseEraRegression {
+                previous: lease_era,
+                got: update.lease_era,
+            });
+        }
+        if update.reader_kem_ct.is_some() != self.scoped_public_kem_ct.contains_key(&slot_idx) {
+            return Err(NamingError::MalformedRecord(
+                "a reader encapsulation accompanies exactly the scoped-public records",
+            ));
+        }
+        let mut ring = Mldsa44Keyring::new();
+        let mut owner = None;
+        for key in keys {
+            let principal = ring.enroll_key(*key).ok_or(NamingError::PrincipalKeyMismatch)?;
+            let pin = principal_pin(key);
+            if ct_eq_32(&name_controller(&self.directory_scope, &update.name_key, &pin), &controller) {
+                owner = Some(principal);
+            }
+        }
+        let owner = owner.ok_or(NamingError::PrincipalKeyMismatch)?;
+        let bit = if ct_eq_32(&update.controller, &controller) { NAME_UPDATE } else { NAME_ROTATE };
+        let target = name_target(&update.name_key);
+        let presentation =
+            update.presentation(&self.directory_scope, caller, owner, authority, evidence);
+        let ctx = Verifier { auth: &ring, host_id: &self.directory_scope }
+            .authorize(&self.name_discharges, &presentation, &presentation.message(), tag, era)
+            .map_err(NamingError::Authmesh)?;
+        let gate = PolicyGate {
+            root: owner,
+            scope: GrantScope::Object(target.0, target.1),
+            required_ops_mask: 1 << bit,
+            max_era: era,
+        };
+        if !self.name_discharges.admit(&gate, &ctx, target) {
+            return Err(NamingError::NotAuthorized);
+        }
+        let updated = SealedDirectoryEntry {
+            slot_idx,
+            name_key: update.name_key,
+            controller: update.controller,
+            owner_auth_root: update.owner_auth_root,
+            lease_era: update.lease_era,
+            record_seq: next_seq,
+            sealed_record: update.sealed_record.clone(),
+        };
+        self.record_tree.set_leaf(slot_idx, updated.leaf_hash());
+        self.entries_by_slot.insert(slot_idx, updated);
+        if let Some(kem_ct) = update.reader_kem_ct {
+            self.scoped_public_kem_ct.insert(slot_idx, kem_ct);
+        }
+        Ok(slot_idx)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn insert_authenticated_entry(
         &mut self,
         name_key: Digest50,
+        controller: [u8; 32],
         owner_auth_root: [u8; 32],
         lease_era: u64,
         record_seq: u64,
@@ -2351,6 +2744,7 @@ impl ObliviousDirectory {
         let entry = SealedDirectoryEntry {
             slot_idx: new_slot,
             name_key,
+            controller,
             owner_auth_root,
             lease_era,
             record_seq,
@@ -2366,6 +2760,10 @@ impl ObliviousDirectory {
     /// **Mode 1 (`ScopedSecret`):** Register a secret-salted dead-drop / private rendezvous entry
     /// (*"registered by Alice — you gotta know her 256-bit salt!"* — `AUDIT_W5_09 C1`), sealing the
     /// record under `K_enc(secret_salt, label)` with 256-bit offline dictionary resistance.
+    ///
+    /// The record's `owner_cap_commit` is the [`PrincipalPin`] of the name's controller, and the
+    /// entry publishes [`name_controller`] of it. Registration is first come: the fee nullifier
+    /// is the only check, and `owner_auth_root` is taken as supplied.
     pub fn register_scoped_secret(
         &mut self,
         secret_salt: &[u8; 32],
@@ -2389,8 +2787,10 @@ impl ObliviousDirectory {
             &owner_auth_root,
             record,
         )?;
+        let controller = name_controller(&self.directory_scope, &name_key, &record.owner_cap_commit);
         self.insert_authenticated_entry(
             name_key,
+            controller,
             owner_auth_root,
             record.lease_era,
             0,
@@ -2402,6 +2802,7 @@ impl ObliviousDirectory {
     /// **Mode 2 (`ScopedPublic`):** Register an SDSI relative-namespace entry keyed by
     /// `(owner_root, label)` whose record is encrypted under the authorized reader's `ML-KEM-1024`
     /// key (`reader_ek_mlkem1024`) rather than the bare public label (`AUDIT_W5_09 C1`).
+    /// The controller is published as for [`Self::register_scoped_secret`].
     #[allow(clippy::too_many_arguments)]
     pub fn register_scoped_public(
         &mut self,
@@ -2428,8 +2829,10 @@ impl ObliviousDirectory {
             reader_ek_mlkem1024,
             record,
         )?;
+        let controller = name_controller(&self.directory_scope, &name_key, &record.owner_cap_commit);
         let slot = self.insert_authenticated_entry(
             name_key,
+            controller,
             owner_auth_root,
             record.lease_era,
             0,
@@ -2468,6 +2871,7 @@ impl ObliviousDirectory {
         )?;
         self.insert_authenticated_entry(
             name_key,
+            [0u8; 32],
             attestation.owner_auth_root(),
             record.lease_era,
             0,
@@ -2555,6 +2959,7 @@ impl ObliviousDirectory {
             let updated = SealedDirectoryEntry {
                 slot_idx: existing_slot,
                 name_key,
+                controller: [0u8; 32],
                 owner_auth_root,
                 lease_era: record.lease_era,
                 record_seq: record.record_seq,
@@ -2569,6 +2974,7 @@ impl ObliviousDirectory {
             let entry = SealedDirectoryEntry {
                 slot_idx: new_slot,
                 name_key,
+                controller: [0u8; 32],
                 owner_auth_root,
                 lease_era: record.lease_era,
                 record_seq: record.record_seq,
@@ -2908,6 +3314,8 @@ pub struct GapNonExistenceProof {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ResolvedNameRecord {
     pub canonical_name: String,
+    /// The namespace the name was resolved in.
+    pub namespace: NameNamespace,
     pub name_key: Digest50,
     pub slot_idx: u64,
     pub owner_auth_root: [u8; 32],
@@ -2915,6 +3323,45 @@ pub struct ResolvedNameRecord {
     pub gap_leaf: GapLeaf,
     pub gap_merkle_path: Vec<Digest50>,
     pub record_merkle_path: Vec<Digest50>,
+}
+
+impl ResolvedNameRecord {
+    /// The Authmesh principal a scoped name resolves to at the directory root it was resolved
+    /// against, from the record alone; `None` for the namespaces whose records name no principal.
+    pub fn principal_id(&self) -> Option<PrincipalId> {
+        self.namespace.names_a_principal().then(|| self.record.principal_id())
+    }
+
+    /// The principal and commitment of `verifying_key`, when the name is scoped and its record
+    /// pins exactly this key; `None` otherwise.
+    pub fn principal(&self, verifying_key: &[u8]) -> Option<(PrincipalId, IdCommit)> {
+        if !self.namespace.names_a_principal() {
+            return None;
+        }
+        self.record.principal(verifying_key)
+    }
+
+    /// Enroll `verifying_key` in `ring` as the principal this name resolves to, so a verifier
+    /// can check tags of that principal (a delegation link it issued, a call it made) with
+    /// [`Verifier::authorize`]. Refused for a key the record does not pin, for a name that pins
+    /// no principal, and when `ring` already holds another key at that index.
+    pub fn enroll(
+        &self,
+        ring: &mut Mldsa44Keyring,
+        verifying_key: &[u8; MLDSA44_PK_LEN],
+    ) -> Result<PrincipalId, NamingError> {
+        if !self.namespace.names_a_principal() {
+            return Err(NamingError::NotAPrincipalName);
+        }
+        let (principal, _) = self
+            .record
+            .principal(verifying_key)
+            .ok_or(NamingError::PrincipalKeyMismatch)?;
+        match ring.enroll_key(*verifying_key) {
+            Some(enrolled) if enrolled == principal => Ok(principal),
+            _ => Err(NamingError::PrincipalKeyMismatch),
+        }
+    }
 }
 
 /// Result of a verified 2-phase [`BsgsSubringEngine`] EpochPIR lookup against a trusted [`DirectoryRoot`].
@@ -3547,8 +3994,18 @@ fn verify_and_open_record_row_for_mode(
             entry.record_seq,
         )?,
     };
+    let namespace = mode.namespace();
+    let published = if namespace.names_a_principal() {
+        name_controller(&trusted_root.directory_scope, name_key, &record.owner_cap_commit)
+    } else {
+        [0u8; 32]
+    };
+    if !ct_eq_32(&published, &entry.controller) {
+        return Err(NamingError::ControllerMismatch);
+    }
     Ok(ResolvedNameRecord {
         canonical_name: mode.display_label(),
+        namespace,
         name_key: *name_key,
         slot_idx: entry.slot_idx,
         owner_auth_root: entry.owner_auth_root,
@@ -4981,6 +5438,7 @@ mod tests {
             r.record_seq = seq;
             ResolvedNameRecord {
                 canonical_name: "dualmac-user".into(),
+                namespace: NameNamespace::GlobalHandle,
                 name_key: nk,
                 slot_idx: slot,
                 owner_auth_root: alice_owner,
@@ -5395,6 +5853,266 @@ mod tests {
                 );
             }
             other => panic!("expected AirGappedDrgBle1, got {other:?}"),
+        }
+    }
+
+    mod principals {
+        use super::*;
+        use dregg_authmesh::{
+            link_message, AuthGrant, DelegationLink, MLDSA44_AUTH_CONTEXT,
+        };
+        use qsag_cred::{ml_dsa_keygen_from_seed, ml_dsa_sign_deterministic, MlDsaLevel, MlDsaSigningKey};
+
+        struct Key {
+            pk: [u8; MLDSA44_PK_LEN],
+            sk: MlDsaSigningKey,
+        }
+
+        impl Key {
+            fn new(seed: u8) -> Self {
+                let (pk, sk) = ml_dsa_keygen_from_seed(MlDsaLevel::MlDsa44, &[seed; 32]);
+                Self { pk: pk.try_into().unwrap(), sk }
+            }
+            fn id(&self) -> PrincipalId {
+                pinned_principal(&principal_pin(&self.pk))
+            }
+            /// This key's tag on `message` for the deployment `host`.
+            fn tag(&self, host: &[u8; 32], message: &Digest50) -> Vec<u8> {
+                ml_dsa_sign_deterministic(&self.sk, &host_bound_message(host, message), MLDSA44_AUTH_CONTEXT)
+                    .unwrap()
+            }
+            fn link(&self, host: &[u8; 32], parent: &AuthGrant, child: AuthGrant) -> DelegationLink {
+                let tag = self.tag(host, &link_message(parent, &child));
+                DelegationLink { grant: child, tag }
+            }
+        }
+
+        fn scoped(salt: u8, label: &str) -> NamingScopeMode {
+            NamingScopeMode::ScopedSecret { secret_salt: [salt; 32], label: label.into() }
+        }
+
+        fn register(dir: &mut ObliviousDirectory, mode: &NamingScopeMode, owner: [u8; 32], record: &NamingRecord, nf: u8) {
+            let NamingScopeMode::ScopedSecret { secret_salt, label } = mode else { unreachable!() };
+            dir.register_scoped_secret(secret_salt, label, owner, record, [nf; 32]).unwrap();
+        }
+
+        /// Resolve `modes` through a mirror of the directory's current state.
+        fn resolve(dir: &ObliviousDirectory, modes: &[&NamingScopeMode]) -> Vec<Result<ResolvedNameRecord, NamingError>> {
+            let cfg = BsgsSubringConfig::everyday80();
+            let crs = tshake32(&[b"TEST/NAMED-PRINCIPALS-CRS"]);
+            let entropy = SeedSource::FixedForBenchmark(b"named-principals");
+            let mirror = EpochPirMirror::compile_snapshot_for_testing(dir, cfg, 3, crs, &entropy).unwrap();
+            let mut client = EpochPirClient::new_for_testing(cfg, crs, &entropy).unwrap();
+            let (gap, rec) = mirror.prestage_client(&client).unwrap();
+            let root = mirror.directory_root;
+            modes
+                .iter()
+                .map(|mode| match client.lookup_mode(&mirror, &gap, &rec, &root, mode, None)? {
+                    ObliviousLookupResult::Found(r) => Ok(r),
+                    ObliviousLookupResult::NotFound(_) => Err(NamingError::NameNotRegistered),
+                })
+                .collect()
+        }
+
+        const HOST: [u8; 32] = [7; 32];
+        const VAULT: BushelId = 70;
+        const READ: u32 = 0;
+
+        #[test]
+        fn names_resolve_to_principals_that_issue_and_hold_grants() {
+            let scope = tshake32(&[b"TEST/NAMED-PRINCIPALS"]);
+            let mut dir = ObliviousDirectory::new(scope, 8, 50).unwrap();
+            let (alice_c, _, alice_owner) = test_custody(51);
+            let (bob_c, _, bob_owner) = test_custody(52);
+            let (alice, bob, bob_next) = (Key::new(1), Key::new(2), Key::new(3));
+            let (alice_name, bob_name) = (scoped(81, "alice"), scoped(82, "bob"));
+            let mut alice_rec = make_record(&alice_c, 71, 100, 0);
+            alice_rec.owner_cap_commit = principal_pin(&alice.pk);
+            let mut bob_rec = make_record(&bob_c, 72, 100, 0);
+            bob_rec.owner_cap_commit = principal_pin(&bob.pk);
+            register(&mut dir, &alice_name, alice_owner, &alice_rec, 1);
+            register(&mut dir, &bob_name, bob_owner, &bob_rec, 2);
+            let first = dir.finalize_epoch(20).unwrap();
+            let resolved = resolve(&dir, &[&alice_name, &bob_name]);
+            let (alice_res, bob_res) = (resolved[0].clone().unwrap(), resolved[1].clone().unwrap());
+
+            // A verifier knows the two names, the directory root and the keys presented to it.
+            let mut ring = Mldsa44Keyring::new();
+            let alice_id = alice_res.enroll(&mut ring, &alice.pk).unwrap();
+            let bob_id = bob_res.enroll(&mut ring, &bob.pk).unwrap();
+            assert_eq!((Some(alice_id), Some(bob_id)), (alice_res.principal_id(), bob_res.principal_id()));
+            assert_eq!(alice_id, PrincipalGenesis::of_key(&alice.pk).id());
+            assert_eq!(alice_res.principal(&alice.pk).unwrap().1, PrincipalGenesis::of_key(&alice.pk).commit());
+            assert_eq!(alice_res.principal(&bob.pk), None);
+            assert_eq!(alice_res.enroll(&mut Mldsa44Keyring::new(), &bob.pk), Err(NamingError::PrincipalKeyMismatch));
+
+            // The principal `alice` resolves to issues a grant to the one `bob` resolves to.
+            let grant = AuthGrant {
+                root: alice_id,
+                holder: bob_id,
+                scope: GrantScope::Object(VAULT, 8),
+                ops_mask: 1 << READ,
+                offset: 0,
+                cap: 10,
+                expiry_era: 40,
+                caveats: vec![],
+            };
+            let chain = CallAuthority::Chain(vec![alice.link(&HOST, &AuthGrant::own(alice_id), grant.clone())]);
+            let evidence = CallEvidence::default();
+            let present = |ring: &Mldsa44Keyring, caller: PrincipalId, key: &Key| {
+                let p = Presentation { caller, root: alice_id, target: (VAULT, 8), action: [5; 50], authority: &chain, evidence: &evidence };
+                let m = p.message();
+                Verifier { auth: ring, host_id: &HOST }.authorize(&ConsumedDischarges::default(), &p, &m, &key.tag(&HOST, &m), 30)
+            };
+            let ctx = present(&ring, bob_id, &bob).unwrap();
+            assert_eq!(ctx.acts_for(READ), alice_id);
+            assert_eq!(ctx.grant(), &grant);
+
+            // Bob rotates his name to a new key, on his own authority (an empty chain).
+            let mut rotated = bob_rec.clone();
+            rotated.owner_cap_commit = principal_pin(&bob_next.pk);
+            rotated.record_seq = 1;
+            let NamingScopeMode::ScopedSecret { secret_salt, label } = &bob_name else { unreachable!() };
+            let update = ScopedUpdate::scoped_secret(secret_salt, label, &scope, bob_owner, &rotated).unwrap();
+            let own = CallAuthority::Chain(vec![]);
+            let p = update.presentation(&scope, bob_id, bob_id, &own, &evidence);
+            let tag = bob.tag(&scope, &p.message());
+            dir.update_scoped(&update, &[bob.pk], bob_id, &own, &evidence, &tag, 20).unwrap();
+            let second = dir.finalize_epoch(21).unwrap();
+            let fresh = resolve(&dir, &[&bob_name]).remove(0).unwrap();
+            assert_eq!(fresh.record, rotated);
+
+            // At the current root the name no longer pins the old key, and a grant issued to the
+            // old key is not the new principal's.
+            let mut current = Mldsa44Keyring::new();
+            assert_eq!(alice_res.enroll(&mut current, &alice.pk), Ok(alice_id));
+            assert_eq!(fresh.enroll(&mut current, &bob.pk), Err(NamingError::PrincipalKeyMismatch));
+            let bob_next_id = fresh.enroll(&mut current, &bob_next.pk).unwrap();
+            assert_eq!(present(&current, bob_id, &bob).err(), Some(AuthFailure::BadCallTag));
+            assert_eq!(present(&current, bob_next_id, &bob_next).err(), Some(AuthFailure::BadLinkTag));
+
+            // A verifier that has seen the rotation refuses the name resolved at the earlier root.
+            let mut book = PetnameBook::new();
+            book.pin_from_resolved("Bob", &bob_res).unwrap();
+            book.verify_resolved_mode_and_advance(&bob_name, &fresh, second.epoch).unwrap();
+            assert!(matches!(
+                book.verify_resolved_mode_and_advance(&bob_name, &bob_res, first.epoch),
+                Err(PetnameError::RecordSequenceRollback { min_seq: 1, got_seq: 0, .. })
+            ));
+        }
+
+        #[test]
+        fn a_scoped_name_is_updated_on_the_authority_of_its_controller() {
+            let scope = tshake32(&[b"TEST/NAME-UPDATES"]);
+            let mut dir = ObliviousDirectory::new(scope, 8, 50).unwrap();
+            let (alice_c, _, alice_owner) = test_custody(53);
+            let (alice, bob, alice_next) = (Key::new(4), Key::new(5), Key::new(6));
+            let name = scoped(83, "alice");
+            let NamingScopeMode::ScopedSecret { secret_salt, label } = &name else { unreachable!() };
+            let name_key = name.derive_name_key().unwrap();
+            let mut record = make_record(&alice_c, 73, 100, 0);
+            record.owner_cap_commit = principal_pin(&alice.pk);
+            register(&mut dir, &name, alice_owner, &record, 3);
+            let slot = dir.slot_by_name_key[&name_key];
+            let (alice_id, bob_id) = (alice.id(), bob.id());
+            let target = name_target(&name_key);
+            assert_eq!(target.0, NAMING_BUSHEL);
+
+            // Alice lets Bob refresh her record (who also holds the salt), not rotate it.
+            let delegation = |ops_mask: u64, scope_of: GrantScope| {
+                let grant = AuthGrant {
+                    root: alice_id,
+                    holder: bob_id,
+                    scope: scope_of,
+                    ops_mask,
+                    offset: 0,
+                    cap: 0,
+                    expiry_era: 50,
+                    caveats: vec![],
+                };
+                CallAuthority::Chain(vec![alice.link(&scope, &AuthGrant::own(alice_id), grant)])
+            };
+            let on_name = GrantScope::Object(target.0, target.1);
+            let chain = delegation(1 << NAME_UPDATE, on_name);
+            let evidence = CallEvidence::default();
+            let next = |pin_of: &Key, seq: u64, lease: u64| {
+                let mut r = record.clone();
+                r.owner_cap_commit = principal_pin(&pin_of.pk);
+                r.record_seq = seq;
+                r.lease_era = lease;
+                (ScopedUpdate::scoped_secret(secret_salt, label, &scope, alice_owner, &r).unwrap(), r)
+            };
+            let tagged = |u: &ScopedUpdate, caller: &Key, root: PrincipalId, authority: &CallAuthority<core::convert::Infallible>| {
+                caller.tag(&scope, &u.presentation(&scope, caller.id(), root, authority, &evidence).message())
+            };
+            let (refresh, refreshed) = next(&alice, 1, 120);
+            let tag = tagged(&refresh, &bob, alice_id, &chain);
+            let both = [alice.pk, bob.pk];
+            let unchanged = dir.directory_root();
+
+            assert_eq!(
+                dir.update_scoped(&refresh, &[bob.pk], bob_id, &chain, &evidence, &tag, 20),
+                Err(NamingError::PrincipalKeyMismatch)
+            );
+            assert_eq!(
+                dir.update_scoped(&refresh, &both, bob_id, &chain, &evidence, &tag, 51),
+                Err(NamingError::Authmesh(AuthFailure::GrantExpired))
+            );
+            let by_alice = tagged(&refresh, &alice, alice_id, &chain);
+            assert_eq!(
+                dir.update_scoped(&refresh, &both, bob_id, &chain, &evidence, &by_alice, 20),
+                Err(NamingError::Authmesh(AuthFailure::BadCallTag))
+            );
+            let (take, _) = next(&bob, 1, 120);
+            assert_eq!(
+                dir.update_scoped(&take, &both, bob_id, &chain, &evidence, &tagged(&take, &bob, alice_id, &chain), 20),
+                Err(NamingError::NotAuthorized)
+            );
+            let elsewhere = delegation(1 << NAME_UPDATE, GrantScope::Object(NAMING_BUSHEL, target.1 ^ 1));
+            assert_eq!(
+                dir.update_scoped(&refresh, &both, bob_id, &elsewhere, &evidence, &tagged(&refresh, &bob, alice_id, &elsewhere), 20),
+                Err(NamingError::NotAuthorized)
+            );
+            assert_eq!(dir.directory_root(), unchanged);
+
+            assert_eq!(dir.update_scoped(&refresh, &both, bob_id, &chain, &evidence, &tag, 20), Ok(slot));
+            assert_eq!(
+                dir.update_scoped(&refresh, &both, bob_id, &chain, &evidence, &tag, 20),
+                Err(NamingError::ExpectedRecordSeqMismatch { expected: 1, got: 0 })
+            );
+            dir.finalize_epoch(20).unwrap();
+            let resolved = resolve(&dir, &[&name]).remove(0).unwrap();
+            assert_eq!((resolved.record.clone(), resolved.principal_id()), (refreshed, Some(alice_id)));
+
+            // The directory cannot open the record: a writer who keeps the controller but pins
+            // another key in the record leaves an entry every resolver refuses.
+            let (mut mismatched, _) = next(&bob, 2, 120);
+            mismatched.controller = refresh.controller;
+            let tag = tagged(&mismatched, &bob, alice_id, &chain);
+            assert_eq!(dir.update_scoped(&mismatched, &both, bob_id, &chain, &evidence, &tag, 20), Ok(slot));
+            dir.finalize_epoch(21).unwrap();
+            assert_eq!(resolve(&dir, &[&name]).remove(0).err(), Some(NamingError::ControllerMismatch));
+
+            // Alice rotates the name to a new key; the grant rooted at her old key no longer
+            // reaches the name.
+            let (rotation, rotated) = next(&alice_next, 3, 130);
+            let own = CallAuthority::Chain(vec![]);
+            let tag = tagged(&rotation, &alice, alice_id, &own);
+            assert_eq!(dir.update_scoped(&rotation, &[alice.pk], alice_id, &own, &evidence, &tag, 21), Ok(slot));
+            let (later, _) = next(&alice_next, 4, 130);
+            let tag = tagged(&later, &bob, alice_id, &chain);
+            assert_eq!(
+                dir.update_scoped(&later, &both, bob_id, &chain, &evidence, &tag, 21),
+                Err(NamingError::PrincipalKeyMismatch)
+            );
+            let tag = tagged(&later, &bob, alice_next.id(), &chain);
+            assert_eq!(
+                dir.update_scoped(&later, &[alice_next.pk, bob.pk], bob_id, &chain, &evidence, &tag, 21),
+                Err(NamingError::Authmesh(AuthFailure::BadLinkTag))
+            );
+            dir.finalize_epoch(22).unwrap();
+            let resolved = resolve(&dir, &[&name]).remove(0).unwrap();
+            assert_eq!((resolved.record.clone(), resolved.principal_id()), (rotated, Some(alice_next.id())));
         }
     }
 }
