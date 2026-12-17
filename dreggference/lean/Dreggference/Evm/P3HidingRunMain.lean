@@ -14,6 +14,10 @@ time. The last line is the conjunction, which `acceptsPlan_checks` proves
 equal to `acceptsPlan`; when it is `true`, `s03_hiding_checked` gives hiding
 at that tape. The exit code is 0 on acceptance and 1 otherwise.
 
+A tape that carries `kernel` lines (the screen's kernel vectors, 512 coefficient
+words each) gives the plan those vectors, each paired with every lane vector;
+without them the proposer takes its own.
+
 The tape lists the wiring point as the screen orders it, the share coin last;
 the checker's `v` has the share coin first. The mask basis is the screen's:
 bit `k` of a mask field weighs the element whose coordinate `k / 64` is
@@ -46,6 +50,8 @@ structure Tape where
   low : Array F := #[]
   depth : Nat := 0
   pub : Array (BitVec 64) := #[]
+  /-- The screen's kernel vectors, when the tape carries them: 512 words each. -/
+  kernels : Array KRow := #[]
 
 def readLine (t : Tape) (line : String) : Tape :=
   match (line.splitOn " ").filter (· ≠ "") with
@@ -58,6 +64,7 @@ def readLine (t : Tape) (line : String) : Tape :=
   | "low" :: ws => { t with low := t.low.push (fieldOf ws) }
   | ["depth", d] => { t with depth := d.toNat! }
   | ["pub", w] => { t with pub := t.pub.push (BitVec.ofNat 64 (hex w)) }
+  | "kernel" :: ws => { t with kernels := t.kernels.push (ws.toArray.map fun x => GF2_64.ofNat (hex x)) }
   | _ => t
 
 /-- The screen's mask basis. -/
@@ -99,7 +106,9 @@ def run (path : String) : IO UInt32 := do
   say s!"every block has low rank 3: {lowFull}"
   let es ← timed "proposer: lane vectors" fun _ => laneVectors low
   say s!"lane vectors {es.length}, generators {64 * es.length}"
-  let pl0 := basePlan hs lows es
+  let ds := if t.kernels.isEmpty then #[hs.d] else t.kernels
+  say s!"kernel vectors {ds.size} ({if t.kernels.isEmpty then "the proposer's own" else "from the tape"})"
+  let pl0 := basePlan hs ds lows es
   let cols ← timed "proposer: generator columns" fun _ => columns pl0 maskBasis pub u t.gamma t.eta v
   let (s, rank) ← timed "proposer: GF(2) elimination" fun _ => solveBits cols (192 * 43)
   say s!"wire rank {rank} of {192 * 43}"
