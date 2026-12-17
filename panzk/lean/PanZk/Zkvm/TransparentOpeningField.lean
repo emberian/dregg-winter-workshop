@@ -25,7 +25,8 @@ the header names (`qpEntryMerged_fieldP`, `opening_fieldP`), the record of the r
 status `0` (`opening_fin`), the rounds' messages and coins are the arena's at the field shape's
 offsets (`roundsAt_coins`, from the coin positions `coinPos_fold`, `coinPos_tail`), and
 `obligations_sumcheck` proves `sumcheckOk` from the derivation and the three advice values, which
-`TransparentOpeningSound.Obligations` now holds (`sig`, `fe`, `w`). -/
+`TransparentOpeningSound.Obligations` holds (`sig`, `w`) and `TransparentOpeningFe.obligations_fe`
+proves (`fe`). -/
 
 namespace PanZk.Zkvm.TransparentOpeningField
 
@@ -542,7 +543,7 @@ theorem openingChecked_field (r : Row) (p : SemVmTranscript.TxPlan) (srcs : List
   simp only [TransparentOpening.fieldChecked, Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true,
     beq_iff_eq] at hF
   simp only [TransparentOpening.queryChecked, Bool.and_eq_true, beq_iff_eq] at hQ
-  exact ⟨hF.1, hF.2, hQ.1.1.1.1.1.1.1.2, hS.1.1.1, hS.1.1.2, hS.2⟩
+  exact ⟨hF.1.1, hF.1.2, hQ.1.1.1.1.1.1.1.2, hS.1.1.1, hS.1.1.2, hS.2⟩
 
 attribute [local irreducible] SP.regionC
 
