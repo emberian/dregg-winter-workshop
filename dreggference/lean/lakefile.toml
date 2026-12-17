@@ -94,3 +94,35 @@ root = "D12LedgerVectors"
 [[lean_exe]]
 name = "emit-pool5"
 root = "EmitPool5"
+
+# The Flappy DREGGon run attestation circuit (Dreggference.FlappyRunSlabEmit) that
+# flappy-dreggon/wasm and dreggfi-devnetd load:
+# `emit-flappy-run ../flappy-dreggon/wasm/descriptors/flappy_run_v1.slbc`.
+[[lean_exe]]
+name = "emit-flappy-run"
+root = "FlappyRunEmit"
+
+# The round-chain cases of Dreggference.Evm.Zku1 for the Foundry test Zku1SemVmVerifier.t.sol:
+# `zku1-roundchain-kat ../evm/artifacts/kats/zku1_roundchain.json`.
+[[lean_exe]]
+name = "zku1-roundchain-kat"
+root = "Zku1RoundChainKat"
+
+# The buyer's reserve book dreggference-node's market mandate includes (MarketReserve.book):
+# `market-reserve-book ../crates/dreggference-node/src/market/mandate/reserve.sembook`.
+[[lean_exe]]
+name = "market-reserve-book"
+srcDir = "../crates/dreggference-node/src/market/mandate"
+root = "Reserve"
+
+# The R1 group schedule rows (Dreggference.R1Schedule) as the generated sources
+# dreggference-node/src/paid_service/r1_group/schedule.rs and web/src/flows/native-r1-plan.ts:
+# `r1-schedule-rust > ../crates/dreggference-node/src/paid_service/r1_group/schedule.rs`,
+# `r1-schedule-web > ../web/src/flows/native-r1-plan.ts`.
+[[lean_exe]]
+name = "r1-schedule-rust"
+root = "R1ScheduleRust"
+
+[[lean_exe]]
+name = "r1-schedule-web"
+root = "R1ScheduleWeb"

@@ -942,7 +942,7 @@ def jsonWords (ws : List Nat) : String :=
   "[" ++ ",".intercalate (ws.map fun w => "\"0x" ++ hexOfBytes (natToBytesBE 32 w) ++ "\"") ++ "]"
 
 /-- `dreggference/evm/artifacts/kats/zku1_roundchain.json`, the Foundry copy of the round-chain
-cases above (`IO.println (roundChainKatJson ())` under `lake env lean --run`). It takes `Unit` so
+cases above, written by the executable `zku1-roundchain-kat`. It takes `Unit` so
 compiled code does not evaluate both round-chain cases at module initialization: every executable
 importing this module (`emit-dreggfi-evm`) would otherwise run them before `main`. -/
 def roundChainKatJson (_ : Unit) : String :=

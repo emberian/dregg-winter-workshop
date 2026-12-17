@@ -89,7 +89,7 @@ theorem compiled_reserve (H : UmemHash) (w : Nat → BitVec 64)
 end MarketReserve
 
 def main (args : List String) : IO Unit := do
-  let [path] := args | throw (IO.userError "usage: lean --run Reserve.lean OUTPUT.sembook")
+  let [path] := args | throw (IO.userError "usage: market-reserve-book OUTPUT.sembook")
   let bytes := encodeSemBook MarketReserve.book
   IO.FS.writeBinFile path bytes
   IO.println s!"{bytes.size} bytes, digest {String.join ((bookDigest MarketReserve.book).map hexByte)}"

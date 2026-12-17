@@ -55,14 +55,14 @@ ordering rely on local Rust hosts.
 
 On hbox the buyer recovered 140, reserved 9 under a ceiling of 12 and kept 131 in change. After an admission cut, a fresh process verified a 20,138,843-byte registered reply and recovered from a lost payment acknowledgment. The operator independently withdrew 3. The buyer recovered 6 unused and finished with 137. The reservation reports matched across settlement. Two of three 64,740-byte backup pieces restored the identical controller result. Separate admission testing recovered a full timeout refund.
 
-To reproduce the book with the workshop Lean artifacts, run from the repository root.
+The book is the output of the `market-reserve-book` executable of `dreggference/lean`, and `scripts/emit-all dregg/market-reserve` writes it. To compare a fresh emission with the file, run from the repository root.
 
 ```sh
-cd panzk/lean
-m=../../dreggference/crates/dreggference-node/src/market/mandate
+cd dreggference/lean
+lake build market-reserve-book
 out=$(mktemp)
-lake env lean -j2 --run "$m/Reserve.lean" "$out"
-cmp "$out" "$m/reserve.sembook"
+.lake/build/bin/market-reserve-book "$out"
+cmp "$out" ../crates/dreggference-node/src/market/mandate/reserve.sembook
 ```
 
 ## Shop before funding
