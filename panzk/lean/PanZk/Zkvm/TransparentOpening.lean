@@ -249,12 +249,20 @@ def queryChecked (r : Row) (p : TxPlan) : Bool :=
     decide (p.arena.qW + p.nq < 2 ^ 64) && decide (p.arena.pCell + p.nq < 2 ^ 64) &&
     decide (p.arena.sCell + p.nq + 1 < 2 ^ 64)
 
+/-- **What the emitter decides of the claims region's reads**: the claim (its point and value,
+`5 r.bitVars + 5` words from `2 boundClaimsCell`) and every lane block (`320` words) lie below word
+`2 ^ 64`, so that the region's 64-bit addresses are the model's word positions. -/
+def addrChecked (r : Row) (p : TxPlan) : Bool :=
+  decide (2 * boundClaimsCell p.arena r.folds.length + 5 * r.bitVars + 5 < 2 ^ 64) &&
+    p.offsets.lanes.all fun o => decide (o + 320 < 2 ^ 64)
+
 /-- **Everything the emitter decides of the opening**: its plan (`planChecked`), its coins
 (`coinsChecked`) and proof shape (`shapeChecked`) on the row, its regions numbered
-`base, base + 1, ..` in order, and its query phase (`queryChecked`). -/
+`base, base + 1, ..` in order, the claims region's reads (`addrChecked`) and its query phase
+(`queryChecked`). -/
 def openingChecked (r : Row) (p : TxPlan) (srcs : List SemSrc) (base : Nat) : Bool :=
   planChecked p && coinsChecked r p && shapeChecked r p && (srcs.zipIdx.all fun (s, i) => s.regionId == base + i) &&
-    queryChecked r p
+    addrChecked r p && queryChecked r p
 
 /-- Word offsets in the opening's arena of its start state, its root and its
 claim. -/

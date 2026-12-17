@@ -200,15 +200,20 @@ duplex run of the call table on `A`) and discharges the shape
 `SpTri`), and stage `0`'s queries (`TransparentOpeningQuery.obligations_queries`:
 the entry calls the query list's chain on the count at `kCell`, and its lanes
 hold the sorted, deduplicated query words, `q_chain_sound`, `queries_sorted`)
-from the derivation.
+and the ring-switching column check (`TransparentOpeningField.obligations_cols`:
+the claims region's lane `0` folds the arena's 64 lane values by the claim's
+first six coordinates and checks the fold against the claimed value) from the
+derivation.
 
 The open lemmas, each a field of `Obligations`, to be proved from the
 derivation of the opening's entry:
-* `field`: the field-half regions (`colsSrc`, `wSrc`, `frobSrc`, `sigSrc`,
-  `feSrc`, `finSrc`). The entry calls each of them and their records derive
-  with status `0` (`TransparentOpeningEntry.opening_field`); the claims
-  region's lane `0` is `colsSrc` of the opening's shape (`opening_cols`). What
-  remains is each region's run against its model (`colsOk`, `sumcheckOk`).
+* `sumcheck`: the sum-check's end (`sumcheckOk`), from the field-half regions
+  `sigSrc` (`sigma` from the combined lanes' bit transpose), `frobSrc` and
+  `wSrc` (the ring-switching weight `W`), `feSrc` (the final polynomial's
+  evaluation) and `finSrc` (the rounds and the final product). The entry calls
+  each of them and their records derive with status `0`
+  (`TransparentOpeningEntry.opening_field`). What remains is each region's run
+  against its model.
 * `stages` (`StagesOk`): stage `0`'s leaf chain (`leaf0Src`: the base fibers'
   folds and leaf digests), the later stages' leaf chains (`leafSrc`: the
   rebuilt fibers, `LaterOk`), every stage's climb chain (`climbSrc`, through
@@ -338,16 +343,15 @@ def resumed (ks : Dsig.Emit.KeccakState) : Transcript := ⟨⟨ks, [], [], false
 coordinates at the claim cell and the root at the root cell. Each field names the regions whose
 derivation is to give it (the module doc). -/
 structure Obligations (r : Row) (heap : BitVec 64 → BitVec 64 × BitVec 64) : Prop where
-  field : colsOk [claimAt (heapStream heap 0#64) (claimWord r) 5 r.bitVars] (arenaProof r heap) = true ∧
-    sumcheckOk r [claimAt (heapStream heap 0#64) (claimWord r) 5 r.bitVars] (arenaProof r heap)
-      (coinsAt r (heapStream heap 0#64)) = true
+  sumcheck : sumcheckOk r [claimAt (heapStream heap 0#64) (claimWord r) 5 r.bitVars] (arenaProof r heap)
+    (coinsAt r (heapStream heap 0#64)) = true
   stages : ∃ L V, L 0 = queryList r heap ∧ StagesOk r heap L V
 
 /-- **The bound verifier accepts the arena's proof** against its root and claim, from a transcript
 `t` whose coins are the arena's (`hcoins`), when the claim and proof have the row's shape
 (`hshape`), the grinding coin is clear (`hpow`), with no grinding the nonce is `0` (`hnonce`), the
 row's folds are its fold rounds (`hne`, `hsum`), stage `0` queries the sorted, deduplicated indices
-(`hq`) and the open lemmas hold. -/
+(`hq`), the column check holds (`hcols`) and the open lemmas hold. -/
 theorem verifyBound_of_obligations (r : Row) (heap : BitVec 64 → BitVec 64 × BitVec 64) (t : Transcript)
     (hne : r.folds ≠ []) (hsum : r.folds.sum = totalFolds r)
     (hq : queryList r heap = dedupSorted ((coinsAt r (heapStream heap 0#64)).qIdx.mergeSort (· ≤ ·)))
@@ -355,11 +359,13 @@ theorem verifyBound_of_obligations (r : Row) (heap : BitVec 64 → BitVec 64 × 
       shapeBad r [claimAt (heapStream heap 0#64) (claimWord r) 5 r.bitVars] (arenaProof r heap) = false)
     (hcoins : coinsBound r (arenaProof r heap) t = coinsAt r (heapStream heap 0#64))
     (hpow : (coinsAt r (heapStream heap 0#64)).powWord % 2 ^ r.powBits = 0)
-    (hnonce : r.powBits = 0 → (arenaProof r heap).nonce = 0) (h : Obligations r heap) :
+    (hnonce : r.powBits = 0 → (arenaProof r heap).nonce = 0)
+    (hcols : colsOk [claimAt (heapStream heap 0#64) (claimWord r) 5 r.bitVars] (arenaProof r heap) = true)
+    (h : Obligations r heap) :
     verifyBound r (digestW (heapStream heap 0#64) (rootWord r))
       [claimAt (heapStream heap 0#64) (claimWord r) 5 r.bitVars] (arenaProof r heap) t = .ok () := by
   rw [verifyBound_ok_iff, hcoins]
-  exact ⟨hshape.1, hshape.2, h.field.1, h.field.2, hnonce, hpow, rfl, queryPhase_of_stages r heap hne hsum hq h.stages⟩
+  exact ⟨hshape.1, hshape.2, hcols, h.sumcheck, hnonce, hpow, rfl, queryPhase_of_stages r heap hne hsum hq h.stages⟩
 
 theorem flatMap_congr {α β : Type} (f g : α → List β) : ∀ (l : List α), (∀ a ∈ l, f a = g a) →
     l.flatMap f = l.flatMap g
