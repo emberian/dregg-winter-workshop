@@ -1,6 +1,17 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Public demo gateway. Only the four catalog and exercise endpoints use
 //! the lab. The paid clients speak directly to their respective supervisors.
+//!
+//! `gateway --config /absolute/path/to/NETWORK.json` serves the network that
+//! file describes: its `gateway` object names the listen address, the web
+//! root and every upstream (wallet relay, lab, model status, the two worker
+//! offers and the Sepolia activity feed). The same binary and routes serve
+//! the deployed hosts (`web/ops/network/devnet.json`) and a loopback stack
+//! (`web/ops/network/local.json`); no address is compiled in. String values
+//! may reference `${NAME}` from the environment, `${RUN}` (the environment's
+//! `FI_RUN`) and `${BIN}` (the directory of this executable); an unset
+//! reference is an error.
+//!
 //! `gateway --local-wallet /absolute/path/to/web/dist` serves just the built
 //! frontend on an ephemeral loopback port and prints its origin to stdout.
 #[path = "ops/http.rs"]
@@ -10,20 +21,102 @@ use std::{
     fs::File,
     io::{self, Read, Write},
     net::{TcpListener, TcpStream},
-    path::Path,
+    path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, SystemTime},
 };
 use tokio::sync::Semaphore;
 
-const BIND: &str = "10.10.1.10:47921";
-const ROOT: &str = "/opt/dreggfi-demo";
-const WALLET: &str = "http://100.64.0.2:47920";
-const LAB: &str = "http://127.0.0.1:47923";
-const STATUS: &str = "http://100.64.0.1:47922/status";
-const OFFER: &str = "http://100.64.0.1:47924/v1/inference/offer";
-const ETH_OFFER: &str = "http://100.64.0.1:47925/v1/eth/inference/offer";
-const FEED: &str = "/var/lib/dreggfi-eth-activity/feed.json";
+/// Where one network's gateway listens and what it forwards to.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Upstreams {
+    bind: String,
+    /// Holds `web/`, `models-ptq1-0/`, `flappy/` and `map/`.
+    root: PathBuf,
+    /// The wallet relay (`dreggfi-devnetd serve`).
+    wallet: String,
+    lab: String,
+    /// Model heartbeat (`model-status`).
+    status: String,
+    offer: String,
+    eth_offer: String,
+    /// Snapshot written by `eth-activity`.
+    eth_feed: PathBuf,
+}
+
+/// Replace each `${NAME}` in `text` with `lookup(NAME)`.
+fn expand(text: &str, lookup: &dyn Fn(&str) -> Option<String>) -> Result<String, String> {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find("${") {
+        let end = rest[start..]
+            .find('}')
+            .ok_or_else(|| format!("unterminated reference in {text:?}"))?;
+        let name = &rest[start + 2..start + end];
+        out.push_str(&rest[..start]);
+        out.push_str(&lookup(name).ok_or_else(|| format!("${{{name}}} is not set"))?);
+        rest = &rest[start + end + 1..];
+    }
+    out.push_str(rest);
+    Ok(out)
+}
+
+fn environment(name: &str) -> Option<String> {
+    match name {
+        "RUN" => std::env::var("FI_RUN").ok(),
+        "BIN" => std::env::current_exe()
+            .ok()?
+            .parent()?
+            .to_str()
+            .map(str::to_owned),
+        _ => std::env::var(name).ok(),
+    }
+}
+
+impl Upstreams {
+    /// The `gateway` object of a network description. Other top-level keys
+    /// belong to other roles and are not read here.
+    fn parse(description: &str, lookup: &dyn Fn(&str) -> Option<String>) -> Result<Self, String> {
+        let mut root: serde_json::Value =
+            serde_json::from_str(description).map_err(|e| e.to_string())?;
+        if root["schema"] != "dreggfi-network/1" {
+            return Err("expected a dreggfi-network/1 description".into());
+        }
+        let mut gateway = root["gateway"].take();
+        for value in gateway
+            .as_object_mut()
+            .ok_or("the description has no gateway object")?
+            .values_mut()
+        {
+            if let serde_json::Value::String(text) = value {
+                *text = expand(text, lookup)?;
+            }
+        }
+        let parsed: Self = serde_json::from_value(gateway).map_err(|e| e.to_string())?;
+        for upstream in [
+            &parsed.wallet,
+            &parsed.lab,
+            &parsed.status,
+            &parsed.offer,
+            &parsed.eth_offer,
+        ] {
+            let url = url::Url::parse(upstream).map_err(|e| format!("{upstream}: {e}"))?;
+            if url.scheme() != "http" || url.host().is_none() || !url.username().is_empty() {
+                return Err(format!("{upstream}: expected a plain http upstream"));
+            }
+        }
+        for base in [&parsed.wallet, &parsed.lab] {
+            if base.ends_with('/') || url::Url::parse(base).is_ok_and(|u| u.path() != "/") {
+                return Err(format!("{base}: expected an origin without a path"));
+            }
+        }
+        if !parsed.root.is_absolute() || !parsed.eth_feed.is_absolute() {
+            return Err("gateway root and eth_feed must be absolute paths".into());
+        }
+        Ok(parsed)
+    }
+}
 
 fn path(target: &str) -> &str {
     target.split('?').next().unwrap()
@@ -47,7 +140,8 @@ fn allow(method: &str, target: &str) -> Result<bool, u16> {
     if p.starts_with("/v1/") {
         // URL clients remove dot segments. Don't let the selected route
         // change between this decision and the request sent on the wire.
-        let url = url::Url::parse(&format!("{WALLET}{target}")).map_err(|_| 400u16)?;
+        // Only the path matters here, so any origin serves for the parse.
+        let url = url::Url::parse(&format!("http://upstream{target}")).map_err(|_| 400u16)?;
         if url.path() != p {
             return Err(400);
         }
@@ -55,13 +149,13 @@ fn allow(method: &str, target: &str) -> Result<bool, u16> {
     Ok(true)
 }
 
-fn upstream(method: &str, target: &str) -> (&'static str, Duration) {
+fn upstream<'a>(to: &'a Upstreams, method: &str, target: &str) -> (&'a str, Duration) {
     let p = path(target);
     let host = match p {
         "/v1/lab/catalog" | "/v1/lab/market/run" | "/v1/lab/projection/run" | "/v1/lab/tab/run" => {
-            LAB
+            to.lab.as_str()
         }
-        _ => WALLET,
+        _ => to.wallet.as_str(),
     };
     let settlement = method == "POST" && matches!(p, "/v1/intent/swap" | "/v1/relay/joinsplit");
     (
@@ -224,30 +318,28 @@ fn static_file(base: &Path, sub: &str, p: &str) -> Result<Response, u16> {
     })
 }
 
-fn route(agent: &ureq::Agent, req: &Request) -> Response {
+fn route(to: &Upstreams, agent: &ureq::Agent, req: &Request) -> Response {
     let p = path(&req.target);
     if req.method != "POST" {
-        if let Some((endpoint, offer)) = monitor(&req.target) {
+        if let Some((endpoint, offer)) = monitor(to, &req.target) {
             return model(agent, endpoint, offer);
         }
         match p {
-            "/v1/eth/activity" => return activity(Path::new(FEED), SystemTime::now()),
+            "/v1/eth/activity" => return activity(&to.eth_feed, SystemTime::now()),
             _ if p.starts_with("/v1/eth/") => return Response::error(404),
-            _ if !p.starts_with("/v1/") => {
-                return asset(Path::new(ROOT), p).unwrap_or_else(Response::error)
-            }
+            _ if !p.starts_with("/v1/") => return asset(&to.root, p).unwrap_or_else(Response::error),
             _ => {}
         }
     }
-    let (host, timeout) = upstream(&req.method, &req.target);
+    let (host, timeout) = upstream(to, &req.method, &req.target);
     proxy(agent, req, host, timeout)
 }
 
-fn monitor(target: &str) -> Option<(&'static str, bool)> {
+fn monitor<'a>(to: &'a Upstreams, target: &str) -> Option<(&'a str, bool)> {
     match path(target) {
-        "/v1/inference/offer" => Some((OFFER, true)),
-        "/v1/eth/inference/offer" => Some((ETH_OFFER, true)),
-        "/v1/inference/status" => Some((STATUS, false)),
+        "/v1/inference/offer" => Some((&to.offer, true)),
+        "/v1/eth/inference/offer" => Some((&to.eth_offer, true)),
+        "/v1/inference/status" => Some((&to.status, false)),
         _ => None,
     }
 }
@@ -256,7 +348,7 @@ fn monitor(target: &str) -> Option<(&'static str, bool)> {
 // talks directly to a local node. Restrict workers as well as the page.
 #[derive(Clone)]
 enum Gateway {
-    Public(ureq::Agent),
+    Public(Arc<Upstreams>, ureq::Agent),
     LocalWallet(Arc<Path>),
 }
 
@@ -301,7 +393,9 @@ fn dispatch(mut socket: TcpStream, gateway: Gateway, slots: Arc<Semaphore>) -> i
         let _slot = slot;
         let timeout = Duration::from_secs(30);
         let _ = match gateway {
-            Gateway::Public(agent) => http::serve(socket, timeout, allow, |req| route(&agent, req)),
+            Gateway::Public(to, agent) => {
+                http::serve(socket, timeout, allow, |req| route(&to, &agent, req))
+            }
             Gateway::LocalWallet(dist) => {
                 http::serve(socket, timeout, allow_local, |req| local_wallet(&dist, req))
             }
@@ -313,10 +407,17 @@ fn dispatch(mut socket: TcpStream, gateway: Gateway, slots: Arc<Semaphore>) -> i
 fn main() -> io::Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     let (server, gateway) = match args.as_slice() {
-        [] => (
-            TcpListener::bind(BIND)?,
-            Gateway::Public(ureq::AgentBuilder::new().redirects(0).build()),
-        ),
+        [flag, description] if flag == "--config" && Path::new(description).is_absolute() => {
+            let to = Upstreams::parse(&std::fs::read_to_string(description)?, &environment)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+            (
+                TcpListener::bind(&to.bind)?,
+                Gateway::Public(
+                    Arc::new(to),
+                    ureq::AgentBuilder::new().redirects(0).build(),
+                ),
+            )
+        }
         [flag, dist] if flag == "--local-wallet" && Path::new(dist).is_absolute() => {
             let dist = Path::new(dist).canonicalize()?;
             if !dist.is_dir() || static_file(&dist, "", "/").is_err() {
@@ -333,7 +434,7 @@ fn main() -> io::Result<()> {
         _ => {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "Usage: gateway [--local-wallet /absolute/path/to/web/dist]",
+                "Usage: gateway --config /absolute/path/to/NETWORK.json | --local-wallet /absolute/path/to/web/dist",
             ))
         }
     };
@@ -362,6 +463,100 @@ mod tests {
 
     fn agent() -> ureq::Agent {
         ureq::AgentBuilder::new().redirects(0).build()
+    }
+
+    const DEVNET: &str = include_str!("../../../../web/ops/network/devnet.json");
+    const LOCAL: &str = include_str!("../../../../web/ops/network/local.json");
+
+    fn deployed() -> Upstreams {
+        Upstreams::parse(DEVNET, &|_| None).unwrap()
+    }
+
+    #[test]
+    fn both_shipped_networks_describe_a_gateway() {
+        // The deployed description names every address outright.
+        let to = deployed();
+        assert_eq!(to.bind, "10.10.1.10:47921");
+        assert_eq!(to.root, Path::new("/opt/dreggfi-demo"));
+        // The loopback one takes its two directories from the launcher.
+        let local = Upstreams::parse(LOCAL, &|name| match name {
+            "FI_WEB_ROOT" => Some("/srv/fi".into()),
+            "RUN" => Some("/run/fi".into()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(local.root, Path::new("/srv/fi"));
+        assert_eq!(local.eth_feed, Path::new("/run/fi/eth-activity/feed.json"));
+        assert!(local.bind.starts_with("127.0.0.1:"));
+        let unset = Upstreams::parse(LOCAL, &|name| (name == "RUN").then(|| "/run/fi".into()));
+        assert_eq!(unset.unwrap_err(), "${FI_WEB_ROOT} is not set");
+    }
+
+    #[test]
+    fn refuses_descriptions_it_cannot_route_exactly() {
+        let with = |field: &str, value: &str| {
+            let mut root: serde_json::Value = serde_json::from_str(DEVNET).unwrap();
+            root["gateway"][field] = value.into();
+            Upstreams::parse(&root.to_string(), &|_| None)
+        };
+        assert!(with("wallet", "http://100.64.0.2:47920").is_ok());
+        for (field, value) in [
+            ("wallet", "http://100.64.0.2:47920/v1"),
+            ("wallet", "https://100.64.0.2:47920"),
+            ("lab", "http://user@127.0.0.1:47923"),
+            ("offer", "100.64.0.1:47924"),
+            ("root", "relative/root"),
+            ("eth_feed", "${FEED"),
+            ("extra", "x"),
+        ] {
+            assert!(with(field, value).is_err(), "{field} = {value}");
+        }
+        let mut other: serde_json::Value = serde_json::from_str(DEVNET).unwrap();
+        other["schema"] = "dreggfi-network/0".into();
+        assert!(Upstreams::parse(&other.to_string(), &|_| None).is_err());
+    }
+
+    #[test]
+    fn a_described_network_serves_its_site_and_forwards_to_its_relay() {
+        let root = tempfile::tempdir().unwrap();
+        let base = root.path().canonicalize().unwrap();
+        fs::create_dir(base.join("web")).unwrap();
+        fs::write(base.join("web/index.html"), "site").unwrap();
+        let body = br#"{"network":"local"}"#;
+        let (wallet, relay) = once(
+            format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len())
+                .into_bytes()
+                .into_iter()
+                .chain(body.iter().copied())
+                .collect(),
+        );
+        let to = Upstreams::parse(LOCAL, &|name| match name {
+            "FI_WEB_ROOT" => base.to_str().map(str::to_owned),
+            "RUN" => base.to_str().map(str::to_owned),
+            _ => None,
+        })
+        .map(|to| Upstreams { wallet, ..to })
+        .unwrap();
+        let get = |target: &str| {
+            let mut reply = route(
+                &to,
+                &agent(),
+                &Request {
+                    method: "GET".into(),
+                    target: target.into(),
+                    content_type: String::new(),
+                    body: Vec::new(),
+                },
+            );
+            let mut data = String::new();
+            reply.body.read_to_string(&mut data).unwrap();
+            (reply.status, data)
+        };
+        assert_eq!(get("/"), (200, "site".into()));
+        assert_eq!(get("/v1/status"), (200, r#"{"network":"local"}"#.into()));
+        assert!(relay.join().unwrap().0.starts_with("GET /v1/status "));
+        // No snapshot has been written under this run directory.
+        assert_eq!(get("/v1/eth/activity").0, 503);
     }
 
     #[test]
@@ -412,7 +607,7 @@ mod tests {
         let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         dispatch(
             listener.accept().unwrap().0,
-            Gateway::Public(agent()),
+            Gateway::Public(Arc::new(deployed()), agent()),
             Arc::new(Semaphore::new(0)),
         )
         .unwrap();
@@ -424,8 +619,9 @@ mod tests {
 
     #[test]
     fn lab_and_settlement_routes_are_exact() {
+        let to = deployed();
         for route in ["catalog", "market/run", "projection/run", "tab/run"] {
-            assert_eq!(upstream("GET", &format!("/v1/lab/{route}?v=1")).0, LAB);
+            assert_eq!(upstream(&to, "GET", &format!("/v1/lab/{route}?v=1")).0, to.lab);
         }
         for route in [
             "/v1/lab/naming/register",
@@ -435,13 +631,13 @@ mod tests {
             "/v1/lab/tab/run-extra",
             "/v1/swap?next=/v1/lab/market/run",
         ] {
-            assert_eq!(upstream("GET", route).0, WALLET);
+            assert_eq!(upstream(&to, "GET", route).0, to.wallet);
         }
         for route in ["/v1/relay/joinsplit", "/v1/intent/swap?now=true"] {
-            assert_eq!(upstream("POST", route).1.as_secs(), 900);
-            assert_eq!(upstream("GET", route).1.as_secs(), 180);
+            assert_eq!(upstream(&to, "POST", route).1.as_secs(), 900);
+            assert_eq!(upstream(&to, "GET", route).1.as_secs(), 180);
         }
-        assert_eq!(upstream("POST", "/v1/intent/swap-extra").1.as_secs(), 180);
+        assert_eq!(upstream(&to, "POST", "/v1/intent/swap-extra").1.as_secs(), 180);
     }
 
     #[test]
@@ -505,16 +701,20 @@ mod tests {
 
     #[test]
     fn worker_routes_and_unavailable_fallback() {
+        let to = deployed();
         assert_eq!(
-            monitor("/v1/inference/offer?ignored=true"),
-            Some((OFFER, true))
+            monitor(&to, "/v1/inference/offer?ignored=true"),
+            Some((to.offer.as_str(), true))
         );
         assert_eq!(
-            monitor("/v1/eth/inference/offer?ignored=true"),
-            Some((ETH_OFFER, true))
+            monitor(&to, "/v1/eth/inference/offer?ignored=true"),
+            Some((to.eth_offer.as_str(), true))
         );
-        assert_eq!(monitor("/v1/inference/status"), Some((STATUS, false)));
-        assert_eq!(monitor("/v1/eth/inference/offer-extra"), None);
+        assert_eq!(
+            monitor(&to, "/v1/inference/status"),
+            Some((to.status.as_str(), false))
+        );
+        assert_eq!(monitor(&to, "/v1/eth/inference/offer-extra"), None);
         for (code, content, offer, expected) in [
             (200, "{}".into(), true, "{}"),
             (
