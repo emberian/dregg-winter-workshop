@@ -19,8 +19,9 @@ the number.
   this next state and this token. A step proof (`clear_infer::Model::verify_step`) is of one
   such claim; the states are public, or named by their digests.
 * `BlockClaim.holds`: these `n` tokens are `session` of this prompt and these draws. A block
-  proof (`clear_infer::Model::verify_block`) is a proof that the unrolled program `blockProg`
-  outputs the tokens; `inferChecks` compares that program with `session` on the emitted run.
+  proof (`clear_infer::Model::verify_block`) is one proof over the step's circuit instanced at
+  every position, each instance reading the state and one-hot token the one before it output:
+  the wiring `linked` states.
 * `claims_give_session`: a receiver that checked one step claim per position, each fed the
   state and (after the prompt) the token of the one before, holds the session's tokens.
 
@@ -66,12 +67,9 @@ def chain (s : Step) (run : List Int → List Int) (invT : Int) (prompt : List N
       let sampled : Nat := match outs.find? (fun o => o.1 == "tok") with
         | some o => (o.2.headD 0).toNat
         | none => 0
-      (outs.filter (fun o => o.1 != "tok"), sampled, if k ≤ t + 1 then toks ++ [sampled] else toks))
+      (outs.filter (fun o => o.1.startsWith "state:"), sampled, if k ≤ t + 1 then toks ++ [sampled] else toks))
     ([], 0, [])
   go.2.2
-
-def blockInputs (cfg : Cfg) (invT : Int) (prompt : List Nat) (draws : List Int) : List Int :=
-  invT :: (prompt.flatMap (oneHot cfg.vocab)) ++ draws
 
 /-- The step function of a model on a token, position, draw and state: the next state by
 segment, and the sampled token. -/
@@ -81,7 +79,7 @@ def stepFn (s : Step) (invT : Int) (tok pos : Nat) (draw : Int) (state : List (S
   let sampled : Nat := match outs.find? (fun o => o.1 == "tok") with
     | some o => (o.2.headD 0).toNat
     | none => 0
-  (outs.filter (fun o => o.1 != "tok"), sampled)
+  (outs.filter (fun o => o.1.startsWith "state:"), sampled)
 
 /-- The canonical generation: the tokens sampled after a prompt, one per draw. -/
 def session (s : Step) (invT : Int) (prompt : List Nat) (draws : List Int) : List Nat :=

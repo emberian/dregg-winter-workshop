@@ -3,13 +3,13 @@ import Dsig.Infer.Emit
 /-! `infer-emit [--check] [WORKSPACE_ROOT]`
 
 Writes `crates/dsig-hypergraph/descriptors/clear_infer_nano.dsig.cbor`
-(`Dsig.Infer.inferBundle Cfg.nano`, the step circuit and a block of two prompt tokens and three
+(`Dsig.Infer.inferBundle Cfg.nano`, with a known-answer session of two prompt tokens and three
 sampled tokens) and prints its size, pin and census. With `--check` nothing is written: the file
 on disk must be the bytes that would be emitted.
 
-`infer-emit --cfg (nano|nano16|small|tiny) OUT [K N]` writes the bundle of another stack to `OUT` for
-measurement; it is not a pinned artifact. `infer-emit --census (nano|nano16|small|tiny)` prints the size
-of one step of a stack without writing anything. -/
+`infer-emit --cfg (nano|nano16|small|tiny) OUT [K N]` streams the model file of another stack to
+`OUT` for measurement; it is not a pinned artifact. `infer-emit --census (nano|nano16|small|tiny)`
+prints the size of one step's flat circuit without writing anything. -/
 
 open Dsig.Infer
 
@@ -22,36 +22,30 @@ def cfgOf : String → Option Cfg
   | "tiny" => some Cfg.tiny
   | _ => none
 
-def emitTo (path : System.FilePath) (b : Bundle) (check : Bool) (pin : Bool := true) : IO UInt32 := do
-  for (name, ok) in b.checks do
-    IO.eprintln s!"check: {name}: {ok}"
-  match bundleBytes b pin with
-  | .error err =>
-    IO.eprintln s!"infer-emit: {err}"
+def refuse (b : Bundle) : IO Bool := do
+  match b.failure with
+  | some name =>
+    IO.eprintln s!"infer-emit: {name} fails"
     for line in b.report do IO.eprintln line
-    return 1
-  | .ok (bytes, pin) =>
-    if check then
-      let onDisk ← (some <$> IO.FS.readBinFile path) <|> pure none
-      unless onDisk == some bytes do
-        IO.eprintln s!"infer-emit: {path} is not the Lean-emitted artifact"
-        return 1
-    else
-      if let some dir := path.parent then IO.FS.createDirAll dir
-      IO.FS.writeBinFile path bytes
-    IO.println s!"{path.fileName.getD ""}\tcbor_bytes={bytes.size}\tcbor_pin={pin}"
-    for line in b.report do IO.println line
-    return 0
+    pure true
+  | none => pure false
 
 def main (args : List String) : IO UInt32 := do
   match args with
   | "--cfg" :: name :: out :: rest =>
-    match cfgOf name with
-    | some cfg =>
-      let k := (rest.head?.bind String.toNat?).getD 2
-      let n := ((rest.drop 1).head?.bind String.toNat?).getD 3
-      emitTo ⟨out⟩ (inferBundle cfg nanoSeed k n) false (pin := false)
-    | none => IO.eprintln s!"infer-emit: no stack named {name}" *> pure 2
+    let some cfg := cfgOf name | IO.eprintln s!"infer-emit: no stack named {name}" *> pure 2
+    let k := (rest.head?.bind String.toNat?).getD 2
+    let n := ((rest.drop 1).head?.bind String.toNat?).getD 3
+    let b := inferBundle cfg nanoSeed k n false
+    if ← refuse b then return 1
+    let h ← IO.FS.Handle.mk ⟨out⟩ .write
+    let size ← IO.mkRef 0
+    writeModel b fun chunk => do
+      h.write chunk
+      size.modify (· + chunk.size)
+    IO.println s!"{out}\tcbor_bytes={← size.get}"
+    for line in b.report do IO.println line
+    return 0
   | ["--census", name] =>
     match cfgOf name with
     | some cfg => IO.println (census cfg nanoSeed) *> pure 0
@@ -64,5 +58,17 @@ def main (args : List String) : IO UInt32 := do
     unless ← (root / "crates" / "dsig-hypergraph").isDir do
       IO.eprintln s!"infer-emit: {root} is not the workspace root (no crates/dsig-hypergraph)"
       return 2
-    emitTo (root / "crates" / "dsig-hypergraph" / "descriptors" / "clear_infer_nano.dsig.cbor")
-      (inferBundle Cfg.nano nanoSeed 2 3) check
+    let path := root / "crates" / "dsig-hypergraph" / "descriptors" / "clear_infer_nano.dsig.cbor"
+    let b := inferBundle Cfg.nano nanoSeed 2 3 true
+    if ← refuse b then return 1
+    let (bytes, pin) ← bundleBytes b
+    if check then
+      let onDisk ← (some <$> IO.FS.readBinFile path) <|> pure none
+      unless onDisk == some bytes do
+        IO.eprintln s!"infer-emit: {path} is not the Lean-emitted artifact"
+        return 1
+    else
+      IO.FS.writeBinFile path bytes
+    IO.println s!"clear_infer_nano.dsig.cbor\tcbor_bytes={bytes.size}\tcbor_pin={pin}"
+    for line in b.report do IO.println line
+    return 0

@@ -244,7 +244,7 @@ pub(crate) fn encode_hg_dcbor(g: &OpenHypergraph) -> Vec<u8> {
 }
 
 /// `[tag, fields..]` as `Dsig.Hypergraph.encodeOp` writes it.
-fn op_of(c: &Cbor) -> Result<Op, LoadError> {
+pub(crate) fn op_of(c: &Cbor) -> Result<Op, LoadError> {
     let xs = array(c)?;
     let (tag, rest) = xs.split_first().ok_or(LoadError::Shape)?;
     let fits = |n: u64| n < (1 << 32);
@@ -282,6 +282,25 @@ fn op_of(c: &Cbor) -> Result<Op, LoadError> {
 
 const KEYS: [&str; 10] =
     ["ops", "wires", "inputs", "params", "outputs", "s_wires", "t_wires", "version", "s_offsets", "t_offsets"];
+
+/// A hypergraph from its CSR arrays, where several edges may read one range of `params` (one
+/// table, many lookups); refused unless it passes `validate`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn hypergraph_of_csr(
+    wires: Vec<Sort>,
+    ops: Vec<Op>,
+    s_offsets: Vec<u32>,
+    s_wires: Vec<WireId>,
+    t_offsets: Vec<u32>,
+    t_wires: Vec<WireId>,
+    inputs: Vec<WireId>,
+    outputs: Vec<WireId>,
+    params: Vec<Fp>,
+) -> Result<OpenHypergraph, HgError> {
+    let g = OpenHypergraph { wires, ops, s_offsets, s_wires, t_offsets, t_wires, inputs, outputs, params };
+    g.validate()?;
+    Ok(g)
+}
 
 /// A hypergraph from its netlist: wire sorts, edges `(op, payload, sources, targets)` in list
 /// order with each payload of its op's length at the offset its op names; refused unless it

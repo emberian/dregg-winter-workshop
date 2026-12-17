@@ -34,7 +34,7 @@ set_option autoImplicit false
 inductive Instr where
   | input (lo hi : Int)
   | const (c : Int)
-  | matvec (rows cols : Nat) (m : List Int) (srcs : List Nat)
+  | matvec (rows cols : Nat) (m : Array Int) (srcs : Array Nat)
   | mul (a b : Nat)
   | shr (a s w : Nat)
   | clamp (a : Nat) (lo : Int) (n k : Nat)
@@ -42,12 +42,12 @@ inductive Instr where
   | isqrt (a k : Nat)
   | divf (a b w k : Nat)
   | sel (f a b : Nat)
-  deriving Repr, DecidableEq, Inhabited
+  deriving Repr, DecidableEq, Inhabited, Hashable
 
 structure Prog where
-  tables : List (List Int)
-  code : List Instr
-  outs : List Nat
+  tables : Array (Array Int)
+  code : Array Instr
+  outs : Array Nat
   deriving Repr
 
 /-- Registers an instruction defines. -/
@@ -55,14 +55,12 @@ def Instr.width : Instr → Nat
   | .matvec r _ _ _ => r
   | _ => 1
 
-def dot : List Int → List Int → Int
-  | m :: ms, x :: xs => m * x + dot ms xs
-  | _, _ => 0
-
-/-- The first `r` rows of a row-major matrix with `c` columns. -/
-def matRows (c : Nat) : Nat → List Int → List (List Int)
-  | 0, _ => []
-  | r + 1, m => m.take c :: matRows c r (m.drop c)
+/-- Row `i` of the row-major matrix `m` with `c` columns, times the registers `srcs`. -/
+def rowDot (m : Array Int) (c i : Nat) (srcs : Array Nat) (reg : Array Int) : Int := Id.run do
+  let mut acc : Int := 0
+  for j in [0:c] do
+    acc := acc + m.getD (i * c + j) 0 * reg.getD (srcs.getD j 0) 0
+  return acc
 
 /-- `⌊√n⌋` for `n < 4^bits`, most significant bit first. -/
 def floorSqrtGo (n : Nat) : Nat → Nat → Nat
@@ -73,34 +71,59 @@ def floorSqrt (n : Nat) : Nat := floorSqrtGo n 32 0
 
 def clampInt (lo hi x : Int) : Int := if x < lo then lo else if hi < x then hi else x
 
-/-- One instruction: the registers it appends and the inputs left. -/
-def Instr.exec (tabs : List (List Int)) (reg : Array Int) (ins : List Int) : Instr → Array Int × List Int
-  | .input _ _ => (reg.push (ins.headD 0), ins.tail)
-  | .const c => (reg.push c, ins)
-  | .matvec r c m srcs =>
-    let xs := srcs.map fun a => reg.getD a 0
-    (reg ++ ((matRows c r m).map fun row => dot row xs).toArray, ins)
-  | .mul a b => (reg.push (reg.getD a 0 * reg.getD b 0), ins)
-  | .shr a s _ => (reg.push (reg.getD a 0 / 2 ^ s), ins)
-  | .clamp a lo n _ => (reg.push (clampInt lo (lo + 2 ^ n - 1) (reg.getD a 0)), ins)
-  | .lut t a => (reg.push ((tabs.getD t []).getD (reg.getD a 0).toNat 0), ins)
-  | .isqrt a _ => (reg.push (floorSqrt (reg.getD a 0).toNat : Nat), ins)
-  | .divf a b _ _ => (reg.push (reg.getD a 0 / reg.getD b 0), ins)
-  | .sel f a b => (reg.push (reg.getD b 0 + reg.getD f 0 * (reg.getD a 0 - reg.getD b 0)), ins)
+def Instr.isInput : Instr → Bool
+  | .input _ _ => true
+  | _ => false
 
-def execAll (tabs : List (List Int)) : List Instr → Array Int → List Int → Array Int
-  | [], reg, _ => reg
-  | i :: is, reg, ins =>
-    let r := i.exec tabs reg ins
-    execAll tabs is r.1 r.2
+/-- One instruction: the registers with the ones it defines appended. `cur` is the number of
+public inputs already read. The register array is extended in place: every value it reads is
+computed before the array is touched. -/
+def Instr.exec (tabs : Array (Array Int)) (ins : Array Int) (cur : Nat) (reg : Array Int) : Instr → Array Int
+  | .input _ _ => reg.push (ins.getD cur 0)
+  | .const c => reg.push c
+  | .matvec r c m srcs =>
+    if r = 1 then
+      let v := rowDot m c 0 srcs reg
+      reg.push v
+    else
+      let rows := Array.ofFn (n := r) fun i => rowDot m c i.val srcs reg
+      reg ++ rows
+  | .mul a b =>
+    let v := reg.getD a 0 * reg.getD b 0
+    reg.push v
+  | .shr a s _ =>
+    let v := reg.getD a 0 / 2 ^ s
+    reg.push v
+  | .clamp a lo n _ =>
+    let v := clampInt lo (lo + 2 ^ n - 1) (reg.getD a 0)
+    reg.push v
+  | .lut t a =>
+    let v := (tabs.getD t #[]).getD (reg.getD a 0).toNat 0
+    reg.push v
+  | .isqrt a _ =>
+    let v : Int := (floorSqrt (reg.getD a 0).toNat : Nat)
+    reg.push v
+  | .divf a b _ _ =>
+    let v := reg.getD a 0 / reg.getD b 0
+    reg.push v
+  | .sel f a b =>
+    let v := reg.getD b 0 + reg.getD f 0 * (reg.getD a 0 - reg.getD b 0)
+    reg.push v
 
 /-- Every register of a run on the public inputs `ins`. -/
-def Prog.regs (p : Prog) (ins : List Int) : Array Int := execAll p.tables p.code #[] ins
+def Prog.regs (p : Prog) (ins : List Int) : Array Int := Id.run do
+  let inputs := ins.toArray
+  let mut reg : Array Int := Array.mkEmpty p.code.size
+  let mut cur := 0
+  for i in p.code do
+    reg := i.exec p.tables inputs cur reg
+    if i.isInput then cur := cur + 1
+  return reg
 
 /-- **The canonical computation.** -/
 def Prog.run (p : Prog) (ins : List Int) : List Int :=
   let regs := p.regs ins
-  p.outs.map fun r => regs.getD r 0
+  p.outs.toList.map fun r => regs.getD r 0
 
 /-! ## Interval analysis -/
 
@@ -115,89 +138,103 @@ def scaleBnd (c : Int) (b : Bnd) : Bnd := if 0 ≤ c then (c * b.1, c * b.2) els
 
 def addBnd (a b : Bnd) : Bnd := (a.1 + b.1, a.2 + b.2)
 
-def rowBnd : List Int → List Bnd → Bnd
-  | m :: ms, b :: bs => addBnd (scaleBnd m b) (rowBnd ms bs)
-  | _, _ => (0, 0)
+/-- The interval of row `i` of `m` times registers with the intervals `b`. -/
+def rowBnd (m : Array Int) (c i : Nat) (srcs : Array Nat) (b : Array Bnd) : Bnd := Id.run do
+  let mut acc : Bnd := (0, 0)
+  for j in [0:c] do
+    acc := addBnd acc (scaleBnd (m.getD (i * c + j) 0) (b.getD (srcs.getD j 0) (0, 0)))
+  return acc
 
 def mulBnd (a b : Bnd) : Bnd :=
-  let c := [a.1 * b.1, a.1 * b.2, a.2 * b.1, a.2 * b.2]
-  (c.foldl min (a.1 * b.1), c.foldl max (a.1 * b.1))
+  let p1 := a.1 * b.1
+  let p2 := a.1 * b.2
+  let p3 := a.2 * b.1
+  let p4 := a.2 * b.2
+  (min (min p1 p2) (min p3 p4), max (max p1 p2) (max p3 p4))
 
 /-- The interval of `x * x`. -/
 def sqBnd (a : Bnd) : Bnd :=
   (if a.1 ≤ 0 ∧ 0 ≤ a.2 then 0 else min (a.1 * a.1) (a.2 * a.2), max (a.1 * a.1) (a.2 * a.2))
 
-def listMin (xs : List Int) : Int := xs.foldl min (xs.headD 0)
-def listMax (xs : List Int) : Int := xs.foldl max (xs.headD 0)
+/-- What the analysis reads of a table: its length, its least and greatest entries, and whether
+it has between `1` and `2^16` entries, all within `limit`. Computed once per table. -/
+structure TabInfo where
+  len : Nat
+  lo : Int
+  hi : Int
+  ok : Bool
+  deriving Repr, Inhabited
+
+def tabInfo (t : Array Int) : TabInfo :=
+  { len := t.size
+    lo := t.foldl min (t.getD 0 0)
+    hi := t.foldl max (t.getD 0 0)
+    ok := 0 < t.size && t.size ≤ 2 ^ 16 && t.all fun v => inLimit (v, v) }
 
 /-- The intervals of the registers an instruction defines, or `none` when the instruction's
 static requirements fail. -/
-def Instr.bounds (tabs : List (List Int)) (b : Array Bnd) : Instr → Option (List Bnd)
-  | .input lo hi => if inLimit (lo, hi) then some [(lo, hi)] else none
-  | .const c => if inLimit (c, c) then some [(c, c)] else none
+def Instr.bounds (tabs : Array TabInfo) (b : Array Bnd) : Instr → Option (Array Bnd)
+  | .input lo hi => if inLimit (lo, hi) then some #[(lo, hi)] else none
+  | .const c => if inLimit (c, c) then some #[(c, c)] else none
   | .matvec r c m srcs =>
-    if m.length = r * c ∧ srcs.length = c ∧ srcs.all (· < b.size) then
-      let bs := srcs.map fun a => b.getD a (0, 0)
-      let rows := (matRows c r m).map fun row => rowBnd row bs
+    if m.size = r * c ∧ srcs.size = c ∧ srcs.all (· < b.size) then
+      let rows := (Array.range r).map fun i => rowBnd m c i srcs b
       if rows.all inLimit then some rows else none
     else none
   | .mul x y =>
     if x < b.size ∧ y < b.size then
       let r := if x = y then sqBnd (b.getD x (0, 0)) else mulBnd (b.getD x (0, 0)) (b.getD y (0, 0))
-      if inLimit r then some [r] else none
+      if inLimit r then some #[r] else none
     else none
   | .shr a s w =>
     if a < b.size ∧ 1 ≤ w ∧ 8 * w + s ≤ 58 then
       let ab := b.getD a (0, 0)
       let r : Bnd := (ab.1 / 2 ^ s, ab.2 / 2 ^ s)
-      if -(2 ^ (8 * w - 1) : Int) ≤ r.1 ∧ r.2 < 2 ^ (8 * w - 1) then some [r] else none
+      if -(2 ^ (8 * w - 1) : Int) ≤ r.1 ∧ r.2 < 2 ^ (8 * w - 1) then some #[r] else none
     else none
   | .clamp a lo n k =>
     if a < b.size ∧ 1 ≤ n ∧ n ≤ 56 ∧ 1 ≤ k ∧ k ≤ 7 then
       let ab := b.getD a (0, 0)
       let hi := lo + 2 ^ n - 1
-      if inLimit (lo, hi) ∧ ab.2 - hi ≤ 2 ^ (8 * k) ∧ lo - ab.1 ≤ 2 ^ (8 * k) then some [(lo, hi)] else none
+      if inLimit (lo, hi) ∧ ab.2 - hi ≤ 2 ^ (8 * k) ∧ lo - ab.1 ≤ 2 ^ (8 * k) then some #[(lo, hi)] else none
     else none
   | .lut t a =>
-    if a < b.size ∧ t < tabs.length then
+    if a < b.size ∧ t < tabs.size then
       let ab := b.getD a (0, 0)
-      let tb := tabs.getD t []
-      if 0 ≤ ab.1 ∧ ab.2 < tb.length ∧ 0 < tb.length ∧ tb.length ≤ 2 ^ 16 ∧ tb.all (fun v => inLimit (v, v)) then
-        some [(listMin tb, listMax tb)]
-      else none
+      let tb := tabs.getD t default
+      if 0 ≤ ab.1 ∧ ab.2 < tb.len ∧ tb.ok then some #[(tb.lo, tb.hi)] else none
     else none
   | .isqrt a k =>
     if a < b.size ∧ 1 ≤ k ∧ k ≤ 3 then
       let ab := b.getD a (0, 0)
-      if 0 ≤ ab.1 ∧ ab.2 < 2 ^ (16 * k) then some [((floorSqrt ab.1.toNat : Nat), (floorSqrt ab.2.toNat : Nat))] else none
+      if 0 ≤ ab.1 ∧ ab.2 < 2 ^ (16 * k) then some #[((floorSqrt ab.1.toNat : Nat), (floorSqrt ab.2.toNat : Nat))] else none
     else none
   | .divf x y w k =>
     if x < b.size ∧ y < b.size ∧ 1 ≤ w ∧ 1 ≤ k ∧ 8 * w + 8 * k ≤ 58 then
       let xb := b.getD x (0, 0)
       let yb := b.getD y (0, 0)
       if 0 ≤ xb.1 ∧ 1 ≤ yb.1 ∧ yb.2 ≤ 2 ^ (8 * k) ∧ xb.2 / yb.1 < 2 ^ (8 * w) then
-        some [(xb.1 / yb.2, xb.2 / yb.1)]
+        some #[(xb.1 / yb.2, xb.2 / yb.1)]
       else none
     else none
-
   | .sel f x y =>
     if f < b.size ∧ x < b.size ∧ y < b.size then
       let fb := b.getD f (0, 0)
       let xb := b.getD x (0, 0)
       let yb := b.getD y (0, 0)
-      if 0 ≤ fb.1 ∧ fb.2 ≤ 1 ∧ inLimit (xb.1 - yb.2, xb.2 - yb.1) then some [(min xb.1 yb.1, max xb.2 yb.2)]
+      if 0 ≤ fb.1 ∧ fb.2 ≤ 1 ∧ inLimit (xb.1 - yb.2, xb.2 - yb.1) then some #[(min xb.1 yb.1, max xb.2 yb.2)]
       else none
     else none
 
-def boundsAll (tabs : List (List Int)) : List Instr → Array Bnd → Option (Array Bnd)
-  | [], b => some b
-  | i :: is, b =>
-    match i.bounds tabs b with
-    | some bs => boundsAll tabs is (b ++ bs.toArray)
-    | none => none
-
 /-- The interval of every register, when every instruction's static requirements hold. -/
-def Prog.bounds (p : Prog) : Option (Array Bnd) := boundsAll p.tables p.code #[]
+def Prog.bounds (p : Prog) : Option (Array Bnd) := Id.run do
+  let tabs := p.tables.map tabInfo
+  let mut b : Array Bnd := Array.mkEmpty p.code.size
+  for i in p.code do
+    match i.bounds tabs b with
+    | some bs => b := b ++ bs
+    | none => return none
+  return some b
 
 /-- The program passes the interval analysis and its outputs are registers. -/
 def Prog.ok (p : Prog) : Bool :=
@@ -207,7 +244,7 @@ def Prog.ok (p : Prog) : Bool :=
 
 /-- The declared intervals of the public inputs, in order. -/
 def Prog.inputBounds (p : Prog) : List Bnd :=
-  p.code.filterMap fun
+  p.code.toList.filterMap fun
     | .input lo hi => some (lo, hi)
     | _ => none
 
