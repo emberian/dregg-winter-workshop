@@ -11,8 +11,26 @@
 //! ```sh
 //! DSIG_THREADS=4 RAYON_NUM_THREADS=4 cargo test --locked -p panzk-zkvm --test cycle_tab -- --nocapture
 //! ```
+//!
+//! `tab_escrow_batch_capacity` puts several calls in one step. The unrolled
+//! row is the earlier form, one flat circuit of chained copies (83b4437cd,
+//! Mac, `DSIG_THREADS=4`). The lane rows register the template once over
+//! lanes (`Program::repeated`, `PanZk.Zkvm.CycleLanes.step_iff`); they come
+//! from the integrator gate `sp-lanes panzk-zkvm test:cycle_tab
+//! tab_escrow_batch_capacity` on hbox and are pending.
+//!
+//! | form     | calls | words   | rows    | terms     | prove  | verify | receipt   | peak RSS |
+//! |----------|-------|---------|---------|-----------|--------|--------|-----------|----------|
+//! | unrolled | 1     | 15,836  | 15,796  | 77,114    | 3.1 s  | 0.1 s  | 324-328 KB| 6.2 GiB  |
+//! | unrolled | 33    | 522,332 | 521,268 | 2,544,762 | 42.6 s | 1.95 s | 326,448 B | 6.2 GiB  |
+//! | lanes    | 1     |         |         |           |        |        |           |          |
+//! | lanes    | 8     |         |         |           |        |        |           |          |
+//! | lanes    | 32    |         |         |           |        |        |           |          |
+//!
+//! In the lane form one call has 15,836 words in a 2^14-word lane, so 32
+//! calls fill the 2^25-bit work segment (33 fitted unrolled).
 use dsig_sheetpan::StepError;
-use dsig_sheetpan::transition::join::prefix::{FoldProfile, Start};
+use dsig_sheetpan::transition::join::prefix::Start;
 use dsig_sheetpan::transition::join::{Graph, Node, Source};
 use dsig_sheetpan::transition::{Lane, State, Transition};
 use panzk_zkvm::bushel_host::{
@@ -74,8 +92,7 @@ fn tab_escrow_cycle() {
     let graph = Graph::new(&relation, &nodes)
         .unwrap()
         .bridge()
-        .unwrap()
-        .with_fold_profile(FoldProfile::ThreeStage);
+        .unwrap();
     let (_, bridge) = graph.prove(&[&first, &second], [31; 32]).unwrap();
     let folded = graph.fold_join(tip, &bridge, [43; 32]).unwrap();
     let projected = graph
@@ -129,7 +146,8 @@ fn tab_escrow_cycle() {
         let witness = step.witness(&given).unwrap();
         let t = Instant::now();
         let receipt = cycle
-            .advance(count(n as u64),
+            .advance(
+                count(n as u64),
                 receipts.last().unwrap(),
                 &witness,
                 [51 + n as u8; 32],
@@ -232,24 +250,38 @@ fn tab_escrow_cycle() {
     );
 }
 
-/// Capacity measurement: `TAB_COPIES` escrow calls (default 33, which fills
-/// the largest work segment of 2^19 words) in one cycle step.
+// Peak resident memory since the last call, where the kernel reports it
+// (Linux: VmHWM, reset through clear_refs). None elsewhere.
+fn peak_since_last() -> Option<u64> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    let kb = status
+        .lines()
+        .find_map(|l| l.strip_prefix("VmHWM:"))?
+        .trim()
+        .trim_end_matches(" kB")
+        .parse::<u64>()
+        .ok()?;
+    std::fs::write("/proc/self/clear_refs", "5").ok()?;
+    Some(kb)
+}
+
+/// Capacity measurement: escrow calls in one cycle step, for each count in
+/// `PANZK_TAB_COPIES` (comma-separated, default 1,8,32). 32 calls fill the
+/// largest work segment: 2^14 words per call times 2^5 lanes.
 ///
 /// ```sh
-/// TAB_COPIES=33 DSIG_THREADS=4 RAYON_NUM_THREADS=4 cargo test --locked -p panzk-zkvm --test cycle_tab -- --nocapture --ignored tab_escrow_batch_capacity
+/// PANZK_TAB_COPIES=1,8,32 DSIG_THREADS=4 RAYON_NUM_THREADS=4 cargo test --locked -p panzk-zkvm --test cycle_tab -- --nocapture --ignored tab_escrow_batch_capacity
 /// ```
 ///
-/// Measured at 33 copies: 522,332 words, 521,268 rows, 2,544,762 terms, 363
-/// published words in 24 digest blocks. Registration 1.4 s, witness 5 ms,
-/// one step 42.6 s, verification 1.95 s, receipt 326,448 bytes, peak RSS
-/// 6.2 GiB. The receipt does not grow. Proving and the receiver's evaluation
-/// of the registered polynomial grow with the number of rows.
+/// Each count prints its registration, one step's proving and verification
+/// time, the receipt bytes and, on Linux, the peak resident memory of that
+/// count alone.
 #[test]
 #[ignore = "capacity measurement"]
 fn tab_escrow_batch_capacity() {
-    let copies: usize = std::env::var("TAB_COPIES")
+    let counts: Vec<usize> = std::env::var("PANZK_TAB_COPIES")
         .ok()
-        .map_or(33, |v| v.parse().unwrap());
+        .map_or(vec![1, 8, 32], |v| v.split(',').map(|c| c.parse().unwrap()).collect());
     let relation = Transition::from_lean_wprg(MIX, 3).unwrap();
     let (mid, first) = seal(&relation, INITIAL, [1, 2, 3], 1);
     let (tip, second) = seal(&relation, mid, [4, 5, 6], 2);
@@ -266,8 +298,7 @@ fn tab_escrow_batch_capacity() {
     let graph = Graph::new(&relation, &nodes)
         .unwrap()
         .bridge()
-        .unwrap()
-        .with_fold_profile(FoldProfile::ThreeStage);
+        .unwrap();
     let (_, bridge) = graph.prove(&[&first, &second], [31; 32]).unwrap();
     let folded = graph.fold_join(tip, &bridge, [43; 32]).unwrap();
     let projected = graph
@@ -275,42 +306,55 @@ fn tab_escrow_batch_capacity() {
         .unwrap()
         .prove(tip, &folded, [79; 32])
         .unwrap();
+    eprintln!("anchor peak {:?} kB", peak_since_last());
     let state = vec![77, 1_000_000, 10, 100, 0, 0, PAYER, PAYEE];
-    let t = Instant::now();
-    let step = tab_steps(copies).unwrap();
-    let compiled = t.elapsed();
-    let t = Instant::now();
-    let cycle = graph
-        .register_cycle(step.program().clone(), Start::Constant(state.clone()))
-        .unwrap();
-    eprintln!(
-        "copies={copies} program {:?}; witness compiler {compiled:?}; registered in {:?}; dimensions={:?} links={:?}; free hash rows={} free table bits={}",
-        cycle.program().capacity(),
-        t.elapsed(),
-        cycle.dimensions(),
-        cycle.link_dimensions(),
-        cycle.free_hash_instances(),
-        cycle.free_table_bits()
-    );
-    let base = cycle.begin(tip, &projected, [50; 32]).unwrap();
-    let mut given = state.clone();
-    for i in 0..copies as u64 {
-        given.extend([0, 10 * (i + 1), PAYEE, PAYER, 0, 1_000_000, 3]);
+    let one = tab_step().unwrap();
+    for copies in counts {
+        // The calls, each solved from the state the previous call leaves.
+        let mut traces = vec![];
+        let mut cursor = state.clone();
+        for i in 0..copies as u64 {
+            let given: Vec<u64> = cursor
+                .iter()
+                .copied()
+                .chain([0, 10 * (i + 1), PAYEE, PAYER, 0, 1_000_000, 3])
+                .collect();
+            let w = one.witness(&given).unwrap();
+            cursor = one.program().state_of(&w);
+            traces.push(w);
+        }
+        let (program, witness) = (tab_steps(copies).unwrap().program().clone(), traces.concat());
+        let t = Instant::now();
+        let cycle = graph
+            .register_cycle(program, Start::Constant(state.clone()))
+            .unwrap();
+        let registered = t.elapsed();
+        let base = cycle.begin(tip, &projected, [50; 32]).unwrap();
+        let t = Instant::now();
+        let receipt = cycle.advance(count(0), &base, &witness, [51; 32]).unwrap();
+        let proved = t.elapsed();
+        let t = Instant::now();
+        let accepted = cycle.verify(count(1), &receipt).unwrap();
+        let verified = t.elapsed();
+        eprintln!(
+            "copies={copies} program {:?}; registered in {registered:?}; dimensions={:?} links={:?}; free hash rows={}; step {proved:?}, verification {verified:?}, receipt {} bytes, base {} bytes, peak {:?} kB",
+            cycle.program().capacity(),
+            cycle.dimensions(),
+            cycle.link_dimensions(),
+            cycle.free_hash_instances(),
+            receipt.len(),
+            base.len(),
+            peak_since_last()
+        );
+        assert_eq!(accepted.state, cursor, "settled through the last call");
+        assert_eq!(accepted.state[4], 10 * copies as u64);
+        // The statement is the one `copies` single steps reach.
+        let mut digest = [0; 4];
+        for w in &traces {
+            let p = one.program();
+            digest = p.digest(digest, &p.public_of(w), &p.state_of(w)).unwrap();
+        }
+        assert_eq!(accepted.digest, digest);
+        assert_eq!(accepted.public, one.program().public_of(traces.last().unwrap()));
     }
-    let t = Instant::now();
-    let witness = step.witness(&given).unwrap();
-    let solved = t.elapsed();
-    let t = Instant::now();
-    let receipt = cycle.advance(count(0), &base, &witness, [51; 32]).unwrap();
-    let proved = t.elapsed();
-    let t = Instant::now();
-    let accepted = cycle.verify(count(1), &receipt).unwrap();
-    eprintln!(
-        "witness {solved:?}, step {proved:?}, verification {:?}, receipt {} bytes, base {} bytes",
-        t.elapsed(),
-        receipt.len(),
-        base.len()
-    );
-    assert_eq!(accepted.state[4], 10 * copies as u64, "settled through the last call");
-    assert_eq!(accepted.public.len(), 11 * copies);
 }
