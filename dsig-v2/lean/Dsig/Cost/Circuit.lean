@@ -94,12 +94,15 @@ structure Prices where
 * commitment 0.133 µs per stride word per lane, the stride counting link words (`circuit-ir`,
   `dsig-slab` `56392896f`; held on escrow at 4,096 lanes: 1,124 / 574 µs a lane measured against
   1,090 / 545 for the slab and eliminated forms);
-* the table's opening by `Timing.openPs` at rate `1/8`, plus 3 µs a lane: against the measured
-  opening of TransferChecked's eliminated form (stride `2^7`, 4,096 lanes, 102.1 ms; model 97.6),
-  its lane form (stride `2^5`, 65,536 lanes, 508.8 ms; model 537.5) and escrow (`2^30` bits
-  2.86 s, model 2.74; `2^31` bits 4.91 s, model 5.46). The price per stride word that this
-  replaces fell with the stride (0.28 µs at `2^5`, 0.17 at `2^12`, 0.125 at `2^13`) because the
-  table's opening is mostly per data word (`Timing`: 389 cycles a data word);
+* the table's opening by `Timing.openPs` at rate `1/8`, plus 3 µs a lane. Fitted against
+  `circuit-ir`'s slab openings taken before the first stage's change (`ca708129f`), with the
+  opening fit of that time: TransferChecked's eliminated form (stride `2^7`, 4,096 lanes, 102.1 ms;
+  model then 97.6), its lane form (stride `2^5`, 65,536 lanes, 508.8 ms; 537.5), escrow (`2^30`
+  bits, 2.86 s; 2.74) and the slab form (`2^31` bits, 4.91 s; 5.46). At `Timing.runHead`'s opening
+  the same tables predict 67.9 ms, 364 ms, 1.07 s and 2.03 s: the slab openings at the current
+  first stage are not measured yet. The price per stride word this replaces fell with the stride
+  (0.28 µs at `2^5`, 0.17 at `2^12`, 0.125 at `2^13`) because the table's opening is a function of
+  the whole table;
 * 0.32 µs a word-AND row and 14 ns a linear term (`circuit-ir`; escrow measures 0.87x / 0.79x of
   these);
 * a link (`circuit-ir`'s bench at fixed stride `2^7`, 4,096 lanes, 0 / 4 / 28 / 83 ports): 3.2 µs a
@@ -216,11 +219,13 @@ def mulWord (n m : Nat) : MulInstance := ⟨n, m, [(64, 128)], [64]⟩
 
 `svmexec` (2026-12-17, 293619c36): 65,536 lanes of one lifted sBPF path, 180 words and 131 rows a
 lane, one link of 83 word ports, 151 µs a lane on one core: commitment 32, rows 46, links 11,
-opening 62 (an older link prover and opening). The prices predict 34.0 commitment, 41.9 rows, 44.6
-opening and 24.7 link: 145.2 µs a lane before the terms (not reported).
+opening 62 (an older link prover and opening). The prices predict 34.0 commitment, 41.9 rows, 19.1
+opening (at `Timing.runHead`'s opening) and 15.7 link: 110.8 µs a lane before the terms (not
+reported).
 
 `circuit-ir`'s escrow, eliminated form, 4,096 lanes of 3,665 rows and stride `2^12` (no links): the
-commitment 2.32 s and the opening 2.86 s measured; 2.23 s and 2.74 s here (`tableOpenPs`). -/
+commitment 2.32 s and the opening 2.86 s measured before `ca708129f`; 2.23 s and 1.07 s here
+(`tableOpenPs`, at the current opening). -/
 
 def svmexecLane : Shape :=
   { lanes := 65536, words := 180, rows := 131, terms := 0, verifierTerms := 0, links := 1,
@@ -228,12 +233,12 @@ def svmexecLane : Shape :=
 
 #guard stride 180 = 256
 #guard svmexecLane.tableVars = 30
-#guard proverPs circuitIr svmexecLane / svmexecLane.lanes / 100000 = 1452
+#guard proverPs circuitIr svmexecLane / svmexecLane.lanes / 100000 = 1107
 
 def escrowElim : Shape := { lanes := 4096, words := 3752, rows := 0, terms := 0, verifierTerms := 0 }
 
 #guard escrowElim.tableVars = 30
-#guard tableOpenPs circuitIr escrowElim / 10 ^ 10 = 273
+#guard tableOpenPs circuitIr escrowElim / 10 ^ 10 = 106
 
 -- Units: every price is picoseconds. `evmlift`'s block of 33.1M verifier terms reads in 1.22 s at
 -- 37 ns a term (the price once stood at 37 ps, a thousandfold slip `evmlift` found).
