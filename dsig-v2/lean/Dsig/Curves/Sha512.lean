@@ -75,6 +75,27 @@ def stAfter (H M : List W64) : Nat → List W64
 def compress (H M : List W64) : List W64 :=
   (List.range 8).map fun i => H.getD i 0 + (stAfter H M 80).getD i 0
 
+/-- The rounds over a schedule `ws` given once (`stAfter` reads `specW M r`, which rebuilds the
+whole schedule every round). -/
+def stAfterW (H ws : List W64) : Nat → List W64
+  | 0 => H
+  | r + 1 => roundSpec (stAfterW H ws r) (K.getD r 0) (ws.getD r 0)
+
+theorem stAfter_eq_W (H M : List W64) (r : Nat) : stAfter H M r = stAfterW H (schedN M 64) r := by
+  induction r with
+  | zero => rfl
+  | succ r ih => simp only [stAfter, stAfterW, ih, specW]
+
+/-- `compress` with the schedule and the 80 rounds computed once; compiled code runs this
+(`compress_eq_fast`). -/
+def compressFast (H M : List W64) : List W64 :=
+  let st := stAfterW H (schedN M 64) 80
+  (List.range 8).map fun i => H.getD i 0 + st.getD i 0
+
+@[csimp] theorem compress_eq_fast : @compress = @compressFast := by
+  funext H M
+  simp only [compress, compressFast, stAfter_eq_W]
+
 theorem ch_eq (e f g : W64) : ch e f g = (e &&& (f ^^^ g)) ^^^ g := by
   apply BitVec.eq_of_getLsbD_eq; intro i _
   simp only [ch, BitVec.getLsbD_xor, BitVec.getLsbD_and, BitVec.getLsbD_not]
