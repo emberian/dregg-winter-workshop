@@ -73,8 +73,6 @@ pub enum Pool5PoiError {
     /// The two association statements of one receipt name different depths, scopes or roots, or
     /// the receipt is not a two-member batch under the pool's association key.
     AssociationPairMismatch,
-    /// The Lean `SLBC` did not lower to the SBF verifier's form, or a trace did not extend.
-    SbfLowering,
     /// The SBF verifier's host check refused the receipt with this code.
     SbfVerify(u32),
 }
@@ -754,29 +752,16 @@ pub fn verify_poi_uniform(
     Ok(())
 }
 
-type CachedSbfVk = OnceLock<(Vec<u8>, [u8; 32])>;
-static POI_SBF_VK: [CachedSbfVk; 3] = [CachedSbfVk::new(), CachedSbfVk::new(), CachedSbfVk::new()];
-
-fn poi_slbc(depth: usize) -> Result<(usize, &'static [u8]), Pool5PoiError> {
-    match depth {
-        2 => Ok((0, POOL5_POI_D2_SLBC)),
-        6 => Ok((1, POOL5_POI_D6_SLBC)),
-        12 => Ok((2, POOL5_POI_D12_SLBC)),
-        other => Err(Pool5PoiError::UnsupportedDepth(other)),
-    }
-}
-
-/// The association circuit at `depth` (2, 6 or 12) lowered from its Lean `SLBC` for the
-/// `dsig_solana_sbf` verifier: `(vk_payload, native key digest)`. A pool pins the digest at
-/// initialisation (`InitPool5Args::association_vk_digest`) and its verifier key account holds the
-/// payload; `VERIFY_POOL5_ASSOCIATION` (`121`) accepts receipts under that key only.
+/// The association circuit at `depth` (2 or 6) as a key of the `dsig_solana_sbf` verifier:
+/// `(vk_payload, native key digest)` of the Lean `WPRG` with the Keccak bank unrolled
+/// (`dreggference_wire::pool5_association::pool5_association_sbf_vk`). Its words are the words of
+/// `pool5AssociationProofCircuit d`, so a trace from [`Pool5PoiWitness::build_statement_and_trace`]
+/// proves it as is. A pool pins the digest at initialisation
+/// (`InitPool5Args::association_vk_digest`); `VERIFY_POOL5_ASSOCIATION` (`121`) accepts receipts
+/// under that key only.
 pub fn pool5_association_sbf_vk(depth: usize) -> Result<(&'static [u8], [u8; 32]), Pool5PoiError> {
-    let (slot, slbc) = poi_slbc(depth)?;
-    let (payload, digest) = POI_SBF_VK[slot].get_or_init(|| {
-        dsig_solana_wire::prover::encode_slbc_vk_payload_for_sbf(slbc)
-            .expect("the Lean association circuit lowers for the SBF verifier")
-    });
-    Ok((payload.as_slice(), *digest))
+    dreggference_wire::pool5_association::pool5_association_sbf_vk(depth)
+        .ok_or(Pool5PoiError::UnsupportedDepth(depth))
 }
 
 /// Prove the association statements of one JoinSplit's two inputs, input 0 then input 1, as one
@@ -790,7 +775,6 @@ pub fn prove_pool5_association_sbf(
     tier: dsig_solana_wire::pcs::SolanaSecurityTier,
     entropy: &[u8; 32],
 ) -> Result<dsig_solana_wire::prover::ProvedSlab, Pool5PoiError> {
-    use dsig_solana_wire::prover::{extend_slbc_witness, prove_solana_slab_batch_for_sbf};
     let [w0, w1] = witnesses;
     if w0.mode != PoiMode::Both || w1.mode != PoiMode::Both {
         let other = if w0.mode != PoiMode::Both { w0.mode } else { w1.mode };
@@ -804,18 +788,17 @@ pub fn prove_pool5_association_sbf(
     if *entropy == [0u8; 32] {
         return Err(Pool5PoiError::OsEntropy);
     }
-    let (_, slbc) = poi_slbc(w0.depth)?;
     let (vk, _) = pool5_association_sbf_vk(w0.depth)?;
     let mut traces = Vec::with_capacity(2);
     let mut words = Vec::with_capacity(2);
     for w in [w0, w1] {
-        let (stmt, lean) = w.build_statement_and_trace()?;
-        traces.push(extend_slbc_witness(slbc, &lean).map_err(|_| Pool5PoiError::SbfLowering)?);
+        let (stmt, trace) = w.build_statement_and_trace()?;
+        traces.push(trace);
         words.push(stmt.public_words().iter().enumerate().map(|(i, &v)| (i as u16, v)).collect::<Vec<_>>());
     }
     let trace_refs: Vec<&[u64]> = traces.iter().map(Vec::as_slice).collect();
     let word_refs: Vec<&[(u16, u64)]> = words.iter().map(Vec::as_slice).collect();
-    Ok(prove_solana_slab_batch_for_sbf(vk, &trace_refs, &word_refs, tier, entropy))
+    Ok(dsig_solana_wire::prover::prove_solana_slab_batch_for_sbf(vk, &trace_refs, &word_refs, tier, entropy))
 }
 
 /// What opcode `121` checks of an association receipt, run on the host: the circuit at `depth` is
