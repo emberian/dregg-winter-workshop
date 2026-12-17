@@ -16,5 +16,7 @@ cargo build --release --locked -j2 --target wasm32-unknown-unknown --manifest-pa
     --features browser-finality --example finality_web
 cp "$CARGO_TARGET_DIR/wasm32-unknown-unknown/release/examples/finality_web.wasm" public/dregg_finality.wasm
 mkdir -p public/finality
-cp ../../consensus/research/eth/{mainnet.json,paid.bin} public/finality/
+cp ../../consensus/research/eth/mainnet.json public/finality/
+cat ../../consensus/research/eth/paid.bin ../crates/dreggference-wire/tests/fixtures/solana-fill-evidence/fill.bin \
+    > public/finality/paid.bin
 cp ../../consensus/agave/code-opening.json.gz public/finality/run10.bin

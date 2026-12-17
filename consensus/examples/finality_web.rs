@@ -30,7 +30,9 @@ pub extern "C" fn check(mode: u32, size: usize) -> u32 {
         _ => bank::browser(&raw),
     };
     let code = u32::from(result.is_ok());
-    let json = result.unwrap_or_else(|e| serde_json::json!({ "error": e })).to_string();
+    let json = result
+        .unwrap_or_else(|e| serde_json::json!({ "error": e }))
+        .to_string();
     // SAFETY: The host reads the string before returning and retains no pointer.
     unsafe { report(json.as_ptr(), json.len()) };
     code

@@ -1,4 +1,5 @@
 import { base64ToBytes } from "../../encoding";
+import { committeeMap } from "./positions";
 import { captures, reading, type Capture, type Check } from "./checks";
 
 function verifier() {
@@ -48,6 +49,7 @@ export function mountFinality(root: HTMLElement, run: string, signal?: AbortSign
       <select>${Object.entries(captures).map(([key, c]) => `<option value="${key}">${c.title}</option>`).join("")}</select>
     </label>
     <h3></h3><p data-description></p>
+    <small>This check uses a separate capture from the recorded events on this page.</small>
     <div class="fn-actions"><button type="button" class="primary" data-verify>Verify in browser</button>
       <button type="button" data-local>Open file…</button><input type="file" hidden></div>
     <output aria-live="polite"></output>
@@ -58,7 +60,7 @@ export function mountFinality(root: HTMLElement, run: string, signal?: AbortSign
       <button type="button" data-download>Save evidence</button>
       <button type="button" data-report>Save report</button>
     </div>
-    <small>These captures are separate from the timeline on this page. Verification runs locally and cannot move funds.</small>
+    <small>Checks run locally with Rust and Lean in WebAssembly and Noble for BLS signatures. Files stay in your browser. No funds move.</small>
   </div>`;
   const el = root.querySelector<HTMLElement>(".fn-check")!;
   const select = el.querySelector("select")!;
@@ -105,6 +107,8 @@ export function mountFinality(root: HTMLElement, run: string, signal?: AbortSign
     start.textContent = "Verify in browser";
     details.replaceChildren();
     downloads.hidden = true;
+    el.querySelector<HTMLButtonElement>("[data-download]")!.onclick = null;
+    el.querySelector<HTMLButtonElement>("[data-report]")!.onclick = null;
     steps();
   }
   async function check(file?: File) {
@@ -141,8 +145,9 @@ export function mountFinality(root: HTMLElement, run: string, signal?: AbortSign
           const view = reading(result);
           status(view.verdict, "ok");
           steps(view.steps);
+          if ("updates" in result.report) committeeMap(details, result.report.updates);
           inspect(details, "Inspect trust inputs", view.anchors);
-          inspect(details, "Inspect verified bytes", [...view.details, ["Evidence · SHA-256", result.digest]]);
+          inspect(details, "Inspect verified bytes", [...view.details, ["Evidence · SHA-256", result.digest], ["Verifier WASM · SHA-256", result.wasmDigest]]);
           const source = document.createElement("small");
           source.textContent = (file ? "Local file" : "Bundled capture") + " · " + result.bytes.toLocaleString("en-US") +
             " bytes · " + result.signatures + (result.signatures === 1 ? " aggregate signature" : " aggregate signatures");
@@ -150,7 +155,7 @@ export function mountFinality(root: HTMLElement, run: string, signal?: AbortSign
           el.querySelector<HTMLButtonElement>("[data-download]")!.onclick = () => save(c.name, evidence);
           el.querySelector<HTMLButtonElement>("[data-report]")!.onclick = () =>
             save(key + "-verification.json", JSON.stringify({
-              format: "dregg.finality/1", capture: key, scope: c.scope, ...result,
+              format: "dregg.finality/1", capture: key, scope: c.scope, source: file ? "local" : "bundled", ...result,
             }, null, 2), "application/json");
           downloads.hidden = false;
           start.disabled = false;

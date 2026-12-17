@@ -138,6 +138,33 @@ by participant. For example, `#protocol/interchain/sol-eth-paid` opens
 the paid SOL → ETH record with history verification, relay recovery
 and recipient deposit recovery. Older `/flows/` links redirect here.
 
+Choose **Finality** on any cross-chain record, or use **Find → Chain
+finality**. The direct route is `#protocol/interchain/sol-eth-paid/finality/mainnet`.
+Select the historical Ethereum transfer, the private SOL escrow, or the
+two private Agave banks and click **Verify in browser**. These checks
+use separate captures from the record's event list. The panel shows the
+trust inputs and the derived bytes. Save the report and evidence separately.
+**Open file** rechecks an evidence file under the selected profile.
+It does not accept another person's report as proof.
+
+The worker uses the shared Rust verifiers, the compiled Lean Fulu admission
+decision and Noble BLS12-381. Its trust anchors are fixed in the verifier.
+The local escrow uses test committee signatures and recorded VM balances.
+The Agave data uses one enrolled validator. Matching the recorded EVM
+inputs does not authenticate the EVM transaction. See the
+[consensus log](../../docs/notes/consensus-native.md).
+
+The explorer build requires the pinned Lean toolchain in
+`../lean/lean-toolchain`, including its bundled Clang and archiver. The
+browser does not need Lean installed. To try both editions from this directory
+after the production build, use a new output filename.
+
+```sh
+node scripts/finality-check.mjs
+node scripts/pack-workbench.mjs /tmp/DreggFi-Finality.html --finality
+DWW_FINALITY_START=1 node scripts/finality-check.mjs /tmp/DreggFi-Finality.html
+```
+
 **Inspect** opens the run’s objects in the live image. **Export JSON**
 saves the public bytes with their lengths and SHA-256 hashes. Open the
 Devnet swap file in the Solana explorer and the other records in Image.
@@ -171,7 +198,7 @@ node scripts/fresh-payment-check.mjs - dist
 | `#protocol/swap` | Verify the captured delivery against the signed transaction and proof. Export the complete evidence for offline replay. |
 | `#protocol/payments` | Prove a fresh split of a synthetic 100-unit note in WASM and download the proof. Separately compare aggregated and individual payments and test relay handoffs. |
 | `#protocol/market` | Change the payout, refund time or compensation under the recorded terms. Only the arithmetic runs here. |
-| `#protocol/interchain` | Verify archived headers, payment and absence evidence against a supplied execution tip. Reconstruct a separate payee opening. Test a handoff or check reverse-order costs. |
+| `#protocol/interchain` | Verify archived headers, payment and absence evidence against a supplied execution tip. Follow committee handoff, inspect private settlement and recompute two frozen banks in Finality. Reconstruct a separate payee opening. Test a handoff or check reverse-order costs. |
 | `#protocol/authority` | Run the SHA-256-pinned tab program emitted from Lean under different role assumptions. The host's signatures and authorization checks remain separate. |
 | `#protocol/recursion` | Recompute the ordered public history and check the pinned frame and canopy roots. The full Sheetpan decision requires the native verifier. |
 

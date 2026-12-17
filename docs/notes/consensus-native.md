@@ -7,6 +7,49 @@ describe that fork. A workshop checkout by itself cannot reproduce the
 client result. The new in-workshop Lake replay and Ethereum writer below
 can run without that fork.
 
+## In the fi-demo browser
+
+**Find → Chain finality** opens the historical mainnet verifier. All four
+cross-chain payment records have a **Finality** tab. These captures are
+independent of the nearby recorded event list. The older History verifier
+still starts from the separate Osaka tip at height 74.
+
+[The browser worker](../../dreggference/web/src/flows/finality/check.worker.ts)
+loads one [WASM instance](../../consensus/examples/finality_web.rs) per
+check and obtains BLS12-381 operations from the pinned Noble dependency.
+It validates points and preserves repeated positions in the aggregate.
+The Rust code chooses the ordered keys and messages. Lean's unboxed
+admission decision is compiled to WASM with the pinned toolchain. The
+browser runs the shared Rust verifier, not the entire Lean replay harness.
+
+* Ethereum mainnet verified a committee handoff with 512 and 511
+  participants. The second bitmap omits position 381. The successful
+  0.180971 ETH transaction is in the parent of the finalized execution
+  block. No live freshness is inferred.
+* The local SOL order combines the private test committee evidence,
+  two checkpoint images, recorded VM account reads and the complete
+  Osaka receipt proof. The receiver reconstructs the reservation and
+  terminal account. The recorded balance changes are not authenticated
+  by a Solana bank proof. The bundled 90-wei minimum is distinct from
+  the 99-wei order in the surrounding wallet timeline.
+* The private Run10 capture checks both Votor certificates, footer
+  openings, bank updates, deployment and three exact EVM inputs against
+  the approved policy. It assumes the recorded sole voter and compares
+  EVM outcomes with a local archive.
+
+**Save evidence** downloads the input. **Open file** verifies a copy under
+the selected enrollment. **Save report** records the results plus SHA-256
+of the evidence and verifier WASM. Those hashes identify bytes and do
+not authenticate a deployment or the surrounding JavaScript.
+
+The bundled test payment in `consensus/research/eth/paid.bin` concatenates
+`paid.head`, `paid.bin` and `paid.update` from the signed SDK run, in that
+order. The browser build appends the 3,432-byte `fill.bin` receipt witness.
+No private signing keys are included. See the
+[browser build and checks](../../dreggference/web/README.md).
+On hbox the production and single-file editions both completed all three
+checks, reopened exported evidence, and matched report hashes in Chromium.
+
 ## From a signed committee update to a paid order
 
 The native Ethereum writer now calls the compiled Lean decision in
