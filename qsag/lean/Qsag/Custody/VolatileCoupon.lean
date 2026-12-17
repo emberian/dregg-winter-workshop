@@ -1,20 +1,17 @@
 module
 public import Qsag.Custody.JortsBeltLatchAndQuorumSwitching
-public import Qsag.Custody.MacaroonAttenuation
 import Qsag.Tactic.AssuranceKit
 
 /-!
 Security boundaries for volatile coupons and indexed one-time capability bundles.
 QS-B enrollment facts are stated over `QsBQuorumConfig` from
-`Qsag.Custody.JortsBeltLatchAndQuorumSwitching`. The last section gates a coupon slot by the
-macaroon verifier of `Qsag.Custody.MacaroonAttenuation`. The rest is self-contained.
+`Qsag.Custody.JortsBeltLatchAndQuorumSwitching`. The rest is self-contained.
 
 The statements about XOR shares, hash chains, Merkle bundles, request tags and slots are trace
 reductions: a cryptographic failure appears in the conclusion as an explicit collision or
 forgery event, and no statement here is a probability bound for cSHAKE or WOTS+C. The `PORS+FP`
 opening, its binding to the root and its few-time subset-cover bound are proved in the module
-`Qsag.Protocol.Signing.PorsFpSecurity`; macaroon attenuation, chain editing and discharge binding
-are proved in the module `Qsag.Custody.MacaroonAttenuation`.
+`Qsag.Protocol.Signing.PorsFpSecurity`.
 
 The RAM model excludes live-memory cloning, swap, dumps, and deterministic reminting.
 A disk reboot loses availability of all outstanding coupons. It does not restore them.
@@ -343,114 +340,8 @@ def coinWins (request coin : Bool) : Bool := request ^^ coin
 theorem secret_coin_fixed_request_balanced (request : Bool) :
     ([false, true].filter (coinWins request)).length = 1 := by cases request <;> rfl
 
-/-! ### A slot gated by a macaroon
-
-`CouponSlots::open` authorizes with the initiator tag; the crates do not put a macaroon in front
-of a coupon. This section is the composition for a service that does: the slot's authorization
-bit is the verdict of `MacaroonAttenuation.verifierVerify` on the presented token, request and
-discharges. A release then carries the macaroon guarantees: it is an authorized request, an
-attenuated token releases only what its parent releases, a first-party caveat that fails blocks
-the release, and one discharge serves two tokens only when their binding commitments agree. -/
-
-section CapabilityGate
-open MacaroonAttenuation
-variable {B T M : Type}
-
-def consumeUnderCapability [DecidableEq B] [DecidableEq T] (S : MacSuite B T)
-    (dep : Deployment B) (tok : Token B T) (r : MacaroonAttenuation.Request B)
-    (ds : List (Discharge B T)) (ready : Bool) (m : M) : Bool × Option M :=
-  consume ready (decide (verifierVerify S dep tok r ds = .ok ())) m
-
-/-- A release happened under an accepted presentation, burned the slot and returned the request. -/
-theorem capability_release_verified [DecidableEq B] [DecidableEq T] (S : MacSuite B T)
-    (dep : Deployment B) (tok : Token B T) (r : MacaroonAttenuation.Request B)
-    (ds : List (Discharge B T)) (ready : Bool) (m out : M)
-    (h : (consumeUnderCapability S dep tok r ds ready m).2 = some out) :
-    (consumeUnderCapability S dep tok r ds ready m).1 = false ∧ out = m ∧
-      verifierVerify S dep tok r ds = .ok () := by
-  unfold consumeUnderCapability at h ⊢
-  refine ⟨(burn_before_release ready _ m out h).1, (burn_before_release ready _ m out h).2, ?_⟩
-  cases hv : decide (verifierVerify S dep tok r ds = .ok ()) with
-  | true => exact of_decide_eq_true hv
-  | false =>
-    rw [hv, invalid_request_preserves_coupon] at h
-    cases h
-
-/-- The slot releases only for a request the deployment grants the token, when every presented
-discharge is under the key the deployment's registry holds for it. -/
-theorem capability_release_authorized [DecidableEq B] [DecidableEq T] (S : MacSuite B T)
-    (dep : Deployment B) (tok : Token B T) (r : MacaroonAttenuation.Request B)
-    (ds : List (Discharge B T)) (ready : Bool) (m out : M)
-    (hreg : ∀ d ∈ ds, d.rootKey = dep.registry d.token.identifier)
-    (h : (consumeUnderCapability S dep tok r ds ready m).2 = some out) :
-    (consumeUnderCapability S dep tok r ds ready m).1 = false ∧ out = m ∧
-      Authorized S tok dep r := by
-  obtain ⟨hb, ho, hv⟩ := capability_release_verified S dep tok r ds ready m out h
-  exact ⟨hb, ho, ds, hreg, hv⟩
-
-/-- A ready slot releases for every authorized request. -/
-theorem capability_authorized_releases [DecidableEq B] [DecidableEq T] (S : MacSuite B T)
-    (dep : Deployment B) (tok : Token B T) (r : MacaroonAttenuation.Request B) (m : M)
-    (h : Authorized S tok dep r) :
-    ∃ ds : List (Discharge B T), (∀ d ∈ ds, d.rootKey = dep.registry d.token.identifier) ∧
-      consumeUnderCapability S dep tok r ds true m = (false, some m) := by
-  obtain ⟨ds, hreg, hv⟩ := h
-  refine ⟨ds, hreg, ?_⟩
-  unfold consumeUnderCapability consume
-  rw [decide_eq_true hv]
-  rfl
-
-/-- Attenuation cannot widen what a slot releases: a release under an attenuated token is also
-obtainable, for the same request, under the genuine token it was attenuated from. -/
-theorem attenuated_capability_release_narrows [DecidableEq B] [DecidableEq T] (S : MacSuite B T)
-    (dep : Deployment B) (tok tok' : Token B T) (c : Caveat B)
-    (r : MacaroonAttenuation.Request B) (ds : List (Discharge B T)) (ready : Bool) (m out : M)
-    (hatt : attenuate S tok c = .ok tok') (hgen : Genuine S dep tok)
-    (hreg : ∀ d ∈ ds, d.rootKey = dep.registry d.token.identifier)
-    (h : (consumeUnderCapability S dep tok' r ds ready m).2 = some out) :
-    ∃ ds' : List (Discharge B T), (∀ d ∈ ds', d.rootKey = dep.registry d.token.identifier) ∧
-      consumeUnderCapability S dep tok r ds' true m = (false, some m) :=
-  capability_authorized_releases S dep tok r m
-    (attenuation_narrows S tok tok' c dep r hatt hgen
-      (capability_release_authorized S dep tok' r ds ready m out hreg h).2.2)
-
-/-- A first-party caveat that the request fails blocks the release, whatever is presented. -/
-theorem failed_caveat_blocks_capability_release [DecidableEq B] [DecidableEq T]
-    (S : MacSuite B T) (dep : Deployment B) (tok tok' : Token B T) (c : Caveat B)
-    (r : MacaroonAttenuation.Request B) (ds : List (Discharge B T)) (ready : Bool) (m : M)
-    (hatt : attenuate S tok c = .ok tok') (hgen : Genuine S dep tok)
-    (hfp : c.isThirdParty = false) (hfail : c.holds r = false)
-    (hreg : ∀ d ∈ ds, d.rootKey = dep.registry d.token.identifier) :
-    (consumeUnderCapability S dep tok' r ds ready m).2 = none := by
-  cases h : (consumeUnderCapability S dep tok' r ds ready m).2 with
-  | none => rfl
-  | some out =>
-    have hauth := (capability_release_authorized S dep tok' r ds ready m out hreg h).2.2
-    have hholds := ((attenuation_firstParty_exact S tok tok' c dep r hatt hgen hfp).mp hauth).2
-    rw [hfail] at hholds
-    cases hholds
-
-/-- One discharge presented in two releases, under any two tokens and deployments, forces the
-two tokens to have the same binding commitment. -/
-theorem capability_release_discharge_not_transplantable [DecidableEq B] [DecidableEq T]
-    (S : MacSuite B T) (dep₁ dep₂ : Deployment B) (tok₁ tok₂ : Token B T)
-    (r₁ r₂ : MacaroonAttenuation.Request B) (ds₁ ds₂ : List (Discharge B T))
-    (ready₁ ready₂ : Bool) (m₁ m₂ out₁ out₂ : M) (d : Discharge B T)
-    (h₁ : (consumeUnderCapability S dep₁ tok₁ r₁ ds₁ ready₁ m₁).2 = some out₁)
-    (h₂ : (consumeUnderCapability S dep₂ tok₂ r₂ ds₂ ready₂ m₂).2 = some out₂)
-    (hd₁ : d ∈ ds₁) (hd₂ : d ∈ ds₂) : S.bind tok₁.tag = S.bind tok₂.tag := by
-  have hv₁ := (capability_release_verified S dep₁ tok₁ r₁ ds₁ ready₁ m₁ out₁ h₁).2.2
-  have hv₂ := (capability_release_verified S dep₂ tok₂ r₂ ds₂ ready₂ m₂ out₂ h₂).2.2
-  have hg₁ := ((verifierVerify_ok_iff S dep₁ tok₁ r₁ ds₁).mp hv₁).1
-  have hg₂ := ((verifierVerify_ok_iff S dep₂ tok₂ r₂ ds₂).mp hv₂).1
-  exact discharge_not_transplantable S dep₁.key dep₂.key tok₁ tok₂ r₁ r₂ ds₁ ds₂ d
-    ((verifierVerify_eq_verify_ok S dep₁ tok₁ r₁ ds₁ (Genuine.bindings hg₁).1 (Genuine.bindings hg₁).2).mp hv₁)
-    ((verifierVerify_eq_verify_ok S dep₂ tok₂ r₂ ds₂ (Genuine.bindings hg₂).1 (Genuine.bindings hg₂).2).mp hv₂) hd₁ hd₂
-
-end CapabilityGate
-
 -- Equations for the concrete runs of `Tests/CapabilityTeeth`; no body is exposed.
-#export_eqns Reachable Collides consume coinWins consumeUnderCapability
+#export_eqns Reachable Collides consume coinWins
 
 end Qsag.VolatileCoupon
 end
@@ -465,7 +356,3 @@ end
 #verify_constructive Qsag.VolatileCoupon.arbitrary_threshold_has_required_honest_member
 #verify_constructive Qsag.VolatileCoupon.fixed_subset_split_brain_impossible
 #verify_constructive Qsag.VolatileCoupon.secret_coin_fixed_request_balanced
-#verify_constructive Qsag.VolatileCoupon.capability_release_authorized
-#verify_constructive Qsag.VolatileCoupon.attenuated_capability_release_narrows
-#verify_constructive Qsag.VolatileCoupon.failed_caveat_blocks_capability_release
-#verify_constructive Qsag.VolatileCoupon.capability_release_discharge_not_transplantable

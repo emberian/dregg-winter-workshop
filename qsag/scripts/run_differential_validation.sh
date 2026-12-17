@@ -98,7 +98,6 @@ if [[ "$RUN_FUZZ" -eq 1 ]]; then
             fuzz_fips205_and_fts_decode \
             fuzz_diff_hashes_and_ntt \
             fuzz_quorum_frames \
-            fuzz_policy_tokens \
             fuzz_cred_wire \
             fuzz_hologram_and_subtree_decode; do
             echo "--- Fuzzing ${target} (${FUZZ_SECS}s) ---"
@@ -117,7 +116,6 @@ if [[ "$RUN_FUZZ" -eq 1 ]]; then
                 fi
             elif [[ "$target" == fuzz_blind_vc_and_agg_decode || \
                     "$target" == fuzz_quorum_frames || \
-                    "$target" == fuzz_policy_tokens || \
                     "$target" == fuzz_cred_wire || \
                     "$target" == fuzz_hologram_and_subtree_decode ]]; then
                 for kind_oct in 000 001 002 003 004; do

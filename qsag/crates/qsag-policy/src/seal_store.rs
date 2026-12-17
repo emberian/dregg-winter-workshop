@@ -1,9 +1,8 @@
-//! One-use acceptance records for authenticated capability seals.
+//! One-use acceptance records: a set of 32-byte identifiers, each accepted once.
 //!
-//! A seal is accepted once per **consumption domain**: the single set of records
-//! that every verifier of an audience consults before it accepts. The verifier API
-//! takes that domain as [`SealConsumptionDomain`], so a caller cannot verify without
-//! naming it. What a domain must be is a deployment requirement this crate cannot
+//! An identifier is accepted once per **consumption domain**: the single set of records
+//! that every verifier of an audience consults before it accepts. A verifier takes that
+//! domain as [`SealConsumptionDomain`], so a caller cannot verify without naming it. What a domain must be is a deployment requirement this crate cannot
 //! check:
 //!
 //! * one domain per audience. A fresh store per request, or one store per replica,
@@ -20,7 +19,15 @@
 use alloc::vec::Vec;
 
 use crate::MAX_POLICY_CAPACITY;
-use crate::macaroon::CapabilityError;
+
+/// Why an identifier was not accepted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SealError {
+    /// This identifier was accepted before.
+    Replay,
+    /// Consumption could not be durably recorded (including capacity exhaustion).
+    ConsumptionFailed,
+}
 
 /// The one consumption domain of an audience (see the module documentation).
 ///
@@ -30,7 +37,7 @@ use crate::macaroon::CapabilityError;
 /// linearizable implementation. Returning success without recording the identifier
 /// violates this contract.
 pub trait SealConsumptionDomain {
-    fn consume(&mut self, seal_id: [u8; 32]) -> Result<(), CapabilityError>;
+    fn consume(&mut self, seal_id: [u8; 32]) -> Result<(), SealError>;
 }
 
 /// Bounded process-local consumption. Dropping this store loses replay protection.
@@ -50,24 +57,24 @@ impl MemorySealConsumptionStore {
         }
     }
 
-    fn insertion_index(&self, seal_id: &[u8; 32]) -> Result<usize, CapabilityError> {
+    fn insertion_index(&self, seal_id: &[u8; 32]) -> Result<usize, SealError> {
         let index = match self.consumed.binary_search(seal_id) {
-            Ok(_) => return Err(CapabilityError::Replay),
+            Ok(_) => return Err(SealError::Replay),
             Err(index) => index,
         };
         if self.capacity > MAX_POLICY_CAPACITY || self.consumed.len() >= self.capacity {
-            return Err(CapabilityError::ConsumptionFailed);
+            return Err(SealError::ConsumptionFailed);
         }
         Ok(index)
     }
 }
 
 impl SealConsumptionDomain for MemorySealConsumptionStore {
-    fn consume(&mut self, seal_id: [u8; 32]) -> Result<(), CapabilityError> {
+    fn consume(&mut self, seal_id: [u8; 32]) -> Result<(), SealError> {
         let index = self.insertion_index(&seal_id)?;
         self.consumed
             .try_reserve(1)
-            .map_err(|_| CapabilityError::ConsumptionFailed)?;
+            .map_err(|_| SealError::ConsumptionFailed)?;
         self.consumed.insert(index, seal_id);
         Ok(())
     }
@@ -504,16 +511,16 @@ impl FsSealConsumptionStore {
 
 #[cfg(feature = "std")]
 impl SealConsumptionDomain for FsSealConsumptionStore {
-    fn consume(&mut self, seal_id: [u8; 32]) -> Result<(), CapabilityError> {
+    fn consume(&mut self, seal_id: [u8; 32]) -> Result<(), SealError> {
         // A failed commit may already be durable: the snapshot handle refuses every
         // later commit until a fresh open has recovered the committed record.
         if self.snapshot.failed {
-            return Err(CapabilityError::ConsumptionFailed);
+            return Err(SealError::ConsumptionFailed);
         }
         self.memory.consume(seal_id)?;
         self.snapshot
             .commit(&Self::encode(&self.domain_id, &self.memory))
-            .map_err(|_| CapabilityError::ConsumptionFailed)
+            .map_err(|_| SealError::ConsumptionFailed)
     }
 }
 
@@ -539,19 +546,19 @@ mod tests {
         let mut store = MemorySealConsumptionStore::new(2);
         assert_eq!(store.consume([2; 32]), Ok(()));
         assert_eq!(store.consume([1; 32]), Ok(()));
-        assert_eq!(store.consume([2; 32]), Err(CapabilityError::Replay));
+        assert_eq!(store.consume([2; 32]), Err(SealError::Replay));
         assert_eq!(
             store.consume([3; 32]),
-            Err(CapabilityError::ConsumptionFailed)
+            Err(SealError::ConsumptionFailed)
         );
-        assert_eq!(store.consume([1; 32]), Err(CapabilityError::Replay));
+        assert_eq!(store.consume([1; 32]), Err(SealError::Replay));
         assert_eq!(
             MemorySealConsumptionStore::new(0).consume([1; 32]),
-            Err(CapabilityError::ConsumptionFailed)
+            Err(SealError::ConsumptionFailed)
         );
         assert_eq!(
             MemorySealConsumptionStore::new(usize::MAX).consume([1; 32]),
-            Err(CapabilityError::ConsumptionFailed)
+            Err(SealError::ConsumptionFailed)
         );
     }
 
@@ -580,15 +587,15 @@ mod tests {
         assert!(child.success());
         drop(store);
         let mut store = FsSealConsumptionStore::open_existing(&path, 2).unwrap();
-        assert_eq!(store.consume([2; 32]), Err(CapabilityError::Replay));
+        assert_eq!(store.consume([2; 32]), Err(SealError::Replay));
         store.consume([1; 32]).unwrap();
         drop(store);
         let mut store = FsSealConsumptionStore::open_existing(&path, 2).unwrap();
         assert_eq!(
             store.consume([3; 32]),
-            Err(CapabilityError::ConsumptionFailed)
+            Err(SealError::ConsumptionFailed)
         );
-        assert_eq!(store.consume([1; 32]), Err(CapabilityError::Replay));
+        assert_eq!(store.consume([1; 32]), Err(SealError::Replay));
         drop(store);
         assert!(FsSealConsumptionStore::open_existing(&path, 3).is_err());
         std::fs::remove_dir_all(dir).unwrap();
@@ -605,12 +612,12 @@ mod tests {
         std::fs::create_dir(dir.join("consumed.tmp")).unwrap();
         assert_eq!(
             store.consume([1; 32]),
-            Err(CapabilityError::ConsumptionFailed)
+            Err(SealError::ConsumptionFailed)
         );
         std::fs::remove_dir(dir.join("consumed.tmp")).unwrap();
         assert_eq!(
             store.consume([2; 32]),
-            Err(CapabilityError::ConsumptionFailed)
+            Err(SealError::ConsumptionFailed)
         );
         drop(store);
         let mut store = FsSealConsumptionStore::open_existing(&path, 2).unwrap();
@@ -731,8 +738,8 @@ mod tests {
                     std::fs::write(file, bytes).unwrap();
                 }
                 let mut store = open().unwrap();
-                assert_eq!(store.consume([2; 32]), Err(CapabilityError::Replay));
-                assert_eq!(store.consume([1; 32]), Err(CapabilityError::Replay));
+                assert_eq!(store.consume([2; 32]), Err(SealError::Replay));
+                assert_eq!(store.consume([1; 32]), Err(SealError::Replay));
                 store.consume([3; 32]).unwrap();
                 drop(store);
                 assert_eq!(
@@ -796,17 +803,17 @@ mod tests {
             .store(true, std::sync::atomic::Ordering::SeqCst);
         assert_eq!(
             store.consume([2; 32]),
-            Err(CapabilityError::ConsumptionFailed)
+            Err(SealError::ConsumptionFailed)
         );
         assert_eq!(
             store.consume([3; 32]),
-            Err(CapabilityError::ConsumptionFailed)
+            Err(SealError::ConsumptionFailed)
         );
         drop(store);
         assert_eq!(anchor.load().unwrap(), Some(settled));
         let mut store = open(&anchor).unwrap();
         assert_eq!(anchor.load().unwrap().unwrap().generation, 3);
-        assert_eq!(store.consume([2; 32]), Err(CapabilityError::Replay));
+        assert_eq!(store.consume([2; 32]), Err(SealError::Replay));
         drop(store);
 
         // A used anchor cannot be given to a new store, an empty one cannot open an

@@ -209,7 +209,6 @@ import all Qsag.Custody.DistributedThresholdCustodyRefinement
 import all Qsag.Custody.IsolatedCnfTraceAndCoinBinding
 import all Qsag.Custody.JortsBeltLatchAndQuorumSwitching
 import all Qsag.Custody.KeyHidingAuthCustodyBound
-import all Qsag.Custody.MacaroonAttenuation
 import all Qsag.Custody.SeparatedCustody
 import all Qsag.Custody.ShamirThresholdCustodyRefinement
 import all Qsag.Custody.VolatileCoupon
@@ -631,7 +630,6 @@ run_cmd do
     `Qsag.Custody.IsolatedCnfTraceAndCoinBinding,
     `Qsag.Custody.JortsBeltLatchAndQuorumSwitching,
     `Qsag.Custody.KeyHidingAuthCustodyBound,
-    `Qsag.Custody.MacaroonAttenuation,
     `Qsag.Custody.SeparatedCustody,
     `Qsag.Custody.ShamirThresholdCustodyRefinement,
     `Qsag.Custody.VolatileCoupon,

@@ -74,15 +74,6 @@ pub fn check_test_entropy(args: &Args) -> Result<(), CliError> {
     Ok(())
 }
 
-/// Value options shared across CLI subcommands that accept external monotone anchors.
-pub const ANCHOR_VALUE_OPTIONS: &[&str] = &[
-    "anchor-dir",
-    "vault-dir",
-    "anchor-tpm-nv",
-    "anchor-tpm-device",
-    "anchor-tpm-auth-env",
-];
-
 /// Value options for CLI subcommands that already declare `"vault-dir"` directly.
 pub const ANCHOR_NO_VAULT_VALUE_OPTIONS: &[&str] = &[
     "anchor-dir",
@@ -2121,7 +2112,7 @@ mod tests {
     #[test]
     fn vmgenid_requires_an_independent_monotone_backend() {
         let raw = vec!["--anchor-vmgenid".to_owned()];
-        let args = Args::parse(&raw, ANCHOR_VALUE_OPTIONS, ANCHOR_FLAG_OPTIONS).unwrap();
+        let args = Args::parse(&raw, ANCHOR_NO_VAULT_VALUE_OPTIONS, ANCHOR_FLAG_OPTIONS).unwrap();
         assert!(AnchorConfig::from_args(&args).is_err());
         assert!(AnchorConfig::from_quorum_args(&args, "/vault").is_err());
         let raw = vec!["--policy-vmgenid".to_owned()];
@@ -2972,18 +2963,6 @@ mod tests {
                     "--ledger-dir",
                     &vault,
                     "--accept-single-host-custody",
-                ],
-            ),
-            (
-                "policy biscuit keygen",
-                vec![
-                    "policy",
-                    "biscuit",
-                    "keygen",
-                    "--secret-out",
-                    &out,
-                    "--public-out",
-                    &pk,
                 ],
             ),
         ];

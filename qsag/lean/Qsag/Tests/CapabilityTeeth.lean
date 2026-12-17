@@ -1,6 +1,6 @@
 module
 /-
-# Qsag.Tests.CapabilityTeeth: audits for the macaroon and `PORS+FP` leaves
+# Qsag.Tests.CapabilityTeeth: audits for the `PORS+FP` leaf and volatile coupons
 
 Each audited statement is restated here and proved by the library theorem of the same name,
 so the audit commands read the statement and a body of this module. An inhabitedness witness
@@ -8,12 +8,11 @@ gives concrete values for all premises of its theorem at once. A tooth is a conc
 which a verifier with one check removed accepts and the real verifier refuses, or a concrete
 instance on which the conclusion fails once a hypothesis is dropped.
 
-The concrete facts of the macaroon and `PORS+FP` leaves are proved in the two library modules,
-where the definitions unfold. The last part holds the negative witnesses of
-`Qsag.Custody.VolatileCoupon` and the audits of its macaroon-gated slot.
+The concrete facts of the `PORS+FP` leaf are proved in its library module, where the
+definitions unfold. The last part holds the negative witnesses of
+`Qsag.Custody.VolatileCoupon`.
 -/
 
-public import Qsag.Custody.MacaroonAttenuation
 public import Qsag.Protocol.Signing.PorsFpSecurity
 public import Qsag.Custody.VolatileCoupon
 import Qsag.Tactic.AssuranceKit
@@ -21,116 +20,6 @@ import Qsag.Tactic.AssuranceKit
 public section
 namespace Qsag.CapabilityTeeth
 set_option autoImplicit false
-
-section Macaroon
-open MacaroonAttenuation
-variable {B T : Type}
-
-theorem attenuation_narrows_audited [DecidableEq B] [DecidableEq T] (S : MacSuite B T)
-    (tok tok' : Token B T) (c : Caveat B) (dep : Deployment B) (r : Request B)
-    (hatt : attenuate S tok c = .ok tok') (hgen : Genuine S dep tok)
-    (h : Authorized S tok' dep r) : Authorized S tok dep r :=
-  attenuation_narrows S tok tok' c dep r hatt hgen h
-
-theorem inhabited_attenuation :
-    ∃ (S : MacSuite Nat DemoTag) (tok tok' : Token Nat DemoTag) (c : Caveat Nat)
-      (dep : Deployment Nat) (r : Request Nat),
-      attenuate S tok c = .ok tok' ∧ Genuine S dep tok ∧ Authorized S tok' dep r :=
-  ⟨demoSuite, demoScoped, demoParent, .thirdParty 5, demoDeployment, demoRequest,
-    demo_attenuate_thirdParty, demo_scoped_genuine, demo_parent_authorized⟩
-
-/-- Narrowing can be strict: an expiry caveat removes a request the token had. -/
-theorem tooth_attenuation_strictly_narrows :
-    ∃ tok tok' : Token Nat DemoTag,
-      attenuate demoSuite tok (.expiresAt 5#64) = .ok tok' ∧
-        Authorized demoSuite tok demoDeployment demoRequest ∧
-        ¬ Authorized demoSuite tok' demoDeployment demoRequest :=
-  ⟨demoScoped, demoExpired, demo_attenuate_expiry, demo_scoped_authorized,
-    demo_expired_not_authorized⟩
-
-#verify_inhabited attenuation_narrows_audited inhabited_attenuation
-#tooth_pair attenuation_narrows_audited vs tooth_attenuation_strictly_narrows
-
-theorem edit_yields_cascade_forgery_audited [DecidableEq B] (S : MacSuite B T) (ρ : T)
-    (cs cs' : List (Caveat B)) (t t' : T) (hne : ¬ cs <+: cs') (h : chainFrom S ρ cs = t)
-    (h' : chainFrom S ρ cs' = t') :
-    (editWitness cs cs' t').Wins S (chainFrom S ρ (cs.take (commonLen cs cs'))) t :=
-  edit_yields_cascade_forgery S ρ cs cs' t t' hne h h'
-
-theorem inhabited_edit :
-    ∃ (S : MacSuite Nat DemoTag) (ρ : DemoTag) (cs cs' : List (Caveat Nat)) (t t' : DemoTag),
-      ¬ cs <+: cs' ∧ chainFrom S ρ cs = t ∧ chainFrom S ρ cs' = t' :=
-  ⟨demoSuite, demoRootTag, demoExpiredCaveats, demoScopedCaveats, demoExpired.tag,
-    demoScoped.tag, demo_edit_not_prefix, demo_chain_expired, demo_chain_scoped⟩
-
-theorem accepted_edit_audited [DecidableEq B] [DecidableEq T] (S : MacSuite B T) (key : B)
-    (q m : Token B T) (r : Request B) (ds : List (Discharge B T)) (hq : Authentic S key q)
-    (hacc : verify S key m r ds = .ok ()) (hd : m.discharge = q.discharge)
-    (hi : m.identifier = q.identifier) (ha : m.audience = q.audience)
-    (hnew : ¬ IsAttenuationOf m q) :
-    (editWitness q.caveats m.caveats m.tag).Wins S
-      (chainFrom S (rootTag S key q) (q.caveats.take (commonLen q.caveats m.caveats))) q.tag :=
-  accepted_edit_yields_cascade_forgery S key q m r ds hq hacc hd hi ha hnew
-
-/-- **Stripped caveat.** With the chained-tag check removed, the token whose expiry caveat
-was cut out is accepted; the real verifier answers `InvalidTag`. -/
-theorem tooth_stripped_caveat_accepted_without_tag_check :
-    ∃ tok : Token Nat DemoTag,
-      verifyNoTag demoSuite tok demoRequest [] = .ok () ∧
-        verify demoSuite 1 tok demoRequest [] = .error .invalidTag :=
-  ⟨demoStripped, demo_stripped_accepted_without_tag_check, demo_stripped_rejected⟩
-
-#verify_inhabited edit_yields_cascade_forgery_audited inhabited_edit
-#tooth_pair accepted_edit_audited vs tooth_stripped_caveat_accepted_without_tag_check
-
-theorem accepted_discharge_bound_audited [DecidableEq B] [DecidableEq T] (S : MacSuite B T)
-    (key : B) (tok : Token B T) (r : Request B) (ds : List (Discharge B T)) (id : B)
-    (hacc : verify S key tok r ds = .ok ()) (hid : Caveat.thirdParty id ∈ tok.caveats) :
-    ∃ d, (ds.filter fun d => decide (d.token.identifier = id)) = [d] ∧
-      d.token.discharge = true ∧ d.token.audience = r.audience ∧
-      Authentic S d.rootKey d.token ∧
-      Caveat.bindToParent (S.bind tok.tag) ∈ d.token.caveats ∧
-      ∀ b, Caveat.bindToParent b ∈ d.token.caveats → b = S.bind tok.tag :=
-  accepted_discharge_bound S key tok r ds id hacc hid
-
-theorem inhabited_discharge :
-    ∃ (S : MacSuite Nat DemoTag) (key : Nat) (tok : Token Nat DemoTag) (r : Request Nat)
-      (ds : List (Discharge Nat DemoTag)) (id : Nat),
-      verify S key tok r ds = .ok () ∧ Caveat.thirdParty id ∈ tok.caveats :=
-  ⟨demoSuite, 1, demoParent, demoRequest, [⟨demoBound, 6⟩], 5, demo_parent_accepted,
-    demo_parent_has_thirdParty⟩
-
-/-- **Unbound discharge.** With the parent-binding check removed, the discharge as the third
-party issued it is accepted; the real verifier answers `UnboundDischarge`. -/
-theorem tooth_unbound_discharge_accepted_without_binding_check :
-    ∃ d : Token Nat DemoTag,
-      verifyUnbound demoSuite 1 demoParent demoRequest [⟨d, 6⟩] = .ok () ∧
-        verify demoSuite 1 demoParent demoRequest [⟨d, 6⟩] = .error .unboundDischarge :=
-  ⟨demoUnbound, demo_unbound_accepted_without_binding_check, demo_unbound_rejected⟩
-
-/-- A discharge bound to one token is refused for a sibling with the same caveat. -/
-theorem tooth_transplanted_discharge_rejected :
-    verify demoSuite 1 demoSibling demoRequest [⟨demoBound, 6⟩] = .error .denied :=
-  demo_transplant_rejected
-
-theorem discharge_not_transplantable_audited [DecidableEq B] [DecidableEq T] (S : MacSuite B T)
-    (key₁ key₂ : B) (tok₁ tok₂ : Token B T) (r₁ r₂ : Request B)
-    (ds₁ ds₂ : List (Discharge B T)) (d : Discharge B T)
-    (h₁ : verify S key₁ tok₁ r₁ ds₁ = .ok ()) (h₂ : verify S key₂ tok₂ r₂ ds₂ = .ok ())
-    (hd₁ : d ∈ ds₁) (hd₂ : d ∈ ds₂) : S.bind tok₁.tag = S.bind tok₂.tag :=
-  discharge_not_transplantable S key₁ key₂ tok₁ tok₂ r₁ r₂ ds₁ ds₂ d h₁ h₂ hd₁ hd₂
-
-#verify_inhabited accepted_discharge_bound_audited inhabited_discharge
-#tooth_pair accepted_discharge_bound_audited vs
-  tooth_unbound_discharge_accepted_without_binding_check
-theorem tooth_transplanted_discharge_cannot_accept :
-    verify demoSuite 1 demoSibling demoRequest [⟨demoBound, 6⟩] ≠ .ok () := by
-  rw [demo_transplant_rejected]
-  decide
-
-#tooth_pair discharge_not_transplantable_audited vs tooth_transplanted_discharge_cannot_accept
-
-end Macaroon
 
 section PorsFp
 open PorsFpSecurity
@@ -339,148 +228,5 @@ theorem tooth_unequal_tags_bind_nothing :
 
 #verify_inhabited authenticated_request_binding_audited inhabited_request_binding
 #tooth_pair authenticated_request_binding_audited vs tooth_unequal_tags_bind_nothing
-
-/-! ### The macaroon-gated slot -/
-
-section CapabilityGate
-open MacaroonAttenuation
-variable {B T M : Type}
-
-theorem capability_release_authorized_audited [DecidableEq B] [DecidableEq T] (S : MacSuite B T)
-    (dep : Deployment B) (tok : Token B T) (r : MacaroonAttenuation.Request B)
-    (ds : List (Discharge B T)) (ready : Bool) (m out : M)
-    (hreg : ∀ d ∈ ds, d.rootKey = dep.registry d.token.identifier)
-    (h : (consumeUnderCapability S dep tok r ds ready m).2 = some out) :
-    (consumeUnderCapability S dep tok r ds ready m).1 = false ∧ out = m ∧
-      Authorized S tok dep r :=
-  capability_release_authorized S dep tok r ds ready m out hreg h
-
--- `demo_registry` and the verifier verdicts `demo_*_verifier_*` are evaluated in
--- `Custody/MacaroonAttenuation`, where the demonstration values unfold.
-
-theorem demo_parent_releases :
-    (consumeUnderCapability demoSuite demoDeployment demoParent demoRequest [⟨demoBound, 6⟩]
-      true (7 : Nat)).2 = some 7 := by
-  rw [consumeUnderCapability.public_eqs, decide_eq_true demo_parent_verifier_accepts,
-    consume.public_eqs]; rfl
-
-theorem inhabited_capability_release :
-    ∃ (S : MacSuite Nat DemoTag) (dep : Deployment Nat) (tok : Token Nat DemoTag)
-      (r : MacaroonAttenuation.Request Nat) (ds : List (Discharge Nat DemoTag)) (ready : Bool)
-      (m out : Nat),
-      (∀ d ∈ ds, d.rootKey = dep.registry d.token.identifier) ∧
-      (consumeUnderCapability S dep tok r ds ready m).2 = some out :=
-  ⟨demoSuite, demoDeployment, demoParent, demoRequest, [⟨demoBound, 6⟩], true, 7, 7,
-    demo_registry, demo_parent_releases⟩
-
-/-- A slot whose authorization bit is not tied to the verifier releases for a token the
-deployment does not grant the request. -/
-theorem tooth_ungated_slot_releases_unauthorized :
-    ∃ tok : Token Nat DemoTag, (consume true true (7 : Nat)).2 = some 7 ∧
-      ¬ Authorized demoSuite tok demoDeployment demoRequest :=
-  ⟨demoExpired, by rw [consume.public_eqs]; rfl, demo_expired_not_authorized⟩
-
-#verify_inhabited capability_release_authorized_audited inhabited_capability_release
-#tooth_pair capability_release_authorized_audited vs tooth_ungated_slot_releases_unauthorized
-
-theorem attenuated_capability_release_narrows_audited [DecidableEq B] [DecidableEq T]
-    (S : MacSuite B T) (dep : Deployment B) (tok tok' : Token B T) (c : Caveat B)
-    (r : MacaroonAttenuation.Request B) (ds : List (Discharge B T)) (ready : Bool) (m out : M)
-    (hatt : attenuate S tok c = .ok tok') (hgen : Genuine S dep tok)
-    (hreg : ∀ d ∈ ds, d.rootKey = dep.registry d.token.identifier)
-    (h : (consumeUnderCapability S dep tok' r ds ready m).2 = some out) :
-    ∃ ds' : List (Discharge B T), (∀ d ∈ ds', d.rootKey = dep.registry d.token.identifier) ∧
-      consumeUnderCapability S dep tok r ds' true m = (false, some m) :=
-  attenuated_capability_release_narrows S dep tok tok' c r ds ready m out hatt hgen hreg h
-
-theorem inhabited_attenuated_release :
-    ∃ (S : MacSuite Nat DemoTag) (dep : Deployment Nat) (tok tok' : Token Nat DemoTag)
-      (c : Caveat Nat) (r : MacaroonAttenuation.Request Nat) (ds : List (Discharge Nat DemoTag))
-      (ready : Bool) (m out : Nat),
-      attenuate S tok c = .ok tok' ∧ Genuine S dep tok ∧
-      (∀ d ∈ ds, d.rootKey = dep.registry d.token.identifier) ∧
-      (consumeUnderCapability S dep tok' r ds ready m).2 = some out :=
-  ⟨demoSuite, demoDeployment, demoScoped, demoParent, .thirdParty 5, demoRequest,
-    [⟨demoBound, 6⟩], true, 7, 7, demo_attenuate_thirdParty, demo_scoped_genuine, demo_registry,
-    demo_parent_releases⟩
-
-/-- The narrowing is strict: the parent releases a request that its attenuation refuses. -/
-theorem tooth_attenuated_capability_release_strict :
-    ∃ tok tok' : Token Nat DemoTag,
-      attenuate demoSuite tok (.expiresAt 5#64) = .ok tok' ∧
-      consumeUnderCapability demoSuite demoDeployment tok demoRequest [] true (7 : Nat) =
-        (false, some 7) ∧
-      (consumeUnderCapability demoSuite demoDeployment tok' demoRequest [] true (7 : Nat)).2 =
-        none :=
-  ⟨demoScoped, demoExpired, demo_attenuate_expiry,
-    by rw [consumeUnderCapability.public_eqs, decide_eq_true demo_scoped_verifier_accepts,
-      consume.public_eqs]; rfl,
-    by rw [consumeUnderCapability.public_eqs, decide_eq_false demo_expired_verifier_rejects,
-      consume.public_eqs]; rfl⟩
-
-#verify_inhabited attenuated_capability_release_narrows_audited inhabited_attenuated_release
-#tooth_pair attenuated_capability_release_narrows_audited vs tooth_attenuated_capability_release_strict
-
-theorem failed_caveat_blocks_capability_release_audited [DecidableEq B] [DecidableEq T]
-    (S : MacSuite B T) (dep : Deployment B) (tok tok' : Token B T) (c : Caveat B)
-    (r : MacaroonAttenuation.Request B) (ds : List (Discharge B T)) (ready : Bool) (m : M)
-    (hatt : attenuate S tok c = .ok tok') (hgen : Genuine S dep tok)
-    (hfp : c.isThirdParty = false) (hfail : c.holds r = false)
-    (hreg : ∀ d ∈ ds, d.rootKey = dep.registry d.token.identifier) :
-    (consumeUnderCapability S dep tok' r ds ready m).2 = none :=
-  failed_caveat_blocks_capability_release S dep tok tok' c r ds ready m hatt hgen hfp hfail hreg
-
-theorem inhabited_failed_caveat :
-    ∃ (S : MacSuite Nat DemoTag) (dep : Deployment Nat) (tok tok' : Token Nat DemoTag)
-      (c : Caveat Nat) (r : MacaroonAttenuation.Request Nat) (ds : List (Discharge Nat DemoTag)),
-      attenuate S tok c = .ok tok' ∧ Genuine S dep tok ∧ c.isThirdParty = false ∧
-      c.holds r = false ∧ (∀ d ∈ ds, d.rootKey = dep.registry d.token.identifier) :=
-  ⟨demoSuite, demoDeployment, demoScoped, demoExpired, .expiresAt 5#64, demoRequest, [],
-    demo_attenuate_expiry, demo_scoped_genuine, demo_expiry_caveat_firstParty, demo_expiry_caveat_fails,
-    fun _ hd => nomatch hd⟩
-
--- The fixture `demoNotBefore` lives in `Custody/MacaroonAttenuation` with its verdict.
-
-/-- A first-party caveat that the request meets does not block the release. -/
-theorem tooth_satisfied_caveat_does_not_block :
-    ∃ tok' : Token Nat DemoTag,
-      attenuate demoSuite demoScoped (.notBefore 1#64) = .ok tok' ∧
-      ¬ ((consumeUnderCapability demoSuite demoDeployment tok' demoRequest [] true (7 : Nat)).2 =
-        none) :=
-  ⟨demoNotBefore, demo_attenuate_notBefore, by
-    rw [consumeUnderCapability.public_eqs, decide_eq_true demo_notBefore_verifier_accepts,
-      consume.public_eqs]
-    exact fun h => nomatch h⟩
-
-#verify_inhabited failed_caveat_blocks_capability_release_audited inhabited_failed_caveat
-#tooth_pair failed_caveat_blocks_capability_release_audited vs tooth_satisfied_caveat_does_not_block
-
-theorem capability_release_discharge_not_transplantable_audited [DecidableEq B] [DecidableEq T]
-    (S : MacSuite B T) (dep₁ dep₂ : Deployment B) (tok₁ tok₂ : Token B T)
-    (r₁ r₂ : MacaroonAttenuation.Request B) (ds₁ ds₂ : List (Discharge B T))
-    (ready₁ ready₂ : Bool) (m₁ m₂ out₁ out₂ : M) (d : Discharge B T)
-    (h₁ : (consumeUnderCapability S dep₁ tok₁ r₁ ds₁ ready₁ m₁).2 = some out₁)
-    (h₂ : (consumeUnderCapability S dep₂ tok₂ r₂ ds₂ ready₂ m₂).2 = some out₂)
-    (hd₁ : d ∈ ds₁) (hd₂ : d ∈ ds₂) : S.bind tok₁.tag = S.bind tok₂.tag :=
-  capability_release_discharge_not_transplantable S dep₁ dep₂ tok₁ tok₂ r₁ r₂ ds₁ ds₂
-    ready₁ ready₂ m₁ m₂ out₁ out₂ d h₁ h₂ hd₁ hd₂
-
-/-- The discharge bound to `demoParent` releases nothing for the sibling token that carries the
-same third-party caveat. -/
-theorem tooth_transplanted_discharge_releases_nothing :
-    (consumeUnderCapability demoSuite demoDeployment demoSibling demoRequest [⟨demoBound, 6⟩]
-      true (7 : Nat)).2 = none := by
-  rw [consumeUnderCapability.public_eqs, decide_eq_false demo_sibling_verifier_rejects,
-    consume.public_eqs]; rfl
-
-theorem tooth_transplanted_discharge_cannot_release :
-    (consumeUnderCapability demoSuite demoDeployment demoSibling demoRequest [⟨demoBound, 6⟩]
-      true (7 : Nat)).2 ≠ some 7 := by
-  rw [tooth_transplanted_discharge_releases_nothing]
-  decide
-
-#tooth_pair capability_release_discharge_not_transplantable_audited vs tooth_transplanted_discharge_cannot_release
-
-end CapabilityGate
 
 end Qsag.VolatileCoupon

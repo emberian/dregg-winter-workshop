@@ -1,5 +1,10 @@
 use super::*;
 
+use dregg_authmesh::{
+    digest50, AuthGrant, Digest50, GrantRecord, HostId, Meter, PrincipalPin, Target,
+};
+use dregg_mldsa44::MLDSA44_PK_LEN;
+
 impl core::fmt::Display for PolicyViolation {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(f, "{self:?}")
@@ -111,57 +116,57 @@ impl AuthorizedSignReleaseToken {
     }
 }
 
-/// Capability credential (`SpongeMacaroon` + 3P discharges or ephemeral `Compact1122` `PqBiscuit`)
-/// verified by [`PolicyEngine`] against trusted [`TransactionIntent`] facts *before* latching any
-/// BDOZ preprocessing slot.
-pub enum CapabilityGate<'a> {
-    Macaroon {
-        verifier: &'a MacaroonVerifier,
-        token: &'a SpongeMacaroon,
-        discharges: &'a [Discharge<'a>],
-    },
-    MacaroonRootKey {
-        root_key: &'a [u8; 32],
-        token: &'a SpongeMacaroon,
-        discharges: &'a [Discharge<'a>],
-    },
-    Biscuit {
-        authority_pk: &'a PqBiscuitAuthorityPublicKey,
-        dp: &'a qsag_fts::FrontierDpTable,
-        token: &'a PqBiscuit,
-        /// The audience's one consumption domain; see [`SealConsumptionDomain`].
-        domain: &'a mut dyn SealConsumptionDomain,
-    },
+/// An Authmesh capability presented to the threshold signer: a delegation chain from the
+/// custody root the signer pins to the requester, and the requester's ML-DSA-44 signature on
+/// its presentation for one intent. It is decided by `dregg_authmesh`
+/// ([`GrantRecord::authorize_ops`]), whose rules are compiled from `PanZk.Bushel.Authmesh`;
+/// this crate holds none of them.
+///
+/// The presentation names the object [`capability_target`] and the action
+/// [`capability_action`], so a signature for one intent authorizes no other. The release
+/// spends the intent's amount from the grant's slice through [`Meter`]: the embedder keeps
+/// one meter per grant across releases, so the grant's budget bounds the sum of what it
+/// releases. A refusal comes strictly before any BDOZ preprocessing slot is latched.
+pub struct AuthmeshCapability<'a> {
+    /// The deployment the presentation is bound to.
+    pub host_id: &'a HostId,
+    /// The custody root the signer pins: the pin of its ML-DSA-44 verifying key.
+    pub root: &'a PrincipalPin,
+    /// The delegation chain from the root, each link with the key that signed it.
+    pub record: &'a GrantRecord,
+    /// The requester's verifying key; the chain must end in its principal.
+    pub holder_key: &'a [u8; MLDSA44_PK_LEN],
+    /// The requester's signature on [`GrantRecord::presentation_message`] for
+    /// [`capability_target`] and [`capability_action`] of this intent.
+    pub tag: &'a [u8],
+    /// The units of the grant's slice already spent by earlier releases.
+    pub meter: &'a mut Meter,
 }
 
-impl CapabilityRequest {
-    /// Derive trusted [`CapabilityRequest`] facts directly from `(policy, intent, now, actions)`:
-    /// - `intent_digest = intent.canonical_digest()` (the release-token binding)
-    /// - `audience = policy.canonical_digest()`
-    /// - `resource = intent.recipient.commitment_256`
-    /// - `amount = intent.amount_units`
-    /// - `now = current_timestamp`
-    pub fn from_policy_intent(
-        policy: &TransactionPolicy,
-        intent: &TransactionIntent,
-        actions: u64,
-        current_timestamp: u64,
-    ) -> Self {
-        Self {
-            intent_digest: intent.canonical_digest(),
-            audience: policy.canonical_digest(),
-            resource: intent.recipient.commitment_256,
-            actions,
-            amount: intent.amount_units,
-            now: current_timestamp,
-        }
-    }
+/// The Authmesh object an intent acts on: the policy, and within it the recipient, each as
+/// the first eight bytes of its 32-byte commitment (little-endian). A grant scoped to
+/// `Object(policy, recipient)` names one recipient under one policy; `Bushel(policy)` names
+/// every recipient the policy allows. Two recipients share an object only on a 64-bit
+/// collision of their commitments.
+pub fn capability_target(policy: &TransactionPolicy, intent: &TransactionIntent) -> Target {
+    let word = |d: &[u8; 32]| {
+        let mut w = [0u8; 8];
+        w.copy_from_slice(&d[..8]);
+        u64::from_le_bytes(w)
+    };
+    (word(&policy.canonical_digest()), word(&intent.recipient.commitment_256))
 }
 
-/// Unified custody policy engine combining [`TransactionPolicy`], optional attenuated capability
-/// verification ([`SpongeMacaroon`] / [`PqBiscuit`]), and the 4-round Eurocrypt-2011 BDOZ barrier.
+/// The action an intent's presentation names: its whole canonical digest.
+pub fn capability_action(intent: &TransactionIntent) -> Digest50 {
+    digest50(b"QSAG.POLICY.CAPABILITY.INTENT.V1", &[&intent.canonical_digest()])
+}
+
+/// Unified custody policy engine combining [`TransactionPolicy`], an optional Authmesh
+/// capability ([`AuthmeshCapability`]), and the 4-round Eurocrypt-2011 BDOZ barrier.
 pub struct PolicyEngine<'a> {
     pub policy: &'a TransactionPolicy,
+    /// The operation bits a capability must confer on the intent's target.
     pub required_actions: u64,
 }
 
@@ -173,38 +178,34 @@ impl<'a> PolicyEngine<'a> {
         }
     }
 
-    /// Verify `capability` against the trusted `(policy, intent, current_timestamp)` facts.
+    /// Verify `capability` for `intent` at `current_timestamp` (the Authmesh era) and return
+    /// the grant it presents and the amount the release would spend from its slice; nothing
+    /// is spent.
     pub fn verify_capability(
         &self,
         intent: &TransactionIntent,
         current_timestamp: u64,
-        capability: &mut CapabilityGate<'_>,
-    ) -> Result<(), PolicyViolation> {
-        let req = CapabilityRequest::from_policy_intent(
-            self.policy,
-            intent,
-            self.required_actions,
-            current_timestamp,
-        );
-        let res = match capability {
-            CapabilityGate::Macaroon {
-                verifier,
-                token,
-                discharges,
-            } => verifier.verify(token, &req, discharges),
-            CapabilityGate::MacaroonRootKey {
-                root_key,
-                token,
-                discharges,
-            } => token.verify(root_key, &req, discharges),
-            CapabilityGate::Biscuit {
-                authority_pk,
-                dp,
-                token,
-                domain,
-            } => token.verify(authority_pk, dp, &req, *domain),
-        };
-        res.map_err(PolicyViolation::CapabilityDenied)
+        capability: &AuthmeshCapability<'_>,
+    ) -> Result<(AuthGrant, u64), PolicyViolation> {
+        let ctx = capability
+            .record
+            .authorize_ops(
+                capability.host_id,
+                capability.root,
+                capability.holder_key,
+                capability_target(self.policy, intent),
+                self.required_actions,
+                capability_action(intent),
+                capability.tag,
+                current_timestamp,
+            )
+            .map_err(PolicyViolation::CapabilityDenied)?;
+        let amount = u64::try_from(intent.amount_units)
+            .map_err(|_| PolicyViolation::CapabilityBudgetExceeded)?;
+        if !capability.meter.clone().charge(ctx.grant(), amount) {
+            return Err(PolicyViolation::CapabilityBudgetExceeded);
+        }
+        Ok((ctx.grant().clone(), amount))
     }
 
     /// Verify `capability` (if required/present) and then evaluate `policy` across `quorum_guards`
@@ -215,20 +216,28 @@ impl<'a> PolicyEngine<'a> {
         intent: &TransactionIntent,
         session_id: [u8; 32],
         current_timestamp: u64,
-        capability: Option<&mut CapabilityGate<'_>>,
+        capability: Option<&mut AuthmeshCapability<'_>>,
         quorum_guards: &mut [PolicySignerGuardShare],
         accel: &B,
     ) -> Result<AuthorizedSignReleaseToken, PolicyViolation> {
-        if let Some(gate) = capability {
-            self.verify_capability(intent, current_timestamp, gate)?;
-        }
-        evaluate_policy_committed_barrier(
+        let spend = match &capability {
+            Some(c) => Some(self.verify_capability(intent, current_timestamp, c)?),
+            None => None,
+        };
+        let token = evaluate_policy_committed_barrier(
             self.policy,
             intent,
             session_id,
             current_timestamp,
             quorum_guards,
             accel,
-        )
+        )?;
+        if let (Some(c), Some((grant, amount))) = (capability, spend) {
+            // `verify_capability` found this charge admitted by an unchanged meter.
+            if !c.meter.charge(&grant, amount) {
+                return Err(PolicyViolation::CapabilityBudgetExceeded);
+            }
+        }
+        Ok(token)
     }
 }

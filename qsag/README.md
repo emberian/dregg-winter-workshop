@@ -42,7 +42,7 @@ Cut-the-Hash evaluates only the secret hash-oracle layer inside MPC (depth 16 fo
 
 ### 19-Chain PQ Migration & Wallet/Credential Suite (`qsag-migrate`, `qsag-hd`, `qsag-policy`, `qsag-cred`)
 - **19 classical-to-PQ migration statements:** Proves classical key ownership inside `QSHEMOW2` / `QSAGZKH2` / `QSAGZKS2` across Bitcoin/Taproot/Ethereum `secp256k1`, Solana `Ed25519`, `BLS12-381`, and Zcash NU7 (Sapling, Orchard, ZIP-2005 Ironwood, ZIP-2007 Transparent).
-- **Wallets, policy & credentials:** `PiHdCommitInventory` HD wallets, velocity/allowlist `qsag-policy`, `SpongeMacaroon`, `PqBiscuit`, unlinkable `QSAGCAU1`, Shamir-SPDZ Poseidon2 TOPRF, threshold ML-DSA-44/65/87, and BlindVC.
+- **Wallets, policy & credentials:** `PiHdCommitInventory` HD wallets, velocity/allowlist `qsag-policy` (its signer's capability is an Authmesh grant decided by `dregg-authmesh`), unlinkable `QSAGCAU1`, Shamir-SPDZ Poseidon2 TOPRF, threshold ML-DSA-44/65/87, and BlindVC.
 
 ### Formal Verification (`lean/`, `aeneas/`)
 The [protocol library](lean/Qsag) covers signing, custody and aggregation. Two Aeneas packages connect selected Rust functions to Lean. The [assurance guide](ASSURANCE.md) distinguishes proof statements, call-site inventories, runtime audits and machine-code checks. See the [workshop design review](../docs/foundations/qsag.md) for the responsibilities of each path.
@@ -83,7 +83,7 @@ Additional entry points: `cargo run --release -p qsag-cli -- kat`, `cargo run --
 | `crates/qsag-solana-sbf/` | Zero-heap Agave SBF treasury (`sol_keccak256` `Everyday80-1TX`, `Standard128` dual-auth, `Cat1-1TX`) and LiteSVM suite |
 | `crates/qsag-core/`, `qsag-fts/`, `qsag-quorum/` | Cut-the-Hash signing (`SLH-DSA`, `Baggy`, `Jorts`, `JortsKeccak256`, `Corduroy`), `Compact1122`, `BeltLatch`, dynamic quorums, dealerless DKG |
 | `crates/qsag-agg/`, `qsag-accel/`, `qsag-asm/` | `HemQuintic128`, `zk-Hem v2`, `QSAGIVC2` provers/verifiers, Vulkan SPIR-V backends, constant-time assembly |
-| `crates/qsag-migrate/`, `qsag-hd/`, `qsag-addr/`, `qsag-policy/`, `qsag-cred/` | 19-chain classical-to-PQ migration proofs, HD wallets, addresses, spend policies, macaroons/Biscuit/TOPRF/BlindVC |
+| `crates/qsag-migrate/`, `qsag-hd/`, `qsag-addr/`, `qsag-policy/`, `qsag-cred/` | 19-chain classical-to-PQ migration proofs, HD wallets, addresses, spend policies, Authmesh-gated signing, TOPRF/BlindVC |
 | `crates/qsag-cli/` | CLI, KAT runner, and end-to-end Solana/Beam/SLH-DSA examples |
 | `lean/`, `aeneas/` | Lean 4 protocol proofs (`JortsKeccakProfiles`, WHIR certificates) and Aeneas MIR verifications |
 | `docs/`, `paper/`, `ASSURANCE.md` | GitHub Pages site (`docs/index.html`), benchmarks, Solana contract, Typst papers, assurance inventory |

@@ -252,7 +252,6 @@ public import Qsag.Custody.DistributedThresholdCustodyRefinement
 public import Qsag.Custody.IsolatedCnfTraceAndCoinBinding
 public import Qsag.Custody.JortsBeltLatchAndQuorumSwitching
 public import Qsag.Custody.KeyHidingAuthCustodyBound
-public import Qsag.Custody.MacaroonAttenuation
 public import Qsag.Custody.SeparatedCustody
 public import Qsag.Custody.ShamirThresholdCustodyRefinement
 public import Qsag.Custody.VolatileCoupon

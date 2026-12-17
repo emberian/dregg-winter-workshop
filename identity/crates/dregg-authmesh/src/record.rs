@@ -223,8 +223,8 @@ impl GrantRecord {
         Ok(genesis.id())
     }
 
-    fn gate(root: PrincipalId, ctx: &AuthCtx, target: Target, op: u32) -> Result<(), RecordError> {
-        let gate = PolicyGate { root, scope: GrantScope::Object(target.0, target.1), required_ops_mask: 1 << op, max_era: u64::MAX };
+    fn gate(root: PrincipalId, ctx: &AuthCtx, target: Target, required_ops_mask: u64) -> Result<(), RecordError> {
+        let gate = PolicyGate { root, scope: GrantScope::Object(target.0, target.1), required_ops_mask, max_era: u64::MAX };
         if !gate.admits(ctx, target) {
             return Err(RecordError::NotGranted);
         }
@@ -259,7 +259,7 @@ impl GrantRecord {
         let evidence: CallEvidence = CallEvidence::default();
         let p = Presentation { caller, root: root_id, target, action, authority: &authority, evidence: &evidence };
         let ctx = Verifier { auth: &ring, host_id }.context(&ConsumedDischarges::default(), &p, &p.message(), era)?;
-        Self::gate(root_id, &ctx, target, op)?;
+        Self::gate(root_id, &ctx, target, 1 << op)?;
         Ok(ctx)
     }
 
@@ -275,15 +275,15 @@ impl GrantRecord {
 
     /// [`Verifier::authorize`] of the holder's presentation of this chain for `action` on
     /// `target`, tagged `tag` by `holder_key`, then the gate: the chain from the root pinned by
-    /// `root` confers `op` on `target` for that root at `era`.
+    /// `root` confers every operation of `required_ops_mask` on `target` for that root at `era`.
     #[allow(clippy::too_many_arguments)]
-    pub fn authorize(
+    pub fn authorize_ops(
         &self,
         host_id: &HostId,
         root: &PrincipalPin,
         holder_key: &[u8; MLDSA44_PK_LEN],
         target: Target,
-        op: u32,
+        required_ops_mask: u64,
         action: Digest50,
         tag: &[u8],
         era: u64,
@@ -298,8 +298,24 @@ impl GrantRecord {
         let evidence: CallEvidence = CallEvidence::default();
         let p = Presentation { caller, root: root_id, target, action, authority: &authority, evidence: &evidence };
         let ctx = Verifier { auth: &ring, host_id }.authorize(&ConsumedDischarges::default(), &p, &p.message(), tag, era)?;
-        Self::gate(root_id, &ctx, target, op)?;
+        Self::gate(root_id, &ctx, target, required_ops_mask)?;
         Ok(ctx)
+    }
+
+    /// [`Self::authorize_ops`] for the one operation `op`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn authorize(
+        &self,
+        host_id: &HostId,
+        root: &PrincipalPin,
+        holder_key: &[u8; MLDSA44_PK_LEN],
+        target: Target,
+        op: u32,
+        action: Digest50,
+        tag: &[u8],
+        era: u64,
+    ) -> Result<AuthCtx, RecordError> {
+        self.authorize_ops(host_id, root, holder_key, target, 1 << op, action, tag, era)
     }
 }
 

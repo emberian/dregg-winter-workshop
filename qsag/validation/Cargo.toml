@@ -23,6 +23,8 @@ qsag-cred = { path = "../crates/qsag-cred", features = ["std"] }
 qsag-addr = { path = "../crates/qsag-addr", features = ["std"] }
 qsag-fts = { path = "../crates/qsag-fts", features = ["std"] }
 qsag-policy = { path = "../crates/qsag-policy", features = ["std"] }
+dregg-authmesh = { path = "../../identity/crates/dregg-authmesh" }
+dregg-mldsa44 = { path = "../../identity/crates/dregg-mldsa44" }
 qsag-hd = { path = "../crates/qsag-hd", features = ["std"] }
 qsag-migrate = { path = "../crates/qsag-migrate", features = ["std"] }
 qsag-quorum = { path = "../crates/qsag-quorum", features = ["std", "testing-ephemeral"], optional = true }
