@@ -103,6 +103,9 @@ pyret-g2	dreggference-sdk	test:personal_continuation	-	fill_evidence_on_local_os
 hiding	dreggference-p3	lib	-	ordinary_tape_matches_the_ordinary_terms exit_tape_matches_the_ordinary_terms exit_kernel_matches_the_dummy_rounds forms_are_the_lean_gates exit_forms_are_the_lean_gates	light	-	-
 hiding	dreggference-p3	test:payment	-	transfer_then_recipient_exit	heavy	-	--nocapture
 hiding	dreggference-p3	lib	-	s03_packet_and_screen_report_at_a_fixed_seed	heavy	-	--nocapture
+hiding	dreggference-p3	lib	-	exitp_opening_ignores_the_modeled_kernel exitp_sampled_views_are_real_prover_outputs	heavy	-	--nocapture --test-threads=1
+hiding	dreggference-p3	lib	-	opening_targets_do_not_certify_workshop_profiles	light	-	--nocapture
+hiding	dreggference-p3	lib	-	p3_native_hiding::tests::opening_ignores_the_modeled_kernel p3_native_hiding::tests::sampled_views_are_real_prover_outputs	heavy	-	--nocapture --test-threads=1
 keygate-authmesh	keygate-broker	test:tooth	-	tooth_edited_tokens_are_refused_and_narrowing_binds tooth_token_spend_cap_is_cumulative_across_attenuations tooth_provider_and_service_tables_are_disjoint tooth_unix_socket_protocol_end_to_end tooth_http_gateway_bearer_forward_and_sse git_land_reconciles_lost_replies_and_retries_only_with_the_original_cas tooth_uid_binding_and_seat_revocation	light	-	-
 keygate-authmesh	keygate	bin:keygate-worker	-	grant_ tooth_pod_claim_token every_grant_matches	light	-	-
 int-stack	dreggference-node	test:fi_journey	-	funded_signed_replay_purchase_settles_on_the_local_stack stack_stops_the_other_roles_when_one_fails	light	-	--nocapture --test-threads=1
@@ -118,7 +121,6 @@ mesh-offers	dreggference-lease	bin:fi-roles	-	offer	light	-	-
 mesh-offers	dreggference-lease	bin:gateway	-	worker_routes_and_unavailable_fallback	light	-	-
 mesh-fiat	dreggference-node	bin:dreggfi-devnetd	-	fresh_pool_checks_all_five_frozen_pins_and_rejects_host_joinsplit public_withdrawal_settles_only_on_pool5 discovery_v3_direct_checks an_empty_ledger_is_rebuilt_from_the_logs e2e_wibe_deposit_onion_claim_joinsplit_sweep http_e2e_hardened_routes_fiat_onion_swap	light	-	-
 sp-lanes	dsig-sheetpan	test:cycle_journal	-	-	light	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--nocapture
-pyret-g1	dreggference-sdk	example:private_purchase	-	tender::grant	light	-	-
 semvm	panzk-zkvm	test:sem_vm_payment	-	two_payments_independent_or_shared	light	-	--test-threads=1 --nocapture
 semvm	panzk-zkvm	test:zkhol_library_theorem	-	-	light	-	--test-threads=1 --nocapture
 mesh-exitp	dreggference-p3	test:sepolia_redeploy	-	sepolia_redeploy_on_anvil	heavy	-	--ignored --nocapture --test-threads=1
@@ -177,15 +179,14 @@ advproof	dsig-slab	test:forest_opening	-	-	light	DSIG_THREADS=4 RAYON_NUM_THREAD
 zkinfer	panzk-zkvm	lib	-	an_open_weights_thought_is_accepted_on_its_proof commons_mind_enforces_mail_pump_floor_reserve_and_seed_binding	light	-	--nocapture
 semvm-cost	panzk-zkvm	test:sem_vm_turn_cost	-	-	light	DSIG_THREADS=4 DSIG_SLAB_TRACE=1 DSIG_PCS_TRACE=1 SEMVM_VERIFY_TRACE=1	--test-threads=1 --nocapture
 solana-lift	panzk-zkvm	test:cycle_spl_transfer	-	step_program_matches_the_reference_runs spl_transfer_cycle spl_transfer_lattice_cycle	heavy	-	--nocapture
-certcall-text	panzk-zkvm	test:witnessed_text	-	str_check_ req_check_	light	-	--nocapture
+certcall-text	panzk-zkvm	test:witnessed_text	-	str_check_ req_check_ value_commit_	light	-	--nocapture
 certcall-text	panzk-zkvm	lib	-	witnessed_text::	light	-	-
 sp-join	panzk-zkvm	test:cycle_merge	-	-	heavy	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--nocapture
-sp-join	dsig-sheetpan	lib	-	cycle_key:: uniform:: work::tests dynamic_header line_quotient	light	-	-
 sp-join	panzk-zkvm	test:cycle_bundle	-	-	heavy	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--nocapture
+sp-join	dsig-sheetpan	lib	-	cycle_key:: uniform:: work::tests dynamic_header line_quotient	light	-	-
 wibe	dreggference-node	bin:dreggfi-devnetd	-	authmesh_gate_and_presentation_json_decode_to_the_seat_shapes	light	-	-
 mesh-fiat	path:dreggference/crates/dreggference-fiat	lib	-	linked_decisions_match_the_lean_evaluation	light	-	-
 certcall-records	panzk-zkvm	test:witnessed_call_records	-	one_direction_opens_in_a_hiding_proof_and_verifies a_statement_for_other_records_or_another_secret_is_not_this_proofs the_notarized_call_opens_in_both_directions_against_its_signed_commitments one_call_opens_both_directions_and_checks_the_request_in_one_hiding_proof	heavy	-	--nocapture
-zkinfer	dsig-hypergraph	test:clear_infer	-	measure_a_model_file	heavy	DSIG_CLEAR_INFER_BUNDLE=tests/measure/small.cbor	--ignored --nocapture
 hashco	panzk-zkvm	test:hash_cost	-	-	heavy	HASH_COST_DIR=/home/hbox/lanes/dww-integ/hash-cost DSIG_THREADS=16 RAYON_NUM_THREADS=16	--ignored --nocapture --test-threads=1
 sidecar	dsig-circle-p256	lib	-	roundtrip fft_matches low_degree eq_table mac_link gkr montgomery_fields qcr1 rfc6979 ed25519_sidecar secp256k1_sidecar ecfft_25519 multi_round batch_params pinned_ecfft	light	-	-
 sidecar	dsig-circle-p256	test:lean_concrete_security	-	deployed_params	light	-	-
@@ -220,6 +221,6 @@ solcons-join	panzk-zkvm	test:solana_fold_join	-	join_closes_a_captured_bank_at_a
 provercore	dsig-keccak-gkr	test:gkr	-	proof_bytes_of_fixed_inputs_are_pinned	light	-	-
 provercore	dsig-keccak-gkr	test:gkr	-	proof_bytes_of_fixed_inputs_are_pinned	light	DSIG_CLMUL=portable	-
 zkinfer	dreggference-node	lib	-	open_agent::tests::a_thought_is_kept_on_its_proof_with_no_worker open_agent::tests::mail_is_sealed_thought_about_paid_for_and_kept	light	-	--nocapture
-zkinfer	dsig-hypergraph	test:clear_infer	-	measure_a_model_file	heavy	DSIG_CLEAR_INFER_BUNDLE=tests/measure/small-2-7.cbor	--ignored --nocapture
-zkinfer	dsig-hypergraph	test:clear_infer	-	measure_a_model_file	heavy	DSIG_CLEAR_INFER_BUNDLE=tests/measure/tiny.cbor	--ignored --nocapture
 certcall-receipt-zkvm	dsig-dark-coord	lib	-	drgwibe1_	heavy	-	-
+zkinfer	dsig-hypergraph	test:clear_infer	-	measure_the_small_stack	heavy	-	--ignored --nocapture
+zkinfer	dsig-hypergraph	test:clear_infer	-	measure_the_tiny_stack	heavy	-	--ignored --nocapture
