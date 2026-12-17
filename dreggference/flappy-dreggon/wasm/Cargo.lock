@@ -127,6 +127,8 @@ dependencies = [
  "dregg-tab",
  "dsig-field",
  "hfhss-wire",
+ "pqtlsn-sol-wire",
+ "pqtlsn-wire",
  "sha2",
  "zeroize",
 ]
@@ -268,6 +270,25 @@ name = "libc"
 version = "0.2.191"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
+
+[[package]]
+name = "pqtlsn-sbf-crypto"
+version = "0.1.0"
+source = "git+https://github.com/emberian/pqtlsn.git?rev=296709103ac728834a562b2f72ebd53415d8da29#296709103ac728834a562b2f72ebd53415d8da29"
+
+[[package]]
+name = "pqtlsn-sol-wire"
+version = "0.1.0"
+source = "git+https://github.com/emberian/pqtlsn.git?rev=296709103ac728834a562b2f72ebd53415d8da29#296709103ac728834a562b2f72ebd53415d8da29"
+dependencies = [
+ "pqtlsn-sbf-crypto",
+ "pqtlsn-wire",
+]
+
+[[package]]
+name = "pqtlsn-wire"
+version = "0.1.0"
+source = "git+https://github.com/emberian/pqtlsn.git?rev=296709103ac728834a562b2f72ebd53415d8da29#296709103ac728834a562b2f72ebd53415d8da29"
 
 [[package]]
 name = "rustversion"
