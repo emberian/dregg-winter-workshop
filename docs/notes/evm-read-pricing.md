@@ -12,7 +12,7 @@ receipt witness independently. It does not run the vault.
 An offline replay followed both receipt trie paths from each pinned header,
 including the direct parent where applicable. It took the commitment and root
 from the emitted logs. Replaying the [generator's ETH
-prefill](../../dreggference/scripts/solana_fill_evidence.py) independently
+prefill](../../dreggference/crates/dreggference-sdk/tests/support/fill_evidence.rs) independently
 reconstructed the occupied frontier slots. The comparison checked **every
 135-byte hash input**, the slot and value written, the publication count and
 the root, and a synthetic carry through level 16.

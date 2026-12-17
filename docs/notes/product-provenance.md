@@ -4,7 +4,7 @@
 
 ## Why this works
 
-Each registered flat constant matrix has triples of 64-bit words at consecutive row addresses. Viewed as bits, it is a Boolean table indexed by six bit coordinates, the row coordinates and two coordinates selecting A, B, C or a zero side. Pad the unused rows with zero as well. The desired GF320 evaluation is the multilinear extension of this table at a public point. The [reference](../../dreggference/scripts/p3_panzk.py) builds three sets of equality weights, then computes products for every nonzero word. The alternative eliminates Boolean coordinates one at a time.
+Each registered flat constant matrix has triples of 64-bit words at consecutive row addresses. Viewed as bits, it is a Boolean table indexed by six bit coordinates, the row coordinates and two coordinates selecting A, B, C or a zero side. Pad the unused rows with zero as well. The desired GF320 evaluation is the multilinear extension of this table at a public point. The reference builds three sets of equality weights, then computes products for every nonzero word. The alternative eliminates Boolean coordinates one at a time.
 
 For a coordinate q and two neighboring entries a and b that differ in its address bit, the interpolated value is
 

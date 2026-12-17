@@ -296,7 +296,7 @@ export const interchain: Flow = {
   sources: [
     ["Solana payout and refund measurements", "docs/notes/solana-history.md"],
     ["ETH withdrawal after closing Chrome", "docs/notes/solana-exit.md"],
-    ["Browser recovery checks", "dreggference/web/scripts/solana-exit.mjs"],
+    ["Fill evidence on local Osaka", "dreggference/crates/dreggference-sdk/tests/support/fill_evidence.rs"],
     ["Reverse payments and costs", "docs/notes/solana/HANDOFF.md"],
     ["Payer restart and refund collection", "dreggference/scripts/reverse_order.py"],
     ["Escrow balances before and after collection", "dreggference/scripts/reverse_origin.py"],
