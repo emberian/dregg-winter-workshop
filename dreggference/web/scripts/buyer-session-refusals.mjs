@@ -3,7 +3,11 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { createServer } from "vite";
+import { readFileSync } from "node:fs";
 import { hash, simulatePayment } from "./buyer-payment-fixture.mjs";
+import {
+  OPERATOR, STRANGER_SEED, offerTerms, readyReport, registryReply, rpcUrl, signOffers, siteSolana,
+} from "./offer-fixture.mjs";
 
 const server = await createServer({server:{host:"127.0.0.1", hmr:false}, optimizeDeps:{noDiscovery:true}});
 const { buy, listOrders, signedReceipt, projection } = await server.ssrLoadModule("/src/buyer/session.ts");
@@ -12,17 +16,47 @@ const one = await simulatePayment(server, 1);
 const four = await simulatePayment(server, 4);
 await server.close();
 globalThis.location = new URL("https://fi-demo.dregg.pro");
+globalThis.document = { baseURI: "https://fi-demo.dregg.pro/" };
+// Ready reports carry offers signed when they are served: by the enrolled fixture operator, by a
+// second enrolled operator (`changed`), by a key the registry does not hold (`pin`), on other
+// terms (`price`) or issued a minute ago (`stale`). The registry reads and the vault module are
+// served below (scripts/offer-fixture.mjs).
+const solana = siteSolana();
+const endpoint = "wss://fi-demo.dregg.pro/bonsai";
+const registry = signOffers([], { solana });
+const second = { ...OPERATOR, seed: "6b".repeat(57), operator: "2e".repeat(32) };
+const registries = [registry, signOffers([], { solana, operator: second })];
+const vaultModule = readFileSync(new URL("../public/dreggfi_vault.wasm", import.meta.url));
+function signedOffer(fault, offers) {
+  const now = Math.floor(Date.now() / 1000);
+  const stale = fault === "stale";
+  const terms = offerTerms(pins, solana.pool_id, now - (stale ? 60 : 0), stale ? 120 : 60);
+  if (fault === "pin") terms.seed = STRANGER_SEED;
+  if (fault === "price") terms.unit_price = "2";
+  const operator = fault === "changed" && offers === 2 ? second : OPERATOR;
+  return readyReport(signOffers([terms], { solana, operator }).offers[0], now);
+}
+// The vault module and the registry reads, or undefined for a request to the worker.
+function served(url, init) {
+  if (url.endsWith("/dreggfi_vault.wasm"))
+    return new Response(vaultModule, { headers: { "Content-Type": "application/wasm" } });
+  if (url !== rpcUrl(solana)) return;
+  const { id, method, params } = JSON.parse(init.body);
+  const result = registryReply(registries, method, params, { solana });
+  assert.notEqual(result, undefined, "Unexpected Solana request " + method);
+  return Response.json({ jsonrpc: "2.0", id, result });
+}
 const bytes = hex => Buffer.from(hex, "hex");
 const tickBytes = n => Buffer.of(n, 0, 0, 0);
 if (!navigator.locks) Object.defineProperty(navigator, "locks", {
   value: { request: (_, options, work) => work({}) },
 });
 const failure = {
-  cap: /exceeds/, stale: /expired/, pin: /differ/, stop: /aborted/,
+  cap: /exceeds/, stale: /expired/, pin: /does not confirm/, price: /differ/, stop: /aborted/,
   terms: /disagree/, admit: /group 0/, nonce: /session mismatch/,
   word: /voucher/, skip: /voucher/, missing: /Missing projection/, swap: /does not match/,
   storage: /Disk full/, wrong: /group 1/, malformed: /Invalid worker reply/,
-  result: /another lease/, drop: /connection closed/, changed: /differ/, unfinished: /Incomplete/,
+  result: /another lease/, drop: /connection closed/, changed: /changed between leases/, unfinished: /Incomplete/,
   seed: /private opening/, repeated: /Repeated reservation/, interrupted: /aborted/,
   text: /Invalid worker reply/, large: /upload exceeded/, staleRecord: /Unverified continuation/,
   workerExit: /Worker exited/,
@@ -49,15 +83,15 @@ function receipts(prefix, tick) {
     const seq = (tick - 1) * 24 + i + 1;
     const matrix = (seq - 1) % 96;
     rc.writeBigUInt64LE(BigInt(matrix), 32);
-    rc.set(bytes(pins.worker_ed448_pk), 144);
+    rc.set(bytes(registry.worker_ed448_pk), 144);
     const sr = rc.subarray(315);
     sr.set(prefix.subarray(64, 96));
-    sr.set(bytes(pins.worker_ed448_pk), 32);
+    sr.set(bytes(registry.worker_ed448_pk), 32);
     sr.writeBigUInt64LE(1n, 89);
     sr.writeUInt32LE(matrix, 97);
     sr.writeUInt32LE(1, 101);
     sr.writeBigUInt64LE(BigInt(seq), 105);
-    sr.set(bytes(pins.worker_mldsa44_hash), 257);
+    sr.set(bytes(registry.worker_mldsa44_hash), 257);
     return rc;
   });
 }
@@ -71,24 +105,21 @@ async function run(fault, tokens = 1) {
   const funding = new Promise(resolve => { started = resolve; });
   const approval = new Promise(resolve => { resume = resolve; });
   globalThis.fetch = async (url, options) => {
+    const other = served(String(url), options);
+    if (other) return other;
     assert.equal(url, location.origin + "/v1/inference/offer");
     assert.equal(options.cache, "no-store");
     assert.equal(options.credentials, "omit");
     assert.equal(options.redirect, "error");
     assert.equal(options.referrerPolicy, "no-referrer");
-    const now = Math.floor(Date.now() / 1000);
     stats.offers++;
-    return Response.json({
-      ...pins, status: "ready", available: true, observed_unix_s: now,
-      checked_unix_s: now - (fault === "stale" ? 60 : 0),
-      worker_owner: (fault === "pin" || fault === "changed" && stats.offers === 2) ? "0".repeat(64) : pins.worker_owner,
-    });
+    return Response.json(signedOffer(fault, stats.offers));
   };
   globalThis.WebSocket = class {
     static OPEN = 1;
     readyState = 1;
     constructor(url) {
-      assert([pins.endpoint + "/control", pins.endpoint + "/compute"].includes(url));
+      assert([endpoint + "/control", endpoint + "/compute"].includes(url));
       stats.sockets++;
       this.control = url.endsWith("/control");
       this.first = true;
@@ -131,7 +162,7 @@ async function run(fault, tokens = 1) {
     dispose() {},
     async buy(_, requested, buyerPins, handlers) {
       assert.equal(requested, tokens);
-      assert.equal(buyerPins.ed448, pins.worker_ed448_pk);
+      assert.equal(buyerPins.ed448, registry.worker_ed448_pk);
       if (fault === "workerExit") {
         delayedLease = handlers.lease();
         await funding;
@@ -212,7 +243,7 @@ async function run(fault, tokens = 1) {
   return { storage, order, ...stats };
 }
 
-for (const fault of ["cap", "stale", "pin", "stop"])
+for (const fault of ["cap", "stale", "pin", "price", "stop"])
   assert.deepEqual((await run(fault)).funded, []);
 for (const fault of ["terms", "seed", "admit", "nonce", "word", "skip", "missing", "swap", "storage", "text", "interrupted", "large"])
   assert.equal((await run(fault)).vouchers, 0);

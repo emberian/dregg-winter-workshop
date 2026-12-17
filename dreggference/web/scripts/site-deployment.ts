@@ -94,3 +94,24 @@ export async function siteModule(path: string, publicDir: string, pinsDir: strin
   }
   return "export default " + JSON.stringify(site) + ";\n";
 }
+
+/**
+ * The esbuild plugin that resolves `virtual:dregg-site` for a bundle built outside Vite (the
+ * portable edition, the browser harnesses): the description `network` names under the web
+ * directory `root`, read with `read`.
+ */
+export function esbuildSite(network: string, read: (path: string) => Promise<Uint8Array>, root = ".") {
+  return {
+    name: "dregg-site",
+    setup(builder: {
+      onResolve(options: { filter: RegExp }, run: () => { path: string; namespace: string }): void;
+      onLoad(options: { filter: RegExp; namespace: string }, run: () => Promise<{ contents: string; loader: "js" }>): void;
+    }) {
+      builder.onResolve({ filter: /^virtual:dregg-site$/ }, () => ({ path: SITE_MODULE, namespace: "dregg-site" }));
+      builder.onLoad({ filter: /.*/, namespace: "dregg-site" }, async () => ({
+        contents: await siteModule(descriptionPath(root, network), root + "/public", root + "/src/flows", read),
+        loader: "js",
+      }));
+    },
+  };
+}

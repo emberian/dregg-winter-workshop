@@ -6,6 +6,7 @@ import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { keccak_256 } from "@noble/hashes/sha3.js";
 import { createServer } from "vite";
+import { PAYEE, offerTerms, readyReport, registryReply, rpcUrl, signOffers, siteSolana } from "./offer-fixture.mjs";
 
 const hex = bytes => "0x" + Buffer.from(bytes).toString("hex");
 const digest = bytes => hex(keccak_256(bytes));
@@ -19,13 +20,14 @@ deployment.code_hash = digest(bytecode);
 const model = (await server.ssrLoadModule("/src/flows/service-pins.json")).default;
 const s = deployment.service = { ...model, network: "ethereum-sepolia", chain_id: 11155111,
   pool: "0x" + "11".repeat(20), worker: "0x" + "22".repeat(20), p12: "0x" + "33".repeat(20),
-  endpoint: "wss://fi-demo.dregg.pro/eth/bonsai", unit_price: "1000000000000" };
+  unit_price: "1000000000000" };
 const opted = process.argv.includes("--early");
 if (opted) s.early_ticks = 4;
 const { ethStatus } = await server.ssrLoadModule("/src/buyer/eth-payment.ts");
 const { buy, listOrders } = await server.ssrLoadModule("/src/buyer/session.ts");
 const { waitForOffer } = await server.ssrLoadModule("/src/buyer/session-transport.ts");
 const { selector } = await server.ssrLoadModule("/src/buyer/evm-lease.ts");
+const { report } = await server.ssrLoadModule("/src/inference-offer.ts");
 await server.close();
 
 const payer = "0x" + "12".repeat(20);
@@ -34,7 +36,7 @@ const refundHash = "0x" + "d9".repeat(32);
 const blockHash = "0x" + "56".repeat(32);
 const event = digest(Buffer.from("Opened(bytes32,address,uint64,uint64)"));
 const values = new Map(["p12", "worker", "workerOwner", "modelSha256", "weiPerTick"].map((name, i) =>
-  [selector(name + "()"), "0x" + word([s.p12, s.worker, "0x" + s.worker_owner, "0x" + s.model_sha256, s.unit_price][i])]));
+  [selector(name + "()"), "0x" + word([s.p12, s.worker, "0x" + PAYEE, "0x" + s.model_sha256, s.unit_price][i])]));
 
 const epoch = 1_800_000_000;
 const minute = 60_000;
@@ -53,16 +55,47 @@ globalThis.location = new URL("https://fi-demo.dregg.pro");
 if (!navigator.locks) Object.defineProperty(navigator, "locks", {
   value: { request: (_, options, work) => work({}) },
 });
-const offer = () => {
+// Ready reports carry offers the fixture operator signs at the simulated second, on the installed
+// terms or with `settlement` changed; the page's registry reads and its vault module are served
+// here too (scripts/offer-fixture.mjs).
+const solana = siteSolana();
+const sessions = ["wss://fi-demo.dregg.pro/eth/bonsai"];
+const registry = signOffers([], { solana, sessions });
+const signed = new Map();
+const offer = (settlement = {}) => {
   const now = Math.floor(Date.now() / 1000);
-  return Response.json({ ...s, status: "ready", available: true, observed_unix_s: now, checked_unix_s: now });
+  const terms = offerTerms(s, "", now);
+  terms.settlement = { ...terms.settlement, ...settlement };
+  const key = JSON.stringify(terms);
+  if (!signed.has(key)) signed.set(key, signOffers([terms], { solana, sessions }).offers[0]);
+  return Response.json(readyReport(signed.get(key), now));
 };
+const vaultModule = readFileSync(new URL("../public/dreggfi_vault.wasm", import.meta.url));
+globalThis.document = { baseURI: "https://fi-demo.dregg.pro/" };
+// The vault module and the registry reads, or undefined for a request to the worker.
+function served(url, init) {
+  if (url.endsWith("/dreggfi_vault.wasm"))
+    return new Response(vaultModule, { headers: { "Content-Type": "application/wasm" } });
+  if (url !== rpcUrl(solana)) return;
+  const { id, method, params } = JSON.parse(init.body);
+  const result = registryReply(registry, method, params, { solana });
+  assert.notEqual(result, undefined, "Unexpected Solana request " + method);
+  return Response.json({ jsonrpc: "2.0", id, result });
+}
+// Accept one offer through the vault module on real timers: its startup deadline is no polling
+// delay, and the module stays loaded for every later check.
+clock = 0;
+const simulated = globalThis.setTimeout;
+globalThis.setTimeout = realTimeout;
+globalThis.fetch = async (url, init) => served(String(url), init);
+assert.equal((await report(await offer().json(), s)).state, "ready");
+globalThis.setTimeout = simulated;
 
 function opening(data) {
   const nonce = data.slice(10, 74), root = data.slice(74, 138);
   const scope = digest(Buffer.from(
     Buffer.from("DRGFI/ETH/DTIK/v1").toString("hex").padEnd(64, "0") +
-      word(s.chain_id) + word(s.pool) + word(payer) + word(s.worker) + s.worker_owner +
+      word(s.chain_id) + word(s.pool) + word(payer) + word(s.worker) + PAYEE +
       s.model_sha256 + nonce + word(s.unit_price), "hex"));
   const channel = digest(Buffer.from(scope.slice(2) + root, "hex"));
   return { scope, channel, root, expiry: data.slice(-64) };
@@ -144,16 +177,14 @@ async function exercise(mode) {
       default: throw Error("Unexpected call " + method);
     }
   } };
-  globalThis.fetch = async () => {
-    if (mode === "onlyWorker") return Response.json({ ...await offer().json(), early_ticks: 4 });
-    if (mode === "onlyBuyer" || (sends && mode === "revoked")) {
-      const ready = await offer().json();
-      delete ready.early_ticks;
-      return Response.json(ready);
-    }
-    if (sends && mode === "changed") return Response.json({ ...await offer().json(), pool: payer });
+  globalThis.fetch = async (url, init) => {
+    const other = served(String(url), init);
+    if (other) return other;
+    if (mode === "onlyWorker") return offer({ early_ticks: 4 });
+    if (mode === "onlyBuyer" || (sends && mode === "revoked")) return offer({ early_ticks: 0 });
+    if (sends && mode === "changed") return offer({ escrow: payer });
     if (sends && mode === "busy" && clock < maturity + minute)
-      return Response.json({ version: 1, status: "busy", available: false, observed_unix_s: Math.floor(Date.now() / 1000) });
+      return Response.json({ version: 2, status: "busy", available: false, observed_unix_s: Math.floor(Date.now() / 1000) });
     return offer();
   };
   globalThis.WebSocket = class {
@@ -239,11 +270,13 @@ for (const mode of opted
 
 clock = 0;
 let calls = 0;
-globalThis.fetch = async () => {
+globalThis.fetch = async (url, init) => {
+  const other = served(String(url), init);
+  if (other) return other;
   calls++;
   if (calls === 4) throw Error("Gateway unavailable");
   if (calls === 5) return new Response(null, { status: 503 });
-  if (clock < 16 * minute) return Response.json({ version: 1, status: "settlement_pending",
+  if (clock < 16 * minute) return Response.json({ version: 2, status: "settlement_pending",
     available: false, observed_unix_s: Math.floor(Date.now() / 1000) });
   return offer();
 };

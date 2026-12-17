@@ -9,6 +9,8 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { keccak_256 } from "@noble/hashes/sha3.js";
 import { build } from "esbuild";
+import { PAYEE } from "./offer-fixture.mjs";
+import { esbuildSite } from "./site-deployment.ts";
 
 const web = fileURLToPath(new URL("../", import.meta.url));
 const hex = bytes => "0x" + Buffer.from(bytes).toString("hex");
@@ -39,7 +41,8 @@ export async function installLease({rpc,mined}) {
   const deploy=data=>rpc("eth_sendTransaction",{from,data,gas:"0x1000000"}).then(mined);
   const {service}=JSON.parse(readFileSync(join(web,"src/flows/eth-service-pins.json")));
   const p12=(await deploy(hex(readFileSync(join(web,"../evm/artifacts/Zku1SemVmVerifier.init.bin"))))).contractAddress;
-  const r=await deploy(escrowInit()+word(p12)+word(worker)+service.worker_owner+
+  // The escrow's workerOwner is the payee a verified offer names; the fixture operator's here.
+  const r=await deploy(escrowInit()+word(p12)+word(worker)+PAYEE+
     service.model_sha256+word(service.unit_price));
   const escrow=r.contractAddress;
   const runtime=await rpc("eth_getCode",escrow,"latest");
@@ -51,7 +54,8 @@ export async function installLease({rpc,mined}) {
 
 // This additional entry is confined to the temporary rehearsal directory.
 // Reuse the actual browser payment module and sealed IndexedDB storage. The
-// fixture supplies a separate ephemeral storage secret and no worker offer.
+// fixture supplies a separate ephemeral storage secret and, in place of a
+// verified worker offer, only the payee such an offer would name.
 export async function localBuyer(pins,outDir) {
   await build({
     stdin:{contents:`
@@ -63,7 +67,7 @@ export async function localBuyer(pins,outDir) {
       const orderId=crypto.randomUUID();
       const read=()=>ethStatus(storage,orderId,0,AbortSignal.timeout(30000));
       export async function open(address) {
-        const fund=ethPayment({provider:window.ethereum,address},storage,()=>true);
+        const fund=ethPayment({provider:window.ethereum,address},storage,()=>true,undefined,{worker_owner:${JSON.stringify(PAYEE)}});
         const {grant,prefix,signature}=await fund({orderId,offset:0,count:1,signal:AbortSignal.timeout(30000)});
         grant.fill(0); prefix.fill(0);
         const {tx,channel,lease,remainder,refund}=await read();
@@ -81,7 +85,7 @@ export async function localBuyer(pins,outDir) {
     `,resolveDir:web},platform:"browser",bundle:true,format:"esm",outfile:join(outDir,"demo-lease.js"),
     plugins:[{name:"local-lease",setup(b){
       b.onLoad({filter:/\/eth-service-pins\.json$/},()=>({contents:JSON.stringify(pins),loader:"json"}));
-    }}],
+    }},esbuildSite(process.env.VITE_DREGG_NETWORK||"devnet",async file=>readFileSync(file),web)],
   });
 }
 

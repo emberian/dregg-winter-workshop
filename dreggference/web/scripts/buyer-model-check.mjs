@@ -62,7 +62,7 @@ try {
     const req = route.request();
     const u = new URL(req.url());
     if (u.href === site + "/v1/inference/offer") return route.fulfill({
-      json: { version: 1, status: "busy", available: false, observed_unix_s: Math.floor(Date.now() / 1000) },
+      json: { version: 2, status: "busy", available: false, observed_unix_s: Math.floor(Date.now() / 1000) },
     });
     if (u.origin !== site || req.method() !== "GET" || u.pathname.startsWith("/v1/") ||
         (!preparing && u.pathname.startsWith("/confidential-buyer.")) ||

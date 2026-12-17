@@ -8,6 +8,7 @@ import { resolve } from "node:path";
 import { createRequire } from "node:module";
 import { createServer, preview } from "vite";
 import { buyerTestOrigin, buyerTestArgs } from "./buyer-test-origin.mjs";
+import { offerTerms, readyReport, registryReply, signOffers, siteSolana } from "./offer-fixture.mjs";
 
 const require = createRequire(import.meta.url);
 const { chromium } = require("playwright");
@@ -20,7 +21,11 @@ if (model) {
   assert.equal(hash.digest("hex"), pins.model_sha256);
 }
 const site = "https://fi-demo.dregg.pro";
-const rpc = "https://api.devnet.solana.com/";
+const solana = siteSolana();
+const rpc = new URL(solana.rpc).href;
+// The fixture operator's registry; each ready report carries an offer it signs at that second.
+const registry = signOffers([], { solana });
+const offer = now => signOffers([offerTerms(pins, solana.pool_id, now)], { solana }).offers[0];
 const prompt = "The color of fresh snow is";
 const { cert, key, pin } = buyerTestOrigin();
 const options = { host: "127.0.0.1", port: 0, strictPort: false, https: { cert, key } };
@@ -72,8 +77,8 @@ try {
     if (url.href === site + "/v1/inference/offer" && req.method() === "GET") {
       const now = Math.floor(Date.now() / 1000);
       return route.fulfill({ json: busy
-        ? { version: 1, status: "busy", available: false, observed_unix_s: now }
-        : { ...pins, status: "ready", available: true, observed_unix_s: now, checked_unix_s: now } });
+        ? { version: 2, status: "busy", available: false, observed_unix_s: now }
+        : readyReport(offer(now), now) });
     }
     if (url.href === rpc) {
       const headers = {
@@ -81,10 +86,9 @@ try {
         "access-control-allow-headers": "content-type",
       };
       if (req.method() === "OPTIONS") return route.fulfill({ headers, status: 204 });
-      const { id, method } = req.postDataJSON();
-      if (method === "getGenesisHash") return route.fulfill({ headers, json: {
-        id, jsonrpc: "2.0", result: "EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG",
-      } });
+      const { id, method, params } = req.postDataJSON();
+      const result = registryReply(registry, method, params, { solana });
+      if (result !== undefined) return route.fulfill({ headers, json: { id, jsonrpc: "2.0", result } });
       if (method === "getMinimumBalanceForRentExemption" || method === "getBalance")
         return route.fulfill({ headers, json: { id, jsonrpc: "2.0",
           result: method === "getBalance" ? { context: { slot: 1 }, value: balance } : 890880 } });

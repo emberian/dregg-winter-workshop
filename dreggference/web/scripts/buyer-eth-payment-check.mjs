@@ -4,15 +4,19 @@ import assert from "node:assert/strict";
 import { createServer } from "vite";
 import { anvilFixture } from "./buyer-eth-fixture.mjs";
 import { hash } from "./buyer-payment-fixture.mjs";
+import { ethService, servedOffer } from "./offer-fixture.mjs";
 
 const [workerPort, anvilPort] = process.argv.slice(2).map(Number);
 assert(Number.isInteger(workerPort) && workerPort > 1023 && workerPort < 65536);
-const service = await (await fetch("http://127.0.0.1:" + workerPort + "/offer",
-  { redirect: "error", signal: AbortSignal.timeout(15000) })).json();
-assert.equal(service.status, "ready");
-for (const k of ["status", "available", "observed_unix_s", "checked_unix_s"]) delete service[k];
-const fixture = await anvilFixture(anvilPort, service);
+// The worker's signed offer gives the escrow terms and the payee (its offer.json names the site's
+// registry, scripts/offer-fixture.mjs).
+const served = servedOffer(await (await fetch("http://127.0.0.1:" + workerPort + "/offer",
+  { redirect: "error", signal: AbortSignal.timeout(15000) })).json());
 const server = await createServer({ server: { host: "127.0.0.1", hmr: false }, optimizeDeps: { noDiscovery: true } });
+const service = ethService(served.describe, (await server.ssrLoadModule("/src/flows/service-pins.json")).default);
+// The payee the page takes from the offer the registry confirmed.
+const offer = { ...service, worker_owner: served.describe.worker_owner };
+const fixture = await anvilFixture(anvilPort, service);
 Object.assign((await server.ssrLoadModule("/src/flows/eth-service-pins.json")).default, fixture.deployment);
 const { connectEth, ethPayment, ethStatus } = await server.ssrLoadModule("/src/buyer/eth-payment.ts");
 const { selector } = await server.ssrLoadModule("/src/buyer/evm-lease.ts");
@@ -58,7 +62,7 @@ globalThis.window = { ethereum: { async request(req) {
   return fixture.request(req);
 } } };
 const payer = await connectEth();
-const attempt = id => ethPayment(payer, storage, () => fault !== "stale")({ orderId: id, offset: 0, count: 1, signal });
+const attempt = id => ethPayment(payer, storage, () => fault !== "stale", undefined, offer)({ orderId: id, offset: 0, count: 1, signal });
 const status = id => ethStatus(storage, id, 0, signal);
 for (const [id, error] of Object.entries({ chain: /Select Ethereum/, payer: /payer changed/, kernel: /code/,
   escrow: /code/, price: /disagree/, preview: /identifier/, storage: /Disk full/, stale: /expired/ })) {

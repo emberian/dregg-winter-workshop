@@ -5,10 +5,16 @@ import {createRequire} from "node:module";
 import {pathToFileURL} from "node:url";
 import {resolve} from "node:path";
 import {createServer,preview} from "vite";
+import {offerTerms,readyReport,registryReply,rpcUrl,signOffers,siteSolana} from "./offer-fixture.mjs";
 const require=createRequire(import.meta.url);
 const {chromium}=require("playwright");
 const captured=require("../public/transfer-devnet.json");
 const pins=require("../src/flows/service-pins.json");
+// A ready worker serves an offer the enrolled fixture operator signs that second; the page reads
+// that operator's registry accounts (scripts/offer-fixture.mjs).
+const solana=siteSolana();
+const registry=signOffers([],{solana});
+const offer=now=>readyReport(signOffers([offerTerms(pins,solana.pool_id,now)],{solana}).offers[0],now);
 const signature=captured.transaction.transaction.signatures[0];
 const [arg,dir]=process.argv.slice(2);
 const file=arg&&arg!=="-"?pathToFileURL(resolve(arg)):null;
@@ -39,6 +45,8 @@ try {
       if(u.origin==="https://api.devnet.solana.com" && req.method()==="POST"){
         const {method,params}=req.postDataJSON();
         if(!net)return r.abort();
+        const registered=u.href===rpcUrl(solana)&&registryReply(registry,method,params,{solana});
+        if(registered!==undefined&&registered!==false)return ok({jsonrpc:"2.0",id:1,result:registered});
         if(method==="getSignaturesForAddress" && params[0]===pins.pool) {
           const row={signature,slot:captured.transaction.slot,blockTime:captured.transaction.blockTime,err:null};
           const other={...row,signature:"9c1hb5P2CB4Z9dKBJoVcFjeWsrQKVWThVLVuPrwYNbcZJC2vaBhseBy92yE63E1XHj9Wju66JQ4XhSarCDJECCY",
@@ -52,9 +60,8 @@ try {
         ...(pinOK?{}:{pool_id:"00".repeat(32)}),recent_txs:[{tx_signature:signature,kind:"joinsplit_direct_l1"}],
         leaf_count:"3",current_slot:captured.transaction.slot,pool_depth:12,min_security_tier:"Everyday80"});
       if(req.method()==="GET"&&u.pathname==="/v1/inference/offer")
-        return ok(worker ? {...pins, available:true, status:"ready", observed_unix_s:Math.floor(Date.now()/1000),
-          checked_unix_s:Math.floor(Date.now()/1000)}
-          : {version:1, available:false, status:"settlement_pending", observed_unix_s:Math.floor(Date.now()/1000)});
+        return ok(worker ? offer(Math.floor(Date.now()/1000))
+          : {version:2, available:false, status:"settlement_pending", observed_unix_s:Math.floor(Date.now()/1000)});
       errors.push(req.method()+" "+u.origin+u.pathname);return r.abort();
     });
     await page.goto(origin+"#network");

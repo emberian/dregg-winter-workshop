@@ -8,6 +8,7 @@ import { readFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { setTimeout as wait } from "node:timers/promises";
 import { build } from "esbuild";
+import { PAYEE } from "./offer-fixture.mjs";
 
 const binary = process.argv[2] ?? "../../target/debug/examples/evm_lease_ticks";
 const bundle = await build({ entryPoints: ["src/buyer/evm-lease.ts"], platform: "node", bundle: true,
@@ -62,7 +63,7 @@ try {
   const weiPerTick = 1_000_000_000_000n;
   const kernel = await send(relay, undefined, "0x" + readFileSync("../evm/artifacts/Zku1SemVmVerifier.init.bin").toString("hex"));
   const deploy = await send(relay, undefined, "0x" + code + word(kernel.contractAddress) + word(worker) +
-    pins.worker_owner + pins.model_sha256 + word(weiPerTick));
+    PAYEE + pins.model_sha256 + word(weiPerTick));
   const escrow = deploy.contractAddress;
   console.log({ kernelGas: gas(kernel), escrowGas: gas(deploy) });
   const call = data => rpc("eth_call", { to: escrow, data }, "latest");
@@ -70,7 +71,7 @@ try {
 
   async function fund(maxTicks, groups) {
     const now = Number(BigInt((await rpc("eth_getBlockByNumber", "latest", false)).timestamp));
-    const request = { chainId: 31337n, escrow, payer, worker, workerOwner: pins.worker_owner,
+    const request = { chainId: 31337n, escrow, payer, worker, workerOwner: PAYEE,
       modelSha256: pins.model_sha256, weiPerTick, maxTicks, now, expiry: now + 7200,
       admissionSecret: randomBytes(32), seed: randomBytes(32) };
     const lease = evmLease(request);

@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { turboshake256 } from "@noble/hashes/sha3-addons.js";
+import { PAYEE } from "./offer-fixture.mjs";
 
 export const hash = (...parts) => Buffer.from(turboshake256(
   Buffer.concat(parts.map(p => Buffer.from(p))), { D: 31, dkLen: 32 }));
@@ -49,7 +50,8 @@ export async function simulatePayment(server, count, options = {}) {
   let slot = 1_000_000, spent = false, deposits = 0, tx;
   const marker = Buffer.alloc(152);
   const signal = new AbortController().signal;
-  const order = { orderId: "offline", offset: 0, count, signal };
+  // The payee is the Pool5 owner root the operator's verified offer names.
+  const order = { orderId: "offline", offset: 0, count, payee: options.payee ?? PAYEE, signal };
   const wallet = {
     async deposit(note, signal, record) {
       deposits++;
