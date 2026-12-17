@@ -23,7 +23,6 @@ transport. The host and the optional SBF adapter use the same verifier.
 
 ## Atomic publication on the existing vault
 
-Pass `--atomic` to the [local generator](../../dreggference/scripts/solana_fill_evidence.py).
 The solver signs one transaction whose initialization code calls
 `fillSolanaIntentOnTarget` with all supplied ETH, then `commitRoot` with
 zero value. Both calls go to the same independently selected vault.
@@ -202,20 +201,18 @@ export DSIG_THREADS=2
 cargo test -j2 -p dreggference-wire --test solana_fill_evidence
 ```
 
-The [generator](../../dreggference/scripts/solana_fill_evidence.py)
-uses Python, local Foundry tools and existing Lean vault artifacts. If
-the artifacts are missing, use the [vault emission
+The [Rust generator](../../dreggference/crates/dreggference-sdk/tests/support/fill_evidence.rs)
+produces fresh delayed-publication (`DRGFEV04`) witnesses. It uses local
+Foundry Anvil and the existing Lean vault artifacts. If the artifacts are
+missing, use the [vault emission
 instructions](../../dreggference/evm/README.md#L305). The generator starts
 its own loopback Anvil, initializes placeholder verifier addresses for
-this fill-only run, replays the browser order, checks the exact exported
-event and forks from the pre-fill snapshot. It emits the pins solely for
-the test harness. A relay cannot supply its own trust anchor. Fresh blocks
-can have different hashes. The tests retain the configured chain, vault
-and code identity across runs.
+this fill-only run, fills the order after unrelated deposits, checks the
+exact exported event and forks for the three absence cases. It emits the
+pins solely for the test harness and checks every output with the same
+verifier. A relay cannot supply its own trust anchor. Fresh blocks have
+different hashes.
 
 ```sh
-export DSIG_THREADS=2
-export SOLANA_EVIDENCE_DIR="$(mktemp -d)"
-python3 dreggference/scripts/solana_fill_evidence.py "$SOLANA_EVIDENCE_DIR"
-cargo test -j2 -p dreggference-wire --test solana_fill_evidence
+cargo test --locked -p dreggference-sdk --test personal_continuation -- --ignored --exact fill_evidence_on_local_osaka
 ```

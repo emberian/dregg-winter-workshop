@@ -74,7 +74,7 @@ future external-input interface also needs envelope and allocation bounds.
   period 1939. Servers can replace their preferred updates or prune records.
 * `eth_getBlockByNumber` on [PublicNode execution RPC](https://ethereum-rpc.publicnode.com)
   supplied the two blocks, encoded with the workshop's
-  [21-field encoder](../../dreggference/scripts/solana_fill_evidence.py).
+  21-field encoder.
   For the parent, raw transactions came from [beacon slot 15876127](https://ethereum-beacon-api.publicnode.com/eth/v2/beacon/blocks/15876127)
   and receipts from `eth_getBlockReceipts("0x1966dab")`. Rebuilding both
   hexary tries with RLP-encoded transaction indices reproduced the execution

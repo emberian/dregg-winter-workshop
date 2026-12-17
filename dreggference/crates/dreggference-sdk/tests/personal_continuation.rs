@@ -522,6 +522,8 @@ use dreggference_sdk::{
     spine_vault::origin::adapter::{Relay, RESULT_BYTES},
 };
 use litesvm::LiteSVM;
+#[path = "support/fill_evidence.rs"]
+mod fill_evidence;
 #[path = "support/finality.rs"]
 mod finality;
 use solana_instruction::Instruction;
@@ -583,6 +585,26 @@ fn cold_continuation() {
     let refund = root.join("refund");
     fs::create_dir(&refund).unwrap();
     exercise(&refund, true);
+}
+
+/// The recorded browser order with a future expiry: the generator's own
+/// output must pass `evidence::verify` and both refusals of `verify_empty`.
+#[test]
+#[ignore = "local Anvil only"]
+fn fill_evidence_on_local_osaka() {
+    let recorded = include_bytes!("fixtures/solana-fill.bin");
+    let mut order = recorded[..596].to_vec();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    order[508..516].copy_from_slice(&(now + 3600).to_be_bytes());
+    let out = std::env::temp_dir().join(format!("dww-fill-out-{}", std::process::id()));
+    fill_evidence::generate(&out, &order, [7; 32], 5);
+    let pin = Checkpoint::decode(&fs::read(out.join("pin.bin")).unwrap()).unwrap();
+    let fill = evidence::verify(&pin, &fs::read(out.join("fill.bin")).unwrap()).unwrap();
+    assert_eq!((fill.index, fill.count, fill.note.amount), (5, 6, 91));
+    fs::remove_dir_all(out).unwrap();
 }
 
 fn exercise(root: &Path, refund_only: bool) {
@@ -705,17 +727,8 @@ fn exercise(root: &Path, refund_only: bool) {
     personal_finish::provision(root, &p, pin);
     save(&root.join("guard"), &[pin.funding, pin.admission].concat());
     for name in ["actual", "other"] {
-        assert!(Command::new("python3")
-            .arg("dreggference/scripts/solana_fill_evidence.py")
-            .arg(root.join(name))
-            .arg("--order")
-            .arg(root.join(format!("{name}.order")))
-            .arg("--payout")
-            .arg(hex(solver.pubkey().as_ref()))
-            .args(["--position", "5", "--delayed"])
-            .status()
-            .unwrap()
-            .success());
+        let order = get(&format!("{name}.order"));
+        fill_evidence::generate(&root.join(name), &order, solver.pubkey().to_bytes(), 5);
     }
     run("plan");
     assert!(p.recover(&store, pin, home(&p)).is_err());

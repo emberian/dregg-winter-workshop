@@ -1,15 +1,14 @@
 # Spending from an earlier execution block
 
-Run `scripts/check-solana-intents --forward` for one fresh funded order.
-The default `SOLANA_HISTORY_LINKS=64` selects a retained head 64 blocks
-after publication. Set it to zero for the direct checkpoint control.
+The forward run used one fresh funded order. It retained a head 64
+blocks after publication, with a direct checkpoint as the control.
 These are alternative histories on local Osaka Anvil and signed LiteSVM.
 The maker reserves funds once before the fork. The bank in each branch
 can reach only one terminal state.
 
 ## Authority
 
-The [reader](../../dreggference/web/scripts/solana-exit.mjs) reads the
+The reader reads the
 paid head directly from the running private node, pins the chain and vault
 from the approved order, checks its deployed runtime and derives its code
 hash from the local artifact. It ignores the generator's publication pin.

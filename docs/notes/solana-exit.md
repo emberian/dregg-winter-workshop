@@ -1,13 +1,13 @@
 # Paying a named ETH recipient from Solana
 
-The [local rehearsal](../../dreggference/web/scripts/solana-exit.mjs)
+The local rehearsal
 funds a fresh order before the solver pays ETH. The recipient closes the
 browser before the fill. A new browser context withdraws the **actual**
 proceeds with the wallet key, the 596-byte order and the opening from
 the settled reservation. No EVM event or snapshot reader enters recovery.
 
 1. Deploy the Lean vault and either the [staged JSP2 verifier](joined-row.md)
-   or the [experimental direct verifier](../../dreggference/web/scripts/p3-settle.mjs)
+   or the experimental direct verifier
    on loopback Osaka Anvil. A random deployer nonce varies the vault
    address. Read the actual pool ID, scope, chain ID and latest timestamp.
 2. Chrome opens a new wallet. Its public descriptor goes to the
@@ -22,7 +22,7 @@ the settled reservation. No EVM event or snapshot reader enters recovery.
    against the deployment and order. It tests rejection of a corrupt signature,
    a different order salt and a mismatched adapter.
    Chrome checks the intended ETH note owner and
-   closes. The [solver](../../dreggference/scripts/solana_fill_evidence.py)
+   closes. The solver
    fills after five unrelated deposits of 1–5 wei. It declares 99 wei and
    pays 100. The default transaction calls the vault twice and checks
    both results. [Atomic publication](solana-fill-evidence.md) binds
@@ -42,7 +42,7 @@ the settled reservation. No EVM event or snapshot reader enters recovery.
    to the root, amount, index and siblings. Chrome generates a new proof
    of the sole real input and a full withdrawal. The verifier executes on
    the original vault. The recipient gains 100 wei and the vault retains
-   the unrelated 15 wei. The [relayer](../../dreggference/web/scripts/row-settle.mjs)
+   the unrelated 15 wei. The relayer
    also checks rejection before verification and on replay.
 
 The passkey PRF is simulated with 32 fresh random bytes held in memory.
@@ -89,12 +89,7 @@ Everyday80 proof withdrew exactly 100 wei. A separate Standard128
 run at index 15 with a direct checkpoint withdrew 177 wei under a
 2,000,000,001-lamport order. Both were local JSP2 payments.
 
-Run `SOLANA_RUN_SUMMARY=/new/path.json scripts/check-solana-intents --forward`
-with a new file path. The optional summary contains public test counters,
-intent and decision IDs, no signing material. It is an observation of a
-test, not an independently verifiable certificate. Set `SOLANA_DELAYED=1`
-for the adjacent-block control or `SOLANA_HISTORY_LINKS=0` for a direct
-checkpoint. The Lair envelope currently admits 50,000 bytes of evidence
+The Lair envelope currently admits 50,000 bytes of evidence
 including the history and framing. Larger histories require a closer
 checkpoint or another representation. The signed tip is administered
 locally. The bank remains live during the two process restarts.
@@ -140,45 +135,14 @@ JSP2 security profile.
 
 ## Replay
 
-Use the [row verifier build instructions](joined-row.md#reproduce) and
-the [origin and adapter SBF builds](solana-origin.md#reproduce-locally).
-Run from the repository root with Chrome, Playwright and Foundry installed.
+The browser rehearsal is retired. Two cargo tests exercise the same fill
+evidence. `fill_evidence_on_local_osaka` deploys the Lean vault on a
+private Osaka Anvil, fills the recorded order after five deposits,
+publishes in the next block and checks the witness and three absence
+cases with the evidence verifier. `cold_continuation` carries a funded
+Solana reservation through that evidence to payout and refund in LiteSVM.
 
 ```sh
-cd dreggference/web
-export DSIG_THREADS=2
-node scripts/evm-check.mjs --solana-exit
-SOLANA_ETH_POSITION=4095 SOLANA_ETH_TTL=14400 node scripts/evm-check.mjs --solana-exit --standard128
+cargo test --locked -p dreggference-sdk --test personal_continuation -- --ignored --exact fill_evidence_on_local_osaka
+scripts/check-personal-continuation
 ```
-
-To vary the local example, set `SOLANA_ETH_LAMPORTS` (source principal),
-`SOLANA_ETH_WEI` (minimum), `SOLANA_ETH_DELIVERY` (actual payment, default
-minimum plus one), `SOLANA_ETH_POSITION` (0–4096) or `SOLANA_ETH_TTL`
-(seconds after the deployment block, default 3,600). Allow time for all
-unrelated deposits before expiry.
-
-The script prints the public evidence directory and intent ID. It talks to
-`origin_ipc::signed_named_forward` over stdin and stdout. No shared filesystem
-is needed between the bank and browser. For warm builds, `SOLANA_ORIGIN_TEST_BINARY` selects
-the SDK's `solana_origin` test executable and `ROW_TEST_BINARY` selects the
-wire crate's `row-lab` test executable. Both support absolute paths.
-`DREGG_PROGRAM_SO` and `DREGG_FILL_ADAPTER_SO` select matching SBF artifacts.
-
-For the direct experiment, use the [single-threaded direct wallet build](p3-native-browser.md)
-with the same `--rate` and `--folded` settings as the verifier. From the
-repository root, with `WALLET` pointing to the matching WASM file, run
-
-```sh
-python3 -B dreggference/scripts/p3_native.py --solana-exit --rate 5 --folded --wasm "$WALLET"
-```
-
-Use a separate rate 8 wallet for `--rate 8`. The direct launcher accepts
-`--warm` for prebuilt opening modules and `--programs` for the two
-wiring evaluators.
-
-To exercise the index encoding without the browser, pass `--position N` to
-the standalone evidence generator. Use `--legacy` to replay the original
-same-block fixture format. At 15 the two lowest base-four digits both equal three, exercising
-six left siblings and a carry into the next level. The standalone generator
-uses placeholder verifier addresses and stops before any spend. Add
-`--publish-each` to publish each prior root in a separate transaction.
