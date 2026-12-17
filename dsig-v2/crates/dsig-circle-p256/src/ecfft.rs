@@ -186,46 +186,64 @@ fn coset_points<B: PrimeField>(curve: &Curve<B>, p: (B, B), g: (B, B), m: usize)
     pts
 }
 
-/// The folding domain of size `2^m` (`1 <= m <= log_order`) from the pinned tree.
+/// The folding domain of size `2^m` from the pinned tree, foldable `min(m, log_order)` times.
+///
+/// For `m <= log_order` it is one coset `P' + <g'>` of the subgroup of order `2^m`. Beyond the
+/// tree's order it is the union of `2^(m - K)` cosets `[2c + 1] P + <g>` (`K = log_order`), the
+/// coset index in the high position bits (ECFFT part II: an evaluation domain is any union of
+/// disjoint basic subsets): the `x`-map of each 2-isogeny is one rational function, so every coset
+/// folds within itself and the layer codes stay Reed–Solomon codes on the union. Only the first
+/// `K` layers carry twiddles ([`FoldDomain::fold_depth`]), so codewords of up to `2^K` coefficients
+/// at any rate encode and fold.
 pub fn ecfft_domain<B: PrimeField + Scalar<Base = B>>(params: &EcfftParams<B>, m: usize) -> FoldDomain<B> {
-    assert!(m >= 1 && m <= params.log_order, "domain size 2^{m} beyond the tree's 2^{}", params.log_order);
+    assert!(m >= 1, "empty domain");
     assert!(params.check(), "pinned ECFFT parameters fail their check");
+    let k = m.min(params.log_order);
     let mut curve = params.curve;
     let mut g = Some(params.g);
     let mut p = Some(params.p);
     let mut order = params.log_order;
-    // Walk down to the curve whose image of `<g>` has order `2^m`.
-    while order > m {
-        let k = curve.dbl_n(g, order - 1).expect("order-2 point").0;
-        let iso = Iso2::new(&curve, k);
+    // Walk down to the curve whose image of `<g>` has order `2^k`.
+    while order > k {
+        let kx = curve.dbl_n(g, order - 1).expect("order-2 point").0;
+        let iso = Iso2::new(&curve, kx);
         g = iso.map(g);
         p = iso.map(p);
         curve = iso.image();
         order -= 1;
         debug_assert!(curve.on_curve(g) && curve.on_curve(p));
     }
-    let pts = coset_points(&curve, p.expect("coset offset"), g.expect("generator"), m);
-    let mut xs: Vec<B> = (0..1usize << m).map(|i| pts[bitrev(i, m)].0).collect();
+    let g = g.expect("generator");
+    let p = p.expect("coset offset");
+    let cosets = 1usize << (m - k);
+    let mut xs: Vec<B> = Vec::with_capacity(1usize << m);
+    let p2 = curve.dbl(Some(p));
+    let mut offset = Some(p);
+    for _ in 0..cosets {
+        let pts = coset_points(&curve, offset.expect("coset offset"), g, k);
+        xs.extend((0..1usize << k).map(|i| pts[bitrev(i, k)].0));
+        offset = curve.add(offset, p2);
+    }
 
-    let mut tw0 = Vec::with_capacity(m);
-    let mut tw1 = Vec::with_capacity(m);
-    for s in 0..m {
+    let mut tw0 = Vec::with_capacity(k);
+    let mut tw1 = Vec::with_capacity(k);
+    let mut g = Some(g);
+    for s in 0..k {
         tw0.push(xs.iter().step_by(2).copied().collect::<Vec<B>>());
         tw1.push(xs.iter().skip(1).step_by(2).copied().collect::<Vec<B>>());
-        if s + 1 == m {
+        if s + 1 == k {
             break;
         }
         // Kernel of the next isogeny: the order-2 point of the current `<g>`.
-        let k = curve.dbl_n(g, m - s - 1).expect("order-2 point").0;
-        let iso = Iso2::new(&curve, k);
+        let kx = curve.dbl_n(g, k - s - 1).expect("order-2 point").0;
+        let iso = Iso2::new(&curve, kx);
         let images = iso.psi_batch(&xs);
-        let next: Vec<B> = images.iter().step_by(2).copied().collect();
         for (b, pair) in images.chunks_exact(2).enumerate() {
             assert_eq!(pair[0], pair[1], "pair {b} of layer {s} does not share its image");
         }
+        xs = images.iter().step_by(2).copied().collect();
         g = iso.map(g);
         curve = iso.image();
-        xs = next;
     }
     let mut distinct = tw0[0].clone();
     distinct.extend_from_slice(&tw1[0]);
