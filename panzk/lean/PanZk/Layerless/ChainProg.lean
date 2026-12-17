@@ -510,7 +510,7 @@ def blockProg : M BlockOut := do
 /-! ## The operations -/
 
 /-- The block's bound words from the first slot after the environment. -/
-def blockOut : BlockOut := blockProg.out letBase
+@[irreducible] def blockOut : BlockOut := blockProg.out letBase
 
 /-- Operand words `at ..` equal operand words `at' ..`. -/
 def eqO (n at_ at' : Nat) : G := G.all ((List.range n).map fun i => G.eq (o (at_ + i)) (o (at' + i)))

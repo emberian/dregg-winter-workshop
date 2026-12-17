@@ -192,7 +192,9 @@ structure Encodes (P : Params) (D : NecessityState → List W) (s : St) (c : Cha
   gammaDenLt : P.gammaDen < 2 ^ 32
   windowPos : 1 ≤ P.emaWindow
   windowLt : P.emaWindow < 2 ^ 32
+  minBurnRefPos : 1 ≤ P.minBurnRef
   minBurnRefLt : P.minBurnRef < 2 ^ 48
+  safetyPos : 1 ≤ P.safetyBps
   safetyLe : P.safetyBps ≤ 5000
   genesisEraLt : P.genesisEra < 2 ^ 63
   eraLengthPos : 1 ≤ P.eraLength
