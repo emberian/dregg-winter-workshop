@@ -1,10 +1,10 @@
-//! Canonical persistent state of a `LayerlessSpineHost` (`SPNSNAP1`).
+//! Canonical persistent state of a `LayerlessSpineHost` (`SPNSNAP2`).
 
 use super::*;
 use crate::spine_sheetpan::SHEETPAN_CURSOR_BYTES;
 use crate::spined::{Dec, SpinedError, put_u32, put_u64};
 
-const MAGIC: &[u8; 8] = b"SPNSNAP1";
+const MAGIC: &[u8; 8] = b"SPNSNAP2";
 
 fn put_u128(out: &mut Vec<u8>, value: u128) {
     out.extend_from_slice(&value.to_le_bytes());
@@ -67,7 +67,6 @@ fn put_params(out: &mut Vec<u8>, params: &SpineParams) {
     put_u64(out, params.nft_depth as u64);
     put_u32(out, params.tct_log2_capacity);
     out.push(params.zk_profile.id());
-    out.push(dsig_slab::zk::UNIFORM_OPENING_WIRE_TAG);
 }
 
 fn get_params(d: &mut Dec<'_>) -> Result<SpineParams, SpinedError> {
@@ -88,9 +87,6 @@ fn get_params(d: &mut Dec<'_>) -> Result<SpineParams, SpinedError> {
         zk_profile: BinZkProfile::from_id(d.u8()?)
             .ok_or(SpinedError::Malformed("spine snapshot profile"))?,
     };
-    if d.u8()? != dsig_slab::zk::UNIFORM_OPENING_WIRE_TAG {
-        return Err(SpinedError::Malformed("spine snapshot PCS mode"));
-    }
     params
         .validate()
         .map_err(|_| SpinedError::Malformed("invalid spine snapshot parameters"))?;

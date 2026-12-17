@@ -16,9 +16,12 @@ use crate::spined::{
     put_meta_state, put_table, put_u32, put_u64,
 };
 
-const MAGIC: &[u8; 8] = b"BUSHSNP1";
-const AGENT_MAGIC: &[u8; 8] = b"BUSHSNP2";
-const ORACLE_MAGIC: &[u8; 8] = b"BUSHSNP3";
+/// The snapshot of a host without agents.
+pub(crate) const MAGIC: &[u8; 8] = b"BUSHSNP4";
+/// The snapshot of a host with an agent section.
+pub(crate) const AGENT_MAGIC: &[u8; 8] = b"BUSHSNP5";
+/// The snapshot of a host pinned to an oracle policy.
+const ORACLE_MAGIC: &[u8; 8] = b"BUSHSNP6";
 
 pub(super) fn count(out: &mut Vec<u8>, n: usize) {
     put_u64(out, n as u64);
@@ -481,7 +484,6 @@ impl<A: CallAuthenticator + Clone, F: FloorChecker + Clone> BushelHost<A, F> {
         };
         out.extend_from_slice(&self.host_id);
         out.push(self.zk_profile.id());
-        out.push(dsig_slab::zk::UNIFORM_OPENING_WIRE_TAG);
         put_u64(&mut out, self.anchor.root_era);
         put_u64(&mut out, self.anchor.now_era);
         put_domain(&mut out, &self.home);
@@ -645,9 +647,6 @@ impl<A: CallAuthenticator + Clone, F: FloorChecker + Clone> BushelHost<A, F> {
         out.host_id = d.arr()?;
         out.zk_profile = BinZkProfile::from_id(d.u8()?)
             .ok_or(SpinedError::Malformed("snapshot proof profile"))?;
-        if d.u8()? != dsig_slab::zk::UNIFORM_OPENING_WIRE_TAG {
-            return Err(SpinedError::Malformed("snapshot PCS mode"));
-        }
         if out.host_id != base.host_id
             || out.zk_profile != base.zk_profile
         {

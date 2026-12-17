@@ -24,7 +24,7 @@
 //! | `16`   | `QUERY_OPERATOR_BOND`: account id         | [`OperatorBond`], if bonded  |
 //! | `17`   | `SUBMIT_SHEETPAN_CHECKPOINT`: `SSC1` proof of the last block's nullifier insertion | empty |
 //! | `18`   | `EXPORT_SHEETPAN_TIP`                     | [`SheetpanTipExport`]        |
-//! | `19`   | `SUBMIT_TRANSITION`: next count, state, public advice, SSP1 | empty |
+//! | `19`   | `SUBMIT_TRANSITION`: next block count, state, public advice, cycle receipt | empty |
 //! | `20`   | `EXPORT_TRANSITION`                       | optional [`TransitionTip`] |
 //! | `21`   | `SUBMIT_FOLDED` (delegated deployment only) | [`TurnOutcome`] |
 //! | `22`   | `OPEN_AGENT`: owner, target, tag, boundary | empty |
@@ -38,10 +38,11 @@
 //! domain. Ordinary genesis continues to use MLDSA44_AUTH_CONTEXT.
 //!
 //! A registered transition has an independent application tip. The daemon
-//! checks the next public advice against its local state and the cumulative
-//! proof against genesis. Compact journal records and two alternating proof
-//! files preserve the latest receipt across restarts. This stream grants no
-//! vault or checkpoint authority.
+//! replays the next block from its public advice and its local tip, and
+//! accepts the cycle receipt only if it proves the replayed state and digest.
+//! Compact journal records and two alternating proof files preserve the
+//! latest receipt across restarts. This stream grants no vault or checkpoint
+//! authority.
 //!
 //! `SUBMIT_TURN` takes every [`HostOp`] under a clear delegation chain or a capability slot,
 //! including discharges carrying canonical zkTLS transcripts. Opcodes 6–8 carry the bounded
@@ -910,7 +911,6 @@ fn put_applied_checkpoint(out: &mut Vec<u8>, applied: &AppliedCheckpoint) {
     put_u64(out, dpwt.fee_burned);
     put_u64(out, applied.proofs.height);
     out.push(applied.proofs.profile.id());
-    out.push(dsig_slab::zk::UNIFORM_OPENING_WIRE_TAG);
     out.extend_from_slice(&applied.proofs.transcript);
     put_u64(out, applied.proofs.turns as u64);
     put_u64(out, applied.proofs.batched_turns as u64);
@@ -946,9 +946,6 @@ fn get_applied_checkpoint(d: &mut Dec<'_>) -> Result<AppliedCheckpoint, SpinedEr
     };
     let proof_height = d.u64()?;
     let profile = BinZkProfile::from_id(d.u8()?).ok_or(SpinedError::Malformed("proof profile"))?;
-    if d.u8()? != dsig_slab::zk::UNIFORM_OPENING_WIRE_TAG {
-        return Err(SpinedError::Malformed("PCS mode"));
-    }
     let transcript = d.arr()?;
     let turns = d.u64()? as usize;
     let batched_turns = d.u64()? as usize;

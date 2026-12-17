@@ -327,17 +327,14 @@ impl TwistPageVk {
             segs.extend_from_slice(name.as_bytes());
             segs.extend_from_slice(&(*vars as u64).to_le_bytes());
         }
-        let profile_mode = [
-            match self.profile {
-                BinZkProfile::Everyday80 => 0u8,
-                BinZkProfile::Standard128 => 1,
-                BinZkProfile::Qrom148 => 2,
-            },
-            dsig_slab::zk::UNIFORM_OPENING_WIRE_TAG,
-        ];
+        let profile = [match self.profile {
+            BinZkProfile::Everyday80 => 0u8,
+            BinZkProfile::Standard128 => 1,
+            BinZkProfile::Qrom148 => 2,
+        }];
         digest50(
-            b"bushel.agent.twist.page.vk.v1",
-            &[&segs, self.prefix.as_bytes(), &self.params.descriptor(), &profile_mode],
+            b"bushel.agent.twist.page.vk.v2",
+            &[&segs, self.prefix.as_bytes(), &self.params.descriptor(), &profile],
         )
     }
 
@@ -945,16 +942,13 @@ impl AgentPendingForm {
         let bounds = self
             .bounds
             .map_or(vec![0u8], |b| [&[1u8][..], &b.bytes()].concat());
-        let proof_kind = [
-            match self.profile {
-                BinZkProfile::Everyday80 => 0u8,
-                BinZkProfile::Standard128 => 1,
-                BinZkProfile::Qrom148 => 2,
-            },
-            dsig_slab::zk::UNIFORM_OPENING_WIRE_TAG,
-        ];
+        let proof_kind = [match self.profile {
+            BinZkProfile::Everyday80 => 0u8,
+            BinZkProfile::Standard128 => 1,
+            BinZkProfile::Qrom148 => 2,
+        }];
         digest50(
-            b"bushel.agent.pending_form.v1",
+            b"bushel.agent.pending_form.v2",
             &[
                 &words_bytes(&[self.owner, self.bushel_id, self.instance_id]),
                 &self.pre_boundary.root(),

@@ -7,7 +7,7 @@ use crate::wire::{MAX_WIRE_BYTES, WireError, WireReader, WireWriter};
 use dsig_hypergraph::kernel_receipt::{KernelDigest, ReceiptError, pinned};
 use std::collections::BTreeMap;
 
-const MAGIC: &[u8; 8] = b"AGREG001";
+const MAGIC: &[u8; 8] = b"AGREG002";
 const MAX_KEYS: usize = 65_536;
 const MAX_SEGMENTS: usize = 4096;
 
@@ -81,7 +81,6 @@ fn write_page(w: &mut WireWriter, key: &Digest50, vk: &TwistPageVk) -> Result<()
     validate_page(key, vk)?;
     w.raw(key);
     w.u8(vk.profile.id());
-    w.u8(dsig_slab::zk::UNIFORM_OPENING_WIRE_TAG);
     w.u8(vk.params.log_k as u8);
     w.u8(vk.params.log_t as u8);
     w.blob(vk.prefix.as_bytes());
@@ -104,9 +103,6 @@ fn text(r: &mut WireReader<'_>) -> Result<String, WireError> {
 fn read_page(r: &mut WireReader<'_>) -> Result<(Digest50, TwistPageVk), WireError> {
     let key = r.arr()?;
     let profile = BinZkProfile::from_id(r.u8()?).ok_or(WireError::Invalid("Twist profile"))?;
-    if r.u8()? != dsig_slab::zk::UNIFORM_OPENING_WIRE_TAG {
-        return Err(WireError::Invalid("Twist PCS mode"));
-    }
     let log_k = r.u8()? as usize;
     let log_t = r.u8()? as usize;
     let params = dsig_slab::twist::params(log_k, log_t).map_err(WireError::nested)?;

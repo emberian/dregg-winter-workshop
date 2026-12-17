@@ -44,11 +44,6 @@ pub(crate) const LABEL_RUN: &[u8] = b"dsig-spine/zk/coprocessor";
 /// The label under which [`ZkSlabProver::commit_uniform`] rekeys the prover's generator.
 const LABEL_PROVER_RNG: &[u8] = b"dsig-spine/zk/prover-rng/v1";
 
-/// The byte a wire format writes for the hiding opening it carries: the uniform opening (`ZKU1`,
-/// a single coset `BinPcs` opening with `J = 16` uniform rows, per-row pad blocks, padded claim
-/// batch and folded bank [`WordClaim`]), the only one. Encoders write it and decoders refuse any
-/// other byte.
-pub const UNIFORM_OPENING_WIRE_TAG: u8 = 2;
 
 /// The [`BinTarget`] enforced by the uniform opening (`ZKU1`) for a [`BinZkProfile`]:
 /// `Everyday80` upgrades to 128-bit classical ROM (`Classical128`, 48-byte digests),
