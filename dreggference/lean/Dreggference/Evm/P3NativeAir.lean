@@ -1,5 +1,5 @@
 -- SPDX-License-Identifier: Apache-2.0 OR MIT
-import Dreggference.Evm.P3Wide
+import Dreggference.Evm.P3AirCommon
 import Dreggference.Evm.CompileSound
 import Dsig.Tactics.StdAxioms
 
@@ -15,52 +15,8 @@ NativePaymentSound gives the interactive algebra separately.
 -/
 namespace Dreggference.Evm.P3NativeAir
 set_option autoImplicit false
-open Dreggference.Evm EvmDsl
+open Dreggference.Evm EvmDsl P3AirCommon
 
-private def c := pushNat
-private def g (p : Nat) := eMload (c p)
-private def put (p : Nat) := mstore (c p)
-private def inc (p n : Nat) := put p (eAdd (g p) (c n))
-private def dec (p n : Nat) := put p (eSub (g p) (c n))
-private def slot (p : Nat) (j : EvmStmt) := eAdd (c p) (eShl j (c 5))
-private def entry (p : Nat) (j : EvmStmt) := eMload (slot p j)
-private def times := P3Wide.times
-private def must (p : EvmStmt) (n : Nat) :=
-  unlessDo p (seqList [put 0 (c n), c 32, c 0, .halt .revertOp])
-
--- P3Wide owns scratch below 0x400. Coordinate arrays are packed field
--- values in 32-byte slots. The linked evaluators take 24-byte LE fields.
-private def j := 0x400
-private def pos := 0x420
-private def bytes := 0x440
-private def t := 0x460
-private def sigma := 0x480
-private def wt := 0x4a0
-private def gamma := 0x4c0
-private def eta := 0x4e0
-private def ptr := 0x500
-private def poly := 0x520
-private def linear := 0x540
-private def coef := 0x560
-private def a := 0x580
-private def b := 0x5a0
-private def d := 0x5c0
-private def tmp := 0x5e0
-private def k := 0x600
-private def mask := 0x620
-private def state := 0x800
-private def r := 0xa00
-private def u := 0xd00
-private def v := 0x1000
-private def raw := 0x1300
-private def aux := 0x1900
-private def table := 0x2400
-private def readF := P3Wide.readF table
-
-private def loop (n : Nat) (body : List EvmStmt) := seqList [
-  put j (c 0), whileDo (eLt (g j) (c n)) (seqList (body ++ [inc j 1]))]
-
-private def pre (tag : Nat) := put (state-32) (c (0x445757503353303300+tag))
 private def digest (salted : Bool) (n : EvmStmt) :=
   if salted then eKeccakMem (c (state-9)) (eAdd n (c 9))
   else eKeccakMem (c state) n
@@ -68,26 +24,6 @@ private def digest (salted : Bool) (n : EvmStmt) :=
 private def absorb (salted : Bool) (src len : EvmStmt) := seqList [
   calldataCopy (c (state+32)) src len,
   put state (digest salted (eAdd (c 32) len))]
-
-private def squeeze (dst : Nat) := put dst (P3Wide.readMem table (c state))
-private def save (offset : Nat) :=
-  mcopy (eAdd (c (raw+offset)) (eMul (g j) (c 24))) (c state) (c 24)
-
--- The ascending packet stores c0,c2,...,cd. Recover the linear term
--- from the running claim and start Horner at cd. The mask recurrence
--- uses the same circuit, with the previous mask as its incoming claim.
-private def advance (stride : Nat) (load : EvmStmt → EvmStmt) :=
-  let first := eAdd (g pos) (c stride)
-  seqList [
-    put ptr (eSub (eAdd (g pos) (g bytes)) (c stride)),
-    put poly (load (g ptr)), put linear (eXor (g sigma) (g poly)),
-    whileDo (eGt (g ptr) first) (seqList [
-      dec ptr stride, put coef (load (g ptr)),
-      put linear (eXor (g linear) (g coef)),
-      put poly (eXor (g coef) (times (g poly) (g t)))]),
-    put poly (eXor (g linear) (times (g poly) (g t))),
-    put sigma (eXor (load (g pos)) (times (g t) (g poly))),
-    put pos (eAdd (g pos) (g bytes))]
 
 private def outer (salted : Bool) := seqList [
   loop 22 [
@@ -124,60 +60,6 @@ private def inner (salted : Bool) := seqList [
     advance 24 readF, put wt (times (g wt) (g t))],
   calldataCopy (c (raw+1104)) (c 0) (c 352)]
 
--- Mask j occupies the first three words of logical slot 65024 + 4j.
--- The low six bit coordinates select monomials 1,X,...,X^63. The two
--- limb coordinates select 1,Y,Y² in the packed extension.
-private def maskBasis :=
-  let factor := fun i => eXor (c 1)
-    (times (g (v+32*i)) (c (P3Wide.pack64 (1 <<< (1 <<< i)) ^^^ 1)))
-  let lo := g (v+6*32)
-  let hi := g (v+7*32)
-  seqList [
-    put k (factor 0),
-    seqList ((List.range 5).map fun i => put k (times (g k) (factor (i+1)))),
-    put tmp (times lo hi),
-    put a (eXor (c 1) (eXor lo (eXor hi (g tmp)))),
-    put a (eXor (g a) (eXor (times (c 4) (eXor lo (g tmp)))
-                             (times (c 16) (eXor hi (g tmp))))),
-    put k (times (g k) (g a)),
-    seqList ((List.range 7).map fun i => put k (times (g k) (g (v+32*(15+i)))))]
-
--- Expand only prefixes with a descendant in [0,70]. The final split
--- also writes an unused sibling at slot 71. A descending pass keeps
--- each unread parent intact as the next level replaces this one.
-private def expandMasks := seqList [
-  put aux (c 1),
-  seqList ((List.range 7).reverse.map fun i => seqList [
-    put j (c (1 + (70 >>> (i+1)))),
-    whileDo (g j) (seqList [
-      dec j 1, put a (entry aux (g j)),
-      put b (times (g (v + 32*(i+8))) (g a)),
-      put ptr (eAdd (c aux) (eShl (g j) (c 6))),
-      mstore (g ptr) (eXor (g a) (g b)), mstore (eAdd (g ptr) (c 32)) (g b)])])]
-
-private def maskWeight := seqList [
-  maskBasis, expandMasks,
-  put d (g sigma), put sigma (c 0), put pos (c (aux+96)),
-  loop 22 [
-    put t (entry u (g j)),
-    put bytes (eAdd (c 96) (eMul (c 64) (eIsZero (g j)))),
-    advance 32 eMload],
-  put a (eXor (g (aux+32)) (times (g gamma) (g (aux+64)))),
-  put a (eXor (g aux) (times (g gamma) (g a))),
-  put b (times (g u) (eXor (g u) (c 1))),
-  put mask (times (g k) (eXor (times (g eta) (g sigma)) (times (g a) (g b)))),
-  put sigma (g d)]
-
-private def invoke (addr out err : Nat) := seqList [
-  c 64, c out, c 1456, c raw, c addr, eGas, .prim (.coreOp 0xfa),
-  c tmp, .prim (.coreOp 0x52),
-  must (g tmp) err, must (eEq eReturndataSize (c 64)) (err+1)]
-
-private def direct (regular ordinary : Nat) := seqList [
-  invoke regular aux 2, invoke ordinary (aux+64) 4,
-  put a (eXor (g aux) (g (aux+64))),
-  put b (eXor (g mask) (eXor (g (aux+32)) (g (aux+96))))]
-
 -- Lookup binds both answers to the exact raw coordinates and statement
 -- reconstructed here. The mask, final equation and PCS remain per child.
 private def fromBook (book : Nat) := seqList [
@@ -185,10 +67,6 @@ private def fromBook (book : Nat) := seqList [
   c 64,c aux,c 1648,c raw,c book,eGas,.prim (.coreOp 0xfa),
   must .skip 8, must (eEq eReturndataSize (c 64)) 9,
   put a (g aux), put b (eXor (g mask) (g (aux+32)))]
-
-private def finish := seqList [
-  put tmp (readF (c 3168)),
-  must (eEq (eXor (g sigma) (times (g wt) (g a))) (times (g b) (g tmp))) 6]
 
 -- The PCS consumes the selector first, then variables 21 down to 0.
 private def reading := seqList [
@@ -209,10 +87,11 @@ def profile (salted : Bool) (program regular ordinary book : Nat) : EvmProg :=
       put state (c program),
       if salted then pre 4 else .skip, absorb salted (c 0) (c 384),
       if salted then pre 5 else .skip,
-      outer salted, inner salted, maskWeight,
-      if book == 0 then direct regular ordinary else
-        ifThenElse (eEq eCalldataSize (c 3384)) (fromBook book) (direct regular ordinary),
-      finish, reading] }
+      -- Mask j occupies the first three words of logical slot 65024 + 4j.
+      outer salted, inner salted, maskWeight 22 71,
+      if book == 0 then direct regular ordinary 1456 1456 else
+        ifThenElse (eEq eCalldataSize (c 3384)) (fromBook book) (direct regular ordinary 1456 1456),
+      finish 3168, reading] }
 
 def linked := profile false
 
