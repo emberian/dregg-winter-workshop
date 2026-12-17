@@ -390,7 +390,7 @@ rejected by `Lair.invokeSwissCap` even when its membranes are empty and its `Aut
 Closing `H15`: an attacker (`caller = 2#64`) cannot freeze a cell controlled by `1#64`, and a
 context targeting a sibling cell (`⟨10, 2⟩`) cannot freeze `⟨10, 1⟩`. -/
 #tooth tooth_unauthorized_migration_freeze_rejected :
-    let cid : CellId := (10#64, 1#64)
+    let cid : CellId := (10#64, 1#400)
     let sib : Target := ⟨10#64, 2#400⟩
     let cell := sampleCell cid .tab 1#64
     let lairOpt := (Lair.empty 1 0#400).openCell cell
@@ -405,7 +405,7 @@ Closing `H-11`:
 2. Activating a frozen snapshot onto a destination `Lair` where `CellId` is already occupied
    (even at equal epoch `0`!) is strictly refused! -/
 #tooth tooth_mixed_kind_and_occupied_target_migration_rejected :
-    let cid : CellId := (10#64, 1#64)
+    let cid : CellId := (10#64, 1#400)
     let tabCell := sampleCell cid .tab 1#64
     let clsCell := sampleCell cid .classInstance 1#64
     let frozenSnap := { tabCell with frozenTo := some 2 }

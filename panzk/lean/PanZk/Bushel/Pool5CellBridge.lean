@@ -284,8 +284,8 @@ def absorbWords (H : Sponge64) (acc : Hash256) : List (BitVec 64) → Hash256
 outCommitments)` — eliminates arbitrary caller-supplied `payloadOf` functions! -/
 def canonicalPayloadWords (p : Pool5CellValuePort) : List (BitVec 64) :=
   let hdr : List (BitVec 64) :=
-    [ domPool5CellPayload, p.cellId.1, p.cellId.2
-    , BitVec.ofNat 64 p.cellDeltas.length
+    [domPool5CellPayload, p.cellId.1] ++ digest50To7Words p.cellId.2 ++
+    [ BitVec.ofNat 64 p.cellDeltas.length
     , BitVec.ofNat 64 p.inNullifiers.length
     , BitVec.ofNat 64 p.notesOut.length ]
   let deltasFlat := p.cellDeltas.flatMap fun d => [d.asset, d.delta]
@@ -716,7 +716,7 @@ strictly refused by BOTH `PortConserves` and the executable checker `conservesFo
     let asset : AssetId := 1#64
     let aid := testBridge.toPool5 asset
     let port : Pool5CellValuePort := {
-      cellId := (10#64, 1#64)
+      cellId := (10#64, ObjectName.index 1#64)
       preStateCommit := dummyDigest50
       postStateCommit := dummyDigest50
       poolRoot := [0#64, 0#64, 0#64, 0#64]
@@ -745,7 +745,7 @@ with zero cell deltas (`cellDeltas = []`) is strictly rejected — assets can ne
     let a1 : AssetId := 1#64
     let a2 : AssetId := 2#64
     let port : Pool5CellValuePort := {
-      cellId := (10#64, 1#64)
+      cellId := (10#64, ObjectName.index 1#64)
       preStateCommit := dummyDigest50
       postStateCommit := dummyDigest50
       poolRoot := [0#64, 0#64, 0#64, 0#64]
@@ -781,7 +781,7 @@ empty `cellDeltas` is strictly rejected by `PortConserves` and `conservesForList
 #tooth tooth_pool5_cell_unmapped_shadow_mint_rejected :
     let shadowAid : List (BitVec 64) := [1#64, 0xDEAD0000#64, 0#64, 0#64]
     let port : Pool5CellValuePort := {
-      cellId := (10#64, 1#64)
+      cellId := (10#64, ObjectName.index 1#64)
       preStateCommit := dummyDigest50
       postStateCommit := dummyDigest50
       poolRoot := [0#64, 0#64, 0#64, 0#64]
