@@ -1,0 +1,378 @@
+import Dsig.Verifier.WordRowsC
+import Dsig.Verifier.WordRowsBlocks
+import Dsig.Verifier.WiringCSound
+
+/-! # The compiled word-row kernels against their sums
+
+`Dsig.Verifier.WordRowsC` is the scalar code `dsig-slab` links. Here its operations act on a
+field `F` and a `List F` (`instModel`): the operations of `Dsig.Verifier.WiringCSound`'s model
+(the same `Env`: a point, the statement's words, a zero test that answers true only for zero),
+and `strideSum` as the compiled `WiringC.strideSum` at that model, which
+`WiringCSound.strideSum_eq` proves equal to `WiringSums.strideSum`. That the Rust operations
+compute these is outside the proof, as for `WiringC` (`src/lean_arena.rs` states the contract;
+`wr_stride_sum` calls `sw_stride_sum` on the same arena).
+
+The kernels equal the sums of `WordRowsSpec` and `WordRowsBlocks` for every input:
+
+* `srcBit_val`: the code's shift reading is `Dsig.Sheetpan.srcBit` (`64` for none);
+* `kernelAt_eq`: a shift's kernel is `WordRowsSpec.kernel` at `r_j`, `ρ_j`;
+* `bitsOf_eq`: a constant's bits are `opBits 0`;
+* `srcWAt_eq`: a shift's bit profile is `WordRowsBlocks.srcW`;
+* `eqPrefix_eq`: the prefix sum is `UniformRowBlockSound.eqPrefixSum`.
+-/
+
+namespace Dsig.Verifier.WordRowsCSound
+
+open Dsig.Verifier.WordRowsC hiding zero one bitsOf
+open Dsig.Verifier.WordRowsSpec (kernel opBits srcW)
+open Dsig.Verifier.WiringCSound (Env vec u_add u_sub u_ofNat u_shr vec_length)
+open Dsig.Piop Dsig.Piop.Twist CommRingOps LawfulCommRing
+open Dsig.Compiler.UniformRowBlockSound (eqVec eqPrefixRun eqPrefixSum)
+
+set_option autoImplicit false
+
+/-! ## Loops -/
+
+theorem loop_from {α : Type} (n : UInt64) (f : α → UInt64 → α) (i : UInt64) (acc : α) :
+    loop n f i acc =
+      (List.range' i.toNat (n.toNat - i.toNat)).foldl (fun a k => f a (UInt64.ofNat k)) acc := by
+  induction i, acc using loop.induct n f with
+  | case1 i acc h ih =>
+    rw [loop, dite_eq_left_of_eq_true (eq_true h), ih]
+    have h' : i.toNat < n.toNat := UInt64.lt_iff_toNat_lt.1 h
+    have hn : n.toNat < 2 ^ 64 := n.toNat_lt
+    have hi : (i + 1).toNat = i.toNat + 1 := by
+      rw [UInt64.toNat_add]; simp; omega
+    rw [hi, show n.toNat - i.toNat = (n.toNat - (i.toNat + 1)) + 1 by omega, List.range'_succ]
+    simp [UInt64.ofNat_toNat]
+  | case2 i acc h =>
+    rw [loop, dite_eq_right_of_eq_false (eq_false h)]
+    have : n.toNat ≤ i.toNat := by
+      have := mt UInt64.lt_iff_toNat_lt.2 h; omega
+    simp [show n.toNat - i.toNat = 0 by omega]
+
+theorem loop_eq {α : Type} (n : UInt64) (f : α → UInt64 → α) (acc : α) :
+    loop n f 0 acc = (List.range n.toNat).foldl (fun a k => f a (UInt64.ofNat k)) acc := by
+  rw [loop_from]; simp [List.range_eq_range']
+
+/-! ## The model -/
+
+variable {F : Type} [LawfulCommRing F]
+
+/-- Field elements of the model: `F`, with the operations of `env`. -/
+abbrev Model (_ : Env F) : Type := F
+
+noncomputable instance instModel (env : Env F) : Ops (Model env) (List F) where
+  mul a b := (mul a b : F)
+  add a b := (add a b : F)
+  zero := (zero : F)
+  one := (one : F)
+  coord i := env.x.getD i.toNat (zero : F)
+  eq b n i := (eqVec (vec env.x b n) i.toNat : F)
+  word := env.w
+  push t h := t ++ [h]
+  get t i := t.getD i.toNat (zero : F)
+  len t := UInt64.ofNat t.length
+  isZero v := env.isZ v
+  addEqMul a h b n i := (add a (mul h (eqVec (vec env.x b n) i.toNat)) : F)
+  strideSum t zb K wb n base stride count :=
+    WiringC.strideSum (H := WiringCSound.Model env) t zb K wb n base stride count
+
+section model
+
+variable {env : Env F}
+
+@[simp] theorem add_def (a b : Model env) : (Ops.add a b : Model env) = (add (a : F) b : F) := rfl
+@[simp] theorem mul_def (a b : Model env) : (Ops.mul a b : Model env) = (mul (a : F) b : F) := rfl
+@[simp] theorem zero_def : (WordRowsC.zero : Model env) = (zero : F) := rfl
+@[simp] theorem one_def : (WordRowsC.one : Model env) = (one : F) := rfl
+@[simp] theorem coord_def (i : UInt64) : (Ops.coord i : Model env) = env.x.getD i.toNat (zero : F) := rfl
+@[simp] theorem eq_def (b n i : UInt64) :
+    (Ops.eq b n i : Model env) = (eqVec (vec env.x b n) i.toNat : F) := rfl
+@[simp] theorem push_def (t : List F) (h : Model env) : Ops.push t h = t ++ [(h : F)] := rfl
+@[simp] theorem get_def (t : List F) (i : UInt64) :
+    (Ops.get t i : Model env) = t.getD i.toNat (zero : F) := rfl
+@[simp] theorem len_def (t : List F) : Ops.len (H := Model env) t = UInt64.ofNat t.length := rfl
+@[simp] theorem addEqMul_def (a h : Model env) (b n i : UInt64) :
+    (Ops.addEqMul a h b n i : Model env) =
+      (add (a : F) (mul (h : F) (eqVec (vec env.x b n) i.toNat)) : F) := rfl
+@[simp] theorem word_def (i : UInt64) : Ops.word (Model env) i = env.w i := rfl
+
+/-- A product the code skips for a zero first factor is the product. -/
+@[simp] theorem mulz_def (a b : Model env) : (mulz a b : Model env) = (mul (a : F) b : F) := by
+  unfold mulz
+  split
+  · next h => rw [env.isZ_ok _ h]; exact (LawfulCommRing.zero_mul _).symm
+  · rfl
+
+theorem sum_eq (n : UInt64) (f : UInt64 → Model env) :
+    (sum n f : Model env) = sumTo (fun k => (f (UInt64.ofNat k) : F)) n.toNat := by
+  unfold sum
+  rw [loop_eq]
+  suffices h : ∀ m, (List.range m).foldl (fun a k => (Ops.add a (f (UInt64.ofNat k)) : Model env))
+      (WordRowsC.zero : Model env) = sumTo (fun k => (f (UInt64.ofNat k) : F)) m from h _
+  intro m
+  induction m with
+  | zero => rfl
+  | succ m ih =>
+    rw [List.range_succ, List.foldl_append]
+    simp only [List.foldl_cons, List.foldl_nil]
+    rw [ih]
+    rfl
+
+theorem sumIf_eq (n : UInt64) (p : UInt64 → Bool) (f : UInt64 → Model env) :
+    (sumIf n p f : Model env) =
+      sumTo (fun k => if p (UInt64.ofNat k) then (f (UInt64.ofNat k) : F) else (zero : F)) n.toNat := by
+  unfold sumIf
+  rw [loop_eq]
+  suffices h : ∀ m, (List.range m).foldl (fun a k => if p (UInt64.ofNat k) then
+      (Ops.add a (f (UInt64.ofNat k)) : Model env) else a) (WordRowsC.zero : Model env) =
+      sumTo (fun k => if p (UInt64.ofNat k) then (f (UInt64.ofNat k) : F) else (zero : F)) m from h _
+  intro m
+  induction m with
+  | zero => rfl
+  | succ m ih =>
+    rw [List.range_succ, List.foldl_append]
+    simp only [List.foldl_cons, List.foldl_nil]
+    rw [ih]
+    show _ = add _ (if p (UInt64.ofNat m) = true then (f (UInt64.ofNat m) : F) else (zero : F))
+    cases p (UInt64.ofNat m)
+    · exact (add_zero _).symm
+    · rfl
+
+/-- The fused sum `sumEq` is `Σ_k g k · eq(bV .. bV + kV, k)`. -/
+theorem sumEq_eq (n bV kV : UInt64) (g : UInt64 → Model env) :
+    (sumEq n bV kV g : Model env) =
+      sumTo (fun k => mul (g (UInt64.ofNat k) : F) (eqVec (vec env.x bV kV) (UInt64.ofNat k).toNat))
+        n.toNat := by
+  unfold sumEq
+  rw [loop_eq]
+  suffices h : ∀ m, (List.range m).foldl (fun a k => (Ops.addEqMul a (g (UInt64.ofNat k)) bV kV
+      (UInt64.ofNat k) : Model env)) (WordRowsC.zero : Model env) =
+      sumTo (fun k => mul (g (UInt64.ofNat k) : F) (eqVec (vec env.x bV kV) (UInt64.ofNat k).toNat)) m
+    from h _
+  intro m
+  induction m with
+  | zero => rfl
+  | succ m ih =>
+    rw [List.range_succ, List.foldl_append]
+    simp only [List.foldl_cons, List.foldl_nil]
+    rw [ih]
+    rfl
+
+end model
+
+/-! ## Shifts and bits -/
+
+theorem pow2_toNat (l : UInt64) (hl : l.toNat < 64) : (pow2 l).toNat = 2 ^ l.toNat :=
+  WiringCSound.pow2_toNat l hl
+
+theorem bit_same (x u : UInt64) : WordRowsC.bit x u = WiringC.bit x u := rfl
+
+theorem bit_eq (x : UInt64) (k : Nat) (hk : k < 64) : bit x (UInt64.ofNat k) = x.toNat.testBit k := by
+  rw [bit_same]; exact WiringCSound.bit_eq x k hk
+
+theorem bit_toNat (x u : UInt64) (hu : u.toNat < 64) : bit x u = x.toNat.testBit u.toNat := by
+  have := bit_eq x u.toNat hu
+  rwa [UInt64.ofNat_toNat] at this
+
+theorem beq_toNat (a b : UInt64) : (a == b) = (a.toNat == b.toNat) := by
+  rw [Bool.eq_iff_iff]; simp [UInt64.toNat_inj]
+
+theorem min_toNat (a b : UInt64) : (min a b).toNat = min a.toNat b.toNat := by
+  rw [UInt64.min_def]
+  by_cases h : a ≤ b
+  · simp only [h, ite_true, Nat.min_eq_left (UInt64.le_iff_toNat_le.1 h)]
+  · have h' := mt UInt64.le_iff_toNat_le.2 h
+    simp only [h, ite_false, Nat.min_eq_right (Nat.le_of_lt (Nat.lt_of_not_le h'))]
+
+/-- **The code's shift reading is `Dsig.Sheetpan.srcBit`**, with `64` for no source. -/
+theorem srcBit_val (op dst : UInt64) (hd : dst.toNat < 64) :
+    (srcBit op dst).toNat = (Dsig.Sheetpan.srcBit op.toNat dst.toNat).getD 64 := by
+  unfold srcBit Dsig.Sheetpan.srcBit
+  have ht : (op % 256).toNat = op.toNat % 256 := UInt64.toNat_mod _ _
+  have hh : (op / 65536).toNat = op.toNat / 65536 := UInt64.toNat_div _ _
+  generalize hsU : op / 256 % 256 = s
+  have hs : s.toNat = op.toNat / 256 % 256 := by rw [← hsU, UInt64.toNat_mod, UInt64.toNat_div]; rfl
+  have hs256 : s.toNat < 256 := by rw [hs]; exact Nat.mod_lt _ (by decide)
+  rw [← hs]
+  have hbit : ∀ (x : UInt64) (u : UInt64), u.toNat < 64 → bit x u = x.toNat.testBit u.toNat :=
+    fun x u hu => bit_toNat x u hu
+  simp only [beq_toNat, ht, hh, hbit _ _ (by decide : (1 : UInt64).toNat < 64),
+    hbit _ _ (by decide : (2 : UInt64).toNat < 64), hbit _ _ (by decide : (0 : UInt64).toNat < 64),
+    UInt64.le_iff_toNat_le, UInt64.lt_iff_toNat_lt, ge_iff_le, UInt64.toNat_zero, UInt64.reduceToNat]
+  generalize op.toNat % 256 = T
+  generalize op.toNat / 65536 = Hh
+  have e : T = 0 ∨ T = 1 ∨ T = 2 ∨ T = 3 ∨ T = 4 ∨ T = 5 ∨ T = 6 ∨ T = 7 ∨ T = 8 ∨ 9 ≤ T := by omega
+  rcases e with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | h9
+  rotate_left 9
+  · have hne : ∀ k, k < 9 → (T == k) = false := fun k hk => by simp; omega
+    simp only [hne 0 (by decide), hne 1 (by decide), hne 2 (by decide), hne 3 (by decide),
+      hne 4 (by decide), hne 5 (by decide), hne 6 (by decide), hne 7 (by decide), hne 8 (by decide),
+      Bool.false_eq_true, ite_false]
+    split <;> first | omega | rfl
+  all_goals try simp only [Nat.reduceBEq, ite_true, ite_false, Bool.false_eq_true]
+  all_goals (repeat' split) <;>
+    (try simp_all [UInt64.toNat_add, UInt64.toNat_sub, UInt64.toNat_mul, UInt64.toNat_div,
+      UInt64.toNat_mod, min_toNat, Decidable.imp_iff_not_or]) <;> omega
+
+section kernels
+
+variable {env : Env F}
+
+theorem srcBit_zero (dst : Nat) : Dsig.Sheetpan.srcBit 0 dst = some dst := by
+  simp [Dsig.Sheetpan.srcBit]
+
+theorem ofNat_lt64 (k : Nat) (hk : k ≤ 64) : (UInt64.ofNat k).toNat = k := u_ofNat (by omega)
+
+/-- **A shift's kernel is `WordRowsSpec.kernel`** at `r_j` (coordinates `0 .. 6`) and `ρ_j`
+(`hb .. hb + 6`). -/
+theorem kernelAt_eq (op hb : UInt64) :
+    (kernelAt (H := Model env) op hb : F) = kernel op.toNat (vec env.x 0 6) (vec env.x hb 6) := by
+  unfold kernelAt kernel
+  rw [sumIf_eq, show (64 : UInt64).toNat = 64 from rfl]
+  apply sumTo_congr
+  intro k hk
+  have hk' := ofNat_lt64 k (by omega)
+  have hv := srcBit_val op (UInt64.ofNat k) (by rw [hk']; exact hk)
+  rw [hk'] at hv
+  cases hs : Dsig.Sheetpan.srcBit op.toNat k with
+  | none =>
+    rw [hs] at hv
+    have : ¬ srcBit op (UInt64.ofNat k) < 64 := by
+      rw [UInt64.lt_iff_toNat_lt, hv]; decide
+    simp only [this, decide_false, Bool.false_eq_true, ite_false]
+  | some v =>
+    rw [hs, Option.getD_some] at hv
+    have hv64 := WordRowsSpec.srcBit_lt hk hs
+    have : srcBit op (UInt64.ofNat k) < 64 := by
+      rw [UInt64.lt_iff_toNat_lt, hv]; exact hv64
+    simp only [this, decide_true, ite_true, mul_def, eq_def, hk', hv]
+
+/-- **A constant's bits are `opBits 0`.** -/
+theorem bitsOf_eq (v : UInt64) :
+    (WordRowsC.bitsOf (H := Model env) v : F) = opBits 0 v.toNat (vec env.x 0 6) := by
+  unfold WordRowsC.bitsOf opBits
+  rw [sumIf_eq, show (64 : UInt64).toNat = 64 from rfl]
+  apply sumTo_congr
+  intro k hk
+  rw [bit_eq v k hk, srcBit_zero]
+  simp only [eq_def, ofNat_lt64 k (by omega)]
+
+/-- **A shift's bit profile is `WordRowsBlocks.srcW`.** -/
+theorem srcWAt_eq (op src : UInt64) (hs : src.toNat < 64) :
+    (srcWAt (H := Model env) op src : F) = srcW op.toNat src.toNat (vec env.x 0 6) := by
+  unfold srcWAt srcW
+  rw [sumIf_eq, show (64 : UInt64).toNat = 64 from rfl]
+  apply sumTo_congr
+  intro k hk
+  have hk' := ofNat_lt64 k (by omega)
+  have hv := srcBit_val op (UInt64.ofNat k) (by rw [hk']; exact hk)
+  rw [hk'] at hv
+  have hiff : (srcBit op (UInt64.ofNat k) == src) = true ↔
+      Dsig.Sheetpan.srcBit op.toNat k = some src.toNat := by
+    rw [beq_iff_eq, ← UInt64.toNat_inj, hv]
+    cases Dsig.Sheetpan.srcBit op.toNat k with
+    | none => simp only [Option.getD_none, reduceCtorEq, iff_false]; omega
+    | some w => simp
+  by_cases h : Dsig.Sheetpan.srcBit op.toNat k = some src.toNat
+  · rw [ite_eq_left (hiff.2 h), ite_eq_left h]; simp only [eq_def, hk']
+  · rw [ite_eq_right (fun e => h (hiff.1 e)), ite_eq_right h]
+
+/-- `eqPrefixRun` of a list with one more coordinate on top. -/
+theorem eqPrefixRun_append (z : F) : ∀ (l : List F) (c : Nat),
+    eqPrefixRun (l ++ [z]) c =
+      (mul (if c.testBit l.length then z else add one z) (eqPrefixRun l c).1,
+        add (if c.testBit l.length then add one z else zero)
+          (mul (if c.testBit l.length then z else add one z) (eqPrefixRun l c).2))
+  | [], c => by
+    simp only [List.nil_append, List.length_nil, Nat.testBit_zero]
+    show (if c % 2 = 1 then (mul one z, add zero (mul one (add one z))) else (mul one (add one z), zero)) = _
+    by_cases h : c % 2 = 1
+    · simp only [h, ite_true]
+      show (mul one z, add zero (mul one (add one z))) = (mul z one, add (add one z) (mul z zero))
+      rw [one_mul, mul_one, zero_add, one_mul, mul_zero, add_zero]
+    · simp only [h, ite_false]
+      show (mul one (add one z), (zero : F)) = (mul (add one z) one, add zero (mul (add one z) zero))
+      rw [one_mul, mul_one, mul_zero, add_zero]
+  | y :: l, c => by
+    have ih := eqPrefixRun_append z l (c / 2)
+    have hb : (c / 2).testBit l.length = c.testBit (l.length + 1) := by
+      rw [Nat.testBit_div_two]
+    simp only [List.cons_append, List.length_cons]
+    show (let p := eqPrefixRun (l ++ [z]) (c / 2)
+      if c % 2 = 1 then (mul p.1 y, add p.2 (mul p.1 (add one y))) else (mul p.1 (add one y), p.2)) = _
+    rw [ih, hb]
+    show _ = (mul _ (let p := eqPrefixRun l (c / 2)
+      if c % 2 = 1 then (mul p.1 y, add p.2 (mul p.1 (add one y))) else (mul p.1 (add one y), p.2)).1,
+      add _ (mul _ (let p := eqPrefixRun l (c / 2)
+      if c % 2 = 1 then (mul p.1 y, add p.2 (mul p.1 (add one y))) else (mul p.1 (add one y), p.2)).2))
+    by_cases h : c % 2 = 1
+    · simp only [h, ite_true]
+      refine Prod.ext ?_ ?_
+      · dsimp only; rw [mul_assoc]
+      · dsimp only; field_alg
+    · simp only [h, ite_false]
+      refine Prod.ext ?_ ?_
+      · dsimp only; rw [mul_assoc]
+      · rfl
+
+theorem vec_succ (x : List F) (b : UInt64) (n : Nat) (hn : n < 64) :
+    vec x b (UInt64.ofNat (n + 1)) = vec x b (UInt64.ofNat n) ++ [x.getD (b + UInt64.ofNat n).toNat zero] := by
+  unfold vec
+  rw [ofNat_lt64 (n + 1) (by omega), ofNat_lt64 n (by omega), List.range_succ, List.map_append]
+  rfl
+
+theorem prefRun_eq (zb count : UInt64) : ∀ (n : Nat), n ≤ 64 → ∀ (pre acc : Model env),
+    (prefRun (H := Model env) zb count (UInt64.ofNat n) pre acc : F) =
+      add (acc : F) (mul (pre : F) (eqPrefixRun (vec env.x zb (UInt64.ofNat n)) count.toNat).2)
+  | 0, _, pre, acc => by
+    rw [prefRun, dite_eq_right (by decide)]
+    show acc = add acc (mul pre zero)
+    rw [mul_zero, add_zero]
+  | n + 1, hn, pre, acc => by
+    have hpos : (0 : UInt64) < UInt64.ofNat (n + 1) := by
+      rw [UInt64.lt_iff_toNat_lt, ofNat_lt64 _ (by omega)]; simp
+    have hsub : UInt64.ofNat (n + 1) - 1 = UInt64.ofNat n := by
+      apply UInt64.toNat_inj.1
+      rw [u_sub (by rw [ofNat_lt64 _ (by omega)]; simp), ofNat_lt64 _ (by omega), ofNat_lt64 _ (by omega)]
+      simp
+    rw [prefRun, dite_eq_left hpos]
+    simp only [hsub]
+    rw [vec_succ _ _ _ (by omega), eqPrefixRun_append, (vec_length env.x zb (UInt64.ofNat n)),
+      ofNat_lt64 n (by omega), bit_eq count n (by omega)]
+    generalize hz : env.x.getD (zb + UInt64.ofNat n).toNat zero = z
+    have hc : (Ops.coord (zb + UInt64.ofNat n) : Model env) = z := by rw [coord_def, hz]
+    by_cases hb : count.toNat.testBit n
+    · simp only [hb, ite_true]
+      rw [prefRun_eq zb count n (by omega)]
+      simp only [mul_def, add_def, one_def, hc]
+      field_alg
+    · simp only [hb, ite_false, Bool.false_eq_true]
+      rw [prefRun_eq zb count n (by omega)]
+      simp only [mul_def, add_def, one_def, hc]
+      field_alg
+
+/-- **The prefix sum over instances is `eqPrefixSum`** of the `iv` coordinates from `zb`. -/
+theorem eqPrefix_eq (zb iv count : UInt64) (hiv : iv.toNat < 64) :
+    (eqPrefix (H := Model env) zb iv count : F) = eqPrefixSum (vec env.x zb iv) count.toNat := by
+  unfold eqPrefix eqPrefixSum
+  rw [vec_length]
+  by_cases h0 : count = 0
+  · subst h0; rfl
+  have h0' : count.toNat ≠ 0 := fun e => h0 (UInt64.toNat_inj.1 e)
+  rw [ite_eq_right (by simpa using h0), ite_eq_right h0']
+  by_cases hf : count.toNat = 2 ^ iv.toNat
+  · have : count = pow2 iv := UInt64.toNat_inj.1 (by rw [pow2_toNat iv hiv]; exact hf)
+    rw [ite_eq_left (by simp [this]), ite_eq_left hf]; rfl
+  · have : ¬ count = pow2 iv := fun e => hf (by rw [e, pow2_toNat iv hiv])
+    rw [ite_eq_right (by simpa using this), ite_eq_right hf]
+    have := prefRun_eq (env := env) zb count iv.toNat (by omega) (WordRowsC.one) (WordRowsC.zero)
+    rw [UInt64.ofNat_toNat] at this
+    rw [this]
+    show add zero (mul one _) = _
+    rw [zero_add, one_mul]
+
+end kernels
+
+end Dsig.Verifier.WordRowsCSound
