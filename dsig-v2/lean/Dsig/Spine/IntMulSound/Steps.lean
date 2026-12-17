@@ -172,7 +172,7 @@ theorem Trees.inAt_zero_root (F : Trees R) (x : BT R) (hx : F.inAt 0 x = true)
 
 /-- **The root comparison.** If the root tables of some group differ on some row, the claims at
 `(r0, y0)` are false except on at most `n` of the coordinates' values, one per coordinate.
-Hypothesis `hT`: the batch has the two trees of each of `G` groups. -/
+Hypothesis `hT`: the batch has the two trees of each of `G` groups (`rfl` for `Plan.tree0`). -/
 theorem rootRed_sound (F : Trees R) (G : Nat) (hT : F.T = 2 * G) :
     (rootRed F G).Sound
       (fun _ => true && (List.range G).all (fun g => allZero (F.rootDiff g) F.n)) (F.inAt 0) :=
@@ -626,7 +626,8 @@ false claim among the mask claims `A_g`, `C`, the sent product bases and the sen
 on at most `kb + 3 n` challenge values: `kb` for the column batching `γ`, `3 n` for the cubic
 sum-check. Hypotheses: `h2` (characteristic 2) and `hC` (the columns' bases square to their
 product's base) hold for the multiplier's field and columns (`Plan.cols_ok`); `hLB` and `hlen`
-(the columns fit `γ` and each group's slots) hold for the plan's depths (`Plan.depth_ge`). -/
+(the columns fit `γ` and each group's slots) hold for the plan's depths (`le_two_pow_depth`,
+`Shape.LB_le`). -/
 theorem colRed_sound (h2 : Char2 R) (C : Cols R) (hC : C.OK) (q : Nat → R) (n kb : Nat)
     (kbg : Nat → Nat) (carry : BT R → Bool) (hLB : C.LB ≤ 2 ^ kb)
     (hlen : ∀ g, g < C.G → C.len g ≤ 2 ^ kbg g) :

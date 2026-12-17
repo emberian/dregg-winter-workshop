@@ -26,6 +26,9 @@ segment's extension at `(θ, ρ_w)` and the mask segment's at `(θ, ρ_m)` (`Pla
   masks give receivers with the same challenges and the same run (`Red.SameRun`); the committed
   tables enter only the claims.
 
+Its soundness, `Plan.chain_sound` and the counted `Plan.chain_count`, `chain_count_generator`,
+is `Dsig.Spine.IntMulSound.Sound`.
+
 The receiver's last step also checks the lengths of the points it built (true of every run on
 `N` challenges). The link from `Plan.chain` to `verify_in` in
 `crates/dsig-slab/src/intmul.rs` is by reading only.

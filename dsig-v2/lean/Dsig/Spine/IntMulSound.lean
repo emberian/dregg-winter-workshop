@@ -33,7 +33,7 @@ second claim alongside, `Red.step_sound` is a check on a message with no challen
   (`Dsig.Piop.Twist.sumcheck_flip_bound` with the round polynomials of
   `Dsig.Piop.Twist.TwistMultilinear`).
 * `affine_agree_le`: two affine functions that differ at `0` or `1` agree at most once (the
-  line step of a tree layer, `Dsig.Spine.IntMulSound.Tree.vlineRed_sound`).
+  line step of a tree layer, `vlineRed_sound` in `Dsig.Spine.IntMulSound.Tree`).
 * `powRed_sound`: values claimed zero, batched by the powers of one challenge (degree flips).
 * `lay`, `treeIn`, `levelTerms`: the layers of a product tree, the claim on a layer and the
   summand of one layer's sum-check (`cubeSum_levelTerms`, `evalMle_levelTerms`); `lay_prod`: a
