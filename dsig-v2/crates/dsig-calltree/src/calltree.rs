@@ -489,6 +489,16 @@ pub fn verify_calltree_receipt(
         return Err(ReceiptError::TooLarge { bytes: receipt.len() });
     }
     let r = Receipt::from_bytes(receipt).ok_or(ReceiptError::Malformed)?;
+    verify_decoded(trusted_pins, signer_pk, public_action, &r)
+}
+
+/// Shared verification after the caller has bounded and canonically decoded one receipt.
+pub(crate) fn verify_decoded(
+    trusted_pins: &TrustedPins,
+    signer_pk: &XmssPublicKey,
+    public_action: &PublicAction,
+    r: &Receipt,
+) -> Result<VerifiedCallTree, ReceiptError> {
     let trusted = [trusted_pins.json, trusted_pins.policy];
     for h in 0..2 {
         if r.pins[h] != trusted[h] {
@@ -505,7 +515,7 @@ pub fn verify_calltree_receipt(
     if !xmss::verify(signer_pk, &r.header_message(), &r.signature) {
         return Err(ReceiptError::BadSignature);
     }
-    verify_statement(&desc, trusted_pins, &r, public_action)
+    verify_statement(&desc, trusted_pins, r, public_action)
 }
 
 /// Every check after the XMSS transcript signature:

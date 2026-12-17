@@ -91,6 +91,9 @@ Encrypted local buyer (private workshop, one Bonsai continuation)
 Buyer on the funding host
   buy MODEL ORDER PROMPT_CSV STEPS CAPACITY MAX_PRICE BUDGET DIRECTORY
   prepare-buy MODEL ORDER PROMPT_CSV STEPS CAPACITY MAX_PRICE BUDGET DIRECTORY
+  export-notice ORDER CAPACITY PRICE TICKS FUNDED_PIN NEW_FILE.notice
+  Export a signed-replay withdrawal for local verification in Activity → Check a receipt.
+  Give the recipient the printed SHA-256 by a separate trusted channel.
   check-reserve ORDER
   Verify the funded mandate against buyer and market heads. No model or operator required.
   recover-reserve ORDER

@@ -6,6 +6,8 @@
 //! form, authenticate the executor and check its grant. Expiry constrains
 //! that action and cannot take back a previously disclosed plaintext.
 
+pub mod issuer;
+
 use crate::{delegated_watch::OBSERVE, dreggfi_router::draw_os_bytes, recovery_shards};
 use dreggference_wire::receipt::sha256;
 use panzk_passkey::prf_custody::{

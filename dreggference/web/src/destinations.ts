@@ -35,6 +35,7 @@ export const destinations:Destination[]=[
   compute("buy","Bonsai · Solana Devnet","Buy confidential inference with test SOL.","AI browser"),
   compute("buy/ethereum","Bonsai · Ethereum Sepolia","Buy confidential inference. Your test ETH payment is public.","AI browser unshielded billing"),
   log("activity","Solana transactions","Browse recent Devnet operations and fees."),
+  log("activity/receipts","Check a receipt","Verify a signed market notice on this device.","calltree payment evidence offline"),
   log("activity/ethereum","Sepolia transactions","Browse vault and inference escrow receipts.","ETH Ethereum"),
   explorer("explorer","Solana explorer","Read transaction evidence and replay captured proofs."),
   explorer("ethereum","Ethereum explorer","Compare verification gas and calldata.","Sepolia EVM"),

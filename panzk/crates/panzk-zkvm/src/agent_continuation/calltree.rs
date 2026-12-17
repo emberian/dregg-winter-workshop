@@ -15,30 +15,7 @@ pub struct CallTreeSpec {
     action: PublicAction,
 }
 
-/// The DSIG wire carries a 16-byte call identifier. Derive it only after
-/// fixing the complete form so its own digest is not a circular input.
-/// This short ID is for routing. The signed request also binds the full digest.
-pub fn call_tree_id(context: &Digest50) -> [u8; 16] {
-    digest50(b"bushel.agent.tool.calltree.id.v1", &[context])[..16]
-        .try_into()
-        .unwrap()
-}
-
-/// Append these exact bytes to the public policy request after its last
-/// ordinary header value. The DSIG signer commits the entire request.
-/// Require a single canonical suffix so interpretation is independent
-/// of any HTTP parser, case folding or duplicate header handling.
-pub fn call_tree_policy_suffix(context: &Digest50) -> Vec<u8> {
-    use dsig_calltree::calltree::hex;
-    [
-        b"\r\nX-Call-Id: ".as_slice(),
-        &hex(&call_tree_id(context)),
-        b"\r\nX-Bushel-Form: ",
-        &hex(context),
-        b"\r\n\r\n",
-    ]
-    .concat()
-}
+pub use dsig_calltree::notice::{call_tree_id, call_tree_policy_suffix};
 
 impl CallTreeSpec {
     pub const MAX_RECEIPT_BYTES: usize = dsig_calltree::receipt::MAX_RECEIPT_BYTES;
@@ -120,11 +97,7 @@ impl CallTreeSpec {
         let verified =
             dsig_calltree::verify_calltree_receipt(&self.pins, &self.signer, &self.action, bytes)
                 .map_err(|e| ContinuationError::ToolProof(format!("calltree: {e:?}")))?;
-        if verified.call_id != call_tree_id(context)
-            || !verified
-                .policy_request
-                .ends_with(&call_tree_policy_suffix(context))
-        {
+        if !dsig_calltree::notice::check_context(context, &verified) {
             return Err(ContinuationError::SpecMismatch("calltree form binding"));
         }
         Ok(())

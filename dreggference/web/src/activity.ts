@@ -116,7 +116,7 @@ export function mountActivity(root:HTMLElement, network:boolean, target?:string)
   root.innerHTML=`
     <div class="ac-title"><div><h1>${network?"Network":"Pool activity"}</h1>
     <p>Solana Devnet · Pool5</p></div>
-    <div><a href="#wallet">Wallet</a><a href="#buy">Compute</a><a href="${network?"#activity":"#network"}">${network?"Transaction history":"Deployment"}</a><button data-refresh>Refresh</button></div></div>
+    <div><a href="#wallet">Wallet</a><a href="#buy">Compute</a><a href="${network?"#activity":"#network"}">${network?"Transaction history":"Deployment"}</a><a href="#activity/receipts">Check a receipt</a><button data-refresh>Refresh</button></div></div>
     <div class="ac-metrics"></div>
     <div class="ac-data"></div>
     <p class="ac-foot" role="status">Reading the relay…</p>`;

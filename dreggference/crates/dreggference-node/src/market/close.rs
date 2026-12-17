@@ -53,6 +53,18 @@ pub(super) fn lock(dir: &Path) -> Result<File> {
 }
 
 pub(super) fn run(args: &[String]) -> Result<()> {
+    let (args, export) = match args {
+        [mode, _, _, _, _, _, path] if mode == "--export-notice" => {
+            (&args[..6], Some(Path::new(path)))
+        }
+        [mode, ..] if mode == "--export-notice" => {
+            return Err(
+                "expected export-notice ORDER CAPACITY PRICE TICKS FUNDED_PIN NEW_FILE.notice"
+                    .into(),
+            )
+        }
+        _ => (args, None),
+    };
     let [mode, dir, cap, rate, tick, trusted] = args else {
         return Err("expected (--collect | --balance | --recover-balance) DIR CAPACITY PRICE EXPECTED_TICK FUNDED_PIN or --timeout DIR CAPACITY PRICE SLOT FUNDED_PIN".into());
     };
@@ -144,8 +156,9 @@ pub(super) fn run(args: &[String]) -> Result<()> {
             terminal,
             false,
             mode == "--retained-balance",
+            None,
         ),
-        "--recover-balance" | "--recover-retained-balance" => {
+        "--recover-balance" | "--recover-retained-balance" | "--export-notice" => {
             // The worker may have settled elsewhere and lost the reply.
             // Resolve only the receipt from ordered history. The funding
             // pin and expected tick remain independent buyer inputs.
@@ -161,6 +174,7 @@ pub(super) fn run(args: &[String]) -> Result<()> {
                 accepted,
                 false,
                 mode == "--recover-retained-balance",
+                export,
             )
         }
         _ => Err("unknown close mode".into()),
@@ -232,6 +246,7 @@ pub(super) fn encrypted_balance(dir: &Path, authority: &Path, retained: bool) ->
         terminal,
         true,
         retained,
+        None,
     )
 }
 
@@ -358,7 +373,7 @@ pub(crate) fn refund_idle_r1(initial: &Path, root: &Path) -> Result<()> {
         terms,
         nf,
     }
-    .balance(0, 0, amount, Some(market), terminal, true, false)
+    .balance(0, 0, amount, Some(market), terminal, true, false, None)
 }
 
 struct Order<'a> {
@@ -798,6 +813,7 @@ impl Order<'_> {
         terminal: Word,
         encrypted: bool,
         retained: bool,
+        export: Option<&Path>,
     ) -> Result<()> {
         let Self {
             dir,
@@ -921,6 +937,9 @@ impl Order<'_> {
             unit,
             &bill,
         )?;
+        if let Some(path) = export {
+            return super::notice::export(dir, path, charge, due, channel.commitment(), tick);
+        }
         println!(
             "{}",
             serde_json::json!({"funding":"local_auction","settlement":status,"unit":unit,"charge":charge,"accounting":accounting})

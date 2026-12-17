@@ -6,11 +6,11 @@ import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
 
 const path = process.argv[2];
-if (!path || (process.argv[3] && process.argv[3] !== "--finality"))
-  throw Error("Usage: node scripts/pack-workbench.mjs OUTPUT.html [--finality]");
+if (!path || (process.argv[3] && !["--finality", "--receipts"].includes(process.argv[3])))
+  throw Error("Usage: node scripts/pack-workbench.mjs OUTPUT.html [--finality|--receipts]");
 const entry = process.argv[3] === "--finality"
   ? 'if (!location.hash) location.replace("#protocol/interchain/sol-eth-paid/finality/mainnet");'
-  : "";
+  : process.argv[3] === "--receipts" ? 'if (!location.hash) location.replace("#activity/receipts");' : "";
 const file = resolve(path);
 process.chdir(fileURLToPath(new URL("../", import.meta.url)));
 const read = (name) => readFileSync(name, "utf8");
@@ -22,6 +22,7 @@ const archive = Object.fromEntries(
     "coreceipt-proof.bin",
     "coreceipt-vk.bin",
     "dregg_explorer.wasm",
+    "dregg_notice.wasm",
     "dregg_history.wasm",
     "dregg_finality.wasm",
     "finality/mainnet.json",
@@ -32,9 +33,9 @@ const archive = Object.fromEntries(
 );
 // Use the same worker and pinned circuit when opened from a file.
 // The existing explorer Wasm in the archive is shared by both verifiers.
-for (const worker of ["local-claim", "finality/check"]) {
+for (const worker of ["local-claim", "finality/check", "notice"]) {
   const claim = await build({
-    entryPoints: ["src/flows/" + worker + ".worker.ts"],
+    entryPoints: [(worker === "notice" ? "src/" : "src/flows/") + worker + ".worker.ts"],
     define: { "import.meta.env.BASE_URL": '""' },
     loader: { ".gz": "dataurl" },
     write: false, bundle: true, minify: true, format: "iife", target: "es2022",
@@ -44,6 +45,7 @@ for (const worker of ["local-claim", "finality/check"]) {
 const { outputFiles } = await build({
   define: { "import.meta.url": "document.baseURI" },
   entryPoints: ["src/flows/app.ts"],
+  loader: { ".css": "empty" },
   write: false,
   bundle: true,
   minify: true,
@@ -65,7 +67,7 @@ const { outputFiles } = await build({
   ],
 });
 const icon = "data:image/svg+xml;base64," + encode("public/dreggfi.svg");
-const styles = ["desk", "protocol", "compute", "flows/network"].map(name => read("src/" + name + ".css")).join("\n");
+const styles = ["desk", "protocol", "compute", "flows/network", "activity", "notice"].map(name => read("src/" + name + ".css")).join("\n");
 const appearance = read("index.html").match(/<label class="df-theme"[^>]*>[\s\S]*?<\/label>/)?.[0];
 if (!appearance?.includes('id="appearance"')) throw Error("Missing appearance selector");
 const content = `<!doctype html>
@@ -88,6 +90,7 @@ const content = `<!doctype html>
       <a href="#protocol">Workshop</a>
       <a href="#buy">Compute</a>
       <a href="#network">Network</a>
+      <a href="#activity/receipts">Receipts</a>
     </nav>
     <div class="df-end">${appearance}Offline edition</div>
   </div></header>
