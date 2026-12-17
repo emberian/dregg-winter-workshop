@@ -14,7 +14,8 @@ A bank transition is proved two ways in this repository.
   to `h` means `SolanaFold.BankInv h0 h k`, or a SHA-256 collision is exhibited.
 * **The flat circuit** (`PanZk.Solana.BankStep.stepCircuit s`). One circuit for the whole bank,
   whose rows depend on the bank's change table: the number of changes and the byte length of each
-  image (`Shape`). `SolanaStep.stepCircuit_step`: every satisfying trace is a `SolanaChain.Step`.
+  image (`Shape`). `SolanaStep.stepCircuit_step`: every satisfying trace is a `SolanaChain.Step`;
+  `BankStep.stepCircuit_opens`: its parent vector opens from its parent bank hash.
 
 The flat circuit's key is a function of the block, so it cannot be registered before the block
 exists. This module says what a node may conclude from a proof under it, in the terms of
@@ -25,31 +26,26 @@ exists. This module says what a node may conclude from a proof under it, in the 
 `bankCanon` is a `SlabKey.Canon` whose code is the `Shape`: `bankKey s` is the key of the circuit
 `solana-consensus-emit` writes (`SlabCall.ofSlabArx (stepCircuit s)`), for a shape that checks
 (`shapeOk`: every change has a side, lengths within Agave's bounds, at most 65,536 changes), and
-`Bank s.length` is its statement: a predicate on the 2,074 public words alone. `parent`, `child`,
-`signatures` and `lastHash` read the two bank states and the block's header out of the public
-words, and `Bank n p` says some change table of `n` changes makes
-`SolanaChain.Step (parent p) ⟨signatures p, lastHash p, table⟩ (child p)`. Nothing in the
-statement names a witness word or a row.
+`Bank s.length` is its statement: a predicate on the 26 public words alone. `parentHash`,
+`childHash`, `signatures` and `lastHash` read the two bank hashes and the block's header out of
+the public words, and `Bank n p` says there are a parent vector that opens from the parent hash,
+a child vector, and a change table of `n` changes that make a `SolanaChain.Step` between the two
+bank states under that header. Nothing in the statement names a witness word or a row.
 
 ## Beside the fold
 
-The fold's Join opens the parent's lattice vector from the parent's bank hash before it adds a
-bank's changes. The flat circuit takes the parent's vector as public words and does not open it.
-So the two statements differ by exactly that opening:
-
-* `bank_fold`: `Bank n p`, and the parent's vector opened from the parent's hash, give
-  `BankInv (parentHash p) (childHash p) 1`, the fold's statement of that one bank. `opens x p` is
-  the check that discharges the opening: one SHA-256 of 2,080 bytes, by the node, given the
-  32-byte inner hash `x` of the parent.
-* `fold_bank`: conversely, `BankInv h0 h 1` gives public words `p` with `Bank n p`, the opening,
-  `parentHash p = h0` and `childHash p = h`. So for one bank the two statements hold of the same
-  pairs of bank hashes (`bank_iff_fold`).
+* `bank_iff_fold`: for one bank the two statements are the same statement. `Bank n p` gives
+  `BankInv (parentHash p) (childHash p) 1` (`bank_fold`), and `BankInv h0 h 1` gives public words
+  `p` with `Bank n p`, `parentHash p = h0` and `childHash p = h` (`fold_bank`, by `words_reads`:
+  the reading of public words is onto).
 * `banks_fold`: a sequence of flat claims whose bank hashes meet (`Seams`: each child hash is the
-  next parent hash) and whose parents each open gives `BankInv h0 h k` for the whole sequence, or
-  a SHA-256 collision. Only hashes are compared across a seam: the next parent's vector is the
-  previous child's because both open from one hash (`SolanaChain.open_binds`).
-* `accepted_bank`: the same from what a node holds: a sound registry over shapes, an accepted
-  claim, and the proof system's statement for the claim's proof.
+  next parent hash, 32 bytes compared per seam) is `BankInv h0 h k` for the whole sequence, or a
+  SHA-256 collision. The next parent's vector is the previous child's because both open from one
+  hash (`SolanaChain.open_binds`).
+* `accepted_bank`, `committed_bank`: the same from what a node holds: a registry over shapes, an
+  accepted claim, and either the proof system's statement for the claim's proof or, when the node
+  knows the block's key only by its digest, the claim's verification and one opening of that
+  digest (`SlabKey.committed_accepts`).
 
 What is proved is refinement of the *statement* in both directions, and of the *key* in one: a
 proof under `bankKey s` establishes the fold's statement. That every bank the fold accepts has a
@@ -87,56 +83,29 @@ def signatures (p : List Word) : UInt64 := UInt64.ofNat (lamportsOf ((inner p).d
 
 def lastHash (p : List Word) : Bytes := (inner p).drop 40
 
-/-- The parent's lattice vector: the low 16 bits of words 18 to 1041. -/
-def parentRaw (p : List Word) : Raw := fun i =>
-  ⟨(pw p (18 + i.val)).toNat % 65536, Nat.mod_lt _ (by decide)⟩
-
-/-- The child's lattice vector: the low 16 bits of words 1042 to 2065. -/
-def childRaw (p : List Word) : Raw := fun i =>
-  ⟨(pw p (1042 + i.val)).toNat % 65536, Nat.mod_lt _ (by decide)⟩
-
-/-- The child's bank hash: words 2066 to 2073. -/
+/-- The child's bank hash: words 18 to 25. -/
 def childHash (p : List Word) : Bytes :=
-  digestBytes (Vector.ofFn fun i : Fin 8 => u (pw p (2066 + i.val)))
+  digestBytes (Vector.ofFn fun i : Fin 8 => u (pw p (18 + i.val)))
 
-def parent (p : List Word) : State := ⟨parentHash p, parentRaw p⟩
-
-def child (p : List Word) : State := ⟨childHash p, childRaw p⟩
-
-/-- **The statement of one bank**, on public words: some change table of `n` changes takes the
-parent state to the child state under the block's signature count and last blockhash. -/
+/-- **The statement of one bank**, on public words: a parent vector that opens from the parent
+bank hash, a child vector and a change table of `n` changes that make a step between the two
+bank states under the block's signature count and last blockhash. -/
 def Bank (n : Nat) : SlabKey.Statement := fun p =>
-  ∃ changes : List PanZk.Solana.Change, changes.length = n ∧
-    Step (parent p) ⟨signatures p, lastHash p, changes⟩ (child p)
+  ∃ (pr cr : Raw) (changes : List PanZk.Solana.Change), changes.length = n ∧
+    Step ⟨parentHash p, pr⟩ ⟨signatures p, lastHash p, changes⟩ ⟨childHash p, cr⟩ ∧
+    Opened (parentHash p) pr
 
 /-! ## The circuit's public words are those -/
 
-theorem pub_words {α : Type} (f : Nat → α) (g h : Fin 1024 → α) (d : Nat → α) :
-    ((List.range 18).map f ++ (List.finRange 1024).map g ++ (List.finRange 1024).map h ++
-        (List.range 8).map d).length = 2074 ∧
-    (∀ j, j < 18 → ((List.range 18).map f ++ (List.finRange 1024).map g ++
-        (List.finRange 1024).map h ++ (List.range 8).map d)[j]? = some (f j)) ∧
-    (∀ i : Fin 1024, ((List.range 18).map f ++ (List.finRange 1024).map g ++
-        (List.finRange 1024).map h ++ (List.range 8).map d)[18 + i.val]? = some (g i)) ∧
-    (∀ i : Fin 1024, ((List.range 18).map f ++ (List.finRange 1024).map g ++
-        (List.finRange 1024).map h ++ (List.range 8).map d)[1042 + i.val]? = some (h i)) ∧
-    (∀ j, j < 8 → ((List.range 18).map f ++ (List.finRange 1024).map g ++
-        (List.finRange 1024).map h ++ (List.range 8).map d)[2066 + j]? = some (d j)) := by
-  refine ⟨by simp, fun j hj => ?_, fun i => ?_, fun i => ?_, fun j hj => ?_⟩
-  · rw [List.append_assoc, List.append_assoc, List.getElem?_append_left (by simp; omega)]
+theorem pub_words {α : Type} (f d : Nat → α) :
+    ((List.range 18).map f ++ (List.range 8).map d).length = 26 ∧
+    (∀ j, j < 18 → ((List.range 18).map f ++ (List.range 8).map d)[j]? = some (f j)) ∧
+    (∀ j, j < 8 → ((List.range 18).map f ++ (List.range 8).map d)[18 + j]? = some (d j)) := by
+  refine ⟨by simp, fun j hj => ?_, fun j hj => ?_⟩
+  · rw [List.getElem?_append_left (by simp; omega)]
     simp [hj]
-  · rw [List.append_assoc, List.append_assoc, List.getElem?_append_right (by simp),
-      List.getElem?_append_left (by simp)]
-    simp
-  · rw [List.append_assoc, List.append_assoc, List.getElem?_append_right (by simp; omega),
-      List.getElem?_append_right (by simp; omega), List.getElem?_append_left (by simp; omega)]
-    have e : 1042 + i.val - ((List.range 18).map f).length -
-        ((List.finRange 1024).map g).length = i.val := by simp; omega
-    rw [e]
-    simp
   · rw [List.getElem?_append_right (by simp)]
-    have e : 2066 + j - ((List.range 18).map f ++ (List.finRange 1024).map g ++
-        (List.finRange 1024).map h).length = j := by simp
+    have e : 18 + j - ((List.range 18).map f).length = j := by simp
     rw [e]
     simp [hj]
 
@@ -154,23 +123,12 @@ include h
 
 theorem inner_eq : innerOf w 0 = inner p := by
   have hw : ∀ j, j < 18 → w (innerMsg 0 j) = pw p j := fun j hj =>
-    sat_pub h.1 ((pub_words (innerMsg 0) parentAcc (stepCircuitRows s).2 (digestBase 0 + ·)).2.1 j hj)
+    sat_pub h.1 ((pub_words (innerMsg 0) (digestBase 0 + ·)).2.1 j hj)
   unfold innerOf PanZk.Passkey.Sha256ArxChain.msgBytes inner
-  rw [show 16 * 2 = 18 + 14 from rfl, stream_add, List.take_append_of_le_length (by rw [length_stream]; omega),
+  rw [show 16 * 2 = 18 + 14 from rfl, stream_add,
+    List.take_append_of_le_length (by rw [length_stream]; omega),
     List.take_of_length_le (by rw [length_stream]; omega)]
   exact stream_congr 18 fun j hj => by rw [hw j hj]
-
-theorem parentRaw_eq : rawOf w parentAcc = parentRaw p := by
-  funext i
-  apply Fin.ext
-  show (w (parentAcc i)).toNat % 65536 = (pw p (18 + i.val)).toNat % 65536
-  rw [sat_pub h.1 ((pub_words (innerMsg 0) parentAcc (stepCircuitRows s).2 (digestBase 0 + ·)).2.2.1 i)]
-
-theorem childRaw_eq : rawOf w (stepCircuitRows s).2 = childRaw p := by
-  funext i
-  apply Fin.ext
-  show (w ((stepCircuitRows s).2 i)).toNat % 65536 = (pw p (1042 + i.val)).toNat % 65536
-  rw [sat_pub h.1 ((pub_words (innerMsg 0) parentAcc (stepCircuitRows s).2 (digestBase 0 + ·)).2.2.2.1 i)]
 
 theorem childHash_eq : digestBytes (digestOf 0 w) = childHash p := by
   unfold childHash digestOf PanZk.Passkey.Sha256ArxChain.outVec
@@ -178,23 +136,26 @@ theorem childHash_eq : digestBytes (digestOf 0 w) = childHash p := by
   apply Vector.ext
   intro i hi
   simp only [Vector.getElem_ofFn]
-  have := sat_pub h.1
-    ((pub_words (innerMsg 0) parentAcc (stepCircuitRows s).2 (digestBase 0 + ·)).2.2.2.2 i hi)
+  have := sat_pub h.1 ((pub_words (innerMsg 0) (digestBase 0 + ·)).2.2 i hi)
   rw [show outerOut 0 + 8 * 32 + i = digestBase 0 + i from rfl, this]
 
 /-- **One bank, on its public words.** A satisfying trace of the circuit of a well-formed shape
-makes `Bank` of its public words, with the trace's change table. -/
+makes `Bank` of its public words, with the trace's vectors and change table. -/
 theorem step_pub (hs : ∀ c ∈ s, c.WF) (hn : s.length ≤ 65536) : Bank s.length p := by
   have st := SolanaStep.stepCircuit_step s hs hn p w h
-  refine ⟨SolanaStep.changesOf w s, by simp [SolanaStep.changesOf, SolanaStep.place_length], ?_⟩
-  have e1 : SolanaStep.parentState w = parent p := by
-    simp only [SolanaStep.parentState, parent, parentHash, inner_eq h, parentRaw_eq h]
-  have e2 : SolanaStep.childState w s = child p := by
-    simp only [SolanaStep.childState, child, childHash_eq h, childRaw_eq h]
-  have e3 : SolanaStep.blockOf w s = ⟨signatures p, lastHash p, SolanaStep.changesOf w s⟩ := by
-    simp only [SolanaStep.blockOf, signatures, lastHash, inner_eq h]
-  rw [e1, e2, e3] at st
-  exact st
+  obtain ⟨x, xl, hx⟩ := stepCircuit_opens s p w h
+  refine ⟨rawOf w parentAcc, rawOf w (stepCircuitRows s).2, SolanaStep.changesOf w s,
+    by simp [SolanaStep.changesOf, SolanaStep.place_length], ?_, x, xl, ?_⟩
+  · have e1 : SolanaStep.parentState w = ⟨parentHash p, rawOf w parentAcc⟩ := by
+      simp only [SolanaStep.parentState, parentHash, inner_eq h]
+    have e2 : SolanaStep.childState w s = ⟨childHash p, rawOf w (stepCircuitRows s).2⟩ := by
+      simp only [SolanaStep.childState, childHash_eq h]
+    have e3 : SolanaStep.blockOf w s = ⟨signatures p, lastHash p, SolanaStep.changesOf w s⟩ := by
+      simp only [SolanaStep.blockOf, signatures, lastHash, inner_eq h]
+    rw [e1, e2, e3] at st
+    exact st
+  · rw [inner_eq h] at hx
+    exact hx
 
 end Sat
 
@@ -274,22 +235,11 @@ def bankCanon (R : SlabKey.Rels) (hR : ArxRels R) : SlabKey.Canon R Shape where
 
 /-! ## Beside the fold: one bank -/
 
-/-- The node's check that the parent's vector opens from the parent's bank hash behind the
-32-byte inner hash `x`: one SHA-256 of 2,080 bytes. -/
-def opens (x : Bytes) (p : List Word) : Bool :=
-  x.length == 32 && parentHash p == sha256 (x ++ serialize (parentRaw p))
-
-theorem opens_opened {x : Bytes} {p : List Word} (h : opens x p = true) :
-    Opened (parentHash p) (parentRaw p) := by
-  simp only [opens, Bool.and_eq_true, beq_iff_eq] at h
-  exact ⟨x, h.1, h.2⟩
-
-/-- **A bank proved flat is the fold's chain of one bank.** Who discharges `op`: the node, by
-`opens`; or the previous bank of a sequence (`banks_fold`). -/
-theorem bank_fold {n : Nat} {p : List Word} (h : Bank n p)
-    (op : Opened (parentHash p) (parentRaw p)) : BankInv (parentHash p) (childHash p) 1 := by
-  obtain ⟨cs, _, st⟩ := h
-  exact ⟨parent p, child p, [⟨signatures p, lastHash p, cs⟩], rfl, rfl,
+/-- **A bank proved flat is the fold's chain of one bank.** -/
+theorem bank_fold {n : Nat} {p : List Word} (h : Bank n p) :
+    BankInv (parentHash p) (childHash p) 1 := by
+  obtain ⟨pr, cr, cs, _, st, op⟩ := h
+  exact ⟨⟨parentHash p, pr⟩, ⟨childHash p, cr⟩, [⟨signatures p, lastHash p, cs⟩], rfl, rfl,
     Chain.snoc (Chain.nil _) st, rfl, fun _ => op⟩
 
 /-! ## Beside the fold: a sequence of banks -/
@@ -304,46 +254,45 @@ def lastHashOf : List Word → List (List Word) → Bytes
   | p, [] => childHash p
   | _, q :: rest => lastHashOf q rest
 
-/-- A sequence of flat claims from the state `parent p` is a chain of as many banks, or a SHA-256
-collision is exhibited. -/
+/-- A sequence of flat claims is a chain of as many banks from a state that opens from the first
+parent hash, or a SHA-256 collision is exhibited. -/
 theorem banks_chain : ∀ (p : List Word) (rest : List (List Word)),
-    (∀ q ∈ p :: rest, ∃ n, Bank n q) → (∀ q ∈ rest, Opened (parentHash q) (parentRaw q)) →
-    Seams (p :: rest) →
-    (∃ (t : State) (bs : List Block), bs.length = rest.length + 1 ∧ Chain (parent p) bs t ∧
-      t.hash = lastHashOf p rest) ∨ Collision
-  | p, [], hb, _, _ => by
-    obtain ⟨n, cs, _, st⟩ := hb p List.mem_cons_self
-    exact .inl ⟨child p, [⟨signatures p, lastHash p, cs⟩], rfl, Chain.snoc (Chain.nil _) st, rfl⟩
-  | p, q :: rest, hb, ho, hs => by
-    obtain ⟨n, cs, _, st⟩ := hb p List.mem_cons_self
-    obtain ⟨x, xl, hx⟩ := ho q List.mem_cons_self
-    have seam : childHash p = parentHash q := hs.1
-    have hc : (child p).hash = sha256 (sha256 (parentHash p ++ PanZk.Solana.BankSlab.le64 (signatures p) ++
-        lastHash p) ++ serialize (childRaw p)) := st.hash
-    have eq : sha256 (sha256 (parentHash p ++ PanZk.Solana.BankSlab.le64 (signatures p) ++ lastHash p) ++
-        serialize (childRaw p)) = sha256 (x ++ serialize (parentRaw q)) := by
-      rw [← hc, ← hx]; exact seam
-    rcases SolanaChain.open_binds (by rw [SolanaChain.sha256_length, xl]) eq with ⟨_, raw⟩ | col
-    · have meet : child p = parent q := by
-        show (⟨childHash p, childRaw p⟩ : State) = ⟨parentHash q, parentRaw q⟩
-        rw [seam, raw]
-      rcases banks_chain q rest (fun q' hq' => hb q' (List.mem_cons_of_mem _ hq'))
-        (fun q' hq' => ho q' (List.mem_cons_of_mem _ hq')) hs.2 with ⟨t, bs, len, ch, ht⟩ | col
-      · refine .inl ⟨t, [⟨signatures p, lastHash p, cs⟩] ++ bs, by simp [len], ?_, ht⟩
+    (∀ q ∈ p :: rest, ∃ n, Bank n q) → Seams (p :: rest) →
+    (∃ (s0 t : State) (bs : List Block), bs.length = rest.length + 1 ∧ s0.hash = parentHash p ∧
+      Opened (parentHash p) s0.raw ∧ Chain s0 bs t ∧ t.hash = lastHashOf p rest) ∨ Collision
+  | p, [], hb, _ => by
+    obtain ⟨n, pr, cr, cs, _, st, op⟩ := hb p List.mem_cons_self
+    exact .inl ⟨⟨parentHash p, pr⟩, ⟨childHash p, cr⟩, [⟨signatures p, lastHash p, cs⟩], rfl, rfl,
+      op, Chain.snoc (Chain.nil _) st, rfl⟩
+  | p, q :: rest, hb, hs => by
+    obtain ⟨n, pr, cr, cs, _, st, op⟩ := hb p List.mem_cons_self
+    rcases banks_chain q rest (fun q' hq' => hb q' (List.mem_cons_of_mem _ hq')) hs.2 with
+      ⟨s1, t, bs, len, h1, ⟨x, xl, hx⟩, ch, ht⟩ | col
+    · have seam : childHash p = parentHash q := hs.1
+      have hc : childHash p = sha256 (sha256 (parentHash p ++
+          PanZk.Solana.BankSlab.le64 (signatures p) ++ lastHash p) ++ serialize cr) := st.hash
+      have eq : sha256 (sha256 (parentHash p ++ PanZk.Solana.BankSlab.le64 (signatures p) ++
+          lastHash p) ++ serialize cr) = sha256 (x ++ serialize s1.raw) := by
+        rw [← hc, ← hx]; exact seam
+      rcases SolanaChain.open_binds (by rw [SolanaChain.sha256_length, xl]) eq with ⟨_, raw⟩ | col
+      · have meet : (⟨childHash p, cr⟩ : State) = s1 := by
+          cases s1
+          simp only at h1 raw
+          rw [seam, raw, h1]
+        refine .inl ⟨⟨parentHash p, pr⟩, t, [⟨signatures p, lastHash p, cs⟩] ++ bs, by simp [len],
+          rfl, op, ?_, ht⟩
         exact SolanaFold.chain_append (Chain.snoc (Chain.nil _) st) (meet ▸ ch)
       · exact .inr col
     · exact .inr col
 
 /-- **A sequence of banks proved flat is the fold's chain of those banks.** Who discharges the
-hypotheses: `hb` is each claim's acceptance (`accepted_bank`'s first two cases, or
-`SlabKey.accepts_means`); `op` and `ho` are the node's `opens` of each claim, or the claim's own
-circuit when it opens its parent; `hs` is the node's comparison of 32 bytes per seam. -/
+hypotheses: `hb` is each claim's acceptance (`accepted_bank` or `committed_bank` without their
+last step, or `SlabKey.accepts_means`); `hs` is the node's comparison of 32 bytes per seam. -/
 theorem banks_fold (p : List Word) (rest : List (List Word))
-    (hb : ∀ q ∈ p :: rest, ∃ n, Bank n q) (op : Opened (parentHash p) (parentRaw p))
-    (ho : ∀ q ∈ rest, Opened (parentHash q) (parentRaw q)) (hs : Seams (p :: rest)) :
+    (hb : ∀ q ∈ p :: rest, ∃ n, Bank n q) (hs : Seams (p :: rest)) :
     BankInv (parentHash p) (lastHashOf p rest) (rest.length + 1) ∨ Collision := by
-  rcases banks_chain p rest hb ho hs with ⟨t, bs, len, ch, ht⟩ | col
-  · exact .inl ⟨parent p, t, bs, len, rfl, ch, ht, fun _ => op⟩
+  rcases banks_chain p rest hb hs with ⟨s0, t, bs, len, h0, op, ch, ht⟩ | col
+  · exact .inl ⟨s0, t, bs, len, h0, ch, ht, fun _ => h0 ▸ op⟩
   · exact .inr col
 
 /-! ## From what a node holds -/
@@ -352,26 +301,41 @@ theorem banks_fold (p : List Word) (rest : List (List Word))
 hypotheses: `hreg` is the registry's invariant (`SlabKey.admit_sound` from the empty registry,
 each entry admitted by recomputing `bankKey` of the claim's shape or by a checked certificate
 against it); `hacc` the node's lookup; `proved` the proof system's statement for the claim's
-proof; `hop` the node's hash of the parent's vector. -/
+proof. -/
 theorem accepted_bank {R : SlabKey.Rels} (hR : ArxRels R) {Hk : SlabKey.Key → Digest50}
     {reg : SlabKey.Registry Shape} (hreg : SlabKey.Registry.Sound (bankCanon R hR) Hk reg)
     (cl : SlabKey.Claim Shape) (hacc : reg.accepts cl = true)
-    (proved : ∃ k, Hk k = cl.key ∧ k.proves R cl.pubIo) (x : Bytes) (hop : opens x cl.pubIo = true) :
+    (proved : ∃ k, Hk k = cl.key ∧ k.proves R cl.pubIo) :
     Nonempty (Digest50.Collision Hk) ∨ BankInv (parentHash cl.pubIo) (childHash cl.pubIo) 1 :=
-  (SlabKey.accepts_means hreg hacc proved).imp id fun h => bank_fold h (opens_opened hop)
+  (SlabKey.accepts_means hreg hacc proved).imp id bank_fold
+
+/-- **The same when the node knows the block's key only by its digest.** The node verifies the
+claim's proof with the key's wiring value `v` taken from an opening of the digest at the proof's
+point. Who discharges the hypotheses: as in `SlabKey.committed_accepts`. -/
+theorem committed_bank {R : SlabKey.Rels} (hR : ArxRels R) {Hk : SlabKey.Key → Digest50}
+    {Proof Pt Val Opening : Type} {Bad : Prop}
+    {wiring : SlabKey.Key → Pt → Val} {point : List Word → Proof → Pt}
+    {check : List Word → Proof → Val → Prop} {opened : Digest50 → Pt → Val → Opening → Prop}
+    (sound : ∀ k pub π, check pub π (wiring k (point pub π)) → Bad ∨ k.proves R pub)
+    (binding : ∀ k x v o, opened (Hk k) x v o → Bad ∨ wiring k x = v)
+    {reg : SlabKey.Registry Shape} (hreg : SlabKey.Registry.Admits (bankCanon R hR) Hk reg)
+    {cl : SlabKey.Claim Shape} (hacc : reg.accepts cl = true) {π : Proof} {v : Val} {o : Opening}
+    (hcheck : check cl.pubIo π v) (hopen : opened cl.key (point cl.pubIo π) v o) :
+    Bad ∨ BankInv (parentHash cl.pubIo) (childHash cl.pubIo) 1 :=
+  (SlabKey.committed_accepts sound binding hreg hacc hcheck hopen).imp id bank_fold
 
 /-! ## The converse: the fold's statement of one bank is a flat statement
 
-The public words of the flat circuit can hold any two bank states with 32-byte hashes, any
-signature count and any 32-byte last blockhash (`words`, `words_reads`). So the fold's statement
-of one bank is `Bank` of some public words, with the parent opened. -/
+The public words of the flat circuit can hold any two 32-byte bank hashes, any signature count
+and any 32-byte last blockhash (`words`, `words_reads`). So the fold's statement of one bank is
+`Bank` of some public words. -/
 
 /-- Big-endian 32-bit word `j` of a byte string. -/
 def wordOf (m : Bytes) (j : Nat) : UInt32 :=
   UInt32.ofNat ((((m.getD (4 * j) 0).toNat * 256 + (m.getD (4 * j + 1) 0).toNat) * 256 +
     (m.getD (4 * j + 2) 0).toNat) * 256 + (m.getD (4 * j + 3) 0).toNat)
 
-open PanZk.Passkey.Sha256Words (beByte stream_getD list_ext_getD vget digestBytes_stream) in
+open PanZk.Passkey.Sha256Words (beByte stream_getD list_ext_getD) in
 theorem stream_wordOf (m : Bytes) (k : Nat) (hm : m.length = 4 * k) : stream (wordOf m) k = m := by
   apply list_ext_getD (by rw [length_stream, hm])
   intro q hq
@@ -385,60 +349,45 @@ theorem stream_wordOf (m : Bytes) (k : Nat) (hm : m.length = 4 * k) : stream (wo
   have e : ∀ i, i < 4 → q % 4 = i → m.getD q 0 = m.getD (4 * (q / 4) + i) 0 := by
     intro i _ hi; congr 1; omega
   rcases r with r | r | r | r <;> rw [r, e _ (by omega) r] <;> apply UInt8.toNat_inj.1 <;>
-    simp only [beByte, wordOf, UInt8.toNat_ofNat', UInt32.toNat_ofNat', Nat.add_zero, Nat.reducePow] <;> omega
+    simp only [beByte, wordOf, UInt8.toNat_ofNat', UInt32.toNat_ofNat', Nat.add_zero,
+      Nat.reducePow] <;> omega
 
-/-- Public words holding the given bank states and block header. -/
-def words (ph : Bytes) (sig : UInt64) (last : Bytes) (pr cr : Raw) (ch : Bytes) : List Word :=
-  (List.range 18).map (fun j => BitVec.ofNat 64 (wordOf (ph ++ PanZk.Solana.BankSlab.le64 sig ++ last) j).toNat) ++
-    (List.finRange 1024).map (fun i => BitVec.ofNat 64 (pr i).val) ++
-    (List.finRange 1024).map (fun i => BitVec.ofNat 64 (cr i).val) ++
+/-- Public words holding the given bank hashes and block header. -/
+def words (ph : Bytes) (sig : UInt64) (last ch : Bytes) : List Word :=
+  (List.range 18).map (fun j =>
+      BitVec.ofNat 64 (wordOf (ph ++ PanZk.Solana.BankSlab.le64 sig ++ last) j).toNat) ++
     (List.range 8).map (fun j => BitVec.ofNat 64 (wordOf ch j).toNat)
 
 open PanZk.Passkey.Sha256Slab (u_ofNat) in
 open PanZk.Passkey.Sha256Words (vget digestBytes_stream) in
 /-- **The reading of public words is onto.** -/
-theorem words_reads (ph : Bytes) (sig : UInt64) (last : Bytes) (pr cr : Raw) (ch : Bytes)
+theorem words_reads (ph : Bytes) (sig : UInt64) (last ch : Bytes)
     (hph : ph.length = 32) (hl : last.length = 32) (hch : ch.length = 32) :
-    parent (words ph sig last pr cr ch) = ⟨ph, pr⟩ ∧ child (words ph sig last pr cr ch) = ⟨ch, cr⟩ ∧
-    signatures (words ph sig last pr cr ch) = sig ∧ lastHash (words ph sig last pr cr ch) = last := by
+    parentHash (words ph sig last ch) = ph ∧ childHash (words ph sig last ch) = ch ∧
+    signatures (words ph sig last ch) = sig ∧ lastHash (words ph sig last ch) = last := by
   have pub := pub_words
     (fun j => BitVec.ofNat 64 (wordOf (ph ++ PanZk.Solana.BankSlab.le64 sig ++ last) j).toNat)
-    (fun i => BitVec.ofNat 64 (pr i).val) (fun i => BitVec.ofNat 64 (cr i).val)
     (fun j => BitVec.ofNat 64 (wordOf ch j).toNat)
-  have get : ∀ {k : Nat} {x : Word}, (words ph sig last pr cr ch)[k]? = some x →
-      pw (words ph sig last pr cr ch) k = x := fun hx => by simp [pw, List.getD, hx]
+  have get : ∀ {k : Nat} {x : Word}, (words ph sig last ch)[k]? = some x →
+      pw (words ph sig last ch) k = x := fun hx => by simp [pw, List.getD, hx]
   have mlen : (ph ++ PanZk.Solana.BankSlab.le64 sig ++ last).length = 4 * 18 := by
     simp [PanZk.Solana.BankSlab.le64, hph, hl]
-  have hin : inner (words ph sig last pr cr ch) = ph ++ PanZk.Solana.BankSlab.le64 sig ++ last := by
+  have hin : inner (words ph sig last ch) = ph ++ PanZk.Solana.BankSlab.le64 sig ++ last := by
     unfold inner
     rw [← stream_wordOf _ 18 mlen]
     exact stream_congr 18 fun j hj => by rw [get (pub.2.1 j hj), u_ofNat, UInt32.ofNat_toNat]
-  have hpr : parentRaw (words ph sig last pr cr ch) = pr := by
-    funext i
-    apply Fin.ext
-    show (pw _ (18 + i.val)).toNat % 65536 = (pr i).val
-    rw [get (pub.2.2.1 i), BitVec.toNat_ofNat]
-    have := (pr i).isLt
-    omega
-  have hcr : childRaw (words ph sig last pr cr ch) = cr := by
-    funext i
-    apply Fin.ext
-    show (pw _ (1042 + i.val)).toNat % 65536 = (cr i).val
-    rw [get (pub.2.2.2.1 i), BitVec.toNat_ofNat]
-    have := (cr i).isLt
-    omega
-  have hc : childHash (words ph sig last pr cr ch) = ch := by
+  have hc : childHash (words ph sig last ch) = ch := by
     unfold childHash
     rw [digestBytes_stream]
     refine (stream_congr 8 fun j hj => ?_).trans (stream_wordOf ch 8 (by rw [hch]))
     simp only [vget, hj, dite_true, Vector.getElem_ofFn]
-    rw [get (pub.2.2.2.2 j hj), u_ofNat, UInt32.ofNat_toNat]
+    rw [get (pub.2.2 j hj), u_ofNat, UInt32.ofNat_toNat]
   have take : (ph ++ PanZk.Solana.BankSlab.le64 sig ++ last).take 32 = ph := by
     rw [List.append_assoc, List.take_append_of_le_length (by omega), List.take_of_length_le (by omega)]
   have drop40 : (ph ++ PanZk.Solana.BankSlab.le64 sig ++ last).drop 40 = last := by
     rw [List.drop_append_of_le_length (by simp [PanZk.Solana.BankSlab.le64, hph])]
     simp [PanZk.Solana.BankSlab.le64, hph]
-  have hsig : signatures (words ph sig last pr cr ch) = sig := by
+  have hsig : signatures (words ph sig last ch) = sig := by
     unfold signatures
     rw [hin]
     have split := SolanaStep.inner_split (ph ++ PanZk.Solana.BankSlab.le64 sig ++ last) mlen
@@ -446,17 +395,11 @@ theorem words_reads (ph : Bytes) (sig : UInt64) (last : Bytes) (pr cr : Raw) (ch
     have e := List.append_cancel_left (List.append_cancel_right split)
     apply UInt64.toNat_inj.1
     exact (PanZk.Solana.leBytes_injective 8 _ _ (UInt64.toNat_lt _) (UInt64.toNat_lt _) e).symm
-  refine ⟨?_, ?_, hsig, ?_⟩
-  · show (⟨parentHash _, parentRaw _⟩ : State) = _
-    rw [parentHash, hin, take, hpr]
-  · show (⟨childHash _, childRaw _⟩ : State) = _
-    rw [hc, hcr]
-  · rw [lastHash, hin, drop40]
+  exact ⟨by rw [parentHash, hin, take], hc, hsig, by rw [lastHash, hin, drop40]⟩
 
 /-- **The fold's chain of one bank is a bank proved flat.** -/
 theorem fold_bank {h0 h : Bytes} (inv : BankInv h0 h 1) :
-    ∃ (n : Nat) (p : List Word), Bank n p ∧ Opened (parentHash p) (parentRaw p) ∧
-      parentHash p = h0 ∧ childHash p = h := by
+    ∃ (n : Nat) (p : List Word), Bank n p ∧ parentHash p = h0 ∧ childHash p = h := by
   obtain ⟨s0, s, bs, len, e0, chain, eh, op⟩ := inv
   cases chain with
   | nil => simp at len
@@ -471,24 +414,17 @@ theorem fold_bank {h0 h : Bytes} (inv : BankInv h0 h 1) :
     obtain ⟨x, xl, hx⟩ := op (by decide)
     have hph : s0.hash.length = 32 := by rw [e0, hx, SolanaChain.sha256_length]
     have hch : s.hash.length = 32 := by rw [st.hash]; exact SolanaChain.sha256_length _
-    obtain ⟨rp, rc, rs, rl⟩ := words_reads s0.hash b.signatures b.last s0.raw s.raw s.hash hph st.last hch
-    refine ⟨b.changes.length, words s0.hash b.signatures b.last s0.raw s.raw s.hash,
-      ⟨b.changes, rfl, ?_⟩, ?_, ?_, ?_⟩
+    obtain ⟨rp, rc, rs, rl⟩ := words_reads s0.hash b.signatures b.last s.hash hph st.last hch
+    refine ⟨b.changes.length, words s0.hash b.signatures b.last s.hash,
+      ⟨s0.raw, s.raw, b.changes, rfl, ?_, x, xl, ?_⟩, rp.trans e0, rc.trans eh⟩
     · rw [rp, rc, rs, rl]; exact st
-    · have e1 : parentHash (words s0.hash b.signatures b.last s0.raw s.raw s.hash) = s0.hash :=
-        congrArg State.hash rp
-      have e2 : parentRaw (words s0.hash b.signatures b.last s0.raw s.raw s.hash) = s0.raw :=
-        congrArg State.raw rp
-      rw [e1, e2]; exact ⟨x, xl, e0 ▸ hx⟩
-    · exact (congrArg State.hash rp).trans e0
-    · exact (congrArg State.hash rc).trans eh
+    · rw [rp, e0]; exact hx
 
-/-- **For one bank the two statements hold of the same pairs of bank hashes.** -/
+/-- **For one bank the two statements are one statement.** -/
 theorem bank_iff_fold (h0 h : Bytes) :
-    BankInv h0 h 1 ↔ ∃ (n : Nat) (p : List Word), Bank n p ∧ Opened (parentHash p) (parentRaw p) ∧
-      parentHash p = h0 ∧ childHash p = h :=
-  ⟨fold_bank, fun ⟨_, _, hb, op, e0, e1⟩ => e0 ▸ e1 ▸ bank_fold hb op⟩
+    BankInv h0 h 1 ↔ ∃ (n : Nat) (p : List Word), Bank n p ∧ parentHash p = h0 ∧ childHash p = h :=
+  ⟨fold_bank, fun ⟨_, _, hb, e0, e1⟩ => e0 ▸ e1 ▸ bank_fold hb⟩
 
-#assert_std_axioms bankCanon bank_fold banks_fold accepted_bank fold_bank bank_iff_fold
+#assert_std_axioms bankCanon bank_fold banks_fold accepted_bank committed_bank fold_bank bank_iff_fold
 
 end Dreggference.Finality.SolanaBankKey
