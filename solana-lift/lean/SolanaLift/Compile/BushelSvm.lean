@@ -1,0 +1,261 @@
+import SolanaLift.Compile.Bushel
+import SolanaLift.Compile.Weth
+
+/-!
+# A cell operation on the runtime's memory
+
+`SolanaLift.Compile.Bushel.cellFun` keeps every slot of a cell operation in memory: the argument
+words in the instruction data, the cells in the data of the cell's account, the `letE` slots on
+the stack. This module fixes where those are in the input the runtime serializes, and what the
+operation may assume of the memory it runs on.
+
+The instruction has two accounts. Account 0 is the authority: a signer with no data. Account 1
+is the cell: its data is a 32-byte header holding the authority's key, then `ncells` 8-byte
+little-endian words (the class's state words, then its result words). The instruction data is
+`nargs` 8-byte little-endian words. In the runtime's aligned serialization (`serialize_legacy`)
+account 0's record starts at byte 8 and is 10336 bytes long (no data), so account 1's record
+starts at 10344 and its data at 10432; with `D = 32 + 8 ncells` (a multiple of 8, so no
+alignment padding) account 1's record ends at `20680 + D`, where the instruction data's length
+is, and the data follows at `20688 + D`.
+
+* `cellLayout`, `cellPre` (in `SolanaLift.Compile.Bushel`): the slot layout and the checks the
+  program makes before it runs; `cell_input` derives their offsets from `Svm`'s serializer.
+* `CellMem b S`: the memories that hold the serialized input `b` at `0x400000000` except in the
+  cell words, and a writable stack of `S` bytes at `0x200000000`. `cellFrame`: on them the first
+  `n` slots are words of their own (`Frame`), for every `n` whose scratch slots fit the stack.
+-/
+
+namespace SolanaLift.Compile.Bushel
+
+open PanZk.Bushel PanZk.Pancake PanZk.Compile
+open Trjitt Trjitt.Lcnf Trjitt.Sbpf Trjitt.Decompile
+
+set_option autoImplicit false
+
+/-! ## Loads and stores in a region -/
+
+theorem offsetOf_of (r : MemRegion) (k len : Nat) (hk : k + len ≤ r.data.size)
+    (hr : r.vaddr.toNat + k < 2 ^ 64) (hl : len < 2 ^ 64) :
+    r.offsetOf (r.vaddr + UInt64.ofNat k) (UInt64.ofNat len) = some k := by
+  have e := Trjitt.Compile.Weth.offsetOf_at r r.vaddr (UInt64.ofNat k) (UInt64.ofNat len) rfl
+    (by rw [UInt64.toNat_ofNat']; omega) (by rw [UInt64.toNat_ofNat', UInt64.toNat_ofNat']; omega)
+  rw [e, UInt64.toNat_ofNat']
+  congr 1
+  omega
+
+/-- An 8-byte load inside the stack region reads the stack. -/
+theorem load_stack {mem : GuestMem} (k : Nat) (hk : k + 8 ≤ mem.stack.data.size)
+    (hr : mem.stack.vaddr.toNat + k < 2 ^ 64) :
+    mem.load .b8 (mem.stack.vaddr + UInt64.ofNat k) = some (readU64LE mem.stack.data k) := by
+  unfold GuestMem.load
+  simp only [show MemWidth.b8.bytes = UInt64.ofNat 8 from rfl,
+    offsetOf_of mem.stack k 8 hk hr (by decide)]
+
+/-- An 8-byte load inside the input region, above the stack, reads the input. -/
+theorem load_input {mem : GuestMem} (k : Nat) (hk : k + 8 ≤ mem.input.data.size)
+    (hr : mem.input.vaddr.toNat + k < 2 ^ 64)
+    (below : mem.stack.vaddr.toNat + mem.stack.data.size ≤ mem.input.vaddr.toNat) :
+    mem.load .b8 (mem.input.vaddr + UInt64.ofNat k) = some (readU64LE mem.input.data k) := by
+  have ha : (mem.input.vaddr + UInt64.ofNat k).toNat = mem.input.vaddr.toNat + k := by
+    rw [UInt64.toNat_add, UInt64.toNat_ofNat']; omega
+  have hs := Trjitt.Compile.Weth.offsetOf_below mem.stack (mem.input.vaddr + UInt64.ofNat k)
+    (UInt64.ofNat 8) (by rw [ha]; omega) (by decide)
+  unfold GuestMem.load
+  simp only [show MemWidth.b8.bytes = UInt64.ofNat 8 from rfl,
+    hs,
+    offsetOf_of mem.input k 8 hk hr (by decide)]
+
+/-- An 8-byte store inside the writable stack writes the stack. -/
+theorem store_stack {mem : GuestMem} (k : Nat) (v : UInt64) (hk : k + 8 ≤ mem.stack.data.size)
+    (hr : mem.stack.vaddr.toNat + k < 2 ^ 64) (hw : mem.stack.writable = true) :
+    mem.store .b8 (mem.stack.vaddr + UInt64.ofNat k) v =
+      some { mem with stack := { mem.stack with data := write64 mem.stack.data k v } } := by
+  unfold GuestMem.store
+  simp only [show MemWidth.b8.bytes = UInt64.ofNat 8 from rfl,
+    offsetOf_of mem.stack k 8 hk hr (by decide)]
+  rw [hw]; rfl
+
+/-- An 8-byte store inside the writable input region, above the stack, writes the input. -/
+theorem store_input {mem : GuestMem} (k : Nat) (v : UInt64) (hk : k + 8 ≤ mem.input.data.size)
+    (hr : mem.input.vaddr.toNat + k < 2 ^ 64)
+    (below : mem.stack.vaddr.toNat + mem.stack.data.size ≤ mem.input.vaddr.toNat)
+    (hw : mem.input.writable = true) :
+    mem.store .b8 (mem.input.vaddr + UInt64.ofNat k) v =
+      some { mem with input := { mem.input with data := write64 mem.input.data k v } } := by
+  have ha : (mem.input.vaddr + UInt64.ofNat k).toNat = mem.input.vaddr.toNat + k := by
+    rw [UInt64.toNat_add, UInt64.toNat_ofNat']; omega
+  have hs := Trjitt.Compile.Weth.offsetOf_below mem.stack (mem.input.vaddr + UInt64.ofNat k)
+    (UInt64.ofNat 8) (by rw [ha]; omega) (by decide)
+  unfold GuestMem.store
+  simp only [show MemWidth.b8.bytes = UInt64.ofNat 8 from rfl,
+    hs,
+    offsetOf_of mem.input k 8 hk hr (by decide)]
+  rw [hw]; rfl
+
+/-! ## Where each slot of a cell operation is -/
+
+/-- The byte offset in the input of an argument word or a cell. -/
+def inOff (sg : ProgSig) (i : Nat) : Nat :=
+  if i < sg.nargs then (cellLayout sg).argOff + 8 * i
+  else (cellLayout sg).cellOff + 8 * (i - sg.nargs)
+
+/-- The byte offset in the stack of a `letE` slot. -/
+def stOff (sg : ProgSig) (i : Nat) : Nat := 8 * (i - (sg.nargs + sg.ncells + 1))
+
+theorem slotAddr_cell {sg : ProgSig} {i : Nat} {a : UInt64}
+    (h : slotAddr sg (cellLayout sg) 0x400000000 i = some a) :
+    (i < sg.nargs + sg.ncells ∧ a = 0x400000000 + UInt64.ofNat (inOff sg i)) ∨
+      (sg.nargs + sg.ncells < i ∧ a = 0x200000000 + UInt64.ofNat (stOff sg i)) := by
+  unfold slotAddr loc at h
+  unfold inOff stOff
+  by_cases h₁ : i < sg.nargs
+  · rw [ite_eq_left h₁] at h
+    simp only [vInp, ite_true, Option.some.injEq] at h
+    exact .inl ⟨by omega, by rw [ite_eq_left h₁]; exact h.symm⟩
+  · by_cases h₂ : i < sg.nargs + sg.ncells
+    · rw [ite_eq_right h₁, ite_eq_left h₂] at h
+      simp only [vInp, ite_true, Option.some.injEq] at h
+      exact .inl ⟨h₂, by rw [ite_eq_right h₁]; exact h.symm⟩
+    · by_cases h₃ : i = sg.nargs + sg.ncells
+      · rw [ite_eq_right h₁, ite_eq_right h₂, ite_eq_left h₃] at h
+        cases h
+      · rw [ite_eq_right h₁, ite_eq_right h₂, ite_eq_right h₃] at h
+        simp only [vInp, vStk, show (2 : Nat) ≠ 0 from by decide, ite_false,
+          Option.some.injEq] at h
+        exact .inr ⟨by omega, by rw [← h]; rfl⟩
+
+/-- The memories of a cell operation's run on the serialized input `b`: the input region at
+    `0x400000000`, writable, of `b`'s size, holding `b` outside the cell words; a writable stack of
+    `S` bytes at `0x200000000`. -/
+structure CellMem (sg : ProgSig) (b : ByteArray) (S : Nat) (mem : GuestMem) : Prop where
+  inVaddr : mem.input.vaddr = 0x400000000
+  inWritable : mem.input.writable = true
+  inSize : mem.input.data.size = b.size
+  inKeep : ∀ j, ¬ ((cellLayout sg).cellOff ≤ j ∧ j < (cellLayout sg).cellOff + 8 * sg.ncells) →
+    mem.input.data.get! j = b.get! j
+  stVaddr : mem.stack.vaddr = 0x200000000
+  stWritable : mem.stack.writable = true
+  stSize : mem.stack.data.size = S
+
+/-- The word slot `i` holds in a memory of a cell operation. -/
+def slotRead (sg : ProgSig) (mem : GuestMem) (i : Nat) : UInt64 :=
+  if i < sg.nargs + sg.ncells then readU64LE mem.input.data (inOff sg i)
+  else readU64LE mem.stack.data (stOff sg i)
+
+/-- What the frame needs of the input and the stack. -/
+structure CellFits (sg : ProgSig) (b : ByteArray) (S n : Nat) : Prop where
+  args : (cellLayout sg).argOff + 8 * sg.nargs ≤ b.size
+  small : b.size < 2 ^ 32
+  stack : S ≤ 2 ^ 32
+  scratch : 8 * (n - (sg.nargs + sg.ncells + 1)) ≤ S
+
+theorem inOff_fits {sg : ProgSig} {b : ByteArray} {S n : Nat} (hf : CellFits sg b S n) {i : Nat}
+    (hi : i < sg.nargs + sg.ncells) : inOff sg i + 8 ≤ b.size := by
+  have := hf.args
+  simp only [inOff, cellLayout, ixLenOff, cellDataOff, cellDataLen] at *
+  split <;> omega
+
+theorem toNat_inp : (0x400000000 : UInt64).toNat = 0x400000000 := rfl
+theorem toNat_stk : (0x200000000 : UInt64).toNat = 0x200000000 := rfl
+
+theorem load_slot {sg : ProgSig} {b : ByteArray} {S n : Nat} (hf : CellFits sg b S n)
+    {mem : GuestMem} (hm : CellMem sg b S mem) {i : Nat} {a : UInt64} (hi : i < n)
+    (ha : slotAddr sg (cellLayout sg) 0x400000000 i = some a) :
+    mem.load .b8 a = some (slotRead sg mem i) := by
+  have hb := hf.small
+  have hS := hf.stack
+  have hsc := hf.scratch
+  rcases slotAddr_cell ha with ⟨hl, rfl⟩ | ⟨hl, rfl⟩
+  · have fit := inOff_fits hf hl
+    have e := load_input (mem := mem) (inOff sg i) (by rw [hm.inSize]; omega)
+      (by rw [hm.inVaddr]; rw [toNat_inp]; omega)
+      (by rw [hm.inVaddr, hm.stVaddr, hm.stSize, toNat_inp, toNat_stk]; omega)
+    rw [hm.inVaddr] at e
+    rw [e, slotRead, ite_eq_left hl]
+  · have e := load_stack (mem := mem) (stOff sg i) (by rw [hm.stSize]; unfold stOff; omega)
+      (by rw [hm.stVaddr, toNat_stk]; unfold stOff; omega)
+    rw [hm.stVaddr] at e
+    rw [e, slotRead, ite_eq_right (by omega)]
+
+theorem inOff_apart {sg : ProgSig} {i j : Nat} (hi : i < sg.nargs + sg.ncells)
+    (hj : j < sg.nargs + sg.ncells) (hne : j ≠ i) :
+    inOff sg i + 8 ≤ inOff sg j ∨ inOff sg j + 8 ≤ inOff sg i := by
+  simp only [inOff, cellLayout, ixLenOff, cellDataOff, cellDataLen]
+  split <;> split <;> omega
+
+theorem inOff_cell {sg : ProgSig} {i : Nat} (h₁ : sg.nargs ≤ i) (h₂ : i < sg.nargs + sg.ncells) :
+    (cellLayout sg).cellOff ≤ inOff sg i ∧
+      inOff sg i + 8 ≤ (cellLayout sg).cellOff + 8 * sg.ncells := by
+  simp only [inOff, ite_eq_right (show ¬ i < sg.nargs by omega)]
+  omega
+
+theorem CellMem.writeInput {sg : ProgSig} {b : ByteArray} {S : Nat} {mem : GuestMem}
+    (hm : CellMem sg b S mem) (o : Nat) (v : UInt64) (lo : (cellLayout sg).cellOff ≤ o)
+    (hi : o + 8 ≤ (cellLayout sg).cellOff + 8 * sg.ncells) :
+    CellMem sg b S
+      ({ mem with input := { mem.input with data := write64 mem.input.data o v } } : GuestMem) :=
+  ⟨hm.inVaddr, hm.inWritable, by simp only [write64_size, hm.inSize], fun j hj => by
+    simp only
+    rw [write64_outside _ _ (by unfold within64; omega), hm.inKeep j hj],
+    hm.stVaddr, hm.stWritable, hm.stSize⟩
+
+theorem CellMem.writeStack {sg : ProgSig} {b : ByteArray} {S : Nat} {mem : GuestMem}
+    (hm : CellMem sg b S mem) (o : Nat) (v : UInt64) :
+    CellMem sg b S
+      ({ mem with stack := { mem.stack with data := write64 mem.stack.data o v } } : GuestMem) :=
+  ⟨hm.inVaddr, hm.inWritable, hm.inSize, hm.inKeep, hm.stVaddr, hm.stWritable,
+    by simp only [write64_size, hm.stSize]⟩
+
+/-- **The first `n` slots of a cell operation are words of their own** on the memories of its
+    run, for every `n` whose scratch slots fit the stack. -/
+theorem cellFrame {sg : ProgSig} {b : ByteArray} {S n : Nat} (hf : CellFits sg b S n) :
+    Frame sg (cellLayout sg) 0x400000000 n (CellMem sg b S) where
+  read mem hm i a hi ha := ⟨_, load_slot hf hm hi ha⟩
+  write mem hm i a v hi hge ha := by
+    have hb := hf.small
+    have hS := hf.stack
+    have hsc := hf.scratch
+    have ha' := ha
+    rcases slotAddr_cell ha with ⟨hl, rfl⟩ | ⟨hl, rfl⟩
+    · have fit := inOff_fits hf hl
+      have cell := inOff_cell hge hl
+      have hm' := hm.writeInput (inOff sg i) v cell.1 cell.2
+      refine ⟨_, ?_, hm', ?_, ?_⟩
+      · have e := store_input (mem := mem) (inOff sg i) v (by rw [hm.inSize]; omega)
+          (by rw [hm.inVaddr, toNat_inp]; omega)
+          (by rw [hm.inVaddr, hm.stVaddr, hm.stSize, toNat_inp, toNat_stk]; omega) hm.inWritable
+        rw [hm.inVaddr] at e
+        exact e
+      · rw [load_slot hf hm' hi ha', slotRead, ite_eq_left hl]
+        show some (readU64LE (write64 _ _ _) _) = _
+        rw [read64_write64 _ _ _ (by rw [hm.inSize]; omega)]
+      · intro j c hj hne hc
+        rw [load_slot hf hm' hj hc, load_slot hf hm hj hc]
+        unfold slotRead
+        split
+        · rename_i hjl
+          show some (readU64LE (write64 _ _ _) _) = _
+          rw [Trjitt.Compile.Weth.read_write_apart _ _ _ _ (inOff_apart hl hjl hne)]
+        · rfl
+    · have hm' := hm.writeStack (stOff sg i) v
+      have fit : stOff sg i + 8 ≤ S := by unfold stOff; omega
+      refine ⟨_, ?_, hm', ?_, ?_⟩
+      · have e := store_stack (mem := mem) (stOff sg i) v (by rw [hm.stSize]; omega)
+          (by rw [hm.stVaddr, toNat_stk]; omega) hm.stWritable
+        rw [hm.stVaddr] at e
+        exact e
+      · rw [load_slot hf hm' hi ha', slotRead, ite_eq_right (by omega)]
+        show some (readU64LE (write64 _ _ _) _) = _
+        rw [read64_write64 _ _ _ (by rw [hm.stSize]; omega)]
+      · intro j c hj hne hc
+        rw [load_slot hf hm' hj hc, load_slot hf hm hj hc]
+        unfold slotRead
+        split
+        · rfl
+        · rename_i hjl
+          rcases slotAddr_cell hc with ⟨hc', -⟩ | ⟨hc', -⟩
+          · exact absurd hc' hjl
+          show some (readU64LE (write64 _ _ _) _) = _
+          rw [Trjitt.Compile.Weth.read_write_apart _ _ _ _ (by unfold stOff; omega)]
+
+end SolanaLift.Compile.Bushel
