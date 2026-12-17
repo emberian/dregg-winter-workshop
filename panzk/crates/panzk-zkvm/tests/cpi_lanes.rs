@@ -22,6 +22,16 @@
 //! The lanes here are copies of the one recorded run (the block has one run of each path); the
 //! cost per lane does not depend on the values.
 //!
+//! Measured 2026-12-17 on persvati, one thread, bench mode on CPU 1 at 4.0 GHz (other cores at load
+//! 16-23), prover sources as committed at 9cce87378 (dsig-slab, dsig-binfield, dsig-field), best
+//! of three, transparent / hiding (`LANES_HIDING=1`). Run 2 (112 instructions; lane form 26 words,
+//! 27 rows, stride 32): 4,096 lanes 77.3 / 175.6 ms; 65,536 lanes 1,399 / 1,508 ms (commitment 186 /
+//! 177, rows 704 / 701, links 116 / 128, opening 393 / 502), 292,184 / 554,736 B, verification
+//! 11.2 / 15.4 ms, 691 / 601 MiB peak; slope 21.5 / 21.7 us per lane, 0.19 us per instruction.
+//! Run 3 (105 instructions; 22 words, 25 rows): 4,096 lanes 82.7 / 171.3 ms; 65,536 lanes 1,267 /
+//! 1,417 ms, 291,944 / 554,568 B, verification 8.8 / 12.2 ms; slope 19.3 / 20.3 us per lane, 0.18 us
+//! per instruction.
+//!
 //! ```sh
 //! cargo test --locked -p panzk-zkvm --test cpi_lanes -- --nocapture
 //! CPI_LANES=4096,65536 CPI_LANES_RUN=2 \
