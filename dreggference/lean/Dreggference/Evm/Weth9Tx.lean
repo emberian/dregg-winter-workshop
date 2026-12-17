@@ -1,17 +1,19 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import Dreggference.Evm.Weth9Prove
 import Dreggference.Evm.Weth9Trie
+import Dreggference.Evm.TrieKey
 
 /-!
 # A WETH9 transfer as one statement about the state root
 
 `txCircuit` is one circuit for one `transfer`: the execution path of `Weth9.transferCircuit`,
-the two storage writes of `TrieCircuit.updateCircuit` and the token's account update of
-`TrieCircuit.acctCircuit`, over one witness. Its 24 public words are the state root before
+two storage writes (`TrieKey.updateBodyK`) and the token's account update
+(`TrieCircuit.acctBodyW`), over one witness. Its 24 public words are the state root before
 (words 0-3) and after (4-7) and the transfer's call value, caller, amount and recipient words
-(8-23); the storage roots, the balances read and written and the keys are private words the
-pieces share. Rows tie the execution's read and write keys to the slots `sa` and `sb` whose
-trie keys the update shapes open.
+(8-23); the storage roots, the keys, and the balances read and written are private words the
+pieces share. The circuit names no slot: each write's trie key is Keccak-256 of the key the
+execution reads, computed in the circuit, so one circuit serves every caller and recipient whose
+storage paths have its shape (depth, present children, value lengths).
 
 `tx_root`: for every state trie in Ethereum's shape whose root is public word 0, either
 Keccak-256 has a collision, or the trie holds at the account's key the account with the kept
@@ -122,38 +124,6 @@ theorem read_of_get {ST : Node} {st : U256 → U256} (hST : StorageOf ST st) (sl
   · simp only [Option.some.injEq] at h
     exact beBytes_inj h.symm (U256.toNat_lt _) hx
 
-/-! ## Little-endian limbs of a constant -/
-
-/-- The four little-endian limbs of a natural. -/
-def limbsBV (n : Nat) : List (BitVec 64) := (List.range 4).map fun i => BitVec.ofNat 64 (n / 2 ^ (64 * i))
-
-theorem natLE_limbsBV (n : Nat) (hn : n < 2 ^ 256) : natLE (limbsBV n) = n := by
-  simp only [limbsBV, List.range, List.range.loop, List.map, natLE, BitVec.toNat_ofNat]
-  simp only [show (2 : Nat) ^ 64 = 18446744073709551616 from rfl,
-    show (2 : Nat) ^ (64 * 0) = 1 from rfl, show (2 : Nat) ^ (64 * 1) = 18446744073709551616 from rfl,
-    show (2 : Nat) ^ (64 * 2) = 340282366920938463463374607431768211456 from rfl,
-    show (2 : Nat) ^ (64 * 3) = 6277101735386680763835789423207666416102355444464034512896 from rfl]
-  rw [show (2 : Nat) ^ 256 =
-    115792089237316195423570985008687907853269984665640564039457584007913129639936 from rfl] at hn
-  omega
-
-/-- Rows saying the four words `ws` are the limbs of `n`. -/
-def constRows (ws : List WWord) (n : Nat) : List SlabAndRow :=
-  List.zipWith SlabAndRow.eqLin (ws.map (·.lin)) ((limbsBV n).map SlabLin.const)
-
-theorem constRows_val (w : Nat → BitVec 64) (ws : List WWord) (hl : ws.length = 4) (n : Nat)
-    (hn : n < 2 ^ 256) (h : ∀ r ∈ constRows ws n, r.Sat w) :
-    natLE (ws.map (·.val w)) = n := by
-  obtain ⟨a, b, c, d, rfl⟩ : ∃ a b c d, ws = [a, b, c, d] := by
-    match ws, hl with
-    | [a, b, c, d], _ => exact ⟨a, b, c, d, rfl⟩
-  simp only [constRows, limbsBV, List.range, List.range.loop, List.map, List.zipWith,
-    List.mem_cons, List.not_mem_nil, or_false, forall_eq_or_imp, forall_eq] at h
-  simp only [eqLin_sat_iff, WWord.eval_lin, eval_const] at h
-  rw [← natLE_limbsBV n hn]
-  obtain ⟨ha, hb, hc, hd⟩ := h
-  simp only [List.map, limbsBV, List.range, List.range.loop, ha, hb, hc, hd]
-
 /-! ## The circuit -/
 
 /-- Words `i ..< i + n` of `ws`. -/
@@ -206,101 +176,14 @@ def vecT (pub sr : List WWord) (hp : pub.length = 24) (hsr : sr.length = 12) : W
   vec16 (seg pub 0 4) (seg pub 4 4) (seg sr 0 4) (seg sr 8 4) (seg_length _ _ _ (by omega))
     (seg_length _ _ _ (by omega)) (seg_length _ _ _ (by omega)) (seg_length _ _ _ (by omega))
 
-/-- The execution's read keys (words 16-19, 20-23) and write keys (32-35, 40-43) are the slots
-`sa` and `sb`. -/
-def keyRows (ex : List WWord) (sa sb : Nat) : List SlabAndRow :=
-  constRows (seg ex 16 4) sa ++ constRows (seg ex 32 4) sa ++ constRows (seg ex 20 4) sb ++
-    constRows (seg ex 40 4) sb
-
 theorem exWords_length (pub : WVec 24) (rest : WVec 36) : (exWords pub.words rest.words).length = 52 := by
   simp [exWords, pub.len_eq, rest.len_eq]
-
-/-- The rows after the public words. Every word the prover chooses comes first, after the 24
-public words: the execution's 36 words, the three storage roots, then the stub digests of write
-A, write B and the account; every later word is defined by a row. -/
-def txBody (UA UB : Update) (AU : AcctUpdate) (sa sb : Nat) (pub : WVec 24) : SlabM Unit := do
-  let rest ← allocPrivVec 36
-  let sr ← allocPrivVec 12
-  let stA ← allocPrivVec (64 * UA.levels.length)
-  let stB ← allocPrivVec (64 * UB.levels.length)
-  let stT ← allocPrivVec (64 * AU.levels.length)
-  let _ ← pathBody transferSpec (exVec pub rest)
-  updateBody UA (vecA _ _ (exWords_length pub rest) sr.len_eq) stA
-  updateBody UB (vecB _ _ (exWords_length pub rest) sr.len_eq) stB
-  acctBodyW AU (vecT _ _ pub.len_eq sr.len_eq) stT
-  emitRows (keyRows (exWords pub.words rest.words) sa sb)
-
-def txM (UA UB : Update) (AU : AcctUpdate) (sa sb : Nat) : SlabM (WVec 24) := do
-  let pub ← allocPubVec 24
-  txBody UA UB AU sa sb pub
-  return pub
-
-def txCircuit (UA UB : Update) (AU : AcctUpdate) (sa sb : Nat) : SlabCircuit :=
-  SlabM.build (txM UA UB AU sa sb)
-
-/-! ## Soundness of the circuit -/
-
-/-- What the pieces conclude, on the private words `rest` (the execution's) and `sr` (the
-storage roots). -/
-structure TxConcl (UA UB : Update) (AU : AcctUpdate) (sa sb : Nat) (w : Nat → BitVec 64)
-    (pub : WVec 24) (rest : WVec 36) (sr : WVec 12) : Prop where
-  path : ∀ env, PathHyp w env transferSpec (exWords pub.words rest.words) →
-    PathConcl w env transferSpec (exWords pub.words rest.words)
-  updA : UpdateConcl UA w (vecA _ _ (exWords_length pub rest) sr.len_eq).words
-  updB : UpdateConcl UB w (vecB _ _ (exWords_length pub rest) sr.len_eq).words
-  acct : AcctConcl AU w (vecT _ _ pub.len_eq sr.len_eq).words
-  keys : ∀ r ∈ keyRows (exWords pub.words rest.words) sa sb, r.Sat w
 
 theorem pathBody_noPub (P : PathSpec) (pub : WVec P.size) : NoPub (pathBody P pub) :=
   NoPub.bind (keccakPass_noPub _ _) fun _ => NoPub.bind (checkOuts_noPub _ _) fun _ =>
     NoPub.bind (checkConds_noPub _ _) fun _ => NoPub.bind (checkOuts_noPub _ _) fun _ => NoPub.pure _
 
-theorem txBody_noPub (UA UB : Update) (AU : AcctUpdate) (sa sb : Nat) (pub : WVec 24) :
-    NoPub (txBody UA UB AU sa sb pub) := by
-  unfold txBody
-  refine NoPub.bind (NoPub.of (allocPrivVec_pubIoRev _)) fun _ => ?_
-  refine NoPub.bind (NoPub.of (allocPrivVec_pubIoRev _)) fun _ => ?_
-  refine NoPub.bind (NoPub.of (allocPrivVec_pubIoRev _)) fun _ => ?_
-  refine NoPub.bind (NoPub.of (allocPrivVec_pubIoRev _)) fun _ => ?_
-  refine NoPub.bind (NoPub.of (allocPrivVec_pubIoRev _)) fun _ => ?_
-  refine NoPub.bind (pathBody_noPub _ _) fun _ => ?_
-  refine NoPub.bind (updateBody_noPub _ _ _) fun _ => ?_
-  refine NoPub.bind (updateBody_noPub _ _ _) fun _ => ?_
-  refine NoPub.bind (acctBodyW_noPub _ _ _) fun _ => ?_
-  exact NoPub.of fun _ => rfl
-
-theorem txBody_sound (w : Nat → BitVec 64) (UA UB : Update) (AU : AcctUpdate) (sa sb : Nat)
-    (hUA : UA.ok = true) (hUB : UB.ok = true) (hAU : AU.ok = true) (pub : WVec 24) :
-    SlabSound w (txBody UA UB AU sa sb pub)
-      (fun _ => ∃ rest sr, TxConcl UA UB AU sa sb w pub rest sr) := by
-  unfold txBody
-  apply (allocPrivVec_sound w _).step; intro rest _
-  apply (allocPrivVec_sound w _).step; intro sr _
-  apply (allocPrivVec_sound w _).step; intro stA _
-  apply (allocPrivVec_sound w _).step; intro stB _
-  apply (allocPrivVec_sound w _).step; intro stT _
-  apply (SlabSound.forall_imp fun env hyp =>
-    lowerPath_body_sound w transferSpec transferSpec_ok (exVec pub rest) env hyp).step
-  intro _ hpath
-  apply (updateBody_sound w UA hUA _ stA).step; intro _ hA
-  apply (updateBody_sound w UB hUB _ stB).step; intro _ hB
-  apply (acctBodyW_sound w AU hAU _ stT).step; intro _ hT
-  refine (emitRows_sound w _).weaken fun _ hk => ⟨rest, sr, hpath, hA, hB, hT, hk⟩
-
-theorem txM_sound (w : Nat → BitVec 64) (UA UB : Update) (AU : AcctUpdate) (sa sb : Nat)
-    (hUA : UA.ok = true) (hUB : UB.ok = true) (hAU : AU.ok = true) :
-    SlabSoundPub w (txM UA UB AU sa sb) (fun pub => pub.vals w)
-      (fun pub => ∃ rest sr, TxConcl UA UB AU sa sb w pub rest sr) := by
-  unfold txM
-  refine SlabSoundPub.then_priv (allocPubVec_pubSound w 24) ?_ (fun _ _ => ?_) ?_
-  · intro pub s
-    exact (NoPub.bind (txBody_noPub UA UB AU sa sb pub) fun _ => NoPub.pure _) s
-  · simp only [SlabM.run_bind, SlabM.run_pure]
-  · intro pub _
-    exact (txBody_sound w UA UB AU sa sb hUA hUB hAU pub).step fun _ h =>
-      SlabSound.pure w pub (P := fun r : WVec 24 => ∃ rest sr, TxConcl UA UB AU sa sb w r rest sr) h
-
-/-! ## The statement -/
+/-! ## Reading the pieces' words -/
 
 theorem wordBytes_seg (w : Nat → BitVec 64) (ws : List WWord) (i : Nat) :
     wordBytes w ((seg ws (4 * i) 4).map (·.idx)) = pubBytes (ws.map (·.val w)) i := by
@@ -360,9 +243,178 @@ theorem pubNat_lt (vs : List (BitVec 64)) (i : Nat) : pubNat vs i < 2 ^ 256 := b
   have hl : 64 * ((vs.drop (4 * i)).take 4).length ≤ 256 := by simp; omega
   exact Nat.lt_of_lt_of_le h (Nat.pow_le_pow_right (by decide) hl)
 
-/-- What an accepted transaction circuit says, for the account update `AU` and the slots `sa`
-and `sb`: the statement of `tx_root`. -/
-def TxRoot (AU : AcctUpdate) (sa sb : Nat) (pubIo : List (BitVec 64)) : Prop :=
+/-! ## The transaction circuit
+
+Each storage write is `TrieKey.updateBodyK` at the key the witness holds, which the circuit
+computes as Keccak-256 of the 32 bytes of the execution's read key (`slotKeyW`); rows say each
+write key is the read key and that the two trie keys differ. The circuit's shape is the pattern
+of present children per level of each storage path, the two value lengths, and the account
+update. -/
+
+section Keyed
+open Dreggference.Evm.TrieKey Dreggference.Evm.TrieKeccak
+
+/-- The trie key of the slot held in four words: Keccak-256 of its 32 big-endian bytes. -/
+def slotKeyW (ws : List WWord) : SlabM (WVec 4) := do
+  let m ← wordMsgW (ws.map (·.lin))
+  keccakLayW (segsLen [Seg.r (m.map (·.idx)) 0 32]) (segLay 0 [Seg.r (m.map (·.idx)) 0 32])
+
+theorem slotKeyW_noPub (ws : List WWord) : NoPub (slotKeyW ws) :=
+  NoPub.bind (wordMsgW_noPub _) fun _ => NoPub.of (keccakLayW_pubIoRev _ _)
+
+theorem slotKeyW_sound (w : Nat → BitVec 64) (ws : List WWord) (hl : ws.length = 4) :
+    SlabSound w (slotKeyW ws) (fun kw =>
+      wordBytes w kw.indices = kec (u256Of ((ws.map (·.lin)).map (·.eval w))).toBytes) := by
+  unfold slotKeyW
+  apply (wordMsg_bytes w _ (by simp [hl])).step; intro m ⟨hm, hmx⟩
+  have hml : (wordBytes w (m.map (·.idx))).length = 32 := by rw [wordBytes_length]; simp [hm]
+  have hok : segsOk w 0 [Seg.r (m.map (·.idx)) 0 32] := by
+    refine ⟨⟨Nat.le_refl 0, by simp [hm], fun j hj => ?_⟩, trivial⟩
+    rcases hj with hj | hj
+    · omega
+    · rw [List.getD_eq_getElem?_getD, List.getElem?_eq_none (by omega)]; rfl
+  refine (keccakLayW_bytes w _ hok).weaken fun kw h => ?_
+  rw [h]
+  simp only [List.flatMap_cons, List.flatMap_nil, Seg.eval, List.drop_zero, List.append_nil]
+  rw [List.take_of_length_le (by omega), hmx]
+
+/-- Rows saying two word lists hold the same words. -/
+def sameRows (xs ys : List WWord) : List SlabAndRow :=
+  List.zipWith SlabAndRow.eqLin (xs.map (·.lin)) (ys.map (·.lin))
+
+/-- The two keys are not the same 32 bytes. -/
+def keysDifferW (ka kb : WVec 4) : SlabM Unit := do
+  let f ← PanZk.Zkvm.Word256.isZeroW (List.zipWith SlabLin.xor (ka.words.map (·.lin)) (kb.words.map (·.lin)))
+  emitRow (SlabAndRow.eqLin f SlabLin.zero)
+
+theorem keysDifferW_noPub (ka kb : WVec 4) : NoPub (keysDifferW ka kb) :=
+  NoPub.bind (NoPub.of (PanZk.Zkvm.Word256.isZeroW_pubIoRev _)) fun _ => NoPub.of fun _ => rfl
+
+theorem wvec4 (v : WVec 4) : ∃ a0 a1 a2 a3, v.words = [a0, a1, a2, a3] := four v.len_eq
+
+theorem keysDifferW_sound (w : Nat → BitVec 64) (ka kb : WVec 4) :
+    SlabSound w (keysDifferW ka kb) (fun _ => wordBytes w ka.indices ≠ wordBytes w kb.indices) := by
+  unfold keysDifferW
+  apply (PanZk.Zkvm.Word256.isZeroW_sound w _).step; intro f ⟨_, hf⟩
+  refine (emitRow_sound w _).weaken fun _ hr heq => ?_
+  rw [eqLin_sat_iff, eval_zero] at hr
+  obtain ⟨a0, a1, a2, a3, ha⟩ := wvec4 ka
+  obtain ⟨b0, b1, b2, b3, hb⟩ := wvec4 kb
+  have hz : linsVal w (List.zipWith SlabLin.xor (ka.words.map (·.lin)) (kb.words.map (·.lin))) = 0 := by
+    simp only [WVec.indices, ha, hb, wordBytes, List.map_cons, List.map_nil, List.flatMap_cons,
+      List.flatMap_nil, List.append_nil] at heq
+    obtain ⟨e0, heq⟩ := List.append_inj heq rfl
+    obtain ⟨e1, heq⟩ := List.append_inj heq rfl
+    obtain ⟨e2, e3⟩ := List.append_inj heq rfl
+    rw [(linsVal_eq_zero w _)]
+    intro a hmem
+    simp only [ha, hb, List.map_cons, List.map_nil, List.zipWith_cons_cons, List.zipWith_nil_right,
+      List.mem_cons, List.not_mem_nil, or_false] at hmem
+    rcases hmem with rfl | rfl | rfl | rfl <;>
+      simp [eval_xor, WWord.val, le8_inj e0, le8_inj e1, le8_inj e2, le8_inj e3] <;>
+      first | exact le8_inj e0 | exact le8_inj e1 | exact le8_inj e2 | exact le8_inj e3
+  rw [if_pos hz, hr] at hf
+  exact absurd hf (by decide)
+
+/-- The rows after the public words. Every word the prover chooses comes first, after the 24
+public words: the execution's 36 words, the three storage roots, then the child digests of write
+A, write B and the account's stubs; every later word is defined by a row. -/
+def txBody (UA UB : UpdateK) (AU : AcctUpdate) (pub : WVec 24) : SlabM Unit := do
+  let rest ← allocPrivVec 36
+  let sr ← allocPrivVec 12
+  let stA ← allocPrivVec (64 * UA.shape.length)
+  let stB ← allocPrivVec (64 * UB.shape.length)
+  let stT ← allocPrivVec (64 * AU.levels.length)
+  let _ ← pathBody transferSpec (exVec pub rest)
+  let ka ← slotKeyW (seg (exWords pub.words rest.words) 16 4)
+  let kb ← slotKeyW (seg (exWords pub.words rest.words) 20 4)
+  emitRows (sameRows (seg (exWords pub.words rest.words) 32 4) (seg (exWords pub.words rest.words) 16 4))
+  emitRows (sameRows (seg (exWords pub.words rest.words) 40 4) (seg (exWords pub.words rest.words) 20 4))
+  keysDifferW ka kb
+  updateBodyK UA (vecA _ _ (exWords_length pub rest) sr.len_eq) ka stA
+  updateBodyK UB (vecB _ _ (exWords_length pub rest) sr.len_eq) kb stB
+  acctBodyW AU (vecT _ _ pub.len_eq sr.len_eq) stT
+
+def txM (UA UB : UpdateK) (AU : AcctUpdate) : SlabM (WVec 24) := do
+  let pub ← allocPubVec 24
+  txBody UA UB AU pub
+  return pub
+
+def txCircuit (UA UB : UpdateK) (AU : AcctUpdate) : SlabCircuit := SlabM.build (txM UA UB AU)
+
+theorem txBody_noPub (UA UB : UpdateK) (AU : AcctUpdate) (pub : WVec 24) : NoPub (txBody UA UB AU pub) := by
+  unfold txBody
+  refine NoPub.bind (NoPub.of (allocPrivVec_pubIoRev _)) fun _ => ?_
+  refine NoPub.bind (NoPub.of (allocPrivVec_pubIoRev _)) fun _ => ?_
+  refine NoPub.bind (NoPub.of (allocPrivVec_pubIoRev _)) fun _ => ?_
+  refine NoPub.bind (NoPub.of (allocPrivVec_pubIoRev _)) fun _ => ?_
+  refine NoPub.bind (NoPub.of (allocPrivVec_pubIoRev _)) fun _ => ?_
+  refine NoPub.bind (pathBody_noPub _ _) fun _ => ?_
+  refine NoPub.bind (slotKeyW_noPub _) fun _ => ?_
+  refine NoPub.bind (slotKeyW_noPub _) fun _ => ?_
+  refine NoPub.bind (NoPub.of fun _ => rfl) fun _ => ?_
+  refine NoPub.bind (NoPub.of fun _ => rfl) fun _ => ?_
+  refine NoPub.bind (keysDifferW_noPub _ _) fun _ => ?_
+  refine NoPub.bind (updateBodyK_noPub _ _ _ _) fun _ => ?_
+  refine NoPub.bind (updateBodyK_noPub _ _ _ _) fun _ => ?_
+  exact acctBodyW_noPub _ _ _
+
+/-- What the pieces of `txBody` conclude, on the private words `rest`, `sr` and the two key
+vectors. -/
+structure TxConcl (AU : AcctUpdate) (w : Nat → BitVec 64) (pub : WVec 24) (rest : WVec 36)
+    (sr : WVec 12) (ka kb : WVec 4) : Prop where
+  path : ∀ env, PathHyp w env transferSpec (exWords pub.words rest.words) →
+    PathConcl w env transferSpec (exWords pub.words rest.words)
+  keyA : wordBytes w ka.indices =
+    kec (u256Of (((seg (exWords pub.words rest.words) 16 4).map (·.lin)).map (·.eval w))).toBytes
+  keyB : wordBytes w kb.indices =
+    kec (u256Of (((seg (exWords pub.words rest.words) 20 4).map (·.lin)).map (·.eval w))).toBytes
+  sameA : ∀ r ∈ sameRows (seg (exWords pub.words rest.words) 32 4) (seg (exWords pub.words rest.words) 16 4), r.Sat w
+  sameB : ∀ r ∈ sameRows (seg (exWords pub.words rest.words) 40 4) (seg (exWords pub.words rest.words) 20 4), r.Sat w
+  differ : wordBytes w ka.indices ≠ wordBytes w kb.indices
+  updA : UpdateConclK w (vecA _ _ (exWords_length pub rest) sr.len_eq).words ka
+  updB : UpdateConclK w (vecB _ _ (exWords_length pub rest) sr.len_eq).words kb
+  acct : AcctConcl AU w (vecT _ _ pub.len_eq sr.len_eq).words
+
+theorem txBody_sound (w : Nat → BitVec 64) (UA UB : UpdateK) (AU : AcctUpdate)
+    (hUA : UA.ok = true) (hUB : UB.ok = true) (hAU : AU.ok = true) (pub : WVec 24) :
+    SlabSound w (txBody UA UB AU pub) (fun _ => ∃ rest sr ka kb, TxConcl AU w pub rest sr ka kb) := by
+  unfold txBody
+  apply (allocPrivVec_sound w _).step; intro rest _
+  apply (allocPrivVec_sound w _).step; intro sr _
+  apply (allocPrivVec_sound w _).step; intro stA _
+  apply (allocPrivVec_sound w _).step; intro stB _
+  apply (allocPrivVec_sound w _).step; intro stT _
+  apply (SlabSound.forall_imp fun env hyp =>
+    lowerPath_body_sound w transferSpec transferSpec_ok (exVec pub rest) env hyp).step
+  intro _ hpath
+  have hel := exWords_length pub rest
+  apply (slotKeyW_sound w _ (seg_length _ _ _ (by omega))).step; intro ka hka
+  apply (slotKeyW_sound w _ (seg_length _ _ _ (by omega))).step; intro kb hkb
+  apply (emitRows_sound w _).step; intro _ hsA
+  apply (emitRows_sound w _).step; intro _ hsB
+  apply (keysDifferW_sound w ka kb).step; intro _ hdiff
+  apply (updateBodyK_sound w UA hUA _ ka stA).step; intro _ hA
+  apply (updateBodyK_sound w UB hUB _ kb stB).step; intro _ hB
+  refine (acctBodyW_sound w AU hAU _ stT).weaken fun _ hT =>
+    ⟨rest, sr, ka, kb, hpath, hka, hkb, hsA, hsB, hdiff, hA, hB, hT⟩
+
+theorem txM_sound (w : Nat → BitVec 64) (UA UB : UpdateK) (AU : AcctUpdate)
+    (hUA : UA.ok = true) (hUB : UB.ok = true) (hAU : AU.ok = true) :
+    SlabSoundPub w (txM UA UB AU) (fun pub => pub.vals w)
+      (fun pub => ∃ rest sr ka kb, TxConcl AU w pub rest sr ka kb) := by
+  unfold txM
+  refine SlabSoundPub.then_priv (allocPubVec_pubSound w 24) ?_ (fun _ _ => ?_) ?_
+  · intro pub s
+    exact (NoPub.bind (txBody_noPub UA UB AU pub) fun _ => NoPub.pure _) s
+  · simp only [SlabM.run_bind, SlabM.run_pure]
+  · intro pub _
+    exact (txBody_sound w UA UB AU hUA hUB hAU pub).step fun _ h =>
+      SlabSound.pure w pub (P := fun r : WVec 24 => ∃ rest sr ka kb, TxConcl AU w r rest sr ka kb) h
+
+/-- What an accepted transaction circuit says, for the account update `AU`: the statement of
+`tx_root`. -/
+def TxRoot (AU : AcctUpdate) (pubIo : List (BitVec 64)) : Prop :=
   ∀ T : Node, CanonRoot 64 T → Vals T → rootOf T = pubBytes pubIo 0 →
     Collision ∨ ∃ S0 : Raw, T.get AU.key = some (some (acctRLP AU.acct S0)) ∧
       ∀ ST : Node, CanonRoot 64 ST → Vals ST → rootOf ST = S0 →
@@ -374,64 +426,79 @@ def TxRoot (AU : AcctUpdate) (sa sb : Nat) (pubIo : List (BitVec 64)) : Prop :=
       pubNat pubIo 4 = (Bytes.toU256 (ctx.calldata.sliceD 36 32 0)).toNat →
       pubNat pubIo 5 = (Bytes.toU256 (ctx.calldata.sliceD 4 32 0)).toNat →
       Res.of (Frame.run ⟨0, ctx, s⟩) = .halted ∨
-        ∃ e' a b, Res.of (Frame.run ⟨0, ctx, s⟩) = .finished (Nat.toU256 1).toBytes e' ∧
-          storeOf ctx e' = applyPairs [(Nat.toU256 sa, a), (Nat.toU256 sb, b)] (storeOf ctx s) ∧
+        ∃ e' ka a kb b, Res.of (Frame.run ⟨0, ctx, s⟩) = .finished (Nat.toU256 1).toBytes e' ∧
+          storeOf ctx e' = applyPairs [(ka, a), (kb, b)] (storeOf ctx s) ∧
           ∀ ST' : Node, CanonRoot 64 ST' →
             (∀ k, k.length = 64 → ST'.get k =
-              readAfter [(slotKey sa, a.toNat), (slotKey sb, b.toNat)] ST.get k) →
+              readAfter [(slotKey ka.toNat, a.toNat), (slotKey kb.toNat, b.toNat)] ST.get k) →
           ∀ T' : Node, CanonRoot 64 T' →
             (∀ k, k.length = 64 → T'.get k =
               if k = AU.key then some (some (acctRLP AU.acct (rootOf ST'))) else T.get k) →
           rootOf T' = pubBytes pubIo 1
 
-/-- **One transfer moves the state root as Ethereum does.** If a witness satisfies
-`txCircuit UA UB AU sa sb` with public words `pubIo`, then for every state trie `T` in Ethereum's
-shape whose root is public digest 0: either Keccak-256 has a collision, or `T` holds at
-`AU.key` the account with `AU`'s nonce, balance and code hash and a storage root `S0`, and for
-every storage trie `ST` in Ethereum's shape with root `S0`, and every frame running the deployed
-WETH9 bytes on `transfer` call data at its first instruction over the storage `ST` holds, whose
-call value, caller, amount and recipient words are public words 2-5, Jaune's run halts
-exceptionally, or returns `1` with the storage written at slots `sa` and `sb`, and public digest
-1 is the root of every state trie in Ethereum's shape holding `T`'s accounts with the account at
-`AU.key` holding the root of that storage after the writes.
+/-- **One transfer between any two holders moves the state root as Ethereum does.** If a
+witness satisfies `txCircuit UA UB AU` with public words `pubIo`, then for every state trie `T`
+in Ethereum's shape whose root is public digest 0: either Keccak-256 has a collision, or `T`
+holds at `AU.key` the account with `AU`'s nonce, balance and code hash and a storage root `S0`,
+and for every storage trie `ST` in Ethereum's shape with root `S0`, and every frame running the
+deployed WETH9 bytes on `transfer` call data at its first instruction over the storage `ST`
+holds, whose call value, caller, amount and recipient words are public words 2-5, Jaune's run
+halts exceptionally, or returns `1` with two slots written (`ka`, `kb`: the circuit names no
+slot, so whatever the caller and the recipient), and public digest 1 is the root of every state
+trie in Ethereum's shape holding `T`'s accounts with the account at `AU.key` holding the root of
+that storage after the writes.
 
-Who discharges the hypotheses: `hUA`, `hUB`, `hAU`, `hka`, `hkb`, `hab`, the key shapes and the
-slot bounds are `decide` on the instance (`Weth9Trie`); `hsat` is the proof's verification;
-`T` and the facts about it are the chain's state at the published root; the frame and the
-storage trie are any that the hypotheses describe (the token's call at the block's state). -/
-theorem tx_root (UA UB : Update) (AU : AcctUpdate) (sa sb : Nat)
+Who discharges the hypotheses: `hUA`, `hUB`, `hAU` and the account key's shape are `decide` on
+the shape; `hsat` is the proof's verification; `T` and the facts about it are the chain's state
+at the published root; the frame and the storage trie are any that the hypotheses describe (the
+token's call at the block's state). A transfer whose two trie keys are equal (a holder paying
+itself) has no witness: the circuit asks that they differ. -/
+theorem tx_root (UA UB : UpdateK) (AU : AcctUpdate)
     (hUA : UA.ok = true) (hUB : UB.ok = true) (hAU : AU.ok = true)
-    (hka : UA.key = slotKey sa) (hkb : UB.key = slotKey sb) (hab : slotKey sb ≠ slotKey sa)
-    (hla : (slotKey sa).length = 64) (hna : Nibs (slotKey sa))
-    (hlb : (slotKey sb).length = 64) (hnb : Nibs (slotKey sb))
-    (hsa : sa < 2 ^ 256) (hsb : sb < 2 ^ 256)
     (hAk : AU.key.length = 64) (hAn : Nibs AU.key)
-    {pubIo : List (BitVec 64)} {w : Nat → BitVec 64} (hsat : (txCircuit UA UB AU sa sb).Sat pubIo w) :
-    TxRoot AU sa sb pubIo := by
+    {pubIo : List (BitVec 64)} {w : Nat → BitVec 64} (hsat : (txCircuit UA UB AU).Sat pubIo w) :
+    TxRoot AU pubIo := by
   intro T hT hv hroot
   by_cases hcol : Collision
   · exact .inl hcol
   right
-  obtain ⟨hpub, rest, sr, ⟨hpath, hcA, hcB, hcT, hk⟩⟩ :=
-    SlabM.run_sound (txM_sound w UA UB AU sa sb hUA hUB hAU) hsat
-  generalize ((txM UA UB AU sa sb).run SlabSt.empty).1 = pub at hpub hpath hcA hcB hcT hk
+  obtain ⟨hpub, rest, sr, ka, kb, ⟨hpath, hkA, hkB, hsA, hsB, hdiff, hcA, hcB, hcT⟩⟩ :=
+    SlabM.run_sound (txM_sound w UA UB AU hUA hUB hAU) hsat
+  generalize ((txM UA UB AU).run SlabSt.empty).1 = pub at hpub hpath hkA hkB hsA hsB hcA hcB hcT
   have hpubIo : pubIo = pub.words.map (·.val w) := hpub
   subst hpubIo
   have hpl := pub.len_eq
   have hsl := sr.len_eq
   have hexl := exWords_length pub rest
   simp only [vecA, vecB, vecT] at hcA hcB hcT
-  -- keys
-  have hkey : ∀ (o : Nat), o < 13 → ∀ n : Nat, n < 2 ^ 256 → (∀ r ∈ constRows (seg (exWords pub.words rest.words) (4 * o) 4) n, r.Sat w) →
-      pubNat ((exWords pub.words rest.words).map (·.val w)) o = n := by
-    intro o ho n hn h
-    rw [pubNat, ← seg_val]
-    exact constRows_val w _ (seg_length _ _ _ (by omega)) n hn h
-  simp only [keyRows, List.mem_append] at hk
-  have k4 := hkey 4 (by decide) sa hsa fun r hr => hk r (.inl (.inl (.inl hr)))
-  have k8 := hkey 8 (by decide) sa hsa fun r hr => hk r (.inl (.inl (.inr hr)))
-  have k5 := hkey 5 (by decide) sb hsb fun r hr => hk r (.inl (.inr hr))
-  have k10 := hkey 10 (by decide) sb hsb fun r hr => hk r (.inr hr)
+  have hexv : ∀ i, linsVal w ((seg (exWords pub.words rest.words) (4 * i) 4).map (·.lin)) = pubNat ((exWords pub.words rest.words).map (·.val w)) i := linsVal_seg w _
+  -- the trie keys are the keys of the slots the execution reads
+  have hxa : (u256Of (((seg (exWords pub.words rest.words) 16 4).map (·.lin)).map (·.eval w))).toNat = pubNat ((exWords pub.words rest.words).map (·.val w)) 4 :=
+    ((holds_u256Of w _ (by simp [seg_length _ _ _ (show 16 + 4 ≤ (exWords pub.words rest.words).length by omega)])).2).symm.trans (hexv 4)
+  have hxb : (u256Of (((seg (exWords pub.words rest.words) 20 4).map (·.lin)).map (·.eval w))).toNat = pubNat ((exWords pub.words rest.words).map (·.val w)) 5 :=
+    ((holds_u256Of w _ (by simp [seg_length _ _ _ (show 20 + 4 ≤ (exWords pub.words rest.words).length by omega)])).2).symm.trans (hexv 5)
+  have hKA : keyNibs (wordBytes w ka.indices) = slotKey (pubNat ((exWords pub.words rest.words).map (·.val w)) 4) := by
+    rw [hkA, ← TrieKey.slotKey_eq, hxa]
+  have hKB : keyNibs (wordBytes w kb.indices) = slotKey (pubNat ((exWords pub.words rest.words).map (·.val w)) 5) := by
+    rw [hkB, ← TrieKey.slotKey_eq, hxb]
+  have hla : (slotKey (pubNat ((exWords pub.words rest.words).map (·.val w)) 4)).length = 64 := by
+    rw [← hKA, TrieKey.keyNibs_length, wordBytes_length]; simp [WVec.indices, ka.len_eq]
+  have hlb : (slotKey (pubNat ((exWords pub.words rest.words).map (·.val w)) 5)).length = 64 := by
+    rw [← hKB, TrieKey.keyNibs_length, wordBytes_length]; simp [WVec.indices, kb.len_eq]
+  have hna : Nibs (slotKey (pubNat ((exWords pub.words rest.words).map (·.val w)) 4)) := hKA ▸ TrieKey.keyNibs_nibs _
+  have hnb : Nibs (slotKey (pubNat ((exWords pub.words rest.words).map (·.val w)) 5)) := hKB ▸ TrieKey.keyNibs_nibs _
+  have hab : slotKey (pubNat ((exWords pub.words rest.words).map (·.val w)) 5) ≠ slotKey (pubNat ((exWords pub.words rest.words).map (·.val w)) 4) := by
+    rw [← hKA, ← hKB]
+    exact fun h => hdiff (TrieKey.keyNibs_inj h).symm
+  -- each write key is the read key
+  have hsame : ∀ o o' : Nat, o < 13 → o' < 13 →
+      (∀ r ∈ sameRows (seg (exWords pub.words rest.words) (4 * o) 4) (seg (exWords pub.words rest.words) (4 * o') 4), r.Sat w) →
+      pubNat ((exWords pub.words rest.words).map (·.val w)) o = pubNat ((exWords pub.words rest.words).map (·.val w)) o' := by
+    intro o o' ho ho' h
+    have := eqRows_vals w _ _ (by rw [seg_length _ _ _ (by omega), seg_length _ _ _ (by omega)]) h
+    rw [pubNat, pubNat, ← seg_val, ← seg_val, this]
+  have k8 := hsame 8 4 (by decide) (by decide) hsA
+  have k10 := hsame 10 5 (by decide) (by decide) hsB
   -- the account
   obtain ⟨Pa, Pa', hwfa, hsta, hsta', hra, hga, hpa, hra'⟩ := hcT
   obtain ⟨t0, t1, t2, t3⟩ := vec16_parts (seg pub.words 0 4) (seg pub.words 4 4) (seg sr.words 0 4)
@@ -446,20 +513,18 @@ theorem tx_root (UA UB : Update) (AU : AcctUpdate) (sa sb : Nat)
     hcl | ⟨hTget, hTroot⟩
   · exact absurd hcl hcol
   refine ⟨_, hTget, fun ST hST hSv hSr ctx hcode args hargs hcd s hs hm hstore hvalue hcaller hwad hto => ?_⟩
-  have hexv : ∀ i, linsVal w ((seg (exWords pub.words rest.words) (4 * i) 4).map (·.lin)) =
-      pubNat ((exWords pub.words rest.words).map (·.val w)) i := linsVal_seg w _
   -- storage write A, on `ST`
-  obtain ⟨PA, PA', hwfA, hstA, hrA, hgA, hsA, hrA'⟩ := hcA
+  obtain ⟨PA, PA', hwfA, hstA, hrA, hgA, hwA, hrA'⟩ := hcA
   obtain ⟨a0, a1, a2, a3⟩ := vec16_parts (seg sr.words 0 4) (seg sr.words 4 4)
     (seg (exWords pub.words rest.words) 24 4) (seg (exWords pub.words rest.words) 36 4)
     (seg_length _ _ _ (by omega)) (seg_length _ _ _ (by omega)) (seg_length _ _ _ (by omega))
     (seg_length _ _ _ (by omega))
   rw [a0] at hrA; rw [a1] at hrA'
-  simp only [chunk, show 4 * 2 = 8 from rfl, show 4 * 3 = 12 from rfl] at hgA hsA
-  rw [a2] at hgA; rw [a3] at hsA
-  rw [(hexv 6 : linsVal w ((seg (exWords pub.words rest.words) 24 4).map (·.lin)) = _), hka] at hgA
-  rw [(hexv 9 : linsVal w ((seg (exWords pub.words rest.words) 36 4).map (·.lin)) = _), hka] at hsA
-  rcases write_root hwfA hstA hST hSv (hrA.trans hSr.symm) hla hna hgA hsA with hcl | ⟨hSTa, hrootA⟩
+  simp only [chunk, show 4 * 2 = 8 from rfl, show 4 * 3 = 12 from rfl] at hgA hwA
+  rw [a2] at hgA; rw [a3] at hwA
+  rw [(hexv 6 : linsVal w ((seg (exWords pub.words rest.words) 24 4).map (·.lin)) = _), hKA] at hgA
+  rw [(hexv 9 : linsVal w ((seg (exWords pub.words rest.words) 36 4).map (·.lin)) = _), hKA] at hwA
+  rcases write_root hwfA hstA hST hSv (hrA.trans hSr.symm) hla hna hgA hwA with hcl | ⟨hSTa, hrootA⟩
   · exact absurd hcl hcol
   -- the trie after write A
   obtain ⟨T1, hT1s, _, hT1g⟩ := store_shaped (canonRoot_shaped hST) hla hna
@@ -468,33 +533,31 @@ theorem tx_root (UA UB : Update) (AU : AcctUpdate) (sa sb : Nat)
   have hT1v : Vals T1 := vals_store (canonRoot_shaped hST) hSv hla hna (pubNat_lt _ _) hT1s
   have hT1r : rootOf T1 = rootOf PA' := hrootA T1 hT1c fun k hk => by rw [hT1g k hk, readAfter_one]
   -- storage write B, on `T1`
-  obtain ⟨PB, PB', hwfB, hstB, hrB, hgB, hsB, hrB'⟩ := hcB
+  obtain ⟨PB, PB', hwfB, hstB, hrB, hgB, hwB, hrB'⟩ := hcB
   obtain ⟨b0, b1, b2, b3⟩ := vec16_parts (seg sr.words 4 4) (seg sr.words 8 4)
     (seg (exWords pub.words rest.words) 28 4) (seg (exWords pub.words rest.words) 44 4)
     (seg_length _ _ _ (by omega)) (seg_length _ _ _ (by omega)) (seg_length _ _ _ (by omega))
     (seg_length _ _ _ (by omega))
   rw [b0] at hrB; rw [b1] at hrB'
-  simp only [chunk, show 4 * 2 = 8 from rfl, show 4 * 3 = 12 from rfl] at hgB hsB
-  rw [b2] at hgB; rw [b3] at hsB
-  rw [(hexv 7 : linsVal w ((seg (exWords pub.words rest.words) 28 4).map (·.lin)) = _), hkb] at hgB
-  rw [(hexv 11 : linsVal w ((seg (exWords pub.words rest.words) 44 4).map (·.lin)) = _), hkb] at hsB
-  rcases write_root hwfB hstB hT1c hT1v (hrB.trans (hrA'.symm.trans hT1r.symm)) hlb hnb hgB hsB with
+  simp only [chunk, show 4 * 2 = 8 from rfl, show 4 * 3 = 12 from rfl] at hgB hwB
+  rw [b2] at hgB; rw [b3] at hwB
+  rw [(hexv 7 : linsVal w ((seg (exWords pub.words rest.words) 28 4).map (·.lin)) = _), hKB] at hgB
+  rw [(hexv 11 : linsVal w ((seg (exWords pub.words rest.words) 44 4).map (·.lin)) = _), hKB] at hwB
+  rcases write_root hwfB hstB hT1c hT1v (hrB.trans (hrA'.symm.trans hT1r.symm)) hlb hnb hgB hwB with
     hcl | ⟨hT1b, hrootB⟩
   · exact absurd hcl hcol
-  have hSTb : ST.get (slotKey sb) = some (some (rlpBytes (beBytes
+  have hSTb : ST.get (slotKey (pubNat ((exWords pub.words rest.words).map (·.val w)) 5)) = some (some (rlpBytes (beBytes
       (pubNat ((exWords pub.words rest.words).map (·.val w)) 7)))) := by
     rw [← hT1b, hT1g _ hlb, if_neg hab]
   -- the run
   have hreadA : (storeOf ctx s (Nat.toU256 (pubNat ((exWords pub.words rest.words).map (·.val w)) 4))).toNat =
       pubNat ((exWords pub.words rest.words).map (·.val w)) 6 := by
-    rw [k4]
     refine read_of_get hstore _ (pubNat_lt _ _) ?_
-    rw [U256.toNat_toU256_of_lt hsa]; exact hSTa
+    rw [U256.toNat_toU256_of_lt (pubNat_lt _ _)]; exact hSTa
   have hreadB : (storeOf ctx s (Nat.toU256 (pubNat ((exWords pub.words rest.words).map (·.val w)) 5))).toNat =
       pubNat ((exWords pub.words rest.words).map (·.val w)) 7 := by
-    rw [k5]
     refine read_of_get hstore _ (pubNat_lt _ _) ?_
-    rw [U256.toNat_toU256_of_lt hsb]; exact hSTb
+    rw [U256.toNat_toU256_of_lt (pubNat_lt _ _)]; exact hSTb
   have hEl : (exWords pub.words rest.words).length = transferSpec.size := by
     rw [transferSpec_size]; exact hexl
   rcases transfer_of (exWords pub.words rest.words) hEl hpath ctx hcode args hargs hcd s hs hm
@@ -504,16 +567,20 @@ theorem tx_root (UA UB : Update) (AU : AcctUpdate) (sa sb : Nat)
     ((ex_pubNat w pub.words rest.words hpl 3 (by decide)).trans hto) hreadA hreadB with h | ⟨e', hrun, hst⟩
   · exact .inl h
   · right
-    refine ⟨e', _, _, hrun, by rw [hst, k8, k10], fun ST' hST' hST'g T' hT' hT'g => ?_⟩
+    refine ⟨e', Nat.toU256 (pubNat ((exWords pub.words rest.words).map (·.val w)) 4), _, Nat.toU256 (pubNat ((exWords pub.words rest.words).map (·.val w)) 5), _, hrun,
+      by rw [hst, k8, k10], fun ST' hST' hST'g T' hT' hT'g => ?_⟩
     have ha := U256.toNat_toU256_of_lt (pubNat_lt ((exWords pub.words rest.words).map (·.val w)) 9)
     have hb := U256.toNat_toU256_of_lt (pubNat_lt ((exWords pub.words rest.words).map (·.val w)) 11)
+    have hka := U256.toNat_toU256_of_lt (pubNat_lt ((exWords pub.words rest.words).map (·.val w)) 4)
+    have hkb := U256.toNat_toU256_of_lt (pubNat_lt ((exWords pub.words rest.words).map (·.val w)) 5)
     have hS2 : rootOf ST' = rootOf PB' := (hrootB ST' hST' fun k hk => by
-      rw [hST'g k hk, readAfter_two, readAfter_one, readAfter_one, readAfter_one, hT1g k hk, ha, hb])
+      rw [hST'g k hk, readAfter_two, readAfter_one, readAfter_one, readAfter_one, hT1g k hk, ha, hb, hka, hkb])
     rw [hR1.symm, ← hra']
     exact hTroot T' hT' fun k hk => by rw [hT'g k hk, hS2, hrB']
 
 #assert_std_axioms tx_root
 
+end Keyed
 
 /-! ## Instances -/
 
@@ -536,38 +603,33 @@ theorem acctDeep_facts : Weth9Trie.acctDeep.key.length = 64 ∧ Nibs Weth9Trie.a
   have : Weth9Trie.acctDeep.key.all (· < 16) = true := by decide +kernel
   simpa [Nibs] using this
 
-set_option maxRecDepth 100000 in
-theorem slot_facts : slotKey slotB ≠ slotKey slotA ∧ slotA < 2 ^ 256 ∧ slotB < 2 ^ 256 := by
-  refine ⟨?_, by decide, by decide⟩
-  intro h
-  have : (slotKey slotB == slotKey slotA) = false := by decide +kernel
-  simp [h] at this
 
-/-- The fixture's transfer as one circuit: its two storage writes on the recorded storage trie
-(`Weth9Trie.updA`, `updB`) and the token's account under two branches. -/
-def fixTx : SlabCircuit := txCircuit Weth9Trie.updA Weth9Trie.updB acctShallow slotA slotB
+/-- The storage path of the fixture's token: one branch holding the two balances. -/
+def fixShape : TrieKey.UpdateK := ⟨[Weth9Trie.kidsAB], 8, 8⟩
+
+/-- A storage path at mainnet depth: six full branches. -/
+def deepShape : TrieKey.UpdateK := ⟨List.replicate 6 (List.replicate 16 true), 8, 8⟩
+
+set_option maxRecDepth 100000 in
+theorem shapes_ok : fixShape.ok = true ∧ deepShape.ok = true := by
+  refine ⟨by decide +kernel, by decide +kernel⟩
+
+/-- The recorded transfer's circuit: storage paths of one branch, the account under two. -/
+def fixTx : SlabCircuit := txCircuit fixShape fixShape acctShallow
 
 /-- The transfer at mainnet depth: both balances under six full branches, the account under
 seven. -/
-def deepTx : SlabCircuit := txCircuit Weth9Trie.updDeep Weth9Trie.updDeepB Weth9Trie.acctDeep slotA slotB
+def deepTx : SlabCircuit := txCircuit deepShape deepShape Weth9Trie.acctDeep
 
 /-- `tx_root` for `fixTx`. -/
 theorem fixTx_root {pubIo : List (BitVec 64)} {w : Nat → BitVec 64} (hsat : fixTx.Sat pubIo w) :
-    TxRoot acctShallow slotA slotB pubIo :=
-  tx_root _ _ _ _ _ Weth9Trie.updA_ok Weth9Trie.updB_ok acctShallow_ok.1 Weth9Trie.updA_key.1
-    Weth9Trie.updB_key.1 slot_facts.1 (Weth9Trie.updA_key.1 ▸ Weth9Trie.updA_key.2.1)
-    (Weth9Trie.updA_key.1 ▸ Weth9Trie.updA_key.2.2) (Weth9Trie.updB_key.1 ▸ Weth9Trie.updB_key.2.1)
-    (Weth9Trie.updB_key.1 ▸ Weth9Trie.updB_key.2.2) slot_facts.2.1 slot_facts.2.2 acctShallow_ok.2.1
-    acctShallow_ok.2.2 hsat
+    TxRoot acctShallow pubIo :=
+  tx_root _ _ _ shapes_ok.1 shapes_ok.1 acctShallow_ok.1 acctShallow_ok.2.1 acctShallow_ok.2.2 hsat
 
 /-- `tx_root` for `deepTx`. -/
 theorem deepTx_root {pubIo : List (BitVec 64)} {w : Nat → BitVec 64} (hsat : deepTx.Sat pubIo w) :
-    TxRoot Weth9Trie.acctDeep slotA slotB pubIo :=
-  tx_root _ _ _ _ _ Weth9Trie.updDeep_ok Weth9Trie.updDeepB_ok Weth9Trie.acctDeep_ok Weth9Trie.updDeep_key
-    Weth9Trie.updDeepB_key slot_facts.1 (Weth9Trie.updA_key.1 ▸ Weth9Trie.updA_key.2.1)
-    (Weth9Trie.updA_key.1 ▸ Weth9Trie.updA_key.2.2) (Weth9Trie.updB_key.1 ▸ Weth9Trie.updB_key.2.1)
-    (Weth9Trie.updB_key.1 ▸ Weth9Trie.updB_key.2.2) slot_facts.2.1 slot_facts.2.2 acctDeep_facts.1
-    acctDeep_facts.2 hsat
+    TxRoot Weth9Trie.acctDeep pubIo :=
+  tx_root _ _ _ shapes_ok.2 shapes_ok.2 Weth9Trie.acctDeep_ok acctDeep_facts.1 acctDeep_facts.2 hsat
 
 #assert_std_axioms fixTx_root deepTx_root
 

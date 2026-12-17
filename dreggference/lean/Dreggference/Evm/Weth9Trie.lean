@@ -69,6 +69,16 @@ def stubWords : Node → List Level → List UInt64
   | .ext _ c, .ext _ :: ls => List.replicate 64 0 ++ stubWords c ls
   | _, _ :: _ => []
 
+/-- The child digests of every level of the path to `key` in the trie `t`, for a circuit that
+takes the key from its witness (`TrieKey.chain2K`): 64 words per level, child `j`'s digest at
+words `4 j ..< 4 j + 4` for every child the pattern holds, the one on the path included. -/
+def kidWords : Node → List Nat → List (List Bool) → List UInt64
+  | .branch cs, i :: key, ks :: rest =>
+    ((List.range 16).flatMap fun j =>
+      if ks.getD j false then leWords (kec (cs.getD j .empty).enc) else List.replicate 4 0) ++
+      kidWords (cs.getD i .empty) key rest
+  | _, _, _ => []
+
 /-- Little-endian limbs of a 256-bit value. -/
 def limbs (n : Nat) : List UInt64 := (List.range 4).map fun i => UInt64.ofNat (n / 2 ^ (64 * i))
 
@@ -100,17 +110,6 @@ theorem updDeep_ok : updDeep.ok = true := by decide +kernel
 
 set_option maxRecDepth 100000 in
 theorem updDeep_key : updDeep.key = slotKey slotA := by decide +kernel
-
-/-- The recipient's write at the same depth. -/
-def updDeepB : Update :=
-  { levels := ((slotKey slotB).take 6).map fun i => .branch i (List.replicate 16 true),
-    leaf := (slotKey slotB).drop 6, len := 8, len' := 8 }
-
-set_option maxRecDepth 100000 in
-theorem updDeepB_ok : updDeepB.ok = true := by decide +kernel
-
-set_option maxRecDepth 100000 in
-theorem updDeepB_key : updDeepB.key = slotKey slotB := by decide +kernel
 
 /-- Witness words from private words laid out after the 16 public words. -/
 def wOf (sec : List UInt64) : Nat → BitVec 64 := fun i => if 16 ≤ i then (sec.getD (i - 16) 0).toBitVec else 0
