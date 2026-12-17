@@ -1015,6 +1015,76 @@ theorem Tree.acc_view (hc : ¬ Collision) {subOk : Frame → Prop} {sub : Frame 
 #assert_std_axioms steps_append Tree.acc_view
 
 
+/-! ## The first access of every key is a read -/
+
+theorem selfRd_readsFirst (f : Key → Val) : ∀ ks : List Key, Acc.ReadsFirst (selfRd f ks)
+  | [] => Acc.ReadsFirst.nil
+  | _ :: ks => Acc.ReadsFirst.cons_rd (selfRd_readsFirst f ks)
+
+theorem xferAcc_readsFirst (m : Message) (Wc We : AcctW) : Acc.ReadsFirst (xferAcc m Wc We) := by
+  unfold xferAcc
+  split
+  · exact Acc.ReadsFirst.rd_wr (Acc.ReadsFirst.rd_wr Acc.ReadsFirst.nil)
+  · exact Acc.ReadsFirst.nil
+
+/-- **A frame's accesses read every key before they write it**: `SSTORE` reads its slot's current
+word before its write, a value transfer reads each account before it writes it. So the first access
+of a slot the frame stores to is a read, and the slot's original word, which Jaune prices `SSTORE`
+against, is a net read of the transaction (`Acc.net_first`). -/
+theorem Tree.acc_readsFirst {subAcc : Frame → List Acc} {sub : Frame → Option (Except Fault Frame.Result)}
+    {wd : Words} {env : Env} (hsub : ∀ child, Acc.ReadsFirst (subAcc child)) :
+    ∀ (t : Tree) (cur : U256 → U256) (e : Frame.State), Acc.ReadsFirst (t.acc subAcc sub wd env cur e) := by
+  intro t
+  induction t with
+  | charge n k ih => intro cur e; simp only [Tree.acc]; split <;> first | exact ih _ _ | exact Acc.ReadsFirst.nil
+  | grow n sz rs k ih => intro cur e; simp only [Tree.acc]; split <;> first | exact ih _ _ | exact Acc.ReadsFirst.nil
+  | sload key k ih =>
+    intro cur e; simp only [Tree.acc]
+    split
+    · exact Acc.ReadsFirst.cons_rd (ih _ _)
+    · exact Acc.ReadsFirst.nil
+  | sstore key val k ih =>
+    intro cur e; simp only [Tree.acc, selfRd, List.map_cons, List.map_nil, List.cons_append, List.nil_append]
+    split
+    · exact Acc.ReadsFirst.rd_wr (ih _ _)
+    · exact Acc.ReadsFirst.cons_rd Acc.ReadsFirst.nil
+  | log ts d k ih => intro cur e; simp only [Tree.acc]; split <;> first | exact ih _ _ | exact Acc.ReadsFirst.nil
+  | branch c nz z ihnz ihz => intro cur e; simp only [Tree.acc]; split <;> first | exact ihz _ _ | exact ihnz _ _
+  | guard c d k ih => intro cur e; simp only [Tree.acc]; split <;> first | exact ih _ _ | exact Acc.ReadsFirst.nil
+  | eff op args out k ih =>
+    intro cur e; simp only [Tree.acc]
+    split
+    · exact Acc.ReadsFirst.nil
+    · refine Acc.ReadsFirst.append ?_ (ih _ _)
+      split
+      · exact Acc.ReadsFirst.cons_rd Acc.ReadsFirst.nil
+      · exact Acc.ReadsFirst.nil
+  | extcopy args msize j k ih =>
+    intro cur e; simp only [Tree.acc]
+    refine Acc.ReadsFirst.append (selfRd_readsFirst _ _) ?_
+    split
+    · exact Acc.ReadsFirst.nil
+    · exact ih _ _
+  | call op args msize input i n k ih =>
+    intro cur e; simp only [Tree.acc]
+    refine Acc.ReadsFirst.append (selfRd_readsFirst _ _) ?_
+    split
+    · exact Acc.ReadsFirst.nil
+    · exact ih _ _
+    · refine Acc.ReadsFirst.frame (Acc.ReadsFirst.append (xferAcc_readsFirst _ _ _) (hsub _)) ?_
+      split
+      · exact Acc.ReadsFirst.nil
+      · split
+        · exact Acc.ReadsFirst.nil
+        · exact ih _ _
+  | ret _ _ => intro _ _; exact Acc.ReadsFirst.nil
+  | revert _ _ => intro _ _; exact Acc.ReadsFirst.nil
+  | stop => intro _ _; exact Acc.ReadsFirst.nil
+  | selfdestruct _ _ => intro _ _; exact Acc.ReadsFirst.nil
+  | invalid => intro _ _; exact Acc.ReadsFirst.nil
+
+#assert_std_axioms Tree.acc_readsFirst
+
 /-! ## A call tree's accesses -/
 
 /-- A key tree's root statement. -/
@@ -1230,5 +1300,34 @@ theorem keyTree_acc_run (hc : ¬ Collision) (T : KeyTree) (hacc : T.Accepted) (c
   exact ⟨r, hr, (keyTree_sound T hacc cr r hr).eq hoff, hv⟩
 
 #assert_std_axioms KeyTree.acc_view KeyTree.firstAcc_view keyTree_acc_run
+
+mutual
+/-- **A call tree's accesses read every key before they write it** (`Tree.acc_readsFirst` at
+every frame). -/
+theorem KeyTree.acc_readsFirst : ∀ (T : KeyTree) (cr : Frame.Running) (evs : List Acc),
+    T.acc cr = some evs → Acc.ReadsFirst evs
+  | .node k kids, cr, evs, h => by
+    simp only [KeyTree.acc] at h
+    obtain ⟨⟨t, env⟩, _, rfl⟩ := Option.map_eq_some_iff.mp h
+    refine Tree.acc_readsFirst (fun child => ?_) t _ _
+    cases enter child with
+    | done _ => exact Acc.ReadsFirst.nil
+    | run cr' =>
+      show Acc.ReadsFirst ((KeyTree.firstAcc kids cr').getD [])
+      cases hf : KeyTree.firstAcc kids cr' with
+      | none => exact Acc.ReadsFirst.nil
+      | some a => exact KeyTree.firstAcc_readsFirst kids cr' a hf
+theorem KeyTree.firstAcc_readsFirst : ∀ (ks : List KeyTree) (cr : Frame.Running) (evs : List Acc),
+    KeyTree.firstAcc ks cr = some evs → Acc.ReadsFirst evs
+  | [], _, _, h => by cases h
+  | k :: ks, cr, evs, h => by
+    simp only [KeyTree.firstAcc] at h
+    cases ha : k.acc cr with
+    | some a' => rw [ha] at h; cases h; exact KeyTree.acc_readsFirst k cr _ ha
+    | none => rw [ha] at h; exact KeyTree.firstAcc_readsFirst ks cr evs h
+end
+
+#assert_std_axioms KeyTree.acc_readsFirst
+
 
 end Dreggference.Evm.Sym
