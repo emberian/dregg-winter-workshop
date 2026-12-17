@@ -79,4 +79,20 @@ theorem preserves (ids : List Nat) (old new : Funds) (c : Context) :
   · intro h cap ho i hi
     exact Nat.le_trans (h i hi) (ho i hi)
 
+/-- A refusal at the limits measured in noon-delivery.json. The gas
+    thresholds are parameters of the recovery model, not an EVM theorem.
+    All three wallets can go first on direct backing. None can absorb the
+    extra work of collecting the assigned receivable under the same cap. -/
+theorem refuse_deferred_collection (c : Context) :
+    independent [0,1,2] (fun _ => 48178) (fun _ => 55000) 0 c ∧
+    ¬ independent [0,1,2] (fun _ => 48178) (fun _ => 55000) (66056 - 48178) c ∧
+    ∀ i ∈ [0,1,2], ¬ runs (claim i 66056) c (fun _ => 55000) := by
+  refine ⟨(exact ..).mpr (by intros; decide), ?_, ?_⟩
+  · intro ok
+    have tooMuch := (exact ..).mp ok 0 (by simp)
+    contradiction
+  · intro i _
+    rw [can_claim]
+    decide
+
 end NoonDelivery

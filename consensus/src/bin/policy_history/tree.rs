@@ -64,13 +64,20 @@ fn evaluate(input: &[String]) -> Result<Vec<String>> {
     let scratch = tempfile::tempdir()?;
     let cases = scratch.path().join("cases");
     fs::write(&cases, input.join("\n"))?;
+    // The imported policy module already defines main. Evaluate the
+    // adapter only here, with this caller's capture, outside the library.
+    fs::write(
+        scratch.path().join("Evaluate.lean"),
+        "import Run\n#eval RetentionTree.run\n",
+    )?;
     let compiler = Path::new(ROOT).join("compiler");
     let here = Path::new(ROOT).join("../docs/notes/proof-retention");
     let mut answers = Vec::new();
     for (dir, module) in [
-        (&compiler, "PolicyHistory"),
-        (&here, "RetentionTree"),
-        (&here, "Run"),
+        (compiler.as_path(), "PolicyHistory"),
+        (here.as_path(), "RetentionTree"),
+        (here.as_path(), "Run"),
+        (scratch.path(), "Evaluate"),
     ] {
         let mut command = Command::new("lean");
         command
@@ -79,7 +86,7 @@ fn evaluate(input: &[String]) -> Result<Vec<String>> {
             .env("LEAN_PATH", scratch.path())
             .env("LEAN_NUM_THREADS", "2")
             .env("DWW_RETENTION_CASES", &cases);
-        if module != "Run" {
+        if module != "Evaluate" {
             command
                 .arg("-o")
                 .arg(scratch.path().join(format!("{module}.olean")));
@@ -94,7 +101,7 @@ fn evaluate(input: &[String]) -> Result<Vec<String>> {
         {
             return Err(format!("{module} failed: {stdout}{stderr}").into());
         }
-        if module == "Run" {
+        if module == "Evaluate" {
             answers = stdout.lines().map(str::to_owned).collect();
         }
     }
@@ -229,6 +236,12 @@ pub fn run(args: &[String]) -> Result<()> {
                              "live":live.parse::<bool>()?, "retain":keep.parse::<bool>()?})
     );
     Ok(())
+}
+
+#[test]
+#[ignore = "requires the workshop Lean toolchain"]
+fn retention_tree_agrees_and_refuses_invalid_captures() {
+    controls().unwrap();
 }
 
 #[test]

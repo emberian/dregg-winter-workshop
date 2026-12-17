@@ -348,7 +348,7 @@ export async function runNoon({rpc,transact,rows,reopen,vault,sig,word}) {
       assert.equal(await native(prior),0n);
       await restore(atNoon);
     }
-    // Leave the payments shielded through maturity on a separate fork.
+    // Keep the notes in the pool through maturity on a separate fork.
     await restore(start);
     await advance(due);
     for(const i of [2,1,0]) {
