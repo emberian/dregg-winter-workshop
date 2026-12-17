@@ -1,5 +1,4 @@
-import Dsig.Crypto.Phi71Chal
-import Dsig.BinField.BilinearEval
+import Dsig.Crypto.Phi71Packed
 import Dsig.Crypto.Ring71CrtData
 
 /-! The definitions and lemmas of `Dsig.Crypto.Ring71Crt` that its chunk checks share; see that
@@ -13,9 +12,6 @@ set_option Elab.async false
 open Dsig.Piop CommRingOps LawfulCommRing
 
 /-- The circuit: `(x_s, col_s)` for the 144 slots. -/
-def crt71Of (pts : List Nat) (cols : List (List Nat)) : List (Fp61 × K m71) :=
-  (pts.zip cols).map fun e => (Fp61.ofNat e.1, mk71 e.2)
-
 def crt71 : List (Fp61 × K m71) := crt71Of crt71Pts crt71Cols
 
 theorem crt71_length : crt71.length = 144 := by decide +kernel
@@ -41,8 +37,6 @@ theorem crt71Shape_false_of_point_equal_to_p61 :
 /-- A column coefficient equal to `p61`, which `mk71` would wrap to `0`, is refused. -/
 theorem crt71Shape_false_of_coefficient_equal_to_p61 :
     crt71Shape crt71Pts (crt71Cols.set 9 (crt71Col9.set 4 p61)) = false := by decide +kernel
-
-theorem m71_length : m71.low.length = 70 := rfl
 
 /-- Powers in `Fp61` through the kernel's `Nat.pow`. -/
 theorem npow_eq_ofNat_pow (x : Fp61) : ∀ d, npow x d = Fp61.ofNat (x.val ^ d)
