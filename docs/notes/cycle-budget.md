@@ -93,14 +93,24 @@ and costs a little over twice a Step.
 
 Keccak rows of each key, from `Cycle::hash_rows` (the Merkle-path rows are
 reserved for every key of a registration, whether it verifies a child or
-not):
+not). The tree rows are from the run of 2026-12-17 10:16 on the tree at
+`4fbff33a8`, in which a fold's stream is its two answers and its quotient
+and a tree has four keys; before that change a tree's Step took 1,441
+transcript calls and its Join 3,048. The chain rows were measured before
+it and should each have about 210 fewer transcript calls now.
 
 | Registration | Rows | Merkle paths | Transcript calls | Free |
 |---|---:|---:|---:|---:|
-| Chain, 27 variables, Step | 8,192 | 5,092 | 1,372 | 1,727 |
-| Chain, 28 variables, Step | 16,384 | 5,307 | 1,390 | 9,686 |
-| Tree, Step | 16,384 | 10,614 | 1,440 | 4,329 |
-| Tree, Join | 16,384 | 10,614 | 3,046 | 2,723 |
+| Chain, 27 variables, Step (before) | 8,192 | 5,092 | 1,372 | 1,727 |
+| Chain, 28 variables, Step (before) | 16,384 | 5,307 | 1,390 | 9,686 |
+| Tree, Step | 16,384 | 10,614 | 1,231 | 4,538 |
+| Tree, Join and the fourth key | 16,384 | 10,614 | 2,490 | 3,279 |
+
+The times in the first table predate the prover-core seat's work. In that
+10:16 run (four threads, load average 12) the payment tree's leaf proved
+in 1.6 s, a Step in 2.6 to 4.4 s and a Join in 4.9 s; a receiver decided a
+Step in 31 to 47 ms and a Join in 40 ms; receipts were 346,000 to 350,264
+bytes and peak memory 1.33 GB.
 
 One opening at 28 variables takes 5,307 rows: 87 draws, each ten leaf
 blocks and 51 path nodes. A tree's table has 83,738,624 of its 2^28 bits
