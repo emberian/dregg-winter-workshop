@@ -57,7 +57,9 @@ side's MAC bits, which the binary proof computes from its own bits `x'`; the equ
 `P` are the prime proof's linear claim, which gives every `(r, c)` equation unless `γ` lies in the
 set `lin_count` bounds (`γ` is drawn after `S`); `bound k < P` is `bound_lt_secpP`. The challenge
 `A` is drawn after both commitments, so the set in `link_bits` is fixed before it.
-`Secp256k1.linked_of_bits_eq` turns equal bits into `Linked`.
+`Secp256k1.linked_of_bits_eq` turns equal bits into `Linked`. `Dsig.Sidecar.ParityLinkSound`
+derives the equations modulo `P` from the linear claim the sidecar verifier checks on `V_D` and
+composes the link from the opening to `Linked` (`secp256k1_link_sound`).
 -/
 
 namespace Dsig.Sidecar.ParityLink
@@ -1055,8 +1057,9 @@ set of `lin_modP` (at most `|univK|^(128 R - 1)` of `|univK|^(128 R)`); both set
 what was committed or revealed before the challenge that selects from them.
 
 Who discharges: `hx`, `hx'` the two circuits' bit checks; `hS`, `hμ` the verifier's checks;
-`hcheck` the prime proof's opening (with `SuccinctChain.chainBlock_weight`: the claim's weights
-are the lift); `hP` `bound_lt_secpP` for `k ≤ 14`. -/
+`hcheck` the prime proof's opening: `ParityLinkSound.claim_hcheck` derives it from the linear
+claim on `V_D` the verifier checks, and `ParityLinkSound.link_claim_sound` composes this theorem
+from that opening; `hP` `bound_lt_secpP` for `k ≤ 14`. -/
 theorem BitRep.link_sound {K : Type} [Lean.Grind.Field K] [DecidableEq K] {P : Nat} [Lean.Grind.IsCharP K P]
     (univ : List F) (hnd : univ.Nodup) (univK : List K) (hndK : univK.Nodup) (k Rn : Nat)
     (A : List (List F)) (hA : A ∈ prodN (prodN univ (k + 1)) Rn) (γ : List K) (hγ : γ ∈ prodN univK (128 * Rn))
