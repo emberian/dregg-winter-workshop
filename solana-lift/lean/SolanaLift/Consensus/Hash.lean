@@ -67,12 +67,33 @@ theorem compress_eq (cv : Blake3.W8) (m : Blake3.W16) (t : Nat) (len flags : UIn
 def word4 (a b c d : UInt8) : UInt32 :=
   a.toUInt32 ||| b.toUInt32 <<< 8 ||| c.toUInt32 <<< 16 ||| d.toUInt32 <<< 24
 
+theorem shl_toNat (x : UInt8) (s : UInt32) (h : s.toNat ≤ 24) :
+    (x.toUInt32 <<< s).toNat = x.toNat <<< s.toNat := by
+  have hx := x.toNat_lt
+  have p : x.toNat <<< s.toNat < 2 ^ 32 := by
+    rw [Nat.shiftLeft_eq]
+    calc x.toNat * 2 ^ s.toNat < 2 ^ 8 * 2 ^ s.toNat := Nat.mul_lt_mul_of_pos_right hx (Nat.two_pow_pos _)
+      _ = 2 ^ (8 + s.toNat) := (Nat.pow_add ..).symm
+      _ ≤ 2 ^ 32 := Nat.pow_le_pow_right (by decide) (by omega)
+  rw [UInt32.toNat_shiftLeft, UInt8.toNat_toUInt32, Nat.mod_eq_of_lt (show s.toNat < 32 by omega),
+    Nat.mod_eq_of_lt p]
+
 theorem le32_four (a b c d : UInt8) : Blake3.le32 [a, b, c, d] = word4 a b c d := by
-  have e : Blake3.le32 [a, b, c, d] =
-      a.toUInt32 + 256 * (b.toUInt32 + 256 * (c.toUInt32 + 256 * d.toUInt32)) := by
-    simp [Blake3.le32, UInt32.ofNat_add, UInt32.ofNat_mul]
-  rw [e, word4]
-  bv_decide
+  apply UInt32.toNat_inj.1
+  have ha := a.toNat_lt; have hb := b.toNat_lt; have hc := c.toNat_lt; have hd := d.toNat_lt
+  have e1 := Nat.shiftLeft_add_eq_or_of_lt (show a.toNat < 2 ^ 8 from ha) b.toNat
+  have e2 := Nat.shiftLeft_add_eq_or_of_lt
+    (show b.toNat <<< 8 + a.toNat < 2 ^ 16 by rw [Nat.shiftLeft_eq]; omega) c.toNat
+  have e3 := Nat.shiftLeft_add_eq_or_of_lt
+    (show c.toNat <<< 16 + (b.toNat <<< 8 + a.toNat) < 2 ^ 24 by simp only [Nat.shiftLeft_eq]; omega) d.toNat
+  rw [word4, UInt32.toNat_or, UInt32.toNat_or, UInt32.toNat_or, shl_toNat b 8 (by decide),
+    shl_toNat c 16 (by decide), shl_toNat d 24 (by decide), UInt8.toNat_toUInt32,
+    show (8 : UInt32).toNat = 8 from rfl, show (16 : UInt32).toNat = 16 from rfl,
+    show (24 : UInt32).toNat = 24 from rfl, Nat.or_comm (a.toNat ||| b.toNat <<< 8 ||| c.toNat <<< 16),
+    Nat.or_comm (a.toNat ||| b.toNat <<< 8), Nat.or_comm a.toNat, ← e1, ← e2, ← e3]
+  simp only [Blake3.le32, List.foldr, UInt32.toNat_ofNat', Nat.shiftLeft_eq]
+  omega
+
 
 /-- The word `le32` reads from up to four bytes is the word of those bytes padded with zeros. -/
 theorem le32_take (xs : List UInt8) :
