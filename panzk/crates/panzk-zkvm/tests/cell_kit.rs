@@ -11,7 +11,7 @@
 //! DSIG_THREADS=4 RAYON_NUM_THREADS=4 cargo test --locked -p panzk-zkvm --test cell_kit -- --nocapture
 //! ```
 use panzk_zkvm::bushel_host::{AuthCtx, AuthGrant, Target};
-use panzk_zkvm::cell::{Cell, Class, Turn};
+use panzk_zkvm::cell::{Cell, CellError, Class, Turn};
 
 /// Words of a call's verified context and sequence number, before its
 /// operands (`tag caller actor floor ceil era seq co`).
@@ -19,11 +19,16 @@ const CONTEXT: usize = 8;
 /// Header words of a turn: the digest of the signed call.
 const HEADER: usize = 7;
 
-/// The emitted circuit and ports of class `name`.
+/// The emitted circuit and ports of class `name`'s step.
 fn emitted(name: &str) -> (Vec<u8>, Vec<u8>) {
+    artifact(&format!("{name}_step"))
+}
+
+/// The emitted circuit and ports `<stem>.wprog` and `<stem>.ports`.
+fn artifact(stem: &str) -> (Vec<u8>, Vec<u8>) {
     let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/artifacts");
     let read = |ext: &str| {
-        let path = format!("{dir}/{name}_step.{ext}");
+        let path = format!("{dir}/{stem}.{ext}");
         std::fs::read(&path).unwrap_or_else(|e| panic!("{path}: {e} (run scripts/emit-all panzk/class-steps)"))
     };
     (read("wprog"), read("ports"))
@@ -291,4 +296,110 @@ fn the_escrow_class_registration_is_reported() {
         Ok(class) => println!("escrow [{}]: Class::kit {took:.2?}: {:?}", machine(), class.capacity()),
         Err(e) => println!("escrow [{}]: Class::kit {took:.2?}: {e:?}", machine()),
     }
+}
+
+/// A derived capability is exercised after a Join of its parent's receipt
+/// with its own (`Cap.join`), once: the exercise spends the voucher, and the
+/// next one needs a Join again (`Cap.lean`, "One derivation, joined and
+/// revoked").
+#[test]
+fn a_derived_capability_is_exercised_once_after_a_join_with_its_parent() {
+    use std::time::Instant;
+    const ROOT: u64 = 800;
+    const AGENT: u64 = 801;
+    const PARENT: Target = Target::index(25, 1);
+    const CHILD: Target = Target::index(25, 2);
+    const PARENT_NAME: [u64; 7] = [1, 2, 3, 4, 5, 6, 7];
+    const CHILD_NAME: [u64; 7] = [8, 9, 10, 11, 12, 13, 14];
+    let (step, ports) = emitted("cap");
+    let (join, join_ports) = artifact("cap_join");
+    let t = Instant::now();
+    let cap = Class::kit_tree((&step, &ports), (&join, &join_ports)).unwrap();
+    let ((vars, ..), _) = cap.dimensions();
+    println!("cap tree [{}]: Class::kit_tree {:.2?}, {vars} table vars", machine(), t.elapsed());
+    let signed = [6u8; 50];
+    let operands = |f: &dyn Fn(&mut [u64; 30])| {
+        let mut p = [0u64; 30];
+        f(&mut p);
+        p
+    };
+
+    // The root mints the parent; it derives a child for the agent: one
+    // operation on objects of class 9, units [100, 150), until era 40.
+    let mut parent = Cell::open(&cap, PARENT, [7; 32]).unwrap();
+    let mint = operands(&|p| p[14..21].copy_from_slice(&PARENT_NAME));
+    let minted = parent.turn(&cap, &own(ROOT, PARENT), 0, 0, 0, &mint, &signed).unwrap();
+    assert_eq!(why(&minted, 30), 0);
+    let mut child = Cell::open(&cap, CHILD, [8; 32]).unwrap();
+    let derive = operands(&|p| {
+        p[0] = AGENT;
+        p[1] = 0b100;
+        p[2] = 100;
+        p[3] = 50;
+        p[4] = 40;
+        p[5] = 1;
+        p[6] = 9;
+        p[14..21].copy_from_slice(&CHILD_NAME);
+        p[21] = ROOT;
+        p[22] = 0;
+        p[23..30].copy_from_slice(&PARENT_NAME);
+    });
+    let derived = child.turn(&cap, &own(ROOT, CHILD), 1, 0, 0, &derive, &signed).unwrap();
+    assert_eq!(why(&derived, 30), 0);
+
+    // Unvouched, the agent's exercise is refused (`notVouched`, 31).
+    let agent = own(AGENT, CHILD);
+    let use_ = operands(&|p| {
+        p[0] = 0b100;
+        p[1] = 5;
+        p[2] = 9;
+    });
+    let unvouched = child.turn(&cap, &agent, 2, 1, 0, &use_, &signed).unwrap();
+    assert_eq!(why(&unvouched, 30), 31);
+
+    // Both histories are proved; the child's is joined with the parent's.
+    // A Join waits for every call to be proved.
+    let mut early = child.fork();
+    assert!(matches!(early.join(&cap, &parent, 0, [1; 32]), Err(CellError::NoJoin)));
+    let t = Instant::now();
+    parent.attest(&cap, [9; 32]).unwrap();
+    child.attest(&cap, [10; 32]).unwrap();
+    println!("cap tree [{}]: three turns proved in {:.2?}", machine(), t.elapsed());
+    let (before, _) = child.proved();
+    let before = before.clone();
+    let t = Instant::now();
+    let joined = child.join(&cap, &parent, 0, [11; 32]).unwrap();
+    let join_time = t.elapsed();
+    // The Join publishes its kind and leaves the child's state with its
+    // `vouched` word set.
+    assert_eq!(joined.public, [0]);
+    let mut vouched = before.state.clone();
+    vouched[19] = 1;
+    assert_eq!(joined.after, vouched);
+    let (tip, receipt) = child.proved();
+    assert_eq!(tip.blocks, 1 + 2 + 1);
+    let t = Instant::now();
+    cap.verify(tip, receipt).unwrap();
+    println!(
+        "cap tree [{}]: Join proved in {join_time:.2?}, verified in {:.2?}, receipt {} bytes",
+        machine(),
+        t.elapsed(),
+        receipt.len()
+    );
+    assert!(cap.verify(&before, receipt).is_err());
+
+    // A child joined with itself is not vouched: the Join program has no step.
+    let itself = child.fork();
+    assert!(matches!(child.fork().join(&cap, &itself, 0, [12; 32]), Err(CellError::NoTurn)));
+
+    // Vouched, the exercise is accepted once; the next needs a Join again.
+    let used = child.turn(&cap, &agent, 2, 1, 0, &use_, &signed).unwrap();
+    assert_eq!(why(&used, 30), 0);
+    assert_eq!(used.after[19], 0, "the exercise spends the voucher");
+    let again = child.turn(&cap, &agent, 2, 2, 0, &use_, &signed).unwrap();
+    assert_eq!(why(&again, 30), 31);
+    child.attest(&cap, [13; 32]).unwrap();
+    let (tip, receipt) = child.proved();
+    assert_eq!(tip.blocks, 6);
+    cap.verify(tip, receipt).unwrap();
 }

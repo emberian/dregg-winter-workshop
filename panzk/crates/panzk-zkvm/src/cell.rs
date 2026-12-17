@@ -34,6 +34,12 @@
 //! receiver that needs that checks each call's presentation and compares the
 //! context it verified with the published words ([`Class::replay`]).
 //!
+//! **Joins.** A class with a Join program ([`Class::kit_tree`]) is
+//! registered as a tree: a cell's receipt may also be the Join of two
+//! receipts ([`Cell::join`]), the Join program deciding on the two proved
+//! states and leaving the state of the second. The capability's Join
+//! (`PanZk.Bushel.Cap.join`) vouches a derived child against its parent.
+//!
 //! What a receipt states is `PanZk.Bushel.Cell.history`: an accepted receipt
 //! of size `n` is the root of a tree of `n` turns of the class.
 
@@ -42,7 +48,7 @@ use crate::word_ivc::cycle::{StepProgram, class_step, tab_step};
 use crate::word_ivc::{Tip, WordIvcError};
 use dsig_field::keccak::{Digest, digest50_framed, digest50_to_words};
 use dsig_sheetpan::StepError;
-use dsig_sheetpan::transition::prefix::{Capacity, Cycle};
+use dsig_sheetpan::transition::prefix::{Capacity, Cycle, Start};
 
 #[derive(Debug)]
 pub enum CellError {
@@ -57,6 +63,9 @@ pub enum CellError {
     WrongTarget,
     /// The call count of the history is exhausted.
     Exhausted,
+    /// A Join needs a class registered with a Join program and two cells
+    /// with no calls waiting to be proved.
+    NoJoin,
     /// A receipt is not a history of this class reaching the tip it is
     /// shown for, or a step could not be proved.
     Receipt(StepError),
@@ -74,6 +83,8 @@ pub struct Turn {
 /// every cell that starts at its genesis state.
 pub struct Class {
     step: StepProgram,
+    /// The Join program of a tree registration.
+    join: Option<StepProgram>,
     cycle: Cycle,
     genesis: Tip,
     args: usize,
@@ -82,14 +93,24 @@ pub struct Class {
 impl Class {
     /// Register `step` with cells starting at `genesis`.
     pub fn register(step: StepProgram, genesis: Vec<u64>) -> Result<Self, CellError> {
+        Self::register_with(step, None, genesis)
+    }
+
+    /// Register `step`, and with a Join program `join` a tree
+    /// (`Cycle::register_tree`), with cells starting at `genesis`.
+    fn register_with(step: StepProgram, join: Option<StepProgram>, genesis: Vec<u64>) -> Result<Self, CellError> {
         let p = step.program();
         if p.copies() != 1 || genesis.len() != p.state_words() {
             return Err(CellError::Shape);
         }
         let args = step.given_words() - p.state_words();
-        let cycle = Cycle::register(p.clone(), genesis.clone()).map_err(CellError::Receipt)?;
+        let cycle = match &join {
+            None => Cycle::register(p.clone(), genesis.clone()),
+            Some(j) => Cycle::register_tree(p.clone(), j.program().clone(), Start::Constant(genesis.clone())),
+        }
+        .map_err(CellError::Receipt)?;
         let genesis = Tip::genesis(p, genesis).map_err(CellError::Receipt)?;
-        Ok(Self { step, cycle, genesis, args })
+        Ok(Self { step, join, cycle, genesis, args })
     }
 
     /// Register the operation whose compiled `WPRG` bytes are `wprg`, under
@@ -110,6 +131,20 @@ impl Class {
         let step = class_step(wprg, ports).map_err(CellError::Program)?;
         let vacant = vec![0; step.program().state_words()];
         Self::register(step, vacant)
+    }
+
+    /// [`Self::kit`] for a class with Joins (`PanZk.Bushel.Kit.Join`): its
+    /// step `(wprg, ports)` and its Join program `join`, registered as a
+    /// tree at the start of all zero words. The Join program's state in is
+    /// two states of the class and its state out one
+    /// (`PanZk.Bushel.Cell.joinPorts`); it publishes its one argument word,
+    /// the kind of Join, which the statement follows with zeros up to the
+    /// step's published width. Every key of a tree is over the wide table.
+    pub fn kit_tree(step: (&[u8], &[u8]), join: (&[u8], &[u8])) -> Result<Self, CellError> {
+        let step = class_step(step.0, step.1).map_err(CellError::Program)?;
+        let join = class_step(join.0, join.1).map_err(CellError::Program)?;
+        let vacant = vec![0; step.program().state_words()];
+        Self::register_with(step, Some(join), vacant)
     }
 
     /// The tab escrow opened at `opened` (`PanZk.Bushel.Examples.tabStepProg`,
@@ -183,6 +218,30 @@ impl Class {
         let turn = Turn { public: p.public_of(&witness), after: p.state_of(&witness) };
         let digest = p.digest(tip.digest, &turn.public, &turn.after).map_err(CellError::Receipt)?;
         let blocks = tip.blocks.checked_add(1).ok_or(CellError::Exhausted)?;
+        Ok((Tip { blocks, state: turn.after.clone(), digest }, turn, witness))
+    }
+
+    /// One application of the Join program to the statements `left` and
+    /// `right` with kind `kind`: the joined statement, what the Join
+    /// published, and the witness a proof of it needs.
+    fn joined(&self, left: &Tip, right: &Tip, kind: u64) -> Result<(Tip, Turn, Vec<u64>), CellError> {
+        let join = self.join.as_ref().ok_or(CellError::NoJoin)?;
+        let p = join.program();
+        let states: Vec<u64> = left.state.iter().chain(&right.state).copied().collect();
+        let given: Vec<u64> = states.iter().copied().chain([kind]).collect();
+        let witness = join.witness(&given).map_err(CellError::Program)?;
+        if p.check(&states, &witness).is_err() {
+            return Err(CellError::NoTurn);
+        }
+        let turn = Turn { public: p.public_of(&witness), after: p.state_of(&witness) };
+        let digest = p
+            .join_digest(left.digest, right.digest, &turn.public, &turn.after)
+            .map_err(CellError::Receipt)?;
+        let blocks = left
+            .blocks
+            .checked_add(right.blocks)
+            .and_then(|b| b.checked_add(1))
+            .ok_or(CellError::Exhausted)?;
         Ok((Tip { blocks, state: turn.after.clone(), digest }, turn, witness))
     }
 }
@@ -338,5 +397,32 @@ impl Cell {
             self.pending.remove(0);
         }
         Ok(())
+    }
+
+    /// Join `left`'s history with this cell's, by the Join of kind `kind`
+    /// of a class registered with Joins ([`Class::kit_tree`]), and prove it
+    /// at once: this cell continues from the state the Join leaves, with a
+    /// receipt whose two children are `left`'s receipt and this cell's.
+    /// Both cells must have every call proved ([`Self::attest`]). A Join the
+    /// program does not accept on the two states is no step
+    /// ([`CellError::NoTurn`]) and leaves this cell as it was.
+    pub fn join(&mut self, class: &Class, left: &Cell, kind: u64, seed: [u8; 32]) -> Result<Turn, CellError> {
+        if !self.pending.is_empty() || !left.pending.is_empty() {
+            return Err(CellError::NoJoin);
+        }
+        let (next, turn, witness) = class.joined(&left.proved, &self.proved, kind)?;
+        let receipt = class
+            .cycle
+            .join(
+                (left.proved.count(), &left.receipt),
+                (self.proved.count(), &self.receipt),
+                &witness,
+                seed,
+            )
+            .map_err(CellError::Receipt)?;
+        self.live = next.clone();
+        self.proved = next;
+        self.receipt = receipt;
+        Ok(turn)
     }
 }
