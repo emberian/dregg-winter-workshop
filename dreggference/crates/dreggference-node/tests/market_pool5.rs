@@ -67,6 +67,8 @@ fn keypair_file(path: &Path, key: &Keypair) {
 struct Roles {
     description: PathBuf,
     env: Vec<(&'static str, String)>,
+    /// The operator's log, shown when a command fails.
+    log: PathBuf,
 }
 
 impl Roles {
@@ -93,7 +95,12 @@ impl Roles {
         });
         let status = wait_within(&mut child, Duration::from_secs(1800), args[0]);
         let (stdout, stderr) = (reader.join().unwrap(), errors.join().unwrap());
-        assert!(status.success(), "market-node {} failed: {stderr}", args.join(" "));
+        assert!(
+            status.success(),
+            "market-node {} failed: {stderr}\noperator log:\n{}",
+            args.join(" "),
+            fs::read_to_string(&self.log).unwrap_or_default()
+        );
         let value = serde_json::from_str(stdout.trim()).unwrap_or(Value::Null);
         (value, stderr)
     }
@@ -198,6 +205,7 @@ fn market_settles_on_pool5_deposit_retain_onward_and_withdraw() {
     let state = run.join("operator");
     let operator_env = Roles {
         description: description.clone(),
+        log: run.join("operator.log"),
         env: vec![
             ("DREGG_LISTEN", "127.0.0.1:0".into()),
             ("DREGG_OPERATOR_OFFER", text(&offer).into()),
@@ -221,6 +229,7 @@ fn market_settles_on_pool5_deposit_retain_onward_and_withdraw() {
 
     let buyer = Roles {
         description: description.clone(),
+        log: run.join("operator.log"),
         env: vec![
             ("DREGG_BUYER_PRF", text(&run.join("buyer.prf")).into()),
             ("DREGG_BUYER_PAYER", text(&run.join("buyer.json")).into()),
