@@ -13,7 +13,7 @@ case "${1:-}" in
   *) echo "usage: scripts/check-solana-rows [--invoice|--invoice-paid|--paid|--standard128]" >&2; exit 2 ;;
 esac
 (cd dreggference/web && node -e 'require.resolve("playwright")')
-python3 dsig-v2/crates/dsig-solana-wire/src/row_bank/word/compile.py
+(cd panzk/lean && lake exe jsp2-plan-emit --check ../../dsig-v2/crates/dsig-solana-wire/src/row_bank/word)
 # Let Cargo check the locked dependency graph for both vault targets and
 # refresh the copies Chrome sees, even when public/ already has old files.
 (cd dreggference/web && bash scripts/build-wasm.sh)

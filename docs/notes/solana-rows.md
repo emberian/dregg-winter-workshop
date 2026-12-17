@@ -158,8 +158,8 @@ The WordAnd contractions use an 18,302-byte fixed schedule compiled
 from the Lean book, with 991 allocated registers and 1,746 products. Sparse
 binary elimination factors each incidence matrix into outer products.
 The EVM consumer retains its original 23,078-byte schedule.
-The [generator](../../dsig-v2/crates/dsig-solana-wire/src/row_bank/word/compile.py)
-checks the committed schedule by default. Keccak, pointer and padded
+The [Lean generator](../../panzk/lean/PanZk/Pool/Jsp2Plan.lean)
+(`lake exe jsp2-plan-emit --check DIR` in panzk/lean) checks both committed schedules. Keccak, pointer and padded
 batch factors derive from the replayed challenges. Reuse of the
 142,312-byte hash preimage space keeps total work storage at 143,896 bytes.
 After replay and reduction, the first 23,160 proof bytes hold the bank.

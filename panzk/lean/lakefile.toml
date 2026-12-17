@@ -69,11 +69,16 @@ root = "PaymentBook"
 # Emitters at the package root that no executable target named before.
 [[lean_lib]]
 name = "PanZkTools"
-roots = ["Pool5EvmPortsEmit", "Pool5PayWordEmit", "ZkLeanSlabEmit", "ZkLeanUpgradeEmit"]
+roots = ["Pool5EvmPortsEmit", "Pool5PayWordEmit", "ZkLeanSlabEmit", "ZkLeanUpgradeEmit", "Jsp2PlanEmit"]
 
 [[lean_exe]]
 name = "pool5-payword-emit"
 root = "Pool5PayWordEmit"
+
+# The JSP2 word contraction schedules in dsig-solana-wire/src/row_bank/word.
+[[lean_exe]]
+name = "jsp2-plan-emit"
+root = "Jsp2PlanEmit"
 
 [[lean_exe]]
 name = "pool5-evm-ports-emit"

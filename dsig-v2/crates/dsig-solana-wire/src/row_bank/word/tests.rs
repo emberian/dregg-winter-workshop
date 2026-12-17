@@ -84,7 +84,7 @@ fn eq(point: &[F]) -> Vec<F> {
     t
 }
 
-// Use the same committed Lean artifact as compile.py, keeping its sparse
+// Use the same committed Lean artifact as jsp2-plan-emit, keeping its sparse
 // program entirely out of the dense reference calculation.
 #[test]
 #[cfg_attr(not(unix), ignore = "set RAW_JSP2 to the decompressed Lean port artifact")]
