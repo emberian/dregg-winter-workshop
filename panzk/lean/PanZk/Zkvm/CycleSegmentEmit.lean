@@ -1,7 +1,7 @@
 import PanZk.Zkvm.CycleSegment
 
 /-! Write the bytes of `CycleSegment.segStep` and `CycleSegment.segJoin`. Run from panzk/lean:
-`lake env lean -M 8000 --run PanZk/Zkvm/CycleSegmentEmit.lean ../crates/panzk-zkvm/artifacts`. -/
+`lake exe panzk-cycle-segment-emit ../crates/panzk-zkvm/artifacts` (lean_exe in lakefile.toml). -/
 
 open PanZk.Zkvm.CycleSegment PanZk.Zkvm.WordCompile
 
