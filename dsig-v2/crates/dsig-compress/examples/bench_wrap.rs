@@ -174,7 +174,7 @@ fn main() {
                 let mc = BridgeMaskClaim { eta_powers: &form.eta_powers, mask_eval: form.mask_eval };
                 let t0 = Instant::now();
                 verify_open_linear_with_mask(
-                    &params.akita,
+                    &params.outerlab,
                     &decoded.root,
                     &form,
                     form.value,
@@ -186,8 +186,8 @@ fn main() {
                 )
                 .unwrap();
                 let open_ms = ms(t0);
-                let s = &params.akita.shape;
-                let (plan, _) = params.akita.lab_for(ColumnKind::Bit);
+                let s = &params.outerlab.shape;
+                let (plan, _) = params.outerlab.lab_for(ColumnKind::Bit);
                 let d0_b = root_hermite_delta0_ring71(s.beta_b_sq, s.kappa_0);
                 let d0_a = root_hermite_delta0_ring71(s.beta_a_sq, s.kappa_1);
                 println!(
