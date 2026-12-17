@@ -23,8 +23,6 @@ import type { VaultWorkerRequest, VaultWorkerResponse, VaultWorkerStats } from "
 const TREE_POOL5 = 0;
 const NOTE_MAGIC = textBytes("DRGPN5\x01");
 const TICK_MAGIC = textBytes("DTIK0001");
-/** Pool5 Boolean plan v2, folded S03, log inverse rate 8. */
-export const DIRECT_P3_PROGRAM = "0x0e396c0150f7044e6f7ac8f53ceed8c711ec483871a6703d3917e513efe07e8c";
 
 export interface SolanaOrder {
   program: Uint8Array;
@@ -992,13 +990,10 @@ export class VaultWasm {
     return expectLength(await this.call("dw_evm_preview", evmJoinSplitFields(input)), 352, "EVM preview");
   }
 
-  /** Read the key derived by this vault from its compiled circuit and profile. */
+  /** Read the S03 key this vault proves under, derived from its compiled circuit and
+   * profile. Callers compare it with the deployment record's `spendVkDigest`. */
   async evmProgramKey(): Promise<Uint8Array> {
-    const key = expectLength(await this.call("dw_evm_program_key", []), 32, "Direct P3 program key");
-    if ("0x" + bytesToHex(key) !== DIRECT_P3_PROGRAM) {
-      throw new Error("This vault does not contain the expected S03 rate-8 prover.");
-    }
-    return key;
+    return expectLength(await this.call("dw_evm_program_key", []), 32, "Direct P3 program key");
   }
 
   /** The S03 prover runs inside the open vault. Never retry with a different proof profile. */
@@ -1015,7 +1010,6 @@ export class VaultWasm {
     // Freeze the note openings and public fields across asynchronous calls.
     const spend = evmJoinSplitFields(input).map(field => new Uint8Array(field));
     try {
-      await this.evmProgramKey();
       // A rank refusal discards the packet inside WASM. As in the S03 batch
       // wallet, allow up to three independent draws for this one local spend.
       for (let attempt = 1; ; attempt++) {

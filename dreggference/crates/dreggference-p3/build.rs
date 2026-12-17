@@ -1,5 +1,9 @@
-//! Pin both public graphs before building. No private fixture data.
+//! Pin both public graphs before building, and require the S03 key Lean
+//! links the deployment to be the key this crate proves under. No private
+//! fixture data.
 mod exit_plan;
+#[path = "src/p3_key.rs"]
+mod key;
 use sha2::{Digest, Sha256};
 use std::{env, fs, path::PathBuf};
 fn pinned(path: &str, expected: &str) -> Vec<u8> {
@@ -29,9 +33,25 @@ fn main() {
     ] {
         println!("cargo:rustc-check-cfg=cfg({flag})");
     }
-    pinned(
+    let s03 = pinned(
         "../../lean/Dreggference/Evm/P3S03Graph.bin",
         "1d442a705c54cdfa53c34764d97e866526281c5f6a2e13340a32c1dcc5536522",
+    );
+    // P3LocalLink.vk is P3S03Forms.key, which emit-p3-graphs writes and
+    // P3GraphPins compares with the graph file; `program` hashes the same
+    // preimage at rate 8.
+    let path = "../../lean/Dreggference/Evm/P3S03Graph.key";
+    println!("cargo:rerun-if-changed={path}");
+    let lean = fs::read(path).unwrap();
+    let mut ours = [0u8; 32];
+    let mut keccak = tiny_keccak::Keccak::v256();
+    tiny_keccak::Hasher::update(&mut keccak, &key::preimage(&s03, 8));
+    tiny_keccak::Hasher::finalize(keccak, &mut ours);
+    let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+    assert_eq!(
+        hex(&lean),
+        hex(&ours),
+        "the S03 key Lean links (P3S03Graph.key) differs from the key of P3S03Graph.bin"
     );
     let graph = pinned(
         "../../lean/Dreggference/Evm/ExitP.json",

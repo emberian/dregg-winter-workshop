@@ -23,15 +23,9 @@ assert.ok(wasm, "Pass a direct-only WASM file or a wallet directory with --with-
 const modules = new Map();
 if (standard) {
   const gate = process.argv.indexOf("--check-build");
-  let key;
-  if (gate >= 0) {
-    const server = await createServer({ server:{ middlewareMode:true, hmr:false }, optimizeDeps:{ noDiscovery:true } });
-    try {
-      key = (await server.ssrLoadModule("/src/vault.ts")).DIRECT_P3_PROGRAM;
-    } finally {
-      await server.close();
-    }
-  }
+  // The S03 key the Lean deployment links (P3LocalLink.vk), as emit-p3-graphs writes it.
+  const key = gate >= 0 ?
+    "0x" + readFileSync(new URL("../../lean/Dreggference/Evm/P3S03Graph.key", import.meta.url)).toString("hex") : undefined;
   for (const [file, target] of [["dreggfi_vault.wasm","wasm32-unknown-unknown"],
     ["dreggfi_vault_mt.wasm","wasm32-wasip1-threads"]]) {
     const body = readFileSync(join(wasm, file));
@@ -95,7 +89,6 @@ try {
       const seed = exit ? 23 : 17+index;
       try {
         if (vault.prover.threads !== threads) throw new Error("Wrong wallet backend");
-        if (standard) await vault.evmProgramKey();
         const { ownerRoot } = await vault.open(bytes(32,seed));
         const asset = bytes(32);
         const note = (amount,salt,owner=ownerRoot) => ({amount,salt:bytes(24,salt),ownerRoot:owner});

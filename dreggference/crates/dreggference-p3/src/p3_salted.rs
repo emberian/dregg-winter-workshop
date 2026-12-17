@@ -7,7 +7,10 @@ use p3_merkle_tree::MerkleTreeHidingMmcs;
 use p3_symmetric::{CompressionFunctionFromHasher, CryptographicHasher, SerializingHasher};
 use rand::{SeedableRng, rngs::StdRng};
 
-pub const MAGIC: &[u8; 8] = b"DWWP3S03";
+#[path = "p3_key.rs"]
+mod key;
+
+pub use key::MAGIC;
 pub const SALT: usize = 8;
 pub type StockTree = MerkleTreeHidingMmcs<
     K,
@@ -41,14 +44,7 @@ pub fn digest<const ROLE: u8>(data: &[u8]) -> [u8; 32] {
     Tag::<ROLE>.hash_slice(data)
 }
 pub fn program(plan: &[u8], rate: usize) -> [u8; 32] {
-    let label = b"Pool5/Poly64-192/Keccak256/23/104/4/2/4/ood1/pow0/salt8/fold6/";
-    Tag::<3>.hash_iter(
-        label
-            .iter()
-            .copied()
-            .chain([rate as u8])
-            .chain(plan.iter().copied()),
-    )
+    Keccak256Hash.hash_slice(&key::preimage(plan, rate))
 }
 pub fn factory(seed: [u8; 32]) -> impl Fn(usize) -> Tree {
     let rng = std::cell::RefCell::new(StdRng::from_seed(seed));
