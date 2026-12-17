@@ -414,7 +414,7 @@ mod tests {
                 bad[i] ^= 1;
                 assert!(!run(bad), "accepted a change at {i}, occupied={occupied}");
             }
-            // Give the attacker fresh valid Keccak permutations, all
+            // Supply fresh valid Keccak permutations, all
             // downstream draws and a new aligned state. Isolate a wrong
             // constant, initial capacity, mid-chain capacity and top pad.
             for (first, w) in [(0, 0), (0, 17), (1, 24), (ports.calls - 1, 16)] {

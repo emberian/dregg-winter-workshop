@@ -151,7 +151,7 @@ mod tests {
     use dsig_slab::Bits;
 
     #[test]
-    fn line_gate_matches_direct_and_detects_mutations() {
+    fn line_gate_matches_direct_and_binds_every_active_input() {
         let layout = Layout::new(&[("line", VARS)]).unwrap();
         let seg = layout.id("line").unwrap();
         let mut tx = BinTranscript::new(b"line-gate-differential");
@@ -220,7 +220,7 @@ mod tests {
                     }
                 }
             }
-            // Corrupt fresh s and recompute all dependent wires, even
+            // Change fresh s and recompute all dependent wires, even
             // when t=0 and the outgoing claim no longer uses fresh s.
             let mut bad = fresh;
             bad[2] ^= E::ONE;
@@ -244,7 +244,7 @@ mod tests {
             // A changed quotient with freshly filled wires is a valid
             // local fold. The terminal decision must still notice the
             // changed answer unless the challenge is an endpoint.
-            let mut forged = empty();
+            let mut changed_quotient = empty();
             let out = build(
                 &layout,
                 seg,
@@ -255,10 +255,10 @@ mod tests {
                 y * y,
                 y,
                 &mut words,
-                &mut forged,
+                &mut changed_quotient,
             )
             .unwrap();
-            assert_eq!(spec.spec_digest(), forged.spec_digest());
+            assert_eq!(spec.spec_digest(), changed_quotient.spec_digest());
             check(&words).unwrap();
             assert_eq!(out[2] == h(out[0], out[1]), t == E::ZERO || t == E::ONE);
         }

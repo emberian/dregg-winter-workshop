@@ -455,18 +455,6 @@ mod tests {
     use dsig_slab::{Bits, Layout};
 
     #[test]
-    #[ignore = "set DWW_WRAP_FIBERS to the SDW1 inspector export"]
-    fn wrap_fiber_recorded_opening() {
-        let wire = std::fs::read(std::env::var_os("DWW_WRAP_FIBERS").unwrap()).unwrap();
-        let mut r = dsig_binfield::wire::Reader::new(&wire);
-        let folds: Vec<_> = (0..11).map(|_| (r.ext().unwrap(), r.ext().unwrap())).collect();
-        let raw: Vec<_> = (0..116).map(|_| r.word().unwrap()).collect();
-        let opening = dsig_slab::SlabOpening::from_bytes(r.rest()).unwrap();
-        assert!(opening.batch.is_none());
-        exercise(&raw, &folds, &opening.pcs.openings, Some(&opening.pcs.final_coeffs));
-    }
-
-    #[test]
     fn wrap_fiber_matches_native_openings() {
         let mut rng = SplitMix64::new(0x701d);
         let mut ext = || BinExt([(); 5].map(|_| GF2_64(rng.next_u64())));

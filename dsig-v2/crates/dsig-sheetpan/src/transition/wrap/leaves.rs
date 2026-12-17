@@ -204,14 +204,6 @@ fn three_stage_leaf_blocks_match_native() {
     }
 }
 
-#[test]
-fn forest_outer_32_symbol_leaf_hash_matches_native() {
-    let params =
-        dsig_binfield::BinPcsParams::for_target(26, dsig_binfield::BinTarget::Classical128)
-            .unwrap();
-    check_leaf_blocks(PathLayout::for_params(&params).unwrap());
-}
-
 #[cfg(test)]
 fn check_leaf_blocks(shape: PathLayout) {
     use crate::transition::join::wrap::opening::empty;

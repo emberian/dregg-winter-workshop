@@ -7,7 +7,7 @@ use super::{
 };
 use crate::structured::{LinkRangeRule, StructWordLin as L, StructWordRegion, StructWordTerm as T};
 use crate::unified::UnifiedStepSpec;
-use dsig_binfield::{BinPcsParams, BinTarget};
+use dsig_binfield::BinPcsParams;
 use dsig_slab::{Layout, SlabOpening, word_ops::ShiftOp};
 
 pub(super) const SEGMENTS: [(&str, usize); 4] = [
@@ -90,9 +90,7 @@ pub(super) fn wire(
     let shape = PathLayout::for_params(p)?;
     let compact = shape.compact;
     let heights = shape.heights;
-    let expected = if p.bit_vars == 26 {
-        BinPcsParams::for_target(26, BinTarget::Classical128).map_err(|e| format!("{e:?}"))?
-    } else if compact {
+    let expected = if compact {
         super::compact_params()?
     } else {
         PROFILE.params(29)?

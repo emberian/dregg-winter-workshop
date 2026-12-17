@@ -168,15 +168,6 @@ fn projected_coordinates_match_native_coset() {
     check_coordinates(true, 25, 12, 23, [(0, 6), (6, 9), (9, 12)]);
 }
 
-#[test]
-fn forest_outer_coordinates_match_native_coset() {
-    let params =
-        dsig_binfield::BinPcsParams::for_target(26, dsig_binfield::BinTarget::Classical128)
-            .unwrap();
-    let shape = PathLayout::for_params(&params).unwrap();
-    check_coordinates_shape(shape, 24, 11, 22, [(0, 5), (5, 8), (8, 11)]);
-}
-
 #[cfg(test)]
 fn check_coordinates(
     compact: bool,
