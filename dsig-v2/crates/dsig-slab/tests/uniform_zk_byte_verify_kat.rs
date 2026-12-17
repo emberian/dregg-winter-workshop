@@ -174,13 +174,16 @@ fn make_case(
     assert_ne!(p_inner.and_proof.inner().inner[0][0], proof.and_proof.inner().inner[0][0]);
     assert!(verify_slab_circuit(circuit, pub_io, b"", profile, &p_inner).is_err());
 
-    // 5. Wiring sumcheck coefficient 1-bit flip.
-    let and_inner_len = u64::from_le_bytes(wire[8..16].try_into().unwrap()) as usize;
-    let and_pad = (8 - (and_inner_len % 8)) % 8;
-    let and_n_prod_off = 16 + and_inner_len + and_pad;
-    let and_n_prod = u64::from_le_bytes(wire[and_n_prod_off..and_n_prod_off + 8].try_into().unwrap()) as usize;
-    // After and_proof: mul_flag (8) + n_shouts (8) + wir_inner_len (8) + n_parts (8) + n_rounds (8) + sum (40)
-    let off_wiring_sc = and_n_prod_off + 8 + and_n_prod * 3 * 40 + 8 + 8 + 8 + 8 + 8 + 40;
+    // 5. Wiring sumcheck coefficient 1-bit flip, at the one place the wire holds the first
+    // round's first coefficient.
+    let wir_coeff: Vec<u8> = proof.wiring_proof.inner().parts[0].rounds[0][0]
+        .0
+        .iter()
+        .flat_map(|limb| limb.0.to_le_bytes())
+        .collect();
+    let mut found = wire.windows(wir_coeff.len()).enumerate().filter(|(_, w)| *w == wir_coeff.as_slice()).map(|(i, _)| i);
+    let off_wiring_sc = found.next().expect("the wiring coefficient is on the wire");
+    assert!(found.next().is_none(), "the wiring coefficient's bytes occur once");
     let mut b_wir = wire.clone();
     b_wir[off_wiring_sc] ^= 1;
     let p_wir = SlabCircuitProof::from_wire_bytes(&b_wir).expect("tampered wiring decodes");
