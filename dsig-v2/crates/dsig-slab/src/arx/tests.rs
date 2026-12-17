@@ -46,6 +46,20 @@ impl Enc {
         self.u32(k);
         self.1 += 1;
     }
+    fn mul(&mut self, i: usize, j: usize) {
+        self.0.push(4);
+        self.u32(i);
+        self.u32(j);
+        self.0.push(5);
+        self.u32(i);
+        self.u32(j);
+        self.1 += 2;
+    }
+    fn copy(&mut self, i: usize) {
+        self.0.push(6);
+        self.u32(i);
+        self.1 += 1;
+    }
     fn finish(mut self, outputs: &[usize]) -> Vec<u8> {
         self.0[16..20].copy_from_slice(&(self.1 as u32).to_le_bytes());
         self.0[20..24].copy_from_slice(&(outputs.len() as u32).to_le_bytes());
@@ -306,4 +320,81 @@ fn emitted_blake3_program_hashes_and_proves() {
         eprintln!("arx blake3 x{n}: proof {size} B, prove+verify {:.1} ms", t.elapsed().as_secs_f64() * 1e3);
         hidden(&p, n, &words, &layout, &co).unwrap();
     }
+}
+
+/// A 64-bit program with products: inputs `x y` (0, 1); `lo hi = x * y` (2, 3); `s = lo + hi` (4);
+/// `copy s` (5); `lo2 hi2 = s * x` (6, 7).
+fn products() -> ArxProgram {
+    let mut e = Enc::new(64, 2);
+    e.mul(0, 1); // 2, 3
+    e.add(2, 3); // 4
+    e.copy(4); // 5
+    e.mul(5, 0); // 6, 7
+    ArxProgram::from_bytes(&e.finish(&[3, 6, 7, 4])).expect("a well-formed program")
+}
+
+#[test]
+fn product_ops_parse_only_in_pairs_of_committed_words() {
+    let p = products();
+    let x: u64 = 0xfedc_ba98_7654_3210;
+    let y: u64 = 0x0123_4567_89ab_cdef;
+    let lo = x.wrapping_mul(y);
+    let hi = ((x as u128 * y as u128) >> 64) as u64;
+    let s = lo.wrapping_add(hi);
+    let p2 = s as u128 * x as u128;
+    assert_eq!(p.outputs_of(&[x, y]), vec![hi, p2 as u64, (p2 >> 64) as u64, s]);
+    // Slot words: x y | lo hi carries(lo + hi) s lo2 hi2 | outputs.
+    assert_eq!(p.mul_pairs(), vec![[0, 1, 2, 3], [5, 0, 6, 7]]);
+    // A mul without its mulhi, a product of an affine register, a 32-bit product.
+    let mut e = Enc::new(64, 2);
+    e.0.push(4);
+    e.u32(0);
+    e.u32(1);
+    e.1 += 1;
+    assert!(ArxProgram::from_bytes(&e.finish(&[2])).is_err());
+    let mut e = Enc::new(64, 2);
+    e.add(0, 1);
+    e.mul(2, 0);
+    assert!(ArxProgram::from_bytes(&e.finish(&[3])).is_err());
+    let mut e = Enc::new(32, 2);
+    e.mul(0, 1);
+    assert!(ArxProgram::from_bytes(&e.finish(&[2])).is_err());
+}
+
+/// `ArxCo` and the multiplier over one segment, transparently; `Err` when either refuses.
+fn run_products(p: &ArxProgram, n: usize, change: Option<(usize, usize)>) -> Result<(), String> {
+    use crate::intmul::{IntMulCo, MulShape};
+    let layout = Layout::new(&[("arx", ArxCo::vars(p, n)), ("mask", MulShape::WORD.mask_segment_vars())]).unwrap();
+    let co = ArxCo::new(p, layout.id("arx").unwrap(), n).unwrap();
+    let mul = IntMulCo::new(&layout, "arx", "mask", MulShape::WORD, co.mul_rows()).map_err(|e| format!("{e:?}"))?;
+    let mut rng = dsig_field::rng::SplitMix64::new(91);
+    let ins: Vec<Vec<u64>> = (0..n).map(|_| vec![rng.next_u64(), rng.next_u64()]).collect();
+    let mut words = vec![0u64; layout.words()];
+    co.fill(&layout, &ins, &mut words);
+    if let Some((i, word)) = change {
+        let base = layout.word_range(co.seg).start + i * (1 << (p.slot_vars() - 6));
+        words[base + word] ^= 1 << 17;
+    }
+    let mut xr = XofRng::from_seed([6; 32]);
+    mul.fill_mask(&layout, &mut words, &mut xr);
+    let mut tp = BinTranscript::new(b"arx-products");
+    let mut sp = SlabProver::commit(layout.clone(), words, BinTarget::Classical128, b"s", &mut tp).unwrap();
+    let ap = sp.run(&co, &mut xr, &mut tp).map_err(|e| format!("{e:?}"))?;
+    let mp = sp.run(&mul, &mut xr, &mut tp).map_err(|e| format!("{e:?}"))?;
+    let opening = sp.open(&mut tp).unwrap();
+    let mut tv = BinTranscript::new(b"arx-products");
+    let mut sv = SlabVerifier::new(layout.clone(), &opening.commitment, BinTarget::Classical128, b"s", &mut tv).unwrap();
+    sv.run(&co, &ap, &mut tv).map_err(|e| format!("{e:?}"))?;
+    sv.run(&mul, &mp, &mut tv).map_err(|e| format!("{e:?}"))?;
+    sv.finish(&opening, &mut tv).map_err(|e| format!("{e:?}"))
+}
+
+#[test]
+fn products_prove_with_the_multiplier_on_the_same_segment() {
+    let p = products();
+    run_products(&p, 8, None).expect("honest slots and rows verify");
+    // A changed product word (instance 3's `lo`, slot word 2) is refused by the multiplier; a
+    // changed copy word (instance 5's slot word 5) by ArxCo's copy relation and the multiplier.
+    assert!(run_products(&p, 8, Some((3, 2))).is_err());
+    assert!(run_products(&p, 8, Some((5, 5))).is_err());
 }
