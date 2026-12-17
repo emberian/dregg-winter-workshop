@@ -89,6 +89,8 @@ impl FixedPointVerifier<'_> {
             fuel_limit: r.word()?,
             ret0: r.word()?,
             fuel_out: r.word()?,
+            args: Vec::new(),
+            outs: Vec::new(),
         };
         let vp_link_bus_port = ZoleanBusPort {
             direction: BusPortDir::Export,
@@ -181,6 +183,7 @@ impl FixedPointVerifier<'_> {
 #[cfg(test)]
 mod chain_tests {
     use super::*;
+    use crate::sem_vm::{SemHidingPolicy, SemProveOptions};
     use crate::fixed_point_recursion::{
         ClosedFixedPointRecursiveProver as Prover, FixedPointChildInput as Child,
     };
@@ -227,7 +230,7 @@ mod chain_tests {
         let exec = leaf
             .execute(0, 0, 0, 1 << 20, [0; 4], state(n - 1).to_vec())
             .unwrap();
-        let proof = leaf.prove_zk(&exec, profile, [n as u8; 32]).unwrap();
+        let proof = leaf.prove(&exec, &SemProveOptions::new(SemHidingPolicy::new(profile), [n as u8; 32])).unwrap();
         let mut children = vec![];
         if let Some(p) = &prev {
             children.push(Child::Recursive {

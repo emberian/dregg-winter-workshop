@@ -2,6 +2,7 @@
 #[cfg(feature = "full")]
 fn main() {
     use panzk_zkvm::defeasible_intent::*;
+    use panzk_zkvm::sem_vm::{SemHidingPolicy, SemProveOptions};
     let facts = PolicyFactInput {
         base_facts: (bit_of(ATOM_KYC_TIER2)
             | bit_of(ATOM_QUOTE_FRESH)
@@ -34,9 +35,9 @@ fn main() {
         println!("{} {} words", seg.name, bits / 64);
         live += bits / 64;
     }
-    let proof = program.prove_zk_compact20(&exec, [0x77; 32]).unwrap();
+    let proof = program.prove(&exec, &SemProveOptions::new(SemHidingPolicy::Compact20, [0x77; 32])).unwrap();
     program
-        .verify_zk_compact20(&exec.statement, &proof)
+        .verify(&exec.statement, &proof, &SemHidingPolicy::Compact20)
         .unwrap();
     println!(
         "{} live words, {} bytes, {} outside opening",

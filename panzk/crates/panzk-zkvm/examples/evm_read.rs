@@ -1,7 +1,7 @@
 //! Run against the exact books produced by Emit.lean, with the consumer
 //! inputs from capture.py. No VM, proof, or witness chooses the trusted pins.
 use dsig_binfield::BinZkProfile;
-use panzk_zkvm::sem_vm::{SemOutcome, SemVmProgram, SemVmStatement, SemVmZkProof};
+use panzk_zkvm::sem_vm::{SemOutcome, SemVmProgram, SemVmStatement, SemVmZkProof, SemHidingPolicy, SemProveOptions};
 use std::{fs, time::Instant};
 
 type Root = [u64; 4];
@@ -53,6 +53,8 @@ impl Read {
             fuel_out: 0,
             outcome: SemOutcome::Ok,
             settled_root: self.result,
+            args: Vec::new(),
+            outs: Vec::new(),
         }
     }
 
@@ -93,12 +95,12 @@ fn genesis_control(book: &SemVmProgram, read: &Read, mode: &str) {
     if mode == "joint" || mode == "opened" {
         let weak = run(0);
         assert_eq!(weak.statement.outcome, SemOutcome::Ok);
-        let proof = book.prove_zk(&weak, TIER, [9; 32]).unwrap();
-        book.verify_zk(&weak.statement, TIER, &proof).unwrap();
+        let proof = book.prove(&weak, &SemProveOptions::new(SemHidingPolicy::new(TIER), [9; 32])).unwrap();
+        book.verify(&weak.statement, &proof, &SemHidingPolicy::new(TIER)).unwrap();
         let mut strict = weak.statement;
         strict.arg0 = expected.arg0; // identical digest, change only the minimum
         assert_eq!(strict.arg0, 1);
-        assert!(book.verify_zk(&strict, TIER, &proof).is_err());
+        assert!(book.verify(&strict, &proof, &SemHidingPolicy::new(TIER)).is_err());
     }
 }
 
@@ -122,10 +124,10 @@ fn main() {
         if checking {
             let wire = fs::read(&path).unwrap();
             let decoded = SemVmZkProof::from_bytes(&wire).unwrap();
-            book.verify_zk(&expected, TIER, &decoded).unwrap();
+            book.verify(&expected, &decoded, &SemHidingPolicy::new(TIER)).unwrap();
             let mut different = read.statement(mode);
             different.settled_root[0] ^= 1;
-            assert!(book.verify_zk(&different, TIER, &decoded).is_err());
+            assert!(book.verify(&different, &decoded, &SemHidingPolicy::new(TIER)).is_err());
             println!("{mode}: independent statement accepted, changed read rejected");
             continue;
         }
@@ -136,12 +138,12 @@ fn main() {
         let exec = run(read.arena(mode));
         assert_eq!(exec.statement, expected);
         let t = Instant::now();
-        let proof = book.prove_zk(&exec, TIER, [7; 32]).unwrap();
+        let proof = book.prove(&exec, &SemProveOptions::new(SemHidingPolicy::new(TIER), [7; 32])).unwrap();
         let prove = t.elapsed();
         let wire = proof.to_bytes();
         let start = Instant::now();
         let decoded = SemVmZkProof::from_bytes(&wire).unwrap();
-        book.verify_zk(&expected, TIER, &decoded).unwrap();
+        book.verify(&expected, &decoded, &SemHidingPolicy::new(TIER)).unwrap();
         let verify = start.elapsed();
         fs::write(path, &wire).unwrap();
         if matches!(mode, "member" | "bounds") {
@@ -155,7 +157,7 @@ fn main() {
         );
         let mut other = read.statement(mode);
         other.arg1 += 1;
-        assert!(book.verify_zk(&other, TIER, &decoded).is_err());
+        assert!(book.verify(&other, &decoded, &SemHidingPolicy::new(TIER)).is_err());
 
         if mode != "member" {
             for invalid in [0, expected.arg0 - 1, expected.arg1 + 1] {
@@ -186,9 +188,9 @@ fn main() {
             assert_eq!(unrelated.statement.pre_root, expected.pre_root);
             assert_eq!(unrelated.statement.outcome, SemOutcome::Ok);
             assert_ne!(unrelated.statement.settled_root, expected.settled_root);
-            let valid = book.prove_zk(&unrelated, TIER, [8; 32]).unwrap();
-            book.verify_zk(&unrelated.statement, TIER, &valid).unwrap();
-            assert!(book.verify_zk(&expected, TIER, &valid).is_err());
+            let valid = book.prove(&unrelated, &SemProveOptions::new(SemHidingPolicy::new(TIER), [8; 32])).unwrap();
+            book.verify(&unrelated.statement, &valid, &SemHidingPolicy::new(TIER)).unwrap();
+            assert!(book.verify(&expected, &valid, &SemHidingPolicy::new(TIER)).is_err());
         }
     }
     if !checking {

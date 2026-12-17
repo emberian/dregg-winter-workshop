@@ -31,6 +31,7 @@ use crate::ts12;
 use crate::sem_vm::{
     SemExecution, SemOutcome, SemVmError, SemVmProgram, SemVmStatement,
     SemVmZkProof,
+    SemHidingPolicy, SemProveOptions,
 };
 use crate::zolean::{
     BusPortDir, EMPTY_CTX_SENTINEL, HolographicEnv, ZOLEAN_PROP_BUS_SCHEMA, ZoleanBusPort,
@@ -1806,7 +1807,7 @@ pub fn prove_rv64_elf_gpt_mmap_zk(
         return Err(Rv64GptError::SettledRootMismatch);
     }
     let sem_seed = os_fresh_seed(SEED_DOM_SEMVM, caller_entropy)?;
-    let sem_proof = prog.prove_zk_with_mode(&sem_exec, profile, ZkPcsMode::Uniform, sem_seed)?;
+    let sem_proof = prog.prove(&sem_exec, &SemProveOptions::new(SemHidingPolicy::new(profile), sem_seed))?;
 
     // 4. Prove hiding `.zolean` certificate exporting `⊢ CertifiedMmapProofObj(dLo)` over `mmap_bus_commit48`:
     let zenv = build_certified_mmap_zolean_env(&mmap_proof_words8)?;
@@ -1888,7 +1889,7 @@ pub fn verify_rv64_elf_gpt_mmap_zk(
     }
 
     // 3. Verify Lean-emitted `rv64im_gpt_mmap.sembook` hiding `UniformPlan` proof:
-    prog.verify_zk_with_mode(&cert.sem_statement, profile, ZkPcsMode::Uniform, &cert.sem_proof)?;
+    prog.verify(&cert.sem_statement, &cert.sem_proof, &SemHidingPolicy::new(profile))?;
 
     // 4. Verify hiding `.zolean` proof-object certificate & exact 48-byte `DRGLINK/BUS/v1` match:
     if cert.zolean_mmap_cert.domain != ZoleanDomain::ZkLean
@@ -1940,7 +1941,7 @@ pub fn prove_static_lifted_bb_zk(
         return Err(Rv64GptError::CircuitTrapped(exec.statement.outcome));
     }
     let seed = os_fresh_seed(SEED_DOM_SEMVM, caller_entropy)?;
-    let proof = prog.prove_zk_with_mode(&exec, profile, ZkPcsMode::Uniform, seed)?;
+    let proof = prog.prove(&exec, &SemProveOptions::new(SemHidingPolicy::new(profile), seed))?;
     Ok((exec.statement, proof))
 }
 
@@ -2164,8 +2165,8 @@ mod tests {
         if std::env::var_os("RV64_PROFILE_OPENINGS").is_some() {
             prog.profile_rv64_openings(&exec);
         }
-        match prog.prove_zk_compact20(&exec, [0x67; 32]) {
-            Ok(proof) => prog.verify_zk_compact20(&exec.statement, &proof).unwrap(),
+        match prog.prove(&exec, &SemProveOptions::new(SemHidingPolicy::Compact20, [0x67; 32])) {
+            Ok(proof) => prog.verify(&exec.statement, &proof, &SemHidingPolicy::Compact20).unwrap(),
             Err(SemVmError::Prove(reason)) if reason == "zk commit: TableSize" => {
                 eprintln!("rv64im_gpt_mmap exceeds the Compact20 table");
             }
@@ -2202,7 +2203,7 @@ mod tests {
             .expect("static lifted basic block R_8 must prove in Standard128");
         let prove = start.elapsed();
         let start = std::time::Instant::now();
-        prog.verify_zk_with_mode(&stmt, BinZkProfile::Standard128, ZkPcsMode::Uniform, &proof)
+        prog.verify(&stmt, &proof, &SemHidingPolicy::new(BinZkProfile::Standard128))
             .expect("static lifted basic block R_8 must verify in Standard128");
 
         let verify = start.elapsed();
@@ -2214,14 +2215,14 @@ mod tests {
         let start = std::time::Instant::now();
         let exec = prog.execute(8, 5, 3, 16, [0; 4], vec![0; 4]).unwrap();
         assert_eq!(exec.statement, stmt);
-        let compact = prog.prove_zk_compact20(&exec, [0x51; 32]).unwrap();
+        let compact = prog.prove(&exec, &SemProveOptions::new(SemHidingPolicy::Compact20, [0x51; 32])).unwrap();
         let prove = start.elapsed();
         let start = std::time::Instant::now();
-        prog.verify_zk_compact20(&stmt, &compact).unwrap();
+        prog.verify(&stmt, &compact, &SemHidingPolicy::Compact20).unwrap();
         let verify = start.elapsed();
         let mut wrong = stmt.clone();
         wrong.settled_root[0] ^= 1;
-        assert!(prog.verify_zk_compact20(&wrong, &compact).is_err());
+        assert!(prog.verify(&wrong, &compact, &SemHidingPolicy::Compact20).is_err());
         assert!(compact.to_bytes().len() < proof.to_bytes().len());
         eprintln!(
             "rv64_static_lift Compact20 ops=8 prove={prove:.2?} verify={verify:.2?} sem_proof={}B of_which_opening={}B",

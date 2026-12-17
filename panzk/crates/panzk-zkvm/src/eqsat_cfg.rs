@@ -15,11 +15,10 @@ use std::sync::OnceLock;
 use std::time::Instant;
 
 use dsig_binfield::{BinDigest, BinZkProfile};
-use dsig_slab::zk::ZkPcsMode;
 
 #[cfg(test)]
 use crate::sem_vm::SemOutcome;
-use crate::sem_vm::{SemExecution, SemVmError, SemVmProgram, SemVmZkProof};
+use crate::sem_vm::{SemExecution, SemHidingPolicy, SemProveOptions, SemVmError, SemVmProgram, SemVmZkProof};
 
 /// Embedded Lean-emitted 20-region `@eqsat_cert` verifier book.
 pub const EQSAT_CERT_SEMBOOK: &[u8] = include_bytes!("../artifacts/eqsat_cfg/eqsat_cert.sembook");
@@ -153,18 +152,18 @@ pub fn prove_and_verify_zk_uniform(
     profile: BinZkProfile,
     seed: [u8; 32],
 ) -> Result<(SemVmZkProof, ZkBenchMetrics), SemVmError> {
-    let layout = prog.zk_layout_with_mode(exec, ZkPcsMode::Uniform)?;
+    let layout = prog.zk_layout(exec)?;
     let committed_data_bits = layout.committed_data_bits();
     let committed_vars = layout.committed_vars();
     let committed_pcs_bits = 1usize << committed_vars;
 
     let t0 = Instant::now();
-    let proof = prog.prove_zk_with_mode(exec, profile, ZkPcsMode::Uniform, seed)?;
+    let proof = prog.prove(exec, &SemProveOptions::new(SemHidingPolicy::new(profile), seed))?;
     let prove_ms = t0.elapsed().as_secs_f64() * 1000.0;
     let proof_bytes = proof.to_bytes().len();
 
     let t1 = Instant::now();
-    prog.verify_zk_with_mode(&exec.statement, profile, ZkPcsMode::Uniform, &proof)?;
+    prog.verify(&exec.statement, &proof, &SemHidingPolicy::new(profile))?;
     let verify_ms = t1.elapsed().as_secs_f64() * 1000.0;
 
     let mut zero_activation_regions = 0usize;

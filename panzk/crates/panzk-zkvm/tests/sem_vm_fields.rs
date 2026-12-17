@@ -9,7 +9,7 @@
 use dsig_binfield::{BinExt, BinTarget, BinZkProfile, GF2_64};
 use dsig_field::rng::XofRng;
 use dsig_field::sumcheck::reduce_round;
-use panzk_zkvm::sem_vm::{SemExecution, SemOutcome, SemVmError, SemVmProgram};
+use panzk_zkvm::sem_vm::{SemExecution, SemOutcome, SemVmError, SemVmProgram, SemAkitaPolicy, SemBinPcsPolicy, SemHidingPolicy, SemProveInput, SemProveOptions};
 
 fn rand_ext(rng: &mut XofRng) -> BinExt {
     BinExt([(); 5].map(|_| GF2_64(rng.next_u64())))
@@ -71,19 +71,19 @@ fn field_rows_sumcheck_rounds_native() {
 fn field_rows_round_trip_binpcs_and_akita() {
     let prog = SemVmProgram::embedded_sumcheck_rounds().unwrap();
     let exec = run(&prog, 8, rounds_arena(8, 2));
-    let p = prog.prove_binpcs(&exec, BinTarget::Classical128, [0x31; 32]).unwrap();
+    let p = prog.prove(&exec, &SemProveOptions::new(SemBinPcsPolicy::new(BinTarget::Classical128), [0x31; 32])).unwrap();
     assert_eq!(p.inner.fields.len(), 1);
-    prog.verify_binpcs(&exec.statement, BinTarget::Classical128, &p).unwrap();
-    let a = prog.prove_akita(&exec, [0x32; 32]).unwrap();
-    prog.verify_akita(&exec.statement, &a).unwrap();
+    prog.verify(&exec.statement, &p, &SemBinPcsPolicy::new(BinTarget::Classical128)).unwrap();
+    let a = prog.prove(&exec, &SemProveOptions::new(SemAkitaPolicy, [0x32; 32])).unwrap();
+    prog.verify(&exec.statement, &a, &SemAkitaPolicy).unwrap();
 }
 
 /// Prove a table with one bit of `word` of `lane` flipped, and return the coprocessor that rejects it.
 fn rejected_by(prog: &SemVmProgram, exec: &SemExecution, lane: usize, word: usize, bit: usize) -> String {
     let mut tbl = prog.assemble_plain_table(exec, false).unwrap();
     tbl.flip_region_word_bit(&prog.regions()[0], lane, word, bit);
-    let p = prog.prove_plain_table_binpcs(&exec.statement, tbl, BinTarget::Classical128, [0x33; 32]).unwrap();
-    match prog.verify_binpcs(&exec.statement, BinTarget::Classical128, &p) {
+    let p = prog.prove(SemProveInput::PlainTable { statement: &exec.statement, table: tbl }, &SemProveOptions::new(SemBinPcsPolicy::new(BinTarget::Classical128), [0x33; 32])).unwrap();
+    match prog.verify(&exec.statement, &p, &SemBinPcsPolicy::new(BinTarget::Classical128)) {
         Err(SemVmError::Rejected { coprocessor, .. }) => coprocessor,
         other => panic!("forged lane accepted or refused elsewhere: {other:?}"),
     }
@@ -118,7 +118,7 @@ fn cuts(prog: &SemVmProgram, tbl: &panzk_zkvm::sem_vm::SemPlainTable, k: usize) 
 fn commit_refuses(prog: &SemVmProgram, exec: &SemExecution, k: usize, lane: usize, word: usize, bit: usize) -> bool {
     let mut tbl = prog.assemble_plain_table(exec, false).unwrap();
     tbl.flip_region_word_bit(&prog.regions()[k], lane, word, bit);
-    let refused = prog.prove_plain_table_binpcs(&exec.statement, tbl, BinTarget::Classical128, [0x33; 32]);
+    let refused = prog.prove(SemProveInput::PlainTable { statement: &exec.statement, table: tbl }, &SemProveOptions::new(SemBinPcsPolicy::new(BinTarget::Classical128), [0x33; 32]));
     matches!(&refused, Err(SemVmError::Prove(e)) if e.contains("Padding"))
 }
 
@@ -162,8 +162,8 @@ fn words_outside_a_lanes_parts_have_no_commitment() {
                 free += 1;
                 let mut tbl = prog.assemble_plain_table(exec, false).unwrap();
                 tbl.flip_region_word_bit(r, 0, fb.body_words, 5);
-                let p = prog.prove_plain_table_binpcs(&exec.statement, tbl, BinTarget::Classical128, [0x35; 32]).unwrap();
-                prog.verify_binpcs(&exec.statement, BinTarget::Classical128, &p).unwrap();
+                let p = prog.prove(SemProveInput::PlainTable { statement: &exec.statement, table: tbl }, &SemProveOptions::new(SemBinPcsPolicy::new(BinTarget::Classical128), [0x35; 32])).unwrap();
+                prog.verify(&exec.statement, &p, &SemBinPcsPolicy::new(BinTarget::Classical128)).unwrap();
             }
         }
     }
@@ -215,28 +215,28 @@ fn field_rows_prove_verify_and_refuse_tamper_in_hiding_mode() {
     let prog = SemVmProgram::embedded_sumcheck_rounds().unwrap();
     let exec = run(&prog, 4, rounds_arena(4, 4));
     for profile in [BinZkProfile::Everyday80, BinZkProfile::Standard128] {
-        let proof = prog.prove_zk_with_fixed_seed_for_testing(&exec, profile, [0x34 ^ profile.id(); 32]).unwrap();
+        let proof = prog.prove(&exec, &SemProveOptions::with_fixed_seed_for_testing(SemHidingPolicy::new(profile), [0x34 ^ profile.id(); 32])).unwrap();
         assert_eq!(proof.fields.len(), 1);
-        prog.verify_zk(&exec.statement, profile, &proof).unwrap();
+        prog.verify(&exec.statement, &proof, &SemHidingPolicy::new(profile)).unwrap();
 
         let mut bad_fin = proof.clone();
         bad_fin.fields[0].tamper_for_test(|inner, _, _, _| inner.finals[0] += BinExt::ONE);
-        assert!(prog.verify_zk(&exec.statement, profile, &bad_fin).is_err());
+        assert!(prog.verify(&exec.statement, &bad_fin, &SemHidingPolicy::new(profile)).is_err());
 
         let mut bad_prod = proof;
         bad_prod.fields[0].tamper_for_test(|_, _, _, opened| opened[0] += BinExt::ONE);
-        assert!(prog.verify_zk(&exec.statement, profile, &bad_prod).is_err());
+        assert!(prog.verify(&exec.statement, &bad_prod, &SemHidingPolicy::new(profile)).is_err());
     }
 
     // Field rows + adjacent loop together in hiding mode (`SimdBinExtMulCo` + `AdjacentLinkCo`).
     let adj = SemVmProgram::embedded_sumcheck_rounds_adjacent().unwrap();
     let exec_adj = run(&adj, 4, rounds_arena(4, 5));
-    let proof_adj = adj.prove_zk_with_fixed_seed_for_testing(&exec_adj, BinZkProfile::Everyday80, [0x35; 32]).unwrap();
+    let proof_adj = adj.prove(&exec_adj, &SemProveOptions::with_fixed_seed_for_testing(SemHidingPolicy::new(BinZkProfile::Everyday80), [0x35; 32])).unwrap();
     assert_eq!(proof_adj.fields.len(), 1);
     assert!(proof_adj.adjacent.is_some());
-    adj.verify_zk(&exec_adj.statement, BinZkProfile::Everyday80, &proof_adj).unwrap();
+    adj.verify(&exec_adj.statement, &proof_adj, &SemHidingPolicy::new(BinZkProfile::Everyday80)).unwrap();
 
     let mut bad_adj = proof_adj;
     bad_adj.adjacent.as_mut().unwrap().tamper_for_test(|inner, _, _, _| inner.hosts[0].shift_vals[0] += BinExt::ONE);
-    assert!(adj.verify_zk(&exec_adj.statement, BinZkProfile::Everyday80, &bad_adj).is_err());
+    assert!(adj.verify(&exec_adj.statement, &bad_adj, &SemHidingPolicy::new(BinZkProfile::Everyday80)).is_err());
 }

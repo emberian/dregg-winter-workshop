@@ -81,7 +81,7 @@ use crate::residual_membrane::{
     CapturedMembrane, MembraneError, MembraneFillProof, MembraneFillStatement, ResidualCircuitVk,
     SemDslMembraneFillProof, SemDslMembraneFillStatement, SemDslMembraneVk,
     prove_membrane_fill_with_mode, verify_membrane_fill_with_mode,
-    verify_semdsl_membrane_fill_with_mode,
+    verify_semdsl_membrane_fill,
 };
 use crate::sem_vm::{SemOutcome, SemVmStatement, SemVmZkProof};
 use crate::wire::{MAX_WIRE_BYTES, WireError, WireReader, WireWriter};
@@ -705,6 +705,8 @@ impl SemBusPredicateDischarge {
                         fuel_out,
                         outcome,
                         settled_root,
+                        args: Vec::new(),
+                        outs: Vec::new(),
                     },
                     proof,
                     bus_schema,
@@ -752,6 +754,7 @@ impl SemBusPredicateDischarge {
         profile: BinZkProfile,
         mode: ZkPcsMode,
     ) -> Result<(), CoReceiptError> {
+        let ZkPcsMode::Uniform = mode;
         if let Some(req) = &pin.required_commit48 {
             if &self.commit48 != req {
                 return Err(CoReceiptError::SemBusPredicateRejected(
@@ -782,7 +785,7 @@ impl SemBusPredicateDischarge {
                         stmt.sem_statement.arg0
                     )));
                 }
-                verify_semdsl_membrane_fill_with_mode(vk, stmt, profile, mode, proof)?;
+                verify_semdsl_membrane_fill(vk, stmt, profile, proof)?;
                 Ok(())
             }
             (

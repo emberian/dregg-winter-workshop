@@ -102,6 +102,8 @@ fn wrap() {
         fuel_out: c.fuel_remaining,
         outcome: SemOutcome::Ok,
         settled_root: ts12([a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]]),
+        args: Vec::new(),
+        outs: Vec::new(),
     };
     let child = FixedPointChildInput::Leaf {
         program: leaf,

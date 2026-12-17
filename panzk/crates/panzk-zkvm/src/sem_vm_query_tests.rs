@@ -185,7 +185,7 @@ fn generated_kat(name: &str, bit_vars: usize, target: BinTarget, encoding: Openi
 }
 
 /// The `sem_vm` proof of `recursive_tree` depth `depth`, and the `BinPcs` opening inside it under
-/// `encoding` with its aligned 25-word `DuplexState` (`SemVmProgram::binpcs_opening_input_with_encoding`).
+/// `encoding` with its aligned 25-word `DuplexState` (`SemVmProgram::binpcs_opening_input`).
 fn tree_opening(depth: usize, encoding: OpeningEncoding) -> (dsig_binfield::pcs::BoundStatement, Kat, BinTranscript) {
     if depth == 13 && encoding == OpeningEncoding::Merged {
         let prog = SemVmProgram::embedded_recursive_tree().unwrap();
@@ -193,7 +193,7 @@ fn tree_opening(depth: usize, encoding: OpeningEncoding) -> (dsig_binfield::pcs:
         return checked_tree_opening(&prog, stmt, proof, encoding);
     }
     let (prog, e) = tree_run(depth);
-    let proof = prog.prove_binpcs_with_encoding(&e, BinTarget::Classical128, encoding, [0x5a; 32]).unwrap();
+    let proof = prog.prove(&e, &SemProveOptions::new(SemBinPcsPolicy::new(BinTarget::Classical128).with_encoding(encoding), [0x5a; 32])).unwrap();
     checked_tree_opening(&prog, &e.statement, &proof, encoding)
 }
 
@@ -203,7 +203,7 @@ fn merged_tree_child() -> &'static (SemVmStatement, SemVmBinPcsProof) {
     static CHILD: std::sync::OnceLock<(SemVmStatement, SemVmBinPcsProof)> = std::sync::OnceLock::new();
     CHILD.get_or_init(|| {
         let (child, e) = tree_run(13);
-        let proof = child.prove_binpcs_with_encoding(&e, BinTarget::Classical128, OpeningEncoding::Merged, [0x5a; 32]).unwrap();
+        let proof = child.prove(&e, &SemProveOptions::new(SemBinPcsPolicy::new(BinTarget::Classical128).with_encoding(OpeningEncoding::Merged), [0x5a; 32])).unwrap();
         (e.statement, proof)
     })
 }
@@ -214,7 +214,7 @@ fn checked_tree_opening(
     proof: &SemVmBinPcsProof,
     encoding: OpeningEncoding,
 ) -> (dsig_binfield::pcs::BoundStatement, Kat, BinTranscript) {
-    let (bound, claims, state) = prog.binpcs_opening_bound_with_encoding(stmt, BinTarget::Classical128, encoding, proof).unwrap();
+    let (bound, claims, state) = prog.binpcs_opening_bound(stmt, &SemBinPcsPolicy::new(BinTarget::Classical128).with_encoding(encoding), proof).unwrap();
     let t = BinTranscript::from_aligned_state(state);
     let k = kat_of(Vec::new(), bound.params(), &proof.opening.commitment.root, &claims, &proof.opening.pcs, Some(state));
     dsig_binfield::pcs::verify_bound(&bound, &proof.opening.commitment, &claims, &proof.opening.pcs, &mut t.clone()).unwrap();
@@ -703,12 +703,12 @@ fn query_phase_measure() {
         }
         let t0 = std::time::Instant::now();
         let b = snapshot();
-        let proof = r.prog.prove_binpcs(&e, BinTarget::Classical128, [0x5a; 32]).unwrap();
+        let proof = r.prog.prove(&e, &SemProveOptions::new(SemBinPcsPolicy::new(BinTarget::Classical128), [0x5a; 32])).unwrap();
         let tp = t0.elapsed().as_secs_f64() * 1e3;
         let ops_p = delta(b);
         let t1 = std::time::Instant::now();
         let b = snapshot();
-        r.prog.verify_binpcs(&e.statement, BinTarget::Classical128, &proof).unwrap();
+        r.prog.verify(&e.statement, &proof, &SemBinPcsPolicy::new(BinTarget::Classical128)).unwrap();
         let tv = t1.elapsed().as_secs_f64() * 1e3;
         let ops_v = delta(b);
         let pb = proof.to_bytes();
@@ -742,7 +742,7 @@ fn query_phase_carried_measure() {
     for sh in names.split(',').map(shape) {
         let (r, _, _) = honest(sh);
         let e = exec(&r.prog, lay_out(r.tx_arena.clone(), &r.qp, &r.adv));
-        let proof = r.prog.prove_binpcs(&e, BinTarget::Classical128, [0x5a; 32]).unwrap();
+        let proof = r.prog.prove(&e, &SemProveOptions::new(SemBinPcsPolicy::new(BinTarget::Classical128), [0x5a; 32])).unwrap();
         let trace_shape = &proof.trace_shape;
         let layout = r.prog.build_plain_layout(trace_shape).unwrap();
         let pcs_params = BinPcsParams::for_target(layout.committed_vars(), BinTarget::Classical128).unwrap();
@@ -818,9 +818,9 @@ fn query_phase_carried_measure() {
         let a_cb = snapshot();
         dsig_binfield::pcs::verify_bound(sv.bound_statement(), &proof.opening.commitment, &eager_open_claims, &proof.opening.pcs, &mut t).unwrap();
         let a_total = snapshot();
-        // Clean total eager run (verify_binpcs includes coprocessor construction; eager_prebuilt matches deferred setup).
+        // Clean total eager run (the eager verifier includes coprocessor construction; eager_prebuilt matches deferred setup).
         let b_clean = snapshot();
-        r.prog.verify_binpcs(&e.statement, BinTarget::Classical128, &proof).unwrap();
+        r.prog.verify(&e.statement, &proof, &SemBinPcsPolicy::new(BinTarget::Classical128)).unwrap();
         let a_clean = snapshot();
         let mut te = BinTranscript::new(PROTOCOL_BINPCS);
         let b_eager_pre = snapshot();
@@ -955,7 +955,7 @@ fn query_phase_carried_measure() {
             proof.inner.perm.as_ref().map_or(0, |p| p.to_bytes().len()),
         );
         println!(
-            "EAGER (verify_binpcs): extmul={} p12={}",
+            "EAGER (verify): extmul={} p12={}",
             a_clean[0] - b_clean[0],
             a_clean[5] - b_clean[5],
         );
@@ -1230,16 +1230,15 @@ fn recursive_opening_step_composes_prefix_vp_proof_and_statement_link() {
     let (r, _, _) = honest(&T13);
     let ve = exec(&r.prog, lay_out(r.tx_arena.clone(), &r.qp, &r.adv));
     assert_eq!(ve.statement.outcome, SemOutcome::Ok);
-    let vp_mode = SemOpeningMode::BinPcs(target);
-    let vp_proof = r.prog.prove(&ve, vp_mode, [0x77; 32]).unwrap();
+    let vp_policy = SemBinPcsPolicy::new(target);
+    let vp_proof = r.prog.prove(&ve, &SemProveOptions::new(vp_policy, [0x77; 32])).unwrap();
     let step = RecursiveOpeningStep {
         child_stmt,
-        child_target: target,
-        child_encoding: OpeningEncoding::Merged,
+        child_policy: SemBinPcsPolicy::new(target),
         child_proof,
         vp_book: &r.prog,
         vp_stmt: &ve.statement,
-        vp_mode,
+        vp_policy,
         vp_proof: &vp_proof,
     };
 
@@ -1279,17 +1278,21 @@ fn recursive_opening_step_composes_prefix_vp_proof_and_statement_link() {
         (BinZkProfile::Everyday80, 0x78u8),
         (BinZkProfile::Standard128, 0x79u8),
     ] {
-        let zk_mode = SemOpeningMode::Zk(profile);
-        let vp_zk_proof = r.prog.prove(&ve, zk_mode, [seed_b; 32]).unwrap();
-        r.prog.verify(&ve.statement, zk_mode, &vp_zk_proof).unwrap();
+        let zk_policy = SemHidingPolicy::new(profile);
+        let vp_zk_proof = r.prog.prove(&ve, &SemProveOptions::new(zk_policy, [seed_b; 32])).unwrap();
+        r.prog.verify(&ve.statement, &vp_zk_proof, &zk_policy).unwrap();
         let mut acc_zk_ok = CarriedMatrixAccumulator::new();
         let mut t_zk_ok = BinTranscript::new(b"parent-zk");
         let d_zk = child
             .verify_recursive_opening_step(
                 &RecursiveOpeningStep {
-                    vp_mode: zk_mode,
+                    child_stmt: step.child_stmt,
+                    child_policy: step.child_policy,
+                    child_proof: step.child_proof,
+                    vp_book: step.vp_book,
+                    vp_stmt: step.vp_stmt,
+                    vp_policy: zk_policy,
                     vp_proof: &vp_zk_proof,
-                    ..step
                 },
                 carried(&claims),
                 &mut acc_zk_ok,
@@ -1301,25 +1304,13 @@ fn recursive_opening_step_composes_prefix_vp_proof_and_statement_link() {
         acc_zk_ok.discard_on_error();
     }
 
-    let zk_mode = SemOpeningMode::Zk(BinZkProfile::Everyday80);
-    let mut acc_zk = CarriedMatrixAccumulator::new();
-    // A transparent proof handed in under the hiding mode is refused by the backend match.
-    assert!(child
-        .verify_recursive_opening_step(
-            &RecursiveOpeningStep { vp_mode: zk_mode, ..step },
-            CarriedMatrixAccumulator::new(),
-            &mut acc_zk,
-            &mut BinTranscript::new(b"parent"),
-        )
-        .is_err());
-
     // Parameter-pinning tooth: an honest `vpBook` compiled for mismatched `BinPcsParams`
     // (`T13_CANOPY`, same 27-bit Classical128 tree_run(13) program but `CanopyPaths` encoding)
     // settles a disjoint `paramsDigest`-pinned `settled_root` and is cryptographically rejected!
     let (r_can, _, _) = honest(&T13_CANOPY);
     let ve_can = exec(&r_can.prog, lay_out(r_can.tx_arena.clone(), &r_can.qp, &r_can.adv));
     assert_eq!(ve_can.statement.outcome, SemOutcome::Ok);
-    let vp_can_proof = r_can.prog.prove(&ve_can, vp_mode, [0x7A; 32]).unwrap();
+    let vp_can_proof = r_can.prog.prove(&ve_can, &SemProveOptions::new(vp_policy, [0x7A; 32])).unwrap();
     let mut acc_param = CarriedMatrixAccumulator::new();
     let err_param = child
         .verify_recursive_opening_step(
@@ -1351,9 +1342,9 @@ fn recursive_opening_step_composes_prefix_vp_proof_and_statement_link() {
 
     // 2. Each proof valid on its own, composed across different openings: refused by the link.
     let (child2, e2) = tree_run_with_pre(13, [9, 8, 7, 6]);
-    let child2_proof = child2.prove_binpcs_with_encoding(&e2, target, OpeningEncoding::Merged, [0x5a; 32]).unwrap();
-    child2.verify_binpcs(&e2.statement, target, &child2_proof).unwrap();
-    r.prog.verify(&ve.statement, vp_mode, &vp_proof).unwrap();
+    let child2_proof = child2.prove(&e2, &SemProveOptions::new(SemBinPcsPolicy::new(target).with_encoding(OpeningEncoding::Merged), [0x5a; 32])).unwrap();
+    child2.verify(&e2.statement, &child2_proof, &SemBinPcsPolicy::new(target)).unwrap();
+    r.prog.verify(&ve.statement, &vp_proof, &vp_policy).unwrap();
     let mut acc2 = CarriedMatrixAccumulator::new();
     let err = child2
         .verify_recursive_opening_step(

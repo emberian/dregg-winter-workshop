@@ -273,7 +273,7 @@ pub(crate) fn prepare(
         dsig_field::duplex::without_duplex_tap(|| {
             let profile = opening.profile;
             let start = std::time::Instant::now();
-            let proof = prog.prove_zk(&execution, profile, [67; 32]).unwrap();
+            let proof = prog.prove(&execution, &SemProveOptions::new(SemHidingPolicy::new(profile), [67; 32])).unwrap();
             let prove = start.elapsed();
             let dsig_slab::zk::ZkSlabOpening::Uniform(op) = &proof.opening;
             assert_eq!(op.batch.rounds.len(), n);
@@ -282,7 +282,7 @@ pub(crate) fn prepare(
             let decoded = SemVmZkProof::from_bytes(&bytes).unwrap();
             assert_eq!(decoded.to_bytes(), bytes);
             let start = std::time::Instant::now();
-            prog.verify_zk(&execution.statement, profile, &decoded)
+            prog.verify(&execution.statement, &decoded, &SemHidingPolicy::new(profile))
                 .unwrap();
             eprintln!(
                 "opening verifier proof={} B prove={prove:?} verify={:?}",
@@ -299,7 +299,7 @@ pub(crate) fn prepare(
             }
             let mut changed = execution.statement.clone();
             changed.settled_root[0] ^= 1;
-            assert!(prog.verify_zk(&changed, profile, &decoded).is_err());
+            assert!(prog.verify(&changed, &decoded, &SemHidingPolicy::new(profile)).is_err());
         });
     }
     if nested {
@@ -355,7 +355,7 @@ fn uniform_counter_child_opening() {
     let profile = crate::dag_pcd::DagPcdSecurityBudget::ZERO_LOSS_128_1M
         .node_zk_profile()
         .unwrap();
-    let proof = leaf.prove_zk(&exec, profile, [1; 32]).unwrap();
+    let proof = leaf.prove(&exec, &SemProveOptions::new(SemHidingPolicy::new(profile), [1; 32])).unwrap();
     let (result, _) = dsig_field::duplex::with_duplex_tap(|| {
         leaf.verify_zk_and_record(&exec.statement, profile, &proof)
     });

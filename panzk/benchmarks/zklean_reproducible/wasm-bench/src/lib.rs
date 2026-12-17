@@ -11,7 +11,7 @@ use std::sync::Mutex;
 use dsig_binfield::{BinDigest, BinTarget, BinZkProfile};
 use dsig_slab::zk::ZkSlabOpening;
 use panzk_zkvm::proof_compiler::{ProofCompiler, digest48_hex};
-use panzk_zkvm::sem_vm::{SemExecution, SemOutcome, SemVmProgram, SemVmZkProof};
+use panzk_zkvm::sem_vm::{SemExecution, SemOutcome, SemVmProgram, SemVmZkProof, SemHidingPolicy, SemProveOptions};
 use panzk_zkvm::zolean::{ZoleanCert, ZoleanProof, ZoleanWitness, zklean_semvm_program};
 use panzk_zkvm::zolean_export::{HolographicExportEnv, LeanExportFile, ZoleanDerivationCompiler};
 
@@ -331,7 +331,7 @@ pub extern "C" fn zk_prove_u64_futamura_semdsl(tier: u32, seed_byte: u32) -> i32
     let Some(fs) = guard.as_mut() else {
         return set_err("call zk_init_u64_futamura first");
     };
-    let pf = match fs.prog.prove_zk(&fs.exec, profile, [seed_byte as u8; 32]) {
+    let pf = match fs.prog.prove(&fs.exec, &SemProveOptions::new(SemHidingPolicy::new(profile), [seed_byte as u8; 32])) {
         Ok(p) => p,
         Err(e) => return set_err(format!("lane-partition prove_zk failed: {e:?}")),
     };
@@ -358,7 +358,7 @@ pub extern "C" fn zk_verify_u64_futamura_semdsl(tier: u32) -> i32 {
     let Some(pf) = SemVmZkProof::from_bytes(&fs.last_sem_proof) else {
         return set_err("SemVmZkProof::from_bytes failed");
     };
-    match fs.prog.verify_zk(&fs.exec.statement, profile, &pf) {
+    match fs.prog.verify(&fs.exec.statement, &pf, &SemHidingPolicy::new(profile)) {
         Ok(()) => 0,
         Err(e) => set_err(format!("lane-partition verify_zk failed: {e:?}")),
     }

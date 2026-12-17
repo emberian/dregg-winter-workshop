@@ -5,7 +5,7 @@
 //! fallback only. It does not prove the origin of the auction proceeds.
 use dsig_binfield::BinZkProfile;
 use dsig_solana_wire::pcs::SolanaSecurityTier;
-use panzk_zkvm::sem_vm::{SemOutcome, SemVmProgram, SemVmStatement, SemVmZkProof};
+use panzk_zkvm::sem_vm::{SemOutcome, SemVmProgram, SemVmStatement, SemVmZkProof, SemHidingPolicy, SemProveOptions};
 use std::sync::OnceLock;
 
 const BOOK: &[u8] = include_bytes!("reserve.sembook");
@@ -66,7 +66,7 @@ pub(super) fn prove(
     if exec.statement.outcome != SemOutcome::Ok {
         return Err("Bushel reserve debit refused".into());
     }
-    vm.prove_zk(&exec, profile()?, context)
+    vm.prove(&exec, &SemProveOptions::new(SemHidingPolicy::new(profile()?), context))
         .map(|proof| proof.to_bytes())
         .map_err(|e| format!("prove Bushel debit: {e:?}"))
 }
@@ -93,10 +93,12 @@ pub(super) fn verify(
         fuel_out: 0,
         outcome: SemOutcome::Ok,
         settled_root: [remaining, 0, 0, 0],
+        args: Vec::new(),
+        outs: Vec::new(),
     };
     let parsed = SemVmZkProof::from_bytes(proof).ok_or("invalid Bushel debit proof encoding")?;
     program()?
-        .verify_zk(&expected, profile()?, &parsed)
+        .verify(&expected, &parsed, &SemHidingPolicy::new(profile()?))
         .map_err(|e| format!("verify Bushel debit: {e:?}"))?;
     Ok(expected.ret0)
 }

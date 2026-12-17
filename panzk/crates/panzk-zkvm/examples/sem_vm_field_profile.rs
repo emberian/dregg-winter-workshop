@@ -18,7 +18,7 @@ use std::time::Instant;
 use dsig_binfield::{BinExt, BinTarget, GF2_64};
 use dsig_field::rng::XofRng;
 use dsig_field::sumcheck::reduce_round;
-use panzk_zkvm::sem_vm::SemVmProgram;
+use panzk_zkvm::sem_vm::{SemVmProgram, SemBinPcsPolicy, SemProveInput, SemProveOptions};
 
 /// `n` honest rounds: record `i` at cell `16 i` is `claim_i, p_i(0), p_i(X), r_i`, record `n` the
 /// final claim (the layout `sumcheckRoundSrc` reads).
@@ -54,10 +54,10 @@ fn main() {
         let assemble_ms = t_prove.elapsed().as_secs_f64() * 1e3;
         let layout = tbl.layout.clone();
         let proof =
-            prog.prove_plain_table_binpcs(&exec.statement, tbl, BinTarget::Classical128, [0x40; 32]).expect("prove");
+            prog.prove(SemProveInput::PlainTable { statement: &exec.statement, table: tbl }, &SemProveOptions::new(SemBinPcsPolicy::new(BinTarget::Classical128), [0x40; 32])).expect("prove");
         let prove_ms = t_prove.elapsed().as_secs_f64() * 1e3;
         let t_verify = Instant::now();
-        prog.verify_binpcs(&exec.statement, BinTarget::Classical128, &proof).expect("verify");
+        prog.verify(&exec.statement, &proof, &SemBinPcsPolicy::new(BinTarget::Classical128)).expect("verify");
         let verify_ms = t_verify.elapsed().as_secs_f64() * 1e3;
 
         let muls = n * rows_per_round;

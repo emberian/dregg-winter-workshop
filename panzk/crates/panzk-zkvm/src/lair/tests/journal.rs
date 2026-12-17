@@ -5,7 +5,7 @@ use crate::fixed_point_recursion::{
     journal::wrap,
 };
 use crate::lair::journal::JournalError;
-use crate::sem_vm::{HashSpongeKind, SemVmProgram};
+use crate::sem_vm::{HashSpongeKind, SemVmProgram, SemHidingPolicy, SemProveOptions};
 
 #[test]
 fn payment_fork_and_resume() {
@@ -67,7 +67,7 @@ fn exercise(recursive: bool) {
             call.statement(&program, before, root(after))
         );
         program
-            .prove_zk(&exec, policy.profile().unwrap(), [0; 32])
+            .prove(&exec, &SemProveOptions::new(SemHidingPolicy::new(policy.profile().unwrap()), [0; 32]))
             .unwrap()
     };
     let p1 = issue(genesis, first, mid);

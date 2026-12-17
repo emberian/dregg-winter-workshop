@@ -26,6 +26,7 @@ use dsig_binfield::{BinDigest, BinTarget, BinZkProfile};
 
 use crate::sem_vm::{
     SemExecution, SemOutcome, SemVmError, SemVmProgram, SemVmStatement, SemVmZkProof,
+    SemHidingPolicy, SemProveOptions,
 };
 use crate::zolean::{
     BusPortDir, DOM_EXPR_NODE, DOM_LVL_NODE, EMPTY_CTX_SENTINEL, HolographicEnv, UpgradeCode,
@@ -1763,7 +1764,7 @@ impl SpecializedPolicyZkCert {
         if exec.statement.outcome != SemOutcome::Ok || exec.statement.ret0 != 1 {
             return Err(ZoleanError::ExecutionTrapped(exec.statement.outcome));
         }
-        let pf = prog.prove_zk(&exec, profile, seed)?;
+        let pf = prog.prove(&exec, &SemProveOptions::new(SemHidingPolicy::new(profile), seed))?;
         Ok((
             Self {
                 book_digest: *prog.book_digest(),
@@ -1800,7 +1801,7 @@ impl SpecializedPolicyZkCert {
                 "specialized First-Futamura statement mismatch".into(),
             )));
         }
-        prog.verify_zk(&self.statement, profile, &self.proof)?;
+        prog.verify(&self.statement, &self.proof, &SemHidingPolicy::new(profile))?;
         Ok(())
     }
 }

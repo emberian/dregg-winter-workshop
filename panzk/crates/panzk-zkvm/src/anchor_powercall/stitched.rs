@@ -99,6 +99,8 @@ fn verify_from_pipe() {
                 &spec.egress,
                 &env,
             ),
+            args: Vec::new(),
+            outs: Vec::new(),
         };
         shards.push(MegacircuitShardProof {
             shard_index: spec.shard_index,

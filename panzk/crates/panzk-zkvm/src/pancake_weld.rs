@@ -31,6 +31,7 @@ use dsig_twist::{Init, Op as TwistOp, TwistError, TwistParams, TwistWitness, Ume
 use crate::sem_vm::{
     HashSpongeKind, SemExecution, SemOutcome, SemVmError, SemVmProgram, SemVmStatement,
     SemVmZkProof,
+    SemHidingPolicy, SemProveOptions,
 };
 use crate::zolean::{
     BusPortDir, EMPTY_CTX_SENTINEL, HolographicEnv, ZOLEAN_PROP_BUS_SCHEMA, ZoleanBusPort,
@@ -932,7 +933,7 @@ pub fn prove_pancake_cap_ring_weld(
     }
 
     let sem_seed = os_fresh_seed(SEED_DOMAIN_SEMVM, caller_entropy)?;
-    let sem_proof = prog.prove_zk_with_mode(&sem_exec, profile, ZkPcsMode::Uniform, sem_seed)?;
+    let sem_proof = prog.prove(&sem_exec, &SemProveOptions::new(SemHidingPolicy::new(profile), sem_seed))?;
 
     // 4. Prove linked hiding `.zolean` certificate deriving `⊢ CapRingSafetyInvariant(post_mem_root)`
     //    via `BusImportHyp` over the EXACT 48-byte `DRGLINK/BUS/v1` `bus_commit48`:
@@ -998,7 +999,7 @@ pub fn verify_pancake_cap_ring_weld(
     }
 
     // 3. Verify Lean-emitted `pancake_cap_ring.sembook` hiding `UniformPlan` proof:
-    prog.verify_zk_with_mode(&cert.sem_statement, profile, ZkPcsMode::Uniform, &cert.sem_proof)?;
+    prog.verify(&cert.sem_statement, &cert.sem_proof, &SemHidingPolicy::new(profile))?;
 
     // 4. Verify `.zolean` safety certificate and EXACT 48-byte `DRGLINK/BUS/v1` bus-port match:
     if cert.zolean_cert.domain != ZoleanDomain::ZkLean

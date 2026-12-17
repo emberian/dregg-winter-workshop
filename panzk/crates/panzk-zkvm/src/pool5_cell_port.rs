@@ -41,7 +41,7 @@ use crate::co_receipt::deltas_balanced;
 use crate::prefix_umem::{PrefixUmemError, VerifiedUmemTransition};
 use crate::residual_membrane::{
     SemDslMembraneFillProof, SemDslMembraneFillStatement, SemDslMembraneVk,
-    verify_semdsl_membrane_fill_with_mode,
+    verify_semdsl_membrane_fill,
 };
 
 mod snapshot;
@@ -1199,7 +1199,7 @@ impl UnifiedPool5CellLedger {
         match (&cell_rec.authority, &authorized_turn.auth_evidence) {
             (
                 CellAuthorityPolicy::SemVmBook(vk),
-                CellTurnAuthEvidence::SemVmBookProof { stmt, proof, profile, mode },
+                CellTurnAuthEvidence::SemVmBookProof { stmt, proof, profile, mode: ZkPcsMode::Uniform },
             ) => {
                 if stmt.vk_digest != vk.vk_digest || vk.bus_schema != SCHEMA_AUTHORIZED_CELL_TURN_V1 {
                     return Err(Pool5CellPortError::UnauthorizedCellTurn(
@@ -1214,7 +1214,7 @@ impl UnifiedPool5CellLedger {
                         "SemVmBook statement arguments do not bind AuthorizedCellTurn digest",
                     ));
                 }
-                verify_semdsl_membrane_fill_with_mode(vk, stmt, *profile, *mode, proof).map_err(
+                verify_semdsl_membrane_fill(vk, stmt, *profile, proof).map_err(
                     |_| {
                         Pool5CellPortError::UnauthorizedCellTurn(
                             "SemVmBook residual membrane proof verification failed",

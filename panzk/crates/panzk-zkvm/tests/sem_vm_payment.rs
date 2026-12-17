@@ -15,7 +15,7 @@
 
 use dsig_binfield::{BIN_DIGEST_BYTES, BIN_EXT_BYTES, BinZkProfile};
 use dsig_slab::zk::ZkSlabOpening;
-use panzk_zkvm::sem_vm::{HashSpongeKind, SemExecution, SemOutcome, SemVmProgram, SemVmStatement, SemVmZkProof};
+use panzk_zkvm::sem_vm::{HashSpongeKind, SemExecution, SemOutcome, SemVmProgram, SemVmStatement, SemVmZkProof, SemHidingPolicy, SemProveOptions};
 
 type Root = [u64; 4];
 const HASH: HashSpongeKind = HashSpongeKind::Keccak256;
@@ -127,6 +127,8 @@ fn statement(order: Order, before: Root, after: Root) -> SemVmStatement {
         fuel_out: 0,
         outcome: SemOutcome::Ok,
         settled_root: HASH.hash64([a, b, c, d, e, f, g, h]),
+        args: Vec::new(),
+        outs: Vec::new(),
     }
 }
 
@@ -134,7 +136,7 @@ fn verify(book: &SemVmProgram, before: Root, order: Order, receipt: &Receipt) ->
     let stmt = statement(order, before, receipt.next);
     let started = std::time::Instant::now();
     let proof = SemVmZkProof::from_bytes(&receipt.proof)?;
-    book.verify_zk(&stmt, PROFILE, &proof).ok()?;
+    book.verify(&stmt, &proof, &SemHidingPolicy::new(PROFILE)).ok()?;
     eprintln!(
         "default decode + verify {} B: {:?}",
         receipt.proof.len(),
@@ -147,7 +149,7 @@ fn prove(book: &SemVmProgram, exec: &SemExecution, next: Root, seed: u8) -> Rece
     let started = std::time::Instant::now();
     // Reproducible measurements only. The fixed seed is unsuitable for live privacy.
     let proof = book
-        .prove_zk_with_fixed_seed_for_testing(exec, PROFILE, [seed; 32])
+        .prove(exec, &SemProveOptions::with_fixed_seed_for_testing(SemHidingPolicy::new(PROFILE), [seed; 32]))
         .unwrap();
     eprint!("default {:?} ", started.elapsed());
     encode(exec, next, proof)
@@ -260,7 +262,7 @@ fn check_compact(before: Account, order: Order, default: &Receipt, seed: u8) -> 
     let exec = before.execute(&book, order, anchor);
     let started = std::time::Instant::now();
     let compact = book
-        .prove_zk_compact20_with_fixed_seed_for_testing(&exec, [seed; 32])
+        .prove(&exec, &SemProveOptions::with_fixed_seed_for_testing(SemHidingPolicy::Compact20, [seed; 32]))
         .unwrap();
     eprint!("compact20 {:?} ", started.elapsed());
     let compact = encode(&exec, default.next, compact);
@@ -270,7 +272,7 @@ fn check_compact(before: Account, order: Order, default: &Receipt, seed: u8) -> 
     let stmt = statement(order, anchor, compact.next);
     let started = std::time::Instant::now();
     let decoded = SemVmZkProof::from_bytes(&compact.proof).unwrap();
-    fresh.verify_zk_compact20(&stmt, &decoded).unwrap();
+    fresh.verify(&stmt, &decoded, &SemHidingPolicy::Compact20).unwrap();
     eprintln!(
         "compact20 decode + verify {} B: {:?}",
         compact.proof.len(),
@@ -278,9 +280,9 @@ fn check_compact(before: Account, order: Order, default: &Receipt, seed: u8) -> 
     );
     assert_eq!(verify(&fresh, anchor, order, &compact), None);
     let other = SemVmZkProof::from_bytes(&default.proof).unwrap();
-    assert!(fresh.verify_zk_compact20(&stmt, &other).is_err());
+    assert!(fresh.verify(&stmt, &other, &SemHidingPolicy::Compact20).is_err());
     let wrong_link = statement(order, compact.next, compact.next);
-    assert!(fresh.verify_zk_compact20(&wrong_link, &decoded).is_err());
+    assert!(fresh.verify(&wrong_link, &decoded, &SemHidingPolicy::Compact20).is_err());
     compact.proof.len()
 }
 
@@ -298,7 +300,7 @@ fn fallback_does_not_authenticate_the_initial_heap() {
     assert_eq!(exec.statement, expected);
     let receipt = prove(&book, &exec, new_balance.root(), 4);
     let proof = SemVmZkProof::from_bytes(&receipt.proof).unwrap();
-    book.verify_zk(&exec.statement, PROFILE, &proof).unwrap();
+    book.verify(&exec.statement, &proof, &SemHidingPolicy::new(PROFILE)).unwrap();
     assert_eq!(verify(&book, MID.root(), SECOND, &receipt), None);
 }
 

@@ -47,7 +47,7 @@ use panzk_zkvm::reflective_tactics::{
     prove_u64_roundtrip_forall_lrat_linked_zolean, reflective_tactics_program,
     verify_reflective_zk,
 };
-use panzk_zkvm::sem_vm::{SemExecution, SemOutcome, SemVmProgram};
+use panzk_zkvm::sem_vm::{SemExecution, SemOutcome, SemVmProgram, SemHidingPolicy, SemProveOptions};
 use panzk_zkvm::zolean::{ZoleanCert, ZoleanProof, ZoleanWitness, zklean_semvm_program};
 use panzk_zkvm::zolean_export::{
     CompiledZoleanDecl, ExportDecl, HolographicExportEnv, LeanExportFile, ZoleanDerivationCompiler,
@@ -591,14 +591,14 @@ fn run_regime2_futamura(skip_prove: bool, run_e80: bool) {
     for (label, profile, seed_base) in profiles {
         let ts0 = Instant::now();
         let sem_pf = fut_prog
-            .prove_zk_with_fixed_seed_for_testing(&exec_ok, profile, [seed_base; 32])
+            .prove(&exec_ok, &SemProveOptions::with_fixed_seed_for_testing(SemHidingPolicy::new(profile), [seed_base; 32]))
             .expect("prove the lane-partition run");
         let sem_prove_ms = ts0.elapsed().as_secs_f64() * 1e3;
         assert!(matches!(sem_pf.opening, ZkSlabOpening::Uniform(_)));
         let sem_bytes = sem_pf.to_bytes();
         let tsv0 = Instant::now();
         fut_prog
-            .verify_zk(&exec_ok.statement, profile, &sem_pf)
+            .verify(&exec_ok.statement, &sem_pf, &SemHidingPolicy::new(profile))
             .expect("verify the lane-partition run");
         let sem_ver_ms = tsv0.elapsed().as_secs_f64() * 1e3;
 

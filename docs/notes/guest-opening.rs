@@ -12,7 +12,7 @@ use dsig_binfield::{
 };
 use dsig_field::duplex::{DUPLEX_RATE, DuplexTap, with_duplex_tap};
 use dsig_slab::zk::{ZkSlabOpening, ZkUniformOpening};
-use panzk_zkvm::sem_vm::{HashSpongeKind::Keccak256, SemOutcome, SemVmProgram, SemVmZkProof};
+use panzk_zkvm::sem_vm::{HashSpongeKind::Keccak256, SemOutcome, SemVmProgram, SemVmZkProof, SemHidingPolicy, SemProveOptions};
 
 // Count actual restarts at the protocol header. The extra prover squeezes
 // include coprocessor self-checks and cannot be counted as retries.
@@ -118,7 +118,7 @@ pub fn main() {
     let mut fixed = None;
     let mut first = None;
     for exec in [&a, &b] {
-        let (proof, pt) = with_duplex_tap(|| book.prove_zk(exec, profile, [0; 32]).unwrap());
+        let (proof, pt) = with_duplex_tap(|| book.prove(exec, &SemProveOptions::new(SemHidingPolicy::new(profile), [0; 32])).unwrap());
         let bytes = proof.to_bytes();
         let proof = SemVmZkProof::from_bytes(&bytes).unwrap();
         let mut captured = None;

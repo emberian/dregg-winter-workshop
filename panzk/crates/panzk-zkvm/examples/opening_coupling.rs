@@ -8,7 +8,7 @@ use dsig_binfield::{
 };
 use dsig_field::duplex::{DUPLEX_RATE, DuplexTap, with_duplex_tap};
 use dsig_slab::zk::{ZkSlabOpening, ZkUniformOpening};
-use panzk_zkvm::sem_vm::{HashSpongeKind::Keccak256, SemOutcome, SemVmProgram};
+use panzk_zkvm::sem_vm::{HashSpongeKind::Keccak256, SemOutcome, SemVmProgram, SemHidingPolicy, SemProveOptions};
 
 fn root_words(root: &[u8; 48]) -> [u64; 6] {
     core::array::from_fn(|i| u64::from_le_bytes(root[8 * i..8 * i + 8].try_into().unwrap()))
@@ -119,8 +119,8 @@ fn probe(profile: BinZkProfile) {
     let mut proofs = Vec::new();
     let mut tapes = Vec::new();
     for exec in [&a, &b] {
-        let proof = book.prove_zk(exec, profile, [0; 32]).unwrap();
-        let (_, tape) = with_duplex_tap(|| book.verify_zk(&a.statement, profile, &proof).unwrap());
+        let proof = book.prove(exec, &SemProveOptions::new(SemHidingPolicy::new(profile), [0; 32])).unwrap();
+        let (_, tape) = with_duplex_tap(|| book.verify(&a.statement, &proof, &SemHidingPolicy::new(profile)).unwrap());
         proofs.push(proof);
         tapes.push(tape);
     }

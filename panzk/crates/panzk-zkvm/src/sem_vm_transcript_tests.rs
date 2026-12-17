@@ -653,7 +653,7 @@ fn transcript_measure() {
         }
         let t0 = std::time::Instant::now();
         let b = snapshot();
-        let proof = prog.prove_binpcs(&e, BinTarget::Classical128, [0x5a; 32]).unwrap();
+        let proof = prog.prove(&e, &SemProveOptions::new(SemBinPcsPolicy::new(BinTarget::Classical128), [0x5a; 32])).unwrap();
         let tp = t0.elapsed().as_secs_f64() * 1e3;
         let ops_p = delta(b);
         let i = &proof.inner;
@@ -674,7 +674,7 @@ fn transcript_measure() {
         );
         let t1 = std::time::Instant::now();
         let b = snapshot();
-        prog.verify_binpcs(&e.statement, BinTarget::Classical128, &proof).unwrap();
+        prog.verify(&e.statement, &proof, &SemBinPcsPolicy::new(BinTarget::Classical128)).unwrap();
         let tv = t1.elapsed().as_secs_f64() * 1e3;
         println!("prove ops: {ops_p}");
         println!("verify ops: {}", delta(b));

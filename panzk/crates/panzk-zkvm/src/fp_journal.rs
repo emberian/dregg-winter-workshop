@@ -43,6 +43,8 @@ fn input() -> (SemVmStatement, SemVmZkProof) {
         fuel_out: w(9),
         outcome: SemOutcome::Ok,
         settled_root: core::array::from_fn(|i| w(11 + i)),
+        args: Vec::new(),
+        outs: Vec::new(),
     };
     let bytes = item("svz");
     let proof = SemVmZkProof::from_bytes(&bytes).expect("canonical SemVM proof");
