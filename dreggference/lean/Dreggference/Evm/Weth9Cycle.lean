@@ -28,11 +28,19 @@ open PanZk.Zkvm.CycleCounter (Word value)
 open PanZk.Zkvm.CycleSound
 set_option autoImplicit false
 
+/-- A slab multiplication row as a word-circuit multiplication row (the same linear forms). -/
+def slabMulToWord (r : SlabMul64Row) : IntMul64Row :=
+  ⟨slabLinToWord r.lhs, slabLinToWord r.rhs, slabLinToWord r.lo, slabLinToWord r.hi⟩
+
+theorem slabMulToWord_sat_iff (r : SlabMul64Row) (w : Nat → BitVec 64) :
+    (slabMulToWord r).Sat w ↔ r.Sat w := by
+  simp only [IntMul64Row.Sat, SlabMul64Row.Sat, slabMulToWord, slabLinToWord_eval]
+
 /-- A slab circuit's rows as the word circuit a cycle registers (`WPRG`, the same wire tags),
 with `inputWords` declared inputs and a four-word state out at word 4. -/
 def stepCircuit (c : SlabCircuit) (inputWords : Nat) : WordCircuit :=
   { numWords := c.numWords, inputWords := inputWords, outputOffset := 4, outputWords := 4,
-    andRows := c.andRows.map slabRowToWord, mulRows := [] }
+    andRows := c.andRows.map slabRowToWord, mulRows := c.mulRows.map slabMulToWord }
 
 /-- The ports of a transaction step: state root before, state root after, the sixteen call
 words and the four words of the gas the call starts with. This is `work::Ports` as the test
@@ -52,9 +60,10 @@ theorem relation_tx (UA UB : TrieKey.UpdateK) (AU : AcctUpdate)
   obtain ⟨w, sat, _, rfl, rfl, rfl⟩ := h
   have hrows : ∀ r ∈ (txCircuit UA UB AU).andRows, r.Sat w := fun r hr =>
     (slabRowToWord_sat_iff r w).1 (sat.1 _ (List.mem_map_of_mem hr))
+  have hmuls : ∀ r ∈ (txCircuit UA UB AU).mulRows, r.Sat w := fun r hr =>
+    (slabMulToWord_sat_iff r w).1 (sat.2 _ (List.mem_map_of_mem hr))
   have hsat : (txCircuit UA UB AU).Sat ((txCircuit UA UB AU).pubIoWords.map w) w :=
-    (sat_iff_pubIo _ _ w).2 ⟨rfl, fun r hr => hrows r hr,
-      fun r (hr : r ∈ ([] : List SlabMul64Row)) => absurd hr List.not_mem_nil,
+    (sat_iff_pubIo _ _ w).2 ⟨rfl, fun r hr => hrows r hr, hmuls,
       fun rd (hr : rd ∈ ([] : List ShoutReadRow)) => absurd hr List.not_mem_nil⟩
   have hpub := (txM_sound w UA UB AU hUA hUB hAU).pub_map SlabSt.empty
   rw [show (SlabSt.empty.pubIoRev.reverse).map w = [] from rfl, List.nil_append] at hpub

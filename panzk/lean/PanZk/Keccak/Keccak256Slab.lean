@@ -315,7 +315,7 @@ def keccak256SlotsW {n : Nat} (bases : List Nat) (pfx : List UInt8) (msg : WVec 
     let rows := spongeRows pfx msg.indices (k256Last (pfx.length + 8 * n)) 0 none bases
     let out : WVec 4 := ⟨allocRangeWords (outBase bases) 4, allocRangeWords_length _ 4⟩
     (out, { s with rowsRev := rows.reverse ++ s.rowsRev }),
-   fun _ => ⟨Nat.le_refl _, fun _ h => List.mem_append_right _ h, ⟨[], by simp⟩⟩⟩
+   fun _ => ⟨Nat.le_refl _, fun _ h => List.mem_append_right _ h, ⟨[], by simp⟩, fun _ h => h⟩⟩
 
 @[simp] theorem keccak256SlotsW_pubIoRev {n : Nat} (bases : List Nat) (pfx : List UInt8)
     (msg : WVec n) (s : SlabSt) :
@@ -329,7 +329,7 @@ theorem keccak256PortsW_sound (w : Nat → BitVec 64) {n : Nat} (bases : List Na
       (fun out => out.vals w = keccak256Words (pfx ++ (msg.vals w).flatMap le8)) := ⟨by
   intro s hsat
   have hrows : ∀ r ∈ spongeRows pfx msg.indices (k256Last (pfx.length + 8 * n)) 0 none bases,
-      r.Sat w := fun r hr => hsat r (List.mem_append_left _ (List.mem_reverse.mpr hr))
+      r.Sat w := fun r hr => hsat.1 r (List.mem_append_left _ (List.mem_reverse.mpr hr))
   have hmlen : (pfx ++ (msg.vals w).flatMap le8).length = pfx.length + 8 * n := by
     rw [List.length_append, flatMap_le8_length, msg.vals_length]
   have hpad : k256Pad (pfx ++ (msg.vals w).flatMap le8) =
@@ -374,7 +374,7 @@ def allocKeccakFSlots (nb : Nat) : SlabM (List Nat) :=
     let bases := (List.range nb).map (fun i => s.nextWord + 625 * i)
     (bases, { s with nextWord := s.nextWord + 625 * nb,
                      rowsRev := (bases.flatMap emitKeccakF).reverse ++ s.rowsRev }),
-   fun _ => ⟨by dsimp only; omega, fun _ h => List.mem_append_right _ h, ⟨[], by simp⟩⟩⟩
+   fun _ => ⟨by dsimp only; omega, fun _ h => List.mem_append_right _ h, ⟨[], by simp⟩, fun _ h => h⟩⟩
 
 @[simp] theorem allocKeccakFSlots_pubIoRev (nb : Nat) (s : SlabSt) :
     ((allocKeccakFSlots nb).run s).2.pubIoRev = s.pubIoRev := rfl
@@ -383,7 +383,7 @@ theorem allocKeccakFSlots_sound (w : Nat → BitVec 64) (nb : Nat) :
     SlabSound w (allocKeccakFSlots nb)
       (fun bases => bases.length = nb ∧ ∀ b ∈ bases, PermOk w b) := ⟨by
   intro s hsat
-  refine ⟨by simp [allocKeccakFSlots], fun b hb r hr => hsat r ?_⟩
+  refine ⟨by simp [allocKeccakFSlots], fun b hb r hr => hsat.1 r ?_⟩
   exact List.mem_append_left _ (List.mem_reverse.mpr (List.mem_flatMap.2 ⟨b, hb, hr⟩))⟩
 
 /-- `KECCAK256(pfx ++ LE(msg))` with freshly allocated slots (`625` words and `625` rows per rate
