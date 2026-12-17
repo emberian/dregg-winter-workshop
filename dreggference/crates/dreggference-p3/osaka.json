@@ -301,6 +301,105 @@
           }
         }
       }
+    },
+    {
+      "wallet": "ST, Node Wasm, ExitP opening of 2^15-word shares folded 6 then 4",
+      "date": "2026-12-17",
+      "funding": {
+        "deposit": 154486,
+        "transfer": 11366205,
+        "laterDeposit": 88262
+      },
+      "paymentWei": 739,
+      "remainingWei": 271,
+      "matchingStatementBytes": 352,
+      "walletTiming": {
+        "sendAction": {
+          "wallMs": 57862,
+          "memoryBytes": 814481408,
+          "threadHighWater": 1
+        },
+        "s03Proof": {
+          "wallMs": 33288,
+          "memoryBytes": 814481408,
+          "threadHighWater": 1
+        },
+        "exitProofAfterS03": {
+          "wallMs": 31372,
+          "memoryBytes": 814481408,
+          "threadHighWater": 1
+        },
+        "exitAction": {
+          "wallMs": 28559,
+          "memoryBytes": 314703872,
+          "threadHighWater": 1
+        }
+      },
+      "withdrawals": {
+        "s03": {
+          "gas": 11126788,
+          "calldataBytes": 64228,
+          "intrinsic": 1042672,
+          "floor": 2575180,
+          "inclusiveCalls": {
+            "vault": 105302,
+            "air": 4933710,
+            "regular": 733083,
+            "ordinary": 3538972,
+            "book": 8724,
+            "pcs": 5008495,
+            "transcript": 235948,
+            "ring": 1852925,
+            "merkle": 424190,
+            "fold": 1556843,
+            "constraints": 1123978,
+            "callback": 816,
+            "payout": 0
+          }
+        },
+        "exitP": {
+          "gas": 9667821,
+          "calldataBytes": 52996,
+          "intrinsic": 862576,
+          "floor": 2124940,
+          "inclusiveCalls": {
+            "vault": 105302,
+            "exit_air": 3503876,
+            "exit_regular": 1215632,
+            "exit_ordinary": 1672185,
+            "exit_book": 3688,
+            "exit_pcs": 5164161,
+            "exit_transcript": 233577,
+            "exit_ring": 1828954,
+            "exit_merkle": 263276,
+            "exit_fold": 2029542,
+            "exit_constraints": 998509,
+            "callback": 816,
+            "payout": 0
+          }
+        },
+        "exitWalletAction": {
+          "gas": 9669273,
+          "calldataBytes": 53060,
+          "intrinsic": 863372,
+          "floor": 2126930,
+          "inclusiveCalls": {
+            "vault": 105302,
+            "exit_air": 3503876,
+            "exit_regular": 1215632,
+            "exit_ordinary": 1672185,
+            "exit_book": 3688,
+            "exit_pcs": 5164791,
+            "exit_transcript": 233577,
+            "exit_ring": 1828954,
+            "exit_merkle": 263883,
+            "exit_fold": 2029542,
+            "exit_constraints": 998509,
+            "callback": 816,
+            "payout": 0
+          }
+        }
+      }
     }
   ]
 }
