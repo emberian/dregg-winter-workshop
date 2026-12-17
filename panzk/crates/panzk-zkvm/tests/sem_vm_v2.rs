@@ -11,7 +11,7 @@
 //! 4. Provable `OutOfFuel` atomic state revert (`settled_root == pre_root`) + falsifiers rejecting
 //!    forged `settled_root != pre_root` or fabricated `Ok` without fuel.
 //! 5. Adversarial falsifiers (forged return value, corrupted `SelfShoutCo` cons
-//!    read, forged lazy Merkle sibling) + compressed `SlabAkitaProof` (< 64 KiB) roundtrip &
+//!    read, forged lazy Merkle sibling) + compressed `SlabOuterLabProof` (< 64 KiB) roundtrip &
 //!    size comparison vs `BinPcs` + hiding `ZkSlabProver` execution!
 
 #![deny(warnings)]
@@ -19,9 +19,9 @@
 use dsig_binfield::{BinTarget, BinZkProfile};
 use panzk_zkvm::sem_vm::{
     ArenaShape, CondSClkEnvelope, EnvelopeBucket, HashSpongeKind,
-    SEM_AKITA_PROOF_MAGIC, SEM_BINPCS_PROOF_MAGIC,
-    SemAkitaPolicy, SemBinPcsPolicy, SemHidingPolicy, SemOutcome, SemProveInput, SemProveOptions,
-    SemVmAkitaProof, SemVmBinPcsProof, SemVmProgram,
+    SEM_OUTERLAB_PROOF_MAGIC, SEM_BINPCS_PROOF_MAGIC,
+    SemOuterLabPolicy, SemBinPcsPolicy, SemHidingPolicy, SemOutcome, SemProveInput, SemProveOptions,
+    SemVmOuterLabProof, SemVmBinPcsProof, SemVmProgram,
 };
 
 // ================================================================================================
@@ -344,11 +344,11 @@ fn scenario4_provable_out_of_fuel_atomic_state_revert_and_falsifiers() {
 }
 
 // ================================================================================================
-// Scenario 5: Adversarial Falsifiers + SlabAkitaProof Compression + Hiding ZK Mode
+// Scenario 5: Adversarial Falsifiers + SlabOuterLabProof Compression + Hiding ZK Mode
 // ================================================================================================
 
 #[test]
-fn scenario5_adversarial_falsifiers_akita_compression_and_hiding_zk() {
+fn scenario5_adversarial_falsifiers_outerlab_compression_and_hiding_zk() {
     // --- Part A: Adversarial falsifiers on the call link, the arena pointer link, and Lazy Merkle DAG ---
     let tree_prog = build_recursive_tree_program();
     let mut tree_arena = Vec::new();
@@ -455,15 +455,15 @@ fn scenario5_adversarial_falsifiers_akita_compression_and_hiding_zk() {
         );
     }
 
-    // --- Part B: Compressed `SlabAkitaProof` roundtrip & < BinPcs opening size ---
-    // The BinPcs opening grows with the table and Akita's barely does, so whether Akita compresses
+    // --- Part B: Compressed `SlabOuterLabProof` roundtrip & < BinPcs opening size ---
+    // The BinPcs opening grows with the table and OuterLab71's barely does, so whether OuterLab71 compresses
     // is a property of the table size. Measured with the plan-table openings (2026-12-11), BinPcs
-    // (Qrom128) against Akita: 24,078 / 40,952 B at 2^16 bits (4 steps), 40,302 / 46,633 at 2^17,
+    // (Qrom128) against OuterLab71: 24,078 / 40,952 B at 2^16 bits (4 steps), 40,302 / 46,633 at 2^17,
     // 68,208 / 51,834 at 2^18, 104,144 / 57,965 at 2^19 (32 steps), 143,598 / 62,798 at 2^20. Below
     // about 2^18 bits plain BinPcs is the smaller proof, so this part proves a 32-step path.
-    // Since the affine fold (2026-12-11, 51e5dbbd) BinPcs is smaller again: 63,022 B against Akita's
+    // Since the affine fold (2026-12-11, 51e5dbbd) BinPcs is smaller again: 63,022 B against OuterLab71's
     // 51,859 B on this path (1.22x). The ratio is a measurement that moves with the opening, so the
-    // assertion below is only that Akita is the smaller one here.
+    // assertion below is only that OuterLab71 is the smaller one here.
     let mut b_arena = Vec::new();
     let b_steps: Vec<(bool, [u64; 4])> = (0..32)
         .map(|d| ((d & 1) == 0, [70 + d as u64, 80 + d as u64, 90 + d as u64, 110 + d as u64]))
@@ -479,40 +479,40 @@ fn scenario5_adversarial_falsifiers_akita_compression_and_hiding_zk() {
         .unwrap();
     let binpcs_open_bytes = binpcs_proof.opening.to_bytes().len();
 
-    let akita_proof = merkle_prog.prove(&b_exec, &SemProveOptions::new(SemAkitaPolicy, [0x54; 32])).unwrap();
-    let akita_params = merkle_prog.akita_params(&akita_proof.trace_shape).unwrap();
-    let akita_open_bytes = akita_proof.opening.to_bytes(&akita_params).len();
-    let akita_wire = akita_proof.to_bytes(&akita_params);
-    assert_eq!(&akita_wire[..4], &SEM_AKITA_PROOF_MAGIC);
+    let outerlab_proof = merkle_prog.prove(&b_exec, &SemProveOptions::new(SemOuterLabPolicy, [0x54; 32])).unwrap();
+    let outerlab_params = merkle_prog.outerlab_params(&outerlab_proof.trace_shape).unwrap();
+    let outerlab_open_bytes = outerlab_proof.opening.to_bytes(&outerlab_params).len();
+    let outerlab_wire = outerlab_proof.to_bytes(&outerlab_params);
+    assert_eq!(&outerlab_wire[..4], &SEM_OUTERLAB_PROOF_MAGIC);
 
-    let sizes = akita_proof.opening.bytes(&akita_params);
+    let sizes = outerlab_proof.opening.bytes(&outerlab_params);
     eprintln!(
-        "Semantic zkVM v2 Merkle DAG opening (bit_vars={}): SlabAkitaProof = {} B ({:.2} KiB, {sizes:?}) vs BinPcs(Qrom128) = {} B ({:.2} KiB) => {:.2}x smaller",
-        akita_params.bit_vars,
-        akita_open_bytes,
-        akita_open_bytes as f64 / 1024.0,
+        "Semantic zkVM v2 Merkle DAG opening (bit_vars={}): SlabOuterLabProof = {} B ({:.2} KiB, {sizes:?}) vs BinPcs(Qrom128) = {} B ({:.2} KiB) => {:.2}x smaller",
+        outerlab_params.bit_vars,
+        outerlab_open_bytes,
+        outerlab_open_bytes as f64 / 1024.0,
         binpcs_open_bytes,
         binpcs_open_bytes as f64 / 1024.0,
-        binpcs_open_bytes as f64 / akita_open_bytes as f64
+        binpcs_open_bytes as f64 / outerlab_open_bytes as f64
     );
     assert!(
-        akita_open_bytes < binpcs_open_bytes,
-        "SlabAkitaProof opening ({akita_open_bytes} B) must be smaller than BinPcs ({binpcs_open_bytes} B)"
+        outerlab_open_bytes < binpcs_open_bytes,
+        "SlabOuterLabProof opening ({outerlab_open_bytes} B) must be smaller than BinPcs ({binpcs_open_bytes} B)"
     );
     assert!(
-        akita_open_bytes < 64 * 1024,
-        "SlabAkitaProof opening ({akita_open_bytes} B) must stay < 64 KiB ({sizes:?})"
+        outerlab_open_bytes < 64 * 1024,
+        "SlabOuterLabProof opening ({outerlab_open_bytes} B) must stay < 64 KiB ({sizes:?})"
     );
 
-    let akita_dec = SemVmAkitaProof::from_bytes(&merkle_prog, &akita_wire).unwrap();
-    assert_eq!(akita_dec, akita_proof);
-    assert!(SemVmAkitaProof::from_bytes(&merkle_prog, &akita_wire[..akita_wire.len() - 1]).is_none());
-    merkle_prog.verify(&b_exec.statement, &akita_dec, &SemAkitaPolicy).unwrap();
+    let outerlab_dec = SemVmOuterLabProof::from_bytes(&merkle_prog, &outerlab_wire).unwrap();
+    assert_eq!(outerlab_dec, outerlab_proof);
+    assert!(SemVmOuterLabProof::from_bytes(&merkle_prog, &outerlab_wire[..outerlab_wire.len() - 1]).is_none());
+    merkle_prog.verify(&b_exec.statement, &outerlab_dec, &SemOuterLabPolicy).unwrap();
 
-    // Wrong statement rejected by Akita verifier.
+    // Wrong statement rejected by OuterLab71 verifier.
     let mut bad_m_stmt = b_exec.statement.clone();
     bad_m_stmt.settled_root[0] ^= 1;
-    assert!(merkle_prog.verify(&bad_m_stmt, &akita_dec, &SemAkitaPolicy).is_err());
+    assert!(merkle_prog.verify(&bad_m_stmt, &outerlab_dec, &SemOuterLabPolicy).is_err());
 
     // --- Part C: Hiding Zero-Knowledge Mode (word rows + `PointerLinkCo` via `run_hidden`) ---
     // 1. Recursive ADT tree evaluator in Hiding ZK mode!
@@ -548,18 +548,18 @@ fn scenario5_adversarial_falsifiers_akita_compression_and_hiding_zk() {
         .unwrap();
     assert!(zk_merkle.byte_len() > 0);
 
-    // Also verify Akita opening on the recursive ADT tree evaluator (smaller bit_vars!) and
+    // Also verify OuterLab71 opening on the recursive ADT tree evaluator (smaller bit_vars!) and
     // test verifier-side rejection of a mutated ChannelProof / SelfShoutProof / SpongeProof.
-    let tree_akita = tree_prog.prove(&tree_exec, &SemProveOptions::new(SemAkitaPolicy, [0x57; 32])).unwrap();
-    let tree_akita_params = tree_prog.akita_params(&tree_akita.trace_shape).unwrap();
-    let tree_akita_bytes = tree_akita.opening.to_bytes(&tree_akita_params).len();
+    let tree_outerlab = tree_prog.prove(&tree_exec, &SemProveOptions::new(SemOuterLabPolicy, [0x57; 32])).unwrap();
+    let tree_outerlab_params = tree_prog.outerlab_params(&tree_outerlab.trace_shape).unwrap();
+    let tree_outerlab_bytes = tree_outerlab.opening.to_bytes(&tree_outerlab_params).len();
     eprintln!(
-        "Semantic zkVM v2 Recursive ADT tree opening (bit_vars={}): SlabAkitaProof = {} B ({:.2} KiB)",
-        tree_akita_params.bit_vars,
-        tree_akita_bytes,
-        tree_akita_bytes as f64 / 1024.0
+        "Semantic zkVM v2 Recursive ADT tree opening (bit_vars={}): SlabOuterLabProof = {} B ({:.2} KiB)",
+        tree_outerlab_params.bit_vars,
+        tree_outerlab_bytes,
+        tree_outerlab_bytes as f64 / 1024.0
     );
-    tree_prog.verify(&tree_exec.statement, &tree_akita, &SemAkitaPolicy).unwrap();
+    tree_prog.verify(&tree_exec.statement, &tree_outerlab, &SemOuterLabPolicy).unwrap();
 
     // Mutate a valid BinPcs proof's call/return link and confirm verifier rejects!
     let mut bad_chan_proof = binpcs_proof.clone();
@@ -590,7 +590,7 @@ fn scenario5_adversarial_falsifiers_akita_compression_and_hiding_zk() {
 }
 
 #[test]
-fn trap_outcome_triggers_atomic_state_revert_across_binpcs_and_akita() {
+fn trap_outcome_triggers_atomic_state_revert_across_binpcs_and_outerlab() {
     // Lean-authored region R_0 traps when `arg0 == 0xBAD`, else returns `arg0 + 1`.
     let prog = SemVmProgram::embedded_guarded_trap().unwrap();
     let pre_root = [0xDEAD, 0xBEEF, 0xCAFE, 0xBABE];
@@ -605,16 +605,16 @@ fn trap_outcome_triggers_atomic_state_revert_across_binpcs_and_akita() {
     let p_bin = prog.prove(&exec_trap, &SemProveOptions::new(binpcs, [0x61; 32])).unwrap();
     prog.verify(&exec_trap.statement, &p_bin, &binpcs).unwrap();
 
-    let p_akita = prog.prove(&exec_trap, &SemProveOptions::new(SemAkitaPolicy, [0x62; 32])).unwrap();
-    prog.verify(&exec_trap.statement, &p_akita, &SemAkitaPolicy).unwrap();
+    let p_outerlab = prog.prove(&exec_trap, &SemProveOptions::new(SemOuterLabPolicy, [0x62; 32])).unwrap();
+    prog.verify(&exec_trap.statement, &p_outerlab, &SemOuterLabPolicy).unwrap();
 
     // Non-trapping run settles `settled_root == [arg0 + 1, 0, 0, 0]`.
     let exec_ok = prog.execute(0, 41, 0, 20, pre_root, vec![]).unwrap();
     assert_eq!(exec_ok.statement.outcome, SemOutcome::Ok);
     assert_eq!(exec_ok.statement.ret0, 42);
     assert_eq!(exec_ok.statement.settled_root, [42, 0, 0, 0]);
-    let p_ok = prog.prove(&exec_ok, &SemProveOptions::new(SemAkitaPolicy, [0x63; 32])).unwrap();
-    prog.verify(&exec_ok.statement, &p_ok, &SemAkitaPolicy).unwrap();
+    let p_ok = prog.prove(&exec_ok, &SemProveOptions::new(SemOuterLabPolicy, [0x63; 32])).unwrap();
+    prog.verify(&exec_ok.statement, &p_ok, &SemOuterLabPolicy).unwrap();
 }
 
 #[test]
@@ -639,7 +639,7 @@ fn scenario6_skewed_multi_region_ragged_sumcheck_benchmark_and_falsifiers() {
     assert_eq!(exec.statement.outcome, SemOutcome::Ok);
     assert_eq!(exec.activation_counts, vec![1, 4, 16, 64, 256, 0]);
 
-    // End-to-end `BinPcs` & `Akita` roundtrip on the skewed 5-active-region execution!
+    // End-to-end `BinPcs` & `OuterLab71` roundtrip on the skewed 5-active-region execution!
     let binpcs_proof = prog.prove(&exec, &SemProveOptions::new(SemBinPcsPolicy::new(BinTarget::Qrom128), [0x71; 32])).unwrap();
     assert_eq!(
         binpcs_proof.trace_shape.region_lane_vars,
@@ -656,12 +656,12 @@ fn scenario6_skewed_multi_region_ragged_sumcheck_benchmark_and_falsifiers() {
     assert_eq!(binpcs_dec, binpcs_proof);
     prog.verify(&exec.statement, &binpcs_dec, &SemBinPcsPolicy::new(BinTarget::Qrom128)).unwrap();
 
-    let akita_proof = prog.prove(&exec, &SemProveOptions::new(SemAkitaPolicy, [0x72; 32])).unwrap();
-    let akita_params = prog.akita_params(&akita_proof.trace_shape).unwrap();
-    let akita_wire = akita_proof.to_bytes(&akita_params);
-    let akita_dec = SemVmAkitaProof::from_bytes(&prog, &akita_wire).unwrap();
-    assert_eq!(akita_dec, akita_proof);
-    prog.verify(&exec.statement, &akita_dec, &SemAkitaPolicy).unwrap();
+    let outerlab_proof = prog.prove(&exec, &SemProveOptions::new(SemOuterLabPolicy, [0x72; 32])).unwrap();
+    let outerlab_params = prog.outerlab_params(&outerlab_proof.trace_shape).unwrap();
+    let outerlab_wire = outerlab_proof.to_bytes(&outerlab_params);
+    let outerlab_dec = SemVmOuterLabProof::from_bytes(&prog, &outerlab_wire).unwrap();
+    assert_eq!(outerlab_dec, outerlab_proof);
+    prog.verify(&exec.statement, &outerlab_dec, &SemOuterLabPolicy).unwrap();
 
     // Direct side-by-side coprocessor benchmark: 1 `RaggedSimdWordAndCo` vs 5 separate `SimdWordAndCo`s!
     let plain_tbl = prog.assemble_plain_table(&exec, false).unwrap();
@@ -743,7 +743,7 @@ fn scenario6_skewed_multi_region_ragged_sumcheck_benchmark_and_falsifiers() {
     let rag_verify_ms = (rag_verify_ns as f64) / (iters as f64 * 1e6);
 
     eprintln!(
-        "Skewed 5-region SemVmProgram [1, 4, 16, 64, 256]: RaggedSimdWordAndCo outer_rounds={} ({} B) vs 5x SimdWordAndCo outer_rounds={} ({} B) => saved {} B ({:.2}x smaller region proof); prove {:.2} ms vs {:.2} ms ({:.2}x faster), verify {:.3} ms vs {:.3} ms ({:.2}x faster); full BinPcs wire = {} B, full Akita wire = {} B",
+        "Skewed 5-region SemVmProgram [1, 4, 16, 64, 256]: RaggedSimdWordAndCo outer_rounds={} ({} B) vs 5x SimdWordAndCo outer_rounds={} ({} B) => saved {} B ({:.2}x smaller region proof); prove {:.2} ms vs {:.2} ms ({:.2}x faster), verify {:.3} ms vs {:.3} ms ({:.2}x faster); full BinPcs wire = {} B, full OuterLab71 wire = {} B",
         max_outer_vars,
         rag_bytes,
         sum_outer_vars,
@@ -757,7 +757,7 @@ fn scenario6_skewed_multi_region_ragged_sumcheck_benchmark_and_falsifiers() {
         sep_verify_ms,
         sep_verify_ms / rag_verify_ms,
         binpcs_wire.len(),
-        akita_wire.len(),
+        outerlab_wire.len(),
     );
     assert!(
         rag_bytes < sep_bytes,

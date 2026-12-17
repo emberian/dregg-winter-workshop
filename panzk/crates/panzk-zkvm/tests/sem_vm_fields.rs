@@ -9,7 +9,7 @@
 use dsig_binfield::{BinExt, BinTarget, BinZkProfile, GF2_64};
 use dsig_field::rng::XofRng;
 use dsig_field::sumcheck::reduce_round;
-use panzk_zkvm::sem_vm::{SemExecution, SemOutcome, SemVmError, SemVmProgram, SemAkitaPolicy, SemBinPcsPolicy, SemHidingPolicy, SemProveInput, SemProveOptions};
+use panzk_zkvm::sem_vm::{SemExecution, SemOutcome, SemVmError, SemVmProgram, SemOuterLabPolicy, SemBinPcsPolicy, SemHidingPolicy, SemProveInput, SemProveOptions};
 
 fn rand_ext(rng: &mut XofRng) -> BinExt {
     BinExt([(); 5].map(|_| GF2_64(rng.next_u64())))
@@ -68,14 +68,14 @@ fn field_rows_sumcheck_rounds_native() {
 }
 
 #[test]
-fn field_rows_round_trip_binpcs_and_akita() {
+fn field_rows_round_trip_binpcs_and_outerlab() {
     let prog = SemVmProgram::embedded_sumcheck_rounds().unwrap();
     let exec = run(&prog, 8, rounds_arena(8, 2));
     let p = prog.prove(&exec, &SemProveOptions::new(SemBinPcsPolicy::new(BinTarget::Classical128), [0x31; 32])).unwrap();
     assert_eq!(p.inner.fields.len(), 1);
     prog.verify(&exec.statement, &p, &SemBinPcsPolicy::new(BinTarget::Classical128)).unwrap();
-    let a = prog.prove(&exec, &SemProveOptions::new(SemAkitaPolicy, [0x32; 32])).unwrap();
-    prog.verify(&exec.statement, &a, &SemAkitaPolicy).unwrap();
+    let a = prog.prove(&exec, &SemProveOptions::new(SemOuterLabPolicy, [0x32; 32])).unwrap();
+    prog.verify(&exec.statement, &a, &SemOuterLabPolicy).unwrap();
 }
 
 /// Prove a table with one bit of `word` of `lane` flipped, and return the coprocessor that rejects it.
