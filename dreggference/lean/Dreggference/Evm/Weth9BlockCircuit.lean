@@ -58,7 +58,10 @@ Every later word is defined by a row.
 ## Statements
 
 `block_facts`: a satisfying witness gives exactly the hypotheses of
-`Weth9Block.chain_of_block` at the published state roots.
+`Weth9Block.chain_of_block` at the published state roots. `block_chain`: so it gives
+`Weth9Block.Chain` of the block's call words between them, the statement a cycle receipt of the
+same transfers proved one per step gives. `blockCanon`: the plan-to-key function as a
+`SlabKey.Canon`, sound for every plan through `KeccakCall.liftKeccak_carries`.
 -/
 
 namespace Dreggference.Evm.Weth9BlockCircuit
@@ -744,5 +747,62 @@ theorem block_facts (P : BlockPlan) (hP : P.ok = true) {pubIo : List (BitVec 64)
   exact h
 
 #assert_std_axioms block_facts
+
+/-- **An accepted block circuit is a chain of transfers.** If a witness satisfies
+`blockCircuit P` with public words `pubIo` and the plan checks, then state roots exist from
+public digest 0 to public digest 1, one per transfer of the block, each link the per-transaction
+statement (`Weth9Block.TxAt`, which is `Weth9Tx.TxRoot`) for that transfer's call words
+`blockCall P pubIo i`. This is what a receipt of the recursive cycle states of the same transfers
+proved one per step. Who discharges the hypotheses: `hsat` is the proof's verification; `hP` is
+`decide` on the plan. -/
+theorem block_chain (P : BlockPlan) (hP : P.ok = true) {pubIo : List (BitVec 64)} {w : Nat → BitVec 64}
+    (hsat : (blockCircuit P).Sat pubIo w) :
+    Weth9Block.Chain P.acct (pubBytes pubIo 0) (blockCalls P pubIo) (pubBytes pubIo 1) := by
+  obtain ⟨slots, steps, S, S', hcalls, hslot, hdist, hne, hrun, hlast, hS, hw, ha⟩ := block_facts P hP hsat
+  have hOk := BlockPlan.ok_iff P hP
+  rw [← hcalls]
+  exact Weth9Block.chain_of_block P.acct hOk.keyLen hOk.keyNibs slots steps _ _ S S' hslot hdist hne hrun
+    hlast hS hw ha
+
+#assert_std_axioms block_chain
+
+/-! ## The rewriting every node recomputes -/
+
+open Dsig.Compiler Dsig.Compiler.SlabCall PanZk.Keccak.KeccakCall in
+/-- The block statement of a plan: a chain of transfers between the published state roots for
+the block's call words. -/
+def blockSpec (P : BlockPlan) : SlabKey.Statement :=
+  fun pubIo => Weth9Block.Chain P.acct (pubBytes pubIo 0) (blockCalls P pubIo) (pubBytes pubIo 1)
+
+open Dsig.Compiler Dsig.Compiler.SlabCall PanZk.Keccak.KeccakCall in
+/-- The key of a plan: the block circuit with its Keccak permutations as coprocessor calls; none
+when the plan does not check or the lift refuses. -/
+def blockKey (P : BlockPlan) : Option SlabKey.Key :=
+  if P.ok then (liftKeccak (blockCircuit P)).map SlabKey.Circuit.key else none
+
+open Dsig.Compiler Dsig.Compiler.SlabCall PanZk.Keccak.KeccakCall in
+/-- **The block circuit as a recomputed key** (`SlabKey.Canon`): for every plan, a proof under
+`blockKey P` establishes `blockSpec P`. Who discharges `hR`: the node, whose prover for the name
+`keccak-f1600` enforces the Keccak-f permutation (`KeccakCall.keccakFCo.Rel`). -/
+def blockCanon (R : SlabKey.Rels)
+    (hR : ∀ i o, R keccakFCo.tag keccakFCo.params i o ↔ keccakFCo.Rel i o) : SlabKey.Canon R BlockPlan where
+  spec := blockSpec
+  key := blockKey
+  sound := by
+    intro P k hk
+    unfold blockKey at hk
+    split at hk
+    · next hP =>
+      cases hc : liftKeccak (blockCircuit P) with
+      | none => simp [hc] at hk
+      | some c =>
+        simp only [hc, Option.map_some, Option.some.injEq] at hk
+        subst hk
+        exact SlabKey.refines_of_circuit R c
+          (fun b hb i o => by rw [liftKeccak_co _ c hc b hb]; exact hR i o) _
+          (fun pubIo w hs => liftKeccak_carries _ c hc pubIo _ (fun _ h => block_chain P hP h) w hs)
+    · cases hk
+
+#assert_std_axioms blockCanon
 
 end Dreggference.Evm.Weth9BlockCircuit
