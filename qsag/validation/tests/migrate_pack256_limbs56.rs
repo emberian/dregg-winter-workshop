@@ -7,7 +7,7 @@
 //! as a big-endian integer, which is what this file checks:
 //!
 //! - `fixtures/lean_pack256_limbs56.jsonl` holds outputs of the Lean definitions
-//!   (`fixtures/lean_pack256_limbs56.gen.lean`). Every row is compared with
+//!   (`fixtures/Pack256Limbs56Gen.lean`). Every row is compared with
 //!   `qsag-accel`, `qsag-core` and the `qsag-migrate` call sites.
 //! - [`spec_limbs`] is the Lean formula in word arithmetic. It is first checked against
 //!   the fixture and then used as the oracle for random inputs.

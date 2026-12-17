@@ -1,7 +1,7 @@
 -- SPDX-License-Identifier: Apache-2.0 OR MIT
 -- Generator for `lean_pack256_limbs56.jsonl`: evaluates the live `Qsag.pack256ToLimbs56` and
--- `Qsag.migrationNullifierInput` and prints one JSON object per line. Run from `lean/`:
---   lake env lean --run ../validation/tests/fixtures/lean_pack256_limbs56.gen.lean
+-- `Qsag.migrationNullifierInput` and prints one JSON object per line. Built by `lake build` in
+-- `lean/` as the `pack256-limbs56-oracle` executable.
 
 import Qsag.Protocol.Migration.ActiveMigrationZeroTest
 

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0 OR MIT
 name = "qsag"
 version = "0.1.0"
-defaultTargets = ["Qsag", "QsagChallenge", "audit-axioms"]
+defaultTargets = ["Qsag", "QsagChallenge", "audit-axioms", "TraceAxiom", "QsagFixtures"]
 
 [[lean_lib]]
 name = "Qsag"
@@ -35,3 +35,20 @@ name = "TraceAxiom"
 name = "audit-axioms"
 root = "AuditAxiomsMain"
 needs = ["AuditAxioms"]
+
+# The differential-validation oracles whose output qsag/validation's tests compare with the Rust.
+[[lean_exe]]
+name = "external-spec-oracle"
+srcDir = "../validation/lean"
+root = "ExternalSpecOracle"
+
+[[lean_exe]]
+name = "pack256-limbs56-oracle"
+srcDir = "../validation/tests/fixtures"
+root = "Pack256Limbs56Gen"
+
+# ELF invariant fixtures and certificate generation (driven by fixtures/*.py).
+[[lean_lib]]
+name = "QsagFixtures"
+srcDir = "fixtures"
+roots = ["AuditVertical", "GenerateCurrentInvs"]
