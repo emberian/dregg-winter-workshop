@@ -149,6 +149,14 @@ local infixl:70 " ⊠ " => Ops.mul
 @[inline] def zero : H := Ops.gf 0
 @[inline] def one : H := Ops.gf 1
 
+/-- `v ()`, kept under the key `k0 .. k7` for the rest of the evaluation: a later use of the
+    same key reads the kept value. Every key below is the kernel's number in `k0` (lane
+    references `0 .. 9`, then `16 ..`) and the arguments the kernel reads, so equal keys
+    are equal computations. -/
+@[inline] def memo (k0 k1 k2 k3 k4 k5 k6 k7 : UInt64) (v : Unit → H) : H :=
+  if Ops.found (H := H) k0 k1 k2 k3 k4 k5 k6 k7 then Ops.cached k0 k1 k2 k3 k4 k5 k6 k7
+  else Ops.keep k0 k1 k2 k3 k4 k5 k6 k7 (v ())
+
 /-- `Σ_{i < n} f i`. -/
 @[inline] def sum (n : UInt64) (f : UInt64 → H) : H := loop n (fun acc i => acc ⊞ f i) 0 zero
 
@@ -287,6 +295,10 @@ decreasing_by exact sub_succ_lt h
     let i : UInt64 := if full then 3 else 2
     rgRun rb rn base (base + count) full 0 (ini i 0) (ini i 1) (ini i 2) (ini i 3)
 
+/-- `rangeSum`, kept per evaluation: rows share few ranges. -/
+@[inline] def keptRangeSum (rb rn base count : UInt64) : H :=
+  memo 19 rb rn base count 0 0 0 fun _ => rangeSum rb rn base count
+
 /-- `KeyWeight.child`. -/
 @[specialize] def child (rb rn hb hn baseR baseRho count : UInt64) : H :=
   if count == 0 then zero
@@ -342,10 +354,8 @@ decreasing_by exact sub_succ_lt h
     range: terms that read the same lane over the same range share one
     computation. -/
 @[inline] def laneWeight (o rb rn hb hn start count : UInt64) : H :=
-  let k0 := 2 * min (rd H o) 4 + (if rd H (o + 1) == 0 then 0 else 1)
-  let k1 := rd H (o + 2)
-  if Ops.found (H := H) k0 k1 rb rn hb hn start count then Ops.cached k0 k1 rb rn hb hn start count
-  else Ops.keep k0 k1 rb rn hb hn start count (laneWeightRaw o rb rn hb hn start count)
+  memo (2 * min (rd H o) 4 + (if rd H (o + 1) == 0 then 0 else 1)) (rd H (o + 2)) rb rn hb hn start count
+    fun _ => laneWeightRaw o rb rn hb hn start count
 
 /-! ## Constants and layout -/
 
@@ -409,6 +419,10 @@ decreasing_by exact sub_succ_lt h
   sumIf 64 (fun dst => srcBit op dst < 64) fun dst =>
     eqIdx jb jn dst ⊠ eqIdx hb hn (srcBit op dst)
 
+/-- `shiftBilinear`, kept per evaluation: a region's terms share few shift operations. -/
+@[inline] def keptShift (op jb jn hb hn : UInt64) : H :=
+  memo 18 op jb jn hb hn 0 0 fun _ => shiftBilinear op jb jn hb hn
+
 /-- `KeyWeight.constBits`. -/
 @[specialize] def constBits (w jb jn : UInt64) : H :=
   sumIf 64 (fun j => bit w j) fun j => eqIdx jb jn j
@@ -421,7 +435,7 @@ decreasing_by exact sub_succ_lt h
   sum (rd H o) fun t =>
     let e := off + 5 * t
     laneWeight (e + 2) lb ln hlb hln start count ⊠ eqIdx hwb hwn (rd H e) ⊠
-      shiftBilinear (rd H (e + 1)) jb jn hjb hjn
+      keptShift (rd H (e + 1)) jb jn hjb hjn
 
 /-- `KeyWeight.wordWeight` of the region at word `g`, at `rho = (hb, hn)`. -/
 @[specialize] def wordWeight (g jb jn ib iN lb ln hb hn : UInt64) (gamma : H) : H :=
@@ -457,7 +471,7 @@ decreasing_by exact sub_succ_lt h
       let hlb := hb + 6 + wv
       let hln := min lv (sub0 hn (6 + wv))
       let n := max ln hln
-      gamma ⊠ eqIdx ib iN i ⊠ segSel seg hb hn ⊠ shiftBilinear (rd H (r + 17)) jb jn hb (min 6 hn) ⊠
+      gamma ⊠ eqIdx ib iN i ⊠ segSel seg hb hn ⊠ keptShift (rd H (r + 17)) jb jn hb (min 6 hn) ⊠
         eqIdx hwb hwn (rd H (r + 13)) ⊠
         shifted lb ln n hlb hln n st (rd H (r + 16)) ct
 
@@ -466,16 +480,24 @@ decreasing_by exact sub_succ_lt h
   let rows := rd H (g + 5)
   sumIf (rd H (g + 4)) (fun i => rd H (rows + 18 * i + 1) != 0) fun i =>
     let r := rows + 18 * i
-    eqIdx ib iN i ⊠ rangeSum lb ln (rd H r) (rd H (r + 1)) ⊠
+    eqIdx ib iN i ⊠ keptRangeSum lb ln (rd H r) (rd H (r + 1)) ⊠
       (constBits (rd H (r + 4)) jb jn ⊞
         gamma ⊠ (constBits (rd H (r + 7)) jb jn ⊞ gamma ⊠ constBits (rd H (r + 10)) jb jn))
 
 /-! ## Extension regions -/
 
+/-- `tildeBeta`, kept per evaluation: a region's terms share few Frobenius indices. -/
+@[inline] def keptBeta (frob hb hn : UInt64) : H :=
+  memo 16 frob hb hn 0 0 0 0 fun _ => tildeBeta frob hb hn
+
+/-- `tildeGf`, kept per evaluation. -/
+@[inline] def keptGf (frob hb hn : UInt64) : H :=
+  memo 17 frob hb hn 0 0 0 0 fun _ => tildeGf frob hb hn
+
 /-- `KeyWeight.termBasis` of the term at word `e`, at `rhoBit = (hb, hn)`. -/
 @[specialize] def termBasis (e hb hn : UInt64) : H :=
-  if rd H (e + 5) == 0 then tildeBeta (rd H (e + 1)) hb hn
-  else eqIdx (hb + 6) (min 3 (sub0 hn 6)) (rd H (e + 6)) ⊠ tildeGf (rd H (e + 1)) hb hn
+  if rd H (e + 5) == 0 then keptBeta (rd H (e + 1)) hb hn
+  else eqIdx (hb + 6) (min 3 (sub0 hn 6)) (rd H (e + 6)) ⊠ keptGf (rd H (e + 1)) hb hn
 
 /-- `KeyWeight.extSide` of the side at word `o`. -/
 @[specialize] def extSide (o start count lb ln hbb hbn hsb hsn hlb hln : UInt64) : H :=
@@ -527,7 +549,7 @@ decreasing_by exact sub_succ_lt h
   let rowsAt := rd H (g + 9)
   sumIf (rd H (g + 8)) (fun i => rd H (rowsAt + 23 * i + 1) != 0) fun i =>
     let r := rowsAt + 23 * i
-    eqIdx ib iN i ⊠ rangeSum lb ln (rd H r) (rd H (r + 1)) ⊠
+    eqIdx ib iN i ⊠ keptRangeSum lb ln (rd H r) (rd H (r + 1)) ⊠
       (Ops.ext (r + 4) ⊞ gamma ⊠ (Ops.ext (r + 11) ⊞ gamma ⊠ Ops.ext (r + 18)))
 
 /-! ## Links -/
@@ -540,7 +562,8 @@ decreasing_by exact sub_succ_lt h
     let hin := sub0 hn stride
     let n := max ln hin
     eqIdx hb (min stride hn) (base % pow2 stride) ⊠
-      shifted lb ln n hib hin n 0 (base / pow2 stride) count
+      memo 20 lb ln hb hn stride (base / pow2 stride) count fun _ =>
+        shifted lb ln n hib hin n 0 (base / pow2 stride) count
 
 /-- `KeyWeight.linkWeight`. -/
 @[specialize] def linkWeight (rb rn lb ln pb pn : UInt64) (betaT : H) (hb hn : UInt64) : H :=

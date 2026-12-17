@@ -109,6 +109,21 @@ variable {env : Env}
 @[simp] theorem eq_def (b n i : UInt64) :
     (Ops.eq b n i : Model env) = KeyWeight.eqIdx (vec env.x b n) i.toNat := rfl
 
+/-- At the model nothing is kept (`found` is false), so a kept value is the computed one.
+    That `key_weight.rs`'s table returns, under a key, the value kept under it in the same
+    evaluation is outside the proof, as the field operations are; each key is its kernel's
+    number and every argument the kernel reads (`KeyWeightC.memo`). -/
+@[simp] theorem memo_def (k0 k1 k2 k3 k4 k5 k6 k7 : UInt64) (v : Unit → Model env) :
+    memo (H := Model env) k0 k1 k2 k3 k4 k5 k6 k7 v = v () := rfl
+theorem keptRangeSum_def (rb rn base count : UInt64) :
+    keptRangeSum (H := Model env) rb rn base count = rangeSum rb rn base count := rfl
+theorem keptShift_def (op jb jn hb hn : UInt64) :
+    keptShift (H := Model env) op jb jn hb hn = shiftBilinear op jb jn hb hn := rfl
+theorem keptBeta_def (frob hb hn : UInt64) :
+    keptBeta (H := Model env) frob hb hn = tildeBeta frob hb hn := rfl
+theorem keptGf_def (frob hb hn : UInt64) :
+    keptGf (H := Model env) frob hb hn = tildeGf frob hb hn := rfl
+
 theorem foldl_add {α : Type} (g : α → E) (xs : List α) (z : E) :
     xs.foldl (fun a k => a + g k) z = z + KeyWeight.sumMap xs g := by
   induction xs generalizing z with

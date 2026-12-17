@@ -177,9 +177,11 @@ struct Maps {
     step_id: [u8; 50],
     join_id: [u8; 50],
     shared_id: [u8; 50],
-    /// Each key's encoding for the compiled `KeyWeight` (`key_weight::encode`): base, Step,
-    /// Join, fourth key; empty where the key is absent.
-    codes: [Vec<u64>; 4],
+    /// Each key encoded for the compiled `KeyWeight` (`key_weight::Code`): base, Step, Join,
+    /// fourth key.
+    codes: [Option<crate::key_weight::Code>; 4],
+    /// Scratch arenas of the compiled `KeyWeight`, one taken per evaluation in flight.
+    arenas: std::sync::Mutex<Vec<crate::key_weight::Arena>>,
 }
 fn digest_words(id: &[u8; 50]) -> [u64; 7] {
     let mut out = [0; 7];
@@ -240,45 +242,38 @@ impl Maps {
         }
     }
     /// `[correction, weight]` of the registered key of kind `kind` at the point `x`: the
-    /// compiled `KeyWeight` (`key_weight::evaluate`), which `PanZk.Zkvm.KeyWeightCMain.compiled_eq`
-    /// makes `Key.correction` and `Key.weight` of the encoded key at `Key.point`.
+    /// compiled `KeyWeight` (`key_weight::Code::evaluate`), which
+    /// `PanZk.Zkvm.KeyWeightCMain.compiled_eq` makes `Key.correction` and `Key.weight` of the
+    /// encoded key at `Key.point`.
     fn weigh(&self, kind: u64, x: &[E]) -> Result<[E; 2], String> {
         let code = match kind {
             ck::LEAF => &self.codes[0],
             ck::STEP => &self.codes[1],
             ck::JOIN => &self.codes[2],
             ck::SHARED => &self.codes[3],
-            _ => return Err("no key of that kind".into()),
+            _ => &None,
         };
-        if code.is_empty() {
-            return Err("no key of that kind".into());
-        }
+        let code = code.as_ref().ok_or("no key of that kind")?;
         let p = self.power(x);
-        crate::key_weight::evaluate(
-            &mut crate::key_weight::Arena::default(),
-            code,
+        let mut arena = self.arenas.lock().map_err(|_| "arena pool")?.pop().unwrap_or_default();
+        let out = code.evaluate(
+            &mut arena,
             &x[..self.q.len()],
             crate::key_weight::Ladders { alpha: &p.alpha, zeta: &p.zeta, squeeze: &p.squeeze },
-        )
+        );
+        self.arenas.lock().map_err(|_| "arena pool")?.push(arena);
+        out
     }
     /// Compare, at `x`, each key's `[correction, weight]` from
     /// `Query::evaluate_at` with the compiled `KeyWeight` (`key_weight`),
     /// before `at` runs the compiled one alone.
     fn compiled_agrees(&self, x: &[E]) -> Result<(), String> {
-        let p = self.power(x);
         let keys = [Some(&self.base), Some(&self.step), self.join.as_ref(), self.shared.as_ref()];
         let ids = [self.base_id, self.step_id, self.join_id, self.shared_id];
-        let mut arena = crate::key_weight::Arena::default();
-        for (i, (k, id)) in keys.into_iter().zip(ids).enumerate() {
+        for (i, ((k, id), kind)) in keys.into_iter().zip(ids).zip([ck::LEAF, ck::STEP, ck::JOIN, ck::SHARED]).enumerate() {
             let Some(k) = k else { continue };
             let rust = self.q.evaluate_at(&k.layout, &k.spec, id, &[], &x[..self.q.len()], None, Some(self.power(x)))?;
-            let code = crate::key_weight::encode(&k.layout, &k.spec)?;
-            let lean = crate::key_weight::evaluate(
-                &mut arena,
-                &code,
-                &x[..self.q.len()],
-                crate::key_weight::Ladders { alpha: &p.alpha, zeta: &p.zeta, squeeze: &p.squeeze },
-            )?;
+            let lean = self.weigh(kind, x)?;
             if rust != lean {
                 return Err(format!(
                     "key {i}: evaluate_at gives correction {:?} weight {:?}, KeyWeightC gives {:?} {:?}",
@@ -1156,8 +1151,10 @@ impl Cycle {
                 for key in [&join_key, &shared_key].into_iter().flatten() {
                     Maps::check(key)?;
                 }
-                let code = |k: Option<&Key>| -> Result<Vec<u64>, String> {
-                    k.map_or(Ok(vec![]), |k| crate::key_weight::encode(&k.layout, &k.spec))
+                let mut arena = crate::key_weight::Arena::default();
+                let mut code = |k: Option<&Key>| -> Result<Option<crate::key_weight::Code>, String> {
+                    k.map(|k| crate::key_weight::Code::new(&k.layout, &k.spec, next.query.len(), &mut arena))
+                        .transpose()
                 };
                 let codes = [
                     code(Some(&base))?,
@@ -1167,6 +1164,7 @@ impl Cycle {
                 ];
                 let maps = Maps {
                     codes,
+                    arenas: std::sync::Mutex::new(vec![arena]),
                     form,
                     base,
                     step,
