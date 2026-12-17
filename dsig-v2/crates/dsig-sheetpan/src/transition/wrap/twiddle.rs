@@ -11,7 +11,7 @@ use crate::unified::UnifiedStepSpec;
 use dsig_binfield::{BinExt, GF2_64, pcs::Subspaces};
 use dsig_slab::{Layout, word_ops::ShiftOp};
 
-use super::DRAWS;
+use super::authenticated::PathLayout;
 use super::fold_arith::FINAL_BITS;
 
 fn term(i: usize) -> T {
@@ -26,14 +26,14 @@ pub(super) fn build_for(
     layout: &Layout,
     words: &mut [u64],
     spec: &mut UnifiedStepSpec,
-    compact: bool,
+    shape: PathLayout,
 ) -> Result<(), String> {
     let route = layout.id("route").ok_or("missing query route")?;
     let seg = layout.id("twiddles").ok_or("missing fold coordinates")?;
     if words.len() != layout.words() || [route, seg].iter().any(|&s| layout.segment(s).vars != 18) {
         return Err("unexpected ThreeStage coordinate layout".into());
     }
-    let depths = super::depths(compact);
+    let depths = shape.depths;
     let steps: usize = depths.iter().sum();
     let domain = FINAL_BITS + steps;
     // Each lane holds one x per fold, a final y per stage, one shifted
@@ -56,27 +56,30 @@ pub(super) fn build_for(
         dst_seg: seg,
         dst_word_base: raw_column,
         dst_stride_log: 5,
-        count: DRAWS,
+        count: shape.draws,
         word_pairs: vec![(0, 0)],
     });
 
-    // The first draw indexes an aligned 64-symbol base fiber.
+    // The first draw indexes an aligned 2^first_fold-symbol base fiber.
+    // The 26-bit outer proof folds five symbols at stage zero; the
+    // 27/29-bit controls fold six.
     let offset = subs.twiddle(0, 0).0;
-    let mask = (1u64 << domain) - 64;
+    let base_bits = depths[0] as u8;
+    let mask = (1u64 << domain) - (1u64 << base_bits);
     bit.push_and(
         0,
-        DRAWS,
-        shifted(raw_column, ShiftOp::Sll(6)),
+        shape.draws,
+        shifted(raw_column, ShiftOp::Sll(base_bits)),
         W::from_const(mask),
         W::same(0).with_const(offset),
     );
     let source = layout.word_range(route).start;
     let dst = layout.word_range(seg).start;
-    for q in 0..DRAWS {
+    for q in 0..shape.draws {
         let raw = words[source + 32 * q];
         let row = &mut words[dst + 32 * q..][..32];
         row[raw_column] = raw;
-        row[0] = offset ^ ((raw << 6) & mask);
+        row[0] = offset ^ ((raw << base_bits) & mask);
     }
     let lanes = &mut words[layout.word_range(seg)];
     let mut start = 0;
@@ -90,12 +93,12 @@ pub(super) fn build_for(
             let scale = inv[i + 1];
             field.push_mul(
                 0,
-                DRAWS,
+                shape.draws,
                 L::zero().with_term(x).with_term(T { frob: 1, ..x }),
                 L::constant(BinExt::from_gf64(scale)),
                 L::zero().with_term(term(out)),
             );
-            for row in lanes.chunks_exact_mut(32).take(DRAWS) {
+            for row in lanes.chunks_exact_mut(32).take(shape.draws) {
                 let x = GF2_64(row[i]);
                 row[out] = ((x.square() ^ x) * scale).0;
             }
@@ -120,30 +123,30 @@ pub(super) fn build_for(
             let delta = deltas + pos;
             bit.push_xor(
                 0,
-                DRAWS,
+                shape.draws,
                 shifted(raw_column, shift).with_term(U::same(temp as u32, ShiftOp::Id)),
             );
             bit.push_and(
                 0,
-                DRAWS,
+                shape.draws,
                 shifted(temp, ShiftOp::Sar(63)),
                 W::from_const(basis),
                 W::same(delta as u32),
             );
             diff = diff.with_term(U::same(delta as u32, ShiftOp::Id));
-            for row in lanes.chunks_exact_mut(32).take(DRAWS) {
+            for row in lanes.chunks_exact_mut(32).take(shape.draws) {
                 row[temp] = shift.apply(row[raw_column]);
                 row[delta] = ShiftOp::Sar(63).apply(row[temp]) & basis;
             }
         }
         bit.push_and(
             0,
-            DRAWS,
+            shape.draws,
             shifted(raw_column, ShiftOp::Srl(first)),
             W::from_const(1),
             diff,
         );
-        for row in lanes.chunks_exact_mut(32).take(DRAWS) {
+        for row in lanes.chunks_exact_mut(32).take(shape.draws) {
             let d = deltas + begin;
             let selected = row[d..d + count].iter().fold(0, |acc, &w| acc ^ w);
             row[end] = row[y] ^ ((row[raw_column] >> first) & 1) ^ selected;
@@ -165,9 +168,29 @@ fn projected_coordinates_match_native_coset() {
     check_coordinates(true, 25, 12, 23, [(0, 6), (6, 9), (9, 12)]);
 }
 
+#[test]
+fn forest_outer_coordinates_match_native_coset() {
+    let params =
+        dsig_binfield::BinPcsParams::for_target(26, dsig_binfield::BinTarget::Classical128)
+            .unwrap();
+    let shape = PathLayout::for_params(&params).unwrap();
+    check_coordinates_shape(shape, 24, 11, 22, [(0, 5), (5, 8), (8, 11)]);
+}
+
 #[cfg(test)]
 fn check_coordinates(
     compact: bool,
+    domain: usize,
+    steps: usize,
+    raw_column: usize,
+    spans: [(usize, usize); 3],
+) {
+    check_coordinates_shape(PathLayout::new(compact), domain, steps, raw_column, spans)
+}
+
+#[cfg(test)]
+fn check_coordinates_shape(
+    shape: PathLayout,
     domain: usize,
     steps: usize,
     raw_column: usize,
@@ -179,7 +202,7 @@ fn check_coordinates(
     let mut words = vec![0; layout.words()];
     let mut spec = super::opening::empty();
     let subs = Subspaces::coset(domain, steps + 1);
-    for q in 0..DRAWS {
+    for q in 0..shape.draws {
         words[input + 32 * q] = match q {
             0 => 0,
             1 | 2 => u64::MAX,
@@ -187,11 +210,11 @@ fn check_coordinates(
             _ => (q as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15),
         }
     }
-    build_for(&layout, &mut words, &mut spec, compact).unwrap();
+    build_for(&layout, &mut words, &mut spec, shape).unwrap();
     assert_eq!(spec.binext_regions[0].rows.len(), steps);
     assert_eq!(
         spec.word_regions[0].rows.len(),
-        if compact { 11 } else { 15 }
+        if shape.compact { 11 } else { 15 }
     );
     spec.validate(&layout).unwrap();
     let check = |table: &[u64]| {
@@ -204,19 +227,19 @@ fn check_coordinates(
         )
     };
     check(&words).unwrap();
-    for q in 0..DRAWS {
-        let first = (words[input + 32 * q] & ((1 << (domain - 6)) - 1)) as usize;
+    for q in 0..shape.draws {
+        let first = (words[input + 32 * q] & ((1 << (domain - shape.depths[0])) - 1)) as usize;
         let row = &words[output + 32 * q..][..32];
         for (stage, (start, end)) in spans.into_iter().enumerate() {
-            let index = first >> (end - 6);
+            let index = first >> (end - shape.depths[0]);
             for i in start..end {
                 assert_eq!(row[i], subs.twiddle(i, index << (end - i - 1)).0);
             }
             assert_eq!(row[steps + stage], subs.point(end, index).0);
         }
     }
-    let last = output + (DRAWS - 1) * 32;
-    for i in (last..=last + raw_column).chain([input, input + 32 * (DRAWS - 1)]) {
+    let last = output + (shape.draws - 1) * 32;
+    for i in (last..=last + raw_column).chain([input, input + 32 * (shape.draws - 1)]) {
         words[i] ^= 1;
         assert!(check(&words).is_err(), "unconstrained word {i}");
         words[i] ^= 1;

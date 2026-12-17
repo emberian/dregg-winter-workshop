@@ -6,10 +6,10 @@ use super::forest_hash::{Endpoints, Input};
 use super::*;
 use dsig_slab::KeccakCo;
 
-const DOMAIN: &[u8] = b"dsig-sheetpan/forest-prefix-wrap/v1";
+pub(super) const DOMAIN: &[u8] = b"dsig-sheetpan/forest-prefix-wrap/v1";
 const TAG: &[u8] = b"SFJ1";
 
-fn registered(forest: &Forest<'_>) -> Result<Reduction, String> {
+pub(super) fn registered(forest: &Forest<'_>) -> Result<Reduction, String> {
     let n = INSTANCES << forest.bits;
     let z = BinExt::ZERO;
     let mut hash = vec![0; GkrProof::encoded_len(Variant::TurboShake12, n)];
@@ -40,7 +40,7 @@ fn registered(forest: &Forest<'_>) -> Result<Reduction, String> {
     })
 }
 
-fn binding(input: &Input) -> (KeccakCo, [u8; 50], Vec<u8>) {
+pub(super) fn binding(input: &Input) -> (KeccakCo, [u8; 50], Vec<u8>) {
     let seg = input.tape.seg;
     let kg = KeccakCo {
         seg,

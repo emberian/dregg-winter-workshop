@@ -92,6 +92,10 @@ fn main() {
                 | "wrap-tree"
                 | "wrap-check"
                 | "wrap-refuse"
+                | "outer-tree"
+                | "outer-check"
+                | "outer-false"
+                | "outer-refuse"
                 | "tree-detached"
                 | "tree-reject"
                 | "matrix"
@@ -438,6 +442,71 @@ fn payment_tree(
             start.elapsed()
         );
         fs::write("wrapped", wrapped).unwrap();
+        return;
+    }
+    if role == "outer-tree" || role == "outer-false" {
+        let mut source = fs::read("wrapped").unwrap();
+        if role == "outer-false" {
+            // Re-encode one actual stage-two Merkle sibling. The packet
+            // remains canonical and every preceding forest equation is
+            // unchanged, so refusal must come from the new opening proof.
+            let marker = source
+                .windows(8)
+                .position(|w| w == b"SFJ1\0\0\0\0")
+                .unwrap();
+            let mut at =
+                marker + 8 + (27 + count.next_power_of_two().ilog2() as usize + 1) * 40 + 25 * 8;
+            let read = |source: &[u8], at: &mut usize| {
+                let n = u64::from_le_bytes(source[*at..*at + 8].try_into().unwrap()) as usize;
+                *at += 8;
+                n
+            };
+            for _ in 0..count {
+                let n = read(&source, &mut at);
+                at += n * 40;
+            }
+            for section in 0..4 {
+                let n = read(&source, &mut at);
+                if section == 3 {
+                    let mut op = dsig_slab::SlabOpening::from_bytes(&source[at..at + n]).unwrap();
+                    op.pcs.openings[2].siblings[0][0] ^= 1;
+                    let altered = op.to_bytes();
+                    assert_eq!(altered.len(), n);
+                    source[at..at + n].copy_from_slice(&altered);
+                }
+                at += n;
+            }
+        }
+        let start = Instant::now();
+        let candidate = tree.wrap_outer(&source, [119; 32]).unwrap();
+        println!(
+            "SFO1 {count} leaves {} source bytes -> {} complete bytes setup={setup:?} issue={:?}",
+            source.len(),
+            candidate.len(),
+            start.elapsed()
+        );
+        fs::write("outer", candidate).unwrap();
+        return;
+    }
+    if role == "outer-check" || role == "outer-refuse" {
+        let bytes = fs::read("outer").unwrap();
+        let start = Instant::now();
+        let result = tree.verify_outer(&bytes);
+        if role == "outer-refuse" {
+            let error = result.unwrap_err();
+            assert!(matches!(error, dsig_sheetpan::StepError::Verifier(_)));
+            println!("SFO1 refused false outer opening {error:?}");
+        } else {
+            result.unwrap();
+            println!(
+                "SFO1 {count} leaves {} complete bytes setup={setup:?} decision={:?}",
+                bytes.len(),
+                start.elapsed()
+            );
+            let mut changed = bytes.clone();
+            *changed.last_mut().unwrap() ^= 1;
+            assert!(tree.verify_outer(&changed).is_err());
+        }
         return;
     }
     if role == "wrap-refuse" {

@@ -77,12 +77,18 @@ impl Terminal {
     /// Assignments never select a rate, schedule, lookup or polynomial size.
     pub fn register(profile: FoldProfile) -> Result<Self, String> {
         let params = profile.params(29)?;
+        Self::register_params(profile, params)
+    }
+
+    /// Register a terminal verifier for an explicit PCS plan. The
+    /// 26-bit Classical128 forest outer opening uses [5,3,3].
+    pub fn register_params(profile: FoldProfile, params: BinPcsParams) -> Result<Self, String> {
         let op = dummy(&params);
         let key = compile(
             profile,
             &params,
             [0; 25],
-            &(vec![E::ZERO; 29], E::ZERO),
+            &(vec![E::ZERO; params.bit_vars], E::ZERO),
             &op,
         )?
         .key;
@@ -110,6 +116,22 @@ impl Terminal {
             .key
             .prove_values(&a.boundary.values(&self.params)?, a.words, seed)?;
         Ok((a.boundary, proof))
+    }
+
+    /// Derive the complete public boundary from an untrusted opening
+    /// without running its native PCS verifier. The returned values are
+    /// accepted only by `verify` on the corresponding recursive proof.
+    pub fn boundary(
+        &self,
+        state: [u64; 25],
+        claim: &Claim,
+        op: &SlabOpening,
+    ) -> Result<Boundary, String> {
+        let a = compile(self.profile, &self.params, state, claim, op)?;
+        if !self.key.same_registration(&a.key) {
+            return Err("SFT1 registration drift".into());
+        }
+        Ok(a.boundary)
     }
 
     pub fn verify(&self, expected: &Boundary, proof: &[u8]) -> Result<(), String> {
@@ -430,6 +452,14 @@ mod tests {
         wire::Reader,
     };
     use dsig_slab::Bits;
+
+    #[test]
+    fn forest_outer_26_bit_opening_registers() {
+        let params = BinPcsParams::for_target(26, BinTarget::Classical128).unwrap();
+        assert_eq!(params.fold_schedule, [5, 3, 3]);
+        let key = Terminal::register_params(FoldProfile::ThreeStage, params).unwrap();
+        assert_eq!(key.params.bit_vars, 26);
+    }
 
     #[test]
     #[ignore = "set DWW_SFX_DIR to three verified native opening fixtures"]
