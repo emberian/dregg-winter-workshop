@@ -41,6 +41,7 @@ open PanZk.Bushel
 open PanZk.Bushel.Kit (W Name)
 open PanZk.Zkvm.WordCompile
 open PanZk.Zkvm.CycleSound
+open PanZk.Zkvm.CycleLanes (Hashed)
 
 set_option autoImplicit false
 
@@ -127,18 +128,18 @@ theorem latch_step (p : Log) (c : Call) (st : St) (r : Result) (header : List W)
 theorem latch_leaf (s : List W) (st : St) : Latch (.leaf s) st := by
   simp [Latch, said]
 
-variable {start : List W → Prop}
+variable {start : List W → Prop} {h : List W → List W}
 
 /-- **The latch.** Along a history without Joins of a voice from the vacant
     start, the state reached is a voice state, every statement was made at a
     sequence number below the cell's next one, and the statements' sequence
     numbers strictly increase. -/
 theorem run_latch (zeros : ∀ s, start s → s = List.replicate 9 0#64) {log : Log} {t : List W}
-    (h : Run cls.Step (fun _ _ _ _ => False) start log t) :
+    (hr : Run (cls.Step h) (fun _ _ _ _ => False) start log t) :
     ∃ st : St, t = st.cells ∧ Latch log st :=
   cls.run_inv Latch
     (fun s hs => ⟨cls.vacant, (zeros s hs).trans cls.cells_vacant.symm, latch_leaf s _⟩)
-    (fun p c st r header hlen inv run => latch_step p c st r header hlen inv run) h
+    (fun p c st r header hlen inv run => latch_step p c st r header hlen inv run) hr
 
 /-- In a list whose keys strictly increase, two entries with one key are one
     entry. -/
@@ -162,9 +163,9 @@ private theorem key_inj {α : Type} (l : List (W × α))
 /-- **One statement per sequence number.** Two statements of one history of
     a voice at one sequence number are one statement. -/
 theorem said_once (zeros : ∀ s, start s → s = List.replicate 9 0#64) {log : Log} {t : List W}
-    (h : Run cls.Step (fun _ _ _ _ => False) start log t) {a b : W × Name}
+    (hr : Run (cls.Step h) (fun _ _ _ _ => False) start log t) {a b : W × Name}
     (ha : a ∈ said log) (hb : b ∈ said log) (same : a.1 = b.1) : a = b := by
-  obtain ⟨_, _, _, incr⟩ := run_latch zeros h
+  obtain ⟨_, _, _, incr⟩ := run_latch zeros hr
   exact key_inj _ incr ha hb same
 
 variable {A ι : Type} {L : Leaf} {H : Compress} {G : Combine} {keys : KeyList ι} {play : Play ι}
@@ -172,7 +173,7 @@ variable {A ι : Type} {L : Leaf} {H : Compress} {G : Combine} {keys : KeyList �
   {count : PanZk.Zkvm.CycleCounter.Counter} {coins : List PanZk.Zkvm.LineFold.E}
 
 /-- **What a receipt of a voice says.** Under a registration of the voice's
-    circuit with no Join key at the constant start of nine zero words,
+    circuit (it has no hash port; `h` is any image) with no Join key at the constant start of nine zero words,
     outside the failure event: an accepted receipt of size `n` has a history
     of `n` steps of the voice whose digest is the receipt's; the state it
     publishes is a voice state; and the statements of that history are in
@@ -182,10 +183,11 @@ variable {A ι : Type} {L : Leaf} {H : Compress} {G : Combine} {keys : KeyList �
     `CycleBase.base_constant` proves for the Base key of a registration at
     `Start::Constant` of nine zero words. -/
 theorem receipt_latch
-    (res : Residual (Relation cls.circuit cls.ports) (fun _ _ _ _ => False) L H G keys play e)
+    (res : Residual (Hashed.Relation h cls.circuit cls.ports cls.hashPorts) (fun _ _ _ _ => False)
+      L H G keys play e)
     (accepted : Decision keys e a f κ count coins)
-    (clean : ¬ Failure A (Relation cls.circuit cls.ports) (fun _ _ _ _ => False) L H G keys play κ
-      count coins)
+    (clean : ¬ Failure A (Hashed.Relation h cls.circuit cls.ports cls.hashPorts)
+      (fun _ _ _ _ => False) L H G keys play κ count coins)
     (zeros : ∀ s, e.start a s → s = List.replicate 9 0#64) :
     ∃ (log : Log) (st : St), log.size = PanZk.Zkvm.CycleCounter.value count ∧
       log.digest L H G = f.digest ∧ f.state = st.cells ∧ Latch log st := by

@@ -1,5 +1,6 @@
 import PanZk.Bushel.Cell
 import PanZk.Bushel.ClassKit
+import PanZk.Zkvm.CycleLanes
 
 /-!
 # A class of the kit in the recursive cycle
@@ -13,12 +14,17 @@ path takes at most three ticks (`ticks`), and the layout equations.
 
 From those, once for every class:
 
-* `circuit`, `ports`: what the cycle registers, the program padded to the
-  small bucket under the cell ports (`Cell.classPorts`);
+* `circuit`, `ports`, `hashPorts`: what the cycle registers, the program
+  padded to the small bucket under the cell ports (`Cell.classPorts`), and
+  the class's hash ports (`hashes`) at the words of those ports;
 * `relation_step`: the registered relation relates only steps of the class
-  (`Step`): whatever the word trace, the state before is a state of the
+  (`Step h`): whatever the word trace, the state before is a state of the
   class, the published words are a call, a header and that call's result
-  words, and the state after is the step's;
+  words, the state after is the step's, and every hash port of the class
+  holds of the call's words and the state's (`Ported`), for the image `h`
+  the registration computes (`CycleWork.portHash perm` for a registration
+  of the cycle). `relation_step_nil` is its instance for a class with no
+  hash port at the relation without hashes;
 * `history`: `CycleSound.reaches` at that relation;
 * `run_inv`: a property of states that every step keeps holds of the state
   a history without Joins reaches;
@@ -27,6 +33,14 @@ From those, once for every class:
 
 A class file is then its step, its program, one `Class` value and the
 theorems about its step.
+
+Hash ports. The program of a class computes no hash. A class that needs one
+declares a port (`Port`): some argument words of every call are the first
+words of the image of some argument and state words. The caller computes
+them off the circuit, the registration states them as an equation on every
+step (`CycleLanes.Hashed`), and an arm that needs the claim compares its own
+words with them in a guard. The port holds on every call of every operation,
+so its Keccak instances are paid on every step.
 -/
 
 namespace PanZk.Bushel.Kit
@@ -34,9 +48,47 @@ namespace PanZk.Bushel.Kit
 open PanZk.Bushel
 open PanZk.Zkvm.WordCompile
 open PanZk.Zkvm.CycleSound
+open PanZk.Zkvm.CycleLanes (HashPort Hashed)
 open PanZk.Compile.Proc (encodeP nPortsP)
 
 set_option autoImplicit false
+
+/-! ## Hash ports of a class -/
+
+/-- A word a hash port of a class reads: argument word `i` of the call, or
+    word `j` of the state before it. -/
+inductive Src where
+  | arg (i : Nat)
+  | cell (j : Nat)
+  deriving DecidableEq, Repr
+
+/-- The word is an argument word of `nargs` or a state word of `k`. -/
+def Src.fits (nargs k : Nat) : Src → Bool
+  | .arg i => decide (i < nargs)
+  | .cell j => decide (j < k)
+
+/-- The word in a call's argument words `args` and a state's cells `cells`. -/
+def Src.read (args cells : List W) : Src → W
+  | .arg i => args.getD i 0
+  | .cell j => cells.getD j 0
+
+/-- The word's index in a trace under the cell ports (`Cell.ports`):
+    argument `i` is word `i`, state word `j` is word `nargs + tmp + j`. -/
+def Src.index (nargs tmp : Nat) : Src → Nat
+  | .arg i => i
+  | .cell j => nargs + tmp + j
+
+/-- A hash port of a class: on every call, the argument words at `output`
+    are the first words of the image of the words at `input`. -/
+structure Port where
+  input : List Src
+  output : List Nat
+  deriving DecidableEq, Repr
+
+/-- The port reads argument and state words of a class with `nargs`
+    argument words and `k` state words, and states argument words. -/
+def Port.fits (nargs k : Nat) (q : Port) : Bool :=
+  q.input.all (Src.fits nargs k) && q.output.all fun i => decide (i < nargs)
 
 /-- A class of the kit with calls `C`, states `S`, results `R` and reasons
     `Y`, as the cycle registers it. The first `k` cells are the state, and
@@ -65,6 +117,8 @@ structure Class (C S R Y : Type) where
   ticks : (dispatch K parms).maxTicks ≤ 3
   k_le : k ≤ K.sg.ncells
   hdr_le : hdr ≤ K.sg.ncells + 1
+  hashes : List Port := []
+  hashes_fit : ∀ q ∈ hashes, q.fits K.sg.nargs k = true := by decide
 
 /-- The turns a history published: the words of every Step of the tree. -/
 def pubs : Log → List (List W)
@@ -88,16 +142,36 @@ def circuit : WordCircuit := progCircuit cl.K.sg cl.padded
 /-- The ports the cycle registers for it. -/
 def ports : Ports := Cell.classPorts cl.K.sg cl.padded cl.hdr cl.k 4#64
 
+/-- The hash ports the cycle registers for it: the class's `hashes` at the
+    trace words of `ports`. -/
+def hashPorts : List HashPort :=
+  cl.hashes.map fun q => ⟨q.input.map (Src.index cl.K.sg.nargs (progTmp cl.K.sg cl.padded)), q.output⟩
+
 /-- The class's step. -/
 def stepOf (c : C) (s : S) : Option R := step cl.K.tag cl.K.refuse cl.arms c s
 
-/-- One turn of a cell of the class as a step records it: from the cells of
-    a state, publishing a call, a header and the call's result words, to
-    the cells of the state the step leaves. -/
-def Step (s x t : List W) : Prop :=
+/-- Every hash port of the class holds of call `c` on state `st`, for the
+    image `h`: its output words of the call are the first words of `h` of
+    its input words. -/
+def Ported (h : List W → List W) (c : C) (st : S) : Prop :=
+  ∀ q ∈ cl.hashes, q.output.map (fun i => (cl.words c).getD i 0) =
+    (h (q.input.map (Src.read (cl.words c) (cl.cells st)))).take q.output.length
+
+/-- One turn of a cell of the class as a step records it, for the image `h`
+    of its hash ports: from the cells of a state, publishing a call, a
+    header and the call's result words, to the cells of the state the step
+    leaves; and the call's words meet every hash port of the class. -/
+def Step (h : List W → List W) (s x t : List W) : Prop :=
   ∃ (c : C) (st : S) (r : R) (header : List W), header.length = cl.hdr ∧
     s = cl.cells st ∧ cl.stepOf c st = some r ∧
-    x = cl.words c ++ header ++ cl.results r ∧ t = cl.cells (cl.after r)
+    x = cl.words c ++ header ++ cl.results r ∧ t = cl.cells (cl.after r) ∧ cl.Ported h c st
+
+/-- A class with no hash port meets its ports for every image. -/
+theorem ported_nil (none : cl.hashes = []) (h : List W → List W) (c : C) (st : S) :
+    cl.Ported h c st := by
+  intro q mem
+  rw [none] at mem
+  cases mem
 
 theorem padded_run (e : List W) :
     cl.padded.run cl.K.sg e = ((cl.prog.run cl.K.sg e).1, (cl.prog.run cl.K.sg e).2.1, 3) :=
@@ -121,9 +195,13 @@ private theorem list_eq_range (l : List W) (n : Nat) (h : l.length = n) :
     simp [List.getD_eq_getElem?_getD, List.getElem?_eq_getElem h1]
 
 /-- A turn of the compiled class from `k` state words is a step of the
-    class. -/
-theorem turn_step {s x t : List W} (h : Cell.Turn cl.K.sg cl.padded cl.hdr cl.k s x t)
-    (len : s.length = cl.k) : cl.Step s x t := by
+    class whose call has `nargs` words, its hash ports aside. -/
+private theorem turn_of {s x t : List W} (h : Cell.Turn cl.K.sg cl.padded cl.hdr cl.k s x t)
+    (len : s.length = cl.k) :
+    ∃ (c : C) (st : S) (r : R) (header : List W), header.length = cl.hdr ∧
+      s = cl.cells st ∧ cl.stepOf c st = some r ∧
+      x = cl.words c ++ header ++ cl.results r ∧ t = cl.cells (cl.after r) ∧
+      (cl.words c).length = cl.K.sg.nargs := by
   obtain ⟨args, header, cells, alen, hlen, run, rfl, rfl⟩ := h
   have ea : args = cl.words (cl.ofWords fun i => args.getD i 0) := by
     rw [cl.words_of]
@@ -144,25 +222,75 @@ theorem turn_step {s x t : List W} (h : Cell.Turn cl.K.sg cl.padded cl.hdr cl.k 
     have e : cl.K.cells r = cells := Option.some.inj run'
     rw [cl.cells_eq] at e
     subst e
-    refine ⟨c, st, r, header, hlen, rfl, hs, ?_, ?_⟩
+    refine ⟨c, st, r, header, hlen, rfl, hs, ?_, ?_, alen⟩
     · rw [List.drop_left' (cl.cells_len _)]
     · rw [List.take_left' (cl.cells_len _)]
 
 /-- **The registered relation of a class's circuit relates only steps of the
-    class**, for every state, published words and successor. No assumption
-    is made about how the trace was produced. -/
-theorem relation_step {s x t : List W} (h : Relation cl.circuit cl.ports s x t) :
-    cl.Step s x t := by
+    class**, for every state, published words and successor, and for every
+    image `h` of the hash ports: a trace that satisfies the circuit, its
+    fixed words and its hash ports is a step whose call meets every port of
+    the class at `h`. No assumption is made about how the trace was
+    produced. -/
+theorem relation_step {h : List W → List W} {s x t : List W}
+    (hr : Hashed.Relation h cl.circuit cl.ports cl.hashPorts s x t) : cl.Step h s x t := by
+  obtain ⟨w, ⟨sat, fixed, hp⟩, hs, hx, ht⟩ := hr
   have len : s.length = cl.k := by
-    obtain ⟨w, -, -, rfl, -, -⟩ := h
+    rw [← hs]
     simp [ports, Cell.classPorts, Cell.ports]
   have tmp : cl.hdr ≤ progTmp cl.K.sg cl.padded := by
     have := cl.hdr_le
     unfold progTmp
     omega
-  exact cl.turn_step
+  obtain ⟨c, st, r, header, hlen, es, run, ex, et, wlen⟩ := cl.turn_of
     (Cell.relation_turn cl.K.sg cl.padded cl.padded_ok cl.hdr cl.k cl.k_le tmp 4#64
-      cl.padded_ticks h) len
+      cl.padded_ticks ⟨w, sat, fixed, hs, hx, ht⟩) len
+  refine ⟨c, st, r, header, hlen, es, run, ex, et, ?_⟩
+  have arg : ∀ i, i < cl.K.sg.nargs → (cl.words c).getD i 0 = w i := by
+    intro i hi
+    have e1 : x.getD i 0 = (cl.words c).getD i 0 := by
+      rw [ex, List.append_assoc, List.getD_eq_getElem?_getD, List.getElem?_append_left (by omega),
+        ← List.getD_eq_getElem?_getD]
+    have pi : cl.ports.pub[i]? = some i := by
+      show (List.range cl.K.sg.nargs ++ _ ++ _)[i]? = some i
+      rw [List.getElem?_append_left (by simp; omega), List.getElem?_append_left (by simp; omega)]
+      simp [hi]
+    have e2 : x.getD i 0 = w i := by
+      rw [← hx, List.getD_eq_getElem?_getD, List.getElem?_map, pi]
+      rfl
+    rw [← e1, e2]
+  have cell : ∀ j, j < cl.k →
+      (cl.cells st).getD j 0 = w (cl.K.sg.nargs + progTmp cl.K.sg cl.padded + j) := by
+    intro j hj
+    rw [← es, ← hs]
+    simp [ports, Cell.classPorts, Cell.ports, List.getD_eq_getElem?_getD, hj]
+  intro q mem
+  have fit := cl.hashes_fit q mem
+  simp only [Port.fits, Bool.and_eq_true, List.all_eq_true] at fit
+  have hq := hp _ (List.mem_map_of_mem (f := fun q : Port =>
+    (⟨q.input.map (Src.index cl.K.sg.nargs (progTmp cl.K.sg cl.padded)), q.output⟩ : HashPort)) mem)
+  have o : q.output.map (fun i => (cl.words c).getD i 0) = q.output.map w :=
+    List.map_congr_left fun i hi => arg i (of_decide_eq_true (fit.2 i hi))
+  have ins : q.input.map (Src.read (cl.words c) (cl.cells st)) =
+      (q.input.map (Src.index cl.K.sg.nargs (progTmp cl.K.sg cl.padded))).map w := by
+    rw [List.map_map]
+    apply List.map_congr_left
+    intro y hy
+    have fy := fit.1 y hy
+    cases y with
+    | arg i => exact arg i (of_decide_eq_true fy)
+    | cell j => exact cell j (of_decide_eq_true fy)
+  rw [o, ins]
+  exact hq
+
+/-- **A class with no hash port**: the registered relation without hashes
+    relates only steps of the class, at every image. The instance of
+    `relation_step` by `Hashed.relation_nil`. -/
+theorem relation_step_nil (none : cl.hashes = []) (h : List W → List W) {s x t : List W}
+    (hr : Relation cl.circuit cl.ports s x t) : cl.Step h s x t := by
+  apply cl.relation_step
+  rw [hashPorts, none]
+  exact (Hashed.relation_nil h _ _ s x t).2 hr
 
 variable {A ι : Type} {L : Leaf} {H : Compress} {G : Combine} {keys : KeyList ι} {play : Play ι}
   {e : Experiment A ι} {a : A} {f : Frame} {κ : Kind}
@@ -171,19 +299,22 @@ variable {A ι : Type} {L : Leaf} {H : Compress} {G : Combine} {keys : KeyList �
 
 /-- **The history of a cell of the class.** Outside the failure event, an
     accepted receipt of size `n` under a registration of the class's circuit
-    is the root of a tree with `n` inner nodes: every leaf at a start the
-    registration admits, every Step a step of the class, every Join an
-    application of the registered join relation, and the tree digest is the
-    receipt's.
+    and hash ports is the root of a tree with `n` inner nodes: every leaf at
+    a start the registration admits, every Step a step of the class whose
+    call meets the class's hash ports at `h`, every Join an application of
+    the registered join relation, and the tree digest is the receipt's.
 
     Undischarged premise: `Residual` (its docstring names who discharges
-    each field). -/
-theorem history
-    (res : Residual (Relation cl.circuit cl.ports) J L H G keys play e)
+    each field; its Step field at `h := CycleWork.portHash perm` is
+    `CycleStep.step_field`, whose own premise is the Keccak coprocessor
+    computing `perm`). -/
+theorem history {h : List W → List W}
+    (res : Residual (Hashed.Relation h cl.circuit cl.ports cl.hashPorts) J L H G keys play e)
     (accepted : Decision keys e a f κ count coins)
-    (clean : ¬ Failure A (Relation cl.circuit cl.ports) J L H G keys play κ count coins) :
+    (clean : ¬ Failure A (Hashed.Relation h cl.circuit cl.ports cl.hashPorts) J L H G keys play κ
+      count coins) :
     ∃ log : Log, log.size = PanZk.Zkvm.CycleCounter.value count ∧
-      Run cl.Step J (e.start a) log f.state ∧ log.digest L H G = f.digest := by
+      Run (cl.Step h) J (e.start a) log f.state ∧ log.digest L H G = f.digest := by
   obtain ⟨log, n, run, d⟩ := reaches res accepted clean
   exact ⟨log, n, run.mono (fun _ _ _ r => cl.relation_step r) (fun _ _ _ _ j => j), d⟩
 
@@ -206,18 +337,18 @@ theorem cells_vacant : cl.cells cl.vacant = List.replicate cl.k 0#64 := by
     it reaches. If it holds of every leaf the registration admits and every
     step of the class extends it, it holds of the state any history without
     Joins reaches, which is a state of the class. -/
-theorem run_inv {start : List W → Prop} (P : Log → S → Prop)
+theorem run_inv {h : List W → List W} {start : List W → Prop} (P : Log → S → Prop)
     (init : ∀ s, start s → ∃ st, s = cl.cells st ∧ P (.leaf s) st)
     (keep : ∀ (p : Log) (c : C) (st : S) (r : R) (header : List W), header.length = cl.hdr →
       P p st → cl.stepOf c st = some r →
       P (.step p (cl.words c ++ header ++ cl.results r) (cl.cells (cl.after r))) (cl.after r))
-    {log : Log} {t : List W} (h : Run cl.Step (fun _ _ _ _ => False) start log t) :
+    {log : Log} {t : List W} (hr : Run (cl.Step h) (fun _ _ _ _ => False) start log t) :
     ∃ st, t = cl.cells st ∧ P log st := by
-  induction h with
+  induction hr with
   | leaf hs => exact init _ hs
   | step _ rel ih =>
     obtain ⟨st, rfl, p⟩ := ih
-    obtain ⟨c, st', r, header, hlen, same, run, rfl, rfl⟩ := rel
+    obtain ⟨c, st', r, header, hlen, same, run, rfl, rfl, -⟩ := rel
     obtain rfl := cl.cells_inj _ _ same
     exact ⟨cl.after r, rfl, keep _ c st r header hlen p run⟩
   | join _ _ rel => exact rel.elim
@@ -375,8 +506,9 @@ variable {A ι : Type} {L : Leaf} {H : Compress} {G : Combine} {keys : KeyList �
     of the class extends it, and every Join of the class combines it, then
     it holds of the state any history of the registered relations reaches,
     which is a state of the class. The history is one of the compiled
-    circuits' relations: nothing is assumed about its Steps and Joins. -/
-theorem tree_inv {start : List W → Prop} (P : Log → S → Prop)
+    circuits' relations, the Steps' with the class's hash ports at any
+    image `h`: nothing is assumed about its Steps and Joins. -/
+theorem tree_inv {h : List W → List W} {start : List W → Prop} (P : Log → S → Prop)
     (init : ∀ s, start s → ∃ st, s = cl.cells st ∧ P (.leaf s) st)
     (keep : ∀ (p : Log) (c : C) (st : S) (r : R) (header : List W), header.length = cl.hdr →
       P p st → cl.stepOf c st = some r →
@@ -384,13 +516,14 @@ theorem tree_inv {start : List W → Prop} (P : Log → S → Prop)
     (joined : ∀ (pl pr : Log) (tag : W) (l r t : S), P pl l → P pr r →
       joinStep j.arms tag l r = some t → P (.join pl pr [tag] (cl.cells t)) t)
     {log : Log} {t : List W}
-    (h : Run (Relation cl.circuit cl.ports) (JoinRelation j.circuit j.ports) start log t) :
+    (hr : Run (Hashed.Relation h cl.circuit cl.ports cl.hashPorts) (JoinRelation j.circuit j.ports)
+      start log t) :
     ∃ st, t = cl.cells st ∧ P log st := by
-  induction h with
+  induction hr with
   | leaf hs => exact init _ hs
   | step _ rel ih =>
     obtain ⟨st, rfl, p⟩ := ih
-    obtain ⟨c, st', r, header, hlen, same, run, rfl, rfl⟩ := cl.relation_step rel
+    obtain ⟨c, st', r, header, hlen, same, run, rfl, rfl, -⟩ := cl.relation_step rel
     obtain rfl := cl.cells_inj _ _ same
     exact ⟨cl.after r, rfl, keep _ c st r header hlen p run⟩
   | join _ _ rel ihl ihr =>
@@ -408,15 +541,15 @@ theorem tree_inv {start : List W → Prop} (P : Log → S → Prop)
     Undischarged premise: `Residual` (its docstring names who discharges
     each field; `CycleJoin`'s last example fills `base`, `step`, `join` and
     `shared` for a tree registration). -/
-theorem history
-    (res : Residual (Relation cl.circuit cl.ports) (JoinRelation j.circuit j.ports) L H G keys
-      play e)
+theorem history {h : List W → List W}
+    (res : Residual (Hashed.Relation h cl.circuit cl.ports cl.hashPorts)
+      (JoinRelation j.circuit j.ports) L H G keys play e)
     (accepted : Decision keys e a f κ count coins)
-    (clean : ¬ Failure A (Relation cl.circuit cl.ports) (JoinRelation j.circuit j.ports) L H G
-      keys play κ count coins) :
+    (clean : ¬ Failure A (Hashed.Relation h cl.circuit cl.ports cl.hashPorts)
+      (JoinRelation j.circuit j.ports) L H G keys play κ count coins) :
     ∃ log : Log, log.size = PanZk.Zkvm.CycleCounter.value count ∧
-      Run (Relation cl.circuit cl.ports) (JoinRelation j.circuit j.ports) (e.start a) log
-        f.state ∧ log.digest L H G = f.digest :=
+      Run (Hashed.Relation h cl.circuit cl.ports cl.hashPorts) (JoinRelation j.circuit j.ports)
+        (e.start a) log f.state ∧ log.digest L H G = f.digest :=
   reaches res accepted clean
 
 /-- **The circuit fits the `WPRG` format** once `progWordCost`, one number read off the syntax of
@@ -444,7 +577,8 @@ theorem bytes_sound (h : progWordCost j.sg j.padded < 2 ^ 32) (C : WordCircuit)
 
 end Join
 
-#assert_std_axioms Class.turn_step Class.relation_step Class.history Class.run_inv
+#assert_std_axioms Class.ported_nil Class.relation_step Class.relation_step_nil Class.history
+  Class.run_inv
 #assert_std_axioms Join.relation_join Join.Rel.at Join.tree_inv Join.history
 #assert_std_axioms Class.circuit_fits Class.bytes_sound Join.circuit_fits Join.bytes_sound
 

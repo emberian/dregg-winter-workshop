@@ -40,6 +40,7 @@ open PanZk.Bushel
 open PanZk.Bushel.Kit
 open PanZk.Zkvm.WordCompile
 open PanZk.Zkvm.CycleSound
+open PanZk.Zkvm.CycleLanes (Hashed)
 
 set_option autoImplicit false
 
@@ -356,18 +357,18 @@ theorem kept_step (p : Log) (c : Call) (st : St) (r : Result) (header : List W)
   · rw [ite_eq_right fun h => code h.2, step_refused run code]
     exact ⟨at_, by_⟩
 
-variable {start : List W → Prop}
+variable {start : List W → Prop} {h : List W → List W}
 
 /-- **A history that reaches number `n + 1` published exactly `n` records, one at each number,
 all for one agent.** Along a history without Joins of the journal from the vacant start, the
 state reached is a journal state, the entries are at the sequence numbers `1 … seq - 1` in order,
 and each was made by the cell's agent. -/
 theorem run_kept (zeros : ∀ s, start s → s = List.replicate 2 0#64) {log : Log} {t : List W}
-    (h : Run cls.Step (fun _ _ _ _ => False) start log t) :
+    (hr : Run (cls.Step h) (fun _ _ _ _ => False) start log t) :
     ∃ st : St, t = st.cells ∧ Kept log st :=
   cls.run_inv Kept
     (fun s hs => ⟨cls.vacant, (zeros s hs).trans cls.cells_vacant.symm, rfl, fun e he => by cases he⟩)
-    (fun p c st r header hlen inv run => kept_step p c st r header hlen inv run) h
+    (fun p c st r header hlen inv run => kept_step p c st r header hlen inv run) hr
 
 /-- The entry at place `i` of a kept history was journaled at sequence number `i + 1`. -/
 theorem entry_at {log : Log} {st : St} (k : Kept log st) (i : Nat) (e : Entry)
@@ -441,7 +442,7 @@ are the receiver's check of the sealed run (`keygate_witness::verify_episode` co
 statement's context with its place); `hr` and `hs` name the records `entry_record` gives for the
 two entries under `Journals`. -/
 theorem journaled_once (zeros : ∀ s, start s → s = List.replicate 2 0#64) {log : Log} {t : List W}
-    (h : Run cls.Step (fun _ _ _ _ => False) start log t) (id : PanZk.WitnessedCall.Bytes)
+    (run : Run (cls.Step h) (fun _ _ _ _ => False) start log t) (id : PanZk.WitnessedCall.Bytes)
     (j : List CallRecord) (carries : List PanZk.WitnessedCall.Run.Carry)
     (hid : id.length = 32 ∧ PanZk.WitnessedCall.ByteRange id) (hlen : (runCalls j).length < 2 ^ 64)
     (ho : Opened id 0 PanZk.WitnessedCall.Run.zero32 j) {a b : Entry}
@@ -451,7 +452,7 @@ theorem journaled_once (zeros : ∀ s, start s → s = List.replicate 2 0#64) {l
     (hrw : r.witnessedCall = some c) (hsw : s.witnessedCall = some d)
     (hst : c.inst.statement = d.inst.statement) :
     a = b ∨ PanZk.WitnessedCall.Run.Collision id (runCalls j) id (runCalls j) := by
-  obtain ⟨st, _, k⟩ := run_kept zeros h
+  obtain ⟨st, _, k⟩ := run_kept zeros run
   rcases sealed_once id j carries hid hlen ho _ _ r s c d hr hs hrw hsw hst with same | col
   · obtain ⟨i, hi⟩ := List.getElem?_of_mem ha
     obtain ⟨m, hm⟩ := List.getElem?_of_mem hb
@@ -474,10 +475,11 @@ Undischarged premises: `Residual` (its docstring names who discharges each field
 which `CycleBase.base_constant` proves for the Base key of a registration at the constant start
 of two zero words. -/
 theorem receipt_journal
-    (res : Residual (Relation cls.circuit cls.ports) (fun _ _ _ _ => False) L H G keys play e)
+    (res : Residual (Hashed.Relation h cls.circuit cls.ports cls.hashPorts) (fun _ _ _ _ => False)
+      L H G keys play e)
     (accepted : Decision keys e a f κ count coins)
-    (clean : ¬ Failure A (Relation cls.circuit cls.ports) (fun _ _ _ _ => False) L H G keys play κ
-      count coins)
+    (clean : ¬ Failure A (Hashed.Relation h cls.circuit cls.ports cls.hashPorts)
+      (fun _ _ _ _ => False) L H G keys play κ count coins)
     (zeros : ∀ s, e.start a s → s = List.replicate 2 0#64) :
     ∃ (log : Log) (st : St), log.size = PanZk.Zkvm.CycleCounter.value count ∧
       log.digest L H G = f.digest ∧ f.state = st.cells ∧ Kept log st := by
