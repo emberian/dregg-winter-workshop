@@ -27,11 +27,12 @@ statement and every point, under `P3S03Program.Layout` (the copies fit
 before the statement gates; `P3S03Graph.fits` evaluates it on every build).
 
 What these theorems are about is `den s03.inputCount (program s03).ops`, the
-value of a register of the operation list. That the EVM interpreter
-`P3NativeOrdinary.progLayout` run on `encode (program s03)` returns those two
-registers, with its inputs placed as `inputs` says, is not proved here, and
-neither is how the round gates' and the masks' parts (`roundConst`,
-`roundMatrix`, `maskMatrix`) are evaluated.
+value of a register of the operation list. `P3OrdinaryEvm.s03_frame` proves
+that the compiled EVM interpreter `P3NativeOrdinary.prog`, with its inputs
+placed as `inputs` says, returns the packed words of those two registers from
+its first byte, unless the tape has an explicit Keccak-256 collision. How the
+round gates' and the masks' parts (`roundConst`, `roundMatrix`, `maskMatrix`)
+are evaluated, on the EVM or in Rust, is not proved.
 -/
 namespace Dreggference.Evm.P3OrdinaryTape
 set_option autoImplicit false

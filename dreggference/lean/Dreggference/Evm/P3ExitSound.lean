@@ -30,8 +30,11 @@ one.
   the masks' part for the weights.
 
 What these theorems are about is `den exitp.inputCount (program exitp).ops`.
-That the EVM interpreter returns those registers on `encode (program
-exitp)` is not proved here, nor how the round and mask parts are evaluated.
+`P3OrdinaryEvm.exitp_frame` proves that the compiled EVM interpreter
+`progLayout _ (plan exitp) 984 1144` returns the packed words of those two
+registers from its first byte, unless the tape has an explicit Keccak-256
+collision. How the round and mask parts are evaluated (`P3ExitRegular`, its
+extra kernel included) is not proved.
 -/
 namespace Dreggference.Evm.P3ExitTape
 set_option autoImplicit false
