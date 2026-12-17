@@ -26,7 +26,6 @@ fn main() {
         "p3_cosets",
         "p3_privacy_test",
         "p3_stream_salts",
-        "exit_two_trees",
     ] {
         println!("cargo:rustc-check-cfg=cfg({flag})");
     }

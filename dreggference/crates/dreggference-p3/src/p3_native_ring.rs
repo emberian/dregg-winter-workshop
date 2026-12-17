@@ -176,19 +176,9 @@ pub fn exit_advice(
     if opening.len() != 2064 {
         return None;
     }
-    if cfg!(exit_two_trees) {
-        let draws = extract(trace, [27, 18], [5, 4], 6)?;
-        let input = [opening, &draws].concat();
-        return fold_advice::<15>(&input, b"P3Ring/exit2/v02", (11..16).chain(18..28), hash);
-    }
-    let draws = extract(trace, [27, 22, 18], [4, 3, 3], 5)?;
+    let draws = extract(trace, [27, 18], [6, 3], 6)?;
     let input = [opening, &draws].concat();
-    fold_advice::<15>(
-        &input,
-        b"P3Ring/exit1/v01",
-        (11..15).chain(17..20).chain(22..30),
-        hash,
-    )
+    fold_advice::<15>(&input, b"P3Ring/exit6/v03", (11..17).chain(19..28), hash)
 }
 
 fn fold_advice<const HIGH: usize>(
