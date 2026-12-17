@@ -27,7 +27,7 @@ theorem eq_toU256_toNat (x : U256) : x = Nat.toU256 x.toNat := (toU256_toNat x).
 
 /-! ## `PUSH` operands -/
 
-private theorem limbs (a b c d : UInt64) :
+theorem limbs (a b c d : UInt64) :
     U256.toNat ((a, b), (c, d)) = a.toNat * 2 ^ 192 + b.toNat * 2 ^ 128 + c.toNat * 2 ^ 64 + d.toNat := by
   have hb := UInt64.toNat_lt b
   have hd := UInt64.toNat_lt d
