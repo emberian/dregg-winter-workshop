@@ -19,6 +19,10 @@
 //!   `PqTlsnQuorumAttestation` signed by its own 2-of-3 ML-DSA-87 notary committee (the
 //!   construction of the SDK's four-mode test) and runs the real quorum verifier on it.
 //!
+//! `POST /v1/lab/naming/directory` reads what the directory itself publishes and changes nothing:
+//! the finalized roots, the epoch, the count, and for each occupied slot its 50-byte key, record
+//! sequence, lease era and sealed record width. Names are not part of it.
+//!
 //! Every registration finalizes an epoch. `pir-query` compiles a production `Everyday80`
 //! [`EpochPirMirror`] of the finalized root (cached per root digest), stages a fresh OS-entropy
 //! [`EpochPirClient`], and runs the 2-phase lookup.
@@ -329,6 +333,31 @@ pub fn handle_register(body: &Value) -> (u16, Value) {
     let lab_notary = bool_field(body, "lab_notary");
     match with_lab(|lab| register_in(lab, &req, lab_notary, bool_field(body, "include_artifacts"))) {
         Ok(resp) => resp,
+        Err(e) => (500, json!({"error": e})),
+    }
+}
+
+/// Handler for `POST /v1/lab/naming/directory`: the published state of the lab directory.
+pub fn handle_directory(_body: &Value) -> (u16, Value) {
+    let read = with_lab(|lab| {
+        let slots: Vec<Value> = (0..=MAX_LAB_REGISTRATIONS as u64)
+            .filter_map(|slot| lab.dir.entry_at_slot(slot))
+            .map(|e| {
+                json!({
+                    "slot_idx": e.slot_idx,
+                    "name_key_hex": hex(&e.name_key),
+                    "record_seq": e.record_seq,
+                    "lease_era": e.lease_era,
+                    "sealed_record_bytes": e.sealed_record.to_bytes().len(),
+                })
+            })
+            .collect();
+        let mut v = lab.summary();
+        v["slots"] = json!(slots);
+        v
+    });
+    match read {
+        Ok(v) => (200, v),
         Err(e) => (500, json!({"error": e})),
     }
 }
@@ -852,6 +881,7 @@ fn merge(into: &mut Value, from: Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dreggference_sdk::oblivious_naming::derive_name_key;
 
     /// One test drives the shared lab state in sequence (tests run in parallel otherwise).
     #[test]
@@ -896,6 +926,18 @@ mod tests {
         let (s, v) = handle_register(&json!({"mode": "web_attested", "name": "x", "domain": "ember.software", "lab_notary": true}));
         assert_eq!(s, 200, "{v}");
         eprintln!("register web_attested: {v}");
+
+        // The directory read lists every occupied slot by key, and the key of a registered
+        // name is the one its registration reported.
+        let (s, dir) = super::super::route_waiting("POST", "/v1/lab/naming/directory", b"");
+        assert_eq!(s, 200, "{dir}");
+        let slots = dir["slots"].as_array().unwrap();
+        assert_eq!(slots.len() as u64, dir["registered_count"].as_u64().unwrap());
+        assert_eq!(slots.len(), 4);
+        let alice_key = derive_name_key("alice").unwrap();
+        assert!(slots.iter().any(|e| e["slot_idx"].as_u64() == Some(slot_alice)
+            && e["name_key_hex"].as_str() == Some(hex(&alice_key).as_str())));
+        assert!(!dir.to_string().contains("\"alice\""));
 
         // Hit with record decode (through the router).
         let (s, v) = super::super::route_waiting(
