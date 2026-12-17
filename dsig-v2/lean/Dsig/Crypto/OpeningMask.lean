@@ -1482,6 +1482,18 @@ theorem shiftKer_shiftKer (h2 : (2 : F) = 0) {unif : Idx → Bool} {Fib : (Idx �
   rw [h]
   exact shiftBy_shiftBy h2 unif _ t t'
 
+/-- `shiftKer hm t t'` depends on `t'` through its data only. -/
+theorem shiftKer_congr {unif : Idx → Bool} {Fib : (Idx → F) → KF → F}
+    {S : (Idx → F) → KS → F} {LR : (Idx → F) → KL → F} {W : (Idx → F) → KW → F}
+    (hm : MaskedKer unif Fib S LR W) (t t₁' t₂' : Idx → F)
+    (h : ∀ i, unif i = false → t₁' i = t₂' i) : shiftKer hm t t₁' = shiftKer hm t t₂' := by
+  have hmask : maskKer hm t t₁' = maskKer hm t t₂' :=
+    maskKer_of_data_sum hm t t₁' t t₂' (fun i hi => by rw [h i hi])
+  funext i
+  cases hi : unif i
+  · rw [shiftKer_data hm t t₁' i hi, shiftKer_data hm t t₂' i hi, h i hi]
+  · rw [shiftKer_unif hm t t₁' i hi, shiftKer_unif hm t t₂' i hi, hmask]
+
 /-- **A and B together on `ker W`.** Under H1, H2 and `ker W`-qualified H3, any two tables `t, t'`
 with matching public word-claim answer `W t = W t'` share a linear view via a table `t''` carrying
 the caller data of `t'` and translated uniform words of `t`. -/
@@ -1880,6 +1892,7 @@ theorem gf2_wordToy_not_masked :
 #assert_std_axioms shiftKer_unif
 #assert_std_axioms shiftKer_view
 #assert_std_axioms shiftKer_shiftKer
+#assert_std_axioms shiftKer_congr
 #assert_std_axioms two_tables_one_view_ker
 #assert_std_axioms no_row_cancels_early_outside_kerW
 #assert_std_axioms not_kernelReachesEarly_of_wordClaim
