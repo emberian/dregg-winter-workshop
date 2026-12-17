@@ -20,7 +20,7 @@
 //! A receiver needs only [`InferStep::register`] and [`expected_transcript`].
 use crate::simd_jit::{CompiledWordWitness, SimdJitError};
 use dsig_sheetpan::StepError;
-use dsig_sheetpan::transition::join::prefix::{Accepted, Count, Cycle, Program};
+use dsig_sheetpan::transition::prefix::{Accepted, Count, Cycle, Program};
 use dsig_slab::slab_circuit::LoadedSlabCircuit;
 
 /// The nano model's token step (`Dsig.Infer.Cycle.circuit` at `Cfg.nano`).

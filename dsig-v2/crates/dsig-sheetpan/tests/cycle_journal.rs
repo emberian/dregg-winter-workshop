@@ -14,7 +14,7 @@
 //! DSIG_THREADS=4 RAYON_NUM_THREADS=4 cargo test --locked -p dsig-sheetpan --test cycle_journal -- --nocapture
 //! ```
 use dsig_sheetpan::StepError;
-use dsig_sheetpan::transition::join::prefix::{Count, Cycle, Program};
+use dsig_sheetpan::transition::prefix::{Count, Cycle, Program};
 use std::time::Instant;
 
 const JOURNAL: &[u8] = include_bytes!("../descriptors/cycle_journal.wprg");

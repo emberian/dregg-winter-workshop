@@ -10,7 +10,7 @@
 //! DSIG_THREADS=4 RAYON_NUM_THREADS=4 cargo test --locked -p dsig-sheetpan --test cycle -- --nocapture
 //! ```
 use dsig_sheetpan::StepError;
-use dsig_sheetpan::transition::join::prefix::{Accepted, Count, Cycle, Ports, Program, Size, Start};
+use dsig_sheetpan::transition::prefix::{Accepted, Count, Cycle, Ports, Program, Size, Start};
 use dsig_sheetpan::transition::State;
 use dsig_slab::word_ops::WordCircuitBundle;
 use std::time::Instant;

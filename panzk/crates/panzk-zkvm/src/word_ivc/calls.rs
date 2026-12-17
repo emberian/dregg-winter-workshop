@@ -5,7 +5,7 @@
 use crate::sem_vm::{SemEffect, SemRegion, SemVmProgram, StateRootMode, SubcallPort};
 use dsig_sheetpan::{
     StepError,
-    transition::join::prefix::Program,
+    transition::prefix::Program,
 };
 use dsig_slab::word_ops::{ShiftOp, WordLin as L, WordSystem, WordSystemComposer};
 
@@ -694,7 +694,7 @@ mod tests {
     /// --nocapture` with `DSIG_THREADS=4 RAYON_NUM_THREADS=4`.
     #[test]
     fn recursive_call_receipt() {
-        use dsig_sheetpan::transition::join::prefix::Cycle;
+        use dsig_sheetpan::transition::prefix::Cycle;
         let program = SemVmProgram::embedded_oblivious_branch_and_loop().unwrap();
         let calls = CallRelation::fixed(&program, &dispatch(3), &[]).unwrap();
         let initial = [0, 101, 2, 50];

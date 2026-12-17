@@ -99,68 +99,6 @@ fn root(bytes: &[u8; 48]) -> [u64; 6] {
     core::array::from_fn(|i| u64::from_le_bytes(bytes[i * 8..i * 8 + 8].try_into().unwrap()))
 }
 
-/// A folded join continues recording on the exact same transcript.
-pub(in crate::transition::join) enum Origin {
-    Joined(TranscriptRecorder, Vec<SqueezeDstSpan>),
-}
-
-pub(in crate::transition::join) fn compile_tape(
-    layout: &Layout,
-    segs: Segs,
-    origin: Origin,
-    op: &SlabOpening,
-    words: &mut [u64],
-    spec: &mut UnifiedStepSpec,
-) -> Result<(Ports, usize), String> {
-    let params = super::params().map_err(|e| format!("{e:?}"))?;
-    compile_pcs(layout, segs, origin, op, words, spec, &params)
-}
-
-// All callers register a single-claim PCS. The schedule, tree count,
-// work and number of draws never come from the witness.
-pub(in crate::transition::join) fn compile_pcs(
-    layout: &Layout,
-    segs: Segs,
-    origin: Origin,
-    op: &SlabOpening,
-    words: &mut [u64],
-    spec: &mut UnifiedStepSpec,
-    params: &BinPcsParams,
-) -> Result<(Ports, usize), String> {
-    compile_with_tail(layout, segs, origin, op, words, spec, params, None)
-}
-
-pub(in crate::transition::join) type Trailer<'a> =
-    dyn FnMut(&mut TranscriptRecorder, &mut Vec<SqueezeDstSpan>) -> Result<(), String> + 'a;
-#[allow(clippy::too_many_arguments)]
-pub(in crate::transition::join) fn compile_with_tail(
-    layout: &Layout,
-    segs: Segs,
-    origin: Origin,
-    op: &SlabOpening,
-    words: &mut [u64],
-    spec: &mut UnifiedStepSpec,
-    params: &BinPcsParams,
-    tail: Option<&mut Trailer<'_>>,
-) -> Result<(Ports, usize), String> {
-    let Origin::Joined(mut rec, mut dst) = origin;
-    let opened = record(layout, segs, &mut rec, &mut dst, op, words, spec, params)?;
-    if let Some(append) = tail {
-        append(&mut rec, &mut dst)?;
-    }
-    let auth_start = seal(
-        layout,
-        segs.keccak,
-        rec,
-        &dst,
-        &[&opened],
-        words,
-        spec,
-        params,
-    )?;
-    Ok((opened.0, auth_start))
-}
-
 // Whether `params` is one of the compact schedules, whose transcript is
 // bounded by the rows below the opening hashes.
 fn compact(params: &BinPcsParams) -> Result<bool, String> {
@@ -179,7 +117,7 @@ fn compact(params: &BinPcsParams) -> Result<bool, String> {
 /// openings may be recorded on one tape, each after a
 /// `TranscriptRecorder::restart`, before the one [`seal`].
 #[allow(clippy::too_many_arguments)]
-pub(in crate::transition::join) fn record(
+pub(in crate::transition) fn record(
     layout: &Layout,
     segs: Segs,
     recorder: &mut TranscriptRecorder,
@@ -322,7 +260,7 @@ pub(in crate::transition::join) fn record(
 /// segment covers every absorb, squeeze and capacity handoff, including
 /// each prefix-to-opening permutation. Returns the total number of calls.
 #[allow(clippy::too_many_arguments)]
-pub(in crate::transition::join) fn seal(
+pub(in crate::transition) fn seal(
     layout: &Layout,
     keccak: SegId,
     recorder: TranscriptRecorder,
@@ -346,7 +284,7 @@ pub(in crate::transition::join) fn seal(
         crate::gadgets::wrap_fiber::auth::check_space(total, params.queries)
             .map_err(|_| "insufficient Keccak rows for opening authentication")?;
     }
-    let auth_start = crate::transition::join::prefix::tape::compile_recorded(
+    let auth_start = crate::transition::prefix::tape::compile_recorded(
         layout, keccak, rec, dst, words, spec,
     )?
     .calls;
@@ -370,7 +308,7 @@ pub(in crate::transition::join) fn seal(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dsig_binfield::{BinCommitment, BinPcsProof, BinTarget, BinTranscript};
+    use dsig_binfield::{BinPcsProof, BinTarget, BinTranscript};
     use dsig_field::keccak::State;
 
     fn replay(
@@ -402,63 +340,30 @@ mod tests {
         (folds, native)
     }
 
+    type Origin = (TranscriptRecorder, Vec<SqueezeDstSpan>);
+
     // A recorded prefix of `n` permutation calls, ending at its aligned state.
     fn record(n: usize) -> (State, Origin) {
         let mut rec = TranscriptRecorder::from_aligned_state([0; 25]);
         rec.absorb_const_words(&vec![17; n * 16]);
         let (state, count) = rec.checkpoint();
         assert_eq!(count, n);
-        (state, Origin::Joined(rec, vec![]))
+        (state, (rec, vec![]))
     }
 
-    #[test]
-    fn folded_draws_match_native() {
-        let layout = Layout::new(&[("k", 25), ("t", 22), ("d", 22)]).unwrap();
-        let segs = Segs {
-            keccak: layout.id("k").unwrap(),
-            tape: layout.id("t").unwrap(),
-            data: layout.id("d").unwrap(),
-        };
-        let params = super::super::super::prefix::folded_params(29).unwrap();
-        let (boundaries, draws) = (&[6, 10][..], 87);
-        // Exercise the recorder independently of grinding or path authentication.
-        let mut op = SlabOpening {
-            commitment: BinCommitment { root: [1; 48] },
-            batch: None,
-            pcs: BinPcsProof {
-                lane_evals: vec![[BinExt::ONE; 64]],
-                sumcheck: vec![[BinExt::ONE, BinExt::ZERO]; 23],
-                fold_terms: vec![[BinExt::ZERO, BinExt::ONE]; 14],
-                inner_roots: boundaries.iter().map(|&i| [i as u8; 48]).collect(),
-                final_coeffs: vec![BinExt::ONE; 513],
-                openings: vec![],
-                pow_nonce: 42,
-                canopies: vec![],
-            },
-        };
-        let (state, origin) = record(1);
-        let (folds, mut native) = replay(state, &op.pcs, boundaries);
-        let mut words = vec![0; layout.words()];
-        let mut spec = super::super::opening::empty();
-        let (ports, _) =
-            compile_pcs(&layout, segs, origin, &op, &mut words, &mut spec, &params).unwrap();
-        spec.validate(&layout).unwrap();
-        assert_eq!(ports.folds, folds);
-        assert_eq!(ports.pins.len(), 25 + 6 * (1 + boundaries.len()));
-        assert_eq!(
-            words[layout.word_range(segs.data).start + ports.query_word - 1],
-            native.draw_word()
-        );
-        assert_eq!(
-            ports.raw_queries,
-            (0..draws).map(|_| native.draw_word()).collect::<Vec<_>>()
-        );
-        op.pcs.inner_roots.pop();
-        let mut spec = super::super::opening::empty();
-        assert!(
-            compile_pcs(&layout, segs, record(1).1, &op, &mut words, &mut spec, &params)
-                .is_err()
-        );
+    // One opening's stream recorded after the prefix `origin`, then sealed.
+    fn compile_pcs(
+        layout: &Layout,
+        segs: Segs,
+        (mut rec, mut dst): Origin,
+        op: &SlabOpening,
+        words: &mut [u64],
+        spec: &mut UnifiedStepSpec,
+        params: &BinPcsParams,
+    ) -> Result<(Ports, usize), String> {
+        let opened = super::record(layout, segs, &mut rec, &mut dst, op, words, spec, params)?;
+        let start = seal(layout, segs.keccak, rec, &dst, &[&opened], words, spec, params)?;
+        Ok((opened.0, start))
     }
 
     #[test]
@@ -507,5 +412,8 @@ mod tests {
             run(too_long, &mut words).err().as_deref(),
             Some("projected transcript exceeds reserved rows")
         );
+        op.pcs.inner_roots.pop();
+        let mut spec = super::super::opening::empty();
+        assert!(compile_pcs(&layout, segs, record(1).1, &op, &mut words, &mut spec, &params).is_err());
     }
 }

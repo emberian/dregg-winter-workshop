@@ -1,9 +1,8 @@
-//! SFR2 and SFQ1 proof-dependent contributions to the unified inner target.
+//! A child proof's contributions to the unified inner target.
 //! The caller binds the correction at CORRECTION_WORD independently from
 //! public matrix constants, dynamic pin weights and the transcript target.
 //! Four prior claims enter separately through standard_claims::finish.
 use super::{
-    standard_bs::IND_TARGET_WORD,
     standard_claims::{TARGET_WORD, VARS},
     standard_fft::{COEFFS_WORD, CW_WORD},
     standard_unified::{SEGMENT_VARS, Slots},
@@ -22,6 +21,8 @@ const END: usize = 7900;
 const MAX_TRIPLES: usize = consts::TARGET_MAX_TRIPLES;
 const _: () = assert!(BASE + 7 + 3 * MAX_TRIPLES <= END && END <= 1 << (SEGMENT_VARS - 9));
 pub const CORRECTION_WORD: usize = BASE * 8;
+/// The word of the lookup's indicator target, which the template reserves.
+const IND_TARGET_WORD: usize = 8 * consts::BS_IND_TARGET_SLOT;
 
 /// Run after the lookup and FFT final equations. The resulting field is
 /// linked to the untrusted remainder consumed by the inner chain.
@@ -106,7 +107,7 @@ fn sfq1_target_skips_lookup_powers() {
 
 #[cfg(test)]
 fn compare_target(with_lookup: bool) {
-    use crate::transition::join::wrap::opening::empty;
+    use crate::transition::wrap::opening::empty;
     use dsig_binfield::BinTranscript;
     use dsig_slab::Bits;
 

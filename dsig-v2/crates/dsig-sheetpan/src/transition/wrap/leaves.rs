@@ -208,7 +208,7 @@ fn three_stage_leaf_blocks_match_native() {
 
 #[cfg(test)]
 fn check_leaf_blocks(shape: PathLayout) {
-    use crate::transition::join::wrap::opening::empty;
+    use crate::transition::wrap::opening::empty;
     use dsig_binfield::merkle::{bin_hash_leaf, squeeze_bin_digest};
     use dsig_slab::Bits;
 

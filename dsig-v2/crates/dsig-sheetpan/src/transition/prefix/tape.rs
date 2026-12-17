@@ -1,10 +1,10 @@
-//! Compile the zero-origin SDW1 duplex into a unified proof.
+//! Compile a key's recorded transcript, from a zero-origin duplex, into
+//! its Keccak segment and the transcript and squeeze checks.
 //!
 //! The enclosing key fixes the domain, schedule and public constants. Put
 //! all proof-dependent data in witness spans and bind those sources to
-//! the corresponding checks. The caller must run TurboShake12 KeccakCo
-//! on this segment, fold its two claims into UnifiedStepCo and connect
-//! all 25 final words to the opening verifier.
+//! the corresponding checks. The caller runs TurboShake12 KeccakCo on this
+//! segment and folds its claims into UnifiedStepCo.
 
 use crate::structured::LinkRangeRule;
 use crate::transcript_tape::{
@@ -12,24 +12,33 @@ use crate::transcript_tape::{
     TranscriptRecorder,
 };
 use crate::unified::UnifiedStepSpec;
-use dsig_field::keccak::{State, keccak_p12};
+#[cfg(test)]
+use dsig_field::keccak::State;
+use dsig_field::keccak::keccak_p12;
 use dsig_slab::{Layout, SegId};
 use std::collections::BTreeMap;
 
+/// The permutation calls of a compiled tape. The tape's own tests also
+/// read where its final state is and how many words it squeezed.
 #[derive(Clone, Debug)]
 pub struct Ports {
+    pub calls: usize,
+    #[cfg(test)]
     pub seg: SegId,
     /// Segment-relative first word of the final aligned state.
+    #[cfg(test)]
     pub state_word: usize,
     /// Witness assignment, never a substitute for linking the state.
+    #[cfg(test)]
     pub state: State,
-    pub calls: usize,
+    #[cfg(test)]
     pub squeezed_words: usize,
 }
 
+#[cfg(test)]
 impl Ports {
-    /// Connect a colocated PCS suffix directly, including the last
-    /// rate word and the eight capacity words.
+    /// Link the final state, including the last rate word and the eight
+    /// capacity words, to `dst_seg` at `dst_word_base`.
     pub fn link_state(&self, spec: &mut UnifiedStepSpec, dst_seg: SegId, dst_word_base: usize) {
         spec.link_ranges.push(LinkRangeRule {
             src_seg: self.seg,
@@ -140,6 +149,7 @@ pub fn compile_recorded(
     {
         return Err("invalid prefix witness or incomplete squeeze coverage".into());
     }
+    #[cfg(test)]
     let squeezed_words = squeeze.total_squeezed_words();
     squeeze.dst_spans = SqueezeCheckSpec::coalesce_dst_spans(dst);
 
@@ -225,10 +235,14 @@ pub fn compile_recorded(
         row[..25].copy_from_slice(rec.call_outputs.get(p).unwrap_or(&empty));
     }
     Ok(Ports {
-        seg: keccak,
-        state_word: output + 32 * (calls - 1),
-        state: rec.call_outputs[calls - 1],
         calls,
+        #[cfg(test)]
+        seg: keccak,
+        #[cfg(test)]
+        state_word: output + 32 * (calls - 1),
+        #[cfg(test)]
+        state: rec.call_outputs[calls - 1],
+        #[cfg(test)]
         squeezed_words,
     })
 }

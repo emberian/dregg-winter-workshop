@@ -1,15 +1,15 @@
-//! SDW1 freezes the two-stage PCS input to a future recursive verifier.
-//! The native verifier authenticates both canopies. The folded circuit
-//! consumes SDW1 in full.
+//! The in-circuit verification of a child's opening by a cycle key: its
+//! registered parameters ([`compact_params`]), the opening's transcript,
+//! sumchecks and authenticated paths, and the key ([`opening::Key`]) that
+//! proves and verifies a node.
 #[path = "wrap/successor.rs"]
-pub mod successor;
+pub(crate) mod successor;
 #[path = "wrap/transcript.rs"]
-pub mod transcript;
+pub(crate) mod transcript;
 
 // Reserve 256 rows at the front of the shared tree for the opening transcript.
 #[cfg(test)]
 const TREE_BASE: usize = 256;
-const PREFIX_TREE_BASE: usize = 2304;
 pub(super) const COMPACT_TREE_BASE: usize = 3100;
 #[cfg(test)]
 fn depths(compact: bool) -> [usize; 3] {
@@ -22,7 +22,7 @@ fn depths(compact: bool) -> [usize; 3] {
 /// and end in the same 13-bit final codeword, so the transform and the
 /// lookup that read it have one shape. The wider table folds once more
 /// in its second stage.
-pub(in crate::transition::join) fn compact_params(bit_vars: usize) -> Result<BinPcsParams, String> {
+pub(in crate::transition) fn compact_params(bit_vars: usize) -> Result<BinPcsParams, String> {
     let folds = match bit_vars {
         27 => vec![6, 3, 3],
         28 => vec![6, 4, 3],
@@ -34,7 +34,7 @@ pub(in crate::transition::join) fn compact_params(bit_vars: usize) -> Result<Bin
 
 /// Where a key keeps the Keccak rows of the openings it verifies.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::transition::join) struct Rows {
+pub(in crate::transition) struct Rows {
     /// Instances of the key's one KeccakCo.
     pub instances: usize,
     /// First row of the leaf and path hashes. The transcripts and the
@@ -46,7 +46,7 @@ pub(in crate::transition::join) struct Rows {
 /// under `p`. An 8,192-row segment holds one opening above a fixed base.
 /// A 16,384-row segment holds one opening per child slot of the layout at
 /// its top, each of `PathLayout::rows` rows.
-pub(in crate::transition::join) fn rows(
+pub(in crate::transition) fn rows(
     layout: &dsig_slab::Layout,
     tree: dsig_slab::SegId,
     p: &BinPcsParams,
@@ -57,7 +57,6 @@ pub(in crate::transition::join) fn rows(
         .map(|_| layout.word_range(tree).len() / 64)
         .ok_or("missing Keccak segment")?;
     let base = match (p.bit_vars, instances) {
-        (29, 8192) => PREFIX_TREE_BASE,
         (27, 8192) => COMPACT_TREE_BASE,
         (28, 16384) => {
             let slots = 1 + usize::from(layout.id(successor::SECOND).is_some());
@@ -83,7 +82,7 @@ const HEIGHTS: [usize; 3] = [21, 17, 13];
 const INSTANCES: usize = 8192;
 
 #[path = "wrap/authenticated.rs"]
-pub mod authenticated;
+pub(crate) mod authenticated;
 #[path = "wrap/branch.rs"]
 mod branch;
 #[path = "wrap/fold_arith.rs"]
@@ -98,34 +97,21 @@ mod selector;
 mod twiddle;
 
 use super::*;
-use crate::circuit_layout::CANOPY_LEAVES;
-use dsig_binfield::{merkle::bin_canopy_root, pcs::BinPcsParams};
+use dsig_binfield::{BinTarget, pcs::BinPcsParams};
 
-pub(super) const LABEL: &[u8] = b"dsig-sheetpan/wrap-input/v1";
-pub(super) const MAGIC: &[u8; 4] = b"SDW1";
+fn reason(e: impl std::fmt::Debug) -> String {
+    format!("{e:?}")
+}
 
 #[path = "wrap/sumcheck.rs"]
-pub mod sumcheck;
+pub(crate) mod sumcheck;
 
 #[path = "wrap/opening.rs"]
-pub mod opening;
+pub(crate) mod opening;
 
+/// The `[7, 4]` schedule of the opening that
+/// [`crate::gadgets::wrap_fiber`] authenticates.
 pub fn params() -> Result<BinPcsParams, StepError> {
     BinPcsParams::new_with_schedule(29, 3, vec![7, 4], 12, BinTarget::Classical128, 20)
         .map_err(|_| StepError::Codec)
-}
-
-pub(super) fn read(r: &mut Reader<'_>, op: &SlabOpening) -> Result<(), StepError> {
-    let mut next = || r.digests(CANOPY_LEAVES).ok_or(StepError::Codec);
-    let trees = [next()?, next()?];
-    let [inner] = op.pcs.inner_roots.as_slice() else {
-        return Err(StepError::Codec);
-    };
-    if op.batch.is_some()
-        || bin_canopy_root(0, 19, &trees[0]) != Some(op.commitment.root)
-        || bin_canopy_root(1, 15, &trees[1]) != Some(*inner)
-    {
-        return Err(StepError::Verifier("invalid wrap opening or canopy".into()));
-    }
-    Ok(())
 }

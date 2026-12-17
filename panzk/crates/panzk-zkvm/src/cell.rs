@@ -42,7 +42,7 @@ use crate::word_ivc::cycle::{StepProgram, class_step, tab_step};
 use crate::word_ivc::{Tip, WordIvcError};
 use dsig_field::keccak::digest50_framed;
 use dsig_sheetpan::StepError;
-use dsig_sheetpan::transition::join::prefix::Cycle;
+use dsig_sheetpan::transition::prefix::Cycle;
 
 #[derive(Debug)]
 pub enum CellError {

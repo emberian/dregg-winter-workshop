@@ -19,7 +19,7 @@
 //! Wall time, receipt bytes, the table's segments and each key's Keccak
 //! rows are printed by the test and recorded in docs/notes/cycle-budget.md.
 use dsig_sheetpan::StepError;
-use dsig_sheetpan::transition::join::prefix::{Count, Cycle, Digest, Program, Start};
+use dsig_sheetpan::transition::prefix::{Count, Cycle, Digest, Program, Start};
 use panzk_zkvm::word_ivc::cycle::{PAYMENT_WPRG, StepProgram};
 use std::time::Instant;
 

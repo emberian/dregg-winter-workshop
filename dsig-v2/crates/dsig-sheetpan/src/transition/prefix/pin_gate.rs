@@ -82,7 +82,7 @@ pub fn finish(
 #[test]
 fn compact_pin_target_matches_dense_mle() {
     use super::standard_unified::compact_pin_word;
-    use crate::transition::join::wrap::opening::empty;
+    use crate::transition::wrap::opening::empty;
     use dsig_binfield::{BinTranscript, poly::eq_table};
     use dsig_slab::Bits;
 

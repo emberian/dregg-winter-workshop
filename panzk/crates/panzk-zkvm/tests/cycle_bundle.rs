@@ -17,7 +17,7 @@
 //!
 //! Bundle bytes against the two closed receipts, and prove and verify
 //! times, are printed by the test.
-use dsig_sheetpan::transition::join::prefix::{Count, Cycle, Program, Start};
+use dsig_sheetpan::transition::prefix::{Count, Cycle, Program, Start};
 use panzk_zkvm::word_ivc::cycle::{PAYMENT_WPRG, StepProgram};
 use std::time::Instant;
 

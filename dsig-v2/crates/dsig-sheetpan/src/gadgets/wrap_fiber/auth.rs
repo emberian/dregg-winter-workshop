@@ -479,7 +479,7 @@ pub(crate) fn build_at(
     canopies: &[Vec<BinDigest>; 2],
     start: usize,
 ) -> Result<Vec<usize>, BinPcsError> {
-    let params = crate::transition::join::wrap::params().map_err(|_| BinPcsError::Size)?;
+    let params = crate::transition::wrap::params().map_err(|_| BinPcsError::Size)?;
     let n = params.queries;
     if raw.len() != n
         || coins.len() != 11

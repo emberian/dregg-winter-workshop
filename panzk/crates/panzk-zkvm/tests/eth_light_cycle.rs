@@ -28,7 +28,7 @@
 //! ```sh
 //! ETH_STEP_DIR=... DSIG_THREADS=4 RAYON_NUM_THREADS=4 cargo test --locked -p panzk-zkvm --test eth_light_cycle -- --ignored --nocapture
 //! ```
-use dsig_sheetpan::transition::join::prefix::{Count, Cycle, Program};
+use dsig_sheetpan::transition::prefix::{Count, Cycle, Program};
 use std::time::Instant;
 
 mod solana_vector;

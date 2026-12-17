@@ -12,7 +12,7 @@
 //! ```sh
 //! DSIG_THREADS=4 RAYON_NUM_THREADS=4 cargo test --locked -p panzk-zkvm --test cycle_terminal -- --nocapture
 //! ```
-use dsig_sheetpan::transition::join::prefix::Cycle;
+use dsig_sheetpan::transition::prefix::Cycle;
 use panzk_zkvm::bushel_host::TabState;
 use panzk_zkvm::word_ivc::cycle::tab_step;
 use std::time::Instant;

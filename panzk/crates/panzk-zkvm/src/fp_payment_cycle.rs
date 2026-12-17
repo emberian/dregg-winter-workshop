@@ -6,7 +6,7 @@
 use super::*;
 use crate::sem_vm::HashSpongeKind;
 use crate::word_ivc::cycle::PAYMENT_WPRG;
-use dsig_sheetpan::transition::join::prefix::{Cycle, Program};
+use dsig_sheetpan::transition::prefix::{Cycle, Program};
 
 /// `[payer, recipient, accumulated unit fees]`.
 pub type Balances = [u64; 3];

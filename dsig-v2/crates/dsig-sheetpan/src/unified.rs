@@ -36,9 +36,6 @@ use crate::structured::eval_strided_word_sum;
 use dsig_slab::word_ops::ShiftOp;
 use crate::transcript_tape::{SqueezeCheckSpec, TranscriptCheckSpec};
 
-#[path = "transition/inner_stream.rs"]
-pub(crate) mod inner_stream;
-
 const BIT_VARS: usize = 6;
 const BINEXT_BITS: usize = 320;
 
@@ -1005,6 +1002,7 @@ impl<'a> UnifiedStepCo<'a> {
 
     /// Stop before the linear table sumcheck: send the messages, then add their weights
     /// from the transcript's draws.
+    #[cfg(test)]
     pub(crate) fn prove_prefix_into(
         &self, table: &Bits<'_>, tx: &mut Tx<'_>, w_table: &mut (impl WeightSink + ?Sized),
     ) -> Result<UnifiedStepProof, UnifiedError> {
@@ -1490,6 +1488,7 @@ impl<'a> UnifiedStepCo<'a> {
 
     /// Return the public right-hand side and a function evaluating its
     /// weight at the eventual opening point. This is an incomplete decision.
+    #[cfg(test)]
     pub(crate) fn verify_prefix<'b>(
         &'b self, layout: &'b Layout, proof: &UnifiedStepProof, t: &mut BinTranscript,
     ) -> Result<(BinExt, impl FnOnce(&[BinExt]) -> BinExt + use<'a, 'b>), UnifiedError> {

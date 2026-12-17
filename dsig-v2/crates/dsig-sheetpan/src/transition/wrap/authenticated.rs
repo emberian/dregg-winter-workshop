@@ -136,13 +136,11 @@ pub(super) fn wire(
 ) -> Result<(), String> {
     let tree = layout.id("tree").ok_or("missing tree segment")?;
     let shape = PathLayout::for_params(p, super::rows(layout, tree, p)?, slot)?;
-    let compact = shape.compact;
     let heights = shape.heights;
-    let expected = if compact {
-        super::compact_params(p.bit_vars)?
-    } else {
-        super::super::prefix::folded_params(29)?
-    };
+    if !shape.compact {
+        return Err("expected a compact opening".into());
+    }
+    let expected = super::compact_params(p.bit_vars)?;
     if *p != expected
         || p.queries != shape.draws
         || p.fold_schedule != shape.depths

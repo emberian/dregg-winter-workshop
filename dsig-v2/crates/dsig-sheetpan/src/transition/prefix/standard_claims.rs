@@ -1,8 +1,7 @@
-//! Lift the four SFR2 or SFQ1 coprocessor claims, check the ragged outer terminal,
+//! Lift a child's four coprocessor claims, check the ragged outer terminal,
 //! and bind the unified inner chain to those claims plus the remaining
 //! (already scaled) obligations. The caller must bind both remainder ports.
 use super::{
-    standard_lookup::StandardLookup,
     standard_unified::{self, Slots},
     tuple_lookup::TupleLookup,
 };
@@ -39,35 +38,6 @@ fn link(spec: &mut UnifiedStepSpec, src: SegId, dst: SegId, slots: &[(usize, usi
     }
 }
 
-pub fn prepare(
-    layout: &Layout,
-    main: SegId,
-    child_layout: &Layout,
-    kg: &FoldedKeccak,
-    ss: &StandardLookup,
-    words: &mut [u64],
-    spec: &mut UnifiedStepSpec,
-) -> Result<[Claim; 4], String> {
-    if child_layout.bit_vars() != 29
-        || child_layout.id("cw") != Some(ss.arena)
-        || child_layout.id("reads") != Some(ss.queries)
-    {
-        return Err("SFR2 prior layout".into());
-    }
-    prepare_inner(
-        layout,
-        main,
-        child_layout,
-        kg,
-        "keccak",
-        ss.seg,
-        [ss.arena, ss.queries],
-        ss.boundary_slots(),
-        words,
-        spec,
-    )
-}
-
 pub fn prepare_tuple(
     layout: &Layout,
     main: SegId,
@@ -81,7 +51,7 @@ pub fn prepare_tuple(
         || child_layout.id("tuples") != Some(ss.arena)
         || child_layout.id("reads") != Some(ss.queries)
     {
-        return Err("SFQ1 prior layout".into());
+        return Err("child prior layout".into());
     }
     prepare_inner(
         layout,
@@ -287,7 +257,7 @@ pub fn finish(
     b.reg.push_mul(0, 1, weight, table, terminal);
     let w = &mut words[layout.word_range(seg)];
     if b.wires.len() > w.len() / 8 {
-        return Err("SFR2 claim arena exhausted".into());
+        return Err("claim arena exhausted".into());
     }
     for (i, v) in b.wires.into_iter().enumerate() {
         Region::write_slot(w, 0, i, 0, v);
@@ -298,34 +268,15 @@ pub fn finish(
 }
 
 #[test]
-fn lifted_priors_and_ragged_finals() {
-    check_lifted_priors(false)
-}
-
-#[test]
 fn lifted_tuple_priors_and_ragged_finals() {
-    check_lifted_priors(true)
-}
-
-#[cfg(test)]
-fn check_lifted_priors(tuple: bool) {
     use crate::structured::{StructWordRegion, quad_next_claim};
-    use crate::transition::join::wrap::opening::empty;
+    use crate::transition::wrap::opening::empty;
     use dsig_binfield::BinTranscript;
     use dsig_slab::Bits;
 
-    let child = if tuple {
-        Layout::new(&[("aux", 26), ("tree", 25), ("tuples", 22), ("reads", 16)])
-    } else {
-        Layout::new(&[("aux", 28), ("keccak", 25), ("cw", 24), ("reads", 17)])
-    }
-    .unwrap();
+    let child = Layout::new(&[("aux", 26), ("tree", 25), ("tuples", 22), ("reads", 16)]).unwrap();
     let dim = child.bit_vars();
-    let lookup_vars = if tuple {
-        super::tuple_lookup::segment_vars(13, 7)
-    } else {
-        super::standard_lookup::SEGMENT_VARS
-    };
+    let lookup_vars = super::tuple_lookup::segment_vars(13, 7);
     let layout = Layout::new(&[
         ("main", standard_unified::SEGMENT_VARS),
         ("kg", crate::keccak_gkr::packed::SEGMENT_VARS),
@@ -336,28 +287,25 @@ fn check_lifted_priors(tuple: bool) {
     let main = layout.id("main").unwrap();
     let seg = layout.id("claims").unwrap();
     let kg = FoldedKeccak::new(layout.id("kg").unwrap(), 8192).unwrap();
-    let k = child.id(if tuple { "tree" } else { "keccak" }).unwrap();
-    let ss = StandardLookup {
-        seg: layout.id("ss").unwrap(),
-        arena: child.id(if tuple { "tuples" } else { "cw" }).unwrap(),
-        queries: child.id("reads").unwrap(),
-    };
-    let ts = TupleLookup::new(ss.seg, ss.arena, ss.queries, 13, 7);
-    let lookup = if tuple {
-        ts.boundary_slots()
-    } else {
-        ss.boundary_slots()
-    };
+    let k = child.id("tree").unwrap();
+    let ts = TupleLookup::new(
+        layout.id("ss").unwrap(),
+        child.id("tuples").unwrap(),
+        child.id("reads").unwrap(),
+        13,
+        7,
+    );
+    let lookup = ts.boundary_slots();
     let mut words = vec![0; layout.words()];
-    let mut rng = BinTranscript::new(b"SFR2/claims-ragged");
+    let mut rng = BinTranscript::new(b"claims-ragged");
     let mut expected = Vec::new();
     let [(out, ov), (input, iv)] = kg.boundary_slots();
     let [(arena, av), (queries, qv)] = lookup;
     for (s, point, value, local, io) in [
         (kg.seg, out.to_vec(), ov, k, Some(E::ONE)),
         (kg.seg, input.to_vec(), iv, k, Some(E::ZERO)),
-        (ss.seg, arena, av, ss.arena, None),
-        (ss.seg, queries, qv, ss.queries, None),
+        (ts.seg, arena, av, ts.arena, None),
+        (ts.seg, queries, qv, ts.queries, None),
     ] {
         let mut z = vec![];
         let row = &mut words[layout.word_range(s)];
@@ -372,26 +320,19 @@ fn check_lifted_priors(tuple: bool) {
         expected.push((child.lift(local, &z), v));
     }
     let mut spec = empty();
-    let prior = if tuple {
-        assert!(prepare(&layout, main, &child, &kg, &ss, &mut words, &mut spec).is_err());
-        prepare_tuple(&layout, main, &child, &kg, &ts, &mut words, &mut spec)
-    } else {
-        assert!(prepare_tuple(&layout, main, &child, &kg, &ts, &mut words, &mut spec).is_err());
-        prepare(&layout, main, &child, &kg, &ss, &mut words, &mut spec)
-    }
-    .unwrap();
+    let prior = prepare_tuple(&layout, main, &child, &kg, &ts, &mut words, &mut spec).unwrap();
     assert_eq!(&prior[..], &expected);
     assert_eq!(prior[0].0[24], E::ONE);
     assert_eq!(prior[1].0[24], E::ZERO);
     let mut widths = empty();
     widths.word_regions.push(StructWordRegion::new(
-        ss.arena,
-        child.segment(ss.arena).vars - 15,
+        ts.arena,
+        child.segment(ts.arena).vars - 15,
         9,
     ));
     widths.binext_regions.push(Region::new(
-        ss.queries,
-        child.segment(ss.queries).vars - 12,
+        ts.queries,
+        child.segment(ts.queries).vars - 12,
         3,
     ));
     let max = widths.max_outer_vars();
@@ -477,7 +418,7 @@ fn check_lifted_priors(tuple: bool) {
         (main, 24 * 8),
         (main, 8 * (STRIDE * 3 + dim - 1)),
         (main, 8 * (STRIDE * 2 + dim)),
-        (ss.seg, 8 * qv),
+        (ts.seg, 8 * qv),
         (kg.seg, 8 * ov),
         (main, slots.outer_final * 8),
         (main, slots.rho[0] * 8),

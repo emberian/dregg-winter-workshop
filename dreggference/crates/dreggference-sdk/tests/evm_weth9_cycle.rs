@@ -27,7 +27,7 @@
 //! four transfers in one step) reads its two files from `EVM_WETH9_BIG_DIR`, where
 //! `emit-evm-weth9 <fixture> <outDir> <bigDir>` writes them (about 24 MB), and is `#[ignore]`.
 
-use dsig_sheetpan::transition::join::prefix::{Count, Cycle, Digest, Ports, Program};
+use dsig_sheetpan::transition::prefix::{Count, Cycle, Digest, Ports, Program};
 use dsig_slab::word_ops::WordCircuitBundle;
 use panzk_zkvm::bundle::{WordBundle, WordBundleSpec};
 use std::time::Instant;

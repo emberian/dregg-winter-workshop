@@ -8,7 +8,7 @@
 use super::WordIvcError;
 use crate::simd_jit::CompiledWordWitness;
 use dsig_sheetpan::StepError;
-use dsig_sheetpan::transition::join::prefix::{Ports, Program};
+use dsig_sheetpan::transition::prefix::{Ports, Program};
 use dsig_slab::word_ops::WordCircuitBundle;
 
 /// `PanZk.Zkvm.CyclePayment.paymentStep`: state `[payer, recipient, fees]`,

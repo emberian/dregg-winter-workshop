@@ -39,7 +39,7 @@
 //! cargo test --locked -p panzk-zkvm --test solana_fold light -- --nocapture
 //! SOLANA_FOLD_DIR=... cargo test --locked -p panzk-zkvm --test solana_fold captured_bank_ -- --ignored --nocapture
 //! ```
-use dsig_sheetpan::transition::join::prefix::{Count, Cycle, Program, Start};
+use dsig_sheetpan::transition::prefix::{Count, Cycle, Program, Start};
 use std::time::{Duration, Instant};
 
 mod solana_blocked;

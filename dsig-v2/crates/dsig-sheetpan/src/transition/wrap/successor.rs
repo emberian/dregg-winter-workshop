@@ -5,7 +5,7 @@
 //! tail, `wire` each opening's sumcheck, reads and paths, and `finish`
 //! with the one transform and lookup over every slot's final codeword.
 use super::{
-    opening::{Key, Protocol},
+    opening::Key,
     sumcheck, transcript,
 };
 use crate::transcript_tape::{SqueezeDstSpan, TranscriptRecorder};
@@ -17,16 +17,16 @@ use dsig_slab::{
     word_ops::ShiftOp,
 };
 
-pub(in crate::transition::join) struct Assembly {
-    pub(in crate::transition::join) key: Key,
-    pub(in crate::transition::join) words: Vec<u64>,
+pub(in crate::transition) struct Assembly {
+    pub(in crate::transition) key: Key,
+    pub(in crate::transition) words: Vec<u64>,
 }
 
 fn why(e: impl std::fmt::Debug) -> String {
     format!("{e:?}")
 }
 
-pub(in crate::transition::join) fn dummy(params: &BinPcsParams) -> SlabOpening {
+pub(in crate::transition) fn dummy(params: &BinPcsParams) -> SlabOpening {
     let (mut op, _) = Key::dummy();
     op.pcs
         .inner_roots
@@ -41,7 +41,7 @@ pub(in crate::transition::join) fn dummy(params: &BinPcsParams) -> SlabOpening {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-pub(in crate::transition::join) enum Scope {
+pub(in crate::transition) enum Scope {
     Register,
     Authenticate,
 }
@@ -50,7 +50,7 @@ pub(in crate::transition::join) enum Scope {
 /// prefix verifier's and the fold's. The first slot keeps the bare names.
 /// The Keccak segment `tree`, the codeword arena `tuples` and its `reads`
 /// are shared by every slot.
-pub(in crate::transition::join) struct Names {
+pub(in crate::transition) struct Names {
     pub tape: &'static str,
     pub data: &'static str,
     pub mle: &'static str,
@@ -67,7 +67,7 @@ pub(in crate::transition::join) struct Names {
     pub line: &'static str,
 }
 
-pub(in crate::transition::join) const SLOTS: [Names; 2] = [
+pub(in crate::transition) const SLOTS: [Names; 2] = [
     Names {
         tape: "tape",
         data: "data",
@@ -104,16 +104,16 @@ pub(in crate::transition::join) const SLOTS: [Names; 2] = [
 
 /// The unified segment of a second child slot. A layout that has it
 /// reserves Keccak rows for two openings.
-pub(in crate::transition::join) const SECOND: &str = SLOTS[1].main;
+pub(in crate::transition) const SECOND: &str = SLOTS[1].main;
 
 /// The final coefficients of every slot, one 1,024-slot block each, in a
 /// layout whose keys verify two children. The transform to the shared
 /// arena reads them here.
-pub(in crate::transition::join) const COEFFS: &str = "coeffs";
+pub(in crate::transition) const COEFFS: &str = "coeffs";
 
 /// The segments of one opening verifier beside a Keccak segment of
 /// `tree` variables: 25 for 8,192 instances, 26 for 16,384.
-pub(in crate::transition::join) fn segments(d: usize, tree: usize) -> Vec<(&'static str, usize)> {
+pub(in crate::transition) fn segments(d: usize, tree: usize) -> Vec<(&'static str, usize)> {
     let mut segments = vec![
         ("tree", tree),
         ("tape", 21),
@@ -128,14 +128,14 @@ pub(in crate::transition::join) fn segments(d: usize, tree: usize) -> Vec<(&'sta
 
 /// One opening after its stream is recorded: the transcript ports, the
 /// calls before the stream, and the opening's own pins.
-pub(in crate::transition::join) struct Recorded {
+pub(in crate::transition) struct Recorded {
     open: (transcript::Ports, usize),
     pins: Vec<usize>,
 }
 
 /// The final codeword of one verified opening, its reads of it and the
 /// draws that address them.
-pub(in crate::transition::join) struct Read {
+pub(in crate::transition) struct Read {
     code: Vec<E>,
     queries: Vec<(usize, [u64; 5])>,
     raw: Vec<u64>,
@@ -145,7 +145,7 @@ impl Recorded {
     /// The segment, word and value of the 25-word state the prefix
     /// verifier of this slot's child ended in. The opening circuit holds
     /// it linked to the Keccak rows.
-    pub(in crate::transition::join) fn prefix_state(&self) -> (dsig_slab::SegId, usize, &[u64]) {
+    pub(in crate::transition) fn prefix_state(&self) -> (dsig_slab::SegId, usize, &[u64]) {
         let ports = &self.open.0;
         (ports.seg, ports.state_word, &ports.pins[..25])
     }
@@ -158,7 +158,7 @@ fn limbs(v: &E) -> [u64; 5] {
 /// Record the stream of the opening in child slot `slot` on the tape of
 /// the prefix verifier of the same child.
 #[allow(clippy::too_many_arguments)]
-pub(in crate::transition::join) fn record(
+pub(in crate::transition) fn record(
     p: &BinPcsParams,
     op: &SlabOpening,
     layout: &Layout,
@@ -183,7 +183,7 @@ pub(in crate::transition::join) fn record(
 
 /// Close the one tape of the key after every slot's stream and the
 /// key's own tail are recorded.
-pub(in crate::transition::join) fn seal(
+pub(in crate::transition) fn seal(
     p: &BinPcsParams,
     layout: &Layout,
     rec: TranscriptRecorder,
@@ -203,7 +203,7 @@ pub(in crate::transition::join) fn seal(
 /// `main`, `point` and `value` locate the commitment root and the unified
 /// terminal claim the prefix verifier of the same child left.
 #[allow(clippy::too_many_arguments)]
-pub(in crate::transition::join) fn wire(
+pub(in crate::transition) fn wire(
     p: &BinPcsParams,
     claim: &Claim,
     op: &SlabOpening,
@@ -341,7 +341,7 @@ pub(in crate::transition::join) fn wire(
 /// the final coefficients to the arena and the one lookup that reads it,
 /// with `read[i]` the codeword and reads of child slot `i`. A slot the
 /// key does not use holds the zero codeword and is read by no draw.
-pub(in crate::transition::join) fn finish(
+pub(in crate::transition) fn finish(
     p: &BinPcsParams,
     layout: Layout,
     mut words: Vec<u64>,
@@ -440,7 +440,6 @@ fn key(layout: Layout, spec: crate::unified::UnifiedStepSpec, lookup: SelfShoutC
     let keccak = layout.id("tree").ok_or("missing Keccak segment")?;
     let instances = layout.word_range(keccak).len() / 64;
     Ok(Key {
-        protocol: Protocol::Projected,
         pcs,
         layout,
         spec,
@@ -457,7 +456,7 @@ fn key(layout: Layout, spec: crate::unified::UnifiedStepSpec, lookup: SelfShoutC
 /// but no opening to verify: its codewords and final coefficients are
 /// zero and every read is of entry zero. The caller supplies every other
 /// equation, including a transcript over the `tree` rows.
-pub(in crate::transition::join) fn childless(
+pub(in crate::transition) fn childless(
     layout: Layout,
     words: Vec<u64>,
     spec: crate::unified::UnifiedStepSpec,

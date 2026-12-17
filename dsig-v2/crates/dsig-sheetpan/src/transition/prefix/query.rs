@@ -5,11 +5,10 @@ use super::{standard_fft as fft, standard_unified::Slots};
 use crate::{
     bshout::BinExtShoutObligation,
     fft_gkr::Radix4FftGkrObligation,
-    structured::RowBinExtRegion,
     unified::{UnifiedStepCo, UnifiedStepSpec},
 };
 use dsig_binfield::BinExt as E;
-use dsig_slab::{Layout, SegId};
+use dsig_slab::Layout;
 
 /// Slot order is fixed by the registration. Preserve repeated reads.
 #[derive(Clone, PartialEq, Eq)]
@@ -66,50 +65,8 @@ impl Query {
         }
     }
 
-    pub fn pin(
-        &self,
-        layout: &Layout,
-        main: SegId,
-        words: &[u64],
-        spec: &mut UnifiedStepSpec,
-    ) -> Vec<E> {
-        let range = layout.word_range(main);
-        let row = &words[range.clone()];
-        self.slots
-            .iter()
-            .map(|&i| {
-                let pos = range.start + 8 * i;
-                spec.dynamic_positions.extend(pos..pos + 5);
-                RowBinExtRegion::read_slot(row, 0, i, 0)
-            })
-            .collect()
-    }
-
     pub fn len(&self) -> usize {
         self.slots.len()
-    }
-
-    pub fn evaluate(
-        &self,
-        layout: &Layout,
-        spec: &UnifiedStepSpec,
-        digest: [u8; 50],
-        pins: &[u64],
-        coords: &[E],
-    ) -> Result<[E; 2], String> {
-        self.with_link(layout, spec, digest, pins, coords, None)
-    }
-
-    pub fn with_link(
-        &self,
-        layout: &Layout,
-        spec: &UnifiedStepSpec,
-        digest: [u8; 50],
-        pins: &[u64],
-        coords: &[E],
-        link: Option<E>,
-    ) -> Result<[E; 2], String> {
-        self.evaluate_at(layout, spec, digest, pins, coords, link, None)
     }
 
     #[allow(clippy::too_many_arguments)]
