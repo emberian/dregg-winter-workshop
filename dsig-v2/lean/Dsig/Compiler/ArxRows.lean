@@ -33,7 +33,7 @@ time a `lin` term reads it shifted (`matReg`, one word and one row `0 ∧ 0 = wo
 register's form is that word from then on. Rows: an addition `(x ⊕ L) ∧ (y ⊕ L) = c ⊕ L`
 (`carryOk`), an AND-XOR `x ∧ y = a`, a copy and a materialisation `0 ∧ 0 = word ⊕ form`, an output
 `0 ∧ 0 = out ⊕ form`. Programs with `mul` or `mulhi` are not written here (`rowable`): the integer
-multiplier proves those.
+multiplier proves those; nor are `sub`, `ltu`, `andc` and `sar`, which only `ArxCo` proves.
 
 ## Theorems
 
@@ -328,6 +328,8 @@ def rowStep (s : RowSt) : Op w → RowSt
     s.push (SlabLin.word s.adv) (some s.adv) (s.adv + 1)
       [⟨SlabLin.zero, SlabLin.zero, (SlabLin.word s.adv).xor (s.form i)⟩]
   | .mul .. | .mulhi .. => s.push (SlabLin.word s.adv) (some s.adv) (s.adv + 1) []
+  | .sub .. | .ltu .. => s.push (SlabLin.word s.adv) none (s.adv + 1) []
+  | .andc .. | .sar .. => s.push SlabLin.zero none s.adv []
 
 def rowRun : RowSt → List (Op w) → RowSt
   | s, [] => s
@@ -335,10 +337,11 @@ def rowRun : RowSt → List (Op w) → RowSt
 
 end compile
 
-/-- Whether an op is written as rows here: every op but the integer products, which the
-multiplier proves. -/
+/-- Whether an op is written as rows here: the ops of the hash compressions. The integer
+products are the multiplier's; subtraction, comparison, the constant mask and the arithmetic shift
+(the ops lifted RISC-V code adds) have no rows here. -/
 def rowable {w : Nat} : Op w → Bool
-  | .mul .. | .mulhi .. => false
+  | .mul .. | .mulhi .. | .sub .. | .ltu .. | .andc .. | .sar .. => false
   | _ => true
 
 /-! ## The compiler only appends -/
@@ -655,6 +658,10 @@ theorem step_sound {s : RowSt} {vs : List (BitVec w)} (op : Op w) (h : Inv Λ �
     · intro k hk; cases hk; exact hrow
   | mul i j => cases hr
   | mulhi i j => cases hr
+  | sub i j => cases hr
+  | ltu i j => cases hr
+  | andc i c => cases hr
+  | sar i k => cases hr
 
 theorem step_complete {s : RowSt} {vs : List (BitVec w)} (F : List Nat) (G : List (BitVec w))
     (hM : ∀ i, i < F.length → Λ.lane ℓ (v (mb + i)) = G.getD (F.getD i 0) 0)
@@ -715,6 +722,10 @@ theorem step_complete {s : RowSt} {vs : List (BitVec w)} (F : List Nat) (G : Lis
       rw [rowL_eq_iff, eval_word, h.form, ha]; rfl
   | mul i j => cases hr
   | mulhi i j => cases hr
+  | sub i j => cases hr
+  | ltu i j => cases hr
+  | andc i c => cases hr
+  | sar i k => cases hr
 
 /-! ### The program -/
 

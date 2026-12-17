@@ -60,6 +60,27 @@ impl Enc {
         self.u32(i);
         self.1 += 1;
     }
+    fn two(&mut self, tag: u8, i: usize, j: usize) {
+        self.0.push(tag);
+        self.u32(i);
+        self.u32(j);
+        self.1 += 1;
+    }
+    fn sub(&mut self, i: usize, j: usize) {
+        self.two(7, i, j);
+    }
+    fn ltu(&mut self, i: usize, j: usize) {
+        self.two(8, i, j);
+    }
+    fn andc(&mut self, i: usize, c: u64) {
+        self.0.push(9);
+        self.u32(i);
+        self.0.extend_from_slice(&c.to_le_bytes());
+        self.1 += 1;
+    }
+    fn sar(&mut self, i: usize, k: usize) {
+        self.two(10, i, k);
+    }
     fn finish(mut self, outputs: &[usize]) -> Vec<u8> {
         self.0[16..20].copy_from_slice(&(self.1 as u32).to_le_bytes());
         self.0[20..24].copy_from_slice(&(outputs.len() as u32).to_le_bytes());
@@ -82,6 +103,24 @@ fn mini(width: u32) -> ArxProgram {
     e.andx(6, 10, 9); // 11: (a1 & b1) ^ c1
     e.addc(11, 0x9e37_79b9); // 12
     ArxProgram::from_bytes(&e.finish(&[6, 10, 9, 8, 12])).expect("a well-formed program")
+}
+
+/// The ops lifted RISC-V code adds (difference, comparison, constant mask, arithmetic shift) with
+/// the others: inputs `a b c d x` (0..5).
+fn rv(width: u32) -> ArxProgram {
+    let mut e = Enc::new(width, 5);
+    e.sub(0, 1); // 5: a - b
+    e.ltu(0, 1); // 6: a < b
+    e.ltu(5, 2); // 7: (a - b) < c
+    e.andc(5, 0x00ff_f00f); // 8: (a - b) & k
+    e.sar(5, 7); // 9: (a - b) >>s 7
+    e.sar(3, width as usize - 1); // 10: d's sign in every bit
+    e.lin(0, &[(9, 1, 3), (6, 3, 4)]); // 11: rotr(9, 3) ^ (6 << 4)
+    e.add(11, 10); // 12
+    e.sub(12, 4); // 13
+    e.andx(13, 9, 7); // 14
+    e.ltu(4, 4); // 15: x < x
+    ArxProgram::from_bytes(&e.finish(&[5, 6, 7, 8, 9, 10, 13, 14, 15])).expect("a well-formed program")
 }
 
 fn inputs(width: usize, n: usize, seed: u64) -> Vec<Vec<u64>> {
@@ -138,13 +177,44 @@ fn program_bytes_round_trip_and_reject_bad_shapes() {
     assert_eq!(ArxProgram::from_bytes(&e.finish(&[1])), Err(ArxError::Malformed("shift amount")));
 }
 
+/// The new ops compute what RISC-V's SUB, SLTU, ANDI and SRAI do on `w`-bit words, on edge
+/// inputs and random ones.
+#[test]
+fn rv_ops_compute_the_machine_values() {
+    for width in [32usize, 64] {
+        let p = rv(width as u32);
+        let m = mask(width);
+        let top = 1u64 << (width - 1);
+        let mut cases = inputs(width, 64, 11);
+        for (a, b) in [(0, 0), (0, 1), (1, 0), (m, m), (m, 0), (0, m), (top, top - 1), (top - 1, top), (5, 5)] {
+            cases.push(vec![a, b, b, a, a]);
+        }
+        for inp in cases {
+            let r = p.eval(&inp);
+            let (a, b, c, d) = (inp[0], inp[1], inp[2], inp[3]);
+            let sext = |v: u64| if width == 64 { v as i64 } else { (v as u32) as i32 as i64 };
+            let diff = a.wrapping_sub(b) & m;
+            assert_eq!(r[5], diff);
+            assert_eq!(r[6], u64::from(a < b));
+            assert_eq!(r[7], u64::from(diff < c));
+            assert_eq!(r[8], diff & 0x00ff_f00f);
+            assert_eq!(r[9], (sext(diff) >> 7) as u64 & m);
+            assert_eq!(r[10], (sext(d) >> (width - 1)) as u64 & m);
+            assert_eq!(r[15], 0);
+        }
+    }
+}
+
 /// The honest slot is what the registers say: the outputs are the program's, and the
 /// registers recomputed from the committed carries are the run's.
 #[test]
 fn honest_slots_carry_the_run() {
-    for width in [32, 64] {
-        let p = mini(width as u32);
-        for inp in inputs(width, 32, 3) {
+    for p in [mini(32), mini(64), rv(32), rv(64)] {
+        let width = p.width;
+        let m = mask(width);
+        let mut cases = inputs(width, 32, 3);
+        cases.extend([vec![0; 5], vec![m; 5], vec![1, 1, 0, m, 1]]);
+        for inp in cases {
             let slot = p.slot(&inp);
             assert_eq!(p.lin_registers(&slot), p.eval(&inp));
             assert_eq!(&slot[p.inputs + p.advice..], p.outputs_of(&inp).as_slice());
@@ -164,6 +234,27 @@ fn honest_batches_verify() {
         assert_eq!(co.parts.len(), n.count_ones() as usize);
         let bytes = run(&co, &layout, &words).unwrap_or_else(|e| panic!("w {width} n {n}: {e:?}"));
         eprintln!("arx mini w {width} x{n}: proof {bytes} B");
+    }
+}
+
+/// Batches of the program with differences, comparisons, masks and arithmetic shifts verify,
+/// and one changed carry word of a difference or of a comparison, or a changed comparison
+/// output, is not accepted.
+#[test]
+fn rv_op_batches_verify_and_changed_words_are_not() {
+    for (width, n) in [(32, 8), (32, 44), (64, 4), (64, 13)] {
+        let p = rv(width);
+        let (layout, co, words) = setup(&p, n);
+        run(&co, &layout, &words).unwrap_or_else(|e| panic!("w {width} n {n}: {e:?}"));
+        let base: Vec<Vec<u64>> = inputs(p.width, n, 7 + n as u64).iter().map(|i| p.slot(i)).collect();
+        // (instance, slot word, bit): sub's carries, ltu's carries (top bit), the last ltu output.
+        for (inst, word, bit) in [(n - 1, p.inputs, 3), (1, p.inputs + 1, width as usize - 1), (0, co.output_word(8), 0)] {
+            let mut slots = base.clone();
+            slots[inst][word] ^= 1 << bit;
+            let mut changed = words.clone();
+            co.write_slots(&layout, &mut changed, &slots);
+            assert!(run(&co, &layout, &changed).is_err(), "w {width}: instance {inst} word {word} bit {bit}");
+        }
     }
 }
 
@@ -566,7 +657,7 @@ fn arbitrary_words(n: usize, rng: &mut dsig_field::rng::SplitMix64) -> Vec<u64> 
 /// emitted program and the test programs, at group counts below, at and above the lane count.
 #[test]
 fn the_lane_kernel_computes_the_operand_words() {
-    let programs = [mini(32), mini(64), products(), ArxProgram::from_bytes(BLAKE3).unwrap(), ArxProgram::from_bytes(SHA256).unwrap(), ArxProgram::from_bytes(SHA512).unwrap()];
+    let programs = [mini(32), mini(64), rv(32), rv(64), products(), ArxProgram::from_bytes(BLAKE3).unwrap(), ArxProgram::from_bytes(SHA256).unwrap(), ArxProgram::from_bytes(SHA512).unwrap()];
     let mut rng = dsig_field::rng::SplitMix64::new(29);
     for p in &programs {
         let (sa, sb) = p.sub_slots();
@@ -610,7 +701,7 @@ fn the_fold_is_the_weighed_sum_of_the_slots() {
 /// The lane run writes the slots of [`ArxProgram::slot`], for every program and part shape.
 #[test]
 fn the_lane_run_writes_the_honest_slots() {
-    let programs = [mini(32), mini(64), products(), ArxProgram::from_bytes(BLAKE3).unwrap(), ArxProgram::from_bytes(SHA256).unwrap(), ArxProgram::from_bytes(SHA512).unwrap()];
+    let programs = [mini(32), mini(64), rv(32), rv(64), products(), ArxProgram::from_bytes(BLAKE3).unwrap(), ArxProgram::from_bytes(SHA256).unwrap(), ArxProgram::from_bytes(SHA512).unwrap()];
     let mut rng = dsig_field::rng::SplitMix64::new(37);
     for p in &programs {
         for count in [2usize, 6, 18, 40] {

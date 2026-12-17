@@ -42,7 +42,8 @@ are a type class specialised at each use and are `never_extract`.
 10 .. 10 + M          log2 of each part's instances, largest first
 opsAt = 10 + M        per op four words: tag, a, b, c
                         0 add i j | 1 addc i c | 2 lin c first count | 3 andx i j k
-                        4 mul i j | 5 mulhi i j | 6 copy i
+                        4 mul i j | 5 mulhi i j | 6 copy i | 7 sub i j | 8 ltu i j
+                        9 andc i c | 10 sar i k
 outsAt = opsAt + 4 N  the output registers
 constAt = outsAt + Q  per register (inputs, then ops) its word when every slot word is zero
 termsAt = constAt + n + N   per lin term two words: register, shift (tag 256 + k;
@@ -186,8 +187,10 @@ variable (H : Type) {T : Type} [Ops H T]
 @[inline] def termReg (u : UInt64) : UInt64 := rd H (termsAt H + 2 * u)
 @[inline] def termCode (u : UInt64) : UInt64 := rd H (termsAt H + 2 * u + 1)
 
-/-- One advice word for every op but `lin`. -/
-@[inline] def advised (o : UInt64) : UInt64 := if tagOf H o == 2 then 0 else 1
+/-- One advice word for every op but `lin`, `andc` and `sar`. -/
+@[inline] def advised (o : UInt64) : UInt64 :=
+  let tg := tagOf H o
+  if tg == 2 || tg == 9 || tg == 10 then 0 else 1
 
 /-- The variable of the half of a row an instance occupies: one for `w = 32`. -/
 @[inline] def hvOf : UInt64 := if wOf H == 32 then 1 else 0
@@ -218,6 +221,11 @@ variable (H : Type) {T : Type} [Ops H T]
   else if tg == 2 then (if w ≤ k then 0 else x >>> k)
   else (if w ≤ k then 0 else (x <<< k) &&& maskW H)
 
+/-- `x` shifted right arithmetically by `k < w` within `w` bits (`ArxOp::Sar`). -/
+@[inline] def sarW (x k : UInt64) : UInt64 :=
+  let w := wOf H
+  if (x >>> (w - 1)) &&& 1 == 1 then (x >>> k) ||| (maskW H &&& ~~~(maskW H >>> k)) else x >>> k
+
 /-- Op `o`'s register with every slot word zero, from the constant words of its operands. -/
 @[inline] def constOp (o : UInt64) : UInt64 :=
   let tg := tagOf H o
@@ -227,6 +235,10 @@ variable (H : Type) {T : Type} [Ops H T]
     loop (opC H o) (fun acc u => acc ^^^ shApply H (termCode H (opB H o + u)) (c0 H (termReg H (opB H o + u)))) 0
       (opA H o)
   else if tg == 3 then c0 H (opC H o)
+  else if tg == 7 then (c0 H (opA H o) ^^^ (c0 H (opB H o) ^^^ maskW H)) ^^^ 1
+  else if tg == 8 then 1
+  else if tg == 9 then c0 H (opA H o) &&& opB H o
+  else if tg == 10 then sarW H (c0 H (opA H o)) (opB H o)
   else 0
 
 /-- A register `r` read by op `o`: below `n + o`. -/
@@ -250,6 +262,9 @@ variable (H : Type) {T : Type} [Ops H T]
         regOk H o (termReg H (b + u)) && tg' ≤ 3 && (if tg' == 0 then k == 0 else k < wOf H)
   else if tg == 3 then regOk H o a && regOk H o b && regOk H o c
   else if tg == 4 || tg == 5 then wOf H == 64 && regOk H o a && regOk H o b
+  else if tg == 7 || tg == 8 then regOk H o a && regOk H o b
+  else if tg == 9 then regOk H o a && b &&& m == b
+  else if tg == 10 then regOk H o a && b < wOf H
   else tg == 6 && regOk H o a
 
 /-- Sub-slot A's variables, and sub-slot B's (`0` when the slot is one segment), as
@@ -448,16 +463,21 @@ the bits of op `o`'s register at `RB + o w`. -/
 /-- Bit `b` of `L = c ≪ 1`, `c` advice word `a`. -/
 @[inline] def carry (t : T) (rb lo nv a b : UInt64) : H := if b == 0 then zero else abit t rb lo nv a (b - 1)
 
-/-- Bit `b` of op `o`'s register, its constant left out: a sum `x ⊕ y ⊕ (c ≪ 1)`, a `lin` op its
-shifted terms, an AND-XOR `z ⊕ r_k`, a product or copy its advice word. `a` is `o`'s advice
-index. -/
+/-- Bit `b` of op `o`'s register, its constant left out: a sum `x ⊕ y ⊕ (c ≪ 1)` (a difference
+`x ⊕ ¬y ⊕ (c ≪ 1) ⊕ 1` the same), a comparison `c_(w-1)` at bit 0, a `lin` op its shifted terms,
+an AND-XOR `z ⊕ r_k`, a mask `x_b` where the mask is set, an arithmetic shift `x_(min (b + k) (w - 1))`,
+a product or copy its advice word. `a` is `o`'s advice index. -/
 @[inline] def opBit (t : T) (rb lo nv RB o a b : UInt64) : H :=
   let tg := tagOf H o
-  if tg == 0 then rbit t rb lo nv RB (opA H o) b ⊞ rbit t rb lo nv RB (opB H o) b ⊞ carry t rb lo nv a b
+  if tg == 0 || tg == 7 then rbit t rb lo nv RB (opA H o) b ⊞ rbit t rb lo nv RB (opB H o) b ⊞ carry t rb lo nv a b
   else if tg == 1 then rbit t rb lo nv RB (opA H o) b ⊞ carry t rb lo nv a b
   else if tg == 2 then
     sum (opC H o) fun u => sbit t rb lo nv RB (termReg H (opB H o + u)) (termCode H (opB H o + u)) b
   else if tg == 3 then abit t rb lo nv a b ⊞ rbit t rb lo nv RB (opC H o) b
+  else if tg == 8 then (if b == 0 then abit t rb lo nv a (wOf H - 1) else zero)
+  else if tg == 9 then (if (opB H o >>> b) &&& 1 == 1 then rbit t rb lo nv RB (opA H o) b else zero)
+  else if tg == 10 then
+    rbit t rb lo nv RB (opA H o) (if b + opB H o < wOf H then b + opB H o else wOf H - 1)
   else abit t rb lo nv a b
 
 /-- Push the registers of ops `o, o + 1, …` (`w` bits each), `a` the advice index of `o`. -/
@@ -491,12 +511,13 @@ eq(e, h) bw_(64 j + h w + b)` (`2 w` entries, `e` the `he` entries from `eb`), t
 
 /-- Op `o`'s constraint (advice index `a`) against the side tables at `cw`:
 `Σ_b T_1 A_b + T_γ B_b + T_γ² C_b` with the operands' constants left out. An addition is
-`(x ⊕ L, y ⊕ L, c ⊕ L)`, an AND-XOR `(r_i, r_j, z)`, a copy `(0, 0, z ⊕ r_i)`; a product has
-none. -/
+`(x ⊕ L, y ⊕ L, c ⊕ L)` (a subtraction or comparison `(x ⊕ L, ¬y ⊕ L, c ⊕ L)` with
+`L = (c ≪ 1) ⊕ 1`, the same up to constants), an AND-XOR `(r_i, r_j, z)`, a copy
+`(0, 0, z ⊕ r_i)`; a product has none. -/
 @[inline] def opTerm (t : T) (rb lo nv RB cw o a : UInt64) : H :=
   let j := a &&& 1
   let tg := tagOf H o
-  if tg == 0 then
+  if tg == 0 || tg == 7 || tg == 8 then
     sum (wOf H) fun b =>
       tw t cw 0 j b ⊠ rbit t rb lo nv RB (opA H o) b ⊞ tw t cw 1 j b ⊠ rbit t rb lo nv RB (opB H o) b
         ⊞ tw t cw 2 j b ⊠ abit t rb lo nv a b ⊞ tw t cw 3 j b ⊠ carry t rb lo nv a b
@@ -516,7 +537,7 @@ none. -/
 @[specialize] def opsSum (t : T) (rb lo nv RB cw sk kv1 o a : UInt64) (acc : H) : H :=
   if _h : o < nOps H then
     opsSum t rb lo nv RB cw sk kv1 (o + 1) (a + advised H o)
-      (if tagOf H o == 2 then acc else acc ⊞ Ops.eqIdx t sk kv1 (a >>> 1) ⊠ opTerm t rb lo nv RB cw o a)
+      (if advised H o == 0 then acc else acc ⊞ Ops.eqIdx t sk kv1 (a >>> 1) ⊠ opTerm t rb lo nv RB cw o a)
   else acc
 termination_by (nOps H - o).toNat
 decreasing_by exact sub_succ_lt _h
@@ -534,12 +555,15 @@ decreasing_by exact sub_succ_lt _h
 @[inline] def wdot (t : T) (cw s j x : UInt64) : H :=
   sum (wOf H) fun b => if (x >>> b) &&& 1 == 1 then tw t cw s j b else zero
 
-/-- Op `o`'s constraint at the zero slot: its operands' constants against the side tables. -/
+/-- Op `o`'s constraint at the zero slot: its operands' constants against the side tables (a
+subtraction's or comparison's `L` contributes `1` to every side). -/
 @[inline] def opConst (t : T) (cw o a : UInt64) : H :=
   let j := a &&& 1
   let tg := tagOf H o
   if tg == 0 || tg == 3 then wdot t cw 0 j (c0 H (opA H o)) ⊞ wdot t cw 1 j (c0 H (opB H o))
   else if tg == 1 then wdot t cw 0 j (c0 H (opA H o)) ⊞ wdot t cw 1 j (opB H o)
+  else if tg == 7 || tg == 8 then
+    wdot t cw 0 j (c0 H (opA H o) ^^^ 1) ⊞ wdot t cw 1 j ((c0 H (opB H o) ^^^ maskW H) ^^^ 1) ⊞ wdot t cw 2 j 1
   else if tg == 6 then wdot t cw 2 j (c0 H (opA H o))
   else zero
 
@@ -547,7 +571,7 @@ decreasing_by exact sub_succ_lt _h
 @[specialize] def constsFrom (t : T) (cw sk kv1 o a : UInt64) (acc : H) : H :=
   if _h : o < nOps H then
     constsFrom t cw sk kv1 (o + 1) (a + advised H o)
-      (if tagOf H o == 2 then acc else acc ⊞ Ops.eqIdx t sk kv1 (a >>> 1) ⊠ opConst t cw o a)
+      (if advised H o == 0 then acc else acc ⊞ Ops.eqIdx t sk kv1 (a >>> 1) ⊠ opConst t cw o a)
   else acc
 termination_by (nOps H - o).toNat
 decreasing_by exact sub_succ_lt _h
