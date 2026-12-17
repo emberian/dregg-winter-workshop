@@ -1,6 +1,5 @@
 import PanZk.Zkvm.TransparentRun
 import PanZk.Zkvm.SemVmQueryPhase
-import PanZk.Zkvm.FpPcsLink
 import PanZk.Zkvm.BinExtVole
 
 /-! # The transparent child's `BinPcs` opening, inside the parent's book
@@ -9,9 +8,12 @@ After the claim batch the child's verifier calls `pcs::verify_bound` on the
 same transcript (`dsig_slab::SlabVerifier::finish`): an opening of one claim on
 the committed table, resuming the duplex from its aligned state. The parent
 runs that opening as the bound `BinPcs` verifier program of
-`SemVmQueryPhase` (`vpBook` of `txPlan r (.bound .merged) 1`), relocated into
-its own book with `FpPcsLink.relocate`, on an arena of its heap the prover
-lays out from the child's opening proof.
+`SemVmQueryPhase` (`vpBook` of `txPlan r (.bound .merged) 1`), built with its
+region ids starting where the parent's own regions end (`openingBook r desc o`)
+and reading its arena, which the prover lays out from the child's opening
+proof, from heap cell `0`, as the standalone program does. Its regions are
+ordinary regions of the parent's book: no address or region id of them is
+rewritten.
 
 Three things the opening program reads from its own arena are what the rest
 of the parent's book established, and the book checks each of them
@@ -70,13 +72,14 @@ def openingRow (desc : List Nat) : Option Row := do
 def openingPlan (r : Row) : TxPlan := txPlan r (.bound .merged) 1
 
 /-- The bound one-claim verifier program for `r` (`vpBook` of `openingPlan r`),
-its statement digest over the descriptor words `desc`. -/
-def openingBook (r : Row) (desc : List Nat) : SemBook :=
+its statement digest over the descriptor words `desc`, its regions numbered
+from `o`. -/
+def openingBook (r : Row) (desc : List Nat) (o : Nat) : SemBook :=
   let p := openingPlan r
   let sts := qpStages r p
-  let b := vpBook "transparent_child_opening" r p
+  let b := vpBook "transparent_child_opening" r p {} o
   { b with srcs := b.srcs.set 0 (txEntrySrc p.lanes.length p.arena p.nq .merged (some (spCell p.arena sts.length))
-      (qpEntryMerged (paramsWordsOf desc) p.arena sts (fcShape r p) (fdShape r p) r.powBits {})) }
+      (qpEntryMerged (paramsWordsOf desc) p.arena sts (fcShape r p) (fdShape r p) r.powBits {} o) o) }
 
 /-- Word offsets in the opening's arena of its start state, its root and its
 claim. -/

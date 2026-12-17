@@ -321,29 +321,28 @@ impl TransparentChildTrace {
     /// The heap a book reads this trace from, as arena words (cell `c` is words `2c, 2c + 1`),
     /// and the descriptor's cell pointer.
     ///
-    /// Cell 0 is zero and no stream starts there. Cells 1 and 2 are the descriptor,
-    /// `[absorbed_ptr, squeezed_ptr]` and `[exports_ptr, opening_ptr]`, each pointer a stream's
-    /// first cell. Then come the absorbed words before the opening, the blocks drawn before it
-    /// concatenated (block `b` is stream words `17b .. 17b + 17`) followed by the 25 words of the
-    /// duplex state the opening resumes from ([`Self::opening_state`]), `exports`, each from a
-    /// cell boundary: word `w` of a stream is half `w % 2` of cell `ptr + w / 2`. Last, from an
-    /// even cell, `opening`: the opening's arena ([`TransparentChild::opening_arena`]), whose
-    /// own cell `c` is the heap's cell `opening_ptr + c`.
+    /// The heap starts with `opening`, the opening's arena
+    /// ([`TransparentChild::opening_arena`]): the opening's regions read it at the cells the
+    /// standalone opening program reads, from cell 0 (`PanZk.Zkvm.TransparentEmit.book`). The
+    /// descriptor follows in two cells, `[absorbed_ptr, squeezed_ptr]` and `[exports_ptr, 0]`,
+    /// each pointer a stream's first cell (the book does not read the last word). Then come the
+    /// absorbed words before the opening, the blocks drawn before it concatenated (block `b` is
+    /// stream words `17b .. 17b + 17`) followed by the 25 words of the duplex state the opening
+    /// resumes from ([`Self::opening_state`]), and `exports`, each from a cell boundary: word `w`
+    /// of a stream is half `w % 2` of cell `ptr + w / 2`.
     pub fn arena(&self, exports: &[u64], opening: &[u64]) -> (Vec<u64>, u64) {
-        const DESCRIPTOR: u64 = 1;
         let start = &self.opening_start;
-        let mut words = vec![0u64; 6];
+        let mut words = opening.to_vec();
+        let descriptor = push_stream(&mut words, [0; 4]);
         let absorbed = push_stream(&mut words, self.absorbed[..start.absorbed].iter().copied());
         let drawn = self.squeezed[..start.squeeze_blocks].iter().flatten().copied();
         let squeezed = push_stream(&mut words, drawn.chain(self.opening_state()));
         let exported = push_stream(&mut words, exports.iter().copied());
-        words.resize(words.len().next_multiple_of(4), 0);
-        let opened = push_stream(&mut words, opening.iter().copied());
         if !words.len().is_multiple_of(2) {
             words.push(0);
         }
-        words[2 * DESCRIPTOR as usize..][..4].copy_from_slice(&[absorbed, squeezed, exported, opened]);
-        (words, DESCRIPTOR)
+        words[2 * descriptor as usize..][..3].copy_from_slice(&[absorbed, squeezed, exported]);
+        (words, descriptor)
     }
 }
 
@@ -413,8 +412,9 @@ impl TransparentChild<'_> {
             .with_encoding(self.policy.encoding))
     }
 
-    /// The arena of the child's opening for the parent's book: the bound one-claim `BinPcs`
-    /// verifier program the Lean emitter relocates into it, laid out from the plans it writes
+    /// The arena of the child's opening for the parent's book, which it reads from heap cell 0:
+    /// the arena of the bound one-claim `BinPcs` verifier program whose regions the Lean emitter
+    /// places in that book after its own, laid out from the plans it writes
     /// (`opening.txplan`, `opening.qpplan` of the fixture directory) for the opening proof `pcs`
     /// (the child's own is `self.proof.opening.pcs`), the commitment root, the trace's opening
     /// claim and the duplex state the opening resumes from.

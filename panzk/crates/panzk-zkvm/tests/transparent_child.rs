@@ -124,10 +124,10 @@ fn replay_agrees_with_the_duplex() {
     assert!(!long.replay());
 }
 
-/// Word `w` of a stream is half `w % 2` of cell `ptr + w / 2`, for each of the three
-/// streams, whatever the parities of their lengths; no stream starts at cell 0. The drawn stream
-/// ends with the 25 words of the duplex state the opening resumes from, and the opening's arena
-/// starts at an even cell.
+/// The opening's arena is the heap's words from cell 0, and the descriptor and the three streams
+/// follow it without overlapping: word `w` of a stream is half `w % 2` of cell `ptr + w / 2`,
+/// whatever the parities of their lengths. The drawn stream ends with the 25 words of the duplex
+/// state the opening resumes from.
 #[test]
 fn arena_streams_start_on_cells() {
     for (n_abs, n_blocks, n_exp, n_open) in [(0, 0, 0, 0), (1, 1, 1, 3), (2, 2, 3, 1), (5, 1, 0, 4), (16, 3, 4, 7)] {
@@ -147,14 +147,17 @@ fn arena_streams_start_on_cells() {
         let opening: Vec<u64> = (0..n_open).map(|i| 0x4000 + i as u64).collect();
         let (arena, descriptor) = trace.arena(&exports, &opening);
         assert!(arena.len().is_multiple_of(2));
-        assert_eq!(arena[..2], [0, 0]);
+        assert_eq!(arena[..n_open], opening[..]);
         let cell = |c: u64| [arena[2 * c as usize], arena[2 * c as usize + 1]];
         let word = |ptr: u64, w: usize| cell(ptr + (w / 2) as u64)[w % 2];
         let [absorbed, squeezed] = cell(descriptor);
-        let [exported, opened] = cell(descriptor + 1);
-        assert!(descriptor != 0 && absorbed > descriptor + 1 && squeezed >= absorbed && exported >= squeezed);
-        assert!(opened > exported && opened.is_multiple_of(2));
-        assert!(opened as usize * 2 + n_open <= arena.len());
+        let [exported, unused] = cell(descriptor + 1);
+        let cells = |n: usize| n.div_ceil(2) as u64;
+        let n_drawn = 17 * n_blocks + 25;
+        assert_eq!(descriptor, cells(n_open));
+        assert_eq!(unused, 0);
+        assert!(absorbed >= descriptor + 2 && squeezed >= absorbed + cells(n_abs) && exported >= squeezed + cells(n_drawn));
+        assert!(2 * (exported + cells(n_exp)) as usize <= arena.len());
         for (w, x) in trace.absorbed.iter().enumerate() {
             assert_eq!(word(absorbed, w), *x);
         }
@@ -164,9 +167,6 @@ fn arena_streams_start_on_cells() {
         }
         for (w, x) in exports.iter().enumerate() {
             assert_eq!(word(exported, w), *x);
-        }
-        for (w, x) in opening.iter().enumerate() {
-            assert_eq!(word(opened, w), *x);
         }
     }
 }
@@ -470,9 +470,9 @@ fn whole_book_runs_the_opening_on_the_leaf() {
     let lanes = book.execute(0, descriptor, 0, 1 << 40, [0; 4], arena).unwrap().activation_counts;
     let (mut perms, mut sponges) = (0, 0);
     for (r, n) in book.regions().iter().zip(&lanes) {
-        if r.name.starts_with("pcs") || r.name.starts_with("transparent_replay") || r.name == "transparent_bind" {
+        if r.name.starts_with("binpcs") || r.name.starts_with("transparent_replay") || r.name == "transparent_bind" {
             eprintln!("{:<40} lanes {n:>6} perms/lane {:>3} sponges/lane {:>3}", r.name, r.aligned_ports.len(), r.hash_ports.len());
-            if r.name.starts_with("pcs") {
+            if r.name.starts_with("binpcs") {
                 perms += n * r.aligned_ports.len();
                 sponges += n * r.hash_ports.len();
             }

@@ -280,13 +280,13 @@ def foldBad (pF i f : Nat) : SP Nat := do
 
 /-! ## 3. Query-phase regions: `OpeningEncoding.merged` -/
 
-/-- Stage `0`'s leaf lane `j` of `K = arg1` (region `3`, merged encoding): hashes `fib ++ [q]`
+/-- Stage `0`'s leaf lane `j` of `K = arg1` (region `o + 3`, merged encoding): hashes `fib ++ [q]`
 under `0x1A` (6 words), checks queue item `j` = `(2^h + q, d)` (7 words in 4 cells), and checks
 the fiber's fold against `F[j]` (or `FC[q]` when `last`). -/
-def leaf0Src (ar : TxArena) (tws : Subspaces) (st : QpStage) (last : Bool) (ck : QpChecks) :
-    SemSrc := SP.regionC 3 "binpcs_leaf0" 1 3 do
+def leaf0Src (ar : TxArena) (tws : Subspaces) (st : QpStage) (last : Bool) (ck : QpChecks) (o : Nat := 0) :
+    SemSrc := SP.regionC (o + 3) "binpcs_leaf0" 1 3 do
   let one ← SP.const 1#64
-  let selfId ← SP.const 3#64
+  let selfId ← SP.const (BitVec.ofNat 64 (o + 3))
   let z ← SP.const 0#64
   let j ← SP.arg0
   let kk ← SP.arg1
@@ -316,11 +316,10 @@ def leaf0Src (ar : TxArena) (tws : Subspaces) (st : QpStage) (last : Bool) (ck :
   let r ← SP.callNext more selfId j1 kk [pSym, pQ, pF]
   SP.mux more r j1
 
-/-- A later stage's leaf lane `j` (region `rid`, merged encoding, tree `s = (rid - 3) / 2`):
+/-- A later stage's leaf lane `j` (region `rid`, merged encoding, stage `tree`):
 rebuilds the fiber from `F` and sent symbols, hashes `syms ++ [leafAddr s q]` under `0x1A`
 (6 words), checks queue item `j` = `(2^h + q, d)`, and checks the fold. -/
-def leafSrc (rid : Nat) (tws : Subspaces) (st : QpStage) (last : Bool) (ck : QpChecks) : SemSrc :=
-    let tree := (rid - 3) / 2
+def leafSrc (rid tree : Nat) (tws : Subspaces) (st : QpStage) (last : Bool) (ck : QpChecks) : SemSrc :=
     SP.regionC rid s!"binpcs_leaf{tree}" 1 9 do
   let one ← SP.const 1#64
   let selfId ← SP.const (BitVec.ofNat 64 rid)
@@ -387,13 +386,12 @@ def leafSrc (rid : Nat) (tws : Subspaces) (st : QpStage) (last : Bool) (ck : QpC
   let r ← SP.callNext more selfId j1 kp [pp, ep, pPrev, pF, pL, pExt, pQ, nExt, pFo]
   SP.mux more r j1
 
-/-- A climb lane (region `rid`, merged encoding, tree `s = (rid - 4) / 2`): `hp = arg0`, `tp = arg1`,
+/-- A climb lane (region `rid`, merged encoding, stage `tree`): `hp = arg0`, `tp = arg1`,
 carried `sp, pQ, pSib, nsib, lvl, half` (initial `lvl = 1, half = 2^(h - 1)`). Whenever
 `parent = n / 2 < half`, the queue has advanced to the next tree level (`curLvl = lvl + 1`,
 `curHalf = half / 2`), and horizontal index is `idx = parent - curHalf`. Siblings are 6 words
 (3 cells at `pSib + 3 * sp`), hashed with `nodeHash48 tree curLvl idx l r`. -/
-def climbSrc (rid : Nat) (st : QpStage) (ck : QpChecks) : SemSrc :=
-    let tree := (rid - 4) / 2
+def climbSrc (rid tree : Nat) (st : QpStage) (ck : QpChecks) : SemSrc :=
     SP.regionC rid s!"binpcs_climb{tree}" 1 6 do
   let one ← SP.const 1#64
   let selfId ← SP.const (BitVec.ofNat 64 rid)
@@ -1312,9 +1310,11 @@ def runFieldHalf (rb : Nat) (fs : FcShape) (fd : FdShape) (pFC qOn : Nat) : SP U
   let _ ← SP.callC one (ids.getD 6 0) z nfe [z, z, z, z, z, pFC]
   let _ ← SP.callC one (ids.getD 7 0) pFC z []
 
-/-- Query-phase entry for `OpeningEncoding.merged`. -/
+/-- Query-phase entry for `OpeningEncoding.merged`, the opening's regions numbered from `o`
+(`vpBook`): stage `s`'s leaf and climb at `o + 3 + 2 s` and `o + 4 + 2 s`, the field half after
+them. -/
 def qpEntryMerged (pws : List (BitVec 64)) (ar : TxArena) (sts : List QpStage) (fs : FcShape) (fd : FdShape) (powBits : Nat)
-    (ck : QpChecks) (sp : List Nat) (kk : Nat) (_r : Nat) : SP Nat := do
+    (ck : QpChecks) (o : Nat) (sp : List Nat) (kk : Nat) (_r : Nat) : SP Nat := do
   let one ← SP.const 1#64
   let z ← SP.const 0#64
   let hdr := qpHdr ar
@@ -1325,7 +1325,7 @@ def qpEntryMerged (pws : List (BitVec 64)) (ar : TxArena) (sts : List QpStage) (
   let nc ← SP.const (BitVec.ofNat 64 (hdr + 4 * sts.length))
   let (_, pFC) ← SP.consRead one nc
   let qOn ← SP.const (if ck.query then 1#64 else 0#64)
-  runFieldHalf (3 + 2 * sts.length) fs fd pFC qOn
+  runFieldHalf (o + 3 + 2 * sts.length) fs fd pFC qOn
   let mut kPrev := kk
   let mut pPrev ← SP.const (BitVec.ofNat 64 ar.sCell)
   let mut pFprev := z
@@ -1341,8 +1341,8 @@ def qpEntryMerged (pws : List (BitVec 64)) (ar : TxArena) (sts : List QpStage) (
     let pQ := hw.getD 5 z
     let pL := hw.getD 6 z
     let pF := hw.getD 7 z
-    let leafId ← SP.const (BitVec.ofNat 64 (3 + 2 * s))
-    let climbId ← SP.const (BitVec.ofNat 64 (4 + 2 * s))
+    let leafId ← SP.const (BitVec.ofNat 64 (o + 3 + 2 * s))
+    let climbId ← SP.const (BitVec.ofNat 64 (o + 4 + 2 * s))
     let mut kS := kk
     let pFo := if s + 1 = sts.length then pFC else pF
     if s = 0 then
@@ -1375,8 +1375,8 @@ structure CanopyStageIds where
   pathId : Option Nat
   deriving Repr
 
-def assignCanopyIds (sts : List QpStage) : List CanopyStageIds × Nat := Id.run do
-  let mut nextId : Nat := 2
+def assignCanopyIds (o : Nat) (sts : List QpStage) : List CanopyStageIds × Nat := Id.run do
+  let mut nextId : Nat := o + 2
   let mut out : Array CanopyStageIds := #[]
   for st in sts do
     let lid := nextId; nextId := nextId + 1
@@ -1460,8 +1460,11 @@ def qpEntryCanopy (pws : List (BitVec 64)) (ar : TxArena) (sts : List QpStage) (
   return dc
 
 /-- The verifier program `vpBook` for row `r` and plan `p` (supports both `.merged` and
-`.canopyPaths`, and both `.fresh` and `.bound`). -/
-def vpBook (name : String) (r : Row) (p : TxPlan) (ck : QpChecks := {}) : SemBook :=
+`.canopyPaths`, and both `.fresh` and `.bound`), its regions numbered from `o`: the entry `o`, the
+transcript chain `o + 1`, then the query list, stage and field regions. A book that runs the
+opening after regions of its own (`TransparentEmit.book`) builds it at the base where they end;
+the standalone book has `o = 0`. -/
+def vpBook (name : String) (r : Row) (p : TxPlan) (ck : QpChecks := {}) (o : Nat := 0) : SemBook :=
   let pws := paramsDigestWords r p.encoding
   let sts := qpStages r p
   let tws := Dsig.Spine.BinPcsVerify.twBases r.shape.d0 (r.shape.wordVars + 1)
@@ -1476,17 +1479,17 @@ def vpBook (name : String) (r : Row) (p : TxPlan) (ck : QpChecks := {}) : SemBoo
       finSrc (rb + 7) fd la ck]
   match p.encoding with
   | .merged =>
-    let rb := 3 + 2 * n
+    let rb := o + 3 + 2 * n
     { name, hashKind := .turboShake12, rootMode := .arenaHashPtr,
       srcs := [txEntrySrc p.lanes.length p.arena p.nq .merged spOpt
-            (qpEntryMerged pws p.arena sts fs fd r.powBits ck),
-          txSrc p.lanes.length p.bits p.powBits p.table, qSrc p.arena p.nq] ++
+            (qpEntryMerged pws p.arena sts fs fd r.powBits ck o) o,
+          txSrc p.lanes.length p.bits p.powBits p.table {} o, qSrc p.arena p.nq o] ++
         ((sts.zipIdx).flatMap fun (st, s) =>
-          [if s = 0 then leaf0Src p.arena tws st (n = 1) ck else leafSrc (3 + 2 * s) tws st (s + 1 = n) ck,
-            climbSrc (4 + 2 * s) st ck]) ++
+          [if s = 0 then leaf0Src p.arena tws st (n = 1) ck o else leafSrc (o + 3 + 2 * s) s tws st (s + 1 = n) ck,
+            climbSrc (o + 4 + 2 * s) s st ck]) ++
         fieldRegions rb }
   | .canopyPaths =>
-    let (cids, rb) := assignCanopyIds sts
+    let (cids, rb) := assignCanopyIds o sts
     let stageRegions := ((sts.zip cids).zipIdx).flatMap fun ((st, cid), s) =>
       let leaf := if s = 0 then
           canopyLeaf0Src cid.leafId cid.pathId p.arena tws st (n = 1) ck
@@ -1497,8 +1500,8 @@ def vpBook (name : String) (r : Row) (p : TxPlan) (ck : QpChecks := {}) : SemBoo
       [leaf] ++ can ++ path
     { name, hashKind := .turboShake12, rootMode := .arenaHashPtr,
       srcs := [txEntrySrc p.lanes.length p.arena p.nq .canopyPaths spOpt
-            (qpEntryCanopy pws p.arena sts cids rb fs fd p.nq r.powBits ck),
-          txSrc p.lanes.length p.bits p.powBits p.table] ++
+            (qpEntryCanopy pws p.arena sts cids rb fs fd p.nq r.powBits ck) o,
+          txSrc p.lanes.length p.bits p.powBits p.table {} o] ++
         stageRegions ++ fieldRegions rb }
 
 /-! ## 6. Queue climb (`OpeningEncoding.merged`) is `BinPcsVerify.rootFromOpening` -/

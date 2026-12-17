@@ -174,7 +174,7 @@ def openingBook (r : Row) (p : TxPlan) (pad : Nat) : SemBook :=
     fun sp kk ret => do
       let one ← SP.const 1#64
       let z ← SP.const 0#64
-      let dc ← qpEntryMerged (qrom148Words r) p.arena sts fs fd r.powBits {} sp kk ret
+      let dc ← qpEntryMerged (qrom148Words r) p.arena sts fs fd r.powBits {} 0 sp kk ret
       let stmt ← readCells one dc 2
       let (_, pFC) ← SP.consRead one (← SP.const (BitVec.ofNat 64 (qpHdr p.arena + 4*n)))
       let bank ← addC pFC (la.fe + 3)

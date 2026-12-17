@@ -33,8 +33,8 @@ This file closes both.
 * **The opening's inputs.** `opening_inputs`: in the same run the child's
   opening program reads, from its arena, that state as its start state, the
   six root words the child's header absorbed as its commitment root, and the
-  claim the closing step exported as its claim; and a record of its relocated
-  entry on that arena derives with status `0`.
+  claim the closing step exported as its claim; and a record of its entry
+  derives with status `0`.
 * **The parent trace.** `child_steps_of_trace` composes it with
   `SemVmLinks.trace_sound_real`: a committed trace of the book whose lanes
   satisfy their circuits and whose sponge tables hold TurboSHAKE12 instances
@@ -46,14 +46,11 @@ Not tied here: that a step's `VM` program is the Rust verifier it stands for
 (the emitter checks its cursor and calls against the native run, not its
 arithmetic); the sum-check and opening layer and the coprocessors that give a
 satisfied trace (`child_steps_of_trace`'s docstring). For the child's
-opening, two links are open: that a record of a region relocated by
-`FpPcsLink.region` derives exactly when the original region's record does on
-the heap shifted by the base (no theorem states what `FpPcsLink.region`
-preserves), and that an accepted run of `SemVmQueryPhase.vpBook` makes
-`Dsig.Spine.BinPcsVerify.verify` accept the opening its arena holds (no region
-of `vpBook` has a soundness theorem; `verify_ok_iff` unfolds `verify` itself,
-`qrun_iff_rootFromOpening` relates the queue climb's model, not its region,
-to `rootFromOpening`). The replay chain covers the transcript up to the
+opening, which reads its arena from heap cell `0` and whose regions are the
+book's own from `4 + nRegions steps` on, the link still open is that an
+accepted run of its regions makes the bound `BinPcs` verifier accept the
+opening its arena holds; `SemVmTranscriptSound` and `TransparentOpeningSound`
+prove it for the transcript chain and the query list. The replay chain covers the transcript up to the
 opening, which resumes an aligned duplex (`pend` zero), so
 `schedule_sound`'s `absorbed calls + pend` is every word absorbed before it;
 the opening's own transcript chain covers the rest. -/
@@ -831,10 +828,10 @@ theorem accepts_congr (prog : List VOp) (S S' : Streams) (s n : Nat) (hb : reads
   unfold accepts run
   rw [key prog _ hb]
 
-/-- The opening's arena, read by the binding step and the opening, is the
+/-- The opening's arena, read by the binding step from heap cell `0`, is the
 fourth stream of the binding step's lane. -/
-theorem laneStreams_three (heap : BitVec 64 → BitVec 64 × BitVec 64) (a0 a1 pExp pOpen : BitVec 64) :
-    laneStreams heap a0 a1 [pExp, pOpen] 3 = heapStream heap pOpen := rfl
+theorem laneStreams_three (heap : BitVec 64 → BitVec 64 × BitVec 64) (a0 a1 pExp : BitVec 64) :
+    laneStreams heap a0 a1 [pExp, 0#64] 3 = heapStream heap 0#64 := rfl
 
 /-- **The lemma `driver_sound_real` follows from**, with `bookChecked`'s facts
 as separate hypotheses (see `bookChecked_facts`). -/
@@ -842,7 +839,8 @@ theorem driver_sound_real_of (steps : List Step) (calls : List (Nat × Bool)) (o
     (hwf : ∀ s ∈ steps, wellFormed 1 s.prog = true)
     (hdraw : ∀ s ∈ steps, readsBelow 1 (17 * drawn calls) s.prog = true) (hbind : wellFormed 2 op.bind = true)
     (hne : calls ≠ []) (hlen16 : ∀ c ∈ calls, c.1 ≤ 16) (hn : calls.length < 2 ^ 64)
-    (hdense : ∀ s ∈ op.book.srcs, s.regionId < op.book.srcs.length)
+    (hdense : ∀ s ∈ op.book.srcs, 4 + TransparentEmit.nRegions steps ≤ s.regionId ∧
+      s.regionId < 4 + TransparentEmit.nRegions steps + op.book.srcs.length)
     (hsize : TransparentEmit.nRegions steps + 4 + op.book.srcs.length < 2 ^ 64)
     (heap : BitVec 64 → BitVec 64 × BitVec 64) (rounds : Nat) (dom : UInt8) (r : SRec)
     (hder : BookSem (book steps calls op) heap (realSponge rounds dom) r) (hreg : r.region = 0#64)
@@ -854,16 +852,14 @@ theorem driver_sound_real_of (steps : List Step) (calls : List (Nat × Bool)) (o
     (∀ s ∈ steps, accepts s.prog (fun i w =>
       if i = 1 then squeezed (perm rounds) calls (heapStream heap (heap r.arg0).1) w
       else laneStreams heap (heap r.arg0).1 (heap r.arg0).2 [(heap (r.arg0 + 1#64)).1] i w)) ∧
-    accepts op.bind (laneStreams heap (heap r.arg0).1 (heap r.arg0).2
-      [(heap (r.arg0 + 1#64)).1, (heap (r.arg0 + 1#64)).2]) ∧
-    ((heap (r.arg0 + 1#64)).2.getLsbD 0 = false ∧ (heap (r.arg0 + 1#64)).2 >>> 32 = 0#64) ∧
+    accepts op.bind (laneStreams heap (heap r.arg0).1 (heap r.arg0).2 [(heap (r.arg0 + 1#64)).1, 0#64]) ∧
     ∃ f ret fuel, PanZk.Zkvm.ExecLookup.Derives (Runs (book steps calls op) heap (realSponge rounds dom))
-      ⟨BitVec.ofNat 64 (4 + TransparentEmit.nRegions steps), 0#64, 0#64, f, ret, fuel, 0#64, [(heap (r.arg0 + 1#64)).2]⟩ := by
-  obtain ⟨hrep, hacc, hb, hopen, hentry⟩ :=
+      ⟨BitVec.ofNat 64 (4 + TransparentEmit.nRegions steps), 0#64, 0#64, f, ret, fuel, 0#64, []⟩ := by
+  obtain ⟨hrep, hacc, hb, hentry⟩ :=
     TransparentDriver.driver_sound steps calls op hwf hbind hne hlen16 hn hdense hsize heap _ r hder hreg hsel hstatus
   obtain ⟨hQ, hT⟩ := (replays_real rounds dom calls _ _).mp hrep
   refine ⟨hQ, hT, fun s hs => (accepts_congr s.prog _ _ 1 (17 * drawn calls) (hdraw s hs) fun i w h => ?_).mp (hacc s hs),
-    hb, hopen, hentry⟩
+    hb, hentry⟩
   by_cases hi : i = 1
   · subst hi
     rw [ite_eq_left rfl]
@@ -875,14 +871,15 @@ theorem bookChecked_facts (steps : List Step) (calls : List (Nat × Bool)) (op :
     (h : bookChecked steps calls op = true) :
     (∀ s ∈ steps, wellFormed 1 s.prog = true) ∧ (∀ s ∈ steps, readsBelow 1 (17 * drawn calls) s.prog = true) ∧
       wellFormed 2 op.bind = true ∧ calls ≠ [] ∧ (∀ c ∈ calls, c.1 ≤ 16) ∧ calls.length < 2 ^ 64 ∧
-      (∀ s ∈ op.book.srcs, s.regionId < op.book.srcs.length) ∧
+      (∀ s ∈ op.book.srcs, 4 + TransparentEmit.nRegions steps ≤ s.regionId ∧
+        s.regionId < 4 + TransparentEmit.nRegions steps + op.book.srcs.length) ∧
       (∀ s ∈ op.book.srcs, 1 ≤ s.cost ∧ s.cost < 2 ^ 64) ∧
       TransparentEmit.nRegions steps + 4 + op.book.srcs.length < 2 ^ 64 ∧ SemVmLinks.LinksWF (book steps calls op) := by
   simp only [bookChecked, Bool.and_eq_true, List.all_eq_true, Bool.not_eq_true', List.isEmpty_eq_false_iff,
     decide_eq_true_eq] at h
   obtain ⟨⟨⟨⟨⟨⟨⟨hs, hb⟩, hne⟩, h16⟩, hn⟩, hd⟩, hsz⟩, hwf⟩ := h
-  exact ⟨fun s m => (hs s m).1, fun s m => (hs s m).2, hb, hne, h16, hn, fun s m => (hd s m).1.1,
-    fun s m => ⟨(hd s m).1.2, (hd s m).2⟩, hsz, hwf⟩
+  exact ⟨fun s m => (hs s m).1, fun s m => (hs s m).2, hb, hne, h16, hn,
+    fun s m => ⟨(hd s m).1.1.1, (hd s m).1.1.2⟩, fun s m => ⟨(hd s m).1.2, (hd s m).2⟩, hsz, hwf⟩
 
 /-- **What an accepted run of the transparent child book establishes over the
 real sponge.** For a book the emitter writes (`bookChecked steps calls op`),
@@ -897,9 +894,9 @@ first pointer and `Q` the drawn stream at its second:
   `squeezed (perm rounds) calls A` (steps that share a region included: each
   is its region's program read from the step's origin);
 * the binding step accepts on the absorbed, drawn and exports streams and the
-  opening's arena (the second word of the descriptor's second cell);
-* the arena's cell is even and below `2 ^ 32`, and a record of the opening's
-  relocated entry on it derives in the book's semantics with status `0`.
+  opening's arena, from heap cell `0`;
+* a record of the opening's entry (region `4 + nRegions steps`) on zero
+  arguments derives in the book's semantics with status `0`.
 
 Who discharges each hypothesis: `hchk` is decided by `TransparentEmit.emit`,
 which writes no book without it; `hder` is `SemVmLinkChecks.trace_sound_real`
@@ -919,11 +916,9 @@ theorem driver_sound_real (steps : List Step) (calls : List (Nat × Bool)) (op :
     (∀ s ∈ steps, accepts s.prog (fun i w =>
       if i = 1 then squeezed (perm rounds) calls (heapStream heap (heap r.arg0).1) w
       else laneStreams heap (heap r.arg0).1 (heap r.arg0).2 [(heap (r.arg0 + 1#64)).1] i w)) ∧
-    accepts op.bind (laneStreams heap (heap r.arg0).1 (heap r.arg0).2
-      [(heap (r.arg0 + 1#64)).1, (heap (r.arg0 + 1#64)).2]) ∧
-    ((heap (r.arg0 + 1#64)).2.getLsbD 0 = false ∧ (heap (r.arg0 + 1#64)).2 >>> 32 = 0#64) ∧
+    accepts op.bind (laneStreams heap (heap r.arg0).1 (heap r.arg0).2 [(heap (r.arg0 + 1#64)).1, 0#64]) ∧
     ∃ f ret fuel, PanZk.Zkvm.ExecLookup.Derives (Runs (book steps calls op) heap (realSponge rounds dom))
-      ⟨BitVec.ofNat 64 (4 + TransparentEmit.nRegions steps), 0#64, 0#64, f, ret, fuel, 0#64, [(heap (r.arg0 + 1#64)).2]⟩ := by
+      ⟨BitVec.ofNat 64 (4 + TransparentEmit.nRegions steps), 0#64, 0#64, f, ret, fuel, 0#64, []⟩ := by
   obtain ⟨hwf, hdraw, hbind, hne, hlen16, hn, hdense, -, hsize, -⟩ := bookChecked_facts steps calls op hchk
   exact driver_sound_real_of steps calls op hwf hdraw hbind hne hlen16 hn hdense hsize heap rounds dom r hder hreg
     hsel hstatus
@@ -935,7 +930,7 @@ claimOff cv stateW rootW claimW)` (as `TransparentEmit.emit` builds it, with
 `stateW`, `rootW`, `claimW` the word offsets of the opening's start state,
 root and claim in its arena): in an accepted run over the real sponge, with
 `A`, `Q`, `E` the absorbed, drawn and exports streams and `O` the opening's
-arena,
+arena, the heap's words from cell `0`,
 
 * the opening's start state is the state of the duplex run of `calls` on `A`:
   `O (stateW + i) = (stateOf (perm rounds) calls A)[i]` for `i < 25`;
@@ -945,8 +940,7 @@ arena,
   (`TransparentVm.exportWords`): limb `k` of value `j` is word
   `claimOff + 6 j + k`;
 
-and a record of the opening's relocated entry on `O`'s cell derives with
-status `0`. Who discharges the hypotheses: `driver_sound_real`'s; `hop` is how
+and a record of the opening's entry derives with status `0`. Who discharges the hypotheses: `driver_sound_real`'s; `hop` is how
 `emit` builds the binding step. -/
 theorem opening_inputs (steps : List Step) (calls : List (Nat × Bool)) (op : Opening)
     (rootPos claimOff cv stateW rootW claimW : Nat)
@@ -955,14 +949,14 @@ theorem opening_inputs (steps : List Step) (calls : List (Nat × Bool)) (op : Op
     (heap : BitVec 64 → BitVec 64 × BitVec 64) (rounds : Nat) (dom : UInt8) (r : SRec)
     (hder : BookSem (book steps calls op) heap (realSponge rounds dom) r) (hreg : r.region = 0#64)
     (hsel : r.arg1 = 0#64) (hstatus : r.status = 0#64) :
-    (∀ i < 25, heapStream heap (heap (r.arg0 + 1#64)).2 (stateW + i) =
+    (∀ i < 25, heapStream heap 0#64 (stateW + i) =
       (stateOf (perm rounds) calls (heapStream heap (heap r.arg0).1)).getD i 0#64) ∧
-    (∀ i < 6, heapStream heap (heap (r.arg0 + 1#64)).2 (rootW + i) = heapStream heap (heap r.arg0).1 (rootPos + i)) ∧
-    (∀ j ≤ cv, ∀ k < 5, heapStream heap (heap (r.arg0 + 1#64)).2 (claimW + 5 * j + k) =
+    (∀ i < 6, heapStream heap 0#64 (rootW + i) = heapStream heap (heap r.arg0).1 (rootPos + i)) ∧
+    (∀ j ≤ cv, ∀ k < 5, heapStream heap 0#64 (claimW + 5 * j + k) =
       heapStream heap (heap (r.arg0 + 1#64)).1 (claimOff + 6 * j + k)) ∧
     ∃ f ret fuel, PanZk.Zkvm.ExecLookup.Derives (Runs (book steps calls op) heap (realSponge rounds dom))
-      ⟨BitVec.ofNat 64 (4 + TransparentEmit.nRegions steps), 0#64, 0#64, f, ret, fuel, 0#64, [(heap (r.arg0 + 1#64)).2]⟩ := by
-  obtain ⟨-, hT, -, hb, -, hentry⟩ := driver_sound_real steps calls op hchk heap rounds dom r hder hreg hsel hstatus
+      ⟨BitVec.ofNat 64 (4 + TransparentEmit.nRegions steps), 0#64, 0#64, f, ret, fuel, 0#64, []⟩ := by
+  obtain ⟨-, hT, -, hb, hentry⟩ := driver_sound_real steps calls op hchk heap rounds dom r hder hreg hsel hstatus
   rw [hop] at hb
   have B := bind_accepts _ _ hb
   have hd : TransparentEmit.drawnWords calls = 17 * drawn calls := rfl
@@ -1005,15 +999,11 @@ theorem replaySrc_cost (regionId : Nat) (calls : List (Nat × Bool)) :
     (TransparentReplay.replaySrc regionId calls).cost = 1 := TransparentReplay.regionC_cost ..
 
 attribute [local irreducible] TransparentEmit.driverSrc TransparentReplay.replaySrc TransparentRun.runSrc
-  TransparentReplay.finishSrc FpPcsLink.region SP.regionC
+  TransparentReplay.finishSrc SP.regionC
 
 /-- Every region of the book costs one step (`trace_sound`'s `hcost`). -/
 theorem finishSrc_cost (regionId off : Nat) : (TransparentReplay.finishSrc regionId off).cost = 1 := by
   unfold TransparentReplay.finishSrc
-  exact TransparentReplay.regionC_cost ..
-
-theorem region_cost (offset : Nat) (src : SemSrc) : (FpPcsLink.region offset src).cost = src.cost := by
-  unfold FpPcsLink.region
   exact TransparentReplay.regionC_cost ..
 
 /-- Every region of the book costs at least one step and less than `2 ^ 64`
@@ -1022,13 +1012,13 @@ theorem book_cost (steps : List Step) (calls : List (Nat × Bool)) (op : Opening
     (hop : ∀ s ∈ op.book.srcs, 1 ≤ s.cost ∧ s.cost < 2 ^ 64) :
     ∀ src ∈ (book steps calls op).srcs, 1 ≤ src.cost ∧ src.cost < 2 ^ 64 := by
   intro src h
-  rcases TransparentDriver.mem_book steps calls op src h with rfl | ⟨i, hi, rfl⟩ | rfl | rfl | rfl | ⟨s, hs, rfl⟩
+  rcases TransparentDriver.mem_book steps calls op src h with rfl | ⟨i, hi, rfl⟩ | rfl | rfl | rfl | hs
   · rw [driverSrc_cost]; exact ⟨Nat.le_refl 1, by decide⟩
   · rw [runSrc_cost]; exact ⟨Nat.le_refl 1, by decide⟩
   · rw [replaySrc_cost]; exact ⟨Nat.le_refl 1, by decide⟩
   · rw [finishSrc_cost]; exact ⟨Nat.le_refl 1, by decide⟩
   · rw [runSrc_cost]; exact ⟨Nat.le_refl 1, by decide⟩
-  · rw [region_cost]; exact hop s hs
+  · exact hop src hs
 
 /-- **The book's hash kind is TurboSHAKE12**: the statement names it by the
 domain byte `0x1F` and `12` rounds (`SemVmBookDigest.hashKindBytes`, the
@@ -1104,13 +1094,9 @@ theorem child_steps_of_trace (S : List R) (hS : S.Nodup) (steps : List Step) (ca
         else laneStreams (heapOf T.arena) (heapOf T.arena (T.entry entryWArg0)).1
           (heapOf T.arena (T.entry entryWArg0)).2 [(heapOf T.arena (T.entry entryWArg0 + 1#64)).1] i w)) ∧
       accepts op.bind (laneStreams (heapOf T.arena) (heapOf T.arena (T.entry entryWArg0)).1
-        (heapOf T.arena (T.entry entryWArg0)).2
-        [(heapOf T.arena (T.entry entryWArg0 + 1#64)).1, (heapOf T.arena (T.entry entryWArg0 + 1#64)).2]) ∧
-      ((heapOf T.arena (T.entry entryWArg0 + 1#64)).2.getLsbD 0 = false ∧
-        (heapOf T.arena (T.entry entryWArg0 + 1#64)).2 >>> 32 = 0#64) ∧
+        (heapOf T.arena (T.entry entryWArg0)).2 [(heapOf T.arena (T.entry entryWArg0 + 1#64)).1, 0#64]) ∧
       ∃ f ret fuel, PanZk.Zkvm.ExecLookup.Derives (Runs (book steps calls op) (heapOf T.arena) (realSponge 12 0x1F))
-        ⟨BitVec.ofNat 64 (4 + TransparentEmit.nRegions steps), 0#64, 0#64, f, ret, fuel, 0#64,
-          [(heapOf T.arena (T.entry entryWArg0 + 1#64)).2]⟩) := by
+        ⟨BitVec.ofNat 64 (4 + TransparentEmit.nRegions steps), 0#64, 0#64, f, ret, fuel, 0#64, []⟩) := by
   obtain ⟨-, -, -, -, -, -, -, hcost, -, hwf⟩ := bookChecked_facts steps calls op hchk
   have hc : turboShake12Sponge64Circuit = keccakSponge64Circuit 12 0x1F := rfl
   rw [hc] at hTab hComp
@@ -1130,7 +1116,7 @@ end Trace
 
 #assert_std_axioms permStep_real replays_real squeezed_append squeezed_last cursorRun_append duplexRun_append
   tick_run run_inv schedule_sound schedule_split accepts_congr driver_sound_real_of bookChecked_facts
-  driver_sound_real opening_inputs driverSrc_cost runSrc_cost replaySrc_cost finishSrc_cost region_cost book_cost
+  driver_sound_real opening_inputs driverSrc_cost runSrc_cost replaySrc_cost finishSrc_cost book_cost
   book_hashKind child_steps_of_trace
 
 end PanZk.Zkvm.TransparentDuplex

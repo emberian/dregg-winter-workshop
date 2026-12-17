@@ -54,10 +54,13 @@ step checks it against the same constant, which the emitter confirms. Then:
   duplex state there to `TransparentReplay.finishSrc`: the 25 words of the
   drawn stream after the drawn words must be that state;
 * `openingSelector`: the binding step (`TransparentOpening.bindProg`) on the
-  absorbed, drawn and exports streams and the opening's arena (the second word
-  of the descriptor's second cell, an even cell below `2 ^ 32`), then the
-  child's opening, `TransparentOpening.openingBook` relocated by
-  `FpPcsLink.relocate`, entered with the arena's cell as its base.
+  absorbed, drawn and exports streams and the opening's arena, which starts at
+  heap cell `0`, then the child's opening, `TransparentOpening.openingBook`
+  built with its region ids from `4 + nRegions steps`, entered at its first
+  region. The opening's regions are the standalone program's with their region
+  ids advanced; they read their arena at the cells the standalone program
+  reads, so no address of theirs is rewritten. A book thus holds one child's
+  opening.
 
 Every step's program is built from the duplex position the receiver recorded
 for it, and the emitter refuses to write a book unless the position the Lean
@@ -179,12 +182,13 @@ def stepsOps : Nat → List (Nat × Nat × Origin) → List SOp
 
 /-- Region 0's operations. Values `0` and `1` are the descriptor's cell
 pointer and the selector; `2` is one, `3` zero, `4` and `5` the stream
-pointers, `8` the exports pointer, `9` the opening's arena, `10` whether every
-step runs. The two stream pointers must be below the bounds that keep the
-replay chain's word addresses from wrapping. After the steps: the replay chain
-(region `replayId`, its hand-off region `replayId + 1`), then the binding step
-(region `replayId + 2`) and the opening's entry (region `replayId + 3`), whose
-arena must start at an even cell below `2 ^ 32`. -/
+pointers, `8` the exports pointer (`9`, the descriptor's last word, is not
+used), `10` whether every step runs. The two stream pointers must be below the
+bounds that keep the replay chain's word addresses from wrapping. After the
+steps: the replay chain (region `replayId`, its hand-off region
+`replayId + 1`), then the binding step (region `replayId + 2`) on the three
+stream pointers and the opening's arena at cell `0`, and the opening's entry
+(region `replayId + 3`) on zero arguments. -/
 def driverOps (steps : List (Nat × Nat × Origin)) (replayId : Nat) (calls : List (Nat × Bool)) : List SOp :=
   let n := steps.length
   [.const 1#64, .const 0#64, .consRead 2 0, .const 1#64, .add 0 6, .consRead 2 7, .isZero 1,
@@ -195,9 +199,8 @@ def driverOps (steps : List (Nat × Nat × Origin)) (replayId : Nat) (calls : Li
     .or 10 (19 + 12 * n), .const (BitVec.ofNat 64 calls.length),
     .callRow0 (20 + 12 * n) replayId 3 (21 + 12 * n) (List.replicate 27 3 ++ [4, 5])] ++
   [.const (BitVec.ofNat 64 openingSelector), .xor 1 (23 + 12 * n), .isZero (24 + 12 * n), .or 10 (25 + 12 * n),
-    .const (BitVec.ofNat 64 (replayId + 2)), .call (26 + 12 * n) (27 + 12 * n) 4 5 [8, 9] false,
-    .bit0 9, .shift 9 (.srl 32), .neZero (30 + 12 * n), .or (29 + 12 * n) (31 + 12 * n), .and (26 + 12 * n) (32 + 12 * n),
-    .trap (33 + 12 * n), .const (BitVec.ofNat 64 (replayId + 3)), .call (26 + 12 * n) (34 + 12 * n) 3 3 [9] false]
+    .const (BitVec.ofNat 64 (replayId + 2)), .call (26 + 12 * n) (27 + 12 * n) 4 5 [8, 3] false,
+    .const (BitVec.ofNat 64 (replayId + 3)), .call (26 + 12 * n) (29 + 12 * n) 3 3 [] false]
 
 /-- Region 0: read the stream pointers, check their bounds and call the
 selected steps. `steps` gives each step's selector, region and origin; the
@@ -205,7 +208,7 @@ replay chain is region `replayId` over the call table `calls`. -/
 def driverSrc (steps : List (Nat × Nat × Origin)) (replayId : Nat) (calls : List (Nat × Bool)) : SemSrc :=
   SP.region 0 "transparent_runs" 1 do
     modify fun st => { st with
-      nvals := st.nvals + 34 + 12 * steps.length
+      nvals := st.nvals + 29 + 12 * steps.length
       ops := (driverOps steps replayId calls).reverse ++ st.ops }
     pure 2
 
@@ -242,7 +245,8 @@ def stepSrcs (steps : List Step) : List SemSrc :=
   ((regionProgs steps).zipIdx 1).map fun ((name, p), region) => runSrc region name 1 p
 
 /-- What the book runs after the replay: the binding step's program and the
-opening's verifier book (regions numbered from `0`). -/
+opening's verifier book, its regions numbered from `4 + nRegions steps`
+(`TransparentOpening.openingBook`). -/
 structure Opening where
   bind : List VOp
   book : SemBook
@@ -250,14 +254,14 @@ structure Opening where
 /-- The book: region 0 the driver, regions `1 ..= nRegions steps` the step
 regions (`stepSrcs`), region `1 + nRegions steps` the replay chain over
 `calls`, `2 + nRegions steps` its hand-off, `3 + nRegions steps` the binding
-step, and the opening's regions from `4 + nRegions steps` on. -/
+step, and the opening's regions (`op.book.srcs`, numbered from
+`4 + nRegions steps` on) after them. -/
 def book (steps : List Step) (calls : List (Nat × Bool)) (op : Opening) : SemBook :=
   { name := "transparent_runs", hashKind := .turboShake12, rootMode := .retWord,
     srcs := driverSrc (stepCalls steps) (1 + nRegions steps) calls :: stepSrcs steps ++
       [TransparentReplay.replaySrc (1 + nRegions steps) calls,
         TransparentReplay.finishSrc (2 + nRegions steps) (drawnWords calls),
-        runSrc (3 + nRegions steps) "transparent_bind" 2 op.bind] ++
-      FpPcsLink.relocate (4 + nRegions steps) op.book }
+        runSrc (3 + nRegions steps) "transparent_bind" 2 op.bind] ++ op.book.srcs }
 
 /-- **What the emitter checks of a book before writing it**, and what
 `TransparentDuplex.driver_sound_real` takes as given: every step's program
@@ -265,8 +269,8 @@ names only the lane's streams (`wellFormed 1`) and reads stream 1 only below
 the `drawnWords calls` words the call table draws (`readsBelow`); the binding
 step names only its four streams; the table is not empty and every block has
 at most 16 words; the table is shorter than `2 ^ 64`; the
-opening's regions are numbered `0 ..` below their count, each costs at least
-one step and less than `2 ^ 64`, and the book's region count
+opening's regions are numbered from `4 + nRegions steps` below that plus their
+count, each costs at least one step and less than `2 ^ 64`, and the book's region count
 (`nRegions steps + 4` and the opening's) is below `2 ^ 64`; and the widths of the book's ports agree with their
 links' records (`SemVmLinks.LinksWF`, what `sem_vm.rs` checks when it loads a
 book), the hypothesis `SemVmLinks.trace_sound_real` takes. -/
@@ -274,7 +278,8 @@ def bookChecked (steps : List Step) (calls : List (Nat × Bool)) (op : Opening) 
   steps.all (fun s => wellFormed 1 s.prog && readsBelow 1 (drawnWords calls) s.prog) &&
     wellFormed 2 op.bind &&
     !calls.isEmpty && calls.all (·.1 ≤ 16) && decide (calls.length < 2 ^ 64) &&
-    op.book.srcs.all (fun s => decide (s.regionId < op.book.srcs.length) && decide (1 ≤ s.cost) &&
+    op.book.srcs.all (fun s => decide (4 + nRegions steps ≤ s.regionId) &&
+      decide (s.regionId < 4 + nRegions steps + op.book.srcs.length) && decide (1 ≤ s.cost) &&
       decide (s.cost < 2 ^ 64)) &&
     decide (nRegions steps + 4 + op.book.srcs.length < 2 ^ 64) && decide (SemVmLinks.LinksWF (book steps calls op))
 
@@ -286,7 +291,8 @@ def bookCheckedWith (b : SemBook) (regs : List CompiledSemRegion) (steps : List 
   steps.all (fun s => wellFormed 1 s.prog && readsBelow 1 (drawnWords calls) s.prog) &&
     wellFormed 2 op.bind &&
     !calls.isEmpty && calls.all (·.1 ≤ 16) && decide (calls.length < 2 ^ 64) &&
-    op.book.srcs.all (fun s => decide (s.regionId < op.book.srcs.length) && decide (1 ≤ s.cost) &&
+    op.book.srcs.all (fun s => decide (4 + nRegions steps ≤ s.regionId) &&
+      decide (s.regionId < 4 + nRegions steps + op.book.srcs.length) && decide (1 ≤ s.cost) &&
       decide (s.cost < 2 ^ 64)) &&
     decide (nRegions steps + 4 + op.book.srcs.length < 2 ^ 64) && regs.all (fun r => decide (SemVmLinks.RegionWF b r))
 
@@ -424,7 +430,7 @@ def emit (dir : String) : IO Unit := do
     throw (IO.userError s!"the opening absorbs {p.stream.size} words and draws {p.nSqueeze} blocks, the transcript after opening_start {close.cur.apos - openStart.cur.apos} and {close.cur.sblocks - openStart.cur.sblocks}")
   let op : Opening := ⟨TransparentOpening.bindProg (TransparentOpening.bindPairs (drawnWords calls) rootPos claimOff cv
       (TransparentOpening.stateWord r) (TransparentOpening.rootWord r) (TransparentOpening.claimWord r)),
-    TransparentOpening.openingBook r desc⟩
+    TransparentOpening.openingBook r desc (4 + nRegions steps)⟩
   -- `bookChecked steps calls op`, by `bookCheckedWith_eq`, on the book built once.
   let book := book steps calls op
   let regs := book.regions

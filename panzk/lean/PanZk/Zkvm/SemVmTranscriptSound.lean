@@ -4,7 +4,8 @@ import Dsig.Tactics.StdAxioms
 
 /-! # What the opening's transcript chain and query list establish
 
-`SemVmTranscript.txSrc L bits powBits tbl` is the region whose lane `u` is
+`SemVmTranscript.txSrc L bits powBits tbl {} o` is the region (id `o + 1`,
+`o` the base of the opening's region ids) whose lane `u` is
 duplex call `u` of a `BinPcs` opening's transcript: it reads its 91-word
 template row `u` of the public table `tbl`, reads up to 16 message words from
 the arena, checks the template's constant words, permutes the padded block,
@@ -36,7 +37,7 @@ heap and start state.
   `TxCalls` along all of `p.lanes`.
 
 * `q_chain_sound` and `queries_sorted`: the query list's chain (`qSrc`,
-  region 2), derived from lane `0` with `arg1 = K ≤ nq`, makes the `K` cells
+  region `o + 2`), derived from lane `0` with `arg1 = K ≤ nq`, makes the `K` cells
   from `sCell` hold `dedupSorted (mergeSort qs)` of the `nq` query words, the
   list `BinPcsVerify.queryPhase` opens.
 
@@ -148,9 +149,9 @@ theorem eq_of_txBlank (a b : List SOp) (h : txBlank a = txBlank b) (h1 : a[1]? =
 
 /-- **The region's operations.** `txSrc`'s operation list, as its builder
 produces it, is `txPreOps`, the adjacent call and the return mux. -/
-theorem txSrc_ops (L bits powBits : Nat) (tbl : List (List (BitVec 64))) :
-    (txSrc L bits powBits tbl).ops =
-      txPreOps 1 L bits powBits tbl ++ [.call 495 28 493 1 outIds true, .mux 495 496 0] := by
+theorem txSrc_ops (L bits powBits : Nat) (tbl : List (List (BitVec 64))) (o : Nat) :
+    (txSrc L bits powBits tbl {} o).ops =
+      txPreOps (o + 1) L bits powBits tbl ++ [.call 495 28 493 1 outIds true, .mux 495 496 0] := by
   unfold txSrc
   rw [regionC_ops]
   apply eq_of_txBlank
@@ -162,16 +163,18 @@ theorem txSrc_ops (L bits powBits : Nat) (tbl : List (List (BitVec 64))) :
   · kernel_rfl
   · kernel_rfl
 
-theorem txSrc_ret (L bits powBits : Nat) (tbl : List (List (BitVec 64))) : (txSrc L bits powBits tbl).ret = 497 := by
+theorem txSrc_ret (L bits powBits : Nat) (tbl : List (List (BitVec 64))) (o : Nat) :
+    (txSrc L bits powBits tbl {} o).ret = 497 := by
   unfold txSrc
   rw [regionC_ret]
   kernel_rfl
 
-theorem txSrc_ncarry (L bits powBits : Nat) (tbl : List (List (BitVec 64))) : (txSrc L bits powBits tbl).ncarry = 25 :=
+theorem txSrc_ncarry (L bits powBits : Nat) (tbl : List (List (BitVec 64))) (o : Nat) :
+    (txSrc L bits powBits tbl {} o).ncarry = 25 :=
   regionC_ncarry ..
 
-theorem txSrc_regionId (L bits powBits : Nat) (tbl : List (List (BitVec 64))) :
-    (txSrc L bits powBits tbl).regionId = 1 := regionC_regionId ..
+theorem txSrc_regionId (L bits powBits : Nat) (tbl : List (List (BitVec 64))) (o : Nat) :
+    (txSrc L bits powBits tbl {} o).regionId = o + 1 := regionC_regionId ..
 
 theorem txPreOps_simple (rid L bits powBits : Nat) (tbl : List (List (BitVec 64))) :
     (txPreOps rid L bits powBits tbl).all simple = true := by
@@ -617,8 +620,8 @@ end Sat
 
 /-! ## A lane of the chain -/
 
-theorem txPreOps_all_simple (L bits powBits : Nat) (tbl : List (List (BitVec 64))) :
-    (txPreOps 1 L bits powBits tbl).all simple = true := txPreOps_simple 1 L bits powBits tbl
+theorem txPreOps_all_simple (rid L bits powBits : Nat) (tbl : List (List (BitVec 64))) :
+    (txPreOps rid L bits powBits tbl).all simple = true := txPreOps_simple rid L bits powBits tbl
 
 /-- A region whose operations end in the lane's adjacent call and return mux:
 its outcome from the state after the other operations. -/
@@ -647,21 +650,21 @@ some 25-word `out`; if a lane follows (`u + 1 < L`), its adjacent call is a
 record of the region at lane `u + 1` with state `out`, status `0` and the
 lane's return value; otherwise the lane returns `u`. -/
 theorem lane_sound (b : SemBook) (heap : BitVec 64 → BitVec 64 × BitVec 64) (sponge : List (BitVec 64) → Prop)
-    (L bits powBits : Nat) (tbl : List (List (BitVec 64)))
-    (hsrc : ∀ src ∈ b.srcs, BitVec.ofNat 64 src.regionId = 1#64 → src = txSrc L bits powBits tbl)
+    (L bits powBits : Nat) (tbl : List (List (BitVec 64))) (o : Nat)
+    (hsrc : ∀ src ∈ b.srcs, BitVec.ofNat 64 src.regionId = BitVec.ofNat 64 (o + 1) → src = txSrc L bits powBits tbl {} o)
     (hn : tbl.length < 2 ^ 64) (hL : L < 2 ^ 64) (u : Nat) (hu : u + 1 < 2 ^ 64) (st : List (BitVec 64))
     (r : SRec) (rcalls : List SRec) (hruns : Runs b heap sponge r rcalls)
-    (hreg : r.region = 1#64) (harg0 : r.arg0 = BitVec.ofNat 64 u) (hcarry : r.carry = st)
+    (hreg : r.region = BitVec.ofNat 64 (o + 1)) (harg0 : r.arg0 = BitVec.ofNat 64 u) (hcarry : r.carry = st)
     (hstatus : r.status = 0#64) :
     u < tbl.length ∧ ∃ out : List (BitVec 64), out.length = 25 ∧
       TxLane sponge heap (BitVec.ofNat 64 (if bits = 0 then 0 else 2 ^ bits - 1))
         (BitVec.ofNat 64 (if powBits = 0 then 0 else 2 ^ powBits - 1)) ((normTbl 91 tbl).getD u []) st out ∧
-      (u + 1 < L → ∃ r' ∈ rcalls, r'.region = 1#64 ∧ r'.arg0 = BitVec.ofNat 64 (u + 1) ∧ r'.carry = out ∧
+      (u + 1 < L → ∃ r' ∈ rcalls, r'.region = BitVec.ofNat 64 (o + 1) ∧ r'.arg0 = BitVec.ofNat 64 (u + 1) ∧ r'.carry = out ∧
           r'.status = 0#64 ∧ r'.ret = r.ret) ∧
       (¬ u + 1 < L → r.ret = BitVec.ofNat 64 u) := by
   obtain ⟨src, hmem, hid, hcl, rs, hret, -, hst0, hcalls, hlog⟩ := hruns
   have hsrc' := hsrc src hmem (hid.trans hreg)
-  have hops : src.ops = txPreOps 1 L bits powBits tbl ++ [.call 495 28 493 1 outIds true, .mux 495 496 0] := by
+  have hops : src.ops = txPreOps (o + 1) L bits powBits tbl ++ [.call 495 28 493 1 outIds true, .mux 495 496 0] := by
     rw [hsrc', txSrc_ops]
   have hret497 : src.ret = 497 := by rw [hsrc', txSrc_ret]
   rw [hsrc', txSrc_ncarry] at hcl
@@ -670,14 +673,14 @@ theorem lane_sound (b : SemBook) (heap : BitVec 64 → BitVec 64 × BitVec 64) (
   rw [eL] at hcalls hlog
   rw [eR] at hret
   obtain ⟨-, Rlen, Rold, -, Rcond⟩ :=
-    run_sat heap sponge (txPreOps 1 L bits powBits tbl) (txPreOps_all_simple _ _ _ _)
+    run_sat heap sponge (txPreOps (o + 1) L bits powBits tbl) (txPreOps_all_simple _ _ _ _ _)
       (einit src r.arg0 r.arg1 r.fuelIn r.carry rs) []
   have hl0 : (einit src r.arg0 r.arg1 r.fuelIn r.carry rs).vals.length = 27 := by
     show ([r.arg0, r.arg1] ++ r.carry).length = 27
     rw [List.length_append, hcl]; rfl
   have hv0 : ∀ i, (einit src r.arg0 r.arg1 r.fuelIn r.carry rs).v i = ([r.arg0, r.arg1] ++ r.carry).getD i 0#64 :=
     fun _ => rfl
-  generalize (txPreOps 1 L bits powBits tbl).foldl estepX (einit src r.arg0 r.arg1 r.fuelIn r.carry rs, []) = p1
+  generalize (txPreOps (o + 1) L bits powBits tbl).foldl estepX (einit src r.arg0 r.arg1 r.fuelIn r.carry rs, []) = p1
     at Rlen Rold Rcond hret hst0 hcalls hlog
   obtain ⟨e1, xs1⟩ := p1
   dsimp only at Rlen Rold Rcond hret hst0 hcalls hlog
@@ -690,7 +693,7 @@ theorem lane_sound (b : SemBook) (heap : BitVec 64 → BitVec 64 × BitVec 64) (
     simp only [List.getD_eq_getElem?_getD, List.cons_append, List.nil_append, show 2 + i = i + 1 + 1 by omega,
       List.getElem?_cons_succ]
   have vals_of := fun (hs : e1.status = 0#64) (hl : ∀ q ∈ e1.log, ReplyOk heap sponge q) =>
-    lane_values heap sponge e1.log e1.v 1 L bits powBits tbl u st hu hn hL hw0 hwst
+    lane_values heap sponge e1.log e1.v (o + 1) L bits powBits tbl u st hu hn hL hw0 hwst
       (by have h := (Rcond hs hl).2.2; rw [hl0] at h; exact h)
   have hout'len : ((List.range 25).map fun i => e1.v (271 + i)).length = 25 := by
     rw [List.length_map, List.length_range]
@@ -742,7 +745,8 @@ theorem lane_sound (b : SemBook) (heap : BitVec 64 → BitVec 64 × BitVec 64) (
 /-! ## The chain -/
 
 /-- **What the opening's transcript chain establishes.** In a book whose
-sources with region id `1` are all `txSrc L bits powBits tbl`, a record of the
+sources with region id `o + 1` are all `txSrc L bits powBits tbl {} o` (the
+opening's regions numbered from `o`, as `vpBook` numbers them), a record of the
 region that derives in the book's semantics with status `0`, at lane `u` with
 state `st`, where `u + m + 1 = L`, meets `TxRows` on the table rows
 `u .. L - 1` from `st` (`bitsMask` and `powMask` the region's masks) and
@@ -754,11 +758,12 @@ length in `vpBook`); `hder`, `hreg`, `harg0`, `hcarry` and `hstatus` are the
 transcript entry's call record (`txEntrySrc` calls lane `0` with the start
 state). -/
 theorem tx_chain_sound (b : SemBook) (heap : BitVec 64 → BitVec 64 × BitVec 64) (sponge : List (BitVec 64) → Prop)
-    (L bits powBits : Nat) (tbl : List (List (BitVec 64)))
-    (hsrc : ∀ src ∈ b.srcs, BitVec.ofNat 64 src.regionId = 1#64 → src = txSrc L bits powBits tbl)
+    (L bits powBits : Nat) (tbl : List (List (BitVec 64))) (o : Nat)
+    (hsrc : ∀ src ∈ b.srcs, BitVec.ofNat 64 src.regionId = BitVec.ofNat 64 (o + 1) → src = txSrc L bits powBits tbl {} o)
     (hn : tbl.length < 2 ^ 64) (hL : L < 2 ^ 64) :
     ∀ (m u : Nat) (st : List (BitVec 64)) (r : SRec), u + m + 1 = L →
-      PanZk.Zkvm.ExecLookup.Derives (Runs b heap sponge) r → r.region = 1#64 → r.arg0 = BitVec.ofNat 64 u →
+      PanZk.Zkvm.ExecLookup.Derives (Runs b heap sponge) r → r.region = BitVec.ofNat 64 (o + 1) →
+      r.arg0 = BitVec.ofNat 64 u →
       r.carry = st → r.status = 0#64 →
       u + m < tbl.length ∧
       TxRows sponge heap (BitVec.ofNat 64 (if bits = 0 then 0 else 2 ^ bits - 1))
@@ -770,7 +775,7 @@ theorem tx_chain_sound (b : SemBook) (heap : BitVec 64 → BitVec 64 × BitVec 6
     intro u st r hum hder hreg harg0 hcarry hstatus
     cases hder with
     | mk _ rc hruns _ =>
-      obtain ⟨hul, out, hout, hlane, -, hlast⟩ := lane_sound b heap sponge L bits powBits tbl hsrc hn hL u
+      obtain ⟨hul, out, hout, hlane, -, hlast⟩ := lane_sound b heap sponge L bits powBits tbl o hsrc hn hL u
         (by omega) st r rc hruns hreg harg0 hcarry hstatus
       have hlen : u < (normTbl 91 tbl).length := by simpa only [normTbl, List.length_map] using hul
       refine ⟨by omega, ?_, by rw [hlast (by omega)]; congr 1; omega⟩
@@ -782,7 +787,7 @@ theorem tx_chain_sound (b : SemBook) (heap : BitVec 64 → BitVec 64 × BitVec 6
     intro u st r hum hder hreg harg0 hcarry hstatus
     cases hder with
     | mk _ rc hruns hall =>
-      obtain ⟨hul, out, hout, hlane, hnext, -⟩ := lane_sound b heap sponge L bits powBits tbl hsrc hn hL u
+      obtain ⟨hul, out, hout, hlane, hnext, -⟩ := lane_sound b heap sponge L bits powBits tbl o hsrc hn hL u
         (by omega) st r rc hruns hreg harg0 hcarry hstatus
       obtain ⟨r', hr', hreg', harg0', hcarry', hstatus', hret'⟩ := hnext (by omega)
       obtain ⟨hlt, hrows, hret⟩ := ih (u + 1) out r' (by omega) (hall r' hr') hreg' harg0' hcarry' hstatus'
@@ -1077,8 +1082,8 @@ theorem txCalls_of_rows (sponge : List (BitVec 64) → Prop) (heap : BitVec 64 �
         hrest⟩
 
 /-- **What the transcript chain of a plan establishes.** In a book whose sources
-with region id `1` are all `txSrc` of the plan `p` (`vpBook` builds it so), a
-record of region `1` that derives with status `0` at lane `0` from state `st`
+with region id `o + 1` are all `txSrc` of the plan `p` (`vpBook` at base `o`
+builds it so), a record of region `o + 1` that derives with status `0` at lane `0` from state `st`
 meets `TxCall` call by call along `p.lanes` from `st`: every call permutes the
 padded block of its absorbed words of the arena, the arena's constant words
 are the stream's, and every drawn-from call's rate words, grinding word and
@@ -1091,17 +1096,19 @@ rounds `oBase` to even), decided by the emitter on the plan it writes; `hder`,
 `0` (`txEntrySrc`). -/
 theorem txPlan_sound (b : SemBook) (heap : BitVec 64 → BitVec 64 × BitVec 64) (sponge : List (BitVec 64) → Prop)
     (p : TxPlan) (htbl : p.table = p.lanes.map (template p.stream p.arena p.chals))
-    (hsrc : ∀ src ∈ b.srcs, BitVec.ofNat 64 src.regionId = 1#64 → src = txSrc p.lanes.length p.bits p.powBits p.table)
+    (o : Nat) (hsrc : ∀ src ∈ b.srcs, BitVec.ofNat 64 src.regionId = BitVec.ofNat 64 (o + 1) →
+      src = txSrc p.lanes.length p.bits p.powBits p.table {} o)
     (h16 : ∀ l ∈ p.lanes, l.inLen ≤ 16) (hO : p.arena.oBase % 2 = 0) (hne : p.lanes ≠ [])
     (hn : p.lanes.length < 2 ^ 64) (st : List (BitVec 64)) (r : SRec)
-    (hder : BookSem b heap sponge r) (hreg : r.region = 1#64) (harg0 : r.arg0 = 0#64) (hcarry : r.carry = st)
+    (hder : BookSem b heap sponge r) (hreg : r.region = BitVec.ofNat 64 (o + 1)) (harg0 : r.arg0 = 0#64)
+    (hcarry : r.carry = st)
     (hstatus : r.status = 0#64) :
     TxCalls sponge heap p.stream p.arena p.chals (BitVec.ofNat 64 (if p.bits = 0 then 0 else 2 ^ p.bits - 1))
       (BitVec.ofNat 64 (if p.powBits = 0 then 0 else 2 ^ p.powBits - 1)) p.lanes st := by
   have hlen : p.table.length = p.lanes.length := by rw [htbl, List.length_map]
   obtain ⟨m, hm⟩ : ∃ m, 0 + m + 1 = p.lanes.length := ⟨p.lanes.length - 1, by
     have := List.length_pos_iff.mpr hne; omega⟩
-  obtain ⟨-, hrows, -⟩ := tx_chain_sound b heap sponge p.lanes.length p.bits p.powBits p.table hsrc (by omega) hn m 0
+  obtain ⟨-, hrows, -⟩ := tx_chain_sound b heap sponge p.lanes.length p.bits p.powBits p.table o hsrc (by omega) hn m 0
     st r hm hder hreg harg0 hcarry hstatus
   rw [List.drop_zero, List.take_of_length_le (by rw [normTbl, List.length_map, hlen]; omega), htbl] at hrows
   exact txCalls_of_rows sponge heap p.stream p.arena p.chals _ _ hO p.lanes st h16 hrows
@@ -1125,8 +1132,8 @@ pointer `p_i` (`13`), `s_(p_i)` (`17`), the bad flags `b1` (`21`, `s_(p_i) ≠ q
 `b2` (`23`, `p_i ≥ K`), `inK` (`24`, `i < K`), `(s_i, r_i)` (`27`, `28`),
 `nx` (`31`, `i + 1 < K`), `s_(i+1)` (`34`), `b3` (`38`), `q_(r_i)` (`44`),
 `b4` (`51`), the trap, the next lane's index (`30`) and whether it runs (`55`). -/
-def qOps (ar : TxArena) (nq : Nat) : List SOp :=
-  [.const 1#64, .const 2#64, .const (BitVec.ofNat 64 nq), .const (BitVec.ofNat 64 ar.qW), .add 0 5,
+def qOps (ar : TxArena) (nq o : Nat) : List SOp :=
+  [.const 1#64, .const (BitVec.ofNat 64 (o + 2)), .const (BitVec.ofNat 64 nq), .const (BitVec.ofNat 64 ar.qW), .add 0 5,
     .shift 6 (.srl 1), .consRead 2 7, .mux 6 9 8, .const (BitVec.ofNat 64 ar.pCell), .add 0 11, .consRead 2 12,
     .const (BitVec.ofNat 64 ar.sCell), .add 13 15, .consRead 2 16, .xor 17 10, .isZero 19, .not 20, .ltu 13 1,
     .not 22, .ltu 0 1, .const (BitVec.ofNat 64 ar.sCell), .add 0 25, .consRead 24 26, .const 1#64, .add 0 29,
@@ -1135,18 +1142,18 @@ def qOps (ar : TxArena) (nq : Nat) : List SOp :=
     .isZero 45, .not 46, .ltu 28 4, .not 48, .or 47 49, .and 24 50, .or 21 23, .or 38 51, .or 52 53, .trap 54,
     .ltu 30 4]
 
-theorem qSrc_ops (ar : TxArena) (nq : Nat) :
-    (qSrc ar nq).ops = qOps ar nq ++ [.call 55 3 30 1 [] true, .mux 55 56 0] := by
+theorem qSrc_ops (ar : TxArena) (nq o : Nat) :
+    (qSrc ar nq o).ops = qOps ar nq o ++ [.call 55 3 30 1 [] true, .mux 55 56 0] := by
   unfold qSrc SP.region
   rw [regionC_ops]
   kernel_rfl
 
-theorem qSrc_ret (ar : TxArena) (nq : Nat) : (qSrc ar nq).ret = 57 := by
+theorem qSrc_ret (ar : TxArena) (nq o : Nat) : (qSrc ar nq o).ret = 57 := by
   unfold qSrc SP.region
   rw [regionC_ret]
   kernel_rfl
 
-theorem qSrc_ncarry (ar : TxArena) (nq : Nat) : (qSrc ar nq).ncarry = 0 := by
+theorem qSrc_ncarry (ar : TxArena) (nq o : Nat) : (qSrc ar nq o).ncarry = 0 := by
   unfold qSrc SP.region
   exact regionC_ncarry ..
 
@@ -1193,10 +1200,10 @@ variable (heap : BitVec 64 → BitVec 64 × BitVec 64) (sponge : List (BitVec 64
   (w : Nat → BitVec 64)
 
 /-- **The values of a lane of the query list.** -/
-theorem qLane_values (ar : TxArena) (nq i K : Nat) (hi : i < nq) (hK : K < 2 ^ 64)
+theorem qLane_values (ar : TxArena) (nq o i K : Nat) (hi : i < nq) (hK : K < 2 ^ 64)
     (hqW : ar.qW + nq < 2 ^ 64) (hpC : ar.pCell + nq < 2 ^ 64) (hsC : ar.sCell + nq + 1 < 2 ^ 64)
-    (h0 : w 0 = BitVec.ofNat 64 i) (h1 : w 1 = BitVec.ofNat 64 K) (h : OpsSat heap sponge lg w 2 (qOps ar nq)) :
-    QFacts heap ar nq K i ∧ w 3 = 2#64 ∧ w 30 = BitVec.ofNat 64 (i + 1) ∧ w 55 = maskOf (decide (i + 1 < nq)) := by
+    (h0 : w 0 = BitVec.ofNat 64 i) (h1 : w 1 = BitVec.ofNat 64 K) (h : OpsSat heap sponge lg w 2 (qOps ar nq o)) :
+    QFacts heap ar nq K i ∧ w 3 = BitVec.ofNat 64 (o + 2) ∧ w 30 = BitVec.ofNat 64 (i + 1) ∧ w 55 = maskOf (decide (i + 1 < nq)) := by
   simp only [qOps, OpsSat, OpSat, outs_const, outs_add, outs_shift, outs_consRead, outs_mux, outs_xor, outs_isZero,
     TransparentReplay.outs_not', outs_ltu, outs_and, outs_or, outs_trap, Nat.reduceAdd, Nat.reduceLT, true_implies] at h
   obtain ⟨h2, h3, h4, h5, h6, h7, h8, h10, h11, h12, h13, h15, h16, h17, h19, h20, h21, h22, h23, h24, h25, h26,
@@ -1275,45 +1282,46 @@ theorem evalSrc_qCallMux (src : SemSrc) (pre : List SOp)
   rw [hops, List.foldl_append]
   exact ⟨rfl, rfl⟩
 
-theorem qOps_simple (ar : TxArena) (nq : Nat) : (qOps ar nq).all simple = true := by
+theorem qOps_simple (ar : TxArena) (nq o : Nat) : (qOps ar nq o).all simple = true := by
   kernel_rfl
 
-theorem outsSum_qOps (ar : TxArena) (nq : Nat) : outsSum (qOps ar nq) = 54 := by
+theorem outsSum_qOps (ar : TxArena) (nq o : Nat) : outsSum (qOps ar nq o) = 54 := by
   kernel_rfl
 
-/-- **One lane of the query list.** A record of region `2` with status `0`, at
+/-- **One lane of the query list.** A record of region `o + 2` with status `0`, at
 lane `i < nq` with `arg1 = K`, meets `QFacts` at `i`; if a lane follows
-(`i + 1 < nq`) its adjacent call is a record of region `2` at lane `i + 1`
+(`i + 1 < nq`) its adjacent call is a record of region `o + 2` at lane `i + 1`
 with the same `K` and status `0`. -/
 theorem qLane_sound (b : SemBook) (heap : BitVec 64 → BitVec 64 × BitVec 64) (sponge : List (BitVec 64) → Prop)
-    (ar : TxArena) (nq : Nat) (hsrc : ∀ src ∈ b.srcs, BitVec.ofNat 64 src.regionId = 2#64 → src = qSrc ar nq)
+    (ar : TxArena) (nq o : Nat)
+    (hsrc : ∀ src ∈ b.srcs, BitVec.ofNat 64 src.regionId = BitVec.ofNat 64 (o + 2) → src = qSrc ar nq o)
     (hqW : ar.qW + nq < 2 ^ 64) (hpC : ar.pCell + nq < 2 ^ 64) (hsC : ar.sCell + nq + 1 < 2 ^ 64)
     (i K : Nat) (hi : i < nq) (hK : K < 2 ^ 64) (r : SRec) (rcalls : List SRec) (hruns : Runs b heap sponge r rcalls)
-    (hreg : r.region = 2#64) (harg0 : r.arg0 = BitVec.ofNat 64 i) (harg1 : r.arg1 = BitVec.ofNat 64 K)
+    (hreg : r.region = BitVec.ofNat 64 (o + 2)) (harg0 : r.arg0 = BitVec.ofNat 64 i) (harg1 : r.arg1 = BitVec.ofNat 64 K)
     (hstatus : r.status = 0#64) :
     QFacts heap ar nq K i ∧
-      (i + 1 < nq → ∃ r' ∈ rcalls, r'.region = 2#64 ∧ r'.arg0 = BitVec.ofNat 64 (i + 1) ∧
+      (i + 1 < nq → ∃ r' ∈ rcalls, r'.region = BitVec.ofNat 64 (o + 2) ∧ r'.arg0 = BitVec.ofNat 64 (i + 1) ∧
         r'.arg1 = BitVec.ofNat 64 K ∧ r'.status = 0#64) := by
   obtain ⟨src, hmem, hid, hcl, rs, -, -, hst0, hcalls, hlog⟩ := hruns
   have hsrc' := hsrc src hmem (hid.trans hreg)
   rw [hsrc', qSrc_ncarry] at hcl
-  have hops : src.ops = qOps ar nq ++ [.call 55 3 30 1 [] true, .mux 55 56 0] := by rw [hsrc', qSrc_ops]
+  have hops : src.ops = qOps ar nq o ++ [.call 55 3 30 1 [] true, .mux 55 56 0] := by rw [hsrc', qSrc_ops]
   have hev := evalSrc_qCallMux src _ hops r.arg0 r.arg1 r.fuelIn r.carry rs
   rw [hev.1] at hst0
   rw [hev.2] at hcalls hlog
   obtain ⟨-, Rlen, Rold, -, Rcond⟩ :=
-    run_sat heap sponge (qOps ar nq) (qOps_simple ar nq) (einit src r.arg0 r.arg1 r.fuelIn r.carry rs) []
+    run_sat heap sponge (qOps ar nq o) (qOps_simple ar nq o) (einit src r.arg0 r.arg1 r.fuelIn r.carry rs) []
   have hl0 : (einit src r.arg0 r.arg1 r.fuelIn r.carry rs).vals.length = 2 := by
     show ([r.arg0, r.arg1] ++ r.carry).length = 2
     rw [List.length_append, List.length_eq_zero_iff.mp hcl]; rfl
-  generalize (qOps ar nq).foldl estepX (einit src r.arg0 r.arg1 r.fuelIn r.carry rs, []) = p1
+  generalize (qOps ar nq o).foldl estepX (einit src r.arg0 r.arg1 r.fuelIn r.carry rs, []) = p1
     at Rlen Rold Rcond hst0 hcalls hlog
   obtain ⟨e1, xs1⟩ := p1
   dsimp only at Rlen Rold Rcond hst0 hcalls hlog
   have hw0 : e1.v 0 = BitVec.ofNat 64 i := by rw [Rold 0 (by rw [hl0]; decide), ← harg0]; rfl
   have hw1 : e1.v 1 = BitVec.ofNat 64 K := by rw [Rold 1 (by rw [hl0]; decide), ← harg1]; rfl
   have vals_of := fun (hs : e1.status = 0#64) (hl : ∀ q ∈ e1.log, ReplyOk heap sponge q) =>
-    qLane_values heap sponge e1.log e1.v ar nq i K hi hK hqW hpC hsC hw0 hw1
+    qLane_values heap sponge e1.log e1.v ar nq o i K hi hK hqW hpC hsC hw0 hw1
       (by have h := (Rcond hs hl).2.2; rw [hl0] at h; exact h)
   cases hen : e1.runs (e1.v 55)
   · rw [hen, callOp_false] at hst0 hcalls hlog
@@ -1334,18 +1342,20 @@ theorem qLane_sound (b : SemBook) (heap : BitVec 64 → BitVec 64 × BitVec 64) 
     exact List.mem_filterMap.mpr ⟨_, List.mem_append_right _ (List.mem_singleton.mpr rfl), rfl⟩
 
 /-- **What the query list's chain establishes.** In a book whose sources with
-region id `2` are all `qSrc ar nq`, a record of region `2` that derives with
+region id `o + 2` are all `qSrc ar nq o`, a record of region `o + 2` that derives with
 status `0` at lane `i`, `i + m + 1 = nq`, with `arg1 = K`, gives `QFacts` at
 every lane `j` from `i` to `nq - 1`. Who discharges the hypotheses: `hsrc` is
 the book's; the three bounds are facts of the arena layout (`txArena`); `hder`
 and the record's words are the transcript entry's call to lane `0` with
 `arg1 = K`, the deduplicated count it read and checked against `nq`. -/
 theorem q_chain_sound (b : SemBook) (heap : BitVec 64 → BitVec 64 × BitVec 64) (sponge : List (BitVec 64) → Prop)
-    (ar : TxArena) (nq : Nat) (hsrc : ∀ src ∈ b.srcs, BitVec.ofNat 64 src.regionId = 2#64 → src = qSrc ar nq)
+    (ar : TxArena) (nq o : Nat)
+    (hsrc : ∀ src ∈ b.srcs, BitVec.ofNat 64 src.regionId = BitVec.ofNat 64 (o + 2) → src = qSrc ar nq o)
     (hqW : ar.qW + nq < 2 ^ 64) (hpC : ar.pCell + nq < 2 ^ 64) (hsC : ar.sCell + nq + 1 < 2 ^ 64)
     (K : Nat) (hK : K < 2 ^ 64) :
     ∀ (m i : Nat) (r : SRec), i + m + 1 = nq → PanZk.Zkvm.ExecLookup.Derives (Runs b heap sponge) r →
-      r.region = 2#64 → r.arg0 = BitVec.ofNat 64 i → r.arg1 = BitVec.ofNat 64 K → r.status = 0#64 →
+      r.region = BitVec.ofNat 64 (o + 2) → r.arg0 = BitVec.ofNat 64 i → r.arg1 = BitVec.ofNat 64 K →
+      r.status = 0#64 →
       ∀ j, i ≤ j → j < nq → QFacts heap ar nq K j := by
   intro m
   induction m with
@@ -1353,14 +1363,14 @@ theorem q_chain_sound (b : SemBook) (heap : BitVec 64 → BitVec 64 × BitVec 64
     intro i r him hder hreg harg0 harg1 hstatus j hj1 hj2
     cases hder with
     | mk _ rc hruns _ =>
-      obtain ⟨hF, -⟩ := qLane_sound b heap sponge ar nq hsrc hqW hpC hsC i K (by omega) hK r rc hruns hreg harg0
+      obtain ⟨hF, -⟩ := qLane_sound b heap sponge ar nq o hsrc hqW hpC hsC i K (by omega) hK r rc hruns hreg harg0
         harg1 hstatus
       rw [show j = i by omega]; exact hF
   | succ m ih =>
     intro i r him hder hreg harg0 harg1 hstatus j hj1 hj2
     cases hder with
     | mk _ rc hruns hall =>
-      obtain ⟨hF, hnext⟩ := qLane_sound b heap sponge ar nq hsrc hqW hpC hsC i K (by omega) hK r rc hruns hreg
+      obtain ⟨hF, hnext⟩ := qLane_sound b heap sponge ar nq o hsrc hqW hpC hsC i K (by omega) hK r rc hruns hreg
         harg0 harg1 hstatus
       by_cases hji : j = i
       · rw [hji]; exact hF
