@@ -255,4 +255,8 @@ theorem join_fits : join.circuit.FitsU32 := join.circuit_fits join_cost
 
 #assert_std_axioms circuit_fits join_fits
 
+/-- A capability's sequence number is state word `0` and its name words
+    `29 .. 35`. -/
+def named : Kit.Named cls := ⟨St.seq, St.self, 0, 29, fun _ => rfl, fun _ => rfl⟩
+
 end PanZk.Bushel.Cap
