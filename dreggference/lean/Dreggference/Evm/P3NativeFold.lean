@@ -207,7 +207,7 @@ private def selectors (start output count bits depth : Nat) : EvmStmt :=
 
 -- Trees are (queries, first fold draw, columns, index bits, selector bits);
 -- the first carries base-field rows, the rest extension rows of one width.
-private def framed (big : Bool) (drawBytes : Nat) (trees : List (Nat × Nat × Nat × Nat × Nat)) :
+def framed (big : Bool) (drawBytes : Nat) (trees : List (Nat × Nat × Nat × Nat × Nat)) :
     EvmProg :=
   let counts := trees.map fun t => t.1
   let total := counts.sum

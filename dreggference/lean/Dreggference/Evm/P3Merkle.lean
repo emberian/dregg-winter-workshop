@@ -101,7 +101,7 @@ private def tree (frontier : Nat) (salted : Bool) (height count width : Nat) : E
 -- The proof profile is fixed at emission, never taken from the packet.
 -- Each tree is (height, queries, row bytes). The leaf preimage (row and
 -- salt) sits at `buf`, below the frontier.
-private def framed (salted : Bool) (frontier : Nat) (trees : List (Nat × Nat × Nat)) : EvmProg :=
+def framed (salted : Bool) (frontier : Nat) (trees : List (Nat × Nat × Nat)) : EvmProg :=
   let counts := (trees.map fun t => t.2.1).sum
   let siblingOffset := (if salted then 64*counts else 0) + trees.length*32 +
     (trees.map fun t => t.2.1*(t.2.2+4)).sum

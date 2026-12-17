@@ -180,3 +180,9 @@ root = "Dreggference.Evm.LowerCostMain"
 [[lean_exe]]
 name = "evm-block-access"
 root = "Dreggference.Evm.BlockAccessMain"
+
+# The S03 and ExitP opening verifiers' gas under Jaune, per module as osaka.json records it, and
+# the fold and Merkle kernels at the layouts osaka.json measured (Dreggference.Evm.Cost).
+[[lean_exe]]
+name = "opening-gas"
+root = "Dreggference.Evm.Cost.GasMain"
