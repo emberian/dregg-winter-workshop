@@ -19,6 +19,15 @@
 //!    of the call's authorization, so the notary signs the authorization with the exchange;
 //! 5. journals the witnessed record and returns it with the receipt and the response.
 //!
+//! **An operatorless agent's episode** ([`ToolDesk::episode`], `PanZk.ToolCall.Episode`): an agent
+//! with no key calls under its own tool grant, which the host that accepted the episode's keeper
+//! step answers for. The keeper hands the desk the episode (its thought, mail, canonical prompt
+//! and seed) and the agent's pinned plan; the desk computes the calls itself
+//! ([`dregg_toolcall::Episode::planned`]), so the keeper chooses none of them, and makes each
+//! admitted one as above, in the run [`dregg_toolcall::Episode::run`] names. The desk does not
+//! check the keeper step: like the spending slice a host hands a keeper, the grant is the host's
+//! to answer for, and a receiver of the sealed episode checks the step itself.
+//!
 //! The credential exists in this process only: in the vault, in the assembled request (zeroized on
 //! drop), and inside the witness's session. A receipt made with only the response's secret
 //! disclosed carries the request's private bytes as zeros.
@@ -28,7 +37,7 @@ use std::sync::Mutex;
 
 use dregg_authmesh::{AuthFailure, AuthGrant, GrantRecord, HostId, PrincipalGenesis, PrincipalPin, RecordError};
 use dregg_mldsa44::MLDSA44_PK_LEN;
-use dregg_toolcall::{CallAuth, CallRecord, Capability, Clause, Filled, HoleView, Outcome, SlotFill, call_clause, presentation_action, render, witnessed_context};
+use dregg_toolcall::{CallAuth, CallRecord, Capability, Clause, Episode, Filled, HoleView, Outcome, SlotFill, ToolPlan, call_clause, presentation_action, render, witnessed_context};
 use keygate_core::audit::AuditEvent;
 use keygate_core::proto::{Code, Refusal};
 
@@ -41,8 +50,19 @@ pub struct ToolRow {
     pub row: String,
     /// The values of the holes the capability pins (a system prompt), by hole.
     pub pinned: BTreeMap<u64, Vec<u8>>,
-    /// The principal whose grants this capability honors: the account's owner.
-    pub owner: PrincipalPin,
+    /// Whose grants this capability honors.
+    pub owner: Owner,
+}
+
+/// Whose grants a capability honors: the account's owner, the root of every grant presented for
+/// it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Owner {
+    /// A principal with a key: an agent presents a delegation chain from it and tags the call.
+    Principal(PrincipalPin),
+    /// An operatorless agent: the account is its own and it calls only in its episodes, under its
+    /// own tool grant ([`ToolDesk::episode`]).
+    Agent(u64),
 }
 
 /// What a witness returns for one exchange.
@@ -194,11 +214,15 @@ impl ToolDesk {
         };
         let cap = &tool.capability;
         let bit = cap.op().expect("registered capabilities have a method bit");
-        let owner = u64::from_le_bytes(tool.owner[..8].try_into().expect("eight bytes"));
+        let Owner::Principal(owner_pin) = &tool.owner else {
+            // An operatorless agent's account is called in its episodes only.
+            return Ok(self.refuse(auth, Clause::Presentation));
+        };
+        let owner = u64::from_le_bytes(owner_pin[..8].try_into().expect("eight bytes"));
         auth.root = owner;
         let action = presentation_action(&req.capability, &args, &req.run, req.index, &req.prev);
         let presented = &req.presented;
-        match presented.grant.authorize_ops(&self.host, &tool.owner, &presented.agent_key, cap.object(), 1 << bit, action, &presented.tag, era) {
+        match presented.grant.authorize_ops(&self.host, owner_pin, &presented.agent_key, cap.object(), 1 << bit, action, &presented.tag, era) {
             Ok(ctx) => auth.grant = ctx.grant().clone(),
             // The chain and the tag verified; the grant does not cover the call. `call_clause`
             // names which clause.
@@ -211,6 +235,18 @@ impl ToolDesk {
             return Ok(self.refuse(auth, clause));
         }
 
+        Ok(self.release(tool, auth, &req.slots, req.run, req.index, req.prev)?.unwrap_or_else(|auth| self.refuse(auth, Clause::Budget)))
+    }
+
+    /// Make an admitted call: debit the meter, assemble the request, audit, witness it at `index`
+    /// of run `run` after the call named `prev`, journal the record. `Err(auth)` inside: another
+    /// call under the same grant moved the meter between the decision and now, and nothing was
+    /// done.
+    #[allow(clippy::too_many_arguments)]
+    fn release(&self, tool: &ToolRow, auth: CallAuth, slots: &[SlotFill], run: [u8; 32], index: u64, prev: [u8; 32])
+        -> Result<Result<ToolAnswer, CallAuth>, Refusal> {
+        let cap = &tool.capability;
+        let agent = auth.agent;
         // Admitted: debit the meter (the price fits, `callClause_eq_none_iff`).
         let key = Self::meter_key(&auth.grant);
         {
@@ -219,7 +255,7 @@ impl ToolDesk {
             if meter.spent() != auth.spent || !meter.charge_within(auth.grant.cap, cap.price) {
                 // Another call under the same grant moved the meter between the decision and now.
                 drop(meters);
-                return Ok(self.refuse(auth, Clause::Budget));
+                return Ok(Err(auth));
             }
             meters.insert(key, meter.spent());
         }
@@ -238,7 +274,7 @@ impl ToolDesk {
             }
         };
         let pinned = |i: u64| tool.pinned.get(&i).cloned();
-        let filled = match render(cap, &req.slots, &pinned, &|i| (i == 0).then(|| credential.clone())) {
+        let filled = match render(cap, slots, &pinned, &|i| (i == 0).then(|| credential.clone())) {
             Ok(f) => f,
             Err(e) => {
                 refund();
@@ -246,14 +282,14 @@ impl ToolDesk {
             }
         };
         drop(credential);
-        let context = witnessed_context(&req.run, req.index, &req.prev, &auth.digest());
+        let context = witnessed_context(&run, index, &prev, &auth.digest());
         let server = String::from_utf8_lossy(&cap.server).into_owned();
 
         // Audit before effect.
         if let Err(e) = self.broker.audit_log().append(&AuditEvent::ToolCall {
             agent: &format!("{agent:016x}"),
             row: &tool.row,
-            capability: &hex(&req.capability),
+            capability: &hex(&auth.capability),
             auth: &hex(&auth.digest()),
             context: &hex(&context),
             generation,
@@ -279,10 +315,58 @@ impl ToolDesk {
         drop(filled);
         let record = CallRecord {
             auth,
-            outcome: Outcome::Witnessed { statement: witnessed.statement.clone(), run: req.run, index: req.index, prev: req.prev },
+            outcome: Outcome::Witnessed { statement: witnessed.statement.clone(), run, index, prev },
         };
         let record = self.finish(record, Some(&witnessed.statement));
         self.sealed.lock().unwrap_or_else(|p| p.into_inner()).insert(record.digest(), witnessed.sealed);
-        Ok(ToolAnswer { record, receipt: Some(witnessed.receipt), response: Some(witnessed.response) })
+        Ok(Ok(ToolAnswer { record, receipt: Some(witnessed.receipt), response: Some(witnessed.response) }))
+    }
+
+    /// **An operatorless agent's episode.** `plan` is the agent's pinned plan and `episode` the
+    /// episode its host accepted. The calls are [`Episode::planned`]: a refused one is journaled
+    /// with its clause, an admitted one is made at the next place of the episode's run. The
+    /// meter of the agent's grant must stand at `episode.start`, and the desk must serve every
+    /// capability the calls name as the agent's own; otherwise nothing is done.
+    pub fn episode(&self, plan: &ToolPlan, episode: &Episode) -> Result<Vec<ToolAnswer>, Refusal> {
+        let grant = plan.grant(episode.agent, episode.epoch);
+        if !grant.attenuates(&AuthGrant::own(episode.agent)) {
+            return Err(Refusal::new(Code::BadRequest, "the plan's grant is not the agent's own"));
+        }
+        let planned = episode.planned(plan);
+        for p in &planned {
+            if !self.tools.get(&p.auth.capability).is_some_and(|t| t.owner == Owner::Agent(episode.agent)) {
+                return Err(Refusal::new(Code::UnknownRow, format!("no capability {} of agent {:016x}", hex(&p.auth.capability), episode.agent)));
+            }
+        }
+        let spent = *self.meters.lock().unwrap_or_else(|p| p.into_inner()).get(&Self::meter_key(&grant)).unwrap_or(&0);
+        if spent != episode.start {
+            return Err(Refusal::new(Code::BadRequest, format!("the episode starts at meter {}, the agent's grant stands at {spent}", episode.start)));
+        }
+        let run = episode.run();
+        let (mut index, mut prev) = (0u64, [0u8; 32]);
+        let mut answers = Vec::with_capacity(planned.len());
+        for p in planned {
+            let tool = &self.tools[&p.auth.capability];
+            if let Err(clause) = p.clause {
+                answers.push(self.refuse(p.auth, clause));
+                continue;
+            }
+            let slots: Vec<SlotFill> = p
+                .auth
+                .args
+                .iter()
+                .map(|(name, view)| {
+                    let HoleView::Shown(value) = view else { unreachable!("an episode's values are shown") };
+                    SlotFill { name: name.clone(), value: value.clone(), view: view.clone() }
+                })
+                .collect();
+            let answer = self.release(tool, p.auth, &slots, run, index, prev)?
+                .map_err(|_| Refusal::new(Code::BadRequest, "another call moved the agent's meter during its episode"))?;
+            let Outcome::Witnessed { statement, .. } = &answer.record.outcome else { unreachable!("release witnesses") };
+            prev = dregg_toolcall::keccak(b"", statement);
+            index += 1;
+            answers.push(answer);
+        }
+        Ok(answers)
     }
 }

@@ -23,6 +23,13 @@
 //!   slot views (`dregg_toolcall::check_template`: every public byte, the private ranges exactly
 //!   the credential and the hidden values).
 //!
+//! [`verify_episode`] is the same check of an operatorless agent's sealed episode
+//! (`PanZk.ToolCall.Episode.SealedEpisode`): the journal is exactly the calls the episode's thought
+//! makes under the agent's pinned plan ([`dregg_toolcall::Episode::planned`]), each witnessed
+//! when admitted and refused with the admission's clause otherwise, the witnessed ones at their
+//! places of the episode's run. In place of a presentation, the agent's own grant is the plan's,
+//! and the episode is the one whose keeper step the receiver accepted.
+//!
 //! What is not checked here, and what it rests on: that the server's answer is the server's rests
 //! on fewer than `threshold` seats deviating and on the WebPKI key of the name; that the broker
 //! released the credential into no other request is the broker's (its signed audit log records
@@ -35,7 +42,7 @@ use std::thread::JoinHandle;
 
 use dregg_authmesh::{GrantRecord, HostId, PrincipalGenesis, PrincipalPin};
 use dregg_mldsa44::MLDSA44_PK_LEN;
-use dregg_toolcall::{CallRecord, Capability, Filled, Outcome, call_clause, check_template, presentation_action, witnessed_context};
+use dregg_toolcall::{CallRecord, Capability, Episode, Filled, Outcome, ToolPlan, call_clause, check_template, presentation_action, witnessed_context};
 use keygate_broker::toolcall::{Witness, Witnessed};
 use panzk_zktls::pqtlsn_receipt::{verify_chain, verify_receipt};
 use pqtlsn_crypto::keccak::sha3_256;
@@ -194,23 +201,81 @@ pub fn verify_call(e: &Evidence<'_>, p: &Pins<'_>) -> Result<(), Rejected> {
         return Err(Rejected::Presentation("the verified grant is not the record's".into()));
     }
     call_clause(e.capability, a).map_err(|c| Rejected::Clause(c.to_string()))?;
-    // The notary.
     let receipt = e.receipt.ok_or_else(|| Rejected::Receipt("a witnessed record comes with its receipt".into()))?;
-    let v = verify_receipt(receipt, p.seats).map_err(|r| Rejected::Receipt(format!("{r:?}")))?;
-    verify_chain(&v, p.roots).map_err(|r| Rejected::Receipt(format!("{r:?}")))?;
-    let Outcome::Witnessed { statement, .. } = &e.record.outcome else { unreachable!("matched above") };
+    check_witnessed(e.record, e.capability, receipt, p.seats, p.roots)
+}
+
+/// The notary's part of a witnessed record: the receipt verifies under the pinned seats and its
+/// certificate chain to the roots, its statement is the record's, for the capability's server,
+/// with the `context` of the record's place and authorization, and the request every seat
+/// checked is the capability's for the record's slot views.
+fn check_witnessed(record: &CallRecord, capability: &Capability, receipt: &[u8], seats: &[[u8; 32]], roots: &[Vec<u8>]) -> Result<(), Rejected> {
+    let Outcome::Witnessed { statement, run, index, prev } = &record.outcome else {
+        return Err(Rejected::Receipt("a refused record has no receipt".into()));
+    };
+    let a = &record.auth;
+    let v = verify_receipt(receipt, seats).map_err(|r| Rejected::Receipt(format!("{r:?}")))?;
+    verify_chain(&v, roots).map_err(|r| Rejected::Receipt(format!("{r:?}")))?;
     if v.statement_bytes != *statement {
         return Err(Rejected::Receipt("the receipt's statement is not the record's".into()));
     }
-    if v.server_name != e.capability.server {
+    if v.server_name != capability.server {
         return Err(Rejected::Receipt("the statement names another server".into()));
     }
-    if v.statement.core.context != witnessed_context(&run, index, &prev, &a.digest()) {
+    if v.statement.core.context != witnessed_context(run, *index, prev, &a.digest()) {
         return Err(Rejected::Receipt("the statement's context is not this call's".into()));
     }
     // The request every seat checked.
     let [t] = v.requests.as_slice() else {
         return Err(Rejected::Request("a call is one request".into()));
     };
-    check_template(e.capability, &a.args, &t.text, &t.private).map_err(|m| Rejected::Request(format!("{m:?}")))
+    check_template(capability, &a.args, &t.text, &t.private).map_err(|m| Rejected::Request(format!("{m:?}")))
+}
+
+/// What a receiver pins for an operatorless agent's episodes: its tool plan (beside its spec), the
+/// notary seats' key digests and the roots it trusts for server names.
+pub struct EpisodePins<'a> {
+    pub plan: &'a ToolPlan,
+    pub seats: &'a [[u8; 32]],
+    pub roots: &'a [Vec<u8>],
+}
+
+/// **The receiver's check of a sealed episode** (`SealedEpisode`). `episode` is read from a keeper
+/// step the receiver accepted (its thought, mail, canonical prompt and seed); `journal` holds one
+/// record per call and `receipts` the notary's receipt of each witnessed one, in order. Accepted
+/// when the plan's grant is the agent's own, the journal is [`Episode::planned`] record by record
+/// (the planned authorization; witnessed when admitted, refused with the admission's clause
+/// otherwise), and each witnessed record sits at the next place of [`Episode::run`] after the
+/// one before it and passes the notary's check.
+pub fn verify_episode(episode: &Episode, journal: &[CallRecord], receipts: &[Option<Vec<u8>>], p: &EpisodePins<'_>) -> Result<(), Rejected> {
+    let grant = p.plan.grant(episode.agent, episode.epoch);
+    if !grant.attenuates(&dregg_authmesh::AuthGrant::own(episode.agent)) {
+        return Err(Rejected::Presentation("the plan's grant is not the agent's own".into()));
+    }
+    let planned = episode.planned(p.plan);
+    if journal.len() != planned.len() || receipts.len() != planned.len() {
+        return Err(Rejected::Clause(format!("the episode makes {} calls, the journal holds {}", planned.len(), journal.len())));
+    }
+    let run = episode.run();
+    let (mut index, mut prev) = (0u64, [0u8; 32]);
+    for (k, ((record, receipt), planned)) in journal.iter().zip(receipts).zip(&planned).enumerate() {
+        if record.auth != planned.auth {
+            return Err(Rejected::Clause(format!("record {k} is not the episode's call {k}")));
+        }
+        match (&planned.clause, &record.outcome, receipt) {
+            (Err(c), Outcome::Refused(r), None) if c == r => {}
+            (Ok(()), Outcome::Witnessed { statement, run: r, index: i, prev: q }, Some(receipt)) => {
+                if (*r, *i, *q) != (run, index, prev) {
+                    return Err(Rejected::Receipt(format!("record {k} is not at place {index} of the episode's run")));
+                }
+                check_witnessed(record, &planned.capability, receipt, p.seats, p.roots)?;
+                prev = dregg_toolcall::keccak(b"", statement);
+                index += 1;
+            }
+            (clause, outcome, _) => {
+                return Err(Rejected::Clause(format!("record {k} is {outcome:?}, the admission says {clause:?}")));
+            }
+        }
+    }
+    Ok(())
 }

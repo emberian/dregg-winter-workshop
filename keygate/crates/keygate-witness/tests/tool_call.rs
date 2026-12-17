@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 
 use dregg_authmesh::{AuthGrant, GrantRecord, GrantScope, HostId, MLDSA44_AUTH_CONTEXT, PrincipalGenesis};
 use dregg_toolcall::{Capability, Clause, HoleView, Outcome, SlotFill, presentation_action};
-use keygate_broker::toolcall::{Presented, ToolAnswer, ToolDesk, ToolRequest, ToolRow};
+use keygate_broker::toolcall::{Owner, Presented, ToolAnswer, ToolDesk, ToolRequest, ToolRow};
 use keygate_broker::{Broker, BrokerOptions, Caller};
 use keygate_core::Namespace;
 use keygate_core::config::Config;
@@ -113,7 +113,7 @@ fn a_tool_call_inside_its_grant_is_witnessed_and_outside_it_is_refused_by_clause
     let mut desk = ToolDesk::new(broker, HOST, Box::new(witness));
     let owner_pin = PrincipalGenesis::of_key(&owner.pk).pin();
     for (cap, row) in [(&notes, "notes"), (&mail, "mail")] {
-        desk.register(ToolRow { capability: cap.clone(), row: row.into(), pinned: BTreeMap::new(), owner: owner_pin }).unwrap();
+        desk.register(ToolRow { capability: cap.clone(), row: row.into(), pinned: BTreeMap::new(), owner: Owner::Principal(owner_pin) }).unwrap();
     }
 
     // The owner narrows its own grant to POST on the notes host, 12 units, one hour.

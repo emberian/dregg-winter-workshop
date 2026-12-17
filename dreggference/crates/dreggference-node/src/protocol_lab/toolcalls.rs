@@ -34,7 +34,7 @@ use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use dregg_authmesh::{HostId, PrincipalGenesis};
 use dregg_toolcall::{CallRecord, Capability, HoleView, Outcome, SlotFill, presentation_action, shapes};
-use keygate_broker::toolcall::{Presented, ToolAnswer, ToolDesk, ToolRequest, ToolRow};
+use keygate_broker::toolcall::{Owner, Presented, ToolAnswer, ToolDesk, ToolRequest, ToolRow};
 use keygate_broker::{Broker, BrokerOptions, Caller};
 use keygate_core::config::Config;
 use keygate_core::secret::SecretBytes;
@@ -102,7 +102,7 @@ impl Lab {
         let shapes = shapes::all();
         for (name, row, _) in ROWS {
             let cap = shapes.iter().find(|(n, _)| *n == name).map(|(_, c)| c.clone()).ok_or("a capability is missing")?;
-            desk.register(ToolRow { capability: cap, row: row.into(), pinned: pinned(name), owner }).map_err(|e| e.message)?;
+            desk.register(ToolRow { capability: cap, row: row.into(), pinned: pinned(name), owner: Owner::Principal(owner) }).map_err(|e| e.message)?;
         }
         let run: [u8; 32] = dregg_toolcall::keccak(b"dregg.lab.toolcalls.run.v1", &runs.to_le_bytes());
         Ok(Lab { desk, stand_in_root, run, runs, index: 0, prev: [0; 32], _state: state })
