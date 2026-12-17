@@ -304,7 +304,16 @@ the matching statement in 9,667,821 and as a fresh wallet action in 9,669,273:
 the linked withdrawal saves 1,458,967 gas (13.11%). In Node the ExitP proof
 took 31.4 s and the fresh action 28.6 s at 300.1 MiB, against 33.3 s for the
 S03 proof. The Chrome rows above predate the change; their ExitP figures are
-for the earlier opening.
+for the earlier opening. Of those 31 s about 10 were the screen before release
+building one correction cell per lane and logical pair; since 3271eada6 it
+builds one cell sum per lane and binary part. The fifth run, the same harness
+and opening on persvati with the wallet pinned to CPUs 1 to 3 of an otherwise
+loaded box, took 12.9 s for the ExitP proof and 11.5 s for the fresh action
+(318 MiB), against 42.6 s for the S03 proof, and paid 9,672,319 gas for ExitP
+on the matching statement and 9,671,046 as a fresh action: the verifier did not
+change. The remaining ExitP time is mostly the commitment and opening of the
+2^15-word shares (2.4 s and 1.6 s of a 5.0 s wasm32-wasip1 test-build proof,
+`exitp_prover_phase_times`).
 
 These are individual trials. Timings exclude wallet startup, history scans
 and submission. The two matched withdrawals time proof calls. The two wallet
