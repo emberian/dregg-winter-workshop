@@ -248,6 +248,29 @@ pub(crate) fn maybe_start_dense_gpu(
     Some((session, auto))
 }
 
+/// [`maybe_start_dense_gpu`] with `m` the 64-bit `words` at a bound point `eq6` of their bit
+/// variables, expanded on the device.
+pub(crate) fn maybe_start_dense_gpu_on_words(
+    w: &[BinExt],
+    words: &[u64],
+    eq6: &[BinExt; 64],
+) -> Option<(ServiceDenseSumcheck, bool)> {
+    let Backend { client, tail_threshold, auto } = backend_for(w.len())?;
+    if w.len() <= tail_threshold {
+        return None;
+    }
+    let session = match ServiceDenseSumcheck::start_c02_on_words_with_threshold(&client, w, words, eq6, tail_threshold) {
+        Ok(session) => session,
+        Err(_) if auto => {
+            record_cpu_fallback();
+            return None;
+        }
+        Err(e) => panic!("Vulkan dense sumcheck start failed inside try_with_gpu scope: {e}"),
+    };
+    record(|s| s.dense_sessions_started += 1);
+    Some((session, auto))
+}
+
 pub(crate) fn record_dense_session_stats(session_stats: SumcheckStats) {
     record(|s| {
         s.dense_gpu_rounds += session_stats.gpu_rounds;

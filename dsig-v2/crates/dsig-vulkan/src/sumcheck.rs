@@ -249,6 +249,31 @@ impl Device {
     }
 }
 
+/// Where a dense session's `m` comes from.
+enum MSource<'a> {
+    Table(&'a [BinExt]),
+    Words(&'a [u64], &'a [BinExt; 64]),
+}
+
+impl MSource<'_> {
+    fn len(&self) -> usize {
+        match self {
+            Self::Table(m) => m.len(),
+            Self::Words(words, _) => words.len(),
+        }
+    }
+
+    fn to_vec(&self) -> Vec<BinExt> {
+        match self {
+            Self::Table(m) => m.to_vec(),
+            Self::Words(words, eq6) => {
+                let map = dsig_binfield::poly::WordBitMap::new(eq6);
+                words.iter().map(|&x| map.eval(x)).collect()
+            }
+        }
+    }
+}
+
 enum DenseState {
     Gpu {
         w_cur: Buffer,
@@ -290,7 +315,7 @@ impl<D: Deref<Target = Device>> GpuDenseSumcheck<D> {
         m: &[BinExt],
         tail_threshold: usize,
     ) -> Result<Self, Error> {
-        Self::start_inner(dev, w, m, tail_threshold, false)
+        Self::start_inner(dev, w, MSource::Table(m), tail_threshold, false)
     }
 
     /// Start a `Chimera` session that computes `[c0, 0, c2]` only (`-33%` GPU multiplies; for
@@ -301,13 +326,27 @@ impl<D: Deref<Target = Device>> GpuDenseSumcheck<D> {
         m: &[BinExt],
         tail_threshold: usize,
     ) -> Result<Self, Error> {
-        Self::start_inner(dev, w, m, tail_threshold, true)
+        Self::start_inner(dev, w, MSource::Table(m), tail_threshold, true)
+    }
+
+    /// Start a `[c0, 0, c2]` session whose `m` is the 64-bit `words` at a bound point of their bit
+    /// variables, `m[i] = sum_b bit_b(words[i]) eq6[b]` (`dsig_binfield::poly::WordBitMap`):
+    /// `8 B` a word cross the bus instead of `40 B`, and `slab_word_values.comp` expands them in
+    /// VRAM by 4-bit split tables of `eq6` in shared memory.
+    pub fn start_c02_on_words_with_threshold(
+        dev: D,
+        w: &[BinExt],
+        words: &[u64],
+        eq6: &[BinExt; 64],
+        tail_threshold: usize,
+    ) -> Result<Self, Error> {
+        Self::start_inner(dev, w, MSource::Words(words, eq6), tail_threshold, true)
     }
 
     fn start_inner(
         dev: D,
         w: &[BinExt],
-        m: &[BinExt],
+        m: MSource<'_>,
         tail_threshold: usize,
         skip_c1: bool,
     ) -> Result<Self, Error> {
@@ -336,13 +375,33 @@ impl<D: Deref<Target = Device>> GpuDenseSumcheck<D> {
         let w_next = dev.buffer(half_bytes)?;
         let m_next = dev.buffer(half_bytes)?;
         let aux = dev.buffer(160)?;
-        dev.run_with(
-            &[
-                Step::Upload(&w_cur, binexts_as_bytes(w)),
-                Step::Upload(&m_cur, binexts_as_bytes(m)),
-            ],
-            |_| (),
-        )?;
+        let mut stats = SumcheckStats::default();
+        match m {
+            MSource::Table(m) => dev.run_with(
+                &[
+                    Step::Upload(&w_cur, binexts_as_bytes(w)),
+                    Step::Upload(&m_cur, binexts_as_bytes(m)),
+                ],
+                |_| (),
+            )?,
+            MSource::Words(words, eq6) => {
+                let words_buf = dev.buffer((n as u64) * 8)?;
+                let eq_buf = dev.buffer(64 * BIN_EXT_BYTES as u64)?;
+                let groups = n.div_ceil(256).min(4096) as u32;
+                dev.run_with(
+                    &[
+                        Step::Upload(&w_cur, binexts_as_bytes(w)),
+                        Step::Upload(&words_buf, words_as_bytes(words)),
+                        Step::Upload(&eq_buf, binexts_as_bytes(eq6)),
+                        Step::TimerStart,
+                        Step::Dispatch(Kernel::SlabWordValues, vec![&words_buf, &eq_buf, &m_cur], [to_u32(n, "words")?, 0, 0, 0], groups),
+                        Step::TimerStop,
+                    ],
+                    |_| (),
+                )?;
+                stats.gpu_kernel_ms += dev.last_kernel_ms().unwrap_or(0.0);
+            }
+        }
         Ok(Self {
             dev,
             state: DenseState::Gpu {
@@ -356,7 +415,7 @@ impl<D: Deref<Target = Device>> GpuDenseSumcheck<D> {
                 pending_c012: None,
             },
             tail_threshold: threshold,
-            stats: SumcheckStats::default(),
+            stats,
         })
     }
 

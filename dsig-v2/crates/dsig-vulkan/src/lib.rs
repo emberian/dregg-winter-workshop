@@ -161,11 +161,12 @@ pub(crate) enum Kernel {
     KeccakGkrTail = 31,
     KeccakGkrFold = 32,
     KeccakGkrLinear = 33,
+    SlabWordValues = 34,
 }
 
 /// `(SPIR-V, storage-buffer bindings, required subgroup size, requires subgroup32, requires KHR_coopmat int8)`
 /// per [`Kernel`], compiled by `tools/regenerate_spirv.sh`.
-const KERNELS: [(&[u8], usize, Option<u32>, bool, bool); 34] = [
+const KERNELS: [(&[u8], usize, Option<u32>, bool, bool); 35] = [
     (include_bytes!("../shaders/keccak_trace.spv"), 3, None, false, false),
     (include_bytes!("../shaders/merkle_leaf.spv"), 2, None, false, false),
     (include_bytes!("../shaders/merkle_node.spv"), 1, None, false, false),
@@ -200,6 +201,7 @@ const KERNELS: [(&[u8], usize, Option<u32>, bool, bool); 34] = [
     (include_bytes!("../shaders/keccak_gkr_tail.spv"), 4, Some(32), true, false),
     (include_bytes!("../shaders/keccak_gkr_fold.spv"), 3, Some(32), true, false),
     (include_bytes!("../shaders/keccak_gkr_linear.spv"), 3, None, false, false),
+    (include_bytes!("../shaders/slab_word_values.spv"), 3, None, false, false),
 ];
 
 pub(crate) fn spirv_words(bytes: &[u8]) -> Vec<u32> {

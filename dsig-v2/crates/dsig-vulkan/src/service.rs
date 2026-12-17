@@ -708,6 +708,31 @@ impl ServiceDenseSumcheck {
         Self::start(client, w, m, tail_threshold, GpuDenseSumcheck::start_c02_with_threshold)
     }
 
+    /// [`GpuDenseSumcheck::start_c02_on_words_with_threshold`] on the service's device.
+    pub fn start_c02_on_words_with_threshold(
+        client: &GpuClient,
+        w: &[BinExt],
+        words: &[u64],
+        eq6: &[BinExt; 64],
+        tail_threshold: usize,
+    ) -> Result<Self, Error> {
+        let (w, words, eq6) = (Lent::new(w), Lent::new(words), *eq6);
+        let id = client.call(false, move |s| -> Result<u64, Error> {
+            // SAFETY: the lender blocks in `call` until this job has finished.
+            let session = GpuDenseSumcheck::start_c02_on_words_with_threshold(
+                s.dev.clone(),
+                unsafe { w.get() },
+                unsafe { words.get() },
+                &eq6,
+                tail_threshold,
+            )?;
+            let id = s.id();
+            s.dense.insert(id, session);
+            Ok(id)
+        })?;
+        Ok(Self { client: client.clone(), id })
+    }
+
     /// [`GpuDenseSumcheck::start_fused_round0_with_threshold`] on the service's device.
     pub fn start_fused_round0_with_threshold(
         client: &GpuClient,
