@@ -279,6 +279,73 @@ theorem bitSum_share (s : F) (V : Nat → GF2_64) (C : Nat → Nat → F) :
   generalize bitSum V 1 C = B
   rw [right_distrib, LawfulCommRing.one_mul, left_distrib, add_assoc]
 
+/-- Entrywise sum of two lists, the shorter read as zeros past its end. -/
+def vadd {R : Type} [LawfulIntegralDomain R] : List R → List R → List R
+  | [], ys => ys
+  | x :: xs, [] => x :: xs
+  | x :: xs, y :: ys => add x y :: vadd xs ys
+
+theorem vadd_getD {R : Type} [LawfulIntegralDomain R] : ∀ (xs ys : List R) (k : Nat),
+    (vadd xs ys).getD k zero = add (xs.getD k zero) (ys.getD k zero)
+  | [], ys, k => by
+    show ys.getD k zero = add (([] : List R).getD k zero) _
+    rw [List.getD_nil, LawfulCommRing.zero_add]
+  | x :: xs, [], k => by
+    show (x :: xs).getD k zero = add _ (([] : List R).getD k zero)
+    rw [List.getD_nil, LawfulCommRing.add_zero]
+  | x :: xs, y :: ys, 0 => rfl
+  | x :: xs, y :: ys, k + 1 => vadd_getD xs ys k
+
+/-- `Σ_{i < n} f i`, entrywise. -/
+def vsum {R : Type} [LawfulIntegralDomain R] (f : Nat → List R) : Nat → List R
+  | 0 => []
+  | n + 1 => vadd (vsum f n) (f n)
+
+theorem vsum_getD {R : Type} [LawfulIntegralDomain R] (f : Nat → List R) (k : Nat) :
+    ∀ n, (vsum f n).getD k zero = sumTo (fun i => (f i).getD k zero) n
+  | 0 => List.getD_nil
+  | n + 1 => by
+    show (vadd (vsum f n) (f n)).getD k zero = add (sumTo _ n) _
+    rw [vadd_getD, vsum_getD f k n]
+
+theorem ite_getD {R : Type} [LawfulIntegralDomain R] (t : Bool) (x : List R) (k : Nat) :
+    (if t then x else []).getD k zero = if t then x.getD k zero else zero := by
+  cases t
+  · exact List.getD_nil
+  · rfl
+
+/-- The bit sums of every field at once: `bitSum` of each entry of the lists `C g b`. -/
+def vecBitSum {R : Type} [LawfulIntegralDomain R] (V : Nat → GF2_64) (σ : Nat)
+    (C : Nat → Nat → List R) : List R :=
+  vsum (fun g => vsum (fun b => if (V (g + 256 * σ)).val.testBit b then C g b else []) 64) 256
+
+/-- `bitSumDiff` of every field at once. -/
+def vecBitSumDiff {R : Type} [LawfulIntegralDomain R] (V : Nat → GF2_64) (C : Nat → Nat → List R) :
+    List R :=
+  vsum (fun g => if V g = V (g + 256) then [] else
+    vadd (vsum (fun b => if (V g).val.testBit b then C g b else []) 64)
+      (vsum (fun b => if (V (g + 256)).val.testBit b then C g b else []) 64)) 256
+
+theorem vecBitSum_getD {R : Type} [LawfulIntegralDomain R] (V : Nat → GF2_64) (σ : Nat)
+    (C : Nat → Nat → List R) (k : Nat) :
+    (vecBitSum V σ C).getD k zero = bitSum V σ fun g b => (C g b).getD k zero := by
+  unfold vecBitSum bitSum
+  rw [vsum_getD]
+  exact sumTo_congr _ fun g _ => by
+    rw [vsum_getD]
+    exact sumTo_congr _ fun b _ => ite_getD _ _ _
+
+theorem vecBitSumDiff_getD {R : Type} [LawfulIntegralDomain R] (V : Nat → GF2_64)
+    (C : Nat → Nat → List R) (k : Nat) :
+    (vecBitSumDiff V C).getD k zero = bitSumDiff V fun g b => (C g b).getD k zero := by
+  unfold vecBitSumDiff bitSumDiff
+  rw [vsum_getD]
+  refine sumTo_congr _ fun g _ => ?_
+  split
+  · exact List.getD_nil
+  · rw [vadd_getD, vsum_getD, vsum_getD]
+    congr 1 <;> exact sumTo_congr _ fun b _ => ite_getD _ _ _
+
 /-- **Lane `l`'s 43 wiring fields, computed as the screen does.** `coefT g b`
 holds the twelve bit-round fields of the single entry `(b + 64 (l + 256 g), 1)`,
 `eb` the equality table of the six bit coins. The second share is read only on
@@ -287,8 +354,9 @@ def fastLane {R : Type} [LawfulIntegralDomain R] (w : Nat → R) (as : List (Nat
     (coefT : Nat → Nat → List R) (eb : Nat → R) (V : Nat → GF2_64) (l : Nat) : List R :=
   let s := v.headD zero
   let f0 := bitSum V 0 fun g b => w (b + 64 * (l + 256 * g))
-  let bitsK := fun k => add (bitSum V 0 fun g b => (coefT g b).getD k zero)
-    (mul s (bitSumDiff V fun g b => (coefT g b).getD k zero))
+  let A := vecBitSum V 0 coefT
+  let B := vecBitSumDiff V coefT
+  let bitsK := fun k => add (A.getD k zero) (mul s (B.getD k zero))
   f0 :: ((List.range 12).map bitsK ++ sparseFields (as.drop 6) (zent s eb V l) (v.tail.drop 6))
 
 private theorem getD_range_map_append (f : Nat → F) (ys : List F) (k : Nat) :
@@ -426,7 +494,7 @@ theorem fastLane_eq (w : Nat → F) (v : List F) (hv : v.length = 23) (coefT : N
           simp only []
           rw [hc g b hg hb]
           rfl
-      rw [e 0, e 1, bitSum_share]
+      rw [vecBitSum_getD, vecBitSumDiff_getD, e 0, e 1, bitSum_share]
     · rw [ite_eq_right (by omega), ite_eq_right h, show k - 2 * 6 = k - 12 by omega]
       show _ = fld ((tables w ts).drop 6) (zent s eb V l) (ts.drop 6) (k - 12)
       rw [tables_drop]

@@ -147,6 +147,42 @@ theorem headD_hom (v : List R) : h (v.headD zero) = (v.map h).headD zero := by
   | nil => exact hh.zero
   | cons x v => rfl
 
+theorem vadd_hom : ∀ xs ys : List R, (vadd xs ys).map h = vadd (xs.map h) (ys.map h)
+  | [], _ => rfl
+  | _ :: _, [] => rfl
+  | x :: xs, y :: ys => by
+    show h (add x y) :: (vadd xs ys).map h = add (h x) (h y) :: vadd (xs.map h) (ys.map h)
+    rw [hh.add, vadd_hom xs ys]
+
+theorem vsum_hom (f : Nat → List R) : ∀ n, (vsum f n).map h = vsum (fun i => (f i).map h) n
+  | 0 => rfl
+  | n + 1 => by
+    show (vadd (vsum f n) (f n)).map h = vadd (vsum _ n) _
+    rw [vadd_hom hh, vsum_hom f n]
+
+theorem ite_nil_hom (t : Bool) (x : List R) :
+    (if t then x else []).map h = if t then x.map h else [] := by
+  cases t <;> rfl
+
+theorem vecBitSum_hom (V : Nat → GF2_64) (σ : Nat) (C : Nat → Nat → List R) :
+    (vecBitSum V σ C).map h = vecBitSum V σ fun g b => (C g b).map h := by
+  unfold vecBitSum
+  rw [vsum_hom hh]
+  exact congrArg (fun f => vsum f 256) (funext fun g => by
+    rw [vsum_hom hh]
+    simp only [ite_nil_hom hh])
+
+theorem vecBitSumDiff_hom (V : Nat → GF2_64) (C : Nat → Nat → List R) :
+    (vecBitSumDiff V C).map h = vecBitSumDiff V fun g b => (C g b).map h := by
+  unfold vecBitSumDiff
+  rw [vsum_hom hh]
+  refine congrArg (fun f => vsum f 256) (funext fun g => ?_)
+  dsimp only
+  split
+  · rfl
+  · rw [vadd_hom hh, vsum_hom hh, vsum_hom hh]
+    simp only [ite_nil_hom hh]
+
 /-- **`fastLane` commutes with a map that carries the ring operations.** -/
 theorem fastLane_hom (w : Nat → R) (as : List (Nat → R)) (v : List R) (coefT : Nat → Nat → List R)
     (eb : Nat → R) (V : Nat → GF2_64) (l : Nat) :
@@ -161,8 +197,7 @@ theorem fastLane_hom (w : Nat → R) (as : List (Nat → R)) (v : List R) (coefT
   apply List.map_congr_left
   intro k _
   simp only [Function.comp]
-  rw [hh.add, hh.mul, bitSum_hom hh, bitSumDiff_hom hh, headD_hom hh]
-  simp only [getD_hom hh]
+  rw [hh.add, hh.mul, getD_hom hh, getD_hom hh, vecBitSum_hom hh, vecBitSumDiff_hom hh, headD_hom hh]
 
 end Natural
 
