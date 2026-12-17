@@ -1,11 +1,12 @@
 //! Additive weight representations for the same inner polynomial.
 //! Projection happens before field expansion; proof and verifier stay unchanged.
 use dsig_binfield::{
-    BinExt, BinTranscript,
+    BinExt,
     ext::pair_products_c02,
     poly::{WordBitMap, eq_eval, eq_table, fold},
 };
 use dsig_field::par;
+use dsig_slab::hidden::Tx;
 
 /// An accumulator for public linear weights. Implementations can specialize
 /// already bound variables instead of materializing the entire bit cube.
@@ -121,10 +122,11 @@ impl<'a> Cross<'a> {
         }
     }
 
+    /// The first six inner rounds, sent through `tx`; the messages as sent and the point.
     pub fn rounds(
         mut self,
         label: &[u8],
-        t: &mut BinTranscript,
+        tx: &mut Tx<'_>,
     ) -> (Vec<[BinExt; 2]>, Vec<BinExt>) {
         let mut rounds = vec![];
         let mut point = vec![];
@@ -139,9 +141,10 @@ impl<'a> Cross<'a> {
                     ^ self.entries[p + n]
                     ^ self.entries[p + n + 1];
             }
-            t.absorb_ext(label, &c);
-            let r = t.challenge_ext();
-            rounds.push(c);
+            let r = {
+                rounds.push(tx.send_pair(label, c));
+                tx.draw_challenge()
+            };
             point.push(r);
             let half = n / 2;
             for i in 0..half {
@@ -276,11 +279,13 @@ impl WeightSink for Bound<'_> {
     }
 }
 
+/// The remaining inner rounds after [`Cross::rounds`], sent through `tx`; the messages as sent,
+/// the point and the table's value there.
 pub(crate) fn finish(
     mut w: Vec<BinExt>,
     words: &[u64],
     label: &[u8],
-    t: &mut BinTranscript,
+    tx: &mut Tx<'_>,
     mut rounds: Vec<[BinExt; 2]>,
     mut point: Vec<BinExt>,
 ) -> (Vec<[BinExt; 2]>, Vec<BinExt>, BinExt) {
@@ -292,9 +297,8 @@ pub(crate) fn finish(
         } else {
             pair_products_c02(&w, &m)
         };
-        t.absorb_ext(label, &msg);
-        let r = t.challenge_ext();
-        rounds.push(msg);
+        rounds.push(tx.send_pair(label, msg));
+        let r = tx.draw_challenge();
         point.push(r);
         w = fold(&w, r);
         m = fold(&m, r);
@@ -305,6 +309,7 @@ pub(crate) fn finish(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dsig_binfield::BinTranscript;
     #[test]
     fn factored_basis_matches_slot_and_planar_expansion() {
         let mut t = BinTranscript::new(b"slot-layout");
@@ -403,7 +408,7 @@ mod tests {
             let mut a = BinTranscript::new(b"sink-inner");
             let mut b = a.clone();
             let expected = crate::structured::prove_quad_bits(dense, &words, b"inner", &mut a);
-            let (rounds, point) = cross.rounds(b"inner", &mut b);
+            let (rounds, point) = cross.rounds(b"inner", &mut Tx::plain(&mut b));
             let mut weights = vec![BinExt::ZERO; words.len()];
             let mut bound = Bound::new(&point, &mut weights);
             for i in 0..1 << vars {
@@ -417,7 +422,7 @@ mod tests {
             for z in &points {
                 bound.add_eq(z, random[0]);
             }
-            let actual = finish(weights, &words, b"inner", &mut b, rounds, point);
+            let actual = finish(weights, &words, b"inner", &mut Tx::plain(&mut b), rounds, point);
             assert_eq!(actual, expected);
             assert_eq!(a.challenge_ext(), b.challenge_ext());
         }
