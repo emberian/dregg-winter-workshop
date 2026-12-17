@@ -44,7 +44,7 @@ emitter checks that trie's root is the fixture's pre-state storage root and that
 both writes is its post-state storage root.
 
 Last, the whole transfer as one circuit (`Weth9Tx.fixTx`, statement `Weth9Tx.fixTx_root`):
-`weth9_tx.slcl` and `.run`, with `.pub` (state root before and after, then the four call words)
+`weth9_tx.slcl` and `.run`, with `.pub` (state root before and after, the four call words, the call's gas)
 and `.sec` (the execution's other 36 words, the storage roots before, between and after the two
 writes, the sixteen child digests of each level of write A's path and of write B's, and the
 account's stub digests), the account under two full
@@ -131,11 +131,16 @@ def openSlot (root : Nat) (ps : List SlotProof) (slot : Nat) : Except String Nat
   | some none => return 0
   | none => throw s!"storage proof for slot {slot} does not check under root {root}"
 
+/-- The gas a transaction pays for its call data: 4 per zero byte, 16 per other byte. -/
+def calldataGas (data : List UInt8) : Nat := data.foldl (fun n b => n + if b = 0 then 4 else 16) 0
+
 /-- The input words of one transfer of `amount` between the fixture's caller and recipient on
 the storage trie `t` holding their balances `balA` and `balB`, for a transaction circuit with
-storage shape `shape` and account update `AU`: the 24 public words then the private inputs, in
+storage shape `shape` and account update `AU`: the 28 public words then the private inputs, in
 `Weth9Tx.txBody`'s order; and the trie and balances after. `ctx` is the call without its
-amount; `input` the recorded call data, whose selector and recipient are kept. -/
+amount; `input` the recorded call data, whose selector and recipient are kept. The call starts
+with `Weth9Tx.transferGas`, the gas a transaction whose limit is its intrinsic gas plus the
+call's leaves it (as a node's estimate sets the limit). -/
 def txInputs (ctx : CallContext) (input : List UInt8) (AU : TrieCircuit.AcctUpdate)
     (shape : List (List Bool)) (amount : Nat) (t : StateTrie.Node) (balA balB : Nat) :
     Except String (List UInt64 × StateTrie.Node × Nat × Nat) := do
@@ -154,7 +159,8 @@ def txInputs (ctx : CallContext) (input : List UInt8) (AU : TrieCircuit.AcctUpda
   let some t2 := t1.store (StateTrie.slotKey StateTrie.slotB) vB' | throw "write B does not apply"
   let execLimbs := words.flatMap limbs
   let (tp, ts) := Weth9Trie.acctWitness AU (StateTrie.rootOf t) (StateTrie.rootOf t2)
-  return (tp.take 8 ++ execLimbs ++ Weth9Trie.leWords (StateTrie.rootOf t) ++
+  return (tp.take 8 ++ execLimbs.take 16 ++ limbs Weth9Tx.transferGas ++ execLimbs.drop 16 ++
+    Weth9Trie.leWords (StateTrie.rootOf t) ++
     Weth9Trie.leWords (StateTrie.rootOf t1) ++ Weth9Trie.leWords (StateTrie.rootOf t2) ++
     Weth9Trie.kidWords t (StateTrie.slotKey StateTrie.slotA) shape ++
     Weth9Trie.kidWords t1 (StateTrie.slotKey StateTrie.slotB) shape ++ ts, t2, vA', vB')
@@ -271,20 +277,31 @@ def run (fixture outDir : String) (bigDir : Option String) : ExceptT String IO U
   TrieCall.emitCalls outDir "weth9_storage_deep" cd (16 + ds.length)
   TrieCall.emitCalls outDir "weth9_account_deep" ca (16 + as.length)
   -- The whole transfer as one circuit (`Weth9Tx.fixTx`): public words are the state roots
-  -- before and after and the four call words; the private inputs follow in `txBody`'s order.
+  -- before and after, the four call words and the call's gas; the private inputs follow in
+  -- `txBody`'s order.
   let balOf (k : Nat) : Nat := ((preVals.find? (·.1 = k)).map (·.2)).getD 0
   let amount := words.getD 2 0
   let (txIn, t2, _, _) ← liftExcept
     (txInputs ctx input Weth9Tx.acctShallow Weth9Tx.fixShape.shape amount t0 (balOf StateTrie.slotA)
       (balOf StateTrie.slotB))
   unless StateTrie.rootOf t2 = Trie.word postRoot do throw "the transaction's storage root after is not the fixture's"
-  let txPub := txIn.take 24
-  let txSec := txIn.drop 24
+  -- The recorded receipt's gas: intrinsic gas (21,000 and the call data's) plus the call's
+  -- `Weth9Tx.transferGas` (`Weth9.transfer_of_gas`, both balance slots cold), and the
+  -- transaction's limit leaves the call exactly that.
+  let gasUsed ← liftExcept (hexNat (← liftExcept (getStr j ["receipt", "gasUsed"])))
+  let gasLimit ← liftExcept (hexNat (← liftExcept (getStr j ["tx", "gas"])))
+  unless gasUsed = 21000 + calldataGas input + Weth9Tx.transferGas do
+    throw s!"the receipt's gas used {gasUsed} is not 21000 + {calldataGas input} + {Weth9Tx.transferGas}"
+  unless gasLimit - (21000 + calldataGas input) = Weth9Tx.transferGas do
+    throw s!"the transaction leaves its call {gasLimit - (21000 + calldataGas input)} gas, not {Weth9Tx.transferGas}"
+  IO.println s!"gas: receipt {gasUsed} = 21000 + {calldataGas input} call data + {Weth9Tx.transferGas} transfer"
+  let txPub := txIn.take 28
+  let txSec := txIn.drop 28
   let ct := Weth9Tx.fixTx
   IO.FS.writeBinFile s!"{outDir}/weth9_tx.pub" (bytesOf txPub)
   IO.FS.writeBinFile s!"{outDir}/weth9_tx.sec" (bytesOf txSec)
   IO.println s!"transfer as one circuit: circuit words {ct.numWords}, rows {ct.andRows.length}, private inputs {txSec.length}"
-  TrieCall.emitCalls outDir "weth9_tx" ct (24 + txSec.length)
+  TrieCall.emitCalls outDir "weth9_tx" ct (28 + txSec.length)
   -- The transaction as a step program of the recursive cycle (`Weth9Cycle.txStep`): its rows as
   -- `WPRG` with the state root out at word 4, and the input words of eight transfers of half an
   -- ether in sequence from the fixture's pre-state.

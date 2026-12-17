@@ -5,7 +5,8 @@
 //! at the keys the execution reads, and the token's account update), registered with the
 //! Ethereum state root as the cycle's state: a step starts at the root before (words 0-3), ends
 //! at the root after (words 4-7) and publishes the transfer's call value, caller, amount and
-//! recipient words (8-23). The circuit names no slot, so one registered program runs every
+//! recipient words (8-23) and the gas its call starts with (24-27), the gas `Weth9Tx.tx_root`
+//! states the call uses exactly 12,862 of. The circuit names no slot, so one registered program runs every
 //! transfer of its storage shape. `Weth9Cycle.transfers` states what a decided receipt means: a
 //! chain of that many transfers from the registered first state root to the receipt's state
 //! root, each a transfer in the sense of `Weth9Tx.tx_root`, with every transfer's call words
@@ -47,7 +48,7 @@ fn ports() -> Ports {
     Ports {
         state_in: (0..4).collect(),
         state_out: (4..8).collect(),
-        public: (8..24).collect(),
+        public: (8..28).collect(),
         fixed: vec![],
     }
 }
@@ -64,8 +65,8 @@ fn fold(name: &str, wprg: &[u8], chain: &[u8], copies: usize, blocks: usize) {
     let rows = WordBundle::from_wprg_bytes(
         WordBundleSpec {
             name: format!("weth9_{name}"),
-            pub_input_words: (0..24).collect(),
-            sec_input_words: (24..inputs).collect(),
+            pub_input_words: (0..28).collect(),
+            sec_input_words: (28..inputs).collect(),
             pub_output_words: vec![],
             muls: vec![],
         },
@@ -103,9 +104,9 @@ fn fold(name: &str, wprg: &[u8], chain: &[u8], copies: usize, blocks: usize) {
         let t = Instant::now();
         let mut witness = Vec::with_capacity(program.witness_words());
         for tx in block {
-            let (trace, _) = rows.evaluate(&tx[..24], &tx[24..]).expect("the transfer satisfies the rows");
+            let (trace, _) = rows.evaluate(&tx[..28], &tx[28..]).expect("the transfer satisfies the rows");
             witness.extend_from_slice(&trace.words);
-            digest = program.digest(digest, &tx[8..24], &tx[4..8]).expect("digest");
+            digest = program.digest(digest, &tx[8..28], &tx[4..8]).expect("digest");
         }
         let witness_time = t.elapsed();
         program.check(&state, &witness).expect("the step's traces are in the registered relation");
@@ -137,7 +138,7 @@ fn fold(name: &str, wprg: &[u8], chain: &[u8], copies: usize, blocks: usize) {
         t.elapsed(),
     );
     assert_eq!(accepted.state, last[4..8]);
-    assert_eq!(accepted.public, last[8..24]);
+    assert_eq!(accepted.public, last[8..28]);
     assert_eq!(accepted.digest, digest);
     // The receipt is for this many steps and no other.
     assert!(receiver.verify(count(blocks as u64 + 1), &receipt).is_err());

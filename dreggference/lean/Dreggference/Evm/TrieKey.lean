@@ -867,14 +867,16 @@ theorem updateBodyK_noPub (U : UpdateK) (pub : WVec 16) (kw : WVec 4) (st : WVec
   refine Sym.NoPub.bind (Sym.NoPub.of fun _ => rfl) fun _ => ?_
   exact Sym.NoPub.of fun _ => rfl
 
-/-- What an accepted keyed update says: an opened path at the key the words hold. -/
+/-- What an accepted keyed update says: an opened path at the key the words hold, and that
+neither value is zero. -/
 def UpdateConclK (w : Nat → BitVec 64) (pub : List WWord) (kw : WVec 4) : Prop :=
   ∃ P P' : Node, Wf true P ∧ P.isStub = false ∧
     rootOf P = wordBytes w ((pub.take 4).map (·.idx)) ∧
     P.get (keyNibs (wordBytes w kw.indices)) =
       some (some (rlpBytes (beBytes (PanZk.Zkvm.Word256.linsVal w (Sym.chunk pub 2))))) ∧
     P.storeAll [(keyNibs (wordBytes w kw.indices), PanZk.Zkvm.Word256.linsVal w (Sym.chunk pub 3))] = some P' ∧
-    rootOf P' = wordBytes w (((pub.drop 4).take 4).map (·.idx))
+    rootOf P' = wordBytes w (((pub.drop 4).take 4).map (·.idx)) ∧
+    PanZk.Zkvm.Word256.linsVal w (Sym.chunk pub 2) ≠ 0 ∧ PanZk.Zkvm.Word256.linsVal w (Sym.chunk pub 3) ≠ 0
 
 theorem key_split (bs : Raw) (hb : bs.length = 32) (shape : List (List Bool)) (hD : shape.length ≤ 64) :
     keyOf (levelsK bs 0 shape) ++ (keyNibs bs).drop shape.length = keyNibs bs := by
@@ -948,13 +950,20 @@ theorem updateBodyK_sound (w : Nat → BitVec 64) (U : UpdateK) (hU : U.ok = tru
     have hl := congrArg List.length this
     simp [beBytes, Jaune.U256.length_toBytes] at hl
     have := (hlenOk _ hL').1; omega
+  have hne0 : x.toNat ≠ 0 := by
+    intro h0
+    have := beBytes_toBytes x U.len (hlenOk _ hL).1 (hlenOk _ hL).2.1 hvo.zero hvo.lead
+    rw [h0] at this
+    have hl := congrArg List.length this
+    simp [beBytes, Jaune.U256.length_toBytes] at hl
+    have := (hlenOk _ hL).1; omega
   have hlv := levelsK_ok (wordBytes w kw.indices) 0 U.shape (fun ks hks => hsh ks hks)
   have hkey := key_split (wordBytes w kw.indices) hKB U.shape (by omega)
   generalize (st.words.headD default).idx = sb at hrp hrq
   generalize (keyNibs (wordBytes w kw.indices)).drop U.shape.length = p at hrp hrq hwf hkey
   refine ⟨build w sb 0 (levelsK (wordBytes w kw.indices) 0 U.shape) (leafNode p x.toNat),
     build w sb 0 (levelsK (wordBytes w kw.indices) 0 U.shape) (leafNode p x'.toNat),
-    wf_build w sb _ hwf _ 0 hlv, build_not_stub w sb 0 _ _ rfl, ?_, ?_, ?_, ?_⟩
+    wf_build w sb _ hwf _ 0 hlv, build_not_stub w sb 0 _ _ rfl, ?_, ?_, ?_, ?_, hxv ▸ hne0, hxv' ▸ hne⟩
   · unfold Digest at hrp; unfold rootOf
     rw [← hrp, wordBytes_vals, wordBytes_idx, WVec.vals, e1]
   · rw [hxv, ← hkey, get_build w _ _ _ _ 0 hlv]

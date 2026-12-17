@@ -382,10 +382,15 @@ fn weth9_transfer_state_access_with_keccak_calls() {
     );
 }
 
+fn input_bytes(fx: &serde_json::Value) -> Vec<u8> {
+    hex::decode(fx["tx"]["input"].as_str().unwrap().trim_start_matches("0x")).expect("hex")
+}
+
 /// The recorded transfer as one statement (`Dreggference.Evm.Weth9Tx.fixTx`, `fixTx_root`): one
 /// circuit holding the execution path, both storage writes on the recorded storage trie and the
-/// token's account update, whose public words are the state root before and after and the four
-/// call words. The test checks the call words against the recorded transaction, that the
+/// token's account update, whose public words are the state root before and after, the four
+/// call words and the gas the call starts with; the test also checks the receipt's gas against
+/// the intrinsic gas and the 12,862 `tx_root` states the call uses. The test checks the call words against the recorded transaction, that the
 /// storage roots the witness chains through start at the fixture's pre-state storage root and end
 /// at its post-state storage root, and proves and verifies the circuit with its Keccak
 /// permutations as calls.
@@ -393,7 +398,7 @@ fn weth9_transfer_state_access_with_keccak_calls() {
 fn weth9_transfer_as_one_statement() {
     let words = le_words(include_bytes!("../artifacts/evm/weth9_tx.pub"));
     let sec = le_words(include_bytes!("../artifacts/evm/weth9_tx.sec"));
-    assert_eq!(words.len(), 24);
+    assert_eq!(words.len(), 28);
     let fx: serde_json::Value = serde_json::from_str(FIXTURE).expect("fixture json");
     // Public words 8-23 are the call value, caller, amount and recipient words.
     let exec = pub_words();
@@ -404,12 +409,20 @@ fn weth9_transfer_as_one_statement() {
     assert_eq!(sec[0..36], exec[16..52]);
     assert_eq!(digest_bytes(&sec, 9), hex32(fx["pre"]["storageHash"].as_str().unwrap()));
     assert_eq!(digest_bytes(&sec, 11), hex32(fx["post"]["storageHash"].as_str().unwrap()));
+    // Public words 24-27: the gas the call starts with, which the recorded transaction left it
+    // (its limit 34,494 less 21,632 of intrinsic gas): exactly what `tx_root` says the call uses.
+    assert_eq!(words[24..28], [12_862, 0, 0, 0]);
+    let limit = u64::from_str_radix(fx["tx"]["gas"].as_str().unwrap().trim_start_matches("0x"), 16).unwrap();
+    let used = u64::from_str_radix(fx["receipt"]["gasUsed"].as_str().unwrap().trim_start_matches("0x"), 16).unwrap();
+    let call_data: u64 = input_bytes(&fx).iter().map(|&b| if b == 0 { 4 } else { 16 }).sum();
+    assert_eq!(used, 21_000 + call_data + words[24]);
+    assert_eq!(limit - (21_000 + call_data), words[24]);
     prove_calls(
         "transfer_as_one_statement",
         include_bytes!("../artifacts/evm/weth9_tx.slcl"),
         include_bytes!("../artifacts/evm/weth9_tx.run"),
         &words,
         &sec,
-        24,
+        28,
     );
 }
