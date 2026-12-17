@@ -1,7 +1,8 @@
 //! Regenerate the public clock packets from a stopped Run10 ledger.
 //! Usage: run10-headers --extract RUN_DIRECTORY --file NEW_OUTPUT --cert FROZEN_CERT
 //! LDB names RocksDB's ldb executable. Only public header evidence is emitted.
-//! Independent prior and voter are the same test pins as public_agent/chain.py.
+//! The slot-2 BlockId (PRIOR) and the voter in research/deployment/pins.json are test pins,
+//! held independently of the packets. The committed output is research/bank/run10-headers.json.gz.
 use checkpoint_relay::{bank, footer};
 use flate2::{write::GzEncoder, Compression};
 use serde_json::{json, Value};
@@ -123,8 +124,7 @@ mod tests {
     #[test]
     fn fast_certificates_name_the_previous_block() {
         let packets: Vec<Value> = serde_json::from_reader(flate2::read::GzDecoder::new(
-            &include_bytes!("../../../panzk/research/public_agent/fixtures/run10-headers.json.gz")
-                [..],
+            &include_bytes!("../../research/bank/run10-headers.json.gz")[..],
         ))
         .unwrap();
         assert_eq!(packets.len(), 11);

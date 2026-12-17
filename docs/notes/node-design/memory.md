@@ -11,12 +11,13 @@ decision. A returning member updates an old opening against the current
 head. A member who also lost the receipt needs an encrypted backup and
 independent key recovery. Show each guarantee and its expiry separately.
 
-The [public observer](../public-agent.md) already resumes a historical
+The Run10 public observer, a Python research program since retired,
+resumed a historical
 subscription from a 1,305-byte checkpoint, an independently trusted digest
 and one signed packet, given the registered verifier and policy. A new
 operator can propose the next answers. Publishing them once requires a
-shared ordering authority with rollback protection. Today the experiment
-uses local SQLite. A future recursive history
+shared ordering authority with rollback protection. That experiment
+used local SQLite. A future recursive history
 could shorten the evidence a joining reader checks. The reader still needs
 an independent current head and the actual response bytes.
 
@@ -24,7 +25,7 @@ an independent current head and the actual response bytes.
 
 The [retention experiment](../receipt-retention.md) tests recovery using
 the subscribers' receipts. Instead, derive a common download from the
-[ledger](../../../panzk/research/public_agent/ledger.py) geometry. Cover
+geometry of the [receipt history](../../../consensus/src/bin/receipt_retention/history.rs). Cover
 **every position already answered at the opening checkpoint**. For each,
 compare its old and final sibling intervals. Collect the final hashes of
 new or changed siblings once per interval, using the signed-off final

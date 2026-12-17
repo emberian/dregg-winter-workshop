@@ -25,18 +25,16 @@ to “free”. Independently a worker has already processed one paid group of
 projections preparing the sky map. A asks the dashboard whether anything
 happened and whether to pay again.
 
-The [publication store](../../../panzk/research/public_agent/publication.py)
+The local SQLite publication store used here
 remembers the immediate predecessor. An immediate exact retry by A
 distinguishes `retry` from `conflict`. Add **one intervening clear**.
 Both histories now produce `conflict`, revision two, identical bytes and
 the original digest. The reply archived atomically at ID 7 still identifies
 the winner. A reader trusts the local store and the calendar writer here.
-A digest of “free” alone cannot authenticate either answer. The workshop
-[watcher](../../../panzk/research/public_agent/watch.py) has its own
-record validation rules.
+A digest of “free” alone cannot authenticate either answer.
 
 Cross those histories with two authenticated settlement observations.
-The [lease model](../../../scripts/compute-recovery-model) says settle
+The [lease model](../compute-recovery-model.md) says settle
 two quote units at zero spent ticks and recover at one. Both decisions
 occur with either winner. The exercise runs actual local SQLite operations
 on illustrative calendar bytes and feeds observations to the existing

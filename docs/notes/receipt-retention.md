@@ -28,7 +28,7 @@ recover its own receipt. Storage and communication have different costs.
 
 ## What gets shared
 
-The [original example](public-agent.md) concerns subscriber 7. We issued
+The original example concerned the subscriber at index 7. We issued
 the same Run10 public observation for 16 fresh random audience identifiers,
 reserving slots 1 and 15. The random identifiers avoid reconstructing the
 entire archive from predictable indices and a repeated answer. At issuance
@@ -62,13 +62,14 @@ receipt and checks the whole opening against the new root.
 ## What runs
 
 Use existing Run10 evidence and an independently chosen frozen-cert
-verifier. Supply the public-agent evidence directory with its registration
-and expiry packets. Set `BANK_XOF` if the trusted bank-xof executable is
+verifier. Supply the Run10 evidence directory with its registration
+and expiry packets, the same `PUBLIC_AGENT_FIXTURES` directory the
+[route check](consensus-wave.md) reads. Set `BANK_XOF` if the trusted bank-xof executable is
 outside its usual release directory. The gate uses Rust and Lean and
 builds offline. Supply a fresh output directory or omit the last argument.
 
 ```sh
-scripts/check-retention "$PUBLIC_AGENT_FIXTURES" "$PUBLIC_AGENT_CERT" NEW_OUTPUT
+scripts/check-retention "$PUBLIC_AGENT_FIXTURES" "$FROZEN_CERT" NEW_OUTPUT
 ```
 
 The [runner](../../consensus/src/bin/receipt-retention.rs) uses the
@@ -87,7 +88,7 @@ Each fill verifies a pending opening and replaces that leaf while
 updating any remaining pending sibling. Only hashes derivable
 from the outgoing reply and previously retained material can be offered.
 For each candidate and forwarding schedule it runs the generated
-[receipt activity](../../panzk/research/public_agent/ReceiptActivity.lean).
+[receipt activity](../../consensus/compiler/ReceiptActivity.lean).
 The normal path invokes the existing graft operation. The repair path
 tries a changed sibling in each possible position, then validates the
 whole opening. The [reader](../../consensus/src/bin/receipt_retention/activity.rs) passes
