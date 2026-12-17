@@ -6,13 +6,28 @@ import PanZk.Zkvm.WordCompile
 /-! # Induction for recursive trees of a registered program
 
 One construction: a leaf key (Base), a Step key that verifies one child
-and two Join keys that verify two, a five-word size, line folds carrying
-one claim per receipt, a registered step program and a registered join
-program. The two Join keys apply the same join program and differ in how
-they open their children (`Opening`): one verifies each child's own
+and two Join keys that verify several, a five-word size, line folds
+carrying one claim per receipt, a registered step program and a registered
+join program. The two Join keys apply the same join program and differ in
+how they open their children (`Opening`): one verifies each child's own
 opening, so its children are closed receipts anyone may hold; the other
-verifies one opening of both children's committed tables, which only a
-prover that still holds those tables can produce. Everything here is quantified over the step relation `R`, the
+verifies one opening of all its children's committed tables, which only a
+prover that still holds those tables can produce.
+
+The arity of a Join is data of the registration, as its kind is:
+`Keys.fan o` is the number of children of the Join key with opening `o`.
+A Join of `n` children proves in one node a left comb (`Comb`) of `n - 1`
+applications of the same binary join program: the first joins children
+one and two, each later one joins the previous result with the next child.
+Its size counts the `n - 1` Join nodes of the binary tree it stands for,
+so the extracted `Log` is the nested binary `Log.join` and `Run`, `J` and
+`G` stay binary. Its line fold (`Fan`) verifies the `n` children in order
+and merges their results in `n - 1` more folds: `3n - 1` coins. Every
+theorem below holds for every arity; the Rust keys register two children
+over closed receipts, and four for the shared-opening key is a value of
+`fan`, not a new construction.
+
+Everything here is quantified over the step relation `R`, the
 join relation `J`, the digest functions `H` and `G`, the keys, the prover
 strategy and the size. `Relation c ports` is the relation of a registered
 word circuit, and `reaches` at those relations is the statement a
@@ -64,13 +79,13 @@ def JoinRelation (c : WordCircuit) (p : Ports) (l r x t : List Word) : Prop :=
 
 /-! ## Keys and the terminal claim -/
 
-/-- How a Join key opens its two children. -/
+/-- How a Join key opens its children. -/
 inductive Opening where
   /-- Each child is a closed receipt: the Join verifies the child's own
       opening, as a Step does. -/
   | closed
-  /-- Neither child was opened: the Join verifies one opening of the two
-      committed tables, made by a prover that holds both. -/
+  /-- No child was opened: the Join verifies one opening of all the
+      committed tables, made by a prover that holds them all. -/
   | shared
   deriving DecidableEq
 
@@ -123,6 +138,10 @@ structure Keys (ι : Type) where
   later : Maps ι
   merge : Maps ι
   pooled : Maps ι
+  /-- The number of children of the Join key with each opening. A Join
+      applies the join program at least once (`Comb`), so under `Residual`
+      a key registered with fewer than two children accepts no shell. -/
+  fan : Opening → Nat
   zero : first.weight (fun _ => 0) = 0
 
 def Keys.digest (k : Keys ι) (κ : Kind) : Digest := κ.pick k.base k.step k.join k.shared
@@ -215,43 +234,6 @@ theorem unwind (h : Link k play past b t κ a out x w c)
   rw [h.leaf,Step.valid,hw,hc] at leaf
   exact ⟨fun hh => clean (.inl (.inl hh)),valid.1,leaf⟩
 
-/-- Five cuts per Join: the left child's projection and fold, the right
-    child's, and one fold of the two results. The last fold takes two
-    carried claims, so its gate has no projection row: `Rows` is used at
-    `weight := mR.val`, `correction := 0`, where that row is `0 = 0`. -/
-structure Fork (k : Keys ι) (play : Play ι) (past : List E) (bL tL bR tR t3 : E)
-    (κL κR : Kind) (aL aR out : Carry ι) (xL xR : ι → E) (wL cL wR cR : E) : Prop where
-  parts : ∃ (mL mR : Carry ι) (q : List E) (size : q.length = 80) (h : Nat → E) (s : E),
-    Link k play past bL tL κL aL mL xL wL cL ∧
-    Link k play (tL :: bL :: past) bR tR κR aR mR xR wR cR ∧
-    Rows mL mR out mR.val 0 t3 q h s ∧
-    play (tR :: bR :: tL :: bL :: past).reverse = .fold mL mR ⟨q⟩ size
-
-theorem unfork {bL tL bR tR t3 : E} {κL κR : Kind} {aL aR : Carry ι}
-    {xL xR : ι → E} {wL cL wR cR : E}
-    (h : Fork k play past bL tL bR tR t3 κL κR aL aR out xL xR wL cL wR cR)
-    (clean : ¬Leak budget play k.maps (t3 :: tR :: bR :: tL :: bL :: past))
-    (final : out.Holds k.maps) :
-    ¬Leak budget play k.maps past ∧ aL.Holds k.maps ∧ aR.Holds k.maps ∧
-    wL = (k.of κL).weight xL ∧ cL = (k.of κL).correction xL ∧
-    wR = (k.of κR).weight xR ∧ cR = (k.of κR).correction xR := by
-  obtain ⟨mL,mR,q,size,hor,s,left,right,rows,fold⟩ := h.parts
-  obtain ⟨_,merged⟩ := rows.correct
-  have valid : (play (tR :: bR :: tL :: bL :: past).reverse).valid k.maps := by
-    apply Classical.byContradiction
-    intro bad
-    apply clean
-    right
-    refine ⟨⟨?_,bad⟩,?_⟩
-    · rw [fold,Step.cost]
-      simp [budget]
-    · rw [fold,Step.out,← merged]
-      exact final
-  rw [fold,Step.valid] at valid
-  obtain ⟨c2,hR,wr,cr⟩ := unwind right (fun hh => clean (.inl hh)) valid.2
-  obtain ⟨c3,hL,wl,cl⟩ := unwind left c2 valid.1
-  exact ⟨c3,hL,hR,wl,cl,wr,cr⟩
-
 theorem Leak.append {n : Nat} {budget : Nat → Nat} {play : Strategy ι n} {m : Maps ι}
     {past : List E} (pre : List E) (h : Leak budget play m past) :
     Leak budget play m (pre ++ past) := by
@@ -259,9 +241,9 @@ theorem Leak.append {n : Nat} {budget : Nat → Nat} {play : Strategy ι n} {m :
   | nil => exact h
   | cons t pre ih => exact .inl ih
 
-#assert_std_axioms unwind unfork
+#assert_std_axioms unwind Leak.append
 
-/-! ## Statements, digests and executions -/
+/-! ## The children of a Join -/
 
 abbrev Hash := Fin 4 → Word
 
@@ -271,6 +253,200 @@ structure Frame where
   state : List Word
   pub : List Word
   digest : Hash
+
+/-- One child of a Join as the Join sees it: the coins of the child's own
+    subtree, its kind, statement, size and carried claim, the fresh point
+    with the two proposed static answers, and the two coins of its link
+    (`b`, then `t`). -/
+structure Child (ι : Type) where
+  coins : List E
+  kind : Kind
+  frame : Frame
+  count : Counter
+  carry : Carry ι
+  x : ι → E
+  w : E
+  c : E
+  b : E
+  t : E
+
+/-- The tape below the coins of a Join of children `cs`: each child's
+    subtree coins on top of those of every child before it. -/
+def stacked (before : List E) : List (Child ι) → List E
+  | [] => before
+  | c :: cs => stacked (c.coins ++ before) cs
+
+/-- Each child with the tape its shell is on: its own subtree coins
+    followed by those of every child before it, newest first. -/
+def placed (before : List E) : List (Child ι) → List (List E × Child ι)
+  | [] => []
+  | c :: cs => (c.coins ++ before, c) :: placed (c.coins ++ before) cs
+
+/-- The tape after the links of `cs` played in order from `past`: each
+    child's two coins on top of the previous child's. -/
+def drawn (past : List E) : List (Child ι) → List E
+  | [] => past
+  | c :: cs => drawn (c.t :: c.b :: past) cs
+
+theorem stacked_suffix (before : List E) (cs : List (Child ι)) :
+    ∃ pre, stacked before cs = pre ++ before := by
+  induction cs generalizing before with
+  | nil => exact ⟨[], rfl⟩
+  | cons c cs ih =>
+    obtain ⟨pre, h⟩ := ih (c.coins ++ before)
+    exact ⟨pre ++ c.coins, by simp [stacked, h]⟩
+
+theorem placed_suffix {before : List E} {cs : List (Child ι)} {q : List E × Child ι}
+    (mem : q ∈ placed before cs) : ∃ pre, stacked before cs = pre ++ q.1 := by
+  induction cs generalizing before with
+  | nil => simp [placed] at mem
+  | cons c cs ih =>
+    simp only [placed, List.mem_cons] at mem
+    rcases mem with rfl | mem
+    · exact stacked_suffix _ cs
+    · exact ih mem
+
+theorem placed_mem {before : List E} {cs : List (Child ι)} {q : List E × Child ι}
+    (mem : q ∈ placed before cs) : q.2 ∈ cs := by
+  induction cs generalizing before with
+  | nil => simp [placed] at mem
+  | cons c cs ih =>
+    simp only [placed, List.mem_cons] at mem
+    rcases mem with rfl | mem
+    · exact List.mem_cons_self
+    · exact List.mem_cons_of_mem _ (ih mem)
+
+theorem mem_placed {before : List E} {cs : List (Child ι)} {c : Child ι} (mem : c ∈ cs) :
+    ∃ tape, (tape, c) ∈ placed before cs := by
+  induction cs generalizing before with
+  | nil => simp at mem
+  | cons d cs ih =>
+    rcases List.mem_cons.mp mem with rfl | mem
+    · exact ⟨_, List.mem_cons_self⟩
+    · obtain ⟨tape, h⟩ := ih (before := d.coins ++ before) mem
+      exact ⟨tape, List.mem_cons_of_mem _ h⟩
+
+theorem drawn_length (past : List E) (cs : List (Child ι)) :
+    (drawn past cs).length = past.length + 2 * cs.length := by
+  induction cs generalizing past with
+  | nil => rfl
+  | cons c cs ih => simp only [drawn, ih, List.length_cons]; omega
+
+/-- The links of a Join's children in order: each child is verified on the
+    tape after the two coins of every child before it. `ms` are the
+    results. -/
+inductive Links (k : Keys ι) (play : Play ι) :
+    List E → List (Child ι) → List (Carry ι) → Prop where
+  | nil {past : List E} : Links k play past [] []
+  | cons {past : List E} {c : Child ι} {cs : List (Child ι)} {m : Carry ι}
+      {ms : List (Carry ι)} :
+      Link k play past c.b c.t c.kind c.carry m c.x c.w c.c →
+      Links k play (c.t :: c.b :: past) cs ms → Links k play past (c :: cs) (m :: ms)
+
+/-- The merges of a Join: the running result `r` folded with each later
+    result in order, one coin each, ending in `out`. A merge takes two
+    carried claims, so its gate has no projection row: `Rows` is used at
+    `weight := m.val`, `correction := 0`, where that row is `0 = 0`. -/
+inductive Merges (play : Play ι) :
+    List E → Carry ι → List (Carry ι) → List E → Carry ι → Prop where
+  | nil {tape : List E} {r : Carry ι} : Merges play tape r [] [] r
+  | cons {tape : List E} {r m next out : Carry ι} {ms : List (Carry ι)} {s : E} {ss : List E}
+      (q : List E) (size : q.length = 80) (h : Nat → E) (sc : E) :
+      Rows r m next m.val 0 s q h sc → play tape.reverse = .fold r m ⟨q⟩ size →
+      Merges play (s :: tape) next ms ss out → Merges play tape r (m :: ms) (s :: ss) out
+
+/-- The line fold of a Join of children `cs` over the tape `past`: the
+    links of the children in order, then the merges of their results with
+    the coins `ss`, ending in `out`. The node's tape is
+    `ss.reverse ++ drawn past cs`: two coins per child and one per merge,
+    `3n - 1` for `n` children (`Fan.count`). With two children this is one
+    link from `past`, one from the tape after the first child's two coins
+    and one fold of the two results: five coins. -/
+def Fan (k : Keys ι) (play : Play ι) (past : List E) (cs : List (Child ι)) (ss : List E)
+    (out : Carry ι) : Prop :=
+  ∃ m ms, Links k play past cs (m :: ms) ∧ Merges play (drawn past cs) m ms ss out
+
+theorem Links.length {past : List E} {cs : List (Child ι)} {ms : List (Carry ι)}
+    (h : Links k play past cs ms) : ms.length = cs.length := by
+  induction h with
+  | nil => rfl
+  | cons _ _ ih => simp [ih]
+
+theorem Merges.length {tape : List E} {r out : Carry ι} {ms : List (Carry ι)} {ss : List E}
+    (h : Merges play tape r ms ss out) : ss.length = ms.length := by
+  induction h with
+  | nil => rfl
+  | cons _ _ _ _ _ _ _ ih => simp [ih]
+
+theorem Fan.count {cs : List (Child ι)} {ss : List E} (h : Fan k play past cs ss out) :
+    ss.length + 1 = cs.length := by
+  obtain ⟨m, ms, links, merges⟩ := h
+  rw [← links.length, merges.length]
+  rfl
+
+theorem Links.holds {past : List E} {cs : List (Child ι)} {ms : List (Carry ι)}
+    (h : Links k play past cs ms) :
+    ¬Leak budget play k.maps (drawn past cs) → (∀ m ∈ ms, m.Holds k.maps) →
+    ¬Leak budget play k.maps past ∧ ∀ c ∈ cs, c.carry.Holds k.maps ∧
+      c.w = (k.of c.kind).weight c.x ∧ c.c = (k.of c.kind).correction c.x := by
+  induction h with
+  | nil => intro clean _; exact ⟨clean, by simp⟩
+  | @cons past c cs m ms link _ ih =>
+    intro clean final
+    obtain ⟨below, rest⟩ := ih clean (fun x hx => final x (List.mem_cons_of_mem _ hx))
+    obtain ⟨ok, holds, hw, hc⟩ := unwind link below (final m List.mem_cons_self)
+    refine ⟨ok, fun d hd => ?_⟩
+    rcases List.mem_cons.mp hd with rfl | hd
+    · exact ⟨holds, hw, hc⟩
+    · exact rest d hd
+
+theorem Merges.holds {tape : List E} {r out : Carry ι} {ms : List (Carry ι)} {ss : List E}
+    (h : Merges play tape r ms ss out) :
+    ¬Leak budget play k.maps (ss.reverse ++ tape) → out.Holds k.maps →
+    ¬Leak budget play k.maps tape ∧ r.Holds k.maps ∧ ∀ m ∈ ms, m.Holds k.maps := by
+  induction h with
+  | nil => intro clean final; exact ⟨by simpa using clean, final, by simp⟩
+  | @cons tape r m next out ms s ss q size hor sc rows fold _ ih =>
+    intro clean final
+    simp only [List.reverse_cons, List.append_assoc, List.singleton_append] at clean
+    obtain ⟨above, holds, rest⟩ := ih clean final
+    obtain ⟨_, merged⟩ := rows.correct
+    have valid : (play tape.reverse).valid k.maps := by
+      apply Classical.byContradiction
+      intro bad
+      apply above
+      right
+      refine ⟨⟨?_, bad⟩, ?_⟩
+      · rw [fold, Step.cost]
+        simp [budget]
+      · rw [fold, Step.out, ← merged]
+        exact holds
+    rw [fold, Step.valid] at valid
+    refine ⟨fun hh => above (.inl hh), valid.1, fun x hx => ?_⟩
+    rcases List.mem_cons.mp hx with rfl | hx
+    · exact valid.2
+    · exact rest x hx
+
+/-- A Join's line fold, a true final claim and no fold failure on the
+    node's tape leave no fold failure below the node's coins, and for every
+    child a true carried claim and the two exact static answers of its
+    kind. With two children this is `unwind` twice under one merge. -/
+theorem unfan {cs : List (Child ι)} {ss : List E} (h : Fan k play past cs ss out)
+    (clean : ¬Leak budget play k.maps (ss.reverse ++ drawn past cs))
+    (final : out.Holds k.maps) :
+    ¬Leak budget play k.maps past ∧ ∀ c ∈ cs, c.carry.Holds k.maps ∧
+      c.w = (k.of c.kind).weight c.x ∧ c.c = (k.of c.kind).correction c.x := by
+  obtain ⟨m, ms, links, merges⟩ := h
+  obtain ⟨below, first, rest⟩ := merges.holds clean final
+  refine links.holds below fun x hx => ?_
+  rcases List.mem_cons.mp hx with rfl | hx
+  · exact first
+  · exact rest x hx
+
+#assert_std_axioms stacked_suffix placed_suffix placed_mem mem_placed drawn_length
+#assert_std_axioms Links.length Merges.length Fan.count Links.holds Merges.holds unfan
+
+/-! ## Statements, digests and executions -/
 
 /-- One step of the digest: previous digest, published words, new state.
     The Rust chain of one-block TurboSHAKE12 is one such function. Only its
@@ -455,31 +631,124 @@ theorem Log.inj (H : Compress) (G : Combine) (u : Log) :
 
 #assert_std_axioms Run.mono Run.chain Log.inj
 
+/-! ## The comb of a Join -/
+
+/-- `Comb J G gs f`: the frames `gs`, in order, joined into `f` by a left
+    comb of applications of the join relation `J` and digest `G`: the first
+    application joins the first two frames, each later one joins the
+    previous result (its state and digest) with the next frame. The states,
+    published words and digests of the intermediate results are
+    existential, and `f.pub` is the last application's. A comb has at least
+    two frames (`Comb.two_le`); on two it is one application
+    (`Comb.pair_iff`). -/
+inductive Comb (J : List Word → List Word → List Word → List Word → Prop) (G : Combine) :
+    List Frame → Frame → Prop where
+  | last {l r f : Frame} : J l.state r.state f.pub f.state →
+      G l.digest r.digest f.pub f.state = f.digest → Comb J G [l, r] f
+  | next {l r f : Frame} {gs : List Frame} {s x : List Word} {d : Hash} :
+      J l.state r.state x s → G l.digest r.digest x s = d →
+      Comb J G (⟨s, x, d⟩ :: gs) f → Comb J G (l :: r :: gs) f
+
+section Comb
+variable {R : List Word → List Word → List Word → Prop}
+  {J : List Word → List Word → List Word → List Word → Prop} {H : Compress} {G : Combine}
+
+theorem Comb.two_le {gs : List Frame} {f : Frame} (h : Comb J G gs f) : 2 ≤ gs.length := by
+  cases h <;> simp
+
+theorem Comb.pair_iff {l r f : Frame} :
+    Comb J G [l, r] f ↔
+      J l.state r.state f.pub f.state ∧ G l.digest r.digest f.pub f.state = f.digest := by
+  constructor
+  · intro h
+    cases h with
+    | last hj hg => exact ⟨hj, hg⟩
+    | next _ _ tail => exact absurd tail.two_le (by simp)
+  · rintro ⟨hj, hg⟩
+    exact .last hj hg
+
+theorem Comb.inv {l r f : Frame} {gs : List Frame} (h : Comb J G (l :: r :: gs) f) :
+    (gs = [] ∧ J l.state r.state f.pub f.state ∧
+      G l.digest r.digest f.pub f.state = f.digest) ∨
+    ∃ s x d, J l.state r.state x s ∧ G l.digest r.digest x s = d ∧
+      Comb J G (⟨s, x, d⟩ :: gs) f := by
+  cases h with
+  | last hj hg => exact .inl ⟨rfl, hj, hg⟩
+  | next hj hg tail => exact .inr ⟨_, _, _, hj, hg, tail⟩
+
+/-- A comb whose first frame is reached by the log `l0` and whose other
+    frames are children reached by logs of their sizes is reached by the
+    nested binary `Log.join` of those logs, of size `l0.size` plus the
+    children's sizes plus one per application. -/
+theorem Comb.logs {s : List Word} {f : Frame} (rest : List (Child ι)) :
+    ∀ (r : Frame) (l0 : Log), Comb J G (r :: rest.map Child.frame) f →
+    Run R J s l0 r.state → l0.digest H G = r.digest →
+    (∀ c ∈ rest, ∃ log : Log, log.size = value c.count ∧ Run R J s log c.frame.state ∧
+      log.digest H G = c.frame.digest) →
+    ∃ log : Log, log.size = l0.size + (rest.map fun c => value c.count).sum + rest.length ∧
+      Run R J s log f.state ∧ log.digest H G = f.digest := by
+  induction rest with
+  | nil => intro r l0 comb; exact absurd comb.two_le (by simp)
+  | cons c rest ih =>
+    intro r l0 comb run0 dig0 kids
+    obtain ⟨lc, nc, runc, digc⟩ := kids c List.mem_cons_self
+    rcases Comb.inv comb with ⟨none, hj, hg⟩ | ⟨s', x, d, hj, hg, tail⟩
+    · have empty : rest = [] := List.map_eq_nil_iff.mp none
+      subst empty
+      refine ⟨.join l0 lc f.pub f.state, by simp [Log.size, nc], .join run0 runc hj, ?_⟩
+      simp only [Log.digest, dig0, digc]
+      exact hg
+    · obtain ⟨log, n, run, dig⟩ := ih ⟨s', x, d⟩ (.join l0 lc x s') tail (.join run0 runc hj)
+        (by simp only [Log.digest, dig0, digc]; exact hg)
+        (fun c' hc' => kids c' (List.mem_cons_of_mem _ hc'))
+      refine ⟨log, ?_, run, dig⟩
+      rw [n]
+      simp [Log.size, nc]
+      omega
+
+end Comb
+
+#assert_std_axioms Comb.two_le Comb.pair_iff Comb.inv Comb.logs
+
 /-! ## The residual assumption and the induction -/
+
+/-- The arguments `Experiment.pending` takes of one child: the tape of its
+    shell, its key digest, statement, size and carry, the fresh point and
+    the proposed static answers. -/
+structure Pending (ι : Type) where
+  tape : List E
+  key : Digest
+  frame : Frame
+  count : Counter
+  carry : Carry ι
+  x : ι → E
+  w : E
+  c : E
+
+/-- What a Join's verifier equations take of a child on the tape `q.1`. -/
+def Child.pending (k : Keys ι) (q : List E × Child ι) : Pending ι :=
+  ⟨q.1, k.digest q.2.kind, q.2.frame, q.2.count, q.2.carry, q.2.x, q.2.w, q.2.c⟩
 
 /-- A family of proof experiments under one fixed registration. `A` indexes
     the retained public anchor and `start` is the registered first state.
     The reverse tape identifying each shell is part of the extraction
     experiment, not an independently selectable string after the verifier
     has accepted: it is one linear order of the fold coins of the whole
-    tree, each child's coins before its parent's and a left subtree before
-    a right one. Pending means the compiled verifier's proof-dependent
-    equations with proposed static answers. It does not include an
-    external acceptance flag. -/
+    tree, each child's coins before its parent's and the subtrees of a
+    Join's children in their order. Pending means the compiled verifier's
+    proof-dependent equations with proposed static answers. It does not
+    include an external acceptance flag. -/
 structure Experiment (A : Type) (ι : Type) where
   start : A → List Word
   sfq : A → Prop
   shell : List E → Digest → A → Frame → Counter → Carry ι → Prop
   pending : List E → Digest → A → Frame → Counter → Carry ι → (ι → E) → E → E → Prop
-  /-- The two children of a shared-opening Join together: the
-      proof-dependent equations of both child verifiers without their
-      openings, and the one opening of the two committed tables at the
-      claims those leave, with proposed static answers for each child.
-      In order: the left and right tapes, the two key digests, the anchor,
-      the two statements, sizes and carries, the two fresh points, and the
-      left and right static answers. -/
-  pooled : List E → List E → Digest → Digest → A → Frame → Frame → Counter → Counter →
-    Carry ι → Carry ι → (ι → E) → (ι → E) → E → E → E → E → Prop
+  /-- The children of a shared-opening Join together: the equations of
+      every child verifier without its opening, and the one opening of all
+      the committed tables at the claims those leave, with proposed static
+      answers for each child. Every child in order, with the arguments
+      `pending` would take of it, then the anchor. -/
+  pooled : List (Pending ι) → A → Prop
 
 variable {A : Type}
 
@@ -508,38 +777,40 @@ variable {A : Type}
       of the size and kind gate, `line_gate.rs` lowering `LineFold.Rows`, the
       in-circuit child verifier emitters, knowledge soundness of the Slab
       proof under the Step key, and Fiat–Shamir.
-    * `join`: an accepted Join shell exposes two child statements, the fold
-      equations of `Fork`, size `left + right + 1`, the registered relation
-      `J`, the digest equation, and both child verifiers' proof-dependent
-      equations. The right child's coins are `pr`, after the left child's
-      `pl`. Discharged by: the same parties as `step`, with
-      `CycleWork.join_sound` (`J` of the left state followed by the right,
-      `G := joinDigest`) in place of `CycleWork.step_one`. Both children
-      are shells of the Join's own anchor `a`: over an anchor graph this is
-      the equality of the two children's anchor words that the Join key
-      registers (`cycle::one_anchor`, lowering of a Rust emitter,
-      unproved), so a tree has one anchor and a receiver evaluates its
-      queries once.
+    * `join`: an accepted Join shell over closed receipts exposes
+      `k.fan .closed` children (`Child`) in order, their subtree coins
+      stacked below the node's own (`stacked`, `drawn`), the line fold
+      `Fan` of their links and merges, size the sum of the children's sizes
+      plus one per application of the join program, the comb `Comb` of the
+      children's frames into the statement, and every child verifier's
+      proof-dependent equations, each on its own tape (`placed`).
+      Discharged by: the same parties as `step` for each child's link, the
+      size and kind gate and the child verifiers, `line_gate.rs` lowering
+      `LineFold.Rows` for every link and merge, and for `Comb` the join
+      rows of the work template applied `n - 1` times in one node
+      (`Dsig.Sheetpan.Work`), not yet lowered for more than one
+      application; for one application, `CycleWork.join_sound` (`J` of the
+      left state followed by the right, `G := joinDigest`).
     * `shared`: an accepted shared-opening Join shell exposes the same as
-      `join`, except that its children's equations hold only together, as
-      `pooled`: neither child has an opening of its own. Discharged by: the
-      same parties as `join`, with the in-circuit verifier of one opening
-      of both roots (`dsig_binfield::pcs::forest`; not yet lowered to rows)
-      in place of the two opening verifiers.
+      `join` for `k.fan .shared` children, except that their equations hold
+      only together, as `pooled`: no child has an opening of its own.
+      Discharged by: the same parties as `join`, with the in-circuit
+      verifier of one opening of all the roots (`dsig_binfield::pcs::forest`;
+      not yet lowered to rows) in place of the children's opening verifiers.
     * `resolve`: a child's proof-dependent equations together with the two
       exact static answers are a full acceptance of the child. This is the
       completeness direction of the split of the child verifier into a
       proof-dependent part and the registered polynomial `Maps::at`.
       Discharged by: the correspondence between `Query::evaluate_at` and
       the in-circuit weight and correction ports.
-    * `resolve2`: the pooled equations of two children together with the
-      exact static answers of both are a full acceptance of each. Discharged
-      by: the same correspondence for each child, and knowledge soundness of
-      the one opening of the two tables: `ForestRound.round_bound` for the
-      round that binds the table index (a false pair of claims survives it
-      at no more than two coins), the opening of the combined table, and
-      the proximity of the combined stage-0 word, which is not stated in
-      Lean.
+    * `resolve2`: the pooled equations of a Join's children together with
+      the exact static answers of every child are a full acceptance of each,
+      on its own tape. Discharged by: the same correspondence for each
+      child, and knowledge soundness of the one opening of all the tables:
+      `ForestRound.round_bound` for the round that binds the table index (a
+      false pair of claims survives it at no more than two coins), the
+      opening of the combined table, and the proximity of the combined
+      stage-0 word, which is not stated in Lean.
 
     Empty experiments satisfy all six fields. The theorems below are
     therefore about whatever experiments do satisfy them, and say nothing
@@ -558,39 +829,37 @@ structure Residual (R : List Word → List Word → List Word → Prop)
       H g.digest f.pub f.state = f.digest ∧
       e.pending past (k.digest κ) a g old prev x w c
   join : ∀ tape a f new out, e.shell tape k.join a f new out →
-    ∃ t3 tR bR tL bL pr pl gL gR nL nR κL κR prevL prevR xL xR wL cL wR cR,
-      tape = t3 :: tR :: bR :: tL :: bL :: (pr ++ pl) ∧
-      Fork k p (pr ++ pl) bL tL bR tR t3 κL κR prevL prevR out xL xR wL cL wR cR ∧
-      value new = value nL + value nR + 1 ∧
-      J gL.state gR.state f.pub f.state ∧
-      G gL.digest gR.digest f.pub f.state = f.digest ∧
-      e.pending pl (k.digest κL) a gL nL prevL xL wL cL ∧
-      e.pending (pr ++ pl) (k.digest κR) a gR nR prevR xR wR cR
+    ∃ (cs : List (Child ι)) (ss : List E), cs.length = k.fan .closed ∧
+      tape = ss.reverse ++ drawn (stacked [] cs) cs ∧
+      Fan k p (stacked [] cs) cs ss out ∧
+      value new = (cs.map fun c => value c.count).sum + (cs.length - 1) ∧
+      Comb J G (cs.map Child.frame) f ∧
+      ∀ q ∈ placed [] cs,
+        e.pending q.1 (k.digest q.2.kind) a q.2.frame q.2.count q.2.carry q.2.x q.2.w q.2.c
   shared : ∀ tape a f new out, e.shell tape k.shared a f new out →
-    ∃ t3 tR bR tL bL pr pl gL gR nL nR κL κR prevL prevR xL xR wL cL wR cR,
-      tape = t3 :: tR :: bR :: tL :: bL :: (pr ++ pl) ∧
-      Fork k p (pr ++ pl) bL tL bR tR t3 κL κR prevL prevR out xL xR wL cL wR cR ∧
-      value new = value nL + value nR + 1 ∧
-      J gL.state gR.state f.pub f.state ∧
-      G gL.digest gR.digest f.pub f.state = f.digest ∧
-      e.pooled pl (pr ++ pl) (k.digest κL) (k.digest κR) a gL gR nL nR prevL prevR
-        xL xR wL cL wR cR
+    ∃ (cs : List (Child ι)) (ss : List E), cs.length = k.fan .shared ∧
+      tape = ss.reverse ++ drawn (stacked [] cs) cs ∧
+      Fan k p (stacked [] cs) cs ss out ∧
+      value new = (cs.map fun c => value c.count).sum + (cs.length - 1) ∧
+      Comb J G (cs.map Child.frame) f ∧
+      e.pooled ((placed [] cs).map (Child.pending k)) a
   resolve : ∀ tape a g n prev x κ,
     e.pending tape (k.digest κ) a g n prev x ((k.of κ).weight x) ((k.of κ).correction x) →
     e.shell tape (k.digest κ) a g n prev
-  resolve2 : ∀ pl pr a gL gR nL nR prevL prevR xL xR κL κR,
-    e.pooled pl pr (k.digest κL) (k.digest κR) a gL gR nL nR prevL prevR xL xR
-      ((k.of κL).weight xL) ((k.of κL).correction xL)
-      ((k.of κR).weight xR) ((k.of κR).correction xR) →
-    e.shell pl (k.digest κL) a gL nL prevL ∧ e.shell pr (k.digest κR) a gR nR prevR
+  resolve2 : ∀ a (cs : List (Child ι)),
+    (∀ c ∈ cs, c.w = (k.of c.kind).weight c.x ∧ c.c = (k.of c.kind).correction c.x) →
+    e.pooled ((placed [] cs).map (Child.pending k)) a →
+    ∀ q ∈ placed [] cs, e.shell q.1 (k.digest q.2.kind) a q.2.frame q.2.count q.2.carry
 
 variable {R : List Word → List Word → List Word → Prop}
   {J : List Word → List Word → List Word → List Word → Prop}
   {H : Compress} {G : Combine} {k : Keys ι}
 
 /-- The extracted lineage of an accepted receipt: leaves at the registered
-    start, and one application of `R` or `J` with a true carry at every
-    inner node. A Join node records which Join key accepted it. -/
+    start, and one application of `R`, or a comb of applications of `J`,
+    with a true carry at every inner node. A Join node records which Join
+    key accepted it and that its children are as many as that key's
+    arity. -/
 inductive History (R : List Word → List Word → List Word → Prop)
     (J : List Word → List Word → List Word → List Word → Prop)
     (H : Compress) (G : Combine)
@@ -604,14 +873,14 @@ inductive History (R : List Word → List Word → List Word → Prop)
       R g.state f.pub f.state → H g.digest f.pub f.state = f.digest →
       out.Holds k.maps →
       History R J H G k e a (t::b::past) new f out
-  | join {pl pr nL nR gL gR prevL prevR t3 tR bR tL bL new f out} (o : Opening) :
-      History R J H G k e a pl nL gL prevL →
-      History R J H G k e a (pr ++ pl) nR gR prevR →
-      value new = value nL + value nR + 1 →
-      J gL.state gR.state f.pub f.state →
-      G gL.digest gR.digest f.pub f.state = f.digest →
+  | join {cs : List (Child ι)} {ss : List E} {new : Counter} {f : Frame} {out : Carry ι}
+      (o : Opening) :
+      cs.length = k.fan o →
+      (∀ q ∈ placed [] cs, History R J H G k e a q.1 q.2.count q.2.frame q.2.carry) →
+      value new = (cs.map fun c => value c.count).sum + (cs.length - 1) →
+      Comb J G (cs.map Child.frame) f →
       out.Holds k.maps →
-      History R J H G k e a (t3::tR::bR::tL::bL::(pr ++ pl)) new f out
+      History R J H G k e a (ss.reverse ++ drawn (stacked [] cs) cs) new f out
 
 theorem History.reaches {e : Experiment A ι} {a : A}
     {tape : List E} {count : Counter} {f : Frame} {y : Carry ι}
@@ -631,70 +900,82 @@ theorem History.reaches {e : Experiment A ι} {a : A}
     refine ⟨sfq, ok, .step log _ _, by simp [Log.size, n, inc], .step run rel, ?_⟩
     simp only [Log.digest, d]
     exact dig
-  | join _ _ _ inc rel dig ok ihl ihr =>
-    obtain ⟨sfq,_,ll,nl,runl,dl⟩ := ihl
-    obtain ⟨_,_,lr,nr,runr,dr⟩ := ihr
-    refine ⟨sfq, ok, .join ll lr _ _, by simp [Log.size, nl, nr, inc],
-      .join runl runr rel, ?_⟩
-    simp only [Log.digest, dl, dr]
-    exact dig
+  | @join cs ss new f out o _ _ inc comb ok ih =>
+    cases cs with
+    | nil => exact absurd comb.two_le (by simp)
+    | cons c rest =>
+      obtain ⟨sfq, _, l0, n0, run0, dig0⟩ := ih (c.coins ++ [], c) List.mem_cons_self
+      have kids : ∀ d ∈ rest, ∃ log : Log, log.size = value d.count ∧
+          Run R J (e.start a) log d.frame.state ∧ log.digest H G = d.frame.digest := by
+        intro d hd
+        obtain ⟨tape, mem⟩ := mem_placed (before := c.coins ++ []) hd
+        obtain ⟨_, _, log, n, run, dig⟩ := ih (tape, d) (List.mem_cons_of_mem _ mem)
+        exact ⟨log, n, run, dig⟩
+      obtain ⟨log, n, run, dig⟩ := Comb.logs rest c.frame l0 comb run0 dig0 kids
+      refine ⟨sfq, ok, log, ?_, run, dig⟩
+      rw [n, n0, inc]
+      simp only [List.map_cons, List.sum_cons, List.length_cons]
+      omega
 
 /-- What either Join key leaves of an accepted shell with a true carry and
-    no earlier fold failure: two accepted child shells with true carries,
-    the size, the join relation and the digest. -/
+    no earlier fold failure, for a key of arity `n`: `n` children in order,
+    each an accepted shell on its own tape with a true carry, the tape of
+    the node (`n - 1` merge coins over two coins per child over the
+    children's subtrees), no fold failure below the node's coins, the size
+    and the comb of the children's frames into the statement. -/
 def Children (J : List Word → List Word → List Word → List Word → Prop) (G : Combine)
-    (k : Keys ι) (p : Play ι) (e : Experiment A ι) (a : A)
+    (k : Keys ι) (p : Play ι) (e : Experiment A ι) (a : A) (n : Nat)
     (tape : List E) (f : Frame) (count : Counter) : Prop :=
-  ∃ t3 tR bR tL bL pr pl gL gR nL nR κL κR prevL prevR,
-    tape = t3 :: tR :: bR :: tL :: bL :: (pr ++ pl) ∧
-    e.shell pl (k.digest κL) a gL nL prevL ∧ prevL.Holds k.maps ∧
-    e.shell (pr ++ pl) (k.digest κR) a gR nR prevR ∧ prevR.Holds k.maps ∧
-    ¬Leak budget p k.maps (pr ++ pl) ∧
-    value count = value nL + value nR + 1 ∧
-    J gL.state gR.state f.pub f.state ∧
-    G gL.digest gR.digest f.pub f.state = f.digest
+  ∃ (cs : List (Child ι)) (ss : List E), cs.length = n ∧ ss.length + 1 = n ∧
+    tape = ss.reverse ++ drawn (stacked [] cs) cs ∧
+    (∀ q ∈ placed [] cs, e.shell q.1 (k.digest q.2.kind) a q.2.frame q.2.count q.2.carry ∧
+      q.2.carry.Holds k.maps) ∧
+    ¬Leak budget p k.maps (stacked [] cs) ∧
+    value count = (cs.map fun c => value c.count).sum + (cs.length - 1) ∧
+    Comb J G (cs.map Child.frame) f
 
 /-- **A Join over closed receipts.** Each child is accepted on its own:
     its proof-dependent equations, which include its own opening, hold
     separately (`Residual.join`), and its exact static answers alone make
-    it an accepted shell (`Residual.resolve`). Nothing is required of who
-    made the children or of what the prover holds beyond their bytes.
+    it an accepted shell (`Residual.resolve`). Anyone holding the
+    children's receipts may join them: nothing is required of who made the
+    children or of what the prover holds beyond their bytes. Holds for
+    every arity `k.fan .closed`.
     Undischarged premise: `Residual` (fields `join`, `resolve`). -/
 theorem closed_children {e : Experiment A ι} {p : Play ι}
     (res : Residual R J H G k p e) (a : A) (tape : List E) (f : Frame)
     (count : Counter) (y : Carry ι)
     (outer : e.shell tape k.join a f count y)
     (last : y.Holds k.maps) (clean : ¬Leak budget p k.maps tape) :
-    Children J G k p e a tape f count := by
-  obtain ⟨t3,tR,bR,tL,bL,pr,pl,gL,gR,nL,nR,κL,κR,prevL,prevR,xL,xR,wL,cL,wR,cR,
-    rfl,fork,inc,rel,dig,pendL,pendR⟩ := res.join tape a f count y outer
-  obtain ⟨ok,hL,hR,wl,cl,wr,cr⟩ := unfork fork clean last
-  rw [wl,cl] at pendL
-  rw [wr,cr] at pendR
-  exact ⟨t3,tR,bR,tL,bL,pr,pl,gL,gR,nL,nR,κL,κR,prevL,prevR,rfl,
-    res.resolve pl a gL nL prevL xL κL pendL, hL,
-    res.resolve (pr ++ pl) a gR nR prevR xR κR pendR, hR, ok, inc, rel, dig⟩
+    Children J G k p e a (k.fan .closed) tape f count := by
+  obtain ⟨cs, ss, arity, rfl, fan, inc, comb, pend⟩ := res.join tape a f count y outer
+  obtain ⟨ok, each⟩ := unfan fan clean last
+  refine ⟨cs, ss, arity, by rw [← arity]; exact fan.count, rfl, fun q mem => ?_, ok, inc, comb⟩
+  obtain ⟨holds, hw, hc⟩ := each q.2 (placed_mem mem)
+  have pq := pend q mem
+  rw [hw, hc] at pq
+  exact ⟨res.resolve q.1 a q.2.frame q.2.count q.2.carry q.2.x q.2.kind pq, holds⟩
 
 /-- **A shared-opening Join.** The children are accepted only together:
-    the equations of both child verifiers and the one opening of the two
+    the equations of every child verifier and the one opening of all the
     committed tables hold as one fact (`Residual.shared`), and the exact
-    static answers of both children are needed before either is an
-    accepted shell (`Residual.resolve2`). No child has an opening of its
-    own, so no receipt of a child exists: the prover of the Join holds both
-    tables. The conclusion is the one of `closed_children`.
+    static answers of every child are needed before any is an accepted
+    shell (`Residual.resolve2`). No child has an opening of its own, so no
+    receipt of a child exists: the prover of the Join holds every table.
+    The conclusion is the one of `closed_children`, at the arity
+    `k.fan .shared`.
     Undischarged premise: `Residual` (fields `shared`, `resolve2`). -/
 theorem shared_children {e : Experiment A ι} {p : Play ι}
     (res : Residual R J H G k p e) (a : A) (tape : List E) (f : Frame)
     (count : Counter) (y : Carry ι)
     (outer : e.shell tape k.shared a f count y)
     (last : y.Holds k.maps) (clean : ¬Leak budget p k.maps tape) :
-    Children J G k p e a tape f count := by
-  obtain ⟨t3,tR,bR,tL,bL,pr,pl,gL,gR,nL,nR,κL,κR,prevL,prevR,xL,xR,wL,cL,wR,cR,
-    rfl,fork,inc,rel,dig,pend⟩ := res.shared tape a f count y outer
-  obtain ⟨ok,hL,hR,wl,cl,wr,cr⟩ := unfork fork clean last
-  rw [wl,cl,wr,cr] at pend
-  obtain ⟨accL,accR⟩ := res.resolve2 pl (pr ++ pl) a gL gR nL nR prevL prevR xL xR κL κR pend
-  exact ⟨t3,tR,bR,tL,bL,pr,pl,gL,gR,nL,nR,κL,κR,prevL,prevR,rfl,accL,hL,accR,hR,ok,inc,rel,dig⟩
+    Children J G k p e a (k.fan .shared) tape f count := by
+  obtain ⟨cs, ss, arity, rfl, fan, inc, comb, pool⟩ := res.shared tape a f count y outer
+  obtain ⟨ok, each⟩ := unfan fan clean last
+  have acc := res.resolve2 a cs (fun c mem => ⟨(each c mem).2.1, (each c mem).2.2⟩) pool
+  exact ⟨cs, ss, arity, by rw [← arity]; exact fan.count, rfl,
+    fun q mem => ⟨acc q mem, (each q.2 (placed_mem mem)).1⟩, ok, inc, comb⟩
 
 private theorem lineage {e : Experiment A ι} {p : Play ι}
     (localOK : Residual R J H G k p e) (a : A) (n : Nat) :
@@ -719,22 +1000,21 @@ private theorem lineage {e : Experiment A ι} {p : Play ι}
         omega
       exact .step (ih past.length shorter past rfl κ' old g prev acc holds ok) inc rel dig last
     | join o =>
-      have kids : Children J G k p e a tape f count := by
+      have kids : Children J G k p e a (k.fan o) tape f count := by
         cases o with
         | closed => exact closed_children localOK a tape f count y outer last clean
         | shared => exact shared_children localOK a tape f count y outer last clean
-      obtain ⟨t3,tR,bR,tL,bL,pr,pl,gL,gR,nL,nR,κL,κR,prevL,prevR,rfl,accL,hL,accR,hR,ok,
-        inc,rel,dig⟩ := kids
-      have lenR : (pr ++ pl).length < n := by
-        simp only [List.length_cons] at len
+      obtain ⟨cs, ss, arity, _, rfl, accepted, ok, inc, comb⟩ := kids
+      refine .join o arity (fun q mem => ?_) inc comb last
+      obtain ⟨acc, holds⟩ := accepted q mem
+      obtain ⟨pre, eq⟩ := placed_suffix mem
+      have shorter : q.1.length < n := by
+        have pos : 0 < cs.length := List.length_pos_of_mem (placed_mem mem)
+        have hl := congrArg List.length eq
+        simp only [List.length_append, List.length_reverse, drawn_length, hl] at len hl
         omega
-      have lenL : pl.length < n := by
-        simp only [List.length_append] at lenR
-        omega
-      exact .join o
-        (ih pl.length lenL pl rfl κL nL gL prevL accL hL (fun hh => ok (Leak.append pr hh)))
-        (ih (pr ++ pl).length lenR _ rfl κR nR gR prevR accR hR ok)
-        inc rel dig last
+      exact ih q.1.length shorter q.1 rfl q.2.kind q.2.count q.2.frame q.2.carry acc holds
+        (fun hh => ok (by rw [eq]; exact Leak.append pre hh))
 
 /-- **Full induction at any node.** An accepted shell of any kind with a
     true final carry and no earlier fold failure has a complete lineage.
@@ -788,9 +1068,11 @@ private theorem escape (k : Keys ι) (p : Play ι)
     exact Nat.zero_le _
 
 /-- Coin tapes of `rounds` coins on which a receipt of kind `κ` and size
-    `count` is accepted without a lineage. A Step draws two coins and a
-    Join five, so the experiment of a receipt of size `n` has at most
-    `5 * n` rounds. -/
+    `count` is accepted without a lineage. A Step draws two coins and adds
+    one to the size; a Join of `n` children draws `3n - 1` (two per child
+    and one per merge) and adds `n - 1`, and `3n - 1 ≤ 5 (n - 1)` for
+    `n ≥ 2`, so the experiment of a receipt of size `s` has at most `5 * s`
+    rounds. -/
 noncomputable def failures (A : Type) (R : List Word → List Word → List Word → Prop)
     (J : List Word → List Word → List Word → List Word → Prop)
     (H : Compress) (G : Combine) (k : Keys ι) (p : Play ι) (κ : Kind) (count : Counter)
