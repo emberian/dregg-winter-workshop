@@ -31,7 +31,8 @@ words name it; its rows are written out layer by layer with the profile's
 twiddles as constants. The rows are those `Gates` in `standard_bs.rs`
 produced for `standard_fft.rs`, term for term.
 
-`Dsig.Sheetpan.FftSound.accepts` states what every satisfying table holds.
+`Dsig.Sheetpan.FftSound.accepts` states what every satisfying table holds;
+`Dsig.Sheetpan.FftSound.verifies` that it finishes `Dsig.Spine.Radix4FftGkr.verify`.
 
 Parameter words: `0 .. 5` the profile (`order` is 0 for planar, 1 for
 tuple), `5` the codeword claim, `6` the coefficient claim, `7 .. 7 + d` the

@@ -9,7 +9,10 @@
 //! table each layer's final claim is the check of
 //! `Radix4FftGkrSpec::verify`, the claims chain from the codeword claim to
 //! the coefficient claim, and the outputs hold the claims, `r0` and the
-//! coefficient point.
+//! coefficient point. `Dsig.Sheetpan.FftSound.verifies` states that with
+//! the transcript recorded where the parameters point, the Lean model of
+//! `verify` (`Dsig.Spine.Radix4FftGkr.verify`) accepts and returns the
+//! obligation the outputs hold.
 use super::standard_unified::{SEGMENT_VARS, Slots};
 use crate::fft_gkr::{CodewordOrder, Radix4FftGkrSpec};
 use crate::lean_piece::{FFT, Template, consts};
