@@ -1313,7 +1313,7 @@ mod tests {
             regions.num_regions(), regions.outer.len(),
             regions.inners.iter().map(Vec::len).sum::<usize>(), proof.opening.batch_byte_len());
         for (name, link) in proof.arena_link.iter().map(|l| ("arena", l))
-            .chain(proof.wide_exec_links.iter().map(|l| ("wide", l))) {
+            .chain(proof.exec_links.iter().map(|l| ("exec", l))) {
             let inner = link.inner();
             eprintln!("depth2 {name} sharing {:?}", inner.shared_host_cost());
             eprintln!("depth2 {name} hosts={} target_batches={} payload={} hiding={}",

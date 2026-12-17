@@ -563,7 +563,7 @@ fn scenario5_adversarial_falsifiers_akita_compression_and_hiding_zk() {
 
     // Mutate a valid BinPcs proof's call/return link and confirm verifier rejects!
     let mut bad_chan_proof = binpcs_proof.clone();
-    bad_chan_proof.inner.exec_link.rv ^= dsig_binfield::BinExt::ONE;
+    bad_chan_proof.inner.exec_links[0].rv ^= dsig_binfield::BinExt::ONE;
     assert!(
         merkle_prog
             .verify(&m_exec.statement, &bad_chan_proof, &SemBinPcsPolicy::new(BinTarget::Qrom128))
@@ -648,8 +648,9 @@ fn scenario6_skewed_multi_region_ragged_sumcheck_benchmark_and_falsifiers() {
     assert_eq!(binpcs_proof.inner.regions.num_regions(), 5);
     // Calls into five regions of unequal depths `0..=8` read one target of five parts
     // (1 + 4 + 16 + 64 + 256 lanes, 2^9 entries): one index side of 9 rounds, one batch per part.
-    assert_eq!(binpcs_proof.inner.exec_link.index_rounds.len(), 9);
-    assert_eq!(binpcs_proof.inner.exec_link.target_batches.len(), 5);
+    assert_eq!(binpcs_proof.inner.exec_links.len(), 1);
+    assert_eq!(binpcs_proof.inner.exec_links[0].index_rounds.len(), 9);
+    assert_eq!(binpcs_proof.inner.exec_links[0].target_batches.len(), 5);
     let binpcs_wire = binpcs_proof.to_bytes();
     let binpcs_dec = SemVmBinPcsProof::from_bytes(&binpcs_wire).unwrap();
     assert_eq!(binpcs_dec, binpcs_proof);
@@ -815,12 +816,13 @@ fn scenario7_oblivious_cond_sclk_hides_branches_and_loop_trip_counts() {
     assert_eq!(proof_a.regions.inner().byte_len(), proof_b.regions.inner().byte_len());
     assert_eq!(proof_a.regions.inner().inners.iter().map(Vec::len).collect::<Vec<_>>(), proof_b.regions.inner().inners.iter().map(Vec::len).collect::<Vec<_>>());
     assert_eq!((proof_a.regions.products().len(), proof_b.regions.products().len()), (4, 4));
-    assert_eq!(proof_a.exec_link.inner().byte_len(), proof_b.exec_link.inner().byte_len());
-    assert_eq!(proof_a.exec_link.added_bytes(), proof_b.exec_link.added_bytes());
-    assert_eq!(proof_a.exec_link.products().len(), proof_b.exec_link.products().len());
+    assert_eq!((proof_a.exec_links.len(), proof_b.exec_links.len()), (1, 1));
+    assert_eq!(proof_a.exec_links[0].inner().byte_len(), proof_b.exec_links[0].inner().byte_len());
+    assert_eq!(proof_a.exec_links[0].added_bytes(), proof_b.exec_links[0].added_bytes());
+    assert_eq!(proof_a.exec_links[0].products().len(), proof_b.exec_links[0].products().len());
     assert_eq!(proof_a.wiring.inner().byte_len(), proof_b.wiring.inner().byte_len());
     assert_eq!(proof_a.opening.batch_byte_len(), proof_b.opening.batch_byte_len());
-    let (ca, cb) = (proof_a.exec_link.inner(), proof_b.exec_link.inner());
+    let (ca, cb) = (proof_a.exec_links[0].inner(), proof_b.exec_links[0].inner());
     assert_eq!(ca.index_rounds.len(), cb.index_rounds.len());
     assert_eq!(ca.t_vals.len(), cb.t_vals.len());
     assert_eq!(
@@ -920,8 +922,8 @@ fn scenario8_oblivious_fuel_quantization_hides_secret_loop_trip_counts() {
     assert_eq!(proof_short.regions.inner().num_regions(), proof_long.regions.inner().num_regions());
     assert_eq!(proof_short.regions.inner().byte_len(), proof_long.regions.inner().byte_len());
     assert_eq!(proof_short.regions.products().len(), proof_long.regions.products().len());
-    assert_eq!(proof_short.exec_link.inner().byte_len(), proof_long.exec_link.inner().byte_len());
-    assert_eq!(proof_short.exec_link.added_bytes(), proof_long.exec_link.added_bytes());
+    let exec_silhouette = |p: &panzk_zkvm::sem_vm::SemVmZkProof| p.exec_links.iter().map(|l| (l.inner().byte_len(), l.added_bytes())).collect::<Vec<_>>();
+    assert_eq!(exec_silhouette(&proof_short), exec_silhouette(&proof_long));
     assert_eq!(proof_short.wiring.inner().byte_len(), proof_long.wiring.inner().byte_len());
     assert_eq!(proof_short.opening.batch_byte_len(), proof_long.opening.batch_byte_len());
 
@@ -996,7 +998,7 @@ fn scenario9_zk_pointer_links_reject_lies_and_keep_oblivious_silhouettes() {
     bad_h.hash_link.as_mut().unwrap().tamper_for_test(|inner, _, _, _| inner.t_vals[0] += dsig_binfield::BinExt::ONE);
     assert!(merkle_prog.verify(&exec.statement, &bad_h, &SemHidingPolicy::new(BinZkProfile::Everyday80)).is_err());
     let mut bad_e = proof;
-    bad_e.exec_link.tamper_for_test(|_, _, _, opened| opened[0] += dsig_binfield::BinExt::ONE);
+    bad_e.exec_links[0].tamper_for_test(|_, _, _, opened| opened[0] += dsig_binfield::BinExt::ONE);
     assert!(merkle_prog.verify(&exec.statement, &bad_e, &SemHidingPolicy::new(BinZkProfile::Everyday80)).is_err());
 
     // Oblivious: two trees of different depth inside one envelope with an arena.
