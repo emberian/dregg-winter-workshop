@@ -23,9 +23,12 @@ accumulator's output coordinates are its input coordinates plus (or minus)
 words hold. That is the step `DeltaReplay.project_sound` took as its native hypothesis.
 
 Words, from base `b`: the constant words (`cb = b`: `v` for `v < 80`, then the IV), the image
-words (`b + 88 + j`; the last partial word is masked by one AND row from a free word), 16 output
-words per compression of the chunk tree, 16 per root compression, then one carry word and one sum
-word per coordinate, then the chunk counters from 80 on.
+words (`b + 88 + j`; the last partial word is masked by one AND row from a free word), the 32 root
+compressions, the tree's parents level by level, the chunks' blocks (`256` words a chunk), then one
+carry word and one sum word per coordinate, then the chunk counters. The compressions run as a few
+strided families per image (`treeInsts`, `termInsts`): block `j` of every chunk (`j < 15`), every
+chunk's last block, the complete subtrees of each level, the right edge, the root; every stride is
+`0`, `1` or a power of two.
 -/
 
 namespace PanZk.Solana.LatticeSlab
@@ -406,58 +409,69 @@ theorem blocks_ok (w : Nat → BitVec 64) (cb ib len : Nat) (k : Consts w cb)
 
 /-! ## The chunk tree
 
-`nodeEmit cb ib xb len a n next` hashes chunks `a .. a + n - 1` of the image as `Blake3.node`
-does: one chunk with counter `a`, or the left subtree of `splitAt n` chunks and the right subtree,
-each compressed once more for its chaining value, under a parent output. Its compression instances
-and fresh words (from `next`) are returned beside the output; the instances of a subtree come
-before its parent's (an instance reads only words written before it), and the left and right
-instances are appended, not threaded, so emitting a tree of `c` chunks costs `O(c log c)` list
-cells beyond its instances.
+`nodeEmit cb ib xb len P a n` hashes chunks `a .. a + n - 1` of the image as `Blake3.node` does:
+one chunk with counter `a`, or the left subtree of `splitAt n` chunks and the right subtree, each
+compressed once more for its chaining value, under a parent output. The placement `P` says where
+each compression writes: block `j` of chunk `c` at `P.blk c + compWords * j`, the chaining
+compression of the node of `n` chunks from chunk `a` at `P.cvAt a n`. The instances come back in
+the tree's order; the circuit runs the same instances grouped by families (`treeInsts`), and
+`tree_mem` says each of the tree's instances is among them.
 
-`nodeEmit_sound` is stated per subtree: its instances output `node` of exactly those chunks. A
-chunk range is therefore a self-contained unit (the leaf of a proof tree over a long image) and the
-parent compression (`chainInst` of its two children) is the join. -/
+`nodeEmit_sound` is stated per subtree and for every placement: its instances output `node` of
+exactly those chunks. A chunk range is therefore a self-contained unit (the leaf of a proof tree
+over a long image) and the parent compression (`chainInst` of its two children) is the join. -/
 
-/-- The word holding chunk counter `t`: a constant word for `t < constCount`, else the extra
-constant `xb + (t - constCount)` (`xconstRows`). -/
-def ctrLoc (cb xb t : Nat) : Nat := if t < constCount then cb + t else xb + (t - constCount)
+/-- The word holding chunk counter `t`: word `t` of the counter table from `xb` (`xconstRows`). -/
+def ctrLoc (xb t : Nat) : Nat := xb + t
 
-/-- The counters `constCount .. chunks - 1` as constant words from `xb`. -/
+/-- The counters `0 .. chunks - 1` as constant words from `xb`. -/
 def xconstRows (xb chunks : Nat) : List SlabAndRow :=
-  (List.range (chunks - constCount)).map fun j =>
-    SlabAndRow.eqLin (wd (xb + j)) (SlabLin.const (BitVec.ofNat 64 (constCount + j)))
+  (List.range chunks).map fun j => SlabAndRow.eqLin (wd (xb + j)) (SlabLin.const (BitVec.ofNat 64 j))
 
-theorem ctrLoc_sound (w : Nat → BitVec 64) (cb xb chunks : Nat) (k : Consts w cb)
+theorem ctrLoc_sound (w : Nat → BitVec 64) (xb chunks : Nat)
     (h : ∀ r ∈ xconstRows xb chunks, r.Sat w) (t : Nat) (ht : t < chunks) :
-    u (w (ctrLoc cb xb t)) = UInt32.ofNat t := by
-  unfold ctrLoc
-  split
-  · exact k.small t ‹_›
-  · have e := eq_u (h _ (List.mem_map.2 ⟨t - constCount, List.mem_range.2 (by omega), rfl⟩))
-    rw [e, eval_const, u_ofNat]
-    congr 1
-    omega
+    u (w (ctrLoc xb t)) = UInt32.ofNat t := by
+  have e := eq_u (h _ (List.mem_map.2 ⟨t, List.mem_range.2 ht, rfl⟩))
+  rw [ctrLoc, e, eval_const, u_ofNat]
 
-/-- The parent output over two children whose chaining compressions write `m` and
-`m + compWords`. -/
-def parentLoc (cb m : Nat) : OutLoc :=
-  ⟨ivCv cb, fun i => if i.val < 8 then m + i.val else m + compWords + (i.val - 8),
-   cb, 64, parentFlag⟩
+/-- Where the chunk tree's compressions write: block `j` of chunk `c` at `blk c + compWords * j`,
+the chaining compression of the node of `n` chunks from chunk `a` at `cvAt a n`. -/
+structure Place where
+  blk : Nat → Nat
+  cvAt : Nat → Nat → Nat
 
-/-- Chunks `a .. a + n - 1`: the output, the compression instances, and the next free word. -/
-def nodeEmit (cb ib xb len a n next : Nat) : OutLoc × List (List Nat × List Nat) × Nat :=
+/-- The parent output over two children whose chaining compressions write `l` and `r`. -/
+def parentLoc (cb l r : Nat) : OutLoc :=
+  ⟨ivCv cb, fun i => if i.val < 8 then l + i.val else r + (i.val - 8), cb, 64, parentFlag⟩
+
+/-- Chunk `c` read from the image: its output and its compressions (every block but the last). -/
+def leafEmit (cb ib xb len : Nat) (P : Place) (c : Nat) : OutLoc × St :=
+  chunkEmit cb (ctrLoc xb c) (ivCv cb) true (chunkShape cb ib len c) ⟨[], P.blk c⟩
+
+/-- The output of the node of `n` chunks from chunk `a`, without its compressions. -/
+def nodeOut (cb ib xb len : Nat) (P : Place) (a n : Nat) : OutLoc :=
+  if n ≤ 1 then (leafEmit cb ib xb len P a).1
+  else parentLoc cb (P.cvAt a (splitAt n)) (P.cvAt (a + splitAt n) (n - splitAt n))
+
+/-- Chunks `a .. a + n - 1`: the output and the compression instances, in the tree's order. -/
+def nodeEmit (cb ib xb len : Nat) (P : Place) (a n : Nat) : OutLoc × List (List Nat × List Nat) :=
   if h : n ≤ 1 then
-    let c := chunkEmit cb (ctrLoc cb xb a) (ivCv cb) true (chunkShape cb ib len a) ⟨[], next⟩
-    (c.1, c.2.insts, c.2.next)
+    let c := leafEmit cb ib xb len P a
+    (c.1, c.2.insts)
   else
-    let l := nodeEmit cb ib xb len a (splitAt n) next
-    let r := nodeEmit cb ib xb len (a + splitAt n) (n - splitAt n) l.2.2
-    (parentLoc cb r.2.2,
-     l.2.1 ++ r.2.1 ++ [chainInst cb l.1 r.2.2, chainInst cb r.1 (r.2.2 + compWords)],
-     r.2.2 + 2 * compWords)
+    let l := nodeEmit cb ib xb len P a (splitAt n)
+    let r := nodeEmit cb ib xb len P (a + splitAt n) (n - splitAt n)
+    (parentLoc cb (P.cvAt a (splitAt n)) (P.cvAt (a + splitAt n) (n - splitAt n)),
+     l.2 ++ r.2 ++ [chainInst cb l.1 (P.cvAt a (splitAt n)),
+       chainInst cb r.1 (P.cvAt (a + splitAt n) (n - splitAt n))])
 termination_by n
 decreasing_by
   all_goals (have := splitAt_lt (n := n) (by omega); have := splitAt_pos n; omega)
+
+theorem nodeEmit_fst (cb ib xb len : Nat) (P : Place) (a n : Nat) :
+    (nodeEmit cb ib xb len P a n).1 = nodeOut cb ib xb len P a n := by
+  rw [nodeEmit]; unfold nodeOut
+  by_cases h : n ≤ 1 <;> simp only [h, ↓reduceDIte, ↓reduceIte]
 
 /-- Chunks `a .. a + n - 1` of `img`. -/
 def chunkList (img : List UInt8) (a n : Nat) : List (List UInt8) :=
@@ -488,16 +502,16 @@ theorem chunk_blocks (img : List UInt8) (c j : Nat) (hj : j < 16) :
 theorem imageOf_length (w : Nat → BitVec 64) (ib len : Nat) : (imageOf w ib len).length = len := by
   simp [imageOf]
 
-theorem nodeEmit_sound (w : Nat → BitVec 64) (cb ib xb len : Nat) (k : Consts w cb)
+theorem nodeEmit_sound (w : Nat → BitVec 64) (cb ib xb len : Nat) (P : Place) (k : Consts w cb)
     (hmask : ∀ r ∈ maskRows ib len, r.Sat w) (hx : ∀ r ∈ xconstRows xb (chunkCount len), r.Sat w)
     (hlen : len ≤ 2 ^ 32) :
-    ∀ n a next, 1 ≤ n → a + n ≤ chunkCount len →
-      (∀ x ∈ (nodeEmit cb ib xb len a n next).2.1, InstSat w x) →
-      OutInv w (nodeEmit cb ib xb len a n next).1 (node (chunkList (imageOf w ib len) a n) a) := by
+    ∀ n a, 1 ≤ n → a + n ≤ chunkCount len →
+      (∀ x ∈ (nodeEmit cb ib xb len P a n).2, InstSat w x) →
+      OutInv w (nodeEmit cb ib xb len P a n).1 (node (chunkList (imageOf w ib len) a n) a) := by
   intro n
   induction n using Nat.strongRecOn with
   | _ n ih =>
-  intro a next hn ha h
+  intro a hn ha h
   let img := imageOf w ib len
   have himg : img.length = len := imageOf_length w ib len
   have hcount : chunkCount len ≤ 2 ^ 32 := by unfold chunkCount; omega
@@ -506,7 +520,7 @@ theorem nodeEmit_sound (w : Nat → BitVec 64) (cb ib xb len : Nat) (k : Consts 
   by_cases one : n ≤ 1
   · have n1 : n = 1 := by omega
     subst n1
-    simp only [one, ↓reduceDIte] at h ⊢
+    simp only [one, ↓reduceDIte, leafEmit] at h ⊢
     have hd : (chunkList img a 1).headD [] = (img.drop (1024 * a)).take 1024 := by simp [chunkList]
     rw [hd, chunkOutput]
     let chunk := (img.drop (1024 * a)).take 1024
@@ -529,14 +543,14 @@ theorem nodeEmit_sound (w : Nat → BitVec 64) (cb ib xb len : Nat) (k : Consts 
       intro j hj
       have : j < 16 := by have := List.mem_range.1 hj; unfold blockCount at *; omega
       exact (chunk_blocks img a j this).symm
-    have ht := ctrLoc_sound w cb xb (chunkCount len) k hx a (by omega)
+    have ht := ctrLoc_sound w xb (chunkCount len) hx a (by omega)
     rw [shape] at h ⊢
-    have hc := chunkEmit_sound w cb (ctrLoc cb xb a) a k ht (by omega) blocks ok (ivCv cb) iv
-      (fun i => k.ivFull i) true ⟨[], next⟩ h
+    have hc := chunkEmit_sound w cb (ctrLoc xb a) a k ht (by omega) blocks ok (ivCv cb) iv
+      (fun i => k.ivFull i) true ⟨[], P.blk a⟩ h
     rw [pcs] at hc
     obtain ⟨hcv, hm, hl, hf, hctr, hloc, hle⟩ := hc
-    obtain ⟨f, hff⟩ := chunkEmit_flags cb (ctrLoc cb xb a) (ivCv cb) true
-      (blocks.map fun x => (x.1, x.2.1)) ⟨[], next⟩
+    obtain ⟨f, hff⟩ := chunkEmit_flags cb (ctrLoc xb a) (ivCv cb) true
+      (blocks.map fun x => (x.1, x.2.1)) ⟨[], P.blk a⟩
     have fl := startFlag_lt f
     refine ⟨hcv, hm, by rw [hloc, hctr]; exact ht, by rw [hctr]; omega, hl, hf, hle, ?_, ?_⟩
     · rw [hff]; exact fl.2.2
@@ -546,14 +560,12 @@ theorem nodeEmit_sound (w : Nat → BitVec 64) (cb ib xb len : Nat) (k : Consts 
     have kpos := splitAt_pos n
     have klt := splitAt_lt two
     rw [chunkList_take img a n _ (by omega), chunkList_drop img a n]
-    let l := nodeEmit cb ib xb len a (splitAt n) next
-    let r := nodeEmit cb ib xb len (a + splitAt n) (n - splitAt n) l.2.2
     simp only [List.mem_append] at h
-    have il := ih (splitAt n) klt a next (by omega) (by omega) (fun x hx => h x (.inl (.inl hx)))
-    have ir := ih (n - splitAt n) (by omega) (a + splitAt n) l.2.2 (by omega) (by omega)
+    have il := ih (splitAt n) klt a (by omega) (by omega) (fun x hx => h x (.inl (.inl hx)))
+    have ir := ih (n - splitAt n) (by omega) (a + splitAt n) (by omega) (by omega)
       (fun x hx => h x (.inl (.inr hx)))
-    have cl := chainInst_sound w cb k _ _ il r.2.2 (h _ (.inr (List.mem_cons_self ..)))
-    have cr := chainInst_sound w cb k _ _ ir (r.2.2 + compWords)
+    have cl := chainInst_sound w cb k _ _ il _ (h _ (.inr (List.mem_cons_self ..)))
+    have cr := chainInst_sound w cb k _ _ ir _
       (h _ (.inr (List.mem_cons_of_mem _ (List.mem_singleton_self _))))
     have z := k.small 0 (by decide)
     simp only [Nat.add_zero] at z
@@ -568,6 +580,277 @@ theorem nodeEmit_sound (w : Nat → BitVec 64) (cb ib xb len : Nat) (k : Consts 
     · simp only [lo, ↓reduceIte]
       rw [cr ⟨i.val - 8, by omega⟩]
       exact (Vector.getElem_append_right (by omega) (by omega)).symm
+
+/-! ## The tree's compressions by families
+
+`treeInsts` lists the tree's compressions grouped so that each group is one strided family under
+a placement whose words advance by a fixed stride per instance (`flatPlace`): block `j` of every
+chunk where it is not the last block (`blockFamily j`, chunks in order, `j < 15`), every chunk's
+last block compressed for its chaining value (`finalInsts`: the full chunks, then a shorter last
+chunk), the complete subtrees of `2^m` chunks below the root for `m = 1 .. levels C`
+(`levelFamily m`, in chunk order), and the nodes of the right edge that are not complete subtrees,
+below the root, bottom up (`spineInsts`). Each group only reads words its predecessors wrote.
+`tree_mem`: every compression of `nodeEmit` over the whole image is in `treeInsts`. -/
+
+/-- Levels of the tree over `C` chunks: subtrees of `2 ^ m` chunks for `1 ≤ m ≤ levels C`, and
+`2 ^ levels n` is the least power of two not below `n` (`n ≥ 2`). -/
+def levels (C : Nat) : Nat := if C ≤ 1 then 0 else (C - 1).log2 + 1
+
+/-- The node of `n` chunks from chunk `a` is a complete subtree in place: `n` is a power of two
+dividing `a`. -/
+def aligned (a n : Nat) : Bool := 2 ^ n.log2 == n && a % n == 0
+
+/-- The nodes along the right edge of the node of `n` chunks from chunk `a`, top down. -/
+def rightSpine (a n : Nat) : List (Nat × Nat) :=
+  if h : n ≤ 1 then [] else (a, n) :: rightSpine (a + splitAt n) (n - splitAt n)
+termination_by n
+decreasing_by have := splitAt_lt (n := n) (by omega); have := splitAt_pos n; omega
+
+/-- The chaining compression of the node of `n` chunks from chunk `a`. -/
+def chainOfNode (cb ib xb len : Nat) (P : Place) (a n : Nat) : List Nat × List Nat :=
+  chainInst cb (nodeOut cb ib xb len P a n) (P.cvAt a n)
+
+/-- Block `j` of every chunk whose last block it is not, in chunk order. -/
+def blockFamily (cb ib xb len : Nat) (P : Place) (j : Nat) : List (List Nat × List Nat) :=
+  (List.range (chunkCount len)).filterMap fun c => (leafEmit cb ib xb len P c).2.insts[j]?
+
+/-- Every chunk's last block, compressed for the chunk's chaining value when the image has two or
+more chunks: the chunks of 1024 bytes, then a shorter last chunk. -/
+def finalInsts (cb ib xb len : Nat) (P : Place) : List (List Nat × List Nat) :=
+  ((List.range (chunkCount len)).filter fun c => 2 ≤ chunkCount len && chunkLen len c == 1024).map
+      (fun c => chainOfNode cb ib xb len P c 1) ++
+    ((List.range (chunkCount len)).filter fun c => 2 ≤ chunkCount len && chunkLen len c != 1024).map
+      (fun c => chainOfNode cb ib xb len P c 1)
+
+/-- The `q`-th complete subtree of `2 ^ m` chunks reads its children where the others of its
+level do: all but a pair of chunks ending in a last chunk shorter than 1024 bytes, whose
+chaining compression is placed after the last block (`flatPlace`). -/
+def regular (len m q : Nat) : Bool :=
+  !(m == 1 && 2 * q + 2 == chunkCount len && chunkLen len (chunkCount len - 1) != 1024)
+
+/-- The complete subtrees of `2 ^ m` chunks below the root, the `q`-th over chunks `q 2^m ..`,
+in order, the one that is not `regular` last. -/
+def levelFamily (cb ib xb len : Nat) (P : Place) (m : Nat) : List (List Nat × List Nat) :=
+  ((List.range (chunkCount len / 2 ^ m)).filter fun q => 2 ^ m != chunkCount len && regular len m q).map
+      (fun q => chainOfNode cb ib xb len P (q * 2 ^ m) (2 ^ m)) ++
+    ((List.range (chunkCount len / 2 ^ m)).filter fun q => 2 ^ m != chunkCount len && !regular len m q).map
+      (fun q => chainOfNode cb ib xb len P (q * 2 ^ m) (2 ^ m))
+
+/-- The right edge's nodes below the root that are not complete subtrees, bottom up. -/
+def spineInsts (cb ib xb len : Nat) (P : Place) : List (List Nat × List Nat) :=
+  (((rightSpine 0 (chunkCount len)).filter fun p => p.2 != chunkCount len && !aligned p.1 p.2).reverse).map
+    fun p => chainOfNode cb ib xb len P p.1 p.2
+
+/-- The tree's compressions by families. -/
+def treeInsts (cb ib xb len : Nat) (P : Place) : List (List Nat × List Nat) :=
+  (List.range 15).flatMap (blockFamily cb ib xb len P) ++ finalInsts cb ib xb len P ++
+    (List.range' 1 (levels (chunkCount len))).flatMap (levelFamily cb ib xb len P) ++
+    spineInsts cb ib xb len P
+
+theorem chunkEmit_length (cb tl : Nat) (cv : Fin 8 → Nat) (first : Bool)
+    (bs : List ((Fin 16 → Nat) × Nat)) (st : St) :
+    (chunkEmit cb tl cv first bs st).2.insts.length = st.insts.length + (bs.length - 1) := by
+  induction bs generalizing cv first st with
+  | nil => simp [chunkEmit]
+  | cons b rest ih =>
+    match rest, ih with
+    | [], _ => simp [chunkEmit]
+    | b' :: bs, ih =>
+      rw [chunkEmit, ih]
+      simp only [List.length_append, List.length_cons, List.length_nil]
+      omega
+
+theorem log2_pred_pow {m : Nat} (hm : 1 ≤ m) : (2 ^ m - 1).log2 = m - 1 := by
+  have p : 2 ^ (m - 1) * 2 = 2 ^ m := by rw [← Nat.pow_succ]; congr 1; omega
+  have pos := Nat.two_pow_pos (m - 1)
+  apply Nat.le_antisymm
+  · have := (Nat.log2_lt (n := 2 ^ m - 1) (k := m) (by omega)).2 (by omega)
+    omega
+  · exact (Nat.le_log2 (by omega)).2 (by omega)
+
+theorem aligned_iff (a n : Nat) : aligned a n = true ↔ ∃ m, n = 2 ^ m ∧ 2 ^ m ∣ a := by
+  unfold aligned
+  simp only [Bool.and_eq_true, beq_iff_eq]
+  constructor
+  · rintro ⟨e, d⟩
+    exact ⟨n.log2, e.symm, by rw [e]; exact Nat.dvd_of_mod_eq_zero d⟩
+  · rintro ⟨m, rfl, d⟩
+    exact ⟨by rw [Nat.log2_two_pow], Nat.mod_eq_zero_of_dvd d⟩
+
+/-- A complete subtree of two or more chunks splits into two complete halves. -/
+theorem aligned_split {a n : Nat} (h : aligned a n = true) (two : 2 ≤ n) :
+    splitAt n + splitAt n = n ∧ aligned a (splitAt n) = true ∧
+      aligned (a + splitAt n) (splitAt n) = true := by
+  obtain ⟨m, rfl, d⟩ := (aligned_iff a n).1 h
+  have hm : 1 ≤ m := by
+    rcases Nat.eq_zero_or_pos m with e | e
+    · subst e; simp at two
+    · exact e
+  have hs : splitAt (2 ^ m) = 2 ^ (m - 1) := by unfold splitAt; rw [log2_pred_pow hm]
+  have p : 2 ^ (m - 1) * 2 = 2 ^ m := by rw [← Nat.pow_succ]; congr 1; omega
+  have half : 2 ^ (m - 1) ∣ 2 ^ m := ⟨2, by omega⟩
+  rw [hs]
+  refine ⟨by omega, (aligned_iff _ _).2 ⟨m - 1, rfl, Nat.dvd_trans half d⟩,
+    (aligned_iff _ _).2 ⟨m - 1, rfl, Nat.dvd_add (Nat.dvd_trans half d) (Nat.dvd_refl _)⟩⟩
+
+theorem splitAt_pow (n : Nat) : splitAt n = 2 ^ (n - 1).log2 := rfl
+
+/-- Along the right edge, each node of `m` chunks from `a` ends where the edge ends, and
+`2 splitAt m` divides `a` when it does at the top. -/
+theorem rightSpine_mem : ∀ n a0 a m, (a, m) ∈ rightSpine a0 n →
+    2 ≤ m ∧ a + m = a0 + n ∧ (2 * splitAt n ∣ a0 → 2 * splitAt m ∣ a) := by
+  intro n
+  induction n using Nat.strongRecOn with
+  | _ n ih =>
+  intro a0 a m h
+  rw [rightSpine] at h
+  by_cases one : n ≤ 1
+  · simp [one] at h
+  simp only [one, ↓reduceDIte, List.mem_cons, Prod.mk.injEq] at h
+  have klt := splitAt_lt (n := n) (by omega)
+  have kpos := splitAt_pos n
+  rcases h with ⟨rfl, rfl⟩ | h
+  · exact ⟨by omega, rfl, id⟩
+  · obtain ⟨two, e, d⟩ := ih (n - splitAt n) (by omega) _ _ _ h
+    -- `2 splitAt (n - k)` is a power of two at most `k = splitAt n`.
+    have r2 : 2 ≤ n - splitAt n := rightSpine_two h
+    have lt' : n - 1 < 2 * splitAt n := by
+      have := Nat.lt_log2_self (n := n - 1); rw [Nat.pow_succ] at this; unfold splitAt; omega
+    have lo : (n - splitAt n - 1).log2 < (n - 1).log2 :=
+      (Nat.log2_lt (by omega)).2 (by unfold splitAt at lt' ⊢; omega)
+    have e2 : 2 * splitAt (n - splitAt n) = 2 ^ ((n - splitAt n - 1).log2 + 1) := by
+      rw [Nat.pow_succ']; rfl
+    have hk : 2 * splitAt (n - splitAt n) ∣ splitAt n := by rw [e2]; exact Nat.pow_dvd_pow 2 lo
+    exact ⟨two, by omega, fun d0 => d (Nat.dvd_add
+      (Nat.dvd_trans hk (Nat.dvd_trans ⟨2, Nat.mul_comm _ _⟩ d0)) hk)⟩
+where
+  rightSpine_two {a0 n a m : Nat} (h : (a, m) ∈ rightSpine a0 n) : 2 ≤ n := by
+    rw [rightSpine] at h
+    by_cases one : n ≤ 1
+    · simp [one] at h
+    · omega
+
+theorem rightSpine_next : ∀ n a0 a m, (a, m) ∈ rightSpine a0 n → 2 ≤ m - splitAt m →
+    (a + splitAt m, m - splitAt m) ∈ rightSpine a0 n := by
+  intro n
+  induction n using Nat.strongRecOn with
+  | _ n ih =>
+  intro a0 a m h two
+  rw [rightSpine] at h ⊢
+  by_cases one : n ≤ 1
+  · simp [one] at h
+  simp only [one, ↓reduceDIte, List.mem_cons, Prod.mk.injEq] at h ⊢
+  have klt := splitAt_lt (n := n) (by omega)
+  rcases h with ⟨rfl, rfl⟩ | h
+  · refine .inr ?_
+    rw [rightSpine]
+    simp [show ¬ (m - splitAt m ≤ 1) by omega]
+  · exact .inr (ih (n - splitAt n) (by have := splitAt_pos n; omega) _ _ _ h two)
+
+/-- A node of the tree over `C` chunks: one chunk, a complete subtree in place, or a node of the
+right edge. -/
+def TreeNode (C a n : Nat) : Prop :=
+  1 ≤ n ∧ a + n ≤ C ∧ (n = 1 ∨ aligned a n = true ∨ (a, n) ∈ rightSpine 0 C)
+
+theorem treeNode_children {C a n : Nat} (h : TreeNode C a n) (two : 2 ≤ n) :
+    TreeNode C a (splitAt n) ∧ TreeNode C (a + splitAt n) (n - splitAt n) := by
+  obtain ⟨_, le, kind⟩ := h
+  have klt := splitAt_lt two
+  have kpos := splitAt_pos n
+  rcases kind with one | al | sp
+  · omega
+  · obtain ⟨e, l, r⟩ := aligned_split al two
+    exact ⟨⟨kpos, by omega, .inr (.inl l)⟩, ⟨by omega, by omega, .inr (.inl (by rw [show n - splitAt n = splitAt n by omega]; exact r))⟩⟩
+  · obtain ⟨_, _, d⟩ := rightSpine_mem C 0 a n sp
+    have da : 2 * splitAt n ∣ a := d (Nat.dvd_zero _)
+    refine ⟨⟨kpos, by omega, .inr (.inl ((aligned_iff _ _).2 ⟨(n - 1).log2, rfl,
+      Nat.dvd_trans ⟨2, Nat.mul_comm _ _⟩ da⟩))⟩, ⟨by omega, by omega, ?_⟩⟩
+    by_cases r1 : n - splitAt n = 1
+    · exact .inl r1
+    · exact .inr (.inr (rightSpine_next C 0 a n sp (by omega)))
+
+theorem mem_treeInsts {cb ib xb len : Nat} {P : Place} {x : List Nat × List Nat} :
+    x ∈ treeInsts cb ib xb len P ↔
+      (∃ j ∈ List.range 15, x ∈ blockFamily cb ib xb len P j) ∨ x ∈ finalInsts cb ib xb len P ∨
+      (∃ m ∈ List.range' 1 (levels (chunkCount len)), x ∈ levelFamily cb ib xb len P m) ∨
+      x ∈ spineInsts cb ib xb len P := by
+  simp only [treeInsts, List.mem_append, List.mem_flatMap, or_assoc]
+
+/-- The chaining compression of every node below the root is in `treeInsts`. -/
+theorem chain_mem (cb ib xb len : Nat) (P : Place) {a n : Nat} (h : TreeNode (chunkCount len) a n)
+    (lt : n < chunkCount len) : chainOfNode cb ib xb len P a n ∈ treeInsts cb ib xb len P := by
+  obtain ⟨pos, le, kind⟩ := h
+  rw [mem_treeInsts]
+  by_cases one : n = 1
+  · subst one
+    refine .inr (.inl ?_)
+    unfold finalInsts
+    rw [List.mem_append]
+    by_cases full : chunkLen len a = 1024
+    · exact .inl (List.mem_map.2 ⟨a, List.mem_filter.2 ⟨List.mem_range.2 (by omega),
+        by simp [full]; omega⟩, rfl⟩)
+    · exact .inr (List.mem_map.2 ⟨a, List.mem_filter.2 ⟨List.mem_range.2 (by omega),
+        by simp [full]; omega⟩, rfl⟩)
+  by_cases al : aligned a n = true
+  · obtain ⟨m, rfl, d⟩ := (aligned_iff a _).1 al
+    have hm : 1 ≤ m := by
+      rcases Nat.eq_zero_or_pos m with e | e
+      · subst e; simp at one
+      · exact e
+    have C2 : 2 ≤ chunkCount len := by have := Nat.one_lt_two_pow (n := m) (by omega); omega
+    have mle : m ≤ (chunkCount len - 1).log2 := (Nat.le_log2 (by omega)).2 (by omega)
+    have lv : levels (chunkCount len) = (chunkCount len - 1).log2 + 1 := by
+      unfold levels; simp only [show ¬ chunkCount len ≤ 1 by omega, ↓reduceIte]
+    refine .inr (.inr (.inl ⟨m, List.mem_range'_1.2 ⟨hm, by omega⟩, ?_⟩))
+    obtain ⟨q, rfl⟩ := d
+    have pos2 := Nat.two_pow_pos m
+    have hq : q + 1 ≤ chunkCount len / 2 ^ m :=
+      (Nat.le_div_iff_mul_le pos2).2 (by rw [Nat.add_mul, Nat.one_mul, Nat.mul_comm]; omega)
+    unfold levelFamily
+    rw [List.mem_append]
+    by_cases rg : regular len m q = true
+    · exact .inl (List.mem_map.2 ⟨q, List.mem_filter.2 ⟨List.mem_range.2 hq, by simp [rg]; omega⟩, by
+        rw [Nat.mul_comm]⟩)
+    · exact .inr (List.mem_map.2 ⟨q, List.mem_filter.2 ⟨List.mem_range.2 hq, by simp [rg]; omega⟩, by
+        rw [Nat.mul_comm]⟩)
+  · rcases kind with e | e | sp
+    · exact absurd e one
+    · exact absurd e al
+    refine .inr (.inr (.inr (List.mem_map.2 ⟨(a, n), List.mem_reverse.2 (List.mem_filter.2 ⟨sp, ?_⟩), rfl⟩)))
+    simp only [Bool.and_eq_true, bne_iff_ne, ne_eq, Bool.not_eq_true']
+    exact ⟨by omega, by simpa using al⟩
+
+/-- **Every compression of the tree is among `treeInsts`.** -/
+theorem tree_mem (cb ib xb len : Nat) (P : Place) :
+    ∀ n a, TreeNode (chunkCount len) a n →
+      ∀ x ∈ (nodeEmit cb ib xb len P a n).2, x ∈ treeInsts cb ib xb len P := by
+  intro n
+  induction n using Nat.strongRecOn with
+  | _ n ih =>
+  intro a hn x hx
+  rw [nodeEmit] at hx
+  by_cases one : n ≤ 1
+  · simp only [one, ↓reduceDIte] at hx
+    obtain ⟨j, hj, rfl⟩ := List.getElem_of_mem hx
+    have len16 : (leafEmit cb ib xb len P a).2.insts.length ≤ 15 := by
+      unfold leafEmit
+      rw [chunkEmit_length]
+      simp only [chunkShape, List.length_map, List.length_range, List.length_nil]
+      unfold blockCount chunkLen; omega
+    rw [mem_treeInsts]
+    refine .inl ⟨j, List.mem_range.2 (by omega), List.mem_filterMap.2 ⟨a,
+      List.mem_range.2 (by have := hn.2.1; have := hn.1; omega), List.getElem?_eq_getElem hj⟩⟩
+  · simp only [one, ↓reduceDIte, List.mem_append, List.mem_cons, List.mem_nil_iff, or_false] at hx
+    have two : 2 ≤ n := by omega
+    have klt := splitAt_lt two
+    have kpos := splitAt_pos n
+    obtain ⟨hl, hr⟩ := treeNode_children hn two
+    have le := hn.2.1
+    rcases hx with (hx | hx) | hx | hx
+    · exact ih _ klt _ hl x hx
+    · exact ih _ (by omega) _ hr x hx
+    · rw [hx, nodeEmit_fst]; exact chain_mem cb ib xb len P hl (by omega)
+    · rw [hx, nodeEmit_fst]; exact chain_mem cb ib xb len P hr (by omega)
 
 /-! ## Accumulation -/
 
@@ -621,24 +904,57 @@ last; a longer image compresses every block and every parent but the root. -/
 def treeComps (len : Nat) : Nat :=
   if chunkCount len ≤ 1 then blockCount len - 1 else blockCount len + chunkCount len - 2
 
-/-- Where each part of `termRows len _ _ b` lives. -/
+/-- Level `m ≥ 1` of the tree over `C` chunks holds a node of the right edge that is not a
+complete subtree and not the root: bit `m - 1` of `C` is set, with a lower bit and a higher one. -/
+def spineAt (C m : Nat) : Bool := C / 2 ^ (m - 1) % 2 == 1 && C % 2 ^ (m - 1) != 0 && 2 ^ m < C
+
+/-- The level-`m` nodes below the root that are compressed for their chaining value: the complete
+subtrees of `2 ^ m` chunks (none when that is the root), then the right edge's node there. -/
+def slotCount (C m : Nat) : Nat := (if 2 ^ m = C then 0 else C / 2 ^ m) + (if spineAt C m then 1 else 0)
+
+/-- Slots of the levels below level `m` (`m ≥ 1`). -/
+def levelOff (C m : Nat) : Nat := ((List.range' 1 (m - 1)).map (slotCount C)).sum
+
+/-- Blocks in chunk `c`. -/
+def blocksIn (len c : Nat) : Nat := blockCount (chunkLen len c)
+
+/-- Words of the chunk blocks: one chunk's blocks but the last; or `256` words per chunk (block
+`j` of chunk `c` at `256 c + 16 j`, the last block's chaining compression at `256 c + 240`) and
+the last chunk's blocks, the chaining compression after them. -/
+def blockWords (len : Nat) : Nat :=
+  if chunkCount len ≤ 1 then compWords * (blockCount len - 1)
+  else 256 * (chunkCount len - 1) + compWords * blocksIn len (chunkCount len - 1)
+
+/-- Where each part of `termRows len _ _ b` lives: constants, image words, the 32 root
+compressions, the level slots, the chunk blocks, the accumulator, the counter table. The
+compressions are placed in the reverse of their order in `termInsts`, so consecutive families
+never continue one another's strides. -/
 def imageBase (b : Nat) : Nat := b + constWords
-def blockBase (len b : Nat) : Nat := imageBase b + imageWords len
-def rootBase (len b : Nat) : Nat := blockBase len b + compWords * treeComps len
-def accBase (len b : Nat) : Nat := rootBase len b + compWords * 32
+def rootBase (len b : Nat) : Nat := imageBase b + imageWords len
+def levelBase (len b : Nat) : Nat := rootBase len b + compWords * 32
+def chunkBase (len b : Nat) : Nat :=
+  levelBase len b + compWords * levelOff (chunkCount len) (levels (chunkCount len) + 1)
+def accBase (len b : Nat) : Nat := chunkBase len b + blockWords len
 /-- Where coordinate `i` of the new accumulator lives. -/
 def sumLoc (len b i : Nat) : Nat := accBase len b + 2 * i + 1
-/-- The chunk counters from `constCount` on (`xconstRows`). -/
+/-- The chunk counters (`xconstRows`). -/
 def xconstBase (len b : Nat) : Nat := accBase len b + 2048
 /-- Words `b .. b + termWords len - 1`. -/
-def termWords (len : Nat) : Nat := xconstBase len 0 + (chunkCount len - constCount)
+def termWords (len : Nat) : Nat := xconstBase len 0 + chunkCount len
 
-/-- The whole chunk tree of the image of `len` bytes. -/
-def treeOf (len b : Nat) : OutLoc × List (List Nat × List Nat) × Nat :=
-  nodeEmit b (imageBase b) (xconstBase len b) len 0 (chunkCount len) (blockBase len b)
+/-- The placement of a whole image: block `j` of chunk `c` at `chunkBase + 256 c + 16 j`, a
+chunk's chaining compression after its blocks (`+ 240` for a chunk of 1024 bytes), and the node of
+`n ≥ 2` chunks from chunk `a` at slot `a / 2^m` of level `m = levels n`: a complete subtree at its
+index, a node of the right edge one past them. Every word from `rootBase` to `accBase` is written
+by exactly one compression (checked below). -/
+def flatPlace (len b : Nat) : Place where
+  blk c := chunkBase len b + 256 * c
+  cvAt a n := if n ≤ 1 then chunkBase len b + 256 * a + compWords * (blocksIn len a - 1) else
+    levelBase len b + compWords * (levelOff (chunkCount len) (levels n) + a / 2 ^ levels n)
 
-#guard (List.range 6).all fun c => let len := [174, 1024, 1025, 3000, 4097, 9000][c]!
-  (treeOf len 0).2.2 = rootBase len 0
+/-- The whole chunk tree of the image of `len` bytes, in the tree's order. -/
+def treeOf (len b : Nat) : OutLoc × List (List Nat × List Nat) :=
+  nodeEmit b (imageBase b) (xconstBase len b) len (flatPlace len b) 0 (chunkCount len)
 
 /-- The AND rows for one image of `len` bytes added (`add`) to or subtracted from the accumulator
 whose coordinate `i` is word `accIn i`. -/
@@ -647,9 +963,26 @@ def termRows (len : Nat) (add : Bool) (accIn : Fin 1024 → Nat) (b : Nat) : Lis
     (List.finRange 1024).flatMap fun i =>
       accRows add (accIn i) (coordLin (rootBase len b) i.val) (accBase len b + 2 * i.val) (sumLoc len b i.val)
 
-/-- Its BLAKE3 compressions: the chunk tree, then the 32 root compressions. -/
+/-- Its BLAKE3 compressions by families (`treeInsts`), then the 32 root compressions. -/
 def termInsts (len b : Nat) : List (List Nat × List Nat) :=
-  (treeOf len b).2.1 ++ rootInsts b (treeOf len b).1 (rootBase len b)
+  treeInsts b (imageBase b) (xconstBase len b) len (flatPlace len b) ++
+    rootInsts b (nodeOut b (imageBase b) (xconstBase len b) len (flatPlace len b) 0 (chunkCount len))
+      (rootBase len b)
+
+/-- Every input word of each compression in `lo .. hi - 1` is written by an earlier one: the order
+in which `fill_arx` computes them. -/
+def readsWritten (insts : List (List Nat × List Nat)) (lo hi : Nat) : Bool :=
+  (insts.foldl (fun (acc : Bool × Array Bool) x =>
+    (acc.1 && x.1.all (fun i => i < lo || hi ≤ i || acc.2.getD (i - lo) false),
+      x.2.foldl (fun a o => a.set! (o - lo) true) acc.2)) (true, Array.replicate (hi - lo) false)).1
+
+-- The circuit runs exactly the tree's compressions and the root's, regrouped; each reads only
+-- words an earlier one wrote; and they write every word from `rootBase` to `accBase` once.
+#guard [73, 174, 1024, 1025, 1100, 2048, 3000, 4097, 6081, 9000, 13000, 20561, 23553].all fun len =>
+  (termInsts len 0).isPerm ((treeOf len 0).2 ++ rootInsts 0 (treeOf len 0).1 (rootBase len 0)) &&
+    (termInsts len 0).length == treeComps len + 32 &&
+    readsWritten (termInsts len 0) (rootBase len 0) (accBase len 0) &&
+    ((termInsts len 0).flatMap (·.2)).mergeSort (· ≤ ·) == List.range' (rootBase len 0) (accBase len 0 - rootBase len 0)
 
 theorem u_toNat (x : BitVec 64) : (u x).toNat = x.toNat % 2 ^ 32 := by
   simp [u, BitVec.toNat_setWidth]
@@ -687,17 +1020,23 @@ theorem termRows_sound (len : Nat) (hl : 0 < len) (hl' : len ≤ 2 ^ 32) (add : 
   have hmask : ∀ r ∈ maskRows (imageBase b) len, r.Sat w := fun r hr => h r (.inl (.inl (.inr hr)))
   have hx : ∀ r ∈ xconstRows (xconstBase len b) (chunkCount len), r.Sat w :=
     fun r hr => h r (.inl (.inr hr))
-  have ht : ∀ x ∈ (treeOf len b).2.1, InstSat w x := fun x hx => hb x (List.mem_append_left _ hx)
+  have hC : 1 ≤ chunkCount len := by unfold chunkCount; omega
+  have ht : ∀ x ∈ (treeOf len b).2, InstSat w x := fun x hx => hb x (List.mem_append_left _
+    (tree_mem _ _ _ _ _ _ _ ⟨hC, by omega, by
+      by_cases one : chunkCount len = 1
+      · exact .inl one
+      · refine .inr (.inr ?_); rw [rightSpine]; simp [show ¬ chunkCount len ≤ 1 by omega]⟩ x hx))
   let img := imageOf w (imageBase b) len
   have himg : img.length = len := imageOf_length w _ len
-  have tree := nodeEmit_sound w b (imageBase b) (xconstBase len b) len k hmask hx hl'
-    (chunkCount len) 0 (blockBase len b) (by unfold chunkCount; omega) (by omega) ht
+  have tree := nodeEmit_sound w b (imageBase b) (xconstBase len b) len (flatPlace len b) k hmask hx hl'
+    (chunkCount len) 0 hC (by omega) ht
   have rr : rootOutput (imageOf w (imageBase b) len) =
       node (chunkList (imageOf w (imageBase b) len) 0 (chunkCount len)) 0 := by
     have := rootOutput_chunks img (by omega)
     rwa [himg] at this
   rw [← rr] at tree
-  have hroot := rootInsts_sound w b k (treeOf len b).1 (rootOutput img) (rootBase len b)
+  rw [nodeEmit_fst] at tree
+  have hroot := rootInsts_sound w b k _ (rootOutput img) (rootBase len b)
     (fun x hx => hb x (List.mem_append_right _ hx)) tree.cv tree.msg tree.len tree.flags tree.lenLe tree.rootLt
   intro ⟨i, hi⟩
   have acc := accRows_sound add (accIn ⟨i, hi⟩) (coordLin (rootBase len b) i) (accBase len b + 2 * i)
@@ -741,30 +1080,27 @@ theorem chunkEmit_isInst (cb tl : Nat) (cv : Fin 8 → Nat) (first : Bool)
       · exact h x hx
       · rw [List.mem_singleton.1 hx]; exact ⟨_, _, _, _, rfl⟩
 
-theorem nodeEmit_isInst (cb ib xb len : Nat) :
-    ∀ n a next, ∀ x ∈ (nodeEmit cb ib xb len a n next).2.1, IsInst x := by
-  intro n
-  induction n using Nat.strongRecOn with
-  | _ n ih =>
-  intro a next x hx
-  rw [nodeEmit] at hx
-  by_cases one : n ≤ 1
-  · simp only [one, ↓reduceDIte] at hx
-    exact chunkEmit_isInst _ _ _ _ _ _ (by simp) x hx
-  · simp only [one, ↓reduceDIte, List.mem_append, List.mem_cons, List.mem_nil_iff, or_false] at hx
-    have two : 2 ≤ n := by omega
-    have kpos := splitAt_pos n
-    have klt := splitAt_lt two
-    rcases hx with (hx | hx) | hx | hx
-    · exact ih _ klt _ _ x hx
-    · exact ih _ (by omega) _ _ x hx
-    · exact ⟨_, _, _, _, hx⟩
-    · exact ⟨_, _, _, _, hx⟩
+theorem treeInsts_isInst (cb ib xb len : Nat) (P : Place) :
+    ∀ x ∈ treeInsts cb ib xb len P, IsInst x := by
+  intro x hx
+  rcases mem_treeInsts.1 hx with ⟨j, _, hx⟩ | hx | ⟨m, _, hx⟩ | hx
+  · obtain ⟨c, _, e⟩ := List.mem_filterMap.1 hx
+    exact chunkEmit_isInst _ _ _ _ _ _ (by simp) x (List.mem_of_getElem? e)
+  · unfold finalInsts at hx
+    rcases List.mem_append.1 hx with hx | hx <;>
+    · obtain ⟨c, _, rfl⟩ := List.mem_map.1 hx
+      exact ⟨_, _, _, _, rfl⟩
+  · unfold levelFamily at hx
+    rcases List.mem_append.1 hx with hx | hx <;>
+    · obtain ⟨q, _, rfl⟩ := List.mem_map.1 hx
+      exact ⟨_, _, _, _, rfl⟩
+  · obtain ⟨p, _, rfl⟩ := List.mem_map.1 hx
+    exact ⟨_, _, _, _, rfl⟩
 
 theorem termInsts_isInst (len b : Nat) : ∀ x ∈ termInsts len b, IsInst x := by
   intro x hx
   rcases List.mem_append.1 hx with hx | hx
-  · exact nodeEmit_isInst _ _ _ _ _ _ _ x hx
+  · exact treeInsts_isInst _ _ _ _ _ x hx
   · obtain ⟨t, _, rfl⟩ := List.mem_map.1 hx
     exact ⟨_, _, _, _, rfl⟩
 
