@@ -28,6 +28,7 @@ pub fn ix_close(
             AccountMeta::new(pool5_pda(program, pool_id).0, false),
             AccountMeta::new(pool5_nullifier_pda(program, pool_id, &marker).0, false),
             AccountMeta::new_readonly(system_program::ID, false),
+            crate::coreceipt_flash::pool5_ledger_meta(program, pool_id),
         ],
         data: args.encode_bytes(),
     }

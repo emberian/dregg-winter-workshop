@@ -9,6 +9,7 @@ use super::{
     Sysvar, POOL5_QUAD_DEPTH, SEED_POOL5,
 };
 use dreggference_wire::pool5_short::{ShortClose, ShortReceipt};
+use dreggference_d12::{Facts, Kind};
 
 /// [sponsor (signer, w), pool (w), nullifier (w), system].
 /// The sponsor has no choice of amounts or destinations. The existing
@@ -19,6 +20,7 @@ pub(crate) fn close(
     accounts: &mut [AccountView],
     body: &[u8],
 ) -> ProgramResult {
+    let (accounts, ledger) = super::pool5_ledger::split_ledger(accounts)?;
     let [payer, pool, marker, _system] = accounts else {
         return Err(ProgramError::NotEnoughAccountKeys);
     };
@@ -40,11 +42,17 @@ pub(crate) fn close(
         let result = args
             .check(&state.pool_scope(program_id.as_array()), slot)
             .ok_or(err(DreggError::Pool5Invalid))?;
-        if args.index >= state.next_leaf_index() || !state.is_known_root(&result.pool_root) {
+        if args.index >= state.next_leaf_index() {
             return Err(perr(Pool5Error::UnknownRoot));
         }
         (*state.pool_id(), args.tick, result)
     };
+    super::pool5_ledger::admit_append(program_id, ledger, pool, Some((&result.pool_root, &[])), 0, Facts {
+        nonzero: result.nullifier != [0; 32],
+        unspent: super::pool5_ledger::unspent(marker),
+        n: [result.payee, result.refund].iter().filter(|cm| **cm != [0; 32]).count() as u64,
+        ..super::pool5_ledger::facts(Kind::Collect)
+    })?;
     create_pool5_nullifier(program_id, payer, marker, &pool_id, &result.nullifier, slot)?;
     let mut first = None;
     for cm in [result.payee, result.refund] {

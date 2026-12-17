@@ -27,6 +27,7 @@ use dreggference_wire::pool5_joinsplit::{
     pool5_joinsplit_binding, ExecutePool5JoinSplitArgs, Pool5JoinSplitPublic, POOL5_JS_DISCOVERY_EVENT_TAG,
 };
 use dreggference_wire::protocol::{DreggError, NATIVE_SOL_MINT};
+use dreggference_d12::{Facts, Kind};
 use pinocchio::{
     cpi::{Seed, Signer},
     error::ProgramError,
@@ -504,9 +505,6 @@ fn credit_asset_vault(
     amount: u64,
     decimals: u8,
 ) -> ProgramResult {
-    if amount == 0 {
-        return Err(err(DreggError::InvalidInstruction));
-    }
     let is_sol = *asset_mint == NATIVE_SOL_MINT;
     if is_sol == spl_accounts.is_some() {
         return Err(err(DreggError::MintMismatch));
@@ -843,6 +841,7 @@ pub(crate) fn deposit_pool5_note(
     accounts: &mut [AccountView],
     body: &[u8],
 ) -> ProgramResult {
+    let (accounts, ledger) = pool5_ledger::split_ledger(accounts)?;
     let spl = if accounts.len() == acc::DEPOSIT_SOL_LEN {
         false
     } else if accounts.len() == acc::DEPOSIT_SPL_LEN {
@@ -856,6 +855,14 @@ pub(crate) fn deposit_pool5_note(
     }
     let meta = load_pool5_meta(&accounts[acc::DEPOSIT_POOL5], program_id, None)?;
     let cm = args.note.commitment();
+    pool5_ledger::admit_append(program_id, ledger, &accounts[acc::DEPOSIT_POOL5], None, 0, Facts {
+        positive: args.note.amount != 0,
+        cms: cm != [0; 32],
+        n: 1,
+        bal: pool5_ledger::liability(program_id, &accounts[acc::DEPOSIT_VAULT], &meta.pool_id, &args.note.asset_id)?,
+        amount: args.note.amount.into(),
+        ..pool5_ledger::facts(Kind::Credit)
+    })?;
 
     let (head, tail) = accounts.split_at_mut(acc::DEPOSIT_VAULT);
     let payer = &head[acc::DEPOSIT_PAYER];
@@ -891,6 +898,7 @@ pub(crate) fn spend_pool5_private(
     accounts: &mut [AccountView],
     body: &[u8],
 ) -> ProgramResult {
+    let (accounts, ledger) = pool5_ledger::split_ledger(accounts)?;
     let spl = if accounts.len() == acc::SPEND_SOL_LEN {
         false
     } else if accounts.len() == acc::SPEND_SPL_LEN {
@@ -901,12 +909,16 @@ pub(crate) fn spend_pool5_private(
     let (body, prefix) = split_spend_body(body, SpendPool5PrivateArgs::BODY_LEN)
         .ok_or(err(DreggError::InvalidInstruction))?;
     let args = SpendPool5PrivateArgs::decode(body).ok_or(err(DreggError::InvalidInstruction))?;
-    if args.nf0 == args.nf1 {
-        return Err(perr(Pool5Error::DuplicateNullifier));
-    }
-    let meta = load_pool5_meta_with_prefix(
-        &accounts[acc::SPEND_POOL5], program_id, &[(&args.pool_root, prefix)],
-    )?;
+    let meta = load_pool5_meta(&accounts[acc::SPEND_POOL5], program_id, None)?;
+    pool5_ledger::admit_append(program_id, ledger, &accounts[acc::SPEND_POOL5], Some((&args.pool_root, prefix)), 0, Facts {
+        nonzero: args.nf0 != [0; 32] && args.nf1 != [0; 32],
+        distinct: args.nf0 != args.nf1,
+        unspent: pool5_ledger::unspent(&accounts[acc::SPEND_NF0]) && pool5_ledger::unspent(&accounts[acc::SPEND_NF1]),
+        n: args.cm_out.iter().filter(|cm| **cm != [0; 32]).count() as u64,
+        bal: if args.pub_out == 0 { 0 } else { pool5_ledger::liability(program_id, &accounts[acc::SPEND_VAULT], &meta.pool_id, &args.pub_asset)? },
+        amount: args.pub_out.into(),
+        ..pool5_ledger::facts(Kind::Spend)
+    })?;
     let recipient_tok_key = if spl {
         *accounts[acc::SPEND_RECIPIENT_TOK].address().as_array()
     } else {
@@ -1166,6 +1178,7 @@ pub(crate) fn flash_settle_coreceipt_fill(
     accounts: &mut [AccountView],
     body: &[u8],
 ) -> ProgramResult {
+    let (accounts, ledger) = pool5_ledger::split_ledger(accounts)?;
     let spl = if accounts.len() == acc::FLASH_SETTLE_SOL_LEN {
         false
     } else if accounts.len() == acc::FLASH_SETTLE_SPL_LEN {
@@ -1202,6 +1215,14 @@ pub(crate) fn flash_settle_coreceipt_fill(
     if args.buy_delivered != lock.buy_delivered {
         return Err(cerr(CoReceiptFlashError::ProceedsCommitmentMismatch));
     }
+    pool5_ledger::admit_append(program_id, ledger, &accounts[acc::FLASH_SETTLE_POOL5], None, 0, Facts {
+        positive: args.buy_delivered != 0,
+        cms: lock.buy_proceeds_cm != [0; 32] && (lock.rem_after == 0 || lock.remainder_cm != [0; 32]),
+        n: 1 + u64::from(lock.rem_after > 0),
+        bal: pool5_ledger::liability(program_id, &accounts[acc::FLASH_SETTLE_BUY_VAULT], &lock.pool_id, &lock.buy_mint)?,
+        amount: args.buy_delivered.into(),
+        ..pool5_ledger::facts(Kind::Credit)
+    })?;
 
     // Pull `buy_delivered` of `buy_mint` into `Pool5AssetVault(buy_mint)`.
     {
@@ -1237,9 +1258,6 @@ pub(crate) fn flash_settle_coreceipt_fill(
 
     // Rolling partial fill: atomically mint `RemainderCoReceiptNote` if `rem_after > 0`!
     if lock.rem_after > 0 {
-        if lock.remainder_cm == [0u8; 32] {
-            return Err(cerr(CoReceiptFlashError::RemainderCommitmentMismatch));
-        }
         insert_pool5_leaf(&mut accounts[acc::FLASH_SETTLE_POOL5], lock.remainder_cm)?;
     }
 
@@ -1258,6 +1276,7 @@ pub(crate) fn cancel_or_reclaim_coreceipt(
     accounts: &mut [AccountView],
     body: &[u8],
 ) -> ProgramResult {
+    let (accounts, ledger) = pool5_ledger::split_ledger(accounts)?;
     let spl = if accounts.len() == acc::CANCEL_SOL_LEN {
         false
     } else if accounts.len() == acc::CANCEL_SPL_LEN {
@@ -1273,11 +1292,15 @@ pub(crate) fn cancel_or_reclaim_coreceipt(
     let now_slot = Clock::get()?.slot;
     let ev = evaluate_cancel_terms(&head, now_slot)?;
 
-    let meta = load_pool5_meta(
-        &accounts[acc::CANCEL_POOL5],
-        program_id,
-        Some(head.pool_root),
-    )?;
+    let meta = load_pool5_meta(&accounts[acc::CANCEL_POOL5], program_id, None)?;
+    pool5_ledger::admit_append(program_id, ledger, &accounts[acc::CANCEL_POOL5], Some((head.pool_root, &[])), 0, Facts {
+        nonzero: *head.nullifier != [0; 32],
+        unspent: pool5_ledger::unspent(&accounts[acc::CANCEL_NULLIFIER]),
+        n: u64::from(*head.refund_cm != [0; 32]),
+        bal: if head.public_out == 0 { 0 } else { pool5_ledger::liability(program_id, &accounts[acc::CANCEL_VAULT], &meta.pool_id, &ev.sell_mint)? },
+        amount: head.public_out.into(),
+        ..pool5_ledger::facts(Kind::Spend)
+    })?;
     let recipient_tok_key = if spl {
         *accounts[acc::CANCEL_RECIPIENT_TOK].address().as_array()
     } else {
@@ -1361,6 +1384,7 @@ pub(crate) fn settle_or_refund_pool5_payword(
     accounts: &mut [AccountView],
     body: &[u8],
 ) -> ProgramResult {
+    let (accounts, ledger) = pool5_ledger::split_ledger(accounts)?;
     let spl = if accounts.len() == acc::PAYWORD_SOL_LEN {
         false
     } else if accounts.len() == acc::PAYWORD_SPL_LEN {
@@ -1373,9 +1397,13 @@ pub(crate) fn settle_or_refund_pool5_payword(
     let args = SettleOrRefundPool5PayWordArgs::decode(body)
         .ok_or(err(DreggError::InvalidInstruction))?;
     let now_slot = Clock::get()?.slot;
-    let meta = load_pool5_meta_with_prefix(
-        &accounts[acc::PAYWORD_POOL5], program_id, &[(&args.pool_root, prefix)],
-    )?;
+    let meta = load_pool5_meta(&accounts[acc::PAYWORD_POOL5], program_id, None)?;
+    pool5_ledger::admit_append(program_id, ledger, &accounts[acc::PAYWORD_POOL5], Some((&args.pool_root, prefix)), 0, Facts {
+        nonzero: args.nullifier != [0; 32],
+        unspent: pool5_ledger::unspent(&accounts[acc::PAYWORD_NULLIFIER]),
+        n: [args.payee_proceeds_cm, args.payer_refund_cm].iter().filter(|cm| **cm != [0; 32]).count() as u64,
+        ..pool5_ledger::facts(Kind::Collect)
+    })?;
     let recipient_tok_key = if spl {
         *accounts[acc::PAYWORD_RECIPIENT_TOK].address().as_array()
     } else {
@@ -1489,6 +1517,7 @@ pub(crate) fn execute_pool5_joinsplit(
     // A pair adds NF0, NF1, recipient and optionally recipient-token.
     // Neither note is reserved during proving. Single execution stays
     // available, and conflicting spends compete for the same markers.
+    let (accounts, ledger) = pool5_ledger::split_ledger(accounts)?;
     let width = ExecutePool5JoinSplitArgs::BODY_LEN;
     let pair = body.len() == 2 * width
         || body.len() == 2 * width + dreggference_wire::pool5::refresh::PREFIX_PROOF_BYTES;
@@ -1505,13 +1534,26 @@ pub(crate) fn execute_pool5_joinsplit(
     let invalid = || err(DreggError::InvalidInstruction);
     let args = ExecutePool5JoinSplitArgs::decode(body.get(..width).ok_or_else(invalid)?)
         .ok_or_else(invalid)?;
-    if args.nf0 == args.nf1 {
-        return Err(perr(Pool5Error::DuplicateNullifier));
-    }
     let outflow = args.public_outflow().ok_or(err(DreggError::ArithmeticOverflow))?;
-    let meta = load_pool5_meta_with_prefix(
-        &accounts[acc::JOINSPLIT_POOL5], program_id, &[(&args.pool_root, prefix)],
-    )?;
+    let meta = load_pool5_meta(&accounts[acc::JOINSPLIT_POOL5], program_id, None)?;
+    let vault = pool5_ledger::liability(program_id, &accounts[acc::JOINSPLIT_VAULT], &meta.pool_id, &args.pub_asset)?;
+    // Each leg is one append of two outputs. The second is admitted after the first: its tree is
+    // two positions longer, its vault lower by the first outflow, and the first leg's nullifiers
+    // count as spent.
+    let leg = |a: &ExecutePool5JoinSplitArgs, markers: [&AccountView; 2], burned: &[[u8; 32]], extra, bal| {
+        pool5_ledger::admit_append(program_id, ledger, &accounts[acc::JOINSPLIT_POOL5], Some((&a.pool_root, prefix)), extra, Facts {
+            nonzero: a.nf0 != [0; 32] && a.nf1 != [0; 32],
+            distinct: a.nf0 != a.nf1,
+            unspent: markers.iter().all(|m| pool5_ledger::unspent(m))
+                && !burned.iter().any(|b| b == &a.nf0 || b == &a.nf1),
+            cms: a.cm_out0 != [0; 32] && a.cm_out1 != [0; 32],
+            n: 2,
+            bal,
+            amount: a.public_outflow().map_or(u128::MAX, u128::from),
+            ..pool5_ledger::facts(Kind::Spend)
+        })
+    };
+    leg(&args, [&accounts[acc::JOINSPLIT_NF0], &accounts[acc::JOINSPLIT_NF1]], &[], 0, vault)?;
     let relayer = accounts[acc::JOINSPLIT_RELAYER].address().as_array();
     let first = joinsplit_statement(&meta, &args, accounts[acc::JOINSPLIT_RECIPIENT].address().as_array(), relayer);
     let second = if pair {
@@ -1521,9 +1563,7 @@ pub(crate) fn execute_pool5_joinsplit(
         }
         outflow.checked_add(other.public_outflow().ok_or(err(DreggError::ArithmeticOverflow))?)
             .ok_or(err(DreggError::ArithmeticOverflow))?;
-        if other.nf0 == other.nf1 || [args.nf0, args.nf1].iter().any(|x| x == &other.nf0 || x == &other.nf1) {
-            return Err(perr(Pool5Error::DuplicateNullifier));
-        }
+        leg(&other, [&accounts[base], &accounts[base + 1]], &[args.nf0, args.nf1], 2, vault.saturating_sub(outflow))?;
         Some(other)
     } else { None };
     let root = match &second {
@@ -1580,6 +1620,7 @@ pub(crate) fn execute_pool5_rfq(
     body: &[u8],
 ) -> ProgramResult {
     use dreggference_wire::pool5_joinsplit::rfq;
+    let (accounts, ledger) = pool5_ledger::split_ledger(accounts)?;
     let [writer, sa, sb, pool, a0, a1, b0, b1, verifier, _system] = accounts else {
         return Err(ProgramError::NotEnoughAccountKeys);
     };
@@ -1596,20 +1637,28 @@ pub(crate) fn execute_pool5_rfq(
     let a = ExecutePool5JoinSplitArgs::decode(&body[8..8 + width]).ok_or_else(invalid)?;
     let b = ExecutePool5JoinSplitArgs::decode(&body[8 + width..]).ok_or_else(invalid)?;
     let capsules = [rfq::capsule(&a).ok_or_else(invalid)?, rfq::capsule(&b).ok_or_else(invalid)?];
-    if a.nf0 == b.nf0 || a.nf0 == b.nf1 || a.nf1 == b.nf0 || a.nf1 == b.nf1 {
-        return Err(perr(Pool5Error::DuplicateNullifier));
+    // Both legs are admitted against the same pre-state, so a boundary eviction during the first
+    // append cannot change either decision. Legs on one root share whichever refresh suffix was
+    // supplied. The second leg counts the first leg's nullifiers as spent and its tree as two
+    // positions longer. Neither leg moves value.
+    let same = a.pool_root == b.pool_root;
+    let pa = if pa.is_empty() && same { pb } else { pa };
+    let pb = if pb.is_empty() && same { pa } else { pb };
+    let meta = load_pool5_meta(pool, program_id, None)?;
+    for (leg, prefix, markers, burned, extra) in [
+        (&a, pa, [&*a0, &*a1], &[][..], 0),
+        (&b, pb, [&*b0, &*b1], &[a.nf0, a.nf1][..], 2),
+    ] {
+        pool5_ledger::admit_append(program_id, ledger, pool, Some((&leg.pool_root, prefix)), extra, Facts {
+            nonzero: leg.nf0 != [0; 32] && leg.nf1 != [0; 32],
+            distinct: leg.nf0 != leg.nf1,
+            unspent: markers.iter().all(|m| pool5_ledger::unspent(m))
+                && !burned.iter().any(|x| x == &leg.nf0 || x == &leg.nf1),
+            cms: leg.cm_out0 != [0; 32] && leg.cm_out1 != [0; 32],
+            n: 2,
+            ..pool5_ledger::facts(Kind::Spend)
+        })?;
     }
-    // Check both roots against the same pre-state. Even a boundary
-    // eviction during the first append must not change either decision.
-    let roots = [(&a.pool_root, pa), (&b.pool_root, pb)];
-    let checks = if a.pool_root != b.pool_root || (!pa.is_empty() && !pb.is_empty()) {
-        &roots[..]
-    } else if pa.is_empty() {
-        &roots[1..]
-    } else {
-        &roots[..1]
-    };
-    let meta = load_pool5_meta_with_prefix(pool, program_id, checks)?;
     let quote = rfq::quote(&meta.pool_scope, expiry, &capsules).ok_or_else(invalid)?;
     for (leg, stage) in [(&a, &*sa), (&b, &*sb)] {
         let stmt = rfq::statement(&meta.pool_scope, &quote, leg).ok_or_else(invalid)?;

@@ -82,8 +82,79 @@ fn reserved_capacity(view: &PoolView, tickets: u32) -> u64 {
     dreggference_d12::reserved(view.capacity, tickets.into())
 }
 
-fn unspent(marker: &AccountView) -> bool {
+pub(crate) fn unspent(marker: &AccountView) -> bool {
     marker.data_len() == 0 && marker.owned_by(&pinocchio_system::ID)
+}
+
+/// Facts of an append of `kind` before the instruction states its own: every set fact true, no
+/// leaves, no value. The pool's size, capacity and root are filled in by [`admit_append`].
+pub(crate) fn facts(kind: Kind) -> Facts {
+    Facts {
+        kind,
+        scope: true,
+        root: true,
+        nonzero: true,
+        distinct: true,
+        unspent: true,
+        cms: true,
+        same: true,
+        positive: true,
+        held: true,
+        leaves: 0,
+        cap: 0,
+        n: 0,
+        bal: 0,
+        amount: 0,
+    }
+}
+
+/// The pool's ledger account, which every appending instruction carries as its last account,
+/// and the instruction's own accounts before it.
+pub(crate) fn split_ledger(
+    accounts: &mut [AccountView],
+) -> Result<(&mut [AccountView], &AccountView), ProgramError> {
+    let (ledger, rest) = accounts
+        .split_last_mut()
+        .ok_or(ProgramError::NotEnoughAccountKeys)?;
+    Ok((rest, ledger))
+}
+
+/// The liability of the pool's vault of `asset`, or zero when it does not exist yet.
+pub(crate) fn liability(
+    program_id: &Address,
+    vault: &AccountView,
+    pool_id: &[u8; 32],
+    asset: &[u8; 32],
+) -> Result<u64, ProgramError> {
+    if !vault.owned_by(program_id) {
+        return Ok(0);
+    }
+    Ok(Pool5AssetVault::unpack(&vault.try_borrow()?)
+        .filter(|v| &v.pool_id == pool_id && &v.asset_mint == asset)
+        .map_or(0, |v| v.liability))
+}
+
+/// Admit one append of a Pool5 instruction through `D12Room.step64` before it changes anything.
+/// The tree's size `extra` positions ahead (the earlier legs of the same instruction) and the
+/// capacity the pool's outstanding tickets leave come from the pool and ledger accounts; `root`
+/// (the statement's root and its refresh suffix) is looked up in the pool's rings, and a
+/// statement without a root has none to check.
+#[inline(never)]
+pub(crate) fn admit_append(
+    program_id: &Address,
+    ledger: &AccountView,
+    pool: &AccountView,
+    root: Option<(&[u8; 32], &[u8])>,
+    extra: u64,
+    mut f: Facts,
+) -> ProgramResult {
+    let data = pool.try_borrow()?;
+    let state = Pool5State::load(&*data).ok_or(err(DreggError::Pool5Invalid))?;
+    let (l, _) = read_ledger(program_id, ledger, state.pool_id())?;
+    f.root = root.is_none_or(|(r, p)| state.check_spend_root(r, p).is_ok());
+    f.leaves = u64::from(state.next_leaf_index()) + extra;
+    f.cap = dreggference_d12::reserved(state.capacity().into(), l.tickets.into());
+    admit(&f)
 }
 
 /// The pool's ledger account, or a new one when it does not exist yet.

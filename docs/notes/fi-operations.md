@@ -283,10 +283,16 @@ segregated allowance its principal funded with an ordinary private
 payment, so the cap is the pool's value conservation; stopping the agent
 after its grant expires is done off chain by the counterparty who signs
 the 119 approval. A spend circuit with a public expiry bound would move
-that stop on chain; it does not exist yet. The pool's older appending
-instructions (97, 98, 99, 102, 103, 115, 116) do not read the ledger
-account, so they can fill the last positions a ticket reserves; on the
-live depth-12 pool that is the last `3 × tickets` of 16,777,216.
+that stop on chain; it does not exist yet.
+
+Every instruction that appends to the pool (97, 98, 100, 101, 102, 103,
+115, 116) now carries the ledger account as its last account and is
+refused when it would take positions an outstanding ticket reserves. A
+relay or wallet built before the upgrade sends one account fewer and is
+refused (`NotEnoughAccountKeys`, or the wrong account read as the ledger
+account); this is why the relay is replaced after the upgrade, never
+before. The browser deposit names the ledger account from the same site
+build.
 
 ### Solana withdrawal and wallet recovery
 

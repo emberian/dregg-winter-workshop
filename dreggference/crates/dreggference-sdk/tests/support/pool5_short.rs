@@ -110,7 +110,7 @@ impl Fixture<'_> {
         let refund = packet(&timeout);
         assert_eq!(payment.accounts, refund.accounts);
         assert_eq!(payment.accounts[2].pubkey, marker);
-        assert_eq!(payment.accounts.len(), 4);
+        assert_eq!(payment.accounts.len(), 5);
         let refuse = |svm: &mut LiteSVM, ix: &Instruction| {
             let pool = pool5_pda(&self.program, &self.pool_id).0;
             let before = [pool, marker, vault].map(|a| svm.get_account(&a));

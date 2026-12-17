@@ -4,8 +4,9 @@ import Dreggference.D12Room
 /-!
 # Retained exit tickets on chain
 
-The `DRGPOOL5` arms `RETAIN_POOL5_PAYWORD` (118) and `SPEND_POOL5_TICKET` (119) of
-dreggference-program (`src/coreceipt_flash/pool5_ledger.rs`) admit an append with
+Every `DRGPOOL5` instruction of dreggference-program that appends to the tree (97, 98, 100,
+101, 102, 103, 115, 116, and the ticket arms 118 and 119 in `src/coreceipt_flash/pool5_ledger.rs`)
+admits its append with
 `D12Room.step64`, linked from this project's C through dreggference-d12, passing as the
 capacity the pool's `4 ^ depth` positions less `spendLeaves` for every ticket outstanding after
 the append (`reserved`). The chain has no checkpoint, so `D12Room.room` is not asked there.
@@ -58,11 +59,12 @@ theorem admit_fits {a : Facts} (h : admit a = 0) : a.leaves + a.n ≤ a.cap := b
         · exact debit_full h
     · cases h
 
-/-- An append of at least one leaf admitted under `reserved c t` leaves `spendLeaves`
-positions of `c` for each of the `t` tickets outstanding after it. The program discharges
-`0 < a.n`: a collection appends its proceeds (and its refund when there is one), and a spend
-passes its three output commitments. -/
-theorem reserve_kept {a : Facts} {c t : Nat} (pos : 0 < a.n)
+/-- An append admitted under `reserved c t` leaves `spendLeaves` positions of `c` for each of the
+`t` tickets outstanding after it, when it appends at least one leaf or the room already held
+before it. Every appending instruction of the program is admitted this way, so `fits` is
+discharged by induction over the pool's appends from the empty tree (where `t = 0`): an append
+with no leaf leaves the tree as the previous admitted append left it. -/
+theorem reserve_kept {a : Facts} {c t : Nat} (fits : 0 < a.n ∨ a.leaves + spendLeaves * t ≤ c)
     (h : admit { a with cap := reserved c t } = 0) :
     a.leaves + a.n + spendLeaves * t ≤ c := by
   have := admit_fits h
@@ -79,9 +81,7 @@ private theorem debit_seven {scope root nonzero distinct unspent cms : Bool}
 /-- While `leaves + spendLeaves * t ≤ c` holds with `t` tickets outstanding, the three-output
 spend that releases one of them is not refused for a full tree when it is asked with the
 capacity `reserved c (t - 1)` of the tickets left after it. `room` holds after every append of
-arms 118 and 119 by `reserve_kept`. The pool's other appending arms (97, 98, 99, 102, 103, 115,
-116) do not read the ledger account and do not ask for the reservation; on a pool they fill to
-within `spendLeaves * t` positions of its capacity, `room` is not discharged. -/
+every appending instruction by `reserve_kept`. -/
 theorem release_fits {a : Facts} {c t : Nat} (spend : a.kind = 1) (three : a.n = spendLeaves)
     (held : 0 < t) (room : a.leaves + spendLeaves * t ≤ c) :
     admit { a with cap := reserved c (t - 1) } ≠ 7 := by

@@ -120,6 +120,8 @@ pub fn ix_retain_pool5_payword(
     let mut ix = ix_settle_or_refund_pool5_payword(
         program_id, fee_payer, zk_verifier_program, zk_stage, pool_id, &ticket, args, None,
     );
+    // 118 names its ledger account at its own position, not last.
+    ix.accounts.pop();
     ix.data[0] = ix::RETAIN_POOL5_PAYWORD;
     ix.data.extend_from_slice(prefix);
     ix.data.extend_from_slice(effect);
@@ -154,6 +156,8 @@ pub fn ix_spend_pool5_ticket(
     let mut ix = ix_spend_pool5_private(
         program_id, fee_payer, zk_verifier_program, zk_stage, pool_id, recipient, args, spl,
     );
+    // 119 names its ledger account among its own four.
+    ix.accounts.pop();
     ix.data[0] = ix::SPEND_POOL5_TICKET;
     ix.data.extend_from_slice(prefix);
     ix.accounts.push(AccountMeta::new(pool5_ledger_pda(program_id, pool_id), false));
