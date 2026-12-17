@@ -271,3 +271,41 @@ fn the_gpu_prover_sends_the_cpu_messages() {
         assert!(cpu == gpu, "seed {seed} vars {vars:?}: the GPU prover's messages, point and finals are the CPU prover's");
     }
 }
+
+/// Wall time of the whole skip zerocheck on one region of 2^20 rows, CPU and in a GPU scope, and
+/// the scope's kernel times (`DSIG_SLAB_TRACE=1` adds the phases).
+/// `cargo test -p dsig-slab --features vulkan --lib skip::tests::gpu_time -- --ignored --nocapture`
+#[cfg(feature = "vulkan")]
+#[test]
+#[ignore = "measurement"]
+fn gpu_time() {
+    use crate::gpu::{GpuService, try_with_gpu};
+    let service = GpuService::start().expect("a Vulkan device for the GPU prover");
+    let d = domain();
+    let mut rng = SplitMix64::new(5);
+    let v = 20usize;
+    let tau = tau_of(d, v, &mut rng);
+    let alpha = ext(&mut rng);
+    let (a, b) = (rows(&mut rng, WORDS << v), rows(&mut rng, WORDS << v));
+    let prove_once = || {
+        let regions = vec![SkipRegion { a: dsig_field::arena::copied(&a), b: dsig_field::arena::copied(&b) }];
+        let mut tp = BinTranscript::new(b"skip-gpu-time");
+        let mut tx = Tx::plain(&mut tp);
+        prove(&tau, alpha, regions, b"skip", b"rows", &mut tx).0
+    };
+    for _ in 0..3 {
+        let t = std::time::Instant::now();
+        let cpu = prove_once();
+        let cpu_ms = t.elapsed().as_secs_f64() * 1e3;
+        let t = std::time::Instant::now();
+        let (gpu, stats) = try_with_gpu(&service.client(), prove_once).expect("a GPU scope");
+        let gpu_ms = t.elapsed().as_secs_f64() * 1e3;
+        assert!(cpu == gpu, "the GPU prover's messages are the CPU prover's");
+        println!(
+            "skip zerocheck 2^{v} rows: CPU {cpu_ms:.1} ms, GPU scope {gpu_ms:.1} ms (products kernel {:.2} ms, row-round kernels {:.2} ms), threads {}",
+            stats.skip_gpu_kernel_ms,
+            stats.zerocheck_gpu_kernel_ms,
+            par::threads()
+        );
+    }
+}
