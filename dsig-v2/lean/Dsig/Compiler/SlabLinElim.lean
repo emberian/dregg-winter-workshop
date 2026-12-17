@@ -918,4 +918,276 @@ theorem elimCompact_complete {keep : List Nat} {c c2 : Circuit} {kept : Array Na
       obtain ⟨rfl, rfl⟩ := h
       exact compact_complete c1 _ h2 pubIo w (elim_complete h1 pubIo w hs)
 
+/-! ## Public words as forms
+
+After elimination a public word may be pinned to a constant by its rows (`w p = c`), or read by
+no row at all (a state word a step neither reads nor writes). Neither needs to be committed:
+`lanes ro c` drops the rows that pin a constant public word and gives every public position a
+form (`PortForm`): a word of the result, a constant, or a free value (positions naming one free
+value must agree, and nothing else constrains it). The result has no public words; a prover of
+lanes links the word forms, and a receiver checks the constant forms and the free values
+(for a chain: start and end agree) on its own. `lanes_sound` and `lanes_complete` give the
+witness maps both ways; `findRoles` proposes the roles and `portsOk` decides them. -/
+
+inductive PortForm where
+  | word (i : Nat)
+  | const (c : BitVec 64)
+  | free (v : Nat)
+  deriving Repr, DecidableEq, Inhabited
+
+def PortForm.eval (w f : Nat → BitVec 64) : PortForm → BitVec 64
+  | .word i => w i
+  | .const c => c
+  | .free v => f v
+
+/-- The word and constant a row pins: its linear part is `p ⊕ c`. -/
+def pinOf (r : SlabAndRow) : Option (Nat × BitVec 64) :=
+  match linPart r with
+  | some ⟨c, [(p, .id)]⟩ => some (p, c)
+  | _ => none
+
+theorem pinOf_sat {r : SlabAndRow} {p : Nat} {c : BitVec 64} (h : pinOf r = some (p, c))
+    (w : Nat → BitVec 64) : r.Sat w ↔ w p = c := by
+  unfold pinOf at h
+  split at h
+  · rename_i c' p' hL
+    cases h
+    rw [linPart_sat hL]
+    show c ^^^ w p = 0#64 ↔ w p = c
+    rw [BitVec.xor_eq_zero_iff]
+    exact eq_comm
+  · cases h
+
+/-- The role of each public word: `some (.const c)`, `some (.free i)`, or `none` (a word). -/
+abbrev Roles := Array (Option PortForm)
+
+def Roles.get (ro : Roles) (i : Nat) : Option PortForm := ro.getD i none
+
+def dropped (ro : Roles) (r : SlabAndRow) : Bool :=
+  match pinOf r with
+  | some (p, c) => ro.get p == some (.const c)
+  | none => false
+
+def keptRows (ro : Roles) (c : Circuit) : List SlabAndRow :=
+  c.base.andRows.filter fun r => !dropped ro r
+
+/-- The circuit without public words and without the rows that pin constant public words. -/
+def lanesBody (ro : Roles) (c : Circuit) : Circuit :=
+  { base := { c.base with pubIoWords := [], andRows := keptRows ro c }, calls := c.calls }
+
+def roleOk (ro : Roles) (c : Circuit) (i : Nat) : Bool :=
+  match ro.get i with
+  | some (.const k) => c.base.andRows.any fun r => pinOf r == some (i, k)
+  | some (.word _) => false
+  | some (.free v) => v == i
+  | none => (lanesBody ro c).readWords.contains i
+
+def portsOk (ro : Roles) (c : Circuit) : Bool :=
+  c.base.blocks.isEmpty && c.calls.isEmpty && c.base.shoutReads.isEmpty &&
+  c.base.shoutTables.isEmpty &&
+  (keptRows ro c).all (fun r => (rowWords r).all fun i => (ro.get i).isNone) &&
+  c.base.mulRows.all (fun r => (mulWords r).all fun i => (ro.get i).isNone) &&
+  c.base.pubIoWords.all (roleOk ro c)
+
+/-- Each public position's form, words numbered as in the compacted result. -/
+def portForm (ro : Roles) (rank : Array Nat) (i : Nat) : PortForm :=
+  match ro.get i with
+  | some f => f
+  | none => .word (rank.getD i 0)
+
+/-- The lane circuit, the form of each public position, and the word of `c` each word is. -/
+def lanes (ro : Roles) (c : Circuit) : Option (Circuit × List PortForm × Array Nat) :=
+  if portsOk ro c then
+    let b := lanesBody ro c
+    (b.compact).map fun c3 => (c3, c.base.pubIoWords.map (portForm ro b.rank), b.keep)
+  else none
+
+structure PortsFacts (ro : Roles) (c : Circuit) : Prop where
+  blocks : c.base.blocks = []
+  calls : c.calls = []
+  reads : c.base.shoutReads = []
+  tables : c.base.shoutTables = []
+  kept : ∀ r ∈ keptRows ro c, ∀ i ∈ rowWords r, ro.get i = none
+  muls : ∀ r ∈ c.base.mulRows, ∀ i ∈ mulWords r, ro.get i = none
+  pub : ∀ i ∈ c.base.pubIoWords, roleOk ro c i = true
+
+theorem portsOk_facts {ro : Roles} {c : Circuit} (h : portsOk ro c = true) : PortsFacts ro c := by
+  unfold portsOk at h
+  simp only [Bool.and_eq_true, List.isEmpty_iff, List.all_eq_true,
+    Option.isNone_iff_eq_none] at h
+  obtain ⟨⟨⟨⟨⟨⟨hb, hc⟩, hr⟩, ht⟩, hk⟩, hm⟩, hp⟩ := h
+  exact ⟨hb, hc, hr, ht, hk, hm, hp⟩
+
+/-- The witness of `c` that a lane witness `w` and free values `f` give. -/
+def lanesView (ro : Roles) (rank : Array Nat) (w f : Nat → BitVec 64) (i : Nat) : BitVec 64 :=
+  match ro.get i with
+  | some (.const k) => k
+  | some (.free _) => f i
+  | _ => w (rank.getD i 0)
+
+theorem eval_portForm {ro : Roles} {c : Circuit} (F : PortsFacts ro c) (rank : Array Nat)
+    (w f : Nat → BitVec 64) {i : Nat} (hi : i ∈ c.base.pubIoWords) :
+    (portForm ro rank i).eval w f = lanesView ro rank w f i := by
+  have h := F.pub i hi
+  unfold roleOk at h
+  unfold portForm lanesView
+  cases hg : ro.get i with
+  | none => rfl
+  | some fm =>
+    rw [hg] at h
+    cases fm with
+    | word j => simp at h
+    | const k => rfl
+    | free v =>
+      simp only [beq_iff_eq] at h
+      subst h
+      rfl
+
+/-- **Soundness of the lane form.** Who discharges `h`: the emitter. -/
+theorem lanes_sound {ro : Roles} {c c3 : Circuit} {forms : List PortForm} {kept : Array Nat}
+    (h : lanes ro c = some (c3, forms, kept)) (w f : Nat → BitVec 64)
+    (hs : c3.Sat [] w) (pubIo : List (BitVec 64)) (hp : pubIo = forms.map (·.eval w f)) :
+    c.Sat pubIo (lanesView ro (lanesBody ro c).rank w f) := by
+  unfold lanes at h
+  by_cases hok : portsOk ro c = true
+  · simp only [hok, ↓reduceIte] at h
+    have F := portsOk_facts hok
+    cases hc : (lanesBody ro c).compact with
+    | none => simp [hc] at h
+    | some c3' =>
+      simp only [hc, Option.map_some, Option.some.injEq, Prod.mk.injEq] at h
+      obtain ⟨rfl, rfl, -⟩ := h
+      unfold Circuit.compact at hc
+      by_cases hco : (lanesBody ro c).compactOk = true
+      · simp only [hco, ↓reduceIte, Option.some.injEq] at hc
+        subst hc
+        unfold Circuit.compactOk at hco
+        simp only [Bool.and_eq_true] at hco
+        have hb := rename_sound _ _ _ hco.1 [] w hs
+        obtain ⟨⟨-, -, hand, hmul, -⟩, -⟩ := hb
+        have hagree : ∀ i, ro.get i = none →
+            lanesView ro (lanesBody ro c).rank w f i = w ((lanesBody ro c).rank.getD i 0) := by
+          intro i hi
+          simp [lanesView, hi]
+        refine ⟨⟨?_, ?_, ?_, ?_, ?_⟩, ?_⟩
+        · simp [hp]
+        · intro k hk hkw
+          simp only [hp, List.getElem_map]
+          rw [eval_portForm F (lanesBody ro c).rank w f (List.getElem_mem _)]
+        · intro r hr
+          have hr' : r ∈ c.base.andRows := by simpa [SlabCircuit.allAndRows, F.blocks] using hr
+          by_cases hd : dropped ro r = true
+          · unfold dropped at hd
+            split at hd
+            · rename_i p k hpin
+              simp only [beq_iff_eq] at hd
+              rw [pinOf_sat hpin]
+              simp [lanesView, hd]
+            · cases hd
+          · have hk : r ∈ keptRows ro c := List.mem_filter.2 ⟨hr', by simpa using hd⟩
+            have hs' := hand r (by
+              simp only [lanesBody, SlabCircuit.allAndRows, F.blocks, List.flatMap_nil,
+                List.nil_append]
+              exact hk)
+            exact (row_sat_congr fun i hi => (hagree i (F.kept r hk i hi)).symm).1 hs'
+        · intro r hr
+          exact (mul_sat_congr fun i hi => (hagree i (F.muls r hr i hi)).symm).1 (hmul r hr)
+        · intro rd hrd
+          simp [SlabCircuit.allShoutReads, F.blocks, F.reads] at hrd
+        · intro b hb
+          simp [F.calls] at hb
+      · simp [hco] at hc
+  · simp [hok] at h
+
+/-- **Completeness of the lane form**: a satisfying witness of `c`, read at the kept words, with
+free values read from it, satisfies the lane circuit and the forms. -/
+theorem lanes_complete {ro : Roles} {c c3 : Circuit} {forms : List PortForm} {kept : Array Nat}
+    (h : lanes ro c = some (c3, forms, kept)) (pubIo : List (BitVec 64)) (w : Nat → BitVec 64)
+    (hs : c.Sat pubIo w) :
+    c3.Sat [] (fun k => w (kept.getD k 0)) ∧
+      pubIo = forms.map (·.eval (fun k => w (kept.getD k 0)) w) := by
+  unfold lanes at h
+  by_cases hok : portsOk ro c = true
+  · simp only [hok, ↓reduceIte] at h
+    have F := portsOk_facts hok
+    cases hc : (lanesBody ro c).compact with
+    | none => simp [hc] at h
+    | some c3' =>
+      simp only [hc, Option.map_some, Option.some.injEq, Prod.mk.injEq] at h
+      obtain ⟨rfl, rfl, rfl⟩ := h
+      obtain ⟨⟨hlen, hpub, hand, hmul, hreads⟩, hcalls⟩ := hs
+      have hbody : (lanesBody ro c).Sat [] w := by
+        refine ⟨⟨rfl, fun k hk => absurd hk (by simp), ?_, hmul, ?_⟩, hcalls⟩
+        · intro r hr
+          have hr' : r ∈ keptRows ro c := by
+            simpa [lanesBody, SlabCircuit.allAndRows, F.blocks] using hr
+          exact hand r (by
+            simpa [SlabCircuit.allAndRows, F.blocks] using (List.mem_filter.1 hr').1)
+        · intro rd hrd
+          simp [lanesBody, SlabCircuit.allShoutReads, F.blocks, F.reads] at hrd
+      refine ⟨compact_complete _ _ hc [] w hbody, ?_⟩
+      have hco : (lanesBody ro c).compactOk = true := by
+        unfold Circuit.compact at hc
+        by_cases h' : (lanesBody ro c).compactOk = true
+        · exact h'
+        · simp [h'] at hc
+      unfold Circuit.compactOk at hco
+      simp only [Bool.and_eq_true, List.all_eq_true, beq_iff_eq] at hco
+      apply List.ext_getElem
+      · simp [hlen]
+      · intro k h1 h2
+        have hkw : k < c.base.pubIoWords.length := by simpa using h2
+        rw [← hpub k h1 hkw]
+        simp only [List.getElem_map]
+        have hi : c.base.pubIoWords[k] ∈ c.base.pubIoWords := List.getElem_mem _
+        generalize c.base.pubIoWords[k] = i at hi ⊢
+        have hr := F.pub i hi
+        unfold roleOk at hr
+        unfold portForm
+        cases hg : ro.get i with
+        | none =>
+          rw [hg] at hr
+          simp only [PortForm.eval]
+          rw [hco.2 i (by simpa using hr)]
+        | some fm =>
+          rw [hg] at hr
+          cases fm with
+          | word j => simp at hr
+          | free v =>
+            simp only [beq_iff_eq] at hr
+            subst hr
+            rfl
+          | const k0 =>
+            obtain ⟨r, hrm, hpin⟩ := List.any_eq_true.1 hr
+            have := (pinOf_sat (by simpa using hpin) w).1
+              (hand r (by simpa [SlabCircuit.allAndRows, F.blocks] using hrm))
+            exact this
+  · simp [hok] at h
+
+/-- Roles proposed from the rows: a public word every reader of which pins it to one constant
+is that constant; a public word no row and no multiplication reads is free. Untrusted:
+`portsOk` decides. -/
+def findRoles (c : Circuit) : Roles := Id.run do
+  let n := c.base.numWords
+  let mulRead := marks n (c.base.mulRows.flatMap mulWords)
+  let mut st : Array (Option (Option (BitVec 64))) := Array.replicate n none
+  for r in c.base.andRows do
+    match pinOf r with
+    | some (p, k) =>
+      st := st.set! p (match st.getD p none with
+        | none => some (some k)
+        | some (some k') => if k' == k then some (some k) else some none
+        | some none => some none)
+    | none =>
+      for i in rowWords r do
+        st := st.set! i (some none)
+  let mut ro : Roles := Array.replicate n none
+  for p in c.base.pubIoWords do
+    if !mulRead.getD p false then
+      match st.getD p none with
+      | none => ro := ro.set! p (some (.free p))
+      | some (some k) => ro := ro.set! p (some (.const k))
+      | some none => pure ()
+  return ro
+
 end Dsig.Compiler.SlabLinElim

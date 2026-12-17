@@ -224,4 +224,48 @@ theorem stepElim_relation {c : WordCircuit} {p : Ports} {extra : List Nat}
       obtain ⟨hc, hf, h1, h2, h3, -⟩ := this
       exact ⟨_, hc, hf, h1, h2, h3⟩
 
+/-- The lane form of a step: `stepElim`, then `Dsig.Compiler.SlabLinElim.lanes` with the roles
+`findRoles` proposes: ports pinned to a constant and ports no row reads are no longer words, and
+every port position has a form. The array maps each lane word to the word of `c` it is. -/
+def stepLanes (c : WordCircuit) (p : Ports) (extra : List Nat) :
+    Option (Circuit × List PortForm × Array Nat) :=
+  match stepElim c p extra with
+  | some (c2, kept) =>
+    (lanes (findRoles c2) c2).map fun (c3, forms, kept3) =>
+      (c3, forms, kept3.map fun k => kept.getD k 0)
+  | none => none
+
+/-- **The lane form registers the same relation.** `s, x, t` is a step of `Relation c p` exactly
+when some lane witness `w` satisfies the lane circuit and some free values `f` make every port
+position's form hold its value. A lane chain therefore links the word forms, and a receiver
+checks the constant forms against the state and that positions naming one free value agree (for
+a state word the step neither reads nor writes: the start's word equals the end's). Who
+discharges `h`: the emitter, which writes the lane circuit only when `stepLanes` returns it. -/
+theorem stepLanes_relation {c : WordCircuit} {p : Ports} {extra : List Nat}
+    {vals : List (BitVec 64)} (hextra : ∀ w, c.Sat w → extra.map w = vals)
+    {c3 : Circuit} {forms : List PortForm} {kept : Array Nat}
+    (h : stepLanes c p extra = some (c3, forms, kept))
+    {s x t : List (BitVec 64)} (hs : s.length = p.stateIn.length)
+    (hx : x.length = p.pub.length) (ht : t.length = p.stateOut.length) :
+    Relation c p s x t ↔
+      ∃ w f, c3.Sat [] w ∧ s ++ x ++ t ++ vals = forms.map (·.eval w f) := by
+  unfold stepLanes at h
+  cases h1 : stepElim c p extra with
+  | none => simp [h1] at h
+  | some q =>
+    obtain ⟨c2, k2⟩ := q
+    cases h2 : lanes (findRoles c2) c2 with
+    | none => simp [h1, h2] at h
+    | some q3 =>
+      obtain ⟨c3', forms', k3⟩ := q3
+      simp only [h1, h2, Option.map_some, Option.some.injEq, Prod.mk.injEq] at h
+      obtain ⟨rfl, rfl, -⟩ := h
+      rw [stepElim_relation hextra h1 hs hx ht]
+      constructor
+      · rintro ⟨w2, hw2⟩
+        obtain ⟨h3, hp⟩ := lanes_complete h2 _ w2 hw2
+        exact ⟨_, w2, h3, hp⟩
+      · rintro ⟨w, f, h3, hp⟩
+        exact ⟨_, lanes_sound h2 w f h3 _ hp⟩
+
 end PanZk.Zkvm.WordSlab

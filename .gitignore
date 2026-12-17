@@ -131,6 +131,9 @@ dreggference/web/public/*.wasm
 /solana-lift/artifacts/spl_token_transfer_checked.wprg
 /solana-lift/artifacts/spl_token_transfer_checked_elim.slbc
 /solana-lift/artifacts/spl_token_transfer_checked_elim.keep
+/solana-lift/artifacts/spl_token_transfer_checked_lanes.slbc
+/solana-lift/artifacts/spl_token_transfer_checked_lanes.keep
+/solana-lift/artifacts/spl_token_transfer_checked_lanes.forms
 /solana-lift/artifacts/spl_token_transfer_lattice.wprg
 /solana-lift/artifacts/spl_token_transfer.wprg
 /solana-lift/artifacts/spl_token_transfer.chain
