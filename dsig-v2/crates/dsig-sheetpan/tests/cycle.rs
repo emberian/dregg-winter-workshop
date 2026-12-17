@@ -15,7 +15,9 @@
 //!
 //! Wall time and peak memory are in the doc comment of the test.
 use dsig_sheetpan::StepError;
-use dsig_sheetpan::transition::join::prefix::{Accepted, Count, FoldProfile, Ports, Program, Start};
+use dsig_sheetpan::transition::join::prefix::{
+    Accepted, Count, Cycle, FoldProfile, Ports, Program, Start,
+};
 use dsig_sheetpan::transition::join::{Graph, Node, Source};
 use dsig_sheetpan::transition::{Lane, State, Transition};
 use dsig_slab::word_ops::WordCircuitBundle;
@@ -91,6 +93,121 @@ fn count(n: u64) -> Count {
     [n, 0, 0, 0, 0]
 }
 
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Registration alone, without proving. Prints the Base and Step key
+/// digests for both starts, so a change to how the verifier's rows are
+/// produced can be compared before and after in about a second. The
+/// values are deliberately not pinned here.
+#[test]
+fn mixer_cycle_registration_digests() {
+    let relation = Transition::from_lean_wprg(MIX, LANES).unwrap();
+    let graph = graph(&relation);
+    for (name, start) in [("tip", Start::Tip), ("constant", Start::Constant(INITIAL.to_vec()))] {
+        let cycle = graph.register_cycle(program(MIX), start.clone()).unwrap();
+        let again = graph.register_cycle(program(MIX), start).unwrap();
+        assert_eq!(cycle.key_digests(), again.key_digests());
+        let [base, step] = cycle.key_digests();
+        println!("{name} base {} step {}", hex(&base), hex(&step));
+    }
+    let leaf = Cycle::register(program(MIX), INITIAL.to_vec()).unwrap();
+    let again = Cycle::register(program(MIX), INITIAL.to_vec()).unwrap();
+    assert_eq!(leaf.key_digests(), again.key_digests());
+    let [base, step] = leaf.key_digests();
+    println!("leaf base {} step {}", hex(&base), hex(&step));
+}
+
+/// A cycle with no anchor: a leaf that verifies no child fixes the first
+/// state, and three steps follow. A receiver registers from the descriptor
+/// bytes and the first state alone.
+#[test]
+fn mixer_cycle_from_constant_leaf() {
+    let started = Instant::now();
+    let issuer = Cycle::register(program(MIX), INITIAL.to_vec()).unwrap();
+    let registered = started.elapsed();
+    let messages = [3, 0xfeed, u64::MAX];
+    let t = Instant::now();
+    let mut receipts = vec![issuer.leaf([7; 32]).unwrap()];
+    let leaf = t.elapsed();
+    let mut expected = vec![(INITIAL, [0u64; 4])];
+    let mut steps = vec![];
+    for (i, &m) in messages.iter().enumerate() {
+        let (state, digest) = *expected.last().unwrap();
+        let t = Instant::now();
+        let receipt = issuer
+            .advance(count(i as u64), receipts.last().unwrap(), &trace(state, m), [8 + i as u8; 32])
+            .unwrap();
+        steps.push(t.elapsed());
+        let next = mix(state, m);
+        expected.push((next, issuer.program().digest(digest, &[m], &next).unwrap()));
+        receipts.push(receipt);
+    }
+    // A leaf has no predecessor to continue from under another start.
+    assert!(matches!(
+        issuer.begin(INITIAL, &receipts[0], [0; 32]),
+        Err(StepError::BadStatement("cycle has no anchor"))
+    ));
+    let digests = issuer.key_digests();
+    drop(issuer);
+
+    let receiver = Cycle::register(program(MIX), INITIAL.to_vec()).unwrap();
+    assert_eq!(receiver.key_digests(), digests);
+    let t = Instant::now();
+    for n in (0..receipts.len()).rev() {
+        let (state, digest) = expected[n];
+        assert_eq!(
+            receiver.verify(count(n as u64), &receipts[n]).unwrap(),
+            Accepted {
+                outputs: vec![],
+                state: state.to_vec(),
+                public: vec![if n == 0 { 0 } else { messages[n - 1] }],
+                digest,
+            }
+        );
+    }
+    let verified = t.elapsed() / receipts.len() as u32;
+    let sizes: Vec<_> = receipts.iter().map(Vec::len).collect();
+    assert!(sizes.iter().all(|&n| (300_000..340_000).contains(&n)), "{sizes:?}");
+
+    // The statement checks a receiver relies on. Word offsets: tag, five
+    // count words, then state, public and digest.
+    let last = &receipts[3];
+    for wrong in [count(2), count(4), count(0)] {
+        assert!(matches!(
+            receiver.verify(wrong, last),
+            Err(StepError::BadStatement("wrong cycle count"))
+        ));
+    }
+    for word in [1, 6, 9, 10, 11, 14] {
+        let mut changed = last.clone();
+        changed[8 * word] ^= 1;
+        assert!(receiver.verify(count(3), &changed).is_err(), "word {word}");
+    }
+    let mut changed = last.clone();
+    *changed.last_mut().unwrap() ^= 1;
+    assert!(receiver.verify(count(3), &changed).is_err());
+    // The leaf receipt is not a Step receipt, and the reverse.
+    let mut as_step = receipts[0].clone();
+    as_step[8] = 1;
+    assert!(receiver.verify(count(1), &as_step).is_err());
+    let mut as_leaf = receipts[1].clone();
+    as_leaf[8] = 0;
+    assert!(receiver.verify(count(0), &as_leaf).is_err());
+    // Another first state is another registration: its keys accept none
+    // of these receipts.
+    let other = Cycle::register(program(MIX), vec![2, 17, 23, 41]).unwrap();
+    assert_ne!(other.key_digests()[0], digests[0]);
+    assert!(other.verify(count(0), &receipts[0]).is_err());
+    assert!(other.verify(count(3), last).is_err());
+
+    eprintln!(
+        "registration {registered:?}, leaf {leaf:?}, steps {steps:?}, mean verification {verified:?}, receipts {sizes:?}, total {:?}",
+        started.elapsed()
+    );
+}
+
 /// Base, four steps with changing state, and a receiver that registers from
 /// the descriptor bytes alone.
 ///
@@ -146,7 +263,6 @@ fn mixer_cycle_from_anchored_tip() {
         let t = Instant::now();
         let receipt = issuer
             .advance(
-                tip,
                 count(i as u64),
                 receipts.last().unwrap(),
                 &trace(state, m),
@@ -164,11 +280,11 @@ fn mixer_cycle_from_anchored_tip() {
     let mut outside = trace(state, 9);
     outside[7] ^= 1;
     assert!(matches!(
-        issuer.advance(tip, count(4), &receipts[4], &outside, [0; 32]),
+        issuer.advance(count(4), &receipts[4], &outside, [0; 32]),
         Err(StepError::BadStatement("unsatisfied step program"))
     ));
     assert!(matches!(
-        issuer.advance(tip, count(4), &receipts[4], &trace(tip, 9), [0; 32]),
+        issuer.advance(count(4), &receipts[4], &trace(tip, 9), [0; 32]),
         Err(StepError::BadStatement(
             "witness does not start at the old state"
         ))
@@ -177,14 +293,13 @@ fn mixer_cycle_from_anchored_tip() {
     // anyway, and a satisfying assignment with a zero line quotient.
     let honest = |old: &_, fresh: &_, out: &mut _| issuer.quotient(old, fresh, out);
     let unsatisfied = issuer
-        .advance_with_quotient(tip, count(4), &receipts[4], &outside, [60; 32], honest)
+        .advance_with_quotient(count(4), &receipts[4], &outside, [60; 32], honest)
         .unwrap();
     let detached = issuer
-        .advance_with_quotient(tip, count(4), &receipts[4], &trace(tip, 9), [61; 32], honest)
+        .advance_with_quotient(count(4), &receipts[4], &trace(tip, 9), [61; 32], honest)
         .unwrap();
     let no_quotient = issuer
         .advance_with_quotient(
-            tip,
             count(4),
             &receipts[4],
             &trace(state, 9),
@@ -205,7 +320,7 @@ fn mixer_cycle_from_anchored_tip() {
     let t = Instant::now();
     // Latest first. No earlier receipt has been decided at this point.
     for n in (0..receipts.len()).rev() {
-        let accepted = receiver.verify(tip, count(n as u64), &receipts[n]).unwrap();
+        let accepted = receiver.verify(count(n as u64), &receipts[n]).unwrap();
         let (state, digest) = expected[n];
         assert_eq!(
             accepted,
@@ -227,46 +342,40 @@ fn mixer_cycle_from_anchored_tip() {
     let last = &receipts[4];
     for wrong in [count(3), count(5), [4, 0, 0, 0, 1], count(0)] {
         assert!(matches!(
-            receiver.verify(tip, wrong, last),
+            receiver.verify(wrong, last),
             Err(StepError::BadStatement("wrong cycle count"))
         ));
     }
-    let mut other_tip = tip;
-    other_tip[2] ^= 1;
-    assert!(matches!(
-        receiver.verify(other_tip, count(4), last),
-        Err(StepError::Verifier(_))
-    ));
     // The count, each statement word and the proof are bound. Word offsets:
-    // tag, five count words, one intermediate output, then state, public
-    // and digest.
-    for word in [1, 6, 10, 13, 14, 15, 18] {
+    // tag, five count words, the intermediate output and the tip, then
+    // state, public and digest.
+    for word in [1, 6, 10, 13, 14, 17, 18, 19, 22] {
         let mut changed = last.clone();
         changed[8 * word] ^= 1;
-        assert!(receiver.verify(tip, count(4), &changed).is_err(), "word {word}");
+        assert!(receiver.verify(count(4), &changed).is_err(), "word {word}");
     }
     let mut changed = last.clone();
     *changed.last_mut().unwrap() ^= 1;
-    assert!(receiver.verify(tip, count(4), &changed).is_err());
-    assert!(receiver.verify(tip, count(4), &last[..last.len() - 1]).is_err());
+    assert!(receiver.verify(count(4), &changed).is_err());
+    assert!(receiver.verify(count(4), &last[..last.len() - 1]).is_err());
     // A receipt is not one for a neighbouring count with the count rewritten.
     let mut renumbered = receipts[3].clone();
     renumbered[8] = 4;
-    assert!(receiver.verify(tip, count(4), &renumbered).is_err());
+    assert!(receiver.verify(count(4), &renumbered).is_err());
     // A base receipt presented where a step is due, and the reverse.
     let mut as_step = receipts[0].clone();
     as_step[8] = 1;
-    assert!(receiver.verify(tip, count(1), &as_step).is_err());
+    assert!(receiver.verify(count(1), &as_step).is_err());
 
     // Candidates outside the relation reach the proof and fail there.
     for (name, bytes) in [("unsatisfied", &unsatisfied), ("detached", &detached)] {
         assert!(
-            matches!(receiver.verify(tip, count(5), bytes), Err(StepError::Verifier(_))),
+            matches!(receiver.verify(count(5), bytes), Err(StepError::Verifier(_))),
             "{name}"
         );
     }
     assert!(matches!(
-        receiver.verify(tip, count(5), &no_quotient),
+        receiver.verify(count(5), &no_quotient),
         Err(StepError::Verifier(e)) if e == "cycle terminal scalar"
     ));
 
@@ -274,12 +383,12 @@ fn mixer_cycle_from_anchored_tip() {
     let store = receiver_graph
         .register_cycle(program(STORE), Start::Tip)
         .unwrap();
-    assert!(store.verify(tip, count(4), last).is_err());
-    assert!(store.verify(tip, count(0), &receipts[0]).is_err());
+    assert!(store.verify(count(4), last).is_err());
+    assert!(store.verify(count(0), &receipts[0]).is_err());
     let constant = receiver_graph
         .register_cycle(program(MIX), Start::Constant(tip.to_vec()))
         .unwrap();
-    assert!(constant.verify(tip, count(0), &receipts[0]).is_err());
+    assert!(constant.verify(count(0), &receipts[0]).is_err());
 
     eprintln!(
         "anchor {anchor:?}, receiver registration {registered:?}, mean verification {verified:?}, receipts {sizes:?}, total {:?}",

@@ -181,7 +181,7 @@ fn payment_cycle_admitted_to_journal() {
         step.witness(&given).unwrap()
     };
     let mut receipts = vec![cycle.begin(tip, &projected, [57; 32]).unwrap()];
-    let base = cycle.verify(tip, count(0), &receipts[0]).unwrap();
+    let base = cycle.verify(count(0), &receipts[0]).unwrap();
     assert_eq!(base.outputs, [middle.commitment(), tip]);
     assert_eq!((base.state.as_slice(), base.digest), (&balances[..], [0; 4]));
     let mut states = vec![balances];
@@ -190,7 +190,6 @@ fn payment_cycle_admitted_to_journal() {
         let t = Instant::now();
         let receipt = cycle
             .advance(
-                tip,
                 count(n),
                 receipts.last().unwrap(),
                 &witness(state, ops(n)),
@@ -213,16 +212,16 @@ fn payment_cycle_admitted_to_journal() {
     zero[0] = 0;
     let outside = witness(states[4], zero);
     assert!(matches!(
-        cycle.advance(tip, count(4), &receipts[4], &outside, [0; 32]),
+        cycle.advance(count(4), &receipts[4], &outside, [0; 32]),
         Err(StepError::BadStatement("unsatisfied step program"))
     ));
     let candidate = cycle
-        .advance_with_quotient(tip, count(4), &receipts[4], &outside, [70; 32], |o, f, q| {
+        .advance_with_quotient(count(4), &receipts[4], &outside, [70; 32], |o, f, q| {
             cycle.quotient(o, f, q)
         })
         .unwrap();
     assert!(matches!(
-        cycle.verify(tip, count(5), &candidate),
+        cycle.verify(count(5), &candidate),
         Err(StepError::Verifier(_))
     ));
     drop(cycle);

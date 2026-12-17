@@ -14,8 +14,9 @@ pub type Ops = [u64; 8];
 
 const BLOCK: u32 = 4;
 const HASH: HashSpongeKind = HashSpongeKind::TurboShake12;
-/// Two seals, 87 draws and a fixed [6,3,3] opening schedule.
-pub const PAYMENT_FRAME_BYTES: usize = 334_664;
+/// Two seals, 87 draws and a fixed [6,3,3] opening schedule. The receipt
+/// carries all three anchor outputs, the tip included.
+pub const PAYMENT_FRAME_BYTES: usize = 334_696;
 const TAG: &[u8; 8] = b"SCYC\0\0\0\0";
 
 /// The registered payment program. Its rows are the emitted bytes of
@@ -225,7 +226,7 @@ impl<'a> EndpointJournal<'a> {
         let tip = origin.end.commitment();
         let accepted = graph
             .register_cycle(payment_program(), Start::Constant(origin.balances.to_vec()))
-            .and_then(|cycle| cycle.verify(tip, [request.blocks.into(), 0, 0, 0, 0], proof))
+            .and_then(|cycle| cycle.verify([request.blocks.into(), 0, 0, 0, 0], proof))
             .map_err(|_| StatementMismatch("invalid recursive payment receipt"))?;
         if accepted.outputs != [origin.middle, tip]
             || accepted.state != request.balances

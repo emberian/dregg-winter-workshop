@@ -129,9 +129,7 @@ fn tab_escrow_cycle() {
         let witness = step.witness(&given).unwrap();
         let t = Instant::now();
         let receipt = cycle
-            .advance(
-                tip,
-                count(n as u64),
+            .advance(count(n as u64),
                 receipts.last().unwrap(),
                 &witness,
                 [51 + n as u8; 32],
@@ -191,7 +189,7 @@ fn tab_escrow_cycle() {
     let settled = cycle.program().ports().state_out[4];
     outside[settled] ^= 1;
     assert!(matches!(
-        cycle.advance(tip, count(5), &receipts[5], &outside, [0; 32]),
+        cycle.advance(count(5), &receipts[5], &outside, [0; 32]),
         Err(StepError::BadStatement("unsatisfied step program"))
     ));
     drop(cycle);
@@ -205,7 +203,7 @@ fn tab_escrow_cycle() {
         .unwrap();
     let t = Instant::now();
     for n in (0..receipts.len()).rev() {
-        let accepted = receiver.verify(tip, count(n as u64), &receipts[n]).unwrap();
+        let accepted = receiver.verify(count(n as u64), &receipts[n]).unwrap();
         assert_eq!(accepted.outputs, [mid, tip]);
         assert_eq!((accepted.state, accepted.digest), expected[n]);
         if n > 0 {
@@ -213,10 +211,10 @@ fn tab_escrow_cycle() {
         }
     }
     let verified = t.elapsed() / receipts.len() as u32;
-    assert!(receiver.verify(tip, count(4), &receipts[5]).is_err());
+    assert!(receiver.verify(count(4), &receipts[5]).is_err());
     let mut changed = receipts[5].clone();
     changed[8 * 14] ^= 1;
-    assert!(receiver.verify(tip, count(5), &changed).is_err());
+    assert!(receiver.verify(count(5), &changed).is_err());
     let mut other_start = opened;
     other_start.budget += 1;
     let other = graph
@@ -225,8 +223,8 @@ fn tab_escrow_cycle() {
             Start::Constant(other_start.cells().to_vec()),
         )
         .unwrap();
-    assert!(other.verify(tip, count(0), &receipts[0]).is_err());
-    assert!(other.verify(tip, count(5), &receipts[5]).is_err());
+    assert!(other.verify(count(0), &receipts[0]).is_err());
+    assert!(other.verify(count(5), &receipts[5]).is_err());
     eprintln!(
         "anchor {anchored:?}, mean verification {verified:?}, receipts {:?}, total {:?}",
         receipts.iter().map(Vec::len).collect::<Vec<_>>(),
@@ -303,10 +301,10 @@ fn tab_escrow_batch_capacity() {
     let witness = step.witness(&given).unwrap();
     let solved = t.elapsed();
     let t = Instant::now();
-    let receipt = cycle.advance(tip, count(0), &base, &witness, [51; 32]).unwrap();
+    let receipt = cycle.advance(count(0), &base, &witness, [51; 32]).unwrap();
     let proved = t.elapsed();
     let t = Instant::now();
-    let accepted = cycle.verify(tip, count(1), &receipt).unwrap();
+    let accepted = cycle.verify(count(1), &receipt).unwrap();
     eprintln!(
         "witness {solved:?}, step {proved:?}, verification {:?}, receipt {} bytes, base {} bytes",
         t.elapsed(),

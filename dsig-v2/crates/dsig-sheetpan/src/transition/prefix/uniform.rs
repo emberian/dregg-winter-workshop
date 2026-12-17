@@ -73,7 +73,9 @@ impl Shape {
         {
             return Err("incompatible compact child protocol".into());
         }
-        if s.word_regions.is_empty() || s.binext_regions.is_empty() {
+        // A leaf without a child may have no extension rows. `missing`
+        // supplies rowless ones at the tail geometries of the other key.
+        if s.word_regions.is_empty() {
             return Err("missing compact child regions".into());
         }
         Ok(())

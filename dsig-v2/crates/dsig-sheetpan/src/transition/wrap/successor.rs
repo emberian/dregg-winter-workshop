@@ -116,30 +116,12 @@ pub(in crate::transition::join) fn assemble_in(
     let layers = eval_additive_fft_layers(&coeffs, d0, p.total_folds(), 10, d - 10);
     let code = &layers[0];
 
-    spec.fft_gkr = Some(Radix4FftGkrSpec {
-        d0,
-        total_folds: p.total_folds(),
-        final_vars: 10,
-        log_inv_rate: d - 10,
-        cw_seg: id("tuples"),
-        order: crate::fft_gkr::CodewordOrder::Tuple,
-        coeffs_seg: t.seg,
-        coeffs_sub: 0,
-    });
-    // The FFT and lookup share exactly one copy of the codeword.
-    // Columns 0..5 carry the value, 5 the Base2 address and 6 the draw.
+    if t.seg != segs.data {
+        return Err("final coefficients outside the data segment".into());
+    }
+    let (fft, lookup) = codeword(&layout, p)?;
+    spec.fft_gkr = Some(fft);
     let reads = id("reads");
-    let lookup = SelfShoutCo::new_tuple(
-        &layout,
-        "tuples",
-        "reads",
-        d,
-        7,
-        6,
-        5,
-        ShoutDigitBase::Base2,
-    )
-    .map_err(why)?;
     let limbs = |v: &E| v.0.map(|x| x.0);
     lookup.fill_tuple_arena(
         &layout,
@@ -211,25 +193,72 @@ pub(in crate::transition::join) fn assemble_in(
     }
     spec.dynamic_positions = exposed;
     spec.validate(&layout).map_err(why)?;
-    // Keep the ThreeStage rate and work budget. The smaller
-    // verifier table removes two rounds at the same tail size.
+    Ok(Assembly {
+        key: key(layout, spec, lookup)?,
+        words,
+    })
+}
+
+/// The transform from the final coefficients (slots of `data`) to the
+/// codeword, and the lookup reading it. The FFT and lookup share exactly
+/// one copy of the codeword. Columns 0..5 carry the value, 5 the Base2
+/// address and 6 the draw.
+fn codeword(layout: &Layout, p: &BinPcsParams) -> Result<(Radix4FftGkrSpec, SelfShoutCo), String> {
+    let d = p.final_vars + p.log_inv_rate;
+    let fft = Radix4FftGkrSpec {
+        d0: p.word_vars + p.log_inv_rate,
+        total_folds: p.total_folds(),
+        final_vars: 10,
+        log_inv_rate: d - 10,
+        cw_seg: layout.id("tuples").ok_or("missing codeword segment")?,
+        order: crate::fft_gkr::CodewordOrder::Tuple,
+        coeffs_seg: layout.id("data").ok_or("missing data segment")?,
+        coeffs_sub: 0,
+    };
+    let lookup =
+        SelfShoutCo::new_tuple(layout, "tuples", "reads", d, 7, 6, 5, ShoutDigitBase::Base2)
+            .map_err(why)?;
+    Ok((fft, lookup))
+}
+
+// Keep the ThreeStage rate and work budget. The smaller verifier table
+// removes two rounds at the same tail size.
+fn key(layout: Layout, spec: crate::unified::UnifiedStepSpec, lookup: SelfShoutCo) -> Result<Key, String> {
     if layout.committed_vars() != 27 {
         return Err("unexpected projected width".into());
     }
-    let key = Key {
+    let keccak = layout.id("tree").ok_or("missing Keccak segment")?;
+    Ok(Key {
         protocol: Protocol::Projected,
         pcs: super::compact_params()?,
         layout,
         spec,
         keccak: vec![KeccakCo {
-            seg: segs.keccak,
+            seg: keccak,
             instances: 8192,
             variant: Variant::TurboShake12,
         }],
         lookup,
-    };
+    })
+}
+
+/// A key with the coprocessors and codeword relation of every compact key
+/// but no opening to verify: its codeword and final coefficients are zero
+/// and all 128 reads are of entry zero. The caller supplies every other
+/// equation, including a transcript over the `tree` rows.
+pub(in crate::transition::join) fn childless(
+    layout: Layout,
+    mut words: Vec<u64>,
+    mut spec: crate::unified::UnifiedStepSpec,
+) -> Result<Assembly, String> {
+    let p = super::compact_params()?;
+    let (fft, lookup) = codeword(&layout, &p)?;
+    spec.fft_gkr = Some(fft);
+    let d = p.final_vars + p.log_inv_rate;
+    lookup.fill_tuple_arena(&layout, &vec![0; 5 << d], &mut words);
+    lookup.fill_tuple_queries(&layout, &[(0, [0u64; 5]); 128], &mut words);
     Ok(Assembly {
-        key,
+        key: key(layout, spec, lookup)?,
         words,
     })
 }

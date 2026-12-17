@@ -175,35 +175,34 @@ fn compile_mode(
     let (size, mut public) = packed_header(child, &digest, pins);
     let header = public.len();
     let compact = child.pcs.bit_vars == 27;
-    let mut segments = successor::segments(13);
-    segments.extend([
-        ("kg", SEGMENT_VARS),
-        (
-            "ss",
-            if compact {
-                tuples::SEGMENT_VARS
-            } else {
-                ss::SEGMENT_VARS
-            },
-        ),
-        ("main", uni::SEGMENT_VARS),
-        ("claims", claims::VARS),
-        (
-            "header",
-            6 + (header + 6 + if compact { pins.len() } else { 0 })
-                .next_power_of_two()
-                .ilog2() as usize,
-        ),
-    ]);
-    if let Some(program) = phase.program() {
+    let layout = if let Some(program) = phase.program() {
         if !compact {
             return Err("expected compact projected source".into());
         }
-        segments.last_mut().unwrap().1 = 20;
-        segments.extend(cycle::SEGMENTS);
-        segments.push(("work", program.vars()));
-    }
-    let layout = Layout::new(&segments).map_err(reason)?;
+        cycle_layout(program)?
+    } else {
+        let mut segments = successor::segments(13);
+        segments.extend([
+            ("kg", SEGMENT_VARS),
+            (
+                "ss",
+                if compact {
+                    tuples::SEGMENT_VARS
+                } else {
+                    ss::SEGMENT_VARS
+                },
+            ),
+            ("main", uni::SEGMENT_VARS),
+            ("claims", claims::VARS),
+            (
+                "header",
+                6 + (header + 6 + if compact { pins.len() } else { 0 })
+                    .next_power_of_two()
+                    .ilog2() as usize,
+            ),
+        ]);
+        Layout::new(&segments).map_err(reason)?
+    };
     let mut words = vec![0; layout.words()];
     let mut spec = opening::empty();
     let id = |s: &str| layout.id(s).unwrap();
@@ -480,6 +479,22 @@ fn compile_mode(
         taps,
     })
 }
+/// The segments of every key of a cycle registration: a compact verifier
+/// of one child, the counter, line and pin gates, and the program.
+fn cycle_layout(program: &super::work::Program) -> Result<Layout, String> {
+    let mut segments = successor::segments(13);
+    segments.extend([
+        ("kg", SEGMENT_VARS),
+        ("ss", tuples::SEGMENT_VARS),
+        ("main", uni::SEGMENT_VARS),
+        ("claims", claims::VARS),
+        ("header", 20),
+    ]);
+    segments.extend(cycle::SEGMENTS);
+    segments.push(("work", program.vars()));
+    Layout::new(&segments).map_err(reason)
+}
+
 fn append_query(out: &mut Vec<u64>, coords: &[BinExt], response: [BinExt; 2]) {
     for e in coords.iter().chain(&response) {
         out.extend(e.0.map(|v| v.0));
