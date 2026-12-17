@@ -20,8 +20,10 @@ shifted-range recurrence is the entry of `KeyWeight.shiftedStep`
 padded vectors it reads (`shifted_eq`, for lengths below 64 and bases
 whose sums stay below `2^64`), the compiled range sum is
 `KeyWeight.rangeSum` (`rangeSum_eq`), the child-lane kernel is
-`KeyWeight.child` (`child_eq`), and the stride-four kernel is
-`KeyWeight.stride4` (`stride4_eq`).
+`KeyWeight.child` (`child_eq`), the stride-four kernel is
+`KeyWeight.stride4` (`stride4_eq`), and so the lane weight of every lane
+reference is `KeyWeight.laneWeight` of the reference its words decode to
+(`laneWeight_eq`, `decLane`).
 -/
 
 namespace PanZk.Zkvm.KeyWeightCSound
@@ -733,11 +735,65 @@ theorem stride4_eq (rb rn hb hn baseR baseRho count : UInt64) (hrn : rn.toNat < 
       shifted_eq' _ _ _ _ _ _ _ _ _ (by rw [hlo]; omega) (by rw [a1]; omega) (by rw [a2]; omega)
         (by rw [a3]; omega), a1, a2, a3]
 
+/-! ### Lane references -/
+
+/-- The lane reference whose tag, sign and magnitude are words `o .. o + 3`
+    (`key_weight::lane`). -/
+def decLane (w : UInt64 → UInt64) (o : UInt64) : Dsig.Sheetpan.LaneRef :=
+  let tag := w o
+  let d : Int := if w (o + 1) == 0 then (w (o + 2)).toNat else -((w (o + 2)).toNat : Int)
+  if tag == 0 then .same
+  else if tag == 1 then .shift d
+  else if tag == 2 then .child d
+  else if tag == 3 then .stride4 d
+  else .fixed (w (o + 2)).toNat
+
+theorem offset_toNat (l sign mag : UInt64) (h : l.toNat + mag.toNat < 2 ^ 64) :
+    (offset l sign mag).toNat =
+      ((l.toNat : Int) + (if sign == 0 then (mag.toNat : Int) else -(mag.toNat : Int))).toNat := by
+  unfold offset
+  by_cases hs : sign == 0
+  · simp only [hs, ite_true]; rw [add_toNat h]; omega
+  · simp only [hs, ite_false, Bool.false_eq_true]; rw [sub0_toNat]; omega
+
+theorem mul_small (k a : UInt64) (hk : k.toNat ≤ 4) (ha : a.toNat < 2 ^ 30) : (k * a).toNat = k.toNat * a.toNat := by
+  rw [UInt64.toNat_mul, Nat.mod_eq_of_lt]
+  have : k.toNat * a.toNat ≤ 4 * 2 ^ 30 := Nat.mul_le_mul hk (Nat.le_of_lt ha)
+  omega
+
+/-- The compiled lane weight is `KeyWeight.laneWeight` of the lane reference
+    at word `o`. -/
+theorem laneWeight_eq (o rb rn hb hn start count : UInt64) (hrn : rn.toNat < 32)
+    (hhn : hn.toNat < 2 ^ 32) (hS : start.toNat < 2 ^ 29) (hC : count.toNat < 2 ^ 31)
+    (hM : (env.w (o + 2)).toNat < 2 ^ 29) :
+    (laneWeight (H := Model env) o rb rn hb hn start count : E) =
+      KeyWeight.laneWeight (decLane env.w o) (pv env.x rb rn rn) (pv env.x hb hn hn)
+        start.toNat count.toNat := by
+  unfold laneWeight decLane
+  have h2 : ((2 : UInt64) * start).toNat = 2 * start.toNat := mul_small 2 start (by decide) (by omega)
+  have h4 : ((4 : UInt64) * start).toNat = 4 * start.toNat := mul_small 4 start (by decide) (by omega)
+  have o1 := offset_toNat start (env.w (o + 1)) (env.w (o + 2)) (by omega)
+  have o2 := offset_toNat (2 * start) (env.w (o + 1)) (env.w (o + 2)) (by rw [h2]; omega)
+  have o4 := offset_toNat (4 * start) (env.w (o + 1)) (env.w (o + 2)) (by rw [h4]; omega)
+  rw [h2] at o2; rw [h4] at o4
+  have hrd : ∀ i, rd (Model env) i = env.w i := fun _ => rfl
+  simp only [hrd]
+  split
+  · exact shifted_eq' _ _ _ _ _ _ _ _ _ hrn (by omega) (by omega) (by omega)
+  split
+  · rw [shifted_eq' _ _ _ _ _ _ _ _ _ hrn (by omega) (by rw [o1]; omega) (by omega), o1]; rfl
+  split
+  · rw [child_eq _ _ _ _ _ _ _ hrn hhn (by omega) (by omega) (by rw [o2]; omega), o2]; rfl
+  split
+  · rw [stride4_eq _ _ _ _ _ _ _ hrn hhn (by omega) (by omega) (by rw [o4]; omega), o4]; rfl
+  · rw [mul_def, rangeSum_eq _ _ _ _ (by omega) (by omega), eqIdx_def]; rfl
+
 end model
 
 #assert_std_axioms shifted_eq
 #assert_std_axioms rangeSum_eq
 #assert_std_axioms child_eq
 #assert_std_axioms stride4_eq
+#assert_std_axioms laneWeight_eq
 
 end PanZk.Zkvm.KeyWeightCSound
