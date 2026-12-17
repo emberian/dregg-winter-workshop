@@ -108,6 +108,15 @@ which `spent` units are used. -/
 def chargeFits64 (cap spent amount : UInt64) : Bool :=
   decide (spent ≤ cap) && decide (amount ≤ cap - spent)
 
+/-- Whether a grant admits a charge of `amount` units on the object `(tb, ti)` for operation
+`bit` at `era`: it is good until `expiry` and still good at `era`, its scope `(tag, b, i)`
+contains the object, its mask has the bit, and the charge fits its slice length `cap` of which
+`spent` units are used. This is the whole word decision of a spend under one grant, so that a
+verifier with no allocator (an on-chain program) asks it in one call. -/
+@[export dww_authmesh_spend_admits]
+def spendAdmits64 (era expiry tag b i tb ti mask bit cap spent amount : UInt64) : Bool :=
+  live64 era expiry && covers64 tag b i tb ti && permits64 mask bit && chargeFits64 cap spent amount
+
 /-! ## The meter -/
 
 /-- A charge fits exactly when the used prefix with it added stays inside the slice. -/
