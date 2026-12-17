@@ -31,18 +31,20 @@ that signature vouches for (see "A bundle is the classical leg only" below).
 
 Both halves commit the same 768 interface bits `(qx, qy, e)` and three random 128-bit masks
 concurrently when multiple threads are enabled, bind the binary commitment root into the
-`Circle-P256` transcript before squeezing a 40-byte (`320`-bit) joint `link_challenge`, derive
+sidecar's transcript before squeezing a 40-byte (`320`-bit) joint `link_challenge`, derive
 3×6 `GF(2^128)` MAC challenges via `panzk-passkey/mac/v2`, and check the three revealed
 one-time-padded MACs:
 
-1. **Native `Circle-P256` half (`dsig-sidecar`):** exploits
-   `p_256 + 1 = 2^96 * (2^160 - 2^128 + 2^96 + 1)` (`v_2(p_256 + 1) = 96`) to run twin-coset DIF
-   Circle-FFT over `C(F_{p_256})`, a depth-9 Zero-Knowledge Quad-GKR circuit for
-   `e*G + r*Q - s*R = O` (complete Renes–Costello–Batina projective formulas, canonical `< p_256`
-   and `< n` binary trees, zero mod-`n` inversion), a multiplicative sign-encoded (`sigma(x) = 1 - 2x`)
-   3-rep `GF(2^128)` `MacLink` with zero Phase-2 commitment, and 1-Round Interleaved Hiding
-   Circle-BaseFold (`CircleLinkedProof`). This replaces `Fp61` limb emulation and the heuristic-FS
-   `Ring71` tail on the passkey path.
+1. **P-256 half (`dsig-sidecar`'s linked mode, `P256Linked` / `P256LinkedProof`, magic `PL02`):**
+   the circuit is authored and proved in Lean (`Dsig.Sidecar.P256.circuit`, `p256Sidecar_sound`:
+   `e*G + r*Q - s*R = O` by the complete Renes–Costello–Batina formulas, canonical `< p_256` and
+   `< n` checks in the circuit's layers) and emitted by `lake exe sidecar-emit`; the sidecar proves
+   it by Zero-Knowledge Quad-GKR over `C(F_{p_256})` (`v_2(p_256 + 1) = 96`, twin-coset DIF
+   Circle-FFT) with a multiplicative sign-encoded (`sigma(x) = 1 - 2x`) 3-rep `GF(2^128)` `MacLink`
+   with zero Phase-2 commitment, and opens with one-round interleaved hiding Circle-BaseFold. The
+   linked proof of one signature is 83,319 B at `Everyday80` and 160,217 B at `Standard128`
+   (d5928e92f). The earlier `F_p` constructions (the `Fp61` linked descriptor `p256_ecdsa_a_linked`
+   with its WHIR and `Ring71`-tail openings, and the hand-written circle circuit) are deleted.
 2. **Binary half (Unified `GF(2^64)` Binary Spine, `ZkSpinePasskeyProof`, magic `ZKP2`):** commits
    the wire-deduplicated Pancake glue, the SHA-256 compressions, and the `clientDataJSON` DFA on
    `dsig-spine`'s single-tree `GF(2^64)` `ZK-Ligero` + Frigo–shelat (`ePrint 2026/2770`) Trace
@@ -57,7 +59,7 @@ The implemented subset supports ES256 keys, 37-byte authenticator data, and
 `cdj_dfa.dsig.cbor` is `cdjDescriptor 9`, the automaton on 512 symbols. Real assertions need it: Chrome adds a
 random `other_keys_can_be_added_here` member that takes a localhost assertion from 135 to 244 bytes, and
 Android and cross-origin assertions run to about 450.
-[Binary circuit](../crates/panzk-passkey/src/binary_half.rs) · [Circle-P256 Lean](https://github.com/emberian/dsig-v2/blob/d176fe8227907e7f5045449957aa2fefe0e2b17e/lean/Dsig/Crypto/CircleP256.lean) · [Regression tests](../crates/panzk-passkey/tests/hiding.rs)
+[Binary circuit](../crates/panzk-passkey/src/binary_half.rs) · [P-256 circuit Lean](../../dsig-v2/lean/Dsig/Sidecar/P256.lean) · [circle schedules Lean](../../dsig-v2/lean/Dsig/Crypto/CircleP256.lean) · [Regression tests](../crates/panzk-passkey/tests/hiding.rs)
 
 ## Proof size and cost
 
@@ -71,10 +73,13 @@ Sizes are exact canonical wire lengths (`to_bytes().len()`).
 | Legacy `Fp61` split WHIR | `qrom-s` (`QROM-128`) | 323,409 | 954,811–957,307 | 1,278,268–1,280,764 | 9.99 s | 656–713 ms | 932 |
 | Legacy `Fp61` staggered WHIR (`ea8ccb3`) | `qrom-s` (`QROM-128`) | 323,409 | 787,100–787,420 | 1,110,557–1,110,877 | 10.58–11.12 s | 492–503 ms | 1,670 |
 | Legacy `Fp61` WHIR+`Ring71` (`7c0e27b`) | `qrom-s` (`tau=14`, heuristic tail) | 199,235 | 292,636–293,145 | 491,919–492,428 | 7.41–7.59 s | 1,718–1,976 ms | 3,376 |
-| **Unified Binary Spine + `Circle-P256`** | **`Everyday80` (opt-in)** | **114,846** | **81,677** | **196,580** (`192.0 KiB`) | **513.6 ms** | **129.5 ms** | **264** |
-| **Unified Binary Spine + `Circle-P256`** | **`Standard128` (`QROM-128`)** | **175,622–177,022** | **157,153–158,753** | **334,232–335,382** (`326.4–327.5 KiB`) | **599.0 ms** | **191.7–197.7 ms** | **307** |
+| Unified Binary Spine + hand-written circle P-256 | `Everyday80` (opt-in) | 114,846 | 81,677 | 196,580 (`192.0 KiB`) | 513.6 ms | 129.5 ms | 264 |
+| Unified Binary Spine + hand-written circle P-256 | `Standard128` (`QROM-128`) | 175,622–177,022 | 157,153–158,753 | 334,232–335,382 (`326.4–327.5 KiB`) | 599.0 ms | 191.7–197.7 ms | 307 |
 
-The two unified rows' sizes were measured on 2026-12-12 (four seeds at `Standard128`, one at
+Every row predates the current P-256 half, the Lean-emitted circuit in the sidecar's linked mode
+(cfdb6dafe, d5928e92f), whose linked proof is 83,319 B at `Everyday80` and 160,217 B at `Standard128`
+against the hand-written circuit's 81,837 / 157,653 B measured on the same box; the whole passkey
+proof has not been re-measured since. The two unified rows' sizes were measured on 2026-12-12 (four seeds at `Standard128`, one at
 `Everyday80`), after the ZK-Ligero leaf salts and query counts, the ZK-Ligero opening's committing
 only the rows that hold payload, and the linked `Standard128` circle opening's move to rate `1/256`
 (64 queries, `m = 24`). Their prove, verify and RSS columns are the earlier EPYC measurements, and
@@ -84,22 +89,24 @@ profile at `opt-level = 3`) the rate-`1/256` circle opening raised one `Standard
 domain tables and codeword are four times the rate-`1/64` ones.
 
 **Budget.** `STANDARD128_PROOF_BUDGET_BYTES` is 300 KiB (`307,200 B`). The `Standard128` row above is
-`326.4–327.5 KiB`, over it by `27,032–28,182 B`; `Everyday80` is inside it. `tests/proof_budget.rs` asserts a
+`326.4–327.5 KiB`, over it by `27,032–28,182 B` (the current P-256 half adds about 2.5 KB to that);
+`Everyday80` is inside it. `tests/proof_budget.rs` asserts a
 `338,000 B` ceiling that may only be lowered (`scripts/fast_gate.sh` runs it), and carries the 300 KiB assertion as an ignored test
 (`cargo test --release -p panzk-passkey --test proof_budget -- --ignored`).
 
 Fresh-process `ZkPasskeySystem::new` setup (circuit construction and wire deduplication, no
 embedded `Fp61` descriptor cache loading) runs in `324–393 ms`.
 
-Standalone `dsig-sidecar` ECDSA (without `MacLink`) on the same 32-core EPYC host
-(`bench_circle_p256`, `DSIG_THREADS=32`, Peak RSS `124 MiB` across all four runs):
-- `Everyday80`: `69,843 B` (`68.2 KiB`), prove `123.3 ms` (`289.5 ms` 1-thread), verify `25.7 ms` (`21.4 ms` 1-thread).
-- `Standard128` (`QROM-128`): `130,929 B` (`127.9 KiB`), prove `193.9 ms` (`292.8 ms` 1-thread), verify `47.5 ms` (`43.8 ms` 1-thread).
+Standalone `dsig-sidecar` P-256 ECDSA (one signature, without `MacLink`), measured on persvati at load
+43-64 (d5928e92f; bytes exact, times indicative): `Everyday80` `70,890 B`, prove `22-23 ms`, verify
+`15 ms`; `Standard128` (`QROM-128`) `133,390 B`, prove `52 ms`, verify `31 ms`. Linked: `83,319 B` /
+`160,217 B`, prove `36-37 ms` / `216-219 ms`, verify `17 ms` / `35-37 ms`.
 
 ## In the browser (`wasm32`, `+simd128`)
 
 [`crates/panzk-passkey-wasm`](../crates/panzk-passkey-wasm) compiles the same prover and verifier to
-`docs/panzk_passkey.wasm` (`scripts/build_passkey_wasm.sh`, 4.7 MB, no imports, no JavaScript cryptography).
+`docs/panzk_passkey.wasm` (`scripts/build_passkey_wasm.sh`, no imports, no JavaScript cryptography). The wasm is
+not in Git: `scripts/emit-all panzk/passkey-wasm` builds it (`scripts/artifacts.tsv`).
 [`docs/studio.js`](studio.js) calls `navigator.credentials.create()` and `.get()`, and a Web Worker
 ([`docs/passkey_worker.js`](passkey_worker.js)) feeds the authenticator's DER ES256 signature, `authenticatorData` and
 `clientDataJSON` to `prove_webauthn_assertion`, then to `verify_webauthn_proof`. The 32-byte seed is
