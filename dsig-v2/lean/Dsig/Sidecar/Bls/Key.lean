@@ -1,6 +1,7 @@
 import Dsig.Sidecar.Bits
 import Dsig.Sidecar.Expr
 import Dsig.Bls12381.SmulChain
+import Dsig.Bls12381.Roots
 import Dsig.Bls12381.Pairing
 
 /-!
@@ -29,11 +30,14 @@ copy takes one 48-byte ZCash-compressed key and establishes:
 Every check is a zero check over the committed input (`Dsig.Sidecar.Expr`), of degree at most
 two, so the compiled circuit has one layer.
 
-`keyCopy_sound`: on every input on which `circuit` holds, the public bits decode (`decodeG1`) to a
-point `P ≠ O` of `G1`, and the running sum out is the running sum in plus `P`. `keyBatch_sound`:
-for `n ≥ 1` stacked copies with every copy's one pinned, copy 0's sum in pinned to `(1, 0, 0)`
-and each copy's sum in equal to the previous copy's sum out, the keys decode to `pks`, every key
-is in `G1` and not `O`, and `aggregate pks` is the last copy's sum out.
+`keyCopy_sound`: on every input on which `circuit` holds, the key bits decode (`decodeG1`) to a
+point `P ≠ O` of `G1`, and the running sum out is the running sum in, plus `P` when the
+inclusion bit is one (`gated`). `keyBatch_sound`: for `n ≥ 1` stacked copies with every copy's
+one pinned, copy 0's sum in pinned to `(1, 0, 0)` and each copy's sum in equal to the previous
+copy's sum out, every key decodes to a point of `G1` other than `O`, and the keys of the copies
+whose inclusion bit is one decode, in order, to `pks` with `aggregate pks` the last copy's sum
+out: the hypotheses `keys.mapM decodeG1 = some pks` and `∀ P ∈ pks, P ≠ O ∧ InG1 P` of
+`Dsig.Bls12381.blsVerify_of_witness`, and `aggregate pks` in the last copy's `chainOuts` slots.
 
 ## Input slots (one key)
 
@@ -288,7 +292,8 @@ theorem smul_r (hd : ∀ j, j < nSteps → (zeroGadget (dblRes j) : G).Sem noBit
   rw [hm, List.foldl_append, chain_prefix hd ha (nSteps - 1) (by decide), List.foldl_cons,
     List.foldl_nil, rb_last, Pt.dblAdd]
   dsimp only
-  rw [dbl_step (hd (nSteps - 1) (by decide)), if_pos rfl]
+  rw [dbl_step (hd (nSteps - 1) (by decide))]
+  simp only [↓reduceIte]
   have h1 := res hc (List.mem_cons_self ..)
   have h2 := res hc (List.mem_cons_of_mem _ (List.mem_cons_self ..))
   simp only [Ex.ev_add, Ex.ev_sub, ev_v] at h1 h2
@@ -302,7 +307,8 @@ theorem onehot {a b c d : Fp} (ha : a = 0 ∨ a = 1) (hb : b = 0 ∨ b = 1) (hc 
   rcases ha with rfl | rfl <;> rcases hb with rfl | rfl <;> rcases hc with rfl | rfl <;>
     rcases hd with rfl | rfl <;> revert h <;> decide
 
-theorem rep_zero (X Y : Fp) : rep 0 X Y = .aff X Y := by unfold rep; rw [if_neg (by decide)]
+theorem rep_zero (X Y : Fp) : rep 0 X Y = .aff X Y := by
+  unfold rep; simp only [show ¬ ((0 : Fp) = 1) by decide, ↓reduceIte]
 theorem rep_one (X Y : Fp) : rep 1 X Y = .inf := by simp [rep]
 
 /-! ### The four cases of the running sum -/
@@ -385,7 +391,7 @@ theorem sum_step (hbits : ∀ s ∈ [incl, fIn, cCh, cTg, cCn], input s = 0 ∨ 
     have x : input xOut = input xIn := by grind
     have y : input yOut = input yIn := by grind
     simp only [gated, hb, chainOut, chainIn, f, x, y]
-    rw [if_neg (by decide)]
+    simp only [show ¬ ((0 : Fp) = 1) by decide, ↓reduceIte]
   · have f : input fOut = input cCn := by grind
     have x : input xOut = input uX := by grind
     have y : input yOut = input uY := by grind
@@ -542,6 +548,108 @@ theorem pubBits_bits (h : circuit.Holds input) : Bits input circuit.pubBits := b
   rw [show circuit.pubBits = pubSlots from compile_pubBits ..]
   intro s hs
   exact val_le_one (Dsig.Sidecar.Prime.fin_idem p_prime (mem (.bool s) (mem_bool (by simp [bitSlots, hs]))))
+
+/-! ### The key and the batch -/
+
+theorem beBytes_length : ∀ k n : Nat, (beBytes k n).length = k
+  | 0, _ => rfl
+  | k + 1, n => by simp [beBytes, beBytes_length k n]
+
+/-- `k` big-endian bytes read back: `n mod 256^k`. -/
+theorem beNat_beBytes : ∀ k n : Nat, beNat (beBytes k n) = n % 256 ^ k
+  | 0, n => by simp [beBytes, beNat, Nat.mod_one]
+  | k + 1, n => by
+    rw [beBytes, beNat_cons, beBytes_length, beNat_beBytes k n, UInt8.toNat_ofNat',
+      show (2 : Nat) ^ 8 = 256 from rfl, Nat.mod_mod, Nat.mod_pow_succ]
+    grind
+
+/-- **Soundness of one key copy.** On every input on which `circuit` holds, the public key
+bytes (`keyBytes`, the 48 big-endian bytes of public slots `1 .. 384`) decode to a point
+`P ≠ O` of `G1`, the inclusion bit (slot 385) is a bit, and the running sum out (slots
+`389 .. 391`) is the running sum in (slots `386 .. 388`) plus `P` when the inclusion bit is one,
+and the running sum in when it is zero. -/
+theorem keyCopy_sound (h : circuit.Holds input) :
+    ∃ P, decodeG1 (keyBytes input) = some P ∧ P ≠ .inf ∧ InG1 P ∧
+      (input incl = 0 ∨ input incl = 1) ∧ chainOut input = gated (input incl) (chainIn input) P := by
+  obtain ⟨hlt, hc, hi, hx, hy, hs, hr, hb, hsum⟩ := copy_facts h
+  have hN : beNat (keyBytes input) = bitsVal input keySlots := by
+    rw [keyBytes, beNat_beBytes, Nat.mod_eq_of_lt (by rw [p256_48]; exact hlt)]
+  refine ⟨.aff (input xS) (input yS), ?_, by simp, ⟨hy, hr⟩, hb, hsum⟩
+  exact decodeG1_eq (by simp [keyBytes, beBytes_length]) (hN ▸ hc) (hN ▸ hi) (hN ▸ hx) hy (hN ▸ hs)
+
+/-- Copy `c`'s block of a stacked input. -/
+abbrev blk (input : Nat → Fp) (c : Nat) : Nat → Fp := sblock circuit circuit.lgStride c input
+
+theorem aggregate_snoc (pks : List (Pt Fp)) (P : Pt Fp) :
+    aggregate (pks ++ [P]) = Pt.add (aggregate pks) P := by
+  simp [aggregate, List.foldl_append]
+
+/-- **Soundness of a batch of keys.** `n ≥ 1` copies stacked in power-of-two blocks
+(`stack n circuit circuit.lgStride`), on an input on which the batch holds and
+
+* every copy's slot `0` is one (`hones`: discharged by the sidecar's linear claim pinning slot `0`
+  of every input block, `dsig-circle-p256/src/sidecar.rs`),
+* copy 0's running sum in is `(1, 0, 0)`, the identity (`hstart`), and copy `c`'s sum in equals
+  copy `c - 1`'s sum out for `1 ≤ c < n` (`hlink`): both discharged by the sidecar's chain pin
+  (`Dsig.Sidecar.Succinct`, chained copies),
+
+each up to that proof system's soundness error. Then every copy's key decodes to a point of
+`G1` other than `O`, and the keys of the copies whose inclusion bit is one, in order, decode to
+`pks` with `aggregate pks` the last copy's running sum out. -/
+theorem keyBatch_sound (n : Nat) (hn : 0 < n) (h : (stack n circuit circuit.lgStride).Holds input)
+    (hones : ∀ i, i < n → input (stackIdx (circuit.lgStride 0) i 0) = 1)
+    (hstart : chainIns.map (blk input 0) = [1, 0, 0])
+    (hlink : ∀ c, 1 ≤ c → c < n → chainIns.map (blk input c) = chainOuts.map (blk input (c - 1))) :
+    (∀ c, c < n → ∃ P, decodeG1 (keyBytes (blk input c)) = some P ∧ P ≠ .inf ∧ InG1 P) ∧
+    ∃ pks, (((List.range n).filter fun c => decide (blk input c incl = 1)).map
+        fun c => keyBytes (blk input c)).mapM decodeG1 = some pks ∧
+      (∀ P ∈ pks, P ≠ .inf ∧ InG1 P) ∧ aggregate pks = chainOut (blk input (n - 1)) := by
+  have hc : ∀ c, c < n → circuit.Holds (blk input c) := fun c hc =>
+    (stack_holds n hn circuit circuit.lgStride (lgStride_spec circuit) input).1 ⟨h, hones⟩ c hc
+  let T : Nat → Pt Fp := fun m => if m = 0 then .inf else chainOut (blk input (m - 1))
+  have hin : ∀ m, m < n → chainIn (blk input m) = T m := by
+    intro m hm
+    rcases Nat.eq_zero_or_pos m with rfl | hm0
+    · simp only [chainIns, List.map_cons, List.map_nil, List.cons.injEq] at hstart
+      obtain ⟨a, b, c, -⟩ := hstart
+      simp only [chainIn, T, a, b, c, rep_one, ite_true]
+    · have e := hlink m hm0 hm
+      simp only [chainIns, chainOuts, List.map_cons, List.map_nil, List.cons.injEq] at e
+      obtain ⟨a, b, c, -⟩ := e
+      simp only [chainIn, chainOut, T, a, b, c, show m ≠ 0 by omega, ite_false]
+  have claim : ∀ m, m ≤ n → ∃ pks, (((List.range m).filter fun c => decide (blk input c incl = 1)).map
+      fun c => keyBytes (blk input c)).mapM decodeG1 = some pks ∧
+      (∀ P ∈ pks, P ≠ .inf ∧ InG1 P) ∧ aggregate pks = T m := by
+    intro m
+    induction m with
+    | zero => intro _; exact ⟨[], rfl, ⟨fun _ h => by simp at h, rfl⟩⟩
+    | succ m ih =>
+      intro hm
+      obtain ⟨pks, e, hall, hagg⟩ := ih (by omega)
+      obtain ⟨P, hP, hne, hg, hb, hsum⟩ := keyCopy_sound (hc m (by omega))
+      have hT : T (m + 1) = gated (blk input m incl) (T m) P := by
+        simp only [T, show m + 1 ≠ 0 by omega, ite_false, Nat.add_sub_cancel]
+        rw [hsum, hin m (by omega)]
+      rw [List.range_succ, List.filter_append, List.map_append, List.mapM_append, e]
+      rcases hb with hb | hb
+      · have h01 : ¬ (blk input m incl = 1) := by rw [hb]; decide
+        refine ⟨pks, ?_, hall, ?_⟩
+        · simp [h01]
+        · rw [hT, hagg]; simp [gated, h01]
+      · refine ⟨pks ++ [P], ?_, ?_, ?_⟩
+        · simp [hb, hP]
+        · intro Q hQ
+          rcases List.mem_append.1 hQ with hQ | hQ
+          · exact hall Q hQ
+          · rw [List.mem_singleton.1 hQ]; exact ⟨hne, hg⟩
+        · rw [aggregate_snoc, hT, hagg]; simp [gated, hb]
+  refine ⟨fun c hcn => ?_, ?_⟩
+  · obtain ⟨P, hP, hne, hg, -⟩ := keyCopy_sound (hc c hcn)
+    exact ⟨P, hP, hne, hg⟩
+  · obtain ⟨pks, e, hall, hagg⟩ := claim n (Nat.le_refl _)
+    refine ⟨pks, e, hall, ?_⟩
+    rw [hagg]
+    simp only [T, show n ≠ 0 by omega, ite_false]
 
 end Sound
 
