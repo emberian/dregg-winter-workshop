@@ -32,8 +32,10 @@ GS=$ST/gates
 EXCLUDES=(--exclude .git/ --exclude target/ --exclude .lake/ --exclude node_modules/ --exclude .venv/
   --exclude __pycache__/ --exclude build/ --exclude /output/ --exclude /tmp/ --exclude /work/
   --exclude '*.gguf' --exclude '*.safetensors' --exclude .DS_Store)
-# Fresh test-profile targets keep line tables only, so they stay small.
-TEST_ENV="CARGO_PROFILE_TEST_DEBUG=line-tables-only CARGO_PROFILE_DEV_DEBUG=line-tables-only"
+# Test-profile targets keep line tables only, so they stay small, and are not incremental: a
+# batch build is not an edit loop, and incremental objects at opt-level 3 gave a link failure
+# ("undefined hidden symbol anon.*.llvm") on dreggference-wire's evm-proof lib test.
+TEST_ENV="CARGO_PROFILE_TEST_DEBUG=line-tables-only CARGO_PROFILE_DEV_DEBUG=line-tables-only CARGO_INCREMENTAL=0"
 mkdir -p "$ST/logs" "$GS"
 
 log() { printf '%s %s\n' "$(date '+%H:%M:%S')" "$*" >> "$ST/serve.log"; }
@@ -352,9 +354,11 @@ gate_cmd() { # gid -> the bash snippet that runs its executables on the box that
   kid=$(kid_of "$(gget "$gid" key)"); h=$(cat "$ST/buildhost.$kid")
   case "$crate" in path:*) dir=${crate#path:} ;; *) dir=$(crate_dir_rel "$crate") ;; esac
   [ "$filters" = - ] && filters=""; [ "$env" = - ] && env=""; [ "$args" = - ] && args=""
+  # LiteSVM tests load the batch's own SBF images unless the row names others.
+  local sbf=""; [ "$h" = persvati ] && sbf="DREGG_PROGRAM_SO=$(hroot persvati)/sbf/current/dreggference_program.so DSIG_SOLANA_SBF_SO=$(hroot persvati)/sbf/current/dsig_solana_sbf.so"
   script="cd $(hroot "$h")/wt/$dir; rc=0"
   for e in $(cat "$ST/exes.$kid"); do
-    script="$script; echo ==== $e; env CARGO_MANIFEST_DIR=$(hroot "$h")/wt/$dir CARGO_PKG_NAME=${crate##*[:/]} $env $e $filters $args || rc=\$?"
+    script="$script; echo ==== $e; env CARGO_MANIFEST_DIR=$(hroot "$h")/wt/$dir CARGO_PKG_NAME=${crate##*[:/]} $sbf $env $e $filters $args || rc=\$?"
   done
   echo "$script; exit \$rc"
 }
