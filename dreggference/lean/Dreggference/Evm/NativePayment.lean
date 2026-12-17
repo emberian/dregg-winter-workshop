@@ -193,34 +193,77 @@ private def delivered (l : Links) (batch salted : Bool) (publish : Bool := false
   cd 452,m leftId,pushWord (abiEventTopic "Delivery(bytes32,bytes32,bytes)"),
   c 6816,c data,.prim (.coreOp 0xa3),stopOk]
 
--- Full S03 withdrawal. Verify the original circuit statement, then
+-- Full withdrawal. Verify the original circuit statement, then
 -- translate only three canonical zero-value notes into absent vault slots.
 -- The callback and the compact event bind the same resulting vault digest.
+private def checkEmpty (s : Nat) := seqList [
+  need (cd (s+256)), need (cd (s+288)),
+  need (eEq (cd (s+320)) (eKeccakMem (c 0) (c 0))),
+  put held (eNoteCommitment (cd (s+224)) (c 0) (c 0) (c 0) (c 0)),
+  seqList ([128,160,192].map fun i => need (eEq (cd (s+i)) (m held)))]
+
+private def emitCash (l : Links) (s : Nat) := seqList [
+  put leftId (eKeccakPacked [
+    .ascii "DRGPOOL5/EVM/SPEND/v1", .b32 (m scope), .b32 (cd (s+32)),
+    .b32 (cd (s+64)), .b32 (cd (s+96)), .b32 (c 0), .b32 (c 0), .b32 (c 0),
+    .b32 (cd (s+224)), .u128 (cd (s+256)), .addr (cd (s+288)), .b32 (cd (s+320))]),
+  pay l s leftId true,
+  put data (c 32), put (data+32) (c 352),
+  calldataCopy (c (data+64)) (c s) (c 352), omitEmpty (data+64+128),
+  cd (s+320),m leftId,pushWord (abiEventTopic "Delivery(bytes32,bytes32,bytes)"),
+  c 416,c data,.prim (.coreOp 0xa3),stopOk]
+
 private def cashOut (l : Links) (batch : Bool) :=
  let extra := if batch then 192 else 0
  seqList [
   check 4 96, check 36 480, check 68 512, check 484 0,
-  tailAt 548 (2848+extra+3256), solo l 132,
-  need (cd 388), need (cd 420),
-  need (eEq (cd 452) (eKeccakMem (c 0) (c 0))),
-  put held (eNoteCommitment (cd 356) (c 0) (c 0) (c 0) (c 0)),
-  seqList ([260,292,324].map fun off => need (eEq (cd off) (m held))),
+  tailAt 548 (2848+extra+3256), solo l 132, checkEmpty 132,
   fresh l 132 [64,96],
   reduce l (c 132) (c 548) batch true,
   opening l (c (548+2848+extra)) (eSub (m len) (c (2848+extra))) true,
-  put leftId (eKeccakPacked [
-    .ascii "DRGPOOL5/EVM/SPEND/v1", .b32 (m scope), .b32 (cd 164),
-    .b32 (cd 196), .b32 (cd 228), .b32 (c 0), .b32 (c 0), .b32 (c 0),
-    .b32 (cd 356), .u128 (cd 388), .addr (cd 420), .b32 (cd 452)]),
-  pay l 132 leftId true,
-  put data (c 32), put (data+32) (c 352),
-  calldataCopy (c (data+64)) (c 132) (c 352), omitEmpty (data+64+128),
-  cd 452,m leftId,pushWord (abiEventTopic "Delivery(bytes32,bytes32,bytes)"),
-  c 416,c data,.prim (.coreOp 0xa3),stopOk]
+  emitCash l 132]
+
+-- Local ExitP. AIR and PCS each bind the full S03 statement in a
+-- separate domain. Authorize through the same vault callback only once
+-- both checks finish. The specialized relation covers native ETH only.
+private def privateExit (l : Links) (air pcs : Nat) := seqList [
+  check 4 64, check 36 448, tailAt 484 2600,
+  solo l 100, check 324 0, checkEmpty 100, fresh l 100 [64,96],
+  calldataCopy (c data) (c 100) (c 352),
+  calldataCopy (c (data+352)) (c 484) (c 2600),
+  need (eStaticCall eGas (c air) (c data) (c 2952) (c data) (c 560)),
+  need (eEq eReturndataSize (c 560)),
+  put target (eSub (m len) (c 2600)),
+  calldataCopy (c (data+560)) (c 3084) (m target),
+  calldataCopy (eAdd (c (data+560)) (m target)) (c 100) (c 352),
+  need (eStaticCall eGas (c pcs) (c data) (eAdd (c 912) (m target)) (c result) (c 32)),
+  need (eEq eReturndataSize (c 32)), need (eEq (m result) (c 1)),
+  emitCash l 100]
 
 private def deliveryRoute (l : Links) (batch salted : Bool) (publish : Bool := false) :=
   if salted then ifThenElse (eIsZero (cd 484)) (cashOut l batch) (delivered l batch true publish)
   else delivered l batch false
+
+-- Distinct local deployment and selector. General S03 remains available
+-- independently of the new proof profile, with the same consumption map.
+def atomicWithExit (l : Links) (air pcs : Nat) : EvmProg := {
+  fns := #[]
+  main := seqList [
+    need (eEq eChainId (c 31337)), need (eIsZero eCallvalue),
+    selectorDispatch [
+      ("verifyReceipt(bytes32,bytes32,bytes)", callback l),
+      ("spendDelivered(bytes,bytes,bytes)", deliveryRoute l false true true),
+      ("exitPrivate(bytes,bytes)", privateExit l air pcs)]
+      (revertErr "InvalidPayment()")] }
+
+theorem atomicWithExit_refines (l : Links) (air pcs : Nat) (code : ByteArray)
+    (hc : (atomicWithExit l air pcs).compile = .ok code)
+    (ctx : Jaune.CallContext) (hCode : ctx.code = code) (frame : Jaune.Frame.State)
+    (hEmpty : frame.machine.stack = []) :
+    ExitObsEq (Jaune.Frame.run ⟨0,ctx,frame⟩) ((atomicWithExit l air pcs).eval ctx frame) :=
+  evmCompile_sound_jaune_exit _ code hc ctx hCode frame hEmpty
+
+#assert_std_axioms atomicWithExit_refines
 
 -- RFQ1 packets use the selected leg for both AIR and salted PCS. On this
 -- isolated local pool the only independent spend is a full cash-out.

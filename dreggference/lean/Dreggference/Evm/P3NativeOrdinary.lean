@@ -174,6 +174,15 @@ theorem book_refines (size : Nat) (words : List Nat) (code : ByteArray)
     ExitObsEq (Jaune.Frame.run ⟨0, ctx, s⟩) ((book size words).eval ctx s) :=
   evmCompile_sound_jaune_exit _ code hc ctx hCode s hEmpty
 
+theorem progLayout_refines (addr : Nat) (p : Plan) (scalarBytes frameBytes : Nat) (code : ByteArray)
+    (hc : (progLayout addr p scalarBytes frameBytes).compile = .ok code)
+    (ctx : Jaune.CallContext) (hCode : ctx.code = code)
+    (s : Jaune.Frame.State) (hEmpty : s.machine.stack = []) :
+    ExitObsEq (Jaune.Frame.run ⟨0, ctx, s⟩) ((progLayout addr p scalarBytes frameBytes).eval ctx s) :=
+  evmCompile_sound_jaune_exit _ code hc ctx hCode s hEmpty
+
+#assert_std_axioms progLayout_refines
+
 theorem prog_refines (addr : Nat) (p : Plan) (code : ByteArray)
     (hc : (prog addr p).compile = .ok code)
     (ctx : Jaune.CallContext) (hCode : ctx.code = code)

@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# Reuse built Jaune and EvmDsl oleans. Assemble the small Lean source cone
+# in dependency order, then let Lean parse, pin, link and compile it.
+set -euo pipefail
+if (( $# < 2 || $# > 3 )); then
+  echo "usage: scripts/emit-pool5-private plan.json fresh-output-dir [ExitP.json]" >&2
+  exit 2
+fi
+absolute() { case "$1" in /*) printf '%s' "$1";; *) printf '%s/%s' "$PWD" "$1";; esac; }
+plan=$(absolute "$1")
+out=$(absolute "$2")
+if [[ $# == 3 ]]; then graph=$(absolute "$3"); fi
+cd "$(dirname "$0")/../dreggference/lean"
+dir=Dreggference/Evm
+tmp=$(mktemp -d)
+trap 'rm -f "$tmp/Emit.lean"; rmdir "$tmp"' EXIT
+names=(P3Wide P3NativeRing P3ExitRing P3ExitTranscript P3Merkle P3NativeFold P3ExitConstraints P3ExitPCS
+       P3NativeOrdinary P3ExitRegular P3ExitAir NativePayment ExitP)
+{
+  echo 'import Dreggference.Evm.CompileSound'
+  echo 'import Dreggference.Evm.DreggFiVault'
+  echo 'import Dreggference.Evm.Zku1SemVmVerifier'
+  echo 'import Dsig.Tactics.StdAxioms'
+  echo 'import Lean.Data.Json'
+  for name in "${names[@]}"; do sed '/^import /d' "$dir/$name.lean"; echo; done
+  echo 'def main (args : List String) : IO Unit := Dreggference.Evm.ExitP.emit args'
+} > "$tmp/Emit.lean"
+export LEAN_NUM_THREADS=1 DSIG_THREADS=2
+lake env lean -j1 -s65536 --run "$tmp/Emit.lean" "$plan" "$out" "${graph:-$dir/ExitP.json}"
