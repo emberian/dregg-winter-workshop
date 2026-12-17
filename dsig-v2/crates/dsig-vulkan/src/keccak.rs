@@ -81,8 +81,8 @@ impl Device {
         Ok(self.trace_job(variant, inputs, outs, true)?.1)
     }
 
-    /// Compute the bitsliced trace and keep it in device memory (input to
-    /// [`Device::gkr_chi_round`]).
+    /// Compute the bitsliced trace and keep it in device memory (input to the GKR layer kernels,
+    /// [`crate::keccak_gkr`]).
     pub fn keccak_trace_resident(&self, variant: Variant, inputs: &[State]) -> Result<GpuTrace, Error> {
         Ok(self.trace_job(variant, inputs, TraceOutputs { states: false, bitsliced: true }, false)?.0)
     }

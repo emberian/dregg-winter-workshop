@@ -761,11 +761,12 @@ fn draw_generator_with<C: GkrChannel>(ch: &mut C) -> BinExt {
 /// (its `iota` already removed by the caller: `claim.value` is the claim on `chi(u)`).
 #[cfg(test)]
 pub(crate) fn prove_layer(trace: &Trace, layer: usize, shape: Shape, claim: &Claim, t: &mut BinTranscript) -> (LayerProof, Claim) {
-    prove_layer_with(trace, layer, shape, claim, t)
+    prove_layer_with(trace, None, layer, shape, claim, t)
 }
 
 pub(crate) fn prove_layer_with<C: GkrChannel>(
     trace: &Trace,
+    device: Option<&dyn crate::accel::DeviceTrace>,
     layer: usize,
     shape: Shape,
     claim: &Claim,
@@ -778,8 +779,16 @@ pub(crate) fn prove_layer_with<C: GkrChannel>(
         (Vec::new(), vec![BinExt::ONE], BinExt::ONE, claim.value)
     } else {
         let grid = Grid::new(skip);
-        // 2. The product polynomial.
-        let per_pack = time(Phase::Products, || product_sums(trace, layer - 1, shape, claim));
+        // 2. The product polynomial. On a device trace, one pass gives every point of the skip
+        // grid before `s` is drawn ([`crate::accel`]): the binary points are the product sums.
+        let device_grid = device.map(|d| {
+            debug_assert!(skip == 4 && shape.pack() == PACK, "a device trace has packs of sixteen and a skip of four");
+            time(Phase::Products, || d.grid_sums(layer - 1, &claim.weights, &eq_table(&claim.point[skip..])))
+        });
+        let per_pack = match &device_grid {
+            Some(r) => (0..shape.group()).map(|k| r[Grid::ternary(k, skip)]).collect(),
+            None => time(Phase::Products, || product_sums(trace, layer - 1, shape, claim)),
+        };
         let eq_lo = eq_table(&claim.point[..skip]);
         let product: Vec<BinExt> = (0..PRODUCT_BITS)
             .map(|c| per_pack.iter().zip(&eq_lo).fold(BinExt::ZERO, |a, (v, &e)| a ^ e * v[c]))
@@ -797,7 +806,10 @@ pub(crate) fn prove_layer_with<C: GkrChannel>(
             sums[Grid::ternary(k, skip)] = poly_eval(v, s);
         }
         if skip > 0 {
-            let mixed = time(Phase::Mixed, || mixed_sums(trace, layer - 1, shape, claim, &basis, &grid));
+            let mixed = time(Phase::Mixed, || match &device_grid {
+                Some(r) => grid.mixed.iter().map(|&t| poly_eval(&r[t], s)).collect(),
+                None => mixed_sums(trace, layer - 1, shape, claim, &basis, &grid),
+            });
             for (&tpt, v) in grid.mixed.iter().zip(mixed) {
                 sums[tpt] = v;
             }
@@ -819,7 +831,14 @@ pub(crate) fn prove_layer_with<C: GkrChannel>(
         (sent_product, mu, kappa, value)
     };
     // 4b. The remaining pack rounds, on the table.
-    let mut rows = time(Phase::Table, || table(trace, layer - 1, shape, &rho_y, &mu));
+    let mut rows = time(Phase::Table, || match device {
+        Some(d) => {
+            let eq_k = eq_table(&rho_y);
+            let coef: Vec<BinExt> = eq_k.iter().flat_map(|&e| mu.iter().map(move |&m| e * m)).collect();
+            d.table(layer - 1, &coef)
+        }
+        None => table(trace, layer - 1, shape, &rho_y, &mu),
+    });
     let lin = linear_coefficients(&claim.weights, kappa);
     for i in skip..shape.y_vars {
         let r = claim.point[i];

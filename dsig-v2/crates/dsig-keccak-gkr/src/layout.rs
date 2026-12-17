@@ -99,14 +99,48 @@ pub fn stacked_boundary_words(inputs: &[State], outputs: &[State]) -> Vec<u64> {
     out
 }
 
-/// Bitsliced trace across all layers `0..=rounds` (`blocks[b][l]` = layer `l` of 64-instance block `b`).
+/// Bitsliced trace across all layers `0..=rounds` (`blocks[b][l]` = layer `l` of 64-instance block `b`),
+/// or, when an accelerator holds it (`on_device`), only the input and output layers here
+/// (`blocks[b] = [layer 0, layer rounds]`; read them with [`Trace::block`]).
 pub(crate) struct Trace {
     pub rounds: usize,
     pub total_halves: usize,
     pub blocks: Vec<Vec<Block>>,
+    pub on_device: bool,
 }
 
 impl Trace {
+    /// Layer `layer` of block `b`: any layer of a host trace, the input or output layer of a
+    /// device trace.
+    pub(crate) fn block(&self, b: usize, layer: usize) -> &Block {
+        if !self.on_device {
+            return &self.blocks[b][layer];
+        }
+        assert!(layer == 0 || layer == self.rounds, "a device trace keeps only its boundary layers on the host");
+        &self.blocks[b][(layer != 0) as usize]
+    }
+
+    /// [`Trace::build`], on the attached [`crate::accel::KeccakGkrAccelerator`] when it takes the
+    /// batch: the device keeps every layer, the host the input and output layers.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn build_proving(
+        variant: Variant,
+        inputs: &[State],
+    ) -> (Self, Vec<State>, Vec<State>, Option<Box<dyn crate::accel::DeviceTrace>>) {
+        let Some(accel) = crate::accel::active_for(variant, inputs.len()) else {
+            let (trace, outputs, midpoints) = Self::build(variant, inputs);
+            return (trace, outputs, midpoints, None);
+        };
+        let rounds = variant.gkr_rounds();
+        let device = accel.trace(variant, inputs);
+        let last = device.layer(rounds);
+        assert_eq!(last.len(), inputs.len() / 64, "the device's output layer has one block per 64 permutations");
+        let firsts: Vec<Block> = par::map_range(inputs.len() / 64, 4, |b| bitsliced::pack(&inputs[64 * b..64 * b + 64]));
+        let outputs: Vec<State> = last.iter().flat_map(|blk| bitsliced::unpack(blk, 64)).collect();
+        let blocks = firsts.into_iter().zip(last).map(|(a, z)| vec![a, z]).collect();
+        (Trace { rounds, total_halves: inputs.len(), blocks, on_device: true }, outputs, Vec::new(), Some(device))
+    }
+
     pub(crate) fn build(variant: Variant, inputs: &[State]) -> (Self, Vec<State>, Vec<State>) {
         let count = inputs.len();
         assert!(count.is_power_of_two());
@@ -132,7 +166,7 @@ impl Trace {
                     let take = (count - blk_idx * 64).min(64);
                     outputs.extend(bitsliced::unpack(&layers[rounds], take));
                 }
-                (Trace { rounds, total_halves: count, blocks }, outputs, Vec::new())
+                (Trace { rounds, total_halves: count, blocks, on_device: false }, outputs, Vec::new())
             }
             Variant::Keccak24Checkpointed => {
                 // First run low 12 rounds on `inputs` to obtain `midpoints`, then stack `inputs || midpoints`.
@@ -202,7 +236,7 @@ impl Trace {
             }
             layers
         });
-        Trace { rounds, total_halves, blocks }
+        Trace { rounds, total_halves, blocks, on_device: false }
     }
 
     #[cfg(test)]

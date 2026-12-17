@@ -4,9 +4,9 @@
 //!
 //! * [`keccak`]: batched `Keccak-p[1600]` traces (natural per-round states and VRAM-resident
 //!   bitsliced 64-instance block layout for the binary-field Keccak GKR prover);
-//! * [`gkr`]: the first instance-variable round of a `chi` sum-check over a full bitsliced layer
-//!   table (the Keccak GKR's main sum-check before its RMFE packing), with `GF(2^320)` arithmetic
-//!   on the device;
+//! * [`keccak_gkr`]: the Keccak GKR prover's passes over its whole trace (the skip grid's product
+//!   and mixed sums as one GF(2) bit-matrix product, and the layer table) on a VRAM-resident
+//!   trace, attached to `dsig_keccak_gkr` as its `KeccakGkrAccelerator`;
 //! * [`merkle`]: `TurboSHAKE256` 400-bit and 256-bit tree-salted/index-tweaked Merkle trees,
 //!   including VRAM-resident [`merkle::GpuMerkleTree`] and [`merkle::GpuSaltedMerkleTree`] that
 //!   download only the root/cap on commit and gather only deduplicated Octopus siblings on open;
@@ -33,8 +33,8 @@ pub mod binpcs;
 pub mod cpu;
 mod ffi;
 pub mod gf64_elim;
-pub mod gkr;
 pub mod keccak;
+pub mod keccak_gkr;
 pub mod m61_gemm;
 pub mod merkle;
 pub mod pointer_link;
@@ -130,7 +130,7 @@ pub(crate) enum Kernel {
     KeccakTrace = 0,
     MerkleLeaf = 1,
     MerkleNode = 2,
-    GkrChiRound = 3,
+    KeccakGkrGrid = 3,
     RingNtt = 4,
     AkitaDecomposeNtt = 5,
     AkitaAjtai = 6,
@@ -153,15 +153,19 @@ pub(crate) enum Kernel {
     TurboShakePowGrind = 23,
     Gf64PanelElim = 24,
     PointerLinkRow = 25,
+    KeccakGkrScale = 26,
+    KeccakGkrReduce = 27,
+    KeccakGkrLut = 28,
+    KeccakGkrTable = 29,
 }
 
 /// `(SPIR-V, storage-buffer bindings, required subgroup size, requires subgroup32, requires KHR_coopmat int8)`
 /// per [`Kernel`], compiled by `tools/regenerate_spirv.sh`.
-const KERNELS: [(&[u8], usize, Option<u32>, bool, bool); 26] = [
+const KERNELS: [(&[u8], usize, Option<u32>, bool, bool); 30] = [
     (include_bytes!("../shaders/keccak_trace.spv"), 3, None, false, false),
     (include_bytes!("../shaders/merkle_leaf.spv"), 2, None, false, false),
     (include_bytes!("../shaders/merkle_node.spv"), 1, None, false, false),
-    (include_bytes!("../shaders/gkr_chi_round.spv"), 3, None, false, false),
+    (include_bytes!("../shaders/keccak_gkr_grid.spv"), 4, None, false, false),
     (include_bytes!("../shaders/ring_ntt.spv"), 4, None, false, false),
     (include_bytes!("../shaders/akita_decompose_ntt.spv"), 4, None, false, false),
     (include_bytes!("../shaders/akita_ajtai.spv"), 3, None, false, false),
@@ -184,6 +188,10 @@ const KERNELS: [(&[u8], usize, Option<u32>, bool, bool); 26] = [
     (include_bytes!("../shaders/turboshake_pow_grind.spv"), 2, None, false, false),
     (include_bytes!("../shaders/gf64_panel_elim.spv"), 3, None, false, false),
     (include_bytes!("../shaders/pointer_link_row.spv"), 5, Some(32), true, false),
+    (include_bytes!("../shaders/keccak_gkr_scale.spv"), 3, None, false, false),
+    (include_bytes!("../shaders/keccak_gkr_reduce.spv"), 2, None, false, false),
+    (include_bytes!("../shaders/keccak_gkr_lut.spv"), 2, None, false, false),
+    (include_bytes!("../shaders/keccak_gkr_table.spv"), 4, None, false, false),
 ];
 
 pub(crate) fn spirv_words(bytes: &[u8]) -> Vec<u32> {

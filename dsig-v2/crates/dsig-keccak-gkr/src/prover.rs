@@ -11,6 +11,7 @@ use dsig_field::keccak::RC;
 use dsig_field::par;
 
 use crate::layer::{Claim, GkrChannel, Shape, iota_shift, prove_layer_with};
+use crate::accel::DeviceTrace;
 use crate::layout::{ROW_VARS, ROWS, STATE_BITS, Trace, Variant, stacked_boundary_words};
 use crate::profile::{Phase, report, time};
 use crate::proof::{GkrProof, Mode};
@@ -92,8 +93,8 @@ pub fn prove(
     inputs: &[State],
     transcript: &mut BinTranscript,
 ) -> (BoundaryStates, GkrProof) {
-    let (trace, outputs, midpoints) = time(Phase::Trace, || Trace::build(variant, inputs));
-    let (proof, top_point, bottom_point) = prove_trace_inner(variant, boundary_statement, &trace, transcript);
+    let (trace, outputs, midpoints, device) = time(Phase::Trace, || Trace::build_proving(variant, inputs));
+    let (proof, top_point, bottom_point) = prove_trace_inner(variant, boundary_statement, &trace, device.as_deref(), transcript);
     let claims = boundary_claims(&top_point, &proof.top, &bottom_point, &proof.below);
     report("prove", inputs.len());
     (BoundaryStates { outputs, midpoints, top_point, bottom_point, claims }, proof)
@@ -108,8 +109,8 @@ pub fn prove_with_r0<C: GkrChannel>(
     r0: &[BinExt],
     ch: &mut C,
 ) -> (BoundaryStates, GkrProof) {
-    let (trace, outputs, midpoints) = time(Phase::Trace, || Trace::build(variant, inputs));
-    let (top_point, bottom_point, claims, proof) = prove_boundaries(variant, &trace, r0, ch, Mode::Packed);
+    let (trace, outputs, midpoints, device) = time(Phase::Trace, || Trace::build_proving(variant, inputs));
+    let (top_point, bottom_point, claims, proof) = prove_boundaries(variant, &trace, device.as_deref(), r0, ch, Mode::Packed);
     report("prove_with_r0", inputs.len());
     (BoundaryStates { outputs, midpoints, top_point, bottom_point, claims }, proof)
 }
@@ -128,7 +129,7 @@ pub fn prove_paired_with_r0<C: GkrChannel>(
     ch: &mut C,
 ) -> (Vec<BoundaryClaim>, GkrProof) {
     let trace = time(Phase::Trace, || Trace::paired(stacked));
-    let (_, _, claims, proof) = prove_boundaries(Variant::Keccak24Checkpointed, &trace, r0, ch, Mode::Packed);
+    let (_, _, claims, proof) = prove_boundaries(Variant::Keccak24Checkpointed, &trace, None, r0, ch, Mode::Packed);
     report("prove_paired", stacked.len());
     (claims, proof)
 }
@@ -142,7 +143,7 @@ pub fn prove_paired_compact_with_r0<C: GkrChannel>(
     ch: &mut C,
 ) -> (Vec<BoundaryClaim>, GkrProof) {
     let trace = time(Phase::Trace, || Trace::paired(stacked));
-    let (_, _, claims, proof) = prove_boundaries(Variant::Keccak24Checkpointed, &trace, r0, ch, Mode::Compact);
+    let (_, _, claims, proof) = prove_boundaries(Variant::Keccak24Checkpointed, &trace, None, r0, ch, Mode::Compact);
     report("prove_paired", stacked.len());
     (claims, proof)
 }
@@ -160,7 +161,7 @@ pub fn prove_quarter_with_r0<C: GkrChannel>(
     ch: &mut C,
 ) -> (Vec<BoundaryClaim>, GkrProof) {
     let trace = time(Phase::Trace, || Trace::segmented(stacked, 4));
-    let (_, _, claims, proof) = prove_boundaries(Variant::Keccak24Checkpointed, &trace, r0, ch, Mode::Quarter);
+    let (_, _, claims, proof) = prove_boundaries(Variant::Keccak24Checkpointed, &trace, None, r0, ch, Mode::Quarter);
     report("prove_quarter", stacked.len());
     (claims, proof)
 }
@@ -168,12 +169,13 @@ pub fn prove_quarter_with_r0<C: GkrChannel>(
 fn prove_boundaries<C: GkrChannel>(
     variant: Variant,
     trace: &Trace,
+    device: Option<&dyn DeviceTrace>,
     r0: &[BinExt],
     ch: &mut C,
     mode: Mode,
 ) -> (Vec<BinExt>, Vec<BinExt>, Vec<BoundaryClaim>, GkrProof) {
     let (proof, top_point, bottom_point, true_top, true_below) =
-        prove_trace_with_r0(variant, trace, r0, ch, mode);
+        prove_trace_with_r0(variant, trace, device, r0, ch, mode);
     let claims = boundary_claims(&top_point, &true_top, &bottom_point, &true_below);
     (top_point, bottom_point, claims, proof)
 }
@@ -213,12 +215,12 @@ pub fn prove_committed_with<X, E: From<BinPcsError>>(
     let bit_vars = ROW_VARS + log_b + 1;
     let pcs_params = BinPcsParams::for_target(bit_vars, target)?;
 
-    let (trace, outputs, _) = time(Phase::Trace, || Trace::build(variant, inputs));
+    let (trace, outputs, _, device) = time(Phase::Trace, || Trace::build_proving(variant, inputs));
     let stacked = time(Phase::Commit, || stacked_boundary_words(inputs, &outputs));
     let (commitment, pcs_state) = time(Phase::Commit, || pcs::commit(&pcs_params, &stacked));
     transcript.absorb_small(b"keccak-bin-gkr/target", &[target.transcript_tag()]);
 
-    let (gkr, top_point, bottom_point) = prove_trace_inner(variant, &commitment.root, &trace, transcript);
+    let (gkr, top_point, bottom_point) = prove_trace_inner(variant, &commitment.root, &trace, device.as_deref(), transcript);
     let (out_val, in_val) = (gkr.top[0], gkr.below[0]);
     let mut out_pt = top_point;
     out_pt.push(BinExt::ONE);
@@ -242,7 +244,7 @@ pub(crate) fn prove_trace(
     trace: &Trace,
     transcript: &mut BinTranscript,
 ) -> GkrProof {
-    prove_trace_inner(variant, boundary_statement, trace, transcript).0
+    prove_trace_inner(variant, boundary_statement, trace, None, transcript).0
 }
 
 /// The round constants of GKR layer `l` (`1..=rounds`): one, or the low and high halves' when
@@ -268,6 +270,7 @@ pub(crate) fn prove_trace_inner(
     variant: Variant,
     boundary_statement: &[u8],
     trace: &Trace,
+    device: Option<&dyn DeviceTrace>,
     transcript: &mut BinTranscript,
 ) -> (GkrProof, Vec<BinExt>, Vec<BinExt>) {
     let total_halves = trace.total_halves;
@@ -277,7 +280,7 @@ pub(crate) fn prove_trace_inner(
     let n = ROW_VARS + log_halves;
     bind_params(transcript, variant, log_instances, boundary_statement);
     let r0 = transcript.challenge_exts(n);
-    let (proof, top_pt, bot_pt, _, _) = prove_trace_with_r0(variant, trace, &r0, transcript, Mode::Packed);
+    let (proof, top_pt, bot_pt, _, _) = prove_trace_with_r0(variant, trace, device, &r0, transcript, Mode::Packed);
     (proof, top_pt, bot_pt)
 }
 
@@ -285,6 +288,7 @@ pub(crate) fn prove_trace_inner(
 fn prove_trace_with_r0<C: GkrChannel>(
     variant: Variant,
     trace: &Trace,
+    device: Option<&dyn DeviceTrace>,
     r0: &[BinExt],
     ch: &mut C,
     mode: Mode,
@@ -316,7 +320,7 @@ fn prove_trace_with_r0<C: GkrChannel>(
     let mut layers = Vec::with_capacity(rounds);
     for l in (1..=rounds).rev() {
         claim.value ^= iota_shift(&claim, &mode.rcs(variant, l));
-        let (lp, next) = prove_layer_with(trace, l, shape, &claim, ch);
+        let (lp, next) = prove_layer_with(trace, device, l, shape, &claim, ch);
         layers.push(lp);
         claim = next;
     }
@@ -409,7 +413,7 @@ fn pack_fold(trace: &Trace, shape: Shape, seg: usize, rest: &[BinExt]) -> Vec<Bi
         for (yr, &e) in eq.iter().enumerate() {
             let y = seg * per_seg + yr;
             let bit = y * pack;
-            let blk = &trace.blocks[bit / 64][0];
+            let blk = trace.block(bit / 64, 0);
             for p in 0..len {
                 let mut v = (blk[c * len + p] >> (bit % 64)) & mask;
                 while v != 0 {

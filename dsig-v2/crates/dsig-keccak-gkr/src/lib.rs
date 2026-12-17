@@ -34,6 +34,7 @@
 
 #![deny(warnings)]
 
+pub mod accel;
 mod layer;
 mod layers;
 mod layout;
@@ -54,6 +55,7 @@ pub use dsig_binfield::zk_pcs::{ZkCommitment, ZkPcsParams, ZkPcsProof};
 pub use dsig_binfield::zk_sumcheck::{Char2Mask, MaskQueries, ZkSumcheckProof};
 pub use dsig_binfield::{BinCommitment, BinExt, BinPcsError, BinPcsParams, BinPcsProof, BinTarget, BinTranscript, GF2_64};
 pub use dsig_field::keccak::State;
+pub use accel::{DeviceTrace, KeccakGkrAccelerator, with_keccak_gkr_accelerator};
 /// The layer-level verifier, for circuits that verify a proof one layer at a time.
 pub use layer::{Claim, GkrAlgebra, GkrChannel, LayerProof, Shape, iota_shift, verify_layer};
 pub use layers::{forward_linear_chi, wiring_vector_sides};

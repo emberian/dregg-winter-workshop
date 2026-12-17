@@ -53,6 +53,7 @@ fn lying_about_one_layer_bit_is_caught() {
                 rounds: honest.rounds,
                 total_halves: honest.total_halves,
                 blocks: honest.blocks.clone(),
+                on_device: false,
             };
             bad.flip_bit(half, layer, j);
             assert!(!accepted(variant, count, &inputs, &bad), "{variant:?} layer {layer} isolated lie");
@@ -86,6 +87,7 @@ fn lying_about_one_layer_bit_is_caught() {
                 rounds: honest.rounds,
                 total_halves: honest.total_halves,
                 blocks: honest.blocks.clone(),
+                on_device: false,
             };
             forged.flip_bit(0, 0, 7);
             let mask = if count >= 64 { u64::MAX } else { (1u64 << count) - 1 };
