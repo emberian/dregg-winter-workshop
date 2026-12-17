@@ -2654,7 +2654,9 @@ mod tests {
     fn three_products_row(_: usize, rng: &mut XofRng) -> Vec<u64> {
         let v: Vec<u64> = (0..6).map(|_| rng.next_u64()).collect();
         let (ab, cd, ef) = (mul_words(&[v[0]], &[v[1]]), mul_words(&[v[2]], &[v[3]]), mul_words(&[v[4]], &[v[5]]));
-        let sum = add_words(&add_words(&[ab[0], ab[1], 0, 0], &[0, cd[0], cd[1], 0]), &[0, 0, ef[0], ef[1]]);
+        let mut sum = add_words(&add_words(&[ab[0], ab[1], 0, 0], &[0, cd[0], cd[1], 0]), &[0, 0, ef[0], ef[1]]);
+        // Five words hold the 257-bit sum: the carry word of the second addition is zero.
+        assert_eq!(sum.pop(), Some(0));
         [v, sum].concat()
     }
 
