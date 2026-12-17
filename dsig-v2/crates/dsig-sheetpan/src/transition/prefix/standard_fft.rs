@@ -95,162 +95,6 @@ pub fn finish(
     Ok(())
 }
 
-/// The rows as this file wrote them by hand before they came from Lean,
-/// kept only to compare the two registrations. Removed once compared.
-#[cfg(test)]
-mod hand {
-    use super::super::standard_bs::{Gates, at};
-    use super::*;
-    use crate::structured::RowBinExtLin as L;
-    use dsig_binfield::{BinExt as E, pcs::Subspaces};
-    const SCRATCH: usize = R_COEFFS_WORD / 8 + 12;
-
-    pub(super) fn finish(
-        layout: &Layout,
-        main: SegId,
-        slots: &Slots,
-        fg: &Radix4FftGkrSpec,
-        words: &mut [u64],
-        spec: &mut UnifiedStepSpec,
-    ) -> Result<(), String> {
-    let d = fg.d_final();
-    let layers = fg.num_layers();
-    let mut chain = Gates::new(main, &mut words[layout.word_range(main)], SCRATCH);
-    let subs = Subspaces::coset(fg.d0, fg.total_folds + fg.final_vars);
-    let mut r = slots.fft_r0.clone();
-    let mut carried = at(slots.fft_cw_val);
-    for layer in 0..layers {
-        let q = d - 2 * layer - 2;
-        let rho = &slots.fft_rho[layer];
-        if rho.len() != q {
-            return Err("FFT sumcheck width".into());
-        }
-        chain
-            .row
-            .push_lin(0, 1, carried.xor_with(&at(slots.fft_initial[layer])));
-
-        // Interpolate both coset twiddles at the layer's random point.
-        // In characteristic two the equality factor for a pair is 1+x+y.
-        let s = fg.total_folds + 2 * layer;
-        let (basis0, basis1) = (subs.step_basis(s), subs.step_basis(s + 1));
-        let mut a = at(r[0]).with_const(E::from_gf64(subs.twiddle(s, 0)));
-        let mut b = L::constant(E::from_gf64(subs.twiddle(s + 1, 0)));
-        let eq = chain.eq(&r[2..2 + q], rho);
-        let scalar = |v| L::constant(E::from_gf64(v));
-        for (j, &x) in rho.iter().enumerate() {
-            a = chain.fma(at(x), scalar(basis0[j + 1]), a);
-            b = chain.fma(at(x), scalar(basis1[j]), b);
-        }
-        let k = chain.mul(at(r[1]), scalar(basis0[0]));
-        let b1 = b.xor_with(&at(r[1]));
-        let a1 = a.xor_with(&k);
-        let c11 = chain.mul(a, b1.clone());
-        let c11 = chain.fma(k, b.with_const(E::ONE), c11);
-        let [v00, v01, v10, v11] = slots.fft_finals[layer].map(at);
-        let rhs = chain.fma(b1, v01.clone(), v00.clone());
-        let rhs = chain.fma(a1, v10.clone(), rhs);
-        let rhs = chain.fma(c11, v11.clone(), rhs);
-        chain
-            .row
-            .push_mul(0, 1, eq, rhs, at(slots.fft_final[layer]));
-        // Two fresh challenges reduce the four final scalars to the
-        // next layer's initial claim. Preserve all higher coordinates.
-        let [beta0, beta1] = slots.fft_betas[layer];
-        let lo = chain.fma(at(beta0), v00.xor_with(&v01), v00);
-        let hi = chain.fma(at(beta0), v10.xor_with(&v11), v10);
-        carried = chain.fma(at(beta1), lo.xor_with(&hi), lo);
-        r[..q].copy_from_slice(rho);
-        r[q..q + 2].copy_from_slice(&[beta0, beta1]);
-    }
-    chain
-        .row
-        .push_lin(0, 1, carried.xor_with(&at(slots.fft_coeffs_val)));
-    let mut output = |dst, src| {
-        chain.assign(dst, L::zero(), L::zero(), at(src));
-    };
-    output(CW_WORD / 8, slots.fft_cw_val);
-    output(COEFFS_WORD / 8, slots.fft_coeffs_val);
-    for (i, &x) in slots.fft_r0.iter().enumerate() {
-        output(R0_WORD / 8 + i, x);
-    }
-    for (i, &x) in r.iter().rev().take(fg.final_vars).enumerate() {
-        output(R_COEFFS_WORD / 8 + i, x);
-    }
-    spec.binext_regions.push(chain.row);
-    Ok(())
-    }
-}
-
-/// The Lean template registers the hand rows: same spec digest, same
-/// filled table, for every profile and two slot assignments each.
-#[test]
-fn lean_fft_rows_equal_the_hand_rows() {
-    use crate::transition::join::wrap::opening::empty;
-    use dsig_binfield::BinTranscript;
-    let layout = Layout::new(&[("main", SEGMENT_VARS)]).unwrap();
-    let main = layout.id("main").unwrap();
-    let mut tx = BinTranscript::new(b"fft-lean-hand");
-    let mut compared = 0;
-    for (order, d0, total_folds, final_vars) in [
-        (CodewordOrder::Planar, 26, 11, 12),
-        (CodewordOrder::Tuple, 27, 14, 10),
-        (CodewordOrder::Tuple, 25, 12, 10),
-        (CodewordOrder::Tuple, 26, 13, 10),
-    ] {
-        let fg = Radix4FftGkrSpec {
-            d0,
-            total_folds,
-            final_vars,
-            log_inv_rate: 3,
-            order,
-            cw_seg: main,
-            coeffs_seg: main,
-            coeffs_sub: 0,
-            batch_vars: 0,
-        };
-        let d = fg.d_final();
-        for spread in [1, 37] {
-            let mut next = 0;
-            let mut fresh = || {
-                next += spread;
-                next % 6900
-            };
-            let mut s = Slots::default();
-            s.fft_cw_val = fresh();
-            s.fft_coeffs_val = fresh();
-            s.fft_r0 = (0..d).map(|_| fresh()).collect();
-            for l in 0..fg.num_layers() {
-                s.fft_initial.push(fresh());
-                s.fft_final.push(fresh());
-                s.fft_finals.push([(); 4].map(|_| fresh()));
-                s.fft_betas.push([(); 2].map(|_| fresh()));
-                s.fft_rho.push((0..d - 2 * l - 2).map(|_| fresh()).collect());
-            }
-            let mut words = vec![0; layout.words()];
-            let w = &mut words[layout.word_range(main)];
-            for i in 0..6900 {
-                crate::structured::RowBinExtRegion::write_slot(w, 0, i, 0, tx.challenge_ext());
-            }
-            let mut other = words.clone();
-            let (mut a, mut b) = (empty(), empty());
-            finish(&layout, main, &s, &fg, &mut words, &mut a).unwrap();
-            hand::finish(&layout, main, &s, &fg, &mut other, &mut b).unwrap();
-            assert_eq!(a.spec_digest(), b.spec_digest(), "{order:?} d0={d0} spread={spread}");
-            assert!(words == other, "{order:?} d0={d0} spread={spread}");
-            compared += 1;
-            // The same slots under a profile Lean does not write out.
-            let unsupported = Radix4FftGkrSpec {
-                d0: d0 + 10,
-                total_folds: total_folds + 10,
-                ..fg
-            };
-            let mut c = empty();
-            assert!(finish(&layout, main, &s, &unsupported, &mut words, &mut c).is_err());
-        }
-    }
-    println!("compared {compared} registrations");
-}
-
 #[test]
 fn sfr2_fft_layer_finals_match_native() {
     compare_fft(CodewordOrder::Planar, 26, 11, 12);
@@ -260,6 +104,7 @@ fn sfr2_fft_layer_finals_match_native() {
 fn projected_fft_layer_finals_match_native() {
     compare_fft(CodewordOrder::Tuple, 27, 14, 10);
     compare_fft(CodewordOrder::Tuple, 25, 12, 10);
+    compare_fft(CodewordOrder::Tuple, 26, 13, 10);
 }
 
 #[cfg(test)]
@@ -362,6 +207,14 @@ fn compare_fft(order: CodewordOrder, d0: usize, total_folds: usize, final_vars: 
         )
     };
     check(&words).unwrap();
+    // The same slots under a profile the template does not write out.
+    let unlisted = Radix4FftGkrSpec {
+        d0: d0 + 10,
+        total_folds: total_folds + 10,
+        ..fg
+    };
+    let mut other = crate::transition::join::wrap::opening::empty();
+    assert!(finish(&layout, main, &slots, &unlisted, &mut words.clone(), &mut other).is_err());
     let out = &words[layout.word_range(main)];
     let expected = [
         (CW_WORD / 8, native.cw_val),
