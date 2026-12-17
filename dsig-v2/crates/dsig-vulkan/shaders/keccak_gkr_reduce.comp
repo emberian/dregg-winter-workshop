@@ -1,0 +1,25 @@
+#version 460
+
+// XOR of the per-range partial sums of keccak_gkr_grid: out[i] = XOR_r partial[r n + i].
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer Partial { uint partial[]; };
+layout(std430, set = 0, binding = 1) writeonly buffer Out { uint out_w[]; };
+
+layout(push_constant) uniform Push {
+    uint n;
+    uint ranges;
+} pc;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.n) {
+        return;
+    }
+    uint x = 0u;
+    for (uint r = 0u; r < pc.ranges; ++r) {
+        x ^= partial[r * pc.n + i];
+    }
+    out_w[i] = x;
+}

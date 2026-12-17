@@ -1,7 +1,7 @@
 //! GPU vs CPU differential tests across small and multi-stage sizes. Without a Vulkan GPU every
 //! test prints "skipped: no Vulkan device" and returns; with `DSIG_VULKAN_REQUIRE_GPU=1` it fails instead.
 
-use dsig_binfield::{BinExt, BinTranscript, GF2_64};
+use dsig_binfield::BinTranscript;
 use dsig_field::ext5::Ext5;
 use dsig_field::fp::{Fp, P};
 use dsig_field::keccak::State;
@@ -57,35 +57,46 @@ fn keccak_trace_matches_cpu_and_prover() {
     assert!(matches!(dev.keccak_trace(Variant::Keccak24Checkpointed, &states(4, 1), TraceOutputs { states: true, bitsliced: false }), Err(Error::Unsupported(_))));
 }
 
+/// The Keccak GKR with its trace and layer passes on the GPU proves the CPU's bytes: plain proofs
+/// of both variants from one group up, and a committed proof; its trace layers are the CPU's.
 #[test]
-fn gkr_chi_round_matches_cpu() {
-    let Some(dev) = gpu("gkr_chi_round") else { return };
-    let mut rng = SplitMix64::new(12);
-    for (variant, log) in [(Variant::Keccak24, 7usize), (Variant::TurboShake12, 8), (Variant::Keccak24, 6)] {
-        let n = 1usize << log;
-        let rounds = variant.gkr_rounds();
-        let inp = states(n, 7 + log as u64);
-        let point: Vec<BinExt> = (0..11 + log).map(|_| BinExt(core::array::from_fn(|_| GF2_64(rng.next_u64())))).collect();
-        let (rx, rb) = point.split_at(11);
+fn keccak_gkr_on_the_gpu_has_the_cpu_proof_bytes() {
+    use dsig_binfield::BinTarget;
+    use dsig_keccak_gkr::{prove, prove_committed, with_keccak_gkr_accelerator};
+    use dsig_vulkan::keccak_gkr::GpuKeccakGkrAccelerator;
+    use std::rc::Rc;
 
-        let resident = dev.keccak_trace_resident(variant, &inp).unwrap();
-        let cpu_trace = cpu::keccak_trace_bitsliced(variant, &inp).unwrap();
-        assert_eq!(dev.download_trace(&resident).unwrap(), cpu_trace);
-        for layer in [0, rounds / 2, rounds - 1] {
-            let gpu_sums = dev.gkr_chi_round(&resident, layer, rx, rb).unwrap();
-            let cpu_sums = cpu::gkr_chi_round(&cpu_trace, n, rounds + 1, layer, rx, rb).unwrap();
-            assert_eq!(gpu_sums, cpu_sums, "{variant:?} log={log} layer={layer}");
-        }
-
-        let mut bad = inp.clone();
-        bad[n / 3][4] ^= 1 << 17;
-        let bad_trace = dev.keccak_trace_resident(variant, &bad).unwrap();
-        let good = dev.gkr_chi_round(&resident, rounds - 1, rx, rb).unwrap();
-        assert_ne!(dev.gkr_chi_round(&bad_trace, rounds - 1, rx, rb).unwrap(), good, "{variant:?} log={log}: a changed trace");
+    let Some(dev) = gpu("keccak_gkr") else { return };
+    let accel = Rc::new(GpuKeccakGkrAccelerator::new(Rc::new(dev)).unwrap());
+    for (variant, log) in [(Variant::Keccak24, 8usize), (Variant::TurboShake12, 9), (Variant::Keccak24, 12)] {
+        let inp = states(1 << log, 40 + log as u64);
+        let t = || BinTranscript::new(b"dsig-vulkan/keccak-gkr");
+        let (cpu_b, cpu_p) = prove(variant, b"stmt", &inp, &mut t());
+        let before = accel.stats();
+        let (gpu_b, gpu_p) = with_keccak_gkr_accelerator(accel.clone(), || prove(variant, b"stmt", &inp, &mut t()));
+        assert_eq!(accel.stats().grid_calls - before.grid_calls, variant.gkr_rounds(), "{variant:?} 2^{log}: every layer on the GPU");
+        assert_eq!(gpu_b, cpu_b, "{variant:?} 2^{log}: boundary");
+        assert_eq!(gpu_p.to_bytes(), cpu_p.to_bytes(), "{variant:?} 2^{log}: proof bytes");
     }
-    let small = dev.keccak_trace_resident(Variant::Keccak24, &states(32, 1)).unwrap();
-    let pt = vec![BinExt::ONE; 16];
-    assert!(matches!(dev.gkr_chi_round(&small, 0, &pt[..11], &pt[11..]), Err(Error::Shape(_))));
+    let inp = states(1 << 10, 3);
+    let t = || BinTranscript::new(b"dsig-vulkan/keccak-gkr-committed");
+    let (cpu_o, cpu_p) = prove_committed(Variant::Keccak24, &inp, BinTarget::Classical128, &mut t()).unwrap();
+    let (gpu_o, gpu_p) =
+        with_keccak_gkr_accelerator(accel.clone(), || prove_committed(Variant::Keccak24, &inp, BinTarget::Classical128, &mut t())).unwrap();
+    assert_eq!(gpu_o, cpu_o);
+    assert_eq!(gpu_p.to_bytes(), cpu_p.to_bytes(), "committed proof bytes");
+
+    let inp = states(256, 9);
+    let trace = accel.trace_checked(Variant::Keccak24, &inp).unwrap();
+    let cpu_trace = cpu::keccak_trace_bitsliced(Variant::Keccak24, &inp).unwrap();
+    for layer in [0, 7, 24] {
+        let got: Vec<u64> = trace.layer_checked(layer).unwrap().concat();
+        let want: Vec<u64> = (0..4).flat_map(|b| cpu_trace[(b * 25 + layer) * 1600..(b * 25 + layer + 1) * 1600].to_vec()).collect();
+        assert_eq!(got, want, "layer {layer}");
+    }
+    assert!(matches!(trace.layer_checked(25), Err(Error::Shape(_))));
+    assert!(matches!(accel.trace_checked(Variant::Keccak24, &states(128, 1)), Err(Error::Shape(_))));
+    assert!(matches!(accel.trace_checked(Variant::Keccak24Checkpointed, &states(256, 1)), Err(Error::Unsupported(_))));
 }
 
 #[test]

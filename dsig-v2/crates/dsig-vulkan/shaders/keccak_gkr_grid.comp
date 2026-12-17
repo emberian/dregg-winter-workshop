@@ -1,0 +1,192 @@
+#version 460
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+
+// The Keccak GKR layer's sums over the skip grid {0, 1, inf}^4 (dsig_keccak_gkr::accel):
+//   R[t][c] = XOR_{g, j} wg[g][j] * bit c of Q_{g,t,j}
+// with wg[g][j] = eq_hi[g] w[j] (keccak_gkr_scale) and Q_{g,t,j} the 47-bit carry-less product
+// e(D1) e(D2) of the embeddings of D1 = XOR_{k in box(t)} u_k[next1 j], D2 = the same at next2 j,
+// plus e(1) e(u_k[j] + u_k[next2 j]) at a binary point (box = {k}). A bit-matrix product over GF(2):
+// every bit of Q selects a 320-bit weight.
+//
+// Workgroup (range, third): groups range * gpw .. (range + 1) * gpw, grid points
+// 27 third .. 27 third + 26. Invocation (tl, q) owns point 27 third + tl and coefficients
+// 4 q .. 4 q + 3 (10 words each). Positions go in tiles of eight: the 256 XOR combinations of the
+// tile's eight weights are a table, and each coefficient takes one row of it per tile.
+// Writes partial[((range 81 + t) 47 + c) 10 + w]; keccak_gkr_reduce XORs the ranges.
+
+layout(local_size_x = 324, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer Trace { uint64_t trace[]; };
+layout(std430, set = 0, binding = 1) readonly buffer Wg { uint wg[]; };
+layout(std430, set = 0, binding = 2) readonly buffer Consts { uint consts[]; };
+layout(std430, set = 0, binding = 3) writeonly buffer Partial { uint partial[]; };
+
+layout(push_constant) uniform Push {
+    uint layers;
+    uint layer;
+    uint groups;
+    uint gpw;
+} pc;
+
+#include "include/keccak_gkr.glsl"
+
+shared uint64_t sh_u[8 * 3 * 4];
+shared uint sh_q[8 * 27 * 2];
+shared uint sh_half[2 * 16 * 10];
+shared uint sh_combo[256 * 10];
+shared uint sh_embed[512];
+
+uint embed16(uint a) {
+    return sh_embed[a & 255u] ^ sh_embed[256u + (a >> 8u)];
+}
+
+// Carry-less product of a, b < 2^24 (degree below 47) as (low word, high word).
+uvec2 clmul24(uint a, uint b) {
+    uint tab[16];
+    tab[0] = 0u;
+    tab[1] = a;
+    tab[2] = a << 1u;
+    tab[3] = tab[2] ^ a;
+    tab[4] = a << 2u;
+    tab[5] = tab[4] ^ a;
+    tab[6] = tab[4] ^ tab[2];
+    tab[7] = tab[6] ^ a;
+    tab[8] = a << 3u;
+    [[unroll]] for (uint i = 1u; i < 8u; ++i) {
+        tab[8u + i] = tab[8u] ^ tab[i];
+    }
+    uint lo = tab[b & 15u];
+    uint hi = 0u;
+    [[unroll]] for (uint i = 1u; i < 6u; ++i) {
+        uint v = tab[(b >> (4u * i)) & 15u];
+        lo ^= v << (4u * i);
+        hi ^= v >> (32u - 4u * i);
+    }
+    return uvec2(lo, hi);
+}
+
+// Bits c, c + 4, ..., c + 28 of x to bits 0..7.
+uint gather_nibble_bit(uint x, uint c) {
+    uint y = (x >> c) & 0x11111111u;
+    y = (y | (y >> 3u)) & 0x03030303u;
+    y = (y | (y >> 6u)) & 0x000F000Fu;
+    y = (y | (y >> 12u)) & 0xFFu;
+    return y;
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint third = gl_WorkGroupID.x % 3u;
+    uint range = gl_WorkGroupID.x / 3u;
+    uint tl = tid / 12u;
+    uint q = tid - 12u * tl;
+    uint g_lo = range * pc.gpw;
+    uint g_hi = min(pc.groups, g_lo + pc.gpw);
+
+    for (uint i = tid; i < 512u; i += 324u) {
+        sh_embed[i] = consts[KG_EMBED + i];
+    }
+    uint acc[40];
+    [[unroll]] for (uint i = 0u; i < 40u; ++i) {
+        acc[i] = 0u;
+    }
+    // This invocation's Q-computing role: (jj, point) for tid < 216.
+    uint q_jj = tid / 27u;
+    uint q_t = third * 27u + (tid - 27u * q_jj);
+    uint q_box = tid < 216u ? consts[KG_BOX + q_t] : 0u;
+    bool q_binary = bitCount(q_box) == 1;
+    uint q_k = findLSB(q_box);
+    // Accumulating role: which half of Q and which nibble.
+    uint a_half = q >> 3u;
+    uint a_shift = 4u * (q & 7u);
+
+    for (uint g = g_lo; g < g_hi; ++g) {
+        uint blk0 = 4u * g;
+        barrier();
+        kg_parities(blk0, pc.layers, pc.layer, tid, 324u);
+        barrier();
+        for (uint j0 = 0u; j0 < 1600u; j0 += 8u) {
+            // a. u at j, next1 j, next2 j of the tile's positions, four blocks.
+            if (tid < 96u) {
+                uint jj = tid / 12u;
+                uint p = (tid / 4u) % 3u;
+                uint b = tid & 3u;
+                uint j = j0 + jj;
+                uint lane = j >> 6u;
+                uint x = lane % 5u;
+                uint y = lane / 5u;
+                uint jp = p == 0u ? j : 64u * ((x + p) % 5u + 5u * y) + (j & 63u);
+                sh_u[tid] = kg_u(blk0, b, pc.layers, pc.layer, jp);
+            }
+            // b. XOR combinations of weights j0 .. j0 + 3 and j0 + 4 .. j0 + 7.
+            if (tid < 320u) {
+                uint h = tid / 160u;
+                uint v = (tid / 10u) & 15u;
+                uint w = tid % 10u;
+                uint x = 0u;
+                [[unroll]] for (uint bit = 0u; bit < 4u; ++bit) {
+                    if (((v >> bit) & 1u) != 0u) {
+                        x ^= wg[(g * 1600u + j0 + 4u * h + bit) * 10u + w];
+                    }
+                }
+                sh_half[tid] = x;
+            }
+            barrier();
+            // c. The 256 combinations, and Q for this third's points.
+            for (uint e = tid; e < 2560u; e += 324u) {
+                uint v = e / 10u;
+                uint w = e - 10u * v;
+                sh_combo[e] = sh_half[(v & 15u) * 10u + w] ^ sh_half[160u + (v >> 4u) * 10u + w];
+            }
+            if (tid < 216u) {
+                uint d1 = 0u;
+                uint d2 = 0u;
+                [[unroll]] for (uint k = 0u; k < 16u; ++k) {
+                    if (((q_box >> k) & 1u) != 0u) {
+                        uint b = k >> 2u;
+                        uint sh = 16u * (k & 3u);
+                        d1 ^= uint(sh_u[q_jj * 12u + 4u + b] >> sh) & 0xFFFFu;
+                        d2 ^= uint(sh_u[q_jj * 12u + 8u + b] >> sh) & 0xFFFFu;
+                    }
+                }
+                uvec2 p = clmul24(embed16(d1), embed16(d2));
+                if (q_binary) {
+                    uint b = q_k >> 2u;
+                    uint sh = 16u * (q_k & 3u);
+                    uint a = (uint(sh_u[q_jj * 12u + b] >> sh) ^ uint(sh_u[q_jj * 12u + 8u + b] >> sh)) & 0xFFFFu;
+                    uint lo_i = KG_TIMES1 + 2u * (a & 255u);
+                    uint hi_i = KG_TIMES1 + 2u * (256u + (a >> 8u));
+                    p.x ^= consts[lo_i] ^ consts[hi_i];
+                    p.y ^= consts[lo_i + 1u] ^ consts[hi_i + 1u];
+                }
+                sh_q[2u * tid] = p.x;
+                sh_q[2u * tid + 1u] = p.y;
+            }
+            barrier();
+            // d. Accumulate: coefficient 4 q + ci takes combination row idx_ci.
+            uint x = 0u;
+            [[unroll]] for (uint jj = 0u; jj < 8u; ++jj) {
+                x |= ((sh_q[2u * (27u * jj + tl) + a_half] >> a_shift) & 15u) << (4u * jj);
+            }
+            [[unroll]] for (uint ci = 0u; ci < 4u; ++ci) {
+                uint row = gather_nibble_bit(x, ci) * 10u;
+                [[unroll]] for (uint w = 0u; w < 10u; ++w) {
+                    acc[10u * ci + w] ^= sh_combo[row + w];
+                }
+            }
+            barrier();
+        }
+    }
+    uint t = third * 27u + tl;
+    [[unroll]] for (uint ci = 0u; ci < 4u; ++ci) {
+        uint c = 4u * q + ci;
+        if (c < 47u) {
+            uint o = ((range * 81u + t) * 47u + c) * 10u;
+            [[unroll]] for (uint w = 0u; w < 10u; ++w) {
+                partial[o + w] = acc[10u * ci + w];
+            }
+        }
+    }
+}

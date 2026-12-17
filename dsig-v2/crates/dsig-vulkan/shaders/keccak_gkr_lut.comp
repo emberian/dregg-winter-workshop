@@ -1,0 +1,27 @@
+#version 460
+
+// Byte tables of the Keccak GKR table pass: lut[(d 256 + v) 10 + w] = word w of
+// XOR_{bit t of v} coef[8 d + t], for the 32 bytes d of a group's 256 instance bits.
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer Coef { uint coef[]; };
+layout(std430, set = 0, binding = 1) writeonly buffer Lut { uint lut[]; };
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= 32u * 256u * 10u) {
+        return;
+    }
+    uint e = i / 10u;
+    uint w = i - 10u * e;
+    uint d = e >> 8u;
+    uint v = e & 255u;
+    uint x = 0u;
+    for (uint t = 0u; t < 8u; ++t) {
+        if (((v >> t) & 1u) != 0u) {
+            x ^= coef[(8u * d + t) * 10u + w];
+        }
+    }
+    lut[i] = x;
+}

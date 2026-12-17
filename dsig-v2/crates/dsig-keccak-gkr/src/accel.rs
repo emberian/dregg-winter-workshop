@@ -1,0 +1,99 @@
+//! The layers' passes over the whole trace on an accelerator that keeps the trace in its own
+//! memory ([`KeccakGkrAccelerator`], attached by scope with [`with_keccak_gkr_accelerator`]).
+//!
+//! Three things in a layer read every bit of the trace (see [`crate::layer`]): the product sums,
+//! the skip rounds' mixed points, and the table of the groups folded at the skip challenges. An
+//! accelerator computes the trace itself, keeps it, and answers two questions per layer:
+//!
+//! * [`DeviceTrace::grid_sums`]: for every point `t` of the skip grid `{0, 1, inf}^4` (`t = sum
+//!   d_v 3^v`, `d_v = 2` at infinity) and every coefficient `c < 47`,
+//!   `R[t][c] = sum_{g, j} eq_hi[g] w[j] Q_{g,t,j}[c]`, where `Q_{g,t,j}` is the carry-less product
+//!   `e(D1) e(D2)` of the embeddings ([`crate::rmfe`]) of the XOR over the packs `k` of group `g`
+//!   in `t`'s box of `u_k[next1[j]]` and of `u_k[next2[j]]`, plus, at a binary point (the box is
+//!   one pack `k`), `e(1) e(u_k[j] + u_k[next2[j]])`. These are the product sums at the binary
+//!   points and, evaluated at `s`, the mixed points' sums, so both come from one pass that runs
+//!   before `s` is drawn. Every value is a sum of the same field products the CPU forms, so the
+//!   proof bytes are those of the CPU prover.
+//! * [`DeviceTrace::table`]: `T[g][j] = sum_{k, i} coef[16 k + i] bit_i(u_{g,k}[j])`, with
+//!   `coef[16 k + i] = eq(rho, k) mu[i]`.
+//!
+//! The accelerator takes batches of `Keccak24` and `TurboShake12` of at least [`MIN_INSTANCES`]
+//! permutations (packs of sixteen, a skip of four); smaller batches and the checkpointed variants
+//! are proved on the CPU by that rule. Inside the scope a device error is a panic, never a quiet
+//! return to the CPU.
+
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use dsig_binfield::BinExt;
+use dsig_field::keccak::State;
+use dsig_field::keccak::bitsliced::Block;
+
+use crate::layout::Variant;
+use crate::rmfe::PRODUCT_BITS;
+
+/// Points of the skip grid `{0, 1, inf}^4`.
+pub const GRID_POINTS: usize = 81;
+/// Smallest batch an accelerator proves: one group of sixteen packs of sixteen.
+pub const MIN_INSTANCES: usize = 256;
+
+/// A trace in an accelerator's memory: `layers` = rounds + 1 layers of `count / 64` bitsliced
+/// blocks, `count / 256` groups.
+pub trait DeviceTrace {
+    /// The bitsliced blocks of trace layer `layer` (`count / 64` of them).
+    fn layer(&self, layer: usize) -> Vec<Block>;
+
+    /// `R[t][c]` for the linear image `u` of trace layer `layer`, `weights` (`1600`) and `eq_hi`
+    /// (one per group), [`GRID_POINTS`] rows (module docs).
+    fn grid_sums(&self, layer: usize, weights: &[BinExt], eq_hi: &[BinExt]) -> Vec<[BinExt; PRODUCT_BITS]>;
+
+    /// `T[g 1600 + j]` for the linear image of trace layer `layer` and `coef` (`256`, module docs).
+    fn table(&self, layer: usize, coef: &[BinExt]) -> Vec<BinExt>;
+}
+
+/// Builds [`DeviceTrace`]s.
+pub trait KeccakGkrAccelerator {
+    /// The trace of `inputs` (a power of two, at least [`MIN_INSTANCES`]) under `variant`
+    /// (`Keccak24` or `TurboShake12`).
+    fn trace(&self, variant: Variant, inputs: &[State]) -> Box<dyn DeviceTrace>;
+}
+
+thread_local! {
+    static ACTIVE: RefCell<Option<Rc<dyn KeccakGkrAccelerator>>> = const { RefCell::new(None) };
+}
+
+/// Run `f` with `accel` attached as the calling thread's [`KeccakGkrAccelerator`]: every
+/// transparent Keccak GKR proof in it ([`crate::prove`], [`crate::prove_with_r0`],
+/// [`crate::prove_committed`]) whose batch the accelerator takes runs its trace and its passes
+/// over the trace there.
+pub fn with_keccak_gkr_accelerator<R>(accel: Rc<dyn KeccakGkrAccelerator>, f: impl FnOnce() -> R) -> R {
+    struct Guard(Option<Rc<dyn KeccakGkrAccelerator>>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let prev = self.0.take();
+            ACTIVE.with(|slot| *slot.borrow_mut() = prev);
+        }
+    }
+    let prev = ACTIVE.with(|slot| slot.borrow_mut().replace(accel));
+    let _guard = Guard(prev);
+    f()
+}
+
+/// The attached accelerator, when it takes a batch of `count` permutations of `variant`.
+pub(crate) fn active_for(variant: Variant, count: usize) -> Option<Rc<dyn KeccakGkrAccelerator>> {
+    if variant.mixed() || count < MIN_INSTANCES || !count.is_power_of_two() {
+        return None;
+    }
+    ACTIVE.with(|slot| slot.borrow().clone())
+}
+
+/// The grid point of each pack of a group of sixteen (`d_v` = bit `v` of the pack).
+pub fn grid_point_of_pack(k: usize) -> usize {
+    (0..4).fold(0, |acc, v| acc + (k >> v & 1) * 3usize.pow(v as u32))
+}
+
+/// The packs in grid point `t`'s box, as a sixteen-bit mask.
+pub fn grid_box(t: usize) -> u16 {
+    let digits: [usize; 4] = core::array::from_fn(|v| t / 3usize.pow(v as u32) % 3);
+    (0..16).filter(|&k| digits.iter().enumerate().all(|(v, &d)| d == 2 || (k >> v & 1) == d)).fold(0, |m, k| m | 1 << k)
+}
