@@ -273,22 +273,30 @@ fn open_once(params: BinPcsParams) -> Option<(usize, usize, usize, f64, f64, f64
     None
 }
 
-/// The opening of a small table at `Qrom128`, by rate, fold, final size and grinding: what each
-/// costs in bytes and in the prover's and verifier's time. One row per shape that fits a plan.
+/// The opening of a small or medium table at `Qrom128`, by rate, folds, final size and grinding:
+/// what each costs in bytes and in the prover's and verifier's time. One line per shape that
+/// fits a plan, with the row as Lean states it (`Dsig.ConcreteSecurity.BinPcsPlan.Row.line`).
 #[test]
 fn opening_shapes_for_small_tables() {
     let target = uniform_target(PROFILE);
-    println!("bits rate folds final pow | queries caller-words | bytes | commit ms  open ms  verify ms");
-    for bit_vars in 19..=22usize {
+    println!("bits rate folds final pow | queries caller-words | bytes | commit ms  open ms  verify ms | Lean row");
+    for bit_vars in 19..=24usize {
         let word_vars = bit_vars - 6;
         let mut shapes: Vec<(usize, Vec<usize>, usize, u32)> = Vec::new();
-        for rate in [3usize, 5, 6, 7, 8, 9] {
-            for f0 in 5..=7usize {
-                for pow in [0u32, 16] {
-                    shapes.push((rate, vec![f0], word_vars - f0, pow));
+        let (rates, folds): (&[usize], &[usize]) = if bit_vars <= 22 { (&[3, 5, 6, 7, 8, 9], &[5, 6, 7]) } else { (&[3, 4, 5, 6], &[5, 6]) };
+        for &rate in rates {
+            for &f0 in folds {
+                // The final polynomial holds at most 2^12 coefficients.
+                if word_vars - f0 <= 12 {
+                    shapes.push((rate, vec![f0], word_vars - f0, 0));
+                    if bit_vars <= 22 {
+                        shapes.push((rate, vec![f0], word_vars - f0, 16));
+                    }
                 }
-                if word_vars - f0 > 8 {
-                    shapes.push((rate, vec![f0, 2], word_vars - f0 - 2, 0));
+                for second in [2usize, 3, 4] {
+                    if word_vars - f0 - second >= 8 && word_vars - f0 - second <= 12 && (second == 2 || bit_vars > 22) {
+                        shapes.push((rate, vec![f0, second], word_vars - f0 - second, 0));
+                    }
                 }
             }
         }
@@ -300,11 +308,12 @@ fn opening_shapes_for_small_tables() {
             let Ok(params) = BinPcsParams::new_with_schedule(bit_vars, rate, folds.clone(), final_vars, target, pow) else {
                 continue;
             };
+            let row = lean_line(&params);
             let Some((queries, caller, bytes, commit, open, verify)) = open_once(params) else {
                 continue;
             };
             println!(
-                "{bit_vars:>4} 2^-{rate} {folds:?} 2^{final_vars:<2} {pow:>2} | {queries:>4} {caller:>6} | {bytes:>7} | {commit:>8.2} {open:>8.2} {verify:>8.2}"
+                "{bit_vars:>4} 2^-{rate} {folds:?} 2^{final_vars:<2} {pow:>2} | {queries:>4} {caller:>6} | {bytes:>7} | {commit:>8.2} {open:>8.2} {verify:>8.2} | {row}"
             );
         }
     }
