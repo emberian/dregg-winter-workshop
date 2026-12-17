@@ -1,0 +1,179 @@
+#version 460
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_ballot : require
+
+// The passes of the BinPcs opening's first stage over the committed GF(2^64) words, VRAM-resident
+// (dsig_binfield::pcs::first_stage::StageCoeffs). A word index is split c = (h, b), b its low k
+// bits, K = 2^k = `stride`.
+//
+// Mode 0: BANKS — `out[b][u] ^= sum_h bit_u(words[h K + b]) hi(h)` for b < K, u < 64, with
+//   hi(h) = eq_lo[h mod lo_len] * scales[h / lo_len] (a StreamingEq's two levels). Thread (q, u) of
+//   a workgroup holds one block position q of a group of four and one bit u; each workgroup takes
+//   every `n_bgroups`-th block of `lo_len` rows, sums eq_lo over the rows whose bit is set, scales
+//   the block's sum by its weight (subgroup-bitsliced, unreduced) and adds its total with atomics.
+// Mode 1: BLOCK_DOT — `out[h] = sum_(from <= b < K) row[b] words[h K + b]` for h < n_rows: one h
+//   per invocation, the products of the uniform row entry by 32 words at once, bitsliced and
+//   unreduced until the end.
+
+#include "include/binext_bitsliced.glsl"
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer Words { uint64_t words[]; };
+layout(std430, set = 0, binding = 1) readonly buffer Table { uint tab[]; };
+layout(std430, set = 0, binding = 2) readonly buffer Scales { uint scales[]; };
+layout(std430, set = 0, binding = 3) buffer Out { uint out_buf[]; };
+
+layout(push_constant) uniform Push {
+    uint mode;
+    uint p1; // Mode 0: n_blocks; Mode 1: n_rows
+    uint p2; // stride K
+    uint p3; // Mode 0: lo_len; Mode 1: from
+    uint p4; // Mode 0: q_groups
+    uint p5; // Mode 0: n_bgroups
+    uint pad6;
+    uint pad7;
+} pc;
+
+shared uint64_t sh_w[2048];
+shared uint sh_eq[640];
+
+// Accumulate the unreduced product of the uniform natural BinExt `s` by 32 bitsliced GF(2^64)
+// values `b` (the loop of bs_binext_scalar_mul_gf64 without its reduction).
+void scalar_gf64_accum(
+    uint s_lo[5], uint s_hi[5], uint b_lo, uint b_hi,
+    inout uint acc0[5], inout uint acc1[5], inout uint acc2[5], inout uint acc3[5]
+) {
+    uint lid = gl_SubgroupInvocationID;
+    [[dont_unroll]] for (uint j = 0u; j < 32u; ++j) {
+        uint src = (lid - j) & 31u;
+        uint lo_mask = ~uint(int(lid - j) >> 31);
+        uint bl = subgroupShuffle(b_lo, src);
+        uint bh = subgroupShuffle(b_hi, src);
+        uint bm = bl ^ bh;
+        [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+            uint sl = 0u - ((s_lo[c] >> j) & 1u);
+            uint sh = 0u - ((s_hi[c] >> j) & 1u);
+            uint tl = bl & sl;
+            uint th = bh & sh;
+            uint mid = (bm & (sl ^ sh)) ^ tl ^ th;
+            uint lo_l = tl & lo_mask;
+            uint md_l = mid & lo_mask;
+            uint hi_l = th & lo_mask;
+            acc0[c] ^= lo_l;
+            acc1[c] ^= (tl ^ lo_l) ^ md_l;
+            acc2[c] ^= (mid ^ md_l) ^ hi_l;
+            acc3[c] ^= (th ^ hi_l);
+        }
+    }
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint stride = pc.p2;
+
+    if (pc.mode == 0u) {
+        uint n_blocks = pc.p1;
+        uint lo_len = pc.p3;
+        uint q_groups = pc.p4;
+        uint n_bgroups = pc.p5;
+        uint qg = gl_WorkGroupID.x % q_groups;
+        uint bg = gl_WorkGroupID.x / q_groups;
+        uint q_local = tid >> 6u;
+        uint u = tid & 63u;
+        uint q = qg * 4u + q_local;
+
+        uint t0[5] = uint[5](0u, 0u, 0u, 0u, 0u), t1[5] = uint[5](0u, 0u, 0u, 0u, 0u);
+        uint t2[5] = uint[5](0u, 0u, 0u, 0u, 0u), t3[5] = uint[5](0u, 0u, 0u, 0u, 0u);
+        for (uint blk = bg; blk < n_blocks; blk += n_bgroups) {
+            uint s_lo[5], s_hi[5];
+            uint any = 0u;
+            [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+                s_lo[c] = scales[blk * 10u + 2u * c];
+                s_hi[c] = scales[blk * 10u + 2u * c + 1u];
+                any |= s_lo[c] | s_hi[c];
+            }
+            if (any == 0u) {
+                continue;
+            }
+            uint a_lo[5] = uint[5](0u, 0u, 0u, 0u, 0u), a_hi[5] = uint[5](0u, 0u, 0u, 0u, 0u);
+            for (uint r0 = 0u; r0 < lo_len; r0 += 64u) {
+                uint rows = min(64u, lo_len - r0);
+                {
+                    uint r = tid >> 2u;
+                    uint qq = qg * 4u + (tid & 3u);
+                    sh_w[tid] = (r < rows && qq < stride) ? words[(blk * lo_len + r0 + r) * stride + qq] : 0ul;
+                }
+                for (uint i = tid; i < rows * 10u; i += 256u) {
+                    sh_eq[i] = tab[r0 * 10u + i];
+                }
+                barrier();
+                for (uint r = 0u; r < rows; ++r) {
+                    uint m = 0u - uint((sh_w[r * 4u + q_local] >> u) & 1ul);
+                    [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+                        a_lo[c] ^= sh_eq[r * 10u + 2u * c] & m;
+                        a_hi[c] ^= sh_eq[r * 10u + 2u * c + 1u] & m;
+                    }
+                }
+                barrier();
+            }
+            bs_transpose_binext(a_lo, a_hi);
+            bs_binext_mul_scalar_accum(a_lo, a_hi, s_lo, s_hi, t0, t1, t2, t3);
+        }
+        uint r_lo[5], r_hi[5];
+        bs_binext_reduce(t0, t1, t2, t3, r_lo, r_hi);
+        bs_transpose_binext(r_lo, r_hi);
+        if (q < stride) {
+            uint base = (q * 64u + u) * 10u;
+            [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+                if (r_lo[c] != 0u) atomicXor(out_buf[base + 2u * c], r_lo[c]);
+                if (r_hi[c] != 0u) atomicXor(out_buf[base + 2u * c + 1u], r_hi[c]);
+            }
+        }
+        return;
+    }
+
+    if (pc.mode == 1u) {
+        uint n_rows = pc.p1;
+        uint from = pc.p3;
+        uint n_tiles = (n_rows + 255u) >> 8u;
+        for (uint tile = gl_WorkGroupID.x; tile < n_tiles; tile += gl_NumWorkGroups.x) {
+            uint h0 = tile << 8u;
+            uint h = h0 + tid;
+            uint t0[5] = uint[5](0u, 0u, 0u, 0u, 0u), t1[5] = uint[5](0u, 0u, 0u, 0u, 0u);
+            uint t2[5] = uint[5](0u, 0u, 0u, 0u, 0u), t3[5] = uint[5](0u, 0u, 0u, 0u, 0u);
+            for (uint b0 = from; b0 < stride; b0 += 8u) {
+                uint cnt = min(8u, stride - b0);
+                for (uint idx = tid; idx < 2048u; idx += 256u) {
+                    uint hl = idx >> 3u;
+                    uint i = idx & 7u;
+                    sh_w[idx] = (h0 + hl < n_rows && i < cnt) ? words[(h0 + hl) * stride + b0 + i] : 0ul;
+                }
+                barrier();
+                for (uint i = 0u; i < cnt; ++i) {
+                    uint64_t c = sh_w[tid * 8u + i];
+                    uint s_lo[5], s_hi[5];
+                    [[unroll]] for (uint l = 0u; l < 5u; ++l) {
+                        s_lo[l] = tab[(b0 + i) * 10u + 2u * l];
+                        s_hi[l] = tab[(b0 + i) * 10u + 2u * l + 1u];
+                    }
+                    scalar_gf64_accum(s_lo, s_hi, bs_transpose32(uint(c)), bs_transpose32(uint(c >> 32)), t0, t1, t2, t3);
+                }
+                barrier();
+            }
+            uint r_lo[5], r_hi[5];
+            bs_binext_reduce(t0, t1, t2, t3, r_lo, r_hi);
+            bs_transpose_binext(r_lo, r_hi);
+            if (h < n_rows) {
+                [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+                    out_buf[h * 10u + 2u * c] = r_lo[c];
+                    out_buf[h * 10u + 2u * c + 1u] = r_hi[c];
+                }
+            }
+        }
+    }
+}
