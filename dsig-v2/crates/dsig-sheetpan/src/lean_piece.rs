@@ -75,6 +75,8 @@ pub const LINE_PUBLISH: &[u8] = include_bytes!("../descriptors/line_publish.spg"
 pub const LINE_MERGE: &[u8] = include_bytes!("../descriptors/line_merge.spg");
 /// `Dsig.Sheetpan.Line.Fixed.template`: the registered Base digest words of a gate, and zero words past it.
 pub const LINE_FIXED: &[u8] = include_bytes!("../descriptors/line_fixed.spg");
+/// `Dsig.Sheetpan.Header.template`: a child's statement header tied to the digest its gate selects and its pins.
+pub const HEADER: &[u8] = include_bytes!("../descriptors/header.spg");
 
 /// Install template `bytes` at parameter words `ps` with piece-local
 /// segment `i` at `segs[i]`, decoding it once per `cache`.

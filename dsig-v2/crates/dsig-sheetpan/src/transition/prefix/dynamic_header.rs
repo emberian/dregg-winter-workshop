@@ -2,15 +2,19 @@
 //! child digest in the circuit. The counter chooses a seven-word digest,
 //! at the word its gate gives for the child's slot.
 //! Its last word shares an absorb cell with the first 48 bits of pin zero.
+//!
+//! The rows and links are `Dsig.Sheetpan.Header.template`, emitted by
+//! `lake exe sheetpan-pieces` and installed by [`crate::lean_piece`]. On
+//! every table that satisfies them the header's digest words are the
+//! counter's selected words, its raw pins the child's pins, and its packed
+//! words `SFP1 ‖ digest ‖ pins` (`Dsig.Sheetpan.HeaderSound.headed`,
+//! `absorbed_eq`, `packed`).
 #[cfg(test)]
 use super::cycle_key;
 use super::standard_unified as uni;
-use crate::structured::{LinkRangeRule, StructWordLin as W, StructWordRegion, StructWordTerm as T};
 use crate::transcript_tape::TranscriptRecorder;
 use crate::unified::UnifiedStepSpec;
-use dsig_slab::{Layout, SegId, word_ops::ShiftOp};
-
-const TAG: u64 = u64::from_le_bytes(*b"SFP1\0\0\0\0");
+use dsig_slab::{Layout, SegId};
 
 /// Variables of the narrowest header segment of a child whose statement
 /// has `pins` words: the packed statement with its tag and digest, the
@@ -63,42 +67,19 @@ pub(super) fn record(
     row[..packed.len()].copy_from_slice(packed);
     row[raw - 1] = packed[7] & 0xffff;
     row[raw..raw + pins.len()].copy_from_slice(pins);
-    spec.link_ranges.push(LinkRangeRule {
-        src_seg: selected,
-        src_word_base: chosen,
-        src_stride_log: 0,
-        dst_seg: h,
-        dst_word_base: 0,
-        dst_stride_log: 0,
-        count: 1,
-        word_pairs: (0..6).map(|j| (j, j + 1)).chain([(6, raw - 1)]).collect(),
-    });
-    for start in (0..pins.len()).step_by(250) {
-        spec.link_ranges.push(LinkRangeRule {
-            src_seg: main,
-            src_word_base: 0,
-            src_stride_log: 0,
-            dst_seg: h,
-            dst_word_base: raw,
-            dst_stride_log: 0,
-            count: 1,
-            word_pairs: (start..(start + 250).min(pins.len()))
-                .map(|i| (uni::compact_pin_word(i), i))
-                .collect(),
-        });
-    }
-    let mut reg = StructWordRegion::new(h, layout.segment(h).vars - 6, 0);
-    let delta = raw as i32 - 7;
-    let tail = T::shifted(0, ShiftOp::Id, delta - 1);
-    let lo = T::shifted(0, ShiftOp::Sll(16), delta);
-    let hi = T::shifted(0, ShiftOp::Srl(48), delta - 1);
-    reg.push_xor(0, 1, W::same(0).with_const(TAG));
-    reg.push_xor(7, 1, W::same(0).with_term(lo).with_term(tail));
-    if pins.len() > 1 {
-        reg.push_xor(8, pins.len() - 1, W::same(0).with_term(lo).with_term(hi));
-    }
-    reg.push_xor(7 + pins.len(), 1, W::same(0).with_term(hi));
-    spec.word_regions.push(reg);
+    // `Dsig.Sheetpan.Header.template` at `[chosen, n, laneVars, pinWord]`
+    // over the counter, the child's unified segment and its header.
+    static HEADER: std::sync::OnceLock<Result<crate::lean_piece::Template, String>> = std::sync::OnceLock::new();
+    let ps = [chosen, pins.len(), layout.segment(h).vars - 6, uni::PIN_WORD].map(|x| x as u64);
+    crate::lean_piece::install_with(
+        &HEADER,
+        crate::lean_piece::HEADER,
+        &ps,
+        layout,
+        &[selected, main, h],
+        words,
+        spec,
+    )?;
     rec.absorb_witness_words(h, 0, packed);
     Ok(())
 }
