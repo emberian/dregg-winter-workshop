@@ -252,7 +252,9 @@ fn dispatch(ledger: &mut Ledger, method: &str, params: &Value) -> RpcResult {
             let wire = BASE64
                 .decode(params[0].as_str().unwrap_or_default())
                 .map_err(|e| (-32602, e.to_string()))?;
-            let tx: VersionedTransaction = bincode::deserialize(&wire).map_err(|e| (-32602, e.to_string()))?;
+            // The wire format of every message version (legacy, `v0`, `v1`) is wincode's.
+            let tx: VersionedTransaction =
+                wincode::deserialize(&wire).map_err(|_| (-32602, "undecodable transaction".to_string()))?;
             let writable: Vec<Address> = tx
                 .message
                 .static_account_keys()
