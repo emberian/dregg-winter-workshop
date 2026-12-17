@@ -357,6 +357,10 @@ theorem logical_pub : logical.pubIoWords = List.range 44 := by
     pool5JoinSplitEvmBody_pubIoRev]
   decide +kernel
 
+/-- The JoinSplit glue has no multiplication rows. The kernel reads the
+builder's multiplication list without building the rows. -/
+theorem logical_mul : logical.mulRows = [] := by decide +kernel
+
 theorem glue_pub : glue.pubIoWords = List.range 44 := by
   simp only [glue, quarterCompact, compact, logical_pub]
   decide +kernel
@@ -389,7 +393,7 @@ theorem Sat.circuit (h : Sat pub table) : glue.Sat pub (table ∘ address) := by
       exact List.mem_map.2 ⟨_, hi, rfl⟩
     exact (moveRow_sat_iff r table).1 (h.2 _ hg)
   · intro r hr
-    cases hr
+    simp only [glue, quarterCompact, compact, logical_mul, List.map_nil, List.not_mem_nil] at hr
   · intro r hr
     simp [SlabCircuit.allShoutReads, glue, quarterCompact, compact] at hr
 
