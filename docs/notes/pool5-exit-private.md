@@ -9,7 +9,7 @@ move those two permutations back into the circuit, preserve the ordinary
 statement byte for byte and keep the same padded dimensions.
 
 Executable differential
-· [Original gate expansion](../../dreggference/scripts/p3_native_trace.py)
+· Original gate expansion
 · [Wasm input credentials](../../panzk/crates/panzk-passkey-wasm/src/pool5.rs)
 · [Payment builder](../../dreggference/web/src/evm-wallet-spend.ts)
 

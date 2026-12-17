@@ -441,7 +441,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires the p3_native_trace.py files in P3_NATIVE_FIXTURES"]
+    #[ignore = "requires plan.bin and transfer, partial and withdraw public and trace files in P3_NATIVE_FIXTURES"]
     fn exact_wire() {
         let dir = std::path::PathBuf::from(std::env::var_os("P3_NATIVE_FIXTURES").unwrap());
         let plan = Plan::parse(&std::fs::read(dir.join("plan.bin")).unwrap()).unwrap();
