@@ -32,6 +32,15 @@ structure Row where
   gas : Nat
   sc : SharedCost
 
+/-- The branches along a traced tree's zero sides. The only branch `trace` adds is
+`RETURNDATACOPY`'s exceptional halt past the return data's end (`rdCopy`), whose nonzero side is
+`invalid`; the run that was traced takes the zero side of each. -/
+def zeroSides : Tree → Nat → Nat
+  | .charge _ k, n | .sload _ k, n | .sstore _ _ k, n | .log _ _ k, n | .guard _ _ k, n
+  | .eff _ _ _ k, n | .call _ _ _ _ _ _ k, n => zeroSides k n
+  | .branch _ _ z, n => zeroSides z (n + 1)
+  | _, n => n
+
 def measureFrame (cfg : Cfg) (tx : Nat) (c : Code) (fr : FrameRec) : IO (Array Row) := do
   let n := fr.runs.size
   let gas := fr.instrGas
@@ -40,7 +49,7 @@ def measureFrame (cfg : Cfg) (tx : Nat) (c : Code) (fr : FrameRec) : IO (Array R
     let (start, stop, pfx, t) : Nat × Nat × Bool × Tree := match p with
       | .toEnd s t _ _ => (s, n, false, t)
       | .stop s j st => (s, j, true, st.pre .stop)
-    match t.walk [] with
+    match t.walk (List.replicate (zeroSides t 0) false) with
     | some (cs, t') =>
       let g := (gas.extract start stop).foldl (· + ·) 0
       out := out.push ⟨tx, fr.frame, addrHex fr.codeAddress, start, stop, pfx, g,
