@@ -161,10 +161,20 @@ theorem getD_map {α : Type} (f : α → F) (l : List α) (a : α) (i : Nat) (hi
     f (l.getD i a) = (l.map f).getD i 0 := by
   simp [List.getD_eq_getElem?_getD, hi]
 
-theorem ofList_eval {α β : Type} (inst : List Nat → List Nat → α → β) (env : List Nat) :
-    ∀ xs : List α, (ofList xs).eval inst ps env = xs.map (inst ps env)
-  | [] => rfl
-  | x :: xs => by simp only [ofList, Many.eval, List.map_cons, ofList_eval inst env xs]; rfl
+theorem ofList_eval_le {α β : Type} (inst : List Nat → List Nat → α → β) (env : List Nat) :
+    ∀ (n : Nat) (xs : List α), xs.length ≤ n → (ofList xs).eval inst ps env = xs.map (inst ps env)
+  | _, [], _ => by simp [ofList, Many.eval]
+  | _, [x], _ => by simp [ofList, Many.eval]
+  | 0, _ :: _ :: _, h => by simp at h
+  | n + 1, x :: y :: rest, h => by
+    have h1 : ((x :: y :: rest).take ((rest.length + 2) / 2)).length ≤ n := by simp at h ⊢; omega
+    have h2 : ((x :: y :: rest).drop ((rest.length + 2) / 2)).length ≤ n := by simp at h ⊢; omega
+    rw [ofList, Many.eval, ofList_eval_le inst env n _ h1, ofList_eval_le inst env n _ h2,
+      ← List.map_append, List.take_append_drop]
+
+theorem ofList_eval {α β : Type} (inst : List Nat → List Nat → α → β) (env : List Nat)
+    (xs : List α) : (ofList xs).eval inst ps env = xs.map (inst ps env) :=
+  ofList_eval_le inst env xs.length xs (Nat.le_refl _)
 
 
 theorem allHold_append (a b : List TRow) :

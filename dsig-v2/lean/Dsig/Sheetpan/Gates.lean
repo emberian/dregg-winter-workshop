@@ -77,10 +77,27 @@ def horner (g : Ex) : List Ex → SL → Nat → List TRow × SL
   | [], acc, _ => ([], acc)
   | x :: xs, acc, n => let t := horner g xs (sl [.lit n]) (n + 1); (gate (sl [g]) acc (sl [x]) n :: t.1, t.2)
 
-/-- A list as a template list. -/
-def ofList {α : Type} : List α → Many α
+/-- A list as a template list, split in halves so that its nesting is
+    logarithmic in its length (`lean_piece.rs` decodes at most 64 levels). -/
+def ofList {α : Type} (xs : List α) : Many α :=
+  match xs with
   | [] => .nil
-  | x :: xs => .app (.one x) (ofList xs)
+  | [x] => .one x
+  | x :: y :: rest =>
+    .app (ofList ((x :: y :: rest).take ((rest.length + 2) / 2)))
+      (ofList ((x :: y :: rest).drop ((rest.length + 2) / 2)))
+termination_by xs.length
+decreasing_by all_goals simp only [List.length_take, List.length_drop, List.length_cons]; omega
+
+/-- The nesting depth of a template list, not counting its items. -/
+def manyDepth {α : Type} : Many α → Nat
+  | .nil => 1
+  | .one _ => 1
+  | .app a b => 1 + Nat.max (manyDepth a) (manyDepth b)
+  | .range _ a => 1 + manyDepth a
+  | .when _ a => 1 + manyDepth a
+  | .bind _ a => 1 + manyDepth a
+  | .iter _ _ _ a b => 1 + Nat.max (manyDepth a) (manyDepth b)
 
 /-- `1` if `a = b`, else `0`. -/
 def eqE (a b : Ex) : Ex := .ite (.lt a b) 0 (.ite (.lt b a) 0 1)
