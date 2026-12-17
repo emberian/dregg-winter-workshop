@@ -1,5 +1,6 @@
 import Dsig.Sidecar.SuccinctChain
 import Dsig.Sidecar.Secp256k1
+import Dsig.BinField.GF2_128
 
 /-!
 # `Dsig.Sidecar.ParityLinkSound` — the parity link's linear claim on `V_D`, end to end
@@ -39,6 +40,10 @@ that the claim the verifier checks is `hcheck`, and composes the link from the o
   integers.
 * `primeField`: `Fin p` as a `Lean.Grind.Field` for a prime `p` (inverse `a^(p-2)`), so the link's
   counting lemmas apply to the sidecar's own field.
+* `gf128BitRep`: the bit representation of the MAC's field `GF(2^128)` (`Dsig.BinField.GF2_128`,
+  bit `c` the coefficient of `z^c`), so `link_sound`'s binary-field hypotheses hold for the field
+  the Rust computes in; `secp256k1_link_sound_gf128` is `secp256k1_link_sound` there, with all
+  `2^128` elements as the challenge set and the bounds in numbers.
 
 ## What the Rust computes and this module states
 
@@ -756,5 +761,128 @@ theorem secp256k1_link_sound (univ : List G) (hnd : univ.Nodup) (univK : List K)
   · exact Or.inr (Or.inr (Or.inr h4))
 
 end secp
+
+/-! ## The deployed field `GF(2^128)` -/
+
+section gf128
+
+open Dsig.BinField Dsig.Piop CommRingOps
+
+theorem gf128_len (x : GF2_128) : x.1.length = 128 := x.2.trans GF2_128.m128_length
+
+/-- Bit `c` of `y ∈ GF(2^128)`: the coefficient of `z^c`, bit `c` of the Rust `u128`. -/
+def gf128Bit (y : GF2_128) (c : Nat) : Bool := GF2.toBool (coeff y.1 c)
+
+theorem gf128_coeff_basis (a c : Nat) :
+    coeff (GF2_128.ofNat (2 ^ a)).1 c = GF2.ofBool (decide (c < 128) && decide (a = c)) := by
+  show coeff (Words.toVec 128 (2 ^ a)) c = _
+  rw [Words.coeff_toVec, Nat.testBit_two_pow]
+
+theorem gf128_coeff_sum (y : GF2_128) (i : Nat) (hi : i < 128) : ∀ n,
+    coeff (fsum n fun a => if gf128Bit y a then GF2_128.ofNat (2 ^ a) else 0).1 i =
+      GF2.ofBool (decide (i < n) && gf128Bit y i)
+  | 0 => by
+    show coeff (0 : GF2_128).1 i = _
+    rw [GF2_128.zero_def, K.zero_val, coeff_replicate_zero]
+    rfl
+  | n + 1 => by
+    show coeff (_ + _ : GF2_128).1 i = _
+    rw [GF2_128.add_def, K.add_val, coeff_padd, gf128_coeff_sum y i hi n]
+    by_cases hb : gf128Bit y n
+    · simp only [hb, ↓reduceIte]
+      rw [gf128_coeff_basis, GF2.add_ofBool]
+      apply congrArg GF2.ofBool
+      by_cases hn : n = i
+      · subst hn; simp [hb, hi]
+      · have : ¬ i = n := fun h => hn h.symm
+        by_cases hlt : i < n
+        · simp [hlt, hn, show i < n + 1 by omega]
+        · simp [hlt, hn, show ¬ i < n + 1 by omega]
+    · simp only [hb, Bool.false_eq_true, ↓reduceIte]
+      rw [GF2_128.zero_def, K.zero_val, coeff_replicate_zero, GF2.zero_eq, GF2.add_ofBool]
+      apply congrArg GF2.ofBool
+      by_cases hn : n = i
+      · subst hn; simp [hb]
+      · by_cases hlt : i < n
+        · simp [hlt, show i < n + 1 by omega]
+        · simp [hlt, show ¬ i < n + 1 by omega]
+
+/-- **The bit representation of `GF(2^128) = GF(2)[z] / (z^128 + z^7 + z^2 + z + 1)`**: bit `c`
+the coefficient of `z^c`, `basis a = z^a`. With it `link_sound`, `link_claim_sound` and
+`secp256k1_link_sound` hold for the field the Rust computes its MACs in. -/
+def gf128BitRep : BitRep GF2_128 where
+  bit := gf128Bit
+  basis a := GF2_128.ofNat (2 ^ a)
+  bit_add x y c := by
+    show GF2.toBool (coeff (x + y : GF2_128).1 c) = _
+    rw [GF2_128.add_def, K.add_val, coeff_padd]
+    rfl
+  decomp y := by
+    apply K.ext
+    refine Words.vec_ext (w := 128) (gf128_len _) (gf128_len _) fun i hi => ?_
+    rw [gf128_coeff_sum y i hi 128, show decide (i < 128) = true from decide_eq_true hi, Bool.true_and]
+    rfl
+  bit_basis a c ha := by
+    show GF2.toBool (coeff (GF2_128.ofNat (2 ^ a)).1 c) = _
+    rw [gf128_coeff_basis]
+    by_cases h : a = c
+    · subst h; simp [ha]; rfl
+    · simp only [h, decide_false, Bool.and_false]
+      rw [show (a == c) = false from by simp [h]]
+      rfl
+  bit_high y c hc := by
+    show GF2.toBool (coeff y.1 c) = false
+    rw [coeff_of_length_le y.1 c (by rw [y.2, GF2_128.m128_length]; exact hc)]
+    rfl
+
+end gf128
+
+section gf128secp
+
+open Dsig.Sidecar.Secp256k1 Dsig.Curves.Secp256k1 Dsig.Emit.P256
+open Dsig.BinField (GF2_128)
+
+attribute [local instance] secpField
+
+/-- **The secp256k1 sidecar's parity link in the deployed field.** `secp256k1_link_sound` with
+the MAC over `GF(2^128)` (`gf128BitRep`) and its challenges drawn from all `2^128` elements: the
+copies are `Linked` to the binary side's integers, or the MAC challenge lies in a set of at most
+`((k+1) 2^(128 k))^R` of the `2^(128 (k+1) R)` (`k = lc + 4`), or `γ` or `γ'` in the counted sets of
+`link_claim_sound`. Who discharges each hypothesis: as in `secp256k1_link_sound`. -/
+theorem secp256k1_link_sound_gf128 (univK : List K) (hndK : univK.Nodup)
+    (lc L n Rn : Nat) (hlc : lc ≤ 10) (hfit : inSize * 2 ^ lc < 2 ^ L) (hn0 : 0 < n) (hn : n ≤ 2 ^ lc)
+    (A : List (List GF2_128)) (hA : A ∈ prodN (prodN GF2_128.elems (lc + 4 + 1)) Rn)
+    (γ : List K) (hγ : γ ∈ prodN univK (128 * Rn)) (γ' : K) (hγ' : γ' ∈ univK)
+    {input : Nat → K} (h : (stack n circuit circuit.lgStride).Holds input)
+    (hones : ∀ i, i < n → input (stackIdx (circuit.lgStride 0) i 0) = 1)
+    (V : Nat → K) (hV : SecpPlaced lc L n V input) (vals : Nat → LinkVals)
+    (S : Nat → Nat → Nat) (hS : ∀ r c, r < Rn → c < 128 → S r c ≤ bound (lc + 4))
+    (hμ : ∀ r c, r < Rn → c < 128 →
+      S r c % 2 = (gf128Bit (macL (A.getD r []) (gf128BitRep.blocks (linkBit vals n)) 0) c).toNat)
+    (wG : Nat → K) (cG : K)
+    (hopen : lsum (List.range (2 ^ L)) (fun i =>
+        (wG i + γ' * linkWeights gf128BitRep A γ inSize 11 lc L n 1 1282 Rn i) * V i) =
+      cG + γ' * linkValue γ S Rn) :
+    Linked n input vals ∨
+      (A ∈ macAgree GF2_128.elems (lc + 4) Rn (gf128BitRep.blocks (slotBit n input))
+          (gf128BitRep.blocks (linkBit vals n)) ∧
+        (macAgree GF2_128.elems (lc + 4) Rn (gf128BitRep.blocks (slotBit n input))
+          (gf128BitRep.blocks (linkBit vals n))).length ≤ ((lc + 4 + 1) * 2 ^ (128 * (lc + 4))) ^ Rn) ∨
+      (γ ∈ linAgree univK (128 * Rn) (primeSumM gf128BitRep A (slotBit n input)) (fun m => S (m / 128) (m % 128)) ∧
+        (linAgree univK (128 * Rn) (primeSumM gf128BitRep A (slotBit n input))
+          (fun m => S (m / 128) (m % 128))).length ≤ univK.length ^ (128 * Rn - 1)) ∨
+      (γ' ∈ univK.filter (fun g => decide (
+          (lsum (List.range (2 ^ L)) (fun i => wG i * V i) - cG) +
+            g * (lsum (List.range (2 ^ L)) (fun i => linkWeights gf128BitRep A γ inSize 11 lc L n 1 1282 Rn i * V i) -
+              linkValue γ S Rn) = 0)) ∧
+        (univK.filter fun g => decide (
+          (lsum (List.range (2 ^ L)) (fun i => wG i * V i) - cG) +
+            g * (lsum (List.range (2 ^ L)) (fun i => linkWeights gf128BitRep A γ inSize 11 lc L n 1 1282 Rn i * V i) -
+              linkValue γ S Rn) = 0)).length ≤ 1) := by
+  have := secp256k1_link_sound gf128BitRep GF2_128.elems GF2_128.nodup_elems univK hndK lc L n Rn hlc hfit hn0 hn
+    A hA γ hγ γ' hγ' h hones V hV vals S hS hμ wG cG hopen
+  rwa [GF2_128.length_elems, ← Nat.pow_mul] at this
+
+end gf128secp
 
 end Dsig.Sidecar.ParityLinkSound
