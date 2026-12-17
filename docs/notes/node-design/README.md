@@ -90,6 +90,6 @@ separate release condition for any claim of independent succession.
 
 Review follow-up. Compare constant and computed rules on a fresh quote of
 16. A successful result at 15 cannot distinguish them. The [existing
-experiment](../res-bushel/README.md) refused the sibling form. Its authorized
+experiment](../../../activities/res-bushel/README.md) refused the sibling form. Its authorized
 30-unit action on the original incurred 90 debit. Show both amounts in the
 approval interface and pin the pricing rule alongside the code.

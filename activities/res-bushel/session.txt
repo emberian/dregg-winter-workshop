@@ -1,0 +1,37 @@
+:load @DESK@
+let m = spawn (ok (check (src :> ast list) as inbox)) ("@ID@", @UNITS@)
+let d = spawn (ok (check (src :> ast list) as desk)) (m.it)
+ask m.meta.install([<| datatype answer += Ready of int |>, <| on read key = if key = ticket then Ready units else Waiting |>])
+tell d.it.review("@ID@")
+let w = List.hd (ask d.meta.pending())
+let strand = ask d.meta.strand(w.id)
+let cut = ask d.ctl.history()
+:snap
+let f = ask d.ctl.fork_at(cut)
+let c = List.hd (ask f.objects())
+ask c.meta.pending()
+ask c.meta.install([<| datatype answer += Ready of int |>])
+ask c.meta.install([<| datatype answer += Ready of int |>, <| on review key = let copies = "two" in case ask mail.read(key) of Waiting => proposal := (key, 0) |>, <| arm review#1 Ready n = proposal := (copies, n) |>])
+(ask c.meta.strand(w.id)) = strand
+ask c.meta.install([<| datatype answer += Ready of int |>, <| arm review#1 Ready n = proposal := (key, n) |>])
+ask (c.it :> ref Desk).plan()
+ask c.meta.pending()
+(ask d.meta.strand(w.id)) = strand
+let g = ask d.ctl.fork_at(cut)
+let good = List.hd (ask g.objects())
+ask good.meta.install([<| datatype answer += Ready of int |>, <| arm review#1 Ready n = proposal := (key, (?price : int)) |>])
+:snap
+let hole = List.hd (ask good.meta.pending())
+let live = ask good.meta.strand(hole.id)
+ask good.meta.fill("price", <| "many" |>)
+(ask good.meta.strand(hole.id)) = live
+ask good.meta.fill("price", <| @ARM@ |>)
+ask (good.it :> ref Desk).plan()
+ask good.meta.pending()
+(ask d.meta.strand(w.id)) = strand
+ask d.meta.install([<| datatype answer += Ready of int |>, <| on review key = let copies = 2 in (case ask mail.read("@OTHER@") of Waiting => proposal := ("first", 0); case ask mail.read(key) of Waiting => proposal := (key, 0)) |>, <| arm review#1 Ready n = proposal := ("@OTHER@", copies * n) |>, <| arm review#2 Ready n = proposal := (key, copies * n) |>])
+ask d.it.plan()
+tell d.it.review("@ID@")
+ask d.it.plan()
+ask d.meta.pending()
+:sound
