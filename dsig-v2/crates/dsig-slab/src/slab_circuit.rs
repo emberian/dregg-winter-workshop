@@ -48,6 +48,25 @@
 //! per-instance `Arx.Rel` these enforce into `ArxBlock.Sat`. The digest is of the whole `SLAX`
 //! bytes, so the statement covers the blocks.
 //!
+//! `SLCL` v1 (Lean `Dsig.Compiler.SlabCall.encode`, read by [`LoadedSlabCircuit::from_slcl_bytes`])
+//! is an `SLBC` circuit followed by *call blocks*: a coprocessor tag, its parameter bytes, and
+//! families of instances whose ports are affine in the instance index (instance `r` of a family
+//! reads port `(off, stride)` at word `off + r * stride`). Little-endian `u32`s: `"SLCL" 1 n
+//! <n SLBC bytes> blocks`, then per block `t <t tag bytes> p <p param bytes> ins outs families`
+//! and per family `count` and one `(off, stride)` per input port, then per output port. The Lean
+//! meaning is `Circuit.Sat`: the base circuit's `Sat` and every instance in its coprocessor's
+//! `Rel`. The tags this interpreter runs ([`CallCo`]):
+//!
+//! * `keccak-f1600` (Lean `PanZk.Keccak.KeccakCall.keccakFCo`): 25 input and 25 output words,
+//!   `out = Keccak-f[1600](in)`. All instances are the ports of one [`KeccakInPlaceCo`]
+//!   ([`Variant::Keccak24`]) on the word segment: the Keccak-GKR reads the words in place and
+//!   commits nothing between them.
+//! * `arx` with an `ARXP` program as parameters: the arx blocks of `SLAX`, above.
+//!
+//! A coprocessor new to the format is an arm of [`CallCo`], of [`CallProof`] and of the loader.
+//! The digest is of the whole `SLCL` bytes. Proofs of a circuit with call proofs are `SLPC`
+//! (an `SLP1` with the call proofs after the arx proofs).
+//!
 //! Limits beyond `SlabCircuit.WF`: a table has `1 <= addrBits <= 32`; every template code is
 //! below `refs.length` and every `.affine` reference names a word below `numWords` in every
 //! instance (Lean reads an unknown code as `0`); the unrolled circuit has fewer than `2^32`
@@ -61,6 +80,8 @@ use dsig_field::rng::XofRng;
 use crate::arx::{ArxCo, ArxError, ArxProgram, ArxProof};
 use crate::hidden::{Coprocessor, HiddenProof};
 use crate::intmul::{IntMulCo, IntMulError, IntMulProof, MulShape};
+use crate::keccak_in_place::{KeccakInPlaceCo, KeccakInPlaceError, KeccakInPlaceProof, PermHost, PermPort};
+use dsig_keccak_gkr::Variant;
 use crate::layout::{Axis, Layout, LayoutError, SegId};
 use crate::self_shout::{SelfShoutCo, SelfShoutError, SelfShoutProof, ShoutDigitBase};
 use crate::wiring::{Wiring, WiringError, WiringProof};
@@ -75,6 +96,10 @@ const SLBC_V2: usize = 2;
 const SLBC_V3: usize = 3;
 const SLAX_MAGIC: &[u8; 4] = b"SLAX";
 const SLAX_V1: usize = 1;
+const SLCL_MAGIC: &[u8; 4] = b"SLCL";
+const SLCL_V1: usize = 1;
+/// The most port words (instances times ports) the call blocks of one circuit may name.
+const MAX_CALL_PORT_WORDS: usize = 1 << 26;
 const WORD_OUT_OF_RANGE: &str = "term word index out of range";
 const CODE_OUT_OF_RANGE: &str = "template code out of range";
 const STATEMENT_TAG: &[u8] = b"dsig-slab/slab-circuit/statement/v1";
@@ -102,6 +127,9 @@ pub enum SlabCircuitError {
     ShoutReadUnsatisfied(usize),
     /// Instance `.1` of arx block `.0`: its output words are not the program's outputs.
     ArxUnsatisfied(usize, usize),
+    /// Instance `.1` of call block `.0` is not in its coprocessor's relation.
+    CallUnsatisfied(usize, usize),
+    Keccak(KeccakInPlaceError),
     /// The proof does not have this circuit's coprocessors.
     ProofShape,
     Layout(LayoutError),
@@ -276,6 +304,59 @@ impl SlabArxBlock {
     }
 }
 
+/// The instances of one called coprocessor of an `SLCL` circuit (Lean `SlabCall.CallBlock`),
+/// lowered. Arx call blocks are [`SlabArxBlock`]s.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum CallBlock {
+    /// `keccak-f1600`: per instance its 25 input and 25 output words.
+    KeccakF(Vec<PermPort>),
+}
+
+/// A called coprocessor of a plan.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CallCo {
+    KeccakF(KeccakInPlaceCo),
+}
+
+impl CallCo {
+    fn hidden_shape(&self, layout: &Layout) -> crate::hidden::HiddenShape {
+        match self {
+            CallCo::KeccakF(co) => co.hidden_shape(layout),
+        }
+    }
+}
+
+/// The hiding proof of one [`CallCo`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CallProof {
+    KeccakF(HiddenProof<KeccakInPlaceProof>),
+}
+
+impl CallProof {
+    pub fn byte_len(&self) -> usize {
+        match self {
+            CallProof::KeccakF(p) => p.inner().byte_len() + p.added_bytes(),
+        }
+    }
+
+    /// A kind byte, then the hidden proof.
+    fn write(&self, w: &mut Writer) {
+        match self {
+            CallProof::KeccakF(p) => {
+                w.flag(0);
+                p.write_with(w, &p.inner().to_bytes());
+            }
+        }
+    }
+
+    fn read(r: &mut WireReader<'_>) -> Option<Self> {
+        match r.flag()? {
+            0 => Some(CallProof::KeccakF(HiddenProof::read_with(r, KeccakInPlaceProof::from_bytes)?)),
+            _ => None,
+        }
+    }
+}
+
 /// A decoded, validated and lowered `SLBC` circuit, with `SLAX` arx blocks when read by
 /// [`LoadedSlabCircuit::from_slax_bytes`]. The constructors are that and
 /// [`LoadedSlabCircuit::from_slbc_bytes`].
@@ -303,6 +384,8 @@ pub struct LoadedSlabCircuit {
     blocks: Vec<RowBlock>,
     /// The `SLAX` arx blocks (none for an `SLBC` circuit).
     arx: Vec<SlabArxBlock>,
+    /// The `SLCL` call blocks other than arx ones.
+    calls: Vec<CallBlock>,
     digest50: [u8; DIGEST_BYTES],
 }
 
@@ -521,6 +604,7 @@ impl LoadedSlabCircuit {
             shout_batches: Vec::new(),
             blocks: Vec::new(),
             arx: Vec::new(),
+            calls: Vec::new(),
             digest50: [0; DIGEST_BYTES],
         };
         // Keep v2 block AND templates compact inside `WordSystem` (zero unrolling of block AND rows).
@@ -599,6 +683,135 @@ impl LoadedSlabCircuit {
         }
         turboshake256(bytes, DOMAIN_GATE_TABLE, &mut c.digest50);
         Ok(c)
+    }
+
+    /// Decode and validate `SLCL` v1 bytes (Lean `Dsig.Compiler.SlabCall.encode`): an `SLBC`
+    /// circuit and its call blocks (module docs). Every instance names one word below `numWords`
+    /// per port, the port counts are the coprocessor's, and an unknown tag is refused.
+    pub fn from_slcl_bytes(bytes: &[u8]) -> Result<Self, SlabCircuitError> {
+        let mut r = Reader { bytes, pos: 0 };
+        if &r.take::<4>()? != SLCL_MAGIC || r.u32()? != SLCL_V1 {
+            return Err(SlabCircuitError::Malformed("magic or version"));
+        }
+        let part = |r: &mut Reader<'_>| -> Result<std::ops::Range<usize>, SlabCircuitError> {
+            let n = r.u32()?;
+            let end = r.pos.checked_add(n).filter(|&e| e <= bytes.len()).ok_or(SlabCircuitError::Malformed("truncated"))?;
+            let range = r.pos..end;
+            r.pos = end;
+            Ok(range)
+        };
+        let slbc = part(&mut r)?;
+        let mut c = Self::from_slbc_bytes(&bytes[slbc])?;
+        let n_blocks = r.u32()?;
+        check_wire_count(n_blocks, "too many call blocks for wire format")?;
+        let mut port_words = 0usize;
+        for _ in 0..n_blocks {
+            let tag = part(&mut r)?;
+            let params = part(&mut r)?;
+            let (ins, outs, n_families) = (r.u32()?, r.u32()?, r.u32()?);
+            let per = ins + outs;
+            let mut instances = Vec::new();
+            for _ in 0..n_families {
+                let count = r.u32()?;
+                if per.checked_mul(8).is_none_or(|need| need > bytes.len() - r.pos) {
+                    return Err(SlabCircuitError::Malformed("truncated"));
+                }
+                let ports = (0..per).map(|_| Ok((r.u32()?, r.u32()?))).collect::<Result<Vec<_>, SlabCircuitError>>()?;
+                if count == 0 {
+                    continue;
+                }
+                port_words = count.checked_mul(per).and_then(|n| n.checked_add(port_words)).unwrap_or(usize::MAX);
+                if port_words > MAX_CALL_PORT_WORDS {
+                    return Err(SlabCircuitError::Unsupported("too many call port words"));
+                }
+                // Ports are affine and non-decreasing in the instance, so the last instance bounds all.
+                let in_range = |&(off, stride): &(usize, usize)| {
+                    stride.checked_mul(count - 1).and_then(|x| x.checked_add(off)).is_some_and(|w| w < c.num_words)
+                };
+                if !ports.iter().all(in_range) {
+                    return Err(SlabCircuitError::Malformed("call word index out of range"));
+                }
+                for i in 0..count {
+                    let mut words: Vec<usize> = ports.iter().map(|&(off, stride)| off + i * stride).collect();
+                    let outputs = words.split_off(ins);
+                    instances.push((words, outputs));
+                }
+            }
+            match &bytes[tag] {
+                b"keccak-f1600" => {
+                    if !params.is_empty() || ins != crate::keccak_in_place::STATE_WORDS || outs != ins {
+                        return Err(SlabCircuitError::Malformed("keccak-f1600 takes 25 words to 25 words and no parameters"));
+                    }
+                    let ports = instances.into_iter().map(|(in_words, out_words)| PermPort { in_words, out_words });
+                    match c.calls.iter_mut().next() {
+                        Some(CallBlock::KeccakF(all)) => all.extend(ports),
+                        None => c.calls.push(CallBlock::KeccakF(ports.collect())),
+                    }
+                }
+                b"arx" => {
+                    let program = ArxProgram::from_bytes(&bytes[params]).map_err(SlabCircuitError::Arx)?;
+                    if ins != program.inputs || outs != program.outputs.len() {
+                        return Err(SlabCircuitError::Malformed("arx port counts are not the program's"));
+                    }
+                    check_wire_count(c.arx.len() + 1, "too many arx blocks for wire format")?;
+                    c.arx.push(SlabArxBlock { program, instances });
+                }
+                _ => return Err(SlabCircuitError::Unsupported("unknown coprocessor tag")),
+            }
+        }
+        c.calls.retain(|b| match b {
+            CallBlock::KeccakF(ports) => !ports.is_empty(),
+        });
+        if r.pos != bytes.len() {
+            return Err(SlabCircuitError::Malformed("trailing bytes"));
+        }
+        turboshake256(bytes, DOMAIN_GATE_TABLE, &mut c.digest50);
+        Ok(c)
+    }
+
+    /// The number of call instances that are not arx instances (`0` for `SLBC` and `SLAX`).
+    pub fn call_instances(&self) -> usize {
+        self.calls.iter().map(|b| match b {
+            CallBlock::KeccakF(ports) => ports.len(),
+        }).sum()
+    }
+
+    /// Every output word of the non-arx call blocks, in order. No row defines these words:
+    /// [`Self::fill_calls`] computes them.
+    pub fn call_output_words(&self) -> Vec<usize> {
+        self.calls.iter().flat_map(|b| match b {
+            CallBlock::KeccakF(ports) => ports.iter().flat_map(|p| p.out_words.iter().copied()),
+        }).collect()
+    }
+
+    /// Run every non-arx call instance in order on its input words and write its output words.
+    pub fn fill_calls(&self, witness: &mut [u64]) {
+        for b in &self.calls {
+            match b {
+                CallBlock::KeccakF(ports) => {
+                    for p in ports {
+                        let state = keccak_f_of(witness, p);
+                        for (&o, v) in p.out_words.iter().zip(state) {
+                            witness[o] = v;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The called coprocessors of the instance whose word segment `layout` names under `prefix`.
+    fn lower_calls(&self, layout: &Layout, prefix: &str) -> Result<Vec<CallCo>, SlabCircuitError> {
+        let seg = layout.id(&format!("{prefix}words")).ok_or(SlabCircuitError::ProofShape)?;
+        self.calls.iter().map(|b| match b {
+            CallBlock::KeccakF(ports) => {
+                let host = PermHost { seg, lane_vars: 0, stride_vars: layout.segment(seg).vars, ports: ports.clone() };
+                // The statement's digest covers the `SLCL` bytes, so the ports need no second binding.
+                KeccakInPlaceCo::new(layout, Variant::Keccak24, vec![host])
+                    .map(|co| CallCo::KeccakF(co.bound()))
+                    .map_err(SlabCircuitError::Keccak)
+            }
+        }).collect()
     }
 
     /// The number of `SLAX` arx blocks (`0` for an `SLBC` circuit).
@@ -696,6 +909,7 @@ impl LoadedSlabCircuit {
             && self.reads.is_empty()
             && self.projections.is_empty()
             && self.arx.is_empty()
+            && self.calls.is_empty()
             && self.system.word_count == self.num_words
     }
 
@@ -712,6 +926,7 @@ impl LoadedSlabCircuit {
             && self.tables.is_empty()
             && self.reads.is_empty()
             && self.arx.is_empty()
+            && self.calls.is_empty()
             && self.system.word_count == self.num_words;
         pure.then(|| self.system.unrolled())
     }
@@ -779,6 +994,18 @@ impl LoadedSlabCircuit {
                 let values = b.program.outputs_of(&b.inputs_of(witness, i));
                 if outs.iter().zip(values).any(|(&o, v)| witness[o] & b.mask() != v) {
                     return Err(SlabCircuitError::ArxUnsatisfied(k, i));
+                }
+            }
+        }
+        for (k, b) in self.calls.iter().enumerate() {
+            match b {
+                CallBlock::KeccakF(ports) => {
+                    for (i, p) in ports.iter().enumerate() {
+                        let state = keccak_f_of(witness, p);
+                        if p.out_words.iter().zip(state).any(|(&o, v)| witness[o] != v) {
+                            return Err(SlabCircuitError::CallUnsatisfied(k, i));
+                        }
+                    }
                 }
             }
         }
@@ -855,7 +1082,8 @@ impl LoadedSlabCircuit {
         }
         let mut wiring = Wiring::default();
         let (word_co, mul_cos, shout_cos, arx_cos) = self.lower_instance(&layout, "", pub_io, &mut wiring)?;
-        Ok(SlabCircuitPlan { layout, word_co, mul_cos, shout_cos, arx_cos, wiring })
+        let call_cos = self.lower_calls(&layout, "")?;
+        Ok(SlabCircuitPlan { layout, word_co, mul_cos, shout_cos, arx_cos, call_cos, wiring })
     }
 
     /// The coprocessors of the instance whose segments `layout` names under `prefix`, with the
@@ -1194,6 +1422,16 @@ impl LoadedSlabCircuit {
     }
 }
 
+/// `Keccak-f[1600]` of the input words of `p`.
+fn keccak_f_of(witness: &[u64], p: &PermPort) -> [u64; crate::keccak_in_place::STATE_WORDS] {
+    let mut state = [0u64; crate::keccak_in_place::STATE_WORDS];
+    for (s, &i) in state.iter_mut().zip(&p.in_words) {
+        *s = witness[i];
+    }
+    dsig_field::keccak::keccak_f(&mut state);
+    state
+}
+
 trait ShoutPos {
     fn tuple_arena_bit_position(&self, layout: &Layout, k: usize, w: usize, j: usize) -> usize;
     fn tuple_val_bit_position(&self, layout: &Layout, i: usize, w: usize, j: usize) -> usize;
@@ -1231,6 +1469,8 @@ pub struct SlabCircuitPlan<'a> {
     pub mul_cos: Vec<IntMulCo>,
     pub shout_cos: Vec<SelfShoutCo>,
     pub arx_cos: Vec<ArxCo<'a>>,
+    /// The called coprocessors other than arx ones.
+    pub call_cos: Vec<CallCo>,
     pub wiring: Wiring,
 }
 
@@ -1240,6 +1480,7 @@ impl SlabCircuitPlan<'_> {
         shapes.extend(self.mul_cos.iter().map(|co| co.hidden_shape(&self.layout).mask_shape()));
         shapes.extend(self.shout_cos.iter().map(|co| co.hidden_shape(&self.layout).mask_shape()));
         shapes.extend(self.arx_cos.iter().map(|co| co.hidden_shape(&self.layout).mask_shape()));
+        shapes.extend(self.call_cos.iter().map(|co| co.hidden_shape(&self.layout).mask_shape()));
         shapes.push(self.wiring.hidden_shape(&self.layout).mask_shape());
         shapes
     }
@@ -1249,6 +1490,7 @@ impl SlabCircuitPlan<'_> {
         shapes.extend(self.mul_cos.iter().map(|co| co.hidden_shape(&self.layout)));
         shapes.extend(self.shout_cos.iter().map(|co| co.hidden_shape(&self.layout)));
         shapes.extend(self.arx_cos.iter().map(|co| co.hidden_shape(&self.layout)));
+        shapes.extend(self.call_cos.iter().map(|co| co.hidden_shape(&self.layout)));
         shapes.push(self.wiring.hidden_shape(&self.layout));
         shapes
     }
@@ -1282,6 +1524,8 @@ pub struct SlabCircuitProof {
     pub shout_proofs: Vec<HiddenProof<SelfShoutProof>>,
     /// One per `SLAX` arx block.
     pub arx_proofs: Vec<HiddenProof<ArxProof>>,
+    /// One per called coprocessor other than arx.
+    pub call_proofs: Vec<CallProof>,
     pub wiring_proof: HiddenProof<WiringProof>,
     pub opening: ZkSlabOpening,
 }
@@ -1292,6 +1536,7 @@ impl SlabCircuitProof {
             + self.mul_proofs.iter().map(hidden_mul_bytes).sum::<usize>()
             + self.shout_proofs.iter().map(hidden_shout_bytes).sum::<usize>()
             + self.arx_proofs.iter().map(hidden_arx_bytes).sum::<usize>()
+            + self.call_proofs.iter().map(CallProof::byte_len).sum::<usize>()
             + hidden_wiring_bytes(&self.wiring_proof)
             + self.opening.byte_len()
     }
@@ -1361,6 +1606,14 @@ fn prove_slab_circuit_layout(
         for co in &plan.arx_cos {
             arx_proofs.push(prover.run_hidden(co, rng, &mut t).map_err(|e| slab_err(e, SlabCircuitError::Arx))?);
         }
+        let mut call_proofs = Vec::with_capacity(plan.call_cos.len());
+        for co in &plan.call_cos {
+            call_proofs.push(match co {
+                CallCo::KeccakF(k) => CallProof::KeccakF(
+                    prover.run_hidden(k, rng, &mut t).map_err(|e| slab_err(e, SlabCircuitError::Keccak))?,
+                ),
+            });
+        }
         let wiring_proof =
             prover.run_hidden(&plan.wiring, rng, &mut t).map_err(|e| slab_err(e, SlabCircuitError::Wiring))?;
         let opening = match prover.open_slab(&mut t) {
@@ -1368,7 +1621,7 @@ fn prove_slab_circuit_layout(
             Err(ZkSlabError::GeneralPosition) => continue,
             Err(e) => return Err(SlabCircuitError::Slab(e)),
         };
-        return Ok(SlabCircuitProof { and_proof, mul_proofs, shout_proofs, arx_proofs, wiring_proof, opening });
+        return Ok(SlabCircuitProof { and_proof, mul_proofs, shout_proofs, arx_proofs, call_proofs, wiring_proof, opening });
     }
     Err(SlabCircuitError::Slab(ZkSlabError::GeneralPosition))
 }
@@ -1409,6 +1662,7 @@ fn verify_slab_circuit_layout(
     if proof.mul_proofs.len() != plan.mul_cos.len()
         || proof.shout_proofs.len() != plan.shout_cos.len()
         || proof.arx_proofs.len() != plan.arx_cos.len()
+        || proof.call_proofs.len() != plan.call_cos.len()
     {
         return Err(SlabCircuitError::ProofShape);
     }
@@ -1428,6 +1682,13 @@ fn verify_slab_circuit_layout(
     }
     for (co, arx_proof) in plan.arx_cos.iter().zip(&proof.arx_proofs) {
         verifier.run_hidden(co, arx_proof, &mut t).map_err(|e| slab_err(e, SlabCircuitError::Arx))?;
+    }
+    for (co, call_proof) in plan.call_cos.iter().zip(&proof.call_proofs) {
+        match (co, call_proof) {
+            (CallCo::KeccakF(k), CallProof::KeccakF(p)) => {
+                verifier.run_hidden(k, p, &mut t).map_err(|e| slab_err(e, SlabCircuitError::Keccak))?;
+            }
+        }
     }
     verifier
         .run_hidden(&plan.wiring, &proof.wiring_proof, &mut t)
@@ -1526,6 +1787,10 @@ fn build_batch_plan<'a>(items: &[SlabBatchItem<'a>]) -> Result<SlabBatchPlan<'a>
     check_wire_count(items.len(), "too many batch members for wire format")?;
     if items.is_empty() {
         return Err(SlabCircuitError::ProofShape);
+    }
+    // A batch member runs the word, multiplication, lookup and arx coprocessors only.
+    if items.iter().any(|item| !item.circuit.calls.is_empty()) {
+        return Err(SlabCircuitError::Unsupported("a batch runs no call blocks"));
     }
     let mut segments = Vec::new();
     for (i, item) in items.iter().enumerate() {
@@ -1750,16 +2015,26 @@ pub fn decode_coprocessor_proofs(bytes: &[u8]) -> Option<DecodedCoprocessorProof
 
 impl SlabCircuitProof {
     const WIRE_TAG: &'static [u8; 4] = b"SLP1";
+    /// The tag of a proof that carries call proofs.
+    const CALLS_WIRE_TAG: &'static [u8; 4] = b"SLPC";
 
     /// Largest proof accepted by [`Self::from_wire_bytes`].
     pub const MAX_WIRE_BYTES: usize = 16 << 20;
 
     /// `SLP1`: the `run_hidden` AND, multiplication, lookup, arx and wiring proofs, then the opening.
+    /// With call proofs the tag is `SLPC` and they follow the arx proofs: a count, then each
+    /// with its kind byte.
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut w = Writer::new();
-        w.tag(Self::WIRE_TAG);
+        w.tag(if self.call_proofs.is_empty() { Self::WIRE_TAG } else { Self::CALLS_WIRE_TAG });
         encode_hidden_member_proofs(&mut w, &self.and_proof, &self.mul_proofs, &self.shout_proofs);
         encode_arx_proofs(&mut w, &self.arx_proofs);
+        if !self.call_proofs.is_empty() {
+            w.count(self.call_proofs.len());
+            for p in &self.call_proofs {
+                p.write(&mut w);
+            }
+        }
         self.wiring_proof.write_with(&mut w, &self.wiring_proof.inner().to_bytes());
         let opening = self.opening.to_bytes();
         w.count(opening.len());
@@ -1770,16 +2045,28 @@ impl SlabCircuitProof {
     /// Decode an `SLP1` proof; `None` unless the bytes are exactly one well-formed proof.
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
         let mut r = WireReader::new(bytes);
-        r.tag(Self::WIRE_TAG)?;
+        let with_calls = !r.optional_tag(Self::WIRE_TAG);
+        if with_calls {
+            r.tag(Self::CALLS_WIRE_TAG)?;
+        }
         let (and_proof, mul_proofs, shout_proofs) = decode_hidden_member_proofs(&mut r)?;
         let arx_proofs = decode_arx_proofs(&mut r)?;
+        let call_proofs = if with_calls {
+            let n = r.count_within(SlabBatchProof::MAX_WIRE_MEMBERS, COUNT_BYTES * 2)?;
+            if n == 0 {
+                return None;
+            }
+            (0..n).map(|_| CallProof::read(&mut r)).collect::<Option<Vec<_>>>()?
+        } else {
+            Vec::new()
+        };
         let wiring_proof = HiddenProof::read_with(&mut r, WiringProof::from_bytes)?;
         let n = r.count_within(usize::MAX, 1)?;
         let opening = ZkSlabOpening::from_bytes(r.part(n)?)?;
         if r.finish().is_none() || opening.to_bytes().len() != n {
             return None;
         }
-        Some(SlabCircuitProof { and_proof, mul_proofs, shout_proofs, arx_proofs, wiring_proof, opening })
+        Some(SlabCircuitProof { and_proof, mul_proofs, shout_proofs, arx_proofs, call_proofs, wiring_proof, opening })
     }
 
     /// Canonical bounded network encoding of this proof.

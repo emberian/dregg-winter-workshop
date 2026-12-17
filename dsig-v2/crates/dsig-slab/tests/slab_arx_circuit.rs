@@ -102,6 +102,7 @@ fn slab_arx_circuit_output_word_is_bound_to_the_program() {
                     mul_proofs: Vec::new(),
                     shout_proofs: Vec::new(),
                     arx_proofs,
+                    call_proofs: Vec::new(),
                     wiring_proof,
                     opening,
                 };
