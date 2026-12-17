@@ -4,6 +4,7 @@
 //! Both registered and encrypted workshop payouts can use this verifier.
 //! The caller first checks the exact lease, tick, nullifier and host pin.
 pub mod tree;
+pub mod circulate;
 use dreggference_wire::pool5_payword::Pool5PayWordSettlePublic;
 use dsig_solana_wire::{pcs::SolanaSecurityTier, prover::ProvedSlab};
 const QUOTE: [u8; 32] = [9; 32];

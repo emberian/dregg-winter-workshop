@@ -5,6 +5,7 @@ mod audit;
 mod audit_rpc;
 mod funding;
 mod mandate;
+mod circulate;
 pub(crate) mod r1_report;
 mod rpc;
 mod rpc_bids;
@@ -210,6 +211,15 @@ pub(crate) fn run_args(mut args: Vec<String>) -> Result<()> {
         _ => return Err("unknown settlement tier".into()),
     }
 
+    if args.as_slice() == ["--note-agent"] {
+        return mandate::circulation::serve();
+    }
+    if matches!(
+        args.first().map(String::as_str),
+        Some("--note-wallet" | "--note-open" | "--note-pay" | "--r1-pay")
+    ) {
+        return circulate::run(&args);
+    }
     if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help") {
         println!("{HELP}");
         return Ok(());
