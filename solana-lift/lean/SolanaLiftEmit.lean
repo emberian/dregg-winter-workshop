@@ -1,8 +1,11 @@
 import SolanaLift.LatticeStep
 import SolanaLift.CheckedRows
+import SolanaLift.CheckedElim
 
 /-! Write the bytes of `SolanaLift.Transfer.transferStep`,
-`SolanaLift.Transfer.latticeStep` and `SolanaLift.Checked.checkedStep`. From solana-lift/lean:
+`SolanaLift.Transfer.latticeStep` and `SolanaLift.Checked.checkedStep`, and `checkedStep` after
+linear witness elimination (`SolanaLift.Checked.checkedElim`: its circuit and word map). From
+solana-lift/lean:
 `lake exe solana-lift-emit ../artifacts`. -/
 
 open SolanaLift.Transfer PanZk.Zkvm.WordCompile
@@ -13,3 +16,7 @@ def main (args : List String) : IO Unit := do
   IO.FS.writeBinFile s!"{dir}/spl_token_transfer_lattice.wprg" (encodeWordCircuitWprg latticeStep)
   IO.FS.writeBinFile s!"{dir}/spl_token_transfer_checked.wprg"
     (encodeWordCircuitWprg SolanaLift.Checked.checkedStep)
+  let some (slbc, keep) := SolanaLift.Checked.checkedElimBytes
+    | throw (IO.userError "linear elimination of checkedStep did not apply")
+  IO.FS.writeBinFile s!"{dir}/spl_token_transfer_checked_elim.slbc" slbc
+  IO.FS.writeBinFile s!"{dir}/spl_token_transfer_checked_elim.keep" keep
