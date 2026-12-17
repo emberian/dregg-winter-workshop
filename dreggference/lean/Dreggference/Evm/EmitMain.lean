@@ -77,6 +77,8 @@ def extraArtifacts : List (String × EvmProg) :=
    ("KeccakSlabVerifierU80", KeccakSlab.keccakSlabVerifierU80),
    ("KeccakSlabVerifierJ106", KeccakSlab.keccakSlabVerifierJ106),
    ("KeccakSlabPcs", KeccakSlab.Pcs.keccakSlabPcsProg),
+   ("KeccakSlabKernelTest", KeccakSlab.kernelTestProg),
+   ("KeccakSlabPcsKernelTest", KeccakSlab.Pcs.pcsKernelProg),
    ("DreggFiDepositFactory", dreggFiDepositFactoryProg),
    ("DreggFiDepositSweeper", dreggFiDepositSweeperProg),
    ("BinPcsTerminal", BinPcsTerminal.prog),

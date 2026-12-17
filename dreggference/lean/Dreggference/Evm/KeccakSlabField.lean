@@ -274,20 +274,35 @@ def slot3 (v : EvmStmt) : EvmStmt := eOr (eShr v (pushNat 128)) (eShl (eAnd v (p
 def fnInitPhi : Nat := 0
 def fnExtMul : Nat := 1
 
-/-- `fn 0`: build the eight `phi` byte tables (`T_j[b + 2^k] = T_j[b] ^ phi(2^(8 j + k))`). -/
+/-- Columns `phi(2^(8 j + 4 h + q))`, `q < 4`, as one word (big-endian 64-bit slots). -/
+def phiColWord (j h : Nat) : Nat :=
+  (List.range 4).foldl (fun acc q => acc ||| (phiCols.getD (8 * j + 4 * h + q) 0 <<< (192 - 64 * q))) 0
+
+/-- `fn 0`: build the eight `phi` byte tables (`T_j[b + 2^k] = T_j[b] ^ phi(2^(8 j + k))`). Table
+`j`'s eight columns wait in its last two words, which only its last doubling (`k = 7`) overwrites,
+after it has read its column. -/
 def fInitPhi : EvmFn := {
   name := "_init_phi"
   body := seqList (
-    (List.range 8).map fun j =>
+    ((List.range 8).map fun j =>
       let base := tblPhi + 0x2000 * j
-      seqList ([sw base (pushNat 0)] ++ (List.range 8).map fun k =>
-        let col := phiCols.getD (8 * j + k) 0
-        seqList [
-          sw rT (pushNat 0),
-          whileDo (eLt (ld rT) (pushNat (2 ^ k))) (seqList [
-            mstore (eAdd (pushNat (base + 32 * 2 ^ k)) (eShl (ld rT) (pushNat 5)))
-              (eXor (eMload (eAdd (pushNat base) (eShl (ld rT) (pushNat 5)))) (pushNat col)),
-            sw rT (eAdd (ld rT) (pushNat 1))])]))
+      seqList [sw (base + 32 * 254) (pushNat (phiColWord j 0)), sw (base + 32 * 255) (pushNat (phiColWord j 1))]) ++ [
+    sw rT (pushNat tblPhi),
+    whileDo (eLt (ld rT) (pushNat tblPhiEnd)) (seqList [
+      mstore (ld rT) (pushNat 0),
+      sw rY (pushNat 0),
+      whileDo (eLt (ld rY) (pushNat 8)) (seqList [
+        -- column `k = rY`, the doubling's half `32 · 2^k` bytes, then `T[b + 2^k] = T[b] ^ col`
+        sw rS1 (eAnd (eShr (eMload (eAdd (ld rT) (eAdd (pushNat (32 * 254)) (eShl (eShr (ld rY) (pushNat 2)) (pushNat 5)))))
+          (eSub (pushNat 192) (eShl (eAnd (ld rY) (pushNat 3)) (pushNat 6)))) (pushNat m64)),
+        sw rS2 (eShl (pushNat 32) (ld rY)),
+        sw rX (ld rT),
+        sw rS3 (eAdd (ld rT) (ld rS2)),
+        whileDo (eLt (ld rX) (ld rS3)) (seqList [
+          mstore (eAdd (ld rX) (ld rS2)) (eXor (eMload (ld rX)) (ld rS1)),
+          sw rX (eAdd (ld rX) (pushNat 32))]),
+        sw rY (eAdd (ld rY) (pushNat 1))]),
+      sw rT (eAdd (ld rT) (pushNat 0x2000))])])
 }
 
 /-- `fn 1`: `mem[rER] := mem[rEA] * mem[rEB]` in `Ext3` (polynomial basis, packed). -/
