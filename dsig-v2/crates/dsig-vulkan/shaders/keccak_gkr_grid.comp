@@ -10,13 +10,18 @@
 // plus e(1) e(u_k[j] + u_k[next2 j]) at a binary point (box = {k}). A bit-matrix product over GF(2):
 // every bit of Q selects a 320-bit weight.
 //
-// Workgroup (range, third): groups range * gpw .. (range + 1) * gpw, grid points
-// 27 third .. 27 third + 26. Invocation (tl, q) owns point 27 third + tl and coefficients
+// Workgroup (range, part): groups range * gpw .. (range + 1) * gpw, grid points
+// PTS part .. PTS part + PTS - 1 (81 / PTS parts). Invocation (tl, q) owns point PTS part + tl and
+// coefficients
 // 4 q .. 4 q + 3 (10 words each). Positions go in tiles of eight: the 256 XOR combinations of the
 // tile's eight weights are a table, and each coefficient takes one row of it per tile.
 // Writes partial[((range 81 + t) 47 + c) 10 + w]; keccak_gkr_reduce XORs the ranges.
 
-layout(local_size_x = 324, local_size_y = 1, local_size_z = 1) in;
+// Points per workgroup, and invocations (twelve per point).
+#define PTS 81u
+#define NT (12u * PTS)
+
+layout(local_size_x = 972, local_size_y = 1, local_size_z = 1) in;
 
 layout(std430, set = 0, binding = 0) readonly buffer Trace { uint64_t trace[]; };
 layout(std430, set = 0, binding = 1) readonly buffer Wg { uint wg[]; };
@@ -33,9 +38,9 @@ layout(push_constant) uniform Push {
 #include "include/keccak_gkr.glsl"
 
 shared uint64_t sh_u[8 * 3 * 4];
-shared uint sh_q[8 * 27 * 2];
+shared uint sh_q[8 * PTS * 2];
 shared uint sh_half[2 * 16 * 10];
-shared uint sh_combo[256 * 10];
+shared uvec2 sh_combo[256 * 5];
 shared uint sh_embed[512];
 
 uint embed16(uint a) {
@@ -107,25 +112,25 @@ uint fetch_half(uint tid, uint g, uint j0) {
 
 void main() {
     uint tid = gl_LocalInvocationID.x;
-    uint third = gl_WorkGroupID.x % 3u;
-    uint range = gl_WorkGroupID.x / 3u;
+    uint part = gl_WorkGroupID.x % (81u / PTS);
+    uint range = gl_WorkGroupID.x / (81u / PTS);
     uint tl = tid / 12u;
     uint q = tid - 12u * tl;
     uint g_lo = range * pc.gpw;
     uint g_hi = min(pc.groups, g_lo + pc.gpw);
 
-    for (uint i = tid; i < 512u; i += 324u) {
+    for (uint i = tid; i < 512u; i += NT) {
         sh_embed[i] = consts[KG_EMBED + i];
     }
     uint acc[40];
     [[unroll]] for (uint i = 0u; i < 40u; ++i) {
         acc[i] = 0u;
     }
-    // This invocation's Q-computing role: (jj, point) for tid < 216. A point's digit v is the
+    // This invocation's Q-computing role: (jj, point) for tid < 8 PTS. A point's digit v is the
     // pack bit v: digits 2 and 3 pick the blocks of the box (pack k = 4 b + quarter), digit 1 the
     // 32-bit half of a word and digit 0 the 16-bit quarter, a digit 2 meaning both.
-    uint q_jj = tid / 27u;
-    uint q_t = third * 27u + (tid - 27u * q_jj);
+    uint q_jj = tid / PTS;
+    uint q_t = part * PTS + (tid - PTS * q_jj);
     uint dg0 = q_t % 3u;
     uint dg1 = (q_t / 3u) % 3u;
     uint dg2 = (q_t / 9u) % 3u;
@@ -145,7 +150,7 @@ void main() {
     for (uint g = g_lo; g < g_hi; ++g) {
         uint blk0 = 4u * g;
         barrier();
-        kg_parities(blk0, pc.layers, pc.layer, tid, 324u);
+        kg_parities(blk0, pc.layers, pc.layer, tid, NT);
         barrier();
         // The next tile's global reads are in flight while this tile accumulates.
         uint64_t next_u = tid < 96u ? fetch_u(tid, blk0, 0u) : 0ul;
@@ -160,13 +165,15 @@ void main() {
                 sh_half[tid] = next_half;
             }
             barrier();
-            // c. The 256 combinations, and Q for this third's points.
-            for (uint e = tid; e < 2560u; e += 324u) {
-                uint v = e / 10u;
-                uint w = e - 10u * v;
-                sh_combo[e] = sh_half[(v & 15u) * 10u + w] ^ sh_half[160u + (v >> 4u) * 10u + w];
+            // c. The 256 combinations, and Q for this workgroup's points.
+            for (uint e = tid; e < 1280u; e += NT) {
+                uint v = e / 5u;
+                uint w = 2u * (e - 5u * v);
+                uint lo = 10u * (v & 15u) + w;
+                uint hi = 160u + 10u * (v >> 4u) + w;
+                sh_combo[e] = uvec2(sh_half[lo] ^ sh_half[hi], sh_half[lo + 1u] ^ sh_half[hi + 1u]);
             }
-            if (tid < 216u) {
+            if (tid < 8u * PTS) {
                 uint64_t w1 = 0ul;
                 uint64_t w2 = 0ul;
                 [[unroll]] for (uint b = 0u; b < 4u; ++b) {
@@ -198,17 +205,19 @@ void main() {
             // d. Accumulate: coefficient 4 q + ci takes combination row idx_ci.
             uint x = 0u;
             [[unroll]] for (uint jj = 0u; jj < 8u; ++jj) {
-                x |= ((sh_q[2u * (27u * jj + tl) + a_half] >> a_shift) & 15u) << (4u * jj);
+                x |= ((sh_q[2u * (PTS * jj + tl) + a_half] >> a_shift) & 15u) << (4u * jj);
             }
             [[unroll]] for (uint ci = 0u; ci < 4u; ++ci) {
-                uint row = gather_nibble_bit(x, ci) * 10u;
-                [[unroll]] for (uint w = 0u; w < 10u; ++w) {
-                    acc[10u * ci + w] ^= sh_combo[row + w];
+                uint row = gather_nibble_bit(x, ci) * 5u;
+                [[unroll]] for (uint w = 0u; w < 5u; ++w) {
+                    uvec2 r = sh_combo[row + w];
+                    acc[10u * ci + 2u * w] ^= r.x;
+                    acc[10u * ci + 2u * w + 1u] ^= r.y;
                 }
             }
         }
     }
-    uint t = third * 27u + tl;
+    uint t = part * PTS + tl;
     [[unroll]] for (uint ci = 0u; ci < 4u; ++ci) {
         uint c = 4u * q + ci;
         if (c < 47u) {
