@@ -217,7 +217,10 @@ impl<A: CallAuthenticator + Clone, F: FloorChecker + Clone> LayerlessSpineHost<A
             put_u64(&mut out, expiry);
             put_tree(&mut out, tree);
         }
-        put_blob(&mut out, &self.dpwt_chain.snapshot_bytes());
+        count(&mut out, self.chain.0.len());
+        for word in &self.chain.0 {
+            put_u64(&mut out, *word);
+        }
         put_blob(&mut out, &self.workers.snapshot_bytes());
         out.extend_from_slice(&self.tip_hash);
         match self.proof_policy {
@@ -344,22 +347,27 @@ impl<A: CallAuthenticator + Clone, F: FloorChecker + Clone> LayerlessSpineHost<A
                 "mortal ring differs from consensus state",
             ));
         }
-        let dpwt_chain = ChainState::from_snapshot_bytes(&get_blob(&mut d)?)
-            .ok_or(SpinedError::Malformed("DPWT chain snapshot"))?;
+        let chain_n = get_count(&mut d, 8)?;
+        let chain = ChainWords((0..chain_n).map(|_| d.u64()).collect::<Result<_, _>>()?);
         let workers = BondedWorkerSet::from_snapshot_bytes(&get_blob(&mut d)?)
             .ok_or(SpinedError::Malformed("bonded worker snapshot"))?;
-        if dpwt_chain.cum_work != state.cum_work
-            || dpwt_chain.next_height() != state.height
-            || workers.era_for_height(dpwt_chain.next_height()) != state.era_ring.era
+        let class = ChainClass::pinned().map_err(|_| SpinedError::Malformed("chain cell artifacts"))?;
+        let agrees = chain_n == class.state_words()
+            && class.same_rules(&chain, &base.chain).unwrap_or(false)
+            && class.cum_work(&chain).ok() == Some(state.cum_work)
+            && class.count(&chain).ok() == Some(state.height)
+            && class.era(&chain).ok() == Some(state.era_ring.era)
+            && class.ledger(&chain).ok() == Some(state.digest());
+        if !agrees
             || workers.era_length_blocks != params.era_len
             || state.weight_registry_root != base.state.weight_registry_root
         {
             return Err(SpinedError::Malformed(
-                "DPWT and spine snapshot state are desynchronized",
+                "chain cell and spine snapshot state are desynchronized",
             ));
         }
         let tip_hash = d.arr()?;
-        if tip_hash != tip_digest_from(&dpwt_chain.tip_hash, &state) {
+        if class.spine_tip_of(&chain).ok() != Some(tip_hash) {
             return Err(SpinedError::Malformed("snapshot tip digest"));
         }
         let proof_policy = match d.u8()? {
@@ -432,7 +440,7 @@ impl<A: CallAuthenticator + Clone, F: FloorChecker + Clone> LayerlessSpineHost<A
             tct,
             nullifier_validator,
             prover_nft_mirror: Some(nft_tree),
-            dpwt_chain,
+            chain,
             workers,
             validator_now_ms: base.validator_now_ms,
             bushel_host,

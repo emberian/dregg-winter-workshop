@@ -16,9 +16,11 @@
 //! The order is `PanZk.Layerless.ChainBlock.prefers`: `prefers_trans` and
 //! `prefers_trichotomous` make it a strict total order on chains with distinct tips.
 //!
-//! [`ForkTracker::produce_at`] is the block producer: it binds a block body's content
-//! commitment into a useful ticket mined on the best tip ([`LpnProducer::mine_useful`]) and takes
-//! the block like any other, returning it with its parent for the other nodes.
+//! [`ForkTracker::produce_at`] is the block producer: it asks the best tip's chain cell for the
+//! template that binds a block body's content through the job's sigma
+//! ([`LayerlessSpineHost::template_for`]), mines a useful ticket at it
+//! ([`LpnProducer::mine_useful`]) and takes the block like any other, returning it with its
+//! parent for the other nodes.
 
 use std::collections::BTreeMap;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -64,7 +66,7 @@ pub enum ForkError {
 /// Why [`ForkTracker::produce_at`] made no block.
 #[derive(Debug)]
 pub enum ProduceBlockError {
-    /// The body's content commitment could not be formed on the best tip.
+    /// The ticket's template could not be formed on the best tip.
     Content(SpineError),
     /// No ticket: the job's one pass found no winner, or signing failed.
     Mine(ProduceError),
@@ -205,10 +207,10 @@ impl<A: CallAuthenticator + Clone, F: FloorChecker + Clone> ForkTracker<A, F> {
     ) -> Result<Produced<A::Folded>, ProduceBlockError> {
         let parent = self.best;
         let host = self.best();
-        let content = host.content_commitment_for(&turns, &ephemeral_links).map_err(ProduceBlockError::Content)?;
-        let dpwt = producer
-            .mine_useful(host.dpwt_chain(), job_id, timestamp_ms, &content)
-            .map_err(ProduceBlockError::Mine)?;
+        let template = host
+            .template_for(&producer.miner_id(), Some((job_id, producer.job.a_root())), &turns, &ephemeral_links)
+            .map_err(ProduceBlockError::Content)?;
+        let dpwt = producer.mine_useful(&template, job_id, timestamp_ms).map_err(ProduceBlockError::Mine)?;
         let block = CheckpointBlock { turns, nft_proof, mortal_proofs, ephemeral_links, dpwt, now_ms: validator_now_ms };
         let (applied, outcome) =
             self.accept_block_at(&parent, &block, batch, validator_now_ms).map_err(ProduceBlockError::Fork)?;
