@@ -1485,6 +1485,84 @@ pub fn sign_dpwt_checkpoint(
     })
 }
 
+/// Why [`LpnProducer::mine_useful`] made no checkpoint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProduceError {
+    /// The one pass found no sub-tile under the target: this job buys no ticket at this height.
+    NoWinner,
+    Sign(&'static str),
+}
+
+/// A bonded miner's keys and its LPN job over a registered `PTQ1_0` weight: what a block producer
+/// needs to turn a block's content commitment into a signed useful checkpoint.
+pub struct LpnProducer<'a> {
+    pub chain_id: &'a Digest,
+    pub ed448_sk: &'a Ed448SigningKey,
+    pub mldsa44_sk: &'a MlDsaSigningKey,
+    pub mldsa44_pk: &'a [u8],
+    pub job: &'a LpnJob,
+    pub weight: &'a Ptq1Weight,
+    pub weight_i8: &'a [i8],
+    pub tree: &'a Ptq1WeightTree,
+    pub registry_proof: &'a WeightRegistryProof,
+}
+
+impl LpnProducer<'_> {
+    pub fn miner_pk(&self) -> [u8; PUBLIC_KEY_LEN] {
+        *self.ed448_sk.verifying_key().as_bytes()
+    }
+
+    pub fn miner_id(&self) -> Digest {
+        miner_pk_digest(&self.miner_pk())
+    }
+
+    /// Mine the next block of `chain` as job `job_id`, one pass (`eta = 0`), with the template's
+    /// transaction root binding the job's sigma to `content` (the block's
+    /// `spine_block_content_commitment`), and sign the checkpoint with both keys: the checkpoint
+    /// [`verify_dpwt_checkpoint_block_with_content`] takes for that content.
+    pub fn mine_useful(
+        &self,
+        chain: &ChainState,
+        job_id: u64,
+        timestamp_ms: u64,
+        content: &Digest,
+    ) -> Result<DpwtCheckpointBlock, ProduceError> {
+        let miner_id = self.miner_id();
+        let job_sigma = derive_job_miner_sigma(
+            &chain.tip_hash,
+            chain.next_height(),
+            chain.required_target(),
+            job_id,
+            &self.job.a_root(),
+            &miner_id,
+        );
+        let template = chain.next_template(miner_id, bind_job_sigma_to_content(&job_sigma, content));
+        let mined = mine_block_lpn_cpu_one_pass(
+            &template,
+            timestamp_ms,
+            self.job,
+            self.weight,
+            self.weight_i8,
+            self.tree,
+            DigestMode::TurboShake256,
+        )
+        .ok_or(ProduceError::NoWinner)?;
+        let kind = DpwtTicketKind::UsefulBounty { job_id, payload_digest: self.job.a_root(), miner_pk: self.miner_pk() };
+        let payload = DpwtProofPayload::LpnM31 { block: mined.block, dims: self.job.dims, dm: DigestMode::TurboShake256 };
+        sign_dpwt_checkpoint(
+            self.chain_id,
+            kind,
+            payload,
+            self.tree.record.clone(),
+            self.registry_proof.clone(),
+            self.ed448_sk,
+            self.mldsa44_sk,
+            self.mldsa44_pk,
+        )
+        .map_err(ProduceError::Sign)
+    }
+}
+
 /// **100% Public, Stateless, Committee-Free `DPWT` Checkpoint Verifier.**
 ///
 /// Consensus fork-choice validity and `cum_work` accumulation depend ONLY on public state

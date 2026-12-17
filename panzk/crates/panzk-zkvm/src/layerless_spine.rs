@@ -2972,6 +2972,33 @@ impl<A: CallAuthenticator + Clone, F: FloorChecker + Clone> LayerlessSpineHost<A
         envelope_fee(&self.params, &self.state, bucket)
     }
 
+    /// The content commitment a block of `turns` and `links` on this host must bind into its
+    /// ticket's template (`spine_block_content_commitment` of the turns root, the nullifier root
+    /// after the block's eternal nullifiers and the fee its turns burn): what a producer mines
+    /// against and [`Self::apply_checkpoint_block_at`] recomputes. Needs the prover-side
+    /// nullifier tree when the block inserts eternal nullifiers.
+    pub fn content_commitment_for(
+        &self,
+        turns: &[TurnEnvelope<A::Folded>],
+        links: &[EphemeralLink],
+    ) -> Result<Digest32, SpineError> {
+        let fee_burned = turns
+            .iter()
+            .try_fold(0u64, |acc, turn| acc.checked_add(self.current_fee(turn.bucket)))
+            .ok_or(SpineError::BurnedFeeOverflow)?;
+        let mut nfs = cut_eliminate_batch(turns, links)?.eternal_nfs;
+        nfs.sort_by(cmp_digest50);
+        let post_nft_root = if nfs.is_empty() {
+            self.state.nft_root
+        } else {
+            let tree = self.prover_nft_mirror.as_ref().ok_or(SpineError::NftBatchRejected(
+                "a stateless host cannot preview an eternal nullifier insertion".into(),
+            ))?;
+            tree.clone().apply_batch(&nfs)?.post_root
+        };
+        Ok(spine_block_content_commitment(&canonical_spine_turns_root(turns, links), &post_nft_root, fee_burned))
+    }
+
     /// Fork-choice comparison: returns `true` iff `candidate` beats `self` strictly by ASERT
     /// `cum_work` (breaking ties by smaller `tip_hash`). [`crate::spine_forks::ForkTracker`]
     /// applies it to every block it accepts.
@@ -4043,7 +4070,7 @@ mod tests {
     use dark_pouw::bonsai_ternary_pouw::IntWeight;
     use dark_pouw::chain::{
         DpwtProofPayload, DpwtTicketKind, WeightRegistry, WeightRegistryProof,
-        bind_job_sigma_to_content, derive_job_miner_sigma, mine_block_lpn_cpu_one_pass, miner_pk_digest,
+        LpnProducer, derive_job_miner_sigma, mine_block_lpn_cpu_one_pass, miner_pk_digest,
         sign_dpwt_checkpoint,
     };
     use dark_pouw::lpn_pouw::LpnJob;
@@ -4206,49 +4233,31 @@ mod tests {
         timestamp_ms: u64,
         content_commitment: &Digest32,
     ) -> DpwtCheckpointBlock {
-        let next_h = chain.next_height();
-        let job_sigma = derive_job_miner_sigma(
-            &chain.tip_hash,
-            next_h,
-            chain.required_target(),
-            job_id,
-            &fx.job.a_root(),
-            &miner_id,
-        );
-        let tx_root = bind_job_sigma_to_content(&job_sigma, content_commitment);
-        let tmpl = chain.next_template(miner_id, tx_root);
-        let mined = mine_block_lpn_cpu_one_pass(
-            &tmpl,
-            timestamp_ms,
-            &fx.job,
-            &fx.ptq,
-            &fx.iw.w,
-            &fx.wtree,
-            DigestMode::TurboShake256,
-        )
-        .expect("1-pass content-bound DPWT tile winner under test target");
-        let kind = DpwtTicketKind::UsefulBounty {
-            job_id,
-            payload_digest: fx.job.a_root(),
-            miner_pk: pk,
-        };
-        let payload = DpwtProofPayload::LpnM31 {
-            block: mined.block,
-            dims: fx.dims,
-            dm: DigestMode::TurboShake256,
-        };
-        let (pq_pk, pq_sk) = fx.pq_for(&pk);
-        sign_dpwt_checkpoint(
-            &fx.chain_id,
-            kind,
-            payload,
-            fx.wtree.record.clone(),
-            fx.w_proof.clone(),
-            sk,
-            pq_sk,
-            pq_pk,
-        )
-        .expect("ML-DSA-44 signing")
+        let producer = fixture_producer(fx, sk, &pk);
+        assert_eq!(producer.miner_id(), miner_id);
+        producer
+            .mine_useful(chain, job_id, timestamp_ms, content_commitment)
+            .expect("1-pass content-bound DPWT tile winner under test target")
+    }
+
+    /// The fixture's job and weight mined by the bonded key `sk`.
+    fn fixture_producer<'a>(
+        fx: &'a DpwtFixture,
+        sk: &'a Ed448SigningKey,
+        pk: &[u8; PUBLIC_KEY_LEN],
+    ) -> LpnProducer<'a> {
+        let (pq_pk, pq_sk) = fx.pq_for(pk);
+        LpnProducer {
+            chain_id: &fx.chain_id,
+            ed448_sk: sk,
+            mldsa44_sk: pq_sk,
+            mldsa44_pk: pq_pk,
+            job: &fx.job,
+            weight: &fx.ptq,
+            weight_i8: &fx.iw.w,
+            tree: &fx.wtree,
+            registry_proof: &fx.w_proof,
+        }
     }
 
     /// Content commitment of a block candidate, using the host's current eternal NFT state. The
@@ -4258,21 +4267,7 @@ mod tests {
         turns: &[TurnEnvelope<A::Folded>],
         links: &[EphemeralLink],
     ) -> Digest32 {
-        let fee_burned = turns
-            .iter()
-            .try_fold(0u64, |acc, turn| acc.checked_add(host.current_fee(turn.bucket)))
-            .unwrap();
-        let cut = cut_eliminate_batch(turns, links).unwrap();
-        let mut nfs = cut.eternal_nfs;
-        nfs.sort_by(cmp_digest50);
-        let post_nft_root = if nfs.is_empty() {
-            host.state().nft_root
-        } else {
-            let mut preview = host.nft_tree().clone();
-            preview.apply_batch(&nfs).unwrap().post_root
-        };
-        let turns_root = canonical_spine_turns_root(turns, links);
-        spine_block_content_commitment(&turns_root, &post_nft_root, fee_burned)
+        host.content_commitment_for(turns, links).unwrap()
     }
 
     /// The chain of every fixture, and so the host id the object host's principals tag for.
@@ -5547,6 +5542,93 @@ mod tests {
         );
         assert!(attacker.prefers_fork(&honest), "prefers_fork must switch from longer low-work fork to honest fork");
         assert!(!honest.prefers_fork(&attacker), "prefers_fork must reject longer timestamp-jumped fork");
+    }
+
+    /// Three nodes from one genesis, each a [`crate::spine_forks::ForkTracker`] with its own
+    /// bonded miner. Apart, nodes 0 and 1 each mine height 0 and node 1 extends its own block;
+    /// then every node takes every block in its own order. All three end on the same tip, the
+    /// chain with the most cumulative work, and node 0 moved off its own branch exactly once.
+    /// Node 2 then mines on that tip and the others extend.
+    #[test]
+    fn three_nodes_agree_on_the_heaviest_chain_by_cumulative_work() {
+        use crate::spine_forks::{ForkError, ForkOutcome, ForkTracker, Produced};
+        type Node = ForkTracker<MacKeyring, TestFloor>;
+        type Made = Produced<<MacKeyring as CallAuthenticator>::Folded>;
+
+        let fx = make_dpwt_fixture(0x3C4A_1E55);
+        let sk_third = Ed448SigningKey::from_seed([0x33; SECRET_KEY_LEN]);
+        let pk_third = *sk_third.verifying_key().as_bytes();
+        let pq_third = ml_dsa_keygen_from_seed(MlDsaLevel::MlDsa44, &[0x33; 32]);
+        let params = make_spine_params();
+        let (bushel_host, _) = make_bushel_host_with_tab();
+        let mut workers = BondedWorkerSet::new(params.era_len, 100);
+        workers.register_genesis_worker(fx.pk_gen, &fx.pq_gen.0, 200).unwrap();
+        workers.register_genesis_worker(fx.pk_eph, &fx.pq_eph.0, 200).unwrap();
+        workers.register_genesis_worker(pk_third, &pq_third.0, 200).unwrap();
+        let asert = AsertParams::new(1_000, 4_000, 1, u64::MAX);
+        let genesis =
+            LayerlessSpineHost::new(fx.chain_id, params, fx.registry.root(), u64::MAX / 2, 1_000, asert, workers, bushel_host)
+                .unwrap();
+        let producers = [
+            fixture_producer(&fx, &fx.sk_gen, &fx.pk_gen),
+            fixture_producer(&fx, &fx.sk_eph, &fx.pk_eph),
+            LpnProducer {
+                chain_id: &fx.chain_id,
+                ed448_sk: &sk_third,
+                mldsa44_sk: &pq_third.1,
+                mldsa44_pk: &pq_third.0,
+                job: &fx.job,
+                weight: &fx.ptq,
+                weight_i8: &fx.iw.w,
+                tree: &fx.wtree,
+                registry_proof: &fx.w_proof,
+            },
+        ];
+        let mut nodes: Vec<Node> = (0..3).map(|_| ForkTracker::new(genesis.clone(), 8)).collect();
+        let produce = |node: &mut Node, who: usize, job_id: u64, t: u64| -> Made {
+            node.produce_at(&producers[who], job_id, t, t + 500, Vec::new(), NftBatchProof::Empty, Vec::new(), Vec::new(), None)
+                .expect("an empty block with a useful ticket")
+        };
+        let deliver = |node: &mut Node, made: &Made, now: u64| {
+            node.accept_block_at(&made.parent, &made.block, None, now).map(|(_, outcome)| outcome)
+        };
+
+        // Apart.
+        let a1 = produce(&mut nodes[0], 0, 1, 1_200);
+        let b1 = produce(&mut nodes[1], 1, 2, 1_400);
+        let b2 = produce(&mut nodes[1], 1, 3, 2_400);
+        for made in [&a1, &b1, &b2] {
+            assert_eq!(made.outcome, ForkOutcome::Extended);
+        }
+        assert_eq!(b2.parent, b1.applied.tip_hash);
+        assert_eq!(a1.applied.cum_work, b1.applied.cum_work, "same target, same work at height 0");
+        assert!(b2.applied.cum_work > a1.applied.cum_work);
+        assert!(matches!(deliver(&mut nodes[2], &b2, 3_000), Err(ForkError::UnknownParent)));
+
+        // Together, each node in its own order.
+        let moved: Vec<ForkOutcome> = [&b1, &b2].into_iter().map(|m| deliver(&mut nodes[0], m, 3_000).unwrap()).collect();
+        deliver(&mut nodes[1], &a1, 3_000).unwrap();
+        for made in [&b1, &a1, &b2] {
+            deliver(&mut nodes[2], made, 3_000).unwrap();
+        }
+        assert!(matches!(deliver(&mut nodes[2], &a1, 3_000), Err(ForkError::Duplicate)));
+        assert_eq!(moved.iter().filter(|o| matches!(o, ForkOutcome::Reorg { depth: 1, .. })).count(), 1);
+        for node in &nodes {
+            assert_eq!(node.best_tip(), b2.applied.tip_hash);
+            assert_eq!(node.best().state().cum_work, b2.applied.cum_work);
+            assert_eq!(node.best().state().height, 2);
+        }
+
+        // Node 2 mines on the agreed tip; the others extend.
+        let c3 = produce(&mut nodes[2], 2, 4, 3_400);
+        assert_eq!((c3.parent, &c3.outcome), (b2.applied.tip_hash, &ForkOutcome::Extended));
+        for node in nodes.iter_mut().take(2) {
+            assert_eq!(deliver(node, &c3, 4_000).unwrap(), ForkOutcome::Extended);
+        }
+        for node in &nodes {
+            assert_eq!(node.best_tip(), c3.applied.tip_hash);
+            assert_eq!(node.best().state().cum_work, c3.applied.cum_work);
+        }
     }
 
     #[test]

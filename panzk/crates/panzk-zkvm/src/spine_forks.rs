@@ -12,6 +12,13 @@
 //! in order from the common ancestor's host, the same replay a node starting from that ancestor
 //! would do. Blocks deeper than `max_depth` below the best tip are final: the best chain's host
 //! at that depth becomes the new root and every branch not descending from it is dropped.
+//!
+//! The order is `PanZk.Layerless.ChainBlock.prefers`: `prefers_trans` and
+//! `prefers_trichotomous` make it a strict total order on chains with distinct tips.
+//!
+//! [`ForkTracker::produce_at`] is the block producer: it binds a block body's content
+//! commitment into a useful ticket mined on the best tip ([`LpnProducer::mine_useful`]) and takes
+//! the block like any other, returning it with its parent for the other nodes.
 
 use std::collections::BTreeMap;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -19,7 +26,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use dsig_slab::slab_circuit::SlabBatchProof;
 
 use crate::bushel_host::{CallAuthenticator, FloorChecker};
-use crate::layerless_spine::{AppliedCheckpoint, CheckpointBlock, LayerlessSpineHost, SpineError, prefers_fork};
+use dark_pouw::chain::{LpnProducer, ProduceError};
+
+use crate::layerless_spine::{
+    AppliedCheckpoint, CheckpointBlock, EphemeralLink, LayerlessSpineHost, MortalBucketBatchProof, NftBatchProof,
+    SpineError, TurnEnvelope, prefers_fork,
+};
 use crate::sorted_gap_nft::Digest50;
 
 /// How an accepted block moved the best tip.
@@ -47,6 +59,26 @@ pub enum ForkError {
     Duplicate,
     /// The parent's host refused the block.
     Rejected(SpineError),
+}
+
+/// Why [`ForkTracker::produce_at`] made no block.
+#[derive(Debug)]
+pub enum ProduceBlockError {
+    /// The body's content commitment could not be formed on the best tip.
+    Content(SpineError),
+    /// No ticket: the job's one pass found no winner, or signing failed.
+    Mine(ProduceError),
+    /// The tracker refused the block it produced.
+    Fork(ForkError),
+}
+
+/// A block a node produced: its parent tip, the block for the other nodes, and how it moved the
+/// producer's own best tip.
+pub struct Produced<P> {
+    pub parent: Digest50,
+    pub block: CheckpointBlock<P>,
+    pub applied: AppliedCheckpoint,
+    pub outcome: ForkOutcome,
 }
 
 struct ForkNode<A: CallAuthenticator + Clone, F: FloorChecker + Clone> {
@@ -152,6 +184,35 @@ impl<A: CallAuthenticator + Clone, F: FloorChecker + Clone> ForkTracker<A, F> {
             self.finalize();
         }
         Ok((applied, outcome))
+    }
+
+    /// Produce the next block on the best tip: the body (`turns`, its nullifier and mortal batch
+    /// proofs, its ephemeral links, and the shared turn proof if it batches turns) with a useful
+    /// ticket of `producer` for job `job_id` at `timestamp_ms` whose template binds the body's
+    /// content commitment, then take it at `validator_now_ms`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn produce_at(
+        &mut self,
+        producer: &LpnProducer<'_>,
+        job_id: u64,
+        timestamp_ms: u64,
+        validator_now_ms: u64,
+        turns: Vec<TurnEnvelope<A::Folded>>,
+        nft_proof: NftBatchProof,
+        mortal_proofs: Vec<MortalBucketBatchProof>,
+        ephemeral_links: Vec<EphemeralLink>,
+        batch: Option<&SlabBatchProof>,
+    ) -> Result<Produced<A::Folded>, ProduceBlockError> {
+        let parent = self.best;
+        let host = self.best();
+        let content = host.content_commitment_for(&turns, &ephemeral_links).map_err(ProduceBlockError::Content)?;
+        let dpwt = producer
+            .mine_useful(host.dpwt_chain(), job_id, timestamp_ms, &content)
+            .map_err(ProduceBlockError::Mine)?;
+        let block = CheckpointBlock { turns, nft_proof, mortal_proofs, ephemeral_links, dpwt, now_ms: validator_now_ms };
+        let (applied, outcome) =
+            self.accept_block_at(&parent, &block, batch, validator_now_ms).map_err(ProduceBlockError::Fork)?;
+        Ok(Produced { parent, block, applied, outcome })
     }
 
     fn height(&self, tip: &Digest50) -> u64 {
