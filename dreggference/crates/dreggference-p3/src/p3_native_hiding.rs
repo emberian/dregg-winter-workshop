@@ -627,9 +627,191 @@ fn upper_kernel(
     Ok((vectors, parts, entropy, ws[0].0))
 }
 
+// GF(2) reduced echelon form of `rows` (bit c of a row is column c), with
+// pivots taken in the order `order` lists the columns. Returns the pivot
+// column of each leading row.
+fn binary_reduce(rows: &mut [Vec<u64>], order: &[usize]) -> Vec<usize> {
+    let bit = |r: &[u64], c: usize| r[c / 64] >> (c % 64) & 1 == 1;
+    let mut piv = Vec::new();
+    for &c in order {
+        let k = piv.len();
+        let Some(s) = (k..rows.len()).find(|&i| bit(&rows[i], c)) else {
+            continue;
+        };
+        rows.swap(k, s);
+        let p = rows[k].clone();
+        for (i, r) in rows.iter_mut().enumerate() {
+            if i != k && bit(r, c) {
+                for (x, y) in r.iter_mut().zip(&p) {
+                    *x ^= y
+                }
+            }
+        }
+        piv.push(c);
+    }
+    piv
+}
+
+/// Kernel vectors for any layout, as vectors over the columns of
+/// `restricted`, with their parts. A column is costly when it is the pair of
+/// a logical block with a nonzero cell; the others (free blocks, the pairs of
+/// free logical blocks, upper pairs) add nothing to a correction row. The
+/// 192 switching rows are binary on every column: their binary kernel has a
+/// generator for each non-pivot column (pivots taken on the costless columns
+/// first, then on the costly ones from the last down). The generators with no
+/// costly column are free; of the costly ones the screen takes the lowest
+/// `k`. The other high rows (out-of-domain answers, query positions) are over
+/// K: the kernel vectors are the K-combinations of the taken generators those
+/// rows annihilate, solved on the free generators first. Every vector then
+/// takes one part per costly generator, shared by all vectors: `k` is at least
+/// `LINES`, the field lines the word rounds above the low block need, and at
+/// least the rows the free generators leave plus the vectors. With a
+/// word-free upper half the free generators are the upper columns and this is
+/// `upper_kernel` with parts shared across the vectors; with free blocks
+/// inside the logical table, as S03 has, the free generators may be none and
+/// the costly ones answer every K-row.
+#[allow(clippy::type_complexity)]
+fn shared_kernel(
+    shape: &Shape,
+    restricted: &[Vec<K>],
+    free: &[usize],
+) -> Result<(Vec<Vec<K>>, Vec<Vec<Part>>, Vec<K>, usize), Error> {
+    const SWITCHING: usize = 192;
+    const LINES: usize = 18;
+    let logical = shape.words >> shape.low;
+    let width = restricted[0].len();
+    let costly = |c: usize| c < logical && !free.contains(&c);
+    let words = width.div_ceil(64);
+    let mut rows: Vec<Vec<u64>> = restricted[..SWITCHING]
+        .iter()
+        .map(|r| {
+            let mut b = vec![0u64; words];
+            for (c, x) in r.iter().enumerate() {
+                if *x == J {
+                    b[c / 64] |= 1 << (c % 64);
+                } else if *x != O {
+                    return None;
+                }
+            }
+            Some(b)
+        })
+        .collect::<Option<_>>()
+        .ok_or(Error::HighRank)?;
+    let order: Vec<usize> = (0..width)
+        .filter(|&c| !costly(c))
+        .chain((0..width).rev().filter(|&c| costly(c)))
+        .collect();
+    let piv = binary_reduce(&mut rows, &order);
+    let bit = |r: &[u64], c: usize| r[c / 64] >> (c % 64) & 1 == 1;
+    let generator = |f: usize| {
+        let mut g = vec![false; width];
+        g[f] = true;
+        for (&p, r) in piv.iter().zip(&rows) {
+            g[p] = bit(r, f);
+        }
+        g
+    };
+    let open: Vec<usize> = (0..width).filter(|c| !piv.contains(c)).collect();
+    let mut gens: Vec<Vec<bool>> = Vec::new();
+    let mut takes: Vec<Vec<bool>> = Vec::new();
+    for &f in &open {
+        let g = generator(f);
+        if (0..width).any(|c| g[c] && costly(c)) {
+            takes.push(g);
+        } else {
+            gens.push(g);
+        }
+    }
+    let r = restricted.len() - SWITCHING;
+    let k = LINES.max(r.saturating_sub(gens.len()) + shape.vectors) + 2;
+    if takes.len() < k {
+        return Err(Error::HighRank);
+    }
+    takes.truncate(k);
+    let costless = gens.len();
+    gens.extend(takes);
+    // The K-rows on the generators, free generators first.
+    let mut a: Vec<Vec<K>> = restricted[SWITCHING..]
+        .iter()
+        .map(|row| {
+            gens.iter()
+                .map(|g| row.iter().zip(g).fold(O, |s, (&x, &b)| if b { s + x } else { s }))
+                .collect()
+        })
+        .collect();
+    let apiv = if a.is_empty() { vec![] } else { reduce(&mut a) };
+    let null = |j: usize| -> Vec<K> {
+        if a.is_empty() {
+            let mut e = vec![O; gens.len()];
+            e[j] = J;
+            e
+        } else {
+            kernel_row(&a, &apiv, j)
+        }
+    };
+    let costly_open: Vec<usize> = (costless..gens.len()).filter(|j| !apiv.contains(j)).collect();
+    if costly_open.len() < shape.vectors {
+        return Err(Error::HighRank);
+    }
+    let c = constants(shape.vectors * costly_open.len() + gens.len());
+    let flat = |t: &[K]| {
+        let mut x = vec![O; width];
+        for (g, &w) in gens.iter().zip(t) {
+            if w != O {
+                for (y, &b) in x.iter_mut().zip(g) {
+                    if b {
+                        *y += w
+                    }
+                }
+            }
+        }
+        x
+    };
+    let mut columns = Vec::new();
+    let mut parts = Vec::new();
+    for v in 0..shape.vectors {
+        let mut t = vec![O; gens.len()];
+        for (&j, &w) in costly_open.iter().zip(&c[v * costly_open.len()..]) {
+            for (x, y) in t.iter_mut().zip(null(j)) {
+                *x += w * y;
+            }
+        }
+        columns.push(flat(&t));
+        parts.push(
+            gens[costless..]
+                .iter()
+                .zip(&t[costless..])
+                .filter(|(_, w)| **w != O)
+                .map(|(g, &w)| Part {
+                    a: w,
+                    b: w,
+                    blocks: (0..logical).filter(|&b| g[b] && costly(b)).collect(),
+                })
+                .collect(),
+        );
+    }
+    let mut t = vec![O; gens.len()];
+    let rest = &c[shape.vectors * costly_open.len()..];
+    for (j, &w) in (0..gens.len()).filter(|j| !apiv.contains(j)).zip(rest) {
+        for (x, y) in t.iter_mut().zip(null(j)) {
+            *x += w * y;
+        }
+    }
+    let entropy = flat(&t);
+    let column = (0..width).find(|&c| gens[costless][c] && costly(c)).unwrap_or(0);
+    Ok((columns, parts, entropy, column))
+}
+
 /// The kernel vectors the screen takes at one tape. `free` lists the free
 /// blocks in the order of the columns after the `half` share pairs.
-pub(crate) fn kernel(shape: &Shape, high: &[Vec<K>], free: &[usize]) -> Result<Kernel, Error> {
+/// With `shared`, the construction `shared_kernel`, which a measurement runs
+/// beside the deployed one at both relations' tapes.
+pub(crate) fn kernel_with(
+    shape: &Shape,
+    high: &[Vec<K>],
+    free: &[usize],
+    shared: bool,
+) -> Result<Kernel, Error> {
     let half = shape.half();
     // For the high recovery, arbitrary S blocks give columns
     // i XOR (i+half). X yields a further column i only for entirely
@@ -648,7 +830,9 @@ pub(crate) fn kernel(shape: &Shape, high: &[Vec<K>], free: &[usize]) -> Result<K
     if piv.len() != matrix.len() {
         return Err(Error::HighRank);
     }
-    let (columns, parts, entropy, column) = if shape.table > shape.words {
+    let (columns, parts, entropy, column) = if shared {
+        shared_kernel(shape, &restricted, free)?
+    } else if shape.table > shape.words {
         upper_kernel(shape, &restricted)?
     } else {
         let chosen = kernel_columns(&piv, free, half, matrix[0].len(), shape.vectors);
@@ -1026,38 +1210,7 @@ fn binary_rank(rows: &mut [Col], width: usize) -> usize {
 // This checks individual row entropy, not a random-oracle reduction.
 fn test_extra(d: &[K], selected: &[u32], depth: usize) -> Result<(), Error> {
     let n = 1usize << depth;
-    #[cfg(p3_cosets)]
-    let mut table = {
-        use p3_binary_dft::{AdditiveNtt, LchNtt};
-        use p3_matrix::dense::RowMajorMatrix;
-        let message = RowMajorMatrix::new_col(d.to_vec());
-        assert!(d.len().is_power_of_two() && d.len() <= n);
-        LchNtt::<K>::default()
-            .ntt_batch_borrowed(message.as_view(), depth - d.len().ilog2() as usize)
-            .values
-    };
-    #[cfg(not(p3_cosets))]
-    let mut table = {
-        let mut table = vec![O; n];
-        table[..d.len()].copy_from_slice(d);
-        let mut x = vec![O; n];
-        for i in 1..n {
-            x[i] = x[i & (i - 1)] + K::cantor_basis(i.trailing_zeros() as usize);
-        }
-        for k in (0..depth).rev() {
-            let step = 1usize << k;
-            for j in (0..n).step_by(step * 2) {
-                let r = x[j >> k];
-                for i in j..j + step {
-                    let b = table[i + step];
-                    table[i] += b * r;
-                    let a = table[i];
-                    table[i + step] += a;
-                }
-            }
-        }
-        table
-    };
+    let mut table = evaluations(d, depth);
     let mut known = vec![false; n];
     for &i in selected {
         known[i as usize] = true;
@@ -1081,6 +1234,43 @@ fn test_extra(d: &[K], selected: &[u32], depth: usize) -> Result<(), Error> {
         return Err(Error::RepeatedScale);
     }
     Ok(())
+}
+
+// D's evaluations at the first `2^depth` positions of the Cantor domain.
+fn evaluations(d: &[K], depth: usize) -> Vec<K> {
+    let n = 1usize << depth;
+    #[cfg(p3_cosets)]
+    {
+        use p3_binary_dft::{AdditiveNtt, LchNtt};
+        use p3_matrix::dense::RowMajorMatrix;
+        let message = RowMajorMatrix::new_col(d.to_vec());
+        assert!(d.len().is_power_of_two() && d.len() <= n);
+        LchNtt::<K>::default()
+            .ntt_batch_borrowed(message.as_view(), depth - d.len().ilog2() as usize)
+            .values
+    }
+    #[cfg(not(p3_cosets))]
+    {
+        let mut table = vec![O; n];
+        table[..d.len()].copy_from_slice(d);
+        let mut x = vec![O; n];
+        for i in 1..n {
+            x[i] = x[i & (i - 1)] + K::cantor_basis(i.trailing_zeros() as usize);
+        }
+        for k in (0..depth).rev() {
+            let step = 1usize << k;
+            for j in (0..n).step_by(step * 2) {
+                let r = x[j >> k];
+                for i in j..j + step {
+                    let b = table[i + step];
+                    table[i] += b * r;
+                    let a = table[i];
+                    table[i + step] += a;
+                }
+            }
+        }
+        table
+    }
 }
 #[derive(Debug, PartialEq, Eq)]
 pub enum Error {
@@ -1114,6 +1304,8 @@ pub struct Report {
     pub wire_rank: usize,
     pub vector: usize,
     pub high_positions: usize,
+    /// Parts summed over the kernel vectors: one cell sum per lane each.
+    pub parts: usize,
 }
 
 /// The screen at one tape: `forms` are the relation's gate sides and `used`
@@ -1121,8 +1313,19 @@ pub struct Report {
 pub(crate) fn rank(
     shape: &Shape,
     forms: Forms,
+    used: Vec<bool>,
+    tape: &Tape,
+) -> Result<Report, Error> {
+    rank_with(shape, forms, used, tape, false)
+}
+
+/// `rank`, or with `shared` the same screen over `shared_kernel`'s vectors.
+pub(crate) fn rank_with(
+    shape: &Shape,
+    forms: Forms,
     mut used: Vec<bool>,
     tape: &Tape,
+    shared: bool,
 ) -> Result<Report, Error> {
     let block = shape.block();
     used.resize(shape.table, false);
@@ -1168,7 +1371,7 @@ pub(crate) fn rank(
         return Err(Error::LowRank);
     }
     crate::clock::mark("screen: low side");
-    let kernel = kernel(shape, &high, &free)?;
+    let kernel = kernel_with(shape, &high, &free, shared)?;
     crate::clock::mark("screen: kernel vectors");
     let sparse = wire_coefficients(shape, forms, m);
     let words = shape.word_vars();
@@ -1198,7 +1401,25 @@ pub(crate) fn rank(
         wire_rank,
         vector: kernel.column,
         high_positions: 1 << tape.depth,
+        parts: kernel.parts.iter().map(Vec::len).sum(),
     })
+}
+
+/// For each block of `2^low` words, the rank over K of a `low`-fold at
+/// `coins` restricted to the block's words that `used` does not mark: the
+/// screen's low side needs 3 in every block.
+#[cfg(test)]
+pub(crate) fn low_ranks(used: &[bool], low: usize, coins: &[F]) -> Vec<usize> {
+    let rows = expand(&eq(&coins[..low]));
+    used.chunks_exact(1 << low)
+        .map(|b| {
+            let mut a: Vec<Vec<K>> = rows
+                .iter()
+                .map(|w| w.iter().zip(b).filter(|(_, u)| !**u).map(|(&x, _)| x).collect())
+                .collect();
+            if a[0].is_empty() { 0 } else { reduce(&mut a).len() }
+        })
+        .collect()
 }
 
 /// The high side of the screen at one tape, row group by row group: for the
@@ -1848,7 +2069,7 @@ pub(crate) mod measured {
             for j in 0..s.fields() {
                 target[3 * j..3 * j + 3].copy_from_slice(&to_bits(current[j] + view.wire[j]));
             }
-            let super::Kernel { vectors, parts, .. } = super::kernel(s, &h, &free).unwrap();
+            let super::Kernel { vectors, parts, .. } = super::kernel_with(s, &h, &free, false).unwrap();
             assert_eq!(vectors.len(), s.vectors);
             let forms = |emit: &mut dyn FnMut(usize, usize, &[Term])| self.paths.forms(emit);
             let sparse = wire_coefficients(s, &forms, &self.meta);
@@ -2163,6 +2384,87 @@ mod tests {
                 tape: pcs::coins(&opening.trace, before),
             },
             table: sample.table,
+        }
+    }
+
+    /// The screen over `shared_kernel` beside the deployed one at S03 tapes
+    /// (free blocks 196 to 253 inside the logical table): each one's report,
+    /// with its parts, and its time.
+    #[test]
+    #[ignore = "a measurement over 8 S03 proofs"]
+    fn s03_shared_kernel_beside_the_deployed_one() {
+        let plan = Plan::parse(PLAN).unwrap();
+        let forms = |emit: &mut dyn FnMut(usize, usize, &[Term])| {
+            plan.forms(&[0; 44], |i, side, _, terms| emit(i, side, terms))
+        };
+        let (statement, _, words) = super::super::sample_transfer().build_quarter_trace().unwrap();
+        let public: [u8; 352] = statement.fields().concat().try_into().unwrap();
+        let mut passed = [0; 2];
+        for seed in 0..8u8 {
+            // The deployed prover runs the deployed screen and keeps no
+            // packet it refuses.
+            let proof = match super::super::prove(&words, &public, &[150 + seed; 32]) {
+                Ok(proof) => proof,
+                Err(why) => {
+                    eprintln!("S03 seed {seed}: the prover refused: {why}");
+                    continue;
+                }
+            };
+            let (m, d, i, n0, n1) =
+                transcript(PLAN, &program(), &public, &proof, RATE, true).unwrap();
+            let tape = s03_tape(m, &d, &i, n0, n1);
+            for shared in [false, true] {
+                crate::clock::phases();
+                crate::clock::mark("start");
+                let report = rank_with(&S03, &forms, plan.used_words(), &tape, shared);
+                crate::clock::mark("screen: done");
+                let phases = crate::clock::phases();
+                let total: f64 = phases.iter().map(|p| p.1).sum();
+                let rows: f64 = phases
+                    .iter()
+                    .filter(|p| p.0.contains("make_rows") || p.0.contains("word responses"))
+                    .map(|p| p.1)
+                    .sum();
+                eprintln!(
+                    "S03 seed {seed} shared {shared}: {report:?}, screen {total:.1} ms, rows {rows:.1} ms"
+                );
+                passed[shared as usize] += report.is_ok() as usize;
+            }
+        }
+        eprintln!("S03 screens passed over 8 seeds: deployed {}, shared {}", passed[0], passed[1]);
+    }
+
+    /// Where a share-pair part vanishes, `2^(h-1)` to `2^h` of the domain
+    /// with `h` high variables, only free blocks reach. A free block `g`
+    /// alone evaluates there to `X_g`: for ExitP over 2^14 words at first
+    /// folds of 6 (9 high variables, 17-bit indices) and of 5 (10 and 18),
+    /// count the blocks whose `X_g` is nonzero and never repeated there.
+    #[test]
+    fn free_blocks_on_the_coset_where_pairs_vanish() {
+        for (h, depth, names) in [(9usize, 17usize, &[249usize, 251][..]), (10, 18, &[][..])] {
+            let n = 1 << h;
+            let fine = |g: usize| {
+                let mut d = vec![O; n];
+                d[g] = J;
+                let mut v = evaluations(&d, depth)[n / 2..n].to_vec();
+                if v.contains(&O) {
+                    return false;
+                }
+                v.sort_unstable_by_key(|x| x.to_bits());
+                v.windows(2).all(|w| w[0] != w[1])
+            };
+            let good: Vec<usize> = (0..n / 2).filter(|&g| fine(g)).collect();
+            let odd = (0..n / 2).filter(|g| g % 2 == 1).count();
+            eprintln!(
+                "{h} high variables: {} of {} blocks below {} injective and nonzero there ({} of {odd} odd, none even: {}); {:?}",
+                good.len(),
+                n / 2,
+                n / 2,
+                good.iter().filter(|g| *g % 2 == 1).count(),
+                good.iter().all(|g| g % 2 == 1),
+                names.iter().map(|&g| (g, fine(g))).collect::<Vec<_>>()
+            );
+            assert!(names.iter().all(|&g| fine(g)));
         }
     }
 
