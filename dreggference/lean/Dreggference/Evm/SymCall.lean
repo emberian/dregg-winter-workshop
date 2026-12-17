@@ -1,7 +1,6 @@
 -- SPDX-License-Identifier: Apache-2.0 OR MIT
 import Jaune
 import Dreggference.Evm.MemoryBytes
-import Dreggference.Evm.FastRun
 
 /-!
 # A message call on a bare machine
@@ -23,9 +22,6 @@ bytes. This module proves the facts about Jaune that make this the instruction o
 * `resume_room`, `resumedState_rel`: resuming the real caller and the bare one gives the same
   world, substate, trail, gas and return data; the real caller's stack is the status word on its
   rest, and its memory is its own with the child's output written to the output range.
-* Compiled code that evaluates `settled` (a `call` node's run in a `#guard` or an executable) runs
-  the table-driven driver: `FastRun`'s `@[csimp]` lemma `Frame.run_eq_runFast` replaces
-  `Frame.run` in every module compiled after this import; the logic is unchanged.
 * `run_spawn`: the caller's `Frame.run` across a spawn is its run from the resumed state, or the
   driver's own end, through `Frame.Run.callRan` and `callDone`; nothing about fuel.
 -/
