@@ -36,10 +36,10 @@ with a primality certificate for each factor and the sixteen cofactor powers eva
 kernel; the Rust test `generator_has_order_2_320_minus_1` repeats the computation.
 
 The error of the reduction itself is `errorNumerator` over `2^320`. Each of its summands is the
-round-by-round bound of one step proved in `Dsig.Spine.IntMulSound.Steps` and
-`Dsig.Spine.IntMulSound.Bits` (root, trees, columns and Frobenius step, forest batching, bit
-batching and gather, mask); `Dsig.Spine.IntMulSound.Compose` chains them into one counted
-statement about the receiver.
+round-by-round bound of one step proved in `Dsig.Spine.IntMulSound.Steps`,
+`Dsig.Spine.IntMulSound.Tree` and `Dsig.Spine.IntMulSound.Bits` (root, the two batched tree
+GKRs, columns and Frobenius step, bit batching with the mask claims and the two gathers);
+`Dsig.Spine.IntMulSound.Compose` chains them into one counted statement about the receiver.
 -/
 import Dsig.Piop.TwistChar2
 import Dsig.BinField.Algebra
@@ -421,25 +421,26 @@ end SumRow
 
 /-! ## The error numerator -/
 
-/-- Challenges of one product-tree GKR of depth `k` over `n` row variables, weighted by degree:
-layer `l` runs `n + l` cubic rounds and one line challenge. -/
-def treeNumerator (n : Nat) : Nat → Nat
+/-- Challenges of `D` layers of a batched tree GKR over `T` trees and `n` row variables,
+weighted by degree: layer `l` draws the batching challenge (`T - 1`: the batched claim has degree
+`T - 1` in it), runs `n + l` cubic rounds and one line challenge. -/
+def batchNumerator (T n : Nat) : Nat → Nat
   | 0 => 0
-  | l + 1 => treeNumerator n l + (3 * (n + l) + 1)
+  | l + 1 => batchNumerator T n l + ((T - 1) + 3 * (n + l) + 1)
 
-/-- The numerator of the reduction's error over `2^320` for `2^n` rows, a segment of `2^m` words,
-a variable-base tree of depth `kb`, `2^κ` base trees of depth `ka`, a linear tree of depth `kc`
-and `K` product terms, summed in protocol order (the step's bound in
-`Dsig.Spine.IntMulSound.Steps` and `Dsig.Spine.IntMulSound.Bits` in brackets): the root point `n`
-(`rootRed_degSum`), the variable-base tree (`treeRed_degSum`), the column batching `kb` and the
-Frobenius sum-check `3 n` (`colRed_degSum`), the forest batching `κ` (`forestBatch_degSum`) and
-the forest over `n + κ` root variables, the linear tree, the bit batching `K + 1` (its target has
-degree `K + 1` in `η`), the six quadratic bit rounds and the `m` quadratic word rounds
-(`bitRed_degSum`), the mask reduction (`maskRed_degSum`). -/
-def errorNumerator (n m ka kb kc κ K : Nat) : Nat :=
-  n + treeNumerator n kb + (kb + 3 * n) + κ + treeNumerator (n + κ) ka + treeNumerator n kc
-    + (K + 1) + 2 * 6 + 2 * m + (1 + 2 * (kb + 9))
+/-- The numerator of the reduction's error over `2^320` for `2^n` rows, `G` row groups, `K`
+products over all groups, a segment of `2^m` words, a mask segment of `2^mm` words, `kb` column
+batching coordinates, and batched tree GKRs of `D0` layers (the variable-base and linear trees
+of every group, `2 G` trees) and `D1` layers (the `K` base trees), summed in protocol order (the
+step's bound in `Dsig.Spine.IntMulSound` in brackets): the root point `n` (`rootRed_degSum`), the
+first batched GKR (`batchTreeRed_degSum`), the column batching `kb` and the Frobenius sum-check
+`3 n` (`colRed_degSum`), the second batched GKR, the bit batching `2 K + 2 G` (its target over
+`2 K + 2 G + 1` claims has that degree in `η`), the six quadratic bit rounds, the `m` and `mm`
+quadratic word rounds of the two gathers (`bitRed_degSum`). -/
+def errorNumerator (n m mm kb G K D0 D1 : Nat) : Nat :=
+  n + batchNumerator (2 * G) n D0 + (kb + 3 * n) + batchNumerator K n D1
+    + (2 * K + 2 * G) + 2 * 6 + 2 * m + 2 * mm
 
-#guard errorNumerator 20 34 8 8 9 0 1 = 2006
+#guard errorNumerator 5 12 12 10 2 32 9 4 = 643
 
 end Dsig.Spine.IntMulExponent

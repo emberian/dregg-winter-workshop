@@ -1,25 +1,27 @@
 /-
 # `Dsig.Spine.IntMulSound.Compose` — the multiplier's receiver as one counted reduction
 
-`Plan.chain` is the receiver of `dsig_slab::intmul::IntMulCo` for a `Plan`, the committed words
-`seg`, the committed mask bits `mbit`, the public mask basis and the generator `g`: the steps of
-`Dsig.Spine.IntMulSound.Steps` and `Dsig.Spine.IntMulSound.Bits` on the tables of
-`Dsig.Spine.IntMulSound.Instance`, in protocol order (root, variable-base tree, columns and
-Frobenius step, forest batching, base forest, linear tree, bit batching and gather, mask), and a
-last receiver step that hands the two evaluation claims to the polynomial commitment: the
-segment's extension at `(θ, ρ_w)` and the mask's at `τ` (`Plan.finalOut`).
+`Plan.chain` is the receiver of `dsig_slab::intmul::IntMulCo` (protocol v3) for a `Plan` (row
+groups over one instance), the committed words `seg`, the committed mask bits `mbit`, the public
+mask basis and the generator `gen`: the steps of `Dsig.Spine.IntMulSound.Steps`,
+`Dsig.Spine.IntMulSound.Tree` and `Dsig.Spine.IntMulSound.Bits` on the tables of
+`Dsig.Spine.IntMulSound.Instance`, in protocol order:
 
-* `Plan.chain_sound`: from "every row of the segment holds" to the two evaluation claims,
-  round by round.
+1. the root (`rootRed`): `r0`, the sent `y0_g` of every group;
+2. the first batched tree GKR from `r0` over `[var_0, lin_0, var_1, lin_1, …]` (`tree0`);
+3. and 4. the columns `ŝ`, `γ`, `Q`, the Frobenius sum-check over the columns of every group
+   (`colRed`), ending in the sent `Âbar_k` and `B_k`;
+5. the second batched tree GKR from `r2` over the base trees of every product (`tree1`), its
+   roots the sent `Âbar_k` (`toTree1`);
+6. and 7. the bit batching of the `2 K + 2 G + 1` claims (`batch`: the base and linear trees'
+   leaf claims, the `B_k`, the mask claims `A_g` and `C`), the split and the two gathers
+   (`bitRed`);
+
+and a last receiver step that hands the two evaluation claims to the polynomial commitment: the
+segment's extension at `(θ, ρ_w)` and the mask segment's at `(θ, ρ_m)` (`Plan.finalOut`).
+
 * `Plan.chain_degSum` (the error budget): the flips sum to
-  `Dsig.Spine.IntMulExponent.errorNumerator n m ka kb kc κ K`.
-* `Plan.chain_count`: **for every prover strategy and every committed segment and mask on which
-  some row `x < count` is not satisfied, the challenge tuples from a duplicate-free `S` on which
-  the receiver accepts and both evaluation claims are true of the committed tables number at most
-  `errorNumerator · |S|^(N - 1)` of the `|S|^N` tuples.**
-* `chain_count_generator`: the same for `GF(2^320)` and the generator `1 + XY` of the Rust, whose
-  order is `Dsig.Spine.IntMulOrder.generator_hasOrder`.
-
+  `Dsig.Spine.IntMulExponent.errorNumerator n m mm kb G K D0 D1`.
 * `Plan.chain_run_public`: the receiver reads no committed data. Two committed segments and
   masks give receivers with the same challenges and the same run (`Red.SameRun`); the committed
   tables enter only the claims.
@@ -41,430 +43,195 @@ open Dsig.BinField (sqIter npow)
 open Dsig.Spine.IntMulExponent (HasOrder errorNumerator)
 open Dsig.Compiler.SlabSum (order)
 
-/-- A tree claim: a point and a value. -/
-abbrev PtC (R : Type) := List R × R
 /-- What the column phase ends in: `((x3, γ), Q)`, `r2`, the sent `Âbar_k` and `B_k`. -/
 abbrev ColC (R : Type) := Ctx4 R × List R × List R
-/-- The claims after the three trees: the forest's leaf claim, the column phase, the linear
-tree's leaf claim. -/
-abbrev LeafC (R : Type) := PtC R × (ColC R × PtC R)
-/-- After the gather: `((y, η), θ)`, `ρ_w`, the segment value. -/
-abbrev BitC (R : Type) := ((LeafC R × R) × List R) × List R × R
-/-- After the mask reduction: `(z, η_m)`, `τ`, the mask value. -/
-abbrev MaskC (R : Type) := (BitC R × R) × List R × R
+/-- The claims after the second batched tree GKR: its state (the base trees' leaf claims) and
+the column phase's. -/
+abbrev LeafC (R : Type) := BT R × ColC R
+/-- After the gathers. -/
+abbrev BitC (R : Type) := ((((LeafC R × R) × List R) × R) × List R × R) × List R × R
 /-- The two evaluation claims: segment value, mask value, segment point, mask point. -/
 abbrev Final (R : Type) := R × R × List R × List R
+
+section Access
+
+variable {R : Type}
+
+/-- The first batched GKR's state (its leaf claims), the columns' context, `γ`, `Q`, `r2` and the
+Frobenius step's sent values, read from the bit batching's context. -/
+def lcX3 (y : LeafC R) : Ctx3 R := y.2.1.1.1
+def lcBt0 (y : LeafC R) : BT R := y.2.1.1.1.1
+def lcGam (y : LeafC R) : List R := y.2.1.1.2
+def lcQ (y : LeafC R) : R := y.2.1.2
+def lcR2 (y : LeafC R) : List R := y.2.2.1
+def lcSent (y : LeafC R) : List R := y.2.2.2
+
+end Access
 
 namespace Plan
 
 section Chain
 
 variable {R : Type} [LawfulIntegralDomain R] [DecidableEq R]
-variable (P : Plan) (seg : Nat → BitVec 64) (g : R) (basis : Nat → R) (mbit : Nat → Bool)
+variable (P : Plan) (seg : Nat → BitVec 64) (gen : R) (basis : Nat → R) (mbit : Nat → Bool)
+
+/-- Column `c`'s row point: the `r1` of its group. -/
+def colRow (x : Ctx3 R) (c : Nat) : List R := r1Of P.n x (P.colOf c).1
+
+/-- `W_c(r2) = eq(γ, c) eq(r1_(g(c))^(2^j_c), r2)`. -/
+def wB (y : LeafC R) (c : Nat) : R :=
+  mul (eqTab (lcGam y) c) (eqPoints ((P.colRow (lcX3 y) c).map fun r => sqIter r (P.jcol c)) (lcR2 y))
+
+/-- Step 6's coefficient of bit `s` of `b_k` of group `g`: `W_(c)(r2)` of its column
+`c = cOff g + col_k + s`. -/
+def coefB (y : LeafC R) (g k s : Nat) : R :=
+  if s < (P.grp g).lb k then P.wB y (P.cOff g + blockOff (P.grp g).lb k + s) else zero
+
+/-- What the linear trees' leaf claims and the first batch's point length carry through the
+column phase. -/
+def carry0 (x : BT R) : Bool :=
+  decide (x.1.length = P.n + P.D0) && (List.range P.G).all fun g =>
+    treeIn (((P.grp g).lin seg gen).leaf P.n) (P.n + (P.grp g).kc) 0 (x.2.2 (2 * g + 1))
+
+/-- The column phase of every group. -/
+def colPhase : Red R (BT R) (ColC R) :=
+  colRed (P.cols seg gen) (maskQ basis mbit) P.n P.kb P.kbg (P.carry0 seg gen)
 
 /-- The sent `B_k` are `bSum`. -/
 def bOK (co : ColC R) : Bool :=
   (List.range P.K).all fun k =>
-    decide (co.2.2.getD (P.K + k) zero = bSum (P.cols seg g) co.1.1.1.1 co.1.1.2 co.2.1 k)
+    decide (co.2.2.getD (P.K + k) zero
+      = bSum (P.cols seg gen) (colPt (P.cols seg gen) P.n co.1.1.1) co.1.1.2 co.2.1 k)
 
-/-- What the forest batching carries besides the product bases. -/
-def okD (x : ColC R × PtC R) : Bool :=
-  (ok4 (P.cols seg g) (P.mask basis mbit).q P.n P.kb x.1.1 && P.bOK seg g x.1)
-    && treeIn ((P.lin seg g).leaf P.n) P.n P.kc x.2
-
-/-- What the linear tree carries of the column phase. -/
+/-- What the second batched GKR carries of the column phase. -/
 def inCO (co : ColC R) : Bool :=
-  (ok4 (P.cols seg g) (P.mask basis mbit).q P.n P.kb co.1 && P.bOK seg g co)
-    && decide (co.2.1.length = P.n)
+  (ok4 (P.cols seg gen) (maskQ basis mbit) P.n P.kb P.kbg (P.carry0 seg gen) co.1
+    && decide (co.2.1.length = P.n)) && P.bOK seg gen co
 
-/-- The lengths of the forest's leaf point, the linear tree's leaf point and `r2`. -/
-def lensY (y : LeafC R) : Bool :=
-  decide (y.1.1.length = P.n + P.κ + P.ka) && decide (y.2.2.1.length = P.n + P.kc)
-    && decide (y.2.1.2.1.length = P.n)
+/-- The second batched GKR's start: the point `r2` and the sent `Âbar_k` as the base trees'
+root claims. -/
+def toTree1 (co : ColC R) (_ : List R) : Option (BT R × ColC R) :=
+  some ((co.2.1, fun k => co.2.2.getD k zero, fun k => (co.2.1, co.2.2.getD k zero)), co)
 
-/-- What the bit batching carries: the lengths and the mask claims. -/
-def okY (y : LeafC R) : Bool :=
-  P.lensY y && ok4 (P.cols seg g) (P.mask basis mbit).q P.n P.kb y.2.1.1
+/-- The segment's runs: global run `ρ` is run `r` of group `g` for `(g, r) = runOf ρ`; `a_k` in
+claim `kOff g + k` at the point `r3` of its base tree's leaf claim, `b_k` in claim
+`K + G + kOff g + k` at `r2`, `c_j` in claim `K + g` at the point `r4_g` of the group's linear
+tree's leaf claim. -/
+def segRuns : Runs (LeafC R) R where
+  grp ρ :=
+    if (P.runOf ρ).2 < 2 * (P.grp (P.runOf ρ).1).K then
+      (if (P.runOf ρ).2 % 2 = 0 then P.kOff (P.runOf ρ).1 + (P.runOf ρ).2 / 2
+       else P.K + P.G + P.kOff (P.runOf ρ).1 + (P.runOf ρ).2 / 2)
+    else P.K + (P.runOf ρ).1
+  coef y ρ s :=
+    if (P.runOf ρ).2 < 2 * (P.grp (P.runOf ρ).1).K then
+      (if (P.runOf ρ).2 % 2 = 0 then
+        (P.grp (P.runOf ρ).1).coefA gen
+          ((y.1.2.2 (P.kOff (P.runOf ρ).1 + (P.runOf ρ).2 / 2)).1.drop P.n) ((P.runOf ρ).2 / 2) s
+       else P.coefB y (P.runOf ρ).1 ((P.runOf ρ).2 / 2) s)
+    else (P.grp (P.runOf ρ).1).coefC gen (((lcBt0 y).2.2 (2 * (P.runOf ρ).1 + 1)).1.drop P.n)
+      ((P.runOf ρ).2 - 2 * (P.grp (P.runOf ρ).1).K) s
+  pts y ρ :=
+    if (P.runOf ρ).2 < 2 * (P.grp (P.runOf ρ).1).K then
+      (if (P.runOf ρ).2 % 2 = 0 then (y.1.2.2 (P.kOff (P.runOf ρ).1 + (P.runOf ρ).2 / 2)).1.take P.n
+       else lcR2 y)
+    else ((lcBt0 y).2.2 (2 * (P.runOf ρ).1 + 1)).1.take P.n
 
-/-- Step 7's batch: `L_A` (group `0`, the `a` runs at `r3`), `L_C` (group `1`, the `c` runs at
-`r4`), `B_k` (group `2 + k`, run `b_k` at `r2`), with `bit_coefs`'s coefficients. -/
+/-- The mask's runs: run `2 c` is column `c`'s part of the mask claim `A_g` of its group
+(coefficient `eq(ρ_g, i) basis_t` on bit `t`, `(g, i) = colOf c`), run `2 c + 1` its part of `C`
+(`eq(γ, c) basis_t^(2^j_c)`); no rows, no row point. -/
+def maskRuns : Runs (LeafC R) R where
+  grp ρ := if ρ % 2 = 0 then 2 * P.K + P.G + (P.colOf (ρ / 2)).1 else 2 * P.K + 2 * P.G
+  coef y ρ s :=
+    if s < 320 then
+      (if ρ % 2 = 0 then mul (eqTab (rhoOf P.n (lcX3 y) (P.colOf (ρ / 2)).1) (P.colOf (ρ / 2)).2) (basis s)
+       else mul (eqTab (lcGam y) (ρ / 2)) (sqIter (basis s) (P.jcol (ρ / 2))))
+    else zero
+  pts _ _ := []
+
+/-- Mask claim `A_g`'s value `s_g + 1 + Σ_i eq(ρ_g, i) (ŝ_(cOff g + i) + 1)`. -/
+def valA (y : LeafC R) (g : Nat) : R :=
+  add (add (vClaim (lcX3 y) g).2 one)
+    (sumTo (fun i => mul (eqTab (rhoOf P.n (lcX3 y) g) i) (add (sHatAt (lcX3 y) (P.cOff g + i)) one))
+      (P.LBg g))
+
+/-- Step 6's claims, numbered (`NG = 2 K + 2 G + 1`): `k`: `L_A,k = s_a,k + 1`; `K + g`:
+`L_C,g = s_c,g + 1`; `K + G + k`: the sent `B_k`; `2 K + G + g`: `A_g`; `2 K + 2 G`: `Q`. -/
 def batch : Batch (LeafC R) R where
-  NG := P.K + 2
-  grp ρ := if ρ < 2 * P.K then (if ρ % 2 = 0 then 0 else 2 + ρ / 2) else 1
-  vals y t := if t = 0 then add y.1.2 one else if t = 1 then add y.2.2.2 one
-    else y.2.1.2.2.getD (P.K + (t - 2)) zero
-  coef y ρ s := if ρ < 2 * P.K then
-      (if ρ % 2 = 0 then P.coefA g ((y.1.1.drop P.n).take P.κ) (y.1.1.drop (P.n + P.κ)) (ρ / 2) s
-        else P.coefB y.2.1.1.1.1.1 y.2.1.1.1.2 y.2.1.2.1 (ρ / 2) s)
-    else P.coefC g (y.2.2.1.drop P.n) (ρ - 2 * P.K) s
-  pts y ρ := if ρ < 2 * P.K then (if ρ % 2 = 0 then y.1.1.take P.n else y.2.1.2.1)
-    else y.2.2.1.take P.n
+  NG := 2 * P.K + 2 * P.G + 1
+  vals y t :=
+    if t < P.K then add (y.1.2.2 t).2 one
+    else if t < P.K + P.G then add ((lcBt0 y).2.2 (2 * (t - P.K) + 1)).2 one
+    else if t < 2 * P.K + P.G then (lcSent y).getD (P.K + (t - P.K - P.G)) zero
+    else if t < 2 * P.K + 2 * P.G then P.valA y (t - 2 * P.K - P.G)
+    else lcQ y
+
+/-- The lengths the bit batching carries: the two batches' points, `γ` and `r2`. -/
+def okY (y : LeafC R) : Bool :=
+  (decide (y.1.1.length = P.n + P.D1)
+    && (List.range P.K).all (fun k => decide ((y.1.2.2 k).1.length = P.n + P.d1 k)))
+  && (decide ((lcBt0 y).1.length = P.n + P.D0)
+    && (List.range P.G).all (fun g =>
+      decide (((lcBt0 y).2.2 (2 * g)).1.length = P.n + (P.grp g).kb)
+        && decide (((lcBt0 y).2.2 (2 * g + 1)).1.length = P.n + (P.grp g).kc)))
+  && (decide ((lcGam y).length = P.kb) && decide ((lcR2 y).length = P.n))
+
+/-- The bit batching and the two gathers. -/
+def bitPhase : Red R (LeafC R) (BitC R) :=
+  bitRed (P.words seg) (P.maskWords mbit) (P.segRuns gen) (P.maskRuns basis) P.batch P.okY
 
 /-- The lengths the last step checks. -/
-def lensH (z : BitC R) : Bool :=
-  P.lensY z.1.1.1 && decide (z.1.1.1.2.1.1.1.1.1.length = P.n)
-    && decide (z.1.1.1.2.1.1.1.1.2.1.length = P.kb) && decide (z.1.1.1.2.1.1.1.2.length = P.kb)
-    && (List.range P.M).all (fun ρ => decide (((P.batch g).pts z.1.1.1 ρ).length = P.n))
-    && decide (z.1.2.length = 6) && decide (z.2.1.length = P.m)
-
-/-- What the mask reduction carries: the lengths and the segment claim. -/
-def okH (z : BitC R) : Bool :=
-  P.lensH g z && decide (z.2.2 = mle ((P.words seg).bitsAt z.1.2) z.2.1)
-
-/-- The mask claim `A`'s value `s_v + 1 + Σ_c eq(ρ_v, c) (ŝ_c + 1)`. -/
-def valA (z : BitC R) : R :=
-  add (add z.1.1.1.2.1.1.1.1.2.2.1 one)
-    (sumTo (fun c => mul (eqTab z.1.1.1.2.1.1.1.1.2.1 c) (add (sHatAt z.1.1.1.2.1.1.1.1 c) one)) P.LB)
+def lensH (o : BitC R) : Bool :=
+  okP (P.words seg) (P.maskWords mbit) (P.segRuns gen) (P.maskRuns basis) P.okY o.1.1.1.1.1
+    && decide (o.1.1.1.2.length = 6) && decide (o.1.2.1.length = P.m) && decide (o.2.1.length = P.mm)
 
 /-- The receiver's last step: check the lengths and hand over the two evaluation claims. -/
-def finalCheck (o : MaskC R) (_ : List R) : Option (Final R) :=
-  if P.lensH g o.1.1 = true ∧ o.2.1.length = 9 + P.kb
-  then some (o.1.1.2.2, o.2.2, o.1.1.1.2 ++ o.1.1.2.1, o.2.1) else none
+def finalCheck (o : BitC R) (_ : List R) : Option (Final R) :=
+  if P.lensH seg gen basis mbit o = true
+  then some (o.1.2.2, o.2.2, o.1.1.1.2 ++ o.1.2.1, o.1.1.1.2 ++ o.2.1) else none
 
 /-- **The two evaluation claims**: the segment value is the committed segment's extension at
-`(θ, ρ_w)` and the mask value is the committed mask's extension at `τ`. -/
+`(θ, ρ_w)` and the mask value is the committed mask's extension at `(θ, ρ_m)`. -/
 def finalOut (b : Final R) : Bool :=
-  decide (b.1 = mle (P.words seg).segTab b.2.2.1) && decide (b.2.1 = mle (P.mask basis mbit).tab b.2.2.2)
+  decide (b.1 = mle (P.words seg).segTab b.2.2.1)
+    && decide (b.2.1 = mle (P.maskWords mbit).segTab b.2.2.2)
 
-/-- **The receiver.** Steps 1 to 9 of the protocol and the hand-over of the evaluation claims. -/
+/-- **The receiver.** Steps 1 to 7 of protocol v3 and the hand-over of the evaluation claims. -/
 def chain : Red R Unit (Final R) :=
-  ((((((((rootRed P.n P.kb P.kc ((P.cols seg g).leaf P.n) ((P.lin seg g).leaf P.n)).comp
-    ((treeRed 10 11 ((P.cols seg g).leaf P.n) P.n P.kb).frame
-      (treeIn ((P.lin seg g).leaf P.n) P.n P.kc))).comp
-    ((colRed (P.cols seg g) (P.mask basis mbit).q P.n P.kb).frame
-      (treeIn ((P.lin seg g).leaf P.n) P.n P.kc))).comp
-    (forestBatch P.n P.κ P.K (P.cols seg g).abar (fun x : ColC R × PtC R => x.1.2.1)
-      (fun x k => x.1.2.2.getD k zero) (P.okD seg g basis mbit))).comp
-    ((treeRed 12 13 ((P.forest seg g).leaf P.n) (P.n + P.κ) P.ka).frame
-      (fun x => P.okD seg g basis mbit x && decide (x.1.2.1.length = P.n)))).comp
-    (((treeRed 14 15 ((P.lin seg g).leaf P.n) P.n P.kc).frameL (P.inCO seg g basis mbit)).frameL
-      (treeIn ((P.forest seg g).leaf P.n) (P.n + P.κ + P.ka) 0))).comp
-    (bitRed (P.words seg) (P.batch g) (P.okY seg g basis mbit))).comp
-    (maskRed (P.mask basis mbit) (fun z : BitC R => z.1.1.1.2.1.1.1.1.2.1)
-      (fun z => z.1.1.1.2.1.1.1.2) P.valA (fun z => z.1.1.1.2.1.1.2) (P.okH seg g) 19 20)).comp
-    (Red.step 0 (P.finalCheck g) (Mask.out (P.mask basis mbit) (P.okH seg g)))
+  ((((((rootRed (P.tree0 seg gen) P.G).comp
+    (batchTreeRed (P.tree0 seg gen) 10 11 0 P.D0)).comp
+    (P.colPhase seg gen basis mbit)).comp
+    (Red.step 0 toTree1 (colOut (P.cols seg gen) (maskQ basis mbit) P.n P.kb P.kbg
+      (P.carry0 seg gen)))).comp
+    ((batchTreeRed (P.tree1 seg gen) 12 13 0 P.D1).frame (P.inCO seg gen basis mbit))).comp
+    (P.bitPhase seg gen basis mbit)).comp
+    (Red.step 0 (P.finalCheck seg gen basis mbit)
+      (bitOut (P.words seg) (P.maskWords mbit) (P.segRuns gen) (P.maskRuns basis) P.okY))
 
 end Chain
 
-section Proofs
+section Budget
 
 variable {R : Type} [LawfulIntegralDomain R] [DecidableEq R]
-variable (P : Plan) (seg : Nat → BitVec 64) (g : R) (basis : Nat → R) (mbit : Nat → Bool)
-
-/-! ### The batch on the runs -/
-
-omit [DecidableEq R] in
-theorem batch_a (y : LeafC R) (k s : Nat) (hk : k < P.K) :
-    (P.batch g).grp (2 * k) = 0
-      ∧ (P.batch g).coef y (2 * k) s
-          = P.coefA g ((y.1.1.drop P.n).take P.κ) (y.1.1.drop (P.n + P.κ)) k s
-      ∧ (P.batch g).pts y (2 * k) = y.1.1.take P.n := by
-  simp only [batch, show 2 * k < 2 * P.K from by omega, show 2 * k % 2 = 0 from by omega,
-    show 2 * k / 2 = k from by omega, ↓reduceIte, and_self]
-
-omit [DecidableEq R] in
-theorem batch_b (y : LeafC R) (k s : Nat) (hk : k < P.K) :
-    (P.batch g).grp (2 * k + 1) = 2 + k
-      ∧ (P.batch g).coef y (2 * k + 1) s = P.coefB y.2.1.1.1.1.1 y.2.1.1.1.2 y.2.1.2.1 k s
-      ∧ (P.batch g).pts y (2 * k + 1) = y.2.1.2.1 := by
-  simp only [batch, show 2 * k + 1 < 2 * P.K from by omega, show (2 * k + 1) % 2 = 1 from by omega,
-    show (2 * k + 1) / 2 = k from by omega, ↓reduceIte, and_self, Nat.one_ne_zero]
-
-omit [DecidableEq R] in
-theorem batch_c (y : LeafC R) (j s : Nat) :
-    (P.batch g).grp (2 * P.K + j) = 1
-      ∧ (P.batch g).coef y (2 * P.K + j) s = P.coefC g (y.2.2.1.drop P.n) j s
-      ∧ (P.batch g).pts y (2 * P.K + j) = y.2.2.1.take P.n := by
-  simp only [batch, show ¬ (2 * P.K + j < 2 * P.K) from by omega, Nat.add_sub_cancel_left,
-    ↓reduceIte, and_self]
-
-omit [DecidableEq R] in
-theorem batch_grp_lt (ρ : Nat) (hρ : ρ < (P.words seg).M) : (P.batch g).grp ρ < (P.batch g).NG := by
-  have hρ' : ρ < 2 * P.K + P.J := hρ
-  show (if ρ < 2 * P.K then (if ρ % 2 = 0 then 0 else 2 + ρ / 2) else 1) < P.K + 2
-  split
-  · split <;> omega
-  · omega
-
-omit [DecidableEq R] in
-/-- Group `t`'s sum over the runs `a_k, b_k` and `c_j`. -/
-theorem gsum_runs (y : LeafC R) (t : Nat) :
-    (P.batch g).gsum (P.words seg) y t
-      = add (sumTo (fun k => add
-          (if (P.batch g).grp (2 * k) = t then sumTo (fun s => mul ((P.batch g).coef y (2 * k) s)
-            (mle ((P.words seg).bitTab (2 * k) s) ((P.batch g).pts y (2 * k)))) (64 * P.W (2 * k))
-            else zero)
-          (if (P.batch g).grp (2 * k + 1) = t then sumTo (fun s => mul ((P.batch g).coef y (2 * k + 1) s)
-            (mle ((P.words seg).bitTab (2 * k + 1) s) ((P.batch g).pts y (2 * k + 1))))
-            (64 * P.W (2 * k + 1)) else zero)) P.K)
-        (sumTo (fun j => if (P.batch g).grp (2 * P.K + j) = t then
-          sumTo (fun s => mul ((P.batch g).coef y (2 * P.K + j) s)
-            (mle ((P.words seg).bitTab (2 * P.K + j) s) ((P.batch g).pts y (2 * P.K + j))))
-            (64 * P.W (2 * P.K + j)) else zero) P.J) :=
-  sumTo_runs _ P.K P.J
-
-omit [DecidableEq R] in
-theorem gsum_zero (y : LeafC R) :
-    (P.batch g).gsum (P.words seg) y 0
-      = sumTo (fun k => sumTo (fun s => mul (P.coefA g ((y.1.1.drop P.n).take P.κ) (y.1.1.drop (P.n + P.κ)) k s)
-          (mle ((P.words seg).bitTab (2 * k) s) (y.1.1.take P.n))) (64 * P.W (2 * k))) P.K := by
-  rw [gsum_runs, sumTo_eq_zero P.J (fun j _ => ite_eq_right (by rw [(P.batch_c g y j 0).1]; omega)),
-    add_zero]
-  apply sumTo_congr
-  intro k hk
-  obtain ⟨ga, -, pa⟩ := P.batch_a g y k 0 hk
-  obtain ⟨gb, -, -⟩ := P.batch_b g y k 0 hk
-  rw [ite_eq_left ga, ite_eq_right (by rw [gb]; omega), add_zero, pa]
-  exact sumTo_congr _ fun s _ => by rw [(P.batch_a g y k s hk).2.1]
-
-omit [DecidableEq R] in
-theorem gsum_one (y : LeafC R) :
-    (P.batch g).gsum (P.words seg) y 1
-      = sumTo (fun j => sumTo (fun s => mul (P.coefC g (y.2.2.1.drop P.n) j s)
-          (mle ((P.words seg).bitTab (2 * P.K + j) s) (y.2.2.1.take P.n))) (64 * P.W (2 * P.K + j))) P.J := by
-  rw [gsum_runs, sumTo_eq_zero P.K (fun k hk => by
-      rw [ite_eq_right (by rw [(P.batch_a g y k 0 hk).1]; omega),
-        ite_eq_right (by rw [(P.batch_b g y k 0 hk).1]; omega), add_zero]), zero_add]
-  apply sumTo_congr
-  intro j _
-  obtain ⟨gc, -, pc⟩ := P.batch_c g y j 0
-  rw [ite_eq_left gc, pc]
-  exact sumTo_congr _ fun s _ => by rw [(P.batch_c g y j s).2.1]
-
-omit [DecidableEq R] in
-theorem gsum_b (y : LeafC R) (k : Nat) (hk : k < P.K) :
-    (P.batch g).gsum (P.words seg) y (2 + k)
-      = sumTo (fun s => mul (P.coefB y.2.1.1.1.1.1 y.2.1.1.1.2 y.2.1.2.1 k s)
-          (mle ((P.words seg).bitTab (2 * k + 1) s) y.2.1.2.1)) (64 * P.W (2 * k + 1)) := by
-  rw [gsum_runs, sumTo_eq_zero P.J (fun j _ => ite_eq_right (by rw [(P.batch_c g y j 0).1]; omega)),
-    add_zero]
-  have e : ∀ k', k' < P.K → add
-      (if (P.batch g).grp (2 * k') = 2 + k then sumTo (fun s => mul ((P.batch g).coef y (2 * k') s)
-        (mle ((P.words seg).bitTab (2 * k') s) ((P.batch g).pts y (2 * k')))) (64 * P.W (2 * k'))
-        else zero)
-      (if (P.batch g).grp (2 * k' + 1) = 2 + k then sumTo (fun s => mul ((P.batch g).coef y (2 * k' + 1) s)
-        (mle ((P.words seg).bitTab (2 * k' + 1) s) ((P.batch g).pts y (2 * k' + 1))))
-        (64 * P.W (2 * k' + 1)) else zero)
-      = if k' = k then sumTo (fun s => mul (P.coefB y.2.1.1.1.1.1 y.2.1.1.1.2 y.2.1.2.1 k' s)
-          (mle ((P.words seg).bitTab (2 * k' + 1) s) y.2.1.2.1)) (64 * P.W (2 * k' + 1)) else zero := by
-    intro k' hk'
-    obtain ⟨ga, -, -⟩ := P.batch_a g y k' 0 hk'
-    obtain ⟨gb, -, pb⟩ := P.batch_b g y k' 0 hk'
-    rw [ite_eq_right (by rw [ga]; omega), zero_add, gb, pb]
-    by_cases he : k' = k
-    · rw [ite_eq_left (by omega), ite_eq_left he]
-      exact sumTo_congr _ fun s _ => by rw [(P.batch_b g y k' s hk').2.1]
-    · rw [ite_eq_right (by omega), ite_eq_right he]
-  rw [sumTo_congr _ e, sumTo_ite_eq _ k P.K hk]
-
-/-! ### The passages between the steps -/
-
-omit [DecidableEq R] in
-theorem add_one_cancel (h2 : Char2 R) {a b : R} (h : add a one = add b one) : a = b := by
-  calc a = add one (add one a) := (add_cancel_left_char2 h2 one a).symm
-    _ = add one (add a one) := by rw [add_comm one a]
-    _ = add one (add b one) := by rw [h]
-    _ = b := by rw [add_comm b one, add_cancel_left_char2 h2]
-
-/-- The bit batching's input claim gives the three trees' leaf claims and the column phase's
-`B_k` (protocol step 7 read backwards: `L_A`, `L_C`, `B_k` are the group sums). -/
-theorem bits_to_leaves (h2 : Char2 R) (hP : P.OK) (y : LeafC R)
-    (h : ((P.batch g).okP (P.words seg) (P.okY seg g basis mbit) y
-      && ((P.batch g).defects (P.words seg) y).all (fun c => decide (c = zero))) = true) :
-    (treeIn ((P.forest seg g).leaf P.n) (P.n + P.κ + P.ka) 0 y.1
-      && (P.inCO seg g basis mbit y.2.1 && treeIn ((P.lin seg g).leaf P.n) (P.n + P.kc) 0 y.2.2))
-      = true := by
-  simp only [Batch.okP, okY, lensY, Batch.defects, List.all_map, Bool.and_eq_true,
-    decide_eq_true_eq, List.all_eq_true, List.mem_range, Function.comp_apply] at h
-  obtain ⟨⟨⟨⟨⟨hpa, hpc⟩, hr2⟩, h4⟩, -⟩, hdef⟩ := h
-  have hv : ∀ t, t < P.K + 2 → (P.batch g).vals y t = (P.batch g).gsum (P.words seg) y t :=
-    fun t ht => eq_of_sub_eq_zero (hdef t ht)
-  -- the forest's leaf claim
-  have hA := hv 0 (by omega)
-  have hsplit : y.1.1.take P.n ++ ((y.1.1.drop P.n).take P.κ ++ y.1.1.drop (P.n + P.κ)) = y.1.1 := by
-    rw [← List.drop_drop, List.take_append_drop, List.take_append_drop]
-  rw [show (P.batch g).vals y 0 = add y.1.2 one from rfl, P.gsum_zero seg g y,
-    ← P.forest_leaf_mle h2 hP seg g _ _ _ (by rw [List.length_take, hpa]; omega)
-      (by rw [List.length_take, List.length_drop, hpa]; omega)
-      (by rw [List.length_drop, hpa]; omega), hsplit] at hA
-  -- the linear tree's leaf claim
-  have hC := hv 1 (by omega)
-  rw [show (P.batch g).vals y 1 = add y.2.2.2 one from rfl, P.gsum_one seg g y,
-    ← P.lin_leaf_mle h2 hP seg g _ _ (by rw [List.length_take, hpc]; omega)
-      (by rw [List.length_drop, hpc]; omega), List.take_append_drop] at hC
-  simp only [treeIn, inCO, bOK, lay, Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true,
-    List.mem_range]
-  refine ⟨⟨hpa, decide_eq_true (add_one_cancel h2 hA)⟩, ⟨⟨h4, fun k hk => ?_⟩, hr2⟩,
-    ⟨hpc, decide_eq_true (add_one_cancel h2 hC)⟩⟩
-  have hB := hv (2 + k) (by omega)
-  rw [show (P.batch g).vals y (2 + k) = y.2.1.2.2.getD (P.K + k) zero by
-      show (if 2 + k = 0 then _ else if 2 + k = 1 then _ else y.2.1.2.2.getD (P.K + (2 + k - 2)) zero) = _
-      rw [ite_eq_right (by omega), ite_eq_right (by omega), show 2 + k - 2 = k by omega],
-    P.gsum_b seg g y k hk, ← P.bSum_eq seg g _ _ _ k hk] at hB
-  exact hB
-
-/-- The mask reduction's input claim gives the bit batching's output claim: the mask claims `A`
-and `C` (the leaf identity and the twisted mask value) are its two defects. -/
-theorem mask_to_bits (z : BitC R)
-    (h : (P.okH seg g z && ((P.mask basis mbit).defects (fun z : BitC R => z.1.1.1.2.1.1.1.1.2.1)
-      (fun z => z.1.1.1.2.1.1.1.2) P.valA (fun z => z.1.1.1.2.1.1.2) z).all
-        (fun c => decide (c = zero))) = true) :
-    (P.batch g).out (P.words seg) (P.okY seg g basis mbit) z = true := by
-  simp only [okH, lensH, lensY, Mask.defects, List.all_cons, List.all_nil, Bool.and_true,
-    Bool.and_eq_true, decide_eq_true_eq] at h
-  obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨hpa, hpc⟩, hr2⟩, hr1⟩, hρv⟩, hγ⟩, hpts⟩, hθ⟩, hρw⟩, hseg⟩, hdA, hdC⟩ := h
-  simp only [Batch.out, Batch.okG, Batch.okP, okY, lensY, ok4, ok3, claimA, claimC, Bool.and_eq_true,
-    decide_eq_true_eq]
-  refine ⟨⟨⟨⟨⟨⟨⟨hpa, hpc⟩, hr2⟩, ⟨⟨⟨⟨hr1, hρv⟩, ?_⟩, hγ⟩, ?_⟩⟩, hpts⟩, hθ⟩, hρw⟩, hseg⟩
-  · exact (eq_of_sub_eq_zero hdA).symm
-  · exact eq_of_sub_eq_zero hdC
-
-/-- The last step: the two evaluation claims and the checked lengths give the mask reduction's
-output claim. -/
-theorem final_sound :
-    (Red.step 0 (P.finalCheck g) (Mask.out (P.mask basis mbit) (P.okH seg g))).Sound
-      (Mask.out (P.mask basis mbit) (P.okH seg g)) (P.finalOut seg basis mbit) :=
-  Red.step_sound 0 _ _ _ fun o _ b hb hout => by
-    simp only [finalCheck] at hb
-    split at hb
-    · next hc =>
-      cases hb
-      simp only [finalOut, Bool.and_eq_true, decide_eq_true_eq] at hout
-      have hθ : o.1.1.1.2.length = 6 := by
-        have := hc.1
-        simp only [lensH, Bool.and_eq_true, decide_eq_true_eq] at this
-        exact this.1.2
-      simp only [Mask.out, okH, Bool.and_eq_true, decide_eq_true_eq]
-      refine ⟨⟨⟨hc.1, ?_⟩, hc.2⟩, hout.2⟩
-      rw [mle_bitsAt _ _ _ hθ]
-      exact hout.1
-    · cases hb
-
-/-- **The receiver's soundness, round by round.** From "every row holds" (the two root tables
-agree on every row) to the two evaluation claims. Hypotheses: `h2` (characteristic 2) holds of
-`GF(2^320)` (`Dsig.Piop.binExt_char2`); `hP` is the shape check of `IntMulCo::new`, decidable for
-a concrete plan. -/
-theorem chain_sound (h2 : Char2 R) (hP : P.OK) :
-    (P.chain seg g basis mbit).Sound
-      (fun _ => true && allZero (fun x => sub (lay ((P.cols seg g).leaf P.n) P.n P.kb x)
-        (lay ((P.lin seg g).leaf P.n) P.n P.kc x)) P.n)
-      (P.finalOut seg basis mbit) := by
-  have sA := rootRed_sound P.n P.kb P.kc ((P.cols seg g).leaf P.n) ((P.lin seg g).leaf P.n)
-  have sB := Red.frame_sound (treeRed_sound 10 11 ((P.cols seg g).leaf P.n) P.kb P.n)
-    (treeIn ((P.lin seg g).leaf P.n) P.n P.kc)
-  have sC := Red.frame_sound (colRed_sound h2 (P.cols seg g) (P.cols_ok seg g) (P.mask basis mbit).q
-    P.n P.kb hP.2.2.1) (treeIn ((P.lin seg g).leaf P.n) P.n P.kc)
-  have sD := forestBatch_sound P.n P.κ P.ka P.K ((P.forest seg g).leaf P.n) (P.cols seg g).abar
-    (fun x k hx hk => P.root_forest seg g hP.2.2.2.2.1 x k hx hk) (fun x : ColC R × PtC R => x.1.2.1)
-    (fun x k => x.1.2.2.getD k zero) (P.okD seg g basis mbit)
-  have sE := Red.frame_sound (treeRed_sound 12 13 ((P.forest seg g).leaf P.n) P.ka (P.n + P.κ))
-    (fun x : ColC R × PtC R => P.okD seg g basis mbit x && decide (x.1.2.1.length = P.n))
-  have sF := Red.frameL_sound (Red.frameL_sound (treeRed_sound 14 15 ((P.lin seg g).leaf P.n) P.kc P.n)
-    (P.inCO seg g basis mbit)) (treeIn ((P.forest seg g).leaf P.n) (P.n + P.κ + P.ka) 0)
-  have sG := bitRed_sound (P.words seg) (P.words_ok hP seg) (P.batch g) (P.batch_grp_lt seg g)
-    (P.okY seg g basis mbit)
-  have sH := maskRed_sound h2 (P.mask basis mbit) hP.2.2.1 (fun z : BitC R => z.1.1.1.2.1.1.1.1.2.1)
-    (fun z => z.1.1.1.2.1.1.1.2) P.valA (fun z => z.1.1.1.2.1.1.2) (P.okH seg g) 19 20
-  have sI := P.final_sound seg g basis mbit
-  refine Red.comp_sound' (Red.comp_sound' (Red.comp_sound' (Red.comp_sound' (Red.comp_sound'
-    (Red.comp_sound' (Red.comp_sound' (Red.comp_sound' sA sB (fun _ h => h)) sC (fun _ h => h))
-      sD ?_) sE (fun _ h => h)) sF ?_) sG ?_) sH ?_) sI (fun _ h => h)
-  · -- the forest batching's input gives the column phase's output
-    intro x h
-    simp only [okD, bOK, colOut, Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true,
-      List.mem_range] at h ⊢
-    obtain ⟨⟨⟨⟨h4, hB⟩, hL⟩, hr2⟩, hz⟩ := h
-    refine ⟨⟨⟨⟨h4, hr2⟩, fun k hk => ?_⟩, hB⟩, hL⟩
-    have hk' : k < P.K := hk
-    have := (allZero_iff _ _).1 hz k (Nat.lt_of_lt_of_le hk' hP.2.1)
-    simp only [forestDefect, ite_eq_left hk'] at this
-    exact eq_of_sub_eq_zero this
-  · -- the linear tree's input gives the forest's output
-    intro y h
-    simp only [okD, inCO, Bool.and_eq_true] at h ⊢
-    obtain ⟨h1, ⟨⟨h4, hB⟩, hr⟩, hL⟩ := h
-    exact ⟨h1, ⟨⟨h4, hB⟩, hL⟩, hr⟩
-  · exact fun y h => P.bits_to_leaves seg g basis mbit h2 hP y h
-  · exact fun z h => P.mask_to_bits seg g basis mbit z h
-
+variable (P : Plan) (seg : Nat → BitVec 64) (gen : R) (basis : Nat → R) (mbit : Nat → Bool)
 
 /-- **The error budget.** The round-by-round bounds of the receiver's steps sum to
-`errorNumerator n m ka kb kc κ K`. -/
+`errorNumerator n m mm kb G K D0 D1`. -/
 theorem chain_degSum :
-    degSum (P.chain seg g basis mbit).deg 0 (P.chain seg g basis mbit).N
-      = errorNumerator P.n P.m P.ka P.kb P.kc P.κ P.K := by
-  have hI : degSum (Red.step (R := R) 0 (P.finalCheck g) (Mask.out (P.mask basis mbit) (P.okH seg g))).deg 0
-      (Red.step (R := R) 0 (P.finalCheck g) (Mask.out (P.mask basis mbit) (P.okH seg g))).N = 0 := rfl
-  simp only [chain, Red.comp_degSum, Red.frame_degSum, Red.frameL_degSum, rootRed_degSum,
-    treeRed_degSum, colRed_degSum, forestBatch_degSum, bitRed_degSum, maskRed_degSum, treeNum_eq, hI]
-  show _ + (P.K + 2 - 1 + 2 * 6 + 2 * P.m) + (1 + 2 * (P.kb + 9)) + 0 = _
+    degSum (P.chain seg gen basis mbit).deg 0 (P.chain seg gen basis mbit).N
+      = errorNumerator P.n P.m P.mm P.kb P.G P.K P.D0 P.D1 := by
+  have hI : ∀ {A B : Type} (f : A → List R → Option B) (inA : A → Bool),
+      degSum (Red.step (R := R) 0 f inA).deg 0 (Red.step (R := R) 0 f inA).N = 0 := fun _ _ => rfl
+  simp only [chain, colPhase, bitPhase, Red.comp_degSum, Red.frame_degSum, rootRed_degSum,
+    batchTreeRed_degSum, colRed_degSum, bitRed_degSum, batchNum_eq, hI]
+  show _ + (2 * P.K + 2 * P.G + 1 - 1 + 2 * 6 + 2 * P.m + 2 * P.mm) + 0 = _
   unfold errorNumerator
+  simp only [tree0, tree1, Nat.add_zero]
   omega
 
-/-- **The multiplier's soundness, counted.** For a generator `g` of order `2^320 - 1`, every
-plan passing the shape check, every committed segment `seg` on which some row `x < count` is
-not satisfied, every committed mask, every prover strategy `Pr` and every duplicate-free list
-`S` of challenge values: the challenge tuples on which the receiver accepts and both evaluation
-claims it hands to the commitment are true of the committed tables number at most
-`errorNumerator · |S|^N / |S|`. Hypotheses: `h2` by `Dsig.Piop.Twist.binExt_char2`, `hord` by
-`Dsig.Spine.IntMulOrder.generator_hasOrder` (both in `chain_count_generator`); `hP` is the shape
-check of `IntMulCo::new`, decidable for a concrete plan. -/
-theorem chain_count (h2 : Char2 R) (hord : HasOrder g order) (hP : P.OK)
-    (hbad : ∃ x, x < P.count ∧ ¬ (P.row x).Sat seg) (S : List R) (hS : S.Nodup) (Pr : Strat R) :
-    ((tuples S (P.chain seg g basis mbit).N).filter
-        ((P.chain seg g basis mbit).accepts (P.finalOut seg basis mbit) Pr ())).length * S.length
-      ≤ errorNumerator P.n P.m P.ka P.kb P.kc P.κ P.K * S.length ^ (P.chain seg g basis mbit).N := by
-  obtain ⟨x, hx, hbadx⟩ := hbad
-  have hfalse : (true && allZero (fun x => sub (lay ((P.cols seg g).leaf P.n) P.n P.kb x)
-      (lay ((P.lin seg g).leaf P.n) P.n P.kc x)) P.n) = false := by
-    rw [Bool.true_and]
-    exact allZero_false_of_ne _ P.n x (Nat.lt_of_lt_of_le hx hP.1)
-      fun hz => P.root_ne seg hord hP x hx hbadx (eq_of_sub_eq_zero hz)
-  have h := Red.count (P.chain_sound seg g basis mbit h2 hP) S hS Pr () hfalse
-  rwa [P.chain_degSum] at h
-
-theorem chain_N : 6 ≤ (P.chain seg g basis mbit).N := by
-  have hb : (bitRed (P.words seg) (P.batch g) (P.okY seg g basis mbit)).N = 1 + 0 + 6 + (0 + P.m) + 0 :=
-    rfl
-  simp only [chain, Red.comp_N, hb]
-  omega
-
-/-- **The multiplier's soundness, counted**, as a fraction of the `|S|^N` challenge tuples: at
-most `errorNumerator · |S|^(N - 1)` of them make the receiver accept with true evaluation
-claims. Hypotheses as for `chain_count`. -/
-theorem chain_count' (h2 : Char2 R) (hord : HasOrder g order) (hP : P.OK)
-    (hbad : ∃ x, x < P.count ∧ ¬ (P.row x).Sat seg) (S : List R) (hS : S.Nodup) (Pr : Strat R) :
-    ((tuples S (P.chain seg g basis mbit).N).filter
-        ((P.chain seg g basis mbit).accepts (P.finalOut seg basis mbit) Pr ())).length
-      ≤ errorNumerator P.n P.m P.ka P.kb P.kc P.κ P.K * S.length ^ ((P.chain seg g basis mbit).N - 1) := by
-  have h := P.chain_count seg g basis mbit h2 hord hP hbad S hS Pr
-  obtain ⟨N', hN'⟩ : ∃ N', (P.chain seg g basis mbit).N = N' + 1 :=
-    ⟨(P.chain seg g basis mbit).N - 1, by have := P.chain_N seg g basis mbit; omega⟩
-  rw [hN'] at h ⊢
-  rw [Nat.add_sub_cancel]
-  cases S with
-  | nil => simp [tuples]
-  | cons a S' =>
-    rw [Nat.pow_succ, ← Nat.mul_assoc] at h
-    exact Nat.le_of_mul_le_mul_right h (by simp)
-
-end Proofs
+end Budget
 
 end Plan
-
-open Dsig.BinField (BinExt320) in
-/-- **The multiplier over `GF(2^320)` with the Rust's generator `1 + XY`.** `chain_count'` with
-the characteristic and the generator's order discharged:
-`Dsig.Piop.Twist.binExt_char2` and `Dsig.Spine.IntMulOrder.generator_hasOrder`. -/
-theorem chain_count_generator (P : Plan) (hP : P.OK) (seg : Nat → BitVec 64) (basis : Nat → BinExt320)
-    (mbit : Nat → Bool) (hbad : ∃ x, x < P.count ∧ ¬ (P.row x).Sat seg) (S : List BinExt320)
-    (hS : S.Nodup) (Pr : Strat BinExt320) :
-    ((tuples S (P.chain seg Dsig.Spine.IntMulOrder.generator basis mbit).N).filter
-        ((P.chain seg Dsig.Spine.IntMulOrder.generator basis mbit).accepts (P.finalOut seg basis mbit) Pr ())).length
-      ≤ errorNumerator P.n P.m P.ka P.kb P.kc P.κ P.K
-          * S.length ^ ((P.chain seg Dsig.Spine.IntMulOrder.generator basis mbit).N - 1) :=
-  P.chain_count' seg _ basis mbit Dsig.Piop.Twist.binExt_char2 Dsig.Spine.IntMulOrder.generator_hasOrder hP
-    hbad S hS Pr
 
 section SameRun
 
@@ -491,14 +258,6 @@ theorem Red.SameRun.frame {A B C : Type} {ρ ρ' : Red R A B} (h : ρ.SameRun ρ
   dsimp only
   rw [hr]
 
-theorem Red.SameRun.frameL {A B C : Type} {ρ ρ' : Red R A B} (h : ρ.SameRun ρ') (inC inC' : C → Bool) :
-    (ρ.frameL inC).SameRun (ρ'.frameL inC') := by
-  obtain ⟨hN, hr⟩ := h
-  refine ⟨hN, ?_⟩
-  unfold Red.frameL
-  dsimp only
-  rw [hr]
-
 theorem step_sameRun {A B : Type} (k : Nat) (f : A → List R → Option B) (inA inA' : A → Bool) :
     (Red.step k f inA).SameRun (Red.step k f inA') := ⟨rfl, rfl⟩
 
@@ -513,92 +272,96 @@ theorem powRed_sameRun {X : Type} (M : Nat) (cs cs' : X → List R) (ok ok' : X 
 theorem zeroRed_sameRun {X : Type} (n : Nat) (tab tab' : X → Nat → R) (ok ok' : X → Bool) :
     (zeroRed n tab ok).SameRun (zeroRed n tab' ok') := ⟨rfl, rfl⟩
 
-theorem rootRed_sameRun (n kb kc : Nat) (LV LC LV' LC' : Nat → R) :
-    (rootRed n kb kc LV LC).SameRun (rootRed n kb kc LV' LC') := ⟨rfl, rfl⟩
+theorem vlineRed_sameRun {X : Type} (T : Nat) (act : X → Nat → Bool) (ok ok' : X → Bool)
+    (f f' : X → Nat → R → R) : (vlineRed T act ok f).SameRun (vlineRed T act ok' f') := ⟨rfl, rfl⟩
 
-theorem treeRed_sameRun (tagR tagC : Nat) (L L' : Nat → R) :
-    ∀ k d, (treeRed tagR tagC L d k).SameRun (treeRed tagR tagC L' d k)
+/-- Two batches with the same number of trees, row variables and depths run the same receiver. -/
+theorem layer_sameRun (F F' : Trees R) (hn : F.n = F'.n) (hT : F.T = F'.T) (hd : F.d = F'.d)
+    (tagR tagC l : Nat) : (F.layer tagR tagC l).SameRun (F'.layer tagR tagC l) := by
+  obtain ⟨n, T, L, d⟩ := F
+  obtain ⟨n', T', L', d'⟩ := F'
+  simp only at hn hT hd
+  subst hn hT hd
+  have ht : Trees.target (R := R) ⟨n, T, L, d⟩ = Trees.target ⟨n, T, L', d⟩ := rfl
+  have hc : Trees.check (R := R) ⟨n, T, L, d⟩ = Trees.check ⟨n, T, L', d⟩ := rfl
+  have hx : Trees.next (R := R) ⟨n, T, L, d⟩ = Trees.next ⟨n, T, L', d⟩ := rfl
+  unfold Trees.layer
+  rw [ht, hc, hx]
+  exact ((((powRed_sameRun _ _ _ _ _).comp (step_sameRun _ _ _ _)).comp
+    (scRed_sameRun _ _ _ _ _ _ _)).comp (step_sameRun _ _ _ _)).comp
+    ((vlineRed_sameRun _ _ _ _ _ _).comp (step_sameRun _ _ _ _))
+
+theorem batchTreeRed_sameRun (F F' : Trees R) (hn : F.n = F'.n) (hT : F.T = F'.T) (hd : F.d = F'.d)
+    (tagR tagC : Nat) : ∀ k l, (batchTreeRed F tagR tagC l k).SameRun (batchTreeRed F' tagR tagC l k)
   | 0, _ => ⟨rfl, rfl⟩
-  | k + 1, d => Red.SameRun.comp ⟨rfl, rfl⟩ (treeRed_sameRun tagR tagC L L' k (d + 1))
+  | k + 1, l => Red.SameRun.comp (layer_sameRun F F' hn hT hd tagR tagC l)
+      (batchTreeRed_sameRun F F' hn hT hd tagR tagC k (l + 1))
 
-theorem colRed_sameRun (C C' : Cols R) (hK : C.K = C'.K) (hLB : C.LB = C'.LB) (hjc : C.jc = C'.jc)
-    (q q' : Nat → R) (n kb : Nat) : (colRed C q n kb).SameRun (colRed C' q' n kb) := by
-  obtain ⟨K, LB, kc, jc, bits, base, abar⟩ := C
-  obtain ⟨K', LB', kc', jc', bits', base', abar'⟩ := C'
-  simp only at hK hLB hjc
-  subst hK hLB hjc
-  have h4 : twistStep (R := R) ⟨K, LB, kc, jc, bits, base, abar⟩
-      = twistStep ⟨K, LB, kc', jc, bits', base', abar'⟩ := rfl
-  have h5 : frobFinal (R := R) ⟨K, LB, kc, jc, bits, base, abar⟩ n
-      = frobFinal ⟨K, LB, kc', jc, bits', base', abar'⟩ n := rfl
+theorem rootRed_sameRun (F F' : Trees R) (hn : F.n = F'.n) (G : Nat) :
+    (rootRed F G).SameRun (rootRed F' G) := by
+  unfold rootRed
+  rw [hn]
+  exact ⟨rfl, rfl⟩
+
+theorem colRed_sameRun (C C' : Cols R) (hK : C.K = C'.K) (hG : C.G = C'.G) (hlen : C.len = C'.len)
+    (hjc : C.jc = C'.jc) (q q' : Nat → R) (n kb : Nat) (kbg : Nat → Nat) (carry carry' : BT R → Bool) :
+    (colRed C q n kb kbg carry).SameRun (colRed C' q' n kb kbg carry') := by
+  obtain ⟨K, G, len, kc, jc, bits, base, abar⟩ := C
+  obtain ⟨K', G', len', kc', jc', bits', base', abar'⟩ := C'
+  simp only at hK hG hlen hjc
+  subst hK hG hlen hjc
+  have h4 : twistStep (R := R) ⟨K, G, len, kc, jc, bits, base, abar⟩
+      = twistStep ⟨K, G, len, kc', jc, bits', base', abar'⟩ := rfl
+  have h5 : frobFinal (R := R) ⟨K, G, len, kc, jc, bits, base, abar⟩ n
+      = frobFinal ⟨K, G, len, kc', jc, bits', base', abar'⟩ n := rfl
   unfold colRed
   rw [h4, h5]
   exact ((((step_sameRun _ _ _ _).comp (zeroRed_sameRun _ _ _ _ _)).comp (step_sameRun _ _ _ _)).comp
     (scRed_sameRun _ _ _ _ _ _ _)).comp (step_sameRun _ _ _ _)
 
-theorem forestBatch_sameRun {X : Type} (n κ K : Nat) (abar abar' : Nat → Nat → R) (r2 : X → List R)
-    (Ahat : X → Nat → R) (ok ok' : X → Bool) :
-    (forestBatch n κ K abar r2 Ahat ok).SameRun (forestBatch n κ K abar' r2 Ahat ok') := ⟨rfl, rfl⟩
-
-theorem bitRed_sameRun {X : Type} (G G' : Words) (hn : G.n = G'.n) (hm : G.m = G'.m)
+theorem bitRed_sameRun {X : Type} (G G' H H' : Words) (hn : G.n = G'.n) (hm : G.m = G'.m)
     (hc : G.count = G'.count) (hM : G.M = G'.M) (hW : G.W = G'.W) (hrd : G.rd = G'.rd)
-    (B : Batch X R) (ok ok' : X → Bool) : (bitRed G B ok).SameRun (bitRed G' B ok') := by
-  obtain ⟨n, m, count, M, W, rd, wbit⟩ := G
-  obtain ⟨n', m', count', M', W', rd', wbit'⟩ := G'
-  simp only at hn hm hc hM hW hrd
-  subst hn hm hc hM hW hrd
-  have hf : B.gatherFinal ⟨n, m, count, M, W, rd, wbit⟩ = B.gatherFinal ⟨n, m, count, M, W, rd, wbit'⟩ :=
-    rfl
+    (hn' : H.n = H'.n) (hm' : H.m = H'.m) (hc' : H.count = H'.count) (hM' : H.M = H'.M)
+    (hW' : H.W = H'.W) (hrd' : H.rd = H'.rd)
+    (A Bm : Runs X R) (B : Batch X R) (ok ok' : X → Bool) :
+    (bitRed G H A Bm B ok).SameRun (bitRed G' H' A Bm B ok') := by
+  obtain ⟨n, m, M, count, W, rd, wbit⟩ := G
+  obtain ⟨n', m', M', count', W', rd', wbit'⟩ := G'
+  obtain ⟨hn₀, hm₀, hM₀, hc₀, hW₀, hrd₀, hw₀⟩ := H
+  obtain ⟨hn₁, hm₁, hM₁, hc₁, hW₁, hrd₁, hw₁⟩ := H'
+  simp only at hn hm hc hM hW hrd hn' hm' hc' hM' hW' hrd'
+  subst hn hm hc hM hW hrd hn' hm' hc' hM' hW' hrd'
+  have hs : segFinal (R := R) ⟨n, m, M, count, W, rd, wbit⟩ A
+      = segFinal ⟨n, m, M, count, W, rd, wbit'⟩ A := rfl
+  have hk : maskFinal (R := R) ⟨hn₀, hm₀, hM₀, hc₀, hW₀, hrd₀, hw₀⟩ Bm
+      = maskFinal ⟨hn₀, hm₀, hM₀, hc₀, hW₀, hrd₀, hw₁⟩ Bm := rfl
   unfold bitRed
-  rw [hf]
-  exact ((((powRed_sameRun _ _ _ _ _).comp (step_sameRun _ _ _ _)).comp (scRed_sameRun _ _ _ _ _ _ _)).comp
-    ((step_sameRun _ _ _ _).comp (scRed_sameRun _ _ _ _ _ _ _))).comp (step_sameRun _ _ _ _)
-
-theorem maskRed_sameRun {X : Type} (Mk Mk' : Mask R) (hkb : Mk.kb = Mk'.kb) (hLB : Mk.LB = Mk'.LB)
-    (hjc : Mk.jc = Mk'.jc) (hb : Mk.basis = Mk'.basis) (rhoV gam : X → List R) (valA Qv : X → R)
-    (ok ok' : X → Bool) (tagR tagF : Nat) :
-    (maskRed Mk rhoV gam valA Qv ok tagR tagF).SameRun (maskRed Mk' rhoV gam valA Qv ok' tagR tagF) := by
-  obtain ⟨kb, LB, jc, basis, mbit⟩ := Mk
-  obtain ⟨kb', LB', jc', basis', mbit'⟩ := Mk'
-  simp only at hkb hLB hjc hb
-  subst hkb hLB hjc hb
-  have hf : maskFinal (R := R) ⟨kb, LB, jc, basis, mbit⟩ rhoV gam
-      = maskFinal ⟨kb, LB, jc, basis, mbit'⟩ rhoV gam := rfl
-  unfold maskRed
-  rw [hf]
-  exact (((powRed_sameRun 2 _ _ _ _).comp (step_sameRun 0 _ _ _)).comp
-    (scRed_sameRun _ _ _ _ _ _ _)).comp (step_sameRun _ _ _ _)
+  rw [hs, hk]
+  exact (((((((powRed_sameRun _ _ _ _ _).comp (step_sameRun _ _ _ _)).comp
+    (scRed_sameRun _ _ _ _ _ _ _)).comp (step_sameRun _ _ _ _)).comp
+    ((scRed_sameRun _ _ _ _ _ _ _).comp (step_sameRun _ _ _ _))).comp (step_sameRun _ _ _ _)).comp
+    ((scRed_sameRun _ _ _ _ _ _ _).comp (step_sameRun _ _ _ _)))
 
 /-- **The receiver reads no committed data.** Two committed segments and masks give receivers
 with the same challenges and the same run: the committed tables enter `Plan.chain` only through
 the claims its soundness is about. -/
-theorem Plan.chain_run_public (P : Plan) (seg seg' : Nat → BitVec 64) (g : R) (basis : Nat → R)
-    (mbit mbit' : Nat → Bool) : (P.chain seg g basis mbit).SameRun (P.chain seg' g basis mbit') := by
-  have sA := rootRed_sameRun P.n P.kb P.kc ((P.cols seg g).leaf P.n) ((P.lin seg g).leaf P.n)
-    ((P.cols seg' g).leaf P.n) ((P.lin seg' g).leaf P.n)
-  have sB := (treeRed_sameRun 10 11 ((P.cols seg g).leaf P.n) ((P.cols seg' g).leaf P.n) P.kb P.n).frame
-    (treeIn ((P.lin seg g).leaf P.n) P.n P.kc) (treeIn ((P.lin seg' g).leaf P.n) P.n P.kc)
-  have sC := (colRed_sameRun (P.cols seg g) (P.cols seg' g) rfl rfl rfl (P.mask basis mbit).q
-    (P.mask basis mbit').q P.n P.kb).frame (treeIn ((P.lin seg g).leaf P.n) P.n P.kc)
-    (treeIn ((P.lin seg' g).leaf P.n) P.n P.kc)
-  have sD := forestBatch_sameRun P.n P.κ P.K (P.cols seg g).abar (P.cols seg' g).abar
-    (fun x : ColC R × PtC R => x.1.2.1) (fun x k => x.1.2.2.getD k zero) (P.okD seg g basis mbit)
-    (P.okD seg' g basis mbit')
-  have sE := (treeRed_sameRun 12 13 ((P.forest seg g).leaf P.n) ((P.forest seg' g).leaf P.n) P.ka
-    (P.n + P.κ)).frame (fun x : ColC R × PtC R => P.okD seg g basis mbit x && decide (x.1.2.1.length = P.n))
-    (fun x => P.okD seg' g basis mbit' x && decide (x.1.2.1.length = P.n))
-  have sF := ((treeRed_sameRun 14 15 ((P.lin seg g).leaf P.n) ((P.lin seg' g).leaf P.n) P.kc P.n).frameL
-    (P.inCO seg g basis mbit) (P.inCO seg' g basis mbit')).frameL
-    (treeIn ((P.forest seg g).leaf P.n) (P.n + P.κ + P.ka) 0)
-    (treeIn ((P.forest seg' g).leaf P.n) (P.n + P.κ + P.ka) 0)
-  have sG := bitRed_sameRun (P.words seg) (P.words seg') rfl rfl rfl rfl rfl rfl (P.batch g)
-    (P.okY seg g basis mbit) (P.okY seg' g basis mbit')
-  have sH := maskRed_sameRun (P.mask basis mbit) (P.mask basis mbit') rfl rfl rfl rfl
-    (fun z : BitC R => z.1.1.1.2.1.1.1.1.2.1) (fun z => z.1.1.1.2.1.1.1.2) P.valA
-    (fun z => z.1.1.1.2.1.1.2) (P.okH seg g) (P.okH seg' g) 19 20
-  have sI : (Red.step (R := R) 0 (P.finalCheck g) (Mask.out (P.mask basis mbit) (P.okH seg g))).SameRun
-      (Red.step 0 (P.finalCheck g) (Mask.out (P.mask basis mbit') (P.okH seg' g))) := ⟨rfl, rfl⟩
-  exact ((((((((sA.comp sB).comp sC).comp sD).comp sE).comp sF).comp sG).comp sH).comp sI)
+theorem Plan.chain_run_public (P : Plan) (seg seg' : Nat → BitVec 64) (gen : R) (basis : Nat → R)
+    (mbit mbit' : Nat → Bool) :
+    (P.chain seg gen basis mbit).SameRun (P.chain seg' gen basis mbit') := by
+  have sA := rootRed_sameRun (P.tree0 seg gen) (P.tree0 seg' gen) rfl P.G
+  have sB := batchTreeRed_sameRun (P.tree0 seg gen) (P.tree0 seg' gen) rfl rfl rfl 10 11 P.D0 0
+  have sC := colRed_sameRun (P.cols seg gen) (P.cols seg' gen) rfl rfl rfl rfl (Plan.maskQ basis mbit)
+    (Plan.maskQ basis mbit') P.n P.kb P.kbg (P.carry0 seg gen) (P.carry0 seg' gen)
+  have sE := (batchTreeRed_sameRun (P.tree1 seg gen) (P.tree1 seg' gen) rfl rfl rfl 12 13 P.D1 0).frame
+    (P.inCO seg gen basis mbit) (P.inCO seg' gen basis mbit')
+  have sG := bitRed_sameRun (P.words seg) (P.words seg') (P.maskWords mbit) (P.maskWords mbit')
+    rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl (P.segRuns gen) (P.maskRuns basis) P.batch
+    P.okY P.okY
+  have hF : P.finalCheck seg gen basis mbit = P.finalCheck seg' gen basis mbit' := rfl
+  unfold Plan.chain Plan.colPhase Plan.bitPhase
+  rw [hF]
+  exact (((((sA.comp sB).comp sC).comp (step_sameRun _ _ _ _)).comp sE).comp sG).comp
+    (step_sameRun _ _ _ _)
 
 end SameRun
 
