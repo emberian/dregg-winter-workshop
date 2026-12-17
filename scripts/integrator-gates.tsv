@@ -168,3 +168,4 @@ advproof	dsig-slab	test:forest_opening	-	-	light	DSIG_THREADS=4 RAYON_NUM_THREAD
 zkinfer	panzk-zkvm	lib	-	an_open_weights_thought_is_accepted_on_its_proof commons_mind_enforces_mail_pump_floor_reserve_and_seed_binding	light	-	--nocapture
 semvm-cost	panzk-zkvm	test:sem_vm_turn_cost	-	-	light	DSIG_THREADS=4 DSIG_SLAB_TRACE=1 DSIG_PCS_TRACE=1 SEMVM_VERIFY_TRACE=1	--test-threads=1 --nocapture
 mesh-assoc	path:dreggference/crates/dreggference-fiat	lib	-	linked_decisions_match_the_lean_evaluation	light	-	-
+certcall-records	panzk-zkvm	test:witnessed_call_records	-	one_direction_opens_in_a_hiding_proof_and_verifies a_statement_for_other_records_or_another_secret_is_not_this_proofs	heavy	-	--nocapture
