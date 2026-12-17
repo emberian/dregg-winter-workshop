@@ -33,6 +33,14 @@ Join key that publishes kind `own` (`quadJoinGate_sound`, for every `own`):
 and `quadJoinGate 3` (`quad_shared_gate.wprg`) for the shared-opening Join.
 Each child slot holds the two bits of its kind as selector words.
 
+The shared-opening Join verifies four children in one node. `fanGate n own`
+is the gate of a Join key with `n` children for every `n ≥ 2`, and
+`fanGate_sound` holds for every such `n`: each child's kind and selected
+digest as above, and a new size that is the sum of the children's sizes plus
+`n - 1`, the number of binary joins the node proves. `quadJoinGate own` is
+`fanGate 2 own`, and `fanGate 4 3` (`fan4_shared_gate.wprg`) is the gate of
+the four-child shared-opening Join.
+
 A phase bit or a rolling hash could not replace the size: a local step
 relation can then admit a proof with no leaf below it. Every node is
 strictly larger than its children.
@@ -496,43 +504,201 @@ theorem quadStepGate_sound (w : Nat → Word) (h : quadStepGate.Sat w) :
 
 #assert_std_axioms quadStepGate_sound
 
-/-- The gate of a Join key that publishes kind `own`: two children, each
-    of kind 0, 1, 2 or 3. `quadJoinGate 2` is the gate of the Join key over
-    closed receipts and `quadJoinGate 3` of the shared-opening Join key.
+/-! ## The gate of a Join key with `n` children
 
-    Words 0..6 the carried Step digest, 7..13 the carried Join digest,
-    14..20 the carried Shared digest, 21..27 the registered Base digest
-    (fixed by the key). Word 28 is the left child's kind and 29..33 its
-    size, 34 the right child's kind and 35..39 its size. Words 40..46 and
-    47..53 are the digests the two children are verified under and 54..58
-    the new size. The rest are working words: 59 the constant one and 60
-    the kind the key publishes for itself, fixed to `own`; for the left
-    slot 61 `h`, 62 and 63 the sign words, 64 `l`, 65..71 the Base-or-Step
-    choice and 72..78 the Join-or-Shared choice; for the right slot 79 `h`,
-    80 and 81 the sign words, 82 `l`, 83..89 and 90..96 the two choices;
-    per word `i` of the sum, 97 + i the left size plus carry in, 102 + i
-    and 107 + i the two partial carries and 112 + i the carry out; 116 (the
-    last carry out) and 117 are fixed to zero. The selector words of the
-    left child are 64 and 61, of the right child 82 and 79. -/
-def quadJoinGate (own : Word) : WordCircuit :=
-  { numWords := 118, inputWords := 40, outputOffset := 40, outputWords := 19,
+A Join of `n` children proves a left comb of `n - 1` applications of the
+binary join program, so its size is the sum of the children's sizes plus
+`n - 1` (`PanZk.Zkvm.CycleSound`, `Keys.fan`). The arity is data here too:
+`fanGate n own` is one definition for every `n ≥ 2`, and `fanGate_sound`
+holds for every such `n`. -/
+
+/-- Word of child `i`'s kind; the five words of its size follow it. -/
+def fanKindWord (i : Nat) : Nat := 28 + 6 * i
+
+/-- First of the five words of child `i`'s size. -/
+def fanSizeWord (i : Nat) : Nat := 29 + 6 * i
+
+/-- First of the seven words of the digest child `i` is verified under. -/
+def fanDigestWord (n i : Nat) : Nat := 28 + 6 * n + 7 * i
+
+/-- First of the five words of the new size. -/
+def fanNewWord (n : Nat) : Nat := 28 + 13 * n
+
+/-- The constant one. -/
+def fanOneWord (n : Nat) : Nat := 33 + 13 * n
+
+/-- The kind the key publishes for itself. -/
+def fanOwnWord (n : Nat) : Nat := 34 + 13 * n
+
+/-- First of the eighteen working words of child `i`'s slot. -/
+def fanSlotWord (n i : Nat) : Nat := 35 + 13 * n + 18 * i
+
+/-- First of the twenty working words of step `j` of the size sum. -/
+def fanStepWord (n j : Nat) : Nat := 35 + 31 * n + 20 * j
+
+/-- First of the five words of the running sum after step `j`, for
+    `j + 2 < n`. -/
+def fanAccWord (n j : Nat) : Nat := 15 + 51 * n + 5 * j
+
+/-- The word fixed to zero that every partial-carry sum of the size shares. -/
+def fanZeroWord (n : Nat) : Nat := 5 + 56 * n
+
+/-- First of the five words step `j` of the size sum writes: the running
+    sum, and at the last step `j = n - 2` the new size. -/
+def fanOut (n j : Nat) : Nat := if j + 2 = n then fanNewWord n else fanAccWord n j
+
+/-- First of the five words step `j` of the size sum adds child `j + 1`'s
+    size to: child 0's size at step 0, the running sum of step `j - 1` after. -/
+def fanLeft (n j : Nat) : Nat := if j = 0 then fanSizeWord 0 else fanOut n (j - 1)
+
+/-- The slot of child `i`: `slotRows4` with `h`, the two sign words, `l` and
+    the two choices at the slot's working words. -/
+def fanSlot (n i : Nat) : List WordAndRow :=
+  slotRows4 (fanKindWord i) (fanSlotWord n i) (fanSlotWord n i + 1) (fanSlotWord n i + 2)
+    (fanSlotWord n i + 4) (fanSlotWord n i + 11) (fanDigestWord n i) (fanSlotWord n i + 3)
+
+/-- Step `j` of the size sum: `out = left + size (j + 1) + 1`. -/
+def fanStep (n j : Nat) : List WordAndRow :=
+  sumRows (fanLeft n j) (fanSizeWord (j + 1)) (fanOut n j) (fanOneWord n) (fanStepWord n j)
+    (fanStepWord n j + 5) (fanStepWord n j + 10) (fanStepWord n j + 15) (fanZeroWord n)
+
+/-- The gate of a Join key with `n ≥ 2` children that publishes kind `own`.
+    `fanGate 4 3` (`fan4_shared_gate.wprg`) is the gate of the shared-opening
+    Join over four children; `fanGate 2 own` is `quadJoinGate own`.
+
+    Words, for child `i < n` and sum step `j < n - 1`:
+    * 0..6 the carried Step digest, 7..13 the carried Join digest, 14..20
+      the carried Shared digest, 21..27 the registered Base digest (fixed by
+      the key);
+    * `28 + 6 i` child `i`'s kind and `29 + 6 i + m` (m < 5) its size; these
+      end the input words, `inputWords = 28 + 6 n`;
+    * `28 + 6 n + 7 i + m` (m < 7) the digest child `i` is verified under;
+    * `28 + 13 n + m` (m < 5) the new size; the output words are
+      `28 + 6 n .. 32 + 13 n`, `outputOffset = 28 + 6 n`,
+      `outputWords = 7 n + 5`;
+    * `33 + 13 n` the constant one, `34 + 13 n` the kind the key publishes,
+      fixed to `own`;
+    * from `b = 35 + 13 n + 18 i` child `i`'s slot: `b` is `h`, `b + 1` and
+      `b + 2` the sign words, `b + 3` is `l`, `b + 4 + m` the Base-or-Step
+      choice and `b + 11 + m` the Join-or-Shared choice (m < 7); the child's
+      selector words are `b + 3` and `b`;
+    * from `s = 35 + 31 n + 20 j` step `j` of the size sum, which adds child
+      `j + 1`'s size and one to the running sum (child 0's size at `j = 0`):
+      per word `m < 5`, `s + m` the left word plus carry in, `s + 5 + m` and
+      `s + 10 + m` the two partial carries, `s + 15 + m` the carry out;
+      `s + 19`, the last carry out, is fixed to zero;
+    * `15 + 51 n + 5 j + m` (m < 5) the running sum after step `j`, for
+      `j < n - 2`; step `n - 2` writes the new size;
+    * `5 + 56 n` the zero word of every partial-carry sum, fixed to zero.
+    `numWords = 6 + 56 n`.
+
+    Rows, in order: the constant one; `own`; the zero word; the last carry of
+    each step `j < n - 1`; the top 16 bits of words 6, 13 and 20 zero;
+    `slotRows4` of each child `i < n` (26 rows each); `sumRows` of each step
+    `j < n - 1` (30 rows each). `57 n - 25` rows. -/
+def fanGate (n : Nat) (own : Word) : WordCircuit :=
+  { numWords := 6 + 56 * n, inputWords := 28 + 6 * n, outputOffset := 28 + 6 * n,
+    outputWords := 7 * n + 5,
     andRows :=
-      [WordAndRow.eqLin (wd 59) (WordLin.const 1#64),
-       WordAndRow.eqLin (wd 60) (WordLin.const own),
-       WordAndRow.eqLin (wd 117) WordLin.zero,
-       WordAndRow.eqLin (wd 116) WordLin.zero,
-       WordAndRow.eqLin (WordLin.shift 6 (.srl 16)) WordLin.zero,
+      [WordAndRow.eqLin (wd (fanOneWord n)) (WordLin.const 1#64),
+       WordAndRow.eqLin (wd (fanOwnWord n)) (WordLin.const own),
+       WordAndRow.eqLin (wd (fanZeroWord n)) WordLin.zero] ++
+      (List.range (n - 1)).map
+        (fun j => WordAndRow.eqLin (wd (fanStepWord n j + 19)) WordLin.zero) ++
+      [WordAndRow.eqLin (WordLin.shift 6 (.srl 16)) WordLin.zero,
        WordAndRow.eqLin (WordLin.shift 13 (.srl 16)) WordLin.zero,
        WordAndRow.eqLin (WordLin.shift 20 (.srl 16)) WordLin.zero] ++
-      slotRows4 28 61 62 63 65 72 40 64 ++ slotRows4 34 79 80 81 83 90 47 82 ++
-      sumRows 29 35 54 59 97 102 107 112 117,
+      (List.range n).flatMap (fanSlot n) ++ (List.range (n - 1)).flatMap (fanStep n),
     mulRows := [] }
+
+/-- A running sum `acc` whose first value is `sz 0 + sz 1 + 1` and whose
+    every next value adds the next `sz` and one is, after step `j`, the sum
+    of the first `j + 2` values of `sz` plus `j + 1`. For every length `m`. -/
+theorem chain_sum (sz acc : Nat → Nat) (m : Nat) (first : acc 0 = sz 0 + sz 1 + 1)
+    (next : ∀ j, j + 1 < m → acc (j + 1) = acc j + sz (j + 2) + 1) :
+    ∀ j, j < m → acc j = ((List.range (j + 2)).map sz).sum + (j + 1)
+  | 0, _ => by
+    rw [first]
+    simp [List.range_succ]
+  | j + 1, hj => by
+    rw [next j hj, chain_sum sz acc m first next j (by omega),
+      show j + 1 + 2 = (j + 2) + 1 by omega, List.range_succ (n := j + 2)]
+    simp only [List.map_append, List.sum_append, List.map_cons, List.map_nil, List.sum_cons,
+      List.sum_nil]
+    omega
+
+#assert_std_axioms chain_sum
+
+/-- **Every satisfying trace of the gate of a Join key with `n ≥ 2`
+    children, for every `n`, gives every child a kind 0, 1, 2 or 3, the
+    digest `pick4` selects for that kind among Base, Step, Join and Shared,
+    and the kind's two bits in its selector words; makes the new size the
+    sum of the children's sizes plus `n - 1` as natural numbers; has the top
+    16 bits of each carried digest zero; and publishes kind `own`.** No
+    assumption is made about how the trace was produced. -/
+theorem fanGate_sound (n : Nat) (two : 2 ≤ n) (own : Word) (w : Nat → Word)
+    (h : (fanGate n own).Sat w) :
+    (∀ i, i < n →
+      (w (fanKindWord i) = 0#64 ∨ w (fanKindWord i) = 1#64 ∨ w (fanKindWord i) = 2#64 ∨
+        w (fanKindWord i) = 3#64) ∧
+      (∀ m, m < 7 → w (fanDigestWord n i + m) =
+        pick4 (w (fanKindWord i)) (w (21 + m)) (w m) (w (7 + m)) (w (14 + m))) ∧
+      w (fanSlotWord n i + 3) =
+        (if w (fanKindWord i) = 1#64 ∨ w (fanKindWord i) = 3#64 then 1#64 else 0#64) ∧
+      w (fanSlotWord n i) =
+        (if w (fanKindWord i) = 2#64 ∨ w (fanKindWord i) = 3#64 then 1#64 else 0#64)) ∧
+    value (fun k => w (fanNewWord n + k.val)) =
+      ((List.range n).map fun i => value (fun k => w (fanSizeWord i + k.val))).sum + (n - 1) ∧
+    w 6 >>> 16 = 0#64 ∧ w 13 >>> 16 = 0#64 ∧ w 20 >>> 16 = 0#64 ∧
+    w (fanOwnWord n) = own := by
+  have rows := h.1
+  simp only [fanGate, List.forall_mem_append, List.forall_mem_cons, List.forall_mem_map,
+    List.forall_mem_flatMap, List.mem_range, List.not_mem_nil, false_imp_iff, implies_true,
+    and_true, WordAndRow.sat_eqLin_iff, wd, WordLin.eval_word, WordLin.eval_const,
+    WordLin.eval_zero, WordLin.eval_shift, eval_srl16] at rows
+  obtain ⟨⟨⟨⟨⟨one, mine, zero⟩, lasts⟩, hs, hj, hf⟩, slots⟩, steps⟩ := rows
+  have step : ∀ j, j < n - 1 → value (fun k => w (fanOut n j + k.val)) =
+      value (fun k => w (fanLeft n j + k.val)) +
+        value (fun k => w (fanSizeWord (j + 1) + k.val)) + 1 := fun j hj =>
+    sumRows_sound (steps j hj) one zero (lasts j hj)
+  have chain := chain_sum (fun i => value (fun k => w (fanSizeWord i + k.val)))
+    (fun j => value (fun k => w (fanOut n j + k.val))) (n - 1)
+    (by have s := step 0 (by omega); simpa [fanLeft] using s)
+    (fun j hj => by
+      have s := step (j + 1) hj
+      simpa [fanLeft] using s)
+    (n - 2) (by omega)
+  have last : fanOut n (n - 2) = fanNewWord n := by
+    simp [fanOut, show n - 2 + 2 = n by omega]
+  rw [last, show n - 2 + 2 = n by omega, show n - 2 + 1 = n - 1 by omega] at chain
+  exact ⟨fun i hi => slotRows4_sound (slots i hi), chain, hs, hj, hf, mine⟩
+
+#assert_std_axioms fanGate_sound
+
+/-- The gate of a Join key with two children that publishes kind `own`:
+    `fanGate 2 own`. `quadJoinGate 2` (`quad_join_gate.wprg`) is the gate of
+    the Join key over closed receipts and `quadJoinGate 3`
+    (`quad_shared_gate.wprg`) of the shared-opening Join key while it runs
+    two children.
+
+    At `n = 2` the layout of `fanGate` is: word 28 the left child's kind and
+    29..33 its size, 34 the right child's kind and 35..39 its size. Words
+    40..46 and 47..53 are the digests the two children are verified under
+    and 54..58 the new size. 59 is the constant one and 60 the kind the key
+    publishes for itself; for the left slot 61 `h`, 62 and 63 the sign
+    words, 64 `l`, 65..71 the Base-or-Step choice and 72..78 the
+    Join-or-Shared choice; for the right slot 79 `h`, 80 and 81 the sign
+    words, 82 `l`, 83..89 and 90..96 the two choices; per word `i` of the
+    sum, 97 + i the left size plus carry in, 102 + i and 107 + i the two
+    partial carries and 112 + i the carry out; 116 (the last carry out) and
+    117 are fixed to zero. -/
+def quadJoinGate (own : Word) : WordCircuit := fanGate 2 own
 
 /-- **Every satisfying trace of a Join key's gate selects both children's
     digests by their kinds among Base, Step, Join and Shared, adds the two
     sizes and one exactly, holds each child's two selector bits, has the
-    top 16 bits of each carried digest zero and publishes kind `own`.** No
-    assumption is made about how the trace was produced. -/
+    top 16 bits of each carried digest zero and publishes kind `own`.**
+    `fanGate_sound` at `n = 2`, at the words of that layout. -/
 theorem quadJoinGate_sound (own : Word) (w : Nat → Word) (h : (quadJoinGate own).Sat w) :
     (w 28 = 0#64 ∨ w 28 = 1#64 ∨ w 28 = 2#64 ∨ w 28 = 3#64) ∧
     (w 34 = 0#64 ∨ w 34 = 1#64 ∨ w 34 = 2#64 ∨ w 34 = 3#64) ∧
@@ -548,15 +714,16 @@ theorem quadJoinGate_sound (own : Word) (w : Nat → Word) (h : (quadJoinGate ow
     w 82 = (if w 34 = 1#64 ∨ w 34 = 3#64 then 1#64 else 0#64) ∧
     w 79 = (if w 34 = 2#64 ∨ w 34 = 3#64 then 1#64 else 0#64) ∧
     w 60 = own := by
-  have rows := h.1
-  simp only [quadJoinGate, List.cons_append, List.nil_append, List.forall_mem_cons,
-    List.forall_mem_append, WordAndRow.sat_eqLin_iff, wd, WordLin.eval_word,
-    WordLin.eval_const, WordLin.eval_zero, WordLin.eval_shift, eval_srl16] at rows
-  obtain ⟨one, kind, zero, last, hs, hj, hf, ⟨left, right⟩, sum⟩ := rows
-  obtain ⟨kl, dl, lol, hil⟩ := slotRows4_sound left
-  obtain ⟨kr, dr, lor, hir⟩ := slotRows4_sound right
-  exact ⟨kl, kr, dl, dr, sumRows_sound sum one zero last, hs, hj, hf, lol, hil, lor, hir,
-    kind⟩
+  obtain ⟨slots, sum, hs, hj, hf, mine⟩ := fanGate_sound 2 (Nat.le_refl 2) own w h
+  obtain ⟨kl, dl, lol, hil⟩ := slots 0 (by decide)
+  obtain ⟨kr, dr, lor, hir⟩ := slots 1 (by decide)
+  have total : value (fun i => w (54 + i.val)) =
+      value (fun i => w (29 + i.val)) + value (fun i => w (35 + i.val)) + 1 := by
+    have pair : List.range 2 = [0, 1] := rfl
+    simp only [pair, List.map_cons, List.map_nil, List.sum_cons, List.sum_nil, fanNewWord,
+      fanSizeWord, Nat.reduceMul, Nat.reduceAdd, Nat.reduceSub, Nat.mul_zero, Nat.add_zero] at sum
+    omega
+  exact ⟨kl, kr, dl, dr, total, hs, hj, hf, lol, hil, lor, hir, mine⟩
 
 #assert_std_axioms quadJoinGate_sound
 
@@ -593,23 +760,53 @@ private def quadStepTrace (k : Word) (x : Nat) : Nat → Word :=
     else if 65 ≤ i ∧ i < 70 then BitVec.ofNat 64 (carryIn x 0 (i - 64))
     else 0#64
 
-private def quadJoinTrace (own kl kr : Word) (l r : Nat) : Nat → Word :=
-  slotTrace kl 28 61 62 63 65 72 40 64 <| slotTrace kr 34 79 80 81 83 90 47 82 fun i =>
-    if i < 28 then BitVec.ofNat 64 (i + 1)
-    else if 29 ≤ i ∧ i < 34 then BitVec.ofNat 64 (sizeWord l (i - 29))
-    else if 35 ≤ i ∧ i < 40 then BitVec.ofNat 64 (sizeWord r (i - 35))
-    else if 54 ≤ i ∧ i < 59 then BitVec.ofNat 64 (sizeWord (l + r + 1) (i - 54))
-    else if i = 59 then 1#64
-    else if i = 60 then own
-    else if 97 ≤ i ∧ i < 102 then
-      BitVec.ofNat 64 (sizeWord l (i - 97) + carryIn l r (i - 97))
-    else if 102 ≤ i ∧ i < 107 then
-      BitVec.ofNat 64 ((sizeWord l (i - 102) + carryIn l r (i - 102)) / 2 ^ 64)
-    else if 107 ≤ i ∧ i < 112 then
-      BitVec.ofNat 64 (((sizeWord l (i - 107) + carryIn l r (i - 107)) % 2 ^ 64 +
-        sizeWord r (i - 107)) / 2 ^ 64)
-    else if 112 ≤ i ∧ i < 117 then BitVec.ofNat 64 (carryIn l r (i - 111))
-    else 0#64
+/-- The assignment a Join key with `n` children makes, word for word as the
+    prover computes it: digest words 0..27 hold 1..28, child `i` has kind
+    `kinds[i]` and size `sizes[i]`; per slot `h = k >>> 1`,
+    `s0 = k <<< 63`, `s1 = h <<< 63`, `l = k ^^^ (h <<< 1)`, the first
+    choice Step if bit 0 of `k` is set and Base otherwise, the second Shared
+    or Join likewise, the selected digest the second choice if `h ≠ 0` and
+    the first otherwise; the size sum with its carries, step by step. -/
+private def fanAssign (n : Nat) (own : Word) (kinds : List Word) (sizes : List Nat) :
+    Array Word := Id.run do
+  let mut a := Array.replicate (6 + 56 * n) 0#64
+  for i in [0:28] do
+    a := a.set! i (BitVec.ofNat 64 (i + 1))
+  a := a.set! (fanOneWord n) 1#64
+  a := a.set! (fanOwnWord n) own
+  for i in [0:n] do
+    let k := kinds.getD i 0#64
+    let b := fanSlotWord n i
+    let h := k >>> 1
+    a := a.set! (fanKindWord i) k
+    a := a.set! b h
+    a := a.set! (b + 1) (k <<< 63)
+    a := a.set! (b + 2) (h <<< 63)
+    a := a.set! (b + 3) (k ^^^ (h <<< 1))
+    for m in [0:5] do
+      a := a.set! (fanSizeWord i + m) (BitVec.ofNat 64 (sizeWord (sizes.getD i 0) m))
+    for m in [0:7] do
+      let first := if k &&& 1#64 = 0#64 then a[21 + m]! else a[m]!
+      let second := if k &&& 1#64 = 0#64 then a[7 + m]! else a[14 + m]!
+      a := a.set! (b + 4 + m) first
+      a := a.set! (b + 11 + m) second
+      a := a.set! (fanDigestWord n i + m) (if h = 0#64 then first else second)
+  let mut l := sizes.getD 0 0
+  for j in [0:n - 1] do
+    let r := sizes.getD (j + 1) 0
+    let s := fanStepWord n j
+    for m in [0:5] do
+      let x := sizeWord l m + carryIn l r m
+      a := a.set! (s + m) (BitVec.ofNat 64 x)
+      a := a.set! (s + 5 + m) (BitVec.ofNat 64 (x / 2 ^ 64))
+      a := a.set! (s + 10 + m) (BitVec.ofNat 64 ((x % 2 ^ 64 + sizeWord r m) / 2 ^ 64))
+      a := a.set! (s + 15 + m) (BitVec.ofNat 64 (carryIn l r (m + 1)))
+      a := a.set! (fanOut n j + m) (BitVec.ofNat 64 (sizeWord (l + r + 1) m))
+    l := l + r + 1
+  return a
+
+private def fanSat (n : Nat) (own : Word) (a : Array Word) : Bool :=
+  decide ((fanGate n own).Sat fun i => a.getD i 0#64)
 
 private def kindWords : List Word := [0#64, 1#64, 2#64, 3#64]
 
@@ -619,14 +816,45 @@ private def kindWords : List Word := [0#64, 1#64, 2#64, 3#64]
 
 #guard [2#64, 3#64].all fun own => kindWords.all fun kl => kindWords.all fun kr =>
   [(0, 0), (2 ^ 64 - 1, 2 ^ 64 - 1), (2 ^ 256 - 1, 2 ^ 192), (2 ^ 319 - 1, 2 ^ 319 - 1)].all
-    fun (l, r) => decide ((quadJoinGate own).Sat (quadJoinTrace own kl kr l r))
+    fun (l, r) => fanSat 2 own (fanAssign 2 own [kl, kr] [l, r]) &&
+      decide ((quadJoinGate own).Sat fun i => (fanAssign 2 own [kl, kr] [l, r]).getD i 0#64)
+
+-- Four children of every combination of kinds, with sizes whose carries
+-- run through every word of every step and a total of `2^320 - 1`.
+#guard kindWords.all fun a => kindWords.all fun b => kindWords.all fun c =>
+  kindWords.all fun d =>
+    [[0, 0, 0, 0], [2 ^ 256 - 1, 2 ^ 256 - 1, 2 ^ 256 - 1, 2 ^ 256 - 1],
+     [2 ^ 318, 2 ^ 318, 2 ^ 318, 2 ^ 318 - 4]].all fun xs =>
+      fanSat 4 3#64 (fanAssign 4 3#64 [a, b, c, d] xs)
+
+#guard (fanGate 4 3#64).numWords = 230 && (fanGate 4 3#64).andRows.length = 203 &&
+  (fanGate 2 3#64).andRows.length = 89
 
 -- A candidate with a kind the gate does not have, a size that wraps or
 -- another published kind does not satisfy the gate.
 #guard !decide (quadStepGate.Sat (quadStepTrace 4#64 0)) &&
   !decide (quadStepGate.Sat (quadStepTrace 0#64 (2 ^ 320 - 1))) &&
-  !decide ((quadJoinGate 2#64).Sat (quadJoinTrace 2#64 0#64 0#64 (2 ^ 319) (2 ^ 319 - 1))) &&
-  !decide ((quadJoinGate 3#64).Sat (quadJoinTrace 2#64 0#64 0#64 0 0))
+  !fanSat 2 2#64 (fanAssign 2 2#64 [0#64, 0#64] [2 ^ 319, 2 ^ 319 - 1]) &&
+  !fanSat 2 3#64 (fanAssign 2 2#64 [0#64, 0#64] [0, 0]) &&
+  !decide ((quadJoinGate 2#64).Sat fun i =>
+    (fanAssign 2 2#64 [0#64, 0#64] [2 ^ 319, 2 ^ 319 - 1]).getD i 0#64) &&
+  !decide ((quadJoinGate 3#64).Sat fun i => (fanAssign 2 2#64 [0#64, 0#64] [0, 0]).getD i 0#64)
+
+-- At four children: a kind 4, a total of `2^320` or a sum that wraps at
+-- its first step, another published kind, one size word, one word of the
+-- new size or one selected digest word changed.
+#guard
+  let xs := [2 ^ 256 - 1, 2 ^ 64, 2 ^ 128 - 1, 5]
+  let ok := fanAssign 4 3#64 [1#64, 3#64, 2#64, 0#64] xs
+  fanSat 4 3#64 ok &&
+  !fanSat 4 3#64 (fanAssign 4 3#64 [1#64, 3#64, 4#64, 0#64] xs) &&
+  !fanSat 4 3#64 (fanAssign 4 3#64 [0#64, 0#64, 0#64, 0#64]
+    [2 ^ 318, 2 ^ 318, 2 ^ 318, 2 ^ 318 - 3]) &&
+  !fanSat 4 3#64 (fanAssign 4 3#64 [0#64, 0#64, 0#64, 0#64] [2 ^ 319, 2 ^ 319, 0, 0]) &&
+  !fanSat 4 3#64 (fanAssign 4 2#64 [1#64, 3#64, 2#64, 0#64] xs) &&
+  !fanSat 4 3#64 (ok.modify (fanSizeWord 2 + 1) (· + 1#64)) &&
+  !fanSat 4 3#64 (ok.modify (fanNewWord 4 + 4) (· + 1#64)) &&
+  !fanSat 4 3#64 (ok.modify (fanDigestWord 4 3 + 6) (· + 1#64))
 
 /-- The emitted bytes of each gate decode back to it. -/
 example : decodeWordCircuitWprg (encodeWordCircuitWprg quadStepGate) = .ok quadStepGate := by
@@ -642,6 +870,12 @@ example : decodeWordCircuitWprg (encodeWordCircuitWprg (quadJoinGate 2#64)) =
 
 example : decodeWordCircuitWprg (encodeWordCircuitWprg (quadJoinGate 3#64)) =
     .ok (quadJoinGate 3#64) := by
+  apply decodeWordCircuitWprg_encode
+  unfold WordCircuit.FitsU32
+  decide +kernel
+
+example : decodeWordCircuitWprg (encodeWordCircuitWprg (fanGate 4 3#64)) =
+    .ok (fanGate 4 3#64) := by
   apply decodeWordCircuitWprg_encode
   unfold WordCircuit.FitsU32
   decide +kernel

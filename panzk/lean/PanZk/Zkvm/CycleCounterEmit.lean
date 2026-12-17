@@ -12,3 +12,4 @@ def main (args : List String) : IO Unit := do
   IO.FS.writeBinFile s!"{dir}/quad_step_gate.wprg" (encodeWordCircuitWprg quadStepGate)
   IO.FS.writeBinFile s!"{dir}/quad_join_gate.wprg" (encodeWordCircuitWprg (quadJoinGate 2#64))
   IO.FS.writeBinFile s!"{dir}/quad_shared_gate.wprg" (encodeWordCircuitWprg (quadJoinGate 3#64))
+  IO.FS.writeBinFile s!"{dir}/fan4_shared_gate.wprg" (encodeWordCircuitWprg (fanGate 4 3#64))
