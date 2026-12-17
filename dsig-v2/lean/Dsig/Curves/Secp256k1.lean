@@ -360,7 +360,8 @@ theorem ecrecover_of_rel (hG : GroupLaw) {Q : Nat × Nat} {e r s v : Nat} (h : R
 /-- The example's private key `0x4646…46`. -/
 def eip155Key : Nat := 0x4646464646464646464646464646464646464646464646464646464646464646
 
-/-- Its public key `d G`. -/
+/-- Its public key `d G`; `keccak256(Q_x || Q_y)` ends in `9d8a62f6…4855a4f`, the sender address
+EIP-155 gives. -/
 def eip155Q : Nat × Nat :=
   (curve.shamir 256 (some (gx, gy)) none none eip155Key.testBit (fun _ => false) 256).getD (0, 0)
 
