@@ -569,6 +569,75 @@ def plainStmt {block : BlockContext} {tx : Jaune.Transaction} {index : Nat} {pri
         · rw [hoth a has hat hac]
       simp [view, upd, look, hst]
 
+/-! ### A recorded plain transfer meets `plainStmt`'s conditions
+
+Transaction 24 of mainnet block 26651203 (`consensus/ethcap/mainnet/26651203`; its words as
+`evm-block-access` prints them): an EIP-1559 transfer of 0.0477 ether with no call data, on BPO2.
+Its signature recovers to the recorded sender, every condition of `plainStmt` holds on the
+words of the three accounts before it and the block gas used before it, and Jaune's run on a
+state with those words writes `plainStmt`'s words. -/
+
+def recBlock : BlockContext :=
+  { fork := .bpo2, chainId := 1, gasLimit := 60000000, blockHashes := []
+    coinbase := 0x396343362be2a4da1ce0c1c210945346fb82aa49, number := 26651203
+    baseFeePerGas := 376532539, timestamp := 0, prevRandao := 0, excessBlobGas := 0
+    parentBeaconBlockRoot := 0 }
+
+def recRaw : Bytes := TxEnvelope.hexBytes
+  "02f874018302d7fb849502f90084b5920ce982520894f5edc0c3d663e3e8248ed2c43bcb38700164704087010f88d56cd07580c001a09a45c197e43db8bfcd18afd484e775b86e5357500b0f9729dd6c3ede74663ef2a01c8a0d6d2165efedf2b0934260f9eaaf29a79f2f0b840eb19ae26ca821c24e59"
+
+def recSender : Address := 0x6928f3e126dbac9923d52300fdef714b280b305c
+def recRecipient : Address := 0xf5edc0c3d663e3e8248ed2c43bcb387001647040
+
+/-- The three accounts with the recorded words before the transaction (their storage is empty
+in the recording: all three have no code). -/
+def recState : State :=
+  (((∅ : State).set recSender ⟨186363, (43190284150614418033 : Nat).toU256, .empty, .empty⟩).set recRecipient
+    ⟨162, (301778168070679 : Nat).toU256, .empty, .empty⟩).set recBlock.coinbase
+    ⟨1142103, (4965055333388592231 : Nat).toU256, .empty, .empty⟩
+
+-- plainStmt's conditions on transaction 24's words: G = 2643048 is the block gas used before it,
+-- bs, nt, bt, nc, bc the recorded words, the coinbase's code hash that of no code.
+#guard match Bytes.toExceptTransaction recRaw with
+  | .ok tx =>
+    match tx.type with
+    | .eip1559 cid prio maxFee (some t) al =>
+      let G := 2643048
+      let bs := 43190284150614418033
+      let nt := 162
+      let bt := 301778168070679
+      let nc := 1142103
+      let bc := 4965055333388592231
+      let p := price recBlock prio maxFee
+      cid == recBlock.chainId && al.isEmpty && tx.data.isEmpty && t == recRecipient &&
+      (match recoverSender recBlock.chainId tx with | .ok s => s == recSender | .error _ => false) &&
+      decide (tx.gasLimit ≤ recBlock.gasLimit - G) && t != recSender && recSender != recBlock.coinbase &&
+      t != recBlock.coinbase && !(decide (recBlock.rules.isPrecompile t)) && decide (21000 ≤ tx.gasLimit) &&
+      (match recBlock.rules.tx.maxGas with | some m => decide (tx.gasLimit ≤ m) | none => true) &&
+      tx.nonce != UInt64.max && tx.nonce.toNat == 186363 && decide (prio ≤ maxFee) &&
+      decide (recBlock.baseFeePerGas ≤ maxFee) && decide (tx.gasLimit * maxFee ≤ U256.max.toNat) &&
+      decide (tx.gasLimit * maxFee + tx.value ≤ bs) && decide (bt + tx.value < 2 ^ 256) &&
+      decide (bc + 21000 * (p - recBlock.baseFeePerGas) < 2 ^ 256) &&
+      !(nt == 0 && bt + tx.value == 0) && nc != 0
+    | _ => false
+  | .error _ => false
+
+-- Jaune's run on the recorded words gives plainStmt's writes: the sender's nonce and balance,
+-- the recipient's balance, the coinbase's balance.
+#guard match Bytes.toExceptTransaction recRaw with
+  | .ok tx =>
+    match tx.type, Transaction.run recBlock recState BlockOutput.init tx 0 with
+    | .eip1559 _ prio maxFee _ _, .ok (r, out) =>
+      let p := price recBlock prio maxFee
+      (r.state.get recSender).nonce.toNat == 186364 &&
+      (r.state.get recSender).balance.toNat == 43190284150614418033 - 21000 * p - tx.value &&
+      (r.state.get recRecipient).balance.toNat == 301778168070679 + tx.value &&
+      (r.state.get recBlock.coinbase).balance.toNat ==
+        4965055333388592231 + 21000 * (p - recBlock.baseFeePerGas) &&
+      out.blockGasUsed == 21000
+    | _, _ => false
+  | .error _ => false
+
 /-! ## Withdrawals
 
 `withdrawalsStmt`: Jaune's withdrawals step (`processWithdrawalsState`: each withdrawal's amount
