@@ -1,7 +1,11 @@
 //! Captured Solana banks folded by the fold's fixed Step and Join programs.
 //!
-//! The programs are `PanZk.Solana.FoldStep.stepCircuit` (`descriptors/solana_fold_step.wprg`)
-//! and `PanZk.Solana.FoldJoin.joinCircuit` (`descriptors/solana_fold_join.wprg`).
+//! The programs are `PanZk.Solana.FoldStep.stepCircuit` and `PanZk.Solana.FoldJoin.joinCircuit`
+//! with their hash compressions as one uniform block each (`FoldStep.stepBlocked`,
+//! `FoldJoin.joinBlocked`; `descriptors/solana_fold_{step,join}.slbc` and their word maps `.from`,
+//! written by `solana-fold-blocks`), registered by `Program::from_lean_slbc` and
+//! `join_from_lean_slbc` (`FoldBlocksCycle` states what a key registering them performs). A script
+//! names words of the programs written out; `solana_blocked` places them in the blocked layout.
 //! `FoldStep.stepCircuit_acts` says every Step application performs a sequence of `Fold.Act`s
 //! (open a change, absorb a chunk, merge, finish an image, close, begin a chain of banks) and
 //! `FoldJoin.joinCircuit_jact` that every Join application performs a `Fold.JAct` (concatenate two
@@ -36,15 +40,17 @@
 //! SOLANA_FOLD_DIR=... cargo test --locked -p panzk-zkvm --test solana_fold captured_bank_ -- --ignored --nocapture
 //! ```
 use dsig_sheetpan::transition::join::prefix::{Count, Cycle, Program, Start};
-use dsig_slab::word_ops::WordCircuitBundle;
-use panzk_zkvm::simd_jit::CompiledWordWitness;
 use std::time::{Duration, Instant};
 
+mod solana_blocked;
 mod solana_vector;
+use solana_blocked::Blocked;
 use solana_vector::placed;
 
-const STEP_WPRG: &[u8] = include_bytes!("../descriptors/solana_fold_step.wprg");
-const JOIN_WPRG: &[u8] = include_bytes!("../descriptors/solana_fold_join.wprg");
+const STEP_SLBC: &[u8] = include_bytes!("../descriptors/solana_fold_step.slbc");
+const JOIN_SLBC: &[u8] = include_bytes!("../descriptors/solana_fold_join.slbc");
+const STEP_FROM: &[u8] = include_bytes!("../descriptors/solana_fold_step.from");
+const JOIN_FROM: &[u8] = include_bytes!("../descriptors/solana_fold_join.from");
 const LIGHT: &[u8] = include_bytes!("../descriptors/solana_fold_light.script");
 /// `Fold.stateWords`.
 const STATE: usize = 1294;
@@ -96,23 +102,18 @@ fn script(bytes: &[u8]) -> (Vec<Record<'_>>, &[u8]) {
 
 /// A program, and its solver for the words every vector of the script places.
 struct Solver {
-    bundle: WordCircuitBundle,
+    blocked: Blocked,
     /// The declared input words: one state for a Step, two for a Join.
     inputs: usize,
-    compiled: Option<(Vec<usize>, CompiledWordWitness)>,
 }
 
 impl Solver {
-    fn new(wprg: &[u8], states: usize) -> Self {
-        let bundle = WordCircuitBundle::from_lean_wprg_bytes(wprg).unwrap();
-        assert_eq!(bundle.input_words, states * STATE);
-        assert_eq!(bundle.output_offset, states * STATE);
-        assert_eq!(bundle.output_words, STATE);
-        assert!(bundle.mul_rows.is_empty());
+    fn new(slbc: &[u8], from: &[u8], states: usize) -> Self {
+        let blocked = Blocked::new(slbc, from);
+        assert_eq!(blocked.io, (0..(states + 1) * STATE).collect::<Vec<_>>());
         Self {
-            bundle,
+            blocked,
             inputs: states * STATE,
-            compiled: None,
         }
     }
 
@@ -121,27 +122,12 @@ impl Solver {
         let (placed_words, placed_values, trailer) = placed(vector);
         assert!(trailer.is_empty());
         let index: Vec<usize> = (0..self.inputs).chain(placed_words).collect();
-        if self
-            .compiled
-            .as_ref()
-            .is_none_or(|(known, _)| *known != index)
-        {
-            let solver = CompiledWordWitness::compile(&self.bundle.and_system, &index).unwrap();
-            self.compiled = Some((index, solver));
-        }
-        let (_, solver) = self.compiled.as_ref().unwrap();
         let values: Vec<u64> = states
             .iter()
             .flat_map(|s| s.iter().copied())
             .chain(placed_values)
             .collect();
-        let mut witness = solver.eval_1_vec(&values);
-        witness.truncate(self.bundle.and_system.word_count);
-        assert!(
-            self.bundle.and_system.eval_check(&witness),
-            "a row does not hold"
-        );
-        witness
+        self.blocked.solve(&index, &values)
     }
 
     fn output(&self, witness: &[u64]) -> Vec<u64> {
@@ -166,10 +152,10 @@ fn compare(state: &[u64], expected: &[u8]) {
 #[test]
 fn light_fold_of_two_captured_changes() {
     let (records, expected) = script(LIGHT);
-    let mut step = Solver::new(STEP_WPRG, 1);
-    let mut join = Solver::new(JOIN_WPRG, 2);
-    let step_program = Program::from_lean_wprg(STEP_WPRG).unwrap();
-    let join_program = Program::join_from_lean_wprg(JOIN_WPRG).unwrap();
+    let mut step = Solver::new(STEP_SLBC, STEP_FROM, 1);
+    let mut join = Solver::new(JOIN_SLBC, JOIN_FROM, 2);
+    let step_program = Program::from_lean_slbc(STEP_SLBC, STATE).unwrap();
+    let join_program = Program::join_from_lean_slbc(JOIN_SLBC, STATE).unwrap();
     let start = vec![0u64; STATE];
     let mut outputs: Vec<Option<Vec<u64>>> = Vec::with_capacity(records.len());
     let take = |outputs: &mut Vec<Option<Vec<u64>>>, i: u64| {
@@ -250,12 +236,12 @@ fn captured_banks_fold_into_one_receipt() {
 /// Prove every application of a script, then have a fresh receiver accept the root.
 fn fold_into_one_receipt(bytes: &[u8]) {
     let (records, expected) = script(bytes);
-    let mut step = Solver::new(STEP_WPRG, 1);
-    let mut join = Solver::new(JOIN_WPRG, 2);
+    let mut step = Solver::new(STEP_SLBC, STEP_FROM, 1);
+    let mut join = Solver::new(JOIN_SLBC, JOIN_FROM, 2);
     let register = || {
         Cycle::register_tree(
-            Program::from_lean_wprg(STEP_WPRG).unwrap(),
-            Program::join_from_lean_wprg(JOIN_WPRG).unwrap(),
+            Program::from_lean_slbc(STEP_SLBC, STATE).unwrap(),
+            Program::join_from_lean_slbc(JOIN_SLBC, STATE).unwrap(),
             Start::Constant(vec![0; STATE]),
         )
         .unwrap()

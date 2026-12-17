@@ -56,7 +56,7 @@ namespace SolanaLift.Consensus
 open PanZk.Solana.Fold (stateWords tagAt h0At hAt kAt nAt firstAt lastAt accAt)
 open PanZk.Solana.FoldStep (beginB openB absorbB mergeB finishB closeB dataW lcW)
 open PanZk.Solana.FoldJoin (oW fC fK fH addX addY addS accX openMsg bankBase)
-open PanZk.Zkvm.WordCompile (WordCircuit WordLin encodeWordCircuitWprg)
+open PanZk.Zkvm.WordCompile (WordCircuit WordLin)
 
 set_option autoImplicit false
 
@@ -359,12 +359,6 @@ def writeScript (path : System.FilePath) (body : GenM ByteArray) : IO Unit := do
     {expect.size} bytes of expected state"
 
 /-! ## What is written -/
-
-/-- `FoldStep.stepCircuit` as `WPRG`. -/
-def emitFoldStep (dir : System.FilePath) : IO Unit := do
-  let c := PanZk.Solana.FoldStep.stepCircuit
-  IO.FS.writeBinFile (dir / "solana_fold_step.wprg") (encodeWordCircuitWprg c)
-  IO.println s!"fold step: {c.numWords} words, {c.andRows.length} rows"
 
 /-- The largest image of a change. -/
 def Change.largest (c : Change) : Nat :=

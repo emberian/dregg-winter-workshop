@@ -17,7 +17,10 @@ are `sha256` of the first `L` message bytes.
 A word circuit has no add-rotate-xor block, so it discharges its instances with rows:
 `instRows x n` is one `Sha256Slab.compressRows` region at fresh words `n .. n + 935` reading the
 instance's input words and naming its output words (`instRows_sound`), and `instsRows` one region
-per instance (`instsRows_sound`).
+per instance (`instsRows_sound`). The region's output sums carry bits above bit 31, which the
+add-rotate-xor relation leaves free; an output word is the region's output masked to its low 32
+bits by an AND row, so it is below `2^32` (`instRows_out`) and two witnesses of the same inputs
+agree on it in all 64 bits.
 -/
 
 namespace PanZk.Passkey.Sha256ArxChain
@@ -141,17 +144,40 @@ theorem msgBytes_getD (mw : Nat → Nat) (n : Nat) (w : Nat → BitVec 64) (p : 
 
 /-! ## Instances discharged by rows -/
 
+/-- Word `y` is the low 32 bits of word `o`: `w o &&& 0xFFFFFFFF = w y`. -/
+def outRow (o y : Nat) : SlabAndRow := ⟨wd o, SlabLin.const 0xFFFFFFFF#64, wd y⟩
+
 open PanZk.Passkey.Sha256Slab (compressRows compressRows_sound sIdx wIdx oIdx) in
 /-- The rows computing the instance `x` (24 input words, 8 output words): a compression at fresh
 words `n .. n + 935` whose chaining value and block are the instance's input words, and rows naming
-its output words. -/
+its output words: each the low 32 bits of the region's output (`outRow`). -/
 def instRows (x : List Nat × List Nat) (n : Nat) : List SlabAndRow :=
   compressRows n ++
     (List.range 8).map (fun i => SlabAndRow.eqLin (wd (sIdx n 0 i)) (wd (x.1.getD i 0))) ++
     (List.range 16).map (fun j => SlabAndRow.eqLin (wd (wIdx n j)) (wd (x.1.getD (8 + j) 0))) ++
-    (List.range 8).map fun i => SlabAndRow.eqLin (wd (x.2.getD i 0)) (wd (oIdx n i))
+    (List.range 8).map fun i => outRow (oIdx n i) (x.2.getD i 0)
 
 theorem low_eq (w : Nat → BitVec 64) (i : Nat) : low 32 w i = (u (w i)).toBitVec := rfl
+
+theorem mask_toNat (x : BitVec 64) : (x &&& 0xFFFFFFFF#64).toNat = x.toNat % 2 ^ 32 := by
+  rw [BitVec.toNat_and, show (0xFFFFFFFF#64).toNat = 2 ^ 32 - 1 from rfl, Nat.and_two_pow_sub_one_eq_mod]
+
+theorem outRow_sat {w : Nat → BitVec 64} {o y : Nat} (h : (outRow o y).Sat w) :
+    w y = w o &&& 0xFFFFFFFF#64 := by
+  have e : (w o &&& 0xFFFFFFFF#64) ^^^ w y = 0#64 := by
+    have := h; unfold outRow SlabAndRow.Sat at this; rwa [eval_word, eval_const, eval_word] at this
+  exact (BitVec.xor_eq_zero_iff.1 e).symm
+
+theorem outRow_low {w : Nat → BitVec 64} {o y : Nat} (h : (outRow o y).Sat w) : u (w y) = u (w o) := by
+  rw [outRow_sat h]
+  unfold u
+  congr 1
+  apply BitVec.eq_of_toNat_eq
+  rw [BitVec.toNat_setWidth, BitVec.toNat_setWidth, mask_toNat, Nat.mod_mod]
+
+theorem outRow_lt {w : Nat → BitVec 64} {o y : Nat} (h : (outRow o y).Sat w) : (w y).toNat < 2 ^ 32 := by
+  rw [outRow_sat h, mask_toNat]
+  exact Nat.mod_lt _ (by decide)
 
 open PanZk.Passkey.Sha256Slab (compressRows compressRows_sound sIdx wIdx oIdx) in
 /-- **Rows discharge an instance.** -/
@@ -159,7 +185,7 @@ theorem instRows_sound (x : List Nat × List Nat) (n : Nat) (w : Nat → BitVec 
     (h2 : x.2.length = 8) (h : ∀ r ∈ instRows x n, r.Sat w) : ShaSat w x := by
   have row : ∀ r ∈ (List.range 8).map (fun i => SlabAndRow.eqLin (wd (sIdx n 0 i)) (wd (x.1.getD i 0))) ++
       (List.range 16).map (fun j => SlabAndRow.eqLin (wd (wIdx n j)) (wd (x.1.getD (8 + j) 0))) ++
-      (List.range 8).map (fun i => SlabAndRow.eqLin (wd (x.2.getD i 0)) (wd (oIdx n i))), r.Sat w :=
+      (List.range 8).map (fun i => outRow (oIdx n i) (x.2.getD i 0)), r.Sat w :=
     fun r hr => h r (by
       unfold instRows
       simp only [List.mem_append] at hr ⊢
@@ -170,7 +196,7 @@ theorem instRows_sound (x : List Nat × List Nat) (n : Nat) (w : Nat → BitVec 
   have eq : ∀ {a b : Nat}, SlabAndRow.eqLin (wd a) (wd b) ∈
       (List.range 8).map (fun i => SlabAndRow.eqLin (wd (sIdx n 0 i)) (wd (x.1.getD i 0))) ++
       (List.range 16).map (fun j => SlabAndRow.eqLin (wd (wIdx n j)) (wd (x.1.getD (8 + j) 0))) ++
-      (List.range 8).map (fun i => SlabAndRow.eqLin (wd (x.2.getD i 0)) (wd (oIdx n i))) → w a = w b :=
+      (List.range 8).map (fun i => outRow (oIdx n i) (x.2.getD i 0)) → w a = w b :=
     fun hr => by
       have e := (eqLin_sat_iff w _ _).1 (row _ hr)
       rwa [eval_word, eval_word] at e
@@ -207,7 +233,20 @@ theorem instRows_sound (x : List Nat × List Nat) (n : Nat) (w : Nat → BitVec 
   have xi : x.2[i]'(by omega) = x.2.getD i 0 := by
     rw [List.getD_eq_getElem?_getD, List.getElem?_eq_getElem (by omega), Option.getD_some]
   rw [List.getElem_map, List.getElem_map, low_eq, xi, Vector.getElem_toList,
-    eq (List.mem_append_right _ (List.mem_map.2 ⟨i, List.mem_range.2 hi, rfl⟩)), out i hi]
+    outRow_low (row _ (List.mem_append_right _ (List.mem_map.2 ⟨i, List.mem_range.2 hi, rfl⟩))),
+    out i hi]
+
+open PanZk.Passkey.Sha256Slab (oIdx) in
+/-- **The output words are the low halves.** On a trace satisfying `instRows x n`, each output
+word is below `2^32` and is the region's output word masked to its low 32 bits, so it is fixed by
+the instance's inputs. -/
+theorem instRows_out (x : List Nat × List Nat) (n : Nat) (w : Nat → BitVec 64)
+    (h : ∀ r ∈ instRows x n, r.Sat w) (i : Nat) (hi : i < 8) :
+    w (x.2.getD i 0) = w (oIdx n i) &&& 0xFFFFFFFF#64 ∧ (w (x.2.getD i 0)).toNat < 2 ^ 32 := by
+  have r := h _ (by
+    unfold instRows
+    exact List.mem_append_right _ (List.mem_map.2 ⟨i, List.mem_range.2 hi, rfl⟩))
+  exact ⟨outRow_sat r, outRow_lt r⟩
 
 /-- One compression region per instance, from `n`. -/
 def instsRows : List (List Nat × List Nat) → Nat → List SlabAndRow
