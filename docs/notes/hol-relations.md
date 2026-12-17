@@ -83,17 +83,11 @@ Theory and goal pins remain the caller's responsibility on both paths.
 
 ## Replay
 
-Use the local article checkout from [the original experiment](math-hol.md).
-The [launcher](../../panzk/crates/panzk-zkvm/examples/hol_relations.py)
-uses the in-tree reader twice, changing only the free-substitution call.
-
-```sh
-export DSIG_THREADS=2
-python3 -B panzk/crates/panzk-zkvm/examples/hol_relations.py
-python3 -B panzk/crates/panzk-zkvm/examples/hol_relations.py ~/dev/opentheory/data/theories/natural-prime-thm/natural-prime-thm.art
-```
-
-The replay rejects a changed conclusion, self premise, omitted, invalid
-and extra images. Unit tests also exercise identity of repeated images,
+A replay over the local article checkout from [the original experiment](math-hol.md)
+used the in-tree reader twice, changing only the free-substitution call.
+It rejected a changed conclusion, self premise, omitted, invalid
+and extra images. The `zkhol::relations` unit tests
+(`collisions_require_exact_images_and_membership`,
+`changing_environments_and_simultaneous_substitution_under_binders`) exercise identity of repeated images,
 conflicting cache hits even when both terms are members, allowed
 weakening, shadowing, environment changes and substitution under binders.

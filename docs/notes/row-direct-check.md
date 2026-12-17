@@ -1,16 +1,10 @@
 # Direct row scalar from browser exports
 
-[The replay](row-direct-check.py) checks the [reverse contraction](row-h.md)
-independently in the native binary polynomial basis. Run it on directories
-containing the browser exports, with Python 3.10+ and Foundry cast.
-
-```sh
-python3 -B docs/notes/row-direct-check.py /tmp/dww-row-{transfer,withdraw,standard}
-```
-
-It hashes the complete exported row-binding frame for η and α, checks the
-continuation and reconstructs the five row challenges. It evaluates T(eₖ)
-by its definition, with no overflow-correction recurrence. It contracts
+An independent replay checked the [reverse contraction](row-h.md)
+in the native binary polynomial basis on the transfer, withdraw and standard
+browser exports. It hashed the complete exported row-binding frame for η and α, checked the
+continuation and reconstructed the five row challenges. It evaluated T(eₖ)
+by its definition, with no overflow-correction recurrence. It contracted
 the complete bank literally over all 2,890 addressed terms, including
 the six slot splits. The resulting scalar matched both the sumcheck
 recurrence and the dot product against the exported dense h in all three

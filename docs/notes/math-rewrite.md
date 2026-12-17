@@ -6,14 +6,6 @@ homomorphism between two types. It assumes only
 is available. Every leaf is a distinct local variable. A left comb makes every
 successive rewrite descend farther. A balanced tree checks how much that matters.
 
-```sh
-# From the repository root, using the installed PanZK toolchain
-work=$(mktemp -d)
-python3 docs/notes/math-rewrite.py > "$work/Bench.lean"
-toolchain=$(cat panzk/lean/lean-toolchain)
-(cd "$work" && DSIG_THREADS=2 lean +"$toolchain" -j2 Bench.lean)
-```
-
 Lean 4.37.0-rc2 checked all four proofs of the same statement for each size
 and shape. The table counts distinct Lean expressions in the proof body
 beyond those in the goal body, after peeling matching outer binders. It uses

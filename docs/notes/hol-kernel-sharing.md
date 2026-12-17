@@ -115,17 +115,12 @@ with no demonstrated reduction in peak memory, cryptographic proof size
 or proving time. Large combined articles were checked as host DAGs only.
 Use public fixtures for these diagnostics.
 
-## Reproduce
+## Differential
 
-Run the [differential](../../panzk/crates/panzk-zkvm/examples/hol_compaction.py)
-from the repository root with the local OpenTheory checkout at
-`7a51b621eacd1bfa75600dac3827f1a1f6a89978`. It uses the actual
-OpenTheory parser, kernel, slicer and incremental checker. Each
-producer independently builds the same export list. The comparisons
-cover every sequent, premise, inference rule, import, arena row and name
-table. The only step fields allowed to change are evidence pointers
-and the two substitution environment indices.
-
-```sh
-DSIG_THREADS=2 python3 -B panzk/crates/panzk-zkvm/examples/hol_compaction.py
-```
+A differential on the OpenTheory checkout at
+`7a51b621eacd1bfa75600dac3827f1a1f6a89978` used the actual OpenTheory
+parser, kernel, slicer and incremental checker. Each producer
+independently built the same export list. The comparisons covered every
+sequent, premise, inference rule, import, arena row and name table. The
+only step fields allowed to change were evidence pointers and the two
+substitution environment indices.

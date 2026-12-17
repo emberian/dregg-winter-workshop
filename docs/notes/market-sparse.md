@@ -114,26 +114,11 @@ considering a faster elimination backend. Keep both rank conditions.
 
 Linux hbox, i9-12900, CPUs 8 and 10, two threads, direct rustc 1.99.1
 with opt-level 3 and one codegen unit against a warm dsig_field rlib.
-The [builder](market-sparse.py) copies the crate into private scratch,
-checks source anchors and injects [the harness](market-sparse.rs) there.
+A harness was injected into a private copy of the crate.
 The measured pcs_prefix.rs SHA-256 was
 `cb979fa01bc89ce33b12fcdb9fc25b01b8e2b153863e1272aca444d98ddaaf66`.
-From a checkout on hbox, using the matching warm rlib, run
-
-```bash
-export DSIG_THREADS=2 RAYON_NUM_THREADS=2
-export TMPDIR="$(mktemp -d)"
-deps="$HOME/lanes/dww-shared-gate/target/debug/deps"
-p=$(python3 docs/notes/market-sparse.py --rustc "$HOME/.cargo/bin/rustc" \
-  --field "$deps/libdsig_field-13904f3ad0da3a12.rlib") || exit 1
-taskset -c 8,10 "$p" check 13 transparent 8 2 1 || exit 1
-for mode in dense late; do
-  taskset -c 8,10 "$p" "$mode" 13 transparent 8 2 5 || exit 1
-done
-```
-
-Arguments are mode, log₂ words per row, layout, data rows, claims and
-repetitions. All cases use Qrom128, inverse rate 8 and f₀=6. Each check
+The harness arguments were mode, log₂ words per row, layout, data rows,
+claims and repetitions. All cases use Qrom128, inverse rate 8 and f₀=6. Each check
 requires structural proof equality, equal opening coins and equal next
 transcript challenges. Both openings also pass the existing verifier and
 match its transcript continuation. All 17 cases in the pinned sweep and

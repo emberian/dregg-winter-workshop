@@ -245,7 +245,7 @@ The last accepted seed supplies the fixture. Omit ROW_FIXTURES to time native ve
 
 ## Scalar consumer on the same Rust spend
 
-Regenerate the row fixtures above, then run `python3 -B docs/notes/row_scalar.py` (or point `ROW_FIXTURES` at the same temporary directory for both commands). The exporter adds diagnostic values in row-scalar.bin. It does not change the proof. The initial scalar, five row challenges and full column weights come from the Rust verifier. Python and a temporary Forge harness evolve the scalar using the ten transmitted coefficients and check the dot with the actual Y, skipping positions 72 through 127 in h. The regenerated Y was byte-identical to the joined fixture.
+The exporter adds diagnostic values in row-scalar.bin. It does not change the proof. The initial scalar, five row challenges and full column weights come from the Rust verifier. A temporary Forge harness evolved the scalar using the ten transmitted coefficients and check the dot with the actual Y, skipping positions 72 through 127 in h. The regenerated Y was byte-identical to the joined fixture.
 
 | Isolated pre-spread arithmetic | Execution gas |
 | --- | ---: |
