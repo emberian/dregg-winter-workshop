@@ -245,6 +245,69 @@ def ordinary (k : Nat → BitVec 64) : List SlabAndRow :=
   absorb k 22 (firstBlock dummyNote) (fun _ => none) ++
   absorb k 23 (secondBlock 22 dummyNote) (fun _ => none)
 
+/-! ## Where the statement enters the ordinary rows -/
+
+/-- Row `r` with the constant of its c side set to projection `s`. -/
+def withProj (k : Nat → BitVec 64) (r : SlabAndRow) : Option Nat → SlabAndRow
+  | none => r
+  | some s => ⟨r.a, r.b, ⟨k s, r.c.terms⟩⟩
+
+def absorbSlots (slot : Nat → Option Nat) : List (Option Nat) := (List.range 25).map slot
+
+def outSlots : List (Option Nat) :=
+  [15, 20, 21].zipIdx.flatMap fun x => (List.range 4).map fun i => some (8 + 4 * x.2 + i)
+
+/-- The projection the c side of each row of `ordinary` carries, row by row:
+`slot j` for limb `j` of an absorbed block, `8 + 4 x + i` for the output
+rows, `none` for the rest. -/
+def projSlots : List (Option Nat) :=
+  ((List.range 16).flatMap levelRows).map (fun _ => none) ++
+  absorbSlots (fun _ => none) ++ absorbSlots (fun _ => none) ++ absorbSlots noteSlot ++
+  absorbSlots (fun _ => none) ++ absorbSlots scopeSlot ++ absorbSlots scopeSlot ++ outSlots ++
+  absorbSlots (fun _ => none) ++ absorbSlots (fun _ => none)
+
+theorem zipWith_none (k : Nat → BitVec 64) :
+    ∀ l : List SlabAndRow, List.zipWith (withProj k) l (l.map fun _ => none) = l
+  | [] => rfl
+  | r :: rs => by rw [List.map_cons, List.zipWith_cons_cons, zipWith_none k rs]; rfl
+
+theorem absorb_proj (k : Nat → BitVec 64) (p : Nat) (f : Nat → SlabLin) (slot : Nat → Option Nat) :
+    List.zipWith (withProj k) (absorb (fun _ => 0#64) p f slot) (absorbSlots slot) = absorb k p f slot := by
+  unfold absorb absorbSlots
+  rw [List.zipWith_map, List.zipWith_self]
+  apply List.map_congr_left
+  intro j _
+  generalize slot j = s
+  cases s <;> rfl
+
+theorem outRows_proj (k : Nat → BitVec 64) :
+    List.zipWith (withProj k) (outRows fun _ => 0#64) outSlots = outRows k := rfl
+
+theorem length_absorb (k : Nat → BitVec 64) (p : Nat) (f : Nat → SlabLin) (slot : Nat → Option Nat) :
+    (absorb k p f slot).length = 25 := by simp [absorb]
+
+theorem length_absorbSlots (slot : Nat → Option Nat) : (absorbSlots slot).length = 25 := by
+  simp [absorbSlots]
+
+theorem length_outRows (k : Nat → BitVec 64) : (outRows k).length = 12 := rfl
+theorem length_outSlots : outSlots.length = 12 := rfl
+
+theorem length_levelRows (l : Nat) : (levelRows l).length = 32 := rfl
+
+/-- **The statement enters `ordinary` only through the c constants that
+`projSlots` names**: `ordinary k` is `ordinary` of the zero statement with
+the c constant of each row that carries projection `s` set to `k s`. -/
+theorem ordinary_proj (k : Nat → BitVec 64) :
+    ordinary k = List.zipWith (withProj k) (ordinary fun _ => 0#64) projSlots := by
+  unfold ordinary projSlots
+  simp only [List.zipWith_append, List.length_append, List.length_map, length_absorb,
+    length_absorbSlots, length_outRows, length_outSlots, absorb_proj, outRows_proj, zipWith_none]
+
+theorem length_ordinary (k : Nat → BitVec 64) : (ordinary k).length = 724 := by
+  unfold ordinary
+  simp only [List.length_append, length_absorb, length_outRows, List.length_flatMap, length_levelRows]
+  rfl
+
 /-- Each nonzero gate with its index. All other gates are `0 & 0 = 0`. -/
 def gates (k : Nat → BitVec 64) : List (Nat × SlabAndRow) :=
   roundGates ++ (ordinary k).zipIdx.map fun r => (ordinaryAt + r.2, r.1)
