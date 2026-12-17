@@ -865,14 +865,27 @@ variable {A : Type}
       the opened fibers and the selectors; and that the key registers the
       pieces at the cells the stream's coins occupy. The Rust keys register
       two or four children (`Cycle::register_tree_with`).
-    * `resolve`: a child's proof-dependent equations together with the two
-      exact static answers are a full acceptance of the child. This is the
-      completeness direction of the split of the child verifier into a
-      proof-dependent part and the registered polynomial `Maps::at`.
-      Discharged by: the correspondence between `Query::evaluate_at` and
-      the in-circuit weight and correction ports.
+    * `resolve`: at a kind the registration has, a child's proof-dependent
+      equations together with the two exact static answers are a full
+      acceptance of the child. This is the completeness direction of the
+      split of the child verifier into a proof-dependent part and the
+      registered polynomial `Maps::at`, whose values at the Rust keys are
+      `KeyWeight.Key.weight` and `Key.correction` (`Query::evaluate_at`,
+      `UnifiedStepCo::linear_query` at lifted ladders).
+      `CycleResolve.resolve_field` proves this field for every experiment
+      whose `pending` is a child verifier's proof-dependent equations
+      (`Experiment.verifying`), under two hypotheses kept outside
+      `Residual`: `CycleResolve.Split` (those equations at the exact static
+      answers of a key are acceptance under that key's digest; discharged
+      by the split of the compiled child verifier, not yet stated for the
+      cycle child's coprocessors) and `CycleResolve.Extraction` (knowledge
+      soundness of the Slab proof under the child's key and Fiat–Shamir for
+      its transcript, the assumption the other fields leave outside). The
+      shells record `pending`; no theorem yet derives it from the in-circuit
+      child verifier's rows.
     * `resolve2`: the pooled equations of a Join's children together with
-      the exact static answers of every child are a full acceptance of each,
+      the exact static answers of every child, each of a kind the
+      registration has, are a full acceptance of each,
       on its own tape. Discharged by: the same correspondence for each
       child, and knowledge soundness of the one opening of all the tables.
       Its parts in Lean, over `2^k` tables: the coin that batches the
@@ -928,11 +941,11 @@ structure Residual (R : List Word → List Word → List Word → Prop)
       value new = (cs.map fun c => value c.count).sum + (cs.length - 1) ∧
       Comb J G (cs.map Child.frame) f ∧
       e.pooled ((placed [] cs).map (Child.pending k)) a
-  resolve : ∀ tape a g n prev x κ,
+  resolve : ∀ tape a g n prev x κ, k.Has κ →
     e.pending tape (k.digest κ) a g n prev x ((k.of κ).weight x) ((k.of κ).correction x) →
     e.shell tape (k.digest κ) a g n prev
   resolve2 : ∀ a (cs : List (Child ι)),
-    (∀ c ∈ cs, c.w = (k.of c.kind).weight c.x ∧ c.c = (k.of c.kind).correction c.x) →
+    (∀ c ∈ cs, k.Has c.kind ∧ c.w = (k.of c.kind).weight c.x ∧ c.c = (k.of c.kind).correction c.x) →
     e.pooled ((placed [] cs).map (Child.pending k)) a →
     ∀ q ∈ placed [] cs, e.shell q.1 (k.digest q.2.kind) a q.2.frame q.2.count q.2.carry
 
@@ -1040,7 +1053,7 @@ theorem closed_children {e : Experiment A ι} {p : Play ι}
   obtain ⟨holds, hw, hc, hk⟩ := each q.2 (placed_mem mem)
   have pq := pend q mem
   rw [hw, hc] at pq
-  exact ⟨res.resolve q.1 a q.2.frame q.2.count q.2.carry q.2.x q.2.kind pq, holds, hk⟩
+  exact ⟨res.resolve q.1 a q.2.frame q.2.count q.2.carry q.2.x q.2.kind hk pq, holds, hk⟩
 
 /-- **A shared-opening Join.** The children are accepted only together:
     the equations of every child verifier and the one opening of all the
@@ -1059,7 +1072,7 @@ theorem shared_children {e : Experiment A ι} {p : Play ι}
     Children J G k p e a (k.fan .shared) tape f count := by
   obtain ⟨cs, ss, arity, rfl, fan, inc, comb, pool⟩ := res.shared has tape a f count y outer
   obtain ⟨ok, each⟩ := unfan fan clean last
-  have acc := res.resolve2 a cs (fun c mem => ⟨(each c mem).2.1, (each c mem).2.2.1⟩) pool
+  have acc := res.resolve2 a cs (fun c mem => ⟨(each c mem).2.2.2, (each c mem).2.1, (each c mem).2.2.1⟩) pool
   exact ⟨cs, ss, arity, by rw [← arity]; exact fan.count, rfl,
     fun q mem => ⟨acc q mem, (each q.2 (placed_mem mem)).1, (each q.2 (placed_mem mem)).2.2.2⟩, ok, inc, comb⟩
 
@@ -1080,7 +1093,7 @@ private theorem lineage {e : Experiment A ι} {p : Play ι}
         localOK.step has tape a f count y outer
       obtain ⟨ok,holds,hw,hc⟩ := unwind h clean last
       rw [hw,hc] at pend
-      have acc := localOK.resolve past a g old prev x κ' pend
+      have acc := localOK.resolve past a g old prev x κ' h.flag.lt pend
       have shorter : past.length < n := by
         simp only [List.length_cons] at len
         omega
