@@ -10,7 +10,7 @@
 //! |---|---|
 //! | [`FIELDMUL`] | `Dsig.Curves.Circuits.fieldMulCircuit_sound`: the product words are `a * b mod 2^255 - 19` |
 //! | `FIELDMUL_CHAIN_*` | `fieldMulChain_sound`: `x_n ≡ a * b^n (mod 2^255 - 19)` |
-//! | [`ED25519_1`] | `Dsig.Curves.Ed25519.ed25519Circuit_sound`: the blocks start with `R || A`, `k` is their SHA-512 digest mod `L`, the encodings decode to `A`, `R`, `S < L`, and `[S] B + [k] (-A) = R` |
+//! | [`ED25519_2`] | `Dsig.Curves.Ed25519.ed25519Circuit_sound`: the blocks start with `R || A`, `k` is their SHA-512 digest mod `L`, the encodings decode to `A`, `R`, `S < L`, and `[S] B + [k] (-A) = R` |
 //! | `BENCH_*` | per-row unit costs, no statement |
 //!
 //! A field element is four little-endian 64-bit words holding any value below `2^256`.
@@ -63,10 +63,10 @@ pub const BENCH_ADC_16384: &str = "bench_adc_16384";
 /// `n` reads of a public 256-entry table.
 pub const BENCH_READ_4096: &str = "bench_read_4096";
 pub const BENCH_READ_16384: &str = "bench_read_16384";
-/// Ed25519 verification of a message hashed as one SHA-512 block, so at most 47 bytes
-/// (`Dsig.Curves.Ed25519.ed25519Circuit 1`). Public: `S`, the encodings of `A` and `R`, and the
-/// padded block of `R || A || M` as big-endian words. See [`ed25519_trace`].
-pub const ED25519_1: &str = "ed25519_1";
+/// Ed25519 verification of a message hashed as two SHA-512 blocks, so of 48 to 175 bytes
+/// (`Dsig.Curves.Ed25519.ed25519Circuit 2`). Public: `S`, the encodings of `A` and `R`, and the
+/// padded blocks of `R || A || M` as big-endian words. See [`ed25519_trace`].
+pub const ED25519_2: &str = "ed25519_2";
 
 /// A `GF(2)`-linear form over witness words, as `SLBC` encodes it.
 #[derive(Clone, Debug, PartialEq, Eq)]
