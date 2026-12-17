@@ -169,8 +169,8 @@ def callBook : SemBook :=
 #guard callBook.srcs.map SemSrc.regionId == List.range 42
 
 /-- Write `witnessed_call.sembook` into `outDir` once the book passes `checkBookAnchors` and
-`row0Once` at `call_root` (`CallSound.callBook_accepted` proves both), and print each region's
-size. -/
+`row0Once` at `call_root` (`CallBookFacts.callBook_anchors` proves the first), and print each
+region's size. -/
 def emitCallBook (outDir : String) : IO Unit := do
   unless PanZk.Zkvm.SemBookWP.checkBookAnchors callBook ridCall && PanZk.Zkvm.SemBookWP.row0Once callBook ridCall do
     throw (IO.userError "witnessed_call: checkBookAnchors or row0Once fails at call_root")
