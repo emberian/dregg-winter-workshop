@@ -2,6 +2,9 @@ import RvLift.Isa.Machine
 import RvLift.Isa.Instr
 import RvLift.Isa.Decode
 import RvLift.Isa.Exec
+import RvLift.Isa.MemLemmas
+import RvLift.Isa.DecodeLemmas
+import RvLift.Isa.StepLemmas
 import RvLift.Run.Word
 import RvLift.Run.Mem
 import RvLift.Run.Machine
