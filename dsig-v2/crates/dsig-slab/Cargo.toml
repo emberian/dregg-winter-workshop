@@ -11,6 +11,9 @@ row-lab = ["dsig-binfield/row-lab"]
 vulkan = ["dep:dsig-vulkan"]
 # Test-only mutable tamper hook on `HiddenProof` for cross-crate verifier refusal tests.
 test-tamper = []
+# The two-witness check of a coprocessor's hiding run (`hidden::two_views`), for the tests of
+# coprocessors defined in other crates.
+hiding-check = []
 # Check bilinear identities on the actual pre-PCS claims without changing the wire.
 bilinear-probe = []
 

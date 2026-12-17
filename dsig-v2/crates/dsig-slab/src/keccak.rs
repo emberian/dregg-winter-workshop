@@ -483,6 +483,11 @@ mod hidden_tests {
     use dsig_binfield::BinZkProfile;
 
     fn table(instances: usize) -> (Layout, KeccakCo, Vec<u64>) {
+        table_from(instances, 0)
+    }
+
+    // `instances` permutations whose inputs depend on `salt`, outputs beside them.
+    fn table_from(instances: usize, salt: u64) -> (Layout, KeccakCo, Vec<u64>) {
         let layout = Layout::new(&[("k", KeccakCo::vars(instances))]).unwrap();
         let seg = layout.id("k").unwrap();
         let co = KeccakCo { variant: Variant::TurboShake12, seg, instances };
@@ -490,7 +495,8 @@ mod hidden_tests {
         let range = layout.word_range(seg);
         let half = range.len() / 2;
         for i in 0..instances {
-            let mut state: State = core::array::from_fn(|j| (i as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ j as u64);
+            let mut state: State =
+                core::array::from_fn(|j| (i as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ j as u64 ^ salt.rotate_left(j as u32));
             words[range.start + i * WORDS_PER_STATE..][..25].copy_from_slice(&state);
             dsig_field::keccak::keccak_p12(&mut state);
             words[range.start + half + i * WORDS_PER_STATE..][..25].copy_from_slice(&state);
@@ -534,6 +540,29 @@ mod hidden_tests {
             return v.finish_uniform(&opening, &mut t).map_err(|e| format!("{e:?}"));
         }
         Err("general position retries exhausted".into())
+    }
+
+    // The field elements of a proof in the order the prover sends them: the top, each layer's
+    // product, pack rounds, position rounds and values, the input reduction's rounds, the
+    // boundary below (`dsig_keccak_gkr::prove_with_r0`).
+    fn sent_in_order(p: &GkrProof) -> Vec<BinExt> {
+        let mut out = p.top().to_vec();
+        for l in p.layers() {
+            out.extend(l.product.iter().chain(&l.packs).chain(&l.positions).chain(&l.values));
+        }
+        out.extend(p.bottom());
+        out.extend(p.below());
+        out
+    }
+
+    // The hiding run of the Keccak permutations shows one view for two tables: the second
+    // table's pads are the first's shifted (`PanZk.Zkvm.CycleSeal.sealed_view_hiding`'s `clear`
+    // for `KeccakCo`, `Dsig.Crypto.HiddenAlgebra.view_shift`).
+    #[test]
+    fn two_tables_show_one_view() {
+        let (layout, co, wa) = table_from(4, 0);
+        let (_, _, wb) = table_from(4, 0x5bd1_e995);
+        crate::hidden::harness::one_view_two_witnesses(&layout, &co, &wa, &wb, &sent_in_order);
     }
 
     #[test]

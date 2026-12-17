@@ -258,7 +258,7 @@ enum Pads<'a> {
     #[cfg(test)]
     Recording { pads: &'a [BinExt], view: &'a mut Vec<BinExt> },
     /// The padded values are given (`view`); the pads that explain them are collected.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "hiding-check"))]
     Explained { view: &'a [BinExt], pads: Vec<BinExt> },
 }
 
@@ -353,12 +353,12 @@ impl<'a> Tx<'a> {
 
     /// A channel that sends `view[i]` as its `i`-th value whatever the prover computed, and
     /// collects the pad that explains it ([`Tx::explained_pads`]).
-    #[cfg(test)]
+    #[cfg(any(test, feature = "hiding-check"))]
     pub(crate) fn explaining(t: &'a mut BinTranscript, view: &'a [BinExt]) -> Self {
         Self { t, pads: Pads::Explained { view, pads: Vec::new() }, next: 0, short: false, header_bound: false }
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "hiding-check"))]
     pub(crate) fn explained_pads(self) -> Vec<BinExt> {
         match self.pads {
             Pads::Explained { pads, .. } => pads,
@@ -400,7 +400,7 @@ impl<'a> Tx<'a> {
             Pads::Committed(pads) => at.checked_add(vals.len()).and_then(|end| pads.get(at..end)),
             #[cfg(test)]
             Pads::Recording { pads, .. } => at.checked_add(vals.len()).and_then(|end| pads.get(at..end)),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "hiding-check"))]
             Pads::Explained { view, pads } => {
                 self.next += vals.len();
                 let sent = &view[at..at + vals.len()];
@@ -427,6 +427,15 @@ impl<'a> Tx<'a> {
             view.extend_from_slice(&sent);
         }
         sent
+    }
+
+    /// Send values that are public by construction, in both modes as they are and without a
+    /// pad: each must already be masked by committed randomness that the coprocessor uses nowhere
+    /// else in the clear (a field element of a segment it owns), so that it is uniform to the
+    /// verifier. The verifier absorbs them under `label` from the proof.
+    pub fn send_public(&mut self, label: &[u8], vals: &[BinExt]) -> Vec<BinExt> {
+        self.t.absorb_ext(label, vals);
+        vals.to_vec()
     }
 
     /// Send the two values of a degree-2 round ([`verify_quad_rounds`]).
@@ -466,7 +475,7 @@ impl<'a> Tx<'a> {
             Pads::Committed(p) => Pads::Committed(p),
             #[cfg(test)]
             Pads::Recording { pads, .. } => Pads::Committed(pads),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "hiding-check"))]
             Pads::Explained { view, .. } => Pads::Explained { view, pads: Vec::new() },
         };
         f(&mut Tx { t: &mut t, pads, next: mark.next, short: mark.short, header_bound: mark.header_bound })
@@ -752,41 +761,17 @@ impl ApprovedHidingPayload for crate::wiring::WiringProof {
     }
 }
 
-fn gp_field_count(g: &dsig_ring_switch::bitz_gkr::GrandProductProof, expected_layers: usize) -> Option<usize> {
-    if g.layers.len() != expected_layers {
-        return None;
-    }
-    let r0 = g.layers.first()?.rounds.len();
-    let mut total = 0usize;
-    for (idx, layer) in g.layers.iter().enumerate() {
-        if layer.rounds.len() != r0.checked_add(idx)? {
-            return None;
-        }
-        total = total.checked_add(layer.rounds.len().checked_mul(3)?)?.checked_add(2)?;
-    }
-    Some(total)
-}
-
 impl payload_seal::Sealed for crate::intmul::IntMulProof {}
+/// Every field element of an [`crate::intmul::IntMulProof`] is padded except its `columns`, which
+/// the coprocessor sends with [`Tx::send_public`]: each is a value plus a field element of the
+/// coprocessor's mask segment, committed with the table and used nowhere else in the clear.
 impl ApprovedHidingPayload for crate::intmul::IntMulProof {
     fn payload_field_count(&self) -> Option<usize> {
-        let base = gp_field_count(&self.base_gkr, 8)?;
-        let mul = gp_field_count(&self.mul_gkr, 9)?;
-        if !self.bilin.iter().all(|r| r.len() == 3) {
-            return None;
-        }
-        let bilin = self.bilin.len().checked_mul(3)?;
-        let linear = self.linear.len().checked_mul(2)?;
-        base.checked_add(mul)?
-            .checked_add(1)?
-            .checked_add(bilin)?
-            .checked_add(2)?
-            .checked_add(linear)?
-            .checked_add(1)
+        self.padded_fields()
     }
 
     fn matches_hidden_shape(&self, shape: HiddenShape) -> bool {
-        shape.products == 18 && self.payload_field_count() == Some(shape.sends)
+        shape.products == self.products() && self.padded_fields() == Some(shape.sends)
     }
 }
 
@@ -1419,8 +1404,17 @@ pub(crate) mod harness {
         false_checks_are_refused(layout, table, co).unwrap_or_else(|e| panic!("{e}"));
     }
 
+    pub(crate) use super::two_views::one_view_two_witnesses;
+}
+
+/// Zero knowledge of one coprocessor run as a statement about pads, for the tests of the
+/// coprocessors in this crate and in the crates that define their own (`hiding-check`).
+#[cfg(any(test, feature = "hiding-check"))]
+pub mod two_views {
+    use super::*;
+
     /// Everything a hiding run shows before the opening, and the pads it ran under.
-    pub(crate) struct View {
+    pub struct View {
         /// The padded messages, in the order sent.
         pub sent: Vec<BinExt>,
         /// The products' messages: `w'`, `t'` and `z`.
@@ -1490,7 +1484,7 @@ pub(crate) mod harness {
     /// queries, all of them true, and the same public parts of its claims. The pads are in
     /// bijection, so under uniform pads the two views are identically distributed. What is left
     /// is the opening. `sent_in_order` lists a proof's field elements in the order sent.
-    pub(crate) fn one_view_two_witnesses<C: Coprocessor>(layout: &Layout, co: &C, wa: &[u64], wb: &[u64], sent_in_order: &dyn Fn(&C::Proof) -> Vec<BinExt>)
+    pub fn one_view_two_witnesses<C: Coprocessor>(layout: &Layout, co: &C, wa: &[u64], wb: &[u64], sent_in_order: &dyn Fn(&C::Proof) -> Vec<BinExt>)
     where
         C::Error: core::fmt::Debug,
     {
@@ -1586,7 +1580,7 @@ impl<'a> Recorder<'a> {
     }
 
     /// The factors of every product so far, in the clear (prover side).
-    #[cfg(test)]
+    #[cfg(any(test, feature = "hiding-check"))]
     pub(crate) fn factor_values(&self) -> Vec<(BinExt, BinExt)> {
         self.factors.iter().map(|(a, b)| (self.value(a), self.value(b))).collect()
     }
