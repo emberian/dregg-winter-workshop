@@ -4,19 +4,22 @@ import PanZk.WitnessedCall.Run
 
 /-! # `PanZk.WitnessedCall.RunBook` — a run of witnessed calls as one `sem_vm` book
 
-`runBookOver call entry anchors` is the book `call` (the book of one witnessed call, entry
-`entry`) with two more regions after its own:
+`runBookOver call body anchors` is the book `call` (the book of one witnessed call, whose region
+`body` is the call itself, without the row-0 calls its entry makes) with two more regions after
+its own:
 
 * `run_step` on `(p, n)`, carried `[acc]`: `n` calls remain, their call advices listed one a cell
   from cell `p`; `acc` points to the hash record of the accumulator. With `n ≠ 0` it calls
-  `entry` on `((mem p).1, 0)`, hashes the accumulator with the four words of the hash record the
+  `body` on `((mem p).1, 0)`, hashes the accumulator with the four words of the hash record the
   call returned (one one-block sponge hash), and goes on at `(p + 1, n - 1)` with the new record.
   It returns the last accumulator's record.
 * `run_root` on `(adv, n)`, the book's entry: cell `adv` holds the list's first cell, cells
   `adv + 1` and `adv + 2` the four words the accumulator starts from (the run's identifier). It
-  pins row 0 of every region in `anchors` (the tables `call`'s entry certifies there; a call
-  made under `run_step`'s guard cannot anchor them for the book), allocates the starting record
-  and calls `run_step`.
+  makes the row-0 calls `anchors` (the ones `call`'s own entry makes before its body:
+  `CallBook.callAnchors`, the text regions' transition table), allocates the starting record and
+  calls `run_step`. A book run makes one row-0 call to a region at most (the executor refuses a
+  second one), so they are made here once a run and not once a call; the emitter checks it
+  (`row0Once`).
 
 The book's root mode is `arenaHashPtr`: its statement's settled root is the record `run_root`
 returns, `foldRoots H g [r₀, …, rₙ₋₁]` of the identifier's words `g` and the roots `rᵢ` the `n`
@@ -24,7 +27,7 @@ calls returned, and `n` is the statement's `arg1`.
 
 ## What a status-0 run establishes
 
-`root_satisfies`, `step_satisfies`: for every heap and every contract table, when the entry's
+`root_satisfies`, `step_satisfies`: for every heap and every contract table, when the body's
 contract is `Call`, a status-0 run of `run_root` on `(adv, n)` has `n.toNat` roots such that
 `Call` holds of the advice listed at each position with a returned record holding that root
 (`CallsAt`), and returns a record holding `foldRoots` of them from the identifier's words
@@ -33,8 +36,8 @@ same start and the same roots, or two different eight-word inputs among those th
 have one hash.
 
 So one proof of this book says of each call what the call's own book says of it (today:
-`callBook`'s `call_root`, both directions' records opened and the request checked against its
-layout; the response reveals when they are composed into that entry), with the calls' roots in
+`callBook`'s `call_body`, both directions' records opened and the request checked against its
+layout; the response reveals when they are composed into that region), with the calls' roots in
 order under one root. What it leaves to the verifier, outside the proof: each call's root is the
 one of its signed statement, records and template (as for one call), the statements are chained
 (`Run.Transcript.Chained`, a check on the public statements), and a carry's two commitments are
@@ -49,13 +52,14 @@ open PanZk.Zkvm.SemVmRefine
 open PanZk.Zkvm.SemDsl
 open PanZk.Zkvm.SemBookWP
 open PanZk.WitnessedCall
-open PanZk.WitnessedCall.RecordBook (Hash8 spongeOf callBook ridCall callTextIds)
+open PanZk.WitnessedCall.RecordBook (Hash8 spongeOf callBook ridCallBody callAnchors anchorAll bwp_anchorAll
+  ofNat_toNat_lt)
 
 set_option autoImplicit false
 
 /-! ## 1. The regions -/
 
-/-- `run_step` (region `sid`), calling the call entry `cid`. -/
+/-- `run_step` (region `sid`), calling the call body `cid`. -/
 def stepProg (sid cid : Nat) : SemM (W .u64) := do
   let p ← arg0W
   let n ← arg1W
@@ -78,15 +82,6 @@ def stepProg (sid cid : Nat) : SemM (W .u64) := do
 
 def stepSrc (sid cid : Nat) : SemSrc := SemM.regionC sid "run_step" 1 1 (stepProg sid cid)
 
-/-- Pin row 0 of each region `t` at `(0, 0)` with the carried word `b`. -/
-def anchorAll : List (Nat × BitVec 64) → SemM Unit
-  | [] => pure ()
-  | (t, b) :: rest => do
-    let z ← constW 0#64
-    let bw ← constW b
-    let _ ← callRow0W t z z [bw]
-    anchorAll rest
-
 /-- `run_root` (region `rid`), calling `run_step` (`sid`). -/
 def rootProg (sid : Nat) (anchors : List (Nat × BitVec 64)) : SemM (W .u64) := do
   anchorAll anchors
@@ -104,24 +99,21 @@ def rootProg (sid : Nat) (anchors : List (Nat × BitVec 64)) : SemM (W .u64) := 
 def rootSrc (rid sid : Nat) (anchors : List (Nat × BitVec 64)) : SemSrc :=
   SemM.region rid "run_root" 1 (rootProg sid anchors)
 
-/-- **The book of a run over the call book `call`** with entry `entry`: `call`'s regions, then
+/-- **The book of a run over the call book `call`** with body `body`: `call`'s regions, then
 `run_step` and `run_root` (the entry of the run book, `runEntry call`). -/
-def runBookOver (call : SemBook) (entry : Nat) (anchors : List (Nat × BitVec 64)) : SemBook :=
+def runBookOver (call : SemBook) (body : Nat) (anchors : List (Nat × BitVec 64)) : SemBook :=
   { name := "witnessed_run", hashKind := call.hashKind, rootMode := .arenaHashPtr,
-    srcs := call.srcs ++ [stepSrc call.srcs.length entry, rootSrc (call.srcs.length + 1) call.srcs.length anchors] }
+    srcs := call.srcs ++ [stepSrc call.srcs.length body, rootSrc (call.srcs.length + 1) call.srcs.length anchors] }
 
 /-- The run book's entry: `run_root`. -/
 def runEntry (call : SemBook) : Nat := call.srcs.length + 1
 
-/-- The rows `callBook`'s entry certifies: the text regions' transition table at `(0, 0)` carried
-`[0]`. -/
-def runAnchors : List (Nat × BitVec 64) := [(callTextIds.table, 0#64)]
-
-/-- **The book of a run of witnessed calls** (`witnessed_run.sembook`). -/
-def runBook : SemBook := runBookOver callBook ridCall runAnchors
+/-- **The book of a run of witnessed calls** (`witnessed_run.sembook`): `call_body` once a call,
+the row-0 calls of `call_root` once a run. -/
+def runBook : SemBook := runBookOver callBook ridCallBody callAnchors
 
 /-- Region ids are positions, and the entry is the last region. -/
-theorem runBook_ids : runBook.srcs.map SemSrc.regionId = List.range 16 ∧ runEntry callBook = 15 := by
+theorem runBook_ids : runBook.srcs.map SemSrc.regionId = List.range (runEntry callBook + 1) := by
   decide +kernel
 
 /-! ## 2. Contracts -/
@@ -135,7 +127,7 @@ in order. -/
 def foldRoots (H : Hash8) (acc : List (BitVec 64)) (roots : List (List (BitVec 64))) : List (BitVec 64) :=
   roots.foldl (fun a r => H (a ++ r)) acc
 
-/-- The call advices listed one a cell from `p` each have a status-0 run of the call entry
+/-- The call advices listed one a cell from `p` each have a status-0 run of the call body
 (contract `Call`, on the advice and `0`, nothing carried) whose returned record holds the root at
 that position. -/
 def CallsAt (Call : RegionContract) (mem : Heap) : BitVec 64 → List (List (BitVec 64)) → Prop
@@ -160,9 +152,6 @@ def rootC (H : Hash8) (Call : RegionContract) : RegionContract := fun mem adv n 
     recWords mem ret = foldRoots H (startWords mem adv) roots
 
 /-! ## 3. The regions satisfy their contracts -/
-
-theorem ofNat_toNat_lt (k : Nat) (h : k < 2 ^ 64) : (BitVec.ofNat 64 k).toNat = k := by
-  rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt h]
 
 /-- **`run_step` satisfies `stepC`**, in any book whose table gives `sid` the contract
 `stepC H (C cid)`: by induction through its own contract for the call it makes to itself. -/
@@ -277,27 +266,6 @@ theorem step_satisfies (book : SemBook) (H : Hash8) (C : BookContracts book) (si
     · rw [hout, hfold]
       show foldRoots H (recWords mem (V acc'.id)) roots = foldRoots H (H (recWords mem acc ++ recWords mem (V r.id))) roots
       rw [hnew]
-
-/-- The anchors' pins, of which the run regions' contracts use nothing. -/
-theorem bwp_anchorAll {mem : Heap} {sponge : SpongeRel} {CallOk : SRec → Prop} {V : Nat → BitVec 64} :
-    ∀ (ts : List (Nat × BitVec 64)) {g : W .mask} {gVal : Bool} {n : Nat} {es : ESt},
-      SemBWP mem sponge CallOk V g gVal n es (anchorAll ts) (fun _ _ _ => True)
-  | [], _, _, _, _ => by
-    simp only [anchorAll]
-    exact SemBWP.pure (fun _ _ _ => trivial)
-  | (t, b) :: rest, g, gVal, n, es => by
-    simp only [anchorAll]
-    refine (SemBWP.of_semWP (wp_constW _)).step ?_
-    intro z n1 _ _ ⟨hn1, hz, _, _⟩
-    refine (SemBWP.of_semWP (wp_constW _)).step ?_
-    intro bw n2 _ _ ⟨hn2, hbw, _, _⟩
-    refine (bwp_callRow0W (by omega) (by omega) (by
-      intro w hw
-      simp only [List.mem_cons, List.not_mem_nil, or_false] at hw
-      subst hw
-      omega)).step ?_
-    intro _ n3 _ _ _
-    exact bwp_anchorAll rest
 
 /-- **`run_root` satisfies `rootC`**, in any book whose table gives `sid` the contract
 `stepC H Call` and `rid` the contract `rootC H Call`. -/
@@ -424,43 +392,45 @@ theorem callsAt_length (Call : RegionContract) (mem : Heap) : ∀ (p : BitVec 64
 
 /-! ## 5. The book -/
 
-theorem callBook_length : callBook.srcs.length = 14 := by decide +kernel
+theorem callBook_length_lt : callBook.srcs.length + 1 < 2 ^ 64 := by decide +kernel
 
 /-- **The run book from its regions.** For a contract table `C` over `runBook` that gives
-`run_step` and `run_root` their contracts over `Call`, the contract of the call entry: every
+`run_step` and `run_root` their contracts over `Call`, the contract of `call_body`: every
 status-0 run of the entry `run_root` satisfies `rootC H Call`. `step_satisfies` and
 `root_satisfies` supply the two run regions. The hypotheses are discharged outside this file:
 `hcall` by the theorems of the call book's own regions (the record regions in `RecordKdf`,
 `RecordRoot`, `RecordChain`, `RecordStream`, the text and request regions in `TextRegions` and
 `RequestRegions`, the value commitment in `ValueCommit`, each stated for any table that agrees
-with theirs on the ids it calls; `call_root`'s own is the lane's open whole-call theorem), and
-`hanch` by evaluating `checkBookAnchors runBook 15`, which the emitter (`emitRunBook`) does
-before it writes the book. -/
+with theirs on the ids it calls; `call_root`'s by `CallBook.callRoot_satisfies`; `call_body`'s own
+is the lane's open whole-call theorem), and `hanch` by evaluating
+`checkBookAnchors runBook (runEntry callBook)`, which the emitter (`emitRunBook`) does before it
+writes the book. `run_step` is region `callBook.srcs.length`, `run_root` the next. -/
 theorem runBook_sound_of (H : Hash8) (C : BookContracts runBook) (Call : RegionContract)
-    (hCall : C ridCall = Call) (hCs : C 14 = stepC H Call) (hCr : C 15 = rootC H Call)
-    (hanch : checkBookAnchors runBook 15 = true)
+    (hCall : C ridCallBody = Call) (hCs : C callBook.srcs.length = stepC H Call)
+    (hCr : C (runEntry callBook) = rootC H Call)
+    (hanch : checkBookAnchors runBook (runEntry callBook) = true)
     (hcall : ∀ src ∈ callBook.srcs, RegionSatisfiesContract runBook (spongeOf H) C src)
     (mem : Heap) (rec : SRec) (hsem : BookSem runBook mem (spongeOf H) rec)
-    (hentry : rec.region = BitVec.ofNat 64 15) (hok : rec.status = 0#64) :
+    (hentry : rec.region = BitVec.ofNat 64 (runEntry callBook)) (hok : rec.status = 0#64) :
     rootC H Call mem rec.arg0 rec.arg1 rec.carry rec.ret := by
   have hR : ∀ src ∈ runBook.srcs, RegionSatisfiesContract runBook (spongeOf H) C src := by
     intro src hsrc
     simp only [runBook, runBookOver, List.mem_append, List.mem_cons, List.not_mem_nil, or_false] at hsrc
     rcases hsrc with h | rfl | rfl
     · exact hcall src h
-    · rw [callBook_length]
-      exact step_satisfies runBook H C 14 ridCall (by decide) (by decide) (by rw [hCs, hCall])
-    · rw [callBook_length]
-      exact root_satisfies runBook H C Call 15 14 runAnchors (by decide) hCs hCr
-  have h := prove_sembook_sound runBook 15 hanch (spongeOf H) C hR mem rec hsem hentry hok
+    · exact step_satisfies runBook H C callBook.srcs.length ridCallBody (by have := callBook_length_lt; omega)
+        (by decide) (by rw [hCs, hCall])
+    · exact root_satisfies runBook H C Call (callBook.srcs.length + 1) callBook.srcs.length callAnchors
+        (by have := callBook_length_lt; omega) hCs hCr
+  have h := prove_sembook_sound runBook (runEntry callBook) hanch (spongeOf H) C hR mem rec hsem hentry hok
   rw [hCr] at h
   exact h
 
-/-- Write `witnessed_run.sembook` into `outDir` once the whole book passes `checkBookAnchors` at
-its entry, and print each region's size. -/
+/-- Write `witnessed_run.sembook` into `outDir` once the whole book passes `checkBookAnchors` and
+`row0Once` at its entry, and print each region's size. -/
 def emitRunBook (outDir : String) : IO Unit := do
-  unless checkBookAnchors runBook (runEntry callBook) do
-    throw (IO.userError "witnessed_run: checkBookAnchors runBook fails at run_root")
+  unless checkBookAnchors runBook (runEntry callBook) && row0Once runBook (runEntry callBook) do
+    throw (IO.userError "witnessed_run: checkBookAnchors or row0Once fails at run_root")
   IO.FS.createDirAll outDir
   let bytes := encodeSemBook runBook
   IO.FS.writeBinFile s!"{outDir}/witnessed_run.sembook" bytes

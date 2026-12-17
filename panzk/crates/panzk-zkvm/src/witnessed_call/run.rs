@@ -1,9 +1,11 @@
 //! A run of witnessed calls proved by one `sem_vm` book: `witnessed_run.sembook` (Lean
 //! `PanZk.WitnessedCall.Run.runBook`, `panzk-zkvm-emit witnessed-call-artifacts`).
 //!
-//! The book is the call book's regions ([`super::WITNESSED_CALL_SEMBOOK`], `call_root` at
-//! [`super::CALL_ROOT`]), then `run_step` (14) and the entry `run_root` (15). The entry runs
-//! `call_root` once a call, in the order the calls are listed, and returns the hash record of
+//! The book is the call book's regions ([`super::WITNESSED_CALL_SEMBOOK`]: its entry `call_root`
+//! at [`super::CALL_ROOT`], the call itself `call_body` at 14), then `run_step` (15) and the entry
+//! `run_root` (16). The entry makes the row-0 calls `call_root` makes for one call, once for the
+//! run (a book run makes one row-0 call to a region at most; Lean `row0Once`), then runs
+//! `call_body` once a call, in the order the calls are listed, and returns the hash record of
 //! `foldRoots H g [r0, .., r(n-1)]`: from the run identifier's four words `g`, one sponge hash of
 //! the accumulator and each call's root (Lean `rootC`, `root_satisfies`, `step_satisfies`,
 //! `foldRoots_pins`). The statement's `arg1` is the number of calls.
@@ -13,7 +15,7 @@
 //! from which it recomputes each call's root ([`super::call_settled_root`]) and the fold; and the
 //! chain of the statements' `context` fields (Lean `Run.Transcript.Chained`). Seat signatures, the
 //! chain and the recomputation of the roots are the verifier's, outside the proof; the record
-//! ciphertexts are public. The response text and its reveals are not yet checked by `call_root`,
+//! ciphertexts are public. The response text and its reveals are not yet checked by `call_body`,
 //! so a later request's hole committed to an earlier answer is proved to open its commitment, not
 //! that the commitment is the one of the earlier response's text (Lean `Run.CarryOk` names that
 //! check).
@@ -31,7 +33,7 @@ use crate::sem_vm::{HashSpongeKind, SemExecution, SemOutcome, SemVmError, SemVmP
 pub const WITNESSED_RUN_SEMBOOK: &[u8] = include_bytes!("../../artifacts/sem_vm/witnessed_run.sembook");
 
 /// The entry region `run_root` (Lean `runEntry callBook`, `runBook_ids`).
-pub const RUN_ROOT: u64 = 15;
+pub const RUN_ROOT: u64 = 16;
 
 const SPONGE: HashSpongeKind = HashSpongeKind::TurboShake12;
 
