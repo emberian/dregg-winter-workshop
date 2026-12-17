@@ -1997,6 +1997,7 @@ impl StepGadgets {
                 cw_seg: segs.canopy,
                 coeffs_seg: segs.alg_aux,
                 coeffs_sub: 0,
+                batch_vars: 0,
             },
             sigma: SigmaLayout { base_lane: AUX_SIGMA_BASE },
         }

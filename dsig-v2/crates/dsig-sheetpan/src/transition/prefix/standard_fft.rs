@@ -47,6 +47,9 @@ pub fn finish(
         | (CodewordOrder::Tuple, 25, 12, 10, 3) => (),
         _ => return Err("unsupported FFT profile".into()),
     }
+    if fg.batch_vars != 0 {
+        return Err("unsupported FFT profile".into());
+    }
     let d = fg.d_final();
     let layers = fg.num_layers();
     if words.len() != layout.words()
@@ -164,6 +167,7 @@ fn compare_fft(order: CodewordOrder, d0: usize, total_folds: usize, final_vars: 
         cw_seg: layout.id("cw").unwrap(),
         coeffs_seg: layout.id("coeffs").unwrap(),
         coeffs_sub: 0,
+        batch_vars: 0,
     };
     assert!(fg.validate(&layout));
     let mut words = vec![0; layout.words()];
