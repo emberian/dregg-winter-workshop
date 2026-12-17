@@ -33,8 +33,7 @@ fn fixture() -> (tempfile::TempDir, Arc<Service>) {
         json!({
             "max_ticks":16,"unit_price":1,"pool_id":solana::POOL_ID,
             "worker_owner":"12".repeat(32),"rpc":"PRIVATE",
-            "sponsor_key":hex::encode(sponsor_key().verifying_key().to_bytes()),
-            "sponsor_peer":SPONSOR.to_string()
+            "sponsor_key":hex::encode(sponsor_key().verifying_key().to_bytes())
         })
         .to_string(),
     );
@@ -42,7 +41,6 @@ fn fixture() -> (tempfile::TempDir, Arc<Service>) {
     capacity(&service);
     (temp, service)
 }
-const SPONSOR: Ipv4Addr = Ipv4Addr::new(100, 64, 0, 2);
 fn sponsor_key() -> SigningKey {
     SigningKey::from_bytes(&[7; 32])
 }
@@ -82,6 +80,7 @@ fn restart(root: &Path) -> Arc<Service> {
         .collect();
     Arc::new(Service {
         keep_final_reply: false,
+        origins: vec![SITE.to_owned()],
         root: root.to_owned(),
         worker,
         files,
@@ -300,13 +299,14 @@ fn only_an_executed_worker_collection_names_a_settlement() {
     assert_eq!(solana::executed_claim(b""), None);
 }
 
-// One HTTP request handled as if it had arrived from `from`.
-async fn exchange(s: &Service, from: Ipv4Addr, request: Vec<u8>) -> Result<String> {
+const SITE: &str = "https://fi-demo.dregg.pro";
+// One HTTP request handled as if it had arrived on `door`.
+async fn exchange(s: &Service, door: Door, request: Vec<u8>) -> Result<String> {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
     let mut client = TcpStream::connect(listener.local_addr()?).await?;
     client.write_all(&request).await?;
     let (stream, _) = listener.accept().await?;
-    let _ = s.handle(stream, from).await;
+    let _ = s.handle(stream, door).await;
     let mut response = String::new();
     client.read_to_string(&mut response).await?;
     Ok(response)
@@ -321,17 +321,16 @@ fn post(route: &str, signature: Option<&str>, body: &[u8]) -> Vec<u8> {
 }
 
 #[tokio::test]
-async fn sponsor_routes_need_the_fee_payer_signature_and_the_sponsor_address() -> Result<()> {
+async fn sponsor_routes_need_the_fee_payer_signature_on_the_sponsor_port() -> Result<()> {
     let (_temp, s) = fixture();
     let s = restart(&s.root);
-    let local = Ipv4Addr::LOCALHOST;
     let (signature, body) = signed(&s, CLAIMS, json!({"capacity":true,"fetch":null}));
     // Unsigned, signed by another key, and signed for the other route.
     let other = SigningKey::from_bytes(&[8; 32]).sign(&sponsor::signing_bytes(CLAIMS, &body));
     let crossed = sponsor_key().sign(&sponsor::signing_bytes(SETTLED, &body));
     for wrong in [None, Some(other), Some(crossed)] {
         let wrong = wrong.map(|s| hex::encode(s.to_bytes()));
-        let response = exchange(&s, local, post(CLAIMS, wrong.as_deref(), &body)).await?;
+        let response = exchange(&s, Door::Sponsor, post(CLAIMS, wrong.as_deref(), &body)).await?;
         assert!(response.starts_with("HTTP/1.1 401"), "{response}");
         assert!(!response.contains("pending"));
     }
@@ -339,27 +338,48 @@ async fn sponsor_routes_need_the_fee_payer_signature_and_the_sponsor_address() -
     assert_eq!(s.status(), "settlement_pending");
     s.recovering.store(false, SeqCst);
     assert_eq!(s.status(), "sponsor_waiting");
-    // The same bytes from the gateway's address reach no desk.
-    let response = exchange(&s, GATEWAY, post(CLAIMS, Some(&signature), &body)).await?;
-    assert!(response.starts_with("HTTP/1.1 403"), "{response}");
+    // The same signed bytes on the buyers' port reach no desk.
+    let response = exchange(&s, Door::Buyer, post(CLAIMS, Some(&signature), &body)).await?;
+    assert!(response.starts_with("HTTP/1.1 404"), "{response}");
     assert!(!desk(&s).live());
-    let response = exchange(&s, SPONSOR, post(CLAIMS, Some(&signature), &body)).await?;
+    let response = exchange(&s, Door::Sponsor, post(CLAIMS, Some(&signature), &body)).await?;
     assert!(response.starts_with("HTTP/1.1 200"), "{response}");
     assert!(response.ends_with(r#"{"pending":[]}"#), "{response}");
     assert!(desk(&s).live());
     // A nonce is accepted once.
-    let response = exchange(&s, SPONSOR, post(CLAIMS, Some(&signature), &body)).await?;
+    let response = exchange(&s, Door::Sponsor, post(CLAIMS, Some(&signature), &body)).await?;
     assert!(response.starts_with("HTTP/1.1 401"), "{response}");
-    // The sponsor's address reaches no buyer route.
+    // The sponsor's port serves no buyer route, and the buyers' port no
+    // sponsor route.
     let offer = b"GET /v1/inference/offer HTTP/1.1\r\nHost: worker\r\n\r\n".to_vec();
-    let response = exchange(&s, SPONSOR, offer.clone()).await?;
-    assert!(response.starts_with("HTTP/1.1 403"), "{response}");
-    let response = exchange(&s, GATEWAY, offer).await?;
+    let response = exchange(&s, Door::Sponsor, offer.clone()).await?;
+    assert!(response.starts_with("HTTP/1.1 404"), "{response}");
+    let response = exchange(&s, Door::Buyer, offer).await?;
     assert!(response.starts_with("HTTP/1.1 200"), "{response}");
     let challenge = format!("GET {CHALLENGE} HTTP/1.1\r\nHost: worker\r\n\r\n").into_bytes();
-    let response = exchange(&s, SPONSOR, challenge).await?;
+    let response = exchange(&s, Door::Buyer, challenge.clone()).await?;
+    assert!(response.starts_with("HTTP/1.1 404"), "{response}");
+    let response = exchange(&s, Door::Sponsor, challenge).await?;
     assert!(response.contains(r#"{"nonce":""#), "{response}");
     Ok(())
+}
+
+#[test]
+fn origins_are_exactly_what_a_browser_sends() {
+    for good in [SITE, "https://fi.example.org:8443", "http://127.0.0.1:5173"] {
+        assert_eq!(origin(good.to_owned()).unwrap(), good);
+    }
+    for bad in [
+        "https://fi-demo.dregg.pro/",
+        "https://fi-demo.dregg.pro/bonsai",
+        "https://FI-DEMO.dregg.pro",
+        "https://fi-demo.dregg.pro:443",
+        "wss://fi-demo.dregg.pro",
+        "null",
+        "",
+    ] {
+        assert!(origin(bad.to_owned()).is_err(), "{bad}");
+    }
 }
 
 fn frame(opcode: u32, payload: Vec<u8>) -> Vec<u8> {
@@ -518,7 +538,7 @@ async fn websocket_admission_origin_single_nonce_and_offer() -> Result<()> {
     let addr = listener.local_addr()?;
     let service = s.clone();
     let server =
-        tokio::spawn(async move { service.listen(listener, &[Ipv4Addr::LOCALHOST]).await });
+        tokio::spawn(async move { service.listen(listener, Door::Buyer).await });
     let mut http = TcpStream::connect(addr).await?;
     http.write_all(b"GET /v1/inference/offer HTTP/1.1\r\nHost: localhost\r\n\r\n")
         .await?;
@@ -528,7 +548,7 @@ async fn websocket_admission_origin_single_nonce_and_offer() -> Result<()> {
     assert!(!response.contains("PRIVATE"));
     let [_, control, compute] = s.routes();
     refuse(addr, compute, &[], 503).await;
-    let site = "https://fi-demo.dregg.pro";
+    let site = SITE;
     for path in [control, compute] {
         for origin in [
             "null",
@@ -627,7 +647,7 @@ async fn native_vulkan_identity_and_private_lease_socket() -> Result<()> {
         let run = service.run_worker(&mut ctl, &dir, 16, [4; 32], &lock);
         let attach = async {
             let (tcp, _) = listener.accept().await?;
-            service.handle(tcp, Ipv4Addr::LOCALHOST).await
+            service.handle(tcp, Door::Buyer).await
         };
         let (result, connected) = tokio::join!(run, attach);
         connected?;

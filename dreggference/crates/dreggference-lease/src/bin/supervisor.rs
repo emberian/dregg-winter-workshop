@@ -1,5 +1,12 @@
 //! One isolated Vulkan worker per funded lease. Bank admission precedes
 //! GPU reservation. A published lease is never reopened after a restart.
+//!
+//! The supervisor listens on loopback only: buyers on `--port`, the Solana
+//! sponsor on `--sponsor-port`. Remote callers reach it through
+//! `reach-bridge serve` (dreggference-node), which publishes the worker's
+//! iroh endpoint and carries each stream to one of these ports; see the
+//! runbook's "Reaching a worker". `--origin` names the sites whose pages may
+//! open the inference streams.
 use anyhow::{bail, ensure, Context, Result};
 use dreggference_lease::{
     capture::{hello_request, Capture, Frame},
@@ -61,8 +68,8 @@ const TICKS_PER_TOKEN: u8 = 4;
 const WS_LIMIT: usize = 65_536;
 type Ws = WebSocketStream<TcpStream>;
 const SEC: Duration = Duration::from_secs(1);
-/// The workshop gateway's address on the private network.
-const GATEWAY: Ipv4Addr = Ipv4Addr::new(100, 64, 0, 3);
+/// Prefix of the sponsor's routes, served only on the sponsor port.
+const SPONSOR_ROUTES: &str = "/v1/inference/sponsor/";
 
 fn now() -> u64 {
     SystemTime::now()
@@ -466,14 +473,9 @@ enum Backend {
     Eth(ethereum::Backend),
 }
 impl Backend {
-    fn open(root: &Path, eth: bool, tailnet: bool) -> Result<Self> {
+    fn open(root: &Path, eth: bool) -> Result<Self> {
         if eth {
-            let b = ethereum::Backend::open(root.to_owned())?;
-            ensure!(
-                !tailnet || b.tailnet_allowed(),
-                "private bank requires loopback"
-            );
-            Ok(Self::Eth(b))
+            Ok(Self::Eth(ethereum::Backend::open(root.to_owned())?))
         } else {
             Ok(Self::Solana(solana::Backend::open(root.to_owned())?))
         }
@@ -548,8 +550,21 @@ struct Attachment {
     nonce: [u8; 32],
     sender: oneshot::Sender<Ws>,
 }
+/// The loopback listener a connection arrived on. The supervisor never
+/// listens elsewhere and never looks at a caller's address: remote callers
+/// arrive through `reach-bridge serve`, whose endpoint is the worker's
+/// public identity, and the bridge in front of the sponsor port admits only
+/// the sponsor's endpoint key. What a buyer can do is what its funded grant
+/// and lease nonce allow; what the sponsor can do, its signature.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Door {
+    Buyer,
+    Sponsor,
+}
 struct Service {
     keep_final_reply: bool,
+    /// Browser origins whose pages may open the inference streams.
+    origins: Vec<String>,
     root: PathBuf,
     worker: Worker,
     files: Vec<(PathBuf, Fingerprint)>,
@@ -563,7 +578,7 @@ struct Service {
 }
 
 impl Service {
-    async fn prepare(root: PathBuf, worker: Worker, eth: bool, tailnet: bool) -> Result<Self> {
+    async fn prepare(root: PathBuf, worker: Worker, eth: bool) -> Result<Self> {
         private_file(&worker.key, 57)?;
         make_dir(&root.join("leases"))?;
         let mut paths = vec![
@@ -583,12 +598,13 @@ impl Service {
             .into_iter()
             .map(|p| Ok((p.clone(), fingerprint(&p)?)))
             .collect::<Result<_>>()?;
-        let bank = Backend::open(&root, eth, tailnet)?;
+        let bank = Backend::open(&root, eth)?;
         let pins = worker.identify().await?;
         let seller = offer::Seller::open(&root, &worker.key)?;
         ensure!(seller.matches(&pins), "worker.key does not hold the keys the worker reports");
         let service = Self {
             keep_final_reply: false,
+            origins: Vec::new(),
             root,
             worker,
             files,
@@ -841,9 +857,8 @@ impl Service {
             ],
         }
     }
-    // The sponsor routes are ordinary HTTP with a short signed body. Only
-    // the configured sponsor address and loopback callers reach the desk.
-    async fn sponsor(&self, mut stream: TcpStream, head: usize, from: Ipv4Addr) -> Result<()> {
+    // The sponsor routes are ordinary HTTP with a short signed body.
+    async fn sponsor(&self, mut stream: TcpStream, head: usize) -> Result<()> {
         let mut request = vec![0; head];
         stream.read_exact(&mut request).await?;
         let mut headers = [httparse::EMPTY_HEADER; 32];
@@ -866,12 +881,8 @@ impl Service {
         ensure!(length <= sponsor::BODY_LIMIT, "oversized sponsor request");
         let mut body = vec![0; length];
         stream.read_exact(&mut body).await?;
-        let desk = self
-            .bank
-            .sponsored()
-            .filter(|bank| from.is_loopback() || from == bank.sponsor_peer());
-        let Some(bank) = desk else {
-            return http(&mut stream, "403 Forbidden", b"{}").await;
+        let Some(bank) = self.bank.sponsored() else {
+            return http(&mut stream, "404 Not Found", b"{}").await;
         };
         let (method, route) = (parsed.method.unwrap(), parsed.path.unwrap());
         let reply = bank.sponsor(method, route, signature, &body).await;
@@ -887,17 +898,12 @@ impl Service {
     async fn handshake(
         &self,
         mut stream: TcpStream,
-        from: Ipv4Addr,
         (method, path, head): (&str, &str, usize),
     ) -> Result<Option<(Ws, bool)>> {
         let [offer, control, compute] = self.routes();
         ensure!(method == "GET", "expected GET");
         let is_control = path == control;
-        // Every route but the sponsor's belongs to the gateway and to
-        // loopback callers.
-        let reply = if !from.is_loopback() && from != GATEWAY {
-            Some(("403 Forbidden", "{}".to_owned()))
-        } else if path == offer || path == "/offer" {
+        let reply = if path == offer || path == "/offer" {
             Some(("200 OK", self.offer().to_string()))
         } else if !is_control && path != compute {
             Some(("404 Not Found", "{}".to_owned()))
@@ -919,7 +925,7 @@ impl Service {
                         .body(None)
                         .unwrap()
                 };
-                if !origin_ok(req) {
+                if !origin_ok(&self.origins, req) {
                     return Err(refuse(403));
                 }
                 let ready = if is_control {
@@ -938,13 +944,18 @@ impl Service {
         let ws = accept_hdr_async_with_config(stream, callback, Some(config)).await?;
         Ok(Some((ws, is_control)))
     }
-    async fn handle(&self, stream: TcpStream, from: Ipv4Addr) -> Result<()> {
+    async fn handle(&self, mut stream: TcpStream, door: Door) -> Result<()> {
         let (method, path, head) = timeout(5 * SEC, request_line(&stream)).await??;
-        if path.starts_with("/v1/inference/sponsor/") {
+        match (door, path.starts_with(SPONSOR_ROUTES)) {
             // A sponsor report waits for one wallet inspection of the chain.
-            return timeout(60 * SEC, self.sponsor(stream, head, from)).await?;
+            (Door::Sponsor, true) => return timeout(60 * SEC, self.sponsor(stream, head)).await?,
+            (Door::Buyer, false) => {}
+            _ => {
+                stream.read_exact(&mut vec![0; head]).await?;
+                return http(&mut stream, "404 Not Found", b"{}").await;
+            }
         }
-        let upgrade = self.handshake(stream, from, (&method, &path, head));
+        let upgrade = self.handshake(stream, (&method, &path, head));
         let Some((mut ws, is_control)) = timeout(5 * SEC, upgrade).await?? else {
             return Ok(());
         };
@@ -961,41 +972,32 @@ impl Service {
             self.attach(&supplied, ws)
         }
     }
-    async fn serve(self: Arc<Self>, port: u16, tailnet: bool) -> Result<()> {
-        let local = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await?;
-        let private = if tailnet {
-            Some(TcpListener::bind((Ipv4Addr::new(100, 64, 0, 1), port)).await?)
-        } else {
-            None
+    async fn serve(self: Arc<Self>, port: u16, sponsor_port: Option<u16>) -> Result<()> {
+        let buyer = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await?;
+        let sponsor = match (self.bank.sponsored(), sponsor_port) {
+            (Some(_), Some(p)) => Some(TcpListener::bind((Ipv4Addr::LOCALHOST, p)).await?),
+            (None, None) => None,
+            _ => bail!("a sponsor port belongs to the Solana bank alone"),
         };
-        let mut peers = vec![GATEWAY];
-        peers.extend(self.bank.sponsored().map(|bank| bank.sponsor_peer()));
-        let serve_private = async {
-            match private {
-                Some(listener) => self.listen(listener, &peers).await,
+        let serve_sponsor = async {
+            match sponsor {
+                Some(listener) => self.listen(listener, Door::Sponsor).await,
                 None => std::future::pending().await,
             }
         };
         let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
         tokio::select! {
-            result=self.listen(local,&[Ipv4Addr::LOCALHOST])=>result,
-            result=serve_private=>result,
+            result=self.listen(buyer,Door::Buyer)=>result,
+            result=serve_sponsor=>result,
             _=self.refresh_loop()=>bail!("readiness task exited"),
             _=term.recv()=>Ok(()),
             _=tokio::signal::ctrl_c()=>Ok(()),
         }
     }
-    async fn listen(self: &Arc<Self>, listener: TcpListener, peers: &[Ipv4Addr]) -> Result<()> {
+    async fn listen(self: &Arc<Self>, listener: TcpListener, door: Door) -> Result<()> {
         let slots = Arc::new(Semaphore::new(64));
         loop {
-            let (mut stream, addr) = listener.accept().await?;
-            let from = match addr.ip() {
-                std::net::IpAddr::V4(ip) if peers.contains(&ip) => ip,
-                _ => {
-                    let _ = http(&mut stream, "403 Forbidden", b"{}").await;
-                    continue;
-                }
-            };
+            let (stream, _) = listener.accept().await?;
             let Ok(slot) = slots.clone().try_acquire_owned() else {
                 continue;
             };
@@ -1003,17 +1005,28 @@ impl Service {
             tokio::spawn(async move {
                 let _slot = slot;
                 // No request data or diagnostic text enters access logs.
-                let _ = service.handle(stream, from).await;
+                let _ = service.handle(stream, door).await;
             });
         }
     }
 }
-fn origin_ok(req: &Request) -> bool {
+// A native client sends no Origin. A browser page may open the streams only
+// from a site the operator named with --origin.
+fn origin_ok(allowed: &[String], req: &Request) -> bool {
     let mut origins = req.headers().get_all("origin").iter();
     match origins.next() {
         None => true,
-        Some(site) => site == "https://fi-demo.dregg.pro" && origins.next().is_none(),
+        Some(site) => allowed.iter().any(|a| site == a.as_str()) && origins.next().is_none(),
     }
+}
+// An origin as a browser sends it: scheme, host and port, nothing else.
+fn origin(text: String) -> Result<String> {
+    let url = url::Url::parse(&text)?;
+    ensure!(
+        matches!(url.scheme(), "https" | "http") && url.origin().ascii_serialization() == text,
+        "expected an origin such as https://fi-demo.dregg.pro"
+    );
+    Ok(text)
 }
 // Offer reads and sponsor requests are ordinary HTTP, never websocket
 // upgrades. Peek, so the exact original bytes remain for tungstenite to
@@ -1044,7 +1057,7 @@ async fn http(stream: &mut TcpStream, status: &str, body: &[u8]) -> Result<()> {
     Ok(())
 }
 
-const USAGE: &str = "supervisor identity|check|serve --root DIR --model MODEL [--port PORT] [--tailnet] [--eth] [--keep-final-reply]\nsupervisor recover --root DIR [--eth]\nsupervisor answer --root DIR --channel HEX --request HEX --output FILE";
+const USAGE: &str = "supervisor identity|check|serve --root DIR --model MODEL [--port PORT] [--sponsor-port PORT] [--origin ORIGIN]... [--eth] [--keep-final-reply]\nsupervisor recover --root DIR [--eth]\nsupervisor answer --root DIR --channel HEX --request HEX --output FILE";
 #[tokio::main(worker_threads = 2)]
 async fn main() -> Result<()> {
     unsafe {
@@ -1064,12 +1077,14 @@ async fn main() -> Result<()> {
         return answer::export(args);
     }
     let mut keep_final_reply = false;
-    let (mut eth, mut tailnet) = (false, false);
+    let mut eth = false;
+    let (mut sponsor_port, mut origins) = (None, Vec::new());
     let (mut root, mut model, mut port) = (None, None, None);
     while let Some(flag) = args.next() {
         match flag.as_str() {
             "--eth" => eth = true,
-            "--tailnet" => tailnet = true,
+            "--sponsor-port" => sponsor_port = Some(args.next().context(USAGE)?.parse::<u16>()?),
+            "--origin" => origins.push(origin(args.next().context(USAGE)?)?),
             "--keep-final-reply" => keep_final_reply = true,
             "--root" => root = Some(fs::canonicalize(args.next().context(USAGE)?)?),
             "--model" => model = Some(fs::canonicalize(args.next().context(USAGE)?)?),
@@ -1078,9 +1093,11 @@ async fn main() -> Result<()> {
         }
     }
     let root = root.context(USAGE)?;
+    // A kept reply is the operator's copy of a buyer's answer: only for a
+    // service no public site's pages reach.
     ensure!(
-        !keep_final_reply || (action == "serve" && !tailnet),
-        "answer retention requires private loopback service"
+        !keep_final_reply || (action == "serve" && origins.is_empty()),
+        "answer retention is for a service without a public site"
     );
     private_dir(&root)?;
     let lock = OpenOptions::new()
@@ -1091,8 +1108,11 @@ async fn main() -> Result<()> {
         .open(root.join("operator.lock"))?;
     lock.try_lock()?;
     if action == "recover" {
-        ensure!(model.is_none() && !tailnet && port.is_none(), USAGE);
-        let bank = Backend::open(&root, eth, false)?;
+        ensure!(
+            model.is_none() && port.is_none() && sponsor_port.is_none() && origins.is_empty(),
+            USAGE
+        );
+        let bank = Backend::open(&root, eth)?;
         let scanned = bank.recover(&root).await?;
         println!("{}", json!({"scanned_leases":scanned}));
         return Ok(());
@@ -1108,16 +1128,21 @@ async fn main() -> Result<()> {
     match action.as_str() {
         "identity" => println!("{}", worker.identify().await?),
         "check" | "serve" => {
-            let mut service = Service::prepare(root, worker, eth, tailnet).await?;
+            let mut service = Service::prepare(root, worker, eth).await?;
             service.keep_final_reply = keep_final_reply;
+            service.origins = origins;
             if action == "check" {
                 // Checking capacity never submits outstanding collections.
                 service.bank.check().await?;
                 service.intact()?;
                 println!("{}", service.pins);
             } else {
+                let sponsor_port = match eth {
+                    true => sponsor_port,
+                    false => Some(sponsor_port.unwrap_or(47926)),
+                };
                 Arc::new(service)
-                    .serve(port.unwrap_or(if eth { 47925 } else { 47924 }), tailnet)
+                    .serve(port.unwrap_or(if eth { 47925 } else { 47924 }), sponsor_port)
                     .await?;
             }
         }

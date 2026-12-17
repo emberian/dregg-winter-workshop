@@ -33,16 +33,29 @@ const HOSTS: [(&str, &str, &[&str]); 3] = [
         &[
             "dreggfi-demo-gateway",
             "dreggfi-lab",
-            "dreggfi-bonsai-proxy.socket",
-            "dreggfi-bonsai-eth-proxy.socket",
+            "dreggfi-reach-dial@bonsai",
+            "dreggfi-reach-dial@bonsai-eth",
+            "dreggfi-reach-dial@status",
             "dreggfi-eth-activity.timer",
         ],
     ),
-    ("hbox", "systemctl --user", &["dreggfi-relay", "dreggfi-sponsor"]),
+    (
+        "hbox",
+        "systemctl --user",
+        &["dreggfi-relay", "dreggfi-sponsor", "dreggfi-sponsor-reach"],
+    ),
     (
         "persvati",
         "systemctl --user",
-        &["dreggfi-model", "dreggfi-bonsai", "dreggfi-bonsai-eth"],
+        &[
+            "dreggfi-model",
+            "dreggfi-bonsai",
+            "dreggfi-bonsai-eth",
+            "dreggfi-worker-reach@bonsai",
+            "dreggfi-worker-reach@bonsai-eth",
+            "dreggfi-worker-reach@status",
+            "dreggfi-worker-reach@sponsor",
+        ],
     ),
 ];
 

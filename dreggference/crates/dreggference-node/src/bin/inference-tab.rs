@@ -48,7 +48,7 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 const USAGE: &str =
     "inference-tab wallet DIR                         Create owner.prf and print public owner
-inference-tab config DIR WORKER_OWNER_HEX [SPONSOR_KEY_HEX SPONSOR_IPV4]
+inference-tab config DIR WORKER_OWNER_HEX [SPONSOR_KEY_HEX]
   Pin the workshop offer. An operator also names its fee sponsor's public key
   and address, which the supervisor reads from the same file.
 inference-tab check DIR                           Check worker and Devnet deployment
@@ -118,11 +118,9 @@ struct Config {
     worker_owner: Word,
     unit_price: u64,
     max_ticks: u64,
-    // The operator's supervisor reads these two. The wallet only carries them.
+    // The operator's supervisor reads this. The wallet only carries it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     sponsor_key: Option<Word>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    sponsor_peer: Option<std::net::Ipv4Addr>,
 }
 
 fn word(s: &str) -> Result<Word> {
@@ -141,7 +139,6 @@ impl Config {
             unit_price: PRICE,
             max_ticks: MAX_TICKS,
             sponsor_key: None,
-            sponsor_peer: None,
         }
     }
 
@@ -463,11 +460,10 @@ fn run(args: &[String]) -> Result<()> {
             println!("{}", hex(&owner(dir)?.1.owner_root));
             return Ok(());
         }
-        ("config", [worker, sponsor @ ..]) if matches!(sponsor.len(), 0 | 2) => {
+        ("config", [worker, sponsor @ ..]) if sponsor.len() <= 1 => {
             let mut cfg = Config::new(word(worker)?);
-            if let [key, peer] = sponsor {
+            if let [key] = sponsor {
                 cfg.sponsor_key = Some(word(key)?);
-                cfg.sponsor_peer = Some(peer.parse()?);
             }
             cfg.pool()?;
             return save(dir, "deployment.json", &serde_json::to_vec(&cfg)?, false);

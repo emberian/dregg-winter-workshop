@@ -54,22 +54,24 @@ For a **new identity only**, from the private installation directory run
 umask 077
 mkdir -m 700 operator
 owner=$(bin/inference-tab wallet operator)
-bin/inference-tab config operator "$owner" "$SPONSOR_KEY" "$SPONSOR_PEER"
+bin/inference-tab config operator "$owner" "$SPONSOR_KEY"
 bin/supervisor identity --root operator \
     --model "$HOME/models/Ternary-Bonsai-2-2B-PTQ1_0.gguf"
 bin/inference-tab check operator
 ```
 
 `SPONSOR_KEY` is the hexadecimal Ed25519 public key of the fee sponsor's
-payer (`payword-settlement sponsor --check` prints it) and `SPONSOR_PEER`
-the private IPv4 address it connects from. Publish only the resulting
+payer (`payword-settlement sponsor --check` prints it). Publish only the resulting
 public owner and two receipt pins through the independently distributed
 buyer pins. Reuse the original operator state on
 restart. The [user service](../../dreggference/web/ops/dreggfi-bonsai.service)
-runs on two CPUs in `swarm.slice` with a 16 GiB cap. By default the Rust
-server listens on loopback. The unit adds the private tailnet address on
-port 47924, and accepts only the workshop gateway's actual peer address
-there, plus the sponsor's address for the sponsor routes alone. Public TLS terminates at that gateway, so it can see the grant,
+runs on two CPUs in `swarm.slice` with a 16 GiB cap. The Rust server
+listens on loopback only: buyers on port 47924, the sponsor on 47926.
+`reach-bridge serve` publishes each port as an iroh endpoint reached
+through relays, and the sponsor's admits only the sponsor's endpoint key
+(see "Reaching a worker" in [fi-operations](fi-operations.md)). `--origin`
+names the site whose pages may open the streams. Public TLS terminates at
+the site's gateway, so it can see the grant,
 vouchers, encrypted projection traffic and timing. Never log frames. The
 buyer also makes a public Devnet deposit. Metadata and payment amounts are
 observable.

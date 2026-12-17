@@ -259,6 +259,14 @@ impl ServiceOffer {
             .find(|(k, _)| *k == kind::SESSION)
             .and_then(|(_, b)| core::str::from_utf8(b).ok())
     }
+
+    /// The worker's iroh route, if the offer carries one (kinds 2, 4 and 5). On an accepted
+    /// offer every entry is one the operator's on-chain endpoint record lists.
+    pub fn route(&self) -> Option<Result<crate::operator_endpoint::Route, crate::operator_endpoint::RouteError>> {
+        self.endpoints()
+            .any(|(k, _)| k == kind::IROH_ID)
+            .then(|| crate::operator_endpoint::Route::from_entries(&self.endpoints))
+    }
 }
 
 /// The registry accounts an offer is checked against, as read from the chain at the operator's
