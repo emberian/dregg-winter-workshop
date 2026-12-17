@@ -74,7 +74,7 @@ fn slab_arx_circuit_witness_check_names_the_instance() {
 /// Prove with a table whose output word is not the program's output (the witness and the public
 /// words agree with each other but not with SHA-256), skipping the prover's witness check: the
 /// arx segment holds the honest run of the inputs, so the wiring between it and the output word
-/// does not hold, and the verifier does not accept.
+/// does not hold: the hiding prover refuses to send it, and any proof it did send is not accepted.
 #[test]
 fn slab_arx_circuit_output_word_is_bound_to_the_program() {
     let c = circuit();
@@ -94,7 +94,15 @@ fn slab_arx_circuit_output_word_is_bound_to_the_program() {
                 .unwrap();
         let and_proof = prover.run_hidden(&plan.word_co, &mut rng, &mut t).unwrap();
         let arx_proofs = plan.arx_cos.iter().map(|co| prover.run_hidden(co, &mut rng, &mut t).unwrap()).collect();
-        let wiring_proof = prover.run_hidden(&plan.wiring, &mut rng, &mut t).unwrap();
+        // The hiding prover evaluates its own linear checks on the bank before sending them: a
+        // wiring that does not hold is refused there (`ZkSlabError::Masks`), and no proof exists.
+        let wiring_proof = match prover.run_hidden(&plan.wiring, &mut rng, &mut t) {
+            Ok(p) => p,
+            Err(e) => {
+                assert!(matches!(e, ZkSlabError::Masks), "{e:?}");
+                return;
+            }
+        };
         match prover.open_slab(&mut t) {
             Ok(opening) => {
                 break SlabCircuitProof {
