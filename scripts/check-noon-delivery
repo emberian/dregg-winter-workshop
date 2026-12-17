@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+# Local Anvil and isolated browser contexts only. No deployed funds.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+wasm=${1:-dreggference/web/public/dreggfi_vault_mt.wasm}
+export SOLC=${SOLC:-solc}
+if ! command -v "$SOLC" >/dev/null; then
+  export SOLC="$HOME/Library/Application Support/svm/0.8.30/solc-0.8.30"
+fi
+"$SOLC" --version | grep 'Version: 0.8.30'
+(cd dreggference/web && node -e 'require.resolve("playwright")')
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+(
+  cd docs/notes
+  export LEAN_PATH="$work"
+  for module in ExitLiquidity RecoveryRights NoonDelivery; do
+    lean +v4.37.0-rc2 -j2 -o "$work/$module.olean" "$module.lean"
+  done
+)
+P3_NOON=1 python3 -B dreggference/scripts/p3_native.py --wasm "$wasm" \
+  --rate 8 --folded --delivery --salted | tee "$work/results"
+grep -q '^{"noon":true,' "$work/results"

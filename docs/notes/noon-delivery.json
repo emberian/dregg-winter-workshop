@@ -1,0 +1,230 @@
+{
+  "environment": {
+    "network": "Local Osaka Anvil 1.7.1",
+    "solc": "0.8.30",
+    "node": "26.13.0",
+    "playwright": "1.66.0",
+    "rate": 8
+  },
+  "vault": {
+    "localDeployment": "DreggFiVault",
+    "address": "0x5fbdb2315678afecb367f032d93f642f64180aa3",
+    "gas": 5194315
+  },
+  "verifier": {
+    "directSetup": [
+      3882593,
+      1280531,
+      643162,
+      3168903,
+      4339651,
+      309014,
+      4083208,
+      5239921,
+      2399929,
+      3570286,
+      1302668
+    ],
+    "gas": 30219866,
+    "program": "0xa949cc51fc1c0e76ccf0689afffb378e29235c07e49bd3fe7c80e4d1b6028d45",
+    "compiler": "EvmDsl",
+    "runtimes": {
+      "ring": 17793,
+      "transcript": 5736,
+      "merkle": 2757,
+      "fold": 14452,
+      "constraints": 19868,
+      "pcs": 1204,
+      "regular": 18690,
+      "book": 24002,
+      "ordinary": 10905,
+      "air": 16328,
+      "router": 5912
+    }
+  },
+  "experiment": {
+    "noon": true,
+    "gasCap": 55000,
+    "results": [
+      {
+        "mode": "absent",
+        "locked": 10,
+        "firstGas": [
+          41177,
+          41177,
+          41177
+        ],
+        "limits": [
+          48178,
+          48178,
+          48178
+        ],
+        "capped": 3,
+        "redemptionOrders": 6,
+        "lateExits": 3
+      },
+      {
+        "mode": "withheld",
+        "locked": 10,
+        "firstGas": [
+          41177,
+          41177,
+          41177
+        ],
+        "limits": [
+          48178,
+          48178,
+          48178
+        ],
+        "capped": 3,
+        "redemptionOrders": 6,
+        "lateExits": 3
+      },
+      {
+        "mode": "separate",
+        "locked": 16,
+        "firstGas": [
+          41177,
+          41177,
+          41177
+        ],
+        "limits": [
+          48178,
+          48178,
+          48178
+        ],
+        "capped": 3,
+        "redemptionOrders": 6,
+        "lateExits": 3
+      },
+      {
+        "mode": "assignedAfter",
+        "locked": 10,
+        "firstGas": [
+          51084,
+          51084,
+          51084
+        ],
+        "limits": [
+          66056,
+          66056,
+          66056
+        ],
+        "capped": 0,
+        "redemptionOrders": 6,
+        "lateExits": 3
+      },
+      {
+        "mode": "extended",
+        "locked": 10,
+        "firstGas": [
+          41177,
+          41177,
+          41177
+        ],
+        "limits": [
+          48178,
+          48178,
+          48178
+        ],
+        "capped": 3,
+        "redemptionOrders": 6,
+        "lateExits": 3
+      },
+      {
+        "mode": "assignedBefore",
+        "locked": 10,
+        "firstGas": [
+          51084,
+          51084,
+          51084
+        ],
+        "limits": [
+          66056,
+          66056,
+          66056
+        ],
+        "capped": 0,
+        "redemptionOrders": 6,
+        "lateExits": 3
+      },
+      {
+        "mode": "protected",
+        "locked": 10,
+        "firstGas": [
+          41177,
+          41177,
+          41177
+        ],
+        "limits": [
+          48178,
+          48178,
+          48178
+        ],
+        "capped": 3,
+        "redemptionOrders": 6,
+        "lateExits": 3
+      }
+    ],
+    "proofStats": [
+      {
+        "name": "first",
+        "proofMs": 8679,
+        "bytes": 70596,
+        "asset": "zero",
+        "withdrawn": 0
+      },
+      {
+        "name": "second",
+        "proofMs": 8734,
+        "bytes": 70532,
+        "asset": "zero",
+        "withdrawn": 0
+      },
+      {
+        "name": "exit0",
+        "proofMs": 8744,
+        "bytes": 64132,
+        "asset": "series",
+        "withdrawn": 7
+      },
+      {
+        "name": "exit1",
+        "proofMs": 8658,
+        "bytes": 63812,
+        "asset": "series",
+        "withdrawn": 2
+      },
+      {
+        "name": "exit2",
+        "proofMs": 8666,
+        "bytes": 64068,
+        "asset": "series",
+        "withdrawn": 1
+      }
+    ],
+    "gas": {
+      "TestY": 318078,
+      "NoonSeries": 1562767,
+      "buyerApproval": 46035,
+      "fund": 43652,
+      "buy": 250306,
+      "first": 11297520,
+      "firstPublish": 69547,
+      "second": 11241123,
+      "secondPublish": 76021,
+      "exit1": 11092708,
+      "exit2": 11098697,
+      "exit0": 11089327,
+      "collect": 36782,
+      "offer": 46035,
+      "authorizeAssignment": 46081,
+      "earlierSale": 101151,
+      "separateCollection": 32489,
+      "assign": 63344,
+      "collectWithPrior": 51084,
+      "extend": 70390,
+      "protectedBuy": 250318
+    }
+  }
+}
