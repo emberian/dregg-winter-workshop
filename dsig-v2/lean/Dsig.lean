@@ -276,6 +276,7 @@ import Dsig.Crypto.OpeningMask
 import Dsig.Crypto.OpeningPads
 import Dsig.Crypto.BankFold
 import Dsig.Crypto.CosetPads
+import Dsig.Crypto.OpeningShipped
 import Dsig.Crypto.HiddenAlgebra
 import Dsig.Crypto.RingSwitchSubfield
 import Dsig.Crypto.BitzZkBridge
