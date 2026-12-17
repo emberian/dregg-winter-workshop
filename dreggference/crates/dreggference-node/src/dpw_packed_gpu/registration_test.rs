@@ -10,18 +10,12 @@ enum Fault {
     Truncate,
 }
 
-#[test]
-fn cached_ptq1_windows_match_serial_and_abort_on_bad_reply() {
-    let dir = tempfile::tempdir().unwrap();
-    let key = SketchMacKey::from_secret(&[9; 32]);
-    let path = dir.path().join("packed");
-    let config = || DpwPackedGpuConfig {
-        params: StreamParams::insecure_test(64),
-        packed_rows: 1,
-        ..Default::default()
-    };
-    let cfg = config();
-    let mut writer = DsketchWriter::create(&path, &key, &cfg.crs_seed).unwrap();
+pub(in crate::dpw_packed_gpu) fn cached_ptq1_fixture(
+    path: &Path,
+    key: &SketchMacKey,
+    cfg: &DpwPackedGpuConfig,
+) -> (Vec<BonsaiPtq1Weight>, Vec<[u8; 32]>) {
+    let mut writer = DsketchWriter::create(path, key, &cfg.crs_seed).unwrap();
     let mut all = Vec::new();
     let mut hashes = Vec::new();
     for i in 0..96u32 {
@@ -66,6 +60,20 @@ fn cached_ptq1_windows_match_serial_and_abort_on_bad_reply() {
         all.push(weight);
     }
     writer.finish().unwrap();
+    (all, hashes)
+}
+
+#[test]
+fn cached_ptq1_windows_match_serial_and_abort_on_bad_reply() {
+    let dir = tempfile::tempdir().unwrap();
+    let key = SketchMacKey::from_secret(&[9; 32]);
+    let path = dir.path().join("packed");
+    let config = || DpwPackedGpuConfig {
+        params: StreamParams::insecure_test(64),
+        packed_rows: 1,
+        ..Default::default()
+    };
+    let (all, hashes) = cached_ptq1_fixture(&path, &key, &config());
     let weights: Vec<_> = all.iter().collect();
     let pk = Ed448SigningKey::from_seed([11; 57]).verifying_key().0;
     let run = |first: usize, window: usize, miss: Option<usize>, fault: Fault| {
@@ -143,6 +151,8 @@ fn cached_ptq1_windows_match_serial_and_abort_on_bad_reply() {
                 );
             }
             assert_eq!(client.stats().dsketch_hits, (96 - first) as u64);
+            assert!(client.groups.values().all(|g| matches!(g.verifier, RegisteredVerifier::Indexed { .. })));
+            assert_eq!(client.stats().dsketch_projection_reads, 0);
         } else {
             assert!(out.is_err());
             assert!(client.ensure_connected().is_err());

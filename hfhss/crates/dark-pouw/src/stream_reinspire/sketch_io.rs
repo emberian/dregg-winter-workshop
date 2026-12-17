@@ -215,6 +215,18 @@ pub struct PackedSketchRecord {
 }
 
 impl PackedSketchRecord {
+    /// Decoded u64 payload of this one verification record. Does not
+    /// count the encoded file, allocation overhead or temporary buffers.
+    pub fn decoded_residue_bytes(&self) -> usize {
+        let g = self.sketch.probes_inner.read().unwrap_or_else(|e| e.into_inner());
+        let words: usize = self.mask.a1.iter().chain(&self.mask.a2)
+            .chain(&g.rho).chain(&g.u)
+            .chain(g.c_rows.iter().flatten().flatten())
+            .map(Vec::len)
+            .sum();
+        words * std::mem::size_of::<u64>()
+    }
+
     pub fn new(
         layer: PackedStreamLayerParams,
         mask: StreamMaskPublic,
@@ -347,11 +359,11 @@ impl PackedSketchRecord {
         if encoded_layer_digest != layer.digest() {
             return Err(BundleError::Invalid);
         }
-        let flat = unpack_bits(r.take(body_len)?, STREAM_Q_BITS, count).ok_or(BundleError::Invalid)?;
+        let flat = Zeroizing::new(unpack_bits(r.take(body_len)?, STREAM_Q_BITS, count).ok_or(BundleError::Invalid)?);
         if flat.iter().any(|&v| v >= Q_STREAM) {
             return Err(BundleError::Invalid);
         }
-        let mut it = flat.into_iter();
+        let mut it = flat.iter().copied();
         let mut take = |len: usize| -> Vec<u64> { it.by_ref().take(len).collect() };
         let blocks = layer.out_blocks;
         let a1 = (0..blocks).map(|_| take(n)).collect();

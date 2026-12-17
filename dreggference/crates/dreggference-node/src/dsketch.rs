@@ -858,13 +858,32 @@ impl DsketchReader {
     }
 
     pub fn load_packed(&mut self, name: &str) -> Result<PackedSketchRecord, DsketchError> {
-        let record = PackedSketchRecord::decode(&self.read_kind(name, DsketchKind::Packed)?).map_err(DsketchError::Record)?;
+        let body = Zeroizing::new(self.read_kind(name, DsketchKind::Packed)?);
+        let record = PackedSketchRecord::decode(&body).map_err(DsketchError::Record)?;
         if record.sketch.is_retired() {
             return Err(DsketchError::Retired(name.to_string()));
         }
         let base = &record.layer.base;
         self.check_bound(name, &base.seed, &base.w_digest, base.k, base.n_cols)?;
         Ok(record)
+    }
+
+    /// Persist retirement on the very same file whose authenticated index
+    /// supplied the projection. The buyer holds its cache lease throughout.
+    pub(crate) fn retire_packed(&self, path: &Path, name: &str) -> Result<(), DsketchError> {
+        let e = self.entry(name).ok_or_else(|| DsketchError::Missing(name.to_string()))?;
+        if e.kind != DsketchKind::Packed {
+            return Err(DsketchError::Kind { name: name.to_string(), found: e.kind, want: DsketchKind::Packed });
+        }
+        let target = OpenOptions::new().write(true).open(path)?;
+        let original = self.file.metadata()?;
+        let current = target.metadata()?;
+        if (original.dev(), original.ino()) != (current.dev(), current.ino()) {
+            return Err(DsketchError::Mismatch("registered packed cache was replaced".into()));
+        }
+        zero_range(&target, e.offset, e.len)?;
+        target.sync_all()?;
+        Ok(())
     }
 
     pub fn load_direct(&mut self, name: &str) -> Result<SketchBundle, DsketchError> {
