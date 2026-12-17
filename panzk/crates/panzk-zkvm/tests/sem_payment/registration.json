@@ -11,12 +11,11 @@
       "6 90 1 1 2 7",
       "3 83 5 5 7 2",
       "3 102 3 3 6 2",
-      "3 76 3 3 6 2",
-      "8 24 0 1 2 43"
+      "8 52 0 2 3 59"
     ]
   ],
   "registry_sha256": {
-    "fp_with_leaf.sembook": "4bb3a53999b2bedd79a6e35bd13e18f2f64dc40848d1d56664d12baf7b256165",
+    "fp_with_leaf.sembook": "f1eb68d366a8c43bbd52fe6f93c8ea30beec3761413a2823518ee142e86d2d54",
     "q21.qpplan": "6bb76562cfb78ac0da6088817c4342e0663d05458a4951b6d5778392ffa036b1",
     "q21.txplan": "89eb53fd4a764ae577205c4e3d0f3fcf198fc660742373c2aa5def1b44a8fb69",
     "q29.qpplan": "29428aec8d0cac5bdbe6fad484e22929117c3ae5f694b05903c1bfcf8725e08e",

@@ -4,6 +4,7 @@ import PanZk.Zkvm.SemVmQueryPhase
 import PanZk.Zkvm.FpPcsLink
 import PanZk.Zkvm.FixedPointSemVmVerifier
 import PanZk.Zkvm.FpRaggedSourceRow
+import PanZk.Zkvm.SemVmBookDigest
 
 /-! A bound one-claim uniform BinPcs verifier, including the folded bank
 word query. The caller supplies a canonical plan and independently binds
@@ -424,6 +425,14 @@ def readGrammars (paths : String) (row : Row) : IO (List Grammar) := do
     gs := gs ++ [g]
   return gs
 
+/-- Write a fixed-point book as `fp_with_leaf.sembook` in `dest`, and print its region count and
+the digest a receiver pins (`SemVmBookDigest.bookDigest`; `digests.txt`,
+`FixedPointRegistration::from_parallel_book`). -/
+def writeBook (dest : String) (book : SemBook) : IO Unit := do
+  IO.FS.writeBinFile s!"{dest}/fp_with_leaf.sembook" (encodeSemBook book)
+  IO.println s!"Emitted {book.name} with {book.srcs.length} regions"
+  IO.println s!"semvm_book_digest48={String.join ((SemVmBookDigest.bookDigest book).map SemVmBookDigest.hexByte)}"
+
 def emitJournal (dest : String) (paths schedules : List String) (positional : Bool) : IO Unit := do
   let mut gs : List Grammar := []
   let mut leaves : List Row := []
@@ -449,8 +458,8 @@ def emitJournal (dest : String) (paths schedules : List String) (positional : Bo
   for r in leaves ++ parents do
     emit dest r (Nat.log2 (r.queries + 1) + 1) false true
   let b := inlineBook leaf parents .journal positional gs extra
-  IO.FS.writeBinFile s!"{dest}/fp_with_leaf.sembook" (encodeSemBook b)
-  IO.println s!"Emitted {b.name} with {gs.length} grammars and {b.srcs.length} regions"
+  writeBook dest b
+  IO.println s!"({gs.length} grammars)"
 
 end PanZk.Zkvm.FpPcs
 
@@ -489,8 +498,7 @@ def main (args : List String) : IO Unit := do
           | none => false) do
       throw (IO.userError "q22 source table does not match registered ragged grammar")
     let book := PanZk.Zkvm.FpPcs.inlineBook row [] .parallel positional registered [row] specs
-    IO.FS.writeBinFile s!"{dest}/fp_with_leaf.sembook" (PanZk.Zkvm.SemVmRegionsEmit.encodeSemBook book)
-    IO.println s!"Emitted {book.name} with {book.srcs.length} regions"
+    PanZk.Zkvm.FpPcs.writeBook dest book
     return
   let pair := args.head? == some "--hol-pair"
   if pair || args.head? == some "--upgrade" then
@@ -504,8 +512,7 @@ def main (args : List String) : IO Unit := do
     -- Shift(0) origins. UpgradeCode::FLOOR_CODE.pack_cmd(true) is checked in Rust.
     let book := if pair then PanZk.Zkvm.FpPcs.inlineBook row [row] .holPair positional gs
       else PanZk.Zkvm.FpPcs.inlineBook row [] (.upgrade 67174913) positional gs
-    IO.FS.writeBinFile s!"{dest}/fp_with_leaf.sembook" (PanZk.Zkvm.SemVmRegionsEmit.encodeSemBook book)
-    IO.println s!"Emitted {book.name} with {book.srcs.length} regions"
+    PanZk.Zkvm.FpPcs.writeBook dest book
     return
   let linked := args.head? == some "--linked"
   let integrated := args.head? == some "--inline"
@@ -531,5 +538,4 @@ def main (args : List String) : IO Unit := do
     PanZk.Zkvm.FpPcs.emit dest r (Nat.log2 (r.queries + 1) + 1) linked (integrated && !extra.isEmpty)
   if integrated then
     let book := PanZk.Zkvm.FpPcs.inlineBook row parents .transition positional gs
-    IO.FS.writeBinFile s!"{dest}/fp_with_leaf.sembook" (PanZk.Zkvm.SemVmRegionsEmit.encodeSemBook book)
-    IO.println s!"Emitted {book.name} with {book.srcs.length} regions"
+    PanZk.Zkvm.FpPcs.writeBook dest book
