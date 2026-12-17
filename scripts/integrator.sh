@@ -69,17 +69,37 @@ sync_tree() { # [destination tree on hbox, default $W]
   echo "${n:-0}"
 }
 
+# hbox's nvme root holds every hot target. Below DISK_MIN_G free, no job starts: each worker
+# waits here, and the root hears once per stretch (disk pressure is the owner's call, never ours).
+DISK_MIN_G=${INTEGRATOR_DISK_MIN_G:-30}
+disk_wait() {
+  local free
+  while :; do
+    free=$("${SSH[@]}" "df -B1G --output=avail / | tail -1" < /dev/null 2>/dev/null | tr -d ' ')
+    [ -n "$free" ] && [ "$free" -ge "$DISK_MIN_G" ] && { rm -f "$ST/disk-low"; return 0; }
+    [ -z "$free" ] && { sleep 30; continue; }
+    if mkdir "$ST/disk-low" 2>/dev/null; then
+      log "disk: hbox / has $free GB free (< $DISK_MIN_G); jobs wait"
+      "${XBUS[@]}" send "$ME" fable "integrator paused: hbox nvme / has $free GB free (under $DISK_MIN_G GB). No hbox job starts until it is back above; I delete nothing. Sizes: ssh hbox du -s /home/hbox/lanes/dww-integ/*" > /dev/null
+      "$REPO/scripts/board" post integrator all "integrator paused: hbox disk has $free GB free. Requests and gates wait on disk and run after." > /dev/null 2>&1
+    fi
+    sleep 60
+  done
+}
+
 # Run a command on hbox detached; wait for it; copy its log back. Sets RC and PEAK (MiB).
 # hbox_job <id> <memcap> <time limit> <command words...>
 hbox_job() {
   local id=$1 cap=$2 tl=$3; shift 3
   local cmd q
+  disk_wait
   printf -v q '%q ' "$@"
   cmd="cd $W
 export CARGO_TARGET_DIR=${JOB_TARGET:-$T} CARGO_TERM_COLOR=never
 SWARM_MEM_MAX=$cap swarm-build bash -c 'cg=/sys/fs/cgroup\$(cut -d: -f3 /proc/self/cgroup); $q; rc=\$?; cat \$cg/memory.peak > $L/$id.peak 2>/dev/null; grep oom_kill \$cg/memory.events > $L/$id.oom 2>/dev/null; exit \$rc'"
   printf '%s\n' "$cmd" | "${SSH[@]}" "cat > $L/$id.sh" || { RC=255; PEAK=0; return; }
-  "${SSH[@]}" "cd $L && nohup setsid bash -c 'timeout $tl bash $id.sh > $id.log 2>&1 < /dev/null; echo \$? > $id.rc' > /dev/null 2>&1 < /dev/null & echo \$! > $id.pid" < /dev/null \
+  # The PID file holds timeout's PID, which leads the job's process group: kill -- -<pid> stops it.
+  "${SSH[@]}" "cd $L && nohup setsid bash -c 'timeout $tl bash $id.sh > $id.log 2>&1 < /dev/null & echo \$! > $id.pid; wait \$!; echo \$? > $id.rc' > /dev/null 2>&1 < /dev/null &" < /dev/null \
     || { RC=255; PEAK=0; return; }
   while ! "${SSH[@]}" "test -f $L/$id.rc" < /dev/null 2>/dev/null; do sleep 4; done
   RC=$("${SSH[@]}" "cat $L/$id.rc" < /dev/null)
@@ -565,7 +585,8 @@ builder() { # family, target dir: test and example builds (test profile); one bu
       [[ "$words" == env\ * ]] && envs=$(sed -E 's/^env ((([A-Z0-9_]+=[^ ]+) )+)cargo.*/\1/' <<< "$words")
       echo "$post" > "$JOBS/$g/args"; echo "$envs" > "$JOBS/$g/env"
     done
-    [ $(( $(date +%s) - $(stat -f %m "$ST/last-sync" 2>/dev/null || echo 0) )) -ge 60 ] && sync_tree > /dev/null
+    # Door builds use wt as the last cycle synced it: only the cycle syncs wt, so a gate build never
+    # sees a tree (or Cargo.lock) newer than the workspace check that admitted it.
     case "$(jf "$j" kind)" in run) pre=$(sed -E 's/^cargo run /cargo build /' <<< "$k") ;; build) pre=$k ;; *) pre="$k --no-run" ;; esac
     crate=$(grep -oE -- '-p [^ ]+' <<< "$pre" | head -1 | awk '{print $2}')
     [ -z "$crate" ] && crate=path:$(grep -oE -- '--manifest-path [^ ]+' <<< "$pre" | awk '{print $2}' | sed 's#/*Cargo.toml$##')
@@ -611,6 +632,12 @@ run_ready() { # job id, cap, time limit: run the built executables on hbox
   JOB_TARGET=$TT hbox_job "r-$j" "$cap" "$tl" bash -c "$script"
 }
 
+# A run stopped by its memory cap: SIGKILL (137), or SIGTERM (143) from swarm-build at the cap, or
+# an oom_kill in its cgroup. It moves to the big worker instead of reading as a failure.
+cap_stop() { # rc oom-file
+  [ "$1" = 137 ] || [ "$1" = 143 ] || grep -q 'oom_kill [1-9]' "$2" 2>/dev/null
+}
+
 finish_run() { # job id
   local j=$1 status
   if [ "$RC" = 0 ]; then status=ok; elif [ "$RC" = 124 ]; then status=timeout; else status=fail; fi
@@ -630,7 +657,7 @@ runner() { # light runs: 6 GB, 20 minutes; a run that hits its cap moves to the 
     j=$(jobs_in ready "" light | head -1)
     if [ -z "$j" ] || ! claim "$j" run; then sleep 3; continue; fi
     run_ready "$j" 6G 20m
-    if [ "$RC" = 137 ] || grep -q 'oom_kill [1-9]' "$ST/logs/r-$j.log.oom" 2>/dev/null; then
+    if cap_stop "$RC" "$ST/logs/r-$j.log.oom"; then
       log "runner: $j hit 6 GB; to the big worker"
       jset "$j" class heavy; jset "$j" state ready; rmdir "$JOBS/$j/claim.run" 2>/dev/null
       "${XBUS[@]}" send "$ME" "$(jf "$j" from)" "$j passed 6 GB on a light runner; it runs again on the big worker (one heavy job at a time, see $ST/queue.txt)" > /dev/null
@@ -713,36 +740,74 @@ affected_crates() { # changed-files file
     for (const id of hit) console.log(pk.get(id).name);' "$ST/metadata.json" "$1" "$W"
 }
 
+# progress.txt: the running cycle's stage, builds done of crate groups, gates decided of gates
+# due. Its mtime is the last change of progress; the stall alarm reads it.
+progress() { # cycle [stage]
+  local cyc=$1 stg since nb mb nt nr mr
+  [ -n "${2:-}" ] && printf '%s\t%s\n' "$2" "$(date +%s)" > "$ST/progress.stage"
+  IFS=$'\t' read -r stg since < "$ST/progress.stage"
+  mb=$(cut -f1 "$ST/groups.$cyc" 2>/dev/null | sort -u | grep -c .)
+  nb=$(grep -c '^group' "$ST/pb.$cyc" 2>/dev/null); nt=$(grep -c '^target' "$ST/pb.$cyc" 2>/dev/null)
+  mr=$(grep -c . "$ST/run.$cyc" 2>/dev/null); nr=$(sort -u "$ST/pr.$cyc" 2>/dev/null | grep -c .)
+  printf 'cycle %s: stage %s since %s (%d s); crate-group builds %d/%d done (+%d single-target rebuilds); gates decided %d/%d; updated %s\n' \
+    "$cyc" "$stg" "$(date -r "$since" '+%H:%M:%S')" $(( $(date +%s) - since )) "${nb:-0}" "${mb:-0}" "${nt:-0}" "${nr:-0}" "${mr:-0}" \
+    "$(date '+%H:%M:%S')" > "$ST/progress.txt.$BASHPID"
+  mv "$ST/progress.txt.$BASHPID" "$ST/progress.txt"
+}
+
+# No cycle completed (or idled) for 15 minutes: tell the root and the board, then every 30 minutes.
+stall_watch() {
+  local now last a
+  now=$(date +%s)
+  last=$(stat -f %m "$ST/cycle-done" "$ST/cycle-idle" "$ST/serve-started" 2>/dev/null | sort -n | tail -1)
+  [ $(( now - ${last:-$now} )) -ge 900 ] || return 0
+  a=$(stat -f %m "$ST/stall-alarm" 2>/dev/null || echo 0)
+  [ "$a" -gt "${last:-0}" ] && [ $(( now - a )) -lt 1800 ] && return 0
+  touch "$ST/stall-alarm"
+  local p; p="$(cat "$ST/progress.txt" 2>/dev/null) Last progress $(( (now - $(stat -f %m "$ST/progress.txt" 2>/dev/null || echo "$now")) / 60 )) min ago."
+  [ -d "$ST/disk-low" ] && p="$p hbox disk is low; jobs are waiting for space."
+  log "stall alarm: $p"
+  "${XBUS[@]}" send "$ME" fable "integrator: no cycle completed in $(( (now - last) / 60 )) min. $p" > /dev/null
+  "$REPO/scripts/board" post integrator all "integrator: the current cycle is slow ($(( (now - last) / 60 )) min). $p" > /dev/null 2>&1
+}
+
 converge() {
   local cyc t0 changed lid g line lane crate target features filters class env args gid key fam ok
   mkdir -p "$GS"
   while :; do
     cyc=$(date +%Y%m%d-%H%M%S); t0=$(date +%s)
     # 1. sync, with the list of changed paths
+    progress "$cyc" sync
     until mkdir "$ST/sync.lock" 2>/dev/null; do sleep 1; done
     rsync -rlc --no-times --delete --itemize-changes "${EXCLUDES[@]}" -e "ssh -o ConnectTimeout=10 -o ServerAliveInterval=15" \
       "$REPO/" "hbox:$W/" 2>> "$ST/serve.log" | awk '/^[<>ch*]/{ $1=""; sub(/^ /,""); print }' > "$ST/changed.$cyc"
     touch "$ST/last-sync"; rmdir "$ST/sync.lock"
     cat "$ST/changed.$cyc" >> "$ST/changed.pending"
-    if [ ! -s "$ST/changed.pending" ] && [ -f "$ST/cycle-done" ] && ! grep -qx 1 "$GS"/*/stale 2>/dev/null; then sleep 20; continue; fi
+    if [ ! -s "$ST/changed.pending" ] && [ -f "$ST/cycle-done" ] && ! grep -qx 1 "$GS"/*/stale 2>/dev/null; then
+      touch "$ST/cycle-idle"; progress "$cyc" "idle (tree unchanged, no stale gate)"; sleep 20; continue
+    fi
     log "cycle $cyc: $(wc -l < "$ST/changed.pending" | tr -d ' ') changed path(s)"
     # 2. workspace check
+    progress "$cyc" "workspace check"
     workspace_loop; lid=$(cat "$ST/last-loop-id")
-    if grep -q 'cannot update the lock file' "$ST/logs/$lid.log"; then lock_resolve; continue; fi
+    if grep -q 'cannot update the lock file' "$ST/logs/$lid.log"; then progress "$cyc" "Cargo.lock resolution"; lock_resolve; continue; fi
     # 2b. standalone workspaces (their own Cargo.lock) whose files changed
     standalone_checks "$cyc" >> "$ST/serve.out" 2>&1 & local sap=$!
     # 3. which crates changed, and so which gates are stale
     if [ ! -s "$ST/metadata.json" ] || grep -qE '(^|/)Cargo\.(toml|lock)$' "$ST/changed.pending"; then
       "${SSH[@]}" "cd $W && cargo metadata --format-version 1 --locked 2>/dev/null" > "$ST/metadata.json.new" && mv "$ST/metadata.json.new" "$ST/metadata.json"
     fi
+    progress "$cyc" "selecting stale gates"
     affected_crates "$ST/changed.pending" | sort -u > "$ST/affected.$cyc"
+    cp "$ST/changed.pending" "$ST/changed.used.$cyc"
     : > "$ST/changed.pending"
     : > "$ST/run.$cyc"
     while IFS=$'\t' read -r lane crate target features filters class env args; do
       line="$lane	$crate	$target	$features	$filters	$class	$env	$args"; gid=$(gate_id "$line")
       gset "$gid" line "$line"
       local cname=${crate#path:}; cname=${cname##*/}
-      if [ -z "$(gget "$gid" status)" ] || grep -qx "$cname" "$ST/affected.$cyc" || [[ "$crate" == path:* ]]; then gset "$gid" stale 1; fi
+      if [ -z "$(gget "$gid" status)" ] || grep -qx "$cname" "$ST/affected.$cyc" \
+        || { [[ "$crate" == path:* ]] && path_gate_touched "${crate#path:}" "$ST/changed.used.$cyc"; }; then gset "$gid" stale 1; fi
       [ "$(gget "$gid" stale)" = 1 ] || continue
       # a gate on a crate that does not check is blocked, not run
       # Blocked when the crate's library, or this gate's own target, does not compile.
@@ -755,15 +820,34 @@ converge() {
       echo "$gid" >> "$ST/run.$cyc"
     done < <(gate_lines)
     # 4. build, one cargo build per distinct selection, two families in parallel targets
+    progress "$cyc" "gate builds"
     gate_builds "$cyc"
     # 5. run light gates three at a time; heavy gates go to the big worker
+    progress "$cyc" "gate runs"
     gate_runs "$cyc"
+    # A build refused for Cargo.lock drift leaves its gates stale: resolve the lock now; the next
+    # cycle syncs it and builds them again.
+    if [ -f "$ST/lock-retry.$cyc" ]; then progress "$cyc" "Cargo.lock resolution"; lock_resolve; fi
     # 6. verdict, owners, commit nudges
+    progress "$cyc" "standalone checks, verdict"
     wait "$sap"
     write_verdict "$cyc" "$lid" $(( $(date +%s) - t0 ))
     commit_nudges "$cyc"
     touch "$ST/cycle-done"; echo "$cyc $(( $(date +%s) - t0 ))" >> "$ST/cycles.log"
+    progress "$cyc" "done in $(( $(date +%s) - t0 )) s"
   done
+}
+
+# A standalone-workspace gate is stale when a changed path lies in its directory or in a directory
+# its manifest names as a path dependency.
+path_gate_touched() { # dir changed-file
+  local d=$1 f=$2 p
+  grep -q "^$d/" "$f" && return 0
+  for p in $(grep -oE 'path *= *"[^"]+"' "$REPO/$d/Cargo.toml" 2>/dev/null | sed -E 's/.*"(.*)"/\1/'); do
+    p=$(cd "$REPO/$d/$p" 2>/dev/null && pwd) || continue
+    grep -q "^${p#"$REPO"/}/" "$f" && return 0
+  done
+  return 1
 }
 
 exes_for() { # cargo json log, key: the test executables of the key's target selection
@@ -808,7 +892,10 @@ gate_builds() { # cycle: one `cargo test --no-run` per crate (all its gated targ
     key=$(gate_build "$crate" "$target" "$features")
     gset "$gid" key "$key"
     printf '%s\n' "$key" >> "$ST/keys.$cyc"
+    # this cycle's build decides: no result of an earlier cycle stands in for it
+    rm -f "$ST/buildrc.$(printf '%s' "$key" | md5 -q | cut -c1-8)"
   done
+  : > "$ST/pb.$cyc"; : > "$ST/pr.$cyc"
   sort -u "$ST/keys.$cyc" -o "$ST/keys.$cyc"
   # group: the key without its target selection
   awk '{g=$0; gsub(/ --(lib|test [^ ]+|bin [^ ]+|example [^ ]+)/, "", g); print g "\t" $0}' "$ST/keys.$cyc" | sort > "$ST/groups.$cyc"
@@ -825,6 +912,7 @@ gate_builds() { # cycle: one `cargo test --no-run` per crate (all its gated targ
       # shellcheck disable=SC2086
       JOB_TARGET=$2 hbox_job "gb-$cyc-$gk" 18G 1h $g $sels --no-run --message-format=json-render-diagnostics
       local brc=$RC k kid
+      printf 'group\t%s\t%s\n' "$gk" "$brc" >> "$ST/pb.$cyc"; progress "$cyc"
       for k in $(awk -F'\t' -v g="$g" '$1==g{print $2}' "$ST/groups.$cyc" | tr ' ' '\001'); do
         k=$(tr '\001' ' ' <<< "$k"); kid=$(printf '%s' "$k" | md5 -q | cut -c1-8)
         exes_for "$ST/logs/gb-$cyc-$gk.log" "$k" > "$ST/exes.$kid"
@@ -836,6 +924,7 @@ gate_builds() { # cycle: one `cargo test --no-run` per crate (all its gated targ
           JOB_TARGET=$2 hbox_job "gb-$cyc-$kid" 18G 1h $k --no-run --message-format=json-render-diagnostics
           exes_for "$ST/logs/gb-$cyc-$kid.log" "$k" > "$ST/exes.$kid"
           echo "$RC" > "$ST/buildrc.$kid"; echo "gb-$cyc-$kid" > "$ST/buildlog.$kid"
+          printf 'target\t%s\t%s\n' "$kid" "$RC" >> "$ST/pb.$cyc"; progress "$cyc"
         fi
       done
     done
@@ -875,21 +964,38 @@ gate_runs() { # cycle
   local cyc=$1 gid kid running=0 rc
   for gid in $(cat "$ST/run.$cyc"); do
     kid=$(printf '%s' "$(gget "$gid" key)" | md5 -q | cut -c1-8)
-    if [ "$(cat "$ST/buildrc.$kid" 2>/dev/null)" != 0 ] || [ ! -s "$ST/exes.$kid" ]; then
-      gset "$gid" status build-red; gset "$gid" cycle "$cyc"; gset "$gid" log "$ST/logs/$(cat "$ST/buildlog.$kid").log"
-      gset "$gid" note "$(grep -vE '^\{' "$ST/logs/$(cat "$ST/buildlog.$kid").log" | grep -E '^error' | head -3 | tr '\n' ' ')"
-      continue
+    local blog; blog=$ST/logs/$(cat "$ST/buildlog.$kid" 2>/dev/null).log
+    if [ ! -f "$ST/buildrc.$kid" ]; then   # not built this cycle (cut off): stays stale
+      gset "$gid" note "not built in cycle $cyc; next cycle"; echo "$gid" >> "$ST/pr.$cyc"; continue
+    fi
+    if [ "$(cat "$ST/buildrc.$kid")" != 0 ] && grep -q 'cannot update the lock file' "$blog" 2>/dev/null; then
+      gset "$gid" note "build refused for Cargo.lock drift at $cyc; lock resolved, rebuilt next cycle"
+      touch "$ST/lock-retry.$cyc"; echo "$gid" >> "$ST/pr.$cyc"; continue
+    fi
+    if [ "$(cat "$ST/buildrc.$kid")" != 0 ] || [ ! -s "$ST/exes.$kid" ]; then
+      local was; was=$(gget "$gid" status)
+      gset "$gid" status build-red; gset "$gid" cycle "$cyc"; gset "$gid" log "$blog"
+      # a compile error waits for a change to the crate; a timeout, kill or lost connection retries
+      case "$(cat "$ST/buildrc.$kid")" in 124|137|255) ;; *) gset "$gid" stale 0 ;; esac
+      gset "$gid" note "$(grep -vE '^\{' "$blog" | grep -E '^error' | head -3 | tr '\n' ' ')"
+      if [ "$was" != build-red ]; then
+        IFS=$'\t' read -r lane _ <<< "$(gget "$gid" line)"
+        "${XBUS[@]}" send "$ME" "$lane" "gate build-red at cycle $cyc: $(gget "$gid" line | tr '\t' ' '). $(grep -vE '^\{' "$blog" | grep -E '^error|^ *--> ' | head -8 | tr '\n' ' ') log: $blog" > /dev/null
+      fi
+      echo "$gid" >> "$ST/pr.$cyc"; continue
     fi
     if [ "$(cut -f6 <<< "$(gget "$gid" line)")" = heavy ]; then
-      gset "$gid" heavy-pending "$cyc"; cp "$ST/exes.$kid" "$GS/$gid/exes"; gset "$gid" cmd "$(gate_cmd "$gid")"; continue
+      gset "$gid" heavy-pending "$cyc"; cp "$ST/exes.$kid" "$GS/$gid/exes"; gset "$gid" cmd "$(gate_cmd "$gid")"
+      echo "$gid" >> "$ST/pr.$cyc"; continue
     fi
     (
       JOB_TARGET=$TT hbox_job "gr-$cyc-$gid" 6G 20m bash -c "$(gate_cmd "$gid")"
-      if [ "$RC" = 137 ] || grep -q 'oom_kill [1-9]' "$ST/logs/gr-$cyc-$gid.log.oom" 2>/dev/null; then
+      if cap_stop "$RC" "$ST/logs/gr-$cyc-$gid.log.oom"; then
         gset "$gid" heavy-pending "$cyc"; cp "$ST/exes.$kid" "$GS/$gid/exes"; gset "$gid" cmd "$(gate_cmd "$gid")"; gset "$gid" note "passed 6 GB; runs on the big worker"
       else
         gate_result "$gid" "$cyc" "gr-$cyc-$gid" "$RC" "$PEAK"
       fi
+      echo "$gid" >> "$ST/pr.$cyc"; progress "$cyc"
     ) &
     running=$((running + 1))
     if [ "$running" -ge 3 ]; then wait -n; running=$((running - 1)); fi
@@ -909,10 +1015,19 @@ heavy_gates() { # in the big worker: run pending heavy gates, newest cycle's bui
   return 1
 }
 
+# A gate due to run again (stale) shows "stale", with its last verdict beside it; a blocked gate
+# stays "blocked" (it is stale until its crate compiles).
+gate_shown() { # gid
+  local st; st=$(gget "$1" status)
+  if [ "$(gget "$1" stale)" = 1 ] && [ "$st" != blocked ]; then echo "stale (last ${st:-none})"; else echo "${st:-none}"; fi
+}
+
 write_verdict() { # cycle loop-id seconds
   local cyc=$1 lid=$2 secs=$3 gid st lane
   {
     echo "TREE VERDICT, cycle $cyc (synced $(date -r "$ST/last-sync" '+%H:%M:%S'), cycle took ${secs} s)"
+    echo "The cycle running now: $ST/progress.txt"
+    echo "Gates: $(for gid in $(ls "$GS"); do [ -f "$GS/$gid/line" ] && grep -qxF "$(gget "$gid" line)" <(gate_lines) && gate_shown "$gid" | cut -d' ' -f1; done | sort | uniq -c | awk '{printf "%s %s, ", $1, $2}' | sed 's/, $//')"
     echo
     echo "Workspace check: $(head -1 "$ST/latest-errors.txt" | sed 's/^workspace check [^:]*: //')"
     sed -n '3,400p' "$ST/latest-errors.txt"
@@ -924,7 +1039,7 @@ write_verdict() { # cycle loop-id seconds
     for gid in $(ls "$GS"); do
       [ -f "$GS/$gid/line" ] || continue
       grep -qxF "$(gget "$gid" line)" <(gate_lines) || continue
-      printf '%s\t%s@%s\t%s%s\n' "$(cut -f1-5 <<< "$(gget "$gid" line)" | tr '\t' ' ' | sed 's/ - / /g')" "$(gget "$gid" status)" "$(gget "$gid" cycle)" \
+      printf '%s\t%s@%s\t%s%s\n' "$(cut -f1-5 <<< "$(gget "$gid" line)" | tr '\t' ' ' | sed 's/ - / /g')" "$(gate_shown "$gid")" "$(gget "$gid" cycle)" \
         "$( [ -n "$(gget "$gid" heavy-pending)" ] && echo "heavy run pending; " )" "$(gget "$gid" note)"
     done | sort
     echo
@@ -1005,9 +1120,11 @@ serve() { # intake and queue file; the workers run beside it in the same process
   builder b "$TT-b" >> "$ST/serve.out" 2>&1 &
   WORKER=runner-1 runner >> "$ST/serve.out" 2>&1 &
   big >> "$ST/serve.out" 2>&1 &
+  touch "$ST/serve-started"
   while :; do
     take_requests
     write_queue
+    stall_watch
     sleep 3
   done
 }
