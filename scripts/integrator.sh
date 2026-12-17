@@ -1,17 +1,18 @@
 #!/usr/bin/env bash
-# The integrator: two loops over the Mac working tree (uncommitted edits included), so that the
-# integrator agent sees every red within minutes, fixes it and lands the tree.
+# The integrator: a compile loop over the Mac working tree (an early warning) and a test loop over
+# the committed tree (HEAD), so one lane's half-saved file never blocks another lane's tests.
 #
 #   scripts/integrator.sh start | stop | status | web
 #
 # Fast loop, persvati, never waits for tests (a pass every few minutes):
 #   snapshot the Mac tree ($ST/snap), sync it to persvati:wt, `cargo check --locked --workspace
 #   --all-targets --keep-going` on its own warm target, the standalone workspaces whose files
-#   changed; publish verdict.txt at once. A snapshot in which every library compiles becomes
-#   $ST/snap-good, the tree the slow loop tests.
+#   changed; publish verdict.txt at once. It gates nothing.
 # Lean, persvati, beside it: each Lean project holding or requiring a changed file is rebuilt
 #   (`lake build` plus every lean_lib and lean_exe; warm oleans), in its own copy of the tree.
-# Slow loop, hbox: on the newest snap-good, every narrow test in scripts/integrator-gates.tsv whose
+# Test loop, hbox: on HEAD (exported, with the Mac's emitted artifacts staged), a workspace check that
+#   decides which crates build and names the commit and lane behind each that does not, then every
+#   narrow test in scripts/integrator-gates.tsv whose
 #   crate or a dependency changed (one `cargo test --no-run` per crate, panzk/dsig and the rest in
 #   two targets in parallel; light runs three at a time at 6 GB, heavy ones one at a time at 32 GB),
 #   the SBF images the LiteSVM gates load, scripts/fast_gate.sh, the web app's wasm. A red in the
@@ -335,6 +336,7 @@ select_gates() { # cycle loop-id: mark stale gates, write run.<cyc> (blocked one
   : > "$ST/run.$cyc"; : > "$ST/run.$cyc.keyed"
   lib_blocked "$ST/logs/$lid.log"
   while IFS=$'\t' read -r lane crate target features filters class env args; do
+    [[ "$env" == *INTEG_TREE=1* ]] && continue    # a --tree request: tree_requests runs it
     line="$lane	$crate	$target	$features	$filters	$class	$env	$args"; gid=$(gate_id "$line")
     gset "$gid" line "$line"
     grep -qxF "$line" "$ST/oneoff.tsv" 2>/dev/null && gset "$gid" oneoff 1
@@ -386,7 +388,7 @@ gate_builds() { # cycle: one `cargo test --no-run` per crate with all its gated 
       [ -n "$all" ] && sels=""
       gk=$(kid_of "$g")
       # shellcheck disable=SC2086
-      JOB_SLOT=integ-$fam JOB_TARGET=$tdir JOB_ENV=$TEST_ENV rjob "$h" "gb-$cyc-$gk" 18G 2h $g $sels --no-run --message-format=json-render-diagnostics
+      JOB_DIR=$(hroot "$h")/${WT:-wt} JOB_SLOT=integ-$fam JOB_TARGET=$tdir JOB_ENV=$TEST_ENV rjob "$h" "gb-$cyc-$gk" 18G 2h $g $sels --no-run --message-format=json-render-diagnostics
       brc=$RC
       printf 'group\t%s\t%s\n' "$gk" "$brc" >> "$ST/pb.$cyc"; progress "$cyc"
       for k in $(awk -F'\t' -v g="$g" '$1==g{print $2}' "$ST/groups.$cyc" | tr ' ' '\001'); do
@@ -396,7 +398,7 @@ gate_builds() { # cycle: one `cargo test --no-run` per crate with all its gated 
         # One failing target stops cargo for the crate: then each gated target builds alone.
         if [ "$brc" != 0 ] && [ -n "$sels" ] && [ "$(wc -w <<< "$sels")" -gt 1 ]; then
           # shellcheck disable=SC2086
-          JOB_SLOT=integ-$fam JOB_TARGET=$tdir JOB_ENV=$TEST_ENV rjob "$h" "gb-$cyc-$kid" 18G 2h $k --no-run --message-format=json-render-diagnostics
+          JOB_DIR=$(hroot "$h")/${WT:-wt} JOB_SLOT=integ-$fam JOB_TARGET=$tdir JOB_ENV=$TEST_ENV rjob "$h" "gb-$cyc-$kid" 18G 2h $k --no-run --message-format=json-render-diagnostics
           exes_for "$ST/logs/gb-$cyc-$kid.log" "$k" > "$ST/exes.$kid"
           echo "$RC" > "$ST/buildrc.$kid"; echo "gb-$cyc-$kid" > "$ST/buildlog.$kid"
           printf 'target\t%s\t%s\n' "$kid" "$RC" >> "$ST/pb.$cyc"; progress "$cyc"
@@ -419,9 +421,9 @@ gate_cmd() { # gid -> the bash snippet that runs its executables on the box that
   # integrator's directory on one box reads the same directory on the box that runs it.
   local sbf="DREGG_PROGRAM_SO=$(hroot "$h")/sbf/current/dreggference_program.so DSIG_SOLANA_SBF_SO=$(hroot "$h")/sbf/current/dsig_solana_sbf.so DREGG_COL_DISPUTE_SO=$(hroot "$h")/sbf/current/dreggference_col_dispute.so QSAG_SOLANA_SBF_SO=$(hroot "$h")/sbf/current/qsag_solana_sbf.so WETH_RS_SO=$(hroot "$h")/sbf/current/weth_transfer_rs.so VOICE_RS_SO=$(hroot "$h")/sbf/current/voice_cell_rs.so"
   env=${env//\/home\/ember\/mdpool\/dww-integ\//$(hroot "$h")/}; env=${env//\/home\/hbox\/lanes\/dww-integ\//$(hroot "$h")/}
-  script="cd $(hroot "$h")/wt/$dir; rc=0"
+  script="cd $(hroot "$h")/${WT:-wt}/$dir; rc=0"
   for e in $(cat "$ST/exes.$kid"); do
-    script="$script; echo ==== $e; env CARGO_MANIFEST_DIR=$(hroot "$h")/wt/$dir CARGO_PKG_NAME=${crate##*[:/]} $sbf $env $e $filters $args || rc=\$?"
+    script="$script; echo ==== $e; env CARGO_MANIFEST_DIR=$(hroot "$h")/${WT:-wt}/$dir CARGO_PKG_NAME=${crate##*[:/]} $sbf $env $e $filters $args || rc=\$?"
   done
   echo "$script; exit \$rc"
 }
@@ -646,7 +648,9 @@ fast_loop() {
   P=$(hroot persvati)
   while :; do
     t0=$(date +%s); id=$(date +%Y%m%d-%H%M%S)
+    until mkdir "$ST/snap.lock" 2>/dev/null; do sleep 1; done   # tree_requests reads snap
     rsync -a --delete "${EXCLUDES[@]}" "$REPO/" "$ST/snap/" 2>> "$ST/serve.log"
+    rmdir "$ST/snap.lock"
     sync_to persvati "$P/wt" "$ST/snap" > "$ST/fast-changed"
     if [ ! -s "$ST/fast-changed" ] && [ -f "$ST/fast-done" ]; then
       touch "$ST/fast-idle"; echo "fast pass: idle since $(date -r "$ST/fast-done" '+%H:%M:%S') (working tree unchanged)" > "$ST/fast-progress.txt"; sleep 15; continue
@@ -656,17 +660,6 @@ fast_loop() {
     if grep -q 'cannot update the lock file' "$ST/logs/$lid.log"; then lock_resolve persvati; continue; fi
     echo "fast pass $id: standalone workspaces since $(date '+%H:%M:%S')" > "$ST/fast-progress.txt"
     standalone_checks "$ST/fast-changed" "$id"
-    # A snapshot in which every library compiles is the tree the slow loop tests next: the check
-    # succeeded, or it compiled and only targets other than libraries failed (a failure before
-    # compiling, such as dependency resolution, never qualifies).
-    # (Every snapshot whose check compiled anything: the test loop runs the gates of each crate whose
-    # own dependency closure compiles and blocks the rest; a failure before compiling, such as
-    # dependency resolution, never qualifies.)
-    if grep -q ': green,' "$ST/latest-errors.txt" || grep -q 'could not compile' "$ST/logs/$lid.log"; then
-      until mkdir "$ST/snap.lock" 2>/dev/null; do sleep 1; done
-      rsync -a --delete "$ST/snap/" "$ST/snap-good/"; echo "$id $lid" > "$ST/snap-good.info"
-      rmdir "$ST/snap.lock"
-    fi
     secs=$(( $(date +%s) - t0 ))
     echo "$id $secs $lid" > "$ST/fast-pass.info"; echo "$id $secs $(head -1 "$ST/latest-errors.txt" | sed 's/^workspace check [^:]*: //')" >> "$ST/fast-passes.log"
     touch "$ST/fast-done"; echo "fast pass $id: done in $secs s" > "$ST/fast-progress.txt"
@@ -708,29 +701,92 @@ stall_watch() { # the fast loop silent 15 min, or the slow loop 90 min: the root
   done
 }
 
-converge() { # the slow loop, on hbox, over the newest snapshot in which every library compiles
-  local cyc t0 lid snap fgp sbp
+# The committed tree a test batch builds: HEAD exported (git archive) with the generated artifacts
+# staged from the Mac checkout as they are on disk (scripts/emit-all --stage), in $ST/head.
+head_export() { # sha
+  rm -rf "$ST/head.new" && mkdir -p "$ST/head.new" \
+    && (cd "$REPO" && git archive "$1" | tar -x -C "$ST/head.new") \
+    && (cd "$REPO" && bash scripts/emit-all --stage "$ST/head.new") > "$ST/stage.log" 2>&1 \
+    && rm -rf "$ST/head" && mv "$ST/head.new" "$ST/head"
+}
+
+# The workspace check of a batch's HEAD on hbox (in the test target, whose build scripts and proc
+# macros it shares). Which libraries fail decides which gates are blocked; each crate that fails is
+# attributed (head_attrib).
+head_check() { # cycle sha
+  local id=hc-$1
+  JOB_SLOT=integ-a JOB_TARGET=$(hroot hbox)/target-test JOB_ENV=$TEST_ENV rjob hbox "$id" 16G 1h \
+    cargo check --locked --workspace --all-targets --keep-going --message-format=short
+  echo "$id" > "$ST/head-check-id"; echo "$RC" > "$ST/head-check-rc"
+  head_attrib "$2" "$ST/logs/$id.log"
+  echo "$1 $2" > "$ST/head-check.info"; write_verdict
+}
+
+# A crate that does not build at HEAD: its first error, the commits since the HEAD at which it last
+# built (lastgreen.tsv) that touched the erroring file (or the crate), and the lane: the one that
+# announced that commit on the bus, else the last to lock the file there, else its owner. That lane
+# hears once per breaking commit. head-reds.txt holds one line per crate for the verdict.
+head_attrib() { # sha check-log
+  local sha=$1 lg=$2 c dir first f prev commits top lane key t
+  [ -s "$lg" ] || return 0
+  grep -oE 'could not compile `[^`]+` \([^)]*\)' "$lg" | sort -u > "$ST/head-failed"
+  node -e '
+    const fs = require("fs"); const m = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+    const ws = new Set(m.workspace_members); for (const p of m.packages) if (ws.has(p.id)) console.log(p.name);' \
+    "$ST/metadata.json" 2>/dev/null | sort -u > "$ST/ws-members"
+  if grep -q 'Finished\|could not compile' "$lg"; then   # the check ran: every member that compiled is green at sha
+    lib_blocked "$lg"    # crates skipped because a dependency failed did not build either
+    { cut -d'`' -f2 "$ST/head-failed"; cut -f1 "$ST/libs-blocked"; } | sort -u > "$ST/head-failed-crates"
+    { grep -vxFf "$ST/head-failed-crates" "$ST/ws-members" | awk -v s="$sha" '{print $0 "\t" s}'
+      [ ! -f "$ST/lastgreen.tsv" ] || awk -F'\t' 'NR==FNR{f[$1]=1; next} ($1 in f)' "$ST/head-failed-crates" "$ST/lastgreen.tsv"; } \
+      | sort -u -t$'\t' -k1,1 > "$ST/lastgreen.tsv.new" && mv "$ST/lastgreen.tsv.new" "$ST/lastgreen.tsv"
+  fi
+  mkdir -p "$ST/notified"; : > "$ST/head-reds.txt"
+  for c in $(cut -d'`' -f2 "$ST/head-failed" | sort -u); do
+    t=$(grep "\`$c\`" "$ST/head-failed" | sed -E 's/.*\((.*)\)/\1/' | tr '\n' ',' | sed 's/,$//; s/,/, /g')
+    dir=$(crate_dir_rel "$c")
+    first=$(grep -m1 -E "^${dir:-NONE}/[^ ]*:[0-9]+:[0-9]+: (error|warning)" "$lg" | cut -c1-200)
+    [ -n "$first" ] || first=$(grep -m1 -E "^error" "$lg" | cut -c1-200)
+    f=${first%%:*}; [ -e "$REPO/$f" ] || f=$dir
+    prev=$(awk -F'\t' -v c="$c" '$1==c{print $2}' "$ST/lastgreen.tsv" 2>/dev/null)
+    if [ -n "$prev" ]; then commits=$(cd "$REPO" && git log --format='%h %s' "$prev..$sha" -- "$f" | head -3 | cut -c1-90)
+    else commits=$(cd "$REPO" && git log --format='%h %s' -2 "$sha" -- "$f" | cut -c1-90); fi
+    top=${commits%% *}
+    lane=""
+    [ -n "$top" ] && lane=$(grep -m1 -F "${top:0:9}" "$HOME/.dww-xbus/xbus.jsonl" 2>/dev/null | grep -o '"from":"[^"]*"' | head -1 | cut -d'"' -f4)
+    [ -n "$lane" ] || lane=$(grep -F "\"file:$f\"" "$HOME/.dww-xbus/xbus.jsonl" 2>/dev/null | grep '"type":"lock"' | tail -1 | grep -o '"from":"[^"]*"' | cut -d'"' -f4)
+    [ -n "$lane" ] || lane=$(owner_of "$f")
+    echo "$c ($t): $first | lane $lane | $( [ -n "$prev" ] && echo "built at ${prev:0:9}; since then on $f:" || echo "last commits on $f:") $(tr '\n' ';' <<< "$commits" | sed 's/;$//; s/;/; /g')" >> "$ST/head-reds.txt"
+    key="$c-${top:-none}"
+    if [ -n "$top" ] && [ ! -e "$ST/notified/$key" ] && [ "$lane" != unowned ] && ! grep -qx "$lane" "$ST/parked.txt" 2>/dev/null; then
+      touch "$ST/notified/$key"
+      "${XBUS[@]}" send "$ME" "$lane" "integrator: $c does not build at HEAD ${sha:0:9} ($t), so its gates and every crate depending on it are blocked for all lanes. First error: $first. Commits on $f since it last built: $(tr '\n' ';' <<< "$commits" | sed 's/;$//'). Fix forward in a commit; the next batch builds HEAD again." > /dev/null
+    fi
+  done
+}
+
+converge() { # the test loop, on hbox, over the committed tree: HEAD with the Mac's emitted artifacts
+  local cyc t0 lid sha fgp sbp
   while :; do
     cyc=$(date +%Y%m%d-%H%M%S); t0=$(date +%s)
-    if [ ! -f "$ST/snap-good.info" ]; then progress "$cyc" "waiting for a snapshot in which every library compiles"; sleep 30; continue; fi
-    read -r snap lid < "$ST/snap-good.info"
-    # Gates due to rerun (blocked ones, or ones cut off) wait for the next snapshot.
-    if [ "$snap" = "$(cat "$ST/slow-snap" 2>/dev/null)" ] && [ -f "$ST/cycle-done" ]; then
-      touch "$ST/cycle-idle"; progress "$cyc" "idle (snapshot $snap tested, no newer one compiles)"; sleep 20; continue
+    sha=$(cd "$REPO" && git rev-parse --short=12 HEAD)
+    # A HEAD already tested waits for the next commit, unless requests are queued.
+    if [ "$sha" = "$(cat "$ST/slow-snap" 2>/dev/null)" ] && [ -f "$ST/cycle-done" ] && [ ! -s "$ST/oneoff.tsv" ]; then
+      touch "$ST/cycle-idle"; progress "$cyc" "idle (HEAD $sha tested; waiting for a commit or a request)"; sleep 20; continue
     fi
-    progress "$cyc" "sync snapshot $snap"
-    until mkdir "$ST/snap.lock" 2>/dev/null; do sleep 1; done
-    read -r snap lid < "$ST/snap-good.info"
-    sync_to hbox "$(hroot hbox)/wt" "$ST/snap-good" > "$ST/changed.$cyc"
-    rmdir "$ST/snap.lock"
-    echo "$snap" > "$ST/slow-snap"; touch "$ST/last-sync"
+    progress "$cyc" "export HEAD $sha"
+    if ! head_export "$sha"; then log "batch $cyc: exporting HEAD $sha failed (see $ST/stage.log)"; sleep 60; continue; fi
+    sync_to hbox "$(hroot hbox)/wt" "$ST/head" > "$ST/changed.$cyc"
+    echo "$sha" > "$ST/slow-snap"; touch "$ST/last-sync"
     cat "$ST/changed.$cyc" >> "$ST/changed.pending"; rm -f "$ST/changed.$cyc"
-    log "batch $cyc on snapshot $snap: $(wc -l < "$ST/changed.pending" | tr -d ' ') changed path(s)"
-    progress "$cyc" "selecting gates"
+    log "batch $cyc on HEAD $sha: $(wc -l < "$ST/changed.pending" | tr -d ' ') changed path(s)"
     if [ ! -s "$ST/metadata.json" ] || grep -qE '(^|/)Cargo\.(toml|lock)$' "$ST/changed.pending"; then
       hssh hbox "cd $(hroot hbox)/wt && \$HOME/.cargo/bin/cargo metadata --format-version 1 --locked 2>/dev/null" < /dev/null > "$ST/metadata.json.new" \
         && [ -s "$ST/metadata.json.new" ] && mv "$ST/metadata.json.new" "$ST/metadata.json"
     fi
+    progress "$cyc" "workspace check of HEAD $sha"
+    head_check "$cyc" "$sha"; lid=$(cat "$ST/head-check-id")
+    progress "$cyc" "selecting gates"
     cp "$ST/changed.pending" "$ST/changed.used.$cyc"
     affected_crates "$ST/changed.used.$cyc" | sort -u > "$ST/affected.$cyc"
     : > "$ST/changed.pending"
@@ -745,15 +801,35 @@ converge() { # the slow loop, on hbox, over the newest snapshot in which every l
     fi
     progress "$cyc" "gate runs"
     gate_runs "$cyc"
+    tree_requests "$cyc"
     if [ -f "$ST/lock-retry.$cyc" ]; then progress "$cyc" "Cargo.lock resolution"; lock_resolve hbox; fi
     progress "$cyc" "fast gate"
     wait "$fgp"
-    echo "$cyc $(( $(date +%s) - t0 )) $snap" > "$ST/slow-batch.info"
+    echo "$cyc $(( $(date +%s) - t0 )) $sha" > "$ST/slow-batch.info"
     write_verdict
     touch "$ST/cycle-done"; echo "$cyc $(( $(date +%s) - t0 ))" >> "$ST/cycles.log"
     progress "$cyc" "done in $(( $(date +%s) - t0 )) s"
     rm -f "$ST"/changed.used.20* "$ST"/affected.20* 2>/dev/null
   done
+}
+
+# One-off requests sent with --tree test the Mac working tree as the fast loop last synced it,
+# uncommitted edits included: after the HEAD gates, in hbox:wt-tree, with the same targets (its
+# workspace crates build under their own paths there; registry dependencies are shared).
+tree_requests() { # cycle
+  local cyc=$1 tc=${1}t gid
+  : > "$ST/run.$tc"
+  while IFS= read -r line; do
+    [[ "$(cut -f7 <<< "$line")" == *INTEG_TREE=1* ]] || continue
+    gid=$(gate_id "$line"); gset "$gid" line "$line"; gset "$gid" oneoff 1; echo "$gid" >> "$ST/run.$tc"
+  done < <(oneoff_lines)
+  [ -s "$ST/run.$tc" ] || return 0
+  progress "$cyc" "working-tree requests"
+  until mkdir "$ST/snap.lock" 2>/dev/null; do sleep 1; done
+  sync_to hbox "$(hroot hbox)/wt-tree" "$ST/snap" > /dev/null
+  rmdir "$ST/snap.lock"
+  WT=wt-tree gate_builds "$tc"
+  WT=wt-tree gate_runs "$tc"
 }
 
 gate_shown() { # a gate due to rerun shows "stale" with its last result
@@ -792,11 +868,19 @@ write_verdict() { # from the loops' state files; called by each loop when it fin
     echo "Written $(date '+%H:%M:%S'). HEAD $(cd "$REPO" && git log -1 --format='%h %s' | cut -c1-100)"
     echo "Boxes ($(date -r "$ST/boxes.txt" '+%H:%M' 2>/dev/null)): $(paste -sd ';' "$ST/boxes.txt" 2>/dev/null | sed 's/;/; /')"
     local hb; for hb in hbox persvati; do [ -d "$ST/disk-low.$hb" ] && echo "DISK: $hb is under its $(hfloor "$hb") GB floor; no job of mine starts there until it is above it (since $(date -r "$ST/disk-low.$hb" '+%H:%M'))"; done
+    # HEAD, as the test batch checked it: the crates that do not build, with commit and lane.
+    local hcyc hsha; read -r hcyc hsha < "$ST/head-check.info" 2>/dev/null
+    if [ -s "$ST/head-reds.txt" ]; then
+      echo "HEAD ${hsha:0:9} (checked in test batch ${hcyc:-?}): $(wc -l < "$ST/head-reds.txt" | tr -d ' ') crate(s) do not build; their gates and their dependents' are blocked:"
+      head -8 "$ST/head-reds.txt" | cut -c1-300 | sed 's/^/    /'
+    elif [ -n "${hsha:-}" ]; then
+      echo "HEAD ${hsha:0:9} (checked in test batch ${hcyc:-?}): every workspace crate builds."
+    fi
     n=$(grep -cE '^[^ ]+:[0-9]+:[0-9]+: error' "$ST/latest-errors.txt")
     if grep -q ': green,' "$ST/latest-errors.txt"; then
-      echo "Compile: GREEN (fast pass ${fid:-?} of the working tree, ${fsecs:-?} s)"
+      echo "Working tree (early warning, gates nothing): GREEN (fast pass ${fid:-?}, ${fsecs:-?} s)"
     else
-      echo "Compile: RED (fast pass ${fid:-?} of the working tree, ${fsecs:-?} s): $n error(s) in $(grep -E '^[^ ]+:[0-9]+:[0-9]+: error' "$ST/latest-errors.txt" | cut -d: -f1 | sort -u | grep -c .) file(s); first:"
+      echo "Working tree (early warning, gates nothing): RED (fast pass ${fid:-?}, ${fsecs:-?} s): $n error(s) in $(grep -E '^[^ ]+:[0-9]+:[0-9]+: error' "$ST/latest-errors.txt" | cut -d: -f1 | sort -u | grep -c .) file(s); first:"
       { grep -m1 -E '^[^ ]+:[0-9]+:[0-9]+: error' "$ST/latest-errors.txt" || grep -m1 -E '^error' "$ST/logs/$flid.log" 2>/dev/null || { echo "no compiler error; the log ends:"; tail -1 "$ST/logs/$flid.log" 2>/dev/null; }; } | sed 's/^/    /' | cut -c1-220
     fi
     echo "Lean (persvati): $(cut -c1-160 "$ST/lean-run" 2>/dev/null); projects $(awk -F'\t' '{c[$2]++} END {for (s in c) printf "%s %d, ", s, c[s]}' "$ST/lean.tsv" 2>/dev/null | sed 's/, $//')"
@@ -820,7 +904,7 @@ write_verdict() { # from the loops' state files; called by each loop when it fin
       $7 == cyc { R++; ran[s]++ }
       $6 == 1 { D++ }
       END {
-        printf "Tests: batch %s on snapshot %s (%s s): %d of %d registered gates have a result from it (", cyc, snap, secs, R+0, N
+        printf "Tests: batch %s on HEAD %s (%s s): %d of %d registered gates have a result from it (", cyc, snap, secs, R+0, N
         sep=""; for (k in ran) { printf "%s%s %d", sep, k, ran[k]; sep=", " } ; printf ")"
         printf "; heavy runs queued %d", H+0; printf "; blocked %d", B+0; if (B) { printf " (behind"; for (k in by) printf " %s %d", k, by[k]; printf ")" }
         printf "; due to rerun %d; never run %d.\n", D+0, V+0
@@ -879,17 +963,17 @@ next_requests() { # "from<TAB>text" for bus messages to integrator after our off
     fs.writeFileSync(offFile, String(off + end + 1));' "$HOME/.dww-xbus/xbus.jsonl" "$ST/bus-offset"
 }
 take_requests() {
-  local from text kind crate target filters env args after t prev dir
+  local from text kind crate target filters env args after t prev dir tree where
   while IFS=$'\t' read -r from text; do
     text=$(sed -E 's/^[a-z0-9-]+: +//' <<< "$text")
     [[ "$text" =~ ^(test|bin)\  ]] || continue
     kind=${text%% *}
-    crate=""; target=all; filters=""; env=""; args=""; after=0; prev=""
+    crate=""; target=all; filters=""; env=""; args=""; after=0; prev=""; tree=0
     for t in ${text#* }; do
       if [ "$after" = 1 ]; then args="$args $t"; continue; fi
       case "$prev" in --test) target=test:$t; prev=""; continue ;; --bin) target=bin:$t; prev=""; continue ;; --example) target=example:$t; prev=""; continue ;; --bench) target=bench:$t; prev=""; continue ;; esac
       case "$t" in
-        --) after=1 ;; --test|--bin|--example|--bench) prev=$t ;; lib|--lib) target=lib ;; test:*|bin:*|example:*|bench:*) target=$t ;;
+        --) after=1 ;; --tree) tree=1 ;; --test|--bin|--example|--bench) prev=$t ;; lib|--lib) target=lib ;; test:*|bin:*|example:*|bench:*) target=$t ;;
         [A-Z]*=*) env="$env $t" ;; -*) args="$args $t" ;;
         *) if [ -z "$crate" ]; then crate=$t
            else dir=$(awk -F'\t' -v c="$crate" '$1==c{print $2; exit}' "$ST/crates.tsv")
@@ -897,18 +981,20 @@ take_requests() {
            fi ;;
       esac
     done
+    [ "$tree" = 1 ] && env="$env INTEG_TREE=1"
     filters=${filters# }; env=${env# }; args=${args# }
+    where=$( [ "$tree" = 1 ] && echo "your working tree as the fast loop last synced it, after the HEAD gates" || echo "HEAD (send --tree for your uncommitted edits)")
     if [ -z "$crate" ] || ! grep -q "^$crate	" "$ST/crates.tsv" || { [ "$target" = all ] && { [ -z "$filters" ] || [ "$kind" = bin ]; }; }; then
-      "${XBUS[@]}" send "$ME" "$from" "integrator: not taken: $text. Forms: test <crate> [lib|<tests/ file>|--bin X|--example X|--bench X] <filters...> [-- args] [VAR=value] (a whole crate's tests need a target or a filter); bin <crate> lib|<tests/ file>|--bin X|--example X|--bench X (built, not run)." > /dev/null
+      "${XBUS[@]}" send "$ME" "$from" "integrator: not taken: $text. Forms: test <crate> [lib|<tests/ file>|--bin X|--example X|--bench X] <filters...> [-- args] [VAR=value] (a whole crate's tests need a target or a filter); bin <crate> lib|<tests/ file>|--bin X|--example X|--bench X (built, not run). Both build HEAD; add --tree for your uncommitted edits." > /dev/null
       continue
     fi
     if [ "$kind" = bin ]; then
-      printf '%s\t%s\t%s\t-\t-\tbin\t-\t-\n' "$from" "$crate" "$target" >> "$ST/oneoff.tsv"
-      "${XBUS[@]}" send "$ME" "$from" "integrator: queued for the next test batch (built first, not run): $crate $target. One reply with the binary's path on hbox and on persvati. Progress: $ST/progress.txt" > /dev/null
+      printf '%s\t%s\t%s\t-\t-\tbin\t%s\t-\n' "$from" "$crate" "$target" "${env:--}" >> "$ST/oneoff.tsv"
+      "${XBUS[@]}" send "$ME" "$from" "integrator: queued for the next test batch (built, not run), from $where: $crate $target. One reply with the binary's path on hbox and on persvati. Progress: $ST/progress.txt" > /dev/null
       log "bin request from $from: $crate $target"; continue
     fi
     printf '%s\t%s\t%s\t-\t%s\t%s\t%s\t%s\n' "$from" "$crate" "$target" "${filters:--}" "$( [[ "$args" == *ignored* ]] && echo heavy || echo light )" "${env:--}" "${args:--}" >> "$ST/oneoff.tsv"
-    "${XBUS[@]}" send "$ME" "$from" "integrator: queued for the next test batch (runs first): $crate $target ${filters} ${args}. One reply with the result and log path. Progress: $ST/progress.txt" > /dev/null
+    "${XBUS[@]}" send "$ME" "$from" "integrator: queued for the next test batch (runs first), on $where: $crate $target ${filters} ${args}. One reply with the result and log path. Progress: $ST/progress.txt" > /dev/null
     log "one-off from $from: $crate $target $filters"
   done < <(next_requests)
 }
