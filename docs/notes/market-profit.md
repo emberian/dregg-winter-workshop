@@ -2,13 +2,13 @@
 
 **Under one illustrative rate card, the two providers together need $0.00067022 per verified step to cover timed response work and outgoing bytes. The whole supply side needs $0.00162974.** At a hypothetical price of $0.001, the response work looks profitable while a four-step purchase loses $0.002519 overall on the supply side. Both findings depend on the costs assigned below.
 
-[Run the calculator](market-profit.py) · [Purchase and recovery evidence](market-disruption.md) · [Service implementation](../../dreggference/crates/dreggference-sdk/examples/service_network.rs)
+[Purchase and recovery evidence](market-disruption.md) · [Service implementation](../../dreggference/crates/dreggference-sdk/examples/service_network.rs)
 
 ## The bill and the cost of fulfilling it
 
 The local buyer recovered 140 **quote units**, reserved 10 per worker and retained 120 change. The two workers each earned four for two verified steps. Twelve unused units returned, leaving the buyer 132. No spendable dollar value or exchange rate is assigned to those units. Neither the initial reserve nor the seller's separate 110 proceeds are a fee. Replays create no new revenue.
 
-The calculator asks what an operator selling the complete service would need to charge in a hypothetical dollar market. It assumes that sale covers both providers, the operator, an auditor and a relay. The buyer still runs its own checks. The fixture pays both workers directly and does not split the proceeds with these other roles. A real business would need separate agreements. Cost per verified step always divides by four, even though two audit runs together replay six steps.
+The model asks what an operator selling the complete service would need to charge in a hypothetical dollar market. It assumes that sale covers both providers, the operator, an auditor and a relay. The buyer still runs its own checks. The fixture pays both workers directly and does not split the proceeds with these other roles. A real business would need separate agreements. Cost per verified step always divides by four, even though two audit runs together replay six steps.
 
 ## Assumptions and attribution
 
@@ -44,23 +44,13 @@ The remote topology is also hypothetical. These older wall-time reports price on
 
 The provider columns include only worker-side response work and transport. The supply columns include the providers. The combined column includes buyer verification and **excludes internal transfers**. At an assumed retail price the buyer's own outlay is four prices plus buyer compute. The JSON field `implied_supply_break_even_usd_per_quote` divides supply cost by eight. It answers what each earned unit would have to cover in a pooled contract. It is not a market quote. For a binding tender use the SDK's [whole-unit pricing](../../dreggference/crates/dreggference-sdk/src/provider_market/pricing.rs) in the actual asset. That function prices one lease and rounds traffic in MiB. It cannot accept a decimal GB dollar rate directly.
 
-## Reproduce without a build
+## Inputs
 
-Run from the checkout. The calculator embeds only the aggregate inputs from the two disruption reports. It checks cost identities and refusal controls on every invocation. The optional report check compares the captured file hashes and rederives the inputs from the original JSON.
-
-```sh
-python3 -B docs/notes/market-profit.py --check-note
-python3 -B docs/notes/market-profit.py --tier Standard128 --json
-python3 -B docs/notes/market-profit.py --egress-gb 0 --gb-month 0
-python3 -B docs/notes/market-profit.py --replays 1
-python3 -B docs/notes/market-profit.py --price 0.002 --fees 0.001
-```
-
-The price is per verified step. Fees cover one complete purchase. Each extra replay sends the complete archive once from relay storage without another worker proof or payment. On the original hbox wave, add `--reports disruption/final` to check both captures.
+The inputs are the aggregates from the two disruption reports. The price is per verified step. Fees cover one complete purchase. Each extra replay sends the complete archive once from relay storage without another worker proof or payment.
 
 ## Alternative process accounting
 
-With a matching [process profile](../../scripts/measure-market.py) and [local bill](../../scripts/buy-verified-service.py), add `--perf launch/final/perf.json --bill launch/final/bill.json --json`. A separate controller reference can be supplied with `--order-pin`. Without a profile the calculator requires that reference for a bill and checks only synthetic fixture terms. Pairing requires the same purchase ID, tier, model and verified step count. These files are private local summaries. They do not authenticate each other. No identifier is emitted.
+A [process profile](../../scripts/measure-market.py) pairs with a [local bill](../../scripts/buy-verified-service.py). Pairing requires the same purchase ID, tier, model and verified step count. These files are private local summaries. They do not authenticate each other. No identifier is emitted.
 
 The CPU row prices a **separate purchase** at $0.18 per occupied core-hour before utilization. It uses child-tree CPU once. Worker, auditor, operator and controller CPU estimates come from process sampling, which misses short children and process tails. Unknown processes and unsampled CPU remain a separate supply expense. Controller work mixes buyer checks with coordination and settlement. The default puts it all on the supply side. Use `--buyer-controller-share` between 0 and 1 to shift the indicated fraction to the buyer. Both extremes appear in the report. Neither assumes a measured split. Historical profiles price accepted traffic only. The new profile also records the workers’ sends. It excludes funding and exit traffic whose sizes are absent in the profile. Do not add the CPU row to a host row.
 
@@ -77,7 +67,7 @@ The final Everyday80 profile matched its four-step local bill. The earlier captu
 | Auditor | 2 | 4.010 | 0.00033417 |
 | Unassigned residual | — | 0.138357 | 0.00001153 |
 
-No sampled child was labeled unknown. The four named groups sum to 47.370 core-seconds. Child-tree accounting reports **47.508357 core-seconds** over 47.044 elapsed seconds. That leaves 138.357 ms, about 0.29% of CPU, outside the named samples. The calculator keeps this remainder visible and charges it once. It cannot resolve work hidden between samples, attribute model preparation separately, or separate discarded proof CPU from paid proof CPU.
+No sampled child was labeled unknown. The four named groups sum to 47.370 core-seconds. Child-tree accounting reports **47.508357 core-seconds** over 47.044 elapsed seconds. That leaves 138.357 ms, about 0.29% of CPU, outside the named samples. The model keeps this remainder visible and charges it once. It cannot resolve work hidden between samples, attribute model preparation separately, or separate discarded proof CPU from paid proof CPU.
 
 Under the modeled two-hop delivery policy, the provider group costs $0.00231907 including egress. Relay delivery and retention cost $0.00063385. Adding the other roles and the unassigned remainder gives $0.00489528 per purchase, or **$0.00122382 per step**. Putting all controller work on the buyer reduces the supply threshold to **$0.00088174** per step. The combined cost stays unchanged. At $0.001 per step and 60% utilization the buyer would need to absorb 65.43% of controller cost for the operator to break even. Which operations can move to the buyer remains unmeasured.
 
@@ -93,14 +83,8 @@ In the new [worker trace](../../dreggference/crates/dreggference-sdk/examples/se
 | Unpaid fresh response | 3,123,138 sent by A − 2,148,242 accepted | 974,896 |
 | Cached resend | 2,924,868 sent by B − 1,949,972 accepted | 974,896 |
 
-These are response body lengths before framing. The calculator assumes the relay forwards all attempted bodies, including the discarded answer and the lost first reply. It then supplies each audit independently, stores only accepted bodies, and separately prices any additional archive deliveries. The incremental transport cost versus pricing only accepted responses is twice the unpaid bytes times the egress rate. The relay sends 6,048,006 bytes downstream plus 2,148,242 and 4,098,214 bytes for the two audit reads. Ignoring unpaid sends would underprice total delivery by $0.00019498 per purchase. An earlier network drop could reduce that modeled second hop. Provider CPU already includes time spent on the late work. No bytes-to-CPU multiplier is applied.
+These are response body lengths before framing. The model assumes the relay forwards all attempted bodies, including the discarded answer and the lost first reply. It then supplies each audit independently, stores only accepted bodies, and separately prices any additional archive deliveries. The incremental transport cost versus pricing only accepted responses is twice the unpaid bytes times the egress rate. The relay sends 6,048,006 bytes downstream plus 2,148,242 and 4,098,214 bytes for the two audit reads. Ignoring unpaid sends would underprice total delivery by $0.00019498 per purchase. An earlier network drop could reduce that modeled second hop. Provider CPU already includes time spent on the late work. No bytes-to-CPU multiplier is applied.
 
 The two illustrative per-tick rates in the diagnostic use one fixed quote unit per lease, one per started MiB sent and zero marginal compute. The buyer calculator reproduced two quote units per tick for both workers. They do not change the signed two-unit price or enter the dollar calculation.
 
-For the hbox capture run
-
-```sh
-python3 -B docs/notes/market-profit.py --perf launch/final/perf.json --bill launch/final/bill.json --require-sends --json
-```
-
-The calculator accepts synthetic and registered CPU profiles with matching bills. A registered profile only emits CPU accounting for that purchase. It never borrows synthetic proof lengths or host timings. The registered profile interface was checked with a schema fixture. No registered four-step CPU measurement is claimed here.
+No registered four-step CPU measurement is claimed here.

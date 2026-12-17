@@ -47,7 +47,7 @@ Three failures show why the scope matters.
 
 ## Measure the live interface
 
-In the [clear experiment](market-separator.py), a cheap job consumes two shared slots. Only the previous w binary choices can constrain the next job in this ordering. Its separator, the variables still shared with future jobs, has 2^w states. For 256 jobs, increasing w from 4 to 12 grew the candidate count from 6,078 to 1,507,326. At w=4, 100,000 jobs needed 16 states and 2,399,934 candidates, taking 159 ms with traceback on one local run. All 231 small networks matched exhaustive checks. Two jobs costing 2 each alone cost 4 jointly with independent slots and 9 when sharing one slot.
+In a clear experiment, a cheap job consumes two shared slots. Only the previous w binary choices can constrain the next job in this ordering. Its separator, the variables still shared with future jobs, has 2^w states. For 256 jobs, increasing w from 4 to 12 grew the candidate count from 6,078 to 1,507,326. At w=4, 100,000 jobs needed 16 states and 2,399,934 candidates, taking 159 ms with traceback on one local run. All 231 small networks matched exhaustive checks. Two jobs costing 2 each alone cost 4 jointly with independent slots and 9 when sharing one slot.
 
 The [three-share solver](epoch-mpc/hidden_elimination.py) instead combines neighboring segments in a balanced tree. Each menu is indexed by incoming state, outgoing state and consumption of a global budget. Local minimum choices stay shared. A reverse pass propagates the chosen action to each owner with one additional secret AND per comparison. Only masked action identifiers open. The test driver has all inputs, pads and shares and reconstructs the optimum for checking.
 
@@ -91,7 +91,6 @@ The separate [PanZK two-ticket probe](epoch-mpc/panzk_probe.rs) produced a 124,2
 Use the Python dependencies in [standing positions](standing-positions.md) and the workshop toolchains. The last command needs about 20 GiB available memory. [Raw scale and dispatch results](epoch-mpc/open-measurements.json) are included.
 
     lean +v4.37.0-rc2 -j2 docs/notes/OpenMarket.lean
-    python3 -B docs/notes/market-separator.py
     python3 -B docs/notes/epoch-mpc/composition_check.py
     python3 -B docs/notes/epoch-mpc/hidden_elimination.py
     python3 -B docs/notes/epoch-mpc/ingress_check.py

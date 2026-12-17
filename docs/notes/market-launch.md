@@ -59,29 +59,25 @@ The authority directory needs the original `pin.bin` and terminal `end.bin`. Thi
 | Schedule ready replies | The [two-core probe](market-verify-batch.md) replayed eight independent synthetic replies. With one inner thread each, four pairs took 1.789 s versus 3.433 s sequentially. With two inner threads each, pairing took 2.816 s versus 2.557 s sequentially. These are medians of complete runs. Keep each challenge, verification and payment separate. These replay times justify neither delaying a lone buyer nor parallelizing dependent tokens. |
 | Price the whole service | A separate [matched profile](market-profit.md) recorded 5,073,110 response bytes generated, 6,048,006 sent and 4,098,214 accepted. The discarded donor proof and cached retry each added 974,896 sent bytes. The illustrative CPU and two-hop model costs $0.001224 per step including both sides. No exchange rate for fixture quote is implied. |
 
-Run the broker with a warm example, or inspect the guarantee and price scenarios without starting a worker.
+Run the broker with a warm example.
 
 ```sh
 "${CARGO_TARGET_DIR:-target}/debug/examples/shared_service" --synthetic
-python3 -B docs/notes/market-guarantees.py --prefix 48 2 1 1
-python3 -B docs/notes/market-profit.py --check-note
 ```
 
-The prefix example has two issued ticks, one durable and one acknowledged. Closing immediately pays two. Redelivering the second voucher before closure can raise payment to four. A local counter cannot substitute for the worker's retained claim.
+The [guarantee note](market-guarantees.md) works a prefix with two issued ticks, one durable and one acknowledged. Closing immediately pays two. Redelivering the second voucher before closure can raise payment to four. A local counter cannot substitute for the worker's retained claim.
 
 ## Profile a new run
 
-On Linux the [profiler](../../scripts/measure-market.py) makes another purchase. It saves a matching bill and process measurements in new private files. Use these together. The price calculation checks the purchase identity, role measurements and response byte totals.
+On Linux the [profiler](../../scripts/measure-market.py) makes another purchase. It saves a matching bill and process measurements in new private files. Use these together.
 
 ```sh
 profile=$(mktemp -d)
 python3 -B scripts/measure-market.py --exe "${CARGO_TARGET_DIR:-target}/debug/examples/service_network" \
   --output "$profile/perf.json" --bill "$profile/bill.json"
-python3 -B docs/notes/market-profit.py --perf "$profile/perf.json" \
-  --bill "$profile/bill.json" --require-sends --json
 ```
 
-The profiler samples processes, so a short-lived worker can escape attribution. The calculator counts the process tree's total CPU once and shows the residual separately. The relay topology, utilization and unit rates are assumptions. The receipt and profile stay on the local machine.
+The profiler samples processes, so a short-lived worker can escape attribution. The relay topology, utilization and unit rates are assumptions. The receipt and profile stay on the local machine.
 
 ## What was exercised
 

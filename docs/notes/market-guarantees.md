@@ -1,6 +1,6 @@
 # Which Bonsai work can the buyer substitute?
 
-15 December 2026 · [Compute measurements](compute-log.md) · [Cold replay](market-disruption.md) · [Offline checks](market-guarantees.py)
+15 December 2026 · [Compute measurements](compute-log.md) · [Cold replay](market-disruption.md)
 
 For this machine and this greedy continuation, **run locally for speed**.
 Buy encrypted R1 when the point is to delegate and check trunk computation
@@ -88,9 +88,8 @@ move those bytes in 133 ms. This is total serialized traffic divided by a
 shared link rate. Duplex, overlap and 194 pairs' actual dependency depth
 matter. Do not add this number to the observed run or assume 194 serial RTTs.
 
-The checker applies the [local interruption model](market-interruption-costs.py)
-to each size independently as a hypothetical single calldata blob. Its
-floor is 21,000 plus 10 per zero and 40 per nonzero byte, cap 2²⁴.
+Apply the local interruption floor to each size independently as a
+hypothetical single calldata blob. The floor is 21,000 plus 10 per zero and 40 per nonzero byte, cap 2²⁴.
 Even all-zero replay or DPW data exceeds the cap. A smaller artifact passing
 the floor says nothing about ABI, verifier gas, transaction feasibility
 or fees. Keep computation evidence private. The actual local ledger
@@ -110,36 +109,3 @@ the buyer. In a separate hbox replay of the compute claim the worker
 withdrew 8, vault 250 → 242. Claim replay, withdrawal replay and redirect
 failed. These splits assume a single trusted supervisor and no competing
 expiry or stale-root race.
-
-~~~sh
-# Counters are accepted projections, issued ticks, durable ticks and acknowledged ticks.
-python3 -B docs/notes/market-guarantees.py --mbps 100 --prefix 48 2 1 1
-python3 -B docs/notes/market-guarantees.py --prefix 48 2 2 1 --require worker_projections=96
-python3 -B docs/notes/market-guarantees.py --require worker_projections=96
-# Check that a missing archive cannot masquerade as an expected refusal.
-check_status() {
-    expected=$1
-    shift
-    actual=0
-    python3 -B docs/notes/market-guarantees.py "$@" || actual=$?
-    test "$expected" = "$actual"
-}
-check_status 2 --require worker_projections=96 selection=sampled-VRF &&
-check_status 3 --prefix 23 1 1 1 &&
-check_status 4 --hbox /dev/null --require worker_projections=96 selection=sampled-VRF
-~~~
-
-A match or successful report exits **0**. Exit **2** means valid constraints
-matched no measured offer. Exit **3** signals malformed input or impossible
-counters. Exit **4** signals missing or inconsistent requested evidence.
-Exit **5** indicates a failed internal check. For valid inputs the checker
-examines requested snapshots before reporting a refusal, so a missing log
-cannot pass a negative test. Use comma-separated decimal prompt IDs and
-64 hexadecimal digits for the model hash. A prefix selects the funded route.
-
-The checker filters measured **metadata**, never authorizes money or
-validates an untrusted transcript. It checks all 97 prefix lengths
-(0–96), invalid counter transitions, mismatched contracts and byte totals.
-The optional --hbox ARCHIVE checks four public snapshot digests and counters across
-the source compute log, its later funded update, registered restart and
-terminal logs. No private openings or binaries are required.
