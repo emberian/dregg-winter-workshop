@@ -129,8 +129,8 @@ under the native verifier. `cargo test --release -p panzk-passkey-wasm --test we
   behind the per-channel salted `pk_commit`. The scope is the Authmesh grant of
   `lean/PanZk/Passkey/DelegationGrant.lean` (root the passkey, holder the channel key, the channel's object, spending,
   `[0, spend_cap)`, until `expiry_epoch`), and the verifier decides it with `dregg-authmesh`'s linked `live` and
-  `spend_admits` (`admitsSpend_iff`); the voucher's escrow is matched to the channel by its 128-bit Authmesh object name
-  (`admitsSpend_eq_old_or_collision`). It also proves `base64url` and `clientDataOk` challenge uniqueness (cross-context
+  `spend_admits` (`admitsSpend_iff`); the voucher's escrow is the channel's on all 32 bytes, since the address is its
+  own 50-byte Authmesh object name (`channelTarget_inj`). It also proves `base64url` and `clientDataOk` challenge uniqueness (cross-context
   assertion reuse reduces to a 114-byte SHA-256 collision), establishes Solana legacy/`v0` transaction non-confusion, and
   proves non-vacuous salted-commitment witness-indistinguishability (`salted_commitment_witness_indistinguishable`,
   `salted_commitment_exact_count_wi`, `channel_salted_cross_channel_unlinkable`) plus HVZK on the `768`-bit `MacLink`

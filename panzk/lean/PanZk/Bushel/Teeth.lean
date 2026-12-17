@@ -57,7 +57,7 @@ bushel CartBushel where
   inv_step := fun _ _ _ _ _ _ _ _ => trivial
 
 /-- The escrow of the demonstrations: instance `1` of bushel `7`. -/
-def demoTabTarget : Target := ⟨7#64, 1#64⟩
+def demoTabTarget : Target := ⟨7#64, 1#400⟩
 
 /-- Some caller. -/
 def anyone : AuthCtx := AuthCtx.self 9#64 demoTabTarget 0#64
@@ -94,7 +94,7 @@ def demoPayer (era : BitVec 64) : AuthCtx := AuthCtx.self 1#64 demoTabTarget era
 /-- The allowance the payer gives the payee on the demonstration escrow: `settle` only, the
 units `[offset, offset + cap)`. -/
 def demoAllowance (offset cap : BitVec 64) : AuthGrant :=
-  ⟨1#64, 2#64, .object 7#64 1#64, 1#64, offset, cap, 18446744073709551615#64, []⟩
+  ⟨1#64, 2#64, .object 7#64 1#400, 1#64, offset, cap, 18446744073709551615#64, []⟩
 
 /-- The payee calling on `target` with the slice `[offset, offset + cap)` of the allowance. -/
 def demoPayeeOn (target : Target) (offset cap : BitVec 64)
@@ -224,7 +224,7 @@ with the same payer and payee, it settles nothing. -/
 #tooth tooth_tab_allowance_refused_on_sibling :
     (tabStep (demoPayee 1000#64) (TabEscrowBushel.init demoTab) (.settle 1#64)).toOption.isSome =
         true ∧
-      (tabStep (demoPayeeOn ⟨7#64, 2#64⟩ 0#64 1000#64) (TabEscrowBushel.init demoTab)
+      (tabStep (demoPayeeOn ⟨7#64, 2#400⟩ 0#64 1000#64) (TabEscrowBushel.init demoTab)
         (.settle 1#64)).reason? = some .unauthorizedCaller := by
   decide
 
@@ -232,7 +232,7 @@ with the same payer and payee, it settles nothing. -/
 on the class object of its own bushel (instance `7` of bushel `0`), acts for nobody but its
 holder. -/
 #tooth tooth_tab_allowance_is_not_class_authority :
-    (demoPayeeOn ⟨0#64, 7#64⟩ 0#64 1000#64).actsFor 0 = 2#64 ∧
+    (demoPayeeOn ⟨0#64, 7#400⟩ 0#64 1000#64).actsFor 0 = 2#64 ∧
       (demoPayee 1000#64).actsFor 0 = 1#64 := by
   decide
 
@@ -262,7 +262,7 @@ def demoRule : AmplifyRule := ⟨1#64, 3, 4, 5⟩
 /-- A grant from principal `1` to principal `2` on the demonstration escrow, for the operations
 of `mask`, with the caveats `cavs`. -/
 def demoGrant (mask : BitVec 64) (cavs : List ThirdPartyCaveat) : AuthGrant :=
-  ⟨1#64, 2#64, .object 7#64 1#64, mask, 0#64, 0#64, 18446744073709551615#64, cavs⟩
+  ⟨1#64, 2#64, .object 7#64 1#400, mask, 0#64, 0#64, 18446744073709551615#64, cavs⟩
 
 /-- Principal `2` presenting `g` on `target`, and optionally a rule with a companion grant,
 with the discharges `ds` and optional call action digest `callDigest`. -/
@@ -304,10 +304,10 @@ holder on `demoTabTarget` it confers operation `3`; with none, or with one issue
 `9`, it confers nothing. -/
 #tooth tooth_third_party_caveat_gates :
     (demoPresent (demoGrant 8#64 [⟨40#64, 77#64⟩]) none
-        [⟨40#64, 77#64, 2#64, .object 7#64 1#64, 1#64, 0#64, none⟩]).actsFor 3 = 1#64 ∧
+        [⟨40#64, 77#64, 2#64, .object 7#64 1#400, 1#64, 0#64, none⟩]).actsFor 3 = 1#64 ∧
       (demoPresent (demoGrant 8#64 [⟨40#64, 77#64⟩]) none []).actsFor 3 = 2#64 ∧
       (demoPresent (demoGrant 8#64 [⟨40#64, 77#64⟩]) none
-        [⟨40#64, 77#64, 9#64, .object 7#64 1#64, 2#64, 0#64, none⟩]).actsFor 3 = 2#64 := by
+        [⟨40#64, 77#64, 9#64, .object 7#64 1#400, 2#64, 0#64, none⟩]).actsFor 3 = 2#64 := by
   decide
 
 set_option exponentiation.threshold 400 in
@@ -317,15 +317,15 @@ binding when set, and cannot bypass self-bound dispatch when `AuthCtx.target` is
 #tooth tooth_scoped_nonreplayable_discharge_and_self_bound_target :
     let busGrant : AuthGrant :=
       ⟨1#64, 2#64, .bushel 7#64, 8#64, 0#64, 0#64, 18446744073709551615#64, [⟨40#64, 77#64⟩]⟩
-    let dObj1 : DischargeToken := ⟨40#64, 77#64, 2#64, .object 7#64 1#64, 99#64, 10#64, none⟩
-    let dCall : DischargeToken := ⟨40#64, 77#64, 2#64, .object 7#64 1#64, 100#64, 10#64, some 5#400⟩
-    (demoPresentOn ⟨7#64, 1#64⟩ busGrant none [dObj1]).actsFor 3 = 1#64 ∧
-      (demoPresentOn ⟨7#64, 2#64⟩ busGrant none [dObj1]).actsFor 3 = 2#64 ∧
-      (demoPresentOn ⟨7#64, 1#64⟩ busGrant none [dCall] (some 5#400)).actsFor 3 = 1#64 ∧
-      (demoPresentOn ⟨7#64, 1#64⟩ busGrant none [dCall] (some 6#400)).actsFor 3 = 2#64 ∧
+    let dObj1 : DischargeToken := ⟨40#64, 77#64, 2#64, .object 7#64 1#400, 99#64, 10#64, none⟩
+    let dCall : DischargeToken := ⟨40#64, 77#64, 2#64, .object 7#64 1#400, 100#64, 10#64, some 5#400⟩
+    (demoPresentOn ⟨7#64, 1#400⟩ busGrant none [dObj1]).actsFor 3 = 1#64 ∧
+      (demoPresentOn ⟨7#64, 2#400⟩ busGrant none [dObj1]).actsFor 3 = 2#64 ∧
+      (demoPresentOn ⟨7#64, 1#400⟩ busGrant none [dCall] (some 5#400)).actsFor 3 = 1#64 ∧
+      (demoPresentOn ⟨7#64, 1#400⟩ busGrant none [dCall] (some 6#400)).actsFor 3 = 2#64 ∧
       (consumeDischarges [] [dObj1]).isSome = true ∧
       ((consumeDischarges [] [dObj1]).bind fun used => consumeDischarges used [dObj1]).isNone = true ∧
-      (TabEscrowBushel.stepOn ⟨7#64, 2#64⟩ (demoPayee 1000#64) demoTab
+      (TabEscrowBushel.stepOn ⟨7#64, 2#400⟩ (demoPayee 1000#64) demoTab
         (TabEscrowBushel.init demoTab) (.settle 1#64)).isNone = true := by
   decide
 
