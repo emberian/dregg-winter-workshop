@@ -83,19 +83,42 @@ theorem termsXor_flatMap_bit (w : Nat → BitVec 64) (g i : Nat) (hi : i < 64) :
 def padConst (L : Lay) (len p : Nat) : UInt8 :=
   byteAt L.cs p ^^^ (if p = len then 0x01 else 0) ^^^ (if p = k256Last len then 0x80 else 0)
 
+/-- `padConst` with the constant bytes from byte `o` on (`cs`): limb `g` reads bytes
+`8 g ..< 8 g + 8` alone (`limbOfBytes_congr`), so its walk starts there (`limbOfBytes_from`). -/
+def padConstFrom (cs : List UInt8) (o len p : Nat) : UInt8 :=
+  byteAt cs (p - o) ^^^ (if p = len then 0x01 else 0) ^^^ (if p = k256Last len then 0x80 else 0)
+
 /-- Rate limb `g` of the padded message as a linear form. -/
 def limbLin (L : Lay) (len g : Nat) : SlabLin :=
-  ⟨limbOfBytes (padConst L len) g, L.pl.flatMap fun q => wordTerms g q.1 q.2⟩
+  ⟨limbOfBytes (padConstFrom (L.cs.drop (8 * g)) (8 * g) len) g, L.pl.flatMap fun q => wordTerms g q.1 q.2⟩
 
 theorem byteAt_eq_getD : ∀ (l : List UInt8) (p : Nat), byteAt l p = l.getD p 0
   | [], _ => rfl
   | _ :: _, 0 => rfl
   | _ :: l, p + 1 => byteAt_eq_getD l p
 
+theorem byteAt_drop (l : List UInt8) {n p : Nat} (h : n ≤ p) : byteAt (l.drop n) (p - n) = byteAt l p := by
+  simp only [byteAt_eq_getD, List.getD_eq_getElem?_getD, List.getElem?_drop]
+  congr 2; omega
+
+/-- Limb `g` reads bytes `8 g ..< 8 g + 8` alone. -/
+theorem limbOfBytes_congr {blk blk' : Nat → UInt8} {g : Nat}
+    (h : ∀ p, 8 * g ≤ p → p < 8 * g + 8 → blk p = blk' p) : limbOfBytes blk g = limbOfBytes blk' g := by
+  apply BitVec.eq_of_getLsbD_eq
+  intro i hi
+  rw [limbOfBytes_bit _ _ _ hi, limbOfBytes_bit _ _ _ hi]
+  unfold blockBit
+  rw [h _ (by omega) (by omega)]
+
+theorem limbOfBytes_from (L : Lay) (len g : Nat) :
+    limbOfBytes (padConstFrom (L.cs.drop (8 * g)) (8 * g) len) g = limbOfBytes (padConst L len) g :=
+  limbOfBytes_congr fun p hp _ => by unfold padConstFrom padConst; rw [byteAt_drop _ hp]
+
 theorem limbLin_eval (w : Nat → BitVec 64) (L : Lay) (msg : List UInt8)
     (hm : ∀ p, L.byte w p = msg.getD p 0) (g : Nat) :
     (limbLin L msg.length g).eval w = limbOfBytes (k256Pad msg) g := by
-  rw [eval_eq]
+  unfold limbLin
+  rw [limbOfBytes_from, eval_eq]
   apply BitVec.eq_of_getLsbD_eq
   intro i hi
   show (limbOfBytes (padConst L msg.length) g ^^^

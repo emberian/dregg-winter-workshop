@@ -75,6 +75,9 @@ structure AcctS where
   lk : Nat := 0
   lB : Nat := 0
   lA : Nat := 0
+  /-- Its leaf's depth in the trie before and after (`BlockS.setDepths`). -/
+  dB : Nat := 0
+  dA : Nat := 0
   deriving Inhabited
 
 def AcctS.a (A : AcctS) (ins : List WWord) : List WWord := in4 ins A.o
@@ -101,8 +104,17 @@ structure BlockS where
 def BlockS.lanes (B : BlockS) : List Entry := layout (8 + B.nIns) B.lib
 
 def BlockS.acct (B : BlockS) (i : Nat) : AcctS := B.accts.getD i default
-def BlockS.pB (B : BlockS) (i : Nat) : List Nat := pathIn (some B.tB) (B.acct i).key i
-def BlockS.pA (B : BlockS) (i : Nat) : List Nat := pathIn (some B.tA) (B.acct i).key i
+def BlockS.pB (B : BlockS) (i : Nat) : List Nat := pathAt (B.acct i).key (B.acct i).dB
+def BlockS.pA (B : BlockS) (i : Nat) : List Nat := pathAt (B.acct i).key (B.acct i).dA
+
+/-- Each leaf's depth in the tries before and after, the storage tries' too: one walk of each
+trie. The receiver sets them before deriving the tries after and again after
+(`BlockStateKey.receive`). -/
+def BlockS.setDepths (B : BlockS) : BlockS :=
+  let mB := depthMap (some B.tB)
+  let mA := depthMap (some B.tA)
+  { B with accts := B.accts.zipIdx.map fun (A, i) =>
+      { A with dB := mB.getD i 0, dA := mA.getD i 0, sto := A.sto.map StorS.setDepths } }
 
 def BlockS.touched (B : BlockS) : List Nat :=
   (List.range B.accts.length).filter fun i => !(B.acct i).extra
@@ -410,7 +422,7 @@ theorem acctsW_sound (w : Nat → BitVec 64) (B : BlockS) (L : List Entry) (hL :
   | _, [], _ => SlabSound.pure w _ ⟨rfl, fun _ _ _ h => by simp at h⟩
   | i, A :: As, hA => by
     unfold acctsW
-    apply (acctW_sound w L hL A (B.pB i) (B.pA i) (hA 0 A rfl) (pathIn_nibs _ _ _) (pathIn_nibs _ _ _) ins ec er hec her).step
+    apply (acctW_sound w L hL A (B.pB i) (B.pA i) (hA 0 A rfl) (pathAt_nibs _ _) (pathAt_nibs _ _) ins ec er hec her).step
     intro o ho
     apply (acctsW_sound w B L hL ins ec er hec her (i + 1) As (fun k A' h => hA (k + 1) A' (by simpa using h))).step
     intro r ⟨hl, hr⟩
@@ -610,7 +622,7 @@ theorem stateBody_sound (w : Nat → BitVec 64) (B : BlockS) (hB : B.ok = true) 
       · exact fun a ha => keyNibs_nibs _ a (List.mem_of_mem_drop ha)
       · have hlt : i < B.accts.length := by
           have := hbB i hi; simp only [Bool.and_eq_true, decide_eq_true_eq] at this; exact this.1
-        simp only [BlockS.pB, pathIn]
+        simp only [BlockS.pB, pathAt]
         rw [List.length_drop, keyNibsOf, keyNibs_length, flatMap_le8_length, hk4 i hlt]
         omega
       · exact acctVal_small _ _ _ _ (valOf_lt w _ (in4_length _ _)) (valOf_lt w _ (in4_length _ _))
