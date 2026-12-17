@@ -176,6 +176,12 @@ root = "PanZk.ZkTls.HttpHeaderValueEmit"
 name = "panzk-cycle-tab-emit"
 root = "PanZk.Zkvm.CycleTabEmit"
 
+# escrow_step.wprog and escrow_step.ports, the escrow class (PanZk.Bushel.EscrowCell):
+# `lake exe panzk-escrow-emit ../crates/panzk-zkvm/artifacts`.
+[[lean_exe]]
+name = "panzk-escrow-emit"
+root = "PanZk.Bushel.EscrowEmit"
+
 # The bound opening books (PanZk.Zkvm.FpPcs); the registered q22 parallel book is
 # `lake exe panzk-fp-pcs-emit --positional --parallel DIR 22 190 grammar0.txt,grammar3.txt source.txt`.
 [[lean_exe]]
