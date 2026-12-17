@@ -58,6 +58,7 @@ open PanZk.Authmesh.CoReceiptFill
   (turboShake1Block32_eq_hash32Lo assertNonZeroVec4 assertNonZeroVec4_pubIoRev assertNonZeroVec4_sound
    selectMaskVec selectMaskVec_pubIoRev selectMaskVec_sound
    quadMerkleStepW quadMerkleStepW_pubIoRev quadMerkleClimbW_sound)
+open PanZk.Authmesh.Pool5Spend.SlabAt
 
 set_option autoImplicit false
 
@@ -600,45 +601,106 @@ theorem payWordChainLoop_sound (w : Nat → BitVec 64) (maxSteps : Nat) (hSteps 
     rw [hminS1]
     exact ⟨hstep.1.trans hcur, hstep.2.trans hpaid⟩
 
-/-- Soundness of `pool5PayWordBody` returning both the `ValidPayWordSettle` witness and exact
-wire-value correspondence on `PayWordPrivHandles`. -/
-theorem pool5PayWordBody_sound (w : Nat → BitVec 64) (d maxSteps : Nat)
+/-- The settlement's openings `v` are the trace's own words from the body's first word `b`, in
+the order `pool5PayWordBody` allocates them: `asset` `b ..< b + 4`, `depositAmt` `b + 4`, `saltIn`
+`b + 5 ..< b + 8`, `leafIdx` `b + 8`, `chanSecret` `b + 9 ..< b + 13`, `payRoot` `b + 13 ..< b + 17`,
+`maxTicks` `b + 17`, `unitPrice` `b + 18`, `payeeOwner` `b + 19 ..< b + 23`, `payerRefundOwner`
+`b + 23 ..< b + 27`, `k` `b + 27`, `tickPreimage` `b + 28 ..< b + 32`, `refund` `b + 32`,
+`payeeSalt` `b + 33 ..< b + 36`, `authSk` `b + 36 ..< b + 40` and `authGuard` `b + 40 ..< b + 44`.
+The channel note, its nullifier and both output notes are therefore functions of these trace words
+(`paid` is fixed by them: `paid = k * unitPrice`). -/
+def PayWordOpeningAt (w : Nat → BitVec 64) (b : Nat) {d maxSteps : Nat}
+    {poolRoot poolScope nf payeeProceedsCm payerRefundCm : List (BitVec 64)}
+    {expirySlot settleMode : BitVec 64}
+    (v : ValidPayWordSettle d maxSteps poolRoot poolScope nf payeeProceedsCm payerRefundCm
+      expirySlot settleMode) : Prop :=
+  v.asset = wordsAt w b 4 ∧ v.depositAmt = w (b + 4) ∧ v.saltIn = wordsAt w (b + 5) 3 ∧
+  v.leafIdx = w (b + 8) ∧ v.chanSecret = wordsAt w (b + 9) 4 ∧ v.payRoot = wordsAt w (b + 13) 4 ∧
+  v.maxTicks = w (b + 17) ∧ v.unitPrice = w (b + 18) ∧ v.payeeOwner = wordsAt w (b + 19) 4 ∧
+  v.payerRefundOwner = wordsAt w (b + 23) 4 ∧ v.k = w (b + 27) ∧
+  v.tickPreimage = wordsAt w (b + 28) 4 ∧ v.refund = w (b + 32) ∧
+  v.payeeSalt = wordsAt w (b + 33) 3 ∧ v.authSk = wordsAt w (b + 36) 4 ∧
+  v.authGuard = wordsAt w (b + 40) 4
+
+/-- Body soundness from the entry state `s`: a valid settlement whose openings are the trace's
+own words from `s.nextWord` (`PayWordOpeningAt`). -/
+theorem pool5PayWordBody_soundAt (w : Nat → BitVec 64) (d maxSteps : Nat)
     (hd : 2 * d < 64) (hSteps : maxSteps < 2 ^ 64)
-    (pub : PayWordSettlePubWires) :
-    SlabSound w (pool5PayWordBody d maxSteps pub)
+    (pub : PayWordSettlePubWires) (s : SlabSt) :
+    SlabSoundAt w s (pool5PayWordBody d maxSteps pub)
       (fun res => res.1 = pub ∧
         ∃ v : ValidPayWordSettle d maxSteps
           (pub.poolRoot.vals w) (pub.poolScope.vals w) (pub.nf.vals w)
           (pub.payeeProceedsCm.vals w) (pub.payerRefundCm.vals w) (pub.expirySlot.val w)
           (pub.settleMode.val w),
-          v.k = res.2.k.val w ∧
-          v.maxTicks = res.2.maxTicks.val w ∧
-          v.unitPrice = res.2.unitPrice.val w ∧
-          v.depositAmt = res.2.depositAmt.val w ∧
-          v.refund = res.2.refund.val w ∧
-          v.payRoot = res.2.payRoot.vals w ∧
-          v.tickPreimage = res.2.tickPreimage.vals w ∧
-          v.payeeOwner = res.2.payeeOwner.vals w ∧
-          v.payerRefundOwner = res.2.payerRefundOwner.vals w) := by
+          PayWordOpeningAt w s.nextWord v) := by
   unfold pool5PayWordBody
-  apply (allocPrivVec_sound w 4).step; intro asset _
-  apply (allocPrivWord_sound w).step; intro depositAmt _
-  apply (allocPrivVec_sound w 3).step; intro saltIn _
-  apply (allocPrivWord_sound w).step; intro leafIdx _
-  apply (allocPrivVec_sound w 4).step; intro chanSecret _
-  apply (allocPrivVec_sound w 4).step; intro payRoot _
-  apply (allocPrivWord_sound w).step; intro maxTicks _
-  apply (allocPrivWord_sound w).step; intro unitPrice _
-  apply (allocPrivVec_sound w 4).step; intro payeeOwner _
-  apply (allocPrivVec_sound w 4).step; intro payerRefundOwner _
-  apply (allocPrivWord_sound w).step; intro k _
-  apply (allocPrivVec_sound w 4).step; intro tickPreimage _
-  apply (allocPrivWord_sound w).step; intro refund _
-  apply (allocPrivVec_sound w 3).step; intro payeeSalt _
-  apply (allocPrivVec_sound w 4).step; intro authSk _
-  apply (allocPrivVec_sound w 4).step; intro authGuard _
-  apply (allocPrivVec_sound w 4).step; intro zeroAppTag _
-  apply (allocPrivWord_sound w).step; intro zeroPaid _
+  refine SlabSoundAt.bind (SlabSound.at (allocPrivVec_sound w 4) s) fun asset s1 E1 _ => ?_
+  refine SlabSoundAt.bind (SlabSound.at (allocPrivWord_sound w) s1) fun depositAmt s2 E2 _ => ?_
+  refine SlabSoundAt.bind (SlabSound.at (allocPrivVec_sound w 3) s2) fun saltIn s3 E3 _ => ?_
+  refine SlabSoundAt.bind (SlabSound.at (allocPrivWord_sound w) s3) fun leafIdx s4 E4 _ => ?_
+  refine SlabSoundAt.bind (SlabSound.at (allocPrivVec_sound w 4) s4) fun chanSecret s5 E5 _ => ?_
+  refine SlabSoundAt.bind (SlabSound.at (allocPrivVec_sound w 4) s5) fun payRoot s6 E6 _ => ?_
+  refine SlabSoundAt.bind (SlabSound.at (allocPrivWord_sound w) s6) fun maxTicks s7 E7 _ => ?_
+  refine SlabSoundAt.bind (SlabSound.at (allocPrivWord_sound w) s7) fun unitPrice s8 E8 _ => ?_
+  refine SlabSoundAt.bind (SlabSound.at (allocPrivVec_sound w 4) s8) fun payeeOwner s9 E9 _ => ?_
+  refine SlabSoundAt.bind (SlabSound.at (allocPrivVec_sound w 4) s9) fun payerRefundOwner s10 E10 _ => ?_
+  refine SlabSoundAt.bind (SlabSound.at (allocPrivWord_sound w) s10) fun k s11 E11 _ => ?_
+  refine SlabSoundAt.bind (SlabSound.at (allocPrivVec_sound w 4) s11) fun tickPreimage s12 E12 _ => ?_
+  refine SlabSoundAt.bind (SlabSound.at (allocPrivWord_sound w) s12) fun refund s13 E13 _ => ?_
+  refine SlabSoundAt.bind (SlabSound.at (allocPrivVec_sound w 3) s13) fun payeeSalt s14 E14 _ => ?_
+  refine SlabSoundAt.bind (SlabSound.at (allocPrivVec_sound w 4) s14) fun authSk s15 E15 _ => ?_
+  refine SlabSoundAt.bind (SlabSound.at (allocPrivVec_sound w 4) s15) fun authGuard s16 E16 _ => ?_
+  refine SlabSoundAt.bind (SlabSound.at (allocPrivVec_sound w 4) s16) fun zeroAppTag s17 E17 _ => ?_
+  refine SlabSoundAt.bind (SlabSound.at (allocPrivWord_sound w) s17) fun zeroPaid s18 E18 _ => ?_
+  obtain ⟨p1, m1⟩ := allocPrivVec_run w E1
+  obtain ⟨p2, m2⟩ := allocPrivWord_run E2
+  obtain ⟨p3, m3⟩ := allocPrivVec_run w E3
+  obtain ⟨p4, m4⟩ := allocPrivWord_run E4
+  obtain ⟨p5, m5⟩ := allocPrivVec_run w E5
+  obtain ⟨p6, m6⟩ := allocPrivVec_run w E6
+  obtain ⟨p7, m7⟩ := allocPrivWord_run E7
+  obtain ⟨p8, m8⟩ := allocPrivWord_run E8
+  obtain ⟨p9, m9⟩ := allocPrivVec_run w E9
+  obtain ⟨p10, m10⟩ := allocPrivVec_run w E10
+  obtain ⟨p11, m11⟩ := allocPrivWord_run E11
+  obtain ⟨p12, m12⟩ := allocPrivVec_run w E12
+  obtain ⟨p13, m13⟩ := allocPrivWord_run E13
+  obtain ⟨p14, m14⟩ := allocPrivVec_run w E14
+  obtain ⟨p15, m15⟩ := allocPrivVec_run w E15
+  obtain ⟨p16, m16⟩ := allocPrivVec_run w E16
+  have q1 : asset.vals w = wordsAt w (s.nextWord + 0) 4 := p1
+  have q2 : depositAmt.val w = w (s.nextWord + 4) := by
+    rw [p2, show s1.nextWord = s.nextWord + 4 by omega]; rfl
+  have q3 : saltIn.vals w = wordsAt w (s.nextWord + 5) 3 := by
+    rw [p3, show s2.nextWord = s.nextWord + 5 by omega]
+  have q4 : leafIdx.val w = w (s.nextWord + 8) := by
+    rw [p4, show s3.nextWord = s.nextWord + 8 by omega]; rfl
+  have q5 : chanSecret.vals w = wordsAt w (s.nextWord + 9) 4 := by
+    rw [p5, show s4.nextWord = s.nextWord + 9 by omega]
+  have q6 : payRoot.vals w = wordsAt w (s.nextWord + 13) 4 := by
+    rw [p6, show s5.nextWord = s.nextWord + 13 by omega]
+  have q7 : maxTicks.val w = w (s.nextWord + 17) := by
+    rw [p7, show s6.nextWord = s.nextWord + 17 by omega]; rfl
+  have q8 : unitPrice.val w = w (s.nextWord + 18) := by
+    rw [p8, show s7.nextWord = s.nextWord + 18 by omega]; rfl
+  have q9 : payeeOwner.vals w = wordsAt w (s.nextWord + 19) 4 := by
+    rw [p9, show s8.nextWord = s.nextWord + 19 by omega]
+  have q10 : payerRefundOwner.vals w = wordsAt w (s.nextWord + 23) 4 := by
+    rw [p10, show s9.nextWord = s.nextWord + 23 by omega]
+  have q11 : k.val w = w (s.nextWord + 27) := by
+    rw [p11, show s10.nextWord = s.nextWord + 27 by omega]; rfl
+  have q12 : tickPreimage.vals w = wordsAt w (s.nextWord + 28) 4 := by
+    rw [p12, show s11.nextWord = s.nextWord + 28 by omega]
+  have q13 : refund.val w = w (s.nextWord + 32) := by
+    rw [p13, show s12.nextWord = s.nextWord + 32 by omega]; rfl
+  have q14 : payeeSalt.vals w = wordsAt w (s.nextWord + 33) 3 := by
+    rw [p14, show s13.nextWord = s.nextWord + 33 by omega]
+  have q15 : authSk.vals w = wordsAt w (s.nextWord + 36) 4 := by
+    rw [p15, show s14.nextWord = s.nextWord + 36 by omega]
+  have q16 : authGuard.vals w = wordsAt w (s.nextWord + 40) 4 := by
+    rw [p16, show s15.nextWord = s.nextWord + 40 by omega]
+  apply SlabSound.at
   apply (assertZeroVec_sound w zeroAppTag).step; intro _ hZeroTag
   apply (assertEqConstW_sound w zeroPaid 0#64).step; intro _ hZeroPaid
   apply (turboShake1BlockW_sound w payWordDomainTag
@@ -782,7 +844,7 @@ theorem pool5PayWordBody_sound (w : Nat → BitVec 64) (d maxSteps : Nat)
      authGuard.vals_length w,
      hAppNz, hLeafLt4d, hMode, hAuthPayee, hAuthPayer, hpricePos, hkLeMax, hMaxLeSteps, hChainFinal,
      hPaidFinal, hConserve, hMem, hNfFull, hPayeeFinal, hPayeeZero, hRefPos, hRefZero⟩,
-    rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+    q1, q2, q3, q4, q5, q6, q7, q8, q9, q10, q11, q12, q13, q14, q15, q16⟩
 
 /-- Host gate for a receipt verified over exactly `words`. Supply the live clock and
 the binding recomputed from the program, pool, expiry, mode, recipients and memo.
@@ -818,8 +880,53 @@ theorem checkPayWordHost_sound {currentSlot expirySlot settleMode : BitVec 64}
   · exact absurd (tick.symm.trans refund) (by decide)
   · exact late
 
+/-- The public handles of `pool5PayWordSettleM` and the state its body starts from (after the `26`
+public words). -/
+def pwPub : PayWordSettlePubWires := (allocPayWordPub.run SlabSt.empty).1
+
+def pwBodyEntry : SlabSt := (allocPayWordPub.run SlabSt.empty).2
+
+theorem pwBodyEntry_nextWord : pwBodyEntry.nextWord = 26 := rfl
+
+/-- The program's public words are the statement: `SlabSoundPub` with no private claim. -/
+theorem pool5PayWordSettleM_pubSound (w : Nat → BitVec 64) (d maxSteps : Nat) :
+    SlabSoundPub w (pool5PayWordSettleM d maxSteps) (fun res => res.1.toPubIo w)
+      (fun _ => True) := by
+  unfold pool5PayWordSettleM
+  exact (allocPayWordPub_pubSound w).then_priv
+    (fun pub s => pool5PayWordBody_pubIoRev d maxSteps pub s)
+    (fun pub s => by rw [pool5PayWordBody_fst_fst])
+    (fun _ _ => ⟨fun _ _ => trivial⟩)
+
+/-- The whole program from the empty state: a valid settlement whose openings are the trace's
+words from `26` (`PayWordOpeningAt`). -/
+theorem pool5PayWordSettleM_soundAt (w : Nat → BitVec 64) (d maxSteps : Nat)
+    (hd : 2 * d < 64) (hSteps : maxSteps < 2 ^ 64) :
+    SlabSoundAt w SlabSt.empty (pool5PayWordSettleM d maxSteps)
+      (fun res => ∃ v : ValidPayWordSettle d maxSteps
+          (res.1.poolRoot.vals w) (res.1.poolScope.vals w) (res.1.nf.vals w)
+          (res.1.payeeProceedsCm.vals w) (res.1.payerRefundCm.vals w) (res.1.expirySlot.val w)
+          (res.1.settleMode.val w),
+        PayWordOpeningAt w 26 v) := by
+  unfold pool5PayWordSettleM
+  refine SlabSoundAt.bind (SlabSound.at (allocPayWordPub_pubSound w).sound SlabSt.empty)
+    fun pub s e _ => ?_
+  have hpub : pub = pwPub := congrArg Prod.fst e
+  have hs : s = pwBodyEntry := congrArg Prod.snd e
+  subst hpub hs
+  intro hrows
+  obtain ⟨hout, v, hv⟩ := pool5PayWordBody_soundAt w d maxSteps hd hSteps pwPub pwBodyEntry hrows
+  rw [hout]
+  rw [pwBodyEntry_nextWord] at hv
+  exact ⟨v, hv⟩
+
 /-- **Circuit Soundness (no hash assumption):**
-Every satisfying trace of `pool5PayWordSettleCircuit d maxSteps` yields a `ValidPayWordSettle`. -/
+Every satisfying trace of `pool5PayWordSettleCircuit d maxSteps` yields a `ValidPayWordSettle`
+whose openings are the trace's own words from word `26` (`PayWordOpeningAt`): the channel note's
+asset, deposit, salt and leaf index at `26 ..< 35`, `chanSecret` at `35`, `payRoot` at `39`,
+`maxTicks` `43`, `unitPrice` `44`, the payee and payer owners at `45` and `49`, `k` at `53`, the
+tick preimage at `54`, `refund` at `58`, the payee salt at `59` and the settler's key and guard at
+`62` and `66`. -/
 theorem pool5PayWordSettleCircuit_sat_implies_valid (d maxSteps : Nat)
     (hd : 2 * d < 64) (hSteps : maxSteps < 2 ^ 64)
     (poolRoot poolScope nf payeeProceedsCm payerRefundCm binding : List (BitVec 64))
@@ -830,42 +937,11 @@ theorem pool5PayWordSettleCircuit_sat_implies_valid (d maxSteps : Nat)
     (w : Nat → BitVec 64)
     (hsat : (pool5PayWordSettleCircuit d maxSteps).Sat
       (poolRoot ++ poolScope ++ nf ++ payeeProceedsCm ++ payerRefundCm ++ [expirySlot, settleMode] ++ binding) w) :
-    let priv := ((pool5PayWordSettleM d maxSteps).run SlabSt.empty).1.2
     ∃ v : ValidPayWordSettle d maxSteps poolRoot poolScope nf payeeProceedsCm payerRefundCm expirySlot
         settleMode,
-      v.k = priv.k.val w ∧
-      v.maxTicks = priv.maxTicks.val w ∧
-      v.unitPrice = priv.unitPrice.val w ∧
-      v.depositAmt = priv.depositAmt.val w ∧
-      v.refund = priv.refund.val w ∧
-      v.payRoot = priv.payRoot.vals w ∧
-      v.tickPreimage = priv.tickPreimage.vals w ∧
-      v.payeeOwner = priv.payeeOwner.vals w ∧
-      v.payerRefundOwner = priv.payerRefundOwner.vals w := by
-  have hSpec : SlabSoundPub w (pool5PayWordSettleM d maxSteps)
-      (fun res => res.1.toPubIo w)
-      (fun res =>
-        ∃ v : ValidPayWordSettle d maxSteps
-          (res.1.poolRoot.vals w) (res.1.poolScope.vals w) (res.1.nf.vals w)
-          (res.1.payeeProceedsCm.vals w) (res.1.payerRefundCm.vals w) (res.1.expirySlot.val w)
-          (res.1.settleMode.val w),
-          v.k = res.2.k.val w ∧
-          v.maxTicks = res.2.maxTicks.val w ∧
-          v.unitPrice = res.2.unitPrice.val w ∧
-          v.depositAmt = res.2.depositAmt.val w ∧
-          v.refund = res.2.refund.val w ∧
-          v.payRoot = res.2.payRoot.vals w ∧
-          v.tickPreimage = res.2.tickPreimage.vals w ∧
-          v.payeeOwner = res.2.payeeOwner.vals w ∧
-          v.payerRefundOwner = res.2.payerRefundOwner.vals w) := by
-    unfold pool5PayWordSettleM
-    refine (allocPayWordPub_pubSound w).then_priv
-      (fun pub s => pool5PayWordBody_pubIoRev d maxSteps pub s)
-      (fun pub s => by rw [pool5PayWordBody_fst_fst])
-      (fun pub _ => ?_)
-    refine (pool5PayWordBody_sound w d maxSteps hd hSteps pub).weaken fun res ⟨hEq, hVal⟩ => ?_
-    rwa [hEq]
-  obtain ⟨hio, hVal⟩ := SlabM.run_sound hSpec hsat
+      PayWordOpeningAt w 26 v := by
+  obtain ⟨hio, -⟩ := SlabM.run_sound (pool5PayWordSettleM_pubSound w d maxSteps) hsat
+  have hVal := SlabM.run_soundAt (pool5PayWordSettleM_soundAt w d maxSteps hd hSteps) hsat
   let res := ((pool5PayWordSettleM d maxSteps).run SlabSt.empty).1
   change _ = res.1.toPubIo w at hio
   unfold PayWordSettlePubWires.toPubIo at hio
@@ -903,7 +979,9 @@ Against any `DRGPOOL5` pool `leaves` with root `pool5Root d leaves`, every satis
 verified `H^k(tick_k) = payRoot`, overflow-free `paid = k * unitPrice`,
 `paid + refund = depositAmt`, an authenticated settler, and a channel note commitment that is
 `SlotResolved` at its own `leafIdx < 4 ^ d`: the slot holds that commitment, or the commitment is
-the empty leaf, or the settlement's own authentication path collides with the tree. -/
+the empty leaf, or a path from it reaches the root at its index and every such path, the trace's
+own included, has two colliding node calls. Every opening is the trace's own words
+(`PayWordOpeningAt w 26`). -/
 theorem pool5PayWordSettleCircuit_sound (d maxSteps : Nat)
     (hd : 2 * d < 64) (hSteps : maxSteps < 2 ^ 64)
     (leaves : Pool) (hleaves : ∀ j leaf, leaves j = some leaf → leaf.length = 4)
@@ -917,6 +995,7 @@ theorem pool5PayWordSettleCircuit_sound (d maxSteps : Nat)
       (pool5Root d leaves ++ poolScope ++ nf ++ payeeProceedsCm ++ payerRefundCm ++ [expirySlot, settleMode] ++ binding) w) :
     ∃ v : ValidPayWordSettle d maxSteps
         (pool5Root d leaves) poolScope nf payeeProceedsCm payerRefundCm expirySlot settleMode,
+      PayWordOpeningAt w 26 v ∧
       SlotResolved d leaves
         (note5Commit v.asset v.depositAmt
           (payWordNoteOwnerRoot
@@ -931,16 +1010,18 @@ theorem pool5PayWordSettleCircuit_sound (d maxSteps : Nat)
         v.leafIdx.toNat := by
   have hRootLen : (pool5Root d leaves).length = 4 :=
     treeNode_length (poolLeaf leaves) (poolLeaf_length leaves hleaves) d 0
-  obtain ⟨v, _⟩ := pool5PayWordSettleCircuit_sat_implies_valid d maxSteps hd hSteps
+  obtain ⟨v, hv⟩ := pool5PayWordSettleCircuit_sat_implies_valid d maxSteps hd hSteps
     (pool5Root d leaves) poolScope nf payeeProceedsCm payerRefundCm binding expirySlot settleMode
     hRootLen hScope hNf hPayee hRefund hBind w hsat
-  exact ⟨v, slotResolved_of_member d leaves hleaves rfl v.hmember⟩
+  exact ⟨v, hv, slotResolved_of_member d leaves hleaves rfl v.hmember⟩
 
 /-! ## 6. Negative Falsifiability Teeth (Forged Tick, Over-Max-Ticks, Settle Mode & Settler Authentication, Overpay, Nullifier Uniqueness) -/
 
 /-- **Negative Tooth 1 (`tooth_payword_forged_tick_unsat`):**
-Any witness whose `tickPreimage` fails `payWordChain appTag tickPreimage k = payRoot` is
-**provably unsatisfiable** for `pool5PayWordSettleCircuit d maxSteps`! -/
+Any trace whose tick preimage (words `54 ..< 58`) fails `payWordChain chanDomain tickPreimage k =
+payRoot` over its own opening words (`maxTicks` `43`, `unitPrice` `44`, the owners at `45` and
+`49`, `k` at `53`, `payRoot` at `39`) is **provably unsatisfiable** for
+`pool5PayWordSettleCircuit d maxSteps`! -/
 theorem tooth_payword_forged_tick_unsat (d maxSteps : Nat)
     (hd : 2 * d < 64) (hSteps : maxSteps < 2 ^ 64)
     (poolRoot poolScope nf payeeProceedsCm payerRefundCm binding : List (BitVec 64))
@@ -950,23 +1031,29 @@ theorem tooth_payword_forged_tick_unsat (d maxSteps : Nat)
     (hBind : binding.length = 4)
     (w : Nat → BitVec 64)
     (hForged :
-      let priv := ((pool5PayWordSettleM d maxSteps).run SlabSt.empty).1.2
-      let chanDom := payWordChanDomain (priv.maxTicks.val w)
-        (priv.unitPrice.val w) expirySlot (priv.payeeOwner.vals w) (priv.payerRefundOwner.vals w)
-      payWordChain chanDom (priv.tickPreimage.vals w) (priv.k.val w).toNat ≠ priv.payRoot.vals w) :
+      payWordChain (payWordChanDomain (w 43) (w 44) expirySlot (wordsAt w 45 4) (wordsAt w 49 4))
+        (wordsAt w 54 4) (w 53).toNat ≠ wordsAt w 39 4) :
     ¬ (pool5PayWordSettleCircuit d maxSteps).Sat
         (poolRoot ++ poolScope ++ nf ++ payeeProceedsCm ++ payerRefundCm ++ [expirySlot, settleMode] ++ binding) w := by
   intro hsat
-  obtain ⟨v, hk, hmax, hpr, _, _, hprRoot, htick, hpayee, hpayer⟩ :=
+  obtain ⟨v, -, -, -, -, -, hprRoot, hmax, hpr, hpayee, hpayer, hk, htick, -⟩ :=
     pool5PayWordSettleCircuit_sat_implies_valid d maxSteps hd hSteps
       poolRoot poolScope nf payeeProceedsCm payerRefundCm binding expirySlot settleMode
       hRoot hScope hNf hPayee hRefund hBind w hsat
+  have hk' : v.k = w 53 := hk
+  have hmax' : v.maxTicks = w 43 := hmax
+  have hpr' : v.unitPrice = w 44 := hpr
+  have hprRoot' : v.payRoot = wordsAt w 39 4 := hprRoot
+  have htick' : v.tickPreimage = wordsAt w 54 4 := htick
+  have hpayee' : v.payeeOwner = wordsAt w 45 4 := hpayee
+  have hpayer' : v.payerRefundOwner = wordsAt w 49 4 := hpayer
   apply hForged
-  rw [← hk, ← hmax, ← hpr, ← hprRoot, ← htick, ← hpayee, ← hpayer]
+  rw [← hk', ← hmax', ← hpr', ← hprRoot', ← htick', ← hpayee', ← hpayer']
   exact v.hchain
 
 /-- **Negative Tooth 2 (`tooth_payword_over_max_ticks_unsat`):**
-Any witness claiming `k > maxTicks` OR `k > maxSteps` is **provably unsatisfiable**! -/
+Any trace whose `k` (word `53`) exceeds its `maxTicks` (word `43`) or `maxSteps` is **provably
+unsatisfiable**! -/
 theorem tooth_payword_over_max_ticks_unsat (d maxSteps : Nat)
     (hd : 2 * d < 64) (hSteps : maxSteps < 2 ^ 64)
     (poolRoot poolScope nf payeeProceedsCm payerRefundCm binding : List (BitVec 64))
@@ -975,16 +1062,16 @@ theorem tooth_payword_over_max_ticks_unsat (d maxSteps : Nat)
     (hPayee : payeeProceedsCm.length = 4) (hRefund : payerRefundCm.length = 4)
     (hBind : binding.length = 4)
     (w : Nat → BitVec 64)
-    (hOver :
-      let priv := ((pool5PayWordSettleM d maxSteps).run SlabSt.empty).1.2
-      (priv.maxTicks.val w).toNat < (priv.k.val w).toNat ∨ maxSteps < (priv.k.val w).toNat) :
+    (hOver : (w 43).toNat < (w 53).toNat ∨ maxSteps < (w 53).toNat) :
     ¬ (pool5PayWordSettleCircuit d maxSteps).Sat
         (poolRoot ++ poolScope ++ nf ++ payeeProceedsCm ++ payerRefundCm ++ [expirySlot, settleMode] ++ binding) w := by
   intro hsat
-  obtain ⟨v, hk, hmax, _⟩ :=
+  obtain ⟨v, -, -, -, -, -, -, hmax0, -, -, -, hk0, -⟩ :=
     pool5PayWordSettleCircuit_sat_implies_valid d maxSteps hd hSteps
       poolRoot poolScope nf payeeProceedsCm payerRefundCm binding expirySlot settleMode
       hRoot hScope hNf hPayee hRefund hBind w hsat
+  have hk : v.k = w 53 := hk0
+  have hmax : v.maxTicks = w 43 := hmax0
   have h1 := v.hkLeMax
   have h2 := v.hmaxLeSteps
   rw [hk, hmax] at h1
@@ -992,7 +1079,7 @@ theorem tooth_payword_over_max_ticks_unsat (d maxSteps : Nat)
   rcases hOver with hlt | hlt <;> omega
 
 /-- **Negative Tooth 3 (`tooth_payword_zero_tick_settle_unsat`):**
-A zero-tick statement in settlement mode (`k = 0`, `settleMode = 0`) is **provably
+A zero-tick statement in settlement mode (`k = 0` at word `53`, `settleMode = 0`) is **provably
 unsatisfiable**: a `k = 0` trace can only carry `settleMode = 1`, which the verifier admits only
 after `expirySlot`. -/
 theorem tooth_payword_zero_tick_settle_unsat (d maxSteps : Nat)
@@ -1003,15 +1090,16 @@ theorem tooth_payword_zero_tick_settle_unsat (d maxSteps : Nat)
     (hPayee : payeeProceedsCm.length = 4) (hRefund : payerRefundCm.length = 4)
     (hBind : binding.length = 4)
     (w : Nat → BitVec 64)
-    (hZero : (((pool5PayWordSettleM d maxSteps).run SlabSt.empty).1.2.k.val w) = 0#64) :
+    (hZero : w 53 = 0#64) :
     ¬ (pool5PayWordSettleCircuit d maxSteps).Sat
         (poolRoot ++ poolScope ++ nf ++ payeeProceedsCm ++ payerRefundCm ++ [expirySlot, 0#64] ++
           binding) w := by
   intro hsat
-  obtain ⟨v, hk, _⟩ :=
+  obtain ⟨v, -, -, -, -, -, -, -, -, -, -, hk0, -⟩ :=
     pool5PayWordSettleCircuit_sat_implies_valid d maxSteps hd hSteps
       poolRoot poolScope nf payeeProceedsCm payerRefundCm binding expirySlot 0#64
       hRoot hScope hNf hPayee hRefund hBind w hsat
+  have hk : v.k = w 53 := hk0
   have hmode := v.hmode
   rw [hk, hZero] at hmode
   exact absurd hmode (by decide)
@@ -1069,8 +1157,8 @@ theorem tooth_payword_refund_mode {d maxSteps : Nat}
     v.hauthPayer hk⟩
 
 /-- **Negative Tooth 4 (`tooth_payword_overpay_deposit_unsat`):**
-Any witness with `k * unitPrice > depositAmt` (attempting to inflate `paid` or underflow `refund`)
-is **provably unsatisfiable**! -/
+Any trace with `k * unitPrice > depositAmt` over its own words (`53`, `44`, `30`) is **provably
+unsatisfiable**: `paid` cannot exceed the deposit nor `refund` wrap. -/
 theorem tooth_payword_overpay_deposit_unsat (d maxSteps : Nat)
     (hd : 2 * d < 64) (hSteps : maxSteps < 2 ^ 64)
     (poolRoot poolScope nf payeeProceedsCm payerRefundCm binding : List (BitVec 64))
@@ -1079,16 +1167,17 @@ theorem tooth_payword_overpay_deposit_unsat (d maxSteps : Nat)
     (hPayee : payeeProceedsCm.length = 4) (hRefund : payerRefundCm.length = 4)
     (hBind : binding.length = 4)
     (w : Nat → BitVec 64)
-    (hOver :
-      let priv := ((pool5PayWordSettleM d maxSteps).run SlabSt.empty).1.2
-      (priv.depositAmt.val w).toNat < (priv.k.val w).toNat * (priv.unitPrice.val w).toNat) :
+    (hOver : (w 30).toNat < (w 53).toNat * (w 44).toNat) :
     ¬ (pool5PayWordSettleCircuit d maxSteps).Sat
         (poolRoot ++ poolScope ++ nf ++ payeeProceedsCm ++ payerRefundCm ++ [expirySlot, settleMode] ++ binding) w := by
   intro hsat
-  obtain ⟨v, hk, _, hpr, hdep, _⟩ :=
+  obtain ⟨v, -, hdep0, -, -, -, -, -, hpr0, -, -, hk0, -⟩ :=
     pool5PayWordSettleCircuit_sat_implies_valid d maxSteps hd hSteps
       poolRoot poolScope nf payeeProceedsCm payerRefundCm binding expirySlot settleMode
       hRoot hScope hNf hPayee hRefund hBind w hsat
+  have hk : v.k = w 53 := hk0
+  have hpr : v.unitPrice = w 44 := hpr0
+  have hdep : v.depositAmt = w 30 := hdep0
   have hmul := v.hpaidMul
   have hcons := v.hconserve
   rw [hk, hpr] at hmul
@@ -1206,7 +1295,8 @@ end PanZk.Authmesh.Pool5PayWord
   PanZk.Authmesh.Pool5PayWord.maskWordW_sound
   PanZk.Authmesh.Pool5PayWord.payWordStepW_sound
   PanZk.Authmesh.Pool5PayWord.payWordChainLoop_sound
-  PanZk.Authmesh.Pool5PayWord.pool5PayWordBody_sound
+  PanZk.Authmesh.Pool5PayWord.pool5PayWordBody_soundAt
+  PanZk.Authmesh.Pool5PayWord.pool5PayWordSettleM_soundAt
   PanZk.Authmesh.Pool5PayWord.pool5PayWordSettleCircuit_sat_implies_valid
   PanZk.Authmesh.Pool5PayWord.checkPayWordHost_sound
   PanZk.Authmesh.Pool5PayWord.pool5PayWordSettleCircuit_host_sound
