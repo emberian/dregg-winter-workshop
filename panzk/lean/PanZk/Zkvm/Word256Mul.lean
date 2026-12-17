@@ -535,9 +535,159 @@ theorem divMod_witness (A B k n : Nat) (hA : A < 2 ^ (64 * k)) (hB : B < 2 ^ (64
   · intro h; subst h; exact Nat.div_zero _
 
 
+/-! ## Words, signs and conditional negation -/
+
+/-- The witness word holding a limb's value: the limb's own word when it is a bare word,
+otherwise a fresh word fixed by one row. -/
+def asWordW (l : SlabLin) : SlabM Nat :=
+  match l with
+  | ⟨c, [(i, .id)]⟩ => if c = 0#64 then pure i else matWordW l
+  | _ => matWordW l
+where
+  matWordW (l : SlabLin) : SlabM Nat := do
+    let x ← allocPrivWord
+    emitRow (SlabAndRow.eqLin x.lin l)
+    return x.idx
+
+@[simp] theorem asWordW_pubIoRev (l : SlabLin) (s : SlabSt) :
+    ((asWordW l).run s).2.pubIoRev = s.pubIoRev := by
+  unfold asWordW
+  split
+  · split <;> rfl
+  · rfl
+
+theorem matWordW_sound (w : Nat → BitVec 64) (l : SlabLin) :
+    SlabSound w (asWordW.matWordW l) (fun i => w i = l.eval w) := by
+  unfold asWordW.matWordW
+  apply (allocPrivWord_sound w).step; intro x _
+  apply (emitRow_sound w _).step; intro _ h
+  apply SlabSound.pure
+  rw [eqLin_sat_iff, WWord.eval_lin] at h
+  exact h
+
+theorem asWordW_sound (w : Nat → BitVec 64) (l : SlabLin) :
+    SlabSound w (asWordW l) (fun i => w i = l.eval w) := by
+  unfold asWordW
+  split
+  · split
+    · next c i hc =>
+      apply SlabSound.pure
+      subst hc
+      show w i = (0#64 ^^^ SlabShiftOp.id.eval (w i))
+      rw [BitVec.zero_xor]; rfl
+    · exact matWordW_sound w _
+  · exact matWordW_sound w _
+
+/-- An arithmetic shift right by 63 is all ones or zero by the top bit. -/
+theorem sar63_eval (v : BitVec 64) :
+    (SlabShiftOp.sar 63).eval v = if (v >>> 63).toNat = 1 then BitVec.allOnes 64 else 0#64 := by
+  show v.sshiftRight (min (63 : UInt8).toNat 63) = _
+  rw [show min (63 : UInt8).toNat 63 = 63 from rfl]
+  have hmsb : (v >>> 63).toNat = v.msb.toNat := by
+    rw [BitVec.msb_eq_getLsbD_last, BitVec.toNat_ushiftRight, Nat.shiftRight_eq_div_pow,
+      BitVec.getLsbD, Nat.testBit_eq_decide_div_mod_eq]
+    have := v.isLt
+    have : v.toNat / 2 ^ 63 < 2 := by omega
+    by_cases hh : v.toNat / 2 ^ 63 % 2 = 1 <;> simp [hh] <;> omega
+  rw [hmsb]
+  cases hm : v.msb
+  · simp only [Bool.toNat_false, show (0 : Nat) ≠ 1 by decide, ↓reduceIte]
+    apply BitVec.eq_of_getLsbD_eq
+    intro i hi
+    rw [BitVec.getLsbD_sshiftRight]
+    by_cases hi0 : i = 0
+    · subst hi0
+      simpa [BitVec.msb_eq_getLsbD_last] using hm
+    · simp [show ¬ (63 + i < 64) by omega, show ¬ (64 ≤ i) by omega, hm]
+  · simp only [Bool.toNat_true, ↓reduceIte]
+    apply BitVec.eq_of_getLsbD_eq
+    intro i hi
+    rw [BitVec.getLsbD_sshiftRight, BitVec.getLsbD_allOnes, decide_eq_true hi]
+    by_cases hi0 : i = 0
+    · subst hi0
+      simpa [BitVec.msb_eq_getLsbD_last] using hm
+    · simp [show ¬ (63 + i < 64) by omega, show ¬ (64 ≤ i) by omega, hm]
+
+/-- The top bit of word `t`, a carry bit: no rows. -/
+def signBit (t : Nat) : SlabLin := sr63 t
+
+/-- All ones when the top bit of word `t` is set, else zero: no rows. -/
+def signMask (t : Nat) : SlabLin := SlabLin.shift t (.sar 63)
+
+theorem signBit_carry (w : Nat → BitVec 64) (t : Nat) : CarryBit w (signBit t) := by
+  intro i hi; rw [signBit, eval_sr63]; exact PanZk.Keccak.Keccak256Slab.sr63_bits _ i hi
+
+theorem bit0_signBit (w : Nat → BitVec 64) (t : Nat) :
+    bit0 w (signBit t) = (w t).toNat / 2 ^ 63 := by
+  have h := carry_toNat_aux (signBit_carry w t)
+  rw [← h, signBit, eval_sr63, BitVec.toNat_ushiftRight, Nat.shiftRight_eq_div_pow]
+where
+  carry_toNat_aux {c : SlabLin} (h : CarryBit w c) : (c.eval w).toNat = bit0 w c := by
+    rcases carryBit_cases h with ⟨he, hb⟩ | ⟨he, hb⟩ <;> rw [he, hb] <;> rfl
+
+theorem signMask_eval (w : Nat → BitVec 64) (t : Nat) :
+    (signMask t).eval w = if bit0 w (signBit t) = 1 then BitVec.allOnes 64 else 0#64 := by
+  rw [signMask, eval_shift, sar63_eval, bit0_signBit, BitVec.toNat_ushiftRight,
+    Nat.shiftRight_eq_div_pow]
+
+theorem linsVal_xorMask (w : Nat → BitVec 64) (xs : List SlabLin) (m : SlabLin) (b : Bool)
+    (hm : m.eval w = if b then BitVec.allOnes 64 else 0#64) :
+    linsVal w (xs.map (·.xor m)) =
+      if b then 2 ^ (64 * xs.length) - 1 - linsVal w xs else linsVal w xs := by
+  cases b
+  · apply linsVal_congr
+    simp only [List.map_map]
+    apply List.map_congr_left
+    intro x _
+    simp [eval_xor, hm]
+  · rw [if_pos rfl, ← linsVal_notLins]
+    apply linsVal_congr
+    simp only [notLins, List.map_map]
+    apply List.map_congr_left
+    intro x _
+    simp [eval_xor, eval_const, hm]
+
+/-- `-X mod 2^(64 n)` when the carry bit `s` is set, `X` otherwise; `m` is `s`'s mask. One
+carry chain (`2 n` AND rows). -/
+def condNegW (xs : List SlabLin) (s m : SlabLin) : SlabM (List SlabLin) := do
+  let r ← addChainW (xs.map (·.xor m)) (zeros xs.length) s
+  return r.1
+
+@[simp] theorem condNegW_pubIoRev (xs : List SlabLin) (s m : SlabLin) (st : SlabSt) :
+    ((condNegW xs s m).run st).2.pubIoRev = st.pubIoRev := by
+  simp [condNegW]
+
+theorem condNegW_sound (w : Nat → BitVec 64) (xs : List SlabLin) (s m : SlabLin)
+    (hs : CarryBit w s) (hm : m.eval w = if bit0 w s = 1 then BitVec.allOnes 64 else 0#64) :
+    SlabSound w (condNegW xs s m) (fun r => r.length = xs.length ∧
+      linsVal w r = if bit0 w s = 1 then (2 ^ (64 * xs.length) - linsVal w xs) % 2 ^ (64 * xs.length)
+        else linsVal w xs) := by
+  unfold condNegW
+  apply (addChainW_sound w _ _ s (by simp) hs).step
+  intro r ⟨hl, _, hsum⟩
+  apply SlabSound.pure
+  simp only [List.length_map] at hl hsum
+  refine ⟨hl, ?_⟩
+  have hm' : m.eval w = if decide (bit0 w s = 1) then BitVec.allOnes 64 else 0#64 := by
+    rw [hm]; by_cases h : bit0 w s = 1 <;> simp [h]
+  rw [linsVal_xorMask w xs m _ hm', linsVal_zeros, Nat.add_zero] at hsum
+  have hlt := linsVal_lt w r.1
+  rw [hl] at hlt
+  have hS := mod_of_carry hlt (bit0_le w _) hsum
+  have hX := linsVal_lt w xs
+  rw [hS]
+  by_cases h : bit0 w s = 1
+  · simp only [h, decide_true, ↓reduceIte]
+    congr 1; omega
+  · have h0 : bit0 w s = 0 := by have := bit0_le w s; omega
+    simp only [h0, Nat.add_zero]
+    exact Nat.mod_eq_of_lt hX
+
 #assert_std_axioms mulW_sound
 #assert_std_axioms mulLoW_sound
 #assert_std_axioms divModW_sound
 #assert_std_axioms divMod_witness
+#assert_std_axioms condNegW_sound
+#assert_std_axioms asWordW_sound
 
 end PanZk.Zkvm.Word256
