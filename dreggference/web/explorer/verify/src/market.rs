@@ -7,14 +7,15 @@ use dreggference_wire::{
 };
 use dsig_solana_wire::{
     keccak::host_keccak256,
-    prover::{ProvedSlab, verify_solana_slab_host},
+    prover::{ProvedSlab, encode_slbc_vk_payload, verify_solana_slab_host},
 };
 
-// Native encode_vk_payload hashes the entire key. Keep Solana's
-// OP_FREEZE_VK digest confined to the separate receipt entry point.
-const LOCAL_D12: [u8; 32] = [
-    0xbd, 0xcc, 0xff, 0x1b, 0x0c, 0x29, 0xfe, 0xb7, 0xaa, 0x79, 0x2c, 0xda, 0x5f, 0x95, 0xb8, 0x26,
-    0xf6, 0x53, 0xef, 0xa9, 0xa1, 0xec, 0x2f, 0xfd, 0x25, 0x66, 0x77, 0x5a, 0xe5, 0xe4, 0xe5, 0x79,
+// keccak256 of the raw SLBC of the banked depth-12 PayWord key (Lean
+// `PoolBanked.pool5PayWordBanked 12 16`, `pool5_payword_banked_d12_s16.slbc`). The key payload is
+// lowered here from those bytes; its digest is the one the claim names.
+const PAYWORD_D12_SLBC: [u8; 32] = [
+    0x48, 0x0d, 0x65, 0xfb, 0xbd, 0x97, 0x65, 0xf2, 0x4d, 0x42, 0x84, 0x6b, 0x07, 0x8e, 0xd8, 0x8d,
+    0x7e, 0xbd, 0xbe, 0x01, 0x90, 0x97, 0xaa, 0x93, 0x74, 0x01, 0x99, 0x59, 0xa5, 0xad, 0x7e, 0x94,
 ];
 
 fn field<'a>(rest: &mut &'a [u8]) -> Result<&'a [u8], i32> {
@@ -26,9 +27,9 @@ fn field<'a>(rest: &mut &'a [u8]) -> Result<&'a [u8], i32> {
     Ok(value)
 }
 
-pub(super) fn verify(input: &[u8], vk: &[u8]) -> Result<(), i32> {
+pub(super) fn verify(input: &[u8], slbc: &[u8]) -> Result<(), i32> {
     let (b, mut rest) = input.split_first_chunk::<275>().ok_or(-1)?;
-    if b[272..] != [1, 0, 1] || b[208..240] != LOCAL_D12 {
+    if b[272..] != [1, 0, 1] {
         return Err(-2);
     }
     let s = Pool5PayWordSettlePublic {
@@ -83,15 +84,19 @@ pub(super) fn verify(input: &[u8], vk: &[u8]) -> Result<(), i32> {
     {
         return Err(-4);
     }
-    if host_keccak256(vk) != LOCAL_D12 {
+    if host_keccak256(slbc) != PAYWORD_D12_SLBC {
         return Err(-5);
+    }
+    let (vk, vk_digest) = encode_slbc_vk_payload(slbc).map_err(|_| -5)?;
+    if b[208..240] != vk_digest {
+        return Err(-2);
     }
     let slab = ProvedSlab {
         proof_bytes: proof.to_vec(),
-        vk_digest: LOCAL_D12,
+        vk_digest,
         statements_root: b[240..272].try_into().unwrap(),
         batch_count: 1,
         security_tier: 1,
     };
-    verify_solana_slab_host(vk, &slab).map_err(|code| code.max(1) as i32)
+    verify_solana_slab_host(&vk, &slab).map_err(|code| code.max(1) as i32)
 }

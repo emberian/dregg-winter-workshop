@@ -54,12 +54,12 @@ pub extern "C" fn verify() -> i32 {
 
 mod market;
 
-/// funded_inference::claim::write_claim followed by the D12 key payload.
+/// funded_inference::claim::write_claim followed by the raw SLBC of the banked D12 PayWord key.
 /// Do not synthesize a Solana receipt.
 #[unsafe(no_mangle)]
 pub extern "C" fn verify_market_claim(claim_bytes: usize) -> i32 {
     INPUT.with_borrow(|b| match b.split_at_checked(claim_bytes) {
-        Some((claim, vk)) => market::verify(claim, vk).err().unwrap_or(0),
+        Some((claim, slbc)) => market::verify(claim, slbc).err().unwrap_or(0),
         None => -1,
     })
 }
