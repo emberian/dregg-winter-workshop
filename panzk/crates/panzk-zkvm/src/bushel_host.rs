@@ -121,10 +121,7 @@ pub use pay_vault::{
     principal_account,
 };
 
-pub type PrincipalId = u64;
-pub type BushelId = u64;
-pub type InstanceId = u64;
-pub type Digest50 = [u8; 50];
+pub use dregg_authmesh::{BushelId, Digest50, InstanceId, PrincipalId};
 
 /// The id of `MetaBushel`, the bushel whose instances are bushels.
 pub const META_BUSHEL_ID: BushelId = 0;
@@ -273,574 +270,31 @@ impl NotifyCap {
 
 const HASH_DOMAIN: u8 = 0x1F;
 
-/// `TurboSHAKE256` over a label and length-prefixed parts, 50 bytes.
-pub(crate) fn digest50(label: &[u8], parts: &[&[u8]]) -> Digest50 {
-    digest50_framed(label, parts)
-}
-
-pub(crate) fn words_bytes(words: &[u64]) -> Vec<u8> {
-    words.iter().flat_map(|w| w.to_le_bytes()).collect()
-}
+pub(crate) use dregg_authmesh::{digest50, words_bytes};
 
 // ---------------------------------------------------------------------------------------------
 // Authmesh
 // ---------------------------------------------------------------------------------------------
 
-/// The object a call is on (`PanZk.Bushel.Target`).
-pub type Target = (BushelId, InstanceId);
+// Grants, contexts and the verifier of their presentations are `dregg-authmesh`, whose every
+// word decision is compiled from `PanZk.Authmesh.Decision`. A Bushel host is one of its
+// consumers ([`BushelHost::verifier`]).
+pub use dregg_authmesh::{
+    AmplifyRule, Amplification, AuthCtx, AuthFailure, AuthGrant, CallAuthenticator, CallAuthority, DEFAULT_LOCAL_HOST_ID, DelegationLink,
+    DischargeToken, GrantScope, HostId, MacKeyring, Target, ThirdPartyCaveat, UNBOUND_HOST_ID, discharge_message, host_bound_message,
+    link_message, rule_message,
+};
 
-/// The objects a grant is about (`PanZk.Bushel.GrantScope`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum GrantScope {
-    /// Every object: the scope of the grant a principal holds on itself.
-    Any,
-    /// Every instance of one bushel.
-    Bushel(BushelId),
-    /// One instance of one bushel. The class object of bushel `b` is `Object(META_BUSHEL_ID, b)`.
-    Object(BushelId, InstanceId),
-}
-
-impl GrantScope {
-    /// `GrantScope.covers`.
-    pub fn covers(&self, target: Target) -> bool {
-        match *self {
-            GrantScope::Any => true,
-            GrantScope::Bushel(b) => target.0 == b,
-            GrantScope::Object(b, i) => target == (b, i),
-        }
-    }
-
-    /// `GrantScope.narrows`: this scope contains no target `parent` does not.
-    pub fn narrows(&self, parent: &GrantScope) -> bool {
-        match (*self, *parent) {
-            (_, GrantScope::Any) => true,
-            (GrantScope::Bushel(b), GrantScope::Bushel(p)) => b == p,
-            (GrantScope::Object(b, _), GrantScope::Bushel(p)) => b == p,
-            (GrantScope::Object(b, i), GrantScope::Object(p, j)) => (b, i) == (p, j),
-            _ => false,
-        }
-    }
-
-    fn bytes(&self) -> [u8; 17] {
-        let (tag, b, i) = match *self {
-            GrantScope::Any => (0u8, 0, 0),
-            GrantScope::Bushel(b) => (1, b, 0),
-            GrantScope::Object(b, i) => (2, b, i),
-        };
-        let mut out = [tag; 17];
-        out[1..9].copy_from_slice(&b.to_le_bytes());
-        out[9..].copy_from_slice(&i.to_le_bytes());
-        out
-    }
-}
-
-/// A condition a grant waits on (`PanZk.Bushel.ThirdPartyCaveat`): `verifier` must have
-/// discharged `caveat_id` for the holder.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ThirdPartyCaveat {
-    pub verifier: PrincipalId,
-    pub caveat_id: u64,
-}
-
-/// A verifier's word that it discharged a caveat for `subject` on targets covered by
-/// `target_scope`, identified by one-shot `discharge_nonce`, optionally bound to a specific call
-/// action digest (`call_bind`), good until `expiry_era` (`PanZk.Bushel.DischargeToken`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct DischargeToken {
-    pub verifier: PrincipalId,
-    pub caveat_id: u64,
-    pub subject: PrincipalId,
-    /// Targets this discharge applies to (`DischargeToken.targetScope`).
-    pub target_scope: GrantScope,
-    /// Per-discharge one-shot nonce tracked as consumed by [`BushelHost`] (`dischargeNonce`).
-    pub discharge_nonce: u64,
-    /// Optional cryptographic binding to [`SignedCall::action_digest`] (`callBind`).
-    pub call_bind: Option<Digest50>,
-    pub expiry_era: u64,
-}
-
-impl DischargeToken {
-    /// Replay-tracking key `(verifier, discharge_nonce)` (`DischargeToken.key`).
-    pub fn key(&self) -> (PrincipalId, u64) {
-        (self.verifier, self.discharge_nonce)
-    }
-
-    /// `DischargeToken.discharges`: matches verifier, caveat id, holder, target scope, and
-    /// optional call action digest.
-    pub fn discharges(
-        &self,
-        caveat: &ThirdPartyCaveat,
-        holder: PrincipalId,
-        target: Target,
-        call_digest: Option<&Digest50>,
-    ) -> bool {
-        self.verifier == caveat.verifier
-            && self.caveat_id == caveat.caveat_id
-            && self.subject == holder
-            && self.target_scope.covers(target)
-            && self.call_bind.as_ref().is_none_or(|b| call_digest == Some(b))
-    }
-
-    fn bytes(&self) -> Vec<u8> {
-        let mut v = words_bytes(&[self.verifier, self.caveat_id, self.subject, self.discharge_nonce, self.expiry_era]);
-        v.extend_from_slice(&self.target_scope.bytes());
-        match &self.call_bind {
-            Some(b) => {
-                v.push(1);
-                v.extend_from_slice(b);
-            }
-            None => v.push(0),
-        }
-        v
-    }
-}
-
-/// The message a verifier tags to issue a discharge.
-pub fn discharge_message(token: &DischargeToken) -> Digest50 {
-    digest50(b"bushel.authmesh.discharge", &[&token.bytes()])
-}
-
-/// A discharge as a call carries it: the token, tagged by its verifier.
+/// A discharge as a Bushel call carries it: the token, tagged by its verifier.
 ///
 /// The discharge of a key-committed zkTLS session caveat ([`crate::zktls_oracle`]) also carries
-/// both records and their quorum-attested opening proof; its `tag` is then over
+/// both records and their quorum-attested opening proof in `transcript`; its `tag` is then over
 /// [`crate::zktls_oracle::zktls_session_discharge_message`] instead of [`discharge_message`].
 /// Legacy free-key transcripts can be decoded for wire compatibility but never authorize a host call.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SignedDischarge {
-    pub token: DischargeToken,
-    pub tag: Vec<u8>,
-    pub zktls: Option<Box<crate::zktls_oracle::ZkTlsDischargeTranscript>>,
-}
+pub type SignedDischarge = dregg_authmesh::SignedDischarge<crate::zktls_oracle::ZkTlsDischargeTranscript>;
 
-/// The public statement of an authority proof (`PanZk.Bushel.AuthGrant`): on the targets of
-/// `scope`, `holder` may act for `root` on the operations of `ops_mask`, spending the units
-/// `[offset, offset + cap)`, until `expiry_era`, once every caveat is discharged.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct AuthGrant {
-    pub root: PrincipalId,
-    pub holder: PrincipalId,
-    pub scope: GrantScope,
-    pub ops_mask: u64,
-    pub offset: u64,
-    pub cap: u64,
-    pub expiry_era: u64,
-    pub caveats: Vec<ThirdPartyCaveat>,
-}
-
-impl AuthGrant {
-    /// The grant a principal holds on itself.
-    pub fn own(p: PrincipalId) -> Self {
-        Self { root: p, holder: p, scope: GrantScope::Any, ops_mask: u64::MAX, offset: 0, cap: u64::MAX, expiry_era: u64::MAX, caveats: Vec::new() }
-    }
-
-    pub fn permits(&self, bit: u32) -> bool {
-        bit < 64 && (self.ops_mask >> bit) & 1 == 1
-    }
-
-    /// One past the last unit of the slice (`AuthGrant.sliceHi`), or `None` when it does not
-    /// fit a word.
-    pub fn slice_end(&self) -> Option<u64> {
-        self.offset.checked_add(self.cap)
-    }
-
-    /// `PanZk.Bushel.Attenuates self parent`: same root, a scope no wider, a sub-mask, a slice
-    /// inside the parent's, no later expiry, no caveat dropped. A slice that does not fit a
-    /// word attenuates nothing.
-    pub fn attenuates(&self, parent: &AuthGrant) -> bool {
-        let (Some(end), Some(parent_end)) = (self.slice_end(), parent.slice_end()) else {
-            return false;
-        };
-        self.root == parent.root
-            && self.scope.narrows(&parent.scope)
-            && self.ops_mask & parent.ops_mask == self.ops_mask
-            && parent.offset <= self.offset
-            && end <= parent_end
-            && self.expiry_era <= parent.expiry_era
-            && parent.caveats.iter().all(|c| self.caveats.contains(c))
-    }
-
-    /// `PanZk.Bushel.SliceDisjoint`: the two slices share no unit.
-    pub fn slice_disjoint(&self, other: &AuthGrant) -> bool {
-        let end = |g: &AuthGrant| g.offset as u128 + g.cap as u128;
-        end(self) <= other.offset as u128 || end(other) <= self.offset as u128
-    }
-
-    /// `UmemPcm.SlicesAdjacent`: one slice ends exactly where the other starts, both fit a
-    /// word, and so does the sum of the caps.
-    pub fn slices_adjacent(&self, other: &AuthGrant) -> bool {
-        let (Some(end), Some(other_end)) = (self.slice_end(), other.slice_end()) else {
-            return false;
-        };
-        (end == other.offset || other_end == self.offset) && self.cap.checked_add(other.cap).is_some()
-    }
-
-    /// `UmemPcm.combineGrant` under the side conditions of `says_sep_combine`: the one grant
-    /// two grants of one root to one holder amount to, when their slices are adjacent and their
-    /// scopes meet. The merged slice is exactly the union of the two (no unit is gained, none
-    /// lost), the scope is the meet, the mask the intersection, the expiry the earlier one, and
-    /// every caveat of both is kept.
-    ///
-    /// `None` for slices with a gap or an overlap: the convex hull of `[0, 30)` and `[50, 80)`
-    /// holds unit `35`, which neither grant does (`tooth_gapped_slice_hull_forges_units`), and
-    /// overlapping slices would count their common units once while both were spendable.
-    pub fn combine_adjacent(&self, other: &AuthGrant) -> Option<AuthGrant> {
-        if self.root != other.root || self.holder != other.holder || !self.slices_adjacent(other) {
-            return None;
-        }
-        let scope = if self.scope.narrows(&other.scope) {
-            self.scope
-        } else if other.scope.narrows(&self.scope) {
-            other.scope
-        } else {
-            return None;
-        };
-        let offset = if self.slice_end() == Some(other.offset) { self.offset } else { other.offset };
-        let mut caveats = self.caveats.clone();
-        caveats.extend(other.caveats.iter().copied());
-        Some(AuthGrant {
-            root: self.root,
-            holder: self.holder,
-            scope,
-            ops_mask: self.ops_mask & other.ops_mask,
-            offset,
-            cap: self.cap.checked_add(other.cap)?,
-            expiry_era: self.expiry_era.min(other.expiry_era),
-            caveats,
-        })
-    }
-
-    /// `AuthGrant.discharged`: every caveat is answered for `holder` on `target` by one of the
-    /// tokens (respecting any call action binding).
-    pub fn discharged(
-        &self,
-        holder: PrincipalId,
-        target: Target,
-        call_digest: Option<&Digest50>,
-        discharges: &[DischargeToken],
-    ) -> bool {
-        self.caveats.iter().all(|c| { discharges.iter().any(|d| d.discharges(c, holder, target, call_digest))
-        })
-    }
-
-    pub(crate) fn bytes(&self) -> Vec<u8> {
-        let mut v = words_bytes(&[self.root, self.holder, self.ops_mask, self.offset, self.cap, self.expiry_era]);
-        v.extend_from_slice(&self.scope.bytes());
-        v.extend_from_slice(&(self.caveats.len() as u64).to_le_bytes());
-        for c in &self.caveats {
-            v.extend_from_slice(&words_bytes(&[c.verifier, c.caveat_id]));
-        }
-        v
-    }
-}
-
-/// A rule its root declares (`PanZk.Bushel.AmplifyRule`): a caller who holds a grant from
-/// `root` permitting `sealer` and presents a second grant from `root` permitting `unsealer`
-/// may do `yields` for the root.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct AmplifyRule {
-    pub root: PrincipalId,
-    pub sealer: u32,
-    pub unsealer: u32,
-    pub yields: u32,
-}
-
-/// The message a root tags to declare a rule.
-pub fn rule_message(rule: &AmplifyRule) -> Digest50 {
-    digest50(b"bushel.authmesh.rule", &[&words_bytes(&[rule.root, rule.sealer as u64, rule.unsealer as u64, rule.yields as u64])])
-}
-
-/// A rule as a call carries it: tagged by its root, with the chain of the second grant.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Amplification {
-    pub rule: AmplifyRule,
-    pub rule_tag: Vec<u8>,
-    /// The delegation chain, from the call's root to the caller, of the companion grant.
-    pub companion: Vec<DelegationLink>,
-}
-
-/// What a call presents besides the authority of its grant.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct CallEvidence {
-    pub amplifier: Option<Amplification>,
-    pub discharges: Vec<SignedDischarge>,
-}
-
-impl CallEvidence {
-    fn bytes(&self) -> Vec<u8> {
-        let mut v = Vec::new();
-        match &self.amplifier {
-            None => v.push(0u8),
-            Some(a) => {
-                v.push(1);
-                v.extend_from_slice(&rule_message(&a.rule));
-                v.extend_from_slice(&(a.companion.len() as u64).to_le_bytes());
-                for l in &a.companion {
-                    let g = l.grant.bytes();
-                    v.extend_from_slice(&(g.len() as u64).to_le_bytes());
-                    v.extend_from_slice(&g);
-                }
-            }
-        }
-        v.extend_from_slice(&(self.discharges.len() as u64).to_le_bytes());
-        for d in &self.discharges {
-            v.extend_from_slice(&d.token.bytes());
-        }
-        v
-    }
-}
-
-/// One hop of a delegation chain: a grant, tagged by the holder of the grant before it.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DelegationLink {
-    pub grant: AuthGrant,
-    pub tag: Vec<u8>,
-}
-
-/// The message the issuer of a delegation link tags.
-pub fn link_message(parent: &AuthGrant, child: &AuthGrant) -> Digest50 {
-    digest50(b"bushel.authmesh.link", &[&parent.bytes(), &child.bytes()])
-}
-
-/// The deployment a [`BushelHost`] answers for: the genesis `chain_id` of the spine that owns it.
-pub type HostId = [u8; 32];
-
-/// Deterministic domain of a standalone local host. Unlike [`UNBOUND_HOST_ID`], tags made for this
-/// host are still domain-bound; deployment code should select its own genesis with `with_host_id`.
-pub const DEFAULT_LOCAL_HOST_ID: HostId = *b"bushel-local-host-id-v1.........";
-
-/// The id of a host that names no deployment. Its principals tag the bare messages, so it shares
-/// every tag with every other unbound host: it is for tests and for a host that is not deployed.
-pub const UNBOUND_HOST_ID: HostId = [0u8; 32];
-
-/// The bytes a principal tags for the host `host_id`: `message` under that host's domain. Every
-/// tag a [`BushelHost`] checks is over these bytes (calls, delegation links, rules, discharges,
-/// capability turns, settlements, cohort checkpoints, vault operations, voucher payouts and
-/// oracle caveats), so a tag made for one deployment is not a tag on another. For
-/// [`UNBOUND_HOST_ID`] these are the bytes of `message` itself.
-pub fn host_bound_message(host_id: &HostId, message: &Digest50) -> Digest50 {
-    if host_id == &UNBOUND_HOST_ID {
-        return *message;
-    }
-    digest50(b"bushel.host.bind.v1", &[host_id, message])
-}
-
-/// Checks a principal's tag on a message, and the folded authority proofs it understands.
-pub trait CallAuthenticator {
-    /// A proof that a root granted a caller some grant through hops it does not show
-    /// ([`CallAuthority::Folded`]). An authenticator without one uses
-    /// [`core::convert::Infallible`], so no folded call can be built for it.
-    type Folded;
-
-    fn verify(&self, principal: PrincipalId, message: &[u8], tag: &[u8]) -> bool;
-
-    /// The grant `root` gave `caller`, if `proof` proves it for the call message `message`
-    /// ([`SignedCall::message`]); `None` if it does not.
-    fn verify_folded(&self, root: PrincipalId, caller: PrincipalId, message: &Digest50, proof: &Self::Folded)
-    -> Option<AuthGrant>;
-}
-
-/// A keyed-hash authenticator for lightweight in-memory unit tests: the host holds one symmetric
-/// key per principal, so its tags convince this host only. It accepts no folded proof.
-#[derive(Clone, Debug, Default)]
-pub struct MacKeyring {
-    keys: BTreeMap<PrincipalId, [u8; 32]>,
-}
-
-impl MacKeyring {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn enroll(&mut self, principal: PrincipalId, key: [u8; 32]) {
-        self.keys.insert(principal, key);
-    }
-
-    /// The tag `principal` puts on `message`, if the principal is enrolled.
-    pub fn tag(&self, principal: PrincipalId, message: &[u8]) -> Option<Vec<u8>> {
-        let key = self.keys.get(&principal)?;
-        Some(digest50(b"bushel.authmesh.mac", &[key, message])[..32].to_vec())
-    }
-}
-
-impl CallAuthenticator for MacKeyring {
-    type Folded = core::convert::Infallible;
-
-    fn verify_folded(&self, _: PrincipalId, _: PrincipalId, _: &Digest50, proof: &Self::Folded) -> Option<AuthGrant> {
-        match *proof {}
-    }
-
-    fn verify(&self, principal: PrincipalId, message: &[u8], tag: &[u8]) -> bool {
-        match self.tag(principal, message) {
-            // Constant-time comparison of equal-length tags.
-            Some(want) => { want.len() == tag.len() && want.iter().zip(tag).fold(0u8, |a, (x, y)| a | (x ^ y)) == 0
-            }
-            None => false,
-        }
-    }
-}
-
-/// A verified call context (`PanZk.Bushel.AuthCtx`): the caller, the object the call is on, the
-/// grant the caller holds, what it presented with it, and the era all of it was checked
-/// against. Only [`BushelHost`] constructs one.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct AuthCtx {
-    caller: PrincipalId,
-    grant: AuthGrant,
-    target: Target,
-    verified_era: u64,
-    amplifier: Option<(AmplifyRule, AuthGrant)>,
-    discharges: Vec<DischargeToken>,
-    call_digest: Option<Digest50>,
-}
-
-impl AuthCtx {
-    pub fn caller(&self) -> PrincipalId {
-        self.caller
-    }
-
-    pub fn grant(&self) -> &AuthGrant {
-        &self.grant
-    }
-
-    pub fn target(&self) -> Target {
-        self.target
-    }
-
-    pub fn verified_era(&self) -> u64 {
-        self.verified_era
-    }
-
-    pub fn call_digest(&self) -> Option<Digest50> {
-        self.call_digest
-    }
-
-    /// The word one past the last unit of the grant's slice (`AuthCtx.sliceEnd`). The slice of
-    /// a context's grant fits a word: the host builds no context from one that does not.
-    pub fn slice_end(&self) -> u64 {
-        self.grant.offset.wrapping_add(self.grant.cap)
-    }
-
-    /// `AuthCtx.applies`: the scope of `grant` covers `target` and each of its caveats is
-    /// discharged for the caller on `target` (respecting any call action binding).
-    fn applies(&self, grant: &AuthGrant, target: Target) -> bool {
-        grant.scope.covers(target) && grant.discharged(self.caller, target, self.call_digest.as_ref(), &self.discharges)
-    }
-
-    /// `AuthCtx.amplified`.
-    fn amplified(&self, target: Target, bit: u32) -> bool {
-        self.amplifier.as_ref().is_some_and(|(rule, companion)| {
-            rule.yields == bit
-                && rule.root == self.grant.root
-                && companion.root == self.grant.root
-                && self.grant.permits(rule.sealer)
-                && companion.permits(rule.unsealer)
-                && self.applies(&self.grant, target)
-                && self.applies(companion, target)
-        })
-    }
-
-    /// The principal operation `bit` on `target` is done for (`AuthCtx.actsForOn`): the root of
-    /// the grant when the grant confers the operation on that target, directly or by
-    /// amplification; the caller otherwise.
-    pub fn acts_for_on(&self, target: Target, bit: u32) -> PrincipalId {
-        let direct = self.applies(&self.grant, target) && self.grant.permits(bit);
-        if direct || self.amplified(target, bit) { self.grant.root } else { self.caller }
-    }
-
-    /// The principal operation `bit` is done for on the object the call is on
-    /// (`AuthCtx.actsFor`).
-    pub fn acts_for(&self, bit: u32) -> PrincipalId {
-        self.acts_for_on(self.target, bit)
-    }
-
-    /// Self-bound authority check (`AuthCtx.actsForSelf`): confers authority on `self_target`
-    /// only when `self.target == self_target`, refusing spoofed contexts.
-    pub fn acts_for_self(&self, self_target: Target, bit: u32) -> PrincipalId {
-        if self.target == self_target { self.acts_for_on(self_target, bit) } else { self.caller }
-    }
-
-    /// Whether presented discharge token `d` belongs to `self.caller` (`d.subject == self.caller`)
-    /// AND actually answers at least one caveat of `self.grant` or `self.amplifier`'s companion
-    /// grant on `target` (`AUDIT_W5_05 H21` & `AUDIT_W5_06 H-7`).
-    pub fn discharge_used_by_call(&self, target: Target, d: &DischargeToken) -> bool {
-        if d.subject != self.caller {
-            return false;
-        }
-        let cd = self.call_digest.as_ref();
-        let in_primary = self
-            .grant
-            .caveats
-            .iter()
-            .any(|c| d.discharges(c, self.caller, target, cd));
-        if in_primary {
-            return true;
-        }
-        self.amplifier.as_ref().is_some_and(|(_, comp)| {
-            comp.caveats
-                .iter()
-                .any(|c| d.discharges(c, self.caller, target, cd))
-        })
-    }
-
-    /// Exact `(verifier, discharge_nonce)` keys of presented discharges actually used by this
-    /// call's caveats on `target` (`H-7`).
-    pub fn used_discharge_keys(&self, target: Target) -> Vec<(PrincipalId, u64)> {
-        self.discharges
-            .iter()
-            .filter(|d| self.discharge_used_by_call(target, d))
-            .map(DischargeToken::key)
-            .collect()
-    }
-
-    /// True iff every presented discharge in `self.discharges` belongs to `self.caller` and
-    /// actually answers a caveat of this call (blocking victim-token grief-burning!).
-    pub fn all_discharges_used(&self, target: Target) -> bool {
-        self.discharges
-            .iter()
-            .all(|d| self.discharge_used_by_call(target, d))
-    }
-}
-
-/// Why a call never reached a step.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AuthFailure {
-    BadCallTag,
-    BadLinkTag,
-    NotAnAttenuation,
-    GrantExpired,
-    /// The sequence number of the call is not the target's current one.
-    WrongSequence,
-    /// The host holds no usable anchor root for the target's ordering domain.
-    AnchorExpired,
-    UnknownTarget,
-    /// A folded authority proof the authenticator does not accept.
-    BadAuthorityProof,
-    /// An amplification rule that is not the call's root's, or not tagged by it.
-    BadRuleTag,
-    /// A discharge its verifier did not tag.
-    BadDischargeTag,
-    /// A discharge of a zkTLS oracle caveat without a transcript whose proof verifies for the
-    /// caveat's terms, or a transcript on a discharge of a caveat that asks for none.
-    BadOracleTranscript,
-    /// Oracle caveat terms their notary did not tag, or that differ from the registered ones.
-    BadOracleCaveat,
-    DischargeExpired,
-    /// A one-shot discharge `(verifier, discharge_nonce)` was already consumed or duplicated.
-    DischargeReplayed,
-    /// Context target did not match the invoked object's own target identity.
-    TargetMismatch,
-    /// The caller's slot is empty, or holds no capability to the call's root.
-    NoCapability,
-    /// On a content-addressed host: the caller, the root or the target has no bound identity.
-    UnboundIdentity,
-    /// On a content-addressed host: the object being created is not the one its identity's
-    /// genesis commits to (another class key or another initial state).
-    GenesisMismatch,
-    /// A presented one-shot discharge token belonged to another subject or answered no caveat of
-    /// the call (`H-7` / `H21`: refused instead of burning a victim's token).
-    UnusedOrForeignDischarge,
-}
+/// What a Bushel call presents besides the authority of its grant.
+pub type CallEvidence = dregg_authmesh::CallEvidence<crate::zktls_oracle::ZkTlsDischargeTranscript>;
 
 // ---------------------------------------------------------------------------------------------
 // Ordering domains
@@ -980,7 +434,7 @@ impl TabOp {
             TabOp::Roll { new_expiry } => (1, *new_expiry),
             TabOp::Expire => (2, 0),
         };
-        [tag, x, ctx.caller, ctx.acts_for(self.bit()), ctx.grant.offset, ctx.slice_end(), ctx.verified_era]
+        [tag, x, ctx.caller(), ctx.acts_for(self.bit()), ctx.grant().offset, ctx.slice_end(), ctx.verified_era()]
     }
 }
 
@@ -1714,21 +1168,6 @@ impl HostOp {
     }
 }
 
-/// How a call shows the authority it acts under.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum CallAuthority<P> {
-    /// A delegation chain in the clear, each link tagged by the holder of the grant before it.
-    /// Empty: the caller acts on its own authority.
-    Chain(Vec<DelegationLink>),
-    /// A proof, checked by [`CallAuthenticator::verify_folded`], that the root granted the caller
-    /// a grant through hops it does not show. It proves over [`SignedCall::message`], which
-    /// commits to the mode but not to the proof.
-    Folded(P),
-    /// The capability in this slot of the caller's node in the host's [`CapTable`]. The host put
-    /// it there on a turn it checked, so the call shows no chain.
-    Slot(u32),
-}
-
 /// A call as it arrives: who, on what, at which sequence number of the target, under what
 /// authority, tagged by the caller.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1760,17 +1199,7 @@ impl<P> SignedCall<P> {
 
     /// The message the caller tags.
     pub fn message(&self) -> Digest50 {
-        let authority = match &self.authority {
-            CallAuthority::Chain(links) => {
-                let mut bytes = vec![0u8];
-                for l in links {
-                    bytes.extend_from_slice(&l.grant.bytes());
-                }
-                bytes
-            }
-            CallAuthority::Folded(_) => vec![1u8],
-            CallAuthority::Slot(slot) => [&[2u8][..], &slot.to_le_bytes()].concat(),
-        };
+        let authority = self.authority.bytes();
         digest50(
             b"bushel.authmesh.call",
             &[&words_bytes(&[self.caller, self.root, self.bushel_id, self.instance_id, self.seq]), &authority, &self.evidence.bytes(), &self.op.bytes()],
@@ -2376,6 +1805,66 @@ pub struct BushelHost<A: CallAuthenticator, F: FloorChecker> {
     /// Whether indices must be those of bound genesis commitments
     /// ([`Self::with_content_addressed_ids`]).
     content_addressed: bool,
+}
+
+/// What a host holds that a call's presentation refers to: its capability table, the one-shot
+/// discharges it has consumed, and the oracle caveats whose discharges carry evidence.
+struct HostStanding<'a, A: CallAuthenticator, F: FloorChecker> {
+    host: &'a BushelHost<A, F>,
+    zkml_receipts: &'a [((PrincipalId, u64), &'a crate::zkml_oracle::VerifiedBonsaiLayerReceipt)],
+}
+
+impl<A: CallAuthenticator, F: FloorChecker> dregg_authmesh::Standing<crate::zktls_oracle::ZkTlsDischargeTranscript> for HostStanding<'_, A, F> {
+    fn slot(&self, caller: PrincipalId, slot: u32) -> Option<AuthGrant> {
+        self.host.caps.slot(caller, slot).map(|cap| cap.grant.clone())
+    }
+
+    fn discharge_consumed(&self, key: (PrincipalId, u64)) -> bool {
+        self.host.consumed_discharges.contains(&key)
+    }
+
+    /// A discharge of a registered zkML, zkTLS-session or pqTLSn caveat must carry that
+    /// caveat's evidence and verify under its terms; any other discharge carries none and is
+    /// its verifier's tag over [`discharge_message`].
+    fn discharge_issued(&self, d: &SignedDischarge, tag_ok: &dyn Fn(PrincipalId, &Digest50, &[u8]) -> bool) -> Result<(), AuthFailure> {
+        let host = self.host;
+        let tag_bytes_ok = |p: PrincipalId, m: &[u8], t: &[u8]| <&Digest50>::try_from(m).is_ok_and(|m| tag_ok(p, m, t));
+        let caveat_key = (d.token.verifier, d.token.caveat_id);
+        let zkml_attached = self.zkml_receipts.iter().find(|(k, _)| *k == caveat_key).map(|(_, r)| *r);
+        if let Some(reg) = host.zkml_caveats.get(&caveat_key) {
+            if d.transcript.is_some() {
+                return Err(AuthFailure::BadOracleTranscript);
+            }
+            let receipt = zkml_attached.ok_or(AuthFailure::BadOracleTranscript)?;
+            use crate::zkml_oracle::{ZkMlOracleError, verify_zkml_discharge};
+            return verify_zkml_discharge(&reg.caveat, &reg.layer, reg.nonlinear_graph.as_ref(), &d.token, &d.tag, receipt, tag_bytes_ok).map_err(
+                |e| match e {
+                    ZkMlOracleError::BadVerifierTag => AuthFailure::BadDischargeTag,
+                    _ => AuthFailure::BadOracleTranscript,
+                },
+            );
+        }
+        if zkml_attached.is_some() {
+            return Err(AuthFailure::BadOracleTranscript);
+        }
+        use crate::zktls_oracle::{ZkTlsDischargeTranscript, ZkTlsOracleError, verify_pqtlsn_discharge, verify_zktls_session_discharge};
+        let oracle = |e| match e {
+            ZkTlsOracleError::BadNotaryTag => AuthFailure::BadDischargeTag,
+            ZkTlsOracleError::CaveatMismatch | ZkTlsOracleError::Proof(_) => AuthFailure::BadOracleTranscript,
+        };
+        match (host.zktls_caveats.get(&caveat_key), host.pqtlsn_caveats.get(&caveat_key), d.transcript.as_deref()) {
+            (None, None, None) => {
+                if tag_ok(d.token.verifier, &discharge_message(&d.token), &d.tag) { Ok(()) } else { Err(AuthFailure::BadDischargeTag) }
+            }
+            (Some(caveat), None, Some(ZkTlsDischargeTranscript::Session(transcript))) => {
+                verify_zktls_session_discharge(caveat, &d.token, &d.tag, transcript, tag_bytes_ok).map_err(oracle)
+            }
+            (None, Some(caveat), Some(ZkTlsDischargeTranscript::PqTlsn(transcript))) => {
+                verify_pqtlsn_discharge(caveat, &d.token, &d.tag, transcript, tag_bytes_ok).map_err(oracle)
+            }
+            _ => Err(AuthFailure::BadOracleTranscript),
+        }
+    }
 }
 
 impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
@@ -2993,171 +2482,38 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
             Freshness::Stale { lag_eras } => Some(lag_eras),
             Freshness::Expired => return Err(AuthFailure::AnchorExpired),
         };
-        let mut grant = match &call.authority {
-            CallAuthority::Chain(links) => self.walk_chain(call.root, links)?,
-            CallAuthority::Folded(proof) => {
-                let grant = self
-                    .auth
-                    .verify_folded(call.root, call.caller, &self.signing_message(&message), proof)
-                    .ok_or(AuthFailure::BadAuthorityProof)?;
-                if !grant.attenuates(&AuthGrant::own(call.root)) {
-                    return Err(AuthFailure::BadAuthorityProof);
-                }
-                grant
-            }
-            CallAuthority::Slot(slot) => {
-                let cap = self.caps.slot(call.caller, *slot).ok_or(AuthFailure::NoCapability)?;
-                if cap.grant.root != call.root {
-                    return Err(AuthFailure::NoCapability);
-                }
-                // `CapGraph.slotCtx` builds a context only from a grant whose slice ends within a
-                // word (`AuthCtx.no_wrap`); every grant of a chain or a folded proof attenuates
-                // the root's own grant, and so must the grant of a slot.
-                if !cap.grant.attenuates(&AuthGrant::own(call.root)) {
-                    return Err(AuthFailure::NotAnAttenuation);
-                }
-                cap.grant.clone()
-            }
-        };
-        if grant.holder != call.caller {
-            return Err(AuthFailure::BadLinkTag);
-        }
-        let verified_era = expiry_eval_era;
-        if verified_era > grant.expiry_era {
-            return Err(AuthFailure::GrantExpired);
-        }
-        let amplifier = match &call.evidence.amplifier {
-            None => None,
-            Some(a) => {
-                if a.rule.root != call.root || !self.verify_tag(a.rule.root, &rule_message(&a.rule), &a.rule_tag) {
-                    return Err(AuthFailure::BadRuleTag);
-                }
-                let companion = self.walk_chain(call.root, &a.companion)?;
-                if companion.holder != call.caller {
-                    return Err(AuthFailure::BadLinkTag);
-                }
-                if verified_era > companion.expiry_era {
-                    return Err(AuthFailure::GrantExpired);
-                }
-                Some((a.rule, companion))
-            }
-        };
-        let mut discharges = Vec::with_capacity(call.evidence.discharges.len());
-        let mut seen_discharges = BTreeSet::new();
-        for d in &call.evidence.discharges {
-            let caveat_key = (d.token.verifier, d.token.caveat_id);
-            let zkml_attached = zkml_receipts.iter().find(|(k, _)| *k == caveat_key).map(|(_, r)| *r);
-            if let Some(reg) = self.zkml_caveats.get(&caveat_key) {
-                if d.zktls.is_some() {
-                    return Err(AuthFailure::BadOracleTranscript);
-                }
-                let receipt = zkml_attached.ok_or(AuthFailure::BadOracleTranscript)?;
-                use crate::zkml_oracle::{ZkMlOracleError, verify_zkml_discharge};
-                verify_zkml_discharge(
-                    &reg.caveat,
-                    &reg.layer,
-                    reg.nonlinear_graph.as_ref(),
-                    &d.token,
-                    &d.tag,
-                    receipt,
-                    |p, m, t| <&Digest50>::try_from(m).is_ok_and(|m| self.verify_tag(p, m, t)),
-                )
-                .map_err(|e| match e {
-                    ZkMlOracleError::BadVerifierTag => AuthFailure::BadDischargeTag,
-                    _ => AuthFailure::BadOracleTranscript,
-                })?;
-            } else if zkml_attached.is_some() {
-                return Err(AuthFailure::BadOracleTranscript);
-            } else {
-                match (
-                    self.zktls_caveats.get(&caveat_key),
-                    self.pqtlsn_caveats.get(&caveat_key),
-                    d.zktls.as_deref(),
-                ) {
-                    (None, None, None) => {
-                        if !self.verify_tag(d.token.verifier, &discharge_message(&d.token), &d.tag) {
-                            return Err(AuthFailure::BadDischargeTag);
-                        }
-                    }
-                    (
-                        Some(caveat),
-                        None,
-                        Some(crate::zktls_oracle::ZkTlsDischargeTranscript::Session(transcript)),
-                    ) => {
-                        use crate::zktls_oracle::{ZkTlsOracleError, verify_zktls_session_discharge};
-                        verify_zktls_session_discharge(caveat, &d.token, &d.tag, transcript, |p, m, t| {
-                            <&Digest50>::try_from(m).is_ok_and(|m| self.verify_tag(p, m, t))
-                        })
-                        .map_err(|e| match e {
-                            ZkTlsOracleError::BadNotaryTag => AuthFailure::BadDischargeTag,
-                            ZkTlsOracleError::CaveatMismatch | ZkTlsOracleError::Proof(_) => {
-                                AuthFailure::BadOracleTranscript
-                            }
-                        })?;
-                    }
-                    (
-                        None,
-                        Some(caveat),
-                        Some(crate::zktls_oracle::ZkTlsDischargeTranscript::PqTlsn(transcript)),
-                    ) => {
-                        use crate::zktls_oracle::{ZkTlsOracleError, verify_pqtlsn_discharge};
-                        verify_pqtlsn_discharge(caveat, &d.token, &d.tag, transcript, |p, m, t| {
-                            <&Digest50>::try_from(m).is_ok_and(|m| self.verify_tag(p, m, t))
-                        })
-                        .map_err(|e| match e {
-                            ZkTlsOracleError::BadNotaryTag => AuthFailure::BadDischargeTag,
-                            ZkTlsOracleError::CaveatMismatch | ZkTlsOracleError::Proof(_) => {
-                                AuthFailure::BadOracleTranscript
-                            }
-                        })?;
-                    }
-                    _ => return Err(AuthFailure::BadOracleTranscript),
-                }
-            }
-            if verified_era > d.token.expiry_era {
-                return Err(AuthFailure::DischargeExpired);
-            }
-            let key = d.token.key();
-            if self.consumed_discharges.contains(&key) || !seen_discharges.insert(key) {
-                return Err(AuthFailure::DischargeReplayed);
-            }
-            discharges.push(d.token);
-        }
         let target = (call.bushel_id, call.instance_id);
-        let call_digest = Some(call.action_digest());
+        let presentation = dregg_authmesh::Presentation {
+            caller: call.caller,
+            root: call.root,
+            target,
+            action: call.action_digest(),
+            authority: &call.authority,
+            evidence: &call.evidence,
+        };
+        let standing = HostStanding { host: self, zkml_receipts };
+        let mut ctx = self.verifier().context(&standing, &presentation, &message, expiry_eval_era)?;
         if call.caller != call.root
             && let Some(required) = self.delegated_oracles.get(&(call.root, target))
         {
             // Only verified tokens reach here. Carry these obligations into the ordinary
             // grant so the same acceptance path accounts for and consumes their nonces.
+            let call_digest = ctx.call_digest();
             for condition in required {
-                if !discharges.iter().any(|d| {
+                if !ctx.discharges().iter().any(|d| {
                     d.call_bind.is_some() && d.discharges(condition, call.caller, target, call_digest.as_ref())
                 }) {
                     return Err(AuthFailure::BadOracleTranscript);
                 }
-                if !grant.caveats.contains(condition) {
-                    grant.caveats.push(*condition);
-                }
+                ctx.require_caveat(*condition);
             }
         }
-        Ok((AuthCtx { caller: call.caller, grant, target, verified_era, amplifier, discharges, call_digest }, stale))
+        Ok((ctx, stale))
     }
 
-    /// The grant a delegation chain from `root` ends in: each link is tagged by the holder of
-    /// the grant before it and attenuates that grant (`chainValid`).
-    fn walk_chain(&self, root: PrincipalId, links: &[DelegationLink]) -> Result<AuthGrant, AuthFailure> {
-        let mut grant = AuthGrant::own(root);
-        for link in links {
-            if !self.verify_tag(grant.holder, &link_message(&grant, &link.grant), &link.tag) {
-                return Err(AuthFailure::BadLinkTag);
-            }
-            if !link.grant.attenuates(&grant) {
-                return Err(AuthFailure::NotAnAttenuation);
-            }
-            grant = link.grant.clone();
-        }
-        Ok(grant)
+    /// The Authmesh verifier of this host: its authenticator under its deployment id.
+    pub fn verifier(&self) -> dregg_authmesh::Verifier<'_, A> {
+        dregg_authmesh::Verifier { auth: &self.auth, host_id: &self.host_id }
     }
 
     /// Submit a call. Exactly one journal entry is appended, accepted or refused, unless the
@@ -3195,13 +2551,13 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
             Ok(v) => v,
             Err(f) => return refuse(self, call.caller, root_era, Refusal::Auth(f)),
         };
-        let era = ctx.verified_era;
+        let era = ctx.verified_era();
         if b != META_BUSHEL_ID && self.frozen_cell(b, i) {
-            return refuse(self, ctx.caller, era, Refusal::Migration(MigrationRefusal::Frozen));
+            return refuse(self, ctx.caller(), era, Refusal::Migration(MigrationRefusal::Frozen));
         }
         let target = (b, i);
         let used_discharges = ctx.used_discharge_keys(target);
-        let all_discharges_used = used_discharges.len() == ctx.discharges.len();
+        let all_discharges_used = used_discharges.len() == ctx.discharges().len();
         // Reject any accepted call carrying an unused or other-subject discharge token BEFORE
         // mutating host state or consuming discharges (`H-7` / `H21`).
         let ensure_discharges_used = |host: &mut Self| -> Option<Submitted> {
@@ -3212,7 +2568,7 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
                     bushel_id: b,
                     instance_id: i,
                     commit,
-                    caller: ctx.caller,
+                    caller: ctx.caller(),
                     era,
                     reason: Refusal::Auth(AuthFailure::UnusedOrForeignDischarge),
                 })))
@@ -3259,7 +2615,7 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
                     None
                 };
                 if let Some(reason) = reason {
-                    return refuse(self, ctx.caller, era, reason);
+                    return refuse(self, ctx.caller(), era, reason);
                 }
                 if let Some(sub) = ensure_discharges_used(self) {
                     return Ok(sub);
@@ -3271,15 +2627,15 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
             }
             HostOp::Meta(op) => {
                 let Some((ms, _)) = self.classes.get(&i).filter(|_| b == META_BUSHEL_ID) else {
-                    return refuse(self, ctx.caller, era, Refusal::Auth(AuthFailure::UnknownTarget));
+                    return refuse(self, ctx.caller(), era, Refusal::Auth(AuthFailure::UnknownTarget));
                 };
                 match meta_step_on(&self.floor, (META_BUSHEL_ID, i), &ctx, ms, op) {
-                    StepOutcome::Refused(r) => refuse(self, ctx.caller, era, Refusal::Meta(r)),
+                    StepOutcome::Refused(r) => refuse(self, ctx.caller(), era, Refusal::Meta(r)),
                     StepOutcome::Accepted(ms2) => {
                         if matches!(op, MetaOp::UpgradeVk { .. } | MetaOp::RatchetOptimize { .. })
                             && self.missing_agent_handler(i, &ms2.method_table).is_some()
                         {
-                            return refuse(self, ctx.caller, era, Refusal::Meta(MetaRefusal::PendingHandler));
+                            return refuse(self, ctx.caller(), era, Refusal::Meta(MetaRefusal::PendingHandler));
                         }
                         if let Some(sub) = ensure_discharges_used(self) {
                             return Ok(sub);
@@ -3299,13 +2655,13 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
                     || !self.classes.contains_key(&b)
                     || self.cell_occupied(b, i)
                 {
-                    return refuse(self, ctx.caller, era, Refusal::Auth(AuthFailure::UnknownTarget));
+                    return refuse(self, ctx.caller(), era, Refusal::Auth(AuthFailure::UnknownTarget));
                 }
                 if ctx.acts_for_self((b, i), TAB_ROLL_BIT) != p.payer || p.budget >= 1 << 63 {
-                    return refuse(self, ctx.caller, era, Refusal::Tab(TabRefusal::UnauthorizedCaller));
+                    return refuse(self, ctx.caller(), era, Refusal::Tab(TabRefusal::UnauthorizedCaller));
                 }
                 if !self.genesis_admits(b, i, None, &identity::tab_init_commit(p)) {
-                    return refuse(self, ctx.caller, era, Refusal::Auth(AuthFailure::GenesisMismatch));
+                    return refuse(self, ctx.caller(), era, Refusal::Auth(AuthFailure::GenesisMismatch));
                 }
                 if let Some(sub) = ensure_discharges_used(self) {
                     return Ok(sub);
@@ -3329,18 +2685,18 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
             HostOp::PeerExit { .. } => Err(HostError::WrongOp.into()),
             HostOp::Hold => {
                 let Some((ts, _)) = self.tabs.get(&(b, i)).copied() else {
-                    return refuse(self, ctx.caller, era, Refusal::Auth(AuthFailure::UnknownTarget));
+                    return refuse(self, ctx.caller(), era, Refusal::Auth(AuthFailure::UnknownTarget));
                 };
-                if !(ctx.caller == ts.payer || ctx.caller == ts.payee) {
-                    return refuse(self, ctx.caller, era, Refusal::Tab(TabRefusal::UnauthorizedCaller));
+                if !(ctx.caller() == ts.payer || ctx.caller() == ts.payee) {
+                    return refuse(self, ctx.caller(), era, Refusal::Tab(TabRefusal::UnauthorizedCaller));
                 }
                 if self.holds.contains_key(&(b, i)) {
-                    return refuse(self, ctx.caller, era, Refusal::OffSpine(OffSpineRefusal::HeldOffSpine));
+                    return refuse(self, ctx.caller(), era, Refusal::OffSpine(OffSpineRefusal::HeldOffSpine));
                 }
                 // Off-spine receipts commit only TabState. They cannot carry a PayWord
                 // anchor, just as PinPayword cannot change a held tab.
                 if self.paywords.contains_key(&(b, i)) {
-                    return refuse(self, ctx.caller, era, Refusal::Payword(PaywordRefusal::AlreadyPinned));
+                    return refuse(self, ctx.caller(), era, Refusal::Payword(PaywordRefusal::AlreadyPinned));
                 }
                 // The state is as it was at the next sequence number, so the call is good once.
                 // Record `era` so any contested exit evaluates expiry against hold initiation era.
@@ -3351,27 +2707,27 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
             }
             HostOp::Freeze { to } => {
                 let Some((ms, _)) = self.classes.get(&b).filter(|_| b != META_BUSHEL_ID) else {
-                    return refuse(self, ctx.caller, era, Refusal::Auth(AuthFailure::UnknownTarget));
+                    return refuse(self, ctx.caller(), era, Refusal::Auth(AuthFailure::UnknownTarget));
                 };
                 let tab_opt = self.tabs.get(&(b, i)).copied();
                 let is_known_cell = tab_opt.is_some()
                     || self.class_instances.contains_key(&(b, i))
                     || self.agents.contains((b, i));
                 if !is_known_cell {
-                    return refuse(self, ctx.caller, era, Refusal::Auth(AuthFailure::UnknownTarget));
+                    return refuse(self, ctx.caller(), era, Refusal::Auth(AuthFailure::UnknownTarget));
                 }
                 let acting = ctx.acts_for_self((b, i), META_MIGRATE_BIT);
                 let authorized = acting == ms.controller || tab_opt.is_some_and(|(ts, _)| acting == ts.payer);
                 if !authorized {
-                    return refuse(self, ctx.caller, era, Refusal::Meta(MetaRefusal::UnauthorizedCaller));
+                    return refuse(self, ctx.caller(), era, Refusal::Meta(MetaRefusal::UnauthorizedCaller));
                 }
                 // CellSnapshot cannot carry live agent reservations or PayWord state.
                 // Keep those cells local until the target can restore the complete state.
                 if self.agents.contains((b, i)) || self.paywords.contains_key(&(b, i)) {
-                    return refuse(self, ctx.caller, era, Refusal::Migration(MigrationRefusal::SnapshotMismatch));
+                    return refuse(self, ctx.caller(), era, Refusal::Migration(MigrationRefusal::SnapshotMismatch));
                 }
                 if seq == u64::MAX || self.anchor_epoch(b, i) == u64::MAX {
-                    return refuse(self, ctx.caller, era, Refusal::Migration(MigrationRefusal::StaleEpoch));
+                    return refuse(self, ctx.caller(), era, Refusal::Migration(MigrationRefusal::StaleEpoch));
                 }
                 let dom = self.cell_domain(b, i);
                 if let Some((ts, tseq)) = tab_opt {
@@ -3388,22 +2744,22 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
             }
             HostOp::MigrateCell { to } => {
                 let Some((ms, _)) = self.classes.get(&b).filter(|_| b != META_BUSHEL_ID) else {
-                    return refuse(self, ctx.caller, era, Refusal::Auth(AuthFailure::UnknownTarget));
+                    return refuse(self, ctx.caller(), era, Refusal::Auth(AuthFailure::UnknownTarget));
                 };
                 let tab_opt = self.tabs.get(&(b, i)).copied();
                 let is_known_cell = tab_opt.is_some()
                     || self.class_instances.contains_key(&(b, i))
                     || self.agents.contains((b, i));
                 if !is_known_cell {
-                    return refuse(self, ctx.caller, era, Refusal::Auth(AuthFailure::UnknownTarget));
+                    return refuse(self, ctx.caller(), era, Refusal::Auth(AuthFailure::UnknownTarget));
                 }
                 let acting = ctx.acts_for_self((b, i), META_MIGRATE_BIT);
                 let authorized = acting == ms.controller || tab_opt.is_some_and(|(ts, _)| acting == ts.payer);
                 if !authorized {
-                    return refuse(self, ctx.caller, era, Refusal::Meta(MetaRefusal::UnauthorizedCaller));
+                    return refuse(self, ctx.caller(), era, Refusal::Meta(MetaRefusal::UnauthorizedCaller));
                 }
                 let Some(next_seq) = seq.checked_add(1) else {
-                    return refuse(self, ctx.caller, era, Refusal::Migration(MigrationRefusal::StaleEpoch));
+                    return refuse(self, ctx.caller(), era, Refusal::Migration(MigrationRefusal::StaleEpoch));
                 };
                 if let Some((ts, _)) = tab_opt {
                     self.tabs.insert((b, i), (ts, next_seq));
@@ -3421,26 +2777,26 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
             }
             HostOp::PinPayword(p) => {
                 let Some((ts, _)) = self.tabs.get(&(b, i)).copied() else {
-                    return refuse(self, ctx.caller, era, Refusal::Auth(AuthFailure::UnknownTarget));
+                    return refuse(self, ctx.caller(), era, Refusal::Auth(AuthFailure::UnknownTarget));
                 };
                 if self.holds.contains_key(&(b, i)) {
-                    return refuse(self, ctx.caller, era, Refusal::OffSpine(OffSpineRefusal::HeldOffSpine));
+                    return refuse(self, ctx.caller(), era, Refusal::OffSpine(OffSpineRefusal::HeldOffSpine));
                 }
                 if ctx.acts_for_self((b, i), TAB_ROLL_BIT) != ts.payer {
-                    return refuse(self, ctx.caller, era, Refusal::Tab(TabRefusal::UnauthorizedCaller));
+                    return refuse(self, ctx.caller(), era, Refusal::Tab(TabRefusal::UnauthorizedCaller));
                 }
                 if ts.closed != 0 {
-                    return refuse(self, ctx.caller, era, Refusal::Payword(PaywordRefusal::AlreadyClosed));
+                    return refuse(self, ctx.caller(), era, Refusal::Payword(PaywordRefusal::AlreadyClosed));
                 }
                 if self.paywords.contains_key(&(b, i)) {
-                    return refuse(self, ctx.caller, era, Refusal::Payword(PaywordRefusal::AlreadyPinned));
+                    return refuse(self, ctx.caller(), era, Refusal::Payword(PaywordRefusal::AlreadyPinned));
                 }
                 let total_cost = u64::from(p.max_ticks).checked_mul(p.fee_per_tick);
                 let fits_budget = total_cost
                     .and_then(|c| ts.settled.checked_add(c))
                     .is_some_and(|end| end <= ts.budget);
                 if p.chain_id != bushel_tab_chain_id(&self.host_id, b, i, &p.payword_id, &p.allowance_id, ts.payer, p.worker) {
-                    return refuse(self, ctx.caller, era, Refusal::Payword(PaywordRefusal::ForeignChainId));
+                    return refuse(self, ctx.caller(), era, Refusal::Payword(PaywordRefusal::ForeignChainId));
                 }
                 if p.payword_id == [0u8; 32]
                     || p.allowance_id == [0u8; 32]
@@ -3452,7 +2808,7 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
                     || p.worker != ts.payee
                     || !fits_budget
                 {
-                    return refuse(self, ctx.caller, era, Refusal::Payword(PaywordRefusal::InvalidParams));
+                    return refuse(self, ctx.caller(), era, Refusal::Payword(PaywordRefusal::InvalidParams));
                 }
                 let anchor = TabPaywordAnchor {
                     payword_id: p.payword_id,
@@ -3475,7 +2831,7 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
                 if let Some(sub) = ensure_discharges_used(self) {
                     return Ok(sub);
                 }
-                let payee = PaywordPayee::Caller(ctx.caller);
+                let payee = PaywordPayee::Caller(ctx.caller());
                 match self.apply_payword_voucher_inner(b, i, payee, voucher_bytes, stale, domain)? {
                     Ok(sub) => {
                         for key in &used_discharges {
@@ -3483,19 +2839,19 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
                         }
                         Ok(sub)
                     }
-                    Err(reason) => refuse(self, ctx.caller, era, reason),
+                    Err(reason) => refuse(self, ctx.caller(), era, reason),
                 }
             }
             HostOp::Tab(op) => {
                 let Some((ts, _)) = self.tabs.get(&(b, i)).copied() else {
-                    return refuse(self, ctx.caller, era, Refusal::Auth(AuthFailure::UnknownTarget));
+                    return refuse(self, ctx.caller(), era, Refusal::Auth(AuthFailure::UnknownTarget));
                 };
                 if self.holds.contains_key(&(b, i)) && !matches!(op, TabOp::Expire) {
-                    return refuse(self, ctx.caller, era, Refusal::OffSpine(OffSpineRefusal::HeldOffSpine));
+                    return refuse(self, ctx.caller(), era, Refusal::OffSpine(OffSpineRefusal::HeldOffSpine));
                 }
                 let outcome = self.checked_tab_step_on((b, i), &ctx, &ts, op)?;
                 match outcome {
-                    StepOutcome::Refused(r) => refuse(self, ctx.caller, era, Refusal::Tab(r)),
+                    StepOutcome::Refused(r) => refuse(self, ctx.caller(), era, Refusal::Tab(r)),
                     StepOutcome::Accepted((s2, deltas)) => {
                         if let Some(sub) = ensure_discharges_used(self) {
                             return Ok(sub);
@@ -3670,14 +3026,9 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
             expiry_era: u64::MAX,
             caveats: Vec::new(),
         };
-        let synth_ctx = AuthCtx {
-            caller: anchor.worker,
-            grant: synth_grant,
-            target: (b, i),
-            verified_era: self.anchor.root_era,
-            amplifier: None,
-            discharges: Vec::new(),
-            call_digest: None,
+        // `new_settled` fits a word and the grant never expires, so the context exists.
+        let Some(synth_ctx) = AuthCtx::of_grant(synth_grant, (b, i), self.anchor.root_era) else {
+            return Ok(Err(Refusal::Payword(PaywordRefusal::BudgetExceeded)));
         };
         let op = TabOp::Settle { tick: new_settled };
         match self.checked_tab_step_on((b, i), &synth_ctx, &ts, &op)? {
@@ -3714,7 +3065,7 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
 /// anchor when its caller is outside the escrow's two parties or the operation reads the
 /// verified era.
 pub fn tab_needs_anchor(ctx: &AuthCtx, s: &TabState, op: &TabOp) -> bool {
-    !(ctx.caller == s.payer || ctx.caller == s.payee) || matches!(op, TabOp::Expire)
+    !(ctx.caller() == s.payer || ctx.caller() == s.payee) || matches!(op, TabOp::Expire)
 }
 
 /// Why an off-spine step, a settlement or an exit was refused.
@@ -4859,7 +4210,7 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
                 }
                 Err(f) => return Ok(self.refused(b, i, commit, caller, Refusal::Auth(f))),
             };
-            for d in &ctx.discharges {
+            for d in ctx.discharges() {
                 if !pending_discharges.insert(d.key()) {
                     return Ok(self.refused(b, i, commit, caller, Refusal::Auth(AuthFailure::DischargeReplayed)));
                 }
@@ -7534,12 +6885,12 @@ mod tests {
         use StepOutcome::{Accepted, Refused};
         let open = |bit| ctx.acts_for(bit) == s.payer;
         match *op {
-            TabOp::Settle { .. } if !(ctx.caller == s.payee && open(TAB_SETTLE_BIT)) => Refused(TabRefusal::UnauthorizedCaller),
+            TabOp::Settle { .. } if !(ctx.caller() == s.payee && open(TAB_SETTLE_BIT)) => Refused(TabRefusal::UnauthorizedCaller),
             TabOp::Roll { .. } if !open(TAB_ROLL_BIT) => Refused(TabRefusal::UnauthorizedCaller),
             TabOp::Expire if !open(TAB_EXPIRE_BIT) => Refused(TabRefusal::UnauthorizedCaller),
             _ if s.closed != 0 => Refused(TabRefusal::AlreadyClosed),
             TabOp::Settle { tick } if s.settled >= tick => Refused(TabRefusal::StaleTick),
-            TabOp::Settle { tick } if !(tick <= s.budget && ctx.grant.offset <= s.settled && tick <= ctx.slice_end()) => {
+            TabOp::Settle { tick } if !(tick <= s.budget && ctx.grant().offset <= s.settled && tick <= ctx.slice_end()) => {
                 Refused(TabRefusal::BudgetExceeded)
             }
             TabOp::Settle { tick } => Accepted((
@@ -7548,7 +6899,7 @@ mod tests {
             )),
             TabOp::Roll { new_expiry } if s.expiry > new_expiry => Refused(TabRefusal::ExpiryRegress),
             TabOp::Roll { new_expiry } => Accepted((TabState { expiry: new_expiry, ..*s }, Vec::new())),
-            TabOp::Expire if !(s.expiry <= ctx.verified_era && s.grace <= ctx.verified_era.wrapping_sub(s.expiry)) => {
+            TabOp::Expire if !(s.expiry <= ctx.verified_era() && s.grace <= ctx.verified_era().wrapping_sub(s.expiry)) => {
                 Refused(TabRefusal::GraceNotElapsed)
             }
             TabOp::Expire => Accepted((
@@ -7565,14 +6916,9 @@ mod tests {
     #[test]
     fn lean_emitted_tab_step_matches_the_retired_transcription_and_the_proving_circuit() {
         let proving = TabCircuit::default_pinned().unwrap();
-        let ctx = |caller: PrincipalId, root: PrincipalId, ops_mask: u64, offset: u64, cap: u64, era: u64| AuthCtx {
-            caller,
-            grant: AuthGrant { root, holder: caller, scope: GrantScope::Object(TAB_BUSHEL, 1), ops_mask, offset, cap, expiry_era: u64::MAX, caveats: Vec::new() },
-            target: (TAB_BUSHEL, 1),
-            verified_era: era,
-            amplifier: None,
-            discharges: Vec::new(),
-            call_digest: None,
+        let ctx = |caller: PrincipalId, root: PrincipalId, ops_mask: u64, offset: u64, cap: u64, era: u64| {
+            let grant = AuthGrant { root, holder: caller, scope: GrantScope::Object(TAB_BUSHEL, 1), ops_mask, offset, cap, expiry_era: u64::MAX, caveats: Vec::new() };
+            AuthCtx::of_grant(grant, (TAB_BUSHEL, 1), era).unwrap()
         };
         let ctxs = [
             ctx(PAYEE, PAYER, 1 << TAB_SETTLE_BIT, 0, 500, 0),
@@ -7796,7 +7142,7 @@ mod tests {
                 call_bind: None,
                 expiry_era,
             };
-            SignedDischarge { token, tag: local_tag(& k,tagger, &discharge_message(&token)).unwrap(), zktls: None }
+            SignedDischarge { token, tag: local_tag(& k,tagger, &discharge_message(&token)).unwrap(), transcript: None }
         };
         let settle = |discharges: Vec<SignedDischarge>| {
             let evidence = CallEvidence { amplifier: None, discharges };
@@ -7888,7 +7234,7 @@ mod tests {
         };
         let notarised = |nonce: u64, t: &ZkTlsSessionTranscript| {
             let message = zktls_session_discharge_message(&token(nonce), &t.wire_commitment());
-            SignedDischarge { token: token(nonce), tag: local_tag(& k,ADMIN, &message).unwrap(), zktls: Some(Box::new(ZkTlsDischargeTranscript::Session(t.clone()))) }
+            SignedDischarge { token: token(nonce), tag: local_tag(& k,ADMIN, &message).unwrap(), transcript: Some(Box::new(ZkTlsDischargeTranscript::Session(t.clone()))) }
         };
         let settle = |discharges: Vec<SignedDischarge>| {
             let evidence = CallEvidence { amplifier: None, discharges };
@@ -7899,7 +7245,7 @@ mod tests {
         let bad_transcript = Some(Refusal::Auth(AuthFailure::BadOracleTranscript));
 
         // The notary's bare word, a self-vouched transcript, and a legacy free-key exchange do not suffice.
-        let plain = SignedDischarge { token: token(1), tag: local_tag(& k,ADMIN, &discharge_message(&token(1))).unwrap(), zktls: None };
+        let plain = SignedDischarge { token: token(1), tag: local_tag(& k,ADMIN, &discharge_message(&token(1))).unwrap(), transcript: None };
         assert_eq!(refused(&mut h, plain), bad_transcript);        let self_vouched = SignedDischarge {
             tag: local_tag(
                 & k,PAYEE, &zktls_session_discharge_message(&token(2), &honest.wire_commitment())).unwrap(),
@@ -7920,7 +7266,7 @@ mod tests {
             .attestation
             .transcript
             .response_digest[0] ^= 1;
-        let swapped_record = SignedDischarge { zktls: Some(Box::new(ZkTlsDischargeTranscript::Session(
+        let swapped_record = SignedDischarge { transcript: Some(Box::new(ZkTlsDischargeTranscript::Session(
                 another_commitment))), ..notarised(5, &honest) };
         assert_eq!(refused(&mut h, swapped_record), Some(Refusal::Auth(AuthFailure::BadDischargeTag)));
 
@@ -7951,7 +7297,7 @@ mod tests {
             )
             .unwrap(),
             token: wrong_token,
-            zktls: Some(Box::new(ZkTlsDischargeTranscript::Session(honest.clone()))),
+            transcript: Some(Box::new(ZkTlsDischargeTranscript::Session(honest.clone()))),
         };
         let wrong_call = signed_with(
             &k,
@@ -7979,7 +7325,7 @@ mod tests {
                 ADMIN,
                 &zktls_session_discharge_message(&token(7), &honest.wire_commitment()))
             .unwrap(),
-            zktls: Some(Box::new(ZkTlsDischargeTranscript::Legacy(legacy))),
+            transcript: Some(Box::new(ZkTlsDischargeTranscript::Legacy(legacy))),
         };
         assert_eq!(refused(&mut h, legacy), bad_transcript);
         assert_eq!(h.tab(TAB_BUSHEL, 1).unwrap().settled, 0);
@@ -8001,7 +7347,7 @@ mod tests {
         let stray = DischargeToken { caveat_id: 77, ..token(9) };
         let stray = SignedDischarge { tag: local_tag(
                 & k,ADMIN, &zktls_session_discharge_message(&stray, &honest.wire_commitment())).unwrap(),
-            token: stray, zktls: Some(Box::new(ZkTlsDischargeTranscript::Session(honest))) };
+            token: stray, transcript: Some(Box::new(ZkTlsDischargeTranscript::Session(honest))) };
         let evidence = CallEvidence { amplifier: None, discharges: vec![stray] };
         let c = signed_with(&k, PAYEE, PAYER, vec![link(&k, &own, grant.clone())], evidence, (TAB_BUSHEL, 1), 2, HostOp::Tab(TabOp::Settle { tick: 6 }));
         assert_eq!(h.submit(&c).unwrap().refusal(), bad_transcript);
@@ -8051,7 +7397,7 @@ mod tests {
             SignedDischarge {
                 token: token(nonce),
                 tag: local_tag(&k, ADMIN, &msg).unwrap(),
-                zktls: Some(Box::new(ZkTlsDischargeTranscript::PqTlsn(t.clone()))),
+                transcript: Some(Box::new(ZkTlsDischargeTranscript::PqTlsn(t.clone()))),
             }
         };
         let settle = |discharges: Vec<SignedDischarge>| {
@@ -8147,7 +7493,7 @@ mod tests {
                 call_bind,
                 expiry_era: 20,
             };
-            SignedDischarge { token, tag: local_tag(& k,ADMIN, &discharge_message(&token)).unwrap(), zktls: None }
+            SignedDischarge { token, tag: local_tag(& k,ADMIN, &discharge_message(&token)).unwrap(), transcript: None }
         };
         let settle_on = |inst: InstanceId, seq: u64, tick: u64, discharges: Vec<SignedDischarge>| {
             signed_with(
@@ -8563,15 +7909,7 @@ mod tests {
     }
 
     fn payee_ctx(cap: u64) -> AuthCtx {
-        AuthCtx {
-            caller: PAYEE,
-            grant: payee_grant(1 << TAB_SETTLE_BIT, 0, cap),
-            target: (TAB_BUSHEL, 1),
-            verified_era: 0,
-            amplifier: None,
-            discharges: Vec::new(),
-            call_digest: None,
-        }
+        AuthCtx::of_grant(payee_grant(1 << TAB_SETTLE_BIT, 0, cap), (TAB_BUSHEL, 1), 0).unwrap()
     }
 
     fn open_tab_state() -> TabState {
@@ -10207,7 +9545,7 @@ mod tests {
         let victim_signed = SignedDischarge {
             token: victim_tok,
             tag: local_tag(&k, ADMIN, &discharge_message(&victim_tok)).unwrap(),
-            zktls: None,
+            transcript: None,
         };
         // Attacker (PAYER, holding a caveat-free self-grant!) attaches the victim's valid token
         // to an otherwise-accepted self-call (OpenTab on instance 2) trying to burn nonce 7777!
