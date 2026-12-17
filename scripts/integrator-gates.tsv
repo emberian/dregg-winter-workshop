@@ -189,3 +189,4 @@ mesh-agent	dreggference-node	lib	-	market_authority:: worker_discovery::full_pas
 mesh-agent	dreggference-sdk	example:service_network	-	grant	light	-	-
 certcall-receipt	panzk-zktls	test:witnessed_call_receipt	-	witnessed_call_receipt_verifies_and_its_records_reproduce_the_signed_commitments other_seat_pins_are_not_accepted	light	-	-
 certcall-receipt	panzk-zktls	test:witnessed_call_receipt	-	a_changed_response_record_byte_no_longer_matches_the_signed_commitment	light	-	-
+hashco	dsig-slab	test:slab_arx_circuit	-	-	light	-	-
