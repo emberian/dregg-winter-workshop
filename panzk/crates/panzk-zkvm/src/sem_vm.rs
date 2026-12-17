@@ -4607,12 +4607,14 @@ impl SemVmProgram {
         }
         if let (Some(co), Some(p)) = (&arena_link, &inner.arena_link) {
             sv.run_co("arena_link", co, p, t)?;
+            crate::transparent_child::run_link_shape(|| co.transparent_shape(layout));
         }
         if let (Some(lh), Some(kp)) = (shape.hash_log_instances, &inner.keccak) {
             sv.run_co("keccak", &self.sponge_co(layout, lh)?, kp, t)?;
         }
         if let (Some(co), Some(p)) = (&hash_link, &inner.hash_link) {
             sv.run_co("hash_link", co, p, t)?;
+            crate::transparent_child::run_link_shape(|| co.transparent_shape(layout));
         }
         if let (Some(lm), Some(p)) = (shape.intmul_log_n, &inner.intmul) {
             let mul_co = IntMulCo::new(layout, "intmul", IntMulMode::General { log_n: lm })
@@ -4620,8 +4622,10 @@ impl SemVmProgram {
             sv.run_co("intmul", &mul_co, p, t)?;
         }
         sv.run_co("exec_link", &exec_co, &inner.exec_link, t)?;
+        crate::transparent_child::run_link_shape(|| exec_co.transparent_shape(layout));
         for (co, p) in wide_cos.iter().zip(&inner.wide_exec_links) {
             sv.run_co("wide_exec_link", co, p, t)?;
+            crate::transparent_child::run_link_shape(|| co.transparent_shape(layout));
         }
         if let (Some(co), Some(p)) = (&adjacent_co, &inner.adjacent) {
             sv.run_co("adjacent_link", co, p, t)?;
