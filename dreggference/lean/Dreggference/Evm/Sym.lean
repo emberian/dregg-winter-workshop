@@ -437,7 +437,7 @@ def plainStep (cfg : Cfg) (σ : SymState) (op : PlainOp) : Option ((Tree → Tre
     | none, none, none => none
 
 /-- Lift from a symbolic state. `getOp` is the code's decoder and `jumpOk` accepts only valid jump
-destinations (`Code.Reads`). `none` when the fuel runs out
+destinations (`Reads`). `none` when the fuel runs out
 or an instruction is outside what is lifted: a message call, a creation, a copy, a jump whose
 target is not a literal, a memory range that is not whole words at a fixed offset. -/
 def exec (cfg : Cfg) (getOp : Nat → Option Op) (jumpOk : Nat → Bool) :
