@@ -930,7 +930,7 @@ impl Group {
         let mut sq = vec![BinExt::ZERO; rows];
         for ((p, b), mut pw) in self.plan.prods.iter().zip(bw).zip(bases) {
             for i in 0..p.b.bits {
-                let col = &mut leaves[leaf_slot(p.col + i, kb) << log_n..][..rows];
+                let col = &mut leaves[(p.col + i) << log_n..][..rows];
                 let word = &b[i / 64];
                 par::for_each_chunk_mut(col, 1 << 10, |at, part| {
                     for (r, leaf) in part.iter_mut().enumerate() {
@@ -1479,13 +1479,6 @@ fn dot_par(a: &[BinExt], b: &[BinExt]) -> BinExt {
     )
 }
 
-/// Where leaf `s` of a row sits among the `2^k` leaf columns of a tree, and back: the bits of `s`
-/// reversed, so that the lowest bit of `s`, the one the first level multiplies over, is the
-/// highest.
-fn leaf_slot(s: usize, k: usize) -> usize {
-    s.reverse_bits() >> (usize::BITS as usize - k)
-}
-
 /// `a[y] * b[y]`.
 fn mul_par(a: &[BinExt], b: &[BinExt]) -> Vec<BinExt> {
     par::fill_vec(a.len(), BinExt::ZERO, GRAIN, |off, chunk| mul_slice(&a[off..off + chunk.len()], &b[off..off + chunk.len()], chunk))
@@ -1517,10 +1510,12 @@ fn fold_par(src: &[BinExt], r: BinExt) -> Vec<BinExt> {
 
 /// The product tree with `k` levels over `leaves`, and its roots, one per row.
 ///
-/// A level's nodes are stored with the row in the low index bits and the leaf-slot bits above
-/// it, reversed ([`leaf_slot`]): the node above `v[y]` and `v[y + half]` is their product at `y`
-/// of the next level. So a level multiplies its two contiguous halves, and its sum-check binds
-/// the row variables first.
+/// A level's nodes are stored with the row in the low index bits and the leaf slot above it
+/// (leaf `s` of row `x` at `x + 2^n s`): the node above `v[y]` and `v[y + half]` is their product
+/// at `y` of the next level. So a level multiplies its two contiguous halves, the leaves pair
+/// over the highest slot bit and the roots' layer over the lowest, and its sum-check binds the
+/// row variables first. A leaf point is the rows' coordinates followed by the slot's, lowest bit
+/// first (`Dsig.Spine.IntMulSound.lay`).
 fn build_tree(leaves: Vec<BinExt>, k: usize) -> (Vec<Vec<BinExt>>, Vec<BinExt>) {
     let mut levels = Vec::with_capacity(k);
     let mut cur = leaves;
@@ -1550,8 +1545,7 @@ pub struct BatchGkrProof {
 }
 
 /// A tree's result of [`prove_batch`]: its leaf point, and its leaf level at the point's first
-/// `n` coordinates (the rows), one value per leaf column in the layout of [`build_tree`] (column
-/// `s` of a row at [`leaf_slot`]`(s, k)`).
+/// `n` coordinates (the rows), one value per leaf slot.
 struct BatchLeaf {
     point: Vec<BinExt>,
     columns: Vec<BinExt>,
@@ -1783,12 +1777,6 @@ fn prove_batch(
         layers.push(BatchLayer { rounds, children: pairs });
     }
     (BatchGkrProof { layers }, leaves.into_iter().map(|leaf| leaf.expect("every tree has a level")).collect())
-}
-
-/// The leaf-slot coordinates of a tree's leaf point, from the lowest bit of the slot: what
-/// follows the `n` coordinates of the roots' point.
-fn slot_point(leaf_point: &[BinExt], n: usize) -> Vec<BinExt> {
-    leaf_point[n..].iter().rev().copied().collect()
 }
 
 /// The verifier of [`prove_batch`] in the mode of `a`, for trees of `depths` levels: one product
@@ -2277,7 +2265,7 @@ impl Coprocessor for IntMulCo {
             for (p, pp) in grp.plan.prods.iter().enumerate() {
                 let aw = &opnd[r0 + 2 * p];
                 let a_cols: Vec<FixedCol<'_>> = (0..pp.a.bits)
-                    .map(|s| FixedCol { col: leaf_slot(s, pp.ka), word: &aw[s / 64], bit: s % 64, constant: base_consts[p][s] })
+                    .map(|s| FixedCol { col: s, word: &aw[s / 64], bit: s % 64, constant: base_consts[p][s] })
                     .collect();
                 let (levels, root) = build_tree(fixed_leaves(rows, pp.ka, &a_cols), pp.ka);
                 base_trees.push(levels);
@@ -2294,7 +2282,7 @@ impl Coprocessor for IntMulCo {
                 .flat_map(|(j, l)| {
                     let cw = &opnd[lin0 + j];
                     let consts = &lin_consts[j];
-                    (0..l.run.bits).map(move |s| FixedCol { col: leaf_slot(l.leaf + s, kc), word: &cw[s / 64], bit: s % 64, constant: consts[s] })
+                    (0..l.run.bits).map(move |s| FixedCol { col: l.leaf + s, word: &cw[s / 64], bit: s % 64, constant: consts[s] })
                 })
                 .collect();
             let (mut c_levels, c_root) = build_tree(fixed_leaves(rows, kc, &c_cols), kc);
@@ -2343,7 +2331,7 @@ impl Coprocessor for IntMulCo {
                 let c = grp.col0 + i;
                 let qc = read_ext(&mask_words[MASK_COL_WORDS * c..]);
                 q.push(qc);
-                s_hat.push(cols[leaf_slot(i, grp.plan.kb)] ^ qc);
+                s_hat.push(cols[i] ^ qc);
             }
         }
         let columns = tx.send_public(LABEL_COLUMNS, &s_hat);
@@ -2409,9 +2397,9 @@ impl Coprocessor for IntMulCo {
         let span = crate::slab::Span::now();
         let eta = tx.draw_challenge();
         let eta_pows = powers(eta, 2 * kk + 2 * gg + 1);
-        let eq_rho_a: Vec<Vec<BinExt>> = leaves1.iter().map(|leaf| eq_table(&slot_point(&leaf.point, n))).collect();
-        let eq_rho_c: Vec<Vec<BinExt>> = (0..gg).map(|g| eq_table(&slot_point(&leaves0[2 * g + 1].point, n))).collect();
-        let eq_rho_v: Vec<Vec<BinExt>> = (0..gg).map(|g| eq_table(&slot_point(&leaves0[2 * g].point, n))).collect();
+        let eq_rho_a: Vec<Vec<BinExt>> = leaves1.iter().map(|leaf| eq_table(&leaf.point[n..])).collect();
+        let eq_rho_c: Vec<Vec<BinExt>> = (0..gg).map(|g| eq_table(&leaves0[2 * g + 1].point[n..])).collect();
+        let eq_rho_v: Vec<Vec<BinExt>> = (0..gg).map(|g| eq_table(&leaves0[2 * g].point[n..])).collect();
         let scalars = self.mask_scalars(&eq_rho_v, &eq_gamma, &eta_pows);
         let mut wv: Vec<BinExt> = self.run_coefs(&eq_rho_a, &eq_rho_c, &w_cols, &eta_pows).concat();
         let run_words = wv.len() / 64;
@@ -2563,7 +2551,7 @@ impl Coprocessor for IntMulCo {
         let leaves0 = verify_batch(a, &d0, r0, claims0, &proof.trees, LABEL_TREES_ROUND, LABEL_TREES_CHILDREN, t)
             .ok_or(IntMulError::RootTrees)?;
         t.absorb_ext(LABEL_COLUMNS, &proof.columns);
-        let eq_rho_v: Vec<Vec<BinExt>> = (0..gg).map(|g| eq_table(&slot_point(&leaves0[2 * g].0, n))).collect();
+        let eq_rho_v: Vec<Vec<BinExt>> = (0..gg).map(|g| eq_table(&leaves0[2 * g].0[n..])).collect();
         let interp: Vec<A::V> = self
             .groups
             .iter()
@@ -2632,8 +2620,8 @@ impl Coprocessor for IntMulCo {
         target = target + q_gamma * eta_pows[2 * kk + 2 * gg];
         let (theta, f_bits) =
             hidden::verify_quad_rounds(a, t, LABEL_BITS, target, &proof.bit_rounds, BIT_VARS).ok_or(IntMulError::ProofShape)?;
-        let eq_rho_a: Vec<Vec<BinExt>> = leaves1.iter().map(|(p, _)| eq_table(&slot_point(p, n))).collect();
-        let eq_rho_c: Vec<Vec<BinExt>> = (0..gg).map(|g| eq_table(&slot_point(&leaves0[2 * g + 1].0, n))).collect();
+        let eq_rho_a: Vec<Vec<BinExt>> = leaves1.iter().map(|(p, _)| eq_table(&p[n..])).collect();
+        let eq_rho_c: Vec<Vec<BinExt>> = (0..gg).map(|g| eq_table(&leaves0[2 * g + 1].0[n..])).collect();
         let eq_theta = eq_table(&theta);
         let wb: Vec<BinExt> = self
             .run_coefs(&eq_rho_a, &eq_rho_c, &w_cols, &eta_pows)
