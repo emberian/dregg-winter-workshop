@@ -10,16 +10,9 @@ A buyer might value independently checked work or freeing a scarce local
 resource. Neither a battery saving nor a smaller memory requirement has
 been demonstrated.
 
-## Reproduce the comparison offline
+## Inputs to the comparison
 
-```sh
-scripts/compute-crossover
-scripts/compute-crossover --tokens 64 --cache hbox
-scripts/compute-crossover --tokens 4 --up 10 --down 100 --rtt-ms 20
-scripts/compute-crossover --tokens 5 --local-ms 133 --setup-s 0
-```
-
-The defaults use a historical [persvati local control](compute-log.md)
+The comparison used a historical [persvati local control](compute-log.md)
 of 206 ms for the 11751 → 13 continuation. Another control took 133 ms.
 These are single steps under different loads. The five-token comparison
 extrapolates a constant local time. The [private WebSocket runs](confidential-operator.md#checks)
@@ -27,7 +20,7 @@ took 29.63 s for two paid tokens and 76.4 s for five, or 14.82 and
 15.28 s per paid token. The latter included independent replay, an hbox
 buyer, a persvati Vulkan worker and two leases. These observations used
 synthetic funding. They give context across different builds and hosts.
-They cannot establish a paired slowdown. The calculator keeps them
+They cannot establish a paired slowdown. The comparison keeps them
 separate from hypothetical link and preparation costs.
 
 ## What even a free GPU cannot remove
@@ -73,7 +66,7 @@ lamports is `4 N + ceil(N / 4) × deposit_fee + initial_vault_rent`.
 Fees and rent default to zero for a service-only comparison. Supply
 `--deposit-fee` and `--vault-rent` explicitly. Token five adds a second
 deposit. An interrupted run can earn partial ticks without delivering
-another token. The calculator assumes completion. The private Pool5
+another token. The comparison assumes completion. The private Pool5
 auction's eight fixture units per token have no implied exchange rate.
 
 A useful next experiment is to run the same IDs and decoder locally and

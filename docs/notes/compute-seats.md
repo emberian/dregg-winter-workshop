@@ -35,17 +35,11 @@ a spend.
 The parent hbox build ran the private purchase tests including
 `one_seat_survives_loss_and_rejects_double_booking`. This test uses the
 SDK's signed bids, reservations, PayWords and actual signer dispatch.
-It supplies no live funds or worker inference. To repeat with a locked
-Cargo build and compare the aggregate trace to the independent seat
-model, use a private output directory on a workshop host.
+It supplies no live funds or worker inference.
 
 ```bash
-set -euo pipefail
-umask 077
-log=$(mktemp)
-swarm-build cargo test --locked -j2 -p dreggference-sdk --example private_purchase \
-    one_seat_survives_loss_and_rejects_double_booking -- --nocapture --test-threads=1 >"$log" 2>&1
-sed -n 's/.*\({"case":"one-seat".*}\)$/\1/p' "$log" | scripts/compute-exit-model --trace -
+cargo test --locked -j4 -p dreggference-sdk --example private_purchase \
+    one_seat_survives_loss_and_rejects_double_booking -- --test-threads=1
 ```
 
 ## Capacity, activation and release

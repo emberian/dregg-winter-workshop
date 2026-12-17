@@ -6,16 +6,11 @@ At 20 ms propagation RTT the modeled saving is 1.80 s per lease. A full
 96-request window buys another 100 ms. The gain at 0.5 ms RTT is only
 45 ms per lease. Choose based on the path between buyer and worker.
 
-## Reproduce the estimate
+## How the estimate was made
 
-```sh
-scripts/compute-floor --test
-scripts/compute-floor --tokens 5 --rtt-ms 20 --up-mbps 100 --down-mbps 100 --window 16
-```
-
-The script reads the [operator's C++ byte counts](confidential-operator.md#checks),
-fits fixed and marginal costs to the one- and two-token leases, and
-checks all three predictions against the four-token trace. The recorded
+The estimate read the [operator's C++ byte counts](confidential-operator.md#checks),
+fitted fixed and marginal costs to the one- and two-token leases, and
+checked all three predictions against the four-token trace. The recorded
 five-token private run took 76.4 s with encrypted Vulkan execution and
 fixture funding. Its propagation RTT and bandwidth were not measured.
 These are sensitivity calculations for the native buyer at f6591264d,
@@ -45,10 +40,10 @@ without any measured speedup or claim about that run's bottleneck.
 
 ## Measured 16 December on hbox
 
-[Reproduce the paid experiment](compute-tender.md#reproduce-the-four-conditions).
+[The paid experiment](compute-tender.md#the-four-conditions).
 Each run killed the original worker at 53, funded a fresh 48-projection
 suffix and verified the exact token, award and exits. The Linux loopback
-[relay](../../scripts/compute-registration-delay) delayed only ordinary
+relay delayed only ordinary
 registration frames, scheduling delivery in each direction independently.
 All 144 buyer memos hit. Both workers loaded and prepared weights afresh.
 These are single observations. Compare within each pair, since a different

@@ -19,11 +19,10 @@ mailbox credit before acknowledging. A lost ACK can therefore leave
 the provider with an earned voucher. A buyer who keeps the prefix and
 never sends the voucher creates a different outcome.
 
-Run `swarm-build scripts/compute-fair` from the repository root with
-Python 3 and a C++17 compiler. The [probe](../../scripts/compute-fair)
-extracts the current [worker](../../dark-pouw/dark-pouw-worker.cpp)
-`pool5_decode_window` and canonical wire constants. It walks every query
-in order and tries withholding at every boundary. It also tries the
+A C++ probe compiled the [worker](../../dark-pouw/dark-pouw-worker.cpp)
+`pool5_decode_window` and canonical wire constants at that revision. It
+walked every query in order and tried withholding at every boundary. It
+also tried the
 wrong channel, premature credit, replay before and after the durable
 credit changes, and a new key upload past the cap.
 

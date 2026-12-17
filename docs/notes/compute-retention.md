@@ -47,30 +47,18 @@ operation. These observations refine the [frozen predictions](compute-exit-model
 and extend the [registered-service retention study](receipt-retention.md)
 to an encrypted handoff.
 
-## Exercise the same authorities
+## How the authorities were exercised
 
-Use the [compact order setup](market-node.md), a private, unused test
-directory for each command, and an otherwise idle, completed order.
-Keep the operator and ledger files private. A completed
-`scripts/check-compact-order` fixture has moved each attempt to
-`43.attempt` or `45.attempt`. That layout is required.
-
-```sh
-umask 077
-swarm-build taskset -c 6,7 scripts/check-compact-order trial finish
-swarm-build taskset -c 6,7 scripts/compute-retention trial retention
-```
-
-[The probe](../../scripts/compute-retention) consumes real retained
-records. It launches a new private loopback payout host and a fresh
-operator process per decision. It checks every ordered snapshot pin,
-takes the actual terminal from the cold recovery, and replays the
-historical prefix ending immediately before that terminal on another
-isolated copy. An active attempt exits 76 after writing the intent,
-before submission. All refusals must exit 1 with empty stdout. Both the
-copied and original ledger heads must remain unchanged. Temporary
-branches are removed after the run. Only aggregate data goes into the
-report. Never use this test to roll an authoritative ledger backward.
+A probe consumed the real retained records of a completed compact
+order. It launched a new private loopback payout host and a fresh
+operator process per decision, checked every ordered snapshot pin, took
+the actual terminal from the cold recovery, and replayed the historical
+prefix ending immediately before that terminal on another isolated copy.
+An active attempt exited 76 after writing the intent, before submission.
+Every refusal exited 1 with empty stdout, and both the copied and
+original ledger heads stayed unchanged. The host side of signed retained
+recovery after a reopen is the SDK test `retained_claim_*` in
+[retained_tests.rs](../../dreggference/crates/dreggference-sdk/src/dreggfi_router/retained_tests.rs).
 
 ## Measured retention
 
