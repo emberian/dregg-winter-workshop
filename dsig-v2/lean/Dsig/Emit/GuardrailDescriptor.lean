@@ -230,21 +230,29 @@ def outputForms : List Lin := (permute linOps symbolicInput).take 4
     (limb 4 supplies the 5th coefficient of the `Ext5` slash-line slope). -/
 def outputForms5 : List Lin := (permute linOps symbolicInput).take 5
 
-/-- Every S-box as `(output column, affine input)`, in application order. -/
+/-- A full round over `linOps` that also records its 16 S-boxes `(output column, affine input)`. -/
+def sboxFullStep (tag : String) (rc : Nat → Nat → Nat)
+    (acc : List Lin × List (String × Lin)) (r : Nat) : List Lin × List (String × Lin) :=
+  let ins := (List.range 16).map fun i => Lin.addConst (acc.1.getD i Lin.zero) (rc r i)
+  let names := (List.range 16).map fun i => s!"{tag}{r}_{i}"
+  (matExternal linOps (names.map Lin.ofCol), acc.2 ++ names.zip ins)
+
+/-- A partial round over `linOps` that also records its one S-box. -/
+def sboxPartialStep (acc : List Lin × List (String × Lin)) (r : Nat) :
+    List Lin × List (String × Lin) :=
+  let x := Lin.addConst (acc.1.getD 0 Lin.zero) (rcInternal r)
+  let name := s!"p{r}"
+  (matInternal linOps ((List.range 16).map fun i =>
+    if i = 0 then Lin.ofCol name else acc.1.getD i Lin.zero), acc.2 ++ [(name, x)])
+
+/-- Every S-box as `(output column, affine input)`, in application order. It unfolds to the
+    three folds of `permute` over the recording steps, so a proof about those folds applies to
+    it without evaluating them. -/
 def sboxSchedule : List (String × Lin) :=
-  let step (tag : String) (rc : Nat → Nat → Nat) (acc : List Lin × List (String × Lin)) (r : Nat) :=
-    let ins := (List.range 16).map fun i => Lin.addConst (acc.1.getD i Lin.zero) (rc r i)
-    let names := (List.range 16).map fun i => s!"{tag}{r}_{i}"
-    (matExternal linOps (names.map Lin.ofCol), acc.2 ++ names.zip ins)
-  let pstep (acc : List Lin × List (String × Lin)) (r : Nat) :=
-    let x := Lin.addConst (acc.1.getD 0 Lin.zero) (rcInternal r)
-    let name := s!"p{r}"
-    (matInternal linOps ((List.range 16).map fun i =>
-      if i = 0 then Lin.ofCol name else acc.1.getD i Lin.zero), acc.2 ++ [(name, x)])
-  let a := (matExternal linOps symbolicInput, ([] : List (String × Lin)))
-  let a := (List.range fullHalf).foldl (step "f" rcExtInit) a
-  let a := (List.range partialRounds).foldl pstep a
-  ((List.range fullHalf).foldl (step "g" rcExtTerm) a).2
+  ((List.range fullHalf).foldl (sboxFullStep "g" rcExtTerm)
+    ((List.range partialRounds).foldl sboxPartialStep
+      ((List.range fullHalf).foldl (sboxFullStep "f" rcExtInit)
+        (matExternal linOps symbolicInput, ([] : List (String × Lin)))))).2
 
 /-- One cubic gate per S-box: `out - in^3`. -/
 def sboxGates (table : String) : List EmitPolyGate :=

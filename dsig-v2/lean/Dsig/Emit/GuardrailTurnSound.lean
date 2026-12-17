@@ -1041,19 +1041,6 @@ theorem evalEmitExpr_toExpr (envF : String → Fp61) (l : Lin) :
       CommRingOps.add (Fp61.ofNat l.const) (termsVal envF l.terms)
     rw [LawfulCommRing.add_zero, LawfulCommRing.add_comm]
 
-def sboxFullStep (tag : String) (rc : Nat → Nat → Nat)
-    (acc : List Lin × List (String × Lin)) (r : Nat) : List Lin × List (String × Lin) :=
-  let ins := (List.range 16).map fun i => Lin.addConst (acc.1.getD i Lin.zero) (rc r i)
-  let names := (List.range 16).map fun i => s!"{tag}{r}_{i}"
-  (matExternal linOps (names.map Lin.ofCol), acc.2 ++ names.zip ins)
-
-def sboxPartialStep (acc : List Lin × List (String × Lin)) (r : Nat) :
-    List Lin × List (String × Lin) :=
-  let x := Lin.addConst (acc.1.getD 0 Lin.zero) (rcInternal r)
-  let name := s!"p{r}"
-  (matInternal linOps ((List.range 16).map fun i =>
-    if i = 0 then Lin.ofCol name else acc.1.getD i Lin.zero), acc.2 ++ [(name, x)])
-
 def SboxEnvOk (envF : String → Fp61) (sched : List (String × Lin)) : Prop :=
   ∀ nx ∈ sched, envF nx.1 = fp61PermOps.sbox nx.1 (evalLin envF nx.2)
 

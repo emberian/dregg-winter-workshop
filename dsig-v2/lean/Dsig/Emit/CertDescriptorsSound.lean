@@ -434,19 +434,6 @@ theorem evalEmitExpr_toExpr (env : String → Fp61) (l : Lin) :
     change CommRingOps.add _ (CommRingOps.add (Fp61.ofNat l.const) CommRingOps.zero) = _
     rw [LawfulCommRing.add_zero, LawfulCommRing.add_comm]
 
-private abbrev sboxFullStep (tag : String) (rc : Nat → Nat → Nat)
-    (acc : List Lin × List (String × Lin)) (r : Nat) : List Lin × List (String × Lin) :=
-  let ins := (List.range 16).map fun i => Lin.addConst (acc.1.getD i Lin.zero) (rc r i)
-  let names := (List.range 16).map fun i => s!"{tag}{r}_{i}"
-  (matExternal linOps (names.map Lin.ofCol), acc.2 ++ names.zip ins)
-
-private abbrev sboxPartStep (acc : List Lin × List (String × Lin)) (r : Nat) :
-    List Lin × List (String × Lin) :=
-  let x := Lin.addConst (acc.1.getD 0 Lin.zero) (rcInternal r)
-  let name := s!"p{r}"
-  (matInternal linOps ((List.range 16).map fun i =>
-    if i = 0 then Lin.ofCol name else acc.1.getD i Lin.zero), acc.2 ++ [(name, x)])
-
 private theorem foldl_sboxFull (env : String → Fp61) (tag : String) (rc : Nat → Nat → Nat) :
     ∀ (rs : List Nat) (st : List Lin) (sched : List (String × Lin)) (fpSt : List Fp61),
       st.map (evalLinFp env) = fpSt →
@@ -466,11 +453,11 @@ private theorem foldl_sboxFull (env : String → Fp61) (tag : String) (rc : Nat 
         intro a p hp
         exact ih _ p (List.mem_append_left _ hp)
     have hStep1 : (sboxFullStep tag rc (st, sched) r).1 = fullRound linOps tag rc st r := by
-      simp only [fullRound, List.map_map]
+      simp only [sboxFullStep, fullRound, List.map_map]
       rfl
     have hStepFp : (sboxFullStep tag rc (st, sched) r).1.map (evalLinFp env) =
         fullRound p2FpOps tag rc fpSt r := by
-      simp only [fullRound]
+      simp only [sboxFullStep, fullRound]
       rw [matExternal_map (evalLinFp_linHom env), List.map_map, List.map_map]
       congr 1
       apply List.map_congr_left
@@ -499,27 +486,27 @@ private theorem foldl_sboxFull (env : String → Fp61) (tag : String) (rc : Nat 
 private theorem foldl_sboxPart (env : String → Fp61) :
     ∀ (rs : List Nat) (st : List Lin) (sched : List (String × Lin)) (fpSt : List Fp61),
       st.map (evalLinFp env) = fpSt →
-      (∀ nx ∈ (rs.foldl sboxPartStep (st, sched)).2,
+      (∀ nx ∈ (rs.foldl sboxPartialStep (st, sched)).2,
         env nx.1 = p2FpOps.sbox nx.1 (evalLinFp env nx.2)) →
-      (rs.foldl sboxPartStep (st, sched)).1 = rs.foldl (partialRound linOps) st ∧
-      (rs.foldl sboxPartStep (st, sched)).1.map (evalLinFp env) =
+      (rs.foldl sboxPartialStep (st, sched)).1 = rs.foldl (partialRound linOps) st ∧
+      (rs.foldl sboxPartialStep (st, sched)).1.map (evalLinFp env) =
         rs.foldl (partialRound p2FpOps) fpSt
   | [], st, _, fpSt, hEq, _ => ⟨rfl, hEq⟩
   | r :: rs, st, sched, fpSt, hEq, hSat => by
     have hMono : ∀ (l : List Nat) (a : List Lin × List (String × Lin)) (p : String × Lin),
-        p ∈ a.2 → p ∈ (l.foldl sboxPartStep a).2 := by
+        p ∈ a.2 → p ∈ (l.foldl sboxPartialStep a).2 := by
       intro l
       induction l with
       | nil => intro _ _ hp; exact hp
       | cons r' rs' ih =>
         intro a p hp
         exact ih _ p (List.mem_append_left _ hp)
-    have hStep1 : (sboxPartStep (st, sched) r).1 = partialRound linOps st r := by
-      simp only [partialRound]
+    have hStep1 : (sboxPartialStep (st, sched) r).1 = partialRound linOps st r := by
+      simp only [sboxPartialStep, partialRound]
       rfl
-    have hStepFp : (sboxPartStep (st, sched) r).1.map (evalLinFp env) =
+    have hStepFp : (sboxPartialStep (st, sched) r).1.map (evalLinFp env) =
         partialRound p2FpOps fpSt r := by
-      simp only [partialRound]
+      simp only [sboxPartialStep, partialRound]
       rw [matInternal_map (evalLinFp_linHom env), List.map_map]
       congr 1
       apply List.map_congr_left
@@ -528,7 +515,7 @@ private theorem foldl_sboxPart (env : String → Fp61) :
       split
       · rw [evalLinFp_ofCol]
         have hMem : (s!"p{r}", Lin.addConst (st.getD 0 Lin.zero) (rcInternal r)) ∈
-            (sboxPartStep (st, sched) r).2 :=
+            (sboxPartialStep (st, sched) r).2 :=
           List.mem_append_right _ List.mem_cons_self
         have hS := hSat _ (hMono rs _ _ hMem)
         dsimp only at hS
@@ -537,8 +524,8 @@ private theorem foldl_sboxPart (env : String → Fp61) :
         rw [(evalLinFp_linHom env).addConst, ← at_map (evalLinFp_linHom env) st 0, hEq]
       · rw [← hEq]
         exact (at_map (evalLinFp_linHom env) st i).symm
-    have ih := foldl_sboxPart env rs (sboxPartStep (st, sched) r).1
-      (sboxPartStep (st, sched) r).2 (partialRound p2FpOps fpSt r) hStepFp hSat
+    have ih := foldl_sboxPart env rs (sboxPartialStep (st, sched) r).1
+      (sboxPartialStep (st, sched) r).2 (partialRound p2FpOps fpSt r) hStepFp hSat
     rw [List.foldl_cons, List.foldl_cons, List.foldl_cons, ← hStep1]
     exact ih
 
@@ -550,7 +537,7 @@ private theorem sboxSched_mono_full (tag : String) (rc : Nat → Nat → Nat) :
 
 private theorem sboxSched_mono_part :
     ∀ (rs : List Nat) (a : List Lin × List (String × Lin)) (p : String × Lin),
-      p ∈ a.2 → p ∈ (rs.foldl sboxPartStep a).2
+      p ∈ a.2 → p ∈ (rs.foldl sboxPartialStep a).2
   | [], _, _, hp => hp
   | _ :: rs, _, p, hp => sboxSched_mono_part rs _ p (List.mem_append_left _ hp)
 
@@ -574,7 +561,7 @@ theorem poseidon2_perm_sound (env : String → Fp61)
     exact h0
   let a0 : List Lin × List (String × Lin) := (matExternal linOps symbolicInput, [])
   let a1 := (List.range fullHalf).foldl (sboxFullStep "f" rcExtInit) a0
-  let a2 := (List.range partialRounds).foldl sboxPartStep a1
+  let a2 := (List.range partialRounds).foldl sboxPartialStep a1
   let a3 := (List.range fullHalf).foldl (sboxFullStep "g" rcExtTerm) a2
   have hS3 : ∀ nx ∈ a3.2, env nx.1 = p2FpOps.sbox nx.1 (evalLinFp env nx.2) := hS
   have hS2 : ∀ nx ∈ a2.2, env nx.1 = p2FpOps.sbox nx.1 (evalLinFp env nx.2) :=
@@ -607,7 +594,7 @@ theorem poseidon2_perm_sound (env : String → Fp61)
     rw [this, hOut, List.map_take, permute_fp_val]
   rw [hVal]
   unfold poseidon2Compress
-  congr 2
+  refine congrArg (fun s => (permuteNat s).take 4) ?_
   rw [List.map_map]
   unfold symbolicInput
   rw [List.map_map]
