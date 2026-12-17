@@ -6,9 +6,11 @@
 //! `Core aEnc rEnc k s` (`Dsig/Curves/Core.lean`) of the copy's committed bits: `A` and `R` decode
 //! (RFC 8032 section 5.1.3), `s < L`, the ladder of `[s] B + [k] (-A)` ends at `R`, and neither
 //! `A` nor `R` has small order. The same proposition the binary-field circuit concludes
-//! (`core_of_circuit`). The 768 bits `A_enc | R_enc | k` (input slots 1..768, each a 256-bit
-//! little-endian integer, least significant bit first) are the circuit's public bits in standalone
-//! mode and its MAC-linked bits when the binary side supplies `k = SHA-512(R || A || M) mod L`.
+//! (`core_of_circuit`). The 1024 bits `A_enc | R_enc | k | S` (input slots 1..1024, each a
+//! 256-bit little-endian integer, least significant bit first) are the circuit's public bits in
+//! standalone mode, so with `k = SHA-512(R || A || M) mod L` computed by the verifier a proof gives
+//! `verify_strict` of each exact signature (`Dsig.Sidecar.Link.public_verifyStrict`); the first
+//! 768 are the bits a MAC links to the binary side's hash circuit.
 //!
 //! Witnesses come from the Lean witness generator (`Dsig.Sidecar.Ed25519.Witness.witness`), as
 //! `inSize` field elements of 32 little-endian bytes per signature (`circuits/*.wit`).
@@ -18,14 +20,14 @@ use crate::field::{PrimeField, Scalar};
 use crate::fields::Fp25519;
 use crate::sidecar::{Sidecar, SidecarError};
 
-/// The circuit, `QCR1` bytes (FNV-1a-64 5870082147464256039, pinned by `#guard` in Lean).
+/// The circuit, `QCR1` bytes (FNV-1a-64 13516971560369059879, pinned by `#guard` in Lean).
 pub const ED25519_QCIR: &[u8] = include_bytes!("../circuits/ed25519.qcir");
 
 /// Input slots of one signature, the one included.
 pub const IN_SIZE: usize = 3343;
 
-/// Public bits per signature: `A_enc`, `R_enc`, `k`.
-pub const PUBLIC_BITS: usize = 768;
+/// Public bits per signature: `A_enc`, `R_enc`, `k`, `S`.
+pub const PUBLIC_BITS: usize = 1024;
 
 /// Split a witness file into per-signature slot vectors (slots `1 .. IN_SIZE`, the one dropped).
 pub fn parse_witnesses(bytes: &[u8]) -> Result<Vec<Vec<Fp25519>>, SidecarError> {
@@ -48,11 +50,13 @@ pub fn parse_witnesses(bytes: &[u8]) -> Result<Vec<Vec<Fp25519>>, SidecarError> 
         .collect()
 }
 
-/// The public bits of one signature from its 32-byte key, the 32-byte `R` and the 32-byte
-/// little-endian challenge `k`.
-pub fn public_bits(key: &[u8; 32], r_enc: &[u8; 32], k: &[u8; 32]) -> Vec<bool> {
+/// The public bits of one signature from its 32-byte key, its 64-byte signature `R || S` and the
+/// 32-byte little-endian challenge `k = SHA-512(R || A || M) mod L`.
+pub fn public_bits(key: &[u8; 32], sig: &[u8; 64], k: &[u8; 32]) -> Vec<bool> {
+    let r_enc: &[u8; 32] = sig[..32].try_into().unwrap();
+    let s: &[u8; 32] = sig[32..].try_into().unwrap();
     let mut out = Vec::with_capacity(PUBLIC_BITS);
-    for bytes in [key, r_enc, k] {
+    for bytes in [key, r_enc, k, s] {
         for t in 0..256 {
             out.push((bytes[t / 8] >> (t % 8)) & 1 == 1);
         }
@@ -60,20 +64,20 @@ pub fn public_bits(key: &[u8; 32], r_enc: &[u8; 32], k: &[u8; 32]) -> Vec<bool> 
     out
 }
 
-/// Verify a batch proof against the signatures' public values: per signature the 32-byte key, the
-/// 32-byte `R` and the 32-byte little-endian challenge `k`. These are the words the binary-side
-/// hash circuit (`Dsig.Curves.HashCircuit`: `k = SHA-512(R || A || msg) mod L`) exposes; a verifier
-/// that checks that proof on the same `(key, R, k)` has `Dsig.Sidecar.Link.Linked` exactly, and
-/// `linked_verifyStrict` gives `VerifyStrict` of every signature.
+/// Verify a batch proof against the signatures: per signature the 32-byte key, the 64-byte
+/// signature `R || S` and the 32-byte little-endian challenge `k = SHA-512(R || A || msg) mod L`,
+/// which the verifier computes from the message (or reads from the binary-side hash circuit,
+/// `Dsig.Curves.HashCircuit`). A proof that verifies gives `VerifyStrict msg key sig` of every
+/// signature (`Dsig.Sidecar.Link.public_verifyStrict`).
 pub fn verify_batch<S: Scalar<Base = Fp25519>>(
     sc: &Sidecar<Fp25519>,
-    items: &[([u8; 32], [u8; 32], [u8; 32])],
+    items: &[([u8; 32], [u8; 64], [u8; 32])],
     proof: &crate::sidecar::SidecarProof<S>,
 ) -> Result<(), SidecarError> {
     if items.len() != sc.n {
         return Err(SidecarError::PublicInput("signature count"));
     }
-    let bits: Vec<bool> = items.iter().flat_map(|(key, r, k)| public_bits(key, r, k)).collect();
+    let bits: Vec<bool> = items.iter().flat_map(|(key, sig, k)| public_bits(key, sig, k)).collect();
     sc.verify(&bits, proof)
 }
 
@@ -104,19 +108,30 @@ mod tests {
         // The mainnet signature (copy 1): its key and R are the committed public bits.
         let key = hex32("aef8393c06d3b045a9071f237def201a60572a2bd620057ec5fad7aff9388d4a");
         let r = hex32("edf6eb48764f28246db961a22584d7519185c890f78964fb47df97c42980c1bb");
-        assert_eq!(pubs[PUBLIC_BITS..PUBLIC_BITS + 256], public_bits(&key, &r, &[0; 32])[..256]);
-        assert_eq!(pubs[PUBLIC_BITS + 256..PUBLIC_BITS + 512], public_bits(&key, &r, &[0; 32])[256..512]);
+        let mut sig = [0u8; 64];
+        sig[..32].copy_from_slice(&r);
+        assert_eq!(pubs[PUBLIC_BITS..PUBLIC_BITS + 256], public_bits(&key, &sig, &[0; 32])[..256]);
+        assert_eq!(pubs[PUBLIC_BITS + 256..PUBLIC_BITS + 512], public_bits(&key, &sig, &[0; 32])[256..512]);
         sc.verify(&pubs, &proof).unwrap();
-        // The same check from bytes: key, R, and k read back from the committed public bits.
+        // The same check from bytes: key, signature and k read back from the committed public bits.
         let bytes_of = |bits: &[bool]| -> [u8; 32] {
             core::array::from_fn(|i| (0..8).fold(0u8, |acc, j| acc | ((bits[8 * i + j] as u8) << j)))
         };
-        let items: Vec<_> = pubs
+        let items: Vec<([u8; 32], [u8; 64], [u8; 32])> = pubs
             .chunks_exact(PUBLIC_BITS)
-            .map(|c| (bytes_of(&c[..256]), bytes_of(&c[256..512]), bytes_of(&c[512..])))
+            .map(|c| {
+                let mut sig = [0u8; 64];
+                sig[..32].copy_from_slice(&bytes_of(&c[256..512]));
+                sig[32..].copy_from_slice(&bytes_of(&c[768..1024]));
+                (bytes_of(&c[..256]), sig, bytes_of(&c[512..768]))
+            })
             .collect();
-        assert_eq!((items[1].0, items[1].1), (key, r));
+        assert_eq!((items[1].0, items[1].1[..32].to_vec()), (key, r.to_vec()));
         verify_batch(&sc, &items, &proof).unwrap();
+        // Another S: the proof does not verify.
+        let mut other_s = items.clone();
+        other_s[2].1[40] ^= 1;
+        assert!(verify_batch(&sc, &other_s, &proof).is_err());
         // Another key: the proof does not verify.
         let mut other = pubs.clone();
         other[PUBLIC_BITS + 3] ^= true;
