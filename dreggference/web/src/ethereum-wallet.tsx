@@ -657,7 +657,7 @@ export function EthereumWallet(props: Props) {
     <div class="eth-grid">
       <div class="eth-stack">
         <section>
-          <header><h2>Shielded balances</h2>
+          <header><h2>Vault balances</h2>
             <Show when={p}><button id="eth-refresh" disabled={!!busy()} onClick={refresh}>Refresh</button></Show>
           </header>
           <div class="eth-amount">
@@ -812,8 +812,8 @@ export function EthereumWallet(props: Props) {
                 </dl>
                 <p>{{
                   deposit: "The deposit publishes your amount, Ethereum address and Dregg owner fingerprint together. Submit directly from your account. This wallet cannot recover deposits routed through smart wallets or batchers.",
-                  send: "Confirm each owner fingerprint and amount. Your gas payer is public.",
-                  withdraw: "The withdrawal amount and gas payer receiving it are public. Combining notes can make the total recognizable.",
+                  send: "Confirm each owner fingerprint and amount. Your gas payer is public. The statement carries no amounts or owners. Each transfer proof is checked before release so that its bytes do not fix your notes, and the masking has been measured on this prover. It is not yet proved to hide them.",
+                  withdraw: "The withdrawal amount and gas payer receiving it are public. Combining notes can make the total recognizable. The withdrawal proof is masked like a transfer, but it has no check before release and no measurement. Nothing yet shows that its bytes hide the rest of the spent note.",
                   publish: "Update the root for all pending notes. You pay only the network fee.",
                 }[kind()]}</p>
                 <Show when={item().recipients || change(item()) > 0n}>
