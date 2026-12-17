@@ -99,10 +99,10 @@ function archive(root: HTMLElement, recovering: boolean, selected?:string) {
     <p class="pr-muted">${recovering
       ? "What each participant can still do after an interruption, taken from recorded runs."
       : "Measured results of earlier experiments, with their events, sources and checks you can rerun here. Nothing on these pages touches a live network."}</p>` : `<div class="pr-head">
-      <h1>Workshop</h1>
+      <h1>Recorded runs</h1>
       <a href="${manual}" target="_blank" rel="noopener">DreggOS Manual ↗</a>
     </div>
-    <nav class="pr-return" aria-label="Workshop">
+    <nav class="pr-return" aria-label="Recorded runs">
       <a href="#protocol" ${recovering ? "" : 'aria-current="page"'}>Recorded runs · ${records.length}</a>
       <a href="#protocol/recover" ${recovering ? 'aria-current="page"' : ""}>Recovery cases · ${restore.length}</a>
     </nav>`}
