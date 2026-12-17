@@ -20,7 +20,18 @@ impl MontParams<4> for P25519 {
     const MODULUS_BITS: u32 = 255;
     /// `p = 5 mod 8`, so `2` is a non-residue (`-1` is a residue).
     const EXT2_NR: i64 = 2;
-    const ECFFT: Option<EcfftRaw<4>> = None;
+    /// `y^2 = x (x - 1) (x - 0x731c24)`: found by `ecfft_search_25519` on hbox after 8,055,826
+    /// curves (24 threads, 1,156 s).
+    const ECFFT: Option<EcfftRaw<4>> = Some(EcfftRaw {
+        a2: [0xffffffffff8ce3c8, 0xffffffffffffffff, 0xffffffffffffffff, 0x7fffffffffffffff],
+        a4: [0x0000000000731c24, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000],
+        a6: [0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000],
+        gx: [0x22a08f8f3d18e90a, 0x4b96e1a1e78d2c1b, 0x0dcc5054acca514c, 0x4f0b78eea87f891d],
+        gy: [0xa57d383d3ec41398, 0xfac5e95b96ad9825, 0x60209d670586a084, 0x0cde87a2aa7c5525],
+        px: [0x0000000000000004, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000],
+        py: [0x0df3fe8814cdf0d3, 0x7d7573226e850134, 0xc34ab96dcbd83f32, 0x7c6e6b9e55001a6f],
+        log_order: 22,
+    });
     const NAME: &'static str = "2^255-19";
 }
 
@@ -88,6 +99,61 @@ mod tests {
         for k in 1..=15u64 {
             fact *= F::from_u64(k);
             assert_eq!(fact * <F as PrimeField>::INV_FACT[k as usize], <F as PrimeField>::ONE);
+        }
+    }
+
+    /// The pinned 2^255-19 tree: the encoder agrees with direct evaluation of the basis
+    /// `prod_s x_s(i >> s)^(bit s of k)`, fibers fold in lockstep with coefficient folding, on a
+    /// single coset and on a union of cosets.
+    #[test]
+    fn ecfft_25519_domain_encodes_and_folds_in_lockstep() {
+        use crate::domain::fold_coeffs_base;
+        use crate::ecfft::ecfft_domain;
+        use crate::field::Scalar;
+        let params = Fp25519::ecfft_params();
+        assert!(params.check());
+        let mut rng = dsig_field::rng::XofRng::from_seed([0x51; 32]);
+        for (log_n, log_m, shrink) in [(4usize, 7usize, 0usize), (5, 9, 0), (3, 6, 19)] {
+            // `shrink` walks a copy of the tree down so that `log_m` exceeds its order.
+            let mut small = params;
+            for _ in 0..shrink {
+                let k = small.curve.dbl_n(Some(small.g), small.log_order - 1).unwrap().0;
+                let iso = crate::ecfft::Iso2::new(&small.curve, k);
+                small.g = iso.map(Some(small.g)).unwrap();
+                small.p = iso.map(Some(small.p)).unwrap();
+                small.curve = iso.image();
+                small.log_order -= 1;
+            }
+            let dom = ecfft_domain(&small, log_m);
+            assert_eq!(dom.fold_depth(), log_m.min(small.log_order));
+            let coeffs: Vec<Fp25519> = (0..1 << log_n).map(|_| <Fp25519 as PrimeField>::sample_rng(&mut rng)).collect();
+            let evals = dom.fft_base(&coeffs);
+            for (i, &got) in evals.iter().enumerate() {
+                let mut want = Fp25519::ZERO;
+                for (k, &c) in coeffs.iter().enumerate() {
+                    let mut basis = Fp25519::ONE;
+                    for s in 0..log_n {
+                        if (k >> s) & 1 == 1 {
+                            basis *= dom.twiddle(s, i >> s);
+                        }
+                    }
+                    want += c * basis;
+                }
+                assert_eq!(got, want, "log_m {log_m}, position {i}");
+            }
+            let f0 = 2usize;
+            let ch: Vec<Fp25519Ext2> = (0..f0).map(|_| <Fp25519Ext2 as Scalar>::sample_rng(&mut rng)).collect();
+            let folded = fold_coeffs_base(&coeffs, &ch);
+            let folded_evals = dom.fft_folded_scalar(&folded, f0);
+            for (fib, fiber) in evals.chunks_exact(1 << f0).enumerate() {
+                assert_eq!(dom.fold_fiber(fib, fiber, &ch), folded_evals[fib], "fiber {fib}");
+                assert_eq!(dom.eval_folded_at(&folded, f0, fib), folded_evals[fib]);
+            }
+            let idx: Vec<usize> = (0..folded_evals.len()).filter(|i| i % 3 != 1).collect();
+            let batch = dom.eval_folded_batch(&folded, f0, &idx);
+            for (k, &i) in idx.iter().enumerate() {
+                assert_eq!(batch[k], folded_evals[i]);
+            }
         }
     }
 

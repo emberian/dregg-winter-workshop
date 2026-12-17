@@ -165,9 +165,9 @@ fn bitrev(i: usize, m: usize) -> usize {
 /// `P + [j] g` for `j in 0..2^m` (affine, one batch inversion per doubling of the table).
 fn coset_points<B: PrimeField>(curve: &Curve<B>, p: (B, B), g: (B, B), m: usize) -> Vec<(B, B)> {
     let mut pts = vec![p];
-    let mut step = g;
+    let mut step = Some(g);
     for _ in 0..m {
-        let (sx, sy) = step;
+        let (sx, sy) = step.expect("g has order at least 2^m");
         let mut den: Vec<B> = pts.iter().map(|&(x, _)| sx - x).collect();
         assert!(den.iter().all(|d| !PrimeField::is_zero(*d)), "coset point equals a step multiple");
         B::batch_inverse(&mut den);
@@ -181,7 +181,7 @@ fn coset_points<B: PrimeField>(curve: &Curve<B>, p: (B, B), g: (B, B), m: usize)
             })
             .collect();
         pts.extend(added);
-        step = curve.dbl(Some(step)).expect("g has order 2^K > 2^m");
+        step = curve.dbl(step);
     }
     pts
 }
