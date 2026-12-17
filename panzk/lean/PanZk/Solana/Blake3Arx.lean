@@ -1,4 +1,5 @@
 import Dsig.Compiler.ArxReloc
+import Dsig.Compiler.SlabArx
 import PanZk.Zkvm.Sha256XorAnd
 import PanZk.Solana.Blake3
 
@@ -340,6 +341,151 @@ theorem prog_wf : prog.WF := by decide +kernel
 example : prog.adviceWords = 336 := by decide +kernel
 
 example : roundsE.next = 592 := by decide +kernel
+
+/-! ## One compression in a slab circuit
+
+A slab circuit runs `prog` as a `Dsig.Compiler.SlabArx.ArxBlock` whose instances name, per
+compression, the witness words of its 28 inputs and of its 16 outputs (`inst`). `inst_sound` is
+what a consumer reads off one satisfied instance: the low halves of its output words are
+`compress` of what the low halves of its input words carry. -/
+
+open Dsig.Compiler.SlabArx (low)
+
+/-- The compression reading its chaining value at `cv`, its block at `msg`, its counter's low and
+high words, block length and flags at `param`, writing its 16 outputs at `out .. out + 15`. -/
+def inst (cv : Fin 8 → Nat) (msg : Fin 16 → Nat) (param : Fin 4 → Nat) (out : Nat) :
+    List Nat × List Nat :=
+  (List.ofFn cv ++ List.ofFn msg ++ List.ofFn param, (List.range 16).map (out + ·))
+
+/-- An instance of `prog` holds on the witness `w`: what `ArxBlock.Sat` states per instance. -/
+def InstSat (w : Nat → BitVec 64) (x : List Nat × List Nat) : Prop :=
+  x.2.map (low 32 w) = prog.eval (x.1.map (low 32 w))
+
+theorem low_of {w : Nat → BitVec 64} {j : Nat} {v : UInt32}
+    (h : UInt32.ofBitVec ((w j).setWidth 32) = v) : low 32 w j = v.toBitVec := by
+  subst h; rfl
+
+/-- The low halves of an instance's input words are `inputs` of what they carry. -/
+theorem inst_inputs (w : Nat → BitVec 64) (cv : Fin 8 → Nat) (msg : Fin 16 → Nat)
+    (param : Fin 4 → Nat) (out : Nat) (cvs : W8) (m : W16) (t : Nat) (len flags : UInt32)
+    (hcv : ∀ i : Fin 8, UInt32.ofBitVec ((w (cv i)).setWidth 32) = cvs[i])
+    (hm : ∀ i : Fin 16, UInt32.ofBitVec ((w (msg i)).setWidth 32) = m[i])
+    (h0 : UInt32.ofBitVec ((w (param 0)).setWidth 32) = UInt32.ofNat t)
+    (h1 : UInt32.ofBitVec ((w (param 1)).setWidth 32) = UInt32.ofNat (t / 2 ^ 32))
+    (h2 : UInt32.ofBitVec ((w (param 2)).setWidth 32) = len)
+    (h3 : UInt32.ofBitVec ((w (param 3)).setWidth 32) = flags) :
+    (inst cv msg param out).1.map (low 32 w) = inputs cvs m t len flags := by
+  apply List.ext_getElem (by simp [inst, inputs])
+  intro k h1' h2'
+  have hk : k < 28 := by simpa [inst] using h1'
+  simp only [inst, inputs, List.getElem_map, List.getElem_ofFn]
+  by_cases a : k < 8
+  · rw [List.getElem_append_left (by simp; omega), List.getElem_append_left (by simp; omega),
+      List.getElem_ofFn, low_of (hcv ⟨k, a⟩)]
+    simp [inWord, a, Nat.mod_eq_of_lt a]
+  · by_cases b : k < 24
+    · rw [List.getElem_append_left (by simp; omega), List.getElem_append_right (by simp; omega),
+        List.getElem_ofFn, low_of (hm _)]
+      simp [inWord, a, b, Nat.mod_eq_of_lt (show k - 8 < 16 by omega)]
+    · rw [List.getElem_append_right (by simp; omega), List.getElem_ofFn]
+      have : k = 24 ∨ k = 25 ∨ k = 26 ∨ k = 27 := by omega
+      rcases this with rfl | rfl | rfl | rfl
+      · have e : inWord cvs m t len flags ⟨24, by omega⟩ = UInt32.ofNat t := by simp [inWord]
+        simp only [List.length_append, List.length_ofFn, Nat.reduceAdd, Nat.reduceSub]
+        rw [e, ← low_of h0]; rfl
+      · have e : inWord cvs m t len flags ⟨25, by omega⟩ = UInt32.ofNat (t / 2 ^ 32) := by simp [inWord]
+        simp only [List.length_append, List.length_ofFn, Nat.reduceAdd, Nat.reduceSub]
+        rw [e, ← low_of h1]; rfl
+      · have e : inWord cvs m t len flags ⟨26, by omega⟩ = len := by simp [inWord]
+        simp only [List.length_append, List.length_ofFn, Nat.reduceAdd, Nat.reduceSub]
+        rw [e, ← low_of h2]; rfl
+      · have e : inWord cvs m t len flags ⟨27, by omega⟩ = flags := by simp [inWord]
+        simp only [List.length_append, List.length_ofFn, Nat.reduceAdd, Nat.reduceSub]
+        rw [e, ← low_of h3]; rfl
+
+/-- **One satisfied compression instance.** If its input words carry `cv`, `m`, the counter `t`
+(low and high word), `len` and `flags` in their low halves, its output words carry the 16 words of
+`compress cv m t len flags`. -/
+theorem inst_sound (w : Nat → BitVec 64) (cv : Fin 8 → Nat) (msg : Fin 16 → Nat)
+    (param : Fin 4 → Nat) (out : Nat) (h : InstSat w (inst cv msg param out)) (cvs : W8) (m : W16)
+    (t : Nat) (len flags : UInt32)
+    (hcv : ∀ i : Fin 8, UInt32.ofBitVec ((w (cv i)).setWidth 32) = cvs[i])
+    (hm : ∀ i : Fin 16, UInt32.ofBitVec ((w (msg i)).setWidth 32) = m[i])
+    (h0 : UInt32.ofBitVec ((w (param 0)).setWidth 32) = UInt32.ofNat t)
+    (h1 : UInt32.ofBitVec ((w (param 1)).setWidth 32) = UInt32.ofNat (t / 2 ^ 32))
+    (h2 : UInt32.ofBitVec ((w (param 2)).setWidth 32) = len)
+    (h3 : UInt32.ofBitVec ((w (param 3)).setWidth 32) = flags) :
+    ∀ i : Fin 16, UInt32.ofBitVec ((w (out + i.val)).setWidth 32) = (compress cvs m t len flags)[i] := by
+  have hin := inst_inputs w cv msg param out cvs m t len flags hcv hm h0 h1 h2 h3
+  have he := h
+  rw [InstSat, hin, prog_eval] at he
+  intro i
+  have := congrArg (fun l => l[i.val]?) he
+  simp only [inst, List.getElem?_map, List.getElem?_range i.isLt, Option.map_some,
+    Vector.getElem?_toList, Vector.getElem?_eq_getElem i.isLt, Option.some.injEq] at this
+  apply UInt32.toBitVec_inj.1
+  rw [Fin.getElem_fin, ← this]
+  rfl
+
+/-- The converse, for a consumer that computes the compression another way (rows): output words
+carrying `compress` of what the input words carry satisfy the instance. -/
+theorem inst_of_compress (w : Nat → BitVec 64) (cv : Fin 8 → Nat) (msg : Fin 16 → Nat)
+    (param : Fin 4 → Nat) (out : Nat) (cvs : W8) (m : W16) (t : Nat) (len flags : UInt32)
+    (hcv : ∀ i : Fin 8, UInt32.ofBitVec ((w (cv i)).setWidth 32) = cvs[i])
+    (hm : ∀ i : Fin 16, UInt32.ofBitVec ((w (msg i)).setWidth 32) = m[i])
+    (h0 : UInt32.ofBitVec ((w (param 0)).setWidth 32) = UInt32.ofNat t)
+    (h1 : UInt32.ofBitVec ((w (param 1)).setWidth 32) = UInt32.ofNat (t / 2 ^ 32))
+    (h2 : UInt32.ofBitVec ((w (param 2)).setWidth 32) = len)
+    (h3 : UInt32.ofBitVec ((w (param 3)).setWidth 32) = flags)
+    (hout : ∀ i : Fin 16, UInt32.ofBitVec ((w (out + i.val)).setWidth 32) = (compress cvs m t len flags)[i]) :
+    InstSat w (inst cv msg param out) := by
+  rw [InstSat, inst_inputs w cv msg param out cvs m t len flags hcv hm h0 h1 h2 h3, prog_eval]
+  apply List.ext_getElem (by simp [inst])
+  intro k h1' h2'
+  have hk : k < 16 := by simpa [inst] using h1'
+  simp only [inst, List.getElem_map, List.getElem_range, Vector.getElem_toList]
+  exact low_of (hout ⟨k, hk⟩)
+
+/-- `inst_of_compress` for an instance given as its word lists: input word `k < 28` and output
+word `i < 16` are `x.1.getD k 0` and `x.2.getD i 0`. -/
+theorem instSat_of_lists (w : Nat → BitVec 64) (x : List Nat × List Nat) (h1 : x.1.length = 28)
+    (h2 : x.2.length = 16) (cvs : W8) (m : W16) (t : Nat) (len flags : UInt32)
+    (hcv : ∀ i : Fin 8, UInt32.ofBitVec ((w (x.1.getD i.val 0)).setWidth 32) = cvs[i])
+    (hm : ∀ i : Fin 16, UInt32.ofBitVec ((w (x.1.getD (8 + i.val) 0)).setWidth 32) = m[i])
+    (h0 : UInt32.ofBitVec ((w (x.1.getD 24 0)).setWidth 32) = UInt32.ofNat t)
+    (h1' : UInt32.ofBitVec ((w (x.1.getD 25 0)).setWidth 32) = UInt32.ofNat (t / 2 ^ 32))
+    (h2' : UInt32.ofBitVec ((w (x.1.getD 26 0)).setWidth 32) = len)
+    (h3 : UInt32.ofBitVec ((w (x.1.getD 27 0)).setWidth 32) = flags)
+    (hout : ∀ i : Fin 16, UInt32.ofBitVec ((w (x.2.getD i.val 0)).setWidth 32) = (compress cvs m t len flags)[i]) :
+    InstSat w x := by
+  have e1 : x.1 = (inst (fun i => x.1.getD i.val 0) (fun i => x.1.getD (8 + i.val) 0)
+      (fun k => x.1.getD (24 + k.val) 0) 0).1 := by
+    apply List.ext_getElem (by simp [inst, h1])
+    intro k a b
+    have hk : k < 28 := by omega
+    simp only [inst]
+    have g : x.1[k] = x.1.getD k 0 := by simp [List.getD_eq_getElem?_getD, a]
+    rw [g]
+    by_cases c8 : k < 8
+    · rw [List.getElem_append_left (by simp; omega), List.getElem_append_left (by simp; omega),
+        List.getElem_ofFn]
+    · by_cases c24 : k < 24
+      · rw [List.getElem_append_left (by simp; omega), List.getElem_append_right (by simp; omega),
+          List.getElem_ofFn]
+        simp only [List.length_ofFn]
+        congr 1; omega
+      · rw [List.getElem_append_right (by simp; omega), List.getElem_ofFn]
+        simp only [List.length_append, List.length_ofFn]
+        congr 1; omega
+  unfold InstSat
+  rw [e1, inst_inputs w _ _ _ 0 cvs m t len flags hcv hm h0 h1' h2' h3, prog_eval]
+  apply List.ext_getElem (by simp [h2])
+  intro k a b
+  have hk : k < 16 := by simpa [h2] using a
+  simp only [List.getElem_map, Vector.getElem_toList]
+  have g : x.2[k] = x.2.getD k 0 := by simp [List.getD_eq_getElem?_getD, h2, hk]
+  rw [g]
+  exact low_of (hout ⟨k, hk⟩)
 
 -- The empty input's root block (the BLAKE3 digest of `[]` is its first 8 words).
 #guard prog.eval (inputs iv (blockWords []) 0 0 (chunkStart ||| chunkEnd ||| rootFlag)) ==

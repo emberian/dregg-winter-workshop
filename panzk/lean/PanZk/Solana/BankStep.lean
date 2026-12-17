@@ -9,12 +9,14 @@ length on each side of each change (absent sides have none), and for a change wh
 have the same length, a word where they differ. The trace holds every image; the rows
 
 * add the lattice hash of every new image and subtract that of every old image from the parent's
-  lattice vector, change by change (`LatticeSlab.termRows`, images of any length);
+  lattice vector, change by change (`LatticeSlab.termRows`, images of any length, whose BLAKE3
+  compressions are the instances `stepInsts` of the circuit's `Blake3Arx.prog` block);
 * check what Agave's change table guarantees (`Dreggference.Finality.Bank.shape`): each live image
   has a `0`/`1` executable byte and positive lamports, the two images of a change carry the same
   address, they differ, and addresses increase strictly from change to change
   (`keyOf x < keyOf y` in the byte order of `List UInt8`);
-* hash the result into Agave's bank hash (`BankSlab.bankRows`).
+* hash the result into Agave's bank hash (`BankSlab.bankRows`, its compressions the instances
+  `BankSlab.bankInsts` of the circuit's `Sha256Arx.prog` block).
 
 `stepRows_sound` states what every satisfying trace holds, in terms of the images it holds
 (`Placed.oldImage`, `Placed.newImage`). `Dreggference.Finality.SolanaStep` turns that into
@@ -30,6 +32,8 @@ namespace PanZk.Solana.BankStep
 open Dsig.Compiler.SlabCircuit Dsig.Compiler.SlabGadgets Dsig.Compiler.SlabDsl
 open PanZk.Passkey.Sha256Slab (u wd andRow_eq)
 open PanZk.Solana.LatticeSlab
+open Dsig.Compiler.SlabArx (SlabArxCircuit)
+open PanZk.Solana.Blake3Arx (InstSat)
 
 set_option autoImplicit false
 
@@ -316,6 +320,11 @@ def termAt (add : Bool) (acc : Fin 1024 → Nat) : Option (Nat × Nat) → List 
   | none => ([], acc)
   | some (l, b) => (termRows l add acc b, fun i => sumLoc l b i.val)
 
+/-- One side's BLAKE3 compression instances. -/
+def termInstsAt : Option (Nat × Nat) → List (List Nat × List Nat)
+  | none => []
+  | some (l, b) => termInsts l b
+
 def changeRows (acc : Fin 1024 → Nat) (p : Placed) : List SlabAndRow × (Fin 1024 → Nat) :=
   let o := termAt false acc p.old
   let n := termAt true o.2 p.new
@@ -328,6 +337,10 @@ def stepRows : List Placed → (Fin 1024 → Nat) → List SlabAndRow × (Fin 10
     let c := changeRows acc p
     let r := stepRows ps c.2
     (c.1 ++ (match ps with | [] => [] | q :: _ => orderRows p q) ++ r.1, r.2)
+
+/-- The BLAKE3 compression instances of all changes. -/
+def stepInsts (ps : List Placed) : List (List Nat × List Nat) :=
+  ps.flatMap fun p => termInstsAt p.old ++ termInstsAt p.new
 
 /-! ## What the rows of one change say -/
 
@@ -368,19 +381,20 @@ theorem termRows_consts {l : Nat} {add : Bool} {acc : Fin 1024 → Nat} {b : Nat
     (h : ∀ r ∈ termRows l add acc b, r.Sat w) :
     Consts w b ∧ ∀ r ∈ maskRows (imageBase b) l, r.Sat w := by
   simp only [termRows, List.mem_append] at h
-  exact ⟨consts_of b w (fun r hr => h r (.inl (.inl (.inl (.inl hr))))),
-    fun r hr => h r (.inl (.inl (.inl (.inr hr))))⟩
+  exact ⟨consts_of b w (fun r hr => h r (.inl (.inl (.inl hr)))),
+    fun r hr => h r (.inl (.inl (.inr hr)))⟩
 
 theorem termAt_sound (w : Nat → BitVec 64) (add : Bool) (acc : Fin 1024 → Nat) (x : Option (Nat × Nat))
-    (hx : ∀ l b, x = some (l, b) → 73 ≤ l ∧ l ≤ maxImage) (h : ∀ r ∈ (termAt add acc x).1, r.Sat w) :
+    (hx : ∀ l b, x = some (l, b) → 73 ≤ l ∧ l ≤ maxImage) (h : ∀ r ∈ (termAt add acc x).1, r.Sat w)
+    (hb : ∀ y ∈ termInstsAt x, InstSat w y) :
     ∀ i : Fin 1024, ((w ((termAt add acc x).2 i)).toNat % 65536 : Int) =
       (((w (acc i)).toNat % 65536 : Int) + (if add then 1 else -1) * latOpt (sideImage w x) i) % 65536 := by
   intro i
-  match x, hx, h with
-  | none, _, _ => simp only [termAt, sideImage, latOpt]; omega
-  | some (l, b), hx, h =>
+  match x, hx, h, hb with
+  | none, _, _, _ => simp only [termAt, sideImage, latOpt]; omega
+  | some (l, b), hx, h, hb =>
     have := hx l b rfl
-    have t := termRows_sound l (by omega) (by unfold maxImage at this; omega) add acc b w h i
+    have t := termRows_sound l (by omega) (by unfold maxImage at this; omega) add acc b w h hb i
     simpa [termAt, sideImage, latOpt] using t
 
 theorem keyOf_image (w : Nat → BitVec 64) (ib l : Nat) (hl : 32 ≤ l) :
@@ -485,7 +499,8 @@ theorem differ_of (w : Nat → BitVec 64) (l b b' j : Nat) (hj : 4 * j < l)
   simp at cr
 
 theorem changeRows_sound (w : Nat → BitVec 64) (c : Change) (hc : c.WF) (more : Bool) (b : Nat)
-    (acc : Fin 1024 → Nat) (h : ∀ r ∈ (changeRows acc (placeOne c more b)).1, r.Sat w) :
+    (acc : Fin 1024 → Nat) (h : ∀ r ∈ (changeRows acc (placeOne c more b)).1, r.Sat w)
+    (hb : ∀ y ∈ termInstsAt (placeOne c more b).old ++ termInstsAt (placeOne c more b).new, InstSat w y) :
     ChangeOk w (placeOne c more b) ∧
     ∀ i : Fin 1024, ((w ((changeRows acc (placeOne c more b)).2 i)).toNat % 65536 : Int) =
       (((w (acc i)).toNat % 65536 : Int) +
@@ -583,8 +598,8 @@ theorem changeRows_sound (w : Nat → BitVec 64) (c : Change) (hc : c.WF) (more 
         have e' : p.new = some (l, b + sideWords c.old) := by simp [p, placeOne, e]
         exact (side p.fn l (b + sideWords c.old) (by simp [Placed.sides, e']) (hc.new l e)).2.2 i hi
   · intro i
-    have a := termAt_sound w false acc p.old lo ho i
-    have a' := termAt_sound w true _ p.new ln hn i
+    have a := termAt_sound w false acc p.old lo ho (fun y hy => hb y (List.mem_append_left _ hy)) i
+    have a' := termAt_sound w true _ p.new ln hn (fun y hy => hb y (List.mem_append_right _ hy)) i
     simp only [Bool.false_eq_true, ↓reduceIte] at a a'
     change ((w ((termAt true (termAt false acc p.old).2 p.new).2 i)).toNat % 65536 : Int) =
       (((w (acc i)).toNat % 65536 : Int) + (latOpt (sideImage w p.new) i - latOpt (sideImage w p.old) i)) % 65536
@@ -623,21 +638,24 @@ theorem order_sound (w : Nat → BitVec 64) (p q : Placed) (hp : ∀ i, i < 32 �
 
 theorem stepRows_sound (w : Nat → BitVec 64) : ∀ (s : List Change) (b : Nat) (acc : Fin 1024 → Nat),
     (∀ c ∈ s, c.WF) → (∀ r ∈ (stepRows (place s b) acc).1, r.Sat w) →
+    (∀ y ∈ stepInsts (place s b), InstSat w y) →
     (∀ p ∈ place s b, ChangeOk w p) ∧ Increasing ((place s b).map (keyWords w)) ∧
     ∀ i : Fin 1024, ((w ((stepRows (place s b) acc).2 i)).toNat % 65536 : Int) =
       (((w (acc i)).toNat % 65536 : Int) +
         ((place s b).map fun p => latOpt (p.newImage w) i - latOpt (p.oldImage w) i).sum) % 65536
-  | [], b, acc, _, _ => by
+  | [], b, acc, _, _, _ => by
     refine ⟨by simp [place], trivial, fun i => ?_⟩
     simp only [place, stepRows, List.map_nil, List.sum_nil]
     omega
-  | c :: cs, b, acc, hwf, h => by
+  | c :: cs, b, acc, hwf, h, hb => by
     have hc := hwf c List.mem_cons_self
-    simp only [place, stepRows, List.mem_append] at h ⊢
+    simp only [place, stepRows, stepInsts, List.flatMap_cons, List.mem_append] at h hb ⊢
     have one := changeRows_sound w c hc _ b acc (fun r hr => h r (.inl (.inl hr)))
+      (fun y hy => hb y (.inl (List.mem_append.1 hy)))
     have rest := stepRows_sound w cs (placeOne c (!cs.isEmpty) b).next
       (changeRows acc (placeOne c (!cs.isEmpty) b)).2
       (fun c' hc' => hwf c' (List.mem_cons_of_mem _ hc')) (fun r hr => h r (.inr hr))
+      (fun y hy => hb y (.inr hy))
     refine ⟨?_, ?_, fun i => ?_⟩
     · intro p hp
       rcases List.mem_cons.1 hp with e | e
@@ -665,15 +683,19 @@ def changesBase : Nat := BankSlab.bankWords + 1024
 def stepCircuitRows (s : List Change) : List SlabAndRow × (Fin 1024 → Nat) :=
   stepRows (place s changesBase) parentAcc
 
-/-- The bank of shape `s`. Public words: the 18 inner message words (parent bank hash, signature
-count, last blockhash), the parent's 1024 coordinates, the child's 1024 coordinates, the 8 words
-of the bank hash. -/
-def stepCircuit (s : List Change) : SlabCircuit where
-  numWords := placeEnd s changesBase
-  pubIoWords := (List.range 18).map (PanZk.Passkey.Sha256Chain.mIdx 0) ++ (List.finRange 1024).map parentAcc ++
-    (List.finRange 1024).map (stepCircuitRows s).2 ++
-    (List.range 8).map (PanZk.Passkey.Sha256Slab.oIdx (BankSlab.digestBase 0))
-  andRows := (stepCircuitRows s).1 ++ BankSlab.bankRows (stepCircuitRows s).2 0
+/-- The bank of shape `s`: the AND rows, a `Blake3Arx.prog` block running every lattice term's
+compressions and a `Sha256Arx.prog` block running the bank hash's. Public words: the 18 inner
+message words (parent bank hash, signature count, last blockhash), the parent's 1024 coordinates,
+the child's 1024 coordinates, the 8 words of the bank hash. -/
+def stepCircuit (s : List Change) : SlabArxCircuit where
+  base :=
+    { numWords := placeEnd s changesBase
+      pubIoWords := (List.range 18).map (BankSlab.innerMsg 0) ++ (List.finRange 1024).map parentAcc ++
+        (List.finRange 1024).map (stepCircuitRows s).2 ++
+        (List.range 8).map (BankSlab.digestBase 0 + ·)
+      andRows := (stepCircuitRows s).1 ++ BankSlab.bankRows (stepCircuitRows s).2 0 }
+  arx := [⟨32, Blake3Arx.prog, stepInsts (place s changesBase)⟩,
+    ⟨32, Dsig.Curves.Sha256Arx.prog, BankSlab.bankInsts 0⟩]
 
 /-- **What the emitted circuit of one bank says.** Every satisfying trace holds, for each change of
 the shape, images that are live, share the change's address and differ; addresses increase
@@ -687,13 +709,15 @@ theorem stepCircuit_sound (s : List Change) (hs : ∀ c ∈ s, c.WF) (pubIo : Li
       (((w (parentAcc i)).toNat % 65536 : Int) +
         ((place s changesBase).map fun p => latOpt (p.newImage w) i - latOpt (p.oldImage w) i).sum)
         % 65536) ∧
-    PanZk.Passkey.digestBytes (PanZk.Passkey.Sha256Chain.outVec (BankSlab.digestBase 0) w) =
+    PanZk.Passkey.digestBytes (BankSlab.digestOf 0 w) =
       PanZk.Passkey.sha256 (PanZk.Passkey.sha256 (BankSlab.innerOf w 0) ++
         BankSlab.serialize (BankSlab.rawOf w (stepCircuitRows s).2)) := by
-  have rows : ∀ r ∈ (stepCircuit s).andRows, r.Sat w := fun r hr => h.2.2.1 r (List.mem_append_right _ hr)
+  have rows : ∀ r ∈ (stepCircuit s).base.andRows, r.Sat w := fun r hr =>
+    h.1.2.2.1 r (List.mem_append_right _ hr)
   have st := stepRows_sound w s changesBase parentAcc hs
-    (fun r hr => rows r (List.mem_append_left _ hr))
+    (fun r hr => rows r (List.mem_append_left _ hr)) (h.2 _ (List.mem_cons_self ..))
   exact ⟨st.1, st.2.1, st.2.2,
-    BankSlab.bankRows_sound _ 0 w (fun r hr => rows r (List.mem_append_right _ hr))⟩
+    BankSlab.bankRows_sound _ 0 w (fun r hr => rows r (List.mem_append_right _ hr))
+      (h.2 _ (List.mem_cons_of_mem _ (List.mem_singleton_self _)))⟩
 
 end PanZk.Solana.BankStep
