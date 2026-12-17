@@ -74,6 +74,8 @@ pub struct Slots {
     pub bs_tau_i2: Vec<usize>,
     pub bs_zp: Vec<usize>,
     pub fft_r0: Vec<usize>,
+    /// The block coordinate of a child whose FFT covers several codewords.
+    pub fft_batch: Vec<usize>,
     pub fft_initial: Vec<usize>,
     pub fft_final: Vec<usize>,
     pub tail_bit: Vec<usize>,
@@ -512,6 +514,7 @@ fn record_core(
     }
 
     s.fft_r0 = wr.draws(f.d_final());
+    s.fft_batch = wr.draws(f.batch_vars);
     s.fft_cw_val = wr.message(&[fft.cw_val])[0];
     let mut v = fft.cw_val;
     let mut start = FFT;

@@ -47,9 +47,6 @@ pub fn finish(
         | (CodewordOrder::Tuple, 25, 12, 10, 3) => (),
         _ => return Err("unsupported FFT profile".into()),
     }
-    if fg.batch_vars != 0 {
-        return Err("unsupported FFT profile".into());
-    }
     let d = fg.d_final();
     let layers = fg.num_layers();
     if words.len() != layout.words()
