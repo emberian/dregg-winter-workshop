@@ -12,9 +12,11 @@
 //! The table carries every integer the wire depends on (rate, folds, final size, grinding,
 //! queries), so the opening's parameters are rebuilt from it without floating point.
 //!
-//! [`BinTarget::Common128`] has two rows a size, one per [`Destination`], written with the Lean
-//! rows (`Dsig.ConcreteSecurity.CommonRows`) by `cost-model profile-rows-write`
-//! ([`common_rows`]). The other targets have one row a size and take no notice of the destination.
+//! [`BinTarget::Everyday80`] (the default hiding tier) and [`BinTarget::Common128`] (the comparison
+//! profile) have two rows a size, one per [`Destination`], written with the Lean rows
+//! (`Dsig.ConcreteSecurity.EverydayRows`, `Dsig.ConcreteSecurity.CommonRows`) by `cost-model
+//! everyday-rows-write` and `profile-rows-write` ([`everyday_rows`], [`common_rows`]). The other
+//! targets have one row a size and take no notice of the destination.
 
 use crate::pcs::{BinPcsError, BinPcsParams, BinTarget};
 
@@ -26,6 +28,9 @@ pub mod hiding_rows;
 
 #[path = "pcs_common_rows.rs"]
 pub mod common_rows;
+
+#[path = "pcs_everyday_rows.rs"]
+pub mod everyday_rows;
 
 /// Where a proof goes, which decides what its opening's row minimises (Lean
 /// `Dsig.Cost.Profile.Destination`).
@@ -43,6 +48,8 @@ fn transparent_table(target: BinTarget, dest: Destination) -> &'static [BinPlan]
     match (target, dest) {
         (BinTarget::Common128, Destination::Chain) => common_rows::COMMON_CHAIN_ROWS,
         (BinTarget::Common128, Destination::Offchain) => common_rows::COMMON_OFFCHAIN_ROWS,
+        (BinTarget::Everyday80, Destination::Chain) => everyday_rows::EVERYDAY_CHAIN_ROWS,
+        (BinTarget::Everyday80, Destination::Offchain) => everyday_rows::EVERYDAY_OFFCHAIN_ROWS,
         _ => rows::BIN_PLANS,
     }
 }
@@ -52,6 +59,8 @@ fn hiding_table(target: BinTarget, dest: Destination) -> &'static [BinPlan] {
     match (target, dest) {
         (BinTarget::Common128, Destination::Chain) => common_rows::COMMON_HIDING_CHAIN_ROWS,
         (BinTarget::Common128, Destination::Offchain) => common_rows::COMMON_HIDING_OFFCHAIN_ROWS,
+        (BinTarget::Everyday80, Destination::Chain) => everyday_rows::EVERYDAY_HIDING_CHAIN_ROWS,
+        (BinTarget::Everyday80, Destination::Offchain) => everyday_rows::EVERYDAY_HIDING_OFFCHAIN_ROWS,
         _ => hiding_rows::HIDING_ROWS,
     }
 }
@@ -152,42 +161,54 @@ mod tests {
         }
     }
 
-    /// Every common row, transparent and hiding, at both destinations: built from its integers it
-    /// is what the accounting's search gives for its shape (so `canonical` recognises it), its
-    /// round-by-round error is at most `2^-128` with grinding credited in full, and one query
-    /// fewer misses that.
+    /// Every row of the destination tiers, transparent and hiding, at both destinations: built
+    /// from its integers it is what the accounting's search gives for its shape (so `canonical`
+    /// recognises it), it meets its tier (`Common128`: `2^-128` a round, grinding in full;
+    /// `Everyday80`: `2^-168` a round and both envelopes at 32-byte digests, grinding at half) and
+    /// one query fewer misses it; its digests are 32 bytes.
     #[test]
-    fn every_common_row_is_the_accountings_least_query_count() {
+    fn every_destination_row_is_the_accountings_least_query_count() {
         let tables = [
             common_rows::COMMON_CHAIN_ROWS,
             common_rows::COMMON_OFFCHAIN_ROWS,
             common_rows::COMMON_HIDING_CHAIN_ROWS,
             common_rows::COMMON_HIDING_OFFCHAIN_ROWS,
+            everyday_rows::EVERYDAY_CHAIN_ROWS,
+            everyday_rows::EVERYDAY_OFFCHAIN_ROWS,
+            everyday_rows::EVERYDAY_HIDING_CHAIN_ROWS,
+            everyday_rows::EVERYDAY_HIDING_OFFCHAIN_ROWS,
         ];
         for row in tables.into_iter().flatten() {
-            assert_eq!(row.target, BinTarget::Common128);
             let p = BinPcsParams::from_row(row).unwrap_or_else(|e| panic!("{row:?}: {e:?}"));
             let searched =
                 BinPcsParams::new_with_schedule(row.bit_vars, row.log_inv_rate, row.folds.to_vec(), row.final_vars, row.target, row.pow_bits)
                     .unwrap();
             assert_eq!(searched, p, "{row:?}");
+            assert_eq!(p.digest_width(), crate::merkle::DigestWidth::W32, "{row:?}");
             let prox = p.proximity();
-            assert!(accounting::meets_common(&accounting::rbr(&prox, row.queries, row.pow_bits, crate::pcs::MAX_CLAIMS)), "{row:?}");
-            assert!(!accounting::meets_common(&accounting::rbr(&prox, row.queries - 1, row.pow_bits, crate::pcs::MAX_CLAIMS)), "{row:?}");
-            assert!(p.rbr_bits >= 128.0, "{row:?}");
+            let k = p.challenge_rounds();
+            let ok = |q: usize| match row.target {
+                BinTarget::Common128 => accounting::meets_common(&accounting::rbr(&prox, q, row.pow_bits, crate::pcs::MAX_CLAIMS)),
+                BinTarget::Everyday80 => accounting::meets_everyday80(&accounting::rbr(&prox, q, row.pow_bits / 2, crate::pcs::MAX_CLAIMS), k),
+                t => panic!("{t:?} has one row a size"),
+            };
+            assert!(ok(row.queries), "{row:?}");
+            assert!(!ok(row.queries - 1), "{row:?}");
             assert_eq!(p.canonical().unwrap(), p, "{row:?}");
         }
     }
 
-    /// The destination picks the common row, and only for `Common128`; one transparent row per
-    /// destination and size.
+    /// The destination picks the row of `Everyday80` and `Common128`, and only theirs; one
+    /// transparent row per destination and size.
     #[test]
-    fn destination_selects_common_rows_only() {
+    fn destination_selects_rows_of_the_destination_tiers_only() {
         for n in 13..=40 {
-            let chain = plan(n, BinTarget::Common128, Destination::Chain).unwrap();
-            let off = plan(n, BinTarget::Common128, Destination::Offchain).unwrap();
-            assert_eq!((chain.bit_vars, off.bit_vars), (n, n));
-            assert_eq!(BinPcsParams::for_destination(n, BinTarget::Common128, Destination::Chain).unwrap(), BinPcsParams::from_row(chain).unwrap());
+            for tier in [BinTarget::Everyday80, BinTarget::Common128] {
+                let chain = plan(n, tier, Destination::Chain).unwrap();
+                let off = plan(n, tier, Destination::Offchain).unwrap();
+                assert_eq!((chain.bit_vars, off.bit_vars, chain.target, off.target), (n, n, tier, tier));
+                assert_eq!(BinPcsParams::for_destination(n, tier, Destination::Chain).unwrap(), BinPcsParams::from_row(chain).unwrap());
+            }
             for t in TARGETS {
                 assert_eq!(plan(n, t, Destination::Chain), plan(n, t, Destination::Offchain));
             }
@@ -201,7 +222,12 @@ mod tests {
     fn rows_cover_every_supported_size_once() {
         for target in TARGETS {
             let sizes: Vec<usize> = rows::BIN_PLANS.iter().filter(|p| p.target == target).map(|p| p.bit_vars).collect();
-            for table in [common_rows::COMMON_CHAIN_ROWS, common_rows::COMMON_OFFCHAIN_ROWS] {
+            for table in [
+                common_rows::COMMON_CHAIN_ROWS,
+                common_rows::COMMON_OFFCHAIN_ROWS,
+                everyday_rows::EVERYDAY_CHAIN_ROWS,
+                everyday_rows::EVERYDAY_OFFCHAIN_ROWS,
+            ] {
                 let common: Vec<usize> = table.iter().map(|p| p.bit_vars).collect();
                 assert_eq!(common, (13..=40).collect::<Vec<_>>());
             }
