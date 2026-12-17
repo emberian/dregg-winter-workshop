@@ -275,7 +275,7 @@ theorem digestW_sound (w : Nat → BitVec 64) (dg : WVec 4) (bs : Bytes)
 def Data.cbytes : Data → List UInt8
   | .nil => []
   | .cons _ ws => List.replicate 32 0 ++ ws.cbytes
-  | .part _ _ l ws | .cd _ l ws | .rd _ _ l ws | .zeros l ws => List.replicate l 0 ++ ws.cbytes
+  | .part _ _ l ws | .cd _ _ l ws | .rd _ _ l ws | .zeros l ws => List.replicate l 0 ++ ws.cbytes
   | .lit bs ws => bs ++ ws.cbytes
 
 end Dreggference.Evm.Sym

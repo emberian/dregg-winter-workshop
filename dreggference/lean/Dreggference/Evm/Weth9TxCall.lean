@@ -66,7 +66,7 @@ theorem logsOf_shape (env : Env) (t : Tree) :
 
 set_option maxRecDepth 100000 in
 theorem transferPath_logShape : logShape transferPath.2 =
-    [([.lit transferTopic, .env .caller, .op2 .and (.lit mask160) (.arg 4)], .cons (.arg 36) .nil)] := by
+    [([.lit transferTopic, .env .caller, .op2 .and (.lit mask160) (.arg (.lit 0) 4)], .cons (.arg (.lit 0) 36) .nil)] := by
   decide +kernel
 
 /-! ## Call data -/
@@ -143,7 +143,8 @@ theorem transfer_log_eval (env : Env) (t caller : Address) (v to wad : Nat) (hre
     (logShape transferPath.2).map (fun x => (⟨env.ctx.recipient, x.1.map (·.eval env), x.2.bytes env⟩ : Log)) =
       logs t caller v [to, wad] := by
   rw [transferPath_logShape]
-  simp only [List.map_cons, List.map_nil, Expr.eval, EnvOp.read, Op2.fn, Data.bytes, List.append_nil, h4, h36,
+  simp only [List.map_cons, List.map_nil, Expr.eval, EnvOp.read, Op2.fn, Data.bytes, List.append_nil,
+    toU256_zero_toNat, Nat.zero_add, h4, h36,
     hrec, hcl, logs, List.getD_cons_zero, List.getD_cons_succ]
 
 set_option maxRecDepth 100000 in
@@ -261,8 +262,8 @@ theorem body_sound (w : Nat → BitVec 64) (c v : List WWord) (as : List (List W
         match j, he with
         | 0, he => cases he; exact hvalue
         | 1, he => cases he; exact hcallerW
-        | 2, he => cases he; exact hwad
-        | 3, he => cases he; exact hto)
+        | 2, he => cases he; simpa only [eval_arg_zero] using hwad
+        | 3, he => cases he; simpa only [eval_arg_zero] using hto)
       (fun j hj => by
         rw [hvsDef, hnb, hnl']
         rw [hnl'] at hj

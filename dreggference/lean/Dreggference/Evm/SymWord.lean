@@ -19,6 +19,23 @@ theorem W_eq : W = 2 ^ 256 := rfl
 theorem lit_toNat (n : Nat) : (Nat.toU256 n).toNat = n % W := by
   rw [U256.toNat_toU256]; rfl
 
+@[simp] theorem toU256_zero_toNat : (Nat.toU256 0).toNat = 0 := by rw [lit_toNat]; rfl
+
+/-- A call data word at a literal offset (`arg (.lit 0) o`) reads the call data from `o`. -/
+@[simp] theorem eval_arg_zero (env : Env) (o : Nat) :
+    (Expr.arg (.lit 0) o).eval env = Bytes.toU256 (env.ctx.calldata.sliceD o 32 0) := by
+  simp only [Expr.eval, lit_toNat, Nat.zero_mod, Nat.zero_add]
+
+/-- Call data bytes at a literal offset (`cd (.lit 0) o l`). -/
+@[simp] theorem bytes_cd_zero (env : Env) (o l : Nat) (ws : Data) :
+    (Data.cd (.lit 0) o l ws).bytes env = env.ctx.calldata.sliceD o l 0 ++ ws.bytes env := by
+  simp only [Data.bytes, Expr.eval, lit_toNat, Nat.zero_mod, Nat.zero_add]
+
+/-- The base and displacement a stack word names (`cdBase`, `cdOff`) address the word's offset. -/
+theorem cdBase_toNat (env : Env) (x : Expr) :
+    ((cdBase x).eval env).toNat + cdOff x = (x.eval env).toNat := by
+  cases x <;> simp [cdBase, cdOff, Expr.eval, lit_toNat]
+
 theorem toU256_mod (n : Nat) : Nat.toU256 (n % W) = Nat.toU256 n := by
   apply U256.toNat_inj
   rw [lit_toNat, lit_toNat, Nat.mod_mod]
@@ -263,8 +280,8 @@ theorem mk_eval {cfg : Cfg} {env : Env} (h : cfg.Holds env.ctx) (e : Expr) :
       split
       · rename_i hd
         subst hd
-        show Nat.toU256 v = Bytes.toU256 (env.ctx.calldata.sliceD 0 32 0) / Nat.toU256 (2 ^ 224)
-        rw [shr224_eq_div, h.selector v hv]
+        show Nat.toU256 v = (Expr.arg (.lit 0) 0).eval env / Nat.toU256 (2 ^ 224)
+        rw [eval_arg_zero, shr224_eq_div, h.selector v hv]
       · rfl
     · rfl
   · rename_i n
@@ -273,8 +290,8 @@ theorem mk_eval {cfg : Cfg} {env : Env} (h : cfg.Holds env.ctx) (e : Expr) :
       split
       · rename_i hn
         subst hn
-        show Nat.toU256 v = Bytes.toU256 (env.ctx.calldata.sliceD 0 32 0) >>> (Nat.toU256 224).toNat
-        rw [lit_toNat, show 224 % W = 224 from rfl, h.selector v hv]
+        show Nat.toU256 v = (Expr.arg (.lit 0) 0).eval env >>> (Nat.toU256 224).toNat
+        rw [eval_arg_zero, lit_toNat, show 224 % W = 224 from rfl, h.selector v hv]
       · rfl
     · rfl
   · split

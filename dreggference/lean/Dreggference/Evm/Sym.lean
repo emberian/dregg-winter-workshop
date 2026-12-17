@@ -265,8 +265,10 @@ words the run observed. -/
 inductive Expr where
   /-- The word `n mod 2^256`. Literals are naturals so that the kernel folds them natively. -/
   | lit (n : Nat)
-  /-- The 32 call data bytes at `off`, zero-filled past the end. -/
-  | arg (off : Nat)
+  /-- The 32 call data bytes from byte `base + off` on (`base` read as a natural), zero-filled
+  past the end. A literal offset is `arg (.lit 0) off`; `CALLDATALOAD` at a computed offset `x`
+  is `arg x 0`. -/
+  | arg (base : Expr) (off : Nat)
   | env (e : EnvOp)
   /-- The word the run's `i`-th observing instruction returned (`Tree.eff`). -/
   | obs (i : Nat)
@@ -291,8 +293,9 @@ inductive Data where
   | cons (w : Expr) (ws : Data)
   /-- Bytes `[start, start + len)` of a word's 32 bytes, zero past them. -/
   | part (e : Expr) (start len : Nat) (ws : Data)
-  /-- Call data bytes `[off, off + len)`, zero past the end of the call data. -/
-  | cd (off len : Nat) (ws : Data)
+  /-- Call data bytes `[base + off, base + off + len)` (`base` read as a natural), zero past the
+  end of the call data. -/
+  | cd (base : Expr) (off len : Nat) (ws : Data)
   /-- Literal bytes (code copied to memory). -/
   | lit (bs : List UInt8) (ws : Data)
   /-- Bytes `[off, off + len)` of the return data of the frame's call `j`, zero past its end. -/
@@ -317,7 +320,7 @@ structure Env where
 mutual
 def Expr.eval (env : Env) : Expr → U256
   | .lit n => n.toU256
-  | .arg off => Bytes.toU256 (env.ctx.calldata.sliceD off 32 0)
+  | .arg b off => Bytes.toU256 (env.ctx.calldata.sliceD ((b.eval env).toNat + off) 32 0)
   | .env e => e.read env.ctx
   | .obs i => env.obs i
   | .op1 o a => o.fn env.ctx (a.eval env)
@@ -331,7 +334,7 @@ def Data.bytes (env : Env) : Data → Bytes
   | .nil => []
   | .cons w ws => (w.eval env).toBytes ++ ws.bytes env
   | .part e s l ws => (e.eval env).toBytes.sliceD s l 0 ++ ws.bytes env
-  | .cd o l ws => env.ctx.calldata.sliceD o l 0 ++ ws.bytes env
+  | .cd b o l ws => env.ctx.calldata.sliceD ((b.eval env).toNat + o) l 0 ++ ws.bytes env
   | .lit bs ws => bs ++ ws.bytes env
   | .rd j o l ws => (env.rd j).sliceD o l 0 ++ ws.bytes env
   | .zeros l ws => List.replicate l 0 ++ ws.bytes env
@@ -348,7 +351,7 @@ deriving instance DecidableEq for Expr
 def Data.size : Data → Nat
   | .nil => 0
   | .cons _ ws => 32 + ws.size
-  | .part _ _ l ws | .cd _ l ws | .rd _ _ l ws | .zeros l ws => l + ws.size
+  | .part _ _ l ws | .cd _ _ l ws | .rd _ _ l ws | .zeros l ws => l + ws.size
   | .lit bs ws => bs.length + ws.size
 
 /-- A word's bytes `[s, s + l)`, or the whole word as `cons`. -/
@@ -364,13 +367,13 @@ def Data.mkPart (e : Expr) (s l : Nat) (ws : Data) : Data :=
       if e = e' ∧ s + l = s' then Data.wordPart e s (l + l') ws' else Data.wordPart e s l ws
     | _ => Data.wordPart e s l ws
 
-/-- `cd`, merged with a next call data piece that continues it. -/
-def Data.mkCd (o l : Nat) (ws : Data) : Data :=
+/-- `cd`, merged with a next call data piece of the same base that continues it. -/
+def Data.mkCd (b : Expr) (o l : Nat) (ws : Data) : Data :=
   if l = 0 then ws
   else
     match ws with
-    | .cd o' l' ws' => if o + l = o' then .cd o (l + l') ws' else .cd o l ws
-    | _ => .cd o l ws
+    | .cd b' o' l' ws' => if b = b' ∧ o + l = o' then .cd b o (l + l') ws' else .cd b o l ws
+    | _ => .cd b o l ws
 
 /-- `rd`, merged with a next piece of the same return data that continues it. -/
 def Data.mkRd (j o l : Nat) (ws : Data) : Data :=
@@ -400,7 +403,7 @@ def Data.cat : Data → Data → Data
   | .nil, d => d
   | .cons w ws, d => .cons w (ws.cat d)
   | .part e s l ws, d => Data.mkPart e s l (ws.cat d)
-  | .cd o l ws, d => Data.mkCd o l (ws.cat d)
+  | .cd b o l ws, d => Data.mkCd b o l (ws.cat d)
   | .lit bs ws, d => Data.mkLit bs (ws.cat d)
   | .rd j o l ws, d => Data.mkRd j o l (ws.cat d)
   | .zeros l ws, d => Data.mkZeros l (ws.cat d)
@@ -418,9 +421,9 @@ def Data.slice (d : Data) (a l : Nat) : Data :=
     | .part e s n ws =>
       if n ≤ a then ws.slice (a - n) l
       else Data.mkPart e (s + a) (min l (n - a)) (ws.slice 0 (l - (n - a)))
-    | .cd o n ws =>
+    | .cd b o n ws =>
       if n ≤ a then ws.slice (a - n) l
-      else Data.mkCd (o + a) (min l (n - a)) (ws.slice 0 (l - (n - a)))
+      else Data.mkCd b (o + a) (min l (n - a)) (ws.slice 0 (l - (n - a)))
     | .lit bs ws =>
       if bs.length ≤ a then ws.slice (a - bs.length) l
       else Data.mkLit ((bs.drop a).take l) (ws.slice 0 (l - (bs.length - a)))
@@ -437,7 +440,7 @@ literal and zero bytes are a literal. -/
 def wordOf (d : Data) : Expr :=
   match d with
   | .cons x .nil => x
-  | .cd o 32 .nil => .arg o
+  | .cd b o 32 .nil => .arg b o
   | .zeros 32 .nil => .lit 0
   | .lit bs .nil => if bs.length = 32 then .lit (Bytes.toNat bs) else .word d
   | d => .word d
@@ -655,11 +658,11 @@ def mk (cfg : Cfg) (e : Expr) : Expr :=
     match o.nat? with
     | some f => .lit (f a)
     | none => e
-  | .op2 .div (.arg 0) (.lit d) =>
+  | .op2 .div (.arg (.lit 0) 0) (.lit d) =>
     match cfg.selector with
     | some v => if d = 2 ^ 224 then .lit v else e
     | none => e
-  | .op2 .shr (.lit n) (.arg 0) =>
+  | .op2 .shr (.lit n) (.arg (.lit 0) 0) =>
     match cfg.selector with
     | some v => if n = 224 then .lit v else e
     | none => e
@@ -701,6 +704,16 @@ def expCost (msize off len : Nat) : Nat :=
 /-- The price of extending memory of `msize` bytes over ranges, in order. -/
 def expCosts (msize : Nat) (ranges : List (Nat × Nat)) : Nat :=
   calculateMemoryGasCost (memorySizeAfterAccesses msize ranges) - calculateMemoryGasCost msize
+
+/-- The call data offset a stack word names, as a base and a displacement (`Expr.arg`, `Data.cd`):
+a literal is the displacement over base zero, any other word is the base. -/
+def cdBase : Expr → Expr
+  | .lit _ => .lit 0
+  | x => x
+
+def cdOff : Expr → Nat
+  | .lit o => o % W
+  | _ => 0
 
 /-- The first `n` entries and the rest. -/
 def takeN : Nat → List Expr → Option (List Expr × List Expr)
@@ -865,9 +878,9 @@ def plainStep (cfg : Cfg) (ev : Option Steps) (σ : SymState) (op : PlainOp) :
     | none => stuck .stack
   | .calldataload =>
     match σ.stack with
-    | .lit off :: rest =>
-      .ok (.charge Gas.veryLow, { σ with pc := next, stack := mk cfg (.arg (off % W)) :: rest })
-    | _ => stuck (Stuck.Why.lits σ.stack 1 0)
+    | x :: rest =>
+      .ok (.charge Gas.veryLow, { σ with pc := next, stack := mk cfg (.arg (cdBase x) (cdOff x)) :: rest })
+    | [] => stuck .stack
   | .mload =>
     match σ.stack with
     | .lit off :: rest =>
@@ -899,11 +912,13 @@ def plainStep (cfg : Cfg) (ev : Option Steps) (σ : SymState) (op : PlainOp) :
     | _ => stuck (Stuck.Why.lits σ.stack 1 0)
   | .calldatacopy =>
     match σ.stack with
-    | .lit d :: .lit o :: .lit n :: rest =>
+    | .lit d :: o :: .lit n :: rest =>
       .ok (.charge (Gas.veryLow + Gas.copy * ceilDiv (n % W) 32 + expCost σ.msize (d % W) (n % W)),
-        { σ with pc := next, stack := rest, mem := (d % W, Data.mkCd (o % W) (n % W) .nil) :: σ.mem
+        { σ with pc := next, stack := rest
+                 mem := (d % W, Data.mkCd (cdBase o) (cdOff o) (n % W) .nil) :: σ.mem
                  msize := memorySizeAfterAccess σ.msize (d % W) (n % W) })
-    | _ => stuck (Stuck.Why.lits σ.stack 3 0)
+    | .lit _ :: _ :: n :: _ => stuck (Stuck.Why.lits [n] 1 2)
+    | _ => stuck (Stuck.Why.lits σ.stack 1 0)
   | .codecopy =>
     match σ.stack with
     | .lit d :: .lit o :: .lit n :: rest =>
@@ -1112,7 +1127,7 @@ def guardCond (c : Expr) (b : Bool) : Tree → Tree :=
 
 /-- A literal, a call data word, a call context word, an observation or a return data size. -/
 def Expr.atom : Expr → Bool
-  | .lit _ | .arg _ | .env _ | .obs _ | .rdsize _ => true
+  | .lit _ | .arg (.lit _) _ | .env _ | .obs _ | .rdsize _ => true
   | _ => false
 
 /-- An expression `trace` keeps on its stack as it is: an atom, or one word operation on atoms.

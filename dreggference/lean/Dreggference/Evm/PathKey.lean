@@ -309,7 +309,8 @@ theorem pathKey_records {feats : List Feature} {code : ByteArray} {sh : Shape}
 mutual
 /-- The expression reads none of the observations `ns`. -/
 def Expr.avoids (ns : List Nat) : Expr → Bool
-  | .lit _ | .arg _ | .env _ | .rdsize _ => true
+  | .lit _ | .env _ | .rdsize _ => true
+  | .arg b _ => b.avoids ns
   | .obs i => decide (i ∉ ns)
   | .op1 _ a => a.avoids ns
   | .op2 _ a b => a.avoids ns && b.avoids ns
@@ -321,7 +322,8 @@ def Data.avoids (ns : List Nat) : Data → Bool
   | .nil => true
   | .cons w ws => w.avoids ns && ws.avoids ns
   | .part e _ _ ws => e.avoids ns && ws.avoids ns
-  | .cd _ _ ws | .lit _ ws | .rd _ _ _ ws | .zeros _ ws => ws.avoids ns
+  | .cd b _ _ ws => b.avoids ns && ws.avoids ns
+  | .lit _ ws | .rd _ _ _ ws | .zeros _ ws => ws.avoids ns
 def Store.avoids (ns : List Nat) : Store → Bool
   | .init => true
   | .write h k v => h.avoids ns && k.avoids ns && v.avoids ns
@@ -334,7 +336,10 @@ theorem Expr.eval_avoids {F : Env} {ob : Nat → U256} {ns : List Nat}
     (h : ∀ j, j ∉ ns → ob j = F.obs j) :
     ∀ e : Expr, e.avoids ns = true → e.eval { F with obs := ob } = e.eval F
   | .lit _, _ => rfl
-  | .arg _, _ => rfl
+  | .arg b _, hb => by
+    simp only [Expr.avoids] at hb
+    simp only [Expr.eval]
+    rw [Expr.eval_avoids h b hb]
   | .env _, _ => rfl
   | .rdsize _, _ => rfl
   | .obs i, hb => by
@@ -376,10 +381,10 @@ theorem Data.bytes_avoids {F : Env} {ob : Nat → U256} {ns : List Nat}
     simp only [Data.avoids, Bool.and_eq_true] at hb
     simp only [Data.bytes]
     rw [Expr.eval_avoids h e hb.1, Data.bytes_avoids h ws hb.2]
-  | .cd _ _ ws, hb => by
-    simp only [Data.avoids] at hb
+  | .cd b _ _ ws, hb => by
+    simp only [Data.avoids, Bool.and_eq_true] at hb
     simp only [Data.bytes]
-    rw [Data.bytes_avoids h ws hb]
+    rw [Expr.eval_avoids h b hb.1, Data.bytes_avoids h ws hb.2]
   | .lit _ ws, hb => by
     simp only [Data.avoids] at hb
     simp only [Data.bytes]

@@ -222,17 +222,20 @@ theorem pc_lifts {env : Env} {σ : SymState}
 
 theorem cdl_lifts {env : Env} {cfg : Cfg} (hcfg : cfg.Holds env.ctx) {σ : SymState}
     (hat : PlainOp.At env.ctx.code σ.pc .calldataload)
-    {off : Nat} {rest : List Expr} (hσ : σ.stack = .lit off :: rest) (hlen : σ.stack.length ≤ 1024) :
-    Lifts env σ (.charge Gas.veryLow) { σ with pc := σ.pc + 1, stack := mk cfg (.arg (off % W)) :: rest } := by
+    {x : Expr} {rest : List Expr} (hσ : σ.stack = x :: rest) (hlen : σ.stack.length ≤ 1024) :
+    Lifts env σ (.charge Gas.veryLow)
+      { σ with pc := σ.pc + 1, stack := mk cfg (.arg (cdBase x) (cdOff x)) :: rest } := by
   have hl : rest.length + 1 ≤ 1024 := by rw [hσ] at hlen; simpa using hlen
   exact word_lifts (row := cdlRow) (pc' := σ.pc + 1)
-    (σ' := { σ with pc := σ.pc + 1, stack := mk cfg (.arg (off % W)) :: rest }) (fun s => step_plain_word (r := ⟨σ.pc, env.ctx, s⟩) hat cdl_family)
-    rfl (Nat.toU256 off) [.lit off] rest hσ rfl rfl rfl rfl rfl rfl (by simp; omega) (by omega)
+    (σ' := { σ with pc := σ.pc + 1, stack := mk cfg (.arg (cdBase x) (cdOff x)) :: rest })
+    (fun s => step_plain_word (r := ⟨σ.pc, env.ctx, s⟩) hat cdl_family)
+    rfl (x.eval env) [x] rest hσ rfl rfl rfl rfl rfl rfl (by simp; omega) (by omega)
     (fun _ _ => by
-      show Bytes.toU256 (env.ctx.calldata.sliceD (Nat.toU256 off).toNat 32 0) :: _ =
-        (mk cfg (.arg (off % W))).eval env :: _
-      rw [mk_eval hcfg, lit_toNat]
-      rfl)
+      show Bytes.toU256 (env.ctx.calldata.sliceD (x.eval env).toNat 32 0) :: _ =
+        (mk cfg (.arg (cdBase x) (cdOff x))).eval env :: _
+      rw [mk_eval hcfg]
+      show _ = Bytes.toU256 (env.ctx.calldata.sliceD (((cdBase x).eval env).toNat + cdOff x) 32 0) :: _
+      rw [cdBase_toNat])
 
 theorem pop_lifts {env : Env} {σ : SymState}
     (hat : PlainOp.At env.ctx.code σ.pc .pop)

@@ -37,7 +37,8 @@ partial def brief (d : Nat) (e : Expr) : String :=
   if d = 0 then "…" else
   match e with
   | .lit n => s!"{n}"
-  | .arg o => s!"arg {o}"
+  | .arg (.lit 0) o => s!"arg {o}"
+  | .arg b o => s!"arg({brief (d-1) b}+{o})"
   | .env x => s!"{reprStr x}"
   | .obs i => s!"obs {i}"
   | .rdsize j => s!"rdsize {j}"
@@ -51,7 +52,7 @@ where briefD (d : Nat) : Data → String
   | .nil => "."
   | .cons w ws => s!"{brief d w} :: {briefD d ws}"
   | .part e s l ws => s!"part({brief d e},{s},{l}) :: {briefD d ws}"
-  | .cd o l ws => s!"cd({o},{l}) :: {briefD d ws}"
+  | .cd _ o l ws => s!"cd({o},{l}) :: {briefD d ws}"
   | .lit bs ws => s!"lit[{bs.length}] :: {briefD d ws}"
   | .rd j o l ws => s!"rd({j},{o},{l}) :: {briefD d ws}"
   | .zeros l ws => s!"zeros({l}) :: {briefD d ws}"

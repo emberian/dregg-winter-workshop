@@ -51,7 +51,7 @@ set_option maxRecDepth 100000 in
 /-- Every fact the statements below use about the transfer path, in one kernel evaluation of the
 lifted tree's walk and the path's spec (the kernel shares nothing between declarations). -/
 theorem transfer_facts : (transferRel.walk transferDirs).isSome = true ∧ transferSpec.defs = [] ∧
-    transferSpec.plan.base = [.env .callvalue, .env .caller, .arg 36, .arg 4] ∧
+    transferSpec.plan.base = [.env .callvalue, .env .caller, .arg (.lit 0) 36, .arg (.lit 0) 4] ∧
     transferSpec.plan.loads.length = 2 ∧ transferSpec.conds = transferPath.1 ∧
     transferSpec.outs = (transferPath.2.writes.flatMap fun (k, v) => [k, v]) ++ [.lit 1] ∧
     transferPath.2.writes.length = 2 ∧
@@ -66,7 +66,7 @@ theorem transferSpec_defs : transferSpec.defs = [] := transfer_facts.2.1
 
 def transferCircuit : SlabCircuit := SlabM.build (lowerPath transferSpec)
 
-theorem transferSpec_base : transferSpec.plan.base = [.env .callvalue, .env .caller, .arg 36, .arg 4] :=
+theorem transferSpec_base : transferSpec.plan.base = [.env .callvalue, .env .caller, .arg (.lit 0) 36, .arg (.lit 0) 4] :=
   transfer_facts.2.2.1
 
 theorem transferSpec_shape : transferSpec.plan.loads.length = 2 ∧ transferSpec.conds = transferPath.1 ∧
@@ -118,8 +118,8 @@ theorem transfer_of {w : Nat → BitVec 64} (pub : List WWord) (hlen : pub.lengt
     match j, he with
     | 0, he => cases he; exact hvalue
     | 1, he => cases he; exact hcaller
-    | 2, he => cases he; exact hwad
-    | 3, he => cases he; exact hto
+    | 2, he => cases he; simpa only [eval_arg_zero] using hwad
+    | 3, he => cases he; simpa only [eval_arg_zero] using hto
   · intro j hj
     have hnb : transferSpec.nb = 4 := by unfold PathSpec.nb; rw [transferSpec_base]; rfl
     have hnl' : transferSpec.nl = 2 := hnl
@@ -318,7 +318,7 @@ theorem transferBalanceRevert_shape : (transferRel.walk transferBalanceDirs).isS
     (pathOf transferRel transferBalanceDirs).2.writes = [] ∧
     (pathOf transferRel transferBalanceDirs).2.leaf = some (.revert, .nil, 0) ∧
     transferBalanceRevertSpec.defs = [] ∧
-    transferBalanceRevertSpec.plan.base = [.env .callvalue, .env .caller, .arg 36] ∧
+    transferBalanceRevertSpec.plan.base = [.env .callvalue, .env .caller, .arg (.lit 0) 36] ∧
     transferBalanceRevertSpec.nb = 3 ∧ transferBalanceRevertSpec.nl = 1 := by
   decide +kernel
 
@@ -351,7 +351,7 @@ theorem transferBalanceRevert_proved {pubIo : List (BitVec 64)} {w : Nat → Bit
     match j, he with
     | 0, he => cases he; exact hvalue
     | 1, he => cases he; exact hcaller
-    | 2, he => cases he; exact hwad
+    | 2, he => cases he; simpa only [eval_arg_zero] using hwad
   · intro j hj
     rw [hnb, hnl]
     rw [hnl] at hj
@@ -376,7 +376,7 @@ theorem transferFromBalanceRevert_shape :
     (pathOf transferFromRel transferFromBalanceDirs).2.writes = [] ∧
     (pathOf transferFromRel transferFromBalanceDirs).2.leaf = some (.revert, .nil, 0) ∧
     transferFromBalanceRevertSpec.defs = [] ∧
-    transferFromBalanceRevertSpec.plan.base = [.env .callvalue, .arg 4, .arg 68] ∧
+    transferFromBalanceRevertSpec.plan.base = [.env .callvalue, .arg (.lit 0) 4, .arg (.lit 0) 68] ∧
     transferFromBalanceRevertSpec.nb = 3 ∧ transferFromBalanceRevertSpec.nl = 1 := by
   decide +kernel
 
@@ -406,8 +406,8 @@ theorem transferFromBalanceRevert_proved {pubIo : List (BitVec 64)} {w : Nat →
     rw [hbase] at he
     match j, he with
     | 0, he => cases he; exact hvalue
-    | 1, he => cases he; exact hsrc
-    | 2, he => cases he; exact hwad
+    | 1, he => cases he; simpa only [eval_arg_zero] using hsrc
+    | 2, he => cases he; simpa only [eval_arg_zero] using hwad
   · intro j hj
     rw [hnb, hnl]
     rw [hnl] at hj
@@ -431,7 +431,7 @@ theorem transferFromAllowanceRevert_shape :
     (pathOf transferFromRel transferFromAllowanceDirs).2.writes = [] ∧
     (pathOf transferFromRel transferFromAllowanceDirs).2.leaf = some (.revert, .nil, 0) ∧
     transferFromAllowanceRevertSpec.defs = [] ∧
-    transferFromAllowanceRevertSpec.plan.base = [.env .callvalue, .arg 4, .arg 68, .env .caller] ∧
+    transferFromAllowanceRevertSpec.plan.base = [.env .callvalue, .arg (.lit 0) 4, .arg (.lit 0) 68, .env .caller] ∧
     transferFromAllowanceRevertSpec.nb = 4 ∧ transferFromAllowanceRevertSpec.nl = 2 := by
   decide +kernel
 
@@ -465,8 +465,8 @@ theorem transferFromAllowanceRevert_proved {pubIo : List (BitVec 64)} {w : Nat �
     rw [hbase] at he
     match j, he with
     | 0, he => cases he; exact hvalue
-    | 1, he => cases he; exact hsrc
-    | 2, he => cases he; exact hwad
+    | 1, he => cases he; simpa only [eval_arg_zero] using hsrc
+    | 2, he => cases he; simpa only [eval_arg_zero] using hwad
     | 3, he => cases he; exact hcaller
   · intro j hj
     rw [hnb, hnl]

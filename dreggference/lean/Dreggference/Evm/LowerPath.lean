@@ -36,6 +36,10 @@ holds the published storage words at the published keys, and in which each defin
 is its definition's value, the path's remaining conditions hold, the published keys are the
 keys the path reads, and the published outputs are the path's writes and returned words.
 
+Call data at a computed offset (`arg` or `cd` whose base is not a literal) has no atom: the
+circuit holds a row no witness satisfies there (`compileE` finds no atom for it), until call data
+reads are published as records.
+
 The atoms are the call data words, the context words, the observed words, the return data
 sizes and the return data words (`.word (.rd j o 32 .nil)`): call data and return data bytes the
 path reads are read out of these words. Planning the atoms and entry reads (`Expr.planS`) visits each distinct node once: a node already
@@ -67,7 +71,8 @@ def Expr.planS (dfd : List Nat) (e : Expr) (st : Plan × List Expr) : Plan × Li
   if st.2.any (·.beqP e) then st else
   match e with
   | .lit _ => (st.1, e :: st.2)
-  | .arg _ | .env _ | .rdsize _ => ({ st.1 with base := addP st.1.base e }, e :: st.2)
+  | .env _ | .rdsize _ | .arg (.lit _) _ => ({ st.1 with base := addP st.1.base e }, e :: st.2)
+  | .arg _ _ => (st.1, e :: st.2)
   | .obs i =>
     if i ∈ dfd then (st.1, e :: st.2) else ({ st.1 with base := addP st.1.base e }, e :: st.2)
   | .op1 _ a => a.planS dfd (st.1, e :: st.2)
@@ -82,9 +87,10 @@ def Data.planS (dfd : List Nat) : Data → Plan × List Expr → Plan × List Ex
   | .nil, st => st
   | .cons x xs, st => xs.planS dfd (x.planS dfd st)
   | .part x _ _ xs, st => xs.planS dfd (x.planS dfd st)
-  | .cd o l xs, st =>
-    let b := (List.range ((l + 31) / 32)).foldl (fun b k => addP b (.arg (o + 32 * k))) st.1.base
+  | .cd (.lit n) o l xs, st =>
+    let b := (List.range ((l + 31) / 32)).foldl (fun b k => addP b (.arg (.lit n) (o + 32 * k))) st.1.base
     xs.planS dfd ({ st.1 with base := b }, st.2)
+  | .cd _ _ _ xs, st => xs.planS dfd st
   | .rd j o l xs, st =>
     let b := (List.range ((l + 31) / 32)).foldl
       (fun b k => addP b (.word (.rd j (o + 32 * k) 32 .nil))) st.1.base
