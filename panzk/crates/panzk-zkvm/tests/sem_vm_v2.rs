@@ -170,8 +170,8 @@ fn scenario1_recursive_adt_tree_evaluator_and_untaken_zero_cost() {
     // Prove & verify in Transparent BinPcs (`SPO1`) mode + binary wire codec roundtrip.
     let proof = prog.prove(&exec, &SemProveOptions::new(SemBinPcsPolicy::new(BinTarget::Qrom128), [0x11; 32])).unwrap();
     assert_eq!(proof.trace_shape.region_lane_vars, vec![Some(3), Some(2), None]);
-    // Untaken region R_2 produces ZERO region entries, and active regions share ONE ragged outer sumcheck!
-    assert_eq!(proof.inner.regions.num_regions(), 2);
+    // Untaken region R_2 has no rows; the entry and the active regions share ONE ragged outer sumcheck.
+    assert_eq!(proof.inner.regions.num_regions(), 3);
     let expected_w_max = (6 + prog.regions()[0].system.transparent_row_vars() + 3)
         .max(6 + prog.regions()[1].system.transparent_row_vars() + 2);
     assert_eq!(proof.inner.regions.outer.len(), expected_w_max);
@@ -645,7 +645,7 @@ fn scenario6_skewed_multi_region_ragged_sumcheck_benchmark_and_falsifiers() {
         binpcs_proof.trace_shape.region_lane_vars,
         vec![Some(0), Some(2), Some(4), Some(6), Some(8), None]
     );
-    assert_eq!(binpcs_proof.inner.regions.num_regions(), 5);
+    assert_eq!(binpcs_proof.inner.regions.num_regions(), 6);
     // Calls into five regions of unequal depths `0..=8` read one target of five parts
     // (1 + 4 + 16 + 64 + 256 lanes, 2^9 entries): one index side of 9 rounds, one batch per part.
     assert_eq!(binpcs_proof.inner.exec_links.len(), 1);
@@ -810,9 +810,9 @@ fn scenario7_oblivious_cond_sclk_hides_branches_and_loop_trip_counts() {
     // Both traces produce IDENTICALLY shaped proofs across every coprocessor & opening batch!
     // (Only the random-query deduplicated Merkle multiproof sibling count in `opening.trace` varies with Fiat-Shamir coins.)
     assert_eq!(proof_a.trace_shape, proof_b.trace_shape);
-    assert_eq!(proof_a.regions.inner().num_regions(), 4);
-    assert_eq!(proof_b.regions.inner().num_regions(), 4);
-    assert_eq!(proof_a.entry.inner().byte_len(), proof_b.entry.inner().byte_len());
+    assert_eq!(proof_a.regions.inner().num_regions(), 5);
+    assert_eq!(proof_b.regions.inner().num_regions(), 5);
+    assert_eq!(proof_a.regions.inner().byte_len(), proof_b.regions.inner().byte_len());
     assert_eq!(proof_a.regions.inner().byte_len(), proof_b.regions.inner().byte_len());
     assert_eq!(proof_a.regions.inner().inners.iter().map(Vec::len).collect::<Vec<_>>(), proof_b.regions.inner().inners.iter().map(Vec::len).collect::<Vec<_>>());
     assert_eq!((proof_a.regions.products().len(), proof_b.regions.products().len()), (4, 4));
@@ -918,7 +918,7 @@ fn scenario8_oblivious_fuel_quantization_hides_secret_loop_trip_counts() {
 
     // Identical proof shapes & coprocessor silhouettes across both secret trip counts!
     assert_eq!(proof_short.trace_shape, proof_long.trace_shape);
-    assert_eq!(proof_short.entry.inner().byte_len(), proof_long.entry.inner().byte_len());
+    assert_eq!(proof_short.regions.inner().byte_len(), proof_long.regions.inner().byte_len());
     assert_eq!(proof_short.regions.inner().num_regions(), proof_long.regions.inner().num_regions());
     assert_eq!(proof_short.regions.inner().byte_len(), proof_long.regions.inner().byte_len());
     assert_eq!(proof_short.regions.products().len(), proof_long.regions.products().len());
@@ -1053,7 +1053,7 @@ fn sem_vm_oblivious_uniform_zkpcs_hides_branch_and_tree_depth() {
     let pa = tree_prog.prove(&small, &SemProveOptions::with_fixed_seed_for_testing(SemHidingPolicy::oblivious(profile, &envelope), [0x91; 32])).unwrap();
     let pb = tree_prog.prove(&big, &SemProveOptions::with_fixed_seed_for_testing(SemHidingPolicy::oblivious(profile, &envelope), [0x92; 32])).unwrap();
     assert_eq!(pa.trace_shape, pb.trace_shape);
-    assert_eq!(pa.entry.inner().byte_len(), pb.entry.inner().byte_len());
+    assert_eq!(pa.regions.inner().byte_len(), pb.regions.inner().byte_len());
     assert_eq!(pa.regions.inner().byte_len(), pb.regions.inner().byte_len());
     assert_eq!(pa.wiring.inner().byte_len(), pb.wiring.inner().byte_len());
     assert_eq!(pa.opening.batch_byte_len(), pb.opening.batch_byte_len());

@@ -17,7 +17,7 @@ use dsig_field::duplex::DuplexTap;
 use dsig_slab::carried_public::{PublicMatrixClaim, PublicMatrixOracle, WordSystemConstOracle, WordSystemWiringOracle};
 
 use crate::dag_pcd::{DagPcdError, FoldedMatrixGroupSummary};
-use crate::sem_vm::{ExtractedChildZkTrace, SemVmError, SemVmProgram, SemVmZkProof};
+use crate::sem_vm::{ExtractedChildZkTrace, SemTraceShape, SemVmError, SemVmProgram, SemVmZkProof};
 
 use super::{append_word_claims, ragged_points, side_selectors};
 
@@ -42,14 +42,18 @@ pub(super) fn check_receiver_source_table(
     Ok(())
 }
 
-/// The receiver source table of `program`: its region count, then per region its ordinal, row
-/// and segment variables and the six words of each of its wiring and constant matrix ids.
+/// The receiver source table of `program`: the number of rows of its regions batch when every
+/// region is active and the proof has no sponge rows, then per row its label
+/// ([`regions_batch_labels`]: the entry first, then each region), row and segment variables and
+/// the six words of each of its wiring and constant matrix ids.
 fn receiver_source_table(program: &SemVmProgram) -> String {
-    let mut table = format!("{}\n", program.regions().len());
-    for (ordinal, region) in program.regions().iter().enumerate() {
-        let system = &region.system;
+    let n = program.regions().len() as u64;
+    let systems = std::iter::once((n, program.plain_entry_system()))
+        .chain(program.regions().iter().enumerate().map(|(k, r)| (k as u64, &r.system)));
+    let mut table = format!("{}\n", 1 + program.regions().len());
+    for (ordinal, system) in systems {
         let mut words = vec![
-            ordinal as u64,
+            ordinal,
             system.transparent_row_vars() as u64,
             system.transparent_segment_vars() as u64,
         ];
@@ -63,6 +67,19 @@ fn receiver_source_table(program: &SemVmProgram) -> String {
     table
 }
 
+/// The label of each row of the regions batch in a leaf source record and in the receiver's
+/// table: the entry (the batch's region 0) is labelled one past the program's last region, an
+/// active region by its ordinal, the sponge's rows two past the last region.
+fn regions_batch_labels(program: &SemVmProgram, shape: &SemTraceShape) -> Vec<u64> {
+    let n = program.regions().len() as u64;
+    let mut labels = vec![n];
+    labels.extend(shape.region_lane_vars.iter().enumerate().filter(|(_, lv)| lv.is_some()).map(|(k, _)| k as u64));
+    if shape.hash_log_instances.is_some() {
+        labels.push(n + 1);
+    }
+    labels
+}
+
 /// Prover witness values for the registered source row. The emitted book
 /// checks the points and group positions; these host evaluations do not
 /// authorize a child. The ordinary route retains `leaf_word_claims`.
@@ -74,7 +91,7 @@ pub(super) fn registered_leaf_word_claims(
     ends: &[usize],
 ) -> Result<Vec<PublicMatrixClaim>, DagPcdError> {
     let bad = || DagPcdError::StatementMismatch("invalid registered leaf source layout");
-    let step = trace.coprocessors.get(1)
+    let step = trace.coprocessors.first()
         .filter(|s| s.family_tag == 1 && s.products > 0).ok_or_else(bad)?;
     let ragged = proof.regions.inner();
     let first_outer = ends.partition_point(|&end| end <= step.a_run_off + 2);
@@ -83,13 +100,11 @@ pub(super) fn registered_leaf_word_claims(
         .collect::<Result<_, _>>()?;
     let gamma = squeezed(tap, first_outer + ragged.outer.len()).ok_or_else(bad)?;
     let first_inner = first_outer + ragged.outer.len() + 1;
-    let mut active = proof.trace_shape.region_lane_vars.iter().enumerate()
-        .filter(|(_, lv)| lv.is_some());
+    let systems = program.regions_batch_systems(&proof.trace_shape, true);
+    if systems.len() != ragged.inners.len() { return Err(bad()); }
     let mut claims = Vec::new();
     let mut inner_start = 0;
-    for rounds in &ragged.inners {
-        let (region_ordinal, _) = active.next().ok_or_else(bad)?;
-        let system = &program.regions().get(region_ordinal).ok_or_else(bad)?.system;
+    for (rounds, &system) in ragged.inners.iter().zip(&systems) {
         let row = outer.get(..6 + system.transparent_row_vars()).ok_or_else(bad)?;
         if rounds.len() != system.transparent_segment_vars() { return Err(bad()); }
         let rho: Vec<_> = (inner_start..inner_start + rounds.len())
@@ -98,7 +113,6 @@ pub(super) fn registered_leaf_word_claims(
         append_word_claims(&mut claims, system, row, &rho, &side_selectors(gamma));
         inner_start += rounds.len();
     }
-    if active.next().is_some() { return Err(bad()); }
     Ok(claims)
 }
 
@@ -114,7 +128,7 @@ pub(super) fn build_leaf_source_descriptor(
     native_claims: &[PublicMatrixClaim],
 ) -> Result<LeafSourceDescriptor, DagPcdError> {
     let bad = || DagPcdError::StatementMismatch("invalid leaf source descriptor");
-    let step = trace.coprocessors.get(1)
+    let step = trace.coprocessors.first()
         .filter(|s| s.family_tag == 1 && s.products > 0).ok_or_else(bad)?;
     // The native recorder checks every absorbed message and squeeze boundary.
     let (outer, inner, gamma) = ragged_points(tap, ends, step, &proof.regions)?;
@@ -131,14 +145,13 @@ pub(super) fn build_leaf_source_descriptor(
     }
 
     let selectors = side_selectors(gamma);
-    let mut active = proof.trace_shape.region_lane_vars.iter().enumerate()
-        .filter(|(_, lv)| lv.is_some());
+    let labels = regions_batch_labels(program, &proof.trace_shape);
+    let systems = program.regions_batch_systems(&proof.trace_shape, true);
+    if systems.len() != ragged.inners.len() || labels.len() != systems.len() { return Err(bad()); }
     let mut source_words = Vec::with_capacity(8 * ragged.inners.len());
     let mut expected = Vec::new();
     let mut segment_start = 0;
-    for rounds in &ragged.inners {
-        let (region_ordinal, _) = active.next().ok_or_else(bad)?;
-        let system = &program.regions().get(region_ordinal).ok_or_else(bad)?.system;
+    for ((rounds, &system), &region_ordinal) in ragged.inners.iter().zip(&systems).zip(&labels) {
         let row_vars = system.transparent_row_vars();
         let segment_vars = system.transparent_segment_vars();
         if rounds.len() != segment_vars || outer.len() < 6 + row_vars
@@ -161,7 +174,7 @@ pub(super) fn build_leaf_source_descriptor(
         ]);
         segment_start += segment_vars;
     }
-    if active.next().is_some() || segment_start != inner.len() || expected != native_claims {
+    if segment_start != inner.len() || expected != native_claims {
         return Err(bad());
     }
     let record_words = 16 + source_words.len();

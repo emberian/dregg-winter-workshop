@@ -659,10 +659,9 @@ fn transcript_measure() {
         let i = &proof.inner;
         let opt = |x: Option<Vec<u8>>| x.map_or(0, |v| v.len());
         println!(
-            "proof {} B: opening {} entry {} regions {} arena_link {} exec_links {} adjacent {} perm {} aligned {} wiring {}",
+            "proof {} B: opening {} regions {} arena_link {} exec_links {} adjacent {} perm {} aligned {} wiring {}",
             proof.to_bytes().len(),
             proof.opening.to_bytes().len(),
-            i.entry.to_bytes().len(),
             i.regions.to_bytes().len(),
             opt(i.arena_link.as_ref().map(|x| x.to_bytes())),
             i.exec_links.iter().map(|x| x.to_bytes().len()).sum::<usize>(),

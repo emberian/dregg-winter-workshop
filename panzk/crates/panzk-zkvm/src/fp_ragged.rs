@@ -37,14 +37,14 @@ pub(crate) fn check_child(
     state: [u64; 25],
 ) {
     // Recover the full multi-block τ draw on an isolated transcript.
-    // The registered SemVM entry uses 56 sends and one product.
-    const BASE: usize = 59;
-    const FIRST: usize = 4;
+    // The regions batch is the child's first run: its masks and queries come first.
+    const BASE: usize = 0;
+    const FIRST: usize = 0;
     let start = before.pending_len();
     assert_eq!(start, 5);
     let initial_state = *before.state();
     let (ragged, tape) = with_duplex_tap(|| {
-        before.absorb_word(b"dsig-spine/zk/coprocessor", 1);
+        before.absorb_word(b"dsig-spine/zk/coprocessor", 0);
         let (_, qs) = run_coprocessor_verifier(co, layout, proof, BASE, &mut before).unwrap();
         before.align();
         qs

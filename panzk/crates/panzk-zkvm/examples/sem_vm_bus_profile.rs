@@ -219,7 +219,6 @@ fn bytes_report(p: &SemVmBinPcsProof) {
     let opt = |b: Option<Vec<u8>>| b.map_or(0, |v| v.len());
     let rows: Vec<(&str, usize)> = vec![
         ("opening", p.opening.to_bytes().len()),
-        ("entry", i.entry.to_bytes().len()),
         ("regions", i.regions.to_bytes().len()),
         ("arena_link", opt(i.arena_link.as_ref().map(|x| x.to_bytes()))),
         ("keccak", opt(i.keccak.as_ref().map(|x| x.to_bytes()))),
@@ -238,10 +237,8 @@ fn bytes_report(p: &SemVmBinPcsProof) {
 fn zk_bytes_report(p: &SemVmZkProof) {
     let rows: Vec<(&str, usize)> = vec![
         ("opening", p.opening.byte_len()),
-        ("entry", p.entry.inner().byte_len() + p.entry.added_bytes()),
         ("regions", p.regions.inner().byte_len() + p.regions.added_bytes()),
         ("fields", p.fields.iter().map(|x| x.inner().byte_len() + x.added_bytes()).sum()),
-        ("keccak", p.keccak.as_ref().map_or(0, |x| x.inner().byte_len() + x.added_bytes())),
         ("intmul", p.intmul.as_ref().map_or(0, |x| x.inner().byte_len() + x.added_bytes())),
         ("exec_links", p.exec_links.iter().map(|x| x.inner().byte_len() + x.added_bytes()).sum()),
         ("arena_link", p.arena_link.as_ref().map_or(0, |x| x.inner().byte_len() + x.added_bytes())),

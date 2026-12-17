@@ -215,7 +215,7 @@ impl SuccessorPlan {
     pub fn check_opening_shape(&self, proof: &SemVmZkProof) -> Result<(), SemVmError> {
         if proof.trace_shape != self.shape
             || proof.regions.inner().num_regions()
-                != self.shape.region_lane_vars.iter().flatten().count()
+                != 1 + self.shape.region_lane_vars.iter().flatten().count() + usize::from(self.shape.hash_log_instances.is_some())
         {
             return Err(hidden_shape_mismatch());
         }

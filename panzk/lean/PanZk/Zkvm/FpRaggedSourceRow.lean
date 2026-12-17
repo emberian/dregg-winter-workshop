@@ -24,6 +24,21 @@ structure Grammar where
   claims : Nat
   deriving Inhabited
 
+/-- The sends of a regions batch over `specs` with `outer` shared rounds
+(`RaggedSimdWordAndCo::hidden_shape`): three a round, then per region its
+three finals, two a round of its inner sum-check and its masked segment value. -/
+def batchSends (specs : List RegionSpec) (outer : Nat) : Nat :=
+  3 * outer + (specs.map fun s => 4 + 2 * s.segmentVars).sum
+
+/-- The shared outer rounds of the regions batch a registered grammar's first
+run describes, when its sends are `batchSends specs w` for one `w`. -/
+def outerRoundsOf (specs : List RegionSpec) (sends : Nat) : Option Nat :=
+  let rest := (specs.map fun s => 4 + 2 * s.segmentVars).sum
+  if rest ≤ sends ∧ (sends - rest) % 3 = 0 then some ((sends - rest) / 3) else none
+
+example : batchSends [⟨3, 4, 11, [], []⟩, ⟨0, 8, 15, [], []⟩] 15 = 45 + 26 + 34 := rfl
+example : outerRoundsOf [⟨3, 4, 11, [], []⟩] (batchSends [⟨3, 4, 11, [], []⟩] 10) = some 10 := rfl
+
 private def word (n : Nat) : SP Nat := SP.const (BitVec.ofNat 64 n)
 
 private def drawWords (pSqueezed sq : Nat) : SP (List Nat) := do
@@ -82,11 +97,19 @@ private def expectedSource (idx selectors firstSelectors : Nat)
   SP.add own (← SP.mux (← SP.isZero idx) (← word 0) before)
 
 /-- One leaf-specific row. Its first check binds the newly appended section
-and the ragged coprocessor's run pointer; later checks walk every registered
-source and every squeeze locator. -/
+and the regions batch's run pointer (the child's first run: the entry's rows,
+then each region's, one row of `specs` each, with `outerRounds` shared rounds);
+later checks walk every registered source and every squeeze locator. Every
+count and offset is a function of `specs` and `outerRounds`. -/
 def sourceRow (id : Nat) (grammars : List Grammar)
-    (specs : List RegionSpec) : SemSrc :=
+    (specs : List RegionSpec) (outerRounds : Nat) : SemSrc :=
     SP.regionC id "fp_ragged_leaf_source" 1 8 do
+  let k := specs.length
+  let innerTotal := (specs.map (·.segmentVars)).sum
+  let recordW := 16 + 8 * k
+  let regionOf := specs.zipIdx.flatMap fun (s, j) => List.replicate s.segmentVars j
+  let gammaOff := 2 + 15 * outerRounds + 15 * k
+  let crossOff := gammaOff + 10 * innerTotal + 10 * k
   let one ← word 1; let z ← word 0
   let idx ← SP.arg0
   let pGroups ← SP.carryIn 0; let nGroups ← SP.carryIn 1
@@ -121,14 +144,14 @@ def sourceRow (id : Nat) (grammars : List Grammar)
     ← neqWords [nChildren, nRecursive] [← word 2, z],
     ← neqWords [firstHdr.getD 0 z, firstHdr.getD 15 z,
       secondHdr.getD 0 z, secondHdr.getD 15 z, sectionWords.getD 1 z]
-      [z, ← word 40, one, ← word 40, ← word 80],
+      [z, ← word recordW, one, ← word recordW, ← word (2 * recordW)],
     ← SP.neZero (← SP.shr pAbsorbed 32),
     ← SP.neZero (← SP.shr pGroups 32),
     ← SP.neZero (← SP.shr pSqueezed 32),
     ← neqWords [sectionWords.getD 0 z, hdr.getD 0 z, regions, finalRounds,
       outerRounds, innerRounds, productCount, crossCount]
-        [← word 2, idx, ← word 3, ← word 3, ← word 15, ← word 42,
-         ← word 3, ← word 3],
+        [← word 2, idx, ← word k, ← word k, ← word outerRounds, ← word innerTotal,
+         ← word k, ← word k],
     ← neqWords [recordWords] [← SP.addK (← SP.shl regions 3) 16#64],
     ← SP.isZero regions, ← SP.isZero outerSq, ← SP.neZero sourceHi,
     ← neqWords [gammaSq, innerSq, hdr.getD 3 z]
@@ -137,30 +160,30 @@ def sourceRow (id : Nat) (grammars : List Grammar)
     ← neqWords [sectionWords.getD 1 z]
         [← SP.add (firstHdr.getD 15 z) recordWords],
     ← neqWords [sourceCount] [← SP.shl sources 1]])
-  let copCell ← SP.add pCops (← mul5NoMulSP (← SP.addK cumCops 1#64))
+  let copCell ← SP.add pCops (← mul5NoMulSP cumCops)
   let cop ← readCells one copCell 5
   SP.trapIf (← neqWords [cop.getD 2 z, cop.getD 3 z, cop.getD 4 z,
       cop.getD 5 z, cop.getD 6 z, cop.getD 7 z,
       productCount, crossCount]
-    [one, ← word 141, ← word 3,
+    [one, ← word (batchSends specs outerRounds), ← word k,
       hdr.getD 1 z, hdr.getD 2 z, hdr.getD 3 z, regions, regions])
-  let gammaEnd ← SP.addK (hdr.getD 1 z) 272#64
-  SP.trapIf (← neqWords [hdr.getD 2 z] [← SP.addK (hdr.getD 1 z) 722#64])
+  let gammaEnd ← SP.addK (hdr.getD 1 z) (BitVec.ofNat 64 gammaOff)
+  SP.trapIf (← neqWords [hdr.getD 2 z] [← SP.addK (hdr.getD 1 z) (BitVec.ofNat 64 crossOff)])
   let startEnd ← endAt pAbsorbed pSqueezed (← SP.subK outerSq 1#64)
   SP.trapIf (← neqWords [startEnd] [← SP.addK (hdr.getD 1 z) 2#64])
-  for i in List.range 15 do
+  for i in List.range outerRounds do
     let got ← endAt pAbsorbed pSqueezed (← SP.addK outerSq (BitVec.ofNat 64 i))
     SP.trapIf (← neqWords [got] [← SP.addK (hdr.getD 1 z)
       (BitVec.ofNat 64 (2 + 15*(i+1)))])
   let gammaGot ← endAt pAbsorbed pSqueezed gammaSq
   SP.trapIf (← neqWords [gammaGot] [gammaEnd])
-  for i in List.range 42 do
-    let active := if i < 15 then 0 else if i < 29 then 1 else 2
+  for i in List.range innerTotal do
+    let active := regionOf.getD i 0
     let got ← endAt pAbsorbed pSqueezed (← SP.addK innerSq (BitVec.ofNat 64 i))
     SP.trapIf (← neqWords [got] [← SP.addK gammaEnd
       (BitVec.ofNat 64 (10*(i+1)+5*active))])
   let sealGot ← endAt pAbsorbed pSqueezed (hdr.getD 3 z)
-  SP.trapIf (← neqWords [sealGot] [← SP.addK (hdr.getD 2 z) 15#64])
+  SP.trapIf (← neqWords [sealGot] [← SP.addK (hdr.getD 2 z) (BitVec.ofNat 64 (5 * k))])
   let gammaW := (← drawWords pSqueezed gammaSq).take 5
   let pole ← SP.isZero (← neqWords gammaW [one, z, z, z, z])
   SP.trapIf (← neqWords [selectors] [← SP.mux pole (← word 3) one])

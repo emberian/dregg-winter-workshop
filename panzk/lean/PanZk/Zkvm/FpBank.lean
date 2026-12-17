@@ -14,8 +14,9 @@ open PanZk.Zkvm.SemVmQueryPhase
 
 set_option autoImplicit false
 
-/-- The absorbed words of a child's entry run, the `WordAndCo` of the entry circuit over one region
-with one product: the run and segment words, five words for each of three coefficients a round of
+/-- The absorbed words of the `WordAndCo` run of an entry circuit alone, over one region with one
+product (the run of the bank fixture `fp_bank_entry_product`; a SemVM child proves its entry rows
+as region 0 of its regions batch): the run and segment words, five words for each of three coefficients a round of
 the outer sum-check, the three finals, five words for each of two coefficients a round of the inner
 sum-check, the masked segment value, the product value, then the opened product and cross values. -/
 structure EntryRun where
