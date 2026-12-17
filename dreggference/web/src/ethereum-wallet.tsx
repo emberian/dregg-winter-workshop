@@ -10,6 +10,7 @@ import { SCAN_ADDRESS } from "./evm-scan-memo";
 import { selectEvmPayment } from "./evm-select";
 import { buildEvmSpend, checkExitPDeployment, type EvmRecipient, type EvmSpendDeployment } from "./evm-wallet-spend";
 import { readSepoliaActivity, type SepoliaActivity } from "./ethereum-activity";
+import { ethDeployment } from "./buyer/eth-pins";
 import type { VaultWasm, WalletDescriptor } from "./vault";
 
 type Session = { vault: VaultWasm; descriptor: WalletDescriptor };
@@ -882,6 +883,10 @@ export function EthereumWallet(props: Props) {
               <a href={external("address", sender())} target="_blank" rel="noreferrer"><code>{sender()}</code></a>
               <p>{direct() ? "This account pays for deposits and gas. Withdrawals return here." :
                 "Read only. Switch to a regular Ethereum account. This wallet cannot recover deposits forwarded by a smart account."}</p>
+              <Show when={direct() && deployment()?.chainId === ethDeployment?.service.chain_id && ethDeployment}>
+                <p><a id="eth-compute" href="#buy/ethereum">Open Compute</a> to pay from this public account.
+                  Withdraw any notes you want to use first. Compute asks for a separate payment approval.</p>
+              </Show>
             </Show>
           </Show>
         </section>

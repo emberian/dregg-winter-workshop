@@ -29,8 +29,8 @@ function setPos(i:number){
   if(bottom>0)results.scrollTop+=bottom;
   else if(top<0)results.scrollTop+=top;
 }
-const defaults=["lab/exchange","image/inference","image/inference/simd","image/inference/gpu","image/history",
-  "lab/prover","lab/roles/projection","protocol","protocol/recover","swap","buy/ethereum"];
+const defaults=["sepolia","buy/ethereum","lab/exchange","image/inference","image/inference/simd","image/inference/gpu",
+  "image/history","lab/prover","lab/roles/projection","protocol","protocol/recover","swap"];
 function render(){
   const q=normal(input.value);
   const words=q.split(" ");

@@ -1,5 +1,6 @@
 // Local test automation only. Wallet Wasm issues all proofs, Lean emits all
 // payment verification runtimes. Test credentials only. See pool5-exit-funded.md.
+import {localModules} from "./fi-local-plan.mjs";
 import assert from "node:assert/strict";
 import {execFileSync,spawn} from "node:child_process";
 import {mkdtempSync,readFileSync,rmSync,writeFileSync} from "node:fs";
@@ -16,7 +17,6 @@ assert.ok(plan.atomicPublication && plan.profile==="DWWP3S03" && plan.rate===8);
 assert.equal(plan.nonce,0);
 assert.equal(plan.chainId,31337);
 const {vault,verifier:router,spendVkDigest:vk}=plan;
-const names=["ring","transcript","merkle","fold","constraints","pcs","regular","book","ordinary","air","router"];
 const hex=b=>"0x"+Buffer.from(b).toString("hex");
 const bytes=h=>Buffer.from(h.slice(2),"hex");
 const hash=b=>hex(keccak_256(b));
@@ -67,22 +67,10 @@ async function deploy(dual) {
     setup[name]=gas(r);
     return r.contractAddress;
   }
-  const txs=plan.txs;
-  assert.deepEqual(txs.map(t=>t.name),[...names,"bootstrap"]);
-  for(const {name,data,address,runtimeHash} of txs) {
-    if(dual && name==="router") {
-      await create(name,hex(artifact(name,"bin")),router,hash(artifact(name,"runtime")));
-    } else if(dual && name==="bootstrap") {
-      // Pin the new router in the ordinary constructor's dependency list.
-      const old=txs.slice(0,11).map(tx=>tx.runtimeHash.slice(2)).join("")+word(28*32);
-      const next=txs.slice(0,10).map(tx=>tx.runtimeHash.slice(2)).join("")+
-        hash(artifact("router","runtime")).slice(2)+word(28*32);
-      assert.equal(data.split(old).length,2);
-      await create(name,data.replace(old,next),address,runtimeHash);
-    } else await create(name,data,address,runtimeHash);
+  for(const {name,data,address,runtimeHash} of localModules(plan,dual ? modules : undefined)) {
+    const deployed=await create(name,data,address,runtimeHash);
+    if (name.startsWith("exit_")) extra[name.slice(5)]=deployed;
   }
-  if(dual) for(const name of names.slice(0,-1))
-    extra[name]=await create("exit_"+name,hex(artifact(name,"bin")),null,hash(artifact(name,"runtime")));
   assert.equal(hash(bytes(await rpc("eth_getCode",vault,"latest"))),plan.contracts.at(-1).runtimeHash);
   assert.equal(await view("poolScope()"),plan.scope);
   assert.equal(await view("proofVerifier()"),"0x"+word(router));
