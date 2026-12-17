@@ -180,27 +180,32 @@ def Fp.sqrt? (a : Fp) : Option Fp :=
 /-- One half. -/
 def Fp.half : Fp := Fp.inv 2
 
-/-- A square root of `a = a0 + a1 u` in `Fp2`, if `a` is a square: with `n` a root of the norm
-`a0² + a1²`, `x0² = (a0 ± n) / 2` and `x1 = a1 / (2 x0)`; the candidate is returned only if it
-squares to `a`. -/
-def Fp2.sqrt? (a : Fp2) : Option Fp2 :=
-  let check (x : Fp2) : Option Fp2 := if x * x = a then some x else none
+/-- A square root of `a = a0 + a1 u` in `K[u]/(u² - β)` over a base square root `sq`, inverse
+`inv` and `half = 2⁻¹`, if `a` is a square: with `n` a root of the norm `a0² - β a1²`,
+`x0² = (a0 ± n) / 2` and `x1 = a1 / (2 x0)`; the candidate is returned only if it squares to `a`.
+When `a1 = 0` the root is `√a0` or `√(-a0) u`. -/
+def Quad.sqrtWith {K : Type} [CommRing K] [DecidableEq K] {β : K} (sq : K → Option K)
+    (inv : K → K) (half : K) (a : Quad K β) : Option (Quad K β) :=
+  let check (x : Quad K β) : Option (Quad K β) := if x * x = a then some x else none
   if a.c1 = 0 then
-    match Fp.sqrt? a.c0 with
+    match sq a.c0 with
     | some s => check ⟨s, 0⟩
-    | none => match Fp.sqrt? (-a.c0) with
+    | none => match sq (-a.c0) with
       | some s => check ⟨0, s⟩
       | none => none
   else
-    match Fp.sqrt? (a.c0 * a.c0 + a.c1 * a.c1) with
+    match sq (a.c0 * a.c0 - β * (a.c1 * a.c1)) with
     | none => none
     | some n =>
-      let t := match Fp.sqrt? ((a.c0 + n) * Fp.half) with
+      let t := match sq ((a.c0 + n) * half) with
         | some x0 => some x0
-        | none => Fp.sqrt? ((a.c0 - n) * Fp.half)
+        | none => sq ((a.c0 - n) * half)
       match t with
       | none => none
-      | some x0 => check ⟨x0, a.c1 * Fp.inv (2 * x0)⟩
+      | some x0 => check ⟨x0, a.c1 * inv (2 * x0)⟩
+
+/-- A square root in `Fp2`, if `a` is a square (`Quad.sqrtWith` over `Fp.sqrt?`). -/
+def Fp2.sqrt? (a : Fp2) : Option Fp2 := Quad.sqrtWith Fp.sqrt? Fp.inv Fp.half a
 
 /-- RFC 9380 §4.1 `sgn0` on `Fp`: the parity of the canonical representative. -/
 def Fp.sgn0 (a : Fp) : Bool := a.val % 2 = 1

@@ -10,12 +10,11 @@ What a BLS12-381 circuit needs to conclude the specification's results from witn
 * `Fp` and `Fp2` have no zero divisors (`Fp.mul_eq_zero'`, `Fp2.mul_eq_zero`), `2 ≠ 0`, and `-1` is
   not a square in `Fp` (`(p - 1) / 2` is odd), so the norm `c0² + c1²` of a nonzero `Fp2` element
   is nonzero and `Fp2.inv` is its inverse (`Fp2.mul_inv`, `fp2InvLaw`).
-* `Fp.sqrt?` returns a root of every square, and it is `y` or `-y` for any root `y`
-  (`Fp.sqrt?_of_sq`); so does `Fp2.sqrt?` on the square of an element with a zero coordinate
-  (`Fp2.sqrt?_sq_real`, `Fp2.sqrt?_sq_imag`).
+* `Fp.sqrt?` and `Fp2.sqrt?` return a root of every square, and it is `y` or `-y` for any root `y`
+  (`Fp.sqrt?_of_sq`, `Fp2.sqrt?_of_sq`; the branches of `Quad.sqrtWith` are taken over any ring).
 * Negation flips the ZCash sign of every nonzero element (`Fp.lexLarge_neg`, `Fp2.lexLarge_neg`).
-* `decodeG1_eq`: with the 48 bytes read as one big-endian integer, compression
-  flag set, infinity flag clear, the coordinate bits equal to `x`, `y² = x³ + 4` and the sign flag
+* `decodeG1_eq`, `decodeG2_eq`: with the 48 (96) bytes read as one big-endian integer, compression
+  flag set, infinity flag clear, the coordinate bits equal to `x`, `y² = x³ + b` and the sign flag
   equal to `y`'s sign, the decoding is `(x, y)`.
 -/
 
@@ -136,9 +135,37 @@ theorem Fp2.sq_c0 (y : Fp2) : (y * y).c0 = y.c0 * y.c0 - y.c1 * y.c1 := by simp;
 
 theorem Fp2.sq_c1 (y : Fp2) : (y * y).c1 = 2 * (y.c0 * y.c1) := by simp; grind
 
-/-! The proofs below unfold `Fp2.sqrt?` and abstract `Fp.sqrt?`, `Fp.inv` and `Fp.half` before
-taking its branches with `split` and rewriting, so that the kernel never evaluates field arithmetic
-on open terms. -/
+/-! `Fp2.sqrt?` is `Quad.sqrtWith Fp.sqrt? Fp.inv Fp.half`; its branches are taken over an
+abstract ring, where nothing in a proof makes the kernel evaluate field arithmetic. -/
+
+section SqrtWith
+
+variable {K : Type} [CommRing K] [DecidableEq K] {β : K} {sq : K → Option K} {inv : K → K}
+  {half : K} {a : Quad K β}
+
+theorem Quad.sqrtWith_real {s : K} (hc1 : a.c1 = 0) (hs : sq a.c0 = some s)
+    (hsq : (⟨s, 0⟩ : Quad K β) * ⟨s, 0⟩ = a) : Quad.sqrtWith sq inv half a = some ⟨s, 0⟩ := by
+  unfold Quad.sqrtWith
+  simp [hc1, hs, hsq]
+
+theorem Quad.sqrtWith_imag {s : K} (hc1 : a.c1 = 0) (hnone : sq a.c0 = none)
+    (hs : sq (-a.c0) = some s) (hsq : (⟨0, s⟩ : Quad K β) * ⟨0, s⟩ = a) :
+    Quad.sqrtWith sq inv half a = some ⟨0, s⟩ := by
+  unfold Quad.sqrtWith
+  simp [hc1, hnone, hs, hsq]
+
+theorem Quad.sqrtWith_gen {n x0 : K} (hc1 : a.c1 ≠ 0)
+    (hn : sq (a.c0 * a.c0 - β * (a.c1 * a.c1)) = some n)
+    (hsel : sq ((a.c0 + n) * half) = some x0 ∨
+      (sq ((a.c0 + n) * half) = none ∧ sq ((a.c0 - n) * half) = some x0))
+    (hsq : (⟨x0, a.c1 * inv (2 * x0)⟩ : Quad K β) * ⟨x0, a.c1 * inv (2 * x0)⟩ = a) :
+    Quad.sqrtWith sq inv half a = some ⟨x0, a.c1 * inv (2 * x0)⟩ := by
+  unfold Quad.sqrtWith
+  rcases hsel with hA | ⟨hA, hB⟩
+  · simp [hc1, hn, hA, hsq]
+  · simp [hc1, hn, hA, hB, hsq]
+
+end SqrtWith
 
 /-- `Fp2.sqrt?` on the square of `y = y0`. -/
 theorem Fp2.sqrt?_sq_real {y a : Fp2} (h : y * y = a) (hy1 : y.c1 = 0) :
@@ -152,15 +179,7 @@ theorem Fp2.sqrt?_sq_real {y a : Fp2} (h : y * y = a) (hy1 : y.c1 = 0) :
     · right; ext <;> dsimp only [Quad.neg_c0, Quad.neg_c1] <;> grind
   have hsq : (⟨s, 0⟩ : Fp2) * ⟨s, 0⟩ = a := by
     rcases hc with hc | hc <;> rw [hc, ← h] <;> grind
-  refine ⟨_, ?_, hc⟩
-  unfold Fp2.sqrt?
-  generalize Fp.sqrt? = sq at hs ⊢
-  generalize Fp.inv = finv
-  generalize Fp.half = hf
-  split
-  · rw [hs]
-    exact if_pos hsq
-  · next hc => exact absurd hc1 hc
+  exact ⟨_, Quad.sqrtWith_real hc1 hs hsq, hc⟩
 
 /-- `Fp2.sqrt?` on the square of `y = y1 u`, `y1 ≠ 0`. -/
 theorem Fp2.sqrt?_sq_imag {y a : Fp2} (h : y * y = a) (hy0 : y.c0 = 0) (hy1 : y.c1 ≠ 0) :
@@ -175,15 +194,72 @@ theorem Fp2.sqrt?_sq_imag {y a : Fp2} (h : y * y = a) (hy0 : y.c0 = 0) (hy1 : y.
     · right; ext <;> dsimp only [Quad.neg_c0, Quad.neg_c1] <;> grind
   have hsq : (⟨0, s⟩ : Fp2) * ⟨0, s⟩ = a := by
     rcases hc with hc | hc <;> rw [hc, ← h] <;> grind
-  refine ⟨_, ?_, hc⟩
-  unfold Fp2.sqrt?
-  generalize Fp.sqrt? = sq at hs hnone ⊢
-  generalize Fp.inv = finv
-  generalize Fp.half = hf
-  split
-  · rw [hnone, hs]
-    exact if_pos hsq
-  · next hc => exact absurd hc1 hc
+  exact ⟨_, Quad.sqrtWith_imag hc1 hnone hs hsq, hc⟩
+
+/-- The first square root `Fp2.sqrt?` finds for `x0` on the square of `y`, `y1 ≠ 0`, is `±y0`. -/
+theorem Fp2.sqrt?_x0 {y a : Fp2} (h : y * y = a) (hy1 : y.c1 ≠ 0) {n : Fp}
+    (hn : n = y.c0 * y.c0 + y.c1 * y.c1 ∨ n = -(y.c0 * y.c0 + y.c1 * y.c1)) :
+    ∃ x0, (Fp.sqrt? ((a.c0 + n) * Fp.half) = some x0 ∨
+      (Fp.sqrt? ((a.c0 + n) * Fp.half) = none ∧
+        Fp.sqrt? ((a.c0 - n) * Fp.half) = some x0)) ∧ (x0 = y.c0 ∨ x0 = -y.c0) := by
+  have hh := Fp.two_mul_half
+  have ha0 : a.c0 = y.c0 * y.c0 - y.c1 * y.c1 := by rw [← h, Fp2.sq_c0]
+  rcases hn with hn | hn
+  · obtain ⟨x0, hx, hx'⟩ := Fp.sqrt?_of_sq (y := y.c0)
+      (a := (a.c0 + n) * Fp.half) (by
+        rw [ha0, hn]; generalize Fp.half = e at hh ⊢; grind)
+    exact ⟨x0, Or.inl hx, hx'⟩
+  · have h1 : (a.c0 + n) * Fp.half = -(y.c1 * y.c1) := by
+      rw [ha0, hn]; generalize Fp.half = e at hh ⊢; grind
+    obtain ⟨x0, hx, hx'⟩ := Fp.sqrt?_of_sq (y := y.c0)
+      (a := (a.c0 - n) * Fp.half) (by
+        rw [ha0, hn]; generalize Fp.half = e at hh ⊢; grind)
+    exact ⟨x0, Or.inr ⟨h1 ▸ Fp.sqrt?_none_of_neg_sq hy1, hx⟩, hx'⟩
+
+/-- `Fp2.sqrt?` on the square of `y`, both coordinates nonzero. -/
+theorem Fp2.sqrt?_sq_gen {y a : Fp2} (h : y * y = a) (hy0 : y.c0 ≠ 0) (hy1 : y.c1 ≠ 0) :
+    ∃ s, Fp2.sqrt? a = some s ∧ (s = y ∨ s = -y) := by
+  have ha1 : a.c1 = 2 * (y.c0 * y.c1) := by rw [← h, Fp2.sq_c1]
+  have hc1 : a.c1 ≠ 0 := by
+    rw [ha1]; intro h2
+    rcases Fp.mul_eq_zero' h2 with h3 | h3
+    · exact Fp.two_ne_zero h3
+    · rcases Fp.mul_eq_zero' h3 with h4 | h4
+      · exact hy0 h4
+      · exact hy1 h4
+  -- the norm is the square of `y0² + y1²`
+  obtain ⟨n, hn, hn'⟩ := Fp.sqrt?_of_sq (y := y.c0 * y.c0 + y.c1 * y.c1)
+    (a := a.c0 * a.c0 + a.c1 * a.c1) (by rw [← h, Fp2.sq_c0, Fp2.sq_c1]; grind)
+  obtain ⟨x0, hsel, hx'⟩ := Fp2.sqrt?_x0 h hy1 hn'
+  have hx0 : 2 * x0 ≠ 0 := by
+    intro h2
+    rcases Fp.mul_eq_zero' h2 with h3 | h3
+    · exact Fp.two_ne_zero h3
+    · rcases hx' with hx' | hx'
+      · exact hy0 (hx'.symm.trans h3)
+      · exact hy0 (by rw [hx'] at h3; grind)
+  have hi := Fp.mul_inv hx0
+  have hc : (⟨x0, a.c1 * Fp.inv (2 * x0)⟩ : Fp2) = y ∨
+      (⟨x0, a.c1 * Fp.inv (2 * x0)⟩ : Fp2) = -y := by
+    generalize Fp.inv (2 * x0) = i at hi ⊢
+    rw [ha1]
+    rcases hx' with hx' | hx' <;> subst hx'
+    · left; ext <;> dsimp only <;> grind
+    · right; ext <;> dsimp only [Quad.neg_c0, Quad.neg_c1] <;> grind
+  have hsq : (⟨x0, a.c1 * Fp.inv (2 * x0)⟩ : Fp2) * ⟨x0, a.c1 * Fp.inv (2 * x0)⟩ = a := by
+    rcases hc with hc | hc <;> rw [hc, ← h] <;> grind
+  have hn2 : Fp.sqrt? (a.c0 * a.c0 - (-1) * (a.c1 * a.c1)) = some n := by
+    rw [show a.c0 * a.c0 - (-1) * (a.c1 * a.c1) = a.c0 * a.c0 + a.c1 * a.c1 by grind]; exact hn
+  exact ⟨_, Quad.sqrtWith_gen hc1 hn2 hsel hsq, hc⟩
+
+theorem Fp2.sqrt?_of_sq {y a : Fp2} (h : y * y = a) :
+    ∃ s, Fp2.sqrt? a = some s ∧ (s = y ∨ s = -y) := by
+  by_cases hy1 : y.c1 = 0
+  · exact Fp2.sqrt?_sq_real h hy1
+  · by_cases hy0 : y.c0 = 0
+    · exact Fp2.sqrt?_sq_imag h hy0 hy1
+    · exact Fp2.sqrt?_sq_gen h hy0 hy1
+
 
 /-! ## Signs -/
 
@@ -329,5 +405,40 @@ theorem decodeG1_eq {bs : List UInt8} {x y : Fp} (hlen : bs.length = 48)
   rw [Fp.ofBytes?_eq (hcl.trans hx)]
   simp only [Option.bind_eq_bind, Option.bind_some, hs1]
   rw [Fp.select_sign hs2]
+
+theorem decodeG2_eq {bs : List UInt8} {x y : Fp2} (hlen : bs.length = 96)
+    (hc : (Dsig.Sha256.beNat bs).testBit 767 = true) (hi : (Dsig.Sha256.beNat bs).testBit 766 = false)
+    (hx1 : Dsig.Sha256.beNat bs / 2 ^ 384 % 2 ^ 381 = x.c1.val)
+    (hx0 : Dsig.Sha256.beNat bs % 2 ^ 384 = x.c0.val)
+    (hy : y * y = x * x * x + b2) (hs : Fp2.lexLarge y = (Dsig.Sha256.beNat bs).testBit 765) :
+    decodeG2 bs = some (.aff x y) := by
+  have htl : (bs.take 48).length = 48 := by simp [hlen]
+  have hdl : (bs.drop 48).length = 48 := by simp [hlen]
+  have hdlt : beNat (bs.drop 48) < 2 ^ 384 := by
+    have := beNat_lt (bs.drop 48); rw [hdl] at this
+    exact p256_48 ▸ this
+  have hN : beNat bs = beNat (bs.take 48) * 2 ^ 384 + beNat (bs.drop 48) := by
+    conv => lhs; rw [← List.take_append_drop 48 bs]
+    rw [beNat_append, hdl, p256_48]
+  obtain ⟨hf, hcl⟩ := flags_48 htl
+  have hhead : flags bs = flags (bs.take 48) := by
+    match bs, hlen with
+    | b :: rest, _ => rfl
+  have hbit : ∀ j, (beNat bs).testBit (j + 384) = (beNat (bs.take 48)).testBit j := by
+    intro j; rw [hN, testBit_hi hdlt]
+  have hx1' : beNat (clearFlags (bs.take 48)) = x.c1.val := by
+    rw [hcl, ← hx1, hN, div_hi hdlt]
+  have hx0' : beNat (bs.drop 48) = x.c0.val := by rw [← hx0, hN, mod_hi hdlt]
+  rw [show 767 = 383 + 384 from rfl, hbit] at hc
+  rw [show 766 = 382 + 384 from rfl, hbit] at hi
+  rw [show 765 = 381 + 384 from rfl, hbit] at hs
+  obtain ⟨s, hs1, hs2⟩ := Fp2.sqrt?_of_sq hy
+  unfold decodeG2
+  rw [hhead, hf, hc, hi, ← hs]
+  simp only [hlen, ne_eq, not_true_eq_false, decide_false, Bool.not_true, Bool.or_self,
+    Bool.false_eq_true, if_false]
+  rw [Fp.ofBytes?_eq hx1', Fp.ofBytes?_eq hx0']
+  simp only [Option.bind_eq_bind, Option.bind_some, hs1]
+  rw [Fp2.select_sign hs2]
 
 end Dsig.Bls12381
