@@ -24,6 +24,7 @@
 //!   implements `bonsai_model::StreamReinsPIReExecutor` so 3-custodian `ZmExt2` sessions can
 //!   outsource linear projections over `StreamReinsPIRe` with checked `ZmExt2 <-> mod q` MAC2.
 
+pub mod compact_epoch;
 pub mod meter;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
