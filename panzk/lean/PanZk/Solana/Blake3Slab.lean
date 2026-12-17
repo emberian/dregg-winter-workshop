@@ -1,5 +1,5 @@
 import PanZk.Passkey.Sha256Slab
-import PanZk.Solana.Blake3
+import PanZk.Solana.Blake3Arx
 
 /-!
 # The BLAKE3 compression function as `SlabCircuit` AND rows
@@ -18,6 +18,11 @@ the 32 output blocks of one extended output and shared constants need no copying
 `compressRows_sound`: when the rows hold and the input words carry `cv, m, t, len, flags` and the
 IV, the output words carry `Blake3.compress cv m t len flags`, all 16 words (the first 8 are the
 next chaining value, all 16 are one extended-output block). `compressRows_length`: 800 rows.
+
+Slab circuits run BLAKE3 as instances of `Blake3Arx.prog` in an add-rotate-xor block
+(`PanZk.Solana.LatticeSlab`). These rows remain for word circuits, which have no such block:
+`instRows` discharges one instance (`instRows_sound`), and its one user is
+`SolanaLift.Transfer.latticeStep` (with `PanZk.HashCost`'s row baseline).
 -/
 
 namespace PanZk.Solana.Blake3Slab
@@ -303,5 +308,44 @@ theorem compressRows_length (x : Inputs) (n : Nat) : (compressRows x n).length =
     | zero => simp [roundsEmit]
     | succ k ih => simp only [roundsEmit, ih, roundEmit, g, gOps]; simp; omega
   simp [compressRows, roundsE, r, outRows]
+
+/-! ## One add-rotate-xor instance as rows -/
+
+/-- Two words as the low and high halves of a counter. -/
+theorem split64 (a b : UInt32) :
+    a = UInt32.ofNat (a.toNat + 2 ^ 32 * b.toNat) ∧
+      b = UInt32.ofNat ((a.toNat + 2 ^ 32 * b.toNat) / 2 ^ 32) := by
+  have := a.toNat_lt
+  have := b.toNat_lt
+  constructor <;> apply UInt32.toNat_inj.1 <;> simp only [UInt32.toNat_ofNat'] <;> omega
+
+/-- The rows computing the instance `x` of `Blake3Arx.prog` (28 input words, 16 output words): a
+compression at fresh words `n .. n + 799` (with the four IV words at `ivl`) reading the instance's
+input words, and 16 rows naming its output words. -/
+def instRows (x : List Nat × List Nat) (ivl : Fin 4 → Nat) (n : Nat) : List SlabAndRow :=
+  compressRows ⟨fun i => x.1.getD i.val 0, fun i => x.1.getD (8 + i.val) 0,
+      fun k => x.1.getD (24 + k.val) 0, ivl⟩ n ++
+    (List.range 16).map fun i => SlabAndRow.eqLin (wd (x.2.getD i 0)) (wd (n + 784 + i))
+
+/-- **Rows discharge an instance.** -/
+theorem instRows_sound (x : List Nat × List Nat) (ivl : Fin 4 → Nat) (n : Nat) (w : Nat → BitVec 64)
+    (h1 : x.1.length = 28) (h2 : x.2.length = 16) (h : ∀ r ∈ instRows x ivl n, r.Sat w)
+    (hiv : ∀ k : Fin 4, u (w (ivl k)) = iv[k]) : Blake3Arx.InstSat w x := by
+  obtain ⟨ht, ht'⟩ := split64 (u (w (x.1.getD 24 0))) (u (w (x.1.getD 25 0)))
+  have rows := compressRows_sound ⟨fun i => x.1.getD i.val 0, fun i => x.1.getD (8 + i.val) 0,
+      fun k => x.1.getD (24 + k.val) 0, ivl⟩ n w
+    (Vector.ofFn fun i : Fin 8 => u (w (x.1.getD i.val 0)))
+    (Vector.ofFn fun i : Fin 16 => u (w (x.1.getD (8 + i.val) 0))) _
+    (u (w (x.1.getD 26 0))) (u (w (x.1.getD 27 0)))
+    (fun r hr => h r (List.mem_append_left _ hr)) (fun i => by simp) (fun i => by simp) hiv ht ht'
+    rfl rfl
+  exact Blake3Arx.instSat_of_lists w x h1 h2 (Vector.ofFn fun i : Fin 8 => u (w (x.1.getD i.val 0)))
+    (Vector.ofFn fun i : Fin 16 => u (w (x.1.getD (8 + i.val) 0)))
+    ((u (w (x.1.getD 24 0))).toNat + 2 ^ 32 * (u (w (x.1.getD 25 0))).toNat)
+    (u (w (x.1.getD 26 0))) (u (w (x.1.getD 27 0))) (fun i => by simp [u]) (fun i => by simp [u])
+    ht ht' rfl rfl (fun i => by
+      have e := eq_u (h _ (List.mem_append_right _ (List.mem_map.2 ⟨i.val, List.mem_range.2 i.isLt, rfl⟩)))
+      rw [eval_word] at e
+      exact e.trans (rows i))
 
 end PanZk.Solana.Blake3Slab

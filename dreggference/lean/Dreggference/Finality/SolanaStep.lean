@@ -307,7 +307,7 @@ def parentState (w : Nat → BitVec 64) : SolanaChain.State :=
 
 /-- The child bank: the hash the circuit outputs and the child coordinates. -/
 def childState (w : Nat → BitVec 64) (s : List Change) : SolanaChain.State :=
-  ⟨PanZk.Passkey.digestBytes (PanZk.Passkey.Sha256Chain.outVec (PanZk.Solana.BankSlab.digestBase 0) w),
+  ⟨PanZk.Passkey.digestBytes (PanZk.Solana.BankSlab.digestOf 0 w),
    rawOf w (stepCircuitRows s).2⟩
 
 /-- The block: the signature count and last blockhash of the inner message, and the table. -/
@@ -315,7 +315,7 @@ def blockOf (w : Nat → BitVec 64) (s : List Change) : SolanaChain.Block :=
   ⟨UInt64.ofNat (lamportsOf ((innerOf w 0).drop 32)), (innerOf w 0).drop 40, changesOf w s⟩
 
 theorem innerOf_length (w : Nat → BitVec 64) : (innerOf w 0).length = 72 := by
-  simp [innerOf, PanZk.Passkey.Sha256Chain.length_msgBytes]
+  simp [innerOf, PanZk.Passkey.Sha256ArxChain.length_msgBytes]
 
 theorem inner_split (m : Bytes) (len : m.length = 72) :
     m = m.take 32 ++ le64 (UInt64.ofNat (lamportsOf (m.drop 32))) ++ m.drop 40 := by

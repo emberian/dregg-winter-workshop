@@ -7,19 +7,22 @@ import PanZk.Solana.BankStep
 `panzk-solana-emit OUT_DIR CHANGES_JSON [data N | step]`: write the lattice-term circuit for the
 image of the funded order's outcome marker in a captured Agave 4.5.0 bank, and its test vector.
 
+Every circuit is a `SlabArxCircuit` written as `SLAX` (`Dsig.Compiler.SlabArx.encode`): AND rows
+and the add-rotate-xor blocks running its BLAKE3 and SHA-256 compressions.
+
 * `data N`: only the term circuit and vector of the bank's new image with `N` data bytes
-  (`data 131097`: the 131,170-byte SlotHistory image, 1,769,386 rows, a 118 MB circuit).
+  (`data 131097`: the 131,170-byte SlotHistory image, 2,209 compressions).
 * `step`: only `BankStep.stepCircuit` of the bank's whole change table
-  (`OUT_DIR/solana_bank_step.slbc`, 4,911,108 rows, 328 MB) and its vector: the image words, the
-  parent coordinates and the bank-hash message words, then Agave's frozen bank hash.
+  (`OUT_DIR/solana_bank_step.slax`) and its vector: the image words, the parent coordinates and
+  the bank-hash message words, then Agave's frozen bank hash.
   `Dreggference.Finality.SolanaStep.stepCircuit_step` says what it proves.
 
 The two large circuits are written for measurement and not committed
 (`panzk-zkvm/tests/solana_lattice_term.rs`, the ignored tests).
 
-* `OUT_DIR/solana_lattice_term_174.slbc`: `encodeSlabCircuitSlbc (termCircuit 174)`
-  (`LatticeSlab.termCircuit_sound` says what it proves).
-* `OUT_DIR/solana_bank_hash.slbc`: `BankSlab.bankCircuit` (`bankCircuit_sound`), and
+* `OUT_DIR/solana_lattice_term_174.slax`: `termCircuit 174` (`LatticeSlab.termCircuit_sound`
+  says what it proves).
+* `OUT_DIR/solana_bank_hash.slax`: `BankSlab.bankCircuit` (`bankCircuit_sound`), and
   `OUT_DIR/solana_bank_hash.vec`: its input words, then the 32-byte bank hash. The vector is the
   whole bank: the child's lattice vector is the parent's plus the lattice hash of all 20 changed
   images (11 accounts, both SlotHistory images of 131,170 bytes included) computed by the Lean
@@ -36,10 +39,14 @@ chain. The image is the new side of the change in `fill.json` whose data is 101 
 
 open Lean (Json)
 open PanZk.Solana PanZk.Solana.LatticeSlab
-open Dsig.Compiler.SlabCircuit (encodeSlabCircuitSlbc)
-open PanZk.Solana.BankSlab (bankCircuit bankAcc serialize bankHash le64)
+open Dsig.Compiler.SlabArx (SlabArxCircuit)
+open PanZk.Solana.BankSlab (bankCircuit bankAcc serialize bankHash le64 innerMsg outerMsg)
 open PanZk.Passkey (sha256 sha256Pad)
-open PanZk.Passkey.Sha256Chain (mIdx)
+
+/-- Words, AND rows and compression instances of a circuit, for the emitter's report. -/
+def Dsig.Compiler.SlabArx.SlabArxCircuit.stats (c : SlabArxCircuit) : String :=
+  s!"{c.base.numWords} words, {c.base.andRows.length} rows, " ++
+    s!"{(c.arx.map fun b => b.instances.length).sum} compressions"
 
 def hexByte (a b : Char) : Except String UInt8 := do
   let d (c : Char) : Except String Nat :=
@@ -77,7 +84,8 @@ def u64le (x : Nat) : ByteArray := ByteArray.mk ((leBytes 8 x).toArray)
 /-- Write `termCircuit len` and its vector for `img` added to the bank's parent vector. -/
 def emitTerm (dir : String) (img : List UInt8) (coord : Nat → Nat) : IO Unit := do
   let len := img.length
-  IO.FS.writeBinFile s!"{dir}/solana_lattice_term_{len}.slbc" (encodeSlabCircuitSlbc (termCircuit len))
+  let c := termCircuit len
+  IO.FS.writeBinFile s!"{dir}/solana_lattice_term_{len}.slax" (Dsig.Compiler.SlabArx.encode c)
   let word (j : Nat) : Nat :=
     (List.range 4).foldr (fun r acc => (img.getD (4 * j + r) 0).toNat + 256 * acc) 0 |> (· % 2 ^ 32)
   let ib := imageBase 0
@@ -92,7 +100,7 @@ def emitTerm (dir : String) (img : List UInt8) (coord : Nat → Nat) : IO Unit :
   for i in List.range 1024 do out := out ++ u64le (coord i)
   for i in List.range 1024 do out := out ++ u64le ((coord i + v[i]!) % 65536)
   IO.FS.writeBinFile s!"{dir}/solana_lattice_term_{len}.vec" out
-  IO.println s!"term circuit, {len}-byte image: {(termCircuit len).numWords} words, {(termCircuit len).andRows.length} rows; {inputs.length} inputs"
+  IO.println s!"term circuit, {len}-byte image: {c.stats}; {inputs.length} inputs"
 
 /-- Little-endian 32-bit message word `j` of `img` (zero past its end). -/
 def imgWord (img : List UInt8) (j : Nat) : Nat :=
@@ -116,7 +124,7 @@ def emitStep (dir : String) (table : List (Option (List UInt8) × Option (List U
       | _, _ => 0
     ⟨o.map List.length, n.map List.length, diff⟩
   let c := BankStep.stepCircuit shape
-  IO.FS.writeBinFile s!"{dir}/solana_bank_step.slbc" (encodeSlabCircuitSlbc c)
+  IO.FS.writeBinFile s!"{dir}/solana_bank_step.slax" (Dsig.Compiler.SlabArx.encode c)
   let placed := BankStep.place shape BankStep.changesBase
   let images := (placed.zip table).flatMap fun (p, o, n) =>
     (match p.old, o with | some (_, b), some x => imageInputs x b | _, _ => []) ++
@@ -124,15 +132,15 @@ def emitStep (dir : String) (table : List (Option (List UInt8) × Option (List U
   let parent := (List.range 1024).map fun i => (BankSlab.bankWords + i, coord i)
   let be (bs : List UInt8) (j : Nat) : Nat :=
     (List.range 4).foldl (fun acc r => acc * 256 + (bs.getD (4 * j + r) 0).toNat) 0
-  let innerWords := (List.range 32).map fun j => (mIdx 0 j, be innerPadded j)
+  let innerWords := (List.range 32).map fun j => (innerMsg 0 j, be innerPadded j)
   let outerWords := (List.range 528).filterMap fun j =>
-    if j < 8 then none else some (mIdx (BankSlab.outerBase 0) j, be outerPadded j)
+    if j < 8 then none else some (outerMsg 0 j, be outerPadded j)
   let inputs := images ++ parent ++ innerWords ++ outerWords
   let mut out := u64le inputs.length
   for (k, v) in inputs do out := out ++ u64le k ++ u64le v
   out := out ++ ByteArray.mk frozen.toArray
   IO.FS.writeBinFile s!"{dir}/solana_bank_step.vec" out
-  IO.println s!"bank step: {shape.length} changes, {c.numWords} words, {c.andRows.length} rows, {inputs.length} inputs"
+  IO.println s!"bank step: {shape.length} changes, {c.stats}, {inputs.length} inputs"
 
 def main (args : List String) : IO UInt32 := do
   let (dir, path, want) ← match args with
@@ -190,19 +198,18 @@ def main (args : List String) : IO UInt32 := do
   if want == 0 then
     emitStep dir table.toList coord innerPadded outerPadded frozen
     return 0
-  IO.FS.writeBinFile s!"{dir}/solana_bank_hash.slbc" (encodeSlabCircuitSlbc bankCircuit)
+  IO.FS.writeBinFile s!"{dir}/solana_bank_hash.slax" (Dsig.Compiler.SlabArx.encode bankCircuit)
   let be (bs : List UInt8) (j : Nat) : Nat :=
     (List.range 4).foldl (fun acc r => acc * 256 + (bs.getD (4 * j + r) 0).toNat) 0
-  let innerWords := (List.range 32).map fun j => (mIdx 0 j, be innerPadded j)
-  let outerWords := (List.range 520).filterMap fun j =>
-    if j < 8 then none else some (mIdx (BankSlab.outerBase 0) j, be outerPadded j)
+  let innerWords := (List.range 32).map fun j => (innerMsg 0 j, be innerPadded j)
+  let outerWords := (List.range 528).filterMap fun j =>
+    if j < 8 then none else some (outerMsg 0 j, be outerPadded j)
   let accWords := (List.range 1024).map fun i =>
     if h : i < 1024 then (bankAcc ⟨i, h⟩, (raw ⟨i, h⟩).val) else (0, 0)
-  let padWords := (List.range 8).map fun j => (mIdx (BankSlab.outerBase 0) (520 + j), be outerPadded (520 + j))
-  let bankInputs := innerWords ++ outerWords ++ padWords ++ accWords
+  let bankInputs := innerWords ++ outerWords ++ accWords
   let mut bout := u64le bankInputs.length
   for (k, v) in bankInputs do bout := bout ++ u64le k ++ u64le v
   bout := bout ++ ByteArray.mk frozen.toArray
   IO.FS.writeBinFile s!"{dir}/solana_bank_hash.vec" bout
-  IO.println s!"bank: {images} images, Agave's bank hash {Blake3.hex frozen} reproduced; circuit {bankCircuit.numWords} words, {bankCircuit.andRows.length} rows"
+  IO.println s!"bank: {images} images, Agave's bank hash {Blake3.hex frozen} reproduced; circuit {bankCircuit.stats}"
   return 0

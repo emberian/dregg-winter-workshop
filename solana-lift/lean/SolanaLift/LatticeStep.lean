@@ -1,4 +1,5 @@
 import SolanaLift.Pack
+import PanZk.Solana.Blake3Slab
 
 /-!
 # A Transfer step that carries the accounts lattice hash
@@ -15,12 +16,15 @@ lattice delta, without reopening any transaction.
 
 The token rows are those of `SolanaLift.Transfer.tokenRows`, renamed (`ρ`)
 into this layout; the four lattice terms are `PanZk.Solana.LatticeSlab.termRows`
-over images packed by `packRows`.
+over images packed by `packRows`. A word circuit has no add-rotate-xor block,
+so each term's 35 BLAKE3 compressions (`LatticeSlab.termInsts`) are computed
+by rows, `Blake3Slab.instRows`, 816 per compression.
 
 Words: 0 to 61 the images before, 62 to 1085 the accumulator before, 1086 to
 1091 the published words, 1092 to 1153 the images after, 1154 to 2177 the
 accumulator after, 2178 to 2183 the token rows' helpers, then the four
-lattice terms of 30,197 words each.
+lattice terms (`termStride` words each: the term's own words, then 800 per
+compression).
 -/
 
 namespace SolanaLift.Transfer
@@ -33,7 +37,25 @@ def ρ (i : Nat) : Nat :=
   if i < 62 then i else if i < 68 then 1024 + i else if i < 72 then 2110 + i
   else if i < 134 then 1020 + i else 2048 + i
 
-def termBase (k : Nat) : Nat := 2184 + k * LatticeSlab.termWords 238
+/-- Compressions of one 238-byte term: three chained blocks and 32 root blocks. -/
+def termComps : Nat := 35
+
+def termStride : Nat := LatticeSlab.termWords 238 + 800 * termComps
+
+def termBase (k : Nat) : Nat := 2184 + k * termStride
+
+/-- The fresh words of term `k`'s compression `j`. -/
+def compBase (k j : Nat) : Nat := termBase k + LatticeSlab.termWords 238 + 800 * j
+
+/-- The IV words among term `k`'s constants. -/
+def ivAt (k : Nat) (i : Fin 4) : Nat := LatticeSlab.ivCv (termBase k) ⟨i.val, by omega⟩
+
+#guard (List.range 4).all fun k => (LatticeSlab.termInsts 238 (termBase k)).length == termComps
+
+/-- The rows computing term `k`'s compressions, compression `j` at `compBase k j`. -/
+def compRows (k : Nat) : List Dsig.Compiler.SlabCircuit.SlabAndRow :=
+  (List.range (LatticeSlab.termInsts 238 (termBase k)).length).flatMap fun j =>
+    Blake3Slab.instRows ((LatticeSlab.termInsts 238 (termBase k)).getD j ([], [])) (ivAt k) (compBase k j)
 
 /-- Where the image of term `k` is: source and destination before, then after. -/
 def termImage (k : Nat) : Nat := if k = 0 then 0 else if k = 1 then 31 else if k = 2 then 1092 else 1123
@@ -44,7 +66,7 @@ def termAcc (k : Nat) (c : Fin 1024) : Nat :=
 
 def termRowsAt (k : Nat) : List WordAndRow :=
   packRows (termBase k) (termImage k) ++
-    (LatticeSlab.termRows 238 (2 ≤ k) (termAcc k) (termBase k)).map slabRowToWord
+    (LatticeSlab.termRows 238 (2 ≤ k) (termAcc k) (termBase k) ++ compRows k).map slabRowToWord
 
 def outRows : List WordAndRow :=
   (List.range 1024).map fun c =>
@@ -83,12 +105,16 @@ private theorem mem_term {k : Nat} {r : WordAndRow} {w : Nat → Word} (hk : k <
 
 private theorem term_parts {k : Nat} {w : Nat → Word} (hk : k < 4) (h : ∀ r ∈ latticeRows, r.Sat w) :
     (∀ r ∈ packRows (termBase k) (termImage k), r.Sat w) ∧
-    ∀ r ∈ LatticeSlab.termRows 238 (2 ≤ k) (termAcc k) (termBase k), r.Sat w := by
-  constructor
+    (∀ r ∈ LatticeSlab.termRows 238 (2 ≤ k) (termAcc k) (termBase k), r.Sat w) ∧
+    ∀ r ∈ compRows k, r.Sat w := by
+  refine ⟨?_, ?_, ?_⟩
   · intro r hr
     exact mem_term hk h (List.mem_append_left _ hr)
   · intro r hr
-    have := mem_term hk h (List.mem_append_right _ (List.mem_map.2 ⟨r, hr, rfl⟩))
+    have := mem_term hk h (List.mem_append_right _ (List.mem_map.2 ⟨r, List.mem_append_left _ hr, rfl⟩))
+    exact (slabRowToWord_sat_iff r w).1 this
+  · intro r hr
+    have := mem_term hk h (List.mem_append_right _ (List.mem_map.2 ⟨r, List.mem_append_right _ hr, rfl⟩))
     exact (slabRowToWord_sat_iff r w).1 this
 
 private theorem mask_of {k : Nat} {w : Nat → Word}
@@ -98,7 +124,7 @@ private theorem mask_of {k : Nat} {w : Nat → Word}
   apply h
   unfold LatticeSlab.termRows
   simp only [List.mem_append]
-  exact .inl (.inl (.inl (.inr hr)))
+  exact .inl (.inl (.inr hr))
 
 /-- The token words of a lattice trace satisfy the Transfer rows. -/
 theorem token_of {w : Nat → Word} (h : ∀ r ∈ latticeRows, r.Sat w) : ∀ r ∈ tokenRows, r.Sat (w ∘ ρ) := by
@@ -117,9 +143,25 @@ private theorem term_sound {k : Nat} {w : Nat → Word} (hk : k < 4) (h : ∀ r 
       (((w (termAcc k c)).toNat % 65536 : Int) + (if 2 ≤ k then 1 else -1) *
         ((Blake3.lattice (image (imageKey w (termImage k)) (imageAccount w (termImage k))) c).val : Int))
         % 65536 := by
-  obtain ⟨pack, term⟩ := term_parts hk h
+  obtain ⟨pack, term, comp⟩ := term_parts hk h
+  have consts := LatticeSlab.consts_of (termBase k) w (fun r hr => term r (by
+    unfold LatticeSlab.termRows
+    simp only [List.mem_append]
+    exact .inl (.inl (.inl hr))))
+  have hb : ∀ x ∈ LatticeSlab.termInsts 238 (termBase k), Blake3Arx.InstSat w x := by
+    intro x hx
+    have shape := (LatticeSlab.termInsts_isInst 238 (termBase k) x hx).shape
+    obtain ⟨j, hj, e⟩ := List.getElem_of_mem hx
+    apply Blake3Slab.instRows_sound x (ivAt k) (compBase k j) w shape.1 shape.2
+    · intro r hr
+      apply comp
+      refine List.mem_flatMap.2 ⟨j, List.mem_range.2 hj, ?_⟩
+      rwa [List.getD_eq_getElem?_getD, List.getElem?_eq_getElem hj, Option.getD_some, e]
+    · intro i
+      have := consts.ivFull ⟨i.val, by omega⟩
+      simpa [ivAt, LatticeSlab.ivCv] using this
   have s := LatticeSlab.termRows_sound 238 (by decide) (by decide) (2 ≤ k) (termAcc k) (termBase k) w
-    term c
+    term hb c
   rw [pack_image w (termBase k) (termImage k) pack (mask_of term) exec tail] at s
   simpa using s
 
