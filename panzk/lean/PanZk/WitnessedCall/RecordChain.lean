@@ -733,8 +733,14 @@ theorem start_post (H : Hash8) (mem : Heap) (a0 a1 ret : BitVec 64) (x : Nat →
       rw [eY, eCt, srl_eval _ _ (by decide), BitVec.toNat_ushiftRight, Nat.shiftRight_eq_div_pow, BitVec.toNat_add]
       simp only [BitVec.toNat_ofNat, show (6 : UInt8).toNat = 6 from rfl, ctCells]
       omega
+    have hpos : 0 < ((ShiftOp.srl 6).eval (ct + 63#64)).toNat := by
+      have := hcount
+      rw [eY, eCt] at this
+      simp only [ctCells, BitVec.toNat_zero, Nat.zero_div, Nat.add_zero] at this
+      have : l.toNat < ct.toNat := hlt
+      omega
     have hC := hcall (by simp [hz]) s (cws ((List.range 51).map x) iDg 4) hs
-      (keyIn_congr _ _ s hkey (fun i hi _ => by rw [eC i (by omega), hx i (by omega)])) hrec hcount
+      (keyIn_congr _ _ s hkey (fun i hi _ => by rw [eC i (by omega), hx i (by omega)])) hrec hpos hcount
     have hhc : hdrCell (a0 + 1#64) C = a0 := by
       unfold hdrCell
       rw [eY]

@@ -235,11 +235,12 @@ def StateTail (H : Hash8) (mem : Heap) (hp : BitVec 64) (cs : List (BitVec 64)) 
     (cw cs iSlen).toNat dg0
     (cws cs iDx 4)
 
-/-- `chunk`'s contract on the chunk's first cell `a0` with `a1` chunks left in the record: given
-what the record's earlier cells established (`RecSoFar`), the direction's tail from the record's
-header. -/
+/-- `chunk`'s contract on the chunk's first cell `a0` with `a1 ≥ 1` chunks left in the record:
+given what the record's earlier cells established (`RecSoFar`), the direction's tail from the
+record's header. (`rec_start` passes `⌈n / 64⌉ ≥ 1` chunks since `L < n`; with `a1 = 0` the region
+would call itself with `2^64 - 1` chunks left.) -/
 def chunkC (H : Hash8) : RegionContract := fun mem a0 a1 cs _ =>
-  ∀ s dg0, Secret32 s → KeyIn cs s → RecSoFar H mem a0 cs s dg0 →
+  ∀ s dg0, Secret32 s → KeyIn cs s → RecSoFar H mem a0 cs s dg0 → 0 < a1.toNat →
     a1.toNat + (cw cs iY).toNat / 64 = ctCells (cw cs iCt).toNat / 4 →
     StateTail H mem (hdrCell a0 cs) cs s dg0
 
