@@ -1,5 +1,7 @@
 //! The verified context of a call (`PanZk.Bushel.AuthCtx`) and why one was not built.
 
+#[allow(unused_imports)]
+use crate::prelude::*;
 use crate::word::{self, AmpWords};
 use crate::grant::{AmplifyRule, AuthGrant, Digest50, DischargeToken, PrincipalId, Target, ThirdPartyCaveat};
 

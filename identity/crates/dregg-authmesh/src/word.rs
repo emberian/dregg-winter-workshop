@@ -141,6 +141,20 @@ unsafe extern "C" {
     ) -> u8;
     safe fn dww_authmesh_debit(cap: u64, spent: u64, amount: u64) -> u64;
     safe fn dww_authmesh_charge_fits(cap: u64, spent: u64, amount: u64) -> u8;
+    safe fn dww_authmesh_spend_admits(
+        era: u64,
+        expiry: u64,
+        tag: u64,
+        b: u64,
+        i: u64,
+        tb: u64,
+        ti: u64,
+        mask: u64,
+        bit: u64,
+        cap: u64,
+        spent: u64,
+        amount: u64,
+    ) -> u8;
 }
 
 /// `permits64`: operation `bit` is in `mask`. No word has a bit 64.
@@ -276,6 +290,23 @@ pub fn acts_for_self(on: Target, asked: Target, caller: u64, root: u64, mask: u6
 pub fn gate_frame(scope: &GrantScope, asked: Target, on: Target, era: u64, max_era: u64) -> bool {
     let [gtag, gb, gi] = scope.words();
     dww_authmesh_gate_frame(gtag, gb, gi, asked.0, asked.1, on.0, on.1, era, max_era) != 0
+}
+
+/// The words of a grant a spend is decided on: its scope, operations, slice length and expiry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SpendWords {
+    pub scope: GrantScope,
+    pub ops_mask: u64,
+    pub cap: u64,
+    pub expiry_era: u64,
+}
+
+/// `spendAdmits64` (`spendAdmits64_iff`): a grant with words `g` admits a charge of `amount`
+/// units, `spent` of its slice being used, on `target` for operation `bit` at `era`: it is still
+/// good at `era`, its scope covers `target`, its mask has `bit`, and the charge fits its slice.
+pub fn spend_admits(g: &SpendWords, era: u64, target: Target, bit: u64, spent: u64, amount: u64) -> bool {
+    let [tag, b, i] = g.scope.words();
+    dww_authmesh_spend_admits(era, g.expiry_era, tag, b, i, target.0, target.1, g.ops_mask, bit, g.cap, spent, amount) != 0
 }
 
 /// The used prefix of a grant's budget slice (`Decision.meter`): `spent` units of its `cap`.

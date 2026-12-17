@@ -1,0 +1,13 @@
+[package]
+name = "dregg-mldsa44"
+description = "Zero-allocation FIPS 204 ML-DSA-44 verification, for host code and SBF programs"
+version.workspace = true
+edition = "2021"
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+dsig-field = { workspace = true }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("solana"))', 'cfg(target_feature, values("static-syscalls"))'] }

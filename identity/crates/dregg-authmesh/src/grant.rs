@@ -2,6 +2,8 @@
 //! tag. Every yes-or-no here is a call into [`crate::decide`]; the lists are walked with `all`,
 //! `any` and `contains`, as `PanZk.Authmesh.DecisionSound` states each list-level decision.
 
+#[allow(unused_imports)]
+use crate::prelude::*;
 use dsig_field::keccak::digest50_framed;
 
 use crate::decide;

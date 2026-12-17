@@ -15,7 +15,9 @@
 //! [`GrantRecord::authorize`] is the same question for a holder that tags an Authmesh
 //! presentation of one action ([`Presentation::message`]).
 
-use dreggference_wire::mldsa44::MLDSA44_PK_LEN;
+#[allow(unused_imports)]
+use crate::prelude::*;
+use dregg_mldsa44::MLDSA44_PK_LEN;
 
 use crate::ctx::{AuthCtx, AuthFailure};
 use crate::grant::{

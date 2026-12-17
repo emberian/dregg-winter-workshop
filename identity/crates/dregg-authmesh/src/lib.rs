@@ -32,42 +32,55 @@
 //! presentation a fixed id derived from a label. An id hashed from data the presenter picks (a
 //! nullifier, a nonce) can be ground to equal any root in about 2^64 evaluations.
 //!
-//! **Without `std`.** With `default-features = false` the crate is `no_std` and needs no
-//! allocator: only [`word`] (the linked decisions on words, [`GrantScope`] and the budget
-//! [`Meter`]) remains, for an on-chain program. Its `build.rs` then compiles the same Lean file
-//! for the target (`sbf-solana-solana` with the platform-tools clang).
+//! **Without `std`.** The crate is `no_std`. Feature `alloc` (on with the default `std`) holds
+//! the grants, the verifier, the keyrings and grant records, with an allocator. With
+//! `default-features = false` only [`word`] (the linked decisions on words, [`GrantScope`] and
+//! the budget [`Meter`]) remains and no allocator is needed, for an on-chain program. Its
+//! `build.rs` then compiles the same Lean file for the target (`sbf-solana-solana` with the platform-tools clang).
 
-#![cfg_attr(not(feature = "std"), no_std)]
+#![no_std]
+
+#[cfg(feature = "alloc")]
+extern crate alloc;
+#[cfg(any(test, feature = "std"))]
+extern crate std;
+
+/// What the allocating modules take from `alloc`.
+#[cfg(feature = "alloc")]
+mod prelude {
+    #[allow(unused_imports)]
+    pub use alloc::{borrow::ToOwned, boxed::Box, string::ToString, vec, vec::Vec};
+}
 
 pub mod word;
 pub use word::{BushelId, GrantScope, InstanceId, Meter, PrincipalId, Target};
 
-#[cfg(feature = "std")]
+#[cfg(feature = "alloc")]
 mod ctx;
-#[cfg(feature = "std")]
+#[cfg(feature = "alloc")]
 mod decide;
-#[cfg(feature = "std")]
+#[cfg(feature = "alloc")]
 mod grant;
-#[cfg(feature = "std")]
+#[cfg(feature = "alloc")]
 mod keyring;
-#[cfg(feature = "std")]
+#[cfg(feature = "alloc")]
 mod record;
-#[cfg(feature = "std")]
+#[cfg(feature = "alloc")]
 mod verify;
 
-#[cfg(feature = "std")]
+#[cfg(feature = "alloc")]
 pub use ctx::{AuthCtx, AuthFailure};
-#[cfg(feature = "std")]
+#[cfg(feature = "alloc")]
 pub use grant::{
     AmplifyRule, Amplification, AuthGrant, CallEvidence, DEFAULT_LOCAL_HOST_ID, DelegationLink, Digest50, DischargeToken, HostId, IdCommit,
     NoTranscript, PrincipalGenesis, SignedDischarge, ThirdPartyCaveat, UNBOUND_HOST_ID, compact_index, digest50, discharge_message,
     host_bound_message, link_message, rule_message, words_bytes,
 };
-#[cfg(feature = "std")]
+#[cfg(feature = "alloc")]
 pub use keyring::{MLDSA44_AUTH_CONTEXT, MacKeyring, Mldsa44Keyring};
-#[cfg(feature = "std")]
+#[cfg(feature = "alloc")]
 pub use record::{signed_action, GrantRecord, MAX_CAVEATS, MAX_LINKS, PrincipalPin, RECORD_MAGIC, RecordError};
-#[cfg(feature = "std")]
+#[cfg(feature = "alloc")]
 pub use verify::{CallAuthenticator, CallAuthority, ConsumedDischarges, PolicyGate, Presentation, Standing, Verifier};
 
 #[cfg(test)]

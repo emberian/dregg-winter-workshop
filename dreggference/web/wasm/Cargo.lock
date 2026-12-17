@@ -320,7 +320,7 @@ dependencies = [
 name = "dregg-authmesh"
 version = "0.1.0"
 dependencies = [
- "dreggference-wire",
+ "dregg-mldsa44",
  "dsig-field",
 ]
 
@@ -335,6 +335,13 @@ dependencies = [
  "rand 0.8.8",
  "subtle",
  "zeroize",
+]
+
+[[package]]
+name = "dregg-mldsa44"
+version = "0.1.0"
+dependencies = [
+ "dsig-field",
 ]
 
 [[package]]
@@ -372,6 +379,7 @@ name = "dreggference-wire"
 version = "0.1.0"
 dependencies = [
  "dregg-id",
+ "dregg-mldsa44",
  "dregg-tab",
  "dsig-binfield",
  "dsig-field",

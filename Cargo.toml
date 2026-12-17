@@ -93,6 +93,7 @@ members = [
     "identity/crates/dregg-id",
     "identity/crates/dregg-tab",
     "identity/crates/dregg-authmesh",
+    "identity/crates/dregg-mldsa44",
 ]
 
 # Standalone #![no_std] Solana SBF programs, Charon/Aeneas extraction roots,
@@ -211,6 +212,7 @@ tee-verify-core = { path = "tee-verify/crates/tee-verify-core" }
 dregg-onion = { path = "onion/crates/dregg-onion" }
 dregg-tab = { path = "identity/crates/dregg-tab", default-features = false }
 dregg-authmesh = { path = "identity/crates/dregg-authmesh" }
+dregg-mldsa44 = { path = "identity/crates/dregg-mldsa44" }
 
 # ---- Shared external crates ----
 # pqtlsn's own byte layouts (the receipt, the signed statement, the request templates, the record

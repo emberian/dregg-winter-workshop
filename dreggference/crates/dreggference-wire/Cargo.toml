@@ -10,6 +10,7 @@ dsig-whir = { workspace = true, optional = true }
 dsig-binfield = { workspace = true, optional = true }
 dsig-slab = { workspace = true, optional = true }
 dsig-field = { workspace = true, default-features = false }
+dregg-mldsa44 = { path = "../../../identity/crates/dregg-mldsa44" }
 hfhss-wire = { workspace = true, default-features = false }
 dregg-id = { path = "../../../identity/crates/dregg-id", default-features = false }
 dregg-tab = { path = "../../../identity/crates/dregg-tab", default-features = false }

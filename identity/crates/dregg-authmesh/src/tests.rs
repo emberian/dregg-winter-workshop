@@ -1,6 +1,8 @@
 //! What the linked decisions answer through this crate's types, one argument position at a
 //! time, and what the verifier makes of whole presentations.
 
+#[allow(unused_imports)]
+use crate::prelude::*;
 use crate::*;
 
 const ROOT: PrincipalId = 1;
