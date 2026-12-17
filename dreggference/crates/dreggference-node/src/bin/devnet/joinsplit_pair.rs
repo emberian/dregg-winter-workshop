@@ -74,9 +74,12 @@ pub(super) fn verify(
         .map_err(|_| "paired association proof did not verify")
 }
 
-/// Offline host integration. The browser supplies a public capture from a
-/// synthetic deposit. Only the chain-confirmation boundary is simulated.
-#[cfg(test)]
+#[cfg(all(test, feature = "litesvm-harness"))]
+#[path = "paired_sbf.rs"]
+mod paired_sbf;
+
+/// Use a local bank loaded with both Solana programs.
+#[cfg(all(test, feature = "litesvm-harness"))]
 mod rehearsal {
     use super::super::*;
 
@@ -118,11 +121,15 @@ mod rehearsal {
         }
         let (mut st, source) =
             verify_before_settlement(&state, &req, &body, route, Some(evidence)).unwrap();
-        let (i, j, root) = st
-            .commit_joinsplit_outputs(route, source, &req.stmt, envelopes, "offline-confirmation")
-            .unwrap();
-        assert_eq!((i, j), (1, 2));
+        let mut bank = super::paired_sbf::Bank::funded(&read("deposit.note"), req.stmt.pool_scope);
+        let (root, signature) = bank.execute(&req, 1);
         assert_eq!(root.as_slice(), read("committed-root"));
+        let (status, response) =
+            publish_confirmed_joinsplit(&mut st, route, source, &req.stmt, envelopes, &signature);
+        assert_eq!(status, 200, "{response}");
+        assert_eq!(response["output_tree_root"], hex_encode(&root));
+        assert_eq!(response["out0_leaf_index"], "1");
+        assert_eq!(response["out1_leaf_index"], "2");
         assert_eq!(joinsplit_context(&st, &req, route).err().unwrap().0, 409);
         let cfg = st.cfg.clone();
         drop(st);
@@ -139,3 +146,7 @@ mod rehearsal {
         assert_eq!(json!(stored.memos), body["drgdisc3_memos"]);
     }
 }
+
+#[cfg(all(test, feature = "litesvm-harness"))]
+#[path = "paired_session.rs"]
+mod paired_session;

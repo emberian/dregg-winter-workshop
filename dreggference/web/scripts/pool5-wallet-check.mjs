@@ -6,6 +6,7 @@ import { resolve } from "node:path";
 import { execFileSync } from "node:child_process";
 import { createRequire } from "node:module";
 import { createServer } from "vite";
+import { pairedBank } from "./paired-bank.mjs";
 import { fixture } from "./pool5-fixture.mjs";
 const { chromium } = createRequire(import.meta.url)("playwright");
 const args = process.argv.slice(2);
@@ -15,9 +16,9 @@ if ((pairLab || pairOnly) && (!process.env.DREGGFI_WASM_OUT || !args[1])) throw 
 const save = (name,data) => writeFileSync(resolve(args[1],name),data,{flag:"wx",mode:0o600});
 const live = args[0] === "--devnet";
 const swapOnly = live && args[1] === "--swap-only";
-const swap = !live || args[1] === "--swap" || swapOnly;
+const swap = !pairOnly && (!live || args[1] === "--swap" || swapOnly);
 if (args.length !== (pairLab || pairOnly ? 2 : live ? swap ? 2 : 1 : 0)) throw new Error("Usage: node scripts/pool5-wallet-check.mjs [--pair-wire-only DIR | --pair-lab DIR | --devnet [--swap | --swap-only]]");
-let server, browser, relay;
+let server, browser, relay, bank;
 try {
   let origin = "https://fi-demo.dregg.pro";
   if (!live) {
@@ -27,6 +28,7 @@ try {
     relay = await fixture(server);
     relay.status.joinsplit_wire = "DRGJSB01";
     if (pairOnly) {
+      bank = pairedBank();
       relay.status.joinsplit_pair_wire = "DRGJSP01";
       relay.status.relayer_pubkey = "ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c";
     }
@@ -65,42 +67,26 @@ try {
       } else if (req.method() !== "GET") return route.abort();
       if (!relay || !target.pathname.startsWith("/v1/")) return route.continue();
       try {
-        let body, checkedPair;
-        if (target.pathname === "/v1/relay/joinsplit" && relay.status.joinsplit_pair_wire) {
-          const data = req.postDataBuffer();
+        let body;
+        if (bank?.snapshot && ["/v1/status","/v1/sync"].includes(target.pathname)) {
+          return await route.fulfill({json:{...relay.status,...bank.snapshot}});
+        }
+        if (bank && target.pathname === "/v1/relay/joinsplit") {
+          const data=req.postDataBuffer();
           assert.equal(req.headers()["content-type"],"application/octet-stream");
           assert.equal(data.subarray(0,8).toString(),"DRGJSP01");
-          const pins = await relay.handle("/v1/sync");
-          save("fixture-pins",Buffer.from(pins.pool_root+pins.clean_assoc_root+pins.bad_gap_root,"hex"));
-          save("fixture-leaves",Buffer.concat(pins.association_witnesses.map(w=>Buffer.from(w.note_cm,"hex"))));
-          save("request.pair",data);
-          let offset=28;
-          const [meta,spend,pair,left,right]=Array.from({length:5},(_,i)=>{
-            const n=data.readUInt32LE(8+4*i), field=data.subarray(offset,offset+n);
-            assert.equal(field.length,n); offset+=n;
-            return field;
-          });
-          assert.equal(offset,data.length);
-          body=JSON.parse(meta);
-          assert.equal(body.association_proofs,undefined);
-          body.drgdisc3_memos=[left.toString("base64"),right.toString("base64")];
-          // Publish no fixture effects until the full Rust host checks the
-          // packet, rechecks its policy and reproduces this root after restart.
-          const expectedRoot = relay.previewJoinRoot(body.joinsplit.statement);
-          save("committed-root",Buffer.from(expectedRoot,"hex"));
-          const test = "joinsplit_pair::rehearsal::paired_browser_capture_survives_mirror_restart";
-          const runner = process.env.DREGG_PAIR_DAEMON_TEST;
-          const flags = ["--ignored","--exact",test,"--test-threads=1","--nocapture"];
-          const result = execFileSync(runner || "cargo", runner ? flags : [
-            "test","--locked","--offline","-j2","-p","dreggference-node","--bin","dreggfi-devnetd",
-            "--features","pool5-pair-lab","--",...flags,
-          ],{cwd:resolve("../.."),encoding:"utf8",env:{...process.env,DREGG_PAIR_CAPTURE:resolve(args[1])}});
-          assert.match(result,/test result: ok\. 1 passed; 0 failed/);
-          console.log("Rust relay admitted the paired-only payment and recovered the exact mirror.");
-          checkedPair={links:[body.joinsplit.statement.poi_link_commit0,body.joinsplit.statement.poi_link_commit1],
-            clean:pins.clean_assoc_root,gap:pins.bad_gap_root,expectedRoot};
-          console.log("Paired-only payment",JSON.stringify({body:data.length,metadata:meta.length,
-            spend:spend.length,pair:pair.length,memos:left.length+right.length}));
+          const pins=bank.snapshot ?? await relay.handle("/v1/sync");
+          assert.equal(relay.deposits.length,1);
+          const first=!bank.snapshot;
+          if(first) {
+            save("deposit.note",relay.deposits[0]);
+            save("fixture-pins",Buffer.from(pins.pool_root+pins.clean_assoc_root+pins.bad_gap_root,"hex"));
+            save("fixture-leaves",Buffer.concat(pins.association_witnesses.map(w=>Buffer.from(w.note_cm,"hex"))));
+            save("request.pair",data);
+          }
+          const receipt=await bank.submit(data,relay.deposits[0],pins.drgdisc2_memos[0]);
+          if(first) save("committed-root",Buffer.from(receipt.output_tree_root,"hex"));
+          return await route.fulfill({json:receipt});
         } else if (target.pathname === "/v1/relay/joinsplit" && relay.status.joinsplit_wire) {
           assert.equal(req.headers()["content-type"],"application/octet-stream");
           const data = req.postDataBuffer();
@@ -124,8 +110,7 @@ try {
           if (target.pathname === "/v1/relay/joinsplit") assert.equal(req.headers()["content-type"],"application/json");
           body = req.postDataJSON();
         }
-        const json = await relay.handle(target.pathname,body,checkedPair);
-        if (checkedPair) assert.equal(json.output_tree_root,checkedPair.expectedRoot);
+        const json = await relay.handle(target.pathname,body);
         await route.fulfill({json});
       } catch(e) {
         errors.push(e.message);
@@ -250,7 +235,10 @@ try {
     console.log("The recipient recovered 1 USDC with only the device passkey.");
     // Switch capability while the recipient tab is open. The wallet
     // must use the status it reconfirms immediately before submission.
-    if (relay) {
+    if (bank) {
+      await bob.page.click("#tab-send");
+      await bob.page.check("#pair-proof");
+    } else if (relay) {
       delete relay.status.joinsplit_pair_wire;
       delete relay.status.joinsplit_wire;
     }
@@ -316,10 +304,12 @@ try {
     assert.equal(await alice.page.isEnabled("#settlement-layerless"),true);
     assert.equal(await alice.page.isEnabled("#swap-submit"),false);
   }
+  if (bank) await bank.finish();
   assert.equal(posts.length,swapOnly ? 2 : swapped ? 4 : 3);
   assert.deepEqual(errors,[]);
-  console.log(live ? "Real Devnet relay receipts and wallet snapshots." : "Local fixture only, no RPC or chain submission.");
+  console.log(bank ? "Two signed SBF settlements and cold recoveries on one local bank." : live ? "Real Devnet relay receipts and wallet snapshots." : "Local fixture only, no RPC or chain submission.");
 } finally {
+  bank?.close();
   await browser?.close();
   await server?.close();
 }

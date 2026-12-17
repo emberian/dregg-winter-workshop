@@ -1,5 +1,10 @@
 # Pool5 local preproduction rehearsals
 
+**Follow-up.** [Signed browser payments](pool5-sbf-paid.md) supersede the
+wallet confirmation boundary below. The current wallet command requires
+both SBF programs. The optional Agave runner also checks finalization on
+one private validator. The figures below remain the earlier baseline.
+
 16 December 2026 · synthetic funds · no public release
 
 Each mode in [check-pool5-preproduction](../../scripts/check-pool5-preproduction)

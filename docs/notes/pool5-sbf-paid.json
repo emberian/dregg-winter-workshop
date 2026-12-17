@@ -1,0 +1,184 @@
+{
+  "scope": "Single local Agave validator 4.0.2. Signed legacy packets and same-request LiteSVM v1 control. No public signatures.",
+  "profile": "Everyday80 D12 Flat with host D6 Qrom148 Uniform pair",
+  "poolImageSha256": "8654e72b301c40d68bf4ccea5d63441e3813f2169cf1afe6dc693e131c03450c",
+  "verifierImageSha256": "9ba6096c6d62187f3947a7e2e899561ed73f33cf1f31d4c5e59192e895c2bca3",
+  "setup": "13 Agave setup transactions, excluded. Unverified VK bytes in genesis.",
+  "total": {
+    "packets": 749,
+    "bytes": 724300,
+    "cu": 181409826,
+    "fees": 3942192,
+    "uploads": 565,
+    "cranks": 182,
+    "writes": 557
+  },
+  "legs": [
+    {
+      "leg": 1,
+      "body": 459563,
+      "receipt": {
+        "tx_signature": "3qG7xhfUDrc52efX9ML4nZwbr8vAGLfJhdxPAsyDXL1ErTD7hHVjXiRdREn4gczDx98tXj7FCXWzFeDQAYkGP741",
+        "poi_verified": true,
+        "settlement_mode": "direct_l1",
+        "output_tree": "pool5_l1",
+        "out0_leaf_index": "1",
+        "out1_leaf_index": "2",
+        "output_tree_root": "b4957f5787c2f209bbc78271d50e1b7e2d48d1a76bcd3aa2a6ae97862a71e401"
+      },
+      "observation": {
+        "signature": "3qG7xhfUDrc52efX9ML4nZwbr8vAGLfJhdxPAsyDXL1ErTD7hHVjXiRdREn4gczDx98tXj7FCXWzFeDQAYkGP741",
+        "slot": 397,
+        "commitment": "finalized",
+        "logs": [
+          "Program ComputeBudget111111111111111111111111111111 invoke [1]",
+          "Program ComputeBudget111111111111111111111111111111 success",
+          "Program ComputeBudget111111111111111111111111111111 invoke [1]",
+          "Program ComputeBudget111111111111111111111111111111 success",
+          "Program 4wrNLFWSEBbQPbPRT6rJYJnd7aULW8V62YgtTBh9UW4a invoke [1]",
+          "Program BjY7RhDXchJM1QKXgnzjV3WWU14EgBDBf9j9ubmTZ1PS invoke [2]",
+          "Program BjY7RhDXchJM1QKXgnzjV3WWU14EgBDBf9j9ubmTZ1PS consumed 367 of 1374218 compute units",
+          "Program return: BjY7RhDXchJM1QKXgnzjV3WWU14EgBDBf9j9ubmTZ1PS UFFWRVJGMDIXveCeEqRB0DoTkKyty9X3U5feOtCw8D93H/z8F8bUPdPoGvqdKR7v7mP+MIVTpOvJbNaJsnS0R7j4KyqfOVEFAQABABoIBAA=",
+          "Program BjY7RhDXchJM1QKXgnzjV3WWU14EgBDBf9j9ubmTZ1PS success",
+          "Program 11111111111111111111111111111111 invoke [2]",
+          "Program 11111111111111111111111111111111 success",
+          "Program 11111111111111111111111111111111 invoke [2]",
+          "Program 11111111111111111111111111111111 success",
+          "Program data: RFJHRElTQzI= 5mA2XN3q+HYDDcnxMssI0KXV2UcwwHwNylXtyhyphDQ= rc5oRcXqZtb7e00GrUV+2X0k2U8zZUYVUUA4G1l/L6o= m5y5MgQU0uzF9lfY1/bY+cQHD/3Z0YQrVZZSHxoWHyE= AQAAAA== BpS/s9xSXWWNtVfh8q3TOIv6JclNL22whWV4H/RiNFE= exJG6W26SljvNzEGfH7Ohol1Tf7eZJRaG8ig5Nb9JPU= mUnjDRcbLKpkWcYMh/pUswEIFoI5+td3YmlqfqJ8bGA= 6TN2jgOtN9t7zTYxATcEnRltV1Wju9iUVoBcJUy+Tms=",
+          "Program 4wrNLFWSEBbQPbPRT6rJYJnd7aULW8V62YgtTBh9UW4a consumed 184370 of 1399700 compute units",
+          "Program 4wrNLFWSEBbQPbPRT6rJYJnd7aULW8V62YgtTBh9UW4a success"
+        ],
+        "count": 3,
+        "liability": 25000000,
+        "backing": 25000000,
+        "root": "b4957f5787c2f209bbc78271d50e1b7e2d48d1a76bcd3aa2a6ae97862a71e401",
+        "burns": [
+          {
+            "nullifier": "0694bfb3dc525d658db557e1f2add3388bfa25c94d2f6db08565781ff4623451",
+            "marker": "CHMKQAMujjBzxiyUSe15HdqXiWDgjD33r29dWwtD4RNv",
+            "owner": "4wrNLFWSEBbQPbPRT6rJYJnd7aULW8V62YgtTBh9UW4a",
+            "spentSlot": 397,
+            "spent": true
+          },
+          {
+            "nullifier": "7b1246e96dba4a58ef3731067c7ece8689754dfede64945a1bc8a0e4d6fd24f5",
+            "marker": "38ehBG6eBH5Svv28e5sDhS9V6HeKcqwGe96wyFMArjyM",
+            "owner": "4wrNLFWSEBbQPbPRT6rJYJnd7aULW8V62YgtTBh9UW4a",
+            "spentSlot": 397,
+            "spent": true
+          }
+        ],
+        "program": "4wrNLFWSEBbQPbPRT6rJYJnd7aULW8V62YgtTBh9UW4a",
+        "verifier": "BjY7RhDXchJM1QKXgnzjV3WWU14EgBDBf9j9ubmTZ1PS",
+        "pool": "BYu5TXc1CJLw1Z5GjFmAauyXVNuQ7CrpGx6PH4HY5Bwc",
+        "vault": "4Eu7D8ccKLYnNcZWbeApg3zWZo9VkAHj7htJaxBrxShM",
+        "tokenVault": "77qaAe5QTXQGYryXwr5T3A4TSfDqou2UBpHzvKfqQcfi",
+        "relayer": "GmaDrppBC7P5ARKV8g3djiwP89vz1jLK23V2GBjuAEGB",
+        "cu": 90758418,
+        "peakCu": 1163424,
+        "finalCu": 184670,
+        "fees": 1990435,
+        "packets": 378,
+        "bytes": 366183,
+        "maxBytes": 1201,
+        "writes": 282,
+        "uploads": 286,
+        "cranks": 91
+      },
+      "signedV1Control": {
+        "uploads": 69,
+        "cranks": 90,
+        "packets": 160,
+        "bytes": 303609,
+        "maxBytes": 4096,
+        "cu": 90590414,
+        "peakCu": 1163124,
+        "fees": 800000
+      },
+      "proofBytes": 264218
+    },
+    {
+      "leg": 2,
+      "body": 456803,
+      "receipt": {
+        "tx_signature": "4EdttnwGDFZqRTFAPRHFiGYgsbsyeRhZ4ZN1cPt5BGEMtBXCycho81Ta5YReyszSjWKbUbeKKgLpE6dJgEniZ2sg",
+        "poi_verified": true,
+        "settlement_mode": "direct_l1",
+        "output_tree": "pool5_l1",
+        "out0_leaf_index": "3",
+        "out1_leaf_index": "4",
+        "output_tree_root": "66d6e4ab0bda4ae2b4b0e41aa9782f840585b8605530aa2d27fcfb03b6f8979b"
+      },
+      "observation": {
+        "signature": "4EdttnwGDFZqRTFAPRHFiGYgsbsyeRhZ4ZN1cPt5BGEMtBXCycho81Ta5YReyszSjWKbUbeKKgLpE6dJgEniZ2sg",
+        "slot": 828,
+        "commitment": "finalized",
+        "logs": [
+          "Program ComputeBudget111111111111111111111111111111 invoke [1]",
+          "Program ComputeBudget111111111111111111111111111111 success",
+          "Program ComputeBudget111111111111111111111111111111 invoke [1]",
+          "Program ComputeBudget111111111111111111111111111111 success",
+          "Program 4wrNLFWSEBbQPbPRT6rJYJnd7aULW8V62YgtTBh9UW4a invoke [1]",
+          "Program BjY7RhDXchJM1QKXgnzjV3WWU14EgBDBf9j9ubmTZ1PS invoke [2]",
+          "Program BjY7RhDXchJM1QKXgnzjV3WWU14EgBDBf9j9ubmTZ1PS consumed 367 of 1374243 compute units",
+          "Program return: BjY7RhDXchJM1QKXgnzjV3WWU14EgBDBf9j9ubmTZ1PS UFFWRVJGMDIXveCeEqRB0DoTkKyty9X3U5feOtCw8D93H/z8F8bUPfB1Ic8o0Uflj5nx1PNlkyCBp2rqLiIY5+RoATyY9v9YAQABALrvAwA=",
+          "Program BjY7RhDXchJM1QKXgnzjV3WWU14EgBDBf9j9ubmTZ1PS success",
+          "Program 11111111111111111111111111111111 invoke [2]",
+          "Program 11111111111111111111111111111111 success",
+          "Program 11111111111111111111111111111111 invoke [2]",
+          "Program 11111111111111111111111111111111 success",
+          "Program data: RFJHRElTQzI= cabb3qafi7mgIIh2QGKId0zEP0mdOO/IXgTnHMC0j8k= fQm3RXFZIfso1dp81Ci6/GhXfLINH39X1W0pfZH1Sow= yL0PXRKYejBpt0aIr2TBvqe0NgSqHfBt3meeZcsjpRk= AwAAAA== 748/lxboS5NAsieiwmwUpQZ+uqekpAXhmWOw913NCjg= 6XqcrcQHzxC47f6haOdhoLPcZTnzHwr3MY/kcFSmXsQ= oUmEyKw8/891ZfKeNN9FgtXVT4IYbCeKgyr7CjSDyOY= Ne4n2BxBUNv2XELTRXb/ismUhITimTF9l3ZkDzDmhuk=",
+          "Program 4wrNLFWSEBbQPbPRT6rJYJnd7aULW8V62YgtTBh9UW4a consumed 187348 of 1399700 compute units",
+          "Program 4wrNLFWSEBbQPbPRT6rJYJnd7aULW8V62YgtTBh9UW4a success"
+        ],
+        "count": 5,
+        "liability": 25000000,
+        "backing": 25000000,
+        "root": "66d6e4ab0bda4ae2b4b0e41aa9782f840585b8605530aa2d27fcfb03b6f8979b",
+        "burns": [
+          {
+            "nullifier": "ef8f3f9716e84b9340b227a2c26c14a5067ebaa7a4a405e19963b0f75dcd0a38",
+            "marker": "C6Vq1LCbBxxmxL8xPHu7VTMaWD9svFX8FAzQgTgpAZbZ",
+            "owner": "4wrNLFWSEBbQPbPRT6rJYJnd7aULW8V62YgtTBh9UW4a",
+            "spentSlot": 828,
+            "spent": true
+          },
+          {
+            "nullifier": "e97a9cadc407cf10b8edfea168e761a0b3dc6539f31f0af7318fe47054a65ec4",
+            "marker": "CCASczBSuTkXg8NWdmWVj2bU1A66Qxw8sZDjtupyKua5",
+            "owner": "4wrNLFWSEBbQPbPRT6rJYJnd7aULW8V62YgtTBh9UW4a",
+            "spentSlot": 828,
+            "spent": true
+          }
+        ],
+        "program": "4wrNLFWSEBbQPbPRT6rJYJnd7aULW8V62YgtTBh9UW4a",
+        "verifier": "BjY7RhDXchJM1QKXgnzjV3WWU14EgBDBf9j9ubmTZ1PS",
+        "pool": "BYu5TXc1CJLw1Z5GjFmAauyXVNuQ7CrpGx6PH4HY5Bwc",
+        "vault": "4Eu7D8ccKLYnNcZWbeApg3zWZo9VkAHj7htJaxBrxShM",
+        "tokenVault": "77qaAe5QTXQGYryXwr5T3A4TSfDqou2UBpHzvKfqQcfi",
+        "relayer": "GmaDrppBC7P5ARKV8g3djiwP89vz1jLK23V2GBjuAEGB",
+        "cu": 90651408,
+        "peakCu": 1163424,
+        "finalCu": 187648,
+        "fees": 1951757,
+        "packets": 371,
+        "bytes": 358117,
+        "maxBytes": 1201,
+        "writes": 275,
+        "uploads": 279,
+        "cranks": 91
+      },
+      "signedV1Control": {
+        "uploads": 67,
+        "cranks": 90,
+        "packets": 158,
+        "bytes": 297169,
+        "maxBytes": 4096,
+        "cu": 90491224,
+        "peakCu": 1163124,
+        "fees": 790000
+      },
+      "proofBytes": 257978
+    }
+  ]
+}

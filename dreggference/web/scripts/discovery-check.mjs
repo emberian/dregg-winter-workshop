@@ -6,7 +6,7 @@ import { readFileSync } from "node:fs";
 import { turboshake256 } from "@noble/hashes/sha3-addons.js";
 import { createServer } from "vite";
 
-const server = await createServer({ server: { middlewareMode: true, hmr: false } });
+const server = await createServer({ optimizeDeps:{noDiscovery:true}, server: { middlewareMode:true, hmr:false, ws:false } });
 try {
   const { recoveredSends } = await server.ssrLoadModule("/src/recovered-sends.ts");
   const { describeSend } = await server.ssrLoadModule("/src/settlement.ts");
@@ -209,6 +209,11 @@ try {
   await vault.clear();
   await vault.open(word(42));
   const reopened = await scanSyncPages(vault, trace(first, end).load, defaults);
+  // Equal positions under distinct authorities must not become one spendable total.
+  const { balancesByTree } = await server.ssrLoadModule("/src/pool5-balances.ts");
+  assert.deepEqual(balancesByTree(reopened.found), {
+    pool5_l1: { amount:46n, count:4 }, layerless_spine: { amount:35n, count:3 },
+  });
   const ref = end.drgdisc3_pairs[0].memo_hash;
   const spineRef = page.spine_tree.drgdisc3_pairs[0].memo_hash;
   assert.equal(reopened.sendPlacements.size, 3);
