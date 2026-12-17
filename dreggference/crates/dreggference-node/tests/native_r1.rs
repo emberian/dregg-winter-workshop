@@ -2,6 +2,9 @@
 //! survives. It must recover the paid prefix before tendering the suffix.
 #![cfg(unix)]
 
+#[path = "r1_support/receipt.rs"]
+mod receipt;
+
 use dreggference_sdk::dreggfi_router::local_market::LocalMarket;
 use dreggference_wire::{receipt::sha256, tab_voucher::TabTickFrame};
 use serde_json::{json, Value};
@@ -151,7 +154,10 @@ fn native_r1_partial_first_group() {
     use std::io::{BufRead, BufReader};
     let tmp = tempfile::tempdir().unwrap();
     let order = tmp.path().join("order");
-    let mut node = command(&order, None, Cut::AfterProjection(23))
+    fs::set_permissions(tmp.path(), Permissions::from_mode(0o700)).unwrap();
+    let ids = tmp.path().join("input.json");
+    fs::write(&ids, "[760,6511,314,9338,369]").unwrap();
+    let mut node = command(&order, Some(&ids), Cut::AfterProjection(23))
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()
@@ -235,9 +241,20 @@ fn native_r1_partial_first_group() {
     // Lose even the local settlement reply. Read the unique ordered
     // spend and decrypt the same output again, without a second proof.
     fs::rename(buyer.join("refunded.bin"), tmp.path().join("lost")).unwrap();
+    let report = receipt::inspect(&order);
+    assert_eq!(report["status"], "refunded");
+    assert_eq!(report["remaining"], 140);
+    assert_eq!(report["after"], 250);
+    assert_eq!(
+        report["legs"],
+        json!([
+            {"worker":43, "ticks":0, "capacity":5, "paid":0, "refund":10}
+        ])
+    );
     let again = reopen("42");
     assert_eq!(again.status.code(), Some(76));
     assert_eq!(again.stdout, out.stdout);
+    receipt::browser(tmp.path(), true);
     assert_eq!(LocalMarket::open(&root).unwrap().pin(), Some(terminal));
     assert!(!buyer.join("authorized").exists());
     assert!(!order.join("replacement").exists());
@@ -311,6 +328,16 @@ fn replacement(cut: Cut) {
         fs::read(answer.with_file_name("result.pin")).unwrap()
     );
     let terminals = inspect(&order);
+    let report = receipt::inspect(&order);
+    assert_eq!(report["status"], "settled");
+    assert_eq!(report["remaining"], 132);
+    assert_eq!(
+        report["legs"],
+        json!([
+            {"worker":43, "ticks":1, "capacity":5, "paid":2, "refund":8},
+            {"worker":45, "ticks":3, "capacity":3, "paid":6, "refund":0}
+        ])
+    );
 
     // Even the earlier wallet can recover its own terminal after replacement
     // without launching a buyer or seeing the original opening of the other job.
