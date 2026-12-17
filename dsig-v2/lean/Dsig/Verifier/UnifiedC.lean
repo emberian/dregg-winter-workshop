@@ -75,6 +75,9 @@ set_option autoImplicit false
 @[extern "su_assert_zero", never_extract] opaque cAssertZero : UInt64 → UInt64 → UInt64 → UInt64
 @[extern "su_tw", never_extract] opaque cTw : UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → UInt64
 @[extern "su_basis", never_extract] opaque cBasis : UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → UInt64
+@[extern "su_gf", never_extract] opaque cGf : UInt64 → UInt64 → UInt64
+@[extern "su_corr", never_extract] opaque cCorr : UInt64 → UInt64 → UInt64 → UInt64 → UInt64
+@[extern "su_weight", never_extract] opaque cWeight : UInt64 → UInt64 → UInt64 → UInt64 → UInt64
 
 /-- The operations the kernels are written over: handles `H`, scratch tokens `T`. -/
 class Ops (H : Type) (T : outParam Type) where
@@ -95,6 +98,9 @@ class Ops (H : Type) (T : outParam Type) where
   assertZero : T → H → T
   tw : UInt64 → UInt64 → UInt64 → UInt64 → H
   basis : UInt64 → UInt64 → UInt64 → UInt64 → H
+  gf : UInt64 → H
+  corr : T → UInt64 → UInt64 → H
+  weight : T → UInt64 → UInt64 → H
 
 /-- A handle of the evaluation whose state the caller passes as `cx`. -/
 def Hd (_ : UInt64) : Type := UInt64
@@ -104,7 +110,7 @@ def Tk (_ : UInt64) : Type := UInt64
 
 instance instHd (cx : UInt64) : Ops (Hd cx) (Tk cx) :=
   ⟨cMul cx, cAdd cx, cSub cx, cZero cx, cOne cx, cInv cx, cNode cx, cWord cx, cPush cx, cGet cx, fun t => t,
-    cIsZero cx, cRecv cx, cDraw cx, cAssertZero cx, cTw cx, cBasis cx⟩
+    cIsZero cx, cRecv cx, cDraw cx, cAssertZero cx, cTw cx, cBasis cx, cGf cx, cCorr cx, cWeight cx⟩
 
 theorem sub_succ_lt {i n : UInt64} (h : i < n) : (n - (i + 1)).toNat < (n - i).toNat := by
   have h' : i.toNat < n.toNat := UInt64.lt_iff_toNat_lt.1 h
@@ -242,6 +248,193 @@ decreasing_by exact pred_lt h
   let eq : H := eqVec t rjb rhob q
   v00 ⊠ eq ⊞ v01 ⊠ (bU1 ⊠ eq) ⊞ v10 ⊠ (aU1k ⊠ eq) ⊞ v11 ⊠ (c11 ⊠ eq)
 
+/-! ## Moving entries, sums and products -/
+
+/-- `n` challenges drawn, pushed. -/
+@[specialize] def draws (t : T) (n : UInt64) : T := loop n (fun (t' : T) _ => Ops.draw (H := H) t') 0 t
+
+/-- `n` values received, pushed. -/
+@[specialize] def recvs (t : T) (n : UInt64) : T := loop n (fun (t' : T) _ => Ops.recv (H := H) t') 0 t
+
+/-- Push copies of the entries `b, b + st, …, b + st (n - 1)`. -/
+@[specialize] def gather (t : T) (b st n : UInt64) : T :=
+  loop n (fun (t' : T) k => Ops.push t' (Ops.get t' (b + st * k) : H)) 0 t
+
+/-- Push copies of the entries `b, b - 1, …, b - (n - 1)`. -/
+@[specialize] def gatherRev (t : T) (b n : UInt64) : T :=
+  loop n (fun (t' : T) k => Ops.push t' (Ops.get t' (b - k) : H)) 0 t
+
+/-- `x ^ n`. -/
+@[specialize] def powK (x : H) (n : UInt64) : H := loop n (fun a _ => a ⊠ x) 0 one
+
+/-- `Σ_{k < n} f k`. -/
+@[inline] def sumK (n : UInt64) (f : UInt64 → H) : H := loop n (fun a k => a ⊞ f k) 0 zero
+
+/-- The product of the `n` entries from `b`. -/
+@[inline] def prodK (t : T) (b n : UInt64) : H := loop n (fun a k => a ⊠ Ops.get t (b + k)) 0 one
+
+/-- Bit `u` of `x`. -/
+@[inline] def bit (x u : UInt64) : Bool := u < 64 && (x >>> u) &&& 1 == 1
+
+/-- Entry `idx` of `poly::eq_table` of the `n` entries from `b`. -/
+@[inline] def eqAtK (t : T) (b n idx : UInt64) : H :=
+  loop n (fun a i => a ⊠ (if bit idx i then Ops.get t (b + i) else one ⊟ Ops.get t (b + i))) 0 one
+
+/-! ## The outer sum-check -/
+
+/-- `suf_1_r[v] = Π_{v ≤ q < m} (1 - r_q)` over the `m` entries `r` from `rb`. -/
+@[inline] def suffixK (t : T) (rb v m : UInt64) : H :=
+  if v ≤ m then loop (m - v) (fun a k => a ⊠ (one ⊟ Ops.get t (rb + v + k))) 0 one else one
+
+/-- The merged ragged outer sum-check of `k` regions over `m` variables and its terminal check
+    (`verify_prefix_in` step 1), on top of `t`: `tau` (`m`) and `alpha` drawn, the degree-three
+    rounds from zero, the `3 k` finals received, `r_outer` gathered after them, and
+    `f_outer + Σ_j (va vb + vc) alpha^j eq(tau, r) suf[v_j] = 0` asserted, `v_j` word
+    `vb + j`. -/
+@[specialize] def outerK (t : T) (k m vb : UInt64) : T :=
+  let tb := Ops.len (H := H) t
+  let t2 := cubicRounds (draws (H := H) t (m + 1)) (zero : H) m
+  let f : H := top t2
+  let t3 := recvs (H := H) t2 (3 * k)
+  let fb := tb + m + 2 + 5 * m
+  let rb := fb + 3 * k
+  let t4 := gather (H := H) t3 (tb + m + 5) 5 m
+  let alpha : H := Ops.get t4 (tb + m)
+  let e : H := eqVec t4 tb rb m
+  Ops.assertZero t4 (f ⊞ sumK k fun j =>
+    (Ops.get t4 (fb + 3 * j) ⊠ Ops.get t4 (fb + 3 * j + 1) ⊞ Ops.get t4 (fb + 3 * j + 2)) ⊠
+      (powK alpha j ⊠ e ⊠ suffixK t4 rb (Ops.word (H := H) (vb + j)) m))
+
+/-! ## The FFT-GKR verifier -/
+
+/-- The next layer's claim from the finals and the two betas (`Radix4FftGkr.foldFinals`). -/
+@[inline] def foldK (b0 b1 v00 v01 v10 v11 : H) : H :=
+  let lo := v00 ⊠ (one ⊞ b0) ⊞ v01 ⊠ b0
+  let hi := v10 ⊠ (one ⊞ b0) ⊞ v11 ⊠ b0
+  lo ⊠ (one ⊞ b1) ⊞ hi ⊠ b1
+
+/-- Layer `l` of `Radix4FftGkrSpec::verify_in` on top of `t`, whose last `d + 1` entries are the
+    point `r` and the claim: the layer's `q = d - 2 l - 2` rounds, their challenges gathered,
+    the four finals received, the final check asserted, `beta0` and `beta1` drawn, then the next
+    point `rho ++ [beta0, beta1] ++ r[2 + q ..]` and the next claim pushed. `nsub` is the
+    subspace count of `Subspaces::coset(d0, nsub)`, `tf` the step of layer zero. -/
+@[specialize] def fftLayer (d d0 nsub tf : UInt64) (t : T) (l : UInt64) : T :=
+  let L := Ops.len (H := H) t
+  let rb := L - d - 1
+  let q := d - 2 * l - 2
+  let t1 := quartRounds t (top t : H) q
+  let claim : H := top t1
+  let rhob := L + 1 + 6 * q
+  let fb := rhob + q
+  let t3 := recvs (H := H) (gather (H := H) t1 (L + 5) 6 q) 4
+  let v00 : H := Ops.get t3 fb
+  let v01 : H := Ops.get t3 (fb + 1)
+  let v10 : H := Ops.get t3 (fb + 2)
+  let v11 : H := Ops.get t3 (fb + 3)
+  let rhs := layerRhsK t3 (rb + 2) rhob q d0 nsub (tf + 2 * l) (Ops.get t3 rb) (Ops.get t3 (rb + 1))
+    v00 v01 v10 v11
+  let t5 := draws (H := H) (Ops.assertZero t3 (claim ⊞ rhs)) 2
+  let b0 : H := Ops.get t5 (fb + 4)
+  let b1 : H := Ops.get t5 (fb + 5)
+  let t8 := gather (H := H) (gather (H := H) (gather (H := H) t5 rhob 1 q) (fb + 4) 1 2) (rb + 2 + q) 1 (d - 2 - q)
+  Ops.push t8 (foldK b0 b1 v00 v01 v10 v11)
+
+/-- `Radix4FftGkrSpec::verify_in` on top of `t`: `r0` (`d`) and `r_batch` (`bv`) drawn, `cw_val`
+    received, then `nl` layers from the point `r0` and the claim `cw_val`. The last `d + 1`
+    entries are the last point and the coefficients' claim. -/
+@[specialize] def fftK (t : T) (d bv d0 nsub tf nl : UInt64) : T :=
+  let e1 := Ops.len (H := H) t
+  let t1 := gather (H := H) (Ops.recv (H := H) (draws (H := H) t (d + bv))) e1 1 d
+  loop nl (fun (t' : T) l => fftLayer (H := H) d d0 nsub tf t' l) 0 (Ops.push t1 (Ops.get t1 (e1 + d + bv) : H))
+
+/-! ## The statement's words
+
+| word | |
+|---|---|
+| 0, 1 | `k_w`, `k_be`: the word and the extension regions |
+| 2 | `Layout::bit_vars` |
+| 3 | the extension regions' tail draws |
+| 4, 5, 6 | `link_dims` |
+| 7 .. 11 | the FFT-GKR spec: `d0`, `total_folds`, `final_vars`, `log_inv_rate`, `batch_vars` |
+| 12 | the number of prior claims |
+| 13 | the number of pinned words |
+| 14 .. | each region's `outer_vars` (word regions, then extension regions), then the pinned words |
+
+The scratch list starts with the prior claims, claim `i` at `i (bit_vars + 1)`: its point
+(`bit_vars` entries), then its value. -/
+
+/-- Word `i` of the statement. -/
+@[inline] def wd (H : Type) {T : Type} [Ops H T] (i : UInt64) : UInt64 := Ops.word (H := H) i
+
+/-- `max_outer_vars`: the largest of the `k` regions' outer variables. -/
+@[inline] def maxOuterK (H : Type) {T : Type} [Ops H T] (k : UInt64) : UInt64 :=
+  loop k (fun a j => if a < wd H (14 + j) then wd H (14 + j) else a) 0 0
+
+/-- The words' counts are below `2 ^ 16`: what makes the index arithmetic of `dynK` exact. -/
+@[inline] def wordsOkK (H : Type) {T : Type} [Ops H T] : Bool :=
+  loop 14 (fun ok i => ok && wd H i < 65536) 0 true &&
+    loop (wd H 0 + wd H 1) (fun ok j => ok && wd H (14 + j) < 65536) 0 true
+
+/-- One region's part of the inner target, its finals at `fb + 3 j`: `(va + vb g + vc g^2)
+    alpha_in^e`. -/
+@[inline] def finalK (t : T) (g aIn : H) (fb j e : UInt64) : H :=
+  (Ops.get t (fb + 3 * j) ⊞ Ops.get t (fb + 3 * j + 1) ⊠ g ⊞ Ops.get t (fb + 3 * j + 2) ⊠ (g ⊠ g)) ⊠
+    powK aIn e
+
+/-- **The proof-dependent part of `UnifiedStepCo::verify_with`** (`UnifiedDyn.dyn`) on the
+    scratch list holding the prior claims: the outer sum-check and its terminal check (skipped
+    without regions), the FFT-GKR verifier, the draws of `alpha_in`, the gammas and the rest of
+    the linear query, the inner target `hidden`, the inner degree-two rounds from `hidden`, the
+    table value received, then the coordinates `r_outer`, `r0`, `r_batch`, `r_coeffs`, `rho`
+    and the query draws pushed (`UnifiedDyn.Out.coords`), the static values `c = corr` and
+    `w = weight` read there, and the final check
+    `f + c Π rho + table_val (w + Σ_i alpha_in^i eq(z_i, rho)) = 0` asserted, where `f` is the
+    inner rounds' claim from `hidden` (from `hidden + c` it is `f + c Π rho`). The table value
+    is pushed last. -/
+@[specialize] def dynK (t : T) : T :=
+  let nW := wd H 0
+  let nE := wd H 1
+  let bv := wd H 2
+  let lr := wd H 4
+  let fv := wd H 9
+  let bb := wd H 11
+  let np := wd H 12
+  let k := nW + nE
+  let m := maxOuterK H k
+  let t1 := if k == 0 then t else outerK (H := H) t k m 14
+  let e1 := Ops.len (H := H) t1
+  let fb := e1 - m - 3 * k
+  let d := fv + wd H 10
+  let t2 := fftK (H := H) t1 d bb (wd H 7) (wd H 8 + fv) (wd H 8) (fv / 2)
+  let a := Ops.len (H := H) t2
+  let gw := a + 1
+  let gb := gw + (if nW == 0 then 0 else 1)
+  let tr := gb + (if nE == 0 then 0 else 1) + wd H 3 + 6
+  let nq := tr + lr + wd H 5 + wd H 6 + 5 - a
+  let t3 := draws (H := H) t2 nq
+  let aIn : H := Ops.get t3 a
+  let hid : H :=
+    sumK np (fun i => powK aIn i ⊠ Ops.get t3 (i * (bv + 1) + bv)) ⊞
+      sumK nW (fun j => finalK t3 (Ops.get t3 gw) aIn fb j (np + j)) ⊞
+      sumK nE (fun j => finalK t3 (Ops.get t3 gb) aIn (fb + 3 * nW) j (np + nW + j)) ⊞
+      powK aIn (np + k) ⊠ Ops.get t3 (tr + lr + wd H 5 + wd H 6 + 1) ⊠
+        sumK (wd H 13) (fun i => eqAtK t3 tr lr i ⊠ Ops.gf (wd H (14 + k + i))) ⊞
+      Ops.get t3 (e1 + d + bb) ⊠ powK aIn (np + k + 1) ⊞ Ops.get t3 (a - 1) ⊠ powK aIn (np + k + 2)
+  let q0 := Ops.len (H := H) t3
+  let t4 := quadRounds t3 hid bv
+  let fH : H := top t4
+  let t5 := Ops.recv (H := H) t4
+  let tv : H := Ops.get t5 (q0 + 1 + 4 * bv)
+  let cb := Ops.len (H := H) t5
+  let t10 := gather (H := H) (gather (H := H) (gatherRev (H := H) (gather (H := H) (gather (H := H) t5
+    (e1 - m) 1 m) e1 1 (d + bb)) (a - 2) fv) (q0 + 3) 4 bv) a 1 nq
+  let nc := m + d + bb + fv + bv + nq
+  let rhoB := cb + m + d + bb + fv
+  let pw : H := sumK np fun i => powK aIn i ⊠ eqVec t10 (i * (bv + 1)) rhoB bv
+  let t11 := Ops.assertZero t10
+    (fH ⊞ Ops.corr t10 cb nc ⊠ prodK t10 rhoB bv ⊞ tv ⊠ (Ops.weight t10 cb nc ⊞ pw))
+  Ops.push t11 tv
+
 end ops
 
 /-! ## Exports -/
@@ -261,5 +454,13 @@ end ops
 /-- `quadRounds` for the evaluation `cx`. -/
 @[export su_quad_rounds] def quadRoundsC (cx t claim vars : UInt64) : UInt64 :=
   quadRounds (H := Hd cx) (T := Tk cx) t claim vars
+
+/-- `wordsOkK` of the evaluation's statement words: 1 when they may be passed to `su_dyn`. -/
+@[export su_words_ok] def wordsOkC (cx : UInt64) : UInt64 := if wordsOkK (Hd cx) then 1 else 0
+
+/-- `dynK` for the evaluation `cx` from the token after the prior claims: the token after it. The
+    evaluation is accepted when no `assertZero` failed; its table claim is the point `rho` in the
+    pushed coordinates and the last entry. -/
+@[export su_dyn] def dynC (cx t : UInt64) : UInt64 := dynK (H := Hd cx) (T := Tk cx) t
 
 end Dsig.Verifier.UnifiedC
