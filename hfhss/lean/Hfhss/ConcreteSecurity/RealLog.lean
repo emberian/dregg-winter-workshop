@@ -169,7 +169,7 @@ theorem log2Halve_eq : ∀ (k n acc : Nat), n < 2 ^ 2 ^ k → log2Halve k n acc 
   | 0, n, acc, h => by
     have h2 : n < 2 := by simpa using h
     show acc = acc + n.log2
-    rw [Nat.log2_def, if_neg (by omega)]; rfl
+    rw [Nat.log2_def, ite_eq_right (by omega)]; rfl
   | j + 1, n, acc, h => by
     show cond (Nat.beq (n >>> 2 ^ j) 0) (log2Halve j n acc) (log2Halve j (n >>> 2 ^ j) (acc + 2 ^ j))
       = acc + n.log2
