@@ -241,7 +241,7 @@ pub(super) fn import_pool(args: &[String]) -> Result<(), String> {
     if let Some(recovered) = native_history::recover(&cfg, &endpoint, &ledger, &pool)? {
         ledger = recovered;
     }
-    let (tree, _, _) = replay_leaf_entries(&cfg, &ledger.leaves, LeafTree::Pool5L1)?;
+    let (tree, _, _) = replay_leaf_entries(&cfg, &ledger.leaves)?;
     check_pool5_mirror_parity(&pool, &tree)?;
     check_configured_keys(&mut cfg, &pool, &endpoint)?;
     println!(
@@ -335,7 +335,7 @@ mod tests {
             header[VK_PHASE] = 4;
             assert!(key.check_frozen(&header).is_err());
         }
-        assert_ne!(Registration::JoinSplit.key().1, pool5_joinsplit_vk(POOL_DEPTH).unwrap().1);
+        assert_ne!(Registration::JoinSplit.key().1, dreggference_wire::pool5_joinsplit::pool5_joinsplit_vk(POOL_DEPTH).unwrap().1);
         assert_ne!(Registration::PayWord.key().1, pool5_payword_d12_vk().1);
     }
 }

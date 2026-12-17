@@ -197,6 +197,9 @@ pub struct FiatEscrowSpec {
     pub server_id: [u8; 32],
     /// The statement's `template`.
     pub template: [u8; 32],
+    /// Digest of the payment the seats' operators read in the response before they endorse
+    /// (`PqtlsnFiatPaymentSpec::terms_digest`). The program pins it and does not read it.
+    pub payment_terms: [u8; 32],
     /// The statement's `time_unix` lies in `[not_before, not_after]`.
     pub not_before: u64,
     pub not_after: u64,
@@ -209,9 +212,10 @@ pub struct FiatEscrowSpec {
 }
 
 const T: usize = ShieldedCoReceiptTerms::LEN;
+const _: () = assert!(FiatEscrowSpec::LEN == T + 202 + MAX_SEATS * SeatPin::LEN);
 
 impl FiatEscrowSpec {
-    pub const LEN: usize = T + 32 + 24 + 32 + 32 + 8 + 8 + 1 + 1 + 32 + MAX_SEATS * SeatPin::LEN;
+    pub const LEN: usize = T + 32 + 24 + 32 + 32 + 32 + 8 + 8 + 1 + 1 + 32 + MAX_SEATS * SeatPin::LEN;
 
     pub fn encode(&self) -> [u8; Self::LEN] {
         let mut o = [0u8; Self::LEN];
@@ -220,13 +224,14 @@ impl FiatEscrowSpec {
         o[T + 32..T + 56].copy_from_slice(&self.salt);
         o[T + 56..T + 88].copy_from_slice(&self.server_id);
         o[T + 88..T + 120].copy_from_slice(&self.template);
-        o[T + 120..T + 128].copy_from_slice(&self.not_before.to_le_bytes());
-        o[T + 128..T + 136].copy_from_slice(&self.not_after.to_le_bytes());
-        o[T + 136] = self.seats;
-        o[T + 137] = self.threshold;
-        o[T + 138..T + 170].copy_from_slice(&self.seat_keys);
+        o[T + 120..T + 152].copy_from_slice(&self.payment_terms);
+        o[T + 152..T + 160].copy_from_slice(&self.not_before.to_le_bytes());
+        o[T + 160..T + 168].copy_from_slice(&self.not_after.to_le_bytes());
+        o[T + 168] = self.seats;
+        o[T + 169] = self.threshold;
+        o[T + 170..T + 202].copy_from_slice(&self.seat_keys);
         for (i, p) in self.pins.iter().enumerate() {
-            let at = T + 170 + SeatPin::LEN * i;
+            let at = T + 202 + SeatPin::LEN * i;
             o[at..at + 32].copy_from_slice(&p.seat);
             o[at + 32..at + 32 + JORTS_PK_LEN].copy_from_slice(&p.jorts);
             o[at + 32 + JORTS_PK_LEN] = p.height;
@@ -242,7 +247,7 @@ impl FiatEscrowSpec {
         salt.copy_from_slice(&b[T + 32..T + 56]);
         let mut pins = [SeatPin::NONE; MAX_SEATS];
         for (i, p) in pins.iter_mut().enumerate() {
-            let at = T + 170 + SeatPin::LEN * i;
+            let at = T + 202 + SeatPin::LEN * i;
             p.seat = rd32(b, at);
             p.jorts.copy_from_slice(&b[at + 32..at + 32 + JORTS_PK_LEN]);
             p.height = b[at + 32 + JORTS_PK_LEN];
@@ -253,11 +258,12 @@ impl FiatEscrowSpec {
             salt,
             server_id: rd32(b, T + 56),
             template: rd32(b, T + 88),
-            not_before: rd_u64(b, T + 120),
-            not_after: rd_u64(b, T + 128),
-            seats: b[T + 136],
-            threshold: b[T + 137],
-            seat_keys: rd32(b, T + 138),
+            payment_terms: rd32(b, T + 120),
+            not_before: rd_u64(b, T + 152),
+            not_after: rd_u64(b, T + 160),
+            seats: b[T + 168],
+            threshold: b[T + 169],
+            seat_keys: rd32(b, T + 170),
             pins,
         })
     }
@@ -545,6 +551,7 @@ mod tests {
             salt: [7; 24],
             server_id: [8; 32],
             template: [9; 32],
+            payment_terms: [12; 32],
             not_before: 100,
             not_after: 200,
             seats: 3,

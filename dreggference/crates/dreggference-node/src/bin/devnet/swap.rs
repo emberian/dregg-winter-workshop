@@ -36,7 +36,7 @@ impl Funding {
         }
         let memo_hash =
             hex_decode_fixed::<32>(body["memo_hash"].as_str().ok_or("missing memo_hash")?)?;
-        let pair = DiscoveryPair::parse(body, LeafTree::Pool5L1, &memo_hash, Some(maker))?;
+        let pair = DiscoveryPair::parse(body, &memo_hash, Some(maker))?;
         let program = Address::from_str(&cfg.dreggfi_program_id).map_err(|e| e.to_string())?;
         let relayer = Address::from_str(&cfg.relayer_pubkey).map_err(|e| e.to_string())?;
         let pool_id = hex_decode_fixed::<32>(&cfg.pool_id_hex)?;
@@ -84,7 +84,7 @@ impl Funding {
         let [order, change, fee] = self.args.cm_out;
         st.record_leaf(order)?;
         let (_, _, actual) =
-            st.append_discovery_pair(LeafTree::Pool5L1, [change, fee], self.pair, signature)?;
+            st.append_discovery_pair([change, fee], self.pair, signature)?;
         if actual != root {
             return Err("projected order root mismatch".into());
         }

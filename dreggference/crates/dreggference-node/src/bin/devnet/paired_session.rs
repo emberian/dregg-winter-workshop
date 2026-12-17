@@ -69,10 +69,8 @@ fn signed_wallet() {
         let first = 1 + 2 * leg;
         let raw = receive(MAX_HTTP_BODY);
         let (body, spend, evidence) = joinsplit_wire::decode_pair(&raw, true).unwrap();
-        let route = JoinSplitSettlement::DirectL1;
-        let (req, envelopes) = parse_relay_request(&body, route, Some((spend, None))).unwrap();
-        let (mut st, input) =
-            verify_before_settlement(&state, &req, &body, route, Some(evidence)).unwrap();
+        let (req, envelopes) = parse_relay_request(&body, Some((spend, None))).unwrap();
+        let mut st = verify_before_settlement(&state, &req, &body, Some(evidence)).unwrap();
         let (root, mut signature) = bank.execute(&req, first);
         let observation = if let Some(runner) = &agave {
             let dir = if leg == 0 {
@@ -82,7 +80,7 @@ fn signed_wallet() {
             };
             std::fs::create_dir_all(&dir).unwrap();
             let write = |name: &str, b: &[u8]| std::fs::write(dir.join(name), b).unwrap();
-            let (clean, gap) = st.association_roots_of(input);
+            let (clean, gap) = st.association_roots();
             write("fixture-pins", &[st.tree.root(), clean, gap].concat());
             write("fixture-leaves", &cm);
             write("deposit.note", &deposit);
@@ -133,7 +131,7 @@ fn signed_wallet() {
             Value::Null
         };
         let (code, response) =
-            publish_confirmed_joinsplit(&mut st, route, input, &req.stmt, envelopes, &signature);
+            publish_confirmed_joinsplit(&mut st, &req.stmt, envelopes, &signature);
         assert_eq!(code, 200, "{response}");
         assert_eq!(response["output_tree_root"], hex_encode(&root));
         let ledger = load_persisted_ledger_strict(home.path()).unwrap();
@@ -147,9 +145,8 @@ fn signed_wallet() {
         st.clean_assoc = recovered.clean_assoc;
         st.bad_gap = recovered.bad_gap;
         st.spent_nullifiers = recovered.spent_nullifiers;
-        st.cross_layer_spent_l1 = recovered.cross_layer_spent_l1;
         assert_eq!(st.spent_nullifiers.len(), (first + 1) as usize);
-        assert_eq!(joinsplit_context(&st, &req, route).err().unwrap().0, 409);
+        assert_eq!(joinsplit_context(&st, &req).err().unwrap().0, 409);
         drop(st);
         let (code, sync) = handle_sync(&state, 0, 64);
         assert_eq!(code, 200);

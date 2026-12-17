@@ -1,7 +1,7 @@
 //! Optional operator-pinned host policy. The on-chain receipt still covers
 //! only the ordinary D12 JoinSplit. Neither a peer nor a proof chooses the
 //! association circuit, challenge profile, context, roots or number of slots.
-use super::{JoinSplitContext, JoinSplitRequest, JoinSplitSettlement, LeafTree};
+use super::{JoinSplitContext, JoinSplitRequest};
 use dreggference_wire::pool5_joinsplit::POOL5_POI_BUS_SCHEMA_V1;
 use dsig_binfield::BinZkProfile;
 use dsig_slab::slab_circuit::{verify_slab_circuit_batch, SlabBatchItem, SlabBatchProof};
@@ -35,9 +35,6 @@ pub(super) fn verify(
     bytes: &[u8],
 ) -> Result<(), &'static str> {
     if !ctx.pair_enabled
-        || ctx.settlement != JoinSplitSettlement::DirectL1
-        || ctx.input_tree != LeafTree::Pool5L1
-        || req.declared_input_tree != Some(ctx.input_tree)
         || req.depth != 12
         || ctx.poi_depth != DEPTH
         || ctx.pool_scope != req.stmt.pool_scope
@@ -90,8 +87,7 @@ mod rehearsal {
         let frame = read("request.pair");
         assert!(joinsplit_wire::decode_pair(&frame, false).is_err());
         let (body, js, evidence) = joinsplit_wire::decode_pair(&frame, true).unwrap();
-        let route = JoinSplitSettlement::DirectL1;
-        let (req, envelopes) = parse_relay_request(&body, route, Some((js, None))).unwrap();
+        let (req, envelopes) = parse_relay_request(&body, Some((js, None))).unwrap();
         let (tmp, state) = tests::test_daemon_state();
         let fixture = read("fixture-leaves");
         assert_eq!(fixture.len(), 32);

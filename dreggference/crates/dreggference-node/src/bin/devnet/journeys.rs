@@ -340,7 +340,7 @@ pub(super) fn rebuild(args: &[String]) -> Result<(), String> {
     let pool = Pool5State::load(load_checked_pool(&rpc, &cfg)?).ok_or("pool does not parse")?;
     let ledger = native_history::recover(&cfg, &cfg.rpc_url, &PersistedLedger::default(), &pool)?
         .unwrap_or_default();
-    let (tree, _, _) = replay_leaf_entries(&cfg, &ledger.leaves, LeafTree::Pool5L1)?;
+    let (tree, _, _) = replay_leaf_entries(&cfg, &ledger.leaves)?;
     check_pool5_mirror_parity(&pool, &tree)?;
     let body = json!({
         "leaves": tree.len(), "root": hex_encode(&tree.root()),

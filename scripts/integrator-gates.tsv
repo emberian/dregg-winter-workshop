@@ -115,7 +115,7 @@ authmesh	dsig-calltree	test:tamper_matrix	-	t15_	light	-	-
 mesh-reach	dreggference-node	test:fi_journey_relay	-	funded_purchase_settles_with_every_endpoint_behind_a_relay	light	-	--nocapture
 mesh-offers	dreggference-lease	bin:fi-roles	-	offer	light	-	-
 mesh-offers	dreggference-lease	bin:gateway	-	worker_routes_and_unavailable_fallback	light	-	-
-mesh-fiat	dreggference-node	bin:dreggfi-devnetd	-	fresh_pool_checks_all_five_frozen_pins_and_rejects_host_joinsplit layerless_spine_joinsplit_outputs_keep_pool5_parity failed_spine_joinsplit_commit_rolls_back discovery_v3_overlapping_spine_appends cross_layer_l1_nullifiers_are_refused e2e_wibe_deposit_onion_claim_joinsplit_sweep http_e2e_hardened_routes_fiat_onion_swap	light	-	-
+mesh-fiat	dreggference-node	bin:dreggfi-devnetd	-	fresh_pool_checks_all_five_frozen_pins_and_rejects_host_joinsplit public_withdrawal_settles_only_on_pool5 discovery_v3_direct_checks an_empty_ledger_is_rebuilt_from_the_logs e2e_wibe_deposit_onion_claim_joinsplit_sweep http_e2e_hardened_routes_fiat_onion_swap	light	-	-
 sp-lanes	dsig-sheetpan	test:cycle_journal	-	-	light	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--nocapture
 pyret-g1	dreggference-sdk	example:private_purchase	-	tender::grant	light	-	-
 semvm	panzk-zkvm	test:sem_vm_payment	-	two_payments_independent_or_shared	light	-	--test-threads=1 --nocapture

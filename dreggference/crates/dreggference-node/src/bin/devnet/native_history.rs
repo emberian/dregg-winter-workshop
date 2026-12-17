@@ -123,7 +123,7 @@ fn append<D: AsRef<[u8]>>(
             memos: pair.frames.map(|f| BASE64.encode(f)),
             atomic_swap: pair.atomic_swap,
         });
-        record.validate(LeafTree::Pool5L1, None)?;
+        record.validate(None)?;
         candidate.leaves[pair.first as usize].discovery_v3 = Some(record);
     }
     for memo in rebuilt.deliveries {
@@ -138,7 +138,7 @@ fn append<D: AsRef<[u8]>>(
             candidate.spent_nullifiers_hex.push(marker);
         }
     }
-    let (tree, _, _) = replay_leaf_entries(cfg, &candidate.leaves, LeafTree::Pool5L1)?;
+    let (tree, _, _) = replay_leaf_entries(cfg, &candidate.leaves)?;
     check_pool5_mirror_parity(pool, &tree)?;
     Ok(candidate)
 }
@@ -170,7 +170,7 @@ pub(super) fn refresh(st: &mut DaemonState) -> Result<(), String> {
     pool_deployment::check_identity(&st.cfg, &pool)?;
     if let Some(candidate) = recover(&st.cfg, st.rpc.rpc_url(), &st.ledger, &pool)? {
         let (tree, known_roots, clean_assoc) =
-            replay_leaf_entries(&st.cfg, &candidate.leaves, LeafTree::Pool5L1)?;
+            replay_leaf_entries(&st.cfg, &candidate.leaves)?;
         let spent = candidate
             .spent_nullifiers_hex
             .iter()
@@ -201,7 +201,7 @@ mod tests {
         let st = state.lock().unwrap();
         let cfg = &st.cfg;
         let mut pool = super::super::tests::onchain_pool5_stand_in();
-        let pair = super::super::tests::fixture_pair(LeafTree::Pool5L1);
+        let pair = super::super::tests::fixture_pair();
         let frames: Vec<Vec<u8>> = pair.memos.iter().map(|m| BASE64.decode(m).unwrap()).collect();
         let memo_hash = hex_decode_fixed::<32>(&pair.memo_hash).unwrap();
         let delivery = vec![0x77u8; 64];

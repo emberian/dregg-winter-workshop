@@ -100,8 +100,6 @@ fn browser_joinsplit_request_verifies_on_the_native_receiver() {
     let ctx = JoinSplitContext {
         #[cfg(feature = "pool5-pair-lab")]
         pair_enabled: true,
-        settlement: JoinSplitSettlement::DirectL1,
-        input_tree: LeafTree::Pool5L1,
         pool_scope: fixture_scope(),
         relayer: [7; 32],
         min_tier: SolanaSecurityTier::Everyday80,
@@ -114,7 +112,6 @@ fn browser_joinsplit_request_verifies_on_the_native_receiver() {
         assert_eq!(r.stmt.relayer_fee, fixture_fee(b));
         assert_ne!(r.stmt.poi_link_commit0, r.stmt.poi_link_commit1);
         assert_eq!(r.tier.tag(), ctx.min_tier.tag());
-        assert_eq!(r.declared_input_tree, Some(ctx.input_tree));
         assert_eq!(r.stmt.pool_root, pin(&pins, 0));
         assert_eq!(r.stmt.pool_scope, ctx.pool_scope);
         assert_eq!(r.recipient, ctx.relayer);
@@ -226,8 +223,6 @@ mod pair {
         let metadata: Value = serde_json::from_slice(&bytes[28..28 + len]).unwrap();
         for (key, value) in [
             ("poi_mode", json!("CleanInclusion")),
-            ("settlement_mode", json!("layerless_spine")),
-            ("input_tree", json!("layerless_spine")),
             ("association_profile", json!("unknown")),
             ("association", json!({})),
             ("drgdisc3_memos", json!([])),
@@ -261,8 +256,6 @@ mod pair {
         };
         let context = || JoinSplitContext {
             pair_enabled: joinsplit_pair::enabled(mode, 12, 6, true).unwrap(),
-            settlement: JoinSplitSettlement::DirectL1,
-            input_tree: LeafTree::Pool5L1,
             pool_scope: fixture_scope(),
             relayer,
             min_tier: SolanaSecurityTier::Everyday80,
@@ -321,15 +314,13 @@ mod pair {
 
         // The paired verifier's statement binding, apart from any JoinSplit refusal.
         let rejected = |p: &JoinSplitContext, r: &JoinSplitRequest| assert!(joinsplit_pair::verify(p, r, &pair).is_err());
-        for change in 0..6 {
+        for change in 0..4 {
             let mut changed = context();
             match change {
                 0 => changed.pool_scope[0] ^= 1,
                 1 => changed.roots.0[0] ^= 1,
                 2 => changed.roots.1[0] ^= 1,
-                3 => changed.poi_depth = 12,
-                4 => changed.settlement = JoinSplitSettlement::LayerlessSpine,
-                _ => changed.input_tree = LeafTree::LayerlessSpine,
+                _ => changed.poi_depth = 12,
             }
             assert!(!same_joinsplit_policy(&changed, &ctx));
             rejected(&changed, &req);
