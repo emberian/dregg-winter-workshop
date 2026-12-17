@@ -1,0 +1,178 @@
+#!/usr/bin/env python3
+"""Offline D12 relay parser and verifier. Link warm native libraries only."""
+import argparse
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+DAEMON = ROOT / 'dreggference/crates/dreggference-node/src/bin/dreggfi-devnetd.rs'
+WARM = ROOT / 'target/debug/deps'
+SOL = ROOT / 'dsig-v2/crates/dsig-solana-wire'
+WIRE = ROOT / 'dreggference/crates/dreggference-wire'
+
+
+def latest(path, pattern):
+    candidates = list(path.glob(pattern))
+    if not candidates:
+        raise SystemExit(f"Missing warm dependency {path}/{pattern}")
+    return max(candidates, key=lambda p: p.stat().st_mtime)
+
+
+def compile_reader(work):
+    # Keep the heavy PanZK and slab libraries warm. Their workspace wire
+    # dependency is alloc-only. The two small receiver crates need std.
+    release = Path(os.environ["POOL5_RELEASE_DEPS"]) if "POOL5_RELEASE_DEPS" in os.environ else latest(
+        Path("/tmp"), "dww-eth-abi.*/target/release/deps")
+    out = latest(SOL.parent / 'dsig-solana-sbf/target/debug/build', 'dsig-solana-wire-*/out/coset_windows.rs').parent
+    crates = {}
+    for name in ['dsig_field','dsig_lattice_pcs','dsig_slab','dregg_tab','panzk_zkvm']:
+        crates[name] = latest(WARM, f'lib{name}-*.rlib')
+    # Cargo can produce both alloc-only and std variants. Ignore metadata-only
+    # check builds. The local release directory also holds LTO-only archives.
+    def dependency(directory, name, feature, preferred=None):
+        candidates = []
+        for file in (directory.parent / '.fingerprint').glob(f'*/lib-{name}.json'):
+            key = file.parent.name.rsplit('-', 1)[1]
+            archive = directory / f'lib{name}-{key}.rlib'
+            if archive.is_file() and feature in json.loads(json.loads(file.read_text())['features']):
+                if key == preferred:
+                    return archive
+                candidates.append(archive)
+        if not candidates:
+            raise SystemExit(f"Missing {name} with {feature} in {directory}")
+        return max(candidates, key=lambda p: p.stat().st_mtime)
+
+    for name in ['serde_json','base64','dregg_id','hfhss_wire','sha2','zeroize']:
+        crates[name] = dependency(WARM,name,'std')
+    crates['flate2'] = dependency(release,'flate2','rust_backend','2b78b41cd5a87924')
+
+    def build(name, edition, source, deps, library=True):
+        target = work / (f'lib{name}.rlib' if library else name)
+        cmd = ['rustc', '--edition', edition, '-Ccodegen-units=1', '--crate-name', name]
+        for d in (work, WARM, release):
+            cmd += ['-L', f'dependency={d}']
+        for dep in deps.split():
+            cmd += ['--extern', f'{dep}={crates[dep]}']
+        if library:
+            cmd += ['--crate-type','rlib','--cfg','feature="alloc"','--cfg','feature="std"']
+        subprocess.run(cmd + [source,'-o',target],check=True,env={**os.environ,'OUT_DIR':str(out)})
+        crates[name] = target
+        return target
+
+    build('dsig_solana_wire','2024',SOL/'src/lib.rs','dsig_field dsig_lattice_pcs')
+    build('dreggference_wire','2021',WIRE/'src/lib.rs',
+          'dsig_field dsig_solana_wire dregg_tab dregg_id hfhss_wire sha2 zeroize flate2')
+    daemon = DAEMON.read_text()
+
+    def item(kind):
+        # Copy complete top-level items from the daemon, including changes in
+        # the request decoder and policy checks. Never substitute a mock proof.
+        a = daemon.index('\n'+kind)+1
+        b = daemon.index('\n}',a)+2
+        return daemon[a:b]+'\n'
+
+    src = work/'reader.rs'
+    src.write_text(HEADER.replace('@WIRE@',str(DAEMON.parent/'devnet/joinsplit_wire.rs'))
+                   + ''.join(('#[derive(Clone,Copy,Debug,PartialEq,Eq)]\n' if k.startswith('enum ') else '')+item(k)
+                    for k in ['enum LeafTree ', 'impl LeafTree ', 'enum JoinSplitSettlement ',
+                              'impl JoinSplitSettlement ', 'fn hex_decode_fixed<', 'fn parse_security_tier(',
+                              'fn parse_poi_mode(', 'struct JoinSplitRequest ', 'fn getu64_field(',
+                              'fn parse_joinsplit_request(', 'struct JoinSplitContext ', 'fn verify_joinsplit_request('])
+                   + DRIVER)
+    return build('reader','2021',src,'base64 serde_json dsig_slab dsig_solana_wire panzk_zkvm dreggference_wire',False)
+
+
+HEADER = """
+#![allow(dead_code)]
+use base64::{engine::general_purpose::STANDARD as BASE64,Engine as _};
+use serde_json::{Value,json};
+use dsig_solana_wire::{pcs::SolanaSecurityTier,prover::ProvedSlab};
+use dsig_slab::micro_voleith::{MicroVoleithProfile,MicroVoleithProof};
+use dreggference_wire::pool5_joinsplit::*;
+use dreggference_wire::pool5_discovery::{v3_envelope,TREE_POOL5_L1};
+use panzk_zkvm::pool5_joinsplit_poi::{PoiMode,Pool5PoiPublic,verify_poi_micro_voleith};
+#[path="@WIRE@"] mod joinsplit_wire;
+const POOL_DEPTH: usize = 12;
+// This fixture uses canonical hex exclusively. No base58 account parser.
+fn decode_bytes32(raw:&str) -> Result<[u8;32],String> { hex_decode_fixed(raw) }
+"""
+
+DRIVER = """
+fn main(){
+    let dir=std::path::PathBuf::from(std::env::args().nth(1).unwrap());
+    let json_bytes=std::fs::read(dir.join("request.json")).unwrap();
+    let frame=std::fs::read(dir.join("request.bin")).unwrap();
+    let body: Value=serde_json::from_slice(&json_bytes).unwrap();
+    let (meta,[js,p0,p1])=joinsplit_wire::decode(&frame).unwrap();
+    let req=parse_joinsplit_request(&body,None).unwrap();
+    let other=parse_joinsplit_request(&meta,Some(js)).unwrap();
+    assert_eq!(req.proved.proof_bytes,js);
+    for (i,proof) in [p0,p1].iter().enumerate() {
+        let encoded=body["association_proofs"][i]["proof_bytes"].as_str().unwrap();
+        assert_eq!(BASE64.decode(encoded).unwrap(),*proof);
+    }
+    assert_eq!(body["drgdisc3_memos"],meta["drgdisc3_memos"]);
+    // This is a paired fixture differential. Freeze the public fixture
+    // policy once across encodings. No policy authority is simulated.
+    let policy=&body["association_proofs"][0]["statement"];
+    let ctx=JoinSplitContext {
+        settlement:JoinSplitSettlement::DirectL1,input_tree:LeafTree::Pool5L1,
+        pool_scope:dreggference_wire::pool5::pool5_scope(&[1;32],&[2;32],&[3;32]),relayer:[7;32],min_tier:SolanaSecurityTier::Everyday80,
+        roots:(hex_decode_fixed(policy["clean_assoc_root"].as_str().unwrap()).unwrap(),
+               hex_decode_fixed(policy["bad_gap_root"].as_str().unwrap()).unwrap()),
+        poi_depth:6,
+    };
+    for (name,r,b,parts) in [("json",&req,&body,None),("binary",&other,&meta,Some([p0,p1]))] {
+        assert_eq!(r.depth,12);
+        assert_eq!(r.stmt.public_withdraw_amount,0);
+        assert_eq!(r.stmt.relayer_fee,0);
+        assert_ne!(r.stmt.poi_link_commit0,r.stmt.poi_link_commit1);
+        assert_eq!(r.tier.tag(),ctx.min_tier.tag());
+        assert_eq!(r.declared_input_tree,Some(ctx.input_tree));
+        assert_eq!(r.stmt.pool_root,req.stmt.pool_root);
+        assert_eq!(r.stmt.pool_scope,ctx.pool_scope);
+        assert_eq!(r.recipient,ctx.relayer);
+        assert_eq!(b["settlement_mode"],"direct_l1");
+        assert_eq!(b["output_tree"],"pool5_l1");
+        let memos:Vec<_>=b["drgdisc3_memos"].as_array().unwrap().iter().enumerate().map(|(i,s)|{
+            let raw=BASE64.decode(s.as_str().unwrap()).unwrap();
+            assert!(v3_envelope(&raw,TREE_POOL5_L1,i as u8).is_some());
+            raw
+        }).collect();
+        assert_eq!(memos.len(),2);
+        assert_eq!(pool5_joinsplit_memo_hash(&[&memos[0],&memos[1]]),r.memo_hash);
+        let now=std::time::Instant::now();
+        verify_joinsplit_request(&ctx,r,b,parts).unwrap();
+        println!("{} host verification passed in {:?}, excluding framing",name,now.elapsed());
+    }
+    let refuses=|policy:&JoinSplitContext,proofs,expected:&str|{
+        let (code,message)=verify_joinsplit_request(policy,&other,&meta,Some(proofs)).unwrap_err();
+        assert_eq!(code,400);
+        assert!(message["error"].as_str().unwrap().contains(expected),"{message}");
+    };
+    refuses(&ctx,[p1,p0],"PoI #0 verification failed");
+    refuses(&ctx,[p0,p0],"PoI #1 verification failed");
+    let mut changed=meta.clone();
+    changed["association_proofs"][1]["profile"]=json!("Fast128");
+    let (_,err)=verify_joinsplit_request(&ctx,&other,&changed,Some([p0,p1])).unwrap_err();
+    assert!(err["error"].as_str().unwrap().contains("Qrom128"));
+    let mut fresh=ctx;
+    fresh.roots.0[0]^=1;
+    refuses(&fresh,[p0,p1],"clean_assoc_root mismatch");
+    fresh.roots.0[0]^=1;
+    fresh.roots.1[0]^=1;
+    refuses(&fresh,[p0,p1],"bad_gap_root mismatch");
+    println!("Swapped and repeated association proofs and changed profile and roots refused.");
+}
+"""
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('fixture_dir',type=Path,help='paired output of check-pool5-association-wire --fixture')
+    args = parser.parse_args()
+    os.environ.update(DSIG_THREADS='2',RAYON_NUM_THREADS='1')
+    with tempfile.TemporaryDirectory(prefix='pool5-reader-') as w:
+        subprocess.run([compile_reader(Path(w)),args.fixture_dir],check=True)
