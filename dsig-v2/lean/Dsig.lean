@@ -270,6 +270,7 @@ import Dsig.Crypto.ZkSpine
 import Dsig.Crypto.FiberPads
 import Dsig.Crypto.OpeningMask
 import Dsig.Crypto.OpeningPads
+import Dsig.Crypto.CosetPads
 import Dsig.Crypto.HiddenAlgebra
 import Dsig.Crypto.RingSwitchSubfield
 import Dsig.Crypto.BitzZkBridge
@@ -316,6 +317,7 @@ import Dsig.Compiler.SlabCircuitCodec
 import Dsig.Compiler.SlabGadgets
 import Dsig.Compiler.SlabKeccak
 import Dsig.Compiler.SlabDsl
+import Dsig.Compiler.Arx
 import Dsig.Compiler.FutamuraSlabEmit
 import Dsig.Compiler.SlabPiopSound
 import Dsig.Piop.SlabExtractorBridge
