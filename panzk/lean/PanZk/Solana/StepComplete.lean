@@ -95,7 +95,8 @@ theorem term_of_val (htree : TreeFill) : ∃ fill : Nat → Nat → Bytes → Na
       (∀ r ∈ (termBlock img.length add A b).unrollAnd, r.Sat w) ∧
       (∀ x ∈ termInsts img.length b, InstSat w x) ∧
       (∀ i : Fin 1024, w (accAt (sumAcc img.length b) i) = termOut fill b img add av i) ∧
-      imageOf w (imageBase b) img.length = img := by
+      imageOf w (imageBase b) img.length = img ∧
+      ∀ j, j ≤ img.length / 4 → w (imageBase b + j) = ofU (leWord img j) := by
   obtain ⟨fill, hfill⟩ := term_complete htree
   refine ⟨fill, fun b img add A av w hl hl' hv hA => ?_⟩
   obtain ⟨l0, l1, l2, l3, l4⟩ := term_layout img.length b
@@ -126,7 +127,8 @@ theorem term_of_val (htree : TreeFill) : ∃ fill : Nat → Nat → Bytes → Na
     rw [acc (2 * i) (by omega), show accBase img.length b + 2 * i + 1 = accBase img.length b + (2 * i + 1)
       by omega, acc (2 * i + 1) (by omega), accVal_carry _ _ _ _ hi, accVal_sum _ _ _ _ hi, hA, x i hi]
     exact ⟨rfl, rfl⟩
-  refine ⟨hF, hB, hI, fun i => ?_, imageOf_of w _ img fun j hj => by rw [hw.image j (by omega), u_ofU]⟩
+  refine ⟨hF, hB, hI, fun i => ?_, imageOf_of w _ img fun j hj => by rw [hw.image j (by omega), u_ofU],
+    hw.image⟩
   rw [accAt_sumAcc, sumLoc, show accBase img.length b + 2 * i.val + 1 = accBase img.length b + (2 * i.val + 1)
     by omega, acc _ (by omega), accVal_sum _ _ _ _ i.isLt]
   rfl
