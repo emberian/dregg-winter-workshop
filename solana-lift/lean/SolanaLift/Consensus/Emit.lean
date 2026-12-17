@@ -2,6 +2,7 @@ import Lean.Data.Json
 import Svm.Spec.Crypto.Blake3
 import Svm.Spec.Crypto.Sha256
 import PanZk.Solana.BankStep
+import PanZk.Solana.BankOpen
 import PanZk.Solana.FoldJoinRows
 import Dsig.Compiler.SlabCallArx
 
@@ -236,15 +237,17 @@ def Vec.drain (v : Vec) (h : IO.FS.Handle) : IO Vec := do
   h.write v.buf
   return ⟨ByteArray.emptyWithCapacity 65536, 0, 0, 0⟩
 
-/-- The words a lattice term at base `b` reads its image from (`LatticeSlab.imageWords`): every
-full word, then the free word the circuit masks to the image's last bytes, or two zero words when
-the length is a multiple of four. -/
-def Vec.image (v : Vec) (img : ByteArray) (b : Nat) : Vec :=
-  let ib := imageBase b
+/-- The words an image read from word `ib` occupies (`LatticeSlab.imageWords`): every full word,
+then the free word the circuit masks to the image's last bytes, or two zero words when the length
+is a multiple of four. -/
+def Vec.imageAt (v : Vec) (img : ByteArray) (ib : Nat) : Vec :=
   let full := img.size / 4
   let v := v.fill full (ib + ·) (leWord img)
   if img.size % 4 = 0 then (v.put (ib + full) 0).put (ib + full + 1) 0
   else v.put (ib + full + 1) (leWord img full)
+
+/-- The image words of a lattice term at base `b`. -/
+def Vec.image (v : Vec) (img : ByteArray) (b : Nat) : Vec := v.imageAt img (imageBase b)
 
 /-- The message words of a bank hash region at `base` (`BankSlab.innerMsg`, `outerMsg`) for the
 72-byte inner message `inner` and the lattice vector `child`. The first eight outer words are the
@@ -359,6 +362,93 @@ def emitStep (dir : System.FilePath) (b : Bank) (tag : String := "") : IO Unit :
     if let (some x, some (_, base)) := (ch.new, p.new) then v ← (v.image x base).drain h
   h.write (v.finish b.frozen)
   IO.println s!"bank step {tag}, {b.changes.size} changes: {stats c}"
+
+/-! ## The bank step with tree openings -/
+
+/-- The chunks where two images of one length differ. -/
+def diffChunks (x y : ByteArray) : List Nat := Id.run do
+  let mut out : Array Nat := #[]
+  for c in [0:(x.size + 1023) / 1024] do
+    let mut d := false
+    for i in [1024 * c:min x.size (1024 * c + 1024)] do
+      if x.get! i != y.get! i then d := true
+    if d then out := out.push c
+  return out.toList
+
+/-- The 24 root output words of an image, chaining value then message block
+(`BankOpen.outVal`'s order). -/
+def rootWords (x : ByteArray) : Array UInt32 :=
+  let o := Svm.Crypto.Blake3.subtree 64 x 0 x.size 0
+  o.cv.toArray ++ o.block.toArray
+
+/-- The first root output word where two images' root outputs differ. -/
+def outDiff (x y : ByteArray) : Nat := Id.run do
+  let a := rootWords x
+  let b := rootWords y
+  for i in [0:24] do
+    if a[i]! != b[i]! then return i
+  return 0
+
+/-- The change table's shape as `BankOpen.stepCircuit` takes it: a change of one length opens the
+chunks that differ (the address's chunks are opened by the circuit); any other side is whole. -/
+def openShape (b : Bank) : List BankOpen.Change :=
+  b.changes.toList.map fun c =>
+    match c.old, c.new with
+    | some x, some y =>
+      if x.size == y.size then ⟨some x.size, some y.size, diffChunks x y, outDiff x y⟩
+      else ⟨some x.size, some y.size, [], 0⟩
+    | _, _ => ⟨c.old.map (·.size), c.new.map (·.size), [], 0⟩
+
+/-- The closed subtrees of a skeleton over `n` chunks from chunk `a`, in the order
+`TreeSlab.emit` gives them chaining value words. -/
+def closedOf : TreeSlab.Skel → Nat → Nat → List (Nat × Nat)
+  | .closed, n, a => [(n, a)]
+  | .chunk, _, _ => []
+  | .join l r, n, a =>
+    closedOf l (Blake3.splitAt n) a ++ closedOf r (n - Blake3.splitAt n) (a + Blake3.splitAt n)
+
+/-- The chaining value of the `n` chunks from chunk `a` of `img`. -/
+def subtreeCv (img : ByteArray) (n a : Nat) : Vector UInt32 8 :=
+  (Svm.Crypto.Blake3.subtree 64 img (1024 * a) (min (1024 * n) (img.size - 1024 * a)) a).chainingValue
+
+/-- A side's words: the bytes of every open chunk at the words `TreeSlab.emit` gave it. -/
+def Vec.side (v : Vec) (img : ByteArray) (r : TreeSlab.Res) : Vec :=
+  r.chunks.foldl (fun v (c, ib) => v.imageAt (img.extract (1024 * c) (min img.size (1024 * c + 1024))) ib) v
+
+/-- A pair's shared words: the chaining value of every closed subtree. -/
+def Vec.closed (v : Vec) (img : ByteArray) (S : TreeSlab.Skel) (n cvb : Nat) : Vec := Id.run do
+  let mut v := v
+  let mut k := 0
+  for (m, a) in closedOf S n 0 do
+    let cv := subtreeCv img m a
+    v := v.fill 8 (cvb + 8 * k + ·) (fun i => (cv[i]!).toUInt64)
+    k := k + 1
+  return v
+
+/-- `BankOpen.stepCircuit` of the whole bank and its vector: every side's open chunks, every pair's
+closed chaining values, the parent coordinates, the message words of the bank hash and of the
+parent opening, then the frozen bank hash. With a `tag`, the files are
+`solana_bank_step_open_<tag>.{slcl,vec}`. -/
+def emitOpenStep (dir : System.FilePath) (b : Bank) (tag : String := "") : IO Unit := do
+  let s := openShape b
+  let c := BankOpen.stepCircuit s
+  let stem := if tag.isEmpty then "solana_bank_step_open" else s!"solana_bank_step_open_{tag}"
+  IO.FS.writeBinFile (dir / s!"{stem}.slcl") (encodeCircuit c)
+  let h ← IO.FS.Handle.mk (dir / s!"{stem}.vec") .write
+  let mut v := (Vec.empty.bankHash b 0).fill 1024 (coord BankStep.parentAcc) (lane b.parent)
+  v := v.fill 528 (BankStep.openMsgAt (BankOpen.openBase s))
+    (beWord (sha256Padded (b.parentInner ++ b.parent)))
+  let mut placed := BankOpen.place s BankStep.changesBase
+  for ch in b.changes do
+    let p :: rest := placed | throw (IO.userError "placement is shorter than the change table")
+    placed := rest
+    if let (some x, some (l, base)) := (ch.old, p.old) then
+      v ← (v.side x (p.side l base)).drain h
+      if p.change.paired then v ← (v.closed x (p.skel l) (Blake3.chunks l) p.cvb).drain h
+    if let (some x, some (l, base)) := (ch.new, p.new) then v ← (v.side x (p.side l base)).drain h
+  h.write (v.finish b.frozen)
+  let pairs := s.filter (·.paired)
+  IO.println s!"bank step with tree openings {tag}, {b.changes.size} changes ({pairs.length} pairs, {pairs.foldl (fun n c => n + c.opened.length) 0} changed chunks): {stats c}"
 
 open PanZk.Solana.FoldJoin in
 open PanZk.Solana.Fold (stateWords tagAt h0At hAt kAt nAt firstAt lastAt accAt) in
