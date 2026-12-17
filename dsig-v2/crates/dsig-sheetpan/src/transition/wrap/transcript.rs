@@ -301,6 +301,36 @@ pub(in crate::transition) fn record(
     ))
 }
 
+#[cfg(test)]
+impl Ports {
+    /// The ports of a stream with `folds` fold rounds at the offsets
+    /// `record` and `record_pool` use, without a recorded stream: for the
+    /// tests of the modules that read them.
+    pub(super) fn at(tape: SegId, seg: SegId, folds: usize) -> Self {
+        Self {
+            tape,
+            seg,
+            final_word: FINAL,
+            lane_evals_word: LANES,
+            eta_word: ETA,
+            start_word: START,
+            round_word: ROUNDS,
+            alpha_word: ALPHA,
+            beta_word: BETA,
+            query_word: INNER + 18,
+            gamma_word: GAMMA,
+            index_word: INDEX,
+            state_word: PREFIX,
+            root_word: ROOT,
+            inner_root_word: INNER,
+            folds: vec![(BinExt::ZERO, BinExt::ZERO); folds],
+            raw_queries: vec![],
+            pins: vec![],
+            calls: 1,
+        }
+    }
+}
+
 /// A child slot at the end of its prefix verifier, where an opening of
 /// its table starts ([`anchor`]). Its data segment holds the state there
 /// and the table's root at the words [`Ports::state_word`] and

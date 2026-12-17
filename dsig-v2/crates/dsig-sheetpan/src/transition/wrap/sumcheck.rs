@@ -818,4 +818,148 @@ mod tests {
         );
         arena.reg.check_witness(arena.w).unwrap();
     }
+    // One opening of two tables. With consistent claims, round messages
+    // and final polynomial, every row and link `compile_pool` registers
+    // holds on the table it assigns: the head's claim after the index
+    // round, the index weights, each table's weight against its native
+    // evaluation and the final check. It no longer holds when a table's
+    // sigma, weight or lanes, or the batching coin, changes.
+    #[test]
+    fn pooled_sumcheck_holds_on_a_consistent_opening_of_two_tables() {
+        use dsig_slab::Bits;
+        let layout = Layout::new(&[
+            ("t", 21),
+            ("d", 22),
+            ("m", 22),
+            ("t1", 21),
+            ("d1", 22),
+            ("m1", 22),
+        ])
+        .unwrap();
+        let id = |name: &str| layout.id(name).unwrap();
+        let (data, other) = (id("d"), id("d1"));
+        let mut rng = dsig_field::rng::SplitMix64::new(0x706f_6f6c);
+        let mut sample = || E([(); 5].map(|_| GF2_64(rng.next_u64())));
+        let t = Ports::at(id("t"), data, 13);
+        // What the stream would have left: every table's lanes, and in the
+        // first table's data the coins and the messages of 22 rounds.
+        let mut base = vec![0u64; layout.words()];
+        let mut lanes = vec![];
+        for seg in [data, other] {
+            let row: Vec<E> = (0..64).map(|_| sample()).collect();
+            let w = &mut base[layout.word_range(seg)];
+            for (i, &v) in row.iter().enumerate() {
+                Region::write_slot(w, 0, t.lane_evals_word / 8 + i, 0, v);
+            }
+            lanes.push(row);
+        }
+        let mut cells = vec![
+            t.start_word / 8,
+            t.gamma_word / 8,
+            t.index_word / 8,
+            t.index_word / 8 + 1,
+            t.index_word / 8 + 2,
+        ];
+        for i in 0..22 {
+            let round = t.round_word / 8 + 8 * i;
+            cells.extend([round, round + 1, round + 4]);
+            if i < 13 {
+                cells.extend([round + 2, round + 3, t.beta_word / 8 + i]);
+            }
+        }
+        for at in cells {
+            let v = sample();
+            Region::write_slot(&mut base[layout.word_range(data)], 0, at, 0, v);
+        }
+        let points: [Vec<E>; 2] = core::array::from_fn(|_| (0..28).map(|_| sample()).collect());
+        let values: [E; 2] = core::array::from_fn(|i| {
+            let mut v = lanes[i].clone();
+            for j in 0..6 {
+                v = v
+                    .chunks_exact(2)
+                    .map(|p| p[0] ^ points[i][j] * (p[0] ^ p[1]))
+                    .collect();
+            }
+            v[0]
+        });
+        // Compile with the final polynomial the constant `constant`.
+        let run = |constant: E| {
+            let mut words = base.clone();
+            Region::write_slot(&mut words[layout.word_range(data)], 0, 0, 0, constant);
+            let mut spec = super::super::opening::empty();
+            let tables = [
+                Table {
+                    tape: id("t"),
+                    data,
+                    weight: id("m"),
+                    point: &points[0],
+                    value: values[0],
+                },
+                Table {
+                    tape: id("t1"),
+                    data: other,
+                    weight: id("m1"),
+                    point: &points[1],
+                    value: values[1],
+                },
+            ];
+            let weights = compile_pool(&layout, &t, &tables, &mut words, &mut spec).unwrap();
+            spec.dynamic_positions.clear();
+            spec.validate(&layout).unwrap();
+            (spec, words, weights)
+        };
+        let d = layout.word_range(data).start;
+        let cell = |words: &[u64], i: usize| read(&words[d..], i);
+        // The claims and weights do not depend on the final polynomial:
+        // read them from a first compile and choose the constant that the
+        // final check asks for.
+        let (_, words, e) = run(E::ZERO);
+        let gamma = cell(&words, t.gamma_word / 8);
+        let r = cell(&words, t.index_word / 8 + 2);
+        assert_eq!([cell(&words, e), cell(&words, e + 1)], [E::ONE ^ r, r]);
+        let [c0, c2] = [0, 1].map(|j| cell(&words, t.index_word / 8 + j));
+        let claim = cell(&words, SIGMA_OUT) ^ gamma * cell(&words, PORT_SIGMA + 1);
+        assert_eq!(
+            cell(&words, HEAD + 2),
+            c0 ^ r * ((claim ^ c2) ^ r * c2),
+            "the claim after the index round"
+        );
+        let weight = cell(&words, e) * cell(&words, PORT_WEIGHT)
+            ^ cell(&words, e + 1) * gamma * cell(&words, PORT_WEIGHT + 1);
+        let constant = cell(&words, PORT_END) * weight.inverse();
+        let (spec, mut words, _) = run(constant);
+        let check = |words: &[u64]| {
+            spec.check_witness(
+                &Bits {
+                    layout: &layout,
+                    words,
+                },
+                &[],
+            )
+        };
+        check(&words).unwrap();
+        for at in [
+            d + 8 * (PORT_SIGMA + 1),
+            d + 8 * (PORT_WEIGHT + 1),
+            d + t.gamma_word,
+            layout.word_range(other).start + t.lane_evals_word,
+            layout.word_range(id("m1")).start + 8 * weight_out(22),
+        ] {
+            words[at] ^= 1;
+            assert!(check(&words).is_err(), "unbound word {at}");
+            words[at] ^= 1;
+        }
+        // Another final polynomial does not meet the final check.
+        let (spec, words, _) = run(constant ^ E::ONE);
+        assert!(
+            spec.check_witness(
+                &Bits {
+                    layout: &layout,
+                    words: &words,
+                },
+                &[],
+            )
+            .is_err()
+        );
+    }
 }
