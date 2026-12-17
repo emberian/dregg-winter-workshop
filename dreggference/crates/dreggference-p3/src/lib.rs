@@ -4,9 +4,11 @@
 //! which parts are theorems. The 71 gate fields are one-time padded for every
 //! witness. Everything else a packet shows is a linear measurement of the
 //! committed shares, hidden where a rank condition on that tape holds. S03
-//! screens the condition before release, and the crate's tests reproduce
-//! sampled witness-free views with the real prover paths at one tape. Neither
-//! is a proof. ExitP has no screen and no such test.
+//! and ExitP screen the condition before release, and the crate's tests
+//! reproduce sampled witness-free S03 views with the real prover paths at one
+//! tape. Neither is a proof. ExitP's screen is the S03 screen at ExitP's shape
+//! (one fold group of 6, three kernel vectors); no ExitP sampled-view test
+//! exists yet.
 pub use dreggference_wire::pool5_joinsplit_evm::{
     EvmNote, Pool5JoinSplitEvmInput as Input, Pool5JoinSplitEvmPublic as Statement,
     Pool5JoinSplitEvmWitness as Witness,
@@ -75,7 +77,9 @@ pub fn verify_s03(statement: &[u8; 352], packet: &[u8]) -> Result<(), String> {
 }
 
 /// A single positive native-ETH input and a fresh zero-value second input
-/// using the same credential. ExitP does not implement the S03 rank screen.
+/// using the same credential. This also runs the disclosure screen at ExitP's
+/// shape: checked before release, not proved, and not yet measured by a
+/// sampled-view test. A refusal must not release any of the attempted packet.
 pub fn prove_exit(input: &Witness, entropy: [u8; 32]) -> Result<(Statement, Vec<u8>), String> {
     let [real, dummy] = &input.inputs;
     if real.is_dummy
