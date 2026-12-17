@@ -354,6 +354,99 @@ fn bank_step_queue_on_cpu_and_vulkan() {
     }
 }
 
+/// The Solana proofs this test file proves, as one package on the CPU and then on a GPU service
+/// ([`dsig_slab::gpu::GpuService`]): the bank step with tree openings, the bank step, the bank
+/// hash of the captured bank, the 131,170-byte SlotHistory lattice term, and the banks `rollback`
+/// and `fill` of the two-bank receipt when `$SOLANA_STEP_DIR` holds them (Everyday80, fixed seeds).
+/// Every GPU proof's bytes are its CPU proof's. Prints per proof the CPU and GPU prove ms, what
+/// ran on the device and the host<->device traffic, then the package's totals; run with
+/// `DSIG_SLAB_TRACE=1` for every phase. `PACKAGE_GPU_REPS` GPU passes (default 2; the first
+/// includes pipeline warm-up).
+#[cfg(feature = "vulkan")]
+#[test]
+#[ignore = "needs SOLANA_STEP_DIR holding the emitted bank steps and lattice term, and a Vulkan GPU"]
+fn solana_package_on_vulkan_has_the_cpu_proof_bytes() {
+    use dsig_slab::gpu::{GpuPolicy, GpuService, set_gpu_policy, try_with_gpu};
+    set_gpu_policy(GpuPolicy::Off);
+    let dirs = std::env::var("SOLANA_STEP_DIR").expect("SOLANA_STEP_DIR");
+    let optional = |name: &str| dirs.split(':').map(|d| std::path::Path::new(d).join(name)).find(|p| p.is_file()).map(|p| std::fs::read(p).unwrap());
+    let mut parts: Vec<(String, LoadedSlabCircuit, Vec<u64>, Vec<u64>, u8)> = Vec::new();
+    let mut add = |label: &str, slcl: &[u8], vec: &[u8], seed: u8| {
+        let circuit = LoadedSlabCircuit::from_slcl_bytes(slcl).unwrap();
+        let (index, values, _) = placed(vec);
+        let witness = solve(&circuit, &index, &values);
+        let io: Vec<u64> = circuit.pub_io_words().iter().map(|&i| witness[i]).collect();
+        circuit.check_witness(&io, &witness).unwrap();
+        parts.push((label.to_string(), circuit, io, witness, seed));
+    };
+    add("bank step with tree openings", &step_file("solana_bank_step_open.slcl"), &step_file("solana_bank_step_open.vec"), 0xB5);
+    add("bank step", &step_file("solana_bank_step.slcl"), &step_file("solana_bank_step.vec"), 0xB5);
+    add("bank hash", BANK_SLCL, BANK_VEC, 0xB4);
+    add("SlotHistory lattice term", &step_file("solana_lattice_term_131170.slcl"), &step_file("solana_lattice_term_131170.vec"), 0xB3);
+    let mut missing = Vec::new();
+    for (name, seed) in [("rollback", 0xB7), ("fill", 0xB8)] {
+        match (optional(&format!("solana_bank_step_{name}.slcl")), optional(&format!("solana_bank_step_{name}.vec"))) {
+            (Some(slcl), Some(vec)) => add(&format!("bank {name}"), &slcl, &vec, seed),
+            _ => missing.push(name),
+        }
+    }
+    let profile = BinZkProfile::Everyday80;
+    let prove = |circuit: &LoadedSlabCircuit, io: &[u64], witness: &[u64], seed: u8| {
+        let mut rng = XofRng::from_seed([seed; 32]);
+        let t = Instant::now();
+        let proof = prove_slab_circuit(circuit, io, witness, CONTEXT, profile, &mut rng).unwrap().to_bytes();
+        (proof, t.elapsed().as_secs_f64() * 1e3)
+    };
+    let load = || std::fs::read_to_string("/proc/loadavg").ok().map(|l| l.split_whitespace().take(3).collect::<Vec<_>>().join(" "));
+    println!("package load {:?}, DSIG_THREADS {:?}; not in the package (files absent): {missing:?}", load(), std::env::var("DSIG_THREADS").ok());
+    let mut cpu = Vec::new();
+    let mut cpu_total = 0.0;
+    for (label, circuit, io, witness, seed) in &parts {
+        let (bytes, ms) = prove(circuit, io, witness, *seed);
+        println!("  CPU {label}: prove {ms:.1} ms, proof {} B", bytes.len());
+        cpu_total += ms;
+        cpu.push(bytes);
+    }
+    let service = GpuService::start().expect("a Vulkan device with subgroup-32 compute");
+    let gpu = service.client();
+    let reps: usize = std::env::var("PACKAGE_GPU_REPS").ok().and_then(|s| s.parse().ok()).unwrap_or(2);
+    for rep in 0..reps {
+        let (mut gpu_total, mut kernels, mut moved_up, mut moved_down) = (0.0, 0.0, 0u64, 0u64);
+        for ((label, circuit, io, witness, seed), reference) in parts.iter().zip(&cpu) {
+            let before = gpu.transfer_stats();
+            let ((bytes, ms), stats) = try_with_gpu(&gpu, || prove(circuit, io, witness, *seed)).expect("a GPU scope");
+            let moved = gpu.transfer_stats().since(&before);
+            assert!(bytes == *reference, "{label}: GPU proof bytes differ from the CPU proof's");
+            let kern = stats.binpcs_gpu_kernel_ms + stats.dense_gpu_kernel_ms + stats.pointer_link_row_gpu_kernel_ms + stats.gf64_rank_gpu_kernel_ms;
+            println!(
+                "  GPU pass {rep} {label}: prove {ms:.1} ms, bytes identical; pcs {} commits {} opens {:.1} ms, \
+                 {} dense sessions {:.1} ms, {} pow grinds, {} CPU fallbacks; {} jobs, up {} B, down {} B",
+                stats.binpcs_commits,
+                stats.binpcs_opens,
+                stats.binpcs_gpu_kernel_ms,
+                stats.dense_sessions_started,
+                stats.dense_gpu_kernel_ms,
+                stats.pow_grinds,
+                stats.cpu_fallbacks,
+                moved.jobs,
+                moved.upload_bytes,
+                moved.download_bytes,
+            );
+            gpu_total += ms;
+            kernels += kern;
+            moved_up += moved.upload_bytes;
+            moved_down += moved.download_bytes;
+        }
+        println!(
+            "package of {} proofs, GPU pass {rep}: CPU {cpu_total:.1} ms, GPU {gpu_total:.1} ms ({:.2}x), GPU kernels of commitments, openings and sum-checks \
+             {kernels:.1} ms, up {moved_up} B, down {moved_down} B, bytes identical (load {:?})",
+            parts.len(),
+            cpu_total / gpu_total,
+            load(),
+        );
+    }
+}
+
 /// The file `name` from the first directory of `$SOLANA_STEP_DIR` (`:`-separated, so one
 /// registration names each build box's lane directory) that holds it.
 fn step_file(name: &str) -> Vec<u8> {
