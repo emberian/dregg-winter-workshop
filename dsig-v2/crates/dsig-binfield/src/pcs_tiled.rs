@@ -35,11 +35,11 @@ pub(super) fn transform(coeffs: &[GF2_64], d: usize, luts: &[Twiddles]) -> Vec<G
             }
             let mut s = m;
             while s > 3 {
-                fft_pass(if s == m { &seed } else { &a }, &mut b, 0, bits, s, 3, &local);
+                fft_pass(if s == m { &seed } else { &a }, &mut b, 0, bits, s, 3, &local, None);
                 core::mem::swap(&mut a, &mut b);
                 s -= 3;
             }
-            fft_pass(&a, out, 0, bits, s, s, &local);
+            fft_pass(&a, out, 0, bits, s, s, &local, None);
         }
     })
 }
