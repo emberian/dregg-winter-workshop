@@ -163,7 +163,7 @@ fn run_sponge(variant: Variant, log_n: usize, reps: usize) {
     for rep in 0..reps {
         let mut t = BinTranscript::new(b"sponge-cost");
         let s = Instant::now();
-        let mut sp = SlabProver::commit(layout.clone(), words.clone(), BinTarget::Classical128, b"s", &mut t).unwrap();
+        let mut sp = SlabProver::commit(layout.clone(), words.clone(), BinTarget::Everyday80, b"s", &mut t).unwrap();
         let commit_ms = s.elapsed().as_secs_f64() * 1e3;
         let s = Instant::now();
         let proof = sp.run(&co, &mut XofRng::from_seed([3; 32]), &mut t).expect("sponge");
@@ -173,7 +173,7 @@ fn run_sponge(variant: Variant, log_n: usize, reps: usize) {
         let open_ms = s.elapsed().as_secs_f64() * 1e3;
         if rep == 0 {
             let mut tv = BinTranscript::new(b"sponge-cost");
-            let mut sv = SlabVerifier::new(layout.clone(), &opening.commitment, BinTarget::Classical128, b"s", &mut tv).unwrap();
+            let mut sv = SlabVerifier::new(layout.clone(), &opening.commitment, BinTarget::Everyday80, b"s", &mut tv).unwrap();
             sv.run(&co, &proof, &mut tv).expect("verify sponge");
             sv.finish(&opening, &mut tv).expect("verify opening");
         }
@@ -299,11 +299,11 @@ fn run_digests() {
         let co = PointerLinkCo::new(&layout, target, hosts).expect("transparent fixture");
         co.fill_pointers(&layout, &mut words);
         let mut t = BinTranscript::new(b"link-digest");
-        let mut sp = SlabProver::commit(layout.clone(), words.clone(), BinTarget::Classical128, b"d", &mut t).unwrap();
+        let mut sp = SlabProver::commit(layout.clone(), words.clone(), BinTarget::Everyday80, b"d", &mut t).unwrap();
         let proof = sp.run(&co, &mut XofRng::from_seed([5; 32]), &mut t).expect("prove");
         let opening = sp.open(&mut t).unwrap();
         let mut tv = BinTranscript::new(b"link-digest");
-        let mut sv = SlabVerifier::new(layout.clone(), &opening.commitment, BinTarget::Classical128, b"d", &mut tv).unwrap();
+        let mut sv = SlabVerifier::new(layout.clone(), &opening.commitment, BinTarget::Everyday80, b"d", &mut tv).unwrap();
         sv.run(&co, &proof, &mut tv).expect("verify");
         sv.finish(&opening, &mut tv).expect("opening");
         let bytes = [proof.to_bytes(), opening.to_bytes()].concat();

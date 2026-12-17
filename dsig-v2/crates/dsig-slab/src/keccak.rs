@@ -589,7 +589,7 @@ mod sponge_tests {
     fn run(co: &KeccakSponge1BlockCo, layout: &Layout, words: &[u64]) -> Result<usize, SlabError<SpongeError>> {
         let mut rng = XofRng::from_seed([5; 32]);
         let mut tp = BinTranscript::new(b"sponge-test");
-        let mut sp = SlabProver::commit(layout.clone(), words.to_vec(), BinTarget::Classical128, b"s", &mut tp).unwrap();
+        let mut sp = SlabProver::commit(layout.clone(), words.to_vec(), BinTarget::Everyday80, b"s", &mut tp).unwrap();
         let proof = sp.run(co, &mut rng, &mut tp).map_err(|e| match e {
             SlabError::Coprocessor(e) => SlabError::Coprocessor(e),
             _ => panic!("prover"),
@@ -600,7 +600,7 @@ mod sponge_tests {
         assert_eq!(decoded, proof);
         assert!(SpongeProof::from_bytes(&[bytes.as_slice(), &[0]].concat()).is_none());
         let mut tv = BinTranscript::new(b"sponge-test");
-        let mut sv = SlabVerifier::new(layout.clone(), &opening.commitment, BinTarget::Classical128, b"s", &mut tv).unwrap();
+        let mut sv = SlabVerifier::new(layout.clone(), &opening.commitment, BinTarget::Everyday80, b"s", &mut tv).unwrap();
         sv.run(co, &decoded, &mut tv)?;
         sv.finish(&opening, &mut tv).map_err(SlabError::from)?;
         Ok(bytes.len())
@@ -663,11 +663,11 @@ mod sponge_tests {
         // The bare permutation coprocessor accepts the same table.
         let mut rng = XofRng::from_seed([6; 32]);
         let mut tp = BinTranscript::new(b"bare");
-        let mut sp = SlabProver::commit(layout.clone(), words.clone(), BinTarget::Classical128, b"s", &mut tp).unwrap();
+        let mut sp = SlabProver::commit(layout.clone(), words.clone(), BinTarget::Everyday80, b"s", &mut tp).unwrap();
         let proof = sp.run(&co.keccak, &mut rng, &mut tp).unwrap();
         let opening = sp.open(&mut tp).unwrap();
         let mut tv = BinTranscript::new(b"bare");
-        let mut sv = SlabVerifier::new(layout.clone(), &opening.commitment, BinTarget::Classical128, b"s", &mut tv).unwrap();
+        let mut sv = SlabVerifier::new(layout.clone(), &opening.commitment, BinTarget::Everyday80, b"s", &mut tv).unwrap();
         sv.run(&co.keccak, &proof, &mut tv).unwrap();
         sv.finish(&opening, &mut tv).unwrap();
     }

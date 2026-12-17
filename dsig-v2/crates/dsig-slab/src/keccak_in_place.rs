@@ -887,7 +887,7 @@ mod tests {
         // One true claim of the table's first bit, so the opening has a claim with the co off.
         let anchor = (vec![BinExt::ZERO; layout.bit_vars()], BinExt::from_bit(words[0] & 1 == 1));
         let mut t = BinTranscript::new(b"in-place");
-        let mut sp = SlabProver::commit(layout.clone(), words, BinTarget::Classical128, b"", &mut t).map_err(|e| format!("{e:?}"))?;
+        let mut sp = SlabProver::commit(layout.clone(), words, BinTarget::Everyday80, b"", &mut t).map_err(|e| format!("{e:?}"))?;
         sp.push_claims([anchor.clone()], &mut t).unwrap();
         let mut rng = XofRng::from_seed([3; 32]);
         // `check = false` is the mutation: the coprocessor is run by neither side.
@@ -895,7 +895,7 @@ mod tests {
         let opening = sp.open(&mut t).map_err(|e| format!("{e:?}"))?;
         let proof = proof.map(|p| KeccakInPlaceProof::from_bytes(&p.to_bytes()).unwrap());
         let mut t = BinTranscript::new(b"in-place");
-        let mut sv = SlabVerifier::new(layout, &opening.commitment, BinTarget::Classical128, b"", &mut t).map_err(|e| format!("{e:?}"))?;
+        let mut sv = SlabVerifier::new(layout, &opening.commitment, BinTarget::Everyday80, b"", &mut t).map_err(|e| format!("{e:?}"))?;
         sv.push_claims([anchor], &mut t).unwrap();
         if let Some(p) = &proof {
             sv.run(&co, p, &mut t).map_err(|e| format!("{e:?}"))?;
@@ -930,11 +930,11 @@ mod tests {
         let hosts = vec![PermHost { seg: SegId(0), lane_vars: 0, stride_vars: 12, ports: vec![PermPort { in_words: (0..25).collect(), out_words: (32..57).collect() }] }];
         let co = KeccakInPlaceCo::new(&layout, Variant::TurboShake12, hosts).unwrap();
         let mut t = BinTranscript::new(b"one");
-        let mut sp = SlabProver::commit(layout.clone(), words, BinTarget::Classical128, b"", &mut t).unwrap();
+        let mut sp = SlabProver::commit(layout.clone(), words, BinTarget::Everyday80, b"", &mut t).unwrap();
         let p = sp.run(&co, &mut XofRng::from_seed([4; 32]), &mut t).unwrap();
         let opening = sp.open(&mut t).unwrap();
         let mut t = BinTranscript::new(b"one");
-        let mut sv = SlabVerifier::new(layout, &opening.commitment, BinTarget::Classical128, b"", &mut t).unwrap();
+        let mut sv = SlabVerifier::new(layout, &opening.commitment, BinTarget::Everyday80, b"", &mut t).unwrap();
         sv.run(&co, &p, &mut t).unwrap();
         sv.finish(&opening, &mut t).unwrap();
     }
@@ -966,7 +966,7 @@ mod tests {
         }
         let co = KeccakInPlaceCo::new(&layout, Variant::TurboShake12, vec![PermHost { seg: SegId(0), lane_vars: lv, stride_vars: stride, ports }]).unwrap();
         let mut t = BinTranscript::new(b"k24");
-        let mut sp = SlabProver::commit(layout.clone(), words.clone(), BinTarget::Classical128, b"", &mut t).unwrap();
+        let mut sp = SlabProver::commit(layout.clone(), words.clone(), BinTarget::Everyday80, b"", &mut t).unwrap();
         let proof = sp.run(&co, &mut XofRng::from_seed([11; 32]), &mut t).unwrap();
         let opening = sp.open(&mut t).unwrap();
         // Constant 1 gathered value per boundary (2 total) and 1 batch per boundary (2 total)!
@@ -975,7 +975,7 @@ mod tests {
         assert_eq!(proof.vals[1].len(), 1);
         assert_eq!(proof.batches.len(), 2);
         let mut tv = BinTranscript::new(b"k24");
-        let mut sv = SlabVerifier::new(layout.clone(), &opening.commitment, BinTarget::Classical128, b"", &mut tv).unwrap();
+        let mut sv = SlabVerifier::new(layout.clone(), &opening.commitment, BinTarget::Everyday80, b"", &mut tv).unwrap();
         sv.run(&co, &proof, &mut tv).unwrap();
         sv.finish(&opening, &mut tv).unwrap();
 
@@ -983,18 +983,18 @@ mod tests {
         let mut bad_pf = proof.clone();
         bad_pf.vals[0][0] ^= BinExt::ONE;
         let mut tv_bad = BinTranscript::new(b"k24");
-        let mut sv_bad = SlabVerifier::new(layout.clone(), &opening.commitment, BinTarget::Classical128, b"", &mut tv_bad).unwrap();
+        let mut sv_bad = SlabVerifier::new(layout.clone(), &opening.commitment, BinTarget::Everyday80, b"", &mut tv_bad).unwrap();
         assert!(matches!(sv_bad.run(&co, &bad_pf, &mut tv_bad), Err(crate::slab::SlabError::Coprocessor(KeccakInPlaceError::Boundary))));
 
         // Forging one bit of port 23's output in lane 1 is caught end-to-end.
         let mut forged = words;
         forged[lw + 23 * 50 + 25 + 12] ^= 1 << 7;
         let mut tf = BinTranscript::new(b"k24-forged");
-        let mut spf = SlabProver::commit(layout.clone(), forged, BinTarget::Classical128, b"", &mut tf).unwrap();
+        let mut spf = SlabProver::commit(layout.clone(), forged, BinTarget::Everyday80, b"", &mut tf).unwrap();
         let pff = spf.run(&co, &mut XofRng::from_seed([12; 32]), &mut tf).unwrap();
         let openf = spf.open(&mut tf).unwrap();
         let mut tvf = BinTranscript::new(b"k24-forged");
-        let mut svf = SlabVerifier::new(layout, &openf.commitment, BinTarget::Classical128, b"", &mut tvf).unwrap();
+        let mut svf = SlabVerifier::new(layout, &openf.commitment, BinTarget::Everyday80, b"", &mut tvf).unwrap();
         let res = svf.run(&co, &pff, &mut tvf).and_then(|()| svf.finish(&openf, &mut tvf).map_err(crate::slab::SlabError::from));
         assert!(res.is_err(), "forged port 23 output must be rejected");
     }
