@@ -313,4 +313,110 @@ theorem modPow2W_sound (w : Nat → BitVec 64) {k : Nat} (hk : k < 256) {xs : Li
     have hsplit : (2 : Nat) ^ 256 = 2 ^ k * 2 ^ (256 - k) := by rw [← Nat.pow_add]; congr 1; omega
     rw [hsplit, Nat.mul_mod_mul_right, Nat.mul_div_cancel _ (Nat.two_pow_pos _)]
 
+/-! ## `MULMOD` by `2^256 - 1`
+
+Uniswap's `FullMath.mulDiv` takes `mulmod(a, b, not(0))`: the 512-bit product modulo
+`M = 2^256 - 1`. Since `2^256 ≡ 1 (mod M)`, it is the product's two halves added, the carry added
+back, and `M` itself read as `0` (`modMaxW`): two carry chains, a zero test and a select, instead
+of a division of the 512-bit product with its 32 multiplication rows. -/
+
+/-- `P mod (2^256 - 1)` of the 8-limb `P`. -/
+def modMaxW (p : List SlabLin) : SlabM (List SlabLin) := do
+  let s ← addChainW (p.take 4) (p.drop 4) SlabLin.zero
+  let u ← addChainW s.1 (zeros 4) s.2
+  let f ← isZeroW (notLins u.1)
+  selectW f (litLins 0) u.1
+
+@[simp] theorem modMaxW_pubIoRev (p : List SlabLin) (st : SlabSt) :
+    ((modMaxW p).run st).2.pubIoRev = st.pubIoRev := by
+  simp [modMaxW, selectW]
+
+theorem mod_max_step {L H s c u : Nat} (hH : H ≤ 2 ^ 256 - 2) (hL : L < 2 ^ 256)
+    (hs : s + 2 ^ 256 * c = L + H) (hc : c ≤ 1) (hsl : s < 2 ^ 256) (hu : u = s + c) :
+    u < 2 ^ 256 ∧ (L + 2 ^ 256 * H) % (2 ^ 256 - 1) = if u = 2 ^ 256 - 1 then 0 else u := by
+  have hM : (2 : Nat) ^ 256 = (2 ^ 256 - 1) + 1 := by omega
+  have e1 : L + 2 ^ 256 * H = (L + H) + (2 ^ 256 - 1) * H := by
+    rw [hM, Nat.add_mul, Nat.one_mul]; omega
+  have e2 : L + H = (s + c) + (2 ^ 256 - 1) * c := by
+    rw [← hs, hM, Nat.add_mul, Nat.one_mul]; omega
+  refine ⟨by omega, ?_⟩
+  rw [e1, Nat.add_mul_mod_self_left, e2, Nat.add_mul_mod_self_left, ← hu]
+  by_cases hm : u = 2 ^ 256 - 1
+  · rw [if_pos hm, hm, Nat.mod_self]
+  · rw [if_neg hm, Nat.mod_eq_of_lt (by omega)]
+
+theorem modMaxW_sound (w : Nat → BitVec 64) {p : List SlabLin} (hl : p.length = 8)
+    (hP : linsVal w p < 2 ^ 512 - 2 ^ 257 + 2) :
+    SlabSound w (modMaxW p) (fun r => Holds w r (Nat.toU256 (linsVal w p % (2 ^ 256 - 1)))) := by
+  unfold modMaxW
+  have hlt : (p.take 4).length = (p.drop 4).length := by simp [hl]
+  have h4 : (p.take 4).length = 4 := by simp [hl]
+  apply (addChainW_sound w _ _ SlabLin.zero hlt (carryBit_zero w)).step; intro s ⟨hsl, hsc, hsv⟩
+  apply (addChainW_sound w s.1 (zeros 4) s.2 (by rw [hsl, h4, zeros_length]) hsc).step
+  intro u ⟨hul, huc, huv⟩
+  apply (isZeroW_sound w (notLins u.1)).step; intro f ⟨hfc, hfv⟩
+  have hsplit : linsVal w p = linsVal w (p.take 4) + 2 ^ 256 * linsVal w (p.drop 4) := by
+    have := linsVal_append w (p.take 4) (p.drop 4)
+    rw [List.take_append_drop, h4] at this
+    exact this
+  have hLt : linsVal w (p.take 4) < 2 ^ 256 := by
+    have := linsVal_lt w (p.take 4); rw [h4] at this; exact this
+  have hu4 : u.1.length = 4 := by rw [hul, hsl, h4]
+  have hS : linsVal w s.1 < 2 ^ 256 := by
+    have := linsVal_lt w s.1; rw [hsl, h4] at this; exact this
+  have hU : linsVal w u.1 < 2 ^ 256 := by
+    have := linsVal_lt w u.1; rw [hu4] at this; exact this
+  rw [h4, bit0_zero, Nat.add_zero] at hsv
+  rw [hsl, h4, linsVal_zeros, Nat.add_zero] at huv
+  have hHle : linsVal w (p.drop 4) ≤ 2 ^ 256 - 2 := by
+    rw [hsplit] at hP; omega
+  have hc1 := bit0_le w s.2
+  have hc2 := bit0_le w u.2
+  have hu2 : bit0 w u.2 = 0 := by omega
+  rw [hu2, Nat.mul_zero, Nat.add_zero] at huv
+  obtain ⟨_, hmod⟩ := mod_max_step hHle hLt hsv hc1 hS huv
+  refine (selectW_sound w f (litLins 0) u.1 0 (Nat.toU256 (linsVal w u.1)) hfc
+    ⟨rfl, linsVal_litLins w 0⟩ ⟨hu4, (toNat_lit_small hU).symm⟩).weaken fun r hr => ⟨hr.1, ?_⟩
+  rw [hr.2, hsplit, hmod]
+  have hb : bit0 w f = if linsVal w u.1 = 2 ^ 256 - 1 then 1 else 0 := by
+    rw [← carry_toNat hfc, hfv, linsVal_notLins, hu4]
+    by_cases h : linsVal w u.1 = 2 ^ 256 - 1
+    · rw [if_pos h, if_pos (by omega)]
+    · rw [if_neg h, if_neg (by omega)]
+  by_cases h : linsVal w u.1 = 2 ^ 256 - 1
+  · rw [hb, if_pos h, if_pos rfl, if_pos h]; rfl
+  · rw [hb, if_neg h, if_neg (by decide), if_neg h, toNat_lit_small hU]
+
+/-- `(x * y) mod (2^256 - 1)`: the full product, then `modMaxW`. -/
+def mulmodMaxL (xs ys : List SlabLin) : SlabM (List SlabLin) := do
+  let p ← mulW xs ys
+  modMaxW p
+
+@[simp] theorem mulmodMaxL_pubIoRev (xs ys : List SlabLin) (st : SlabSt) :
+    ((mulmodMaxL xs ys).run st).2.pubIoRev = st.pubIoRev := by
+  simp [mulmodMaxL]
+
+theorem mulmodMaxL_sound (w : Nat → BitVec 64) {xs ys : List SlabLin} {x y : U256}
+    (hx : Holds w xs x) (hy : Holds w ys y) :
+    SlabSound w (mulmodMaxL xs ys)
+      (fun r => Holds w r (U256.mulmod x y (Nat.toU256 (2 ^ 256 - 1)))) := by
+  unfold mulmodMaxL
+  apply (mulW_sound w xs ys).step; intro p ⟨hpl, hpv⟩
+  have hX := U256.toNat_lt x
+  have hY := U256.toNat_lt y
+  have hprod : x.toNat * y.toNat ≤ (2 ^ 256 - 1) * (2 ^ 256 - 1) :=
+    Nat.mul_le_mul (by omega) (by omega)
+  have hsq : (2 ^ 256 - 1) * (2 ^ 256 - 1) < 2 ^ 512 - 2 ^ 257 + 2 := by decide +kernel
+  have hP : linsVal w p < 2 ^ 512 - 2 ^ 257 + 2 := by
+    rw [hpv, hx.2, hy.2]
+    exact Nat.lt_of_le_of_lt hprod hsq
+  have hM : (Nat.toU256 (2 ^ 256 - 1)).toNat = 2 ^ 256 - 1 :=
+    toNat_lit_small (n := 2 ^ 256 - 1) (by decide +kernel)
+  have hM0 : ¬ (2 ^ 256 - 1 : Nat) = 0 := by decide +kernel
+  refine (modMaxW_sound w (by rw [hpl, hx.1, hy.1]) hP).weaken fun r hr => ⟨hr.1, ?_⟩
+  have hlt : linsVal w p % (2 ^ 256 - 1) < 2 ^ 256 :=
+    Nat.lt_of_lt_of_le (Nat.mod_lt _ (Nat.pos_of_ne_zero hM0)) (Nat.sub_le _ _)
+  rw [hr.2, toNat_mulmod_all, hM, if_neg hM0, ← hx.2, ← hy.2, ← hpv]
+  exact toNat_lit_small hlt
+
 end Dreggference.Evm.Sym
