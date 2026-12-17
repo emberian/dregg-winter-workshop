@@ -211,27 +211,25 @@ its last lane checks the sum against the advice cell, which makes it
 the claims region's lane `0` writes the arena's 64 lane values to the comb
 table, and the sigma region's chain of lanes, limb `4` down to `0`, transposes
 each limb's 64 words into rows and folds them by `alpha`, which makes it
-`sigmaOf`) and, given the advice value `w`, the sum-check's end
+`sigmaOf`), the advice ring-switching weight
+(`TransparentOpeningW.obligations_w`: the Frobenius region puts the tables of
+`alpha` in the advice, the claims region's lane `0` starts the weight region's
+chain on the claim's coordinates after the sixth, and the chain's lanes sum the
+320 terms of `RingFrobCoeffs::eval` eight at a time, the last checking the sum
+against the advice cell, which makes it `wEvalOf`) and the sum-check's end
 (`TransparentOpeningField.obligations_sumcheck`: the sum-check end region
 replays the rounds on the arena's messages and coins from the advice `sigma`
 and checks the claim against the advice product) from the derivation.
 
-The open lemmas, each a field of `Obligations`, to be proved from the
-derivation of the opening's entry:
-* `w`: the advice value the sum-check's end reads as the ring-switching weight
-  (`advVal` at the cell `pfcOf` plus `advLay.w`) is the model's `wEvalOf`. The
-  regions that check it are `frobSrc` (the Frobenius tables) and `wSrc` (the
-  weight's chain of lanes); the entry calls them and their records derive with
-  status `0` (`TransparentOpeningField.opening_fieldP`). What remains is each
-  region's run against its model, along its chain of lanes
-  (`SpTri.region_ind`, as `TransparentOpeningSig.sig_chain` does for `sigma`).
+The open lemma, the field of `Obligations`, to be proved from the derivation
+of the opening's entry:
 * `stages` (`StagesOk`): stage `0`'s leaf chain (`leaf0Src`: the base fibers'
   folds and leaf digests), the later stages' leaf chains (`leafSrc`: the
   rebuilt fibers, `LaterOk`), every stage's climb chain (`climbSrc`, through
   `qrun_iff_rootFromOpening`) and the final codeword (`fcaSrc`, `fcbSrc`). -/
 
 open Dsig.Spine.BinPcsVerify (Proof Opening Transcript Coins verifyBound verifyBound_ok_iff coinsBound claimsBad
-  shapeBad colsOk sumcheckOk queryPhase totalFolds le64 sigmaOf finalEvalOf wEvalOf)
+  shapeBad colsOk sumcheckOk queryPhase totalFolds le64)
 open Dsig.ConcreteSecurity.BinPcsPlan (Row)
 open PanZk.Zkvm.SemVmQueryPhase (qpStages qpHdr fdShape fcShape chalWordPos AdvLay)
 open PanZk.Zkvm.TransparentOpening (openingPlan stateWord rootWord claimWord bindPairs bindProg)
@@ -370,9 +368,6 @@ def advLay (r : Row) : AdvLay :=
 coordinates at the claim cell and the root at the root cell. Each field names the regions whose
 derivation is to give it (the module doc). -/
 structure Obligations (r : Row) (heap : BitVec 64 → BitVec 64 × BitVec 64) : Prop where
-  w : advVal heap (pfcOf r heap + BitVec.ofNat 64 (advLay r).w) =
-    wEvalOf [claimAt (heapStream heap 0#64) (claimWord r) 5 r.bitVars] (coinsAt r (heapStream heap 0#64)).eta
-      (coinsAt r (heapStream heap 0#64)).alpha ((coinsAt r (heapStream heap 0#64)).rs.map Prod.fst)
   stages : ∃ L V, L 0 = queryList r heap ∧ StagesOk r heap L V
 
 /-- **The bound verifier accepts the arena's proof** against its root and claim, from a transcript
