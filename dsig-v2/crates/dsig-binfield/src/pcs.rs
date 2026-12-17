@@ -2770,11 +2770,16 @@ fn open_pre_and_post(
                 None if params.final_vars > 0 => first_stage::After::Tail,
                 None => first_stage::After::End,
             };
-            let out = first_stage::run_with_words(
-                coeffs, banks, &eta_pows, &phi, word_stage.as_ref(), &stage_scales, after, t, &mut claim, &mut sumcheck, &mut fold_terms,
-                &mut coins,
+            let stage_claims: Vec<first_stage::StageClaim<'_>> = banks
+                .iter()
+                .zip(&eta_pows)
+                .map(|(cb, &ep)| first_stage::StageClaim { banks: core::slice::from_ref(cb), ep, outside: BinExt::ONE })
+                .collect();
+            let cols = first_stage::HostColumns::new(vec![coeffs], vec![BinExt::ONE], k_fold);
+            let out = first_stage::run(
+                cols, &stage_claims, &phi, word_stage.as_ref(), &stage_scales, after, t, &mut claim, &mut sumcheck, &mut fold_terms, &mut coins,
             );
-            (p_cur, w_table, msg, high, stage_coins) = (out.p, out.w, out.msg, out.high, out.coins);
+            ((p_cur, w_table), msg, high, stage_coins) = (out.tables, out.msg, out.high, out.coins);
             if let Some(next_scales) = next_scales {
                 scales = next_scales;
             }

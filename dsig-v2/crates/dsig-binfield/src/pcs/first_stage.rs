@@ -215,9 +215,13 @@ impl WordStage {
         Self { k, mask_hi, terms, gamma }
     }
 
-    /// `out[b'] = sum_h tau[h] V(h, b')`.
-    fn column(&self, tau: &[BinExt]) -> Vec<BinExt> {
-        let mut z: Vec<BinExt> = submasks(self.mask_hi).map(|h| tau[h]).collect();
+    /// The blocks a column is read at ([`Self::column`]): `h <= mask_hi`, in increasing order.
+    fn blocks(&self) -> Vec<usize> {
+        submasks(self.mask_hi).collect()
+    }
+
+    /// `out[b'] = sum_h tau[h] V(h, b')`, from `z`, `tau` at [`Self::blocks`].
+    fn column(&self, mut z: Vec<BinExt>) -> Vec<BinExt> {
         cube_sums(&mut z, 1, self.mask_hi.count_ones() as usize, true);
         let mut out = vec![BinExt::ZERO; 1 << self.k];
         for &(rank, lo, w) in &self.terms {
@@ -227,8 +231,8 @@ impl WordStage {
         out
     }
 
-    /// `w[h] += sum_b' g[b'] V(h, b')`.
-    fn add_weight(&self, g: &[BinExt], w: &mut [BinExt]) {
+    /// `(h, sum_b' g[b'] V(h, b'))` for the blocks `h` the weight reaches.
+    fn weight(&self, g: &[BinExt]) -> Vec<(usize, BinExt)> {
         let mut down = g.to_vec();
         cube_sums(&mut down, 1, self.k, true);
         let mut m = vec![BinExt::ZERO; 1 << self.mask_hi.count_ones()];
@@ -236,9 +240,7 @@ impl WordStage {
             m[rank] ^= wt * down[lo];
         }
         cube_sums(&mut m, 1, self.mask_hi.count_ones() as usize, false);
-        for (h, v) in submasks(self.mask_hi).zip(m) {
-            w[h] ^= v;
-        }
+        submasks(self.mask_hi).zip(m).collect()
     }
 }
 
@@ -270,86 +272,100 @@ pub enum After<'a> {
     End,
 }
 
-/// What the stage leaves: the folded tables, the next round's message, the stage's coins and the
-/// fold's running high coefficient.
-pub struct Stage {
-    pub p: Vec<BinExt>,
-    pub w: Vec<BinExt>,
+/// What the stage leaves: the folded tables (where the [`StageColumns`] keep them), the next
+/// round's message, the stage's coins and the fold's running high coefficient.
+pub struct Stage<T> {
+    pub tables: T,
     pub msg: RoundMessage,
     pub coins: Vec<(BinExt, BinExt)>,
     pub high: BinExt,
 }
 
-/// Run the stage's `k = scales.len()` fold rounds (`scales[j]` the `times_y` scales of round `j`)
-/// on the transcript, as the dense prover does, and fold the tables to `2^(n-k)` entries.
-#[allow(clippy::too_many_arguments)]
-pub fn run<C: StageCoeffs + ?Sized>(
-    coeffs: &C,
-    banks: &[ClaimBanks],
-    eta_pows: &[BinExt],
-    phi: &PhiLut,
-    scales: &[Vec<GF2_64>],
-    after: After<'_>,
-    t: &mut BinTranscript,
-    claim: &mut BinExt,
-    sumcheck: &mut Vec<[BinExt; 2]>,
-    fold_terms: &mut Vec<[BinExt; 2]>,
-    coins: &mut OpeningCoins,
-) -> Stage {
-    run_with_words(coeffs, banks, eta_pows, phi, None, scales, after, t, claim, sumcheck, fold_terms, coins)
+/// A claim's weight in the stage: its block lanes on each table (in the order of
+/// [`StageColumns::factors`], all at the claim's point), the power of `eta` inside the
+/// ring-switching map and a factor outside it (`gamma^i` in a forest of tables; one for the
+/// opening of one table).
+pub struct StageClaim<'a> {
+    pub banks: &'a [ClaimBanks],
+    pub ep: BinExt,
+    pub outside: BinExt,
 }
 
-/// [`run`] with a word claim's weight beside the evaluation claims' ([`WordStage`]).
-#[allow(clippy::too_many_arguments)]
-pub fn run_with_words<C: StageCoeffs + ?Sized>(
-    coeffs: &C,
-    banks: &[ClaimBanks],
-    eta_pows: &[BinExt],
-    phi: &PhiLut,
-    words: Option<&WordStage>,
-    scales: &[Vec<GF2_64>],
-    after: After<'_>,
-    t: &mut BinTranscript,
-    claim: &mut BinExt,
-    sumcheck: &mut Vec<[BinExt; 2]>,
-    fold_terms: &mut Vec<[BinExt; 2]>,
-    coins: &mut OpeningCoins,
-) -> Stage {
-    let k = scales.len();
-    let kk = 1usize << k;
-    let h_len = coeffs.words() >> k;
-    let n = coeffs.words().trailing_zeros() as usize;
+/// One round's column `tau` ([`StageColumns::column`]): the last block value `l[2^(n-k) - 1]`,
+/// the lanes of `tau`'s five limbs over each claim's block weights, and `tau` at the blocks asked
+/// for.
+pub struct Column {
+    pub last: BinExt,
+    pub lanes: Vec<Vec<[BinExt; 64]>>,
+    pub at: Vec<BinExt>,
+}
 
-    let mut trace = super::PhaseTrace::start();
-    // Gamma[b][b'] = sum_h p(h, b) W(h, b').
-    let mut gamma: Vec<BinExt> = par::map_range(kk * kk, 1, |bb| {
-        let (b, b2) = (bb / kk, bb % kk);
-        banks.iter().zip(eta_pows).fold(BinExt::ZERO, |acc, (cb, &ep)| acc ^ contract(&cb.lanes[b], ep * cb.lo[b2], phi))
-    });
-    if let Some(ws) = words {
-        gamma.iter_mut().zip(&ws.gamma).for_each(|(x, &y)| *x ^= y);
+/// The stage's work on tables of `2^(n-k)` entries, one per block, over the combination
+/// `p = sum_i factors[i] p_i` of one or more committed tables: the column each round reads, the
+/// correction it folds in, and the folded tables. A prover state runs it where its words are
+/// ([`HostColumns`] on the host); [`run`] keeps the `2^k`-sized algebra.
+pub trait StageColumns {
+    /// Where the folded coefficients and weight end up.
+    type Tables;
+    /// The tables' factors.
+    fn factors(&self) -> &[BinExt];
+    /// Round `j`'s column: `l[h] = sum_(from <= b) last[b] p(h, b)` and from it
+    /// `tau[h] = A (l[h - 1] + l[h | (2^r - 1)])`, `r` the trailing zeros of `h` and `A` the
+    /// scale `sc[lg_pairs + r]` (none at `lg_pairs + r = 0`; `tau[0] = 0`), kept for
+    /// [`Self::fold`]; the lanes of `tau`'s limbs over each of `his`, and `tau` at `at`.
+    fn column(&mut self, last: &[BinExt], from: usize, sc: &[GF2_64], lg_pairs: usize, his: &[&StreamingEq], at: &[usize]) -> Column;
+    /// `delta += beta tau` for the last column's `tau`.
+    fn fold(&mut self, beta: BinExt);
+    /// The folded coefficients `sum_b fk[b] p(h, b) + delta[h]`, the folded weight
+    /// `sum_c psi_c(hi_c(h))` (`psis[c]` the images of the basis, `hi_c` its block weights) plus
+    /// `adds`, and the message of the round `after`.
+    fn finish(self, fk: &[BinExt], psis: &[([BinExt; 320], &StreamingEq)], adds: &[(usize, BinExt)], after: After<'_>) -> (RoundMessage, Self::Tables);
+}
+
+/// [`StageColumns`] on the host, the tables' passes through their [`StageCoeffs`].
+pub struct HostColumns<'a, C: StageCoeffs + ?Sized> {
+    tables: Vec<&'a C>,
+    factors: Vec<BinExt>,
+    k: usize,
+    tau: Vec<BinExt>,
+    delta: Vec<BinExt>,
+}
+
+impl<'a, C: StageCoeffs + ?Sized> HostColumns<'a, C> {
+    /// The combination `sum_i factors[i] tables[i]`, the stage binding `k` variables.
+    pub fn new(tables: Vec<&'a C>, factors: Vec<BinExt>, k: usize) -> Self {
+        assert!(!tables.is_empty() && tables.len() == factors.len(), "one factor a table");
+        let h_len = tables[0].words() >> k;
+        assert!(tables.iter().all(|c| c.words() >> k == h_len), "tables of one size");
+        Self { tables, factors, k, tau: vec![BinExt::ZERO; h_len], delta: vec![BinExt::ZERO; h_len] }
     }
 
-    let unit = |b: usize| -> Vec<BinExt> { (0..kk).map(|i| if i == b { BinExt::ONE } else { BinExt::ZERO }).collect() };
-    let mut f: Vec<Vec<BinExt>> = (0..kk).map(unit).collect();
-    let mut g: Vec<Vec<BinExt>> = (0..kk).map(unit).collect();
-    let mut delta = vec![BinExt::ZERO; h_len];
-    // sum_{j' < j} beta_j' Y_j', Y_j[b'] = sum_h tau_j(h) W(h, b').
-    let mut y_cum = vec![BinExt::ZERO; kk];
-    let mut high = BinExt::ZERO;
-    let mut stage_coins = Vec::with_capacity(k);
-    trace.lap(format_args!("first stage: Gamma of {} claims on {kk} positions", banks.len()));
+    /// `sum_i factors[i] block_dots_i(row, from)`.
+    fn dots(&self, row: &[BinExt], from: usize) -> Vec<BinExt> {
+        let mut acc: Option<Vec<BinExt>> = None;
+        for (c, &e) in self.tables.iter().zip(&self.factors) {
+            let d = c.block_dots(row, from, self.k);
+            match &mut acc {
+                None if e == BinExt::ONE => acc = Some(d),
+                None => acc = Some(d.iter().map(|&x| e * x).collect()),
+                Some(a) => mul_add_slice(e, &d, a),
+            }
+        }
+        acc.expect("one table at least")
+    }
+}
 
-    for (j, sc) in scales.iter().enumerate() {
-        let m = kk >> j;
-        let pairs = m / 2;
-        // L_j(g): block g's last level-j entry, from the words its row reaches.
-        let last = &f[m - 1];
-        let from = last.iter().position(|&x| x != BinExt::ZERO).unwrap_or(kk);
-        let l_tab = coeffs.block_dots(last, from, k);
-        // tau_j(h): the block's first pair's low(Y p_o), from two other blocks' last entries.
-        let lg_pairs = pairs.trailing_zeros() as usize;
-        let tau = par::fill_vec(h_len, BinExt::ZERO, 1 << 10, |off, part| {
+impl<C: StageCoeffs + ?Sized> StageColumns for HostColumns<'_, C> {
+    type Tables = (Vec<BinExt>, Vec<BinExt>);
+
+    fn factors(&self) -> &[BinExt] {
+        &self.factors
+    }
+
+    fn column(&mut self, last: &[BinExt], from: usize, sc: &[GF2_64], lg_pairs: usize, his: &[&StreamingEq], at: &[usize]) -> Column {
+        let l_tab = self.dots(last, from);
+        let h_len = l_tab.len();
+        self.tau = par::fill_vec(h_len, BinExt::ZERO, 1 << 10, |off, part| {
             for (i, o) in part.iter_mut().enumerate() {
                 let h = off + i;
                 if h == 0 {
@@ -361,22 +377,125 @@ pub fn run_with_words<C: StageCoeffs + ?Sized>(
                 *o = if rr == 0 { s } else { s.mul_gf64(sc[rr]) };
             }
         });
+        let tau = &self.tau;
+        let lanes = his.iter().map(|hi| lane_evals_by(h_len, 5, |w| tau[w / 5].0[w % 5].0, hi)).collect();
+        Column { last: l_tab[h_len - 1], lanes, at: at.iter().map(|&h| tau[h]).collect() }
+    }
+
+    fn fold(&mut self, beta: BinExt) {
+        for (d, &tv) in self.delta.iter_mut().zip(&self.tau) {
+            *d ^= beta * tv;
+        }
+    }
+
+    fn finish(self, fk: &[BinExt], psis: &[([BinExt; 320], &StreamingEq)], adds: &[(usize, BinExt)], after: After<'_>) -> (RoundMessage, Self::Tables) {
+        let mut p = self.dots(fk, 0);
+        for (x, &d) in p.iter_mut().zip(&self.delta) {
+            *x ^= d;
+        }
+        let h_len = p.len();
+        dsig_field::traffic::stream(0, h_len * core::mem::size_of::<BinExt>());
+        let luts: Vec<(PhiLut, &StreamingEq)> = psis.iter().map(|(images, hi)| (PhiLut::new(images), *hi)).collect();
+        let mut w = par::fill_vec(h_len, BinExt::ZERO, 1 << 10, |off, part| {
+            let mut u = vec![BinExt::ZERO; part.len()];
+            for (psi, hi) in &luts {
+                for (i, x) in u.iter_mut().enumerate() {
+                    *x = hi.eval_at(off + i);
+                }
+                psi.apply_xor_slice(&u, part);
+            }
+        });
+        for &(h, v) in adds {
+            w[h] ^= v;
+        }
+        let msg = match after {
+            After::Fold(next) => table_message(&p, &w, Some(next)),
+            After::Tail => table_message(&p, &w, None),
+            After::End => ([BinExt::ZERO; 2], [BinExt::ZERO; 2]),
+        };
+        (msg, (p, w))
+    }
+}
+
+/// `x` times `s`, without a product when `s` is one.
+fn scaled(s: BinExt, x: BinExt) -> BinExt {
+    if s == BinExt::ONE { x } else { s * x }
+}
+
+/// Run the stage's `k = scales.len()` fold rounds (`scales[j]` the `times_y` scales of round `j`)
+/// on the transcript, as the dense prover does on `p = sum_i factors[i] p_i` and the claims'
+/// weight `W = sum_c outside_c phi(ep_c z_c^.)` (plus a word claim's, on one table), and fold the
+/// tables to `2^(n-k)` entries.
+#[allow(clippy::too_many_arguments)]
+pub fn run<S: StageColumns>(
+    mut cols: S,
+    claims: &[StageClaim<'_>],
+    phi: &PhiLut,
+    words: Option<&WordStage>,
+    scales: &[Vec<GF2_64>],
+    after: After<'_>,
+    t: &mut BinTranscript,
+    claim: &mut BinExt,
+    sumcheck: &mut Vec<[BinExt; 2]>,
+    fold_terms: &mut Vec<[BinExt; 2]>,
+    coins: &mut OpeningCoins,
+) -> Stage<S::Tables> {
+    let k = scales.len();
+    let kk = 1usize << k;
+    let factors = cols.factors().to_vec();
+    assert!(claims.iter().all(|c| c.banks.len() == factors.len()), "a claim's lanes on every table");
+    assert!(words.is_none() || factors == [BinExt::ONE], "a word claim is on one table");
+    let his: Vec<&StreamingEq> = claims.iter().map(|c| &c.banks[0].hi).collect();
+    let n = k + his.first().map_or_else(|| 0, |hi| hi.total_len().trailing_zeros() as usize);
+
+    let mut trace = super::PhaseTrace::start();
+    // Gamma[b][b'] = sum_h p(h, b) W(h, b').
+    let mut gamma: Vec<BinExt> = par::map_range(kk * kk, 1, |bb| {
+        let (b, b2) = (bb / kk, bb % kk);
+        claims.iter().fold(BinExt::ZERO, |acc, c| {
+            let e = c.ep * c.banks[0].lo[b2];
+            let part = c.banks.iter().zip(&factors).fold(BinExt::ZERO, |a, (cb, &f)| a ^ scaled(f, contract(&cb.lanes[b], e, phi)));
+            acc ^ scaled(c.outside, part)
+        })
+    });
+    if let Some(ws) = words {
+        gamma.iter_mut().zip(&ws.gamma).for_each(|(x, &y)| *x ^= y);
+    }
+    let word_blocks = words.map(WordStage::blocks).unwrap_or_default();
+
+    let unit = |b: usize| -> Vec<BinExt> { (0..kk).map(|i| if i == b { BinExt::ONE } else { BinExt::ZERO }).collect() };
+    let mut f: Vec<Vec<BinExt>> = (0..kk).map(unit).collect();
+    let mut g: Vec<Vec<BinExt>> = (0..kk).map(unit).collect();
+    // sum_{j' < j} beta_j' Y_j', Y_j[b'] = sum_h tau_j(h) W(h, b').
+    let mut y_cum = vec![BinExt::ZERO; kk];
+    let mut high = BinExt::ZERO;
+    let mut stage_coins = Vec::with_capacity(k);
+    trace.lap(format_args!("first stage: Gamma of {} claims on {kk} positions", claims.len()));
+
+    for (j, sc) in scales.iter().enumerate() {
+        let m = kk >> j;
+        let pairs = m / 2;
+        // L_j(g): block g's last level-j entry, from the words its row reaches; tau_j(h): the
+        // block's first pair's low(Y p_o), from two other blocks' last entries.
+        let last = &f[m - 1];
+        let from = last.iter().position(|&x| x != BinExt::ZERO).unwrap_or(kk);
+        let lg_pairs = pairs.trailing_zeros() as usize;
+        let column = cols.column(last, from, sc, lg_pairs, &his, &word_blocks);
         // Y_j[b'] from the lanes of tau's five limbs over z_hi.
-        let tau_lanes: Vec<Vec<[BinExt; 64]>> =
-            banks.iter().map(|cb| lane_evals_by(h_len, 5, |w| tau[w / 5].0[w % 5].0, &cb.hi)).collect();
         let mut y_j: Vec<BinExt> = par::map_range(kk, 1, |b2| {
             let mut acc = BinExt::ZERO;
-            for ((cb, tl), &ep) in banks.iter().zip(&tau_lanes).zip(eta_pows) {
+            for (c, tl) in claims.iter().zip(&column.lanes) {
+                let e = c.ep * c.banks[0].lo[b2];
                 let mut part = BinExt::ZERO;
                 for l in (0..5).rev() {
-                    part = part.mul_y() ^ contract(&tl[l], ep * cb.lo[b2], phi);
+                    part = part.mul_y() ^ contract(&tl[l], e, phi);
                 }
-                acc ^= part;
+                acc ^= scaled(c.outside, part);
             }
             acc
         });
         if let Some(ws) = words {
-            y_j.iter_mut().zip(ws.column(&tau)).for_each(|(x, y)| *x ^= y);
+            y_j.iter_mut().zip(ws.column(column.at)).for_each(|(x, y)| *x ^= y);
         }
 
         // The message: local pairs through Gamma, each block's first pair through Y.
@@ -413,58 +532,35 @@ pub fn run_with_words<C: StageCoeffs + ?Sized>(
         let (alpha, beta) = fold_challenge(t, claim, c, e);
         stage_coins.push((alpha, beta));
         coins.folds.push((alpha, beta));
-        high ^= beta * l_tab[h_len - 1].mul_gf64(sc[n - j - 1]);
+        high ^= beta * column.last.mul_gf64(sc[n - j - 1]);
 
-        for (d, &tv) in delta.iter_mut().zip(&tau) {
-            *d ^= beta * tv;
-        }
+        cols.fold(beta);
         y_cum = add_scaled(&y_cum, beta, &y_j);
         f = (0..pairs).map(|y| add_scaled(&add_scaled(fe[y], alpha, fo[y]), beta, &tloc[y])).collect();
         g = (0..pairs).map(|y| add_scaled(&ws[y], alpha, ge[y])).collect();
         trace.lap(format_args!("first stage: round {j}"));
     }
 
-    // The folded tables at 2^(n-k).
+    // The folded tables at 2^(n-k): the weight's map psi_c = outside_c sum_b gk[b] phi(ep_c z_lo^b .)
+    // of each claim, by its images of the basis.
     let (fk, gk) = (&f[0], &g[0]);
-    let mut p = coeffs.block_dots(fk, 0, k);
-    for (x, &d) in p.iter_mut().zip(&delta) {
-        *x ^= d;
-    }
-    dsig_field::traffic::stream(0, h_len * core::mem::size_of::<BinExt>());
-    trace.lap(format_args!("first stage: folded coefficients"));
-    let psis: Vec<PhiLut> = banks
+    let psis: Vec<([BinExt; 320], &StreamingEq)> = claims
         .iter()
-        .zip(eta_pows)
-        .map(|(cb, &ep)| {
+        .zip(&his)
+        .map(|(c, &hi)| {
             let images: [BinExt; 320] = core::array::from_fn(|v| {
                 let mut basis = BinExt::ZERO;
                 basis.0[v / 64] = GF2_64(1u64 << (v % 64));
-                let img = gk.iter().zip(&cb.lo).fold(BinExt::ZERO, |acc, (&gb, &lo)| acc ^ gb * phi.apply(ep * lo * basis));
-                img
+                let img = gk.iter().zip(&c.banks[0].lo).fold(BinExt::ZERO, |acc, (&gb, &l)| acc ^ gb * phi.apply(c.ep * l * basis));
+                scaled(c.outside, img)
             });
-            PhiLut::new(&images)
+            (images, hi)
         })
         .collect();
-    let mut w = par::fill_vec(h_len, BinExt::ZERO, 1 << 10, |off, part| {
-        let mut u = vec![BinExt::ZERO; part.len()];
-        for (cb, psi) in banks.iter().zip(&psis) {
-            for (i, x) in u.iter_mut().enumerate() {
-                *x = cb.hi.eval_at(off + i);
-            }
-            psi.apply_xor_slice(&u, part);
-        }
-    });
-    if let Some(ws) = words {
-        ws.add_weight(gk, &mut w);
-    }
-    trace.lap(format_args!("first stage: folded weight"));
-    let msg = match after {
-        After::Fold(next) => table_message(&p, &w, Some(next)),
-        After::Tail => table_message(&p, &w, None),
-        After::End => ([BinExt::ZERO; 2], [BinExt::ZERO; 2]),
-    };
-    trace.lap(format_args!("first stage: next message"));
-    Stage { p, w, msg, coins: stage_coins, high }
+    let adds = words.map(|ws| ws.weight(gk)).unwrap_or_default();
+    let (msg, tables) = cols.finish(fk, &psis, &adds, after);
+    trace.lap(format_args!("first stage: folded tables and the next message"));
+    Stage { tables, msg, coins: stage_coins, high }
 }
 
 /// The message of a round on the tables `p`, `w`, with fold terms at `scales` when it folds.
@@ -614,10 +710,16 @@ mod tests {
             let word_stage = word_claim.as_ref().map(|wc| {
                 WordStage::new(wc, word_scale, k, coeffs[..].gather_blocks(WordStage::block_mask(wc, k), k))
             });
-            let out = run_with_words(
-                &coeffs[..], &banks, &eta_pows, &phi, word_stage.as_ref(), &stage_scales, after2, &mut t2, &mut claim2, &mut sc2, &mut ft2,
-                &mut coins,
+            let claims: Vec<StageClaim<'_>> = banks
+                .iter()
+                .zip(&eta_pows)
+                .map(|(cb, &ep)| StageClaim { banks: core::slice::from_ref(cb), ep, outside: BinExt::ONE })
+                .collect();
+            let cols = HostColumns::new(vec![&coeffs[..]], vec![BinExt::ONE], k);
+            let out = run(
+                cols, &claims, &phi, word_stage.as_ref(), &stage_scales, after2, &mut t2, &mut claim2, &mut sc2, &mut ft2, &mut coins,
             );
+            let (p2, w2) = out.tables;
 
             assert_eq!(sc1, sc2, "case {case}: sum-check messages");
             assert_eq!(ft1, ft2, "case {case}: fold terms");
@@ -625,8 +727,8 @@ mod tests {
             assert_eq!(coins1, out.coins, "case {case}: stage coins");
             assert_eq!(claim1, claim2, "case {case}: claim");
             assert_eq!(high1, out.high, "case {case}: high coefficient");
-            assert_eq!(p1, out.p, "case {case}: folded coefficients");
-            assert_eq!(w1, out.w, "case {case}: folded weight");
+            assert_eq!(p1, p2, "case {case}: folded coefficients");
+            assert_eq!(w1, w2, "case {case}: folded weight");
             assert_eq!(msg1, out.msg, "case {case}: next message");
         }
     }
