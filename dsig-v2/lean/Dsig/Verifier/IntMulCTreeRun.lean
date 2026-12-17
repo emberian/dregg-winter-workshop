@@ -146,7 +146,7 @@ theorem layer_spec (t : Tok env) (second : Bool) (dep : Nat → Nat) (n nt D l :
     t'.d = t.d + (n + l) + 2 ∧
     t'.ok = (t.ok && decide (scRunC (fun p => stratAt env (t.d + 1) p tagR) 3 [] yv rs
       = mul (eqPoints (vec t.s sb (n + l)) rs) sv)) ∧
-    ∃ mid : List F, t'.s = t.s ++ mid ++ ((rs ++ [lam]) ++ (List.range nt).map (fun k =>
+    ∃ mid : List F, mid.length = 3 + nt + 6 * (n + l) + 2 * rankN dep l nt ∧ t'.s = t.s ++ mid ++ ((rs ++ [lam]) ++ (List.range nt).map (fun k =>
       if l < dep k then add (msg.getD (2 * rankN dep l k) zero)
         (mul lam (sub (msg.getD (2 * rankN dep l k + 1) zero) (msg.getD (2 * rankN dep l k) zero)))
       else t.s.getD (sb + n + l + k) zero) ++ (List.range nt).flatMap (fun k => (List.range (n + D)).map (fun q =>
@@ -440,7 +440,8 @@ theorem layer_spec (t : Tok env) (second : Bool) (dep : Nat → Nat) (n nt D l :
           u_ofNat (by omega), List.append_assoc, getD_left S9 _ _ (by omega), hS9t _ (by omega)]
     · rw [u_ofNat (by omega), List.range_succ, List.flatMap_append]
       simp [List.append_assoc]
-  refine ⟨by rw [hfin], by rw [hfin], [β] ++ (List.range nt).map (npow β) ++ (yv :: rBlock Q 3 [] yv rs) ++ msgs ++ rs ++ [lam], ?_⟩
+  refine ⟨by rw [hfin], by rw [hfin], [β] ++ (List.range nt).map (npow β) ++ (yv :: rBlock Q 3 [] yv rs) ++ msgs ++ rs ++ [lam],
+    by simp [rBlock_length, hrsl, hmsgsl]; omega, ?_⟩
   show (IntMulC.loop _ _ 0 t9).s = _
   rw [hfin, hmid]
   simp [List.append_assoc]
