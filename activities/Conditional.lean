@@ -164,6 +164,29 @@ theorem sticky {c : Choice} (h : History m (some c) saved) : saved = some c := b
     | fulfilled => exact absurd ih (by rw [(commit_iff.mp go).2.1]; simp)
     | lapsed => exact absurd ih (by rw [(lapse_iff.mp go).2.1]; simp)
 
+/-- After a checked commitment the model need no longer be available.
+The journal retains a digest of the policy and the whole checked input.
+Reconstruct the public answer from the archive. If that input changes
+then every subsequent use is refused, unless the digest collides.
+The host must authenticate the journal and check the input before commit. -/
+theorem archive_replay {Evidence : Type} [DecidableEq Evidence] (digest : Evidence → String)
+    (checked restored : Evidence) (read : Evidence → Answer)
+    (binding : ∀ e, (read e).result = digest e)
+    (commit : next m v none (some (read checked)) = .commit (.fulfilled (digest checked)))
+    (hist : History m (some (.fulfilled (digest checked))) saved) (fresh : View) :
+    (next m fresh saved (some (read restored)) =
+      if restored = checked then fulfilled m fresh else .refuse) ∨
+      (restored ≠ checked ∧ digest restored = digest checked) := by
+  obtain ⟨shape, _, _, _, _, _, a', ha, fits, _⟩ := commit_iff.mp commit
+  cases ha
+  rw [sticky hist]
+  by_cases eq : restored = checked
+  · subst restored
+    exact Or.inl (by simp [next, shape, fits, binding])
+  by_cases same : digest restored = digest checked
+  · exact Or.inr ⟨eq, same⟩
+  exact Or.inl (by simp [next, shape, binding, same, eq])
+
 theorem exclusion {later : Option Choice} {v' p'}
     (paid : Higher (next m v saved p)) (hist : History m saved later) :
     next m v' later p' ≠ .prior := by

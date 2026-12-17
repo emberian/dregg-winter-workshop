@@ -70,12 +70,15 @@ impl Paths {
             .output()?)
     }
     fn resume(&self, capture: &Path, verifier: &Path) -> Result<Output> {
+        self.check_model(capture, &self.model, verifier)
+    }
+    fn check_model(&self, capture: &Path, model: &Path, verifier: &Path) -> Result<Output> {
         Ok(Command::new(env::current_exe()?)
             .arg("resume")
             .arg(&self.operator)
             .arg(&self.custody)
             .arg(capture)
-            .arg(&self.model)
+            .arg(model)
             .arg(verifier)
             .env_clear()
             .output()?)
@@ -106,8 +109,19 @@ impl Paths {
         Ok(())
     }
 
-    fn accepted(&self, source: &Path) -> Result<Word> {
-        let run = self.resume(source, &self.verifier)?;
+    fn recover(&self) -> Result<Output> {
+        self.recover_from(&self.custody)
+    }
+    fn recover_from(&self, custody: &Path) -> Result<Output> {
+        Ok(Command::new(env::current_exe()?)
+            .arg("recover")
+            .arg(&self.operator)
+            .arg(custody)
+            .env_clear()
+            .output()?)
+    }
+    fn accepted(&self) -> Result<Word> {
+        let run = self.recover()?;
         let report = success(&run)?;
         ensure!(report["paid"] == self.tick, "wrong claim tick");
         receipt(&report)
@@ -169,9 +183,30 @@ fn controls(p: &Paths, order: &Order, bank: &Bank, obs: &Word) -> Result<()> {
         p.resume(&p.capture, Path::new("/bin/true"))?,
         "unapproved verifier",
     )?;
-    println!(
-        "refused: valid prior request, stale observation, wrong observer, unapproved verifier"
+    let other_model = alt.join("other.gguf");
+    fs::File::create_new(&other_model)?.set_len(p.model.metadata()?.len())?;
+    let wrong_model = p.check_model(&p.capture, &other_model, &p.verifier)?;
+    ensure!(
+        String::from_utf8_lossy(&wrong_model.stderr).contains("SHA-256"),
+        "expected model digest refusal"
     );
+    p.refused(wrong_model, "different model of the same size")?;
+    // A complete archive left by a crash before deciding confers no
+    // authority to skip the arithmetic check.
+    // Keep this negative control separate. The actual custody branch must
+    // be populated from scratch by the successful commit below.
+    let staged = alt.join(hex::encode(order.channel));
+    directory(&staged)?;
+    fs::copy(p.custody.join("mandate.json"), staged.join("mandate.json"))?;
+    for name in ["request.json", "receipt.json", "observation.json"] {
+        fs::copy(p.capture.join(name), staged.join(name))?;
+        ensure!(!p.custody.join(name).try_exists()?);
+    }
+    let uncommitted = p.recover_from(&staged)?;
+    ensure!(!staged.join("released.json").try_exists()?);
+    ensure!(String::from_utf8_lossy(&uncommitted.stderr).contains("no checked decision"));
+    p.refused(uncommitted, "archive without verified decision")?;
+    println!("refused: valid prior request, stale observation, wrong observer, unapproved verifier, wrong model, archive before commit");
     Ok(())
 }
 
@@ -210,7 +245,9 @@ fn conditional(
                 ensure!(lower["paid"] == 1);
                 order.check_paid(chain, bank, &receipt(&lower)?, 1)?;
                 ensure!(
-                    success(&p.select()?)? == lower && chain.count(order.signer)? == 1,
+                    success(&p.select()?)? == lower
+                        && success(&p.recover()?)? == lower
+                        && chain.count(order.signer)? == 1,
                     "lost prior receipt after lapse"
                 );
                 println!("no query 48 before ACK; earned tick one collected only after deadline");
@@ -292,16 +329,52 @@ fn conditional(
             && chain.count(order.signer)? == 0,
         "lower collection displaced the committed answer"
     );
-    let restored = Command::new(env::current_exe()?)
-        .arg("recover")
-        .args([&p.operator, &p.custody, &p.model, &p.verifier])
-        .env_clear()
-        .output()?;
-    let report = success(&restored)?;
-    ensure!(report["paid"] == p.tick);
-    let hash = receipt(&report)?;
+    let policy = p.operator.join("checker.json");
+    let checked = fs::read(&policy)?;
+    let mut changed: Value = serde_json::from_slice(&checked)?;
+    changed["verifier"] = serde_json::to_value([0u8; 32])?;
+    put_json(&policy, &changed)?;
+    let refused = p.recover()?;
+    ensure!(
+        refused.status.code() == Some(1)
+            && String::from_utf8_lossy(&refused.stderr).contains("archive or checker")
+            && !p.custody.join("released.json").try_exists()?
+            && !p.lease().join("claim.json").try_exists()?
+            && chain.count(order.signer)? == 0,
+        "policy drift was accepted"
+    );
+    eth::atomic_write(&policy, &checked)?;
+    let answer_path = p.custody.join("receipt.json");
+    let answer = fs::read(&answer_path)?;
+    let mut altered: Reply = serde_json::from_slice(&answer)?;
+    let suffix = altered.receipt_wire_hex.pop().context("empty receipt")?;
+    altered
+        .receipt_wire_hex
+        .push(if suffix == '0' { '1' } else { '0' });
+    put_json(&answer_path, &altered)?;
+    let refused = p.recover()?;
+    ensure!(
+        refused.status.code() == Some(1)
+            && refused.stdout.is_empty()
+            && !p.custody.join("released.json").try_exists()?
+            && chain.count(order.signer)? == 0,
+        "damaged receipt was accepted"
+    );
+    eth::atomic_write(&answer_path, &answer)?;
+    println!("changed verifier policy and damaged archive refused before release");
+    // Race two cold processes at the first release, when no tx exists.
+    let hash = std::thread::scope(|scope| -> Result<Word> {
+        let other = scope.spawn(|| p.accepted());
+        let first = p.accepted()?;
+        ensure!(
+            other.join().expect("collector thread")? == first,
+            "concurrent collectors disagreed"
+        );
+        Ok(first)
+    })?;
+    println!("two concurrent cold collectors returned the same receipt");
     order.check_paid(chain, bank, &hash, p.tick)?;
-    ensure!(p.accepted(&p.custody)? == hash && chain.count(order.signer)? == 1);
+    ensure!(p.accepted()? == hash && chain.count(order.signer)? == 1);
     order.refund(chain, bank)?;
     // A historical read is valid even after the original release window.
     bank.rpc(
@@ -309,7 +382,7 @@ fn conditional(
         serde_json::json!([order.expiry + 1]),
     )?;
     bank.rpc("evm_mine", serde_json::json!([]))?;
-    ensure!(p.accepted(&p.custody)? == hash && chain.count(order.signer)? == 1);
+    ensure!(p.accepted()? == hash && chain.count(order.signer)? == 1);
     println!("native R1 query {} paid {} ticks once, {bytes} B evidence; exact receipt after capture loss and refund",24*p.tick,p.tick);
     Ok(())
 }
