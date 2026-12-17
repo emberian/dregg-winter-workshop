@@ -136,8 +136,14 @@ pub(super) fn verify_pinned(
         return Err("expected a regular result file".into());
     }
     let mut record = [0; LEN];
-    f.read_exact(&mut record)?;
-    if f.read(&mut [0])? != 0 || sha256(&[&record]) != expected_pin {
+    let short = match f.read_exact(&mut record) {
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => true,
+        read => {
+            read?;
+            false
+        }
+    };
+    if short || f.read(&mut [0])? != 0 || sha256(&[&record]) != expected_pin {
         return Err("wrong private result length or pin".into());
     }
     let leaf = record[8..40].try_into()?;
