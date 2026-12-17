@@ -127,6 +127,9 @@ disk_wait() { # box
 
 # Run a command on a box detached; wait; copy its log back. Sets RC and PEAK (MiB).
 # rjob <box> <id> <memcap> <time limit> <command words...>; JOB_TARGET, JOB_DIR, JOB_ENV optional.
+# JOB_SLOT names the integrator's reserved build slot on the box (~/swarm/bin/swarm-slot: lanes share
+# three slots of 8 jobs per box; the integrator's builds take integ-* slots beside them, JOB_JOBS jobs
+# each, and like every build wait while a lane holds a quiet window there).
 rjob() {
   local h=$1 id=$2 cap=$3 tl=$4; shift 4
   local R Lh q cmd deadline
@@ -136,7 +139,7 @@ rjob() {
   cmd="export PATH=\$HOME/.cargo/bin:\$HOME/.elan/bin:\$HOME/.local/bin:\$HOME/.foundry/bin:\$PATH
 cd ${JOB_DIR:-$R/wt}
 export CARGO_TARGET_DIR=${JOB_TARGET:-$R/target} CARGO_TERM_COLOR=never ${JOB_ENV:-}
-SWARM_MEM_MAX=$cap swarm-build bash -c 'cg=/sys/fs/cgroup\$(cut -d: -f3 /proc/self/cgroup); $q; rc=\$?; cat \$cg/memory.peak > $Lh/$id.peak 2>/dev/null; grep oom_kill \$cg/memory.events > $Lh/$id.oom 2>/dev/null; exit \$rc'"
+SWARM_MEM_MAX=$cap ${JOB_SLOT:+\$HOME/.local/bin/swarm-slot --lane integrator --slot $JOB_SLOT --jobs ${JOB_JOBS:-8} }swarm-build bash -c 'cg=/sys/fs/cgroup\$(cut -d: -f3 /proc/self/cgroup); $q; rc=\$?; cat \$cg/memory.peak > $Lh/$id.peak 2>/dev/null; grep oom_kill \$cg/memory.events > $Lh/$id.oom 2>/dev/null; exit \$rc'"
   printf '%s\n' "$cmd" | hssh "$h" "mkdir -p $Lh && cat > $Lh/$id.sh" || { local e=$?; RC=255; PEAK=0; log "rjob $h $id: writing the job script failed (exit $e)"; return; }
   # The PID file holds timeout's PID, which leads the job's process group: kill -- -<pid> stops it.
   # Only nohup is backgrounded: `cd X && nohup ... &` would background the whole list in a subshell
@@ -179,7 +182,7 @@ owner_of() { # path -> bus name, by longest matching prefix in owners.tsv
 workspace_loop() { # box
   local h=$1 id o
   id=loop-$(date +%Y%m%d-%H%M%S)
-  rjob "$h" "$id" 16G 1h cargo check --locked --workspace --all-targets --keep-going --message-format=short
+  JOB_SLOT=integ-check JOB_JOBS=12 rjob "$h" "$id" 16G 1h cargo check --locked --workspace --all-targets --keep-going --message-format=short
   errors_of "$ST/logs/$id.log" > "$ST/loop-errors.raw"
   {
     echo "workspace check $id: $( [ "$RC" = 0 ] && echo green || echo "red (rc $RC)" ), peak ${PEAK} MiB"
@@ -254,10 +257,10 @@ standalone_checks() { # changed-files file, pass id: the standalone workspaces (
     f=$ST/standalone/$(tr / _ <<< "$d")
     if [ -f "$f.status" ] && ! grep -q "^$d/" "$changed"; then continue; fi
     id=sa-$cyc-$(tr / _ <<< "$d")
-    JOB_TARGET=$(hroot persvati)/target-standalone rjob persvati "$id" 8G 30m cargo check --locked --manifest-path "$d/Cargo.toml" ${tgt[@]+"${tgt[@]}"} --all-targets --keep-going --message-format=short
+    JOB_SLOT=integ-check JOB_JOBS=12 JOB_TARGET=$(hroot persvati)/target-standalone rjob persvati "$id" 8G 30m cargo check --locked --manifest-path "$d/Cargo.toml" ${tgt[@]+"${tgt[@]}"} --all-targets --keep-going --message-format=short
     if [ "$RC" != 0 ] && grep -q 'cannot update the lock file' "$ST/logs/$id.log" && standalone_lock_fix "$d"; then
       sync_to persvati "$(hroot persvati)/wt" "$REPO" > /dev/null   # bring the committed lock to the box
-      JOB_TARGET=$(hroot persvati)/target-standalone rjob persvati "$id-b" 8G 30m cargo check --locked --manifest-path "$d/Cargo.toml" ${tgt[@]+"${tgt[@]}"} --all-targets --keep-going --message-format=short
+      JOB_SLOT=integ-check JOB_JOBS=12 JOB_TARGET=$(hroot persvati)/target-standalone rjob persvati "$id-b" 8G 30m cargo check --locked --manifest-path "$d/Cargo.toml" ${tgt[@]+"${tgt[@]}"} --all-targets --keep-going --message-format=short
       id=$id-b
     fi
     echo "$( [ "$RC" = 0 ] && echo green || echo red ) $cyc $ST/logs/$id.log" > "$f.status"
@@ -419,7 +422,7 @@ gate_builds() { # cycle: one `cargo test --no-run` per crate with all its gated 
       [ -n "$all" ] && sels=""
       gk=$(kid_of "$g")
       # shellcheck disable=SC2086
-      JOB_TARGET=$tdir JOB_ENV=$TEST_ENV rjob "$h" "gb-$cyc-$gk" 18G 2h $g $sels --no-run --message-format=json-render-diagnostics
+      JOB_SLOT=integ-$fam JOB_TARGET=$tdir JOB_ENV=$TEST_ENV rjob "$h" "gb-$cyc-$gk" 18G 2h $g $sels --no-run --message-format=json-render-diagnostics
       brc=$RC
       printf 'group\t%s\t%s\n' "$gk" "$brc" >> "$ST/pb.$cyc"; progress "$cyc"
       for k in $(awk -F'\t' -v g="$g" '$1==g{print $2}' "$ST/groups.$cyc" | tr ' ' '\001'); do
@@ -429,7 +432,7 @@ gate_builds() { # cycle: one `cargo test --no-run` per crate with all its gated 
         # One failing target stops cargo for the crate: then each gated target builds alone.
         if [ "$brc" != 0 ] && [ -n "$sels" ] && [ "$(wc -w <<< "$sels")" -gt 1 ]; then
           # shellcheck disable=SC2086
-          JOB_TARGET=$tdir JOB_ENV=$TEST_ENV rjob "$h" "gb-$cyc-$kid" 18G 2h $k --no-run --message-format=json-render-diagnostics
+          JOB_SLOT=integ-$fam JOB_TARGET=$tdir JOB_ENV=$TEST_ENV rjob "$h" "gb-$cyc-$kid" 18G 2h $k --no-run --message-format=json-render-diagnostics
           exes_for "$ST/logs/gb-$cyc-$kid.log" "$k" > "$ST/exes.$kid"
           echo "$RC" > "$ST/buildrc.$kid"; echo "gb-$cyc-$kid" > "$ST/buildlog.$kid"
           printf 'target\t%s\t%s\n' "$kid" "$RC" >> "$ST/pb.$cyc"; progress "$cyc"
@@ -529,7 +532,7 @@ big() { # heavy gates, one at a time, on hbox (32 GB)
     for g in $(ls "$GS" 2>/dev/null); do [ -n "$(gget "$g" heavy-pending)" ] && { gid=$g; break; }; done
     [ -z "$gid" ] && { sleep 10; continue; }
     cyc=$(gget "$gid" heavy-pending); h=$(gget "$gid" host); rm -f "$GS/$gid/heavy-pending"
-    JOB_ENV=$HEAVY_ENV rjob "${h:-hbox}" "gh-$cyc-$gid" 32G 3h bash -c "$(gget "$gid" cmd)"
+    JOB_SLOT=integ-big JOB_ENV=$HEAVY_ENV rjob "${h:-hbox}" "gh-$cyc-$gid" 32G 3h bash -c "$(gget "$gid" cmd)"
     if [ "$RC" = 126 ] || [ "$RC" = 127 ]; then gset "$gid" note "its executable was gone at $cyc (target cleaned); rebuilt next batch"; continue; fi
     gate_result "$gid" "$cyc" "gh-$cyc-$gid" "$RC" "$PEAK"
   done
@@ -547,7 +550,7 @@ sbf_build() { # cycle
   # does not build keeps its last good image and does not hold back the others. qsag's treasury
   # builds as qsag/docs/SOLANA_PQ_CUSTODY.md says (SBPFv3, --ignore-rust-version: its crates
   # declare the workspace's rust 1.99.1, above the platform tools' 1.89).
-  JOB_TARGET=$P/target-sbf JOB_ENV=CARGO_BUILD_JOBS=4 rjob hbox "sbf-$1" 16G 1h bash -c "S=\$HOME/.local/share/solana/install/active_release/bin/cargo-build-sbf; mkdir -p $P/sbf/current; bad=; for m in dreggference/crates/dreggference-program dsig-v2/crates/dsig-solana-sbf dreggference/crates/dreggference-col-dispute qsag/crates/qsag-solana-sbf; do rm -rf $P/sbf/next && mkdir -p $P/sbf/next && echo \"==== \$m\" && x= && case \$m in qsag/*) x=\"--arch v3 -- --locked --ignore-rust-version\" ;; esac && \$S --manifest-path \$m/Cargo.toml --sbf-out-dir $P/sbf/next \$x && cp $P/sbf/next/*.so $P/sbf/current/ || bad=\"\$bad \$m\"; done; echo \"failed:\$bad\"; [ -z \"\$bad\" ]"
+  JOB_SLOT=integ-sbf JOB_JOBS=4 JOB_TARGET=$P/target-sbf JOB_ENV=CARGO_BUILD_JOBS=4 rjob hbox "sbf-$1" 16G 1h bash -c "S=\$HOME/.local/share/solana/install/active_release/bin/cargo-build-sbf; mkdir -p $P/sbf/current; bad=; for m in dreggference/crates/dreggference-program dsig-v2/crates/dsig-solana-sbf dreggference/crates/dreggference-col-dispute qsag/crates/qsag-solana-sbf; do rm -rf $P/sbf/next && mkdir -p $P/sbf/next && echo \"==== \$m\" && x= && case \$m in qsag/*) x=\"--arch v3 -- --locked --ignore-rust-version\" ;; esac && \$S --manifest-path \$m/Cargo.toml --sbf-out-dir $P/sbf/next \$x && cp $P/sbf/next/*.so $P/sbf/current/ || bad=\"\$bad \$m\"; done; echo \"failed:\$bad\"; [ -z \"\$bad\" ]"
   echo "$( [ "$RC" = 0 ] && echo green || echo "red ($(grep -m1 '^failed:' "$ST/logs/sbf-$1.log"))" ) $1 $ST/logs/sbf-$1.log" > "$ST/sbf.txt"
 }
 
@@ -560,7 +563,7 @@ web_build() {
   local R id; R=$(hroot hbox); id=web-$(date +%Y%m%d-%H%M%S)
   mkdir "$ST/web.lock" 2>/dev/null || return 0
   sync_to hbox "$R/web-src" > /dev/null
-  JOB_DIR=$R/web-src/dreggference/web JOB_TARGET=$R/target-web rjob hbox "$id" 24G 2h \
+  JOB_SLOT=integ-web JOB_JOBS=2 JOB_DIR=$R/web-src/dreggference/web JOB_TARGET=$R/target-web rjob hbox "$id" 24G 2h \
     bash -c 'bash scripts/build-wasm.sh && bash scripts/build-explorer.sh && sh buyer-wasm/build.sh'
   if [ "$RC" = 0 ]; then
     rsync -rc --include '*.wasm' --include confidential-buyer.json --include 'finality/***' --exclude '*' \
@@ -574,7 +577,7 @@ web_build() {
 
 fast_gate() { # cycle: scripts/fast_gate.sh on hbox
   local id=fg-$1
-  JOB_TARGET=$(hroot hbox)/target-test JOB_ENV="$TEST_ENV $RUN_ENV" rjob hbox "$id" 24G 1h bash scripts/fast_gate.sh
+  JOB_SLOT=integ-fastgate JOB_TARGET=$(hroot hbox)/target-test JOB_ENV="$TEST_ENV $RUN_ENV" rjob hbox "$id" 24G 1h bash scripts/fast_gate.sh
   { echo "$( [ "$RC" = 0 ] && echo green || echo red ) $1 $ST/logs/$id.log"; grep -E '^FAIL' "$ST/logs/$id.log"; } > "$ST/fastgate.txt"
 }
 
@@ -600,7 +603,7 @@ lean_loop() {
     log "lean: $id for $sel"
     # env -u: each Lean step opens its own swarm-build scope (20 GB), not the driver's 2 GB one
     # shellcheck disable=SC2086
-    JOB_DIR=$P/src rjob persvati "$id" 2G 6h env -u SWARM_BUILD_INNER HBV_ROOT="$P" HBV_TARGET="$P/target" HBV_LEAN_MEM=20G \
+    JOB_SLOT=integ-lean JOB_DIR=$P/src rjob persvati "$id" 2G 6h env -u SWARM_BUILD_INNER HBV_ROOT="$P" HBV_TARGET="$P/target" HBV_LEAN_MEM=20G \
       bash scripts/hbox_verdict.sh --on-hbox "$P/logs/$id" $sel
     log "lean: $id returned rc ${RC:-?}"
     hssh persvati "cat $P/logs/$id/verdict.tsv" < /dev/null 2>/dev/null | grep '^lean:' > "$ST/lean-new.tsv"
@@ -628,11 +631,17 @@ lean_budget() { # remote log, remote tree root
 }
 
 # Load and root-disk free space of both boxes, for the verdict's header (lanes judge a timing by it).
+# Over load 48, the three lanes with the most processes there (by the lane directory each runs in).
 box_status() {
-  local h l f
+  local h l f top
   for h in hbox persvati; do
     read -r l f < <(hssh "$h" "cut -d' ' -f1 /proc/loadavg; df -B1G --output=avail / | tail -1" < /dev/null 2>/dev/null | tr '\n' ' ')
-    echo "$h load ${l:-?} on $(case $h in hbox) echo 24 ;; persvati) echo 24 ;; esac) threads, ${f:-?} GB free on /$( [ -n "$f" ] && [ "$f" -lt 60 ] && echo ' (UNDER 60 GB: clean your own build output)')"
+    top=""
+    if [ -n "$l" ] && [ "${l%%.*}" -ge 48 ]; then
+      top=$(hssh "$h" "find /proc -mindepth 2 -maxdepth 2 -name cwd -printf '%l\n' 2>/dev/null | sed -nE 's#^/(tank/lanes|home/hbox/lanes|home/ember/mdpool)/([^/]+).*#\2#p' | sort | uniq -c | sort -rn | head -3" < /dev/null 2>/dev/null \
+        | awk '{printf "%s%s %s", (NR > 1 ? ", " : ""), $2, $1}')
+    fi
+    echo "$h load ${l:-?} on 24 threads${top:+ (most processes: $top)}, ${f:-?} GB free on /$( [ -n "$f" ] && [ "$f" -lt 60 ] && echo ' (UNDER 60 GB: clean your own build output)')"
   done > "$ST/boxes.txt.new"
   mv "$ST/boxes.txt.new" "$ST/boxes.txt"
 }
@@ -869,10 +878,21 @@ next_requests() { # "from<TAB>text" for bus messages to integrator after our off
     }
     fs.writeFileSync(offFile, String(off + end + 1));' "$HOME/.dww-xbus/xbus.jsonl" "$ST/bus-offset"
 }
+# `quiet [persvati|hbox] <N>m [reason]` from a lane: for N minutes (at most 120) no new build slot on
+# that box goes to anyone else, the integrator's own builds there included (they wait in swarm-slot);
+# builds already running finish first, and the reply names them.
+quiet_request() { # from box minutes reason
+  local from=${1//[^a-zA-Z0-9_-]/} h=${2// /} n=$3 why=${4//[^a-zA-Z0-9 ,.:_-]/} out
+  out=$(hssh "$h" "\$HOME/.local/bin/swarm-slot quiet $n $from $why" < /dev/null 2>&1 | tr '\n' ' ' | sed 's/  */ /g')
+  log "quiet from $from on $h for $n min: $out"
+  "${XBUS[@]}" send "$ME" "$from" "integrator: $h: $out" > /dev/null
+}
+
 take_requests() {
   local from text crate target filters env args after t prev dir
   while IFS=$'\t' read -r from text; do
     text=$(sed -E 's/^[a-z0-9-]+: +//' <<< "$text")
+    if [[ "$text" =~ ^quiet\ +((hbox|persvati)\ +)?([0-9]+)\ *(m|min|minutes)?(\ +(.*))?$ ]]; then quiet_request "$from" "${BASH_REMATCH[2]:-persvati}" "${BASH_REMATCH[3]}" "${BASH_REMATCH[6]}"; continue; fi
     [[ "$text" =~ ^test\  ]] || continue
     crate=""; target=all; filters=""; env=""; args=""; after=0; prev=""
     for t in ${text#test }; do
