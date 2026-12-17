@@ -15,8 +15,9 @@ compiled verifier `V` is split per coprocessor:
   `Dsig.Sheetpan.KeyWeightC` computes. This file does not compute them.
 * **Dyn** (`dyn`): everything that reads the proof and the transcript, with the two static
   values taken as inputs `c` and `w`: the merged ragged outer sum-check and its terminal check,
-  the FFT-GKR verifier, the proof-dependent half of the inner target (the region finals, the
-  FFT obligation's two claims and the prior claims, each at its power of `alpha_in`), the inner
+  the FFT-GKR verifier, the proof- and statement-dependent part of the inner target (the region
+  finals, the FFT obligation's two claims, the prior claims and the dynamic pins' term, each at
+  its power of `alpha_in`), the inner
   degree-two sum-check from `hidden + c`, and the final check
   `f_inner + table_val (w + Σ_i alpha_in^i eq(z_i, rho)) = 0`. It returns the points the static
   values are read at and the table claim `(rho, table_val)` the opening must verify.
@@ -32,9 +33,10 @@ rounds and an embedding `emb` of `GF(2^64)` for the FFT twiddles; at `F = BinExt
 the Rust function's checks in its order. The transcript enters as what the verifier draws:
 `ch k` is the `k`-th challenge in draw order (`schedule`): `tau` (`w_max`), `alpha`, the outer
 rounds (`w_max`), the FFT-GKR argument's draws, `alpha_in`, `gamma_w` (when there are word
-regions), `gamma_be` (when there are extension regions), the `rest` draws only the static
-values read (the extension tails, `tau_b`, `tau_r`, `tau_l`, `tau_p`, `beta_t`, `beta_f`, the
-transcript's `zeta` and `eta`, the squeeze's `zeta`), then the inner rounds (`bitVars`). That
+regions), `gamma_be` (when there are extension regions), the extension tails, `tau_b`,
+`tau_r`, `tau_l`, `tau_p`, `beta_t`, `beta_f`, the transcript's `zeta` and `eta`, the squeeze's
+`zeta` (`Shape.rest`; of these only `tau_r` and `beta_f` are read here, by the pins' term), then
+the inner rounds (`bitVars`). That
 the prover's messages were absorbed before each draw, and the header (`bind_header`) before the
 first, is the transcript's statement, not this file's.
 
@@ -61,10 +63,19 @@ structure Shape where
   fft : Radix4FftGkr.Spec
   /-- `Layout::bit_vars`: the inner rounds. -/
   bitVars : Nat
-  /-- The linear query's draws after `alpha_in` and the gammas that only the static values
-      read. -/
-  rest : Nat
+  /-- The extension regions' tail draws (`SLOT_BIT_VARS` and the widest slot and lane
+      variables), zero without extension regions. -/
+  tails : Nat
+  /-- `link_dims`: the variables of `tau_r`, `tau_l` and `tau_p`. -/
+  linkR : Nat
+  linkL : Nat
+  linkP : Nat
   deriving Repr, DecidableEq
+
+/-- The linear query's draws after `alpha_in` and the gammas: the tails, `tau_b` (6), `tau_r`,
+    `tau_l`, `tau_p`, `beta_t`, `beta_f`, the transcript's `zeta` and `eta`, the squeeze's
+    `zeta`. Only `tau_r` and `beta_f` are read here (the dynamic pins' term). -/
+def Shape.rest (sh : Shape) : Nat := sh.tails + 6 + sh.linkR + sh.linkL + sh.linkP + 5
 
 /-- `max_outer_vars`. -/
 def Shape.maxOuter (sh : Shape) : Nat := (sh.words ++ sh.exts).foldr max 0
@@ -88,6 +99,9 @@ structure Schedule where
   /-- `gamma_w`, `gamma_be` (meaningful only when the regions exist). -/
   gammaW : Nat
   gammaBe : Nat
+  /-- First draw of `tau_r`, and `beta_f`. -/
+  tauR : Nat
+  betaF : Nat
   /-- First inner round challenge. -/
   inner : Nat
 
@@ -100,7 +114,9 @@ def schedule (sh : Shape) : Schedule :=
   let gw := a + 1
   let gb := gw + (if sh.words.isEmpty then 0 else 1)
   let rest := gb + (if sh.exts.isEmpty then 0 else 1)
-  { outer := m + 1, fft, alphaIn := a, gammaW := gw, gammaBe := gb, inner := rest + sh.rest }
+  let tr := rest + sh.tails + 6
+  { outer := m + 1, fft, alphaIn := a, gammaW := gw, gammaBe := gb, tauR := tr,
+    betaF := tr + sh.linkR + sh.linkL + sh.linkP + 1, inner := rest + sh.rest }
 
 /-- `UnifiedStepProof` without the BinExtShout and RingFrob parts. -/
 structure Proof (F : Type) where
@@ -162,17 +178,23 @@ def outerExpected (vars : List Nat) (finals : List (F × F × F)) (tau r : List 
 def finalTerm (gamma aIn : F) (j : Nat) (v : F × F × F) : F :=
   (v.1 + v.2.1 * gamma + v.2.2 * (gamma * gamma)) * pow aIn j
 
-/-- The proof-dependent half of the inner target (`hidden` and the prior claims' values):
-    prior `i` at `alpha_in^i`, word region `m` at `alpha_in^(p + m)`, extension region `m` at
-    `alpha_in^(p + k_w + m)`, the FFT obligation's two claims at `alpha_in^(p + k + 1)` and
+/-- The statement-dependent and proof-dependent part of the inner target: prior `i` at
+    `alpha_in^i`, word region `m` at `alpha_in^(p + m)` with `gamma_w`, extension region `m`
+    at `alpha_in^(p + k_w + m)` with `gamma_be`, the dynamic pins' term
+    `alpha_in^(p + k) beta_f Σ_i eq(tau_r, i) pins_i` (`dyn_sum`; the static correction is
+    read with no pins), and the FFT obligation's two claims at `alpha_in^(p + k + 1)` and
     `alpha_in^(p + k + 2)`, for `p` priors and `k` regions. -/
-def hidden (sh : Shape) (priors : List (List F × F)) (pf : Proof F) (ob : Radix4FftGkr.Obligation F)
-    (aIn gW gB : F) : F :=
+def hidden (emb : GF2_64 → F) (sh : Shape) (priors : List (List F × F)) (pins : List GF2_64) (pf : Proof F)
+    (ob : Radix4FftGkr.Obligation F) (ch : Nat → F) : F :=
+  let sc := schedule sh
+  let aIn := ch sc.alphaIn
   let p := priors.length
   let k := sh.regions
+  let tauR := (List.range sh.linkR).map fun i => ch (sc.tauR + i)
   sumIdx (fun i (z : List F × F) => pow aIn i * z.2) 0 priors +
-    sumIdx (fun m v => finalTerm gW aIn (p + m) v) 0 pf.wordFinals +
-    sumIdx (fun m v => finalTerm gB aIn (p + sh.words.length + m) v) 0 pf.extFinals +
+    sumIdx (fun m v => finalTerm (ch sc.gammaW) aIn (p + m) v) 0 pf.wordFinals +
+    sumIdx (fun m v => finalTerm (ch sc.gammaBe) aIn (p + sh.words.length + m) v) 0 pf.extFinals +
+    pow aIn (p + k) * ch sc.betaF * sumIdx (fun i v => Sumcheck.eqAt tauR i * emb v) 0 pins +
     ob.cwVal * pow aIn (p + k + 1) + ob.coeffsVal * pow aIn (p + k + 2)
 
 /-- The proof-dependent half of the weight at `rho`: prior `i`'s `alpha_in^i eq(z_i, rho)`. -/
@@ -197,7 +219,8 @@ def outer (sh : Shape) (pf : Proof F) (ch : Nat → F) : Option (List F × F × 
 
 /-- **The proof-dependent part of `UnifiedStepCo::verify_with`**, at the static values `c`
     (the public target) and `w` (the table weight at `rho`) and the prior claims `priors`. -/
-def dyn (sh : Shape) (priors : List (List F × F)) (pf : Proof F) (ch : Nat → F) (c w : F) :
+def dyn (sh : Shape) (priors : List (List F × F)) (pins : List GF2_64) (pf : Proof F) (ch : Nat → F)
+    (c w : F) :
     Option (Out F) :=
   let sc := schedule sh
   match outer node inv sh pf ch with
@@ -207,7 +230,7 @@ def dyn (sh : Shape) (priors : List (List F × F)) (pf : Proof F) (ch : Nat → 
     | none => none
     | some ob =>
       let aIn := ch sc.alphaIn
-      let target := hidden sh priors pf ob aIn (ch sc.gammaW) (ch sc.gammaBe) + c
+      let target := hidden emb sh priors pins pf ob ch + c
       match Sumcheck.verifyQuad target pf.inner sh.bitVars ch sc.inner with
       | none => none
       | some (rho, fInner) =>
@@ -224,12 +247,11 @@ def dyn (sh : Shape) (priors : List (List F × F)) (pf : Proof F) (ch : Nat → 
     at `w`; it returns the outer and FFT points, the draws from `alpha_in` to the inner rounds,
     and the inner point with the table's value. The static values enter only the inner
     sum-check's claim (`c`) and the final equation (`w`). -/
-theorem dyn_eq {sh : Shape} {priors : List (List F × F)} {pf : Proof F} {ch : Nat → F} {c w : F}
-    {o : Out F} (h : dyn node inv emb sh priors pf ch c w = some o) :
+theorem dyn_eq {sh : Shape} {priors : List (List F × F)} {pins : List GF2_64} {pf : Proof F} {ch : Nat → F} {c w : F}
+    {o : Out F} (h : dyn node inv emb sh priors pins pf ch c w = some o) :
     ∃ tau alpha rOuter ob fInner, outer node inv sh pf ch = some (tau, alpha, rOuter) ∧
       Radix4FftGkr.verify emb sh.fft (fun k => ch ((schedule sh).fft + k)) pf.fft = some ob ∧
-      Sumcheck.verifyQuad (hidden sh priors pf ob (ch (schedule sh).alphaIn) (ch (schedule sh).gammaW)
-        (ch (schedule sh).gammaBe) + c) pf.inner sh.bitVars ch (schedule sh).inner = some (o.rho, fInner) ∧
+      Sumcheck.verifyQuad (hidden emb sh priors pins pf ob ch + c) pf.inner sh.bitVars ch (schedule sh).inner = some (o.rho, fInner) ∧
       fInner + pf.tableVal * (w + priorWeight priors (ch (schedule sh).alphaIn) o.rho) = 0 ∧
       o = { tau, alpha, rOuter, fft := ob,
             query := (List.range ((schedule sh).inner - (schedule sh).alphaIn)).map
@@ -248,8 +270,7 @@ theorem dyn_eq {sh : Shape} {priors : List (List F × F)} {pf : Proof F} {ch : N
     | some ob =>
       rw [hf] at h
       dsimp only at h
-      cases hq : Sumcheck.verifyQuad (hidden sh priors pf ob (ch (schedule sh).alphaIn)
-          (ch (schedule sh).gammaW) (ch (schedule sh).gammaBe) + c) pf.inner sh.bitVars ch (schedule sh).inner with
+      cases hq : Sumcheck.verifyQuad (hidden emb sh priors pins pf ob ch + c) pf.inner sh.bitVars ch (schedule sh).inner with
       | none => rw [hq] at h; simp at h
       | some v =>
         obtain ⟨rho, fInner⟩ := v
@@ -264,8 +285,8 @@ theorem dyn_eq {sh : Shape} {priors : List (List F × F)} {pf : Proof F} {ch : N
 
 /-- The inner point `dyn` returns is the inner rounds' challenges: the static weight is read at
     draws of the transcript. -/
-theorem dyn_rho {sh : Shape} {priors : List (List F × F)} {pf : Proof F} {ch : Nat → F} {c w : F}
-    {o : Out F} (h : dyn node inv emb sh priors pf ch c w = some o) :
+theorem dyn_rho {sh : Shape} {priors : List (List F × F)} {pins : List GF2_64} {pf : Proof F} {ch : Nat → F} {c w : F}
+    {o : Out F} (h : dyn node inv emb sh priors pins pf ch c w = some o) :
     o.rho = (List.range sh.bitVars).map (fun i => ch ((schedule sh).inner + i)) := by
   obtain ⟨_, _, _, _, _, _, _, hq, _⟩ := dyn_eq node inv emb h
   unfold Sumcheck.verifyQuad at hq
@@ -281,14 +302,13 @@ theorem dyn_rho {sh : Shape} {priors : List (List F × F)} {pf : Proof F} {ch : 
     `Dsig.Sheetpan.FftSound.verifies_rows`, the inner rounds `ChainSound.deg2_chain` (as
     `Sumcheck.quadRounds`); the terminal check, the inner target and the final equation are the
     hand-written rows of `standard_claims.rs`. -/
-theorem dyn_of {sh : Shape} {priors : List (List F × F)} {pf : Proof F} {ch : Nat → F} {c w : F}
+theorem dyn_of {sh : Shape} {priors : List (List F × F)} {pins : List GF2_64} {pf : Proof F} {ch : Nat → F} {c w : F}
     {tau : List F} {alpha : F} {rOuter : List F} {ob : Radix4FftGkr.Obligation F} {rho : List F} {fInner : F}
     (ho : outer node inv sh pf ch = some (tau, alpha, rOuter))
     (hf : Radix4FftGkr.verify emb sh.fft (fun k => ch ((schedule sh).fft + k)) pf.fft = some ob)
-    (hq : Sumcheck.verifyQuad (hidden sh priors pf ob (ch (schedule sh).alphaIn) (ch (schedule sh).gammaW)
-      (ch (schedule sh).gammaBe) + c) pf.inner sh.bitVars ch (schedule sh).inner = some (rho, fInner))
+    (hq : Sumcheck.verifyQuad (hidden emb sh priors pins pf ob ch + c) pf.inner sh.bitVars ch (schedule sh).inner = some (rho, fInner))
     (hfin : fInner + pf.tableVal * (w + priorWeight priors (ch (schedule sh).alphaIn) rho) = 0) :
-    dyn node inv emb sh priors pf ch c w = some
+    dyn node inv emb sh priors pins pf ch c w = some
       { tau, alpha, rOuter, fft := ob,
         query := (List.range ((schedule sh).inner - (schedule sh).alphaIn)).map
           fun i => ch ((schedule sh).alphaIn + i),
