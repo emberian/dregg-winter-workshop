@@ -292,11 +292,11 @@ mod tests {
         let g = SheetpanCursor::genesis(&tree.root(), tree.next_free_idx());
         let ck = SpineSheetpanCheckpoint { spine_height: 1, fee_burned: 9, blocks: Vec::new() };
         assert_eq!(SpineSheetpanCheckpoint::from_bytes(&ck.to_bytes()), Some(ck.clone()));
-        let post = verify_spine_sheetpan_checkpoint(&g, 1, &ck, BinTarget::Classical128).unwrap();
+        let post = verify_spine_sheetpan_checkpoint(&g, 1, &ck, BinTarget::Everyday80).unwrap();
         assert_eq!(post, g.advance(9, 0, g.nft_state).unwrap());
         let skipped = SpineSheetpanCheckpoint { spine_height: 2, ..ck };
         assert_eq!(
-            verify_spine_sheetpan_checkpoint(&g, 1, &skipped, BinTarget::Classical128),
+            verify_spine_sheetpan_checkpoint(&g, 1, &skipped, BinTarget::Everyday80),
             Err(SpineSheetpanError::WrongSpineHeight { expected: 1, got: 2 })
         );
     }

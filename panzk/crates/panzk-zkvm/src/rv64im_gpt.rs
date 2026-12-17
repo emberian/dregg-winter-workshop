@@ -17,7 +17,7 @@
 
 use std::sync::OnceLock;
 
-use dsig_binfield::{BIN_DIGEST_BYTES, BinDigest, BinTarget, BinZkProfile};
+use dsig_binfield::{BIN_DIGEST_BYTES, BinDigest, BinZkProfile};
 use dsig_field::rng::XofRng;
 use dsig_slab::Layout;
 use dsig_slab::twist::{
@@ -1911,11 +1911,7 @@ pub fn verify_rv64_elf_gpt_mmap_zk(
             "48-byte DRGLINK/BUS/v1 commitment mismatch between MmapVerifiedProofData and .zolean",
         ));
     }
-    let target = match profile {
-        BinZkProfile::Everyday80 => BinTarget::Classical128,
-        BinZkProfile::Standard128 => BinTarget::Qrom128,
-        BinZkProfile::Qrom148 => BinTarget::Qrom148,
-    };
+    let target = dsig_slab::zk::uniform_target(profile);
     cert.zolean_mmap_cert.verify_closed(
         &expected.zolean_env_root,
         &expected.zolean_goal_hash,

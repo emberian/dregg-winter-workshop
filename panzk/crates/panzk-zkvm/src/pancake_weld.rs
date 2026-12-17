@@ -18,7 +18,7 @@
 
 use std::sync::OnceLock;
 
-use dsig_binfield::{BinDigest, BinTarget, BinZkProfile};
+use dsig_binfield::{BinDigest, BinZkProfile};
 use dsig_field::rng::XofRng;
 use dsig_slab::Layout;
 use dsig_slab::twist::{
@@ -1032,11 +1032,7 @@ pub fn verify_pancake_cap_ring_weld(
             "48-byte DRGLINK/BUS/v1 commitment mismatch between Pancake sem_vm and .zolean",
         ));
     }
-    let target = match profile {
-        BinZkProfile::Everyday80 => BinTarget::Classical128,
-        BinZkProfile::Standard128 => BinTarget::Qrom128,
-        BinZkProfile::Qrom148 => BinTarget::Qrom148,
-    };
+    let target = dsig_slab::zk::uniform_target(profile);
     cert.zolean_cert.verify_with_open_imports(profile, target)?;
     Ok(())
 }

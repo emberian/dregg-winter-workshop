@@ -49,8 +49,8 @@ fn str_check_accepts_escaped_run_and_proves() {
     let e = exec(&prog, &stream, pos, len);
     assert_eq!(e.statement.outcome, SemOutcome::Ok);
     assert_eq!(e.statement.ret0, 0);
-    let proof = prog.prove(&e, &SemProveOptions::new(SemBinPcsPolicy::new(BinTarget::Classical128), [0x3c; 32])).unwrap();
-    prog.verify(&e.statement, &proof, &SemBinPcsPolicy::new(BinTarget::Classical128)).unwrap();
+    let proof = prog.prove(&e, &SemProveOptions::new(SemBinPcsPolicy::new(BinTarget::Everyday80), [0x3c; 32])).unwrap();
+    prog.verify(&e.statement, &proof, &SemBinPcsPolicy::new(BinTarget::Everyday80)).unwrap();
     println!(
         "str_check: run {len} B at {pos} (stream at cell {STREAM_CELL}), lanes per region {:?}, proof {} B",
         e.activation_counts,
@@ -121,8 +121,8 @@ fn req_check_accepts_example_request_and_proves() {
     assert_eq!(e.statement.outcome, SemOutcome::Ok);
     assert_eq!(e.statement.ret0, lay + 4);
     assert_eq!(e.statement.settled_root, layout_digest(prog.hash_kind(), [0; 4], &blocks));
-    let proof = prog.prove(&e, &SemProveOptions::new(SemBinPcsPolicy::new(BinTarget::Classical128), [0x5e; 32])).unwrap();
-    prog.verify(&e.statement, &proof, &SemBinPcsPolicy::new(BinTarget::Classical128)).unwrap();
+    let proof = prog.prove(&e, &SemProveOptions::new(SemBinPcsPolicy::new(BinTarget::Everyday80), [0x5e; 32])).unwrap();
+    prog.verify(&e.statement, &proof, &SemBinPcsPolicy::new(BinTarget::Everyday80)).unwrap();
     println!(
         "req_check: request {} B, layout {} blocks, lanes per region {:?}, proof {} B",
         REQUEST_EXAMPLE_BYTES.len(),
@@ -235,7 +235,7 @@ fn value_commit_matches_turboshake256() {
         last = Some(e);
     }
     let e = last.unwrap();
-    let proof = prog.prove(&e, &SemProveOptions::new(SemBinPcsPolicy::new(BinTarget::Classical128), [0x77; 32])).unwrap();
-    prog.verify(&e.statement, &proof, &SemBinPcsPolicy::new(BinTarget::Classical128)).unwrap();
+    let proof = prog.prove(&e, &SemProveOptions::new(SemBinPcsPolicy::new(BinTarget::Everyday80), [0x77; 32])).unwrap();
+    prog.verify(&e.statement, &proof, &SemBinPcsPolicy::new(BinTarget::Everyday80)).unwrap();
     println!("value_commit: run of 300 B, lanes per region {:?}, proof {} B", e.activation_counts, proof.to_bytes().len());
 }

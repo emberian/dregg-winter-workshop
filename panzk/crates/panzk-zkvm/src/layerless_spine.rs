@@ -5053,7 +5053,7 @@ mod tests {
             proof: TurnProof::ConservationK4(Box::new(good_p.clone())),
         };
         let slab_nft_proof = host
-            .prepare_nft_slab_proof(&[good_turn.clone()], BinTarget::Classical128, [0x62; 32])
+            .prepare_nft_slab_proof(&[good_turn.clone()], BinTarget::Everyday80, [0x62; 32])
             .unwrap();
         let content_commitment = content_commitment_for_candidate(&host, std::slice::from_ref(&good_turn), &[]);
         let dpwt = mine_content_bound_useful_dpwt(

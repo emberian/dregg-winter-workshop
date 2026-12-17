@@ -44,7 +44,7 @@
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
-use dsig_binfield::{BIN_DIGEST_BYTES, BinDigest, BinTarget, BinZkProfile};
+use dsig_binfield::{BIN_DIGEST_BYTES, BinDigest, BinZkProfile};
 use dsig_field::keccak::turboshake256;
 use dsig_field::rng::XofRng;
 use dsig_slab::blinded_port::{
@@ -844,11 +844,7 @@ impl SemBusPredicateDischarge {
                         "ZoleanTheorem domain mismatch or non-hiding proof".into(),
                     ));
                 }
-                let target = match profile {
-                    BinZkProfile::Everyday80 => BinTarget::Classical128,
-                    BinZkProfile::Standard128 => BinTarget::Qrom128,
-                    BinZkProfile::Qrom148 => BinTarget::Qrom148,
-                };
+                let target = dsig_slab::zk::uniform_target(profile);
                 cert.verify_closed(env_root, goal_expr_hash, profile, target)
                     .map_err(|e| {
                         CoReceiptError::SemBusPredicateRejected(format!(

@@ -7527,7 +7527,7 @@ mod tests {
         let program = SemVmProgram::embedded_oblivious_branch_and_loop().unwrap();
         let exec = program.execute(0, 101, 6, 50, [1, 2, 3, 4], vec![]).unwrap();
         let stmt = &exec.statement;
-        let target = BinTarget::Classical128;
+        let target = BinTarget::Everyday80;
         assert_eq!(stmt.outcome, SemOutcome::Ok);
         for encoding in [OpeningEncoding::Merged, OpeningEncoding::CanopyPaths] {
             let proof = program.prove(&exec, &SemProveOptions::new(SemBinPcsPolicy::new(target).with_encoding(encoding), [29; 32])).unwrap();
@@ -7686,8 +7686,8 @@ mod tests {
 
         let run = |e: &SemExecution| -> Result<(), String> {
             let tbl = prog.assemble_plain_table(e, false).map_err(|x| format!("{x:?}"))?;
-            let proof = prog.prove(SemProveInput::PlainTable { statement: &e.statement, table: tbl }, &SemProveOptions::new(SemBinPcsPolicy::new(BinTarget::Classical128), [3; 32])).map_err(|x| format!("{x:?}"))?;
-            prog.verify(&e.statement, &proof, &SemBinPcsPolicy::new(BinTarget::Classical128)).map_err(|x| format!("{x:?}"))
+            let proof = prog.prove(SemProveInput::PlainTable { statement: &e.statement, table: tbl }, &SemProveOptions::new(SemBinPcsPolicy::new(BinTarget::Everyday80), [3; 32])).map_err(|x| format!("{x:?}"))?;
+            prog.verify(&e.statement, &proof, &SemBinPcsPolicy::new(BinTarget::Everyday80)).map_err(|x| format!("{x:?}"))
         };
         // The exec links alone on the assembled table (the same table `run` proves).
         let link_only = |e: &SemExecution| -> Result<(), String> {
@@ -7696,11 +7696,11 @@ mod tests {
             let cos = prog.exec_links(&tbl.layout, &entry, &tbl.shape).map_err(|x| format!("{x:?}"))?;
             assert!(!cos.is_empty());
             let mut t = BinTranscript::new(b"exec-link-only");
-            let mut sp = dsig_slab::SlabProver::commit(tbl.layout.clone(), tbl.words, BinTarget::Classical128, b"", &mut t).unwrap();
+            let mut sp = dsig_slab::SlabProver::commit(tbl.layout.clone(), tbl.words, BinTarget::Everyday80, b"", &mut t).unwrap();
             let proofs: Vec<_> = cos.iter().map(|co| sp.run(co, &mut XofRng::from_seed([4; 32]), &mut t).unwrap()).collect();
             let opening = sp.open(&mut t).unwrap();
             let mut t = BinTranscript::new(b"exec-link-only");
-            let mut sv = dsig_slab::SlabVerifier::new(tbl.layout, &opening.commitment, BinTarget::Classical128, b"", &mut t).unwrap();
+            let mut sv = dsig_slab::SlabVerifier::new(tbl.layout, &opening.commitment, BinTarget::Everyday80, b"", &mut t).unwrap();
             for (co, proof) in cos.iter().zip(&proofs) {
                 sv.run(co, proof, &mut t).map_err(|x| format!("{x:?}"))?;
             }
@@ -7817,8 +7817,8 @@ mod tests {
         arena.extend([0, 5]);
         let exec = prog.execute(0, root, 0, 1 << 20, [1, 2, 3, 4], arena).unwrap();
         assert_eq!(exec.statement.outcome, SemOutcome::Ok);
-        let honest = prog.prove(&exec, &SemProveOptions::new(SemBinPcsPolicy::new(BinTarget::Classical128), [9; 32])).unwrap();
-        prog.verify(&exec.statement, &honest, &SemBinPcsPolicy::new(BinTarget::Classical128)).unwrap();
+        let honest = prog.prove(&exec, &SemProveOptions::new(SemBinPcsPolicy::new(BinTarget::Everyday80), [9; 32])).unwrap();
+        prog.verify(&exec.statement, &honest, &SemBinPcsPolicy::new(BinTarget::Everyday80)).unwrap();
 
         // The root activation is lane 0 of region 0 (its chain is laid out first).
         let r0 = &prog.regions[0];
@@ -7834,8 +7834,8 @@ mod tests {
         assert_eq!((lane[port.en_word], lane[port.addr_word.unwrap()]), (u64::MAX, far));
 
         let tbl = prog.assemble_plain_table(&lie, false).unwrap();
-        let forged = prog.prove(SemProveInput::PlainTable { statement: &lie.statement, table: tbl }, &SemProveOptions::new(SemBinPcsPolicy::new(BinTarget::Classical128), [9; 32])).unwrap();
-        let err = format!("{:?}", prog.verify(&lie.statement, &forged, &SemBinPcsPolicy::new(BinTarget::Classical128)).unwrap_err());
+        let forged = prog.prove(SemProveInput::PlainTable { statement: &lie.statement, table: tbl }, &SemProveOptions::new(SemBinPcsPolicy::new(BinTarget::Everyday80), [9; 32])).unwrap();
+        let err = format!("{:?}", prog.verify(&lie.statement, &forged, &SemBinPcsPolicy::new(BinTarget::Everyday80)).unwrap_err());
         assert!(err.contains("arena_link"), "{err}");
     }
 
@@ -8056,9 +8056,9 @@ mod tests {
         SKIP_CHECK.with(|c| c.set(skip));
         let out = (|| {
             let tbl = prog.assemble_plain_table(e, false).map_err(|x| format!("{x:?}"))?;
-            let proof = prog.prove(SemProveInput::PlainTable { statement: &e.statement, table: tbl }, &SemProveOptions::new(SemBinPcsPolicy::new(BinTarget::Classical128), [7; 32])).map_err(|x| format!("{x:?}"))?;
+            let proof = prog.prove(SemProveInput::PlainTable { statement: &e.statement, table: tbl }, &SemProveOptions::new(SemBinPcsPolicy::new(BinTarget::Everyday80), [7; 32])).map_err(|x| format!("{x:?}"))?;
             let proof = SemVmBinPcsProof::from_bytes(&proof.to_bytes()).ok_or("codec")?;
-            prog.verify(&e.statement, &proof, &SemBinPcsPolicy::new(BinTarget::Classical128)).map_err(|x| format!("{x:?}"))
+            prog.verify(&e.statement, &proof, &SemBinPcsPolicy::new(BinTarget::Everyday80)).map_err(|x| format!("{x:?}"))
         })();
         SKIP_CHECK.with(|c| c.set(""));
         out
@@ -9078,10 +9078,10 @@ mod tests {
             let out = (|| {
                 let tbl = a.assemble_plain_table(&exec, false).map_err(|x| format!("prove: {x:?}"))?;
                 let proof = a
-                    .prove(SemProveInput::PlainTable { statement: &exec.statement, table: tbl }, &SemProveOptions::new(SemBinPcsPolicy::new(BinTarget::Classical128), [7; 32]))
+                    .prove(SemProveInput::PlainTable { statement: &exec.statement, table: tbl }, &SemProveOptions::new(SemBinPcsPolicy::new(BinTarget::Everyday80), [7; 32]))
                     .map_err(|x| format!("prove: {x:?}"))?;
-                a.verify(&exec.statement, &proof, &SemBinPcsPolicy::new(BinTarget::Classical128)).map_err(|x| format!("own book: {x:?}"))?;
-                b.verify(&exec.statement, &proof, &SemBinPcsPolicy::new(BinTarget::Classical128)).map_err(|x| format!("{x:?}"))
+                a.verify(&exec.statement, &proof, &SemBinPcsPolicy::new(BinTarget::Everyday80)).map_err(|x| format!("own book: {x:?}"))?;
+                b.verify(&exec.statement, &proof, &SemBinPcsPolicy::new(BinTarget::Everyday80)).map_err(|x| format!("{x:?}"))
             })();
             SKIP_CHECK.with(|c| c.set(""));
             out
@@ -9394,18 +9394,18 @@ mod tests {
         );
 
         // 2. Transparent BinPcs roundtrip + wire codec + tamper rejection.
-        let bp = ch_prog.prove(&exec, &SemProveOptions::new(SemBinPcsPolicy::new(BinTarget::Classical128), [0xC1; 32])).unwrap();
+        let bp = ch_prog.prove(&exec, &SemProveOptions::new(SemBinPcsPolicy::new(BinTarget::Everyday80), [0xC1; 32])).unwrap();
         assert_eq!(bp.inner.channels.len(), 1);
-        ch_prog.verify(&exec.statement, &bp, &SemBinPcsPolicy::new(BinTarget::Classical128)).unwrap();
+        ch_prog.verify(&exec.statement, &bp, &SemBinPcsPolicy::new(BinTarget::Everyday80)).unwrap();
         let bp_bytes = bp.to_bytes();
         let bp_dec = SemVmBinPcsProof::from_bytes(&bp_bytes).expect("binpcs channel proof decodes");
         assert_eq!(bp_dec, bp);
-        ch_prog.verify(&exec.statement, &bp_dec, &SemBinPcsPolicy::new(BinTarget::Classical128)).unwrap();
+        ch_prog.verify(&exec.statement, &bp_dec, &SemBinPcsPolicy::new(BinTarget::Everyday80)).unwrap();
 
         // Tampered channel proof rejected in transparent mode.
         let mut bad_bp = bp.clone();
         bad_bp.inner.channels[0].emit[0].port_prod ^= BinExt::ONE;
-        assert!(ch_prog.verify(&exec.statement, &bad_bp, &SemBinPcsPolicy::new(BinTarget::Classical128)).is_err());
+        assert!(ch_prog.verify(&exec.statement, &bad_bp, &SemBinPcsPolicy::new(BinTarget::Everyday80)).is_err());
 
         // 3. Hiding `ZKU1` roundtrip + wire codec + tamper rejection.
         let profile = BinZkProfile::Everyday80;
@@ -9432,9 +9432,9 @@ mod tests {
                 recv: recv_ports,
             })
             .unwrap();
-        let unbal_bp = bad_ch_prog.prove(&exec, &SemProveOptions::new(SemBinPcsPolicy::new(BinTarget::Classical128), [0xC3; 32])).unwrap();
+        let unbal_bp = bad_ch_prog.prove(&exec, &SemProveOptions::new(SemBinPcsPolicy::new(BinTarget::Everyday80), [0xC3; 32])).unwrap();
         assert!(
-            bad_ch_prog.verify(&exec.statement, &unbal_bp, &SemBinPcsPolicy::new(BinTarget::Classical128)).is_err(),
+            bad_ch_prog.verify(&exec.statement, &unbal_bp, &SemBinPcsPolicy::new(BinTarget::Everyday80)).is_err(),
             "unbalanced double-emit channel must be rejected in transparent mode"
         );
         let unbal_zk_err = bad_ch_prog
@@ -9443,7 +9443,7 @@ mod tests {
         assert!(format!("{unbal_zk_err:?}").contains("Masks"), "{unbal_zk_err:?}");
 
         // 5. Empty-channel program stays wire-compatible (no trailing channel bytes).
-        let base_bp = base_prog.prove(&exec, &SemProveOptions::new(SemBinPcsPolicy::new(BinTarget::Classical128), [0xC5; 32])).unwrap();
+        let base_bp = base_prog.prove(&exec, &SemProveOptions::new(SemBinPcsPolicy::new(BinTarget::Everyday80), [0xC5; 32])).unwrap();
         assert!(base_bp.inner.channels.is_empty());
         assert_eq!(SemVmBinPcsProof::from_bytes(&base_bp.to_bytes()).unwrap(), base_bp);
     }
