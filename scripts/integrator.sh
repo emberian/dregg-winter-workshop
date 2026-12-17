@@ -20,8 +20,8 @@
 # slow loop's gates; verdict-detail.txt and latest-errors.txt hold the detail.
 #
 # Every remote job runs under swarm-build with a memory cap, detached (nohup setsid timeout),
-# with a PID file holding timeout's PID, the leader of the job's process group. A box under its
-# disk floor (hbox 30 GB, persvati 60 GB) first removes the integrator's own unused build output.
+# with a PID file holding timeout's PID, the leader of the job's process group, inside a build slot
+# (swarm-slot); no job starts on a box with under 60 GB free on its root disk.
 
 set -uo pipefail
 REPO=$(cd "$(dirname "$0")/.." && pwd)
@@ -69,57 +69,19 @@ sync_to() { # box dir [source]
     | awk '/^[<>ch*]/{ $1=""; sub(/^ /,""); print }'
 }
 
-# Under the floor: remove our own build output on that box until it is 25 GB above the floor,
-# least used first, skipping any directory an unfinished job of ours is using (ember, 2026-12-17:
-# "just do a cargo clean or whatever"; it should cost one cold build, not an hour). Prints
-# "<dir> <GB>G" per directory removed. Nothing outside the integrator's own directory.
-disk_clean() { # box
-  local h=$1
-  hssh "$h" "bash -s -- $(hroot "$h") $(( $(hfloor "$h") + 25 ))" <<'EOS'
-cd "$1" || exit 1
-busy() { # job-id prefix: an unfinished job with it is running
-  local f i
-  for f in logs/rust/$1*.pid; do
-    [ -e "$f" ] || continue; i=${f%.pid}; [ -f "$i.rc" ] && continue
-    kill -0 "$(cat "$f")" 2>/dev/null && return 0
-  done
-  return 1
-}
-for spec in target-head:VERDICT target-release:NONE wt-heavy:NONE target-web:web- target-standalone:sa- target-sbf:sbf- target-test-b:gb-,gr-,gh- target-test:gb-,gr-,gh-,fg- target:loop-; do
-  d=${spec%%:*}; pre=${spec#*:}; [ -d "$d" ] || continue
-  [ "$(df -B1G --output=avail . | tail -1 | tr -d ' ')" -ge "$2" ] && break
-  inuse=0
-  case $pre in
-    VERDICT) [ -s /tank/lanes/dww-integ/run/verdict.pid ] && kill -0 -- -"$(cat /tank/lanes/dww-integ/run/verdict.pid)" 2>/dev/null && inuse=1 ;;
-    NONE) ;;
-    *) for p in ${pre//,/ }; do busy "$p" && inuse=1; done ;;
-  esac
-  [ "$inuse" = 1 ] && continue
-  sz=$(du -s --block-size=1G "$d" | cut -f1); rm -rf "$d"; echo "$d ${sz}G"
-done
-EOS
-}
-
+# Under the floor (60 GB free on /), no job of the integrator starts on that box: it waits, the
+# verdict's header says so, and the root hears once. Nothing is deleted to make room (ember,
+# 2026-12-17: warm targets stay; a cold rebuild costs far more than the disk).
 disk_wait() { # box
-  local h=$1 free removed
+  local h=$1 free
   while :; do
-    free=$(hssh "$h" "df -B1G --output=avail \$HOME | tail -1" < /dev/null 2>/dev/null | tr -d ' ')
+    free=$(hssh "$h" "df -B1G --output=avail / | tail -1" < /dev/null 2>/dev/null | tr -d ' ')
     [ -n "$free" ] && [ "$free" -ge "$(hfloor "$h")" ] && { rm -rf "$ST/disk-low.$h"; return 0; }
     [ -z "$free" ] && { sleep 30; continue; }
-    if mkdir "$ST/disk-clean.$h" 2>/dev/null; then
-      removed=$(disk_clean "$h" | tr '\n' ' '); rmdir "$ST/disk-clean.$h"
-      if [ -n "$removed" ]; then
-        log "disk: $h had $free GB free; removed $removed"
-        "$REPO/scripts/board" post integrator all "integrator: $h was under its disk floor ($free GB free); removed my own build output there: ${removed}. Now $(hssh "$h" "df -B1G --output=avail \$HOME | tail -1" < /dev/null | tr -d ' ') GB free; the next builds in those directories are cold." > /dev/null 2>&1
-        continue
-      fi
-    else
-      sleep 20; continue      # another worker is cleaning
-    fi
     if mkdir "$ST/disk-low.$h" 2>/dev/null; then
       local sizes; sizes=$(hssh "$h" "cd $(hroot "$h") && timeout 120 du -s --block-size=1G * 2>/dev/null | sort -rn | head -6 | tr '\n' ' '" < /dev/null)
       log "disk: $h has $free GB free (< $(hfloor "$h")); jobs there wait"
-      "${XBUS[@]}" send "$ME" fable "integrator: $h has $free GB free (floor $(hfloor "$h") GB); all my build output there is in use by running jobs, so its jobs wait. Mine there (GB): $sizes." > /dev/null
+      "${XBUS[@]}" send "$ME" fable "integrator: $h has $free GB free on / (floor $(hfloor "$h") GB): no job of mine starts there until it is above the floor; I delete nothing. Mine there (GB): $sizes." > /dev/null
     fi
     sleep 60
   done
@@ -138,7 +100,7 @@ rjob() {
   printf -v q '%q ' "$@"
   cmd="export PATH=\$HOME/.cargo/bin:\$HOME/.elan/bin:\$HOME/.local/bin:\$HOME/.foundry/bin:\$PATH
 cd ${JOB_DIR:-$R/wt}
-export CARGO_TARGET_DIR=${JOB_TARGET:-$R/target} CARGO_TERM_COLOR=never ${JOB_ENV:-}
+export CARGO_TARGET_DIR=${JOB_TARGET:-$R/target} CARGO_TERM_COLOR=never RUSTC_WRAPPER=\$HOME/.cargo/bin/sccache ${JOB_ENV:-}
 SWARM_MEM_MAX=$cap ${JOB_SLOT:+\$HOME/.local/bin/swarm-slot --lane integrator --slot $JOB_SLOT --jobs ${JOB_JOBS:-8} }swarm-build bash -c 'cg=/sys/fs/cgroup\$(cut -d: -f3 /proc/self/cgroup); $q; rc=\$?; cat \$cg/memory.peak > $Lh/$id.peak 2>/dev/null; grep oom_kill \$cg/memory.events > $Lh/$id.oom 2>/dev/null; exit \$rc'"
   printf '%s\n' "$cmd" | hssh "$h" "mkdir -p $Lh && cat > $Lh/$id.sh" || { local e=$?; RC=255; PEAK=0; log "rjob $h $id: writing the job script failed (exit $e)"; return; }
   # The PID file holds timeout's PID, which leads the job's process group: kill -- -<pid> stops it.
@@ -295,7 +257,7 @@ gate_build() { # crate target features -> the cargo selection
   local crate=$1 target=$2 feat=$3 which sel=""
   case "$crate" in path:*) which="--manifest-path ${crate#path:}/Cargo.toml" ;; *) which="-p $crate" ;; esac
   case "$target" in lib) sel=--lib ;; test:*) sel="--test ${target#test:}" ;; bin:*) sel="--bin ${target#bin:}" ;;
-    example:*) sel="--example ${target#example:}" ;; all|-|"") sel="" ;; esac
+    example:*) sel="--example ${target#example:}" ;; bench:*) sel="--bench ${target#bench:}" ;; all|-|"") sel="" ;; esac
   [ -n "$feat" ] && [ "$feat" != - ] && sel="$sel --features $feat"
   echo "cargo test --locked $which $sel"
 }
@@ -336,10 +298,12 @@ exes_for() { # cargo json log, key: the test executables of the key's target sel
   [ -s "$1" ] || return 0     # a log that never came back lists no executables
   node -e '
     const fs = require("fs"); const [log, sel] = process.argv.slice(1);
-    const m = sel.match(/--(lib|test|bin|example)(?: (\S+))?/);
+    const m = sel.match(/--(lib|test|bin|example|bench)(?: (\S+))?/);
     for (const line of fs.readFileSync(log, "utf8").split("\n")) {
       if (!line.startsWith("{")) continue; let e; try { e = JSON.parse(line); } catch { continue; }
-      if (e.reason !== "compiler-artifact" || !e.executable || !e.profile.test) continue;
+      if (e.reason !== "compiler-artifact" || !e.executable) continue;
+      // a harness = false test or bench is built without --test; every other gated executable is a test harness
+      if (!e.profile.test && !(m && (m[1] === "test" || m[1] === "bench"))) continue;
       const kind = e.target.kind;
       if (!m) { console.log(e.executable); continue; }
       if (m[1] === "lib" ? kind.some(k => /lib/.test(k)) : kind.includes(m[1]) && e.target.name === m[2]) console.log(e.executable);
@@ -411,13 +375,13 @@ gate_builds() { # cycle: one `cargo test --no-run` per crate with all its gated 
   done
   : > "$ST/pb.$cyc"; : > "$ST/pr.$cyc"
   sort -u "$ST/keys.$cyc" -o "$ST/keys.$cyc"
-  awk '{g=$0; gsub(/ --(lib|test [^ ]+|bin [^ ]+|example [^ ]+)/, "", g); print g "\t" $0}' "$ST/keys.$cyc" | sort > "$ST/groups.$cyc"
+  awk '{g=$0; gsub(/ --(lib|test [^ ]+|bin [^ ]+|example [^ ]+|bench [^ ]+)/, "", g); print g "\t" $0}' "$ST/keys.$cyc" | sort > "$ST/groups.$cyc"
   build_family() { # family, test target directory on hbox
     local fam=$1 tdir=$2 h=hbox g sels gk all k kid brc
     for g in $(cut -f1 "$ST/groups.$cyc" | sort -u | tr ' ' '\001'); do
       g=$(tr '\001' ' ' <<< "$g")
       [ "$(family_of "$g")" = "$fam" ] || continue
-      sels=$(awk -F'\t' -v g="$g" '$1==g{print $2}' "$ST/groups.$cyc" | grep -oE -- '--(lib|test [^ ]+|bin [^ ]+|example [^ ]+)' | sort -u | tr '\n' ' ')
+      sels=$(awk -F'\t' -v g="$g" '$1==g{print $2}' "$ST/groups.$cyc" | grep -oE -- '--(lib|test [^ ]+|bin [^ ]+|example [^ ]+|bench [^ ]+)' | sort -u | tr '\n' ' ')
       all=$(awk -F'\t' -v g="$g" '$1==g && $2==g' "$ST/groups.$cyc")   # a gate on every target builds every target
       [ -n "$all" ] && sels=""
       gk=$(kid_of "$g")
@@ -483,6 +447,26 @@ gate_result() { # gid cycle logid rc peak
   oneoff_done "$gid"
 }
 
+# A `bin` request: the executables its build made, copied under a name of their own on the box that
+# built them and on persvati (where quiet windows are), so a later build cannot replace them under
+# the lane. bins/ directories older than a day are removed by box_status.
+bin_out() { # gid cycle kid
+  local gid=$1 cyc=$2 kid=$3 h line lane crate dir rel d pd exes
+  h=$(cat "$ST/buildhost.$kid"); line=$(gget "$gid" line); lane=${line%%	*}; crate=$(cut -f2 <<< "$line")
+  case "$crate" in path:*) rel=${crate#path:} ;; *) rel=$(crate_dir_rel "$crate") ;; esac
+  d=$(hroot "$h")/bins/$lane-$cyc-${gid:0:6}; pd=$(hroot persvati)/bins/$lane-$cyc-${gid:0:6}
+  exes=$(tr '\n' ' ' < "$ST/exes.$kid")
+  if hssh "$h" "mkdir -p $d && cp $exes $d/" < /dev/null \
+    && { [ "$h" = persvati ] || hssh "$h" "tar -C $d -cf - ." < /dev/null | hssh persvati "mkdir -p $pd && tar -C $pd -xf -"; }; then
+    gset "$gid" status built
+    gset "$gid" note "binaries: $(for e in $exes; do printf '%s ' "${e##*/}"; done)in $h:$d and persvati:$pd. Run from $(hroot persvati)/wt/$rel (the integrator's synced tree) with CARGO_MANIFEST_DIR set to that directory."
+  else
+    gset "$gid" status red; gset "$gid" note "built, but copying its binaries failed"
+  fi
+  gset "$gid" cycle "$cyc"; gset "$gid" log "$ST/logs/$(cat "$ST/buildlog.$kid").log"
+  oneoff_done "$gid"
+}
+
 # A run stopped at its memory cap: SIGKILL (137), swarm-build's SIGTERM (143), or an oom_kill.
 cap_stop() { [ "$1" = 137 ] || [ "$1" = 143 ] || grep -q 'oom_kill [1-9]' "$2" 2>/dev/null; }
 
@@ -502,6 +486,9 @@ gate_runs() { # cycle
       case "$(cat "$ST/buildrc.$kid")" in 124|137|143|255) ;; *) gset "$gid" stale 0 ;; esac
       gset "$gid" note "$(grep -vE '^\{' "$blog" | grep -E '^error' | head -3 | tr '\n' ' ')"
       oneoff_done "$gid"; echo "$gid" >> "$ST/pr.$cyc"; continue
+    fi
+    if [ "$(cut -f6 <<< "$(gget "$gid" line)")" = bin ]; then
+      bin_out "$gid" "$cyc" "$kid"; echo "$gid" >> "$ST/pr.$cyc"; continue
     fi
     if [ "$(cut -f6 <<< "$(gget "$gid" line)")" = heavy ]; then
       gset "$gid" heavy-pending "$cyc"; gset "$gid" cmd "$(gate_cmd "$gid")"; gset "$gid" host "$(cat "$ST/buildhost.$kid")"
@@ -604,7 +591,7 @@ lean_loop() {
     log "lean: $id for $sel"
     # env -u: each Lean step opens its own swarm-build scope (20 GB), not the driver's 2 GB one
     # shellcheck disable=SC2086
-    JOB_SLOT=integ-lean JOB_DIR=$P/src rjob persvati "$id" 2G 6h env -u SWARM_BUILD_INNER HBV_ROOT="$P" HBV_TARGET="$P/target" HBV_LEAN_MEM=20G \
+    JOB_SLOT=integ-lean JOB_DIR=$P/src rjob persvati "$id" 2G 6h env -u SWARM_BUILD_INNER HBV_ROOT="$P" HBV_TARGET="$P/target" HBV_LEAN_MEM=20G HBV_LEAN_THREADS=4 \
       bash scripts/hbox_verdict.sh --on-hbox "$P/logs/$id" $sel
     log "lean: $id returned rc ${RC:-?}"
     hssh persvati "cat $P/logs/$id/verdict.tsv" < /dev/null 2>/dev/null | grep '^lean:' > "$ST/lean-new.tsv"
@@ -636,6 +623,9 @@ lean_budget() { # remote log, remote tree root
 box_status() {
   local h l f top
   for h in hbox persvati; do
+    # The shared sccache server runs outside every job's cgroup (lanes on the box use it too), and
+    # per-request binaries older than a day go.
+    hssh "$h" "SCCACHE_IDLE_TIMEOUT=0 \$HOME/.cargo/bin/sccache --start-server > /dev/null 2>&1; find $(hroot "$h")/bins -mindepth 1 -maxdepth 1 -mmin +1440 -exec rm -rf {} + 2>/dev/null" < /dev/null > /dev/null 2>&1
     read -r l f < <(hssh "$h" "cut -d' ' -f1 /proc/loadavg; df -B1G --output=avail / | tail -1" < /dev/null 2>/dev/null | tr '\n' ' ')
     top=""
     if [ -n "$l" ] && [ "${l%%.*}" -ge 48 ]; then
@@ -894,17 +884,18 @@ quiet_request() { # from box minutes reason
 }
 
 take_requests() {
-  local from text crate target filters env args after t prev dir
+  local from text kind crate target filters env args after t prev dir
   while IFS=$'\t' read -r from text; do
     text=$(sed -E 's/^[a-z0-9-]+: +//' <<< "$text")
     if [[ "$text" =~ ^quiet\ +((hbox|persvati)\ +)?([0-9]+)\ *(m|min|minutes)?(\ +(.*))?$ ]]; then quiet_request "$from" "${BASH_REMATCH[2]:-persvati}" "${BASH_REMATCH[3]}" "${BASH_REMATCH[6]}"; continue; fi
-    [[ "$text" =~ ^test\  ]] || continue
+    [[ "$text" =~ ^(test|bin)\  ]] || continue
+    kind=${text%% *}
     crate=""; target=all; filters=""; env=""; args=""; after=0; prev=""
-    for t in ${text#test }; do
+    for t in ${text#* }; do
       if [ "$after" = 1 ]; then args="$args $t"; continue; fi
-      case "$prev" in --test) target=test:$t; prev=""; continue ;; --bin) target=bin:$t; prev=""; continue ;; --example) target=example:$t; prev=""; continue ;; esac
+      case "$prev" in --test) target=test:$t; prev=""; continue ;; --bin) target=bin:$t; prev=""; continue ;; --example) target=example:$t; prev=""; continue ;; --bench) target=bench:$t; prev=""; continue ;; esac
       case "$t" in
-        --) after=1 ;; --test|--bin|--example) prev=$t ;; lib|--lib) target=lib ;; test:*|bin:*|example:*) target=$t ;;
+        --) after=1 ;; --test|--bin|--example|--bench) prev=$t ;; lib|--lib) target=lib ;; test:*|bin:*|example:*|bench:*) target=$t ;;
         [A-Z]*=*) env="$env $t" ;; -*) args="$args $t" ;;
         *) if [ -z "$crate" ]; then crate=$t
            else dir=$(awk -F'\t' -v c="$crate" '$1==c{print $2; exit}' "$ST/crates.tsv")
@@ -913,9 +904,14 @@ take_requests() {
       esac
     done
     filters=${filters# }; env=${env# }; args=${args# }
-    if [ -z "$crate" ] || ! grep -q "^$crate	" "$ST/crates.tsv" || { [ "$target" = all ] && [ -z "$filters" ]; }; then
-      "${XBUS[@]}" send "$ME" "$from" "integrator: not taken: $text. Form: test <crate> [lib|--test <file>|--bin X|--example X] <filters...> [-- args] [VAR=value]; a whole crate's tests need a target or a filter." > /dev/null
+    if [ -z "$crate" ] || ! grep -q "^$crate	" "$ST/crates.tsv" || { [ "$target" = all ] && { [ -z "$filters" ] || [ "$kind" = bin ]; }; }; then
+      "${XBUS[@]}" send "$ME" "$from" "integrator: not taken: $text. Forms: test <crate> [lib|<tests/ file>|--bin X|--example X|--bench X] <filters...> [-- args] [VAR=value] (a whole crate's tests need a target or a filter); bin <crate> lib|<tests/ file>|--bin X|--example X|--bench X (built, not run)." > /dev/null
       continue
+    fi
+    if [ "$kind" = bin ]; then
+      printf '%s\t%s\t%s\t-\t-\tbin\t-\t-\n' "$from" "$crate" "$target" >> "$ST/oneoff.tsv"
+      "${XBUS[@]}" send "$ME" "$from" "integrator: queued for the next test batch (built first, not run): $crate $target. One reply with the binary's path on hbox and on persvati. Progress: $ST/progress.txt" > /dev/null
+      log "bin request from $from: $crate $target"; continue
     fi
     printf '%s\t%s\t%s\t-\t%s\t%s\t%s\t%s\n' "$from" "$crate" "$target" "${filters:--}" "$( [[ "$args" == *ignored* ]] && echo heavy || echo light )" "${env:--}" "${args:--}" >> "$ST/oneoff.tsv"
     "${XBUS[@]}" send "$ME" "$from" "integrator: queued for the next test batch (runs first): $crate $target ${filters} ${args}. One reply with the result and log path. Progress: $ST/progress.txt" > /dev/null

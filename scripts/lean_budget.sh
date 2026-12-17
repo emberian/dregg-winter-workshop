@@ -7,7 +7,9 @@
 #       /usr/bin/time: with LEAN_BUDGET_LOG set, every module Lake compiles appends one line
 #       (cwd, source, wall s, peak KiB, exit code) to that file. Lake's traces are unchanged, so
 #       nothing rebuilds because of the wrapper. The wrapped sysroot (symlinks to the toolchain
-#       plus the wrapper) is made once per toolchain under <cache-dir>.
+#       plus the wrapper) is made once per toolchain under <cache-dir>. With LEAN_MODULE_THREADS
+#       set, each module's lean runs with that many threads while Lake itself keeps
+#       LEAN_NUM_THREADS, the size of its own pool and so the number of modules built at once.
 #   scripts/lean_budget.sh report <log> <tree-root> [--mb 2048] [--s 60]
 #       Prints each module over either limit, worst first: peak MiB, wall s, repo-relative path,
 #       owner (scripts/integrator-owners.tsv, longest prefix) and, in a git checkout, the last
@@ -25,7 +27,7 @@ env)
   real=${ELAN_HOME:-$HOME/.elan}/toolchains/$name
   [ -x "$real/bin/lean" ] || { echo "lean_budget: no toolchain $real" >&2; exit 2; }
   sys=$cache/$name
-  if [ ! -x "$sys/bin/lean" ] || [ "$(readlink "$sys/lib")" != "$real/lib" ]; then
+  if [ ! -x "$sys/bin/lean" ] || [ "$(readlink "$sys/lib")" != "$real/lib" ] || ! grep -q LEAN_MODULE_THREADS "$sys/bin/lean"; then
     tmp=$(mktemp -d "$cache.XXXXXX" 2>/dev/null || { mkdir -p "$cache"; mktemp -d "$cache/.tmp.XXXXXX"; })
     mkdir -p "$tmp/bin"
     for d in "$real"/*; do [ "$(basename "$d")" = bin ] || ln -s "$d" "$tmp/$(basename "$d")"; done
@@ -33,6 +35,7 @@ env)
     cat > "$tmp/bin/lean" <<EOF
 #!/bin/sh
 real='$real/bin/lean'
+[ -n "\${LEAN_MODULE_THREADS:-}" ] && export LEAN_NUM_THREADS="\$LEAN_MODULE_THREADS"
 [ -n "\${LEAN_BUDGET_LOG:-}" ] || exec "\$real" "\$@"
 src=; for a in "\$@"; do case \$a in *.lean) src=\$a ;; esac; done
 [ -n "\$src" ] || exec "\$real" "\$@"
