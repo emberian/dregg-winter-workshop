@@ -571,6 +571,12 @@ theorem compileE_sound (w : Nat → BitVec 64) (env : Env) (ins : Inputs)
   | .obs _, hs =>
     refine compileE_cases w env ins hins _ (fun hf => ?_)
     simp [Supported, Inputs.not_mem_of_find hf] at hs
+  | .word _, hs =>
+    refine compileE_cases w env ins hins _ (fun hf => ?_)
+    simp [Supported, Inputs.not_mem_of_find hf] at hs
+  | .rdsize _, hs =>
+    refine compileE_cases w env ins hins _ (fun hf => ?_)
+    simp [Supported, Inputs.not_mem_of_find hf] at hs
   | .op3 _ _ _ _, hs =>
     refine compileE_cases w env ins hins _ (fun hf => ?_)
     simp [Supported, Inputs.not_mem_of_find hf] at hs

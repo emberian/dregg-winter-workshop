@@ -123,7 +123,7 @@ theorem word_charge {r : Frame.Running} {pc' : Nat} {row : WordRow} {k : Tree} {
         | none => rest
         | some f => f args ⟨⟨r.pc, r.context⟩, r.state.machine.memory.size,
             r.state.machine.returnData, out.gasLeft⟩ :: rest) →
-      out.memory = r.state.machine.memory →
+      out.memory = r.state.machine.memory → out.returnData = r.state.machine.returnData →
       (Res.of (Frame.run ⟨pc', r.context, r.state.withMachine out⟩)).Agrees
         (k.run env (strip (r.state.withMachine out)))) :
     (Res.of (Frame.run r)).Agrees ((Tree.charge (row.cost args) k).run env (strip r.state)) := by
@@ -142,9 +142,9 @@ theorem word_charge {r : Frame.Running} {pc' : Nat} {row : WordRow} {k : Tree} {
     · obtain ⟨rfl, rfl⟩ := wordsToList_inj _ _ _ _ _ (hs.symm.trans hst)
       omega
   · intro out h
-    obtain ⟨_, args', rest', hst, _, hout, hmem, _, _⟩ := WordRow.step_ok h
+    obtain ⟨_, args', rest', hst, _, hout, hmem, _, hrd⟩ := WordRow.step_ok h
     obtain ⟨rfl, rfl⟩ := wordsToList_inj _ _ _ _ _ (hs.symm.trans hst)
-    exact hk out hout hmem
+    exact hk out hout hmem hrd
 
 theorem step_plain_word {r : Frame.Running} {op : PlainOp} {row : WordRow}
     (hat : PlainOp.At r.context.code r.pc op) (hf : PlainOp.family op = .word row) :
@@ -187,6 +187,7 @@ theorem shuffle_charge {r : Frame.Running} {pc' : Nat} {row : ShuffleRow} {sh : 
     (happ : sh.apply r.state.machine.stack = some stack)
     (hroom : r.state.machine.stack.length < 1024 ∨ sh.grows = false)
     (hk : ∀ out : Machine, out.stack = stack → out.memory = r.state.machine.memory →
+      out.returnData = r.state.machine.returnData →
       (Res.of (Frame.run ⟨pc', r.context, r.state.withMachine out⟩)).Agrees
         (k.run env (strip (r.state.withMachine out)))) :
     (Res.of (Frame.run r)).Agrees ((Tree.charge row.cost k).run env (strip r.state)) := by
@@ -212,6 +213,6 @@ theorem shuffle_charge {r : Frame.Running} {pc' : Nat} {row : ShuffleRow} {sh : 
     cases hsh'
     rw [happ] at happ'
     cases happ'
-    exact hk _ rfl rfl
+    exact hk _ rfl rfl rfl
 
 end Dreggference.Evm.Sym

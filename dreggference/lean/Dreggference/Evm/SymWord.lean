@@ -223,6 +223,8 @@ structure Cfg.Holds (cfg : Cfg) (ctx : CallContext) : Prop where
   selector : ∀ v, cfg.selector = some v →
     Bytes.toU256 (ctx.calldata.sliceD 0 32 0) >>> 224 = Nat.toU256 v
   cdsize : ∀ v, cfg.cdsize = some v → Nat.toU256 ctx.calldata.length = Nat.toU256 v
+  /-- The code table has the code's bytes (`Code.bytes_ofBytes`). -/
+  code : ∀ c, cfg.code = some c → c.Bytes ctx.code := by intro _ h; cases h
 
 /-- An instruction whose extension the configuration does not miss is defined at the fork. -/
 theorem Cfg.avail {cfg : Cfg} {ctx : CallContext} (h : cfg.Holds ctx) {x : Option Feature}

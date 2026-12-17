@@ -7,7 +7,7 @@ import Dreggference.Evm.SymMem
 `JUMPDEST`, `JUMP` and `JUMPI` to a destination whose value is known and that the caller has
 shown to be a jump destination, `JUMPI` on a symbolic condition as a `branch` or with the side
 known (`jumpi_cont`), the guards of one execution (`guard_cont`, `litOf_cont`), `STOP`, `RETURN`
-and `REVERT` of a range of whole symbolic words, an undefined instruction, and `LOG0`–`LOG4`.
+and `REVERT` of any memory range, an undefined instruction, and `LOG0`–`LOG4` of any range.
 -/
 
 namespace Dreggference.Evm.Sym
@@ -42,11 +42,12 @@ theorem state_popToNat (s : Frame.State) {x : U256} {rest : List U256}
 theorem cont_after {env : Env} {σ σ' : SymState} {k : Tree} {s : Frame.State}
     (hm : Match env σ s) (hk : Cont env σ' k)
     (hmem : σ'.mem = σ.mem) (hsize : σ'.msize = σ.msize) (hstore : σ'.store = σ.store)
-    (hlen : σ'.stack.length ≤ 1024) (g : Nat) :
+    (hrd : σ'.rd = σ.rd) (hlen : σ'.stack.length ≤ 1024) (g : Nat) :
     (Res.of (Frame.run ⟨σ'.pc, env.ctx, s.withMachine { s.machine with
       stack := σ'.stack.map (Expr.eval env), gasLeft := g }⟩)).Agrees (k.run env (setGas (strip s) g)) :=
   hk _ ⟨rfl, hlen, by rw [hmem]; exact hm.mem, by rw [hsize]; exact hm.size,
-    by rw [hsize]; exact hm.aligned, fun key => by rw [hstore]; exact hm.store key⟩
+    by rw [hsize]; exact hm.aligned, fun key => by rw [hstore]; exact hm.store key,
+    fun j hj => hm.rd j (hrd ▸ hj)⟩
 
 /-- The outcome of a jump-class instruction. -/
 def Res.jcont (ctx : CallContext) :
@@ -77,7 +78,7 @@ theorem jumpdest_cont {env : Env} {σ : SymState} {k : Tree}
   simp only [JumpOp.stepCore, bind, Except.bind, state_chargeGas]
   by_cases hg : Gas.jumpdest ≤ s.machine.gasLeft
   · simp only [hg, ite_true, Tree.run, strip_gasLeft, Res.jcont, pure, Except.pure]
-    have := cont_after (σ' := { σ with pc := σ.pc + 1 }) hm hk rfl rfl rfl hm.len
+    have := cont_after (σ' := { σ with pc := σ.pc + 1 }) hm hk rfl rfl rfl rfl hm.len
       (s.machine.gasLeft - Gas.jumpdest)
     rw [← hm.stack] at this
     exact this
@@ -96,7 +97,7 @@ theorem jump_cont {env : Env} {σ : SymState} {k : Tree}
     Frame.State.withMachine]
   by_cases hg : Gas.mid ≤ s.machine.gasLeft
   · simp only [hg, ite_true, Tree.run, strip_gasLeft, hj, Except.assert, Res.jcont, pure, Except.pure]
-    have := cont_after (σ' := { σ with pc := d % W, stack := rest }) hm hk rfl rfl rfl
+    have := cont_after (σ' := { σ with pc := d % W, stack := rest }) hm hk rfl rfl rfl rfl
       (by rw [hσ] at hlen; simp at hlen ⊢; omega) (s.machine.gasLeft - Gas.mid)
     exact this
   · simp only [hg, ite_false, Tree.run, strip_gasLeft, Res.jcont, Res.Agrees.refl]
@@ -120,7 +121,7 @@ theorem jumpi_cont {env : Env} {σ : SymState} {k : Tree}
   by_cases hg : Gas.high ≤ s.machine.gasLeft
   · simp only [hg, ite_true]
     have := cont_after (σ' := { σ with pc := if b then d % W else σ.pc + 1, stack := rest }) hm hk
-      rfl rfl rfl hl (s.machine.gasLeft - Gas.high)
+      rfl rfl rfl rfl hl (s.machine.gasLeft - Gas.high)
     by_cases h0 : c.eval env = 0
     · have hb' : b = false := by rw [← hb]; simp [h0]
       subst hb'
@@ -233,7 +234,7 @@ theorem invalid_cont {env : Env} {σ : SymState} (hop : env.ctx.code.getOp σ.pc
   rw [run_exit hs]
   rfl
 
-/-- `RETURN` and `REVERT` of whole symbolic words. -/
+/-- `RETURN` and `REVERT` of a memory range, as the first bytes of the words that cover it. -/
 theorem data_cont {env : Env} {σ : SymState} {l : HaltOp}
     (mkExit : Bytes → Frame.State → Frame.Exit) (mkRes : Bytes → Frame.State → Res)
     (leaf : Data → Nat → Tree)
@@ -246,9 +247,9 @@ theorem data_cont {env : Env} {σ : SymState} {l : HaltOp}
     (hres : ∀ out s, Res.of (.ok (mkExit out s)) = mkRes out (strip s))
     (hleaf : ∀ ws n e, (leaf ws n).run env e = mkRes ((ws.bytes env).take n) e)
     (hat : HaltOp.At env.ctx.code σ.pc l)
-    {off len : Nat} {rest : List Expr} (hσ : σ.stack = .lit off :: .lit len :: rest)
-    {ws : Data} (hws : readSpan σ.mem (off % W) (len % W) = some ws) :
-    Cont env σ (.charge (expCost σ.msize (off % W) (len % W)) (leaf ws (len % W))) := by
+    {off len : Nat} {rest : List Expr} (hσ : σ.stack = .lit off :: .lit len :: rest) :
+    Cont env σ (.charge (expCost σ.msize (off % W) (len % W))
+      (leaf (readData σ.mem (off % W) (span (len % W))) (len % W))) := by
   intro s hm
   apply Res.Agrees.of_eq
   have hs : s.machine.stack = Nat.toU256 off :: Nat.toU256 len :: rest.map (Expr.eval env) := by
@@ -266,22 +267,22 @@ theorem data_cont {env : Env} {σ : SymState} {l : HaltOp}
     rw [res_halt (r := ⟨σ.pc, env.ctx, s⟩) hat he, hres, hleaf]
     congr 1
     · show (s.machine.memory.read (off % W) (len % W)).1 = _
-      exact read_of_match_span hm.mem hws
+      exact read_of_match_span hm.mem _ _
   · simp only [hg, ite_false, Frame.Exit.catchHalt] at he ⊢
     rw [res_halt (r := ⟨σ.pc, env.ctx, s⟩) hat he]
     try rfl
 
 theorem return_cont {env : Env} {σ : SymState} (hat : HaltOp.At env.ctx.code σ.pc .return_)
-    {off len : Nat} {rest : List Expr} (hσ : σ.stack = .lit off :: .lit len :: rest)
-    {ws : Data} (hws : readSpan σ.mem (off % W) (len % W) = some ws) :
-    Cont env σ (.charge (expCost σ.msize (off % W) (len % W)) (.ret ws (len % W))) :=
-  data_cont .finished .finished .ret (fun _ => rfl) (fun _ _ => rfl) (fun _ _ _ => rfl) hat hσ hws
+    {off len : Nat} {rest : List Expr} (hσ : σ.stack = .lit off :: .lit len :: rest) :
+    Cont env σ (.charge (expCost σ.msize (off % W) (len % W))
+      (.ret (readData σ.mem (off % W) (span (len % W))) (len % W))) :=
+  data_cont .finished .finished .ret (fun _ => rfl) (fun _ _ => rfl) (fun _ _ _ => rfl) hat hσ
 
 theorem revert_cont {env : Env} {σ : SymState} (hat : HaltOp.At env.ctx.code σ.pc .revert)
-    {off len : Nat} {rest : List Expr} (hσ : σ.stack = .lit off :: .lit len :: rest)
-    {ws : Data} (hws : readSpan σ.mem (off % W) (len % W) = some ws) :
-    Cont env σ (.charge (expCost σ.msize (off % W) (len % W)) (.revert ws (len % W))) :=
-  data_cont .reverted .reverted .revert (fun _ => rfl) (fun _ _ => rfl) (fun _ _ _ => rfl) hat hσ hws
+    {off len : Nat} {rest : List Expr} (hσ : σ.stack = .lit off :: .lit len :: rest) :
+    Cont env σ (.charge (expCost σ.msize (off % W) (len % W))
+      (.revert (readData σ.mem (off % W) (span (len % W))) (len % W))) :=
+  data_cont .reverted .reverted .revert (fun _ => rfl) (fun _ _ => rfl) (fun _ _ _ => rfl) hat hσ
 
 /-! ## Logs -/
 
@@ -309,11 +310,10 @@ theorem log_cont {env : Env} {σ : SymState} {k : Tree} {n : Fin 5}
     {off len : Nat} {more topics rest : List Expr} (hσ : σ.stack = .lit off :: .lit len :: more)
     (hlen : σ.stack.length ≤ 1024)
     (ht : takeN n.val more = some (topics, rest))
-    {ws : Data} (hws : readRange σ.mem (off % W) (len % W) = some ws)
     (hk : Cont env { σ with pc := σ.pc + 1, stack := rest
                             msize := memorySizeAfterAccess σ.msize (off % W) (len % W) } k) :
     Cont env σ (.charge (Gas.log + Gas.logData * (len % W) + Gas.logTopic * n.val +
-      expCost σ.msize (off % W) (len % W)) (.log topics ws k)) := by
+      expCost σ.msize (off % W) (len % W)) (.log topics (readData σ.mem (off % W) (len % W)) k)) := by
   intro s hm
   obtain ⟨hmore, htl⟩ := takeN_spec _ _ _ _ ht
   have hs : s.machine.stack = Nat.toU256 off :: Nat.toU256 len ::
@@ -369,7 +369,7 @@ theorem log_cont {env : Env} {σ : SymState} {k : Tree} {n : Fin 5}
     subst hm' hlg
     refine Res.Agrees.trans_eq (hk _ ?hm) ?_
     case hm =>
-      refine ⟨rfl, by simpa using hl, ?_, ?_, ?_, hm.store⟩
+      refine ⟨rfl, by simpa using hl, ?_, ?_, ?_, hm.store, hm.rd⟩
       · show mb (s.machine.memory.read _ _).2 = _
         rw [lit_toNat, lit_toNat]
         exact (mb_extend _ _ _).trans hm.mem
@@ -378,8 +378,8 @@ theorem log_cont {env : Env} {σ : SymState} {k : Tree} {n : Fin 5}
       · exact MemoryEffect.memorySizeAfterAccess_dvd _ _ hm.aligned
     congr 1
     show _ = (setGas (strip s) _).addLog ⟨env.ctx.recipient, topics.map (Expr.eval env),
-      ws.bytes env⟩
-    rw [lit_toNat, lit_toNat, read_of_match hm.mem hws]
+      (readData σ.mem (off % W) (len % W)).bytes env⟩
+    rw [lit_toNat, lit_toNat, read_of_match hm.mem]
     rfl
 
 end Dreggference.Evm.Sym
