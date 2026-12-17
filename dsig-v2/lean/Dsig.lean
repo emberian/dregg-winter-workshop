@@ -246,7 +246,9 @@ import Dsig.Spine.WiringBlocks
 import Dsig.Spine.Circuit
 import Dsig.Spine.BinPcsBridge
 import Dsig.Spine.BinPcsVerify
+import Dsig.Spine.Sumcheck
 import Dsig.Spine.Radix4FftGkr
+import Dsig.Spine.BinExtShout
 import Dsig.Spine.BinPcsVerifyEval
 import Dsig.Spine.BinPcsVerifySound
 import Dsig.Spine.BinPcsPaths

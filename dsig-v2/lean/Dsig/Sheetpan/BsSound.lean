@@ -1,5 +1,6 @@
 import Dsig.Sheetpan.Bs
 import Dsig.Sheetpan.GatesSound
+import Dsig.Spine.BinExtShout
 
 /-!
 # `Dsig.Sheetpan.BsSound`: what the BinExtShout finals compute
@@ -10,6 +11,15 @@ SFR2 BinExtShout reductions and the indicator target slot holds the
 `gamma`-combination of the finals, as the module doc of `Dsig.Sheetpan.Bs`
 writes them. The subject is the template `dsig-sheetpan` loads, for all
 parameter words.
+
+`verifies`: the same tables finish the verifier itself
+(`Dsig.Spine.BinExtShout.verify`, the model of `BinExtShoutSpec::verify`
+at `spec`). For every proof and challenge stream recorded where the
+parameter words point, with the three round chains reducing to the final
+cells, the verifier accepts and returns the obligation those cells hold.
+`mDot_eq` is the step that is not a rewrite: the verifier's
+`Σ_{m < 7} eq_table(tau_m)[m] eq_table(z_m)[m]` is the rows' equality
+polynomial plus the corner product.
 -/
 
 namespace Dsig.Sheetpan.BsSound
@@ -133,5 +143,135 @@ theorem finals (hd : d.Lawful) (seg : Nat → Seg) (hw : seg 0 = w)
     rw [hlist]
     simp only [List.map_cons, List.map_append, hornerEval, gamma, ep]
     grind
+
+/-! ## The verifier the rows finish: `BinExtShout.verify` -/
+
+/-- The SFR2 lookup the rows are written for: `2^14` arena entries (seven
+    base-4 digits, three digit variables), `2^10` queries. -/
+def spec : Spine.BinExtShout.Spec := ⟨14, 10⟩
+
+#guard spec.digits = 7 && spec.digitVars = 3 && spec.gammaAt = 61
+
+section verifier
+variable {G : Type} [CommRing G]
+
+theorem gammaSum_eq (g : G) : ∀ (xs : List G) (a p : G),
+    (xs.foldl (fun (acc : G × G) x => (acc.1 + acc.2 * x, acc.2 * g)) (a, p)).1 = a + p * hornerEval g xs
+  | [], a, p => by simp [hornerEval]; grind
+  | x :: xs, a, p => by
+    simp only [List.foldl_cons, hornerEval]
+    rw [gammaSum_eq g xs]; grind
+
+theorem foldl_mul_eq (xs : List G) : xs.foldl (· * ·) 1 = listProd xs := by
+  rw [listProd, List.foldl_eq_foldr_reverse]
+  induction xs with
+  | nil => rfl
+  | cons x xs ih =>
+    simp only [List.reverse_cons, List.foldr_append, List.foldr_cons, List.foldr_nil] at ih ⊢
+    rw [← ih]
+    generalize xs.reverse = ys
+    induction ys with
+    | nil => simp; grind
+    | cons y ys ihy => simp only [List.foldr_cons]; rw [ihy]; grind
+
+/-- `Σ_{m < 7} eq_table(a)[m] · eq_table(b)[m]` over three variables is the
+    equality polynomial without the corner `111`; in characteristic two,
+    `eqProd 1 a b + Π a Π b`. -/
+theorem mDot_eq (h2 : ∀ x : G, x + x = 0) (a0 a1 a2 b0 b1 b2 : G) :
+    (List.range 7).foldl (fun acc m => acc + Dsig.Spine.Sumcheck.eqAt [a0, a1, a2] m *
+      Dsig.Spine.Sumcheck.eqAt [b0, b1, b2] m) 0 =
+      eqProd 1 [a0, a1, a2] [b0, b1, b2] + listProd [a0, a1, a2, b0, b1, b2] := by
+  rw [← eqEval_eq h2]
+  have hL := h2 (a0 * (a1 * (a2 * (b0 * (b1 * (b2 * 1))))))
+  simp [Dsig.Spine.Sumcheck.eqAt, Dsig.Spine.Sumcheck.eqEval, listProd, List.range_succ, List.zipIdx,
+    Nat.testBit]
+  grind
+
+end verifier
+
+variable [DecidableEq F]
+
+/-- **The BinExtShout finals finish `BinExtShoutSpec::verify`.** On every
+    table satisfying `Bs.template` at parameter words `ps`, for every proof
+    `pf` and challenge stream `ch` recorded where the parameter words point,
+    the verifier `BinExtShout.verify` (at `spec`, any interpolation nodes
+    and inverse) accepts and returns the obligation those cells hold, with
+    the indicator target in slot `indTarget`.
+
+    Who discharges the hypotheses: `hd` and `ho` per reading
+    (`CyclePieces.reading_lawful`, `CyclePieces.gates_one`); the cell
+    equations `ht`, `he`, `hpf`, `hoh`, `htauI`, `hrI`, `htauM`, `htauI2`,
+    `hz`, `hbeta`, `hgamma` by the recorder of `standard_unified.rs`
+    (`Writer::draws`, `message`, `rounds`, `scalar`, bound to the duplex by
+    the transcript tape); the three round chains `hk`, `hprod`, `hoh'` by the
+    rows `standard_unified.rs` emits for the `K`, `PRODUCT` and `OH` lanes
+    (`emit_sumcheck_deg2_rows`, `PRODUCT.emit_rows`,
+    `emit_sumcheck_deg3_rows`). -/
+theorem verifies (hd : d.Lawful) (ho : T d one = 1) (seg : Nat → Seg) (hw : seg 0 = w)
+    (h : (Bs.template.piece ps).Holds d seg) (node : Nat → F) (inv : F → F)
+    (pf : Spine.BinExtShout.Proof F) (ch : Nat → F)
+    (ht : pf.tVal = pv d w ps 0) (he : pf.eVal = pv d w ps 1)
+    (hpf : pf.prodFinals = prodFinals.map (V d w ps)) (hoh : ∀ i : Fin 6, pf.ohFinals i = pv d w ps (14 + i))
+    (htauI : tauI.map (V d w ps) = Spine.BinExtShout.draws ch 0 10)
+    (hrI : rI.map (V d w ps) = Spine.BinExtShout.draws ch 24 10)
+    (htauM : tauM.map (V d w ps) = Spine.BinExtShout.draws ch 34 3)
+    (htauI2 : tauI2.map (V d w ps) = Spine.BinExtShout.draws ch 37 10)
+    (hz : (zM ++ zI).map (V d w ps) = Spine.BinExtShout.draws ch 48 13)
+    (hbeta : pv d w ps 5 = ch 47) (hgamma : pv d w ps 6 = ch 61)
+    (hk : (Spine.Sumcheck.verifyQuad pf.read pf.kRounds 14 ch 10).map (·.2) = some (pv d w ps 2))
+    (hprod : (Spine.Sumcheck.verifyRounds node inv pf.eVal pf.prodRounds 10 8 ch 24).map (·.2) = some (pv d w ps 3))
+    (hoh' : (Spine.Sumcheck.verifyRounds node inv 0 pf.ohRounds 13 3 ch 48).map (·.2) = some (pv d w ps 4)) :
+    Spine.BinExtShout.verify node inv spec ch pf = some
+      { tauI := tauI.map (V d w ps), rK := Spine.BinExtShout.draws ch 10 14, rI := rI.map (V d w ps),
+        zM := zM.map (V d w ps), zI := zI.map (V d w ps), gammaInd := pv d w ps 6, read := pf.read,
+        tVal := pv d w ps 0, indTarget := X d w indTarget } := by
+  obtain ⟨f0, f1, f2, f3⟩ := finals hd seg hw h
+  rw [ho] at f1 f2
+  have ek := Spine.Sumcheck.verifyQuad_point hk
+  have ep := Spine.Sumcheck.verifyRounds_point node inv hprod
+  have eo := Spine.Sumcheck.verifyRounds_point node inv hoh'
+  have hlen : pf.prodFinals.length = spec.digits := by
+    rw [hpf]; simp [prodFinals, spec, Spine.BinExtShout.Spec.digits]
+  simp only [Spine.BinExtShout.verify]
+  have s1 : spec.logK = 14 := rfl
+  have s2 : spec.logN = 10 := rfl
+  have s3 : spec.kAt = 10 := rfl
+  have s4 : spec.prodAt = 24 := rfl
+  have s5 : spec.digitVars = 3 := by decide
+  have s6 : spec.digits = 7 := rfl
+  have s7 : spec.tauMAt = 34 := by decide
+  have s8 : spec.tauI2At = 37 := by decide
+  have s9 : spec.betaAt = 47 := by decide
+  have s10 : spec.ohAt = 48 := by decide
+  have s11 : spec.gammaAt = 61 := by decide
+  simp only [hlen, ne_eq, not_true_eq_false, ↓reduceIte, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11]
+  rw [he] at ep
+  have ep' : Spine.Sumcheck.verifyRounds node inv (pv d w ps 1) pf.prodRounds 10 8 ch 24 =
+      some (rI.map (V d w ps), pv d w ps 3) := by rw [ep, hrI]; rfl
+  have hd13 : (List.map (fun i => ch (48 + i)) (List.range 13)) = (zM ++ zI).map (V d w ps) := by rw [hz]; rfl
+  have hzM : (List.map (fun i => ch (48 + i)) (List.range 13)).take 3 = zM.map (V d w ps) := by
+    rw [hd13, List.map_append, List.take_left' (by simp [zM])]
+  have hzI : (List.map (fun i => ch (48 + i)) (List.range 13)).drop 3 = zI.map (V d w ps) := by
+    rw [hd13, List.map_append, List.drop_left' (by simp [zM])]
+  have eM : tauM.map (V d w ps) = [pv d w ps 40, pv d w ps 41, pv d w ps 42] := rfl
+  have eZ : zM.map (V d w ps) = [pv d w ps 53, pv d w ps 54, pv d w ps 55] := rfl
+  have c1 : pv d w ps 3 = Spine.Sumcheck.eqEval (Spine.BinExtShout.draws ch 0 10) (rI.map (V d w ps)) *
+      List.foldl (fun x1 x2 => x1 * x2) 1 pf.prodFinals := by
+    rw [← htauI, eqEval_eq hd.char2, foldl_mul_eq, hpf, f1]
+  have hot : Spine.BinExtShout.oneHot pf.ohFinals (ch 47) = hotPoly 1 (pv d w ps 5) (fun i => pv d w ps (14 + i)) := by
+    simp only [Spine.BinExtShout.oneHot, hotPoly, hoh, hbeta]; rfl
+  have c2 : pv d w ps 4 = List.foldl (fun acc m => acc + Spine.Sumcheck.eqAt (Spine.BinExtShout.draws ch 34 3) m *
+        Spine.Sumcheck.eqAt (zM.map (V d w ps)) m) 0 (List.range 7) *
+      Spine.Sumcheck.eqEval (Spine.BinExtShout.draws ch 37 10) (zI.map (V d w ps)) *
+      Spine.BinExtShout.oneHot pf.ohFinals (ch 47) := by
+    rw [← htauM, ← htauI2, eqEval_eq hd.char2, hot, f2, eM, eZ, mDot_eq hd.char2]
+    rfl
+  rw [ek, ht, he, ep', eo]
+  simp only [Option.bind_eq_bind, Option.bind_some, hzM, hzI, f0, c1, c2, not_true_eq_false, ↓reduceIte]
+  have hof : List.ofFn pf.ohFinals = ohFinals.map (V d w ps) := by
+    simp only [List.ofFn_succ, List.ofFn_zero, hoh]; rfl
+  have hind : Spine.BinExtShout.gammaSum (ch 61) (pf.prodFinals ++ List.ofFn pf.ohFinals) = X d w indTarget := by
+    rw [f3, Spine.BinExtShout.gammaSum, gammaSum_eq, hpf, hof, ← hgamma, ← List.map_append]; grind
+  rw [hind, ← htauI, ← hgamma]; rfl
 
 end Dsig.Sheetpan.BsSound

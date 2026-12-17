@@ -20,7 +20,8 @@ removed. `hot` is the one-hot polynomial of `lookup.rs` `one_hot_poly`:
 `bit1 = oh_5 + oh_2 + oh_3`. The indicator target lands in slot `indTarget`,
 where the inner target reads it.
 
-`Dsig.Sheetpan.BsSound.finals` states what every satisfying table holds.
+`Dsig.Sheetpan.BsSound.finals` states what every satisfying table holds;
+`Dsig.Sheetpan.BsSound.verifies` that it finishes `Dsig.Spine.BinExtShout.verify`.
 
 Parameter words: `0` t_val, `1` e_val, `2` k_final, `3` prod_final,
 `4` oh_final, `5` beta, `6` gamma, `7 .. 14` the seven product finals,

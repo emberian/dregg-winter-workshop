@@ -331,15 +331,6 @@ theorem getD_emb (hd : d.Lawful) (xs : List Dsig.BinField.GF2_64) (u : Nat) :
   simp only [List.getD_eq_getElem?_getD, List.getElem?_map]
   cases xs[u]? <;> simp [emb, T_zero hd]
 
-theorem eqEval_eq (hd : d.Lawful) : ∀ xs ys : List F,
-    Spine.Radix4FftGkr.eqEval xs ys = eqProd 1 xs ys
-  | x :: xs, y :: ys => by
-    rw [Spine.Radix4FftGkr.eqEval, eqProd, eqEval_eq hd xs ys]
-    have := hd.char2 x; have := hd.char2 y; have := hd.char2 (x * y)
-    congr 1; grind
-  | [], _ => by simp [Spine.Radix4FftGkr.eqEval, eqProd]
-  | _ :: _, [] => by simp [Spine.Radix4FftGkr.eqEval, eqProd]
-
 /-- The verifier's right side of a layer check is `layerClaim`. -/
 theorem layerRhs_eq (hd : d.Lawful) (ho : T d one = 1) (p : Profile) (l : Nat) (r rho : List F)
     (v0 v1 v2 v3 : F) :
@@ -348,7 +339,7 @@ theorem layerRhs_eq (hd : d.Lawful) (ho : T d one = 1) (p : Profile) (l : Nat) (
       layerClaim (T d (tw0 p l)) (T d (tw1 p l)) (T d one)
         (fun u => T d ((basis0 p l).getD u {})) (fun u => T d ((basis1 p l).getD u {})) r rho v0 v1 v2 v3 := by
   simp only [Spine.Radix4FftGkr.layerRhs, layerClaim, basis0, basis1, Spine.Radix4FftGkr.stepBasis,
-    getD_emb hd, eqEval_eq hd, ho, tw0, tw1, emb]
+    getD_emb hd, eqEval_eq hd.char2, ho, tw0, tw1, emb]
   grind
 
 theorem foldFinals_eq (b0 b1 v0 v1 v2 v3 : F) :
