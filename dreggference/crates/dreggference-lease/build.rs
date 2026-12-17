@@ -32,14 +32,24 @@ fn main() {
     let mut link = Command::new("leanc");
     let executable = out.join("decision");
     link.args([LEAN, "-O1", "-o"]).arg(&executable);
-    for module in ["Core", "Delivery", "Conditional", "ConditionalAudit"] {
+    for module in [
+        "Core",
+        "Delivery",
+        "Conditional",
+        "ConditionalAudit",
+        "ChargedLease",
+        "ChargedLeaseAudit",
+        "Statement",
+        "StatementAudit",
+        "LeaseDecision",
+    ] {
         let file = format!("{module}.lean");
         println!("cargo:rerun-if-changed={}", src.join(&file).display());
         let mut lean = Command::new("lean");
         lean.current_dir(&src)
             .env("LEAN_PATH", &out)
             .args([LEAN, "-j2"]);
-        if module != "ConditionalAudit" {
+        if !module.ends_with("Audit") {
             let code = out.join(format!("{module}.c"));
             lean.arg("-o")
                 .arg(out.join(format!("{module}.olean")))

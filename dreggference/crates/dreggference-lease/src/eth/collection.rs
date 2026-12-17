@@ -124,7 +124,7 @@ pub(super) fn capacity(bank: &Bank, root: &Path) -> Result<u64> {
     Ok(current)
 }
 
-fn calldata(channel: &Word, voucher: &[u8]) -> Vec<u8> {
+pub(super) fn calldata(channel: &Word, voucher: &[u8]) -> Vec<u8> {
     [
         &keccak(b"collect(bytes32,bytes)")[..4],
         channel,
@@ -174,7 +174,7 @@ fn settlement(bank: &Bank, claim: &Claim, tick: u64) -> Result<Settlement> {
     })
 }
 
-fn receipt(bank: &Bank, hash: &str) -> Result<Option<Value>> {
+pub(super) fn receipt(bank: &Bank, hash: &str) -> Result<Option<Value>> {
     let record = bank.rpc("eth_getTransactionReceipt", json!([hash]))?;
     if record.is_null() {
         return Ok(None);

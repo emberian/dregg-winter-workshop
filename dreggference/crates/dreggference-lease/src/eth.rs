@@ -24,11 +24,13 @@ use std::{
 
 mod collection;
 mod service;
+mod statement;
 #[cfg(test)]
 mod tests;
 mod transaction;
 pub use collection::{collect, export_claim, relay, select_only, settled, Settlement};
 pub use service::{collect_service, service_capacity, stage_service};
+pub use statement::{statement, Statement};
 pub use transaction::{address, recover_message, sign_message, sign_transaction};
 
 pub type Word = [u8; 32];
@@ -419,6 +421,21 @@ impl Bank {
         unhex(text(&ret)?)
     }
 
+    fn code_at(&self, at: &str) -> Result<()> {
+        for (addr, expected) in [
+            (self.contract, self.code_hash),
+            (self.p12, fixed(&format!("0x{P12}"))?),
+        ] {
+            let code = self.rpc("eth_getCode", json!([encode(&addr), at]))?;
+            let raw = unhex(text(&code)?)?;
+            ensure!(
+                !raw.is_empty() && keccak(&raw) == expected,
+                "runtime hash mismatch"
+            );
+        }
+        Ok(())
+    }
+
     pub fn pin(&self) -> Result<(u64, u64)> {
         ensure!(
             matches!(self.chain, CHAIN | SEPOLIA)
@@ -429,17 +446,7 @@ impl Bank {
                         .contains("anvil")),
             "wrong chain"
         );
-        for (addr, expected) in [
-            (self.contract, self.code_hash),
-            (self.p12, fixed(&format!("0x{P12}"))?),
-        ] {
-            let code = self.rpc("eth_getCode", json!([encode(&addr), self.safe()]))?;
-            let raw = unhex(text(&code)?)?;
-            ensure!(
-                !raw.is_empty() && keccak(&raw) == expected,
-                "runtime hash mismatch"
-            );
-        }
+        self.code_at(self.safe())?;
         for (name, val) in [
             ("worker()", pad(&self.worker)),
             ("workerOwner()", self.owner),

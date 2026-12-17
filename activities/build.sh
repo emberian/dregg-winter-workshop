@@ -23,9 +23,12 @@ leanc "$v" -O1 -o "$out/activity" "${objects[@]}"
 "$out/activity" report
 "$out/activity" paths > "$out/paths"
 if [[ ${1:-} != --write ]]; then cmp "$target" "$out/program/generated.rs"; fi
-for m in Safety Recovery Handoff Conditional; do lean "$v" -j2 -o "$out/$m.olean" "$m.lean"; done
+for m in Safety Recovery Handoff Conditional ChargedLease Statement; do lean "$v" -j2 -o "$out/$m.olean" "$m.lean"; done
 lean "$v" -j2 Audit.lean
 lean "$v" -j2 ConditionalAudit.lean
+lean "$v" -j2 ChargedLeaseAudit.lean
+lean "$v" -j2 LeaseArguments.lean
+lean "$v" -j2 StatementAudit.lean
 cp "$src/program.rs" "$out/"
 (
   export CARGO_MANIFEST_DIR="$(cd "$src/.." && pwd)"

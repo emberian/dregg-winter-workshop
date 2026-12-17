@@ -6,6 +6,10 @@ defaultTargets = ["ActivityAudit"]
 name = "dsig"
 path = "../dsig-v2/lean"
 
+[[require]]
+name = "panzk"
+path = "../panzk/lean"
+
 [[lean_lib]]
 name = "RecoveryInputs"
 srcDir = "../docs/notes"
@@ -13,8 +17,8 @@ roots = ["ExitLiquidity", "RecoveryRights"]
 
 [[lean_lib]]
 name = "ActivityAudit"
-roots = ["Core", "Native", "Lease", "Delivery", "Handoff", "Safety", "Projection", "Recovery", "Resources", "Conditional", "Main", "Audit", "ConditionalAudit"]
+roots = ["Core", "Native", "Lease", "Delivery", "Handoff", "Safety", "Projection", "Recovery", "Resources", "Conditional", "Main", "Audit", "ConditionalAudit", "ChargedLease", "ChargedLeaseAudit", "LeaseArguments", "ChargedProjection", "Statement", "StatementAudit"]
 
 [[lean_exe]]
 name = "lease-decision"
-root = "Conditional"
+root = "LeaseDecision"

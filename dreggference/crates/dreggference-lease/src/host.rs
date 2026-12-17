@@ -2,6 +2,7 @@
 //! Native effect boundary for the proof-checked conditional lease policy.
 //! One non-forking operator root per deployment. Capture is untrusted.
 //! Account, mandate, verifier pins and the durable decision survive restart.
+mod personal;
 use crate::{
     authority::{self, Mandate, Observation},
     capture::{Reply, Request},
@@ -9,6 +10,7 @@ use crate::{
     eth::{self, Bank, Lease, Settlement, Word},
 };
 use anyhow::{bail, ensure, Context, Result};
+pub use personal::{inspect, reconcile, suspend};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -183,6 +185,7 @@ pub fn unconditional(root: &Path, ch: &Word) -> Result<Permit> {
 
 struct Evidence {
     pins: Pins,
+    receipt_id: Word,
     query: Request,
     reply: Reply,
     observation: Observation,
@@ -262,6 +265,9 @@ impl Evidence {
         authority::check(m, &query, &reply, &observation, at)?;
         let qa = query.qauth()?;
         let observed = observation.observed;
+        let receipt = hex::decode(&reply.receipt_wire_hex)?;
+        ensure!(receipt.len() == 4135, "wrong receipt size");
+        let id = digest(&[b"DRGCHN/SRCPT/v2".as_slice(), &receipt[..289]].concat());
         // Conditional.archive_replay. Hash the entire typed input, including
         // signatures and current checker policy. The mandate covers the
         // registered model, original lease, request, prefix and deadline.
@@ -286,6 +292,7 @@ impl Evidence {
                 "archive or checker differs from committed decision"
             );
             return Ok(Self {
+                receipt_id: id,
                 pins,
                 query,
                 reply,
@@ -329,9 +336,6 @@ impl Evidence {
             Duration::from_secs(30),
         )?;
         let response = digest(&reply.response()?);
-        let receipt = hex::decode(&reply.receipt_wire_hex)?;
-        ensure!(receipt.len() == 4135, "wrong receipt size");
-        let id = digest(&[b"DRGCHN/SRCPT/v2".as_slice(), &receipt[..289]].concat());
         ensure!(
             report["valid"] == true
                 && report["response_sha256"] == hex::encode(response)
@@ -345,6 +349,7 @@ impl Evidence {
             "verifier checked a different request"
         );
         Ok(Self {
+            receipt_id: id,
             pins,
             query,
             reply,
@@ -354,11 +359,17 @@ impl Evidence {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Until {
+    Decision,
+    OneEffect,
+    Receipt,
+}
 fn resume(
     root: &Path,
     custody: &Path,
     source: Option<Source<'_>>,
-    stop_after_commit: bool,
+    until: Until,
 ) -> Result<Option<Settlement>> {
     let ch = channel(custody)?;
     let dir = worker(root, &ch);
@@ -403,7 +414,8 @@ fn resume(
     // grant, lease and decision on every transition, including after a
     // slow arithmetic check. No saved PC or old clock reading can authorize
     // a new release.
-    for _ in 0..4 {
+    // Choose, park, meter, deliver, collect. Restart from persistent facts.
+    for _ in 0..5 {
         let (timestamp, _) = bank.pin()?;
         let lease = bank.lease(&ch)?;
         let again = pinned(&lease)?;
@@ -416,6 +428,17 @@ fn resume(
             ensure!(w.mandate == m.id(), "different mandate at restart");
         }
         let observed = credit(&dir, &ch)?;
+        let account = evidence
+            .as_ref()
+            .map(|e| -> Result<_> {
+                let account = personal::Account::open(&bank, &dir, custody, &m)?;
+                account.verify_receipt(&e.receipt_id)?;
+                Ok(account)
+            })
+            .transpose()?;
+        let binding = account
+            .as_ref()
+            .map_or_else(personal::absent, |a| a.bind(false));
         let action = evaluate(
             &m,
             &lease,
@@ -423,12 +446,15 @@ fn resume(
             observed,
             winner.map(|w| w.choice),
             evidence.as_ref().map(|ev| &ev.proof),
+            &binding,
         )?;
-        if stop_after_commit && winner.is_some() {
+        if until == Until::Decision && winner.is_some() {
             ensure!(
                 matches!(
                     action,
-                    Next::Deliver
+                    Next::Park
+                        | Next::Charge
+                        | Next::Deliver
                         | Next::Collect
                         | Next::Receipt
                         | Next::Prior
@@ -439,6 +465,19 @@ fn resume(
             return Ok(None);
         }
         match action {
+            Next::Ack => bail!("unexpected dispatch permission during recovery"),
+            Next::Park | Next::Charge => {
+                let a = account.context("missing Bushel checkpoint")?;
+                let e = evidence.as_ref().context("missing verified reply")?;
+                if action == Next::Park {
+                    a.park(custody, e.proof.result)?;
+                } else {
+                    a.charge()?;
+                }
+                if until == Until::OneEffect {
+                    return Ok(None);
+                }
+            }
             Next::Refuse => bail!("ineligible lease or evidence"),
             Next::Wait => bail!("outstanding decision"),
             Next::Commit(c) => {
@@ -468,7 +507,8 @@ fn resume(
                         (stamp, now()?),
                         observed,
                         None,
-                        evidence.as_ref().map(|ev| &ev.proof)
+                        evidence.as_ref().map(|ev| &ev.proof),
+                        &binding,
                     )? == action,
                     "deadline crossed"
                 );
@@ -480,7 +520,7 @@ fn resume(
                         choice: c,
                     },
                 )?;
-                if stop_after_commit {
+                if until != Until::Receipt {
                     return Ok(None);
                 }
             }
@@ -512,6 +552,9 @@ fn resume(
                 permit.check(&ch, m.tick, &wire)?;
                 if action == Next::Deliver {
                     eth::deliver_verified(&bank, &dir, &ch, &wire, &permit)?;
+                    if until == Until::OneEffect {
+                        return Ok(None);
+                    }
                 } else {
                     return eth::collect(&bank, root, &ch, &permit)?
                         .context("no payment")
@@ -524,6 +567,9 @@ fn resume(
 }
 
 pub enum Operation<'a> {
+    Advance {
+        custody: &'a Path,
+    },
     Recover {
         custody: &'a Path,
     },
@@ -543,8 +589,8 @@ pub enum Operation<'a> {
     },
 }
 
-/// Serialize competing settlement and lapse attempts. A decision-only
-/// success returns None. Every other success requires an actual receipt.
+/// Serialize settlement and lapse per channel. Decision-only and bounded
+/// advances can return None. Final collection requires an actual receipt.
 pub fn execute(root: &Path, action: Operation<'_>) -> Result<Option<Settlement>> {
     ensure!(
         root.is_dir() && root.metadata()?.mode() & 0o077 == 0,
@@ -564,18 +610,26 @@ pub fn execute(root: &Path, action: Operation<'_>) -> Result<Option<Settlement>>
                 capture,
                 replay: Some((model, verifier)),
             }),
-            decide_only,
+            if decide_only {
+                Until::Decision
+            } else {
+                Until::Receipt
+            },
         ),
-        Operation::Recover { custody } => resume(
+        Operation::Recover { custody } | Operation::Advance { custody } => resume(
             root,
             custody,
             Some(Source {
                 capture: custody,
                 replay: None,
             }),
-            false,
+            if matches!(action, Operation::Advance { .. }) {
+                Until::OneEffect
+            } else {
+                Until::Receipt
+            },
         ),
-        Operation::Select { channel } => resume(root, Path::new(channel), None, false),
+        Operation::Select { channel } => resume(root, Path::new(channel), None, Until::Receipt),
         Operation::Relay { package, hash } => {
             eth::relay(&Bank::open(root)?, package, &hash).map(Some)
         }

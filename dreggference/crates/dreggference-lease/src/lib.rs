@@ -8,4 +8,4 @@ mod decision;
 pub mod eth;
 mod host;
 pub mod program;
-pub use host::{execute, setup, unconditional, Operation, Permit};
+pub use host::{execute, inspect, reconcile, setup, suspend, unconditional, Operation, Permit};

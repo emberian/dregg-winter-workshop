@@ -406,10 +406,11 @@ impl Order {
 
     pub fn refund(&self, chain: &Chain, bank: &Bank) -> Result<()> {
         let data = [&keccak(b"refund(bytes32)")[..4], &self.channel].concat();
-        let before = chain.balance(address(&self.payer_key)?)?;
+        let payer = bank.lease(&self.channel)?.payer;
+        let before = chain.balance(payer)?;
         chain.send(Some(self.contract), &data)?;
         let lease: Lease = bank.lease(&self.channel)?;
-        let returned = chain.balance(address(&self.payer_key)?)? - before;
+        let returned = chain.balance(payer)? - before;
         ensure!(
             lease.refunded
                 && chain.balance(self.contract)? == 0
