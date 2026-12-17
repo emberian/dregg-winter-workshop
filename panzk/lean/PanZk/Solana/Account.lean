@@ -104,9 +104,12 @@ structure Change where
   new : Option Account
   deriving DecidableEq, Repr
 
+/-- A well-formed change: a 32-byte address and live accounts on both sides. A read is a change
+with `old = new`: a leaf that reads an account it does not write puts it in its effect that way,
+so `run` checks what it read against the bank and writes nothing, and it adds nothing to the
+lattice. A bank's table holds only real changes (`Table.Ok.changed`). -/
 structure Change.WF (c : Change) : Prop where
   key : c.key.length = 32
-  changed : c.old ≠ c.new
   old : ∀ a, c.old = some a → a.WF
   new : ∀ a, c.new = some a → a.WF
 

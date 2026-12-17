@@ -430,10 +430,6 @@ theorem relation_effect {s x t : List Word} (rel : Relation transferStep ports s
       T (o + 9) ≠ S (o + 9) → (change (ports.stateIn.map w) (ports.stateOut.map w) o).WF :=
     fun {o} img fr moved => {
       key := by simp [change, imageKey, wordsBytes_length]
-      changed := by
-        intro eq
-        simp only [change, Option.some.injEq] at eq
-        exact moved (balance_of_data (congrArg Account.data eq)).symm
       old := fun a ha => by
         simp only [change, Option.some.injEq] at ha
         exact ha ▸ img.wf
