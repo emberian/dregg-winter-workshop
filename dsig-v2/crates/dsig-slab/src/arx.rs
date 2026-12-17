@@ -28,6 +28,11 @@
 //! would be `32,768 + 32,768`) and for a program with products, whose multiplier rows name words
 //! of one segment.
 //!
+//! **Parts.** An [`ArxCo`] holds its instances in parts of distinct powers of two, largest first
+//! (the binary digits of its instance count; [`ArxCo::capacity`] rounds a count up to one with at
+//! most four parts, 6,076 runs to `4,096 + 2,048`), each part with its own sub-slot segments. The
+//! parts share every step below: one zerocheck, one transpose, one positions sum-check.
+//!
 //! # The checks
 //!
 //! Constraint `k` (one per advised op in op order, then one per output) is a bitwise relation
@@ -47,9 +52,13 @@
 //! the operand words into rows `k + K g` (`K = 2^k_vars` constraints per group; a group is one
 //! instance for `w = 64` and two instances side by side, in the low and high halves, for
 //! `w = 32`), and runs the shared Binius64-style zerocheck ([`crate::word_ops::prove_mixed_zerocheck_in`])
-//! over `(bit, row)`. It ends at a point `(r_j, r_k, r_g)` with claimed `A~, B~, C~`; the instance
-//! point `r_i` is `r_g` (with the half bit `r_j[5]` below it when `w = 32`) and the bit point
-//! `r_b` the low `log2 w` coordinates of `r_j`.
+//! over `(bit, row)`, one region per part: a smaller part's rows are zero beyond its own groups,
+//! and the regions are weighed by the powers of a challenge `alpha`. It ends at a point
+//! `(r_j, r_k, r_g)` with each part's claimed `A~, B~, C~` at its prefix of the point; the instance
+//! point `r_i` is `r_g` (with the half bit `r_j[5]` below it when `w = 32`), a part of `2^l`
+//! instances having the instance point `r_i[..l]`, and the bit point `r_b` the low `log2 w`
+//! coordinates of `r_j`. The verifier's final check weighs part `p`'s `A~ B~ + C~` by `alpha^p`
+//! and `prod_j (1 + r_j)` over the variables of the point beyond the part's own.
 //!
 //! **The transpose.** With `gamma`, `A~ + gamma B~ + gamma^2 C~` is
 //! `sum_pos W[pos] X~(r_i, pos) + const`, `X` the segment and `W` the weights
@@ -70,11 +79,16 @@
 //! `W_A~(rho) v_A + W_B~(rho[..sb]) z^2 v_B`, `z = prod_{j >= sb} (1 + rho_j)`, from its own `W`
 //! (both zero-extended factors carry `z`: the sumcheck's final claim is the product of their
 //! extensions). Without
-//! a sub-slot B this is one product `W X~` and one claim.
+//! a sub-slot B this is one product `W X~` and one claim. With several parts, `W` is the same for
+//! all of them (it depends on `r_b`, `r_k` and `gamma` only), so the sum-check runs once on
+//! `X = sum_p gamma^(3p) X_p(r_i[..l_p], .)`, part `p`'s sides being weighed by
+//! `gamma^(3p), gamma^(3p+1), gamma^(3p+2)`; the prover sends every part's one or two values and
+//! the verifier checks the final claim against their sum weighed the same way.
 //!
-//! Soundness: the zerocheck's (`3 (6 + k_vars + g_vars)` over `|E| = 2^320`), the batching
-//! (`2`), the positions sumcheck's (`2 sa`). Hiding: one product of hidden values (`A~ B~`),
-//! everything else linear, the one or two values included ([`crate::hidden`]).
+//! Soundness: the zerocheck's (`3 (6 + k_vars + g_vars)` over `|E| = 2^320`, plus the parts less
+//! one for `alpha`), the batching (`3 parts - 1`), the positions sumcheck's (`2 sa`). Hiding: one
+//! product of hidden values (`A~ B~`) per part, everything else linear, the values included
+//! ([`crate::hidden`]).
 //!
 //! # Running it as a separate hash-only proof
 //!
@@ -141,7 +155,8 @@ impl ArxOp {
 pub enum ArxError {
     /// The bytes are not a well-formed `ARXP` v1 program (Lean `Prog.WF` included).
     Malformed(&'static str),
-    /// Instances not a power of two (at least two when `w = 32`), or a segment of the wrong size.
+    /// Instances not a multiple of the instances per operand word (two when `w = 32`), parts that
+    /// are not the count's binary digits, or a segment missing or of the wrong size.
     InstanceCount,
     ProofShape,
     /// The zerocheck does not end at `eq * (A B + C)`: some AND relation fails.
@@ -695,13 +710,24 @@ impl ArxProgram {
     }
 }
 
-/// `instances` (a power of two, at least two when `w = 32`) runs of one program: sub-slot A of
-/// every instance in segment `seg`, sub-slot B (when the program's slot is split) in `seg_b`.
-#[derive(Clone, Copy, Debug)]
-pub struct ArxCo<'a> {
-    pub program: &'a ArxProgram,
+/// One part of an [`ArxCo`]: a power of two of instances, sub-slot A of each in segment `seg`
+/// and sub-slot B (when the program's slot is split) in `seg_b`. `first` is the part's first
+/// instance among the coprocessor's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ArxPart {
     pub seg: SegId,
     pub seg_b: Option<SegId>,
+    pub first: usize,
+    pub instances: usize,
+}
+
+/// `instances` runs of one program in parts of distinct powers of two, largest first: the binary
+/// digits of `instances`, a multiple of the instances per 64-bit operand word (two when `w = 32`).
+/// [`ArxCo::capacity`] rounds a count up to one with at most four parts.
+#[derive(Clone, Debug)]
+pub struct ArxCo<'a> {
+    pub program: &'a ArxProgram,
+    pub parts: Vec<ArxPart>,
     pub instances: usize,
 }
 
@@ -709,9 +735,10 @@ pub struct ArxCo<'a> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ArxProof {
     pub outer: Vec<Vec<BinExt>>,
-    pub finals: [BinExt; 3],
+    /// `(A~, B~, C~)` of each part at its prefix of the zerocheck point.
+    pub finals: Vec<[BinExt; 3]>,
     pub positions: Vec<Vec<BinExt>>,
-    /// `X_A~(r_i, rho)`, then `X_B~(r_i, rho[..sb])` when the slot is split.
+    /// Per part `X_A~(r_i, rho)`, then `X_B~(r_i, rho[..sb])` when the slot is split.
     pub values: Vec<BinExt>,
 }
 
@@ -719,7 +746,10 @@ impl ArxProof {
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut w = Writer::new();
         w.rounds(&self.outer);
-        w.exts(&self.finals);
+        w.count(self.finals.len());
+        for f in &self.finals {
+            w.exts(f);
+        }
         w.rounds(&self.positions);
         w.count(self.values.len());
         w.exts(&self.values);
@@ -729,15 +759,19 @@ impl ArxProof {
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
         let mut r = Reader::new(bytes);
         let outer = r.rounds()?;
-        let f = r.exts(3)?;
+        let parts = r.count()?;
+        if !(1..=usize::BITS as usize).contains(&parts) {
+            return None;
+        }
+        let finals = (0..parts).map(|_| r.exts(3).map(|f| [f[0], f[1], f[2]])).collect::<Option<Vec<_>>>()?;
         let positions = r.rounds()?;
         let n = r.count()?;
-        if !(1..=2).contains(&n) {
+        if n != parts && n != 2 * parts {
             return None;
         }
         let values = r.exts(n)?;
         r.finish()?;
-        Some(Self { outer, finals: [f[0], f[1], f[2]], positions, values })
+        Some(Self { outer, finals, positions, values })
     }
 
     /// Field elements carried.
@@ -745,94 +779,150 @@ impl ArxProof {
         if !self.outer.iter().all(|m| m.len() == 3) || !self.positions.iter().all(|m| m.len() == 2) {
             return None;
         }
-        Some(3 * self.outer.len() + 3 + 2 * self.positions.len() + self.values.len())
+        Some(3 * self.outer.len() + 3 * self.finals.len() + 2 * self.positions.len() + self.values.len())
     }
 }
 
 impl<'a> ArxCo<'a> {
-    /// `seg_b` is given exactly when the program's slot is split ([`ArxProgram::sub_slots`]).
-    pub fn new(program: &'a ArxProgram, seg: SegId, seg_b: Option<SegId>, instances: usize) -> Result<Self, ArxError> {
-        let co = Self { program, seg, seg_b, instances };
+    /// The instances of an [`ArxCo`] that holds `count` runs: `count` rounded up to a multiple of
+    /// an eighth of its leading power of two (and of the instances per operand word), so at most
+    /// four parts and at most an eighth more than `count`. 6,076 runs are `4,096 + 2,048`.
+    pub fn capacity(program: &ArxProgram, count: usize) -> usize {
+        let min = program.per_word();
+        let n = count.max(1).next_multiple_of(min);
+        let top = n.ilog2() as usize;
+        n.next_multiple_of((1usize << top.saturating_sub(3)).max(min))
+    }
+
+    /// The part sizes of `instances`: its binary digits, largest first.
+    fn part_sizes(instances: usize) -> impl Iterator<Item = usize> {
+        (0..usize::BITS as usize).rev().map(|j| 1usize << j).filter(move |p| instances & p != 0)
+    }
+
+    /// `segs` are the sub-slot segments of each part, largest part first; a part's sub-slot B is
+    /// given exactly when the program's slot is split ([`ArxProgram::sub_slots`]).
+    pub fn new(program: &'a ArxProgram, segs: &[(SegId, Option<SegId>)], instances: usize) -> Result<Self, ArxError> {
+        let mut first = 0;
+        let parts = Self::part_sizes(instances)
+            .zip(segs)
+            .map(|(n, &(seg, seg_b))| {
+                first += n;
+                ArxPart { seg, seg_b, first: first - n, instances: n }
+            })
+            .collect();
+        let co = Self { program, parts, instances };
+        if segs.len() != instances.count_ones() as usize {
+            return Err(ArxError::InstanceCount);
+        }
         co.shape()?;
         Ok(co)
     }
 
-    /// The segments of `instances` runs named under `name`: `name` for sub-slot A and `{name}_b`
-    /// for sub-slot B when the slot is split, as `(name, vars)` for [`Layout::new`].
+    /// The segment names of part `p` under `name`: `name` and `{name}_b` for the largest part,
+    /// `{name}_p{p}` and `{name}_p{p}_b` for the others.
+    fn part_names(name: &str, p: usize) -> (String, String) {
+        let a = if p == 0 { name.to_string() } else { format!("{name}_p{p}") };
+        let b = format!("{a}_b");
+        (a, b)
+    }
+
+    /// The segments of `instances` runs named under `name`, as `(name, vars)` for
+    /// [`Layout::new`]: per part (largest first; [`ArxCo::part_names`]) sub-slot A and, when the
+    /// slot is split, sub-slot B.
     pub fn segments(program: &ArxProgram, name: &str, instances: usize) -> Vec<(String, usize)> {
-        let log_n = instances.trailing_zeros() as usize;
         let (sa, sb) = program.sub_slots();
-        let mut out = vec![(name.to_string(), sa + log_n)];
-        if let Some(sb) = sb {
-            out.push((format!("{name}_b"), sb + log_n));
+        let mut out = Vec::new();
+        for (p, n) in Self::part_sizes(instances).enumerate() {
+            let log_n = n.trailing_zeros() as usize;
+            let (a, b) = Self::part_names(name, p);
+            out.push((a, sa + log_n));
+            if let Some(sb) = sb {
+                out.push((b, sb + log_n));
+            }
         }
         out
     }
 
     /// The coprocessor on the segments [`ArxCo::segments`] named under `name` in `layout`.
     pub fn in_layout(program: &'a ArxProgram, layout: &Layout, name: &str, instances: usize) -> Result<Self, ArxError> {
-        let seg = layout.id(name).ok_or(ArxError::InstanceCount)?;
-        let seg_b = match program.sub_slots().1 {
-            Some(_) => Some(layout.id(&format!("{name}_b")).ok_or(ArxError::InstanceCount)?),
-            None => None,
-        };
-        Self::new(program, seg, seg_b, instances)
+        let mut segs = Vec::new();
+        for p in 0..instances.count_ones() as usize {
+            let (a, b) = Self::part_names(name, p);
+            let seg = layout.id(&a).ok_or(ArxError::InstanceCount)?;
+            let seg_b = match program.sub_slots().1 {
+                Some(_) => Some(layout.id(&b).ok_or(ArxError::InstanceCount)?),
+                None => None,
+            };
+            segs.push((seg, seg_b));
+        }
+        Self::new(program, &segs, instances)
     }
 
     fn shape(&self) -> Result<(), ArxError> {
         let min = self.program.per_word();
-        if !self.instances.is_power_of_two() || self.instances < min || self.seg_b.is_some() != self.program.sub.1.is_some() {
-            return Err(ArxError::InstanceCount);
-        }
-        Ok(())
+        let split = self.program.sub.1.is_some();
+        let ok = self.instances >= min
+            && self.instances.is_multiple_of(min)
+            && Self::part_sizes(self.instances).eq(self.parts.iter().map(|p| p.instances))
+            && self.parts.iter().all(|p| p.seg_b.is_some() == split);
+        if ok { Ok(()) } else { Err(ArxError::InstanceCount) }
     }
 
     fn check_layout(&self, layout: &Layout) -> Result<(), ArxError> {
         self.shape()?;
-        let fits = |seg: SegId, vars: usize| layout.segments().get(seg.0).is_some_and(|s| s.vars == vars + self.log_instances());
         let (sa, sb) = self.program.sub;
-        if fits(self.seg, sa) && self.seg_b.zip(sb).is_none_or(|(seg, sb)| fits(seg, sb)) {
-            Ok(())
-        } else {
-            Err(ArxError::InstanceCount)
-        }
+        let ok = self.parts.iter().all(|p| {
+            let log_n = p.instances.trailing_zeros() as usize;
+            let fits = |seg: SegId, vars: usize| layout.segments().get(seg.0).is_some_and(|s| s.vars == vars + log_n);
+            fits(p.seg, sa) && p.seg_b.zip(sb).is_none_or(|(seg, sb)| fits(seg, sb))
+        });
+        if ok { Ok(()) } else { Err(ArxError::InstanceCount) }
     }
 
+    /// Instance variables of the largest part.
     fn log_instances(&self) -> usize {
-        self.instances.trailing_zeros() as usize
+        self.parts[0].instances.trailing_zeros() as usize
     }
 
-    /// Row variables of the zerocheck: constraints, then groups.
+    /// Row variables of the zerocheck: constraints, then the largest part's groups.
     fn row_vars(&self) -> usize {
         self.program.k_vars() + self.log_instances() - (self.program.per_word() - 1)
     }
 
-    /// Where bit `b` of slot word `word` lives: the segment, its sub-slot's variables and the bit
-    /// within the sub-slot.
-    fn locate(&self, word: usize, b: usize) -> (SegId, usize, usize) {
+    /// The part holding instance `i`.
+    fn part_of(&self, i: usize) -> &ArxPart {
+        self.parts.iter().find(|p| i < p.first + p.instances).expect("an instance of the coprocessor")
+    }
+
+    /// Where bit `b` of slot word `word` lives in `part`: the segment, its sub-slot's variables
+    /// and the bit within the sub-slot.
+    fn locate(&self, part: &ArxPart, word: usize, b: usize) -> (SegId, usize, usize) {
         let bit = word * self.program.width + b;
         let (sa, sb) = self.program.sub;
-        match (self.seg_b, sb) {
+        match (part.seg_b, sb) {
             (Some(seg_b), Some(sb)) if bit >= 1 << sa => (seg_b, sb, bit - (1 << sa)),
-            _ => (self.seg, sa, bit),
+            _ => (part.seg, sa, bit),
         }
     }
 
     /// Table position of bit `b` of slot word `word` (inputs, then advice, then outputs) of
     /// instance `i`.
     pub fn word_position(&self, layout: &Layout, i: usize, word: usize, b: usize) -> usize {
-        let (seg, sv, bit) = self.locate(word, b);
-        layout.position(seg, (i << sv) | bit)
+        let part = self.part_of(i);
+        let (seg, sv, bit) = self.locate(part, word, b);
+        layout.position(seg, ((i - part.first) << sv) | bit)
     }
 
-    /// The table point at which the table's extension is slot word `word` of the instances, its
-    /// bit at `bit_point` (`log2 w` coordinates) and its instance at `instance_point` (one
-    /// coordinate per instance variable): for a Boolean point, bit `b` of word `word` of instance
-    /// `i`, the bit at [`ArxCo::word_position`].
+    /// The table point at which the table's extension is slot word `word` of the instances of a
+    /// one-part coprocessor (a power of two of instances), its bit at `bit_point` (`log2 w`
+    /// coordinates) and its instance at `instance_point` (one coordinate per instance variable):
+    /// for a Boolean point, bit `b` of word `word` of instance `i`, the bit at
+    /// [`ArxCo::word_position`].
     pub fn word_point(&self, layout: &Layout, word: usize, bit_point: &[BinExt], instance_point: &[BinExt]) -> Vec<BinExt> {
         let lw = self.program.width.trailing_zeros() as usize;
+        assert!(self.parts.len() == 1, "one part");
         assert!(bit_point.len() == lw && instance_point.len() == self.log_instances(), "one coordinate per variable");
-        let (seg, sv, bit) = self.locate(word, 0);
+        let (seg, sv, bit) = self.locate(&self.parts[0], word, 0);
         let mut z = bit_point.to_vec();
         z.extend((lw..sv).map(|j| BinExt::from_bit((bit >> j) & 1 == 1)));
         z.extend_from_slice(instance_point);
@@ -844,8 +934,8 @@ impl<'a> ArxCo<'a> {
         self.program.inputs + self.program.advice + q
     }
 
-    /// The multiplier rows of every instance, as 64-bit word indices of this coprocessor's
-    /// segment (instance `x`'s slot words start at word `x * 2^(slot_vars - 6)`), for
+    /// The multiplier rows of every instance of a one-part coprocessor, as 64-bit word indices of
+    /// its segment (instance `x`'s slot words start at word `x * 2^(slot_vars - 6)`), for
     /// `IntMulCo::new(layout, seg, mask, MulShape::WORD, rows)`. Empty for a program without
     /// products; products exist only for `w = 64`, whose slot words are whole segment words, and a
     /// program with products keeps its slot in one segment ([`ArxProgram::sub_slots`]).
@@ -854,7 +944,7 @@ impl<'a> ArxCo<'a> {
         if pairs.is_empty() {
             return Vec::new();
         }
-        debug_assert!(self.seg_b.is_none());
+        assert!(self.parts.len() == 1 && self.parts[0].seg_b.is_none(), "one part in one segment");
         let stride = 1usize << (self.program.sub.0 - 6);
         let mut rows = Vec::with_capacity(self.instances * pairs.len() * 4);
         for x in 0..self.instances {
@@ -865,20 +955,23 @@ impl<'a> ArxCo<'a> {
         rows
     }
 
-    /// The multiplier's strided form of [`Self::mul_rows`]: the template (every product pair's
-    /// `[x, y, lo, hi]` slot words, in op order), the stride in segment words and the count, for
-    /// `IntMulCo::strided(layout, seg, mask, MulShape::WORD.into(), template, 0, stride, count)`;
-    /// the verifier then evaluates the gather in closed form. `None` without products.
-    pub fn mul_template(&self) -> Option<(Vec<u32>, u64, usize)> {
+    /// The multiplier's strided form of the product rows, one per part: the part's segment, the
+    /// template (every product pair's `[x, y, lo, hi]` slot words, in op order), the stride in
+    /// segment words and the count, for `IntMulCo::strided(layout, seg, mask,
+    /// MulShape::WORD.into(), template, 0, stride, count)` on a mask segment of its own; the
+    /// verifier then evaluates the gather in closed form. Empty without products.
+    pub fn mul_templates(&self) -> Vec<(SegId, Vec<u32>, u64, usize)> {
         let pairs = self.program.mul_pairs();
         if pairs.is_empty() {
-            return None;
+            return Vec::new();
         }
-        let template = pairs.iter().flat_map(|row| row.iter().map(|&k| k as u32)).collect();
-        Some((template, 1u64 << (self.program.sub.0 - 6), self.instances))
+        let template: Vec<u32> = pairs.iter().flat_map(|row| row.iter().map(|&k| k as u32)).collect();
+        let stride = 1u64 << (self.program.sub.0 - 6);
+        self.parts.iter().map(|p| (p.seg, template.clone(), stride, p.instances)).collect()
     }
 
-    /// The committed words of instance `i` from the bits of sub-slot segments `a` and `b`.
+    /// The committed words of instance `i` of a part from the bits of its sub-slot segments `a`
+    /// and `b`.
     fn read_slot(&self, a: &[u64], b: &[u64], i: usize) -> Vec<u64> {
         let w = self.program.width;
         let (sa, sb) = self.program.sub;
@@ -914,18 +1007,30 @@ impl<'a> ArxCo<'a> {
         }
     }
 
-    fn bind(&self, layout: &Layout, h: &mut PublicHeader<'_>) -> Result<Vec<BinExt>, ArxError> {
+    /// The zerocheck's point `tau` and the scalar `alpha` whose powers weigh the parts.
+    fn bind(&self, layout: &Layout, h: &mut PublicHeader<'_>) -> Result<(Vec<BinExt>, BinExt), ArxError> {
         self.check_layout(layout)?;
         h.absorb_header(LABEL_PROGRAM, self.program.bytes());
-        h.absorb_small(LABEL_PARAMS, &[self.program.width as u8, self.log_instances() as u8]);
-        h.absorb_word(LABEL_PARAMS, self.seg.0 as u64);
-        if let Some(seg_b) = self.seg_b {
-            h.absorb_word(LABEL_PARAMS, seg_b.0 as u64);
+        h.absorb_small(LABEL_PARAMS, &[self.program.width as u8, self.parts.len() as u8]);
+        h.absorb_word(LABEL_PARAMS, self.instances as u64);
+        for p in &self.parts {
+            h.absorb_word(LABEL_PARAMS, p.seg.0 as u64);
+            if let Some(seg_b) = p.seg_b {
+                h.absorb_word(LABEL_PARAMS, seg_b.0 as u64);
+            }
         }
-        Ok(h.draw_challenges(BIT_VARS + self.row_vars()))
+        let mut tau = h.draw_challenges(BIT_VARS + self.row_vars() + 1);
+        let alpha = tau.pop().expect("one challenge at least");
+        Ok((tau, alpha))
     }
 
-    /// `(r_b, r_k, r_i)` from the zerocheck point.
+    /// Variables of a part's region of the zerocheck: bits, constraints, the part's groups.
+    fn region_vars(&self, part: &ArxPart) -> usize {
+        BIT_VARS + self.program.k_vars() + part.instances.trailing_zeros() as usize - (self.program.per_word() - 1)
+    }
+
+    /// `(r_b, r_k, r_i)` from the zerocheck point, `r_i` the largest part's instance point; a
+    /// part of `2^l` instances has the instance point `r_i[..l]`.
     fn split_point(&self, r: &[BinExt]) -> (Vec<BinExt>, Vec<BinExt>, Vec<BinExt>) {
         let kv = self.program.k_vars();
         let r_j = &r[..BIT_VARS];
@@ -940,11 +1045,12 @@ impl<'a> ArxCo<'a> {
         }
     }
 
-    /// The operand words, rows `k + K g`, from sub-slot segments `sa` and `sb`.
-    fn operand_tables(&self, seg_a: &[u64], seg_b: &[u64]) -> [Vec<u64>; 3] {
+    /// The operand words of a part of `instances` runs, rows `k + K g`, from its sub-slot
+    /// segments.
+    fn operand_tables(&self, instances: usize, seg_a: &[u64], seg_b: &[u64]) -> [Vec<u64>; 3] {
         let p = self.program;
         let kp = 1usize << p.k_vars();
-        let groups = self.instances / p.per_word();
+        let groups = instances / p.per_word();
         let rows = kp * groups;
         let mut a = vec![0u64; rows];
         let mut b = vec![0u64; rows];
@@ -973,12 +1079,12 @@ impl<'a> ArxCo<'a> {
         [a, b, c]
     }
 
-    /// `X~(r_i, pos)` for every position of a sub-slot of `2^sv` bits: its segment folded at the
-    /// instance point.
+    /// `X~(r_i, pos)` for every position of a sub-slot of `2^sv` bits: a part's segment folded at
+    /// its instance point.
     fn fold_instances(&self, seg: &[u64], sv: usize, r_i: &[BinExt]) -> Vec<BinExt> {
         let slot_bits = 1usize << sv;
         let eq_i = eq_table(r_i);
-        let n = self.instances;
+        let n = eq_i.len();
         if sv < 6 {
             // A sub-slot smaller than a word: never for the hash programs; plain loop.
             let mut out = vec![BinExt::ZERO; slot_bits];
@@ -1039,16 +1145,36 @@ impl<'a> ArxCo<'a> {
         eq_table(r_b)
     }
 
-    /// The claims of the positions step: sub-slot A at `(rho, r_i)` and, when split, sub-slot B
-    /// at `(rho[..sb], r_i)`.
+    /// The claims of the positions step, per part: sub-slot A at `(rho, r_i)` and, when split,
+    /// sub-slot B at `(rho[..sb], r_i)`, `r_i` the part's prefix of the instance point.
     fn claims<V: Clone>(&self, layout: &Layout, rho: &[BinExt], r_i: &[BinExt], values: &[V]) -> Vec<(Vec<BinExt>, V)> {
-        let a: Vec<BinExt> = rho.iter().chain(r_i).copied().collect();
-        let mut out = vec![(layout.lift(self.seg, &a), values[0].clone())];
-        if let (Some(seg_b), Some(sb)) = (self.seg_b, self.program.sub.1) {
-            let b: Vec<BinExt> = rho[..sb].iter().chain(r_i).copied().collect();
-            out.push((layout.lift(seg_b, &b), values[1].clone()));
+        let per = 1 + self.program.sub.1.is_some() as usize;
+        let mut out = Vec::with_capacity(per * self.parts.len());
+        for (part, vals) in self.parts.iter().zip(values.chunks(per)) {
+            let r_i = &r_i[..part.instances.trailing_zeros() as usize];
+            let a: Vec<BinExt> = rho.iter().chain(r_i).copied().collect();
+            out.push((layout.lift(part.seg, &a), vals[0].clone()));
+            if let (Some(seg_b), Some(sb)) = (part.seg_b, self.program.sub.1) {
+                let b: Vec<BinExt> = rho[..sb].iter().chain(r_i).copied().collect();
+                out.push((layout.lift(seg_b, &b), vals[1].clone()));
+            }
         }
         out
+    }
+
+    /// The scalar of part `p` in the positions step: `gamma^(3p)`, so the parts' sides
+    /// `A~, B~, C~` are weighed by successive powers of `gamma`.
+    fn part_scalars(&self, gamma: BinExt) -> Vec<BinExt> {
+        let cube = gamma * gamma * gamma;
+        let mut s = BinExt::ONE;
+        self.parts
+            .iter()
+            .map(|_| {
+                let out = s;
+                s *= cube;
+                out
+            })
+            .collect()
     }
 
     /// `W_A~(rho)` and, when split, `W_B~(rho[..sb]) z^2` with `z = prod_{j >= sb} (1 + rho_j)`,
@@ -1094,50 +1220,71 @@ impl Coprocessor for ArxCo<'_> {
 
     fn hidden_shape(&self, _layout: &Layout) -> HiddenShape {
         let (sa, sb) = self.program.sub;
-        let values = 1 + sb.is_some() as usize;
-        HiddenShape { sends: 3 * (BIT_VARS + self.row_vars()) + 3 + 2 * sa + values, products: 1 }
+        let parts = self.parts.len();
+        let values = (1 + sb.is_some() as usize) * parts;
+        HiddenShape { sends: 3 * (BIT_VARS + self.row_vars()) + 3 * parts + 2 * sa + values, products: parts }
     }
 
     fn prove_in(&self, table: &Bits<'_>, _rng: &mut XofRng, tx: &mut Tx<'_>) -> Result<(ArxProof, Vec<Claim>), ArxError> {
-        let tau = tx.bind_public_header(|h| self.bind(table.layout, h))?;
-        let seg_a = table.segment(self.seg);
-        let seg_b = self.seg_b.map_or(&[][..], |s| table.segment(s));
-        let [a, b, c] = self.operand_tables(seg_a, seg_b);
-        let (outer, r, finals) = prove_mixed_zerocheck_in(&tau, BinExt::ONE, vec![[a, b, c]], Vec::new(), LABEL_OUTER, tx);
-        let sent = tx.send(LABEL_FINALS, &finals[0]);
+        let (tau, alpha) = tx.bind_public_header(|h| self.bind(table.layout, h))?;
+        let segs_a: Vec<&[u64]> = self.parts.iter().map(|p| table.segment(p.seg)).collect();
+        let segs_b: Vec<&[u64]> = self.parts.iter().map(|p| p.seg_b.map_or(&[][..], |s| table.segment(s))).collect();
+        let tables =
+            self.parts.iter().zip(segs_a.iter().zip(&segs_b)).map(|(p, (a, b))| self.operand_tables(p.instances, a, b)).collect();
+        let (outer, r, finals) = prove_mixed_zerocheck_in(&tau, alpha, tables, Vec::new(), LABEL_OUTER, tx);
+        let finals: Vec<[BinExt; 3]> =
+            finals.iter().map(|fin| tx.send(LABEL_FINALS, fin).try_into().expect("three finals sent")).collect();
         let gamma = tx.draw_challenge();
         let (r_b, r_k, r_i) = self.split_point(&r);
         let (mut ws, _) = self.program.slot_weights(&self.eq_b(&r_b), &eq_table(&r_k), gamma);
         let (sa, sb) = self.program.sub;
-        let xa = self.fold_instances(seg_a, sa, &r_i);
+        let scalars = self.part_scalars(gamma);
+        // Per part its sub-slots folded at its instance point, and their sum over the parts
+        // weighed by `scalars`: the one table the positions sum-check runs on.
+        let fold = |sv: usize, segs: &[&[u64]]| -> (Vec<Vec<BinExt>>, Vec<BinExt>) {
+            let each: Vec<Vec<BinExt>> = self
+                .parts
+                .iter()
+                .zip(segs)
+                .map(|(p, s)| self.fold_instances(s, sv, &r_i[..p.instances.trailing_zeros() as usize]))
+                .collect();
+            let mut sum = each[0].clone();
+            for (x, &s) in each.iter().zip(&scalars).skip(1) {
+                add_scaled(x, s, &mut sum);
+            }
+            (each, sum)
+        };
+        let (xa_each, xa) = fold(sa, &segs_a);
         let mut positions = Vec::with_capacity(sa);
-        let (rho, values) = match sb {
+        let (rho, values): (Vec<BinExt>, Vec<BinExt>) = match sb {
             None => {
                 ws.truncate(1 << sa);
-                let (rho, ends) = dsig_field::sumcheck::prove_product_with(vec![ws, xa], tx.rounds(LABEL_POSITIONS, &mut positions));
-                (rho, vec![ends[1]])
+                let (rho, _) = dsig_field::sumcheck::prove_product_with(vec![ws, xa], tx.rounds(LABEL_POSITIONS, &mut positions));
+                let eq_rho = eq_table(&rho);
+                let values = xa_each.iter().map(|x| dot(x, &eq_rho)).collect();
+                (rho, values)
             }
             // One sum-check over A's variables of `W_A X_A + W_B' X_B'`, B zero-extended from `sb`
             // to `sa` variables.
             Some(sb) => {
-                let xb = self.fold_instances(seg_b, sb, &r_i);
+                let (xb_each, mut xb) = fold(sb, &segs_b);
                 let mut wb = ws[1 << sa..(1 << sa) + (1 << sb)].to_vec();
                 wb.resize(1 << sa, BinExt::ZERO);
-                let mut xb_ext = xb.clone();
-                xb_ext.resize(1 << sa, BinExt::ZERO);
+                xb.resize(1 << sa, BinExt::ZERO);
                 ws.truncate(1 << sa);
-                let (rho, ends) = dsig_field::sumcheck::prove_multivariate_with(
-                    vec![ws, xa, wb, xb_ext],
+                let (rho, _) = dsig_field::sumcheck::prove_multivariate_with(
+                    vec![ws, xa, wb, xb],
                     2,
                     |t| t[0] * t[1] + t[2] * t[3],
                     tx.rounds(LABEL_POSITIONS, &mut positions),
                 );
-                let vb = dot(&xb, &eq_table(&rho[..sb]));
-                (rho, vec![ends[1], vb])
+                let (eq_a, eq_b) = (eq_table(&rho), eq_table(&rho[..sb]));
+                let values = xa_each.iter().zip(&xb_each).flat_map(|(a, b)| [dot(a, &eq_a), dot(b, &eq_b)]).collect();
+                (rho, values)
             }
         };
         let sent_values = tx.send(LABEL_VALUE, &values);
-        let proof = ArxProof { outer, finals: [sent[0], sent[1], sent[2]], positions, values: sent_values };
+        let proof = ArxProof { outer, finals, positions, values: sent_values };
         Ok((proof, self.claims(table.layout, &rho, &r_i, &values)))
     }
 
@@ -1148,28 +1295,47 @@ impl Coprocessor for ArxCo<'_> {
         a: &mut A,
         t: &mut BinTranscript,
     ) -> Result<Vec<(Vec<BinExt>, A::V)>, ArxError> {
-        let tau = self.bind(layout, &mut PublicHeader::new(t))?;
+        let (tau, alpha) = self.bind(layout, &mut PublicHeader::new(t))?;
         let vars = BIT_VARS + self.row_vars();
+        if proof.finals.len() != self.parts.len() {
+            return Err(ArxError::ProofShape);
+        }
         let (r, f_outer) = hidden::verify_rounds(a, t, LABEL_OUTER, A::V::from(BinExt::ZERO), &proof.outer, vars, 3)
             .ok_or(ArxError::ProofShape)?;
-        let fin = a.recv(t, LABEL_FINALS, &proof.finals);
-        let gate = a.mul(fin[0].clone(), fin[1].clone()) + fin[2].clone();
-        if !a.zero(f_outer + gate * eq_eval(&tau, &r)) {
+        // Part `p`'s region is zero beyond its own variables: its gate is weighed by `alpha^p`
+        // and `prod_{j >= region_vars} (1 + r_j)`.
+        let mut gates = A::V::from(BinExt::ZERO);
+        let mut fins = Vec::with_capacity(self.parts.len());
+        let mut weight = BinExt::ONE;
+        for (part, fin) in self.parts.iter().zip(&proof.finals) {
+            let fin = a.recv(t, LABEL_FINALS, fin);
+            let gate = a.mul(fin[0].clone(), fin[1].clone()) + fin[2].clone();
+            let zero_ext = r[self.region_vars(part)..].iter().fold(BinExt::ONE, |acc, &x| acc * (BinExt::ONE + x));
+            gates = gates + gate * (weight * zero_ext);
+            weight *= alpha;
+            fins.push(fin);
+        }
+        if !a.zero(f_outer + gates * eq_eval(&tau, &r)) {
             return Err(ArxError::OuterFinal);
         }
         let gamma = t.challenge_ext();
         let (r_b, r_k, r_i) = self.split_point(&r);
         let (ws, cst) = self.program.slot_weights(&self.eq_b(&r_b), &eq_table(&r_k), gamma);
-        let target = fin[0].clone() + fin[1].clone() * gamma + fin[2].clone() * (gamma * gamma) + A::V::from(cst);
+        let scalars = self.part_scalars(gamma);
+        let target = fins.iter().zip(&scalars).fold(A::V::from(BinExt::ZERO), |acc, (fin, &s)| {
+            acc + (fin[0].clone() + fin[1].clone() * gamma + fin[2].clone() * (gamma * gamma) + A::V::from(cst)) * s
+        });
         let sa = self.program.sub.0;
         let (rho, reduced) =
             hidden::verify_rounds(a, t, LABEL_POSITIONS, target, &proof.positions, sa, 2).ok_or(ArxError::ProofShape)?;
         let weights = self.value_weights(&ws, &rho);
-        if proof.values.len() != weights.len() {
+        if proof.values.len() != weights.len() * self.parts.len() {
             return Err(ArxError::ProofShape);
         }
         let values = a.recv(t, LABEL_VALUE, &proof.values);
-        let sum = values.iter().zip(&weights).fold(reduced, |acc, (v, &w)| acc + v.clone() * w);
+        let sum = values.chunks(weights.len()).zip(&scalars).fold(reduced, |acc, (vals, &s)| {
+            vals.iter().zip(&weights).fold(acc, |acc, (v, &w)| acc + v.clone() * (w * s))
+        });
         if !a.zero(sum) {
             return Err(ArxError::PositionsFinal);
         }

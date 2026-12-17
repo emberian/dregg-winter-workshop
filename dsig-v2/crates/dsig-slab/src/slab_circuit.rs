@@ -56,9 +56,9 @@
 //! * `arx` with an `ARXP` program ([`crate::arx`]) as parameters (Lean `SlabCall.arxCo`): the
 //!   output words' low `w` bits are the program's value on the input words' low `w` bits, a
 //!   `w`-bit register being the low `w` bits of its word. Each block is one [`ArxCo`] (segments
-//!   `arx_{k}` and, when its slot is split, `arx_{k}_b`: [`ArxCo::segments`]) of a power of two
-//!   of instances (at least two for `w = 32`; padding instances are honest runs
-//!   on zero inputs and are not wired), and the circuit's [`Wiring`] equates every instance's
+//!   `arx_{k}` and, when its slot is split, `arx_{k}_b`, then the same under `arx_{k}_p{p}` for
+//!   its further parts: [`ArxCo::segments`]) of [`ArxCo::capacity`] instances, at most four
+//!   power-of-two parts (padding instances are honest runs on zero inputs and are not wired), and the circuit's [`Wiring`] equates every instance's
 //!   input and output slot words with the low `w` bits of their witness words. Lean
 //!   `ArxBlock.sat_of_rel` turns the per-instance `Arx.Rel` these enforce into `ArxBlock.Sat`,
 //!   which `SlabCall.ofArxBlock_sat` says is the call block's meaning.
@@ -304,7 +304,14 @@ struct SlabArxBlock {
 }
 
 impl SlabArxBlock {
-    /// Instances of the block's [`ArxCo`]: a power of two, at least two when `w = 32`.
+    /// Instances of the block's [`ArxCo`] in the circuit's own proof ([`ArxCo::capacity`]): at
+    /// most four power-of-two parts, at most an eighth more than the block's instances.
+    fn capacity(&self) -> usize {
+        ArxCo::capacity(&self.program, self.instances.len())
+    }
+
+    /// Instances of the block's range in a deferred table: a power of two, at least two when
+    /// `w = 32`.
     fn padded(&self) -> usize {
         self.instances.len().next_power_of_two().max(64 / self.program.width)
     }
@@ -1158,7 +1165,7 @@ impl LoadedSlabCircuit {
     fn plan_segments(&self, prefix: &str) -> Vec<(String, usize)> {
         let mut segments = self.base_segments(prefix);
         for (k, b) in self.arx.iter().enumerate() {
-            segments.extend(ArxCo::segments(&b.program, &format!("{prefix}arx_{k}"), b.padded()));
+            segments.extend(ArxCo::segments(&b.program, &format!("{prefix}arx_{k}"), b.capacity()));
         }
         segments
     }
@@ -1228,7 +1235,7 @@ impl LoadedSlabCircuit {
         let (word_co, mul_cos, shout_cos) = self.lower_base(layout, prefix, pub_io, wiring)?;
         let mut arx_cos = Vec::with_capacity(self.arx.len());
         for (k, b) in self.arx.iter().enumerate() {
-            let co = ArxCo::in_layout(&b.program, layout, &format!("{prefix}arx_{k}"), b.padded()).map_err(SlabCircuitError::Arx)?;
+            let co = ArxCo::in_layout(&b.program, layout, &format!("{prefix}arx_{k}"), b.capacity()).map_err(SlabCircuitError::Arx)?;
             let width = b.program.width;
             for (i, (ins, outs)) in b.instances.iter().enumerate() {
                 for (j, &word) in ins.iter().enumerate() {
@@ -1293,7 +1300,8 @@ impl LoadedSlabCircuit {
 
     /// The arx call blocks, in order: per block its program, per instance (families in order,
     /// instances in order: Lean `CallBlock.ports`) the witness words of its inputs and outputs,
-    /// and the instance count of its [`ArxCo`] (a power of two, at least two when `w = 32`).
+    /// and the instance count of its range in a deferred table (a power of two, at least two when
+    /// `w = 32`).
     pub(crate) fn arx_blocks(&self) -> impl Iterator<Item = (&ArxProgram, &[(Vec<usize>, Vec<usize>)], usize)> {
         self.arx.iter().map(|b| (&b.program, b.instances.as_slice(), b.padded()))
     }
@@ -1582,7 +1590,7 @@ impl LoadedSlabCircuit {
         }
         for (b, co) in self.arx.iter().zip(arx_cos) {
             let mut inputs: Vec<Vec<u64>> = (0..b.instances.len()).map(|i| b.inputs_of(witness, i)).collect();
-            inputs.resize(b.padded(), vec![0; b.program.inputs]);
+            inputs.resize(b.capacity(), vec![0; b.program.inputs]);
             co.fill(layout, &inputs, data);
         }
     }
