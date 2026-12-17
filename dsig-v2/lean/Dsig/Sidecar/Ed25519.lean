@@ -613,8 +613,8 @@ def artifact : ByteArray := encode circuit
 #guard circuit.stride 0 == inSize
 #guard circuit.lgStride 0 == 12
 #guard decide circuit.WF
-#guard artifact.size == 1493532
-#guard fnv1a64 artifact == 5870082147464256039
+#guard artifact.size == 1494556
+#guard fnv1a64 artifact == 13516971560369059879
 
 
 end Dsig.Sidecar.Ed25519

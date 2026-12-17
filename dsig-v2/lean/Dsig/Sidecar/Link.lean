@@ -27,7 +27,8 @@ namespace Dsig.Sidecar.Link
 
 open Dsig.Curves Dsig.Curves.Fp25519 Dsig.Curves.Core Dsig.Curves.Ed25519 Dsig.Curves.Spec
 open Dsig.Curves.HashCircuit Dsig.Curves.FieldProg
-open Dsig.Sidecar.Ed25519 (circuit aSlots rSlots kSlots sSlots slots slots_getD ed25519Sidecar_batch_sound)
+open Dsig.Sidecar.Ed25519 (circuit aSlots rSlots kSlots sSlots slots slots_getD ed25519Sidecar_batch_sound
+  ed25519Sidecar_sound pubBits_bits pubBits_eq)
 
 set_option autoImplicit false
 
@@ -164,6 +165,70 @@ theorem linked_verifyStrict {sigs : List Signed} {w : Nat → BitVec 64} {input 
   rw [List.take_append_of_le_length (Nat.le_of_eq hr.symm), List.take_of_length_le (Nat.le_of_eq hr),
     List.drop_append_of_le_length (Nat.le_of_eq hr.symm), List.drop_of_length_le (Nat.le_of_eq hr),
     List.nil_append, leNat_leBytes, Nat.mod_eq_of_lt hsl, challenge_append _ _ _ _ hr]
+  exact hcore
+
+/-! ## The public-inputs form
+
+A standalone proof pins every copy's public slots `1 .. 1024` (`A_enc`, `R_enc`, `k`, `S`) to
+values the verifier supplies, each 256-bit value as two 128-bit chunks (`dsig-circle-p256`
+`sidecar.rs`). With `k` computed by the verifier from the signature's bytes, that is a statement
+about the exact signature: no binary proof and no MAC are needed. -/
+
+/-- The two 128-bit chunks of a 256-slot range pinned to `v`. -/
+def PinnedRange (block : Nat → Fin p) (l : List Nat) (v : Nat) : Prop :=
+  (packField block (l.take 128)).val = v % 2 ^ 128 ∧ (packField block (l.drop 128)).val = v / 2 ^ 128
+
+/-- What the verifier's linear claim pins for a copy carrying the signature `sig` (`R ‖ S`) on
+`msg` under `key`: `A_enc`, `R_enc`, `k = SHA-512(R ‖ A ‖ msg) mod L` and `S`. -/
+def Pinned (block : Nat → Fin p) (msg key sig : List UInt8) : Prop :=
+  PinnedRange block aSlots (leNat key) ∧ PinnedRange block rSlots (leNat (sig.take 32)) ∧
+    PinnedRange block kSlots (challenge msg key sig) ∧ PinnedRange block sSlots (leNat (sig.drop 32))
+
+theorem slots_sub_pub {base x : Nat} (hb : 1 ≤ base) (he : base + 256 ≤ 1025) (hx : x ∈ slots base 256) :
+    x ∈ circuit.pubBits := by
+  rw [pubBits_eq, List.mem_map]
+  obtain ⟨t, ht, rfl⟩ := List.mem_map.1 hx
+  exact ⟨base + t - 1, List.mem_range.2 (by simp at ht; omega), by omega⟩
+
+/-- **`n` signatures verify from one standalone proof.** For signatures `(msg, key, sig)` with
+32-byte keys and 64-byte signatures: if an input satisfies `n` copies of the sidecar circuit in
+power-of-two blocks with every copy's slot `0` one, and every copy's public slots are pinned to
+its signature's `A_enc`, `R_enc`, `k` and `S`, then every signature satisfies `VerifyStrict` on
+its exact bytes.
+
+Who discharges each hypothesis:
+
+* `hlen`, `hn`: the receiver, from the signatures' bytes;
+* `hside`, `hones`, `hpin`: a standalone proof of `stack n Ed25519.circuit` (`dsig-circle-p256`
+  `sidecar.rs`, `ed25519::verify_batch` with each signature's key, `R`, `k` and `S`), up to that
+  proof system's soundness error: `hones` and `hpin` are its linear claim's pins (one claim per
+  copy and chunk, combined with random weights, so they hold except with the probability that a
+  nonzero combination vanishes); `k` is computed by the verifier (`Spec.challenge`). -/
+theorem public_verifyStrict {sigs : List (List UInt8 × List UInt8 × List UInt8)} {input : Nat → Fin p}
+    (hlen : ∀ s ∈ sigs, s.2.1.length = 32 ∧ s.2.2.length = 64)
+    (hn : 0 < sigs.length)
+    (hside : (stack sigs.length circuit circuit.lgStride).Holds input)
+    (hones : ∀ i, i < sigs.length → input (stackIdx (circuit.lgStride 0) i 0) = 1)
+    (hpin : ∀ i (hi : i < sigs.length), Pinned (sblock circuit circuit.lgStride i input) sigs[i].1 sigs[i].2.1 sigs[i].2.2) :
+    ∀ i (hi : i < sigs.length), VerifyStrict sigs[i].1 sigs[i].2.1 sigs[i].2.2 := by
+  intro i hi
+  have hold := (stack_holds sigs.length hn circuit circuit.lgStride (lgStride_spec circuit) input).1
+    ⟨hside, hones⟩ i hi
+  have hcore := ed25519Sidecar_sound hold
+  have hb := pubBits_bits hold
+  obtain ⟨hk, hs⟩ := hlen _ (List.getElem_mem hi)
+  obtain ⟨pa, pr, pk, ps⟩ := hpin i hi
+  have hq : 2 ^ 128 ≤ p := by unfold p; decide
+  have sub : ∀ base, 1 ≤ base → base + 256 ≤ 1025 → Bits (sblock circuit circuit.lgStride i input) (slots base 256) :=
+    fun base h1 h2 => hb.mono fun x hx => slots_sub_pub h1 h2 hx
+  have len : ∀ base, (slots base 256).length = 256 := fun base => by simp [slots]
+  have va := bitsVal_of_halves (sub 1 (by decide) (by decide)) (len 1) hq pa.1 pa.2
+  have vr := bitsVal_of_halves (sub 257 (by decide) (by decide)) (len 257) hq pr.1 pr.2
+  have vk := bitsVal_of_halves (sub 513 (by decide) (by decide)) (len 513) hq pk.1 pk.2
+  have vs := bitsVal_of_halves (sub 769 (by decide) (by decide)) (len 769) hq ps.1 ps.2
+  refine ⟨hk, hs, ?_⟩
+  unfold aSlots at hcore; unfold rSlots at hcore; unfold kSlots at hcore; unfold sSlots at hcore
+  rw [va, vr, vk, vs] at hcore
   exact hcore
 
 end Dsig.Sidecar.Link
