@@ -331,6 +331,13 @@ pub struct Deployment {
     /// The ordered local ledger directory named by the description.
     pub ledger: Option<PathBuf>,
     pub solana: Option<Solana>,
+    /// The Pool5 pool channels are funded in and settled on (`solana_pool5`): the
+    /// pool of the top-level `solana` section. The domain and asset are its own.
+    pub pool5: Option<crate::inference_funding::Deployment>,
+    /// The description's `authority.serve_root`: the pin of the principal whose Authmesh grant
+    /// lets an operator serve a model (`market_authority::serving`). A buyer takes no bid
+    /// without such a grant.
+    pub serve_root: Option<dregg_authmesh::PrincipalPin>,
     clock_spec: ClockSpec,
     clock: OnceLock<Result<MarketClock, String>>,
 }
@@ -339,6 +346,7 @@ pub struct Deployment {
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 enum LedgerFile {
     OrderedLocal { root: String },
+    SolanaPool5 {},
 }
 
 #[derive(Deserialize)]
@@ -367,8 +375,9 @@ struct ScopeFile {
 #[serde(deny_unknown_fields)]
 struct MarketFile {
     ledger: LedgerFile,
-    scope: ScopeFile,
-    asset: String,
+    /// The fixture deployment of an ordered local ledger; a Pool5 ledger names its own.
+    scope: Option<ScopeFile>,
+    asset: Option<String>,
     clock: ClockFile,
     schedule: Schedule,
     roster: RosterFile,
@@ -430,6 +439,8 @@ impl Deployment {
             roster: Roster::Trusted(None),
             ledger: None,
             solana: None,
+            pool5: None,
+            serve_root: Some(crate::market_authority::pin(crate::market_authority::workshop_serve_root().pk())),
             clock_spec: ClockSpec::Manual(20),
             clock: OnceLock::new(),
         }
@@ -441,12 +452,20 @@ impl Deployment {
         let market = description
             .section("market")?
             .ok_or("network description has no market section")?;
-        Self::parse(
+        let mut deployment = Self::parse(
             description.name(),
             Some(description.path()),
             market,
             description.section("solana")?,
-        )
+        )?;
+        deployment.serve_root = description
+            .section("authority")?
+            .map(|a| -> Result<_, String> {
+                let pin = hex32("authority serve_root", a["serve_root"].as_str().ok_or("authority.serve_root missing")?)?;
+                Ok(pin)
+            })
+            .transpose()?;
+        Ok(deployment)
     }
 
     fn parse(
@@ -458,6 +477,7 @@ impl Deployment {
         if network.is_empty() || network.len() > 64 {
             return Err("network description: invalid network name".into());
         }
+        let section = solana.clone();
         let solana = solana
             .map(|value| -> Result<Solana, String> {
                 let s: SolanaFile =
@@ -479,7 +499,6 @@ impl Deployment {
             .transpose()?;
         let m: MarketFile = serde_json::from_value(market).map_err(|e| format!("market: {e}"))?;
         m.schedule.validate()?;
-        let LedgerFile::OrderedLocal { root } = m.ledger;
         let needs_cluster =
             |what: &str| format!("market {what} needs the top-level solana cluster");
         let clock_spec = match m.clock {
@@ -508,10 +527,41 @@ impl Deployment {
                 }
             }
         };
-        let domain = Domain {
-            program: hex32("scope program", &m.scope.program)?,
-            genesis: hex32("scope genesis", &m.scope.genesis)?,
-            pool_id: hex32("scope pool_id", &m.scope.pool_id)?,
+        let (domain, asset, ledger, pool5) = match (m.ledger, m.scope, m.asset) {
+            (LedgerFile::OrderedLocal { root }, Some(scope), Some(asset)) => (
+                Domain {
+                    program: hex32("scope program", &scope.program)?,
+                    genesis: hex32("scope genesis", &scope.genesis)?,
+                    pool_id: hex32("scope pool_id", &scope.pool_id)?,
+                },
+                hex32("asset", &asset)?,
+                Some(absolute("ledger root", root)?),
+                None,
+            ),
+            (LedgerFile::OrderedLocal { .. }, ..) => {
+                return Err("market: an ordered local ledger needs its scope and asset".into())
+            }
+            (LedgerFile::SolanaPool5 {}, None, None) => {
+                let pool = crate::inference_funding::Deployment::from_section(
+                    section.ok_or_else(|| needs_cluster("ledger"))?,
+                )?;
+                if matches!(clock_spec, ClockSpec::Manual(_)) {
+                    return Err("market: a Pool5 ledger reads the cluster's clock".into());
+                }
+                (
+                    Domain {
+                        program: pool.pool.program.to_bytes(),
+                        genesis: pool.genesis.to_bytes(),
+                        pool_id: pool.pool.pool_id,
+                    },
+                    pool.pool.asset,
+                    None,
+                    Some(pool),
+                )
+            }
+            (LedgerFile::SolanaPool5 {}, ..) => {
+                return Err("market: a Pool5 ledger takes its scope and asset from its pool".into())
+            }
         };
         if domain.scope() == [0; 32] {
             return Err("market scope: invalid deployment".into());
@@ -520,11 +570,13 @@ impl Deployment {
             network: network.to_owned(),
             source: source.map(Path::to_owned),
             domain,
-            asset: hex32("asset", &m.asset)?,
+            asset,
             schedule: m.schedule,
             roster,
-            ledger: Some(absolute("ledger root", root)?),
+            ledger,
             solana,
+            pool5,
+            serve_root: None,
             clock_spec,
             clock: OnceLock::new(),
         })
@@ -677,8 +729,11 @@ mod tests {
 
     #[test]
     fn shipped_local_description_is_the_built_in_workshop_network() {
-        let local = shipped("local.json", Some("/run/fi")).unwrap();
+        // local.json takes its serving root from the launcher; the workshop's is a fixture.
         let workshop = Deployment::workshop();
+        std::env::set_var("SERVE_ROOT", hex::encode(workshop.serve_root.unwrap()));
+        let local = shipped("local.json", Some("/run/fi")).unwrap();
+        assert_eq!(local.serve_root, workshop.serve_root);
         assert_eq!(local.network, workshop.network);
         assert_eq!(local.domain, workshop.domain);
         assert_eq!(local.asset, workshop.asset);
@@ -714,6 +769,12 @@ mod tests {
             }
         );
         let solana = devnet.solana.as_ref().unwrap();
+        // Channels are funded in and settled on the described pool, whose
+        // scope and asset are the market's.
+        let pool = devnet.pool5.as_ref().unwrap();
+        assert_eq!((devnet.ledger.as_ref(), devnet.scope()), (None, pool.pool.scope));
+        assert_eq!(devnet.asset, pool.pool.asset);
+        assert_eq!(pool.genesis.to_string(), solana.genesis);
         assert_eq!(solana.rpc, "https://api.devnet.solana.com");
         assert_eq!(solana.genesis, "EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG");
         assert_eq!(
@@ -745,6 +806,12 @@ mod tests {
         assert!(parse(&|m| m["asset"] = "09".into()).is_err());
         assert!(parse(&|m| m["surprise"] = 1.into()).is_err());
         assert!(parse(&|m| m["ledger"] = serde_json::json!({"solana": {}})).is_err());
+        // An ordered ledger names its fixture deployment; a Pool5 ledger reads its own.
+        assert!(parse(&|m| {
+            m.as_object_mut().unwrap().remove("scope");
+        })
+        .is_err());
+        assert!(parse(&|m| m["ledger"] = serde_json::json!({"solana_pool5": {}})).is_err());
         assert!(parse(&|m| m["roster"] = serde_json::json!({"file": "relative"})).is_err());
         // A chain clock or a registry roster without a cluster to read.
         assert!(parse(&|m| m["clock"] = serde_json::json!({"solana": {"refresh_ms": 2000}})).is_err());

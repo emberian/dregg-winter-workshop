@@ -45,8 +45,40 @@ pub(super) fn configure_buyer_from_env() -> Result<(), String> {
     Ok(())
 }
 
+/// The wallet PRF secret in the owner-only 32-byte file named by `var`, or
+/// `None` when `var` is unset. A deployed buyer or operator names its own
+/// wallet this way; the numbered fixture wallets serve the local workshop only.
+pub(crate) fn prf_file(var: &str) -> Result<Option<[u8; 32]>, String> {
+    let Some(path) = std::env::var_os(var) else {
+        return Ok(None);
+    };
+    let bad = |what: &str| format!("{var}: {what}");
+    let meta = std::fs::symlink_metadata(&path).map_err(|e| bad(&e.to_string()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o077 != 0 {
+            return Err(bad("wallet secret must be owner-only"));
+        }
+    }
+    if !meta.is_file() || meta.len() != 32 {
+        return Err(bad("expected a regular file of 32 bytes"));
+    }
+    let prf: [u8; 32] = std::fs::read(&path)
+        .map_err(|e| bad(&e.to_string()))?
+        .try_into()
+        .map_err(|_| bad("expected 32 bytes"))?;
+    if prf == [0; 32] {
+        return Err(bad("empty wallet secret"));
+    }
+    Ok(Some(prf))
+}
+
 /// Buyer-owned operations only. Positive-tick collection uses its own key.
 pub(super) fn buyer_prf() -> Result<[u8; 32], String> {
+    if let Some(prf) = prf_file("DREGG_BUYER_PRF")? {
+        return Ok(prf);
+    }
     Ok([*LOCAL_BUYER.get_or_init(|| 42); 32])
 }
 
@@ -60,6 +92,9 @@ fn parse_buyer(value: &str) -> Result<u8, String> {
 /// Independent fixture settlement keys. The operator and exit processes
 /// choose their own key; a buyer selects a public descriptor by owner root.
 pub(crate) fn worker_prf() -> Result<[u8; 32], String> {
+    if let Some(prf) = prf_file("DREGG_WORKER_PRF")? {
+        return Ok(prf);
+    }
     match std::env::var("DREGG_LOCAL_WORKER").as_deref() {
         Err(std::env::VarError::NotPresent) | Ok("43") => Ok([43; 32]),
         Ok("45") => Ok([45; 32]),
@@ -68,6 +103,12 @@ pub(crate) fn worker_prf() -> Result<[u8; 32], String> {
 }
 
 pub(super) fn worker_descriptor(owner: [u8; 32]) -> Result<WalletPublicDescriptor, String> {
+    if let Some(prf) = prf_file("DREGG_WORKER_PRF")? {
+        let d = descriptor(prf)?;
+        if d.owner_root == owner {
+            return Ok(d);
+        }
+    }
     for id in [43, 45] {
         let d = match operator_wallet::payee(id) {
             Some(known) => known.clone(),

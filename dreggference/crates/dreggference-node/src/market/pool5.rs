@@ -1,0 +1,554 @@
+//! The market on a Pool5 pool on chain (`market.ledger = {"solana_pool5": {}}`).
+//!
+//! * The buyer funds the channel it reserved with a deposit (`97`) from its
+//!   own Solana account into the pool the network description names
+//!   ([`fund`]). Its wallet is `DREGG_BUYER_PRF` (the refund owner and the
+//!   channel's refund contact) and its account the keypair `DREGG_BUYER_PAYER`.
+//!   The channel secret, salt and payer seed are drawn by the buyer.
+//! * The operator admits the lease from the buyer's grant by reading the pool,
+//!   its vault and the channel's nullifier at one confirmed bank ([`admit`]),
+//!   and releases its capacity once that nullifier exists ([`spent`]).
+//! * The worker keeps its earnings in the pool with a retained exit ticket
+//!   (`118`, [`retain`]) and spends them onward or withdraws them through the
+//!   ticket's release (`119`, [`release`]). The ticket names the operator's
+//!   Solana key (`DREGG_OPERATOR_PAYER`, which also pays the fees), whose
+//!   registered `OperatorNodeIdentity` pins the receipt key in the operator's
+//!   offer directory (`DREGG_OPERATOR_OFFER/worker.key`) that approves both.
+//!   The worker's wallet is `DREGG_WORKER_PRF`.
+//!
+//! Nothing here writes a shared ledger directory: the chain orders every
+//! funding, collection and release.
+use super::{escrow, funding, net, LiveLease, ReservationRequest, Result};
+use dreggference_node::{
+    chain::{
+        payword::{Action, Job, Ledger, Onward, Progress, Route, SponsorBook},
+        ChainClient, RpcChainClient,
+    },
+    inference_funding::{
+        deposit::{self, Funded},
+        wallet::{private_json, save, Grant, Hex, Word as HexWord},
+        Deployment, FundingObserver,
+    },
+    market_authority::{Purchase, PurchaseBook},
+    paid_service::{market_rpc::Activate, unix::funding_peer::Observation},
+    receipt_pq::ReceiptPqKey,
+};
+use dreggference_sdk::{
+    coreceipt_flash::pool5_nullifier_pda, dreggfi_router::WalletPublicDescriptor,
+    pool5_ledger::{pool5_ticket_pda, read_ticket},
+};
+use dreggference_wire::{
+    dregg_id::ed448::Ed448SigningKey,
+    pool5::{DrgPool5Note, Pool5InputWitness, Pool5SpendWitness, POOL5_QUAD_DEPTH},
+    pool5_payword::Pool5PayWordChannelTerms as Terms,
+    receipt::sha256,
+};
+use panzk_passkey::prf_custody::FaceIdPrfCustody;
+use serde::{Deserialize, Serialize};
+use solana_address::Address;
+use solana_keypair::Keypair;
+use solana_signer::Signer;
+use std::{
+    num::NonZeroUsize,
+    path::{Path, PathBuf},
+};
+
+type Word = [u8; 32];
+
+/// The pool of this network, when its channels settle on chain.
+pub(super) fn deployment() -> Option<&'static Deployment> {
+    net().pool5.as_ref()
+}
+
+fn pool() -> Result<&'static Deployment> {
+    deployment().ok_or_else(|| "this network settles on no Pool5 pool".into())
+}
+
+fn chain() -> Result<RpcChainClient> {
+    Ok(net().chain()?)
+}
+
+fn keypair(var: &str) -> Result<Keypair> {
+    let path = std::env::var_os(var).ok_or_else(|| format!("set {var} to an owner-only Solana keypair file"))?;
+    let raw: zeroize::Zeroizing<Vec<u8>> = zeroize::Zeroizing::new(private_json(Path::new(&path))?);
+    Ok(Keypair::try_from(raw.as_slice()).map_err(|_| format!("{var}: invalid keypair"))?)
+}
+
+fn required(var: &str) -> Result<()> {
+    if std::env::var_os(var).is_none() {
+        return Err(format!("set {var}: a Pool5 network has no fixture wallets").into());
+    }
+    Ok(())
+}
+
+/// The buyer's spendable funds: the lamports of its paying account. The
+/// mandate debits the reservation from them before the deposit.
+pub(super) fn balance() -> Result<u64> {
+    required("DREGG_BUYER_PRF")?;
+    let payer = keypair("DREGG_BUYER_PAYER")?;
+    Ok(chain()?.get_lamports(&payer.pubkey())?)
+}
+
+/// Deposit the accepted channel from the buyer's own account and admit it on
+/// the cluster. `dir` is the order directory: it keeps `grant.json`,
+/// `deposit.signature` and the confirmed bank slot (`funded.slot`).
+pub(super) fn fund(
+    dir: &Path,
+    terms: Terms,
+    amount: u64,
+    secret: &Word,
+    salt: &[u8; 24],
+) -> Result<Funded> {
+    required("DREGG_BUYER_PRF")?;
+    let pool = pool()?;
+    let payer = keypair("DREGG_BUYER_PAYER")?;
+    let buyer = escrow::descriptor(escrow::buyer_prf()?)?;
+    let mut rpc = chain()?;
+    let funded = deposit::deposit(
+        dir, &pool.pool, &mut rpc, &payer, terms, amount, secret, salt, &buyer, None,
+    )?;
+    save(dir, "funded.slot", &funded.slot.to_le_bytes(), false)?;
+    eprintln!(
+        "Deposited {amount} into pool {} ({}), confirmed at slot {}",
+        hex::encode(pool.pool.pool_id),
+        funded.signature,
+        funded.slot
+    );
+    Ok(funded)
+}
+
+fn grant(dir: &Path, r: &ReservationRequest) -> Result<(Grant, Terms)> {
+    let grant: Grant = private_json(&dir.join("grant.json"))?;
+    check(grant, r)
+}
+
+fn check(grant: Grant, r: &ReservationRequest) -> Result<(Grant, Terms)> {
+    let (terms, _) = grant.check_lease(
+        &pool()?.pool,
+        r.terms.payee_owner_root,
+        r.terms.unit_price,
+        r.terms.max_ticks,
+    )?;
+    if terms != r.terms || grant.opening.commitment.0 != r.leaf {
+        return Err("grant differs from the accepted channel".into());
+    }
+    Ok((grant, terms))
+}
+
+/// The buyer's lease of a funded order, reopened. A live order is admitted
+/// again on the cluster no earlier than the bank of its funding; a closed
+/// order's controller is replayed from the lease as the wallet recorded it.
+pub(super) fn reopen(dir: &Path, r: &ReservationRequest, read_only: bool) -> Result<LiveLease> {
+    let (grant, terms) = grant(dir, r)?;
+    let floor = u64::from_le_bytes(
+        std::fs::read(dir.join("funded.slot"))?
+            .try_into()
+            .map_err(|_| "invalid funded.slot")?,
+    );
+    if read_only {
+        return Ok(grant.recorded(&pool()?.pool, floor.min(terms.expiry_slot.saturating_sub(1)))?);
+    }
+    Ok(grant.admit(&pool()?.pool, &mut chain()?, terms, floor)?.0)
+}
+
+/// The operator's activation: the buyer's grant, carried whole so the operator
+/// can admit the channel and later collect it.
+pub(super) fn activation(dir: &Path, r: &ReservationRequest, challenge: Vec<u8>) -> Result<Activate> {
+    let (grant, _) = grant(dir, r)?;
+    Ok(Activate {
+        pin: [0; 32],
+        index: grant.opening.index,
+        secret: grant.request.channel_secret.0,
+        salt: grant.request.channel_salt.0,
+        challenge,
+        grant: serde_json::to_vec(&grant)?,
+    })
+}
+
+/// Admit the lease of an activation on the cluster. Returns the lease, the
+/// observation the capacity book keeps and the checked grant, which the
+/// operator retains beside the job for its collection.
+pub(super) fn admit(r: &ReservationRequest, a: &Activate) -> Result<(LiveLease, Observation, Vec<u8>)> {
+    if a.grant.len() > 16 << 10 {
+        return Err("oversized grant".into());
+    }
+    let (grant, terms) = check(serde_json::from_slice(&a.grant)?, r)?;
+    if grant.opening.index != a.index
+        || grant.request.channel_secret.0 != a.secret
+        || grant.request.channel_salt.0 != a.salt
+    {
+        return Err("activation differs from its grant".into());
+    }
+    let (lease, slot) = grant.admit(&pool()?.pool, &mut chain()?, terms, 0)?;
+    if slot >= terms.expiry_slot {
+        return Err("lease expired before activation".into());
+    }
+    let obs = funding::inspect(r, [0; 32], a.index, a.secret, a.salt)?;
+    Ok((lease, obs, a.grant.clone()))
+}
+
+/// Whether the channel of `obs` is closed on chain: its nullifier exists, by a
+/// worker's collection or the buyer's timeout.
+pub(super) fn spent(obs: &Observation) -> Result<bool> {
+    let pool = pool()?;
+    let marker = pool5_nullifier_pda(&pool.pool.program, &pool.pool.pool_id, &obs.nf).0;
+    Ok(chain()?.get_account_info(&marker)?.is_some())
+}
+
+/// The operator's receipt key, which its registered identity pins.
+fn operator_key() -> Result<ReceiptPqKey> {
+    let dir = std::env::var_os("DREGG_OPERATOR_OFFER")
+        .ok_or("set DREGG_OPERATOR_OFFER to the operator's offer directory")?;
+    let seed = zeroize::Zeroizing::new(std::fs::read(Path::new(&dir).join("worker.key"))?);
+    let seed: [u8; 57] = seed
+        .as_slice()
+        .try_into()
+        .map_err(|_| "worker.key is not a 57-byte Ed448 seed")?;
+    Ok(ReceiptPqKey::from_ed448(&Ed448SigningKey::from_seed(seed)))
+}
+
+fn route(pool: &Deployment, vk: Address, recipient: Word) -> Route {
+    Route {
+        program: pool.pool.program.to_bytes(),
+        pool_id: pool.pool.pool_id,
+        verifier: pool.pool.verifier.to_bytes(),
+        vk: vk.to_bytes(),
+        recipient,
+        recipient_token: None,
+        memo_hash: [0; 32],
+    }
+}
+
+/// Drive a job to its confirmed arm with the operator's account paying fees,
+/// journaled in `book` (created once with the account's balance as budget).
+fn settle(job: &Job, payer: &Keypair, book: &Path) -> Result<()> {
+    let mut rpc = chain()?;
+    if !book.try_exists()? {
+        SponsorBook::create(book, payer.pubkey(), rpc.get_lamports(&payer.pubkey())?)?;
+    }
+    let last = job.run(
+        &mut rpc,
+        payer,
+        book,
+        Action::Settle,
+        NonZeroUsize::new(5_000).expect("nonzero"),
+        |_| {},
+    )?;
+    if !matches!(last, Progress::Confirmed { .. }) {
+        return Err(format!("settlement stopped at {last:?}; rerun to resume").into());
+    }
+    Ok(())
+}
+
+/// A worker's retained earnings: the ticket and the proceeds note it holds.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Retained {
+    channel: HexWord,
+    effect: HexWord,
+    payee_salt: Hex<24>,
+    amount: u64,
+    proceeds_index: u64,
+    /// The proceeds note's opening under the root right after it was appended.
+    siblings: [[HexWord; 3]; POOL5_QUAD_DEPTH],
+}
+
+fn job_dir(state: &Path, leaf: &str) -> Result<PathBuf> {
+    let leaf: Word = bs58::decode(leaf)
+        .into_vec()
+        .ok()
+        .and_then(|v| v.try_into().ok())
+        .ok_or("LEAF is the base58 channel leaf")?;
+    Ok(state.join("jobs").join(bs58::encode(leaf).into_string()))
+}
+
+/// `--retain STATE LEAF`: collect the worker's paid ticks of the channel
+/// `LEAF` served from `STATE`, keeping the proceeds in the pool under a
+/// retained exit ticket (`118`). Prints the ticket and the amount.
+pub(super) fn retain(args: &[String]) -> Result<()> {
+    let [_, state, leaf] = args else {
+        return Err("usage: --retain STATE LEAF".into());
+    };
+    required("DREGG_WORKER_PRF")?;
+    let pool = pool()?;
+    let dir = job_dir(Path::new(state), leaf)?;
+    let _lock = super::close::lock(&dir)?;
+    if dir.join("retained.json").try_exists()? {
+        return Err("earnings already retained".into());
+    }
+    let grant: Grant = private_json(&dir.join("grant.json"))?;
+    let prf = escrow::worker_prf()?;
+    let payee = escrow::descriptor(prf)?;
+    let (terms, buyer) =
+        grant.check_lease(&pool.pool, payee.owner_root, grant_price(&grant)?, POOL5_MAX)?;
+    let custody = FaceIdPrfCustody::from_prf_secret(prf).map_err(|e| format!("worker wallet: {e:?}"))?;
+    let mut rpc = chain()?;
+    let receipt = pool.pool.for_collection(
+        &mut rpc,
+        0,
+        grant.opening.index,
+        terms,
+        grant.request.channel_secret.0,
+        grant.request.channel_salt.0,
+        &grant.path(),
+    )?;
+    let worker = receipt.recover_worker(payee.owner_root, terms.unit_price, &dir.join("worker"))?;
+    let tick = worker.voucher().tick;
+    let digest = worker.paid_digest().ok_or("no acknowledged payment")?;
+    let operator = keypair("DREGG_OPERATOR_PAYER")?;
+    let effect = sha256(&[b"dreggference/market/retained/v1", &grant.opening.commitment.0]);
+    let payee_salt: [u8; 24] = match std::fs::read(dir.join("retain.salt")) {
+        Ok(salt) => salt.try_into().map_err(|_| "invalid retain.salt")?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let salt = dreggference_sdk::dreggfi_router::draw_os_bytes::<24>()
+                .map_err(|e| format!("{e:?}"))?;
+            save(&dir, "retain.salt", &salt, false)?;
+            salt
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let before = deposit::state(&pool.pool, &mut rpc)?;
+    let first = before.next_leaf_index();
+    let mut package = worker.prepare_claim(
+        &receipt,
+        tick,
+        digest,
+        &custody,
+        [0; 32],
+        payee_salt,
+        route(pool, pool.vk, [0; 32]),
+        [Some(&payee), Some(&buyer)],
+        first.into(),
+        super::tier(),
+        &dir.join("retain.json"),
+        Some(Ledger::retain(operator.pubkey().to_bytes(), effect, pool.genesis.to_bytes())),
+    )?;
+    package.job.approve_retain(&operator_key()?)?;
+    settle(&package.job, &operator, &Path::new(state).join("sponsor-book"))?;
+    let channel = package.job.ledger().ok_or("not a retained collection")?.channel;
+    let ticket = pool5_ticket_pda(&pool.pool.program, &pool.pool.pool_id, &channel);
+    let held = rpc
+        .get_account_info(&ticket)?
+        .and_then(|a| read_ticket(&a.data))
+        .ok_or("retained ticket missing after confirmation")?;
+    let amount = u64::from(tick)
+        .checked_mul(terms.unit_price)
+        .ok_or("earnings overflow")?;
+    let proceeds = terms.payee_proceeds_note(pool.pool.asset, amount, payee_salt);
+    if held.first_output != first {
+        return Err("collection landed amid competing appends; refresh the proceeds opening from public history".into());
+    }
+    let opening = deposit::opening(&before, first, Hex(proceeds.commitment()))?;
+    let retained = Retained {
+        channel: Hex(channel),
+        effect: Hex(effect),
+        payee_salt: Hex(payee_salt),
+        amount,
+        proceeds_index: first.into(),
+        siblings: opening.siblings,
+    };
+    save(&dir, "retained.json", &serde_json::to_vec(&retained)?, false)?;
+    println!(
+        "{}",
+        serde_json::json!({"ticket": ticket.to_string(), "channel": hex::encode(channel),
+            "proceeds_index": first, "amount": amount, "ticks": tick})
+    );
+    Ok(())
+}
+
+const POOL5_MAX: u64 = dreggference_wire::pool5_payword::POOL5_PAYWORD_DEFAULT_MAX_STEPS as u64;
+
+fn grant_price(grant: &Grant) -> Result<u64> {
+    Ok(grant.request.unit_price.parse()?)
+}
+
+/// What an onward purchase pays for and the buyer's grant that admits it
+/// (`PurchaseBook::admit`), as the buyer's agent hands it to the worker.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OnwardFile {
+    /// Owner root of the seller's note.
+    seller: String,
+    amount: u64,
+    buyer: String,
+    agent: String,
+    grant: String,
+    offer: String,
+    model_id: u64,
+    order: String,
+    tag: String,
+    now_unix_s: u64,
+}
+
+fn hex_bytes(field: &str, text: &str) -> Result<Vec<u8>> {
+    hex::decode(text).map_err(|_| format!("onward {field}: not hex").into())
+}
+
+fn hex_word(field: &str, text: &str) -> Result<Word> {
+    hex_bytes(field, text)?
+        .try_into()
+        .map_err(|_| format!("onward {field}: expected 32 bytes").into())
+}
+
+/// `--release STATE LEAF withdraw RECIPIENT AMOUNT` or
+/// `--release STATE LEAF onward PURCHASE_JSON`: spend the retained earnings of
+/// `LEAF` through the ticket's release (`119`). A withdrawal pays `AMOUNT`
+/// lamports to the Solana account `RECIPIENT`; an onward purchase pays the
+/// seller a note, once the operator's purchase book admits it under the
+/// buyer's grant. The rest returns to the worker as a change note.
+pub(super) fn release(args: &[String]) -> Result<()> {
+    let (state, leaf, onward) = match args {
+        [_, state, leaf, kind, recipient, amount] if kind == "withdraw" => {
+            (state, leaf, Err((recipient.parse::<Address>()?, amount.parse::<u64>()?)))
+        }
+        [_, state, leaf, kind, file] if kind == "onward" => {
+            let file: OnwardFile = serde_json::from_slice(&std::fs::read(file)?)?;
+            (state, leaf, Ok(file))
+        }
+        _ => {
+            return Err("usage: --release STATE LEAF (withdraw RECIPIENT AMOUNT | onward PURCHASE_JSON)".into())
+        }
+    };
+    required("DREGG_WORKER_PRF")?;
+    let pool = pool()?;
+    let spend_vk = pool.spend_vk.ok_or("the network description names no solana.spend_vk")?;
+    let state = Path::new(state);
+    let dir = job_dir(state, leaf)?;
+    let _lock = super::close::lock(&dir)?;
+    if dir.join("released.json").try_exists()? {
+        return Err("retained earnings already released".into());
+    }
+    let retained: Retained = private_json(&dir.join("retained.json"))?;
+    let prf = escrow::worker_prf()?;
+    let custody = FaceIdPrfCustody::from_prf_secret(prf).map_err(|e| format!("worker wallet: {e:?}"))?;
+    let owner = escrow::descriptor(prf)?.owner_root;
+    let grant: Grant = private_json(&dir.join("grant.json"))?;
+    let terms = grant.request.terms(grant.opening.commitment)?;
+    let asset = pool.pool.asset;
+    let proceeds = terms.payee_proceeds_note(asset, retained.amount, retained.payee_salt.0);
+    let path: Vec<_> = dreggference_node::inference_funding::wallet::Opening {
+        version: 1,
+        commitment: Hex(proceeds.commitment()),
+        index: retained.proceeds_index,
+        siblings: retained.siblings,
+    }
+    .path()
+    .to_vec();
+    let root = dreggference_wire::pool_spend::quad_path_root(&proceeds.commitment(), &path);
+    let draw = || {
+        dreggference_sdk::dreggfi_router::draw_os_bytes::<24>().map_err(|e| format!("{e:?}"))
+    };
+    let (pay, pub_out, recipient) = match &onward {
+        Ok(o) => (o.amount, 0, [0; 32]),
+        Err((to, amount)) => (0, *amount, to.to_bytes()),
+    };
+    let change = retained
+        .amount
+        .checked_sub(pay)
+        .and_then(|c| c.checked_sub(pub_out))
+        .ok_or("release exceeds the retained earnings")?;
+    let seller_note = match &onward {
+        Ok(o) => DrgPool5Note::standard(asset, pay, hex_word("seller", &o.seller)?, draw()?),
+        Err(_) => DrgPool5Note::standard(asset, 0, owner, draw()?),
+    };
+    let input = |note, is_dummy, leaf_idx| Pool5InputWitness {
+        note,
+        is_dummy,
+        leaf_idx,
+        sk_spend: *custody.sk_spend(),
+        guardian_policy_root: [0; 32],
+        path: path.clone(),
+    };
+    let witness = Pool5SpendWitness {
+        depth: POOL5_QUAD_DEPTH,
+        pool_root: root,
+        pool_scope: pool.pool.scope,
+        tx_asset_id: asset,
+        in_notes: [
+            input(proceeds, false, retained.proceeds_index),
+            input(DrgPool5Note::standard(asset, 0, owner, draw()?), true, 0),
+        ],
+        out_notes: [
+            seller_note,
+            DrgPool5Note::standard(asset, change, owner, draw()?),
+            DrgPool5Note::standard(asset, 0, owner, draw()?),
+        ],
+        pub_out,
+        reveal_pub_asset_when_zero: false,
+        binding: [0; 32],
+    };
+    let operator = keypair("DREGG_OPERATOR_PAYER")?;
+    let ledger = Ledger::release(
+        operator.pubkey().to_bytes(),
+        retained.channel.0,
+        retained.effect.0,
+        pool.genesis.to_bytes(),
+        None,
+    );
+    let mut job = Job::prove_release(route(pool, spend_vk, recipient), &witness, super::tier(), 0, ledger)?;
+    let mut book = state_book(state)?;
+    let left = match &onward {
+        Ok(o) => {
+            let agent: dreggference_node::market_authority::PublicKey = hex_bytes("agent", &o.agent)?
+                .try_into()
+                .map_err(|_| "onward agent: not an ML-DSA-44 key")?;
+            let record = dregg_authmesh::GrantRecord::from_bytes(&hex_bytes("grant", &o.grant)?)
+                .map_err(|e| format!("onward grant: {e:?}"))?;
+            let purchase = Purchase {
+                offer: hex_word("offer", &o.offer)?,
+                model_id: o.model_id,
+                order: hex_word("order", &o.order)?,
+                amount: o.amount,
+            };
+            let host = dreggference_wire::service_offer::authority::host_id(
+                &pool.pool.program.to_bytes(),
+                &pool.genesis.to_bytes(),
+            );
+            job.approve_release(
+                &operator_key()?,
+                &mut book,
+                Some(Onward {
+                    host: &host,
+                    buyer: &hex_word("buyer", &o.buyer)?,
+                    agent: &agent,
+                    record: &record,
+                    purchase: &purchase,
+                    tag: &hex_bytes("tag", &o.tag)?,
+                    now_unix_s: o.now_unix_s,
+                }),
+            )?
+        }
+        Err(_) => job.approve_release(&operator_key()?, &mut book, None)?,
+    };
+    store_book(state, &book)?;
+    settle(&job, &operator, &state.join("sponsor-book"))?;
+    let report = serde_json::json!({
+        "released": hex::encode(retained.channel.0),
+        "paid": pay, "withdrawn": pub_out, "change": change, "cap_left": left,
+        "outputs": witness.out_notes.iter().map(|n| hex::encode(n.commitment())).collect::<Vec<_>>(),
+    });
+    save(&dir, "released.json", &serde_json::to_vec(&report)?, false)?;
+    println!("{report}");
+    Ok(())
+}
+
+/// The operator's purchase book (`STATE/purchases.bin`), which the open-run
+/// admission of `rpc` keeps too.
+fn state_book(state: &Path) -> Result<PurchaseBook> {
+    match std::fs::read(state.join("purchases.bin")) {
+        Ok(bytes) => Ok(bincode::deserialize(&bytes)?),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(PurchaseBook::default()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn store_book(state: &Path, book: &PurchaseBook) -> Result<()> {
+    Ok(save(state, "purchases.bin", &bincode::serialize(book)?, true)?)
+}
+
+/// The buyer's wallet descriptor on a Pool5 network.
+#[allow(dead_code)]
+pub(super) fn buyer() -> Result<WalletPublicDescriptor> {
+    required("DREGG_BUYER_PRF")?;
+    Ok(escrow::descriptor(escrow::buyer_prf()?)?)
+}

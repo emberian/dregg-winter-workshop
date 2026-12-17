@@ -108,6 +108,19 @@ Encrypted local buyer (private workshop, one Bonsai continuation)
   DPW_LIVE_WORKER_BIN, PRIVATE_PURCHASE, PRIVATE_BUYER and EARNED_EXIT.
   One automatic replacement after a verified paid prefix. Fixture keys only.
 
+On a Pool5 network (market.ledger = {"solana_pool5": {}})
+  The buyer deposits each channel from its own account: set DREGG_BUYER_PRF
+  (owner-only 32-byte wallet secret) and DREGG_BUYER_PAYER (Solana keypair).
+  Operators listen on iroh and read the pool; there is no funding peer.
+  retain STATE LEAF
+  Collect the paid ticks of channel LEAF into the pool under a retained exit
+  ticket (118). Needs DREGG_WORKER_PRF, DREGG_OPERATOR_PAYER (the enrolled
+  operator account, which pays fees) and DREGG_OPERATOR_OFFER (its receipt key).
+  release STATE LEAF withdraw RECIPIENT AMOUNT
+  release STATE LEAF onward PURCHASE_JSON
+  Spend retained earnings through the ticket's release (119): withdraw lamports
+  to RECIPIENT, or pay a seller once the buyer's grant admits the purchase.
+
 Buyer on the funding host
   buy MODEL ORDER PROMPT_CSV STEPS CAPACITY MAX_PRICE BUDGET DIRECTORY
   prepare-buy MODEL ORDER PROMPT_CSV STEPS CAPACITY MAX_PRICE BUDGET DIRECTORY

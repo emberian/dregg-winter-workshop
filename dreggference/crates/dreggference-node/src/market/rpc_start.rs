@@ -50,7 +50,7 @@ fn verify_operator(
         .try_into()
         .map_err(|_| "invalid operator signature size")?;
     let message = sha256(&[DOMAIN, &binding, &reservation.to_bytes()?]);
-    if !mldsa44_verify(&reservation.offer.attestation.pk, &message, DOMAIN, sig) {
+    if !mldsa44_verify(reservation.offer.pk(), &message, DOMAIN, sig) {
         return Err("operator signature does not match this iroh connection and order".into());
     }
     Ok(())
@@ -61,6 +61,9 @@ fn opening(
     r: &ReservationRequest,
     challenge: &SessionChallenge,
 ) -> Result<rpc::Activate> {
+    if super::pool5::deployment().is_some() {
+        return super::pool5::activation(dir, r, challenge.wire().to_vec());
+    }
     let (o, t) = codec::read_opening(
         dir,
         r.terms.max_ticks,
@@ -91,6 +94,7 @@ fn opening(
         secret: o.secret,
         salt: o.salt,
         challenge: challenge.wire().to_vec(),
+        grant: Vec::new(),
     })
 }
 

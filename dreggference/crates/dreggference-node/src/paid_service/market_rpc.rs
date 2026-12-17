@@ -59,6 +59,11 @@ pub struct Activate {
     pub secret: [u8; 32],
     pub salt: [u8; 24],
     pub challenge: Vec<u8>,
+    /// On a Pool5 ledger on chain, the buyer's grant of the funded channel
+    /// (`inference_funding::wallet::Grant`, JSON): its opening, from which the
+    /// operator admits the lease by reading the pool. Empty on an ordered
+    /// local ledger, whose funding peer holds the opening's snapshot.
+    pub grant: Vec<u8>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -219,6 +224,7 @@ mod tests {
             secret: [145; 32],
             salt: [145; 24],
             challenge: vec![145; 40],
+            grant: b"145".to_vec(),
         });
         let p = MarketProtocol::Prompt(Prompt {
             tokens: vec![145],

@@ -19,6 +19,9 @@ pub struct Deployment {
     pub pool: FundingPool,
     /// Account holding the frozen D12 PayWord verification key.
     pub vk: Address,
+    /// Account holding the frozen D12 spend verification key, which releases a
+    /// retained exit ticket (`119`). Optional: only ticket releases read it.
+    pub spend_vk: Option<Address>,
 }
 
 /// The fields of `solana` this module reads; the section may carry more
@@ -31,6 +34,8 @@ struct Section {
     verifier: String,
     pool_id: String,
     payword_vk: String,
+    #[serde(default)]
+    spend_vk: Option<String>,
 }
 
 fn address(field: &str, text: &str) -> Result<Address, String> {
@@ -44,8 +49,13 @@ impl Deployment {
         let section = description
             .section("solana")?
             .ok_or_else(|| format!("{}: no solana section", description.path().display()))?;
-        let s: Section = serde_json::from_value(section)
-            .map_err(|e| format!("{}: solana: {e}", description.path().display()))?;
+        Self::from_section(section)
+            .map_err(|e| format!("{}: {e}", description.path().display()))
+    }
+
+    /// The deployment named by the value of a description's `solana` section.
+    pub fn from_section(section: serde_json::Value) -> Result<Self, String> {
+        let s: Section = serde_json::from_value(section).map_err(|e| format!("solana: {e}"))?;
         let pool_id = hex::decode(&s.pool_id)
             .ok()
             .and_then(|b| <[u8; 32]>::try_from(b).ok())
@@ -64,6 +74,11 @@ impl Deployment {
                 payword_vk: sbf_key_digest(),
             },
             vk: address("payword_vk", &s.payword_vk)?,
+            spend_vk: s
+                .spend_vk
+                .as_deref()
+                .map(|a| address("spend_vk", a))
+                .transpose()?,
         })
     }
 

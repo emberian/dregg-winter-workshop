@@ -302,6 +302,7 @@ pub(super) fn deploy(args: &[String]) -> Result<(), String> {
         ("fill_adapter", json!(images.get(3).map(|i| i.id.to_string()))),
         ("pool_id", json!(cfg.pool_id_hex)),
         ("payword_vk", json!(cfg.payword_vk_pda)),
+        ("spend_vk", json!(cfg.spend_vk_pda)),
         ("deployed_slot", json!(deployed_slot)),
         ("program_sha256", json!(core.sha256)),
         ("program_len", json!(core.bytes.len())),

@@ -3,9 +3,11 @@
 use super::{
     close, directory, frontier, remote,
     transport::{connect, recv, send},
-    LiveLease, PaidModel, PaidWorker, ReceiptPqKey, ReservationRequest, Result, SessionChallenge,
+    LiveLease, PaidModel, PaidWorker, ReservationRequest, Result, SessionChallenge,
 };
+use dreggference_node::market_authority::Seller;
 use dreggference_node::paid_service::peer;
+use dreggference_wire::operator_endpoint::{kind, push_entry, Route};
 use dreggference_node::paid_service::session::{SessionResponse, VerifiedSession};
 use dreggference_sdk::dreggfi_router::draw_os_bytes;
 use std::{
@@ -104,8 +106,8 @@ pub(super) struct Provider {
     pub(super) plan: Word,
     pub(super) state: PathBuf,
     pub(super) ledger: PathBuf,
-    pub(super) key: ReceiptPqKey,
-    pub(super) seed: zeroize::Zeroizing<Word>,
+    /// The operator's keys, standing offer and serving grant.
+    pub(super) seller: Seller,
     pub(super) price: u64,
     pub(super) capacity: u32,
     pub(super) holds: super::capacity::Capacity,
@@ -132,7 +134,7 @@ impl Provider {
                 stream,
                 tag,
                 &bytes,
-                &self.key,
+                &self.seller,
                 self.price,
                 self.capacity,
                 &mut self.holds,
@@ -149,7 +151,7 @@ impl Provider {
         if r.plan.request.model_plan != self.plan {
             return Err("different registered plan".into());
         }
-        let acceptance = directory::accepted(net, &r, &self.key, self.price, self.capacity)?;
+        let acceptance = directory::accepted(net, &r, self.seller.key(), self.price, self.capacity)?;
         let (lease, observation, secret, salt) = super::funding::local(&self.ledger, id, &r)?;
         let pin = observation.pin;
         let terms = r.terms;
@@ -162,7 +164,7 @@ impl Provider {
             &net.schedule,
             now,
         )?;
-        send(stream, START, challenge.answer(&self.key)?.to_bytes())?;
+        send(stream, START, challenge.answer(self.seller.key())?.to_bytes())?;
         super::access::authorize_then(stream, &r, challenge.digest(), || {
             self.holds.activate_funded(&r, observation, now)
         })?;
@@ -204,7 +206,7 @@ impl Provider {
             journal,
             &self.state.join("rows"),
         )?
-        .with_session_key(ReceiptPqKey::from_xi(&self.seed));
+        .with_session_key(self.seller.receipt_key());
         let mut worker = super::serving_profile(worker);
         send(stream, PROMPT, &[])?;
         stream.set_read_timeout(Some(Duration::from_secs(1800)))?;
@@ -314,8 +316,11 @@ pub fn run(args: &[String]) -> Result<()> {
         );
     };
     let state = PathBuf::from(state);
+    // A Pool5 operator reads the pool itself and has no ledger directory.
+    let chain = super::pool5::deployment().is_some();
     let ledger = match std::env::var_os("DREGG_FUNDING_PEER") {
         Some(path) => PathBuf::from(path),
+        None if chain => PathBuf::new(),
         None => fs::canonicalize(root)?,
     };
     let (price, capacity, jobs) = (
@@ -343,7 +348,7 @@ pub fn run(args: &[String]) -> Result<()> {
         optional_env("DREGG_LISTEN")?.as_deref(),
         previous.as_deref(),
     )?;
-    if listen.is_some() != std::env::var_os("DREGG_FUNDING_PEER").is_some() {
+    if !chain && listen.is_some() != std::env::var_os("DREGG_FUNDING_PEER").is_some() {
         return Err("iroh service requires the independent funding peer".into());
     }
     let model = super::open_model(model)?;
@@ -358,8 +363,12 @@ pub fn run(args: &[String]) -> Result<()> {
     if !restart {
         fs::create_dir(state.join("jobs"))?;
     }
-    let seed = secret(&state, "operator.key", restart)?;
-    let key = ReceiptPqKey::from_xi(&seed);
+    // The operator's offer directory, as the confidential supervisor keeps it: `worker.key`,
+    // `offer.json` and `serve.grant` (`market_authority::Seller::open`).
+    let offers = PathBuf::from(
+        optional_env("DREGG_OPERATOR_OFFER")?
+            .ok_or("set DREGG_OPERATOR_OFFER to the operator's worker.key, offer.json and serve.grant directory")?,
+    );
     pin_terms(
         &state,
         restart,
@@ -371,7 +380,34 @@ pub fn run(args: &[String]) -> Result<()> {
     let net = super::net();
     // A chain clock checks its cluster here, before the operator is published.
     net.clock()?;
-    let holds = super::capacity::Capacity::open(&state, key.pk_hash(), restart, net.schedule)?;
+    let serve_root = net
+        .serve_root
+        .ok_or("the network description pins no serving root (authority.serve_root)")?;
+    let domain = (net.domain.program, net.domain.genesis, net.domain.pool_id);
+    // Bind first: the standing offer names the endpoint buyers reach.
+    let bound = match listen {
+        Some(addr) => {
+            let transport_key = secret(&state, "operator.iroh", restart)?;
+            let runtime = peer::runtime()?;
+            let endpoint =
+                runtime.block_on(peer::bind(addr, Some(*transport_key), super::rpc::ALPN))?;
+            let entry = peer::descriptor(&endpoint)?;
+            let route = Route::parse(&entry).map_err(|e| format!("operator route: {e:?}"))?;
+            Bound::Iroh { runtime, endpoint, entry, entries: route.to_entries() }
+        }
+        None => {
+            let socket = fs::canonicalize(&state)?.join("service.sock");
+            let mut entries = Vec::new();
+            push_entry(&mut entries, kind::LOCAL, socket.to_str().ok_or("invalid socket name")?.as_bytes())
+                .ok_or("operator socket path too long for an endpoint entry")?;
+            Bound::Local { socket, entries }
+        }
+    };
+    let entries = match &bound {
+        Bound::Iroh { entries, .. } | Bound::Local { entries, .. } => entries.clone(),
+    };
+    let seller = Seller::open(&offers, domain, entries, serve_root)?;
+    let holds = super::capacity::Capacity::open(&state, seller.key().pk_hash(), restart, net.schedule)?;
     holds.check_jobs(jobs)?;
     eprintln!(
         "operator replay capacity={} requested_jobs={} available_now={}",
@@ -386,8 +422,7 @@ pub fn run(args: &[String]) -> Result<()> {
         plan,
         state,
         ledger,
-        key,
-        seed,
+        seller,
         price,
         capacity,
         drop_once: std::env::var_os("DREGG_DROP_FIRST_RESPONSE").is_some(),
@@ -397,18 +432,15 @@ pub fn run(args: &[String]) -> Result<()> {
         "operator pid={} registered model loaded",
         std::process::id()
     );
-    if let Some(addr) = listen {
-        let transport_key = secret(&provider.state, "operator.iroh", restart)?;
-        let runtime = peer::runtime()?;
-        let endpoint =
-            runtime.block_on(peer::bind(addr, Some(*transport_key), super::rpc::ALPN))?;
-        let entry = peer::descriptor(&endpoint)?;
+    let socket = match bound {
+        Bound::Iroh { runtime, endpoint, entry, .. } => {
         publish(&provider, &entry, previous.as_deref())?;
         let outcome = super::rpc::listen(&mut provider, &runtime, &endpoint, jobs);
         runtime.block_on(endpoint.close());
         return Ok(outcome?);
-    }
-    let socket = fs::canonicalize(&provider.state)?.join("service.sock");
+        }
+        Bound::Local { socket, .. } => socket,
+    };
     if restart && socket.try_exists()? {
         use std::os::unix::fs::FileTypeExt;
         if !socket.symlink_metadata()?.file_type().is_socket() {
@@ -471,7 +503,7 @@ fn publish(provider: &Provider, endpoint: &str, previous: Option<&str>) -> Resul
     let entry = format!(
         "{} {} {}\n",
         endpoint,
-        bs58::encode(provider.key.pk_hash()).into_string(),
+        bs58::encode(provider.seller.key().pk_hash()).into_string(),
         bs58::encode(super::escrow::worker_root()?).into_string()
     );
     match previous {
@@ -479,6 +511,12 @@ fn publish(provider: &Provider, endpoint: &str, previous: Option<&str>) -> Resul
         Some(_) => Ok(()),
         None => close::retain(&provider.state, "provider", entry.as_bytes()),
     }
+}
+
+/// Where the operator listens, bound before its standing offer is made.
+enum Bound {
+    Iroh { runtime: tokio::runtime::Runtime, endpoint: iroh::Endpoint, entry: String, entries: Vec<u8> },
+    Local { socket: PathBuf, entries: Vec<u8> },
 }
 
 /// Separate persistent transport and receipt keys share no seed material.
