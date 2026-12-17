@@ -1,0 +1,243 @@
+#!/usr/bin/env bash
+# Whole-tree verdict on hbox: every Lean project built as a project (`lake build`), the Rust
+# workspace and the standalone workspaces typechecked with all targets, the wasm crates the web
+# app builds typechecked for their target, then scripts/fast_gate.sh. One command from the Mac:
+#
+#   scripts/hbox_verdict.sh [--rev <rev>] [--with <path>]... [--wait] [selector ...]
+#   scripts/hbox_verdict.sh --show [<run>]       print a run's verdict table (default: latest)
+#   scripts/hbox_verdict.sh --stop               stop the running verdict by its PID file
+#
+# Selectors (default: all of them):
+#   lean                 every Lean project (a directory with a lakefile), dependencies first
+#   lean:<dir>           one project, e.g. lean:panzk/lean
+#   cargo                the root workspace, every standalone workspace, the wasm targets
+#   cargo:workspace | cargo:standalone | cargo:wasm
+#   gate                 scripts/fast_gate.sh
+#   <path>               a file or directory you changed: selects each Lean project that holds it
+#                        or requires (by path, transitively) the project that holds it, and the
+#                        cargo steps when it is Rust (.rs, Cargo.toml, Cargo.lock, build inputs)
+#
+# What it builds is the committed tree at <rev> (default HEAD), never the working tree, so other
+# agents' unfinished edits cannot redden it. `--with <path>` lays your working-tree copy of a file
+# or directory over that export (a path that no longer exists is removed from it), to check a
+# change before you commit it. The export is synced by checksum into ONE warm tree,
+# hbox:/tank/lanes/dww-integ/src, with each project's .lake kept between runs (Lean reads its
+# oleans through the ZFS cache, so the slow disk costs little); the cargo target, which writes many
+# small files, is on the nvme at /home/hbox/lanes/dww-integ/target-head (scripts/integrator.sh
+# keeps the working-tree target beside it). Keep 60 GB free on the nvme. Each step runs under `swarm-build` with its own memory cap, one step at a time; the run is
+# detached (setsid, `timeout`, PID file at /tank/lanes/dww-integ/run/verdict.pid), so it survives
+# the Mac losing its connection. Logs: /tank/lanes/dww-integ/logs/<run>/, one file per step, and
+# verdict.tsv with one line per step: step, status (green | red | oom | timeout), wall seconds,
+# peak memory of the step's cgroup in MiB, log file. A step with status oom was killed at its cap:
+# the log ends without Lake's or cargo's own verdict.
+#
+# Only one verdict runs at a time; a second invocation while one is running refuses to sync.
+
+set -euo pipefail
+D=/tank/lanes/dww-integ
+T=/home/hbox/lanes/dww-integ/target-head
+SSH=(ssh -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=4 hbox)
+
+# ---------------------------------------------------------------------------------------------
+# hbox side
+# ---------------------------------------------------------------------------------------------
+
+# Lean projects in dependency order; any project not listed is built after these.
+LEAN_ORDER=(
+  dsig-v2/lean panzk/lean hfhss/lean dragons-breath/lean aikwua/lean
+  hfhss/crates/witness-enc/lean dreggference/lean consensus docs activities
+  qsag/lean qsag/aeneas/lean qsag/aeneas/lean-whir veil
+  dsig-v2/lean-real hfhss/lean-real dsig-v2/lean-proximity
+)
+
+lean_projects() { # every directory with a lakefile, in LEAN_ORDER first
+  local all p seen=" "
+  all=$(find . \( -name .lake -o -name target -o -name node_modules -o -name .git \) -prune -o \
+          \( -name lakefile.lean -o -name lakefile.toml \) -print | xargs -r -n1 dirname | sed 's#^\./##' | sort -u)
+  for p in "${LEAN_ORDER[@]}"; do
+    if grep -qx "$p" <<<"$all"; then echo "$p"; seen+="$p "; fi
+  done
+  for p in $all; do case "$seen" in *" $p "*) ;; *) echo "$p" ;; esac; done
+}
+
+# The path dependencies a project's manifest lists (transitive), as repository-relative paths.
+lean_path_deps() {
+  local p=$1 dir
+  [ -f "$p/lake-manifest.json" ] || return 0
+  grep -o '"dir": *"[^"]*"' "$p/lake-manifest.json" | sed 's/.*"dir": *"\(.*\)"/\1/' |
+    while read -r dir; do (cd "$p/$dir" 2>/dev/null && pwd -P) || true; done |
+    while read -r abs; do echo "${abs#"$(pwd -P)/"}"; done
+}
+
+# Every lean_lib and lean_exe a project declares, so that the verdict builds each target, not only
+# the default ones (a library or tool nothing imports is otherwise never compiled).
+lean_targets() {
+  local f
+  if [ -f "$1/lakefile.toml" ]; then
+    awk '/^\[\[lean_(lib|exe)\]\]/{t=1; next} /^\[/{t=0} t && /^name *=/{gsub(/.*= *"|".*/,""); print}' "$1/lakefile.toml"
+  elif [ -f "$1/lakefile.lean" ]; then
+    grep -oE '^(@\[[a-z_]+\] *)?lean_(lib|exe) +[^ ]+' "$1/lakefile.lean" | awk '{print $NF}' | tr -d '«»'
+  fi
+}
+
+standalone_manifests() { # workspaces of their own that commit a Cargo.lock
+  local m
+  for m in $(find . \( -name .lake -o -name target -o -name node_modules -o -name .git \) -prune -o \
+               -name Cargo.toml -print | sort); do
+    m=${m#./}
+    [ "$m" = Cargo.toml ] && continue
+    grep -q '^\[workspace\]' "$m" || continue
+    [ -f "$(dirname "$m")/Cargo.lock" ] || continue
+    case "$m" in dreggference/web/*|*/wasm/Cargo.toml) continue ;; esac   # the wasm step checks these
+    echo "$m"
+  done
+}
+
+# Crates the web app builds for the browser (dreggference/web/scripts/build-*.sh), as
+# "<target> <manifest> [cargo args]".
+WASM_STEPS=(
+  "wasm32-unknown-unknown dreggference/web/wasm/Cargo.toml"
+  "wasm32-unknown-unknown dreggference/web/explorer/verify/Cargo.toml"
+  "wasm32-unknown-unknown dreggference/web/explorer/notice/Cargo.toml"
+  "wasm32-unknown-unknown consensus/Cargo.toml --example history_web --example finality_web"
+  "wasm32-wasip1-threads dreggference/web/wasm/Cargo.toml"
+  "wasm32-wasip1 dreggference/web/buyer-wasm/Cargo.toml"
+)
+
+run_step() { # name, memcap, command string (run with bash -c in the source root)
+  local name=$1 cap=$2 cmd=$3 log t0 rc status peak cg
+  log="$LOGDIR/$(tr '/: ' '___' <<<"$name").log"
+  echo "=== $(date -Is) $name (cap $cap): $cmd" | tee -a "$LOGDIR/driver.progress"
+  t0=$SECONDS
+  rc=0
+  # The inner shell records its own cgroup's peak memory and OOM count before it exits.
+  SWARM_MEM_MAX=$cap swarm-build bash -c '
+    cg=/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)
+    bash -c "$1"; rc=$?
+    cat "$cg/memory.peak" > "$2.peak" 2>/dev/null
+    grep -E "^oom_kill " "$cg/memory.events" > "$2.oom" 2>/dev/null
+    exit $rc' _ "$cmd" "$log" > "$log" 2>&1 < /dev/null || rc=$?
+  peak=$(( $(cat "$log.peak" 2>/dev/null || echo 0) / 1048576 ))
+  if [ "$rc" -eq 0 ]; then status=green
+  elif [ "$rc" -eq 124 ]; then status=timeout
+  elif [ "$rc" -eq 137 ] || grep -q 'oom_kill [1-9]' "$log.oom" 2>/dev/null; then status=oom
+  else status=red; fi
+  rm -f "$log.peak" "$log.oom"
+  printf '%s\t%s\t%d\t%d\t%s\n' "$name" "$status" $((SECONDS - t0)) "$peak" "$(basename "$log")" \
+    | tee -a "$LOGDIR/verdict.tsv"
+}
+
+on_hbox() {
+  LOGDIR=$1; shift
+  cd "$D/src"
+  export CARGO_TARGET_DIR=$T MATHLIB_CACHE_DIR=$D/cache/mathlib
+  mkdir -p "$LOGDIR" "$MATHLIB_CACHE_DIR"
+  : > "$LOGDIR/verdict.tsv"
+  local sel=("$@") steps=() p q m t rest
+  [ ${#sel[@]} -eq 0 ] && sel=(lean cargo gate)
+  mapfile -t projs < <(lean_projects)
+  for s in "${sel[@]}"; do
+    case "$s" in
+      lean) for p in "${projs[@]}"; do steps+=("lean:$p"); done ;;
+      lean:*|gate|cargo:workspace|cargo:standalone|cargo:wasm) steps+=("$s") ;;
+      cargo) steps+=(cargo:workspace cargo:standalone cargo:wasm) ;;
+      *) # a path: the project that holds it and every project that requires that one
+        for p in "${projs[@]}"; do
+          case "$s/" in "$p"/*) for q in "${projs[@]}"; do
+              { [ "$q" = "$p" ] || lean_path_deps "$q" | grep -qx "$p"; } && steps+=("lean:$q"); done ;; esac
+        done
+        case "$s" in *.rs|*Cargo.toml|Cargo.lock|*/build.rs|*.wprog|*.wprg|*.slbc|*.sembook) steps+=(cargo:workspace gate) ;; esac
+        [ -d "$s" ] && [ -n "$(find "$s" \( -name '*.rs' -o -name Cargo.toml \) -not -path '*/target/*' -print -quit)" ] \
+          && steps+=(cargo:workspace gate)
+        ;;
+    esac
+  done
+  # Keep the selected steps in canonical order, once each.
+  local order=() x
+  for p in "${projs[@]}"; do order+=("lean:$p"); done
+  order+=(cargo:workspace cargo:standalone cargo:wasm gate)
+  for x in "${order[@]}"; do
+    printf '%s\n' "${steps[@]}" | grep -qx "$x" || continue
+    case "$x" in
+      lean:*)
+        p=${x#lean:}
+        t=$(lean_targets "$p" | tr '\n' ' ')
+        if grep -q '"name": *"mathlib"' "$p/lake-manifest.json" 2>/dev/null; then
+          run_step "$x" 48G "cd $p && lake exe cache get && lake build && lake build $t"
+        else
+          run_step "$x" 48G "cd $p && lake build && lake build $t"
+        fi ;;
+      cargo:workspace) run_step "$x" 32G "cargo check --locked --workspace --all-targets" ;;
+      cargo:standalone)
+        for m in $(standalone_manifests); do
+          run_step "cargo:$m" 24G "cargo check --locked --all-targets --manifest-path $m"
+        done ;;
+      cargo:wasm)
+        for t in "${WASM_STEPS[@]}"; do
+          read -r tgt m rest <<<"$t"
+          if rustup target list --installed | grep -qx "$tgt"; then
+            run_step "wasm:$tgt:$m" 24G "cargo check --locked --target $tgt --manifest-path $m $rest"
+          else
+            printf '%s\t%s\t0\t0\t%s\n' "wasm:$tgt:$m" "skipped" "rust target $tgt not installed on hbox" \
+              | tee -a "$LOGDIR/verdict.tsv"
+          fi
+        done ;;
+      gate) run_step gate 32G "bash scripts/fast_gate.sh" ;;
+    esac
+  done
+  echo "=== $(date -Is) done" >> "$LOGDIR/driver.progress"
+}
+
+if [ "${1:-}" = --on-hbox ]; then shift; on_hbox "$@"; exit 0; fi
+
+# ---------------------------------------------------------------------------------------------
+# Mac side
+# ---------------------------------------------------------------------------------------------
+cd "$(dirname "$0")/.."
+REV=HEAD; WAIT=0; SEL=(); WITH=()
+running() { "${SSH[@]}" "test -s $D/run/verdict.pid && kill -0 -- -\$(cat $D/run/verdict.pid) 2>/dev/null"; }
+show() { # print a run's rev, verdict table and last progress line
+  "${SSH[@]}" "cd $D/logs && r=${1:-\$(ls -1t | head -1)} && echo run \$r: \$(cat \$r/rev 2>/dev/null) \
+    && column -t -s \"\$(printf '\\t')\" \$r/verdict.tsv; tail -1 \$r/driver.progress"
+}
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --rev) REV=$2; shift 2 ;;
+    --wait) WAIT=1; shift ;;
+    --with) WITH+=("$2"); shift 2 ;;
+    --show) show "${2:-}"; exit 0 ;;
+    --stop) "${SSH[@]}" "kill -- -\$(cat $D/run/verdict.pid)"; exit 0 ;;
+    --*) echo "hbox_verdict: unknown option $1" >&2; exit 2 ;;
+    *) SEL+=("$1"); shift ;;
+  esac
+done
+
+if running; then echo "hbox_verdict: a verdict is already running on hbox; see --show" >&2; exit 3; fi
+SHA=$(git rev-parse --short "$REV")
+RUN=$(date +%Y%m%d-%H%M%S)-$SHA
+STAGE=$(mktemp -d "${TMPDIR:-/tmp}/dww-verdict.XXXXXX")
+trap 'rm -rf "$STAGE"' EXIT
+git archive --format=tar "$REV" | tar -x -C "$STAGE"
+cp -p scripts/hbox_verdict.sh "$STAGE/scripts/hbox_verdict.sh"   # the driver as you have it
+for p in ${WITH[@]+"${WITH[@]}"}; do
+  if [ -d "$p" ]; then
+    mkdir -p "$STAGE/$p"
+    rsync -a --delete --exclude target/ --exclude .lake/ "$p/" "$STAGE/$p/"
+  elif [ -f "$p" ]; then
+    mkdir -p "$STAGE/$(dirname "$p")"; cp -p "$p" "$STAGE/$p"
+  else
+    rm -rf "${STAGE:?}/$p"
+  fi
+done
+"${SSH[@]}" "mkdir -p $D/src $D/run $D/logs/$RUN $T"
+# Checksums decide what changed; files that did not change keep their timestamps, so cargo and
+# Lake rebuild only what differs. Build outputs (.lake, target) are never deleted.
+rsync -rlc --no-times --delete --exclude .lake/ --exclude /target/ \
+  -e "ssh -o ServerAliveInterval=15" "$STAGE/" "hbox:$D/src/"
+"${SSH[@]}" "cd $D/src && nohup setsid timeout 8h bash scripts/hbox_verdict.sh --on-hbox $D/logs/$RUN ${SEL[*]+${SEL[*]}} > $D/logs/$RUN/driver.log 2>&1 < /dev/null & echo \$! > $D/run/verdict.pid; echo $REV $SHA ${WITH[*]+with ${WITH[*]}} > $D/logs/$RUN/rev"
+echo "hbox_verdict: run $RUN ($REV = $SHA) started; scripts/hbox_verdict.sh --show $RUN"
+if [ "$WAIT" -eq 1 ]; then
+  while running; do sleep 60; done
+  show "$RUN"
+  ! "${SSH[@]}" "cut -f2 $D/logs/$RUN/verdict.tsv | grep -qvx -e green -e skipped"
+fi

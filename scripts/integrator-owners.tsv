@@ -1,0 +1,32 @@
+# Path prefix, tab, the bus name of the lane that owns it (longest prefix wins).
+# scripts/integrator.sh copies this to ~/.dww-xbus/integrator/owners.tsv on first start;
+# edit that copy as lanes come and go.
+panzk/crates/panzk-zkvm/src/	semvm
+panzk/crates/panzk-zkvm/src/sem_vm	semvm
+panzk/crates/panzk-zkvm/src/fixed_point_recursion.rs	semvm-rec
+panzk/crates/panzk-zkvm/src/fp_	semvm-rec
+panzk/lean/PanZk/Zkvm/Fp	semvm-rec
+panzk/lean/PanZk/Zkvm/FixedPoint	semvm-rec
+dsig-v2/crates/dsig-sheetpan/	sheetpan
+panzk/crates/panzk-zkvm/src/word_ivc	sheetpan
+panzk/lean/PanZk/Zkvm/Cycle	sheetpan
+dreggference/crates/dreggference-p3/	hiding
+dreggference/lean/Dreggference/Evm/P3	hiding
+dreggference/crates/dreggference-node/src/market/	openagent
+panzk/crates/panzk-zkvm/src/commons_mind	openagent
+dreggference/crates/dreggference-sdk/src/dreggfi_router	ledgerA
+dreggference/lean/Dreggference/R1	ledgerA
+identity/	authmesh
+keygate/	authmesh
+onion/	authmesh
+dsig-v2/crates/dsig-calltree/	authmesh
+panzk/lean/PanZk/Bushel/	authmesh
+panzk/lean/PanZk/Authmesh/	authmesh
+panzk/crates/panzk-zkvm/src/bushel_host	authmesh
+panzk/crates/panzk-zkvm/src/spined	authmesh
+dsig-v2/crates/dsig-dark-coord/src/sec_gated_release.rs	wibe
+dsig-v2/crates/dsig-dark-coord/src/authmesh_gate.rs	wibe
+dreggference/crates/dreggference-node/src/network.rs	int-stack
+dreggference/crates/dreggference-node/src/bin/fi-stack.rs	int-stack
+dreggference/crates/dreggference-node/src/market_network.rs	int-market
+panzk/crates/panzk-zkvm/src/transparent_child	semvm-trace
