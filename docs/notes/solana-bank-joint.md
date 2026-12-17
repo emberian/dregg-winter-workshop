@@ -73,7 +73,7 @@ Each schedule changes the transcript, so proof bytes need not match.
 
 The 288,280-byte opening contains 136,056 bytes of fibers and 104,160
 bytes of Merkle paths and canopies. The latter represent 2,170
-48-byte digests. The [existing EVM node meter](../../dreggference/scripts/bank_gate/node_cost.py)
+48-byte digests. The EVM node meter
 passed its known-answer vector, then used 62,405 and 2,367,145 gas for
 one and 65 calls respectively. That is about 36,012 gas per extra
 addressed TurboSHAKE node through this interface. Digest count is not
@@ -103,8 +103,8 @@ The constants are part of the independently chosen verifier implementation.
 The deployment cost rose by 661,292 gas. The first bank fell from
 39,439,707 gas to 18,491,888 and the second stayed at 17,104,834.
 Including setup, funding, payout and two refunds the new run used
-62,358,379 gas in 67 transactions. The [full comparison](../../dreggference/scripts/bank_gate/check.sh)
-checks all 44 vector digests, the three roots and actual balance changes.
+62,358,379 gas in 67 transactions. The full comparison
+checked all 44 vector digests, the three roots and actual balance changes.
 The local genesis, replay and signed-difference assumptions remain those
 of [BankGate](solana-bank-gate.md).
 
@@ -117,7 +117,6 @@ The producer and receiver in this example share a machine.
 ```sh
 export DSIG_THREADS=2 RAYON_NUM_THREADS=2
 lean +"$(cat dsig-v2/lean/lean-toolchain)" -j2 panzk/research/bank/Joint.lean
-python3 -B dreggference/scripts/bank_gate/node_cost.py
 cd panzk/research/bank
 unset CARGO_TARGET_DIR
 cargo build --release --locked --offline -j2 --bin bank-xof
@@ -130,6 +129,3 @@ cp "$d/enrolled/"*.json "$d/reader/"
 cp -R "$d/out/"joint-* "$d/out/"solo-* "$d/packets/"
 python3 -B joint_demo.py receive "$d/reader" "$d/packets" --report "$d/measurements.json"
 ```
-
-The node meter additionally needs the emitted Zku1SemVmVerifier artifacts.
-The direct paying replay uses the [BankGate prerequisites](solana-bank-gate.md#reproduce).

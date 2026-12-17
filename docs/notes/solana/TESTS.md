@@ -79,12 +79,11 @@ as part of the test.
   directions with local browser and vault artifacts. [Browser rows](../../../scripts/check-solana-rows)
   exercises real Chrome proof production.
 * [Agave wallet](../solana-agave-wallet.md) starts a local validator.
-  [Direct bank gate](../../../dreggference/scripts/bank_gate/check.sh)
-  exercises actual local EVM funding, payout and refunds over Run10.
+  The [direct bank gate](../solana-bank-gate.md) recorded actual local EVM
+  funding, payout and refunds over Run10; its Lean builds with `lake build BankGate`.
   The separate PanZK packet checks leave field arithmetic in Rust.
-* [Short receipt](../check-short-receipt.sh) compares Lean and Rust
-  observations. [Recovery](../check-recovery.sh) checks the wider
-  continuation laws. [Service](../../../scripts/check-solana-service)
+* [Recovery](../check-recovery.sh) compares Lean and Rust short-receipt
+  observations and checks the wider continuation laws. [Service](../../../scripts/check-solana-service)
   checks economic reasoning and Rust vectors.
 
 The [forelog](FORELOG.md) lists journeys which still need a combined test.
