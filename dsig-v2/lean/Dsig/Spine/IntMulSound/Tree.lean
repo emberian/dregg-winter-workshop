@@ -14,7 +14,8 @@ claim `(p_{d t}, y_{t, d t})`. Layer `l` of the batch (`Trees.layer`):
 1. `β_l`; the claim `Σ_{t active} β_l^t y_t` (`t` the tree's index; `powRed`, `T - 1` flips);
 2. the cubic sum-check over the `n + l` variables of
    `Σ_y eq(p_l, y) Σ_{t active} β_l^t a_t(y) b_t(y)`, `a_t`, `b_t` the two halves of layer `l`
-   of tree `t` (`3 (n + l)` flips);
+   of tree `t`, each round received as `[c0, c2, c3]` with `c1` from the claim (`scRedC`,
+   `3 (n + l)` flips);
 3. the children `(a_t~(y*), b_t~(y*))` of the active trees in index order, checked against
    `eq(p_l, y*) Σ_t β_l^t a_t~ b_t~`;
 4. one line challenge `λ_l` for all active trees: `y_t ← a_t~ + λ_l (b_t~ - a_t~)`,
@@ -244,7 +245,7 @@ def layer (tagR tagC l : Nat) : Red R (BT R) (BT R) :=
   ((((powRed F.T (F.defects l) (F.okL l)).comp
     (Red.step 0 (fun c (_ : List R) => some (c, F.target l c.1 c.2))
       (fun c => F.okL l c.1 && decide (UniPoly.eval ⟨F.defects l c.1⟩ c.2 = zero)))).comp
-    (scRed tagR (F.n + l) (fun _ => 3) (fun c : BT R × R => F.terms l c.1.1 c.2 F.T)
+    (scRedC tagR (F.n + l) 3 (fun c : BT R × R => F.terms l c.1.1 c.2 F.T)
       (fun c => F.okL l c.1))).comp
     (Red.step tagC (F.check l) (scOut (F.n + l) (fun c : BT R × R => F.terms l c.1.1 c.2 F.T)
       (fun c => F.okL l c.1)))).comp
@@ -359,7 +360,7 @@ theorem layer_sound (tagR tagC l : Nat) : (F.layer tagR tagC l).Sound (F.inAt l)
         simp only [okL, Bool.and_eq_true, decide_eq_true_eq] at this
         exact this.1
       rw [F.eval_defects l c.1 c.2 hp, ← hout.2, LawfulCommRing.sub_self])
-  have sc := scRed_sound (R := R) tagR (F.n + l) (fun _ => 3)
+  have sc := scRedC_sound (R := R) tagR (F.n + l) 3 (by decide)
     (fun c : BT R × R => F.terms l c.1.1 c.2 F.T) (fun c => F.okL l c.1)
     (fun c => F.terms_valid l _ _ _) (fun c t ht i => F.terms_deg l _ _ _ t ht i)
   have ch := Red.step_sound (R := R) tagC (F.check l)

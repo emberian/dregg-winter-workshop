@@ -20,6 +20,12 @@ mask basis and the generator `gen`: the steps of `Dsig.Spine.IntMulSound.Steps`,
 and a last receiver step that hands the two evaluation claims to the polynomial commitment: the
 segment's extension at `(θ, ρ_w)` and the mask segment's at `(θ, ρ_m)` (`Plan.finalOut`).
 
+Every sum-check round is received as the wire sends it: a cubic round (the tree layers, the
+Frobenius step) as `[c0, c2, c3]`, a quadratic one (the bit batching, the gathers) as `[c0, c2]`,
+with `c1 = claim - c0 - c0 - c2 (- c3)` and the next claim the round polynomial at the challenge
+in Horner's form (`scRedC`; `dsig_slab::intmul::cubic_step`, `Dsig.Verifier.IntMulC.cubicNext`
+and `quadNext`).
+
 * `Plan.chain_degSum` (the error budget): the flips sum to
   `Dsig.Spine.IntMulExponent.errorNumerator n m mm kb G K D0 D1`.
 * `Plan.chain_run_public`: the receiver reads no committed data. Two committed segments and
@@ -270,8 +276,8 @@ theorem step_sameRun {A B : Type} (k : Nat) (f : A → List R → Option B) (inA
 
 variable [LawfulIntegralDomain R] [DecidableEq R]
 
-theorem scRed_sameRun {X : Type} (k N : Nat) (D : Nat → Nat) (ts ts' : X → List (Term R))
-    (ok ok' : X → Bool) : (scRed k N D ts ok).SameRun (scRed k N D ts' ok') := ⟨rfl, rfl⟩
+theorem scRedC_sameRun {X : Type} (k N D : Nat) (ts ts' : X → List (Term R))
+    (ok ok' : X → Bool) : (scRedC k N D ts ok).SameRun (scRedC k N D ts' ok') := ⟨rfl, rfl⟩
 
 theorem powRed_sameRun {X : Type} (M : Nat) (cs cs' : X → List R) (ok ok' : X → Bool) :
     (powRed M cs ok).SameRun (powRed M cs' ok') := ⟨rfl, rfl⟩
@@ -295,7 +301,7 @@ theorem layer_sameRun (F F' : Trees R) (hn : F.n = F'.n) (hT : F.T = F'.T) (hd :
   unfold Trees.layer
   rw [ht, hc, hx]
   exact ((((powRed_sameRun _ _ _ _ _).comp (step_sameRun _ _ _ _)).comp
-    (scRed_sameRun _ _ _ _ _ _ _)).comp (step_sameRun _ _ _ _)).comp
+    (scRedC_sameRun _ _ _ _ _ _ _)).comp (step_sameRun _ _ _ _)).comp
     ((vlineRed_sameRun _ _ _ _ _ _).comp (step_sameRun _ _ _ _))
 
 theorem batchTreeRed_sameRun (F F' : Trees R) (hn : F.n = F'.n) (hT : F.T = F'.T) (hd : F.d = F'.d)
@@ -324,7 +330,7 @@ theorem colRed_sameRun (C C' : Cols R) (hK : C.K = C'.K) (hG : C.G = C'.G) (hlen
   unfold colRed
   rw [h4, h5]
   exact ((((step_sameRun _ _ _ _).comp (zeroRed_sameRun _ _ _ _ _)).comp (step_sameRun _ _ _ _)).comp
-    (scRed_sameRun _ _ _ _ _ _ _)).comp (step_sameRun _ _ _ _)
+    (scRedC_sameRun _ _ _ _ _ _ _)).comp (step_sameRun _ _ _ _)
 
 theorem bitRed_sameRun {X : Type} (G G' H H' : Words) (hn : G.n = G'.n) (hm : G.m = G'.m)
     (hc : G.count = G'.count) (hM : G.M = G'.M) (hW : G.W = G'.W) (hrd : G.rd = G'.rd)
@@ -345,9 +351,9 @@ theorem bitRed_sameRun {X : Type} (G G' H H' : Words) (hn : G.n = G'.n) (hm : G.
   unfold bitRed
   rw [hs, hk]
   exact (((((((powRed_sameRun _ _ _ _ _).comp (step_sameRun _ _ _ _)).comp
-    (scRed_sameRun _ _ _ _ _ _ _)).comp (step_sameRun _ _ _ _)).comp
-    ((scRed_sameRun _ _ _ _ _ _ _).comp (step_sameRun _ _ _ _))).comp (step_sameRun _ _ _ _)).comp
-    ((scRed_sameRun _ _ _ _ _ _ _).comp (step_sameRun _ _ _ _)))
+    (scRedC_sameRun _ _ _ _ _ _ _)).comp (step_sameRun _ _ _ _)).comp
+    ((scRedC_sameRun _ _ _ _ _ _ _).comp (step_sameRun _ _ _ _))).comp (step_sameRun _ _ _ _)).comp
+    ((scRedC_sameRun _ _ _ _ _ _ _).comp (step_sameRun _ _ _ _)))
 
 /-- **The receiver reads no committed data.** Two committed segments and masks give receivers
 with the same challenges and the same run: the committed tables enter `Plan.chain` only through
