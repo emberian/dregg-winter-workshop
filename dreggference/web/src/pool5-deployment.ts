@@ -46,12 +46,11 @@ export function deployment(status: JsonObject) {
 
 export type Deployment = ReturnType<typeof deployment>;
 export type PoolKeys = Awaited<ReturnType<VaultWasm["pool5Keys"]>>;
-export type Route = "direct_l1" | "layerless_spine" | "atomic_flash_swap";
+export type Route = "direct_l1" | "atomic_flash_swap";
 
 export function routeKey(status: JsonObject, keys: PoolKeys, route: Route) {
   switch (route) {
     case "direct_l1": return status.direct_joinsplit_vk_digest === keys.direct ? keys.direct : undefined;
-    case "layerless_spine": return status.spine_joinsplit_vk_digest === keys.spine ? keys.spine : undefined;
     case "atomic_flash_swap": return status.atomic_swap_available === true && status.atomic_swap_change === "DRGJSM03" &&
       status.coreceipt_funding_vk_digest === keys.funding ? keys.funding : undefined;
   }

@@ -44,6 +44,5 @@ export function describeSend(reference: string, placements: ReadonlyMap<string, 
   if (!/^[0-9a-f]{64}$/.test(key)) return "Enter the full 64-character send reference.";
   const match = placements.get(key);
   if (!match) return "No matching change memo in this scan. The send may still settle. Check again before retrying.";
-  const tree = match.tree === "pool5_l1" ? "Pool5" : "Layerless Spine";
-  return `Found both outputs at leaves ${match.firstIndex} and ${match.firstIndex + 1n} in the relay’s ${tree} snapshot. This does not establish chain finality.`;
+  return `Found both outputs at leaves ${match.firstIndex} and ${match.firstIndex + 1n} in the relay’s Pool5 snapshot. This does not establish chain finality.`;
 }

@@ -16,9 +16,11 @@ import {
 } from "./encoding";
 import { type VaultExports, type VaultFamily, callVault, simd128Active } from "./vault-abi";
 import { checkSwapMemos, pool5JoinSplitMemoHash } from "./pool5-discovery";
-import type { JoinSplitPlacement, LeafTree } from "./sync";
+import type { JoinSplitPlacement } from "./sync";
 import type { VaultWorkerRequest, VaultWorkerResponse, VaultWorkerStats } from "./vault-mt.worker";
 
+/** The discovery frame's tree byte of a `DRGPOOL5` leaf (`pool5_discovery::TREE_POOL5_L1`). */
+const TREE_POOL5 = 0;
 const NOTE_MAGIC = textBytes("DRGPN5\x01");
 const TICK_MAGIC = textBytes("DTIK0001");
 /** Pool5 Boolean plan v2, folded S03, log inverse rate 8. */
@@ -163,7 +165,6 @@ export interface CoReceiptProveInput {
 
 export interface JoinSplitProveInput {
   /** The native Solana verifier freezes oversized keys in two segments. */
-  settlement?: "direct_l1" | "layerless_spine";
   depth: number;
   tier: number;
   poolRoot: Uint8Array;
@@ -688,14 +689,15 @@ export class VaultWasm {
 
   /**
    * Check a signed offer against registry accounts read from Solana (`dreggference_wire::
-   * service_offer`); the accepted offer as its JSON description, or an error naming the refusal.
+   * service_offer`) and its serving grant against the deployment's serving root; the accepted
+   * offer as its JSON description, or an error naming the refusal.
    */
   async verifyOffer(wire: Uint8Array, program: Uint8Array, genesis: Uint8Array, accounts: {
     config: Uint8Array; identity: Uint8Array; bond: Uint8Array; model: Uint8Array; endpoint: Uint8Array;
-  }, nowUnixS: number): Promise<string> {
+  }, serving: { grant: Uint8Array; root: Uint8Array }, nowUnixS: number): Promise<string> {
     const { config, identity, bond, model, endpoint } = accounts;
-    const out = await this.call("dw_verify_offer",
-      [wire, program, genesis, config, identity, bond, model, endpoint, u64le(BigInt(nowUnixS))]);
+    const out = await this.call("dw_verify_offer", [wire, program, genesis, config, identity, bond, model, endpoint,
+      serving.grant, serving.root, u64le(BigInt(nowUnixS))]);
     return new TextDecoder().decode(out);
   }
 
@@ -747,8 +749,8 @@ export class VaultWasm {
 
   async pool5Keys(depth: number) {
     if (depth !== 2 && depth !== 12) throw new Error("Unsupported Pool5 depth.");
-    const [funding, spine, direct] = fieldsExactly(await this.call("dw_pool5_keys", [Uint8Array.of(depth)]), 3, "Pool5 keys");
-    return { funding: bytesToHex(funding!), spine: bytesToHex(spine!), direct: bytesToHex(direct!) };
+    const [funding, direct] = fieldsExactly(await this.call("dw_pool5_keys", [Uint8Array.of(depth)]), 2, "Pool5 keys");
+    return { funding: bytesToHex(funding!), direct: bytesToHex(direct!) };
   }
 
   /** Require `root` to be a recent or checkpoint root of the `DRGPOOL5` account bytes read from chain. */
@@ -839,24 +841,24 @@ export class VaultWasm {
   }
 
   async sealJoinSplitMemo(
-    recipient: WalletDescriptor, scope: Uint8Array, outputs: [Uint8Array, Uint8Array], tree: LeafTree, slot: 0 | 1,
+    recipient: WalletDescriptor, scope: Uint8Array, outputs: [Uint8Array, Uint8Array], slot: 0 | 1,
   ): Promise<Uint8Array> {
     const seed = randomBytes(32);
     try {
       return await this.call("dw_seal_joinsplit_memo", [
         recipient.ek1024, recipient.dirId, scope, ...outputs,
-        new Uint8Array([tree === "pool5_l1" ? 0 : 1, slot]), seed,
+        new Uint8Array([TREE_POOL5, slot]), seed,
       ]);
     } finally { seed.fill(0); }
   }
 
   async sealJoinSplitPair(
     scope: Uint8Array, recipients: [WalletDescriptor, WalletDescriptor],
-    outputs: [Uint8Array, Uint8Array], tree: LeafTree,
+    outputs: [Uint8Array, Uint8Array],
   ): Promise<[Uint8Array, Uint8Array]> {
     return [
-      await this.sealJoinSplitMemo(recipients[0], scope, outputs, tree, 0),
-      await this.sealJoinSplitMemo(recipients[1], scope, outputs, tree, 1),
+      await this.sealJoinSplitMemo(recipients[0], scope, outputs, 0),
+      await this.sealJoinSplitMemo(recipients[1], scope, outputs, 1),
     ];
   }
 
@@ -883,16 +885,16 @@ export class VaultWasm {
       const commitments: [string, string] = [
         bytesToHex(await this.noteCommitment(outputs[0])), bytesToHex(await this.noteCommitment(outputs[1])),
       ];
-      const memos = await this.sealJoinSplitPair(poolScope, [self, self], outputs, "pool5_l1");
+      const memos = await this.sealJoinSplitPair(poolScope, [self, self], outputs);
       checkSwapMemos(memos);
       return { memos, memoHash: pool5JoinSplitMemoHash(memos), commitments };
     } finally { outputs.forEach(note => note.fill(0)); }
   }
 
-  async scanJoinSplitMemos(scope: Uint8Array, tree: LeafTree, root: Uint8Array, depth: number, pair: JoinSplitPlacement): Promise<DiscoveredNote[]> {
+  async scanJoinSplitMemos(scope: Uint8Array, root: Uint8Array, depth: number, pair: JoinSplitPlacement): Promise<DiscoveredNote[]> {
     if (depth !== 2 && depth !== 12) throw new Error("Unsupported discovery tree depth.");
     return this.decodeDiscovery(await this.call("dw_scan_joinsplit_memos", [
-      scope, new Uint8Array([tree === "pool5_l1" ? 0 : 1]), root, new Uint8Array([depth]),
+      scope, new Uint8Array([TREE_POOL5]), root, new Uint8Array([depth]),
       u64le(pair.firstIndex), ...pair.commitments, ...pair.paths.map(path => encodePath(path, depth)),
       pair.memoHash, ...pair.memos,
     ]));
@@ -1067,8 +1069,7 @@ export class VaultWasm {
       u64le(input.relayerFee), u64le(input.publicWithdrawAmount), input.targetChainScope,
       packFields(input.memos), input.entropy,
     ];
-    const method = input.settlement === "direct_l1" ? "dw_prove_joinsplit_sbf" : "dw_prove_joinsplit";
-    const out = fieldsExactly(await this.call(method, fields), 18, "JoinSplit proof");
+    const out = fieldsExactly(await this.call("dw_prove_joinsplit_sbf", fields), 18, "JoinSplit proof");
     return {
       vkDigest: out[0]!, statementsRoot: out[1]!,
       statement: {

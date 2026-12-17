@@ -55,8 +55,7 @@ export function pairedPayload(fields: Record<string,unknown>, proof: SpendProof,
   const json = JSON.stringify(header);
   const meta = textBytes(json);
   const body = JSON.parse(json);
-  if (meta.length > 65536 || body.poi_mode !== "Both" || body.settlement_mode !== "direct_l1"
-      || body.input_tree !== "pool5_l1" || body.output_tree !== "pool5_l1" ||
+  if (meta.length > 65536 || body.poi_mode !== "Both" ||
       "association_proofs" in body || "drgdisc3_memos" in body)
     throw new Error("The paired proof requires a direct Pool5 payment.");
   return frame(PAIR_WIRE,[meta,proof.proofBytes,parts[5]!,...memos]);

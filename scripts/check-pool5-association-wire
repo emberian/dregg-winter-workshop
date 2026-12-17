@@ -84,9 +84,8 @@ async function supplier(server,wasm,pairLab) {
     const pairMs = performance.now()-begin;
     const request = {
       joinsplit:spendProofToJson(proof,depth),memo_hash:hex(proof.memoHash),...relayFields,
-      association:associationProofToJson(association),poi_mode:"Both",settlement_mode:"direct_l1",
+      association:associationProofToJson(association),poi_mode:"Both",
       recipient:hex(relayer),target_chain_scope:hex(poolScope),relayer_fee:"0",public_withdraw_amount:"0",
-      input_tree:"pool5_l1",
     };
     return {request,proof,association,memos,pair,pairMs,pins};
   } finally {
@@ -150,8 +149,8 @@ async function restore(stream) {
     const {proof_encoding,...rest}=p;
     return {...rest,proof_bytes:fields[i],proof_encoding:"base64"};
   };
-  const {joinsplit,memo_hash,output_tree,association,...rest}=body;
-  return JSON.stringify({joinsplit:proof(joinsplit,0),memo_hash,output_tree,
+  const {joinsplit,memo_hash,association,...rest}=body;
+  return JSON.stringify({joinsplit:proof(joinsplit,0),memo_hash,
     drgdisc3_memos:fields.slice(2),association:proof(association,1),...rest});
 }
 

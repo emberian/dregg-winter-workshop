@@ -163,7 +163,7 @@ export async function rebuildFromChain(vault: VaultWasm, history: PoolHistory, o
     notes.push(await vault.openDeposit(scope, root, depth, note.leafIndex, note.preimage, path(at)));
   }
   for (const pair of history.pairs) {
-    notes.push(...await vault.scanJoinSplitMemos(scope, "pool5_l1", root, depth, {
+    notes.push(...await vault.scanJoinSplitMemos(scope, root, depth, {
       firstIndex: BigInt(pair.first), commitments: [history.leaves[pair.first]!, history.leaves[pair.first + 1]!],
       memoHash: pair.memoHash, memos: pair.memos, paths: [path(pair.first), path(pair.first + 1)],
     }));

@@ -40,7 +40,7 @@ if (standard) {
     if (target === "wasm32-unknown-unknown") assert.deepEqual(imports, [], "Unexpected single-threaded host imports");
     else assert.ok(imports.some(e => e.module === "wasi" && e.name === "thread-spawn"), "Missing worker support");
     const names = new Set(WebAssembly.Module.exports(mod).map(e => e.name));
-    for (const name of ["dw_payword_lease", "dw_prove_joinsplit", "dw_evm_prove", "dw_evm_program_key",
+    for (const name of ["dw_payword_lease", "dw_prove_joinsplit_sbf", "dw_evm_prove", "dw_evm_program_key",
       "dw_evm_prove_direct", "dw_evm_seal", "dw_evm_discover", "dw_evm_spent"]) {
       assert.ok(names.has(name), file + " is missing " + name);
     }
