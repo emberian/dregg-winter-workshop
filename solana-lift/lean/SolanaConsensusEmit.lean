@@ -14,7 +14,8 @@ include, from the bank `fill.json` of the capture (a private Agave 4.5.0 chain):
 of the funded order's outcome marker (the first new image of 174 bytes), the bank hash, a close of
 the bank for the fold's Join program, and the light fold script (two changes of the bank,
 `SolanaLift.Consensus.Fold`). The fold's programs themselves are written by `solana-fold-blocks`. With `bank` it writes instead what the ignored
-tests read from a directory: `BankStep.stepCircuit` of the bank's whole change table, and the
+tests read from a directory: `BankStep.stepCircuit` of the bank's whole change table,
+`BankOpen.stepCircuit` of it with images hashed by BLAKE3 tree openings, and the
 lattice term of its largest new image. With `fold` it writes `solana_fold_<k>.script`, the fold
 of the `k` named consecutive banks (default `rollback.json fill.json`) into one chain. With `bank BANK ...` it
 writes `solana_bank_step_<bank>.{shape,slcl,vec}` for each named bank (`rollback fill` are
@@ -36,6 +37,7 @@ def main (args : List String) : IO UInt32 := do
     for n in name :: names do
       let bank ← IO.ofExcept (Bank.load json n)
       emitStep dir bank ((n.splitOn ".").headD n)
+      emitOpenStep dir bank ((n.splitOn ".").headD n)
     return 0
   let (dir, path, mode, names) ← match args with
     | [dir, path] => pure ((dir : System.FilePath), path, "", [])
@@ -53,6 +55,7 @@ def main (args : List String) : IO UInt32 := do
   let news := bank.changes.filterMap (·.new)
   if mode == "bank" then
     emitStep dir bank
+    emitOpenStep dir bank
     let some big := news.foldl (fun (m : Option ByteArray) x =>
       match m with | some y => if y.size < x.size then some x else m | none => some x) none
       | IO.eprintln "the bank creates or changes no account"; return 1

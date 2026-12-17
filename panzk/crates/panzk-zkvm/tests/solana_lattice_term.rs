@@ -204,10 +204,27 @@ fn bank_hash_proves_a_block_replayed_by_svm() {
 #[test]
 #[ignore = "needs SOLANA_STEP_DIR holding the emitted bank step circuit"]
 fn bank_step_proves_agaves_frozen_bank() {
+    prove_bank_step("solana_bank_step", "bank step (11 changes, 20 images, bank hash)");
+}
+
+/// The same bank with every image hashed by a BLAKE3 tree opening
+/// (`PanZk.Solana.BankOpen.stepCircuit`, whose theorem
+/// `Dreggference.Finality.SolanaOpenStep.stepCircuit_step` says every satisfying trace is a
+/// `SolanaRoot.Step`): a change of one length opens only the chunks that differ and the address's,
+/// sharing the chaining values of the rest between its two sides. Same public words and the same
+/// frozen bank hash; `solana-consensus-emit DIR CHANGES_JSON bank` writes
+/// `DIR/solana_bank_step_open.{slcl,vec}` (the vector adds every closed chaining value).
+#[test]
+#[ignore = "needs SOLANA_STEP_DIR holding the emitted bank step circuit with tree openings"]
+fn bank_step_with_tree_openings_proves_agaves_frozen_bank() {
+    prove_bank_step("solana_bank_step_open", "bank step with tree openings (11 changes, bank hash)");
+}
+
+fn prove_bank_step(stem: &str, label: &str) {
     let dir = std::env::var("SOLANA_STEP_DIR").expect("SOLANA_STEP_DIR");
     let t = Instant::now();
-    let slcl = std::fs::read(format!("{dir}/solana_bank_step.slcl")).unwrap();
-    let vec = std::fs::read(format!("{dir}/solana_bank_step.vec")).unwrap();
+    let slcl = std::fs::read(format!("{dir}/{stem}.slcl")).unwrap();
+    let vec = std::fs::read(format!("{dir}/{stem}.vec")).unwrap();
     let circuit = LoadedSlabCircuit::from_slcl_bytes(&slcl).unwrap();
     let load_ms = t.elapsed().as_secs_f64() * 1e3;
     let (index, values, frozen) = placed(&vec);
@@ -239,7 +256,7 @@ fn bank_step_proves_agaves_frozen_bank() {
     // seed, so a prover change that should keep every byte compares it before and after.
     let checksum = proof.to_bytes().iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3));
     println!(
-        "bank step (11 changes, 20 images, bank hash): {} words, {} rows, table 2^{} bits; \
+        "{label}: {} words, {} rows, table 2^{} bits; \
          load {load_ms:.0} ms, witness {solve_ms:.0} ms, prove {prove_ms:.1} ms, verify {verify_ms:.1} ms, \
          proof {} B, checksum {checksum:016x} (DSIG_THREADS {:?})",
         circuit.num_words(),
