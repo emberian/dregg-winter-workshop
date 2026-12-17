@@ -6,9 +6,13 @@ import PanZk.Zkvm.WordCompile
 /-! # Induction for recursive trees of a registered program
 
 One construction: a leaf key (Base), a Step key that verifies one child
-and a Join key that verifies two, a five-word size, line folds carrying
+and two Join keys that verify two, a five-word size, line folds carrying
 one claim per receipt, a registered step program and a registered join
-program. Everything here is quantified over the step relation `R`, the
+program. The two Join keys apply the same join program and differ in how
+they open their children (`Opening`): one verifies each child's own
+opening, so its children are closed receipts anyone may hold; the other
+verifies one opening of both children's committed tables, which only a
+prover that still holds those tables can produce. Everything here is quantified over the step relation `R`, the
 join relation `J`, the digest functions `H` and `G`, the keys, the prover
 strategy and the size. `Relation c ports` is the relation of a registered
 word circuit, and `reaches` at those relations is the statement a
@@ -60,27 +64,40 @@ def JoinRelation (c : WordCircuit) (p : Ports) (l r x t : List Word) : Prop :=
 
 /-! ## Keys and the terminal claim -/
 
+/-- How a Join key opens its two children. -/
+inductive Opening where
+  /-- Each child is a closed receipt: the Join verifies the child's own
+      opening, as a Step does. -/
+  | closed
+  /-- Neither child was opened: the Join verifies one opening of the two
+      committed tables, made by a prover that holds both. -/
+  | shared
+  deriving DecidableEq
+
 /-- Which key a receipt is accepted under. Each key fixes the kind word of
-    its own statement, and a parent selects a child's key by that word. -/
+    its own statement (0, 1, 2 for a Join over closed receipts, 3 for a
+    shared-opening Join), and a parent selects a child's key by that word. -/
 inductive Kind where
   | base
   | step
-  | join
+  | join (o : Opening)
   deriving DecidableEq
 
-def Kind.pick {α : Type} : Kind → α → α → α → α
-  | .base, a, _, _ => a
-  | .step, _, b, _ => b
-  | .join, _, _, c => c
+def Kind.pick {α : Type} : Kind → α → α → α → α → α
+  | .base, a, _, _, _ => a
+  | .step, _, b, _, _ => b
+  | .join .closed, _, _, c, _ => c
+  | .join .shared, _, _, _, d => d
 
 /-- The two selector coordinates of a fresh claim: the bits of the kind
-    word 0, 1, 2. -/
+    word 0, 1, 2, 3. -/
 def Kind.lo : Kind → E
   | .step => 1
+  | .join .shared => 1
   | _ => 0
 
 def Kind.hi : Kind → E
-  | .join => 1
+  | .join _ => 1
   | _ => 0
 
 variable {ι : Type}
@@ -92,36 +109,45 @@ abbrev Play (ι : Type) := Strategy ι 79
 def neutral : Carry ι := ⟨fun _ => 0, 0, 0⟩
 
 /-- `ι` indexes the point coordinates a receipt serializes, and `lo`, `hi`
-    are the two that select the map. Mixed points use all three maps. -/
+    are the two that select the map. Mixed points use all four maps.
+    `join` and `merge` are the digest and maps of the Join key over closed
+    receipts, `shared` and `pooled` those of the shared-opening Join key. -/
 structure Keys (ι : Type) where
   base : Digest
   step : Digest
   join : Digest
+  shared : Digest
   lo : ι
   hi : ι
   first : Maps ι
   later : Maps ι
   merge : Maps ι
+  pooled : Maps ι
   zero : first.weight (fun _ => 0) = 0
 
-def Keys.digest (k : Keys ι) (κ : Kind) : Digest := κ.pick k.base k.step k.join
+def Keys.digest (k : Keys ι) (κ : Kind) : Digest := κ.pick k.base k.step k.join k.shared
 
-def Keys.of (k : Keys ι) (κ : Kind) : Maps ι := κ.pick k.first k.later k.merge
+def Keys.of (k : Keys ι) (κ : Kind) : Maps ι := κ.pick k.first k.later k.merge k.pooled
 
-def blend (lo hi : ι) (f g h : (ι → E) → E) (x : ι → E) : E :=
-  lerp (lerp (f x) (g x) (x lo)) (h x) (x hi)
+/-- The four maps over the two selector coordinates: bilinear, so one
+    degree in each selector whichever map a point selects. -/
+def blend (lo hi : ι) (f g h i : (ι → E) → E) (x : ι → E) : E :=
+  lerp (lerp (f x) (g x) (x lo)) (lerp (h x) (i x) (x lo)) (x hi)
 
 def Keys.maps (k : Keys ι) : Maps ι :=
-  ⟨blend k.lo k.hi k.first.weight k.later.weight k.merge.weight,
-   blend k.lo k.hi k.first.correction k.later.correction k.merge.correction⟩
+  ⟨blend k.lo k.hi k.first.weight k.later.weight k.merge.weight k.pooled.weight,
+   blend k.lo k.hi k.first.correction k.later.correction k.merge.correction
+     k.pooled.correction⟩
 
 /-- The terminal decision in Maps::at uses the selectors after mixing
     weight and correction. It is linear in each selector even off the cube. -/
 theorem terminal (k : Keys ι) (c : Carry ι) :
-    c.Holds k.maps ↔ c.val = lerp (lerp
-      (k.first.weight c.x + c.mix * k.first.correction c.x)
-      (k.later.weight c.x + c.mix * k.later.correction c.x) (c.x k.lo))
-      (k.merge.weight c.x + c.mix * k.merge.correction c.x) (c.x k.hi) := by
+    c.Holds k.maps ↔ c.val = lerp
+      (lerp (k.first.weight c.x + c.mix * k.first.correction c.x)
+        (k.later.weight c.x + c.mix * k.later.correction c.x) (c.x k.lo))
+      (lerp (k.merge.weight c.x + c.mix * k.merge.correction c.x)
+        (k.pooled.weight c.x + c.mix * k.pooled.correction c.x) (c.x k.lo))
+      (c.x k.hi) := by
   unfold Claim.Holds Keys.maps blend lerp
   simp only
   grind
@@ -133,7 +159,7 @@ theorem at_kind (k : Keys ι) (κ : Kind) (x : ι → E)
     (hlo : x k.lo = κ.lo) (hhi : x k.hi = κ.hi) :
     k.maps.weight x = (k.of κ).weight x ∧
     k.maps.correction x = (k.of κ).correction x := by
-  cases κ <;> simp only [Kind.lo, Kind.hi] at hlo hhi <;>
+  rcases κ with _ | _ | (_ | _) <;> simp only [Kind.lo, Kind.hi] at hlo hhi <;>
     simp [Keys.maps, blend, Keys.of, Kind.pick, hlo, hhi]
 
 /-- Every round is charged the line degree. A projection round costs 1. -/
@@ -445,11 +471,20 @@ structure Experiment (A : Type) (ι : Type) where
   sfq : A → Prop
   shell : List E → Digest → A → Frame → Counter → Carry ι → Prop
   pending : List E → Digest → A → Frame → Counter → Carry ι → (ι → E) → E → E → Prop
+  /-- The two children of a shared-opening Join together: the
+      proof-dependent equations of both child verifiers without their
+      openings, and the one opening of the two committed tables at the
+      claims those leave, with proposed static answers for each child.
+      In order: the left and right tapes, the two key digests, the anchor,
+      the two statements, sizes and carries, the two fresh points, and the
+      left and right static answers. -/
+  pooled : List E → List E → Digest → Digest → A → Frame → Frame → Counter → Counter →
+    Carry ι → Carry ι → (ι → E) → (ι → E) → E → E → E → E → Prop
 
 variable {A : Type}
 
 /-- **The one assumption of this file.** What must hold of every shell the
-    extraction experiment accepts under the three keys. Nothing in Lean
+    extraction experiment accepts under the four keys. Nothing in Lean
     instantiates it for the Rust keys. Each field names its discharger.
 
     * `base`: an accepted leaf has a valid anchor (trivially, for a
@@ -478,14 +513,28 @@ variable {A : Type}
       `pl`. Discharged by: the same parties as `step`, with
       `CycleWork.join_sound` (`J` of the left state followed by the right,
       `G := joinDigest`) in place of `CycleWork.step_one`.
+    * `shared`: an accepted shared-opening Join shell exposes the same as
+      `join`, except that its children's equations hold only together, as
+      `pooled`: neither child has an opening of its own. Discharged by: the
+      same parties as `join`, with the in-circuit verifier of one opening
+      of both roots (`dsig_binfield::pcs::forest`; not yet lowered to rows)
+      in place of the two opening verifiers.
     * `resolve`: a child's proof-dependent equations together with the two
       exact static answers are a full acceptance of the child. This is the
       completeness direction of the split of the child verifier into a
       proof-dependent part and the registered polynomial `Maps::at`.
       Discharged by: the correspondence between `Query::evaluate_at` and
       the in-circuit weight and correction ports.
+    * `resolve2`: the pooled equations of two children together with the
+      exact static answers of both are a full acceptance of each. Discharged
+      by: the same correspondence for each child, and knowledge soundness of
+      the one opening of the two tables: `ForestRound.round_bound` for the
+      round that binds the table index (a false pair of claims survives it
+      at no more than two coins), the opening of the combined table, and
+      the proximity of the combined stage-0 word, which is not stated in
+      Lean.
 
-    Empty experiments satisfy all four fields. The theorems below are
+    Empty experiments satisfy all six fields. The theorems below are
     therefore about whatever experiments do satisfy them, and say nothing
     until the lowering is established for the real keys. -/
 structure Residual (R : List Word → List Word → List Word → Prop)
@@ -510,9 +559,23 @@ structure Residual (R : List Word → List Word → List Word → Prop)
       G gL.digest gR.digest f.pub f.state = f.digest ∧
       e.pending pl (k.digest κL) a gL nL prevL xL wL cL ∧
       e.pending (pr ++ pl) (k.digest κR) a gR nR prevR xR wR cR
+  shared : ∀ tape a f new out, e.shell tape k.shared a f new out →
+    ∃ t3 tR bR tL bL pr pl gL gR nL nR κL κR prevL prevR xL xR wL cL wR cR,
+      tape = t3 :: tR :: bR :: tL :: bL :: (pr ++ pl) ∧
+      Fork k p (pr ++ pl) bL tL bR tR t3 κL κR prevL prevR out xL xR wL cL wR cR ∧
+      value new = value nL + value nR + 1 ∧
+      J gL.state gR.state f.pub f.state ∧
+      G gL.digest gR.digest f.pub f.state = f.digest ∧
+      e.pooled pl (pr ++ pl) (k.digest κL) (k.digest κR) a gL gR nL nR prevL prevR
+        xL xR wL cL wR cR
   resolve : ∀ tape a g n prev x κ,
     e.pending tape (k.digest κ) a g n prev x ((k.of κ).weight x) ((k.of κ).correction x) →
     e.shell tape (k.digest κ) a g n prev
+  resolve2 : ∀ pl pr a gL gR nL nR prevL prevR xL xR κL κR,
+    e.pooled pl pr (k.digest κL) (k.digest κR) a gL gR nL nR prevL prevR xL xR
+      ((k.of κL).weight xL) ((k.of κL).correction xL)
+      ((k.of κR).weight xR) ((k.of κR).correction xR) →
+    e.shell pl (k.digest κL) a gL nL prevL ∧ e.shell pr (k.digest κR) a gR nR prevR
 
 variable {R : List Word → List Word → List Word → Prop}
   {J : List Word → List Word → List Word → List Word → Prop}
@@ -520,7 +583,7 @@ variable {R : List Word → List Word → List Word → Prop}
 
 /-- The extracted lineage of an accepted receipt: leaves at the registered
     start, and one application of `R` or `J` with a true carry at every
-    inner node. -/
+    inner node. A Join node records which Join key accepted it. -/
 inductive History (R : List Word → List Word → List Word → Prop)
     (J : List Word → List Word → List Word → List Word → Prop)
     (H : Compress) (G : Combine)
@@ -534,7 +597,7 @@ inductive History (R : List Word → List Word → List Word → Prop)
       R g.state f.pub f.state → H g.digest f.pub f.state = f.digest →
       out.Holds k.maps →
       History R J H G k e a (t::b::past) new f out
-  | join {pl pr nL nR gL gR prevL prevR t3 tR bR tL bL new f out} :
+  | join {pl pr nL nR gL gR prevL prevR t3 tR bR tL bL new f out} (o : Opening) :
       History R J H G k e a pl nL gL prevL →
       History R J H G k e a (pr ++ pl) nR gR prevR →
       value new = value nL + value nR + 1 →
@@ -561,13 +624,70 @@ theorem History.reaches {e : Experiment A ι} {a : A}
     refine ⟨sfq, ok, .step log _ _, by simp [Log.size, n, inc], .step run rel, ?_⟩
     simp only [Log.digest, d]
     exact dig
-  | join _ _ inc rel dig ok ihl ihr =>
+  | join _ _ _ inc rel dig ok ihl ihr =>
     obtain ⟨sfq,_,ll,nl,runl,dl⟩ := ihl
     obtain ⟨_,_,lr,nr,runr,dr⟩ := ihr
     refine ⟨sfq, ok, .join ll lr _ _, by simp [Log.size, nl, nr, inc],
       .join runl runr rel, ?_⟩
     simp only [Log.digest, dl, dr]
     exact dig
+
+/-- What either Join key leaves of an accepted shell with a true carry and
+    no earlier fold failure: two accepted child shells with true carries,
+    the size, the join relation and the digest. -/
+def Children (J : List Word → List Word → List Word → List Word → Prop) (G : Combine)
+    (k : Keys ι) (p : Play ι) (e : Experiment A ι) (a : A)
+    (tape : List E) (f : Frame) (count : Counter) : Prop :=
+  ∃ t3 tR bR tL bL pr pl gL gR nL nR κL κR prevL prevR,
+    tape = t3 :: tR :: bR :: tL :: bL :: (pr ++ pl) ∧
+    e.shell pl (k.digest κL) a gL nL prevL ∧ prevL.Holds k.maps ∧
+    e.shell (pr ++ pl) (k.digest κR) a gR nR prevR ∧ prevR.Holds k.maps ∧
+    ¬Leak budget p k.maps (pr ++ pl) ∧
+    value count = value nL + value nR + 1 ∧
+    J gL.state gR.state f.pub f.state ∧
+    G gL.digest gR.digest f.pub f.state = f.digest
+
+/-- **A Join over closed receipts.** Each child is accepted on its own:
+    its proof-dependent equations, which include its own opening, hold
+    separately (`Residual.join`), and its exact static answers alone make
+    it an accepted shell (`Residual.resolve`). Nothing is required of who
+    made the children or of what the prover holds beyond their bytes.
+    Undischarged premise: `Residual` (fields `join`, `resolve`). -/
+theorem closed_children {e : Experiment A ι} {p : Play ι}
+    (res : Residual R J H G k p e) (a : A) (tape : List E) (f : Frame)
+    (count : Counter) (y : Carry ι)
+    (outer : e.shell tape k.join a f count y)
+    (last : y.Holds k.maps) (clean : ¬Leak budget p k.maps tape) :
+    Children J G k p e a tape f count := by
+  obtain ⟨t3,tR,bR,tL,bL,pr,pl,gL,gR,nL,nR,κL,κR,prevL,prevR,xL,xR,wL,cL,wR,cR,
+    rfl,fork,inc,rel,dig,pendL,pendR⟩ := res.join tape a f count y outer
+  obtain ⟨ok,hL,hR,wl,cl,wr,cr⟩ := unfork fork clean last
+  rw [wl,cl] at pendL
+  rw [wr,cr] at pendR
+  exact ⟨t3,tR,bR,tL,bL,pr,pl,gL,gR,nL,nR,κL,κR,prevL,prevR,rfl,
+    res.resolve pl a gL nL prevL xL κL pendL, hL,
+    res.resolve (pr ++ pl) a gR nR prevR xR κR pendR, hR, ok, inc, rel, dig⟩
+
+/-- **A shared-opening Join.** The children are accepted only together:
+    the equations of both child verifiers and the one opening of the two
+    committed tables hold as one fact (`Residual.shared`), and the exact
+    static answers of both children are needed before either is an
+    accepted shell (`Residual.resolve2`). No child has an opening of its
+    own, so no receipt of a child exists: the prover of the Join holds both
+    tables. The conclusion is the one of `closed_children`.
+    Undischarged premise: `Residual` (fields `shared`, `resolve2`). -/
+theorem shared_children {e : Experiment A ι} {p : Play ι}
+    (res : Residual R J H G k p e) (a : A) (tape : List E) (f : Frame)
+    (count : Counter) (y : Carry ι)
+    (outer : e.shell tape k.shared a f count y)
+    (last : y.Holds k.maps) (clean : ¬Leak budget p k.maps tape) :
+    Children J G k p e a tape f count := by
+  obtain ⟨t3,tR,bR,tL,bL,pr,pl,gL,gR,nL,nR,κL,κR,prevL,prevR,xL,xR,wL,cL,wR,cR,
+    rfl,fork,inc,rel,dig,pend⟩ := res.shared tape a f count y outer
+  obtain ⟨ok,hL,hR,wl,cl,wr,cr⟩ := unfork fork clean last
+  rw [wl,cl,wr,cr] at pend
+  obtain ⟨accL,accR⟩ := res.resolve2 pl (pr ++ pl) a gL gR nL nR prevL prevR xL xR κL κR pend
+  exact ⟨t3,tR,bR,tL,bL,pr,pl,gL,gR,nL,nR,κL,κR,prevL,prevR,rfl,accL,hL,accR,hR,ok,inc,rel,dig⟩
 
 private theorem lineage {e : Experiment A ι} {p : Play ι}
     (localOK : Residual R J H G k p e) (a : A) (n : Nat) :
@@ -591,21 +711,20 @@ private theorem lineage {e : Experiment A ι} {p : Play ι}
         simp only [List.length_cons] at len
         omega
       exact .step (ih past.length shorter past rfl κ' old g prev acc holds ok) inc rel dig last
-    | join =>
-      obtain ⟨t3,tR,bR,tL,bL,pr,pl,gL,gR,nL,nR,κL,κR,prevL,prevR,xL,xR,wL,cL,wR,cR,
-        rfl,fork,inc,rel,dig,pendL,pendR⟩ := localOK.join tape a f count y outer
-      obtain ⟨ok,hL,hR,wl,cl,wr,cr⟩ := unfork fork clean last
-      rw [wl,cl] at pendL
-      rw [wr,cr] at pendR
-      have accL := localOK.resolve pl a gL nL prevL xL κL pendL
-      have accR := localOK.resolve (pr ++ pl) a gR nR prevR xR κR pendR
+    | join o =>
+      have kids : Children J G k p e a tape f count := by
+        cases o with
+        | closed => exact closed_children localOK a tape f count y outer last clean
+        | shared => exact shared_children localOK a tape f count y outer last clean
+      obtain ⟨t3,tR,bR,tL,bL,pr,pl,gL,gR,nL,nR,κL,κR,prevL,prevR,rfl,accL,hL,accR,hR,ok,
+        inc,rel,dig⟩ := kids
       have lenR : (pr ++ pl).length < n := by
         simp only [List.length_cons] at len
         omega
       have lenL : pl.length < n := by
         simp only [List.length_append] at lenR
         omega
-      exact .join
+      exact .join o
         (ih pl.length lenL pl rfl κL nL gL prevL accL hL (fun hh => ok (Leak.append pr hh)))
         (ih (pr ++ pl).length lenR _ rfl κR nR gR prevR accR hR ok)
         inc rel dig last
@@ -621,7 +740,7 @@ theorem induction_at {e : Experiment A ι} {p : Play ι}
     History R J H G k e a tape count f y :=
   lineage localOK a tape.length tape rfl κ count f y outer last clean
 
-#assert_std_axioms History.reaches induction_at
+#assert_std_axioms closed_children shared_children History.reaches induction_at
 
 /-! ## The failure event and its count -/
 
