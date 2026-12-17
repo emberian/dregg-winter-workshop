@@ -212,7 +212,7 @@ safety [anti_sybil_self_slash_loss] ¬ sybil_self_slash_free
   challenge_window := 1,
   respond_window := 2,
   max_slots := 3
-}
+} (sequential := true)
 
 /-! ### 2. Mutation Attacks Verified Live by `#model_check` (`#guard_msgs`) -/
 
@@ -253,7 +253,7 @@ error: ❌ Violation: safety_failure (violates: no_payout_from_unfinalized_tip)
     paid_from_unfinalized = false
     paid_from_fraudulent = false
     sybil_self_slash_free = false
-  State 1 (via assert_spine_tip(a=1, bad_rf=false, bad_ng=true, bad_oz=true)):
+  State 1 (via assert_spine_tip(a=0, bad_rf=true, bad_ng=true, bad_oz=true)):
     slot = 0
     finalized_height = 0
     finalized_tip_valid = true
@@ -261,10 +261,10 @@ error: ❌ Violation: safety_failure (violates: no_payout_from_unfinalized_tip)
     tip_height = 1
     tip_deadline = 1
     respond_deadline = 0
-    tip_asserter = 1
+    tip_asserter = 0
     tip_challenger = 0
     challenged_class = fcReceiptFold
-    tip_bad_rf = false
+    tip_bad_rf = true
     tip_bad_ng = true
     tip_bad_oz = true
     class_defended = {}
@@ -276,7 +276,7 @@ error: ❌ Violation: safety_failure (violates: no_payout_from_unfinalized_tip)
     paid_from_unfinalized = false
     paid_from_fraudulent = false
     sybil_self_slash_free = false
-  State 2 (via claim_zk_spine_outbox(n=1)):
+  State 2 (via claim_zk_spine_outbox(n=0)):
     slot = 0
     finalized_height = 0
     finalized_tip_valid = true
@@ -284,15 +284,15 @@ error: ❌ Violation: safety_failure (violates: no_payout_from_unfinalized_tip)
     tip_height = 1
     tip_deadline = 1
     respond_deadline = 0
-    tip_asserter = 1
+    tip_asserter = 0
     tip_challenger = 0
     challenged_class = fcReceiptFold
-    tip_bad_rf = false
+    tip_bad_rf = true
     tip_bad_ng = true
     tip_bad_oz = true
     class_defended = {}
     vault_balance = 9
-    payout_nf_spent = {1}
+    payout_nf_spent = {0}
     payout_count = 1
     asserter_slashed = false
     challenger_slashed = false
@@ -312,7 +312,7 @@ error: ❌ Violation: safety_failure (violates: no_payout_from_unfinalized_tip)
   challenge_window := 1,
   respond_window := 1,
   max_slots := 2
-}
+} (sequential := true)
 
 -- Attack E2: Skipping `PHASE_VERIFIED` check on `ObjectLaneZkFault` lets a fraudulent tip defend,
 -- finalize, and pay out from `ZkSpineVault`!
@@ -352,7 +352,7 @@ error: ❌ Violation: safety_failure (violates: no_bad_class_defended)
     paid_from_unfinalized = false
     paid_from_fraudulent = false
     sybil_self_slash_free = false
-  State 1 (via assert_spine_tip(a=0, bad_rf=true, bad_ng=false, bad_oz=true)):
+  State 1 (via assert_spine_tip(a=0, bad_rf=true, bad_ng=true, bad_oz=true)):
     slot = 0
     finalized_height = 0
     finalized_tip_valid = true
@@ -364,7 +364,7 @@ error: ❌ Violation: safety_failure (violates: no_bad_class_defended)
     tip_challenger = 0
     challenged_class = fcReceiptFold
     tip_bad_rf = true
-    tip_bad_ng = false
+    tip_bad_ng = true
     tip_bad_oz = true
     class_defended = {}
     vault_balance = 10
@@ -387,7 +387,7 @@ error: ❌ Violation: safety_failure (violates: no_bad_class_defended)
     tip_challenger = 0
     challenged_class = fcObjectLaneZk
     tip_bad_rf = true
-    tip_bad_ng = false
+    tip_bad_ng = true
     tip_bad_oz = true
     class_defended = {}
     vault_balance = 10
@@ -410,7 +410,7 @@ error: ❌ Violation: safety_failure (violates: no_bad_class_defended)
     tip_challenger = 0
     challenged_class = fcObjectLaneZk
     tip_bad_rf = true
-    tip_bad_ng = false
+    tip_bad_ng = true
     tip_bad_oz = true
     class_defended = {fcObjectLaneZk}
     vault_balance = 10
@@ -434,7 +434,7 @@ error: ❌ Violation: safety_failure (violates: no_bad_class_defended)
   challenge_window := 1,
   respond_window := 1,
   max_slots := 3
-}
+} (sequential := true)
 
 -- Attack E3: Skipping `SortedGapNft` check on `NullifierGapFault` lets a fraudulent tip defend!
 /--
@@ -449,6 +449,276 @@ error: ❌ Violation: safety_failure (violates: no_bad_class_defended)
     honest_watcher_active = true
     challenge_window = 1
     respond_window = 1
+    max_slots = 3
+  State 0 (via init):
+    slot = 0
+    finalized_height = 0
+    finalized_tip_valid = true
+    tip_state = tsNone
+    tip_height = 0
+    tip_deadline = 0
+    respond_deadline = 0
+    tip_asserter = 0
+    tip_challenger = 0
+    challenged_class = fcReceiptFold
+    tip_bad_rf = false
+    tip_bad_ng = false
+    tip_bad_oz = false
+    class_defended = {}
+    vault_balance = 10
+    payout_nf_spent = {}
+    payout_count = 0
+    asserter_slashed = false
+    challenger_slashed = false
+    paid_from_unfinalized = false
+    paid_from_fraudulent = false
+    sybil_self_slash_free = false
+  State 1 (via assert_spine_tip(a=0, bad_rf=true, bad_ng=true, bad_oz=true)):
+    slot = 0
+    finalized_height = 0
+    finalized_tip_valid = true
+    tip_state = tsPending
+    tip_height = 1
+    tip_deadline = 1
+    respond_deadline = 0
+    tip_asserter = 0
+    tip_challenger = 0
+    challenged_class = fcReceiptFold
+    tip_bad_rf = true
+    tip_bad_ng = true
+    tip_bad_oz = true
+    class_defended = {}
+    vault_balance = 10
+    payout_nf_spent = {}
+    payout_count = 0
+    asserter_slashed = false
+    challenger_slashed = false
+    paid_from_unfinalized = false
+    paid_from_fraudulent = false
+    sybil_self_slash_free = false
+  State 2 (via challenge_spine_tip(c=0, fc=fcNullifierGap)):
+    slot = 0
+    finalized_height = 0
+    finalized_tip_valid = true
+    tip_state = tsChallenged
+    tip_height = 1
+    tip_deadline = 1
+    respond_deadline = 1
+    tip_asserter = 0
+    tip_challenger = 0
+    challenged_class = fcNullifierGap
+    tip_bad_rf = true
+    tip_bad_ng = true
+    tip_bad_oz = true
+    class_defended = {}
+    vault_balance = 10
+    payout_nf_spent = {}
+    payout_count = 0
+    asserter_slashed = false
+    challenger_slashed = false
+    paid_from_unfinalized = false
+    paid_from_fraudulent = false
+    sybil_self_slash_free = false
+  State 3 (via respond_spine_tip):
+    slot = 0
+    finalized_height = 0
+    finalized_tip_valid = true
+    tip_state = tsPending
+    tip_height = 1
+    tip_deadline = 1
+    respond_deadline = 1
+    tip_asserter = 0
+    tip_challenger = 0
+    challenged_class = fcNullifierGap
+    tip_bad_rf = true
+    tip_bad_ng = true
+    tip_bad_oz = true
+    class_defended = {fcNullifierGap}
+    vault_balance = 10
+    payout_nf_spent = {}
+    payout_count = 0
+    asserter_slashed = false
+    challenger_slashed = true
+    paid_from_unfinalized = false
+    paid_from_fraudulent = false
+    sybil_self_slash_free = false
+-/
+#guard_msgs in
+#model_check interpreted { actor := Fin 2, nonce := Fin 2 } {
+  require_finalized_tip_for_payout := true,
+  verify_receipt_fold := true,
+  verify_nullifier_gap := false,
+  verify_object_lane_zk := true,
+  anti_sybil_slash_split := true,
+  extend_deadline_on_defend := true,
+  honest_watcher_active := true,
+  challenge_window := 1,
+  respond_window := 1,
+  max_slots := 3
+} (sequential := true)
+
+-- Attack E4: 100% finder bounty (`anti_sybil_slash_split := false`) allows free Sybil self-slash!
+/--
+error: ❌ Violation: safety_failure (violates: anti_sybil_self_slash_loss)
+  Theory:
+    require_finalized_tip_for_payout = true
+    verify_receipt_fold = true
+    verify_nullifier_gap = true
+    verify_object_lane_zk = true
+    anti_sybil_slash_split = false
+    extend_deadline_on_defend = true
+    honest_watcher_active = true
+    challenge_window = 1
+    respond_window = 1
+    max_slots = 3
+  State 0 (via init):
+    slot = 0
+    finalized_height = 0
+    finalized_tip_valid = true
+    tip_state = tsNone
+    tip_height = 0
+    tip_deadline = 0
+    respond_deadline = 0
+    tip_asserter = 0
+    tip_challenger = 0
+    challenged_class = fcReceiptFold
+    tip_bad_rf = false
+    tip_bad_ng = false
+    tip_bad_oz = false
+    class_defended = {}
+    vault_balance = 10
+    payout_nf_spent = {}
+    payout_count = 0
+    asserter_slashed = false
+    challenger_slashed = false
+    paid_from_unfinalized = false
+    paid_from_fraudulent = false
+    sybil_self_slash_free = false
+  State 1 (via assert_spine_tip(a=0, bad_rf=true, bad_ng=true, bad_oz=true)):
+    slot = 0
+    finalized_height = 0
+    finalized_tip_valid = true
+    tip_state = tsPending
+    tip_height = 1
+    tip_deadline = 1
+    respond_deadline = 0
+    tip_asserter = 0
+    tip_challenger = 0
+    challenged_class = fcReceiptFold
+    tip_bad_rf = true
+    tip_bad_ng = true
+    tip_bad_oz = true
+    class_defended = {}
+    vault_balance = 10
+    payout_nf_spent = {}
+    payout_count = 0
+    asserter_slashed = false
+    challenger_slashed = false
+    paid_from_unfinalized = false
+    paid_from_fraudulent = false
+    sybil_self_slash_free = false
+  State 2 (via challenge_spine_tip(c=0, fc=fcReceiptFold)):
+    slot = 0
+    finalized_height = 0
+    finalized_tip_valid = true
+    tip_state = tsChallenged
+    tip_height = 1
+    tip_deadline = 1
+    respond_deadline = 1
+    tip_asserter = 0
+    tip_challenger = 0
+    challenged_class = fcReceiptFold
+    tip_bad_rf = true
+    tip_bad_ng = true
+    tip_bad_oz = true
+    class_defended = {}
+    vault_balance = 10
+    payout_nf_spent = {}
+    payout_count = 0
+    asserter_slashed = false
+    challenger_slashed = false
+    paid_from_unfinalized = false
+    paid_from_fraudulent = false
+    sybil_self_slash_free = false
+  State 3 (via advance_slot):
+    slot = 1
+    finalized_height = 0
+    finalized_tip_valid = true
+    tip_state = tsChallenged
+    tip_height = 1
+    tip_deadline = 1
+    respond_deadline = 1
+    tip_asserter = 0
+    tip_challenger = 0
+    challenged_class = fcReceiptFold
+    tip_bad_rf = true
+    tip_bad_ng = true
+    tip_bad_oz = true
+    class_defended = {}
+    vault_balance = 10
+    payout_nf_spent = {}
+    payout_count = 0
+    asserter_slashed = false
+    challenger_slashed = false
+    paid_from_unfinalized = false
+    paid_from_fraudulent = false
+    sybil_self_slash_free = false
+  State 4 (via slash_unanswered_spine_tip):
+    slot = 1
+    finalized_height = 0
+    finalized_tip_valid = true
+    tip_state = tsSlashed
+    tip_height = 1
+    tip_deadline = 1
+    respond_deadline = 1
+    tip_asserter = 0
+    tip_challenger = 0
+    challenged_class = fcReceiptFold
+    tip_bad_rf = true
+    tip_bad_ng = true
+    tip_bad_oz = true
+    class_defended = {}
+    vault_balance = 10
+    payout_nf_spent = {}
+    payout_count = 0
+    asserter_slashed = true
+    challenger_slashed = false
+    paid_from_unfinalized = false
+    paid_from_fraudulent = false
+    sybil_self_slash_free = true
+-/
+#guard_msgs in
+#model_check interpreted { actor := Fin 2, nonce := Fin 2 } {
+  require_finalized_tip_for_payout := true,
+  verify_receipt_fold := true,
+  verify_nullifier_gap := true,
+  verify_object_lane_zk := true,
+  anti_sybil_slash_split := false,
+  extend_deadline_on_defend := true,
+  honest_watcher_active := true,
+  challenge_window := 1,
+  respond_window := 1,
+  max_slots := 3
+} (sequential := true)
+
+-- Attack E5 (Protocol-level window-masking attack!): If `respond_spine_tip` does NOT extend
+-- `tip_deadline` when returning from a bogus challenge (`extend_deadline_on_defend := false`,
+-- `respond_window = 2 > challenge_window = 1`), an accomplice challenges a VALID fault class
+-- (`fcReceiptFold`), stalls past `tip_deadline`, lets the asserter defend `fcReceiptFold`, and
+-- immediately finalizes a fraudulent `ObjectLaneZkFault` tip without an honest watcher ever getting
+-- a turn!
+/--
+error: ❌ Violation: safety_failure (violates: finalized_tips_always_valid)
+  Theory:
+    require_finalized_tip_for_payout = true
+    verify_receipt_fold = true
+    verify_nullifier_gap = true
+    verify_object_lane_zk = true
+    anti_sybil_slash_split = true
+    extend_deadline_on_defend = false
+    honest_watcher_active = true
+    challenge_window = 1
+    respond_window = 2
     max_slots = 3
   State 0 (via init):
     slot = 0
@@ -496,137 +766,16 @@ error: ❌ Violation: safety_failure (violates: no_bad_class_defended)
     paid_from_unfinalized = false
     paid_from_fraudulent = false
     sybil_self_slash_free = false
-  State 2 (via challenge_spine_tip(c=0, fc=fcNullifierGap)):
+  State 2 (via challenge_spine_tip(c=0, fc=fcObjectLaneZk)):
     slot = 0
     finalized_height = 0
     finalized_tip_valid = true
     tip_state = tsChallenged
     tip_height = 1
     tip_deadline = 1
-    respond_deadline = 1
+    respond_deadline = 2
     tip_asserter = 0
     tip_challenger = 0
-    challenged_class = fcNullifierGap
-    tip_bad_rf = true
-    tip_bad_ng = true
-    tip_bad_oz = false
-    class_defended = {}
-    vault_balance = 10
-    payout_nf_spent = {}
-    payout_count = 0
-    asserter_slashed = false
-    challenger_slashed = false
-    paid_from_unfinalized = false
-    paid_from_fraudulent = false
-    sybil_self_slash_free = false
-  State 3 (via respond_spine_tip):
-    slot = 0
-    finalized_height = 0
-    finalized_tip_valid = true
-    tip_state = tsPending
-    tip_height = 1
-    tip_deadline = 1
-    respond_deadline = 1
-    tip_asserter = 0
-    tip_challenger = 0
-    challenged_class = fcNullifierGap
-    tip_bad_rf = true
-    tip_bad_ng = true
-    tip_bad_oz = false
-    class_defended = {fcNullifierGap}
-    vault_balance = 10
-    payout_nf_spent = {}
-    payout_count = 0
-    asserter_slashed = false
-    challenger_slashed = true
-    paid_from_unfinalized = false
-    paid_from_fraudulent = false
-    sybil_self_slash_free = false
--/
-#guard_msgs in
-#model_check interpreted { actor := Fin 2, nonce := Fin 2 } {
-  require_finalized_tip_for_payout := true,
-  verify_receipt_fold := true,
-  verify_nullifier_gap := false,
-  verify_object_lane_zk := true,
-  anti_sybil_slash_split := true,
-  extend_deadline_on_defend := true,
-  honest_watcher_active := true,
-  challenge_window := 1,
-  respond_window := 1,
-  max_slots := 3
-}
-
--- Attack E4: 100% finder bounty (`anti_sybil_slash_split := false`) allows free Sybil self-slash!
-/--
-error: ❌ Violation: safety_failure (violates: anti_sybil_self_slash_loss)
-  Theory:
-    require_finalized_tip_for_payout = true
-    verify_receipt_fold = true
-    verify_nullifier_gap = true
-    verify_object_lane_zk = true
-    anti_sybil_slash_split = false
-    extend_deadline_on_defend = true
-    honest_watcher_active = true
-    challenge_window = 1
-    respond_window = 1
-    max_slots = 3
-  State 0 (via init):
-    slot = 0
-    finalized_height = 0
-    finalized_tip_valid = true
-    tip_state = tsNone
-    tip_height = 0
-    tip_deadline = 0
-    respond_deadline = 0
-    tip_asserter = 0
-    tip_challenger = 0
-    challenged_class = fcReceiptFold
-    tip_bad_rf = false
-    tip_bad_ng = false
-    tip_bad_oz = false
-    class_defended = {}
-    vault_balance = 10
-    payout_nf_spent = {}
-    payout_count = 0
-    asserter_slashed = false
-    challenger_slashed = false
-    paid_from_unfinalized = false
-    paid_from_fraudulent = false
-    sybil_self_slash_free = false
-  State 1 (via assert_spine_tip(a=1, bad_rf=true, bad_ng=true, bad_oz=false)):
-    slot = 0
-    finalized_height = 0
-    finalized_tip_valid = true
-    tip_state = tsPending
-    tip_height = 1
-    tip_deadline = 1
-    respond_deadline = 0
-    tip_asserter = 1
-    tip_challenger = 0
-    challenged_class = fcReceiptFold
-    tip_bad_rf = true
-    tip_bad_ng = true
-    tip_bad_oz = false
-    class_defended = {}
-    vault_balance = 10
-    payout_nf_spent = {}
-    payout_count = 0
-    asserter_slashed = false
-    challenger_slashed = false
-    paid_from_unfinalized = false
-    paid_from_fraudulent = false
-    sybil_self_slash_free = false
-  State 2 (via challenge_spine_tip(c=1, fc=fcObjectLaneZk)):
-    slot = 0
-    finalized_height = 0
-    finalized_tip_valid = true
-    tip_state = tsChallenged
-    tip_height = 1
-    tip_deadline = 1
-    respond_deadline = 1
-    tip_asserter = 1
-    tip_challenger = 1
     challenged_class = fcObjectLaneZk
     tip_bad_rf = true
     tip_bad_ng = true
@@ -647,162 +796,13 @@ error: ❌ Violation: safety_failure (violates: anti_sybil_self_slash_loss)
     tip_state = tsChallenged
     tip_height = 1
     tip_deadline = 1
-    respond_deadline = 1
-    tip_asserter = 1
-    tip_challenger = 1
+    respond_deadline = 2
+    tip_asserter = 0
+    tip_challenger = 0
     challenged_class = fcObjectLaneZk
     tip_bad_rf = true
     tip_bad_ng = true
     tip_bad_oz = false
-    class_defended = {}
-    vault_balance = 10
-    payout_nf_spent = {}
-    payout_count = 0
-    asserter_slashed = false
-    challenger_slashed = false
-    paid_from_unfinalized = false
-    paid_from_fraudulent = false
-    sybil_self_slash_free = false
-  State 4 (via slash_unanswered_spine_tip):
-    slot = 1
-    finalized_height = 0
-    finalized_tip_valid = true
-    tip_state = tsSlashed
-    tip_height = 1
-    tip_deadline = 1
-    respond_deadline = 1
-    tip_asserter = 1
-    tip_challenger = 1
-    challenged_class = fcObjectLaneZk
-    tip_bad_rf = true
-    tip_bad_ng = true
-    tip_bad_oz = false
-    class_defended = {}
-    vault_balance = 10
-    payout_nf_spent = {}
-    payout_count = 0
-    asserter_slashed = true
-    challenger_slashed = false
-    paid_from_unfinalized = false
-    paid_from_fraudulent = false
-    sybil_self_slash_free = true
--/
-#guard_msgs in
-#model_check interpreted { actor := Fin 2, nonce := Fin 2 } {
-  require_finalized_tip_for_payout := true,
-  verify_receipt_fold := true,
-  verify_nullifier_gap := true,
-  verify_object_lane_zk := true,
-  anti_sybil_slash_split := false,
-  extend_deadline_on_defend := true,
-  honest_watcher_active := true,
-  challenge_window := 1,
-  respond_window := 1,
-  max_slots := 3
-}
-
--- Attack E5 (Protocol-level window-masking attack!): If `respond_spine_tip` does NOT extend
--- `tip_deadline` when returning from a bogus challenge (`extend_deadline_on_defend := false`,
--- `respond_window = 2 > challenge_window = 1`), an accomplice challenges a VALID fault class
--- (`fcReceiptFold`), stalls past `tip_deadline`, lets the asserter defend `fcReceiptFold`, and
--- immediately finalizes a fraudulent `ObjectLaneZkFault` tip without an honest watcher ever getting
--- a turn!
-/--
-error: ❌ Violation: safety_failure (violates: finalized_tips_always_valid)
-  Theory:
-    require_finalized_tip_for_payout = true
-    verify_receipt_fold = true
-    verify_nullifier_gap = true
-    verify_object_lane_zk = true
-    anti_sybil_slash_split = true
-    extend_deadline_on_defend = false
-    honest_watcher_active = true
-    challenge_window = 1
-    respond_window = 2
-    max_slots = 3
-  State 0 (via init):
-    slot = 0
-    finalized_height = 0
-    finalized_tip_valid = true
-    tip_state = tsNone
-    tip_height = 0
-    tip_deadline = 0
-    respond_deadline = 0
-    tip_asserter = 0
-    tip_challenger = 0
-    challenged_class = fcReceiptFold
-    tip_bad_rf = false
-    tip_bad_ng = false
-    tip_bad_oz = false
-    class_defended = {}
-    vault_balance = 10
-    payout_nf_spent = {}
-    payout_count = 0
-    asserter_slashed = false
-    challenger_slashed = false
-    paid_from_unfinalized = false
-    paid_from_fraudulent = false
-    sybil_self_slash_free = false
-  State 1 (via assert_spine_tip(a=0, bad_rf=false, bad_ng=false, bad_oz=true)):
-    slot = 0
-    finalized_height = 0
-    finalized_tip_valid = true
-    tip_state = tsPending
-    tip_height = 1
-    tip_deadline = 1
-    respond_deadline = 0
-    tip_asserter = 0
-    tip_challenger = 0
-    challenged_class = fcReceiptFold
-    tip_bad_rf = false
-    tip_bad_ng = false
-    tip_bad_oz = true
-    class_defended = {}
-    vault_balance = 10
-    payout_nf_spent = {}
-    payout_count = 0
-    asserter_slashed = false
-    challenger_slashed = false
-    paid_from_unfinalized = false
-    paid_from_fraudulent = false
-    sybil_self_slash_free = false
-  State 2 (via challenge_spine_tip(c=0, fc=fcReceiptFold)):
-    slot = 0
-    finalized_height = 0
-    finalized_tip_valid = true
-    tip_state = tsChallenged
-    tip_height = 1
-    tip_deadline = 1
-    respond_deadline = 2
-    tip_asserter = 0
-    tip_challenger = 0
-    challenged_class = fcReceiptFold
-    tip_bad_rf = false
-    tip_bad_ng = false
-    tip_bad_oz = true
-    class_defended = {}
-    vault_balance = 10
-    payout_nf_spent = {}
-    payout_count = 0
-    asserter_slashed = false
-    challenger_slashed = false
-    paid_from_unfinalized = false
-    paid_from_fraudulent = false
-    sybil_self_slash_free = false
-  State 3 (via advance_slot):
-    slot = 1
-    finalized_height = 0
-    finalized_tip_valid = true
-    tip_state = tsChallenged
-    tip_height = 1
-    tip_deadline = 1
-    respond_deadline = 2
-    tip_asserter = 0
-    tip_challenger = 0
-    challenged_class = fcReceiptFold
-    tip_bad_rf = false
-    tip_bad_ng = false
-    tip_bad_oz = true
     class_defended = {}
     vault_balance = 10
     payout_nf_spent = {}
@@ -822,11 +822,11 @@ error: ❌ Violation: safety_failure (violates: finalized_tips_always_valid)
     respond_deadline = 2
     tip_asserter = 0
     tip_challenger = 0
-    challenged_class = fcReceiptFold
-    tip_bad_rf = false
-    tip_bad_ng = false
-    tip_bad_oz = true
-    class_defended = {fcReceiptFold}
+    challenged_class = fcObjectLaneZk
+    tip_bad_rf = true
+    tip_bad_ng = true
+    tip_bad_oz = false
+    class_defended = {fcObjectLaneZk}
     vault_balance = 10
     payout_nf_spent = {}
     payout_count = 0
@@ -845,11 +845,11 @@ error: ❌ Violation: safety_failure (violates: finalized_tips_always_valid)
     respond_deadline = 2
     tip_asserter = 0
     tip_challenger = 0
-    challenged_class = fcReceiptFold
-    tip_bad_rf = false
-    tip_bad_ng = false
-    tip_bad_oz = true
-    class_defended = {fcReceiptFold}
+    challenged_class = fcObjectLaneZk
+    tip_bad_rf = true
+    tip_bad_ng = true
+    tip_bad_oz = false
+    class_defended = {fcObjectLaneZk}
     vault_balance = 10
     payout_nf_spent = {}
     payout_count = 0
@@ -871,7 +871,7 @@ error: ❌ Violation: safety_failure (violates: finalized_tips_always_valid)
   challenge_window := 1,
   respond_window := 2,
   max_slots := 3
-}
+} (sequential := true)
 
 /-! ### 3. Symbolic SMT Reachability & Attack Traces -/
 

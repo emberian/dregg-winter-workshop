@@ -264,7 +264,7 @@ safety [refuted_claim_slashes_and_pays_bounty] dep_claim_refuted → (dep_claima
   dep_window := 1,
   max_eras := 2,
   max_episodes := 3
-}
+} (sequential := true)
 
 -- Scenario D-Dead: Primary endpoint is genuinely dead; silence enters lcHibernating (never weak fallback),
 -- and bonded universal-negative deprecation beacon cleanly migrates to subApprovedSuccessor!
@@ -279,7 +279,7 @@ safety [refuted_claim_slashes_and_pays_bounty] dep_claim_refuted → (dep_claima
   dep_window := 1,
   max_eras := 2,
   max_episodes := 2
-}
+} (sequential := true)
 
 /-! ### 2. Mutation Attacks Verified Live by `#model_check` (`#guard_msgs`) -/
 
@@ -377,7 +377,7 @@ error: ❌ Violation: safety_failure (violates: no_silent_auto_downgrade)
   dep_window := 1,
   max_eras := 2,
   max_episodes := 2
-}
+} (sequential := true)
 
 -- Attack D2: Setting `k_reaffirm := 1` lets a 1-episode prompt injection hijack successor authority!
 /--
@@ -472,7 +472,7 @@ error: ❌ Violation: safety_failure (violates: single_injection_cannot_hijack)
   dep_window := 1,
   max_eras := 2,
   max_episodes := 2
-}
+} (sequential := true)
 
 -- Attack D3: Disabling `single_dissent_veto` allows migration EVEN AFTER a clean dissent episode!
 /--
@@ -532,7 +532,7 @@ error: ❌ Violation: safety_failure (violates: dissent_vetoes_pending_successor
     dep_claimant_slashed = false
     refutation_bounty_paid = false
     false_dep_migrated_while_alive = false
-  State 2 (via clean_dissent_successor):
+  State 2 (via clean_reaffirm_successor):
     lifecycle = lcActive
     substrate = subPrimaryFrontier
     era = 0
@@ -541,11 +541,11 @@ error: ❌ Violation: safety_failure (violates: dissent_vetoes_pending_successor
     treasury_spent_while_hibernating = false
     pending_succ = true
     pending_target = subApprovedSuccessor
-    reaffirm_count = 1
-    last_reaffirm_ep = 1
+    reaffirm_count = 2
+    last_reaffirm_ep = 2
     proposal_from_injection = false
     injection_used = false
-    dissent_on_pending = true
+    dissent_on_pending = false
     migrated_after_dissent = false
     dep_claim_active = false
     dep_claim_start_era = 0
@@ -554,7 +554,7 @@ error: ❌ Violation: safety_failure (violates: dissent_vetoes_pending_successor
     dep_claimant_slashed = false
     refutation_bounty_paid = false
     false_dep_migrated_while_alive = false
-  State 3 (via clean_reaffirm_successor):
+  State 3 (via clean_dissent_successor):
     lifecycle = lcActive
     substrate = subPrimaryFrontier
     era = 0
@@ -564,7 +564,7 @@ error: ❌ Violation: safety_failure (violates: dissent_vetoes_pending_successor
     pending_succ = true
     pending_target = subApprovedSuccessor
     reaffirm_count = 2
-    last_reaffirm_ep = 3
+    last_reaffirm_ep = 2
     proposal_from_injection = false
     injection_used = false
     dissent_on_pending = true
@@ -586,7 +586,7 @@ error: ❌ Violation: safety_failure (violates: dissent_vetoes_pending_successor
     pending_succ = false
     pending_target = subApprovedSuccessor
     reaffirm_count = 2
-    last_reaffirm_ep = 3
+    last_reaffirm_ep = 2
     proposal_from_injection = false
     injection_used = false
     dissent_on_pending = true
@@ -611,7 +611,7 @@ error: ❌ Violation: safety_failure (violates: dissent_vetoes_pending_successor
   dep_window := 1,
   max_eras := 2,
   max_episodes := 3
-}
+} (sequential := true)
 
 -- Attack D4: Disabling `canary_refutation_enabled` lets a false deprecation claim hijack a LIVE endpoint!
 /--
@@ -728,7 +728,7 @@ error: ❌ Violation: safety_failure (violates: live_endpoint_never_falsely_depr
   dep_window := 1,
   max_eras := 2,
   max_episodes := 2
-}
+} (sequential := true)
 
 /-! ### 3. Symbolic SMT Reachability & Exploit Traces -/
 
