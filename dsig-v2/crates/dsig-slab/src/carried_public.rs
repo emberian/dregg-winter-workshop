@@ -45,10 +45,8 @@ use dsig_field::keccak::{RC, Sponge, turboshake256};
 use dsig_keccak_gkr::{KeccakDeferredObligations, ROW_VARS as KECCAK_ROW_VARS, STATE_BITS as KECCAK_STATE_BITS, forward_linear_chi, wiring_vector_sides};
 
 use crate::layout::{Layout, PureTilingPiece};
-use crate::word_ops::{
-    WordSystem, accumulate_step_weights_sides, compute_const_sum_sides, const_rows_table,
-    eval_step_weight_sides, forward_step_rows_at_col,
-};
+use crate::word_ops::{WordSystem, accumulate_step_weights_sides, const_rows_table, forward_step_rows_at_col};
+use crate::word_rows_lean::WordRowsEval;
 
 mod keccak_eval;
 
@@ -1311,21 +1309,25 @@ impl PublicMatrixOracle for KeccakIotaOracle {
 // ------------------------------------------------------------------------------------------------
 
 /// Public-matrix oracle for a `WordSystem`'s linear constraint wiring matrix
-/// `W_reg~(rho_j: 6, rho_w: wv, r_j: 6, r_i: rv, r_side: 2)`.
+/// `W_reg~(rho_j: 6, rho_w: wv, r_j: 6, r_i: rv, r_side: 2)`, evaluated by the compiled step
+/// weight (built once per oracle).
 pub struct WordSystemWiringOracle<'a> {
     system: &'a WordSystem,
     matrix_id: BinDigest,
     row_vars: usize,
     word_vars: usize,
+    ev: std::sync::Mutex<WordRowsEval>,
 }
 
 impl<'a> WordSystemWiringOracle<'a> {
     pub fn new(system: &'a WordSystem) -> Self {
+        let ev = WordRowsEval::new(system).expect("a validated word system's rows are placed");
         Self {
             system,
             matrix_id: word_system_wiring_matrix_id(system),
-            row_vars: system.transparent_row_vars(),
-            word_vars: system.transparent_word_vars(),
+            row_vars: ev.row_vars(),
+            word_vars: ev.word_vars(),
+            ev: std::sync::Mutex::new(ev),
         }
     }
 }
@@ -1349,14 +1351,11 @@ impl PublicMatrixOracle for WordSystemWiringOracle<'_> {
         let r_i = &point[col_vars + BIT_VARS..col_vars + row_vars];
         let r_side = &point[col_vars + row_vars..];
         let eq_s = eq_table(r_side);
-        eval_step_weight_sides(
-            self.system,
-            &eq_table(r_j),
-            r_i,
-            &eq_table(rho_j),
-            rho_w,
-            [eq_s[0], eq_s[1], eq_s[2]],
-        )
+        self.ev
+            .lock()
+            .expect("no evaluation panicked")
+            .step_weight(r_j, r_i, rho_j, rho_w, [eq_s[0], eq_s[1], eq_s[2]])
+            .expect("the root decider checks the point's length against num_vars")
     }
 
     fn prove_fold_sumcheck(
@@ -1438,19 +1437,22 @@ impl PublicMatrixOracle for WordSystemWiringOracle<'_> {
 }
 
 /// Public-matrix oracle for a `WordSystem`'s public constant vector
-/// `C_reg~(r_j: 6, r_i: rv, r_side: 2)`.
+/// `C_reg~(r_j: 6, r_i: rv, r_side: 2)`, evaluated by the compiled constant offset.
 pub struct WordSystemConstOracle<'a> {
     system: &'a WordSystem,
     matrix_id: BinDigest,
     row_vars: usize,
+    ev: std::sync::Mutex<WordRowsEval>,
 }
 
 impl<'a> WordSystemConstOracle<'a> {
     pub fn new(system: &'a WordSystem) -> Self {
+        let ev = WordRowsEval::new(system).expect("a validated word system's rows are placed");
         Self {
             system,
             matrix_id: word_system_const_matrix_id(system),
-            row_vars: system.transparent_row_vars(),
+            row_vars: ev.row_vars(),
+            ev: std::sync::Mutex::new(ev),
         }
     }
 }
@@ -1470,7 +1472,11 @@ impl PublicMatrixOracle for WordSystemConstOracle<'_> {
         let r_j = &point[..BIT_VARS];
         let r_i = &point[BIT_VARS..row_vars];
         let eq_s = eq_table(&point[row_vars..]);
-        compute_const_sum_sides(self.system, &eq_table(r_j), r_i, [eq_s[0], eq_s[1], eq_s[2]])
+        self.ev
+            .lock()
+            .expect("no evaluation panicked")
+            .const_sum(r_j, r_i, [eq_s[0], eq_s[1], eq_s[2]])
+            .expect("the root decider checks the point's length against num_vars")
     }
 
     fn prove_fold_sumcheck(
