@@ -169,14 +169,16 @@ fuzz_target!(init: {
     for cand in [rest.to_vec(), with_prefix(b"QSAGHQM2", rest)] {
         if let Some(proof) = HemQuinticProof::from_bytes(&cand) {
             assert_eq!(proof.to_bytes(), cand);
-            let _ = verify_hem_quintic_128(&fx.pks, &mode, &proof);
+            // A receiver pins one profile. Pinning the decoded one reaches the
+            // whole verifier of either profile.
+            let _ = verify_hem_quintic_128(proof.profile, &fx.pks, &mode, &proof);
         }
     }
 
-    let base = if sel & 1 == 0 {
-        &fx.turbo_wire
+    let (base, profile) = if sel & 1 == 0 {
+        (&fx.turbo_wire, HemQuinticProfile::TurboShake400)
     } else {
-        &fx.gl24_wire
+        (&fx.gl24_wire, HemQuinticProfile::Poseidon2Gl24)
     };
     let mut mutated = base.clone();
     for edit in rest.chunks_exact(5).take(6) {
@@ -188,7 +190,7 @@ fuzz_target!(init: {
         && let Some(dec) = HemQuinticProof::from_bytes(&mutated)
     {
         assert_eq!(dec.to_bytes(), mutated);
-        assert!(!verify_hem_quintic_128(&fx.pks, &mode, &dec));
+        assert!(!verify_hem_quintic_128(profile, &fx.pks, &mode, &dec));
     }
 
     // 3. `HierarchicalHemAggregate` (`QSAGHEM\x04`) wire decoder + verifier
