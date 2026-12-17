@@ -92,22 +92,52 @@ fn main() {
     fs::write(out.join("authmesh.c"), shim).unwrap();
 
     let wasm = env::var("CARGO_CFG_TARGET_ARCH").unwrap() == "wasm32";
-    let (mut cc, ar) = if wasm {
+    let solana = env::var("CARGO_CFG_TARGET_OS").unwrap() == "solana";
+    let lean_prefix = || {
+        let prefix = run(Command::new("lean").args([&version, "--print-prefix"]));
+        PathBuf::from(String::from_utf8(prefix).unwrap().trim())
+    };
+    // The linker that drops Lean's boxed wrappers and module initializer, which refer to the
+    // runtime: GNU ld on Linux, the platform-tools lld for SBF. Darwin's linker and wasm's
+    // discard them at the final link.
+    let (mut cc, ar, gc_ld) = if wasm {
         // The toolchain's own clang, for code generation and for the unboxed
         // primitives of lean.h. No WASI libc.
-        let prefix = run(Command::new("lean").args([&version, "--print-prefix"]));
-        let root = PathBuf::from(String::from_utf8(prefix).unwrap().trim());
+        let root = lean_prefix();
         let mut clang = Command::new(root.join("bin/clang"));
         clang
             .args(["--target=wasm32-unknown-unknown", "-ffreestanding", "-I"])
             .arg(root.join("include/clang"))
             .arg("-I")
             .arg(root.join("include"));
-        (clang, root.join("bin/llvm-ar"))
+        (clang, root.join("bin/llvm-ar"), None)
+    } else if solana {
+        // The platform-tools clang that built the rustc cargo-build-sbf runs, with Lean's own
+        // headers and no libc. lean.h asks for math.h only for float helpers that the
+        // decisions never call; a stub names the three classifiers it uses.
+        let llvm = platform_tools_llvm();
+        let stub = out.join("sbf-include");
+        fs::create_dir_all(&stub).unwrap();
+        fs::write(
+            stub.join("math.h"),
+            "#define isnan(x) __builtin_isnan(x)\n#define isinf(x) __builtin_isinf(x)\n#define signbit(x) __builtin_signbit(x)\n",
+        )
+        .unwrap();
+        let root = lean_prefix();
+        let mut clang = Command::new(llvm.join("clang"));
+        clang
+            .args(["--target=sbf", "-nostdinc", "-ffreestanding", "-fno-builtin", "-isystem"])
+            .arg(&stub)
+            .arg("-isystem")
+            .arg(root.join("include/clang"))
+            .arg("-I")
+            .arg(root.join("include"));
+        (clang, llvm.join("llvm-ar"), Some(llvm.join("ld.lld")))
     } else {
         let mut leanc = Command::new("leanc");
         leanc.args([&version, "-fPIC"]);
-        (leanc, PathBuf::from("ar"))
+        let linux = env::var("CARGO_CFG_TARGET_OS").unwrap() == "linux";
+        (leanc, PathBuf::from("ar"), linux.then(|| PathBuf::from("ld")))
     };
     run(cc.current_dir(&out).args([
         "-O2",
@@ -118,18 +148,17 @@ fn main() {
         "-o",
         "authmesh.o",
     ]));
-    // Drop Lean's boxed wrappers and module initializer, which refer to the
-    // runtime. Darwin's linker and wasm's discard them at the final link.
-    let object = if env::var("CARGO_CFG_TARGET_OS").unwrap() == "linux" {
-        let mut ld = Command::new("ld");
-        ld.current_dir(&out).args(["-r", "--gc-sections"]);
-        for (name, _) in EXPORTS {
-            ld.arg(format!("--undefined={name}"));
+    let object = match gc_ld {
+        Some(ld) => {
+            let mut ld = Command::new(ld);
+            ld.current_dir(&out).args(["-r", "--gc-sections"]);
+            for (name, _) in EXPORTS {
+                ld.arg(format!("--undefined={name}"));
+            }
+            run(ld.args(["authmesh.o", "-o", "unboxed.o"]));
+            "unboxed.o"
         }
-        run(ld.args(["authmesh.o", "-o", "unboxed.o"]));
-        "unboxed.o"
-    } else {
-        "authmesh.o"
+        None => "authmesh.o",
     };
     let archive = out.join("libauthmesh_decision.a");
     if archive.exists() {
@@ -140,4 +169,27 @@ fn main() {
         .args(["rcs", "libauthmesh_decision.a", object]));
     println!("cargo:rustc-link-search=native={}", out.display());
     println!("cargo:rustc-link-lib=static=authmesh_decision");
+}
+
+/// The `llvm/bin` directory of the Solana platform tools that cargo-build-sbf builds with: from
+/// `CC_sbf_solana_solana` or `CC` when it sets them, else beside its `rustc`
+/// (`<platform-tools>/rust/bin/rustc`).
+fn platform_tools_llvm() -> PathBuf {
+    for var in ["CC_sbf_solana_solana", "CC_sbpf_solana_solana", "CC"] {
+        println!("cargo:rerun-if-env-changed={var}");
+        if let Some(cc) = env::var_os(var) {
+            let cc = PathBuf::from(cc);
+            if cc.file_name().is_some_and(|n| n.to_string_lossy().starts_with("clang")) {
+                return cc.parent().unwrap().to_path_buf();
+            }
+        }
+    }
+    let rustc = env::var_os("RUSTC").expect("cargo sets RUSTC");
+    let sysroot = run(Command::new(&rustc).args(["--print", "sysroot"]));
+    let sysroot = PathBuf::from(String::from_utf8(sysroot).unwrap().trim());
+    let llvm = sysroot.parent().map(|p| p.join("llvm/bin"));
+    match llvm {
+        Some(llvm) if llvm.join("clang").exists() => llvm,
+        _ => panic!("no platform-tools clang beside the rustc sysroot {}; build with cargo-build-sbf", sysroot.display()),
+    }
 }

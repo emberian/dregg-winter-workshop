@@ -6,9 +6,7 @@ use dsig_field::keccak::digest50_framed;
 
 use crate::decide;
 
-pub type PrincipalId = u64;
-pub type BushelId = u64;
-pub type InstanceId = u64;
+pub use crate::word::{BushelId, GrantScope, InstanceId, PrincipalId, Target};
 pub type Digest50 = [u8; 50];
 
 /// `TurboSHAKE256` over a label and length-prefixed parts, 50 bytes.
@@ -19,41 +17,6 @@ pub fn digest50(label: &[u8], parts: &[&[u8]]) -> Digest50 {
 /// The little-endian bytes of a run of words.
 pub fn words_bytes(words: &[u64]) -> Vec<u8> {
     words.iter().flat_map(|w| w.to_le_bytes()).collect()
-}
-
-/// The object a call is on (`PanZk.Bushel.Target`).
-pub type Target = (BushelId, InstanceId);
-
-/// The objects a grant is about (`PanZk.Bushel.GrantScope`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum GrantScope {
-    /// Every object: the scope of the grant a principal holds on itself.
-    Any,
-    /// Every instance of one bushel.
-    Bushel(BushelId),
-    /// One instance of one bushel.
-    Object(BushelId, InstanceId),
-}
-
-impl GrantScope {
-    /// `GrantScope.covers` (`covers64_eq`).
-    pub fn covers(&self, target: Target) -> bool {
-        decide::covers(self, target)
-    }
-
-    /// `GrantScope.narrows`: this scope contains no target `parent` does not (`narrows64_eq`).
-    pub fn narrows(&self, parent: &GrantScope) -> bool {
-        decide::narrows(self, parent)
-    }
-
-    /// The 17 bytes of a scope in every tagged message: its tag, then its two words.
-    pub fn bytes(&self) -> [u8; 17] {
-        let [tag, b, i] = decide::scope_words(self);
-        let mut out = [tag as u8; 17];
-        out[1..9].copy_from_slice(&b.to_le_bytes());
-        out[9..].copy_from_slice(&i.to_le_bytes());
-        out
-    }
 }
 
 /// A condition a grant waits on (`PanZk.Bushel.ThirdPartyCaveat`): `verifier` must have
@@ -157,18 +120,18 @@ impl AuthGrant {
 
     /// `AuthGrant.permits` (`permits64_grant`).
     pub fn permits(&self, bit: u32) -> bool {
-        decide::permits(self.ops_mask, bit as u64)
+        crate::word::permits(self.ops_mask, bit as u64)
     }
 
     /// Whether the grant is still good at `era`.
     pub fn live(&self, era: u64) -> bool {
-        decide::live(era, self.expiry_era)
+        crate::word::live(era, self.expiry_era)
     }
 
     /// One past the last unit of the slice (`AuthGrant.sliceHi`), or `None` when it does not
     /// fit a word (`sliceFits64_iff`).
     pub fn slice_end(&self) -> Option<u64> {
-        decide::slice_fits(self.offset, self.cap).then(|| self.offset.wrapping_add(self.cap))
+        crate::word::slice_fits(self.offset, self.cap).then(|| self.offset.wrapping_add(self.cap))
     }
 
     /// `PanZk.Bushel.Attenuates self parent` with both slices inside a word
