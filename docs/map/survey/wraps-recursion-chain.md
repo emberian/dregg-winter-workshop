@@ -19,7 +19,7 @@
 * **Lean read by header and main theorem statements**: `Dsig/Crypto/{OuterWrap, OuterLabSound,
   OuterLabHvzk, PikkuFoldSound, Ring71Fold, TailExtraction, LaBinius71Reduction, Phi71Chal,
   Phi71Field}`, `Dsig/Spine/{SheetpanIvcBridge, SheetpanReceiptSlabEmit, SheetpanObligationDemo}`,
-  `PanZk/Zkvm/{SheetpanStepSound, StraightlineIvcReduction, SortedGapNft, SortedGapNftSlabEmit}`,
+  `PanZk/Zkvm/{SheetpanStepSound, ScopedSheetpan, StraightlineIvcReduction, SortedGapNft, SortedGapNftSlabEmit}`,
   `Dsig/ConcreteSecurity/{SecurityTier, BinPcsAffine (untracked)}`.
 * **Notes checked as leads**: `dsig-v2/notes/state-across-proofs.md:40-200`,
   `compress.md:1-80`, `recursion.md:1-60, 795-830`.
@@ -370,18 +370,18 @@ Local names used throughout:
   `STEP_POW_BITS = 20`, `STEP_Q = 208`, `STEP_KECCAK_INSTANCES = 16,384` [R `git show
   HEAD:.../circuit_layout.rs:44-61`]. **Working tree**: `STEP_Q = 116`, a new `L_q` coordinate
   and `beta_k` fold challenges (affine fold) [R `git diff`]. Classical128 envelope in Lean.
-* **Lean**: `Dsig.Spine.SheetpanIvcBridge` (`sheetpan_step_error_le_184` `:78`,
-  `sheetpan_binPcs_pow_opening_sound` `:188`, `encodeFramed_inj`,
-  `sheetpan_q_query_union_bound`) at `Q = 208, pow_bits = 20`, with `Q = 207` shown
-  insufficient; `PanZk.Zkvm.SheetpanStepSound` (`sheetpan_ivc_knowledge_sound` `:601`,
-  `receipt_ivc_knowledge_sound` `:950`); `PanZk.Zkvm.StraightlineIvcReduction`
-  (`straightline_ivc_knowledge_sound` `:367`, `straightline_ivc_error_bound` `:620`:
-  `(H+1) eps_step + Q(Q-1)/2N`, assumption `StepSound` `:182`) [R]. Named hypotheses of
-  `receipt_stepContract`: `hP` (`SlabPlan.Lowers`, "no theorem relates it to the Rust code"),
-  `hsplit` (`ReceiptClaimsSplit`), `hco` (`ReceiptCoprocessorsSound`), and **`hlink`** ("what the
-  recursive verifier part of the step circuit enforces; that part is not Lean-emitted") [R
-  `SheetpanStepSound.lean` header part 4]. So the in-circuit verifier, the recursion itself, is
-  a hypothesis.
+* **Lean** (names updated 2026-12-17): `Dsig.Spine.SheetpanIvcBridge` (`sheetpan_rbr_error_le_192`,
+  `sheetpan_binPcs_pow_opening_sound`, `encodeFramed_inj`, `sheetpan_q_query_union_bound`), now at
+  `Q = 116, pow_bits = 20` (`sheetpan_queries_116_minimal`); `PanZk.Zkvm.ScopedSheetpan`
+  (`ScopedSheetpan: knowledge_sound`, `ScopedSheetpan: receipt_contract`,
+  `ScopedSheetpan: unreachable_accept_bound`); `PanZk.Zkvm.StraightlineIvcReduction`
+  (`StraightlineIvcReduction: straightline_ivc_knowledge_sound`,
+  `StraightlineIvcReduction: straightline_ivc_error_bound`: `(H+1) eps_step + Q(Q-1)/2N`,
+  assumption `StepSound`) [R]. The fields of `ScopedSheetpan: ReceiptLowering`: `plan`
+  (`SlabPlan.Lowers`, a hand model of the Rust loader), `split` (`ReceiptClaimsSplit`),
+  `coprocessors` (`ReceiptCoprocessorsSound`), and **`link`** (what the recursive verifier part of
+  the step circuit enforces; that part is not Lean-emitted). So the in-circuit verifier, the
+  recursion itself, is a hypothesis.
 * **Used by**: `block.rs` (1.17); tests `flat_sheetpan_ivc.rs`, `spine_block_e2e.rs`;
   `dsig-v2/notes/recursion/sheetpan_step_profile.rs` [R grep]. No production caller outside the
   crate [R grep].
@@ -677,9 +677,10 @@ Edges:
   from the seal's `prev_commit` to `post_commit`, and each object receipt's batch member whose
   `SLBC` digest equals the receipt's `vk_digest` and whose `obligation_tag` equals
   `step_proof_tag` (`block.rs:26-35, 391`).
-* **Sheetpan → Lean**: `receipt_ivc_knowledge_sound` composes `straightline_ivc_knowledge_sound`
-  with `sheetpan_binPcs_pow_opening_sound` and `receipt_stepContract`, whose `hlink` is the
-  unproved in-circuit verifier (`SheetpanStepSound.lean` header).
+* **Sheetpan → Lean**: `ScopedSheetpan: knowledge_sound` composes `straightline_ivc_knowledge_sound`
+  with the fixed-log contract that `ScopedSheetpan: receipt_contract` builds from a
+  `ReceiptLowering`, whose `link` field is the unproved in-circuit verifier (`ReceiptLowering`
+  docstring).
 * **Panzk layerless spine → sheetpan NFT blocks**: `SheetpanCursor::advance` turns sorted eternal
   nullifiers into receipts of `SheetpanNftBlockProof`s (`panzk-zkvm/src/spine_sheetpan.rs:4-10`).
 * **Hem → WHIR kernels**: every `qsag-agg` verifier acceptance gate routes through
@@ -722,10 +723,9 @@ Constants that two places must agree on, with or without a check:
    The "compression" constructions (Akita, SLB1, SLBZ, SLBA, PikkuFold) all live in Fp61/`q49`
    rings with no Solana verifier; PikkuFold was designed for a Solana PDA and has no caller [R;
    I].
-3. **The recursion's own verifier is the weakest link.** `receipt_ivc_knowledge_sound` assumes
-   `hlink`, "what the recursive verifier part of the step circuit enforces; that part is not
-   Lean-emitted" (`SheetpanStepSound.lean` header), and `hP` ("no theorem relates [SlabPlan] to
-   the Rust code"). The in-circuit verifier is ~10k lines of hand-laid Rust (`circuit.rs`,
+3. **The recursion's own verifier is the weakest link.** `ScopedSheetpan: receipt_contract` assumes
+   `ReceiptLowering.link`, what the recursive verifier part of the step circuit enforces, which is
+   not Lean-emitted, and `ReceiptLowering.plan` (`SlabPlan` is a hand model of the Rust loader). The in-circuit verifier is ~10k lines of hand-laid Rust (`circuit.rs`,
    `circuit_vm.rs`, `gadgets.rs`, `circuit_layout.rs`) and is being edited now for the affine
    fold. `recursion.md:47-50` already recommends not building recursion on it [R].
 4. **Security level stated as 128 where the code uses the 80-class tier.** `dsig-lattice-pcs`
@@ -738,8 +738,9 @@ Constants that two places must agree on, with or without a check:
    `2^-129.33` the module header states (`LaBinius71Reduction.outerLab_grind64_not_below_2_124`)
    [R].
 5. **Lean pins sheetpan parameters that the working tree is changing.** `SheetpanIvcBridge` and
-   `SheetpanStepSound` prove `Q = 208` is minimal and `Q = 207` fails `2^-128` under the unique
-   decoding accounting; the working tree sets `STEP_Q = 116` with the affine fold; the untracked
+   `SheetpanStepSound` proved `Q = 208` is minimal and `Q = 207` fails `2^-128` under the unique
+   decoding accounting (since restated at `Q = 116` with the affine fold:
+   `SheetpanIvcBridge: sheetpan_queries_116_minimal`); the working tree sets `STEP_Q = 116` with the affine fold; the untracked
    `BinPcsAffine.lean` covers `dsig-binfield`'s accounting, not these sheetpan theorems [R]. Once
    the edit lands, the sheetpan Lean describes a verifier that no longer exists unless it is
    restated [I].

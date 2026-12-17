@@ -382,7 +382,7 @@ asserts generated Pancake *text* with `contains`, a source-grep test),
 | `AppGlue` (816), `CodecGlue` (1,184) | Lean glue AST lowered to `Step`s; COSE/JWT glue programs | M3 surface, as a model | nothing emitted | frontend model / application model |
 | `ZeroCopyParser` (654) | parser kit as Lean functions | host functions | nothing emitted | experiment |
 | `SortedGapNft` (1,167), `SortedGapNftSlabEmit` (962) | gap-leaf partition, `verifyBatchInsert`; gap lane circuits | model; artifacts | `layerless_spine.rs`, `dsig-sheetpan` | spec; application circuits |
-| `SheetpanStepSound` (1,037), `StraightlineIvcReduction` (878) | straight-line IVC soundness for dsig-sheetpan | model of the verifier | dsig-sheetpan | infrastructure (proof) |
+| `SheetpanStepSound` (341), `ScopedSheetpan` (307), `StraightlineIvcReduction` (845) | straight-line IVC soundness for dsig-sheetpan, over one fixed query log | model of the verifier | dsig-sheetpan | infrastructure (proof) |
 | `BinExtVole`, `VoleQs`, `VoleQsRbr`, `BinExtRecursion` (5,297 together) | `panzk-voleith` algebra, Quicksilver soundness and RBR errors, `BinExtMulCo` | models of M3's proof system | Passkey proofs | infrastructure (proof) |
 
 ### 3.2 `PZ/Compile/` and `PZ/Pancake/` (the verified Pancake compiler)

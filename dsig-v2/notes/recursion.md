@@ -497,9 +497,10 @@ Weaker than its summary:
   step is slow because of one coprocessor's prover, not because of the recursion's hashing or
   commit: its single inner sum-check runs over all 2^28 bits of the table (`src/unified.rs:1-12`).
 * **The Lean assumes what the recursion enforces.** `StepSound` is discharged in
-  `panzk/lean/PanZk/Zkvm/SheetpanStepSound.lean` (`sheetpan_stepSound`, `:579`) only through the
-  hypothesis `hlink : ReceiptStepLinked` (`:874`), which the file calls "what the recursive
-  verifier part of the step circuit enforces; that part is not Lean-emitted" (`:58-62`).
+  `panzk/lean/PanZk/Zkvm/ScopedSheetpan.lean` (`ScopedSheetpan: local_step`, from the fixed-log
+  `Contract` that `ScopedSheetpan: receipt_contract` builds) only through the `link` field of
+  `ReceiptLowering`, what the recursive verifier part of the step circuit enforces, which is not
+  Lean-emitted.
   `SheetpanIvcBridge.lean` bounds the opening on a proxy shape (`[6]`, final 6) with BaseFold
   proximity as an undischarged hypothesis (`Dsig/Spine/Batch.lean:1011`).
 
@@ -764,7 +765,7 @@ book trace whose port omits one Merkle check).
   `RbrBad`, i.e. in the step's knowledge soundness.
 * **The error grows with depth** in that statement: `(H + 1) eps_step` with `eps_step` charged the
   whole query budget gives `(H + 1) Q 2^-184` in sheetpan's instance
-  (`SheetpanStepSound.sheetpan_ivc_unreachable_accept_bound`, `:672`), 2^-100 at `H = 2^20`,
+  (`ScopedSheetpan: unreachable_accept_bound`), 2^-100 at `H = 2^20`,
   `Q = 2^64` [C]. Either the bound is tightened to a shared-query one (the adversary's `Q`
   queries are shared by all heights), or the per-step target carries `log2 H` more bits.
 * **Selvage's chain extraction** is two-transcript special soundness for a flat chain the final
