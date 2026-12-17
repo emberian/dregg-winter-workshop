@@ -1,4 +1,5 @@
 import Hfhss.ConcreteSecurity.Hybrid
+import Hfhss.ConcreteSecurity.Log2Table
 
 /-!
 # An evaluation order for the hybrid check (`ConcreteSecurity/HybridFast.lean`)
@@ -7,7 +8,8 @@ The kernel evaluates `hybridOK` by substitution, so a shared subterm (the logari
 parameters, `ivW β`, the band bounds `rhoLo`) is recomputed at every use. `hybridOKFast` computes the
 same Boolean with those values forced to literals once: `forceNat n k` is `k n` (`forceNat_eq`), but
 its evaluation reduces `n` first. `hybridOKFast_eq` proves `hybridOKFast = hybridOK`, so
-`hybrid_cost_ge_fast` has the same conclusion as `hybrid_cost_ge`.
+`hybrid_cost_ge_fast` has the same conclusion as `hybrid_cost_ge`. The scans over block sizes read
+`Iv.log2 β` from `log2LoTab` (`ivLog2Range`), so a declaration evaluates no logarithm of a block size.
 -/
 
 namespace Hfhss.ConcreteSecurity
@@ -113,12 +115,9 @@ theorem bandsOKρ_eq (C : CostModel) (credit : Int) (Tnum Tden : Nat) (w : List 
   | (ν, Λ) :: rest, νprev => by
     simp [bandsOKρ, bandsOK, bandsOKρ_eq C credit Tnum Tden w ga adv β rest ν]
 
-/-- `ivW β` from forced `log2 π`, `log2 e`, with `log2 β` forced. -/
-def ivWA (lpi le : Iv) (β : Nat) : Iv :=
-  forceIv (Iv.log2 β) fun lb => (lpi.add lb).add ((((lb.sub (Iv.const 1)).sub lpi).sub le).smul β)
-
-theorem ivWA_eq (β : Nat) : ivWA ivLogPi ivLogE β = ivW β := by
-  simp only [ivWA, forceIv_eq]; rfl
+/-- `ivW β` from forced `log2 π`, `log2 e` and an enclosure `lb` of `log2 β`. -/
+def ivWL (lpi le : Iv) (β : Nat) (lb : Iv) : Iv :=
+  (lpi.add lb).add ((((lb.sub (Iv.const 1)).sub lpi).sub le).smul β)
 
 /-- `primalA2` from forced parameter logarithms. -/
 def primalA2A (a : Atoms) (n : Nat) (kannan : Bool) : Iv :=
@@ -128,31 +127,30 @@ def primalA2A (a : Atoms) (n : Nat) (kannan : Bool) : Iv :=
 theorem primalA2A_eq (P : LweParams) (kannan : Bool) :
     primalA2A (atomsOf P) P.n kannan = primalA2 P kannan := rfl
 
-def primalExcludedOneA (a : Atoms) (lpi le a2 : Iv) (β : Nat) : Bool :=
-  forceIv (Iv.log2 β) fun lb =>
-  forceIv ((lpi.add lb).add ((((lb.sub (Iv.const 1)).sub lpi).sub le).smul β)) fun wβ =>
+/-- `primalExcluded` at `β` from an enclosure `lb` of `log2 β`. -/
+def primalExcludedOneL (a : Atoms) (lpi le a2 : Iv) (β : Nat) (lb : Iv) : Bool :=
+  forceIv lb fun lb =>
+  forceIv (ivWL lpi le β lb) fun wβ =>
   forceIv ((wβ.smul 2).add (((((a.lq).smul 2).sub a.lE).sub lb).smul (β - 1))) fun yβ =>
     decide (0 < wβ.lo) && decide (0 < a2.lo) &&
       (decide (yβ.hi ≤ 0) ||
         decide ((β : Int) * yβ.hi * yβ.hi < 4 * ((β : Int) - 1) * a2.lo * wβ.lo))
 
-theorem primalExcludedOneA_eq (P : LweParams) (kannan : Bool) (β : Nat) :
-    primalExcludedOneA (atomsOf P) ivLogPi ivLogE (primalA2 P kannan) β = primalExcluded P kannan β := by
-  simp only [primalExcludedOneA, forceIv_eq]; rfl
+theorem primalExcludedOneL_eq (P : LweParams) (kannan : Bool) (β : Nat) :
+    primalExcludedOneL (atomsOf P) ivLogPi ivLogE (primalA2 P kannan) β (Iv.log2 β) = primalExcluded P kannan β := by
+  simp only [primalExcludedOneL, forceIv_eq]; rfl
 
-def allFromForce (f : Nat → Bool) : Nat → Nat → Bool
-  | _, 0 => true
-  | s, k + 1 => forceNat s fun s' => f s' && allFromForce f (s' + 1) k
+theorem allTab_log2 (f : Nat → Iv → Bool) : ∀ (k s : Nat),
+    allTab f s ((List.range' s k).map Iv.log2) = allFrom (fun β => f β (Iv.log2 β)) s k
+  | 0, _ => rfl
+  | k + 1, s => by simp [List.range'_succ, allTab, allFrom, forceNat_eq, allTab_log2 f k (s + 1)]
 
-theorem allFromForce_eq (f : Nat → Bool) : ∀ (s k : Nat), allFromForce f s k = allFrom f s k
-  | _, 0 => rfl
-  | s, k + 1 => by simp [allFromForce, allFrom, forceNat_eq, allFromForce_eq f (s + 1) k]
-
-/-- `allFrom (primalExcluded P kannan) s k` with parameter and constant logarithms forced once. -/
+/-- `allFrom (primalExcluded P kannan) s k` with parameter and constant logarithms forced once and
+    `log2 β` read from `log2LoTab`. -/
 def primalScanFast (P : LweParams) (kannan : Bool) (s k : Nat) : Bool :=
   forceAtoms (atomsOf P) fun a => forceIv ivLogPi fun lpi => forceIv ivLogE fun le =>
     forceIv (primalA2A a P.n kannan) fun a2 =>
-      allFromForce (primalExcludedOneA a lpi le a2) s k
+      allTab (primalExcludedOneL a lpi le a2) s (ivLog2Range s k)
 
 theorem allFrom_congr {f g : Nat → Bool} (h : ∀ x, f x = g x) : ∀ (s k : Nat), allFrom f s k = allFrom g s k
   | _, 0 => rfl
@@ -160,16 +158,30 @@ theorem allFrom_congr {f g : Nat → Bool} (h : ∀ x, f x = g x) : ∀ (s k : N
 
 theorem primalScanFast_eq (P : LweParams) (kannan : Bool) (s k : Nat) :
     primalScanFast P kannan s k = allFrom (primalExcluded P kannan) s k := by
-  simp only [primalScanFast, forceAtoms_eq, forceIv_eq, primalA2A_eq, allFromForce_eq]
-  exact allFrom_congr (primalExcludedOneA_eq P kannan) s k
+  simp only [primalScanFast, forceAtoms_eq, forceIv_eq, primalA2A_eq, ivLog2Range_eq, allTab_log2]
+  exact allFrom_congr (primalExcludedOneL_eq P kannan) s k
 
-def wTableA (lpi le : Iv) : Nat → Nat → List Iv
-  | _, 0 => []
-  | s, k + 1 => ivWA lpi le s :: wTableA lpi le (s + 1) k
+/-- `ivWL` along enclosures of `log2 s, log2 (s + 1), …`. -/
+def wOfLogs (lpi le : Iv) : Nat → List Iv → List Iv
+  | _, [] => []
+  | s, lb :: l => forceNat s fun s' => forceIv lb fun lb' => ivWL lpi le s' lb' :: wOfLogs lpi le (s' + 1) l
 
-theorem wTableA_eq : ∀ (k s : Nat), wTableA ivLogPi ivLogE s k = wTable s k
+/-- `ivW s, …, ivW (s + k - 1)` with `log2 β` read from `log2LoTab`. -/
+def wTableA (lpi le : Iv) (s k : Nat) : List Iv := wOfLogs lpi le s (ivLog2Range s k)
+
+theorem wOfLogs_range : ∀ (k s : Nat),
+    wOfLogs ivLogPi ivLogE s ((List.range' s k).map Iv.log2) = wTable s k
   | 0, _ => rfl
-  | k + 1, s => by simp [wTableA, wTable, ivWA_eq, wTableA_eq k (s + 1)]
+  | k + 1, s => by
+    rw [List.range'_succ, List.map_cons]
+    simp only [wOfLogs, forceNat_eq, forceIv_eq]
+    rw [wOfLogs_range k (s + 1)]
+    rfl
+
+theorem wTableA_eq (k s : Nat) : wTableA ivLogPi ivLogE s k = wTable s k := by
+  unfold wTableA
+  rw [ivLog2Range_eq]
+  exact wOfLogs_range k s
 
 /-- `dualOK` from a precomputed advantage bound. -/
 def dualOKA (C : CostModel) (Tnum Tden β : Nat) (adv : Int) : Bool :=

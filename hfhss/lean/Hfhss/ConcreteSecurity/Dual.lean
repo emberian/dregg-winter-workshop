@@ -24,16 +24,16 @@ open Lean.Grind Std
 attribute [local instance] Semiring.natCast Ring.intCast
 set_option linter.unusedSectionVars false
 
-/-- Newton iteration for the integer square root. -/
-def isqrtAux (n : Nat) : Nat → Nat → Nat
-  | 0, x => x
-  | k + 1, x =>
-    let y := (x + n / x) / 2
-    if y < x then isqrtAux n k y else x
+/-- Newton iteration for the integer square root: from `x`, at most `k` steps, stopping when the
+    iterate no longer decreases. A `Nat.rec` with `cond`, which the kernel reduces without the
+    matcher and `brecOn` layers of a structurally recursive definition. -/
+def isqrtAux (n k : Nat) : Nat → Nat :=
+  Nat.rec (motive := fun _ => Nat → Nat) (fun x => x)
+    (fun _ ih x => (fun y => cond (Nat.blt y x) (ih y) x) ((x + n / x) / 2)) k
 
 /-- A natural `r` with `r² ≤ n` (the floor of `√n` when the iteration converges; `0` otherwise). -/
 def isqrt (n : Nat) : Nat :=
-  let r := isqrtAux n 400 (2 ^ (n.log2 / 2 + 1))
+  let r := isqrtAux n 400 (2 ^ (log2Fast n / 2 + 1))
   if r * r ≤ n then r else 0
 
 theorem isqrt_sq_le (n : Nat) : isqrt n * isqrt n ≤ n := by
