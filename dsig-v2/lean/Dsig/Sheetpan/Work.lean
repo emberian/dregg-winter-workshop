@@ -20,7 +20,7 @@ work segment (`2 ^ wordVars` words) is the trace of application `l` of
   lane `l`;
 * the state-in words of lane 0 are the children's state, read from their
   pins (a Join's left child's state, then its right child's);
-* the rolling digest is a chain of Keccak instances in the tree segment:
+* the rolling digest is a `Chain` of Keccak instances in the tree segment (`chainK`):
   `blocks` columns of `copies` instances below the first instance `base`
   of the rest of the key, column-major (block `j` of application `c` is
   instance `first + j * copies + c`). Each block absorbs sixteen message
@@ -161,6 +161,109 @@ def dom : Nat := 0x1f - (if r.join then 1 else 0)
 
 end Reg
 
+/-- The first input word of Keccak instance `i` (32 words per instance). -/
+def input (i : Ex) : Ex := i * 32
+
+/-! ## A rolling digest -/
+
+/-- A rolling digest over the Keccak instances of segment `seg`, whose
+    instance `i` reads its input words from word `32 i` and writes its
+    output words from word `32 (instances + i)`. `copies` chains run side
+    by side: block `j` of chain `c` is instance `first + j copies + c`.
+    Each block absorbs four carried words and sixteen message words, with
+    domain byte `domain` after the message and the final rate bit at word
+    20. Chain `c` absorbs `len` message words: word `u ≥ lead` is word
+    `msgWord u` of segment `msgSeg`, `c * 2 ^ msgStride` further for chain
+    `c`; the `lead` words below are the input words `4 + u` of the first
+    block of chain 0, which the user links (with `lead > 0` there is one
+    chain). The first block of chain 0 carries its input words 0 to 3,
+    which the user links too; the first block of chain `c + 1` carries the
+    last block of chain `c`.
+
+    The user places `padRows` in a word region of `seg` with `wordVars := 5`
+    and `items` (message links, carry links, the instances) after it.
+    `Dsig.Sheetpan.WorkSound.ChainAt.chain_holds` states what a table
+    satisfying them holds, for every chain. -/
+structure Chain where
+  seg : Ex
+  instances : Ex
+  first : Ex
+  copies : Ex
+  len : Ex
+  domain : Ex
+  lead : Ex
+  msgSeg : Ex
+  msgStride : Ex
+  msgWord : Ex → Ex
+
+namespace Chain
+variable (K : Chain)
+
+def blocks : Ex := (K.len + 15) / 16
+def full : Ex := K.len / 16
+def rem : Ex := K.len % 16
+def output (i : Ex) : Ex := (K.instances + i) * 32
+/-- Message word `t` comes from `msgSeg`. -/
+def inMessage (t : Ex) : Ex := .ite (.lt t K.lead) 0 (.lt t K.len)
+/-- Input word `i` of a block with `n` message words. -/
+def padConst (n i : Ex) : Ex := .ite (eqE i (4 + n)) K.domain 0 + .ite (eqE i 20) (.lit (2 ^ 63)) 0
+
+/-- The padding of every block: words 20 to 31 of the full blocks, words
+    `4 + rem` to 31 of a last partial block. -/
+def padRows : Many TWRow :=
+  .app
+    (.when K.full (.range 12 (.one {
+      start := K.first, count := K.full * K.copies, dst := some 0,
+      c := { terms := .one { word := 20 + .var 0 }, const := K.padConst 16 (20 + .var 0) } })))
+    (.when (.lt K.full K.blocks) (.range (28 - K.rem) (.one {
+      start := K.first + K.full * K.copies, count := K.copies, dst := some 0,
+      c := { terms := .one { word := 4 + K.rem + .var 0 }, const := K.padConst K.rem (4 + K.rem + .var 0) } })))
+
+/-- The message words of block `j` of every chain. -/
+def messageLinks : Tmpl :=
+  .range K.blocks (.one (.link {
+    srcSeg := K.msgSeg, srcStride := strideIf K.copies K.msgStride,
+    dstSeg := K.seg, dstBase := input (K.first + .var 0 * K.copies), dstStride := strideIf K.copies 5,
+    count := K.copies,
+    pairs := .range 16 (.when (K.inMessage (16 * .var 1 + .var 0))
+      (.one (K.msgWord (16 * .var 1 + .var 0), 4 + .var 0))) }))
+
+def carried : Many (Ex × Ex) := .range 4 (.one (.var 0, .var 0))
+
+/-- Block `j + 1` carries block `j`; the first block of chain `c + 1`
+    carries the last block of chain `c`. -/
+def carryLinks : Tmpl :=
+  .app
+    (.when (.lt 1 K.copies) (.one (.link {
+      srcSeg := K.seg, srcBase := K.output (K.first + (K.blocks - 1) * K.copies),
+      srcStride := strideIf (K.copies - 1) 5,
+      dstSeg := K.seg, dstBase := input (K.first + 1), dstStride := strideIf (K.copies - 1) 5,
+      count := K.copies - 1, pairs := carried, copy := false })))
+    (.range (K.blocks - 1) (.one (.link {
+      srcSeg := K.seg, srcBase := K.output (K.first + .var 0 * K.copies), srcStride := strideIf K.copies 5,
+      dstSeg := K.seg, dstBase := input (K.first + (.var 0 + 1) * K.copies), dstStride := strideIf K.copies 5,
+      count := K.copies, pairs := carried, copy := false })))
+
+/-- The instance of block `var 0` of chain `var 1`. -/
+def inst : Ex := K.first + .var 0 * K.copies + .var 1
+
+/-- The block an instance carries: the block before it, or for the first
+    block of a chain the last block of the one before. -/
+def carriedFrom : Ex :=
+  .ite (.var 0) (K.inst - K.copies) (K.first + (K.blocks - 1) * K.copies + .var 1 - 1)
+
+/-- The instances in the order their inputs become known. -/
+def perms : Tmpl :=
+  .range K.copies (.range K.blocks (.app
+    (.when (.var 0 + .var 1) (.one (.fill {
+      srcSeg := K.seg, srcBase := K.output K.carriedFrom,
+      dstSeg := K.seg, dstBase := input K.inst, pairs := carried })))
+    (.one (.perm { seg := K.seg, src := input K.inst, dst := K.output K.inst }))))
+
+def items : Tmpl := .app (.app K.messageLinks K.carryLinks) K.perms
+
+end Chain
+
 /-! ## The Step and Join template -/
 
 def H : Nat := 14
@@ -204,19 +307,21 @@ def message : Ex := lead + pubWords + state
 def blocks : Ex := (message + 15) / 16
 def first : Ex := base - copies * (blocks + portTotal)
 def hash0 : Ex := first + blocks * copies
-def full : Ex := message / 16
-def rem : Ex := message % 16
 def domain : Ex := 0x1f - join
 /-- The statement word where a child's digest starts. -/
 def pinned : Ex := pos + state + pubWords + pad
-def input (i : Ex) : Ex := i * 32
 def output (i : Ex) : Ex := (instances + i) * 32
 /-- Message word `t ≥ lead`: a published word, then the new state. -/
 def msgWord (t : Ex) : Ex :=
   .ite (.lt (t - lead) pubWords) (pub (t - lead)) (stateOut (t - lead - pubWords))
-def inMessage (t : Ex) : Ex := .ite (.lt t lead) 0 (.lt t message)
-/-- Input word `i` of a digest block with `n` message words. -/
-def padConst (n i : Ex) : Ex := .ite (eqE i (4 + n)) domain 0 + .ite (eqE i 20) (.lit (2 ^ 63)) 0
+
+/-- The rolling digest of the work segment (`Chain`): one chain per
+    application in the tree segment, absorbing a Join's right digest, then
+    the published words, then the new state of its lane. -/
+def chainK : Chain :=
+  { seg := 1, instances, first, copies, len := message, domain, lead, msgSeg := 0,
+    msgStride := wordVars, msgWord }
+
 /-- The instance of block `t` of port `q` in application 0; application `c`
     is `c` instances further. -/
 def portInst (q t : Ex) : Ex := hash0 + (portOffset q + t) * copies
@@ -271,15 +376,6 @@ def stateLinks : Tmpl :=
           (.one (compact pinWord (pos + (240 * .var 1 + .var 0)),
                  stateIn (.var 2 * state + (240 * .var 1 + .var 0)))) })))
 
-def padRows : Many TWRow :=
-  .app
-    (.when full (.range 12 (.one {
-      start := first, count := full * copies, dst := some 0,
-      c := { terms := .one { word := 20 + .var 0 }, const := padConst 16 (20 + .var 0) } })))
-    (.when (.lt full blocks) (.range (28 - rem) (.one {
-      start := first + full * copies, count := copies, dst := some 0,
-      c := { terms := .one { word := 4 + rem + .var 0 }, const := padConst rem (4 + rem + .var 0) } })))
-
 /-- Words `min L 17 + j` of block 0 of port `q` (`L` input words): padding,
     then zero capacity and zero words 25 to 31. -/
 def portFirstRow (q j : Ex) : TWRow :=
@@ -327,16 +423,7 @@ def portRows : Many TWRow :=
     (.range (portBlocksE (.var 0) - 1) (.range 32 (portNextRows (.var 2) (.var 1 + 1) (.var 0) none))))
 
 def constants : TItem :=
-  .word { seg := 1, laneVars := treeLaneVars, wordVars := 5, rows := .app padRows portRows }
-
-/-- The message words of block `j` of every application. -/
-def messageLinks : Tmpl :=
-  .range blocks (.one (.link {
-    srcSeg := 0, srcStride := strideIf copies wordVars,
-    dstSeg := 1, dstBase := input (first + .var 0 * copies), dstStride := strideIf copies 5,
-    count := copies,
-    pairs := .range 16 (.when (inMessage (16 * .var 1 + .var 0))
-      (.one (msgWord (16 * .var 1 + .var 0), 4 + .var 0))) }))
+  .word { seg := 1, laneVars := treeLaneVars, wordVars := 5, rows := .app chainK.padRows portRows }
 
 /-- Each child's digest into the first block: the (left) child's carried,
     a Join's right child's as the first message words. -/
@@ -344,38 +431,6 @@ def digestLinks : Tmpl :=
   .range (1 + join) (.one (.link {
     srcSeg := 2 + .var 0, dstSeg := 1, dstBase := input first,
     pairs := .range 4 (.one (compact pinWord (pinned + .var 0), 4 * .var 1 + .var 0)) }))
-
-def carried : Many (Ex × Ex) := .range 4 (.one (.var 0, .var 0))
-
-/-- Block `j + 1` carries block `j`; the first block of application `c + 1`
-    carries the last block of application `c`. -/
-def carryLinks : Tmpl :=
-  .app
-    (.when (.lt 1 copies) (.one (.link {
-      srcSeg := 1, srcBase := output (first + (blocks - 1) * copies),
-      srcStride := strideIf (copies - 1) 5,
-      dstSeg := 1, dstBase := input (first + 1), dstStride := strideIf (copies - 1) 5,
-      count := copies - 1, pairs := carried, copy := false })))
-    (.range (blocks - 1) (.one (.link {
-      srcSeg := 1, srcBase := output (first + .var 0 * copies), srcStride := strideIf copies 5,
-      dstSeg := 1, dstBase := input (first + (.var 0 + 1) * copies), dstStride := strideIf copies 5,
-      count := copies, pairs := carried, copy := false })))
-
-/-- The digest instance of block `var 0` of application `var 1`. -/
-def chainInstance : Ex := first + .var 0 * copies + .var 1
-
-/-- The block a digest instance carries: the block before it, or for the
-    first block of an application the last block of the one before. -/
-def carriedFrom : Ex :=
-  .ite (.var 0) (chainInstance - copies) (first + (blocks - 1) * copies + .var 1 - 1)
-
-/-- The digest instances in the order their inputs become known. -/
-def chain : Tmpl :=
-  .range copies (.range blocks (.app
-    (.when (.var 0 + .var 1) (.one (.fill {
-      srcSeg := 1, srcBase := output carriedFrom,
-      dstSeg := 1, dstBase := input chainInstance, pairs := carried })))
-    (.one (.perm { seg := 1, src := input chainInstance, dst := output chainInstance }))))
 
 /-- Block `t` of port `q` permutes, in every application. -/
 def portPerm (q t : Ex) : TItem :=
@@ -421,7 +476,7 @@ def publish : Tmpl :=
     child's. -/
 def template : Tmpl :=
   .app (.app (.app (.app (.app (.app (.app (.app (.one workRegion) stateLinks) (.one constants))
-    messageLinks) digestLinks) carryLinks) chain) hashItems) publish
+    chainK.messageLinks) digestLinks) chainK.carryLinks) chainK.perms) hashItems) publish
 
 #guard manyDepth template ≤ 16
 
