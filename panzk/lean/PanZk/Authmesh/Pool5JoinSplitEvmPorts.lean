@@ -156,6 +156,10 @@ theorem tPorts_sound (w : Nat → BitVec 64) (h : Boundaries w) :
   rw [e0, hout 1 (by decide), hout 2 (by decide), hout 3 (by decide)]
   rfl
 
+/-- Soundness of the JSP1 glue rows for every statement and table, given
+`Checkpoints` on the port words. That hypothesis is the Keccak relation the
+Rust in-place coprocessor proves on the same table; no Lean theorem
+discharges it. -/
 theorem compact_sat_implies_valid
     (poolScope poolRoot nf0 nf1 cmOut0 cmOut1 cmOut2 pubAsset pubOut recipient memoHash :
       List (BitVec 64))

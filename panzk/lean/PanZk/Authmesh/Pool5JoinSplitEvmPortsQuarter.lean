@@ -154,6 +154,9 @@ theorem quarterCompact_sat_iff (c : SlabCircuit) (pubIo : List (BitVec 64))
     (table : Nat → BitVec 64) :
     (quarterCompact c).Sat pubIo table ↔ (compact c).Sat pubIo table := Iff.rfl
 
+/-- JSP2 soundness given `QuarterEquations`, the six-round Keccak checks that
+the Rust coprocessor proves on the port words; no Lean theorem discharges
+them. -/
 theorem quarterCompact_sat_implies_valid
     (poolScope poolRoot nf0 nf1 cmOut0 cmOut1 cmOut2 pubAsset pubOut recipient memoHash :
       List (BitVec 64))
