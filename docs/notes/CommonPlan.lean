@@ -117,6 +117,32 @@ theorem uniform (roster : List I) (all : ∀ i, i ∈ roster) (defaultType : T)
   · rintro ⟨x, good, goal⟩ p
     exact ⟨x, good p, goal⟩
 
+/-- `uniform` with a separate nonempty type set `Ty i k` for every action,
+including actions in the same stack. A profile chooses one element of each
+set. The proof applies `uniform` with one common type, a whole dependent
+profile, from which each action reads its own coordinate. -/
+theorem uniform_actions {Ty : I → Nat → Type}
+    (accepts : ∀ i k, Ty i k → Plan I → Prop)
+    (grows : ∀ i k t x y, Below x y → accepts i k t x → accepts i k t y)
+    (roster : List I) (all : ∀ i, i ∈ roster) (default : ∀ i k, Ty i k)
+    (G : Plan I → Prop) (up : ∀ x y, Below x y → G x → G y) :
+    (∀ p : (i : I) → (k : Nat) → Ty i k,
+      ∃ x, (Feasible m x ∧ ∀ i k, k < x i → accepts i k (p i k) x) ∧ G x) ↔
+    ∃ x, (∀ p : (i : I) → (k : Nat) → Ty i k,
+      Feasible m x ∧ ∀ i k, k < x i → accepts i k (p i k) x) ∧ G x := by
+  let common : Rules I ((i : I) → (k : Nat) → Ty i k) :=
+    ⟨fun i k t x => accepts i k (t i k) x, fun i k t x y le h => grows i k (t i k) x y le h⟩
+  constructor
+  · intro can
+    have each : ∀ q, ∃ x, Allowed m common q x ∧ G x := by
+      intro q
+      obtain ⟨x, ok, goal⟩ := can (fun i k => q i k i k)
+      exact ⟨x, ok, goal⟩
+    obtain ⟨x, good, goal⟩ := (uniform m common roster all default G up).mp each
+    exact ⟨x, fun p => good (fun _ _ => p), goal⟩
+  · rintro ⟨x, good, goal⟩ p
+    exact ⟨x, good p, goal⟩
+
 
 namespace Shared
 
