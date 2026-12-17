@@ -1,6 +1,6 @@
 # From vault bytecode to the question a wallet asks
 
-15 December 2026 · [Lift](../../dreggference/lean/Dreggference/Evm/Lift.lean) · [Jaune checks](read-jaune.md) · [Emitter](../../dreggference/research/evm-read/EvmReadEmit.lean) · [Proof and receiver](../../panzk/crates/panzk-zkvm/examples/evm_read.rs)
+15 December 2026 · [Lift](../../dreggference/lean/Dreggference/Evm/Lift.lean) · [Jaune checks](read-jaune.md) · [Verified lift](../../dreggference/lean/Dreggference/Evm/VaultLift.lean)
 
 Suppose the caller requires a published root no older than a specified age.
 This is a consumer policy. The vault exposes two separate views. What
@@ -38,8 +38,10 @@ expressions. [ReadJaune](../../dreggference/lean/Dreggference/Evm/ReadJaune.lean
 connects the recognized suffix starting at the mapping hash to Jaune's
 actual return bytes, unchanged world and gas under its entry conditions.
 `fuse_checked` still needs both prefix witnesses and the stack, memory,
-gas and storage premises. [90 differential calls](../../dreggference/research/evm-read/ReadDiff.lean)
-checked five views including high limbs and decoy slots.
+gas and storage premises. [VaultLift](../../dreggference/lean/Dreggference/Evm/VaultLift.lean)
+lifts all five views from the 24,193 emitted bytes with the verified
+symbolic executor of `Sym.lean` and proves, from `pc = 0` on every fork
+with shifts and `PUSH0`, that Jaune's run is the lifted two-path relation.
 [VaultViewCall](../../dreggference/lean/Dreggference/Evm/VaultViewCall.lean)
 proves the `knownRoots` and `rootTimestamp` calls of the compiled vault
 from `pc = 0` for every key, world, memory and gas: each call halts
@@ -56,8 +58,9 @@ contracts still go through `fuse_checked`.
   **zero additional witness bytes**. The reconstructed leaf must still
   verify against the authenticated branch. A different tree may need more data.
 * A guest can check the two projections separately or combine them into
-  one proof. The [SemVM comparison](../../panzk/crates/panzk-zkvm/examples/evm_read.rs)
-  uses a single reader-chosen context and the same expected result for all
+  one proof. The SemVM comparison (a panzk-zkvm example over four
+  hand-written books, removed on 17 December with those books; the
+  table below is its record) used a single reader-chosen context and the same expected result for all
   four books. The reader chooses the book and supplies the bounds. For
   the last book the reader also derives the storage address.
 * A [direct compiler experiment](evm-read-slab.md) lowers the interval to
@@ -107,12 +110,10 @@ determines which question the proof answered.
 
 ## Reproduce
 
-The 90 differential calls and the emitted request books run in Lean
-against the emitted vault runtime, from `dreggference/lean`:
+The lifted views are checked in Lean, from `dreggference/lean`:
 
 ```sh
-lake exe evm-read-diff
-lake exe evm-read-emit ../evm/artifacts/DreggFiVault.bin "$(mktemp -d)"
+lake env lean -M 8000 Dreggference/Evm/VaultLift.lean
 ```
 
 ## Beyond reads
