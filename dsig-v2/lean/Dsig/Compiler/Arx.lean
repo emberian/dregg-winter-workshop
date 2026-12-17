@@ -2,23 +2,32 @@
 # `Dsig.Compiler.Arx` — straight-line add-rotate-xor programs and the relation their coprocessor enforces
 
 A `Prog w` is a straight-line program over `w`-bit registers (`w = 32` for BLAKE3 and SHA-256,
-`w = 64` for SHA-512): addition modulo `2^w` of two registers or of a register and a constant, an
-constant XOR rotated and shifted registers, and `(r_i ∧ r_j) ⊕ r_k`. Registers `0 .. inputs - 1` are the
-inputs, and op `n` writes register `inputs + n`. `Prog.eval` is what the program computes.
+`w = 64` for SHA-512): addition modulo `2^w` of two registers or of a register and a constant, a
+constant XOR rotated and shifted registers, `(r_i ∧ r_j) ⊕ r_k`, the low and the high word of an
+integer product `r_i * r_j`, and a copy of a register into a committed word. Registers
+`0 .. inputs - 1` are the inputs, and op `n` writes register `inputs + n`. `Prog.eval` is what the
+program computes.
 
 ## What is committed, and the relation
 
 The `dsig-slab` coprocessor `ArxCo` (`dsig_slab::arx`) proves many instances of one program at
 once. Per instance it commits the input words, one **advice** word per addition (its carries: bit
 `b` is the carry out of bit `b`) and per AND (its value `r_i ∧ r_j`), and the output words; it
-commits no other register. Given the advice, every register is a `GF(2)`-affine function of the
-inputs and the advice (`linOps`): a sum is `x ⊕ y ⊕ (c ≪ 1)`, an AND-XOR is `z ⊕ r_k`. The
-coprocessor checks, for every advised op, one bitwise AND relation between affine forms of the
-committed words (`opOk`):
+commits no other register. A `mul`, `mulhi` or `copy` op's advice word is its register's value.
+Given the advice, every register is a `GF(2)`-affine function of the inputs and the advice
+(`linOps`): a sum is `x ⊕ y ⊕ (c ≪ 1)`, an AND-XOR is `z ⊕ r_k`, a product word or a copy is its
+advice word. Every advised op has one relation on the committed words (`opOk`):
 
 * addition `x + y` with carry word `c`, `L = c ≪ 1`: `(x ⊕ L) ∧ (y ⊕ L) = c ⊕ L` on every bit
   (`c_b = maj(x_b, y_b, c_{b-1})`, Binius64's carry constraint);
 * AND with value word `z`: `x ∧ y = z`;
+* copy with word `z`: `z = x` (`ArxCo` checks it as it checks an output: `0 ∧ 0 = z ⊕ x`);
+* `mul i j` with word `lo`: `lo = x * y` modulo `2^w`; `mulhi i j` with word `hi`: `hi` is the high
+  word of `x * y`. `ArxCo` does not check these: a `mul i j` is followed by `mulhi i j`, and the
+  integer multiplier `dsig_slab::intmul::IntMulCo` proves, on the same segment, one row
+  `x * y = lo + 2^w hi` over the integers per pair (Lean `Dsig.Spine.IntMulExponent.row_exact`);
+  `mulPair_ok` turns that row into both ops' `opOk`. The multiplier reads whole committed words,
+  so `x` and `y` are inputs or the registers of `mul`, `mulhi` or `copy` ops;
 
 and that each output word equals its register's affine form. `Rel p inp adv out` is exactly this.
 The verifier never forms the affine forms: it moves its claim's weights backwards through the
@@ -34,7 +43,8 @@ lemma by `rel_sound` and the program's own evaluation theorem (`Sha512Arx.prog_e
 
 Little-endian: `"ARXP"`, `u32 1`, `u32 w`, `u32 inputs`, `u32 ops`, `u32 outputs`; then each op as
 a `u8` tag and its fields (`0 add i j`, `1 addc i c` with `c` a `u64`, `2 lin c n (reg, sh, k)^n` with `c` a `u64`
-with `sh` `0 id | 1 rotr | 2 shr | 3 shl` and `k` a `u8`, `3 andx i j k`; registers `u32`), then
+with `sh` `0 id | 1 rotr | 2 shr | 3 shl` and `k` a `u8`, `3 andx i j k`, `4 mul i j`,
+`5 mulhi i j`, `6 copy i`; registers `u32`), then
 the output registers as `u32`s.
 -/
 
@@ -67,6 +77,12 @@ inductive Op (w : Nat) where
   | lin (c : BitVec w) (ts : List (Nat × Sh))
   /-- `(r_i ∧ r_j) ⊕ r_k`. One advice word: `r_i ∧ r_j`. -/
   | andx (i j k : Nat)
+  /-- The low word of `r_i * r_j`. One advice word: that word. -/
+  | mul (i j : Nat)
+  /-- The high word of `r_i * r_j` (the integer product divided by `2^w`). One advice word. -/
+  | mulhi (i j : Nat)
+  /-- `r_i`, committed. One advice word: `r_i`. -/
+  | copy (i : Nat)
   deriving DecidableEq, Repr
 
 structure Prog (w : Nat) where
@@ -80,11 +96,17 @@ variable {w : Nat}
 def linVal (vs : List (BitVec w)) (c : BitVec w) (ts : List (Nat × Sh)) : BitVec w :=
   ts.foldl (fun acc t => acc ^^^ t.2.eval (vs.getD t.1 0)) c
 
+/-- The high word of the integer product. -/
+def mulHigh (x y : BitVec w) : BitVec w := BitVec.ofNat w (x.toNat * y.toNat / 2 ^ w)
+
 def evalOp (vs : List (BitVec w)) : Op w → BitVec w
   | .add i j => vs.getD i 0 + vs.getD j 0
   | .addc i c => vs.getD i 0 + c
   | .lin c ts => linVal vs c ts
   | .andx i j k => (vs.getD i 0 &&& vs.getD j 0) ^^^ vs.getD k 0
+  | .mul i j => vs.getD i 0 * vs.getD j 0
+  | .mulhi i j => mulHigh (vs.getD i 0) (vs.getD j 0)
+  | .copy i => vs.getD i 0
 
 /-- The registers after running `ops` from `vs`. -/
 def evalOps : List (BitVec w) → List (Op w) → List (BitVec w)
@@ -108,6 +130,7 @@ def linOp (vs : List (BitVec w)) (a : BitVec w) : Op w → BitVec w
   | .addc i c => (vs.getD i 0 ^^^ c) ^^^ (a <<< 1)
   | .lin c ts => linVal vs c ts
   | .andx _ _ k => a ^^^ vs.getD k 0
+  | .mul .. | .mulhi .. | .copy _ => a
 
 /-- The carry relation of `x + y` with carry word `c`. -/
 def carryOk (x y c : BitVec w) : Prop :=
@@ -119,6 +142,9 @@ def opOk (vs : List (BitVec w)) (a : BitVec w) : Op w → Prop
   | .addc i c => carryOk (vs.getD i 0) c a
   | .lin .. => True
   | .andx i j _ => vs.getD i 0 &&& vs.getD j 0 = a
+  | .mul i j => a = vs.getD i 0 * vs.getD j 0
+  | .mulhi i j => a = mulHigh (vs.getD i 0) (vs.getD j 0)
+  | .copy i => a = vs.getD i 0
 
 /-- The registers given the inputs and the advice words (taken in op order). -/
 def linOps : List (BitVec w) → List (BitVec w) → List (Op w) → List (BitVec w)
@@ -213,6 +239,24 @@ theorem carries_ok (x y : BitVec w) : carryOk x y (carries x y) := by
       Nat.add_sub_cancel, carries_bit x y n (by omega), BitVec.carry_succ (n + 1)]
     cases x.getLsbD (n + 1) <;> cases y.getLsbD (n + 1) <;> cases BitVec.carry (n + 1) x y false <;> simp
 
+/-! ## The multiplier's row gives both product ops -/
+
+/-- **One multiplier row `x * y = lo + 2^w hi` over the integers** makes `lo` the `mul` op's word
+and `hi` the `mulhi` op's word. `IntMulCo` proves the row for every adjacent `mul i j`,
+`mulhi i j` pair of every instance. -/
+theorem mulPair_ok (x y lo hi : BitVec w) (h : x.toNat * y.toNat = lo.toNat + 2 ^ w * hi.toNat) :
+    lo = x * y ∧ hi = mulHigh x y := by
+  have hlo := lo.isLt
+  have hhi := hi.isLt
+  constructor
+  · apply BitVec.eq_of_toNat_eq
+    rw [BitVec.toNat_mul, h, Nat.add_mul_mod_self_left, Nat.mod_eq_of_lt hlo]
+  · apply BitVec.eq_of_toNat_eq
+    have hp : 0 < 2 ^ w := Nat.two_pow_pos w
+    have hq : (lo.toNat + 2 ^ w * hi.toNat) / 2 ^ w = hi.toNat := by
+      rw [Nat.add_mul_div_left _ _ hp, Nat.div_eq_of_lt hlo, Nat.zero_add]
+    rw [mulHigh, BitVec.toNat_ofNat, h, hq, Nat.mod_eq_of_lt hhi]
+
 /-! ## Soundness -/
 
 theorem linOp_eq (vs : List (BitVec w)) (a : BitVec w) (op : Op w) (h : opOk vs a op) :
@@ -224,6 +268,9 @@ theorem linOp_eq (vs : List (BitVec w)) (a : BitVec w) (op : Op w) (h : opOk vs 
   | andx i j k =>
     have h' : vs.getD i 0 &&& vs.getD j 0 = a := h
     simp only [linOp, evalOp, h']
+  | mul i j => exact h
+  | mulhi i j => exact h
+  | copy i => exact h
 
 theorem satOps_linOps : ∀ (ops : List (Op w)) (vs adv : List (BitVec w)),
     SatOps vs adv ops → linOps vs adv ops = evalOps vs ops
@@ -258,6 +305,9 @@ def adviceOp (vs : List (BitVec w)) : Op w → BitVec w
   | .addc i c => carries (vs.getD i 0) c
   | .lin .. => 0
   | .andx i j _ => vs.getD i 0 &&& vs.getD j 0
+  | .mul i j => vs.getD i 0 * vs.getD j 0
+  | .mulhi i j => mulHigh (vs.getD i 0) (vs.getD j 0)
+  | .copy i => vs.getD i 0
 
 /-- The honest advice: one word per advised op, in op order. -/
 def adviceOps : List (BitVec w) → List (Op w) → List (BitVec w)
@@ -274,6 +324,9 @@ theorem adviceOp_ok (vs : List (BitVec w)) (op : Op w) : opOk vs (adviceOp vs op
   | addc i c => exact carries_ok _ _
   | lin c ts => trivial
   | andx i j k => rfl
+  | mul i j => rfl
+  | mulhi i j => rfl
+  | copy i => rfl
 
 theorem adviceOps_sat : ∀ (ops : List (Op w)) (vs : List (BitVec w)), SatOps vs (adviceOps vs ops) ops
   | [], _ => rfl
@@ -309,6 +362,8 @@ def Op.WF (n : Nat) : Op w → Prop
   | .addc i _ => i < n
   | .lin _ ts => ∀ t ∈ ts, t.1 < n ∧ t.2.below w = true
   | .andx i j k => i < n ∧ j < n ∧ k < n
+  | .mul i j | .mulhi i j => i < n ∧ j < n
+  | .copy i => i < n
 
 def OpsWF : Nat → List (Op w) → Prop
   | _, [] => True
@@ -353,6 +408,9 @@ def encodeOp : Op w → List UInt8
   | .addc i c => [1] ++ u32le i ++ u64le c.toNat
   | .lin c ts => [2] ++ u64le c.toNat ++ u32le ts.length ++ ts.flatMap fun t => u32le t.1 ++ [t.2.code.1, UInt8.ofNat t.2.code.2]
   | .andx i j k => [3] ++ u32le i ++ u32le j ++ u32le k
+  | .mul i j => [4] ++ u32le i ++ u32le j
+  | .mulhi i j => [5] ++ u32le i ++ u32le j
+  | .copy i => [6] ++ u32le i
 
 def encode (p : Prog w) : ByteArray :=
   ⟨("ARXP".toUTF8.toList ++ u32le 1 ++ u32le w ++ u32le p.inputs ++ u32le p.ops.length ++

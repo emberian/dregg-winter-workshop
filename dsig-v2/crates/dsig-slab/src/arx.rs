@@ -6,7 +6,8 @@
 //! An [`ArxProgram`] is the bytes Lean emits for a `Dsig.Compiler.Arx.Prog w`
 //! (`/dsig-v2/lean/Dsig/Compiler/Arx.lean`, `encode`): a straight-line program over `w`-bit
 //! registers (`w` 32 or 64) of additions modulo `2^w` (`add`, `addc`), affine maps (`lin`: a
-//! constant XOR rotated and shifted registers) and `(r_i AND r_j) XOR r_k` (`andx`). Lean's
+//! constant XOR rotated and shifted registers), `(r_i AND r_j) XOR r_k` (`andx`), the low and high
+//! words of an integer product (`mul`, `mulhi`, `w = 64`) and a committed copy (`copy`). Lean's
 //! `rel_sound` says what [`ArxCo`] proves: for every instance, the committed words are in
 //! `Rel p`, so the output words are `p.eval` of the input words.
 //!
@@ -23,6 +24,12 @@
 //!
 //! * addition `x + y` with carries `c`, `L = c << 1`: `A = x ^ L`, `B = y ^ L`, `C = c ^ L`;
 //! * `andx i j k` with value `z`: `A = r_i`, `B = r_j`, `C = z`;
+//! * `copy i` with word `z`: `A = B = 0`, `C = z ^ r_i`;
+//! * `mul i j`, `mulhi i j`: no relation here (`A = B = C = 0`): the register is its advice word,
+//!   and [`ArxProgram::mul_pairs`] / [`ArxCo::mul_rows`] give the rows `x * y = lo + 2^64 hi`
+//!   that a [`crate::intmul::IntMulCo`] proves in place on the same segment (`MulShape::WORD`;
+//!   Lean `Arx.mulPair_ok` turns one row into both ops' relation). Each `mul i j` is followed by
+//!   `mulhi i j`, and `i`, `j` are committed words: inputs or registers of `mul`, `mulhi`, `copy`;
 //! * output `m` holding register `o`: `A = B = 0`, `C = out_m ^ r_o`.
 //!
 //! The prover evaluates the registers from the committed slot (never from a fresh run), packs
@@ -98,6 +105,12 @@ pub enum ArxOp {
     AddC(usize, u64),
     Lin(u64, Vec<(usize, Sh)>),
     AndX(usize, usize, usize),
+    /// Low word of the product (`w = 64`); its advice word is the register.
+    Mul(usize, usize),
+    /// High word of the product (`w = 64`), right after the `Mul` of the same registers.
+    MulHi(usize, usize),
+    /// The register, committed as its advice word.
+    Copy(usize),
 }
 
 impl ArxOp {
@@ -294,6 +307,15 @@ impl ArxProgram {
                     let k = cur.u32()?;
                     ArxOp::AndX(reg(i)?, reg(j)?, reg(k)?)
                 }
+                4 | 5 => {
+                    if width != 64 {
+                        return Err(ArxError::Malformed("a product needs 64-bit registers"));
+                    }
+                    let i = reg(cur.u32()?)?;
+                    let j = reg(cur.u32()?)?;
+                    if tag == 4 { ArxOp::Mul(i, j) } else { ArxOp::MulHi(i, j) }
+                }
+                6 => ArxOp::Copy(reg(cur.u32()?)?),
                 _ => return Err(ArxError::Malformed("op tag")),
             };
             ops.push(op);
@@ -308,6 +330,29 @@ impl ArxProgram {
         }
         if cur.1 != bytes.len() {
             return Err(ArxError::Malformed("trailing bytes"));
+        }
+        // Products: every `mul i j` is followed by `mulhi i j` and every `mulhi` follows its
+        // `mul`; the operands are words the multiplier can read in place.
+        let committed = |r: usize| {
+            r < inputs || matches!(ops[r - inputs], ArxOp::Mul(..) | ArxOp::MulHi(..) | ArxOp::Copy(..))
+        };
+        for (n, op) in ops.iter().enumerate() {
+            match *op {
+                ArxOp::Mul(i, j) => {
+                    if ops.get(n + 1) != Some(&ArxOp::MulHi(i, j)) {
+                        return Err(ArxError::Malformed("mul without its mulhi"));
+                    }
+                    if !committed(i) || !committed(j) {
+                        return Err(ArxError::Malformed("a product operand is not a committed word"));
+                    }
+                }
+                ArxOp::MulHi(i, j) => {
+                    if n == 0 || ops[n - 1] != ArxOp::Mul(i, j) {
+                        return Err(ArxError::Malformed("mulhi without its mul"));
+                    }
+                }
+                _ => {}
+            }
         }
         let mut advice = 0;
         let advice_of = ops
@@ -349,6 +394,29 @@ impl ArxProgram {
         self.advice + self.outputs.len()
     }
 
+    /// Slot word of a committed register: an input, or the advice word of a `mul`, `mulhi` or
+    /// `copy` op (whose register is that word).
+    fn committed_word(&self, r: usize) -> usize {
+        if r < self.inputs { r } else { self.inputs + self.advice_of[r - self.inputs] }
+    }
+
+    /// One multiplier row per `mul i j`, `mulhi i j` pair, as slot words `[x, y, lo, hi]`:
+    /// `x * y = lo + 2^64 hi` over the integers (`MulShape::WORD`). Lean `Arx.mulPair_ok`.
+    pub fn mul_pairs(&self) -> Vec<[usize; 4]> {
+        let mut rows = Vec::new();
+        for (n, op) in self.ops.iter().enumerate() {
+            if let ArxOp::Mul(i, j) = *op {
+                rows.push([
+                    self.committed_word(i),
+                    self.committed_word(j),
+                    self.inputs + self.advice_of[n],
+                    self.inputs + self.advice_of[n + 1],
+                ]);
+            }
+        }
+        rows
+    }
+
     fn k_vars(&self) -> usize {
         self.constraints().next_power_of_two().trailing_zeros() as usize
     }
@@ -370,6 +438,9 @@ impl ArxProgram {
                 ArxOp::AddC(i, c) => regs[*i].wrapping_add(*c) & m,
                 ArxOp::Lin(c, ts) => ts.iter().fold(*c, |acc, &(r, s)| acc ^ s.apply(regs[r], w)),
                 ArxOp::AndX(i, j, k) => (regs[*i] & regs[*j]) ^ regs[*k],
+                ArxOp::Mul(i, j) => regs[*i].wrapping_mul(regs[*j]),
+                ArxOp::MulHi(i, j) => ((regs[*i] as u128 * regs[*j] as u128) >> 64) as u64,
+                ArxOp::Copy(i) => regs[*i],
             };
             regs.push(v);
         }
@@ -395,12 +466,14 @@ impl ArxProgram {
             (into >> 1) | (over << (self.width - 1))
         };
         let mut out = inputs.to_vec();
-        for op in &self.ops {
+        for (n, op) in self.ops.iter().enumerate() {
             match op {
                 ArxOp::Add(i, j) => out.push(carries(regs[*i], regs[*j])),
                 ArxOp::AddC(i, c) => out.push(carries(regs[*i], *c)),
                 ArxOp::Lin(..) => {}
                 ArxOp::AndX(i, j, _) => out.push(regs[*i] & regs[*j]),
+                // The register itself.
+                ArxOp::Mul(..) | ArxOp::MulHi(..) | ArxOp::Copy(..) => out.push(regs[self.inputs + n]),
             }
         }
         out.extend(self.outputs.iter().map(|&o| regs[o]));
@@ -420,6 +493,7 @@ impl ArxProgram {
                 ArxOp::AddC(i, c) => regs[*i] ^ c ^ ((adv[a] << 1) & m),
                 ArxOp::Lin(c, ts) => ts.iter().fold(*c, |acc, &(r, s)| acc ^ s.apply(regs[r], w)),
                 ArxOp::AndX(_, _, k) => adv[a] ^ regs[*k],
+                ArxOp::Mul(..) | ArxOp::MulHi(..) | ArxOp::Copy(..) => adv[a],
             };
             regs.push(v);
         }
@@ -446,6 +520,8 @@ impl ArxProgram {
                     [regs[*i] ^ l, c ^ l, adv[a] ^ l]
                 }
                 ArxOp::AndX(i, j, _) => [regs[*i], regs[*j], adv[a]],
+                ArxOp::Copy(i) => [0, 0, adv[a] ^ regs[*i]],
+                ArxOp::Mul(..) | ArxOp::MulHi(..) => [0, 0, 0],
                 ArxOp::Lin(..) => unreachable!(),
             };
         }
@@ -509,6 +585,11 @@ impl ArxProgram {
                     add_scaled(&e, sb, &mut wr[j * w..(j + 1) * w]);
                     add_scaled(&e, sc, &mut ws[pa..pa + w]);
                 }
+                ArxOp::Copy(i) => {
+                    add_scaled(&e, sc, &mut ws[pa..pa + w]);
+                    add_scaled(&e, sc, &mut wr[i * w..(i + 1) * w]);
+                }
+                ArxOp::Mul(..) | ArxOp::MulHi(..) => {}
                 ArxOp::Lin(..) => unreachable!(),
             }
         }
@@ -557,6 +638,10 @@ impl ArxProgram {
                     let pa = adv_at(a);
                     ws[pa..pa + w].iter_mut().zip(v).for_each(|(x, &y)| *x ^= y);
                     lo[k * w..(k + 1) * w].iter_mut().zip(v).for_each(|(x, &y)| *x ^= y);
+                }
+                ArxOp::Mul(..) | ArxOp::MulHi(..) | ArxOp::Copy(..) => {
+                    let pa = adv_at(a);
+                    ws[pa..pa + w].iter_mut().zip(v).for_each(|(x, &y)| *x ^= y);
                 }
             }
         }
@@ -662,6 +747,25 @@ impl<'a> ArxCo<'a> {
     /// Slot word index of output `q`.
     pub fn output_word(&self, q: usize) -> usize {
         self.program.inputs + self.program.advice + q
+    }
+
+    /// The multiplier rows of every instance, as 64-bit word indices of this coprocessor's
+    /// segment (instance `x`'s slot words start at word `x * 2^(slot_vars - 6)`), for
+    /// `IntMulCo::new(layout, seg, mask, MulShape::WORD, rows)`. Empty for a program without
+    /// products; products exist only for `w = 64`, whose slot words are whole segment words.
+    pub fn mul_rows(&self) -> Vec<u32> {
+        let pairs = self.program.mul_pairs();
+        if pairs.is_empty() {
+            return Vec::new();
+        }
+        let stride = 1usize << (self.program.slot_vars() - 6);
+        let mut rows = Vec::with_capacity(self.instances * pairs.len() * 4);
+        for x in 0..self.instances {
+            for row in &pairs {
+                rows.extend(row.iter().map(|&k| (x * stride + k) as u32));
+            }
+        }
+        rows
     }
 
     /// The committed words of instance `i` from the segment's bits.
