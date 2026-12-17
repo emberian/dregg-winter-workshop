@@ -37,6 +37,13 @@ const SLCL: &[u8] = include_bytes!("../descriptors/solana_lattice_term_174.slcl"
 const VEC: &[u8] = include_bytes!("../descriptors/solana_lattice_term_174.vec");
 const BANK_SLCL: &[u8] = include_bytes!("../descriptors/solana_bank_hash.slcl");
 const BANK_VEC: &[u8] = include_bytes!("../descriptors/solana_bank_hash.vec");
+/// The same words for a block the Svm runtime model replayed: the Firedancer block fixture
+/// `rent_sysvar_topup_slot_history_2` (firedancer-io/test-vectors at b69ffda, slot 57,548,256, 27
+/// changed accounts), exported by `svm-test bankchange` only because Svm's bank hash is the one
+/// Firedancer recorded, and read by `solana-consensus-emit OUT replay FILE`
+/// (`SolanaLift.Consensus.Block`), which checked that the 54 account images take the parent
+/// lattice hash to Svm's.
+const REPLAYED_BANK_VEC: &[u8] = include_bytes!("../descriptors/solana_bank_hash_replayed.vec");
 const CONTEXT: &[u8] = b"panzk-zkvm/tests/solana_lattice_term";
 
 mod solana_vector;
@@ -133,20 +140,21 @@ fn slot_history_image_lattice_term_proves() {
     prove_term("131,170-byte SlotHistory image (2,209 BLAKE3 compressions)", &slcl, &vec, 0x5B);
 }
 
-#[test]
-fn bank_hash_proves_agaves_frozen_bank_hash() {
+/// Solve, check, prove and verify the bank-hash circuit on one bank's vector; its output must be
+/// the bank hash the vector's source recorded.
+fn prove_bank_hash(name: &str, vec: &[u8], seed: u8) {
     let circuit = LoadedSlabCircuit::from_slcl_bytes(BANK_SLCL).unwrap();
-    let (index, values, frozen) = placed(BANK_VEC);
+    let (index, values, frozen) = placed(vec);
     let frozen: [u8; 32] = frozen.try_into().unwrap();
 
     let witness = solve(&circuit, &index, &values);
     let io: Vec<u64> = circuit.pub_io_words().iter().map(|&i| witness[i]).collect();
     let digest: Vec<u8> = io[io.len() - 8..].iter().flat_map(|&x| (x as u32).to_be_bytes()).collect();
-    assert_eq!(digest, frozen, "circuit output is Agave's frozen bank hash");
+    assert_eq!(digest, frozen, "circuit output is the recorded bank hash");
     circuit.check_witness(&io, &witness).unwrap();
 
     let profile = BinZkProfile::Everyday80;
-    let mut rng = XofRng::from_seed([0xB4; 32]);
+    let mut rng = XofRng::from_seed([seed; 32]);
     let t = Instant::now();
     let proof = prove_slab_circuit(&circuit, &io, &witness, CONTEXT, profile, &mut rng).unwrap();
     let prove_ms = t.elapsed().as_secs_f64() * 1e3;
@@ -159,13 +167,23 @@ fn bank_hash_proves_agaves_frozen_bank_hash() {
     assert!(verify_slab_circuit(&circuit, &other, CONTEXT, profile, &proof).is_err());
     let plan = circuit.build_plan(&io).unwrap();
     println!(
-        "bank hash (35 SHA-256 compressions, 2048 byte links): {} words, {} rows, table 2^{} bits; \
+        "bank hash, {name} (35 SHA-256 compressions, 2048 byte links): {} words, {} rows, table 2^{} bits; \
          prove {prove_ms:.1} ms, verify {verify_ms:.1} ms, proof {} B",
         circuit.num_words(),
         circuit.word_system().num_rows(),
         plan.layout.bit_vars(),
         proof.byte_len(),
     );
+}
+
+#[test]
+fn bank_hash_proves_agaves_frozen_bank_hash() {
+    prove_bank_hash("captured Agave bank", BANK_VEC, 0xB4);
+}
+
+#[test]
+fn bank_hash_proves_a_block_replayed_by_svm() {
+    prove_bank_hash("Firedancer block fixture at slot 57,548,256", REPLAYED_BANK_VEC, 0xB6);
 }
 
 /// The whole bank: `PanZk.Solana.BankStep.stepCircuit` of the `fill.json` bank's change table (11
