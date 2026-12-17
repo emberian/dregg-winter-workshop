@@ -168,15 +168,15 @@ export function WebGpuPlate(props:Props = {}) {
           </div>
           <FanOut lane={lane()} neg={neg()} slot={slot()} select={setSlot}/>
         </div>
-        <p>Pick a thread, a slot and a sign. Each thread visits eight slots, 256 apart.{" "}
+        <p>Each thread visits eight slots, 256 apart.{" "}
           <span aria-live="polite">Slot {input()} writes to index {index()} for both probes.
             Thread {WG-1-lane()} supplies the opposite sign at that index.</span></p>
       </div>
       <div class="gpu-plan">
-        <div class="gpu-print">Projection {padded(4*(props.layer??0)+(props.matrix??2)+1,2)} · {shape().name}</div>
+        <div class="gpu-print">Projection {padded(4*(props.layer??0)+(props.matrix??2)+1,2)}: {shape().name}</div>
         <strong>{fmt(shape().k)} × {fmt(shape().n)}</strong>
-        <p>{blocks()} output {blocks()===1?"block":"blocks"} · {Math.min(batch,blocks())*N*N*8/2**20} MiB scratch
-          {shape().n%N!==0?" · "+fmt(blocks()*N-shape().n)+" padded columns":""}</p>
+        <p>{blocks()} output {blocks()===1?"block":"blocks"}, {Math.min(batch,blocks())*N*N*8/2**20} MiB scratch
+          {shape().n%N!==0?", "+fmt(blocks()*N-shape().n)+" padded columns":""}</p>
         <div class="gpu-print">Groups per dispatch{batches().length>1?" · by batch":""}</div>
         <dl>
           <div><dt><Source url={shader+"104-L115"}>Prepare</Source></dt><dd>{polys()}</dd></div>
