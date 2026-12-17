@@ -766,6 +766,54 @@ fn lay_out(mut a: Vec<u64>, qp: &QpPlan, adv: &Advice) -> Vec<u64> {
     a
 }
 
+/// The arena of a bound one-claim `BinPcs` opening under `OpeningEncoding::Merged`
+/// (`SemVmQueryPhase.vpBook` of `txPlan r (.bound .merged) 1`), laid out from the plans the Lean
+/// emitter writes for it (`tx_bytes` from `encodeTxPlan`, `qp_bytes` from `encodeQpPlan`): its
+/// transcript words, the sorted query list, the statement digest, the aligned start `state`, the
+/// `root` and the claim `(point, value)`, each stage's opening, the final codeword and the field
+/// half's advice, then 64 zero words. `None` when the plans are not a bound merged opening of
+/// `p` or the proof does not have the plans' shape.
+pub(crate) struct BoundArena {
+    pub(crate) words: Vec<u64>,
+    /// The statement digest at the arena's statement cell.
+    pub(crate) stmt: [u64; 4],
+    /// The challenges the opening's transcript draws (`replay`).
+    pub(crate) native: Vec<Vec<u64>>,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn bound_opening_arena(
+    tx_bytes: &[u8],
+    qp_bytes: &[u8],
+    p: &BinPcsParams,
+    root: &BinDigest,
+    point: &[BinExt],
+    value: BinExt,
+    pf: &BinPcsProof,
+    state: [u64; 25],
+) -> Option<BoundArena> {
+    if tx_bytes.len() < 14 * 8 || qp_bytes.len() < 5 * 8 || tx_bytes.len() % 8 != 0 || qp_bytes.len() % 8 != 0 {
+        return None;
+    }
+    let tx = tx_plan(tx_bytes);
+    let qp = qp_plan(qp_bytes);
+    if !(tx.is_bound && qp.is_bound && qp.encoding == OpeningEncoding::Merged)
+        || p.queries != tx.nq || p.pow_bits as usize != qp.pow_bits {
+        return None;
+    }
+    let k = kat_of(Vec::new(), p, root, &[(point.to_vec(), value)], pf, Some(state));
+    if !encodable(pf, p, &k, 1) { return None; }
+    let (rep, native) = replay(&k, p);
+    let qs = queries(&sampled(&native, &tx));
+    let folds = stage_folds_merged(p, pf, &qs.s, &fold_challenges(&native, p))?;
+    let subs = Subspaces::coset(p.word_vars + p.log_inv_rate, p.word_vars + 1);
+    let fcw = final_codeword(p, &pf.final_coeffs, &subs);
+    let field = field_advice(p, pf, &k, &native, &subs);
+    let adv = advice(&qp, pf, &qs.s, &folds, &fcw, field, &k);
+    let words = lay_out(arena(&rep, &tx, &qs), &qp, &adv);
+    Some(BoundArena { words, stmt: adv.stmt, native })
+}
+
 fn bitrev(x: usize, bits: usize) -> usize {
     (0..bits).fold(0, |acc, i| if (x >> i) & 1 == 1 { acc | 1 << (bits - 1 - i) } else { acc })
 }
