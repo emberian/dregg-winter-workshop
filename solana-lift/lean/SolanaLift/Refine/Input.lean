@@ -19,7 +19,8 @@ proves it of the buffer `Svm.serializeParameters` builds.
 * `transfer_input`: for such an instruction, `serializeParameters` succeeds;
   its address space is the one writable region `start_rel` asks for; its
   buffer satisfies `Serialized`; and the instruction-data address it reports
-  is the buffer's instruction-data offset.
+  is the buffer's instruction-data offset. It also returns the three records
+  field by field (`RecordAt`), which the read-back after execution uses.
 
 The byte lemmas (`Seg`) locate a piece of a concatenation without computing
 the concatenation.
@@ -149,6 +150,11 @@ structure RecordAt (b : ByteArray) (h : Nat) (signer : Bool) (k : Svm.Pubkey) (a
   lamports : readU64LE b (h + 72) = UInt64.ofNat a.lamports
   len : readU64LE b (h + 80) = UInt64.ofNat a.data.size
   data : ∀ i, i + 8 ≤ a.data.size + 10240 → readU64LE b (h + 88 + i) = readU64LE a.data i
+  fits : h + 88 + a.data.size + 10240 ≤ b.size
+  ownerSeg : Seg b (h + 40) a.owner.bytes
+  dataSeg : Seg b (h + 88) a.data
+  /-- The growth space after the data is zero. -/
+  pad : ∀ i, a.data.size ≤ i → i < a.data.size + 10240 → b.get! (h + 88 + i) = 0
 
 theorem recordAt {b : ByteArray} {h : Nat} {signer writable : Bool} {k : Svm.Pubkey}
     {a : Svm.Account} (seg : Seg b h (fullRecord signer writable k a)) :
@@ -157,7 +163,7 @@ theorem recordAt {b : ByteArray} {h : Nat} {signer writable : Bool} {k : Svm.Pub
   rw [ByteArray.append_assoc (b := a.data)] at seg
   have hd := seg.inl.inl
   have dat := seg.inl.inr
-  rw [Svm.AlignedRecord.header_size] at dat
+  rw [Svm.AlignedRecord.header_size, show Svm.AlignedRecord.dataOff = 88 from rfl] at dat
   unfold Svm.AlignedRecord.header at hd
   have lenS := hd.inr
   have lamS := hd.inl.inr
@@ -169,7 +175,20 @@ theorem recordAt {b : ByteArray} {h : Nat} {signer writable : Bool} {k : Svm.Pub
   simp only [ByteArray.size_append, flag_size, u64le_size, Svm.Pubkey.size_eq,
     show (ByteArray.mk #[0xff]).size = 1 from rfl,
     show (Svm.Bytes.zeros 4).size = 4 from rfl] at lenS lamS ownS keyS exeS sigS
-  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  have zsize : (a.data ++ Svm.Bytes.zeros (Svm.maxPermittedDataIncrease +
+      (Svm.Bytes.alignUp a.data.size Svm.bpfAlignOfU128 - a.data.size))).size =
+      a.data.size + (10240 + (Svm.Bytes.alignUp a.data.size Svm.bpfAlignOfU128 - a.data.size)) := by
+    simp only [ByteArray.size_append, Svm.Bytes.zeros, Svm.Bytes.size_mk, Array.size_replicate,
+      Svm.maxPermittedDataIncrease]
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ownS.at (by omega : _ = h + 40), dat.inl, ?_⟩
+  rotate_right 2
+  · have := dat.fits
+    rw [zsize] at this
+    omega
+  · intro i lo hi
+    have := dat.get i (by rw [zsize]; omega)
+    rw [get!_append_zeros, get!_oob _ _ lo] at this
+    exact this
   · have := markS.get 0 (by decide)
     rw [Nat.add_zero] at this
     rw [this]; rfl
@@ -284,7 +303,10 @@ theorem transfer_input (cfg : Svm.SerializeCfg) (hc : cfg.vasAdjust = false) {t 
       SolanaLift.Transfer.Serialized n sr.buffer w srcW dstW ∧
       sr.buffer.size < 2 ^ 32 ∧
       sr.instrDataAddr = Svm.inputRegionStart.toNat + SolanaLift.Transfer.ixAt n ∧
-      sr.preLens = #[165, 165, a₂.data.size] := by
+      sr.preLens = #[165, 165, a₂.data.size] ∧
+      RecordAt sr.buffer 8 (instr.accounts.getD 0 default).isSigner k₀ a₀ ∧
+      RecordAt sr.buffer 10512 (instr.accounts.getD 1 default).isSigner k₁ a₁ ∧
+      RecordAt sr.buffer 21016 (instr.accounts.getD 2 default).isSigner k₂ a₂ := by
   have res : Resolves t instr := by
     intro i hi _
     rw [call.count] at hi
@@ -356,7 +378,7 @@ theorem transfer_input (cfg : Svm.SerializeCfg) (hc : cfg.vasAdjust = false) {t 
   have ixS' : Seg sr.buffer (SolanaLift.Transfer.ixAt n) instr.data := ixS.at (by rw [ixOff]; omega)
   have ixLenS' : Seg sr.buffer (SolanaLift.Transfer.ixAt n - 8) (Svm.Bytes.u64le instr.data.size) :=
     ixLenS.at (by rw [ixOff]; omega)
-  refine ⟨sr, ok, input, regions, ?_, by rw [size]; omega, ?_, ?_⟩
+  refine ⟨sr, ok, input, regions, ?_, by rw [size]; omega, ?_, ?_, R₀, R₁, R₂⟩
   · refine {
       size := by rw [size, ixOff]; omega
       bounded := by
