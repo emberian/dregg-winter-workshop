@@ -398,23 +398,6 @@ end Slot
 
 open Slot
 
-/-- The OR of the seven words in slots `at .. at + 6`. -/
-def anyAt (at_ : Nat) : BExp :=
-  .or (.or (.or (.or (.or (.or (.var at_) (.var (at_ + 1))) (.var (at_ + 2))) (.var (at_ + 3)))
-    (.var (at_ + 4))) (.var (at_ + 5))) (.var (at_ + 6))
-
-/-- Operands `at .. at + n - 1` are the cells in slots `slot ..`. -/
-def isE (n at_ slot : Nat) : G :=
-  G.all ((List.range n).map fun i => G.eq (p (at_ + i)) (.var (slot + i)))
-
-/-- Copy operands `at .. at + n - 1` to slots `slot ..`. -/
-def load (n at_ slot : Nat) : List (Nat × BExp) :=
-  (List.range n).map fun i => (slot + i, p (at_ + i))
-
-/-- Zero slots `slot .. slot + n - 1`. -/
-def clear (n slot : Nat) : List (Nat × BExp) :=
-  (List.range n).map fun i => (slot + i, .lit 0)
-
 def bump : Nat × BExp := (38, .add seq (.lit 1))
 
 def liveG : List (G × Why) :=

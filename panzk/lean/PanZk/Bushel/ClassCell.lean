@@ -65,6 +65,12 @@ structure Class (C S R Y : Type) where
   k_le : k ≤ K.sg.ncells
   hdr_le : hdr ≤ K.sg.ncells + 1
 
+/-- The turns a history published: the words of every Step of the tree. -/
+def pubs : Log → List (List W)
+  | .leaf _ => []
+  | .step p x _ => x :: pubs p
+  | .join l r _ _ => pubs l ++ pubs r
+
 namespace Class
 
 variable {C S R Y : Type} (cl : Class C S R Y)

@@ -6,7 +6,7 @@ import PanZk.Bushel.EscrowProg
 
 `circuit` is the compiled circuit of the escrow class (`Escrow.padded`) and
 `ports` its registration: the fifty-one state words are the cell's state;
-each turn publishes the twenty-five words of its call, seven header words
+each turn publishes the thirty words of its call, seven header words
 (the 50-byte digest of the signed call, which no program reads) and the
 four result words.
 
@@ -20,9 +20,9 @@ event an accepted receipt of size `n` is a tree of `n` nodes whose every
 Step is a `Step` of the escrow.
 
 `receipt_conserves` is what the semantics gives a receiver of a receipt with
-no Join: from vacant starts, the cell the receipt publishes carries the name
-its leaf stated, and holds in escrow exactly the net of the units its turns
-published as moved.
+no Join: from vacant starts, the cell the receipt publishes holds in escrow
+exactly the net of the units its turns published as moved, and once open it
+is the object an accepted `open` among those turns named.
 
 Not established here. That a principal authorized a call: the context words
 of a call are published, and a receiver compares them with the context it
@@ -114,7 +114,7 @@ theorem history
 /-- The units one turn published as moved: the amount word of its delta
     when it emitted one. -/
 def netOf (x : List W) : Int :=
-  if x.getD (25 + hdr + 3) 0 = 1 then (x.getD (25 + hdr + 1) 0).toInt else 0
+  if x.getD (30 + hdr + 3) 0 = 1 then (x.getD (30 + hdr + 1) 0).toInt else 0
 
 /-- The net of the units the Steps of a log published as moved. -/
 def moved : Log → Int
@@ -122,62 +122,82 @@ def moved : Log → Int
   | .step p x _ => moved p + netOf x
   | .join l r _ _ => moved l + moved r
 
-/-- The start a log's first leaf stated. -/
-def origin : Log → List W
-  | .leaf s => s
-  | .step p _ _ => origin p
-  | .join l _ _ _ => origin l
-
 private theorem getD_after (a b : List W) (j : Nat) :
     (a ++ b).getD (a.length + j) 0 = b.getD j 0 := by
   simp [List.getD_eq_getElem?_getD, List.getElem?_append_right]
 
 theorem netOf_step (c : Call) (r : Result) (header : List W) (h : header.length = hdr) :
     netOf (c.words ++ header ++ r.results) = net r := by
-  have len : (c.words ++ header).length = 32 := by
+  have len : (c.words ++ header).length = 37 := by
     rw [List.length_append, h]
     rfl
   have at3 := getD_after (c.words ++ header) r.results 3
   have at1 := getD_after (c.words ++ header) r.results 1
   rw [len] at at3 at1
   unfold netOf net
-  rw [show 25 + hdr + 3 = 32 + 3 from rfl, show 25 + hdr + 1 = 32 + 1 from rfl, at3, at1]
+  rw [show 30 + hdr + 3 = 37 + 3 from rfl, show 30 + hdr + 1 = 37 + 1 from rfl, at3, at1]
   rfl
 
-/-- **A history without Joins conserves the escrowed units.** If every leaf
-    is a vacant cell, the state a history of escrow steps reaches is an
-    escrow state that meets `Inv`, carries the name the leaf stated, and
-    holds in escrow exactly the net of the units its turns published as
-    moved: the budget an opening took in, less everything paid out since.
+/-- Among the published turns `ps` is the accepted `open` that named the
+    cell of `s`. -/
+def OpenedIn (ps : List (List W)) (s : St) : Prop :=
+  ∃ (c : Call) (header : List W) (r : Result), c.words ++ header ++ r.results ∈ ps ∧ r.why = 0 ∧
+    c.tag = 3 ∧ c.ident = s.self
+
+/-- What a history without Joins keeps, of the log it published: `Inv`, the
+    units in escrow are the net of the units its turns published as moved,
+    and an open cell is the object an accepted `open` among its turns named. -/
+def Kept (log : Log) (s : St) : Prop :=
+  Inv s ∧ (escrowed s : Int) = moved log ∧ (s.seq ≠ 0 → OpenedIn (Kit.pubs log) s)
+
+/-- A step keeps `Kept`, of the log with its own turn added. -/
+theorem kept_step {p : Log} {c : Call} {s : St} {r : Result} (header : List W)
+    (hlen : header.length = hdr) (inv : Kept p s) (h : step c s = some r) :
+    Kept (.step p (c.words ++ header ++ r.results) r.st.cells) r.st := by
+  obtain ⟨inv, sum, named⟩ := inv
+  obtain ⟨inv', sum'⟩ := step_conserves h inv
+  refine ⟨inv', ?_, fun opened' => ?_⟩
+  · show _ = moved _ + netOf _
+    rw [netOf_step c r header hlen, sum', sum]
+  · by_cases opened : s.seq = 0
+    · have code : r.why = 0 := Classical.byContradiction fun code =>
+        opened' (by rw [(step_refused h code).1]; exact opened)
+      obtain ⟨tag, self, -⟩ := accepted_born ⟨h, code⟩ opened
+      exact ⟨c, header, r, List.mem_cons_self, code, tag, self.symm⟩
+    · obtain ⟨c0, h0, r0, mem, code, tag, self⟩ := named opened
+      exact ⟨c0, h0, r0, List.mem_cons_of_mem _ mem, code, tag, self.trans (step_self h opened).symm⟩
+
+/-- **A history without Joins conserves the escrowed units and names its
+    cell once.** If every leaf is a vacant cell, the state a history of
+    escrow steps reaches is an escrow state that meets `Inv` and holds in
+    escrow exactly the net of the units its turns published as moved: the
+    budget an opening took in, less everything paid out since. If it is
+    open, an accepted `open` among the history's turns named the object it
+    is, and no later turn changed it.
 
     `vacant` is a fact about the starts a registration admits; the
-    registration's start predicate discharges it. -/
+    registration's start predicate discharges it (`vacant_of_zeros`). -/
 theorem run_conserves {start : List W → Prop}
     (vacant : ∀ s, start s → ∃ st : St, s = st.cells ∧ st.seq = 0)
     {log : Log} {t : List W} (h : Run Step (fun _ _ _ _ => False) start log t) :
-    ∃ st st0 : St, t = st.cells ∧ origin log = st0.cells ∧ st0.seq = 0 ∧ st.self = st0.self ∧
-      Inv st ∧ (escrowed st : Int) = moved log := by
+    ∃ st : St, t = st.cells ∧ Kept log st := by
   induction h with
   | leaf hs =>
     obtain ⟨st, rfl, z⟩ := vacant _ hs
-    refine ⟨st, st, rfl, rfl, z, rfl, fun nz => absurd z nz, ?_⟩
+    refine ⟨st, rfl, fun nz => absurd z nz, ?_, fun nz => absurd z nz⟩
     rw [escrowed_vacant st z]
     rfl
   | step _ rel ih =>
-    obtain ⟨st, st0, rfl, o, z, self, inv, sum⟩ := ih
+    obtain ⟨st, rfl, inv⟩ := ih
     obtain ⟨c, st', r, header, hlen, same, run, rfl, rfl⟩ := rel
     obtain rfl := St.cells_inj same
-    obtain ⟨inv', sum'⟩ := step_conserves run inv
-    refine ⟨r.st, st0, rfl, o, z, (step_self run).trans self, inv', ?_⟩
-    show _ = moved _ + netOf _
-    rw [netOf_step c r header hlen, sum', sum]
+    exact ⟨r.st, rfl, kept_step header hlen inv run⟩
   | join _ _ rel => exact rel.elim
 
 /-- At the constant start of fifty-one zero words every leaf is a vacant
     cell: the `vacant` premise of `run_conserves` and `receipt_conserves`
     for a registration by `cell::Class::kit`, whose Base key
-    `CycleBase.base_constant` proves admits that start only. At this start
-    the `self` words stay zero: no operation of the escrow writes them yet. -/
+    `CycleBase.base_constant` proves admits that start only. -/
 theorem vacant_of_zeros {start : List W → Prop}
     (zeros : ∀ s, start s → s = List.replicate 51 0#64) :
     ∀ s, start s → ∃ st : St, s = st.cells ∧ st.seq = 0 :=
@@ -186,26 +206,25 @@ theorem vacant_of_zeros {start : List W → Prop}
 /-- **What a receipt of an escrow cell says.** Under a registration of the
     escrow's circuit with no Join key whose starts are vacant cells, outside
     the failure event: an accepted receipt of size `n` has a history of `n`
-    steps of the escrow whose digest is the receipt's, the state it
-    publishes is an escrow state with the name its leaf stated, and the
-    units that state holds in escrow are the net of the units the `n` turns
-    published as moved.
+    steps of the escrow whose digest is the receipt's; the state it
+    publishes is an escrow state; the units that state holds in escrow are
+    the net of the units the `n` turns published as moved; and if the cell
+    is open, one of those turns is the accepted `open` that named it.
 
     Undischarged premises: `Residual`, and `vacant` (the registration's
-    start predicate). -/
+    start predicate; `vacant_of_zeros` at the constant start). -/
 theorem receipt_conserves
     (res : Residual (Relation circuit ports) (fun _ _ _ _ => False) L H G keys play e)
     (accepted : Decision keys e a f κ count coins)
     (clean : ¬ Failure A (Relation circuit ports) (fun _ _ _ _ => False) L H G keys play κ
       count coins)
     (vacant : ∀ s, e.start a s → ∃ st : St, s = st.cells ∧ st.seq = 0) :
-    ∃ (log : Log) (st st0 : St), log.size = PanZk.Zkvm.CycleCounter.value count ∧
-      log.digest L H G = f.digest ∧ f.state = st.cells ∧ origin log = st0.cells ∧
-      st.self = st0.self ∧ Inv st ∧ (escrowed st : Int) = moved log := by
+    ∃ (log : Log) (st : St), log.size = PanZk.Zkvm.CycleCounter.value count ∧
+      log.digest L H G = f.digest ∧ f.state = st.cells ∧ Kept log st := by
   obtain ⟨log, n, run, d⟩ := history res accepted clean
-  obtain ⟨st, st0, eq, o, _, self, inv, sum⟩ := run_conserves vacant run
-  exact ⟨log, st, st0, n, d, eq, o, self, inv, sum⟩
+  obtain ⟨st, eq, kept⟩ := run_conserves vacant run
+  exact ⟨log, st, n, d, eq, kept⟩
 
-#assert_std_axioms relation_step history run_conserves vacant_of_zeros receipt_conserves
+#assert_std_axioms relation_step history kept_step run_conserves vacant_of_zeros receipt_conserves
 
 end PanZk.Bushel.Escrow
