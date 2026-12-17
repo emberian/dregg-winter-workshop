@@ -77,7 +77,7 @@ chain reads and gas. A 0.001 ETH deposit funds a 0.0006 ETH transfer. After
 the sender closes and the receiver clears site storage, the receiver opens
 the same passkey, discovers the encrypted note and chooses ExitP.
 
-Wallet and Compute have separate payment approvals. The buyer pays a new
+The wallet and the Inference buyer have separate payment approvals. The buyer pays a new
 public lease from the account credited by the withdrawal. Both transactions
 identify that account. No notes, passkeys or private balance move between
 these apps. The [buyer exercise](scripts/fi-local-lease.mjs) invokes the
@@ -97,24 +97,35 @@ The public deployment description below is separate.
 
 ## Application routes
 
-The page opens on `#home`: what the demo is, the four things a visitor can
-do, the deployment it talks to and a short glossary. The main navigation
-has six sections; each shows its tabs above the page.
+The page opens on the Desk (`#desk`): live readouts, the ledger, a proof
+to check in the browser and one tile per object. An address without a hash
+opens the Desk, or the route its `?task=` names (`/?task=wallet`). The main
+navigation has seven sections, one per object; each shows its tabs above
+the page. Experiments, walkthroughs and recorded runs are tabs of the
+object they are about (`sections`, `experiments` and `recorded` in
+`src/entry.ts`).
 
 | Section | Tabs and routes |
 |---|---|
-| Wallet | Solana (`#wallet`, with `#receive`, `#send`, `#exit`, `#swap`, `#faucet`, `#recover`) · Ethereum (`#sepolia`) |
-| Compute | Solana (`#buy`) · Ethereum (`#buy/ethereum`) · On your machine (`#buy/native`, Native R1) |
-| Verify | Receipt (`#verify`) · Solana transaction (`#explorer`, `#explorer/<signature>`) · Ethereum proofs (`#ethereum`) · Chain finality (`#verify/finality/<capture>`) |
+| Wallet | Solana Devnet (`#wallet`, with `#receive`, `#send`, `#exit`, `#swap`, `#faucet`, `#recover`) · Ethereum Sepolia (`#sepolia`) · Solana activity (`#activity`, `#activity/<signature>`) · Ethereum activity (`#activity/ethereum/<hash>`) · Experiments (`#lab/exchange`, `#lab/vault`, `#lab/requests`, `#lab/bounty`) · Recorded payments (`#protocol/payments`, `#protocol/swap`) · Deployment (`#network`) |
+| Names | Directory (`#names`) · Sealed messages (`#lab/ble`) |
+| Grants | Grant bench (`#grants`) · Recorded delegation (`#protocol/authority`) · Blind frames (`#lab/lair`) |
 | Agent | The operatorless agent (`#agent`) |
-| Activity | Solana (`#activity`, `#activity/<signature>`) · Ethereum (`#activity/ethereum/<hash>`) · Deployment (`#network`) |
-| Workshop | Tools (`#lab/<tool>`) · Walkthroughs (`#image/<computation>`) · Recorded runs (`#protocol`) · Recovery cases (`#protocol/recover`) |
+| Inference | Solana Devnet (`#buy`) · Ethereum Sepolia (`#buy/ethereum`) · On your machine (`#buy/native`, Native R1) · Walkthrough (`#image/inference`) · Under the hood (`#lab/roles/<role>`, `#lab/zkml`) · Recorded purchases (`#protocol/inference`, `#protocol/market`) |
+| Interchain | Journeys (`#interchain`) · Chain finality (`#verify/finality/<capture>`) · Recorded events (`#protocol/interchain`) |
+| Proofs | Gallery (`#proofs`) · Solana transaction (`#explorer`, `#explorer/<signature>`) · Ethereum proofs (`#ethereum`) · Receipt (`#verify`) · Walkthroughs (`#image/<computation>`) · Prove something (`#lab/zolean`, `#lab/prover`) · All recorded runs (`#protocol`, with `#protocol/recursion`) · Recovery cases (`#protocol/recover`) |
 
-The main navigation returns to the tab last opened in each section. Older
-addresses redirect: `#activity/receipts` to `#verify`, `#lab/poa` to
-`#agent`, the interchain finality record to `#verify/finality`, and
-`#payments/...` and the other record ids to `#protocol/...`. Opening a
-link never authorizes an action.
+Chain tabs are named after the network description (Solana Devnet and
+Ethereum Sepolia for `devnet`); a build without a chain has no tab for it.
+The lab lists only the experiments of the section it opens under, and a
+section with one experiment shows no list. The main navigation returns to
+the tab last opened in each section. Older addresses redirect: `#home` to
+`#desk`, `#lab` to `#proofs`, `#lab/naming` to `#names`, `#lab/poa` to
+`#agent`, `#activity/receipts` to `#verify`, `#ai/...` to `#buy/...`, the
+interchain finality record to `#verify/finality`, and `#payments/...` and
+the other record ids to `#protocol/...`. `node scripts/navigation-check.mjs
+[URL]` walks this table, the redirects and Find. Opening a link never
+authorizes an action.
 
 The deployment a build talks to comes from one network description,
 `ops/network/<name>.json` (`VITE_DREGG_NETWORK=<name or path>`, default
@@ -138,19 +149,20 @@ it, and `network: "local"` marks a build whose services run on loopback.
   successful calls to the installed vault, router and inference escrow.
   The server follows public receipts independently of a visitor's
   connected account.
-* [Ethereum Compute](https://fi-demo.dregg.pro/#buy/ethereum) pays the
+* [Ethereum inference](https://fi-demo.dregg.pro/#buy/ethereum) pays the
   confidential worker through a public escrow. See the [operator
   guide](../../docs/notes/eth-operator.md) and [refund instructions](../../docs/notes/eth-inference-lease.md).
 
-**Workshop › Tools** offers experiments, role traces, inspections and live
-request forms. Each tool labels where it runs. The browser prover is
-at `#lab/prover`. The [paired exchange](https://fi-demo.dregg.pro/#lab/exchange)
-compares atomic and standalone execution on local Solana program images.
-Use **Find**, the slash key or Command/Control + K to jump to a tool,
-walkthrough, record, or recovery case. Search uses a static index in the tab.
+The lab's experiments, role traces, inspections and live request forms sit
+under their sections' tabs. Each tool labels where it runs. The browser
+prover is at `#lab/prover` (**Proofs › Prove something**). The [paired
+exchange](https://fi-demo.dregg.pro/#lab/exchange) (**Wallet ›
+Experiments**) compares atomic and standalone execution on local Solana
+program images. Use **Find**, the slash key or Command/Control + K to jump
+to a page, experiment, walkthrough, record, or recovery case. Search uses a static index in the tab.
 It never scans personal notes, addresses or saved prompts.
 
-[Recorded runs](src/protocol.ts) at `#protocol` opens independently of the
+[All recorded runs](src/protocol.ts) at `#protocol` opens independently of the
 wallet and daemon. Filter 20 recorded runs by operation or search the
 archive. Each run contains the original figures, event evidence, links to
 its sources and a JSON download. Local calculations and proof checks
@@ -160,8 +172,9 @@ by participant. For example, `#protocol/interchain/sol-eth-paid` opens
 the paid SOL → ETH record with history verification, relay recovery
 and recipient deposit recovery. Older `/flows/` links redirect here.
 
-Choose **Finality** on any cross-chain record, or use **Find → Chain
-finality**. The direct route is `#protocol/interchain/sol-eth-paid/finality/mainnet`.
+Choose **Finality** on any cross-chain record, or open **Interchain ›
+Chain finality** (`#verify/finality`, or **Find → Check chain finality**).
+`#verify/finality/mainnet` names the capture.
 Select the historical Ethereum transfer, the private SOL escrow, or the
 two private Agave banks and click **Verify in browser**. These checks
 use separate captures from the record's event list. The panel shows the
@@ -224,8 +237,9 @@ node scripts/fresh-payment-check.mjs - dist
 | `#protocol/authority` | Run the SHA-256-pinned tab program emitted from Lean under different role assumptions. The host's signatures and authorization checks remain separate. |
 | `#protocol/recursion` | Recompute the ordered public history and check the pinned frame and canopy roots. The full Sheetpan decision requires the native verifier. |
 
-The single-file edition includes the Workshop records and recovery cases, the Compute reference
-commands and the public fixtures. It contains no wallet or node.
+The single-file edition, "Recorded runs and local tools", includes the
+recorded runs and recovery cases, the receipt reader, the Inference
+reference commands and the public fixtures. It contains no wallet or node.
 All checks run offline. Links marked ↗ open external resources.
 
 After building WASM, pack the file and check it with Chrome and Playwright.
@@ -249,11 +263,11 @@ the starting point before the redesign.
 
 ## Checking receipts
 
-Open **Verify › Receipt** (`#verify`) or use **Find → Check a receipt**. Checks run on
+Open **Proofs › Receipt** (`#verify`) or use **Find → Check a receipt**. Checks run on
 your device and require no wallet. Two kinds of evidence are supported.
 
-* **Native R1.** On a checked order in **Compute → Native R1**, choose
-  **Check in Verify**. Verify checks the signed envelope again, using
+* **Native R1.** On a checked order in **Inference › On your machine**,
+  choose **Check this receipt**. The receipt reader checks the signed envelope again, using
   the original source of the issuer key. The handoff stays in memory for
   one navigation. Prompt, answer and private opening stay with the buyer.
   To return later, keep the downloaded JSON and the issuer key separately.
@@ -282,9 +296,9 @@ authenticate the sender, use a trusted verifier and a separately obtained
 fingerprint. Omitting `--attach-notice` and its arguments makes a reader
 without that purchase.
 
-## Native R1 in Compute
+## Native R1: Inference on your machine
 
-Choose **Native R1 · Local** in Compute or open `#buy/native`. A static
+Choose **Inference › On your machine** or open `#buy/native`. A static
 build can verify the bundled two-worker order or a receipt you supply.
 **My order** appears only when you open the private URL printed by the
 native host. This uses an isolated D12 ledger with workshop identities,
@@ -325,7 +339,7 @@ It does not prove finality, model execution or privacy.
 
 ## Browser buyer
 
-The [live Compute tab](https://fi-demo.dregg.pro/#buy) runs the Rust buyer in
+The [live Inference page](https://fi-demo.dregg.pro/#buy) runs the Rust buyer in
 a dedicated Web Worker. Only the pinned origin enables payments. **Load model**
 checks the origin-private file system for the pinned GGUF and downloads it
 only when missing. Neither the cache nor the weight endpoint is touched on
@@ -422,7 +436,7 @@ Never infer ExitP support from this digest or the S03 key.
 
 - `dreggfi_vault.wasm` (`wasm32-unknown-unknown`, `+simd128`) runs in the page on one thread, in any browser.
 - `dreggfi_vault_mt.wasm` (`wasm32-wasip1-threads`, `+simd128` on top of the target's atomics, bulk memory and mutable globals) is loaded when the page is cross-origin isolated. A module worker owns it and its shared memory, and starts `2 × threads + 2` thread workers before the first call, with `threads = min(navigator.hardwareConcurrency, 8)`. The provers' parallel stages run there: the `Pool5JoinSplit` encoding, Merkle and fold stages, the persistent worker pool, and the two PoI statements side by side. `src/wasi-threads.ts` supplies the few WASI calls the Rust standard library makes, plus `thread-spawn`. If the threaded vault fails to start, the page falls back to the single-threaded one. The status pill shows which vault is running (`MT · 8 threads` or `ST · SIMD128`).
-- `#lab` → **Browser Prover** compares single-threaded and threaded Wasm on the same workload without a daemon.
+- `#lab/prover` (**Browser prover**, under **Proofs › Prove something**) compares single-threaded and threaded Wasm on the same workload without a daemon.
 
 The thin adapter in `wasm/` only packs linear-memory fields. It calls `WasmPool5Vault` for custody, memo scanning, spend and JoinSplit proving, and scoped viewing-key export. The PoI adapter compiles the exact association-proof source module and uses its Lean-emitted circuits with independent WebCrypto entropy and Qrom128. It locally verifies each proof before returning bytes.
 
@@ -599,7 +613,7 @@ without `--standard128`.
 
 ## Ethereum in the Browser Prover
 
-Open `#lab` and choose **Browser Prover**. The Ethereum workloads construct
+Open `#lab/prover` (**Browser prover**). The Ethereum workloads construct
 funded synthetic Keccak notes for a transfer, fee payment or withdrawal.
 All schedules include local verification. Fast favors latency. Small
 uses twelve-round checkpoints with a smaller opening. Quarter uses six-round
@@ -715,11 +729,11 @@ to read its value and jump to the upload that carried it.
 
 **Proof JSON** saves the signed settlement, public inputs, receipts, keys,
 proofs, stage history and available Merkle paths. **Open proof JSON**
-accepts this file or a Workshop swap export. It checks the settlement
+accepts this file or the recorded swap's export (`#protocol/swap`). It checks the settlement
 signature, statements and available paths, then reruns every proof with
 the app's own verifier. A funded swap includes both proofs in verifier log
 order. Each entry of `proofs` carries `proof.base64`, `key.base64`,
-`receiptHex`, and `statement.wordsLE64Hex`. A Workshop export puts the
+`receiptHex`, and `statement.wordsLE64Hex`. A recorded run's export puts the
 same document under `evidence`.
 
 **Refresh RPC** reads finalized Devnet records and queries the daemon for
