@@ -1,0 +1,670 @@
+/-! # `ArxCo`'s receiver, as scalar code
+
+The receiver of the batched add-rotate-xor coprocessor (`ArxCo::verify_in`,
+`dsig-slab/src/arx.rs`, with `skip::verify`, `skip::final_weights` and the positions sum-check)
+written so that `lean -c` turns it into C that needs no Lean runtime, in the form of
+`Dsig.Verifier.IntMulC`: every value is a `UInt64`, every loop a tail call, field elements are
+handles that the operations of `Ops` combine, and every vector a kernel reads lives in a scratch
+list that only grows. `Dsig.Verifier.ArxCSound` proves the kernels equal to their sums at the
+model instance, whose operations are those of a commutative ring and whose scratch list is a
+list.
+
+The module imports nothing beyond the prelude (`lean-c-link` compiles it on its own). Operations
+are a type class specialised at each use and are `never_extract`.
+
+## The operations
+
+* `mul`, `add`, `sub`, `zero`, `one`: the field `GF(2^320)`; `inv h`: the inverse of a public
+  value (`BinExt::inverse`); `node i`: `Field::domain_node(i)`, the nodes `poly::interpolate_at`
+  interpolates a round's values at.
+* `skipPt j`: the skip domain's point `j < 256` (`SkipDomain::point`: `S` then `Λ`, Lean
+  `Dsig.Compiler.ArxSkip.skipPoint`); `pinPt i`: the pinned coordinate `i < 8`
+  (`SkipDomain::pin_point`, Lean `pinPoint`).
+* `eqIdx t b n i`: `eq((x_b, …, x_(b+n-1)), i)`, `x` the scratch entries `b .. b + n` below the
+  token `t`, the low variable first: the product over `u < n` of `x_(b+u)` for a set bit `u` of
+  `i` and `1 - x_(b+u)` for a clear one (`poly::eq_table`). `n ≤ 64`.
+* `word i`: word `i` of the statement (below).
+* `push t h`, `get t i`, `len t`: the scratch list, as in `IntMulC`: `push` appends `h` when `t`
+  is the list's length and returns the new token, `get t i` is entry `i` for `i` below `len t`;
+  in the compiled code a token is the list's length.
+* `recv t tag k`: absorbs the next `k` values the prover sent as one message under the
+  transcript label of `tag` (`Algebra::recv`) and pushes them. `draw t`: draws the next challenge
+  and pushes it. The order of `recv` and `draw` calls is the transcript's order. Tags: `0` the
+  skip message, `1` a row round, `2` a part's finals, `3` a positions round, `4` the values.
+* `assertZero t h`: the evaluation is marked failed unless `h` is zero (`Algebra::zero`); the
+  token is unchanged.
+
+## The statement's words
+
+```
+0 w   1 n (inputs)   2 N (ops)   3 Q (outputs)   4 M (parts)   5 A (advice words)
+6 sa   7 sb (0 when the slot is one segment)   8 kv (constraint variables)   9 terms
+10 .. 10 + M          log2 of each part's instances, largest first
+opsAt = 10 + M        per op four words: tag, a, b, c
+                        0 add i j | 1 addc i c | 2 lin c first count | 3 andx i j k
+                        4 mul i j | 5 mulhi i j | 6 copy i
+outsAt = opsAt + 4 N  the output registers
+constAt = outsAt + Q  per register (inputs, then ops) its word when every slot word is zero
+termsAt = constAt + n + N   per lin term two words: register, shift (tag 256 + k;
+                            tags 0 id, 1 rotr, 2 shr, 3 shl)
+```
+
+`wordsOk` checks every reference, count and derived value (`A`, `sa`, `sb`, `kv`, the constant
+words) against the program.
+
+## The receiver
+
+`receive` follows `ArxCo::verify_in` after the public header (`ArxCo::bind`'s absorptions, which
+the caller makes): the drawn coordinates of `τ` (its first `min 8 V` are `pinPt`) and `α`; the
+skip message and `λ`; `Q(λ) = Σ_i sent_i point_weights(λ)_(128+i)` (`lagTab`); `V` row rounds of
+degree three; each part's finals and the check `reduced + Σ_m finW_m (fa fb + fc) = 0`; `γ`; the
+positions sum-check of degree two from `Σ_m γ^(3m) (cst + fa + γ fb + γ² fc)`; the values; and
+the check `reduced + Σ_m γ^(3m) (vA_m W_A~(ρ) + vB_m W_B~(ρ)) = 0`.
+
+The slot weights are not tabulated. Every operand of a constraint is affine in the slot's bits
+over `GF(2)`, so `sides · (A~, B~, C~)` is an affine function `f` of the slot, and the weight of a
+sub-slot at `ρ` is `f` at the slot whose bits are `eq(ρ, pos)` on the sub-slot and zero elsewhere,
+less `f(0)`. `regsFrom` runs the program forward over such a slot (every register's bits as
+field values, the constants left out), `runSum` sums the constraints' operands against the bit
+weights; `cstSum` is `f(0)`, read from the constant words. The receiver's result is the scratch
+list ending in the row point `s` (`V` entries), `ρ` (`sa + h` entries) and the values.
+-/
+
+namespace Dsig.Verifier.ArxC
+
+set_option autoImplicit false
+
+@[extern "ax_mul", never_extract] opaque cMul : UInt64 → UInt64 → UInt64 → UInt64
+@[extern "ax_add", never_extract] opaque cAdd : UInt64 → UInt64 → UInt64 → UInt64
+@[extern "ax_sub", never_extract] opaque cSub : UInt64 → UInt64 → UInt64 → UInt64
+@[extern "ax_zero", never_extract] opaque cZero : UInt64 → UInt64
+@[extern "ax_one", never_extract] opaque cOne : UInt64 → UInt64
+@[extern "ax_inv", never_extract] opaque cInv : UInt64 → UInt64 → UInt64
+@[extern "ax_node", never_extract] opaque cNode : UInt64 → UInt64 → UInt64
+@[extern "ax_skip_pt", never_extract] opaque cSkipPt : UInt64 → UInt64 → UInt64
+@[extern "ax_pin_pt", never_extract] opaque cPinPt : UInt64 → UInt64 → UInt64
+@[extern "ax_eq_idx", never_extract] opaque cEqIdx : UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → UInt64
+@[extern "ax_word", never_extract] opaque cWord : UInt64 → UInt64 → UInt64
+@[extern "ax_push", never_extract] opaque cPush : UInt64 → UInt64 → UInt64 → UInt64
+@[extern "ax_get", never_extract] opaque cGet : UInt64 → UInt64 → UInt64 → UInt64
+@[extern "ax_recv", never_extract] opaque cRecv : UInt64 → UInt64 → UInt64 → UInt64 → UInt64
+@[extern "ax_draw", never_extract] opaque cDraw : UInt64 → UInt64 → UInt64
+@[extern "ax_assert_zero", never_extract] opaque cAssertZero : UInt64 → UInt64 → UInt64 → UInt64
+
+/-- The operations the receiver is written over: handles `H`, scratch tokens `T`. -/
+class Ops (H : Type) (T : outParam Type) where
+  mul : H → H → H
+  add : H → H → H
+  sub : H → H → H
+  zero : H
+  one : H
+  inv : H → H
+  node : UInt64 → H
+  skipPt : UInt64 → H
+  pinPt : UInt64 → H
+  eqIdx : T → UInt64 → UInt64 → UInt64 → H
+  word : UInt64 → UInt64
+  push : T → H → T
+  get : T → UInt64 → H
+  len : T → UInt64
+  recv : T → UInt64 → UInt64 → T
+  draw : T → T
+  assertZero : T → H → T
+
+/-- A handle of the evaluation whose state the caller passes as `cx`. -/
+def Hd (_ : UInt64) : Type := UInt64
+
+/-- A scratch token of that evaluation: the scratch list's length. -/
+def Tk (_ : UInt64) : Type := UInt64
+
+instance instHd (cx : UInt64) : Ops (Hd cx) (Tk cx) :=
+  ⟨cMul cx, cAdd cx, cSub cx, cZero cx, cOne cx, cInv cx, cNode cx, cSkipPt cx, cPinPt cx,
+    cEqIdx cx, cWord cx, cPush cx, cGet cx, fun t => t, cRecv cx, cDraw cx, cAssertZero cx⟩
+
+theorem sub_succ_lt {i n : UInt64} (h : i < n) : (n - (i + 1)).toNat < (n - i).toNat := by
+  have h' : i.toNat < n.toNat := UInt64.lt_iff_toNat_lt.1 h
+  have hn : n.toNat < 2 ^ 64 := n.toNat_lt
+  have hi : (i + 1).toNat = i.toNat + 1 := by
+    rw [UInt64.toNat_add]; simp; omega
+  rw [UInt64.toNat_sub_of_le _ _ (UInt64.le_iff_toNat_le.2 (by omega)),
+    UInt64.toNat_sub_of_le _ _ (UInt64.le_iff_toNat_le.2 (by omega)), hi]
+  omega
+
+theorem pred_lt {k : UInt64} (h : 0 < k) : (k - 1).toNat < k.toNat := by
+  have h' : 0 < k.toNat := UInt64.lt_iff_toNat_lt.1 h
+  rw [UInt64.toNat_sub_of_le _ _ (UInt64.le_iff_toNat_le.2 (by simp; omega))]
+  simp; omega
+
+/-- `f (… (f acc i) …) (n - 1)`. -/
+@[specialize] def loop {α : Type} (n : UInt64) (f : α → UInt64 → α) (i : UInt64) (acc : α) : α :=
+  if h : i < n then loop n f (i + 1) (f acc i) else acc
+termination_by (n - i).toNat
+decreasing_by exact sub_succ_lt h
+
+/-- `Σ_{i < n} f i` in `UInt64`. -/
+@[inline] def sumW (n : UInt64) (f : UInt64 → UInt64) : UInt64 := loop n (fun acc i => acc + f i) 0 0
+
+/-- Whether `f i` holds for every `i < n`. -/
+@[inline] def allW (n : UInt64) (f : UInt64 → Bool) : Bool := loop n (fun acc i => acc && f i) 0 true
+
+/-- `⌈log₂ x⌉` (`x.next_power_of_two().trailing_zeros()`), zero for `x ≤ 1`. -/
+@[inline] def clog2 (x : UInt64) : UInt64 := if x ≤ 1 then 0 else UInt64.log2 (x - 1) + 1
+
+/-- The larger of two words. -/
+@[inline] def maxW (a b : UInt64) : UInt64 := if a < b then b else a
+
+/-! ## The statement -/
+
+section statement
+
+variable (H : Type) {T : Type} [Ops H T]
+
+@[inline] def rd (i : UInt64) : UInt64 := Ops.word H i
+
+@[inline] def wOf : UInt64 := rd H 0
+@[inline] def nIn : UInt64 := rd H 1
+@[inline] def nOps : UInt64 := rd H 2
+@[inline] def nOut : UInt64 := rd H 3
+@[inline] def parts : UInt64 := rd H 4
+@[inline] def nAdv : UInt64 := rd H 5
+@[inline] def saOf : UInt64 := rd H 6
+@[inline] def sbOf : UInt64 := rd H 7
+@[inline] def kvOf : UInt64 := rd H 8
+@[inline] def nTerms : UInt64 := rd H 9
+@[inline] def lpOf (m : UInt64) : UInt64 := rd H (10 + m)
+
+@[inline] def opsAt : UInt64 := 10 + parts H
+@[inline] def tagOf (o : UInt64) : UInt64 := rd H (opsAt H + 4 * o)
+@[inline] def opA (o : UInt64) : UInt64 := rd H (opsAt H + 4 * o + 1)
+@[inline] def opB (o : UInt64) : UInt64 := rd H (opsAt H + 4 * o + 2)
+@[inline] def opC (o : UInt64) : UInt64 := rd H (opsAt H + 4 * o + 3)
+@[inline] def outsAt : UInt64 := opsAt H + 4 * nOps H
+@[inline] def outReg (q : UInt64) : UInt64 := rd H (outsAt H + q)
+@[inline] def constAt : UInt64 := outsAt H + nOut H
+@[inline] def c0 (r : UInt64) : UInt64 := rd H (constAt H + r)
+@[inline] def termsAt : UInt64 := constAt H + nIn H + nOps H
+@[inline] def termReg (u : UInt64) : UInt64 := rd H (termsAt H + 2 * u)
+@[inline] def termCode (u : UInt64) : UInt64 := rd H (termsAt H + 2 * u + 1)
+
+/-- One advice word for every op but `lin`. -/
+@[inline] def advised (o : UInt64) : UInt64 := if tagOf H o == 2 then 0 else 1
+
+/-- The variable of the half of a row an instance occupies: one for `w = 32`. -/
+@[inline] def hvOf : UInt64 := if wOf H == 32 then 1 else 0
+
+/-- Whether the slot is split into sub-slots A and B. -/
+@[inline] def split : Bool := sbOf H != 0
+
+/-- The place of slot word `k` (inputs, advice, outputs) among the committed words
+(`ArxProgram::committed_index`). -/
+@[inline] def committed (k : UInt64) : UInt64 :=
+  if !split H || nIn H + nAdv H ≤ k then k
+  else if k < nIn H then nAdv H + k
+  else k - nIn H
+
+/-- The slot position of bit `b` of slot word `k`. -/
+@[inline] def slotPos (k b : UInt64) : UInt64 := committed H k * wOf H + b
+
+/-- The register mask. -/
+@[inline] def maskW : UInt64 := if wOf H == 64 then 0xFFFFFFFFFFFFFFFF else (1 <<< wOf H) - 1
+
+/-- A word under a term's shift (`Sh::apply`). -/
+@[inline] def shApply (code x : UInt64) : UInt64 :=
+  let w := wOf H
+  let k := code &&& 255
+  let tg := code >>> 8
+  if tg == 0 then x
+  else if tg == 1 then (if k % w == 0 then x else ((x >>> k) ||| (x <<< (w - k))) &&& maskW H)
+  else if tg == 2 then (if w ≤ k then 0 else x >>> k)
+  else (if w ≤ k then 0 else (x <<< k) &&& maskW H)
+
+/-- Op `o`'s register with every slot word zero, from the constant words of its operands. -/
+@[inline] def constOp (o : UInt64) : UInt64 :=
+  let tg := tagOf H o
+  if tg == 0 then c0 H (opA H o) ^^^ c0 H (opB H o)
+  else if tg == 1 then c0 H (opA H o) ^^^ opB H o
+  else if tg == 2 then
+    loop (opC H o) (fun acc u => acc ^^^ shApply H (termCode H (opB H o + u)) (c0 H (termReg H (opB H o + u)))) 0
+      (opA H o)
+  else if tg == 3 then c0 H (opC H o)
+  else 0
+
+/-- A register `r` read by op `o`: below `n + o`. -/
+@[inline] def regOk (o r : UInt64) : Bool := r < nIn H + o
+
+/-- Op `o`'s words name earlier registers, in-range terms and constants of `w` bits. -/
+@[inline] def opOk (o : UInt64) : Bool :=
+  let tg := tagOf H o
+  let a := opA H o
+  let b := opB H o
+  let c := opC H o
+  let m := maskW H
+  if tg == 0 then regOk H o a && regOk H o b
+  else if tg == 1 then regOk H o a && b &&& m == b
+  else if tg == 2 then
+    a &&& m == a && b ≤ nTerms H && c ≤ nTerms H - b &&
+      allW c fun u =>
+        let code := termCode H (b + u)
+        let k := code &&& 255
+        let tg' := code >>> 8
+        regOk H o (termReg H (b + u)) && tg' ≤ 3 && (if tg' == 0 then k == 0 else k < wOf H)
+  else if tg == 3 then regOk H o a && regOk H o b && regOk H o c
+  else if tg == 4 || tg == 5 then wOf H == 64 && regOk H o a && regOk H o b
+  else tg == 6 && regOk H o a
+
+/-- Sub-slot A's variables, and sub-slot B's (`0` when the slot is one segment), as
+`ArxProgram::split` computes them from the slot's bits. -/
+@[inline] def splitOk : Bool :=
+  let bits := (nIn H + nAdv H + nOut H) * wOf H
+  let full := clog2 bits
+  let pow2 := bits &&& (bits - 1) == 0
+  let hasMul := sumW (nOps H) (fun o => if tagOf H o == 4 then 1 else 0) != 0
+  let sb := maxW 6 (clog2 (bits - (1 <<< (full - 1))))
+  if pow2 || hasMul || full - 1 ≤ sb then saOf H == full && sbOf H == 0
+  else saOf H == full - 1 && sbOf H == sb
+
+/-- **The statement's words are a program and an instance shape.** Every count is small, every
+reference is to an earlier register, `A`, `sa`, `sb`, `kv` are the program's, the constant words
+are the program run on a zero slot, and the parts' sizes are distinct powers of two, largest first,
+each at least the instances of a row. The bounds keep every position the receiver computes far
+below `2^64`. -/
+def wordsOk : Bool :=
+  let w := wOf H
+  let n := nIn H
+  let N := nOps H
+  let Q := nOut H
+  let M := parts H
+  let hv := hvOf H
+  (w == 32 || w == 64) && n < 0x1000000 && N < 0x1000000 && Q < 0x1000000 && nTerms H < 0x1000000 &&
+    1 ≤ M && M ≤ 64 && 1 ≤ n + nAdv H + Q &&
+    nAdv H == sumW N (advised H) &&
+    kvOf H == maxW 1 (clog2 (nAdv H + Q)) &&
+    splitOk H && saOf H ≤ 40 &&
+    allW N (opOk H) &&
+    allW Q (fun q => outReg H q < n + N) &&
+    allW n (fun r => c0 H r == 0) &&
+    allW N (fun o => c0 H (n + o) == constOp H o) &&
+    allW M (fun m => hv ≤ lpOf H m && lpOf H m ≤ 40 && (m == 0 || lpOf H m < lpOf H (m - 1)))
+
+end statement
+
+section field
+
+variable {H T : Type} [Ops H T]
+
+local infixl:65 " ⊞ " => Ops.add
+local infixl:65 " ⊟ " => Ops.sub
+local infixl:70 " ⊠ " => Ops.mul
+
+@[inline] def zero : H := Ops.zero
+@[inline] def one : H := Ops.one
+
+/-- The last entry of the scratch list: a kernel's result. -/
+@[inline] def top (t : T) : H := Ops.get t (Ops.len (H := H) t - 1)
+
+/-- `Σ_{i < n} f i`, from the left. -/
+@[inline] def sum (n : UInt64) (f : UInt64 → H) : H := loop n (fun acc i => acc ⊞ f i) 0 zero
+
+/-- `Π_{i < n} f i`, from the left. -/
+@[inline] def prod (n : UInt64) (f : UInt64 → H) : H := loop n (fun acc i => acc ⊠ f i) 0 one
+
+/-- Push `f t' i` for `i < n`, `t'` the token before the push. -/
+@[inline] def pushAll (t : T) (n : UInt64) (f : T → UInt64 → H) : T :=
+  loop n (fun (t' : T) i => Ops.push t' (f t' i)) 0 t
+
+/-- `h^k`. -/
+@[inline] def pow (h : H) (k : UInt64) : H := prod k fun _ => h
+
+/-! ## `eq` -/
+
+/-- `1 - x - y + x y + x y` for entry `k` of the vectors from `xb` and `yb`. -/
+@[inline] def eqTerm (t : T) (xb yb k : UInt64) : H :=
+  let x : H := Ops.get t (xb + k)
+  let y : H := Ops.get t (yb + k)
+  one ⊟ x ⊟ y ⊞ x ⊠ y ⊞ x ⊠ y
+
+/-- `eqTerm 0 ⊠ (eqTerm 1 ⊠ (… ⊠ (eqTerm (k - 1) ⊠ acc)))`. -/
+@[specialize] def eqFrom (t : T) (xb yb : UInt64) (k : UInt64) (acc : H) : H :=
+  if h : 0 < k then eqFrom t xb yb (k - 1) (eqTerm t xb yb (k - 1) ⊠ acc) else acc
+termination_by k.toNat
+decreasing_by exact pred_lt h
+
+/-- `poly::eq_eval` of the `n` entries from `xb` and from `yb`. -/
+@[inline] def eqVec (t : T) (xb yb n : UInt64) : H := eqFrom t xb yb n one
+
+/-- `Π_{lo ≤ q < hi} (1 + x_q)`, `x` the entries from `xb`. -/
+@[inline] def onePlus (t : T) (xb lo hi : UInt64) : H :=
+  prod (hi - lo) fun q => one ⊞ Ops.get t (xb + lo + q)
+
+/-! ## The skip domain's Lagrange weights
+
+`lagTab t lam` pushes, `L` the length of `t` and `z` the entry `lam`: `z + s_k` for `k < 256`
+(at `L`), the prefix products `P_j = Π_{k < j} (z + s_k)` for `j ≤ 256` (at `L + 256`), the
+suffix products `U_u = Π_{128 - u ≤ k < 128} (z + s_k)` and `Y_u = Π_{256 - u ≤ k < 256}`
+for `u ≤ 128` (at `L + 513` and `L + 642`), then the bit weights
+`bw_j = c₁₂₈ P_j U_(127-j)` for `j < 128` (at `L + 771`) and the point weights
+`pw_i = c₂₅₆ P_(128+i) Y_(127-i)` of `Λ_i` for `i < 128` (at `L + 899`), with
+`c_n = (Π_{0 < u < n} s_u)⁻¹`: `SkipDomain::bit_weights` and the upper half of
+`SkipDomain::point_weights`. -/
+
+@[inline] def lagBW : UInt64 := 771
+@[inline] def lagPW : UInt64 := 899
+
+@[inline] def lagTab (t : T) (lam : UInt64) : T :=
+  let L := Ops.len (H := H) t
+  let t1 := pushAll (H := H) t 256 fun t' k => Ops.get t' lam ⊞ Ops.skipPt k
+  let t2 := pushAll (H := H) t1 257 fun t' j => if j == 0 then one else Ops.get t' (L + 256 + j - 1) ⊠ Ops.get t' (L + j - 1)
+  let t3 := pushAll (H := H) t2 129 fun t' u => if u == 0 then one else Ops.get t' (L + 513 + u - 1) ⊠ Ops.get t' (L + 128 - u)
+  let t4 := pushAll (H := H) t3 129 fun t' u => if u == 0 then one else Ops.get t' (L + 642 + u - 1) ⊠ Ops.get t' (L + 256 - u)
+  let c128 : H := Ops.inv (prod 127 fun u => Ops.skipPt (u + 1))
+  let c256 : H := Ops.inv (prod 255 fun u => Ops.skipPt (u + 1))
+  let t5 := pushAll (H := H) t4 128 fun t' j => c128 ⊠ (Ops.get t' (L + 256 + j) ⊠ Ops.get t' (L + 513 + 127 - j))
+  pushAll (H := H) t5 128 fun t' i => c256 ⊠ (Ops.get t' (L + 256 + 128 + i) ⊠ Ops.get t' (L + 642 + 127 - i))
+
+/-! ## Sum-check rounds
+
+A round of degree `d` sends its values at the nodes `0, 2, …, d` (`poly::interpolate_at`'s
+nodes are `node 0 .. node d`); the value at `node 1` is the claim less the value at `node 0`.
+The next claim is the interpolant's value at the challenge (`Algebra::reduce_round`). -/
+
+/-- `interpolate_at` of `[m0, claim - m0, m1, m2]` at nodes `0 .. 3`, at `r`. -/
+@[inline] def cubicNext (claim m0 m1 m2 r : H) : H :=
+  let n0 : H := Ops.node 0
+  let n1 : H := Ops.node 1
+  let n2 : H := Ops.node 2
+  let n3 : H := Ops.node 3
+  let e1 := claim ⊟ m0
+  let d0 := (n0 ⊟ n1) ⊠ (n0 ⊟ n2) ⊠ (n0 ⊟ n3)
+  let d1 := (n1 ⊟ n0) ⊠ (n1 ⊟ n2) ⊠ (n1 ⊟ n3)
+  let d2 := (n2 ⊟ n0) ⊠ (n2 ⊟ n1) ⊠ (n2 ⊟ n3)
+  let d3 := (n3 ⊟ n0) ⊠ (n3 ⊟ n1) ⊠ (n3 ⊟ n2)
+  let dInv := Ops.inv (d0 ⊠ d1 ⊠ d2 ⊠ d3)
+  m0 ⊠ (dInv ⊠ (d1 ⊠ d2 ⊠ d3)) ⊠ ((r ⊟ n1) ⊠ (r ⊟ n2) ⊠ (r ⊟ n3))
+    ⊞ e1 ⊠ (dInv ⊠ (d0 ⊠ d2 ⊠ d3)) ⊠ ((r ⊟ n0) ⊠ (r ⊟ n2) ⊠ (r ⊟ n3))
+    ⊞ m1 ⊠ (dInv ⊠ (d0 ⊠ d1 ⊠ d3)) ⊠ ((r ⊟ n0) ⊠ (r ⊟ n1) ⊠ (r ⊟ n3))
+    ⊞ m2 ⊠ (dInv ⊠ (d0 ⊠ d1 ⊠ d2)) ⊠ ((r ⊟ n0) ⊠ (r ⊟ n1) ⊠ (r ⊟ n2))
+
+/-- `interpolate_at` of `[m0, claim - m0, m1]` at nodes `0 .. 2`, at `r`. -/
+@[inline] def quadNext (claim m0 m1 r : H) : H :=
+  let n0 : H := Ops.node 0
+  let n1 : H := Ops.node 1
+  let n2 : H := Ops.node 2
+  let e1 := claim ⊟ m0
+  let d0 := (n0 ⊟ n1) ⊠ (n0 ⊟ n2)
+  let d1 := (n1 ⊟ n0) ⊠ (n1 ⊟ n2)
+  let d2 := (n2 ⊟ n0) ⊠ (n2 ⊟ n1)
+  let dInv := Ops.inv (d0 ⊠ d1 ⊠ d2)
+  m0 ⊠ (dInv ⊠ (d1 ⊠ d2)) ⊠ ((r ⊟ n1) ⊠ (r ⊟ n2))
+    ⊞ e1 ⊠ (dInv ⊠ (d0 ⊠ d2)) ⊠ ((r ⊟ n0) ⊠ (r ⊟ n2))
+    ⊞ m1 ⊠ (dInv ⊠ (d0 ⊠ d1)) ⊠ ((r ⊟ n0) ⊠ (r ⊟ n1))
+
+/-- `vars` rounds of degree three of message `tag` from `claim`, pushed: the claim, then per
+round `m0 m1 m2 r claim'`. -/
+@[specialize] def cubicRounds (t : T) (claim : H) (vars tag : UInt64) : T :=
+  loop vars (fun (t' : T) _ =>
+    let c : H := top t'
+    let t4 := Ops.draw (H := H) (Ops.recv (H := H) t' tag 3)
+    let L := Ops.len (H := H) t4
+    Ops.push t4 (cubicNext c (Ops.get t4 (L - 4)) (Ops.get t4 (L - 3)) (Ops.get t4 (L - 2)) (Ops.get t4 (L - 1))))
+    0 (Ops.push t claim)
+
+/-- `vars` rounds of degree two of message `tag` from `claim`, pushed: the claim, then per round
+`m0 m1 r claim'`. -/
+@[specialize] def quadRounds (t : T) (claim : H) (vars tag : UInt64) : T :=
+  loop vars (fun (t' : T) _ =>
+    let c : H := top t'
+    let t3 := Ops.draw (H := H) (Ops.recv (H := H) t' tag 2)
+    let L := Ops.len (H := H) t3
+    Ops.push t3 (quadNext c (Ops.get t3 (L - 3)) (Ops.get t3 (L - 2)) (Ops.get t3 (L - 1))))
+    0 (Ops.push t claim)
+
+/-- Push the challenges of `vars` rounds whose first entry (the claim) is at `rb`, each `w`
+entries long with its challenge last but one: the sum-check's point, contiguous. -/
+@[inline] def pointOf (t : T) (rb w vars : UInt64) : T :=
+  pushAll (H := H) t vars fun t' j => Ops.get t' (rb + 1 + w * j + (w - 2))
+
+/-! ## The slot weights
+
+A run reads the slot whose bit at position `pos` is `eq(ρ, pos - lo)` for
+`lo ≤ pos < lo + 2^nv` (`ρ` the `nv` entries from `rb`) and zero elsewhere (`xAt`), and keeps
+the bits of op `o`'s register at `RB + o w`. -/
+
+/-- The run's slot bit at position `pos`. -/
+@[inline] def xAt (t : T) (rb lo nv pos : UInt64) : H :=
+  if lo ≤ pos then (if pos - lo < (1 <<< nv) then Ops.eqIdx t rb nv (pos - lo) else zero) else zero
+
+/-- Bit `b` of register `r` in the run. -/
+@[inline] def rbit (t : T) (rb lo nv RB r b : UInt64) : H :=
+  if r < nIn H then xAt t rb lo nv (slotPos H r b) else Ops.get t (RB + (r - nIn H) * wOf H + b)
+
+/-- Bit `b` of register `r` under the shift `code` (`Sh::apply`; zero where it shifts in). -/
+@[inline] def sbit (t : T) (rb lo nv RB r code b : UInt64) : H :=
+  let w := wOf H
+  let k := code &&& 255
+  let tg := code >>> 8
+  if tg == 0 then rbit t rb lo nv RB r b
+  else if tg == 1 then rbit t rb lo nv RB r ((b + k) % w)
+  else if tg == 2 then (if b + k < w then rbit t rb lo nv RB r (b + k) else zero)
+  else (if k ≤ b then rbit t rb lo nv RB r (b - k) else zero)
+
+/-- Bit `b` of advice word `a` in the run. -/
+@[inline] def abit (t : T) (rb lo nv a b : UInt64) : H := xAt t rb lo nv (slotPos H (nIn H + a) b)
+
+/-- Bit `b` of `L = c ≪ 1`, `c` advice word `a`. -/
+@[inline] def carry (t : T) (rb lo nv a b : UInt64) : H := if b == 0 then zero else abit t rb lo nv a (b - 1)
+
+/-- Bit `b` of op `o`'s register, its constant left out: a sum `x ⊕ y ⊕ (c ≪ 1)`, a `lin` op its
+shifted terms, an AND-XOR `z ⊕ r_k`, a product or copy its advice word. `a` is `o`'s advice
+index. -/
+@[inline] def opBit (t : T) (rb lo nv RB o a b : UInt64) : H :=
+  let tg := tagOf H o
+  if tg == 0 then rbit t rb lo nv RB (opA H o) b ⊞ rbit t rb lo nv RB (opB H o) b ⊞ carry t rb lo nv a b
+  else if tg == 1 then rbit t rb lo nv RB (opA H o) b ⊞ carry t rb lo nv a b
+  else if tg == 2 then
+    sum (opC H o) fun u => sbit t rb lo nv RB (termReg H (opB H o + u)) (termCode H (opB H o + u)) b
+  else if tg == 3 then abit t rb lo nv a b ⊞ rbit t rb lo nv RB (opC H o) b
+  else abit t rb lo nv a b
+
+/-- Push the registers of ops `o, o + 1, …` (`w` bits each), `a` the advice index of `o`. -/
+@[specialize] def regsFrom (t : T) (rb lo nv RB o a : UInt64) : T :=
+  if _h : o < nOps H then
+    regsFrom (pushAll (H := H) t (wOf H) fun t' b => opBit t' rb lo nv RB o a b) rb lo nv RB (o + 1) (a + advised H o)
+  else t
+termination_by (nOps H - o).toNat
+decreasing_by exact sub_succ_lt _h
+
+/-- Entry `b` of side table `s` for constraint parity `j`; four tables of `2 w` entries from
+`cw`: the sides `1, γ, γ², 1 + γ + γ²`. -/
+@[inline] def tw (t : T) (cw s j b : UInt64) : H := Ops.get t (cw + (2 * s + j) * wOf H + b)
+
+/-- Push the side tables of the bit weights at `bw`: first `base_(j,b) = Σ_{h < 2^hv}
+eq(e, h) bw_(64 j + h w + b)` (`2 w` entries, `e` the `he` entries from `eb`), then for the sides
+`1, γ, γ², 1 + γ + γ²` (`γ` entry `g`) that side times `base` (`8 w` entries). -/
+@[inline] def sideTabs (t : T) (bw g eb he : UInt64) : T :=
+  let w := wOf H
+  let L := Ops.len (H := H) t
+  let t1 := pushAll (H := H) t (2 * w) fun t' i =>
+    let j := i / w
+    let b := i % w
+    sum (H := H) ((1 : UInt64) <<< hvOf H) fun h => Ops.eqIdx t' eb he h ⊠ Ops.get t' (bw + 64 * j + h * w + b)
+  pushAll (H := H) t1 (8 * w) fun t' i =>
+    let s := i / (2 * w)
+    let gam : H := Ops.get t' g
+    let side : H :=
+      if s == 0 then one else if s == 1 then gam else if s == 2 then gam ⊠ gam else one ⊞ gam ⊞ gam ⊠ gam
+    side ⊠ Ops.get t' (L + i % (2 * w))
+
+/-- Op `o`'s constraint (advice index `a`) against the side tables at `cw`:
+`Σ_b T_1 A_b + T_γ B_b + T_γ² C_b` with the operands' constants left out. An addition is
+`(x ⊕ L, y ⊕ L, c ⊕ L)`, an AND-XOR `(r_i, r_j, z)`, a copy `(0, 0, z ⊕ r_i)`; a product has
+none. -/
+@[inline] def opTerm (t : T) (rb lo nv RB cw o a : UInt64) : H :=
+  let j := a &&& 1
+  let tg := tagOf H o
+  if tg == 0 then
+    sum (wOf H) fun b =>
+      tw t cw 0 j b ⊠ rbit t rb lo nv RB (opA H o) b ⊞ tw t cw 1 j b ⊠ rbit t rb lo nv RB (opB H o) b
+        ⊞ tw t cw 2 j b ⊠ abit t rb lo nv a b ⊞ tw t cw 3 j b ⊠ carry t rb lo nv a b
+  else if tg == 1 then
+    sum (wOf H) fun b =>
+      tw t cw 0 j b ⊠ rbit t rb lo nv RB (opA H o) b ⊞ tw t cw 2 j b ⊠ abit t rb lo nv a b
+        ⊞ tw t cw 3 j b ⊠ carry t rb lo nv a b
+  else if tg == 3 then
+    sum (wOf H) fun b =>
+      tw t cw 0 j b ⊠ rbit t rb lo nv RB (opA H o) b ⊞ tw t cw 1 j b ⊠ rbit t rb lo nv RB (opB H o) b
+        ⊞ tw t cw 2 j b ⊠ abit t rb lo nv a b
+  else if tg == 6 then
+    sum (wOf H) fun b => tw t cw 2 j b ⊠ (abit t rb lo nv a b ⊞ rbit t rb lo nv RB (opA H o) b)
+  else zero
+
+/-- `acc + Σ_{o' ≥ o advised} eq(s_k, a' ≫ 1) opTerm o' a'`, `s_k` the `kv1` entries from `sk`. -/
+@[specialize] def opsSum (t : T) (rb lo nv RB cw sk kv1 o a : UInt64) (acc : H) : H :=
+  if _h : o < nOps H then
+    opsSum t rb lo nv RB cw sk kv1 (o + 1) (a + advised H o)
+      (if tagOf H o == 2 then acc else acc ⊞ Ops.eqIdx t sk kv1 (a >>> 1) ⊠ opTerm t rb lo nv RB cw o a)
+  else acc
+termination_by (nOps H - o).toNat
+decreasing_by exact sub_succ_lt _h
+
+/-- The run's `f` less `f(0)`: the ops' constraints, then each output `q` (constraint `A + q`,
+`(0, 0, out_q ⊕ r_o)`). -/
+@[inline] def runSum (t : T) (rb lo nv RB cw sk kv1 : UInt64) : H :=
+  opsSum t rb lo nv RB cw sk kv1 0 0 zero
+    ⊞ sum (nOut H) fun q =>
+      let k := nAdv H + q
+      Ops.eqIdx t sk kv1 (k >>> 1) ⊠ sum (wOf H) fun b =>
+        tw t cw 2 (k &&& 1) b ⊠ (xAt t rb lo nv (slotPos H (nIn H + nAdv H + q) b) ⊞ rbit t rb lo nv RB (outReg H q) b)
+
+/-- `Σ_{b < w, bit b of x} T_s[j][b]`. -/
+@[inline] def wdot (t : T) (cw s j x : UInt64) : H :=
+  sum (wOf H) fun b => if (x >>> b) &&& 1 == 1 then tw t cw s j b else zero
+
+/-- Op `o`'s constraint at the zero slot: its operands' constants against the side tables. -/
+@[inline] def opConst (t : T) (cw o a : UInt64) : H :=
+  let j := a &&& 1
+  let tg := tagOf H o
+  if tg == 0 || tg == 3 then wdot t cw 0 j (c0 H (opA H o)) ⊞ wdot t cw 1 j (c0 H (opB H o))
+  else if tg == 1 then wdot t cw 0 j (c0 H (opA H o)) ⊞ wdot t cw 1 j (opB H o)
+  else if tg == 6 then wdot t cw 2 j (c0 H (opA H o))
+  else zero
+
+/-- `acc + Σ_{o' ≥ o advised} eq(s_k, a' ≫ 1) opConst o' a'`. -/
+@[specialize] def constsFrom (t : T) (cw sk kv1 o a : UInt64) (acc : H) : H :=
+  if _h : o < nOps H then
+    constsFrom t cw sk kv1 (o + 1) (a + advised H o)
+      (if tagOf H o == 2 then acc else acc ⊞ Ops.eqIdx t sk kv1 (a >>> 1) ⊠ opConst t cw o a)
+  else acc
+termination_by (nOps H - o).toNat
+decreasing_by exact sub_succ_lt _h
+
+/-- `f(0)`: the constant of `sides · (A~, B~, C~)` (`group_weights`' constant). -/
+@[inline] def cstSum (t : T) (cw sk kv1 : UInt64) : H :=
+  constsFrom t cw sk kv1 0 0 zero
+    ⊞ sum (nOut H) fun q =>
+      let k := nAdv H + q
+      Ops.eqIdx t sk kv1 (k >>> 1) ⊠ wdot t cw 2 (k &&& 1) (c0 H (outReg H q))
+
+/-! ## The receiver -/
+
+/-- `final_weights`' entry for part `m` of `v_m` row variables:
+`eq(τ, s) α^m Π_{v_m ≤ q < V} (1 + s_q)`. -/
+@[inline] def finW (t : T) (eqts : H) (al sb V m vm : UInt64) : H :=
+  eqts ⊠ pow (Ops.get t al) m ⊠ onePlus t sb vm V
+
+/-- **The receiver of `ArxCo::verify_in`**, after the public header. The last
+`V + (sa + h) + per M` entries of the result are the row point `s`, the positions point `ρ` and
+the values (`per` of them per part: sub-slot A's, then B's when the slot is split). -/
+@[specialize] def receive (t0 : T) : T :=
+  let w := wOf H
+  let M := parts H
+  let hv := hvOf H
+  let kv1 := kvOf H - 1
+  let V := kv1 + lpOf H 0 - hv
+  let d := if V < 8 then V else 8
+  let sa := saOf H
+  let sbv := sbOf H
+  let sp := split H
+  let per : UInt64 := if sp then 2 else 1
+  let P := sa + hv
+  -- `τ` (pinned prefix, drawn rest) and `α`
+  let tau := Ops.len (H := H) t0
+  let t1 := pushAll (H := H) t0 d fun _ i => Ops.pinPt i
+  let t2 := loop (V - d) (fun (t' : T) _ => Ops.draw (H := H) t') 0 t1
+  let al := tau + V
+  let t3 := Ops.draw (H := H) t2
+  -- the skip message, `λ`, `Q(λ)`
+  let t4 := Ops.recv (H := H) t3 0 128
+  let lam := al + 129
+  let t5 := Ops.draw (H := H) t4
+  let lg := Ops.len (H := H) t5
+  let t6 := lagTab (H := H) t5 lam
+  let qlam : H := sum 128 fun i => Ops.get t6 (al + 1 + i) ⊠ Ops.get t6 (lg + lagPW + i)
+  -- the row rounds and the outer check
+  let rc := Ops.len (H := H) t6
+  let t7 := cubicRounds t6 qlam V 1
+  let red1 : H := top t7
+  let sB := Ops.len (H := H) t7
+  let t8 := pointOf (H := H) t7 rc 5 V
+  let fB := Ops.len (H := H) t8
+  let t9 := loop M (fun (t' : T) _ => Ops.recv (H := H) t' 2 3) 0 t8
+  let eqts := eqVec t9 tau sB V
+  let t10 := Ops.assertZero t9 (red1 ⊞ sum M fun m =>
+    finW t9 eqts al sB V m (kv1 + lpOf H m - hv)
+      ⊠ (Ops.get t9 (fB + 3 * m) ⊠ Ops.get t9 (fB + 3 * m + 1) ⊞ Ops.get t9 (fB + 3 * m + 2)))
+  -- `γ`, the constants, the positions sum-check's claim
+  let g := Ops.len (H := H) t10
+  let t11 := Ops.draw (H := H) t10
+  let gam : H := Ops.get t11 g
+  let g3 := gam ⊠ gam ⊠ gam
+  let bw := lg + lagBW
+  let pc := Ops.len (H := H) t11
+  let t12 := sideTabs (H := H) t11 bw g 0 0
+  let cst := cstSum t12 (pc + 2 * w) sB kv1
+  let target := sum M (fun m => pow g3 m ⊠ cst)
+    ⊞ sum M fun m =>
+      (Ops.get t12 (fB + 3 * m) ⊞ Ops.get t12 (fB + 3 * m + 1) ⊠ gam ⊞ Ops.get t12 (fB + 3 * m + 2) ⊠ (gam ⊠ gam))
+        ⊠ pow g3 m
+  -- the positions rounds and the values
+  let rq := Ops.len (H := H) t12
+  let t13 := quadRounds t12 target P 3
+  let red2 : H := top t13
+  let rho := Ops.len (H := H) t13
+  let t14 := pointOf (H := H) t13 rq 4 P
+  let vB := Ops.len (H := H) t14
+  let t15 := Ops.recv (H := H) t14 4 (per * M)
+  -- sub-slot A's weight at `ρ`
+  let ca := Ops.len (H := H) t15
+  let t16 := sideTabs (H := H) t15 bw g (rho + sa) hv
+  let ra := Ops.len (H := H) t16
+  let t17 := regsFrom (H := H) t16 rho 0 sa ra 0 0
+  let wA := runSum t17 rho 0 sa ra (ca + 2 * w) sB kv1
+  -- sub-slot B's, zero-extended to A's variables
+  let cb := Ops.len (H := H) t17
+  let t18 := if sp then sideTabs (H := H) t17 bw g (rho + sbv) hv else t17
+  let rb := Ops.len (H := H) t18
+  let t19 := if sp then regsFrom (H := H) t18 rho (1 <<< sa) sbv rb 0 0 else t18
+  let z : H := onePlus t19 rho (sbv + hv) P
+  let wB : H := if sp then z ⊠ z ⊠ runSum t19 rho (1 <<< sa) sbv rb (cb + 2 * w) sB kv1 else zero
+  -- the positions check
+  let t20 := Ops.assertZero t19 (red2 ⊞ sum M fun m =>
+    Ops.get t19 (vB + per * m) ⊠ (wA ⊠ pow g3 m)
+      ⊞ (if sp then Ops.get t19 (vB + per * m + 1) ⊠ (wB ⊠ pow g3 m) else zero))
+  -- the result: `s`, `ρ`, the values
+  let t21 := pushAll (H := H) t20 V fun t' i => Ops.get t' (sB + i)
+  let t22 := pushAll (H := H) t21 P fun t' i => Ops.get t' (rho + i)
+  pushAll (H := H) t22 (per * M) fun t' i => Ops.get t' (vB + i)
+
+end field
+
+/-! ## Exports -/
+
+/-- `wordsOk` of the statement of the evaluation `cx`. -/
+@[export ax_words_ok] def wordsOkC (cx : UInt64) : Bool := wordsOk (Hd cx)
+
+/-- The receiver for the evaluation `cx`: the token after it (`receive`). -/
+@[export ax_receive] def receiveC (cx t : UInt64) : UInt64 := receive (H := Hd cx) (T := Tk cx) t
+
+/-- The Lagrange tables at the entry `lam` (`lagTab`). -/
+@[export ax_lag_tab] def lagTabC (cx t lam : UInt64) : UInt64 := lagTab (H := Hd cx) (T := Tk cx) t lam
+
+end Dsig.Verifier.ArxC
