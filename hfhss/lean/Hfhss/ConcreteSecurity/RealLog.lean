@@ -25,6 +25,18 @@ What is proved here, from those laws alone:
 
 namespace Hfhss.ConcreteSecurity
 
+/-- `List.rec` by structural recursion. The compiler has no code for recursors; `listRec_eq_compiled`
+    lets definitions written with `List.rec` (which the kernel reduces with fewer steps than a
+    structurally recursive definition) compile, as `Nat.rec_eq_recCompiled` does for `Nat.rec`. -/
+def listRecCompiled.{u, v} {α : Type v} {motive : List α → Sort u} (nil : motive [])
+    (cons : (a : α) → (l : List α) → motive l → motive (a :: l)) : (l : List α) → motive l
+  | [] => nil
+  | a :: l => cons a l (listRecCompiled nil cons l)
+
+@[csimp] theorem listRec_eq_compiled : @List.rec = @listRecCompiled :=
+  funext fun _ => funext fun _ => funext fun _ => funext fun cons => funext fun l =>
+    List.recOn l rfl (fun a l ih => congrArg (cons a l) ih)
+
 open Lean.Grind Std
 
 attribute [local instance] Semiring.natCast Ring.intCast
@@ -108,6 +120,83 @@ theorem log2_upper {a M U : Nat} (ha : 0 < a) (h : a ^ M ≤ 2 ^ U) :
 end RealLog
 
 end Field
+
+/-! ## `Nat.log2` by halving the exponent
+
+`Nat.log2` peels one bit per step, so the kernel spends one reduction step per bit of its argument
+(the `rhoLo` arguments have thousands of bits). `log2Fast` tests `n >>> 2^j = 0` for
+`j = k - 1, …, 0`: eight steps for `n < 2^256` (`k = 8`), twenty for `n < 2^(2^20)`, `Nat.log2`
+above that. `log2Fast_eq` proves it
+equals `Nat.log2`. The loop is a `Nat.rec` with `cond`, which the kernel reduces without the
+`brecOn` and matcher layers of a structurally recursive definition. -/
+
+/-- `acc + log2 n` for `n < 2^(2^k)` (`log2Halve_eq`). -/
+def log2Halve (k : Nat) : Nat → Nat → Nat :=
+  Nat.rec (motive := fun _ => Nat → Nat → Nat) (fun _ acc => acc)
+    (fun j ih n acc => cond (Nat.beq (n >>> 2 ^ j) 0) (ih n acc) (ih (n >>> 2 ^ j) (acc + 2 ^ j))) k
+
+/-- `Nat.log2 n` (`log2Fast_eq`), in eight kernel steps for `n < 2^256`. -/
+def log2Fast (n : Nat) : Nat :=
+  cond (Nat.beq (n >>> 2 ^ 8) 0) (log2Halve 8 n 0)
+    (cond (Nat.beq (n >>> 2 ^ 20) 0) (log2Halve 20 n 0) n.log2)
+
+theorem lt_of_div_eq_zero {n M : Nat} (hM : 0 < M) (h : n / M = 0) : n < M := by
+  have h1 := Nat.div_add_mod n M
+  have h2 := Nat.mod_lt n hM
+  rw [h, Nat.mul_zero, Nat.zero_add] at h1
+  omega
+
+theorem log2_eq_add_log2_div (e n : Nat) (h : n / 2 ^ e ≠ 0) : n.log2 = e + (n / 2 ^ e).log2 := by
+  have hA : 0 < 2 ^ e := Nat.pow_pos (by decide)
+  have hn : n ≠ 0 := by intro h0; rw [h0, Nat.zero_div] at h; exact h rfl
+  generalize hq : n / 2 ^ e = q at h
+  have hlo := Nat.log2_self_le h
+  have hhi : q < 2 ^ (q.log2 + 1) := Nat.lt_log2_self
+  rw [Nat.log2_eq_iff hn]
+  constructor
+  · rw [Nat.pow_add]
+    calc 2 ^ e * 2 ^ q.log2 ≤ 2 ^ e * q := Nat.mul_le_mul_left _ hlo
+      _ ≤ n := by rw [← hq]; exact Nat.mul_div_le n (2 ^ e)
+  · have h1 := Nat.div_add_mod n (2 ^ e)
+    have h2 := Nat.mod_lt n hA
+    rw [hq] at h1
+    have h3 : n < 2 ^ e * (q + 1) := by rw [Nat.mul_succ]; omega
+    calc n < 2 ^ e * (q + 1) := h3
+      _ ≤ 2 ^ e * 2 ^ (q.log2 + 1) := Nat.mul_le_mul_left _ hhi
+      _ = 2 ^ (e + q.log2 + 1) := by rw [Nat.add_assoc, ← Nat.pow_add]
+
+theorem log2Halve_eq : ∀ (k n acc : Nat), n < 2 ^ 2 ^ k → log2Halve k n acc = acc + n.log2
+  | 0, n, acc, h => by
+    have h2 : n < 2 := by simpa using h
+    show acc = acc + n.log2
+    rw [Nat.log2_def, if_neg (by omega)]; rfl
+  | j + 1, n, acc, h => by
+    show cond (Nat.beq (n >>> 2 ^ j) 0) (log2Halve j n acc) (log2Halve j (n >>> 2 ^ j) (acc + 2 ^ j))
+      = acc + n.log2
+    have hM : 0 < 2 ^ 2 ^ j := Nat.pow_pos (by decide)
+    have hsq : 2 ^ 2 ^ (j + 1) = 2 ^ 2 ^ j * 2 ^ 2 ^ j := by
+      rw [Nat.pow_succ, Nat.pow_mul, Nat.pow_two]
+    rw [hsq] at h
+    rw [Nat.shiftRight_eq_div_pow]
+    cases hb : Nat.beq (n / 2 ^ 2 ^ j) 0
+    · have hz : n / 2 ^ 2 ^ j ≠ 0 := fun h0 => by rw [h0] at hb; exact absurd hb (by decide)
+      rw [Bool.cond_false, log2Halve_eq j _ _ ((Nat.div_lt_iff_lt_mul hM).mpr h),
+        log2_eq_add_log2_div (2 ^ j) n hz, Nat.add_assoc]
+    · rw [Bool.cond_true, log2Halve_eq j n acc (lt_of_div_eq_zero hM (Nat.eq_of_beq_eq_true hb))]
+
+theorem log2Halve_eq_of_shift {k n : Nat} (h : Nat.beq (n >>> 2 ^ k) 0 = true) :
+    log2Halve k n 0 = n.log2 := by
+  rw [Nat.shiftRight_eq_div_pow] at h
+  rw [log2Halve_eq k n 0 (lt_of_div_eq_zero (Nat.two_pow_pos _) (Nat.eq_of_beq_eq_true h)), Nat.zero_add]
+
+theorem log2Fast_eq (n : Nat) : log2Fast n = n.log2 := by
+  unfold log2Fast
+  cases hb : Nat.beq (n >>> 2 ^ 8) 0
+  · rw [Bool.cond_false]
+    cases hb' : Nat.beq (n >>> 2 ^ 20) 0
+    · rfl
+    · rw [Bool.cond_true, log2Halve_eq_of_shift hb']
+  · rw [Bool.cond_true, log2Halve_eq_of_shift hb]
 
 /-! ## 2. Repeated squaring with outward rounding
 
@@ -212,16 +301,16 @@ theorem iterHi_inv {p : Nat} : ∀ (k X : Nat) (s : Nat × Nat), HiInv p X s →
 
 /-- Lower bound for `2^k · log2 a` at mantissa precision `p`. -/
 def lo (k p a : Nat) : Nat :=
-  let s := iter (stepLo p) k ((a * 2 ^ p) / 2 ^ a.log2, a.log2)
+  let s := iter (stepLo p) k ((a * 2 ^ p) / 2 ^ log2Fast a, log2Fast a)
   if 2 ^ p ≤ s.1 then s.2 else 0
 
 /-- Upper bound for `2^k · log2 a` at mantissa precision `p`. -/
 def hi (k p a : Nat) : Nat :=
-  let s := iter (stepHi p) k (cdiv (a * 2 ^ p) (2 ^ a.log2), a.log2)
+  let s := iter (stepHi p) k (cdiv (a * 2 ^ p) (2 ^ log2Fast a), log2Fast a)
   if s.1 ≤ 2 ^ (p + 1) then s.2 + 1 else s.2 + s.1
 
 theorem lo_spec (k p : Nat) {a : Nat} (ha : 0 < a) : 2 ^ lo k p a ≤ a ^ 2 ^ k := by
-  have h0 : LoInv p a ((a * 2 ^ p) / 2 ^ a.log2, a.log2) := Nat.div_mul_le_self _ _
+  have h0 : LoInv p a ((a * 2 ^ p) / 2 ^ log2Fast a, log2Fast a) := Nat.div_mul_le_self _ _
   have h := iterLo_inv k a _ h0
   unfold lo
   simp only
@@ -236,7 +325,7 @@ theorem lo_spec (k p : Nat) {a : Nat} (ha : 0 < a) : 2 ^ lo k p a ≤ a ^ 2 ^ k 
   · exact Nat.pow_pos ha
 
 theorem hi_spec (k p : Nat) {a : Nat} : a ^ 2 ^ k ≤ 2 ^ hi k p a := by
-  have h0 : HiInv p a (cdiv (a * 2 ^ p) (2 ^ a.log2), a.log2) := le_cdiv_mul _ (Nat.pow_pos (by decide))
+  have h0 : HiInv p a (cdiv (a * 2 ^ p) (2 ^ log2Fast a), log2Fast a) := le_cdiv_mul _ (Nat.pow_pos (by decide))
   have h := iterHi_inv k a _ h0
   unfold hi
   simp only
@@ -383,10 +472,16 @@ def expChainOK : Nat → Nat → List (Nat × Nat) → Bool
 
 theorem expTab_ok : expChainOK (2 * 2 ^ expBits) scale expTab = true := by decide +kernel
 
-/-- Greedy product: consume table weights from the remainder `r`, multiplying the mantissa `M`. -/
-def expMul : List (Nat × Nat) → Nat → Nat → Nat × Nat
-  | [], r, M => (r, M)
-  | (c, w) :: rest, r, M => if w ≤ r then expMul rest (r - w) (M * c / 2 ^ expBits) else expMul rest r M
+/-- Greedy product: consume table weights from the remainder `r`, multiplying the mantissa `M`.
+    Written with `List.rec` and `cond` (`expMul_cons`), which the kernel reduces in a third of the
+    steps of the structurally recursive form. -/
+def expMul (t : List (Nat × Nat)) : Nat → Nat → Nat × Nat :=
+  List.rec (motive := fun _ => Nat → Nat → Nat × Nat) (fun r M => (r, M))
+    (fun cw _ ih r M => cond (Nat.ble cw.2 r) (ih (r - cw.2) (M * cw.1 / 2 ^ expBits)) (ih r M)) t
+
+theorem expMul_cons (c w : Nat) (rest : List (Nat × Nat)) (r M : Nat) :
+    expMul ((c, w) :: rest) r M
+      = cond (Nat.ble w r) (expMul rest (r - w) (M * c / 2 ^ expBits)) (expMul rest r M) := rfl
 
 /-- Mantissa at scale `2^60` with `mant / 2^60 ≤ 2^(f / 2^40)`. -/
 def expMant (f : Nat) : Nat := (expMul expTab f (2 ^ expBits)).2
@@ -455,9 +550,11 @@ theorem expMul_inv : ∀ (t : List (Nat × Nat)) (r M : Nat), R.TabOK t → 2 ^ 
     have hrest : R.TabOK rest := fun cw h => ht cw (List.mem_cons_of_mem _ h)
     obtain ⟨hc, hcw⟩ := ht (c, w) (List.mem_cons_self ..)
     simp only at hc hcw
-    unfold expMul
-    split
-    · rename_i hwr
+    rw [expMul_cons]
+    cases hble : Nat.ble w r
+    · exact expMul_inv rest r M hrest hM
+    · have hwr : w ≤ r := Nat.le_of_ble_eq_true hble
+      rw [Bool.cond_true]
       have hb : 0 < 2 ^ expBits := Nat.pow_pos (by decide)
       have hM' : 2 ^ expBits ≤ M * c / 2 ^ expBits := by
         rw [Nat.le_div_iff_mul_le hb]; exact Nat.mul_le_mul hM hc
@@ -475,7 +572,6 @@ theorem expMul_inv : ∀ (t : List (Nat × Nat)) (r M : Nat), R.TabOK t → 2 ^ 
         rw [Semiring.natCast_add] at this; grind
       rw [hrw] at h2
       grind
-    · exact expMul_inv rest r M hrest hM
 
 /-- `expMant f / 2^60 ≤ 2^(f / 2^40)`, in logarithmic form. -/
 theorem expMant_spec (f : Nat) :
