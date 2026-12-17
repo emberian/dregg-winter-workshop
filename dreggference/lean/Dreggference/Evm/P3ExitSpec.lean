@@ -80,39 +80,6 @@ theorem exitp_bounded : exitp.Bounded := by
 
 /-! ## Gates by index -/
 
-/-- A lane of a Keccak state below the output of any port sits in a cell of
-at most 479, below the ordinary gates. -/
-theorem lane_lt {p r j : Nat} (hp : p < 24) (hr : r < roundsOf p) (hj : j < 25) :
-    lane p r j < ordinaryAt := by
-  have h1 : r < 24 := by unfold roundsOf at hr; split at hr <;> omega
-  have h2 : 18 ≤ p → p < 22 → r < 12 := by
-    intro a b
-    unfold roundsOf short at hr
-    simpa [a, b] using hr
-  have h3 : r ≠ roundsOf p := Nat.ne_of_lt hr
-  show lane p r j < 15360
-  unfold lane state sparse
-  by_cases a : p < 16
-  · simp only [show p < 22 by omega, a, h1, ite_true]
-    omega
-  by_cases b : p < 22
-  · simp only [b, a, h3, ite_true, ite_false]
-    split <;> split <;> omega
-  · simp only [b, ite_false, show r ≠ 24 by omega]
-    omega
-
-/-- Every Keccak round gate sits below the ordinary gates. -/
-theorem roundGates_lt : ∀ g ∈ roundGates, g.1 < ordinaryAt := by
-  intro g hg
-  obtain ⟨x, hx, hg⟩ := List.mem_flatMap.1 hg
-  obtain ⟨j, hj, rfl⟩ := List.mem_map.1 hg
-  obtain ⟨p, hp, hx⟩ := List.mem_flatMap.1 hx
-  obtain ⟨r, hr, rfl⟩ := List.mem_map.1 hx
-  have hp : p < 24 := by
-    simp only [List.mem_append, List.mem_cons, List.mem_range, List.not_mem_nil, or_false] at hp
-    omega
-  exact lane_lt hp (List.mem_range.1 hr) (List.mem_range.1 hj)
-
 theorem find_zipIdx {α : Type} : ∀ (l : List α) (n i : Nat),
     (l.zipIdx n).find? (fun r => r.2 == n + i) = l[i]?.map fun x => (x, n + i)
   | [], _, _ => rfl
