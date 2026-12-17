@@ -176,10 +176,12 @@ function branch(initial) {
 // own proof. This branch never calls the Solana program or a relay.
 function directJoin(call,inputs,outputs,delivery,packet,leaves) {
   const salts = inputs.map(()=>randomBytes(32));
+  // Match main.ts direct_l1 even at zero public payout.
+  const relayer = word(7);
   const start = performance.now();
   const fields = unpack(call("dw_prove_joinsplit_sbf",depth,everyday,inputs[0].root,scope,asset,
     ...inputs.flatMap((i,k)=>[i.opening,byte(0),i.index,i.bytes,salts[k]]),
-    ...outputs,zero,word(7),le64(0),le64(0),scope,pack(delivery.frames),randomBytes(32)));
+    ...outputs,relayer,relayer,le64(0),le64(0),scope,pack(delivery.frames),randomBytes(32)));
   assert.equal(fields.length,18);
   assert.deepEqual(fields.slice(2,11),[inputs[0].root,scope,packet.nf0,packet.nf1,
     ...packet.commitments.slice(0,2),zero,le64(0),le64(0)]);
@@ -191,6 +193,8 @@ function directJoin(call,inputs,outputs,delivery,packet,leaves) {
   // No real-world policy authority has endorsed these roots.
   const began = performance.now();
   const tag = (name,...data) => Buffer.from(turboshake256(Buffer.concat([Buffer.from(name),...data]),{D:31,dkLen:32}));
+  const route = tag("DRGJS5/ROUTE/v1",relayer,relayer,scope);
+  assert.deepEqual(fields[11],tag("DRGJS5/BIND/v1",route,le64(0),le64(0),delivery.digest));
   const clean = leaves.map((cm,i)=>tag("DRGPOI/CLN/v1",le64(i),cm));
   const lo = le64(0), hi = le64((1n<<64n)-1n);
   const gap = path([tag("DRGPOI/GAP/v1",lo,hi)],0,6);
@@ -200,12 +204,37 @@ function directJoin(call,inputs,outputs,delivery,packet,leaves) {
       byte(0),commitment(opening),index,salts[k],index,path(clean,Number(index.readBigUInt64LE()),6).bytes,
       lo,hi,le64(0),gap.bytes,randomBytes(32)]))).map(unpack);
   assert.equal(proofs.length,2);
-  proofs.forEach(([pool,,link,cleanHash,gapHash,mode],i)=>{
+  proofs.forEach(([pool,schema,link,cleanHash,gapHash,mode],i)=>{
+    assert.deepEqual(schema,le64(0x504f493500000001n));
     assert.deepEqual(mode,le64(2));
     assert.deepEqual([pool,link,cleanHash,gapHash],[scope,fields[12+i],cleanRoot,gap.root]);
   });
   const association = {proofBytes:proofs.map(p=>p[6].length),
     produceAndSelfCheckMs:Math.round(performance.now()-began)};
+  if (process.argv[2] === "--association-pair") {
+    // Test-only native prover beside this synthetic wallet. No witness file,
+    // argument or log. The independent receiver gets only public fields.
+    const {execFileSync} = require("node:child_process");
+    const run = (mode,input) => execFileSync(process.argv[3],[mode],{input,maxBuffer:16<<20});
+    const query = Buffer.concat([scope,cleanRoot,gap.root,fields[12],fields[13]]);
+    const local = Buffer.concat([query,...inputs.flatMap((record,k)=>[record.index,salts[k]]),...leaves]);
+    let paired;
+    try { paired = run("--prove",local); }
+    finally { local.fill(0); }
+    assert.equal(paired.subarray(0,4).toString(),"SLB1");
+    const request = Buffer.concat([query,paired]);
+    run("--verify",request);
+    for (const i of [0,32,64,96,128]) {
+      const different = Buffer.from(request);
+      different[i] ^= 1;
+      assert.throws(()=>run("--verify",different),e=>e.status===1);
+    }
+    const blobs = [fields[17],paired,...delivery.frames];
+    association.nativePair = {profile:"Standard128 Uniform",proofBytes:paired.length,
+      rawBytes:blobs.reduce((n,b)=>n+b.length,0),
+      base64Bytes:blobs.reduce((n,b)=>n+b.toString("base64").length,0)};
+  }
+  salts.forEach(s=>s.fill(0));
   const blobs = [fields[17],...proofs.map(p=>p[6]),...delivery.frames];
   const relayBlobs = {
     rawBytes:blobs.reduce((n,b)=>n+b.length,0),

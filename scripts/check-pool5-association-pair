@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# Native proof experiment. Link only the workshop's warmed host artifacts.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+export DSIG_THREADS=2 RAYON_NUM_THREADS=1
+deps=${POOL5_PAIR_DEPS:-target/release/deps}
+wire=${POOL5_PAIR_WIRE_DEPS:-target/debug/deps}
+tmp=$(mktemp -d)
+trap 'rm -f "$tmp/pair"; rmdir "$tmp"' EXIT
+library() {
+  local candidates=("$1/lib$2-"*.rlib)
+  if [[ ${#candidates[@]} != 1 || ! -f "${candidates[0]}" ]]; then
+    echo "Expected one warm lib$2 in $1. Set POOL5_PAIR_DEPS and POOL5_PAIR_WIRE_DEPS to matching host artifact directories." >&2
+    exit 1
+  fi
+  printf '%s' "${candidates[0]}"
+}
+rustc --edition=2024 -C opt-level=2 -C codegen-units=1 \
+  -L dependency="$deps" -L dependency="$wire" \
+  --extern dsig_slab="$(library "$deps" dsig_slab)" \
+  --extern dsig_field="$(library "$deps" dsig_field)" \
+  --extern dsig_binfield="$(library "$deps" dsig_binfield)" \
+  --extern dreggference_wire="$(library "$wire" dreggference_wire)" \
+  dreggference/scripts/pool5_association_pair.rs -o "$tmp/pair"
+if [[ ${1:-} == --supplier ]]; then
+  scripts/check-pool5-supplier --association-pair "$tmp/pair"
+else
+  "$tmp/pair" "$@"
+fi
