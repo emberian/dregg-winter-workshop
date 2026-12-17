@@ -56,5 +56,5 @@ the PCS, and the Fiat–Shamir transcript to their own analyses. It does
 not verify Rust execution or establish a recursive wrap. See
 [wrap shapes](wrap-shapes.md) for the surrounding protocol.
 
-Run `scripts/check-transition-sheetpan` with the warm Lean dependencies
-to check the module and its `#assert_std_axioms` declarations.
+`lake build WorkshopNotes` in `docs/` checks the module and its
+`#assert_std_axioms` declarations.

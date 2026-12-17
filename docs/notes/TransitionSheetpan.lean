@@ -19,8 +19,8 @@ what a compiler, table verifier and recursive link implementation must
 supply. The result is conditional on those obligations, the registered VK,
 and the framing and soundness assumptions described in ScopedSheetpan.
 
-Run `scripts/check-transition-sheetpan` from the workshop root. It uses
-the PanZk toolchain, a temporary import path and warm Lean dependencies.
+Build it with `lake build WorkshopNotes` in `docs/`, which also builds
+the Dsig and PanZk modules it imports.
 -/
 
 namespace TransitionSheetpan

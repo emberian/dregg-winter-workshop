@@ -167,7 +167,7 @@ does not imply an unlimited security budget.
 
 ```sh
 export DSIG_THREADS=2 LEAN_NUM_THREADS=2
-scripts/check-transition-sheetpan
+(cd docs && lake build WorkshopNotes)
 cargo test --offline --locked -j2 -p panzk-zkvm --lib -- \
   --exact lair::tests::journal::induction::registration --test-threads=1
 DWW_IVC_BLOCKS=8 cargo test --offline --locked -j2 -p panzk-zkvm --lib -- \

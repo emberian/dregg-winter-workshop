@@ -131,12 +131,19 @@ uses the stronger recursive budget. Both operate on local test inputs.
 export DSIG_THREADS=2 LEAN_NUM_THREADS=2
 D=$(mktemp -d)
 panzk/lean/PanZk/Zkvm/FpPcsEmit.sh "$D"
-cargo test --offline --locked -j2 -p panzk-zkvm --lib --no-run
-# Set TEST_BINARY to the executable printed by Cargo.
-scripts/check-semvm-journal "$TEST_BINARY" "$D/emit-fp-pcs" --payment-checkpoint
+cargo test --locked -j2 -p panzk-zkvm --lib --no-run
+# Set TEST_BINARY to the "unittests src/lib.rs" executable printed by Cargo.
+# Write each of the two "grammars" in tests/sem_payment/registration.json to
+# its own file, one entry per line, then emit the registry:
+"$D/emit-fp-pcs" --positional --journal "$D/registry" "$D/grammar0,$D/grammar1" 29/188
+shasum -a 256 "$D"/registry/* panzk/crates/panzk-zkvm/tests/sem_payment/payment.sembook
+"$TEST_BINARY" --exact lair::tests::journal::payment_fork_and_resume --nocapture --test-threads=1
+DWW_FP_PCS_INLINE="$D/registry" "$TEST_BINARY" --ignored --exact \
+  lair::tests::journal::recursive_payment_fork_and_resume --nocapture --test-threads=1
 ```
 
-Use `--register-only` to check the exact registration before proving,
-or `--registry DIR` to reuse it. The runner refuses modified artifacts.
-The measured build linked the full test source directly with rustc
+The digests must equal `leaf_sha256` and `registry_sha256` in
+[registration.json](../../panzk/crates/panzk-zkvm/tests/sem_payment/registration.json)
+before any proof is trusted. The recursive run prints
+`host_openings=0 guest_openings=1` and then `=2`. The measured build linked the full test source directly with rustc
 at optimization level one against the scoped Cargo test dependencies.

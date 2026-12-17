@@ -123,7 +123,7 @@ the concrete Rust verifier contracts.
 export DSIG_THREADS=2 LEAN_NUM_THREADS=2
 cargo build --offline --locked --profile test -j2 -p panzk-zkvm --example recursive_dag
 scripts/check-recursive-dag target/debug/examples/recursive_dag --negative
-scripts/check-transition-sheetpan
+(cd docs && lake build WorkshopNotes)
 ```
 
 The measured runs used scoped rustc builds against warm dependencies.

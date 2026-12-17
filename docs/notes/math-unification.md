@@ -17,7 +17,7 @@ The [block checker](../../panzk/lean/PanZk/ZkLean/SpineCert.lean) checks every a
 
 [ProofCompiler](../../panzk/lean/PanZk/ZkLean/ProofCompiler.lean) already represented implicit spines and guided joins. Its old walk still instantiated the whole body per argument. The new `walkSpineArgs_eq_compiled` uses Lean's csimp mechanism to substitute an extensionally equal walker in compiled callers. It supports inferred arguments, explicit DAG slots, erased proofs and ordinary fallback if a substitution exposes a new binder. The theorem covers failures too.
 
-Run `scripts/check-spine-cert` for the block checker and benchmark, or add `--compiler` for the full compiler and cut test. The [benchmark](../../panzk/lean/tests/SpineBench.lean) holds a local typing context fixed and applies a hypothesis to k propositions. Its result is Qⁿ(R) → Qⁿ(R) for an uninterpreted propositional operator Q. R is either the first variable or an implication chain using all k. All checks also confirm that lowering and ordinary checking return exactly the same pair.
+From `panzk/lean` with `PanZk` built, `lake env lean -M 8000 tests/SpineCut.lean` checks the cut table and `lake env lean -M 8000 --run tests/SpineBench.lean` runs the benchmark. The [benchmark](../../panzk/lean/tests/SpineBench.lean) holds a local typing context fixed and applies a hypothesis to k propositions. Its result is Qⁿ(R) → Qⁿ(R) for an uninterpreted propositional operator Q. R is either the first variable or an implication chain using all k. All checks also confirm that lowering and ordinary checking return exactly the same pair.
 
 | k | n | Variables in R | Ordinary checkTy | Block check | Existing OP rows |
 |---:|---:|---|---:|---:|---:|

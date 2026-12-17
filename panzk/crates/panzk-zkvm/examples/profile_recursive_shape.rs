@@ -1,5 +1,12 @@
-//! Profile an opening book from a measured trace. The companion script reads
-//! the count-only diagnostics from fp_pcs.rs. No witness or proof is created.
+//! Profile an opening book from a measured trace: the arena size and per-region
+//! activation counts that fp_pcs.rs prints (`arena=N lanes=[..]`). No witness or
+//! proof is created.
+//!
+//!     profile_recursive_shape BOOK ARENA COUNTS LIVE BANK_CAP ARENA_CAP
+//!     profile_recursive_shape Q30_BOOK - envelope - - -
+//!     profile_recursive_shape --combined DIR LOG...
+//!
+//! COUNTS is comma-separated; `-` leaves LIVE or a cap unset.
 use dsig_binfield::{
     BinTarget,
     pcs::{WORD_CLAIM_INDEX_BITS, uniform::UniformPlan},
@@ -231,7 +238,7 @@ fn main() -> Result<()> {
         }
     }
     let [path, arena, counts, live, cap, arena_cap] = &args[..] else {
-        return Err("use scripts/profile-recursive-shape".into());
+        return Err("usage: BOOK ARENA COUNTS LIVE BANK_CAP ARENA_CAP (see the module doc)".into());
     };
     let envelope = counts == "envelope";
     let prog = load(path)?;

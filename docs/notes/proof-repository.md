@@ -130,10 +130,9 @@ export DSIG_THREADS=2
 cargo build --offline --locked -j2 --profile test -p panzk-zkvm --features lean-native \
   --example proof_repository --example hol_library --example math_census --example hol_linker
 cargo test --offline --locked -j2 -p panzk-zkvm --features lean-native --example proof_repository
-scripts/check-proof-repository "$RECEIPTS" --output "$WORK"
 ```
 
-The [driver](../../scripts/check-proof-repository) accepts the filenames
+The four receipts are
 `one-add-one.zolean`, `prime-2026.zolean`, `shared-eight.zolean` and
 `bundle-search.zolean`. The first two come from the individual searches.
 Use the ordered eight-item example once with `--save` and once with

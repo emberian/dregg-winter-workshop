@@ -161,11 +161,10 @@ or projected execution obligations in those entries.
 * Retention cursor and interval composition checked against two signed histories.
 
 * Checked-in compact Lean upgrade witnesses are consumed by Rust.
-  `scripts/check-spine-cert --compiler` independently regenerates and
+  `ZkLeanUpgradeEmit.lean --check` independently regenerates and
   compares the three witnesses and their public interfaces.
 * Public read requests support arbitrary order, repeats, automatic
   registration and multiple receipts. The producer searches for a
   fitting layout. The receiver checks exact coverage without search.
-* The [cold replay](../../scripts/check-observation-set) prices actual
-  wire components and checks detached, missing, substituted and damaged
-  evidence. See [the measured run](observation-replay.md).
+* A cold replay priced actual wire components and checked detached,
+  missing, substituted and damaged evidence. See [the measured run](observation-replay.md).

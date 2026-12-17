@@ -2,7 +2,7 @@ import PanZk.ZkLean.LeanExport
 import PanZk.ZkLean.ProofCompiler
 import PanZk.ZkLean.UpgradeFloor
 
-/-! `ZkLeanUpgradeEmit OUTDIR`: export the bushel upgrade gate of `PanZk.ZkLean.UpgradeFloor`
+/-! `ZkLeanUpgradeEmit [--check] OUTDIR`: export the bushel upgrade gate of `PanZk.ZkLean.UpgradeFloor`
 through ZkLean and write, for each statement, its circuit (`SLBC` v2), row programs (`ZLPROG` v2),
 witness tables (`ZLWIT` v1) and public words alone (`ZLPUB` v1, what a verifier needs besides
 the circuit), and for each floor its interface prefix (`ZLFACE` v1):
@@ -22,7 +22,13 @@ by `PanZk.ZkLean.LeanExport`, and re-admitted by the ZkLean kernel. Each stateme
 floor must share its interface prefix. Four forged proofs must be refused by ZkLean or the run
 fails: the new code's proof offered for the dead code and for the regression, the regression's
 weak-floor proof offered for the floor, and the dead code's refinement proof paired with the new
-code's liveness proof. -/
+code's liveness proof.
+
+With `--check` nothing is written: every `.zlwit`, `.zlpub` and `.zlface` file must already exist
+in OUTDIR with exactly the bytes that would be written, otherwise the run fails. These are the
+files `panzk-zkvm` ships in `crates/panzk-zkvm/artifacts`:
+
+    lake env lean -M 8000 --run ZkLeanUpgradeEmit.lean --check ../crates/panzk-zkvm/artifacts -/
 
 open Lean
 open PanZk.ZkLean
@@ -86,7 +92,17 @@ def flattenUpgrade (x : Exported) (cert : TyCert) : Except String PanZk.ZkLean.S
       cand.liveFacts ≤ base.liveFacts then return cand
   return base
 
-def emit (out stem : String) (x : Exported) : IO PanZk.ZkLean.SlabEmit.Prover.Flat := do
+/-- Write `bytes` to `path`, or in check mode require the file to hold exactly `bytes`. -/
+def put (check : Bool) (path : String) (bytes : ByteArray) : IO Unit := do
+  if check then
+    unless (← System.FilePath.pathExists path) do throw (IO.userError s!"{path} is missing")
+    unless (← IO.FS.readBinFile path).data == bytes.data do
+      throw (IO.userError s!"{path} differs from the Lean export")
+  else
+    IO.FS.writeBinFile path bytes
+
+def emit (check : Bool) (out stem : String) (x : Exported) :
+    IO PanZk.ZkLean.SlabEmit.Prover.Flat := do
   let cert ← ok stem (certify x)
   let f ← ok stem (flattenUpgrade x cert)
   let sh := f.shape
@@ -100,12 +116,13 @@ def emit (out stem : String) (x : Exported) : IO PanZk.ZkLean.SlabEmit.Prover.Fl
   IO.println s!"{stem}: {x.order.size} declared constants, {x.pubSpecs.size} public facts"
   IO.println s!"{stem}: shape {repr sh}"
   IO.println s!"{stem}: rows L {f.L.size} E {f.E.size} F {f.F.size} (private fact rows {nPriv}, padding {nPad}); keep rows {count PanZk.ZkLean.Flat.kOpKeep} + {count PanZk.ZkLean.Flat.kOpAbsKeep}; pubIo {f.pubIo.size} words; numWords {sh.numWords}"
-  let circ := zkLeanSlabCircuit sh
-  IO.FS.writeBinFile s!"{out}/{stem}.slbc" (Dsig.Compiler.SlabCircuit.encodeSlabCircuitSlbc circ)
-  IO.FS.writeFile s!"{out}/{stem}.zlprog" (zlprog sh)
-  IO.FS.writeFile s!"{out}/{stem}.zlwit" (zlwit f)
-  IO.FS.writeFile s!"{out}/{stem}.zlpub"
-    (s!"ZLPUB 1\npubio {f.pubIo.size}" ++ String.join (f.pubIo.toList.map (fun v => s!" {v}")) ++ "\n")
+  unless check do
+    let circ := zkLeanSlabCircuit sh
+    IO.FS.writeBinFile s!"{out}/{stem}.slbc" (Dsig.Compiler.SlabCircuit.encodeSlabCircuitSlbc circ)
+    IO.FS.writeFile s!"{out}/{stem}.zlprog" (zlprog sh)
+  put check s!"{out}/{stem}.zlwit" (zlwit f).toUTF8
+  put check s!"{out}/{stem}.zlpub"
+    (s!"ZLPUB 1\npubio {f.pubIo.size}" ++ String.join (f.pubIo.toList.map (fun v => s!" {v}")) ++ "\n").toUTF8
   return f
 
 /-- A forged proof of `goal` must be refused. -/
@@ -120,7 +137,8 @@ def thmValue (lenv : Environment) (n : String) : IO Lean.Expr := do
   return t.value
 
 def main (args : List String) : IO UInt32 := do
-  let out := args.headD "."
+  let check := args.contains "--check"
+  let out := (args.filter (· != "--check")).headD "."
   initSearchPath (← findSysroot)
   let lenv ← importModules #[{ module := `PanZk.ZkLean.UpgradeFloor }] {} (trustLevel := 1024)
   let good ← ok "export" (exportStatement lenv floorIface newPriv (pfx "floor_upgraded") fuel)
@@ -142,14 +160,15 @@ def main (args : List String) : IO UInt32 := do
       #[.app (.const (pfx "Refines") []) (.app (.const (pfx "evalStep") []) (codeE dead)),
         .app (.const (pfx "Live") []) (.app (.const (pfx "evalStep") []) (codeE dead)),
         .const (pfx "deadStep_refines") [], .const (pfx "newStep_live") []])
-  let fg ← emit out "zklean_upgrade" good
-  let fs ← emit out "zklean_upgrade_floorref" self
-  let fw ← emit out "zklean_upgrade_weak" weak
+  let fg ← emit check out "zklean_upgrade" good
+  let fs ← emit check out "zklean_upgrade_floorref" self
+  let fw ← emit check out "zklean_upgrade_weak" weak
   let head ← idOf good (pfx "FloorStatement")
   let face := zlface fg head
   unless zlface fs (← idOf self (pfx "FloorStatement")) == face do
     throw (IO.userError "the two statements over the floor do not share its interface prefix")
   unless fg.pubIo != fs.pubIo do throw (IO.userError "two codes, one statement")
-  IO.FS.writeFile s!"{out}/zklean_floor.zlface" face
-  IO.FS.writeFile s!"{out}/zklean_floor_weak.zlface" (zlface fw (← idOf weak (pfx "WeakFloorStatement")))
+  put check s!"{out}/zklean_floor.zlface" face.toUTF8
+  put check s!"{out}/zklean_floor_weak.zlface"
+    (zlface fw (← idOf weak (pfx "WeakFloorStatement"))).toUTF8
   return 0

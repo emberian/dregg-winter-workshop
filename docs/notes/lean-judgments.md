@@ -43,13 +43,18 @@ certificate format.
 
 ## Replay
 
-Run `DSIG_THREADS=2 scripts/check-spine-cert --compiler` with warm
-dependencies. [SpineReuse](../../panzk/lean/tests/SpineReuse.lean)
+From `panzk/lean` with `PanZk` built, compile the emitter with
+`lake env lean -M 8000 -o .lake/build/lib/lean/ZkLeanUpgradeEmit.olean ZkLeanUpgradeEmit.lean`,
+then run `lake env lean -M 8000 tests/SpineReuse.lean` and
+`lake env lean -M 8000 --run ZkLeanUpgradeEmit.lean --check ../crates/panzk-zkvm/artifacts`.
+[SpineReuse](../../panzk/lean/tests/SpineReuse.lean)
 checks the three exports and replays the selected Slab fact and goal
 programs on their actual private rows, including padding. It rejects a
 cyclic goal premise and a broken conversion ending at the right goal.
 Running `ZkLeanUpgradeEmit.lean` also checks `statementOk`, rejects four
-forged upgrades and writes the circuits, programs and witnesses.
+forged upgrades and writes the circuits, programs and witnesses; with
+`--check` it requires the shipped witnesses, public words and interfaces
+to be byte-identical to the export.
 
 The three generated private upgrade witnesses now ship in
 [`panzk-zkvm/artifacts`](../../panzk/crates/panzk-zkvm/artifacts). The

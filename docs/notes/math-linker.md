@@ -82,8 +82,12 @@ b="$P/shared-eight.zolean"
 "$tool" "$a" "$b" 7
 "$tool" "$a" "$b" 7 --prove "$OUT"
 "$tool" "$a" "$P/bundle-search.zolean" 7 --verify "$OUT"
-scripts/link-proof-repository "$WORK/restored" "$WORK/policy" "$HEAD" 7 --verify "$OUT"
-scripts/link-proof-repository "$WORK/partial" "$WORK/policy" "$HEAD" 7 --verify "$OUT"
+# Resolve both public imports from a repository checkout, then link them.
+repo=target/debug/examples/proof_repository
+set -- $("$tool" --imports | awk '!seen[$1]++ {print $1}')
+"$repo" "$WORK/restored" "$WORK/policy" resolve "$HEAD" "$1" "$WORK/in1"
+"$repo" "$WORK/restored" "$WORK/policy" resolve "$HEAD" "$2" "$WORK/in2"
+"$tool" "$WORK/in1" "$WORK/in2" 7 --verify "$OUT"
 ```
 
 The two input interfaces and projection family are public fixtures.

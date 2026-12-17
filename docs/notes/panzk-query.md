@@ -81,20 +81,13 @@ move before the commitment or masked messages it authenticates.
 
 ## Replay
 
-In two fresh private exports on hbox (baseline and candidate), copy the
-same [probe generator](../../scripts/panzk_query.sh) into each and run
-from the root. It creates an exclusive test file and uses the checked-in
-payment and field fixtures. Keep the output files local.
+The measured probes used the checked-in payment fixture
+(`tests/sem_vm_payment.rs` at Everyday80) and the 8,192-round field
+fixture (`tests/sem_vm_fields.rs`) of `panzk-zkvm`, run on hbox with
+`DSIG_SLAB_TRACE=1` against a baseline and a candidate build. The scoped
+unit runs here used rustc at opt-level 1 against the release dependencies.
 
 ```sh
-SWARM_MEM_MAX=12G swarm-build bash scripts/panzk_query.sh
-DSIG_THREADS=2 SWARM_MEM_MAX=12G swarm-build cargo test --offline --locked -j2 \
+DSIG_THREADS=2 SWARM_MEM_MAX=12G swarm-build cargo test --locked -j2 \
   -p dsig-slab --lib -- claim_batch whole_uniform_proof_view --test-threads=1
 ```
-
-Repeat the printed binary (path in `query-path`) with
-`DSIG_THREADS=2 RAYON_NUM_THREADS=2 DSIG_SLAB_TRACE=1 QUERY_OUTPUT=trial.bin`
-under `swarm-build /usr/bin/time -v` and arguments
-`--exact field_probe::rounds --nocapture` or `--exact query_probe --nocapture`.
-Compare against the matching baseline .bin. The scoped unit runs here
-used rustc at opt-level 1 against the release dependencies.

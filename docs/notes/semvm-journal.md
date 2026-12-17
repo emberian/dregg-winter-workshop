@@ -17,7 +17,7 @@ plus a fee and leaves 82. Region 1 starts again from 100 and spends 17
 and 23 plus two fees, leaving 58. Their ordered journal is valid. A
 ledger that consumed them as consecutive transitions would be wrong.
 The second invocation would have to start at the state with balance 82.
-The [payment fixture](guest-portfolio.rs) commits to a pair of account
+The [payment fixture](../../panzk/crates/panzk-zkvm/examples/guest_portfolio.rs) commits to a pair of account
 digests. Interpreting it requires checking that pair against the chosen
 hash mode, then enforcing continuity and the Lair's authority rules.
 
@@ -127,19 +127,30 @@ demo baseline.
 ```sh
 export DSIG_THREADS=2 LEAN_NUM_THREADS=2
 W=$(mktemp -d)
-python3 -B docs/notes/guest-portfolio.py --save "$W/leaves" > "$W/census.tsv"
-scripts/check-semvm-journal "$TEST_BINARY" "$D/emit-fp-pcs" \
-  "$W/leaves/pay1-Keccak256" "$W/leaves/pay2-Keccak256" --parent 29/188
-set --
-for item in "$W"/leaves/*.stmt; do set -- "$@" "${item%.stmt}"; done
-scripts/check-semvm-journal "$TEST_BINARY" "$D/emit-fp-pcs" --independent "$@"
-(cd panzk/lean && lake env lean -j2 PanZk/Zkvm/JournalInduction.lean)
+mkdir "$W/leaves"
+cargo run --locked -p panzk-zkvm --example guest_portfolio -- "$W/leaves" > "$W/census.tsv"
+t() { "$TEST_BINARY" --ignored --exact "fixed_point_recursion::journal::$1" --nocapture --test-threads=1; }
+# Register each item in order; the second sees the first item's head.
+DWW_OUT="$W/s1" DWW_ITEM="$W/leaves/pay1-Keccak256" t register
+DWW_OUT="$W/s2" DWW_ITEM="$W/leaves/pay2-Keccak256" DWW_PRIOR_HEAD="$W/s1/head" t register
+"$D/emit-fp-pcs" --positional --journal "$W/registry" "$W/s1/grammar,$W/s2/grammar" 29/188
+mkdir "$W/cold"; cp "$W/registry/fp_with_leaf.sembook" "$W/cold/"
+for i in 1 2; do
+  item="$W/leaves/pay$i-Keccak256"
+  DWW_OUT="$W/step$i" DWW_ITEM="$item" DWW_FP_PCS_INLINE="$W/registry" \
+    DWW_HEAD="$W/s$i/head" DWW_PREVIOUS="$W/step$((i-1))/receipt" t append
+  cp "$item.sembook" "$item.kind" "$W/cold/"
+  DWW_OUT="$W/step$i" DWW_ITEM="$W/cold/${item##*/}" DWW_FP_PCS_INLINE="$W/cold" \
+    DWW_HEAD="$W/s$i/head" DWW_PREVIOUS="$W/step$i/receipt" t reopen
+done
+(cd panzk/lean && lake env lean -M 8000 PanZk/Zkvm/JournalInduction.lean)
 ```
 
-The [runner](../../scripts/check-semvm-journal) prints a fresh artifact
-directory. Use `--registry DIR` for a previously trusted emission or
-`--register-only` to inspect the measured inputs. Only the experimental
-library tests load this book. The measurements used scoped rustc test
+Each step's append log prints `host_openings=0 guest_openings=N`, and the
+reopen log names the parent route the next step needs (`successor B/Q`),
+which must be registered with the emitter before step one is issued. For
+independent single-entry journals, register each item without
+`DWW_PRIOR_HEAD`. Only the experimental library tests load this book. The measurements used scoped rustc test
 builds with warm dependencies. The hbox scratch build excluded the
 unrelated Word IVC module because its cached Sheetpan predated that API.
 No full workspace build was run.
