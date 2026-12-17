@@ -9,8 +9,8 @@
 //!   (the three real vectors of `circuits/ed25519_vectors.wit`, repeated), for each `n` in
 //!   `ED25519_N` (default `1,16,64,256`) and both profiles: prove, verify, proof bytes, `log_deg`.
 //! * `ecfft_search_*`: find an elliptic-curve FFT tree over each prime (a Legendre curve
-//!   `y^2 = x (x - 1) (x - lambda)` with a point of order `2^K`, `K` from `ECFFT_TARGET`, default
-//!   26), print the `EcfftRaw` constant to pin in `src/fields.rs`, and build a `2^20` domain from it.
+//!   `y^2 = x (x - 1) (x - lambda)`, `lambda = 1 - k^2`, with a point of order `2^K`, `K` from
+//!   `ECFFT_TARGET`, default 26), print the `EcfftRaw` constant to pin in `src/fields.rs`, and build a `2^20` domain from it.
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -173,9 +173,12 @@ fn search<const N: usize, P: MontParams<N>>() {
             sc.spawn(move || {
                 let mut k = 2 + w as u64;
                 while !done.load(Ordering::Relaxed) {
-                    if let Some(f) = try_lambda(MontFp::<N, P>::from_u64_const(k), target) {
+                    // `lambda = 1 - k^2` makes `1 - lambda` a square, so the 2-torsion point
+                    // `(1, 0)` is halvable on every curve tried (`1 - 0` is a square too).
+                    let kk = MontFp::<N, P>::from_u64_const(k);
+                    if let Some(f) = try_lambda(MontFp::<N, P>::ONE - kk * kk, target) {
                         let mut slot = found.lock().unwrap();
-                        let better = slot.as_ref().is_none_or(|prev| prev.lambda.to_canonical()[0] > k);
+                        let better = slot.is_none();
                         if better {
                             *slot = Some(f);
                         }
