@@ -328,4 +328,15 @@ theorem pubBits_bits (h : circuit.Holds input) : Bits input circuit.pubBits := b
 
 end Sound
 
+/-! ## The artifact -/
+
+/-- The bytes the prover loads (`dsig-v2/crates/dsig-circle-p256/circuits/bls_pairing.qcir`). -/
+def artifact : ByteArray := encode circuit
+
+#guard circuit.layers.map (fun l => (l.wires.length, l.checks.length)) == [(1, 7920)]
+#guard circuit.lgStride 0 == 13
+#guard decide circuit.WF
+#guard artifact.size == 3675868
+#guard fnv1a64 artifact == 7068768779047923521
+
 end Dsig.Sidecar.Bls.PairingCircuit
