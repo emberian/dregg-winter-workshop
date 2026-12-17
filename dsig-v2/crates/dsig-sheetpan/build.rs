@@ -10,6 +10,7 @@ fn main() {
         &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../lean"),
         "Dsig/Sheetpan/KeyWeightC.lean",
         &[
+            ("sp_small", "uint64_t %(uint64_t)"),
             ("sp_draws", "uint64_t %(uint64_t,uint64_t)"),
             ("sp_weight", "uint64_t %(uint64_t,uint64_t)"),
             ("sp_correction", "uint64_t %(uint64_t,uint64_t)"),

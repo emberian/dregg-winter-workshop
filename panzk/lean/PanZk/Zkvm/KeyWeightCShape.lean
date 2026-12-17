@@ -73,14 +73,17 @@ theorem foldr_max_map_recs {α : Type} (w : UInt64 → UInt64) (c o size : UInt6
       ((List.range (w c).toNat).map fun k => G (f (w o + size * UInt64.ofNat k))).foldr max 0 := by
   simp [recs, List.map_map, Function.comp_def]
 
-theorem maxOuter_eq (hs : KeySmall env.w) : (maxOuter (Model env)).toNat = (decKey env.w).maxOuter := by
+/-- `maxOuter_eq` from the lane bounds alone. -/
+theorem maxOuter_eq' (hw : ∀ r ∈ (decKey env.w).words, r.region.laneVars < 32 ∧ r.minRowVars < 32)
+    (he : ∀ r ∈ (decKey env.w).exts, r.laneVars < 32 ∧ r.minRowVars < 32) :
+    (maxOuter (Model env)).toNat = (decKey env.w).maxOuter := by
   unfold maxOuter Key.maxOuter
   simp only [rd_eq]
   rw [max_toNat, loop_max _ _ (fun k => (decWRegion env.w (env.w 4 + 6 * UInt64.ofNat k)).outerVars),
     loop_max _ _ (fun k => (decRegion env.w (env.w 6 + 10 * UInt64.ofNat k)).outerVars)]
   · simp only [decKey, foldr_max_map_recs, UInt64.toNat_zero, Nat.zero_max]
   · intro k hk
-    obtain ⟨-, hlv, -, hmr⟩ := hs.exts _ (by simp only [decKey]; exact mem_recs.2 ⟨k, hk, rfl⟩)
+    obtain ⟨hlv, hmr⟩ := he _ (by simp only [decKey]; exact mem_recs.2 ⟨k, hk, rfl⟩)
     have hrv : (decRegion env.w (env.w 6 + 10 * UInt64.ofNat k)).rowVars ≤ 64 := by
       unfold Dsig.Sheetpan.Region.rowVars
       have := ceilLog2_le (decRegion env.w (env.w 6 + 10 * UInt64.ofNat k)).rows.length
@@ -90,7 +93,7 @@ theorem maxOuter_eq (hs : KeySmall env.w) : (maxOuter (Model env)).toNat = (decK
     rw [add_toNat (by rw [eRowVars_eq]; omega), eRowVars_eq]
     rfl
   · intro k hk
-    obtain ⟨-, -, hlv, hmr⟩ := hs.words _ (by simp only [decKey]; exact mem_recs.2 ⟨k, hk, rfl⟩)
+    obtain ⟨hlv, hmr⟩ := hw _ (by simp only [decKey]; exact mem_recs.2 ⟨k, hk, rfl⟩)
     have hrv : (decWRegion env.w (env.w 4 + 6 * UInt64.ofNat k)).rowVars ≤ 64 := by
       unfold WordRegion.rowVars
       have := ceilLog2_le (decWRegion env.w (env.w 4 + 6 * UInt64.ofNat k)).region.rows.length
@@ -102,6 +105,10 @@ theorem maxOuter_eq (hs : KeySmall env.w) : (maxOuter (Model env)).toNat = (decK
     have hlv' : (env.w (env.w 4 + 6 * UInt64.ofNat k + 1)).toNat < 32 := hlv
     rw [add_toNat (by rw [e6]; omega), e6]
     rfl
+
+theorem maxOuter_eq (hs : KeySmall env.w) : (maxOuter (Model env)).toNat = (decKey env.w).maxOuter :=
+  maxOuter_eq' (fun r h => ⟨(hs.words r h).2.2.1, (hs.words r h).2.2.2⟩)
+    (fun r h => ⟨(hs.exts r h).2.1, (hs.exts r h).2.2.2⟩)
 
 theorem maxSlot_eq : (maxSlot (Model env)).toNat = (decKey env.w).maxSlot := by
   unfold maxSlot Key.maxSlot

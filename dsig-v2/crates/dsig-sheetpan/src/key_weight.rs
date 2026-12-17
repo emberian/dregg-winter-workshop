@@ -16,6 +16,7 @@ use dsig_slab::Layout;
 use std::sync::OnceLock;
 
 unsafe extern "C" {
+    fn sp_small(cx: u64) -> u64;
     fn sp_draws(cx: u64, nq: u64) -> u64;
     fn sp_weight(cx: u64, nq: u64) -> u64;
     fn sp_correction(cx: u64, nq: u64) -> u64;
@@ -224,10 +225,15 @@ pub(crate) fn evaluate(arena: &mut Arena, key: &[u64], coords: &[E], ladders: La
     let cx = arena as *mut Arena as usize as u64;
     // SAFETY: the compiled code reaches the arena only through the operations above, each
     // given `cx`; `arena` is not otherwise used until the calls return.
-    let (ok, c, w) = unsafe { (sp_draws(cx, nq), sp_correction(cx, nq), sp_weight(cx, nq)) };
-    if ok != 1 {
+    // `PanZk.Zkvm.KeyWeightCMain.compiled_eq` makes the two exports `KeyWeight`'s for keys
+    // `sp_small` admits (`KeyWeightCSmall.small_sound`) whose draws are `nq`.
+    if unsafe { sp_small(cx) } != 1 {
+        return Err("the key is outside the bounds the compiled weight is proved under".into());
+    }
+    if unsafe { sp_draws(cx, nq) } != 1 {
         return Err("the query draws a different number of coordinates".into());
     }
+    let (c, w) = unsafe { (sp_correction(cx, nq), sp_weight(cx, nq)) };
     Ok([arena.get(c), arena.get(w)])
 }
 
