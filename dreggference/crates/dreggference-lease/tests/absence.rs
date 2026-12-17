@@ -77,7 +77,8 @@ fn rehearse_missing_devices() {
     ];
     let mut online = laptop.to_vec();
     online.push("submit");
-    let cases: [(&str, Role, bool, Option<bool>, &[&str], &str); 7] = [
+    type Case<'a> = (&'a str, Role, bool, Option<bool>, &'a [&'a str], &'a str);
+    let cases: [Case<'_>; 7] = [
         (
             "worker before selection",
             Worker,
