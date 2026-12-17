@@ -7,7 +7,8 @@
 //! * static entries `V_j[out] += coeff * V_{j+1}[left] * V_{j+1}[right]`,
 //! * zero checks `sum coeff * V_{j+1}[left] * V_{j+1}[right]`, each with a global index `k`, folded
 //!   into two accumulator wires `o1`, `o2` of `V_j` with weights `z1^k`, `z2^k` drawn after the
-//!   commitment (`(0, 1)` at layer 0, `(1, 2)` above it, relayed down by `one * acc` entries),
+//!   commitment (`(0, 1)` at layer 0, `(1, 2)` above it, relayed down by `one * acc` entries;
+//!   a depth-1 template has only layer 0's, and its checks read the input directly),
 //!
 //! The circuit holds iff `V_0 = 0` for random `z1, z2`, which except with probability
 //! `num_checks / |F|` per accumulator means every check vanishes. Wire 0 of every intermediate
@@ -502,8 +503,12 @@ impl<B: PrimeField> TemplateBuilder<B> {
                 static_entries[l].push(QuadEntry { out: 2, left: one_below, right: 2, coeff: B::ONE });
             }
         }
-        static_entries[0].push(QuadEntry { out: 0, left: 0, right: 1, coeff: B::ONE });
-        static_entries[0].push(QuadEntry { out: 1, left: 0, right: 2, coeff: B::ONE });
+        // Layer 0's accumulators relay those of layer 1, which exist only when layer 1 is not the
+        // input: at depth 1 the checks are over the input, whose wires 1 and 2 are copy slots.
+        if depth > 1 {
+            static_entries[0].push(QuadEntry { out: 0, left: 0, right: 1, coeff: B::ONE });
+            static_entries[0].push(QuadEntry { out: 1, left: 0, right: 2, coeff: B::ONE });
+        }
         Self {
             depth,
             log_input,

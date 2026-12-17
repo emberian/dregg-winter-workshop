@@ -356,6 +356,31 @@ mod tests {
         committee().into_iter().filter(|&(_, b)| b).map(|(k, _)| k).collect()
     }
 
+    /// Every zero check of both loaded circuits (one layer, every check over the input) vanishes
+    /// on the Lean-emitted witnesses, and the compiled one-copy template's output layer (its two
+    /// accumulators) is zero on them.
+    #[test]
+    fn bls_loaded_checks_vanish_and_the_compiled_template_agrees() {
+        use crate::qcir::{QCircuit, tests::failing_checks};
+        use crate::template::{build_z_powers, eval_all, make_layer_views};
+        for (name, qcir, wit) in [("key", BLS_KEY_QCIR, KEYS8_WIT), ("pairing", BLS_PAIRING_QCIR, PAIRING_WIT)] {
+            let c = QCircuit::<FpBls381>::from_bytes(qcir).unwrap();
+            assert_eq!(c.depth(), 1, "{name}");
+            let copies = parse_witnesses(wit, c.in_size).unwrap();
+            let tmpl = c.compile();
+            let (z1, z2) = build_z_powers(tmpl.num_checks(), FpBls381::from_u64(7), FpBls381::from_u64(11));
+            let views = make_layer_views(&tmpl, &z1, &z2);
+            for (i, slots) in copies.iter().enumerate() {
+                let mut input = vec![ZERO; 1 << c.log_block()];
+                input[0] = ONE;
+                input[1..c.in_size].copy_from_slice(slots);
+                assert_eq!(failing_checks(&c, &input), Vec::<(usize, usize)>::new(), "{name} copy {i}");
+                let out = eval_all(&views, input).remove(0);
+                assert!(out.iter().all(|v| PrimeField::is_zero(*v)), "{name} copy {i}: {out:?}");
+            }
+        }
+    }
+
     /// The pairing proof on the Sepolia aggregate: its public bits are the signature, blst's hash
     /// of the signing root and blst's aggregate of the 462 participants; another `H` does not
     /// verify; a changed committed slot stops the prover.
