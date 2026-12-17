@@ -883,14 +883,10 @@ pub struct ActionBounds {
 
 impl ActionBounds {
     fn bytes(&self) -> Vec<u8> {
-        words_bytes(&[
-            u64::from(self.cap_slot),
-            self.target.0,
-            self.target.1,
-            u64::from(self.op_bit),
-            self.asset,
-            self.max_spend,
-        ])
+        let mut v = words_bytes(&[u64::from(self.cap_slot)]);
+        v.extend_from_slice(&self.target.bytes());
+        v.extend_from_slice(&words_bytes(&[u64::from(self.op_bit), self.asset, self.max_spend]));
+        v
     }
 }
 
@@ -921,7 +917,7 @@ pub struct AgentPendingForm {
 
 impl AgentPendingForm {
     pub fn target(&self) -> Target {
-        (self.bushel_id, self.instance_id)
+        Target::index(self.bushel_id, self.instance_id)
     }
 
     /// The commitment of the call: its id and its spec.

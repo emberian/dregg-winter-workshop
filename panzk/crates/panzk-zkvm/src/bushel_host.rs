@@ -121,7 +121,21 @@ pub use pay_vault::{
     principal_account,
 };
 
-pub use dregg_authmesh::{BushelId, Digest50, InstanceId, PrincipalId};
+pub use dregg_authmesh::{BushelId, Digest50, ObjectName, PrincipalId};
+
+/// A host's compact instance index. To Authmesh the cell is the object named by the index,
+/// zero-extended ([`cell_target`], [`ObjectName::index`]).
+pub type InstanceId = u64;
+
+/// The Authmesh object of the host cell `(bushel, instance)`.
+pub const fn cell_target(bushel: BushelId, instance: InstanceId) -> Target {
+    Target::index(bushel, instance)
+}
+
+/// The host cell an Authmesh object is, when its name is a compact index.
+pub fn target_cell(target: Target) -> Option<CellId> {
+    target.instance.as_index().map(|i| (target.bushel, i))
+}
 
 /// The id of `MetaBushel`, the bushel whose instances are bushels.
 pub const META_BUSHEL_ID: BushelId = 0;
@@ -2018,7 +2032,7 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
         self.tabs.contains_key(&key)
             || self.class_instances.contains_key(&key)
             || self.peer_cohorts.contains_key(&key)
-            || self.agents.contains(key)
+            || self.agents.contains(cell_target(bushel_id, instance_id))
     }
 
     /// This host as the host of deployment `host_id`. Tags it took before were made for the id
@@ -2485,7 +2499,7 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
             Freshness::Stale { lag_eras } => Some(lag_eras),
             Freshness::Expired => return Err(AuthFailure::AnchorExpired),
         };
-        let target = (call.bushel_id, call.instance_id);
+        let target = cell_target(call.bushel_id, call.instance_id);
         let presentation = dregg_authmesh::Presentation {
             caller: call.caller,
             root: call.root,
@@ -2558,7 +2572,7 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
         if b != META_BUSHEL_ID && self.frozen_cell(b, i) {
             return refuse(self, ctx.caller(), era, Refusal::Migration(MigrationRefusal::Frozen));
         }
-        let target = (b, i);
+        let target = cell_target(b, i);
         let used_discharges = ctx.used_discharge_keys(target);
         let all_discharges_used = used_discharges.len() == ctx.discharges().len();
         // Reject any accepted call carrying an unused or other-subject discharge token BEFORE
@@ -2604,7 +2618,7 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
                     Some(Refusal::Auth(AuthFailure::UnknownTarget))
                 } else if self.classes.contains_key(&i) {
                     Some(Refusal::Register(RegisterRefusal::IdTaken))
-                } else if ctx.acts_for_self((META_BUSHEL_ID, i), META_UPGRADE_BIT) != genesis.controller {
+                } else if ctx.acts_for_self(cell_target(META_BUSHEL_ID, i), META_UPGRADE_BIT) != genesis.controller {
                     Some(Refusal::Register(RegisterRefusal::NotController))
                 } else if genesis.vk != table_digest(&genesis.method_table) {
                     Some(Refusal::Register(RegisterRefusal::VkNotTableDigest))
@@ -2632,7 +2646,7 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
                 let Some((ms, _)) = self.classes.get(&i).filter(|_| b == META_BUSHEL_ID) else {
                     return refuse(self, ctx.caller(), era, Refusal::Auth(AuthFailure::UnknownTarget));
                 };
-                match meta_step_on(&self.floor, (META_BUSHEL_ID, i), &ctx, ms, op) {
+                match meta_step_on(&self.floor, cell_target(META_BUSHEL_ID, i), &ctx, ms, op) {
                     StepOutcome::Refused(r) => refuse(self, ctx.caller(), era, Refusal::Meta(r)),
                     StepOutcome::Accepted(ms2) => {
                         if matches!(op, MetaOp::UpgradeVk { .. } | MetaOp::RatchetOptimize { .. })
@@ -2660,7 +2674,7 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
                 {
                     return refuse(self, ctx.caller(), era, Refusal::Auth(AuthFailure::UnknownTarget));
                 }
-                if ctx.acts_for_self((b, i), TAB_ROLL_BIT) != p.payer || p.budget >= 1 << 63 {
+                if ctx.acts_for_self(cell_target(b, i), TAB_ROLL_BIT) != p.payer || p.budget >= 1 << 63 {
                     return refuse(self, ctx.caller(), era, Refusal::Tab(TabRefusal::UnauthorizedCaller));
                 }
                 if !self.genesis_admits(b, i, None, &identity::tab_init_commit(p)) {
@@ -2715,18 +2729,18 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
                 let tab_opt = self.tabs.get(&(b, i)).copied();
                 let is_known_cell = tab_opt.is_some()
                     || self.class_instances.contains_key(&(b, i))
-                    || self.agents.contains((b, i));
+                    || self.agents.contains(cell_target(b, i));
                 if !is_known_cell {
                     return refuse(self, ctx.caller(), era, Refusal::Auth(AuthFailure::UnknownTarget));
                 }
-                let acting = ctx.acts_for_self((b, i), META_MIGRATE_BIT);
+                let acting = ctx.acts_for_self(cell_target(b, i), META_MIGRATE_BIT);
                 let authorized = acting == ms.controller || tab_opt.is_some_and(|(ts, _)| acting == ts.payer);
                 if !authorized {
                     return refuse(self, ctx.caller(), era, Refusal::Meta(MetaRefusal::UnauthorizedCaller));
                 }
                 // CellSnapshot cannot carry live agent reservations or PayWord state.
                 // Keep those cells local until the target can restore the complete state.
-                if self.agents.contains((b, i)) || self.paywords.contains_key(&(b, i)) {
+                if self.agents.contains(cell_target(b, i)) || self.paywords.contains_key(&(b, i)) {
                     return refuse(self, ctx.caller(), era, Refusal::Migration(MigrationRefusal::SnapshotMismatch));
                 }
                 if seq == u64::MAX || self.anchor_epoch(b, i) == u64::MAX {
@@ -2752,11 +2766,11 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
                 let tab_opt = self.tabs.get(&(b, i)).copied();
                 let is_known_cell = tab_opt.is_some()
                     || self.class_instances.contains_key(&(b, i))
-                    || self.agents.contains((b, i));
+                    || self.agents.contains(cell_target(b, i));
                 if !is_known_cell {
                     return refuse(self, ctx.caller(), era, Refusal::Auth(AuthFailure::UnknownTarget));
                 }
-                let acting = ctx.acts_for_self((b, i), META_MIGRATE_BIT);
+                let acting = ctx.acts_for_self(cell_target(b, i), META_MIGRATE_BIT);
                 let authorized = acting == ms.controller || tab_opt.is_some_and(|(ts, _)| acting == ts.payer);
                 if !authorized {
                     return refuse(self, ctx.caller(), era, Refusal::Meta(MetaRefusal::UnauthorizedCaller));
@@ -2785,7 +2799,7 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
                 if self.holds.contains_key(&(b, i)) {
                     return refuse(self, ctx.caller(), era, Refusal::OffSpine(OffSpineRefusal::HeldOffSpine));
                 }
-                if ctx.acts_for_self((b, i), TAB_ROLL_BIT) != ts.payer {
+                if ctx.acts_for_self(cell_target(b, i), TAB_ROLL_BIT) != ts.payer {
                     return refuse(self, ctx.caller(), era, Refusal::Tab(TabRefusal::UnauthorizedCaller));
                 }
                 if ts.closed != 0 {
@@ -2852,7 +2866,7 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
                 if self.holds.contains_key(&(b, i)) && !matches!(op, TabOp::Expire) {
                     return refuse(self, ctx.caller(), era, Refusal::OffSpine(OffSpineRefusal::HeldOffSpine));
                 }
-                let outcome = self.checked_tab_step_on((b, i), &ctx, &ts, op)?;
+                let outcome = self.checked_tab_step_on(cell_target(b, i), &ctx, &ts, op)?;
                 match outcome {
                     StepOutcome::Refused(r) => refuse(self, ctx.caller(), era, Refusal::Tab(r)),
                     StepOutcome::Accepted((s2, deltas)) => {
@@ -3022,7 +3036,7 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
         let synth_grant = AuthGrant {
             root: ts.payer,
             holder: anchor.worker,
-            scope: GrantScope::Object(b, i),
+            scope: GrantScope::on(cell_target(b, i)),
             ops_mask: 1u64 << TAB_SETTLE_BIT,
             offset: ts.settled,
             cap: payout,
@@ -3030,11 +3044,11 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
             caveats: Vec::new(),
         };
         // `new_settled` fits a word and the grant never expires, so the context exists.
-        let Some(synth_ctx) = AuthCtx::of_grant(synth_grant, (b, i), self.anchor.root_era) else {
+        let Some(synth_ctx) = AuthCtx::of_grant(synth_grant, cell_target(b, i), self.anchor.root_era) else {
             return Ok(Err(Refusal::Payword(PaywordRefusal::BudgetExceeded)));
         };
         let op = TabOp::Settle { tick: new_settled };
-        match self.checked_tab_step_on((b, i), &synth_ctx, &ts, &op)? {
+        match self.checked_tab_step_on(cell_target(b, i), &synth_ctx, &ts, &op)? {
             StepOutcome::Refused(r) => Ok(Err(Refusal::Tab(r))),
             StepOutcome::Accepted((s2, deltas)) => {
                 let commit = state_commit(b, i, seq, &self.tab_commit_bytes(b, i, &ts));
@@ -3493,10 +3507,10 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
         if tab_needs_anchor(&ctx, &ts, op) {
             return Ok(Err((commit, Refusal::OffSpine(OffSpineRefusal::NeedsAnchor))));
         }
-        match self.checked_tab_step_on((b, i), &ctx, &ts, op)? {
+        match self.checked_tab_step_on(cell_target(b, i), &ctx, &ts, op)? {
             StepOutcome::Refused(r) => Ok(Err((commit, Refusal::Tab(r)))),
             StepOutcome::Accepted((s2, deltas)) => {
-                if !ctx.all_discharges_used((b, i)) {
+                if !ctx.all_discharges_used(cell_target(b, i)) {
                     return Ok(Err((commit, Refusal::Auth(AuthFailure::UnusedOrForeignDischarge))));
                 }
                 let receipt = AcceptedReceipt {
@@ -4224,7 +4238,7 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
             if tab_needs_anchor(&ctx, &ts, op) {
                 return Ok(self.refused(b, i, commit, caller, Refusal::OffSpine(OffSpineRefusal::NeedsAnchor)));
             }
-            match self.checked_tab_step_on((b, i), &ctx, &ts, op)? {
+            match self.checked_tab_step_on(cell_target(b, i), &ctx, &ts, op)? {
                 StepOutcome::Refused(r) => { return Ok(self.refused(b, i, commit, caller, Refusal::Tab(r)));
                 }
                 StepOutcome::Accepted((s2, ds)) => {
@@ -4273,7 +4287,7 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
             .get(&(bushel_id, instance_id))
             .map(|&(state, seq)| (state, seq, self.holds.contains_key(&(bushel_id, instance_id))));
         let class_instance = self.class_instances.get(&(bushel_id, instance_id)).copied();
-        if tab.is_none() && class_instance.is_none() && !self.agents.contains((bushel_id, instance_id)) {
+        if tab.is_none() && class_instance.is_none() && !self.agents.contains(cell_target(bushel_id, instance_id)) {
             return None;
         }
         Some(CellSnapshot {
@@ -5666,7 +5680,7 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
         };
         let reason = if !window_passed {
             Some(OffSpineRefusal::ChallengeOpen)
-        } else if owner != Some(ctx.acts_for_self((b, i), PEER_EXIT_BIT)) {
+        } else if owner != Some(ctx.acts_for_self(cell_target(b, i), PEER_EXIT_BIT)) {
             Some(OffSpineRefusal::CellNotOwned)
         } else if exited {
             Some(OffSpineRefusal::CellExited)
@@ -5680,10 +5694,10 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
         if let Some(reason) = reason {
             return Ok(self.refused(b, i, commit, caller, Refusal::OffSpine(reason)));
         }
-        if !ctx.all_discharges_used((b, i)) {
+        if !ctx.all_discharges_used(cell_target(b, i)) {
             return Ok(self.refused(b, i, commit, caller, Refusal::Auth(AuthFailure::UnusedOrForeignDischarge)));
         }
-        let used_discharges = ctx.used_discharge_keys((b, i));
+        let used_discharges = ctx.used_discharge_keys(cell_target(b, i));
         let Some(hold) = self.peer_cohorts.get_mut(&(b, i)) else {
             return Ok(self.refused(b, i, commit, caller, Refusal::OffSpine(OffSpineRefusal::NotHeld)));
         };

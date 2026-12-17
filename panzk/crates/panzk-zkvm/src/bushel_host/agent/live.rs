@@ -40,7 +40,7 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
         instance: InstanceId,
         id: &Digest50,
     ) -> Option<AgentCallStatus> {
-        let slot = self.agents.slots.get(&(bushel, instance))?;
+        let slot = self.agents.slots.get(&cell_target(bushel, instance))?;
         let form = slot.pending_holes.get(id)?;
         let handler = slot.handlers.get(id).copied();
         let spent = slot.boundary.spent;
@@ -109,7 +109,8 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
         bushel: BushelId,
         proposed: &[MethodEntry],
     ) -> Option<(InstanceId, Digest50, MethodEntry)> {
-        for (&(_, instance), slot) in self.agents.slots.range((bushel, 0)..=(bushel, u64::MAX)) {
+        for (&target, slot) in self.agents.slots.range(cell_target(bushel, 0)..=Target::new(bushel, dregg_authmesh::ObjectName([u8::MAX; dregg_authmesh::OBJECT_NAME_LEN]))) {
+            let Some((_, instance)) = target_cell(target) else { continue };
             for (&id, method) in &slot.handlers {
                 let form = &slot.pending_holes[&id];
                 if form
@@ -133,7 +134,7 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
         id: &Digest50,
         evidence: &ToolEvidence,
     ) -> Result<Digest50, HostError> {
-        let target = (bushel, instance);
+        let target = cell_target(bushel, instance);
         let Some(form) = self.agent_pending_hole(bushel, instance, id) else {
             return no("agent is not suspended");
         };
@@ -167,7 +168,7 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
         instance: InstanceId,
         id: &Digest50,
     ) -> Option<&ToolEvidence> {
-        self.agents.slots.get(&(bushel, instance))?.parked.get(id).map(ParkedAnswer::evidence)
+        self.agents.slots.get(&cell_target(bushel, instance))?.parked.get(id).map(ParkedAnswer::evidence)
     }
 
     /// Deliver the retained reply through the ordinary authorization path.

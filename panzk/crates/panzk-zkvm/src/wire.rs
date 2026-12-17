@@ -92,6 +92,11 @@ impl WireWriter {
         }
     }
 
+    /// An Authmesh object: its bushel word, then its 50-byte name.
+    pub fn target(&mut self, target: &dregg_authmesh::Target) {
+        self.raw(&target.bytes());
+    }
+
     pub fn finish(self) -> Vec<u8> {
         self.bytes
     }
@@ -118,6 +123,12 @@ impl<'a> WireReader<'a> {
 
     pub fn arr<const N: usize>(&mut self) -> Result<[u8; N], WireError> {
         Ok(self.take(N)?.try_into().expect("slice has array length"))
+    }
+
+    /// The bytes of [`WireWriter::target`].
+    pub fn target(&mut self) -> Result<dregg_authmesh::Target, WireError> {
+        let bushel = self.u64()?;
+        Ok(dregg_authmesh::Target::new(bushel, dregg_authmesh::ObjectName(self.arr()?)))
     }
 
     pub fn u8(&mut self) -> Result<u8, WireError> {

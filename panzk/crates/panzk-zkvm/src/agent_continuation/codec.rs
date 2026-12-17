@@ -413,7 +413,7 @@ impl AgentPendingForm {
                 }
                 put_blob(&mut w, &key)?;
                 w.u32(b.cap_slot);
-                w.words(&[b.target.0, b.target.1]);
+                w.target(&b.target);
                 w.u32(b.op_bit);
                 w.u64(b.asset);
                 w.u64(b.max_spend);
@@ -461,7 +461,7 @@ impl AgentPendingForm {
         let (membrane_vk, bounds) = if r.flag()? {
             let vk = ResidualCircuitVk::from_wire_bytes(r.blob(MAX_WIRE_BYTES)?)?;
             let b = ActionBounds {
-                cap_slot: r.u32()?, target: (r.u64()?, r.u64()?), op_bit: r.u32()?,
+                cap_slot: r.u32()?, target: r.target()?, op_bit: r.u32()?,
                 asset: r.u64()?, max_spend: r.u64()?,
             };
             (Some(vk), Some(b))

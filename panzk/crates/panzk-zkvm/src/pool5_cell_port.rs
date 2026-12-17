@@ -1185,7 +1185,7 @@ impl UnifiedPool5CellLedger {
                 "AuthorizedCellTurn fields do not match Pool5CellValuePort",
             ));
         }
-        if authorized_turn.umem_transition.target() != port.cell_id
+        if authorized_turn.umem_transition.target() != crate::bushel_host::cell_target(port.cell_id.0, port.cell_id.1)
             || authorized_turn.umem_transition.pre_root() != port.pre_state_commit
             || authorized_turn.umem_transition.post_root() != port.post_state_commit
         {

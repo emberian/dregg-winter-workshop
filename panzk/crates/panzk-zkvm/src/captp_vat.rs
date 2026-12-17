@@ -400,8 +400,7 @@ fn swiss_cap_bus_payload(
         &[
             &host_vat.to_le_bytes(),
             &cell_id.to_le_bytes(),
-            &target.0.to_le_bytes(),
-            &target.1.to_le_bytes(),
+            &target.bytes(),
             &scope_bytes,
             &grant_bytes,
             swiss_hash,
