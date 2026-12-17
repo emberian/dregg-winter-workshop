@@ -173,9 +173,9 @@ theorem bpfExecute_of_path (invoke : Svm.Invoker) (env : Svm.ExecEnv) {elf : Byt
       sr.preLens B' = (.ok (), t')) :
     Svm.bpfExecute invoke env t instr cu ⟨rc.loaded, rc.loaded.toProgram env.features⟩ false =
       ⟨t', cu - Svm.heapCost env.heapSize - N, .ok ()⟩ := by
-  refine bpfExecute_of_runWith invoke env rc (keyRel_memLog rc.progRel.vas env.features invoke)
-    ok input regions small cu N hcu heap heapMax budget size (fun r2 => ?_) back
-  obtain ⟨out, k, hk, r0, left, hsz, hbytes⟩ := run r2
+  refine (bpfExecute_of_runWith invoke env rc (keyRel_memLog rc.progRel.vas env.features invoke)
+    ok input regions small cu N hcu heap heapMax budget 0 size ?_ (fun _ => back)).trans (ite_eq_left rfl)
+  obtain ⟨out, k, hk, r0, left, hsz, hbytes⟩ := run _
   refine ⟨out, k + 0, runFuel_memLogRel ?_ (hk 0), r0, cu_sub (by omega) (by omega) left,
     ba_ext hsz (fun i hi => hbytes i (by omega))⟩
   unfold StackLow

@@ -17,6 +17,15 @@ trjitt's program is a run of the program `Svm.Elf.load` and
 the TransferChecked path) carries the same image and program
 (`RuntimeCertificate.same`), since loading and verifying are functions.
 
+The certificate covers the sBPF versions whose programs start with r10 at
+the top of the first stack frame (`manualStackFrameBump` false in both
+models): v0 and v3. They differ in where the read-only image sits: at
+`0x100000000 + k` in region 1 for v0, at address 0 in region 0 for v3
+(`lowerRodataVaddr`), which `rodataB` checks against `roVaddr` and `roBase`.
+At v1 and v2 the runtime starts r10 at the top of its whole 256 KiB stack
+and trjitt's harness at the top of its own shorter one, so `StateRel` does
+not hold at the start and `certifyRuntime` refuses them.
+
 `certifyRuntime` builds one; `solana-lift-replay` runs it on the pinned
 `spl_token.so`. With every feature active except the pending
 `virtual_address_space_adjustments`, every field of `ProgRel` and all 12,826
@@ -26,11 +35,22 @@ slots agree.
 namespace SolanaLift.Refine
 open Trjitt
 
+/-- Where trjitt's start state (`MainnetBench.scenarioVm`) maps the read-only
+    image: address 0 when the version lowers it, else the address the ELF gives. -/
+def roVaddr (img : Sbpf.LoadedElf) : UInt64 :=
+  if img.version.lowerRodataVaddr then 0 else img.rodataVaddr
+
+/-- The first address of the runtime's read-only region: region 0 when the
+    version lowers it, else region 1. -/
+def roBase (img : Sbpf.LoadedElf) : Nat :=
+  if img.version.lowerRodataVaddr then 0 else 0x100000000
+
 /-- trjitt's read-only region is a window of the runtime's: it starts at or after
-    0x100000000, ends inside `rodataSz`, and holds the same bytes. -/
+    the runtime region's first address, ends inside `rodataSz`, and holds the
+    same bytes. -/
 def rodataB (img : Sbpf.LoadedElf) (l : Svm.Elf.Loaded) : Bool :=
-  let k := img.rodataVaddr.toNat - 0x100000000
-  decide (0x100000000 ≤ img.rodataVaddr.toNat) && decide (k + img.rodata.size ≤ l.rodataSz) &&
+  let k := (roVaddr img).toNat - roBase img
+  decide (roBase img ≤ (roVaddr img).toNat) && decide (k + img.rodata.size ≤ l.rodataSz) &&
     decide (l.rodataSz ≤ l.image.size) && decide (l.rodataSz ≤ 2 ^ 32) &&
     (List.range img.rodata.size).all fun i => img.rodata.get! i == l.image.get! (k + i)
 
@@ -38,7 +58,8 @@ structure RuntimeCertificate (f : Svm.FeatureSet) (elf : ByteArray) where
   image : Sbpf.LoadedElf
   prog : Sbpf.VerifiedProgram
   parsed : Sbpf.parseElf elf = .ok image
-  version : image.version = .v0
+  /-- v0 or v3: the runtime starts r10 at the top of the first frame. -/
+  version : image.version.manualStackFrameBump = false
   verified : Sbpf.verifyProgramWithConfig image.version image.text image.entryPc
     (Sbpf.AgaveConfig.forElf image) = .ok prog
   loaded : Svm.Elf.Loaded
@@ -80,7 +101,7 @@ def certifyRuntime (f : Svm.FeatureSet) (elf : ByteArray) :
   match hp : Sbpf.parseElf elf with
   | .error _ => throw "ELF relocation failed"
   | .ok image =>
-    if hver : image.version = .v0 then
+    if hver : image.version.manualStackFrameBump = false then
       match hvp : Sbpf.verifyProgramWithConfig image.version image.text image.entryPc
           (Sbpf.AgaveConfig.forElf image) with
       | .error _ => throw "sBPF verification failed"
@@ -95,6 +116,6 @@ def certifyRuntime (f : Svm.FeatureSet) (elf : ByteArray) :
               else throw "the Svm verifier rejects the loaded program"
             else throw "the two loaders' read-only images differ"
           else throw "the two loaders' programs are not related (ProgRel)"
-    else throw "unexpected sBPF version"
+    else throw "sBPF v1 and v2 (dynamic stack frames) start r10 where trjitt's harness does not"
 
 end SolanaLift.Refine
