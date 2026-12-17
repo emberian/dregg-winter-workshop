@@ -103,13 +103,12 @@ Take an accepted proof of `tabTurnBook` under its state entry: lanes satisfying 
 circuits (`hSat`), the entry's circuit satisfied (`hEntrySat`) with the root call enabled on
 region `0` (`hwe`, `hEntryReg`: pinned by the statement), status `0` (`hOk`: the statement's
 outcome), and the link facts (`hExec`, `hArena`, `hHash`, `hTable`, `hRoot`, `hEntryArena`: what
-the pointer links certify about one committed arena and sponge table; `hlen`: a sponge instance
-is twelve words). Let the public argument words be those of a verified call `tabArgs c o`
+the pointer links certify about one committed arena and sponge table). Let the public argument words be those of a verified call `tabArgs c o`
 (`hargs`). Then `Turn`: some escrow state opens `pre_root`; and from every escrow state `s` that
 opens `pre_root`, the state of `tabStep c s o` (unchanged when refused) opens `settled_root`, and
 the public outputs are `[0, dAsset, dDelta]` or `[reason, 0, 0]`; or two different eight-word
 blocks have one sponge digest. -/
-theorem tab_turn_sound (sponge : SpongeRel) (hlen : ∀ v, sponge v → v.length = 12) (obl : Bool)
+theorem tab_turn_sound (sponge : SpongeRel) (obl : Bool)
     (mem : Heap) (lanes : List (SemSrc × (Nat → BitVec 64)))
     (hSat : ∀ l ∈ lanes, l.1 ∈ tabTurnBook.srcs ∧ (compile l.1).circuit.Sat l.2 ∧ (compile l.1).FieldSat l.2)
     (hExec : ∀ l ∈ lanes, ∀ p ∈ (compile l.1).execPorts, (l.2 p.en).getLsbD 0 = true →
@@ -132,7 +131,7 @@ theorem tab_turn_sound (sponge : SpongeRel) (hlen : ∀ v, sponge v → v.length
     Turn (tabCellStep.sys sponge) (entryPreRoots.map we) (c, o) (entrySettledRoots.map we)
       ((stateEntryOuts tabTurnAbi obl).map we) := by
   obtain ⟨hC, hSettled, hOuts⟩ := (state_entry_contract tabTurnBook tabTurnAbi 0 obl tabTurnBook_anchors_ok sponge
-    (tabTurnContracts sponge) (tabTurnBook_regions sponge hlen) mem lanes hSat hExec hArena hHash hTable we
+    (tabTurnContracts sponge) (tabTurnBook_regions sponge) mem lanes hSat hExec hArena hHash hTable we
     hEntrySat hwe hRoot hEntryArena hEntryReg).1 hOk
   apply cellTurn_gives_turn tabCellStep sponge (c, o) tabCells_surj
   have hpre : (entryPreRoots.map we ++ (stateEntryArgs tabTurnAbi obl).map we).take 4 = entryPreRoots.map we := by
