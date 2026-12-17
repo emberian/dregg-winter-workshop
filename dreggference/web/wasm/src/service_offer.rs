@@ -52,3 +52,30 @@ pub unsafe extern "C" fn dw_verify_offer(ptr: *const u8, len: usize) -> i32 {
         Ok(signed.describe_json().into_bytes())
     })
 }
+
+/// `dw_escrow_code_hash(runtime, immutables)`: the code identity of an Ethereum inference escrow
+/// (`service_offer::escrow_masked_code_hash`), keccak256 of `runtime` with each immutable range
+/// zeroed. `immutables` is the ranges of the deployment's `escrowCode` as `start u32 LE ||
+/// length u32 LE` pairs; a range past the end of `runtime` is refused.
+///
+/// # Safety
+/// `ptr..ptr+len` must be readable linear memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dw_escrow_code_hash(ptr: *const u8, len: usize) -> i32 {
+    respond(unsafe { request(ptr, len) }, |req| {
+        let mut fields = Fields(req);
+        let runtime = fields.next()?;
+        let packed = fields.next()?;
+        fields.finish()?;
+        if packed.len() % 8 != 0 {
+            return Err("Unreadable immutable ranges".into());
+        }
+        let ranges: Vec<(u32, u32)> = packed
+            .chunks_exact(8)
+            .map(|c| (u32::from_le_bytes(c[..4].try_into().unwrap()), u32::from_le_bytes(c[4..].try_into().unwrap())))
+            .collect();
+        dreggference_wire::service_offer::escrow_masked_code_hash(runtime, &ranges)
+            .map(|h| h.to_vec())
+            .ok_or_else(|| "An immutable range lies outside the escrow code".into())
+    })
+}

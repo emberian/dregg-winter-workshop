@@ -68,9 +68,9 @@ export function mountEthService(root: HTMLElement, weights: string, plan: OrderP
         <p>The worker can collect earned groups after a disconnect. Check a saved deposit to reclaim the remainder
           after collection or expiry, about two hours after opening. Refunds require gas and go to the
           original payer. Use a wallet that can receive ETH directly from a contract.</p>
-        <details><summary>Worker, escrow and model pins</summary><dl>
-          <div><dt>Escrow</dt><dd>${service.pool}</dd></div>
-          <div><dt>Worker address</dt><dd>${service.worker}</dd></div>
+        <details><summary>Kernel and model pins</summary><dl>
+          <div><dt>Voucher kernel</dt><dd>${service.p12}</dd></div>
+          <div><dt>Escrow and worker address</dt><dd>Named by each operator's signed offer; the escrow's code and terms are checked before a deposit</dd></div>
           <div><dt>GGUF SHA-256</dt><dd>${service.model_sha256}</dd></div>
           <div><dt>Operator keys</dt><dd>Read from the Devnet registry for each signed offer</dd></div>
         </dl></details>

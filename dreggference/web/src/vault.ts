@@ -669,6 +669,22 @@ export class VaultWasm {
     return new TextDecoder().decode(out);
   }
 
+  /**
+   * The code identity of an Ethereum inference escrow (`service_offer::escrow_masked_code_hash`):
+   * keccak256 of its runtime with each immutable `[start, length]` range zeroed.
+   */
+  async escrowCodeHash(runtime: Uint8Array, immutables: readonly (readonly [number, number])[]): Promise<Uint8Array> {
+    const ranges = new Uint8Array(immutables.length * 8);
+    const view = new DataView(ranges.buffer);
+    immutables.forEach(([start, length], i) => {
+      view.setUint32(i * 8, start, true);
+      view.setUint32(i * 8 + 4, length, true);
+    });
+    const out = await this.call("dw_escrow_code_hash", [runtime, ranges]);
+    if (out.length !== 32) throw new Error("Unreadable escrow code hash.");
+    return out;
+  }
+
   async validateDescriptor(raw: Uint8Array): Promise<WalletDescriptor> {
     return descriptorFromFields(fieldsExactly(await this.call("dw_validate_descriptor", [raw]), 6, "Validated descriptor"));
   }

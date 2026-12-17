@@ -15,8 +15,10 @@ const served = servedOffer(await (await fetch("http://127.0.0.1:" + workerPort +
 const server = await createServer({ server: { host: "127.0.0.1", hmr: false }, optimizeDeps: { noDiscovery: true } });
 const service = ethService(served.describe, (await server.ssrLoadModule("/src/flows/service-pins.json")).default);
 // The payee the page takes from the offer the registry confirmed.
-const offer = { ...service, worker_owner: served.describe.worker_owner };
-const fixture = await anvilFixture(anvilPort, service);
+// The operator the page takes from the offer the registry confirmed: its escrow, worker and payee.
+const { pool: escrow, worker } = served.describe;
+const offer = { ...service, pool: escrow, worker, worker_owner: served.describe.worker_owner };
+const fixture = await anvilFixture(anvilPort, service, escrow);
 Object.assign((await server.ssrLoadModule("/src/flows/eth-service-pins.json")).default, fixture.deployment);
 const { connectEth, ethPayment, ethStatus } = await server.ssrLoadModule("/src/buyer/eth-payment.ts");
 const { selector } = await server.ssrLoadModule("/src/buyer/evm-lease.ts");
@@ -39,7 +41,7 @@ globalThis.window = { ethereum: { async request(req) {
   if (fault === "chain" && method === "eth_chainId") return "0x1";
   if (fault === "payer" && method === "eth_accounts") return [service.p12];
   if (fault === "kernel" && method === "eth_getCode" && params[0] === service.p12) return "0x00";
-  if (fault === "escrow" && method === "eth_getCode" && params[0] === service.pool) return "0x01";
+  if (fault === "escrow" && method === "eth_getCode" && params[0] === escrow) return "0x01";
   if (fault === "price" && method === "eth_call" && params[0].data === selector("weiPerTick()"))
     return "0x" + "0".repeat(63) + "1";
   if (fault === "preview" && method === "eth_call" && params[0].value) return "0x" + "b".repeat(64);
@@ -90,7 +92,7 @@ const voucher = Buffer.concat([Buffer.from("DTIK0001"), tag, prefix.subarray(32,
 const word = n => n.toString(16).padStart(64, "0");
 const data = selector("collect(bytes32,bytes)") + live.channel.slice(2) +
   word(64) + word(voucher.length) + voucher.toString("hex").padEnd(256, "0");
-const claim = await fixture.rpc("eth_sendTransaction", [{ from: service.worker, to: service.pool, data, chainId: "0x7a69" }]);
+const claim = await fixture.rpc("eth_sendTransaction", [{ from: worker, to: escrow, data, chainId: "0x7a69" }]);
 let receipt;
 for (let i = 0; i < 50 && !receipt; i++) {
   receipt = await fixture.rpc("eth_getTransactionReceipt", [claim]);

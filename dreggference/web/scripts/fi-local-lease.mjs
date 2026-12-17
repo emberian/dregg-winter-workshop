@@ -17,15 +17,19 @@ const hex = bytes => "0x" + Buffer.from(bytes).toString("hex");
 const word = x => BigInt(x).toString(16).padStart(64, "0");
 const fee = tx => BigInt(tx.gasUsed) * BigInt(tx.effectiveGasPrice);
 
-// Same source path and settings as row_effects.compile_control.
-function escrowInit() {
+// Same source path and settings as eth-deploy's escrow build. The creation code, and the
+// immutable byte ranges of the deployed code, sorted.
+function escrowBuild() {
   const cwd = mkdtempSync(join(tmpdir(), "fi-local-lease-"));
   try {
     mkdirSync(join(cwd, "src"));
     copyFileSync(join(web, "../evm/script/InferenceLease.sol"), join(cwd, "src/Experiment.sol"));
     execFileSync("forge", ["build", "--root", cwd, "--offline", "-j2", "--use", "0.8.30",
       "--via-ir", "--optimize", "--optimizer-runs", "10000", "--evm-version", "cancun", "--silent"], { cwd });
-    return JSON.parse(readFileSync(join(cwd, "out/Experiment.sol/InferenceLease.json"))).bytecode.object;
+    const out = JSON.parse(readFileSync(join(cwd, "out/Experiment.sol/InferenceLease.json")));
+    const immutables = Object.values(out.deployedBytecode.immutableReferences ?? {}).flat()
+      .map(({ start, length }) => [start, length]).sort((a, b) => a[0] - b[0]);
+    return { init: out.bytecode.object, immutables };
   } finally {
     rmSync(cwd, { recursive: true, force: true });
   }
@@ -41,22 +45,28 @@ export async function installLease({rpc,mined}) {
   const deploy=data=>rpc("eth_sendTransaction",{from,data,gas:"0x1000000"}).then(mined);
   const {service}=JSON.parse(readFileSync(join(web,"src/flows/eth-service-pins.json")));
   const p12=(await deploy(hex(readFileSync(join(web,"../evm/artifacts/Zku1SemVmVerifier.init.bin"))))).contractAddress;
+  const {init,immutables}=escrowBuild();
   // The escrow's workerOwner is the payee a verified offer names; the fixture operator's here.
-  const r=await deploy(escrowInit()+word(p12)+word(worker)+PAYEE+
+  const r=await deploy(init+word(p12)+word(worker)+PAYEE+
     service.model_sha256+word(service.unit_price));
   const escrow=r.contractAddress;
-  const runtime=await rpc("eth_getCode",escrow,"latest");
-  const code_hash=hex(keccak_256(Buffer.from(runtime.slice(2),"hex")));
-  Object.assign(service,{chain_id:31337,network:"ethereum-anvil",pool:escrow,worker,p12});
+  // The escrow code every operator's escrow has: its runtime with the immutables zeroed.
+  const runtime=Buffer.from((await rpc("eth_getCode",escrow,"latest")).slice(2),"hex");
+  for(const [start,length] of immutables)runtime.fill(0,start,start+length);
+  const escrow_code={masked_hash:hex(keccak_256(runtime)),immutables};
+  Object.assign(service,{chain_id:31337,network:"ethereum-anvil",p12});
   delete service.early_ticks;
-  return {pins:{service,code_hash},manifest:{chainId:31337,escrow,deploymentBlock:Number(r.blockNumber),deploymentHash:r.blockHash}};
+  return {pins:{service,escrow_code},operator:{pool:escrow,worker,worker_owner:PAYEE},
+    manifest:{chainId:31337,escrow,p12,escrowCode:{maskedRuntimeHash:escrow_code.masked_hash,immutables},
+      operators:[{escrow,worker,workerOwner:"0x"+PAYEE,weiPerTick:service.unit_price}],
+      deploymentBlock:Number(r.blockNumber),deploymentHash:r.blockHash}};
 }
 
 // This additional entry is confined to the temporary rehearsal directory.
 // Reuse the actual browser payment module and sealed IndexedDB storage. The
 // fixture supplies a separate ephemeral storage secret and, in place of a
-// verified worker offer, only the payee such an offer would name.
-export async function localBuyer(pins,outDir) {
+// verified worker offer, the escrow, worker and payee such an offer would name.
+export async function localBuyer(pins,outDir,operator) {
   await build({
     stdin:{contents:`
       import {ethPayment,ethStatus} from "./src/buyer/eth-payment";
@@ -67,7 +77,7 @@ export async function localBuyer(pins,outDir) {
       const orderId=crypto.randomUUID();
       const read=()=>ethStatus(storage,orderId,0,AbortSignal.timeout(30000));
       export async function open(address) {
-        const fund=ethPayment({provider:window.ethereum,address},storage,()=>true,undefined,{worker_owner:${JSON.stringify(PAYEE)}});
+        const fund=ethPayment({provider:window.ethereum,address},storage,()=>true,undefined,${JSON.stringify({...pins.service,...operator})});
         const {grant,prefix,signature}=await fund({orderId,offset:0,count:1,signal:AbortSignal.timeout(30000)});
         grant.fill(0); prefix.fill(0);
         const {tx,channel,lease,remainder,refund}=await read();

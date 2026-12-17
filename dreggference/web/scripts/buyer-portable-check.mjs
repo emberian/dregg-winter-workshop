@@ -74,7 +74,8 @@ async function open(page, site, create = false) {
   await page.goto(site + "/test");
   await page.evaluate(async pins => {
     const { mountBuyer } = await import("/src/buyer/console.ts");
-    const { ethDeployment } = await import("/src/buyer/eth-pins.ts");
+    // The installed Ethereum terms; the escrow and worker are the snapshot operator's.
+    const ethDeployment = (await import("/src/flows/eth-service-pins.json")).default;
     const service = { ...ethDeployment.service, network: "ethereum-anvil", chain_id: pins.chain_id,
       pool: pins.escrow, unit_price: String(pins.price_wei), worker_ed448_pk: pins.worker_ed448,
       worker_mldsa44_hash: pins.mldsa44_pin, ...pins.operator };

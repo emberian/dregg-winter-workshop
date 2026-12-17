@@ -56,7 +56,7 @@ const solana = siteSolana();
 const served = servedOffer(await offer(), solana);
 const ethereum = !!process.env.BUYER_ANVIL_PORT;
 const service = ethereum ? ethService(served.describe, pins) : pins;
-const anvil = ethereum ? await anvilFixture(Number(process.env.BUYER_ANVIL_PORT), service) : undefined;
+const anvil = ethereum ? await anvilFixture(Number(process.env.BUYER_ANVIL_PORT), service, served.describe.pool) : undefined;
 const path = ethereum ? "/eth/bonsai" : "/bonsai";
 const sockets = [path + "/control", path + "/compute"];
 assert.equal(served.describe.endpoint, origin.replace("https:", "wss:") + path, "offer.json session_url");

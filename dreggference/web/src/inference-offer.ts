@@ -22,8 +22,10 @@ export function offerPath(service: ServicePins) {
 /** Who is paid, as the operator's signed offer says and the registry confirms. */
 export type OperatorIdentity = Pick<VerifiedOffer,
   "operator" | "endpoint" | "worker_owner" | "worker_ed448_pk" | "worker_mldsa44_hash">;
+/** An Ethereum operator's own escrow and the worker address that signs its vouchers. */
+export type EthEscrow = { pool: string; worker: string };
 /** A service as one verified offer describes it: the buyer's terms and the operator. */
-export type Service = ServicePins & OperatorIdentity;
+export type Service = (typeof pins & OperatorIdentity) | (EthPins & EthEscrow & OperatorIdentity);
 
 export type ReadyOffer = Service & {
   available: true;
@@ -69,15 +71,16 @@ function fresh(stamp: unknown, now: number): stamp is number {
 }
 
 // The signed terms must be the ones this buyer pays on. The operator, its keys, endpoint and
-// payee come from the offer, which the registry has already confirmed.
+// payee, and on Ethereum its escrow and voucher signer, come from the offer, which the registry
+// has already confirmed; the payment checks that escrow's code and immutables before any deposit.
 function acceptsTerms(o: VerifiedOffer, s: ServicePins) {
   const common = o.model_sha256 === s.model_sha256 && o.asset === s.asset && o.unit_price === s.unit_price &&
     o.max_ticks === s.max_ticks && o.ticks_per_token === s.ticks_per_token;
   // A buyer built for admission at inclusion needs a worker that signs it; any other buyer waits
   // for the safe head whatever the worker allows.
   if ("chain_id" in s)
-    return common && o.settlement === "ethereum" && o.chain_id === s.chain_id && o.pool === s.pool &&
-      o.worker === s.worker && o.p12 === s.p12 && (s.early_ticks === undefined || o.early_ticks === s.early_ticks);
+    return common && o.settlement === "ethereum" && o.chain_id === s.chain_id && o.p12 === s.p12 &&
+      (s.early_ticks === undefined || o.early_ticks === s.early_ticks);
   return common && o.settlement === "solana-pool5" && o.pool === bytesToHex(POOL_ID);
 }
 
@@ -110,10 +113,14 @@ export async function report(data: JsonObject, service: ServicePins = pins, sign
   const checked = offer.issued_unix_s;
   if (!fresh(checked, now) || checked > observed) return stale;
   const { operator, endpoint, worker_owner, worker_ed448_pk, worker_mldsa44_hash } = offer;
+  const identity = { operator, endpoint, worker_owner, worker_ed448_pk, worker_mldsa44_hash };
+  const paid: Service = "chain_id" in service
+    ? { ...service, ...identity, pool: offer.pool, worker: offer.worker! }
+    : { ...service, ...identity };
   return {
     state: "ready", title: "Worker available", detail: "The buyer confirms availability again before funding.",
     observed: observed * 1000, expires: Math.min(checked * 1000 + ttl, offer.expires_unix_s * 1000),
-    offer: { ...service, operator, endpoint, worker_owner, worker_ed448_pk, worker_mldsa44_hash,
+    offer: { ...paid,
       available: true, status: "ready", observed_unix_s: observed, checked_unix_s: checked,
       expires_unix_s: offer.expires_unix_s, signed_offer: data.offer },
   };

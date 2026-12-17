@@ -11,7 +11,9 @@
 //! read the chain with read-only methods, check every CREATE, runtime and configuration, write
 //! `OUT_DIR/ethereum-deployment.json` and `OUT_DIR/inference-deployment.json`, and rewrite the
 //! `ethereum` section of a `dreggfi-network/1` description in place, and the browser buyer's
-//! `eth-service-pins.json` (the first operator's escrow, worker, kernel, price and code hash).
+//! `eth-service-pins.json` (the chain, the shared kernel, the first operator's price and the
+//! escrow code every operator's escrow must have; escrow, worker and payee come from each
+//! operator's signed offer).
 use dreggference_p3::deployment::{Operator, Result, plan, plan_ethereum, unhex, verify_ethereum};
 use serde_json::{Value, json};
 use std::{env, fs, io::Write, path::Path};
@@ -81,17 +83,21 @@ fn main() -> Result<()> {
                 bytes.push(b'\n');
                 fs::write(network, bytes)?;
             }
-            // The browser buyer's installed escrow: the first operator's.
+            // The browser buyer's installed Ethereum terms: the chain, the shared kernel, the price
+            // (the first operator's) and the escrow code. The buyer takes each operator's escrow,
+            // worker and payee from its signed offer and checks that escrow against this code.
             if let Some(pins) = rest.get(2) {
                 let mut file: Value = serde_json::from_slice(&fs::read(pins)?)?;
                 let first = &inference["operators"][0];
                 let service = file["service"].as_object_mut().ok_or("service pins")?;
                 service.insert("chain_id".into(), inference["chainId"].clone());
-                service.insert("pool".into(), first["escrow"].clone());
-                service.insert("worker".into(), first["worker"].clone());
                 service.insert("p12".into(), inference["p12"].clone());
                 service.insert("unit_price".into(), first["weiPerTick"].clone());
-                file["code_hash"] = first["runtimeHash"].clone();
+                let code = &inference["escrowCode"];
+                file["escrow_code"] = json!({
+                    "masked_hash": code["maskedRuntimeHash"].as_str().ok_or("escrowCode.maskedRuntimeHash")?,
+                    "immutables": code["immutables"].as_array().ok_or("escrowCode.immutables")?,
+                });
                 let mut bytes = serde_json::to_vec_pretty(&file)?;
                 bytes.push(b'\n');
                 fs::write(pins, bytes)?;
