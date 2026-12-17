@@ -1,7 +1,5 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
-import Dreggference.Evm.Census
-import Dreggference.Evm.LowerCost
-import Dreggference.Evm.SlabSolve
+import Dreggference.Evm.TxKeys
 import Dsig.Compiler.SlabLinElim
 
 /-!
@@ -19,6 +17,7 @@ whether every operation on the path is lowered.
 
 namespace Dreggference.Evm.PathEmit
 open Jaune Recording Sym Census
+open TxKeys (dirsOf limbs64 pubWords)
 open Dsig.Compiler.SlabCircuit Dsig.Compiler.SlabDsl
 
 def kindsText (xs : List (String × Nat)) : String :=
@@ -76,13 +75,6 @@ partial def pick (p : Expr → Bool) (roots : List Expr) : List Expr := Id.run d
       stack := kids ++ stack
   return out
 
-/-- The branch directions the run in `env` takes through `t`. -/
-def dirsOf (env : Env) : Tree → List Bool
-  | .charge _ k | .sload _ k | .sstore _ _ k | .log _ _ k | .eff _ _ _ k | .guard _ _ k
-  | .call _ _ _ _ _ _ k | .extcopy _ _ _ k => dirsOf env k
-  | .branch c nz z => if c.eval env = 0 then false :: dirsOf env z else true :: dirsOf env nz
-  | _ => []
-
 /-- **The emitted circuit is the path circuit after linear elimination.** A witness of the
 eliminated circuit gives one of the path circuit (`elimCompact_sound`), so `trace_path_statement`
 and `lowerPath_sound` apply to what the prover proves. Who discharges `h`: the emitter, which
@@ -94,18 +86,19 @@ theorem elim_path_sat {P : PathSpec} {c2 : Dsig.Compiler.SlabCall.Circuit} {kept
       (Dsig.Compiler.SlabLinElim.elimCompactView [] ⟨SlabM.build (lowerPath P), []⟩ w) :=
   (Dsig.Compiler.SlabLinElim.elimCompact_sound h pubIo w hs).1
 
-/-- A 256-bit word as four little-endian 64-bit limbs. -/
-def limbs64 (n : Nat) : List (BitVec 64) := (List.range 4).map fun i => BitVec.ofNat 64 (n / 2 ^ (64 * i))
+/-- The node a branch-free path ends at. -/
+def lastNode : Tree → String
+  | .charge _ k | .sload _ k | .sstore _ _ k | .log _ _ k | .eff _ _ _ k | .guard _ _ k
+  | .call _ _ _ _ _ _ k | .extcopy _ _ _ k => lastNode k
+  | .branch .. => "a branch"
+  | .ret .. => "RETURN"
+  | .revert .. => "REVERT"
+  | .stop => "STOP"
+  | .selfdestruct .. => "SELFDESTRUCT"
+  | .invalid => "an exceptional halt"
 
 def bytesOf (ws : List (BitVec 64)) : ByteArray := ws.foldl (fun b (x : BitVec 64) =>
   (List.range 8).foldl (fun b i => b.push (UInt8.ofNat (x.toNat / 256 ^ i))) b) ByteArray.empty
-
-/-- The public words of the path circuit of `P` for the run in `env`: the atoms, the storage keys
-read at entry, the words there, and the outputs, each read in `env`. -/
-def pubWords (P : PathSpec) (env : Env) : List Nat :=
-  let ev := fun e : Expr => (e.eval env).toNat
-  let keys := P.plan.loads.map ev
-  P.plan.base.map ev ++ keys ++ keys.map (fun k => (env.store (Nat.toU256 k)).toNat) ++ P.outs.map ev
 
 def run (dir : System.FilePath) (tx : Nat) (code : String) (out : Option String) : IO UInt32 := do
   let r ← load dir
@@ -136,6 +129,9 @@ def run (dir : System.FilePath) (tx : Nat) (code : String) (out : Option String)
   IO.println s!"path: {ds.length} branches, {cs.length} conditions = {P.defs.length} definitions + {P.conds.length} checked; \
     {P.outs.length} outputs; {P.plan.base.length} atoms; {P.plan.loads.length} entry reads; \
     {t'.writes.length} writes; {t'.observed} observed words"
+  IO.println s!"ending: {lastNode t'}{match t'.ends with
+    | some (_, _, n) => s!", {n} bytes"
+    | none => " (no Tree.ends: pathPlan has no plan for this path)"}"
   IO.println s!"circuit ({ms} ms): words {c.numWords}, AND rows {c.andRows.length}, \
     multiplication rows {c.mulRows.length}, public words {c.pubIoWords.length}, \
     Keccak-f {sc.perms}, lowered {lowered c}"
