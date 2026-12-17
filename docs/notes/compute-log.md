@@ -439,3 +439,53 @@ The public registration cache changes startup cost, not the protocol's
 network volume. Roughly 3.2 s of measured CHAIN shader work remains per
 decode even after grouping. These timings are observations, not a lower
 bound. Local CPU decode with resident weights was still around 0.14 s.
+
+## 16 December · retirement inventory for Ember
+
+Board #1782 and #1801. Listed for deletion, still tracked. No Python file
+below participates in the native R1 recovery test.
+
+* `community_press/*.py` (24 files, 2,822 lines) and
+  `scripts/check-community-press`. The mock host, applications, orchestration
+  and tests belong together. Keep the separate Rust `capital.rs` experiment
+  and the offline HTML reader distinct when retiring this tree.
+* `scripts/compute_service/*.py` (13 files, 3,360 lines) and
+  `scripts/compute-service`, `scripts/compute-service-link-test`,
+  `scripts/check-service-network`. The settlement check
+  `scripts/check-pool5-claim-only` imports
+  `scripts.compute_service.test_observer.SdkCheckpoints`. I flagged that
+  dependency to settlement before removal. The native local path does
+  not provide the Python pilot's multi-host service management.
+
+### Owner recovery at projection 23
+
+Persvati, 16 December. [Native Cargo test](../../dreggference/crates/dreggference-node/tests/native_r1.rs)
+`native_r1_partial_first_group` passed in 39.59 s. Same registered PTQ1
+model, Everyday80, local D12, Radeon worker and private sketch directory
+as the [group run](native-r1.md). The buyer received SIGKILL at 23.
+The funding controller exited without issuing a voucher. The owner
+automatically entered its expiry wait. The test killed the supervising
+market process too, moved the worker directory offline and launched a
+fresh market-node with cleared environment and the fixture wallet.
+Wallet 44 was refused without a spend. Wallet 42 recovered 10 plus 130
+change. Losing the local refund reply and reopening yielded the same
+bill, one additional leaf, one consumed channel and unchanged vault.
+
+The ordinary noncompact `buy-encrypted ORDER` command returns exit 76
+with a refund bill. No controller, worker, sketch or model path is
+required on owner-only reopen. Retain the original private order,
+including the buyer opening, first mandate, authenticated funding pins
+and ordered market. The existing first-group portal slot fences out
+a competing release before ServiceWatch requests the SDK timeout.
+Selected work, including a missing selected body, must never be inferred
+idle. This assumes intact local storage and the pilot's wallet identity.
+SlotClock conservatively restarts the local 450 to 500 wait on cold open
+(400 ms per slot). It establishes no remote chain finality.
+
+With the native R1 build and exports from that run, execute on persvati:
+
+```sh
+swarm-build taskset -c 8,9 cargo test --locked --offline --profile dev -j2 \
+  -p dreggference-node --test native_r1 -- --ignored --exact \
+  native_r1_partial_first_group --nocapture --test-threads=1
+```
