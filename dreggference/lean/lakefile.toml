@@ -24,5 +24,9 @@ name = "emit-dreggfi-evm"
 root = "Dreggference.Evm.EmitMain"
 
 [[lean_exe]]
+name = "emit-evm-probes"
+root = "Dreggference.Evm.ProbeEmitMain"
+
+[[lean_exe]]
 name = "emit-oblivious-name"
 root = "Dreggference.ObliviousNamingEmitMain"
