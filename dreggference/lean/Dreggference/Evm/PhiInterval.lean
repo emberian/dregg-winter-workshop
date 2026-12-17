@@ -6,7 +6,7 @@ import Dsig.Piop.PointerLinkMirror
 /-!
 # Six interval folds of the GF320 terminal functional
 
-This is the line check from scripts/{row_phi.py,phi_host.rs}. The verifier
+This is the line check of the row phi experiment (docs/notes/phi-reduction.md). The verifier
 uses the concrete binary extension of Dsig. A term is an arithmetic expression
 whose fixed inputs advance through one common Frobenius orbit. The free
 coordinates move along the same line at every occurrence. This separation
@@ -128,10 +128,10 @@ local infixl:70 " ⊗ₑ " => Expr.times
 private def factors (n : Nat) (f : Nat → Expr) : Expr :=
   (List.range n).foldr (fun i p => f i ⊗ₑ p) (.fixed one)
 
-/-- Sparse terminal used by the row_phi.py generator. In wire order
+/-- Sparse terminal of the row phi experiment. In wire order
     a = [r₀..r₄, x₀..x₈, six X parameters, four Y parameters].
     z is the native 14-variable input. c is the 15-scalar constant
-    vector before twisting, in the order in row_phi.py: six powers,
+    vector before twisting, in the experiment's order: six powers,
     four corrections, and five dual Y coefficients. -/
 def sparse (z c : Nat → E) : Expr :=
   let a := fun i => coord (Fin.ofNat 24 i)

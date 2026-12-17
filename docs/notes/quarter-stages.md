@@ -49,7 +49,7 @@ transcript could evade the bound.
 For q independent draws with replacement let D(h,q) = 2ʰ(1 − (1 − 2⁻ʰ)ᑫ).
 A tree of height h requires Σ over i = 0,…,h−1 of
 2D(i,q) − D(i+1,q) expected sibling digests. The first two controls use
-[the existing estimator](../../dreggference/scripts/opening_budget.py#L69-L95)
+the existing estimator
 and [wire sizes](../../dsig-v2/crates/dsig-binfield/src/pcs.rs#L619-L649).
 Totals are rounded after summing. Only the first row is a shipped profile.
 

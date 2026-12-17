@@ -103,10 +103,10 @@ test, with no claim of a new QROM or whole-spend theorem.
 
 ## Cost including the 21,672 B prefix
 
-Use [expected merged paths](../../dreggference/scripts/opening_budget.py)
+Use expected merged paths
 and independent sampling with replacement. The common fixed part is
 21,672 + 5,960 − 15 × 80 = 26,432 B under the
-[matrix estimate](../../dreggference/scripts/matrix_opening.py).
+matrix estimate.
 A switch adds 48 B of root, 24 B of vector framing, 40 B of answer
 and 160 B of rounds. Samples include the recoveries above.
 

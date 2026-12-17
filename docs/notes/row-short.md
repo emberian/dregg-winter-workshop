@@ -21,7 +21,7 @@ A Merkle tree on 4,096 slots can carry the unused quarter without sampling there
 
 ## What the extra queries cost on Osaka
 
-I measured an [isolated random-matrix opening](../../dreggference/scripts/row_short_price.py). It used the quadratic GF32 tower of the existing GF192 gas control, 32 full 512-coefficient rows and a full 4,096-point committed tree. All 162 columns were sampled from its first 3,072 positions. The EVM derives five row challenges from the root, computes the fold on all 32 words at each position, verifies the shared paths and checks the quotient and barycentric identity. The host independently checked the polynomial evaluation at every sampled point. Changed root, projection, leaf, quotient and final path byte all failed on Anvil.
+I measured an isolated random-matrix opening. It used the quadratic GF32 tower of the existing GF192 gas control, 32 full 512-coefficient rows and a full 4,096-point committed tree. All 162 columns were sampled from its first 3,072 positions. The EVM derives five row challenges from the root, computes the fold on all 32 words at each position, verifies the shared paths and checks the quotient and barycentric identity. The host independently checked the polynomial evaluation at every sampled point. Changed root, projection, leaf, quotient and final path byte all failed on Anvil.
 
 | Component | Gas |
 |---|---:|
@@ -49,5 +49,4 @@ out=$(mktemp -d)
 rustc --edition=2024 -C codegen-units=1 -O -L dependency=target/debug/deps \
   --extern dsig_binfield="$lib" dreggference/scripts/row_short.rs -o "$out/short"
 "$out/short"
-python3 -B dreggference/scripts/row_short_price.py
 ```

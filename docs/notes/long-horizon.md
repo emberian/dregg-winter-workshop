@@ -24,8 +24,7 @@ need their own allocations. Checkpointing alone does not reset the count.
 
 Partial bytes count 40 times (degree + 1), 216 bytes per sample and expected
 merged 48-byte siblings. For depth D and q samples use the sum of
-2 occupied(i,q) − occupied(i+1,q) over i from 0 to D−1 in
-[opening_budget.py](../../dreggference/scripts/opening_budget.py). The
+2 occupied(i,q) − occupied(i+1,q) over i from 0 to D−1. The
 envelope, not the byte estimates, was checked in Lean. This retains 384
 payload columns and 16 surplus pad columns. Test full rank, actual
 placement, masks and timing before accepting a new schedule.

@@ -20,7 +20,7 @@ The faster scalar runtime costs 1,082 additional bytes. Four parallel permutatio
 
 ## Reusing the same 32 weights on 56 leaves
 
-The [Four Russians instrument](../../dreggference/scripts/row_four_russians.py) uses the same seed, input rows and mathematical weights as the [tower control](../../dreggference/scripts/row_fold_cost.py). It transposes every four little-endian words into 64 row masks. In descending bit order it multiplies the running sum by X in five independent lanes, then XORs the subset sums selected by the masks. The reduction feedback is 0x1b. The reference computes every answer independently in the tower and maps it back to the wire basis. The test flips the final high bit and checks that the answer changes.
+The Four Russians instrument uses the same seed, input rows and mathematical weights as the tower control. It transposes every four little-endian words into 64 row masks. In descending bit order it multiplies the running sum by X in five independent lanes, then XORs the subset sums selected by the masks. The reduction feedback is 0x1b. The reference computes every answer independently in the tower and maps it back to the wire basis. The test flips the final high bit and checks that the answer changes.
 
 | Representation | Setup and contraction gas including comparisons |
 | --- | ---: |
@@ -45,8 +45,6 @@ From the repository root, using a warm Lean build and local Foundry 0.8.30, rege
 (cd dreggference/lean && lake build Dreggference.Evm.EmitMain && lake env lean --run Dreggference/Evm/EmitMain.lean --only Jsp2Keccak400)
 JSP2_FIXTURES="$PWD/dreggference/evm/test/fixtures" DSIG_THREADS=2 cargo test --offline --locked -j2 -p dreggference-wire --features evm-fixtures --lib -- evm_joinsplit::tests::quarter_opening evm_joinsplit::tests::quarter_profiles --include-ignored
 (cd dreggference/evm && forge test --offline --use 0.8.30 --match-path 'test/{Jsp2*,Quarter*,BinPcsTerminal,Zku1SemVmVerifier,WhirKeccakEvmBench}.t.sol' -vv)
-python3 -B dreggference/scripts/row_fold_cost.py
-python3 -B dreggference/scripts/row_four_russians.py
 python3 -B docs/notes/subcube_rank.py
 ```
 

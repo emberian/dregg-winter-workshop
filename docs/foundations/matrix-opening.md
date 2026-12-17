@@ -10,15 +10,8 @@ A fixed XOR of two address bits closes the gap on three seeded trials.
 This makes a smaller row commitment worth testing, though the projected
 saving is only a few kilobytes. There is no new spend verifier here.
 
-Run the [experiment](../../dreggference/scripts/matrix_opening.py) from the root.
-
-```sh
-python3 -B dreggference/scripts/matrix_opening.py
-```
-
-The script uses the project's Rust field operations, power basis and coset
-coordinates. For an already built matching library, append
-`--rlib target/debug/libdsig_binfield.rlib` to skip Cargo. It reads the 58
+The experiment used the project's Rust field operations, power basis and
+coset coordinates. It read the 58
 distinct indices from the seeded proof's expanded tree. For the larger
 domain these select points in its first half. The challenges and single
 ring-switch point are synthetic. They do not replay Fiat–Shamir.
@@ -151,7 +144,7 @@ These are separate terms. Neither establishes a composed QROM bound.
 
 Keep the 5,960 B remainder of the seeded 71,984 B opening, replacing
 20 pairs of E elements by h pairs. Charge 40k bytes for Y, and use
-[expected shared paths and samples](../../dreggference/scripts/opening_budget.py)
+expected shared paths and samples
 at 48 bytes per digest, independent draws with replacement and five
 recovered symbols. At 32 rows and 58 queries, adding the unchanged
 21,672 B prefix yields about **90,800 B**. This single matrix check

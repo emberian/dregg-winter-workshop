@@ -17,7 +17,7 @@ const COLUMN_BITS: usize = COLS.ilog2() as usize;
 const HEIGHT: usize = DOMAIN.ilog2() as usize;
 const TREE_ID: u64 = b'R' as u64;
 
-// Keep the coordinates of matrix_opening.py. The first five steps of the
+// Keep the coordinates of docs/foundations/matrix-opening.md. The first five steps of the
 // original coset were row variables, so the row encoder starts at step five.
 static COSET: LazyLock<Subspaces> =
     LazyLock::new(|| Subspaces::coset(ROUNDS + HEIGHT, ROUNDS + COLUMN_BITS));

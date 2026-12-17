@@ -1,6 +1,6 @@
 # The price of a GF320 row opening
 
-The [Osaka control](../../dreggference/scripts/opening_gas.py) checks exactly the same bytes in each column of this table. It verifies the row transcript, selector, grind, positions, tree, contractions, projection and both quotient identities. The earlier proof supplies the root and starting frame. These receipts measure the opening in isolation. The preceding stages, authorization and vault effects are separate.
+The Osaka control checks exactly the same bytes in each column of this table. It verifies the row transcript, selector, grind, positions, tree, contractions, projection and both quotient identities. The earlier proof supplies the root and starting frame. These receipts measure the opening in isolation. The preceding stages, authorization and vault effects are separate.
 
 | Local fixture | Calldata | Original gas | Byte tables | + high optimizer runs | + basis unroll |
 |---|---:|---:|---:|---:|---:|
@@ -21,13 +21,6 @@ A 25-product matrix for the fixed five-limb multiplier and cached nine-point Too
 
 ## Reproduction
 
-Use the warm Lean workspace and native browser fixture exports from [joined-row.md](joined-row.md). The harness creates fresh local Anvil and temporary compilation directories. It checks that the original Lean program still compiles to its existing creation bytes. The compiler refinement theorem relates each program to Jaune. Arithmetic equivalence is tested independently on all 4,096 base-field basis products, all 32 single-lane selections, dense and random vectors and the three browser claims. Six malformed call sizes and 24 altered opening packets were rejected.
+`lake exe emit-evm-probes OUT` in `dreggference/lean` writes `RowFoldByte.init.bin`; the original `RowFold` is in `../evm/artifacts`. The harness created fresh local Anvil and temporary compilation directories and checked that the original Lean program still compiled to its existing creation bytes. The compiler refinement theorem relates each program to Jaune. Arithmetic equivalence is tested independently on all 4,096 base-field basis products, all 32 single-lane selections, dense and random vectors and the three browser claims. Six malformed call sizes and 24 altered opening packets were rejected.
 
-```sh
-export DSIG_THREADS=2 LEAN_NUM_THREADS=2
-python3 -B dreggference/scripts/opening_gas.py \
-  /tmp/dww-row-transfer /tmp/dww-row-withdraw /tmp/dww-row-standard \
-  --emit /tmp/dww-bytefold-v2
-```
-
-The optional output directory receives unlinked creation bytecode. Deploy RowFoldByte directly. Append the ABI-encoded RowTree and RowFoldByte addresses to the relevant RowOpening creation bytes. Each profile fixes its own draw count. No global artifact is replaced.
+Deploy RowFoldByte directly. Append the ABI-encoded RowTree and RowFoldByte addresses to the relevant RowOpening creation bytes. Each profile fixes its own draw count. No global artifact is replaced.
