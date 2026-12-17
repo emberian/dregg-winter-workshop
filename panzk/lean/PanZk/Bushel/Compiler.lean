@@ -2150,56 +2150,6 @@ theorem compileBushelProg_panSem_sound (sg : ProgSig) (p : BushelProg) (h : p.ok
 
 /-! ## The emitted bytes -/
 
-theorem emitCopyOutputs_bounded (outs : Array Nat) : ∀ (js : List Nat) (st : WBuild),
-    (∀ j ∈ js, outs.getD j 0 < st.nextWord) → st.Bounded → (emitCopyOutputs outs js st).Bounded
-  | [], _, _, hb => hb
-  | j :: js, st, hjs, hb => by
-    have hj := hjs j List.mem_cons_self
-    show (emitCopyOutputs outs js ⟨st.nextWord + 1,
-      WordAndRow.eqLin (WordLin.word st.nextWord) (WordLin.word (outs.getD j 0)) :: st.revAndRows,
-      st.revMulRows⟩).Bounded
-    refine emitCopyOutputs_bounded outs js _
-      (fun j' hj' => Nat.lt_succ_of_lt (hjs j' (List.mem_cons_of_mem _ hj')))
-      ⟨fun r hr => ?_, fun r hr => IntMul64Row.bounded_mono (Nat.le_succ _) (hb.2 r hr)⟩
-    rcases List.mem_cons.mp hr with rfl | hr
-    · exact WordAndRow.bounded_eqLin (WordLin.bounded_word (Nat.lt_succ_self _))
-        (WordLin.bounded_word (Nat.lt_succ_of_lt hj))
-    · exact WordAndRow.bounded_mono (Nat.le_succ _) (hb.1 r hr)
-
-/-- Every word index in the circuit of a word region is below the circuit's word count. -/
-theorem compileWordRegion_bounded {a b : Nat} (r : Region a b) (hr : r.IsWord) :
-    ∀ lin ∈ (compileWordRegion r).allLins, lin.Bounded (compileWordRegion r).numWords := by
-  let initSt : WBuild := ⟨a, [], []⟩
-  let insArr : Array Nat := Array.ofFn (fun i : Fin a => i.val)
-  have hins : ∀ i : Fin a, insArr.getD i.val 0 < initSt.nextWord := fun i => by
-    simp [insArr, initSt, i.isLt]
-  have hb0 : initSt.Bounded := ⟨(fun _ h => by cases h), (fun _ h => by cases h)⟩
-  obtain ⟨_, hout, hb1, _, _⟩ := lowerWordRegionAux_spec r hr insArr initSt hins hb0
-  have hb2 := emitCopyOutputs_bounded (lowerWordRegionAux r insArr initSt).1 (List.range b)
-    (lowerWordRegionAux r insArr initSt).2 (fun j hj => hout ⟨j, List.mem_range.mp hj⟩) hb1
-  have hand : ∀ row ∈ (compileWordRegion r).andRows,
-      row.Bounded (compileWordRegion r).numWords :=
-    fun row hrow => hb2.1 row (List.mem_reverse.mp hrow)
-  have hmul : ∀ row ∈ (compileWordRegion r).mulRows,
-      row.Bounded (compileWordRegion r).numWords :=
-    fun row hrow => hb2.2 row (List.mem_reverse.mp hrow)
-  intro lin hlin
-  simp only [WordCircuit.allLins, List.mem_append, List.mem_flatMap] at hlin
-  rcases hlin with ⟨row, hrow, hl⟩ | ⟨row, hrow, hl⟩
-  · have hbd := hand row hrow
-    simp only [List.mem_cons, List.mem_nil_iff, or_false] at hl
-    rcases hl with rfl | rfl | rfl
-    · exact hbd.1
-    · exact hbd.2.1
-    · exact hbd.2.2
-  · have hbd := hmul row hrow
-    simp only [List.mem_cons, List.mem_nil_iff, or_false] at hl
-    rcases hl with rfl | rfl | rfl | rfl
-    · exact hbd.1
-    · exact hbd.2.1
-    · exact hbd.2.2.1
-    · exact hbd.2.2.2
-
 /-- The size counters of a circuit fit 32 bits: `FitsU32`, given that its word indices do once
 its word count does. For a concrete circuit this is seven numeric facts. -/
 def CountsFit (c : WordCircuit) : Prop :=
