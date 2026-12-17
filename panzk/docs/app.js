@@ -2,6 +2,24 @@
   "use strict";
 
   const PROFILES = {
+    "sidecar-e80": {
+      totalBytes: 172732,
+      segments: [
+        { label: "Binary half (Pancake glue, SHA-256, clientDataJSON automaton)", bytes: 89292, color: "#34d399" },
+        { label: "P-256 half: dsig-sidecar linked proof", bytes: 83383, color: "#a78bfa" },
+        { label: "3x128-bit MAC Link Payload", bytes: 48, color: "#fbbf24" },
+        { label: "Framing", bytes: 9, color: "#94a3b8" },
+      ],
+    },
+    "sidecar-s128": {
+      totalBytes: 269840,
+      segments: [
+        { label: "Binary half (Pancake glue, SHA-256, clientDataJSON automaton)", bytes: 109116, color: "#34d399" },
+        { label: "P-256 half: dsig-sidecar linked proof", bytes: 160667, color: "#a78bfa" },
+        { label: "3x128-bit MAC Link Payload", bytes: 48, color: "#fbbf24" },
+        { label: "Framing", bytes: 9, color: "#94a3b8" },
+      ],
+    },
     "now-faest": {
       setup: "536.6 ms",
       firstProve: "7.29 s",
@@ -109,6 +127,7 @@
       ["Verify", p.verify],
       ["Peak RSS", p.rss],
     ]
+      .filter(([, v]) => v !== undefined)
       .map(([k, v]) => `<div class="m-box"><span>${k}</span><strong>${v}</strong></div>`)
       .join("");
 
@@ -207,6 +226,6 @@
     });
   });
 
-  renderProfile("now-faest");
+  renderProfile("sidecar-e80");
   renderStage("pan");
 })();
