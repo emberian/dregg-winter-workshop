@@ -85,7 +85,10 @@
 //! `i` the carry out of bit `i`), `1 block instance` (the instance of that call block of the
 //! `SLCL` bytes, its families and their instances counted in order, writes its output words),
 //! `3 dst block instance row` and `4 dst block instance row` (as kinds `0` and `2` for template
-//! row `row` of instance `instance` of uniform block `block`).
+//! row `row` of instance `instance` of uniform block `block`), `5 lo hi idx` (multiplication row
+//! `idx`, on bare words `a * b = lo + 2^64 hi`, gives `lo` and `hi` the halves of the product of its
+//! operand words) and `6 q r n d` (`q = n / d`, `r = n % d`, both `0` when `d = 0`: the advice
+//! of Lean `Dsig.Compiler.SlabDiv.divW`, whose rows the circuit carries).
 //! Lean `Circuit.run_eq` says the result is the witness whenever the circuit has one with those
 //! input words; [`LoadedSlabCircuit::check_witness`] still decides whether it has.
 //!
@@ -1072,6 +1075,26 @@ impl LoadedSlabCircuit {
                         (x & y) | ((x ^ y) & !sum)
                     };
                 }
+                5 => {
+                    let (lo, hi, idx) = (r.u32()?, r.u32()?, r.u32()?);
+                    let Some(&[a, b, l, h]) = self.mul_slots.get(idx) else {
+                        return Err(SlabCircuitError::Malformed("run multiplication row out of range"));
+                    };
+                    if l != lo || h != hi || a >= self.num_words || b >= self.num_words || lo >= self.num_words || hi >= self.num_words {
+                        return Err(SlabCircuitError::Malformed("run multiplication row is not on its words"));
+                    }
+                    let p = u128::from(w[a]) * u128::from(w[b]);
+                    w[lo] = p as u64;
+                    w[hi] = (p >> 64) as u64;
+                }
+                6 => {
+                    let (q, rem, n, d) = (r.u32()?, r.u32()?, r.u32()?, r.u32()?);
+                    if [q, rem, n, d].iter().any(|&k| k >= self.num_words) {
+                        return Err(SlabCircuitError::Malformed("run division out of range"));
+                    }
+                    let (x, y) = (w[n], w[d]);
+                    (w[q], w[rem]) = if y == 0 { (0, 0) } else { (x / y, x % y) };
+                }
                 1 => {
                     let (block, instance) = (r.u32()?, r.u32()?);
                     let out_of_range = SlabCircuitError::Malformed("run call out of range");
@@ -1241,6 +1264,21 @@ impl LoadedSlabCircuit {
 
     /// Whether every constraint of this circuit lives in `word_system()` plus `pub_io_words()`
     /// (no integer-multiplication coprocessor rows, lookup tables/reads, or projection words).
+    /// The `[lhs, rhs, lo, hi]` words of each multiplication row (`mulRows`), when the circuit is AND
+    /// rows and 64-bit multiplication rows on bare words only (no projection words, sum rows,
+    /// tables or calls): what a lane proves with its word system and one strided [`IntMulCo`] of
+    /// shape [`MulShape::WORD`]. `None` otherwise.
+    pub fn word_and_mul_rows(&self) -> Option<&[[usize; 4]]> {
+        (self.sum_rows.is_empty()
+            && self.tables.is_empty()
+            && self.reads.is_empty()
+            && self.projections.is_empty()
+            && self.arx.is_empty()
+            && self.calls.is_empty()
+            && self.system.word_count == self.num_words)
+            .then_some(&self.mul_slots[..])
+    }
+
     pub fn is_word_and_only(&self) -> bool {
         self.mul_slots.is_empty()
             && self.sum_rows.is_empty()

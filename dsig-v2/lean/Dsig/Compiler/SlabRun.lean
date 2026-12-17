@@ -1,5 +1,6 @@
 import Dsig.Compiler.SlabCall
 import Dsig.Compiler.SlabDsl
+import Dsig.Compiler.SlabDiv
 import Std.Data.HashSet
 
 /-!
@@ -12,7 +13,11 @@ A `Def` names what determines a word: row `idx` of the circuit determines word `
 occurs once in the row, unshifted, in its `c` side: `rowDefines`, so the row is
 `w dst = (a & b) ⊕ (c without dst)`); row `idx` is the carry row of `dst` (`SlabDsl.carryRow`
 whose carry in is a constant `0` or `1` or the top bit of a word, which fixes `dst` as the carries
-of its two operands: `carry_unique`);
+of its two operands: `carry_unique`); multiplication row `idx` determines its two result words
+from its two operands (`mulDefines`, all four bare words: `mul_unique`); the quotient and
+remainder words of a one-word division (`Dsig.Compiler.SlabDiv.divW`) are determined by its rows
+from the dividend and divisor words (`divOk` re-emits the gadget's rows and finds each in the
+circuit; `divW_sound`);
 a row of an instance of a uniform block determines `dst` or is its carry row, as a flat row does
 (`UniformRowBlock.instAnd`: the template row read in that instance); or an instance of a call
 block determines its output words (for a coprocessor that is a function: `FnOk`). A list of `Def`s in an order in which each reads
@@ -34,7 +39,10 @@ the carry row of `dst`: with `dst` read as zero and the row's sides `a`, `b`, `c
 the carries of `(a ⊕ c) + (b ⊕ c) + (c & 1)`, bit `i` the carry out of bit `i`) or `1 block instance`
 (instance `instance` of call block `block`, counting the block's families in order and each
 family's instances in order), `3 dst block instance row` or `4 dst block instance row` (template
-row `row` of instance `instance` of uniform block `block` defines `dst`, or is its carry row).
+row `row` of instance `instance` of uniform block `block` defines `dst`, or is its carry row),
+`5 lo hi idx` (multiplication row `idx`, `a * b = lo + 2^64 hi` on bare words, defines `lo` and
+`hi`), `6 q r n d` (`q`, `r` are `n / d` and `n % d`, both `0` when `d = 0`: the advice of
+`SlabDiv.divW n d`).
 -/
 
 namespace Dsig.Compiler.SlabCall
@@ -193,6 +201,97 @@ theorem carry_unique {dst : Nat} {A B cin : SlabLin} {r : SlabAndRow}
   intro i hi
   rw [hb i hi, carryWord_bit _ _ _ i hi]
 
+/-! ## A multiplication row determines its two result words -/
+
+/-- The word `l` is, when it is one bare word. -/
+def bareWord? (l : SlabLin) : Option Nat :=
+  match l.terms with
+  | [(i, _)] => if l = SlabLin.word i then some i else none
+  | _ => none
+
+theorem bareWord?_eq {l : SlabLin} {i : Nat} (h : bareWord? l = some i) : l = SlabLin.word i := by
+  unfold bareWord? at h
+  split at h
+  · rename_i j _ _
+    by_cases hl : l = SlabLin.word j
+    · simp only [hl, ↓reduceIte, Option.some.injEq] at h
+      subst h
+      exact hl
+    · simp only [hl, ↓reduceIte] at h
+      cases h
+  · cases h
+
+/-- Row `r` determines words `lo` and `hi`: its four forms are bare words, the result words
+are two words, and neither is an operand. The run computes the product of the operands. -/
+def mulDefines (lo hi : Nat) (r : SlabMul64Row) : Bool :=
+  bareWord? r.lo == some lo && bareWord? r.hi == some hi && lo != hi &&
+    (bareWord? r.lhs).isSome && (bareWord? r.rhs).isSome &&
+    !(linWords r.lhs).contains lo && !(linWords r.lhs).contains hi &&
+    !(linWords r.rhs).contains lo && !(linWords r.rhs).contains hi
+
+/-- The low word of the product of the operands. -/
+def mulLo (r : SlabMul64Row) (w : Nat → BitVec 64) : BitVec 64 :=
+  BitVec.ofNat 64 ((r.lhs.eval w).toNat * (r.rhs.eval w).toNat)
+
+/-- The high word of the product of the operands. -/
+def mulHi (r : SlabMul64Row) (w : Nat → BitVec 64) : BitVec 64 :=
+  BitVec.ofNat 64 ((r.lhs.eval w).toNat * (r.rhs.eval w).toNat / 2 ^ 64)
+
+/-- A satisfied multiplication row's result words are the halves of the product. -/
+theorem mul_unique {lo hi : Nat} {r : SlabMul64Row} {w : Nat → BitVec 64}
+    (hlo : r.lo = SlabLin.word lo) (hhi : r.hi = SlabLin.word hi) (hs : r.Sat w) :
+    w lo = mulLo r w ∧ w hi = mulHi r w := by
+  unfold SlabMul64Row.Sat at hs
+  rw [hlo, hhi, eval_word, eval_word] at hs
+  have hl := (w lo).isLt
+  have hh := (w hi).isLt
+  unfold mulLo mulHi
+  rw [hs]
+  refine ⟨BitVec.eq_of_toNat_eq ?_, BitVec.eq_of_toNat_eq ?_⟩
+  · rw [BitVec.toNat_ofNat]; omega
+  · rw [BitVec.toNat_ofNat]
+    have : ((w lo).toNat + 2 ^ 64 * (w hi).toNat) / 2 ^ 64 = (w hi).toNat := by omega
+    rw [this]; omega
+
+theorem mulLo_congr {r : SlabMul64Row} {w w' : Nat → BitVec 64}
+    (h : ∀ i ∈ linWords r.lhs ++ linWords r.rhs, w i = w' i) :
+    mulLo r w = mulLo r w' ∧ mulHi r w = mulHi r w' := by
+  have ha : r.lhs.eval w = r.lhs.eval w' := eval_congr fun i hi => h i (List.mem_append.2 (.inl hi))
+  have hb : r.rhs.eval w = r.rhs.eval w' := eval_congr fun i hi => h i (List.mem_append.2 (.inr hi))
+  unfold mulLo mulHi
+  rw [ha, hb]
+  exact ⟨rfl, rfl⟩
+
+/-! ## One-word division -/
+
+/-- `n / d` and `n % d` (both `0` when `d = 0`), as a function of the two words. -/
+def divRun : List (BitVec 64) → List (BitVec 64)
+  | [n, d] => [(SlabDiv.divVal n d).1, (SlabDiv.divVal n d).2]
+  | _ => []
+
+/-- Words `q`, `r` are the quotient and remainder `SlabDiv.divW n d` returns, and every row it
+emits from the word before `q`'s two predecessors is a row of `c`. -/
+def divOk (c : SlabCircuit) (q r n d : Nat) : Bool :=
+  let st := (SlabDiv.divW n d).run { nextWord := q - 2 }
+  decide (2 ≤ q) && st.1 == (q, r) && st.2.rowsRev.all (c.andRows.contains ·) &&
+    st.2.mulRowsRev.all (c.mulRows.contains ·)
+
+/-- The quotient and remainder words of a checked division hold `divRun` of its operands in every
+satisfying witness. -/
+theorem divOk_holds {c : SlabCircuit} {q r n d : Nat} (h : divOk c q r n d = true)
+    {pubIo : List (BitVec 64)} {w : Nat → BitVec 64} (hs : c.Sat pubIo w) :
+    [q, r].map w = divRun ([n, d].map w) := by
+  unfold divOk at h
+  simp only [Bool.and_eq_true, beq_iff_eq, List.all_eq_true, List.contains_iff_mem,
+    decide_eq_true_eq] at h
+  obtain ⟨⟨⟨_, hqr⟩, hrows⟩, hmuls⟩ := h
+  have hsat : ((SlabDiv.divW n d).run { nextWord := q - 2 }).2.RowsSat w :=
+    ⟨fun x hx => hs.2.2.1 x (List.mem_append.2 (.inr (hrows x hx))),
+     fun x hx => hs.2.2.2.1 x (hmuls x hx)⟩
+  have := (SlabDiv.divW_sound w n d).hold _ hsat
+  rw [hqr] at this
+  simp only [List.map_cons, List.map_nil, divRun, this.1, this.2]
+
 /-! ## Steps -/
 
 /-- One definition, resolved: a defining row, or a function from input words to output words. -/
@@ -200,20 +299,24 @@ inductive Step where
   | row (dst : Nat) (r : SlabAndRow)
   | carry (dst : Nat) (A B cin : SlabLin) (r : SlabAndRow)
   | call (run : List (BitVec 64) → List (BitVec 64)) (ins outs : List Nat)
+  | mul (lo hi : Nat) (r : SlabMul64Row)
 
 def Step.dsts : Step → List Nat
   | .row dst _ => [dst]
   | .carry dst .. => [dst]
+  | .mul lo hi _ => [lo, hi]
   | .call _ _ outs => outs
 
 def Step.reads : Step → List Nat
   | .row dst r => rowReads dst r
   | .carry _ A B cin _ => linWords A ++ linWords B ++ linWords cin
   | .call _ ins _ => ins
+  | .mul _ _ r => linWords r.lhs ++ linWords r.rhs
 
 def Step.wf : Step → Bool
   | .row dst r => rowDefines dst r
   | .carry dst A B cin r => rowCarries dst A B cin r
+  | .mul lo hi r => mulDefines lo hi r
   | .call .. => true
 
 /-- What a step says of a witness. -/
@@ -221,11 +324,13 @@ def Step.Holds (w : Nat → BitVec 64) : Step → Prop
   | .row _ r => r.Sat w
   | .carry _ _ _ _ r => r.Sat w
   | .call run ins outs => outs.map w = run (ins.map w)
+  | .mul _ _ r => r.Sat w
 
 def Step.exec (w : Nat → BitVec 64) : Step → Nat → BitVec 64
   | .row dst r => upd w dst (rowVal dst r w)
   | .carry dst A B cin _ => upd w dst (carryWord (A.eval w) (B.eval w) ((cin.eval w).getLsbD 0))
   | .call run ins outs => updMany w outs (run (ins.map w))
+  | .mul lo hi r => upd (upd w lo (mulLo r w)) hi (mulHi r w)
 
 def runSteps : List Step → (Nat → BitVec 64) → Nat → BitVec 64
   | [], w => w
@@ -324,6 +429,25 @@ theorem runSteps_eq (w : Nat → BitVec 64) : ∀ (ss : List Step) (known : Std.
           rcases contains_insAll _ _ _ hi with h1 | h1
           · exact absurd h1 hio
           · exact hk i h1
+      | mul lo hw r =>
+        simp only [Step.wf, mulDefines, Bool.and_eq_true, beq_iff_eq, bne_iff_ne, ne_eq] at hwf
+        obtain ⟨⟨⟨⟨⟨⟨⟨⟨hlo, hhi⟩, hne⟩, -⟩, -⟩, -⟩, -⟩, -⟩, -⟩ := hwf
+        obtain ⟨hL, hH⟩ := mul_unique (bareWord?_eq hlo) (bareWord?_eq hhi) hs
+        obtain ⟨hL', hH'⟩ := mulLo_congr (r := r) (w := cur) (w' := w) fun j hj => hk j (hreads j hj)
+        show upd (upd cur lo (mulLo r cur)) hw (mulHi r cur) i = w i
+        unfold upd
+        by_cases h2 : i = hw
+        · subst h2; simp only [↓reduceIte]; rw [hH', ← hH]
+        · simp only [h2, ↓reduceIte]
+          by_cases h1 : i = lo
+          · subst h1; simp only [↓reduceIte]; rw [hL', ← hL]
+          · simp only [h1, ↓reduceIte]
+            rcases contains_insAll _ _ _ hi with h3 | h3
+            · simp only [Step.dsts, List.mem_cons, List.not_mem_nil, or_false] at h3
+              rcases h3 with h3 | h3
+              · exact absurd h3 h1
+              · exact absurd h3 h2
+            · exact hk i h3
     exact runSteps_eq w ss _ _ hrest (fun t ht => hh t (List.mem_cons_of_mem _ ht)) hnext
 
 /-! ## The definitions of a circuit -/
@@ -338,15 +462,25 @@ def carryStep (dst : Nat) (r : SlabAndRow) : Step :=
   .carry dst (cut r.a) (cut r.b) cin r
 
 /-- What determines a word: row `idx` of the circuit's AND rows determines `dst`, row `idx` is
-the carry row of `dst`, or instance
-`inst` of family `fam` of call block `block` determines its output words. -/
+the carry row of `dst`, instance
+`inst` of family `fam` of call block `block` determines its output words, multiplication row
+`idx` determines its two result words, or a one-word division of `n` by `d` determines its
+quotient `q` and remainder `r`. -/
 inductive Def where
   | row (dst idx : Nat)
   | carry (dst idx : Nat)
   | call (block fam inst : Nat)
   | brow (dst block inst j : Nat)
   | bcarry (dst block inst j : Nat)
+  | mul (idx : Nat)
+  | div (q r n d : Nat)
   deriving DecidableEq, Repr, Inhabited
+
+/-- The result words of a multiplication row whose result forms are bare words. -/
+def mulOut (r : SlabMul64Row) : Option (Nat × Nat) :=
+  match bareWord? r.lo, bareWord? r.hi with
+  | some lo, some hi => some (lo, hi)
+  | _, _ => none
 
 /-- The function of each call block that is one, by block index. -/
 abbrev Fns := Nat → Option (List (BitVec 64) → List (BitVec 64))
@@ -387,6 +521,11 @@ def Circuit.step (c : Circuit) (fn : Fns) : Def → Option Step
     | _, _ => none
   | .brow dst k i j => (c.blockRow k i j).map (Step.row dst)
   | .bcarry dst k i j => (c.blockRow k i j).map (carryStep dst)
+  | .mul idx =>
+    match c.base.mulRows[idx]? with
+    | some r => (mulOut r).map fun p => .mul p.1 p.2 r
+    | none => none
+  | .div q r n d => if divOk c.base q r n d then some (.call divRun [n, d] [q, r]) else none
 
 def Circuit.steps (c : Circuit) (fn : Fns) : List Def → Option (List Step)
   | [] => some []
@@ -429,6 +568,20 @@ theorem Circuit.step_holds (c : Circuit) (fn : Fns) (hfn : FnOk c fn) (pubIo : L
     simp only [Circuit.step, Option.map_eq_some_iff] at h
     obtain ⟨r, hr, rfl⟩ := h
     exact hs.1.2.2.1 r (Circuit.blockRow_mem hr)
+  | mul idx =>
+    simp only [Circuit.step] at h
+    split at h
+    · rename_i r hr
+      obtain ⟨p, -, rfl⟩ := Option.map_eq_some_iff.1 h
+      exact hs.1.2.2.2.1 r (List.mem_of_getElem? hr)
+    · cases h
+  | div q r n d =>
+    simp only [Circuit.step] at h
+    split at h
+    · rename_i hd
+      cases h
+      exact divOk_holds hd hs.1
+    · cases h
 
 theorem Circuit.steps_hold (c : Circuit) (fn : Fns) (hfn : FnOk c fn) (pubIo : List (BitVec 64))
     (w : Nat → BitVec 64) (hs : c.Sat pubIo w) : ∀ (ds : List Def) (ss : List Step),
@@ -525,9 +678,28 @@ def Circuit.instances (c : Circuit) : Array (Nat × Nat × Nat × List Nat × Li
     k := k + 1
   return out
 
-/-- An order of definitions from the words `inputs`: passes over the rows and the call instances,
-taking each row with one unknown word that it defines or carries and each instance whose inputs are known,
-until a pass adds nothing. Its output is checked by `Circuit.runOk`, not trusted. -/
+/-- The divisions of `c` (`SlabDiv.divW`) `divOk` accepts: quotient, remainder, dividend and divisor
+words, found from each multiplication row whose operands are bare words and the row before it that
+masks the dividend. -/
+def Circuit.divisions (c : Circuit) : Array (Nat × Nat × Nat × Nat) := Id.run do
+  let mut out := #[]
+  for m in c.base.mulRows do
+    match bareWord? m.lhs, bareWord? m.rhs with
+    | some q, some d =>
+      if 2 ≤ q then
+        for r in c.base.andRows do
+          if r.b == (SlabDiv.topMask (q - 2)).not && r.c == SlabLin.word (q - 1) then
+            match bareWord? r.a with
+            | some n => if divOk c.base q (q + 1) n d then out := out.push (q, q + 1, n, d)
+            | none => pure ()
+    | _, _ => pure ()
+  return out
+
+/-- An order of definitions from the words `inputs`: passes over the rows, the multiplication rows,
+the divisions and the call instances, taking each row with one unknown word that it defines or
+carries, each multiplication row and division whose operands are known, and each instance whose
+inputs are known, until a pass adds nothing. Its output is checked by `Circuit.runOk`, not
+trusted. -/
 def Circuit.schedule (c : Circuit) (inputs : List Nat) : List Def := Id.run do
   -- every row: the flat rows, then each block's instance rows, with where it came from
   let mut rows : Array (SlabAndRow × Option (Nat × Nat × Nat)) := c.base.andRows.toArray.map (·, none)
@@ -545,9 +717,13 @@ def Circuit.schedule (c : Circuit) (inputs : List Nat) : List Def := Id.run do
     known := known.set! i true
   let mut rowDone : Array Bool := Array.replicate rows.size false
   let mut instDone : Array Bool := Array.replicate insts.size false
+  let muls := c.base.mulRows.toArray
+  let divs := c.divisions
+  let mut mulDone : Array Bool := Array.replicate muls.size false
+  let mut divDone : Array Bool := Array.replicate divs.size false
   let mut defs : Array Def := #[]
   let mut progress := true
-  let mut fuel := rows.size + insts.size + 1
+  let mut fuel := rows.size + insts.size + muls.size + divs.size + 1
   while progress && fuel > 0 do
     progress := false
     fuel := fuel - 1
@@ -572,6 +748,28 @@ def Circuit.schedule (c : Circuit) (inputs : List Nat) : List Def := Id.run do
               known := known.set! dst true
               rowDone := rowDone.set! idx true
               progress := true
+    for idx in [0:muls.size] do
+      if !mulDone[idx]! then
+        let r := muls[idx]!
+        match mulOut r with
+        | some (lo, hi) =>
+          if known.getD lo false && known.getD hi false then mulDone := mulDone.set! idx true
+          else if mulDefines lo hi r &&
+              (linWords r.lhs ++ linWords r.rhs).all (fun i => known.getD i false) then
+            defs := defs.push (.mul idx)
+            known := (known.set! lo true).set! hi true
+            mulDone := mulDone.set! idx true
+            progress := true
+        | none => mulDone := mulDone.set! idx true
+    for j in [0:divs.size] do
+      if !divDone[j]! then
+        let (q, r, n, d) := divs[j]!
+        if known.getD n false && known.getD d false then
+          if !(known.getD q false && known.getD r false) then
+            defs := defs.push (.div q r n d)
+            known := (known.set! q true).set! r true
+            progress := true
+          divDone := divDone.set! j true
     for j in [0:insts.size] do
       if !instDone[j]! then
         let (k, f, r, ins, outs) := insts[j]!
@@ -593,6 +791,23 @@ private def runDemo : Circuit := ⟨{ numWords := 4, pubIoWords := [], andRows :
 #guard runDemo.runOk (fun _ => none) [0, 2] (runDemo.schedule [0, 2]) &&
   runDemo.schedule [0, 2] == [.brow 1 0 0 0, .brow 3 0 1 0]
 
+/-- Two public words `n`, `d` and `SlabDiv.divW 0 1`: the quotient is word 4, the remainder 5. -/
+private def divDemo : Circuit :=
+  ⟨SlabM.build (do let _ ← allocPubWord; let _ ← allocPubWord; let _ ← SlabDiv.divW 0 1; pure ()),
+    []⟩
+
+private def divDemoRun (n d : BitVec 64) : Nat → BitVec 64 :=
+  divDemo.run (fun _ => none) (divDemo.schedule [0, 1])
+    (fun i => if i = 0 then n else if i = 1 then d else 0#64)
+
+-- The division and its multiplication row are scheduled, every word is reached, and the run
+-- gives the quotient and remainder, `0` and `0` for a zero divisor.
+#guard divDemo.runOk (fun _ => none) [0, 1] (divDemo.schedule [0, 1]) &&
+  (divDemo.schedule [0, 1]).contains (.div 4 5 0 1) && (divDemo.schedule [0, 1]).contains (.mul 0)
+#guard divDemoRun 47#64 5#64 4 == 9#64 && divDemoRun 47#64 5#64 5 == 2#64
+#guard divDemoRun 47#64 0#64 4 == 0#64 && divDemoRun 47#64 0#64 5 == 0#64
+#guard divDemoRun (BitVec.allOnes 64) 3#64 4 == 0x5555555555555555#64
+
 /-! ## `SLRN` encoding -/
 
 /-- The number of instance `r` of family `f` of block `k` among the block's instances. -/
@@ -612,7 +827,12 @@ def encodeRun (c : Circuit) (inputs : List (Nat × Nat)) (ds : List Def) : ByteA
     | .carry dst idx => pushU32LE (pushU32LE (pushU32LE a 2) dst) idx
     | .call k f r => pushU32LE (pushU32LE (pushU32LE a 1) k) (c.flatInstance k f r)
     | .brow dst k i j => pushU32LE (pushU32LE (pushU32LE (pushU32LE (pushU32LE a 3) dst) k) i) j
-    | .bcarry dst k i j => pushU32LE (pushU32LE (pushU32LE (pushU32LE (pushU32LE a 4) dst) k) i) j) buf
+    | .bcarry dst k i j => pushU32LE (pushU32LE (pushU32LE (pushU32LE (pushU32LE a 4) dst) k) i) j
+    | .mul idx =>
+      match c.base.mulRows[idx]?.bind mulOut with
+      | some (lo, hi) => pushU32LE (pushU32LE (pushU32LE (pushU32LE a 5) lo) hi) idx
+      | none => pushU32LE (pushU32LE (pushU32LE (pushU32LE a 5) 0) 0) idx
+    | .div q r n d => pushU32LE (pushU32LE (pushU32LE (pushU32LE (pushU32LE a 6) q) r) n) d) buf
 
 end Dsig.Compiler.SlabCall
 
