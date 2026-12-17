@@ -27,6 +27,7 @@ import PanZk.Zkvm.FixedPointSemVmVerifier
 import PanZk.Zkvm.GigacircuitSparseRam
 import PanZk.WitnessedCall.CallBook
 import PanZk.WitnessedCall.RunBook
+import PanZk.WitnessedCall.RunExample
 
 open PanZk.Pancake PanZk.Compile PanZk.Zkvm PanZk.Zkvm.BinaryCircuit PanZk.Zkvm.WordCompile
 open PanZk.Zkvm.ProgramBundle PanZk.Zkvm.ProgramSexp
@@ -84,7 +85,10 @@ open Dsig.Compiler.RegionDescriptor
   witnessed call's TLS 1.3 records opened under a hidden traffic secret), `witnessed_call.sembook`
   (`PanZk.WitnessedCall.RecordBook.callBook`: both directions and the request check from one root)
   and `witnessed_run.sembook` (`PanZk.WitnessedCall.Run.runBook`: the call book's regions and the
-  two that run its entry once a call of a run and fold the calls' roots) into `OUT_DIR`.
+  two that run its entry once a call of a run and fold the calls' roots) into `OUT_DIR`, and the
+  three-call example run (`PanZk.WitnessedCall.Run.Example.emitRunExample`: each call's request,
+  private ranges, layout, salts and server response, the run's identifier and a known answer of
+  its context) into `OUT_DIR/witnessed_run_example/`.
 * `panzk-zkvm-emit sem-vm-state-artifacts OUT_DIR`:
   write `tab_turn.semstate` (`PanZk.Zkvm.SemVmTabTurn.tabTurnStateBook`: the tab escrow turn as an
   `SVS1` state book with its two state entries) and `state_book_digests.txt` into `OUT_DIR`.
@@ -264,6 +268,7 @@ def main (args : List String) : IO UInt32 := do
     PanZk.WitnessedCall.RecordBook.emitRecordBook outDir
     PanZk.WitnessedCall.RecordBook.emitCallBook outDir
     PanZk.WitnessedCall.Run.emitRunBook outDir
+    PanZk.WitnessedCall.Run.Example.emitRunExample outDir
     return 0
   | ["sem-vm-state-artifacts", outDir] =>
     PanZk.Zkvm.SemVmTabTurn.emitTabTurn outDir
