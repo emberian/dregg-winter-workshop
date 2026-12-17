@@ -143,6 +143,29 @@ At two children the shared Join saves the children's openings and pays one
 opening of two tables, so the totals are about equal; its purpose is a
 node of four children, which an opening per child does not fit.
 
+A tree whose fourth key takes four children (`Cycle::register_tree_with`)
+has child slots of one-table size for the third and fourth child: data at
+21 variables, paths for the first tree only, fibers at 23. Measured for
+the payment tree on hbox on 2026-12-17 (registration only): every key has
+124 regions (of 128), link dimensions 32 (of 43) and 26 outer variables (of
+31); the paths reserve 11,571 of the 16,384 Keccak rows, leaving 4,813; and
+the fourth key's transcript is 4,620 permutation calls:
+
+| Part of the fourth key's transcript | Calls |
+|---|---:|
+| a child's statement | 91 |
+| a child's Keccak argument | 467 |
+| a child's lookup | 82 |
+| a child's unified argument, at 124 regions | 396 |
+| each child, with one call to align | 1,037 |
+| the one opening of four tables | 291 |
+| four links and three merges | 182 |
+
+It does not register: a key's tape is at most 4,096 calls, the 2^16 stream
+words that the fresh point's sixteen transcript powers index. A
+seventeenth power lifts that limit, and the rows then fit with about 190 to
+spare for the join program's digest blocks and hashes.
+
 ## Reproduce
 
 `cargo test --locked -p panzk-zkvm --test cycle_payment -- --nocapture`
