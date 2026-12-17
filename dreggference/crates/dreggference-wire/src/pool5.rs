@@ -1787,6 +1787,18 @@ fn inflate_pool5_vk(gz: &[u8], capacity: usize) -> (Vec<u8>, [u8; 32]) {
     dsig_solana_wire::prover::encode_vk_payload(&wprg, &[], &[])
 }
 
+/// Host verifier key for the same Lean depth-2 spend circuit used by the wallet.
+#[cfg(feature = "std")]
+pub fn pool5_spend_d2_vk() -> &'static (Vec<u8>, [u8; 32]) {
+    static VK: std::sync::OnceLock<(Vec<u8>, [u8; 32])> = std::sync::OnceLock::new();
+    VK.get_or_init(|| {
+        inflate_pool5_vk(
+            include_bytes!("../artifacts/pool5_spend_d2.wprg.gz"),
+            1_107_000,
+        )
+    })
+}
+
 /// Host verifier key for the same Lean depth-12 spend circuit used by the wallet.
 #[cfg(feature = "std")]
 pub fn pool5_spend_d12_vk() -> &'static (Vec<u8>, [u8; 32]) {

@@ -670,56 +670,61 @@ pub fn ix_zk_verify_crank(
     )
 }
 
-// These exact Pool5 keys have measured WPRG row costs. Refreshed
-// keys automatically fall back to the verifier defaults pending profiling.
-// See tests/pool5_{payword102_and_relayer,coreceipt_flash}_litesvm.rs.
+// The WPRG row cost of these Pool5 circuit families was measured in
+// LiteSVM (tests/pool5_{payword102_and_relayer,coreceipt_flash}_litesvm.rs).
+// The keys are the SBF digests of the circuits dreggference-wire ships, so a
+// circuit regenerated from the Lean keeps its schedule; those tests check
+// that every crank still fits the transaction budget. Any other key keeps
+// the verifier's default row chunk.
+struct ProfiledKeys {
+    everyday: Vec<[u8; 32]>,
+    standard: Vec<[u8; 32]>,
+}
+
+fn profiled_keys() -> &'static ProfiledKeys {
+    use dreggference_wire::pool5_joinsplit::{pool5_joinsplit_sbf_vk, Pool5JoinSplitForm};
+    use dsig_solana_wire::keccak::{sbf_vk_digest, HostKeccak256};
+    static KEYS: std::sync::OnceLock<ProfiledKeys> = std::sync::OnceLock::new();
+    KEYS.get_or_init(|| {
+        let digest = |vk: &(Vec<u8>, [u8; 32])| sbf_vk_digest(&HostKeccak256, &vk.0);
+        let joinsplit = |depth| {
+            pool5_joinsplit_sbf_vk(depth, Pool5JoinSplitForm::Flat)
+                .expect("dreggference-wire ships the flat JoinSplit at depths 2 and 12")
+                .1
+        };
+        let spend = digest(dreggference_wire::pool5::pool5_spend_d2_vk());
+        let fill = digest(dreggference_wire::coreceipt_flash::coreceipt_fill_d2_vk());
+        let consolidate = digest(dreggference_wire::pool5::pool5_consolidate_d2_vk());
+        ProfiledKeys {
+            // Segmented D12 PayWord: 260 rows peaked at 1,247,961 CU. The
+            // depth-ten Spine outbox pool key (POOL_SPEND_VK_DIGEST) also fits
+            // 260-row cranks; see svm_spine_vault.
+            everyday: vec![
+                digest(dreggference_wire::pool5_payword::pool5_payword_d2_vk()),
+                digest(dreggference_wire::pool5_payword::pool5_payword_d12_vk()),
+                spend,
+                joinsplit(2),
+                joinsplit(12),
+                fill,
+                consolidate,
+                dreggference_wire::pool_spend::POOL_SPEND_VK_DIGEST,
+            ],
+            standard: vec![spend, fill, consolidate],
+        }
+    })
+}
+
 fn profiled_pool5_weights(stage: &[u8], tier: u8) -> Option<u16> {
     use dreggference_wire::anon_pool::ZK_RECEIPT_TIER_STANDARD128;
     use dsig_solana_wire::wire::{STAGE_STATEMENTS_ROOT, STAGE_VK_DIGEST};
-    const PAYWORD: [u8; 32] = [
-        247, 184, 65, 77, 227, 123, 51, 254, 18, 170, 225, 246, 236, 240, 81, 9,
-        210, 88, 135, 137, 178, 76, 88, 101, 83, 179, 128, 5, 200, 63, 33, 116,
-    ];
-    // Segmented D12 PayWord pin. 260 rows peaked at 1,247,961 CU.
-    const PAYWORD_D12: [u8; 32] = [
-        174, 193, 59, 118, 242, 43, 210, 222, 246, 155, 37, 82, 150, 84, 4, 134,
-        183, 203, 168, 72, 109, 110, 34, 66, 221, 2, 237, 78, 122, 4, 163, 198,
-    ];
-    const SPEND: [u8; 32] = [
-        22, 239, 113, 29, 150, 167, 86, 22, 98, 34, 4, 151, 185, 218, 97, 44,
-        231, 189, 244, 232, 71, 109, 66, 1, 148, 48, 194, 114, 127, 77, 114, 10,
-    ];
-    const JOINSPLIT: [u8; 32] = [
-        0, 70, 90, 70, 253, 28, 78, 145, 249, 132, 54, 161, 198, 89, 136, 181,
-        109, 221, 180, 92, 92, 127, 163, 196, 231, 42, 93, 14, 23, 144, 163, 6,
-    ];
-    const FILL: [u8; 32] = [
-        22, 105, 194, 15, 43, 149, 115, 244, 156, 5, 178, 224, 28, 21, 183, 92,
-        151, 237, 199, 232, 142, 202, 49, 220, 149, 255, 61, 100, 66, 75, 109, 13,
-    ];
-    const CONSOLIDATE: [u8; 32] = [
-        6, 1, 158, 42, 213, 179, 129, 158, 192, 11, 129, 170, 144, 27, 116, 242,
-        144, 179, 174, 107, 177, 214, 217, 4, 38, 241, 236, 185, 163, 161, 197, 15,
-    ];
-    // Native segmented VK digest, not the monolithic EVM fixture digest.
-    const JOINSPLIT_D12: [u8; 32] = [
-        23, 189, 224, 158, 18, 164, 65, 208, 58, 19, 144, 172, 173, 203, 213, 247,
-        83, 151, 222, 58, 208, 176, 240, 63, 119, 31, 252, 252, 23, 198, 212, 61,
-    ];
-    // The depth-ten Spine outbox pool key also fits 260-row cranks.
-    // See the fused payout and challenged object in svm_spine_vault.
-    const EVERYDAY: &[[u8; 32]] = &[
-        PAYWORD, PAYWORD_D12, SPEND, JOINSPLIT, JOINSPLIT_D12, FILL, CONSOLIDATE,
-        dreggference_wire::pool_spend::POOL_SPEND_VK_DIGEST,
-    ];
-    const STANDARD: &[[u8; 32]] = &[SPEND, FILL, CONSOLIDATE];
     let digest = stage.get(STAGE_VK_DIGEST..STAGE_STATEMENTS_ROOT)?;
+    let listed = |keys: &[[u8; 32]]| keys.iter().any(|key| key == digest);
     // Signed v1 LiteSVM packets peaked at 1.252M and 1.212M CU respectively.
     match tier {
-        ZK_RECEIPT_TIER if EVERYDAY.iter().any(|key| key == digest) => Some(260),
+        ZK_RECEIPT_TIER if listed(&profiled_keys().everyday) => Some(260),
         // The prefix Spine rail is denser. 190 rows peak at 1.246M CU.
         ZK_RECEIPT_TIER if digest == dreggference_wire::spine_outbox::SPINE_OUTBOX_SLBC_VK_DIGEST => Some(190),
-        ZK_RECEIPT_TIER_STANDARD128 if STANDARD.iter().any(|key| key == digest) => Some(90),
+        ZK_RECEIPT_TIER_STANDARD128 if listed(&profiled_keys().standard) => Some(90),
         _ => None,
     }
 }
