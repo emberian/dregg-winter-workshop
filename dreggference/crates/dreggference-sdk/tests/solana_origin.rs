@@ -1,4 +1,6 @@
-//! Public local Chrome → Osaka Anvil event. No consensus attestation.
+//! Local Chrome → Osaka Anvil event. The signed checkpoint test uses
+//! a private Fulu committee over real execution hashes. Mainnet tests
+//! exercise the same writer separately, without a workshop payout.
 //! SOLANA_FILL_BIN replaces the log-only test fixture. SOLANA_FILL_PIN
 //! and SOLANA_FILL_EVIDENCE replace the positive pin and witness together
 //! for the same independently selected order in the deadline race.
@@ -646,3 +648,6 @@ fn competing_at_deadline() {
 
 #[path = "support/origin_adapter.rs"]
 mod origin_adapter;
+
+#[path = "support/finality.rs"]
+mod finality;

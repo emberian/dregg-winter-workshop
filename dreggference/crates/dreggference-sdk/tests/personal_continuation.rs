@@ -522,7 +522,8 @@ use dreggference_sdk::{
     spine_vault::origin::adapter::{Relay, RESULT_BYTES},
 };
 use litesvm::LiteSVM;
-use solana_account::Account;
+#[path = "support/finality.rs"]
+mod finality;
 use solana_instruction::Instruction;
 use solana_keypair::Keypair;
 use solana_signer::Signer;
@@ -628,6 +629,7 @@ fn exercise(root: &Path, refund_only: bool) {
     };
     let address = origin::reservation(program, watch.intent);
     let mut vm = LiteSVM::new();
+    finality::enroll(&mut vm, &p.lane);
     vm.add_program_from_file(program, std::env::var_os("DREGG_PROGRAM_SO").unwrap())
         .unwrap();
     vm.add_program_from_file(adapter, std::env::var_os("DREGG_FILL_ADAPTER_SO").unwrap())
@@ -720,18 +722,7 @@ fn exercise(root: &Path, refund_only: bool) {
     clock(&mut vm, t.expiry_timestamp + 86400);
     let raw = get("actual/pin.bin");
     let cp = Checkpoint::decode(&raw).unwrap();
-    let checkpoint = Address::new_unique();
-    vm.set_account(
-        checkpoint,
-        Account {
-            data: [b"DRGXCP01".as_slice(), &p.lane.spine_scope, &raw].concat(),
-            owner: Address::from([0xce; 32]),
-            lamports: vm.minimum_balance_for_rent_exemption(132),
-            executable: false,
-            rent_epoch: 0,
-        },
-    )
-    .unwrap();
+    let checkpoint = finality::write(&mut vm, adapter, &raw);
     let state = watch
         .resume(
             watch.genesis,
@@ -750,9 +741,7 @@ fn exercise(root: &Path, refund_only: bool) {
     };
     // Use a distinct signed strict proof on a fully funded twin order.
     let other_raw = get("other/pin.bin");
-    let mut other_cp = vm.get_account(&checkpoint).unwrap();
-    other_cp.data[40..].copy_from_slice(&other_raw);
-    other_vm.set_account(checkpoint, other_cp).unwrap();
+    finality::write(&mut other_vm, adapter, &other_raw);
     let other_watch = OriginWatch {
         intent: other.intent_id(),
         ..watch
@@ -836,10 +825,8 @@ fn exercise(root: &Path, refund_only: bool) {
     // No keys of the departed maker or controller are used for the refund.
     if refund_only {
         let mut alternate = vm;
-        let mut cp_account = alternate.get_account(&checkpoint).unwrap();
         let empty_pin = get("actual/empty-pin.bin");
-        cp_account.data[40..].copy_from_slice(&empty_pin);
-        alternate.set_account(checkpoint, cp_account).unwrap();
+        finality::write(&mut alternate, adapter, &empty_pin);
         let refund = relay
             .recover_packets(
                 &state,
@@ -871,9 +858,7 @@ fn exercise(root: &Path, refund_only: bool) {
         run("refund");
         cold_check(root, &p, pin, &refunded.data);
         // A subsequently offered valid fill cannot supersede the refund.
-        let mut cp = alternate.get_account(&checkpoint).unwrap();
-        cp.data[40..].copy_from_slice(&raw);
-        alternate.set_account(checkpoint, cp).unwrap();
+        finality::write(&mut alternate, adapter, &raw);
         for tx in &packets[..packets.len() - 1] {
             send(&mut alternate, tx, &[&payer, &scratch], true);
         }

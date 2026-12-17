@@ -38,6 +38,19 @@ fn fields(item: Item) -> Check<(Word, u64, u64)> {
     Ok((parent, height, time))
 }
 
+/// Extract the execution header shared by positive and absence evidence.
+/// The bytes remain untrusted until checked against an authenticated hash.
+pub fn execution_header(proof: &[u8]) -> Check<&[u8]> {
+    let bundle = super::bundle(proof)?;
+    if !bundle.list {
+        return Err("expected historical evidence");
+    }
+    let mut b = bundle.body;
+    Item::take(&mut b)?;
+    Item::take(&mut b)?;
+    Item::take(&mut b)?.bytes()
+}
+
 impl Cursor {
     pub fn new(spine: Word, pin: Checkpoint) -> Self {
         Self {
@@ -123,14 +136,10 @@ impl Cursor {
     /// Both fill and absence put the queried execution header in field 2.
     /// The normal evidence verifier still checks the complete statement.
     pub fn check_target(&self, proof: &[u8]) -> Check<()> {
-        let bundle = super::bundle(proof)?;
-        if !bundle.list || self.links == 0 {
+        if self.links == 0 {
             return Err("expected historical evidence");
         }
-        let mut b = bundle.body;
-        Item::take(&mut b)?;
-        Item::take(&mut b)?;
-        let raw = Item::take(&mut b)?.bytes()?;
+        let raw = execution_header(proof)?;
         if raw.len() > 4096 || keccak256_hash(raw) != self.pin.block_hash {
             return Err("wrong historical block");
         }

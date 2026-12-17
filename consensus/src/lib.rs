@@ -1,5 +1,6 @@
 //! Private relay experiment. Trust the predecessor and relay policy independently.
-//! No native Ethereum consensus or execution validation.
+//! The separate ethereum module validates Fulu finality updates. The
+//! private relay below has no authority over the Ethereum writer.
 use borsh::{BorshDeserialize, BorshSerialize};
 use curve25519_dalek::edwards::CompressedEdwardsY;
 use dreggference_wire::solana_fill::evidence::{self, Checkpoint, VerifiedEmpty, VerifiedFill};
@@ -190,8 +191,8 @@ impl State {
         (words(self.previous), words(self.id()))
     }
 
-    /// Data for the fill adapter. Only emit after advancing and publishing.
-    /// The checkpoint program still needs to authorize the account write.
+    /// Legacy private relay export for comparisons. The SBF consumer only
+    /// accepts DRGXCP02 from the enrolled Fulu writer.
     pub fn adapter_data(&self) -> [u8; 132] {
         let mut b = [0; 132];
         b[..8].copy_from_slice(b"DRGXCP01");
