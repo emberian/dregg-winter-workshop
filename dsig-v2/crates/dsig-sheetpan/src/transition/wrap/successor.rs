@@ -133,10 +133,12 @@ pub(in crate::transition::join) struct Recorded {
     pins: Vec<usize>,
 }
 
-/// The final codeword of one verified opening and its reads of it.
+/// The final codeword of one verified opening, its reads of it and the
+/// draws that address them.
 pub(in crate::transition::join) struct Read {
     code: Vec<E>,
     queries: Vec<(usize, [u64; 5])>,
+    raw: Vec<u64>,
 }
 
 fn limbs(v: &E) -> [u64; 5] {
@@ -286,10 +288,6 @@ pub(in crate::transition::join) fn wire(
         count: p.queries,
         word_pairs: vec![(0, 0)],
     });
-    let base = layout.word_range(reads).start;
-    for (q, &raw) in t.raw_queries.iter().enumerate() {
-        words[base + 8 * (block + q) + 6] = raw;
-    }
     super::authenticated::wire(
         layout,
         words,
@@ -322,7 +320,11 @@ pub(in crate::transition::join) fn wire(
         });
     }
     spec.dynamic_positions = exposed;
-    Ok(Read { code, queries })
+    Ok(Read {
+        code,
+        queries,
+        raw: t.raw_queries.clone(),
+    })
 }
 
 /// The key of a layout whose openings are wired: the one transform from
@@ -364,6 +366,14 @@ pub(in crate::transition::join) fn finish(
         queries[128 * i..128 * i + r.queries.len()].copy_from_slice(&r.queries);
     }
     lookup.fill_tuple_queries(&layout, &queries, &mut words);
+    // The lookup assigns its whole reads segment. Word six of a row is
+    // not its own: it holds the draw the row's address is cut from.
+    let base = layout.word_range(lookup.query_seg).start;
+    for (i, r) in read.iter().enumerate() {
+        for (q, &raw) in r.raw.iter().enumerate() {
+            words[base + 8 * (128 * i + q) + 6] = raw;
+        }
+    }
     // A key without an opening is completed by its caller, who validates.
     if !read.is_empty() {
         spec.validate(&layout).map_err(why)?;
