@@ -1,10 +1,12 @@
 //! One Solana slot, every proof it needs, in one table: what keeping up with Solana costs.
 //!
-//! The slot is mainnet 482,658,308 (epoch 1117), one of the 200 consecutive captured blocks
-//! 482,658,242 to 482,658,441 (`consensus/solcap`), chosen because a later block's footer (block
-//! 482,658,310, `consensus/helius/mainnet/block-482658310.footer.json`) carries its fast
-//! finalization certificate and its BlockId opening is captured
-//! (`consensus/solcap/mainnet/block-482658308.opening.json`). The statement the parts add up to is
+//! The slot is `$SOLANA_BLOCK_SLOT` (default mainnet 482,658,308, epoch 1117), one of the 200
+//! consecutive captured blocks 482,658,242 to 482,658,441 (`consensus/solcap`) whose transactions
+//! are tracked as `consensus/solcap/mainnet/block-<slot>.wire`. 482,658,308 and 482,658,395 have
+//! their fast finalization certificates captured (in the footers of blocks 482,658,310 and
+//! 482,658,396, `consensus/helius/mainnet`); 482,658,242, the first block of the chain, is the one
+//! whose change table Svm's replay exports in a form the bank step's emitter accepts. The
+//! statement the parts add up to is
 //! `SolanaLift.Consensus.Finality.finalized_roots_are_execution`: a receipt over BLAKE3 root records
 //! (what the bank step with tree openings proves, `Solana.OpenStep.stepCircuit_step`) from a
 //! checkpoint, ending at a bank hash that evidence finalizes (`Solana.AlpenglowBlock.run_finalizes`
@@ -20,18 +22,21 @@
 //!   (named in the row); its time is a measurement of the cost, not a proof of the slot.
 //! * `NOT PROVED YET`: no prover runs on this slot; the row carries an estimate and its source.
 //!
-//! The slot's counts (signatures, compressions, instructions) are [`CENSUS`]; where the slot's
-//! own artifacts are present in `$SOLANA_BLOCK_DIR` (`:`-separated directories) a stand-in row
-//! becomes a proved one:
+//! The slot's transactions and signatures are counted from its wire; a part is proved on the slot
+//! when its inputs exist:
 //!
-//! * `solana_bank_step.{slcl,vec}` and `solana_bank_hash.vec`, written by
-//!   `solana-consensus-emit DIR replay block-482658308.sbnk` (solana-lift/lean) from `svm-test
-//!   bankchange`'s export of Svm's replay: the bank step of the slot's whole change table and its
-//!   bank hash;
-//! * `ed25519_482658308.wit`: the Ed25519 sidecar's witnesses of every signature of the slot.
-//!
-//! Stand-ins read `$SOLANA_STEP_DIR` (the bank step of the captured private Agave bank `fill.json`,
-//! `solana_lattice_term.rs`) and `dsig-sidecar/circuits/ed25519_vectors.wit`.
+//! * finality: `dsig-sidecar/circuits/alpenglow_{cert,pairing}_<slot>_notarize.wit`
+//!   (`scripts/emit-all panzk/alpenglow-cert`); for another slot, slot 482,658,308's certificate
+//!   over the same 644 voters is the stand-in;
+//! * signatures: `dsig-sidecar/circuits/ed25519_<slot>.wit` (`scripts/emit-all dsig/ed25519-slots`,
+//!   `sidecar-emit ed25519-wire` of the slot's wire); otherwise copies of `ed25519_vectors.wit`;
+//! * bank: `<dir>/<slot>/solana_bank_step.{slcl,vec}` for a directory of `$SOLANA_BLOCK_DIR`
+//!   (`:`-separated), written by `solana-consensus-emit <dir>/<slot> replay block-<slot>.bank`
+//!   (solana-lift/lean) from the `SBNK` export of Svm's replay (persvati,
+//!   `/home/ember/mdpool/solcap/caps/chain2-482658242/banks`): the bank step of the slot's whole
+//!   change table, `Solana.Step.stepCircuit_step`. Otherwise the bank step with tree openings of
+//!   the captured private Agave bank `fill.json` in `$SOLANA_STEP_DIR` (`solana_lattice_term.rs`),
+//!   priced per compression and scaled to slot 482,658,242's count.
 //!
 //! Core-seconds are each part's prove wall time times the process's prover threads
 //! (`DSIG_THREADS`; exact at one thread), times the part's share of a slot (the epoch's key table
@@ -41,7 +46,7 @@
 //! the join tree above it.
 //!
 //! ```sh
-//! DSIG_THREADS=1 SOLANA_STEP_DIR=... cargo test --locked -p panzk-zkvm --test solana_block \
+//! DSIG_THREADS=1 SOLANA_BLOCK_SLOT=482658308 SOLANA_BLOCK_DIR=... SOLANA_STEP_DIR=... cargo test --locked -p panzk-zkvm --test solana_block \
 //!     -- --ignored --exact one_slot_every_part --nocapture
 //! ```
 use dsig_binfield::BinZkProfile;
@@ -58,38 +63,26 @@ use std::time::Instant;
 mod solana_vector;
 use solana_vector::placed;
 
-const SLOT: u64 = 482_658_308;
-/// The block whose footer carries the slot's finalization certificate.
-const CARRIER: u64 = 482_658_310;
+/// Captured fast certificates: (certified slot, the block whose footer carries it).
+const CERTIFICATES: [(u64, u64); 2] = [(482_658_308, 482_658_310), (482_658_395, 482_658_396)];
 const SLOT_SECONDS: f64 = 0.4;
 const EPOCH_SLOTS: f64 = 432_000.0;
 const CONTEXT: &[u8] = b"panzk-zkvm/tests/solana_block";
 const DST_POP: &[u8] = b"BLS_SIG_BLS12381G2_XMD:SHA-256_SSWU_RO_POP_";
 
-/// A slot's counts, the sizes its parts are proved or estimated at.
-struct Census {
-    slot: u64,
-    transactions: usize,
-    signatures: usize,
-    instructions: usize,
-    /// BLAKE3 compressions of the lattice terms with only the changed chunks opened, and with
-    /// every image hashed whole.
-    blake3_opened: usize,
-    blake3_whole: usize,
-    source: &'static str,
-}
+/// Slot 482,658,242's counts that no file of another slot gives (`docs/notes/solana-keep-up.md`,
+/// counted by `svmexec` from its capture): sBPF instructions executed, and BLAKE3 compressions of
+/// its lattice terms with only the changed chunks opened and with whole images (402,203 in the
+/// emitted whole-image step, `XOF` included).
+const REF_SLOT: u64 = 482_658_242;
+const REF_TRANSACTIONS: usize = 533;
+const REF_INSTRUCTIONS: usize = 7_650_624;
+const REF_BLAKE3_OPENED: usize = 165_000;
+const REF_BLAKE3_WHOLE: usize = 402_203;
 
-/// The counts of mainnet slot 482,658,242, counted from its capture by `svmexec`. Slot
-/// 482,658,308's own counts replace them when its capture is counted.
-const CENSUS: Census = Census {
-    slot: 482_658_242,
-    transactions: 533,
-    signatures: 554,
-    instructions: 7_650_624,
-    blake3_opened: 165_000,
-    blake3_whole: 404_790,
-    source: "docs/notes/solana-keep-up.md, slot 482,658,242 (the 200 captured slots average 1.3x its transactions)",
-};
+fn slot() -> u64 {
+    std::env::var("SOLANA_BLOCK_SLOT").ok().and_then(|s| s.replace(['_', ','], "").parse().ok()).unwrap_or(482_658_308)
+}
 
 #[derive(Clone, Copy, PartialEq)]
 enum Status {
@@ -181,15 +174,18 @@ fn hash_to_g2(msg: &[u8]) -> G2Coords {
 /// The epoch's key table and the slot's fast certificate: the epoch proved once on the 644 key
 /// copies of the rank map, the certificate on that proof's committed table; a fresh receiver
 /// takes the keys from the epoch's stakes in the carrier's `SOLCAP01` sidecar, the bits, signature
-/// and payload from the carrier's footer, and hashes `H` itself.
-fn finality(rows: &mut Vec<Row>) {
-    let (carrier, stakes) = solcap_rows(&repo(&format!("consensus/helius/mainnet/block-{CARRIER}.footer.solcap"))).unwrap();
-    assert_eq!(carrier, CARRIER);
+/// and payload from the carrier's footer, and hashes `H` itself. A slot without a captured
+/// certificate gets slot 482,658,308's, over the same epoch's voters, as a stand-in.
+fn finality(slot: u64, rows: &mut Vec<Row>) {
+    let own = CERTIFICATES.iter().find(|c| c.0 == slot).copied();
+    let (certified, carrier) = own.unwrap_or(CERTIFICATES[0]);
+    let (read, stakes) = solcap_rows(&repo(&format!("consensus/helius/mainnet/block-{carrier}.footer.solcap"))).unwrap();
+    assert_eq!(read, carrier);
     let table = rank_map(&stakes);
     let n = table.len();
-    let footer = String::from_utf8(repo(&format!("consensus/helius/mainnet/block-{CARRIER}.footer.json"))).unwrap();
+    let footer = String::from_utf8(repo(&format!("consensus/helius/mainnet/block-{carrier}.footer.json"))).unwrap();
     let cert = FastCertificate::from_footer(&footer, n).unwrap();
-    assert_eq!(cert.slot, SLOT, "the carrier's footer certifies the slot");
+    assert_eq!(cert.slot, certified, "the carrier's footer certifies the slot");
     assert!(cert.reaches_fast_threshold(&table));
     let signers = cert.bits.iter().filter(|&&b| b).count();
 
@@ -204,9 +200,9 @@ fn finality(rows: &mut Vec<Row>) {
 
     let prover = BlsCertificate::new::<FpBls381>(n, profile).unwrap();
     let cert_copies =
-        parse_witnesses(&sidecar_circuit(&format!("alpenglow_cert_{SLOT}_notarize.wit")), prover.cert.circuit.in_size).unwrap();
+        parse_witnesses(&sidecar_circuit(&format!("alpenglow_cert_{certified}_notarize.wit")), prover.cert.circuit.in_size).unwrap();
     let pairing_copy =
-        parse_witnesses(&sidecar_circuit(&format!("alpenglow_pairing_{SLOT}_notarize.wit")), prover.pairing.circuit.in_size)
+        parse_witnesses(&sidecar_circuit(&format!("alpenglow_pairing_{certified}_notarize.wit")), prover.pairing.circuit.in_size)
             .unwrap()
             .remove(0);
     reset_peak();
@@ -235,13 +231,16 @@ fn finality(rows: &mut Vec<Row>) {
         part: "finality: fast certificate",
         statement: "Dsig.Sidecar.Bls.CertReceived; Solana.AlpenglowBlock.run_finalizes",
         instances: format!("1 certificate, {signers} of {n} voters"),
-        status: Status::Proved,
+        status: if own.is_some() { Status::Proved } else { Status::StandIn },
         prove_ms: Some(cp_ms),
         verify_ms: Some(cv_ms),
         bytes: Some(cproof.byte_len(&r_cert)),
         peak_mb: cp_mb,
         core_s: cp_ms / 1e3 * th,
-        note: format!("certificate of slot {SLOT} in block {CARRIER}'s footer, {}", profile.name()),
+        note: match own {
+            Some(_) => format!("the slot's certificate in block {carrier}'s footer, {}", profile.name()),
+            None => format!("slot {certified}'s certificate (block {carrier}'s footer), same epoch and voters; this slot's is not captured; {}", profile.name()),
+        },
     });
     rows.push(Row {
         part: "finality: epoch key table",
@@ -257,20 +256,77 @@ fn finality(rows: &mut Vec<Row>) {
     });
 }
 
+/// A compact-u16 at `i`: the value and the index after it.
+fn short_vec(t: &[u8], i: usize) -> (usize, usize) {
+    let (mut v, mut j) = (0usize, i);
+    for shift in [0, 7, 14] {
+        let b = t[j] as usize;
+        j += 1;
+        v |= (b & 0x7f) << shift;
+        if b < 0x80 {
+            break;
+        }
+    }
+    (v, j)
+}
+
+/// Every signature of a block in `SVMWIRE1` form (`consensus/solcap/src/blockctx.rs` `wire`),
+/// in block order, as the receiver reads them: signer key, signature `R || S`, and the signed
+/// message. Legacy and v0 put a short-vec of signatures before the message; v1 (prefix `0x81`,
+/// SIMD-0385) the message first, its keys at byte 42, then its `header[0]` signatures
+/// (`consensus/solcap/src/tx.rs`). Also the transaction count.
+fn wire_signatures(b: &[u8]) -> (usize, Vec<([u8; 32], [u8; 64], Vec<u8>)>) {
+    assert_eq!(&b[..8], b"SVMWIRE1");
+    let (mut o, mut txs, mut out) = (8, 0, Vec::new());
+    while o < b.len() {
+        let n = u16::from_le_bytes([b[o], b[o + 1]]) as usize;
+        let t = &b[o + 2..o + 2 + n];
+        o += 2 + n;
+        txs += 1;
+        let key = |at: usize| -> [u8; 32] { t[at..at + 32].try_into().unwrap() };
+        let sig = |at: usize| -> [u8; 64] { t[at..at + 64].try_into().unwrap() };
+        if t[0] == 0x81 {
+            let (nsig, nkeys) = (t[1] as usize, t[41] as usize);
+            assert!(nsig <= nkeys);
+            let m = t.len() - 64 * nsig;
+            out.extend((0..nsig).map(|j| (key(42 + 32 * j), sig(m + 64 * j), t[..m].to_vec())));
+        } else {
+            let (nsig, p) = short_vec(t, 0);
+            let m = p + 64 * nsig;
+            let h = if t[m] == 0x80 { m + 1 } else { m };
+            assert_eq!(t[h] as usize, nsig, "the header counts the transaction's signatures");
+            let (nkeys, q) = short_vec(t, h + 3);
+            assert!(nsig <= nkeys);
+            out.extend((0..nsig).map(|j| (key(q + 32 * j), sig(p + 64 * j), t[m..].to_vec())));
+        }
+    }
+    (txs, out)
+}
+
 /// The slot's Ed25519 signatures as one batch of the sidecar's circuit
-/// (`Dsig.Sidecar.Ed25519.ed25519Sidecar_batch_sound`); standalone mode, so the receiver supplies
-/// each `k = SHA-512(R || A || M) mod L` from the messages.
-fn signatures(rows: &mut Vec<Row>) {
-    let own = from_dirs("SOLANA_BLOCK_DIR", &format!("ed25519_{SLOT}.wit"));
+/// (`Dsig.Sidecar.Ed25519.ed25519Sidecar_batch_sound`). Standalone mode: the receiver reads each
+/// key, signature and message from the slot's transactions (`block-<slot>.wire`, captured) and
+/// computes `k = SHA-512(R || A || M) mod L` itself ([`ed25519::challenge`]); the proof verifies
+/// against exactly those, so it gives `verify_strict` of every signature of the slot
+/// (`Dsig.Sidecar.Link.public_verifyStrict`). The witnesses are `sidecar-emit ed25519-wire`'s
+/// (`ed25519_<slot>.wit`, `scripts/emit-all dsig/ed25519-slots`); without them the batch is the
+/// same size of copies of `ed25519_vectors.wit`, a stand-in. Returns the transaction and signature
+/// counts.
+fn signatures(slot: u64, rows: &mut Vec<Row>) -> (usize, usize) {
+    let (txs, sigs) = wire_signatures(&repo(&format!("consensus/solcap/mainnet/block-{slot}.wire")));
+    let items: Vec<([u8; 32], [u8; 64], [u8; 32])> =
+        sigs.iter().map(|(key, sig, msg)| (*key, *sig, ed25519::challenge(key, sig, msg))).collect();
+    let own = std::fs::read(format!("{}/../../../dsig-v2/crates/dsig-sidecar/circuits/ed25519_{slot}.wit", env!("CARGO_MANIFEST_DIR"))).ok();
     let (status, copies, what) = match &own {
-        Some(w) => (Status::Proved, ed25519::parse_witnesses(w).unwrap(), format!("the {} signatures of slot {SLOT}", CENSUS.signatures)),
+        Some(w) => (Status::Proved, ed25519::parse_witnesses(w).unwrap(), format!("the signatures of the slot's {txs} transactions")),
         None => {
             let real = ed25519::parse_witnesses(&sidecar_circuit("ed25519_vectors.wit")).unwrap();
-            let copies: Vec<Vec<Fp25519>> = (0..CENSUS.signatures).map(|i| real[i % real.len()].clone()).collect();
-            (Status::StandIn, copies, "copies of ed25519_vectors.wit (RFC 8032 and one mainnet signature); the slot's own witnesses are not emitted yet".into())
+            let copies: Vec<Vec<Fp25519>> = (0..items.len()).map(|i| real[i % real.len()].clone()).collect();
+            (Status::StandIn, copies, format!("copies of ed25519_vectors.wit at the slot's signature count; ed25519_{slot}.wit not emitted"))
         }
     };
     let n = copies.len();
+    assert_eq!(n, items.len(), "one input vector per signature of the slot");
     let profile = CircleP256Profile::Everyday80;
     let sc = ed25519::batch::<Fp25519>(n, profile).unwrap();
     let mut rng = XofRng::from_seed([0x25; 32]);
@@ -280,11 +336,16 @@ fn signatures(rows: &mut Vec<Row>) {
     let (p_ms, mb) = (t.elapsed().as_secs_f64() * 1e3, peak_mb());
     let receiver = ed25519::batch::<Fp25519>(n, profile).unwrap();
     let t = Instant::now();
-    receiver.verify(&pubs, &proof).unwrap();
+    if status == Status::Proved {
+        ed25519::verify_batch(&receiver, &items, &proof).unwrap();
+        let mut other = items.clone();
+        other[n / 2].2[0] ^= 1;
+        assert!(ed25519::verify_batch(&receiver, &other, &proof).is_err(), "the proof is for the slot's own challenges");
+    } else {
+        receiver.verify(&pubs, &proof).unwrap();
+    }
     let v_ms = t.elapsed().as_secs_f64() * 1e3;
-    let mut other = pubs.clone();
-    other[ed25519::PUBLIC_BITS + 3] ^= true;
-    assert!(receiver.verify(&other, &proof).is_err());
+    let msg_bytes: usize = sigs.iter().map(|s| s.2.len()).sum();
     rows.push(Row {
         part: "signatures: Ed25519 verify_strict",
         statement: "Dsig.Sidecar.Ed25519.ed25519Sidecar_batch_sound; Dsig.Sidecar.Link.public_verifyStrict",
@@ -295,8 +356,9 @@ fn signatures(rows: &mut Vec<Row>) {
         bytes: Some(proof.byte_len(&receiver)),
         peak_mb: mb,
         core_s: p_ms / 1e3 * threads() as f64,
-        note: format!("{what}; {}", profile.name()),
+        note: format!("{what}; k by the receiver over {msg_bytes} message bytes; {}", profile.name()),
     });
+    (txs, n)
 }
 
 /// The witness of a slab circuit from the words a vector places (as `solana_lattice_term.rs`):
@@ -322,9 +384,10 @@ fn solve(circuit: &LoadedSlabCircuit, index: &[usize], values: &[u64]) -> Vec<u6
 }
 
 /// Solve, prove and receive one bank-step circuit; its output must be the bank hash the vector's
-/// trailer records. Returns prove ms, verify ms, bytes, peak MB and the BLAKE3 and SHA-256
-/// compression counts.
-fn bank_proof(slcl: &[u8], vec: &[u8]) -> (f64, f64, usize, Option<u64>, usize, usize) {
+/// trailer records. Returns prove ms, verify ms, bytes, peak MB, the instances of each arx block
+/// (the lattice terms' BLAKE3, the bank hash's SHA-256, for the whole-image step the XOF's
+/// BLAKE3) and the circuit's words.
+fn bank_proof(slcl: &[u8], vec: &[u8]) -> (f64, f64, usize, Option<u64>, Vec<usize>, usize) {
     let circuit = LoadedSlabCircuit::from_slcl_bytes(slcl).unwrap();
     let (index, values, frozen) = placed(vec);
     let witness = solve(&circuit, &index, &values);
@@ -347,30 +410,28 @@ fn bank_proof(slcl: &[u8], vec: &[u8]) -> (f64, f64, usize, Option<u64>, usize, 
     let mut other = io.clone();
     *other.last_mut().unwrap() ^= 1;
     assert!(verify_slab_circuit(&receiver, &other, CONTEXT, profile, &decoded).is_err());
-    let c = circuit.arx_instances();
-    let blake3 = c.first().copied().unwrap_or(0);
-    let sha = c.iter().skip(1).sum();
-    (p_ms, v_ms, proof.len(), mb, blake3, sha)
+    (p_ms, v_ms, proof.len(), mb, circuit.arx_instances(), circuit.num_words())
 }
 
 /// The accounts lattice hash and the bank hash: the slot's own bank step when it is emitted,
-/// otherwise the bank step with tree openings of the captured private bank, scaled to the slot's
-/// compressions by its price per compression.
-fn bank(rows: &mut Vec<Row>) {
+/// otherwise the bank step with tree openings of the captured private bank, scaled to slot
+/// 482,658,242's compressions by its price per compression.
+fn bank(slot: u64, rows: &mut Vec<Row>) {
     let th = threads() as f64;
-    if let (Some(slcl), Some(vec)) = (from_dirs("SOLANA_BLOCK_DIR", "solana_bank_step.slcl"), from_dirs("SOLANA_BLOCK_DIR", "solana_bank_step.vec")) {
-        let (p, v, b, mb, blake3, sha) = bank_proof(&slcl, &vec);
+    let at = |name: &str| from_dirs("SOLANA_BLOCK_DIR", &format!("{slot}/{name}"));
+    if let (Some(slcl), Some(vec)) = (at("solana_bank_step.slcl"), at("solana_bank_step.vec")) {
+        let (p, v, b, mb, arx, words) = bank_proof(&slcl, &vec);
         rows.push(Row {
             part: "bank: lattice hash and bank hash",
             statement: "Solana.Step.stepCircuit_step; Solana.BankComplete.bank_iff_key",
-            instances: format!("{blake3} BLAKE3, {sha} SHA-256 compressions"),
+            instances: format!("{} compressions {arx:?}", arx.iter().sum::<usize>()),
             status: Status::Proved,
             prove_ms: Some(p),
             verify_ms: Some(v),
             bytes: Some(b),
             peak_mb: mb,
             core_s: p / 1e3 * th,
-            note: format!("slot {SLOT}'s whole change table from Svm's replay, Everyday80"),
+            note: format!("the slot's whole change table from Svm's replay, every image hashed whole, {words} words, one proof, Everyday80"),
         });
         return;
     }
@@ -378,43 +439,48 @@ fn bank(rows: &mut Vec<Row>) {
         rows.push(Row::estimate(
             "bank: lattice hash and bank hash",
             "Solana.OpenStep.stepCircuit_step",
-            format!("{} BLAKE3 compressions (changed chunks opened)", CENSUS.blake3_opened),
-            CENSUS.blake3_opened as f64 * 183e-6,
-            "no bank step in SOLANA_STEP_DIR; 183 us per compression (bank step, 1.10 s for 6,041)".into(),
+            format!("{REF_BLAKE3_OPENED} BLAKE3 compressions (changed chunks opened, slot {REF_SLOT})"),
+            REF_BLAKE3_OPENED as f64 * 183e-6,
+            "no bank step in SOLANA_BLOCK_DIR or SOLANA_STEP_DIR; 183 us a compression (bank step, 1.10 s for 6,041)".into(),
         ));
         return;
     };
-    let (p, v, b, mb, blake3, sha) = bank_proof(&slcl, &vec);
-    let per = p / 1e3 * th / (blake3 + sha) as f64;
+    let (p, v, b, mb, arx, _) = bank_proof(&slcl, &vec);
+    let n: usize = arx.iter().sum();
+    let per = p / 1e3 * th / n as f64;
     rows.push(Row {
         part: "bank: lattice hash and bank hash",
         statement: "Solana.OpenStep.stepCircuit_step",
-        instances: format!("{} BLAKE3 compressions (changed chunks opened)", CENSUS.blake3_opened),
+        instances: format!("{REF_BLAKE3_OPENED} BLAKE3 compressions (changed chunks opened, slot {REF_SLOT})"),
         status: Status::StandIn,
         prove_ms: Some(p),
         verify_ms: Some(v),
         bytes: Some(b),
         peak_mb: mb,
-        core_s: per * CENSUS.blake3_opened as f64,
+        core_s: per * REF_BLAKE3_OPENED as f64,
         note: format!(
-            "measured on the private Agave bank fill.json ({blake3} BLAKE3 + {sha} SHA-256: {:.0} us a compression), scaled to the slot; \
-             whole images would be {} compressions, {:.0} core-s; the slot's change table is not emitted yet",
+            "measured on the private Agave bank fill.json ({arx:?} compressions: {:.0} us each), scaled; whole images would be \
+             {REF_BLAKE3_WHOLE} compressions, {:.0} core-s; the slot's bank step is not in SOLANA_BLOCK_DIR",
             per * 1e6,
-            CENSUS.blake3_whole,
-            per * CENSUS.blake3_whole as f64,
+            per * REF_BLAKE3_WHOLE as f64,
         ),
     });
 }
 
 /// The parts no prover runs on a real slot yet, with their estimates and sources.
-fn estimates(rows: &mut Vec<Row>) {
+fn estimates(txs: usize, sigs: usize, rows: &mut Vec<Row>) {
     let note = "docs/notes/solana-keep-up.md";
+    let instructions = REF_INSTRUCTIONS * txs / REF_TRANSACTIONS;
     rows.push(Row::estimate(
         "execution: every transaction",
         "SolanaLift.Checked.checkedLane_run (TransferChecked only)",
-        format!("{} transactions, {} sBPF instructions", CENSUS.transactions, CENSUS.instructions),
-        CENSUS.instructions as f64 * 1.03e-6,
-        format!("no transaction of a real slot is proved; 1.03 us an instruction, function-path templates (0.67 whole-run, 2.3 segments), {note}"),
+        format!("{txs} transactions, about {instructions} sBPF instructions"),
+        instructions as f64 * 1.03e-6,
+        format!(
+            "no transaction of a real slot is proved; instructions at slot {REF_SLOT}'s {:.0} a transaction; 1.03 us an instruction, \
+             function-path templates (0.67 whole-run, 2.3 segments), {note}",
+            REF_INSTRUCTIONS as f64 / REF_TRANSACTIONS as f64
+        ),
     ));
     rows.push(Row::estimate(
         "execution: cold tier and read/write table",
@@ -426,14 +492,14 @@ fn estimates(rows: &mut Vec<Row>) {
     rows.push(Row::estimate(
         "signatures: challenge k = SHA-512(R||A||M)",
         "Dsig.Curves.HashCircuit",
-        format!("about {} SHA-512 compressions", 11 * CENSUS.signatures),
-        4.9,
+        format!("about {} SHA-512 compressions", 11 * sigs),
+        4.9 * sigs as f64 / 554.0,
         format!("the receiver computes k from the messages; in a proof about 0.8 ms a compression ({note})"),
     ));
     rows.push(Row::estimate(
         "signatures: link to the binary side",
         "Dsig.Sidecar.ParityLink",
-        format!("{} signatures", CENSUS.signatures),
+        format!("{sigs} signatures"),
         0.0,
         format!("not measured for Ed25519; secp256k1's link is 34.0 s against 13.5 s standalone at 320 copies ({note})"),
     ));
@@ -460,14 +526,9 @@ fn estimates(rows: &mut Vec<Row>) {
     ));
 }
 
-fn print_table(rows: &[Row]) {
+fn print_table(slot: u64, txs: usize, sigs: usize, rows: &[Row]) {
     let th = threads();
-    println!(
-        "\nslot {SLOT}: every proof it needs (counts of slot {}: {}; prover threads {th}, load {})",
-        CENSUS.slot,
-        CENSUS.source,
-        load()
-    );
+    println!("\nslot {slot}: every proof it needs ({txs} transactions, {sigs} signatures; prover threads {th}, load {})", load());
     println!("{:<44} {:<15} {:>10} {:>9} {:>9} {:>8} {:>9}  {:<34} {}", "part", "status", "prove ms", "verify ms", "bytes", "peak MB", "core-s", "instances", "statement; note");
     let opt = |x: Option<f64>| x.map_or("-".into(), |v| format!("{v:.1}"));
     for r in rows {
@@ -513,10 +574,161 @@ fn print_table(rows: &[Row]) {
 #[test]
 #[ignore = "proves the epoch's 644 key copies (about 7 GB) and the slot's parts; needs scripts/emit-all panzk/alpenglow-cert and SOLANA_STEP_DIR"]
 fn one_slot_every_part() {
+    let slot = slot();
     let mut rows = Vec::new();
-    finality(&mut rows);
-    signatures(&mut rows);
-    bank(&mut rows);
-    estimates(&mut rows);
-    print_table(&rows);
+    finality(slot, &mut rows);
+    let (txs, sigs) = signatures(slot, &mut rows);
+    bank(slot, &mut rows);
+    estimates(txs, sigs, &mut rows);
+    print_table(slot, txs, sigs, &rows);
+}
+
+/// One slot's proving work with its inputs loaded and witnesses solved: the certificate on the
+/// epoch's committed table, the signature batch, and the bank step (the slot's own from
+/// `$SOLANA_BLOCK_DIR`, else the private bank's tree-opened step from `$SOLANA_STEP_DIR`).
+struct SlotWork<'a> {
+    cert: &'a BlsCertificate,
+    table: &'a dsig_sidecar::sidecar::TableState<FpBls381>,
+    cert_copies: Vec<Vec<FpBls381>>,
+    pairing_copy: Vec<FpBls381>,
+    sigs: dsig_sidecar::sidecar::Sidecar<Fp25519>,
+    sig_copies: Vec<Vec<Fp25519>>,
+    bank: LoadedSlabCircuit,
+    bank_io: Vec<u64>,
+    bank_witness: Vec<u64>,
+}
+
+impl SlotWork<'_> {
+    /// Prove the three parts one after another on the calling thread; each proof is checked by
+    /// its verifier. Returns the prove wall ms.
+    fn prove(&self, seed: u8) -> f64 {
+        let mut rng = XofRng::from_seed([seed; 32]);
+        let t = Instant::now();
+        let (_, cproof) = self.cert.prove::<FpBls381>(self.table, &self.cert_copies, &self.pairing_copy, &mut rng).unwrap();
+        let (pubs, sproof) = self.sigs.prove::<Fp25519>(&self.sig_copies, &mut rng).unwrap();
+        let bproof =
+            prove_slab_circuit(&self.bank, &self.bank_io, &self.bank_witness, CONTEXT, BinZkProfile::Everyday80, &mut rng).unwrap();
+        let ms = t.elapsed().as_secs_f64() * 1e3;
+        assert!(cproof.byte_len(self.cert) > 0);
+        self.sigs.verify(&pubs, &sproof).unwrap();
+        verify_slab_circuit(&self.bank, &self.bank_io, CONTEXT, BinZkProfile::Everyday80, &bproof).unwrap();
+        ms
+    }
+}
+
+/// A stream of slots arriving every `interval` seconds, proved by `workers` threads that each
+/// take the next slot that has arrived. Returns per slot (arrival, finish) in seconds from the
+/// stream's start.
+fn stream(work: &SlotWork, slots: usize, workers: usize, interval: f64) -> Vec<(f64, f64)> {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let next = AtomicUsize::new(0);
+    let done = Mutex::new(vec![(0.0, 0.0); slots]);
+    let t0 = Instant::now();
+    std::thread::scope(|s| {
+        for _ in 0..workers {
+            s.spawn(|| loop {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                if i >= slots {
+                    return;
+                }
+                let arrival = i as f64 * interval;
+                let now = t0.elapsed().as_secs_f64();
+                if arrival > now {
+                    std::thread::sleep(std::time::Duration::from_secs_f64(arrival - now));
+                }
+                work.prove(i as u8);
+                done.lock().unwrap()[i] = (arrival, t0.elapsed().as_secs_f64());
+            });
+        }
+    });
+    done.into_inner().unwrap()
+}
+
+/// Consecutive slots proved in parallel: a stream of `SOLANA_STREAM_SLOTS` slots (default three
+/// per worker), each the slot's work of [`SlotWork`], arriving at a fixed interval and proved by
+/// `SOLANA_STREAM_WORKERS` threads (default 4; run with `DSIG_THREADS=1` so a worker is one
+/// core). One slot's cost `c` is measured first; the stream then runs at an interval of
+/// `c / workers` times 1.25 (enough cores) and times 0.8 (too few). With enough cores every slot's
+/// lag (finish minus arrival) stays about one slot's latency however long the stream runs; with
+/// too few it grows with every slot. A 400 ms slot needs `c / 0.4` such cores. The certificate is
+/// the slot's when captured, else slot 482,658,308's; the signatures are the slot's when their
+/// witnesses are emitted, else copies of the vectors.
+#[test]
+#[ignore = "proves the epoch's key table and then a stream of slots on several threads (several GB each)"]
+fn consecutive_slots_in_parallel_keep_a_finite_lag() {
+    let slot = slot();
+    let workers: usize = std::env::var("SOLANA_STREAM_WORKERS").ok().and_then(|s| s.parse().ok()).unwrap_or(4);
+    let slots: usize = std::env::var("SOLANA_STREAM_SLOTS").ok().and_then(|s| s.parse().ok()).unwrap_or(3 * workers);
+
+    let (certified, carrier) = CERTIFICATES.iter().find(|c| c.0 == slot).copied().unwrap_or(CERTIFICATES[0]);
+    let (_, stakes) = solcap_rows(&repo(&format!("consensus/helius/mainnet/block-{carrier}.footer.solcap"))).unwrap();
+    let n = rank_map(&stakes).len();
+    let profile = CircleP256Profile::Everyday80;
+    let epoch = BlsEpoch::new::<FpBls381>(n, profile).unwrap();
+    let key_copies = parse_witnesses(&sidecar_circuit("alpenglow_keys_1117.wit"), epoch.keys.circuit.in_size).unwrap();
+    let (_, _, table) = epoch.prove::<FpBls381>(&key_copies, &mut XofRng::from_seed([0x5b; 32])).unwrap();
+    let cert = BlsCertificate::new::<FpBls381>(n, profile).unwrap();
+
+    let (_, sigs) = wire_signatures(&repo(&format!("consensus/solcap/mainnet/block-{slot}.wire")));
+    let sig_copies = match std::fs::read(format!("{}/../../../dsig-v2/crates/dsig-sidecar/circuits/ed25519_{slot}.wit", env!("CARGO_MANIFEST_DIR"))) {
+        Ok(w) => ed25519::parse_witnesses(&w).unwrap(),
+        Err(_) => {
+            let real = ed25519::parse_witnesses(&sidecar_circuit("ed25519_vectors.wit")).unwrap();
+            (0..sigs.len()).map(|i| real[i % real.len()].clone()).collect()
+        }
+    };
+    let at = |name: &str| from_dirs("SOLANA_BLOCK_DIR", &format!("{slot}/{name}"));
+    let (slcl, vec) = match (at("solana_bank_step.slcl"), at("solana_bank_step.vec")) {
+        (Some(s), Some(v)) => (s, v),
+        _ => (
+            from_dirs("SOLANA_STEP_DIR", "solana_bank_step_open.slcl").expect("a bank step in SOLANA_BLOCK_DIR or SOLANA_STEP_DIR"),
+            from_dirs("SOLANA_STEP_DIR", "solana_bank_step_open.vec").unwrap(),
+        ),
+    };
+    let bank = LoadedSlabCircuit::from_slcl_bytes(&slcl).unwrap();
+    let (index, values, _) = placed(&vec);
+    let bank_witness = solve(&bank, &index, &values);
+    let bank_io = bank.pub_io_words().iter().map(|&i| bank_witness[i]).collect();
+    let work = SlotWork {
+        cert: &cert,
+        table: &table,
+        cert_copies: parse_witnesses(&sidecar_circuit(&format!("alpenglow_cert_{certified}_notarize.wit")), cert.cert.circuit.in_size).unwrap(),
+        pairing_copy: parse_witnesses(&sidecar_circuit(&format!("alpenglow_pairing_{certified}_notarize.wit")), cert.pairing.circuit.in_size)
+            .unwrap()
+            .remove(0),
+        sigs: ed25519::batch::<Fp25519>(sig_copies.len(), profile).unwrap(),
+        sig_copies,
+        bank,
+        bank_io,
+        bank_witness,
+    };
+    work.prove(0xFF);
+    let c = work.prove(0xFE) / 1e3;
+    println!(
+        "\nslot {slot}'s work (certificate, {} signatures, bank step): {c:.2} s on one worker; {workers} workers, {slots} slots, \
+         prover threads {}, load {}",
+        work.sig_copies.len(),
+        threads(),
+        load()
+    );
+    for spacing in [1.25, 0.8] {
+        let interval = c / workers as f64 * spacing;
+        let lags: Vec<f64> = stream(&work, slots, workers, interval).iter().map(|(a, f)| f - a).collect();
+        let half = slots / 2;
+        let max = |xs: &[f64]| xs.iter().copied().fold(0.0f64, f64::max);
+        println!(
+            "interval {interval:.2} s ({spacing} x cost/workers): lag per slot {:?} s; max lag first half {:.1} s, second half {:.1} s",
+            lags.iter().map(|l| (l * 10.0).round() / 10.0).collect::<Vec<_>>(),
+            max(&lags[..half]),
+            max(&lags[half..]),
+        );
+        if spacing > 1.0 {
+            assert!(max(&lags[half..]) < 2.5 * c, "with enough workers the lag stays near one slot's latency");
+        }
+    }
+    println!(
+        "at 400 ms slots this work keeps a finite lag of about {c:.1} s (one slot's latency, plus the join tree) on {:.0} cores",
+        c / SLOT_SECONDS
+    );
 }
