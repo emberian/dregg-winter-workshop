@@ -63,10 +63,6 @@ def vector (n : Nat) (j : Json) : Check (Vector UInt8 n) := do
 
 def word (j : Json) : Check Ssz.Word := vector 32 j
 
-def hash (a b : Ssz.Word) : Ssz.Word :=
-  let digest := (PanZk.Passkey.sha256 (a.toList ++ b.toList)).toArray
-  Vector.ofFn fun i => digest[i.val]!
-
 def pad (xs : List UInt8) : Ssz.Word := Vector.ofFn fun i => xs[i.val]?.getD 0
 
 def words (j : Json) : Check (List Ssz.Word) := do
@@ -94,13 +90,13 @@ def payload (e : Json) : Check Ssz.Payload := do
     feeRecipientPadded := pad (← vector 20 (← field e "fee_recipient")).toList
     stateRoot := ← word (← field e "state_root")
     receiptsRoot := ← word (← field e "receipts_root")
-    logsBloomRoot := Ssz.tree hash bloomFields 3
+    logsBloomRoot := Ssz.tree Ssz.sha bloomFields 3
     prevRandao := ← word (← field e "prev_randao")
     blockNumber := ← u64 (← field e "block_number")
     gasLimit := ← u64 (← field e "gas_limit")
     gasUsed := ← u64 (← field e "gas_used")
     timestamp := ← u64 (← field e "timestamp")
-    extraDataRoot := hash (pad extra) (Ssz.chunk (UInt64.ofNat extra.length))
+    extraDataRoot := Ssz.sha (pad extra) (Ssz.chunk (UInt64.ofNat extra.length))
     baseFeeLE := Vector.ofFn fun i => UInt8.ofNat (fee / 256^i.val)
     blockHash := ← word (← field e "block_hash")
     transactionsRoot := ← word (← field e "transactions_root")
@@ -112,7 +108,7 @@ def checkedHeader (j : Json) : Check (Ssz.Header × Ssz.Payload) := do
   let h ← header j
   let e ← payload (← field j "execution")
   let p ← words (← field j "execution_branch")
-  ensure (Ssz.branch hash (e.root hash) p 25 h.body) "execution SSZ branch"
+  ensure (Ssz.branch Ssz.sha (e.root Ssz.sha) p 25 h.body) "execution SSZ branch"
   pure (h,e)
 
 def committee (d : Json) (name : String) (index : Nat) (state : Ssz.Word) : Check Ssz.Committee := do
@@ -122,7 +118,7 @@ def committee (d : Json) (name : String) (index : Nat) (state : Ssz.Word) : Chec
   if h : keys.size = 512 then
     let roster : Ssz.Committee := ⟨fun i => keys[i.val]'(by omega), aggregate⟩
     let p ← words (← field d (name ++ "_branch"))
-    ensure (Ssz.branch hash (roster.root hash) p index state) "committee SSZ branch"
+    ensure (Ssz.branch Ssz.sha (roster.root Ssz.sha) p index state) "committee SSZ branch"
     pure roster
   else throw "committee size"
 
@@ -146,14 +142,14 @@ def project (wrapper : Json) (rotate : Bool) (keys : Ssz.Committee)
   let aj ← field d "attested_header"
   let a ← header aj
   let ae ← payload (← field aj "execution")
-  let attested := Ssz.branch hash (ae.root hash) (← words (← field aj "execution_branch")) 25 a.body
+  let attested := Ssz.branch Ssz.sha (ae.root Ssz.sha) (← words (← field aj "execution_branch")) 25 a.body
   let fj ← field d "finalized_header"
   let f ← header fj
   let e ← payload (← field fj "execution")
   let p ← words (← field d "finality_branch")
-  let paths := Ssz.fromHeaders hash a f e p (← words (← field fj "execution_branch"))
-  let root := a.root hash
-  let finality := Ssz.checkExecution hash root e.blockHash paths
+  let paths := Ssz.fromHeaders Ssz.sha a f e p (← words (← field fj "execution_branch"))
+  let root := a.root Ssz.sha
+  let finality := Ssz.checkExecution Ssz.sha root e.blockHash paths
   let next ← if rotate then
       some <$> committee d "next_sync_committee" 87 a.state
     else pure none
@@ -165,9 +161,9 @@ def project (wrapper : Json) (rotate : Bool) (keys : Ssz.Committee)
   let sig ← u64 (← field d "signature_slot")
   let signature ← vector 96 (← field aggregate "sync_committee_signature")
   let vote : Vote := ⟨sig.toNat,a.slot.toNat,Fulu.number root,f.slot.toNat,
-    Fulu.number (f.root hash),Fulu.number e.blockHash,selected.length⟩
+    Fulu.number (f.root Ssz.sha),Fulu.number e.blockHash,selected.length⟩
   return ⟨⟨vote,⟨fork,finality,attested,false,shape⟩⟩,
-    Fulu.message hash version genesis root,selected,signature,next⟩
+    Ssz.message Ssz.sha version genesis root,selected,signature,next⟩
 
 /-- The subprocess accepts only these exact bytes. It implements the same blst
 aggregate primitive used by the native receiver; no decision bit is supplied.
@@ -194,10 +190,10 @@ There is no caller boolean for BLS and no caller-supplied next committee. -/
 def authenticate (a : Head) (j : Json) (binary : System.FilePath) : IO Program.Input := do
   let b ← IO.ofExcept (data (← IO.ofExcept (field j "bootstrap")))
   let (h,_) ← IO.ofExcept (checkedHeader (← IO.ofExcept (field b "header")))
-  unless Fulu.number (h.root hash) == a.beacon && h.slot.toNat == a.slot do
+  unless Fulu.number (h.root Ssz.sha) == a.beacon && h.slot.toNat == a.slot do
     throw (IO.userError "receiver bootstrap")
   let current ← IO.ofExcept (committee b "current_sync_committee" 86 h.state)
-  let id := Fulu.number (current.root hash)
+  let id := Fulu.number (current.root Ssz.sha)
   let genesis := pad (HeadBytes.be 32 (HeadBytes.genesisRoot a))
   let last ← IO.ofExcept (field j "finality")
   match j.getObjVal? "update" with
@@ -210,6 +206,6 @@ def authenticate (a : Head) (j : Json) (binary : System.FilePath) : IO Program.I
     let some next := u.next | throw (IO.userError "expected next roster")
     let v ← IO.ofExcept (project last false next genesis)
     let second ← check binary a first.vote.finalized 2 v
-    return ⟨id,.cross first (Fulu.number (next.root hash)) second⟩
+    return ⟨id,.cross first (Fulu.number (next.root Ssz.sha)) second⟩
 
 end Dreggference.Finality.Mainnet
