@@ -32,13 +32,15 @@ theorem mle_dup (w : Nat → R) (s : R) (xs : List R) : mle (dup w).tab (s :: xs
   show add (w (2 * j / 2)) (mul s (sub (w ((2 * j + 1) / 2)) (w (2 * j / 2)))) = w j
   rw [show 2 * j / 2 = j by omega, show (2 * j + 1) / 2 = j by omega, sub_self, mul_zero, add_zero]
 
-private theorem mle_ite_split (f : Nat → R) (u : List R) :
-    add (mle (fun i => if ¬ ordinaryBit i then f i else zero) u)
-      (mle (fun i => if ordinaryBit i then f i else zero) u) = mle f u := by
+/-- The extension of a table is that of its part off a set of indices plus
+that of its part on it. -/
+theorem mle_ite_split (P : Nat → Prop) [DecidablePred P] (f : Nat → R) (u : List R) :
+    add (mle (fun i => if ¬ P i then f i else zero) u)
+      (mle (fun i => if P i then f i else zero) u) = mle f u := by
   rw [← mle_add]
   congr 1
   funext i
-  by_cases h : ordinaryBit i
+  by_cases h : P i
   · rw [ite_eq_right (not_not.2 h), ite_eq_left h, zero_add]
   · rw [ite_eq_left h, ite_eq_right h, add_zero]
 
@@ -55,7 +57,7 @@ theorem constant_split (basis : Nat → R) (pub : List (BitVec 64)) (u : List R)
   rw [mle_ite_split, mle_horner]
   rfl
 
-private theorem regroup (a a' b b' c c' g : R) :
+theorem regroup_sides (a a' b b' c c' g : R) :
     add (add a a') (mul g (add (add b b') (mul g (add c c')))) =
       add (add a (mul g (add b (mul g c)))) (add a' (mul g (add b' (mul g c')))) := by
   rw [left_distrib g c c', add_add_add_comm b b', left_distrib g, add_add_add_comm a a']
@@ -75,7 +77,7 @@ theorem weight_split (basis : Nat → R) (pub : List (BitVec 64)) (u : List R) (
   unfold roundWeight ordWeight maskWeight
   rw [mle_ite_split, mle_horner]
   show add (add (add (mle _ u) _) (mul g (add (add (mle _ u) _) (mul g (add (mle _ u) _))))) _ = _
-  rw [regroup, add_assoc]
+  rw [regroup_sides, add_assoc]
   rfl
 
 end Dreggference.Evm.P3OrdinaryTape
