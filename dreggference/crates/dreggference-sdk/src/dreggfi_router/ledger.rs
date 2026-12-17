@@ -25,12 +25,38 @@ const MAGIC: &[u8; 8] = b"DRGPLD01";
 const RESERVED_MAGIC: &[u8; 8] = b"DRGPLD02";
 const DOMAIN: &[u8] = b"DREGGFI/SOLANA-D12/LEDGER/v1";
 const SINGLE: usize = NoteDiscoveryEnvelope::STANDARD_BUCKET_WIRE_BYTES;
-/// V1 limits reconstruction cost separately from payload length. Larger
-/// deployments need an authenticated history service or incremental sync.
-const LEAVES: usize = 8192;
-const MARKERS: usize = 2 * LEAVES;
+// V1 limits reconstruction cost separately from payload length. Larger
+// deployments need an authenticated history service or incremental sync.
+// LEAVES, MARKERS and MEMOS, and what one spend appends, are printed from
+// dreggference/lean/Dreggference/D12Room.lean when this crate is built.
+include!(concat!(env!("OUT_DIR"), "/d12_room.rs"));
 const ASSETS: usize = 1024;
-const MEMOS: usize = 2048;
+
+/// Leaves, spent markers and delivery frames appended by one private
+/// payment. A retained ticket holds exactly this much of a checkpoint.
+pub const SPEND_SHAPE: [usize; 3] = [SPEND_LEAVES, SPEND_MARKERS, SPEND_FRAMES];
+
+// Compiled from the same Lean file by build.rs. room64_iff, split64_iff
+// and onward64_iff there relate each export to its statement over natural
+// numbers. Four unboxed words in and one out: every bit pattern is valid
+// and no pointer crosses the boundary.
+unsafe extern "C" {
+    safe fn dww_d12_room(leaves: u64, markers: u64, memos: u64, tickets: u64) -> u8;
+    safe fn dww_d12_split(balance: u64, amount: u64) -> u64;
+    safe fn dww_d12_onward(balance: u64, amount: u64, cap: u64) -> u64;
+}
+
+/// The payer's change when a note worth `balance` pays `amount`. Both the
+/// payment and the change must be positive. Decided by D12Room.split64.
+pub fn split_change(balance: u64, amount: u64) -> Option<u64> {
+    Some(dww_d12_split(balance, amount)).filter(|change| *change != 0)
+}
+
+/// The same split under an agent's cap, itself a 24-bit Bushel debit.
+/// Decided by D12Room.onward64.
+pub fn onward_change(balance: u64, amount: u64, cap: u64) -> Option<u64> {
+    Some(dww_d12_onward(balance, amount, cap)).filter(|change| *change != 0)
+}
 /// Maximum file length to admit before reading a checkpoint into memory.
 pub const MAX_LEDGER_BYTES: usize = 8 << 20;
 
@@ -221,13 +247,9 @@ impl<'a> PinnedLedger<'a> {
 // MAX_PINS allows an initial checkpoint plus LEAVES appends. A full
 // withdrawal publishes no discovery memo and needs no new refund record.
 // Each retained payment also holds the supplier and change envelopes.
+// The rule is D12Room.room. This only passes the four counts to it.
 fn fits(leaves: usize, markers: usize, memos: usize, tickets: usize) -> bool {
-    leaves <= LEAVES
-        && markers <= MARKERS
-        && memos <= MEMOS
-        && tickets <= (MEMOS - memos) / 2
-        && tickets <= (LEAVES - leaves) / 3
-        && tickets <= (MARKERS - markers) / 2
+    dww_d12_room(leaves as u64, markers as u64, memos as u64, tickets as u64) == 1
 }
 
 fn check_reservations(
@@ -254,8 +276,8 @@ impl ChainShieldedPool {
         let deliveries = 1 + usize::from(refund);
         if self.published_memos.len() > MEMOS - deliveries
             || !fits(
-                self.leaf_commitments.len() + deliveries + 3,
-                self.spent_nullifiers.len() + 3,
+                self.leaf_commitments.len() + deliveries + SPEND_LEAVES,
+                self.spent_nullifiers.len() + 1 + SPEND_MARKERS,
                 self.published_memos.len() + deliveries,
                 self.retained_exits.len(),
             )
@@ -505,9 +527,10 @@ mod tests {
         .unwrap()
     }
 
-    /// Dreggference.R1Circulation.room at the delivery bound. A ticket
-    /// holds two frames for its own later use. A collection needs room for
-    /// them beyond its own deliveries, and unrelated work may not take them.
+    /// The linked Dreggference.D12Room.room64 at its bounds, through the
+    /// calls the pool makes. A ticket holds two frames for its own later
+    /// use. A collection needs room for them beyond its own deliveries, and
+    /// unrelated work may not take them.
     #[test]
     fn retained_ticket_holds_two_delivery_frames() {
         // These checks read counts only. The frames are never parsed.
@@ -528,13 +551,29 @@ mod tests {
         p.published_memos.pop();
         assert!(p.check_payout_room(false).is_ok());
         assert!(p.check_payout_room(true).is_err());
-        // consume_ticket: using the ticket takes its own reservation.
-        for (leaves, markers, memos) in [(0, 0, MEMOS - 2), (LEAVES - 3, MARKERS - 2, 0)] {
+        // D12Room.consume_ticket: using the ticket takes its own reservation.
+        let [l, n, m] = SPEND_SHAPE;
+        for (leaves, markers, memos) in [(0, 0, MEMOS - m), (LEAVES - l, MARKERS - n, 0)] {
             assert!(fits(leaves, markers, memos, 1));
-            assert!(fits(leaves + 3, markers + 2, memos + 2, 0));
-            assert!(fits(leaves + 3, markers + 2, memos, 0));
-            assert!(!fits(leaves + 3, markers + 2, memos + 2, 1));
+            assert!(fits(leaves + l, markers + n, memos + m, 0));
+            assert!(fits(leaves + l, markers + n, memos, 0));
+            assert!(!fits(leaves + l, markers + n, memos + m, 1));
         }
+        // Counts beyond a limit are refused without wrapping a difference.
+        for over in [LEAVES + 1, usize::MAX] {
+            assert!(!fits(over, 0, 0, 0) && !fits(0, over, over, 0));
+        }
+        assert!(fits(LEAVES, MARKERS, MEMOS, 0) && !fits(0, 0, 0, usize::MAX));
+
+        // The purchase decisions return the change or nothing.
+        assert_eq!(split_change(8, 5), Some(3));
+        assert_eq!(onward_change(8, 5, 6), Some(3));
+        for (balance, amount, cap) in [(8, 0, 6), (8, 8, 8), (8, 9, 9), (8, 6, 5), (8, 5, 1 << 24)]
+        {
+            assert_eq!(onward_change(balance, amount, cap), None);
+        }
+        assert_eq!(split_change(u64::MAX, 1), Some(u64::MAX - 1));
+        assert_eq!(split_change(1, u64::MAX), None);
     }
 
     #[test]
