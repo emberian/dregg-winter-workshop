@@ -3795,6 +3795,7 @@ dependencies = [
  "solana-instruction 3.5.1",
  "solana-instruction-error",
  "solana-keypair",
+ "solana-sdk-ids",
  "solana-signer",
  "solana-transaction",
  "solana-transaction-error",
