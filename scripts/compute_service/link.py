@@ -206,6 +206,8 @@ class Signer:
     checkpoint: Callable[[], Awaitable[None]] | None = None
     lock: aio.Lock = field(default_factory=aio.Lock)
     allowed: frozenset[str] | None = None
+    admit: Callable[[], Awaitable[None]] | None = None
+    healthy: Callable[[], bool] | None = None
 
     def __post_init__(self):
         if self.allowed is not None:
@@ -228,6 +230,11 @@ async def _sign(signer, reader, writer):
     if not expected:
         raise ValueError("unknown compact signer operation")
     async with signer.lock:
+        if signer.healthy is not None and not signer.healthy():
+            raise ValueError("operator state unavailable")
+        # Directory expiry closes new work, not delivery of earned vouchers.
+        if signer.admit is not None and tag != b"DRGPAY02":
+            await signer.admit()
         src, dst = await aio.open_unix_connection(signer.path)
         try:
             if tag == b"DRGGRN01":
@@ -402,10 +409,10 @@ async def proxy(identity: Identity, peer: Peer, op: str, path, *, limit=16, expi
     async def handler(reader, writer):
         async with aio.timeout(10):
             first = await reader.read(CHUNK)
-            if not first or (expires is not None and time.time() >= expires):
+            if not first or (expires is not None and time.time() >= expires and op != "signer"):
                 return
         async with _connect(ctx, peer, b"S", op) as (net_in, net_out):
-            if expires is not None and time.time() >= expires:
+            if expires is not None and time.time() >= expires and op != "signer":
                 return
             await _send(net_out, first, CHUNK)
             await _relay((reader, writer), (net_in, net_out))

@@ -517,7 +517,10 @@ pub(super) fn run(args: &[String]) -> Result<()> {
         })
     };
     if encrypted || cmd == "--compact-payout" {
-        let terminal = compact::collect(&job, &paid, leaf, expected, call)?;
+        let Some(terminal) = compact::collect(&job, &paid, leaf, expected, call)? else {
+            // Prepared only. No terminal, seat release or success receipt.
+            return Ok(());
+        };
         if encrypted {
             paid.retire_paid_seat()?;
         }

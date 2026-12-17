@@ -23,6 +23,8 @@ BRIDGE = HERE.parents[1] / "compute-private-link"
 
 
 def _bridge():
+    if sys.argv[1:] == ["--check-adapter"]:
+        os.execve(sys.executable, [sys.executable, str(BRIDGE), "--check-adapter"], {})
     # Called as the native controller's worker launcher. Restrict the child
     # to public per-lease inputs and its own authenticated local socket.
     worker = os.environ.get("DREGG_OPERATOR_ID")
@@ -135,6 +137,9 @@ async def _routes(identity, roster, sockets, live):
                 for op, ext in (("signer", "sock"), ("dpw", "dpw")):
                     server = await link.proxy(identity, peer, op, sockets / f"{i}.{ext}",
                                               expires=r["expires"])
+                    # Python 3.12 closes the listener but leaves its name.
+                    # Confirmation must see no activation endpoint.
+                    stack.callback((sockets / f"{i}.{ext}").unlink, missing_ok=True)
                     await stack.enter_async_context(server)
         yield
 
@@ -218,6 +223,11 @@ async def buy(order: Path, *, identity, service, authority: bytes, state: Path,
 
         async with _routes(identity, roster, sockets, live):
             node_env = _environment(config, sockets, live)
+            if live:
+                probe = await asyncio.create_subprocess_exec(
+                    HERE, "--check-adapter", stdin=asyncio.subprocess.DEVNULL,
+                    stdout=asyncio.subprocess.DEVNULL, env=node_env)
+                _require(await probe.wait() == 0, "private adapter preflight failed")
             if not archived:
                 _save(job / "roster", hashlib.sha256(wire).digest() + wire)
             result = await _node(command + options, node_env)
