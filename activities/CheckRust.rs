@@ -171,7 +171,7 @@ fn kernel(audit: Audit) {
     let out = match (prepared, option_env!("OUT_DIR")) {
         (Some(dir), _) => Path::new(dir).to_owned(),
         (None, Some(dir)) => Path::new(dir).join("lease-control"),
-        (None, None) => panic!("use cargo test or scripts/check-activities"),
+        (None, None) => panic!("use cargo test or activities/build.sh"),
     };
     fs::create_dir_all(&out).unwrap();
     let lean = |cwd: &Path| {

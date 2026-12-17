@@ -1,6 +1,0 @@
-#!/usr/bin/env bash
-# Check the closed Lean programs against their native Rust implementation.
-set -euo pipefail
-cd "$(dirname "$0")/.."
-for tool in lean leanc rustc; do command -v "$tool" >/dev/null; done
-exec activities/build.sh --check
