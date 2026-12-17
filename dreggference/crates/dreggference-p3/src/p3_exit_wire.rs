@@ -13,8 +13,20 @@ use std::{fs, path::Path};
 pub(super) struct Recorder(
     Arc<Mutex<Vec<u8>>>,
     // Externally fixed public coins for the measurements of the screen.
-    #[cfg(test)] Arc<Mutex<Option<std::collections::VecDeque<[u8; 32]>>>>,
+    #[cfg(test)] Arc<Mutex<Option<std::collections::VecDeque<Fixed>>>>,
 );
+
+/// One fixed hash answer. A grinding check's answer is given only to the
+/// released packet's witness: the prover's search tries other candidates
+/// first, and each of those gets the digest with its lowest bit set, which
+/// the check refuses. The entry stays until a call for another message.
+#[cfg(test)]
+#[derive(Clone, Copy)]
+pub(super) struct Fixed {
+    pub digest: [u8; 32],
+    pub witness: Option<[u8; 8]>,
+    pub answered: bool,
+}
 
 impl Recorder {
     /// Every hash call so far: u32-LE length, message, digest.
@@ -34,15 +46,42 @@ impl Recorder {
         }
         out
     }
-    /// Answer every later hash call with the next of these digests.
+    /// The hash calls so far as fixed answers: a call whose message ends
+    /// with one of `witnesses` (8 little-endian bytes) is a grinding check.
     #[cfg(test)]
-    pub(super) fn fix(&self, tape: &[[u8; 32]]) {
+    pub(super) fn fixed(&self, witnesses: &[u64]) -> Vec<Fixed> {
+        let trace = self.recorded();
+        let mut rest = &trace[..];
+        let mut out = Vec::new();
+        while !rest.is_empty() {
+            let n = u32::from_le_bytes(rest[..4].try_into().unwrap()) as usize;
+            let message = &rest[4..4 + n];
+            let witness = witnesses
+                .iter()
+                .map(|w| w.to_le_bytes())
+                .find(|w| n >= 40 && message.ends_with(w));
+            out.push(Fixed {
+                digest: rest[4 + n..36 + n].try_into().unwrap(),
+                witness,
+                answered: false,
+            });
+            rest = &rest[36 + n..];
+        }
+        out
+    }
+    /// Answer every later hash call from these fixed answers.
+    #[cfg(test)]
+    pub(super) fn fix(&self, tape: &[Fixed]) {
         *self.1.lock().unwrap() = Some(tape.iter().copied().collect());
     }
-    /// Whether every fixed digest was drawn.
+    /// Whether every fixed answer was drawn.
     #[cfg(test)]
     pub(super) fn drained(&self) -> bool {
-        self.1.lock().unwrap().as_ref().is_none_or(|t| t.is_empty())
+        self.1
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_none_or(|t| t.is_empty() || (t.len() == 1 && t[0].answered))
     }
 }
 
@@ -52,7 +91,26 @@ impl CryptographicHasher<u8, [u8; 32]> for Recorder {
         let digest = salted::digest::<2>(&preimage);
         #[cfg(test)]
         let digest = match self.1.lock().unwrap().as_mut() {
-            Some(tape) => tape.pop_front().expect("fixed tape exhausted"),
+            Some(tape) => {
+                if tape.front().is_some_and(|f| {
+                    f.answered && !f.witness.is_some_and(|w| preimage.ends_with(&w))
+                }) {
+                    tape.pop_front();
+                }
+                let next = tape.front_mut().expect("fixed tape exhausted");
+                match next.witness {
+                    Some(w) if preimage.ends_with(&w) => {
+                        next.answered = true;
+                        next.digest
+                    }
+                    Some(_) => {
+                        let mut refused = next.digest;
+                        refused[31] |= 1;
+                        refused
+                    }
+                    None => tape.pop_front().unwrap().digest,
+                }
+            }
             None => digest,
         };
         let mut output = self.0.lock().unwrap();
