@@ -572,19 +572,18 @@ recomputes (`CallCheck.root`, `witnessed_call::check_call_statement`), some witn
 witnessed-call relation `Holds realPrimitives`; or the book's one-block sponge breaks, or
 TurboSHAKE256 collides.
 
-Who discharges the hypotheses: `hanch`, `emitCallBook`'s evaluation of the book's anchor check
-(to become the theorem `SemBookFacts.anchors_of_facts` gives); `hd`, the verifier on public data
+Who discharges the hypotheses (the anchor gate is the theorem `callBook_anchors`): `hd`, the
+verifier on public data
 (`CallCheck.Ok` lists them);
 `hsem` over `realSponge`, `SemVmLinkChecks.trace_sound_real` for an accepted proof of `callBook`;
 `hentry`, `hcarry`, `hok0`, `hroot`, the statement's entry region, carry, outcome and settled root
 (the record the root call returned, `rootMode := .arenaHashPtr`), compared by
 `witnessed_call::check_call_statement`. -/
-theorem call_holds (hanch : checkBookAnchors callBook ridCall = true)
-    (inst : CallInstance) (d : CallCheck) (hd : d.Ok inst) (mem : Heap) (rec : SRec)
+theorem call_holds (inst : CallInstance) (d : CallCheck) (hd : d.Ok inst) (mem : Heap) (rec : SRec)
     (hsem : BookSem callBook mem realSponge rec) (hentry : rec.region = BitVec.ofNat 64 ridCall)
     (hcarry : rec.carry = []) (hok0 : rec.status = 0#64) (hroot : digestAt mem rec.ret = d.root inst) :
     (∃ w, Holds realPrimitives inst w) ∨ SpongeBreak ∨ VcCollision :=
-  holds_of_facts inst d hd mem rec.arg0 rec.ret (callBook_sound hanch mem rec hsem hentry hcarry hok0) hroot
+  holds_of_facts inst d hd mem rec.arg0 rec.ret (callBook_sound mem rec hsem hentry hcarry hok0) hroot
 
 end PanZk.WitnessedCall.Call
 
