@@ -16,14 +16,9 @@
         <header class="bn-head">
           <div>
             <h1>Ethereum proofs</h1>
-            <p>Each payment proof is checked on chain by the verifier contract. An archived wallet test on Sepolia:
-              Alice deposits 200 wei, and two test wallets withdraw 150 and 50 wei to one public address.</p>
+            <p>An archived wallet test on Sepolia, each proof checked on chain by the verifier contract: Alice deposits
+              200 wei, and two test wallets withdraw 150 and 50 wei to one public address.</p>
           </div>
-          <nav aria-label="Sepolia">
-            <a class="bn-key" data-kind="quiet" href="#image/sepolia">Walkthrough →</a>
-            <a class="bn-key" data-kind="quiet" href="#activity/ethereum">Recent activity →</a>
-            <a class="bn-key" data-kind="quiet" href="#sepolia">Open wallet →</a>
-          </nav>
         </header>
         <nav id="evm-public-calls" aria-label="Open a Sepolia call in its walkthrough"></nav>
       </section>
@@ -53,7 +48,6 @@
             <select id="evm-base"></select>
             <output id="evm-delta" for="evm-base"></output>
           </div>
-          <p id="evm-tradeoff"></p>
         </section>
 
         <section class="evm-panel evm-fees" aria-label="Fee estimate">
@@ -121,7 +115,7 @@
           </div>
           <div class="evm-content evm-check">
             <h3 id="evm-block"></h3>
-            <p>Check whether this commitment appears in a separate Everyday80 snapshot. Verification runs locally.</p>
+            <p>Check whether this commitment appears in a separate Everyday80 snapshot.</p>
             <div class="evm-row">
               <button type="button" id="evm-rebuild" class="evm-button">Verify path</button>
             </div>

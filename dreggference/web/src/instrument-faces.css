@@ -119,10 +119,6 @@
     border-color: currentColor;
   }
 
-  .cp-schedule {
-    background: var(--ticks) left bottom / 100% 3px no-repeat;
-  }
-  .cp-hold { border-color: var(--key-edge, var(--control-border)); }
   .cp-total dd { letter-spacing: -.025em; }
   .cp-terms dt { overflow-wrap: normal; }
   .cp-terms dd { min-width: 0; }

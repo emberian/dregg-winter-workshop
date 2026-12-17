@@ -4,7 +4,7 @@ import example from "./native-r1-example.json";
 import type { R1Handoff } from "./receipt-handoff";
 
 const ids = ["paid", "refund", "remaining", "source", "trust", "commitment", "model", "key",
-  "summary", "legs", "outcome", "origin", "channel"] as const;
+  "summary", "legs", "outcome", "channel"] as const;
 
 async function readFile(file: File): Promise<unknown> {
   if (!file.size || file.size > 8192) throw Error("Choose a signed R1 receipt up to 8 KiB.");
@@ -25,7 +25,7 @@ export function mountR1Receipt(
       <div class="rr-main">
         <section class="rc-sheet rr-report" id="receipt-r1-result" hidden>
           <div class="rc-title"><h2 id="receipt-r1-outcome"></h2><span id="receipt-r1-source"></span></div>
-          <p id="receipt-r1-origin"></p>
+          <p id="receipt-r1-trust"></p>
           <div class="bn-plates">
             <div class="bn-plate"><span>Workers paid</span><strong id="receipt-r1-paid"></strong></div>
             <div class="bn-plate"><span>Returned</span><strong id="receipt-r1-refund"></strong></div>
@@ -42,12 +42,11 @@ export function mountR1Receipt(
         <form class="rc-sheet" autocomplete="off" novalidate>
           <div class="rc-title"><h2>Check a Native R1 receipt</h2>
             <button id="receipt-r1-example" class="bn-key" type="button">Check example</button></div>
-          <p>Open the signed JSON from <a href="#buy/native">Compute → Native R1</a>.
-             Use only the receipt. Keep private order files and logs off this page.</p>
-          <label for="receipt-r1-file">R1 receipt file</label>
+          <p>Open the receipt exported <a href="#buy/native">on your machine</a>; keep private order files and logs off this page.</p>
+          <label for="receipt-r1-file">Receipt file</label>
           <input type="file" id="receipt-r1-file" accept=".json,.notice,application/json">
           <small id="receipt-r1-selected"></small>
-          <label for="receipt-r1-pin">Expected issuer key <span>· Optional</span></label>
+          <label for="receipt-r1-pin">Expected issuer key <span>(optional)</span></label>
           <input type="text" id="receipt-r1-pin" autocomplete="off" autocapitalize="none"
             spellcheck="false" aria-describedby="receipt-r1-help" placeholder="64 hexadecimal characters">
           <small id="receipt-r1-help">Get this key separately from the issuer. Without it, anyone can sign their own report.</small>
@@ -58,11 +57,10 @@ export function mountR1Receipt(
           <p role="status" id="receipt-r1-status" aria-atomic="true"></p>
         </form>
       </div>
-      <aside class="rc-sheet">
+      <aside class="rc-sheet" id="receipt-r1-details" hidden>
         <h2>Issuer and evidence</h2>
-        <p id="receipt-r1-trust" hidden></p>
         <p>No prompt or answer travels with this receipt; it is the issuer’s signed report.</p>
-        <dl id="receipt-r1-details" hidden>
+        <dl>
           <dt>Issuer public key</dt><dd id="receipt-r1-key"></dd>
           <dt>Model SHA-256</dt><dd id="receipt-r1-model"></dd>
           <dt>Delivery commitment</dt><dd id="receipt-r1-commitment"></dd>
@@ -85,7 +83,7 @@ export function mountR1Receipt(
     panel.dataset.state = "idle";
     delete panel.dataset.pinned;
     for (const id of ids) el(id).replaceChildren();
-    el("result").hidden = el("details").hidden = el("trust").hidden = true;
+    el("result").hidden = el("details").hidden = true;
     el<HTMLButtonElement>("check").disabled = false;
     status.textContent = message;
   }
@@ -99,12 +97,11 @@ export function mountR1Receipt(
     el("source").textContent = source === "local" ? "Local buyer" :
       source === "example" ? "Recorded example" : "Imported file";
     el("outcome").textContent = settled ? "Reported settlement" : "Reported refund";
-    el("origin").textContent = trust + " · Local D12 test units";
     el("paid").textContent = paid + " units";
     el("refund").textContent = returned + " units";
     el("remaining").textContent = receipt.remaining + " units";
-    el("channel").textContent = "Ternary Bonsai 2B · " + receipt.profile + " · " +
-      (receipt.transport === "peer" ? "Peer" : "Local") + " worker";
+    el("channel").textContent = "Ternary Bonsai 2B, " + receipt.profile + " parameters, " +
+      (receipt.transport === "peer" ? "peer" : "local") + " worker, local D12 test units";
     for (const leg of receipt.legs) {
       const row = document.createElement("tr");
       for (const value of [leg.worker, leg.ticks + "/" + leg.capacity, leg.paid + leg.refund, leg.paid, leg.refund]) {
@@ -116,17 +113,17 @@ export function mountR1Receipt(
       el("legs").append(row);
     }
     el("summary").textContent = (settled
-      ? "Each group covers 24 projections. Only the final cumulative voucher per channel counts."
+      ? "Each group covers 24 projections, and only a channel's last cumulative voucher counts."
       : "The hold expired without a paid group. The buyer recovered the full deposit.") +
-      " Buyer " + (receipt.remaining + paid) + " → " + receipt.remaining + ". " + settlementSummary(receipt);
+      " " + settlementSummary(receipt);
     el("trust").textContent = trust;
     el("key").textContent = envelope.public_key;
     el("model").textContent = receipt.model_sha256;
     el("commitment").textContent = receipt.commitment;
-    el("result").hidden = el("details").hidden = el("trust").hidden = false;
+    el("result").hidden = el("details").hidden = false;
     panel.dataset.pinned = String(pinned);
     panel.dataset.state = "verified";
-    status.textContent = trust + ". Signature and schedule checked. This is an issuer report.";
+    status.textContent = "Signature and schedule checked.";
   }
 
   async function check(source: R1Handoff["source"], envelope?: Envelope, expected?: string) {
@@ -183,7 +180,7 @@ export function mountR1Receipt(
     void check("import");
   } else if (handoff) {
     if (imported) {
-      el("selected").textContent = "Using the receipt opened in Compute.";
+      el("selected").textContent = "Using the receipt opened under Inference.";
       pin.value = handoff.expected ?? "";
     }
     void check(handoff.source, handoff.envelope, handoff.expected);

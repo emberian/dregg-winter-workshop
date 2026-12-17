@@ -40,30 +40,21 @@ export function estimateEth(gas: number, gwei: string) {
   return (raw.slice(0, -18) + "." + raw.slice(-18)).replace(/\.?0+$/, "") + " ETH";
 }
 
-// One status badge per instrument, and what the page establishes at its foot.
+// The page is recorded; the membership check runs here. What it establishes sits at its foot.
 function bench(view: HTMLElement) {
   const desk = view.querySelector<HTMLElement>(".evm-desk")!;
   desk.classList.add("bn");
-  const marks: [string, Source][] = [
-    [".evm-public h1", "recorded"], [".evm-title h2", "recorded"], [".evm-fees .evm-head h2", "browser"],
-    [".evm-recovery .evm-head h2", "browser"],
-  ];
+  const marks: [string, Source][] = [[".evm-public h1", "recorded"], [".evm-recovery .evm-head h2", "browser"]];
   for (const [selector, kind] of marks) desk.querySelector(selector)?.append(badge(kind));
   desk.append(
     claims(
-      ["No theorem is shown on this page. The Sepolia verifier contract accepted each archived proof; its receipts record that."],
+      ["No theorem backs this page; the Sepolia verifier contract accepted each archived proof, as its receipts record."],
       ["The archived Sepolia calls: each calldata digest and its statement and proof slices, against the pinned manifest.",
         "Invoice membership: the Merkle path rebuilt from the public reads to the recorded root.",
         "Fee estimates: the recorded gas times the price you enter."],
       ["Archived RPC responses, for the Sepolia calls' inclusion and finality.",
-        "The cost runs were measured on a local Anvil node (Osaka rules, chain 31337) with synthetic funds, not on Sepolia.",
         "A membership match holds at the recorded root only; finality, ownership and unspent status need separate evidence."]),
-    deeper([
-      ["#image/sepolia", "Walkthrough"],
-      ["#lab/vault", "Vault tool"],
-      ["#protocol/payments/salted-16", "16-wallet payment"],
-      ["#protocol/recover", "Recovery cases"],
-    ]));
+    deeper([["#lab/vault", "Vault tool"], ["#protocol/payments/salted-16", "16-wallet payment"]]));
 }
 
 export function mountEthereum(view: HTMLElement) {
@@ -105,7 +96,7 @@ export function mountEthereum(view: HTMLElement) {
   function compare(group: typeof collections[number]) {
     tabs.forEach((tab, i) => tab.setAttribute("aria-pressed", String(group === collections[i])));
     el("scope").textContent = group.scope;
-    const [first, second] = group.runs;
+    const [first] = group.runs;
     // A full payment includes the transfer and root publication. Only
     // compare these with other full payments, including earlier builds.
     const previous = base.value;
@@ -115,7 +106,7 @@ export function mountEthereum(view: HTMLElement) {
       const options = document.createElement("optgroup");
       options.label = candidate.name;
       for (const run of candidate.runs) {
-        const prefix = run.exit ? "" : candidate.name === "Archive" ? "Earlier · " : "Jaune · ";
+        const prefix = run.exit ? "" : candidate.name === "Archive" ? "Earlier, " : "Jaune, ";
         options.append(new Option(prefix + run.name, run.id));
       }
       base.append(options);
@@ -137,15 +128,6 @@ export function mountEthereum(view: HTMLElement) {
         label(duration), label(bytes));
       return row;
     }));
-    const tradeoff = el("tradeoff");
-    if (first!.exit) {
-      const savings = first!.exit.inclusiveCallGas.air - group.runs[2]!.exit!.inclusiveCallGas.air;
-      tradeoff.textContent = "Exit2 cut gate and wiring checks by " + num(savings) +
-        " gas in both trials. Browser time covers the Wasm withdrawal call.";
-    } else {
-      tradeoff.textContent = "Folded rate 8 saved " + num(sum(first!.calls) - sum(second!.calls)) +
-        " gas over rate 5 and took " + seconds(total(second!.times!) - total(first!.times!)) + " longer to prove.";
-    }
   }
 
   function updateDelta() {
@@ -155,7 +137,7 @@ export function mountEthereum(view: HTMLElement) {
     const gas = sum(active.calls) - sum(other.calls);
     const bytes = sum(active.calls, "bytes") - sum(other.calls, "bytes");
     el("delta").textContent = active === other ? "Select another run to see the difference." :
-      "Selected run · " + delta(gas) + " gas · " + delta(bytes) + " B calldata";
+      "Selected run: " + delta(gas) + " gas, " + delta(bytes) + " B calldata";
   }
   base.onchange = updateDelta;
 
@@ -166,7 +148,7 @@ export function mountEthereum(view: HTMLElement) {
     Array.from(rail.children).forEach((b, j) => b.setAttribute("aria-pressed", String(i === j)));
     Array.from(el("cost").children).forEach(b =>
       b.setAttribute("aria-pressed", String((b as HTMLElement).dataset.phase === row.phase)));
-    el("step").textContent = "#" + (i + 1) + " · " + row.phase + " · " + row.action;
+    el("step").textContent = "#" + (i + 1) + " " + row.phase + ": " + row.action.toLowerCase();
     const detail = el("detail");
     detail.replaceChildren();
     function field(name: string, value: string, digest = false) {
@@ -178,7 +160,7 @@ export function mountEthereum(view: HTMLElement) {
     field("Gas used", num(row.gas));
     field("Headroom", num(limit - row.gas) + " gas");
     if (row.floor) field("Calldata floor", num(row.floor) + " gas");
-    field("Calldata", num(row.bytes) + " B" + (row.zeros === undefined ? "" : " · " + num(row.zeros) + " zero bytes"));
+    field("Calldata", num(row.bytes) + " B" + (row.zeros === undefined ? "" : ", " + num(row.zeros) + " zero bytes"));
     if (row.hash) field("Transaction hash", row.hash, true);
     if (row.selector) field("Method selector", row.selector);
     const components = el("components");
@@ -207,7 +189,7 @@ export function mountEthereum(view: HTMLElement) {
     const changes = el("changes");
     changes.hidden = !row.storage;
     changes.replaceChildren();
-    let running = "Through #" + (i + 1) + " · " + num(sum(prefix)) + " gas";
+    let running = num(sum(prefix)) + " gas through #" + (i + 1);
     if (row.storage) {
       const cells = ["Slots", "Added", "Updated", "Cleared"];
       for (const key of ["vault", "verifier"] as const) {
@@ -215,7 +197,7 @@ export function mountEthereum(view: HTMLElement) {
         cells.push(key === "vault" ? "Vault" : "Verifier", num(added), num(changed), num(cleared));
       }
       changes.append(...cells.map(value => label(value)));
-      running += " · net vault " + slots(net(prefix, "vault")) + " · verifier " + slots(net(prefix, "verifier"));
+      running += ", net vault " + slots(net(prefix, "vault")) + ", verifier " + slots(net(prefix, "verifier"));
     }
     el("running").textContent = running;
   }
@@ -230,9 +212,9 @@ export function mountEthereum(view: HTMLElement) {
     const storage = calls.every(c => c.storage);
     Array.from(el("comparison").children).forEach((b,i) => b.setAttribute("aria-pressed", String(group.runs[i] === run)));
     el("fee-label").textContent = run.name;
-    el("selected").textContent = run.name + (exit ? "" : " · " + run.profile);
-    el("transport").textContent = num(total(proofs)) + " B proof · " + num(sum(calls,"bytes")) +
-      " B calldata · " + num(limit) + " gas limit per tx";
+    el("selected").textContent = run.name + (exit ? "" : " (" + run.profile + ")");
+    el("transport").textContent = num(total(proofs)) + " B proof, " + num(sum(calls,"bytes")) +
+      " B calldata, " + num(limit) + " gas limit per transaction";
     el("cost").hidden = !!exit;
     el("cost").replaceChildren(...(exit ? [] : phases.map((phase, j) => {
       const subset = calls.filter(c => c.phase === phase);
@@ -244,7 +226,7 @@ export function mountEthereum(view: HTMLElement) {
       control.dataset.phase = phase;
       const k = j === 0 ? 0 : 1;
       const proof = phase === "Publish root" ? num(sum(subset, "bytes")) + " B calldata" :
-        num(proofs[k]!) + " B proof" + (times ? " · " + seconds(times[k]!) : "");
+        num(proofs[k]!) + " B proof" + (times ? ", " + seconds(times[k]!) : "");
       control.append(label(phase + " × " + subset.length, "b"), label(num(sum(subset)) + " gas"), label(proof));
       return control;
     })));
@@ -266,8 +248,8 @@ export function mountEthereum(view: HTMLElement) {
       const meter = bar(row.gas / limit);
       meter.append(label(share));
       control.title = row.action;
-      control.setAttribute("aria-label", "#" + (i + 1) + " · " + row.phase + " · " + row.action +
-        " · " + num(row.gas) + " gas · " + share + " of limit · " + num(row.bytes) + " bytes");
+      control.setAttribute("aria-label", "#" + (i + 1) + " " + row.phase + ", " + row.action +
+        ", " + num(row.gas) + " gas, " + share + " of limit, " + num(row.bytes) + " bytes");
       control.append(label(String(i + 1)), label(row.phase, "b"), label(num(row.gas)), meter, label(num(row.bytes) + " B"));
       return control;
     }));
@@ -282,12 +264,12 @@ export function mountEthereum(view: HTMLElement) {
     el("scope-note").textContent = exit
       ? "Each run pays one full note from an older root in a separate test vault. The total excludes deposits, setup and failed calls."
       : storage ? "The Everyday80 run used a staged verifier. No browser timings were captured. Interrupted runs can leave a checkpoint in storage."
-      : "Proving combines both browsers and excludes confirmation. DirectP3Lab uses experimental Plonky3 proofs with open privacy and soundness questions. Storage changes were not recorded.";
+      : "Proving time adds both browsers and leaves out confirmation. DirectP3Lab uses experimental Plonky3 proofs with open privacy and soundness questions.";
     el("persistent").hidden = !storage;
     if (!storage) return;
-    el("retained").textContent = "Net vault " + slots(net(calls,"vault")) + " · Verifier " +
-      slots(net(calls,"verifier")) + " · " + phases.map(phase => phase + " +" +
-        net(calls.filter(c => c.phase === phase), "vault")).join(" · ");
+    el("retained").textContent = "Net vault " + slots(net(calls,"vault")) + ", verifier " +
+      slots(net(calls,"verifier")) + "; by phase " + phases.map(phase => phase + " +" +
+        net(calls.filter(c => c.phase === phase), "vault")).join(", ") + ".";
     const frontier = calls.reduce((n, r) => n + r.storage!.frontier, 0);
     el("frontier").textContent = "Four nullifiers, one published root and " + slots(frontier) +
       " in the tree frontier remain. The last call clears the verifier checkpoint. Counts cover nonzero 32-byte storage slots only.";

@@ -36,22 +36,18 @@ function localHost() {
 
 function launcher() {
   return `<section class="cp-panel cp-body r1-launch">
-    <div class="cp-line">
-      <h2>Run your own order</h2>
-      <a href="${docs}compute-log.md" target="_blank" rel="noreferrer">Setup guide ↗</a>
-    </div>
-    <p>From a <a href="${docs}native-r1.md" target="_blank" rel="noreferrer">configured workshop checkout ↗</a>
-      with the web build, model and Vulkan worker, start the Rust buyer. Open the URL it prints on that host.
-      <b>Keep the URL private.</b> It grants access to the order.</p>
+    <h2>Run your own order</h2>
+    <p>In a workshop checkout with the web build, model and Vulkan worker
+      (<a href="${docs}native-r1.md" target="_blank" rel="noreferrer">setup ↗</a>), start the Rust buyer and open
+      the URL it prints on that host. <b>Keep the URL private:</b> it grants access to the order.</p>
     <div class="cp-snippet">
       <pre data-command>${launch}</pre>
       <button type="button" data-copy="buy">Copy command</button>
       <span role="status"></span>
     </div>
-    <p>For local Everyday80 workshop workers, prefix the command with <code>DREGG_R1_RETAIN=1</code>
-      to keep earnings in the shielded pool for later spending. By default, workers withdraw at close.</p>
-    <p>Use the same private directory to reopen this order and a new directory for another purchase. Prompt and output stay on the buyer’s host.
-      Bring back only the signed receipt.</p>
+    <p>The last argument is the order's private directory: reuse it to reopen the order, or start a new one for
+      another purchase. Workers withdraw their earnings at close; prefix <code>DREGG_R1_RETAIN=1</code> to keep
+      them in the shielded pool instead.</p>
   </section>`;
 }
 
@@ -67,15 +63,14 @@ function buyer() {
       </div>
       <textarea id="r1-prompt" rows="3" required spellcheck="false" autocorrect="off" autocapitalize="off"
         aria-describedby="r1-help"></textarea>
-      <p id="r1-help">1–256 tokens · Up to 16 KiB. Your local buyer selects the first token and uses
-        encrypted projections for the next. The worker sees request sizes and timing.</p>
+      <p id="r1-help">1–256 tokens, up to 16 KiB. The worker sees request sizes and timing.</p>
       <button class="primary" data-r1-buy>Reserve ${hold} units and run</button>
     </form>
     <button type="button" data-r1-reopen hidden>Reopen this order</button>
     <section data-r1-result hidden>
       <div class="cp-line"><h2>Local output</h2><code></code></div>
       <pre dir="auto"></pre>
-      <p>The order directory holds the exact result. The receipt excludes your prompt and output. Start a new host with a fresh directory for another order.</p>
+      <p>The receipt leaves out your prompt and output; the order directory holds the exact result.</p>
     </section>
   </div>`;
 }
@@ -83,11 +78,10 @@ function buyer() {
 function importer() {
   return `<form data-r1-importer hidden autocomplete="off">
     <label for="r1-envelope">Signed receipt JSON</label>
-    <p>Choose a file or paste the exported receipt. Checks run in this tab.
-      Keep <code>complete.json</code>, logs and private order files off this page.</p>
+    <p>Paste or choose the exported receipt. Keep <code>complete.json</code> and other order files off this page.</p>
     <textarea id="r1-envelope" rows="3" spellcheck="false" autocapitalize="off" autocorrect="off"></textarea>
     <input id="r1-file" type="file" aria-label="Open receipt file" accept=".json,application/json">
-    <label for="r1-pin">Issuer public key <span>· Optional</span></label>
+    <label for="r1-pin">Issuer public key <span>(optional)</span></label>
     <input id="r1-pin" type="text" placeholder="64 hexadecimal characters" spellcheck="false"
       autocapitalize="off" autocorrect="off" aria-describedby="r1-pin-help">
     <p id="r1-pin-help">Use a key obtained separately from the issuer. Without it, anyone can sign their own report.</p>
@@ -98,9 +92,8 @@ function importer() {
 function view(local: boolean) {
   return `<header class="cp-head">
     <div><h1>Inference on your machine</h1>
-      <p>Native R1 · Ternary Bonsai 2B. The Rust buyer, the model and a Vulkan worker run on a host you control, and the
-        order settles on that host's local ledger with workshop test funds, not on Devnet or Sepolia. This page reads
-        and checks the signed receipt the order produces.</p>
+      <p>The Rust buyer, Ternary Bonsai 2B and a Vulkan worker run on a host you control, and the order settles on
+        that host's local ledger with test units, not on a public chain; this page checks the signed receipt.</p>
       ${local ? "<p><b>Keep this URL private.</b> It grants access to your order.</p>" : ""}
     </div>
   </header>
@@ -149,15 +142,10 @@ function view(local: boolean) {
       </div>
     </section>
     <aside class="cp-panel cp-terms">
-      <div class="cp-line"><h2></h2><code>Test units</code></div>
+      <h2></h2>
       <p></p>
       <dl></dl>
       <p data-r1-basis></p>
-      <div class="cp-links">
-        ${"DREGG_FILES" in window ? "" : '<a href="#lab/roles/projection">Try one projection</a>'}
-        <a href="#protocol/inference/full">Follow a purchase</a>
-        <a href="#verify">Check a signed replay notice</a>
-      </div>
     </aside>
     ${local ? "" : launcher()}
   </div>`;
@@ -175,7 +163,7 @@ function work(panel: HTMLElement, receipt?: Receipt, confirmed = 0) {
     ? receipt.status === "settled" ? "One paid token" : "No paid groups"
     : "Encrypted projections";
   panel.querySelector(".cp-line span")!.textContent =
-    `${count} / ${primary.length} groups ${receipt ? "paid" : "confirmed"}`;
+    `${count} of ${primary.length} groups ${receipt ? "paid" : "confirmed"}`;
   panel.querySelector(".r1-strip")!.innerHTML = primary.map(({ first }, i) => {
     const row = rows[i];
     const voucher = row ? `Worker ${row.worker}, cumulative voucher ${row.earned} units` :
@@ -189,13 +177,13 @@ function work(panel: HTMLElement, receipt?: Receipt, confirmed = 0) {
     </div>`;
   }).join("");
   panel.querySelector("figcaption")!.textContent = rows.length
-    ? "Cumulative vouchers · Each group adds 2 units. Only the last voucher per channel is paid."
-    : "One mark per projection · 24 projections per voucher";
-  panel.querySelector("[data-r1-explanation]")!.textContent = !receipt
-    ? "The buyer checks each group before releasing its voucher. A final receipt records settlement."
-    : rows.length
-      ? "The buyer selects the first token locally. The next token uses 96 encrypted projections, checked in groups of 24."
-      : "The reservation expired without a paid voucher. The buyer recovered the full hold.";
+    ? "Vouchers are cumulative: each group of 24 projections adds 2 units, and only a channel's last voucher is paid."
+    : "One mark per projection, 24 per voucher.";
+  const explanation = panel.querySelector<HTMLElement>("[data-r1-explanation]")!;
+  explanation.textContent = !receipt
+    ? "The buyer checks each group before releasing its voucher; a final receipt records settlement."
+    : rows.length ? "" : "The reservation expired without a paid voucher. The buyer recovered the full hold.";
+  explanation.hidden = !explanation.textContent;
 }
 
 function terms(panel: HTMLElement, receipt?: Receipt) {
@@ -203,14 +191,14 @@ function terms(panel: HTMLElement, receipt?: Receipt) {
     `<div${total ? ' class="cp-total"' : ""}><dt>${label}</dt><dd${total ? " data-r1-total" : ""}>${amount}</dd></div>`;
   panel.querySelector("h2")!.textContent = receipt ? "D12 settlement" : "D12 terms";
   panel.querySelector("p")!.textContent = receipt
-    ? `Local ledger · ${receipt.transport === "peer" ? "Peer" : "Local"} worker · ${receipt.profile}`
-    : "One paid token on the local ledger. This pilot uses test funds only.";
+    ? `Local ledger, ${receipt.transport === "peer" ? "peer" : "local"} worker, ${receipt.profile} parameters`
+    : "One paid token on the local ledger.";
   const list = panel.querySelector("dl")!;
   const note = panel.querySelector("[data-r1-basis]")!;
   if (!receipt) {
-    list.innerHTML = item("Initial hold", hold) + item("Per group", `${price} × ${primary.length}`)
+    list.innerHTML = item("Initial hold", hold) + item("Per group", price) + item("Groups", primary.length)
       + item("Returned with one worker", hold - cost) + item("Full order cost", `${cost} units`, true);
-    note.textContent = "A replacement worker can require a separate hold for the remaining groups. No public chain or wallet is involved.";
+    note.textContent = "A replacement worker can require a separate hold for the remaining groups.";
     return;
   }
   const paid = receipt.legs.reduce((sum, leg) => sum + leg.paid, 0);
@@ -220,8 +208,7 @@ function terms(panel: HTMLElement, receipt?: Receipt) {
       item(i ? "Replacement hold" : "Initial hold", leg.capacity * price) +
       item(`Worker ${leg.worker} ${receipt.settlement ? "retained" : "paid"}`, leg.paid) + item("Returned to buyer", leg.refund)).join("") +
     item("Buyer at close", receipt.remaining) + item("Total paid", `${paid} units`, true);
-  note.textContent = (split ? "Each worker has a separate hold. " : "") +
-    settlementSummary(receipt) + " No public chain transaction took place.";
+  note.textContent = (split ? "Each worker has a separate hold. " : "") + settlementSummary(receipt);
 }
 
 const bytes = (value: string) => new TextEncoder().encode(value).byteLength;
@@ -312,22 +299,22 @@ export function mountNativeR1(root: HTMLElement) {
       ? expected ? "Settled" : "Reported settlement"
       : expected ? "Refunded" : "Reported refund";
     phase.dataset.state = expected ? "ready" : "busy";
-    source.textContent = selected === "example" ? "Recorded order · Pinned example key" :
-      selected === "local" ? "Local order · Host key matched" :
-      expected ? "Imported receipt · Issuer key matched" : "Imported receipt · Self-supplied key";
+    source.textContent = selected === "example" ? "Recorded order, example key pinned" :
+      selected === "local" ? "Local order, host key matched" :
+      expected ? "Imported receipt, issuer key matched" : "Imported receipt, key taken from the receipt";
     work(chart, receipt);
     terms(aside, receipt);
     get("[data-r1-key]").textContent = envelope.public_key;
     get("[data-r1-model]").textContent = receipt.model_sha256;
     get("[data-r1-commitment]").textContent = receipt.commitment;
     get("[data-r1-trust]").textContent =
-      (expected ? "" : "The signer’s identity is unknown. ") +
-      "The Ed25519 signature is valid. The amounts match the Lean-generated payment schedule. " +
-      (order?.result ? "Your token IDs and exact output bytes match the signed commitment. " : "") +
-      "These checks cannot prove the inference or ledger finality.";
+      (expected ? "" : "The signer is unknown. ") +
+      "The Ed25519 signature is valid and the amounts match the Lean-generated payment schedule" +
+      (order?.result ? "; your token IDs and exact output bytes match the signed commitment" : "") +
+      ". Neither shows that the inference ran or that the ledger is final.";
     proof.hidden = false;
     if (order?.phase === "complete" && order.result) {
-      get("[data-r1-result] code").textContent = "Token IDs · " + order.result.tokens.join(", ");
+      get("[data-r1-result] code").textContent = "Token IDs " + order.result.tokens.join(", ");
       get("[data-r1-result] pre").textContent = order.result.text ?? "Partial UTF-8 sequence. See the exact bytes in complete.json.";
       result.hidden = false;
     }
@@ -369,7 +356,7 @@ export function mountNativeR1(root: HTMLElement) {
         await check(id, order.receipt, host.key, order);
         return;
       }
-      const worker = order.peer ? "Pinned peer · Local D12" : "Local worker · Local D12";
+      const worker = order.peer ? "Pinned peer, local D12" : "Local worker, local D12";
       if (source.textContent !== worker) source.textContent = worker;
       if (order.phase === "ready") {
         error.textContent = order.error ?? "";

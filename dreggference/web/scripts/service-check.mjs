@@ -201,7 +201,7 @@ try {
       assert.equal(calls, 0);
       await page.click('.df-nav a[href="#buy"]');
     }
-    await title.waitFor();
+    await panel.locator("[data-tokens]").waitFor();
     assert.equal(await panel.locator("textarea:not([data-local-prompt]), input:not([data-dir],[data-tokens],[data-model],[data-gpu]), form").count(), 0);
     assert.equal(await panel.locator("[data-copy=buy]:visible, [data-download]:visible").count(), 0);
     assert.equal(await command.textContent(), "");
@@ -255,11 +255,11 @@ try {
     await tab("purchase");
     if (offline) {
       assert.equal(
-        await panel.getByRole("link", { name: "Open live service" }).getAttribute("href"),
+        await panel.getByRole("link", { name: "fi-demo.dregg.pro" }).getAttribute("href"),
         site + "/#buy",
       );
       assert.equal(calls, 0);
-      assert.equal(await title.innerText(), "Reference terms");
+      assert.equal(await title.count(), 0);
     } else {
       await panel.getByText("Worker busy").waitFor();
       assert.equal(calls, 1);
@@ -310,11 +310,9 @@ try {
       for (const count of [1, 2, 3, 4, 5, 17, 63, 64]) {
         await tokens.fill(String(count));
         assert.equal(await panel.locator("[data-cap]").innerText(), 4 * count + " lamports");
-        assert.equal(await panel.locator("[data-limit]").innerText(), 4 * count + " lamports");
         assert.equal(await panel.locator("[data-public-cap]").innerText(), 4 * count + " Devnet lamports");
-        assert.equal(await panel.locator("[data-groups]").innerText(), 4 * count + " groups");
-        assert.equal(await panel.locator("[data-deposits]").innerText(), String(Math.ceil(count / 4)));
-        assert.equal(await panel.locator("[data-multiple]").isVisible(), count > 4);
+        assert.equal(await panel.locator("[data-schedule]").isVisible(), count > 4);
+        if (count > 4) assert.match(await panel.locator("[data-schedule]").innerText(), new RegExp("^" + Math.ceil(count / 4) + " deposits"));
         await copy("buy");
         checkCommands(await commands(), offer, count);
         await layout();
@@ -322,7 +320,7 @@ try {
       for (const bad of ["", "-1", "0", "1.5", String(limit + 1)]) {
         await tokens.fill(bad);
         assert.equal(await tokens.getAttribute("aria-invalid"), "true");
-        assert.equal(await panel.locator("[data-cap]").innerText(), "—");
+        assert.equal(await panel.locator("[data-cap]").innerText(), "");
         assert.equal(await command.textContent(), "");
       }
       await tokens.fill("17");

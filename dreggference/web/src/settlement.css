@@ -96,8 +96,7 @@
 .evm-call-row .evm-bar > span { width: 52px; }
 .evm-desk .evm-columns { background: var(--soft); color: var(--muted); font: 500 12px var(--sans); padding-block: 9px; }
 .evm-columns > :first-child, .evm-call-row > :nth-child(2), .evm-call-row > :first-child { text-align: left; }
-#evm-tradeoff, #evm-running, #evm-scope-note { padding: 12px var(--pad); }
-#evm-tradeoff { color: light-dark(#394550, #c6ced8); }
+#evm-running, #evm-scope-note { padding: 12px var(--pad); }
 .evm-head > span { font-size: 12px; }
 .evm-desk label { font-size: 13px; font-weight: 550; }
 .evm-entry { position: relative; margin: 6px 0 14px; }
@@ -212,7 +211,6 @@
 .evm-public {padding-bottom:22px;border-bottom:1px solid var(--control-border)}
 .evm-public .bn-head {margin-bottom:14px}
 .evm-public .bn-head p {font-size:14px;line-height:1.5;margin-top:0}
-.evm-public nav:not(#evm-public-calls) {display:flex;flex-wrap:wrap;gap:4px}
 .evm-title h2 {font-size:21px}
 #evm-public-calls {
   margin-top:0; display:grid; grid-template-columns:repeat(5, minmax(0, 1fr)); gap:0;
