@@ -23,7 +23,7 @@ THEOREMS = {
     "DarkLadder": "prefix_optimal owner_prefix tap_conserves tap_out telescope "
                   "funded_run cannot_exit_again adjacent_exits",
     "PrefixNet": "join sound confluence exists_greatest",
-    "CommonPlan": "worst uniform Shared.covered Shared.reveals Shared.no_uniform Shared.mixed_stalls",
+    "CommonPlan": "worst greatest_allowed uniform uniform_actions Shared.covered Shared.reveals Shared.no_uniform Shared.mixed_stalls",
     "BranchRights": "safe_iff single_iff all_iff lower upper extract preview_eq fork_law "
                     "used_once Examples.triangle_bound Examples.path_endpoints",
     "ChoiceEffects": "hoist_seed canSwap_iff Trace.hidden Trace.disclosed Twin.no_fixed_draw",
@@ -34,17 +34,17 @@ THEOREMS = {
     "DecisionInterface": "market_label bounded_label menu_label all_boosts anchored",
     "JointObservation": "adaptive_iff SharedMask.single SharedMask.relative_iff SharedMask.obstruction",
     "BoundedMenu": "box_label",
-    "IndependentCover": "separated attainable quota_band reserve_band privacy_floor",
+    "IndependentCover": "separated attainable quota_band reserve_band reserve_floor privacy_floor",
     "PositionCross": "order_independent welfare budget rollover uncrossed no_lp_churn certified_iff local_side local_update stable_key churn_bound",
     "SaturatedDecision": "argmin_iff cap_sum local_saturation Path.telescope path_saturation",
     "ChoiceResource": "one_way exact_iff dot_lower dot_upper Wiring.forced",
-    "SwitchChoice": "forced classical_bound coordinated uniform_marginal",
+    "SwitchChoice": "forced classical_bound shared_bound coordinated uniform_marginal",
     "Hfhss.BonsaiEvidence": "bits_iff zero_bits",
     "OneSeam": "telescope one_register worst_fiber",
     "ClippedSignal": "local_law unit_law exact unit_defect bound tube lift_zero",
     "DecisionTube": "spread locked",
     "GlobalMinimum": "minimum endpoint Pair.overlap Pair.accepted Pair.rounding",
-    "PermissionCircuit": "keeps falls stable greatest conservation",
+    "PermissionCircuit": "keeps falls stable greatest conservation reference",
 }
 
 
@@ -65,7 +65,7 @@ def lean_checks(root):
 
         if f"version {VERSION}," not in lean("--version"):
             raise SystemExit(f"Use Lean {VERSION}. See README.md.")
-        flags = ["-j1", "-DwarningAsError=true"]
+        flags = ["-j1", "-M", "8000", "-DwarningAsError=true"]
         for src in sources:
             shutil.copyfile(src, Path(tmp) / src.name)
             lean(*flags, "-o", src.stem + ".olean", src.name)
