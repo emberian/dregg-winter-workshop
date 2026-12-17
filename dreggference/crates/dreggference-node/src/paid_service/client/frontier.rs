@@ -593,7 +593,8 @@ mod tests {
         // window as sealed frontiers. Assert the precise refusal so a
         // missing record or the test model cannot masquerade as success.
         drop(resumed);
-        let test_verifier = crate::paid_service::PaidVerifier(verifier);
+        let test_verifier =
+            crate::paid_service::PaidVerifier(verifier, crate::paid_service::BONSAI_2B);
         for (era, reason) in [
             (19, "controller predates the confirmed lease"),
             (500, "lease expired before resume"),

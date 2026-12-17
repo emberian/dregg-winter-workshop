@@ -23,6 +23,7 @@ pub mod http_node;
 pub mod inference;
 pub mod inference_funding;
 pub mod mtp_conveyor;
+pub mod network;
 pub mod onion_transport;
 pub mod operator_keys;
 pub mod paid_service;

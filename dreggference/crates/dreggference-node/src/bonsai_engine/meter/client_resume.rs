@@ -218,7 +218,14 @@ impl IssuedHistory {
 }
 
 impl<'a> InferenceMeter<'a> {
+    /// The commitment of this meter's own verifier.
+    pub(crate) fn model_commitment(&self) -> Digest {
+        self.replay.committed.model_commitment()
+    }
+
     /// Authenticated serving session, pinned for this meter's lifetime.
+    /// Only a verifier opened by the owner of a registration can accept
+    /// signed replay. That owner's caller compares the plan with its pin.
     pub(crate) fn set_receipt(
         &mut self,
         identity: Option<super::signed::Identity>,
@@ -227,9 +234,7 @@ impl<'a> InferenceMeter<'a> {
             return Err(engine_err("changed receipt authority"));
         }
         if let Some(pin) = identity {
-            if self.model_plan != dreggference_sdk::provider_market::workshop::BONSAI_PLAN
-                || !self.inherited.is_empty()
-            {
+            if self.replay.committed.registered.is_none() || !self.inherited.is_empty() {
                 return Err(engine_err(
                     "signed replay requires a registered single-operator order",
                 ));
@@ -790,6 +795,7 @@ impl<'a> InferenceMeter<'a> {
             return super::signed::verify(
                 &mut self.replay,
                 identity,
+                self.model_plan,
                 self.temperature_q16,
                 nonce,
                 commit,

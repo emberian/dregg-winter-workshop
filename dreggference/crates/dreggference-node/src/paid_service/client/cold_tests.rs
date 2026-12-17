@@ -2,11 +2,8 @@
 //! buyer, worker and Lair from scratch, with no surviving Rust objects.
 use super::*;
 use crate::{
-    bonsai_engine::{
-        meter::{ControllerHistory, WorkerJournal, WorkerMeter},
-        tests::synth_bonsai_model,
-    },
-    paid_service::{checkpoint::CheckpointStore, PaidModel, PaidVerifier, PaidWorker},
+    bonsai_engine::meter::{ControllerHistory, WorkerJournal, WorkerMeter},
+    paid_service::{checkpoint::CheckpointStore, PaidModel, PaidWorker},
 };
 use dreggference_wire::receipt::sha256;
 use panzk_zkvm::{anchor_powercall::AnchorPortalHost, captp_vat::MembraneRegistry};
@@ -104,18 +101,14 @@ fn run_phase(stage: u64, real: bool) {
         let path = env::var_os("DREGG_BONSAI_2B_GGUF").expect("registered GGUF path");
         PaidModel::load(Path::new(&path)).unwrap()
     } else {
-        PaidModel::from_weights(synth_bonsai_model(false, &mut 0x57A9_1ED1))
+        PaidModel::synthetic(0x57A9_1ED1).unwrap()
     };
     let prompt: &[u32] = if real {
         &[760, 6511, 314, 9338, 369]
     } else {
         &[3, 4]
     };
-    let model = if real {
-        weights.verifier().unwrap()
-    } else {
-        PaidVerifier(StapledReplayModel::commit(weights.weights.model()).unwrap())
-    };
+    let model = weights.verifier().unwrap();
     let mut lair = observer::observer(START);
     let mut registry = MembraneRegistry::new();
     registry.create_membrane(1, lair.lair_id, [4; 50]).unwrap();

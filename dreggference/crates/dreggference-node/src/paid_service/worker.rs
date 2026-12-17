@@ -1,6 +1,6 @@
 //! The worker holds only the funded opening and its own generation state.
 //! Recovery can redeliver already earned work without loading the model.
-use super::{LiveLease, PaidModel, REGISTERED};
+use super::{LiveLease, PaidModel, BONSAI_2B};
 use crate::bonsai_engine::{
     meter::GenerationHandoff,
     meter::{VrfServerCommitment, WorkerGeneration, WorkerJournal, WorkerMeter},
@@ -172,6 +172,7 @@ impl<'a> PaidWorker<'a> {
                             job.temp,
                             self.session_lease,
                             key,
+                            &model.registration,
                         )
                         .map_err(|e| e.to_string())?,
                 );
@@ -240,16 +241,29 @@ impl<'a> PaidWorker<'a> {
                     .map_err(|e| e.to_string())?;
                 return self
                     .meter
-                    .pending_signed(&job.prompt, job.temp, nonce, self.session_lease, key)
+                    .pending_signed(
+                        &job.prompt,
+                        job.temp,
+                        nonce,
+                        self.session_lease,
+                        key,
+                        &job.model.registration,
+                    )
                     .map_err(|_| "pending response does not match request".into());
             }
+            // A collection-only handle has no model. Its saved stapled
+            // response is redelivered only under the pinned 2B registration.
+            let commitment = self
+                .job
+                .as_ref()
+                .map_or(BONSAI_2B.commitment, |job| job.model.registration.commitment);
             let job = self
                 .job
                 .as_ref()
                 .map(|job| (job.prompt.as_slice(), job.temp));
             return self
                 .meter
-                .pending_for(nonce, REGISTERED, job)
+                .pending_for(nonce, commitment, job)
                 .map_err(|_| "pending response does not match request".into());
         }
         self.prepare(slot)?;

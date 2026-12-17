@@ -179,7 +179,7 @@ impl<'a> PaidClient<'a> {
         bytes: &[u8],
         pin: Word,
     ) -> Result<(Self, ControllerHistory), String> {
-        check_model(&model.0)?;
+        check_model(model)?;
         Self::resume_recorded_inner(
             &model.0, prompt, temp, lease, outbox, custody, policy, bytes, pin,
         )
@@ -200,7 +200,7 @@ impl<'a> PaidClient<'a> {
         pin: Word,
         steps: u32,
     ) -> Result<Vec<u32>, String> {
-        check_model(&model.0)?;
+        check_model(model)?;
         let (client, _) = Self::replay_recorded_inner(
             &model.0,
             prompt,

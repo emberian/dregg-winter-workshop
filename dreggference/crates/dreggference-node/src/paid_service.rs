@@ -45,6 +45,52 @@ pub const REGISTERED: [u8; 32] = [
 ];
 pub const SHA256: &str = "36061ad406df8a4903a6db005be350c50fabfaf717f9ef0acf4b76adcd9929fa";
 
+/// What a market's participants agree to call the model. The operator, the
+/// buyer and every replay receipt name these values. A network description
+/// selects one registration for all roles (`market.model`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Registration {
+    /// Ordered projection commitment of the weights.
+    pub commitment: [u8; 32],
+    /// Execution plan quoted in tenders and signed into replay receipts.
+    pub plan: [u8; 32],
+    /// Number of committed projections.
+    pub projections: usize,
+}
+
+impl Registration {
+    /// The registration a network description selects, for commands that
+    /// check records without running the model.
+    pub fn of(choice: &crate::network::Model) -> Result<Self, String> {
+        match choice {
+            crate::network::Model::Registered(name) if name == crate::network::BONSAI_2B => {
+                Ok(BONSAI_2B)
+            }
+            crate::network::Model::Registered(name) => {
+                Err(format!("unknown registered model {name}"))
+            }
+            crate::network::Model::Synthetic(synthetic) => {
+                Ok(PaidModel::open_synthetic(synthetic)?.registration)
+            }
+        }
+    }
+
+    /// The pair a signed replay receipt of this registration names.
+    pub(crate) fn pin(&self) -> crate::bonsai_engine::meter::signed::Pin {
+        crate::bonsai_engine::meter::signed::Pin {
+            plan: self.plan,
+            model: self.commitment,
+        }
+    }
+}
+
+/// The pinned Ternary-Bonsai-2-2B file accepted by [`PaidModel::load`].
+pub const BONSAI_2B: Registration = Registration {
+    commitment: REGISTERED,
+    plan: dreggference_sdk::provider_market::workshop::BONSAI_PLAN,
+    projections: 97,
+};
+
 pub fn config() -> BonsaiRunConfig {
     BonsaiRunConfig {
         chunk_w: 8,
@@ -57,17 +103,23 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 /// Only checked model bytes can create a verifier for paid service.
-pub struct PaidVerifier<'a>(StapledReplayModel<'a>);
+pub struct PaidVerifier<'a>(StapledReplayModel<'a>, Registration);
 
 impl PaidVerifier<'_> {
     /// Quote the registered execution plan without creating a payment channel.
     pub fn plan_digest(&self) -> [u8; 32] {
         crate::bonsai_engine::meter::model_plan(&self.0, &config())
     }
+
+    /// The registration this verifier was opened under.
+    pub fn registration(&self) -> Registration {
+        self.1
+    }
 }
 
 pub struct PaidModel {
     weights: RegisteredWorkerCache,
+    registration: Registration,
 }
 
 impl PaidModel {
@@ -93,13 +145,130 @@ impl PaidModel {
     }
 
     fn from_weights(weights: BonsaiGgufModel) -> Self {
+        Self::registered_as(weights, BONSAI_2B)
+    }
+
+    fn registered_as(weights: BonsaiGgufModel, registration: Registration) -> Self {
         Self {
-            weights: RegisteredWorkerCache::new(weights, config(), REGISTERED),
+            weights: RegisteredWorkerCache::new(weights, config(), registration.commitment),
+            registration,
         }
+    }
+
+    /// The four-layer generated model of the engine's own tests, registered
+    /// under the commitment and plan computed from its weights. A network
+    /// description names it as `{"synthetic": {"seed": N}}`, so every role
+    /// of a local stack derives the same registration without a model file.
+    /// It is not a language model. Builds without the `litesvm-harness`
+    /// feature do not contain it.
+    #[cfg(feature = "litesvm-harness")]
+    pub fn synthetic(seed: u64) -> Result<Self, String> {
+        let mut state = seed;
+        let weights = crate::bonsai_engine::synth_bonsai_model(false, &mut state);
+        let (commitment, projections) = {
+            let committed = StapledReplayModel::commit(&weights).map_err(|e| e.to_string())?;
+            (committed.model_commitment(), committed.projection_count())
+        };
+        let mut model = Self::registered_as(
+            weights,
+            Registration {
+                commitment,
+                plan: [0; 32],
+                projections,
+            },
+        );
+        model.registration.plan = model.verifier()?.plan_digest();
+        Ok(model)
+    }
+
+    pub fn registration(&self) -> Registration {
+        self.registration
+    }
+
+    /// Open the model a network description selects. `path` is the MODEL
+    /// argument of the role: the pinned file for a registered model and `-`
+    /// for the synthetic one. The registered file passes exactly the checks
+    /// of [`PaidModel::load`].
+    pub fn open(choice: &crate::network::Model, path: &Path) -> Result<Self, String> {
+        use crate::network::Model;
+        match choice {
+            Model::Registered(name) if name == crate::network::BONSAI_2B => {
+                if path == Path::new("-") {
+                    return Err(format!("registered model {name} needs its model file"));
+                }
+                Self::load(path)
+            }
+            Model::Registered(name) => Err(format!("unknown registered model {name}")),
+            Model::Synthetic(_) if path != Path::new("-") => Err(
+                "the network description selects the synthetic model. Pass - as MODEL".into(),
+            ),
+            Model::Synthetic(synthetic) => Self::open_synthetic(synthetic),
+        }
+    }
+
+    #[cfg(feature = "litesvm-harness")]
+    fn open_synthetic(choice: &crate::network::Synthetic) -> Result<Self, String> {
+        let model = Self::synthetic(choice.seed)?;
+        if let Some(pin) = &choice.plan {
+            if *pin != hex(&model.registration.plan) {
+                return Err(format!(
+                    "synthetic model seed {} has plan {}, the network description pins {pin}",
+                    choice.seed,
+                    hex(&model.registration.plan)
+                ));
+            }
+        }
+        Ok(model)
+    }
+
+    #[cfg(not(feature = "litesvm-harness"))]
+    fn open_synthetic(_: &crate::network::Synthetic) -> Result<Self, String> {
+        Err("the network description selects the synthetic model, which this build \
+             does not contain. Use a build with the litesvm-harness feature, or a \
+             description whose market.model names a registered model"
+            .into())
     }
 
     pub(crate) fn model(&self) -> &BonsaiGgufModel {
         self.weights.model()
+    }
+
+    /// What a holder of these weights does with the signed-replay receipts
+    /// a buyer retained for one order (`ORDER/buyer-*.step-N.receipt`, in
+    /// step order): open each under the operator's key, run the same steps
+    /// locally with the nonces the receipts name, and compare every receipt
+    /// whole. Returns the tokens and the lease binding the receipts name.
+    pub fn recompute_receipts(
+        &self,
+        prompt: &[u32],
+        temperature_q16: u32,
+        receipts: &[Vec<u8>],
+        operator: &[u8; dreggference_wire::mldsa44::MLDSA44_PK_LEN],
+    ) -> Result<(Vec<u32>, [u8; 32]), String> {
+        use crate::bonsai_engine::meter::signed::open;
+        let signed = receipts
+            .iter()
+            .map(|bytes| open::read(bytes, operator).map_err(|e| e.to_string()))
+            .collect::<Result<Vec<_>, _>>()?;
+        let pin = self.registration.pin();
+        let lease = signed.first().ok_or("no receipts")?.lease;
+        if signed.iter().any(|s| s.pin != pin || s.lease != lease) {
+            return Err("receipts name another registration or lease".into());
+        }
+        let run = open::OpenRun {
+            model: self.model(),
+            pin,
+            prompt,
+            temperature: temperature_q16,
+            lease,
+        };
+        let tokens = run
+            .recompute(receipts, operator, |step| {
+                let s = &signed[step as usize];
+                (s.client_nonce, s.server_nonce)
+            })
+            .map_err(|(step, e)| format!("receipt {step}: {e}"))?;
+        Ok((tokens, lease))
     }
 
     pub fn into_weights(self) -> BonsaiGgufModel {
@@ -108,8 +277,8 @@ impl PaidModel {
 
     pub fn verifier(&self) -> Result<PaidVerifier<'_>, String> {
         self.weights
-            .verifier(97)
-            .map(PaidVerifier)
+            .verifier(self.registration.projections)
+            .map(|model| PaidVerifier(model, self.registration))
             .map_err(|e| e.to_string())
     }
 }

@@ -58,6 +58,7 @@ fn signed_receipt_refusals_preserve_one_powercall_and_one_payment() {
     let pending = fs::read(&journal).unwrap();
     let mut state = BonsaiModelState::new_for_model(owner.model(), cfg.chunk_buf_config());
     let (token, valid) = super::issue(
+        &crate::paid_service::BONSAI_2B.pin(),
         owner.model(),
         &mut state,
         &prompt,

@@ -1,23 +1,30 @@
-//! One signed step for buyers who hold the registered weights. The signature
+//! One signed step for readers who hold the named weights. The signature
 //! identifies the operator. Only full local computation authorizes payment.
+//! The paid service names the plan and weights of its market's registration.
+//! An open run names whichever pair its caller pinned.
 use super::super::{
     engine_err, BonsaiGgufModel, BonsaiModelState, InferenceError, StapledReplayVerifier,
     StapledStepChain,
 };
 use super::{replay, VrfServerCommitment};
 use crate::{
-    paid_service::REGISTERED,
     receipt_pq::ReceiptPqKey,
     verifiable_math::{quantize_logits_to_vrf_probs, stapled_vrf_binding_digest},
 };
 use bonsai_model::four_russians_sumcheck::{prove_vrf_inverse_cdf, ProbMerkleSumTree};
-use dreggference_sdk::provider_market::workshop::BONSAI_PLAN;
 use dreggference_wire::mldsa44::{mldsa44_verify, MLDSA44_PK_LEN, MLDSA44_SIG_LEN};
 use serde::{Deserialize, Serialize};
 type Word = [u8; 32];
 pub(super) type Identity = ([u8; MLDSA44_PK_LEN], Word);
 pub(super) const MAGIC: &[u8; 8] = b"DRGRPL01";
 const CONTEXT: &[u8] = b"dreggference/registered-signed-replay/v1";
+
+/// The execution plan and weight commitment a receipt names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Pin {
+    pub plan: Word,
+    pub model: Word,
+}
 
 // Fixed-width bincode fields, little endian. The signer is independently
 // pinned by the accepted reservation, never selected by this message.
@@ -63,12 +70,13 @@ impl Receipt {
     }
     fn check(
         &self,
+        pin: &Pin,
         chain: &StapledStepChain,
         temp: u32,
         challenge: Word,
         lease: Word,
     ) -> Result<(), InferenceError> {
-        if self.plan != BONSAI_PLAN || self.model != REGISTERED {
+        if self.plan != pin.plan || self.model != pin.model {
             return Err(engine_err("receipt model mismatch"));
         }
         if self.prompt != chain.prompt_digest() {
@@ -88,6 +96,7 @@ impl Receipt {
 // Neither signatures nor other prover-chosen bytes enter the draw.
 #[allow(clippy::too_many_arguments)]
 fn compute(
+    pin: &Pin,
     model: &BonsaiGgufModel,
     state: &mut BonsaiModelState,
     input: &[u32],
@@ -101,7 +110,7 @@ fn compute(
     let probabilities = quantize_logits_to_vrf_probs(&values, temp).map_err(engine_err)?;
     let tree = ProbMerkleSumTree::build(&probabilities)
         .map_err(|e| engine_err(format!("receipt distribution: {e:?}")))?;
-    let binding = stapled_vrf_binding_digest(&REGISTERED, &chain.digest(), temp);
+    let binding = stapled_vrf_binding_digest(&pin.model, &chain.digest(), temp);
     let draw = prove_vrf_inverse_cdf(
         &tree,
         challenge,
@@ -112,8 +121,8 @@ fn compute(
     )
     .map_err(|e| engine_err(format!("receipt draw: {e:?}")))?;
     Ok(Receipt {
-        plan: BONSAI_PLAN,
-        model: REGISTERED,
+        plan: pin.plan,
+        model: pin.model,
         lease,
         prompt: chain.prompt_digest(),
         step: chain.steps_taken(),
@@ -129,6 +138,7 @@ fn compute(
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn issue(
+    pin: &Pin,
     model: &BonsaiGgufModel,
     state: &mut BonsaiModelState,
     input: &[u32],
@@ -139,11 +149,14 @@ pub(super) fn issue(
     lease: Word,
     key: &ReceiptPqKey,
 ) -> Result<(u32, Vec<u8>), InferenceError> {
-    let receipt = compute(model, state, input, chain, temp, challenge, secret, lease)?;
+    let receipt = compute(
+        pin, model, state, input, chain, temp, challenge, secret, lease,
+    )?;
     Ok((receipt.token, receipt.seal(key)?))
 }
 
 pub(super) fn retry(
+    pin: &Pin,
     bytes: &[u8],
     chain: &StapledStepChain,
     temp: u32,
@@ -152,7 +165,7 @@ pub(super) fn retry(
     key: &ReceiptPqKey,
 ) -> Result<u32, InferenceError> {
     let receipt = Receipt::open(bytes, key.pk())?;
-    receipt.check(chain, temp, challenge, lease)?;
+    receipt.check(pin, chain, temp, challenge, lease)?;
     Ok(receipt.token)
 }
 
@@ -167,24 +180,32 @@ impl Checked {
     }
 }
 
+/// `plan` is the buyer meter's own plan digest. With the commitment of the
+/// buyer's verifier it is the pin that a paid receipt must name.
 pub(super) fn verify(
     replay: &mut StapledReplayVerifier<'_>,
     identity: &Identity,
+    plan: Word,
     temp: u32,
     challenge: Word,
     commit: VrfServerCommitment,
     bytes: Vec<u8>,
 ) -> Result<Checked, InferenceError> {
-    if replay.poisoned || replay.committed.model_commitment() != REGISTERED {
+    if replay.poisoned {
         return Err(engine_err("invalid registered replay state"));
     }
+    let pin = Pin {
+        plan,
+        model: replay.committed.model_commitment(),
+    };
     let r = Receipt::open(&bytes, &identity.0)?;
-    r.check(&replay.chain, temp, challenge, identity.1)?;
+    r.check(&pin, &replay.chain, temp, challenge, identity.1)?;
     if !commit.verify_opening(&r.server_nonce) {
         return Err(engine_err("receipt draw commitment mismatch"));
     }
     replay.poisoned = true;
     let expected = compute(
+        &pin,
         replay.committed.model,
         &mut replay.state,
         &replay.pending_input,
@@ -215,3 +236,5 @@ fn changed(bytes: &[u8], key: &ReceiptPqKey, alter: impl FnOnce(&mut Receipt)) -
 }
 #[cfg(test)]
 mod refusal;
+
+pub mod open;
