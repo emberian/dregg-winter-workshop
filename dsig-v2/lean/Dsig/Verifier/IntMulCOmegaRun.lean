@@ -168,4 +168,322 @@ theorem decode_OK (hW : WordsOk w) : (decode w).OK := by
 
 end Ok
 
+/-! ## The compiled run accessors -/
+
+section Bridges
+
+variable {F : Type} [LawfulIntegralDomain F] [DecidableEq F] {env : Env F}
+
+theorem u_mod2 (a : Nat) (ha : a < 2 ^ 64) : (UInt64.ofNat a % 2 == 0) = decide (a % 2 = 0) := by
+  have : UInt64.ofNat a % 2 = UInt64.ofNat (a % 2) := by
+    apply UInt64.toNat_inj.1; rw [UInt64.toNat_mod, u_ofNat ha, u_ofNat (by omega)]; rfl
+  rw [this, u_beq0 _ (by omega)]
+
+theorem u_div2 (a : Nat) (ha : a < 2 ^ 64) : UInt64.ofNat a / 2 = UInt64.ofNat (a / 2) := by
+  apply UInt64.toNat_inj.1; rw [UInt64.toNat_div, u_ofNat ha, u_ofNat (by omega)]; rfl
+
+theorem u_two (b : Nat) : (2 : UInt64) * UInt64.ofNat b = UInt64.ofNat (2 * b) := by
+  rw [UInt64.ofNat_mul]; rfl
+
+theorem u_lt2 (a b : Nat) (ha : a < 2 ^ 64) (hb : 2 * b < 2 ^ 64) :
+    (UInt64.ofNat a < 2 * UInt64.ofNat b) = (a < 2 * b) := by
+  rw [u_two, ofNat_lt _ _ ha hb]
+
+theorem u_sub2 (a b : Nat) (h : 2 * b ≤ a) : UInt64.ofNat a - 2 * UInt64.ofNat b = UInt64.ofNat (a - 2 * b) := by
+  rw [u_two, UInt64.ofNat_sub h]
+
+/-- The three kinds of run: `a_k` at `2 k`, `b_k` at `2 k + 1`, `c_j` at `2 K + j`. -/
+theorem run_cases (K J r : Nat) (hr : r < 2 * K + J) :
+    (∃ k, k < K ∧ r = 2 * k) ∨ (∃ k, k < K ∧ r = 2 * k + 1) ∨ (∃ j, j < J ∧ r = 2 * K + j) := by
+  by_cases h : r < 2 * K
+  · by_cases h2 : r % 2 = 0
+    · exact Or.inl ⟨r / 2, by omega, by omega⟩
+    · exact Or.inr (Or.inl ⟨r / 2, by omega, by omega⟩)
+  · exact Or.inr (Or.inr ⟨r - 2 * K, by omega, by omega⟩)
+
+variable (o : Nat) (hR : RecOk env.w o) (hO : o < 2 ^ 40)
+include hR hO
+
+theorem runBits_at (r : Nat) (hr : r < 2 * wd env.w (o + 1) + wd env.w (o + 2)) :
+    IntMulC.runBits (Model env) (UInt64.ofNat o) (UInt64.ofNat r) = UInt64.ofNat (runBits env.w o r) := by
+  have hK := hR.K_lt; have hJ := hR.J_lt
+  unfold IntMulC.runBits
+  rw [kOf_at]
+  rcases run_cases _ _ r hr with ⟨k, hk, rfl⟩ | ⟨k, hk, rfl⟩ | ⟨j, hj, rfl⟩
+  · rw [ite_eq_left (by rw [u_lt2 _ _ (by omega) (by omega)]; omega),
+      ite_eq_left (by rw [u_mod2 _ (by omega)]; simp), u_div2 _ (by omega), show 2 * k / 2 = k by omega,
+      prodAt_at, laOf_at, runBits_a env.w o k hk]; rfl
+  · rw [ite_eq_left (by rw [u_lt2 _ _ (by omega) (by omega)]; omega),
+      ite_eq_right (by rw [u_mod2 _ (by omega)]; simp), u_div2 _ (by omega),
+      show (2 * k + 1) / 2 = k by omega, prodAt_at, lbOf_at, runBits_b env.w o k hk]; rfl
+  · rw [ite_eq_right (by rw [u_lt2 _ _ (by omega) (by omega)]; omega), u_sub2 _ _ (by omega),
+      show 2 * wd env.w (o + 1) + j - 2 * wd env.w (o + 1) = j by omega, linAt_at, lcOf_at, runBits_c env.w o j hj]; rfl
+
+theorem runOff_at (r : Nat) (hr : r < 2 * wd env.w (o + 1) + wd env.w (o + 2)) :
+    IntMulC.runOff (Model env) (UInt64.ofNat o) (UInt64.ofNat r) = UInt64.ofNat (runOff env.w o r) := by
+  have hK := hR.K_lt; have hJ := hR.J_lt
+  unfold IntMulC.runOff IntMulC.cOffIn
+  rw [kOf_at]
+  rcases run_cases _ _ r hr with ⟨k, hk, rfl⟩ | ⟨k, hk, rfl⟩ | ⟨j, hj, rfl⟩
+  · rw [ite_eq_left (by rw [u_lt2 _ _ (by omega) (by omega)]; omega),
+      ite_eq_left (by rw [u_mod2 _ (by omega)]; simp), u_div2 _ (by omega), show 2 * k / 2 = k by omega,
+      abWords_at o k hR (by omega), runOff_ab env.w o k (by omega), UInt64.add_zero]
+  · have h1 := hR.la k hk
+    unfold laN at h1
+    rw [ite_eq_left (by rw [u_lt2 _ _ (by omega) (by omega)]; omega),
+      ite_eq_right (by rw [u_mod2 _ (by omega)]; simp), u_div2 _ (by omega),
+      show (2 * k + 1) / 2 = k by omega, abWords_at o k hR (by omega), prodAt_at, laOf_at,
+      wordsOf_eq _ (by omega), ← UInt64.ofNat_add, runOff_succ, runOff_ab env.w o k (by omega),
+      runBits_a env.w o k hk]; rfl
+  · rw [ite_eq_right (by rw [u_lt2 _ _ (by omega) (by omega)]; omega), u_sub2 _ _ (by omega),
+      show 2 * wd env.w (o + 1) + j - 2 * wd env.w (o + 1) = j by omega,
+      abWords_at o _ hR (Nat.le_refl _), lcSum_at o j hR (by omega), ← UInt64.ofNat_add,
+      runOff_c env.w o j (by omega)]
+
+end Bridges
+
+/-! ## One run's word weights -/
+
+section Weights
+
+variable {F : Type} [LawfulIntegralDomain F] [DecidableEq F] {env : Env F}
+
+variable (env) in
+/-- What a run's weights and its gather read from the scratch list `s`, at the positions the
+receiver computes: `θ`, the powers of `η`, `ρ_w`, `r2`, both batches' leaf points (`lp0`, `lp1`)
+and the column weights `W_c(r2)`. -/
+structure Reads (y : LeafC F) (η : F) (θ ρw : List F) (thN epN rwN r2N wcN : Nat) (lp0 lp1 : Nat → Nat)
+    (s : List F) : Prop where
+  th : thN + 6 ≤ s.length ∧ vec s thN 6 = θ
+  ep : epN + (2 * (decode env.w).K + 2 * (decode env.w).G + 1) ≤ s.length ∧
+    ∀ q, q < 2 * (decode env.w).K + 2 * (decode env.w).G + 1 → s.getD (epN + q) zero = npow η q
+  rw : rwN + (decode env.w).m ≤ s.length ∧ vec s rwN (decode env.w).m = ρw
+  r2 : r2N + (decode env.w).n ≤ s.length ∧ vec s r2N (decode env.w).n = lcR2 y
+  l1 : ∀ k, k < (decode env.w).K → lp1 k + ((decode env.w).n + (decode env.w).d1 k) ≤ s.length ∧
+    vec s (lp1 k) ((decode env.w).n + (decode env.w).d1 k) = (y.1.2.2 k).1
+  l0 : ∀ t, t < 2 * (decode env.w).G → lp0 t + ((decode env.w).n + (decode env.w).d0 t) ≤ s.length ∧
+    vec s (lp0 t) ((decode env.w).n + (decode env.w).d0 t) = ((lcBt0 y).2.2 t).1
+  wc : wcN + (decode env.w).LB ≤ s.length ∧
+    ∀ c, c < (decode env.w).LB → s.getD (wcN + c) zero = (decode env.w).wB y c
+
+theorem Reads.mono {y : LeafC F} {η : F} {θ ρw : List F} {thN epN rwN r2N wcN : Nat} {lp0 lp1 : Nat → Nat}
+    {s s' : List F} (h : Reads env y η θ ρw thN epN rwN r2N wcN lp0 lp1 s) (hp : s <+: s') :
+    Reads env y η θ ρw thN epN rwN r2N wcN lp0 lp1 s' := by
+  have hl := hp.length_le
+  refine ⟨⟨by have := h.th.1; omega, by rw [vec_pre hp h.th.1, h.th.2]⟩,
+    ⟨by have := h.ep.1; omega, fun q hq => by rw [getD_pre hp (by have := h.ep.1; omega), h.ep.2 q hq]⟩,
+    ⟨by have := h.rw.1; omega, by rw [vec_pre hp h.rw.1, h.rw.2]⟩,
+    ⟨by have := h.r2.1; omega, by rw [vec_pre hp h.r2.1, h.r2.2]⟩,
+    fun k hk => ⟨by have := (h.l1 k hk).1; omega, by rw [vec_pre hp (h.l1 k hk).1, (h.l1 k hk).2]⟩,
+    fun t ht => ⟨by have := (h.l0 t ht).1; omega, by rw [vec_pre hp (h.l0 t ht).1, (h.l0 t ht).2]⟩,
+    ⟨by have := h.wc.1; omega, fun c hc => by rw [getD_pre hp (by have := h.wc.1; omega), h.wc.2 c hc]⟩⟩
+
+variable (env) in
+/-- Word `u`'s weight of run `r` of group `g`: `w~_u(θ)` of `Plan.segRuns`. -/
+noncomputable def wts (y : LeafC F) (η : F) (θ : List F) (g r u : Nat) : F :=
+  mle (fun j => mul (npow η ((decode env.w).segGrp g r)) ((decode env.w).segCoef env.g y g r (j + 64 * u))) θ
+
+variable (hW : WordsOk env.w)
+include hW
+
+theorem runBits_g (g : Nat) (hg : g < (decode env.w).G) (r : Nat) (hr : r < ((decode env.w).grp g).M) :
+    IntMulC.runBits (Model env) (IntMulC.grp (Model env) (UInt64.ofNat g)) (UInt64.ofNat r)
+      = UInt64.ofNat (((decode env.w).grp g).bits r) := by
+  have hG := hg; rw [decode_G] at hG
+  unfold Shape.M at hr; rw [K_g hW g hg, J_g hW g hg] at hr
+  rw [grp_at, runBits_at _ (recOk hW g hg) (grpOk hW g hg).o_lt r hr, decode_grp _ g hG, shape_bits]
+
+theorem runOff_g (g : Nat) (hg : g < (decode env.w).G) (r : Nat) (hr : r < ((decode env.w).grp g).M) :
+    IntMulC.runOff (Model env) (IntMulC.grp (Model env) (UInt64.ofNat g)) (UInt64.ofNat r)
+      = UInt64.ofNat (runOff env.w (grpAt env.w g) r) := by
+  unfold Shape.M at hr; rw [K_g hW g hg, J_g hW g hg] at hr
+  rw [grp_at, runOff_at _ (recOk hW g hg) (grpOk hW g hg).o_lt r hr]
+
+theorem prodOf_kOff (g k : Nat) (hg : g < (decode env.w).G) (hk : k < ((decode env.w).grp g).K) :
+    (decode env.w).prodOf ((decode env.w).kOff g + k) = (g, k) :=
+  blockOf_off _ _ _ _ hg hk
+
+variable {y : LeafC F} {η : F} {θ ρw : List F} {thN epN rwN r2N wcN : Nat} {lp0 lp1 : Nat → Nat}
+  (sb0 sb1 : UInt64)
+  (hs0 : ∀ t, t < 2 * (decode env.w).G → IntMulC.leafPt sb0 (IntMulC.nOf (Model env)) (2 * IntMulC.gOf (Model env))
+    (IntMulC.dMax (Model env) false) (UInt64.ofNat t) = UInt64.ofNat (lp0 t))
+  (hs1 : ∀ k, k < (decode env.w).K → IntMulC.leafPt sb1 (IntMulC.nOf (Model env)) (IntMulC.kTot (Model env))
+    (IntMulC.dMax (Model env) true) (UInt64.ofNat k) = UInt64.ofNat (lp1 k))
+  (t : Tok env) (hR : Reads env y η θ ρw thN epN rwN r2N wcN lp0 lp1 t.s) (hL : t.s.length < 2 ^ 41)
+
+include hs1 hR hL in
+/-- **An `a_k`'s weights**: `runA` pushes `la` powers, then `w~_u(θ)` of `Plan.segRuns` for each of
+the run's words. -/
+theorem weightsA (g k : Nat) (hg : g < (decode env.w).G) (hk : k < ((decode env.w).grp g).K) :
+    ∃ pre : List F, IntMulC.runWeights (H := Model env) t sb0 sb1 (UInt64.ofNat wcN) (UInt64.ofNat thN)
+        (UInt64.ofNat epN) (UInt64.ofNat g) (UInt64.ofNat (2 * k))
+      = St.mk (t.s ++ pre ++ (List.range (((decode env.w).grp g).W (2 * k))).map (wts env y η θ g (2 * k))) t.d t.ok
+      ∧ pre.length = ((decode env.w).grp g).la k := by
+  have hK := K_lt hW g hg; have hla := la_bd hW g hg k hk; have hlb := lb_bd hW g hg k hk
+  have hG := G_lt hW; have hn := n_le hW; have hKK := K_le hW
+  have hkg : (decode env.w).kOff g + k < (decode env.w).K := blockOff_lt _ hg hk
+  have hd1 : (decode env.w).d1 ((decode env.w).kOff g + k) = depth (((decode env.w).grp g).la k) := by
+    unfold Plan.d1; rw [prodOf_kOff hW g k hg hk]; rfl
+  have hl1 := hR.l1 _ hkg
+  rw [hd1] at hl1
+  have hep := hR.ep.1
+  have hth := hR.th.1
+  have hdl : depth (((decode env.w).grp g).la k) ≤ 9 := depth_le _ _ (by omega) (by omega)
+  unfold IntMulC.runWeights
+  dsimp only
+  rw [kOf_eq hW g hg, ite_eq_left (by rw [u_lt2 _ _ (by omega) (by omega)]; omega),
+    ite_eq_left (by rw [u_mod2 _ (by omega)]; simp), u_div2 _ (by omega), show 2 * k / 2 = k by omega,
+    kOff_eq hW g (by omega), ← UInt64.ofNat_add, hs1 _ hkg, nOf_eq, ← UInt64.ofNat_add, laOf_eq hW g hg k hk,
+    lbOf_eq hW g hg k hk, depth_eq _ (by omega), runBits_g hW g hg _ (by unfold Shape.M; omega),
+    Shape.bits_a _ k hk, wordsOf_eq _ (by omega), ← UInt64.ofNat_add]
+  rw [runA_eq t _ _ _ _ _ _ _ _ (by rw [u_ofNat (by omega)]; omega) (by rw [u_ofNat (by omega)]; omega)
+    (by rw [u_ofNat (by omega)]; omega) (by rw [u_ofNat (by omega), u_ofNat (by omega)]; omega)
+    (by rw [u_ofNat (by omega)]; omega) (by rw [u_ofNat (by unfold IntMulCDyn.wordsOf; omega)]; unfold IntMulCDyn.wordsOf; omega)]
+  refine ⟨?pre, ?heq, ?hlen⟩
+  case heq =>
+    have hwk : IntMulCDyn.wordsOf (((decode env.w).grp g).la k) ≤ 65 := wordsOf_le _ (by omega)
+    have hWk : ((decode env.w).grp g).W (2 * k) = IntMulCDyn.wordsOf (((decode env.w).grp g).la k) := by
+      unfold Shape.W; rw [Shape.bits_a _ k hk]; rfl
+    have hl1b := hl1.1
+    simp (disch := omega) only [u_ofNat]
+    rw [hWk]
+    congr 2
+    · rfl
+    apply List.map_congr_left
+    intro u _
+    rw [sum64_mle _ (vec_length _ _ _), hR.th.2, hR.ep.2 _ (by omega)]
+    unfold wts
+    congr 1
+    funext j
+    unfold Plan.segGrp Plan.segCoef Shape.coefA IntMulCSound.coefA
+    have c1 : 2 * k < 2 * ((decode env.w).grp g).K := by omega
+    have c2 : 2 * k % 2 = 0 := by omega
+    simp only [if_pos c1, if_pos c2]
+    rw [show 2 * k / 2 = k by omega, weightA_eq hW g hg k hk, ← hl1.2, vec_add, List.drop_left' (vec_length _ _ _)]
+  case hlen => rw [List.length_map, List.length_range]
+
+include hR hL in
+/-- **A `b_k`'s weights**: `runB` pushes `w~_u(θ)` of `Plan.segRuns`, the coefficients the column
+weights `W_c(r2)`. -/
+theorem weightsB (g k : Nat) (hg : g < (decode env.w).G) (hk : k < ((decode env.w).grp g).K) :
+    IntMulC.runWeights (H := Model env) t sb0 sb1 (UInt64.ofNat wcN) (UInt64.ofNat thN)
+        (UInt64.ofNat epN) (UInt64.ofNat g) (UInt64.ofNat (2 * k + 1))
+      = St.mk (t.s ++ [] ++ (List.range (((decode env.w).grp g).W (2 * k + 1))).map (wts env y η θ g (2 * k + 1)))
+        t.d t.ok := by
+  have hK := K_lt hW g hg; have hlb := lb_bd hW g hg k hk
+  have hG := G_lt hW; have hKK := K_le hW; have hLB := LB_le hW
+  have hkg : (decode env.w).kOff g + k < (decode env.w).K := blockOff_lt _ hg hk
+  have hcol : (decode env.w).cOff g + blockOff ((decode env.w).grp g).lb k + ((decode env.w).grp g).lb k
+      ≤ (decode env.w).LB := by
+    have h1 : blockOff ((decode env.w).grp g).lb k + ((decode env.w).grp g).lb k ≤ (decode env.w).LBg g :=
+      blockOff_mono _ (show k + 1 ≤ ((decode env.w).grp g).K by omega)
+    have h2 : (decode env.w).cOff g + (decode env.w).LBg g ≤ (decode env.w).LB :=
+      blockOff_mono (decode env.w).LBg (show g + 1 ≤ (decode env.w).G by omega)
+    omega
+  have hep := hR.ep.1
+  have hth := hR.th.1
+  have hwc := hR.wc.1
+  unfold IntMulC.runWeights
+  dsimp only
+  rw [kOf_eq hW g hg, ite_eq_left (by rw [u_lt2 _ _ (by omega) (by omega)]; omega),
+    ite_eq_right (by rw [u_mod2 _ (by omega)]; simp), u_div2 _ (by omega), show (2 * k + 1) / 2 = k by omega,
+    colOf_eq hW g hg k (by omega), kOff_eq hW g (by omega), kTot_eq hW, gOf_eq (env := env),
+    lbOf_eq hW g hg k hk, runBits_g hW g hg _ (by unfold Shape.M; omega), Shape.bits_b _ k hk,
+    wordsOf_eq _ (by omega)]
+  simp only [← UInt64.ofNat_add]
+  have hwk : IntMulCDyn.wordsOf (((decode env.w).grp g).lb k) ≤ 65 := wordsOf_le _ (by omega)
+  rw [runB_eq t _ _ _ _ _ (by rw [u_ofNat (by omega)]; omega) (by rw [u_ofNat (by omega)]; omega)
+    (by rw [u_ofNat (by omega), u_ofNat (by omega)]; omega) (by omega)
+    (by rw [u_ofNat (by omega)]; omega)]
+  have hWk : ((decode env.w).grp g).W (2 * k + 1) = IntMulCDyn.wordsOf (((decode env.w).grp g).lb k) := by
+    unfold Shape.W; rw [Shape.bits_b _ k hk]; rfl
+  simp (disch := omega) only [u_ofNat]
+  rw [hWk, List.append_nil]
+  congr 2
+  apply List.map_congr_left
+  intro u _
+  rw [sum64_mle _ (vec_length _ _ _), hR.th.2,
+    show epN + (decode env.w).K + (decode env.w).G + ((decode env.w).kOff g + k)
+      = epN + ((decode env.w).K + (decode env.w).G + (decode env.w).kOff g + k) by omega, hR.ep.2 _ (by omega)]
+  unfold wts
+  congr 1
+  funext j
+  have c1 : 2 * k + 1 < 2 * ((decode env.w).grp g).K := by omega
+  have c2 : ¬ (2 * k + 1) % 2 = 0 := by omega
+  unfold Plan.segGrp Plan.segCoef Plan.coefB
+  simp only [if_pos c1, if_neg c2, show (2 * k + 1) / 2 = k by omega]
+  congr 1
+  by_cases hj : j + 64 * u < ((decode env.w).grp g).lb k
+  · rw [if_pos hj, if_pos hj, show wcN + ((decode env.w).cOff g + blockOff ((decode env.w).grp g).lb k) + (j + 64 * u)
+      = wcN + ((decode env.w).cOff g + blockOff ((decode env.w).grp g).lb k + (j + 64 * u)) by omega,
+      hR.wc.2 _ (by omega)]
+  · rw [ite_eq_right hj, ite_eq_right hj]
+
+include hs0 hR hL in
+/-- **A `c_j`'s weights**: `runC` pushes `lc` powers, then `w~_u(θ)` of `Plan.segRuns`. -/
+theorem weightsC (g j : Nat) (hg : g < (decode env.w).G) (hj : j < ((decode env.w).grp g).J) :
+    ∃ pre : List F, IntMulC.runWeights (H := Model env) t sb0 sb1 (UInt64.ofNat wcN) (UInt64.ofNat thN)
+        (UInt64.ofNat epN) (UInt64.ofNat g) (UInt64.ofNat (2 * ((decode env.w).grp g).K + j))
+      = St.mk (t.s ++ pre ++ (List.range (((decode env.w).grp g).W (2 * ((decode env.w).grp g).K + j))).map
+          (wts env y η θ g (2 * ((decode env.w).grp g).K + j))) t.d t.ok
+      ∧ pre.length = ((decode env.w).grp g).lc j := by
+  have hK := K_lt hW g hg; have hJ := J_lt hW g hg; have hlc := lc_bd hW g hg j hj
+  have hG := G_lt hW; have hn := n_le hW; have hKK := K_le hW
+  have hLC := LC_g_le hW g hg
+  have hlb : blockOff ((decode env.w).grp g).lc j + ((decode env.w).grp g).lc j ≤ ((decode env.w).grp g).LC :=
+    blockOff_mono _ (show j + 1 ≤ ((decode env.w).grp g).J by omega)
+  have hd0 : (decode env.w).d0 (2 * g + 1) = ((decode env.w).grp g).kc := by
+    unfold Plan.d0; rw [ite_eq_right (by omega), show (2 * g + 1) / 2 = g by omega]
+  have hl0 := hR.l0 (2 * g + 1) (by omega)
+  rw [hd0] at hl0
+  have hkc := kc_le hW g hg
+  have hep := hR.ep.1
+  have hth := hR.th.1
+  have e1 : (2 : UInt64) * UInt64.ofNat g + 1 = UInt64.ofNat (2 * g + 1) := by
+    rw [u_two, show (1 : UInt64) = UInt64.ofNat 1 from rfl, ← UInt64.ofNat_add]
+  have hsum : IntMulC.sumW (UInt64.ofNat j) (fun j' => IntMulC.lcOf (Model env)
+      (IntMulC.linAt (Model env) (IntMulC.grp (Model env) (UInt64.ofNat g)) j'))
+      = UInt64.ofNat (blockOff ((decode env.w).grp g).lc j) :=
+    sumW_eq _ _ _ (by omega) fun i hi => by
+      rw [lcOf_eq hW g hg i (by omega), u_ofNat (by have := (lc_bd hW g hg i (by omega)).2; omega)]
+  unfold IntMulC.runWeights
+  dsimp only
+  rw [kOf_eq hW g hg, ite_eq_right (by rw [u_lt2 _ _ (by omega) (by omega)]; omega), u_sub2 _ _ (by omega),
+    show 2 * ((decode env.w).grp g).K + j - 2 * ((decode env.w).grp g).K = j by omega, e1, hs0 _ (by omega),
+    nOf_eq, kTot_eq hW, kcG_eq hW g hg, hsum, lcOf_eq hW g hg j hj, runBits_g hW g hg _ (by unfold Shape.M; omega),
+    Shape.bits_c, wordsOf_eq _ (by omega)]
+  simp only [← UInt64.ofNat_add]
+  have hwk : IntMulCDyn.wordsOf (((decode env.w).grp g).lc j) ≤ 65 := wordsOf_le _ (by omega)
+  have hl0b := hl0.1
+  rw [runC_eq t _ _ _ _ _ _ _ _ (by rw [u_ofNat (by omega)]; omega) (by rw [u_ofNat (by omega)]; omega)
+    (by rw [u_ofNat (by omega), u_ofNat (by omega)]; omega) (by rw [u_ofNat (by omega)]; omega)
+    (by rw [u_ofNat (by omega), u_ofNat (by omega)]; omega)
+    (by rw [u_ofNat (by omega)]; omega)]
+  refine ⟨?pre, ?heq, ?hlen⟩
+  case heq =>
+    have hWk : ((decode env.w).grp g).W (2 * ((decode env.w).grp g).K + j)
+        = IntMulCDyn.wordsOf (((decode env.w).grp g).lc j) := by
+      unfold Shape.W; rw [Shape.bits_c]; rfl
+    simp (disch := omega) only [u_ofNat]
+    rw [hWk]
+    congr 2
+    · rfl
+    apply List.map_congr_left
+    intro u _
+    rw [sum64_mle _ (vec_length _ _ _), hR.th.2, Nat.add_assoc, hR.ep.2 _ (by omega)]
+    unfold wts
+    congr 1
+    funext s
+    have c1 : ¬ 2 * ((decode env.w).grp g).K + j < 2 * ((decode env.w).grp g).K := by omega
+    unfold Plan.segGrp Plan.segCoef Shape.coefC IntMulCSound.coefC
+    simp only [ite_eq_right c1, show 2 * ((decode env.w).grp g).K + j - 2 * ((decode env.w).grp g).K = j by omega,
+      weightC_eq hW g hg j hj]
+    have e : vec t.s (lp0 (2 * g + 1) + (decode env.w).n) ((decode env.w).grp g).kc
+        = ((lcBt0 y).2.2 (2 * g + 1)).1.drop (decode env.w).n := by
+      rw [← hl0.2, vec_add, List.drop_left' (vec_length _ _ _)]
+    rw [e]
+  case hlen => rw [List.length_map, List.length_range]
+
+end Weights
+
 end Dsig.Verifier.IntMulCOmegaRun
