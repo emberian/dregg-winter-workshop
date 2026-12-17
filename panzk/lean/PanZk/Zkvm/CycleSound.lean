@@ -876,34 +876,58 @@ variable {A : Type}
       whose `pending` is a child verifier's proof-dependent equations
       (`Experiment.verifying`), under two hypotheses kept outside
       `Residual`: `CycleResolve.Split` (those equations at the exact static
-      answers of a key are acceptance under that key's digest; discharged
-      by the split of the compiled child verifier, not yet stated for the
-      cycle child's coprocessors) and `CycleResolve.Extraction` (knowledge
-      soundness of the Slab proof under the child's key and Fiat–Shamir for
-      its transcript, the assumption the other fields leave outside). The
-      shells record `pending`; no theorem yet derives it from the in-circuit
-      child verifier's rows.
+      answers of a key are acceptance under that key's digest;
+      `CycleUnified.split` proves it for the cycle child verifier whose
+      unified argument is `Dsig.Verifier.UnifiedDyn.dyn`, with its other
+      coprocessors and its opening a parameter, for every registration
+      whose maps are its keys' static values) and `CycleResolve.Extraction`
+      (knowledge soundness of the Slab proof under the child's key and
+      Fiat–Shamir for its transcript, the assumption the other fields leave
+      outside). The shells record each child's statement, the child
+      verifier's queried coordinates and the proposed answers
+      (`CycleStep.Records`); the point part of `pending` follows from the
+      Step and Join keys' rows, which make the child's fresh point a fresh
+      point of the registration's geometry over those coordinates
+      (`CycleStep.fresh_of_bind`), where the key's point maps read the key
+      at them (`CycleUnified.Parts.reads`).
+      `CycleUnified.tree_residual` has the five fields other than
+      `resolve2` for a tree registration.
     * `resolve2`: the pooled equations of a Join's children together with
       the exact static answers of every child, each of a kind the
       registration has, are a full acceptance of each,
-      on its own tape. Discharged by: the same correspondence for each
-      child, and knowledge soundness of the one opening of all the tables.
-      Its parts in Lean, over `2^k` tables: the coin that batches the
+      on its own tape. `CyclePool.resolve2_field` proves it for every
+      experiment whose `pooled` is `CyclePool.Pool.pooled` (per child a
+      recorded held proof: its unified argument at the proposed answers with
+      the key read at the fresh point, its KeccakCo and SelfShoutCo, leaving
+      its table claim; and one forest opening of all their roots at those
+      claims), from `CycleUnified.Registered` (through `CycleUnified.split`)
+      and `CyclePool.PoolExtraction`. `CyclePool.pool_extraction` derives
+      that from `CycleResolve.Extraction`, the hypothesis `resolve` has, and
+      `CyclePool.Closes`: an accepted pool opening gives each member an
+      accepted opening of its own. `CyclePool.tree_residual` has all six
+      fields for a tree registration.
+      Toward `Closes`, in Lean, over `2^k` tables: the coin that batches the
       tables leaves a false claim of one table false outside `2^k - 1`
-      values (`ForestIndex.batch_claims`); a false batched claim stays
-      false through the `k` rounds over the table index unless a coin
-      falls in its round's set of at most two (`ForestIndex.rounds_sound`,
-      `exc_bound`; counted over adaptive messages by `rounds_count`;
-      `ForestRound.round_bound` is one round of one pair); and the table
-      that remains is the index-weighted sum of the tables
-      (`ForestIndex.remaining`). Of the in-circuit verifier of that
-      opening, the lane checks and the sum-check rounds are Lean statements
-      about the rows the key loads (`Dsig.Sheetpan.OpeningSound.lanes_value_eq`,
-      `rounds_claim`); its transcript binding, ring coefficients, packed
-      weight, paths, leaf hashes, folds and selectors are hand-written rows
-      (`shared`). Not in Lean: the opening of that combined table, and the
-      proximity of the combined stage-0 word (the line proximity gap the
-      Rust module documentation cites).
+      values (`ForestIndex.batch_claims`, `batchExc_bound`); a false
+      batched claim stays false through the `k` rounds over the table index
+      unless a coin falls in its round's set of at most two
+      (`ForestIndex.rounds_sound`, `exc_bound`; counted over adaptive
+      messages by `rounds_count`; `ForestRound.round_bound` is one round of
+      one pair); the table that remains is the index-weighted sum of the
+      tables (`ForestIndex.remaining`); together, a true claim of that
+      combined table at the remaining point makes every table's claim true
+      when no coin is exceptional (`ForestIndex.forest_claims`; from the
+      cell `claimOut` to every cell `sigma_i` of the emitted
+      `Dsig.Sheetpan.Forest.head`, `ForestIndex.head_tables`). Of the
+      in-circuit verifier of that opening, the lane checks and the
+      sum-check rounds are Lean statements about the rows the key loads
+      (`Dsig.Sheetpan.OpeningSound.lanes_value_eq`, `rounds_claim`); its
+      transcript binding, ring coefficients, packed weight, paths, leaf
+      hashes, folds and selectors are hand-written rows (`shared`), and so
+      is the placement of `Forest.head` at the children's table claims
+      (`successor::record_pool`, `wire_pool`). Not in Lean: the opening of
+      that combined table, and the proximity of the combined stage-0 word
+      (the line proximity gap the Rust module documentation cites).
 
     `step`, `join` and `shared` are asked only of a registration that has
     the key (`KeyList.Has`): a chain registration has no Join keys, and a
