@@ -104,3 +104,9 @@ roots = ["SharedCert", "SpineBench", "SpineCut", "SpineReuse"]
 name = "spine-bench"
 srcDir = "tests"
 root = "SpineBench"
+
+# The witnessed call's text-layer sem_vm books (panzk-zkvm/artifacts/sem_vm, loaded by
+# panzk_zkvm::witnessed_text): `lake exe witnessed-call-emit OUT_DIR`.
+[[lean_exe]]
+name = "witnessed-call-emit"
+root = "WitnessedCallEmit"
