@@ -219,7 +219,7 @@ async function capture(sig: string) {
   const {status, transaction, pool, history, path, leaf, paths, archive, key: account} = json(bytes);
   const data: Evidence = { transaction, pool, history, ...(status && { active: deployment(status) }),
     ...(path && { path, leaf }), ...(paths && { paths }) };
-  // The historical Pool5 key is pinned by scripts/rebuild-coreceipt.py.
+  // The historical Pool5 key is pinned by scripts/rebuild-coreceipt.mjs.
   const key = sig === SAMPLE ? "8JSYp6iRPXMTeh1oPDFxZeSNCXXhevjDLgCF1LrHm47X" : account;
   return complete(data, sig, [{ ...statements(data, sig)[0]!, key, history, archive: costs ? json(costs) : archive, proof, vk }]);
 }
