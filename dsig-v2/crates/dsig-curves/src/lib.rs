@@ -293,7 +293,8 @@ const P2_WORDS: [u64; 4] = [0xFFFF_FFFF_FFFF_FFDA, u64::MAX, u64::MAX, u64::MAX]
 /// Prover-side hints of the curve circuits: kind 1 (`Dsig.Curves.Verify.zeroHint`) is the masks
 /// that write a residue known to be `0 mod p` as `0`, `p` or `2 p`; kind 2 (`sqrtHint`) is word `k`
 /// of the `x` an RFC 8032 point encoding decodes to (zero when it does not decode; the circuit then
-/// has no satisfying trace).
+/// has no satisfying trace); kind 5 (`Dsig.Curves.Strict.invHint`) is word `k` of the inverse modulo
+/// `p` of a residue (zero for zero).
 pub fn curve_hints(kind: u32, k: u32, args: &[u64]) -> Option<u64> {
     match (kind, k) {
         (1, 0) => Some(if args == P_WORDS { u64::MAX } else { 0 }),
@@ -301,6 +302,12 @@ pub fn curve_hints(kind: u32, k: u32, args: &[u64]) -> Option<u64> {
         (2, k @ 0..=3) => {
             let x = decode_x(args.try_into().ok()?).unwrap_or_default();
             Some(x[k as usize])
+        }
+        (5, k @ 0..=3) => {
+            let p = big(&P_WORDS);
+            let mut d = (big(args) % &p).modpow(&(&p - 2u8), &p).to_u64_digits();
+            d.resize(4, 0);
+            Some(d[k as usize])
         }
         _ => None,
     }
