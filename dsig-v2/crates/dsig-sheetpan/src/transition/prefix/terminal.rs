@@ -8,22 +8,37 @@
 //! registered line polynomial. A terminal receipt ends a history. A Step
 //! verifies BinPcs openings and cannot take it as its child.
 //!
-//! This is compression and not hiding. The lattice opening is masked, but
-//! the three reductions are sent as the transparent prover sends them, and
-//! they are functions of the table. A hiding last node needs the unified
-//! and Keccak reductions to run in `dsig_slab::hidden`'s mode
-//! (`UnifiedStepCo` and `KeccakCo` implement only the transparent traits).
-//! What then remains in the clear is the carry, which
+//! The lattice ending is compression and not hiding. Its opening is
+//! masked, but the three reductions are sent as the transparent prover
+//! sends them, and they are functions of the table.
+//!
+//! A sealed receipt is the hiding ending: the same table and statement,
+//! committed by `dsig_slab::zk`'s uniform opening, with every Keccak
+//! coprocessor, the lookup and the unified reduction run in
+//! `dsig_slab::hidden`'s mode. Every message is padded by a slot of the
+//! mask bank committed with the table, every check of the receiver is a
+//! linear query on that bank, and the one opening answers them. What it
+//! leaves in the clear is the statement and the carry, which
 //! `PanZk.Zkvm.CycleSeal.carry_eq_sim` shows to be a function of the
 //! registered polynomial and the transcript draws.
 use super::*;
+use dsig_binfield::BinZkProfile;
 use dsig_compress::{
     SecurityTier, SlabAkitaParams, SlabAkitaProof, SlabAkitaProver, SlabAkitaVerifier,
 };
 use dsig_slab::SelfShoutProof;
+use dsig_slab::hidden::{Coprocessor, FieldPayload, HiddenProof};
+use dsig_slab::zk::{ZkSlabError, ZkSlabProver, ZkSlabVerifier, ZkUniformOpening};
 
 const LABEL: &[u8] = b"dsig-sheetpan/cycle/terminal/v1";
 const TAG: &[u8; 4] = b"SCYT";
+const SEALED_LABEL: &[u8] = b"dsig-sheetpan/cycle/sealed/v1";
+const SEALED_TAG: &[u8; 4] = b"SCYZ";
+/// 128-bit QROM soundness for the uniform opening's queries and trees.
+const SEALED_PROFILE: BinZkProfile = BinZkProfile::Standard128;
+/// Restarts of a sealing whose uniform rows drew a degenerate coin
+/// (`ZkSlabError::GeneralPosition`, each with probability under 2^-252).
+const SEALED_RETRIES: usize = 16;
 
 fn params(key: &Key) -> Result<SlabAkitaParams, String> {
     SlabAkitaParams::for_layout_with_tier(&key.layout, SecurityTier::Standard128)
@@ -89,6 +104,108 @@ pub(super) fn prove(
     Ok(w.finish())
 }
 
+// The layout and the mask shapes of every coprocessor in run order: the
+// uniform opening binds its own statement, but not the layout's segments.
+fn sealed_transcript(key: &Key) -> BinTranscript {
+    let mut t = BinTranscript::new(SEALED_LABEL);
+    t.absorb_words(b"layout", &key.layout.descriptor_words());
+    t
+}
+
+fn sealed_shapes(key: &Key, unified: &UnifiedStepCo<'_>) -> Vec<Vec<Vec<usize>>> {
+    let l = &key.layout;
+    key.keccak
+        .iter()
+        .map(|k| k.hidden_shape(l).mask_shape())
+        .chain([key.lookup.hidden_shape(l).mask_shape(), unified.hidden_shape(l).mask_shape()])
+        .collect()
+}
+
+/// Seal the last node: the table and statement of an ordinary receipt
+/// under `key`, proved in the hiding mode.
+pub(super) fn prove_sealed(
+    key: &Key,
+    values: &[u64],
+    words: Vec<u64>,
+    seed: [u8; 32],
+) -> Result<Vec<u8>, String> {
+    let uni = unified(key, values);
+    let shapes = sealed_shapes(key, &uni);
+    let statement = key.statement(values);
+    let mut rng = XofRng::from_seed(seed);
+    for _ in 0..SEALED_RETRIES {
+        let mut t = sealed_transcript(key);
+        let mut sp = ZkSlabProver::commit_uniform(
+            key.layout.clone(),
+            &words,
+            &shapes,
+            &statement,
+            SEALED_PROFILE,
+            &mut rng,
+            &mut t,
+        )
+        .map_err(reason)?;
+        let mut w = Writer::new();
+        w.tag(SEALED_TAG);
+        for k in &key.keccak {
+            let p = sp.run_hidden(k, &mut rng, &mut t).map_err(reason)?;
+            p.write_with(&mut w, &p.inner().to_bytes());
+        }
+        let p = sp.run_hidden(&key.lookup, &mut rng, &mut t).map_err(reason)?;
+        p.write_with(&mut w, &p.inner().to_bytes());
+        let p = sp.run_hidden(&uni, &mut rng, &mut t).map_err(reason)?;
+        p.write_with(&mut w, &p.inner().to_bytes());
+        match sp.open_uniform(&mut t) {
+            Ok(opening) => {
+                let bytes = opening.to_bytes();
+                w.count(bytes.len());
+                w.part(&bytes);
+                return Ok(w.finish());
+            }
+            Err(ZkSlabError::GeneralPosition) => continue,
+            Err(e) => return Err(reason(e)),
+        }
+    }
+    Err("sealing: no uniform rows in general position".into())
+}
+
+/// Decide a sealed last node from its bytes: every coprocessor replayed in
+/// the hiding mode and the uniform opening checked against the bank
+/// queries they leave.
+pub(super) fn verify_sealed(key: &Key, values: &[u64], packet: &[u8]) -> Result<(), String> {
+    const BAD: &str = "malformed sealed proof";
+    let uni = unified(key, values);
+    let shapes = sealed_shapes(key, &uni);
+    let mut r = Reader::new(packet);
+    r.tag(SEALED_TAG).ok_or(BAD)?;
+    let keccak = key
+        .keccak
+        .iter()
+        .map(|_| HiddenProof::read_with(&mut r, GkrProof::from_bytes).ok_or(BAD))
+        .collect::<Result<Vec<_>, _>>()?;
+    let lookup = HiddenProof::read_with(&mut r, SelfShoutProof::from_bytes).ok_or(BAD)?;
+    let reduction = HiddenProof::read_with(&mut r, FieldPayload::from_bytes).ok_or(BAD)?;
+    let len = r.count().ok_or(BAD)?;
+    let opening = ZkUniformOpening::from_bytes(r.part(len).ok_or(BAD)?).ok_or(BAD)?;
+    r.finish().ok_or(BAD)?;
+    let mut t = sealed_transcript(key);
+    let mut sv = ZkSlabVerifier::new_uniform(
+        key.layout.clone(),
+        &shapes,
+        &opening,
+        &key.statement(values),
+        SEALED_PROFILE,
+        &mut t,
+    )
+    .map_err(reason)?;
+    for (k, p) in key.keccak.iter().zip(&keccak) {
+        sv.run_hidden(k, p, &mut t).map_err(reason)?;
+    }
+    sv.run_hidden(&key.lookup, &lookup, &mut t).map_err(reason)?;
+    sv.run_hidden(&uni, &reduction, &mut t).map_err(reason)?;
+    sv.finish_uniform(&opening, &mut t).map_err(reason)
+}
+
 pub(super) fn verify(key: &Key, values: &[u64], packet: &[u8]) -> Result<(), String> {
     const BAD: &str = "malformed terminal proof";
     let params = params(key)?;
@@ -141,13 +258,42 @@ impl Cycle<'_, '_> {
             witness,
             seed,
             |old, fresh, out| self.quotient(old, fresh, out),
-            true,
+            Ending::Lattice,
         )
     }
 
-    /// The carried line claim of a receipt of either kind, as the words of
+    /// As [`Cycle::advance`], ending the history with a sealed receipt:
+    /// the last node is proved in the hiding mode, so beside its statement
+    /// only the carry is in the clear.
+    pub fn advance_sealed(
+        &self,
+        count: Count,
+        bytes: &[u8],
+        witness: &[u64],
+        seed: [u8; 32],
+    ) -> Result<Vec<u8>, StepError> {
+        let frame = self.read(count, bytes)?;
+        self.program
+            .check(&frame.work[..self.program.state_words()], witness)?;
+        self.advance_frame(
+            frame,
+            count,
+            witness,
+            seed,
+            |old, fresh, out| self.quotient(old, fresh, out),
+            Ending::Sealed,
+        )
+    }
+
+    /// Decide a sealed receipt as [`Cycle::verify`] decides an ordinary
+    /// one, and return the statement it proves.
+    pub fn verify_sealed(&self, count: Count, bytes: &[u8]) -> Result<Accepted, StepError> {
+        self.decide(count, bytes, Ending::Sealed)
+    }
+
+    /// The carried line claim of a receipt of any kind, as the words of
     /// its 224 field elements. Beside the statement it is the one part of
-    /// a receipt that a hiding last node leaves in the clear.
+    /// a sealed receipt in the clear.
     pub fn carry_words(&self, count: Count, bytes: &[u8]) -> Result<Vec<u64>, StepError> {
         let mut out = vec![];
         encode(&mut out, &self.read(count, bytes)?.carry);
@@ -157,6 +303,6 @@ impl Cycle<'_, '_> {
     /// Decide a terminal receipt as [`Cycle::verify`] decides an ordinary
     /// one, and return the statement it proves.
     pub fn verify_terminal(&self, count: Count, bytes: &[u8]) -> Result<Accepted, StepError> {
-        self.decide(count, bytes, true)
+        self.decide(count, bytes, Ending::Lattice)
     }
 }
