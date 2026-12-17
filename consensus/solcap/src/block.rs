@@ -357,3 +357,63 @@ impl Block {
         s
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+
+    /// Slot 482,658,248 of mainnet, its 544 data shreds as repair served them on 2026-12-17,
+    /// and its leader from `getSlotLeaders`.
+    fn fixture() -> (Vec<Shred>, [u8; 32]) {
+        let z = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/shreds-482658248.bin.zst")).unwrap();
+        let raw = zstd::decode_all(&z[..]).unwrap();
+        let mut shreds = Vec::new();
+        let mut i = 0;
+        while i < raw.len() {
+            let n = u16::from_le_bytes([raw[i], raw[i + 1]]) as usize;
+            shreds.push(Shred::parse(raw[i + 2..i + 2 + n].to_vec()).unwrap());
+            i += 2 + n;
+        }
+        (shreds, crate::ids::b58("F2bVcy3dStjnfWtWhHS9EnvNqNsrzNKAT7eZfPK99z2h"))
+    }
+
+    /// The leader's signature over every erasure batch root verifies, so the Merkle layout
+    /// (leaf range, proof order, chained root) is the one the leader signed; and every
+    /// transaction's signatures verify over the message the parser split off.
+    #[test]
+    fn a_mainnet_slot_decodes_and_verifies() {
+        let (shreds, leader) = fixture();
+        let b = Block::decode(&shreds, Some(&leader)).unwrap();
+        assert_eq!((b.slot, b.parent_slot, b.shreds), (482658248, 482658247, 544));
+        let txs: Vec<&Tx> = b.transactions().collect();
+        assert_eq!(txs.len(), 358);
+        let mut versions = std::collections::BTreeMap::new();
+        for t in &txs {
+            *versions.entry(format!("{:?}", t.version)).or_insert(0) += 1;
+            for (k, sig) in t.keys.iter().zip(&t.signatures) {
+                VerifyingKey::from_bytes(k).unwrap().verify(t.message(), &Signature::from_bytes(sig)).unwrap();
+            }
+        }
+        assert_eq!(versions.len(), 3, "legacy, v0 and v1 transactions: {versions:?}");
+        let f = b.footer().expect("a footer");
+        assert_eq!(crate::ids::show(&f.bank_hash), "5HBxEk2qPr8AF29XLbxtvDus4WysAzxyH467ZZPhd562");
+        // The finalization certificate is for the parent, the reward certificate eight slots back,
+        // and their bitmaps name ranks among the epoch's 644 vote accounts.
+        let (reward, fin) = crate::blockctx::footer_certs(f).unwrap();
+        let (fs, franks) = fin.unwrap();
+        let (rs, rranks) = reward.unwrap();
+        assert_eq!((fs, rs), (482658247, 482658240));
+        assert!(!franks.is_empty() && !rranks.is_empty());
+        assert!(franks.iter().chain(&rranks).all(|&r| r < 644));
+        assert!(b.markers.iter().any(|m| matches!(m, Marker::Header { parent_slot: 482658247, .. })));
+    }
+
+    /// A shred that is not the leader's is refused.
+    #[test]
+    fn another_key_does_not_verify() {
+        let (shreds, _) = fixture();
+        let other = crate::ids::b58("5EhGYUyQNrxgUbuYF4vbL2SZDT6RMfhq3yjeyevvULeC");
+        assert!(Block::decode(&shreds, Some(&other)).is_err());
+    }
+}

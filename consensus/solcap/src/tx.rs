@@ -89,6 +89,20 @@ impl<'a> Rd<'a> {
     }
 }
 
+impl Tx {
+    /// The signed message: the wire bytes after the signatures, or for v1 before them.
+    pub fn message(&self) -> &[u8] {
+        let sigs = 64 * self.signatures.len();
+        match self.version {
+            Version::V1 => &self.wire[..self.wire.len() - sigs],
+            _ => {
+                let prefix = if self.signatures.len() < 0x80 { 1 } else { 2 };
+                &self.wire[prefix + sigs..]
+            }
+        }
+    }
+}
+
 /// Parse the transaction at the start of `b`; its wire bytes are `tx.wire`.
 pub fn parse(b: &[u8]) -> Result<Tx, String> {
     let mut r = Rd { b, at: 0 };
