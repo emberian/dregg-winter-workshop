@@ -1,6 +1,8 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import Dreggference.Finality.EthereumChain
 import Dreggference.Finality.EthSlab
+import Dsig.Compiler.SlabBlock
+import Dsig.Compiler.SlabCallArx
 
 /-!
 # One Ethereum light-client update as rows and SHA-256 compressions
@@ -895,5 +897,88 @@ theorem step_sound (agg : Aggregate) (n : Network) (dom : Word) (e0 : Nat)
       rw [e1, e2, e3, com1, com2]
 
 end Sound
+
+/-! ## The emitted circuits -/
+
+open Dsig.Compiler.SlabArx (SlabArxCircuit ArxBlock)
+open Dsig.Compiler.SlabCall (Circuit formBlock formBlock_sat templateOf rename_sound)
+
+/-- The public words: the store in, the claim, the store out. -/
+def pubWords : List Nat := List.range 92
+
+theorem stepInsts_shape : ∀ x ∈ stepInsts, x.1.length = 24 ∧ x.2.length = 8 := by
+  intro x hx
+  simp only [stepInsts, List.mem_append] at hx
+  rcases hx with ((((((((h | h) | h) | h) | h) | h) | h) | h) | h)
+  · exact treeInsts_shape _ _ _ _ _ x h
+  · exact treeInsts_shape _ _ _ _ _ x h
+  · exact treeInsts_shape _ _ _ _ _ x h
+  · exact treeInsts_shape _ _ _ _ _ x h
+  · exact branchInsts_shape _ _ _ _ _ _ x h
+  · exact branchInsts_shape _ _ _ _ _ _ x h
+  · exact branchInsts_shape _ _ _ _ _ _ x h
+  · exact branchInsts_shape _ _ _ _ _ _ x h
+  · exact pairInsts_shape _ _ _ _ _ x h
+
+/-- The circuit with its compressions as one add-rotate-xor block of `Sha256Arx.prog`, run by
+the batched template prover (`SlabCall.ofSlabArx` is its `SLCL` form). -/
+def stepCircuit (dom : Word) (e0 : Nat) : SlabArxCircuit where
+  base := { numWords := stepWords, pubIoWords := pubWords, andRows := stepRows dom e0 }
+  arx := [⟨32, Dsig.Curves.Sha256Arx.prog, stepInsts⟩]
+
+/-- **What the emitted circuit says.** -/
+theorem stepCircuit_sound (agg : Aggregate) (n : Network) (dom : Word) (e0 : Nat)
+    (hdom : ∀ e, e0 ≤ e → n.domainAt e = dom) (he0 : 32 * e0 + 1 < 2 ^ 64)
+    (pubIo : List (BitVec 64)) (w : Nat → BitVec 64) (h : (stepCircuit dom e0).Sat pubIo w)
+    {c : Committee} {σ : Bytes} (hc : c.root sha = wordOf w signerG)
+    (ha : agg (wordOf w msgG).toList (participants c (bitsOf w)) σ) :
+    Step agg n (stateOf w sIn) (updateOf w σ) (stateOf w sOut) :=
+  step_sound agg n dom e0 hdom he0 h.1.2.2.1 (h.2 _ (List.mem_singleton_self _)) hc ha
+
+/-- The program the recursive cycle registers: the rows, then each compression as the rows of
+`Sha256Slab.compressRows` (`Sha256ArxChain.instsRows`), moved to 1024-word slots and gathered
+into one uniform block (`formBlock`), as `PanZk.Solana.FoldJoinBlocks` does. -/
+def shaBase : Nat := stepWords
+
+def stepSlab (dom : Word) (e0 : Nat) : Circuit :=
+  ⟨{ numWords := shaBase + 936 * 196, pubIoWords := pubWords,
+     andRows := stepRows dom e0 ++ PanZk.Passkey.Sha256ArxChain.instsRows stepInsts shaBase }, []⟩
+
+def slotBase : Nat := (shaBase + 1023) / 1024 * 1024
+
+def place (j : Nat) : Nat :=
+  if shaBase ≤ j then slotBase + (j - shaBase) / 936 * 1024 + (j - shaBase) % 936 else j
+
+def blockedWords : Nat := slotBase + 1024 * 196
+
+def shaBlock : Dsig.Compiler.SlabCircuit.UniformRowBlock :=
+  templateOf (PanZk.Passkey.Sha256Slab.compressRows slotBase) slotBase 936 1024 196
+
+def stepBlocked (dom : Word) (e0 : Nat) : Option Circuit :=
+  formBlock shaBlock ((stepSlab dom e0).rename place blockedWords)
+
+/-- **What the cycle program says.** A satisfying witness of the blocked program, read through
+`place`, is a `Step`. Who discharges `hb`: the emitter, which writes the circuit `stepBlocked`
+returns. -/
+theorem stepBlocked_sound (agg : Aggregate) (n : Network) (dom : Word) (e0 : Nat)
+    (hdom : ∀ e, e0 ≤ e → n.domainAt e = dom) (he0 : 32 * e0 + 1 < 2 ^ 64)
+    {cb : Circuit} (hb : stepBlocked dom e0 = some cb)
+    (pubIo : List (BitVec 64)) (w : Nat → BitVec 64) (h : cb.Sat pubIo w)
+    {c : Committee} {σ : Bytes} (hc : c.root sha = wordOf (fun i => w (place i)) signerG)
+    (ha : agg (wordOf (fun i => w (place i)) msgG).toList (participants c (bitsOf fun i => w (place i))) σ) :
+    Step agg n (stateOf (fun i => w (place i)) sIn) (updateOf (fun i => w (place i)) σ)
+      (stateOf (fun i => w (place i)) sOut) := by
+  have h1 := (formBlock_sat shaBlock _ cb hb pubIo w).1 h
+  have h2 := rename_sound place blockedWords (stepSlab dom e0) rfl pubIo w h1
+  have rows := h2.1.2.2.1
+  exact step_sound agg n dom e0 hdom he0
+    (fun r hr => rows r (List.mem_append_right _ (List.mem_append_left _ hr)))
+    (PanZk.Passkey.Sha256ArxChain.instsRows_sound _ stepInsts shaBase stepInsts_shape
+      fun r hr => rows r (List.mem_append_right _ (List.mem_append_right _ hr))) hc ha
+
+/-- The store words of `place`d witnesses are the witness's own: the ports lie below `shaBase`. -/
+theorem place_low (j : Nat) (hj : j < shaBase) : place j = j := by
+  unfold place; rw [ite_eq_right (by omega)]
+
 
 end Dreggference.Finality.EthStep
