@@ -13,11 +13,11 @@ the program `Svm.Elf.load` produces) and `runRefinesWithoutSyscalls`, the
 same step is a completed `Svm.run` of the runtime's program, returning zero,
 whose input region holds the successor state.
 
-The remaining hypothesis is `start`: the `Svm` state the run begins in is
-related to trjitt's scenario state. Who discharges it: the next step of this
-lane, relating `Svm.Program.initState` on the runtime's serialization of the
-instruction to `Trjitt.MainnetBench.scenarioVm` with the r2 the runtime
-passes (the instruction-data address, `provide_instruction_data_offset_in_vm_r2`).
+`relation_runs_on_svm` takes the related start state as a hypothesis;
+`relation_runs_from_initState` discharges it with `start_rel` for one
+serialized input region. `SolanaLift.Refine.transfer_bpfExecute` (Execute.lean)
+removes the assumption about the region: it starts from the transaction and
+the instruction and ends in the account table `Svm.bpfExecute` returns.
 -/
 
 namespace SolanaLift.Refine
@@ -44,9 +44,9 @@ theorem relation_runs_on_svm {s x t : List Word} (rel : Relation transferStep po
 /-- **From the runtime's initial state.** The same, started where `Svm.bpfExecute`
     starts a program: `Svm.Program.initState` with the ELF's read-only image, a zero
     256 KiB stack, a zero heap of at least 32 KiB, one serialized input region holding
-    `b`, and r2 as the runtime passes it. Remaining hypotheses, discharged by the
-    runtime's serialization (next): the input is one region at offset 0, writable,
-    holding `b`, within its reserved address space. -/
+    `b`, and r2 as the runtime passes it. The hypotheses on the region (one region
+    at offset 0, writable, holding `b`, within its reserved address space) are
+    discharged by `transfer_input` for the runtime's own serialization. -/
 theorem relation_runs_from_initState {s x t : List Word} (rel : Relation transferStep ports s x t)
     {f : Svm.FeatureSet} {elf : ByteArray} (rc : RuntimeCertificate f elf) {n : UInt64}
     {b : ByteArray} (ser : Input n b s x) {σ : Type} (h : Svm.SyscallHandler σ) (env : σ)

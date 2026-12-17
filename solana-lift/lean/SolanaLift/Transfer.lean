@@ -11,9 +11,9 @@ every input satisfying the guard. This file joins `SolanaLift.Transfer.tokenRows
 to that statement.
 
 * `Serialized` says which words of a serialized input buffer the circuit
-  words are. It is the one hypothesis about the runtime: that the buffer the
-  program received is the serialization of these three accounts and this
-  instruction. Nothing here derives it from `serializeSolanaInput`.
+  words are: the buffer the program received is the serialization of these
+  three accounts and this instruction. `SolanaLift.Refine.transfer_input`
+  proves it of the buffer the runtime model builds.
 * `ownerInput` turns `Token` and `Serialized` into trjitt's `OwnerInput`,
   hence `transferGuard`.
 * `executes`: for any certificate of the ELF, `runFuel` from the ELF entry
@@ -59,8 +59,8 @@ structure ImageAt (b : ByteArray) (h : Nat) (w : Nat → Word) (o : Nat) : Prop 
     duplicate, followed by a `Transfer` instruction, and the circuit words
     at `s` and `d` are the two token account images.
 
-    Discharged by: the runtime's input serializer, for the transaction's
-    instruction and the bank's accounts. No theorem here derives it. -/
+    Discharged by: `SolanaLift.Refine.transfer_input`, from
+    `Svm.serializeParameters` on the transaction's instruction and accounts. -/
 structure Serialized (n : UInt64) (b : ByteArray) (w : Nat → Word) (s d : Nat) : Prop where
   size : ixAt n + 9 ≤ b.size
   bounded : base.toNat + b.size < UInt64.size

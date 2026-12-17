@@ -114,6 +114,79 @@ theorem setAccount_self {t : Svm.TxnCtx} {idx : Nat} {a : Svm.Account}
   show { t with accounts := t.accounts.set! idx a } = t
   rw [e]
 
+/-- Copying a whole buffer over one of the same length gives the buffer. -/
+theorem copySlice_full (src dest : ByteArray) (h : dest.size = src.size) :
+    src.copySlice 0 dest 0 src.size = src := by
+  apply ByteArray.ext
+  have h' : dest.data.size = src.data.size := h
+  have hs : src.size = src.data.size := rfl
+  simp only [ByteArray.copySlice, hs]
+  simp [h']
+  have e1 : src.data.extract 0 src.size = src.data := by
+    show src.data.extract 0 src.data.size = _
+    simp
+  have e2 : dest.data.extract src.size src.size = #[] := by
+    simp
+    exact Nat.min_le_left _ _
+  rw [e1, e2, Array.append_empty]
+
+/-- A first reference names a different account than every earlier position. -/
+theorem fresh_ne (accounts : Array Svm.InstrAccount) (pos j : Nat) (hj : j < pos)
+    (hp : pos < accounts.size)
+    (h : Svm.Serialize.duplicateOf accounts pos (accounts.getD pos default) = none) :
+    (accounts.getD j default).indexInTxn ≠ (accounts.getD pos default).indexInTxn := by
+  intro e
+  unfold Svm.Serialize.duplicateOf at h
+  rw [List.findIdx?_eq_none_iff] at h
+  have mem : accounts.getD j default ∈ accounts.toList.take pos := by
+    rw [List.mem_take_iff_getElem]
+    refine ⟨j, by simp; omega, ?_⟩
+    simp [Array.getD_eq_getD_getElem?, Array.getElem?_eq_getElem (show j < accounts.size by omega)]
+  have := h _ mem
+  simp only [Svm.Serialize.indexByte, e, beq_self_eq_true] at this
+  cases this
+
+/-- The instruction may resize a writable account its program owns to the
+    account's present length, while the transaction's growth total is within
+    its limit. -/
+theorem canResize_ok {t : Svm.TxnCtx} {instr : Svm.InstrInfo} {i : Nat} {ia : Svm.InstrAccount}
+    {a : Svm.Account} {pk : Svm.Pubkey} (hia : instr.accounts[i]? = some ia)
+    (hacc : t.accounts[ia.indexInTxn]? = some a) (prog : t.programKey? instr = some pk)
+    (wr : ia.isWritable = true) (own : a.owner = pk)
+    (big : a.data.size ≤ Svm.maxPermittedDataLength)
+    (res : t.resizeDelta ≤ Svm.maxAccountDataAllocsPerTxn) :
+    t.canDataBeResized instr i a.data.size = .ok () := by
+  have c1 : ¬ a.data.size > Svm.maxPermittedDataLength := Nat.not_lt.2 big
+  have c2 : ¬ t.resizeDelta > Svm.maxAccountDataAllocsPerTxn := Int.not_lt.2 res
+  simp [Svm.TxnCtx.canDataBeResized, instrAcct_of hia hacc, Svm.TxnCtx.canDataBeChanged, hia,
+    Svm.TxnCtx.instrAccount?, hacc, prog, wr, own, c1, c2]
+
+/-! ## The walk -/
+
+theorem M_bind_ok {α β : Type} (x : Svm.Deserialize.M α) (g : α → Svm.Deserialize.M β)
+    {t t' : Svm.TxnCtx} {a : α} (h : x.run.run t = (.ok a, t')) :
+    (x >>= g).run.run t = (g a).run.run t' := by
+  simp only [bind, ExceptT.bind, ExceptT.mk, ExceptT.run, StateT.bind, StateT.run,
+    ExceptT.bindCont] at h ⊢
+  rw [h]
+
+/-- Three steps that each succeed and continue. -/
+theorem forIn_three {β : Type} (f : Nat → β → Svm.Deserialize.M (ForInStep β)) {b₀ b₁ b₂ b₃ : β}
+    {t₀ t₁ t₂ t₃ : Svm.TxnCtx} (h₀ : (f 0 b₀).run.run t₀ = (.ok (.yield b₁), t₁))
+    (h₁ : (f 1 b₁).run.run t₁ = (.ok (.yield b₂), t₂))
+    (h₂ : (f 2 b₂).run.run t₂ = (.ok (.yield b₃), t₃)) :
+    (forIn [0:3] b₀ f).run.run t₀ = (.ok b₃, t₃) := by
+  rw [Std.Legacy.Range.forIn_eq_forIn_range']
+  rw [show List.range' ([0:3] : Std.Legacy.Range).start ([0:3] : Std.Legacy.Range).size
+    ([0:3] : Std.Legacy.Range).step = [0, 1, 2] from rfl]
+  simp only [List.forIn_cons, List.forIn_nil]
+  rw [M_bind_ok _ _ h₀]
+  simp only []
+  rw [M_bind_ok _ _ h₁]
+  simp only []
+  rw [M_bind_ok _ _ h₂]
+  rfl
+
 /-! ## One step of the walk -/
 
 /-- The `len` data bytes of the record at `base`. -/
