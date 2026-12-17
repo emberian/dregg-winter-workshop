@@ -18,6 +18,8 @@ computes from them, and the circuit it checks a proof against is `stateCircuit` 
 * `place`: every input word's offset, from the counts: account `i` at `32 i`, then each opened
   storage trie's slots (16 words each) and hole words (4 each) in account order, then the state
   trie's hole words.
+* `BlockS.setDepths`: each leaf's depth in the tries, one walk of each (before deriving the
+  tries after, for the leaves' paths before, and again after).
 * `afterOf`: the trie after, derived: the trie before on symbols (`TrieOpen.symHole`, `lfB`) with
   the block's writes (`BlockTrie.setAll`, inserts, splits and folds), read back as an opened trie
   (`toOT`). The same for each storage trie.
@@ -433,8 +435,8 @@ def labelHoles (L : List Entry) (B : BlockS) : BlockS :=
 there is none. -/
 def receive (bs : ByteArray) : Except String (BlockS × List Entry) := do
   let B ← decode bs
-  let B ← derive (place B)
-  let B := assignLanes B
+  let B ← derive (place B).setDepths
+  let B := assignLanes B.setDepths
   let L := B.lanes
   let B := labelHoles L B
   if B.okWith L then pure (B, L) else throw "BlockS.ok does not hold of the derived shape"

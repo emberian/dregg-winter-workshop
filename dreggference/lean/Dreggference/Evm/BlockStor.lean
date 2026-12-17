@@ -33,12 +33,26 @@ set_option autoImplicit false
 
 /-! ## Shapes -/
 
-/-- The depth of leaf `i` in an opened trie. -/
-def depthIn (t : OT) (i : Nat) : Nat := ((t.paths.lookup i).getD []).length
+mutual
+/-- Each leaf's depth in an opened trie (the nibbles above it), the top at depth `d`, added to
+`m`; a leaf already in `m` keeps its depth. One walk of the trie. -/
+def depthsOT (d : Nat) (m : Std.HashMap Nat Nat) : OT → Std.HashMap Nat Nat
+  | .leaf i => if m.contains i then m else m.insert i d
+  | .hole _ => m
+  | .ext _ p c => depthsOT (d + p.length) m c
+  | .br _ kids => depthsKids (d + 1) m kids
+def depthsKids (d : Nat) (m : Std.HashMap Nat Nat) : OKids → Std.HashMap Nat Nat
+  | .nil => m
+  | .cons _ t rest => depthsKids d (depthsOT d m t) rest
+end
 
-/-- The path below its place of the leaf with key `key`, numbered `i`. -/
-def pathIn (t : Option OT) (key : List (BitVec 64)) (i : Nat) : List Nat :=
-  (keyNibsOf key).drop (match t with | some t => depthIn t i | none => 0)
+/-- The depth of each leaf of a trie, by its number (none for the empty trie). -/
+def depthMap : Option OT → Std.HashMap Nat Nat
+  | some t => depthsOT 0 {} t
+  | none => {}
+
+/-- The path below its place of the leaf with key `key` at depth `d`. -/
+def pathAt (key : List (BitVec 64)) (d : Nat) : List Nat := (keyNibsOf key).drop d
 
 /-- A tree that is opened and checks: its paths nibbles, its top not a hole, each of its leaves
 one of `ok`. -/
@@ -64,6 +78,9 @@ structure SlotS where
   lk : Nat := 0
   lB : Nat := 0
   lA : Nat := 0
+  /-- Its leaf's depth in the trie before and after (`setDepths`). -/
+  dB : Nat := 0
+  dA : Nat := 0
   deriving Repr, Inhabited
 
 /-- One account's storage trie: before and after (`none`: the empty trie; a hole's label is its
@@ -75,8 +92,14 @@ structure StorS where
 
 def StorS.slot (T : StorS) (i : Nat) : SlotS := T.slots.getD i default
 
-def StorS.pB (T : StorS) (i : Nat) : List Nat := pathIn T.tB (T.slot i).key i
-def StorS.pA (T : StorS) (i : Nat) : List Nat := pathIn T.tA (T.slot i).key i
+def StorS.pB (T : StorS) (i : Nat) : List Nat := pathAt (T.slot i).key (T.slot i).dB
+def StorS.pA (T : StorS) (i : Nat) : List Nat := pathAt (T.slot i).key (T.slot i).dA
+
+/-- Each slot's leaf depths, from the tries before and after. -/
+def StorS.setDepths (T : StorS) : StorS :=
+  let mB := depthMap T.tB
+  let mA := depthMap T.tA
+  { T with slots := T.slots.zipIdx.map fun (S, i) => { S with dB := mB.getD i 0, dA := mA.getD i 0 } }
 
 /-- The touched slots, by number. -/
 def StorS.touched (T : StorS) : List Nat := (List.range T.slots.length).filter fun i => !(T.slot i).extra
@@ -189,7 +212,7 @@ def SlotS.vB (w : Nat → BitVec 64) (ins : List WWord) (S : SlotS) : Nat := val
 def SlotS.vA (w : Nat → BitVec 64) (ins : List WWord) (S : SlotS) : Nat :=
   if S.extra then S.vB w ins else valOf w (in4 ins (S.o + 8))
 
-theorem pathIn_nibs (t : Option OT) (key : List (BitVec 64)) (i : Nat) : Nibs (pathIn t key i) :=
+theorem pathAt_nibs (key : List (BitVec 64)) (d : Nat) : Nibs (pathAt key d) :=
   fun a ha => keyNibs_nibs _ a (List.mem_of_mem_drop ha)
 
 theorem cellLeafW_sound (w : Nat → BitVec 64) (L : List Entry) (hL : LanesHold w L) (r : Nat) (p : List Nat)
@@ -218,8 +241,8 @@ theorem slotW_sound (w : Nat → BitVec 64) (L : List Entry) (hL : LanesHold w L
     (dflt : WVec 4) (i : Nat) (S : SlotS) (hS : S.ok = true) :
     SlabSound w (slotW L T ins dflt i S) (fun d => SlotFacts w T ins i S d) := by
   simp only [SlotS.ok, decide_eq_true_eq] at hS
-  have hpB : Nibs (T.pB i) := pathIn_nibs _ _ _
-  have hpA : Nibs (T.pA i) := pathIn_nibs _ _ _
+  have hpB : Nibs (T.pB i) := pathAt_nibs _ _
+  have hpA : Nibs (T.pA i) := pathAt_nibs _ _
   unfold slotW
   cases hx : S.extra
   · simp only [Bool.false_eq_true, ite_false]
@@ -417,7 +440,7 @@ theorem storW_sound (w : Nat → BitVec 64) (L : List Entry) (hL : LanesHold w L
           have := hbots i hi; simp only [Bool.and_eq_true, decide_eq_true_eq] at this; exact this.1
         have hk4 : (T.slot i).key.length = 4 := by
           have := hslots i hlt; simpa only [SlotS.ok, decide_eq_true_eq] using this
-        simp only [StorS.pB, pathIn]
+        simp only [StorS.pB, pathAt]
         rw [List.length_drop, keyNibsOf, keyNibs_length, flatMap_le8_length, hk4]
         omega
       · have := beBytes_length_le 32 ((T.slot i).vB w ins) (by

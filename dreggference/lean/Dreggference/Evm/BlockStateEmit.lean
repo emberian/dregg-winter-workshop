@@ -137,7 +137,8 @@ partial def openLoop (T : Node) (keys : List (List Nat × Nat)) (base : Nat) (ws
     | (.ok t, st) => pure (t, st)
     | (.error e, _) => throw e
   let full : Array (List Nat) := (keys.map (·.1)).toArray ++ st.extras.map (·.1)
-  let lf : Nat → Node := fun i => .leaf ((full.getD i []).drop (depthIn t i)) (beBytes (2 * i))
+  let dm := depthMap (some t)
+  let lf : Nat → Node := fun i => .leaf ((full.getD i []).drop (dm.getD i 0)) (beBytes (2 * i))
   match firstFail (t.build symHole lf) ws with
   | none => pure (t, st)
   | some (cur, k) =>
@@ -591,10 +592,12 @@ def receiveTimed (bytes : ByteArray) : IO (Option (BlockS × List Entry × Dsig.
     | Except.error e => e
   let Except.ok B0 := B0 | return none
   let B1 ← timed "place the input words" (fun _ => place B0) fun B => s!"{B.nIns} input words"
+  let B1 ← timed "leaves' depths before" (fun _ => B1.setDepths) fun B => s!"{B.accts.length} leaves"
   let B2 ← timed "derive the tries after" (fun _ => derive B1) fun
     | Except.ok B => s!"{B.tA.bots.length} leaves after"
     | Except.error e => e
   let Except.ok B2 := B2 | return none
+  let B2 ← timed "leaves' depths after" (fun _ => B2.setDepths) fun B => s!"{B.accts.length} leaves"
   let B ← timed "assign lanes" (fun _ => assignLanes B2) fun B => s!"{B.lib.length} templates"
   let L ← timed "template layout (lanes, each template's call form)" (fun _ => B.lanes) fun L => s!"{L.length} entries"
   let B ← timed "label holes by their ports" (fun _ => labelHoles L B) fun B => s!"{B.tB.holes.length} holes in the state trie"
