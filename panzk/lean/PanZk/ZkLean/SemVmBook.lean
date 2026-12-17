@@ -3817,28 +3817,42 @@ def zkHolSemBook : SemBook :=
 
 /-! ## 8. Machine-Checked `SemBook` Invariants, Row-Width Shrink Teeth, and Artifact Emitter -/
 
-/-- Every region of `zkLeanSemBook` satisfies `1 ≤ cost < 2^64` (the fuel hypothesis of
-`SemVmRefine.book_sound` and `entry_sound`). -/
-theorem zkLeanSemBook_costs : ∀ s ∈ zkLeanSemBook.srcs, 1 ≤ s.cost ∧ s.cost < 2 ^ 64 := by
-  decide +kernel
-
-/-- Every region of `zkHolSemBook` satisfies `1 ≤ cost < 2^64`. -/
-theorem zkHolSemBook_costs : ∀ s ∈ zkHolSemBook.srcs, 1 ≤ s.cost ∧ s.cost < 2 ^ 64 := by
-  decide +kernel
-
 /-- Whether a source instruction carries a 64x64->128 integer multiplication (`SOp.mul`) or hosted block (`SOp.block`). -/
 def hasMulOrBlockOp : SOp → Bool
   | .mul _ _ => true
   | .block _ _ => true
   | _ => false
 
+/-- The facts below about the two books, decided in one kernel evaluation: each region's
+operations are built once and read for its cost and its multiplications. -/
+private theorem zoleanBooks_facts :
+    ((∀ s ∈ zkLeanSemBook.srcs, 1 ≤ s.cost ∧ s.cost < 2 ^ 64) ∧
+      (∀ s ∈ zkHolSemBook.srcs, 1 ≤ s.cost ∧ s.cost < 2 ^ 64)) ∧
+    ((SemReg.compile zlCheckNatMulSrc).circuit.mulRows.length = 1 ∧
+      (∀ s ∈ zkLeanSemBook.srcs, s.regionId ≠ 14 → s.ops.any hasMulOrBlockOp = false) ∧
+      (∀ s ∈ zkHolSemBook.srcs, s.ops.any hasMulOrBlockOp = false)) ∧
+    ((SemReg.compile zlMerkleOpenSrc).circuit.numWords ≤ 96 ∧
+      (SemReg.compile zlMerkleClimbSrc).circuit.numWords ≤ 128 ∧
+      (SemReg.compile zlGetPremiseSrc).circuit.numWords < 284 ∧
+      (SemReg.compile zlCheckEqStructSrc).circuit.numWords < 284) := by
+  decide +kernel
+
+/-- Every region of `zkLeanSemBook` satisfies `1 ≤ cost < 2^64` (the fuel hypothesis of
+`SemVmRefine.book_sound` and `entry_sound`). -/
+theorem zkLeanSemBook_costs : ∀ s ∈ zkLeanSemBook.srcs, 1 ≤ s.cost ∧ s.cost < 2 ^ 64 :=
+  zoleanBooks_facts.1.1
+
+/-- Every region of `zkHolSemBook` satisfies `1 ≤ cost < 2^64`. -/
+theorem zkHolSemBook_costs : ∀ s ∈ zkHolSemBook.srcs, 1 ≤ s.cost ∧ s.cost < 2 ^ 64 :=
+  zoleanBooks_facts.1.2
+
 /-- Only `R_14: check_nat_mul` in `zkLeanSemBook` carries an `IntMul64Row`; all other 15 regions in
 `zkLeanSemBook` and all 8 regions in `zkHolSemBook` contain zero multiplication or block instructions. -/
 theorem zoleanBooks_mul_isolation :
     (SemReg.compile zlCheckNatMulSrc).circuit.mulRows.length = 1 ∧
     (∀ s ∈ zkLeanSemBook.srcs, s.regionId ≠ 14 → s.ops.any hasMulOrBlockOp = false) ∧
-    (∀ s ∈ zkHolSemBook.srcs, s.ops.any hasMulOrBlockOp = false) := by
-  decide +kernel
+    (∀ s ∈ zkHolSemBook.srcs, s.ops.any hasMulOrBlockOp = false) :=
+  zoleanBooks_facts.2.1
 
 /-- **Row-width shrink tooth:** The hot structural equality, Merkle climb/open, and premise regions
 compile to compact narrow lanes strictly narrower than `SlabEmit.lean`'s monolithic `284` words/fact! -/
@@ -3846,8 +3860,8 @@ theorem tooth_zkLeanSemBook_hot_regions_narrow :
     (SemReg.compile zlMerkleOpenSrc).circuit.numWords ≤ 96 ∧
     (SemReg.compile zlMerkleClimbSrc).circuit.numWords ≤ 128 ∧
     (SemReg.compile zlGetPremiseSrc).circuit.numWords < 284 ∧
-    (SemReg.compile zlCheckEqStructSrc).circuit.numWords < 284 := by
-  decide +kernel
+    (SemReg.compile zlCheckEqStructSrc).circuit.numWords < 284 :=
+  zoleanBooks_facts.2.2
 
 /-- All `.zolean` `SemBook` artifacts emitted into `artifacts/zolean/`. -/
 def allZoleanBookArtifacts : List (String × SemBook) :=
