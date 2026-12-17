@@ -244,7 +244,7 @@ fn two_payments_independent_or_shared() {
         compact_sizes.push(check_compact(before, order, default, seed));
     }
     eprintln!(
-        "compact20 proofs plus successors, excluding orders: independent={} B, shared={} B",
+        "compact proofs plus successors, excluding orders: independent={} B, shared={} B",
         compact_sizes[0] + compact_sizes[1] + 64,
         compact_sizes[2] + 32
     );
@@ -262,9 +262,9 @@ fn check_compact(before: Account, order: Order, default: &Receipt, seed: u8) -> 
     let exec = before.execute(&book, order, anchor);
     let started = std::time::Instant::now();
     let compact = book
-        .prove(&exec, &SemProveOptions::with_fixed_seed_for_testing(SemHidingPolicy::Compact20, [seed; 32]))
+        .prove(&exec, &SemProveOptions::with_fixed_seed_for_testing(SemHidingPolicy::Compact, [seed; 32]))
         .unwrap();
-    eprint!("compact20 {:?} ", started.elapsed());
+    eprint!("compact {:?} ", started.elapsed());
     let compact = encode(&exec, default.next, compact);
     assert!(compact.proof.len() < default.proof.len());
 
@@ -272,17 +272,17 @@ fn check_compact(before: Account, order: Order, default: &Receipt, seed: u8) -> 
     let stmt = statement(order, anchor, compact.next);
     let started = std::time::Instant::now();
     let decoded = SemVmZkProof::from_bytes(&compact.proof).unwrap();
-    fresh.verify(&stmt, &decoded, &SemHidingPolicy::Compact20).unwrap();
+    fresh.verify(&stmt, &decoded, &SemHidingPolicy::Compact).unwrap();
     eprintln!(
-        "compact20 decode + verify {} B: {:?}",
+        "compact decode + verify {} B: {:?}",
         compact.proof.len(),
         started.elapsed()
     );
     assert_eq!(verify(&fresh, anchor, order, &compact), None);
     let other = SemVmZkProof::from_bytes(&default.proof).unwrap();
-    assert!(fresh.verify(&stmt, &other, &SemHidingPolicy::Compact20).is_err());
+    assert!(fresh.verify(&stmt, &other, &SemHidingPolicy::Compact).is_err());
     let wrong_link = statement(order, compact.next, compact.next);
-    assert!(fresh.verify(&wrong_link, &decoded, &SemHidingPolicy::Compact20).is_err());
+    assert!(fresh.verify(&wrong_link, &decoded, &SemHidingPolicy::Compact).is_err());
     compact.proof.len()
 }
 

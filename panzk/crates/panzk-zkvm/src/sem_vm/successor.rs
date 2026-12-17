@@ -9,7 +9,6 @@ use super::*;
 use dsig_binfield::pcs::{OpenedCounts, uniform::UniformPlan};
 use dsig_slab::hidden::{ApprovedHidingPayload, HiddenShape};
 use dsig_slab::layout::ReservedLayout;
-use dsig_slab::zk::{resolve_uniform_plan, uniform_target};
 
 /// One supported standard uniform opening. `max_masks` counts logical
 /// extension-field slots, including the final ClaimBatch.
@@ -94,9 +93,8 @@ impl SemVmProgram {
         let plan = self.build_zk_systems_and_layout(shape, false)?;
         let runs = self.zk_query_ordinals_with_plan(stmt, shape, &plan)?;
         let slots = runs.last().ok_or_else(hidden_shape_mismatch)?.slots.end;
-        let (opening, placement) =
-            resolve_uniform_plan(&plan.layout, slots, uniform_target(profile))
-                .map_err(|e| SemVmError::Layout(format!("uniform successor: {e:?}")))?;
+        let SemOpeningPlan { plan: opening, reserved: placement, .. } =
+            SemZkSchedule::standard(profile, false).opening_plan(&plan.layout, slots)?;
         Ok(SuccessorPlan {
             shape: shape.clone(),
             runs,

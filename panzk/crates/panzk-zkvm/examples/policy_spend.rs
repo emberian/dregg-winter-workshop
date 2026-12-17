@@ -35,9 +35,9 @@ fn main() {
         println!("{} {} words", seg.name, bits / 64);
         live += bits / 64;
     }
-    let proof = program.prove(&exec, &SemProveOptions::new(SemHidingPolicy::Compact20, [0x77; 32])).unwrap();
+    let proof = program.prove(&exec, &SemProveOptions::new(SemHidingPolicy::Compact, [0x77; 32])).unwrap();
     program
-        .verify(&exec.statement, &proof, &SemHidingPolicy::Compact20)
+        .verify(&exec.statement, &proof, &SemHidingPolicy::Compact)
         .unwrap();
     println!(
         "{} live words, {} bytes, {} outside opening",
@@ -193,7 +193,7 @@ mod funded {
             (0, facts.pack(), window.pack())
         );
         assert_eq!(u128::from(window.fill_amount), expected.amount);
-        // The pinned Compact20 proof was verified by main. Check each candidate
+        // The pinned compact proof was verified by main. Check each candidate
         // independently before comparing its effects to the approved invoice.
         let check = |candidate: &Witness| {
             let mut seed = [0; 32];

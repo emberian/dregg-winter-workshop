@@ -68,7 +68,8 @@ mod fp_weight;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 
-use dsig_binfield::pcs::{FiberWire, OpeningEncoding};
+use dsig_binfield::pcs::uniform::{MIN_UNIFORM_ROWS_128, UniformPlan};
+use dsig_binfield::pcs::{FiberWire, OpeningEncoding, WORD_CLAIM_INDEX_BITS};
 use dsig_binfield::{BIN_DIGEST_BYTES, BinDigest, BinExt, BinPcsParams, BinTarget, BinTranscript, BinZkProfile};
 use dsig_compress::{SlabAkitaParams, SlabAkitaProof, SlabAkitaProver, SlabAkitaVerifier};
 use dsig_field::keccak::{DOMAIN_SEM_BOOK, RC, State as DuplexState, keccak_p, round as keccak_round};
@@ -90,6 +91,7 @@ use dsig_slab::word_ops::{
     WordCircuitBundle, WordSystem,
 };
 use dsig_slab::zk::{ZkSlabError, ZkSlabOpening, ZkSlabProver, ZkSlabVerifier};
+use dsig_slab::layout::ReservedLayout;
 use dsig_slab::{Axis, CoProver, CoVerifier, Layout, SegId, SlabOpening, SlabProver, SlabVerifier};
 
 use crate::bundle::WordMulBinding;
@@ -97,36 +99,119 @@ use crate::simd_jit::CompiledWordWitness;
 
 pub(crate) const PROTOCOL_BINPCS: &[u8] = b"panzk-zkvm/sem-vm/binpcs/v8";
 const PROTOCOL_AKITA: &[u8] = b"panzk-zkvm/sem-vm/akita/v8";
-const PROTOCOL_ZK: &[u8] = b"panzk-zkvm/sem-vm/zk/v10";
-const PROTOCOL_ZK_OBLIVIOUS: &[u8] = b"panzk-zkvm/sem-vm/zk-oblivious/v10";
+const PROTOCOL_ZK: &[u8] = b"panzk-zkvm/sem-vm/zk/v11";
+const PROTOCOL_ZK_OBLIVIOUS: &[u8] = b"panzk-zkvm/sem-vm/zk-oblivious/v11";
+const PROTOCOL_ZK_COMPACT: &[u8] = b"panzk-zkvm/sem-vm/zk-compact/v2";
 
-// Local policy, never supplied by the proof. Bind a distinct protocol for the
-// compact schedule while leaving all existing full-fiber transcripts unchanged.
+/// One opening shape of a small hiding table: a single fold stage of `2^fold` rows, the rest
+/// sent as the final polynomial, fibers in the reduced encoding ([`FiberWire::Reduced`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SmallTableRow {
+    pub bit_vars: usize,
+    pub log_inv_rate: usize,
+    pub fold: usize,
+    pub final_vars: usize,
+    pub pow_bits: u32,
+}
+
+impl SmallTableRow {
+    const fn new(bit_vars: usize, log_inv_rate: usize, fold: usize, final_vars: usize, pow_bits: u32) -> Self {
+        Self { bit_vars, log_inv_rate, fold, final_vars, pow_bits }
+    }
+
+    /// The opening's parameters at `target`: the query count is the least the accounting of
+    /// [`BinPcsParams`] admits (Lean `Dsig.ConcreteSecurity.SemTurnPlan` holds the rows of
+    /// `Qrom128` and `Classical128` and proves each meets its target).
+    pub fn params(&self, target: BinTarget) -> Result<BinPcsParams, SemVmError> {
+        BinPcsParams::new_with_schedule(self.bit_vars, self.log_inv_rate, vec![self.fold], self.final_vars, target, self.pow_bits)
+            .map_err(|e| SemVmError::Layout(format!("small-table opening {self:?}: {e:?}")))
+    }
+}
+
+/// The openings [`SemHidingPolicy::Standard`] tries, smallest first, before the slab's plan
+/// table. The plan table's rows for these sizes are sized for large tables' prover time: rate
+/// `1/8`, 174 to 179 queries, 16 to 18 grinding bits and a final polynomial of up to `2^10`
+/// coefficients, 122 KB to 131 KB of opening for a table whose commitment takes 2 ms. At rate
+/// `1/64` without grinding the same table opens in 62 KB (`2^19` bits), 76 KB (`2^20`) or
+/// 100 KB (`2^21`) and its commitment takes a few milliseconds more
+/// (`tests/sem_vm_turn_cost.rs`, `opening_shapes_for_small_tables`).
+pub const SMALL_TABLE_ROWS: [SmallTableRow; 3] =
+    [SmallTableRow::new(19, 6, 5, 8, 0), SmallTableRow::new(20, 6, 5, 9, 0), SmallTableRow::new(21, 6, 6, 9, 0)];
+
+/// The openings [`SemHidingPolicy::Compact`] tries: rate `1/512`, 58 queries, for the fewest
+/// bytes (55 KB, 71 KB and 83 KB of opening) at eight times the code of [`SMALL_TABLE_ROWS`].
+/// The grinding bits bring the query count to 58, which leaves the five spare words of a pad
+/// block of 64 that the hiding of a row needs. The `2^20` row is Lean
+/// `Dsig.ConcreteSecurity.BinPcsPlan.evmJoinSplit`.
+pub const COMPACT_TABLE_ROWS: [SmallTableRow; 3] =
+    [SmallTableRow::new(19, 9, 5, 8, 16), SmallTableRow::new(20, 9, 6, 8, 18), SmallTableRow::new(21, 9, 6, 9, 16)];
+
+/// Local policy, never supplied by the proof: the profile, the small-table openings tried before
+/// the slab's plan table, and the protocol label.
+#[derive(Clone)]
 struct SemZkSchedule {
     profile: BinZkProfile,
-    params: Option<BinPcsParams>,
-    wire: FiberWire,
+    rows: Vec<SmallTableRow>,
+    /// Whether a table that fits no row may fall back to the slab's plan table.
+    plan_table: bool,
     protocol: &'static [u8],
+}
+
+/// The opening both sides derive for a hiding table from its public shape: the plan, where the
+/// table's pieces and the mask bank sit in it, the parameters to pin (`None` for the slab's plan
+/// table) and the fiber encoding.
+pub(crate) struct SemOpeningPlan {
+    pub(crate) plan: UniformPlan,
+    pub(crate) reserved: ReservedLayout,
+    pinned: Option<BinPcsParams>,
+    wire: FiberWire,
 }
 
 impl SemZkSchedule {
     fn standard(profile: BinZkProfile, oblivious: bool) -> Self {
         let protocol = if oblivious { PROTOCOL_ZK_OBLIVIOUS } else { PROTOCOL_ZK };
-        Self { profile, params: None, wire: FiberWire::Full, protocol }
+        // `Qrom148` has no Lean rows beside the plan table's.
+        let rows = if profile == BinZkProfile::Qrom148 { Vec::new() } else { SMALL_TABLE_ROWS.to_vec() };
+        Self { profile, rows, plan_table: true, protocol }
     }
 
-    fn compact20() -> Result<Self, SemVmError> {
-        // Same conditional opening parameters as Dsig.ConcreteSecurity.EvmJoinSplitPlan.
-        let profile = BinZkProfile::Standard128;
-        let target = dsig_slab::zk::uniform_target(profile);
-        let params = BinPcsParams::new_with_schedule(20, 9, vec![6], 8, target, 18)
-            .map_err(|e| SemVmError::Layout(format!("compact20 parameters: {e:?}")))?;
-        Ok(Self {
-            profile,
-            params: Some(params),
-            wire: FiberWire::Reduced,
-            protocol: b"panzk-zkvm/sem-vm/zk-compact20/v1",
-        })
+    fn compact() -> Self {
+        Self { profile: BinZkProfile::Standard128, rows: COMPACT_TABLE_ROWS.to_vec(), plan_table: false, protocol: PROTOCOL_ZK_COMPACT }
+    }
+
+    /// The opening of a table with `layout` and `cop_slots` coprocessor mask slots: the first row
+    /// whose plan holds the table's pieces and the mask bank outside its reserved blocks
+    /// (`dsig_slab::zk`'s own placement test, which the commitment and the verifier repeat), else
+    /// the slab's plan table.
+    pub(crate) fn opening_plan(&self, layout: &Layout, cop_slots: usize) -> Result<SemOpeningPlan, SemVmError> {
+        let target = dsig_slab::zk::uniform_target(self.profile);
+        for row in &self.rows {
+            if row.bit_vars < layout.committed_vars().max(16) {
+                continue;
+            }
+            let params = row.params(target)?;
+            let plan = UniformPlan::from_params(params.clone(), MIN_UNIFORM_ROWS_128)
+                .map_err(|e| SemVmError::Layout(format!("small-table plan {row:?}: {e:?}")))?;
+            // A row's hiding needs five words of its pad block beyond the opened fibers
+            // (Lean `Dsig.Crypto.UniformZkWholeProofHvzk`, `pad_null`); a shape that leaves
+            // fewer at this target is not used.
+            if (1usize << plan.pad_bits) < params.queries + 5 {
+                continue;
+            }
+            let bank_words = 5 * (cop_slots + 2 * row.bit_vars);
+            let placed = layout.place_with_reserved(row.bit_vars, &plan.reserved_blocks(), bank_words, 1usize << plan.pad_bits);
+            if let Ok(reserved) = placed
+                && reserved.bank_index_mask().count_ones() <= WORD_CLAIM_INDEX_BITS
+            {
+                return Ok(SemOpeningPlan { plan, reserved, pinned: Some(params), wire: FiberWire::Reduced });
+            }
+        }
+        if !self.plan_table {
+            return Err(SemVmError::Prove("zk commit: TableSize".into()));
+        }
+        let (plan, reserved) = dsig_slab::zk::resolve_uniform_plan(layout, cop_slots, target)
+            .map_err(|e| SemVmError::Layout(format!("uniform plan: {e:?}")))?;
+        Ok(SemOpeningPlan { plan, reserved, pinned: None, wire: FiberWire::Full })
     }
 }
 
@@ -1689,6 +1774,24 @@ impl SemTraceShape {
         self.write_to(&mut out);
         out
     }
+}
+
+/// The opening of a hiding proof ([`SemVmProgram::zk_opening_shape`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SemOpeningShape {
+    pub params: BinPcsParams,
+    /// The wholly uniform rows of the plan, of its `2^fold` rows.
+    pub uniform_rows: usize,
+    /// `log2` of the uniform words at the head of every other row.
+    pub pad_bits: usize,
+    /// The words the plan leaves to the table's pieces and the mask bank.
+    pub caller_words: usize,
+    /// The words of the table's pieces.
+    pub data_words: usize,
+    /// The words of the mask bank: five a slot, the claim batch's included.
+    pub bank_words: usize,
+    /// Whether stage-0 fibers are sent without the five symbols the final polynomial fixes.
+    pub reduced_fibers: bool,
 }
 
 /// One run in the standard hiding schedule. The shared-batch count
@@ -4598,6 +4701,7 @@ impl SemVmProgram {
         sv.run_co("entry", &entry_co, &inner.entry, t)?;
         crate::transparent_child::run_shape("word_and", || entry_co.transparent_shape(layout));
         sv.run_co("regions", &regions_co, &inner.regions, t)?;
+        crate::transparent_child::run_shape("ragged_word_and", || regions_co.transparent_shape(layout));
         for (co, p) in field_cos.iter().zip(&inner.fields) {
             sv.run_co("field", co, p, t)?;
             crate::transparent_child::run_shape("field", || co.transparent_shape(layout));
@@ -4730,10 +4834,7 @@ impl SemVmProgram {
         let mut sv = verify_traced("bind", || SlabVerifier::new_with_params(layout.clone(), &proof.opening.commitment, pcs_params, &stmt_bytes, &mut t))
             .map_err(|e| SemVmError::Opening(format!("{e:?}")))?;
         self.verify_transparent(&mut sv, &layout, stmt, shape, &proof.inner, &mut t)?;
-        crate::transparent_child::runs_end(&t, || {
-            let mut probe = t.clone();
-            dsig_field::duplex::without_duplex_tap(|| sv.collect_tiling_advice(&proof.opening, &mut probe)).ok()
-        });
+        crate::transparent_child::runs_end(&t, || layout.tiling_shape());
         let claims = verify_traced("claim_batch", || sv.opening_claims(&proof.opening, &mut t)).map_err(|e| SemVmError::Opening(format!("{e:?}")))?;
         assert!(t.is_aligned(), "opening_claims leaves the transcript aligned");
         crate::transparent_child::opening_starts(&t, &claims);
@@ -4903,6 +5004,37 @@ impl SemVmProgram {
         Ok(costs)
     }
 
+    /// The opening a hiding proof of `exec` under `policy` uses: a function of the execution's
+    /// public shape, for sizing and reports. Nothing is proved.
+    pub fn zk_opening_shape(&self, exec: &SemExecution, policy: &SemHidingPolicy<'_>) -> Result<SemOpeningShape, SemVmError> {
+        let (shape, schedule) = match *policy {
+            SemHidingPolicy::Standard { profile, envelope: None } => (self.compute_shape(exec, true, false), SemZkSchedule::standard(profile, false)),
+            SemHidingPolicy::Standard { profile, envelope: Some(envelope) } => (envelope.to_trace_shape(self)?, SemZkSchedule::standard(profile, true)),
+            SemHidingPolicy::Compact => (self.compute_shape(exec, true, false), SemZkSchedule::compact()),
+        };
+        self.validate_shape(&shape, true)?;
+        let oblivious = matches!(policy, SemHidingPolicy::Standard { envelope: Some(_), .. });
+        let plan = self.build_zk_systems_and_layout(&shape, oblivious)?;
+        let cos = self.hidden_coprocessors(&plan, &exec.statement, &shape, None)?;
+        let mut cop_slots = 0usize;
+        macro_rules! count {
+            ($tag:expr, $co:expr, $message:expr, $label:expr) => {{
+                cop_slots += ($co).hidden_shape(&plan.layout).slots().max(1);
+            }};
+        }
+        visit_hidden!(cos, without_messages, count);
+        let opening = schedule.opening_plan(&plan.layout, cop_slots)?;
+        Ok(SemOpeningShape {
+            caller_words: opening.plan.data_words(),
+            data_words: plan.layout.committed_data_bits() / 64,
+            bank_words: opening.reserved.bank_words(),
+            uniform_rows: opening.plan.uniform_rows,
+            pad_bits: opening.plan.pad_bits,
+            reduced_fibers: opening.wire == FiberWire::Reduced,
+            params: opening.plan.params,
+        })
+    }
+
     /// Prove `input` for the receiver whose policy is `options.policy`: the one proving entry
     /// point of every backend.
     ///
@@ -4964,9 +5096,9 @@ impl SemVmProgram {
                 let pub_stmt = envelope.quantize_statement(self, &exec.statement);
                 self.prove_zk_with_shape(exec, &pub_stmt, shape, Some(bucket.fuel_envelope), SemZkSchedule::standard(profile, true), seed, None)
             }
-            SemHidingPolicy::Compact20 => {
+            SemHidingPolicy::Compact => {
                 let shape = self.compute_shape(exec, true, false);
-                self.prove_zk_with_shape(exec, &exec.statement, shape, None, SemZkSchedule::compact20()?, seed, None)
+                self.prove_zk_with_shape(exec, &exec.statement, shape, None, SemZkSchedule::compact(), seed, None)
             }
         }
     }
@@ -5046,8 +5178,8 @@ impl SemVmProgram {
             eprint!("RV64 bits={bits} rate={rate} folds={folds:?} queries={} ", params.queries);
             let schedule = || SemZkSchedule {
                 profile,
-                params: Some(params.clone()),
-                wire: FiberWire::Reduced,
+                rows: vec![SmallTableRow::new(bits, rate, folds[0], last, 18)],
+                plan_table: false,
                 protocol: b"panzk-zkvm/sem-vm/rv64-test/v1",
             };
             let start = std::time::Instant::now();
@@ -5092,9 +5224,7 @@ impl SemVmProgram {
         let plan = self.build_zk_systems_and_layout(&shape, oblivious)?;
         let layout = &plan.layout;
         let mut rng = self.zk_prover_rng(exec, pub_stmt, &shape, fuel_envelope, seed);
-        if schedule.params.is_some() {
-            rng.rebind(schedule.protocol, &[], &[]);
-        }
+        rng.rebind(schedule.protocol, &[], &[]);
         let mut data_words = vec![0u64; layout.words()];
 
         // 1. Entry segment.
@@ -5225,6 +5355,9 @@ impl SemVmProgram {
             stmt_bytes.extend_from_slice(&fe.to_le_bytes());
         }
 
+        let cop_slots: usize = shapes.iter().flatten().flatten().map(|d| d + 1).sum();
+        let opening_plan = schedule.opening_plan(layout, cop_slots)?;
+
         const MAX_GP_RETRIES: usize = 16;
         for _ in 0..MAX_GP_RETRIES {
             let mut t = BinTranscript::new(schedule.protocol);
@@ -5234,7 +5367,7 @@ impl SemVmProgram {
                 &shapes,
                 &stmt_bytes,
                 schedule.profile,
-                schedule.params.clone(),
+                opening_plan.pinned.clone(),
                 &mut rng,
                 &mut t,
             )
@@ -5288,7 +5421,7 @@ impl SemVmProgram {
             for cc in &channel_cos {
                 channels_p.push(sp.run_hidden(cc, &mut rng, &mut t).map_err(|e| SemVmError::Prove(format!("channel zk: {e:?}")))?);
             }
-            let opening = match sp.open_uniform_encoded(schedule.wire, &mut t) {
+            let opening = match sp.open_uniform_encoded(opening_plan.wire, &mut t) {
                 Ok(o) => ZkSlabOpening::Uniform(o),
                 // Restart cleanly from the header (item #7): `rng` has advanced, so the next
                 // attempt draws fresh uniform words and bank pads and produces a new root.
@@ -5344,7 +5477,7 @@ impl SemVmProgram {
                 }
                 self.verify_zk_inner(stmt, Some(&expected_shape), Some(bucket.fuel_envelope), SemZkSchedule::standard(profile, true), proof)
             }
-            SemHidingPolicy::Compact20 => self.verify_zk_inner(stmt, None, None, SemZkSchedule::compact20()?, proof),
+            SemHidingPolicy::Compact => self.verify_zk_inner(stmt, None, None, SemZkSchedule::compact(), proof),
         }
     }
 
@@ -5419,10 +5552,10 @@ impl SemVmProgram {
             }
         }
         self.validate_shape(shape, true)?;
-        let plan = self.build_zk_systems_and_layout(shape, oblivious)?;
+        let plan = verify_traced("layout", || self.build_zk_systems_and_layout(shape, oblivious))?;
         let layout = &plan.layout;
 
-        let cos = self.hidden_coprocessors(&plan, stmt, shape, fuel_envelope)?;
+        let cos = verify_traced("coprocessors", || self.hidden_coprocessors(&plan, stmt, shape, fuel_envelope))?;
         let shapes = cos.mask_shapes(layout, proof)?;
         let mut t = BinTranscript::new(schedule.protocol);
         let mut stmt_bytes = self.statement_bytes(stmt, shape);
@@ -5430,15 +5563,19 @@ impl SemVmProgram {
             stmt_bytes.extend_from_slice(&fe.to_le_bytes());
         }
         let ZkSlabOpening::Uniform(opening) = &proof.opening;
-        let mut sv = ZkSlabVerifier::new_uniform_with_params(
-            layout.clone(),
-            &shapes,
-            opening,
-            &stmt_bytes,
-            schedule.profile,
-            schedule.params,
-            &mut t,
-        )
+        let cop_slots: usize = shapes.iter().flatten().flatten().map(|d| d + 1).sum();
+        let opening_plan = verify_traced("opening plan", || schedule.opening_plan(layout, cop_slots))?;
+        let mut sv = verify_traced("bind", || {
+            ZkSlabVerifier::new_uniform_with_params(
+                layout.clone(),
+                &shapes,
+                opening,
+                &stmt_bytes,
+                schedule.profile,
+                opening_plan.pinned,
+                &mut t,
+            )
+        })
         .map_err(|e| SemVmError::Opening(format!("{e:?}")))?;
 
         // Each hidden check contributes a linear query discharged at finish.
@@ -5451,7 +5588,7 @@ impl SemVmProgram {
             }};
         }
         visit_hidden!(cos, proof, verify);
-        verify_traced("opening", || sv.finish_uniform_encoded(opening, schedule.wire, &mut t))
+        verify_traced("opening", || sv.finish_uniform_encoded(opening, opening_plan.wire, &mut t))
             .map_err(|e| SemVmError::Opening(format!("{e:?}")))
     }
 
@@ -5772,10 +5909,13 @@ impl SemVmProgram {
         if opening.profile != profile {
             return Err(SemVmError::Opening("profile mismatch".into()));
         }
-        let target = dsig_slab::zk::uniform_target(profile);
         let cop_slots: usize = shapes.iter().flatten().flatten().map(|d| d + 1).sum();
-        let (uplan, reserved) = dsig_slab::zk::resolve_uniform_plan(layout, cop_slots, target)
-            .map_err(|e| SemVmError::Opening(format!("{e:?}")))?;
+        let SemOpeningPlan { plan: uplan, reserved, wire, .. } = SemZkSchedule::standard(profile, false).opening_plan(layout, cop_slots)?;
+        if wire != FiberWire::Full {
+            // The recorder replays full fibers: a recursive child is a table past the
+            // small-table rows.
+            return Err(SemVmError::Opening("a small-table opening is not recorded for a parent".into()));
+        }
         let num_masks = cop_slots + 2 * uplan.params.bit_vars;
         let stmt_bytes = self.statement_bytes(stmt, shape);
         let stmt_total_words = stmt_bytes.len() / 8;
@@ -6415,7 +6555,8 @@ pub struct SemAkitaPolicy;
 /// ([`ZkSlabProver::run_hidden`]).
 #[derive(Clone, Copy, Debug)]
 pub enum SemHidingPolicy<'a> {
-    /// The full-fiber schedule at `profile`.
+    /// The schedule at `profile`: a table of up to `2^21` bits opens under the first of
+    /// [`SMALL_TABLE_ROWS`] that holds it, a larger one under the slab's plan table.
     ///
     /// Without an envelope the proof hides the table's contents but publishes its size classes in
     /// [`SemVmZkProof::trace_shape`]: which regions ran and each one's activation count rounded
@@ -6426,21 +6567,21 @@ pub enum SemHidingPolicy<'a> {
     /// [`CondSClkEnvelope`], its remaining fuel quantized to the envelope's bucket. Its receiver
     /// verifies against `envelope.quantize_statement(program, &exec.statement)`.
     Standard { profile: BinZkProfile, envelope: Option<&'a CondSClkEnvelope> },
-    /// The compact `Standard128` schedule: a larger code domain (`2^23` base symbols) for a
-    /// smaller opening, under its own protocol label, so the receiver of one schedule refuses a
-    /// proof of the other. The data and aligned mask bank must fit 9,216 words; an oversize
-    /// execution fails rather than switching schedules. It has the one profile and no oblivious
-    /// form.
-    Compact20,
+    /// The compact `Standard128` schedule: the first of [`COMPACT_TABLE_ROWS`] that holds the
+    /// table, a code eight times that of [`Self::Standard`] for the fewest proof bytes, under its
+    /// own protocol label, so the receiver of one schedule refuses a proof of the other. The data
+    /// and the mask bank must fit the largest row's 21,504 words; an oversize execution fails
+    /// rather than switching schedules. It has the one profile and no oblivious form.
+    Compact,
 }
 
 impl<'a> SemHidingPolicy<'a> {
-    /// The full-fiber schedule at `profile`, publishing the trace's size classes.
+    /// The standard schedule at `profile`, publishing the trace's size classes.
     pub fn new(profile: BinZkProfile) -> Self {
         Self::Standard { profile, envelope: None }
     }
 
-    /// The full-fiber schedule at `profile`, padded to the public `envelope`.
+    /// The standard schedule at `profile`, padded to the public `envelope`.
     pub fn oblivious(profile: BinZkProfile, envelope: &'a CondSClkEnvelope) -> Self {
         Self::Standard { profile, envelope: Some(envelope) }
     }
