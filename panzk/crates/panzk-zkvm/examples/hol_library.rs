@@ -20,56 +20,17 @@ mod observations;
 #[path = "math_support/prime.rs"]
 mod prime;
 use dsig_binfield::BinZkProfile;
+use panzk_zkvm::zkhol::article::{Article, Slice, pp, slice, slice_with};
 use panzk_zkvm::zkhol::*;
 use panzk_zkvm::zolean::search::Search;
 use panzk_zkvm::zolean::{HolTheory, ZoleanCert, expr_hash_to_digest48, hol_sequent_hash48};
 use prime::*;
 use std::collections::HashMap;
 
-#[derive(Clone, Debug)]
-enum O {
-    N(String),
-    I(u32),
-    L(Vec<O>),
-}
-impl O {
-    fn i(&self) -> u32 {
-        let O::I(i) = self else { panic!("{self:?}") };
-        *i
-    }
-    fn n(&self) -> &str {
-        let O::N(x) = self else { panic!("{self:?}") };
-        x
-    }
-    fn l(self) -> Vec<O> {
-        let O::L(v) = self else { panic!("{self:?}") };
-        v
-    }
-}
-fn name(b: &mut Builder, x: O) -> u32 {
-    let mut cs = vec![String::new()];
-    let mut chars = x.n().chars();
-    while let Some(c) = chars.next() {
-        match c {
-            '.' => cs.push(String::new()),
-            '\\' => cs.last_mut().unwrap().push(match chars.next().unwrap() {
-                'n' => '\n',
-                't' => '\t',
-                c => c,
-            }),
-            _ => cs.last_mut().unwrap().push(c),
-        }
-    }
-    b.name(&cs.iter().map(String::as_str).collect::<Vec<_>>())
-}
 fn main() {
-    let mut b = Builder::new();
-    let mut seen = HashMap::new();
-    let mut hits = 0;
-    let mut exports = vec![];
+    let mut article = Article::new();
     let mut args = std::env::args().skip(1);
     let mut files = Vec::new();
-    let mut ends = Vec::new();
     let mut search = false;
     let mut guest = None;
     let mut environment = None;
@@ -179,21 +140,9 @@ fn main() {
         assert_eq!(files.len(), 1, "use the pinned prime article alone");
     }
     for file in files {
-        let mut d = HashMap::new();
-        let mut s = Vec::<O>::new();
-        macro_rules! pop {
-            () => {
-                s.pop().unwrap()
-            };
-        }
-        macro_rules! i {
-            () => {
-                pop!().i()
-            };
-        }
-        let article = std::fs::read_to_string(&file).unwrap();
+        let text = std::fs::read_to_string(&file).unwrap();
         if !queries.is_empty() {
-            let digest: String = dsig_realcrypto::sha256::sha256(article.as_bytes())
+            let digest: String = dsig_realcrypto::sha256::sha256(text.as_bytes())
                 .iter()
                 .map(|b| format!("{b:02x}"))
                 .collect();
@@ -202,171 +151,16 @@ fn main() {
                 "unexpected prime article"
             );
         }
-        for line in article.lines() {
-            let c = line.trim();
-            let y = match c {
-                "" => continue,
-                "version" => {
-                    assert_eq!(i!(), 6);
-                    continue;
-                }
-                "def" => {
-                    let k = i!();
-                    d.insert(k, s.last().unwrap().clone());
-                    continue;
-                }
-                "ref" => {
-                    let k = i!();
-                    s.push(d[&k].clone());
-                    continue;
-                }
-                "remove" => {
-                    let k = i!();
-                    s.push(d.remove(&k).unwrap());
-                    continue;
-                }
-                "nil" => {
-                    s.push(O::L(vec![]));
-                    continue;
-                }
-                "cons" => {
-                    let mut l = pop!().l();
-                    l.insert(0, pop!());
-                    s.push(O::L(l));
-                    continue;
-                }
-                "const" | "typeOp" => name(&mut b, pop!()),
-                "opType" => {
-                    let l = pop!().l();
-                    let n = i!();
-                    match l.as_slice() {
-                        [] => b.ty_op0(n),
-                        [a] => b.ty_op1(n, a.i()),
-                        [a, z] => b.ty_op2(n, a.i(), z.i()),
-                        _ => panic!(),
-                    }
-                }
-                "varType" => b.ty_var(pop!().n()),
-                "var" => {
-                    let t = i!();
-                    let n = name(&mut b, pop!());
-                    b.fvar(n, t)
-                }
-                "varTerm" => continue,
-                "constTerm" => {
-                    let t = i!();
-                    b.konst(i!(), t)
-                }
-                "absTerm" => {
-                    let t = i!();
-                    let v = i!();
-                    let (_, a) = b.close(t, v, 0);
-                    b.abs(b.ty_of(v), a)
-                }
-                "appTerm" => {
-                    let t = i!();
-                    b.app(i!(), t)
-                }
-                "axiom" | "thm" => {
-                    let t = i!();
-                    let mut hs = pop!().l().iter().map(O::i).collect::<Vec<_>>();
-                    hs.sort_unstable();
-                    if c == "thm" {
-                        let p = i!();
-                        let mut actual = b.seq(p).hyps.clone();
-                        actual.sort_unstable();
-                        assert_eq!((actual, b.seq(p).concl), (hs.clone(), t));
-                        seen.insert((hs, t), p);
-                        exports.push(p);
-                        continue;
-                    }
-                    if let Some(&p) = seen.get(&(hs.clone(), t)) {
-                        hits += 1;
-                        p
-                    } else {
-                        let a = b.axiom(&hs, t);
-                        b.use_axiom(a)
-                    }
-                }
-                "assume" => b.assume(i!()),
-                "refl" => b.refl(i!()),
-                "betaConv" => b.beta(i!()),
-                "absThm" => {
-                    let p = i!();
-                    b.abs_thm(p, i!())
-                }
-                "appThm" | "trans" | "deductAntisym" | "eqMp" | "proveHyp" => {
-                    let q = i!();
-                    let p = i!();
-                    match c {
-                        "appThm" => b.app_thm(p, q),
-                        "trans" => b.trans(p, q),
-                        "deductAntisym" => b.deduct(p, q),
-                        "eqMp" => b.eq_mp(p, q),
-                        _ => {
-                            let r = b.deduct(p, q);
-                            b.eq_mp(r, p)
-                        }
-                    }
-                }
-                "sym" => {
-                    let p = i!();
-                    let View::App(f, _, _) = b.view(b.seq(p).concl) else {
-                        panic!()
-                    };
-                    let View::App(e, x, _) = b.view(f) else {
-                        panic!()
-                    };
-                    let re = b.refl(e);
-                    let rx = b.refl(x);
-                    let r = b.app_thm(re, p);
-                    let rr = b.app_thm(r, rx);
-                    b.eq_mp(rr, rx)
-                }
-                "subst" => {
-                    let mut p = i!();
-                    let mut ls = pop!().l();
-                    let ts = ls.pop().unwrap().l();
-                    let tys = ls
-                        .pop()
-                        .unwrap()
-                        .l()
-                        .into_iter()
-                        .map(O::l)
-                        .collect::<Vec<_>>();
-                    if !tys.is_empty() {
-                        p = b.inst_type(
-                            p,
-                            &tys.iter().map(|v| (v[0].n(), v[1].i())).collect::<Vec<_>>(),
-                        )
-                    }
-                    if !ts.is_empty() {
-                        p = b.subst(
-                            p,
-                            &ts.into_iter()
-                                .map(O::l)
-                                .map(|v| (v[0].i(), v[1].i()))
-                                .collect::<Vec<_>>(),
-                        )
-                    }
-                    p
-                }
-                "pop" | "pragma" => {
-                    pop!();
-                    continue;
-                }
-                _ if c.starts_with('"') => {
-                    s.push(O::N(c[1..c.len() - 1].to_string()));
-                    continue;
-                }
-                _ if c.starts_with('#') => continue,
-                _ => c.parse().unwrap_or_else(|_| panic!("unknown {c}")),
-            };
-            s.push(O::I(y))
-        }
-        assert!(s.is_empty());
-        ends.push(b.sequents().len());
+        article.read(&text);
     }
+    let Article {
+        mut b,
+        exports,
+        mut ends,
+        reused: hits,
+        definitions,
+        ..
+    } = article;
     if !queries.is_empty() {
         let k = *exports.last().unwrap();
         let start = b.sequents().len();
@@ -390,7 +184,7 @@ fn main() {
             View::HNil
         ));
         // The checked earlier export becomes a local assumption only for the warm query.
-        let warm = rebuild(&full, p, Some(k));
+        let warm = slice_with(&full, p, Some(k), Builder::finish_compact);
         println!("{} requests, {count} new inference steps", queries.len());
         println!(
             "inline imports={} steps/nodes/memos={:?}",
@@ -436,7 +230,7 @@ fn main() {
         if queries.len() > 1 {
             let mut total = [0; 3];
             for (&part, &n) in parts.iter().zip(&queries) {
-                let dag = rebuild(&full, part, Some(k));
+                let dag = slice_with(&full, part, Some(k), Builder::finish_compact);
                 assert_eq!(HolTheory::from_dag(&dag).theory_root, theory.theory_root);
                 let t = dag.steps.last().unwrap();
                 let claim = requested_goal(&[n]);
@@ -453,7 +247,7 @@ fn main() {
         let others: Vec<_> = alternatives
             .into_iter()
             .map(|(name, t)| {
-                let dag = rebuild(&full, t, Some(k));
+                let dag = slice_with(&full, t, Some(k), Builder::finish_compact);
                 assert_eq!(HolTheory::from_dag(&dag).theory_root, theory.theory_root);
                 let s = dag.steps.last().unwrap();
                 assert_eq!(goal, hol_sequent_hash48(&dag.w.ar, s.hyps, s.concl));
@@ -496,7 +290,7 @@ fn main() {
         };
         for index in indices {
             let k = *exports.get(index).expect("unknown export");
-            let source = rebuild_with(&d, k, None, Builder::finish);
+            let source = slice_with(&d, k, None, Builder::finish);
             let selected = certificates::choose(&source);
             assert_eq!(statement(&source), statement(&selected.winner));
             winners[selected.index] += 1;
@@ -534,7 +328,7 @@ fn main() {
     if let Some(request) = environment {
         // These requests identify positions in a frozen public image.
         // Keep its original free-only placement for that explicit contract.
-        let dag = rebuild_with(
+        let dag = slice_with(
             &b.finish(),
             exports[request.export],
             None,
@@ -564,10 +358,11 @@ fn main() {
         }
     }
     println!(
-        "exports {} reused {} axs {} steps {} nodes {} env {} memo {} hist {:?}",
+        "exports {} reused {} axs {} definitions {} steps {} nodes {} env {} memo {} hist {:?}",
         exports.len(),
         hits,
         d.axs.len(),
+        definitions.len(),
         d.steps.len(),
         d.w.ar.len(),
         d.w.fv_envs.len() + d.w.ty_envs.len(),
@@ -620,180 +415,6 @@ fn check_sections(d: Dag, ends: &[usize]) -> Dag {
     checked.into_dag()
 }
 
-// Rebuild a single target from just the transitive closure of its premises.
-struct Slice<'a> {
-    cut: Option<u32>,
-    d: &'a Dag,
-    b: Builder,
-    terms: HashMap<u32, u32>,
-    steps: HashMap<u32, u32>,
-}
-impl Slice<'_> {
-    fn term(&mut self, t: u32) -> u32 {
-        if let Some(&z) = self.terms.get(&t) {
-            return z;
-        }
-        let z = match self.d.w.view_at(t) {
-            View::TyVar(i) => self.b.ty_var(&self.d.w.tb.strs[i as usize]),
-            View::TyOp0(n) => self.b.ty_op0(n),
-            View::TyOp1(n, a) => {
-                let x = self.term(a);
-                self.b.ty_op1(n, x)
-            }
-            View::TyOp2(n, a, b) => {
-                let x = self.term(a);
-                let y = self.term(b);
-                self.b.ty_op2(n, x, y)
-            }
-            View::Const(n, a) => {
-                let x = self.term(a);
-                self.b.konst(n, x)
-            }
-            View::Fvar(n, a) => {
-                let x = self.term(a);
-                self.b.fvar(n, x)
-            }
-            View::Bvar(i, a) => {
-                let x = self.term(a);
-                self.b.bvar(i, x)
-            }
-            View::App(f, x, _) => {
-                let a = self.term(f);
-                let b = self.term(x);
-                self.b.app(a, b)
-            }
-            View::Abs(t, x, _) => {
-                let a = self.term(t);
-                let b = self.term(x);
-                self.b.abs(a, b)
-            }
-            _ => panic!(),
-        };
-        self.terms.insert(t, z);
-        z
-    }
-    fn hyps(&mut self, mut h: u32) -> Vec<u32> {
-        let mut hs = vec![];
-        while let View::HCons(t, l) = self.d.w.view_at(h) {
-            hs.push(self.term(t));
-            h = l
-        }
-        assert_eq!(self.d.w.view_at(h), View::HNil);
-        hs
-    }
-    fn step(&mut self, k: u32) -> u32 {
-        if let Some(&z) = self.steps.get(&k) {
-            return z;
-        }
-        let s = self.d.steps[k as usize];
-        let d = self.d;
-        let z = if self.cut == Some(k) {
-            let t = self.term(s.concl);
-            let i = self.b.axiom(&[], t);
-            self.b.use_axiom(i)
-        } else {
-            match s.rule {
-                R_REFL | R_BETA => {
-                    let (l, _, _) = Dag::eq_parts(&d.w, s.concl).unwrap();
-                    let x = self.term(l);
-                    if s.rule == R_REFL {
-                        self.b.refl(x)
-                    } else {
-                        self.b.beta(x)
-                    }
-                }
-                R_ASSUME => {
-                    let t = self.term(s.concl);
-                    self.b.assume(t)
-                }
-                R_AXIOM => {
-                    let (h, t) = d.axs[s.aux as usize];
-                    let hs = self.hyps(h);
-                    let t = self.term(t);
-                    let i = self.b.axiom(&hs, t);
-                    self.b.use_axiom(i)
-                }
-                R_ABS => {
-                    let p = self.step(s.p0);
-                    let v = self.term(s.aux);
-                    self.b.abs_thm(p, v)
-                }
-                R_SUBST => {
-                    let p = self.step(s.p0);
-                    let env = d.w.fv_envs[s.aux as usize]
-                        .iter()
-                        .map(|&(v, x)| (self.term(v), self.term(x)))
-                        .collect::<Vec<_>>();
-                    self.b.subst(p, &env)
-                }
-                R_INST => {
-                    let p = self.step(s.p0);
-                    let env = d.w.ty_envs[s.aux as usize]
-                        .iter()
-                        .map(|&(n, x)| (d.w.tb.strs[n as usize].as_str(), self.term(x)))
-                        .collect::<Vec<_>>();
-                    self.b.inst_type(p, &env)
-                }
-                _ => {
-                    let p = self.step(s.p0);
-                    let q = self.step(s.p1);
-                    match s.rule {
-                        R_TRANS => self.b.trans(p, q),
-                        R_APP => self.b.app_thm(p, q),
-                        R_DEDUCT => self.b.deduct(p, q),
-                        R_EQMP => self.b.eq_mp(p, q),
-                        _ => panic!(),
-                    }
-                }
-            }
-        };
-        self.steps.insert(k, z);
-        z
-    }
-}
-fn slice(d: &Dag, k: u32) -> Dag {
-    rebuild(d, k, None)
-}
-fn rebuild(d: &Dag, k: u32, cut: Option<u32>) -> Dag {
-    rebuild_with(d, k, cut, Builder::finish_compact)
-}
-fn union(d: &Dag) -> Slice<'_> {
-    let mut b = Builder::new();
-    for n in &d.w.tb.names {
-        b.name(&n.iter().map(String::as_str).collect::<Vec<_>>());
-    }
-    for s in &d.w.tb.strs {
-        b.str_handle(s);
-    }
-    Slice {
-        cut: None,
-        d,
-        b,
-        terms: HashMap::new(),
-        steps: HashMap::new(),
-    }
-}
-fn rebuild_with(d: &Dag, k: u32, cut: Option<u32>, finish: fn(Builder) -> Dag) -> Dag {
-    let mut sl = union(d);
-    sl.cut = cut;
-    let p = sl.step(k);
-    let s = d.steps[k as usize];
-    let t = sl.term(s.concl);
-    let hs = sl.hyps(s.hyps);
-    assert_eq!(sl.b.seq(p), &Seq { concl: t, hyps: hs });
-    let small = finish(sl.b);
-    check_dag(&small).unwrap();
-    small
-}
-fn pp(w: &Witness, t: u32) -> String {
-    match w.view_at(t) {
-        View::App(f, x, _) => format!("({} {})", pp(w, f), pp(w, x)),
-        View::Abs(_, x, _) => format!("λ.{}", pp(w, x)),
-        View::Const(n, _) | View::Fvar(n, _) => w.tb.names[n as usize].last().unwrap().to_owned(),
-        View::Bvar(i, _) => format!("#{i}"),
-        _ => panic!(),
-    }
-}
 fn counts(d: &Dag) -> [usize; 3] {
     [d.steps.len(), d.w.ar.len(), d.w.memo.len()]
 }
