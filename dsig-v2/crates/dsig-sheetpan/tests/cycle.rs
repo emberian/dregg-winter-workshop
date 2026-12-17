@@ -124,6 +124,12 @@ fn mixer_cycle_registration_digests() {
             leaf.free_hash_instances(),
             leaf.free_table_bits()
         );
+        println!(
+            "{name} Keccak rows [all, paths, transcript, program]: leaf key {:?}, step key {:?}; segments {:?}",
+            leaf.hash_rows(0).unwrap(),
+            leaf.hash_rows(1).unwrap(),
+            leaf.segments()
+        );
     }
 }
 

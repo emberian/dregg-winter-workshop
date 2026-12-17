@@ -1138,6 +1138,38 @@ impl<'g, 'a> Cycle<'g, 'a> {
         base.saturating_sub(c.digest_blocks + c.hashes + calls)
     }
 
+    /// The Keccak rows of the key of kind `kind` (0 a leaf, 1 a Step,
+    /// 2 a Join): the rows of the segment, the rows its openings' Merkle
+    /// paths take, the calls of its transcript, and the rows its
+    /// program's hash ports and digest blocks reserve. The rest are free.
+    pub fn hash_rows(&self, kind: u64) -> Option<[usize; 4]> {
+        let (k, _) = self.maps.key(kind)?;
+        let tree = k.layout.id("tree")?;
+        let rows = wrap::rows(&k.layout, tree, &k.pcs).ok()?;
+        let program = match (kind, &self.join) {
+            (ck::JOIN, Some(join)) => join,
+            _ => &self.program,
+        };
+        let c = program.capacity();
+        Some([
+            rows.instances,
+            rows.instances - rows.base,
+            k.spec.transcript.as_ref()?.t_calls,
+            c.digest_blocks + c.hashes,
+        ])
+    }
+
+    /// Name and variables of every segment of the table, which every key
+    /// of the registration is proved over.
+    pub fn segments(&self) -> Vec<(String, usize)> {
+        let layout = &self.maps.step.layout;
+        layout
+            .segments()
+            .iter()
+            .map(|s| (s.name.clone(), s.vars))
+            .collect()
+    }
+
     /// Bits of the table not occupied by any segment.
     pub fn free_table_bits(&self) -> usize {
         let layout = &self.maps.step.layout;
