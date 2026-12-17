@@ -60,8 +60,10 @@ structure RuntimeCertificate (f : Svm.FeatureSet) (elf : ByteArray) where
   parsed : Sbpf.parseElf elf = .ok image
   /-- v0 or v3: the runtime starts r10 at the top of the first frame. -/
   version : image.version.manualStackFrameBump = false
+  /-- Under the configuration the runtime gives the ELF at `f`: sBPF v0 stacks have frame gaps
+      only while `virtual_address_space_adjustments` is inactive. -/
   verified : Sbpf.verifyProgramWithConfig image.version image.text image.entryPc
-    (Sbpf.AgaveConfig.forElf image) = .ok prog
+    (Sbpf.AgaveConfig.forElf image (f.active .virtual_address_space_adjustments)) = .ok prog
   loaded : Svm.Elf.Loaded
   load : Svm.Elf.load (Svm.Elf.configFor f false) elf = .ok loaded
   rel : progRelB prog (loaded.toProgram f) = true
@@ -81,20 +83,26 @@ theorem RuntimeCertificate.progRel {f : Svm.FeatureSet} {elf : ByteArray}
 theorem RuntimeCertificate.same {f : Svm.FeatureSet} {elf : ByteArray} (c : RuntimeCertificate f elf)
     {image : Sbpf.LoadedElf} {prog : Sbpf.VerifiedProgram} (parsed : Sbpf.parseElf elf = .ok image)
     (verified : Sbpf.verifyProgramWithConfig image.version image.text image.entryPc
-      (Sbpf.AgaveConfig.forElf image) = .ok prog) : image = c.image ∧ prog = c.prog := by
+      (Sbpf.AgaveConfig.forElf image (f.active .virtual_address_space_adjustments)) = .ok prog) :
+    image = c.image ∧ prog = c.prog := by
   have hi : image = c.image := Except.ok.inj (parsed.symm.trans c.parsed)
   subst hi
   exact ⟨rfl, Except.ok.inj (verified.symm.trans c.verified)⟩
 
-/-- A certificate of the Transfer path carries the runtime certificate's image and program. -/
+/-- A certificate of the Transfer path (verified with the stack frame gaps of a runtime without
+    `virtual_address_space_adjustments`) carries the runtime certificate's image and program
+    when that feature is inactive. -/
 theorem RuntimeCertificate.transfer {f : Svm.FeatureSet} {elf : ByteArray}
-    (c : RuntimeCertificate f elf) (t : Decompile.SplToken.Certificate elf) :
-    t.image = c.image ∧ t.prog = c.prog := c.same t.loaded t.verified
+    (c : RuntimeCertificate f elf) (t : Decompile.SplToken.Certificate elf)
+    (hv : f.active .virtual_address_space_adjustments = false) :
+    t.image = c.image ∧ t.prog = c.prog := c.same t.loaded (by rw [hv]; exact t.verified)
 
-/-- A certificate of the TransferChecked path carries the runtime certificate's image and program. -/
+/-- A certificate of the TransferChecked path carries the runtime certificate's image and
+    program when `virtual_address_space_adjustments` is inactive (as `RuntimeCertificate.transfer`). -/
 theorem RuntimeCertificate.checked {f : Svm.FeatureSet} {elf : ByteArray}
-    (c : RuntimeCertificate f elf) (t : Decompile.SplToken.CheckedCertificate elf) :
-    t.image = c.image ∧ t.prog = c.prog := c.same t.loaded t.verified
+    (c : RuntimeCertificate f elf) (t : Decompile.SplToken.CheckedCertificate elf)
+    (hv : f.active .virtual_address_space_adjustments = false) :
+    t.image = c.image ∧ t.prog = c.prog := c.same t.loaded (by rw [hv]; exact t.verified)
 
 def certifyRuntime (f : Svm.FeatureSet) (elf : ByteArray) :
     Except String (RuntimeCertificate f elf) := do
@@ -103,7 +111,7 @@ def certifyRuntime (f : Svm.FeatureSet) (elf : ByteArray) :
   | .ok image =>
     if hver : image.version.manualStackFrameBump = false then
       match hvp : Sbpf.verifyProgramWithConfig image.version image.text image.entryPc
-          (Sbpf.AgaveConfig.forElf image) with
+          (Sbpf.AgaveConfig.forElf image (f.active .virtual_address_space_adjustments)) with
       | .error _ => throw "sBPF verification failed"
       | .ok prog =>
         match hl : Svm.Elf.load (Svm.Elf.configFor f false) elf with

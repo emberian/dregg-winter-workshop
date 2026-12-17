@@ -305,10 +305,9 @@ set_option maxRecDepth 8000 in
     (program id, accounts, keys, data) and transaction loading; `rules`, the transaction's
     writable flags, the deployment (the registry's program owns its accounts), the runtime's
     growth accounting and the bank's account invariants, used only when the program succeeds;
-    `hcu`, `heap`, `heapMax`, `budget`, the invocation's compute budget and heap. The
-    certificate also fixes the serializer's layout: its program relation holds only with
-    `virtual_address_space_adjustments` off, the aligned layout with copied account data that
-    `Svm`'s serializer models.
+    `hcu`, `heap`, `heapMax`, `budget`, the invocation's compute budget and heap; `hvas`, the feature set: without
+    `virtual_address_space_adjustments`, the input is the aligned layout with copied account
+    data that this proof reads.
 
     Not stated here: that the root account exists once, at `root`, which is the deployment;
     that only the registry's program writes the accounts it owns, which is the runtime's rule;
@@ -316,6 +315,7 @@ set_option maxRecDepth 8000 in
     which is `Principal.World.register_ok` on the accounts this theorem says are written. -/
 theorem register_bpfExecute (root : Addr) (invoke : Svm.Invoker) (env : Svm.ExecEnv)
     {out : CompiledElf} (rc : RuntimeCertificate env.features out.elf)
+    (hvas : (Svm.SerializeCfg.ofFeatures env.features).vasAdjust = false)
     (h : compileToElf (regProgram root) = .ok out) {B : Nat} (hB : stepBound out.prog = some B)
     {t : Svm.TxnCtx} {instr : Svm.InstrInfo} {pk ka kr kp : Svm.Pubkey}
     {aa ra pa : Svm.Account}
@@ -346,13 +346,12 @@ theorem register_bpfExecute (root : Addr) (invoke : Svm.Invoker) (env : Svm.Exec
         Svm.bpfExecute invoke env t instr cu ⟨rc.loaded, rc.loaded.toProgram env.features⟩ false =
           ⟨t, cu - Svm.heapCost env.heapSize - N, .fail (Svm.programError 6)⟩) := by
   have o := reg_offs
-  have hvas : (Svm.SerializeCfg.ofFeatures env.features).vasAdjust = false := rc.progRel.vas
   have hrs : ra.data.size = 8 := by rw [hroot, wordBytes_size]; rfl
   have hps : pa.data.size = 40 := by rw [hacct, wordBytes_size]; rfl
   obtain ⟨sr, ok, input, regions, pre, rb⟩ := reg_input _ hvas prog call hrs hps
   have big := rb.big
   have small := rb.small
-  have hp := (Weth.certified rc h).2
+  have hp := (Weth.certified rc hvas h).2
   -- The start state.
   obtain ⟨st0, hst0⟩ : ∃ st0, st0 = MainnetBench.scenarioVm rc.image rc.prog sr.buffer
       (Int64.ofInt ((cu - Svm.heapCost env.heapSize : Nat) : Int))

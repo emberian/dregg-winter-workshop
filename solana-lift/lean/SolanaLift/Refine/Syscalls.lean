@@ -19,16 +19,16 @@ and written, and register 0. The context `Svm.InvokeCtx` is left as it was.
 
 What the two sides need to agree:
 
-* `p.vasAdjust = false` (`ProgRel.vas`): a write never grows an account
-  region, so `Svm.Memory.growForWrite` changes nothing.
+* `p.vasAdjust = false` (a hypothesis of each key that writes): a write
+  never grows an account region, so `Svm.Memory.growForWrite` changes nothing.
 * The same stack layout (`CfgRel`, from `ProgRel.gaps` and `ProgRel.frame`):
   trjitt's slice helpers translate a stack slice as the runtime does
   (`MemRegion.sliceOffset`, the 4 KiB gap frames of a v0 stack squeezed out),
   so every slice they resolve is the one `Svm.Memory.translate` resolves
   (`translate_stack_slice`), on a stack of any length.
 
-The run corollary is `run_keyRel`; `keepGrowth` is how it carries the
-account-growth total, which `StateRel` does not relate, through the run.
+The run corollary is `run_keyRel`: the run keeps the account-growth total, as
+each key and each instruction (`StepRefines`) does.
 -/
 
 namespace SolanaLift.Refine
@@ -282,9 +282,6 @@ theorem copy_blit {B dst : ByteArray} {off : Nat} (h : off + B.size ≤ dst.size
 section memory
 variable {cfg : Svm.MemCfg} {j : GuestMem} {s : Svm.Memory}
 
-theorem bytes_input {r : Svm.InputRegion} (hin : s.input = #[r]) : s.bytes (.input 0) = r.data := by
-  simp [Svm.Memory.bytes, hin]
-
 theorem toNat_pos {len : UInt64} (hz : len ≠ 0) : 0 < len.toNat := by
   rcases Nat.eq_zero_or_pos len.toNat with h | h
   · exact absurd (UInt64.toNat_inj.mp (by simpa using h)) hz
@@ -356,15 +353,13 @@ theorem read_slice {cfgT : AgaveConfig} (hgap : cfgT.enableStackFrameGaps = cfg.
   split at h
   · rename_i o ho
     cases h
-    obtain ⟨r, hin, hv0, -, hw⟩ := input_window hm
-    obtain ⟨hreg, hoff, hfit⟩ := window_addr hw (R := 4) rfl (by decide) ho hlen
-    have hfit' := Decompile.Contract.offsetOf_fit ho
-    refine ⟨_, translate_input cfg s false hin hv0 hreg hoff hfit nofun, nofun, ?_,
-      by have := hw.small; omega, fun i hi => ?_⟩
-    · rw [bytes_input hin]; exact hfit
-    · rw [bytes_input hin, hw.bytes (off + i) (by omega)]
-      show r.data.get! (0 + off + i) = r.data.get! (0 + (off + i))
-      rw [Nat.add_assoc]
+    have h0 := (input_first hm).1
+    obtain ⟨ht, hfit⟩ := translate_inputAt hm h0 (i := 0) ho hlen false nofun
+    have hr := hm.input 0 h0
+    have hsm := hr.small
+    refine ⟨_, ht, nofun, ?_, by omega, fun i hi => ?_⟩
+    · rw [bytes_inputAt hm h0, hr.data]; exact hfit
+    · rw [bytes_inputAt hm h0]; rfl
   split at h
   · rename_i o ho
     cases h
@@ -458,29 +453,21 @@ theorem write_slice {cfgT : AgaveConfig} (hgap : cfgT.enableStackFrameGaps = cfg
       exact hb i hi
   | input =>
     have ho := hoth (by decide)
-    obtain ⟨r, hin, hv0, hrw, hwin⟩ := input_window hm
-    obtain ⟨hreg, hoff, hfit⟩ := window_addr hwin (R := 4) rfl (by decide) ho hlen
-    rw [Nat.zero_add] at hoff
-    obtain ⟨r', hin', -, hdata, -, hres⟩ := hm.input
-    rw [hin] at hin'
-    have hr : r' = r := by simpa using hin'.symm
-    subst hr
-    refine ⟨_, translate_input cfg s true (n := len.toNat) hin hv0 hreg hoff (by omega)
-      (fun _ => by rw [hrw]; exact hw), nofun, rfl, hfit', ?_, ?_, ?_, fun d d' hd hd' hb => ?_⟩
-    · rw [bytes_input hin, hdata]; exact Nat.le_refl _
-    · rw [bytes_input hin, hdata]; have := hm.inputSmall; omega
-    · intro i _; rw [bytes_input hin, hdata]; rfl
-    · rw [bytes_input hin] at hd'
+    have h0 := (input_first hm).1
+    obtain ⟨ht, hfit⟩ := translate_inputAt hm h0 (i := 0) ho hlen true (fun _ => hw)
+    have hr := hm.input 0 h0
+    have hsm := hr.small
+    have hdat : j.input.data = s.input[0].data := hr.data
+    refine ⟨_, ht, nofun, rfl, hfit', ?_, ?_, ?_, fun d d' hd hd' hb => ?_⟩
+    · rw [bytes_inputAt hm h0]; exact Nat.le_refl _
+    · rw [bytes_inputAt hm h0]; show j.input.data.size ≤ 2 ^ 32; rw [hdat]; omega
+    · intro i _; rw [bytes_inputAt hm h0]; rfl
+    · rw [bytes_inputAt hm h0] at hd'
       simp only [getRegion] at hd
-      have hs : d'.size = d.size := by rw [hd', hdata, hd]
+      have hs : d'.size = d.size := by rw [hd', hd]; rfl
       have e : d' = d := ba_ext hs (fun i hi => (hb i (by omega)).symm)
       subst e
-      refine { hm with input := ⟨{ r' with data := d' }, ?_, hv0, rfl, hrw, ?_⟩, inputSmall := ?_ }
-      · simp [Svm.Memory.setBytes, hin]
-      · show d'.size ≤ r'.addressSpaceReserved
-        rw [hd]; exact hres
-      · show d'.size < 2 ^ 32
-        rw [hd]; exact hm.inputSmall
+      exact hm.setInput h0 d' (by rw [hs, hd, ← hdat])
   | rodata => cases hw
 
 end memory
@@ -576,26 +563,6 @@ theorem keyRel_default (p : Svm.Program) (E : Svm.InvokeCtx → Svm.InvokeCtx �
     (h : Svm.SyscallHandler Svm.InvokeCtx) : KeyRel p E key defaultSyscallHandler h :=
   fun _ _ _ _ _ => trivial
 
-/-- `h`, except that a call which changes the account-growth total faults. -/
-def keepGrowth {σ : Type} (h : Svm.SyscallHandler σ) : Svm.SyscallHandler σ := fun key s env =>
-  match h key s env with
-  | ⟨st, s', env'⟩ =>
-    if s'.mem.resizeDelta = s.mem.resizeDelta then ⟨st, s', env'⟩
-    else ⟨.error (.failed (.syscallError .syscall)), s', env'⟩
-
-theorem keyRel_keep {p : Svm.Program} {E : Svm.InvokeCtx → Svm.InvokeCtx → Prop} {key : UInt32}
-    {sysJ : SyscallHandler} {h : Svm.SyscallHandler Svm.InvokeCtx} (hk : KeyRel p E key sysJ h) :
-    KeyRel p E key sysJ (keepGrowth h) := by
-  intro j s env hs _
-  have := hk j s env hs trivial
-  revert this
-  cases sysJ key j with
-  | cont j' =>
-    rintro ⟨s', env', hx, hE, hrel, hres⟩
-    refine ⟨s', env', ?_, hE, hrel, hres⟩
-    simp only [keepGrowth, hx, hres, ↓reduceIte]
-  | halt c t => cases c <;> exact id
-
 /-- A restriction to keys that each meet `KeyRel` meets it on every key. -/
 theorem keyRel_restrict {p : Svm.Program} {E : Svm.InvokeCtx → Svm.InvokeCtx → Prop}
     {keys : List UInt32} {sysJ : SyscallHandler} {h : Svm.SyscallHandler Svm.InvokeCtx}
@@ -616,87 +583,9 @@ theorem handlerRel_of_keyRel {p : Svm.Program} {E : Svm.InvokeCtx → Svm.Invoke
   revert this
   cases sysJ key j with
   | cont j' =>
-    rintro ⟨s', env', hx, hE', hrel, -⟩
-    exact ⟨s', env', hx, hE _ _ hI hE', hrel⟩
+    rintro ⟨s', env', hx, hE', hrel, hres⟩
+    exact ⟨s', env', hx, hE _ _ hI hE', hrel, hres⟩
   | halt c t => cases c <;> exact id
-
-theorem exec_syscall_mem {p : Svm.Program} {m m' : Svm.Machine} {i : Svm.Instr} {key : UInt32}
-    (h : Svm.exec p m i = .syscall key m') : m'.mem = m.mem := by
-  cases i <;> simp only [Svm.exec] at h <;> (repeat' split at h) <;> first
-    | (cases h; done)
-    | (cases h; rfl)
-
-/-- The step that reports a syscall leaves the memory alone. -/
-theorem step_syscall_mem {p : Svm.Program} {s s' : Svm.VmState} {key : UInt32}
-    (h : Svm.step p s = .syscall key s') : s'.mem = s.mem := by
-  unfold Svm.step at h
-  split at h
-  · cases h
-  split at h
-  · cases h
-  split at h
-  · cases h
-  rename_i i _
-  have key' := fun m' => exec_syscall_mem (p := p) (m := s.toMachine) (i := i) (key := key) (m' := m')
-  revert h key'
-  generalize Svm.exec p s.toMachine i = e
-  intro h key'
-  cases e with
-  | syscall k m =>
-    simp only [Svm.ExecResult.withCu] at h
-    cases h
-    exact key' m rfl
-  | next m => simp only [Svm.ExecResult.withCu] at h; cases h
-  | exit m => simp only [Svm.ExecResult.withCu] at h; cases h
-  | fault f => simp only [Svm.ExecResult.withCu] at h; cases h
-
-/-- **A run under `keepGrowth h` is a run under `h`** that leaves the
-    account-growth total as it found it, when stores cannot grow account
-    regions. -/
-theorem runFuel_keepGrowth {σ : Type} (p : Svm.Program) (hv : p.vasAdjust = false)
-    (h : Svm.SyscallHandler σ) :
-    ∀ (F : Nat) (s : Svm.VmState) (env : σ) (s' : Svm.VmState) (env' : σ),
-      Svm.runFuel p (keepGrowth h) F s env = .exit s' env' →
-      Svm.runFuel p h F s env = .exit s' env' ∧ s'.mem.resizeDelta = s.mem.resizeDelta := by
-  intro F
-  induction F with
-  | zero => intro s env s' env' hr; cases hr
-  | succ F ih =>
-    intro s env s' env' hr
-    rw [runFuel_succ] at hr ⊢
-    cases hs : Svm.step p s with
-    | next s₁ =>
-      rw [hs] at hr
-      obtain ⟨run, resize⟩ := ih s₁ env s' env' hr
-      exact ⟨run, resize.trans (step_resize hv s s₁ (.inl hs))⟩
-    | exit s₁ =>
-      rw [hs] at hr
-      cases hr
-      exact ⟨rfl, step_resize hv s _ (.inr hs)⟩
-    | fault f s₁ => rw [hs] at hr; cases hr
-    | syscall key s₁ =>
-      rw [hs] at hr
-      simp only at hr ⊢
-      have hm := step_syscall_mem hs
-      revert hr
-      unfold keepGrowth
-      cases hh : h key s₁ env with
-      | mk st s₂ env₂ =>
-        simp only
-        by_cases hd : s₂.mem.resizeDelta = s₁.mem.resizeDelta
-        · rw [ite_eq_left hd]
-          cases st with
-          | ok u =>
-            intro hr
-            obtain ⟨run, resize⟩ := ih _ env₂ s' env' hr
-            refine ⟨run, ?_⟩
-            rw [resize]
-            show s₂.mem.resizeDelta = s.mem.resizeDelta
-            rw [hd, hm]
-          | error e => intro hr; cases hr
-        · rw [ite_eq_right hd]
-          intro hr
-          cases hr
 
 /-- **A run of trjitt's machine is a run of `Svm`'s interpreter under `h`**
     when every key meets `KeyRel` with context moves `E` inside `I`. The run completes from any
@@ -715,9 +604,6 @@ theorem run_keyRel {prog : VerifiedProgram} {p : Svm.Program} (hp : ProgRel prog
     (hI : I c) (hr : runFuel prog sysJ fuel j = .halt .ok out) :
     ∃ s' c', Svm.run p h s c = .exit s' c' ∧ I c' ∧ StateRel p out s' ∧
       s'.mem.resizeDelta = s.mem.resizeDelta := by
-  obtain ⟨s', c', hrun, hI', hrel⟩ := runRefines prog p I _ _ fuel j out s c hp
-    (handlerRel_of_keyRel (fun k => keyRel_keep (hk k)) hE) hs hI hr
-  obtain ⟨hrun', hres⟩ := runFuel_keepGrowth p hp.vas h _ s c s' c' hrun
-  exact ⟨s', c', hrun', hI', hrel, hres⟩
+  exact runRefines prog p I _ _ fuel j out s c hp (handlerRel_of_keyRel hk hE) hs hI hr
 
 end SolanaLift.Refine

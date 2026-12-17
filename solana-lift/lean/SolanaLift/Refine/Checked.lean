@@ -399,7 +399,8 @@ theorem checked_bpfExecute {s x tt : List Word} (rel : Relation checkedStep chec
     (dst : AccountWords (key 2) (acc 2) (checkedView s x) dstW)
     (rules : CheckedRules t instr pk acc) (cu : Nat) (hcu : cu < 2 ^ 63)
     (heap : 32768 ≤ env.heapSize) (heapMax : env.heapSize ≤ Svm.heapMax)
-    (budget : Svm.heapCost env.heapSize + 105 ≤ cu) :
+    (budget : Svm.heapCost env.heapSize + 105 ≤ cu)
+    (hvas : (Svm.SerializeCfg.ofFeatures env.features).vasAdjust = false) :
     ∃ B' : ByteArray,
       Svm.bpfExecute invoke env t instr cu ⟨rc.loaded, rc.loaded.toProgram env.features⟩ false =
         ⟨writeBack t instr B' acc instr.accounts.size, cu - Svm.heapCost env.heapSize - 105, .ok ()⟩ ∧
@@ -409,7 +410,6 @@ theorem checked_bpfExecute {s x tt : List Word} (rel : Relation checkedStep chec
       checkedEffect s tt = ⟨[leafChange acc key B' 0, leafChange acc key B' 1, leafChange acc key B' 2]⟩ ∧
       recordData B' (recOff acc 1) (acc 1).data.size = (acc 1).data ∧
       recordData B' (recOff acc 3) (acc 3).data.size = (acc 3).data := by
-  have hvas : (Svm.SerializeCfg.ofFeatures env.features).vasAdjust = false := rc.progRel.vas
   obtain ⟨sr, ok, input, regions, layout, small, R, pre⟩ :=
     checked_input (Svm.SerializeCfg.ofFeatures env.features) hvas prog call src mint dst
   have count := call.count
@@ -418,7 +418,7 @@ theorem checked_bpfExecute {s x tt : List Word} (rel : Relation checkedStep chec
     rw [Int64.toInt_ofInt, Int.bmod_eq_of_le (by simp [Int64.size])
       (by simp [Int64.size]; omega)]
     simp; omega
-  obtain ⟨hi, hp⟩ := rc.checked tc
+  obtain ⟨hi, hp⟩ := rc.checked tc hvas
   let B' := write64 (write64 sr.buffer 160 (U (checkedView tt x 9))) 21088 (U (checkedView tt x 61))
   have run : ∀ r2 : UInt64, ∃ out : VmState, ∃ F : Nat, runFuel rc.prog defaultSyscallHandler F
         (MainnetBench.scenarioVm rc.image rc.prog sr.buffer
@@ -554,11 +554,13 @@ set_option maxHeartbeats 4000000 in
     transaction and the bank's program account): `hfee`, `hload`
     (evaluations of `Svm.validateFeePayer` and `Svm.loadAccounts` on the
     bank), `hsys` (no instructions sysvar among the keys), `budgetIxs` and
-    `room` (the transaction's other instructions), and the compute budget's
-    limits. -/
+    `room` (the transaction's other instructions), the compute budget's
+    limits, and `hvas`: the bank's feature set, without
+    `virtual_address_space_adjustments` (the leaf is proved for the copied single-buffer input). -/
 theorem checked_commit {s x tt : List Word} (rel : Relation checkedStep checkedPorts s x tt)
     (b : Svm.SlotBank) (tx : Svm.Txn) (a : Svm.Admitted) {elf : ByteArray}
     (rc : RuntimeCertificate b.features elf) (tc : SplToken.CheckedCertificate elf)
+    (hvas : b.features.active .virtual_address_space_adjustments = false)
     (admit : Svm.admitTxn b.toBank tx = .ok a)
     (unseen : (a.nonce.isNone && b.toBank.alreadyProcessed tx) = false) {L : Nat}
     (hfee : (if tx.isWritableInMessage 0 then
@@ -629,7 +631,7 @@ theorem checked_commit {s x tt : List Word} (rel : Relation checkedStep checkedP
     (Svm.executeInstrN 4 (a.executionEnv b.toBank (a.instructionContext tx L).accounts))
     (a.executionEnv b.toBank (a.instructionContext tx L).accounts) rc tc prog' call' src mint dst rules'
     (a.budget.unitLimit - Svm.computeBudgetUnits * m) (by omega) heap heapMax
-    (by rw [heapEnv, cb]; omega)
+    (by rw [heapEnv, cb]; omega) hvas
   -- The fee payer is a system account; the three token accounts are not it.
   obtain ⟨hk, hbefore, -⟩ := admitTxn_ok admit
   have hsize : a.before.size = a.keys.size := by rw [hbefore, Array.size_map]

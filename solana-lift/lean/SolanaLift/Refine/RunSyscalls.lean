@@ -70,16 +70,18 @@ theorem handlerRel_memLog {p : Svm.Program} {c : SyscallCfg} (hcr : CfgRel c.vm 
     related state, with the account-growth total kept.
 
     Who discharges the hypotheses: `hp` is the program certificate's
-    (`RuntimeCertificate.progRel`); `hs` the start state (`start_rel`);
+    (`RuntimeCertificate.progRel`); `hv` the feature set (the copy and set keys are proved for a
+    runtime without `virtual_address_space_adjustments`); `hs` the start state (`start_rel`);
     `hr` the lifted run (`SolanaLift.Path.path_run` with `sysOk_memLog`). -/
 theorem run_memLog {prog : VerifiedProgram} {p : Svm.Program} (hp : ProgRel prog p)
+    (hv : p.vasAdjust = false)
     (f : Svm.FeatureSet) (invoke : Svm.Invoker) (ctx : Svm.InvokeCtx) {fuel : Nat}
     {j out : VmState} {s : Svm.VmState} (hs : StateRel p j s)
     (hr : runFuel prog (memLogHandler (.ofProgram prog)) fuel j = .halt .ok out) :
     ∃ s', Svm.run p (Svm.syscallHandler f p.memCfg invoke) s ctx = .exit s' ctx ∧
       StateRel p out s' ∧ s'.mem.resizeDelta = s.mem.resizeDelta := by
   obtain ⟨s', c', hrun, hc, hrel, hres⟩ :=
-    run_keyRel hp (keyRel_memLog (c := .ofProgram prog) hp.cfgRel hp.vas f invoke) (I := (· = ctx))
+    run_keyRel hp (keyRel_memLog (c := .ofProgram prog) hp.cfgRel hv f invoke) (I := (· = ctx))
       (fun _ _ ha hb => hb ▸ ha) hs rfl hr
   subst hc
   exact ⟨s', hrun, hrel, hres⟩
@@ -106,7 +108,8 @@ set_option maxHeartbeats 1000000 in
     serialized layout (`serialize_legacy`); `hcu`, `heap`, `heapMax`,
     `budget` the invocation's budget; `run` the path (`path_run` with `sysOk_memLog`, whose final expressions
     evaluate to 0 in `r0` and to `B'` on the input); `back` the read-back
-    (`deserialize_frame`). -/
+    (`deserialize_frame`); `hvas` the feature set: the single copied buffer is the runtime's
+    input only without `virtual_address_space_adjustments`. -/
 theorem bpfExecute_of_path (invoke : Svm.Invoker) (env : Svm.ExecEnv) {elf : ByteArray}
     (rc : RuntimeCertificate env.features elf) {t : Svm.TxnCtx} {instr : Svm.InstrInfo}
     {sr : Svm.Serialized}
@@ -124,10 +127,11 @@ theorem bpfExecute_of_path (invoke : Svm.Invoker) (env : Svm.ExecEnv) {elf : Byt
       out.mem.input.data.size = B'.size ∧
       ∀ i, i < B'.size → out.mem.input.data.get! i = B'.get! i)
     (back : Svm.deserializeParameters (Svm.SerializeCfg.ofFeatures env.features) t instr false
-      sr.preLens B' = (.ok (), t')) :
+      sr.preLens B' = (.ok (), t'))
+    (hvas : (Svm.SerializeCfg.ofFeatures env.features).vasAdjust = false) :
     Svm.bpfExecute invoke env t instr cu ⟨rc.loaded, rc.loaded.toProgram env.features⟩ false =
       ⟨t', cu - Svm.heapCost env.heapSize - N, .ok ()⟩ := by
-  refine (bpfExecute_of_runWith invoke env rc (keyRel_memLog (c := .ofProgram rc.prog) rc.progRel.cfgRel rc.progRel.vas env.features invoke)
+  refine (bpfExecute_of_runWith invoke env rc (keyRel_memLog (c := .ofProgram rc.prog) rc.progRel.cfgRel hvas env.features invoke)
     ok input regions small cu N hcu heap heapMax budget 0 size ?_ (fun _ => back)).trans (ite_eq_left rfl)
   obtain ⟨out, k, hk, r0, left, hsz, hbytes⟩ := run _
   exact ⟨out, k + 0, hk 0, r0, cu_sub (by omega) (by omega) left,

@@ -236,13 +236,12 @@ set_option maxRecDepth 8000 in
     accounts, keys, data) and transaction loading; `rules`, the transaction's writable flag,
     the deployment (the program owns the cell), the runtime's growth accounting and the bank's
     account invariants, used only when the program succeeds; `hcu`, `heap`, `heapMax`,
-    `budget`, the invocation's compute budget and heap. The certificate also fixes the
-    serializer's layout: its program relation holds only with
-    `virtual_address_space_adjustments` off, the aligned layout with copied account data that
-    `Svm`'s serializer models. -/
+    `budget`, the invocation's compute budget and heap. `hvas`, the feature set: without `virtual_address_space_adjustments`, the input is the aligned
+    layout with copied account data that this proof reads. -/
 theorem cell_bpfExecute {C S R Y : Type} (cl : Kit.Class C S R Y) (reg : Addr) (sh : CellShape)
     (invoke : Svm.Invoker) (env : Svm.ExecEnv) {out : CompiledElf}
     (rc : RuntimeCertificate env.features out.elf)
+    (hvas : (Svm.SerializeCfg.ofFeatures env.features).vasAdjust = false)
     (h : compileToElf (cellProgram reg sh cl.K.sg cl.k cl.prog) = .ok out) {B : Nat}
     (hB : stepBound out.prog = some B)
     (hfit : argsOff cl.K.sg + 8 * cl.K.sg.nargs ≤ 65536) (h8 : 8 ≤ cl.K.sg.nargs)
@@ -281,11 +280,10 @@ theorem cell_bpfExecute {C S R Y : Type} (cl : Kit.Class C S R Y) (reg : Addr) (
         Svm.bpfExecute invoke env t instr cu ⟨rc.loaded, rc.loaded.toProgram env.features⟩ false =
           ⟨t, cu - Svm.heapCost env.heapSize - N, .fail (Svm.programError code.toNat)⟩) := by
   have o := cell_offs cl.K.sg
-  have hvas : (Svm.SerializeCfg.ofFeatures env.features).vasAdjust = false := rc.progRel.vas
   obtain ⟨sr, ok, input, regions, pre, cb⟩ := cell_input cl.K.sg hfit _ hvas prog call
   have big := cb.big
   have small := cb.small
-  have hp := (Weth.certified rc h).2
+  have hp := (Weth.certified rc hvas h).2
   -- The account data and the instruction data as words.
   have cs := call.cellSize
   have hlen := cl.cells_len s
@@ -715,6 +713,7 @@ theorem voice_named (kc : Svm.Pubkey) (st : Voice.St) (why : Word) :
     the Clock account holds the bank's current slot, which is the runtime's. -/
 theorem voice_bpfExecute (reg : Addr) (invoke : Svm.Invoker) (env : Svm.ExecEnv)
     {out : CompiledElf} (rc : RuntimeCertificate env.features out.elf)
+    (hvas : (Svm.SerializeCfg.ofFeatures env.features).vasAdjust = false)
     (h : compileToElf (voiceCell reg) = .ok out) {B : Nat} (hB : stepBound out.prog = some B)
     {t : Svm.TxnCtx} {instr : Svm.InstrInfo} {pk ka kp kc kk : Svm.Pubkey}
     {aa pa ac ck : Svm.Account}
@@ -747,7 +746,7 @@ theorem voice_bpfExecute (reg : Addr) (invoke : Svm.Invoker) (env : Svm.ExecEnv)
           c.words = some code →
         Svm.bpfExecute invoke env t instr cu ⟨rc.loaded, rc.loaded.toProgram env.features⟩ false =
           ⟨t, cu - Svm.heapCost env.heapSize - N, .fail (Svm.programError code.toNat)⟩) := by
-  obtain ⟨N, hN, hacc, hrej, hfail⟩ := cell_bpfExecute Voice.cls reg voiceShape invoke env rc h hB
+  obtain ⟨N, hN, hacc, hrej, hfail⟩ := cell_bpfExecute Voice.cls reg voiceShape invoke env rc hvas h hB
     (by unfold argsOff ixLenOff clockRecOff cellDataOff cellRecOff prRecOff cellDataLen; decide)
     (by decide) (by decide +kernel) (by decide)
     (by

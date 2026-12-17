@@ -276,6 +276,13 @@ theorem cu_after {c c' N : Nat} {j : Int64} (hc : c < 2 ^ 63) (hN : N ≤ c) (hc
 
 /-! ## A run that returns zero, read back -/
 
+theorem zip_singleton {α β : Type} (d : α) (a : Array β) (h : 0 < a.size) :
+    (#[d] : Array α).zip a = #[(d, a[0])] := by
+  rcases a with ⟨l⟩
+  cases l with
+  | nil => simp at h
+  | cons x xs => simp [Array.zip]
+
 set_option maxHeartbeats 1000000 in
 /-- **`Svm.bpfExecute` of a certified program, from one run.** The runtime
     serializes the instruction into one writable region holding buffer `b`
@@ -336,19 +343,27 @@ theorem bpfExecute_of_runWith (invoke : Svm.Invoker) (env : Svm.ExecEnv) {elf : 
     (fun a b ha hb => hb ▸ ha) start rfl hrun₀
   subst hc'
   simp only [ctx] at any
-  obtain ⟨r', hin, -, hdata, -⟩ := hs'.mem.input
+  obtain ⟨h0, -⟩ := input_first hs'.mem
+  have hdata : sv'.mem.input[0].data = out.mem.input.data := (hs'.mem.input 0 h0).data.symm
+  have hz : sr.regions.zip sv'.mem.input =
+      #[(wholeRegion sr.buffer.size, sv'.mem.input[0])] := by
+    rw [regions]; exact zip_singleton _ _ h0
   have status : (sv'.getReg 0).toNat = code.toNat := by
     rw [← hs'.reg 0 (by decide)]
     exact congrArg UInt64.toNat r0
   have left' : sv'.cu = cu - cost - N :=
     cu_after (by omega) (by omega) hs'.cuSmall left hs'.cu
-  have hbuf : r'.data = B' := hdata.trans hB
+  have hbuf : sv'.mem.input[0].data = B' := hdata.trans hB
   have pull : Svm.pullAccounts sr.regions instr t sv'.mem = t := by
     have : sv'.mem.resizeDelta = t.resizeDelta := resize
-    simp [Svm.pullAccounts, regions, hin, wholeRegion, this]
+    unfold Svm.pullAccounts
+    rw [hz]
+    simp [wholeRegion, this]
   have after : sr.bufferAfter sv'.mem.input = B' := by
-    have sz : sr.buffer.size = r'.data.size := by rw [hbuf, size]
-    simp only [Svm.Serialized.bufferAfter, regions, hin, wholeRegion]
+    have sz : sr.buffer.size = sv'.mem.input[0].data.size := by rw [hbuf, size]
+    unfold Svm.Serialized.bufferAfter
+    rw [hz]
+    simp only [wholeRegion]
     simp
     rw [copySlice_full _ _ sz, hbuf]
   by_cases hc : code = 0
@@ -406,7 +421,8 @@ theorem transfer_bpfExecute {s x tt : List Word} (rel : Relation transferStep po
     (src : AccountWords k₀ a₀ (view s x) srcW) (dst : AccountWords k₁ a₁ (view s x) dstW)
     (rules : TransferRules t instr pk a₂) (cu : Nat) (hcu : cu < 2 ^ 63)
     (heap : 32768 ≤ env.heapSize) (heapMax : env.heapSize ≤ Svm.heapMax)
-    (budget : Svm.heapCost env.heapSize + 76 ≤ cu) :
+    (budget : Svm.heapCost env.heapSize + 76 ≤ cu)
+    (hvas : (Svm.SerializeCfg.ofFeatures env.features).vasAdjust = false) :
     ∃ B' : ByteArray,
       Svm.bpfExecute invoke env t instr cu ⟨rc.loaded, rc.loaded.toProgram env.features⟩ false =
         ⟨writeBack t instr B' (transferAcc a₀ a₁ a₂) instr.accounts.size,
@@ -417,14 +433,13 @@ theorem transfer_bpfExecute {s x tt : List Word} (rel : Relation transferStep po
         (recordData B' (recOff (transferAcc a₀ a₁ a₂) i) (transferAcc a₀ a₁ a₂ i).data.size).size =
           (transferAcc a₀ a₁ a₂ i).data.size) ∧
       recordData B' (recOff (transferAcc a₀ a₁ a₂) 2) a₂.data.size = a₂.data := by
-  have hvas : (Svm.SerializeCfg.ofFeatures env.features).vasAdjust = false := rc.progRel.vas
   obtain ⟨sr, ok, input, regions, layout, small, addr, pre, R₀, R₁, R₂⟩ :=
     transfer_input (Svm.SerializeCfg.ofFeatures env.features) hvas prog call src dst
   have cost₀ : (76 : Int64).toInt ≤ (Int64.ofInt ((cu - Svm.heapCost env.heapSize : Nat) : Int)).toInt := by
     rw [Int64.toInt_ofInt, Int.bmod_eq_of_le (by simp [Int64.size])
       (by simp [Int64.size]; omega)]
     simp; omega
-  obtain ⟨hi, hp⟩ := rc.transfer tc
+  obtain ⟨hi, hp⟩ := rc.transfer tc hvas
   -- The run, the same for every instruction-data address.
   have run : ∀ r2 : UInt64, ∃ out : VmState, ∃ F : Nat, runFuel rc.prog defaultSyscallHandler F
         (MainnetBench.scenarioVm rc.image rc.prog sr.buffer

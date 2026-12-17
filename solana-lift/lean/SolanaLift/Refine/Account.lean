@@ -129,7 +129,8 @@ theorem transfer_effect {s x tt : List Word} (rel : Relation transferStep ports 
     (src : AccountWords k₀ a₀ (view s x) srcW) (dst : AccountWords k₁ a₁ (view s x) dstW)
     (rules : TransferRules t instr pk a₂) (cu : Nat) (hcu : cu < 2 ^ 63)
     (heap : 32768 ≤ env.heapSize) (heapMax : env.heapSize ≤ Svm.heapMax)
-    (budget : Svm.heapCost env.heapSize + 76 ≤ cu) :
+    (budget : Svm.heapCost env.heapSize + 76 ≤ cu)
+    (hvas : (Svm.SerializeCfg.ofFeatures env.features).vasAdjust = false) :
     ∃ B' : ByteArray,
       Svm.bpfExecute invoke env t instr cu ⟨rc.loaded, rc.loaded.toProgram env.features⟩ false =
         ⟨writeBack t instr B' (transferAcc a₀ a₁ a₂) instr.accounts.size,
@@ -141,7 +142,7 @@ theorem transfer_effect {s x tt : List Word} (rel : Relation transferStep ports 
           (transferAcc a₀ a₁ a₂ i).data.size) ∧
       recordData B' (recOff (transferAcc a₀ a₁ a₂) 2) a₂.data.size = a₂.data := by
   obtain ⟨B', run, post₀, post₁, sizes, kept₂⟩ :=
-    transfer_bpfExecute rel invoke env rc tc prog call src dst rules cu hcu heap heapMax budget
+    transfer_bpfExecute rel invoke env rc tc prog call src dst rules cu hcu heap heapMax budget hvas
   refine ⟨B', run, ?_, sizes, kept₂⟩
   have off₁ : recOff (transferAcc a₀ a₁ a₂) 1 = 10512 := by
     show 8 + (Trjitt.Decompile.Layout.aligned a₀.data.size + 10336) = 10512

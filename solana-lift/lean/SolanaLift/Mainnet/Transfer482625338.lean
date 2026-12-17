@@ -94,9 +94,14 @@ set_option maxHeartbeats 4000000 in
     changes from the bank's state to the next bank's; the source's, the
     destination's and the fee payer's changes, from the accounts recorded
     before to the accounts mainnet recorded after, are among them; and every
-    change is one of those three or leaves its account as it was. -/
+    change is one of those three or leaves its account as it was.
+
+    `hvas`, the bank's feature set: the leaf is proved for the copied single-buffer input of a
+    runtime without `virtual_address_space_adjustments`. With that feature active the runtime
+    maps the input region by region and this theorem does not apply. -/
 theorem tx66_commit (b : Svm.SlotBank) (a : Svm.Admitted) {elf : ByteArray}
     (rc : RuntimeCertificate b.features elf) (tc : Decompile.SplToken.Certificate elf)
+    (hvas : b.features.active .virtual_address_space_adjustments = false)
     (admit : Svm.admitTxn b.toBank txn = .ok a)
     (unseen : (a.nonce.isNone && b.toBank.alreadyProcessed txn) = false)
     (hload : (Svm.loadAccounts b.toBank txn a.keys (a.instructionContext txn 28827387).accounts
@@ -219,7 +224,7 @@ theorem tx66_commit (b : Svm.SlotBank) (a : Svm.Admitted) {elf : ByteArray}
     show a.keys[4]? = _
     rw [keys, ← tokenProgramKey_eq]; rfl
   obtain ⟨r, exec, runC, -, -, effIn, cls, payerIs, payerIn⟩ :=
-    transfer_commit rel b txn a rc tc admit unseen hfee hload hsys
+    transfer_commit rel b txn a rc tc hvas admit unseen hfee hload hsys
     (m := 0) rfl
     (fun j c hj h => by
       rw [Array.getElem?_eq_none (by show 1 ≤ j; omega)] at h; cases h)
