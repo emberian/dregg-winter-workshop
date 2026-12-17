@@ -23,9 +23,9 @@ independent uniform 512-bit salt and each algebraic mask its specified
 independent uniform coins. The same position reuses its salt on reopening.
 A position identifies both its tree and its row.
 
-[The wallet](../../dreggference/scripts/p3_native.rs) derives mask
+[The wallet](../../dreggference/crates/dreggference-p3/src/p3_native.rs) derives mask
 and salt seeds with tags 6 and 7 from one 32-byte entropy input. The
-[coset path](../../dreggference/scripts/p3_cosets.rs) additionally
+[coset path](../../dreggference/crates/dreggference-p3/src/p3_cosets.rs) additionally
 derives per-coset streams with tag 9 from a fresh matrix seed and the
 little-endian coset number. The earlier lazy implementation hashes each
 row counter under tag 8. Moving any of these seeded implementations to
@@ -87,7 +87,7 @@ Lean's `untilHit` gives the deterministic post-release step.
 | 8 | 21, 19, 18 | 2,883,584 | 27 + 22 + 17 |
 
 These are the heights and counts in
-[the replay code](../../dreggference/scripts/p3_native_hiding.rs).
+[the replay code](../../dreggference/crates/dreggference-p3/src/p3_native_hiding.rs).
 The bound needs no conditional entropy from the *row contents* of an
 unopened position. It holds even if all those rows are known. The
 `BadRoot` and `RepeatedScale` checks on the extra high-coordinate
@@ -179,7 +179,7 @@ across attempts.
 
 The permutation argument compares witnesses directly. Enumerating all
 consistent tapes would be prohibitively expensive. In particular the
-[last-pair reconstruction](../../dreggference/scripts/p3_privacy.rs)
+last-pair reconstruction
 uses the last wiring challenge, which itself depends on that pair.
 The proof above avoids this circularity for distribution comparisons.
 An efficient witness-free generator still needs a chronological sampler
@@ -192,7 +192,7 @@ view, any guarantees about network metadata, and multi-session reuse.
 The theorems are part of the dreggference library. Run from
 `dreggference/lean` with warm dependencies. `released`, `screened` and
 `retries` use propext, Classical.choice and Quot.sound. `untilHit` uses
-no axioms. [The notes root](p3-salted-simulation.lean) only reprints them.
+no axioms.
 
 ```sh
 lake env lean -M 12000 Dreggference/Evm/P3Hiding.lean
