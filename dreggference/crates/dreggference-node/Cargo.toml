@@ -2,7 +2,7 @@
 name = "dreggference-node"
 version = "0.1.0"
 edition = "2021"
-license = "Apache-2.0 OR MIT"
+license = "AGPL-3.0-or-later"
 description = "Networked HTTP/TCP confidential AI worker, Everyday80 StreamReinsPIRe/TCH1 client, Bounty Watcher, and Solana JSON-RPC drivers for dreggference (in-process LiteSVM harness behind the `litesvm-harness` feature)."
 
 [lib]

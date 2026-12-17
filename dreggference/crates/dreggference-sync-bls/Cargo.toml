@@ -2,7 +2,7 @@
 name = "dreggference-sync-bls"
 version = "0.1.0"
 edition = "2021"
-license = "Apache-2.0 OR MIT"
+license = "AGPL-3.0-or-later"
 rust-version = "1.89"
 description = "Ethereum sync-committee BLS verification on the SIMD-0388 BLS12-381 syscalls, for SBF and native"
 

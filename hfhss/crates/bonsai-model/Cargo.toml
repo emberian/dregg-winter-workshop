@@ -3,7 +3,7 @@ name = "bonsai-model"
 version = "0.1.0"
 edition = "2021"
 publish = false
-license = "Apache-2.0 OR MIT"
+license = "AGPL-3.0-or-later"
 description = "Reusable Ternary Bonsai 2.5 (2B/27B + MTP) model library with pluggable ProjectionBackend seam and constant-size recurrent GDN state"
 
 [dependencies]

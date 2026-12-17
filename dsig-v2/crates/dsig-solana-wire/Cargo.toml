@@ -2,7 +2,7 @@
 name = "dsig-solana-wire"
 version = "0.1.0"
 edition = "2024"
-license = "Apache-2.0 OR MIT"
+license = "AGPL-3.0-or-later"
 description = "Zero-alloc #![no_std] SolanaKeccakSlab post-quantum ZK verifier core, MMR accumulator, wire codecs, and host prover shared between dsig-solana-sbf and host SDKs."
 
 [features]

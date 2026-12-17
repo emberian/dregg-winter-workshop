@@ -3,7 +3,7 @@ name = "share-fountain"
 version = "0.1.0"
 edition = "2021"
 publish = false
-license = "Apache-2.0 OR MIT"
+license = "AGPL-3.0-or-later"
 description = "M61 grief-repelling packed Shamir share-fountain, SCRAPE-verified openings, 1-hop overlap-quad SwiGLU and Kogge-Stone RMSNorm barriers, fused packed StreamReinsPIRe bridge, and T=8 MTP speculative conveyor"
 
 [dependencies]

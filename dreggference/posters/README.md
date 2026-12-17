@@ -49,4 +49,4 @@ for src in dreggference/posters/[0-9][0-9]-*.typ; do
 done
 ```
 
-Licensed under either [Apache-2.0](../LICENSE-APACHE) or [MIT](../LICENSE-MIT), at your option.
+Licensed under [AGPL-3.0-or-later](../../LICENSE).

@@ -193,4 +193,4 @@ dreggference-node --rpc-url http://127.0.0.1:8899 --program-id <PROGRAM> query \
 - [docs/FORMAL_VERIFICATION.md](docs/FORMAL_VERIFICATION.md) — Lean 4 module inventory and verified invariants.
 - [docs/index.html](docs/index.html) — Static browser explorer backed by compiled Rust `hfhss_wire.wasm`.
 
-Licensed under Apache-2.0 OR MIT.
+Licensed under AGPL-3.0-or-later.

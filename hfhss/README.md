@@ -1,7 +1,7 @@
 # hfhss
 
 [![Live Verifier](https://img.shields.io/badge/Live_Verifier-emberian.github.io%2Fhfhss-f59e0b?style=flat-square)](https://emberian.github.io/hfhss/)
-[![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-38bdf8?style=flat-square)](LICENSE-APACHE)
+[![License](https://img.shields.io/badge/license-AGPL--3.0--or--later-38bdf8?style=flat-square)](../LICENSE)
 
 Rust, Lean 4, and Vulkan/Metal implementations for blind encrypted LLM inference (`Dark-PoUW` and exact `M31` `LPN-PoUW`), active-malicious 3PC over `Ext2(p61) × Ext2(m61)`, smudging-free threshold decryption, encrypted LoRA / bilinear GLU evaluation, and 3-of-3 attested erasure receipts. Untrusted GPU workers evaluate ternary (`PTQ1_0`) matrix multiplications on encrypted activations, and every linear output is settled against registered weight commitments before any secret key touches it.
 
@@ -132,4 +132,4 @@ See [`docs/SECURITY_MODEL.md`](docs/SECURITY_MODEL.md) for the complete specific
 
 ## License
 
-Dual-licensed under [Apache-2.0](LICENSE-APACHE) or [MIT](LICENSE-MIT).
+Licensed under [AGPL-3.0-or-later](../LICENSE).

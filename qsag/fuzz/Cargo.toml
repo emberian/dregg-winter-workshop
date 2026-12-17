@@ -5,7 +5,7 @@ resolver = "2"
 name = "qsag-fuzz"
 version = "0.0.0"
 edition = "2024"
-license = "Apache-2.0 OR MIT"
+license = "AGPL-3.0-or-later"
 publish = false
 
 [package.metadata]

@@ -5,7 +5,7 @@ resolver = "2"
 name = "qsag-external-validation"
 version = "0.1.0"
 edition = "2024"
-license = "Apache-2.0 OR MIT"
+license = "AGPL-3.0-or-later"
 publish = false
 description = "External differential validation, property-based testing (proptest), NIST ACVP KATs, and Lean 4 executable spec-oracle suite for QSAG."
 

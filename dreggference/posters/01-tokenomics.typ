@@ -512,5 +512,5 @@
 
 #colophon(
   "dreggference · Poster 01/03: $DREGG (XkeTX) Tokenomics & Incentive Flywheel · Source: posters/01-tokenomics.typ",
-  "Dual-Licensed Apache-2.0 / MIT · Localnet & Devnet Research Preview · Modeled Figures Actively Improving"
+  "AGPL-3.0-or-later · Localnet & Devnet Research Preview · Modeled Figures Actively Improving"
 )

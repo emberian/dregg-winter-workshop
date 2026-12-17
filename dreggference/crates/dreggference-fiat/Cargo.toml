@@ -2,7 +2,7 @@
 name = "dreggference-fiat"
 version = "0.1.0"
 edition = "2021"
-license = "Apache-2.0 OR MIT"
+license = "AGPL-3.0-or-later"
 publish = false
 description = "The release decision of a fiat escrow, compiled from dreggference/lean/Dreggference/FiatRelease.lean for the host and for Solana SBF."
 

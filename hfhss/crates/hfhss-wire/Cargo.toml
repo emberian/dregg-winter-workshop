@@ -3,7 +3,7 @@ name = "hfhss-wire"
 version = "0.1.0"
 edition = "2021"
 publish = false
-license = "Apache-2.0 OR MIT"
+license = "AGPL-3.0-or-later"
 description = "Authoritative #![no_std] wire codecs, verifiers, PTQ1_0 admissibility, ErasureReceipt, PTJ1/PTC1 column dispute, Zero-Custodian RLWE core, and wasm32 C-ABI for hfhss and dreggference"
 
 [lib]

@@ -2,7 +2,7 @@
 name = "dreggference-col-dispute"
 version = "0.1.0"
 edition = "2021"
-license = "Apache-2.0 OR MIT"
+license = "AGPL-3.0-or-later"
 rust-version = "1.89"
 
 [workspace]

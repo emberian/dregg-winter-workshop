@@ -2,7 +2,7 @@
 name = "qsag-solana-sbf"
 version = "0.1.0"
 edition = "2024"
-license = "Apache-2.0 OR MIT"
+license = "AGPL-3.0-or-later"
 description = "Reusable Solana PQ treasury on native sol_keccak256 (Everyday80 1-TX atomic & Standard128 dual-auth)"
 
 [workspace]

@@ -144,4 +144,4 @@ Command: `cargo run --release -p dsig-dark-coord --example bench_dark_coord` (`K
 
 ## License
 
-Dual-licensed under `MIT OR Apache-2.0`.
+Licensed under `AGPL-3.0-or-later`.

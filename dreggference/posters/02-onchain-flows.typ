@@ -344,5 +344,5 @@
 
 #colophon(
   "dreggference · Poster 02/03: On-Chain Solana SBF Flows (4 Live Programs) · Source: posters/02-onchain-flows.typ",
-  "Dual-Licensed Apache-2.0 / MIT · Localnet & Devnet Research Preview · Zero Central Infrastructure"
+  "AGPL-3.0-or-later · Localnet & Devnet Research Preview · Zero Central Infrastructure"
 )

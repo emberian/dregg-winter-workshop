@@ -2,7 +2,7 @@
 name = "dsig-solana-sbf"
 version = "0.1.0"
 edition = "2024"
-license = "Apache-2.0 OR MIT"
+license = "AGPL-3.0-or-later"
 description = "Zero-alloc Solana SBPFv3 post-quantum ZK verifier for Lean WPRG word circuits and ShoutRead lookups over native sol_keccak256"
 
 [workspace]

@@ -3,7 +3,7 @@ name = "witness-enc"
 version = "0.1.0"
 edition = "2021"
 description = "Witness encryption to Boolean quadratic systems (Praxis, ePrint 2026/2971) on BN254, with SHA-256, Merkle-path and telemetry-envelope relations"
-license = "MIT OR Apache-2.0"
+license = "AGPL-3.0-or-later"
 
 [dependencies]
 aes-gcm-siv = "0.11"

@@ -70,4 +70,4 @@ python3 scripts/release_over_wall.py --export dreggference --out-dir /tmp/dreggf
 
 ## License
 
-Dual-licensed under `Apache-2.0 OR MIT` (see individual subdirectory `LICENSE*` files and crate manifests).
+Licensed under `AGPL-3.0-or-later` (see [`LICENSE`](LICENSE)). Revisions before 2026-12-17 were published under `Apache-2.0 OR MIT`; the subprojects' `LICENSE-APACHE` and `LICENSE-MIT` files keep those texts for the material published under them, including the paper archives.

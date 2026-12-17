@@ -121,7 +121,7 @@ exclude = [
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-license = "Apache-2.0 OR MIT"
+license = "AGPL-3.0-or-later"
 authors = ["ember arlynx <ember@lunar.town>"]
 repository = "https://github.com/emberian/dregg-winter-workshop"
 rust-version = "1.99.1"

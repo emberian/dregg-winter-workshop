@@ -3,7 +3,7 @@ name = "hfhss-wire-wasm"
 version = "0.1.0"
 edition = "2021"
 publish = false
-license = "Apache-2.0 OR MIT"
+license = "AGPL-3.0-or-later"
 description = "Compact wasm32-unknown-unknown cdylib wrapper over hfhss-wire::wasm_api"
 
 [lib]

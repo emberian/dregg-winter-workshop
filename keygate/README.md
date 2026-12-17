@@ -1,6 +1,6 @@
 # keygate
 
-[![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-34d399?style=flat-square)](LICENSE-APACHE)
+[![License](https://img.shields.io/badge/license-AGPL--3.0--or--later-34d399?style=flat-square)](../LICENSE)
 
 A non-possession credential broker and process-isolated signing boundary in Rust for autonomous agents using HTTPS/LLM API keys, service tokens, and Solana Ed25519 keys.
 
@@ -120,4 +120,4 @@ On Linux, `scripts/multiuid-acceptance.sh ./target/release/keygate` exercises un
 
 ## License
 
-Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE).
+Licensed under [AGPL-3.0-or-later](../LICENSE).

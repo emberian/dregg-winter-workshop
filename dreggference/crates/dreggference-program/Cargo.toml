@@ -2,7 +2,7 @@
 name = "dreggference-program"
 version = "0.1.0"
 edition = "2021"
-license = "Apache-2.0 OR MIT"
+license = "AGPL-3.0-or-later"
 rust-version = "1.89"
 description = "Zero-alloc Solana SBF program for dreggference: $DREGG Token-2022 operator bonds, PTQ1_0 model registry with admissibility court, DRGTAB01 post-quantum PayWord escrows, and Dispute58 bond-direct slashing."
 

@@ -2,7 +2,7 @@
 name = "dreggference-fill-adapter"
 version = "0.1.0"
 edition = "2021"
-license = "Apache-2.0 OR MIT"
+license = "AGPL-3.0-or-later"
 rust-version = "1.89"
 description = "Local Osaka checkpoint to Solana outbox adapter"
 

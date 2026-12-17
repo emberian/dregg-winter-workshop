@@ -1,6 +1,6 @@
 # aikwua
 
-[![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-38bdf8?style=flat-square)](LICENSE-APACHE)
+[![License](https://img.shields.io/badge/license-AGPL--3.0--or--later-38bdf8?style=flat-square)](../LICENSE)
 
 **AI kW usage agreements:** a technical survey of proposals for verifying AI datacenter compute (location, workload classification, compute envelopes, model identity, and completeness) paired with a hiding post-quantum telemetry state-chain proof built in Rust and Lean 4 over [`dsig-v2`](https://github.com/emberian/dsig-v2).
 
@@ -97,4 +97,4 @@ To verify zero drift between Lean and Rust `dsig-v2` pins: `python3 scripts/dsig
 
 ## License
 
-Dual-licensed under [Apache-2.0](LICENSE-APACHE) or [MIT](LICENSE-MIT).
+Licensed under [AGPL-3.0-or-later](../LICENSE).

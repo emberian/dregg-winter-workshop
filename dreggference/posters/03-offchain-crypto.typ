@@ -395,5 +395,5 @@
 
 #colophon(
   "dreggference · Poster 03/03: Off-Chain Cryptography That Makes It Real (No Hardware TEEs) · Source: posters/03-offchain-crypto.typ",
-  "Dual-Licensed Apache-2.0 / MIT · hfhss + dsig-v2 + dreggference · Modeled Ranges Actively Improving"
+  "AGPL-3.0-or-later · hfhss + dsig-v2 + dreggference · Modeled Ranges Actively Improving"
 )

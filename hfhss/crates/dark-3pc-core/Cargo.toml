@@ -3,7 +3,7 @@ name = "dark-3pc-core"
 version = "0.1.0"
 edition = "2021"
 publish = false
-license = "Apache-2.0 OR MIT"
+license = "AGPL-3.0-or-later"
 description = "Shared audited 3-party active-malicious MPC core over F_p61 and Z_{p61 * m61} with Ext2 MACs"
 
 [dependencies]

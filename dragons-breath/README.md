@@ -209,4 +209,4 @@ cp target/wasm32-unknown-unknown/release/dragons_breath_wasm.wasm docs/dragons_b
 - `dreggference-col-dispute` (`PTJ1` fraud court): `CRAoVPesiaS7TdLJFNLLfaUFXh4mgnhfcyLiNzYFRuP4`
 - `qsag-solana-sbf` (`Everyday80-1TX` custody): `9heTwnYuQgmCTGm8oaEavYUBZRMtVqRvYPefrerJkThn`
 
-Licensed under MIT OR Apache-2.0.
+Licensed under AGPL-3.0-or-later.

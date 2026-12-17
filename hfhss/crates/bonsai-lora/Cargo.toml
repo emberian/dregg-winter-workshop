@@ -3,7 +3,7 @@ name = "bonsai-lora"
 version = "0.1.0"
 edition = "2021"
 publish = false
-license = "Apache-2.0 OR MIT"
+license = "AGPL-3.0-or-later"
 description = "Confidential Bonsai 2.5 (2B/27B) rank-r LoRA fine-tuning engine: forward + reverse-mode VJP, Strategy B2 checkpointing, self-adjoint public-transpose GEMMs, and M61 optimizers"
 
 [dependencies]

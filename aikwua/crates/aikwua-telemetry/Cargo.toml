@@ -3,7 +3,7 @@ name = "aikwua-telemetry"
 description = "Hiding zero-knowledge cumulative state-chain proofs of anti-kleptographic post-quantum meter telemetry over dsig-v2"
 version = "0.1.0"
 edition = "2024"
-license = "Apache-2.0 OR MIT"
+license = "AGPL-3.0-or-later"
 publish = false
 
 [dependencies]
