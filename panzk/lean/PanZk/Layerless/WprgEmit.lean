@@ -666,9 +666,11 @@ set_option maxRecDepth 100000 in
 /-- All `WPRG` header counts and word indices of the compiled kernel fit in 32 bits. -/
 theorem conservationCircuit_fitsU32 : conservationCircuit.FitsU32 := by
   unfold WordCircuit.FitsU32
-  refine ⟨by decide +kernel, by decide +kernel, by decide +kernel, by decide +kernel,
+  have hn : conservationCircuit.numWords < 2 ^ 32 := by decide +kernel
+  refine ⟨hn, by decide +kernel, by decide +kernel, by decide +kernel,
     by decide +kernel, by decide +kernel, by decide +kernel, ?_⟩
-  decide +kernel
+  exact fun lin hl t ht =>
+    Nat.lt_trans (compileWordRegion_bounded kernelRegion kernelRegion_isWord lin hl t ht) hn
 
 /-- **The shipped bytes decode to exactly the verified circuit (`conservationKernelWprg_decode`).** -/
 theorem conservationKernelWprg_decode :
