@@ -36,6 +36,8 @@ pub(crate) struct Arena {
     coords: usize,
     /// The first handle of the table of `eq(x[b .. b + n], ·)` at `b * (EQ_BITS + 1) + n`.
     eq: Vec<u32>,
+    /// How many reads of each `eq` slot were answered without its table.
+    eq_reads: Vec<u32>,
     /// The first handle of the monomial table over `x[b .. b + n]` at `b * (MONO_BITS + 1) + n`.
     mono: Vec<u32>,
     /// The handle of `X^(2^t)`, once made in this evaluation.
@@ -112,20 +114,36 @@ impl Arena {
         }
         t as u64
     }
-    /// `eq(x[b .. b + n], i)` on the low `n` bits of `i`.
+    /// `eq(x[b .. b + n], i)` on the low `n` bits of `i`. A slot answers from its table once
+    /// its reads have paid for the table (about `2^n` products); before that, and past the
+    /// coordinates, each read is the product of its `n` factors.
     fn eq(&mut self, b: u64, n: u64, i: u64) -> u64 {
         if n > EQ_BITS {
             let lo = self.eq(b, EQ_BITS, i);
             let hi = self.eq(b + EQ_BITS, n - EQ_BITS, i >> EQ_BITS);
             return self.mul(lo, hi);
         }
-        let slot = (b as usize) < self.coords;
-        let slot = slot.then(|| b as usize * (EQ_BITS as usize + 1) + n as usize);
-        let t = self.table(|a| &mut a.eq, slot, |a| {
-            let point: Vec<E> = (b..b + n).map(|u| a.coord(u)).collect();
-            dsig_field::poly::eq_table(&point)
-        });
-        t + (i & ((1 << n) - 1))
+        let slot = ((b as usize) < self.coords).then(|| b as usize * (EQ_BITS as usize + 1) + n as usize);
+        if let Some(s) = slot {
+            if self.eq[s] == NONE {
+                self.eq_reads[s] += 1;
+                if (self.eq_reads[s] as u64) * n.max(1) >= 1 << n {
+                    let t = self.table(|a| &mut a.eq, slot, |a| {
+                        let point: Vec<E> = (b..b + n).map(|u| a.coord(u)).collect();
+                        dsig_field::poly::eq_table(&point)
+                    });
+                    return t + (i & ((1 << n) - 1));
+                }
+            } else {
+                return self.eq[s] as u64 + (i & ((1 << n) - 1));
+            }
+        }
+        let factor = |u: u64| {
+            let x = self.coord(b + u);
+            if (i >> u) & 1 == 1 { x } else { E::ONE ^ x }
+        };
+        let v = (1..n).fold(if n == 0 { E::ONE } else { factor(0) }, |v, u| v * factor(u));
+        self.push(v)
     }
     /// The product of `x[b + u]` over the set bits `u < n` of `i`.
     fn mono(&mut self, b: u64, n: u64, i: u64) -> u64 {
@@ -352,6 +370,8 @@ impl Code {
         arena.vals.extend([E::ZERO, E::ONE]);
         arena.eq.clear();
         arena.eq.resize(arena.coords * (EQ_BITS as usize + 1), NONE);
+        arena.eq_reads.clear();
+        arena.eq_reads.resize(arena.coords * (EQ_BITS as usize + 1), 0);
         arena.mono.clear();
         arena.mono.resize(arena.coords * (MONO_BITS as usize + 1), NONE);
         arena.xfrob.clear();
