@@ -652,6 +652,7 @@ pub fn final_claim<V: Val>(weights: &[BinExt], products: Vec<V>) -> V {
     products.into_iter().zip(weights).fold(V::from(BinExt::ZERO), |acc, (p, &w)| acc + p * w)
 }
 
+mod fold;
 mod rows;
 
 #[cfg(test)]
