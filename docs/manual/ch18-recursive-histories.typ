@@ -400,7 +400,7 @@ cargo test --offline --locked -j2 -p panzk-zkvm --lib -- \
 DWW_IVC_BLOCKS=8 cargo test --offline --locked -j2 -p panzk-zkvm --lib -- \
   --ignored --exact "${scope}::independent_processes" \
   --test-threads=1 --nocapture
-scripts/check-transition-sheetpan
+(cd docs && lake build WorkshopNotes)
 ```
 
 Compare the final state and the six verifier refusals. Timings and raw

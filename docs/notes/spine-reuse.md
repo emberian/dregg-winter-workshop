@@ -25,8 +25,9 @@ certificate format and checker unchanged.
 
 ## Two exports in one environment
 
-Run `DSIG_THREADS=2 scripts/check-spine-cert --compiler` with warm Lean
-dependencies. The [replay](../../panzk/lean/tests/SpineReuse.lean) imports
+Run `lake env lean -M 8000 tests/SpineReuse.lean` from `panzk/lean` once
+`PanZk` and the emitter's olean are built (see [Lean judgments](lean-judgments.md#replay)).
+The [replay](../../panzk/lean/tests/SpineReuse.lean) imports
 the [upgrade emitter](../../panzk/lean/ZkLeanUpgradeEmit.lean), reuses its
 interface, private declarations and certificate generator, and checks both
 strong-floor exports with no reflection cuts. It compares the actual

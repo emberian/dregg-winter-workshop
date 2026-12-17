@@ -1,7 +1,6 @@
 //! Local, content-addressed release DAG. A release is an immutable snapshot
 //! of closed theorem artifacts, with zero, one or two parent releases.
 //! An admission list is supplied independently by the consuming application.
-//! Run scripts/check-proof-repository for the multi-process demonstration.
 #[path = "repository/da.rs"]
 mod da;
 #[path = "repository/identity.rs"]

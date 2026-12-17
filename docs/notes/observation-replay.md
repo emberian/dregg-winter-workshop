@@ -14,28 +14,28 @@ the workshop root run
 
 ```sh
 export DSIG_THREADS=2 LEAN_NUM_THREADS=2
-cargo build --offline --locked -j2 --profile test -p panzk-zkvm --example hol_library
+cargo build --locked -j2 --profile test -p panzk-zkvm --example hol_library
 out=$(mktemp -d)
-scripts/check-observation-set --save "$out/ten"
-scripts/check-observation-set --packet "$out/ten"
+tool=target/debug/examples/hol_library
+article="$HOME/dev/opentheory/data/theories/natural-prime-thm/natural-prime-thm.art"
+(cd "$(mktemp -d)" && "$tool" --pack-env 0 9,0,1,2,3,4,5,6,7,8,9,0 "$out/ten" "$article")
+(cd "$(mktemp -d)" && "$tool" --check-env 0 1,9,8,7,6,5,4,3,2,1,0,1 "$out/ten" "$article")
 ```
 
-The [runner](../../scripts/check-observation-set) starts the issuer and
-receiver in separate directories. It removes the temporary issuer
-directory before the receiver starts. The receiver uses its own article,
-export and index list. One JSON object reports aggregate byte counts,
-the packet hash and refusal checks. Pass `--all` to both commands for
-the full environment of the first export. The script is specific to the
-public prime article and its current 13-read entry. A changed wire layout
-must update its independent byte accounting.
+Issuer and receiver run in separate fresh directories; the receiver
+uses its own article, export and index list, in a different order with
+repeats. The receiver API's framing and coverage rules (exact group
+coverage, truncation, trailing bytes, reordered groups, a damaged proof
+byte, a detached group) are cargo tests in
+[requests.rs](../../panzk/crates/panzk-zkvm/src/word_ivc/arena/requests.rs):
+`partition_requires_exact_coverage` and the ignored
+`mixed_arity_and_policy`.
 
 To choose the requests directly, use zero-based indices. The example
 below checks a different order and repeated request against the same
 packet. `--plan-env` stops after key registration.
 
 ```sh
-tool=target/debug/examples/hol_library
-article="$HOME/dev/opentheory/data/theories/natural-prime-thm/natural-prime-thm.art"
 "$tool" --plan-env 0 all "$article"
 "$tool" --pack-env 0 7,3,1,1 "$out/three" "$article"
 "$tool" --check-env 0 1,3,7,3 "$out/three" "$article"

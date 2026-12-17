@@ -65,8 +65,8 @@ that hypothesis for arbitrary inputs. A receipt remains specific to its key.
 For soundness alone, a forward simulation suffices. Under the existing
 lowering, fixed-log and count assumptions, `application_sound` derives
 a run of exactly `rounds * steps` or retains the explicit collision and
-bad-opening alternatives. Run `scripts/check-transition-sheetpan` to
-check the entire dependency path with warm prerequisites.
+bad-opening alternatives. `lake build WorkshopNotes` in `docs/` checks
+the entire dependency path.
 
 ## Cost of moving evidence
 
@@ -129,10 +129,9 @@ Run under the workspace build lock with two workers.
 
 ```sh
 export DSIG_THREADS=2 CARGO_BUILD_JOBS=2
-scripts/check-transition-sheetpan
+(cd docs && lake build WorkshopNotes)
 cargo run --offline --locked -j2 --profile test -p panzk-zkvm --example profile_transition_replay
-scripts/check-recursive-transition --lanes 64
-scripts/check-recursive-transition --lanes 1 --program store
+cargo test --locked -j2 -p dsig-sheetpan --test cycle -- mixer_cycle_from_anchored_tip --test-threads=1
 cargo test --offline --locked -j2 -p dsig-sheetpan --test transition -- --test-threads=1
 target/debug/examples/recursive_transition dsig-v2/crates/dsig-sheetpan/descriptors/transition_permutation.wprg 16 capacity
 ```
@@ -192,8 +191,9 @@ node's checkpoint, consensus, nullifier, vault and Lair decisions remain
 separate. This stream grants no permission to spend or change those facts.
 
 ```sh
-cargo build --offline --locked -j2 --profile test -p panzk-zkvm --bin panzk-spined
-scripts/check-recursive-transition --spined "$PWD/target/debug/panzk-spined"
+# DIR holds 3-0.ssp and 3-1.ssp: two three-lane mixer blocks from the recursive_transition example.
+DWW_SPINED_MIXER_DIR=DIR cargo test --locked -j2 -p panzk-zkvm --lib -- \
+  spined::transition::tests::transition_tip_replays_across_snapshot_and_retry --test-threads=1
 ```
 
 For the wire protocol see [spined.rs](../../panzk/crates/panzk-zkvm/src/spined.rs).

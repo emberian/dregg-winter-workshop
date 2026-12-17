@@ -6,8 +6,8 @@ opening at 30 bit variables and can produce another opening at 30, with
 It concerns the PCS suffix alone. The complete parent still needs an
 authenticated bank query, child prefix checks and state continuity.
 
-Use [the profiler](../../scripts/profile-recursive-shape) to price an
-execution from the compiled book and a count-only log. It reconstructs
+Use [the profiler](../../panzk/crates/panzk-zkvm/examples/profile_recursive_shape.rs) to price an
+execution from the compiled book and the counts of a count-only log. It reconstructs
 the actual SemVM tiled layout, walks the native verifier's coprocessor
 schedule for every mask count, then asks the slab to place the pieces in
 a uniform plan. No proof or witness data goes into the profiler.
@@ -145,7 +145,8 @@ D=$(mktemp -d /tmp/fp-shape.XXXXXXXX)
 panzk/lean/PanZk/Zkvm/FpPcsEmit.sh "$D"
 "$D/emit-fp-pcs" "$D" 25 187
 "$D/emit-fp-pcs" "$D" 30 186
-scripts/profile-recursive-shape --books "$D" --envelope
+P=target/debug/examples/profile_recursive_shape
+"$P" "$D/q30.sembook" - envelope - - -
 
 run_shape_step() {
   cargo test --offline --locked -j2 -p panzk-zkvm --lib -- append_in_new_process --ignored --nocapture --test-threads=1
@@ -155,21 +156,22 @@ mv "$D/root.next" "$D/root"
 DWW_FP_PCS_DIR="$D" DWW_FP_PCS_BITS=25 DWW_FP_PCS_PROVE=1 \
   DWW_FP_PCS_NEST=3 DWW_FP_PCS_CAPS=1 DREGG_APPEND_PATH="$D/root" \
   DREGG_APPEND_STEP=2 run_shape_step >"$D/chain.log" 2>&1
-scripts/profile-recursive-shape "$D/chain.log" --input 25
+# From the child PCS shape [_, 25, ..] line and the following "bank-aware child PCS Ok,
+# arena=A lanes=[C]", "opening verifier post-execution words=W" and "live committed
+# words=L" lines of chain.log (W replaces A when present; C without spaces):
+"$P" "$D/q25.sembook" "$W" "$C" "$L" - -
 ```
 
-Use `--envelope` for the forced upper shape. For ordinary uncapped logs
-the tool uses actual activation counts and their natural rounded classes.
+The envelope form prices the forced upper shape. For ordinary uncapped logs
+the profiler uses actual activation counts and their natural rounded classes.
 For example, repeat step two with a fresh output path, the same bootstrap
 and `DWW_FP_PCS_NEST=1`, without the caps flag. The last pass executes
 without proving. Compare using the ordinary log and the emitted books:
 
 ```sh
-scripts/profile-recursive-shape "$D/ordinary.log" --input 30 \
-    --arena-cap 327680 --bank-cap 12800
+"$P" "$D/q30.sembook" "$W" "$C" "$L" 12800 327680
 ```
 
-The script also accepts `--binary PATH` for the already built
-`profile_recursive_shape` Rust example. When the log directory differs
-from the emitted books, supply `--books DIR`. The trace-specific runs
-check the reported data total and reject inconsistent layout inputs.
+with W, C and L read from the q30 lines of the ordinary log as above. Composed
+verifier logs ("COMPOSED status=Ok," or "inline PCS") use
+`fixed_point_semvm_verifier.sembook` or `fp_with_leaf.sembook` and `-` for L.

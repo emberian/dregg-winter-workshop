@@ -136,7 +136,7 @@ export DWW_WRAP_FIBERS="$RUN/receiver/fold.fibers"
 export DWW_WRAP_STATE="$RUN/receiver/fold.state"
 export DWW_WRAP_CLAIM="$RUN/receiver/fold.claim"
 cargo test --offline --locked -j2 -p dsig-sheetpan --lib -- transition::join::wrap:: joint_matches_dense_transcript packed_digit_is --include-ignored --test-threads=1
-scripts/check-transition-sheetpan
+(cd docs && lake build WorkshopNotes)
 ```
 
 The [cold runner](../../scripts/check-compact-join) stages the converter

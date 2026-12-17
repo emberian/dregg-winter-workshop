@@ -10,8 +10,8 @@ exceptional outcomes from the underlying IVC extraction theorem. It uses
 a fixed-log `ScopedSheetpan.ReceiptLowering` and assumes the caller
 authenticates the genesis and terminal chain states.
 
-Run `scripts/check-transition-sheetpan` from the workshop root. It uses
-the PanZk toolchain, a temporary import path and warm Lean dependencies.
+Build it with `lake build WorkshopNotes` in `docs/`, which also builds
+the Dsig and PanZk modules it imports.
 
 The pins match the counter projection in `dsig-sheetpan/src/counter.rs`.
 The proof starts at the decoded nullifiers. Linking Rust's step VK,

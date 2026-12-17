@@ -177,7 +177,7 @@ for i in 0 1 2 3 4 5 6 7; do
 done
 wc -c "$out"/one* "$out/all"
 cargo test --offline --locked -j2 -p panzk-zkvm --lib word_ivc::arena::projection -- --include-ignored --test-threads=1
-scripts/check-transition-sheetpan
+(cd docs && lake build WorkshopNotes)
 ```
 
 ## What to generalize next

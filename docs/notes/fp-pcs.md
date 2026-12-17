@@ -53,12 +53,17 @@ exercises the opening, transcript and frontier obligations below. It
 does not replace the original upgrade gate's full certificate check.
 
 Use the emitter and test executable from the reproduction instructions
-below. The runner creates independent producer, wrapper and receiver
-processes and prints the location of the receipts and their logs.
+below. Producer, wrapper and receiver are independent processes; the
+receiver sees only the book and the parent, copied to a cold directory.
 
 ```sh
 "$D/emit-fp-pcs" --upgrade "$D/upgrade"
-scripts/check-recursive-guest --upgrade "$D/upgrade" "$TEST_BINARY"
+W="$D/upgrade-run"; mkdir -p "$W/cold"; cp "$D/upgrade/fp_with_leaf.sembook" "$W/cold/"
+t() { "$TEST_BINARY" --ignored --exact "fixed_point_recursion::upgrade::$1" --nocapture --test-threads=1; }
+DWW_UPGRADE_DIR="$W" t produce
+DWW_UPGRADE_DIR="$W" DWW_FP_PCS_INLINE="$D/upgrade" t wrap   # prints guest_openings=1
+cp "$W/upgrade.fp" "$W/cold/"
+DWW_UPGRADE_DIR="$W/cold" DWW_FP_PCS_INLINE="$W/cold" t reopen
 ```
 
 ## Two independently issued HOL certificates
@@ -111,24 +116,28 @@ and discharging the two projections into a single HOL formula. The two
 experiments use different claims, profiles and disclosure policies.
 
 After building the test executable and emitter below, use a fresh directory.
-Only producers need the article. The harness puts the book and parent in
-a separate directory for the cold check.
+Only producers need the article. The book and parent go in a separate
+directory for the cold check.
 
 ```sh
 article="$HOME/dev/opentheory/data/theories/natural-prime-thm/natural-prime-thm.art"
 "$D/emit-fp-pcs" --hol-pair "$D/pair"
-cargo build --offline --locked -j2 --profile test -p panzk-zkvm --no-default-features --example hol_library
-scripts/check-recursive-guest "$D/pair" "$TEST_BINARY" --hol-pair "$D/pair" \
-  --hol-producer target/debug/examples/hol_library --article "$article"
+cargo build --locked -j2 --profile test -p panzk-zkvm --no-default-features --example hol_library
+W="$D/pair-run"; mkdir -p "$W/cold"; cp "$D/pair/fp_with_leaf.sembook" "$W/cold/"
+for b in 2026 2033; do
+  /usr/bin/time -l target/debug/examples/hol_library --prime-at-least $b --guest "$W/$b.zolean" "$article"
+done
+t() { /usr/bin/time -l "$TEST_BINARY" --ignored --exact "fixed_point_recursion::hol_pair::$1" --nocapture --test-threads=1; }
+DWW_HOL_DIR="$W" DWW_FP_PCS_INLINE="$D/pair" t wrap   # prints guest_openings=2
+cp "$W/pair.fp" "$W/cold/"
+DWW_HOL_DIR="$W/cold" DWW_FP_PCS_INLINE="$W/cold" t reopen
 ```
 
-On Linux and macOS the harness records each fresh process in
-`rss.jsonl` next to the logs. Report peak resident bytes for
-`produce-2026`, `produce-2033`, `wrap` and `reopen` separately.
-These are per-process high-water marks including setup. The earlier
-timing table has no RSS sample. To reuse existing certificates, leave
-off the producer and article arguments. Only the last two phases will
-then be measured.
+Report peak resident bytes for the two producers, `wrap` and `reopen`
+separately (`time -v` on Linux). These are per-process high-water marks
+including setup. The earlier timing table has no RSS sample. To reuse
+existing certificates, copy `2026.zolean` and `2033.zolean` into `$W`
+instead of producing them.
 
 ## What changed in the bank
 
@@ -285,25 +294,34 @@ region's ordinary lane class.
 
 Use the compiled test executable printed by Cargo. The emitter writes a
 single registered book and per-width transcript and query plans. Keep the
-book fixed across steps. The harness creates a new directory for its logs,
-receipts and a cold copy of the book. It checks one fresh verifier per step
-and requires the default registry to reject the last experimental receipt.
+book fixed across steps. Each append and each check is a fresh process;
+the checker reads a cold copy of the book, and the default registry must
+reject the last experimental receipt.
 
 ```sh
 export DSIG_THREADS=2 LEAN_NUM_THREADS=2
 D=$(mktemp -d /tmp/fp-guest.XXXXXXXX)
 panzk/lean/PanZk/Zkvm/FpPcsEmit.sh "$D"
 "$D/emit-fp-pcs" --inline "$D" 20 190 28/187 31/186 32/186
-cargo test --offline --locked -j2 -p panzk-zkvm --no-default-features --lib --no-run \
-  --message-format=json > "$D/build.jsonl"
-TEST_BINARY=$(python3 -c 'import json,sys
-print(next(x["executable"] for x in map(json.loads,sys.stdin)
-    if x.get("executable") and x["target"]["name"]=="panzk_zkvm" and x["profile"]["test"]))' < "$D/build.jsonl")
-scripts/check-recursive-guest "$D" "$TEST_BINARY" --steps 5
+cargo test --locked -j2 -p panzk-zkvm --no-default-features --lib --no-run
+TEST_BINARY=...   # the "unittests src/lib.rs" executable printed above
+mkdir "$D/cold"; cp "$D/fp_with_leaf.sembook" "$D/cold/"
+t() { "$TEST_BINARY" --ignored --exact "$1" --nocapture --test-threads=1; }
+for n in 1 2 3 4 5; do
+  DREGG_APPEND_PATH="$D/root" DREGG_APPEND_STEP=$n DWW_FP_PCS_INLINE="$D" \
+    t fixed_point_wire::chain_tests::append_in_new_process > "$D/step$n.log" 2>&1
+  mv "$D/root.next" "$D/root"
+  DWW_FP_PCS_RECEIPT="$D/root" DWW_FP_PCS_INLINE="$D/cold" DWW_FP_PCS_STEPS=$n \
+    t sem_vm::query_tests::fp_pcs::reopen_inline_counter_receipt
+done
+DWW_FP_PCS_RECEIPT="$D/root" DWW_FP_PCS_STEPS=5 \
+  t sem_vm::query_tests::fp_pcs::reopen_inline_counter_receipt
 ```
 
-Use [the shape profiler](../../scripts/profile-recursive-shape) on each
-step log with `--books "$D"` to price the active regions and next bank.
+Each step log prints `fp children=N host_openings=0 guest_openings=N`
+(N = 1 at the first step, 2 after) and the receipt size. Use
+[the shape profiler](../../panzk/crates/panzk-zkvm/examples/profile_recursive_shape.rs)
+on each step log (see [recursive shape](recursive-shape.md)) to price the active regions and next bank.
 The registry, query schedule and protocol profile must be chosen by the
 verifier independently of the receipt.
 

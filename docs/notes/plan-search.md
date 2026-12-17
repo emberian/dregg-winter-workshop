@@ -30,8 +30,8 @@ Neither side alone could recover either published proof.
 ## Reproduce
 
 Build the existing examples with the repository's normal resource controls.
-Set WORK to the output directory of [check-proof-repository](../../scripts/check-proof-repository),
-HEAD to its printed release ID, and P to the original input directory.
+Set WORK to a checkout built with the [repository CLI](proof-repository.md#reproduce),
+HEAD to its release ID, and P to the original input directory.
 
 ```sh
 export DSIG_THREADS=2
