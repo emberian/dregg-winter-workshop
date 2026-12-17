@@ -19,6 +19,7 @@ the runtime's transaction context, through the general `records_at`.
 
 namespace SolanaLift.Refine
 open Trjitt Trjitt.Sbpf Trjitt.Decompile SolanaLift SolanaLift.Checked
+open PanZk.Zkvm.WordCompile PanZk.Zkvm.CycleSound
 
 set_option autoImplicit false
 
@@ -215,5 +216,152 @@ theorem checked_input (cfg : Svm.SerializeCfg) (hc : cfg.vasAdjust = false) {t :
     simp only [legacyPreLen, call.fresh i hi]
     rw [show (instr.accounts.getD i default).indexInTxn = idxOf instr i from rfl, call.hacc i hi]
     rfl
+
+/-! ## The instruction -/
+
+/-- The account rules the read-back applies to an owner `TransferChecked`:
+    source and destination are writable, the invoked program is the SPL Token
+    program (the circuit's rows fix the three token accounts' owners to its id:
+    `checked_owners`), the transaction's data-growth total is within its
+    limit, and the authority's lamports fit a word.
+
+    Discharged by: the transaction (writable flags, program id), the
+    runtime's growth accounting, and the bank's account invariants. -/
+structure CheckedRules (t : Svm.TxnCtx) (instr : Svm.InstrInfo) (pk : Svm.Pubkey)
+    (acc : Nat → Svm.Account) : Prop where
+  writable₀ : (instr.accounts.getD 0 default).isWritable = true
+  writable₂ : (instr.accounts.getD 2 default).isWritable = true
+  program : pk = Svm.Pubkey.tokenProgram
+  growth : t.resizeDelta ≤ Svm.maxAccountDataAllocsPerTxn
+  authLamports : (acc 3).lamports < 2 ^ 64
+
+/-- **The token program owns the source, the mint and the destination.** -/
+theorem checked_owners {s x tt : List Word} (rel : Relation checkedStep checkedPorts s x tt)
+    {acc : Nat → Svm.Account} {key : Nat → Svm.Pubkey}
+    (src : AccountWords (key 0) (acc 0) (checkedView s x) srcW)
+    (mint : MintWords (key 1) (acc 1) (checkedView s x) mintW)
+    (dst : AccountWords (key 2) (acc 2) (checkedView s x) dstW) :
+    (acc 0).owner = Svm.Pubkey.tokenProgram ∧ (acc 1).owner = Svm.Pubkey.tokenProgram ∧
+      (acc 2).owner = Svm.Pubkey.tokenProgram := by
+  refine ⟨pubkey_of_words fun i hi => ?_, pubkey_of_words fun i hi => ?_,
+    pubkey_of_words fun i hi => ?_⟩ <;> apply UInt64.eq_of_toBitVec_eq
+  · rw [src.owner i hi, ← programWord_token i hi, ← (checked_relation_program rel i hi).1]; rfl
+  · rw [mint.owner i hi, ← programWord_token i hi, ← (checked_relation_program rel i hi).2.1]; rfl
+  · rw [dst.owner i hi, ← programWord_token i hi, ← (checked_relation_program rel i hi).2.2]; rfl
+
+set_option maxHeartbeats 2000000 in
+/-- **A step of the TransferChecked circuit is `Svm.bpfExecute` of the
+    instruction.** For a step `(s, x, tt)` of the registered TransferChecked
+    relation, a runtime certificate of the program and the TransferChecked
+    path's certificate, and an owner `TransferChecked` whose source, mint and
+    destination are the images of `s`: `Svm.bpfExecute` succeeds, charges the
+    heap cost and 105 compute units, and returns the transaction's accounts
+    written back from a buffer that holds the images of `tt`. -/
+theorem checked_bpfExecute {s x tt : List Word} (rel : Relation checkedStep checkedPorts s x tt)
+    (invoke : Svm.Invoker) (env : Svm.ExecEnv) {elf : ByteArray}
+    (rc : RuntimeCertificate env.features elf) (tc : SplToken.CheckedCertificate elf)
+    {t : Svm.TxnCtx} {instr : Svm.InstrInfo} {pk : Svm.Pubkey} {acc : Nat → Svm.Account}
+    {key : Nat → Svm.Pubkey} {n : UInt64} (prog : t.programKey? instr = some pk)
+    (call : CheckedCall t instr acc key (checkedView s x) n)
+    (src : AccountWords (key 0) (acc 0) (checkedView s x) srcW)
+    (mint : MintWords (key 1) (acc 1) (checkedView s x) mintW)
+    (dst : AccountWords (key 2) (acc 2) (checkedView s x) dstW)
+    (rules : CheckedRules t instr pk acc) (cu : Nat) (hcu : cu < 2 ^ 63)
+    (heap : 32768 ≤ env.heapSize) (heapMax : env.heapSize ≤ Svm.heapMax)
+    (budget : Svm.heapCost env.heapSize + 105 ≤ cu) :
+    ∃ B' : ByteArray,
+      Svm.bpfExecute invoke env t instr cu ⟨rc.loaded, rc.loaded.toProgram env.features⟩ false =
+        ⟨writeBack t instr B' acc instr.accounts.size, cu - Svm.heapCost env.heapSize - 105, .ok ()⟩ ∧
+      CheckedInputs n B' tt x ∧
+      ∀ i, i < instr.accounts.size →
+        (recordData B' (recOff acc i) (acc i).data.size).size = (acc i).data.size := by
+  have hvas : (Svm.SerializeCfg.ofFeatures env.features).vasAdjust = false := rc.progRel.vas
+  obtain ⟨sr, ok, input, regions, layout, small, R, pre⟩ :=
+    checked_input (Svm.SerializeCfg.ofFeatures env.features) hvas prog call src mint dst
+  have count := call.count
+  have cost₀ : (105 : Int64).toInt ≤
+      (Int64.ofInt ((cu - Svm.heapCost env.heapSize : Nat) : Int)).toInt := by
+    rw [Int64.toInt_ofInt, Int.bmod_eq_of_le (by simp [Int64.size])
+      (by simp [Int64.size]; omega)]
+    simp; omega
+  obtain ⟨hi, hp⟩ := rc.checked tc
+  let B' := write64 (write64 sr.buffer 160 (U (checkedView tt x 9))) 21088 (U (checkedView tt x 61))
+  have run : ∀ r2 : UInt64, ∃ out : VmState, ∃ F : Nat, runFuel rc.prog defaultSyscallHandler F
+        (MainnetBench.scenarioVm rc.image rc.prog sr.buffer
+          (Int64.ofInt ((cu - Svm.heapCost env.heapSize : Nat) : Int)) r2) = .halt .ok out ∧
+      out.getReg 0 = 0 ∧
+      out.cu = Int64.ofInt ((cu - Svm.heapCost env.heapSize : Nat) : Int) - OfNat.ofNat 105 ∧
+      out.mem.input.data = B' := by
+    intro r2
+    obtain ⟨out, run, r0, left, stores, -, -⟩ :=
+      checked_relation_executes rel tc layout defaultSyscallHandler
+        (Int64.ofInt ((cu - Svm.heapCost env.heapSize : Nat) : Int)) 0 cost₀ r2
+    rw [hi, hp] at run
+    exact ⟨out, _, run, r0, left, stores⟩
+  obtain ⟨out₀, -, -, -, stores, post, -⟩ :=
+    checked_relation_executes rel tc layout defaultSyscallHandler
+      (Int64.ofInt ((cu - Svm.heapCost env.heapSize : Nat) : Int)) 0 cost₀ 0
+  -- Offsets and facts about the four accounts.
+  have o₁ : recOff acc 1 = 10512 := by
+    show 8 + (Layout.aligned (acc 0).data.size + 10336) = 10512
+    rw [src.size]; rfl
+  have o₂ : recOff acc 2 = 20936 := by
+    rw [show recOff acc 2 = recOff acc 1 + (Layout.aligned (acc 1).data.size + 10336) from rfl, o₁,
+      mint.size]; rfl
+  have o₃ : recOff acc 3 = 31440 := by
+    rw [show recOff acc 3 = recOff acc 2 + (Layout.aligned (acc 2).data.size + 10336) from rfl, o₂,
+      dst.size]; rfl
+  have below : ∀ i, i < instr.accounts.size → i = 0 ∨ i = 1 ∨ i = 2 ∨ i = 3 := fun i hi => by omega
+  have authSize := call.authSize
+  unfold Svm.maxPermittedDataLength at authSize
+  obtain ⟨own₀, -, own₂⟩ := checked_owners rel src mint dst
+  have size' : B'.size = sr.buffer.size := by
+    show (write64 (write64 sr.buffer 160 _) 21088 _).size = _
+    rw [write64_size, write64_size]
+  -- A record's data outside both stores is kept.
+  have kept : ∀ i, i < instr.accounts.size → (recOff acc i + 88 + (acc i).data.size ≤ 160 ∨
+        168 ≤ recOff acc i + 88) → (recOff acc i + 88 + (acc i).data.size ≤ 21088 ∨
+        21096 ≤ recOff acc i + 88) →
+      recordData B' (recOff acc i) (acc i).data.size = (acc i).data := by
+    intro i hi d₁ d₂
+    have seg := ((R i hi).dataSeg.frame size' fun j hj => get_after _ _ _ _ (by omega) (by omega))
+    exact seg.extract
+  have back := deserialize_frame (Svm.SerializeCfg.ofFeatures env.features) hvas t instr sr.preLens
+    sr.buffer B' acc prog rules.growth call.fresh call.hacc pre (fun i hi => ⟨_, _, R i hi⟩)
+    (fun i hi => by
+      rcases below i hi with rfl | rfl | rfl | rfl
+      · rw [src.lamports]; exact (checkedView s x srcW).isLt
+      · rw [mint.lamports]; exact (checkedView s x mintW).isLt
+      · rw [dst.lamports]; exact (checkedView s x dstW).isLt
+      · exact rules.authLamports)
+    (fun i hi => by
+      unfold Svm.maxPermittedDataLength
+      rcases below i hi with rfl | rfl | rfl | rfl
+      · rw [src.size]; decide
+      · rw [mint.size]; decide
+      · rw [dst.size]; decide
+      · exact authSize)
+    size'
+    (fun j hj => by
+      have h₀ := hj 0 (by omega)
+      have h₂ := hj 2 (by omega)
+      rw [show recOff acc 0 = 8 from rfl, src.size] at h₀
+      rw [o₂, dst.size] at h₂
+      exact get_after _ _ _ _ (by omega) (by omega))
+    (fun i hi => by
+      rcases below i hi with rfl | rfl | rfl | rfl
+      · exact .inl ⟨rules.writable₀, own₀.trans rules.program.symm⟩
+      · exact .inr (kept 1 hi (by rw [o₁]; omega) (by rw [o₁, mint.size]; omega))
+      · exact .inl ⟨rules.writable₂, own₂.trans rules.program.symm⟩
+      · exact .inr (kept 3 hi (by rw [o₃]; omega) (by rw [o₃]; omega)))
+  have post' : CheckedInputs n B' tt x := by
+    show CheckedInputs n (write64 (write64 sr.buffer 160 _) 21088 _) tt x
+    rw [← stores]; exact post
+  refine ⟨B', bpfExecute_of_run invoke env rc ok input regions small cu 105 hcu heap heapMax budget
+    size' run back, post', fun i hi => ?_⟩
+  have fits := (R i hi).fits
+  unfold recordData
+  rw [ByteArray.size_extract, size', show recOff acc i + Svm.AlignedRecord.dataOff = recOff acc i + 88 from rfl]
+  omega
 
 end SolanaLift.Refine
