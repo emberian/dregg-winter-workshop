@@ -66,6 +66,29 @@ theorem bitsVal_testBit {input : Nat → Fin q} : ∀ {l : List Nat}, Bits input
       obtain ⟨j, rfl⟩ : ∃ j, i = j + 1 := ⟨i - 1, by omega⟩
       simp
 
+/-! ## Packed pins -/
+
+/-- `Σ_t 2^t input(l_t)` computed in the field: what the sidecar's linear claim pins a chunk of
+public slots to (`dsig-circle-p256/src/sidecar.rs`, chunks of 128 public bits). -/
+def packField (input : Nat → Fin q) : List Nat → Fin q
+  | [] => 0
+  | s :: ss => input s + 2 * packField input ss
+
+theorem packField_val (input : Nat → Fin q) : ∀ l : List Nat, (packField input l).val = bitsVal input l % q
+  | [] => by simp [packField, bitsVal]
+  | s :: ss => by
+    rw [packField, bitsVal, Fin.val_add, Fin.val_mul, packField_val input ss,
+      show (2 : Fin q).val = 2 % q from rfl]
+    conv => rhs; rw [Nat.add_mod, Nat.mul_mod]
+    rw [Nat.mod_eq_of_lt (input s).isLt]
+
+/-- **A packed pin pins the bits.** When the slots hold bits and the field is larger than
+`2^|l|`, the field value `Σ 2^t input(l_t)` having value `c` makes the integer they hold `c`. -/
+theorem bitsVal_of_packField {input : Nat → Fin q} {l : List Nat} (hb : Bits input l)
+    (hq : 2 ^ l.length ≤ q) {c : Nat} (h : (packField input l).val = c) : bitsVal input l = c := by
+  rw [packField_val, Nat.mod_eq_of_lt (Nat.lt_of_lt_of_le (bitsVal_lt hb) hq)] at h
+  exact h
+
 /-! ## Linear sums of bit slots -/
 
 theorem ofNat_add' (a b : Nat) : Fin.ofNat q (a + b) = Fin.ofNat q a + Fin.ofNat q b := by
