@@ -94,4 +94,308 @@ theorem tTab_val (x : Nat → BinExt320) (pow64 : List Nat) (α : BinExt320) (b 
 
 #assert_std_axioms linVal_esum gfE_eq y_eq sTab_val tTab_val
 
+/-! ## The Frobenius region -/
+
+theorem npow_mulE (a : BinExt320) (m : Nat) : ∀ n, npow a (m * n) = npow (npow a m) n
+  | 0 => rfl
+  | n + 1 => by rw [Nat.mul_succ, npow_add, npow_mulE a m n, Dsig.BinField.npow_succ' (npow a m) n]
+
+/-- `x_a^(2^f)` as one term. -/
+theorem linVal_frob1 (x : Nat → BinExt320) (a f : Nat) :
+    linVal x 0 [(a, f, (1 : BinExt320))] = npow (x a) (2 ^ f) := by
+  show CommRingOps.add CommRingOps.zero (CommRingOps.mul CommRingOps.one (frob f (x a))) = _
+  rw [LawfulCommRing.one_mul, LawfulCommRing.zero_add, PanZk.Zkvm.BinExtRecursion.frob_eq_npow]
+
+/-- **Linear combinations over a list**: their values are `linVal` of their terms. -/
+theorem tri_mapLin (E : Env) (R : Nat → Nat → Prop) (hR : Mono R) (c : BinExt320)
+    (f : Nat → List (Nat × Nat × BinExt320)) (hops : ∀ n e, R n e → ∀ a, ∀ t ∈ f a, t.1 < e) :
+    ∀ l : List Nat, Tri E R (l.mapM fun a => SP.extLinC c (f a))
+      (fun xs n e => R n e ∧ xs.length = l.length ∧ (∀ y ∈ xs, y < e) ∧
+        ∀ k (hk : k < l.length), E.x (xs.getD k 0) = linVal E.x c (f l[k]))
+  | [] => tri_ret E [] fun _ _ h => ⟨h, rfl, fun _ hy => absurd hy List.not_mem_nil,
+      fun _ hk => absurd hk (Nat.not_lt_zero _)⟩
+  | a :: l => by
+    rw [List.mapM_cons]
+    refine tri_bind E (tri_extLinC E R c (f a)) fun x => ?_
+    let R' : Nat → Nat → Prop := fun n e => R n e ∧ x < e ∧ E.x x = linVal E.x c (f a)
+    have hR' : Mono R' := fun n e n' e' hn he ⟨h1, h2, h3⟩ => ⟨hR n e n' e' hn he h1, by omega, h3⟩
+    refine tri_bind E (tri_conseq E (tri_mapLin E R' hR' c f (fun n e h => hops n e h.1) l)
+      (fun n e ⟨hRn, he, hx⟩ => ⟨hR n x n e (Nat.le_refl _) (by omega) hRn, by omega,
+        hx fun t ht => hops n x hRn a t ht⟩) fun _ _ _ h => h) fun xs => ?_
+    refine tri_ret E _ fun n e ⟨⟨hRn, hx, hxv⟩, hl, hxs, hk⟩ => ⟨hRn, by simp [hl], fun y hy => ?_, fun k hk' => ?_⟩
+    · rcases List.mem_cons.mp hy with rfl | hy
+      · exact hx
+      · exact hxs y hy
+    · cases k with
+      | zero => exact hxv
+      | succ k => exact hk k (by simp at hk'; omega)
+
+/-- **`frobTabs`**: on the powers `α^u` (`u < 64`) and `α^(64 v)` (`v < 5`), the tables `sT α a`
+and `tT α b`. -/
+theorem tri_frobTabs (E : Env) (R : Nat → Nat → Prop) (hR : Mono R) (pows pow64 : List Nat) (α : BinExt320)
+    (hops : ∀ n e, R n e → (∀ u < 64, pows.getD u 0 < e) ∧ ∀ v < 5, pow64.getD v 0 < e)
+    (hp : ∀ n e, R n e → ∀ u < 64, E.x (pows.getD u 0) = npow α u)
+    (hq : ∀ n e, R n e → ∀ v < 5, E.x (pow64.getD v 0) = npow α (64 * v)) :
+    Tri E R (frobTabs pows pow64) (fun st n e => R n e ∧ st.1.length = 64 ∧ st.2.length = 5 ∧
+      (∀ y ∈ st.1, y < e) ∧ (∀ y ∈ st.2, y < e) ∧ (∀ a < 64, E.x (st.1.getD a 0) = sT α a) ∧
+      ∀ b < 5, E.x (st.2.getD b 0) = tT α b) := by
+  unfold frobTabs
+  dsimp only
+  refine tri_bind E (tri_mapLin E R hR 0 _ (fun n e h a t ht => by
+    simp only [List.mem_map, List.mem_range] at ht
+    obtain ⟨u, hu, rfl⟩ := ht
+    exact (hops n e h).1 u hu) (List.range 64)) fun sTab => ?_
+  let R2 : Nat → Nat → Prop := fun n e => R n e ∧ sTab.length = 64 ∧ (∀ y ∈ sTab, y < e) ∧
+    ∀ a < 64, E.x (sTab.getD a 0) = sT α a
+  have hR2 : Mono R2 := fun n e n' e' hn he ⟨h1, h2, h3, h4⟩ =>
+    ⟨hR n e n' e' hn he h1, h2, fun y hy => by have := h3 y hy; omega, h4⟩
+  refine tri_bind E (tri_conseq E (tri_mapLin E R2 hR2 0 _ (fun n e h b t ht => by
+    simp only [List.mem_flatMap, List.mem_filterMap, List.mem_range] at ht
+    obtain ⟨v, hv, d, _, hd⟩ := ht
+    split at hd
+    · cases hd; exact (hops n e h.1).2 v hv
+    · cases hd) (List.range 5))
+    (fun n e ⟨hRn, hl, hs, hk⟩ => ⟨hRn, by simpa using hl, hs, fun a ha => by
+      rw [hk a (by simpa using ha), List.getElem_range]; exact sTab_val E.x pows α a (hp n e hRn)⟩) fun _ _ _ h => h)
+    fun tTab => ?_
+  refine tri_ret E _ fun n e ⟨⟨hRn, hl1, hs1, hk1⟩, hl, hs, hk⟩ => ⟨hRn, hl1, by simpa using hl, hs1, hs, hk1,
+    fun b hb => ?_⟩
+  rw [hk b (by simpa using hb), List.getElem_range]
+  exact tTab_val E.x pow64 α b (hq n e hRn)
+
+#assert_std_axioms npow_mulE linVal_frob1 tri_mapLin tri_frobTabs
+
+/-- The Frobenius region's program: `frobSrc`'s body (`frobSrc_eq`). -/
+def frobProg (fd : FdShape) (la : AdvLay) (ck : QpChecks) : SP Nat := do
+  let one ← SP.const 1#64
+  let z ← SP.const 0#64
+  let pFC ← SP.arg0
+  let alpha ← streamExt one fd.alpha
+  let oneE ← SP.extConst 1
+  let mut pows : List Nat := [oneE, alpha]
+  for _ in List.range 62 do
+    let x ← SP.extMul (pows.getD (pows.length - 1) 0) alpha
+    pows := pows ++ [x]
+  let a64 ← SP.extLinC 0 [(pows.getD 32 0, 1, 1)]
+  let a128 ← SP.extLinC 0 [(pows.getD 32 0, 2, 1)]
+  let a192 ← SP.extMul a128 a64
+  let a256 ← SP.extLinC 0 [(pows.getD 32 0, 3, 1)]
+  let (sTab, tTab) ← frobTabs pows [oneE, a64, a128, a192, a256]
+  let sb ← addC pFC la.sTab
+  let mut bads : List Nat := []
+  for a in List.range 64 do
+    let c ← addC sb (3 * a)
+    let bb ← valBad one c (sTab.getD a 0)
+    bads := bads ++ [bb]
+  let tb ← addC pFC la.tTab
+  for j in List.range 12 do
+    let c ← addC tb (3 * j)
+    let bb ← valBad one c (tTab.getD (j % 5) 0)
+    bads := bads ++ [bb]
+  let bad ← orAll bads
+  SP.trapIf (if ck.frob then bad else z)
+  return one
+
+theorem frobSrc_eq (rid : Nat) (fd : FdShape) (la : AdvLay) (ck : QpChecks) :
+    frobSrc rid fd la ck = SP.regionC rid "binpcs_frob" 1 0 (frobProg fd la ck) := rfl
+
+/-- The Frobenius tables in the advice from the codeword cell `p`: cell `sTab + 3 a` holds `sT α a`
+and cell `tTab + 3 j` holds `tT α (j mod 5)`. -/
+def FrobAt (heap : BitVec 64 → BitVec 64 × BitVec 64) (p : BitVec 64) (la : AdvLay) (α : BinExt320) : Prop :=
+  (∀ a < 64, advVal heap (p + BitVec.ofNat 64 la.sTab + BitVec.ofNat 64 (3 * a)) = sT α a) ∧
+  ∀ j < 12, advVal heap (p + BitVec.ofNat 64 la.tTab + BitVec.ofNat 64 (3 * j)) = tT α (j % 5)
+
+set_option maxHeartbeats 4000000 in
+/-- **The Frobenius region** (`frobProg`), on the codeword cell `E.w 0`: `FrobAt` at the coin
+`alpha`. -/
+theorem tri_frobProg (E : Env) (fd : FdShape) (la : AdvLay) :
+    Tri E (fun n _ => 2 ≤ n) (frobProg fd la {})
+      (fun _ _ _ => FrobAt E.heap (E.w 0) la (extW (heapStream E.heap 0#64) fd.alpha)) := by
+  let α := extW (heapStream E.heap 0#64) fd.alpha
+  unfold frobProg
+  refine tri_bind E (tri_const E _ 1#64) fun one => ?_
+  let B : Nat → Nat → Prop := fun n _ => 2 ≤ n ∧ one < n ∧ E.w one = 1#64
+  have hB : Mono B := fun _ _ _ _ h _ ⟨h1, h2, h3⟩ => ⟨by omega, by omega, h3⟩
+  refine tri_conseq E (P := B) ?_ (fun n e ⟨h2, hn, hw⟩ => ⟨by omega, by omega, hw⟩) fun _ _ _ h => h
+  refine tri_seq E (SpGrows.grows_const _) hB fun z => ?_
+  refine tri_pure_bind E ?_
+  refine tri_bind E (tri_streamExt1 E B hB one fd.alpha fun n e h => ⟨h.2.1, h.2.2⟩) fun alpha => ?_
+  refine tri_bind E (tri_extLinC E _ 1 []) fun oneE => ?_
+  let B2 : Nat → Nat → Prop := fun n e => B n e ∧ alpha < e ∧ E.x alpha = α ∧ oneE < e ∧ E.x oneE = npow α 0
+  have hB2 : Mono B2 := fun n e n' e' hn he ⟨h1, h2, h3, h4, h5⟩ => ⟨hB n e n' e' hn he h1, by omega, h3, by omega, h5⟩
+  -- the powers `α^u`
+  let I : Nat → List Nat → Nat → Nat → Prop := fun i pows n e => B2 n e ∧ pows.length = i + 2 ∧
+    (∀ y ∈ pows, y < e) ∧ ∀ u < i + 2, E.x (pows.getD u 0) = npow α u
+  have hI : ∀ i pows, Mono (I i pows) := fun i pows n e n' e' hn he ⟨h1, h2, h3, h4⟩ =>
+    ⟨hB2 n e n' e' hn he h1, h2, fun y hy => by have := h3 y hy; omega, h4⟩
+  refine tri_bind E (tri_conseq E (tri_forIn E (List.range 62) _ I ?_ [oneE, alpha])
+    (fun n e ⟨⟨hBn, ha, hax⟩, he, hx⟩ => ⟨⟨hBn, by omega, hax, by omega, hx fun t ht => absurd ht List.not_mem_nil⟩,
+      rfl, fun y hy => by
+      simp only [List.mem_cons, List.not_mem_nil, or_false] at hy
+      rcases hy with rfl | rfl <;> omega, fun u hu => by
+      rcases (show u = 0 ∨ u = 1 by omega) with rfl | rfl
+      · rw [List.getD_cons_zero]; exact hx fun t ht => absurd ht List.not_mem_nil
+      · show E.x alpha = npow α 1
+        rw [hax]; exact (LawfulCommRing.mul_one α).symm⟩) fun _ _ _ h => h) fun pows => ?_
+  · intro i hi pows
+    simp only [List.length_range] at hi
+    refine tri_bind E (tri_extMul E _ _ _) fun x => ?_
+    refine tri_ret E _ fun n e ⟨⟨hB2', hl, hps, hv⟩, he, hx⟩ => ⟨_, rfl, ?_⟩
+    have hlast : pows.getD (pows.length - 1) 0 < x := hps _ (getD_mem (by omega))
+    refine ⟨hB2 n x n e (Nat.le_refl _) (by omega) hB2', by simp [hl], fun y hy => ?_, fun u hu => ?_⟩
+    · rcases List.mem_append.mp hy with hy | hy
+      · have := hps y hy; omega
+      · rw [List.mem_singleton.mp hy]; omega
+    · by_cases hu' : u < i + 2
+      · rw [getD_append_lt _ _ _ _ (by omega)]; exact hv u hu'
+      · have : u = i + 2 := by omega
+        subst this
+        rw [getD_append_ge _ _ _ _ (by omega), hl, Nat.sub_self]
+        show E.x x = _
+        rw [hx hlast (by have := hB2'.2.1; omega), hl, show i + 2 - 1 = i + 1 by omega, hv (i + 1) (by omega),
+          hB2'.2.2.1]
+        exact (Dsig.BinField.npow_succ' α (i + 1)).symm
+  simp only [List.length_range]
+  -- `α^64`, `α^128`, `α^192`, `α^256`
+  let P0 : Nat → Nat → Prop := fun n e => I 62 pows n e
+  have hP0 : Mono P0 := hI 62 pows
+  have h32 : ∀ n e, P0 n e → pows.getD 32 0 < e ∧ E.x (pows.getD 32 0) = npow α 32 := fun n e h =>
+    ⟨h.2.2.1 _ (getD_mem (by rw [h.2.1]; omega)), h.2.2.2 32 (by omega)⟩
+  have hpow (f : Nat) : ∀ n a, P0 n a → (∀ t ∈ [(pows.getD 32 0, f, (1 : BinExt320))], t.1 < a) := fun n a h t ht => by
+    rw [List.mem_singleton.mp ht]; exact (h32 n a h).1
+  refine tri_bind E (tri_extLinC E P0 0 _) fun a64 => ?_
+  refine tri_bind E (tri_extLinC E _ 0 _) fun a128 => ?_
+  refine tri_bind E (tri_extMul E _ a128 a64) fun a192 => ?_
+  refine tri_bind E (tri_extLinC E _ 0 _) fun a256 => ?_
+  let P1 : Nat → Nat → Prop := fun n e => P0 n e ∧ a256 < e ∧ a64 < a128 ∧ a128 < a192 ∧ a192 < a256 ∧
+    E.x a64 = npow α 64 ∧ E.x a128 = npow α 128 ∧ E.x a192 = npow α 192 ∧
+    E.x a256 = npow α 256
+  have hP1 : Mono P1 := fun n e n' e' hn he ⟨h1, h2, h3⟩ => ⟨hP0 n e n' e' hn he h1, by omega, h3⟩
+  refine tri_conseq E (P := P1) ?_ (fun n e ⟨⟨⟨⟨hP0', he1, h64⟩, he2, h128⟩, he3, h192⟩, he4, h256⟩ => ?_)
+    fun _ _ _ h => h
+  rotate_left
+  · have hx64 := h64 (hpow 1 n a64 hP0')
+    have hP0a := hP0 n a64 n a128 (Nat.le_refl _) (by omega) hP0'
+    have hx128 := h128 (hpow 2 n a128 hP0a)
+    have hP0b := hP0 n a128 n a192 (Nat.le_refl _) (by omega) hP0a
+    have hP0c := hP0 n a192 n a256 (Nat.le_refl _) (by omega) hP0b
+    have hx256 := h256 (hpow 3 n a256 hP0c)
+    rw [linVal_frob1, (h32 n a64 hP0').2, ← npow_mulE] at hx64
+    rw [linVal_frob1, (h32 n a64 hP0').2, ← npow_mulE] at hx128
+    rw [linVal_frob1, (h32 n a64 hP0').2, ← npow_mulE] at hx256
+    refine ⟨hP0 n a64 n e (Nat.le_refl _) (by omega) hP0', by omega, by omega, by omega, by omega,
+      hx64, hx128, ?_, hx256⟩
+    rw [h192 (by omega) (by omega), hx128, hx64]
+    exact (npow_add α 128 64).symm
+  -- the tables
+  have hp64 : ∀ n e, P1 n e → ∀ v < 5, ([oneE, a64, a128, a192, a256] : List Nat).getD v 0 < e ∧
+      E.x (([oneE, a64, a128, a192, a256] : List Nat).getD v 0) = npow α (64 * v) := fun n e h v hv => by
+    obtain ⟨hP0', h1, h2, h3, h4, h5, h6, h7⟩ := h
+    have ho := hP0'.1.2.2.2
+    rcases (show v = 0 ∨ v = 1 ∨ v = 2 ∨ v = 3 ∨ v = 4 by omega) with rfl | rfl | rfl | rfl | rfl
+    · exact ⟨by show oneE < e; have := ho.1; omega, ho.2⟩
+    · exact ⟨by show a64 < e; omega, h5⟩
+    · exact ⟨by show a128 < e; omega, h6⟩
+    · exact ⟨by show a192 < e; omega, h7.1⟩
+    · exact ⟨h1, h7.2⟩
+  refine tri_bind E (tri_frobTabs E P1 hP1 pows [oneE, a64, a128, a192, a256] α
+    (fun n e h => ⟨fun u hu => h.1.2.2.1 _ (getD_mem (by rw [h.1.2.1]; omega)), fun v hv => (hp64 n e h v hv).1⟩)
+    (fun n e h u hu => h.1.2.2.2 u (by omega)) (fun n e h v hv => (hp64 n e h v hv).2)) fun st => ?_
+  obtain ⟨sTab, tTab⟩ := st
+  dsimp only
+  -- the checks against the advice tables
+  let Q0 : Nat → Nat → Prop := fun n e => B n e ∧ (∀ y ∈ sTab, y < e) ∧ sTab.length = 64 ∧
+    (∀ y ∈ tTab, y < e) ∧ tTab.length = 5 ∧ (∀ a < 64, E.x (sTab.getD a 0) = sT α a) ∧
+    ∀ b < 5, E.x (tTab.getD b 0) = tT α b
+  have hQ0 : Mono Q0 := fun n e n' e' hn he ⟨h1, h2, h3, h4, h5, h6, h7⟩ =>
+    ⟨hB n e n' e' hn he h1, fun y hy => by have := h2 y hy; omega, h3, fun y hy => by have := h4 y hy; omega,
+      h5, h6, h7⟩
+  refine tri_conseq E (P := Q0) ?_ (fun n e ⟨hP1', hl1, hl2, hs1, hs2, hv1, hv2⟩ =>
+    ⟨hP1'.1.1.1, hs1, hl1, hs2, hl2, hv1, hv2⟩) fun _ _ _ h => h
+  have hone : ∀ n e, Q0 n e → (E.w one).getLsbD 0 = true := fun n e h => by rw [h.1.2.2]; rfl
+  refine tri_bind E (tri_conseq E (tri_addC E Q0 hQ0 0 la.sTab) (fun n e h => ⟨h, by have := h.1.1; omega⟩)
+    fun _ _ _ h => h) fun sb => ?_
+  let SC (bads : List Nat) (a : Nat) : Prop := ∀ a' < a, (E.w (bads.getD a' 0)).getLsbD 0 = false →
+    advVal E.heap (E.w 0 + BitVec.ofNat 64 la.sTab + BitVec.ofNat 64 (3 * a')) = sT α a'
+  let L1 : Nat → List Nat → Nat → Nat → Prop := fun a bads n e =>
+    ((Q0 n e ∧ sb < n ∧ E.w sb = E.w 0 + BitVec.ofNat 64 la.sTab) ∧ ∀ y ∈ bads, y < n) ∧ bads.length = a ∧
+      SC bads a
+  have hL1 : ∀ a bads, Mono (L1 a bads) := fun a bads n e n' e' hn he ⟨⟨⟨h1, h2, h3⟩, h4⟩, h5, h6⟩ =>
+    ⟨⟨⟨hQ0 n e n' e' hn he h1, by omega, h3⟩, fun y hy => by have := h4 y hy; omega⟩, h5, h6⟩
+  refine tri_bind E (tri_conseq E (tri_forIn E (List.range 64) _ L1 ?_ [])
+    (fun n e h => ⟨⟨h, fun _ hy => absurd hy List.not_mem_nil⟩, rfl, fun _ hu => absurd hu (Nat.not_lt_zero _)⟩)
+    fun _ _ _ h => h) fun bads => ?_
+  · intro a ha bads
+    simp only [List.length_range] at ha
+    simp only [List.getElem_range]
+    have hI := hL1 a bads
+    refine tri_bind E (tri_conseq E (tri_addC E _ hI sb (3 * a)) (fun n e h => ⟨h, h.1.1.2.1⟩)
+      fun _ _ _ h => h) fun c => ?_
+    let T : Nat → Nat → Prop := fun n e => L1 a bads n e ∧ c < n ∧ E.w c = E.w sb + BitVec.ofNat 64 (3 * a)
+    have hT : Mono T := fun n e n' e' hn he ⟨h1, h2, h3⟩ => ⟨hI n e n' e' hn he h1, by omega, h3⟩
+    refine tri_bind E (tri_conseq E (tri_assume E ((E.w one).getLsbD 0 = true) (valBad_grows ..)
+      fun hen => tri_valBad E T hT one c (sTab.getD a 0) hen)
+      (fun n e h => ⟨hone n e h.1.1.1.1, h, h.1.1.1.1.1.2.1, h.2.1,
+        h.1.1.1.1.2.1 _ (getD_mem (by rw [h.1.1.1.1.2.2.1]; exact ha))⟩) fun _ _ _ h => h) fun bb => ?_
+    refine tri_ret E _ fun n e ⟨⟨⟨⟨hQ, hbs⟩, hl, hsc⟩, hc, hcw⟩, hb, hval⟩ => ⟨_, rfl, ⟨hQ, fun y hy => ?_⟩, by simp [hl],
+      fun a' ha' hbit => ?_⟩
+    · rcases List.mem_append.mp hy with hy | hy
+      · exact hbs y hy
+      · rw [List.mem_singleton.mp hy]; exact hb
+    · by_cases h' : a' < a
+      · rw [getD_append_lt _ _ _ _ (by omega)] at hbit
+        exact hsc a' h' hbit
+      · have : a' = a := by omega
+        subst this
+        rw [getD_append_ge _ _ _ _ (by omega), hl, Nat.sub_self] at hbit
+        rw [← hQ.2.2, ← hcw, hval hbit, hQ.1.2.2.2.2.2.1 a' ha]
+  simp only [List.length_range]
+  refine tri_bind E (tri_conseq E (tri_addC E (L1 64 bads) (hL1 64 bads) 0 la.tTab)
+    (fun n e h => ⟨h, by have := h.1.1.1.1.1; omega⟩) fun _ _ _ h => h) fun tb => ?_
+  let TC (bads : List Nat) (j : Nat) : Prop := ∀ j' < j, (E.w (bads.getD (64 + j') 0)).getLsbD 0 = false →
+    advVal E.heap (E.w 0 + BitVec.ofNat 64 la.tTab + BitVec.ofNat 64 (3 * j')) = tT α (j' % 5)
+  let L2 : Nat → List Nat → Nat → Nat → Prop := fun j bads' n e =>
+    ((Q0 n e ∧ tb < n ∧ E.w tb = E.w 0 + BitVec.ofNat 64 la.tTab) ∧ ∀ y ∈ bads', y < n) ∧
+      bads'.length = 64 + j ∧ SC bads' 64 ∧ TC bads' j
+  have hL2 : ∀ j bads', Mono (L2 j bads') := fun j bads' n e n' e' hn he ⟨⟨⟨h1, h2, h3⟩, h4⟩, h5, h6⟩ =>
+    ⟨⟨⟨hQ0 n e n' e' hn he h1, by omega, h3⟩, fun y hy => by have := h4 y hy; omega⟩, h5, h6⟩
+  refine tri_bind E (tri_conseq E (tri_forIn E (List.range 12) _ L2 ?_ bads)
+    (fun n e ⟨⟨⟨hQ, hbs⟩, hl, hsc⟩, htb, htbw⟩ => ⟨⟨⟨hQ.1, htb, htbw⟩, hbs⟩, by rw [hl], hsc,
+      fun _ hj => absurd hj (Nat.not_lt_zero _)⟩) fun _ _ _ h => h) fun bads' => ?_
+  · intro j hj bads'
+    simp only [List.length_range] at hj
+    simp only [List.getElem_range]
+    have hI := hL2 j bads'
+    refine tri_bind E (tri_conseq E (tri_addC E _ hI tb (3 * j)) (fun n e h => ⟨h, h.1.1.2.1⟩)
+      fun _ _ _ h => h) fun c => ?_
+    let T : Nat → Nat → Prop := fun n e => L2 j bads' n e ∧ c < n ∧ E.w c = E.w tb + BitVec.ofNat 64 (3 * j)
+    have hT : Mono T := fun n e n' e' hn he ⟨h1, h2, h3⟩ => ⟨hI n e n' e' hn he h1, by omega, h3⟩
+    refine tri_bind E (tri_conseq E (tri_assume E ((E.w one).getLsbD 0 = true) (valBad_grows ..)
+      fun hen => tri_valBad E T hT one c (tTab.getD (j % 5) 0) hen)
+      (fun n e h => ⟨hone n e h.1.1.1.1, h, h.1.1.1.1.1.2.1, h.2.1,
+        h.1.1.1.1.2.2.2.1 _ (getD_mem (by rw [h.1.1.1.1.2.2.2.2.1]; omega))⟩) fun _ _ _ h => h) fun bb => ?_
+    refine tri_ret E _ fun n e ⟨⟨⟨⟨hQ, hbs⟩, hl, hsc, htc⟩, hc, hcw⟩, hb, hval⟩ => ⟨_, rfl, ⟨hQ, fun y hy => ?_⟩,
+      by simp [hl]; omega, fun a' ha' hbit => ?_, fun j' hj' hbit => ?_⟩
+    · rcases List.mem_append.mp hy with hy | hy
+      · exact hbs y hy
+      · rw [List.mem_singleton.mp hy]; exact hb
+    · rw [getD_append_lt _ _ _ _ (by omega)] at hbit
+      exact hsc a' ha' hbit
+    · by_cases h' : j' < j
+      · rw [getD_append_lt _ _ _ _ (by omega)] at hbit
+        exact htc j' h' hbit
+      · have : j' = j := by omega
+        subst this
+        rw [getD_append_ge _ _ _ _ (by omega), hl, show 64 + j' - (64 + j') = 0 by omega] at hbit
+        rw [← hQ.2.2, ← hcw, hval hbit, hQ.1.2.2.2.2.2.2 _ (Nat.mod_lt _ (by decide))]
+  simp only [List.length_range]
+  refine tri_bind E (tri_conseq E (tri_frame E (tri_orAll_all E bads') _ (hL2 12 bads'))
+    (fun n e h => ⟨h.1.2, h⟩) fun _ _ _ h => h) fun bad => ?_
+  refine tri_bind E (tri_trapIf E _ bad) fun _ => ?_
+  refine tri_ret E _ fun n e ⟨⟨⟨hb, hclr⟩, ⟨_, hl, hsc, htc⟩⟩, htr⟩ => ?_
+  have hall := hclr (htr hb)
+  refine ⟨fun a ha => hsc a ha (hall _ (getD_mem (by omega))), fun j hj => htc j hj (hall _ (getD_mem (by omega)))⟩
+
+#assert_std_axioms frobSrc_eq tri_frobProg
+
 end PanZk.Zkvm.TransparentOpeningW
