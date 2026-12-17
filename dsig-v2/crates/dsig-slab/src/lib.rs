@@ -41,6 +41,7 @@
 #![deny(warnings)]
 
 pub mod adjacent_link;
+pub mod arx;
 pub mod aligned_link;
 pub mod binext_mul;
 mod bit_stream;
@@ -72,6 +73,7 @@ pub mod word_ops;
 pub mod zk;
 
 pub use adjacent_link::{AdjacentHost, AdjacentLinkCo, AdjacentLinkError, AdjacentLinkProof};
+pub use arx::{ArxCo, ArxError, ArxOp, ArxProgram, ArxProof};
 pub use aligned_link::{AlignedHost, AlignedLinkCo, AlignedLinkError, AlignedLinkProof, AlignedPort};
 pub use binext_mul::{
     BinExtLin, BinExtMulCo, BinExtMulError, BinExtMulProof, BinExtSystem, PackedBinExtTerm,
