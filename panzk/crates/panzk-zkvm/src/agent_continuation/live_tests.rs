@@ -289,3 +289,6 @@ fn live_agent_wire_preserves_view() {
         }
     }
 }
+
+#[path = "res_bushel.rs"]
+mod res_bushel;

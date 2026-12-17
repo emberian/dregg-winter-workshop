@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# Local workshop experiment. Point DWW_RES_ROOT at a built LIML res directory.
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+export DWW_RES_ROOT="${DWW_RES_ROOT:-$HOME/dev/live-image-ml/res}"
+export DSIG_THREADS=2 RAYON_NUM_THREADS=2
+[[ -x "$DWW_RES_ROOT/build/ressim" && -r "$DWW_RES_ROOT/programs/system.res" ]] || {
+    echo "Expected build/ressim and programs/system.res under $DWW_RES_ROOT" >&2
+    exit 2
+}
+unset DWW_RES_LIVE DWW_RES_AMOUNT DWW_RES_TRACE
+if [[ ${1:-} == --trace ]]; then export DWW_RES_TRACE=1; shift; fi
+case $# in
+    0) ;;
+    1) if [[ $1 == --live ]]; then export DWW_RES_LIVE=1; else export DWW_RES_AMOUNT="$1"; fi ;;
+    *) echo "usage: run [--trace] [--live | 'copies * n']" >&2; exit 2 ;;
+esac
+exec cargo test --locked --offline -j2 -p panzk-zkvm --lib \
+  agent_continuation::tests::res_bushel::repair -- --exact --ignored --nocapture --test-threads=1
