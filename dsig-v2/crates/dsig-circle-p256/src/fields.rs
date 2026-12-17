@@ -43,7 +43,18 @@ impl MontParams<4> for PSecp256k1 {
     const MODULUS_BITS: u32 = 256;
     /// `p = 3 mod 4`, so `-1` is a non-residue.
     const EXT2_NR: i64 = -1;
-    const ECFFT: Option<EcfftRaw<4>> = None;
+    /// `y^2 = x (x - 1) (x - 0x10f220)`: found by `ecfft_search_secp256k1` on hbox after
+    /// 1,118,398 curves (24 threads, 116 s).
+    const ECFFT: Option<EcfftRaw<4>> = Some(EcfftRaw {
+        a2: [0xfffffffeffef0a0e, 0xffffffffffffffff, 0xffffffffffffffff, 0xffffffffffffffff],
+        a4: [0x000000000010f220, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000],
+        a6: [0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000],
+        gx: [0x3f4b3f71316744c9, 0xa3d91ec56da4b803, 0x78df9f42f643d789, 0x8225a41732ace416],
+        gy: [0x05c74e17be5edf14, 0xc8c139d05db979c6, 0x5b3aa703e4d5a1a3, 0xedc361108e5a43ac],
+        px: [0x0000000000000002, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000],
+        py: [0x5214deb423c9ed96, 0x0452507bea0da48d, 0xc106d0e62aed94b0, 0xe5067f1aa0b9ae69],
+        log_order: 22,
+    });
     const NAME: &'static str = "secp256k1";
 }
 
