@@ -37,7 +37,7 @@ export function Operation(props:PlateProps){
     ["Withdrawal "+f.withdrawal,"Relay fee "+f.relayerFee];
   const note=kind==="funding"?"Funding and fill have separate statement roots.":
     "buy" in f?"Minimum delivery "+amount(f.minimum,f.buyDecimals)+" · rounded up in base units.":
-    "mode" in f?"Tick count and payment amount stay private.":"The payment amount and note openings stay private.";
+    "mode" in f?"The statement carries no tick count or payment amount.":"The statement carries no payment amount or note opening.";
   const inlets=fields.filter(p=>/nullifier/i.test(p.label));
   const outlets=fields.filter(p=>/^(Output commitment|Proceeds commitment|Payee proceeds|Payer refund)/.test(p.label));
   const lamps=range(count).map(i=>({i,field:fields.find(p=>p.start<=i*8&&p.end>i*8)!,deg:0,wire:""}));

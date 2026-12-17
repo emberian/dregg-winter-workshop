@@ -97,11 +97,12 @@ function importer() {
 
 function view(local: boolean) {
   return `<header class="cp-head">
-    <div><h1>Native encrypted inference</h1>
-      <p>Ternary Bonsai 2B · Everyday80 · R1 local pilot</p>
+    <div><h1>Inference on your machine</h1>
+      <p>Native R1 · Ternary Bonsai 2B. The Rust buyer, the model and a Vulkan worker run on a host you control, and the
+        order settles on that host's local ledger with workshop test funds, not on Devnet or Sepolia. This page reads
+        and checks the signed receipt the order produces.</p>
       ${local ? "<p><b>Keep this URL private.</b> It grants access to your order.</p>" : ""}
     </div>
-    <div class="cp-row"><a href="#buy">Solana buyer</a>${"DREGG_FILES" in window ? "" : '<a href="#buy/ethereum">Ethereum buyer</a>'}</div>
   </header>
   <div class="cp-grid">
     <section class="cp-panel" aria-label="Order and receipt">

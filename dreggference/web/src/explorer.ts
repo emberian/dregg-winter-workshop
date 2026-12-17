@@ -167,7 +167,7 @@ export function mountExplorer(root: HTMLElement, signature = TRANSFER) {
     if (transfer) {
       write("sold", "Private send");
       write("bought", "2 outputs");
-      write("terms", "Recipient and amounts shielded · Public withdrawal " +
+      write("terms", "Recipient and amounts not in the public statement · Public withdrawal " +
         f.withdrawal + " base units · Relay fee " + f.relayerFee + " base units");
       write("exchange", "Proof stage closed");
       const included = f.outputs.every((cm,i) => verifyPath(cm, f.first+i, data.paths?.[i]));
@@ -178,7 +178,7 @@ export function mountExplorer(root: HTMLElement, signature = TRANSFER) {
       const refund = f.mode === "refund";
       write("sold", "PayWord");
       write("bought", refund ? "Refund" : "Earned ticks");
-      write("terms", "Channel expiry at slot " + f.expiry.toLocaleString("en-US") + " · Amount and tick count shielded");
+      write("terms", "Channel expiry at slot " + f.expiry.toLocaleString("en-US") + " · Amount and tick count not in the public statement");
       write("exchange", "Proof stage closed");
       const found = leaf !== undefined && verifyPath(f.proceeds, leaf, path);
       pathStatus(found, !!path);

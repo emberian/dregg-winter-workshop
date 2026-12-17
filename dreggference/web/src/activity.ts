@@ -5,8 +5,9 @@ import { joinSplitWithdrawal } from "./solana-chain";
 import pins from "./flows/service-pins.json";
 import { leaseTokens, orderLimit, tokenPrice, watchWorker } from "./inference-offer";
 import type { Tx } from "./coreceipt";
+import { SITE, ethereumName, solanaAddressUrl, solanaDeployment, solanaName } from "./site";
 
-const rpcEndpoint = "https://api.devnet.solana.com";
+const rpcEndpoint = solanaDeployment().rpc;
 const signature = /^[1-9A-HJ-NP-Za-km-z]{86,88}$/;
 const amount = (value: number) => value.toLocaleString("en-US");
 const compact = (v: string) => v.slice(0,8) + "…" + v.slice(-7);
@@ -61,7 +62,7 @@ function addressLine(container:HTMLElement, title:string, value:string, chain=tr
     setTimeout(()=>button.textContent="Copy",1800);
   };
   const code=element("code");
-  if(chain) code.append(link(value,"https://explorer.solana.com/address/"+encodeURIComponent(value)+"?cluster=devnet"));
+  if(chain) code.append(link(value,solanaAddressUrl(value)));
   else code.textContent=value;
   row.append(element("span",title),code,button);
   container.append(row);
@@ -115,9 +116,11 @@ export function mountActivity(root:HTMLElement, network:boolean, target?:string)
     return data.result as T;
   }
   root.innerHTML=`
-    <div class="ac-title"><div><h1>${network?"Network":"Pool activity"}</h1>
-    <p>Solana Devnet · Pool5</p></div>
-    <div><a href="#wallet">Wallet</a><a href="#buy">Compute</a><a href="${network?"#activity":"#network"}">${network?"Transaction history":"Deployment"}</a><a href="#activity/receipts">Check a receipt</a><button data-refresh>Refresh</button></div></div>
+    <div class="ac-title"><div><h1>${network?"Deployment":"Solana pool activity"}</h1>
+    <p>${network
+      ? "The networks, programs and contracts this page talks to. The relay reports the Solana accounts below; the wallet checks them against the deployment this page was built for."
+      : solanaName()+" · Pool5. Rows are read from the public RPC at its finalized commitment: this page trusts that RPC and does not check consensus itself."}</p></div>
+    <div>${network?"":'<a href="#verify/finality">Check finality yourself</a>'}<button data-refresh>Refresh</button></div></div>
     <div class="ac-metrics"></div>
     <div class="ac-data"></div>
     <p class="ac-foot" role="status">Reading the relay…</p>`;
@@ -129,9 +132,25 @@ export function mountActivity(root:HTMLElement, network:boolean, target?:string)
     box.append(element("span",label),element("strong",value));
     return box;
   };
+  // The deployment fixed at build time, shown even when the relay is unreachable.
+  const built=element("section","","ac-sheet");
+  built.append(element("h2","Built for "+(SITE.deployment?.id ? "deployment "+SITE.deployment.id : "network "+SITE.network)));
+  const sol=SITE.solana, eth=SITE.ethereum;
+  if(sol){
+    values(built,[["Solana",solanaName()],["RPC",sol.rpc]]);
+    addressLine(built,"Program",sol.program,true);
+    addressLine(built,"Verifier",sol.verifier,true);
+    addressLine(built,"Pool ID",sol.pool_id,false);
+  }
+  if(eth){
+    values(built,[["Ethereum",ethereumName()],["Reads","Your browser wallet's RPC provider"]]);
+    addressLine(built,"Vault",eth.vault,false);
+    addressLine(built,"Verifier",eth.verifier,false);
+    if(eth.inference_escrow)addressLine(built,"Inference escrow",eth.inference_escrow,false);
+  }
   function networkDetails(d:JsonObject){
     const addresses=element("section","","ac-sheet");
-    addresses.append(element("h2","Accounts & commitments"));
+    addresses.append(element("h2","Reported by the relay"));
     for (const [name,key] of [["Pool","pool5_pda"],["Root","current_pool_root"],["Scope","pool_scope"],
       ["AMM","amm_pool_pda"],["Program","dreggfi_program_id"],
       ["Verifier","dsig_verifier_program_id"],["Relayer","relayer_pubkey"]] as const){
@@ -139,7 +158,8 @@ export function mountActivity(root:HTMLElement, network:boolean, target?:string)
     }
     const service=element("section","","ac-sheet");
     service.append(element("h2","Settlement"));
-    values(service,[["Gateway",base],["Deposit depth",String(d.pool_depth)],["Minimum proof tier",String(d.min_security_tier)],
+    values(service,[["Gateway",base],["Deposit depth",String(d.pool_depth)],["Weakest proof parameters accepted",d.min_security_tier==="Everyday80"||d.min_security_tier===1?"Everyday80 (about 80-bit estimate)":
+        d.min_security_tier==="Standard128"||d.min_security_tier===2?"Standard128 (about 128-bit estimate)":String(d.min_security_tier)],
       ["Swap funding",d.atomic_swap_available===true?"Enabled":"Unavailable"]]);
     service.append(element("h2","Computation"));
     const offer=element("p","Checking worker…");
@@ -150,7 +170,7 @@ export function mountActivity(root:HTMLElement, network:boolean, target?:string)
         : reading.title+" · "+reading.detail;
     });
     details.className="ac-data ac-network";
-    details.replaceChildren(addresses,service);
+    details.replaceChildren(built,addresses,service);
   }
   async function showHistory(d:JsonObject){
     const records=new Map<string,RecordRow>();
@@ -206,7 +226,7 @@ export function mountActivity(root:HTMLElement, network:boolean, target?:string)
       foot.append(link("Solana Explorer ↗",explorerTransactionUrl(row.sig)));
       function receipt(slot?:number,stamp?:number,failed?:boolean) {
         summary.replaceChildren();
-        values(summary,[["Status",slot?(failed?"Finalized · failed":"Finalized · success"):"Reported by relay"],
+        values(summary,[["Status",slot?(failed?"Finalized per RPC · failed":"Finalized per RPC · success"):"Reported by relay"],
           ["Slot",slot?amount(slot):"—"],["Time",stamp?new Date(stamp*1000).toISOString().replace("T"," ").slice(0,19)+" UTC":"—"]]);
       }
       receipt(row.slot,row.stamp,row.failed);
@@ -335,8 +355,9 @@ export function mountActivity(root:HTMLElement, network:boolean, target?:string)
       if(current()){
         ++seq;
         area("metrics").replaceChildren();
-        details.replaceChildren();
-        status.textContent="Unable to confirm this Devnet deployment. Check the configured relay and refresh.";
+        if(network){details.className="ac-data ac-network";details.replaceChildren(built);}
+        else details.replaceChildren();
+        status.textContent="The relay did not confirm this deployment. Check the configured relay and refresh.";
       }
     }finally{refresh.disabled=false;}
   }

@@ -15,9 +15,9 @@
     <h1><a id="tab-wallet" href="#wallet">Portfolio</a><span id="wallet-route"></span></h1>
     <div class="wallet-chain">
       <svg class="coin" aria-hidden="true" viewBox="0 0 32 32"><use href="#wallet-sol-icon"/><circle cx="16" cy="16" r="15" fill="url(#wallet-glass)"/></svg>
-      Solana Devnet <a href="#sepolia">Ethereum Sepolia wallet →</a>
+      Solana Devnet · test assets
     </div>
-    <p id="passkey-help">Each wallet uses a separate passkey with PRF support.</p>
+    <p id="passkey-help">Your wallet's keys come from a passkey on this device. Your browser makes each proof; a relay submits it and pays the fee.</p>
   </div>
   <div id="locked-actions" class="actions">
     <button id="create-passkey" type="button">Create wallet</button>
@@ -37,7 +37,7 @@
   <div class="column">
     <section id="panel-wallet" class="panel" aria-labelledby="balances-heading">
       <div class="panel-heading">
-        <h2 id="balances-heading">Pool5 balances</h2>
+        <h2 id="balances-heading">Balances in Pool5 notes</h2>
         <nav class="transfers" aria-label="Wallet actions">
           <a href="#send" id="tab-send"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M2 10 22 2 14 22l-3-9z" fill="currentColor" fill-opacity=".19"/><path d="M11 13 22 2"/></svg>Send</a>
           <a href="#receive" id="tab-receive"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2v12M7 9l5 5 5-5"/><path d="M3 14v7h18v-7" fill="currentColor" fill-opacity=".17"/></svg>Receive</a>
@@ -80,7 +80,7 @@
       </table>
       <div id="spine-holdings" class="panel-row" hidden>
         <div><strong>Layerless Spine</strong><p id="spine-amounts"></p>
-          <small>These notes use the relay’s Spine ledger. You can send them on the Spine. Only Pool5 notes can be withdrawn to a Solana wallet.</small>
+          <small>These notes exist only in the relay’s own ledger, not on chain. You can send them within that ledger. Only Pool5 notes can be withdrawn to a Solana wallet.</small>
         </div>
       </div>
       <div id="balance-lock" class="panel-row">
@@ -170,7 +170,7 @@
               <label>Asset<select id="faucet-asset"><option value="usdc">USDC</option><option value="wsol">wSOL</option></select></label>
               <label>Amount<input id="faucet-amount" inputmode="decimal" value="25" required></label>
             </div>
-            <p>The faucet publishes your deposit and owner root on Solana Devnet.</p>
+            <p>The relay mints these test tokens into a note for you, so it knows this deposit. Solana Devnet publishes the amount and your owner root.</p>
             <button class="primary" id="faucet-submit" type="submit" disabled>Deposit test funds</button>
           </form>
           <div class="operation-result" id="faucet-result" aria-live="polite" hidden></div>
@@ -261,13 +261,14 @@
             <fieldset class="settlement-options">
               <legend>Settlement route</legend>
               <label><input id="settlement-direct" type="radio" name="settlement" value="direct_l1" checked><span>Solana Devnet<small id="direct-route-status">Checking Pool5 registration…</small></span></label>
-              <label><input id="settlement-layerless" type="radio" name="settlement" value="layerless_spine"><span>Layerless Spine<small id="spine-route-status">Checking the Spine key…</small></span></label>
+              <label><input id="settlement-layerless" type="radio" name="settlement" value="layerless_spine"><span>Relay ledger (Layerless Spine)<small id="spine-route-status">Checking the Spine key…</small></span></label>
+              <small>On Solana Devnet the program checks your proof. On the relay ledger only the relay checks it and records the new notes; the chain sees nothing.</small>
             </fieldset>
             <label id="pair-option" hidden>
               <span><input type="checkbox" id="pair-proof" autocomplete="off"> Use one paired proof for this send</span>
               <small>Local test only. Both inputs are checked together with experimental Qrom148 Uniform. The standard proofs stay off this request.</small>
             </label>
-            <div class="split"><span>Association proof</span><span class="badge" id="poi-status">NOT SUBMITTED</span></div>
+            <div class="split"><span title="Shows that your input notes come from the approved deposit set and not from a flagged one. The relay checks it; the chain does not.">Association proof</span><span class="badge" id="poi-status">NOT SUBMITTED</span></div>
             <button class="primary" id="send-submit" type="submit" disabled>Prove and send privately</button>
             <p>The relay covers gas. This tab keeps a send reference until a scan finds your change or you forget it. <a href="#recover">Check a previous send →</a></p>
             <div class="operation-result" id="send-result" aria-live="polite" hidden></div>
@@ -285,14 +286,14 @@
       <dl class="metrics">
         <div><dt>Slot</dt><dd id="network-slot">—</dd></div>
         <div><dt>Pool leaves</dt><dd id="hero-leaf-count">—</dd></div>
-        <div><dt>Relay-ledger notes</dt><dd id="hero-spine-tip">—</dd></div>
+        <div><dt>Relay-ledger notes</dt><dd id="hero-spine-tip" title="Notes the relay records only in its own ledger">—</dd></div>
       </dl>
       <dl class="kv">
         <div><dt>Pool5</dt><dd><a id="pool-link" target="_blank" rel="noopener noreferrer">—</a></dd></div>
         <div><dt>Pool root</dt><dd id="hero-pool-root">—</dd></div>
         <div><dt>Program</dt><dd><a id="program-link" target="_blank" rel="noopener noreferrer"><span id="network-program">—</span></a></dd></div>
       </dl>
-      <div class="panel-row split"><span id="network-updated">Waiting for relay</span><a href="#network">Network details →</a></div>
+      <div class="panel-row split"><span id="network-updated">Waiting for relay</span><a href="#network">Deployment →</a></div>
     </section>
 
     <div class="column">
@@ -300,11 +301,12 @@
         <div class="panel-heading"><h2 id="settings-heading">Proof settings</h2><a href="#lab/prover">Benchmark →</a></div>
         <dl class="kv">
           <div><dt>Browser prover</dt><dd id="prover-pill"><span class="status-dot" id="prover-dot"></span><span id="prover-label">Loading…</span></dd></div>
-          <div><dt>Spend tier</dt><dd id="spend-tier">—</dd></div>
+          <div><dt>Proof parameters</dt><dd id="spend-tier">—</dd></div>
         </dl>
-        <label class="check"><input id="require-standard" type="checkbox">Require Standard128</label>
+        <label class="check"><input id="require-standard" type="checkbox">Always use Standard128</label>
+        <p>Parameter sets are named for their estimated security against the best known attacks, not for a proved bound.</p>
         <details class="drawer">
-          <summary>Relay endpoint</summary>
+          <summary>Use another relay</summary>
           <form id="endpoint-form" class="stack">
             <label for="endpoint-input">Daemon URL<input id="endpoint-input" type="url" required spellcheck="false" autocomplete="off"></label>
             <p>Changing the relay reloads the page and locks this wallet.</p>
@@ -313,18 +315,6 @@
         </details>
       </section>
 
-      <details class="panel" id="panel-ai">
-        <summary id="tab-ai">Bonsai 2B<span id="ai-phase">Checking offer…</span></summary>
-        <div class="stack">
-          <dl class="kv" id="ai-terms" hidden>
-            <div><dt>Model</dt><dd id="ai-model"></dd></div>
-            <div><dt>Rate</dt><dd id="ai-channel-state"></dd></div>
-            <div><dt>Order size</dt><dd id="ai-lease"></dd></div>
-          </dl>
-          <p id="ai-tick-state" aria-live="polite"></p>
-          <div class="split"><a href="#buy">Compute →</a><button type="button" id="ai-refresh">Refresh offer</button></div>
-        </div>
-      </details>
     </div>
   </div>
 </div>

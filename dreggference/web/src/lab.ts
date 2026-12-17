@@ -710,7 +710,7 @@ class ProtocolLab {
     const withAmount = (action: string, extra: JsonObject = {}) =>
       amount.reportValidity() ? { action, amount: amount.valueAsNumber, ...extra } : null;
     return tool("CommonsMind", "Public operatorless agent",
-      "The daemon maintains one shared lab agent and a keyless treasury. External mail pays its own gas. Each turn a worker runs a small synthetic model on the agent's constitution, memory and mail, signs a replay receipt per generated token, and the daemon recomputes them before the tokens join the agent's memory.",
+      "The lab service keeps one shared agent with a keyless treasury. Mail pays its own gas. Each turn a worker runs a small model on the agent's constitution, memory and mail, signs a replay receipt for every token, and the service recomputes each token before it joins the agent's memory. The model is a four-layer test model with seeded weights, so its words mean nothing. The spending rules (cap, floor, mail gas) are compiled from Lean; the beacon is drawn locally by the lab service.",
       h("div", { class: "lab-form" }, field("Amount", amount, "Mail gas or spend per wakeup"), field("Beacon step", attack, "For a floor breach, schedule wakeups and roll the epoch first.")),
       h("div", { class: "lab-actions" },
         step("Seal inbox and reveal beacon", "primary", () => withAmount("seal_and_step_beacon", attack.value ? { attack: attack.value } : {})),

@@ -68,7 +68,7 @@ try {
       worker=false;
       await root.getByText("Refresh",{exact:true}).click();
       await root.getByText(/Settling previous order/).waitFor();
-      await root.getByText("Transaction history").click();
+      await page.locator('.df-tabs a[href="#activity"]').click();
       await root.getByText("Inspect proof").waitFor();
       assert.match(await root.innerText(),/178,347 CU/);
       assert.equal(await root.getByText("Inspect proof").getAttribute("href"),"#explorer/"+signature);
