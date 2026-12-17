@@ -25,7 +25,7 @@ use keygate_core::seal::{create_dir_all_0700_synced, write_atomic, MasterKey};
 use keygate_core::secret::SecretBytes;
 use keygate_solana_policy::{
     redelegation_ticket_nonce, spend_ticket_nonce, verify_anon_pool_zk_bundle,
-    verify_root_authorization, AnonPoolPolicy, ChannelDelegationScope, ChannelError,
+    key_principal, verify_root_authorization, within_ceiling, AnonPoolPolicy, ChannelDelegationScope, ChannelError,
     ChannelLedger, ChannelPolicy, ChannelPolicyEngine, PasskeyCeilings, PasskeyError,
     PasskeyOwnerPin, PasskeyProof, RequireConjunctivePqSignature, SignedChannelPolicy,
     TabTickFrame, TabTickRelease, TabTickVoucher, VerifiedPoolDelegation, MAX_ALLOWANCE_TICKS,
@@ -1495,7 +1495,8 @@ impl ChannelVault {
             e.pq_signature.as_deref(),
         )?;
         let c = pin.ceilings;
-        if e.deposit_cap > c.deposit_cap {
+        let root = pin.principal().ok_or(PasskeyError::InvalidPinnedKey)?;
+        if !within_ceiling(root, &pk_chan, &scope, c.deposit_cap) {
             return Err(ChannelVaultError::AboveCeiling("deposit_cap"));
         }
         if e.max_fee_per_prompt > c.max_fee_per_prompt {
@@ -1708,7 +1709,9 @@ impl ChannelVault {
             e.pq_signature.as_deref(),
         )?;
         let c = policy.ceilings;
-        if e.deposit_cap > c.deposit_cap {
+        // The root of an anonymous channel is the depositor's post-quantum key, committed in its
+        // pool leaf and checked by the conjunctive leg.
+        if !within_ceiling(key_principal(&verified.pq_key_id), &pk_chan, &scope, c.deposit_cap) {
             return Err(ChannelVaultError::AboveCeiling("deposit_cap"));
         }
         if e.max_fee_per_prompt > c.max_fee_per_prompt {

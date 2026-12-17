@@ -4064,6 +4064,7 @@ version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "blake3",
+ "dregg-authmesh",
  "dregg-tab",
  "dreggference-wire",
  "dsig-field",
@@ -5377,6 +5378,7 @@ dependencies = [
 name = "panzk-passkey"
 version = "0.1.0"
 dependencies = [
+ "dregg-authmesh",
  "dregg-tab",
  "dsig-binfield",
  "dsig-circle-p256",

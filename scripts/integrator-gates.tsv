@@ -234,3 +234,6 @@ authmesh	dreggference-sdk	test:mesh_release	-	a_folded_claim_releases_through_tw
 authmesh	qsag-cred	lib	cap-fold	cap_fold::tests::presentation_round_trip_and_context_binding	light	-	-
 authmesh	panzk-zkvm	lib	-	bushel_cap_fold::tests::a_folded_presentation_authorizes bushel_cap_fold::tests::a_presentation_is_bound bushel_cap_fold::tests::enrollment_names_each_key	light	-	-
 sp-work	dsig-sheetpan	lib	-	work::tests::program_blocks	light	-	--nocapture
+authmesh	panzk-passkey	lib	-	delegation::tests::	light	-	-
+authmesh	keygate-solana-policy	lib	-	passkey::tests::the_owners_tap passkey::tests::challenge_matches channel::tests::rejects_fee_misaccounting channel::tests::an_expired_policy	light	-	-
+authmesh	keygate-broker	test:passkey_channel	-	enrollment_binds_channel_cap_and_expiry a_delegation_whose_expiry_epoch_has_passed one_tap_enrolls	light	-	-

@@ -40,6 +40,12 @@
 //! it into the installed [`crate::channel::ChannelPolicy`], which refuses tab opens and tick
 //! releases after it.
 //!
+//! The scope is the Authmesh grant of `PanZk.Passkey.DelegationGrant`
+//! ([`ChannelDelegationScope::grant`]): root the pinned passkey ([`PasskeyOwnerPin::principal`]),
+//! holder the channel key. A delegation is live at its epoch by the grant's linked `live`
+//! decision, and a channel is within its root's `deposit_cap` when its grant attenuates the
+//! root's [`custody_grant`] ([`within_ceiling`]).
+//!
 //! On the zero-knowledge [`PasskeyProof::ZkBundle`] path, the bundle carries an unlinkable
 //! per-channel commitment `key_commitment = SHA-256(COSE_Key || commitment_blind)` proved inside
 //! `panzk-passkey`'s [`ZkPasskeySystem`](panzk_passkey::zk_passkey::ZkPasskeySystem). The broker
@@ -50,8 +56,9 @@
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 pub use panzk_passkey::delegation::{
-    blake3_pair, blinded_key_commitment, channel_key_commitment, delegation_challenge,
-    derive_commitment_blind, derive_nullifier_key, derive_pool_nullifier_key, drgtab_chain_id,
+    blake3_pair, blinded_key_commitment, channel_key_commitment, channel_key_principal,
+    custody_grant, delegation_challenge, derive_commitment_blind, key_principal, passkey_principal,
+    within_ceiling, derive_nullifier_key, derive_pool_nullifier_key, drgtab_chain_id,
     es256_cose_key, pool_chan_nym, pool_id_leaf, pool_merkle_root, pool_nullifier, pool_pk_hash,
     pool_pq_bind, redelegation_ticket_nonce, spend_ticket_nonce, ChannelDelegationScope,
     DelegationBundle, PoolDelegationBundle, PoolStatement, PoolWitness, TabVoucherBinding,
@@ -213,6 +220,14 @@ impl PasskeyOwnerPin {
         let qx: [u8; 32] = self.credential_pubkey[1..33].try_into().ok()?;
         let qy: [u8; 32] = self.credential_pubkey[33..65].try_into().ok()?;
         Some((qx, qy))
+    }
+
+    /// The Authmesh principal of the pinned passkey ([`passkey_principal`] of its `COSE_Key`):
+    /// the root of every channel grant it delegates. It comes from the key the broker pinned,
+    /// never from a bundle.
+    pub fn principal(&self) -> Option<u64> {
+        let (qx, qy) = self.p256_xy()?;
+        Some(passkey_principal(&qx, &qy))
     }
 
     /// Expected per-channel blinded `key_commitment = SHA-256(COSE_Key || commitment_blind)` for
@@ -479,7 +494,7 @@ fn validate_scope(epoch: u64, scope: &ChannelDelegationScope) -> Result<(), Pass
     if scope.channel_id == [0u8; 32] {
         return Err(PasskeyError::InvalidScope("channel_id must be non-zero"));
     }
-    if epoch > scope.expiry_epoch {
+    if !scope.live_at(epoch) {
         return Err(PasskeyError::DelegationExpired {
             epoch,
             expiry_epoch: scope.expiry_epoch,

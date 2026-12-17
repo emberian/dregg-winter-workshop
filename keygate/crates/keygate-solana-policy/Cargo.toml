@@ -12,6 +12,7 @@ unsafe_code = "deny"
 [dependencies]
 base64.workspace = true
 blake3.workspace = true
+dregg-authmesh.workspace = true
 dregg-tab = { workspace = true, features = ["alloc"] }
 dreggference-wire = { workspace = true, features = ["alloc"] }
 dsig-field = { workspace = true, features = ["std"] }

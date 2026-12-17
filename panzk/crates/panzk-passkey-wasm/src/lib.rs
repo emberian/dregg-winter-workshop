@@ -331,7 +331,7 @@ pub fn derive_channel_commitment_req(req: &[u8]) -> Result<Vec<u8>, String> {
     let expiry_epoch = le64(f.next()?, "expiry_epoch")?;
     f.finish()?;
     let scope = ChannelDelegationScope { channel_id, spend_cap, expiry_epoch };
-    scope.validate(epoch).map_err(|e| format!("{e:?}"))?;
+    scope.check_live(epoch).map_err(|e| format!("{e:?}"))?;
     let (blind, commit) = channel_key_commitment(&qx, &qy, &salt, &pk_chan, epoch, &scope);
     let mut out = Vec::with_capacity(64);
     out.extend_from_slice(&blind);
@@ -545,7 +545,7 @@ pub unsafe extern "C" fn delegation_challenge_for(ptr: *const u8, len: usize) ->
         let expiry_epoch = le64(f.next()?, "expiry_epoch")?;
         f.finish()?;
         let scope = ChannelDelegationScope { channel_id, spend_cap, expiry_epoch };
-        scope.validate(epoch).map_err(|e| format!("{e:?}"))?;
+        scope.check_live(epoch).map_err(|e| format!("{e:?}"))?;
         Ok((0, chan::delegation_challenge(&pk, epoch, &scope).to_vec()))
     })
 }
@@ -567,7 +567,7 @@ pub unsafe extern "C" fn chan_challenge(ptr: *const u8, len: usize) -> i32 {
         f.finish()?;
         let scope = ChannelDelegationScope { channel_id, spend_cap, expiry_epoch };
         session::<()>(|s| {
-            scope.validate(s.epoch).map_err(|e| format!("{e:?}"))?;
+            scope.check_live(s.epoch).map_err(|e| format!("{e:?}"))?;
             Ok((0, s.challenge(&scope).to_vec()))
         })
     })
@@ -1030,7 +1030,7 @@ pub fn pack_delegation_bundle(req: &[u8]) -> Result<Vec<u8>, String> {
     let voucher_bytes = f.next()?;
     f.finish()?;
     let scope = ChannelDelegationScope { channel_id, spend_cap, expiry_epoch };
-    scope.validate(epoch).map_err(|e| format!("{e:?}"))?;
+    scope.check_live(epoch).map_err(|e| format!("{e:?}"))?;
     let proof = ZkSpinePasskeyProof::from_bytes(proof_bytes).map_err(|e| format!("{e:?}"))?;
     if proof.profile != profile {
         return Err("bundle tier does not match ZkSpinePasskeyProof profile".into());
@@ -1043,7 +1043,7 @@ pub fn pack_delegation_bundle(req: &[u8]) -> Result<Vec<u8>, String> {
         }
         let binding = TabVoucherBinding::decode(voucher_bytes)
             .ok_or_else(|| "invalid 184 B DVCH0001 DRGTAB01 voucher binding".to_string())?;
-        scope.admits_tab_voucher(&binding).map_err(|e| format!("{e:?}"))?;
+        scope.admits_tab_voucher(epoch, &binding).map_err(|e| format!("{e:?}"))?;
         binding.verify_payword().map_err(|e| format!("{e:?}"))?;
         Some(binding)
     };

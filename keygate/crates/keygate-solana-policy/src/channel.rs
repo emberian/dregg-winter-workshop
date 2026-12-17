@@ -312,9 +312,10 @@ impl ChannelPolicy {
         Ok(())
     }
 
-    /// Refuse once the custody clock has passed `expiry_epoch`.
+    /// Refuse once the custody clock has passed `expiry_epoch`: the Authmesh grant the policy
+    /// installs is live at `current_epoch` (`live64`).
     pub fn check_not_expired(&self, current_epoch: u64) -> Result<(), ChannelError> {
-        if current_epoch > self.expiry_epoch {
+        if !dregg_authmesh::word::live(current_epoch, self.expiry_epoch) {
             return Err(ChannelError::PolicyExpired {
                 current_epoch,
                 expiry_epoch: self.expiry_epoch,
@@ -369,7 +370,8 @@ impl ChannelPolicy {
         if expected_chain != self.chain_id {
             return Err(ChannelError::InvalidTabOpen("derived DRGTAB01 chain_id mismatch"));
         }
-        if deposit > self.deposit_cap {
+        // The tab's whole deposit is a charge on the grant's slice `[0, deposit_cap)`.
+        if !dregg_authmesh::Meter::default().charge_within(self.deposit_cap, deposit) {
             return Err(ChannelError::DepositCapExceeded {
                 cum_fee: deposit,
                 deposit_cap: self.deposit_cap,
@@ -715,7 +717,11 @@ impl ChannelPolicyEngine {
                 delta_fee: release.delta_fee,
             });
         }
-        if cum_fee > policy.deposit_cap {
+        // The release is a charge on the grant's slice `[0, deposit_cap)` of which the ledger's
+        // cumulative fee is used (`chargeFits64_iff`).
+        if !dregg_authmesh::Meter::at(ledger.last_cum_fee)
+            .charge_within(policy.deposit_cap, release.delta_fee)
+        {
             return Err(ChannelError::DepositCapExceeded {
                 cum_fee,
                 deposit_cap: policy.deposit_cap,
