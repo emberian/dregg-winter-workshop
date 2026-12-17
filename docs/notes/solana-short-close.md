@@ -65,7 +65,7 @@ existing transaction reader remains a control. Neither reader authenticates
 a bank by itself.
 
 The typed lock uses a distinct nonzero application tag and a separate
-hash domain for its owner. Standard [Spend](../../panzk/lean/PanZk/Authmesh/Pool5SpendSlabEmit.lean)
+hash domain for its owner. Standard [Spend](../../panzk/lean/PanZk/Pool/Pool5SpendSlabEmit.lean)
 and [JoinSplit](../../dreggference/crates/dreggference-wire/src/pool5_joinsplit.rs)
 require zero tags for real inputs. Consolidation enforces that rule too.
 The private PayWord and CoReceipt handlers require their own constructions.

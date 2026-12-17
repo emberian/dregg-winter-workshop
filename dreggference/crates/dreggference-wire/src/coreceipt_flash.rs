@@ -247,7 +247,7 @@ pub const CORECEIPT_OWNER_TAG: &[u8; 9] = b"DRGCRWN/1";
 /// Deterministic in-circuit chained remainder-note salt domain tag (`16 B`, `56 B <= 135 B` 1 block).
 pub const REMAINDER_SALT_TAG: &[u8; 16] = b"DRGCOREC/RSALT/1";
 /// Exact `16 B` domain tag of the deterministic in-circuit `BuyProceedsNote` salt
-/// (`PanZk.Authmesh.CoReceiptFill.prcsSaltTag`).
+/// (`PanZk.Pool.CoReceiptFill.prcsSaltTag`).
 pub const PROCEEDS_SALT_TAG: &[u8; 16] = b"DRGCOREC/PSALT/1";
 /// Domain tag of the `CoReceiptFillClaim` statement binding (`16 B`).
 pub const CORECEIPT_FILL_BIND_DOMAIN: &[u8; 16] = b"DRGCOREC/FILL/v1";
@@ -710,13 +710,13 @@ impl ShieldedCoReceiptTerms {
     }
 
     /// Deterministic `24 B` chained salt for a rolling partial-fill remainder note, matching
-    /// `PanZk.Authmesh.CoReceiptFill.remSalt5` (`TurboSHAKE256_0x1F("DRGCOREC/RSALT/1" || nf || rem_after)[0..24]`).
+    /// `PanZk.Pool.CoReceiptFill.remSalt5` (`TurboSHAKE256_0x1F("DRGCOREC/RSALT/1" || nf || rem_after)[0..24]`).
     pub fn remainder_salt(prev_nullifier: &[u8; 32], rem_after: u64) -> [u8; 24] {
         coreceipt_remainder_salt_in_circuit(prev_nullifier, rem_after)
     }
 
     /// Deterministic `24 B` salt of the `BuyProceedsNote` minted by the fill that consumes the
-    /// order note with nullifier `nf`, matching `PanZk.Authmesh.CoReceiptFill.proceedsSalt5`.
+    /// order note with nullifier `nf`, matching `PanZk.Pool.CoReceiptFill.proceedsSalt5`.
     /// The maker recomputes it from its own `fill_secret` and the public `nf`.
     pub fn proceeds_salt(&self, fill_secret: &[u8; 32], nf: &[u8; 32]) -> [u8; 24] {
         coreceipt_proceeds_salt_in_circuit(&coreceipt_fill_key(&self.app_tag(), fill_secret), nf)
@@ -958,7 +958,7 @@ pub fn coreceipt_fill_binding(
 }
 
 /// Canonical `PQVERF02` `50`-word `statements_root` for `FLASH_BEGIN_CORECEIPT_FILL`, matching
-/// `PanZk.Authmesh.CoReceiptFill.coReceiptFillCircuit` (`actionMode = 0`) with public
+/// `PanZk.Pool.CoReceiptFill.coReceiptFillCircuit` (`actionMode = 0`) with public
 /// `(sell_mint, bus_schema, buy_mint, min_buy_required, buy_delivered, receive_precommit, buy_proceeds_cm)`.
 #[allow(clippy::too_many_arguments)]
 pub fn coreceipt_fill_statements_root(
@@ -1768,18 +1768,18 @@ impl<'a> CancelOrReclaimCoReceiptHead<'a> {
 }
 
 // -------------------------------------------------------------------------------------------------
-// Single-Source `PanZk.Authmesh.CoReceiptFill.coReceiptFillCircuit` Statement & Witness Builder
+// Single-Source `PanZk.Pool.CoReceiptFill.coReceiptFillCircuit` Statement & Witness Builder
 // -------------------------------------------------------------------------------------------------
 
 /// Domain tag of the solver-delegable order `FillKey` (`15 B`, `79 B` 1-block preimage).
 pub const CORECEIPT_FILL_KEY_TAG: &[u8; 15] = b"DRGCOREC/FKEY/1";
 
-/// Unified `coReceiptFillCircuit` action modes matching `PanZk.Authmesh.CoReceiptFill`.
+/// Unified `coReceiptFillCircuit` action modes matching `PanZk.Pool.CoReceiptFill`.
 pub const CORECEIPT_ACTION_FILL: u64 = 0;
 pub const CORECEIPT_ACTION_MAKER_CANCEL: u64 = 1;
 pub const CORECEIPT_ACTION_POST_EXPIRY_RECLAIM: u64 = 2;
 
-/// Number of public `u64` words in `PanZk.Authmesh.CoReceiptFill.coReceiptFillCircuit` (`50` words).
+/// Number of public `u64` words in `PanZk.Pool.CoReceiptFill.coReceiptFillCircuit` (`50` words).
 pub const CORECEIPT_FILL_PUB_WORDS: usize = 50;
 /// Canonical verifier public-I/O block length for `CORECEIPT_FILL_PUB_WORDS` (`2 + 10 * 50 = 502 B`).
 pub const CORECEIPT_FILL_PUB_IO_BYTES: usize = 2 + 10 * CORECEIPT_FILL_PUB_WORDS;
@@ -1795,7 +1795,7 @@ const _: () = {
 };
 
 /// Solver-delegable order `FillKey` (`79 B <= 135 B`, 1 `TurboSHAKE256` block), matching
-/// `PanZk.Authmesh.CoReceiptFill.coReceiptFillKey`.
+/// `PanZk.Pool.CoReceiptFill.coReceiptFillKey`.
 pub fn coreceipt_fill_key(app_tag: &[u8; 32], fill_secret: &[u8; 32]) -> [u8; 32] {
     let mut pre = [0u8; 15 + 64];
     pre[0..15].copy_from_slice(CORECEIPT_FILL_KEY_TAG);
@@ -1807,7 +1807,7 @@ pub fn coreceipt_fill_key(app_tag: &[u8; 32], fill_secret: &[u8; 32]) -> [u8; 32
 }
 
 /// Canonical `ShieldedCoReceipt` note `owner_root` (`73 B <= 135 B`, 1 `TurboSHAKE256` block),
-/// matching `PanZk.Authmesh.CoReceiptFill.coReceiptNoteOwnerRoot`:
+/// matching `PanZk.Pool.CoReceiptFill.coReceiptNoteOwnerRoot`:
 /// `TurboSHAKE256_0x1F("DRGCRWN/1" || fill_key || maker_owner_root)[0..32]`.
 pub fn coreceipt_note_owner_root(fill_key: &[u8; 32], maker_owner_root: &[u8; 32]) -> [u8; 32] {
     let mut pre = [0u8; 9 + 64];
@@ -1820,7 +1820,7 @@ pub fn coreceipt_note_owner_root(fill_key: &[u8; 32], maker_owner_root: &[u8; 32
 }
 
 /// Deterministic in-circuit `24 B` remainder-note salt (`56 B <= 135 B`, 1 `TurboSHAKE256` block),
-/// matching `PanZk.Authmesh.CoReceiptFill.remSalt5`:
+/// matching `PanZk.Pool.CoReceiptFill.remSalt5`:
 /// `TurboSHAKE256_0x1F("DRGCOREC/RSALT/1" || nf || rem_after_le8)[0..24]`.
 pub fn coreceipt_remainder_salt_in_circuit(nf: &[u8; 32], rem_after: u64) -> [u8; 24] {
     let mut pre = [0u8; 16 + 32 + 8];
@@ -1833,7 +1833,7 @@ pub fn coreceipt_remainder_salt_in_circuit(nf: &[u8; 32], rem_after: u64) -> [u8
 }
 
 /// Deterministic in-circuit `24 B` `BuyProceedsNote` salt (`80 B <= 135 B`, 1 `TurboSHAKE256`
-/// block), matching `PanZk.Authmesh.CoReceiptFill.proceedsSalt5`:
+/// block), matching `PanZk.Pool.CoReceiptFill.proceedsSalt5`:
 /// `TurboSHAKE256_0x1F("DRGCOREC/PSALT/1" || fill_key || nf)[0..24]`.
 pub fn coreceipt_proceeds_salt_in_circuit(fill_key: &[u8; 32], nf: &[u8; 32]) -> [u8; 24] {
     let mut pre = [0u8; 16 + 64];
@@ -1846,7 +1846,7 @@ pub fn coreceipt_proceeds_salt_in_circuit(fill_key: &[u8; 32], nf: &[u8; 32]) ->
 }
 
 /// Canonical 1-block (`80 B` payload -> `134 B <= 135 B` total) `DRGLINK/BUS/v1` witness payload
-/// matching `PanZk.Authmesh.CoReceiptFill.coReceiptBusWords`:
+/// matching `PanZk.Pool.CoReceiptFill.coReceiptBusWords`:
 /// `sell_mint(32) || buy_mint(32) || sold_amount_le8 || min_buy_required_le8`.
 pub fn coreceipt_fill_bus_words_80b(
     sell_mint: &[u8; 32],
@@ -1862,7 +1862,7 @@ pub fn coreceipt_fill_bus_words_80b(
     out
 }
 
-/// Public statement (`50` `u64` words) of `PanZk.Authmesh.CoReceiptFill.coReceiptFillCircuit`.
+/// Public statement (`50` `u64` words) of `PanZk.Pool.CoReceiptFill.coReceiptFillCircuit`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CoReceiptFillPublic {
     pub pool_root: [u8; 32],
@@ -1953,7 +1953,7 @@ pub struct CoReceiptBusLinkWitness {
 }
 
 /// Unified witness of a `DRGPOOL5` `ShieldedCoReceipt` Fill (`0`), MakerCancel (`1`), or
-/// PostExpiryReclaim (`2`) transition matching `PanZk.Authmesh.CoReceiptFill.coReceiptFillCircuit`.
+/// PostExpiryReclaim (`2`) transition matching `PanZk.Pool.CoReceiptFill.coReceiptFillCircuit`.
 #[cfg(feature = "alloc")]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CoReceiptFillWitness {
@@ -2344,7 +2344,7 @@ impl CoReceiptFillWitness {
     }
 }
 
-/// Synthesize the single-source `PanZk.Authmesh.CoReceiptFill.coReceiptFillCircuit` public
+/// Synthesize the single-source `PanZk.Pool.CoReceiptFill.coReceiptFillCircuit` public
 /// statement and exact `SlabM` sequential witness trace.
 #[cfg(feature = "alloc")]
 pub fn synthesize_coreceipt_fill_witness(

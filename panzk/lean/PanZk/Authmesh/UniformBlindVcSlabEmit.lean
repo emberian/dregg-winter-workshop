@@ -1,5 +1,5 @@
 import Dsig.Compiler.SlabDsl
-import PanZk.Authmesh.CoReceiptFillSlabEmit
+import PanZk.Pool.CoReceiptFillSlabEmit
 
 /-!
 # Pure-Keccak `UniformPlan` `BlindVC` + Zero-Hop-Leak `CapFold` in `SlabDsl` (`SlabM`, `SLBC` v2)
@@ -47,14 +47,14 @@ open Dsig.Compiler.SlabCircuit
 open Dsig.Compiler.SlabGadgets
 open Dsig.Compiler.SlabKeccak
 open Dsig.Compiler.SlabDsl
-open PanZk.Authmesh.PoolSpend
+open PanZk.Pool.PoolSpend
   (hash32Lo nodeTag poolDomain quadNode QuadStep StepWF climb climb_zero climb_one climb_two
    climb_three pathRoot treeNode treeNode_length pathIdx pathRoot_extract Pool poolLeaf
    poolLeaf_length TraceCollision TraceCollision.pair emptyLeaf)
-open PanZk.Authmesh.Pool5Spend
+open PanZk.Pool.Pool5Spend
   (QuadMemberAt pool5Root four_pow_eq_two_pow digit4_of_two_bits mod_next_four_pow pathIdx_cons_zero)
-open PanZk.Authmesh.CoReceiptFill (busPortLinkTag turboShake1Block32_eq_hash32Lo)
-open PanZk.Authmesh.Pool5Spend.SlabAt
+open PanZk.Pool.CoReceiptFill (busPortLinkTag turboShake1Block32_eq_hash32Lo)
+open PanZk.Pool.Pool5Spend.SlabAt
 
 set_option autoImplicit false
 
@@ -255,7 +255,7 @@ leaf; or that grant's own authentication path collides with the registry tree
 (`Pool5Spend.SlotResolved`). -/
 def RegResolved (dReg : Nat) (regLeaves : Pool) (capId : List (BitVec 64)) : Prop :=
   ∃ slot : BitVec 64, slot.toNat < 4 ^ dReg ∧
-    PanZk.Authmesh.Pool5Spend.SlotResolved dReg regLeaves (vcRegLeaf slot capId 0#64) slot.toNat
+    PanZk.Pool.Pool5Spend.SlotResolved dReg regLeaves (vcRegLeaf slot capId 0#64) slot.toNat
 
 /-! ## 2. Compact `SLBC` v2 `UniformRowBlock` Keccak Bank -/
 
@@ -1712,7 +1712,7 @@ private theorem regMember4_extract (dReg : Nat) (regLeaves : Pool)
     RegResolved dReg regLeaves capId := by
   obtain ⟨slot, hslot, hmem⟩ := hm
   exact ⟨slot, hslot,
-    PanZk.Authmesh.Pool5Spend.slotResolved_of_member dReg regLeaves hreg rfl hmem⟩
+    PanZk.Pool.Pool5Spend.slotResolved_of_member dReg regLeaves hreg rfl hmem⟩
 
 private theorem capReaches_extract (dReg : Nat) (regLeaves : Pool)
     (hreg : ∀ j leaf, regLeaves j = some leaf → leaf.length = 4)
@@ -1763,7 +1763,7 @@ theorem uniformBlindVcCircuit_sound
       VcOpeningAt w (47 + 325 * keccakSlotCount dCred dReg hops) v ∧
       VcChainAt w (47 + 325 * keccakSlotCount dCred dReg hops) dCred dReg hops
         (RegResolved dReg regLeaves) ∧
-      PanZk.Authmesh.Pool5Spend.SlotResolved dCred credLeaves
+      PanZk.Pool.Pool5Spend.SlotResolved dCred credLeaves
         (vcAttrLeaf schemaId issuerEpoch issuerPkDigest v.attrs v.holderBlind)
         v.credLeafIdx.toNat ∧
       CapReaches (RegResolved dReg regLeaves) v.activeHops v.rootCap v.leafCap := by
@@ -1778,7 +1778,7 @@ theorem uniformBlindVcCircuit_sound
     hCredLen hPk hDiscA hSc hScT hCapR hRegLen hLeafH hBus w hsat
   exact ⟨v, hv,
     fun h hh => (hv.2.2.2.2.2.2.2.1 h hh).mono (regMember4_extract dReg regLeaves hreg),
-    PanZk.Authmesh.Pool5Spend.slotResolved_of_member dCred credLeaves hcred rfl v.hcredMember,
+    PanZk.Pool.Pool5Spend.slotResolved_of_member dCred credLeaves hcred rfl v.hcredMember,
     capReaches_extract dReg regLeaves hreg v.hreaches⟩
 
 /-! ## 6. Negative Falsifiability Teeth (`tooth_caveat_escalation_unsat`, `tooth_range_impossible_unsat`) -/

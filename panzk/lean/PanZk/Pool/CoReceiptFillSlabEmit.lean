@@ -1,5 +1,5 @@
 import Dsig.Compiler.SlabDsl
-import PanZk.Authmesh.Pool5SpendSlabEmit
+import PanZk.Pool.Pool5SpendSlabEmit
 
 /-!
 # Unified Rolling Partial-Fill `ShieldedCoReceipt` Fill / Cancel / Reclaim (`DRGPOOL5`) in `SlabM`
@@ -41,22 +41,22 @@ emitter, negative falsifiability teeth, and machine-checked soundness proofs (`0
 Authored end-to-end in `Dsig.Compiler.SlabDsl` (`SlabM`) with **zero** hardcoded magic word offsets.
 -/
 
-namespace PanZk.Authmesh.CoReceiptFill
+namespace PanZk.Pool.CoReceiptFill
 
 open Dsig.Compiler.SlabCircuit
 open Dsig.Compiler.SlabGadgets
 open Dsig.Compiler.SlabKeccak
 open Dsig.Compiler.SlabDsl
-open PanZk.Authmesh.PoolSpend
+open PanZk.Pool.PoolSpend
   (hash32Lo nodeTag poolDomain quadNode QuadStep StepWF climb climb_zero climb_one climb_two
    climb_three pathRoot treeNode treeNode_length pathIdx pathIdx_lt Pool poolLeaf
    poolLeaf_length SpongeQuery TraceCollision TraceCollision.pair TraceCollision.mono emptyLeaf
    encodeSlabCircuitWprg wprgTotalTerms)
-open PanZk.Authmesh.Pool5Spend
+open PanZk.Pool.Pool5Spend
   (pk5Tag own5Tag note5Tag nf5Tag pool5Depth pkPrf5 ownerRoot5 note5Words note5Commit note5Nullifier
    QuadMemberAt pool5Root SlotResolved slotResolved_of_member pathIdx_cons_zero four_pow_eq_two_pow
    digit4_of_two_bits mod_next_four_pow pool5_distinct_note_openings_collision)
-open PanZk.Authmesh.Pool5Spend.SlabAt
+open PanZk.Pool.Pool5Spend.SlabAt
 
 set_option autoImplicit false
 
@@ -555,7 +555,7 @@ def quadMerkleStepW (leafIdx : WWord) (t : Nat) (cur : WVec 4) : SlabM (WVec 4) 
 
 /-- A Merkle step allocates its four masks, four children and the node hash's `325` words. -/
 theorem quadMerkleStepW_adv (leafIdx : WWord) (t : Nat) (cur : WVec 4) :
-    PanZk.Authmesh.Pool5Spend.SlabAt.Adv (quadMerkleStepW leafIdx t cur) 345 :=
+    PanZk.Pool.Pool5Spend.SlabAt.Adv (quadMerkleStepW leafIdx t cur) 345 :=
   fun _ => rfl
 
 /-- Private body of the unified `coReceiptFillCircuit` at 4-ary tree depth `d`. -/
@@ -1523,24 +1523,24 @@ def emitCoReceiptFillWprg (d : Nat) (outPath : String) : IO Unit := do
   IO.FS.writeBinFile outPath bytes
   IO.println s!"coreceipt-fill d={d} wprg: words={c.numWords} pubIo={c.pubIoWords.length} andRows={c.andRows.length} terms={wprgTotalTerms c} bytes={bytes.size}"
 
-end PanZk.Authmesh.CoReceiptFill
+end PanZk.Pool.CoReceiptFill
 
 #assert_std_axioms
-  PanZk.Authmesh.CoReceiptFill.coReceiptFillKey_msg_bytes
-  PanZk.Authmesh.CoReceiptFill.coReceiptNoteOwnerRoot_msg_bytes
-  PanZk.Authmesh.CoReceiptFill.remSalt5_msg_bytes
-  PanZk.Authmesh.CoReceiptFill.proceedsSalt5_msg_bytes
-  PanZk.Authmesh.CoReceiptFill.coReceiptBusPort_msg_bytes
-  PanZk.Authmesh.CoReceiptFill.quadMerkleStepW_sound
-  PanZk.Authmesh.CoReceiptFill.quadMerkleClimbW_sound
-  PanZk.Authmesh.CoReceiptFill.coReceiptFillBody_soundAt
-  PanZk.Authmesh.CoReceiptFill.coReceiptFillM_soundAt
-  PanZk.Authmesh.CoReceiptFill.coReceiptFillCircuit_sat_implies_valid
-  PanZk.Authmesh.CoReceiptFill.coReceiptFillCircuit_sound
-  PanZk.Authmesh.CoReceiptFill.tooth_overfill_unsat
-  PanZk.Authmesh.CoReceiptFill.tooth_zero_fill_unsat
-  PanZk.Authmesh.CoReceiptFill.tooth_fill_standard_note_unsat
-  PanZk.Authmesh.CoReceiptFill.tooth_fill_underpay_buy_unsat
-  PanZk.Authmesh.CoReceiptFill.coReceipt_same_leaf_fillKey
-  PanZk.Authmesh.CoReceiptFill.tooth_fill_cancel_same_nullifier
-  PanZk.Authmesh.CoReceiptFill.tooth_fill_proceeds_openable_by_maker
+  PanZk.Pool.CoReceiptFill.coReceiptFillKey_msg_bytes
+  PanZk.Pool.CoReceiptFill.coReceiptNoteOwnerRoot_msg_bytes
+  PanZk.Pool.CoReceiptFill.remSalt5_msg_bytes
+  PanZk.Pool.CoReceiptFill.proceedsSalt5_msg_bytes
+  PanZk.Pool.CoReceiptFill.coReceiptBusPort_msg_bytes
+  PanZk.Pool.CoReceiptFill.quadMerkleStepW_sound
+  PanZk.Pool.CoReceiptFill.quadMerkleClimbW_sound
+  PanZk.Pool.CoReceiptFill.coReceiptFillBody_soundAt
+  PanZk.Pool.CoReceiptFill.coReceiptFillM_soundAt
+  PanZk.Pool.CoReceiptFill.coReceiptFillCircuit_sat_implies_valid
+  PanZk.Pool.CoReceiptFill.coReceiptFillCircuit_sound
+  PanZk.Pool.CoReceiptFill.tooth_overfill_unsat
+  PanZk.Pool.CoReceiptFill.tooth_zero_fill_unsat
+  PanZk.Pool.CoReceiptFill.tooth_fill_standard_note_unsat
+  PanZk.Pool.CoReceiptFill.tooth_fill_underpay_buy_unsat
+  PanZk.Pool.CoReceiptFill.coReceipt_same_leaf_fillKey
+  PanZk.Pool.CoReceiptFill.tooth_fill_cancel_same_nullifier
+  PanZk.Pool.CoReceiptFill.tooth_fill_proceeds_openable_by_maker

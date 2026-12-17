@@ -1,4 +1,4 @@
-import PanZk.Authmesh.Pool5JoinSplitEvmPorts
+import PanZk.Pool.Pool5JoinSplitEvmPorts
 
 /-!
 # The JSP1 port table
@@ -8,10 +8,10 @@ the physical words read by all 48 ports and relate the equations on these words 
 the logical checkpoint predicate. Serialization and decoding are separate concerns.
 -/
 
-namespace PanZk.Authmesh.Pool5JoinSplitEvm.Ports
+namespace PanZk.Pool.Pool5JoinSplitEvm.Ports
 
 open Dsig.Compiler.SlabKeccak
-open PanZk.Authmesh.Keccak256Slab
+open PanZk.Keccak.Keccak256Slab
 
 set_option autoImplicit false
 
@@ -206,8 +206,8 @@ theorem checkpoints_congr {a b : Nat → BitVec 64}
     obtain ⟨hl, hu⟩ := portIndex_bounds hs ho hj
     first | exact he _ hl hu | exact (he _ hl hu).symm
 
-end PanZk.Authmesh.Pool5JoinSplitEvm.Ports
+end PanZk.Pool.Pool5JoinSplitEvm.Ports
 
-open PanZk.Authmesh.Pool5JoinSplitEvm.Ports in
+open PanZk.Pool.Pool5JoinSplitEvm.Ports in
 #assert_std_axioms layout_sizes k_in_bounds_iff t_in_bounds_iff capacity_index portIndex_range
   portEquations_iff checkpoints_congr

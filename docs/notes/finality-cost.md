@@ -113,10 +113,10 @@ the same compression count with different wiring. The measured payment
 [recursive receipts](endpoint-recursion.md) likewise time another relation.
 Neither result prices a recursive consensus proof.
 
-[Keccak256Slab](../../panzk/lean/PanZk/Authmesh/Keccak256Slab.lean)
+[Keccak256Slab](../../panzk/lean/PanZk/Keccak/Keccak256Slab.lean)
 uses 600 chi rows and 625 words per 24-round permutation, plus sponge
 wiring. A byte string of length L takes floor(L / 136) + 1 permutations.
-The [12-round chunk bank](../../panzk/lean/PanZk/Authmesh/KeccakChunkBank.lean)
+The [12-round chunk bank](../../panzk/lean/PanZk/Keccak/KeccakChunkBank.lean)
 cannot substitute for Ethereum Keccak. Share already checked header
 segments and trie ancestors across queries to the same accepted root.
 

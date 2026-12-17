@@ -102,7 +102,7 @@ The [second market cycle](market-cycle-dec15.md) left 98 checks. The [disruption
 | R014-3 · host | panzk/crates/panzk-zkvm/src/bushel_host.rs | Provision explicit anchor pins for direct mutations and migrate local fixtures. |
 | R077-2 · human | dreggference/web/src/coreceipt.ts | Define a linked MMR capture and decode its separate account offsets, terms and statement before accepting that profile. |
 | S08-1 · human | dreggference/web/scripts/rfq-wallet.mjs | Coordinate Solana and settlement wallet record design. Require owner, chain, vault, scope and commitment match after conductor restart and scan a fresh pinned snapshot before exit. |
-| R065-1 · lean | panzk/lean/PanZk/Authmesh/Pool5JoinSplitAndPoiSlabEmit.lean | Integrate allocKeccakBankS and bankBlocks_sat, measure full aligned rows and check mkPoiPubIo and binding against native lowerer before adopting a different key. |
+| R065-1 · lean | panzk/lean/PanZk/Pool/Pool5JoinSplitAndPoiSlabEmit.lean | Integrate allocKeccakBankS and bankBlocks_sat, measure full aligned rows and check mkPoiPubIo and binding against native lowerer before adopting a different key. |
 | R006-1 · mpc | hfhss/crates/bonsai-model/src/algebraic_mpc.rs | Design transcript-bound tiles retaining global OT indices, independent checks and sacrifice guarantees. Test at full width under a memory cap. |
 | R007-1 · mpc | hfhss/crates/bonsai-model/src/algebraic_mpc.rs | Introduce a compact checked dot relation over shared operands. Verify FLIOP challenge, grouping and row equality before using tiled memory. |
 | R070-3 · mpc | hfhss/crates/dark-pouw/src/single_server_fhe.rs | Add verifiable key-switch, rescale and bias transitions and wire the complete stack only after parity and transcript-cost tests. |

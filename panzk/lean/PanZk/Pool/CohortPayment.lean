@@ -1,4 +1,4 @@
-import PanZk.Authmesh.PrefixParity
+import PanZk.Pool.PrefixParity
 
 /-!
 # A fixed-denomination payment from an authenticated prefix
@@ -15,7 +15,7 @@ one scope and denomination, with separate domains. The nullifier includes the
 absolute position and excludes the mutable prefix length.
 -/
 
-namespace PanZk.Authmesh.CohortPayment
+namespace PanZk.Pool.CohortPayment
 
 open PrefixParity
 
@@ -261,4 +261,4 @@ theorem Spend.conserves (h : Spend commit nullifier ledger spent key pos)
   simp only [List.length_append, List.length_cons, List.length_nil, List.nodup_cons]
   exact ⟨⟨h.fresh, unique⟩, by omega, by omega, by omega⟩
 
-end PanZk.Authmesh.CohortPayment
+end PanZk.Pool.CohortPayment

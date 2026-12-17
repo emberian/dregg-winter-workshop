@@ -3127,7 +3127,7 @@ fn anon_pool_e2e_gate_is_pinned_at_init_and_opens_fail_closed_without_a_spend_re
     assert_eq!(vault_state(&env.svm), (TEST_SPEND_GATE, denom, 1, 0));
 }
 
-/// The Lean-emitted pool-spend circuit (`PanZk.Authmesh.PoolSpend.poolSpendCircuit`).
+/// The Lean-emitted pool-spend circuit (`PanZk.Pool.PoolSpend.poolSpendCircuit`).
 const POOL_SPEND_WPRG: &[u8] =
     include_bytes!("../../dreggference-wire/artifacts/pool_spend_q10.wprg");
 

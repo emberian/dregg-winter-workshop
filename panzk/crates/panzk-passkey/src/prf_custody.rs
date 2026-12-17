@@ -66,7 +66,7 @@ pub const PRF_MASTER_SALT_PREFIX: &[u8] = b"DRGPOOL5/PRF-MASTER/v1|";
 /// Domain tag for `sk_spend`.
 pub const SPEND_KEY_TAG: &[u8] = b"DRGPOOL5/SPEND/v1";
 /// Domain tag for domain-separated `sk_spend` (`21 B + 32 B = 53 B`, 1-block `Keccak-p[1600,12]`,
-/// matching `PanZk.Authmesh.Pool5JoinSplitAndPoi.spendKeyTag`).
+/// matching `PanZk.Pool.Pool5JoinSplitAndPoi.spendKeyTag`).
 pub const SPEND_KEY_DOMAIN_TAG: &[u8] = b"DRGPOOL5/SPEND-KEY/v1";
 /// Domain tag for `pk_prf` (`14 B + 32 B = 46 B`, 1-block `Keccak-p[1600,12]`).
 pub const PK_PRF_TAG: &[u8; 14] = b"DRGPOOL5/PK/v1";
@@ -74,7 +74,7 @@ pub const PK_PRF_TAG: &[u8; 14] = b"DRGPOOL5/PK/v1";
 pub const VIEW_KEY_TAG: &[u8] = b"DRGPOOL5/VIEW/v1";
 /// Domain tag for the read-only scoped audit viewing key root `vk_audit`
 /// (`22 B + 32 B = 54 B`, 1-block `Keccak-p[1600,12]`, strictly domain-separated from spend keys,
-/// matching `PanZk.Authmesh.Pool5JoinSplitAndPoi.viewAuditTag`).
+/// matching `PanZk.Pool.Pool5JoinSplitAndPoi.viewAuditTag`).
 pub const VIEW_AUDIT_KEY_TAG: &[u8] = b"DRGPOOL5/VIEW-AUDIT/v1";
 /// Domain tag for deriving a scoped read-only auditor/tax viewing key from `vk_audit_root`.
 pub const VIEW_AUDIT_SCOPE_TAG: &[u8] = b"DRGPOOL5/VIEW-SCOPE/v1";
@@ -234,7 +234,7 @@ impl PrfRotationSalts {
 /// Pure-hash shielded spend public key (`46 B`, 1-block `TurboSHAKE256`, `0x1F`):
 /// `pk_prf = TurboSHAKE256("DRGPOOL5/PK/v1" || sk_spend)[0..32]`.
 ///
-/// Bit-identical to `dreggference_wire::pool5::pool5_pk_prf` and `PanZk.Authmesh.Pool5Spend.pkPrf5`.
+/// Bit-identical to `dreggference_wire::pool5::pool5_pk_prf` and `PanZk.Pool.Pool5Spend.pkPrf5`.
 pub fn derive_pk_prf(sk_spend: &[u8; 32]) -> [u8; 32] {
     tshake32(&[PK_PRF_TAG, sk_spend])
 }
@@ -242,7 +242,7 @@ pub fn derive_pk_prf(sk_spend: &[u8; 32]) -> [u8; 32] {
 /// Two-branch `DRGPOOL5` note & `CoReceipt` ownership commitment (`73 B`, 1-block `TurboSHAKE256`, `0x1F`):
 /// `owner_root = TurboSHAKE256("DRGOWN/v1" || pk_prf || guardian_policy_root)[0..32]`.
 ///
-/// Bit-identical to `dreggference_wire::pool5::pool5_owner_root` and `PanZk.Authmesh.Pool5Spend.ownerRoot5`.
+/// Bit-identical to `dreggference_wire::pool5::pool5_owner_root` and `PanZk.Pool.Pool5Spend.ownerRoot5`.
 pub fn compute_owner_root(pk_prf: &[u8; 32], guardian_policy_root: &[u8; 32]) -> [u8; 32] {
     tshake32(&[OWNER_ROOT_TAG, pk_prf, guardian_policy_root])
 }
@@ -580,7 +580,7 @@ pub fn open_audit_note_opening(
 /// directly from the FaceID WebAuthn PRF root:
 /// `TurboSHAKE256("DRGPOOL5/VIEW-AUDIT/v1" || s_prf)[0..32]` (`54 B`, 1-block `Keccak-p[1600,12]`).
 ///
-/// Bit-identical to `PanZk.Authmesh.Pool5JoinSplitAndPoi.vkAuditFromPrf` and
+/// Bit-identical to `PanZk.Pool.Pool5JoinSplitAndPoi.vkAuditFromPrf` and
 /// `dreggference_wire::pool5::pool5_vk_audit_root`. Carries ZERO spend or nullifier-derivation
 /// authority (`tooth_viewing_key_cannot_derive_nullifier`).
 pub fn derive_vk_audit_root(prf_secret: &[u8; 32]) -> Zeroizing<[u8; 32]> {
@@ -588,7 +588,7 @@ pub fn derive_vk_audit_root(prf_secret: &[u8; 32]) -> Zeroizing<[u8; 32]> {
 }
 
 /// Derive the domain-separated `32 B` spend key `TurboSHAKE256("DRGPOOL5/SPEND-KEY/v1" || s_prf)[0..32]`
-/// (`53 B`, 1-block `Keccak-p[1600,12]`), matching `PanZk.Authmesh.Pool5JoinSplitAndPoi.skSpendFromPrf`.
+/// (`53 B`, 1-block `Keccak-p[1600,12]`), matching `PanZk.Pool.Pool5JoinSplitAndPoi.skSpendFromPrf`.
 pub fn derive_spend_key_domain_separated(prf_secret: &[u8; 32]) -> Zeroizing<[u8; 32]> {
     Zeroizing::new(tshake32(&[SPEND_KEY_DOMAIN_TAG, prf_secret]))
 }

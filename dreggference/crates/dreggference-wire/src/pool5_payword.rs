@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 //! Zero-alloc `#![no_std]` `DRGPAYW/v1` Shielded PayWord Streaming Channel Sub-Protocol in
-//! `DRGPOOL5`, matching `PanZk.Authmesh.Pool5PayWord.pool5PayWordSettleCircuit` (`SlabM` / `WPRG` v1).
+//! `DRGPOOL5`, matching `PanZk.Pool.Pool5PayWord.pool5PayWordSettleCircuit` (`SlabM` / `WPRG` v1).
 //!
 //! Collapses streaming micropayment tabs (`DTIK0001` / `DVCH0001` `108 B` hash-chain frames for
 //! inference tokens and onion relays) directly onto `DRGPOOL5`'s `135 B` `DrgPool5Note`:
@@ -59,7 +59,7 @@ pub const PAYWORD_STEP_TAG: &[u8; 8] = b"DRGPW12\x01";
 /// Exact `17 B` domain tag of deterministic on-chain `SETTLE_OR_REFUND_POOL5_PAYWORD` binding.
 pub const POOL5_PAYWORD_BIND_DOMAIN: &[u8; 17] = b"DRGPAYW/SETTLE/v1";
 
-/// Number of public `u64` words in `PanZk.Authmesh.Pool5PayWord.pool5PayWordSettleCircuit` (`26`).
+/// Number of public `u64` words in `PanZk.Pool.Pool5PayWord.pool5PayWordSettleCircuit` (`26`).
 pub const POOL5_PAYWORD_PUB_WORDS: usize = 26;
 /// Public `settle_mode` of a recipient tick settlement (`k > 0`).
 pub const PAYWORD_SETTLE_MODE_TICKS: u64 = 0;
@@ -134,7 +134,7 @@ impl From<TabVoucherError> for Pool5PayWordError {
 }
 
 /// Compute the acyclic `98 B` 1-block channel parameter domain digest matching
-/// `PanZk.Authmesh.Pool5PayWord.payWordChanDomain`.
+/// `PanZk.Pool.Pool5PayWord.payWordChanDomain`.
 pub fn payword_chan_domain(
     max_ticks: u64,
     unit_price: u64,
@@ -152,7 +152,7 @@ pub fn payword_chan_domain(
 }
 
 /// One `Keccak-p[1600,12]` (`TurboSHAKE256`) PayWord step domain-bound to `chan_domain` (`72 B`),
-/// matching `PanZk.Authmesh.Pool5PayWord.payWordStep12` bit-for-bit.
+/// matching `PanZk.Pool.Pool5PayWord.payWordStep12` bit-for-bit.
 pub fn payword_step_ts12(chan_domain: &[u8; 32], cur: &[u8; 32]) -> [u8; 32] {
     let mut body = [0u8; 64];
     body[0..32].copy_from_slice(chan_domain);
@@ -530,7 +530,7 @@ impl ShieldedPayWordVerifier {
     }
 }
 
-/// Public statement (`26` `u64` words) of `PanZk.Authmesh.Pool5PayWord.pool5PayWordSettleCircuit`.
+/// Public statement (`26` `u64` words) of `PanZk.Pool.Pool5PayWord.pool5PayWordSettleCircuit`.
 /// Leaks ZERO payer↔payee identities, asset IDs, tick counts, or amounts on-chain!
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Pool5PayWordSettlePublic {
@@ -559,7 +559,7 @@ impl Pool5PayWordSettlePublic {
     }
 
     /// Enforce both the on-chain slot gate ([`Self::check_slot_gate`]) and the dual-note mode
-    /// invariants of `PanZk.Authmesh.Pool5PayWord.pool5PayWordSettleCircuit`:
+    /// invariants of `PanZk.Pool.Pool5PayWord.pool5PayWordSettleCircuit`:
     /// - non-zero nullifier `nf`;
     /// - tick settlement (`settle_mode == 0`): non-zero `payee_proceeds_cm` (`k > 0`, `unit_price > 0`);
     /// - post-expiry refund (`settle_mode == 1`): `current_slot >= expiry_slot`, zero
@@ -635,7 +635,7 @@ impl Pool5PayWordSettlePublic {
 }
 
 /// Complete witness of a `DRGPAYW/v1` shielded PayWord channel settlement matching
-/// `PanZk.Authmesh.Pool5PayWord.pool5PayWordSettleCircuit`.
+/// `PanZk.Pool.Pool5PayWord.pool5PayWordSettleCircuit`.
 #[cfg(feature = "alloc")]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Pool5PayWordSettleWitness {
@@ -772,7 +772,7 @@ impl Pool5PayWordSettleWitness {
             binding: self.binding,
         };
 
-        // Sequential SlabM cursor matching `PanZk.Authmesh.Pool5PayWord.pool5PayWordSettleM`:
+        // Sequential SlabM cursor matching `PanZk.Pool.Pool5PayWord.pool5PayWordSettleM`:
         let mut w = Vec::with_capacity(pool5_payword_words(self.depth, self.max_steps));
         let push32 = |w: &mut Vec<u64>, v: &[u8; 32]| {
             for i in 0..4 {
@@ -953,7 +953,7 @@ impl Pool5PayWordSettleWitness {
     }
 }
 
-/// Synthesize the single-source `PanZk.Authmesh.Pool5PayWord.pool5PayWordSettleCircuit` public
+/// Synthesize the single-source `PanZk.Pool.Pool5PayWord.pool5PayWordSettleCircuit` public
 /// statement and exact `SlabM` sequential witness trace.
 #[cfg(feature = "alloc")]
 pub fn synthesize_pool5_payword_witness(

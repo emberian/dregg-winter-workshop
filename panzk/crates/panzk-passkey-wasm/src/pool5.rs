@@ -15,7 +15,7 @@
 //!   before decapsulation, verifying note ownership, and computing each discovered note's exact
 //!   `135 B` [`DrgPool5Note::commitment`] and `111 B` deployment-bound [`pool5_nullifier`].
 //! * Spend proofs synthesize the exact single-source Lean-emitted `pool5SpendWprg` witness
-//!   (`PanZk.Authmesh.Pool5Spend.pool5SpendCircuit`), generate the `dsig-solana-wire` HVZK proof
+//!   (`PanZk.Pool.Pool5Spend.pool5SpendCircuit`), generate the `dsig-solana-wire` HVZK proof
 //!   (`Everyday80` or `Standard128`), locally verify it against the pinned VK digest before
 //!   submission, and scrub the secret witness trace before returning.
 
@@ -63,12 +63,12 @@ pub const POOL5_DESCRIPTOR_LEN: usize = 32 * 5 + MLKEM1024_EK_BYTES;
 /// Exact encoded byte length of one [`QuadStep`] (`position(1) || siblings(3 * 32) = 97 B`).
 pub const QUAD_STEP_ENCODED_LEN: usize = 1 + 3 * 32;
 
-/// Single-source Lean-emitted (`PanZk.Authmesh.Pool5Spend.pool5SpendWprg`) depth-12 `WPRG` v1
+/// Single-source Lean-emitted (`PanZk.Pool.Pool5Spend.pool5SpendWprg`) depth-12 `WPRG` v1
 /// circuit (`11,982` words, `12,067` AND rows), gzip-compressed (`373 KiB`).
 static POOL5_SPEND_D12_WPRG_GZ: &[u8] =
     include_bytes!("../../../../dreggference/crates/dreggference-wire/artifacts/pool5_spend_d12.wprg.gz");
 
-/// Single-source Lean-emitted (`PanZk.Authmesh.Pool5Spend.pool5SpendCircuit 2`) depth-2 fast-mode
+/// Single-source Lean-emitted (`PanZk.Pool.Pool5Spend.pool5SpendCircuit 2`) depth-2 fast-mode
 /// `WPRG` v1 circuit (`5,082` words, `5,047` AND rows), gzip-compressed (`160 KiB`).
 static POOL5_SPEND_D2_WPRG_GZ: &[u8] =
     include_bytes!("../../../../dreggference/crates/dreggference-wire/artifacts/pool5_spend_d2.wprg.gz");
@@ -76,12 +76,12 @@ static POOL5_SPEND_D2_WPRG_GZ: &[u8] =
 static VK_CACHE_D12: OnceLock<(Vec<u8>, [u8; 32])> = OnceLock::new();
 static VK_CACHE_D2: OnceLock<(Vec<u8>, [u8; 32])> = OnceLock::new();
 
-/// Single-source Lean-emitted (`PanZk.Authmesh.Pool5JoinSplitAndPoi.pool5JoinSplitWprg 12`)
+/// Single-source Lean-emitted (`PanZk.Pool.Pool5JoinSplitAndPoi.pool5JoinSplitWprg 12`)
 /// depth-12 `2-in / 2-out` gasless JoinSplit `WPRG` v1 circuit (`12,992` words, `42` public words).
 static POOL5_JOINSPLIT_D12_WPRG_GZ: &[u8] =
     include_bytes!("../../../../dreggference/crates/dreggference-wire/artifacts/pool5_joinsplit_d12.wprg.gz");
 
-/// Single-source Lean-emitted (`PanZk.Authmesh.Pool5JoinSplitAndPoi.pool5JoinSplitWprg 2`)
+/// Single-source Lean-emitted (`PanZk.Pool.Pool5JoinSplitAndPoi.pool5JoinSplitWprg 2`)
 /// depth-2 fast-mode `2-in / 2-out` gasless JoinSplit `WPRG` v1 circuit (`6,092` words, `42` public words).
 static POOL5_JOINSPLIT_D2_WPRG_GZ: &[u8] =
     include_bytes!("../../../../dreggference/crates/dreggference-wire/artifacts/pool5_joinsplit_d2.wprg.gz");

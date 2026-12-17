@@ -29,8 +29,8 @@ namespace Dreggference.Evm.P3S03Program
 set_option autoImplicit false
 open Dsig.Compiler.SlabCircuit Dsig.Compiler.SlabKeccak Dsig.Compiler.SlabGadgets
 open Dsig.Piop Dsig.Piop.Twist CommRingOps LawfulCommRing
-open PanZk.Authmesh.Pool5JoinSplitEvm PanZk.Authmesh.Pool5JoinSplitEvm.Ports
-open PanZk.Authmesh.Keccak256Slab
+open PanZk.Pool.Pool5JoinSplitEvm PanZk.Pool.Pool5JoinSplitEvm.Ports
+open PanZk.Keccak.Keccak256Slab
 open Dreggference.Evm.NativePaymentSound Dreggference.Evm.P3Linear Dreggference.Evm.P3S03Graph
 
 /-! ## Bits of a shifted word -/

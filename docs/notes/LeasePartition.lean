@@ -1,5 +1,5 @@
 -- SPDX-License-Identifier: Apache-2.0 OR MIT
-import PanZk.Authmesh.Pool5PayWordSlabEmit
+import PanZk.Pool.Pool5PayWordSlabEmit
 
 /-!
 From panzk/lean with Pool5PayWordSlabEmit built, run
@@ -13,7 +13,7 @@ been checked for the live pool, their common root remains accepted, the host
 has space, and nullifier consumption and credit are atomic.
 -/
 namespace LeasePartition
-open PanZk.Authmesh.Pool5PayWord
+open PanZk.Pool.Pool5PayWord
 set_option autoImplicit false
 
 /-- A dyadic block of ticks [index * 2^level, (index + 1) * 2^level). -/

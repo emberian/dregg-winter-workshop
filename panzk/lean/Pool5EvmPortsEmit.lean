@@ -1,6 +1,6 @@
-import PanZk.Authmesh.Pool5JoinSplitEvmPorts
+import PanZk.Pool.Pool5JoinSplitEvmPorts
 
-open PanZk.Authmesh.Pool5JoinSplitEvm.Ports
+open PanZk.Pool.Pool5JoinSplitEvm.Ports
 
 def main (args : List String) : IO Unit := do
   match args with

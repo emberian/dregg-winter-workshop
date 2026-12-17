@@ -285,24 +285,24 @@
     },
     {
       "package": "panzk/lean",
-      "module": "PanZk.Authmesh.Pool5SpendSlabEmit",
-      "theorem": "PanZk.Authmesh.Pool5Spend.pool5SpendCircuit_sound",
-      "artifact_const": "PanZk.Authmesh.Pool5Spend.pool5SpendCircuit",
-      "target_const": "PanZk.Authmesh.Pool5Spend.ValidInput5"
+      "module": "PanZk.Pool.Pool5SpendSlabEmit",
+      "theorem": "PanZk.Pool.Pool5Spend.pool5SpendCircuit_sound",
+      "artifact_const": "PanZk.Pool.Pool5Spend.pool5SpendCircuit",
+      "target_const": "PanZk.Pool.Pool5Spend.ValidInput5"
     },
     {
       "package": "panzk/lean",
-      "module": "PanZk.Authmesh.CoReceiptFillSlabEmit",
-      "theorem": "PanZk.Authmesh.CoReceiptFill.coReceiptFillCircuit_sound",
-      "artifact_const": "PanZk.Authmesh.CoReceiptFill.coReceiptFillCircuit",
-      "target_const": "PanZk.Authmesh.CoReceiptFill.ValidCoReceiptFill"
+      "module": "PanZk.Pool.CoReceiptFillSlabEmit",
+      "theorem": "PanZk.Pool.CoReceiptFill.coReceiptFillCircuit_sound",
+      "artifact_const": "PanZk.Pool.CoReceiptFill.coReceiptFillCircuit",
+      "target_const": "PanZk.Pool.CoReceiptFill.ValidCoReceiptFill"
     },
     {
       "package": "panzk/lean",
-      "module": "PanZk.Authmesh.Pool5ConsolidateSlabEmit",
-      "theorem": "PanZk.Authmesh.Pool5Consolidate.pool5ConsolidateCircuit_sound",
-      "artifact_const": "PanZk.Authmesh.Pool5Consolidate.pool5ConsolidateCircuit",
-      "target_const": "PanZk.Authmesh.Pool5Consolidate.ValidPool5Consolidate"
+      "module": "PanZk.Pool.Pool5ConsolidateSlabEmit",
+      "theorem": "PanZk.Pool.Pool5Consolidate.pool5ConsolidateCircuit_sound",
+      "artifact_const": "PanZk.Pool.Pool5Consolidate.pool5ConsolidateCircuit",
+      "target_const": "PanZk.Pool.Pool5Consolidate.ValidPool5Consolidate"
     },
     {
       "package": "panzk/lean",
@@ -313,24 +313,24 @@
     },
     {
       "package": "panzk/lean",
-      "module": "PanZk.Authmesh.Pool5JoinSplitAndPoiSlabEmit",
-      "theorem": "PanZk.Authmesh.Pool5JoinSplitAndPoi.pool5JoinSplitCircuit_sound",
-      "artifact_const": "PanZk.Authmesh.Pool5JoinSplitAndPoi.pool5JoinSplitCircuit",
-      "target_const": "PanZk.Authmesh.Pool5JoinSplitAndPoi.ValidPool5JoinSplit"
+      "module": "PanZk.Pool.Pool5JoinSplitAndPoiSlabEmit",
+      "theorem": "PanZk.Pool.Pool5JoinSplitAndPoi.pool5JoinSplitCircuit_sound",
+      "artifact_const": "PanZk.Pool.Pool5JoinSplitAndPoi.pool5JoinSplitCircuit",
+      "target_const": "PanZk.Pool.Pool5JoinSplitAndPoi.ValidPool5JoinSplit"
     },
     {
       "package": "panzk/lean",
-      "module": "PanZk.Authmesh.Pool5JoinSplitAndPoiSlabEmit",
-      "theorem": "PanZk.Authmesh.Pool5JoinSplitAndPoi.pool5JoinSplitBankedCircuit_sound",
-      "artifact_const": "PanZk.Authmesh.Pool5JoinSplitAndPoi.pool5JoinSplitBankedCircuit",
-      "target_const": "PanZk.Authmesh.Pool5JoinSplitAndPoi.ValidPool5JoinSplit"
+      "module": "PanZk.Pool.Pool5JoinSplitAndPoiSlabEmit",
+      "theorem": "PanZk.Pool.Pool5JoinSplitAndPoi.pool5JoinSplitBankedCircuit_sound",
+      "artifact_const": "PanZk.Pool.Pool5JoinSplitAndPoi.pool5JoinSplitBankedCircuit",
+      "target_const": "PanZk.Pool.Pool5JoinSplitAndPoi.ValidPool5JoinSplit"
     },
     {
       "package": "panzk/lean",
-      "module": "PanZk.Authmesh.Pool5JoinSplitEvmSlabEmit",
-      "theorem": "PanZk.Authmesh.Pool5JoinSplitEvm.pool5JoinSplitEvmCircuit_sat_implies_valid",
-      "artifact_const": "PanZk.Authmesh.Pool5JoinSplitEvm.pool5JoinSplitEvmCircuit",
-      "target_const": "PanZk.Authmesh.Pool5JoinSplitEvm.ValidPool5JoinSplitEvm"
+      "module": "PanZk.Pool.Pool5JoinSplitEvmSlabEmit",
+      "theorem": "PanZk.Pool.Pool5JoinSplitEvm.pool5JoinSplitEvmCircuit_sat_implies_valid",
+      "artifact_const": "PanZk.Pool.Pool5JoinSplitEvm.pool5JoinSplitEvmCircuit",
+      "target_const": "PanZk.Pool.Pool5JoinSplitEvm.ValidPool5JoinSplitEvm"
     }
   ]
 }

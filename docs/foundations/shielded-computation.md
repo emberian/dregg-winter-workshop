@@ -29,7 +29,7 @@ completely.
   cumulative claim and a timeout refund consume the same note. The public
   mode and expiry leak information. Payee collection after expiry can race
   refund. Set a service cutoff early enough for collection and specify the
-  ordering domain and grace period. The [Lean result](../../panzk/lean/PanZk/Authmesh/Pool5PayWordSlabEmit.lean)
+  ordering domain and grace period. The [Lean result](../../panzk/lean/PanZk/Pool/Pool5PayWordSlabEmit.lean)
   about the shared nullifier assumes trace binding. The public inference
   [tab and dispute path](../../dreggference/docs/SECURITY_MODEL.md) uses a
   different protocol.

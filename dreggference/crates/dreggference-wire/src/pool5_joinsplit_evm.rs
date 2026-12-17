@@ -3,7 +3,7 @@
 //! 4-ary tree, three output notes (the relayer is paid with the shielded `cm_out[2]`), 128-bit
 //! amounts, and the `SpendParams` statement of `spendPrivate`.
 //!
-//! The circuit is `PanZk.Authmesh.Pool5JoinSplitEvm.pool5JoinSplitEvmCircuit d` (Lean, emitted as
+//! The circuit is `PanZk.Pool.Pool5JoinSplitEvm.pool5JoinSplitEvmCircuit d` (Lean, emitted as
 //! `artifacts/pool5_joinsplit_evm_keccak256_d{d}.wprg.gz`); this module computes its statement and
 //! the exact witness trace in the Lean allocation order. The hashes the vault recomputes on chain
 //! are byte for byte those of `Dreggference.Evm.DreggFiVaultHelpers`:

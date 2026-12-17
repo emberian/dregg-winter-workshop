@@ -2,7 +2,7 @@
 //! Proof-of-Innocence (`Pool5AssociationProof`, `SLBC` v2 `UniformRowBlock`) over
 //! `MicroVoleithProver` (`< 60 ms`) and `UniformPlan` (`ZkPcsMode::Uniform`).
 //!
-//! All circuits are authored single-source in Lean 4 (`PanZk.Authmesh.Pool5JoinSplitAndPoi`),
+//! All circuits are authored single-source in Lean 4 (`PanZk.Pool.Pool5JoinSplitAndPoi`),
 //! pinned as `.slbc` bytes, and proved/verified strictly through `dsig_slab::slab_circuit` and
 //! `dsig_slab::MicroVoleithProver` (zero Rust-constructed word rows).
 
@@ -118,7 +118,7 @@ pub fn loaded_joinsplit_d2_circuit() -> &'static LoadedSlabCircuit {
     })
 }
 
-/// Public Proof-of-Innocence verification mode matching `PanZk.Authmesh.Pool5JoinSplitAndPoi`.
+/// Public Proof-of-Innocence verification mode matching `PanZk.Pool.Pool5JoinSplitAndPoi`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u64)]
 pub enum PoiMode {
@@ -192,7 +192,7 @@ fn fill_keccak_slot_bytes(trace: &mut [u64], slot_base: usize, tag: &[u8], body:
 }
 
 /// Sparse 4-ary `TurboSHAKE256` Merkle tree shared by [`CleanAssociationTree`] and
-/// [`BadDepositGapTree`], matching `PanZk.Authmesh.Pool5Spend.pool5Root`.
+/// [`BadDepositGapTree`], matching `PanZk.Pool.Pool5Spend.pool5Root`.
 #[derive(Clone, Debug)]
 struct SparseQuadTree {
     depth: usize,
@@ -422,7 +422,7 @@ impl BadDepositGapTree {
     }
 }
 
-/// Public statement (`18` `u64` words) of `PanZk.Authmesh.Pool5JoinSplitAndPoi.pool5AssociationProofCircuit`.
+/// Public statement (`18` `u64` words) of `PanZk.Pool.Pool5JoinSplitAndPoi.pool5AssociationProofCircuit`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Pool5PoiPublic {
     pub pool_scope: [u8; 32],
@@ -448,7 +448,7 @@ impl Pool5PoiPublic {
 }
 
 /// Complete witness of a zero-wait `Pool5AssociationProof` matching
-/// `PanZk.Authmesh.Pool5JoinSplitAndPoi.pool5AssociationProofM`.
+/// `PanZk.Pool.Pool5JoinSplitAndPoi.pool5AssociationProofM`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Pool5PoiWitness {
     pub depth: usize,

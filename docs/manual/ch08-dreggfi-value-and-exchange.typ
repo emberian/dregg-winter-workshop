@@ -95,7 +95,7 @@ A zero-value dummy makes room for a one-note payment in a two-input statement. I
 #counterexample-box(
   "The same 100 units in both input slots",
   [A proof that checked only paths and balance could open one 100-unit note twice and balance outputs of 150 and 50. Inserting the same key twice into a set records only one spend. JoinSplit requires `nf0 != nf1`. Consolidation examines all $binom(8, 2) = 28$ pairs, gating the comparison on both slots being active so that inactive padding can repeat.],
-  src: "pool5_joinsplit.rs · PanZk/Authmesh/Pool5ConsolidateSlabEmit.lean",
+  src: "pool5_joinsplit.rs · PanZk/Pool/Pool5ConsolidateSlabEmit.lean",
 )
 
 === What the relayer may choose

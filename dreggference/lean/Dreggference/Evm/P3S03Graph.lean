@@ -1,5 +1,5 @@
 -- SPDX-License-Identifier: Apache-2.0 OR MIT
-import PanZk.Authmesh.Pool5JoinSplitEvmPortsQuarter
+import PanZk.Pool.Pool5JoinSplitEvmPortsQuarter
 
 /-!
 # The S03 transfer graph
@@ -30,8 +30,8 @@ namespace Dreggference.Evm.P3S03Graph
 set_option autoImplicit false
 open Dsig.Compiler.SlabCircuit Dsig.Compiler.SlabKeccak Dsig.Compiler.SlabGadgets
 open Dsig.Compiler.SlabDsl
-open PanZk.Authmesh.Pool5JoinSplitEvm PanZk.Authmesh.Pool5JoinSplitEvm.Ports
-open PanZk.Authmesh.Keccak256Slab
+open PanZk.Pool.Pool5JoinSplitEvm PanZk.Pool.Pool5JoinSplitEvm.Ports
+open PanZk.Keccak.Keccak256Slab
 open Dsig.Emit.MlDsa (keccakRC keccakRho)
 
 def start := 49152

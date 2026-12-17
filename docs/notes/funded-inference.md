@@ -140,7 +140,7 @@ The test submits both proofs in either order against the common funding root on 
 
 Binding a ciphertext to a valid proof leaves the worker free to supply garbage. The old settlement also let the worker choose the refund salt. Knowing the exact amount was insufficient to open the note.
 
-[The Lean settlement circuit](../../panzk/lean/PanZk/Authmesh/Pool5PayWordSlabEmit.lean) now routes the original private funding salt into the refund commitment. Use an independent random salt per channel. The input carries a nonzero PayWord tag and the refund is a standard note. The worker already knows both note openings. No additional field becomes public. The theorem `payword_refund_recoverable` bounds the search even if the worker collected an earlier voucher. Try tick counts 0 through the agreed maximum, at most 17 candidates. For each positive remainder, reconstruct the standard note and compare its commitment to the refund leaf.
+[The Lean settlement circuit](../../panzk/lean/PanZk/Pool/Pool5PayWordSlabEmit.lean) now routes the original private funding salt into the refund commitment. Use an independent random salt per channel. The input carries a nonzero PayWord tag and the refund is a standard note. The worker already knows both note openings. No additional field becomes public. The theorem `payword_refund_recoverable` bounds the search even if the worker collected an earlier voucher. Try tick counts 0 through the agreed maximum, at most 17 candidates. For each positive remainder, reconstruct the standard note and compare its commitment to the refund leaf.
 
 The [SDK wallet](../../dreggference/crates/dreggference-sdk/src/dreggfi_router.rs) checks the funding opening and payer. It looks up the channel nullifier in the host's authenticated append history. A successful settlement records the refund leaf and memo position, or exhaustion. The wallet recomputes the ordinary refund nullifier and distinguishes unspent from already withdrawn. A mixed branch exercises a timeout whose actual leaf differs from the predicted memo position after the other worker collects first. Production wallets need authenticated settlement history and current inclusion paths.
 
@@ -149,7 +149,7 @@ Both PayWord verification keys changed. Only new pools pinned to these keys have
 ```sh
 cd panzk/lean   # after lake build PanZk; checks both shipped PayWord programs against the Lean emitter
 for d in 2 12; do
-  printf 'import PanZk.Authmesh.Pool5PayWordSlabEmit\n#eval PanZk.Authmesh.Pool5PayWord.emitPool5PayWordWprg %s 16 "/tmp/payword_d%s.wprg"\n' $d $d | lake env lean -M 8000 --stdin
+  printf 'import PanZk.Pool.Pool5PayWordSlabEmit\n#eval PanZk.Pool.Pool5PayWord.emitPool5PayWordWprg %s 16 "/tmp/payword_d%s.wprg"\n' $d $d | lake env lean -M 8000 --stdin
   gzip -dc ../../dreggference/crates/dreggference-wire/artifacts/pool5_payword_d${d}_s16.wprg.gz | cmp - /tmp/payword_d$d.wprg
 done
 cd ../..

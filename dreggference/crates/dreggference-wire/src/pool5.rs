@@ -3,7 +3,7 @@
 //! `111 B` nullifier, `2-in / 3-out` overflow-free conservation, `app_tag` dispatch (standard
 //! notes, shielded `PayWord` channels with shielded `refund_precommit`, and stateful partial-fill
 //! `ShieldedCoReceipt` notes), zero-copy depth-12 4-ary `TurboSHAKE256` pool state (`10,096 B`),
-//! and single-source witness builder matching `PanZk.Authmesh.Pool5Spend.pool5SpendCircuit`.
+//! and single-source witness builder matching `PanZk.Pool.Pool5Spend.pool5SpendCircuit`.
 //!
 //! # One-Block `135-Byte` Multi-Asset Variable-Amount Note
 //! ```text
@@ -233,7 +233,7 @@ fn tshake_one_block_32(tag: &[u8], body: &[u8]) -> [u8; 32] {
 /// Pure-hash shielded spend public key (`46 B`, 1-block `TurboSHAKE256`, `0x1F`):
 /// `pk_prf = TurboSHAKE256("DRGPOOL5/PK/v1" || sk_spend)[0..32]`.
 ///
-/// Bit-identical to `panzk_passkey::prf_custody::derive_pk_prf` and `PanZk.Authmesh.Pool5Spend.pkPrf5`.
+/// Bit-identical to `panzk_passkey::prf_custody::derive_pk_prf` and `PanZk.Pool.Pool5Spend.pkPrf5`.
 pub fn pool5_pk_prf(sk_spend: &[u8; 32]) -> [u8; 32] {
     tshake_one_block_32(POOL5_PK_TAG, sk_spend)
 }
@@ -241,7 +241,7 @@ pub fn pool5_pk_prf(sk_spend: &[u8; 32]) -> [u8; 32] {
 /// Two-branch `DRGPOOL5` ownership root (`73 B`, 1-block `TurboSHAKE256`, `0x1F`):
 /// `owner_root = TurboSHAKE256("DRGOWN/v1" || pk_prf || guardian_policy_root)[0..32]`.
 ///
-/// Bit-identical to `panzk_passkey::prf_custody::compute_owner_root` and `PanZk.Authmesh.Pool5Spend.ownerRoot5`.
+/// Bit-identical to `panzk_passkey::prf_custody::compute_owner_root` and `PanZk.Pool.Pool5Spend.ownerRoot5`.
 pub fn pool5_owner_root(pk_prf: &[u8; 32], guardian_policy_root: &[u8; 32]) -> [u8; 32] {
     let mut body = [0u8; 64];
     body[..32].copy_from_slice(pk_prf);
@@ -495,7 +495,7 @@ pub fn check_pool5_vk_digests(
 }
 
 /// Public statement of one `2-in / 3-out` `DRGPOOL5` shielded spend (`37` `u64` words), matching
-/// `PanZk.Authmesh.Pool5Spend.pool5SpendCircuit` public I/O layout word-for-word.
+/// `PanZk.Pool.Pool5Spend.pool5SpendCircuit` public I/O layout word-for-word.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Pool5SpendPublic {
     pub pool_root: [u8; 32],
@@ -1175,7 +1175,7 @@ pub struct Pool5InputWitness {
 }
 
 /// Complete witness of a `2-in / 3-out` `DRGPOOL5` spend matching
-/// `PanZk.Authmesh.Pool5Spend.pool5SpendCircuit`.
+/// `PanZk.Pool.Pool5Spend.pool5SpendCircuit`.
 #[cfg(feature = "alloc")]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Pool5SpendWitness {
@@ -1192,7 +1192,7 @@ pub struct Pool5SpendWitness {
     pub binding: [u8; 32],
 }
 
-/// Exact word-count formulas matching `PanZk.Authmesh.Pool5Spend`.
+/// Exact word-count formulas matching `PanZk.Pool.Pool5Spend`.
 pub const fn pool5_in_stride(depth: usize) -> usize {
     1_322 + 345 * depth
 }
@@ -1220,7 +1220,7 @@ fn carry_nonzero_mask(diff: u64) -> (u64, u64) {
 impl Pool5SpendWitness {
     /// Validate every constraint and materialize both the public [`Pool5SpendPublic`] statement and
     /// the exact `pool5_spend_words(self.depth)` witness word vector matching
-    /// `PanZk.Authmesh.Pool5Spend.pool5SpendCircuit`.
+    /// `PanZk.Pool.Pool5Spend.pool5SpendCircuit`.
     pub fn build_statement_and_trace(&self) -> Result<(Pool5SpendPublic, Vec<u64>), Pool5Error> {
         if self.depth == 0 || self.depth > POOL5_QUAD_DEPTH {
             return Err(Pool5Error::InvalidDepth);
@@ -1404,10 +1404,10 @@ impl Pool5SpendWitness {
 }
 
 // -------------------------------------------------------------------------------------------------
-// Single-Source `8-to-1` `DRGPOOL5` Dust Consolidation (`PanZk.Authmesh.Pool5Consolidate`)
+// Single-Source `8-to-1` `DRGPOOL5` Dust Consolidation (`PanZk.Pool.Pool5Consolidate`)
 // -------------------------------------------------------------------------------------------------
 
-/// Number of input note slots in `PanZk.Authmesh.Pool5Consolidate.pool5ConsolidateCircuit` (`8`).
+/// Number of input note slots in `PanZk.Pool.Pool5Consolidate.pool5ConsolidateCircuit` (`8`).
 pub const POOL5_CONSOLIDATE_INPUTS: usize = 8;
 
 /// Number of public `u64` words in `pool5ConsolidateCircuit` (`48` words):
@@ -1426,7 +1426,7 @@ const _: () = {
     assert!(pool5_consolidate_words(2) == 12_225);
 };
 
-/// Public statement (`48` `u64` words) of `PanZk.Authmesh.Pool5Consolidate.pool5ConsolidateCircuit`.
+/// Public statement (`48` `u64` words) of `PanZk.Pool.Pool5Consolidate.pool5ConsolidateCircuit`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Pool5ConsolidatePublic {
     pub pool_root: [u8; 32],
@@ -1512,7 +1512,7 @@ impl Pool5ConsolidateInput {
 }
 
 /// Complete witness of an `8-to-1` `DRGPOOL5` dust consolidation matching
-/// `PanZk.Authmesh.Pool5Consolidate.pool5ConsolidateCircuit` (`SlabDsl` / `SlabM`).
+/// `PanZk.Pool.Pool5Consolidate.pool5ConsolidateCircuit` (`SlabDsl` / `SlabM`).
 #[cfg(feature = "alloc")]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Pool5ConsolidateWitness {
@@ -1531,7 +1531,7 @@ pub struct Pool5ConsolidateWitness {
 impl Pool5ConsolidateWitness {
     /// Validate asset uniformity, ownership, membership, and overflow-free 8-way conservation,
     /// materializing `(Pool5ConsolidatePublic, consolidated_note, witness_trace)` with zero magic
-    /// word offsets matching `PanZk.Authmesh.Pool5Consolidate.pool5ConsolidateM`.
+    /// word offsets matching `PanZk.Pool.Pool5Consolidate.pool5ConsolidateM`.
     pub fn build_statement_and_trace(
         &self,
     ) -> Result<(Pool5ConsolidatePublic, DrgPool5Note, Vec<u64>), Pool5Error> {
@@ -1721,7 +1721,7 @@ impl Pool5ConsolidateWitness {
     }
 }
 
-/// Synthesize the single-source `PanZk.Authmesh.Pool5Consolidate.pool5ConsolidateCircuit`
+/// Synthesize the single-source `PanZk.Pool.Pool5Consolidate.pool5ConsolidateCircuit`
 /// public statement, consolidated output note, and exact witness trace.
 #[cfg(feature = "alloc")]
 pub fn synthesize_pool5_consolidate_witness(

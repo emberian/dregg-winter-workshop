@@ -185,11 +185,11 @@ each Keccak permutation, and one hiding opening. Direct verification is
 implemented in Rust and Wasm. The deployed EVM proof interface cannot verify
 this wire yet. Do not submit it as a spend.
 
-The [Lean circuit](../../panzk/lean/PanZk/Authmesh/Pool5JoinSplitEvmPorts.lean)
+The [Lean circuit](../../panzk/lean/PanZk/Pool/Pool5JoinSplitEvmPorts.lean)
 retains 859 ordinary words, one shared zero, 42 full permutation slots of 67
 words and six shorter slots of 42. That is 3,926 words instead of 29,059.
 The second block of each note takes its eight capacity words directly from
-the previous output. [Layout proofs](../../panzk/lean/PanZk/Authmesh/Pool5JoinSplitEvmPortsLayout.lean)
+the previous output. [Layout proofs](../../panzk/lean/PanZk/Pool/Pool5JoinSplitEvmPortsLayout.lean)
 cover every emitted port address and relate their equations to the spend
 theorem. The theorem assumes satisfied rows and correct checkpoint equations.
 Serialization, Rust decoding and the cryptographic verifier are separate obligations.
@@ -201,7 +201,7 @@ variables the bank needs 5 × (834 + 40) = 4,370 words. After alignment it
 occupies 4,416 words. The padded table uses another 4,096. The small
 schedule provides 9,216 usable words.
 
-[JSP2](../../panzk/lean/PanZk/Authmesh/Pool5JoinSplitEvmPortsQuarter.lean)
+[JSP2](../../panzk/lean/PanZk/Pool/Pool5JoinSplitEvmPortsQuarter.lean)
 appends 90 states of 25 words each to that same table. Keccak-f uses
 rounds 0–5, 6–11, 12–17 and 18–23. TurboSHAKE occupies the last two
 segments. All eight boundary evaluations share one gather. Lean derives
@@ -427,7 +427,7 @@ cargo run --release -p dsig-slab --example keccak_mix --features dsig-binfield/o
 To regenerate and test the depth-16 proof, run
 
 ```sh
-(cd panzk/lean && lake build PanZk.Authmesh.Pool5JoinSplitEvmPortsLayout && lake env lean --run Pool5EvmPortsEmit.lean /tmp/d16.jsp)
+(cd panzk/lean && lake build PanZk.Pool.Pool5JoinSplitEvmPortsLayout && lake env lean --run Pool5EvmPortsEmit.lean /tmp/d16.jsp)
 gzip -dc dreggference/crates/dreggference-wire/artifacts/pool5_joinsplit_evm_d16.jsp.gz | cmp - /tmp/d16.jsp
 (cd dsig-v2/lean && lake build Dsig.ConcreteSecurity.EvmJoinSplitPlan)
 cargo test -p dreggference-wire --features evm-proof --lib -- evm_joinsplit pool5_joinsplit_evm --test-threads=1 --nocapture
@@ -438,7 +438,7 @@ Regenerate the quarter descriptor and EVM test vectors in this order.
 Use the seeded randomness only for these fixtures.
 
 ```sh
-(cd panzk/lean && lake build PanZk.Authmesh.Pool5JoinSplitEvmPortsQuarter && lake env lean --run Pool5EvmPortsEmit.lean --jsp2 /tmp/d16-q.jsp)
+(cd panzk/lean && lake build PanZk.Pool.Pool5JoinSplitEvmPortsQuarter && lake env lean --run Pool5EvmPortsEmit.lean --jsp2 /tmp/d16-q.jsp)
 gzip -dc dreggference/crates/dreggference-wire/artifacts/pool5_joinsplit_evm_d16_q.jsp.gz | cmp - /tmp/d16-q.jsp
 export JSP2_FIXTURES="$PWD/dreggference/evm/test/fixtures"
 cargo test -p dreggference-wire --features evm-fixtures --lib -- evm_joinsplit::tests::quarter_opening --nocapture

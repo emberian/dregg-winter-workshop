@@ -189,7 +189,7 @@ Try a separate fixed-denomination payment with one hidden input and one fresh ou
 
 For private selection bits eᵢ require total XOR one and eᵢ AND (XOR of earlier bits) zero at each i > 0. A second selected bit would see prefix parity one. The final parity requires a first. This costs 63 binary products in one quadratic layer. The XORs are linear forms. Their implementation still has a cost.
 
-[PrefixParity.lean](../../panzk/lean/PanZk/Authmesh/PrefixParity.lean) proves the Boolean characterization for every length and shows that every public bit column selects the same row. Use that fact for the commitment, index and a public occupancy column whose selected value must be one. This excludes padding provided the table and occupancy are authenticated. Circuit integration and authentication remain open.
+[PrefixParity.lean](../../panzk/lean/PanZk/Pool/PrefixParity.lean) proves the Boolean characterization for every length and shows that every public bit column selects the same row. Use that fact for the commitment, index and a public occupancy column whose selected value must be one. This excludes padding provided the table and occupancy are authenticated. Circuit integration and authentication remain open.
 
 Use separate domain tags to derive a commitment from a recipient secret and a nullifier from that secret and the immutable absolute position. Bind both to pool scope. A recipient can issue a commitment offline. Repeated commitments leak linkage but each funded position has a distinct spend. Bind the output, authenticated group, fee and chain to the payment proof, then update spent state and insert the output atomically.
 
@@ -285,7 +285,7 @@ the replacement evaluation domain and the hiding argument are open.
   transcript binds scope, prefix digest, nullifier, output and terms digest.
   The verifier must check the terms and authenticate the prefix. A caller
   must spend the nullifier and create the output atomically.
-* [CohortPayment.lean](../../panzk/lean/PanZk/Authmesh/CohortPayment.lean)
+* [CohortPayment.lean](../../panzk/lean/PanZk/Pool/CohortPayment.lean)
   checks the abstract relation, including singleton availability given an
   authenticated prefix, replay conditions and conservation of note count.
   [EvmCohortPlan.lean](../../dsig-v2/lean/Dsig/ConcreteSecurity/EvmCohortPlan.lean)

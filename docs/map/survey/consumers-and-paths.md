@@ -172,14 +172,14 @@ Freivalds probe set; the **court** is `Dispute58`; a **tip** is a `SpineTip` ass
   `processor.rs:1346` (`init_quad`), SDK `pool_tab.rs`.
 - **Layer**: program/statement + on-chain consumer.
 - **Proof system**: SolanaKeccakSlab over GF(2^64) ⊂ GF(2^192), `sol_keccak256`, 24 PoW bits; circuit
-  `PanZk.Authmesh.PoolSpend.poolSpendCircuit` (3,795 words, 3,793 rows, 12 public words).
+  `PanZk.Pool.PoolSpend.poolSpendCircuit` (3,795 words, 3,793 rows, 12 public words).
 - **Interface**: receipt must come from the pinned verifier, name the pinned VK digest, batch count 1,
   tier byte 1, and statements root = `zk_statements_root(root, nullifier, binding)`. [R] `anon_pool.rs:599-622`.
 - **Security**: tier 1 = `TIER_EVERYDAY80`, the verifier's only tier: ≥ 81.29 QROM / 109.99 classical.
   [R] `anon_pool.rs:119-120`, `dsig-solana-wire/src/pcs.rs:19-27`.
 - **Lean**: `Dreggference/ZkPoolSpend.lean` (27 theorems: `zkPoolSpend_requires_pinned_verifier_and_vk`,
   `zkPoolSpend_nullifier_single_use`, `checkpoint_eviction_requires_4096_deposits`), a model of the
-  wire; the circuit itself from `panzk/lean/PanZk/Authmesh/PoolSpendSlabEmit.lean` (emitted artifact).
+  wire; the circuit itself from `panzk/lean/PanZk/Pool/PoolSpendSlabEmit.lean` (emitted artifact).
 - **Used by**: SDK builders; the prover (`dsig_solana_sbf::prover::prove_solana_slab`) is called only
   from SDK tests (`tests/svm_e2e.rs:3443`). [R] grep.
 - **State**: prover entropy changed 12-10 (`63b926be`: 32-byte keyed entropy replaces a 64-bit seed).

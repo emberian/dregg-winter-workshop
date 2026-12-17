@@ -1,9 +1,9 @@
 import Dsig.Compiler.SlabDsl
-import PanZk.Authmesh.Pool5SpendSlabEmit
-import PanZk.Authmesh.CoReceiptFillSlabEmit
-import PanZk.Authmesh.Pool5ConsolidateSlabEmit
+import PanZk.Pool.Pool5SpendSlabEmit
+import PanZk.Pool.CoReceiptFillSlabEmit
+import PanZk.Pool.Pool5ConsolidateSlabEmit
 import PanZk.Authmesh.UniformBlindVcSlabEmit
-import PanZk.Authmesh.KeccakChunkBank
+import PanZk.Keccak.KeccakChunkBank
 
 /-!
 # Law #1 `DRGPOOL5` `2-in / 2-out` Gasless JoinSplit + Zero-Wait Association-Set PoI + Scoped `vk_audit`
@@ -54,36 +54,36 @@ primitives:
      nullifier-derivation authority without a concrete two-query `TurboSHAKE256` collision.
 -/
 
-namespace PanZk.Authmesh.Pool5JoinSplitAndPoi
+namespace PanZk.Pool.Pool5JoinSplitAndPoi
 
 open Dsig.Compiler.SlabCircuit
 open Dsig.Compiler.SlabGadgets
 open Dsig.Compiler.SlabKeccak
 open Dsig.Compiler.SlabDsl
-open PanZk.Authmesh.PoolSpend
+open PanZk.Pool.PoolSpend
   (hash32Lo nodeTag poolDomain QuadStep StepWF pathRoot treeNode treeNode_length
    Pool poolLeaf poolLeaf_length SpongeQuery TraceCollision TraceCollision.pair emptyLeaf
    encodeSlabCircuitWprg wprgTotalTerms)
-open PanZk.Authmesh.Pool5Spend
+open PanZk.Pool.Pool5Spend
   (pk5Tag own5Tag note5Tag nf5Tag pool5Depth pkPrf5 ownerRoot5 note5Words note5Commit
    note5Nullifier QuadMemberAt pool5Root SlotResolved slotResolved_of_member four_pow_eq_two_pow
    pool5Note_msg_bytes pool5Nullifier_msg_bytes ownerRoot5_msg_bytes
    pool5_distinct_note_openings_collision)
-open PanZk.Authmesh.CoReceiptFill
+open PanZk.Pool.CoReceiptFill
   (busPortLinkTag turboShake1Block32_eq_hash32Lo StrictOneHot3 assertStrictOneHot3
    assertStrictOneHot3_pubIoRev assertStrictOneHot3_sound assertGatedEqConstW
    assertGatedEqConstW_pubIoRev assertGatedEqConstW_sound assertNonZeroVec4
    assertNonZeroVec4_pubIoRev assertNonZeroVec4_sound quadMerkleStepW
    quadMerkleStepW_pubIoRev quadMerkleClimbW_sound)
-open PanZk.Authmesh.Pool5Consolidate
+open PanZk.Pool.Pool5Consolidate
   (assertZeroWhenMaskAllOnesVec assertZeroWhenMaskAllOnesVec_pubIoRev
    assertZeroWhenMaskAllOnesVec_sound)
-open PanZk.Authmesh.Pool5Spend.SlabAt
+open PanZk.Pool.Pool5Spend.SlabAt
 open PanZk.Authmesh.UniformBlindVc
   (keccakBankBlock keccakBankBlock_sat_slot allocKeccakBank allocKeccakBank_pubIoRev
    allocKeccakBank_sound absorbIntoSlotW absorbIntoSlotW_pubIoRev absorbIntoSlotW_sound
    quadMerkleStepSlotW quadMerkleStepSlotW_pubIoRev quadMerkleStepSlotW_adv quadMerkleClimbSlotW_sound)
-open PanZk.Authmesh.KeccakChunkBank
+open PanZk.Keccak.KeccakChunkBank
   (BankSlotOk bankBlocks bankBlocks_sat stdChunks stdChunks_cover stdChunks_capWords bankCapWords
    allocKeccakBankS absorbIntoBankSlotW absorbIntoBankSlotW_sound quadMerkleStepWithW
    quadMerkleStepWithW_pubIoRev quadMerkleClimbWithW_sound pow2Split pow2Split_sum)
@@ -2024,37 +2024,37 @@ def emitPool5AssociationProofSlbc (d : Nat) (outPath : String) : IO Unit := do
   IO.FS.writeBinFile outPath bytes
   IO.println s!"pool5-poi d={d} slbc v2: words={c.numWords} pubIo={c.pubIoWords.length} flatAndRows={c.andRows.length} blocks={c.blocks.length} totalAndRows={c.allAndRows.length} bytes={bytes.size}"
 
-end PanZk.Authmesh.Pool5JoinSplitAndPoi
+end PanZk.Pool.Pool5JoinSplitAndPoi
 
 #assert_std_axioms
-  PanZk.Authmesh.Pool5JoinSplitAndPoi.joinSplitRouteHash_msg_bytes
-  PanZk.Authmesh.Pool5JoinSplitAndPoi.joinSplitBinding_msg_bytes
-  PanZk.Authmesh.Pool5JoinSplitAndPoi.poiBusCommit_msg_bytes
-  PanZk.Authmesh.Pool5JoinSplitAndPoi.assocCleanLeaf_msg_bytes
-  PanZk.Authmesh.Pool5JoinSplitAndPoi.assocGapLeaf_msg_bytes
-  PanZk.Authmesh.Pool5JoinSplitAndPoi.assertNeqVec4_sound
-  PanZk.Authmesh.Pool5JoinSplitAndPoi.assertGatedLtW_sound
-  PanZk.Authmesh.Pool5JoinSplitAndPoi.joinSplitInputW_soundAt
-  PanZk.Authmesh.Pool5JoinSplitAndPoi.pool5JoinSplitBody_soundAt
-  PanZk.Authmesh.Pool5JoinSplitAndPoi.pool5JoinSplitCircuit_sat_implies_valid
-  PanZk.Authmesh.Pool5JoinSplitAndPoi.pool5JoinSplitCircuit_sound
-  PanZk.Authmesh.Pool5JoinSplitAndPoi.joinSplitPubIo_eq
-  PanZk.Authmesh.Pool5JoinSplitAndPoi.jsFlatHash_sound
-  PanZk.Authmesh.Pool5JoinSplitAndPoi.jsBankHash_sound
-  PanZk.Authmesh.Pool5JoinSplitAndPoi.pool5JoinSplitBankedCircuit_sat_implies_valid
-  PanZk.Authmesh.Pool5JoinSplitAndPoi.pool5JoinSplitBankedCircuit_sound
-  PanZk.Authmesh.Pool5JoinSplitAndPoi.jsBankCounts_sum
-  PanZk.Authmesh.Pool5JoinSplitAndPoi.tooth_joinsplit_banked_distinct_nullifiers_unsat
-  PanZk.Authmesh.Pool5JoinSplitAndPoi.pool5AssociationProofBody_soundAt
-  PanZk.Authmesh.Pool5JoinSplitAndPoi.pool5AssociationProofCircuit_sat_implies_valid
-  PanZk.Authmesh.Pool5JoinSplitAndPoi.checkJoinSplitPoiV1_sound
-  PanZk.Authmesh.Pool5JoinSplitAndPoi.pool5AssociationProofCircuit_joinSplitV1
-  PanZk.Authmesh.Pool5JoinSplitAndPoi.pool5AssociationProofCircuit_sound
-  PanZk.Authmesh.Pool5JoinSplitAndPoi.tooth_joinsplit_distinct_nullifiers_unsat
-  PanZk.Authmesh.Pool5JoinSplitAndPoi.tooth_joinsplit_overflow_unsat
-  PanZk.Authmesh.Pool5JoinSplitAndPoi.tooth_joinsplit_typed_input_unsat
-  PanZk.Authmesh.Pool5JoinSplitAndPoi.tooth_joinsplit_relayer_tamper_collision
-  PanZk.Authmesh.Pool5JoinSplitAndPoi.tooth_poi_invalid_mode_unsat
-  PanZk.Authmesh.Pool5JoinSplitAndPoi.tooth_poi_cannot_forge_dummy_for_real_input
-  PanZk.Authmesh.Pool5JoinSplitAndPoi.tooth_poi_bad_deposit_cannot_prove_exclusion
-  PanZk.Authmesh.Pool5JoinSplitAndPoi.tooth_viewing_key_cannot_derive_nullifier
+  PanZk.Pool.Pool5JoinSplitAndPoi.joinSplitRouteHash_msg_bytes
+  PanZk.Pool.Pool5JoinSplitAndPoi.joinSplitBinding_msg_bytes
+  PanZk.Pool.Pool5JoinSplitAndPoi.poiBusCommit_msg_bytes
+  PanZk.Pool.Pool5JoinSplitAndPoi.assocCleanLeaf_msg_bytes
+  PanZk.Pool.Pool5JoinSplitAndPoi.assocGapLeaf_msg_bytes
+  PanZk.Pool.Pool5JoinSplitAndPoi.assertNeqVec4_sound
+  PanZk.Pool.Pool5JoinSplitAndPoi.assertGatedLtW_sound
+  PanZk.Pool.Pool5JoinSplitAndPoi.joinSplitInputW_soundAt
+  PanZk.Pool.Pool5JoinSplitAndPoi.pool5JoinSplitBody_soundAt
+  PanZk.Pool.Pool5JoinSplitAndPoi.pool5JoinSplitCircuit_sat_implies_valid
+  PanZk.Pool.Pool5JoinSplitAndPoi.pool5JoinSplitCircuit_sound
+  PanZk.Pool.Pool5JoinSplitAndPoi.joinSplitPubIo_eq
+  PanZk.Pool.Pool5JoinSplitAndPoi.jsFlatHash_sound
+  PanZk.Pool.Pool5JoinSplitAndPoi.jsBankHash_sound
+  PanZk.Pool.Pool5JoinSplitAndPoi.pool5JoinSplitBankedCircuit_sat_implies_valid
+  PanZk.Pool.Pool5JoinSplitAndPoi.pool5JoinSplitBankedCircuit_sound
+  PanZk.Pool.Pool5JoinSplitAndPoi.jsBankCounts_sum
+  PanZk.Pool.Pool5JoinSplitAndPoi.tooth_joinsplit_banked_distinct_nullifiers_unsat
+  PanZk.Pool.Pool5JoinSplitAndPoi.pool5AssociationProofBody_soundAt
+  PanZk.Pool.Pool5JoinSplitAndPoi.pool5AssociationProofCircuit_sat_implies_valid
+  PanZk.Pool.Pool5JoinSplitAndPoi.checkJoinSplitPoiV1_sound
+  PanZk.Pool.Pool5JoinSplitAndPoi.pool5AssociationProofCircuit_joinSplitV1
+  PanZk.Pool.Pool5JoinSplitAndPoi.pool5AssociationProofCircuit_sound
+  PanZk.Pool.Pool5JoinSplitAndPoi.tooth_joinsplit_distinct_nullifiers_unsat
+  PanZk.Pool.Pool5JoinSplitAndPoi.tooth_joinsplit_overflow_unsat
+  PanZk.Pool.Pool5JoinSplitAndPoi.tooth_joinsplit_typed_input_unsat
+  PanZk.Pool.Pool5JoinSplitAndPoi.tooth_joinsplit_relayer_tamper_collision
+  PanZk.Pool.Pool5JoinSplitAndPoi.tooth_poi_invalid_mode_unsat
+  PanZk.Pool.Pool5JoinSplitAndPoi.tooth_poi_cannot_forge_dummy_for_real_input
+  PanZk.Pool.Pool5JoinSplitAndPoi.tooth_poi_bad_deposit_cannot_prove_exclusion
+  PanZk.Pool.Pool5JoinSplitAndPoi.tooth_viewing_key_cannot_derive_nullifier

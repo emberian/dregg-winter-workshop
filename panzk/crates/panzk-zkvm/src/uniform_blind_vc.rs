@@ -228,7 +228,7 @@ pub fn vc_reg_leaf(slot: u64, cap_id: &[u8; 32], flag: u64) -> [u8; 32] {
     hash32_tagged_words(VC_REG_LEAF_TAG, &[slot, cw[0], cw[1], cw[2], cw[3], flag])
 }
 
-/// 1-block (`135 B`) 4-ary Merkle node hash matching `PanZk.Authmesh.PoolSpend.quadNode`.
+/// 1-block (`135 B`) 4-ary Merkle node hash matching `PanZk.Pool.PoolSpend.quadNode`.
 pub fn quad_node_hash(c0: &[u8; 32], c1: &[u8; 32], c2: &[u8; 32], c3: &[u8; 32]) -> [u8; 32] {
     let mut words = [0u64; 16];
     words[0..4].copy_from_slice(&bytes32_to_words(c0));
