@@ -10,10 +10,12 @@ import PanZk.Zkvm.SemBookFacts
 and `CallFacts`, what `call_body` establishes given them. Both directions are opened
 (`RecordContracts.rootC` of each), the request stream is the one `req_check` checked against the
 layout in the arena (`ReqChecked`) over the layout's request length, the response stream is the one
-`resp_check` read (`Resp.entryC`: one HTTP/1.1 response with status 200, its event view and the
-three reveals against the public cells), and the returned record holds the hash of the two
-directions' roots, the layout's digest, the shown values' commitments and the committed text's
-words.
+the shape region's check read, and the returned record holds the hash of the two directions'
+roots, the layout's digest and the shape's root. The shape is `shape_model` (`ModelFacts`:
+`Resp.entryC`, one HTTP/1.1 response with status 200, its event view and the three reveals against
+the public cells; the root of the shown values' commitments and the committed text's words) or
+`shape_json` (`JsonFacts`: one HTTP/1.1 response with status 200 whose body reads as one JSON
+document; the root `jsonShapeWords`).
 
 The book's sponge relation is the one `SemVmLinkChecks.trace_sound_real` exports for a
 `turboShake12` book (`realSponge`: a one-block `Keccak-p[1600, 12]` sponge instance or a
@@ -104,23 +106,52 @@ def textWords (mem : Heap) (pub : BitVec 64) : List (BitVec 64) :=
 def revealWords (mem : Heap) (pub zs : BitVec 64) : List (BitVec 64) :=
   Hr (Hr (shownWords mem zs (mem pub) ++ shownWords mem zs (mem (pub + 1#64))) ++ textWords mem pub)
 
+/-- The four zero words a shape root starts from when it is not a model API's. -/
+def zeroW4 : List (BitVec 64) := List.replicate 4 0#64
+
+/-- The root of a response whose body is one JSON document and nothing revealed:
+`H(0⁴ ‖ H([1, 0, 0, 0] ‖ 0⁴))`. -/
+def jsonShapeWords : List (BitVec 64) := Hr (zeroW4 ++ Hr ([1#64, 0#64, 0#64, 0#64] ++ zeroW4))
+
+/-- **What `shape_model` establishes** on the call advice `a` (cells `(lay, ra)` at `a + 1`,
+`(pub, zs)` at `a + 2`) and its returned record `ret`: `resp_check`'s contract on `(ra, pub)`, the
+shown values' runs shorter than `2^40` bytes, and the record holds `revealWords`. -/
+def ModelFacts (mem : Heap) (a ret : BitVec 64) : Prop :=
+  entryC callStreamIds mem (mem (a + 1#64)).2 (mem (a + 2#64)).1 [] 0#64 ∧
+    (mem (mem (a + 2#64)).1).2.toNat < 2 ^ 40 ∧ (mem ((mem (a + 2#64)).1 + 1#64)).2.toNat < 2 ^ 40 ∧
+    digestAt mem ret = revealWords mem (mem (a + 2#64)).1 (mem (a + 2#64)).2
+
+/-- **What `shape_json` establishes** on the call advice `a` and its returned record `ret`:
+`resp_check_json`'s contract on `(ra, pub)` (one HTTP/1.1 response with status 200 whose body reads
+as one JSON document), and the record holds `jsonShapeWords`. -/
+def JsonFacts (mem : Heap) (a ret : BitVec 64) : Prop :=
+  Resp.entryFormC Resp.jsonP mem (mem (a + 1#64)).2 (mem (a + 2#64)).1 [] 0#64 ∧
+    digestAt mem ret = jsonShapeWords
+
+def modelC : RegionContract
+  | mem, a, _, [], ret => ModelFacts mem a ret
+  | _, _, _, _, _ => True
+
+def jsonShapeC : RegionContract
+  | mem, a, _, [], ret => JsonFacts mem a ret
+  | _, _, _, _, _ => True
+
 /-- **What a run of `call_body` establishes** on the call advice `a` (cells `(respAdv, reqAdv)`,
-`(lay, ra)`, `(pub, zs)`) and its returned record `ret`: both directions' `dir_root` contracts with
-their returned records `rr`, `rq`; the request stream at the request direction's base is checked
-against the layout at `lay` (`ReqChecked`), its length the layout's request length; the response
-check's plaintext is the response direction's stream and `resp_check`'s contract holds; the shown
-values' runs are shorter than `2^40` bytes; and the returned record holds
-`Hr (Hr (Hr (rr ‖ rq) ‖ D) ‖ revealWords)`, `D` the layout's digest record at `lay + 4`. -/
+`(lay, ra)`, `(pub, zs)`, `(form, 0)`) and its returned record `ret`: both directions' `dir_root`
+contracts with their returned records `rr`, `rq`; the request stream at the request direction's
+base is checked against the layout at `lay` (`ReqChecked`), its length the layout's request
+length; the response check's plaintext is the response direction's stream; a shape region's facts
+hold with its returned record `sp` (`ModelFacts` or `JsonFacts`); and the returned record holds
+`Hr (Hr (Hr (rr ‖ rq) ‖ D) ‖ sp)`, `D` the layout's digest record at `lay + 4`. -/
 def CallFacts (mem : Heap) (a ret : BitVec 64) : Prop :=
-  ∃ rr rq : BitVec 64,
+  ∃ rr rq sp : BitVec 64,
     rootC Hr mem (mem a).1 0#64 [] rr ∧ rootC Hr mem (mem a).2 1#64 [] rq ∧
     ReqChecked realSponge mem (adviceWord mem (mem a).2 15) (mem (a + 1#64)).1 ∧
     adviceWord mem (mem a).2 16 = (mem (mem (a + 1#64)).1).2 ∧
     mem (mem (a + 1#64)).2 = (adviceWord mem (mem a).1 15, adviceWord mem (mem a).1 16) ∧
-    entryC callStreamIds mem (mem (a + 1#64)).2 (mem (a + 2#64)).1 [] 0#64 ∧
-    (mem (mem (a + 2#64)).1).2.toNat < 2 ^ 40 ∧ (mem ((mem (a + 2#64)).1 + 1#64)).2.toNat < 2 ^ 40 ∧
+    (ModelFacts mem a sp ∨ JsonFacts mem a sp) ∧
     digestAt mem ret = Hr (Hr (Hr (digestAt mem rr ++ digestAt mem rq) ++ digestAt mem ((mem (a + 1#64)).1 + 4#64)) ++
-      revealWords mem (mem (a + 2#64)).1 (mem (a + 2#64)).2)
+      digestAt mem sp)
 
 /-- The two automata's tables: the string automaton's at cell `0`, the response automaton's at
 `Resp.table2Base`. -/
@@ -153,6 +184,7 @@ def callContracts : BookContracts callBook
   | 37 => Resp.bodyC callStreamIds.revs | 38 => Resp.hexC | 39 => Resp.hdrC | 40 => Resp.chunkC
   | 41 => Resp.lexC | 42 => Resp.cpC
   | 43 => bodyC
+  | 44 => modelC | 45 => jsonShapeC | 46 => Resp.entryFormC Resp.jsonP | 47 => Resp.bodyFormC Resp.jsonP
   | _ => fun _ _ _ _ _ => True
 
 theorem callStreamIds_small : callStreamIds.Small := ⟨⟨by decide, by decide, by decide⟩, by decide, by decide⟩
@@ -227,6 +259,51 @@ theorem record_in_call (src : SemSrc) (hid : src.regionId < 5)
 
 /-! ## 5. `call_body` and `call_root` -/
 
+theorem and_ones_bit (x : BitVec 64) : (BitVec.allOnes 64 &&& x).getLsbD 0 = x.getLsbD 0 := by
+  simp
+
+theorem shape_model_satisfies : RegionSatisfiesContract callBook realSponge callContracts shapeModelSrc := by
+  apply regionSatisfiesContract_of_opsBWP0 callBook realSponge callContracts _ (by decide +kernel)
+    (by decide +kernel)
+  intro mem a0 a1 fuelIn
+  sop_bvcgen (kernel)
+  rw [show shapeModelSrc.regionId = 44 by decide +kernel]
+  show ModelFacts mem a0 _
+  have hent : entryC callStreamIds mem v7 v10 [] v13 := hcall9 rfl
+  have hl0 : v15.toNat < 2 ^ 40 := not_ltu _ _ htrap20
+  have hl1 : v19.toNat < 2 ^ 40 := not_ltu _ _ htrap23
+  have hm0 : digestAt mem v30 = shownWords mem v11 (mem v10) := (hcall25 rfl) (by decide) hl0
+  have hm1 : digestAt mem v31 = shownWords mem v11 (mem v17) := (hcall26 rfl) (by decide) hl1
+  have e1 := real_hash _ _ rfl rfl hhash41
+  have e2 := real_hash _ _ rfl rfl hhash42
+  refine ⟨hent, hl0, hl1, ?_⟩
+  show [(mem v60).1, (mem v60).2, (mem (v60 ^^^ 1#64)).1, (mem (v60 ^^^ 1#64)).2] =
+    Hr (Hr (shownWords mem v11 (mem v10) ++ shownWords mem v11 (mem v17)) ++ textWords mem v10)
+  rw [halloc43.1, halloc43.2, ← hm0, ← hm1]
+  show [v56, v57, v58, v59] = _
+  have k1 : Hr (digestAt mem v30 ++ digestAt mem v31) = [v52, v53, v54, v55] := e1.symm
+  have k2 : Hr ([v52, v53, v54, v55] ++ textWords mem v10) = [v56, v57, v58, v59] := e2.symm
+  rw [k1, k2]
+
+theorem shape_json_satisfies : RegionSatisfiesContract callBook realSponge callContracts shapeJsonSrc := by
+  apply regionSatisfiesContract_of_opsBWP0 callBook realSponge callContracts _ (by decide +kernel)
+    (by decide +kernel)
+  intro mem a0 a1 fuelIn
+  sop_bvcgen (kernel)
+  rw [show shapeJsonSrc.regionId = 45 by decide +kernel]
+  show JsonFacts mem a0 _
+  have hent : Resp.entryFormC Resp.jsonP mem v7 v10 [] v13 := hcall9 rfl
+  have e1 := real_hash _ _ rfl rfl hhash11
+  have e2 := real_hash _ _ rfl rfl hhash12
+  refine ⟨hent, ?_⟩
+  show [(mem v23).1, (mem v23).2, (mem (v23 ^^^ 1#64)).1, (mem (v23 ^^^ 1#64)).2] = jsonShapeWords
+  rw [halloc13.1, halloc13.2]
+  show [v19, v20, v21, v22] = Hr (zeroW4 ++ Hr ([1#64, 0#64, 0#64, 0#64] ++ zeroW4))
+  rw [e2]
+  have k : [v15, v16, v17, v18] = Hr ([1#64, 0#64, 0#64, 0#64] ++ zeroW4) := e1
+  show Hr (zeroW4 ++ [v15, v16, v17, v18]) = _
+  rw [k]
+
 theorem call_body_satisfies : RegionSatisfiesContract callBook realSponge callContracts callBodySrc := by
   apply regionSatisfiesContract_of_opsBWP0 callBook realSponge callContracts _ (by decide +kernel)
     (by decide +kernel)
@@ -235,37 +312,46 @@ theorem call_body_satisfies : RegionSatisfiesContract callBook realSponge callCo
   rw [show callBodySrc.regionId = 43 by decide +kernel]
   show bodyC mem a0 a1 [] _
   intro htabs
-  -- the two directions, the request check and the response check
+  -- the two directions and the request check
   have htab : TableOk mem 0#64 := htabs.1
-  have hr : rootC Hr mem v4 0#64 [] v16 := hcall11 rfl
-  have hq : rootC Hr mem v5 1#64 [] v17 := hcall12 rfl
-  have hchk : v31 = v8 + 4#64 ∧ ReqChecked realSponge mem v21 v8 := (hcall24 rfl) htab
-  have hent : entryC callStreamIds mem v9 v12 [] v47 := hcall39 rfl
-  have hlen : v24 = v27 := neZero_false _ _ htrap22
-  have hpt : v40 = v35 := neZero_false _ _ htrap34
-  have hpl : v41 = v38 := neZero_false _ _ htrap37
-  have hl0 : v49.toNat < 2 ^ 40 := not_ltu _ _ htrap50
-  have hl1 : v53.toNat < 2 ^ 40 := not_ltu _ _ htrap53
-  have hm0 : digestAt mem v64 = shownWords mem v13 (mem v12) := (hcall55 rfl) (by decide) hl0
-  have hm1 : digestAt mem v65 = shownWords mem v13 (mem v51) := (hcall56 rfl) (by decide) hl1
+  have hr : rootC Hr mem v4 0#64 [] v12 := hcall8 rfl
+  have hq : rootC Hr mem v5 1#64 [] v13 := hcall9 rfl
+  have hchk : v27 = v8 + 4#64 ∧ ReqChecked realSponge mem v17 v8 := (hcall21 rfl) htab
+  have hlen : v20 = v23 := neZero_false _ _ htrap19
+  have hpt : v36 = v31 := neZero_false _ _ htrap31
+  have hpl : v37 = v34 := neZero_false _ _ htrap34
+  -- the shape
+  have hf : v44.toNat < 2 := by
+    have h := htrap42
+    change (BitVec.allOnes 64 &&& ~~~ltuMask64 v44 v46).getLsbD 0 = false at h
+    rw [and_ones_bit] at h
+    exact not_ltu _ _ h
+  have hsh : ModelFacts mem a0 v52 ∨ JsonFacts mem a0 v52 := by
+    have hc := hcall45 rfl
+    have hid : (44#64 + v44).toNat = 44 + v44.toNat := by
+      rw [BitVec.toNat_add]; simp only [BitVec.toNat_ofNat]; omega
+    rcases (by omega : v44.toNat = 0 ∨ v44.toNat = 1) with h | h
+    · exact Or.inl (by
+        have hc' : callContracts 44 mem a0 0#64 [] v52 := by
+          rw [show (44 : Nat) = 44 + v44.toNat by omega, ← hid]; exact hc
+        exact hc')
+    · exact Or.inr (by
+        have hc' : callContracts 45 mem a0 0#64 [] v52 := by
+          rw [show (45 : Nat) = 44 + v44.toNat by omega, ← hid]; exact hc
+        exact hc')
   -- the sponge steps
-  have e72 := real_hash _ _ rfl rfl hhash71
-  have e73 := real_hash _ _ rfl rfl hhash72
-  have e89 := real_hash _ _ rfl rfl hhash88
-  have e90 := real_hash _ _ rfl rfl hhash89
-  have e91 := real_hash _ _ rfl rfl hhash90
-  refine ⟨v16, v17, hr, hq, hchk.2, hlen, Prod.ext hpt hpl, hent, hl0, hl1, ?_⟩
-  show [(mem v127).1, (mem v127).2, (mem (v127 ^^^ 1#64)).1, (mem (v127 ^^^ 1#64)).2] =
-    Hr (Hr (Hr (digestAt mem v16 ++ digestAt mem v17) ++ digestAt mem (v8 + 4#64)) ++
-      Hr (Hr (shownWords mem v13 (mem v12) ++ shownWords mem v13 (mem v51)) ++ textWords mem v12))
-  rw [halloc91.1, halloc91.2, ← hm0, ← hm1, ← hchk.1]
-  show [v123, v124, v125, v126] = _
-  have k1 : Hr (digestAt mem v16 ++ digestAt mem v17) = [v115, v116, v117, v118] := e89.symm
-  have k2 : Hr ([v115, v116, v117, v118] ++ digestAt mem v31) = [v119, v120, v121, v122] := e90.symm
-  have k3 : Hr (digestAt mem v64 ++ digestAt mem v65) = [v86, v87, v88, v89] := e72.symm
-  have k4 : Hr ([v86, v87, v88, v89] ++ textWords mem v12) = [v90, v91, v92, v93] := e73.symm
-  have k5 : Hr ([v119, v120, v121, v122] ++ [v90, v91, v92, v93]) = [v123, v124, v125, v126] := e91.symm
-  rw [k1, k2, k3, k4, k5]
+  have e66 := real_hash _ _ rfl rfl hhash66
+  have e67 := real_hash _ _ rfl rfl hhash67
+  have e68 := real_hash _ _ rfl rfl hhash68
+  refine ⟨v12, v13, v52, hr, hq, hchk.2, hlen, Prod.ext hpt hpl, hsh, ?_⟩
+  show [(mem v93).1, (mem v93).2, (mem (v93 ^^^ 1#64)).1, (mem (v93 ^^^ 1#64)).2] =
+    Hr (Hr (Hr (digestAt mem v12 ++ digestAt mem v13) ++ digestAt mem (v8 + 4#64)) ++ digestAt mem v52)
+  rw [halloc69.1, halloc69.2, ← hchk.1]
+  show [v89, v90, v91, v92] = _
+  have k1 : Hr (digestAt mem v12 ++ digestAt mem v13) = [v81, v82, v83, v84] := e66.symm
+  have k2 : Hr ([v81, v82, v83, v84] ++ digestAt mem v27) = [v85, v86, v87, v88] := e67.symm
+  have k3 : Hr ([v85, v86, v87, v88] ++ digestAt mem v52) = [v89, v90, v91, v92] := e68.symm
+  rw [k1, k2, k3]
 
 theorem call_root_satisfies : RegionSatisfiesContract callBook realSponge callContracts callRootSrc := by
   apply regionSatisfiesContract_of_opsBWP0 callBook realSponge callContracts _ (by decide +kernel)
@@ -287,7 +373,7 @@ theorem recEndSrc_id : recEndSrc.regionId = ridEnd := regionC_id _ _ _ _ _
 
 /-! ## 6. The book -/
 
-theorem callBook_srcs : callBook.srcs = callBookHead ++ callStreamIds.srcs ++ [callBodySrc] := rfl
+theorem callBook_srcs : callBook.srcs = callBookHead ++ callStreamIds.srcs ++ [callBodySrc] ++ callBookTail := rfl
 
 attribute [local irreducible] RegionSatisfiesContract in
 /-- **Every region of the call book satisfies its contract** in `callContracts`, under the
@@ -300,6 +386,17 @@ theorem callBook_regions : ∀ src ∈ callBook.srcs, RegionSatisfiesContract ca
   intro src hsrc
   rw [callBook_srcs] at hsrc
   rcases List.mem_append.mp hsrc with h | h
+  case inr =>
+    clear hsrc
+    simp only [callBookTail, List.mem_cons, List.not_mem_nil, or_false] at h
+    rcases h with h | h | h | h <;> rw [h]
+    · exact shape_model_satisfies
+    · exact shape_json_satisfies
+    · exact Resp.jsonEntry_satisfies callBook callStreamIds callStreamIds_small callContracts callStreamIds_agrees
+        ridJsonEntry ridJsonBody (by decide) rfl rfl realSponge
+    · exact Resp.jsonBody_satisfies callBook ridJsonBody _ _ (by decide) (by decide) callContracts rfl rfl rfl
+        realSponge
+  rcases List.mem_append.mp h with h | h
   case inr =>
     clear hsrc
     rw [List.mem_singleton.mp h]
@@ -332,10 +429,9 @@ carried that ends with status `0`, over the relation `trace_sound_real` exports,
 the two automata's tables are in the arena (`Tables`) and `CallFacts` holds of the call advice and
 the returned record: both directions' records open under secrets whose commitments enter their
 roots (`rootC`), the request stream is checked against the layout in the arena and has its length,
-the response stream is the one `resp_check` read as one HTTP/1.1 response with status 200 whose
-event view carries the three reveals against the public cells (`Resp.entryC`), and the returned
-record holds the hash of the roots, the layout's digest, the shown values' commitments and the
-committed text's words.
+the response stream is the one the shape region checked (`ModelFacts`: an event stream with the
+three reveals; `JsonFacts`: one JSON document), and the returned record holds the hash of the
+roots, the layout's digest and the shape's root.
 
 Who discharges the hypotheses: `hsem` (with `realSponge`) is what `SemVmLinkChecks.trace_sound_real`
 gives an accepted trace of `callBook` (`prove_sembook_sound`'s premise); `hentry`, `hcarry` are the
@@ -355,4 +451,5 @@ end PanZk.WitnessedCall.Call
 
 
 #assert_std_axioms PanZk.WitnessedCall.Call.call_root_satisfies PanZk.WitnessedCall.Call.callBook_regions
+  PanZk.WitnessedCall.Call.shape_model_satisfies PanZk.WitnessedCall.Call.shape_json_satisfies
   PanZk.WitnessedCall.Call.callBook_sound PanZk.WitnessedCall.Call.rsc_transfer

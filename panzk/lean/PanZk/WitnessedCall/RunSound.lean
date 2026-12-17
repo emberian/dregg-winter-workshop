@@ -46,30 +46,30 @@ set_option autoImplicit false
 /-- **The contract table of the run book**: the call book's, `run_step`'s over `call_body`'s
 contract, and `run_root`'s with the tables its anchors certify. -/
 def runContracts : BookContracts runBook := fun r =>
-  if r = 44 then stepC Hr bodyC else if r = 45 then rootC Hr bodyC Tables else callContracts r
+  if r = 48 then stepC Hr bodyC else if r = 49 then rootC Hr bodyC Tables else callContracts r
 
-theorem callBook_ids : callBook.srcs.map SemSrc.regionId = List.range 44 := by
+theorem callBook_ids : callBook.srcs.map SemSrc.regionId = List.range 48 := by
   have h := runBook_ids.1
   simp only [runBook, runBookOver, List.map_append] at h
-  rw [show List.range 46 = List.range 44 ++ [44, 45] by decide] at h
+  rw [show List.range 50 = List.range 48 ++ [48, 49] by decide] at h
   exact (List.append_inj h (by rw [List.length_map, callBook_length, List.length_range])).1
 
-theorem callBook_regionId_lt (src : SemSrc) (h : src ∈ callBook.srcs) : src.regionId < 44 := by
+theorem callBook_regionId_lt (src : SemSrc) (h : src ∈ callBook.srcs) : src.regionId < 48 := by
   have hm : src.regionId ∈ callBook.srcs.map SemSrc.regionId := List.mem_map_of_mem h
   rw [callBook_ids] at hm
   exact List.mem_range.mp hm
 
-theorem runContracts_call (r : Nat) (hr : r < 44) : runContracts r = callContracts r := by
-  simp [runContracts, show r ≠ 44 by omega, show r ≠ 45 by omega]
+theorem runContracts_call (r : Nat) (hr : r < 48) : runContracts r = callContracts r := by
+  simp [runContracts, show r ≠ 48 by omega, show r ≠ 49 by omega]
 
 /-- The run book's table asks no more of a region than the call book's. -/
 theorem runContracts_call_le (r : Nat) (mem : Heap) (a0 a1 : BitVec 64) (cs : List (BitVec 64)) (ret : BitVec 64)
     (h : runContracts r mem a0 a1 cs ret) : callContracts r mem a0 a1 cs ret := by
-  by_cases h44 : r = 44
-  · subst h44; exact trivial
-  by_cases h45 : r = 45
-  · subst h45; exact trivial
-  simpa [runContracts, h44, h45] using h
+  by_cases h48 : r = 48
+  · subst h48; exact trivial
+  by_cases h49 : r = 49
+  · subst h49; exact trivial
+  simpa [runContracts, h48, h49] using h
 
 /-- The anchors `run_root` pins certify the two automata's tables. -/
 theorem anchors_tables (mem : Heap) (h : AnchorsHold runContracts mem runAnchors) : Tables mem := by
@@ -95,26 +95,26 @@ theorem runBook_regions : ∀ src ∈ runBook.srcs, RegionSatisfiesContract runB
   · rw [callBook_length]
     refine rsc_transfer runBook runBook (spongeOf Hr) realSponge runContracts runContracts _ real_spongeOf
       (fun _ _ _ _ _ _ h => h) (fun _ _ _ _ _ h => h) ?_
-    exact step_satisfies runBook Hr runContracts 44 ridBody (by decide) (by decide)
+    exact step_satisfies runBook Hr runContracts 48 ridBody (by decide) (by decide)
       (by rw [runContracts_call ridBody (by decide)]; rfl)
   · rw [callBook_length]
     refine rsc_transfer runBook runBook (spongeOf Hr) realSponge runContracts runContracts _ real_spongeOf
       (fun _ _ _ _ _ _ h => h) (fun _ _ _ _ _ h => h) ?_
-    exact root_satisfies runBook Hr runContracts bodyC Tables 45 44 runAnchors (by decide)
+    exact root_satisfies runBook Hr runContracts bodyC Tables 49 48 runAnchors (by decide)
       (fun p hp => by
         simp only [runAnchors, List.mem_cons, List.not_mem_nil, or_false] at hp
         rcases hp with rfl | rfl <;> decide)
       anchors_tables rfl rfl
 
 theorem runBook_srcs :
-    runBook.srcs = callBook.srcs ++ [stepSrc 44 ridBody, rootSrc 45 44 runAnchors] := by
+    runBook.srcs = callBook.srcs ++ [stepSrc 48 ridBody, rootSrc 49 48 runAnchors] := by
   unfold runBook runBookOver
   rw [callBook_length]
 
 /-- **The run book passes the anchor gate at `run_root`**, decided over its regions' facts
 (`SemBookFacts.checkBookAnchors_eq_facts`): the call book's from `Call.callFacts_eq`, so the kernel
 evaluates only `run_step`'s and `run_root`'s, and compiles no region. -/
-theorem runBook_anchors : checkBookAnchors runBook 45 = true := by
+theorem runBook_anchors : checkBookAnchors runBook 49 = true := by
   rw [PanZk.Zkvm.SemBookFacts.checkBookAnchors_eq_facts, runBook_srcs, PanZk.Zkvm.SemBookFacts.facts_append,
     Call.callFacts_eq]
   decide +kernel
@@ -129,10 +129,10 @@ Who discharges the hypotheses: `hsem`, `SemVmLinkChecks.trace_sound_real` for an
 `runBook`; `hentry`, `hok`, the statement's entry region and outcome
 (`witnessed_call::run::check_run_statement`). The anchor gate is `runBook_anchors`. -/
 theorem runBook_sound (mem : Heap) (rec : SRec)
-    (hsem : BookSem runBook mem realSponge rec) (hentry : rec.region = BitVec.ofNat 64 45)
+    (hsem : BookSem runBook mem realSponge rec) (hentry : rec.region = BitVec.ofNat 64 49)
     (hok : rec.status = 0#64) :
     rootC Hr bodyC Tables mem rec.arg0 rec.arg1 rec.carry rec.ret :=
-  prove_sembook_sound runBook 45 runBook_anchors realSponge runContracts runBook_regions mem rec hsem hentry hok
+  prove_sembook_sound runBook 49 runBook_anchors realSponge runContracts runBook_regions mem rec hsem hentry hok
 
 /-! ## 2. The settled root the verifier recomputes -/
 
@@ -223,7 +223,7 @@ theorem witnesses_of (P : Primitives) : ∀ (cs : List CallRecord),
 /-- **A verified proof of the run book seals the transcript.** For every transcript `t` and every
 list `ds` of verifier data, one a call, each passing the verifier's checks of its call
 (`CallCheck.Ok`), with the calls chained (`Transcript.Chained`) and every carry written in the
-records (`CarryOk`): every accepted proof of `runBook` whose statement names `run_root` (45),
+records (`CarryOk`): every accepted proof of `runBook` whose statement names `run_root` (49),
 outcome `Ok`, `arg1` the number of calls and the settled root `runRoot t ds` gives a sealed
 transcript (`Transcript.Sealed realPrimitives t`: witnesses under which every call satisfies
 `Holds realPrimitives`), or the book's one-block sponge breaks, or TurboSHAKE256 collides.
@@ -242,7 +242,7 @@ theorem run_sealed (t : Transcript) (ds : List CallCheck) (hlen : ds.length = t.
     (hd : ∀ (j : Nat) (c : CallRecord) (d : CallCheck), t.calls[j]? = some c → ds[j]? = some d → d.Ok c.inst)
     (hchain : t.Chained) (hcarry : ∀ k ∈ t.carries, CarryOk t.calls k)
     (mem : Heap) (rec : SRec) (hsem : BookSem runBook mem realSponge rec)
-    (hentry : rec.region = BitVec.ofNat 64 45) (hok : rec.status = 0#64)
+    (hentry : rec.region = BitVec.ofNat 64 49) (hok : rec.status = 0#64)
     (hn : rec.arg1 = BitVec.ofNat 64 t.calls.length) (hroot : digestAt mem rec.ret = runRoot t ds) :
     t.Sealed realPrimitives ∨ SpongeBreak ∨ VcCollision := by
   by_cases hno : SpongeBreak
@@ -322,7 +322,7 @@ theorem run_carried (t : Transcript) (ds : List CallCheck) (hlen : ds.length = t
     (hd : ∀ (j : Nat) (c : CallRecord) (d : CallCheck), t.calls[j]? = some c → ds[j]? = some d → d.Ok c.inst)
     (hchain : t.Chained) (hcarry : ∀ k ∈ t.carries, CarryOk t.calls k)
     (mem : Heap) (rec : SRec) (hsem : BookSem runBook mem realSponge rec)
-    (hentry : rec.region = BitVec.ofNat 64 45) (hok : rec.status = 0#64)
+    (hentry : rec.region = BitVec.ofNat 64 49) (hok : rec.status = 0#64)
     (hn : rec.arg1 = BitVec.ofNat 64 t.calls.length) (hroot : digestAt mem rec.ret = runRoot t ds) :
     (∃ ws, t.SealedBy realPrimitives ws ∧ ∀ k ∈ t.carries, CarriedText t ws k) ∨ SpongeBreak ∨ VcCollision := by
   by_cases hvc : VcCollision
@@ -350,7 +350,7 @@ theorem run_sealed_chain (t : Transcript) (ds : List CallCheck) (hlen : ds.lengt
     (hd : ∀ (j : Nat) (c : CallRecord) (d : CallCheck), t.calls[j]? = some c → ds[j]? = some d → d.Ok c.inst)
     (hchain : t.Chained) (hcarry : ∀ k ∈ t.carries, CarryOk t.calls k)
     (mem : Heap) (rec : SRec) (hsem : BookSem runBook mem realSponge rec)
-    (hentry : rec.region = BitVec.ofNat 64 45) (hok : rec.status = 0#64)
+    (hentry : rec.region = BitVec.ofNat 64 49) (hok : rec.status = 0#64)
     (hn : rec.arg1 = BitVec.ofNat 64 t.calls.length) (hroot : digestAt mem rec.ret = runRoot t ds)
     (t' : Transcript) (h' : t'.Chained) (c c' : CallRecord) (hl : t.calls.getLast? = some c)
     (hl' : t'.calls.getLast? = some c') (hst : c.inst.statement = c'.inst.statement) :
