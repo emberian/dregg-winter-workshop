@@ -8,6 +8,10 @@ and trusted pin stay with the receiver. The issuer needs the parent
 receipt and the registered payment request. A separate receiver checks
 the result with no access to SFF1, the child receipts or the leaf records.
 
+The later [SFO1 authenticated opening](forest-cycle.md) replaces this
+wrap's native outer PCS decision with a proof and removes the original
+outer opening bytes. Its forest prefix and inner opening remain native.
+
 ## The proved computation
 
 [The compiler](../../dsig-v2/crates/dsig-sheetpan/src/transition/prefix/forest_hash.rs)

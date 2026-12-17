@@ -10,7 +10,9 @@ use crate::unified::UnifiedStepSpec;
 use dsig_binfield::{BinExt, pcs::Subspaces};
 use dsig_slab::Layout;
 
+#[cfg(test)]
 use super::DRAWS;
+use super::authenticated::PathLayout;
 
 // Both fixed profiles end at a 13-bit codeword. Stage outputs, the two
 // input fibers and the challenge ports keep the same addresses.
@@ -58,7 +60,7 @@ pub(super) fn build_for(
     words: &mut [u64],
     spec: &mut UnifiedStepSpec,
     folds: &[(BinExt, BinExt)],
-    compact: bool,
+    shape: PathLayout,
 ) -> Result<(), String> {
     let segment = |name: &str, vars| {
         layout
@@ -68,7 +70,7 @@ pub(super) fn build_for(
     };
     let affine = segment("affine", 24)?;
     let twiddles = segment("twiddles", 18)?;
-    let depths = super::depths(compact);
+    let depths = shape.depths;
     let steps: usize = depths.iter().sum();
     let coordinates = steps + depths.len();
     if words.len() != layout.words() || folds.len() != steps {
@@ -82,10 +84,10 @@ pub(super) fn build_for(
         dst_seg: affine,
         dst_word_base: COORD,
         dst_stride_log: STRIDE,
-        count: DRAWS,
+        count: shape.draws,
         word_pairs: (0..coordinates).map(|j| (j, j)).collect(),
     });
-    for q in 0..DRAWS {
+    for q in 0..shape.draws {
         let a = layout.word_range(twiddles).start + (q << 5);
         let b = layout.word_range(affine).start + (q << STRIDE) + COORD;
         words.copy_within(a..a + coordinates, b);
@@ -102,7 +104,11 @@ pub(super) fn build_for(
     // Emit the equation and fill its fresh output from exactly the
     // same linear expressions. External wires remain independently bound.
     let mut assign = |common: bool, slot: usize, a: L, b: L, c: L| {
-        let (start, count) = if common { (SHARED, 1) } else { (0, DRAWS) };
+        let (start, count) = if common {
+            (SHARED, 1)
+        } else {
+            (0, shape.draws)
+        };
         for lane in start..start + count {
             let eval = |lin: &L| Region::eval_lin_words(lin, w, SLOT_VARS, lane);
             let value = eval(&a) * eval(&b) ^ eval(&c);
@@ -264,9 +270,25 @@ fn check_affine(compact: bool, depths: [usize; 3], domain: usize, rows: usize) {
         expected.push(results);
     }
     let mut spec = crate::transition::join::wrap::opening::empty();
-    super::twiddle::build_for(&layout, &mut words, &mut spec, compact).unwrap();
-    assert!(build_for(&layout, &mut words, &mut spec, &folds, !compact).is_err());
-    build_for(&layout, &mut words, &mut spec, &folds, compact).unwrap();
+    super::twiddle::build_for(&layout, &mut words, &mut spec, PathLayout::new(compact)).unwrap();
+    assert!(
+        build_for(
+            &layout,
+            &mut words,
+            &mut spec,
+            &folds,
+            PathLayout::new(!compact)
+        )
+        .is_err()
+    );
+    build_for(
+        &layout,
+        &mut words,
+        &mut spec,
+        &folds,
+        PathLayout::new(compact),
+    )
+    .unwrap();
     spec.validate(&layout).unwrap();
     assert_eq!(spec.binext_regions.last().unwrap().rows.len(), rows);
     let affine = base("affine");

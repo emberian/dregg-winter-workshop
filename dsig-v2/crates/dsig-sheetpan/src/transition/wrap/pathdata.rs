@@ -9,11 +9,13 @@ use dsig_binfield::{
 };
 use dsig_slab::Layout;
 
-use super::DRAWS;
 use super::fold_arith::{STRIDE, payload};
 
 pub(super) fn dummy(shape: PathLayout) -> Vec<Vec<Vec<BinDigest>>> {
-    shape.heights.map(|h| vec![vec![[0; 48]; h]; DRAWS]).into()
+    shape
+        .heights
+        .map(|h| vec![vec![[0; 48]; h]; shape.draws])
+        .into()
 }
 
 pub(super) fn build(
@@ -29,7 +31,7 @@ pub(super) fn build(
     if layout.segment(seg).vars != 24
         || words.len() != layout.words()
         || p.stage_leaf_bits() != shape.heights
-        || raw.len() != DRAWS
+        || raw.len() != shape.draws
         || !proof.canopies.is_empty()
     {
         return Err("invalid ThreeStage opening shape".into());
@@ -38,7 +40,7 @@ pub(super) fn build(
     let mut positions: Vec<usize> = raw.iter().map(|&r| r as usize & mask).collect();
     // Every subsequent stage drops low bits. One permutation therefore
     // groups equal positions at every level of all three trees.
-    let mut order: Vec<_> = (0..DRAWS).collect();
+    let mut order: Vec<_> = (0..shape.draws).collect();
     order.sort_unstable_by_key(|&q| positions[q]);
     let mut unique: Vec<_> = order.iter().map(|&q| positions[q]).collect();
     unique.dedup();
@@ -59,7 +61,7 @@ pub(super) fn build(
         let mut end = 0;
         for (rank, &index) in stage.queries.iter().enumerate() {
             let start = end;
-            while end < DRAWS && positions[order[end]] == index {
+            while end < shape.draws && positions[order[end]] == index {
                 end += 1;
             }
             if end == start {
@@ -88,7 +90,7 @@ pub(super) fn build(
             }
             leaves.push(Node { index, digest, end });
         }
-        if end != DRAWS {
+        if end != shape.draws {
             return Err("missing ThreeStage payload".into());
         }
         expand(tree, &order, leaves, &opening.siblings, &mut paths[tree])?;
@@ -212,7 +214,7 @@ fn compact_paths_restore_elided_symbols_and_repeated_draws() {
     let shape = PathLayout::new(true);
     // Take every leaf under one height-six subtree in a scrambled order.
     // All symbols at both later stages are now absent from the wire.
-    let raw: Vec<_> = (0..DRAWS)
+    let raw: Vec<_> = (0..shape.draws)
         .map(|i| ((i as u64) << 19) | ((11 * i % 64) as u64))
         .collect();
     let mut proof = super::successor::dummy(&p).pcs;

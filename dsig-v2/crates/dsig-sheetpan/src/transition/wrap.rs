@@ -31,8 +31,10 @@ fn tree_base(spec: &crate::unified::UnifiedStepSpec) -> usize {
 
 // Static registration shared by routing, hashes, expansion and arithmetic.
 // The compiler checks this whole shape against the selected PCS profile.
+#[cfg(test)]
 const DRAWS: usize = 87;
 const DEPTHS: [usize; 3] = [6, 4, 4];
+#[cfg(test)]
 const HEIGHTS: [usize; 3] = [21, 17, 13];
 const INSTANCES: usize = 8192;
 

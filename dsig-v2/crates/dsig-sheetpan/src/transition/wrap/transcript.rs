@@ -203,6 +203,7 @@ pub(in crate::transition::join) fn compile_with_tail(
     let compact = match (params.word_vars, n_folds, params.final_vars) {
         (23, 11, 12) | (23, 14, 9) => false,
         (21, 12, 9) if params.fold_schedule == [6, 3, 3] => true,
+        (20, 11, 9) if params.fold_schedule == [5, 3, 3] => true,
         _ => return Err("unsupported verifier schedule".into()),
     };
     // The compact tree uses fewer rows, so its prefix may run past

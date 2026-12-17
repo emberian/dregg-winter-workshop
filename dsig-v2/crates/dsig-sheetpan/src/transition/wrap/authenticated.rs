@@ -12,7 +12,7 @@ use super::{
 };
 use crate::structured::{LinkRangeRule, StructWordLin as L, StructWordRegion, StructWordTerm as T};
 use crate::unified::UnifiedStepSpec;
-use dsig_binfield::{BinDigest, BinExt as E, BinPcsParams};
+use dsig_binfield::{BinDigest, BinExt as E, BinPcsParams, BinTarget};
 use dsig_slab::{Claim, Layout, SlabOpening, word_ops::ShiftOp};
 
 pub(super) const SEGMENTS: [(&str, usize); 4] = [
@@ -22,7 +22,9 @@ pub(super) const SEGMENTS: [(&str, usize); 4] = [
     ("twiddles", 18),
 ];
 const PROFILE: FoldProfile = FoldProfile::ThreeStage;
-use super::{DRAWS as N, HEIGHTS, INSTANCES};
+use super::INSTANCES;
+#[cfg(test)]
+use super::{DRAWS, HEIGHTS};
 
 /// Registered parameters fix every row before assigning a witness.
 /// Hash the packed base payload or all five limbs of each extension.
@@ -30,14 +32,35 @@ use super::{DRAWS as N, HEIGHTS, INSTANCES};
 #[derive(Clone, Copy)]
 pub(super) struct PathLayout {
     pub heights: [usize; 3],
+    pub depths: [usize; 3],
     pub widths: [usize; 3],
     pub last: [usize; 3],
+    pub draws: usize,
+    pub compact: bool,
 }
 
 impl PathLayout {
+    #[cfg(test)]
     pub fn new(compact: bool) -> Self {
         let heights = if compact { [19, 16, 13] } else { HEIGHTS };
         let depths = super::depths(compact);
+        Self::build(heights, depths, DRAWS, compact)
+    }
+
+    pub fn for_params(p: &BinPcsParams) -> Result<Self, String> {
+        let depths: [usize; 3] = p
+            .fold_schedule
+            .as_slice()
+            .try_into()
+            .map_err(|_| "expected three PCS folds")?;
+        let heights = p
+            .stage_leaf_bits()
+            .try_into()
+            .map_err(|_| "expected three PCS heights")?;
+        Ok(Self::build(heights, depths, p.queries, p.bit_vars != 29))
+    }
+
+    fn build(heights: [usize; 3], depths: [usize; 3], draws: usize, compact: bool) -> Self {
         let widths = [1 << depths[0], 5 << depths[1], 5 << depths[2]];
         let mut blocks = 0;
         let last = widths.map(|width| {
@@ -46,14 +69,17 @@ impl PathLayout {
         });
         Self {
             heights,
+            depths,
             widths,
             last,
+            draws,
+            compact,
         }
     }
 
     fn fits(self, base: usize, calls: usize) -> bool {
         let per_draw = self.last[2] + 1 + self.heights.into_iter().sum::<usize>();
-        calls <= base && N * per_draw <= INSTANCES.saturating_sub(base)
+        calls <= base && self.draws * per_draw <= INSTANCES.saturating_sub(base)
     }
 }
 
@@ -61,9 +87,14 @@ pub struct AuthenticatedOpening {
     key: Key,
     params: BinPcsParams,
 }
-fn pins(state: [u64; 25], root: &BinDigest, claim: &Claim) -> Result<Vec<u64>, String> {
-    if claim.0.len() != 29 {
-        return Err("expected 29 coordinates".into());
+fn pins(
+    state: [u64; 25],
+    root: &BinDigest,
+    claim: &Claim,
+    bits: usize,
+) -> Result<Vec<u64>, String> {
+    if claim.0.len() != bits {
+        return Err("opening coordinate width".into());
     }
     let mut out = state.to_vec();
     out.extend(
@@ -76,11 +107,17 @@ fn pins(state: [u64; 25], root: &BinDigest, claim: &Claim) -> Result<Vec<u64>, S
 impl AuthenticatedOpening {
     pub fn register() -> Result<Self, String> {
         let params = PROFILE.params(29)?;
+        Self::register_params(params)
+    }
+
+    /// Register the complete leaf/path argument for an explicit fixed
+    /// ThreeStage plan, including the 26-bit forest outer opening.
+    pub fn register_params(params: BinPcsParams) -> Result<Self, String> {
         let key = successor::assemble(
             PROFILE,
             &params,
             [0; 25],
-            &(vec![E::ZERO; 29], E::ZERO),
+            &(vec![E::ZERO; params.bit_vars], E::ZERO),
             &successor::dummy(&params),
             Scope::Register,
         )?
@@ -98,8 +135,14 @@ impl AuthenticatedOpening {
         if !self.key.same_registration(&a.key) {
             return Err("SFA1 wiring drift".into());
         }
-        self.key
-            .prove_values(&pins(state, &op.commitment.root, claim)?, a.words, seed)
+        let public = pins(state, &op.commitment.root, claim, self.params.bit_vars)?;
+        if std::env::var_os("DWW_SFO1_DIAG").is_some() {
+            let result = a.key.spec.check_witness(
+                &dsig_slab::Bits { layout: &a.key.layout, words: &a.words }, &public,
+            );
+            eprintln!("SFO1 witness diagnostic {result:?}");
+        }
+        self.key.prove_values(&public, a.words, seed)
     }
     pub fn verify(
         &self,
@@ -108,7 +151,8 @@ impl AuthenticatedOpening {
         claim: &Claim,
         packet: &[u8],
     ) -> Result<(), String> {
-        self.key.verify_values(&pins(state, root, claim)?, packet)
+        self.key
+            .verify_values(&pins(state, root, claim, self.params.bit_vars)?, packet)
     }
 }
 
@@ -121,17 +165,19 @@ pub(super) fn wire(
     t: &Ports,
     registration: bool,
 ) -> Result<(), String> {
-    let compact = p.bit_vars == 27;
-    let shape = PathLayout::new(compact);
+    let shape = PathLayout::for_params(p)?;
+    let compact = shape.compact;
     let heights = shape.heights;
-    let expected = if compact {
+    let expected = if p.bit_vars == 26 {
+        BinPcsParams::for_target(26, BinTarget::Classical128).map_err(|e| format!("{e:?}"))?
+    } else if compact {
         super::compact_params()?
     } else {
         PROFILE.params(29)?
     };
     if *p != expected
-        || p.queries != N
-        || p.fold_schedule != super::depths(compact)
+        || p.queries != shape.draws
+        || p.fold_schedule != shape.depths
         || p.stage_leaf_bits() != heights
     {
         return Err("unregistered directed opening shape".into());
@@ -139,7 +185,7 @@ pub(super) fn wire(
     let calls = spec.transcript.as_ref().map_or(t.calls, |rec| rec.t_calls);
     if !shape.fits(super::tree_base(spec), calls)
         || t.folds.len() != p.total_folds()
-        || t.raw_queries.len() != N
+        || t.raw_queries.len() != shape.draws
         || op.pcs.inner_roots.len() != 2
     {
         return Err("invalid ThreeStage ports".into());
@@ -189,7 +235,7 @@ pub(super) fn wire(
             word_pairs: (0..width).map(|i| (i, i)).collect(),
         });
     };
-    link(t.seg, t.query_word, 0, route, 0, 5, N, 1);
+    link(t.seg, t.query_word, 0, route, 0, 5, shape.draws, 1);
     link(
         t.seg,
         t.alpha_word,
@@ -217,7 +263,7 @@ pub(super) fn wire(
         id("reads"),
         0,
         3,
-        N,
+        shape.draws,
         5,
     );
     let mut indices = StructWordRegion::new(route, 7, 5);
@@ -235,10 +281,10 @@ pub(super) fn wire(
         };
         let dst = 4 + 6 * stage;
         link(t.seg, root, 0, route, dst, 0, 1, 6);
-        link(route, dst, 5, route, dst + 32, 5, N - 1, 6);
+        link(route, dst, 5, route, dst + 32, 5, shape.draws - 1, 6);
         indices.push_and(
             0,
-            N,
+            shape.draws,
             L::from_const(mask),
             L::zero().with_term(T::same(
                 0,
@@ -264,9 +310,9 @@ pub(super) fn wire(
     };
     leaves::build(layout, words, spec, shape)?;
     branch::build(layout, words, spec, &paths, shape)?;
-    twiddle::build_for(layout, words, spec, compact)?;
-    fold_arith::build_for(layout, words, spec, &t.folds, compact)?;
-    selector::build_for(layout, words, spec, compact)
+    twiddle::build_for(layout, words, spec, shape)?;
+    fold_arith::build_for(layout, words, spec, &t.folds, shape)?;
+    selector::build_for(layout, words, spec, shape)
 }
 
 #[cfg(test)]
@@ -287,6 +333,19 @@ mod tests {
             assert!(!shape.fits(room + 1, room));
             assert!(!shape.fits(room, room + 1));
         }
+    }
+
+    #[test]
+    fn forest_outer_26_bit_path_registration() {
+        let params = BinPcsParams::for_target(26, BinTarget::Classical128).unwrap();
+        let shape = PathLayout::for_params(&params).unwrap();
+        assert_eq!(shape.depths, [5, 3, 3]);
+        assert_eq!(shape.heights, [19, 16, 13]);
+        assert_eq!(shape.last, [1, 4, 7]);
+        assert_eq!(shape.draws, 88);
+        assert!(shape.fits(2304, 2304));
+        assert!(!shape.fits(3265, 3265));
+        AuthenticatedOpening::register_params(params).unwrap();
     }
 
     #[test]
@@ -320,7 +379,7 @@ mod tests {
             spec.link_ranges.len(),
             spec.link_triples.len()
         );
-        let values = pins(state, &root, &claim).unwrap();
+        let values = pins(state, &root, &claim, 29).unwrap();
         spec.check_witness(
             &Bits {
                 layout,

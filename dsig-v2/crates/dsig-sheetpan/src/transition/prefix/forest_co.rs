@@ -33,6 +33,8 @@ struct Forest<'a> {
     digests: Vec<[u8; 50]>,
 }
 
+#[path = "forest_cycle.rs"]
+pub(super) mod forest_cycle;
 #[path = "forest_hash.rs"]
 mod forest_hash;
 #[path = "forest_input.rs"]

@@ -10,7 +10,9 @@ use crate::structured::{
 use crate::unified::UnifiedStepSpec;
 use dsig_slab::{Layout, word_ops::ShiftOp};
 
+#[cfg(test)]
 use super::DRAWS;
+use super::authenticated::PathLayout;
 use super::fold_arith::SLOT_VARS;
 const WORD_VARS: usize = SLOT_VARS + 3;
 // Each selector uses one slot for the address bits and one per
@@ -21,7 +23,7 @@ pub(super) fn build_for(
     layout: &Layout,
     words: &mut [u64],
     spec: &mut UnifiedStepSpec,
-    compact: bool,
+    shape: PathLayout,
 ) -> Result<(), String> {
     let affine = layout.id("affine").ok_or("missing affine segment")?;
     let route = layout.id("route").ok_or("missing route segment")?;
@@ -35,7 +37,7 @@ pub(super) fn build_for(
     let mut bits = StructWordRegion::new(affine, 7, WORD_VARS);
     let mut mux = RowBinExtRegion::new(affine, 7, SLOT_VARS);
     mux.tail_lane_end = 0; // checked by fold_arith on the same slots
-    let depths = super::depths(compact);
+    let depths = shape.depths;
     for stage in 0..2 {
         let depth = depths[stage + 1];
         let addr = 1 + stage;
@@ -48,7 +50,7 @@ pub(super) fn build_for(
             let control = 8 * scratch + b;
             bits.push_cross_and(
                 0,
-                DRAWS,
+                shape.draws,
                 W::from_const(1),
                 CrossSegMask {
                     seg: route,
@@ -69,13 +71,13 @@ pub(super) fn build_for(
                 // bit * (left + right) = left + result in characteristic two.
                 mux.push_mul(
                     0,
-                    DRAWS,
+                    shape.draws,
                     bit.clone(),
                     E::same(left).with_same(left + 1),
                     E::same(left).with_same(result as u32),
                 );
             }
-            for q in 0..DRAWS {
+            for q in 0..shape.draws {
                 let value = (words[route_start + 32 * q + addr] >> b) & 1;
                 let lane = layout.word_range(affine).start + (q << WORD_VARS);
                 words[lane + control] = value;
@@ -135,7 +137,7 @@ fn check_selectors(compact: bool, depth: usize) {
             words.copy_within(from..from + 5, lane + 8 * OUT[stage]);
         }
     }
-    build_for(&layout, &mut words, &mut spec, compact).unwrap();
+    build_for(&layout, &mut words, &mut spec, PathLayout::new(compact)).unwrap();
     assert_eq!(spec.word_regions.last().unwrap().rows.len(), 2 * depth);
     assert_eq!(spec.binext_regions.last().unwrap().rows.len(), 2 * mask);
     spec.validate(&layout).unwrap();

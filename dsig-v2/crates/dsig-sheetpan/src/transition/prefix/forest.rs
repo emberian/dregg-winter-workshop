@@ -265,6 +265,36 @@ impl<'g, 'a> ProofTree<'g, 'a> {
         forest_co::forest_wrap::verify(&views, &self.statement, wire).map_err(StepError::Verifier)
     }
 
+    /// Prove the SFJ1 outer PCS verification under an independently
+    /// registered terminal key. The SFJ1 source and inner PCS remain.
+    pub fn wrap_outer(&self, packet: &[u8], seed: [u8; 32]) -> Result<Vec<u8>, StepError> {
+        let (public, wire) = self.read_public(packet, None)?;
+        let views: Vec<_> = self
+            .branches
+            .iter()
+            .zip(&public)
+            .map(|(b, p)| (b.cycle.key(), p.as_slice()))
+            .collect();
+        let proof = forest_co::forest_cycle::issue(&views, &self.statement, wire, seed)
+            .map_err(StepError::Prover)?;
+        let mut out = packet[..packet.len() - wire.len()].to_vec();
+        out.extend(proof);
+        Ok(out)
+    }
+
+    /// Check the outer PCS through its recursive component. Native prefix
+    /// replay and the retained inner PCS are explicit remaining work.
+    pub fn verify_outer(&self, packet: &[u8]) -> Result<(), StepError> {
+        let (public, wire) = self.read_public(packet, None)?;
+        let views: Vec<_> = self
+            .branches
+            .iter()
+            .zip(&public)
+            .map(|(b, p)| (b.cycle.key(), p.as_slice()))
+            .collect();
+        forest_co::forest_cycle::verify(&views, &self.statement, wire).map_err(StepError::Verifier)
+    }
+
     /// Diagnostic for a real SFT2 receipt. Compile the complete SFF1
     /// transcript and arithmetic, check the witness and continue the PCS
     /// at its single terminal claim. Public matrix queries and the final
