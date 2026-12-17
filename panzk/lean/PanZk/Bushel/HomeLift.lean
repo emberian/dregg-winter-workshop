@@ -28,7 +28,15 @@ state, when the cell is of class `X` (or vacant, for an opening arm); and the ho
 with `miss`, which leaves the state as it was, on a cell of another class. Nothing about the
 class is evaluated again: the proof is the class's own `run`, the relocation theorem and the
 layout facts. `Lift.run_view` reads it on a home state that is `X`, the class's state words and
-zeros.
+zeros. `Lift.arm_wf`, `Lift.arm_maxLoop` and `Lift.arm_ticks` are what the home's `Class.ok` and
+`Class.ticks` need of each moved arm: it passes the scope check at the home's starting depth, and
+its loops and ticks are the class arm's.
+
+Not established here: the home itself as one `Kit.Class` over the concatenated table of moved
+arms. That needs the home's call, state and result types with their word maps, a `dispatch_run`
+over the union from `Lift.run` (home tags distinct across classes: distinct `X`, tags below
+`256`), the home's `Arm`s whose step on a cell of class `X` is the class's step on its view, and
+`ok` from `arm_wf` with the dispatch's tag tests.
 
 `voiceLift` and `capLift` instantiate it for the voice and the capability in one home of 38
 argument words, 36 state words and 4 result words.
@@ -591,6 +599,185 @@ theorem run_view (pa : PArm Y) (mem : pa ∈ cl.parms) (a : List W) (s : S) (ha 
 
 end Lift
 
+/-! ## The compiler's check and the clock of a moved arm
+
+What the home's `Class.ok` and `Class.ticks` need of each moved arm: it passes the scope check at
+the home's starting depth, its loops are the class arm's, and it takes the ticks the class arm
+takes. -/
+
+theorem binds_maxTicks (ls : List BExp) (k : BushelProg) : (binds ls k).maxTicks = k.maxTicks := by
+  induction ls with
+  | nil => rfl
+  | cons _ _ ih => exact ih
+
+theorem binds_maxLoop (ls : List BExp) (k : BushelProg) : (binds ls k).maxLoop = k.maxLoop := by
+  induction ls with
+  | nil => rfl
+  | cons _ _ ih => exact ih
+
+theorem guards_maxTicks {C S R Y : Type} (K : Shape C S R Y) (k : BushelProg) :
+    ∀ gs : List (G × Y), (guards K gs k).maxTicks = k.maxTicks
+  | [] => rfl
+  | _ :: gs => by
+    show max (guards K gs k).maxTicks (0 + 0) = _
+    rw [guards_maxTicks K k gs, Nat.add_zero, Nat.max_zero]
+
+theorem guards_maxLoop {C S R Y : Type} (K : Shape C S R Y) (k : BushelProg) :
+    ∀ gs : List (G × Y), (guards K gs k).maxLoop = k.maxLoop
+  | [] => rfl
+  | _ :: gs => by
+    show max (guards K gs k).maxLoop (max 0 0) = _
+    rw [guards_maxLoop K k gs, Nat.max_self, Nat.max_zero]
+
+/-- An arm's program takes the ticks of its body. -/
+theorem PArm.prog_maxTicks {C S R Y : Type} (K : Shape C S R Y) (pa : PArm Y) :
+    (pa.prog K).maxTicks = pa.body.maxTicks := by
+  unfold PArm.prog
+  rw [binds_maxTicks, guards_maxTicks]
+  exact Nat.add_zero _
+
+theorem PArm.prog_maxLoop {C S R Y : Type} (K : Shape C S R Y) (pa : PArm Y) :
+    (pa.prog K).maxLoop = pa.body.maxLoop := by
+  unfold PArm.prog
+  rw [binds_maxLoop, guards_maxLoop]
+  exact Nat.max_zero _
+
+theorem dispatch_maxTicks_mem {C S R Y : Type} (K : Shape C S R Y) :
+    ∀ (pas : List (PArm Y)) (pa : PArm Y), pa ∈ pas → (pa.prog K).maxTicks ≤ (dispatch K pas).maxTicks
+  | [], _, m => absurd m List.not_mem_nil
+  | q :: r, pa, m => by
+    show _ ≤ max (q.prog K).maxTicks (dispatch K r).maxTicks
+    rcases List.mem_cons.mp m with rfl | m
+    · exact Nat.le_max_left _ _
+    · exact Nat.le_trans (dispatch_maxTicks_mem K r pa m) (Nat.le_max_right _ _)
+
+theorem dispatch_wf_mem {C S R Y : Type} (K : Shape C S R Y) (sg : ProgSig) (d : Nat) :
+    ∀ (pas : List (PArm Y)) (pa : PArm Y), pa ∈ pas → (dispatch K pas).wf sg d = true →
+      (pa.prog K).wf sg d = true
+  | [], _, m, _ => absurd m List.not_mem_nil
+  | q :: r, pa, m, hw => by
+    have hw' : (BExp.cmp .Equal (.var 0) (.lit q.tag)).wf d = true ∧
+        ((q.prog K).wf sg d = true ∧ (dispatch K r).wf sg d = true) := by
+      simpa only [dispatch, BushelProg.wf, Bool.and_eq_true] using hw
+    rcases List.mem_cons.mp m with rfl | m
+    · exact hw'.2.1
+    · exact dispatch_wf_mem K sg d r pa m hw'.2.2
+
+theorem binds_wf (sg : ProgSig) (k k' : BushelProg) :
+    ∀ (ls : List BExp) (d : Nat), (binds ls k).wf sg d = true →
+      (k.wf sg (d + ls.length) = true → k'.wf sg (d + ls.length) = true) →
+      (binds ls k').wf sg d = true
+  | [], d, hw, hk => hk hw
+  | x :: r, d, hw, hk => by
+    simp only [binds, BushelProg.wf, Bool.and_eq_true] at hw ⊢
+    refine ⟨hw.1, binds_wf sg k k' r (d + 1) hw.2 fun h => ?_⟩
+    have e : d + 1 + r.length = d + (x :: r).length := by simp; omega
+    rw [e] at h ⊢
+    exact hk h
+
+theorem guards_wf {C S R Y : Type} (K : Shape C S R Y) (sg : ProgSig) (k k' : BushelProg) (d : Nat)
+    (hk : k.wf sg d = true → k'.wf sg d = true) :
+    ∀ gs : List (G × Y), (guards K gs k).wf sg d = true → (guards K gs k').wf sg d = true
+  | [], hw => hk hw
+  | g :: gs, hw => by
+    have hw' : g.1.exp.wf d = true ∧ ((guards K gs k).wf sg d = true ∧
+        (refuseP K g.2).wf sg d = true) := by
+      simpa only [guards, BushelProg.wf, Bool.and_eq_true] using hw
+    show (g.1.exp.wf d && ((guards K gs k').wf sg d && (refuseP K g.2).wf sg d)) = true
+    simp only [Bool.and_eq_true]
+    exact ⟨hw'.1, guards_wf K sg k k' d hk gs hw'.2.1, hw'.2.2⟩
+
+theorem frozen_contains (H : Home) (v : Nat) (h1 : H.N ≤ v) (h2 : v ≠ H.N + (1 + H.K + H.R)) :
+    (frozenOf H.sg).contains v = false := by
+  cases hc : (frozenOf H.sg).contains v with
+  | false => rfl
+  | true =>
+    have := List.contains_iff_mem.mp hc
+    simp only [frozenOf, Home.sg, List.mem_cons, List.mem_range] at this
+    omega
+
+namespace Lift
+
+variable {C S R Y : Type} {cl : Class C S R Y} {H : Home} (L : Lift cl H)
+
+/-- **A moved arm takes the ticks of the class's arm.** -/
+theorem arm_maxTicks (pa : PArm Y) : ((L.arm pa).prog H.shape).maxTicks = pa.body.maxTicks := by
+  rw [PArm.prog_maxTicks]
+  unfold arm
+  cases L.opens pa.tag
+  · exact BBody.maxTicks_rename _
+  · show (pa.body.rename L.slot).maxTicks + 0 = _
+    rw [Nat.add_zero]
+    exact BBody.maxTicks_rename _
+
+/-- Every moved arm of the class takes at most three ticks (`Class.ticks`). -/
+theorem arm_ticks (pa : PArm Y) (mem : pa ∈ cl.parms) :
+    ((L.arm pa).prog H.shape).maxTicks ≤ 3 := by
+  rw [arm_maxTicks, ← PArm.prog_maxTicks cl.K]
+  exact Nat.le_trans (dispatch_maxTicks_mem cl.K _ pa mem) cl.ticks
+
+/-- A moved arm's loops are the class arm's. -/
+theorem arm_maxLoop (pa : PArm Y) : ((L.arm pa).prog H.shape).maxLoop = pa.body.maxLoop := by
+  rw [PArm.prog_maxLoop]
+  unfold arm
+  cases L.opens pa.tag
+  · exact BBody.maxLoop_rename _
+  · show max (pa.body.rename L.slot).maxLoop 0 = _
+    rw [Nat.max_zero]
+    exact BBody.maxLoop_rename _
+
+/-- **A moved arm passes the home's scope check** at the home's starting depth, for every arm of
+the class: the class's own check (`Class.ok`) renamed (`BushelProg.wf_rename`), and the bound
+tag, the class guard, the home's refusal and the class word assignment, each in scope and none
+assigning an argument or the accept flag. -/
+theorem arm_wf (pa : PArm Y) (mem : pa ∈ cl.parms) :
+    ((L.arm pa).prog H.shape).wf H.sg (H.N + (1 + H.K + H.R) + 1) = true := by
+  have np := L.fits.n_pos
+  have nl := L.fits.n_le
+  have kl := L.fits.k_le
+  have ck := cl.k_le
+  have hr := H.r_pos
+  have hp : (pa.prog cl.K).wf cl.K.sg (cl.K.sg.nargs + cl.K.sg.ncells + 1) = true :=
+    dispatch_wf_mem cl.K _ _ _ pa mem (BushelProg.ok_parts cl.ok).2.2.2
+  have hF : Fits L.slot (cl.K.sg.nargs + cl.K.sg.ncells + 1) (H.N + (1 + H.K + H.R) + 1 + 1) := by
+    have := L.fits_slot
+    rwa [show cl.K.sg.nargs + cl.k + (cl.K.sg.ncells - cl.k) + 1 =
+      cl.K.sg.nargs + cl.K.sg.ncells + 1 by omega,
+      show H.N + 1 + H.K + H.R + 1 + 1 = H.N + (1 + H.K + H.R) + 1 + 1 by omega] at this
+  have hz : ∀ v, v ∉ frozenOf cl.K.sg → L.slot v ∉ frozenOf H.sg := by
+    have e : frozenOf cl.K.sg =
+        frozenOf ⟨cl.K.sg.nargs, cl.k + (cl.K.sg.ncells - cl.k), cl.K.sg.base⟩ := by
+      simp only [frozenOf]
+      rw [show cl.k + (cl.K.sg.ncells - cl.k) = cl.K.sg.ncells by omega]
+    rw [e]
+    exact lay_frozen L.fits cl.K.sg.base H.base
+  have hr := BushelProg.wf_rename cl.K.sg H.sg hz (pa.prog cl.K) _ _ hF hp
+  rw [L.prog_rename] at hr
+  unfold PArm.prog arm
+  simp only [binds, BushelProg.wf, Bool.and_eq_true]
+  refine ⟨?_, binds_wf H.sg _ _ _ _ hr fun hk => ?_⟩
+  · simp only [opE, BExp.wf, decide_eq_true_eq, Bool.and_true]
+    omega
+  · have hD : H.N + (1 + H.K + H.R) + 1 <
+        H.N + (1 + H.K + H.R) + 1 + 1 + (pa.lets.map (·.rename L.slot)).length := by omega
+    generalize H.N + (1 + H.K + H.R) + 1 + 1 + (pa.lets.map (·.rename L.slot)).length = D at hk hD ⊢
+    have whyD : H.N + 1 + H.K < D := by omega
+    show ((L.clsG (L.opens pa.tag)).exp.wf D &&
+      ((guards H.shape _ (.block _ .accept)).wf H.sg D && (refuseP H.shape L.miss).wf H.sg D)) = true
+    simp only [Bool.and_eq_true]
+    refine ⟨?_, guards_wf H.shape H.sg _ _ D (fun hb => ?_) _ hk, ?_⟩
+    · cases L.opens pa.tag <;> simp [clsG, G.exp, G.eq, BExp.wf] <;> omega
+    · simp only [BushelProg.wf, Bool.and_true] at hb ⊢
+      cases L.opens pa.tag
+      · exact hb
+      · simp only [ite_true, BBody.wf, Bool.and_eq_true, decide_eq_true_eq, Bool.not_eq_true']
+        exact ⟨hb, by omega, frozen_contains H H.N (Nat.le_refl _) (by omega), rfl⟩
+    · simp only [refuseP, BushelProg.wf, BBody.wf, Bool.and_true, Bool.and_eq_true,
+        decide_eq_true_eq, Bool.not_eq_true']
+      exact ⟨whyD, frozen_contains H (H.N + 1 + H.K) (by omega) (by omega), rfl⟩
+
+end Lift
+
 /-! ## The voice and the capability in one home -/
 
 /-- A home of 38 argument words, a class word, 36 state words and 4 result words: the
@@ -655,6 +842,14 @@ example (a : List W) (ha : a.length = 38) (tag : a.getD 0 0 = BitVec.ofNat 64 (2
   rw [capLift.run Cap.mintP (.head _) a _ ha (by simp [home38]) tag, ite_eq_left (.inr ⟨rfl, by simp⟩)]
   rfl
 
+example : ∀ pa ∈ Voice.cls.parms, ((voiceLift.arm pa).prog home38.shape).maxTicks ≤ 3 :=
+  voiceLift.arm_ticks
+
+example : ∀ pa ∈ Cap.cls.parms,
+    ((capLift.arm pa).prog home38.shape).wf home38.sg (home38.N + (1 + home38.K + home38.R) + 1) = true :=
+  capLift.arm_wf
+
 #assert_std_axioms dispatch_first guards_set0 Lift.prog_rename Lift.parm_run Lift.run Lift.run_view
+#assert_std_axioms Lift.arm_maxTicks Lift.arm_ticks Lift.arm_maxLoop Lift.arm_wf
 
 end PanZk.Bushel.Kit
