@@ -20,7 +20,7 @@ use crate::meter::{CONST_UNIT, EQ_UNIT, METER, Units};
 use crate::pcs::{
     BaseFoldParams, MAX_FINAL_COEFFS, MAX_QUERIES, MAX_QUERIES_S128, MAX_TREES, STAGE0_SALT_BYTES,
     STAGE0_SALT_BYTES_S128, SolanaSecurityTier, TIER_EVERYDAY80, TIER_EVM_JOHNSON106,
-    TIER_EVM_JOHNSON128, TIER_EVM_UNIQUE80, TIER_STANDARD128, affine_fold_pair,
+    TIER_EVM_JOHNSON128, TIER_EVM_UNIQUE80, TIER_STANDARD128, affine_coeff, affine_fold_pair,
     hash_inner_leaf_4, hash_inner_leaf_4_s128, hash_merkle_node, hash_merkle_node_s128,
     hash_stage0_leaf, hash_stage0_leaf_s128, mask_join,
 };
@@ -4146,8 +4146,8 @@ fn crank_tree0_leaves<L: TierLayout, H: Keccak256Oracle>(
 
     let gamma = L::F::read_le(state_buf, L::ST_GAMMA_BF);
     let delta = L::F::read_le(scratch, L::SCR_D_MASK);
-    let pre_r0 = L::F::read_le(scratch, L::SCR_R_FOLD).pre_fold();
-    let pre_beta0 = L::F::read_le(scratch, L::SCR_B_FOLD).pre_mul();
+    let r0 = L::F::read_le(scratch, L::SCR_R_FOLD);
+    let beta0 = L::F::read_le(scratch, L::SCR_B_FOLD);
 
     let leaf0_bytes: usize = 16 + 2 * L::F::BYTES + L::SALT_BYTES;
     let end = start.saturating_add(L::LEAF0_CHUNK).min(count);
@@ -4173,7 +4173,7 @@ fn crank_tree0_leaves<L: TierLayout, H: Keccak256Oracle>(
         let tw = dom_twiddle(params.d0(), 0, q);
         let y = dom_point(params.d0(), 1, q);
         let [lo, hi] = mask_join(gamma, delta, [m0, m1], [w0, w1], tw);
-        let folded = affine_fold_pair::<L::F>(&pre_r0, &pre_beta0, lo, hi, tw, y);
+        let folded = affine_fold_pair::<L::F>(r0, beta0, lo, hi, tw, y);
         folded.write_le(scratch, L::SCR_ACTIVE_VAL + i * L::F::BYTES);
     }
     cur = leaves_end;
@@ -4384,10 +4384,10 @@ fn crank_inner_tree<L: TierLayout, H: Keccak256Oracle>(
         let mut cur = rd_u32(header, STAGE_PROOF_CURSOR) as usize;
         let mut a_pos = if merkle_cnt == 0 { 0usize } else { rd_u32(header, STAGE_ROW_CURSOR) as usize };
         let mut next_count = if merkle_cnt == 0 { 0usize } else { merkle_cnt };
-        let pre_r0 = L::F::read_le(scratch, L::SCR_R_FOLD + step0 * L::F::BYTES).pre_fold();
-        let pre_r1 = L::F::read_le(scratch, L::SCR_R_FOLD + (step0 + 1) * L::F::BYTES).pre_fold();
-        let pre_b0 = L::F::read_le(scratch, L::SCR_B_FOLD + step0 * L::F::BYTES).pre_mul();
-        let pre_b1 = L::F::read_le(scratch, L::SCR_B_FOLD + (step0 + 1) * L::F::BYTES).pre_mul();
+        let r0 = L::F::read_le(scratch, L::SCR_R_FOLD + step0 * L::F::BYTES);
+        let r1 = L::F::read_le(scratch, L::SCR_R_FOLD + (step0 + 1) * L::F::BYTES);
+        let b0 = L::F::read_le(scratch, L::SCR_B_FOLD + step0 * L::F::BYTES);
+        let b1 = L::F::read_le(scratch, L::SCR_B_FOLD + (step0 + 1) * L::F::BYTES);
 
         let mut done_fibers = 0usize;
         while a_pos < count && done_fibers < L::INNER_FIBER_CHUNK {
@@ -4413,10 +4413,12 @@ fn crank_inner_tree<L: TierLayout, H: Keccak256Oracle>(
             let tw0 = dom_twiddle(params.d0(), step0, base_j);
             let tw1 = tw0 ^ GF2_64(COSET_WINDOWS[step0][1] as u64);
             let tw_hi = dom_twiddle(params.d0(), step0 + 1, fib);
-            let u0 = affine_fold_pair::<L::F>(&pre_r0, &pre_b0, full_fiber[0], full_fiber[1], tw0, tw_hi);
-            let u1 = affine_fold_pair::<L::F>(&pre_r0, &pre_b0, full_fiber[2], full_fiber[3], tw1, GF2_64(tw_hi.0 ^ 1));
+            // One product per fold: the coefficients at `y0 = tw_hi` and `y0 + 1` differ by `b0`.
+            let c0 = affine_coeff(r0, b0, tw_hi);
+            let u0 = L::F::fold_pair_direct(full_fiber[0], full_fiber[1], tw0, c0);
+            let u1 = L::F::fold_pair_direct(full_fiber[2], full_fiber[3], tw1, c0 ^ b0);
             let y_hi = dom_point(params.d0(), step0 + 2, fib);
-            let folded = affine_fold_pair::<L::F>(&pre_r1, &pre_b1, u0, u1, tw_hi, y_hi);
+            let folded = affine_fold_pair::<L::F>(r1, b1, u0, u1, tw_hi, y_hi);
 
             // Each completed fiber consumes at least one active slot.
             // Its output can overwrite an already consumed input; the
