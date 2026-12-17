@@ -21,12 +21,16 @@ running digest. Hence some child equals the running digest.
 
 * `hashRows_sound`: the hash gadget's last state is the one-block `TurboSHAKE256` state of the
   message `pfx ++ LE bytes of the message words`.
-* `poolSpendCircuit_sat_implies_member`: a satisfying trace yields `seed`, `salt` with
-  `nf = noteNullifier seed salt` and a depth-10 path from `noteLeaf seed salt` to `root`.
-  No hash assumption.
-* `poolSpendCircuit_sound`: against any pool with root `poolRoot leaves`, a satisfying trace
-  yields a one-block digest collision, a note preimage of the empty leaf, or an occupied slot
-  `j < 4^10` holding `noteLeaf seed salt` with `nf = noteNullifier seed salt`.
+* `poolSpendCircuit_sat_implies_path`: a satisfying trace has
+  `nf = noteNullifier (seedOf w) (saltOf w)`, and its own depth-10 path `pathOf w quadDepth`
+  (the steps its masks select) climbs from `noteLeaf (seedOf w) (saltOf w)` to `root`. No hash
+  assumption. `poolSpendCircuit_sat_implies_member` is the existential form.
+* `poolSpendCircuit_sound`: against any pool with root `poolRoot leaves`, the trace's note has
+  nullifier `nf` and its path ends at a slot `j < 4^10` where two of that path's node calls
+  collide (`TraceCollision (pathQueries ...)`: the path's node messages and the tree's beside
+  them), or the trace's note leaf is the empty leaf, or the slot holds that leaf.
+* `member_extract`, `paths_collide_of_ne`: for an explicit path to the root at slot `idx`, a
+  leaf other than the one stored at `idx` forces a collision among that path's own calls.
 * `poolSpend_distinct_nullifiers_collision`: two different `(seed, salt)` openings of one leaf
   digest are a collision.
 
@@ -290,9 +294,22 @@ theorem level_node (w : Nat → BitVec 64) (t : Nat)
     list4_congr (hn 0 (by decide)) (hn 1 (by decide)) (hn 2 (by decide)) (hn 3 (by decide))
   exact h1.trans (congrArg (hash32Lo nodeTag) (childWords_map w t))
 
-/-- One level: the next digest is the parent of the running digest at some position. -/
+/-- The step the trace takes at level `t`: the position is the first set mask, the siblings are
+the other three children, in order. -/
+def stepOf (w : Nat → BitVec 64) (t : Nat) : QuadStep :=
+  if w (eW t 0) = BitVec.allOnes 64 then (0, childOf w t 1, childOf w t 2, childOf w t 3)
+  else if w (eW t 1) = BitVec.allOnes 64 then (1, childOf w t 0, childOf w t 2, childOf w t 3)
+  else if w (eW t 2) = BitVec.allOnes 64 then (2, childOf w t 0, childOf w t 1, childOf w t 3)
+  else (3, childOf w t 0, childOf w t 1, childOf w t 2)
+
+/-- The trace's path over its first `t` levels, top level first. -/
+def pathOf (w : Nat → BitVec 64) : Nat → List QuadStep
+  | 0 => []
+  | t + 1 => stepOf w t :: pathOf w t
+
+/-- One level: the next digest is the parent of the running digest along the trace's step. -/
 theorem level_step (w : Nat → BitVec 64) (t : Nat) (h : ∀ r ∈ lvlRows t, r.Sat w) :
-    ∃ s : QuadStep, StepWF s ∧ curOf w (t + 1) = climb s (curOf w t) := by
+    StepWF (stepOf w t) ∧ curOf w (t + 1) = climb (stepOf w t) (curOf w t) := by
   unfold lvlRows at h
   simp only [forall_mem_append', forall_mem_singleton', forall_mem_map_range] at h
   obtain ⟨hb, ho, hs, hc⟩ := h
@@ -308,37 +325,51 @@ theorem level_step (w : Nat → BitVec 64) (t : Nat) (h : ∀ r ∈ lvlRows t, r
   have hsome := onehot_some (boolRow_sat (hb 0 (by decide))) (boolRow_sat (hb 1 (by decide)))
     (boolRow_sat (hb 2 (by decide))) (boolRow_sat (hb 3 (by decide)))
     ((onehotRow_sat_iff w t).1 ho)
-  rcases hsome with h0 | h1 | h2 | h3
-  · refine ⟨(0, childOf w t 1, childOf w t 2, childOf w t 3),
-      ⟨(by decide : (0 : Nat) < 4), rfl, rfl, rfl⟩, ?_⟩
+  unfold stepOf
+  by_cases e0 : w (eW t 0) = BitVec.allOnes 64
+  · rw [ite_eq_left e0]
+    refine ⟨⟨(by decide : (0 : Nat) < 4), rfl, rfl, rfl⟩, ?_⟩
     exact hcur.trans ((congrArg
       (fun c => quadNode c (childOf w t 1) (childOf w t 2) (childOf w t 3))
-      (hch 0 (by decide) h0)).trans (climb_zero _ _ _ _).symm)
-  · refine ⟨(1, childOf w t 0, childOf w t 2, childOf w t 3),
-      ⟨(by decide : (1 : Nat) < 4), rfl, rfl, rfl⟩, ?_⟩
+      (hch 0 (by decide) e0)).trans (climb_zero _ _ _ _).symm)
+  rw [ite_eq_right e0]
+  by_cases e1 : w (eW t 1) = BitVec.allOnes 64
+  · rw [ite_eq_left e1]
+    refine ⟨⟨(by decide : (1 : Nat) < 4), rfl, rfl, rfl⟩, ?_⟩
     exact hcur.trans ((congrArg
       (fun c => quadNode (childOf w t 0) c (childOf w t 2) (childOf w t 3))
-      (hch 1 (by decide) h1)).trans (climb_one _ _ _ _).symm)
-  · refine ⟨(2, childOf w t 0, childOf w t 1, childOf w t 3),
-      ⟨(by decide : (2 : Nat) < 4), rfl, rfl, rfl⟩, ?_⟩
+      (hch 1 (by decide) e1)).trans (climb_one _ _ _ _).symm)
+  rw [ite_eq_right e1]
+  by_cases e2 : w (eW t 2) = BitVec.allOnes 64
+  · rw [ite_eq_left e2]
+    refine ⟨⟨(by decide : (2 : Nat) < 4), rfl, rfl, rfl⟩, ?_⟩
     exact hcur.trans ((congrArg
       (fun c => quadNode (childOf w t 0) (childOf w t 1) c (childOf w t 3))
-      (hch 2 (by decide) h2)).trans (climb_two _ _ _ _).symm)
-  · refine ⟨(3, childOf w t 0, childOf w t 1, childOf w t 2),
-      ⟨(by decide : (3 : Nat) < 4), rfl, rfl, rfl⟩, ?_⟩
-    exact hcur.trans ((congrArg
-      (fun c => quadNode (childOf w t 0) (childOf w t 1) (childOf w t 2) c)
-      (hch 3 (by decide) h3)).trans (climb_three _ _ _ _).symm)
+      (hch 2 (by decide) e2)).trans (climb_two _ _ _ _).symm)
+  rw [ite_eq_right e2]
+  have e3 : w (eW t 3) = BitVec.allOnes 64 := by
+    rcases hsome with h0 | h1 | h2 | h3
+    · exact absurd h0 e0
+    · exact absurd h1 e1
+    · exact absurd h2 e2
+    · exact h3
+  refine ⟨⟨(by decide : (3 : Nat) < 4), rfl, rfl, rfl⟩, ?_⟩
+  exact hcur.trans ((congrArg
+    (fun c => quadNode (childOf w t 0) (childOf w t 1) (childOf w t 2) c)
+    (hch 3 (by decide) e3)).trans (climb_three _ _ _ _).symm)
 
+/-- The running digest of level `t` is the trace's path over its first `t` levels applied to
+the leaf digest. -/
 theorem cur_path (w : Nat → BitVec 64)
     (h : ∀ t, t < quadDepth → ∀ r ∈ lvlRows t, r.Sat w) :
-    ∀ t, t ≤ quadDepth → ∃ ps : List QuadStep,
-      ps.length = t ∧ (∀ s ∈ ps, StepWF s) ∧ curOf w t = pathRoot ps (curOf w 0)
-  | 0, _ => ⟨[], rfl, (fun _ hs => nomatch hs), rfl⟩
+    ∀ t, t ≤ quadDepth →
+      (pathOf w t).length = t ∧ (∀ s ∈ pathOf w t, StepWF s) ∧
+        curOf w t = pathRoot (pathOf w t) (curOf w 0)
+  | 0, _ => ⟨rfl, (fun _ hs => by simp [pathOf] at hs), rfl⟩
   | t + 1, ht => by
-    obtain ⟨ps, hlen, hwf, hcur⟩ := cur_path w h t (by omega)
-    obtain ⟨s, hs, hstep⟩ := level_step w t (h t (by omega))
-    refine ⟨s :: ps, by simp [hlen], ?_, hstep.trans (congrArg (climb s) hcur)⟩
+    obtain ⟨hlen, hwf, hcur⟩ := cur_path w h t (by omega)
+    obtain ⟨hs, hstep⟩ := level_step w t (h t (by omega))
+    refine ⟨by simp [pathOf, hlen], ?_, hstep.trans (congrArg (climb (stepOf w t)) hcur)⟩
     intro s' hs'
     rcases List.mem_cons.1 hs' with e | hs'
     · rw [e]
@@ -347,16 +378,18 @@ theorem cur_path (w : Nat → BitVec 64)
 
 /-! ## Circuit soundness -/
 
-/-- **Circuit soundness (no hash assumption).** A satisfying trace on
-`root ++ nf ++ binding` yields a note `(seed, salt)` whose nullifier is `nf` and whose leaf
-digest has a depth-`quadDepth` path to `root`. -/
-theorem poolSpendCircuit_sat_implies_member
+/-- **Circuit soundness with the trace's note and path named (no hash assumption).** A satisfying
+trace on `root ++ nf ++ binding` has `nf = noteNullifier (seedOf w) (saltOf w)`, and its own
+path `pathOf w quadDepth` (the steps its masks select) climbs from
+`noteLeaf (seedOf w) (saltOf w)` to `root`. -/
+theorem poolSpendCircuit_sat_implies_path
     (root nf binding : List (BitVec 64))
     (hroot : root.length = 4) (hnf : nf.length = 4) (_hbinding : binding.length = 4)
     (w : Nat → BitVec 64)
     (h : poolSpendCircuit.Sat (root ++ nf ++ binding) w) :
-    ∃ seed salt : List (BitVec 64), seed.length = 4 ∧ salt.length = 4 ∧
-      nf = noteNullifier seed salt ∧ QuadMember root (noteLeaf seed salt) := by
+    nf = noteNullifier (seedOf w) (saltOf w) ∧ (pathOf w quadDepth).length = quadDepth ∧
+      (∀ s ∈ pathOf w quadDepth, StepWF s) ∧
+      pathRoot (pathOf w quadDepth) (noteLeaf (seedOf w) (saltOf w)) = root := by
   rw [sat_iff_pubIo] at h
   obtain ⟨hio, hand, -, -⟩ := h
   have hio' : root ++ nf ++ binding =
@@ -389,9 +422,23 @@ theorem poolSpendCircuit_sat_implies_member
       ((eqWord_sat_iff w _ _).1 (htop_rows 1 (by decide)))
       ((eqWord_sat_iff w _ _).1 (htop_rows 2 (by decide)))
       ((eqWord_sat_iff w _ _).1 (htop_rows 3 (by decide)))).trans hroot_eq.symm
-  obtain ⟨ps, hlen, hwf, hcur⟩ := cur_path w hlv quadDepth (Nat.le_refl _)
-  exact ⟨seedOf w, saltOf w, rfl, rfl, hnull, ps, hlen, hwf,
-    (congrArg (pathRoot ps) hleaf).symm.trans (hcur.symm.trans htop)⟩
+  obtain ⟨hlen, hwf, hcur⟩ := cur_path w hlv quadDepth (Nat.le_refl _)
+  exact ⟨hnull, hlen, hwf,
+    (congrArg (pathRoot (pathOf w quadDepth)) hleaf).symm.trans (hcur.symm.trans htop)⟩
+
+/-- **Circuit soundness (no hash assumption).** A satisfying trace on
+`root ++ nf ++ binding` yields a note `(seed, salt)` whose nullifier is `nf` and whose leaf
+digest has a depth-`quadDepth` path to `root`. -/
+theorem poolSpendCircuit_sat_implies_member
+    (root nf binding : List (BitVec 64))
+    (hroot : root.length = 4) (hnf : nf.length = 4) (hbinding : binding.length = 4)
+    (w : Nat → BitVec 64)
+    (h : poolSpendCircuit.Sat (root ++ nf ++ binding) w) :
+    ∃ seed salt : List (BitVec 64), seed.length = 4 ∧ salt.length = 4 ∧
+      nf = noteNullifier seed salt ∧ QuadMember root (noteLeaf seed salt) := by
+  obtain ⟨hnull, hlen, hwf, hpath⟩ :=
+    poolSpendCircuit_sat_implies_path root nf binding hroot hnf hbinding w h
+  exact ⟨seedOf w, saltOf w, rfl, rfl, hnull, pathOf w quadDepth, hlen, hwf, hpath⟩
 
 /-! ## Pool soundness -/
 
@@ -547,14 +594,6 @@ theorem pathQueries_length (lf : Nat → List (BitVec 64)) :
       pathQueries_length lf ps L (4 * j + s.1)]
     omega
 
-/-- A depth-`d` path from `L` that reaches the root of the tree over `lf` and claims leaf slot
-`idx`, two of whose `2 * d` node calls (the path's and the tree's) collide. -/
-def PathCollision (lf : Nat → List (BitVec 64)) (d : Nat) (L : List (BitVec 64)) (idx : Nat) :
-    Prop :=
-  ∃ ps : List QuadStep,
-    ps.length = d ∧ (∀ s ∈ ps, StepWF s) ∧ pathRoot ps L = treeNode lf d 0 ∧
-      pathIdx ps 0 = idx ∧ TraceCollision (pathQueries lf ps L 0)
-
 theorem node_msg_bound {a0 a1 a2 a3 : List (BitVec 64)}
     (h0 : a0.length = 4) (h1 : a1.length = 4) (h2 : a2.length = 4) (h3 : a3.length = 4) :
     nodeTag.length + 8 * (a0 ++ (a1 ++ (a2 ++ a3))).length ≤ 135 := by
@@ -633,18 +672,29 @@ theorem pathRoot_extract (lf : Nat → List (BitVec 64)) (hlf : ∀ j, (lf j).le
       · exact Or.inl (hhead rfl hc)
       · exact htail (pathRoot_extract lf hlf ps L (4 * j + 3) hL hps e)
 
-/-- A depth-`d` path from `L` reaching the root of the tree over `lf` at slot `idx` either
-exhibits a `PathCollision` on that very path, or `L` is the leaf stored at `idx`. -/
+/-- A depth-`d` path `ps` from `L` reaching the root of the tree over `lf` at slot `idx` either
+has two colliding calls among its own `2 * d` node calls (`pathQueries lf ps L 0`), or `L` is the
+leaf stored at `idx`. -/
 theorem member_extract (lf : Nat → List (BitVec 64)) (hlf : ∀ j, (lf j).length = 4)
     {d : Nat} {L : List (BitVec 64)} {idx : Nat} (hL : L.length = 4)
     (ps : List QuadStep) (hlen : ps.length = d) (hwf : ∀ s ∈ ps, StepWF s)
     (hroot : pathRoot ps L = treeNode lf d 0) (hidx : pathIdx ps 0 = idx) :
-    PathCollision lf d L idx ∨ L = lf idx := by
+    TraceCollision (pathQueries lf ps L 0) ∨ L = lf idx := by
   have hroot' : pathRoot ps L = treeNode lf ps.length 0 :=
     hroot.trans (congrArg (fun k => treeNode lf k 0) hlen.symm)
   rcases pathRoot_extract lf hlf ps L 0 hL hwf hroot' with hc | hl
-  · exact Or.inl ⟨ps, hlen, hwf, hroot, hidx, hc⟩
+  · exact Or.inl hc
   · exact Or.inr (hidx ▸ hl)
+
+/-- If `L` is not the leaf stored at `idx`, then every depth-`d` path from `L` that reaches the
+root at `idx` has two colliding calls among its own node calls. -/
+theorem paths_collide_of_ne (lf : Nat → List (BitVec 64)) (hlf : ∀ j, (lf j).length = 4)
+    {d : Nat} {L : List (BitVec 64)} {idx : Nat} (hL : L.length = 4) (hne : L ≠ lf idx) :
+    ∀ ps : List QuadStep, ps.length = d → (∀ s ∈ ps, StepWF s) →
+      pathRoot ps L = treeNode lf d 0 → pathIdx ps 0 = idx →
+        TraceCollision (pathQueries lf ps L 0) :=
+  fun ps hlen hwf hroot hidx =>
+    (member_extract lf hlf hL ps hlen hwf hroot hidx).resolve_right hne
 
 /-- If equal digests under one tag force equal messages among the listed calls, the list has no
 `TraceCollision`. -/
@@ -655,34 +705,37 @@ theorem not_traceCollision_of_all_eq {qs : List SpongeQuery}
   exact hne (h _ ha _ hb rfl heq)
 
 /-- **Pool spend soundness.** Against any pool `leaves` with root `poolRoot leaves`, a satisfying
-trace yields a note `(seed, salt)` with `nf = noteNullifier seed salt` and a slot
-`j < 4 ^ quadDepth` such that: the slot holds `noteLeaf seed salt`; or the note's leaf digest is
-the empty leaf; or the trace's own path to the root collides with the tree
-(`PathCollision`, a collision among the `2 * quadDepth` node calls of that path). -/
+trace's own note `(seedOf w, saltOf w)` has nullifier `nf`, and its own path
+`pathOf w quadDepth` ends at slot `pathIdx (pathOf w quadDepth) 0 < 4 ^ quadDepth`, where: two of
+that path's `2 * quadDepth` node calls collide (`pathQueries`: at each level, the message the
+path hashes and the message the tree hashes at that position); or the note's leaf digest is the
+empty leaf; or the slot holds the note's leaf. -/
 theorem poolSpendCircuit_sound (leaves : Pool)
     (hleaves : ∀ j d, leaves j = some d → d.length = 4)
     (nf binding : List (BitVec 64)) (hnf : nf.length = 4) (hbinding : binding.length = 4)
     (w : Nat → BitVec 64)
     (h : poolSpendCircuit.Sat (poolRoot leaves ++ nf ++ binding) w) :
-    ∃ (j : Nat) (seed salt : List (BitVec 64)),
-      j < 4 ^ quadDepth ∧ seed.length = 4 ∧ salt.length = 4 ∧ nf = noteNullifier seed salt ∧
-        (PathCollision (poolLeaf leaves) quadDepth (noteLeaf seed salt) j ∨
-          noteLeaf seed salt = emptyLeaf ∨ leaves j = some (noteLeaf seed salt)) := by
+    pathIdx (pathOf w quadDepth) 0 < 4 ^ quadDepth ∧
+      nf = noteNullifier (seedOf w) (saltOf w) ∧
+      (TraceCollision (pathQueries (poolLeaf leaves) (pathOf w quadDepth)
+          (noteLeaf (seedOf w) (saltOf w)) 0) ∨
+        noteLeaf (seedOf w) (saltOf w) = emptyLeaf ∨
+        leaves (pathIdx (pathOf w quadDepth) 0) = some (noteLeaf (seedOf w) (saltOf w))) := by
   have hroot_len : (poolRoot leaves).length = 4 :=
     treeNode_length (poolLeaf leaves) (poolLeaf_length leaves hleaves) quadDepth 0
-  obtain ⟨seed, salt, hseed, hsalt, hnull, ps, hlen, hwf, hroot⟩ :=
-    poolSpendCircuit_sat_implies_member (poolRoot leaves) nf binding hroot_len hnf hbinding w h
-  have hleaf_len : (noteLeaf seed salt).length = 4 := rfl
-  have hidx : pathIdx ps 0 < 4 ^ quadDepth := by
-    have := pathIdx_lt ps 0 hwf
+  obtain ⟨hnull, hlen, hwf, hroot⟩ :=
+    poolSpendCircuit_sat_implies_path (poolRoot leaves) nf binding hroot_len hnf hbinding w h
+  have hleaf_len : (noteLeaf (seedOf w) (saltOf w)).length = 4 := rfl
+  have hidx : pathIdx (pathOf w quadDepth) 0 < 4 ^ quadDepth := by
+    have := pathIdx_lt (pathOf w quadDepth) 0 hwf
     rw [hlen] at this
     simpa using this
-  refine ⟨pathIdx ps 0, seed, salt, hidx, hseed, hsalt, hnull, ?_⟩
-  rcases member_extract (poolLeaf leaves) (poolLeaf_length leaves hleaves) hleaf_len ps hlen hwf
-    hroot rfl with hc | hl
+  refine ⟨hidx, hnull, ?_⟩
+  rcases member_extract (poolLeaf leaves) (poolLeaf_length leaves hleaves) hleaf_len
+    (pathOf w quadDepth) hlen hwf hroot rfl with hc | hl
   · exact Or.inl hc
   · unfold poolLeaf at hl
-    cases hj : leaves (pathIdx ps 0) with
+    cases hj : leaves (pathIdx (pathOf w quadDepth) 0) with
     | none =>
       rw [hj] at hl
       exact Or.inr (Or.inl hl)
