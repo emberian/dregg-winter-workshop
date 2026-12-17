@@ -83,9 +83,9 @@ impl Purchase {
             &ceiling.to_le_bytes(),
             &era.to_le_bytes(),
         ]);
-        let object = (
+        let object = Target::new(
             u64::from_le_bytes(*b"BUYER001"),
-            u64::from_le_bytes(digest[..8].try_into().unwrap()),
+            dregg_authmesh::ObjectName::from_bytes(&digest).expect("a digest of at most 50 bytes"),
         );
         Ok(Self {
             object,

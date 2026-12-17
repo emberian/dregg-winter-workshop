@@ -50,7 +50,7 @@ fn authority(host: &Host) -> WatchAuthority {
         owner: 1,
         holder: 2,
         slot: 3,
-        target: (71, 42),
+        target: dregg_authmesh::Target::index(71, 42),
     }
 }
 fn head(root: &Path) -> ServiceHead {

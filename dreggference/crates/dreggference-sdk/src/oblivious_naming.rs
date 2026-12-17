@@ -5847,7 +5847,7 @@ mod tests {
             let chain = CallAuthority::Chain(vec![alice.link(&HOST, &AuthGrant::own(alice_id), grant.clone())]);
             let evidence = CallEvidence::default();
             let present = |ring: &Mldsa44Keyring, caller: PrincipalId, key: &Key| {
-                let p = Presentation { caller, root: alice_id, target: (VAULT, 8), action: [5; 50], authority: &chain, evidence: &evidence };
+                let p = Presentation { caller, root: alice_id, target: dregg_authmesh::Target::index(VAULT, 8), action: [5; 50], authority: &chain, evidence: &evidence };
                 let m = p.message();
                 Verifier { auth: ring, host_id: &HOST }.authorize(&ConsumedDischarges::default(), &p, &m, &key.tag(&HOST, &m), 30)
             };

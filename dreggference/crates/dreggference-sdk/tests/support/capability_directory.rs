@@ -37,7 +37,7 @@ pub fn service() -> SolverService {
     SolverService {
         host_id: [95; 32],
         issuer: pinned_principal(&principal_pin(&issuer_keys().0)),
-        target: (51, 17),
+        target: dregg_authmesh::Target::index(51, 17),
     }
 }
 const LABELS: [&str; 2] = ["spruce", "willow"];

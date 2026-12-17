@@ -83,7 +83,7 @@ fn delegated_watch_rechecks_authority_and_earnings_before_scheduling() {
     let revoke = CapTurn::Revoke { slot: 0 };
     let both = (1 << READ) | (1 << SCHEDULE);
 
-    delegate(&mut host, &sender, (TARGET.0, TARGET.1 + 1), both, 499);
+    delegate(&mut host, &sender, Target::index(TARGET.bushel, TARGET.instance.as_index().unwrap() + 1), both, 499);
     assert!(control.observe(&host, &pool, now(400), |_| Ok(())).is_err());
     turn(&mut host, &sender, revoke.clone());
     delegate(&mut host, &sender, TARGET, 1 << READ, 499);
