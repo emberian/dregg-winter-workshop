@@ -4,8 +4,9 @@
 // The Vite build (vite.config.ts) and the portable edition
 // (scripts/pack-workbench.mjs) both bundle this module's output as
 // `virtual:dregg-site`; src/site.ts types it.
+import { ed25519 } from "@noble/curves/ed25519.js";
 import { sha256 } from "@noble/hashes/sha2.js";
-import { bytesToHex } from "@noble/hashes/utils.js";
+import { bytesToHex, concatBytes, hexToBytes, utf8ToBytes } from "@noble/hashes/utils.js";
 
 export const SITE_MODULE = "virtual:dregg-site";
 type Json = Record<string, unknown>;
@@ -14,14 +15,47 @@ function fail(path: string, why: string): never {
   throw new Error(path + ": " + why);
 }
 
+const ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+function base58(bytes: Uint8Array): string {
+  let n = 0n, out = "";
+  for (const b of bytes) n = (n << 8n) | BigInt(b);
+  for (; n; n /= 58n) out = ALPHABET[Number(n % 58n)] + out;
+  for (const b of bytes) { if (b) break; out = "1" + out; }
+  return out;
+}
+function unbase58(text: string): Uint8Array {
+  let n = 0n;
+  for (const c of text) {
+    const i = ALPHABET.indexOf(c);
+    if (i < 0) fail(text, "not base58");
+    n = n * 58n + BigInt(i);
+  }
+  const out = new Uint8Array(32);
+  for (let i = 31; i >= 0; i--, n >>= 8n) out[i] = Number(n & 0xffn);
+  return out;
+}
+// Solana's program address: the first off-curve SHA-256 of seeds, bump, program.
+function programAddress(program: string, ...seeds: Uint8Array[]): string {
+  for (let bump = 255; bump >= 0; --bump) {
+    const digest = sha256(concatBytes(...seeds, Uint8Array.of(bump), unbase58(program), utf8ToBytes("ProgramDerivedAddress")));
+    try { ed25519.Point.fromBytes(digest); } catch { return base58(digest); }
+  }
+  return fail(program, "no program address");
+}
+
 /** The description path for `source`: a name under ops/network or a path to a `.json` file. */
 export function descriptionPath(root: string, source: string): string {
   if (!/^[\w./-]+$/.test(source)) fail(source, "expected a network name or description path");
   return source.endsWith(".json") ? source : root + "/ops/network/" + source + ".json";
 }
 
-/** Read the description at `path` and the records in `publicDir`; return the module source. */
-export async function siteModule(path: string, publicDir: string, read: (path: string) => Promise<Uint8Array>): Promise<string> {
+/**
+ * Read the description at `path`, the records in `publicDir` and the service
+ * pins in `pinsDir` (src/flows); check they describe one deployment and
+ * return the module source.
+ */
+export async function siteModule(path: string, publicDir: string, pinsDir: string,
+    read: (path: string) => Promise<Uint8Array>): Promise<string> {
   const json = async (file: string) => {
     const bytes = await read(file);
     return { bytes, value: JSON.parse(new TextDecoder().decode(bytes)) as Json };
@@ -35,6 +69,9 @@ export async function siteModule(path: string, publicDir: string, read: (path: s
     for (const key of ["rpc", "genesis", "program", "verifier", "pool_id"])
       if (typeof sol[key] !== "string") fail(path, "solana." + key + " is missing");
     site.solana = { cluster: "devnet", ...sol };
+    const pins = pinsDir + "/service-pins.json", { value: service } = await json(pins);
+    if (service.pool !== programAddress(sol.program as string, utf8ToBytes("drgpool5"), hexToBytes(sol.pool_id as string)))
+      fail(pins, "pool is not the Pool5 address of " + path);
   }
   const eth = d.ethereum as Json | undefined;
   if (eth) {
@@ -46,6 +83,12 @@ export async function siteModule(path: string, publicDir: string, read: (path: s
     if (eth.inference_escrow !== undefined) {
       const { value: escrow } = await json(inference);
       if (escrow.chainId !== eth.chain_id || escrow.escrow !== eth.inference_escrow) fail(inference, "chain or escrow differs from " + path);
+      // The browser buyer pays the escrow its pins name; on this chain that must be the deployed one.
+      const pins = pinsDir + "/eth-service-pins.json", { value: buyer } = await json(pins);
+      const service = buyer.service as Json, contracts = escrow.contracts as Json[];
+      if (service.chain_id === eth.chain_id && (service.pool !== escrow.escrow || service.worker !== escrow.worker ||
+          service.p12 !== escrow.p12 || buyer.code_hash !== contracts.find(c => c.name === "escrow")?.runtimeHash))
+        fail(pins, "escrow, worker, kernel or code hash differs from " + inference);
     }
     site.ethereum = { ...eth, record_sha256: bytesToHex(sha256(bytes)) };
   }

@@ -121,8 +121,12 @@ The deployment a build talks to comes from one network description,
 `devnet`), the same file the gateway, relay and market read. The build
 takes its public `solana` and `ethereum` sections, checks that
 `public/ethereum-deployment.json` and `public/inference-deployment.json`
-name the same chain and addresses, and pins the first by its SHA-256
-(`scripts/site-deployment.ts`). The header chip and `#network` name the
+name the same chain and addresses, that `src/flows/service-pins.json`
+names the Pool5 address of the description's program and pool id, and
+that `src/flows/eth-service-pins.json` names the deployed escrow, worker,
+kernel and escrow code hash on that chain. It pins the payment record by
+its SHA-256 (`scripts/site-deployment.ts`). A redeploy that changes any of
+these and not the others fails the site build. The header chip and `#network` name the
 deployment; a build without a chain's section shows no wallet or buyer for
 it, and `network: "local"` marks a build whose services run on loopback.
 

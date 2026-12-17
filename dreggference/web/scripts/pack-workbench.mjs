@@ -81,7 +81,7 @@ const { outputFiles } = await build({
       setup(builder) {
         builder.onResolve({ filter: /^virtual:dregg-site$/ }, () => ({ path: SITE_MODULE, namespace: "dregg-site" }));
         builder.onLoad({ filter: /.*/, namespace: "dregg-site" }, async () => ({
-          contents: await siteModule(descriptionPath(".", process.env.VITE_DREGG_NETWORK || "devnet"), "public",
+          contents: await siteModule(descriptionPath(".", process.env.VITE_DREGG_NETWORK || "devnet"), "public", "src/flows",
             async file => readFileSync(file)),
           loader: "js",
         }));

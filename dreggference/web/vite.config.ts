@@ -18,7 +18,7 @@ function siteDeployment(): Plugin {
     resolveId: name => name === SITE_MODULE ? "\0" + SITE_MODULE : undefined,
     load(name) {
       if (name !== "\0" + SITE_MODULE) return;
-      return siteModule(descriptionPath(root, source), publicDir, path => {
+      return siteModule(descriptionPath(root, source), publicDir, root + "/src/flows", path => {
         this.addWatchFile(path);
         return this.fs.readFile(path);
       });
