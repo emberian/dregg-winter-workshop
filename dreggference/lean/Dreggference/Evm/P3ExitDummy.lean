@@ -50,7 +50,7 @@ open Dreggference.Evm.P3Linear
 open Dreggference.Evm.P3OrdinaryTape Dreggference.Evm.P3ExitGraph
 open Dreggference.Evm.P3S03Program (constBit linBit opBit termBit)
 open Dreggference.Evm.NativePaymentSound
-open Dreggference.Evm.P3ExitProgram (Layout system rowAt rowAt_fits rowAt_mem RowFits)
+open Dreggference.Evm.P3ExitProgram (Layout system rowAt rowAt_fits rowAt_mem RowFits roundRow_fits)
 
 /-! ## The dummy round gates -/
 
@@ -799,11 +799,10 @@ theorem naiveParts_sum (F : Place × List (Lit × List Read) → R) :
   show total (((List.range 25).filterMap fun j => decode (22 + p') 0 j).map F) = _
   rw [filterMap_total, total_flatMap, total_range]
 
-theorem dummy_lane_ok (lay : Layout) (k : Nat → BitVec 64) {p' j : Nat} (hp : p' < 2) (hj : j < 25) :
-    lane (22 + p') 0 j < 16384 ∧ RowFits (roundRow (22 + p') 0 j) := by
-  refine ⟨Nat.lt_trans (lane_lt (by omega) (by rw [roundsOf_dummy p' hp]; decide) hj) (by decide), ?_⟩
-  have h := rowAt_fits lay k (lane (22 + p') 0 j)
-  rwa [rowAt_dummy lay k p' 0 j hp (by decide) hj] at h
+theorem dummy_lane_ok {p' j : Nat} (hp : p' < 2) (hj : j < 25) :
+    lane (22 + p') 0 j < 16384 ∧ RowFits (roundRow (22 + p') 0 j) :=
+  ⟨Nat.lt_trans (lane_lt (by omega) (by rw [roundsOf_dummy p' hp]; decide) hj) (by decide),
+    roundRow_fits (by omega) (by rw [roundsOf_dummy p' hp]; decide) hj⟩
 
 /-- **The dummy rounds' constant**, lane by lane, summed over the rounds. -/
 theorem dummyConst_lanes (two : ∀ x : R, add x x = zero) (lay : Layout) (reg : regular = true)
@@ -841,7 +840,7 @@ theorem dummyMatrix_lanes (two : ∀ x : R, add x x = zero) (lay : Layout) (reg 
     intro i
     by_cases h : dummyBit i
     · simp only [ite_eq_left h]
-      have fits := rowAt_fits lay (projections pub) (i / 64)
+      have fits := rowAt_fits (projections pub) (i / 64)
       have hb : i % 64 < 64 := Nat.mod_lt _ (by decide)
       conv => lhs; rw [← List.take_append_drop 6 v]
       unfold exitL
@@ -895,7 +894,7 @@ theorem kernelNaive_dummy (two : ∀ x : R, add x x = zero) (lay : Layout) (reg 
   · rw [naive_offset, eval_sum, List.map_map, naiveParts_sum, dummyConst_lanes two lay reg pub u g hu]
     refine sumTo_congr _ fun p' hp => sumTo_congr _ fun j hj => ?_
     obtain ⟨⟨g0, ss⟩, hx⟩ := regular_spec reg hp hj
-    obtain ⟨hl, hf⟩ := dummy_lane_ok lay (projections pub) hp hj
+    obtain ⟨hl, hf⟩ := dummy_lane_ok hp hj
     obtain ⟨⟨gx, gy⟩, -⟩ := decode_ok (hx 0 (by decide)) hl hf
     rw [hx 0 (by decide)]
     show add ((constF (g0, ss)).eval _) zero = add _ zero
@@ -908,7 +907,7 @@ theorem kernelNaive_dummy (two : ∀ x : R, add x x = zero) (lay : Layout) (reg 
   · rw [naive_linear, eval_sum, List.map_map, naiveParts_sum, dummyMatrix_lanes two lay reg pub u v g hu hv]
     refine sumTo_congr _ fun p' hp => sumTo_congr _ fun j hj => ?_
     obtain ⟨⟨g0, ss⟩, hx⟩ := regular_spec reg hp hj
-    obtain ⟨hl, hf⟩ := dummy_lane_ok lay (projections pub) hp hj
+    obtain ⟨hl, hf⟩ := dummy_lane_ok hp hj
     obtain ⟨⟨gx, gy⟩, hr⟩ := decode_ok (hx 0 (by decide)) hl hf
     rw [hx 0 (by decide)]
     show add ((matF (g0, ss)).eval _) zero = add _ zero
@@ -1016,7 +1015,7 @@ theorem exit_close_kernel (two : ∀ x : R, add x x = zero) (lay : Layout) (reg 
             (den kernelInputs kernelOps (kernelRegs u v g) kernel.linearAt))
           (den exitp.inputCount (program exitp).ops (exitInputs u v g pub) (program exitp).matrix))
           (exitMaskMatrix basis u g e v) := by
-  obtain ⟨hc, hm⟩ := exit_close_values two lay basis u v g e s pub hu hv
+  obtain ⟨hc, hm⟩ := exit_close_values two basis u v g e s pub hu hv
   obtain ⟨kc, km⟩ := kernel_dummy two lay reg pub u v g hu hv
   rw [hc, hm, kc, km, round_const_split, round_matrix_split]
   exact ⟨rfl, rfl⟩

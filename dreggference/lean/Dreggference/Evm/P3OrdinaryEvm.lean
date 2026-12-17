@@ -20,8 +20,8 @@ bytes; composed with these theorems, a frame running those bytes that reaches th
 fetch with the tape in memory returns those words or halts exceptionally. The fetch itself (the
 `STATICCALL` to the book contract, the length and digest checks) is not covered here.
 
-Each theorem's hypotheses: `tight S = true` and `Layout`, evaluated on every build
-(`#assert_pinned_tape` in `P3GraphPins`, `P3S03Graph`/`P3ExitGraph.fits`); the lengths of the points;
+Each theorem's hypotheses: `tight S = true`, and for S03 `Layout`, evaluated on every build
+(`#assert_pinned_tape` in `P3GraphPins`, `P3S03Graph.fits`); the lengths of the points;
 the call-data layout and the tape in memory, which are the caller's.
 -/
 
@@ -159,14 +159,14 @@ def exitWords (pub : List (BitVec 64)) : List (BitVec 64) := (List.range 20).map
 exceptionally, the packed words of the ordinary ExitP gates' constant `exitConst pub u g` and matrix
 reading `exitMatrix pub u g v`, for the gate point `u`, the table point `v`, `gamma` and the 20
 statement projections `exitWords pub` in the call data. -/
-theorem exitp_returns (ht : tight exitp = true) (lay : P3ExitProgram.Layout) (u v : List F) (g : F)
+theorem exitp_returns (ht : tight exitp = true) (u v : List F) (g : F)
     (pub : List (BitVec 64)) (hu : u.length = 20) (hv : v.length = 20)
     (T : Nat → UInt8) (htape : P3OrdinaryProg.Holds T 0x30000 (bs (tape exitp)))
     (hcd : Calldata ctx.calldata (u ++ v ++ [g]) (exitWords pub)) (addr : Nat) :
     EvmHoare P3Wide.fns ctx P3Wide.fns.size 0 (fun s => ∃ F, Line w F [] s ∧ Above T F) (fun _ => False)
       (Returns (word (rep (exitConst pub u g)) ++ word (rep (exitMatrix pub u g v))))
       (rest 3 (P3NativeOrdinary.progLayout addr (plan exitp) 984 1144).main) := by
-  obtain ⟨hc, hm⟩ := exit_program_ordinary two lay u v g pub hu hv
+  obtain ⟨hc, hm⟩ := exit_program_ordinary two u v g pub hu hv
   rw [← hc, ← hm]
   have hlen : (u ++ v ++ [g]).length = 41 := by simp [hu, hv]
   have hi : Inputs (exitInputs u v g pub) := P3ExitTape.inputs_lawful u v g pub

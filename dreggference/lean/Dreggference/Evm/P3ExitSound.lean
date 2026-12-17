@@ -40,7 +40,7 @@ open Dsig.Compiler.SlabCircuit
 open Dreggference.Evm.NativePaymentSound Dreggference.Evm.P3Linear
 open Dreggference.Evm.P3OrdinaryTape Dreggference.Evm.P3ExitGraph
 open Dreggference.Evm.P3S03Program (constBit linBit)
-open Dreggference.Evm.P3ExitProgram (Layout system rowAt rowAt_fits)
+open Dreggference.Evm.P3ExitProgram (system rowAt rowAt_fits)
 
 variable {R : Type} [LawfulIntegralDomain R]
 
@@ -224,9 +224,8 @@ theorem rowConst_withProj (inp : Nat → R) (k : Nat → BitVec 64) (i : Nat) (r
 reading.** For every gate point `u`, table point `v`, `gamma` and statement,
 in every integral domain of characteristic two, the sum the tape's matrix form
 is built from, on the inputs the EVM interpreter places, is the extension of
-the ordinary gates' weights in `P3ExitProgram.system`. `lay` is evaluated by
-`P3ExitGraph.fits` on every build. -/
-theorem matrixVal_exit (two : ∀ x : R, add x x = zero) (lay : Layout) (u v : List R) (g : R)
+the ordinary gates' weights in `P3ExitProgram.system`. -/
+theorem matrixVal_exit (two : ∀ x : R, add x x = zero) (u v : List R) (g : R)
     (pub : List (BitVec 64)) (hu : u.length = 20) (hv : v.length = 20) :
     matrixVal exitp (exitInputs u v g pub) = exitMatrix pub u g v := by
   obtain ⟨l6, l10, l4⟩ := lengths u hu
@@ -238,7 +237,7 @@ theorem matrixVal_exit (two : ∀ x : R, add x x = zero) (lay : Layout) (u v : L
     intro i
     by_cases h : exitBit i
     · simp only [ite_eq_left h]
-      have fits := rowAt_fits lay (projections pub) (i / 64)
+      have fits := rowAt_fits (projections pub) (i / 64)
       have hb : i % 64 < 64 := Nat.mod_lt _ (by decide)
       conv => lhs; rw [← List.take_append_drop 6 v]
       unfold exitL
@@ -313,16 +312,16 @@ theorem inputs_lawful (u v : List R) (g : R) (pub : List (BitVec 64)) :
 /-- **The two result registers of the ExitP ordinary tape's program hold the
 constant and the matrix reading of the ordinary ExitP gates**, for the gate
 point `u`, the table point `v`, `g` and the statement `pub`, with the 63
-inputs placed by `exitInputs`. `Layout` is evaluated by `P3ExitGraph.fits`. -/
-theorem exit_program_ordinary (two : ∀ x : R, add x x = zero) (lay : Layout) (u v : List R) (g : R)
+inputs placed by `exitInputs`. -/
+theorem exit_program_ordinary (two : ∀ x : R, add x x = zero) (u v : List R) (g : R)
     (pub : List (BitVec 64)) (hu : u.length = 20) (hv : v.length = 20) :
     den exitp.inputCount (program exitp).ops (exitInputs u v g pub) (program exitp).constant =
         exitConst pub u g ∧
       den exitp.inputCount (program exitp).ops (exitInputs u v g pub) (program exitp).matrix =
         exitMatrix pub u g v := by
   have h := program_den exitp_ok two (exitInputs u v g pub) (inputs_lawful u v g pub)
-  exact ⟨by rw [h.1, constantForm_eval two exitp_ok (exitp_bounded lay)]; exact constantVal_exit two u v g pub hu,
-    by rw [h.2.1, matrixForm_eval two exitp_ok (exitp_bounded lay), matrixVal_exit two lay u v g pub hu hv]⟩
+  exact ⟨by rw [h.1, constantForm_eval two exitp_ok exitp_bounded]; exact constantVal_exit two u v g pub hu,
+    by rw [h.2.1, matrixForm_eval two exitp_ok exitp_bounded, matrixVal_exit two u v g pub hu hv]⟩
 
 /-- **The two values the verifier's last check uses, with the ExitP tape's
 registers in them.** For the ExitP program of a statement, the constant is
@@ -330,7 +329,7 @@ the round gates' constant plus the tape's constant register, and the
 extension of the weights at the logical point (share coordinate lowest, then
 the 20 table coordinates) is the round gates' matrix, plus the tape's matrix
 register, plus the masks' matrix. -/
-theorem exit_close_values (two : ∀ x : R, add x x = zero) (lay : Layout) (basis : Nat → R)
+theorem exit_close_values (two : ∀ x : R, add x x = zero) (basis : Nat → R)
     (u v : List R) (g e s : R) (pub : List (BitVec 64)) (hu : u.length = 20) (hv : v.length = 20) :
     (system basis pub).program.constant u g e =
         add (exitRoundConst pub u g)
@@ -339,7 +338,7 @@ theorem exit_close_values (two : ∀ x : R, add x x = zero) (lay : Layout) (basi
         add (add (exitRoundMatrix pub u g v)
           (den exitp.inputCount (program exitp).ops (exitInputs u v g pub) (program exitp).matrix))
           (exitMaskMatrix basis u g e v) := by
-  obtain ⟨hc, hm⟩ := exit_program_ordinary two lay u v g pub hu hv
+  obtain ⟨hc, hm⟩ := exit_program_ordinary two u v g pub hu hv
   rw [hc, hm]
   exact ⟨exit_constant_split basis pub u g e, exit_weight_split basis pub u g e s v⟩
 

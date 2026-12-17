@@ -16,8 +16,8 @@ theorems take:
 * `exitp_bounded`: every side is below three, every row below 2^10 and every
   word below 2^14 (`Shape.Bounded`). The rows are the 724 of
   `P3ExitGraph.ordinary` (`length_ordinary`, proved from the definition);
-  the words come from `P3ExitProgram.Layout`, since row `i` of `ordinary` is
-  gate `ordinaryAt + i` of `P3ExitGraph.gates` (`mem_gates`).
+  the words come from `P3ExitProgram.gates_fit`, since row `i` of `ordinary`
+  is gate `ordinaryAt + i` of `P3ExitGraph.gates` (`mem_gates`).
 -/
 namespace Dreggference.Evm.P3ExitTape
 set_option autoImplicit false
@@ -47,9 +47,8 @@ theorem side_lt {r : SlabAndRow} (h : RowFits r) {side : Nat} (hs : side < (side
   | 1, _ => exact h.2.1
   | 2, _ => exact h.2.2
 
-/-- **The ExitP shape's sides, rows and words fit its tables**, by
-`P3ExitProgram.Layout`, which `P3ExitGraph.fits` evaluates on every build. -/
-theorem exitp_bounded (lay : Layout) : exitp.Bounded := by
+/-- **The ExitP shape's sides, rows and words fit its tables.** -/
+theorem exitp_bounded : exitp.Bounded := by
   refine ⟨fun e he => ?_, fun e he => ?_⟩
   · change e ∈ termEntries at he
     unfold termEntries at he
@@ -60,7 +59,7 @@ theorem exitp_bounded (lay : Layout) : exitp.Bounded := by
     obtain ⟨hs, hl'⟩ := List.mem_zipIdx' hls
     rw [hl'] at hw
     have hl : (sides row).length = 3 := rfl
-    have fit : RowFits row := hrow ▸ (lay.fits (mem_gates _ hi)).2
+    have fit : RowFits row := hrow ▸ (gates_fit _ _ (mem_gates _ hi)).2
     refine ⟨show side < 3 by omega, ?_, side_lt fit hs _ hw⟩
     show i < 1024
     have := length_rows
