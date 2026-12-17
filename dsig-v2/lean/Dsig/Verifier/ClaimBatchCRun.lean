@@ -330,7 +330,7 @@ theorem receive_model_deferred (h2 : Char2 F) (env : Env F) (hok : wordsOk (Mode
       rfl
     rw [getD_append_left _ _ _ (by omega), hRi]
   rw [he, hc5]
-  simp only [add_def, mul_def, Bool.true_eq_false, ↓reduceIte, hw, hok4, Bool.true_and, isZeroB_iff]
+  simp only [add_def, mul_def, hw, hok4, Bool.true_and, isZeroB_iff]
   refine ⟨?_, ⟨[γ, rlc γ vs] ++ mid4 ++ [eOf env γ ρ], by rw [hmid4]; simp [eOf]⟩⟩
   generalize scRunC (Qof env γ) 2 [] (rlc γ vs) ρ = cf
   generalize rlc γ tvs = W
