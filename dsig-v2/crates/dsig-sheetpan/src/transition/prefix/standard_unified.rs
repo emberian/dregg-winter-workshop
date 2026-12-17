@@ -622,6 +622,7 @@ fn compact_unified_transcript_matches_native() {
         order: CodewordOrder::Tuple,
         coeffs_seg: data,
         coeffs_sub: 0,
+        batch_vars: 0,
     });
     child.transcript = Some(TranscriptCheckSpec {
         keccak_seg: data,

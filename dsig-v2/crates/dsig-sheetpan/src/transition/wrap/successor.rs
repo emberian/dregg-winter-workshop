@@ -214,6 +214,7 @@ fn codeword(layout: &Layout, p: &BinPcsParams) -> Result<(Radix4FftGkrSpec, Self
         order: crate::fft_gkr::CodewordOrder::Tuple,
         coeffs_seg: layout.id("data").ok_or("missing data segment")?,
         coeffs_sub: 0,
+        batch_vars: 0,
     };
     let lookup =
         SelfShoutCo::new_tuple(layout, "tuples", "reads", d, 7, 6, 5, ShoutDigitBase::Base2)

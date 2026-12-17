@@ -140,7 +140,7 @@ impl Query {
             return Err("wrong lookup schedule".into());
         }
         let fg = spec.fft_gkr.as_ref().ok_or("missing FFT")?;
-        if fg.final_vars != (if compact { 10 } else { 12 }) {
+        if fg.batch_vars != 0 || fg.final_vars != (if compact { 10 } else { 12 }) {
             return Err("wrong child polynomial size".into());
         }
         let mut at = 0usize;
@@ -170,6 +170,7 @@ impl Query {
         });
         let fft_ob = Radix4FftGkrObligation {
             r0: draw(fg.d_final()),
+            r_batch: vec![],
             r_coeffs: draw(fg.final_vars),
             cw_val: E::ZERO,
             coeffs_val: E::ZERO,

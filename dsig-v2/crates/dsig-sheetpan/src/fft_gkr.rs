@@ -656,6 +656,8 @@ impl Radix4FftGkrProof {
 #[derive(Clone, Debug)]
 pub struct Radix4FftGkrObligation {
     pub r0: Vec<BinExt>,
+    /// The block coordinate, empty for a single codeword.
+    pub r_batch: Vec<BinExt>,
     pub r_coeffs: Vec<BinExt>,
     pub cw_val: BinExt,
     pub coeffs_val: BinExt,
@@ -680,6 +682,11 @@ pub struct Radix4FftGkrSpec {
     pub cw_seg: SegId,
     pub coeffs_seg: SegId,
     pub coeffs_sub: usize,
+    /// `2^batch_vars` independent codewords under one argument. Block `b`
+    /// of `cw_seg`, addressed by the bits above the position and limb
+    /// axes, is the transform of coefficient block `coeffs_sub + b`. The
+    /// claims are taken at one drawn block coordinate.
+    pub batch_vars: usize,
 }
 
 impl Radix4FftGkrSpec {
@@ -709,7 +716,7 @@ impl Radix4FftGkrSpec {
 
     #[inline]
     pub fn cw_seg_vars(&self) -> usize {
-        6 + self.d_final() + 3
+        6 + self.d_final() + 3 + self.batch_vars
     }
 
     pub fn validate(&self, layout: &Layout) -> bool {
@@ -724,7 +731,11 @@ impl Radix4FftGkrSpec {
             && layout
                 .segments()
                 .get(self.coeffs_seg.0)
-                .is_some_and(|s| s.vars >= coeff_vars && self.coeffs_sub < (1usize << (s.vars - coeff_vars)))
+                .is_some_and(|s| {
+                    s.vars >= coeff_vars + self.batch_vars
+                        && self.coeffs_sub.is_multiple_of(1usize << self.batch_vars)
+                        && self.coeffs_sub < (1usize << (s.vars - coeff_vars))
+                })
     }
 
     pub fn append_digest_bytes(&self, out: &mut Vec<u8>) {
@@ -743,6 +754,15 @@ impl Radix4FftGkrSpec {
         ] {
             out.extend_from_slice(&(x as u64).to_le_bytes());
         }
+        // A single codeword keeps the digest it had before blocks existed.
+        if self.batch_vars != 0 {
+            out.extend_from_slice(b"batch");
+            out.extend_from_slice(&(self.batch_vars as u64).to_le_bytes());
+        }
+    }
+
+    fn draw_batch(&self, t: &mut BinTranscript) -> Vec<BinExt> {
+        if self.batch_vars == 0 { Vec::new() } else { t.challenge_exts(self.batch_vars) }
     }
 
     pub fn prove(
@@ -756,27 +776,37 @@ impl Radix4FftGkrSpec {
         let n_coeffs = 1usize << self.final_vars;
 
         let r0 = t.challenge_exts(d_final);
+        let r_batch = self.draw_batch(t);
+        let eq_batch = eq_table(&r_batch);
 
-        // Read `final_coeffs` and compute all `final_vars + 1` FFT layers.
+        // The transform is linear and the same in every block, so the
+        // layers run once, on the blocks' coefficients combined at
+        // `r_batch`. Compute all `final_vars + 1` FFT layers of that.
         let coeff_words_per_sub = n_coeffs * SLOT_WORD_STRIDE;
         let coeff_seg = &words[layout.word_range(self.coeffs_seg)];
-        let coeff_base = self.coeffs_sub * coeff_words_per_sub;
-        let coeff_slice = &coeff_seg[coeff_base..coeff_base + coeff_words_per_sub];
-        let final_coeffs: Vec<BinExt> = (0..n_coeffs)
-            .map(|c| {
+        let mut final_coeffs = vec![BinExt::ZERO; n_coeffs];
+        for (b, &eb) in eq_batch.iter().enumerate() {
+            let coeff_base = (self.coeffs_sub + b) * coeff_words_per_sub;
+            let coeff_slice = &coeff_seg[coeff_base..coeff_base + coeff_words_per_sub];
+            for (c, out) in final_coeffs.iter_mut().enumerate() {
                 let off = c * SLOT_WORD_STRIDE;
-                BinExt(core::array::from_fn(|k| GF2_64(coeff_slice[off + k])))
-            })
-            .collect();
+                *out ^= eb * BinExt(core::array::from_fn(|k| GF2_64(coeff_slice[off + k])));
+            }
+        }
         let fft_layers = eval_additive_fft_layers(&final_coeffs, self.d0, self.total_folds, self.final_vars, self.log_inv_rate);
 
-        // Evaluate committed planar `CW` at `r0`.
+        // Evaluate the committed `CW` blocks at `(r0, r_batch)`.
         let cw_seg = &words[layout.word_range(self.cw_seg)];
         let eq_r0 = eq_table(&r0);
         let (pos_stride, limb_stride) = self.strides();
-        let cw_val = (0..n_cw).fold(BinExt::ZERO, |acc, pos| {
-            let v = BinExt(core::array::from_fn(|limb| GF2_64(cw_seg[limb * limb_stride + pos * pos_stride])));
-            acc ^ (eq_r0[pos] * v)
+        let block_words = 1usize << (d_final + 3);
+        let cw_val = eq_batch.iter().enumerate().fold(BinExt::ZERO, |acc, (b, &eb)| {
+            let block = &cw_seg[b * block_words..(b + 1) * block_words];
+            let at_r0 = (0..n_cw).fold(BinExt::ZERO, |acc, pos| {
+                let v = BinExt(core::array::from_fn(|limb| GF2_64(block[limb * limb_stride + pos * pos_stride])));
+                acc ^ (eq_r0[pos] * v)
+            });
+            acc ^ (eb * at_r0)
         });
         t.absorb_ext(LABEL_R4FFT_CW_VAL, &[cw_val]);
 
@@ -899,7 +929,7 @@ impl Radix4FftGkrSpec {
         let r_coeffs: Vec<BinExt> = (0..self.final_vars).map(|k| r_cur[d_final - 1 - k]).collect();
         (
             Radix4FftGkrProof { cw_val, layers },
-            Radix4FftGkrObligation { r0, r_coeffs, cw_val, coeffs_val: v_cur },
+            Radix4FftGkrObligation { r0, r_batch, r_coeffs, cw_val, coeffs_val: v_cur },
         )
     }
 
@@ -909,6 +939,7 @@ impl Radix4FftGkrSpec {
             return None;
         }
         let r0 = t.challenge_exts(d_final);
+        let r_batch = self.draw_batch(t);
         t.absorb_ext(LABEL_R4FFT_CW_VAL, &[proof.cw_val]);
 
         let subs = Subspaces::coset(self.d0, self.total_folds + self.final_vars);
@@ -973,7 +1004,7 @@ impl Radix4FftGkrSpec {
         }
 
         let r_coeffs: Vec<BinExt> = (0..self.final_vars).map(|k| r_cur[d_final - 1 - k]).collect();
-        Some(Radix4FftGkrObligation { r0, r_coeffs, cw_val: proof.cw_val, coeffs_val: v_cur })
+        Some(Radix4FftGkrObligation { r0, r_batch, r_coeffs, cw_val: proof.cw_val, coeffs_val: v_cur })
     }
 
     /// Accumulate BOTH planar `CW~(r0)` (`sc_cw`) and `final_coeffs~(r_coeffs)` (`sc_coeffs`)
@@ -990,11 +1021,15 @@ impl Radix4FftGkrSpec {
             let cw_off = layout.segment(self.cw_seg).offset;
             let eq_r0 = eq_table(&ob.r0);
             let (pos_stride, limb_stride) = self.strides();
+            let eq_batch = eq_table(&ob.r_batch);
+            let block_words = 1usize << (self.d_final() + 3);
             w_table.add_extension_product(limb_stride, |add| {
-                for (pos, &ep) in eq_r0.iter().enumerate() {
-                    let c = sc_cw * ep;
-                    if c != BinExt::ZERO {
-                        add((cw_off >> 6) + pos * pos_stride, c);
+                for (b, &eb) in eq_batch.iter().enumerate() {
+                    for (pos, &ep) in eq_r0.iter().enumerate() {
+                        let c = sc_cw * eb * ep;
+                        if c != BinExt::ZERO {
+                            add((cw_off >> 6) + b * block_words + pos * pos_stride, c);
+                        }
                     }
                 }
             });
@@ -1002,11 +1037,15 @@ impl Radix4FftGkrSpec {
         if sc_coeffs != BinExt::ZERO {
             let c_off = layout.segment(self.coeffs_seg).offset + (self.coeffs_sub << (SLOT_BIT_VARS + self.final_vars));
             let eq_rc = eq_table(&ob.r_coeffs);
+            let eq_batch = eq_table(&ob.r_batch);
+            let block_bits = SLOT_BIT_VARS + self.final_vars;
             w_table.add_extension_product(1, |add| {
-                for (c, &ec) in eq_rc.iter().enumerate() {
-                    let coeff = sc_coeffs * ec;
-                    if coeff != BinExt::ZERO {
-                        add((c_off + (c << SLOT_BIT_VARS)) >> 6, coeff);
+                for (b, &eb) in eq_batch.iter().enumerate() {
+                    for (c, &ec) in eq_rc.iter().enumerate() {
+                        let coeff = sc_coeffs * eb * ec;
+                        if coeff != BinExt::ZERO {
+                            add((c_off + (b << block_bits) + (c << SLOT_BIT_VARS)) >> 6, coeff);
+                        }
                     }
                 }
             });
@@ -1028,12 +1067,19 @@ impl Radix4FftGkrSpec {
         let mut rho_cw_bit = [BinExt::ZERO; 9];
         rho_cw_bit[..6].copy_from_slice(&rho[..6]);
         rho_cw_bit[6..9].copy_from_slice(&rho[limb]);
-        let w_cw = sc_cw * cw_sel * eq_eval(&ob.r0, &rho[position]) * tilde_beta_frob(0, &rho_cw_bit);
+        let block = cw_seg.vars - self.batch_vars;
+        let w_cw = sc_cw
+            * cw_sel
+            * eq_eval(&ob.r_batch, &rho[block..cw_seg.vars])
+            * eq_eval(&ob.r0, &rho[position])
+            * tilde_beta_frob(0, &rho_cw_bit);
 
         let c_seg = layout.segment(self.coeffs_seg);
         let coeff_vars = SLOT_BIT_VARS + self.final_vars;
+        let blocks = coeff_vars + self.batch_vars;
         let c_sel = eq_at_index(&rho[c_seg.vars..], c_seg.offset >> c_seg.vars)
-            * eq_at_index(&rho[coeff_vars..c_seg.vars], self.coeffs_sub);
+            * eq_at_index(&rho[blocks..c_seg.vars], self.coeffs_sub >> self.batch_vars)
+            * eq_eval(&ob.r_batch, &rho[coeff_vars..blocks]);
         let w_coeffs = sc_coeffs
             * c_sel
             * tilde_beta_frob(0, &rho[..SLOT_BIT_VARS])
@@ -1121,13 +1167,20 @@ mod tests {
 
     #[test]
     fn radix4_fft_gkr_matches_weights_and_proves_round_trip() {
+        for batch_vars in 0..2 {
+            radix4_round_trip(batch_vars);
+        }
+    }
+
+    fn radix4_round_trip(batch_vars: usize) {
         let total_folds = 4usize;
         let final_vars = 6usize;
         let log_inv_rate = 3usize;
         let d_final = final_vars + log_inv_rate;
         let d0 = total_folds + d_final;
 
-        let layout = Layout::new(&[("cw", 6 + d_final + 3), ("coeffs", SLOT_BIT_VARS + final_vars + 1)]).unwrap();
+        let layout =
+            Layout::new(&[("cw", 6 + d_final + 3 + batch_vars), ("coeffs", SLOT_BIT_VARS + final_vars + 1)]).unwrap();
         let spec = Radix4FftGkrSpec {
             order: CodewordOrder::Planar,
             d0,
@@ -1137,17 +1190,22 @@ mod tests {
             cw_seg: layout.id("cw").unwrap(),
             coeffs_seg: layout.id("coeffs").unwrap(),
             coeffs_sub: 0,
+            batch_vars,
         };
         assert!(spec.validate(&layout));
 
         let mut rng = SplitMix64::new(98765);
         let mut ext = || BinExt([(); 5].map(|_| GF2_64(rng.next_u64())));
-        let coeffs: Vec<BinExt> = (0..(1 << final_vars)).map(|_| ext()).collect();
-        let layers = eval_additive_fft_layers(&coeffs, d0, total_folds, final_vars, log_inv_rate);
         let mut words = vec![0u64; layout.words()];
-        write_planar_cw(&mut words[layout.word_range(spec.cw_seg)], d_final, &layers[0]);
-        for (i, &c) in coeffs.iter().enumerate() {
-            BinExtSystem::write_slot(&mut words[layout.word_range(spec.coeffs_seg)], i, c);
+        let block_words = 1usize << (d_final + 3);
+        let cw = layout.word_range(spec.cw_seg).start;
+        for b in 0..1usize << batch_vars {
+            let coeffs: Vec<BinExt> = (0..(1 << final_vars)).map(|_| ext()).collect();
+            let layers = eval_additive_fft_layers(&coeffs, d0, total_folds, final_vars, log_inv_rate);
+            write_planar_cw(&mut words[cw + b * block_words..cw + (b + 1) * block_words], d_final, &layers[0]);
+            for (i, &c) in coeffs.iter().enumerate() {
+                BinExtSystem::write_slot(&mut words[layout.word_range(spec.coeffs_seg)], (b << final_vars) + i, c);
+            }
         }
 
         let mut tp = BinTranscript::new(b"r4fft-test");
@@ -1173,5 +1231,17 @@ mod tests {
             if ((words[idx >> 6] >> (idx & 63)) & 1) == 1 { acc ^ w_tbl[idx] } else { acc }
         });
         assert_eq!(ip, (sc_cw * ob_p.cw_val) ^ (sc_c * ob_p.coeffs_val));
+
+        if batch_vars == 1 {
+            // Each block is bound to its own coefficients: the two
+            // codewords exchanged are not the transforms of the blocks.
+            let mut swapped = words.clone();
+            let (lo, hi) = swapped[cw..cw + 2 * block_words].split_at_mut(block_words);
+            lo.swap_with_slice(hi);
+            let mut tp = BinTranscript::new(b"r4fft-test");
+            let (proof, _) = spec.prove(&layout, &swapped, &mut tp);
+            let mut tv = BinTranscript::new(b"r4fft-test");
+            assert!(spec.verify(&proof, &mut tv).is_none());
+        }
     }
 }

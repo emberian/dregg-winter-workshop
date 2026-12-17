@@ -203,6 +203,7 @@ pub(in crate::transition::join) fn build_in(
         cw_seg: cw,
         coeffs_seg: t.seg,
         coeffs_sub: 0,
+        batch_vars: 0,
     });
     let layers = eval_additive_fft_layers(&op.pcs.final_coeffs[..4096], 26, 11, 12, 3);
     let code = &layers[0];
