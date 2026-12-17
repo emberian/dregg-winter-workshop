@@ -21,13 +21,23 @@
 //! The step counter is bound separately and is not hashed.
 //!
 //! The public tail of a cycle statement is `state ‖ public ‖ digest`.
+//!
+//! [`Program::repeated`] registers `copies` consecutive applications in one
+//! step. The rows are registered once over a lane axis: lane `l` holds the
+//! complete trace of application `l`, every loaded row and fixed word holds
+//! in every lane, and one shifted row per state word makes the state a lane
+//! starts from the state the previous lane ends in. The digest is extended
+//! once per lane, so a step of `k` copies leaves the state and digest that
+//! `k` single steps leave, and its statement publishes the words of the last
+//! application only. `PanZk.Zkvm.CycleLanes.step_iff` states this relation.
+//! A receiver's work is independent of `copies`.
 use super::standard_unified as uni;
 use crate::circuit::StepError;
 use crate::structured::{LinkRangeRule, StructWordLin as W, StructWordRegion, StructWordTerm as T};
 use crate::transition::HashPort;
 use crate::unified::UnifiedStepSpec;
 use dsig_field::keccak::keccak_p12;
-use dsig_slab::word_ops::{WordCircuitBundle, WordSystem};
+use dsig_slab::word_ops::{ShiftOp, WordCircuitBundle, WordSystem};
 use dsig_slab::{Layout, SegId};
 
 pub type Digest = [u64; 4];
@@ -36,6 +46,7 @@ const CHUNK: usize = 16;
 const INSTANCES: usize = 8192;
 /// Largest work segment: 2^19 words. The 27-variable table has 41.4M free
 /// bits beside the verifier's own segments, so one 2^25-bit segment fits.
+/// Lanes and the words of one lane are each rounded up to a power of two.
 pub const MAX_VARS: usize = 25;
 
 /// Witness word indices of a registered program.
@@ -67,17 +78,23 @@ pub struct Program {
     system: WordSystem,
     ports: Ports,
     hashes: Vec<HashPort>,
+    copies: usize,
+    word_vars: usize,
     vars: usize,
 }
 
 /// What a registration can hold and what this program uses.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Capacity {
+    /// Words, registered rows and terms of one application.
     pub words: usize,
     pub rows: usize,
     pub terms: usize,
+    /// Applications in one step.
+    pub copies: usize,
     pub state_words: usize,
     pub public_words: usize,
+    /// Keccak rows of one step, over all applications.
     pub hashes: usize,
     pub digest_blocks: usize,
     pub segment_vars: usize,
@@ -110,6 +127,28 @@ impl Program {
     /// the state followed by this step's public words, and the declared
     /// outputs are the next state. Integer-multiply rows are not lowered.
     pub fn from_lean_wprg(bytes: &[u8]) -> Result<Self, StepError> {
+        Self::from_lean_wprg_hashed(bytes, &[])
+    }
+
+    /// [`Self::from_lean_wprg`] with the hash ports Lean emitted beside the
+    /// circuit: twelve little-endian 32-bit word indices for each port,
+    /// eight inputs then four outputs.
+    pub fn from_lean_wprg_hashed(bytes: &[u8], ports: &[u8]) -> Result<Self, StepError> {
+        if ports.len() % 48 != 0 {
+            return Err(StepError::Codec);
+        }
+        let hashes: Vec<HashPort> = ports
+            .chunks_exact(48)
+            .map(|port| {
+                let word = |i: usize| {
+                    u32::from_le_bytes(port[4 * i..4 * i + 4].try_into().unwrap()) as usize
+                };
+                HashPort {
+                    input: core::array::from_fn(word),
+                    output: core::array::from_fn(|i| word(8 + i)),
+                }
+            })
+            .collect();
         let bundle =
             WordCircuitBundle::from_lean_wprg_bytes(bytes).map_err(|_| StepError::Codec)?;
         let state = bundle.output_words;
@@ -122,7 +161,7 @@ impl Program {
             public: (state..bundle.input_words).collect(),
             fixed: vec![],
         };
-        Self::from_bundle(bundle, ports, &[])
+        Self::from_bundle(bundle, ports, &hashes)
     }
 
     /// Register a decoded circuit under explicit ports.
@@ -161,16 +200,40 @@ impl Program {
         {
             return Err(bad);
         }
-        let vars = 6 + (n + 4).next_power_of_two().max(64).ilog2() as usize;
-        if vars > MAX_VARS {
+        let word_vars = (n + 4).next_power_of_two().max(64).ilog2() as usize;
+        if 6 + word_vars > MAX_VARS {
             return Err(StepError::BadStatement("cycle program exceeds 2^19 words"));
         }
         Ok(Self {
             system,
             ports,
             hashes: hashes.to_vec(),
-            vars,
+            copies: 1,
+            word_vars,
+            vars: 6 + word_vars,
         })
+    }
+
+    /// Apply this program `copies` times in one step. Application `l + 1`
+    /// starts from the state application `l` ends in. The statement keeps
+    /// its shape: the final state, the words the last application
+    /// publishes, and the digest extended once per application.
+    pub fn repeated(mut self, copies: usize) -> Result<Self, StepError> {
+        if copies == 0 || self.copies != 1 {
+            return Err(StepError::BadStatement("invalid copy count"));
+        }
+        let vars = 6 + self.word_vars + copies.next_power_of_two().ilog2() as usize;
+        if vars > MAX_VARS {
+            return Err(StepError::BadStatement("cycle program exceeds 2^19 words"));
+        }
+        self.copies = copies;
+        self.vars = vars;
+        Ok(self)
+    }
+
+    /// Applications in one step.
+    pub fn copies(&self) -> usize {
+        self.copies
     }
 
     pub fn ports(&self) -> &Ports {
@@ -182,9 +245,15 @@ impl Program {
     pub fn public_words(&self) -> usize {
         self.ports.public.len()
     }
-    /// Witness length expected by `Cycle::advance`.
+    /// Witness length expected by `Cycle::advance`: the complete trace of
+    /// each application, in order.
     pub fn witness_words(&self) -> usize {
-        self.system.word_count
+        self.copies * self.system.word_count
+    }
+    /// The trace of application `copy` in a step witness.
+    pub fn trace<'w>(&self, witness: &'w [u64], copy: usize) -> &'w [u64] {
+        let n = self.system.word_count;
+        &witness[copy * n..(copy + 1) * n]
     }
     /// Length of `state ‖ public ‖ digest` in a cycle statement.
     pub fn statement_words(&self) -> usize {
@@ -207,15 +276,17 @@ impl Program {
             words: self.system.word_count,
             rows: self.system.num_rows(),
             terms: self.system.num_terms(),
+            copies: self.copies,
             state_words: self.state_words(),
             public_words: self.public_words(),
-            hashes: self.hashes.len(),
-            digest_blocks: self.digest_blocks(),
+            hashes: self.copies * self.hashes.len(),
+            digest_blocks: self.copies * self.digest_blocks(),
             segment_vars: self.vars,
         }
     }
 
-    /// The digest after one step, as the registered Keccak rows compute it.
+    /// The digest after one application, as the registered Keccak rows
+    /// compute it. A step of `copies` applications extends it once for each.
     pub fn digest(&self, old: Digest, public: &[u64], state: &[u64]) -> Result<Digest, StepError> {
         if public.len() != self.public_words() || state.len() != self.state_words() {
             return Err(StepError::BadStatement("cycle digest shape"));
@@ -228,39 +299,56 @@ impl Program {
         }))
     }
 
+    /// The state after the last application of a step witness.
     pub fn state_of(&self, witness: &[u64]) -> Vec<u64> {
-        self.ports.state_out.iter().map(|&i| witness[i]).collect()
+        self.state_at(witness, self.copies - 1)
     }
+    /// The words the last application of a step witness publishes.
     pub fn public_of(&self, witness: &[u64]) -> Vec<u64> {
-        self.ports.public.iter().map(|&i| witness[i]).collect()
+        self.public_at(witness, self.copies - 1)
+    }
+    pub fn state_at(&self, witness: &[u64], copy: usize) -> Vec<u64> {
+        let w = self.trace(witness, copy);
+        self.ports.state_out.iter().map(|&i| w[i]).collect()
+    }
+    pub fn public_at(&self, witness: &[u64], copy: usize) -> Vec<u64> {
+        let w = self.trace(witness, copy);
+        self.ports.public.iter().map(|&i| w[i]).collect()
     }
 
     /// Evaluate the registered relation on a complete witness. A prover
     /// uses this before spending a proof. Receivers never rely on it.
     pub fn check(&self, old: &[u64], witness: &[u64]) -> Result<(), StepError> {
-        if witness.len() != self.system.word_count {
+        if witness.len() != self.witness_words() {
             return Err(StepError::BadStatement("cycle witness length"));
         }
-        if self.ports.state_in.iter().map(|&i| witness[i]).ne(old.iter().copied()) {
-            return Err(StepError::BadStatement("witness does not start at the old state"));
-        }
-        if self.ports.fixed.iter().any(|&(i, v)| witness[i] != v) {
-            return Err(StepError::BadStatement("witness differs from a fixed word"));
-        }
-        if !self.system.eval_check(witness) {
-            return Err(StepError::BadStatement("unsatisfied step program"));
-        }
-        for h in &self.hashes {
-            if h.permutation(witness).1[..4] != h.output.map(|i| witness[i]) {
-                return Err(StepError::BadStatement("incorrect program hash"));
+        let mut state = old.to_vec();
+        for copy in 0..self.copies {
+            let w = self.trace(witness, copy);
+            if self.ports.state_in.iter().map(|&i| w[i]).ne(state.iter().copied()) {
+                return Err(StepError::BadStatement("witness does not start at the old state"));
             }
+            if self.ports.fixed.iter().any(|&(i, v)| w[i] != v) {
+                return Err(StepError::BadStatement("witness differs from a fixed word"));
+            }
+            if !self.system.eval_check(w) {
+                return Err(StepError::BadStatement("unsatisfied step program"));
+            }
+            for h in &self.hashes {
+                if h.permutation(w).1[..4] != h.output.map(|i| w[i]) {
+                    return Err(StepError::BadStatement("incorrect program hash"));
+                }
+            }
+            state = self.state_at(witness, copy);
         }
         Ok(())
     }
 
-    // The loaded rows, the registered constants and the zero words.
+    // The loaded rows and the registered constants in every lane, the zero
+    // words, and the state carried from each lane to the next.
     fn region(&self, seg: SegId) -> StructWordRegion {
-        let mut reg = StructWordRegion::new(seg, 0, self.vars - 6);
+        let k = self.copies;
+        let mut reg = StructWordRegion::new(seg, self.vars - 6 - self.word_vars, self.word_vars);
         let sys = &self.system;
         for row in 0..sys.num_rows() {
             let [a, b, c] = core::array::from_fn(|side| W {
@@ -271,13 +359,22 @@ impl Program {
                     .collect(),
                 constant: sys.consts[row][side],
             });
-            reg.push_and(0, 1, a, b, c);
+            reg.push_and(0, k, a, b, c);
         }
         for &(i, v) in &self.ports.fixed {
-            reg.push_xor(0, 1, W::same(i as u32).with_const(v));
+            reg.push_xor(0, k, W::same(i as u32).with_const(v));
         }
         for i in self.zero()..self.zero() + 4 {
             reg.push_xor(0, 1, W::same(i as u32));
+        }
+        if k > 1 {
+            for (&i, &o) in self.ports.state_in.iter().zip(&self.ports.state_out) {
+                reg.push_xor(
+                    1,
+                    k - 1,
+                    W::same(i as u32).with_term(T::shifted(o as u32, ShiftOp::Id, -1)),
+                );
+            }
         }
         reg
     }
@@ -297,15 +394,29 @@ fn link(
     dst: (SegId, usize),
     pairs: Vec<(usize, usize)>,
 ) {
+    link_each(spec, src, dst, 1, (0, 0), pairs)
+}
+
+// The same word pairs at `count` positions, `1 << strides.0` source words
+// and `1 << strides.1` destination words apart. One position has no stride.
+fn link_each(
+    spec: &mut UnifiedStepSpec,
+    src: (SegId, usize),
+    dst: (SegId, usize),
+    count: usize,
+    strides: (usize, usize),
+    pairs: Vec<(usize, usize)>,
+) {
+    let strides = if count == 1 { (0, 0) } else { strides };
     for group in pairs.chunks(240) {
         spec.link_ranges.push(LinkRangeRule {
             src_seg: src.0,
             src_word_base: src.1,
-            src_stride_log: 0,
+            src_stride_log: strides.0,
             dst_seg: dst.0,
             dst_word_base: dst.1,
-            dst_stride_log: 0,
-            count: 1,
+            dst_stride_log: strides.1,
+            count,
             word_pairs: group.to_vec(),
         });
     }
@@ -422,12 +533,17 @@ pub(super) fn step(
         return Err("work pins".into());
     }
     let n = program.system.word_count;
+    let k = program.copies;
+    let stride = 1usize << program.word_vars;
     words[range.clone()].fill(0);
     if let Some(witness) = witness {
-        if witness.len() != n {
+        if witness.len() != k * n {
             return Err("cycle witness length".into());
         }
-        words[range.start..range.start + n].copy_from_slice(witness);
+        for copy in 0..k {
+            let to = range.start + copy * stride;
+            words[to..to + n].copy_from_slice(program.trace(witness, copy));
+        }
     }
     spec.word_regions.push(program.region(seg));
     link(
@@ -439,102 +555,136 @@ pub(super) fn step(
             .collect(),
     );
 
+    // Keccak rows, column-major: block j of application c is row
+    // first + j * k + c, and port q of application c follows all blocks at
+    // row hash0 + q * k + c. Each column is one strided link.
     let blocks = program.digest_blocks();
+    let ports = program.hashes.len();
     let first = super::super::wrap::COMPACT_TREE_BASE
-        .checked_sub(blocks + program.hashes.len())
+        .checked_sub(k * (blocks + ports))
         .ok_or("too many program hashes")?;
     let tree = tree(layout, spec, first)?;
     let tree_range = layout.word_range(tree);
-    let lane = |i: usize| words[range.start + i];
+    let lane = |copy: usize, i: usize| words[range.start + copy * stride + i];
     let message: Vec<usize> = p.public.iter().chain(&p.state_out).copied().collect();
-    let values: Vec<u64> = message.iter().map(|&i| lane(i)).collect();
-    let hashed: Vec<[u64; 25]> = program
+    let values: Vec<Vec<u64>> = (0..k)
+        .map(|copy| message.iter().map(|&i| lane(copy, i)).collect())
+        .collect();
+    let hashed: Vec<Vec<[u64; 25]>> = program
         .hashes
         .iter()
-        .map(|h| HashPort::padded(h.input.map(lane)))
+        .map(|h| {
+            (0..k)
+                .map(|copy| HashPort::padded(h.input.map(|i| lane(copy, i))))
+                .collect()
+        })
         .collect();
     let mut constants = StructWordRegion::new(tree, 14, 5);
     let row = &mut words[tree_range.clone()];
+    let input = |instance: usize| (tree, instance * 32);
+    let output = |instance: usize| (tree, (INSTANCES + instance) * 32);
+    let carried: Vec<(usize, usize)> = (0..4).map(|i| (i, i)).collect();
 
-    // Rolling digest. Block j carries the output of block j-1.
+    // Rolling digest. Block j carries the output of block j-1, and the
+    // first block of an application carries the digest of the previous
+    // application, or of the child statement.
     let mut digest: Digest = pins[at + s + m..at + s + m + 4].try_into().unwrap();
-    for (j, (chunk, ids)) in values.chunks(CHUNK).zip(message.chunks(CHUNK)).enumerate() {
-        let instance = first + j;
-        digest = fill(row, instance, block(digest, chunk));
+    for (copy, values) in values.iter().enumerate() {
+        for (j, chunk) in values.chunks(CHUNK).enumerate() {
+            digest = fill(row, first + j * k + copy, block(digest, chunk));
+        }
+    }
+    for (j, ids) in message.chunks(CHUNK).enumerate() {
+        let column = first + j * k;
         if j == 0 {
             link(
                 spec,
                 (main, 0),
-                (tree, instance * 32),
+                input(column),
                 (0..4)
                     .map(|i| (uni::compact_pin_word(at + s + m + i), i))
                     .collect(),
             );
+            if k > 1 {
+                link_each(
+                    spec,
+                    output(first + (blocks - 1) * k),
+                    input(column + 1),
+                    k - 1,
+                    (5, 5),
+                    carried.clone(),
+                );
+            }
         } else {
-            link(
-                spec,
-                (tree, (INSTANCES + instance - 1) * 32),
-                (tree, instance * 32),
-                (0..4).map(|i| (i, i)).collect(),
-            );
+            link_each(spec, output(column - k), input(column), k, (5, 5), carried.clone());
         }
-        link(
+        link_each(
             spec,
             (seg, 0),
-            (tree, instance * 32),
+            input(column),
+            k,
+            (program.word_vars, 5),
             ids.iter().enumerate().map(|(i, &w)| (w, 4 + i)).collect(),
         );
     }
     // Every full block has the same padding, so one row per word covers
     // them all. The last block is padded at its own length.
-    let full = values.len() / CHUNK;
+    let full = message.len() / CHUNK;
     if full > 0 {
         for i in 4 + CHUNK..32 {
-            constants.push_xor(first, full, W::same(i as u32).with_const(pad(CHUNK, i)));
+            constants.push_xor(first, full * k, W::same(i as u32).with_const(pad(CHUNK, i)));
         }
     }
     if full < blocks {
-        let len = values.len() % CHUNK;
+        let len = message.len() % CHUNK;
         for i in 4 + len..32 {
-            constants.push_xor(first + full, 1, W::same(i as u32).with_const(pad(len, i)));
+            constants.push_xor(first + full * k, k, W::same(i as u32).with_const(pad(len, i)));
         }
     }
 
-    // One Keccak instance per registered hash port.
-    let hash0 = first + blocks;
-    for (k, (h, state)) in program.hashes.iter().zip(hashed).enumerate() {
-        fill(row, hash0 + k, state);
-        link(
+    // One Keccak row per registered hash port and application.
+    let hash0 = first + blocks * k;
+    for (q, (h, states)) in program.hashes.iter().zip(hashed).enumerate() {
+        let column = hash0 + q * k;
+        for (copy, state) in states.into_iter().enumerate() {
+            fill(row, column + copy, state);
+        }
+        link_each(
             spec,
             (seg, 0),
-            (tree, (hash0 + k) * 32),
+            input(column),
+            k,
+            (program.word_vars, 5),
             h.input.into_iter().zip(0..8).collect(),
         );
-        link(
+        link_each(
             spec,
-            (tree, (INSTANCES + hash0 + k) * 32),
+            output(column),
             (seg, 0),
+            k,
+            (5, program.word_vars),
             (0..4).zip(h.output).collect(),
         );
     }
-    if !program.hashes.is_empty() {
+    if ports > 0 {
         let padded = HashPort::padded([0; 8]);
         for i in 8..32 {
             constants.push_xor(
                 hash0,
-                program.hashes.len(),
+                ports * k,
                 W::same(i as u32).with_const(padded.get(i).copied().unwrap_or(0)),
             );
         }
     }
     spec.word_regions.push(constants);
 
-    let out = tree_range.start + (INSTANCES + first + blocks - 1) * 32;
+    let last = range.start + (k - 1) * stride;
+    let out = tree_range.start + (INSTANCES + hash0 - 1) * 32;
     for i in 0..s + m + 4 {
         let position = if i < s {
-            range.start + p.state_out[i]
+            last + p.state_out[i]
         } else if i < s + m {
-            range.start + p.public[i - s]
+            last + p.public[i - s]
         } else {
             out + i - s - m
         };
@@ -553,6 +703,8 @@ mod tests {
 
     const MIX: &[u8] = include_bytes!("../../../descriptors/transition_mixer.wprg");
     const PERM: &[u8] = include_bytes!("../../../descriptors/transition_permutation.wprg");
+    const JOURNAL: &[u8] = include_bytes!("../../../descriptors/cycle_journal.wprg");
+    const JOURNAL_PORTS: &[u8] = include_bytes!("../../../descriptors/cycle_journal.ports");
 
     // PanZk.Zkvm.TransitionExamples.mixer_iff, evaluated natively.
     fn mix(s: [u64; 4], m: u64) -> [u64; 4] {
@@ -637,6 +789,35 @@ mod tests {
         }
     }
 
+    // PanZk.Zkvm.CycleJournal: the head is the port's hash of the head and
+    // the request, and the sequence number grows by one (journal_sound).
+    #[test]
+    fn lean_hash_ports() {
+        let p = Program::from_lean_wprg_hashed(JOURNAL, JOURNAL_PORTS).unwrap();
+        assert_eq!(p.hashes, [HashPort { input: [0, 1, 2, 3, 5, 6, 7, 8], output: [10, 11, 12, 13] }]);
+        assert_eq!((p.state_words(), p.public_words(), p.witness_words()), (5, 4, 15));
+        assert!(Program::from_lean_wprg_hashed(JOURNAL, &JOURNAL_PORTS[..47]).is_err());
+        let old = [9, 8, 7, 6, 41];
+        let mut w = vec![0; 15];
+        w[..5].copy_from_slice(&old);
+        w[5..9].copy_from_slice(&[1, 2, 3, 4]);
+        w[9] = 1;
+        let mut s = HashPort::padded([9, 8, 7, 6, 1, 2, 3, 4]);
+        dsig_field::keccak::keccak_p(&mut s, 12);
+        w[10..14].copy_from_slice(&s[..4]);
+        w[14] = 42;
+        p.check(&old, &w).unwrap();
+        // The same rows without the port accept any head.
+        let rows = Program::from_lean_wprg(JOURNAL).unwrap();
+        let mut other = w.clone();
+        other[10] ^= 1;
+        rows.check(&old, &other).unwrap();
+        assert!(p.check(&old, &other).is_err());
+        other = w.clone();
+        other[14] = 43;
+        assert!(rows.check(&old, &other).is_err());
+    }
+
     #[test]
     fn lean_header_ports() {
         let p = Program::from_lean_wprg(PERM).unwrap();
@@ -703,10 +884,15 @@ mod tests {
         check(&f).unwrap();
     }
 
-    #[test]
-    fn digest_chain_and_hash_ports() {
-        // Twenty public words force two digest blocks. One hash port
-        // reads the state and writes four advice words.
+    const PORT: HashPort = HashPort {
+        input: [0, 1, 2, 3, 8, 9, 10, 11],
+        output: [36, 37, 38, 39],
+    };
+
+    // Twenty public words force two digest blocks. One hash port reads
+    // the state and four public words and writes four advice words, and
+    // the next state is the old state XOR that hash.
+    fn hashing() -> Program {
         let mut sys = WordSystem::new(40);
         for i in 0..4 {
             sys.push_lin(
@@ -717,30 +903,36 @@ mod tests {
                     .xor_with(&dsig_slab::word_ops::WordLin::word(4 + i)),
             );
         }
-        let port = HashPort {
-            input: [0, 1, 2, 3, 8, 9, 10, 11],
-            output: [36, 37, 38, 39],
-        };
         let ports = Ports {
             state_in: (0..4).collect(),
             state_out: (4..8).collect(),
             public: (8..28).collect(),
             fixed: vec![(30, 99)],
         };
-        let program = Program::new(sys, ports, &[port]).unwrap();
-        assert_eq!(program.capacity().digest_blocks, 2);
-        let old = [3, 1, 4, 1];
+        Program::new(sys, ports, &[PORT]).unwrap()
+    }
+
+    fn hashing_trace(old: [u64; 4], salt: u64) -> Vec<u64> {
         let mut w = vec![0; 40];
         w[..4].copy_from_slice(&old);
         for i in 8..28 {
-            w[i] = 1000 + i as u64;
+            w[i] = salt + i as u64;
         }
         w[30] = 99;
-        let out = port.permutation(&w).1;
+        let out = PORT.permutation(&w).1;
         w[36..40].copy_from_slice(&out[..4]);
         for i in 0..4 {
             w[4 + i] = w[i] ^ w[36 + i];
         }
+        w
+    }
+
+    #[test]
+    fn digest_chain_and_hash_ports() {
+        let program = hashing();
+        assert_eq!(program.capacity().digest_blocks, 2);
+        let old = [3, 1, 4, 1];
+        let w = hashing_trace(old, 1000);
         program.check(&old, &w).unwrap();
         let mut f = assemble(&program, &old, [0; 4], &w);
         check(&f).unwrap();
@@ -780,6 +972,123 @@ mod tests {
         bad[30] = 98;
         assert!(program.check(&old, &bad).is_err());
         assert!(check(&assemble(&program, &old, [0; 4], &bad)).is_err());
+    }
+
+    // Five applications over eight lanes. The statement is the one five
+    // single steps reach, and it has the length of a single step.
+    #[test]
+    fn repeated_step_is_consecutive_applications() {
+        let one = mixer();
+        let k = 5;
+        let program = mixer().repeated(k).unwrap();
+        assert_eq!(program.capacity().copies, k);
+        assert_eq!(program.vars(), one.vars() + 3);
+        assert_eq!(program.statement_words(), one.statement_words());
+        assert!(mixer().repeated(0).is_err());
+        assert!(mixer().repeated(1 << 14).is_err());
+        let old = [1, 17, 23, 41];
+        let digest = [5, 6, 7, 8];
+        let run = |from: [u64; 4], messages: [u64; 5]| {
+            let (mut state, mut d, mut w) = (from, digest, vec![]);
+            for m in messages {
+                w.extend(trace(state, m));
+                state = mix(state, m);
+                d = one.digest(d, &[m], &state).unwrap();
+            }
+            (w, state, d)
+        };
+        let messages = [9, 0, u64::MAX, 77, 3];
+        let (witness, state, want) = run(old, messages);
+        program.check(&old, &witness).unwrap();
+        assert_eq!(program.state_of(&witness), state);
+        assert_eq!(program.public_of(&witness), [3]);
+        assert_eq!(program.public_at(&witness, 1), [0]);
+        let mut f = assemble(&program, &old, digest, &witness);
+        check(&f).unwrap();
+        assert_eq!(&f.public[3..7], &state);
+        assert_eq!(f.public[7], 3);
+        assert_eq!(&f.public[8..], &want);
+        assert_eq!(
+            f.public.len(),
+            assemble(&one, &old, digest, &trace(old, 9)).public.len()
+        );
+
+        // One registration for every witness, deciding as the relation does.
+        let key = f.spec.spec_digest();
+        assert_ne!(key, assemble(&one, &old, digest, &trace(old, 9)).spec.spec_digest());
+        let (other, _, _) = run(state, [1, 2, 3, 4, 5]);
+        let g = assemble(&program, &state, digest, &other);
+        assert_eq!(g.spec.spec_digest(), key);
+        check(&g).unwrap();
+        // A lane that is a correct application from another state.
+        for copy in 1..k {
+            let mut w = witness.clone();
+            w[copy * 9..(copy + 1) * 9].copy_from_slice(&trace([4, 3, 2, 1], messages[copy]));
+            assert!(program.check(&old, &w).is_err());
+            let g = assemble(&program, &old, digest, &w);
+            assert_eq!(g.spec.spec_digest(), key);
+            assert!(check(&g).is_err(), "lane {copy} detached from lane {}", copy - 1);
+        }
+        // A lane that starts correctly and is not an application.
+        let mut w = witness.clone();
+        w[3 * 9 + 7] ^= 1;
+        assert!(program.check(&old, &w).is_err());
+        assert!(check(&assemble(&program, &old, digest, &w)).is_err());
+
+        let work = f.layout.word_range(f.layout.id("work").unwrap()).start;
+        for copy in 0..k {
+            for i in 0..9 {
+                f.words[work + copy * 64 + i] ^= 4;
+                assert!(check(&f).is_err(), "lane {copy} word {i}");
+                f.words[work + copy * 64 + i] ^= 4;
+            }
+        }
+        for i in 3..f.public.len() {
+            f.public[i] ^= 1;
+            assert!(check(&f).is_err(), "public word {i}");
+            f.public[i] ^= 1;
+        }
+        check(&f).unwrap();
+    }
+
+    // Three applications, each with two digest blocks and one hash port.
+    #[test]
+    fn repeated_hash_ports_and_digest_blocks() {
+        let one = hashing();
+        let program = hashing().repeated(3).unwrap();
+        let c = program.capacity();
+        assert_eq!((c.digest_blocks, c.hashes), (6, 3));
+        let old = [3, 1, 4, 1];
+        let (mut state, mut want, mut witness) = (old, [7, 7, 7, 7], vec![]);
+        for salt in [1000, 2000, 3000] {
+            let w = hashing_trace(state, salt);
+            state = one.state_of(&w).try_into().unwrap();
+            want = one.digest(want, &one.public_of(&w), &state).unwrap();
+            witness.extend(w);
+        }
+        program.check(&old, &witness).unwrap();
+        let mut f = assemble(&program, &old, [7, 7, 7, 7], &witness);
+        check(&f).unwrap();
+        assert_eq!(&f.public[3..7], &state);
+        assert_eq!(&f.public[3 + 4 + 20..], &want);
+        let tree = f.layout.word_range(f.layout.id("tree").unwrap()).start;
+        let first = super::super::super::wrap::COMPACT_TREE_BASE - 9;
+        for instance in first..first + 9 {
+            for i in 0..32 {
+                f.words[tree + instance * 32 + i] ^= 1;
+                assert!(check(&f).is_err(), "instance {instance} input {i}");
+                f.words[tree + instance * 32 + i] ^= 1;
+            }
+        }
+        // The hash output of the middle application, with the state it
+        // feeds recomputed so only the port is wrong.
+        let mut bad = witness.clone();
+        bad[40 + 36] ^= 1;
+        bad[40 + 4] ^= 1;
+        bad[80] ^= 1;
+        bad[80 + 4] ^= 1;
+        assert!(program.check(&old, &bad).is_err());
+        assert!(check(&assemble(&program, &old, [7, 7, 7, 7], &bad)).is_err());
     }
 
     #[test]
