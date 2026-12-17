@@ -16,9 +16,12 @@ are the table's accesses at time `2 i + 1` (`accesses`), each writing back what 
 does not write. Its reads are all its records' read words (`recReads`), its writes those of its
 writing records (`recWrites`).
 
-`memValid_of_valid`: for distinct keys within each operation and distinct `before` keys, `Valid`
-gives `MemValid before (trace ops)` and, per key, that the table's final entry is the last write
-of the block or the `before` word (`look (before ++ writes) k`). A statement that reads fewer keys
+`memValid_of_valid`: for distinct `before` keys, `Valid` gives `MemValid before (trace ops)` and,
+per key, that the table's final entry is the last write of the block or the `before` word
+(`look (before ++ writes) k`). Distinct keys within each operation are not a hypothesis: one
+operation's records share a time and `Valid` orders a key's accesses strictly in time
+(`nodup_of_valid`), so records whose keys alias at run time are refused by the table, and a
+template whose keys may alias publishes one record per distinct key. A statement that reads fewer keys
 than its records (a key it only writes) still fits: `MemValid` only weakens when reads are
 dropped (`memValid_of_sub`).
 -/
@@ -161,28 +164,74 @@ theorem keyChain_of_vchain (k : Key) : ∀ (i : Nat) (ops : List (List Rec)) (c 
       · rw [← hc']; exact ih.1
       · rw [ih.2, hc', Option.or_assoc]
 
-/-- **The memory table gives `BlockLog`'s statement.** For distinct keys within each operation and
-distinct `before` keys, the table's `Valid` on the block's accesses gives `MemValid before (trace
-ops)`, and every key's final entry is the block's last write of it, or its `before` word. -/
+/-- A key's chain lists its accesses in strictly increasing time. -/
+theorem vchain_sorted : ∀ {c : Option Val} {t0 : Nat} {L : List (Access Key Val)} {f : Option Val},
+    VChain c t0 L f → L.Pairwise fun a b => a.time < b.time
+  | _, _, [], _, _ => List.Pairwise.nil
+  | _, _, _ :: _, _, h => List.pairwise_cons.2 ⟨fun b hb => Dsig.Piop.MemCheck.vchain_gt h.2.2 b hb, vchain_sorted h.2.2⟩
+
+/-- Records with at most one per key have distinct keys. -/
+theorem nodup_of_filter_le_one : ∀ (op : List Rec), (∀ k, (op.filter (·.1 = k)).length ≤ 1) →
+    (op.map (·.1)).Nodup
+  | [], _ => List.nodup_nil
+  | r :: op, h => by
+    refine List.nodup_cons.2 ⟨fun hm => ?_, nodup_of_filter_le_one op fun k => ?_⟩
+    · obtain ⟨x, hx, hxk⟩ := List.mem_map.1 hm
+      have hpos : 0 < (op.filter (·.1 = r.1)).length :=
+        List.length_pos_of_mem (List.mem_filter.2 ⟨hx, by simpa using hxk⟩)
+      have := h r.1
+      simp only [List.filter_cons, decide_true, ite_true, List.length_cons] at this
+      omega
+    · exact Nat.le_trans (((List.sublist_cons_self r op).filter _).length_le) (h k)
+
+/-- Accesses of one key at distinct times give each operation distinct record keys. -/
+theorem nodup_of_times : ∀ (i : Nat) (ops : List (List Rec)),
+    (∀ k, ((accOf (accesses i ops) k).map (·.time)).Nodup) → ∀ op ∈ ops, (op.map (·.1)).Nodup
+  | _, [], _, _, h => by cases h
+  | i, op :: ops, h, o, ho => by
+    rcases List.mem_cons.1 ho with rfl | ho
+    · refine nodup_of_filter_le_one o fun k => ?_
+      have hk := h k
+      rw [accOf_cons, List.map_append, List.nodup_append] at hk
+      have hc : ((o.filter (·.1 = k)).map (toAccess i)).map (·.time) =
+          (o.filter (·.1 = k)).map fun _ => 2 * i + 1 := by
+        simp [Function.comp_def, toAccess]
+      have h1 := hk.1
+      rw [hc] at h1
+      generalize o.filter (·.1 = k) = l at h1 ⊢
+      match l, h1 with
+      | [], _ => simp
+      | [_], _ => simp
+      | _ :: _ :: _, h1 => simp at h1
+    · refine nodup_of_times (i + 1) ops (fun k => ?_) o ho
+      have hk := h k
+      rw [accOf_cons, List.map_append, List.nodup_append] at hk
+      exact hk.2.1
+
+/-- **The table gives distinct keys within each operation.** One operation's records share the
+time `2 i + 1`, and `Valid` orders each key's accesses strictly in time, so no operation publishes
+two records of one key: a block whose published keys alias at run time has no `Valid` table. -/
+theorem nodup_of_valid {before after : List (Key × Val)} {ops : List (List Rec)}
+    (hv : Valid before (accesses 0 ops) after) : ∀ op ∈ ops, (op.map (·.1)).Nodup :=
+  nodup_of_times 0 ops fun k => by
+    obtain ⟨L, hL, hch⟩ := hv k
+    exact (hL.map _).nodup_iff.1 <|
+      ((vchain_sorted hch).map _ fun _ _ h => Nat.ne_of_lt h)
+
+/-- **The memory table gives `BlockLog`'s statement.** For distinct `before` keys (the block state
+circuit opens each key once), the table's `Valid` on the block's accesses gives `MemValid before
+(trace ops)`, and every key's final entry is the block's last write of it, or its `before` word.
+Distinct keys within each operation follow from `Valid` (`nodup_of_valid`). -/
 theorem memValid_of_valid (before after : List (Key × Val)) (ops : List (List Rec))
-    (hb : (before.map (·.1)).Nodup) (hnd : ∀ op ∈ ops, (op.map (·.1)).Nodup)
-    (hv : Valid before (accesses 0 ops) after) :
+    (hb : (before.map (·.1)).Nodup) (hv : Valid before (accesses 0 ops) after) :
     MemValid before (trace ops) ∧
       ∀ k, Dsig.Piop.MemCheck.lookup after k = look (before ++ ops.flatMap recWrites) k := by
+  have hnd := nodup_of_valid hv
   have key : ∀ k, KeyChain (look before k) (keyTrace k (trace ops)) ∧
       Dsig.Piop.MemCheck.lookup after k = look (before ++ ops.flatMap recWrites) k := by
     intro k
     obtain ⟨L, hL, hch⟩ := hv k
-    have hsortL : L.Pairwise fun a b => a.time < b.time := by
-      have gt : ∀ {c : Option Val} {t0 : Nat} {L : List (Access Key Val)} {f : Option Val},
-          VChain c t0 L f → L.Pairwise fun a b => a.time < b.time := by
-        intro c t0 L
-        induction L generalizing c t0 with
-        | nil => intro _ _; exact List.Pairwise.nil
-        | cons a L ih =>
-          intro f h
-          exact List.pairwise_cons.2 ⟨fun b hb => Dsig.Piop.MemCheck.vchain_gt h.2.2 b hb, ih h.2.2⟩
-      exact gt hch
+    have hsortL := vchain_sorted hch
     have hLeq : L = accOf (accesses 0 ops) k :=
       List.Perm.eq_of_pairwise (fun a b _ _ h1 h2 => absurd (Nat.lt_trans h1 h2) (Nat.lt_irrefl _))
         hsortL (accOf_sorted k 0 ops hnd) hL
@@ -201,6 +250,6 @@ theorem memValid_of_sub : ∀ (cur : List (Key × Val)) (t t' : List (List (Key 
     subst hw
     exact ⟨fun e he => hr e (hsub e he), memValid_of_sub _ t t' hrest hm⟩
 
-#assert_std_axioms memValid_of_valid memValid_of_sub
+#assert_std_axioms memValid_of_valid memValid_of_sub nodup_of_valid
 
 end Dreggference.Evm.BlockTable
