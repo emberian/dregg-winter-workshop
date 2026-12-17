@@ -160,10 +160,6 @@ def qrom148Words (r : Row) : List (BitVec 64) :=
   (Dsig.Spine.BinPcsVerify.chunks 8 digest).map fun c =>
     BitVec.ofNat 64 (Dsig.Spine.BinPcsVerify.leNat c)
 
-/-- The first word the bank digest absorbs, before the statement and the bank header (Rust
-`fp_pcs.rs` absorbs the same word). -/
-def bankTag : BitVec 64 := FixedPointSemVmVerifier.tagWord "DFPBANK2"
-
 def openingBook (r : Row) (p : TxPlan) (pad : Nat) : SemBook :=
   let old := vpBook "uniform_child_opening" r p
   let sts := qpStages r p
@@ -185,7 +181,7 @@ def openingBook (r : Row) (p : TxPlan) (pad : Nat) : SemBook :=
       let header ← readCells one bank 3
       let count := header.getD 5 z
       SP.trapIf (← SP.or (← SP.isZero count) (← SP.ltu (← SP.const (BitVec.ofNat 64 capacity)) count))
-      let tag ← SP.const bankTag
+      let tag ← SP.const FixedPointSemVmVerifier.fpBankTag
       let initial := (← spongeState ([tag] ++ stmt ++ header) stmtDomain).take 4
       let _ ← SP.callC one (← SP.const (BitVec.ofNat 64 bankId)) z
         (← SP.const (BitVec.ofNat 64 (chunkSize fd))) [bank]

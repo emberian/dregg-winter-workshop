@@ -2268,10 +2268,8 @@ pub(crate) const HIDDEN_FAMILY_COUNT: usize = 12;
 /// before zipping so neither a missing nor an extra run can disappear.
 macro_rules! visit_hidden {
     ($cos:ident, $proof:ident, $visit:ident) => {{
-        const { assert!(0 < HIDDEN_FAMILY_COUNT && 1 < HIDDEN_FAMILY_COUNT) };
-        const { assert!(3 < HIDDEN_FAMILY_COUNT && 8 < HIDDEN_FAMILY_COUNT) };
-        $visit!(0, &$cos.entry, &$proof.entry, "entry");
-        $visit!(1, &$cos.regions, &$proof.regions, "regions");
+        visit_hidden!(@one $visit, 0, &$cos.entry, &$proof.entry, "entry");
+        visit_hidden!(@one $visit, 1, &$cos.regions, &$proof.regions, "regions");
         visit_hidden!(@group $cos, $proof, $visit, 2, fields, "field");
         visit_hidden!(@group $cos, $proof, $visit, 6, keccak, "keccak");
         visit_hidden!(@group $cos, $proof, $visit, 11, intmul, "intmul");
@@ -2282,8 +2280,12 @@ macro_rules! visit_hidden {
         visit_hidden!(@group $cos, $proof, $visit, 5, perm, "perm");
         visit_hidden!(@group $cos, $proof, $visit, 6, companions, "companion");
         visit_hidden!(@group $cos, $proof, $visit, 7, aligned, "aligned_link");
-        $visit!(8, &$cos.wiring, &$proof.wiring, "wiring");
+        visit_hidden!(@one $visit, 8, &$cos.wiring, &$proof.wiring, "wiring");
         visit_hidden!(@group $cos, $proof, $visit, 9, channels, "channel");
+    }};
+    (@one $visit:ident, $tag:tt, $co:expr, $message:expr, $label:literal) => {{
+        const { assert!($tag < HIDDEN_FAMILY_COUNT) };
+        $visit!($tag, $co, $message, $label);
     }};
     (@group $cos:ident, without_messages, $visit:ident, $tag:tt, $field:ident, $label:literal) => {{
         const { assert!($tag < HIDDEN_FAMILY_COUNT) };

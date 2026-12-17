@@ -78,14 +78,16 @@ def entryBank (tailPtr batchCoef batchResidual : Nat) (product : List Nat) : SP 
   let one ← SP.const 1#64
   let z ← SP.const 0#64
   let zeroExt ← SP.extConst 0
-  let l ← SP.extFromWords (← arenaWordsAt one 303 5)
+  let l ← SP.extFromWords (← arenaWordsAt one (entryRun.words + 6) 5)
   let extra ← readCells one (← addC tailPtr 10) 30
   let gate ← SP.extFromWords (extra.take 5)
   let wire ← SP.extFromWords ((extra.drop 5).take 5)
   let constTerm ← SP.extFromWords ((extra.drop 10).take 5)
   let gamma ← SP.extFromWords ((extra.drop 15).take 5)
-  let (_,outer) ← reducePads 2 (← addC tailPtr (40 + 9*18)) (← SP.const 10#64) (← SP.extConst 1) zeroExt
-  let (target,inner) ← reducePads 1 (← addC tailPtr (40 + 10*18 + 10*13)) (← SP.const 11#64) l zeroExt
+  let (_,outer) ← reducePads 2 (← addC tailPtr (40 + 9*18))
+    (← SP.const (BitVec.ofNat 64 entryRun.outerRounds)) (← SP.extConst 1) zeroExt
+  let (target,inner) ← reducePads 1 (← addC tailPtr (40 + 10*18 + 10*13))
+    (← SP.const (BitVec.ofNat 64 entryRun.innerRounds)) l zeroExt
   let b ← SP.extMul target gamma
   let c ← SP.extAdd gate (← SP.extMul b gamma)
   let v ← SP.extMul l wire
@@ -95,7 +97,10 @@ def entryBank (tailPtr batchCoef batchResidual : Nat) (product : List Nat) : SP 
     product.getD 4 z, product.getD 5 z]
   let mut total ← SP.extLin 0 [(outer,0),(inner,0),(product.getD 0 z,0),(batchResidual,0)]
   total ← SP.extAdd total (← SP.extMul target constTerm)
-  for (i,k) in [(30,target),(31,b),(32,c),(55,v),(56,gate)] do
+  -- The outer finals follow three coefficients a round; the inner segment's last two sends end
+  -- the run's sends.
+  let o := 3 * entryRun.outerRounds
+  for (i,k) in [(o,target),(o+1,b),(o+2,c),(entryRun.sends-1,v),(entryRun.sends,gate)] do
     let msg ← SP.extFromWords (← arenaWordsAt one (2 + 5*i) 5)
     total ← SP.extAdd total (← SP.extMul msg k)
   SP.trapIf (← neqWords (← (slots ++ [total]).flatMapM SP.extToWords) (extra.drop 20))
@@ -113,9 +118,10 @@ def entryProductFixture : SemBook :=
     srcs := [SP.region 0 "fp_bank_entry_product" 1 do
       let z ← SP.const 0#64
       let one ← SP.const 1#64
-      let result ← entryProduct z (← SP.const 298#64) (← SP.const 303#64)
+      let result ← entryProduct z (← SP.const (BitVec.ofNat 64 (entryRun.words + 1)))
+        (← SP.const (BitVec.ofNat 64 (entryRun.words + 6)))
       let actual ← result.flatMapM SP.extToWords
-      let expected ← arenaWordsAt one 308 30
+      let expected ← arenaWordsAt one (entryRun.words + 11) 30
       SP.trapIf (← neqWords actual expected)
       let n ← SP.arg0
       SP.trapIf (← SP.or (← SP.ltu n (← SP.const 7#64)) (← SP.ltu (← SP.const 40#64) n))
@@ -125,13 +131,13 @@ def entryProductFixture : SemBook :=
       let value ← SP.extFromWords (tail.take 5)
       let weight ← SP.extFromWords ((tail.drop 5).take 5)
       let ordinal ← SP.arg1
-      let scale ← batchPower (← SP.extFromWords (← arenaWordsAt one 303 5)) ordinal
+      let scale ← batchPower (← SP.extFromWords (← arenaWordsAt one (entryRun.words + 6) 5)) ordinal
       let init ← SP.extMul scale (← SP.extMul value weight)
       let (coef,sum) ← reducePads 1 (← SP.subK tailPtr 13#64) n scale init
       let coefW ← SP.extToWords coef
       let initW := (← readCells one (← addC tailPtr (40 + 10*18 + 11*13)) 3).take 5
       let single ← SP.eq ordinal (← SP.const 4#64)
-      SP.trapIf (← SP.and single (← neqWords initW (← arenaWordsAt one 277 5)))
+      SP.trapIf (← SP.and single (← neqWords initW (← arenaWordsAt one entryRun.segValOff 5)))
       let initial ← SP.extFromWords initW
       let residual ← SP.extAdd sum (← SP.extMul coef initial)
       SP.trapIf (← neqWords (coefW ++ (← SP.extToWords residual)) (tail.drop 10))

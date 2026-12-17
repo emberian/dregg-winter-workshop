@@ -68,6 +68,10 @@ pub const DAG_PCD_BUS_SCHEMA: u64 = 0x0044_4350_4447_4144;
 
 const PROTOCOL_RECURSIVE_FOLD: &[u8] = b"panzk-zkvm/recursive-claim-fold/v1";
 const PROTOCOL_MEGACIRCUIT_STITCH: &[u8] = b"panzk-zkvm/megacircuit-stitch/v1";
+/// The sub-transcript a fold group of several claims opens. The fixed-point verifier's
+/// `fp_group_loop` checks a group's context against Lean `FixedPointSemVmVerifier.foldGroupLabel`
+/// (`fixed_point_recursion::lean_ties`).
+pub const FOLD_GROUP_LABEL: &[u8] = b"panzk-zkvm/fold-group/v1";
 
 /// Errors produced by in-circuit recursive folding, horizontal Megacircuit stitching, or DAG PCD.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -752,8 +756,8 @@ fn record_matrix_group_fold(
     rec: &mut DuplexRecorder,
 ) -> Result<(PublicMatrixFoldProof, FoldedMatrixGroupSummary, usize, usize, Vec<(usize, usize)>, usize), DagPcdError>
 {
-    rec.reset(b"panzk-zkvm/fold-group/v1");
-    let mut shadow = BinTranscript::new(b"panzk-zkvm/fold-group/v1");
+    rec.reset(FOLD_GROUP_LABEL);
+    let mut shadow = BinTranscript::new(FOLD_GROUP_LABEL);
     let (fold_pf, folded_claim) = prove_fold_public_matrix_claims(oracle, claims, &mut shadow)?;
 
     // Mirror `bind_fold_claims` word-for-word in `rec`:
@@ -797,7 +801,7 @@ fn record_matrix_group_fold(
     let verified = dsig_slab::carried_public::fold_public_matrix_claims(
         claims,
         &fold_pf,
-        &mut BinTranscript::new(b"panzk-zkvm/fold-group/v1"),
+        &mut BinTranscript::new(FOLD_GROUP_LABEL),
     )?;
     debug_assert_eq!(verified, folded_claim);
 

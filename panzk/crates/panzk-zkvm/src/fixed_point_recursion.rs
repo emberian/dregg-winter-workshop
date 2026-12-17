@@ -91,12 +91,13 @@ impl StatementHead {
 pub const FIXED_POINT_SEMVM_VERIFIER_SEMBOOK: &[u8] =
     include_bytes!("../artifacts/sem_vm/fixed_point_semvm_verifier.sembook");
 
-/// Domain constant `"SEMFPVK1"` matching `PanZk.Zkvm.FixedPointSemVmVerifier.domFpVk`.
-pub const DOM_FP_VK: u64 = 0x314B_5650_464D_4553;
-/// Domain constant `"SEMFPST1"` matching `PanZk.Zkvm.FixedPointSemVmVerifier.domFpSettled`.
-pub const DOM_FP_SETTLED: u64 = 0x3154_5350_464D_4553;
-/// `DRGLINK/BUS/v1` schema `"FPVPBUS1"` linking reconstructed `BinPcs` opening digests to `vpBook`.
-pub const SCHEMA_FP_VP_BUS: u64 = 0x3153_5542_5056_5046;
+/// Domain constant `"SEMFPVK1"`, Lean `PanZk.Zkvm.FixedPointSemVmVerifier.domFpVk` ([`lean_ties`]).
+pub const DOM_FP_VK: u64 = u64::from_le_bytes(*b"SEMFPVK1");
+/// Domain constant `"SEMFPST1"`, Lean `PanZk.Zkvm.FixedPointSemVmVerifier.domFpSettled`.
+pub const DOM_FP_SETTLED: u64 = u64::from_le_bytes(*b"SEMFPST1");
+/// `DRGLINK/BUS/v1` schema `"FPVPBUS1"` linking reconstructed `BinPcs` opening digests to `vpBook`
+/// (Lean `schemaFpVpBus`).
+pub const SCHEMA_FP_VP_BUS: u64 = u64::from_le_bytes(*b"FPVPBUS1");
 
 fn digest48_to_words(d: &BinDigest) -> [u64; 6] {
     core::array::from_fn(|i| u64::from_le_bytes(d[8 * i..8 * i + 8].try_into().unwrap()))
@@ -1521,7 +1522,7 @@ impl ClosedFixedPointRecursiveProver {
             };
             let cs = pending.claims_for(mid);
             let (result, fold) = with_duplex_tap(|| {
-                let mut t = BinTranscript::new(b"panzk-zkvm/fold-group/v1");
+                let mut t = BinTranscript::new(crate::dag_pcd::FOLD_GROUP_LABEL);
                 let head = t.pending_len();
                 let result = prove_fold_public_matrix_claims(oracle, cs, &mut t);
                 t.align();
@@ -1536,7 +1537,7 @@ impl ClosedFixedPointRecursiveProver {
             };
             #[cfg(test)]
             {
-                let mut t = BinTranscript::new(b"panzk-zkvm/fold-group/v1");
+                let mut t = BinTranscript::new(crate::dag_pcd::FOLD_GROUP_LABEL);
                 let expected = dsig_slab::carried_public::fold_public_matrix_claims(cs, &_proof, &mut t).unwrap();
                 assert_eq!(expected, root_claim);
             }
@@ -2002,3 +2003,7 @@ mod hol_pair;
 #[cfg(test)]
 #[path = "fp_journal.rs"]
 pub(crate) mod journal;
+
+#[cfg(test)]
+#[path = "fp_lean_ties.rs"]
+pub(crate) mod lean_ties;
