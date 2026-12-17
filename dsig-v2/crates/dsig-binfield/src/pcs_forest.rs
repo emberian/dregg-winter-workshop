@@ -665,9 +665,9 @@ mod tests {
     }
 
     /// Two and four tables with one to three claims each open together, the proof survives its
-    /// wire form, and a receiver that is given another claim value, the roots in another order,
-    /// another stage-0 symbol in one table, another index-round message or another table's
-    /// siblings does not accept.
+    /// wire form, and a receiver that is given another claim value, lanes and a value moved
+    /// together, the roots in another order, another stage-0 symbol in one table, another
+    /// index-round message or another table's siblings does not accept.
     #[test]
     fn tables_open_together_and_each_part_is_checked() {
         let mut rng = SplitMix64::new(0xF0_4E57);
@@ -685,6 +685,14 @@ mod tests {
             let mut other = claims.clone();
             other[1][0].1 ^= BinExt::ONE;
             assert_eq!(check(&params, &roots, &other, &proof), Err(BinPcsError::RingSwitch));
+
+            // A claim's lanes and value moved together pass the lane check; the sum-check, which
+            // ties the lanes to the committed polynomial, refuses them.
+            let mut lanes = proof.clone();
+            let mut moved = claims.clone();
+            lanes.lane_evals[1][0][0] ^= BinExt::ONE;
+            moved[1][0].1 ^= eq_table(&moved[1][0].0[..6])[0];
+            assert_eq!(check(&params, &roots, &moved, &lanes), Err(BinPcsError::Sumcheck));
 
             let mut swapped = roots.clone();
             swapped.swap(0, 1);
