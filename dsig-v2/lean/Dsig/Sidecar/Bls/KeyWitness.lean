@@ -116,6 +116,12 @@ prover's batch witness file). -/
 def encodeAll {q : Nat} (vs : Array (Array (Fin q))) : ByteArray :=
   vs.foldl (fun b a => a.foldl (fun b x => putLE b (feBytes q) x.val) b) ByteArray.empty
 
+/-- The 1,000-key measurement batch: the 512 committee keys, then the first 488 again, every
+inclusion bit one, chained from the identity (`circuits/bls_keys_1000.wit`). -/
+def keys1000 (_ : Unit) : Option (Array (Array Fp) × Pt Fp) :=
+  let ks := sepoliaKeys.map unhex
+  chain (ks ++ ks.take 488) (List.replicate 1000 true)
+
 /-- The first eight committee keys, chained (`circuits/bls_keys_sepolia8.wit`). -/
 def sepolia8 : Option (Array (Array Fp) × Pt Fp) :=
   chain ((sepoliaKeys.take 8).map unhex) (sepoliaIncl.take 8)

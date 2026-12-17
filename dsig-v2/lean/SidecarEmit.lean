@@ -18,9 +18,10 @@ sync-committee aggregate of `Dsig.Bls12381.Vectors` (elements of 48 little-endia
 `bls_key.qcir` is the BLS12-381 key copy circuit (`Dsig.Sidecar.Bls.Key`); `bls_keys_sepolia.wit`
 the input vectors of the 512 Sepolia committee keys with their participation bits, chained from
 the identity (3584 elements of 48 bytes per copy; 88 MB, not committed: `circuits/.gitignore`),
-and `bls_keys_sepolia8.wit` its first eight copies. Before writing them the emitter checks that
-every copy satisfies the circuit and that the chain ends at the aggregate of the participants'
-keys. -/
+and `bls_keys_sepolia8.wit` its first eight copies; `bls_keys_1000.wit` (172 MB, not committed)
+the 1,000-key measurement batch (the 512 committee keys, then the first 488 again, all included).
+Before writing them the emitter checks that every copy satisfies the circuit and that each chain
+ends at the aggregate of its included keys. -/
 
 open Dsig.Sidecar
 
@@ -42,8 +43,14 @@ def blsKeys (_ : Unit) : IO (List (String × ByteArray)) := do
   let agg := (Dsig.Bls12381.Vectors.participants.mapM Dsig.Bls12381.decodeG1).map Dsig.Bls12381.aggregate
   unless agg == some S do
     throw (IO.userError "the Sepolia key chain does not end at the participants' aggregate")
+  let some (ws, T) := Bls.Key.Witness.keys1000 () | throw (IO.userError "a measurement key does not decode")
+  unless ws.size == 1000 && ws.all (checksVanish Bls.Key.circuit) do
+    throw (IO.userError "a measurement key copy does not satisfy the key circuit")
+  let ks := Dsig.Bls12381.Vectors.sepoliaKeys.map Dsig.Bls12381.Vectors.unhex
+  unless ((ks ++ ks.take 488).mapM Dsig.Bls12381.decodeG1).map Dsig.Bls12381.aggregate == some T do
+    throw (IO.userError "the measurement key chain does not end at its aggregate")
   return [("bls_key.qcir", Bls.Key.artifact), ("bls_keys_sepolia8.wit", Bls.Key.Witness.encodeAll (vs.extract 0 8)),
-    ("bls_keys_sepolia.wit", Bls.Key.Witness.encodeAll vs)]
+    ("bls_keys_sepolia.wit", Bls.Key.Witness.encodeAll vs), ("bls_keys_1000.wit", Bls.Key.Witness.encodeAll ws)]
 
 def main (args : List String) : IO UInt32 := do
   let dir := args.headD "../crates/dsig-circle-p256/circuits"
