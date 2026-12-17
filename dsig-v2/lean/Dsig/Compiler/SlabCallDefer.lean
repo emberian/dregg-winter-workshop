@@ -25,6 +25,9 @@ committed table, batched into its single opening (`Dsig.Spine.ClaimBatch.claim_b
   deferred blocks are linked into consecutive ranges of such a table, is satisfied: every theorem
   `c.Sat pubIo w → Spec pubIo` about the circuit applies unchanged.
 * `block_sat`: the same for every circuit of a block sharing one table.
+* `sat_of_calls`: the general form `dsig_slab::deferred` discharges: every call block is either
+  proved in the main proof or linked into a satisfied table of its own coprocessor (one table per
+  program: the bank step's BLAKE3 and SHA-256 blocks go to two tables), in any order of blocks.
 * `arx_tableSat`: a table of `ArxCo` slots in `Arx.Rel` is a table of `arxCo width prog`.
 -/
 
@@ -141,6 +144,25 @@ theorem block_sat (co : Coprocessor) (proj : BitVec 64 → BitVec 64) (hproj : R
     · exact deferred_sat s'.circuit s'.kept s'.deferred hc co hco proj hproj T hT first s'.pubIo s'.w
         hb hk hL
     · exact block_sat co proj hproj T hT ss (first + s.instances) hrest s' hs'
+
+/-! ## Any number of tables, blocks in any order -/
+
+/-- What discharges one call block: the main proof, or a link into a table of its own
+coprocessor whose entries are all in its relation. -/
+def BlockOk (w : Nat → BitVec 64) (b : CallBlock) : Prop :=
+  b.Sat w ∨ ∃ (proj : BitVec 64 → BitVec 64) (T : Table) (first : Nat),
+    RelProj b.co proj ∧ TableSat b.co T ∧ Linked proj T first b w
+
+/-- **A circuit is satisfied when its base is and every call block is either proved in the main
+proof or linked into a satisfied table of its coprocessor.** The main proof discharges `base.Sat`
+and the kept blocks; the link (`dsig_slab::deferred`) `Linked`; each table's proof `TableSat`
+(`arx_tableSat` for `ArxCo`); `RelProj` is a property of the coprocessor (`arx_relProj`). -/
+theorem sat_of_calls (c : Circuit) (pubIo : List (BitVec 64)) (w : Nat → BitVec 64)
+    (hbase : c.base.Sat pubIo w) (hcalls : ∀ b ∈ c.calls, BlockOk w b) : c.Sat pubIo w := by
+  refine ⟨hbase, fun b hb => ?_⟩
+  rcases hcalls b hb with h | ⟨proj, T, first, hproj, hT, hL⟩
+  · exact h
+  · exact linked_sat b.co proj hproj T hT b rfl first w hL
 
 /-! ## The `arx` table -/
 
