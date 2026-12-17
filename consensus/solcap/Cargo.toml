@@ -1,0 +1,29 @@
+[package]
+name = "solcap"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Capture a recent Solana mainnet block with its full pre-state, as the block context Svm replays"
+
+# A standalone workspace, like consensus/helius: a network client kept out of the main graph.
+[workspace]
+
+[[bin]]
+name = "solcap"
+path = "src/main.rs"
+
+[dependencies]
+blake3 = "1"
+bls12_381 = { version = "0.8", default-features = false, features = ["groups"] }
+curve25519-dalek = "4"
+bs58 = "0.5"
+ed25519-dalek = "2.2"
+serde_json = "1"
+sha2 = "0.10"
+zstd = "0.13"
+ureq = { version = "3", default-features = false, features = ["rustls", "gzip"] }
+
+[profile.dev]
+debug = 0
+incremental = false
+opt-level = 2
