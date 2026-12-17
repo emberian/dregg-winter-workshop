@@ -38,7 +38,7 @@ use crate::hidden::{
 use crate::layout::{Layout, PaddingError, ReservedLayout};
 
 const LABEL_STATEMENT: &[u8] = b"dsig-spine/zk/statement";
-const LABEL_PCS_MODE_UNIFORM: &[u8] = b"dsig-spine/zk/pcs/uniform/v1";
+pub const LABEL_PCS_MODE_UNIFORM: &[u8] = b"dsig-spine/zk/pcs/uniform/v1";
 const LABEL_ROOTS: &[u8] = b"dsig-spine/zk/roots";
 pub(crate) const LABEL_RUN: &[u8] = b"dsig-spine/zk/coprocessor";
 /// The label under which [`ZkSlabProver::commit_uniform`] rekeys the prover's generator.

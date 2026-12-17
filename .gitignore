@@ -590,6 +590,7 @@ dreggference/web/public/*.wasm
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/dag_pcd_node.sembook
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/megacircuit_shard.sembook
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/fixed_point_semvm_verifier.sembook
+/panzk/crates/panzk-zkvm/artifacts/sem_vm/fixed_point_semvm_verifier.ties
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/fp_counter_step.sembook
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/gigacircuit_sparse_ram_merge.sembook
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/gigacircuit_sparse_ram_shard.sembook

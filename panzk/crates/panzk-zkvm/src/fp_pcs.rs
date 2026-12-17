@@ -13,6 +13,10 @@ thread_local! {
     static OPENING_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// The first word of the bank digest, Lean `FixedPointSemVmVerifier.fpBankTag`
+/// (`fixed_point_recursion::lean_ties`).
+pub(crate) const BANK_TAG: u64 = u64::from_le_bytes(*b"DFPBANK2");
+
 fn digest(words: &[u64]) -> [u64; 4] {
     let bytes = words
         .iter()
@@ -102,7 +106,7 @@ pub(crate) fn prepare(
         .collect::<Vec<_>>();
     words.extend_from_slice(&ext_words(&bank.value));
     words.push(num_masks as u64);
-    let mut expected = digest(&[&[0x324b4e4142504644u64][..], &stmt, &words[end..]].concat());
+    let mut expected = digest(&[&[BANK_TAG][..], &stmt, &words[end..]].concat());
     words.extend_from_slice(&ext_words(&code.mle(&rp)));
     words.push(0);
 

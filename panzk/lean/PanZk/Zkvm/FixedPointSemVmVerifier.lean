@@ -38,7 +38,7 @@ def zkUniformLabel : String := "dsig-spine/zk/pcs/uniform/v1"
 #guard leWords zkUniformLabel ==
   [0x6970732d67697364#64, 0x63702f6b7a2f656e#64, 0x726f66696e752f73#64, 0x31762f6d#64]
 
-/-- The sub-transcript a fold group of several claims opens (Rust `dag_pcd.rs`). -/
+/-- Rust `dag_pcd::FOLD_GROUP_LABEL`, the sub-transcript a fold group of several claims opens. -/
 def foldGroupLabel : String := "panzk-zkvm/fold-group/v1"
 
 /-- How `BinTranscript::new(label)` absorbs a label: its byte length, then its little-endian words. -/
@@ -62,6 +62,13 @@ example : FpBank.entryRun.products = 1 := rfl
 def domFpVk : BitVec 64 := tagWord "SEMFPVK1"
 def domFpSettled : BitVec 64 := tagWord "SEMFPST1"
 def schemaFpVpBus : BitVec 64 := tagWord "FPVPBUS1"
+
+/-- The first word the fixed-point bank digest absorbs, before the statement and the bank header
+(`FpPcs.openingBook`; Rust `fp_pcs::BANK_TAG`). -/
+def fpBankTag : BitVec 64 := tagWord "DFPBANK2"
+
+/-- The wholly uniform rows `J` of a child's hiding plan (`pcs::uniform::MIN_UNIFORM_ROWS_128`). -/
+def planUniformRows : Nat := 16
 
 /-- Aligned 64-byte 1-block `TurboSHAKE12` sponge (`SP.hashAl` -> `AlignedLinkCo` + companion!). -/
 def ts12Al (w0 w1 w2 w3 w4 w5 w6 w7 : Nat) : SP (List Nat) := do
@@ -429,7 +436,8 @@ def fpChildPlanRowWith (opening : Option OpeningCheck) (leafMode : LeafMode := .
   let binpcsV4 ← SP.const (BitVec.ofNat 64 Dsig.Spine.BinPcsVerify.descriptorVersion)
 
   let badPlan ← orAll [
-    ← neqWords [ver, descZ, unifRows, targetTag, profId] [binpcsV4, wantCoset, ← SP.const 16#64, reqTag, reqProf],
+    ← neqWords [ver, descZ, unifRows, targetTag, profId]
+      [binpcsV4, wantCoset, ← SP.const (BitVec.ofNat 64 planUniformRows), reqTag, reqProf],
     ← SP.ltu bitVars (← SP.const 18#64), ← SP.ltu (← SP.const 40#64) bitVars,
     ← SP.ltu f0 (← SP.const 5#64), ← SP.isZero (← SP.ltu f0 wordVars),
     ← SP.isZero (← SP.ltu encTag two), ← SP.isZero (← SP.ltu z nFolds), ← SP.ltu (← SP.const 8#64) nFolds,
@@ -998,10 +1006,39 @@ def emitCounterStep (outDir : String) : IO Unit := do
     name := "fp_counter_step", hashKind := .turboShake12, rootMode := .arenaHashPtr,
     srcs := [counterStepSrc] })
 
-/-- Emit `fixed_point_semvm_verifier.sembook` to `outDir`. -/
+/-- Every constant of these books that Rust holds too, as `name value` lines of
+`fixed_point_semvm_verifier.ties`: numbers in decimal, labels as their text. The Rust test
+`fixed_point_recursion::lean_ties::lean_ties_match_rust` compares each with the Rust constant or
+computation it names, so a change on either side that the other does not follow fails there. -/
+def rustTies : List (String × String) :=
+  let n (x : Nat) := toString x
+  [ ("format_word", n Dsig.Spine.BinPcsVerify.Transcript.formatWord),
+    ("descriptor_version", n Dsig.Spine.BinPcsVerify.descriptorVersion),
+    ("protocol_zk", semVmZkProtocol),
+    ("zk_uniform_label", zkUniformLabel),
+    ("fold_group_label", foldGroupLabel),
+    ("dom_fp_vk", n domFpVk.toNat),
+    ("dom_fp_settled", n domFpSettled.toNat),
+    ("schema_fp_vp_bus", n schemaFpVpBus.toNat),
+    ("fp_bank_tag", n fpBankTag.toNat),
+    ("domain_params", n paramsDomain.toNat),
+    ("domain_statement", n stmtDomain.toNat),
+    ("domain_duplex", n Dsig.Emit.Duplex.domain.toNat),
+    ("plan_uniform_rows", n planUniformRows),
+    ("family_count", n CoprocessorFamily.count),
+    ("entry_segment", entrySegment),
+    ("entry_segment_vars", n entrySegmentVars),
+    ("entry_outer_rounds", n FpBank.entryRun.outerRounds),
+    ("entry_sends", n FpBank.entryRun.sends),
+    ("entry_products", n FpBank.entryRun.products),
+    ("entry_run_words", n FpBank.entryRun.words) ]
+
+/-- Emit `fixed_point_semvm_verifier.sembook` and its `.ties` to `outDir`. -/
 def emitFixedPointSemVmVerifierArtifacts (outDir : String) : IO Unit := do
   IO.FS.createDirAll outDir
   emitCounterStep outDir
+  IO.FS.writeFile s!"{outDir}/fixed_point_semvm_verifier.ties"
+    (String.join (rustTies.map fun (k, v) => s!"{k} {v}\n"))
   let fname := "fixed_point_semvm_verifier.sembook"
   IO.FS.writeBinFile s!"{outDir}/{fname}" (encodeSemBook fixedPointSemVmVerifierBook)
   IO.println s!"EMIT {fname}: regions={fixedPointSemVmVerifierBook.regions.length}"

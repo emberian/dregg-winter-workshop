@@ -355,6 +355,45 @@ that saving against the full bundle.
    owns each first row. The guard enforces an invariant, so relaxing the
    check alone would be the wrong abstraction.
 
+## Constants a verifier book shares with Rust
+
+A SemVM verifier book written in Lean checks a child's transcript against
+words the Rust prover also writes. A Rust change that the Lean did not
+follow refused honest children three times on 2026-12-17: the
+integer-multiplication family tag 11, the hand-copied pointer-link
+schedules, and the protocol label `zk/v11`. Before changing any Rust site
+below, change the Lean site with it. "Derived" means the Lean computes the
+word from the named source. "Ties" means Lean `FixedPointSemVmVerifier.rustTies`
+emits it into `fixed_point_semvm_verifier.ties`, and the test
+`fixed_point_recursion::lean_ties::lean_ties_match_rust` (`panzk-zkvm` lib)
+compares it with the Rust site.
+
+| Constant | Lean site | Rust site | How it is tied |
+|---|---|---|---|
+| Hiding protocol label `panzk-zkvm/sem-vm/zk/v11` | `FixedPointSemVmVerifier.semVmZkProtocol`, words by `labelWords` | `sem_vm::PROTOCOL_ZK` | derived words; ties |
+| Uniform-mode label `dsig-spine/zk/pcs/uniform/v1` | `zkUniformLabel` | `dsig_slab::zk::LABEL_PCS_MODE_UNIFORM` | derived words; ties |
+| Transcript format word `dsig/w1` | `Dsig.Spine.BinPcsVerify.Transcript.formatWord` | `dsig_binfield::transcript::FORMAT_WORD` | ties |
+| Descriptor version `binpcs/4` (`fp_child_plan_row`) | `Dsig.Spine.BinPcsVerify.descriptorVersion` | `pcs::DESCRIPTOR_VERSION` | derived; ties |
+| Fold-group label `panzk-zkvm/fold-group/v1` (`fp_group_loop`) | `foldGroupLabel` | `dag_pcd::FOLD_GROUP_LABEL` | derived words; ties |
+| Entry layout header: `"entry"`, its 11 variables | `entrySegment`, `entrySegmentVars` | `WordAndCo::segment_vars` of the emitted plain entries | derived words; ties |
+| Entry run: 10 outer rounds, 56 sends, 1 product | `FpBank.entryRun` | `WordAndCo::hidden_shape`, `transparent_row_vars` | ties, on both plain entries |
+| Entry run offsets 277, 287, 297 | `FpBank.EntryRun.segValOff`, `crossOff`, `words` | the native transcript | `fp_bank` differential reads the run at these offsets |
+| Coprocessor family bound (12) | `CoprocessorFamily.count`, length of `CoprocessorFamily.all` | `sem_vm::HIDDEN_FAMILY_COUNT`; `visit_hidden!` asserts each tag below it at compile time | ties |
+| Grammar family filter (no Twist) | `FpPcs.grammar`: below `count`, not `twist.tag` | `visit_hidden!` passes no tag 10 | derived bound; the Twist exclusion is not tied |
+| `SEMFPVK1`, `SEMFPST1`, `FPVPBUS1` | `domFpVk`, `domFpSettled`, `schemaFpVpBus` (`tagWord`) | `fixed_point_recursion::DOM_FP_VK`, `DOM_FP_SETTLED`, `SCHEMA_FP_VP_BUS` | derived from the strings on both sides; ties |
+| Bank digest tag `DFPBANK2` | `fpBankTag` | `fp_pcs::BANK_TAG` | derived; ties |
+| Sponge domains 0x2D, 0x2E, 0x30 | `SemVmQueryPhase.paramsDomain`, `stmtDomain`, `Dsig.Emit.Duplex.domain` | `sem_vm::DOMAIN_BINPCS_PARAMS`, `keccak::DOMAIN_SEM_STATEMENT`, `DOMAIN_DUPLEX` | ties |
+| Uniform rows `J = 16` | `planUniformRows` (circuit); `FixedPointSemVmSpec.uniformPlanGuard` still writes 16 | `pcs::uniform::MIN_UNIFORM_ROWS_128` | ties (circuit only) |
+| Plan bounds: bit_vars 18..40, `f0 >= 5`, 1..8 folds, pad bits < 24, rate 1..6, `q + ceil((344 + 20 f0)/11) + 2 <= 2^row_bits`, `q + 5 <= 2^pad` | `fp_child_plan_row`, `uniformPlanGuard` | `UniformPlan::check_shape`, `validate`; `Dsig.Cost.HidingPlan.checkShape`, `padOk` | not tied. Next: share the names with `Dsig.Cost.HidingPlan` and check every shipped row from 2^22 bits up in Lean |
+| Security budget: 80..256 target bits, 32 headroom bits, the 128/148 profiles, RBR `+136` | `FixedPointSecurityBudget`, `fpEntrySrc` | `BinTarget`, `BinZkProfile` tags | not tied |
+| Statement header (24 words: byte count, book 1..6, entry and arguments 9..11, outcome 19, settled 20..23) and params descriptor (`nFolds + 10` words) | `fp_child_plan_row` | `SemVmStatement` bytes, `BinPcsParams::descriptor_words` | not tied; the fixed-point recursion tests exercise them |
+| Pointer-link shared-batch word `PLSGB001` | `TransparentLinks.bind` (hex) | `pointer_link.rs`, `b"PLSGB001"` | not tied; `transparent_child` tests exercise it |
+| Keccak statements `dsig-spine/keccak`, `keccak-in-place` | `TransparentHash` (strings) | `dsig_slab::keccak::STATEMENT`, `keccak_in_place::STATEMENT` | strings on both sides, not tied |
+
+A sequential parent accepts only `PROTOCOL_ZK` as its child's label, not
+`zk-oblivious` or `zk-compact`. The child recorder refuses a small-table
+child, whose reduced fibers it does not replay.
+
 ## Does the faster payment encoder transfer to SemVM?
 
 On December 15 we alternated the pre-change test executable with a new

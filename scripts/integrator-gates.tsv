@@ -315,3 +315,5 @@ memtable	dsig-slab	lib	-	mem_table::tests::	light	-	-
 leanverifier	dsig-slab	lib	-	claim_batch_lean::tests::	light	-	-
 circuit-ir-bench	panzk-zkvm	test:checked_lanes	-	sixteen_masked_lanes	light	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--nocapture
 circuit-ir-bench	panzk-zkvm	test:class_lanes	-	sixteen_escrow_lanes	light	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--nocapture
+semvm-consts	panzk-zkvm	lib	-	lean_ties_match_rust	light	-	-
+semvm-consts	panzk-zkvm	lib	-	entry_product_matches_native_sparse_bank	light	-	-

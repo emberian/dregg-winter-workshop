@@ -5,6 +5,7 @@
 //! compare the same equations against actual child WordClaims. Remaining
 //! coprocessor residuals are removed by the host for this differential.
 
+use crate::fixed_point_recursion::lean_ties::tie;
 use crate::sem_vm::{SemOutcome, SemVmProgram};
 use crate::simd_jit::CompiledWordWitness;
 use dsig_binfield::{BinExt, BinTranscript, GF2_64, pcs::WordClaim, zk_masks::SparseQuery};
@@ -56,7 +57,7 @@ fn entry_product_matches_native_sparse_bank() {
             words: &words,
         };
         let shape = co.hidden_shape(&layout);
-        assert_eq!((shape.sends, shape.products), (56, 1));
+        assert_eq!((shape.sends, shape.products), (tie("entry_sends"), tie("entry_products")));
         let mut rng = XofRng::from_seed([9; 32]);
         let pads: Vec<_> = (0..shape.slots())
             .map(|_| BinExt(core::array::from_fn(|_| GF2_64(rng.next_u64()))))
@@ -181,7 +182,7 @@ fn check_view(
     let n = rhos.len();
     let ordinal = queries.len() - 1;
     let batch_query = &queries[ordinal];
-    let mut arena = tape.absorbed[start..start + 297].to_vec();
+    let mut arena = tape.absorbed[start..start + tie("entry_run_words")].to_vec();
     arena.push(0);
     let seal = tape.squeezed[25];
     arena.extend_from_slice(&seal[..5]);
