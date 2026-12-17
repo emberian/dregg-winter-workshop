@@ -12,7 +12,6 @@ use panzk_zkvm::{
 use std::{fs, path::Path};
 
 const OWNER: u64 = 1;
-const HOLDER: u64 = 5;
 const EXPIRY: u64 = 20;
 type Host = BushelHost<Mldsa44Keyring, Closed>;
 
@@ -37,7 +36,7 @@ fn public_service(
 ) -> (Host, FinishRight) {
     let mut keys = Mldsa44Keyring::new();
     keys.enroll(OWNER, owner);
-    keys.enroll(HOLDER, holder_key);
+    let holder = keys.enroll_key(holder_key).unwrap();
     let meta = super::meta();
     let mut host = BushelHost::new(
         keys,
@@ -53,14 +52,13 @@ fn public_service(
         holder: OWNER,
         cap: 0,
         ops_mask: 0,
-        ..AuthGrant::own(HOLDER)
+        ..AuthGrant::own(holder)
     };
     assert!(host.install_cap_genesis(
         CapTable::genesis(&[(OWNER, 0, AuthGrant::own(OWNER)), (OWNER, 1, route)]).unwrap()
     ));
     let right = FinishRight {
         owner: OWNER,
-        holder: HOLDER,
         holder_key,
         slot: 3,
         host_id: kernel,
@@ -72,7 +70,7 @@ fn public_service(
 fn grant(r: &FinishRight, ops_mask: u64) -> CapTurn {
     let child = AuthGrant {
         root: r.owner,
-        holder: r.holder,
+        holder: r.holder(),
         scope: GrantScope::Object(r.target.0, r.target.1),
         offset: 0,
         cap: 0,

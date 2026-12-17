@@ -20,6 +20,7 @@ use panzk_zkvm::{
     },
     spined::{Mldsa44Keyring, MLDSA44_AUTH_CONTEXT},
 };
+use dregg_authmesh::PrincipalGenesis;
 use std::{fs::File, path::Path};
 
 type Id = [u8; 32];
@@ -28,37 +29,42 @@ type Signature = [u8; MLDSA44_SIG_LEN];
 
 /// Use a dedicated nonfinancial object for each admission.
 pub const FINISH: u32 = 63;
-const OWNER_DOMAIN: &[u8] = b"personal/finish-mandate/v1";
+const OWNER_DOMAIN: &[u8] = b"personal/finish-mandate/v2";
 
 /// The holder key must be authenticated before the owner signs. Slot
 /// identity, including all ancestors, is captured by the owner signature.
+/// The holder is the Authmesh principal of `holder_key`
+/// ([`PrincipalGenesis::of_key`]), so the right names no index of its own.
 #[derive(Clone)]
 pub struct FinishRight {
     pub host_id: HostId,
     pub owner: PrincipalId,
-    pub holder: PrincipalId,
     pub holder_key: PublicKey,
     pub slot: u32,
     pub target: Target,
 }
 
 impl FinishRight {
+    /// The principal that holds this right: the one `holder_key` names.
+    pub fn holder(&self) -> PrincipalId {
+        PrincipalGenesis::of_key(&self.holder_key).id()
+    }
+
     fn mandate<F: FloorChecker>(
         &self,
         grants: &BushelHost<Mldsa44Keyring, F>,
         now: u64,
         approval: Id,
     ) -> Result<Id, String> {
-        if grants.host_id() != &self.host_id || self.owner == self.holder {
+        let holder = self.holder();
+        if grants.host_id() != &self.host_id || self.owner == holder {
             return Err("wrong finish host or principal".into());
         }
         let caps = grants.caps();
-        let slot = caps
-            .slot(self.holder, self.slot)
-            .ok_or("finish right missing")?;
+        let slot = caps.slot(holder, self.slot).ok_or("finish right missing")?;
         // A nonfinancial right: no budget slice. Whether it lets the holder
         // finish on the target for the owner now is Authmesh's decision.
-        if slot.grant.holder != self.holder || slot.grant.offset != 0 || slot.grant.cap != 0 {
+        if slot.grant.holder != holder || slot.grant.offset != 0 || slot.grant.cap != 0 {
             return Err("invalid finish right".into());
         }
         let acts_for = AuthCtx::of_grant(slot.grant.clone(), self.target, now)
@@ -70,7 +76,6 @@ impl FinishRight {
             OWNER_DOMAIN,
             &self.host_id,
             &self.owner.to_le_bytes(),
-            &self.holder.to_le_bytes(),
             &sha256(&[&self.holder_key]),
             &self.slot.to_le_bytes(),
             &self.target.0.to_le_bytes(),
@@ -199,11 +204,7 @@ impl<'a> FinishGate<'a> {
             &self.policy.owner,
             mandate,
         )?;
-        if !mldsa44_verify(&right.holder_key, &message, MLDSA44_AUTH_CONTEXT, reply)
-            || !grants
-                .authenticator_mut()
-                .verify(right.holder, &message, reply)
-        {
+        if !mldsa44_verify(&right.holder_key, &message, MLDSA44_AUTH_CONTEXT, reply) {
             return Err("unauthorized finish request".into());
         }
         if self
