@@ -2,101 +2,74 @@
 
 16 December 2026 · personal · private persvati · local Anvil
 
-## Decision
+## What the holder can keep
 
-Use a FAEST adaptor experiment to study **who can recover a selected
-release**. The existing ETH inference worker chose one cumulative voucher
-and signed one collection transaction. Its normal exit can already be
-submitted by a keyless collector. The adaptor pilot places those two
-exact files behind a private 16-byte recovery seed and a public completion.
-An order and the worker's Ed448 certificate select the one
-completion that counts. This does not adjudicate whether encrypted
-inference was delivered and does not change the contract's payment rule.
+A claim has two audiences. A new auditor must see the public completion
+and the evidence that selected it. A holder who already trusts the
+successful audit can retain much less. [FaestRelease](../../hfhss/lean/Hfhss/FaestRelease.lean)
+proves that projecting an approved completion preserves opening for every
+seed, up to a hash collision. It also exhibits the problem with erasing
+the online proof before audit. The result assumes the verifier, extractor
+and authenticated checkpoint. It gives no size lower bound.
 
-The experiment is in [adaptor/transfer.py](faest/adaptor/transfer.py) and
-[adaptor/lease.rs](faest/adaptor/lease.rs). The latter builds against
-[zama-ai/adaptor-faest](https://github.com/zama-ai/adaptor-faest) at
-`98c53a75e0f544f7008a200c9fef98d65862bd4a`. It includes upstream
-modules unchanged to encode their private fields, then runs a small
-binary command interface. It is research code. Serialized fields are
-hard coded to this upstream revision and profile.
+The [Rust implementation](../../dreggference/research/faest/release.rs)
+compares a full opening with a fresh process opening just the retained
+projection. In the native [buyer departure test](conditional-projection.md)
+a worker selected a four-tick claim and died before broadcast. The fixture
+sealed its actual 902-byte voucher and transaction package. After full
+verification it dropped the public archive. The relay received the exact
+reopened bytes, refused another contract-valid voucher and paid once.
+This test uses an ephemeral custodian identity and a random order label
+paired with the package digest. The relay independently pins the chosen
+transaction hash. The ETH contract never verifies FAEST.
 
-### Observed run
-
-The native buyer performed 96 encrypted R1 Everyday80 projections
-against the pinned Ternary-Bonsai 2B model. It verified the result
-`[11751, 13]` and issued four cumulative vouchers. The worker selected
-one transaction and died before broadcasting. A `seal` process read
-its 108-byte voucher and 801-byte claim, then created the presignature
-and ciphertext before the operator directory disappeared.
-
-A later `complete` process had only the pending assignment. The
-`audit` process had the public order, 57-byte worker identity from the offer and
-release bytes. The `open` process additionally held the 16-byte seed.
-It recovered the exact 909-byte package, and the ordinary keyless relay
-settled four ticks once. A second relay sent nothing.
-
-| Retained item | Size | Who used it |
+| Input | Bytes | Required by |
 | --- | ---: | --- |
-| Order, channel and selected transaction hash | 64 B | Auditor and holder |
-| Worker Ed448 public key retained from the offer | 57 B | Auditor and holder |
-| Recovery seed | 16 B | Holder |
-| Public release including worker certificate, FAEST completion and ciphertext | 13,015 B | Auditor and holder |
+| Order label and payload SHA-256 | 64 | Both readers |
+| Custodian Ed448 key and selection signature | 57 + 114 | Full audit |
+| Adaptor verification key and completion | 32 + 11,912 | Full audit |
+| Sealed package including authentication tag | 918 | Both readers |
+| Projected header | 224 | Returning holder after audit |
+| Independently retained checkpoint digest | 32 | Returning holder after audit |
+| Private recovery seed | 16 | Either opening |
 
-The 16-byte seed alone is insufficient. The holder also needs the
-order and identity pins, release bytes and a matching verifier
-for this run. The original buyer result was verified **before**
-worker departure. This is collection after payment authorization, rather
-than a solution to buyer withholding.
+The compact object was 1,142 bytes before the order, trusted checkpoint
+and private seed. The holder cannot use it to convince a new auditor.
+If the checkpoint comes from the same untrusted source as the capsule,
+replacement of both defeats that check. A second valid completion under
+the same message and AES instance failed selection. A damaged certificate
+failed compaction. Changed seed or retained evidence failed opening.
+A separate Rust test verifies a valid completion and rejects ciphertext
+sealed under an unrelated key. Recovering a witness alone does not establish
+what service the buyer received.
 
-The control generated two distinct, valid adaptor completions on the
-same message and AES instance. Either works with its own descriptor,
-seed and ciphertext. The worker's signed descriptor selected one.
-An unrelated self-consistent descriptor failed authentication against
-the offer's retained worker identity. The local fixture did not
-authenticate that offer against a separate registry. Wrong order, owner, descriptor,
-ciphertext, seed and contract-valid earlier voucher all failed before a
-second broadcast. A completion with a valid AES witness and ciphertext
-sealed under an unrelated key passed FAEST verification, then failed
-decryption. Application binding remains essential.
+## Reproduce on the workshop host
 
-## Persvati evidence and commands
-
-The host was an AMD Ryzen AI 9 HX PRO 370. The shared swarm slice was
-limited to 41 GiB. We used `swarm-build`, two build jobs and CPU
-affinity 4,5. The local Rust source and Cargo dependencies were fetched
-after Ember explicitly authorized this. No project deployment changed.
+The optional fixture builds outside the root workspace because it includes
+private codecs from an experimental upstream. The Cargo integration test
+in the root workspace consumes the resulting binary when
+`DWW_FAEST_RELEASE` is set. Use a fresh directory for the upstream clone.
 
 ```sh
-git clone https://github.com/zama-ai/adaptor-faest.git
-cd adaptor-faest
-git checkout 98c53a75e0f544f7008a200c9fef98d65862bd4a
-cp PATH_TO_WORKSHOP/docs/notes/faest/adaptor/lease.rs src/bin/lease.rs
-RUSTFLAGS="-C target-cpu=native" swarm-build taskset -c 4,5 \
-  cargo test --locked --release -j2 --lib
-RUSTFLAGS="-C target-cpu=native" swarm-build taskset -c 4,5 \
-  cargo build --locked --release -j2 --bin lease
-swarm-build taskset -c 4 ./target/release/lease bench \
-  > PATH_TO_PRIVATE_OUTPUT/persvati.csv
+(cd hfhss/lean && swarm-build taskset -c 14,15 lake build Hfhss.FaestRelease)
+(
+  cd dreggference/research/faest
+  git clone https://github.com/zama-ai/adaptor-faest.git adaptor-faest
+  git -C adaptor-faest checkout 98c53a75e0f544f7008a200c9fef98d65862bd4a
+  swarm-build taskset -c 14,15 cargo test --locked --release -j2
+  swarm-build taskset -c 14,15 cargo build --locked --release -j2 --bin lease
+)
+export DWW_FAEST_RELEASE="$PWD/dreggference/research/faest/target/release/lease"
 ```
 
-The upstream suite passed 28 tests. Fifty timed fresh runs after five
-warmups gave the following medians from [the raw CSV](faest/adaptor/persvati.csv).
-These are standalone crypto calls in microseconds. The original source
-benchmark reported different hardware and build conditions.
+All 19 Rust tests passed. For historical context, fifty fresh primitive
+runs after five warmups on persvati gave the following medians from
+[the original CSV](faest/adaptor/persvati.csv). The measurements exclude
+the application, process startup, proof of payment and chain reads.
 
-| Presign | Verify presignature | Adapt | Verify | Extract |
+| Presign µs | Verify presignature µs | Adapt µs | Verify µs | Extract µs |
 | ---: | ---: | ---: | ---: | ---: |
 | 3,329.5 | 2,934 | 1,894 | 3,274.5 | 1,292.5 |
-
-The full test used the cached native buyer and Vulkan worker with
-`scripts/check-activity-buyer --faest PATH_TO_BUILT_LEASE --cold-trials 100`.
-Its 100 independent cold auditor processes took 60.15 ms median,
-65.69 ms p95, 69.36 ms maximum. The cold holder processes took
-64.03 ms median, 67.93 ms p95, 70.08 ms maximum. These include
-Python startup, FAEST verification, extraction and the AES-SIV
-opening. One complete model, contract and recovery run took 27.11 s,
-under shared host load.
 
 ## What the proofs require
 
@@ -111,14 +84,14 @@ is the current NIST round-three submission. Do not silently mix
 transcripts or treat a bound for base signatures as a bound for this
 application.
 
-The present worker certificate is Ed448. It authenticates the
+The fixture's custodian certificate is Ed448. It authenticates the
 descriptor in this local fixture, while the FAEST completion controls
 recovery of the payload. A quantum-resistant application needs a
 quantum-resistant selection anchor and transport identity as well.
 The winter workshop can replace this format between experiments.
 No compatibility with an earlier experiment is required. Within one
 run, recovery still depends on retaining its private seed, public
-completion and original order pins until the run finishes.
+completion and original order pins until audit. After audit the returning holder can use the smaller retained set above.
 
 ## Other grounded uses
 
@@ -157,15 +130,3 @@ An [X announcement](https://x.com/jedisct1/status/2132409099421680011)
 points to [libfaest v3](https://github.com/jedisct1/libfaest).
 The X text was available only through indexed snippets. No substantial
 public discussion of the Abe adaptor itself surfaced in our searches.
-
-## Next test that changes the decision
-
-Complete a conditional exchange on **one real encrypted projection**
-with a funded mandate issued before the request. The public evidence
-must bind the exact query, model, session, predecessor and deadline.
-The holder must recover a usable answer after the buyer process dies.
-The worker must remain unable to replace the request or select an
-earlier voucher while the decision is pending. Use the existing
-incorrect-answer injection and an alternate valid query as controls.
-Measure custody and retained bytes as well as proof time. The pilot
-above does not supply that mandate or those guarantees.
