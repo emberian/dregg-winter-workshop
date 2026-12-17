@@ -1,12 +1,13 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import Dreggference.Evm.ExitP
+import Dreggference.Evm.Zku1SemVmVerifier
 
-/-! `emit-pool5`: write the programs of one S03 deployment and its `schedule.json` for
-`pool5-plan`, using the linkers Lake compiled and checked.
+/-! `emit-pool5`: write the Lean-authored programs of one Ethereum deployment and its
+`schedule.json` for `eth-deploy`, using the linkers Lake compiled and checked.
 
-* `s03 CHAIN DEPLOYER NONCE DIR`: atomic S03 on `CHAIN`.
-* `exitp CHAIN DEPLOYER NONCE DIR [GRAPH]`: atomic S03 with the ExitP router and modules.
-* `s03-sepolia DIR`: the published Sepolia deployment (deferred root publication).
+* `exitp CHAIN DEPLOYER NONCE DIR [GRAPH]`: atomic S03 with the ExitP router and modules, and
+  the P12 kernel (`Zku1.zku1Prog`) the inference escrow calls.
+* `s03 CHAIN DEPLOYER NONCE DIR`: atomic S03 alone, for the local measurement harness.
 
 The S03 ordinary tape is compiled in Lean (`P3OrdinaryTape`). The default ExitP graph is read
 from this Lake project, found from the executable's own path (`.lake/build/bin/emit-pool5`). -/
@@ -55,10 +56,7 @@ def main : List String → IO Unit
       | [] => pure ((← project) / "Dreggference" / "Evm" / "ExitP.json")
       | [g] => pure (System.FilePath.mk g)
       | _ => throw (IO.userError "expected at most one ExitP graph")
-    emit dir (ExitP.linkAt c d n (← IO.FS.readBinFile graph))
+    emit dir ((· ++ [("p12", Zku1.zku1Prog)]) <$> ExitP.linkAt c d n (← IO.FS.readBinFile graph))
       (P3LocalLink.schedule c d n true true)
-  | ["s03-sepolia", dir] => do
-    emit dir P3LocalLink.linkSepolia
-      P3LocalLink.sepoliaSchedule
   | _ => throw (IO.userError
-      "expected s03 CHAIN DEPLOYER NONCE DIR, exitp CHAIN DEPLOYER NONCE DIR [GRAPH] or s03-sepolia DIR")
+      "expected exitp CHAIN DEPLOYER NONCE DIR [GRAPH] or s03 CHAIN DEPLOYER NONCE DIR")

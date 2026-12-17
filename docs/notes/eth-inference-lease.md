@@ -125,17 +125,12 @@ gas above about 0.00984 gwei per gas consumes more than the worker earns.
 Allow for testnet subsidies and keep the service cap separate from
 network fees.
 
-The [deployment helper](../../dreggference/crates/dreggference-lease/src/driver/deployment.rs)
-prepares two unsigned creation transactions. It deploys both on an isolated
-Anvil as the deployer to record exact nonces and runtime hashes. A separate
-read-only command rebuilds the plan, checks the escrow creation transaction,
-both runtimes and the five immutable fields at the receipt block, and writes
-the deployment record. For the Sepolia escrow below it reproduces
-[the served record](../../dreggference/web/public/inference-deployment.json)
-byte for byte. No command broadcasts a public transaction.
-
-```sh
-lease() { cargo run --locked -p dreggference-lease --bin dreggference-lease -- deployment "$@"; }
-lease plan 11155111 "$DEPLOYER" "$FIRST_NONCE" "$WORKER" 1000000000000 "$DIR/plan.json"
-lease verify "$DIR/plan.json" "$RPC" "$ESCROW_DEPLOYMENT_TX" "$DIR/inference-deployment.json"
-```
+The P12 kernel and the escrow are the last two CREATEs of the one Ethereum
+plan (`eth-deploy plan`, [deployment.rs](../../dreggference/crates/dreggference-p3/src/deployment.rs)):
+the kernel is emitted from the current Lean with the payment programs, the
+escrow is compiled with solc 0.8.30 for the worker, its owner root and the
+price given to the planner and the model the service pins name. The plan is
+rehearsed on a private Anvil with the target chain id, which fixes the escrow
+runtime hash. `eth-deploy verify` checks the escrow creation transaction, both
+runtimes and the five immutable fields at the receipt block and writes
+`inference-deployment.json`. See the [runbook](fi-operations.md#sepolia-redeploy).

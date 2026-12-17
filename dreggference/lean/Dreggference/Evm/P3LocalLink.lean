@@ -17,9 +17,7 @@ The first eleven programs use CREATE nonces `first` to `first + 10`. The
 bootstrap at the next nonce deploys the vault at its own nonce 1. Its
 initialization arguments come from the deployment planner, so emit the bare
 vault program here. `linkAtomic chain deployer first` is the atomic schedule
-for any chain, deployer and first nonce. `linkSepolia` is the published Sepolia
-schedule: deployer `0xcffa…5500` from nonce 4 with the deferred-publication
-router on chain 11155111. The ordinary wiring book and its plan are
+for any chain, deployer and first nonce. The ordinary wiring book and its plan are
 `P3OrdinaryTape.tape` and `P3OrdinaryTape.plan`, compiled from the S03 graph.
 -/
 namespace Dreggference.Evm.P3LocalLink
@@ -31,7 +29,6 @@ def create (sender nonce : Nat) : Nat :=
   let tag := if nonce = 0 then 0x80 else nonce
   (keccak256Word ([0xd6, 0x94] ++ natToBytesBE 20 sender ++ [UInt8.ofNat tag])).toNat % (2^160)
 
-def sepoliaDeployer := 0xcffa81f7541bb9c92eea5074bbb858bbc0fc5500
 def vk := 0xa949cc51fc1c0e76ccf0689afffb378e29235c07e49bd3fe7c80e4d1b6028d45
 
 def linkAt (deployer first : Nat) (router : NativePayment.Links → EvmProg) :
@@ -70,14 +67,11 @@ def linkAtomic (chain deployer first : Nat) :
   checkChain chain
   linkAt deployer first (NativePayment.atomicDelivery chain)
 
-/-- The published Sepolia schedule, reproduced for its deployment record. -/
-def linkSepolia := linkAt sepoliaDeployer 4 (NativePayment.deferredDelivery 11155111)
-
 def hex (bytes : List UInt8) : String :=
   let d := "0123456789abcdef".toList
   "0x" ++ String.ofList (bytes.flatMap fun b => [d[b.toNat / 16]!, d[b.toNat % 16]!])
 
-/-- What `pool5-plan` needs besides the programs: the chain, the deployer and its first nonce,
+/-- What `eth-deploy` needs besides the programs: the chain, the deployer and its first nonce,
     whether every delivery publishes the root, whether the ExitP modules follow, and the S03
     key the router and AIR are linked to. -/
 def schedule (chain deployer first : Nat) (atomic exitP : Bool) : Lean.Json :=
@@ -100,8 +94,5 @@ def write (dir : System.FilePath) (linked : List (String × EvmProg)) (plan : Le
     IO.FS.writeBinFile (dir / (name ++ ".bin")) init
     IO.println s!"{name}: {runtime.size} bytes"
   IO.FS.writeFile (dir / "schedule.json") (plan.pretty ++ "\n")
-
-/-- The schedule of `linkSepolia`. -/
-def sepoliaSchedule := schedule 11155111 sepoliaDeployer 4 false false
 
 end Dreggference.Evm.P3LocalLink

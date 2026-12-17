@@ -25,7 +25,7 @@ contract PaymentBootstrap {
     }
 
     constructor(Plan memory p, bytes memory init) {
-        require(block.chainid == p.chainId && (p.chainId == 31337 || p.chainId == 11155111));
+        require(block.chainid == p.chainId);
         for (uint256 i; i < p.dependencies.length; ++i) {
             address target = p.dependencies[i];
             require(target.code.length != 0 && target.codehash == p.hashes[i]);
