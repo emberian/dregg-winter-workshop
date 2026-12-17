@@ -250,15 +250,44 @@ def zent (s : F) (eb : Nat → F) (V : Nat → GF2_64) (l : Nat) : List (Nat × 
 def bitSum (V : Nat → GF2_64) (σ : Nat) (C : Nat → Nat → F) : F :=
   sumTo (fun g => sumTo (fun b => if (V (g + 256 * σ)).val.testBit b then C g b else zero) 64) 256
 
+/-- `Σ_g (Λ₀ g + Λ₁ g)` over the blocks whose two shares differ: on a block
+whose shares agree the two terms are equal and cancel. -/
+def bitSumDiff (V : Nat → GF2_64) (C : Nat → Nat → F) : F :=
+  sumTo (fun g => if V g = V (g + 256) then zero else
+    add (sumTo (fun b => if (V g).val.testBit b then C g b else zero) 64)
+      (sumTo (fun b => if (V (g + 256)).val.testBit b then C g b else zero) 64)) 256
+
+/-- **One share's pass where the shares agree**: `(1 + s) Λ₀ + s Λ₁ =
+Λ₀ + s Σ_{g : V g ≠ V(g + 256)} (Λ₀ g + Λ₁ g)`. -/
+theorem bitSum_share (s : F) (V : Nat → GF2_64) (C : Nat → Nat → F) :
+    add (mul (add one s) (bitSum V 0 C)) (mul s (bitSum V 1 C)) =
+      add (bitSum V 0 C) (mul s (bitSumDiff V C)) := by
+  have e : bitSumDiff V C = add (bitSum V 0 C) (bitSum V 1 C) := by
+    unfold bitSumDiff bitSum
+    rw [← sumTo_add]
+    apply sumTo_congr
+    intro g _
+    simp only [Nat.mul_zero, Nat.add_zero, Nat.mul_one]
+    split
+    · rename_i h
+      simp only [← h]
+      exact (two _).symm
+    · rfl
+  rw [e]
+  generalize bitSum V 0 C = A
+  generalize bitSum V 1 C = B
+  rw [right_distrib, LawfulCommRing.one_mul, left_distrib, add_assoc]
+
 /-- **Lane `l`'s 43 wiring fields, computed as the screen does.** `coefT g b`
 holds the twelve bit-round fields of the single entry `(b + 64 (l + 256 g), 1)`,
-`eb` the equality table of the six bit coins. -/
+`eb` the equality table of the six bit coins. The second share is read only on
+blocks where it differs from the first (`bitSum_share`). -/
 def fastLane (w : Nat → F) (as : List (Nat → F)) (v : List F) (coefT : Nat → Nat → List F)
     (eb : Nat → F) (V : Nat → GF2_64) (l : Nat) : List F :=
   let s := v.headD zero
   let f0 := bitSum V 0 fun g b => w (b + 64 * (l + 256 * g))
-  let bitsK := fun k => add (mul (add one s) (bitSum V 0 fun g b => (coefT g b).getD k zero))
-    (mul s (bitSum V 1 fun g b => (coefT g b).getD k zero))
+  let bitsK := fun k => add (bitSum V 0 fun g b => (coefT g b).getD k zero)
+    (mul s (bitSumDiff V fun g b => (coefT g b).getD k zero))
   f0 :: ((List.range 12).map bitsK ++ sparseFields (as.drop 6) (zent s eb V l) (v.tail.drop 6))
 
 private theorem getD_range_map_append (f : Nat → F) (ys : List F) (k : Nat) :
@@ -396,7 +425,7 @@ theorem fastLane_eq (w : Nat → F) (v : List F) (hv : v.length = 23) (coefT : N
           simp only []
           rw [hc g b hg hb]
           rfl
-      rw [e 0, e 1]
+      rw [e 0, e 1, bitSum_share]
     · rw [ite_eq_right (by omega), ite_eq_right h, show k - 2 * 6 = k - 12 by omega]
       show _ = fld ((tables w ts).drop 6) (zent s eb V l) (ts.drop 6) (k - 12)
       rw [tables_drop]
@@ -528,4 +557,4 @@ end Dreggference.Evm.P3HidingFast
 
 open Dreggference.Evm.P3HidingFast in
 #assert_std_axioms fld_append fld_scale fld_flatMap fld_split fld_sem foldAll_sum bits_fld dot_lane
-  fold_lane fastLane_eq word_bits genT_cells ofCells_sumTo genWire_raw pack43_fast
+  fold_lane bitSum_share fastLane_eq word_bits genT_cells ofCells_sumTo genWire_raw pack43_fast
