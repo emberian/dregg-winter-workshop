@@ -14,7 +14,14 @@ The proof composes three facts. `runBook_sound`: every status-0 run of `run_root
 `rootC Hr bodyC Tables` (the call book's regions carried into the run book with `rsc_transfer`,
 the two run regions from `step_satisfies` and `root_satisfies`, the anchors giving the tables).
 `foldRoots_pins`: the settled root fixes the calls' roots in order. `holds_of_facts`: each call
-whose root is the one its verifier data recomputes has a witness of `Holds`. -/
+whose root is the one its verifier data recomputes has a witness of `Holds`. The book's anchor
+gate is a theorem (`runBook_anchors`), so nothing about the book itself is assumed.
+
+`run_carried`: under the same hypotheses, every carry of the transcript carries the answer: the
+later call's hole holds the text of the earlier call's committed answer as its response records
+give it (`CarriedText`), or one of the same two hashes breaks. A committed hole and a committed
+reveal are committed under 32-byte salts (`HoleAgrees`), so two openings of one commitment with
+different texts are a `TurboSHAKE256` collision (`sealed_carried`). -/
 
 namespace PanZk.WitnessedCall.Run
 
@@ -94,6 +101,12 @@ theorem runBook_regions : ∀ src ∈ runBook.srcs, RegionSatisfiesContract runB
         rcases hp with rfl | rfl <;> decide)
       anchors_tables rfl rfl
 
+/-- **The run book passes the anchor gate at `run_root`**, decided over its regions' facts
+(`SemBookFacts.checkBookAnchors_eq_facts`), which compile no region. -/
+theorem runBook_anchors : checkBookAnchors runBook 43 = true := by
+  rw [PanZk.Zkvm.SemBookFacts.checkBookAnchors_eq_facts]
+  decide +kernel
+
 /-- **Soundness of the run book.** On any heap, every run of the entry `run_root` that ends with
 status `0`, over the relation `trace_sound_real` exports, satisfies `rootC Hr bodyC Tables`: the
 two automata's tables are in the arena, and the run's `n` calls (its `arg1`) each ran `call_body`
@@ -102,13 +115,12 @@ record holds the fold of their roots from the starting words.
 
 Who discharges the hypotheses: `hsem`, `SemVmLinkChecks.trace_sound_real` for an accepted proof of
 `runBook`; `hentry`, `hok`, the statement's entry region and outcome
-(`witnessed_call::run::check_run_statement`); `hanch`, `emitRunBook`'s evaluation of the anchor
-check (`SemBookFacts.anchors_of_facts` is to decide it as a theorem). -/
-theorem runBook_sound (hanch : checkBookAnchors runBook 43 = true) (mem : Heap) (rec : SRec)
+(`witnessed_call::run::check_run_statement`). The anchor gate is `runBook_anchors`. -/
+theorem runBook_sound (mem : Heap) (rec : SRec)
     (hsem : BookSem runBook mem realSponge rec) (hentry : rec.region = BitVec.ofNat 64 43)
     (hok : rec.status = 0#64) :
     rootC Hr bodyC Tables mem rec.arg0 rec.arg1 rec.carry rec.ret :=
-  prove_sembook_sound runBook 43 hanch realSponge runContracts runBook_regions mem rec hsem hentry hok
+  prove_sembook_sound runBook 43 runBook_anchors realSponge runContracts runBook_regions mem rec hsem hentry hok
 
 /-! ## 2. The settled root the verifier recomputes -/
 
@@ -212,11 +224,9 @@ Who discharges the hypotheses:
   `hok`, `hn`, `hroot` (`run::check_run_statement`, which recomputes `runRoot` as
   `run::run_settled_root` over `call_settled_root` of each call); `hlen`, one data item a call;
 * the proof system: `hsem` over `realSponge`, `SemVmLinkChecks.trace_sound_real` for an accepted
-  proof of `runBook` (`prove_sembook_sound`'s premise);
-* still a hypothesis: `hanch`, the anchor check of `runBook` at 43, which `emitRunBook` evaluates
-  before it writes the book and which `SemBookFacts.anchors_of_facts` is to decide as a theorem. -/
-theorem run_sealed (hanch : checkBookAnchors runBook 43 = true)
-    (t : Transcript) (ds : List CallCheck) (hlen : ds.length = t.calls.length)
+  proof of `runBook` (`prove_sembook_sound`'s premise; the book's anchor gate is the theorem
+  `runBook_anchors`). -/
+theorem run_sealed (t : Transcript) (ds : List CallCheck) (hlen : ds.length = t.calls.length)
     (hd : ∀ (j : Nat) (c : CallRecord) (d : CallCheck), t.calls[j]? = some c → ds[j]? = some d → d.Ok c.inst)
     (hchain : t.Chained) (hcarry : ∀ k ∈ t.carries, CarryOk t.calls k)
     (mem : Heap) (rec : SRec) (hsem : BookSem runBook mem realSponge rec)
@@ -228,7 +238,7 @@ theorem run_sealed (hanch : checkBookAnchors runBook 43 = true)
   by_cases hvc : VcCollision
   · exact Or.inr (Or.inr hvc)
   refine Or.inl ?_
-  obtain ⟨htab, roots, hrl, hcalls, hfold⟩ := runBook_sound hanch mem rec hsem hentry hok
+  obtain ⟨htab, roots, hrl, hcalls, hfold⟩ := runBook_sound mem rec hsem hentry hok
   have hn' : rec.arg1.toNat = t.calls.length := by
     rw [hn, BitVec.toNat_ofNat, Nat.mod_eq_of_lt hchain.2.2.1]
   have hfold' : foldRoots Hr (startWords mem rec.arg0) roots = foldRoots Hr (leWords4 t.id) (callRoots t.calls ds) :=
@@ -254,7 +264,67 @@ theorem run_sealed (hanch : checkBookAnchors runBook 43 = true)
     · exact absurd h hvc)
   exact ⟨ws, hchain, hwl, hws, hcarry⟩
 
+/-! ## 5. Carried answers -/
+
+/-- Under the real primitives, two different committed messages with one value commitment are a
+`TurboSHAKE256` collision. -/
+theorem vcCollision_of (s₁ v₁ s₂ v₂ : Bytes) (hne : toU8 (s₁ ++ v₁) ≠ toU8 (s₂ ++ v₂))
+    (h : realPrimitives.valueCommit s₁ v₁ = realPrimitives.valueCommit s₂ v₂) : VcCollision := by
+  have h' : ofU8 (Dsig.Emit.turboShake256List (toU8 (s₁ ++ v₁)) 0x2A 32) =
+      ofU8 (Dsig.Emit.turboShake256List (toU8 (s₂ ++ v₂)) 0x2A 32) := h
+  exact ⟨_, _, hne, ofU8_inj h'⟩
+
+/-- What a carry of a run establishes: the destination call's hole holds the text of the source
+call's committed answer, read from the source's response records. -/
+def CarriedText (t : Transcript) (ws : List CallWitness) (k : Carry) : Prop :=
+  ∃ (s d : CallRecord) (w v : CallWitness) (arr each : List PathSeg) (c : Bytes) (plain : Bytes)
+    (resp : HttpResponse) (doc : JVal) (xs : JList),
+    t.calls[k.src]? = some s ∧ t.calls[k.dst]? = some d ∧ ws[k.src]? = some w ∧ ws[k.dst]? = some v ∧
+    s.inst.reveals[k.reveal]? = some (.committedText arr each c) ∧
+    appStream realPrimitives true w.sats 0 w.responseRecords = some plain ∧ readResponse plain = some resp ∧
+    responseView s.inst.form resp.body = some doc ∧ doc.at? arr = some (.arr xs) ∧
+    v.holeValues k.hole = xs.textAt each
+
+/-- **Every carry of a transcript sealed under the real primitives carries the answer**: the
+destination's hole value is the text of the source's answer, or TurboSHAKE256 collides. -/
+theorem sealed_carried (t : Transcript) (ws : List CallWitness) (h : t.SealedBy realPrimitives ws)
+    (k : Carry) (hk : k ∈ t.carries) : CarriedText t ws k ∨ VcCollision := by
+  obtain ⟨_, hlen, hholds, hcar⟩ := h
+  obtain ⟨_, s, d, arr, each, c, hs, hd, hr, hh, hv⟩ := hcar k hk
+  have hsl := (List.getElem?_eq_some_iff.mp hs).1
+  have hdl := (List.getElem?_eq_some_iff.mp hd).1
+  have hw : ws[k.src]? = some (ws[k.src]'(by omega)) := List.getElem?_eq_getElem (by omega)
+  have hv' : ws[k.dst]? = some (ws[k.dst]'(by omega)) := List.getElem?_eq_getElem (by omega)
+  obtain ⟨plain, resp, doc, xs, hp, hresp, hview, hxs, hor⟩ := carried_text realPrimitives s.inst d.inst _ _
+    (hholds _ s _ hs hw) (hholds _ d _ hd hv') k.reveal k.hole arr each c hr hh hv
+  rcases hor with he | ⟨hne, hcm⟩
+  · exact Or.inl ⟨s, d, _, _, arr, each, c, plain, resp, doc, xs, hs, hd, hw, hv', hr, hp, hresp, hview, hxs, he⟩
+  · exact Or.inr (vcCollision_of _ _ _ _ hne hcm)
+
+/-- **A verified proof of the run book carries every answer it says it carries.** Under the
+hypotheses of `run_sealed`: witnesses seal the transcript and, for every carry, the later call's
+hole holds the text of the earlier call's committed answer as its response records give it
+(`CarriedText`); or the book's one-block sponge breaks, or TurboSHAKE256 collides. Who discharges
+each hypothesis: as for `run_sealed`. -/
+theorem run_carried (t : Transcript) (ds : List CallCheck) (hlen : ds.length = t.calls.length)
+    (hd : ∀ (j : Nat) (c : CallRecord) (d : CallCheck), t.calls[j]? = some c → ds[j]? = some d → d.Ok c.inst)
+    (hchain : t.Chained) (hcarry : ∀ k ∈ t.carries, CarryOk t.calls k)
+    (mem : Heap) (rec : SRec) (hsem : BookSem runBook mem realSponge rec)
+    (hentry : rec.region = BitVec.ofNat 64 43) (hok : rec.status = 0#64)
+    (hn : rec.arg1 = BitVec.ofNat 64 t.calls.length) (hroot : digestAt mem rec.ret = runRoot t ds) :
+    (∃ ws, t.SealedBy realPrimitives ws ∧ ∀ k ∈ t.carries, CarriedText t ws k) ∨ SpongeBreak ∨ VcCollision := by
+  by_cases hvc : VcCollision
+  · exact Or.inr (Or.inr hvc)
+  rcases run_sealed t ds hlen hd hchain hcarry mem rec hsem hentry hok hn hroot with ⟨ws, hws⟩ | h | h
+  · refine Or.inl ⟨ws, hws, fun k hk => ?_⟩
+    rcases sealed_carried t ws hws k hk with h | h
+    · exact h
+    · exact absurd h hvc
+  · exact Or.inr (Or.inl h)
+  · exact absurd h hvc
+
 end PanZk.WitnessedCall.Run
 
-#assert_std_axioms PanZk.WitnessedCall.Run.runBook_regions PanZk.WitnessedCall.Run.runBook_sound
-  PanZk.WitnessedCall.Run.run_sealed
+#assert_std_axioms PanZk.WitnessedCall.Run.runBook_anchors PanZk.WitnessedCall.Run.runBook_regions
+  PanZk.WitnessedCall.Run.runBook_sound
+  PanZk.WitnessedCall.Run.run_sealed PanZk.WitnessedCall.Run.sealed_carried PanZk.WitnessedCall.Run.run_carried

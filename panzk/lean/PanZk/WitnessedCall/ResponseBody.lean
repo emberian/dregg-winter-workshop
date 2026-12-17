@@ -704,11 +704,11 @@ theorem shownFirst_holds (P : Primitives) (xs : JList) (hxs : xs.NumsOk) (path :
 /-- **A committed text in the relation's terms.** The relation's `committedText` reveal holds of
 the events' array for the commitment of the escaped text under the salt, with the standard value
 commitment. -/
-theorem committedText_holds (xs : JList) (path : List PathSeg) (salt : Bytes)
+theorem committedText_holds (xs : JList) (path : List PathSeg) (salt : Bytes) (hs : salt.length = 32)
     (hu : Utf8 (xs.textAt path)) (hb : ByteRange (xs.textAt path)) :
     RevealHolds realPrimitives (.arr xs) salt
       (.committedText [] path (valueCommitBytes salt (esc (xs.textAt path)))) :=
-  ⟨xs, by simp [JVal.at?], hu, hb, rfl⟩
+  ⟨xs, by simp [JVal.at?], hu, hb, hs, rfl⟩
 
 end PanZk.WitnessedCall.Resp
 

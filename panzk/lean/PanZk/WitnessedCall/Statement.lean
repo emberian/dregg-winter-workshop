@@ -406,8 +406,8 @@ inductive HoleView where
   | shown (v : Bytes)
   /-- Hidden: any UTF-8 text. -/
   | hidden
-  /-- Hidden and bound: `valueCommit(salt, value) = c`. A system prompt, or an earlier
-  response carried forward. -/
+  /-- Hidden and bound: `valueCommit(salt, value) = c` under a 32-byte salt. A system prompt,
+  or an earlier response carried forward. -/
   | committed (c : Bytes)
 
 /-- The call template: everything public about the request. -/
@@ -453,18 +453,20 @@ def CallWitness.InRange (w : CallWitness) : Prop :=
   ByteRange w.spkiSha256 ∧ ByteRange w.cats ∧ ByteRange w.sats ∧
     (∀ r ∈ w.requestRecords, ByteRange r) ∧ (∀ r ∈ w.responseRecords, ByteRange r)
 
-/-- The body's hole `i` agrees with what the verifier is told about it. -/
+/-- The body's hole `i` agrees with what the verifier is told about it. A committed value is
+committed under a 32-byte salt: with salts of one length, two openings of one commitment with
+different values are two different committed messages (`Run.carried_text`). -/
 def HoleAgrees (P : Primitives) (view : HoleView) (value salt : Bytes) : Prop :=
   Utf8 value ∧ ByteRange value ∧
   match view with
   | .shown v => value = v
   | .hidden => True
-  | .committed c => P.valueCommit salt (esc value) = c
+  | .committed c => salt.length = 32 ∧ P.valueCommit salt (esc value) = c
 
 /-- A reveal holds of the response document. -/
 def RevealHolds (P : Primitives) (doc : JVal) (salt : Bytes) : Reveal → Prop
   | .shown path v => doc.at? path = some v
-  | .committed path c => ∃ v, doc.at? path = some v ∧ P.valueCommit salt (ser v) = c
+  | .committed path c => ∃ v, doc.at? path = some v ∧ salt.length = 32 ∧ P.valueCommit salt (ser v) = c
   | .shownFirst arr each v => ∃ xs, doc.at? arr = some (.arr xs) ∧ xs.firstAt each = some v
   | .committedText arr each c => ∃ xs, doc.at? arr = some (.arr xs) ∧
       HoleAgrees P (.committed c) (xs.textAt each) salt

@@ -1481,7 +1481,7 @@ theorem runs_of_pairs (mem : Heap) (base q : BitVec 64) (k : Nat) (views : Nat �
     (∀ o i l, (o, RPiece.body i l) ∈ offsets 0 ps → strScanRun 0 (streamBytes mem base o l) = 0) ∧
     (∀ o i l, (o, RPiece.cred i l) ∈ offsets 0 ps → strScanRun 14 (streamBytes mem base o l) = 14) ∧
     (∀ o i l c, (o, RPiece.body i l) ∈ offsets 0 ps → views i = .committed c →
-      ∃ salt, leWords4 c = leWords4 (valueCommitBytes salt (streamBytes mem base o l))) := by
+      ∃ salt : Bytes, salt.length = 32 ∧ leWords4 c = leWords4 (valueCommitBytes salt (streamBytes mem base o l))) := by
   refine ⟨fun o i l h => ?_, fun o i l h => ?_, fun o i l c h hc => ?_⟩
   · have hb := offsets_bound ps 0 _ h
     simp only [RPiece.len] at hb
@@ -1500,7 +1500,7 @@ theorem runs_of_pairs (mem : Heap) (base q : BitVec 64) (k : Nat) (views : Nat �
     obtain ⟨a, _, _, hok⟩ := run_of_pair mem base q k views ps hR hruns _ (List.mem_filterMap.mpr ⟨_, h, rfl⟩)
     have hcm := hok.2.2.2.2
     simp only [List.getD_cons_zero, List.getD_cons_succ, toNat_id o (by omega), toNat_id l (by omega)] at hcm
-    refine ⟨streamBytes mem (a + 4#64) 0 32, ?_⟩
+    refine ⟨streamBytes mem (a + 4#64) 0 32, streamBytes_length _ _ _ _, ?_⟩
     have hk : BitVec.ofNat 64 (kindOf views i) ≠ 0#64 := by simp [kindOf, hc]
     have := hcm hk
     simpa [commitOf, hc] using this
@@ -1643,7 +1643,7 @@ theorem request_of_checked (method target host : Bytes) (headers : List (Bytes �
     (fun o i l h => (strScan_header_iff _).mp (hc o i l h))
   obtain ⟨hreq, hsh⟩ := request_of_layout method target host headers skel views bodyLens credLens _ _
     (streamBytes mem base 0 _) hfill (fun o i l h => by rw [← hbytes o i l h]; simp [bytesAt])
-  have hsalt : ∀ i, ∃ s : Bytes, ∀ c, i ∈ skelHoles skel → views i = .committed c →
+  have hsalt : ∀ i, ∃ s : Bytes, s.length = 32 ∧ ∀ c, i ∈ skelHoles skel → views i = .committed c →
       valueCommitBytes s (esc (withShown views (runsOf (streamByte mem base)
         (requestPieces method target host headers skel views bodyLens credLens)).1 i)) = c := by
     intro i
@@ -1651,15 +1651,15 @@ theorem request_of_checked (method target host : Bytes) (headers : List (Bytes �
     · obtain ⟨c, hi, hv⟩ := hcase
       have hns : ∀ v, views i ≠ .shown v := by intro v h; rw [hv] at h; cases h
       obtain ⟨o, ho⟩ := hole_run method target host headers skel views bodyLens credLens i hi hns
-      obtain ⟨s, hs⟩ := hcm o i _ c ho hv
-      refine ⟨s, fun c' _ hv' => ?_⟩
+      obtain ⟨s, hsl, hs⟩ := hcm o i _ c ho hv
+      refine ⟨s, hsl, fun c' _ hv' => ?_⟩
       obtain rfl : c = c' := by rw [hv] at hv'; cases hv'; rfl
       rw [(hsh i).2 hns, ← hbytes o i _ ho]
       have hvo := hviews i hi
       unfold ViewOk at hvo
       rw [hv] at hvo
       exact leWords4_inj _ _ (valueCommitBytes_length _ _) hvo.1 (valueCommitBytes_range _ _) hvo.2 hs.symm
-    · exact ⟨[], fun c hi hv => absurd ⟨c, hi, hv⟩ hcase⟩
+    · exact ⟨List.replicate 32 0, List.length_replicate .., fun c hi hv => absurd ⟨c, hi, hv⟩ hcase⟩
   obtain ⟨salt, hsalt⟩ := Classical.skolem.mp hsalt
   refine ⟨_, _, salt, hreq, fun i hi => ?_, hcred⟩
   unfold HoleAgrees
@@ -1679,7 +1679,7 @@ theorem request_of_checked (method target host : Bytes) (headers : List (Bytes �
     exact ⟨hutf _, hbr _, trivial⟩
   | committed c =>
     have hn : ∀ v, views i ≠ .shown v := by intro v h; rw [hv] at h; cases h
-    refine ⟨by rw [hns hn]; exact hutf _, by rw [hns hn]; exact hbr _, hsalt i c hi hv⟩
+    refine ⟨by rw [hns hn]; exact hutf _, by rw [hns hn]; exact hbr _, (hsalt i).1, (hsalt i).2 c hi hv⟩
 
 /-! ## 10. The digest with the book's sponge -/
 
