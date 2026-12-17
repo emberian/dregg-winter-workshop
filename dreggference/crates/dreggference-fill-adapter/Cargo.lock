@@ -214,6 +214,8 @@ dependencies = [
  "dregg-tab",
  "dsig-field",
  "hfhss-wire",
+ "pqtlsn-sol-wire",
+ "pqtlsn-wire",
 ]
 
 [[package]]
@@ -332,6 +334,25 @@ dependencies = [
  "solana-instruction-view",
  "solana-program-error",
 ]
+
+[[package]]
+name = "pqtlsn-sbf-crypto"
+version = "0.1.0"
+source = "git+https://github.com/emberian/pqtlsn.git?rev=296709103ac728834a562b2f72ebd53415d8da29#296709103ac728834a562b2f72ebd53415d8da29"
+
+[[package]]
+name = "pqtlsn-sol-wire"
+version = "0.1.0"
+source = "git+https://github.com/emberian/pqtlsn.git?rev=296709103ac728834a562b2f72ebd53415d8da29#296709103ac728834a562b2f72ebd53415d8da29"
+dependencies = [
+ "pqtlsn-sbf-crypto",
+ "pqtlsn-wire",
+]
+
+[[package]]
+name = "pqtlsn-wire"
+version = "0.1.0"
+source = "git+https://github.com/emberian/pqtlsn.git?rev=296709103ac728834a562b2f72ebd53415d8da29#296709103ac728834a562b2f72ebd53415d8da29"
 
 [[package]]
 name = "proc-macro2"
