@@ -442,20 +442,21 @@ bound. Local CPU decode with resident weights was still around 0.14 s.
 
 ## 16 December · retirement inventory for Ember
 
-Board #1782 and #1801. Listed for deletion, still tracked. No Python file
-below participates in the native R1 recovery test.
+Board #1782 and #1801. Retired on 17 December. No Python file below
+participated in the native R1 recovery test.
 
 * `community_press/*.py` (24 files, 2,822 lines) and
-  `scripts/check-community-press`. The mock host, applications, orchestration
-  and tests belong together. Keep the separate Rust `capital.rs` experiment
-  and the offline HTML reader distinct when retiring this tree.
+  `scripts/check-community-press`: the mock host, applications,
+  orchestration, tests and the offline reader. The Rust `capital.rs`
+  experiment is now the `replacement_capital_*` unit tests in the SDK's
+  `dreggfi_router/retained_tests.rs`.
 * `scripts/compute_service/*.py` (13 files, 3,360 lines) and
   `scripts/compute-service`, `scripts/compute-service-link-test`,
   `scripts/check-service-network`. The settlement check
-  `scripts/check-pool5-claim-only` imports
-  `scripts.compute_service.test_observer.SdkCheckpoints`. I flagged that
-  dependency to settlement before removal. The native local path does
-  not provide the Python pilot's multi-host service management.
+  `scripts/check-pool5-claim-only` is now the `retained_claim_*` and
+  `two_retained_claims_fill_the_last_leaves` SDK unit tests in the same
+  module. The native local path does not provide the Python pilot's
+  multi-host service management.
 
 ### Owner recovery at projection 23
 
