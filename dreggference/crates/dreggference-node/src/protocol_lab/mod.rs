@@ -12,8 +12,9 @@
 //!
 //! Routes (all `POST`, JSON body; an empty body is `{}`), plus `GET /v1/lab/catalog`:
 //! - `/v1/lab/{market,projection,tab}/run` (independent local protocol roles)
-//! - `/v1/lab/naming/register`, `/v1/lab/naming/pir-query` ([`naming`])
+//! - `/v1/lab/naming/register`, `/v1/lab/naming/pir-query`, `/v1/lab/naming/directory` ([`naming`])
 //! - `/v1/lab/ble/demo` ([`ble`])
+//! - `/v1/lab/grants/step` ([`grants`])
 //! - `/v1/lab/lair/step` ([`lair`])
 //! - `/v1/lab/poa/step` ([`poa`])
 //! - `/v1/lab/zolean/prove` ([`zolean`])
@@ -24,6 +25,7 @@ use std::time::Instant;
 use serde_json::{json, Value};
 
 pub mod ble;
+pub mod grants;
 pub mod lair;
 mod market;
 pub mod naming;
@@ -68,7 +70,9 @@ pub const LAB_ROUTES: &[(&str, &str, &str)] = &[
     ("POST", "/v1/lab/tab/run", "Release PayWord ticks and collect against a local tab"),
     ("POST", "/v1/lab/naming/register", "zero-reveal ObliviousNaming registration (4 scope modes) into the lab directory"),
     ("POST", "/v1/lab/naming/pir-query", "BsgsSubringEngine EpochPIR lookup: hit or gap-miss with gap bounds"),
+    ("POST", "/v1/lab/naming/directory", "the lab directory as published: roots, epoch, and each occupied slot's key"),
     ("POST", "/v1/lab/ble/demo", "DRGBLE1 depth-12 ternary Cuckoo BLE: register, encrypt, prove, decrypt, roommate isolation"),
+    ("POST", "/v1/lab/grants/step", "Authmesh grants: delegate, narrow, present a chain for a call; refusals name the clause"),
     ("POST", "/v1/lab/lair/step", "PrefixRadixUmem blind frames, Soonvar pipelining + LVar narrowing, reactive triggers, RatchetOptimize trials"),
     ("POST", "/v1/lab/poa/step", "Public Operatorless Agent (CommonsMind) state machine steps"),
     ("POST", "/v1/lab/zolean/prove", "reflective tactic runs on the SemVm prover with negative traps"),
@@ -96,7 +100,9 @@ pub fn handle_lab_request(method: &str, path: &str, raw_body: &[u8]) -> Option<(
         "/v1/lab/tab/run" => tab::handle_run,
         "/v1/lab/naming/register" => naming::handle_register,
         "/v1/lab/naming/pir-query" => naming::handle_pir_query,
+        "/v1/lab/naming/directory" => naming::handle_directory,
         "/v1/lab/ble/demo" => ble::handle_demo,
+        "/v1/lab/grants/step" => grants::handle_step,
         "/v1/lab/lair/step" => lair::handle_step,
         "/v1/lab/poa/step" => poa::handle_step,
         "/v1/lab/zolean/prove" => zolean::handle_prove,
