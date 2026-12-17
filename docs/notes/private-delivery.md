@@ -35,21 +35,18 @@ the answer is saved.
 
 ## Exercise the handoff
 
-With the [compute environment](compute-log.md) and a verbose operator
-that reports the execution path, run the [checker](../../scripts/check-private-delivery).
-Omit `--expect hybrid` for a delivery-only check.
+The receiver side runs without a model or worker:
 
 ```sh
-DPW_STREAM_CPU_SCAN=1 swarm-build taskset -c 8,9 scripts/check-private-delivery \
-  --expect hybrid "$purchase"
+cargo test --locked -j4 -p dreggference-node --example private_step -- \
+  delivery::tests::cold_replay_accepts_only_the_pinned_record
 ```
 
-The test uses a private temporary directory. It checks a 53-projection
-interruption with four earned units and no completed answer, then a fresh
-eight-unit purchase. It copies only the buyer record and pin into a new
-directory. Negative controls cover truncation, trailing data, a changed
-lease and forged prompt digest, model plan, chain tip or token IDs under
-recomputed pins. No malformed case may print an answer.
+It copies only the record into a fresh directory and checks it against a
+separately supplied pin. Truncation, trailing data and a changed lease
+under the original pin fail, as do a changed prompt digest, model plan,
+chain tip or token ID under a recomputed pin. The paid purchase and its
+interruption run in `native_r1` (see [the hbox guide](compute-hbox.md)).
 
 Persvati, 15 December 2026. The combined check passed using the registered
 GGUF, two logical CPUs, the Everyday80 local Pool5 auction and the Radeon

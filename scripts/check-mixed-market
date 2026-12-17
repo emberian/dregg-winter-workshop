@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Requires the private worker and buyer environment used by check-private-delivery.
+# Requires the private worker and buyer environment of tests/native_r1.rs in dreggference-node.
 # The model and buyer-local sketches must already be prepared.
 set -euo pipefail
 umask 077
