@@ -832,4 +832,209 @@ mod tests {
             Err(SidecarError::PublicInput(_))
         ));
     }
+
+    /// The bytes of a base58 string, `len` of them, big-endian.
+    fn base58(s: &str, len: usize) -> Vec<u8> {
+        const ALPHABET: &[u8] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+        let mut out = vec![0u8; len];
+        for c in s.bytes() {
+            let mut carry = ALPHABET.iter().position(|&a| a == c).unwrap() as u32;
+            for b in out.iter_mut().rev() {
+                carry += 58 * *b as u32;
+                *b = carry as u8;
+                carry >>= 8;
+            }
+            assert_eq!(carry, 0, "{s}: more than {len} bytes");
+        }
+        out
+    }
+
+    /// The first quoted string after `key` in `text`.
+    fn quoted_after<'a>(text: &'a str, key: &str) -> &'a str {
+        let body = &text[text.find(key).unwrap() + key.len()..];
+        let start = body.find('"').unwrap() + 1;
+        &body[start..start + body[start..].find('"').unwrap()]
+    }
+
+    /// The number after `key` in `text`.
+    fn number_after(text: &str, key: &str) -> u64 {
+        let body = text[text.find(key).unwrap() + key.len()..].trim_start_matches([':', ' ']);
+        body[..body.find(|c: char| !c.is_ascii_digit()).unwrap()].parse().unwrap()
+    }
+
+    /// A row of an epoch's stakes in a `SOLCAP01` sidecar.
+    struct StakeRow {
+        node: [u8; 32],
+        stake: u64,
+        key: [u8; 48],
+        key_ok: bool,
+    }
+
+    /// The carrier slot and the epoch-stakes rows of a `SOLCAP01` sidecar
+    /// (`consensus/solcap/src/blockctx.rs` `sidecar`).
+    fn solcap_rows(b: &[u8]) -> (u64, Vec<StakeRow>) {
+        assert_eq!(&b[..8], b"SOLCAP01");
+        let le = |o: usize, n: usize| (0..n).fold(0u64, |a, i| a | (b[o + i] as u64) << (8 * i));
+        let mut o = 8 + 8 + 32 + 1;
+        o += if b[o] == 1 { 2049 } else { 1 };
+        o += if b[o] == 1 { 9 } else { 1 };
+        assert_eq!(b[o], 1, "a footer");
+        o += 1 + 8;
+        for _ in 0..2 {
+            o += if b[o] == 1 { 13 + 2 * le(o + 9, 4) as usize } else { 1 };
+        }
+        let n = le(o, 4) as usize;
+        o += 4;
+        assert_eq!(b.len(), o + 121 * n);
+        let rows = (0..n)
+            .map(|i| {
+                let r = o + 121 * i;
+                StakeRow {
+                    node: b[r + 32..r + 64].try_into().unwrap(),
+                    stake: le(r + 64, 8),
+                    key: b[r + 72..r + 120].try_into().unwrap(),
+                    key_ok: b[r + 120] == 1,
+                }
+            })
+            .collect();
+        (le(8, 8), rows)
+    }
+
+    /// Agave's rank map of an epoch's stakes (`BLSPubkeyToRankMap::new`, Agave 4.5
+    /// `runtime/src/epoch_stakes.rs`): staked rows with a key that decompresses, none sharing a key
+    /// or node with another, by stake descending and then compressed key ascending.
+    fn rank_map(rows: &[StakeRow]) -> Vec<([u8; 48], u64)> {
+        let ok: Vec<&StakeRow> = rows.iter().filter(|r| r.stake > 0 && r.key_ok && r.key != [0; 48]).collect();
+        let mut t: Vec<([u8; 48], u64)> = ok
+            .iter()
+            .filter(|r| ok.iter().filter(|s| s.key == r.key).count() == 1 && ok.iter().filter(|s| s.node == r.node).count() == 1)
+            .map(|r| (r.key, r.stake))
+            .collect();
+        t.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        t
+    }
+
+    /// Reset this process's peak resident set (Linux `clear_refs`) and read it back (`VmHWM`, kB).
+    fn reset_peak() {
+        let _ = std::fs::write("/proc/self/clear_refs", "5");
+    }
+
+    fn peak_kb() -> u64 {
+        std::fs::read_to_string("/proc/self/status")
+            .ok()
+            .and_then(|s| s.lines().find(|l| l.starts_with("VmHWM:")).and_then(|l| l[6..].trim().trim_end_matches(" kB").parse().ok()))
+            .unwrap_or(0)
+    }
+
+    /// Mainnet block 482,658,310's final certificate, received as Lean
+    /// `Dsig.Sidecar.Bls.Received msg (Solana.Consensus.keyTable (ranks s) bits) sig` says: the
+    /// footer (`consensus/helius/mainnet/block-482658310.footer.json`) certifies slot 482,658,308 of
+    /// epoch 1117 with a fast certificate (no notarize aggregate: its finalize field is the
+    /// FinalizeFast aggregate over the notarize payload `01 || LE64 slot || BlockId || LE16 shred
+    /// version`), whose bitmap indexes the rank map of the epoch's stakes in the block's `SOLCAP01`
+    /// sidecar (`block-482658310.footer.solcap`, 644 voters). blst accepts the aggregate over the
+    /// bitmap's keys with at least 80% of the stake. The epoch is proved on the 644 key copies and the
+    /// certificate on its table (`alpenglow_keys_1117.wit`, `alpenglow_cert_482658308_notarize.wit`,
+    /// `alpenglow_pairing_482658308_notarize.wit`, written by `scripts/emit-all panzk/alpenglow-cert`):
+    /// the epoch's keys are the rank map's, the certificate's bits the bitmap's, `H` is blst's hash of
+    /// the payload and `apk` blst's aggregate, and both receivers accept; another bit, the finalize
+    /// payload's `H` or another key order does not. Prints prove and verify times, bytes and the
+    /// peak resident set of each.
+    #[test]
+    #[ignore = "proves 644 key copies (about 7 GB)"]
+    fn bls_receivers_check_a_mainnet_alpenglow_certificate() {
+        use blst::min_pk::{AggregatePublicKey, PublicKey, Signature};
+        use std::time::Instant;
+        let capture = |name: &str| {
+            std::fs::read(format!("{}/../../../consensus/helius/mainnet/{name}", env!("CARGO_MANIFEST_DIR"))).unwrap()
+        };
+        let read = |name: &str| {
+            std::fs::read(format!("{}/circuits/{name}", env!("CARGO_MANIFEST_DIR")))
+                .unwrap_or_else(|_| panic!("circuits/{name}: run scripts/emit-all panzk/alpenglow-cert"))
+        };
+        let footer = String::from_utf8(capture("block-482658310.footer.json")).unwrap();
+        let (carrier, rows) = solcap_rows(&capture("block-482658310.footer.solcap"));
+        assert_eq!(carrier, 482_658_310);
+        let table = rank_map(&rows);
+        let n = table.len();
+        assert_eq!(n, 644);
+
+        let cert_text = &footer[footer.find("\"final_cert\"").unwrap()..];
+        let slot = number_after(cert_text, "\"slot\"");
+        assert_eq!((slot, slot / 432_000), (482_658_308, carrier / 432_000));
+        let version = u16::try_from(number_after(&footer, "\"shred_version\"")).unwrap();
+        let block = base58(quoted_after(cert_text, "\"block_id\""), 32);
+        let notar = &cert_text[cert_text.find("\"notarize\"").unwrap() + "\"notarize\"".len()..];
+        assert!(notar.trim_start_matches([':', ' ']).starts_with("null"), "a fast certificate");
+        let bitmap = unhex(quoted_after(cert_text, "\"bitmap\""));
+        let sig: [u8; 96] = unhex(quoted_after(cert_text, "\"signature\"")).try_into().unwrap();
+        // Base2: `00 || LE16(count) || ceil(count / 8)` bytes, least significant bit first; a rank
+        // past the count did not sign.
+        let count = usize::from(u16::from_le_bytes([bitmap[1], bitmap[2]]));
+        assert!(bitmap[0] == 0 && count <= n && bitmap.len() == 3 + count.div_ceil(8));
+        let bits: Vec<bool> = (0..n).map(|i| i < count && (bitmap[3 + i / 8] >> (i % 8)) & 1 == 1).collect();
+        let msg = [&[1u8][..], &slot.to_le_bytes(), &block, &version.to_le_bytes()].concat();
+        assert_eq!(msg.len(), 43);
+
+        let included: Vec<[u8; 48]> = table.iter().zip(&bits).filter(|&(_, &b)| b).map(|(r, _)| r.0).collect();
+        let signed: u128 = table.iter().zip(&bits).filter(|&(_, &b)| b).map(|(r, _)| u128::from(r.1)).sum();
+        let total: u128 = table.iter().map(|r| u128::from(r.1)).sum();
+        assert!(5 * signed >= 4 * total, "the fast threshold");
+        let pks: Vec<PublicKey> = included.iter().map(|k| PublicKey::key_validate(k).unwrap()).collect();
+        let agg = AggregatePublicKey::aggregate(&pks.iter().collect::<Vec<_>>(), false).unwrap().to_public_key();
+        let s = Signature::sig_validate(&sig, true).unwrap();
+        assert_eq!(s.verify(true, &msg, DST_POP, &[], &agg, false), blst::BLST_ERROR::BLST_SUCCESS);
+
+        let profile = CircleP256Profile::Everyday80;
+        let epoch = BlsEpoch::new::<FpBls381>(n, profile).unwrap();
+        let cert = BlsCertificate::new::<FpBls381>(n, profile).unwrap();
+        let key_copies = parse_witnesses(&read("alpenglow_keys_1117.wit"), epoch.keys.circuit.in_size).unwrap();
+        let cert_copies = parse_witnesses(&read("alpenglow_cert_482658308_notarize.wit"), cert.cert.circuit.in_size).unwrap();
+        let pairing_copy =
+            parse_witnesses(&read("alpenglow_pairing_482658308_notarize.wit"), cert.pairing.circuit.in_size).unwrap().remove(0);
+        let mut rng = XofRng::from_seed([0xa1; 32]);
+
+        reset_peak();
+        let t = Instant::now();
+        let (keys, eproof, tstate) = epoch.prove::<FpBls381>(&key_copies, &mut rng).unwrap();
+        let (ep, ep_kb) = (t.elapsed().as_secs_f64() * 1e3, peak_kb());
+        assert_eq!(keys, table.iter().map(|r| r.0).collect::<Vec<_>>());
+        let t = Instant::now();
+        let tc = epoch.verify(&keys, &eproof).unwrap();
+        let ev = t.elapsed().as_secs_f64() * 1e3;
+
+        reset_peak();
+        let t = Instant::now();
+        let (public, proof) = cert.prove::<FpBls381>(&tstate, &cert_copies, &pairing_copy, &mut rng).unwrap();
+        let (cp, cp_kb) = (t.elapsed().as_secs_f64() * 1e3, peak_kb());
+        assert_eq!(public.bits, bits);
+        assert_eq!(public.sig, sig);
+        assert_eq!(public.h, blst_hash(&msg));
+        assert_eq!(proof.apk, blst_aggregate(&included));
+        let t = Instant::now();
+        cert.verify(&tc, &public, &proof).unwrap();
+        let cv = t.elapsed().as_secs_f64() * 1e3;
+        println!(
+            "alpenglow slot {slot} n={n} {}: epoch prove {ep:.0} ms, verify {ev:.1} ms, {} B, peak {} MB | certificate prove {cp:.0} ms, verify {cv:.1} ms, {} B, peak {} MB",
+            profile.name(),
+            eproof.byte_len(&epoch.keys),
+            ep_kb / 1024,
+            proof.byte_len(&cert),
+            cp_kb / 1024
+        );
+
+        let last = bits.iter().rposition(|&b| b).unwrap();
+        for i in [0, last, n - 1] {
+            let mut other = public.clone();
+            other.bits[i] ^= true;
+            assert!(cert.verify(&tc, &other, &proof).is_err(), "bit {i}");
+        }
+        let finalize = [&[2u8][..], &slot.to_le_bytes(), &version.to_le_bytes()].concat();
+        let mut other = public.clone();
+        other.h = blst_hash(&finalize);
+        assert!(cert.verify(&tc, &other, &proof).is_err());
+        let mut swapped = keys.clone();
+        swapped.swap(15, 16);
+        assert!(epoch.verify(&swapped, &eproof).is_err());
+    }
 }
