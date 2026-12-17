@@ -1171,7 +1171,88 @@ theorem climb_chain (b : SemBook) (heap : BitVec 64 → BitVec 64 × BitVec 64) 
   rw [hin 0 (by omega), hin 1 (by omega), hcarry] at hc
   exact hc
 
-#assert_std_axioms climb_chain climb_close toNat_add_small climbQ_split qstep_merge qstep_single getLsbD0 climb_step climbQ_cons climbQ_snoc sibsOf_cons sibsOf_nil phi_cons phi_append log2_half shl2_ofNat
+open Dsig.Spine.BinPcsVerify (increasing rootFromOpening) in
+theorem increasing_lt : ∀ (a : Nat) (l : List Nat), increasing (a :: l) = true → ∀ x ∈ l, a < x
+  | _, [], _, _, h => absurd h List.not_mem_nil
+  | a, b :: l, h, x, hx => by
+    simp only [increasing, Bool.and_eq_true, decide_eq_true_eq] at h
+    rcases List.mem_cons.mp hx with rfl | hx
+    · exact h.1
+    · exact Nat.lt_trans h.1 (increasing_lt b l h.2 x hx)
+
+open Dsig.Spine.BinPcsVerify (increasing) in
+theorem increasing_length (B : Nat) : ∀ (l : List Nat) (lo : Nat), lo ≤ B → increasing l = true →
+    (∀ x ∈ l, lo ≤ x ∧ x < B) → l.length + lo ≤ B
+  | [], lo, hlo, _, _ => by simpa using hlo
+  | a :: l, lo, _, hinc, hb => by
+    have ha := hb a List.mem_cons_self
+    have hl : increasing l = true := by
+      cases l with
+      | nil => simp [increasing]
+      | cons b l => simp only [increasing, Bool.and_eq_true] at hinc; exact hinc.2
+    have := increasing_length B l (a + 1) (by omega) hl fun x hx =>
+      ⟨increasing_lt a l hinc x hx, (hb x (List.mem_cons_of_mem _ hx)).2⟩
+    simp only [List.length_cons]; omega
+
+theorem climbQ_length (H : BitVec 64 → BitVec 64 × BitVec 64) (pQ : BitVec 64) (a b : Nat) :
+    (climbQ H pQ a b).length = b - a := by simp [climbQ]
+
+theorem phi_leaves (h : Nat) : ∀ (leaves : List Item), (∀ x ∈ leaves, x.1 < 2 ^ h) →
+    phi (leaves.map fun (i, d) => (2 ^ h + i, d)) = leaves.length * h
+  | [], _ => by simp [phi]
+  | x :: l, hl => by
+    rw [List.map_cons, phi_cons, phi_leaves h l fun y hy => hl y (List.mem_cons_of_mem _ hy), List.length_cons,
+      Nat.succ_mul]
+    have hx := hl x List.mem_cons_self
+    have : Nat.log2 (2 ^ h + x.1) = h :=
+      (Nat.log2_eq_iff (by have := Nat.two_pow_pos h; omega)).mpr ⟨by omega, by rw [Nat.pow_succ]; omega⟩
+    simp only [this]; omega
+
+open Dsig.Spine.BinPcsVerify (increasing rootFromOpening) in
+/-- **A stage's climb chain reaches its root.** A status-`0` lane of the climb chain on head `0`,
+tail `K`, sibling position `0`, level `1` and half `2 ^ (h - 1)` (`ClimbG`), whose queue holds the
+leaves `(2 ^ h + q, d)` of nonempty, increasing positions `q < 2 ^ h` for a tree of height `h` in
+`1 .. 56`, makes `rootFromOpening` of the leaves and the siblings the stage's root
+(`qrun_iff_rootFromOpening`). -/
+theorem climb_root (heap : BitVec 64 → BitVec 64 × BitVec 64) (tree h rootPos K : Nat) (pQ pSib nsib : BitVec 64)
+    (leaves : List Item)
+    (hG : ClimbG heap tree rootPos 0#64 (BitVec.ofNat 64 K) [0#64, pQ, pSib, nsib, 1#64, BitVec.ofNat 64 (2 ^ (h - 1))])
+    (h0 : 0 < h) (h56 : h ≤ 56) (hQ : climbQ heap pQ 0 K = leaves.map fun (i, d) => (2 ^ h + i, d))
+    (hne : leaves ≠ []) (hinc : increasing (leaves.map (·.1)) = true) (hlt : ∀ x ∈ leaves, x.1 < 2 ^ h) :
+    rootFromOpening tree h leaves (sibsOf heap pSib 0 nsib.toNat) =
+      some (dig6 fun k => heapStream heap 0#64 (rootPos + k)) := by
+  have hKl : K = leaves.length := by
+    have := congrArg List.length hQ
+    rw [climbQ_length, List.length_map] at this; omega
+  have hlen := increasing_length (2 ^ h) (leaves.map (·.1)) 0 (Nat.zero_le _) hinc fun x hx => by
+    obtain ⟨y, hy, rfl⟩ := List.mem_map.mp hx
+    exact ⟨Nat.zero_le _, hlt y hy⟩
+  rw [List.length_map] at hlen
+  have hh : 2 ^ h ≤ 2 ^ 56 := Nat.pow_le_pow_right (by decide) h56
+  have hh1 : 2 ^ (h - 1) ≤ 2 ^ 55 := Nat.pow_le_pow_right (by decide) (by omega : h - 1 ≤ 55)
+  have hK64 : K < 2 ^ 64 := by omega
+  unfold ClimbG at hG
+  simp only [List.getD_cons_succ, List.getD_cons_zero, BitVec.toNat_ofNat, Nat.mod_eq_of_lt hK64,
+    Nat.mod_eq_of_lt (show 2 ^ (h - 1) < 2 ^ 64 by omega)] at hG
+  rw [hQ] at hG
+  have hphi := phi_leaves h leaves hlt
+  have hlpos : 0 < leaves.length := List.length_pos_iff.mpr hne
+  obtain ⟨f, hf⟩ := hG (by simp; omega)
+    (fun x hx => by
+      obtain ⟨y, hy, rfl⟩ := List.mem_map.mp hx
+      have h2 : 2 ≤ 2 ^ h := by
+        have := Nat.pow_le_pow_right (show 0 < 2 by decide) h0; simpa using this
+      have h3 : 2 ^ (h - 1) ≤ 2 ^ h := Nat.pow_le_pow_right (by decide) (by omega)
+      simp only; omega)
+    (by
+      rw [hphi, ← hKl]
+      have : K * h ≤ 2 ^ 56 * 56 := Nat.mul_le_mul (by omega) h56
+      omega)
+    (by simp; omega)
+  simp only [show (0 : Nat) % 2 ^ 64 = 0 from rfl, show (1 : Nat) % 2 ^ 64 = 1 from rfl] at hf
+  exact (qrun_iff_rootFromOpening tree h h0 (by omega) leaves _ _ hne hinc hlt).mp ⟨f, hf⟩
+
+#assert_std_axioms increasing_lt increasing_length climbQ_length phi_leaves climb_root climb_chain climb_close toNat_add_small climbQ_split qstep_merge qstep_single getLsbD0 climb_step climbQ_cons climbQ_snoc sibsOf_cons sibsOf_nil phi_cons phi_append log2_half shl2_ofNat
   idx3_ofNat ofNat4_succ
 
 end PanZk.Zkvm.TransparentOpeningClimb
