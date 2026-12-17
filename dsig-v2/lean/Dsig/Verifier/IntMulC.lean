@@ -665,7 +665,7 @@ weights at `θ`, then its gather over the group's rows at the run's row point (`
     let o := grp H g
     loop (kOf H o) (fun (t'' : T) k =>
       let i0 := sumW k fun k' => lbOf H (prodAt o k')
-      maskCols (H := H) t'' bt (epB + 2 * kN + g) (epB + 2 * kN + 2 * gN)
+      maskCols (H := H) t'' bt (epB + 2 * kN + gN + g) (epB + 2 * kN + 2 * gN)
         (leafPt sb0 n (2 * gN) (dMax H false) (2 * g) + n) (kbG H o) i0 gB (depth lb) (colOf H g k)
         (lbOf H (prodAt o k))) 0 t') 0 t1
   maskGather (H := H) t2 rmB (depth (5 * lb)) wm (5 * lb)
