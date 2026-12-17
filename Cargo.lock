@@ -2267,6 +2267,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "dsig-curves"
+version = "0.1.0"
+dependencies = [
+ "dsig-binfield",
+ "dsig-field",
+ "dsig-slab",
+ "flate2",
+ "num-bigint 0.4.8",
+ "sha2 0.10.9",
+]
+
+[[package]]
 name = "dsig-dark-coord"
 version = "0.1.0"
 dependencies = [

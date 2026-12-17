@@ -19,6 +19,7 @@ members = [
     "dsig-v2/crates/dsig-satkat",
     "dsig-v2/crates/dsig-twist",
     "dsig-v2/crates/dsig-slab",
+    "dsig-v2/crates/dsig-curves",
     "dsig-v2/crates/dsig-compress",
     "dsig-v2/crates/dsig-sheetpan",
     "dsig-v2/crates/dsig-catena",
