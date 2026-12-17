@@ -32,7 +32,7 @@ pub fn header(policy: &BuyerPolicy) -> Vec<u8> {
     bytes
 }
 
-/// Local recomputation, with a worker-signed transcript instead of Akita.
+/// Local recomputation, with a worker-signed transcript instead of OuterLab71.
 pub fn signed_replay_policy(tier: u8) -> [u8; 32] {
     sha256(&[b"registered-signed-replay-local-auction/v1", &[tier]])
 }
