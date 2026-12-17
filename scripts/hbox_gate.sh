@@ -56,6 +56,9 @@ trap cleanup EXIT
 git fetch -q origin
 BASE=$(git rev-parse --short origin/main)
 git archive --format=tar origin/main | tar -x -C "$STAGE"
+# The generated artifacts are not in Git (scripts/artifacts.tsv): the gate builds against this
+# checkout's, as they are on disk (run scripts/emit-all <job> first for one you changed).
+bash scripts/emit-all --stage "$STAGE" > /dev/null
 for p in ${PATHS[@]+"${PATHS[@]}"}; do
   if [ -d "$p" ]; then
     mkdir -p "$STAGE/$p"
@@ -83,6 +86,7 @@ NCHANGED=$(( ${#PATHS[@]} + ${#AS_SRC[@]} + ${#PATCHES[@]} ))
 if [ "$DRY" -eq 1 ]; then
   REF=$(mktemp -d "${TMPDIR:-/tmp}/dww-gate-ref.XXXXXX")
   git archive --format=tar origin/main | tar -x -C "$REF"
+  bash scripts/emit-all --stage "$REF" > /dev/null
   echo "hbox_gate (dry run): origin/main $BASE; files the gate would see differently:"
   diff -rq "$REF" "$STAGE" | sed -e "s#$REF/##g" -e "s#$STAGE/##g" -e "s#$REF##g" -e "s#$STAGE##g" || true
   rm -rf "$REF"
