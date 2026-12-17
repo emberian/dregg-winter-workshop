@@ -72,6 +72,25 @@
 //! 292 KB, verification 5.5 ms, 598 MiB peak; slope 23.7 us per lane: commitment 4.1, rows 8.8,
 //! links 1.7, opening 9.0.
 //!
+//! *The compiled path circuit* (`CHECKED_LANES_FORM=path` / `path-elim`, `sixteen_path_lanes`,
+//! `sixteen_path_elim_lanes`): the lowering of the lifted path (Lean `SolanaLift.Path`,
+//! `pathCircuit?` of the executor's run of the mainnet program, 45 words and 39 AND rows, no
+//! hand-written row) with one more public word held to 1, the links' enable (`withOne`, 46 words,
+//! 40 rows): `spl_token_checked_path.slbc`; and its linear witness elimination
+//! (`spl_token_checked_path_elim.slbc`, 33 words, 27 rows, 13 copied atoms aliased). Both are
+//! written by `lake exe solana-lift-path ../programs/spl_token.so OUT_DIR` with their definitions
+//! (`.slrn`): a lane's witness is [`LoadedSlabCircuit::run`] of those definitions on the lane's 31
+//! atoms (22 eight-byte and 9 one-byte reads of the input), and Lean `lane_run_sat` says that run
+//! satisfies the lane whenever the path's 25 conditions hold of the atoms (`pathCircuit_complete`,
+//! `Circuit.run_eq`); `checkedLane_run` makes a satisfied lane a run of the certified program.
+//! The public words are the atoms, the two written balances and the held word. The links bind:
+//! lane `u`'s two written balances (destination `+ amount`, source `- amount`) to lane `u + 1`'s
+//! two balance atoms; every lane's other 29 atoms (the amount, keys, owners, flags, the decimals,
+//! the instruction tag) and its link words to row `u` of the instruction table; lane 0's balance
+//! atoms to the start, the last lane's written balances to the end.
+//! `spl_token_checked_path.lanes` names the balance atoms, their public words and the amount, and
+//! holds the atoms of the example input; lane `u` moves `1 + u % 8`.
+//!
 //! *A family of N instances, three ways* (`family_cost`; same words, instance `u` at word
 //! `u * 256`, no links; same session): N flat copies as `SLBC` v1 AND rows, one `SLBC` v2
 //! `UniformRowBlock` of N instances, and one [`SimdWordAndCo`] of N lanes. Transparent (one
@@ -116,6 +135,11 @@ const ELIM_KEEP: &[u8] = include_bytes!("../../../../solana-lift/artifacts/spl_t
 const LANES_SLBC: &[u8] = include_bytes!("../../../../solana-lift/artifacts/spl_token_transfer_checked_lanes.slbc");
 const LANES_KEEP: &[u8] = include_bytes!("../../../../solana-lift/artifacts/spl_token_transfer_checked_lanes.keep");
 const LANES_FORMS: &[u8] = include_bytes!("../../../../solana-lift/artifacts/spl_token_transfer_checked_lanes.forms");
+const PATH_SLBC: &[u8] = include_bytes!("../../../../solana-lift/artifacts/spl_token_checked_path.slbc");
+const PATH_SLRN: &[u8] = include_bytes!("../../../../solana-lift/artifacts/spl_token_checked_path.slrn");
+const PATH_ELIM_SLBC: &[u8] = include_bytes!("../../../../solana-lift/artifacts/spl_token_checked_path_elim.slbc");
+const PATH_ELIM_SLRN: &[u8] = include_bytes!("../../../../solana-lift/artifacts/spl_token_checked_path_elim.slrn");
+const PATH_LANES: &[u8] = include_bytes!("../../../../solana-lift/artifacts/spl_token_checked_path.lanes");
 const STATEMENT: &[u8] = b"panzk-zkvm/checked-lanes/v1";
 const SEG: &str = "lanes";
 
@@ -131,6 +155,60 @@ enum Circuit {
     /// words `_lanes.keep` names: no public words, and every port position a lane word, a constant
     /// or a free value (`_lanes.forms`).
     Lanes,
+    /// The compiled path circuit with its held word (`spl_token_checked_path.slbc`), each lane the
+    /// run of its definitions (`.slrn`) on the lane's atoms.
+    Path,
+    /// Its linear witness elimination (`spl_token_checked_path_elim.slbc`, `.slrn`).
+    PathElim,
+}
+
+/// A path lane's circuit, its definitions and `spl_token_checked_path.lanes`.
+struct PathRun {
+    c: LoadedSlabCircuit,
+    slrn: &'static [u8],
+    atoms: usize,
+    /// The atom holding the amount.
+    amount: usize,
+    /// Per written balance, the atom that reads it and the public position of its new value.
+    ins: Vec<usize>,
+    outs: Vec<usize>,
+    /// The published positions' atoms: every atom but the balances.
+    published: Vec<usize>,
+    /// The atoms of the example input, lane 0's but for the amount.
+    start: Vec<u64>,
+}
+
+impl PathRun {
+    fn load(slbc: &[u8], slrn: &'static [u8]) -> Self {
+        let c = LoadedSlabCircuit::from_slbc_bytes(slbc).unwrap();
+        assert!(c.is_word_and_only());
+        let d: Vec<usize> = PATH_LANES.chunks_exact(8).map(|b| u64::from_le_bytes(b.try_into().unwrap()) as usize).collect();
+        let (atoms, public, s, amount) = (d[0], d[1], d[2], d[3]);
+        assert_eq!(c.pub_io_len(), public + 1, "the atoms, the written values and the held word");
+        let ins = d[4..4 + s].to_vec();
+        let outs = d[4 + s..4 + 2 * s].to_vec();
+        let start = d[4 + 2 * s..].iter().map(|&v| v as u64).collect::<Vec<_>>();
+        assert_eq!(start.len(), atoms);
+        let published = (0..atoms).filter(|a| !ins.contains(a)).collect();
+        Self { c, slrn, atoms, amount, ins, outs, published, start }
+    }
+
+    /// The public positions in port order: state_in ++ published ++ state_out ++ [the held word].
+    fn ports(&self) -> Vec<usize> {
+        let one = self.c.pub_io_len() - 1;
+        self.ins.iter().chain(&self.published).chain(&self.outs).chain([&one]).copied().collect()
+    }
+
+    /// The lane on atoms `xs`: the run of the definitions, which satisfies the circuit with the
+    /// atoms as its first public words and the held word 1, and the written balances.
+    fn lane(&self, xs: &[u64]) -> (Vec<u64>, Vec<u64>) {
+        let w = self.c.run(self.slrn, xs).unwrap();
+        let io: Vec<u64> = self.c.pub_io_words().iter().map(|&i| w[i]).collect();
+        self.c.check_witness(&io, &w).unwrap();
+        assert_eq!(&io[..self.atoms], xs, "the run starts from the atoms");
+        assert_eq!(io.last(), Some(&1));
+        (w, self.outs.iter().map(|&o| io[o]).collect())
+    }
 }
 
 /// Where one port position's value is in a lane (Lean `PortForm`).
@@ -166,6 +244,8 @@ fn port_forms(bytes: &[u8]) -> Vec<PortForm> {
 /// The circuit, its ports and the lane geometry, all read from the emitted bytes.
 struct Template {
     step: StepProgram,
+    /// [`Circuit::Path`] and [`Circuit::PathElim`]: the lane's circuit and definitions.
+    path: Option<PathRun>,
     system: WordSystem,
     /// [`Circuit::Reduced`] and [`Circuit::Lanes`]: the loaded circuit and, per lane word `k`, the
     /// trace word `keep[k]`.
@@ -196,7 +276,7 @@ impl Template {
         use PortForm::*;
         let step = StepProgram::from_lean_wprg(WPRG).unwrap();
         let ports = step.program().ports().clone();
-        let (s, p) = (ports.state_in.len(), ports.public.len());
+        let mut path = None;
         let (system, reduced, forms) = match circuit {
             Circuit::Trace => {
                 let bundle = WordCircuitBundle::from_lean_wprg_bytes(WPRG).unwrap();
@@ -220,6 +300,21 @@ impl Template {
                 assert_eq!(keep.len(), c.num_words());
                 (system, Some((c, keep)), port_forms(LANES_FORMS))
             }
+            Circuit::Path | Circuit::PathElim => {
+                let pr = match circuit {
+                    Circuit::Path => PathRun::load(PATH_SLBC, PATH_SLRN),
+                    _ => PathRun::load(PATH_ELIM_SLBC, PATH_ELIM_SLRN),
+                };
+                let io = pr.c.pub_io_words();
+                let forms = pr.ports().iter().map(|&k| Word(io[k])).collect();
+                let system = pr.c.word_system().unrolled();
+                path = Some(pr);
+                (system, None, forms)
+            }
+        };
+        let (s, p) = match &path {
+            Some(pr) => (pr.ins.len(), pr.published.len()),
+            None => (ports.state_in.len(), ports.public.len()),
         };
         assert_eq!(forms.len(), 2 * s + p + 1);
         let Word(one) = forms[2 * s + p] else { panic!("the constant-one position is not a lane word") };
@@ -261,6 +356,7 @@ impl Template {
         assert!(pins_one, "no row fixes the constant-one word");
         Self {
             step,
+            path,
             system,
             reduced,
             ports: forms,
@@ -401,6 +497,9 @@ fn chain(tpl: &Template) -> (Vec<u64>, Vec<(Vec<u64>, Vec<u64>)>) {
 }
 
 fn lanes(tpl: &Template, n: usize) -> Lanes {
+    if let Some(pr) = &tpl.path {
+        return path_lanes(tpl, pr, n);
+    }
     let (start, steps) = chain(tpl);
     assert_eq!(steps.len(), 4);
     let p = tpl.step.program();
@@ -428,6 +527,29 @@ fn lanes(tpl: &Template, n: usize) -> Lanes {
         public.push(x);
         afters.push(after.clone());
         state = after;
+    }
+    Lanes { start, public, traces, after: afters }
+}
+
+/// The path lanes: lane `u` moves `1 + u % 8` and starts from the balances lane `u - 1` wrote;
+/// the published words are the other atoms.
+fn path_lanes(tpl: &Template, pr: &PathRun, n: usize) -> Lanes {
+    let mut xs = pr.start.clone();
+    let start: Vec<u64> = pr.ins.iter().map(|&a| xs[a]).collect();
+    let (mut public, mut traces, mut afters) = (Vec::with_capacity(n), Vec::with_capacity(n), Vec::with_capacity(n));
+    for u in 0..n {
+        xs[pr.amount] = 1 + (u as u64 % 8);
+        let before: Vec<u64> = pr.ins.iter().map(|&a| xs[a]).collect();
+        let x: Vec<u64> = pr.published.iter().map(|&a| xs[a]).collect();
+        let (w, after) = pr.lane(&xs);
+        let io: Vec<u64> = before.iter().chain(&x).chain(&after).chain(&[1]).copied().collect();
+        tpl.check_ports(&io, &w).unwrap_or_else(|k| panic!("lane {u}, port position {k}"));
+        for (&a, &v) in pr.ins.iter().zip(&after) {
+            xs[a] = v;
+        }
+        traces.push(w);
+        public.push(x);
+        afters.push(after);
     }
     Lanes { start, public, traces, after: afters }
 }
@@ -698,6 +820,80 @@ fn sixteen(circuit: Circuit) {
     prove(&tpl, Form::Simd, &ok, words, Some(same)).unwrap();
 }
 
+/// Sixteen chained lanes of the compiled path circuit prove and verify in both forms; a lane with
+/// one word changed, a lane run from a balance the previous lane did not leave, and a receiver
+/// given another amount, start or end balance do not verify.
+#[test]
+fn sixteen_path_lanes() {
+    sixteen_path(Circuit::Path);
+}
+
+/// As [`sixteen_path_lanes`], every lane the linear witness elimination of the path circuit.
+#[test]
+fn sixteen_path_elim_lanes() {
+    sixteen_path(Circuit::PathElim);
+}
+
+fn sixteen_path(circuit: Circuit) {
+    let tpl = Template::load(circuit);
+    let pr = tpl.path.as_ref().unwrap();
+    let n = 16;
+    let ok = lanes(&tpl, n);
+    let layout = tpl.layout(4);
+    let words = table(&tpl, &layout, &ok);
+    for form in [Form::Simd, Form::Ragged] {
+        let cost = prove(&tpl, form, &ok, words.clone(), None).unwrap();
+        eprintln!("{circuit:?} {form:?} 16 lanes: {cost:?}");
+    }
+
+    // Lane 5's first written balance, changed in lane 5 and carried into lane 6: the link holds and
+    // lane 5's binding of that balance to its sum does not.
+    let mut changed = ok.traces.clone();
+    changed[5][tpl.state_word(0, true)] ^= 1;
+    changed[6][tpl.state_word(0, false)] ^= 1;
+    let changed = Lanes { traces: changed, ..ok.clone() };
+    for form in [Form::Simd, Form::Ragged] {
+        let e = prove(&tpl, form, &changed, table(&tpl, &layout, &changed), None).unwrap_err();
+        assert!(e.starts_with("verify lanes"), "one word, {form:?}: {e}");
+    }
+
+    // Lane 6 run from a balance lane 5 did not leave: its rows hold and the chain link does not.
+    let mut xs = pr.start.clone();
+    for (k, &a) in pr.ins.iter().enumerate() {
+        xs[a] = ok.after[5][k];
+    }
+    for (i, &a) in pr.published.iter().enumerate() {
+        xs[a] = ok.public[6][i];
+    }
+    xs[pr.ins[0]] += 1;
+    let mut other = ok.traces.clone();
+    other[6] = pr.lane(&xs).0;
+    let other = Lanes { traces: other, ..ok.clone() };
+    let e = prove(&tpl, Form::Simd, &other, table(&tpl, &layout, &other), None).unwrap_err();
+    assert!(e.starts_with("verify links"), "chain: {e}");
+
+    // The receiver's statement differs from the lanes: lane 3's amount, a balance at the start or
+    // at the end.
+    let end = ok.end();
+    let amount = pr.published.iter().position(|&a| a == pr.amount).unwrap();
+    let mut public = ok.public.clone();
+    public[3][amount] += 1;
+    let mut start = ok.start.clone();
+    start[1] += 1;
+    let mut last = end.to_vec();
+    last[0] -= 1;
+    for (what, receiver) in [
+        ("amount", Statement { public: &public, start: &ok.start, end }),
+        ("start", Statement { public: &ok.public, start: &start, end }),
+        ("end", Statement { public: &ok.public, start: &ok.start, end: &last }),
+    ] {
+        let e = prove(&tpl, Form::Simd, &ok, words.clone(), Some(receiver)).unwrap_err();
+        assert!(e.starts_with("verify links"), "{what}: {e}");
+    }
+    let same = Statement { public: &ok.public, start: &ok.start, end };
+    prove(&tpl, Form::Simd, &ok, words, Some(same)).unwrap();
+}
+
 fn peak_rss_kib() -> Option<u64> {
     let status = std::fs::read_to_string("/proc/self/status").ok()?;
     let line = status.lines().find(|l| l.starts_with("VmHWM:"))?;
@@ -714,7 +910,8 @@ fn reps() -> usize {
 
 /// Cost per lane: `CHECKED_LANES` (comma-separated powers of two, default `16,256,4096`),
 /// `CHECKED_LANES_FORM` (`simd`, `ragged`, `elim` / `elim-ragged` for the reduced circuit,
-/// `lanes` / `lanes-ragged` for the lane form),
+/// `lanes` / `lanes-ragged` for the lane form, `path` / `path-ragged` / `path-elim` /
+/// `path-elim-ragged` for the compiled path circuit),
 /// `CHECKED_LANES_REPS` (default 3; the best of them). One size per process gives that size's
 /// peak RSS.
 #[test]
@@ -727,6 +924,10 @@ fn lanes_cost() {
         Ok("elim-ragged") => (Circuit::Reduced, Form::Ragged),
         Ok("lanes") => (Circuit::Lanes, Form::Simd),
         Ok("lanes-ragged") => (Circuit::Lanes, Form::Ragged),
+        Ok("path") => (Circuit::Path, Form::Simd),
+        Ok("path-ragged") => (Circuit::Path, Form::Ragged),
+        Ok("path-elim") => (Circuit::PathElim, Form::Simd),
+        Ok("path-elim-ragged") => (Circuit::PathElim, Form::Ragged),
         _ => (Circuit::Trace, Form::Simd),
     };
     let reps = reps();
