@@ -1,5 +1,6 @@
 import PanZk.WitnessedCall.ResponseJson
 import PanZk.WitnessedCall.ResponseLayout
+import PanZk.WitnessedCall.ValueCommitGadgets
 
 /-! # `PanZk.WitnessedCall.ResponseReveal` — revealing parts of a hidden document
 
@@ -7,7 +8,7 @@ Regions that walk a checked parse tree (`ResponseTree.lean`) to what a `Reveal` 
 are public and made of object keys; the values stay in the arena.
 
 * `copy_run` on `(pa, pb)`, carried `[sa, sc, n]`: `n` bytes of the stream at `sa` from `pa` are
-  the `n` bytes of the stream at `sc` from `pb` (one lane a byte).
+  the `n` bytes of the stream at `sc` from `pb` (sixteen bytes a lane).
 * `find_key` for a key `k`, on a member cell, carried `[bb]`: the node of the first member whose
   key is `k`, or `0` when the object has none (`JObj.get?`).
 * `pathW`: follow a path of keys from a node, by one `find_key` region for each key; `0` when the
@@ -68,7 +69,240 @@ theorem toNat_sub_one (n : BitVec 64) (h : n ≠ 0#64) : (n - 1#64).toNat = n.to
     intro h0; exact h (BitVec.eq_of_toNat_eq (by rw [h0]; rfl))
   rw [BitVec.toNat_sub_of_le (by rw [BitVec.le_def]; show 1 ≤ _; omega)]; rfl
 
-/-! ## 1. Two runs of bytes are equal -/
+/-! ## 1. Two runs of bytes are equal
+
+`copy_run` compares sixteen bytes a lane: from each stream the three cells holding the bytes from
+its position, aligned to the position by the funnel shifter (`alignCellsW`), two words each; the
+words' exclusive or, masked to the bytes still to compare (`min n 16`), is zero. -/
+
+theorem sbit_add (mem : Heap) (c : BitVec 64) (q n : Nat) :
+    sbit mem (c + BitVec.ofNat 64 q) n = sbit mem c (n + 128 * q) := by
+  unfold sbit
+  have h1 : (n + 128 * q) / 64 % 2 = n / 64 % 2 := by omega
+  have h2 : (n + 128 * q) / 128 = q + n / 128 := by omega
+  have h3 : (n + 128 * q) % 64 = n % 64 := by omega
+  rw [h1, h2, h3, BitVec.ofNat_add, BitVec.add_assoc]
+
+/-- The `k ≤ 16` bytes from `pa` of the stream at `sa` and from `pb` of the stream at `sc` are
+equal when two words of each, aligned to those positions, agree on their low `8 k` bits. -/
+theorem bytes_of_windows (mem : Heap) (sa sc : BitVec 64) (pa pb k : Nat) (a0 a1 b0 b1 : BitVec 64)
+    (ha0 : Win (sbit mem (sa + BitVec.ofNat 64 (pa / 16))) (8 * (pa % 16) + 64 * 0) a0)
+    (ha1 : Win (sbit mem (sa + BitVec.ofNat 64 (pa / 16))) (8 * (pa % 16) + 64 * 1) a1)
+    (hb0 : Win (sbit mem (sc + BitVec.ofNat 64 (pb / 16))) (8 * (pb % 16) + 64 * 0) b0)
+    (hb1 : Win (sbit mem (sc + BitVec.ofNat 64 (pb / 16))) (8 * (pb % 16) + 64 * 1) b1) (hk : k ≤ 16)
+    (h0 : ∀ z < 64, z < 8 * k → a0.getLsbD z = b0.getLsbD z)
+    (h1 : ∀ z < 64, 64 + z < 8 * k → a1.getLsbD z = b1.getLsbD z) :
+    streamBytes mem sa pa k = streamBytes mem sc pb k := by
+  unfold streamBytes
+  apply List.map_congr_left
+  intro t ht
+  have ht : t < k := List.mem_range.mp ht
+  apply Nat.eq_of_testBit_eq
+  intro j
+  by_cases hj : j < 8
+  · rw [streamByte_bit mem sa _ j hj, streamByte_bit mem sc _ j hj]
+    have ea : sbit mem sa (8 * (pa + t) + j) =
+        sbit mem (sa + BitVec.ofNat 64 (pa / 16)) (8 * (pa % 16) + (8 * t + j)) := by
+      rw [sbit_add]; congr 1; omega
+    have eb : sbit mem sc (8 * (pb + t) + j) =
+        sbit mem (sc + BitVec.ofNat 64 (pb / 16)) (8 * (pb % 16) + (8 * t + j)) := by
+      rw [sbit_add]; congr 1; omega
+    rw [ea, eb]
+    by_cases hlo : 8 * t + j < 64
+    · have xa := ha0 (8 * t + j) hlo
+      have xb := hb0 (8 * t + j) hlo
+      rw [Nat.mul_zero, Nat.add_zero] at xa xb
+      rw [← xa, ← xb]
+      exact h0 _ hlo (by omega)
+    · obtain ⟨y, hy⟩ : ∃ y, 8 * t + j = 64 + y := ⟨8 * t + j - 64, by omega⟩
+      have hz : y < 64 := by omega
+      have xa := ha1 y hz
+      have xb := hb1 y hz
+      rw [show 8 * (pa % 16) + 64 * 1 + y = 8 * (pa % 16) + (8 * t + j) by omega] at xa
+      rw [show 8 * (pb % 16) + 64 * 1 + y = 8 * (pb % 16) + (8 * t + j) by omega] at xb
+      rw [← xa, ← xb]
+      exact h1 y hz (by omega)
+  · have h256 : 256 ≤ 2 ^ j := Nat.le_trans (by decide : 256 ≤ 2 ^ 8) (Nat.pow_le_pow_right (by decide) (by omega))
+    rw [Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le (streamByte_lt mem sa _) h256),
+      Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le (streamByte_lt mem sc _) h256)]
+
+theorem masked_eq (a0 b0 m0 a1 b1 m1 : BitVec 64) (h : ((a0 ^^^ b0) &&& m0) ||| ((a1 ^^^ b1) &&& m1) = 0#64)
+    (z : Nat) : (m0.getLsbD z = true → a0.getLsbD z = b0.getLsbD z) ∧
+      (m1.getLsbD z = true → a1.getLsbD z = b1.getLsbD z) := by
+  have h' := congrArg (fun w => w.getLsbD z) h
+  simp only [BitVec.getLsbD_or, BitVec.getLsbD_and, BitVec.getLsbD_xor, BitVec.getLsbD_zero] at h'
+  revert h'
+  generalize a0.getLsbD z = x0
+  generalize b0.getLsbD z = y0
+  generalize m0.getLsbD z = w0
+  generalize a1.getLsbD z = x1
+  generalize b1.getLsbD z = y1
+  generalize m1.getLsbD z = w1
+  revert x0 y0 w0 x1 y1 w1
+  decide
+
+theorem and_low_toNat (x : BitVec 64) (k : Nat) (hk : k < 64) :
+    (x &&& BitVec.ofNat 64 (2 ^ k - 1)).toNat = x.toNat % 2 ^ k := by
+  rw [BitVec.toNat_and, toNat_ofNat_lt _ (by have := Nat.pow_lt_pow_right (by decide : 1 < 2) hk; omega),
+    Nat.and_two_pow_sub_one_eq_mod]
+
+/-- Two words of the stream at cell `s` from byte `p`: the cell `s + p / 16` and the two after it,
+aligned to byte `p % 16` (`alignCellsW`). -/
+def win16W (one p s : W .u64) : SemM (W .u64 × W .u64) := do
+  let m15 ← constW (BitVec.ofNat 64 (2 ^ 4 - 1))
+  let q ← shrW p 4
+  let c ← addW s q
+  let o ← andW p m15
+  let ws ← alignCellsW 3 one o c
+  pure (ws.getD 0 ⟨0⟩, ws.getD 1 ⟨0⟩)
+
+theorem bwp_win16W {mem : Heap} {sponge : SpongeRel} {CallOk : SRec → Prop}
+    {V : Nat → BitVec 64} {g : W .mask} {n : Nat} {es : ESt} {one p s : W .u64}
+    (hone : V one.id = 1#64) (h1 : one.id < n) (hp : p.id < n) (hs : s.id < n) :
+    SemBWP mem sponge CallOk V g true n es (win16W one p s) (fun out n' _ =>
+      n ≤ n' ∧ out.1.id < n' ∧ out.2.id < n' ∧
+      Win (sbit mem (V s.id + BitVec.ofNat 64 ((V p.id).toNat / 16))) (8 * ((V p.id).toNat % 16) + 64 * 0)
+        (V out.1.id) ∧
+      Win (sbit mem (V s.id + BitVec.ofNat 64 ((V p.id).toNat / 16))) (8 * ((V p.id).toNat % 16) + 64 * 1)
+        (V out.2.id)) := by
+  unfold win16W
+  refine (SemBWP.of_semWP (wp_constW _)).step ?_
+  intro m15 n1 _ _ ⟨hn1, hm15, _, hm15v⟩
+  refine (SemBWP.of_semWP (wp_shrW (by omega))).step ?_
+  intro q n2 _ _ ⟨hn2, hq, _, hqv⟩
+  refine (SemBWP.of_semWP (wp_addW (by omega) (by omega))).step ?_
+  intro c n3 _ _ ⟨hn3, hc, _, hcv⟩
+  refine (SemBWP.of_semWP (wp_andW (by omega) (by omega))).step ?_
+  intro o n4 _ _ ⟨hn4, ho, _, hov⟩
+  have hoN : (V o.id).toNat = (V p.id).toNat % 16 := by
+    rw [hov, hm15v]; exact and_low_toNat _ 4 (by decide)
+  have hc' : V c.id = V s.id + BitVec.ofNat 64 ((V p.id).toNat / 16) := by
+    rw [hcv, hqv]; show V s.id + V p.id >>> 4 = _; rw [shr4_eq]
+  refine (bwp_alignCellsW 3 hone (by omega) (by omega) (by omega) (by rw [hoN]; omega)).step ?_
+  intro ws n5 _ _ ⟨hn5, hlen, hid, hw⟩
+  refine SemBWP.pure fun _ _ _ => ⟨by omega, hid _ (getD_mem ws ⟨0⟩ 0 (by omega)), hid _ (getD_mem ws ⟨0⟩ 1 (by omega)), ?_, ?_⟩
+  · have h := hw 0 (by omega); rwa [hc', hoN] at h
+  · have h := hw 1 (by omega); rwa [hc', hoN] at h
+
+/-- The masks of the low `8 min(n, 16)` bits of a pair of words: `lowMaskW` of `n % 8` in the
+word that holds byte `n` when `n < 16`, all ones below it, zero above it. -/
+def mask16W (n : W .u64) : SemM (W .u64 × W .u64) := do
+  let m7 ← constW (BitVec.ofNat 64 (2 ^ 3 - 1))
+  let s ← andW n m7
+  let s1 ← shrW s 1
+  let s2 ← shrW s 2
+  let lo ← lowMaskW s s1 s2
+  let ones ← constW (BitVec.allOnes 64)
+  let z ← constW 0#64
+  let c8 ← constW 8#64
+  let c16 ← constW 16#64
+  let hi ← leW c8 n
+  let full ← leW c16 n
+  let x0 ← muxW hi ones lo
+  let x1 ← muxW hi lo z
+  let m0 ← muxW full ones x0
+  let m1 ← muxW full ones x1
+  pure (m0, m1)
+
+theorem bwp_mask16W {mem : Heap} {sponge : SpongeRel} {CallOk : SRec → Prop}
+    {V : Nat → BitVec 64} {g : W .mask} {gVal : Bool} {k : Nat} {es : ESt} {n : W .u64} (hn : n.id < k) :
+    SemBWP mem sponge CallOk V g gVal k es (mask16W n) (fun out k' _ =>
+      k ≤ k' ∧ out.1.id < k' ∧ out.2.id < k' ∧
+      (∀ z < 64, (V out.1.id).getLsbD z = decide (z < 8 * min (V n.id).toNat 16)) ∧
+      (∀ z < 64, (V out.2.id).getLsbD z = decide (64 + z < 8 * min (V n.id).toNat 16))) := by
+  unfold mask16W
+  refine (SemBWP.of_semWP (wp_constW _)).step ?_
+  intro m7 n11 _ _ ⟨hn11, hm7, _, hm7v⟩
+  refine (SemBWP.of_semWP (wp_andW (by omega) (by omega))).step ?_
+  intro s n12 _ _ ⟨hn12, hs, _, hsv⟩
+  refine (SemBWP.of_semWP (wp_shrW (by omega))).step ?_
+  intro s1 n13 _ _ ⟨hn13, hs1, _, hs1v⟩
+  refine (SemBWP.of_semWP (wp_shrW (by omega))).step ?_
+  intro s2 n14 _ _ ⟨hn14, hs2, _, hs2v⟩
+  have hsN : (V s.id).toNat = (V n.id).toNat % 8 := by
+    rw [hsv, hm7v]; exact and_low_toNat _ 3 (by decide)
+  have b1 : (V s1.id).getLsbD 0 = (V s.id).toNat.testBit 1 := by rw [hs1v]; simp; rfl
+  have b2 : (V s2.id).getLsbD 0 = (V s.id).toNat.testBit 2 := by rw [hs2v]; simp; rfl
+  refine (bwp_lowMaskW (by omega) (by omega) (by omega) (by rw [hsN]; omega) b1 b2).step ?_
+  intro lo n15 _ _ ⟨hn15, hlo, hlov⟩
+  refine (SemBWP.of_semWP (wp_constW _)).step ?_
+  intro ones n16 _ _ ⟨hn16, hones, _, honesv⟩
+  refine (SemBWP.of_semWP (wp_constW _)).step ?_
+  intro z n17 _ _ ⟨hn17, hz, _, hzv⟩
+  refine (SemBWP.of_semWP (wp_constW _)).step ?_
+  intro c8 n18 _ _ ⟨hn18, hc8, _, hc8v⟩
+  refine (SemBWP.of_semWP (wp_constW _)).step ?_
+  intro c16 n19 _ _ ⟨hn19, hc16, _, hc16v⟩
+  refine (SemBWP.of_semWP (wp_leW (a := c8) (b := n) (by omega) (by omega))).step ?_
+  intro hi n20 _ _ ⟨hn20, hhi, _, hhiv⟩
+  refine (SemBWP.of_semWP (wp_leW (a := c16) (b := n) (by omega) (by omega))).step ?_
+  intro full n21 _ _ ⟨hn21, hfull, _, hfullv⟩
+  refine (SemBWP.of_semWP (wp_muxW (by omega) (by omega) (by omega))).step ?_
+  intro x0 n22 _ _ ⟨hn22, hx0, _, hx0v⟩
+  refine (SemBWP.of_semWP (wp_muxW (by omega) (by omega) (by omega))).step ?_
+  intro x1 n23 _ _ ⟨hn23, hx1, _, hx1v⟩
+  refine (SemBWP.of_semWP (wp_muxW (by omega) (by omega) (by omega))).step ?_
+  intro m0 n24 _ _ ⟨hn24, hm0, _, hm0v⟩
+  refine (SemBWP.of_semWP (wp_muxW (by omega) (by omega) (by omega))).step ?_
+  intro m1 n25 _ _ ⟨hn25, hm1, _, hm1v⟩
+  refine SemBWP.pure fun _ _ _ => ?_
+  have hfb : (V full.id).getLsbD 0 = decide (16 ≤ (V n.id).toNat) := by
+    rw [hfullv, maskOf_getLsbD_zero, hc16v, toNat_ofNat_lt 16 (by decide)]
+  have hhb : (V hi.id).getLsbD 0 = decide (8 ≤ (V n.id).toNat) := by
+    rw [hhiv, maskOf_getLsbD_zero, hc8v, toNat_ofNat_lt 8 (by decide)]
+  refine ⟨by omega, (by show m0.id < _; omega), (by show m1.id < _; omega), fun z hz => ?_, fun z hz => ?_⟩
+  · show (V m0.id).getLsbD z = _
+    have hl := hlov z hz
+    rw [hsN] at hl
+    rw [hm0v, hfb, hx0v, hhb]
+    by_cases hf : 16 ≤ (V n.id).toNat
+    · rw [ite_cond_eq_true _ _ (eq_true (decide_eq_true hf)), honesv, BitVec.getLsbD_allOnes, decide_eq_decide]; omega
+    · rw [ite_cond_eq_false _ _ (eq_false (by simpa using hf))]
+      by_cases hh : 8 ≤ (V n.id).toNat
+      · rw [ite_cond_eq_true _ _ (eq_true (decide_eq_true hh)), honesv, BitVec.getLsbD_allOnes, decide_eq_decide]; omega
+      · rw [ite_cond_eq_false _ _ (eq_false (by simpa using hh)), hl, decide_eq_decide]; omega
+  · show (V m1.id).getLsbD z = _
+    have hl := hlov z hz
+    rw [hsN] at hl
+    rw [hm1v, hfb, hx1v, hhb]
+    by_cases hf : 16 ≤ (V n.id).toNat
+    · rw [ite_cond_eq_true _ _ (eq_true (decide_eq_true hf)), honesv, BitVec.getLsbD_allOnes, decide_eq_decide]; omega
+    · rw [ite_cond_eq_false _ _ (eq_false (by simpa using hf))]
+      by_cases hh : 8 ≤ (V n.id).toNat
+      · rw [ite_cond_eq_true _ _ (eq_true (decide_eq_true hh)), hl, decide_eq_decide]; omega
+      · rw [ite_cond_eq_false _ _ (eq_false (by simpa using hh)), hzv, BitVec.getLsbD_zero, eq_comm, decide_eq_false_iff_not]; omega
+
+/-- One lane of `copy_run`: the masked comparison of its two windows, and the next lane's
+contract when more than sixteen bytes remain, give the contract. -/
+theorem copy_lane (mem : Heap) (sa sc a0 a1 n : BitVec 64) (w0 w1 v0 v1 m0 m1 : BitVec 64)
+    (hw0 : Win (sbit mem (sa + BitVec.ofNat 64 (a0.toNat / 16))) (8 * (a0.toNat % 16) + 64 * 0) w0)
+    (hw1 : Win (sbit mem (sa + BitVec.ofNat 64 (a0.toNat / 16))) (8 * (a0.toNat % 16) + 64 * 1) w1)
+    (hv0 : Win (sbit mem (sc + BitVec.ofNat 64 (a1.toNat / 16))) (8 * (a1.toNat % 16) + 64 * 0) v0)
+    (hv1 : Win (sbit mem (sc + BitVec.ofNat 64 (a1.toNat / 16))) (8 * (a1.toNat % 16) + 64 * 1) v1)
+    (hm0 : ∀ z < 64, m0.getLsbD z = decide (z < 8 * min n.toNat 16))
+    (hm1 : ∀ z < 64, m1.getLsbD z = decide (64 + z < 8 * min n.toNat 16))
+    (hzero : ((w0 ^^^ v0) &&& m0) ||| ((w1 ^^^ v1) &&& m1) = 0#64)
+    (hnext : 16 < n.toNat → (a0 + 16#64).toNat + (n - 16#64).toNat < 2 ^ 62 →
+      (a1 + 16#64).toNat + (n - 16#64).toNat < 2 ^ 62 →
+      streamBytes mem sa (a0 + 16#64).toNat (n - 16#64).toNat = streamBytes mem sc (a1 + 16#64).toNat (n - 16#64).toNat) :
+    a0.toNat + n.toNat < 2 ^ 62 → a1.toNat + n.toNat < 2 ^ 62 →
+      streamBytes mem sa a0.toNat n.toNat = streamBytes mem sc a1.toNat n.toNat := by
+  intro hA hB
+  have hfirst : streamBytes mem sa a0.toNat (min n.toNat 16) = streamBytes mem sc a1.toNat (min n.toNat 16) :=
+    bytes_of_windows mem sa sc a0.toNat a1.toNat _ _ _ _ _ hw0 hw1 hv0 hv1 (by omega)
+      (fun z hz hk => (masked_eq _ _ _ _ _ _ hzero z).1 (by rw [hm0 z hz]; simpa using hk))
+      (fun z hz hk => (masked_eq _ _ _ _ _ _ hzero z).2 (by rw [hm1 z hz]; simpa using hk))
+  by_cases hbig : 16 < n.toNat
+  · have hc := hnext hbig
+    have e1 : (a0 + 16#64).toNat = a0.toNat + 16 := toNat_addK a0 16 (by omega)
+    have e2 : (a1 + 16#64).toNat = a1.toNat + 16 := toNat_addK a1 16 (by omega)
+    have e3 : (n - 16#64).toNat = n.toNat - 16 :=
+      BitVec.toNat_sub_of_le (by rw [BitVec.le_def]; show 16 ≤ _; omega)
+    rw [e1, e2, e3] at hc
+    rw [show min n.toNat 16 = 16 by omega] at hfirst
+    rw [show n.toNat = 16 + (n.toNat - 16) by omega, streamBytes_add, streamBytes_add, hfirst,
+      hc (by omega) (by omega)]
+  · rwa [show min n.toNat 16 = n.toNat by omega] at hfirst
 
 def copyProg (id : Nat) : SemM (W .u64) := do
   let pa ← arg0W
@@ -76,16 +310,22 @@ def copyProg (id : Nat) : SemM (W .u64) := do
   let sa ← carryInW 0
   let sc ← carryInW 1
   let n ← carryInW 2
-  let more ← neZeroW n
-  let x ← byteAtW sa pa
-  let y ← byteAtW sc pb
-  let e ← eqW x y
-  let nm ← notW more
-  let ok ← orW nm e
-  requireW ok
-  let pa1 ← addKW pa 1#64
-  let pb1 ← addKW pb 1#64
-  let n1 ← subKW n 1#64
+  let one ← constW 1#64
+  let a ← win16W one pa sa
+  let b ← win16W one pb sc
+  let m ← mask16W n
+  let d0 ← xorW a.1 b.1
+  let d1 ← xorW a.2 b.2
+  let e0 ← andW d0 m.1
+  let e1 ← andW d1 m.2
+  let e ← orW e0 e1
+  let z ← constW 0#64
+  requireEqW e z
+  let c16 ← constW 16#64
+  let more ← ltW c16 n
+  let pa1 ← addKW pa 16#64
+  let pb1 ← addKW pb 16#64
+  let n1 ← subKW n 16#64
   let sid ← constW (BitVec.ofNat 64 id)
   let _r ← withGuard more (callW sid pa1 pb1 [sa, sc, n1])
   pure n
@@ -103,60 +343,77 @@ theorem copy_satisfies (book : SemBook) (id : Nat) (hid : id < 2 ^ 64) (C : Book
     (hC : C id = copyC) (sponge : SpongeRel) : RegionSatisfiesContract book sponge C (copySrc id) := by
   refine region3 book sponge C id "copy_run" (copyProg id) ?_
   intro mem a0 a1 sa sc n V es h0 h1 h2 h3 h4
-  simp only [copyProg, arg0W, arg1W, carryInW, sem_pure_bind, Nat.reduceAdd, hC]
-  refine (SemBWP.of_semWP (wp_neZeroW (by dsimp only; omega))).step ?_
-  intro more n1 _ _ ⟨hn1, hmore, _, hmorev⟩
-  refine (bwp_byteAtW (by dsimp only; omega) (by dsimp only; omega)).step ?_
-  intro x n2 _ _ ⟨hn2, hx, hxv⟩
-  refine (bwp_byteAtW (by dsimp only; omega) (by dsimp only; omega)).step ?_
-  intro y n3 _ _ ⟨hn3, hy, hyv⟩
-  refine (SemBWP.of_semWP (wp_eqW (by omega) (by omega))).step ?_
-  intro e n4 _ _ ⟨hn4, he, _, hev⟩
-  refine (SemBWP.of_semWP (wp_notW (by omega))).step ?_
-  intro nm n5 _ _ ⟨hn5, hnm, _, hnmv⟩
-  refine (SemBWP.of_semWP (wp_orW (by omega) (by omega))).step ?_
-  intro ok n6 _ _ ⟨hn6, hok, _, hokv⟩
-  refine (SemBWP.of_semWP (wp_requireW (by omega))).step ?_
-  intro _ n7 _ _ ⟨hn7, _, hreq⟩
-  refine (SemBWP.of_semWP (wp_addKW (by dsimp only; omega))).step ?_
-  intro pa1 n8 _ _ ⟨hn8, hpa1, _, hpa1v⟩
-  refine (SemBWP.of_semWP (wp_addKW (by dsimp only; omega))).step ?_
-  intro pb1 n9 _ _ ⟨hn9, hpb1, _, hpb1v⟩
-  refine (SemBWP.of_semWP (wp_subKW (by dsimp only; omega))).step ?_
-  intro nn1 n10 _ _ ⟨hn10, hnn1, _, hnn1v⟩
+  rw [hC]
+  unfold copyProg
+  refine (SemBWP.of_semWP (wp_arg0W _ (by omega))).step ?_
+  intro pa k0 es0 _ ⟨rfl, rfl, _, hpa, hpav⟩
+  refine (SemBWP.of_semWP (wp_arg1W _ (by omega))).step ?_
+  intro pb k1 es1 _ ⟨rfl, rfl, _, hpb, hpbv⟩
+  refine (SemBWP.of_semWP (wp_carryInW 0 _ (by omega))).step ?_
+  intro saw k2 es2 _ ⟨rfl, rfl, _, hsaw, hsawv⟩
+  refine (SemBWP.of_semWP (wp_carryInW 1 _ (by omega))).step ?_
+  intro scw k3 es3 _ ⟨rfl, rfl, _, hscw, hscwv⟩
+  refine (SemBWP.of_semWP (wp_carryInW 2 _ (by omega))).step ?_
+  intro nw k4 es4 _ ⟨rfl, rfl, _, hnw, hnwv⟩
+  have hpa' : V pa.id = a0 := hpav.trans h0
+  have hpb' : V pb.id = a1 := hpbv.trans h1
+  have hsa' : V saw.id = sa := hsawv.trans h2
+  have hsc' : V scw.id = sc := hscwv.trans h3
+  have hn' : V nw.id = n := hnwv.trans h4
   refine (SemBWP.of_semWP (wp_constW _)).step ?_
-  intro sid n11 _ _ ⟨hn11, hsid, _, hsidv⟩
+  intro one n1 _ _ ⟨hn1, hone, _, honev⟩
+  refine (bwp_win16W (p := pa) (s := saw) honev hone (by omega) (by omega)).step ?_
+  intro wa n2 _ _ ⟨hn2, hwa1, hwa2, hwa1v, hwa2v⟩
+  refine (bwp_win16W (p := pb) (s := scw) honev (by omega) (by omega) (by omega)).step ?_
+  intro wb n3 _ _ ⟨hn3, hwb1, hwb2, hwb1v, hwb2v⟩
+  refine (bwp_mask16W (n := nw) (by omega)).step ?_
+  intro m n4 _ _ ⟨hn4, hm1, hm2, hm1v, hm2v⟩
+  refine (SemBWP.of_semWP (wp_xorW (by omega) (by omega))).step ?_
+  intro d0 n5 _ _ ⟨hn5, hd0, _, hd0v⟩
+  refine (SemBWP.of_semWP (wp_xorW (by omega) (by omega))).step ?_
+  intro d1 n6 _ _ ⟨hn6, hd1, _, hd1v⟩
+  refine (SemBWP.of_semWP (wp_andW (by omega) (by omega))).step ?_
+  intro e0 n7 _ _ ⟨hn7, he0, _, he0v⟩
+  refine (SemBWP.of_semWP (wp_andW (by omega) (by omega))).step ?_
+  intro e1 n8 _ _ ⟨hn8, he1, _, he1v⟩
+  refine (SemBWP.of_semWP (wp_orW (by omega) (by omega))).step ?_
+  intro e n9 _ _ ⟨hn9, he, _, hev⟩
+  refine (SemBWP.of_semWP (wp_constW _)).step ?_
+  intro z n10 _ _ ⟨hn10, hz, _, hzv⟩
+  refine (SemBWP.of_semWP (wp_requireEqW (by omega) (by omega))).step ?_
+  intro _ n11 _ _ ⟨hn11, _, hreq⟩
+  refine (SemBWP.of_semWP (wp_constW _)).step ?_
+  intro c16 n12 _ _ ⟨hn12, hc16, _, hc16v⟩
+  refine (SemBWP.of_semWP (wp_ltW (a := c16) (b := nw) (by omega) (by omega))).step ?_
+  intro more n13 _ _ ⟨hn13, hmore, _, hmorev⟩
+  refine (SemBWP.of_semWP (wp_addKW (a := pa) (by omega))).step ?_
+  intro pa1 n14 _ _ ⟨hn14, hpa1, _, hpa1v⟩
+  refine (SemBWP.of_semWP (wp_addKW (a := pb) (by omega))).step ?_
+  intro pb1 n15 _ _ ⟨hn15, hpb1, _, hpb1v⟩
+  refine (SemBWP.of_semWP (wp_subKW (a := nw) (by omega))).step ?_
+  intro nn1 n16 _ _ ⟨hn16, hnn1, _, hnn1v⟩
+  refine (SemBWP.of_semWP (wp_constW _)).step ?_
+  intro sid n17 _ _ ⟨hn17, hsid, _, hsidv⟩
   refine bwp_guardCall (by omega) (by omega) (by omega) (by omega) (by
     intro w hw; simp only [List.mem_cons, List.not_mem_nil, or_false] at hw
-    rcases hw with rfl | rfl | rfl <;> first | omega | (dsimp only; omega)) ?_
-  intro r n12 _ hn12 hr hrT _
+    rcases hw with rfl | rfl | rfl <;> omega) ?_
+  intro r n18 _ hn18 hr hrT _
   refine SemBWP.pure (fun _ _ _ => ?_)
   -- the contract
-  intro hA hB
-  simp only [h0, h1, h2, h3, h4] at hxv hyv hmorev hpa1v hpb1v hnn1v
-  by_cases hz : n = 0#64
-  · subst hz; rfl
-  · have hmb : (V more.id).getLsbD 0 = true := by rw [hmorev, maskOf_getLsbD_zero]; simpa using hz
-    have hbyte : streamByte mem sa a0.toNat = streamByte mem sc a1.toNat := by
-      have h := hreq rfl
-      rw [hokv, BitVec.getLsbD_or, hnmv, not_bit, hmb, hev, maskOf_getLsbD_zero] at h
-      simp only [Bool.not_true, Bool.false_or, decide_eq_true_eq] at h
-      rw [hxv, hyv] at h
-      have h' := congrArg BitVec.toNat h
-      rwa [toNat_ofNat_lt _ (by have := streamByte_lt mem sa a0.toNat; omega),
-        toNat_ofNat_lt _ (by have := streamByte_lt mem sc a1.toNat; omega)] at h'
-    have hc := hrT hmb
-    simp only [hsidv, toNat_ofNat_lt _ hid, hC, copyC, List.map_cons, List.map_nil, h2, h3, hpa1v,
-      hpb1v, hnn1v] at hc
-    have e1 : (a0 + 1#64).toNat = a0.toNat + 1 := toNat_addK a0 1 (by omega)
-    have e2 : (a1 + 1#64).toNat = a1.toNat + 1 := toNat_addK a1 1 (by omega)
-    obtain ⟨m, hm⟩ : ∃ m, n.toNat = m + 1 := ⟨n.toNat - 1, by
-      have := toNat_sub_one n hz
-      have hn : n.toNat ≠ 0 := fun h0 => hz (BitVec.eq_of_toNat_eq (by rw [h0]; rfl))
-      omega⟩
-    rw [e1, e2, toNat_sub_one n hz, hm, Nat.add_sub_cancel] at hc
-    rw [hm] at hA hB ⊢
-    rw [streamBytes_succ, streamBytes_succ, hbyte, hc (by omega) (by omega)]
+  rw [hpa', hsa'] at hwa1v hwa2v
+  rw [hpb', hsc'] at hwb1v hwb2v
+  rw [hn'] at hm1v hm2v hmorev hnn1v
+  rw [hpa'] at hpa1v
+  rw [hpb'] at hpb1v
+  have hzero : ((V wa.1.id ^^^ V wb.1.id) &&& V m.1.id) ||| ((V wa.2.id ^^^ V wb.2.id) &&& V m.2.id) = 0#64 := by
+    rw [← hd0v, ← hd1v, ← he0v, ← he1v, ← hev, hreq rfl, hzv]
+  refine copy_lane mem sa sc a0 a1 n _ _ _ _ _ _ hwa1v hwa2v hwb1v hwb2v hm1v hm2v hzero (fun hbig => ?_)
+  have hmb : (V more.id).getLsbD 0 = true := by
+    rw [hmorev, maskOf_getLsbD_zero, hc16v, toNat_ofNat_lt 16 (by decide)]; simpa using hbig
+  have hc := hrT hmb
+  simp only [hsidv, toNat_ofNat_lt _ hid, hC, copyC, List.map_cons, List.map_nil, hsa', hsc', hpa1v,
+    hpb1v, hnn1v] at hc
+  exact hc
 
 /-! ## 2. The member of an object with a key -/
 
@@ -204,7 +461,7 @@ theorem find_satisfies (book : SemBook) (id : Nat) (hid : id < 2 ^ 64) (k : Byte
   change V cell.1.id = (mem (V 0)).1 at hc0v
   change V cell.2.id = (mem (V 0)).2 at hc1v
   rw [h0] at hc0v hc1v
-  refine (SemBWP.of_semWP (wp_addKW (by dsimp only; omega))).step ?_
+  refine (SemBWP.of_semWP (wp_addKW (by first | omega | (dsimp only; omega)))).step ?_
   intro c1 n2 _ _ ⟨hn2, hc1id, _, hc1wv⟩
   simp only [h0] at hc1wv
   refine (bwp_consReadW (p := c1.toConsPtr) (by exact hc1id)).step ?_
@@ -227,7 +484,7 @@ theorem find_satisfies (book : SemBook) (id : Nat) (hid : id < 2 ^ 64) (k : Byte
   intro cl n9 _ _ ⟨hn9, hcl, _, hclv⟩
   refine (SemBWP.of_semWP (wp_eqW (by omega) (by omega))).step ?_
   intro lenEq n10 _ _ ⟨hn10, hlenEq, _, hlenEqv⟩
-  refine (bwp_matchW false (esc k) key.1 lenEq _ _ (by dsimp only; omega) (by omega) (by omega) hk).step ?_
+  refine (bwp_matchW false (esc k) key.1 lenEq _ _ (by first | omega | (dsimp only; omega)) (by omega) (by omega) hk).step ?_
   intro hit n11 _ _ ⟨hn11, hhit, hhitv⟩
   refine (SemBWP.of_semWP (wp_notW (by omega))).step ?_
   intro cons n12 _ _ ⟨hn12, hcons, _, hconsv⟩
@@ -528,7 +785,7 @@ theorem first_satisfies (book : SemBook) (id copyId : Nat) (hid : id < 2 ^ 64) (
   intro nz n2 _ _ ⟨hn2, hnz, _, hnzv⟩
   refine (SemBWP.of_semWP (wp_requireW (by omega))).step ?_
   intro _ n3 _ _ ⟨hn3, _, hreqnz⟩
-  refine (bwp_pathW fk cell.1 _ _ hfk (by dsimp only; omega) (by omega)).step ?_
+  refine (bwp_pathW fk cell.1 _ _ hfk (by first | omega | (dsimp only; omega)) (by omega)).step ?_
   intro r n4 _ _ ⟨hn4, hr, hr0, hrn⟩
   simp only [h2] at hrn
   refine (SemBWP.of_semWP (wp_neZeroW (by omega))).step ?_
@@ -540,11 +797,11 @@ theorem first_satisfies (book : SemBook) (id copyId : Nat) (hid : id < 2 ^ 64) (
   change V span.2.id = (mem (V r.id)).2 at hs1v
   refine (SemBWP.of_semWP (wp_subW (by omega) (by omega))).step ?_
   intro len n7 _ _ ⟨hn7, hlen, _, hlenv⟩
-  refine (SemBWP.of_semWP (wp_eqW (by omega) (by dsimp only; omega))).step ?_
+  refine (SemBWP.of_semWP (wp_eqW (by omega) (by first | omega | (dsimp only; omega)))).step ?_
   intro lenOk n8 _ _ ⟨hn8, hlenOk, _, hlenOkv⟩
   refine (SemBWP.of_semWP (wp_constW _)).step ?_
   intro l n9 _ _ ⟨hn9, hl, _, hlv⟩
-  refine (SemBWP.of_semWP (wp_ltW (by dsimp only; omega) (by omega))).step ?_
+  refine (SemBWP.of_semWP (wp_ltW (by first | omega | (dsimp only; omega)) (by omega))).step ?_
   intro small n10 _ _ ⟨hn10, hsmall, _, hsmallv⟩
   refine (SemBWP.of_semWP (wp_notW (by omega))).step ?_
   intro nf n11 _ _ ⟨hn11, hnf, _, hnfv⟩
@@ -685,7 +942,7 @@ theorem text_satisfies (book : SemBook) (id copyId : Nat) (hid : id < 2 ^ 64) (h
   simp only [textProg, arg0W, arg1W, carryInW, sem_pure_bind, Nat.reduceAdd, hC]
   refine (SemBWP.of_semWP (wp_constW _)).step ?_
   intro l n1 _ _ ⟨hn1, hl, _, hlv⟩
-  refine (SemBWP.of_semWP (wp_requireLtW (by dsimp only; omega) (by omega))).step ?_
+  refine (SemBWP.of_semWP (wp_requireLtW (by first | omega | (dsimp only; omega)) (by omega))).step ?_
   intro _ n2 _ _ ⟨hn2, _, hposlt⟩
   have hpos : a1.toNat < 2 ^ 60 := by
     have := hposlt rfl; simp only [h1, hlv, limit_toNat] at this; exact this
@@ -697,7 +954,7 @@ theorem text_satisfies (book : SemBook) (id copyId : Nat) (hid : id < 2 ^ 64) (h
   rw [h0] at hc0v hc1v
   refine (SemBWP.of_semWP (wp_isZeroW (by omega))).step ?_
   intro isNil n4 _ _ ⟨hn4, hisNil, _, hisNilv⟩
-  refine (bwp_pathW fk cell.1 _ _ hfk (by dsimp only; omega) (by omega)).step ?_
+  refine (bwp_pathW fk cell.1 _ _ hfk (by first | omega | (dsimp only; omega)) (by omega)).step ?_
   intro r n5 _ _ ⟨hn5, hr, hr0, hrn⟩
   simp only [h2] at hrn
   refine (SemBWP.of_semWP (wp_neZeroW (by omega))).step ?_
@@ -732,11 +989,11 @@ theorem text_satisfies (book : SemBook) (id copyId : Nat) (hid : id < 2 ^ 64) (h
   intro nn n17 _ _ ⟨hn17, hnn, _, hnnv⟩
   refine (SemBWP.of_semWP (wp_constW _)).step ?_
   intro cid n18 _ _ ⟨hn18, hcid', _, hcidv⟩
-  refine bwp_guardCall (by omega) (by omega) (by omega) (by dsimp only; omega) (by
+  refine bwp_guardCall (by omega) (by omega) (by omega) (by first | omega | (dsimp only; omega)) (by
     intro w hw; simp only [List.mem_cons, List.not_mem_nil, or_false] at hw
     rcases hw with rfl | rfl | rfl <;> first | omega | (dsimp only; omega)) ?_
   intro x n19 _ hn19 hx hxT _
-  refine (SemBWP.of_semWP (wp_addW (by dsimp only; omega) (by omega))).step ?_
+  refine (SemBWP.of_semWP (wp_addW (by first | omega | (dsimp only; omega)) (by omega))).step ?_
   intro t1 n20 _ _ ⟨hn20, ht1, _, ht1v⟩
   refine (SemBWP.of_semWP (wp_notW (by omega))).step ?_
   intro cons n21 _ _ ⟨hn21, hcons, _, hconsv⟩
@@ -746,7 +1003,7 @@ theorem text_satisfies (book : SemBook) (id copyId : Nat) (hid : id < 2 ^ 64) (h
     intro w hw; simp only [List.mem_cons, List.not_mem_nil, or_false] at hw
     rcases hw with rfl | rfl <;> (dsimp only; omega)) ?_
   intro r2 n23 _ hn23 hr2 hr2T _
-  refine (SemBWP.of_semWP (wp_muxW (by omega) (by dsimp only; omega) (by omega))).weaken ?_
+  refine (SemBWP.of_semWP (wp_muxW (by omega) (by first | omega | (dsimp only; omega)) (by omega))).weaken ?_
   intro ret n24 _ _ ⟨_, _, _, hretv⟩
   -- the contract
   intro xs hxs

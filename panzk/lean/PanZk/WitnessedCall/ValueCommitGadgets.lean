@@ -419,6 +419,9 @@ theorem funnel_win {B : Nat → Bool} {a : Nat} {x y : BitVec 64} (hx : Win B a 
 
 /-! ## 5. Gadgets -/
 
+theorem getD_mem {α : Type} (l : List α) (d : α) (n : Nat) (h : n < l.length) : l.getD n d ∈ l := by
+  rw [List.getD_eq_getElem?_getD, List.getElem?_eq_getElem h]; exact List.getElem_mem h
+
 /-- A mask as a word, a word as a mask (bit `0` is the condition). -/
 def asU (w : W .mask) : W .u64 := ⟨w.id⟩
 def asM (w : W .u64) : W .mask := ⟨w.id⟩
@@ -569,9 +572,9 @@ theorem shifts_eq : ∀ t < 16,
     (if t.testBit 3 then 64 else 0) + (if t.testBit 2 then 32 else 0) + (if t.testBit 1 then 16 else 0) +
       (if t.testBit 0 then 8 else 0) = 8 * t := by decide
 
-/-- The 18 words of the stream at cell `c` from byte `o < 16`. -/
-def alignW (one o c : W .u64) : SemM (List (W .u64)) := do
-  let ws ← readCellsW one c 11
+/-- The `2 m - 4` words of the stream at cell `c` from byte `o < 16`, from its `m` cells. -/
+def alignCellsW (m : Nat) (one o c : W .u64) : SemM (List (W .u64)) := do
+  let ws ← readCellsW one c m
   let o3 ← shrW o 3
   let o2 ← shrW o 2
   let o1 ← shrW o 1
@@ -580,14 +583,17 @@ def alignW (one o c : W .u64) : SemM (List (W .u64)) := do
   let x3 ← stageW (asM o1) 16 x2
   stageW (asM o) 8 x3
 
-theorem bwp_alignW {mem : Heap} {sponge : SpongeRel} {CallOk : SRec → Prop}
-    {V : Nat → BitVec 64} {g : W .mask} {n : Nat} {es : ESt} {one o c : W .u64}
+/-- The 18 words of the stream at cell `c` from byte `o < 16`. -/
+def alignW (one o c : W .u64) : SemM (List (W .u64)) := alignCellsW 11 one o c
+
+theorem bwp_alignCellsW {mem : Heap} {sponge : SpongeRel} {CallOk : SRec → Prop}
+    {V : Nat → BitVec 64} {g : W .mask} {n : Nat} {es : ESt} {one o c : W .u64} (m : Nat)
     (hone : V one.id = 1#64) (h1 : one.id < n) (ho : o.id < n) (hc : c.id < n) (hol : (V o.id).toNat < 16) :
-    SemBWP mem sponge CallOk V g true n es (alignW one o c) (fun out n' _ =>
-      n ≤ n' ∧ out.length = 18 ∧ (∀ w ∈ out, w.id < n') ∧
-      ∀ u < 18, Win (sbit mem (V c.id)) (8 * (V o.id).toNat + 64 * u) (V (out.getD u ⟨0⟩).id)) := by
-  unfold alignW
-  refine (bwp_readCellsW hone 11 c n es h1 hc).step ?_
+    SemBWP mem sponge CallOk V g true n es (alignCellsW m one o c) (fun out n' _ =>
+      n ≤ n' ∧ out.length = 2 * m - 4 ∧ (∀ w ∈ out, w.id < n') ∧
+      ∀ u < 2 * m - 4, Win (sbit mem (V c.id)) (8 * (V o.id).toNat + 64 * u) (V (out.getD u ⟨0⟩).id)) := by
+  unfold alignCellsW
+  refine (bwp_readCellsW hone m c n es h1 hc).step ?_
   intro ws n1 _ _ ⟨hn1, hlen1, hid1, hw1⟩
   refine (SemBWP.of_semWP (wp_shrW (by omega))).step ?_
   intro o3 n2 _ _ ⟨hn2, ho3, _, ho3v⟩
@@ -624,6 +630,14 @@ theorem bwp_alignW {mem : Heap} {sponge : SpongeRel} {CallOk : SRec → Prop}
       8 * (V o.id).toNat + 64 * u by omega] at h
   exact h
 
+theorem bwp_alignW {mem : Heap} {sponge : SpongeRel} {CallOk : SRec → Prop}
+    {V : Nat → BitVec 64} {g : W .mask} {n : Nat} {es : ESt} {one o c : W .u64}
+    (hone : V one.id = 1#64) (h1 : one.id < n) (ho : o.id < n) (hc : c.id < n) (hol : (V o.id).toNat < 16) :
+    SemBWP mem sponge CallOk V g true n es (alignW one o c) (fun out n' _ =>
+      n ≤ n' ∧ out.length = 18 ∧ (∀ w ∈ out, w.id < n') ∧
+      ∀ u < 18, Win (sbit mem (V c.id)) (8 * (V o.id).toNat + 64 * u) (V (out.getD u ⟨0⟩).id)) :=
+  bwp_alignCellsW 11 hone h1 ho hc hol
+
 /-! ## 6. Masks, padding, the permutation -/
 
 theorem maskOf_bit (b : Bool) (z : Nat) (hz : z < 64) : (maskOf b).getLsbD z = b := by
@@ -638,11 +652,9 @@ theorem shifts3_eq : ∀ t < 8,
     (if t.testBit 0 then 8 else 0) + (if t.testBit 1 then 16 else 0) + (if t.testBit 2 then 32 else 0) = 8 * t := by
   decide
 
-/-- From the byte count `s = v % 8` of the boundary lane: the mask of its low `s` bytes, and the
-domain byte `0x2A` at its byte `s`. -/
-def maskConstsW (s : W .u64) : SemM (W .u64 × W .u64) := do
-  let s1 ← shrW s 1
-  let s2 ← shrW s 2
+/-- The mask of the low `s` bytes of a word (`s < 8`), from `s` and its shifts `s1 = s >>> 1`,
+`s2 = s >>> 2`: all ones shifted left a stage per bit of `s`, complemented. -/
+def lowMaskW (s s1 s2 : W .u64) : SemM (W .u64) := do
   let x0 ← constW (BitVec.allOnes 64)
   let x0' ← shlW x0 8
   let x1 ← muxW (asM s) x0' x0
@@ -650,7 +662,14 @@ def maskConstsW (s : W .u64) : SemM (W .u64 × W .u64) := do
   let x2 ← muxW (asM s1) x1' x1
   let x2' ← shlW x2 32
   let x3 ← muxW (asM s2) x2' x2
-  let pm ← notW x3
+  notW x3
+
+/-- From the byte count `s = v % 8` of the boundary lane: the mask of its low `s` bytes, and the
+domain byte `0x2A` at its byte `s`. -/
+def maskConstsW (s : W .u64) : SemM (W .u64 × W .u64) := do
+  let s1 ← shrW s 1
+  let s2 ← shrW s 2
+  let pm ← lowMaskW s s1 s2
   let y0 ← constW 0x2A#64
   let y0' ← shlW y0 8
   let y1 ← muxW (asM s) y0' y0
@@ -665,19 +684,27 @@ theorem shift_chain (x : BitVec 64) (t : Nat) (ht : t < 8) :
       (if t.testBit 2 then 32 else 0)) = x <<< (8 * t) := by
   rw [← BitVec.shiftLeft_add, ← BitVec.shiftLeft_add, ← Nat.add_assoc, shifts3_eq t ht]
 
-theorem bwp_maskConstsW {mem : Heap} {sponge : SpongeRel} {CallOk : SRec → Prop}
-    {V : Nat → BitVec 64} {g : W .mask} {gVal : Bool} {n : Nat} {es : ESt} {s : W .u64}
-    (hs : s.id < n) (hsl : (V s.id).toNat < 8) :
-    SemBWP mem sponge CallOk V g gVal n es (maskConstsW s) (fun out n' _ =>
-      n ≤ n' ∧ out.1.id < n' ∧ out.2.id < n' ∧
-      (∀ z < 64, (V out.1.id).getLsbD z = decide (z < 8 * (V s.id).toNat)) ∧
-      (∀ z < 64, (V out.2.id).getLsbD z =
-        (decide (z / 8 = (V s.id).toNat) && (0x2A : UInt8).toNat.testBit (z % 8)))) := by
-  unfold maskConstsW
-  refine (SemBWP.of_semWP (wp_shrW hs)).step ?_
-  intro s1 n1 _ _ ⟨hn1, hs1, _, hs1v⟩
-  refine (SemBWP.of_semWP (wp_shrW (by omega))).step ?_
-  intro s2 n2 _ _ ⟨hn2, hs2, _, hs2v⟩
+/-- Three stages of a left shift by `8`, `16` and `32` bits, each taken when one bit of `t < 8`
+is set, shift by `8 t`. -/
+theorem shift_stages (V : Nat → BitVec 64) (t : Nat) (ht : t < 8) (b0 b1 b2 : Nat)
+    (hb0 : (V b0).getLsbD 0 = t.testBit 0) (hb1 : (V b1).getLsbD 0 = t.testBit 1)
+    (hb2 : (V b2).getLsbD 0 = t.testBit 2) (x : BitVec 64) (w0 w0' w1 w1' w2 w2' w3 : Nat)
+    (h0 : V w0 = x) (h0' : V w0' = V w0 <<< (8 : UInt8).toNat)
+    (h1 : V w1 = (if (V b0).getLsbD 0 then V w0' else V w0)) (h1' : V w1' = V w1 <<< (16 : UInt8).toNat)
+    (h2 : V w2 = (if (V b1).getLsbD 0 then V w1' else V w1)) (h2' : V w2' = V w2 <<< (32 : UInt8).toNat)
+    (h3 : V w3 = (if (V b2).getLsbD 0 then V w2' else V w2)) :
+    V w3 = x <<< (8 * t) := by
+  rw [h3, h2', h2, h1', h1, h0', h0, hb0, hb1, hb2, show (8 : UInt8).toNat = 8 from rfl,
+    show (16 : UInt8).toNat = 16 from rfl, show (32 : UInt8).toNat = 32 from rfl, mux_shift, mux_shift,
+    mux_shift, ← shift_chain x _ ht]
+
+theorem bwp_lowMaskW {mem : Heap} {sponge : SpongeRel} {CallOk : SRec → Prop}
+    {V : Nat → BitVec 64} {g : W .mask} {gVal : Bool} {n : Nat} {es : ESt} {s s1 s2 : W .u64}
+    (hs : s.id < n) (hs1 : s1.id < n) (hs2 : s2.id < n) (hsl : (V s.id).toNat < 8)
+    (hb1 : (V s1.id).getLsbD 0 = (V s.id).toNat.testBit 1) (hb2 : (V s2.id).getLsbD 0 = (V s.id).toNat.testBit 2) :
+    SemBWP mem sponge CallOk V g gVal n es (lowMaskW s s1 s2) (fun out n' _ =>
+      n ≤ n' ∧ out.id < n' ∧ ∀ z < 64, (V out.id).getLsbD z = decide (z < 8 * (V s.id).toNat)) := by
+  unfold lowMaskW
   refine (SemBWP.of_semWP (wp_constW _)).step ?_
   intro x0 n3 _ _ ⟨hn3, hx0, _, hx0v⟩
   refine (SemBWP.of_semWP (wp_shlW hx0)).step ?_
@@ -692,8 +719,33 @@ theorem bwp_maskConstsW {mem : Heap} {sponge : SpongeRel} {CallOk : SRec → Pro
   intro x2' n8 _ _ ⟨hn8, hx2', _, hx2'v⟩
   refine (SemBWP.of_semWP (wp_muxW (c := asM s2) (by show s2.id < n8; omega) hx2' (by omega))).step ?_
   intro x3 n9 _ _ ⟨hn9, hx3, _, hx3v⟩
-  refine (SemBWP.of_semWP (wp_notW hx3)).step ?_
+  refine (SemBWP.of_semWP (wp_notW hx3)).weaken ?_
   intro pm n10 _ _ ⟨hn10, hpm, _, hpmv⟩
+  have hx3e := shift_stages V _ hsl (asM s).id (asM s1).id (asM s2).id rfl hb1 hb2 _ x0.id x0'.id x1.id x1'.id
+    x2.id x2'.id x3.id hx0v hx0'v hx1v hx1'v hx2v hx2'v hx3v
+  refine ⟨by omega, hpm, fun z hz => ?_⟩
+  rw [hpmv, hx3e, BitVec.getLsbD_not, BitVec.getLsbD_shiftLeft, BitVec.getLsbD_allOnes]
+  by_cases h1 : z < 8 * (V s.id).toNat
+  · simp [hz, h1]
+  · simp [hz, h1]; omega
+
+theorem bwp_maskConstsW {mem : Heap} {sponge : SpongeRel} {CallOk : SRec → Prop}
+    {V : Nat → BitVec 64} {g : W .mask} {gVal : Bool} {n : Nat} {es : ESt} {s : W .u64}
+    (hs : s.id < n) (hsl : (V s.id).toNat < 8) :
+    SemBWP mem sponge CallOk V g gVal n es (maskConstsW s) (fun out n' _ =>
+      n ≤ n' ∧ out.1.id < n' ∧ out.2.id < n' ∧
+      (∀ z < 64, (V out.1.id).getLsbD z = decide (z < 8 * (V s.id).toNat)) ∧
+      (∀ z < 64, (V out.2.id).getLsbD z =
+        (decide (z / 8 = (V s.id).toNat) && (0x2A : UInt8).toNat.testBit (z % 8)))) := by
+  unfold maskConstsW
+  refine (SemBWP.of_semWP (wp_shrW hs)).step ?_
+  intro s1 n1 _ _ ⟨hn1, hs1, _, hs1v⟩
+  refine (SemBWP.of_semWP (wp_shrW (by omega))).step ?_
+  intro s2 n2 _ _ ⟨hn2, hs2, _, hs2v⟩
+  have b1 : (V s1.id).getLsbD 0 = (V s.id).toNat.testBit 1 := by rw [hs1v]; simp; rfl
+  have b2 : (V s2.id).getLsbD 0 = (V s.id).toNat.testBit 2 := by rw [hs2v]; simp; rfl
+  refine (bwp_lowMaskW (by omega) (by omega) hs2 hsl b1 b2).step ?_
+  intro pm n10 _ _ ⟨hn10, hpm, hpmv⟩
   refine (SemBWP.of_semWP (wp_constW _)).step ?_
   intro y0 n11 _ _ ⟨hn11, hy0, _, hy0v⟩
   refine (SemBWP.of_semWP (wp_shlW hy0)).step ?_
@@ -709,43 +761,19 @@ theorem bwp_maskConstsW {mem : Heap} {sponge : SpongeRel} {CallOk : SRec → Pro
   refine (SemBWP.of_semWP (wp_muxW (c := asM s2) (by show s2.id < n16; omega) hy2' (by omega))).step ?_
   intro y3 n17 _ _ ⟨hn17, hy3, _, hy3v⟩
   refine SemBWP.pure fun _ _ _ => ?_
-  have b0 : (V (asM s).id).getLsbD 0 = (V s.id).toNat.testBit 0 := rfl
-  have b1 : (V (asM s1).id).getLsbD 0 = (V s.id).toNat.testBit 1 := by
-    show (V s1.id).getLsbD 0 = _; rw [hs1v]; simp; rfl
-  have b2 : (V (asM s2).id).getLsbD 0 = (V s.id).toNat.testBit 2 := by
-    show (V s2.id).getLsbD 0 = _; rw [hs2v]; simp; rfl
-  have e8 : (8 : UInt8).toNat = 8 := rfl
-  have e16 : (16 : UInt8).toNat = 16 := rfl
-  have e32 : (32 : UInt8).toNat = 32 := rfl
-  have hX : ∀ (x : BitVec 64) (w0 w0' w1 w1' w2 w2' w3 : Nat),
-      V w0 = x → V w0' = V w0 <<< (8 : UInt8).toNat →
-      V w1 = (if (V (asM s).id).getLsbD 0 then V w0' else V w0) →
-      V w1' = V w1 <<< (16 : UInt8).toNat →
-      V w2 = (if (V (asM s1).id).getLsbD 0 then V w1' else V w1) →
-      V w2' = V w2 <<< (32 : UInt8).toNat →
-      V w3 = (if (V (asM s2).id).getLsbD 0 then V w2' else V w2) →
-      V w3 = x <<< (8 * (V s.id).toNat) := by
-    intro x w0 w0' w1 w1' w2 w2' w3 h0 h0' h1 h1' h2 h2' h3
-    rw [h3, h2', h2, h1', h1, h0', h0, b0, b1, b2, e8, e16, e32, mux_shift, mux_shift, mux_shift,
-      ← shift_chain x _ hsl]
-  have hx3e := hX _ x0.id x0'.id x1.id x1'.id x2.id x2'.id x3.id hx0v hx0'v hx1v hx1'v hx2v hx2'v hx3v
-  have hy3e := hX _ y0.id y0'.id y1.id y1'.id y2.id y2'.id y3.id hy0v hy0'v hy1v hy1'v hy2v hy2'v hy3v
-  refine ⟨by omega, (by omega : pm.id < n17), hy3, fun z hz => ?_, fun z hz => ?_⟩
-  · show (V pm.id).getLsbD z = _
-    rw [hpmv, hx3e, BitVec.getLsbD_not, BitVec.getLsbD_shiftLeft, BitVec.getLsbD_allOnes]
-    by_cases h1 : z < 8 * (V s.id).toNat
-    · simp [hz, h1]
-    · simp [hz, h1]; omega
-  · show (V y3.id).getLsbD z = _
-    rw [hy3e, BitVec.getLsbD_shiftLeft, BitVec.getLsbD_ofNat]
-    by_cases h1 : z < 8 * (V s.id).toNat
-    · simp [h1, show z / 8 ≠ (V s.id).toNat by omega]
-    · by_cases h2 : z / 8 = (V s.id).toNat
-      · simp [hz, h1, h2, show z - 8 * (V s.id).toNat = z % 8 by omega, show z % 8 < 64 by omega]
-      · have h3 : 8 ≤ z - 8 * (V s.id).toNat := by omega
-        have : Nat.testBit 42 (z - 8 * (V s.id).toNat) = false :=
-          Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le (by decide : 42 < 2 ^ 8) (Nat.pow_le_pow_right (by decide) h3))
-        simp [hz, h1, h2, this]
+  have hy3e := shift_stages V _ hsl (asM s).id (asM s1).id (asM s2).id rfl b1 b2 _ y0.id y0'.id y1.id y1'.id
+    y2.id y2'.id y3.id hy0v hy0'v hy1v hy1'v hy2v hy2'v hy3v
+  refine ⟨by omega, (by omega : pm.id < n17), hy3, hpmv, fun z hz => ?_⟩
+  show (V y3.id).getLsbD z = _
+  rw [hy3e, BitVec.getLsbD_shiftLeft, BitVec.getLsbD_ofNat]
+  by_cases h1 : z < 8 * (V s.id).toNat
+  · simp [h1, show z / 8 ≠ (V s.id).toNat by omega]
+  · by_cases h2 : z / 8 = (V s.id).toNat
+    · simp [hz, h1, h2, show z - 8 * (V s.id).toNat = z % 8 by omega, show z % 8 < 64 by omega]
+    · have h3 : 8 ≤ z - 8 * (V s.id).toNat := by omega
+      have : Nat.testBit 42 (z - 8 * (V s.id).toNat) = false :=
+        Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le (by decide : 42 < 2 ^ 8) (Nat.pow_le_pow_right (by decide) h3))
+      simp [hz, h1, h2, this]
 
 /-- Lane `j` of a block from the message word `a`: its bytes below the byte count `v` (`v / 8` is
 `b`, `pm` the mask of the boundary lane), the domain byte after them (`pd`), and in lane 16 the

@@ -274,9 +274,6 @@ theorem getD_range_map_off (k m u : Nat) (hu : u < m) :
     ((List.range m).map fun j => (⟨k + j⟩ : W .u64)).getD u ⟨0⟩ = ⟨k + u⟩ := by
   simp [List.getD_eq_getElem?_getD, hu]
 
-theorem getD_mem {α : Type} (l : List α) (d : α) (n : Nat) (h : n < l.length) : l.getD n d ∈ l := by
-  rw [List.getD_eq_getElem?_getD, List.getElem?_eq_getElem h]; exact List.getElem_mem h
-
 theorem getD_take_lt {α : Type} (l : List α) (d : α) (k u : Nat) (h : u < k) : (l.take k).getD u d = l.getD u d := by
   simp [List.getD_eq_getElem?_getD, h]
 
