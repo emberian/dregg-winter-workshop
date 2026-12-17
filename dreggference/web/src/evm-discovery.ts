@@ -1,6 +1,7 @@
 import { keccak_256 } from "@noble/hashes/sha3.js";
 import { bytesToHex, concatBytes, hexToBytes, textBytes } from "./encoding";
 import { readEvmHeader, verifyEvmPaths, type Provider } from "./evm-snapshot";
+import { appendEvmPaths, checkEvmOpening, refreshEvmPaths, type EvmOpening } from "./evm-path-refresh";
 import { evmLogPages, readEvmSpendHistory, type EthDeposit } from "./evm-spent";
 import type { EvmNote, VaultWasm } from "./vault";
 
@@ -134,7 +135,7 @@ type Checkpoint = {
   status: Header; router: string; deployment: bigint; ethLiability: bigint;
   leaves: Uint8Array; nullifiers: Uint8Array;
   direct: Awaited<ReturnType<typeof readEthDeposits>>;
-  placed: Placed[];
+  placed: Placed[]; edge: [EvmOpening,EvmOpening] | undefined;
 };
 
 /** One instance per unlocked session. Cache public chain inputs only. Which
@@ -142,8 +143,8 @@ type Checkpoint = {
 export function createEvmWalletScanner() {
   const cursor: { head?: Checkpoint } = {};
   return (provider: Provider, wallet: VaultWasm, vault: string, router: string, deployment = 0n,
-    expectedEthLiability?: bigint) =>
-    scanPayments(provider,wallet,vault,router,deployment,"wallet",cursor,expectedEthLiability);
+    expectedEthLiability?: bigint, previous?: Displayed) =>
+    scanPayments(provider,wallet,vault,router,deployment,"wallet",cursor,expectedEthLiability,previous);
 }
 
 async function extendsCheckpoint(provider: Provider, status: Header, router: string,
@@ -158,9 +159,62 @@ async function extendsCheckpoint(provider: Provider, status: Header, router: str
   return header !== null && rpcHex(header.hash,32) === prev.hash;
 }
 
+type Snapshot = Awaited<ReturnType<typeof verifyEvmPaths>>;
+type Displayed = readonly {snapshot: Snapshot}[];
+
+// Retain just the public frontier and dummy path. Borrow owned paths from
+// the live display. Missing positions use ordinary Wasm reconstruction.
+async function walletPaths(wallet: VaultWasm, status: Header, leaves: Uint8Array,
+  indices: number[], prefix: Checkpoint | undefined, previous: Displayed) {
+  const last = Number(status.count)-1;
+  const wanted = new Set([0,last,...indices]);
+  const known = new Map<number,EvmOpening>();
+  if (prefix?.edge) {
+    const old = prefix.status;
+    const [boundary,zero] = prefix.edge;
+    known.set(boundary.index,boundary);
+    known.set(0,zero);
+    for (const {snapshot:s} of previous) {
+      const i = s.indices[0];
+      if (!wanted.has(i) || known.has(i) || s.current !== old.current || s.count !== old.count ||
+          s.chainId !== old.chainId || s.to !== old.to || s.scope !== old.scope) continue;
+      known.set(i,{index:i,commitment:leaves.slice(32*i,32*i+32),path:s.paths[0].slice()});
+    }
+    if (status.count > old.count) {
+      const extra = indices.filter(i=>i >= old.count);
+      const {update,boundary:next,openings} = appendEvmPaths(old,status,boundary,
+        leaves.subarray(32*Number(old.count)),extra);
+      const retained = [...known.values()].filter(o=>wanted.has(o.index));
+      known.clear();
+      for (const o of refreshEvmPaths(old,status,retained,update)) known.set(o.index,o);
+      for (const o of openings) known.set(o.index,o);
+      known.set(last,next);
+    } else {
+      for (const o of known.values()) checkEvmOpening(status,o);
+    }
+  }
+  // Each Wasm traversal already returns two arbitrary paths. On cold
+  // recovery, collect the boundary, dummy and owned positions in pairs.
+  const missing = [...wanted].filter(i => !known.has(i));
+  for (let n = 0; n < missing.length; n += 2) {
+    const a = missing[n]!, b = missing[n+1] ?? a;
+    const s = await verifyEvmPaths(wallet,status,leaves,[a,b]);
+    known.set(a,{index:a,commitment:s.commitments[0]!,path:s.paths[0]});
+    if (b !== a) known.set(b,{index:b,commitment:s.commitments[1]!,path:s.paths[1]});
+  }
+  const zero = known.get(0)!;
+  const edge: [EvmOpening,EvmOpening] = [known.get(last)!,zero];
+  const snapshot = (i: number): Snapshot => {
+    const note = known.get(i)!;
+    return {...status,state:"verified",root:hexToBytes(status.current,32),poolScope:hexToBytes(status.scope,32),
+      paths:[note.path.slice(),zero.path.slice()],indices:[i,0],commitments:[note.commitment.slice(),zero.commitment.slice()]};
+  };
+  return {edge,snapshot};
+}
+
 async function scanPayments(provider: Provider, wallet: VaultWasm, vault: string, router: string,
   deployment: bigint, mode: "history" | "unspent" | "wallet", cursor?: { head?: Checkpoint },
-  expectedEthLiability?: bigint) {
+  expectedEthLiability?: bigint, previous?: Displayed) {
   const includeDeposits=mode==="wallet";
   const {status,checkRoot,stable}=await readEvmHeader(provider,vault,deployment);
   const scope=hexToBytes(status.scope,32);
@@ -197,17 +251,22 @@ async function scanPayments(provider: Provider, wallet: VaultWasm, vault: string
     if (index===undefined || index<0) throw new Error("Missing delivery position");
     owned.set(index,note);
   }
-  const found=[];
+  const available: number[]=[];
   for (const [index,note] of owned) {
     // spendPrivate inserts immediately. A later commitRoot can publish
     // the verified placement, so pending leaves are not yet spendable.
     if (index>=status.count) continue;
     if (mode!=="history" && await wallet.evmNoteSpent(scope,note.commitment,index,nullifiers)) continue;
-    const snapshot=await verifyEvmPaths(wallet,status,leaves,[index,0]);
-    found.push({note,snapshot});
+    available.push(index);
+  }
+  const local = previous && status.count ? await walletPaths(wallet,status,leaves,available,prefix,previous) : undefined;
+  const found=[];
+  for (const index of available) {
+    const snapshot=local ? local.snapshot(index) : await verifyEvmPaths(wallet,status,leaves,[index,0]);
+    found.push({note:owned.get(index)!,snapshot});
   }
   // Verify the root even when no surviving payment needs a membership path.
-  if (status.count && !found.length) await verifyEvmPaths(wallet,status,leaves,[0,0]);
+  if (!local && status.count && !found.length) await verifyEvmPaths(wallet,status,leaves,[0,0]);
   await stable();
   if (cursor && cursor.head === saved) {
     // Keep the last complete prefix while a commit is pending or the public
@@ -215,7 +274,7 @@ async function scanPayments(provider: Provider, wallet: VaultWasm, vault: string
     if (!prefix) delete cursor.head;
     if (status.count === status.total && status.count <= 65536n && nullifiers.length <= 65536*32 &&
         placed.length <= 2048 && direct.length <= 16384)
-      cursor.head={status,router,deployment,ethLiability,leaves,nullifiers,placed,direct};
+      cursor.head={status,router,deployment,ethLiability,leaves,nullifiers,placed,direct,edge:local?.edge};
   }
   return found;
 }

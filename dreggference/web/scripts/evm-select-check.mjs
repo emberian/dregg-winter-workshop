@@ -9,22 +9,24 @@ try {
   const sum = xs => xs.reduce((v,x) => v+x.note.amount,0n);
   let cases=0;
   const check = (xs,target,exact = false) => {
-    cases++;
-    const eligible = xs.flatMap((a,i) => [[a], ...xs.slice(i+1).map(b => [a,b])])
-      .filter(set => (!exact || sum(set) === target) && sum(set) >= target && sum(set) < (1n<<128n))
-      .sort((a,b) => a.length-b.length || (sum(a)<sum(b) ? -1 : sum(a)>sum(b) ? 1 : 0));
-    if (!eligible.length) {
-      assert.throws(() => select(xs,target,exact), /balance|pair|exact/);
-      return;
+    for (const preferPair of [false,true]) {
+      cases++;
+      const eligible = xs.flatMap((a,i) => [[a], ...xs.slice(i+1).map(b => [a,b])])
+        .filter(set => (!exact || sum(set) === target) && sum(set) >= target && sum(set) < (1n<<128n))
+        .sort((a,b) => (preferPair ? -1 : 1)*(a.length-b.length) || (sum(a)<sum(b) ? -1 : sum(a)>sum(b) ? 1 : 0));
+      if (!eligible.length) {
+        assert.throws(() => select(xs,target,exact,preferPair), /balance|pair|exact/);
+        continue;
+      }
+      const original = xs.slice();
+      const got = select(xs,target,exact,preferPair);
+      assert.deepEqual(xs,original);
+      assert.ok(got.every(x => xs.includes(x)));
+      assert.equal(new Set(got).size,got.length);
+      assert.equal(got.length,eligible[0].length);
+      assert.equal(sum(got),sum(eligible[0]));
+      assert.deepEqual(select(xs.slice().reverse(),target,exact,preferPair),got);
     }
-    const original = xs.slice();
-    const got = select(xs,target,exact);
-    assert.deepEqual(xs,original);
-    assert.ok(got.every(x => xs.includes(x)));
-    assert.equal(new Set(got).size,got.length);
-    assert.equal(got.length,eligible[0].length);
-    assert.equal(sum(got),sum(eligible[0]));
-    assert.deepEqual(select(xs.slice().reverse(),target,exact),got);
   };
   // Exhaust all multisets of up to five notes of value 1 through 7.
   function visit(values) {

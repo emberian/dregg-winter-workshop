@@ -1,0 +1,172 @@
+{
+  "profile": "DWWP3S03 rate 8",
+  "chainId": 31337,
+  "network": "local Osaka Anvil",
+  "atomicSetup": {
+    "deploymentGas": 32101227,
+    "router": "0xb49621da668ffc34f63c8db4876222096e50c8bd5dbb13b112330c6552ed3fda"
+  },
+  "lazySetup": {
+    "deploymentGas": 32062728,
+    "router": "0xbdbeab12da7879dc6fecb43636ca05b576b0e48d38646776797b51709764ebf5"
+  },
+  "unitWei": 100000000000000,
+  "branches": [
+    "continuing",
+    "separate exits",
+    "combined exit",
+    "pair preference with two payees and change",
+    "three payees and third payee exit"
+  ],
+  "continuing": {
+    "atomic": 67618019,
+    "lazy": 67733507,
+    "saved": 115488,
+    "atomicCalls": 8,
+    "lazyCalls": 12,
+    "atomicBytes": 410112,
+    "lazyBytes": 410128
+  },
+  "rows": [
+    {
+      "branch": 0,
+      "action": "deposit",
+      "bytes": 100,
+      "publicationBytes": 0,
+      "atomic": 154498,
+      "lazySpend": 154498,
+      "publish": 0,
+      "saved": 0
+    },
+    {
+      "branch": 0,
+      "action": "send",
+      "bytes": 70596,
+      "publicationBytes": 4,
+      "atomic": 11339814,
+      "lazySpend": 11297251,
+      "publish": 69435,
+      "saved": 26872
+    },
+    {
+      "branch": 0,
+      "action": "deposit",
+      "bytes": 100,
+      "publicationBytes": 0,
+      "atomic": 88262,
+      "lazySpend": 88262,
+      "publish": 0,
+      "saved": 0
+    },
+    {
+      "branch": 1,
+      "action": "exit",
+      "bytes": 63908,
+      "publicationBytes": 0,
+      "atomic": 11065298,
+      "lazySpend": 11065298,
+      "publish": 0,
+      "saved": 0
+    },
+    {
+      "branch": 1,
+      "action": "exit",
+      "bytes": 64068,
+      "publicationBytes": 0,
+      "atomic": 11072089,
+      "lazySpend": 11072089,
+      "publish": 0,
+      "saved": 0
+    },
+    {
+      "branch": 2,
+      "action": "exit",
+      "bytes": 63876,
+      "publicationBytes": 0,
+      "atomic": 11064257,
+      "lazySpend": 11064257,
+      "publish": 0,
+      "saved": 0
+    },
+    {
+      "branch": 3,
+      "action": "send",
+      "bytes": 70596,
+      "publicationBytes": 4,
+      "atomic": 11308128,
+      "lazySpend": 11263395,
+      "publish": 71605,
+      "saved": 26872
+    },
+    {
+      "branch": 4,
+      "action": "send",
+      "bytes": 70660,
+      "publicationBytes": 4,
+      "atomic": 11310357,
+      "lazySpend": 11265624,
+      "publish": 71605,
+      "saved": 26872
+    },
+    {
+      "branch": 4,
+      "action": "exit",
+      "bytes": 64100,
+      "publicationBytes": 0,
+      "atomic": 11070811,
+      "lazySpend": 11070811,
+      "publish": 0,
+      "saved": 0
+    },
+    {
+      "branch": 0,
+      "action": "send",
+      "bytes": 70468,
+      "publicationBytes": 4,
+      "atomic": 11301755,
+      "lazySpend": 11257022,
+      "publish": 71605,
+      "saved": 26872
+    },
+    {
+      "branch": 0,
+      "action": "send",
+      "bytes": 70628,
+      "publicationBytes": 4,
+      "atomic": 11289748,
+      "lazySpend": 11242541,
+      "publish": 78079,
+      "saved": 30872
+    },
+    {
+      "branch": 0,
+      "action": "partial",
+      "bytes": 70276,
+      "publicationBytes": 4,
+      "atomic": 11313117,
+      "lazySpend": 11265910,
+      "publish": 78079,
+      "saved": 30872
+    },
+    {
+      "branch": 0,
+      "action": "exit",
+      "bytes": 63812,
+      "publicationBytes": 0,
+      "atomic": 11062963,
+      "lazySpend": 11062963,
+      "publish": 0,
+      "saved": 0
+    },
+    {
+      "branch": 0,
+      "action": "exit",
+      "bytes": 64132,
+      "publicationBytes": 0,
+      "atomic": 11067862,
+      "lazySpend": 11067862,
+      "publish": 0,
+      "saved": 0
+    }
+  ]
+}

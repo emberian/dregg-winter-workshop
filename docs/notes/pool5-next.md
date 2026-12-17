@@ -1,5 +1,10 @@
 # Pool5 as a spendable balance
 
+**Follow-up.** [Spendable on inclusion](pool5-atomic.md) reports the
+matched local payment run, the live depth-16 path update and the
+optional two-input preference. The measurements and plan below are
+the earlier deferred-publication baseline.
+
 16 December 2026 · settlement · local test funds
 
 **Start with the next use of a payment.** Alice can pay Bob and Carol

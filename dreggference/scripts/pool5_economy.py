@@ -309,25 +309,26 @@ def checks():
 
 def compare_wallet():
     # Include reversed leaf order and ties. Compare chosen leaf indices, not
-    # just the change total. The opt-in pair-first heuristic is model-only.
+    # just the change total, for both user-selectable input preferences.
     cases = []
     for n in range(6):
         for values in combinations_with_replacement(range(1, 8), n):
             amounts = values[::-1]
             for target in range(1, 16):
                 for exact in (False, True):
-                    choice = pick(list(enumerate(amounts)), target, exact, False)
-                    leaves = [leaf for leaf, _ in choice[1]] if choice else None
-                    cases.append([amounts, target, exact, leaves])
+                    for prefer_pair in (False, True):
+                        choice = pick(list(enumerate(amounts)), target, exact, prefer_pair)
+                        leaves = [leaf for leaf, _ in choice[1]] if choice else None
+                        cases.append([amounts, target, exact, prefer_pair, leaves])
     check = """
     import { selectEvmPayment } from './src/evm-select.ts';
     import { readFileSync } from 'node:fs';
     import assert from 'node:assert/strict';
     const cases = JSON.parse(readFileSync(0, 'utf8'));
-    for (const [values, target, exact, leaves] of cases) {
+    for (const [values, target, exact, preferPair, leaves] of cases) {
         const notes = values.map((v, i) => ({snapshot:{indices:[i]}, note:{amount:BigInt(v)}}));
         let found;
-        try { found = selectEvmPayment(notes, BigInt(target), exact); }
+        try { found = selectEvmPayment(notes, BigInt(target), exact, preferPair); }
         catch (err) {
             assert.match(err.message, /balance|pair|exact/);
             assert.equal(leaves, null);

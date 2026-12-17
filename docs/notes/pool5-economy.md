@@ -8,7 +8,7 @@ What should it select if users eventually want their money out? In one
 more send** and saves **23 independent withdrawals**. The net saving
 is 18.8% across funding, payment, publication and cash-out.
 
-Try a **user-approved option to combine notes during ordinary sends**.
+The [browser](pool5-atomic.md) now offers **Combine two notes if possible**.
 Keep single-first for users who want to separate receipts. Measure a
 complete funded trace before changing the default. The [model](../../dreggference/scripts/pool5_economy.py)
 uses actual receipt gas as unit prices. Only the underlying [standalone
@@ -154,7 +154,7 @@ python3 -B dreggference/scripts/pool5_economy.py --check --compare-wallet
 Without arguments the script prints the [forecast](pool5-economy.json).
 It checks every instruction, per-holder payout, distinct consumption,
 conservation, recovery and the proof identity. The optional differential
-compares 23,760 ordinary and exact leaf selections or refusals with
+compares 47,520 ordinary and exact leaf selections or refusals under both preferences with
 the actual TypeScript selector. The model uses a fixed output order for
 accounting while the wallet shuffles. Equal values are interchangeable
 for costs here. All index-dependent cryptographic work remains outside.

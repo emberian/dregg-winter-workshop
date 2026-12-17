@@ -1,7 +1,7 @@
 // Run from web/ with Playwright, Chrome and Foundry after building both vaults
 // with DREGGFI_P3_ST_TARGET and DREGGFI_P3_MT_TARGET. The test accepts an
 // optional prebuilt chain-31337 nonce-0 plan and an alternate WASM directory.
-// node scripts/ethereum-wallet-check.mjs [plan.json [wasm-directory]]
+// node scripts/ethereum-wallet-check.mjs [plan.json [wasm-directory [lazy-control-plan.json]]]
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -15,7 +15,8 @@ import { keccak_256 } from "@noble/hashes/sha3.js";
 import { createServer } from "vite";
 
 const { chromium } = createRequire(import.meta.url)("playwright");
-const [planFile, wasmDirectory = process.env.DREGGFI_WASM_OUT] = process.argv.slice(2);
+const steps = [];
+const [planFile, wasmDirectory = process.env.DREGGFI_WASM_OUT, controlFile] = process.argv.slice(2);
 const tmp = mkdtempSync(join(tmpdir(), "ethereum-wallet-"));
 const port = await new Promise((resolve, reject) => {
   const socket = listen().once("error", reject);
@@ -58,7 +59,7 @@ async function mined(hash) {
   assert.fail("Unmined transaction " + hash);
 }
 
-async function provision() {
+async function provision(file = planFile, name = "deployment") {
   for (let i = 0; i < 125; i++) {
     assert.equal(anvil.exitCode, null, "Unable to start Anvil");
     if (await rpc("eth_chainId").catch(() => null)) break;
@@ -68,13 +69,14 @@ async function provision() {
   assert.equal(await rpc("eth_chainId"), "0x7a69");
   const [from, alice, bob] = await rpc("eth_accounts");
   const prepare = (...args) => execFileSync("../../scripts/prepare-evm-payment", args, {stdio:"inherit"});
-  const dir = join(tmp, "deployment");
-  if (planFile) {
+  const genesis = await rpc("evm_snapshot");
+  const dir = join(tmp, name);
+  if (file) {
     mkdirSync(dir);
-    copyFileSync(planFile, join(dir, "plan.json"));
+    copyFileSync(file, join(dir, "plan.json"));
   } else {
     prepare("plan", "--chain-id", "31337", "--deployer", from, "--nonce", "0",
-      "--rate", "8", "--output", dir);
+      "--rate", "8", "--atomic", "--output", dir);
   }
   const plan = read(join(dir, "plan.json"));
   assert.equal(plan.chainId, 31337);
@@ -90,7 +92,7 @@ async function provision() {
   const manifest = read(join(dir, "ethereum-deployment.json"));
   assert.equal(manifest.chainId, 31337);
   assert.equal(await balance(manifest.vault), 0n);
-  return {manifest, alice, bob};
+  return {manifest, alice, bob, genesis};
 }
 
 // Decode the transaction independently of the wallet. Re-run it at its
@@ -251,13 +253,14 @@ async function device(origin, deployment, owner) {
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
     return descriptor;
   }
-  async function review(action, amount, recipient, {first, second, change, autoPair, extra = []} = {}) {
+  async function review(action, amount, recipient, {first, second, change, autoPair, preferPair, extra = []} = {}) {
     await page.click("#eth-" + action);
     const select = async (id, value) => {
       const option = page.locator(id + " option").filter({hasText:value + " ETH"});
       await page.selectOption(id, await option.getAttribute("value"));
     };
     if (action === "send") assert.equal(await page.inputValue("#eth-note"), "-1");
+    if (preferPair) await page.selectOption("#eth-note","-2");
     if (action === "withdraw") assert.notEqual(await page.inputValue("#eth-note"), "-1");
     if (first || action === "withdraw") await select("#eth-note", first ?? amount);
     if (second) {
@@ -288,7 +291,9 @@ async function device(origin, deployment, owner) {
       for (const [i,value] of [amount,...extra.map(([,v])=>v)].entries())
         assert.ok((await page.locator(".eth-review-recipient").nth(i).innerText()).includes(value+" ETH"));
     }
-    if (second || autoPair) assert.match(summary, /Leaf [0-9]+ and leaf [0-9]+/);
+    if (recipient || (change && change !== "0")) assert.match(await page.innerText("#eth-publication"),
+      deployment.atomicPublication ? /This transaction/ : /second transaction/);
+    if (second || autoPair || preferPair) assert.match(summary, /Leaf [0-9]+ and leaf [0-9]+/);
     if (change != null) assert.equal(await page.innerText("#eth-reviewed-change"), change + " ETH");
     if (action === "withdraw" && change && change !== "0")
       assert.equal(await page.innerText("#eth-delivery-mode"), "Local scan without routing hints");
@@ -326,6 +331,15 @@ async function device(origin, deployment, owner) {
     const r = await mined(wallet.hashes[count]);
     assert.equal(r.from, owner);
     assert.equal(r.to, wallet.sends[count].to);
+    if (controlFile) steps.push({tx:wallet.sends[count],receipt:r});
+    if (deployment.atomicPublication && r.to === verifier) {
+      const eventCount = signature => r.logs.filter(l => l.address === vault &&
+        l.topics[0] === digest(Buffer.from(signature))).length;
+      const n = eventCount("NoteInserted(uint32,bytes32)");
+      assert.ok(n === 0 || n === 3);
+      assert.equal(eventCount("RootCommitted(uint64,bytes32,uint64)"), n ? 1 : 0);
+      assert.equal(await page.isVisible("#eth-publish"),false);
+    }
     console.log(await page.innerText("#eth-result"), Number(r.gasUsed), "gas,",
       Math.round(performance.now()-start), "ms since confirmation");
     return r;
@@ -390,7 +404,7 @@ async function switchNetworks({page, wallet, review, checkBalance}, other) {
 }
 
 async function checkWallet(origin, manifest, alice, bob) {
-  const {vault, verifier} = manifest;
+  const {vault, verifier, atomicPublication:atomic} = manifest;
   const unit = 10n ** 14n; // 0.0001 local ETH
   async function reserves(units) {
     const data = selector("vaultLiability(bytes32)") + "00".repeat(32);
@@ -421,11 +435,13 @@ async function checkWallet(origin, manifest, alice, bob) {
   const send = await alice.confirm({loseReply:true});
   assert.equal(send.to, verifier);
   const proofBytes = await checkSpend(send, 0n, 0n);
-  await alice.checkBalance("0");
+  await alice.checkBalance(atomic ? "0.0004" : "0");
   await alice.cold();
-  await bob.open("0");
-  await bob.review("publish");
-  await bob.confirm();
+  await bob.open(atomic ? "0.0006" : "0");
+  if (!atomic) {
+    await bob.review("publish");
+    await bob.confirm();
+  }
   await bob.checkBalance("0.0006");
   await reserves(10n);
   await bob.cold();
@@ -466,7 +482,9 @@ async function checkWallet(origin, manifest, alice, bob) {
   // exits, then a joint exit, then keep both notes in the private economy.
   const branch = async run => {
     const id = await rpc("evm_snapshot");
+    if (controlFile) steps.push({branch:"start"});
     const result = await run();
+    if (controlFile) steps.push({branch:"end"});
     await alice.cold();
     assert.equal(await rpc("evm_revert", id), true);
     await alice.open("0.0005");
@@ -492,6 +510,7 @@ async function checkWallet(origin, manifest, alice, bob) {
   const secondCode = await bob.page.inputValue("#eth-scan-code");
   await carol.cold();
   const publish = async device => {
+    if (atomic) return 0;
     await device.review("publish");
     return Number((await device.confirm()).gasUsed);
   };
@@ -529,7 +548,7 @@ async function checkWallet(origin, manifest, alice, bob) {
     await branch(async () => {
       const extra = [[third, "0.0002"]];
       if (three) extra.push([fourth, "0.0001"]);
-      await alice.review("send", "0.0002", secondCode, {extra, ...(three ? {autoPair:true,change:"0"} : {...mixed,change:"0.0001"})});
+      await alice.review("send", "0.0002", secondCode, {extra, autoPair:three, preferPair:!three, change:three ? "0" : "0.0001"});
       const tx = await alice.confirm();
       await checkSpend(tx,0n,0n,false,true);
       const root = await publish(alice);
@@ -572,7 +591,7 @@ async function checkWallet(origin, manifest, alice, bob) {
   await alice.checkBalance("0");
   await alice.cold();
   await bob.cold();
-  await bob.open("0.0006");
+  await bob.open(atomic ? "0.0011" : "0.0006");
   const topUpRoot = await publish(bob);
   await bob.cold();
   await bob.open("0.0011");
@@ -581,7 +600,7 @@ async function checkWallet(origin, manifest, alice, bob) {
   await checkSpend(onward,0n,0n,false,true);
   await reserves(11n);
   await bob.cold();
-  await carol.open("0");
+  await carol.open(atomic ? "0.0009" : "0");
   const onwardRoot = await publish(carol);
   await carol.cold();
   await carol.open("0.0009");
@@ -594,7 +613,7 @@ async function checkWallet(origin, manifest, alice, bob) {
   await carol.page.waitForSelector("#eth-confirm:enabled");
   assert.equal(await carol.page.innerText("#eth-delivery-mode"),"Standard routing hints");
   await carol.page.locator(".eth-edit button").filter({hasText:"Cancel"}).click();
-  const partial = await withdraw(carol,3,"0",{first:"0.0009",change:"0.0006",partial:true});
+  const partial = await withdraw(carol,3,atomic ? "0.0006" : "0",{first:"0.0009",change:"0.0006",partial:true});
   await reserves(8n);
   const partialRoot = await publish(carol);
   await carol.cold();
@@ -612,7 +631,8 @@ async function checkWallet(origin, manifest, alice, bob) {
 
 const manifestBytes = () => readFileSync(join(tmp, "deployment", "ethereum-deployment.json"));
 try {
-  const {manifest, alice, bob} = await provision();
+  const {manifest, alice, bob, genesis} = await provision();
+  if (controlFile) assert.equal(manifest.atomicPublication,true);
   const pin = createHash("sha256").update(manifestBytes()).digest("hex");
   server = await createServer({
     cacheDir: join(tmp, "vite"), optimizeDeps:{noDiscovery:true},
@@ -625,6 +645,18 @@ try {
     args:["--host-resolver-rules=MAP localhost 127.0.0.1, MAP * ~NOTFOUND", "--no-proxy-server"]});
   await checkWallet(origin, manifest, await device(origin, manifest, alice), await device(origin, manifest, bob));
   assert.deepEqual(errors, []);
+  if (controlFile) {
+    await browser.close();
+    browser = undefined;
+    assert.equal(await rpc("evm_revert",genesis),true);
+    const {manifest:lazy} = await provision(controlFile,"deferred");
+    assert.equal(lazy.atomicPublication,undefined);
+    for (const k of ["chainId","poolId","scope","verifier","vault","profile","rate","spendVkDigest"])
+      assert.equal(lazy[k],manifest[k],k);
+    assert.deepEqual(lazy.contracts.filter(c=>c.name!=="router"),manifest.contracts.filter(c=>c.name!=="router"));
+    const {replayPublication} = await import("./evm-publication-control.mjs");
+    await replayPublication({rpc,mined,manifest:lazy,steps});
+  }
 } finally {
   anvil.kill();
   await browser?.close();

@@ -151,23 +151,39 @@ try {
   console.log("Anvil ETH recovery passed for lazy and immediate publication, cold reopen, duplicate leaves, local spent filtering, owner-independent RPC and altered history.");
   await wallet.clear();
   await open(17);
-  const incremental = createEvmWalletScanner();
+  const sessionScan = createEvmWalletScanner();
+  let displayed = [], rebuilds = 0;
+  const incremental = async (...args) => {
+    const realPaths = wallet.evmPaths;
+    wallet.evmPaths = function(...input) { rebuilds++; return realPaths.apply(this,input); };
+    try { return await sessionScan(...args,undefined,displayed); }
+    finally { wallet.evmPaths = realPaths; }
+  };
   const published = await transact(vault, selector("commitRoot()"));
   const compare = async (expected, modify) => {
     const trace = [];
+    rebuilds = 0;
     const warm = await scan(modify, trace, incremental);
+    displayed = structuredClone(warm);
     assert.deepEqual(warm, await scan());
     assert.deepEqual(indices(warm), expected);
     // No returned mutable array may alias the next scan's public history.
     warm[0]?.note.ownerRoot.fill(0);
     warm[0]?.snapshot.commitments[0].fill(0);
+    warm[0]?.snapshot.paths[0].fill(0);
+    warm.at(-1)?.snapshot.paths[0].fill(0);
     const ranges = trace.filter(q => q.method === "eth_getLogs").map(q => q.params[0].fromBlock);
     const txs = trace.filter(q => q.method === "eth_getTransactionByHash").length;
     return { ranges, txs };
   };
   const cold = { ranges:[blockNumber,blockNumber], txs:5 };
   assert.deepEqual(await compare([0,3,4]), cold);
+  assert.equal(rebuilds,2,"three distinct paths need two cold traversals");
+  displayed[1].snapshot.paths[0][10] ^= 1;
+  await assert.rejects(scan(undefined,[],incremental), /root mismatch/);
+  displayed[1].snapshot.paths[0][10] ^= 1;
   const unchanged = await compare([0,3,4]);
+  assert.equal(rebuilds,0);
   assert.deepEqual(unchanged, {ranges:[],txs:0});
   await wallet.clear();
   await open(23);
@@ -185,12 +201,41 @@ try {
   await assert.rejects(scan((q,r) => q.method==="eth_getBlockByNumber" && ++headers===3
     ? {...r,hash:"0x"+word(5)} : r, [], incremental), /changed/);
   assert.deepEqual(await compare([0,3,4,5]), delta);
+  assert.equal(rebuilds,0,"one append must use the retained frontier");
   assert.deepEqual(await compare([0,3,4,5]), unchanged);
+  assert.equal(rebuilds,0);
   // Replace the last two blocks at equal height with a different sixth leaf.
   assert.equal(await rpc("evm_revert",fork),true);
   await deposit("depositEth", bob);
   await transact(vault, selector("commitRoot()"));
   assert.deepEqual(await compare([0,3,4]), {...cold,txs:6});
+  assert.ok(rebuilds>0,"replacement branch must rebuild");
+  const same = [0,3,4];
+  assert.deepEqual(await compare(same),unchanged);
+  assert.equal(rebuilds,0,"reorg recovery must install a new usable checkpoint");
+  // Cross the 16-leaf subtree boundary with several incoming receipts.
+  // Preserve duplicate funded positions. One wallet owns none of the suffix.
+  const emptyScan = createEvmWalletScanner();
+  await wallet.clear();
+  await open(31);
+  assert.deepEqual(await scan(undefined,[],(...args)=>emptyScan(...args,undefined,[])),[]);
+  await wallet.clear();
+  await open(17);
+  for (let i=6; i<=17; i++) {
+    const ours = i%3===0;
+    if (ours) same.push(i);
+    await deposit(i===17 ? "depositEthAndCommit" : "depositEth",ours ? alice : bob);
+  }
+  assert.equal((await compare(same)).txs,12);
+  assert.equal(rebuilds,0,"a multi-block published suffix should advance all old and new paths");
+  await wallet.clear();
+  await open(31);
+  const paths = wallet.evmPaths;
+  wallet.evmPaths = () => { throw new Error("unexpected empty wallet rebuild"); };
+  try { assert.deepEqual(await scan(undefined,[],(...args)=>emptyScan(...args,undefined,[])),[]); }
+  finally { wallet.evmPaths = paths; }
+  console.log("Twelve appends crossed the 16-leaf boundary with zero whole-tree rebuilds for Alice and a stranger.");
+  console.log("No whole-tree reconstructions on unchanged or one-leaf advance. Altered retained path refused.");
   console.log("Cold / unchanged / one-deposit extension / equal-height reorg history calls: 7 / 0 / 3 / 8. All snapshots matched fresh scans.");
 } finally {
   local.kill();
