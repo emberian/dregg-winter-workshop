@@ -33,8 +33,11 @@ build/
 *.so
 *.dylib
 *.dSYM/
+# Core dumps (`core`, `core.<pid>`), not sources named Core.* (git matches case-insensitively
+# on macOS, and `core.*` hid Dreggference/Finality/Core.lean).
 core
-core.*
+!core/
+core.[0-9]*
 
 # Model weights and large checkpoints
 *.safetensors
