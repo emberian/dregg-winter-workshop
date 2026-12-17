@@ -175,10 +175,10 @@ def pathCostAt (t : Tree) (ds : List Bool) : Option PathCost :=
 
 The lifter builds expressions by reusing subterms (an operand pushed twice, a word written to
 memory and read back), so a path's expressions are trees in meaning and much smaller graphs in
-memory: a Uniswap v3 `mulDiv` stretch is exponential as a tree. `compileE` lowers a tree:
-every occurrence of a subterm that is not an atom gets its own rows. `sharedCost` measures both:
-the rows `compileE` emits (each operation node times its number of occurrences in the tree) and
-the rows a lowering that computes each distinct node once would emit. Each node's own cost is
+memory: a Uniswap v3 `mulDiv` stretch is exponential as a tree. `sharedCost` measures both:
+the rows a lowering of the tree emits (each operation node times its number of occurrences in
+the tree) and the rows with each distinct node computed once, which is what `compileE` emits: its
+memo finds a node it has lowered (`toyShared` below checks the two agree). Each node's own cost is
 `compileE` run on that node with its operands replaced by fresh atom limbs (literal operands
 kept, so a literal factor's zero limbs cost nothing). It is a measurement, computed through
 pointer identity (`@[implemented_by]` an `unsafe` traversal) and has no reference definition. -/
@@ -217,7 +217,7 @@ def Expr.shallow : Expr → Expr × List Expr
 /-- `compileE`'s cost for one node over fresh operand limbs. -/
 def nodeCost (e : Expr) : Cost :=
   let (e', holes) := e.shallow
-  let m : SlabM (List SlabLin) := do
+  let m : SlabM (List SlabLin × Inputs) := do
     let ins ← holes.mapM fun h => do
       let v ← allocPrivVec 4
       pure (h, v.words.map WWord.lin)
@@ -390,5 +390,48 @@ def opTable : List (String × Cost) :=
 #guard opCost2 (fun x y => do let r ← divModL x y; return r.1) =
   { words := 143, ands := 117, muls := 16, pubs := 0 }
 #guard opCost1 (fun x => mulL x (litLins 1000)) = { words := 14, ands := 6, muls := 4, pubs := 0 }
+
+/-! ## The lowering against the measurement
+
+`toyShared` has five operation nodes and fifteen occurrences of them in its tree. `compileE`
+lowers each node once: its rows over fresh atom limbs are exactly `sharedCost`'s `shared`. As a
+path (`toyPath`: the expression as a condition and `b`, `c` as outputs), the execution rows are
+that plus the path's own checks: the condition's zero test and direction row, and four equality
+rows per output; `b` and `c` are found in the memo. -/
+
+def toyShared : Expr :=
+  let a := Expr.op2 .add (.arg 4) (.arg 36)
+  let b := Expr.op2 .mul a a
+  let c := Expr.op2 .add b a
+  let d := Expr.op2 .and c b
+  .op2 .lt d c
+
+/-- The rows `compileE` emits for `toyShared` beyond its two atoms' words. -/
+def toySharedLowered : Cost :=
+  let m : SlabM (List SlabLin × Inputs) := do
+    let x ← freshLimbs 4
+    let y ← freshLimbs 4
+    compileE [(.arg 4, x), (.arg 36, y)] toyShared
+  Cost.delta { nextWord := 8 } (m.run SlabSt.empty).2
+
+#guard (sharedCost [toyShared]).occurrences = 15
+#guard (sharedCost [toyShared]).tree = { words := 224, ands := 164, muls := 30, pubs := 0 }
+#guard (sharedCost [toyShared]).shared = { words := 72, ands := 52, muls := 10, pubs := 0 }
+#guard toySharedLowered = (sharedCost [toyShared]).shared
+
+def toyPath : PathSpec :=
+  let a := Expr.op2 .add (.arg 4) (.arg 36)
+  let b := Expr.op2 .mul a a
+  let c := Expr.op2 .add b a
+  let d := Expr.op2 .and c b
+  { plan := { base := [.arg 4, .arg 36] }, conds := [(.op2 .lt d c, true)], outs := [b, c] }
+
+/-- A condition's own check: the zero test of its limbs and the direction row. -/
+def condCheckCost : Cost :=
+  (opCost1 fun x => do let f ← isZeroW x; return [f]).add { ands := 1 }
+
+#guard (pathCost toyPath .stop).exec =
+  ((sharedCost (toyPath.conds.map Prod.fst ++ toyPath.outs)).shared.add condCheckCost).add
+    { ands := 4 * toyPath.outs.length }
 
 end Dreggference.Evm.Sym

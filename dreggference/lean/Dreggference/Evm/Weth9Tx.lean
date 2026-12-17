@@ -144,18 +144,6 @@ def exWords (pub rest : List WWord) : List WWord := (pub.drop 8).take 16 ++ rest
 def exVec (pub : WVec 28) (rest : WVec 36) : WVec transferSpec.size :=
   ⟨exWords pub.words rest.words, by rw [transferSpec_size]; simp [exWords, pub.len_eq, rest.len_eq]⟩
 
-/-- The transfer path's rows (`lowerPath` after its public words). -/
-def pathBody (P : PathSpec) (pub : WVec P.size) : SlabM (WVec P.size) := do
-  let ins1 ← keccakPass (mkIns pub.words 0 P.plan.base) P.plan.keccaks
-  checkOuts ins1 ((mkLoads pub.words P.plan.base.length (P.plan.base.length + P.plan.loads.length)
-    P.plan.loads).map fun (k, kc, _) => (k, kc))
-  checkConds (ins1 ++ loadIns (mkLoads pub.words P.plan.base.length
-    (P.plan.base.length + P.plan.loads.length) P.plan.loads)) P.conds
-  checkOuts (ins1 ++ loadIns (mkLoads pub.words P.plan.base.length
-    (P.plan.base.length + P.plan.loads.length) P.plan.loads))
-    (mkIns pub.words (P.plan.base.length + 2 * P.plan.loads.length) P.outs)
-  return pub
-
 /-- Sixteen words from four groups of four. -/
 def vec16 (a b c d : List WWord) (ha : a.length = 4) (hb : b.length = 4) (hc : c.length = 4)
     (hd : d.length = 4) : WVec 16 :=
@@ -179,10 +167,6 @@ def vecT (pub sr : List WWord) (hp : pub.length = 28) (hsr : sr.length = 12) : W
 
 theorem exWords_length (pub : WVec 28) (rest : WVec 36) : (exWords pub.words rest.words).length = 52 := by
   simp [exWords, pub.len_eq, rest.len_eq]
-
-theorem pathBody_noPub (P : PathSpec) (pub : WVec P.size) : NoPub (pathBody P pub) :=
-  NoPub.bind (keccakPass_noPub _ _) fun _ => NoPub.bind (checkOuts_noPub _ _) fun _ =>
-    NoPub.bind (checkConds_noPub _ _) fun _ => NoPub.bind (checkOuts_noPub _ _) fun _ => NoPub.pure _
 
 /-! ## Reading the pieces' words -/
 
