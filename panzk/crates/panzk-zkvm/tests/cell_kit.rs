@@ -19,13 +19,19 @@ const CONTEXT: usize = 8;
 /// Header words of a turn: the digest of the signed call.
 const HEADER: usize = 7;
 
-fn class(name: &str) -> Class {
+/// The emitted circuit and ports of class `name`.
+fn emitted(name: &str) -> (Vec<u8>, Vec<u8>) {
     let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/artifacts");
     let read = |ext: &str| {
         let path = format!("{dir}/{name}_step.{ext}");
         std::fs::read(&path).unwrap_or_else(|e| panic!("{path}: {e} (run scripts/emit-all panzk/class-steps)"))
     };
-    Class::kit(&read("wprog"), &read("ports")).unwrap()
+    (read("wprog"), read("ports"))
+}
+
+fn class(name: &str) -> Class {
+    let (wprog, ports) = emitted(name);
+    Class::kit(&wprog, &ports).unwrap()
 }
 
 /// The context of `who` acting for itself on `target` at era 3.
@@ -179,4 +185,110 @@ fn a_capability_is_minted_derived_and_exercised_only_when_vouched() {
     assert_eq!((why(&dropped, 30), dropped.after[1]), (0, 1));
     let after = parent.turn(&cap, &root, 2, 4, 0, &use_, &signed).unwrap();
     assert_eq!(why(&after, 30), 25);
+}
+
+/// The host and its load averages, printed beside every measurement.
+fn machine() -> String {
+    let read = |path: &str| std::fs::read_to_string(path).map(|s| s.trim().to_string());
+    let host = read("/proc/sys/kernel/hostname").unwrap_or_else(|_| "host".into());
+    let load = read("/proc/loadavg")
+        .map(|l| l.split_whitespace().take(3).collect::<Vec<_>>().join(" "))
+        .unwrap_or_else(|_| "unread".into());
+    format!("{host}, load {load}, {} threads", std::thread::available_parallelism().map_or(0, |n| n.get()))
+}
+
+/// Register class `name`, open a cell of it and make the calls `call(0)`
+/// to `call(8)` (tag, sequence number, operands), proving each one as it is
+/// taken and deciding the receipt after it. Prints what each part costs.
+fn turn_costs(name: &str, target: Target, who: u64, operands: usize, call: &dyn Fn(u64) -> (u32, u64, Vec<u64>)) {
+    use std::time::Instant;
+    let (wprog, ports) = emitted(name);
+    let t = Instant::now();
+    let class = Class::kit(&wprog, &ports).unwrap();
+    let register = t.elapsed();
+    let c = class.capacity();
+    let ((vars, public, query, calls, regions), free) = class.dimensions();
+    println!(
+        "{name} [{}]: Class::kit {register:.2?}; program {} words, {} rows, {} terms, {} state and {} published words, \
+         {} digest blocks, {} segment vars; Step key {vars} table vars, {public} public words, {query} query fields, \
+         {calls} transcript calls, {regions} regions, {free} free table bits",
+        machine(),
+        c.words,
+        c.rows,
+        c.terms,
+        c.state_words,
+        c.public_words,
+        c.digest_blocks,
+        c.segment_vars,
+    );
+    let t = Instant::now();
+    let mut cell = Cell::open(&class, target, [9; 32]).unwrap();
+    let leaf = t.elapsed();
+    println!("{name} [{}]: leaf {leaf:.2?}, receipt {} bytes", machine(), cell.proved().1.len());
+    let ctx = own(who, target);
+    let signed = [7u8; 50];
+    let mut proving = std::time::Duration::ZERO;
+    for i in 0..9u64 {
+        let (tag, seq, ops) = call(i);
+        let t = Instant::now();
+        let turn = cell.turn(&class, &ctx, tag, seq, 0, &ops, &signed).unwrap();
+        let take = t.elapsed();
+        assert_eq!(why(&turn, operands), 0, "{name}: call {i} is accepted");
+        let t = Instant::now();
+        cell.attest(&class, [i as u8 + 10; 32]).unwrap();
+        let prove = t.elapsed();
+        proving += prove;
+        let (tip, receipt) = cell.proved();
+        let t = Instant::now();
+        class.verify(tip, receipt).unwrap();
+        let verify = t.elapsed();
+        println!(
+            "{name} [{}]: turn {}: taken {take:.2?}, proved {prove:.2?}, verified {verify:.2?}, receipt {} bytes",
+            machine(),
+            tip.blocks,
+            receipt.len(),
+        );
+    }
+    println!("{name} [{}]: nine turns proved in {proving:.2?}", machine());
+}
+
+#[test]
+fn a_voice_turn_costs() {
+    const HOME: u64 = 700;
+    turn_costs("voice", Target::index(23, 1), HOME, 7, &|i| match i {
+        0 => (0, 0, NAME.to_vec()),
+        _ => (1, i, vec![40 + i; 7]),
+    });
+}
+
+#[test]
+fn a_capability_turn_costs() {
+    const ROOT: u64 = 800;
+    turn_costs("cap", Target::index(24, 1), ROOT, 30, &|i| {
+        let mut p = vec![0u64; 30];
+        if i == 0 {
+            p[14..21].copy_from_slice(&NAME);
+            (0, 0, p)
+        } else {
+            p[0] = 0b100;
+            p[1] = 5;
+            p[2] = 9;
+            p[3..10].copy_from_slice(&[9; 7]);
+            (2, i, p)
+        }
+    });
+}
+
+/// What registering the escrow class as a kit class gives: its program's
+/// capacity, or why it does not register.
+#[test]
+fn the_escrow_class_registration_is_reported() {
+    let (wprog, ports) = emitted("escrow");
+    let t = std::time::Instant::now();
+    let class = Class::kit(&wprog, &ports);
+    let took = t.elapsed();
+    match class {
+        Ok(class) => println!("escrow [{}]: Class::kit {took:.2?}: {:?}", machine(), class.capacity()),
+        Err(e) => println!("escrow [{}]: Class::kit {took:.2?}: {e:?}", machine()),
+    }
 }
