@@ -212,7 +212,7 @@ fn realize(source: &Dag, proposal: &Dag, k: u32, fuse: bool) -> Result<(Dag, usi
         return Err("different hypotheses");
     }
     check_dag(proposal).map_err(|_| "bad proposal")?;
-    let mut sl = union(proposal);
+    let mut sl = Slice::new(proposal);
     let mut fusions = 0;
     let target = if fuse {
         let images = proposal

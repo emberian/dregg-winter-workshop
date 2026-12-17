@@ -194,9 +194,10 @@ fn group_substitutions(w: &Witness, mode: Mode) -> Option<(Envs, Vec<u32>)> {
 
 fn remap(d: &mut Dag, groups: &[Option<Vec<u32>>; 2], live: Option<&[bool]>) {
     // Child indices precede parents. Unused pointer fields are zero, and
-    // old_to_new[0] stays zero even when row zero is discarded.
+    // old_to_new[0] stays zero even when row zero is discarded, or when
+    // a proof by reflexivity alone has no memo rows at all.
     let memo = &mut d.w.memo;
-    let mut old_to_new = vec![0; memo.len()];
+    let mut old_to_new = vec![0; memo.len().max(1)];
     let mut next = 0;
     let rewrite = |m: &MRow| groups[Mode::of(m)? as usize].as_deref();
     let rows = memo.iter().filter(|m| rewrite(m).is_some()).count();

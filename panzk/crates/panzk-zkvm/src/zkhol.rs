@@ -18,6 +18,8 @@
 
 use std::collections::HashMap;
 
+#[path = "zkhol/article.rs"]
+pub mod article;
 #[path = "zkhol/bundle.rs"]
 mod bundle;
 #[path = "zkhol/incremental.rs"]
