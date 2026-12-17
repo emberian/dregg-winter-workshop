@@ -156,10 +156,10 @@ mod tests {
     /// Linked mode on two copies of EIP-155's example (the parity link): the MACs are those of
     /// the binary side's string, each copy's public bits at `c · 2^11 + 1 + t`, under the link
     /// challenge; the proof verifies against the same root and MACs and returns that challenge,
-    /// and does not verify against another root, another MAC, or the MACs of a string with the
-    /// second copy's parity changed.
+    /// and does not verify against another root, another MAC, the MACs of a string with the
+    /// second copy's parity changed, or a revealed sum moved by 2.
     fn linked_eip155<S: Scalar<Base = FpSecp256k1>>(profile: CircleP256Profile) {
-        use crate::linked::LinkedSlots;
+        use crate::linked::{LinkProof, LinkedSlots};
         use crate::parity_link::{challenges, macs};
         let copy = parse_witnesses(EIP155_WIT).unwrap().remove(0);
         let copies = vec![copy.clone(), copy];
@@ -185,6 +185,12 @@ mod tests {
         let flipped = macs(&betas, &shape.blocks(|c, s| public[s - 1] ^ (c == 1 && s == LINKED_BITS)));
         assert_ne!(flipped, got);
         assert!(sc.verify_linked(&pubs, b"binary root", &flipped, &proof).is_err());
+        // A sum with the same parity but another value: the MACs agree, the linear claim on the
+        // committed bits does not.
+        let mut shifted = proof.clone();
+        let LinkProof::Parity(p) = &mut shifted.link else { panic!("a batch links by parity") };
+        p.sums[5] += 2;
+        assert!(sc.verify_linked(&pubs, b"binary root", &got, &shifted).is_err());
     }
 
     #[test]
