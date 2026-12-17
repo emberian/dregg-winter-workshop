@@ -51,10 +51,18 @@ the specific buffer at `0xc00`.
   The rest of the worlds may differ.
 * `fuse_checked` composes the executable checks with Jaune paths from PC zero.
   It takes two `Frame.Run.Prefix` witnesses, both `ReadInput` proofs and
-  agreement with one value at the computed slot. Constructing those paths
-  from ABI calls remains open. In particular the checker alone does not prove
-  dispatch, argument decoding, memory preparation, gas before the hash,
-  or a storage opening against an authenticated state root.
+  agreement with one value at the computed slot. Nothing in the repository
+  constructs those witnesses. The checker alone does not prove dispatch,
+  argument decoding, memory preparation, gas before the hash, or a storage
+  opening against an authenticated state root.
+* For `DreggFiVault` the premises are discharged differently.
+  [VaultViewCall](../../dreggference/lean/Dreggference/Evm/VaultViewCall.lean)
+  evaluates dispatch, decoding and the view body of the compiled program and
+  transfers the result to the bytes from PC zero. `knownRoots_call` and
+  `rootTimestamp_call` say that each call either halts exceptionally or
+  returns the stored word with the world unchanged; `fresh_of_returns` gives
+  the interval test whenever both calls returned. They do not bound the gas a
+  call needs, and they do not open storage against a state root.
 
 ## Reproduce
 

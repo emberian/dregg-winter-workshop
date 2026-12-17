@@ -39,8 +39,14 @@ connects the recognized suffix starting at the mapping hash to Jaune's
 actual return bytes, unchanged world and gas under its entry conditions.
 `fuse_checked` still needs both prefix witnesses and the stack, memory,
 gas and storage premises. [90 differential calls](../../dreggference/research/evm-read/ReadDiff.lean)
-checked five views including high limbs and decoy slots. These are
-concrete checks. A general proof from arbitrary ABI entry remains open.
+checked five views including high limbs and decoy slots.
+[VaultViewCall](../../dreggference/lean/Dreggference/Evm/VaultViewCall.lean)
+proves the `knownRoots` and `rootTimestamp` calls of the compiled vault
+from `pc = 0` for every key, world, memory and gas: each call halts
+exceptionally or returns the stored word with the world unchanged.
+`fresh_of_returns` then gives the interval test for any two calls that
+returned. Gas sufficiency is not proved there. Other views and other
+contracts still go through `fuse_checked`.
 
 ## Where to put the computation
 
