@@ -1,5 +1,57 @@
 # What remains when the owner disconnects
 
+## A purchase after the owner leaves
+
+16 December 2026 · persvati · local Anvil · R1 Everyday80
+
+The [live purchase](conditional-projection.md) now starts with a real
+pending query. Before the buyer can send it, the payer places a voucher
+in custody and a personal Bushel suspends the corresponding charge.
+The owner process exits. The checker can park the answer. After that a
+holder can exercise the exact charge without either signing key.
+The [joint law](../../activities/ChargedProjection.lean) relates this
+change to the worker’s external payment and the returning holder's read.
+
+* `4c3dab693`, `ee635568d` and `d14edfdc2` replaced the interpreted lease
+  programs with direct Rust and a compiled Lean decision. The kernel
+  checked the recovered calls across 335 completed paths, 331 interrupted
+  effects and 64 capacity cases. `51efff24a`, `9500a2122` and `8ba6af602`
+  replaced the remaining web operators. The units have not been deployed.
+* `ce30bdaa7` and `4b921fb7d` connected the authenticated form, signed
+  encrypted answer, result cell, two-unit debit and actual claim. In the
+  75.13 s acceptance run two fresh collectors returned the same transaction
+  with one signer nonce. The payer received the unused two ticks.
+  A holder recovered the same debit and payment with 102,813 bytes of
+  Bushel evidence including its 303-byte independent head. Public deployment
+  pins, transaction selection and access to the canonical bank are additional.
+  The original custody, operator and buyer directories were gone.
+* The [commands](conditional-projection.md#reproduce) run on a reserved
+  workshop GPU. All 53 lease tests passed across the ordinary, local chain,
+  private capture and GPU invocations. The [FAEST handoff](faest-applications.md)
+  in `b2ef9a934` covered an already selected claim. The earlier
+  [Res repair](../../activities/res-bushel/README.md) now runs as a Cargo
+  integration with a local Live Image ML build in `305ca66dc`.
+
+The reviews prompted two changes that affect the architecture. Recovery
+checks the original evidence digest and current policy after commitment
+without reloading the model. A slow model check now runs before the
+per-channel lock. The registered model hash was already enforced on the
+bytes loaded by `PaidModel`. The durable bank fact is the independently
+checked receipt, which `eth::settled` reads even without a local settlement
+marker. A retained receipt fixes a payment but cannot tell the reader
+whether the refund subsequently moved or rolled back.
+
+The experiment assumes one ordered operator journal and a separately
+trusted current Bushel head. Its local class and fixed-era bootstrap,
+the selected arithmetic checker, the observer clock and the bank remain
+trusted. A charge can outlive an unpaid lease. The next design question
+is how an owner with a shared grant spanning multiple concurrent orders
+recovers a particular order’s debit and payment when the writer changes.
+The single-order proof identifies the missing quantity precisely.
+It needs the prior meter or an authenticated difference.
+
+## Earlier folded call
+
 15 December 2026 · personal · persvati · private loopback · Everyday80 Uniform
 
 The owner hands off an authenticated Bushel checkpoint with an open tab.

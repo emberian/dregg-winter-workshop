@@ -23,7 +23,7 @@ Build the operator with `cargo build --locked --release -j2 -p dreggference-leas
 
 Set mode 0700 for private directories and 0600 for the two keys. Use the same shared supervisor revision for both chains. Create the hard link while the original service is stopped. Changing the link count changes the file fingerprint, so restart that service before checking its offer. An exclusive file lock on this inode prevents simultaneous GPU leases. Admission stages the bank check before taking that lock. Only the winner publishes a one-use lease. Checking an offer never reserves capacity.
 
-Derive the public pins from the [verified deployment](../../dreggference/scripts/evm_lease.py). Use a single persistent operator directory and a separate collection account per deployment.
+Supply the public pins from an independently verified deployment. The [native bank](../../dreggference/crates/dreggference-lease/src/eth.rs) checks both runtime hashes and the escrow terms against those pins. Use a single persistent operator directory and a separate collection account per deployment.
 
 | Configuration entry | Expected value |
 | --- | --- |
