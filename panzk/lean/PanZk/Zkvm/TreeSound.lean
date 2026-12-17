@@ -82,7 +82,13 @@ theorem joined {a b c : Segment K D} (link : Join a b c)
     left.2.2.append right.2.2⟩
 
 /-- Only the leaf case assumes extraction of an execution. Interior
-    nodes need local joins and verification of their direct inputs. -/
+    nodes need local joins and verification of their direct inputs.
+
+    This is the extraction premise of every theorem below that takes it.
+    It is supplied by the caller for one run, one graph and its
+    registrations: each vertex's verifier must enforce it outside that
+    vertex's `bad` event. No theorem in the tree builds it for a deployed
+    graph; `CycleSound.checked_journal` passes it through as a premise. -/
 def Local (accept bad : Fin n → Prop) : Prop :=
   ∀ i, accept i → ¬bad i →
     (∀ p ∈ g.parents i, accept p ∧ g.height p < g.height i) ∧
@@ -90,6 +96,8 @@ def Local (accept bad : Fin n → Prop) : Prop :=
     | none => Valid step lanes (g.claim i)
     | some (l,r) => Join (g.claim l) (g.claim r) (g.claim i)
 
+/-- An accepted root whose whole dependency cone avoids `bad` has a valid
+    segment. Premise `localOK` (`Local`) is the caller's; see `Local`. -/
 theorem induction_at {accept bad : Fin n → Prop} (localOK : Local g step lanes accept bad)
     (root : Fin n) (ok : accept root)
     (clean : ∀ i, InCausalCone g.parents i root → ¬bad i) :
@@ -109,7 +117,8 @@ theorem induction_at {accept bad : Fin n → Prop} (localOK : Local g step lanes
       · exact sub l (by simp [Graph.parents,e])
       · exact sub r (by simp [Graph.parents,e])
 
-/-- One false accepted conclusion must localize to the dependency cone. -/
+/-- One false accepted conclusion must localize to the dependency cone.
+    Premise `localOK` (`Local`) is the caller's; see `Local`. -/
 theorem locate {accept bad : Fin n → Prop} (localOK : Local g step lanes accept bad)
     (root : Fin n) (ok : accept root) (fail : ¬Valid step lanes (g.claim root)) :
     ∃ i, InCausalCone g.parents i root ∧ bad i := by
@@ -119,7 +128,8 @@ theorem locate {accept bad : Fin n → Prop} (localOK : Local g step lanes accep
 
 
 /-- Read-only evidence must itself be accepted, with sound execution,
-    even when a parent does not include its count. -/
+    even when a parent does not include its count.
+    Premise `localOK` (`Local`) is the caller's; see `Local`. -/
 theorem all_inputs {accept bad : Fin n → Prop} (localOK : Local g step lanes accept bad)
     {i root : Fin n} (ok : accept root)
     (clean : ∀ j, InCausalCone g.parents j root → ¬bad j)
@@ -217,7 +227,8 @@ theorem recover {key : K} (s : Frontier D) (xs : List (Request D))
       · exact .inr ⟨ys.reverse,r,[],rfl,bad⟩
 
 /-- EndpointJournal::verify_folded_extension at any tree depth. The
-    retained pin fixes s, and xs, key, and lengths belong to the receiver. -/
+    retained pin fixes s, and xs, key, and lengths belong to the receiver.
+    Premise `localOK` (`Local` over `Edge`) is the caller's; see `Local`. -/
 theorem journal {accept bad : Fin n → Prop}
     (localOK : Local g (Edge hash legal) lanes accept bad) (root : Fin n) (ok : accept root)
     (key : K) (s : Frontier D) (xs : List (Request D))
@@ -307,7 +318,9 @@ private theorem union_hits (bad : Ω → Fin n → Prop) (xs : List Ω) (vs : Li
 /-- The union bound for invalid accepted committed traces. Divide both
     sides by the same nonzero trial count to obtain empirical probabilities.
     A hash clash in recovering a particular public request remains a
-    separate alternative in journal. -/
+    separate alternative in journal.
+    Premise `contract` (`Local` at every trial) is the caller's; see
+    `Local`. -/
 theorem shared_bound (roots : List (Fin n)) (xs : List Ω)
     (accept bad : Ω → Fin n → Prop)
     (contract : ∀ x, Local g step lanes (accept x) (bad x)) :
@@ -325,7 +338,8 @@ variable (hash : D → D → D) (legal : K → D → D → D → Prop)
 
 /-- A receiver can join two existing tips sharing evidence without
     assuming a new parent. Both are evaluated under the same fixed log.
-    Either child may itself have arbitrary depth. -/
+    Either child may itself have arbitrary depth.
+    Premise `localOK` (`Local` over `Edge`) is the caller's; see `Local`. -/
 theorem checked_split {accept bad : Fin n → Prop}
     (localOK : Local g (Edge hash legal) lanes accept bad) (l r : Fin n)
     (left : accept l) (right : accept r)
@@ -360,7 +374,7 @@ private theorem single (x : Nat) :
 
 /-- The second child is locally valid at its actual tip. Even matching
     keys, an external start, a tip and both counts cannot replace the seam. -/
-theorem detached :
+example :
     let l : Segment Nat Nat := ⟨42,0,1,1⟩
     let r : Segment Nat Nat := ⟨42,7,8,1⟩
     let out : Segment Nat Nat := ⟨42,0,8,2⟩
@@ -388,7 +402,7 @@ private def reuse : Graph Nat Nat 3 where
 
 /-- Repeated reads and repeated roots leave three distinct obligations.
     The journal still covers just two operations. -/
-theorem reuse_once :
+example :
     cone reuse [2,1,2] = [0,1,2] ∧
     Valid consecutive (fun _ => 1) (reuse.claim 2) ∧ (reuse.claim 2).count = 2 := by
   refine ⟨?_, joined consecutive (fun _ => 1) (a := reuse.claim 0) (b := reuse.claim 1)
@@ -417,6 +431,4 @@ end Controls
 #assert_std_axioms journal
 #assert_std_axioms cone_nodup
 #assert_std_axioms shared_bound
-#assert_std_axioms detached
-#assert_std_axioms reuse_once
 end PanZk.Zkvm.TreeSound

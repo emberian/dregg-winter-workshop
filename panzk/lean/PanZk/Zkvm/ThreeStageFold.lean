@@ -4,8 +4,9 @@ import Dsig.Tactics.StdAxioms
 /-! Shared affine weights and cross-fiber selectors for the [6,4,4] and [6,3,3] openings.
     Compare `transition/wrap/fold_arith.rs` and `selector.rs`.
     The leftmost coordinates and fiber symbols here are the inputs of those
-    gadgets. Their links to the authenticated paths and the coordinate
-    recurrence are separate obligations. -/
+    gadgets. The coordinate recurrence on the registered coset is proved
+    (`law_on_coset`, `leftmost_on_coset`); the links of these inputs to the
+    authenticated paths are a separate obligation. -/
 namespace PanZk.Zkvm.ThreeStageFold
 set_option autoImplicit false
 
@@ -275,7 +276,9 @@ def advance (inv : Nat → GF2_64) (s : Nat) (x : GF2_64) : GF2_64 :=
 
 /-- A row-wise subspace recurrence suffices to derive all leftmost x
     coordinates and the terminal y from a single leftmost x input. The
-    hypothesis concerns the registered coset, independently of the draw. -/
+    hypothesis `law` concerns the registered coset, independently of the
+    draw; `law_on_coset` proves it there and `leftmost_on_coset` is this
+    theorem with it discharged. -/
 theorem leftmost {tw : Subspaces} {inv : Nat → GF2_64}
     (dim q step k : Nat) (hk : 0 < k) (endBound : step+k ≤ dim)
     (hq : q < 2^(dim-(step+k)))
@@ -307,6 +310,214 @@ theorem leftmost {tw : Subspaces} {inv : Nat → GF2_64}
   rw [all (k-1) (by omega), next (k-1) (by omega), Nat.sub_self, Nat.shiftLeft_zero,
       Nat.add_assoc, Nat.sub_add_cancel hk] at last
   exact last
+
+/-! ### `law` on the registered coset
+
+`twBasesOnCoset` and the Rust `subspace_g0_invs` iterate the same `basisStep`. Since
+`x ↦ x² + x` is additive in characteristic two, it maps the twiddle sum at step `s` to the
+unnormalized sum at step `s + 1`, and dividing by that step's head gives `point` there. -/
+
+/-- One step of `twBasesGo` and of `subspace_g0_invs` (`gadgets.rs`): divide by the head, drop
+    it, and apply `x ↦ x² + x`. -/
+def basisStep (basis : List GF2_64) : List GF2_64 :=
+  (basis.tail.map fun b => mul b (GF2_64.inv (basis.headD zero))).map fun w => add (mul w w) w
+
+/-- `basisStep` applied `s` times. -/
+def basisIter : Nat → List GF2_64 → List GF2_64
+  | 0, basis => basis
+  | s + 1, basis => basisIter s (basisStep basis)
+
+/-- The basis at step `s` of the coset of dimension `d`. -/
+def basisAt (d s : Nat) : List GF2_64 := basisIter s ((List.range d).map xPow)
+
+/-- `subspace_g0_invs(d, _)[s]`: the inverse of the head of the basis at step `s`, the `inv` the
+    twiddle gadget (`wrap/twiddle.rs`) scales by. -/
+def g0Inv (d s : Nat) : GF2_64 := GF2_64.inv ((basisAt d s).headD zero)
+
+/-- The heads of the first `n` bases from `basis` on are all nonzero. -/
+def headsOk : Nat → List GF2_64 → Bool
+  | 0, _ => true
+  | n + 1, basis => decide (basis.headD zero ≠ zero) && headsOk n (basisStep basis)
+
+/-- The offset plus the elements of `ts` selected by the low bits of `j`: `twiddle` unrolled. -/
+def bitSum : GF2_64 → List GF2_64 → Nat → GF2_64
+  | o, [], _ => o
+  | o, t :: ts, j => bitSum (if j % 2 = 1 then add o t else o) ts (j / 2)
+
+private theorem foldl_bitSum (j : Nat) : ∀ (ts : List GF2_64) (k : Nat) (o : GF2_64),
+    (ts.zipIdx k).foldl (fun acc (t, i) => if j.testBit i then add acc t else acc) o =
+      bitSum o ts (j / 2 ^ k)
+  | [], _, _ => rfl
+  | t :: ts, k, o => by
+    rw [List.zipIdx_cons, List.foldl_cons, foldl_bitSum j ts (k+1), bitSum]
+    dsimp only
+    rw [Nat.testBit_eq_decide_div_mod_eq, Nat.pow_succ, ← Nat.div_div_eq_div_mul]
+    simp only [decide_eq_true_eq]
+
+private theorem getD_toArray {α : Type} (l : List α) (i : Nat) (d : α) :
+    l.toArray.getD i d = l.getD i d := by
+  simp [Array.getD_eq_getD_getElem?, List.getD]
+
+private theorem twiddle_eq {l : List (GF2_64 × List GF2_64)} {s : Nat} {o : GF2_64}
+    {tw : List GF2_64} (h : l.getD s (zero, []) = (o, tw)) (j : Nat) :
+    twiddle l.toArray s j = bitSum o tw j := by
+  unfold twiddle
+  rw [getD_toArray, h]
+  exact (foldl_bitSum j tw 0 o).trans (by rw [Nat.pow_zero, Nat.div_one])
+
+private def frob (x : GF2_64) : GF2_64 := add (mul x x) x
+
+private theorem frob_add (a b : GF2_64) : frob (add a b) = add (frob a) (frob b) := by
+  unfold frob
+  rw [right_distrib, left_distrib, left_distrib, mul_comm b a]
+  apply GF2_64.ext
+  simp only [GF2_64.add_val]
+  generalize (mul a a).val = A
+  generalize (mul a b).val = C
+  generalize (mul b b).val = B
+  generalize a.val = x
+  generalize b.val = y
+  simp only [Nat.xor_assoc]
+  rw [← Nat.xor_assoc C C, Nat.xor_self, Nat.zero_xor, ← Nat.xor_assoc B x y, Nat.xor_comm B x, Nat.xor_assoc x B y]
+
+
+private theorem bitSum_add (c : GF2_64) : ∀ (ts : List GF2_64) (o : GF2_64) (j : Nat),
+    bitSum (add o c) ts j = add (bitSum o ts j) c
+  | [], _, _ => rfl
+  | t :: ts, o, j => by
+    simp only [bitSum]
+    split
+    · rw [add_assoc, add_comm c t, ← add_assoc]
+      exact bitSum_add c ts _ _
+    · exact bitSum_add c ts _ _
+
+private theorem bitSum_frob : ∀ (ts : List GF2_64) (o : GF2_64) (j : Nat),
+    frob (bitSum o ts j) = bitSum (frob o) (ts.map frob) j
+  | [], _, _ => rfl
+  | t :: ts, o, j => by
+    simp only [bitSum, List.map_cons]
+    split
+    · rw [bitSum_frob ts, frob_add]
+    · rw [bitSum_frob ts]
+
+private theorem bitSum_mul (g : GF2_64) : ∀ (ts : List GF2_64) (o : GF2_64) (j : Nat),
+    mul (bitSum o ts j) g = bitSum (mul o g) (ts.map fun t => mul t g) j
+  | [], _, _ => rfl
+  | t :: ts, o, j => by
+    simp only [bitSum, List.map_cons]
+    split
+    · rw [bitSum_mul g ts, right_distrib]
+    · rw [bitSum_mul g ts]
+
+private theorem point_eq {l : List (GF2_64 × List GF2_64)} {s : Nat} {o : GF2_64}
+    {tw : List GF2_64} (h : l.getD s (zero, []) = (o, tw)) (j : Nat) :
+    point l.toArray s j = add (GF2_64.ofNat (j % 2)) (bitSum o tw (j / 2)) := by
+  unfold point
+  rw [twiddle_eq h]
+
+private theorem twiddle_cons (a : GF2_64 × List GF2_64) (l : List (GF2_64 × List GF2_64))
+    (s j : Nat) : twiddle (a :: l).toArray (s + 1) j = twiddle l.toArray s j := by
+  unfold twiddle
+  rw [getD_toArray, getD_toArray]
+  rfl
+
+private theorem point_cons (a : GF2_64 × List GF2_64) (l : List (GF2_64 × List GF2_64))
+    (s j : Nat) : point (a :: l).toArray (s + 1) j = point l.toArray s j := by
+  unfold point
+  rw [twiddle_cons]
+
+private theorem ofNat_bit (j : Nat) :
+    GF2_64.ofNat (j % 2) = if j % 2 = 1 then one else zero := by
+  rcases Nat.mod_two_eq_zero_or_one j with h | h <;> rw [h] <;> exact GF2_64.ext (by decide)
+
+private theorem normalize_step (c : GF2_64) (next : List GF2_64) (nz : next.headD zero ≠ zero)
+    (j : Nat) :
+    mul (bitSum c next j) (GF2_64.inv (next.headD zero)) =
+      add (GF2_64.ofNat (j % 2))
+        (bitSum (mul c (GF2_64.inv (next.headD zero)))
+          (next.tail.map fun b => mul b (GF2_64.inv (next.headD zero))) (j / 2)) := by
+  cases next with
+  | nil => exact absurd rfl nz
+  | cons b0 rest =>
+    simp only [List.headD, List.tail] at nz ⊢
+    have inv : mul b0 (GF2_64.inv b0) = one := LawfulField.mul_inv_cancel b0 nz
+    rw [bitSum, bitSum_mul, ofNat_bit]
+    split
+    · rw [right_distrib, inv, bitSum_add, add_comm]
+    · rw [zero_add]
+
+private theorem law_go : ∀ (s n : Nat) (basis : List GF2_64) (shift : GF2_64), s + 1 < n →
+    (basisIter (s + 1) basis).headD zero ≠ zero → ∀ j,
+    mul (frob (twiddle (twBasesGo n basis shift).toArray s j))
+        (GF2_64.inv ((basisIter (s + 1) basis).headD zero)) =
+      point (twBasesGo n basis shift).toArray (s + 1) j
+  | 0, n + 2, basis, shift, _, nz, j => by
+    have h0 : (twBasesGo (n + 2) basis shift).getD 0 (zero, []) =
+        (mul shift (GF2_64.inv (basis.headD zero)),
+          basis.tail.map fun b => mul b (GF2_64.inv (basis.headD zero))) := rfl
+    have h1 : (twBasesGo (n + 2) basis shift).getD 1 (zero, []) =
+        (mul (frob (mul shift (GF2_64.inv (basis.headD zero))))
+            (GF2_64.inv ((basisStep basis).headD zero)),
+          (basisStep basis).tail.map fun b => mul b (GF2_64.inv ((basisStep basis).headD zero))) :=
+      rfl
+    rw [twiddle_eq h0, point_eq h1, bitSum_frob]
+    exact normalize_step _ (basisStep basis) nz j
+  | s + 1, n + 1, basis, shift, hs, nz, j => by
+    have ih := law_go s n (basisStep basis)
+      (add (mul (mul shift (GF2_64.inv (basis.headD zero))) (mul shift (GF2_64.inv (basis.headD zero))))
+        (mul shift (GF2_64.inv (basis.headD zero)))) (by omega) nz j
+    have e : twBasesGo (n + 1) basis shift =
+        (mul shift (GF2_64.inv (basis.headD zero)),
+          basis.tail.map fun b => mul b (GF2_64.inv (basis.headD zero))) ::
+        twBasesGo n (basisStep basis)
+          (add (mul (mul shift (basis.headD zero).inv) (mul shift (basis.headD zero).inv))
+            (mul shift (basis.headD zero).inv)) := rfl
+    rw [e, twiddle_cons, point_cons]
+    exact ih
+
+
+/-- **The subspace recurrence on the registered coset.** On `twBasesOnCoset d steps offset`
+    (`Subspaces::on_coset`), with `inv = g0Inv d`, `advance` maps the twiddle at step `s` to the
+    point at step `s + 1`, for every index `j`. Hypothesis `nz`: the head of the basis at step
+    `s + 1` is nonzero; `headsOk_spec` gives it from an evaluated `headsOk`. -/
+theorem law_on_coset (d steps : Nat) (offset : GF2_64) (s : Nat) (hs : s + 1 < steps)
+    (nz : (basisAt d (s + 1)).headD zero ≠ zero) (j : Nat) :
+    advance (g0Inv d) s (twiddle (twBasesOnCoset d steps offset) s j) =
+      point (twBasesOnCoset d steps offset) (s + 1) j :=
+  law_go s steps _ offset hs nz j
+
+/-- An evaluated `headsOk n basis = true` gives a nonzero head at each of the first `n` steps. -/
+theorem headsOk_spec : ∀ (n : Nat) (basis : List GF2_64), headsOk n basis = true →
+    ∀ s, s < n → (basisIter s basis).headD zero ≠ zero
+  | 0, _, _, _, hs => absurd hs (Nat.not_lt_zero _)
+  | n + 1, basis, h, s, hs => by
+    simp only [headsOk, Bool.and_eq_true, decide_eq_true_eq] at h
+    cases s with
+    | zero => exact h.1
+    | succ s => exact headsOk_spec n (basisStep basis) h.2 s (by omega)
+
+/-- `leftmost` on the registered coset, with `law` discharged by `law_on_coset`. Hypothesis
+    `heads` is checked by evaluation at the caller's shape; the shapes `wrap/twiddle.rs`
+    registers pass it (the `example`s below). -/
+theorem leftmost_on_coset (d steps : Nat) (offset : GF2_64)
+    (heads : headsOk steps ((List.range d).map xPow) = true)
+    (dim q step k : Nat) (hk : 0 < k) (endBound : step+k ≤ dim) (inside : step + k < steps)
+    (hq : q < 2^(dim-(step+k))) (x : Nat → GF2_64)
+    (first : x 0 = twiddle (twBasesOnCoset d steps offset) step (q <<< (k-1)))
+    (grow : ∀ l, l < k → x (l+1) = advance (g0Inv d) (step+l) (x l)) :
+    (∀ l, l < k → x l = twiddle (twBasesOnCoset d steps offset) (step+l) (q <<< (k-1-l))) ∧
+    x k = point (twBasesOnCoset d steps offset) (step+k) q :=
+  leftmost dim q step k hk endBound hq
+    (fun s _ hs j _ => law_on_coset d steps offset s (by omega)
+      (headsOk_spec steps _ heads (s + 1) (by omega)) j)
+    x first grow
+
+/-- The shapes of `wrap/twiddle.rs`: domain 27 with 14 folds, 25 with 12, 24 with 11; each
+    registers `steps + 1` bases. -/
+example : headsOk 15 ((List.range 27).map xPow) = true := by decide +kernel
+example : headsOk 13 ((List.range 25).map xPow) = true := by decide +kernel
+example : headsOk 12 ((List.range 24).map xPow) = true := by decide +kernel
+
 
 /-- One little-endian mux whose last slot aliases the preceding result. -/
 def Link (d q : Nat) (w : Nat → Nat → E) (result : E) (input : Nat → E) : Prop :=
@@ -383,6 +594,8 @@ theorem compact_draw_correct {tw : Subspaces} {fc : Array (E × E)} {raw : Nat}
 #assert_std_axioms route
 #assert_std_axioms coordinate_seam
 #assert_std_axioms leftmost
+#assert_std_axioms law_on_coset
+#assert_std_axioms leftmost_on_coset
 #assert_std_axioms draw_correct
 #assert_std_axioms compact_draw_correct
 end PanZk.Zkvm.ThreeStageFold
