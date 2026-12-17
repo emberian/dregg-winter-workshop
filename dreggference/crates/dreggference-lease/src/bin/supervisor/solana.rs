@@ -2,15 +2,12 @@
 //! PayWord and publishes credit. This adapter manages the transport and
 //! waits for an independent sponsor after settlement.
 //!
-//! The operator's `deployment.json` names that sponsor in two fields beside
-//! the worker terms:
-//!
-//! * `sponsor_key`: the sponsor fee payer's Ed25519 public key, 64 lowercase
-//!   hexadecimal digits (`payword-settlement sponsor --check` prints it).
-//!   Every request on a sponsor route must be signed by it.
-//! * `sponsor_peer`: the IPv4 address the sponsor connects from. With
-//!   `--tailnet` the private listener serves the sponsor routes to that
-//!   address and to no other. Loopback callers reach them as well.
+//! The operator's `deployment.json` names that sponsor beside the worker
+//! terms: `sponsor_key`, the sponsor fee payer's Ed25519 public key, 64
+//! lowercase hexadecimal digits (`payword-settlement sponsor --check` prints
+//! it). Every request on a sponsor route must be signed by it. The routes
+//! are served on the supervisor's sponsor port, which only the sponsor's
+//! own bridge endpoint reaches (`reach-bridge serve ... --allow`).
 //!
 //! The [desk](dreggference_lease::sponsor) lists prepared claims and accepts
 //! the sponsor's report of a submitted one. A report is a request to look:
@@ -37,7 +34,6 @@ struct Deployment {
     pool_id: String,
     max_ticks: u8,
     sponsor_key: String,
-    sponsor_peer: Ipv4Addr,
 }
 
 pub struct Backend {
@@ -129,9 +125,6 @@ impl Backend {
         }
         pending.clear();
         "ready"
-    }
-    pub fn sponsor_peer(&self) -> Ipv4Addr {
-        self.config.sponsor_peer
     }
     /// One request on a sponsor route, including the chain read a report asks for.
     pub async fn sponsor(

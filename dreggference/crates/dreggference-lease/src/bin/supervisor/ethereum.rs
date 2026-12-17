@@ -88,10 +88,6 @@ impl Backend {
         })
     }
 
-    pub fn tailnet_allowed(&self) -> bool {
-        self.bank.chain == 11155111
-    }
-
     pub fn status(&self) -> &'static str {
         // The common supervisor gates the offer on readiness, an exclusive
         // worker slot, unchanged files and resolution of pending claims.

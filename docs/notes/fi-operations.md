@@ -24,8 +24,9 @@ and Fiat–Shamir soundness for that profile are still under study.
 |---|---|---|
 | Caddy | anchor | HTTPS and WSS, with separate control and compute paths per network |
 | `dreggfi-demo-gateway` | workhorse | Static web, bounded wallet RPC, lab routing, model and offer reads. Runs `gateway --config /opt/dreggfi-demo/network.json` |
-| `dreggfi-bonsai-proxy.socket` | workhorse | Pass the two streams to the private operator via Tailscale |
-| `dreggfi-bonsai-eth-proxy.socket` | workhorse | Pass Sepolia control and compute via Tailscale |
+| `dreggfi-reach-dial@{bonsai,bonsai-eth,status}` | workhorse | Carry the Solana and Sepolia streams and the status read to the worker's iroh endpoint, through relays |
+| `dreggfi-worker-reach@{bonsai,bonsai-eth,status,sponsor}` | persvati | Publish the worker's loopback services as iroh endpoints; the sponsor's admits only the sponsor's key |
+| `dreggfi-sponsor-reach` | hbox | Carry the sponsor's reports to the worker's sponsor endpoint |
 | `dreggfi-eth-activity.timer` | workhorse | Refresh the public Sepolia receipt cache every 24 seconds after completion |
 | `dreggfi-bonsai-eth` | persvati | Verify the grant and funding, share the device lock with Solana, journal vouchers and collect against ETH escrow |
 | `dreggfi-lab` | workhorse | Isolated market, projection and tab operations with disposable inputs. The unit runs `protocol_lab_serve`, which is a cargo example of `dreggference-node`, not an installed binary target |
@@ -35,7 +36,7 @@ and Fiat–Shamir soundness for that profile are still under study.
 | `dreggfi-bonsai` | persvati | One private lease at a time, encrypted GPU projections and durable vouchers |
 
 The [unit files and gateway](../../dreggference/web/ops) are in the workshop. Caddy lives in `dregg-infra/edge/anchor/Caddyfile`.
-Each network has one description under [ops/network](../../dreggference/web/ops/network): `devnet.json` holds the addresses of these four hosts and `local.json` a loopback stack. The gateway reads its `gateway` object, `market-node` its `market` object and `fi-stack` its `stack` object. No address is compiled into the gateway. The relay and worker have private listeners. WSS terminates at the edge. The gateway can observe the grant, sizes and timing. The buyer retains the prompt, secret probes, decryption material and result. The worker learns the lease and encrypted requests. This transport provides no network anonymity guarantee.
+Each network has one description under [ops/network](../../dreggference/web/ops/network): `devnet.json` holds the addresses of these four hosts and `local.json` a loopback stack. The gateway reads its `gateway` object, `market-node` its `market` object and `fi-stack` its `stack` object. No address is compiled into the gateway. The worker listens on loopback only and is reached by its iroh endpoint ID (see Reaching a worker). WSS terminates at the edge. The gateway can observe the grant, sizes and timing. The buyer retains the prompt, secret probes, decryption material and result. The worker learns the lease and encrypted requests. This transport provides no network anonymity guarantee.
 
 ## Sepolia installation
 
@@ -418,6 +419,89 @@ signature) would save each operator a deployment, but it is a new contract
 and a new Sepolia deployment; it is not built.
 
 ### Reaching a worker
+
+A worker is reached by its iroh endpoint ID through relays, not by a
+tailnet address. `reach-bridge` (a `dreggference-node` binary) carries a
+loopback TCP service across iroh: `serve` beside the service, `dial`
+where a client expects it. Every bridge and market endpoint reads its
+relays from `DREGG_REACH` (module `paid_service::peer`); the units use
+`{"relays":"n0","relay_only":true}`: number 0's public relays and their
+address lookup, and no UDP socket, so no host learns another's address
+and no port is opened anywhere. Access is what the services check: a
+funded grant and its lease nonce for inference, the fee payer's signature
+for sponsor reports, and, in front of the sponsor port, the sponsor's
+endpoint key. The supervisor listens on 127.0.0.1 only: buyers on 47924
+(Sepolia 47925), the sponsor on 47926; model status on 47922. Units:
+`dreggfi-worker-reach@.service` (persvati), `dreggfi-reach-dial@.service`
+(workhorse), `dreggfi-sponsor-reach.service` (hbox), under
+`dreggference/web/ops`. A cross-host purchase through these relays passed
+on 2026-12-17 between hbox and persvati with `market-node` roles; the
+units below have not been installed.
+
+1. Build `reach-bridge` with the other node binaries
+   (`cargo build --release --locked -p dreggference-node --bin reach-bridge`)
+   and install it at `~/.local/lib/dreggfi-bonsai/bin/` on persvati,
+   `/opt/dreggfi-demo/bin/` on workhorse and
+   `~/.local/lib/dreggfi-inference/bin/` on hbox. Check: run with no
+   arguments, it prints its usage. Way back: remove it.
+2. On persvati create one key per service and one on hbox for the
+   sponsor:
+   `reach-bridge key ~/.local/lib/dreggfi-bonsai/operator/reach-<service>.key`
+   for `bonsai`, `bonsai-eth`, `status` and `sponsor`, and
+   `reach-bridge key ~/.local/lib/dreggfi-inference/sponsor/reach.key`
+   on hbox. Each prints an endpoint ID; keep them. Check: each key file
+   is 32 bytes, mode 0600. Way back: delete the files.
+3. On persvati write `~/.config/dreggfi-reach/<service>.env` with `KEY`,
+   `ALPN` and `TARGET`: `bonsai` `/dreggference/bonsai-http/1`
+   `127.0.0.1:47924`; `bonsai-eth` `/dreggference/bonsai-eth-http/1`
+   `127.0.0.1:47925`; `status` `/dreggference/model-status/1`
+   `127.0.0.1:47922`; `sponsor` `/dreggference/bonsai-sponsor/1`
+   `127.0.0.1:47926` with `ALLOW=--allow <hbox sponsor ID>` (the others
+   `ALLOW=`). Install the new `dreggfi-bonsai.service`,
+   `dreggfi-bonsai-eth.service` (no tailnet listener; `--origin
+   https://fi-demo.dregg.pro`) and `dreggfi-model.service` with the new
+   `model-status`, then
+   `systemctl --user enable --now dreggfi-worker-reach@{bonsai,bonsai-eth,status,sponsor}`.
+   Check: `ss -ltn` lists 47922, 47924, 47925 and 47926 on 127.0.0.1
+   only, and `~/.local/state/dreggfi-reach/<service>.route` holds
+   `iroh://<ID>?relay=https://…`. Way back: disable the four units.
+4. On the fresh deployment's operator, sign the route into the offer and
+   the endpoint record: `"route": "<bonsai route>"` in `operator/offer.json`
+   (and the Sepolia one), and `--route <route>` beside `--session-url` on
+   `dreggference-node enrol` (see Enrolling an operator). Check: the offer
+   at `/v1/inference/offer` lists the route's entries. Way back: the
+   previous `offer.json`.
+5. On workhorse write `/etc/dreggfi-reach/<service>.env` with `LISTEN`
+   (`10.10.1.10:47924`, `:47925`, `:47922`), `ROUTE=iroh://<ID>` (the ID
+   alone: address lookup finds the current relay) and the same `ALPN`,
+   install `network.json` from `web/ops/network/devnet.json` (offers and
+   status at `10.10.1.10`), and
+   `sudo systemctl enable --now dreggfi-reach-dial@{bonsai,bonsai-eth,status}`.
+   Caddy keeps proxying `/bonsai/*` and `/eth/bonsai/*` to
+   `10.10.1.10:47924` and `:47925`. Check:
+   `https://fi-demo.dregg.pro/v1/inference/offer`,
+   `/v1/eth/inference/offer` and `/v1/inference/status` answer from the
+   worker. Way back: disable the three units.
+6. On hbox write `~/.config/dreggfi-reach/sponsor.env` with
+   `ROUTE=iroh://<persvati sponsor ID>`, install the new
+   `dreggfi-sponsor.service` (`--worker http://127.0.0.1:47926`) and
+   `systemctl --user enable --now dreggfi-sponsor-reach dreggfi-sponsor`.
+   Check: the sponsor's capacity report is accepted (the Solana offer
+   leaves `sponsor_waiting`); a dial to the sponsor route with any other
+   key gets no answer. Way back: disable both units.
+7. Market roles on separate hosts (funding peer, operator, payout host,
+   buyer) take the same `DREGG_REACH`; each publishes a relay-only route
+   in its provider file, copied to the hosts that dial it.
+
+The bridges need outbound HTTPS and UDP only. To use a relay the owner
+runs instead of number 0's: `cargo install iroh-relay --version 1.7.0
+--features server --locked` on a host with a public name, run it with a
+Let's Encrypt certificate (`iroh-relay --config-path relay.toml`), and
+set `DREGG_REACH={"relays":["https://<that name>/"],"relay_only":true}`
+on every unit; routes then carry the relay URL and dial by
+`iroh://<ID>?relay=https://<that name>/`. A relay sees which endpoint IDs
+talk, when and how much, and the addresses of both sides; it cannot read
+or change a session.
 
 ### Names and grants
 

@@ -10,6 +10,10 @@
 //! * `model_id`, `model_root`: the registered model and its `ModelRecord` root;
 //! * `session_url`: the `wss://` endpoint buyers connect to. The operator's on-chain endpoint
 //!   record must list it (`dreggference-node enrol --session-url`).
+//! * `route` (optional): the worker's iroh route, as `reach-bridge serve` prints it
+//!   (`iroh://ID?relay=...`, [`dreggference_wire::operator_endpoint::Route`]). Its entries go
+//!   into the offer beside the session URL, and the endpoint record must list them as well
+//!   (`dreggference-node enrol --route`).
 //!
 //! The offer is re-signed after each successful bank check and is valid for
 //! [`OFFER_TTL_S`] from that check. The gateway and any relay in between only pass its bytes on:
@@ -34,6 +38,8 @@ struct Terms {
     model_id: u64,
     model_root: String,
     session_url: String,
+    #[serde(default)]
+    route: Option<String>,
 }
 
 /// What the supervisor sells and the key it signs with.
@@ -73,6 +79,15 @@ impl Seller {
                 && dreggference_wire::operator_endpoint::check_entries(&endpoints).is_ok(),
             "offer.json session_url must be a wss:// URL of at most 255 bytes"
         );
+        if let Some(route) = &terms.route {
+            let route = dreggference_wire::operator_endpoint::Route::parse(route)
+                .map_err(|e| anyhow::anyhow!("offer.json route: {e:?}"))?;
+            endpoints.extend(route.to_entries());
+            ensure!(
+                dreggference_wire::operator_endpoint::check_entries(&endpoints).is_ok(),
+                "offer.json session_url and route exceed one endpoint list"
+            );
+        }
         Ok(Self {
             ed448_pk: Ed448SigningKey::from_seed(seed).verifying_key().0,
             signer: OfferSigner::from_ed448_seed(&seed),

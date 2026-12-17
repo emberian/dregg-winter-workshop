@@ -89,8 +89,11 @@ target/debug/payword-settlement sponsor --worker "$WORKER" --state "$SPONSOR" \
 ```
 
 The first line printed is `Fee payer key HEX`. The operator pins that value
-as `sponsor_key`, and the sponsor's private address as `sponsor_peer`, in
-the worker's `operator/deployment.json` (see the module documentation of
+as `sponsor_key` in the worker's `operator/deployment.json`, and the
+sponsor's `reach-bridge` endpoint ID in the `--allow` of the worker's
+sponsor bridge; `$WORKER` is the sponsor's local dial of that bridge,
+`http://127.0.0.1:47926` (see "Reaching a worker" in
+[fi-operations](fi-operations.md), and the module documentation of
 [the supervisor's Solana adapter](../../dreggference/crates/dreggference-lease/src/bin/supervisor/solana.rs)).
 Until then the supervisor refuses the sponsor. `--check` then lists the
 worker's prepared claims and the local book without stating capacity or

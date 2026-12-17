@@ -43,7 +43,7 @@ bin/supervisor check --eth --root operator \
     --model "$HOME/models/Ternary-Bonsai-2-2B-PTQ1_0.gguf"
 ```
 
-The [private socket](../../dreggference/web/ops/dreggfi-bonsai-eth-proxy.socket) and [proxy](../../dreggference/web/ops/dreggfi-bonsai-eth-proxy.service) on the gateway use port 47925. Forward only the `/eth/bonsai/control` and `/eth/bonsai/compute` upgrade paths. Query `GET /v1/eth/inference/offer` for an uncached offer. The Anvil adapter only binds loopback. The exact demo browser Origin and originless native clients are accepted.
+The supervisor listens on 127.0.0.1:47925; [`dreggfi-worker-reach@bonsai-eth`](../../dreggference/web/ops/dreggfi-worker-reach@.service) publishes it as an iroh endpoint and [`dreggfi-reach-dial@bonsai-eth`](../../dreggference/web/ops/dreggfi-reach-dial@.service) carries the gateway's port 47925 to it through relays. Forward only the `/eth/bonsai/control` and `/eth/bonsai/compute` upgrade paths. Query `GET /v1/eth/inference/offer` for an uncached offer. The Anvil adapter only binds loopback. The exact demo browser Origin and originless native clients are accepted.
 
 ## Admission and settlement
 

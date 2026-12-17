@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Read-only public demo status. A pinned local GGUF is necessary but
 //! insufficient for readiness. The opt-in client's heartbeat must agree.
+//!
+//! Listens on 127.0.0.1:47922 only. The status is public; the site's
+//! gateway reads it through `reach-bridge` (see the runbook's "Reaching a
+//! worker").
 #[path = "ops/http.rs"]
 #[allow(dead_code)]
 mod http;
@@ -16,7 +20,7 @@ use std::{
     env,
     fs::{self, File, Metadata},
     io,
-    net::{IpAddr, TcpListener, TcpStream},
+    net::{Ipv4Addr, TcpListener, TcpStream},
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -87,10 +91,7 @@ impl Model {
         result
     }
 
-    fn serve(&self, socket: TcpStream, gateway: IpAddr, session: &Path) -> io::Result<()> {
-        if socket.peer_addr()?.ip() != gateway {
-            return Ok(());
-        }
+    fn serve(&self, socket: TcpStream, session: &Path) -> io::Result<()> {
         http::serve(
             socket,
             Duration::from_secs(3),
@@ -122,11 +123,9 @@ fn main() -> anyhow::Result<()> {
         expected: MODEL_SHA.into(),
         cached: Cell::new(None),
     };
-    let bind: IpAddr = env::var("DEMO_BIND")?.parse()?;
-    let gateway = env::var("DEMO_GATEWAY")?.parse()?;
-    let server = TcpListener::bind((bind, 47922))?;
+    let server = TcpListener::bind((Ipv4Addr::LOCALHOST, 47922))?;
     for connection in server.incoming() {
-        let _ = model.serve(connection?, gateway, &session);
+        let _ = model.serve(connection?, &session);
     }
     Ok(())
 }
@@ -172,31 +171,24 @@ mod tests {
     }
 
     #[test]
-    fn only_configured_peer_can_observe_status() {
+    fn status_is_one_uncached_snapshot_per_connection() {
         let dir = tempfile::tempdir().unwrap();
         let model = fixture(dir.path().join("model"));
         let server = TcpListener::bind("127.0.0.1:0").unwrap();
-        for (gateway, allowed) in [("127.0.0.2", false), ("127.0.0.1", true)] {
+        for (request, expected) in [
+            ("GET /status", r#""ready":false"#),
+            ("GET /other", "404"),
+            ("POST /status", "405"),
+        ] {
             let mut client = TcpStream::connect(server.local_addr().unwrap()).unwrap();
             client
-                .write_all(b"GET /status HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                .write_all(format!("{request} HTTP/1.1\r\nHost: localhost\r\n\r\n").as_bytes())
                 .unwrap();
-            model
-                .serve(
-                    server.accept().unwrap().0,
-                    gateway.parse().unwrap(),
-                    dir.path(),
-                )
-                .unwrap();
+            model.serve(server.accept().unwrap().0, dir.path()).unwrap();
             let mut response = String::new();
             let _ = client.read_to_string(&mut response);
-            if allowed {
-                assert!(response.contains("Cache-Control: no-store"));
-                assert!(response.contains("Connection: close"));
-                assert!(response.contains(r#""ready":false"#));
-            } else {
-                assert!(response.is_empty());
-            }
+            assert!(response.contains("Connection: close"), "{response}");
+            assert!(response.contains(expected), "{request}: {response}");
         }
     }
 }

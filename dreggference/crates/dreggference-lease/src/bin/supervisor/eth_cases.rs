@@ -20,7 +20,6 @@ use std::fs;
 // Stop just short of launching the separate Vulkan worker.
 fn reopen(root: &Path) -> Result<Service> {
     let bank = Backend::open(root.to_owned())?;
-    ensure!(!bank.tailnet_allowed());
     if !root.join("offer.json").exists() {
         put_json(&root.join("offer.json"), &offer::test_terms())?;
     }
@@ -31,6 +30,7 @@ fn reopen(root: &Path) -> Result<Service> {
     }
     Ok(Service {
         keep_final_reply: false,
+        origins: Vec::new(),
         root: root.to_owned(),
         worker: Worker {
             key: root.join("worker.key"),
