@@ -1,5 +1,7 @@
 //! Operator admission and restart against disposable Anvil. The wire grant
 //! and each voucher are real. No external wallet, network or model needed.
+#[path = "answer_test.rs"]
+mod departure;
 #[path = "../../driver/fixture.rs"]
 mod fixture;
 #[path = "../../driver/local_chain.rs"]
@@ -25,6 +27,7 @@ fn reopen(root: &Path) -> Result<Service> {
         files.push((file.clone(), fingerprint(&file)?));
     }
     Ok(Service {
+        keep_final_reply: false,
         root: root.to_owned(),
         worker: Worker {
             key: root.join("worker.key"),

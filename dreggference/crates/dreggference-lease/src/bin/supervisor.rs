@@ -43,6 +43,8 @@ use tokio_tungstenite::{
     },
     WebSocketStream,
 };
+#[path = "supervisor/answer.rs"]
+mod answer;
 #[path = "supervisor/ethereum.rs"]
 mod ethereum;
 #[path = "supervisor/solana.rs"]
@@ -260,16 +262,22 @@ fn frame_size(header: &[u8; 16]) -> Result<usize> {
     Ok(n)
 }
 
-// Frames can span websocket messages or be coalesced. The supervisor
-// never records a query body and counts only complete successful replies.
+// Frames can span websocket messages or be coalesced. Only the opt-in
+// local custodian needs frame bodies. No query body goes to disk.
 #[derive(Default)]
 struct Frames {
     header: [u8; 16],
     filled: usize,
     remaining: usize,
+    capture: bool,
+    body: Vec<u8>,
 }
 impl Frames {
-    fn feed(&mut self, mut data: &[u8], mut finished: impl FnMut(u32) -> Result<()>) -> Result<()> {
+    fn feed(
+        &mut self,
+        mut data: &[u8],
+        mut finished: impl FnMut(Frame) -> Result<()>,
+    ) -> Result<()> {
         while !data.is_empty() {
             if self.filled < 16 {
                 let n = data.len().min(16 - self.filled);
@@ -282,10 +290,16 @@ impl Frames {
                 self.remaining = frame_size(&self.header)?;
             }
             let n = self.remaining.min(data.len());
+            if self.capture {
+                self.body.extend_from_slice(&data[..n]);
+            }
             self.remaining -= n;
             data = &data[n..];
             if self.remaining == 0 {
-                finished(u32::from_le_bytes(self.header[4..8].try_into()?))?;
+                finished(Frame {
+                    opcode: u32::from_le_bytes(self.header[4..8].try_into()?),
+                    payload: std::mem::take(&mut self.body),
+                })?;
                 self.filled = 0;
             }
         }
@@ -297,8 +311,20 @@ impl Frames {
 struct Progress {
     pending: Mutex<VecDeque<u32>>,
     answered: AtomicU32,
+    custody: Option<Mutex<answer::Custody>>,
 }
 impl Progress {
+    fn frames(&self) -> Frames {
+        Frames {
+            capture: self.custody.is_some(),
+            ..Frames::default()
+        }
+    }
+    fn in_flight(&self) -> bool {
+        self.custody
+            .as_ref()
+            .is_some_and(|c| c.lock().unwrap().in_flight())
+    }
     fn request(&self, op: u32) -> Result<()> {
         let mut queue = self.pending.lock().unwrap();
         ensure!(
@@ -311,8 +337,11 @@ impl Progress {
     fn replies(&self, frames: &mut Frames, bytes: &[u8]) -> Result<u32> {
         let mut queue = self.pending.lock().unwrap();
         let mut count = 0;
-        frames.feed(bytes, |op| {
-            ensure!(op == 100, "worker rejected request");
+        frames.feed(bytes, |frame| {
+            ensure!(frame.opcode == 100, "worker rejected request");
+            if let Some(c) = &self.custody {
+                c.lock().unwrap().reply(&frame)?;
+            }
             if queue.pop_front().context("unsolicited reply")? == 19 {
                 count += 1;
             }
@@ -332,14 +361,29 @@ async fn bridge(ws: Ws, worker: UnixStream, ticks: u8, progress: &Progress) -> R
     let (mut read, mut write) = worker.into_split();
     let up = async {
         let mut budget = (4 << 20) * tokens;
-        let mut frames = Frames::default();
+        let mut frames = progress.frames();
         while let Some(msg) = recv.next().await {
             match msg? {
                 Message::Binary(data) => {
                     ensure!(!data.is_empty() && data.len() <= budget, "request limit");
                     budget -= data.len();
-                    frames.feed(&data, |op| progress.request(op))?;
+                    frames.feed(&data, |frame| {
+                        progress.request(frame.opcode)?;
+                        if let Some(c) = &progress.custody {
+                            c.lock()
+                                .unwrap()
+                                .request(&frame, progress.answered.load(SeqCst))?;
+                        }
+                        Ok(())
+                    })?;
+                    let last = progress.in_flight();
+                    ensure!(!last || frames.filled == 0, "bytes after final request");
                     write.write_all(&data).await?;
+                    if last {
+                        // There is nothing more to read from this browser.
+                        // Preserve the worker read even if the socket closes.
+                        return Ok(());
+                    }
                 }
                 Message::Ping(_) | Message::Pong(_) => continue,
                 Message::Close(_) => break,
@@ -350,8 +394,9 @@ async fn bridge(ws: Ws, worker: UnixStream, ticks: u8, progress: &Progress) -> R
     };
     let down = async {
         let mut budget = (8 << 20) * tokens;
-        let mut frames = Frames::default();
+        let mut frames = progress.frames();
         let mut buffer = vec![0; WS_LIMIT];
+        let mut tail = Vec::new();
         loop {
             let n = read.read(&mut buffer).await?;
             if n == 0 {
@@ -359,13 +404,35 @@ async fn bridge(ws: Ws, worker: UnixStream, ticks: u8, progress: &Progress) -> R
             }
             ensure!(n <= budget, "reply limit");
             budget -= n;
+            let last = progress.in_flight();
             let completed = progress.replies(&mut frames, &buffer[..n])?;
+            if last {
+                // Do not let an early EPIPE discard the rest of this reply.
+                // The final signed R1 frame fits in one WebSocket message.
+                ensure!(tail.len() + n <= WS_LIMIT, "oversized final reply");
+                tail.extend_from_slice(&buffer[..n]);
+                if completed == 0 {
+                    continue;
+                }
+                ensure!(completed == 1 && frames.filled == 0, "invalid final reply");
+                send.send(Message::binary(tail)).await?;
+                progress.answered.fetch_add(1, SeqCst);
+                return Ok(());
+            }
             send.send(Message::binary(buffer[..n].to_vec())).await?;
             // Backpressure or a failed write must not unlock a voucher.
             progress.answered.fetch_add(completed, SeqCst);
         }
     };
-    tokio::select! {r=up=>r,r=down=>r}
+    tokio::pin!(down);
+    tokio::select! {
+        r=up=>{
+            r?;
+            if progress.in_flight() { timeout(answer::DRAIN, down).await??; }
+            Ok(())
+        },
+        r=&mut down=>r
+    }
 }
 async fn binary(ws: &mut Ws) -> Result<Vec<u8>> {
     while let Some(msg) = ws.next().await {
@@ -470,6 +537,7 @@ struct Attachment {
     sender: oneshot::Sender<Ws>,
 }
 struct Service {
+    keep_final_reply: bool,
     root: PathBuf,
     worker: Worker,
     files: Vec<(PathBuf, Fingerprint)>,
@@ -504,6 +572,7 @@ impl Service {
         let bank = Backend::open(&root, eth, tailnet)?;
         let pins = worker.identify().await?;
         let service = Self {
+            keep_final_reply: false,
             root,
             worker,
             files,
@@ -679,7 +748,10 @@ impl Service {
         stream: UnixStream,
         deadline: tokio::time::Instant,
     ) -> Result<()> {
-        let progress = Progress::default();
+        let mut progress = Progress::default();
+        if self.keep_final_reply && ticks == TICKS_PER_TOKEN {
+            progress.custody = Some(Mutex::new(answer::Custody::new(dir)?));
+        }
         let pump = bridge(compute, stream, ticks, &progress);
         tokio::pin!(pump);
         let mut closed = false;
@@ -692,7 +764,17 @@ impl Service {
                 );
                 tokio::pin!(wait);
                 tokio::select! {
-                    result=&mut wait=>result??,
+                    result=&mut wait=>match result {
+                        Ok(Ok(voucher)) => voucher,
+                        lost => {
+                            // Never accept a voucher after control disconnect.
+                            // Only finish preserving an already forwarded reply.
+                            if progress.in_flight() {
+                                let _ = timeout(answer::DRAIN, &mut pump).await;
+                            }
+                            lost??
+                        }
+                    },
                     // Compute may close just before the final voucher.
                     result=&mut pump=>{
                         result?;
@@ -869,7 +951,7 @@ async fn http(stream: &mut TcpStream, status: &str, body: &str) -> Result<()> {
     Ok(())
 }
 
-const USAGE: &str = "supervisor identity|check|serve --root DIR --model MODEL [--port PORT] [--tailnet] [--eth]\nsupervisor recover --root DIR [--eth]";
+const USAGE: &str = "supervisor identity|check|serve --root DIR --model MODEL [--port PORT] [--tailnet] [--eth] [--keep-final-reply]\nsupervisor recover --root DIR [--eth]\nsupervisor answer --root DIR --channel HEX --request HEX --output FILE";
 #[tokio::main(worker_threads = 2)]
 async fn main() -> Result<()> {
     unsafe {
@@ -885,12 +967,17 @@ async fn main() -> Result<()> {
     }
     let mut args = env::args().skip(1);
     let action = args.next().context(USAGE)?;
+    if action == "answer" {
+        return answer::export(args);
+    }
+    let mut keep_final_reply = false;
     let (mut eth, mut tailnet) = (false, false);
     let (mut root, mut model, mut port) = (None, None, None);
     while let Some(flag) = args.next() {
         match flag.as_str() {
             "--eth" => eth = true,
             "--tailnet" => tailnet = true,
+            "--keep-final-reply" => keep_final_reply = true,
             "--root" => root = Some(fs::canonicalize(args.next().context(USAGE)?)?),
             "--model" => model = Some(fs::canonicalize(args.next().context(USAGE)?)?),
             "--port" => port = Some(args.next().context(USAGE)?.parse::<u16>()?),
@@ -898,6 +985,10 @@ async fn main() -> Result<()> {
         }
     }
     let root = root.context(USAGE)?;
+    ensure!(
+        !keep_final_reply || (action == "serve" && !tailnet),
+        "answer retention requires private loopback service"
+    );
     private_dir(&root)?;
     let lock = OpenOptions::new()
         .create(true)
@@ -924,7 +1015,8 @@ async fn main() -> Result<()> {
     match action.as_str() {
         "identity" => println!("{}", worker.identify().await?),
         "check" | "serve" => {
-            let service = Service::prepare(root, worker, eth, tailnet).await?;
+            let mut service = Service::prepare(root, worker, eth, tailnet).await?;
+            service.keep_final_reply = keep_final_reply;
             if action == "check" {
                 // Checking capacity never submits outstanding collections.
                 service.bank.check().await?;
