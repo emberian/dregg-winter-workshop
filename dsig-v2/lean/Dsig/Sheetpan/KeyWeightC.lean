@@ -5,14 +5,14 @@
 `UInt64`, every loop a tail call, and field elements are handles that the
 operations of `Ops` combine. `dsig-sheetpan` compiles this module with
 `lean-c-link` and supplies the operations (`sp_mul`, ..., `sp_word`) over an
-arena of `BinExt` values; `Maps::at` calls `sp_weight` and `sp_correction`.
+arena of `BinExt` values whose address every call passes as `cx`; `Maps::at` calls `sp_weight` and `sp_correction`.
 `PanZk.Zkvm.KeyWeightCSound` relates it, loop by loop, to `KeyWeight` at the
 model instance whose operations are the field operations on a point and
 whose words are an encoded key.
 
 The module imports nothing beyond the prelude (`lean-c-link` compiles it on
 its own). Two rules keep the C scalar: operations are a type class
-specialised vat each use (a structure of operations would be passed as
+specialised at each use (a structure of operations would be passed as
 closures), and the operations are `never_extract`, so no constant field
 element is cached across evaluations (a handle is valid for one).
 
@@ -60,16 +60,16 @@ namespace Dsig.Sheetpan.KeyWeightC
 
 set_option autoImplicit false
 
-@[extern "sp_mul", never_extract] opaque cMul : UInt64 → UInt64 → UInt64
-@[extern "sp_add", never_extract] opaque cAdd : UInt64 → UInt64 → UInt64
-@[extern "sp_gf", never_extract] opaque cGf : UInt64 → UInt64
-@[extern "sp_ext", never_extract] opaque cExt : UInt64 → UInt64
-@[extern "sp_xfrob", never_extract] opaque cXFrob : UInt64 → UInt64
-@[extern "sp_ypow", never_extract] opaque cYPow : UInt64 → UInt64 → UInt64
-@[extern "sp_coord", never_extract] opaque cCoord : UInt64 → UInt64
-@[extern "sp_eq", never_extract] opaque cEq : UInt64 → UInt64 → UInt64 → UInt64
-@[extern "sp_mono", never_extract] opaque cMono : UInt64 → UInt64 → UInt64 → UInt64
-@[extern "sp_word", never_extract] opaque cWord : UInt64 → UInt64
+@[extern "sp_mul", never_extract] opaque cMul : UInt64 → UInt64 → UInt64 → UInt64
+@[extern "sp_add", never_extract] opaque cAdd : UInt64 → UInt64 → UInt64 → UInt64
+@[extern "sp_gf", never_extract] opaque cGf : UInt64 → UInt64 → UInt64
+@[extern "sp_ext", never_extract] opaque cExt : UInt64 → UInt64 → UInt64
+@[extern "sp_xfrob", never_extract] opaque cXFrob : UInt64 → UInt64 → UInt64
+@[extern "sp_ypow", never_extract] opaque cYPow : UInt64 → UInt64 → UInt64 → UInt64
+@[extern "sp_coord", never_extract] opaque cCoord : UInt64 → UInt64 → UInt64
+@[extern "sp_eq", never_extract] opaque cEq : UInt64 → UInt64 → UInt64 → UInt64 → UInt64
+@[extern "sp_mono", never_extract] opaque cMono : UInt64 → UInt64 → UInt64 → UInt64 → UInt64
+@[extern "sp_word", never_extract] opaque cWord : UInt64 → UInt64 → UInt64
 
 /-- The operations the evaluator is written over. -/
 class Ops (H : Type) where
@@ -84,7 +84,13 @@ class Ops (H : Type) where
   mono : UInt64 → UInt64 → UInt64 → H
   word : UInt64 → UInt64
 
-instance : Ops UInt64 := ⟨cMul, cAdd, cGf, cExt, cXFrob, cYPow, cCoord, cEq, cMono, cWord⟩
+/-- A handle of the evaluation whose state the caller passes as `cx` (a
+    pointer in `dsig-sheetpan`): every operation receives it, so the compiled
+    code keeps no global or thread-local state. -/
+def Hd (_ : UInt64) : Type := UInt64
+
+instance instHd (cx : UInt64) : Ops (Hd cx) :=
+  ⟨cMul cx, cAdd cx, cGf cx, cExt cx, cXFrob cx, cYPow cx, cCoord cx, cEq cx, cMono cx, cWord cx⟩
 
 theorem sub_succ_lt {i n : UInt64} (h : i < n) : (n - (i + 1)).toNat < (n - i).toNat := by
   have h' : i.toNat < n.toNat := UInt64.lt_iff_toNat_lt.1 h
@@ -826,12 +832,12 @@ end ops
 /-! ## Exports -/
 
 /-- One when the key draws `nq` query coordinates (`Key.draws`), else zero. -/
-@[export sp_draws] def spDraws (nq : UInt64) : UInt64 := if draws UInt64 == nq then 1 else 0
+@[export sp_draws] def spDraws (cx nq : UInt64) : UInt64 := if draws (Hd cx) == nq then 1 else 0
 
 /-- The weight at the point whose query coordinates are `0 .. nq`. -/
-@[export sp_weight] def spWeight (nq : UInt64) : UInt64 := weight (H := UInt64) nq
+@[export sp_weight] def spWeight (cx nq : UInt64) : UInt64 := weight (H := Hd cx) nq
 
 /-- The correction at the point whose query coordinates are `0 .. nq`. -/
-@[export sp_correction] def spCorrection (nq : UInt64) : UInt64 := correction (H := UInt64) nq
+@[export sp_correction] def spCorrection (cx nq : UInt64) : UInt64 := correction (H := Hd cx) nq
 
 end Dsig.Sheetpan.KeyWeightC

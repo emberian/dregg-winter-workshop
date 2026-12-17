@@ -3,39 +3,41 @@
 //!
 //! The compiled code works on `u64` handles. This module supplies the operations it calls
 //! (`sp_mul`, `sp_add`, constants, coordinate and equality-table reads, words of the encoded
-//! key) over a per-thread arena of `BinExt` values that lives for one evaluation, and the
-//! encoding of a registered key ([`encode`]) in the layout the Lean module's docstring fixes.
-//! `PanZk.Zkvm.KeyWeightCSound` relates the compiled functions to `PanZk.Zkvm.KeyWeight`.
+//! key) over an [`Arena`] of `BinExt` values whose address every call carries as its first
+//! argument, so the code keeps no global or thread-local state and runs on the host, in wasm and
+//! in an SBF program alike; and the encoding of a registered key ([`encode`]) in the layout the
+//! Lean module's docstring fixes. `PanZk.Zkvm.KeyWeightCSound` relates the compiled functions to
+//! `PanZk.Zkvm.KeyWeight`.
 use crate::{structured::LaneRef, unified::UnifiedStepSpec};
 use crate::fft_gkr::CodewordOrder;
 use crate::transcript_tape::WitnessElemKind;
 use dsig_binfield::{BinExt as E, GF2_64};
 use dsig_slab::Layout;
-use std::{cell::RefCell, collections::HashMap, sync::OnceLock};
+use std::sync::OnceLock;
 
 unsafe extern "C" {
-    fn sp_draws(nq: u64) -> u64;
-    fn sp_weight(nq: u64) -> u64;
-    fn sp_correction(nq: u64) -> u64;
+    fn sp_draws(cx: u64, nq: u64) -> u64;
+    fn sp_weight(cx: u64, nq: u64) -> u64;
+    fn sp_correction(cx: u64, nq: u64) -> u64;
 }
 
 /// Tables of `eq` up to this many variables; longer reads multiply two.
 const EQ_BITS: u64 = 12;
 /// Tables of ladder monomials over this many bits; wider reads multiply several.
 const MONO_BITS: u64 = 8;
+const NONE: u32 = u32::MAX;
 
+/// The values of one evaluation: the point (handles `0 .. coords`), then every value the
+/// compiled code makes. Reused across evaluations; [`evaluate`] resets it.
 #[derive(Default)]
-struct Arena {
+pub(crate) struct Arena {
     vals: Vec<E>,
-    /// The point occupies handles `0 .. coords`.
     coords: usize,
     words: Vec<u64>,
-    eq: HashMap<(u64, u64), u64>,
-    mono: HashMap<(u64, u64), u64>,
-}
-
-thread_local! {
-    static ARENA: RefCell<Arena> = RefCell::new(Arena::default());
+    /// The first handle of the table of `eq(x[b .. b + n], ·)` at `b * (EQ_BITS + 1) + n`.
+    eq: Vec<u32>,
+    /// The first handle of the monomial table over `x[b .. b + n]` at `b * (MONO_BITS + 1) + n`.
+    mono: Vec<u32>,
 }
 
 impl Arena {
@@ -49,6 +51,23 @@ impl Arena {
     fn get(&self, h: u64) -> E {
         self.vals[h as usize]
     }
+    /// The first handle of the table at `slot`, built by `build` on first use; tables of
+    /// points that reach past the coordinates are not cached.
+    fn table(&mut self, cache: fn(&mut Self) -> &mut Vec<u32>, slot: Option<usize>, build: impl FnOnce(&Self) -> Vec<E>) -> u64 {
+        if let Some(s) = slot {
+            let t = cache(self)[s];
+            if t != NONE {
+                return t as u64;
+            }
+        }
+        let t = self.vals.len();
+        let table = build(self);
+        self.vals.extend(table);
+        if let Some(s) = slot {
+            cache(self)[s] = t as u32;
+        }
+        t as u64
+    }
     /// `eq(x[b .. b + n], i)` on the low `n` bits of `i`.
     fn eq(&mut self, b: u64, n: u64, i: u64) -> u64 {
         if n > EQ_BITS {
@@ -57,17 +76,13 @@ impl Arena {
             let v = self.get(lo) * self.get(hi);
             return self.push(v);
         }
-        let start = match self.eq.get(&(b, n)) {
-            Some(&t) => t,
-            None => {
-                let point: Vec<E> = (b..b + n).map(|u| self.coord(u)).collect();
-                let t = self.vals.len() as u64;
-                self.vals.extend(dsig_field::poly::eq_table(&point));
-                self.eq.insert((b, n), t);
-                t
-            }
-        };
-        start + (i & ((1 << n) - 1))
+        let slot = (b as usize) < self.coords;
+        let slot = slot.then(|| b as usize * (EQ_BITS as usize + 1) + n as usize);
+        let t = self.table(|a| &mut a.eq, slot, |a| {
+            let point: Vec<E> = (b..b + n).map(|u| a.coord(u)).collect();
+            dsig_field::poly::eq_table(&point)
+        });
+        t + (i & ((1 << n) - 1))
     }
     /// The product of `x[b + u]` over the set bits `u < n` of `i`.
     fn mono(&mut self, b: u64, n: u64, i: u64) -> u64 {
@@ -77,28 +92,28 @@ impl Arena {
             let v = self.get(lo) * self.get(hi);
             return self.push(v);
         }
-        let start = match self.mono.get(&(b, n)) {
-            Some(&t) => t,
-            None => {
-                let mut table = vec![E::ONE; 1 << n];
-                for u in 0..n as usize {
-                    let x = self.coord(b + u as u64);
-                    for j in 0..1usize << u {
-                        table[j | 1 << u] = table[j] * x;
-                    }
+        let slot = ((b as usize) < self.coords).then(|| b as usize * (MONO_BITS as usize + 1) + n as usize);
+        let t = self.table(|a| &mut a.mono, slot, |a| {
+            let mut table = vec![E::ONE; 1 << n];
+            for u in 0..n as usize {
+                let x = a.coord(b + u as u64);
+                for j in 0..1usize << u {
+                    table[j | 1 << u] = table[j] * x;
                 }
-                let t = self.vals.len() as u64;
-                self.vals.extend(table);
-                self.mono.insert((b, n), t);
-                t
             }
-        };
-        start + (i & ((1 << n) - 1))
+            table
+        });
+        t + (i & ((1 << n) - 1))
     }
 }
 
-fn with<R>(f: impl FnOnce(&mut Arena) -> R) -> R {
-    ARENA.with(|a| f(&mut a.borrow_mut()))
+/// The arena a compiled call was given.
+///
+/// # Safety
+/// `cx` is the address [`evaluate`] passed for the duration of its calls into the compiled
+/// code, and nothing else borrows the arena meanwhile.
+unsafe fn arena<'a>(cx: u64) -> &'a mut Arena {
+    unsafe { &mut *(cx as usize as *mut Arena) }
 }
 
 /// `X^(2^t)` in `GF(2^64)`, `t < 64`.
@@ -134,55 +149,52 @@ fn y_pow(f: usize, k: usize) -> E {
 }
 
 #[unsafe(no_mangle)]
-extern "C" fn sp_mul(a: u64, b: u64) -> u64 {
-    with(|r| {
-        let v = r.get(a) * r.get(b);
-        r.push(v)
-    })
+unsafe extern "C" fn sp_mul(cx: u64, a: u64, b: u64) -> u64 {
+    let r = unsafe { arena(cx) };
+    let v = r.get(a) * r.get(b);
+    r.push(v)
 }
 #[unsafe(no_mangle)]
-extern "C" fn sp_add(a: u64, b: u64) -> u64 {
-    with(|r| {
-        let v = r.get(a) ^ r.get(b);
-        r.push(v)
-    })
+unsafe extern "C" fn sp_add(cx: u64, a: u64, b: u64) -> u64 {
+    let r = unsafe { arena(cx) };
+    let v = r.get(a) ^ r.get(b);
+    r.push(v)
 }
 #[unsafe(no_mangle)]
-extern "C" fn sp_gf(w: u64) -> u64 {
-    with(|r| r.push(E::from_gf64(GF2_64(w))))
+unsafe extern "C" fn sp_gf(cx: u64, w: u64) -> u64 {
+    unsafe { arena(cx) }.push(E::from_gf64(GF2_64(w)))
 }
 #[unsafe(no_mangle)]
-extern "C" fn sp_ext(o: u64) -> u64 {
-    with(|r| {
-        let o = o as usize;
-        let limb = |j: usize| GF2_64(r.words.get(o + j).copied().unwrap_or(0));
-        let v = E(core::array::from_fn(limb));
-        r.push(v)
-    })
+unsafe extern "C" fn sp_ext(cx: u64, o: u64) -> u64 {
+    let r = unsafe { arena(cx) };
+    let o = o as usize;
+    let v = E(core::array::from_fn(|j| GF2_64(r.words.get(o + j).copied().unwrap_or(0))));
+    r.push(v)
 }
 #[unsafe(no_mangle)]
-extern "C" fn sp_xfrob(t: u64) -> u64 {
-    with(|r| r.push(E::from_gf64(x_frob(t as usize))))
+unsafe extern "C" fn sp_xfrob(cx: u64, t: u64) -> u64 {
+    unsafe { arena(cx) }.push(E::from_gf64(x_frob(t as usize)))
 }
 #[unsafe(no_mangle)]
-extern "C" fn sp_ypow(f: u64, k: u64) -> u64 {
-    with(|r| r.push(y_pow(f as usize, k as usize)))
+unsafe extern "C" fn sp_ypow(cx: u64, f: u64, k: u64) -> u64 {
+    unsafe { arena(cx) }.push(y_pow(f as usize, k as usize))
 }
 #[unsafe(no_mangle)]
-extern "C" fn sp_coord(i: u64) -> u64 {
-    with(|r| if (i as usize) < r.coords { i } else { r.push(E::ZERO) })
+unsafe extern "C" fn sp_coord(cx: u64, i: u64) -> u64 {
+    let r = unsafe { arena(cx) };
+    if (i as usize) < r.coords { i } else { r.push(E::ZERO) }
 }
 #[unsafe(no_mangle)]
-extern "C" fn sp_eq(b: u64, n: u64, i: u64) -> u64 {
-    with(|r| r.eq(b, n, i))
+unsafe extern "C" fn sp_eq(cx: u64, b: u64, n: u64, i: u64) -> u64 {
+    unsafe { arena(cx) }.eq(b, n, i)
 }
 #[unsafe(no_mangle)]
-extern "C" fn sp_mono(b: u64, n: u64, i: u64) -> u64 {
-    with(|r| r.mono(b, n, i))
+unsafe extern "C" fn sp_mono(cx: u64, b: u64, n: u64, i: u64) -> u64 {
+    unsafe { arena(cx) }.mono(b, n, i)
 }
 #[unsafe(no_mangle)]
-extern "C" fn sp_word(i: u64) -> u64 {
-    with(|r| r.words.get(i as usize).copied().unwrap_or(0))
+unsafe extern "C" fn sp_word(cx: u64, i: u64) -> u64 {
+    unsafe { arena(cx) }.words.get(i as usize).copied().unwrap_or(0)
 }
 
 /// The ladders after the query coordinates: alpha (8), transcript (16), squeeze (16).
@@ -193,28 +205,30 @@ pub(crate) struct Ladders<'a> {
 }
 
 /// `[correction, weight]` of the encoded key at the query coordinates `coords` and the
-/// ladders: `KeyWeight.Key.correction` and `Key.weight` at `Key.point`.
-pub(crate) fn evaluate(key: &[u64], coords: &[E], ladders: Ladders<'_>) -> Result<[E; 2], String> {
-    with(|r| {
-        r.vals.clear();
-        r.eq.clear();
-        r.mono.clear();
-        r.vals.extend_from_slice(coords);
-        r.vals.extend_from_slice(ladders.alpha);
-        r.vals.extend_from_slice(ladders.zeta);
-        r.vals.extend_from_slice(ladders.squeeze);
-        r.coords = r.vals.len();
-        r.words.clear();
-        r.words.extend_from_slice(key);
-    });
+/// ladders: `KeyWeight.Key.correction` and `Key.weight` at `Key.point`. `arena` is scratch
+/// space reused across calls.
+pub(crate) fn evaluate(arena: &mut Arena, key: &[u64], coords: &[E], ladders: Ladders<'_>) -> Result<[E; 2], String> {
+    arena.vals.clear();
+    arena.vals.extend_from_slice(coords);
+    arena.vals.extend_from_slice(ladders.alpha);
+    arena.vals.extend_from_slice(ladders.zeta);
+    arena.vals.extend_from_slice(ladders.squeeze);
+    arena.coords = arena.vals.len();
+    arena.words.clear();
+    arena.words.extend_from_slice(key);
+    arena.eq.clear();
+    arena.eq.resize(arena.coords * (EQ_BITS as usize + 1), NONE);
+    arena.mono.clear();
+    arena.mono.resize(arena.coords * (MONO_BITS as usize + 1), NONE);
     let nq = coords.len() as u64;
-    // SAFETY: the exports read and write only the arena through the operations above; the
-    // arena is not borrowed across the calls.
-    let (ok, c, w) = unsafe { (sp_draws(nq), sp_correction(nq), sp_weight(nq)) };
+    let cx = arena as *mut Arena as usize as u64;
+    // SAFETY: the compiled code reaches the arena only through the operations above, each
+    // given `cx`; `arena` is not otherwise used until the calls return.
+    let (ok, c, w) = unsafe { (sp_draws(cx, nq), sp_correction(cx, nq), sp_weight(cx, nq)) };
     if ok != 1 {
         return Err("the query draws a different number of coordinates".into());
     }
-    Ok(with(|r| [r.get(c), r.get(w)]))
+    Ok([arena.get(c), arena.get(w)])
 }
 
 /// A lane reference as tag, sign, magnitude.

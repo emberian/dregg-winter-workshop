@@ -232,11 +232,13 @@ impl Maps {
         let p = self.power(x);
         let keys = [Some(&self.base), Some(&self.step), self.join.as_ref(), self.shared.as_ref()];
         let ids = [self.base_id, self.step_id, self.join_id, self.shared_id];
+        let mut arena = crate::key_weight::Arena::default();
         for (i, (k, id)) in keys.into_iter().zip(ids).enumerate() {
             let Some(k) = k else { continue };
             let rust = self.q.evaluate_at(&k.layout, &k.spec, id, &[], &x[..self.q.len()], None, Some(self.power(x)))?;
             let code = crate::key_weight::encode(&k.layout, &k.spec)?;
             let lean = crate::key_weight::evaluate(
+                &mut arena,
                 &code,
                 &x[..self.q.len()],
                 crate::key_weight::Ladders { alpha: &p.alpha, zeta: &p.zeta, squeeze: &p.squeeze },
