@@ -20,6 +20,12 @@ words: one adder (`n` of a concatenation, `k` of a close or a chain), the 1024 c
 `SHA-256(inner ‖ serialize raw)` and the bank hash. Every gadget is satisfiable for any words it
 reads, so the prover fills them in every mode.
 
+An addition row leaves its carries in the high half of the sum word, so a compression's output
+word or a Step's accumulator word holds its value in the low bits only. Where a mode ties such a
+word to another, it compares exactly the bits `Fold.dec` reads: the low halves of a hash word
+(`lowRow`), the low 16 bits of a coordinate (`laneRow`). A trace's state words then follow from the
+registers the bank fixes, whatever its children's high halves hold.
+
 Both hashes are stated as SHA-256 add-rotate-xor instances, as the bank circuits state them: the
 opening is a `Sha256ArxChain` chain of 33 instances with `BankSlab.rawLinkRows` tying its message to
 `serialize accX`, the bank hash is `BankSlab.bankRows accS` with `BankSlab.bankInsts` (35). A cycle
@@ -104,6 +110,11 @@ def eqRow (g a : Nat) (b : SlabLin) : SlabAndRow := gatedRow (.sel g) ((wd a).xo
 def lowRow (g a b : Nat) : SlabAndRow :=
   gatedRow (.sel g) ((SlabLin.shift a (.sll 32)).xor (SlabLin.shift b (.sll 32)))
 
+/-- The low 16 bits of words `a` and `b` agree when `g` is all-ones: the same coordinate of
+`(Z/2^16)^1024`, which is all `Fold.dec` reads of an accumulator word. -/
+def laneRow (g a b : Nat) : SlabAndRow :=
+  gatedRow (.sel g) ((SlabLin.shift a (.sll 48)).xor (SlabLin.shift b (.sll 48)))
+
 /-- All-ones when the top bit of word `c` is set, otherwise zero. -/
 def mask (c : Nat) : SlabLin := SlabLin.shift c (.sar 63)
 
@@ -145,7 +156,7 @@ def concatRows : List SlabAndRow :=
      ⟨mask nzB, (wd (rW (lastAt + j))).xor (wd (lW (lastAt + j))), wd (selL j)⟩,
      eqRow fC (oW (lastAt + j)) ((wd (lW (lastAt + j))).xor (wd (selL j)))]) ++
   (List.finRange 1024).flatMap fun i =>
-    [eqRow fC (accX i) (wd (lW (accAt + i.val))), eqRow fC (oW (accAt + i.val)) (wd (accS i))]
+    [laneRow fC (accX i) (lW (accAt + i.val)), laneRow fC (oW (accAt + i.val)) (accS i)]
 
 /-- Close a bank. -/
 def closeRows : List SlabAndRow :=
@@ -158,7 +169,7 @@ def closeRows : List SlabAndRow :=
     [lowRow fK (openOut + 8 * 32 + j) (lW (hAt + j)),
      lowRow fK (PanZk.Solana.BankSlab.innerMsg bankBase j) (lW (hAt + j)),
      eqRow fK (oW (h0At + j)) (wd (lW (h0At + j))),
-     eqRow fK (oW (hAt + j)) (wd (PanZk.Solana.BankSlab.digestBase bankBase + j))]
+     lowRow fK (oW (hAt + j)) (PanZk.Solana.BankSlab.digestBase bankBase + j)]
 
 /-- Chain two chains of banks. -/
 def chainRows : List SlabAndRow :=

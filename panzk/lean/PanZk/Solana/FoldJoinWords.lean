@@ -44,6 +44,15 @@ theorem lowRow_sound {g a b : Nat} {w : Nat → BitVec 64} (h : (lowRow g a b).S
     Nat.add_sub_cancel_left] at b
   exact b
 
+theorem laneRow_sound {g a b : Nat} {w : Nat → BitVec 64} (h : (laneRow g a b).Sat w)
+    (hg : w g = BitVec.allOnes 64) : (w a).toNat % 65536 = (w b).toNat % 65536 := by
+  have e := eq_of_xor_lin_zero (gatedRow_sound h hg)
+  rw [eval_shift, eval_shift, eval_sll _ _ (by decide), eval_sll _ _ (by decide)] at e
+  have t := congrArg BitVec.toNat e
+  simp only [show (48 : UInt8).toNat = 48 from rfl, BitVec.toNat_shiftLeft, Nat.shiftLeft_eq] at t
+  rw [show 2 ^ 64 = 65536 * 2 ^ 48 from rfl, Nat.mul_mod_mul_right, Nat.mul_mod_mul_right] at t
+  exact Nat.eq_of_mul_eq_mul_right (by decide) t
+
 theorem sar63 (x : BitVec 64) : (SlabShiftOp.sar 63).eval x = if x.msb then BitVec.allOnes 64 else 0#64 := by
   show x.sshiftRight 63 = _
   apply BitVec.eq_of_getLsbD_eq
