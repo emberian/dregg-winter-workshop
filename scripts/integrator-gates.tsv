@@ -298,3 +298,5 @@ leansbpf	path:dreggference/crates/weth-transfer-rs	test:lean_sbpf_weth_litesvm	-
 circuit-ir-bench	panzk-zkvm	test:checked_lanes	-	sixteen_reduced_lanes	light	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--nocapture
 solcost	dsig-solana-sbf	test:svm_pq_zk_verifier	-	litesvm_sbfv3_benchmark2_conservation_k4	light	DSIG_SOLANA_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/dsig_solana_sbf.so	--nocapture
 costmodel	dsig-binfield	test:lean_binpcs_plan	-	-	light	-	-
+evmlift-receipt	dreggference-sdk	test:evm_plain_cycle	-	plain_run	heavy	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--nocapture
+costmodel	dsig-binfield	test:lean_opening_bytes	-	-	light	-	-
