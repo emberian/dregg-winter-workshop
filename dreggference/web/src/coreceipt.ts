@@ -87,7 +87,7 @@ export function poolInfo(p: Account, active?: Deployment) {
   check(
     p.value.owner === PROGRAM &&
       p.value.data[1] === "base64" &&
-      b.length === 10096 &&
+      b.length === 10128 &&
       hex(b.slice(0, 8)) === hex(text("DRGPOOL5")) &&
       b[232] === 12 && (b[234] === 1 || b[234] === 2) &&
       hex(b.slice(40, 72)) === hex(base58(DEVNET_GENESIS)) &&

@@ -198,6 +198,7 @@ fn agave_payment() {
                 coreceipt_fill_vk_digest: *fill,
                 payword_vk_digest: payword::sbf_key_digest(),
                 joinsplit_vk_digest: digest,
+                association_vk_digest: panzk_zkvm::pool5_joinsplit_poi::pool5_association_sbf_vk(6).unwrap().1,
                 depth: 12,
                 min_security_tier: 1,
             },

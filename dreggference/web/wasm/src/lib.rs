@@ -730,6 +730,7 @@ mod tests {
             pool_id: [0x11; 32], cluster_genesis: [0x33; 32], verifier_program: [0x55; 32],
             spend_vk_digest: [0x61; 32], coreceipt_fill_vk_digest: [0x62; 32],
             payword_vk_digest: [0x63; 32], joinsplit_vk_digest: [0x64; 32],
+            association_vk_digest: [0x65; 32],
             depth: 12, bump: 255, min_security_tier: 2,
         }).unwrap();
         let program = [0x77; 32];
@@ -757,6 +758,7 @@ mod tests {
             pool_id: [0x11; 32], cluster_genesis: [0x33; 32], verifier_program: [0x55; 32],
             spend_vk_digest: [0x61; 32], coreceipt_fill_vk_digest: [0x62; 32],
             payword_vk_digest: [0x63; 32], joinsplit_vk_digest: [0x64; 32],
+            association_vk_digest: [0x65; 32],
             depth: 12, bump: 255, min_security_tier: 2,
         }).unwrap();
         let leaves: Vec<[u8; 32]> = (1..=6u8).map(|i| [i; 32]).collect();

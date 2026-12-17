@@ -93,7 +93,7 @@ function data(account, owner, length) {
 // DRGPOOL5, dreggference-wire/src/pool5.rs. The full pool address is pinned.
 function poolHeader(account) {
   const d = data(account, program, 240);
-  check(account.space === 10096 && d.subarray(0, 8).equals(Buffer.from("DRGPOOL5")) &&
+  check(account.space === 10128 && d.subarray(0, 8).equals(Buffer.from("DRGPOOL5")) &&
     d[232] === 12 && d[233] === 254 && [1, 2].includes(d[234]) && d[235] === 0 &&
     d.readUInt32LE(236) <= 4 ** 12, "Invalid D12 pool shape or tier");
   check(d.subarray(40, 72).equals(address(genesis)) && d.subarray(72, 104).equals(address(verifier)) &&
@@ -191,8 +191,8 @@ function selfTest(local) {
     v.writeUInt32LE(bytes, 80);
     return decode();
   });
-  const parse = () => poolHeader(asAccount(program, header, 10096));
-  assert.throws(() => poolHeader(asAccount(verifier, header, 10096)));
+  const parse = () => poolHeader(asAccount(program, header, 10128));
+  assert.throws(() => poolHeader(asAccount(verifier, header, 10128)));
   assert.throws(() => poolHeader(asAccount(program, header, 10095)));
   const observation = {...parse(), keys};
   assert.ok(Object.values(compare(local, observation)).every(r => r.verdict === "pins-match"));

@@ -99,6 +99,7 @@ fn fixture() -> (Job, Value, Value) {
             coreceipt_fill_vk_digest: [12; 32],
             payword_vk_digest: key,
             joinsplit_vk_digest: [13; 32],
+            association_vk_digest: [14; 32],
             depth: 12,
             bump: 1,
             min_security_tier: 1,

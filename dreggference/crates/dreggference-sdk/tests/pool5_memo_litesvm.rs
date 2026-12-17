@@ -128,6 +128,7 @@ fn appends_log_their_leaves_and_published_frames_hash_to_their_memo() {
             coreceipt_fill_vk_digest: [0x72; 32],
             payword_vk_digest: [0x73; 32],
             joinsplit_vk_digest: [0x74; 32],
+            association_vk_digest: [0x75; 32],
             depth: 2,
             min_security_tier: ZK_RECEIPT_TIER,
         })],

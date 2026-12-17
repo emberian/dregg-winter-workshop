@@ -26,6 +26,8 @@ dark-pouw = { workspace = true, optional = true }
 dregg-authmesh = { workspace = true, optional = true }
 dregg-tab = { workspace = true, features = ["alloc"], optional = true }
 dreggference-wire = { workspace = true, features = ["alloc"], optional = true }
+# The association prover for the Solana verifier (`pool5_joinsplit_poi::prove_pool5_association_sbf`).
+dsig-solana-wire = { path = "../../../dsig-v2/crates/dsig-solana-wire", default-features = false, features = ["std"], optional = true }
 panzk-zktls = { path = "../panzk-zktls", optional = true }
 qsag-cred = { path = "../../../qsag/crates/qsag-cred", features = ["cap-fold"], optional = true }
 
@@ -59,6 +61,7 @@ full = [
     "dep:dregg-authmesh",
     "dep:dregg-tab",
     "dep:dreggference-wire",
+    "dep:dsig-solana-wire",
     "dep:panzk-zktls",
 ]
 # `bushel_cap_fold`: zero-knowledge folded capability presentations as `BushelHost` call authority.

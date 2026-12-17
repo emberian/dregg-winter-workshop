@@ -539,8 +539,8 @@ theorem deployed_self_deal_nonpositive_roi (amount royalty reward txFee compute 
 
 Models `crates/dreggference-wire/src/{pool5.rs, coreceipt_flash.rs}` and
 `crates/dreggference-program/src/coreceipt_flash.rs`:
-1. Exact packed wire lengths for `Pool5State` (`10,096 B ≤ 10,240 B`, with 7 32-byte digests
-   including `payword_vk_digest` and `joinsplit_vk_digest`), `Pool5AssetVault` (`DRGPVLT5`, `104 B`),
+1. Exact packed wire lengths for `Pool5State` (`10,128 B ≤ 10,240 B`, with 8 32-byte digests
+   including `payword_vk_digest`, `joinsplit_vk_digest` and `association_vk_digest`), `Pool5AssetVault` (`DRGPVLT5`, `104 B`),
    and blinded `FlashFillLock` (`DRGFLSH1`, `304 B`).
 2. Per-asset multi-asset vault solvency (`pool5_vault_solvency_preserved`):
    `liability_after ≤ actual_vault_balance_after` and `liability + totalOutflow = totalInflow`
@@ -560,15 +560,15 @@ Models `crates/dreggference-wire/src/{pool5.rs, coreceipt_flash.rs}` and
     (`disc` + 7 32B digests [`pool_id`, `cluster_genesis`, `verifier_program`, `spend_vk_digest`,
     `coreceipt_fill_vk_digest`, `payword_vk_digest`, `joinsplit_vk_digest`] + `depth`/`bump`/
     `min_security_tier`/`reserved` + `next_leaf_index` + `frontier` + `recent_roots` +
-    `checkpoint_roots` = `10,096 B`; `10,064 B` before opcode-103 `joinsplit_vk_digest`). -/
+    `checkpoint_roots` + `association_vk_digest` = `10,128 B`). -/
 def pool5StatePackedLen : Nat :=
-  8 + 32 * 7 + 1 + 1 + 1 + 1 + 4 + 12 * 96 + 208 * 32 + 64 * 32
+  8 + 32 * 7 + 1 + 1 + 1 + 1 + 4 + 12 * 96 + 208 * 32 + 64 * 32 + 32
 
-/-- Exact wire sizes of `Pool5State` (`10,096 B ≤ 10,240 B`), `Pool5AssetVault` (`104 B`), and
+/-- Exact wire sizes of `Pool5State` (`10,128 B ≤ 10,240 B`), `Pool5AssetVault` (`104 B`), and
     blinded `FlashFillLock` (`304 B`, no cleartext `proceeds_salt`), matching
     `dreggference-wire/src/{pool5.rs, coreceipt_flash.rs}`. -/
 theorem pool5_wire_lengths_exact :
-    (pool5StatePackedLen = 10096 ∧ pool5StatePackedLen ≤ 10240) ∧
+    (pool5StatePackedLen = 10128 ∧ pool5StatePackedLen ≤ 10240) ∧
     (8 + 32 + 32 + 8 + 8 + 8 + 1 + 1 + 1 + 5 = 104) ∧
     (8 + 32 * 5 + 8 * 4 + 32 * 3 + 1 + 7 = 304) := by
   decide

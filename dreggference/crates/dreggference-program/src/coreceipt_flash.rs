@@ -72,6 +72,7 @@ struct Pool5Meta {
     coreceipt_fill_vk_digest: [u8; 32],
     payword_vk_digest: [u8; 32],
     joinsplit_vk_digest: [u8; 32],
+    association_vk_digest: [u8; 32],
     min_security_tier: u8,
 }
 
@@ -108,6 +109,7 @@ fn load_pool5_meta_with_prefix(
         coreceipt_fill_vk_digest: *pool.coreceipt_fill_vk_digest(),
         payword_vk_digest: *pool.payword_vk_digest(),
         joinsplit_vk_digest: *pool.joinsplit_vk_digest(),
+        association_vk_digest: *pool.association_vk_digest(),
         min_security_tier: pool.min_security_tier(),
     })
 }

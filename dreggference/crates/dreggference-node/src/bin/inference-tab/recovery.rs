@@ -341,6 +341,7 @@ fn relocated_output_must_reconstruct_confirmed_root() {
             coreceipt_fill_vk_digest: [5; 32],
             payword_vk_digest: [6; 32],
             joinsplit_vk_digest: [7; 32],
+            association_vk_digest: [8; 32],
             depth: 12,
             bump: 255,
             min_security_tier: 1,

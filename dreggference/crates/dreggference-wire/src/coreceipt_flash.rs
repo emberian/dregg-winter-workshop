@@ -1108,9 +1108,8 @@ pub fn coreceipt_cancel_statements_root(
     .statements_root()
 }
 
-/// `INIT_POOL5` (opcode `96`, exactly `226 B` body). All four verifier
-/// digests and an explicit minimum tier are required. The earlier 193-
-/// and 194-byte forms cannot pin the JoinSplit key and are rejected.
+/// `INIT_POOL5` (opcode `96`, exactly `258 B` body). All five verifier
+/// digests and an explicit minimum tier are required.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct InitPool5Args {
     pub pool_id: [u8; 32],
@@ -1121,13 +1120,15 @@ pub struct InitPool5Args {
     pub payword_vk_digest: [u8; 32],
     /// Verifying-key digest of the gasless `Pool5JoinSplit` circuit (opcode `103`).
     pub joinsplit_vk_digest: [u8; 32],
+    /// Verifying-key digest of the association circuit (opcode `121`).
+    pub association_vk_digest: [u8; 32],
     pub depth: u8,
     /// Minimum required `PQVERF02` receipt tier (`1` = `Everyday80`, `2` = `Standard128`).
     pub min_security_tier: u8,
 }
 
 impl InitPool5Args {
-    pub const BODY_LEN: usize = 32 * 7 + 2;
+    pub const BODY_LEN: usize = 32 * 8 + 2;
 
     pub fn to_params(&self, bump: u8) -> Pool5Params {
         Pool5Params {
@@ -1138,22 +1139,17 @@ impl InitPool5Args {
             coreceipt_fill_vk_digest: self.coreceipt_fill_vk_digest,
             payword_vk_digest: self.payword_vk_digest,
             joinsplit_vk_digest: self.joinsplit_vk_digest,
+            association_vk_digest: self.association_vk_digest,
             depth: self.depth,
             bump,
             min_security_tier: self.min_security_tier,
         }
     }
 
-    /// Reject all-zero or non-distinct verifying-key digests across
-    /// `(spend, coreceipt_fill, payword, joinsplit)`
+    /// Reject all-zero or non-distinct verifying-key digests
     /// (see [`check_pool5_vk_digests`](crate::pool5::check_pool5_vk_digests)).
     pub fn check_vk_digests(&self) -> Result<(), Pool5Error> {
-        crate::pool5::check_pool5_vk_digests(
-            &self.spend_vk_digest,
-            &self.coreceipt_fill_vk_digest,
-            &self.payword_vk_digest,
-            &self.joinsplit_vk_digest,
-        )
+        crate::pool5::check_pool5_vk_digests(self.to_params(0).vk_digests())
     }
 
     pub fn encode_bytes(&self) -> [u8; 1 + Self::BODY_LEN] {
@@ -1166,8 +1162,9 @@ impl InitPool5Args {
         out[129..161].copy_from_slice(&self.coreceipt_fill_vk_digest);
         out[161..193].copy_from_slice(&self.payword_vk_digest);
         out[193..225].copy_from_slice(&self.joinsplit_vk_digest);
-        out[225] = self.depth;
-        out[226] = self.min_security_tier;
+        out[225..257].copy_from_slice(&self.association_vk_digest);
+        out[257] = self.depth;
+        out[258] = self.min_security_tier;
         out
     }
 
@@ -1175,7 +1172,7 @@ impl InitPool5Args {
         if body.len() != Self::BODY_LEN {
             return None;
         }
-        let min_security_tier = body[225];
+        let min_security_tier = body[257];
         if min_security_tier != ZK_RECEIPT_TIER && min_security_tier != ZK_RECEIPT_TIER_STANDARD128 {
             return None;
         }
@@ -1187,7 +1184,8 @@ impl InitPool5Args {
             coreceipt_fill_vk_digest: *arr32(body, 128),
             payword_vk_digest: *arr32(body, 160),
             joinsplit_vk_digest: *arr32(body, 192),
-            depth: body[224],
+            association_vk_digest: *arr32(body, 224),
+            depth: body[256],
             min_security_tier,
         })
     }
@@ -2459,7 +2457,7 @@ mod tests {
     }
 
     #[test]
-    fn market_pool_init_requires_four_keys_and_explicit_tier() {
+    fn market_pool_init_requires_five_keys_and_explicit_tier() {
         for min_security_tier in [ZK_RECEIPT_TIER, ZK_RECEIPT_TIER_STANDARD128] {
             let args = InitPool5Args {
                 pool_id: [1; 32],
@@ -2469,17 +2467,18 @@ mod tests {
                 coreceipt_fill_vk_digest: [5; 32],
                 payword_vk_digest: [6; 32],
                 joinsplit_vk_digest: [7; 32],
+                association_vk_digest: [8; 32],
                 depth: 12,
                 min_security_tier,
             };
             let mut wire = args.encode_bytes();
-            assert_eq!(wire.len(), 227);
+            assert_eq!(wire.len(), 259);
             assert_eq!(InitPool5Args::decode(&wire[1..]), Some(args));
             assert!(InitPool5Args::decode(&wire).is_none());
-            for len in [193, 194, 225] {
+            for len in [225, 226, 257] {
                 assert!(InitPool5Args::decode(&wire[1..=len]).is_none());
             }
-            wire[226] = 0;
+            wire[258] = 0;
             assert!(InitPool5Args::decode(&wire[1..]).is_none());
         }
     }

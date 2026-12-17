@@ -296,6 +296,7 @@ fn retained_ticket_reserves_room_and_releases_with_its_spend() {
             coreceipt_fill_vk_digest: sbf_vk_digest(&HostKeccak256, fill_vk),
             payword_vk_digest: *payword_digest,
             joinsplit_vk_digest: joinsplit_digest,
+            association_vk_digest: panzk_zkvm::pool5_joinsplit_poi::pool5_association_sbf_vk(2).unwrap().1,
             depth: depth as u8,
             min_security_tier: ZK_RECEIPT_TIER,
         })],

@@ -70,7 +70,7 @@ function tree(items, depth) {
 export async function poolAccount(server, root, count) {
   const { base58ToBytes } = await server.ssrLoadModule("/src/encoding.ts");
   const { DEVNET_GENESIS } = await server.ssrLoadModule("/src/pool5-deployment.ts");
-  const account = Buffer.alloc(10_096);
+  const account = Buffer.alloc(10_128);
   account.write("DRGPOOL5", 0);
   bytes(deployment.pool_id).copy(account, 8);
   Buffer.from(base58ToBytes(DEVNET_GENESIS)).copy(account, 40);

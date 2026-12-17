@@ -10,8 +10,7 @@ use super::{
 };
 use dreggference_wire::pool5_association::{
     accounts as acc, association_statements_root, decode_publish, joinsplit_links,
-    poi_sbf_vk_admitted, Pool5AssociationRoots, VerifyAssociationArgs, ASSOCIATION_EVENT_TAG,
-    SEED_POOL5_ASSOCIATION,
+    Pool5AssociationRoots, VerifyAssociationArgs, ASSOCIATION_EVENT_TAG, SEED_POOL5_ASSOCIATION,
 };
 use dreggference_wire::coreceipt_flash::accounts::JOINSPLIT_POOL5;
 use pinocchio::cpi::Seed;
@@ -73,7 +72,7 @@ fn load_roots(account: &AccountView, program_id: &Address, pool_id: &[u8; 32]) -
 
 /// `[writer (signer, w), zk_stage (w), pool5, roots, zk_verifier, instructions]`, body
 /// [`VerifyAssociationArgs`]. Consumes the writer's verified stage of the pool's verifier: a batch
-/// of two association proofs under an admitted key, at the pool's minimum tier, for the pool's
+/// of two association proofs under the pool's association key, at the pool's minimum tier, for the pool's
 /// scope, the body's two links and a root pair the roots account holds. The links must be those
 /// of an `EXECUTE_POOL5_JOINSPLIT` of this program on this pool in the same transaction.
 #[inline(never)]
@@ -82,9 +81,6 @@ pub(crate) fn verify(program_id: &Address, accounts: &mut [AccountView], body: &
         return Err(ProgramError::NotEnoughAccountKeys);
     }
     let args = VerifyAssociationArgs::decode(body).ok_or(err(DreggError::InvalidInstruction))?;
-    if !poi_sbf_vk_admitted(&args.vk_digest) {
-        return Err(err(DreggError::Unauthorized));
-    }
     let meta = load_pool5_meta_with_prefix(&accounts[acc::VERIFY_POOL5], program_id, &[])?;
     let roots = load_roots(&accounts[acc::VERIFY_ROOTS], program_id, &meta.pool_id)?;
     if !roots.holds(&args.clean_root, &args.bad_gap_root) {
@@ -98,7 +94,7 @@ pub(crate) fn verify(program_id: &Address, accounts: &mut [AccountView], body: &
         &accounts[acc::VERIFY_ZK_STAGE],
         &accounts[acc::VERIFY_ZK_VERIFIER],
         &meta.verifier_program,
-        &args.vk_digest,
+        &meta.association_vk_digest,
         &statements_root,
         meta.min_security_tier,
         2,

@@ -3,7 +3,7 @@ import { base58ToBytes, bytesToBase64, hexToBytes, textBytes, u32le, u64le } fro
 import { DEVNET_GENESIS, PROGRAM, VERIFIER } from "../pool5-deployment";
 
 export function fundingFixture() {
-  const pool = new Uint8Array(10_096), vault = new Uint8Array(104), vk = new Uint8Array(84);
+  const pool = new Uint8Array(10_128), vault = new Uint8Array(104), vk = new Uint8Array(84);
   const id = hexToBytes("5b44915c71bb70797d952473313475f8e4a501cfdc8ca508d14c5358d21b047a");
   const digest = hexToBytes("aec13b76f22bd2def69b255296540486b7cba8486d6e2242dd02ed4e7a04a3c6");
   pool.set(textBytes("DRGPOOL5"));

@@ -158,6 +158,7 @@ impl Bank {
                     coreceipt_fill_vk_digest: coreceipt_fill_d12_vk().1,
                     payword_vk_digest: sbf_key_digest(),
                     joinsplit_vk_digest: digest,
+                    association_vk_digest: panzk_zkvm::pool5_joinsplit_poi::pool5_association_sbf_vk(6).unwrap().1,
                     depth: 12,
                     min_security_tier: ZK_RECEIPT_TIER,
                 },
