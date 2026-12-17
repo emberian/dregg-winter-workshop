@@ -118,14 +118,14 @@
 }
 @media(max-width:770px) {
   .df-top .df-top-inner {grid-template-rows:50px 54px}
-  .df-top .df-nav {display:grid;grid-template-columns:repeat(6,minmax(0,1fr));margin:0 -12px}
+  .df-top .df-nav {display:grid;grid-template-columns:repeat(7,minmax(0,1fr));margin:0 -12px}
   .df-top .df-nav a {padding:4px 0 6px;gap:5px;flex-direction:column;min-width:0;border-radius:7px 7px 0 0;font-size:12px}
   .df-top .df-nav svg {width:23px;height:23px}
   .df-tabs a {padding-inline:10px;gap:5px;font-size:13px}
   .df-tabs svg{width:21px;height:21px}
 }
 @media(max-width:590px) {
-  .df-top .df-nav {grid-template-columns:1fr 1.1fr .95fr .9fr 1.05fr 1.2fr}
+  .df-top .df-nav {grid-template-columns:.95fr 1fr 1fr .9fr 1.25fr 1.4fr .95fr}
   .df-top .df-end {gap:6px}
   .df-tabs {gap:3px}
   .df-tabs a {flex:1 0 auto;font-size:12px;padding:6px 4px}
@@ -136,16 +136,16 @@
   .df-footer nav {gap:5px}
 }
 @media(max-width:449px) {
-  .df-top .df-nav a {font-size:11px;letter-spacing:-.2px}
-  .df-top .df-nav {margin-inline:-14px}
+  .df-top .df-nav a {font-size:10.5px;letter-spacing:-.3px}
+  .df-top .df-nav {margin-inline:-16px}
   .df-tabs svg {display:none}
   .df-tabs a {letter-spacing:-.2px}
   #find-page {background:none;box-shadow:none;border:0;padding:3px}
 }
 @media(max-width:380px){
   .df-top .df-top-inner {width:calc(100% - 22px)}
-  .df-top .df-nav {margin-inline:-6px}
-  .df-top .df-nav a {font-size:10.5px}
+  .df-top .df-nav {margin-inline:-9px}
+  .df-top .df-nav a {font-size:9.5px}
   .df-top .df-end {gap:3px;font-size:11px}
   .df-top .df-brand {font-size:17px;gap:4px}
   .df-top .df-brand img {width:20px;height:20px}
