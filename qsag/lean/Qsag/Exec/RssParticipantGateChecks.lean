@@ -89,16 +89,6 @@ private theorem add_zero_iff (a b : Tower128) :
   · rintro rfl
     exact towerAdd_self_zero 7 a
 
-private theorem towerMul_left_comm7 (a b c : Tower128) :
-    towerMul 7 a (towerMul 7 b c) = towerMul 7 b (towerMul 7 a c) :=
-  towerMul_left_comm_of_assoc 7 (towerMul_assoc 7) a b c
-
-/-- AC normalization of `towerAdd 7` / `towerMul 7` expressions by rewriting. `tower_ac`'s
-    reflection proof makes the kernel unfold `towerMul 7` symbolically; these rewrites do not. -/
-local macro "tower_ac" : tactic =>
-  `(tactic| simp only [towerAdd_assoc, towerAdd_comm, towerAdd_left_comm, towerMul_assoc,
-    towerMul_comm, towerMul_left_comm7])
-
 /-- The checker error is an explicit polynomial of degree at most two. -/
 theorem accepts_iff_residual_zero (c : FinalCommitment) (tau : Tower128) :
     accepts c tau = true ↔ RoundPoly.evalCoeffs (residual c) tau = towerZero 7 := by
