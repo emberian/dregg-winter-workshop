@@ -1,22 +1,24 @@
 # ETH settlement for encrypted Bonsai
 
-The [operator](../../dreggference/web/ops/bonsai_eth.py) accepts Sepolia test ETH or a private Anvil chain. The [same GPU process](confidential-operator.md) enforces the encrypted projection window on both payment networks. The [ETH escrow](../../dreggference/evm/script/InferenceLease.sol) publishes the payer, worker, deposit, cumulative payment and refund. Payment privacy differs from the shielded Solana path. The buyer retains its prompt, decryption keys and local checks. The gateway sees the bearer grant, encrypted traffic, payment frames, sizes and timing.
+This guide covers the existing WebSocket supervisor. The
+[native conditional service](conditional-projection.md) has its own
+Rust host and a separate local Anvil directory. Never share a signer
+or journal between the two. The WebSocket supervisor has no role in
+conditional release or keyless recovery.
+
+The [operator](../../dreggference/crates/dreggference-lease/src/bin/supervisor/ethereum.rs) accepts Sepolia test ETH or a private Anvil chain. The [same GPU process](confidential-operator.md) enforces the encrypted projection window on both payment networks. The [ETH escrow](../../dreggference/evm/script/InferenceLease.sol) publishes the payer, worker, deposit, cumulative payment and refund. Payment privacy differs from the shielded Solana path. The buyer retains its prompt, decryption keys and local checks. The gateway sees the bearer grant, encrypted traffic, payment frames, sizes and timing.
 
 ## Installation
 
-Use Python 3.11+ in a private virtual environment with [these direct dependencies](../../dreggference/web/ops/bonsai-eth-requirements.txt). Install the [service](../../dreggference/web/ops/dreggfi-bonsai-eth.service) on the Vulkan host. Its working directory contains the following files.
+Build the operator with `cargo build --locked --release -j2 -p dreggference-lease --bin supervisor` from the workspace root with the workshop Lean toolchain. Install the [service](../../dreggference/web/ops/dreggfi-bonsai-eth.service) on the Vulkan host. Its working directory contains the following files.
 
 | Path | Contents |
 | --- | --- |
-| `bin/bonsai_eth.py`, `bin/bonsai_worker.py` | ETH adapter and shared WebSocket supervisor |
-| `bin/lease_activity.py`, `bin/lease_program.py` | Matching interpreter and [compiled lease programs](../../activities/README.md) |
-| `bin/conditional_release.py`, `bin/conditional_replay` | Payer mandate, durable deputy custody, and native Everyday80 encrypted-answer checker for the experimental conditional path |
+| `bin/supervisor` | ETH adapter and shared WebSocket supervisor |
 | `bin/llama-dark-pouw-worker` and its libraries | The same Vulkan binary used by the Solana worker |
-| `venv/bin/python` | Interpreter with the pinned dependencies |
 | `operator/worker.key` | Hard link to the same private 57-byte GPU identity on both supervisors |
 | `operator/signer.key` | Raw 32-byte secret of a dedicated ETH collection account |
 | `operator/deployment.json` | Private operator RPC and public pins |
-| `operator/conditional-verifier.json` | Private administrator-approved SHA-256 of the native conditional verifier, required only for `resume-conditional` |
 | `operator/leases/` | Durable one-use lease records and fee reservations |
 
 Set mode 0700 for private directories and 0600 for the two keys. Use the same shared supervisor revision for both chains. Create the hard link while the original service is stopped. Changing the link count changes the file fingerprint, so restart that service before checking its offer. An exclusive file lock on this inode prevents simultaneous GPU leases. Admission stages the bank check before taking that lock. Only the winner publishes a one-use lease. Checking an offer never reserves capacity.
@@ -37,7 +39,7 @@ Derive the public pins from the [verified deployment](../../dreggference/scripts
 Run a read-only readiness check with the service's Vulkan environment and resource limits. It checks the model, keys, chain, contracts, terms, price and sponsor capacity. Both contract runtimes must be visible at the Sepolia safe head. The operator trusts its configured RPC's canonical view. The service uses no buyer-supplied provider.
 
 ```sh
-venv/bin/python -I bin/bonsai_eth.py check --root operator \
+bin/supervisor check --eth --root operator \
     --model "$HOME/models/Ternary-Bonsai-2-2B-PTQ1_0.gguf"
 ```
 
@@ -49,10 +51,8 @@ The [private socket](../../dreggference/web/ops/dreggfi-bonsai-eth-proxy.socket)
 2. The worker reconstructs the lease scope from the secret and pinned terms and checks the channel against the funded escrow. By default Sepolia requires matching safe and latest state, at least 3,600 seconds remaining and a fresh head. Anvil tests use latest state. A one-use channel directory and zero credit precede the admission acknowledgment.
 3. The buyer verifies each set of 24 projections and releases one 108-byte DTIK0001 voucher. The operator counts the corresponding successful DPW1 replies and verifies the voucher locally using TurboSHAKE256. The inference itself is checked by the buyer. The contract only verifies payment authorization. The operator saves the cumulative voucher before the credit update and one-byte acknowledgment. A lost acknowledgment can still be payable.
 4. On completion or interruption, the latest durable voucher fixes the worker payment. The worker submits only `collect(channel, voucher)` with zero ETH value. For a partial collection, call `refund(channel)` separately to return the remainder to the original payer. A zero-voucher session has no worker claim. After expiry an uncollected deposit can be refunded in full. The worker is exposed to one unpaid group if the buyer disconnects before releasing the next voucher.
-5. Before submitting, the worker saves the signed transaction bytes, hash, gas limit and nonce in `claim.json`. A restart checks the exact signed operation against the earned voucher and deployment. Only the signer can reconstruct older hash-only claims for retry. Confirmation checks both the transaction receipt and the paid tick in the safe escrow state. With a minute or less left on either clock the worker stops submitting. Inclusion before expiry is never guaranteed.
-6. A missing receipt or failed collection suspends ETH admissions until payment or safe expiry. After expiry the worker can retire an unpaid lease only when the safe state shows zero paid ticks. A signed attempt also needs an idle account and evidence of either a reverted receipt under the safe head or the original unused nonce and no known transaction. The operator stores `expired.json` separately from `settled.json`. A pending transaction or conflicting nonce still blocks sales. Check the chain and journal before intervening.
-
-Keep all lease files private. Anyone with the signed bytes can submit them. The local handoff API records `handoff.json` before copying a claim, even if export is interrupted. After export an absent transaction cannot free an expired nonce. An outstanding signature can still consume it and charge gas on a revert. Admissions can remain blocked indefinitely. Use a dedicated account starting at nonce zero with one serialized operator and an intact, continuous journal.
+5. Before submitting, the worker saves the transaction hash, gas limit and nonce. A restart reconstructs the identical signed bytes and checks the saved hash before retrying. It confirms both the transaction receipt and the paid tick in the safe escrow state. With less than a minute left on either the local clock or the chain clock, it stops submitting. Inclusion before expiry is never guaranteed.
+6. A missing receipt or failed collection suspends ETH admissions until payment or safe expiry. After expiry the worker can retire an unpaid lease only when the safe state shows zero paid ticks. A submission marker survives a lost reply. An unknown outcome after that point keeps the nonce reserved even if a provider reports no transaction. A mined revert needs a confirmed receipt and matching state. The operator stores `expired.json` separately from `settled.json`. A pending transaction or conflicting nonce still blocks sales. Check the chain and journal before intervening.
 
 Collection gas uses the node estimate plus 25%, capped at 2,000,000 gas. The maximum fee is 1 gwei per gas, including the priority fee. The worker reserves the entire signed ceiling against a 0.02 test ETH budget over the lifetime of the operator directory, including failed or expired attempts. A new sale needs room for the worst case of 0.002 test ETH. A small payment can cost more to collect than it earns.
 
@@ -70,63 +70,30 @@ The worker publishes `early.json` with the initial credit. This reserves the onl
 
 If a reorganization removes the opening, the same terms can be included again. Otherwise the operator records an unpaid `orphaned.json` only after observing a different canonical block and either a different safe opening at that channel or an absent lease with a consumed payer nonce or safe expiry. A conflicting response during admission leaves the channel unreserved. Once admitted, unresolved evidence keeps new ETH sales suspended until the operator can establish the outcome.
 
-## Private conditional recovery
+## Cold restart and local checks
 
-The [conditional projection experiment](conditional-projection.md) uses
-one separate service promise. Before forwarding a chosen encrypted
-request, the payer signs its exact byte digest, lease terms, worker
-identities, selected voucher, and the hash of an independent observer
-key. The deputy writes the voucher to private custody and publishes a
-signed fence without the voucher in the worker lease directory. An
-observer trusted for this order signs the original reply time and
-request and response digests as soon as the reply arrives. Keep
-`observation.json` with the captured request and receipt. The observer
-key belongs to the controller or deputy ingress, since the native buyer
-may already have died.
+With the service stopped, `bin/supervisor recover --eth --root operator`
+scans the journal once without loading a model, opening a listener or
+requiring the GPU worker key. The ETH signer and pinned bank still have
+to match. A held operator lock or the wrong signer fails the run.
+Check the lease records for the outcome. Completion of a scan alone
+does not imply payment. Omit `--eth` for the Solana wallet adapter.
 
-A cold operator can hold the exclusive `operator.lock` and run
+Run from the workspace root with Foundry, cached solc 0.8.30 and the
+workshop's Lean-emitted `Zku1SemVmVerifier.init.bin` available.
 
 ```sh
-venv/bin/python -I bin/bonsai_eth.py resume-conditional \
-  --root operator --model /private/pinned.gguf \
-  --custody /private/deputy/CHANNEL --capture /private/capture/CHANNEL \
-  --verifier bin/conditional_replay
+cargo test --locked -j2 -p dreggference-lease --bin supervisor
+cargo test --locked -j2 -p dreggference-lease --bin supervisor ethereum:: -- --include-ignored --nocapture
+cargo test --locked -j2 -p dreggference-lease --test eth_recover -- --ignored --nocapture
+cargo test --locked -j2 -p dreggference-lease --test solana_recover
 ```
 
-The command derives verifier pins from the signed mandate, the
-operator's own worker identity, the live lease, and the native
-verifier's configuration. Before any deputy work, it checks the
-binary against the private administrator-approved digest in
-`operator/conditional-verifier.json`. That administrator and the
-selected observer are trusted for this local service. The command
-requires the payer-authorized observer
-signature over the original reply time. The verifier checks the
-signed R1 query and receipt and recomputes the encrypted answer from
-the pinned model. Before releasing payment, the operator copies the
-request, receipt and signed observation into private deputy custody
-with file and directory syncs. A later retry may use that custody
-directory for `--capture` after the original ingress files are gone.
-The operator persists the response before
-crediting the exact voucher through its ordinary delivery program,
-then reconciles collection. A repeat after settlement checks the
-original claim and chain receipt without sending a transaction.
-An observer clock up to 60 seconds ahead of the operator is accepted.
-The observer must still be trusted to report the time it actually
-saw the reply, and that signed time must precede lease expiry.
-The condition that a correct ciphertext was made available does not
-imply that the absent buyer recovered a decoded token. This CLI has
-no network listener and has only been exercised on private hosts.
-
-## Local checks
-
-From `dreggference/web/ops`, install the pinned dependencies and use Foundry with solc 0.8.30 cached locally. The ETH tests deploy the actual contract into ephemeral loopback Anvil and generate disposable worker keys. The GPU boundary in these tests uses simulated replies.
-
-```sh
-python -m unittest -v test_bonsai_eth test_bonsai_worker
-```
-
-The recovery test interrupts a claim twice, before submission and after inclusion. It checks identical retries, one worker nonce, five paid ticks and a separate refund for the remaining three. The full-cap test checks the actual signed transaction on Anvil. The suite also checks invalid bearer grants, mismatched pins, safe-head lag, premature, corrupted and duplicate vouchers, and cross-chain GPU exclusion.
-
-Additional recovery checks cover a local clock past expiry with a stale head, a payer refund before restart, pending transactions at expiry, a mined revert exactly at expiry, a missing nonce record and a refund receiver that temporarily rejects ETH. The browser and Vulkan worker exercised full four-tick collection and a one-tick stop with a three-tick refund against a separate local Anvil deployment.
-
-Early admission checks replay the public fields of [a Sepolia opening](https://sepolia.etherscan.io/tx/0x8a761798d9716d8081c371f8e9e8ad2b49b5229763f4662bce03394cf1cc906d) with a separate native transfer event. Local Anvil tests delay receipt visibility and the safe head, roll back a real opening and exercise both payer nonce replacement and expiry.
+The disposable Anvil tests check early admission, replacement, loss
+between recording the earned voucher and updating credit, disconnection,
+revert after expiry, full payment and refund. Two fresh process invocations
+recover one tick with one signer nonce. The separate Vulkan test requires
+`DWW_TEST_GPU_WORKER`, `DREGG_BONSAI_2B_GGUF` and a reserved device.
+The Solana test exercises the journal with a local wallet fixture.
+The Sepolia checks use recorded public observations. No live network
+or deployed operator is exercised by these tests.
