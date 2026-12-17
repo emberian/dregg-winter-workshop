@@ -710,7 +710,7 @@ mod tests {
     #[test]
     fn a_claim_is_on_the_table_under_its_own_root() {
         let mut rng = SplitMix64::new(0x0BAD_C1A1);
-        let params = BinPcsParams::new_with_schedule(18, 2, vec![4, 3], 5, BinTarget::Classical128, 0).unwrap();
+        let params = BinPcsParams::new_with_schedule(19, 2, vec![4, 2], 7, BinTarget::Classical128, 0).unwrap();
         let a = table(&params, &mut rng, 1);
         let mut b = table(&params, &mut rng, 1);
         // Claim on `b` the value `a` has at `b`'s point, and prove with `a`'s polynomial twice.
