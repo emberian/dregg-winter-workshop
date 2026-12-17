@@ -7,7 +7,8 @@
 use std::collections::BTreeSet;
 
 use crate::ctx::{AuthCtx, AuthFailure};
-use crate::decide;
+use crate::word;
+use crate::word::Meter;
 use crate::grant::{
     AuthGrant, CallEvidence, DelegationLink, Digest50, GrantScope, HostId, NoTranscript, PrincipalId, SignedDischarge, Target, digest50,
     discharge_message, host_bound_message, link_message, rule_message, words_bytes,
@@ -196,7 +197,7 @@ impl<A: CallAuthenticator> Verifier<'_, A> {
         let mut seen = BTreeSet::new();
         for d in &p.evidence.discharges {
             standing.discharge_issued(d, &|principal, m, tag| self.tag_ok(principal, m, tag))?;
-            if !decide::live(era, d.token.expiry_era) {
+            if !word::live(era, d.token.expiry_era) {
                 return Err(AuthFailure::DischargeExpired);
             }
             let key = d.token.key();
@@ -252,8 +253,8 @@ impl PolicyGate {
     /// and every presented discharge is one the call uses. [`ConsumedDischarges::admit`] adds
     /// the consumption.
     pub fn admits(&self, ctx: &AuthCtx, target: Target) -> bool {
-        decide::gate_frame(&self.scope, target, ctx.target(), ctx.verified_era(), self.max_era)
-            && (0..64u32).all(|bit| !decide::permits(self.required_ops_mask, bit as u64) || ctx.acts_for_on(target, bit) == self.root)
+        word::gate_frame(&self.scope, target, ctx.target(), ctx.verified_era(), self.max_era)
+            && (0..64u32).all(|bit| !word::permits(self.required_ops_mask, bit as u64) || ctx.acts_for_on(target, bit) == self.root)
             && ctx.all_discharges_used(target)
     }
 }
@@ -289,42 +290,16 @@ impl<X> Standing<X> for ConsumedDischarges {
     }
 }
 
-/// The used prefix of a grant's budget slice (`Decision.meter`): `spent` of its `cap` units.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Meter {
-    spent: u64,
-}
-
+/// Metering a grant's slice: the [`Meter`] of [`crate::word`], measured against the grant.
 impl Meter {
-    /// A meter with `spent` units already used.
-    pub fn at(spent: u64) -> Self {
-        Self { spent }
-    }
-
-    pub fn spent(&self) -> u64 {
-        self.spent
-    }
-
-    /// Debit `amount` units of `grant`'s slice (`debit64`): admitted when the amount is positive
-    /// and the used prefix stays inside the slice. However many debits a meter admits, they sum
-    /// to at most the slice length (`meter_sum`).
+    /// Debit `amount` units of `grant`'s slice ([`Meter::debit_within`] its `cap`).
     pub fn debit(&mut self, grant: &AuthGrant, amount: u64) -> bool {
-        let next = decide::debit(grant.cap, self.spent, amount);
-        if next == 0 {
-            return false;
-        }
-        self.spent = next;
-        true
+        self.debit_within(grant.cap, amount)
     }
 
-    /// Charge `amount` units of `grant`'s slice, possibly none (`chargeFits64_iff`): admitted
-    /// when the used prefix with the charge added stays inside the slice. A meter already past
-    /// the slice admits no charge, not even an empty one.
+    /// Charge `amount` units, possibly none, of `grant`'s slice ([`Meter::charge_within`] its
+    /// `cap`).
     pub fn charge(&mut self, grant: &AuthGrant, amount: u64) -> bool {
-        if !decide::charge_fits(grant.cap, self.spent, amount) {
-            return false;
-        }
-        self.spent += amount;
-        true
+        self.charge_within(grant.cap, amount)
     }
 }

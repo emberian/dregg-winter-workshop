@@ -24,20 +24,40 @@
 //! folded presentation rests instead on the soundness of its proof system and on
 //! `capFold_registry_sound`.
 
+//!
+//! **Without `std`.** With `default-features = false` the crate is `no_std` and needs no
+//! allocator: only [`word`] (the linked decisions on words, [`GrantScope`] and the budget
+//! [`Meter`]) remains, for an on-chain program. Its `build.rs` then compiles the same Lean file
+//! for the target (`sbf-solana-solana` with the platform-tools clang).
+
+#![cfg_attr(not(feature = "std"), no_std)]
+
+pub mod word;
+pub use word::{BushelId, GrantScope, InstanceId, Meter, PrincipalId, Target};
+
+#[cfg(feature = "std")]
 mod ctx;
+#[cfg(feature = "std")]
 mod decide;
+#[cfg(feature = "std")]
 mod grant;
+#[cfg(feature = "std")]
 mod keyring;
+#[cfg(feature = "std")]
 mod verify;
 
+#[cfg(feature = "std")]
 pub use ctx::{AuthCtx, AuthFailure};
+#[cfg(feature = "std")]
 pub use grant::{
-    AmplifyRule, Amplification, AuthGrant, BushelId, CallEvidence, DEFAULT_LOCAL_HOST_ID, DelegationLink, Digest50, DischargeToken, GrantScope,
-    HostId, IdCommit, InstanceId, NoTranscript, PrincipalGenesis, PrincipalId, SignedDischarge, Target, ThirdPartyCaveat, UNBOUND_HOST_ID,
-    compact_index, digest50, discharge_message, host_bound_message, link_message, rule_message, words_bytes,
+    AmplifyRule, Amplification, AuthGrant, CallEvidence, DEFAULT_LOCAL_HOST_ID, DelegationLink, Digest50, DischargeToken, HostId, IdCommit,
+    NoTranscript, PrincipalGenesis, SignedDischarge, ThirdPartyCaveat, UNBOUND_HOST_ID, compact_index, digest50, discharge_message,
+    host_bound_message, link_message, rule_message, words_bytes,
 };
+#[cfg(feature = "std")]
 pub use keyring::{MLDSA44_AUTH_CONTEXT, MacKeyring, Mldsa44Keyring};
-pub use verify::{CallAuthenticator, CallAuthority, ConsumedDischarges, Meter, PolicyGate, Presentation, Standing, Verifier};
+#[cfg(feature = "std")]
+pub use verify::{CallAuthenticator, CallAuthority, ConsumedDischarges, PolicyGate, Presentation, Standing, Verifier};
 
 #[cfg(test)]
 mod tests;

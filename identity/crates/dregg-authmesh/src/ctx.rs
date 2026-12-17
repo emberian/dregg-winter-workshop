@@ -1,6 +1,6 @@
 //! The verified context of a call (`PanZk.Bushel.AuthCtx`) and why one was not built.
 
-use crate::decide::{self, AmpWords};
+use crate::word::{self, AmpWords};
 use crate::grant::{AmplifyRule, AuthGrant, Digest50, DischargeToken, PrincipalId, Target, ThirdPartyCaveat};
 
 /// A verified call context (`PanZk.Bushel.AuthCtx`): the caller, the object the call is on, the
@@ -113,7 +113,7 @@ impl AuthCtx {
     /// confers the operation on that target, directly or by amplification; the caller
     /// otherwise.
     pub fn acts_for_on(&self, target: Target, bit: u32) -> PrincipalId {
-        decide::acts_for(
+        word::acts_for(
             self.caller,
             self.grant.root,
             self.grant.ops_mask,
@@ -133,7 +133,7 @@ impl AuthCtx {
     /// principal operation `bit` is done for on `self_target`, which is the caller unless this
     /// context is on `self_target`.
     pub fn acts_for_self(&self, self_target: Target, bit: u32) -> PrincipalId {
-        decide::acts_for_self(
+        word::acts_for_self(
             self.target,
             self_target,
             self.caller,

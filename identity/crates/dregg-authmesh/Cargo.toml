@@ -6,9 +6,15 @@ edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+default = ["std"]
+# Grants, contexts, the verifier and the keyrings. Without it only `word` remains (no_std, no
+# allocator), for on-chain programs.
+std = ["dep:dsig-field", "dep:dreggference-wire"]
+
 [dependencies]
-dsig-field = { workspace = true, features = ["std"] }
-dreggference-wire = { workspace = true, features = ["alloc"] }
+dsig-field = { workspace = true, features = ["std"], optional = true }
+dreggference-wire = { workspace = true, features = ["alloc"], optional = true }
 
 [lints]
 workspace = true
