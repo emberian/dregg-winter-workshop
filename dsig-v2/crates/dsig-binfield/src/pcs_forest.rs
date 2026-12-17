@@ -596,9 +596,8 @@ pub fn verify(
     queries.dedup();
 
     // Stage 0: every table's fibers against its own root, then their combination.
-    let mut combined = vec![BinExt::ZERO; queries.len() << f0];
-    for ((op, root), &ei) in proof.stage0.iter().zip(roots).zip(&e) {
-        if !op.ext_fibers.is_empty() || op.base_fibers.len() != combined.len() {
+    for (op, root) in proof.stage0.iter().zip(roots) {
+        if !op.ext_fibers.is_empty() || op.base_fibers.len() != queries.len() << f0 {
             return Err(BinPcsError::Shape);
         }
         MerkleOpeningCheck {
@@ -611,9 +610,8 @@ pub fn verify(
             root: root.root,
         }
         .verify_gf64(&op.base_fibers)?;
-        mul_gf64_add_slice(ei, &op.base_fibers, &mut combined);
     }
-    let fibers = OpenedFibers::rebuild_from(params, &combined, &rest.openings[1..], queries, &fold_challenges, &subs)?;
+    let fibers = combined_fibers(params, proof, &e, queries, &fold_challenges, &subs)?;
     let mut d_cur = d0 - f0;
     for (stage_idx, stage) in fibers.stages.iter().enumerate().skip(1) {
         let k_fold = params.fold_schedule[stage_idx];
@@ -636,6 +634,33 @@ pub fn verify(
         }
     }
     Ok(())
+}
+
+/// The fibers of the combined word at the stage-0 fiber indices `queries` (sorted, distinct): every
+/// table's stage-0 fibers combined by the index weights `e` ([`index_weights`] of the index
+/// challenges), and the later stages' fibers with the symbols folded from the stage before put
+/// back ([`OpenedFibers::rebuild`]). It checks only lengths: [`verify`] and a circuit of the
+/// verifier check each table's fibers against its root, and the later stages against theirs.
+pub fn combined_fibers(
+    params: &BinPcsParams,
+    proof: &ForestProof,
+    e: &[BinExt],
+    queries: Vec<usize>,
+    fold_challenges: &[(BinExt, BinExt)],
+    subs: &Subspaces,
+) -> Result<OpenedFibers, BinPcsError> {
+    let len = queries.len() << params.fold_schedule[0];
+    if e.len() != proof.stage0.len() || proof.rest.openings.is_empty() {
+        return Err(BinPcsError::Shape);
+    }
+    let mut combined = vec![BinExt::ZERO; len];
+    for (op, &ei) in proof.stage0.iter().zip(e) {
+        if !op.ext_fibers.is_empty() || op.base_fibers.len() != len {
+            return Err(BinPcsError::Shape);
+        }
+        mul_gf64_add_slice(ei, &op.base_fibers, &mut combined);
+    }
+    OpenedFibers::rebuild_from(params, &combined, &proof.rest.openings[1..], queries, fold_challenges, subs)
 }
 
 /// Hash calls of a verifier that hashes every opened leaf and every node of every path
