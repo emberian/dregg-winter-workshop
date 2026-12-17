@@ -1,6 +1,4 @@
-import PanZk.Solana.Poh
-import PanZk.Passkey.Sha256ArxChain
-import Dsig.Compiler.SlabCallChain
+import PanZk.Solana.MerkleSlab
 
 /-!
 # The proof-of-history circuit
@@ -11,17 +9,22 @@ the initial hash value (`sha256_block32`). A mixin step `hashv(h, m)` is two: th
 from the initial hash value, then the constant block `0x80000000, 0, …, 0, 512`
 (`sha256_block64`).
 
-`segCircuit c mix` is a `SlabCall.Circuit`: `c` hash steps as one `chainFamily` of
-`Sha256Arx.prog` instances (state `r` at words `48 + 8 r ..`, instance `r` reading it between the
-initial hash value and the padding words and writing state `r + 1`), then, when `mix`, the two
-compressions of a mixin step on the last state and eight mixin words. AND rows pin the initial
-hash value and the padding words. Its public words are the start hash, the mixin (when `mix`)
-and the end hash, eight 32-bit words each (`pubBytes`: the low halves, big-endian).
-`segCircuit_sound`: on every satisfying trace the end hash is `seg c m start`, the
-specification's `c` hash steps followed by the mixin step when there is one.
-`segCircuit_wf`: every segment, of any length, passes the loader's checks. The circuit commits
-`48 + 8 (c + 1)` words (`+ 8` with a mixin) and `c` (`c + 2`) compressions, as one family
-(three).
+`segCircuit c none` is a `SlabCall.Circuit` of `c` hash steps: one `chainFamily` of
+`Sha256Arx.prog` instances (state `r` at words `40 + 8 r ..`, instance `r` reading it between the
+initial hash value and the padding words and writing state `r + 1`). `segCircuit c (some s)` is
+`c` hash steps and then the mixin step of an entry whose transactions carry `s` signatures: its
+mixin is computed in the circuit, the Merkle root of the signatures (`MerkleSlab`, laid out after
+the mixin step's output), and the two compressions of the mixin step read the root's words. AND
+rows pin the initial hash value and the padding words. Public words: the start hash, then (with a
+mixin) the `s` signatures, sixteen words each, then the end hash (`pubBytes`, `pubSigs`: the low
+halves, big-endian).
+
+`segCircuit_sound`: on every satisfying trace the end hash is `seg c` of the start hash, with the
+mixin `Poh.merkleRoot` of the public signatures when there is one. `segCircuit_wf`: every
+segment, of any length and signature count, passes the loader's checks. A segment of `c` steps
+commits `40 + 8 (c + 1)` words and `c` compressions in one family; with `s` signatures
+`+ 8 + MerkleSlab.size s` words and `2 + 2 MerkleSlab.tot s` compressions in three more families
+(two for `s = 0`, whose mixin is the zero hash), and `MerkleSlab.blocks` row blocks.
 
 ## Chunks, entries, slots
 
@@ -34,12 +37,11 @@ carries); within one circuit a run is one strided family whatever its length, so
 is a prover's choice (a mainnet Tower BFT slot is 4,000,000 steps, an Alpenglow slot one mixin
 step per transaction entry and one hash step). `receipts_run` turns satisfied segment circuits
 joined that way into the run of their segments, and `verify_of_receipts` turns receipts for every
-entry, from the parent's last blockhash, into `Poh.verify` of the slot's entries. With the
-structure the receiver holds (`num_hashes`, which entries are ticks) `Poh.ticksOk` is a direct
-check, so the two give `Poh.SlotOk`.
-
-The mixin words are public: that they are `Poh.hashTransactions` of the entry's signatures is
-what the receiver checks against the signatures, or a Merkle circuit over them would state.
+entry, from the parent's last blockhash, into `Poh.verify` of the slot's entries. What a receiver
+compares for an entry with transactions is its last receipt's public signatures against the
+signatures of the entry's transactions, in order (`entrySigs`), the signatures replay executed;
+the mixin is the circuit's. With the structure the receiver holds (`num_hashes`, which entries are
+ticks) `Poh.ticksOk` is a direct check, so the two give `Poh.SlotOk`.
 -/
 
 namespace PanZk.Solana.PohSlab
@@ -48,12 +50,12 @@ open PanZk.Solana.Poh
 open Dsig.Compiler.SlabCircuit Dsig.Compiler.SlabGadgets
 open Dsig.Compiler.SlabCall (Circuit CallBlock Family arxCo chainFamily chainFamily_inWords
   chainFamily_outWords)
-open Dsig.Compiler.SlabArx (low)
 open Dsig.Emit.RealCrypto (sha256Compress shaH0)
 open PanZk.Passkey (sha256 digestBytes)
-open PanZk.Passkey.Sha256Slab (u wd u_ofNat)
+open PanZk.Passkey.Sha256Slab (u wd)
 open PanZk.Passkey.Sha256Words
 open PanZk.Passkey.Sha256ArxChain (ShaSat inst inst_sound)
+open PanZk.Solana.MerkleSlab (pinRow pinRow_u pinRow_bounded shaSat_of_rel inst_words wordBytes)
 
 set_option autoImplicit false
 
@@ -132,79 +134,95 @@ theorem nextHash_seg (s : Bytes) (n : Nat) (txs : List (List Bytes)) :
 def ivW (i : Nat) : Nat := i
 def p32W (j : Nat) : Nat := 8 + j
 def p64W (j : Nat) : Nat := 16 + j
-def mixW (i : Nat) : Nat := 32 + i
-def midW (i : Nat) : Nat := 40 + i
+def midW (i : Nat) : Nat := 32 + i
 
 /-- The base of the chain's states: state `r` is words `stateBase + 8 r ..`. -/
-def stateBase : Nat := 48
+def stateBase : Nat := 40
 
 def stW (r i : Nat) : Nat := stateBase + r * 8 + i
 
 /-- The mixin step's outputs, after state `c`. -/
 def outBase (c : Nat) : Nat := stateBase + (c + 1) * 8
 
-/-- The end hash's words. -/
-def endW (c : Nat) (mix : Bool) (i : Nat) : Nat := if mix then outBase c + i else stW c i
+/-- The Merkle region, after the mixin step's outputs. -/
+def merkleBase (c : Nat) : Nat := outBase c + 8
 
-/-- `word = v`. -/
-def pinRow (word : Nat) (v : UInt32) : SlabAndRow :=
-  SlabAndRow.eqLin (wd word) (SlabLin.const (BitVec.ofNat 64 v.toNat))
+/-- The words of the mixin: the root of the `s` signatures. -/
+def mixW (c s i : Nat) : Nat := MerkleSlab.rootW (merkleBase c) s i
 
-def constRows (mix : Bool) : List SlabAndRow :=
+def pinRows (mix : Bool) : List SlabAndRow :=
   (List.range 8).map (fun i => pinRow (ivW i) (vget shaH0 i)) ++
     (List.range 8).map (fun j => pinRow (p32W j) (pad32 j)) ++
     (if mix then (List.range 16).map (fun j => pinRow (p64W j) (pad64 j)) else [])
 
 /-- The first block of the mixin step: the last state, then the mixin. -/
-def mixMsg (c j : Nat) : Nat := if j < 8 then stW c j else mixW (j - 8)
+def mixMsg (c s j : Nat) : Nat := if j < 8 then stW c j else mixW c s (j - 8)
 
 /-- The chain of `c` hash steps. -/
 def chain (c : Nat) : Family :=
   chainFamily stateBase 8 c ((List.range 8).map ivW) ((List.range 8).map p32W)
 
-def mixFamilies (c : Nat) : List Family :=
-  [Family.one (inst ivW (mixMsg c) 40).1 (inst ivW (mixMsg c) 40).2,
+def mixFamilies (c s : Nat) : List Family :=
+  [Family.one (inst ivW (mixMsg c s) 32).1 (inst ivW (mixMsg c s) 32).2,
     Family.one (inst midW p64W (outBase c)).1 (inst midW p64W (outBase c)).2]
 
-/-- Public word `k`: the start hash, the mixin when `mix`, the end hash. -/
-def pubWord (c : Nat) (mix : Bool) (k : Nat) : Nat :=
-  if k < 8 then stW 0 k
-  else if mix then (if k < 16 then mixW (k - 8) else endW c mix (k - 16))
-  else endW c mix (k - 8)
+/-- How many public words: the start and end hashes, and sixteen per signature. -/
+def pubLen : Option Nat → Nat
+  | none => 16
+  | some s => 16 + 16 * s
 
-def pubWords (c : Nat) (mix : Bool) : List Nat :=
-  (List.range (if mix then 24 else 16)).map (pubWord c mix)
+theorem pubLen_some (s : Nat) : pubLen (some s) = 16 + 16 * s := rfl
 
-/-- **A segment**: `c` hash steps, then a mixin step when `mix`. -/
-def segCircuit (c : Nat) (mix : Bool) : Circuit where
+/-- Public word `k`: the start hash, the signatures (with a mixin), the end hash. -/
+def pubWord (c : Nat) : Option Nat → Nat → Nat
+  | none, k => if k < 8 then stW 0 k else stW c (k - 8)
+  | some s, k =>
+    if k < 8 then stW 0 k
+    else if k < 8 + 16 * s then MerkleSlab.sigW (merkleBase c) 0 (k - 8)
+    else outBase c + (k - 8 - 16 * s)
+
+def segWords (c : Nat) : Option Nat → Nat
+  | none => outBase c
+  | some s => merkleBase c + MerkleSlab.size s
+
+def segRows (c : Nat) : Option Nat → List SlabAndRow
+  | none => pinRows false
+  | some _ => pinRows true ++ MerkleSlab.pinRows (merkleBase c)
+
+def segBlocks (c : Nat) : Option Nat → List UniformRowBlock
+  | none => []
+  | some s => MerkleSlab.blocks (merkleBase c) s
+
+def segFamilies (c : Nat) : Option Nat → List Family
+  | none => [chain c]
+  | some s => chain c :: (mixFamilies c s ++ MerkleSlab.families (merkleBase c) s)
+
+/-- **A segment**: `c` hash steps, then, with `some s`, the mixin step whose mixin is the Merkle
+root of `s` signatures. -/
+def segCircuit (c : Nat) (mix : Option Nat) : Circuit where
   base :=
-    { numWords := outBase c + (if mix then 8 else 0)
-      pubIoWords := pubWords c mix
-      andRows := constRows mix }
-  calls := [⟨arxCo 32 Dsig.Curves.Sha256Arx.prog, chain c :: (if mix then mixFamilies c else [])⟩]
+    { numWords := segWords c mix
+      pubIoWords := (List.range (pubLen mix)).map (pubWord c mix)
+      andRows := segRows c mix
+      blocks := segBlocks c mix }
+  calls := [⟨arxCo 32 Dsig.Curves.Sha256Arx.prog, segFamilies c mix⟩]
 
 /-- The 32 bytes eight public words carry from position `8 k`: their low halves, big-endian. -/
 def pubBytes (pubIo : List (BitVec 64)) (k : Nat) : Bytes :=
   digestBytes (Vector.ofFn fun i : Fin 8 => u (pubIo.getD (8 * k + i.val) 0))
 
-/-- The 32 bytes words `f 0 .. f 7` carry. -/
-def wordBytes (w : Nat → BitVec 64) (f : Nat → Nat) : Bytes :=
-  digestBytes (Vector.ofFn fun i : Fin 8 => u (w (f i.val)))
+/-- Signature `i` as the public words spell it: the sixteen words from `8 + 16 i`. -/
+def pubSig (pubIo : List (BitVec 64)) (i : Nat) : Bytes :=
+  stream (fun m => u (pubIo.getD (8 + 16 * i + m) 0)) 16
+
+def pubSigs (pubIo : List (BitVec 64)) (s : Nat) : List Bytes := (List.range s).map (pubSig pubIo)
+
+/-- Where the end hash is among the public words (in eights). -/
+def endAt : Option Nat → Nat
+  | none => 1
+  | some s => 1 + 2 * s
 
 /-! ## Soundness -/
-
-theorem shaSat_of_rel {w : Nat → BitVec 64} {x : List Nat × List Nat}
-    (h : (arxCo 32 Dsig.Curves.Sha256Arx.prog).Rel (x.1.map w) (x.2.map w)) : ShaSat w x := by
-  have e : ∀ l : List Nat, (l.map w).map (·.setWidth 32) = l.map (low 32 w) := fun l => by
-    simp [low, List.map_map, Function.comp_def]
-  unfold ShaSat
-  rw [← e, ← e]
-  exact h
-
-theorem pinRow_u {w : Nat → BitVec 64} {i : Nat} {v : UInt32} (h : (pinRow i v).Sat w) : u (w i) = v := by
-  have e := (eqLin_sat_iff w _ _).1 h
-  rw [eval_word, eval_const] at e
-  rw [e, u_ofNat, UInt32.ofNat_toNat]
 
 theorem vget_ofFn (g : Fin 8 → UInt32) (j : Nat) (hj : j < 8) : vget (Vector.ofFn g) j = g ⟨j, hj⟩ := by
   simp [vget, hj]
@@ -224,7 +242,7 @@ structure Pins (w : Nat → BitVec 64) : Prop where
   iv : ∀ i, i < 8 → u (w (ivW i)) = vget shaH0 i
   p32 : ∀ j, j < 8 → u (w (p32W j)) = pad32 j
 
-theorem pins_of_rows {w : Nat → BitVec 64} {mix : Bool} (h : ∀ r ∈ constRows mix, r.Sat w) : Pins w :=
+theorem pins_of_rows {w : Nat → BitVec 64} {mix : Bool} (h : ∀ r ∈ pinRows mix, r.Sat w) : Pins w :=
   ⟨fun i hi => pinRow_u (h _ (List.mem_append_left _ (List.mem_append_left _
       (List.mem_map.2 ⟨i, List.mem_range.2 hi, rfl⟩)))),
     fun j hj => pinRow_u (h _ (List.mem_append_left _ (List.mem_append_right _
@@ -266,15 +284,15 @@ theorem chain_sound {w : Nat → BitVec 64} (pins : Pins w) (c : Nat)
 
 /-- **The mixin step.** The two compressions on the last state and the mixin words write
 `hashv(state, mixin)`. -/
-theorem mix_sound {w : Nat → BitVec 64} (pins : Pins w) (c : Nat)
+theorem mix_sound {w : Nat → BitVec 64} (pins : Pins w) (c s : Nat)
     (p64 : ∀ j, j < 16 → u (w (p64W j)) = pad64 j)
-    (h1 : ShaSat w (inst ivW (mixMsg c) 40)) (h2 : ShaSat w (inst midW p64W (outBase c))) :
-    wordBytes w (outBase c + ·) = mixStep (wordBytes w (stW c)) (wordBytes w mixW) := by
+    (h1 : ShaSat w (inst ivW (mixMsg c s) 32)) (h2 : ShaSat w (inst midW p64W (outBase c))) :
+    wordBytes w (outBase c + ·) = mixStep (wordBytes w (stW c)) (wordBytes w (mixW c s)) := by
   have o1 := inst_sound w _ _ _ h1 shaH0 (fun i hi => by rw [pins.iv i hi]; simp [vget, hi])
   have o2 := inst_sound w _ _ _ h2 _ (fun i hi => by rw [midW, o1 i hi])
-  have m1 : (Vector.ofFn fun j : Fin 16 => u (w (mixMsg c j.val))) =
+  have m1 : (Vector.ofFn fun j : Fin 16 => u (w (mixMsg c s j.val))) =
       Vector.ofFn fun j : Fin 16 => if j.val < 8 then vget (Vector.ofFn fun i : Fin 8 => u (w (stW c i.val))) j.val
-        else vget (Vector.ofFn fun i : Fin 8 => u (w (mixW i.val))) (j.val - 8) := by
+        else vget (Vector.ofFn fun i : Fin 8 => u (w (mixW c s i.val))) (j.val - 8) := by
     ext j hj
     simp only [Vector.getElem_ofFn, mixMsg]
     by_cases j8 : j < 8
@@ -289,7 +307,7 @@ theorem mix_sound {w : Nat → BitVec 64} (pins : Pins w) (c : Nat)
   have e : (Vector.ofFn fun i : Fin 8 => u (w (outBase c + i.val))) = sha256Compress
       (sha256Compress shaH0 (Vector.ofFn fun j : Fin 16 =>
         if j.val < 8 then vget (Vector.ofFn fun i : Fin 8 => u (w (stW c i.val))) j.val
-        else vget (Vector.ofFn fun i : Fin 8 => u (w (mixW i.val))) (j.val - 8)))
+        else vget (Vector.ofFn fun i : Fin 8 => u (w (mixW c s i.val))) (j.val - 8)))
       (Vector.ofFn fun j : Fin 16 => pad64 j.val) := by
     ext i hi
     rw [Vector.getElem_ofFn, ← m1, ← m2]
@@ -313,138 +331,190 @@ theorem pubBytes_eq {c : SlabCircuit} {pubIo : List (BitVec 64)} {w : Nat → Bi
   simp only [Vector.getElem_ofFn]
   rw [pub_getD h _ (by omega), hf i hi]
 
+theorem pubWords_getD (c : Nat) (mix : Option Nat) (k : Nat) (hk : k < pubLen mix) :
+    ((List.range (pubLen mix)).map (pubWord c mix)).getD k 0 = pubWord c mix k := by
+  simp [List.getD_eq_getElem?_getD, hk]
+
 /-- **What the segment circuit says.** On every trace satisfying `segCircuit c mix`, the end
-hash its public words carry is `seg c` of the start hash, with the mixin its public words carry
-when `mix`. -/
-theorem segCircuit_sound (c : Nat) (mix : Bool) (pubIo : List (BitVec 64)) (w : Nat → BitVec 64)
+hash its public words carry is `seg c` of the start hash, with, when `mix = some s`, the mixin
+`Poh.merkleRoot` of the `s` signatures its public words carry. -/
+theorem segCircuit_sound (c : Nat) (mix : Option Nat) (pubIo : List (BitVec 64)) (w : Nat → BitVec 64)
     (h : (segCircuit c mix).Sat pubIo w) :
-    pubBytes pubIo (if mix then 2 else 1) =
-      seg c (if mix then some (pubBytes pubIo 1) else none) (pubBytes pubIo 0) := by
+    pubBytes pubIo (endAt mix) =
+      seg c (mix.map fun s => merkleRoot (pubSigs pubIo s)) (pubBytes pubIo 0) := by
   obtain ⟨base, calls⟩ := h
   have blk := calls _ (List.mem_singleton_self _)
-  have pins := pins_of_rows base.2.2.1
+  have plen : (segCircuit c mix).base.pubIoWords.length = pubLen mix := by simp [segCircuit]
+  have pwc : ∀ k, k < pubLen mix → (segCircuit c mix).base.pubIoWords.getD k 0 = pubWord c mix k :=
+    pubWords_getD c mix
+  have start : pubBytes pubIo 0 = wordBytes w (stW 0) :=
+    pubBytes_eq base 0 _ (by rw [plen]; cases mix <;> simp [pubLen] <;> omega)
+      (fun i hi => by rw [pwc _ (by cases mix <;> simp [pubLen] <;> omega)]; cases mix <;> simp [pubWord, hi])
   have hchain : ∀ r, r < c → ShaSat w (inst ivW (fun j => if j < 8 then stW r j else p32W (j - 8)) (outBase r)) :=
     fun r hr => by
-      have := blk (chain c) (List.mem_cons_self ..) r hr
+      have := blk (chain c) (by cases mix <;> simp [segFamilies]) r hr
       rw [chain_inWords, chain_outWords] at this
       exact shaSat_of_rel this
-  have ch := chain_sound pins c hchain
-  have pw : ∀ k, k < (if mix then 24 else 16) → (segCircuit c mix).base.pubIoWords.getD k 0 = pubWord c mix k :=
-    fun k hk => by simp [segCircuit, pubWords, List.getD_eq_getElem?_getD, hk]
-  have plen : (segCircuit c mix).base.pubIoWords.length = if mix then 24 else 16 := by
-    simp [segCircuit, pubWords]
-  have start : pubBytes pubIo 0 = wordBytes w (stW 0) :=
-    pubBytes_eq base 0 _ (by rw [plen]; split <;> omega)
-      (fun i hi => by rw [pw _ (by split <;> omega)]; simp [pubWord, hi])
+  have rows := base.2.2.1
   cases mix with
-  | false =>
+  | none =>
+    have pins := pins_of_rows (mix := false) fun r hr => rows r (List.mem_append_right _ hr)
+    have ch := chain_sound pins c hchain
     have fin : pubBytes pubIo 1 = wordBytes w (stW c) :=
-      pubBytes_eq base 1 _ (by rw [plen]; simp)
+      pubBytes_eq base 1 _ (by rw [plen]; simp [pubLen])
         (fun i hi => by
-          rw [pw _ (by simp; omega)]
-          simp [pubWord, endW, show ¬ 8 + i < 8 by omega])
-    simp only [Bool.false_eq_true, ↓reduceIte, seg]
+          rw [pwc _ (by show _ < 16; omega)]
+          simp [pubWord, show ¬ 8 + i < 8 by omega])
+    simp only [endAt, Option.map_none, seg]
     rw [fin, start, ch c (Nat.le_refl _)]
-  | true =>
-    have mid : pubBytes pubIo 1 = wordBytes w mixW :=
-      pubBytes_eq base 1 _ (by rw [plen]; simp)
+  | some s =>
+    have andRow : ∀ r ∈ pinRows true ++ MerkleSlab.pinRows (merkleBase c), r.Sat w :=
+      fun r hr => rows r (List.mem_append_right _ hr)
+    have pins := pins_of_rows (mix := true) fun r hr => andRow r (List.mem_append_left _ hr)
+    have ch := chain_sound pins c hchain
+    have region : MerkleSlab.Holds w (merkleBase c) s :=
+      ⟨fun r hr => andRow r (List.mem_append_right _ hr),
+        fun b hb r hr => rows r (List.mem_append_left _ (List.mem_flatMap.2 ⟨b, hb, hr⟩)),
+        MerkleSlab.comps_of_call blk fun f hf => by simp [segFamilies, hf]⟩
+    have root := MerkleSlab.region_sound region
+    have sigsEq : pubSigs pubIo s = MerkleSlab.sigs w (merkleBase c) s := by
+      unfold pubSigs MerkleSlab.sigs
+      refine List.map_congr_left fun i hi => ?_
+      have hi := List.mem_range.1 hi
+      unfold pubSig MerkleSlab.sigBytes
+      refine stream_congr 16 fun m hm => ?_
+      rw [pub_getD base _ (by rw [plen, pubLen_some]; omega), pwc _ (by rw [pubLen_some]; omega)]
+      have e : MerkleSlab.sigW (merkleBase c) 0 (8 + 16 * i + m - 8) = MerkleSlab.sigW (merkleBase c) i m := by
+        simp only [MerkleSlab.sigW]; omega
+      simp only [pubWord, show ¬ 8 + 16 * i + m < 8 by omega, show 8 + 16 * i + m < 8 + 16 * s by omega,
+        ↓reduceIte, e]
+    have fin : pubBytes pubIo (1 + 2 * s) = wordBytes w (outBase c + ·) :=
+      pubBytes_eq base _ _ (by rw [plen, pubLen_some]; omega)
         (fun i hi => by
-          rw [pw _ (by simp; omega)]
-          simp [pubWord, show ¬ 8 + i < 8 by omega, show 8 + i < 16 by omega])
-    have fin : pubBytes pubIo 2 = wordBytes w (outBase c + ·) :=
-      pubBytes_eq base 2 _ (by rw [plen]; simp)
-        (fun i hi => by
-          rw [pw _ (by simp; omega)]
-          simp [pubWord, endW, show ¬ 16 + i < 8 by omega, show ¬ 16 + i < 16 by omega])
+          rw [pwc _ (by rw [pubLen_some]; omega)]
+          simp only [pubWord, show ¬ 8 * (1 + 2 * s) + i < 8 by omega,
+            show ¬ 8 * (1 + 2 * s) + i < 8 + 16 * s by omega, ↓reduceIte]
+          congr 1
+          omega)
     have p64 : ∀ j, j < 16 → u (w (p64W j)) = pad64 j := fun j hj =>
-      pinRow_u (base.2.2.1 (pinRow (p64W j) (pad64 j))
-        (List.mem_append_right ((List.range 8).map (fun i => pinRow (ivW i) (vget shaH0 i)) ++
-            (List.range 8).map (fun j => pinRow (p32W j) (pad32 j)))
-          (List.mem_map.2 ⟨j, List.mem_range.2 hj, rfl⟩)))
-    have m1 := blk _ (List.mem_cons_of_mem _ (List.mem_cons_self ..)) 0 Nat.zero_lt_one
-    have m2 := blk _ (List.mem_cons_of_mem _ (List.mem_cons_of_mem _ (List.mem_cons_self ..))) 0
-      Nat.zero_lt_one
+      pinRow_u (andRow (pinRow (p64W j) (pad64 j)) (List.mem_append_left _ (List.mem_append_right _
+        (by simp only [↓reduceIte]; exact List.mem_map.2 ⟨j, List.mem_range.2 hj, rfl⟩))))
+    have m1 := blk (Family.one (inst ivW (mixMsg c s) 32).1 (inst ivW (mixMsg c s) 32).2)
+      (by simp [segFamilies, mixFamilies]) 0 Nat.zero_lt_one
+    have m2 := blk (Family.one (inst midW p64W (outBase c)).1 (inst midW p64W (outBase c)).2)
+      (by simp [segFamilies, mixFamilies]) 0 Nat.zero_lt_one
     rw [Family.one_inWords, Family.one_outWords] at m1 m2
-    simp only [↓reduceIte, seg]
-    rw [fin, mid, start, mix_sound pins c p64 (shaSat_of_rel m1) (shaSat_of_rel m2),
-      ch c (Nat.le_refl _)]
+    simp only [endAt, Option.map_some, seg]
+    rw [fin, start, mix_sound pins c s p64 (shaSat_of_rel m1) (shaSat_of_rel m2), ch c (Nat.le_refl _),
+      sigsEq, ← root]
+    rfl
 
 /-! ## Well-formed for every length -/
 
-theorem pinRow_bounded {n i : Nat} {v : UInt32} (h : i < n) : (pinRow i v).Bounded n := by
-  refine ⟨fun t ht => by simp [pinRow, SlabAndRow.eqLin, SlabLin.zero] at ht,
-    fun t ht => by simp [pinRow, SlabAndRow.eqLin, SlabLin.zero] at ht, fun t ht => ?_⟩
-  simp [pinRow, SlabAndRow.eqLin, SlabLin.xor, SlabLin.word, SlabLin.const, wd] at ht
-  rw [ht]
-  exact h
+theorem pinRows_bounded {mix : Bool} {n : Nat} (hn : 32 ≤ n) : ∀ r ∈ pinRows mix, r.Bounded n := by
+  intro r hr
+  simp only [pinRows, List.mem_append, List.mem_map, List.mem_range] at hr
+  rcases hr with (⟨i, hi, rfl⟩ | ⟨i, hi, rfl⟩) | h
+  · exact pinRow_bounded (by simp only [ivW]; omega)
+  · exact pinRow_bounded (by simp only [p32W]; omega)
+  · cases mix
+    · simp at h
+    · simp only [↓reduceIte, List.mem_map, List.mem_range] at h
+      obtain ⟨i, hi, rfl⟩ := h
+      exact pinRow_bounded (by simp only [p64W]; omega)
 
-theorem inst_words {hv mw : Nat → Nat} {ob n : Nat} (hh : ∀ i, i < 8 → hv i < n)
-    (hm : ∀ j, j < 16 → mw j < n) (ho : ob + 8 ≤ n) :
-    ∀ i ∈ (inst hv mw ob).1 ++ (inst hv mw ob).2, i < n := by
+theorem chain_wf (c n : Nat) (hn : outBase c ≤ n) :
+    (chain c).ins.length = 24 ∧ (chain c).outs.length = 8 ∧
+      ∀ r, r < (chain c).count → ∀ i ∈ (chain c).inWords r ++ (chain c).outWords r, i < n := by
+  refine ⟨by simp [chain, chainFamily], by simp [chain, chainFamily], ?_⟩
+  intro r hr
+  rw [chain_inWords, chain_outWords]
+  have hr' : r < c := hr
   intro i hi
   simp only [inst, List.mem_append, List.mem_map, List.mem_range] at hi
+  simp only [outBase, stateBase] at hn
   rcases hi with (⟨j, hj, rfl⟩ | ⟨j, hj, rfl⟩) | ⟨j, hj, rfl⟩
-  · exact hh j hj
-  · exact hm j hj
-  · omega
+  · simp only [ivW]; omega
+  · simp only [stW, p32W, stateBase]; split <;> omega
+  · simp only [outBase, stateBase]; omega
 
 /-- **The loader's checks hold for every segment.** -/
-theorem segCircuit_wf (c : Nat) (mix : Bool) : (segCircuit c mix).WF := by
-  have nw : (segCircuit c mix).base.numWords = outBase c + (if mix then 8 else 0) := rfl
-  refine ⟨⟨?_, ?_, by simp [segCircuit], by simp [segCircuit], by
-    simp [segCircuit, SlabCircuit.allShoutReads]⟩, ?_⟩
-  · intro idx h
-    simp only [segCircuit, pubWords, List.mem_map, List.mem_range] at h
-    obtain ⟨k, hk, rfl⟩ := h
-    rw [nw]
-    cases mix <;> simp only [pubWord, endW, stW, mixW, outBase, stateBase, Bool.false_eq_true,
-      ↓reduceIte] at hk ⊢ <;> repeat' split
-    all_goals omega
-  · intro r hr
-    simp only [segCircuit, SlabCircuit.allAndRows, List.flatMap_nil, List.nil_append, constRows,
-      List.mem_append, List.mem_map, List.mem_range] at hr
-    rw [nw]
-    have big : 32 ≤ outBase c := by simp only [outBase, stateBase]; omega
-    rcases hr with (⟨i, hi, rfl⟩ | ⟨i, hi, rfl⟩) | h
-    · exact pinRow_bounded (by simp only [ivW]; omega)
-    · exact pinRow_bounded (by simp only [p32W]; omega)
-    · cases mix
-      · simp at h
-      · simp only [↓reduceIte, List.mem_map, List.mem_range] at h
-        obtain ⟨i, hi, rfl⟩ := h
-        exact pinRow_bounded (by simp only [p64W]; omega)
-  · intro b hb
-    simp only [segCircuit, List.mem_singleton] at hb
-    subst hb
-    intro f hf
-    simp only [nw]
-    have ins : (arxCo 32 Dsig.Curves.Sha256Arx.prog).ins = 24 := rfl
-    have outs : (arxCo 32 Dsig.Curves.Sha256Arx.prog).outs = 8 := rfl
-    rcases List.mem_cons.1 hf with rfl | hf
-    · refine ⟨by simp [chain, chainFamily, ins], by simp [chain, chainFamily, outs], ?_⟩
-      intro r hr
-      rw [chain_inWords, chain_outWords]
-      have hr' : r < c := hr
-      intro i hi
-      simp only [inst, List.mem_append, List.mem_map, List.mem_range] at hi
-      rcases hi with (⟨j, hj, rfl⟩ | ⟨j, hj, rfl⟩) | ⟨j, hj, rfl⟩
-      · simp only [ivW]; split <;> simp only [outBase, stateBase] <;> omega
-      · simp only [stW, p32W, outBase, stateBase]; split <;> split <;> omega
-      · simp only [outBase, stateBase]; split <;> omega
-    · cases mix
-      · simp at hf
-      · simp only [↓reduceIte, mixFamilies, List.mem_cons, List.not_mem_nil, or_false] at hf
+theorem segCircuit_wf (c : Nat) (mix : Option Nat) : (segCircuit c mix).WF := by
+  have ins : (arxCo 32 Dsig.Curves.Sha256Arx.prog).ins = 24 := rfl
+  have outs : (arxCo 32 Dsig.Curves.Sha256Arx.prog).outs = 8 := rfl
+  have big : 32 ≤ outBase c := by simp only [outBase, stateBase]; omega
+  cases mix with
+  | none =>
+    refine ⟨⟨?_, ?_, by simp [segCircuit], by simp [segCircuit], by
+      simp [segCircuit, segBlocks, SlabCircuit.allShoutReads]⟩, ?_⟩
+    · intro idx h
+      simp only [segCircuit, pubLen, List.mem_map, List.mem_range] at h
+      obtain ⟨k, hk, rfl⟩ := h
+      simp only [segCircuit, segWords, pubWord, stW, outBase, stateBase]
+      split <;> omega
+    · intro r hr
+      simp only [segCircuit, segBlocks, segRows, SlabCircuit.allAndRows, List.flatMap_nil, List.nil_append] at hr
+      exact pinRows_bounded big r hr
+    · intro b hb f hf
+      simp only [segCircuit, List.mem_singleton] at hb
+      subst hb
+      simp only [segFamilies, List.mem_singleton] at hf
+      subst hf
+      rw [ins, outs]
+      exact chain_wf c _ (Nat.le_refl _)
+  | some s =>
+    have N : (segCircuit c (some s)).base.numWords = merkleBase c + MerkleSlab.size s := rfl
+    obtain ⟨mpins, mblocks⟩ := MerkleSlab.region_rows_bounded (b := merkleBase c) (n := s) (Nat.le_refl _)
+    refine ⟨⟨?_, ?_, by simp [segCircuit], by simp [segCircuit], ?_⟩, ?_⟩
+    · intro idx h
+      simp only [segCircuit, pubLen, List.mem_map, List.mem_range] at h
+      obtain ⟨k, hk, rfl⟩ := h
+      simp only [segCircuit, segWords, pubWord, MerkleSlab.sigW, merkleBase, MerkleSlab.size, stW, outBase,
+        stateBase]
+      split
+      · omega
+      · split <;> omega
+    · intro r hr
+      simp only [segCircuit, segBlocks, segRows, SlabCircuit.allAndRows, List.mem_append,
+        List.mem_flatMap] at hr
+      rcases hr with ⟨b, hb, hr⟩ | hr | hr
+      · exact mblocks b hb r hr
+      · exact andRow_bounded_mono (pinRows_bounded big r hr) (by rw [N]; simp only [merkleBase]; omega)
+      · exact mpins r hr
+    · intro rd hrd
+      simp only [segCircuit, segBlocks, SlabCircuit.allShoutReads, List.mem_append, List.mem_flatMap] at hrd
+      rcases hrd with ⟨b, hb, hrd⟩ | hrd
+      · rcases MerkleSlab.mem_blocks hb with rfl | ⟨k, -, rfl | ⟨-, rfl⟩⟩ <;>
+          simp [UniformRowBlock.unrollReads, MerkleSlab.leafBlock, MerkleSlab.pairBlock, MerkleSlab.dupBlock,
+            MerkleSlab.hashBlock] at hrd
+      · simp at hrd
+    · intro b hb f hf
+      simp only [segCircuit, List.mem_singleton] at hb
+      subst hb
+      simp only [ins, outs]
+      rw [N]
+      simp only [segFamilies, List.mem_cons, List.mem_append] at hf
+      rcases hf with rfl | hf | hf
+      · exact chain_wf c _ (by simp only [merkleBase]; omega)
+      · simp only [mixFamilies, List.mem_cons, List.not_mem_nil, or_false] at hf
+        have root : ∀ i, i < 8 → mixW c s i < merkleBase c + MerkleSlab.size s :=
+          fun i hi => MerkleSlab.rootW_lt _ _ i hi
         rcases hf with rfl | rfl
-        all_goals refine ⟨by simp [Family.one, inst, ins], by simp [Family.one, inst, outs], ?_⟩
+        all_goals refine ⟨by simp [Family.one, inst], by simp [Family.one, inst], ?_⟩
         all_goals intro r hr
         all_goals obtain rfl : r = 0 := by simp [Family.one] at hr; omega
         all_goals rw [Family.one_inWords, Family.one_outWords]
-        · exact inst_words (fun i hi => by simp [ivW, outBase, stateBase] <;> omega)
-            (fun j hj => by simp only [mixMsg, stW, mixW]; split <;> simp [outBase, stateBase] <;> omega)
-            (by simp [outBase, stateBase] <;> omega)
-        · exact inst_words (fun i hi => by simp [midW, outBase, stateBase] <;> omega)
-            (fun j hj => by simp [p64W, outBase, stateBase] <;> omega)
-            (by simp)
+        · exact inst_words (fun i hi => by simp only [ivW, merkleBase]; omega)
+            (fun j hj => by
+              simp only [mixMsg]
+              split
+              · simp only [stW, merkleBase, outBase, stateBase]; omega
+              · exact root _ (by omega))
+            (by simp only [merkleBase]; omega)
+        · exact inst_words (fun i hi => by simp only [midW, merkleBase]; omega)
+            (fun j hj => by simp only [p64W, merkleBase]; omega)
+            (by simp only [merkleBase]; omega)
+      · exact MerkleSlab.region_families_wf (Nat.le_refl _) f hf
 
 /-! ## Chunks, entries and the slot -/
 
@@ -453,12 +523,20 @@ def runSegs : List (Nat × Option Bytes) → Bytes → Bytes
   | [], s => s
   | (c, m) :: rest, s => runSegs rest (seg c m s)
 
-/-- An entry's hash steps cut into chunks of `cs` steps: every chunk but the last without a
-mixin, the last with the entry's. -/
-def chunked : List Nat → Option Bytes → List (Nat × Option Bytes)
+/-- An entry's hash steps cut into chunks of `cs` steps: every chunk but the last without its
+last step's payload `m`, the last with it. -/
+def chunked {α : Type} : List Nat → Option α → List (Nat × Option α)
   | [], _ => []
   | [c], m => [(c, m)]
   | c :: c' :: cs, m => (c, none) :: chunked (c' :: cs) m
+
+theorem chunked_map {α β : Type} (f : α → β) : ∀ (cs : List Nat) (m : Option α),
+    (chunked cs m).map (fun p => (p.1, p.2.map f)) = chunked cs (m.map f)
+  | [], _ => rfl
+  | [_], _ => rfl
+  | c :: c' :: cs, m => by
+    rw [chunked, List.map_cons, chunked_map f (c' :: cs) m, chunked]
+    rfl
 
 theorem seg_add (a b : Nat) (m : Option Bytes) (s : Bytes) : seg (a + b) m s = seg b m (hashes a s) := by
   cases m <;> simp [seg, hashes_add]
@@ -481,17 +559,26 @@ theorem entry_of_chunks {s : Bytes} {e : Entry} {cs : List Nat} (ne : cs ≠ [])
   rw [run, run_chunked cs _ s ne, sum, nextHash_seg]
   rfl
 
+/-- The signatures of an entry's transactions, in order, when it has transactions. -/
+def entrySigs (e : Entry) : Option (List Bytes) :=
+  if e.transactions = [] then none else some e.transactions.flatten
+
+theorem mixin_entrySigs (e : Entry) : e.mixin = (entrySigs e).map merkleRoot := by
+  unfold Entry.mixin mixinOf entrySigs hashTransactions
+  split <;> rfl
+
 /-- A satisfied segment circuit, by its length, kind and public words. -/
 structure Receipt where
   c : Nat
-  mix : Bool
+  mix : Option Nat
   pubIo : List (BitVec 64)
 
 def Receipt.Holds (x : Receipt) : Prop := ∃ w, (segCircuit x.c x.mix).Sat x.pubIo w
 def Receipt.start (x : Receipt) : Bytes := pubBytes x.pubIo 0
-def Receipt.stop (x : Receipt) : Bytes := pubBytes x.pubIo (if x.mix then 2 else 1)
-def Receipt.seg (x : Receipt) : Nat × Option Bytes :=
-  (x.c, if x.mix then some (pubBytes x.pubIo 1) else none)
+def Receipt.stop (x : Receipt) : Bytes := pubBytes x.pubIo (endAt x.mix)
+/-- The signatures a receipt with a mixin step carries in its public words. -/
+def Receipt.sigs (x : Receipt) : Option (List Bytes) := x.mix.map (pubSigs x.pubIo)
+def Receipt.seg (x : Receipt) : Nat × Option Bytes := (x.c, x.sigs.map merkleRoot)
 
 /-- Receipts joined by their public words: each starts where the previous one stops. -/
 def Joined : Bytes → List Receipt → Bytes → Prop
@@ -504,27 +591,32 @@ theorem receipts_run : ∀ {s t : Bytes} {xs : List Receipt}, Joined s xs t → 
   | s, t, x :: xs, ⟨⟨w, hw⟩, st, rest⟩ => by
     rw [receipts_run rest, List.map_cons, runSegs]
     congr 1
-    rw [Receipt.stop, segCircuit_sound x.c x.mix x.pubIo w hw, ← Receipt.start, st]
+    rw [Receipt.stop, segCircuit_sound x.c x.mix x.pubIo w hw, ← Receipt.start, st, Receipt.seg,
+      Receipt.sigs, Option.map_map]
     rfl
 
 /-- What a slot's receipts must be: per entry, a nonempty list joined from the previous entry's
 hash to this entry's, whose counts sum to the entry's steps before its mixin, the last alone
-carrying a mixin, the entry's. -/
+carrying signatures, and those the signatures of the entry's transactions in order. -/
 def SlotReceipts : Bytes → List Entry → List (List Receipt) → Prop
   | _, [], [] => True
   | s, e :: es, xs :: xss =>
-    xs ≠ [] ∧ xs.map Receipt.seg = chunked (xs.map (·.c)) e.mixin ∧
+    xs ≠ [] ∧ xs.map (fun x => (x.c, x.sigs)) = chunked (xs.map (·.c)) (entrySigs e) ∧
       (xs.map (·.c)).sum = plainCount e.numHashes e.transactions ∧ Joined s xs e.hash ∧
       SlotReceipts e.hash es xss
   | _, _, _ => False
 
 /-- **The slot's entries verify.** Receipts for every entry, joined by public words from the
-parent's last blockhash: `Poh.verify` holds of the entries. -/
+parent's last blockhash, whose public signatures are the entries' transaction signatures:
+`Poh.verify` holds of the entries. -/
 theorem verify_of_receipts : ∀ {s : Bytes} {es : List Entry} {xss : List (List Receipt)},
     SlotReceipts s es xss → verify s es = true
   | _, [], [], _ => rfl
-  | s, e :: es, xs :: xss, ⟨ne, segs, sum, joined, rest⟩ => by
+  | s, e :: es, xs :: xss, ⟨ne, sigs, sum, joined, rest⟩ => by
     have h := receipts_run joined
+    have segs : xs.map Receipt.seg = chunked (xs.map (·.c)) e.mixin := by
+      rw [mixin_entrySigs, ← chunked_map, ← sigs, List.map_map]
+      rfl
     rw [segs] at h
     have e1 := entry_of_chunks (cs := xs.map (·.c)) (by simpa using ne) sum h
     simp only [verify, Bool.and_eq_true, beq_iff_eq]
