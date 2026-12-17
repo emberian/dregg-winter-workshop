@@ -74,6 +74,17 @@ the old version stay as they are. `PanZk.Bushel.Meta` is the class object that h
 floor digest and gates the change by authority; this module is what its certificate check is of
 when the code is a slab circuit.
 
+## A call between separately proved statements
+
+A caller that does not execute its callee names the call as a `Record`: the callee's code and the
+callee's public words (its input, what it returned, the state before and after). The caller's
+proof binds a digest `Hr` of the record among its public words and uses the returned words as
+advice. The callee's proof is made separately, under whatever key the registry holds for the
+record's code: the key is chosen by data. `call_linked`: when the callee's claim is accepted and
+its digest of (code, public words) is the one the caller bound, the callee's specification holds
+of the very record the caller used, or one of the two digests collides. Nothing has to cancel
+under a challenge, so the two proofs share no randomness.
+
 ## What stays outside
 
 `Hk` (the digest of a key) and `R` (what each coprocessor name enforces) are parameters. That a
@@ -484,6 +495,31 @@ theorem upgrade_stands {R : Rels} {Code : Type} {C' : Canon R Code} {Hk : Key �
     (hF : Refines (C'.spec c) F) (h : admits C' Hk c id ev = true) : Stands R Hk F id :=
   (admits_stands h).weaken hF
 
+
+/-! ## A call between separately proved statements -/
+
+/-- What a caller names of a call it did not execute: the callee's code and the callee's public
+words. -/
+structure Record (Code : Type) where
+  code : Code
+  pubIo : List Word
+
+/-- **The record a caller bound is the statement the callee proved.** `rec` is the record the
+caller's rows hashed into its public words; `hlink` is the receiver's (or a join's) comparison
+of that digest with the digest of the callee claim's code and public words. Who discharges the
+rest: as in `accepts_means`, for the callee's claim. -/
+theorem call_linked {R : Rels} {Code : Type} [DecidableEq Code] {C : Canon R Code}
+    {Hk : Key → Digest50} {Hr : Record Code → Digest50} {reg : Registry Code}
+    (hreg : Registry.Sound C Hk reg) (callee : Claim Code) (hacc : reg.accepts callee = true)
+    (proved : ∃ k, Hk k = callee.key ∧ k.proves R callee.pubIo)
+    (rec : Record Code) (hlink : Hr rec = Hr ⟨callee.code, callee.pubIo⟩) :
+    Nonempty (Digest50.Collision Hk) ∨ Nonempty (Digest50.Collision Hr) ∨
+      C.spec rec.code rec.pubIo := by
+  rcases accepts_means hreg hacc proved with hcol | hspec
+  · exact .inl hcol
+  · by_cases he : rec = ⟨callee.code, callee.pubIo⟩
+    · exact .inr (.inr (he ▸ hspec))
+    · exact .inr (.inl ⟨⟨rec, ⟨callee.code, callee.pubIo⟩, he, hlink⟩⟩)
 
 /-! ## A small case
 
