@@ -6,14 +6,14 @@ import PanZk.Zkvm.WordSlab
 
 `checkedElim` is the registered TransferChecked step (`checkedStep`, 180 words, 131 rows) after
 linear witness elimination (`PanZk.Zkvm.WordSlab.stepElim`, `Dsig.Compiler.SlabLinElim`) with
-its ports and the constant-one word as public words: 87 words and 38 rows. The frame copies
+its ports and the constant-one word as public words: 86 words and 37 rows. The frame copies
 are gone (an output word that only copies an input word is that input word), as are the
 aliases among the inputs (the destination's mint field is the source's, the mint account's
 address is the source's mint field), the solved helper `92 = authLen ⊕ 355`, and the linear
 halves of the additions. What remains is the 13 AND rows of the additions with carries, the
 masks by constants, and the rows the additions' sums are bound by.
 
-Of the 87 words, 39 are read by a row; the other 48 are state words the step neither reads nor
+Of the 86 words, 38 are read by a row; the other 48 are state words the step neither reads nor
 writes, present only as ports.
 
 `solana-lift-emit` writes it as `spl_token_transfer_checked_elim.slbc` (public words: input
@@ -34,7 +34,7 @@ set_option autoImplicit false
 def checkedElim : Option (Circuit × Array Nat) := stepElim checkedStep checkedPorts [oneW]
 
 #guard (checkedElim.map fun p => p.1.cost) =
-  some { words := 87, andRows := 38, mulRows := 0, reads := 0, calls := [] }
+  some { words := 86, andRows := 37, mulRows := 0, reads := 0, calls := [] }
 
 theorem checkedStep_one {w : Nat → Word} (hc : checkedStep.Sat w) : w oneW = 1#64 := by
   have h0 : checkedRows[0]? = some (WordAndRow.eqLin (WordLin.word oneW) (WordLin.const 1#64)) :=
