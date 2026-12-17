@@ -9,6 +9,11 @@
 //! For public environment observations use --plan-env EXPORT INDICES,
 //! --pack-env EXPORT INDICES OUT or --check-env EXPORT INDICES FILE,
 //! followed by the article. INDICES is a comma list or "all".
+//! --certificate-search EXPORT compares four checked derivations for the
+//! zero-based --slices index, preserving the original theory and goal.
+//! --certificate-search-all runs that same checked selection on every export.
+#[path = "math_support/hol_certificates.rs"]
+mod certificates;
 mod math_support;
 #[path = "math_support/observations.rs"]
 mod observations;
@@ -68,6 +73,8 @@ fn main() {
     let mut search = false;
     let mut guest = None;
     let mut environment = None;
+    let mut certificate_search = None;
+    let mut certificate_search_all = false;
     let mut derivation = None;
     let mut save = None;
     let mut verify = None;
@@ -112,6 +119,12 @@ fn main() {
                 ));
                 prove = true;
             }
+            "--certificate-search" => {
+                assert!(certificate_search.is_none(), "supply one export");
+                let index = args.next().expect("supply a zero-based export index");
+                certificate_search = Some(index.parse::<usize>().expect("invalid export"));
+            }
+            "--certificate-search-all" => certificate_search_all = true,
             "--slices" => slices = true,
             "--axioms" => axioms = true,
             _ => files.push(arg),
@@ -121,12 +134,29 @@ fn main() {
         derivation.is_none() || (verify.is_none() && !compare),
         "derivation selection is for proof production"
     );
+    if certificate_search.is_some() || certificate_search_all {
+        assert!(
+            !certificate_search_all || certificate_search.is_none(),
+            "choose one certificate search mode"
+        );
+        assert!(
+            !prove
+                && queries.is_empty()
+                && guest.is_none()
+                && environment.is_none()
+                && !slices
+                && !axioms,
+            "certificate search takes only an index and article paths"
+        );
+    }
     if environment.is_some() {
         assert!(!files.is_empty() && queries.is_empty() && !prove && guest.is_none());
     }
     if guest.is_some() {
-        assert!(!prove && files.len() == 1 && !queries.is_empty(),
-            "--guest takes a pinned article and prime bounds, separately from search");
+        assert!(
+            !prove && files.len() == 1 && !queries.is_empty(),
+            "--guest takes a pinned article and prime bounds, separately from search"
+        );
     }
     if files.is_empty() && !queries.is_empty() {
         let path = verify.expect("supply either the article or --verify with an approved receipt");
@@ -380,16 +410,27 @@ fn main() {
             // fixture deliberately exposes its unpadded trace class.
             use panzk_zkvm::dag_pcd::DagPcdSecurityBudget;
             use std::io::Write;
-            let profile = DagPcdSecurityBudget::ZERO_LOSS_128_1M.node_zk_profile().unwrap();
-            let cert = ZoleanCert::prove_zkhol_zk(
-                &warm, &theory, warm.steps.len() - 1, profile, [51; 32],
-            ).unwrap();
+            let profile = DagPcdSecurityBudget::ZERO_LOSS_128_1M
+                .node_zk_profile()
+                .unwrap();
+            let cert =
+                ZoleanCert::prove_zkhol_zk(&warm, &theory, warm.steps.len() - 1, profile, [51; 32])
+                    .unwrap();
             assert_eq!(cert.goal_expr_hash, goal);
             let bytes = cert.to_bytes();
-            let panzk_zkvm::zolean::ZoleanProof::Zk(pf) = cert.proof else { unreachable!() };
+            let panzk_zkvm::zolean::ZoleanProof::Zk(pf) = cert.proof else {
+                unreachable!()
+            };
             let dsig_slab::zk::ZkSlabOpening::Uniform(op) = pf.opening;
-            println!("guest bits={} bytes={} goal={goal:?}", op.batch.rounds.len(), bytes.len());
-            std::fs::File::create_new(out).unwrap().write_all(&bytes).unwrap();
+            println!(
+                "guest bits={} bytes={} goal={goal:?}",
+                op.batch.rounds.len(),
+                bytes.len()
+            );
+            std::fs::File::create_new(out)
+                .unwrap()
+                .write_all(&bytes)
+                .unwrap();
             return;
         }
         if queries.len() > 1 {
@@ -436,10 +477,69 @@ fn main() {
         assert!(check_dag(&bad).is_err());
         return;
     }
+    if certificate_search.is_some() || certificate_search_all {
+        let d = check_sections(b.finish(), &ends);
+        let statement = |proof: &Dag| {
+            let s = proof.steps.last().unwrap();
+            (
+                HolTheory::from_dag(proof).theory_root,
+                hol_sequent_hash48(&proof.w.ar, s.hyps, s.concl),
+            )
+        };
+        let mut sums = [[0usize; 3]; 2];
+        let mut winners = [0usize; 4];
+        let mut step_tiers = 0usize;
+        let indices: Box<dyn Iterator<Item = usize>> = if certificate_search_all {
+            Box::new(0..exports.len())
+        } else {
+            Box::new(core::iter::once(certificate_search.unwrap()))
+        };
+        for index in indices {
+            let k = *exports.get(index).expect("unknown export");
+            let source = rebuild_with(&d, k, None, Builder::finish);
+            let selected = certificates::choose(&source);
+            assert_eq!(statement(&source), statement(&selected.winner));
+            winners[selected.index] += 1;
+            for j in 0..3 {
+                sums[0][j] += selected.results[0][j];
+                sums[1][j] += selected.results[selected.index][j];
+            }
+            step_tiers += usize::from(
+                selected.results[0][0].next_power_of_two()
+                    > selected.results[selected.index][0].next_power_of_two(),
+            );
+            if !certificate_search_all {
+                println!(
+                    "export={index} imports={} {}",
+                    source.axs.len(),
+                    pp(&d.w, d.steps[k as usize].concl)
+                );
+                println!(
+                    "ordinary First Short Fused steps/nodes/memos={:?} selected={} bridges={} fusions={}",
+                    selected.results, selected.index, selected.bridges, selected.fusions
+                );
+            }
+        }
+        if certificate_search_all {
+            println!(
+                "certificate-search-all exports={} ordinary={:?} selected={:?} winners={:?} step_tier_drops={step_tiers}",
+                exports.len(),
+                sums[0],
+                sums[1],
+                winners
+            );
+        }
+        return;
+    }
     if let Some(request) = environment {
         // These requests identify positions in a frozen public image.
         // Keep its original free-only placement for that explicit contract.
-        let dag = rebuild_with(&b.finish(), exports[request.export], None, Builder::finish_shared);
+        let dag = rebuild_with(
+            &b.finish(),
+            exports[request.export],
+            None,
+            Builder::finish_shared,
+        );
         if let Err(e) = request.run(&dag) {
             eprintln!("environment request refused: {e:?}");
             std::process::exit(1);
@@ -448,7 +548,11 @@ fn main() {
     }
     // A merged environment can mention terms outside an individual slice.
     // Keep the source of any rebuild unmerged and pack each final DAG once.
-    let full = if slices { b.finish() } else { b.finish_compact() };
+    let full = if slices {
+        b.finish()
+    } else {
+        b.finish_compact()
+    };
     let mut d = check_sections(full, &ends);
     let mut hist = [0; 11];
     for m in &d.w.memo {
@@ -653,7 +757,7 @@ fn slice(d: &Dag, k: u32) -> Dag {
 fn rebuild(d: &Dag, k: u32, cut: Option<u32>) -> Dag {
     rebuild_with(d, k, cut, Builder::finish_compact)
 }
-fn rebuild_with(d: &Dag, k: u32, cut: Option<u32>, finish: fn(Builder) -> Dag) -> Dag {
+fn union(d: &Dag) -> Slice<'_> {
     let mut b = Builder::new();
     for n in &d.w.tb.names {
         b.name(&n.iter().map(String::as_str).collect::<Vec<_>>());
@@ -661,13 +765,17 @@ fn rebuild_with(d: &Dag, k: u32, cut: Option<u32>, finish: fn(Builder) -> Dag) -
     for s in &d.w.tb.strs {
         b.str_handle(s);
     }
-    let mut sl = Slice {
-        cut,
+    Slice {
+        cut: None,
         d,
         b,
         terms: HashMap::new(),
         steps: HashMap::new(),
-    };
+    }
+}
+fn rebuild_with(d: &Dag, k: u32, cut: Option<u32>, finish: fn(Builder) -> Dag) -> Dag {
+    let mut sl = union(d);
+    sl.cut = cut;
     let p = sl.step(k);
     let s = d.steps[k as usize];
     let t = sl.term(s.concl);

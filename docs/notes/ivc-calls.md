@@ -1,7 +1,7 @@
 # Bounded SemVM calls in a Sheetpan transition
 
 [CallRelation](../../panzk/crates/panzk-zkvm/src/word_ivc/calls.rs)
-lowers one invocation of a RetWord book to a flat WordSystem. Each
+lowers one invocation of a SemVM region to a flat WordSystem. Each
 potential activation has its own copy of the emitted region equations.
 Sheetpan can verify this relation inside its recursive step. The verifier
 chooses the program, call tree and Arena size before constructing the key.
@@ -35,7 +35,7 @@ runs past the bound has no satisfying row.
   same-region child and at most one enabled adjacent call per parent.
   A row-zero target must have a single possible chain head. Readers of
   other activations by physical position are unsupported.
-* Every frame reads the same bounded, immutable Arena. The default claim
+* In read-only mode (RetWord), every frame reads the same bounded, immutable Arena. The default claim
   quantifies over its contents. `bind_prefix` fixes an initial sequence
   of pairs in the key. A later invocation has fresh advice for any
   unbound cells.
@@ -45,15 +45,43 @@ unpadded assignment. Resize it to `transition.lane_words()` before
 `check_block` or `append_receipt`. The witness traversal is bounded by
 the tree even when the requested trip count is enormous. The key contains
 the call equations independently of that traversal. Unsupported effects
-including writes, hashes, field and integer products and table or static
+including overwrites, hashes, field and integer products and table or static
 lookups fail compilation, as do attached channels and a root requiring
 carry inputs. There is no hiding guarantee.
+
+## Public routes through freshly allocated records
+
+`CallRelation::projected(program, tree, image, route)` registers a
+successful activation. Each Arena effect is `Off`, `Read(i)` or `Alloc`
+in execution order, visiting an expanded child before its caller resumes.
+The verifier supplies the initial image and may accept an untrusted route.
+The key pins masks and addresses. Each read gets its two words directly
+from that image or from a prior allocation’s payload wires. Fresh records
+align to their width with zero padding. No future allocation is readable.
+`witness_on` only buffers the allocated suffix. Image cells outside the
+projection can change without changing the claim.
+
+[hol_call](../../panzk/crates/panzk-zkvm/examples/hol_call.rs) builds a
+HOL substitution, checks the complete book natively and proves its
+`hol_env_sort` activation separately. Every recursive child reads
+`(previous key, bundle)` from a record just allocated by its parent.
+Recomputing the terminal child with a different previous key leaves
+both its local equations and the public reply unchanged. The projected
+relation rejects that row. A duplicate sentinel fails even with a fresh
+registration for the modified image.
+
+With `--prove` the one-step receipt measured 524,200 bytes over a
+209-cell image. The reply is the four-word activation record even for
+an ArenaHashPtr book. It does not attest a settled root, authenticate
+the originating library or prove the whole theorem. The access pattern
+is public and there is no joint hiding claim.
 
 ## Executed books
 
 | Lean artifact | Activation slots | Word count | WordAnd rows |
 |---|---:|---:|---:|
 | oblivious_branch_loop, countdown depth three | 6 | 122 | 183 |
+| zkhol_semvm, projected HOL sort including two sentinels | 4 | 260 | 403 |
 | branch_outlined, four shared cells | 7 | 283 | 494 |
 | eqsat_cert, four fixed terms and one proof cell | 3 | 332 | 523 |
 

@@ -23,7 +23,7 @@ balances and a running digest of their ordered operations.
 The three-node, two-seal graph used 3,230 public words, 155 public query
 coordinates and 27 committed variables at every depth. Fresh receiver
 processes accepted the base and 13 successors. Raw receipts ranged from
-320,928 to 326,832 bytes. A sharp 334,184-byte transport frame includes
+320,928 to 326,832 bytes. A sharp [334,184-byte transport frame](cycle-budget.md) includes
 an eight-byte actual length and canonical zero padding. The bound accounts
 for all three correlated Merkle stages, not three independent maxima.
 The registered table and reduction schedule stayed fixed. A receiver
