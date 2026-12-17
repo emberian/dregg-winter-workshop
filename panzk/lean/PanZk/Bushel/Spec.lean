@@ -252,7 +252,7 @@ end DrgLinkPort
 its state. -/
 structure BushelInstance where
   bushelId : BushelId
-  instanceId : InstanceId
+  instanceId : ObjectName
   stateCommit : Digest50
   deriving DecidableEq
 
@@ -260,9 +260,9 @@ structure BushelInstance where
 def BushelInstance.target (inst : BushelInstance) : Target :=
   ⟨inst.bushelId, inst.instanceId⟩
 
-/-- Canonical per-cell identifier `(BushelId, InstanceId)`. Mutable ordering custody and
+/-- Canonical per-cell identifier `(BushelId, ObjectName)`. Mutable ordering custody and
 two-phase anchor migration live strictly per `CellId`, never at class level. -/
-abbrev CellId := BushelId × InstanceId
+abbrev CellId := BushelId × ObjectName
 
 /-- Convert a `CellId` to a capability `Target`. -/
 def CellId.toTarget (cell : CellId) : Target := ⟨cell.1, cell.2⟩

@@ -343,7 +343,7 @@ proving transitive wrapping is indispensable! -/
     let escaped := buggyReturnWithoutMembraneWrap cRaw
     capLive regAfter cRoot = false ∧
     capLive regAfter escaped = true ∧
-    invokeSwissCap regAfter escaped ⟨1#64, 1#64⟩ [false] 0 = some g := by
+    invokeSwissCap regAfter escaped ⟨1#64, 1#400⟩ [false] 0 = some g := by
   decide
 
 /-! ## 2. 1-RTT `ZkPromise` Pipelining (`a <- b() <- c()`) & Capability-Seam Preservation -/

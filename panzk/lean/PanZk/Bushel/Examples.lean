@@ -581,7 +581,7 @@ theorem tab_disjoint_slices_disjoint_units (c₁ c₂ : AuthCtx) (s₁ s₁' s�
 whose grant is scoped to another object is refused every operation: the grant's root, mask and
 slice do not matter. -/
 theorem tooth_tab_grant_cannot_touch_sibling (c : AuthCtx) (s : TabState) (o : TabOp)
-    (b : BushelId) (i : InstanceId) (hs : c.grant.scope = .object b i)
+    (b : BushelId) (i : ObjectName) (hs : c.grant.scope = .object b i)
     (ht : c.target ≠ ⟨b, i⟩) (hc : c.caller ≠ s.payer) :
     tabStep c s o = .refused .unauthorizedCaller := by
   have hout : ∀ bit, c.actsFor bit = c.caller := fun bit =>
@@ -600,7 +600,7 @@ theorem tooth_tab_grant_cannot_touch_sibling (c : AuthCtx) (s : TabState) (o : T
 to sibling escrow `⟨b, j⟩` (`j ≠ i`) under a grant scoped to `⟨b, i⟩` fails unconditionally,
 whether `c.target` truthfully names `⟨b, j⟩` or was spoofed to `⟨b, i⟩`. -/
 theorem tooth_tab_grant_cannot_touch_sibling_selfBound (c : AuthCtx) (p : TabParams) (s : TabState)
-    (o : TabOp) (b : BushelId) (i j : InstanceId) (hs : c.grant.scope = .object b i)
+    (o : TabOp) (b : BushelId) (i j : ObjectName) (hs : c.grant.scope = .object b i)
     (hne : j ≠ i) (hc : c.caller ≠ s.payer) :
     TabEscrowBushel.stepOn ⟨b, j⟩ c p s o = none := by
   by_cases ht : c.target = ⟨b, j⟩
@@ -634,7 +634,7 @@ theorem tab_unmet_caveat_refused (c : AuthCtx) (s : TabState) (o : TabOp)
 bushel-wide grant waiting on a third-party caveat, discharges scoped to `⟨b, i⟩` are refused on
 sibling `⟨b, j⟩` (`j ≠ i`), with no trusted `c.target` hypothesis. -/
 theorem tooth_tab_cross_target_discharge_refused (c : AuthCtx) (p : TabParams) (s : TabState)
-    (o : TabOp) (b : BushelId) (i j : InstanceId) (cav : ThirdPartyCaveat)
+    (o : TabOp) (b : BushelId) (i j : ObjectName) (cav : ThirdPartyCaveat)
     (hcav : cav ∈ c.grant.caveats)
     (hscope : ∀ d ∈ c.discharges, d.targetScope = .object b i)
     (hne : j ≠ i) (hc : c.caller ≠ s.payer) :
@@ -1192,7 +1192,7 @@ def demoLp : LpParams where
   notional_lt := by decide
 
 /-- The trader of the demonstration, calling on its own authority. -/
-def demoTrader : AuthCtx := AuthCtx.self 1#64 ⟨8#64, 0#64⟩ 0#64
+def demoTrader : AuthCtx := AuthCtx.self 1#64 ⟨8#64, 0#400⟩ 0#64
 
 /-- The position sells `3` base from segment `0` for `15` quote. -/
 def demoLpLeg : Leg :=

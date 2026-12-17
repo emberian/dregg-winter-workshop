@@ -35,6 +35,41 @@ theorem w_beq (x y : BitVec 64) : (w x == w y) = decide (x = y) := by
   · have : w x ≠ w y := fun e => h (UInt64.ofBitVec.inj e)
     simp [h, this]
 
+/-! ## Names -/
+
+/-- Word `k` of an object name: bytes `8k .. 8k + 8` of its little-endian encoding, zero past the
+50th byte. These are the 7 words a name travels as. -/
+def nw (n : ObjectName) (k : Nat) : UInt64 := UInt64.ofNat (n.toNat / 2 ^ (64 * k))
+
+set_option exponentiation.threshold 512 in
+/-- A name is determined by its 7 words. -/
+theorem nw_inj {a b : ObjectName} (h0 : nw a 0 = nw b 0) (h1 : nw a 1 = nw b 1)
+    (h2 : nw a 2 = nw b 2) (h3 : nw a 3 = nw b 3) (h4 : nw a 4 = nw b 4) (h5 : nw a 5 = nw b 5)
+    (h6 : nw a 6 = nw b 6) : a = b := by
+  have g := fun (k : Nat) (h : nw a k = nw b k) =>
+    (by simpa [nw, UInt64.toNat_ofNat] using congrArg UInt64.toNat h :
+      a.toNat / 2 ^ (64 * k) % 2 ^ 64 = b.toNat / 2 ^ (64 * k) % 2 ^ 64)
+  have e0 := g 0 h0; have e1 := g 1 h1; have e2 := g 2 h2; have e3 := g 3 h3
+  have e4 := g 4 h4; have e5 := g 5 h5; have e6 := g 6 h6
+  simp only [Nat.reduceMul, Nat.reducePow, Nat.pow_zero, Nat.mul_zero, Nat.div_one]
+    at e0 e1 e2 e3 e4 e5 e6
+  have ha : a.toNat < 2 ^ 400 := a.isLt
+  have hb : b.toNat < 2 ^ 400 := b.isLt
+  apply BitVec.eq_of_toNat_eq
+  omega
+
+/-- `nameEq64` on the words of two names is their equality. -/
+theorem nameEq64_eq (a b : ObjectName) :
+    nameEq64 (nw a 0) (nw a 1) (nw a 2) (nw a 3) (nw a 4) (nw a 5) (nw a 6) (nw b 0) (nw b 1) (nw b 2) (nw b 3) (nw b 4) (nw b 5) (nw b 6) = decide (a = b) := by
+  by_cases h : a = b
+  · subst h; simp [nameEq64]
+  · rw [decide_eq_false h]
+    cases e : nameEq64 (nw a 0) (nw a 1) (nw a 2) (nw a 3) (nw a 4) (nw a 5) (nw a 6) (nw b 0) (nw b 1) (nw b 2) (nw b 3) (nw b 4) (nw b 5) (nw b 6)
+    · rfl
+    · simp only [nameEq64, Bool.and_eq_true, beq_iff_eq] at e
+      obtain ⟨⟨⟨⟨⟨⟨e0, e1⟩, e2⟩, e3⟩, e4⟩, e5⟩, e6⟩ := e
+      exact absurd (nw_inj e0 e1 e2 e3 e4 e5 e6) h
+
 /-! ## Scopes -/
 
 /-- The tag word of a scope. -/
@@ -49,21 +84,28 @@ def scopeB : GrantScope → UInt64
   | .bushel b => w b
   | .object b _ => w b
 
-/-- The instance word of a scope (`0` unless it names one instance). -/
-def scopeI : GrantScope → UInt64
-  | .object _ i => w i
-  | _ => 0
+/-- Word `k` of the name of a scope (`0` unless it names one object). -/
+def scopeI : GrantScope → Nat → UInt64
+  | .object _ i, k => nw i k
+  | _, _ => 0
 
 /-- `covers64` on the words of a scope and a target is `GrantScope.covers`. -/
 theorem covers64_eq (s : GrantScope) (t : Target) :
-    covers64 (scopeTag s) (scopeB s) (scopeI s) (w t.bushelId) (w t.instanceId) = s.covers t := by
-  cases s <;> simp [covers64, scopeTag, scopeB, scopeI, GrantScope.covers, w_beq]
+    covers64 (scopeTag s) (scopeB s) (scopeI s 0) (scopeI s 1) (scopeI s 2) (scopeI s 3)
+        (scopeI s 4) (scopeI s 5) (scopeI s 6) (w t.bushelId) (nw t.instanceId 0)
+        (nw t.instanceId 1) (nw t.instanceId 2) (nw t.instanceId 3) (nw t.instanceId 4)
+        (nw t.instanceId 5) (nw t.instanceId 6) =
+      s.covers t := by
+  cases s <;> simp [covers64, scopeTag, scopeB, scopeI, GrantScope.covers, w_beq, nameEq64_eq]
 
 /-- `narrows64` on the words of two scopes is `GrantScope.narrows`. -/
 theorem narrows64_eq (c p : GrantScope) :
-    narrows64 (scopeTag c) (scopeB c) (scopeI c) (scopeTag p) (scopeB p) (scopeI p) =
+    narrows64 (scopeTag c) (scopeB c) (scopeI c 0) (scopeI c 1) (scopeI c 2) (scopeI c 3)
+        (scopeI c 4) (scopeI c 5) (scopeI c 6) (scopeTag p) (scopeB p) (scopeI p 0) (scopeI p 1)
+        (scopeI p 2) (scopeI p 3) (scopeI p 4) (scopeI p 5) (scopeI p 6) =
       c.narrows p := by
-  cases c <;> cases p <;> simp [narrows64, scopeTag, scopeB, scopeI, GrantScope.narrows, w_beq]
+  cases c <;> cases p <;>
+    simp [narrows64, scopeTag, scopeB, scopeI, GrantScope.narrows, w_beq, nameEq64_eq]
 
 /-! ## Masks, eras and slices -/
 
@@ -113,15 +155,33 @@ theorem sliceFits64_iff (g : AuthGrant) :
   show g.cap.toNat ≤ 18446744073709551615 - g.offset.toNat ↔ _
   omega
 
+/-- `spendAdmits64` on the words of a grant and a target. -/
+def spendAdmitsWords (g : AuthGrant) (t : Target) (era : BitVec 64) (bit spent amount : UInt64) :
+    Bool :=
+  spendAdmits64 (w era) (w g.expiryEra) (scopeTag g.scope) (scopeB g.scope) (scopeI g.scope 0)
+    (scopeI g.scope 1) (scopeI g.scope 2) (scopeI g.scope 3) (scopeI g.scope 4) (scopeI g.scope 5)
+    (scopeI g.scope 6) (w t.bushelId) (nw t.instanceId 0) (nw t.instanceId 1) (nw t.instanceId 2)
+    (nw t.instanceId 3) (nw t.instanceId 4) (nw t.instanceId 5) (nw t.instanceId 6) (w g.opsMask)
+    bit (w g.cap) spent amount
+
+/-- `spendClause64` on the words of a grant and a target. -/
+def spendClauseWords (g : AuthGrant) (t : Target) (era : BitVec 64) (bit spent amount : UInt64) :
+    UInt8 :=
+  spendClause64 (w era) (w g.expiryEra) (scopeTag g.scope) (scopeB g.scope) (scopeI g.scope 0)
+    (scopeI g.scope 1) (scopeI g.scope 2) (scopeI g.scope 3) (scopeI g.scope 4) (scopeI g.scope 5)
+    (scopeI g.scope 6) (w t.bushelId) (nw t.instanceId 0) (nw t.instanceId 1) (nw t.instanceId 2)
+    (nw t.instanceId 3) (nw t.instanceId 4) (nw t.instanceId 5) (nw t.instanceId 6) (w g.opsMask)
+    bit (w g.cap) spent amount
+
 /-- **The linked spend admission is the kernel's.** `spendAdmits64` on the words of a grant and a
 target holds exactly when the grant is still good at `era`, its scope covers the target, it
 permits operation `bit`, and `amount` more units after `spent` stay inside its slice length. -/
 theorem spendAdmits64_iff (g : AuthGrant) (t : Target) (era : BitVec 64) (bit spent amount : UInt64) :
-    spendAdmits64 (w era) (w g.expiryEra) (scopeTag g.scope) (scopeB g.scope) (scopeI g.scope)
-        (w t.bushelId) (w t.instanceId) (w g.opsMask) bit (w g.cap) spent amount = true ↔
+    spendAdmitsWords g t era bit spent amount = true ↔
       era.toNat ≤ g.expiryEra.toNat ∧ g.scope.covers t = true ∧ g.permits bit.toNat = true ∧
         spent.toNat + amount.toNat ≤ g.cap.toNat := by
-  simp only [spendAdmits64, Bool.and_eq_true, live64_iff, covers64_eq, permits64_grant,
+  simp only [spendAdmitsWords, spendAdmits64, Bool.and_eq_true, live64_iff, covers64_eq,
+    permits64_grant,
     chargeFits64_iff, w_toNat, and_assoc]
 
 /-- **The linked refusal names the first kernel condition that fails.** `spendClause64` on the
@@ -130,8 +190,7 @@ does not cover the target, else `3` when it does not permit operation `bit`, els
 `amount` more units after `spent` pass its slice length, else `0`; and `0` exactly when
 `spendAdmits64` admits the charge. -/
 theorem spendClause64_eq (g : AuthGrant) (t : Target) (era : BitVec 64) (bit spent amount : UInt64) :
-    spendClause64 (w era) (w g.expiryEra) (scopeTag g.scope) (scopeB g.scope) (scopeI g.scope)
-        (w t.bushelId) (w t.instanceId) (w g.opsMask) bit (w g.cap) spent amount =
+    spendClauseWords g t era bit spent amount =
       if g.expiryEra.toNat < era.toNat then 1
       else if g.scope.covers t = false then 2
       else if g.permits bit.toNat = false then 3
@@ -143,7 +202,7 @@ theorem spendClause64_eq (g : AuthGrant) (t : Target) (era : BitVec 64) (bit spe
       decide (spent.toNat + amount.toNat ≤ g.cap.toNat) := by
     rw [Bool.eq_iff_iff, chargeFits64_iff, decide_eq_true_iff]
     exact Iff.rfl
-  unfold spendClause64
+  unfold spendClauseWords spendClause64
   rw [hl, covers64_eq, permits64_grant, hf]
   by_cases a : g.expiryEra.toNat < era.toNat
   · simp [a, Nat.not_le.mpr a]
@@ -158,10 +217,7 @@ theorem spendClause64_eq (g : AuthGrant) (t : Target) (era : BitVec 64) (bit spe
 
 theorem spendClause64_eq_zero_iff (g : AuthGrant) (t : Target) (era : BitVec 64)
     (bit spent amount : UInt64) :
-    spendClause64 (w era) (w g.expiryEra) (scopeTag g.scope) (scopeB g.scope) (scopeI g.scope)
-        (w t.bushelId) (w t.instanceId) (w g.opsMask) bit (w g.cap) spent amount = 0 ↔
-      spendAdmits64 (w era) (w g.expiryEra) (scopeTag g.scope) (scopeB g.scope) (scopeI g.scope)
-        (w t.bushelId) (w t.instanceId) (w g.opsMask) bit (w g.cap) spent amount = true := by
+    spendClauseWords g t era bit spent amount = 0 ↔ spendAdmitsWords g t era bit spent amount = true := by
   rw [spendClause64_eq, spendAdmits64_iff]
   by_cases a : g.expiryEra.toNat < era.toNat
   · simp [a] <;> omega
@@ -178,9 +234,12 @@ theorem spendClause64_eq_zero_iff (g : AuthGrant) (t : Target) (era : BitVec 64)
 
 /-- The word part of `Attenuates child parent`, on the words of the two grants. -/
 def attenuatesWords (c p : AuthGrant) : Bool :=
-  attenuates64 (w c.root) (scopeTag c.scope) (scopeB c.scope) (scopeI c.scope) (w c.opsMask)
-    (w c.offset) (w c.cap) (w c.expiryEra) (w p.root) (scopeTag p.scope) (scopeB p.scope)
-    (scopeI p.scope) (w p.opsMask) (w p.offset) (w p.cap) (w p.expiryEra)
+  attenuates64 (w c.root) (scopeTag c.scope) (scopeB c.scope) (scopeI c.scope 0) (scopeI c.scope 1)
+    (scopeI c.scope 2) (scopeI c.scope 3) (scopeI c.scope 4) (scopeI c.scope 5) (scopeI c.scope 6)
+    (w c.opsMask) (w c.offset) (w c.cap) (w c.expiryEra) (w p.root) (scopeTag p.scope)
+    (scopeB p.scope) (scopeI p.scope 0) (scopeI p.scope 1) (scopeI p.scope 2) (scopeI p.scope 3)
+    (scopeI p.scope 4) (scopeI p.scope 5) (scopeI p.scope 6) (w p.opsMask) (w p.offset) (w p.cap)
+    (w p.expiryEra)
 
 /-- **The linked attenuation check is `Attenuates`, with both slices inside a word.**
 `attenuates64` on the words of two grants, together with the inclusion of the parent's caveats
@@ -261,8 +320,11 @@ def bindOf (d : DischargeToken) (callDigest : Option Dsig.Digest50) : UInt8 :=
 def dischargesWords (d : DischargeToken) (cav : ThirdPartyCaveat) (holder : PrincipalId)
     (t : Target) (callDigest : Option Dsig.Digest50) : Bool :=
   discharges64 (w d.verifier) (w d.caveatId) (w d.subject) (scopeTag d.targetScope)
-    (scopeB d.targetScope) (scopeI d.targetScope) (w cav.verifier) (w cav.caveatId) (w holder)
-    (w t.bushelId) (w t.instanceId) (bindOf d callDigest)
+    (scopeB d.targetScope) (scopeI d.targetScope 0) (scopeI d.targetScope 1)
+    (scopeI d.targetScope 2) (scopeI d.targetScope 3) (scopeI d.targetScope 4)
+    (scopeI d.targetScope 5) (scopeI d.targetScope 6) (w cav.verifier) (w cav.caveatId) (w holder)
+    (w t.bushelId) (nw t.instanceId 0) (nw t.instanceId 1) (nw t.instanceId 2) (nw t.instanceId 3)
+    (nw t.instanceId 4) (nw t.instanceId 5) (nw t.instanceId 6) (bindOf d callDigest)
 
 /-- The linked discharge check is `DischargeToken.discharges`. -/
 theorem dischargesWords_eq (d : DischargeToken) (cav : ThirdPartyCaveat) (holder : PrincipalId)
@@ -292,8 +354,11 @@ theorem discharged_eq (g : AuthGrant) (holder : PrincipalId) (t : Target)
 /-- `AuthCtx.applies` is `covers64` and the discharge of every caveat. -/
 theorem applies_eq (c : AuthCtx) (g : AuthGrant) (t : Target) :
     c.applies g t =
-      (covers64 (scopeTag g.scope) (scopeB g.scope) (scopeI g.scope) (w t.bushelId)
-          (w t.instanceId) &&
+      (covers64 (scopeTag g.scope) (scopeB g.scope) (scopeI g.scope 0) (scopeI g.scope 1)
+          (scopeI g.scope 2) (scopeI g.scope 3) (scopeI g.scope 4) (scopeI g.scope 5)
+          (scopeI g.scope 6) (w t.bushelId) (nw t.instanceId 0) (nw t.instanceId 1)
+          (nw t.instanceId 2) (nw t.instanceId 3) (nw t.instanceId 4) (nw t.instanceId 5)
+          (nw t.instanceId 6) &&
         g.caveats.all fun cav =>
           c.discharges.any fun d => dischargesWords d cav c.caller t c.callDigest) := by
   unfold AuthCtx.applies
@@ -403,18 +468,26 @@ theorem actsFor64_eq_of_some (c : AuthCtx) (t : Target) (bit : UInt64) (ruleRoot
 
 /-- Two targets are equal exactly when their words are. -/
 theorem target_beq (a b : Target) :
-    (w a.bushelId == w b.bushelId && w a.instanceId == w b.instanceId) = decide (a = b) := by
+    (w a.bushelId == w b.bushelId && nameEq64 (nw a.instanceId 0) (nw a.instanceId 1)
+      (nw a.instanceId 2) (nw a.instanceId 3) (nw a.instanceId 4) (nw a.instanceId 5)
+      (nw a.instanceId 6) (nw b.instanceId 0) (nw b.instanceId 1) (nw b.instanceId 2)
+      (nw b.instanceId 3) (nw b.instanceId 4) (nw b.instanceId 5) (nw b.instanceId 6)) =
+      decide (a = b) := by
   obtain ⟨ab, ai⟩ := a
   obtain ⟨bb, bi⟩ := b
-  rw [w_beq, w_beq]
+  rw [w_beq, nameEq64_eq]
   by_cases h1 : ab = bb <;> by_cases h2 : ai = bi <;> simp [h1, h2]
 
 /-- **The linked `acts_for_self` is `AuthCtx.actsForSelf`**, for a context that presented no
 rule. -/
 theorem actsForSelf64_eq_of_none (c : AuthCtx) (self : Target) (bit : UInt64)
     (hn : c.amplifier = none) (x : AmpWords) (compApplies : Bool) :
-    actsForSelf64 (w c.target.bushelId) (w c.target.instanceId) (w self.bushelId)
-        (w self.instanceId) (w c.caller) (w c.grant.root) (w c.grant.opsMask) bit
+    actsForSelf64 (w c.target.bushelId) (nw c.target.instanceId 0) (nw c.target.instanceId 1)
+        (nw c.target.instanceId 2) (nw c.target.instanceId 3) (nw c.target.instanceId 4)
+        (nw c.target.instanceId 5) (nw c.target.instanceId 6) (w self.bushelId)
+        (nw self.instanceId 0) (nw self.instanceId 1) (nw self.instanceId 2) (nw self.instanceId 3)
+        (nw self.instanceId 4) (nw self.instanceId 5) (nw self.instanceId 6) (w c.caller)
+        (w c.grant.root) (w c.grant.opsMask) bit
         (c.applies c.grant self) false x.ruleRoot x.sealer x.unsealer x.yields x.compRoot
         x.compMask compApplies =
       w (c.actsForSelf self bit.toNat) := by
@@ -427,8 +500,12 @@ rule `ruleOfWords ruleRoot sealer unsealer yields` with companion grant `comp`. 
 theorem actsForSelf64_eq_of_some (c : AuthCtx) (self : Target) (bit : UInt64)
     (ruleRoot : PrincipalId) (sealer unsealer yields : UInt64) (comp : AuthGrant)
     (ha : c.amplifier = some ⟨ruleOfWords ruleRoot sealer unsealer yields, comp⟩) :
-    actsForSelf64 (w c.target.bushelId) (w c.target.instanceId) (w self.bushelId)
-        (w self.instanceId) (w c.caller) (w c.grant.root) (w c.grant.opsMask) bit
+    actsForSelf64 (w c.target.bushelId) (nw c.target.instanceId 0) (nw c.target.instanceId 1)
+        (nw c.target.instanceId 2) (nw c.target.instanceId 3) (nw c.target.instanceId 4)
+        (nw c.target.instanceId 5) (nw c.target.instanceId 6) (w self.bushelId)
+        (nw self.instanceId 0) (nw self.instanceId 1) (nw self.instanceId 2) (nw self.instanceId 3)
+        (nw self.instanceId 4) (nw self.instanceId 5) (nw self.instanceId 6) (w c.caller)
+        (w c.grant.root) (w c.grant.opsMask) bit
         (c.applies c.grant self) true (w ruleRoot) sealer unsealer yields (w comp.root)
         (w comp.opsMask) (c.applies comp self) =
       w (c.actsForSelf self bit.toNat) := by
@@ -438,26 +515,26 @@ theorem actsForSelf64_eq_of_some (c : AuthCtx) (self : Target) (bit : UInt64)
 
 /-! ## The policy gate -/
 
+/-- `gateFrame64` on the words of a gate, a requested object and a context. -/
+def gateFrameWords (gate : AuthmeshPolicyGate) (ctx : AuthCtx) (reqTarget : Target) : Bool :=
+  gateFrame64 (scopeTag gate.scope) (scopeB gate.scope) (scopeI gate.scope 0) (scopeI gate.scope 1)
+    (scopeI gate.scope 2) (scopeI gate.scope 3) (scopeI gate.scope 4) (scopeI gate.scope 5)
+    (scopeI gate.scope 6) (w reqTarget.bushelId) (nw reqTarget.instanceId 0)
+    (nw reqTarget.instanceId 1) (nw reqTarget.instanceId 2) (nw reqTarget.instanceId 3)
+    (nw reqTarget.instanceId 4) (nw reqTarget.instanceId 5) (nw reqTarget.instanceId 6)
+    (w ctx.target.bushelId) (nw ctx.target.instanceId 0) (nw ctx.target.instanceId 1)
+    (nw ctx.target.instanceId 2) (nw ctx.target.instanceId 3) (nw ctx.target.instanceId 4)
+    (nw ctx.target.instanceId 5) (nw ctx.target.instanceId 6) (w ctx.verifiedEra) (w gate.maxEra)
+
 /-- `gateFrame64` is the three framing clauses of `AuthmeshPolicyGate.satisfiedBy`. -/
 theorem gateFrame64_iff (gate : AuthmeshPolicyGate) (ctx : AuthCtx) (reqTarget : Target) :
-    gateFrame64 (scopeTag gate.scope) (scopeB gate.scope) (scopeI gate.scope)
-        (w reqTarget.bushelId) (w reqTarget.instanceId) (w ctx.target.bushelId)
-        (w ctx.target.instanceId) (w ctx.verifiedEra) (w gate.maxEra) = true ↔
+    gateFrameWords gate ctx reqTarget = true ↔
       (ctx.target = reqTarget ∧ gate.scope.covers reqTarget = true ∧
         ctx.verifiedEra.toNat ≤ gate.maxEra.toNat) := by
-  obtain ⟨tb, ti⟩ := reqTarget
-  unfold gateFrame64
-  rw [covers64_eq, w_beq, w_beq]
+  unfold gateFrameWords gateFrame64
+  rw [target_beq, covers64_eq]
   simp only [Bool.and_eq_true, decide_eq_true_eq, UInt64.le_iff_toNat_le]
-  constructor
-  · rintro ⟨⟨⟨hb, hi⟩, hc⟩, he⟩
-    refine ⟨?_, hc, he⟩
-    cases hctx : ctx.target
-    rw [hctx] at hb hi
-    simp_all
-  · rintro ⟨ht, hc, he⟩
-    rw [ht]
-    exact ⟨⟨⟨rfl, rfl⟩, hc⟩, he⟩
+  exact ⟨fun ⟨⟨ht, hc⟩, he⟩ => ⟨ht, hc, he⟩, fun ⟨ht, hc, he⟩ => ⟨⟨ht, hc⟩, he⟩⟩
 
 /-- `gateRequiresOps64` on a gate's mask is `AuthmeshPolicyGate.RequiresOps`. -/
 theorem gateRequiresOps64_iff (gate : AuthmeshPolicyGate) :
@@ -472,9 +549,7 @@ no mask has one. -/
 theorem satisfiedBy_iff (gate : AuthmeshPolicyGate) (consumed : List DischargeKey)
     (ctx : AuthCtx) (reqTarget : Target) :
     gate.satisfiedBy consumed ctx reqTarget ↔
-      (gateFrame64 (scopeTag gate.scope) (scopeB gate.scope) (scopeI gate.scope)
-          (w reqTarget.bushelId) (w reqTarget.instanceId) (w ctx.target.bushelId)
-          (w ctx.target.instanceId) (w ctx.verifiedEra) (w gate.maxEra) = true ∧
+      (gateFrameWords gate ctx reqTarget = true ∧
         (∀ bit : Nat, bit < 64 → gate.requiredOpsMask.getLsbD bit = true →
           ctx.actsForOn reqTarget bit = gate.root) ∧
         ∃ consumed', ctx.consumeUsedDischarges consumed reqTarget = some consumed') := by
@@ -536,13 +611,20 @@ theorem delegateSlot_isSome_iff (S : CapSys) (actor : PrincipalId) (cs vs : Nat)
       simp only [delegateSlot64_eq_zero_iff, w_eq_iff, hatt, hds, true_and, Option.some.injEq]
       split <;> simp_all
 
+/-- `invokeSlot64` on the words of a grant, an actor and an object. -/
+def invokeSlotWords (g : AuthGrant) (actor : PrincipalId) (t : Target) (bit : UInt64) : UInt8 :=
+  invokeSlot64 (w g.holder) (w actor) (w g.opsMask) bit (scopeTag g.scope) (scopeB g.scope)
+    (scopeI g.scope 0) (scopeI g.scope 1) (scopeI g.scope 2) (scopeI g.scope 3) (scopeI g.scope 4)
+    (scopeI g.scope 5) (scopeI g.scope 6) (w t.bushelId) (nw t.instanceId 0) (nw t.instanceId 1)
+    (nw t.instanceId 2) (nw t.instanceId 3) (nw t.instanceId 4) (nw t.instanceId 5)
+    (nw t.instanceId 6)
+
 /-- `invokeSlot64` on a grant's words admits exactly when the grant is the actor's, permits the
 operation and covers the object. -/
 theorem invokeSlot64_eq_zero_iff (g : AuthGrant) (actor : PrincipalId) (t : Target) (bit : UInt64) :
-    invokeSlot64 (w g.holder) (w actor) (w g.opsMask) bit (scopeTag g.scope) (scopeB g.scope)
-        (scopeI g.scope) (w t.bushelId) (w t.instanceId) = 0 ↔
+    invokeSlotWords g actor t bit = 0 ↔
       g.holder = actor ∧ g.permits bit.toNat = true ∧ g.scope.covers t = true := by
-  unfold invokeSlot64
+  unfold invokeSlotWords invokeSlot64
   rw [permits64_grant, covers64_eq]
   by_cases h1 : g.holder = actor <;> cases g.permits bit.toNat <;> cases g.scope.covers t <;>
     simp [h1]
@@ -552,8 +634,7 @@ theorem invokeViaSlot_isSome_iff (S : CapSys) (actor : PrincipalId) (slot : Nat)
     (bit : UInt64) :
     (S.invokeViaSlot actor slot t bit.toNat).isSome = true ↔
       ∃ c, S.nodes actor slot = some c ∧
-        invokeSlot64 (w c.grant.holder) (w actor) (w c.grant.opsMask) bit (scopeTag c.grant.scope)
-          (scopeB c.grant.scope) (scopeI c.grant.scope) (w t.bushelId) (w t.instanceId) = 0 := by
+        invokeSlotWords c.grant actor t bit = 0 := by
   unfold CapSys.invokeViaSlot
   cases hc : S.nodes actor slot with
   | none => simp

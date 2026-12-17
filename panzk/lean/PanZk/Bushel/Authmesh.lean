@@ -63,13 +63,28 @@ abbrev PrincipalId := BitVec 64
 its code (re-exporting canonical `Dsig.BushelId`). -/
 abbrev BushelId := Dsig.BushelId
 
-/-- The name of an object among the instances of its bushel. -/
-abbrev InstanceId := BitVec 64
+/-- The name of an object among the instances of its bushel: 50 bytes, the width of an
+application digest. A host names its own cells by their compact index (`ObjectName.index`); a
+verifier that keeps no registry names an object by its digest or its address, whole. -/
+abbrev ObjectName := Dsig.Digest50
+
+/-- A host's compact instance index as an object name: the index zero-extended to 50 bytes. -/
+def ObjectName.index (i : BitVec 64) : ObjectName := i.setWidth 400
+
+theorem ObjectName.index_toNat (i : BitVec 64) : (ObjectName.index i).toNat = i.toNat := by
+  unfold ObjectName.index
+  exact BitVec.toNat_setWidth_of_le (by omega)
+
+/-- Two indices name the same object only when they are the same index. -/
+theorem ObjectName.index_inj {i j : BitVec 64} :
+    ObjectName.index i = ObjectName.index j ↔ i = j :=
+  ⟨fun h => BitVec.eq_of_toNat_eq (by
+    rw [← ObjectName.index_toNat i, ← ObjectName.index_toNat j, h]), fun h => h ▸ rfl⟩
 
 /-- The object a call is on. -/
 structure Target where
   bushelId : BushelId
-  instanceId : InstanceId
+  instanceId : ObjectName
   deriving DecidableEq, Repr
 
 /-! ## Scope -/
@@ -81,7 +96,7 @@ inductive GrantScope where
   /-- Every instance of one bushel. -/
   | bushel (bushelId : BushelId)
   /-- One instance of one bushel. -/
-  | object (bushelId : BushelId) (instanceId : InstanceId)
+  | object (bushelId : BushelId) (instanceId : ObjectName)
   deriving DecidableEq, Repr
 
 namespace GrantScope
@@ -113,7 +128,7 @@ theorem covers_of_narrows {child parent : GrantScope} {t : Target}
   cases child <;> cases parent <;> simp_all [narrows, covers]
 
 /-- The scope of one instance does not cover another instance of the same bushel. -/
-theorem object_covers_iff (b : BushelId) (i : InstanceId) (t : Target) :
+theorem object_covers_iff (b : BushelId) (i : ObjectName) (t : Target) :
     (GrantScope.object b i).covers t = true ↔ t = ⟨b, i⟩ := by
   obtain ⟨tb, ti⟩ := t
   simp [covers]
@@ -720,7 +735,7 @@ theorem actsForOn_out_of_scope (c : AuthCtx) (t : Target) (bit : Nat)
 /-- **A grant on one instance cannot touch its sibling.** The holder of a grant scoped to
 instance `i` of bushel `b` acts for itself on every other instance of `b`. -/
 theorem tooth_instance_grant_cannot_touch_sibling (c : AuthCtx) (b : BushelId)
-    (i j : InstanceId) (bit : Nat) (hs : c.grant.scope = .object b i) (hne : j ≠ i) :
+    (i j : ObjectName) (bit : Nat) (hs : c.grant.scope = .object b i) (hne : j ≠ i) :
     c.actsForOn ⟨b, j⟩ bit = c.caller := by
   refine c.actsForOn_out_of_scope _ bit ?_
   rw [hs]
@@ -765,7 +780,7 @@ theorem discharge_wrong_call_bind (d : DischargeToken) (cav : ThirdPartyCaveat)
 caller holds a bushel-wide grant waiting on a third-party caveat, discharges scoped to instance
 `i` of bushel `b` confer no authority on sibling `⟨b, j⟩` (`j ≠ i`). -/
 theorem tooth_cross_target_discharge_refused (c : AuthCtx) (b : BushelId)
-    (i j : InstanceId) (bit : Nat) (cav : ThirdPartyCaveat)
+    (i j : ObjectName) (bit : Nat) (cav : ThirdPartyCaveat)
     (hcav : cav ∈ c.grant.caveats)
     (hscope : ∀ d ∈ c.discharges, d.targetScope = .object b i)
     (hne : j ≠ i) :
@@ -931,7 +946,7 @@ A caller (`1#64`) holding a caveat-free self-grant who attaches a victim's (`sub
 valid fresh discharge token is strictly refused by `consumeUsedDischarges`, preventing token
 grief-burning. -/
 #tooth tooth_victim_discharge_not_burned_by_caveat_free_call :
-    let target : Target := ⟨10#64, 20#64⟩
+    let target : Target := ⟨10#64, ObjectName.index 20#64⟩
     let victimTok : DischargeToken :=
       { verifier := 99#64
         caveatId := 7#64
@@ -1128,10 +1143,10 @@ satisfy a policy gate rooted at `root = 1#64` requiring op bit `0`. -/
 #tooth tooth_outsider_cannot_unlock_authmesh_policy_gate :
     let gate : AuthmeshPolicyGate :=
       { root := 1#64
-        scope := .object 10#64 20#64
+        scope := .object 10#64 (ObjectName.index 20#64)
         requiredOpsMask := 1#64
         maxEra := 100#64 }
-    let target : Target := ⟨10#64, 20#64⟩
+    let target : Target := ⟨10#64, ObjectName.index 20#64⟩
     ¬ gate.satisfiedBy [] (AuthCtx.self 2#64 target 50#64) target := by
   intro gate target
   apply tooth_unauthorized_ctx_cannot_satisfy_policy_gate
