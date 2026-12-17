@@ -244,3 +244,28 @@ fn turboshake_matches_hash_node() {
         assert_eq!(&bytes[..BIN_DIGEST_BYTES], &bin_hash_node(*tree, *level, *index, l, r)[..]);
     }
 }
+
+/// The proof of fixed inputs is these bytes on every machine and every carryless tier
+/// (`DSIG_CLMUL`): the layer kernels (`mixed::add_row` on `PCLMULQDQ` or portable, the field's
+/// backends) are different code for one function of the witness and the transcript.
+#[test]
+fn proof_bytes_of_fixed_inputs_are_pinned() {
+    let cases = [(Variant::TurboShake12, 64), (Variant::Keccak24, 64), (Variant::Keccak24Checkpointed, 8)];
+    let digests: Vec<String> = cases
+        .into_iter()
+        .enumerate()
+        .map(|(i, (variant, count))| {
+            let inputs = random_states(count, 0x6b67_0000 + i as u64);
+            let (_, proof) = prove(variant, b"gkr-test-boundary", &inputs, &mut transcript());
+            dsig_field::keccak::keccak256(&proof.to_bytes()).iter().map(|b| format!("{b:02x}")).collect()
+        })
+        .collect();
+    assert_eq!(
+        digests,
+        [
+            "e02b6cae7cececf2e94ac78ea1ce2eba9ef20489c1ecd3eee06a90414ef60ff1",
+            "9d445df670faa7482ec7d4732a27c574ffbd6f142e965958eeb80b912ee6a980",
+            "feac4b7710bf812a16a80127c62e5fb401b9ec8ee1902ccbfc0116f342cb5d17",
+        ]
+    );
+}
