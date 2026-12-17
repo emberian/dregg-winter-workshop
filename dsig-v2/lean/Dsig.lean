@@ -258,12 +258,14 @@ import Dsig.Spine.BinPcsVerifySound
 import Dsig.Spine.BinPcsPaths
 import Dsig.Spine.SheetpanIvcBridge
 import Dsig.Spine.SheetpanReceiptSlabEmit
+import Dsig.Spine.IntMulOrder
 import Dsig.BinField.Poly
 import Dsig.BinField.Algebra
 import Dsig.BinField.Quot
 import Dsig.BinField.Irred
 import Dsig.BinField.GF2
 import Dsig.BinField.GF64Words
+import Dsig.BinField.GF64Spread
 import Dsig.BinField.GF2_64
 import Dsig.BinField.BinExt
 import Dsig.BinField.Kat
