@@ -1385,7 +1385,7 @@ theorem auditedByteLabels_crates :
     auditedByteLabels.map (·.1) =
       ["qsag-accel", "qsag-addr", "qsag-agg", "qsag-asm", "qsag-cli", "qsag-core",
        "qsag-cred", "qsag-fts", "qsag-hd", "qsag-migrate", "qsag-policy", "qsag-quorum",
-       "aeneas/qsag-verified"] := by
+       "qsag-solana-sbf", "aeneas/qsag-verified"] := by
   decide +kernel
 
 /-- **The generated numbers are the codes of the generated strings**, crate by crate. One UTF-8
