@@ -1136,7 +1136,42 @@ theorem climb_step (E : Env) (rid tree rootPos : Nat) (htree : tree < 2 ^ 64) (h
       exact Or.inl hB
     · simp [climbQ, show (E.w 1).toNat - ((E.w 0).toNat + 1) = 0 by omega] at h
 
-#assert_std_axioms climb_close toNat_add_small climbQ_split qstep_merge qstep_single getLsbD0 climb_step climbQ_cons climbQ_snoc sibsOf_cons sibsOf_nil phi_cons phi_append log2_half shl2_ofNat
+attribute [local irreducible] SP.regionC in
+/-- **The climb chain.** In a book whose sources with the id `rid` are the climb region of stage
+`tree`, every status-`0` record of it meets `ClimbG`: along its calls of the next lane
+(`SpTri.region_ind`), each lane's run gives `ClimbLane` (`tri_climbProg`) and so `ClimbG` from the
+lane it calls (`climb_step`). -/
+theorem climb_chain (b : SemBook) (heap : BitVec 64 → BitVec 64 × BitVec 64) (rid tree : Nat) (st : QpStage)
+    (hsrc : ∀ src ∈ b.srcs, BitVec.ofNat 64 src.regionId = BitVec.ofNat 64 rid → src = climbSrc rid tree st {})
+    (htree : tree < 2 ^ 64) :
+    ∀ r : SRec, BookSem b heap (PanZk.Zkvm.TransparentDuplex.realSponge 12 0x1F) r → r.region = BitVec.ofNat 64 rid →
+      r.status = 0#64 → ClimbG heap tree st.rootPos r.arg0 r.arg1 r.carry := by
+  refine region_ind b heap _ rid s!"binpcs_climb{tree}" 1 6 (climbProg rid tree st {})
+    (fun src hs hid => (hsrc src hs hid).trans (climbSrc_eq _ _ _ _)) _ ?_
+  intro r _ _ hcl E hE1 hE2 _ _ hIH htri
+  let Hin : Prop := ∀ i < 2 + 6, E.w i = ([r.arg0, r.arg1] ++ r.carry).getD i 0#64
+  obtain ⟨_, _, _, ⟨hlane, hin⟩, -⟩ := htri (fun n _ => Ids (List.range 8) n ∧ Hin)
+    (fun _ _ _ => ClimbLane E rid tree st.rootPos ∧ Hin)
+    (tri_frame E (tri_climbProg E hE2 rid tree st) (fun _ _ => Hin) fun _ _ _ _ _ _ h => h)
+    fun hin => ⟨fun x hx => List.mem_range.mp hx, hin⟩
+  have hc := climb_step E rid tree st.rootPos htree hlane fun a0 a1 cs ⟨f, rep, hmem, hst0⟩ => by
+    have := hIH _ _ _ _ _ _ hmem rfl hst0
+    rw [hE1]; exact this
+  rw [hE1] at hc
+  have hcarry : [E.w 2, E.w 3, E.w 4, E.w 5, E.w 6, E.w 7] = r.carry := by
+    apply List.ext_getElem (by simp [hcl])
+    intro i h1 h2
+    have hi : i < 6 := by simpa using h1
+    have := hin (2 + i) (by omega)
+    rw [getD_append_ge _ _ _ _ (by simp), show 2 + i - [r.arg0, r.arg1].length = i by simp,
+      List.getD_eq_getElem?_getD, List.getElem?_eq_getElem h2, Option.getD_some] at this
+    rw [← this]
+    obtain rfl | rfl | rfl | rfl | rfl | rfl : i = 0 ∨ i = 1 ∨ i = 2 ∨ i = 3 ∨ i = 4 ∨ i = 5 := by omega
+    all_goals rfl
+  rw [hin 0 (by omega), hin 1 (by omega), hcarry] at hc
+  exact hc
+
+#assert_std_axioms climb_chain climb_close toNat_add_small climbQ_split qstep_merge qstep_single getLsbD0 climb_step climbQ_cons climbQ_snoc sibsOf_cons sibsOf_nil phi_cons phi_append log2_half shl2_ofNat
   idx3_ofNat ofNat4_succ
 
 end PanZk.Zkvm.TransparentOpeningClimb
