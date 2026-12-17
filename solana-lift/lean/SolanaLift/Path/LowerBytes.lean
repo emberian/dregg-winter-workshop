@@ -49,6 +49,22 @@ theorem Inputs.find_mem {ins : Inputs} {e : E} {i : Nat} (h : ins.find e = some 
   subst hp
   exact hm
 
+theorem Inputs.not_mem_of_find {ins : Inputs} {e : E} (h : ins.find e = none) :
+    e ∉ ins.map Prod.fst := by
+  unfold Inputs.find at h
+  rw [Option.map_eq_none_iff, List.find?_eq_none] at h
+  intro hm
+  obtain ⟨⟨e', i⟩, hm2, he⟩ := List.mem_map.mp hm
+  simp only at he
+  subst he
+  exact absurd (decide_eq_true rfl) (h _ hm2)
+
+theorem Inputs.find_of_mem {ins : Inputs} {e : E} (h : e ∈ ins.map Prod.fst) :
+    ∃ i, ins.find e = some i := by
+  cases hf : ins.find e with
+  | some i => exact ⟨i, rfl⟩
+  | none => exact absurd h (Inputs.not_mem_of_find hf)
+
 theorem InputsHold.find {w : Nat → BitVec 64} {ρ : Env} {ins : Inputs} (h : InputsHold w ρ ins)
     {e : E} {i : Nat} (hf : ins.find e = some i) : w i = (e.eval ρ).toBitVec :=
   h e i (Inputs.find_mem hf)
@@ -188,6 +204,26 @@ theorem bytesFrom_spec {ins : Inputs} : ∀ {o n : Nat} {is : List Nat}, bytesFr
       have := hk k (by omega)
       rw [show o + 1 + k = o + (k + 1) by omega] at this
       simpa using this
+
+/-- Every byte `o, …, o + n - 1` is among `keys`. -/
+def bytesHeld (keys : List E) (o n : Nat) : Bool :=
+  (List.range n).all fun k => decide (E.byte (o + k) ∈ keys)
+
+theorem bytesFrom_of_held {ins : Inputs} : ∀ {o n : Nat}, bytesHeld (ins.map Prod.fst) o n = true →
+    ∃ is, bytesFrom ins o n = some is
+  | _, 0, _ => ⟨[], rfl⟩
+  | o, n + 1, h => by
+    simp only [bytesHeld, List.all_eq_true, List.mem_range, decide_eq_true_eq] at h
+    obtain ⟨i, hi⟩ := Inputs.find_of_mem (h 0 (by omega))
+    obtain ⟨r, hr⟩ := bytesFrom_of_held (o := o + 1) (n := n) (by
+      simp only [bytesHeld, List.all_eq_true, List.mem_range, decide_eq_true_eq]
+      intro k hk
+      have := h (k + 1) (by omega)
+      rwa [show o + (k + 1) = o + 1 + k by omega] at this)
+    refine ⟨i :: r, ?_⟩
+    simp only [bytesFrom, Nat.add_zero] at hi ⊢
+    rw [hi, hr]
+    rfl
 
 /-- The parts of an input read: the bytes' held words, each a byte. -/
 def byteParts (is : List Nat) : List (SlabLin × Bool) := is.map fun i => (SlabLin.word i, true)

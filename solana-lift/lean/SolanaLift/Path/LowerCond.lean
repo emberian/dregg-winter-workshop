@@ -352,9 +352,9 @@ def compileCond (ver : Version) (ins : Inputs) : Cond → SlabM Unit
     let y' ← liftW w32 y
     jcc64W c x' y' t
 
-/-- The conditions `compileCond` lowers: both operands `Supported`. -/
-def CondSupported (ins : Inputs) : Cond → Bool
-  | .jcc _ _ a b _ => Supported ins a && Supported ins b
+/-- The conditions `compileCond` lowers when `keys` are held: both operands `Supported`. -/
+def CondSupported (keys : List E) : Cond → Bool
+  | .jcc _ _ a b _ => Supported keys a && Supported keys b
 
 theorem compileCond_noPub (ver : Version) (ins : Inputs) (c : Cond) : NoPub (compileCond ver ins c) := by
   cases c
@@ -365,7 +365,7 @@ theorem compileCond_noPub (ver : Version) (ins : Inputs) (c : Cond) : NoPub (com
 hold their expressions' values in `ρ` (`hins`, discharged by the path circuit from its input
 words) and `ρ` of version `ver` (`hver`). -/
 theorem compileCond_sound (w : Nat → BitVec 64) (ver : Version) (ρ : Env) (hver : ρ.ver = ver)
-    (ins : Inputs) (hins : InputsHold w ρ ins) (c : Cond) (hs : CondSupported ins c = true) :
+    (ins : Inputs) (hins : InputsHold w ρ ins) (c : Cond) (hs : CondSupported (ins.map Prod.fst) c = true) :
     SlabSound w (compileCond ver ins c) (fun _ => c.holds ρ) := by
   cases c with
   | jcc w32 jc a b t =>
