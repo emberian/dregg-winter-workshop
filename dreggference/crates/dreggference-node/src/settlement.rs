@@ -1038,9 +1038,11 @@ mod tests {
         let path = dir.join("state.drgspn");
         let _ = std::fs::remove_file(&path);
 
-        let keys = [CONTROLLER, PAYER, WORKER].map(|p| (p, keypair(p as u8)));
-        let mut genesis = SpinedGenesis::new(CHAIN_ID, CONTROLLER);
-        genesis.principals = keys.iter().map(|(p, (pk, _))| (*p, *pk)).collect();
+        // Each principal is the index its key names; the first controls the meta class.
+        let [controller, payer, worker] = [CONTROLLER, PAYER, WORKER].map(|p| keypair(p as u8));
+        let mut genesis = SpinedGenesis::new(CHAIN_ID, 0);
+        let ids = [&controller, &payer, &worker].map(|(pk, _)| genesis.enroll(*pk));
+        genesis.controller = ids[0];
         genesis.nft_depth = 6;
         genesis.tct_log2_capacity = 8;
         Spined::create(&path, &genesis).unwrap();
@@ -1052,7 +1054,8 @@ mod tests {
             let spined = Spined::open(&server_path).unwrap();
             let _ = spined.serve(&listener);
         });
-        (path, keys.map(|(p, (_, sk))| SpinedSettlementBackend::new(address, CHAIN_ID, p, sk)))
+        let backend = |id, (_, sk): ([u8; MLDSA44_PK_LEN], _)| SpinedSettlementBackend::new(address, CHAIN_ID, id, sk);
+        (path, [backend(ids[0], controller), backend(ids[1], payer), backend(ids[2], worker)])
     }
 
     /// What one metered stream did, in the backend's units.

@@ -41,16 +41,20 @@ const CHANNEL: [u8; 32] = [0xCA; 32];
 const PRICE: u64 = 7;
 
 fn daemon(path: &Path) -> [SpinedSettlementBackend; 3] {
-    let mut genesis = SpinedGenesis::new(DOMAIN, 10);
+    let mut genesis = SpinedGenesis::new(DOMAIN, 0);
     genesis.nft_depth = 6;
     genesis.tct_log2_capacity = 8;
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
-    let backends = [10, 1, 2].map(|id| {
-        let (pk, sk) = ml_dsa_keygen_from_seed(MlDsaLevel::MlDsa44, &[id as u8; 32]);
-        genesis.principals.push((id, pk.try_into().unwrap()));
+    // Each principal is the index its key names; the first controls the meta class.
+    let mut ids = Vec::new();
+    let backends = [10u8, 1, 2].map(|seed| {
+        let (pk, sk) = ml_dsa_keygen_from_seed(MlDsaLevel::MlDsa44, &[seed; 32]);
+        let id = genesis.enroll(pk.try_into().unwrap());
+        ids.push(id);
         SpinedSettlementBackend::new(address, DOMAIN, id, sk)
     });
+    genesis.controller = ids[0];
     if !path.exists() {
         Spined::create(path, &genesis).unwrap();
     }

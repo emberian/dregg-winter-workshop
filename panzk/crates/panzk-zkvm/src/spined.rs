@@ -34,8 +34,8 @@
 //! | `26`   | `QUERY_AGENT`: target, hole | optional [`AgentView`] |
 //!
 //! With `cap-fold`, `delegation::Deployment` opens a fixed-policy private
-//! node. It admits mutations 3 and 21, with the embedded Bushel signature
-//! domain. Ordinary genesis continues to use MLDSA44_AUTH_CONTEXT.
+//! node. It admits mutations 3 and 21. Every principal of either node tags
+//! under MLDSA44_AUTH_CONTEXT, over messages bound to the genesis chain id.
 //!
 //! A registered transition has an independent application tip. The daemon
 //! replays the next block from its public advice and its local tip, and
@@ -1019,9 +1019,8 @@ impl FloorChecker for SharedZkLeanFloors {
 /// The ordinary host returned by SpinedGenesis::build_host.
 pub type SpinedHost = LayerlessSpineHost<Mldsa44Keyring, SharedZkLeanFloors>;
 
-/// A deployment chooses exactly one signature domain, including for
-/// direct calls and oracle registrations. Never retry a failed signature
-/// in the other domain.
+/// The authenticator of an ordinary node, or of a delegated deployment, which also checks folded
+/// presentations. Both hold the genesis principals' keys and check the same tags.
 #[derive(Clone)]
 pub enum NodeAuthenticator {
     Ordinary(Mldsa44Keyring),
@@ -1050,6 +1049,14 @@ impl CallAuthenticator for NodeAuthenticator {
             Self::Delegated(auth) => auth.verify(principal, message, tag),
         }
     }
+
+    fn key_commit(&self, principal: PrincipalId) -> Option<dregg_authmesh::IdCommit> {
+        match self {
+            Self::Ordinary(keys) => keys.key_commit(principal),
+            #[cfg(feature = "cap-fold")]
+            Self::Delegated(auth) => auth.key_commit(principal),
+        }
+    }
 }
 
 pub type DaemonHost = LayerlessSpineHost<NodeAuthenticator, SharedZkLeanFloors>;
@@ -1075,9 +1082,11 @@ pub struct SpinedGenesis {
     pub meta_floor_spec: Digest50,
     pub meta_layout: Digest50,
     pub anchor_domain: OrderingDomain,
-    /// Enrolled principals and their ML-DSA-44 verifying keys. The genesis frame is the complete
-    /// persistent authenticator registry; it contains no signing or symmetric key material.
-    pub principals: Vec<(PrincipalId, [u8; MLDSA44_PK_LEN])>,
+    /// The ML-DSA-44 verifying keys of the enrolled principals. Each key is the principal its
+    /// bytes name ([`dregg_authmesh::PrincipalGenesis::of_key`], [`SpinedGenesis::enroll`]); no
+    /// index is chosen. The genesis frame is the complete persistent authenticator registry; it
+    /// contains no signing or symmetric key material.
+    pub principals: Vec<[u8; MLDSA44_PK_LEN]>,
     /// `ZLFACE` interfaces whose floors class registrations and upgrades are checked against.
     pub zklean_faces: Vec<String>,
     /// Workers bonded at era zero and eligible from the first checkpoint.
@@ -1143,6 +1152,15 @@ impl SpinedGenesis {
         }
     }
 
+    /// Enroll `key` as the principal its bytes name, and say which that is. A key already
+    /// enrolled is not listed twice.
+    pub fn enroll(&mut self, key: [u8; MLDSA44_PK_LEN]) -> PrincipalId {
+        if !self.principals.contains(&key) {
+            self.principals.push(key);
+        }
+        dregg_authmesh::PrincipalGenesis::of_key(&key).id()
+    }
+
     pub fn spine_params(&self) -> SpineParams {
         SpineParams {
             native_asset: self.native_asset,
@@ -1171,8 +1189,7 @@ impl SpinedGenesis {
         out.extend_from_slice(&self.meta_layout);
         put_domain(&mut out, &self.anchor_domain);
         put_u32(&mut out, self.principals.len() as u32);
-        for (p, key) in &self.principals {
-            put_u64(&mut out, *p);
+        for key in &self.principals {
             out.extend_from_slice(key);
         }
         put_u32(&mut out, self.zklean_faces.len() as u32);
@@ -1227,10 +1244,10 @@ impl SpinedGenesis {
         let meta_floor_spec = d.arr()?;
         let meta_layout = d.arr()?;
         let anchor_domain = get_domain(&mut d)?;
-        let n = d.count(8 + MLDSA44_PK_LEN)?;
+        let n = d.count(MLDSA44_PK_LEN)?;
         let mut principals = Vec::with_capacity(n);
         for _ in 0..n {
-            principals.push((d.u64()?, d.arr()?));
+            principals.push(d.arr()?);
         }
         let n = d.count(4)?;
         let mut zklean_faces = Vec::with_capacity(n);
@@ -1298,8 +1315,10 @@ impl SpinedGenesis {
             return Err(SpinedError::Genesis("chain_id is zero: it names no deployment".into()));
         }
         let mut keyring = Mldsa44Keyring::new();
-        for (p, key) in &self.principals {
-            keyring.enroll(*p, *key);
+        for key in &self.principals {
+            keyring
+                .enroll_key(*key)
+                .ok_or_else(|| SpinedError::Genesis("two principal keys name one index".into()))?;
         }
         let mut floors = ZkLeanFloorChecker::new();
         for face in &self.zklean_faces {
@@ -2886,8 +2905,10 @@ mod tests {
         let (controller_pk, controller_sk) = pq_principal(10);
         let (payer_pk, payer_sk) = pq_principal(1);
         let (payee_pk, _) = pq_principal(2);
-        let mut genesis = SpinedGenesis::new([0x51; 32], 10);
-        genesis.principals = vec![(10, controller_pk), (1, payer_pk), (2, payee_pk)];
+        let mut genesis = SpinedGenesis::new([0x51; 32], 0);
+        genesis.controller = genesis.enroll(controller_pk);
+        let payer = genesis.enroll(payer_pk);
+        genesis.enroll(payee_pk);
         genesis.nft_depth = 6;
         genesis.tct_log2_capacity = 8;
         assert_eq!(SpinedGenesis::from_bytes(&genesis.to_bytes()).unwrap(), genesis);
@@ -2912,20 +2933,20 @@ mod tests {
 
         // An accepted vault mutation proves the full signing, framing, verification, journaling
         // and response path, not just the authenticator in isolation.
-        let credit = VaultOp::Credit { account: principal_account(1), amount: 7 };
-        let credit_message = SignedVaultOp::message_of(10, 0, &credit);
+        let credit = VaultOp::Credit { account: principal_account(payer), amount: 7 };
+        let credit_message = SignedVaultOp::message_of(genesis.controller, 0, &credit);
         let signed_credit = SignedVaultOp {
-            principal: 10,
+            principal: genesis.controller,
             seq: 0,
             op: credit,
             tag: pq_sign(&controller_sk, &genesis.chain_id, &credit_message),
         };
         assert_eq!(client.vault_op(&signed_credit).unwrap(), VaultOutcome::Credited);
-        assert_eq!(client.query_vault_balance(&principal_account(1)).unwrap(), 7);
+        assert_eq!(client.query_vault_balance(&principal_account(payer)).unwrap(), 7);
 
         // No bushel 7 is registered, so a validly signed call reaches the host and is refused as
         // an unknown target rather than as a bad signature.
-        let mut open = open_call(1);
+        let mut open = open_call(payer);
         let bare_tag = ml_dsa_sign_deterministic(&payer_sk, &open.message(), MLDSA44_AUTH_CONTEXT).unwrap();
         open.tag = pq_sign(&payer_sk, &genesis.chain_id, &open.message());
         assert_ne!(open.tag, bare_tag, "the daemon's principals sign for its chain");
@@ -2966,7 +2987,7 @@ mod tests {
         drop(reopened);
         let reopened = Spined::open(&path).unwrap();
         assert_eq!(state_view(&reopened.host()), after);
-        assert_eq!(reopened.host().bushel_host().pay_vaults().balance(&principal_account(1)), 7);
+        assert_eq!(reopened.host().bushel_host().pay_vaults().balance(&principal_account(payer)), 7);
 
         // The tag chain commits to the history: the head survives a reopen, a damaged frame
         // before the last fails the open, and a last frame whose tag does not match is cut off.
@@ -3043,7 +3064,7 @@ mod tests {
 
         let (payer_pk, payer_sk) = pq_principal(1);
         let mut genesis = SpinedGenesis::new([0x52; 32], 10);
-        genesis.principals = vec![(1, payer_pk)];
+        let payer = genesis.enroll(payer_pk);
         genesis.nft_depth = 6;
         genesis.tct_log2_capacity = 8;
         Spined::create(&path, &genesis).unwrap();
@@ -3071,7 +3092,7 @@ mod tests {
 
         let started = std::time::Instant::now();
         assert_eq!(client.query_state().unwrap().bushel_log_len, 0);
-        let mut open = open_call(1);
+        let mut open = open_call(payer);
         open.tag = pq_sign(&payer_sk, &genesis.chain_id, &open.message());
         let outcome = client.submit_turn(&open).unwrap();
         assert_eq!(
@@ -3096,8 +3117,9 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(snapshot::path_for(&path));
         let (payer_pk, payer_sk) = pq_principal(1);
-        let mut genesis = SpinedGenesis::new([0x60; 32], 1);
-        genesis.principals = vec![(1, payer_pk)];
+        let mut genesis = SpinedGenesis::new([0x60; 32], 0);
+        let payer = genesis.enroll(payer_pk);
+        genesis.controller = payer;
         genesis.nft_depth = 6;
         genesis.tct_log2_capacity = 8;
         Spined::create(&path, &genesis).unwrap();
@@ -3110,7 +3132,7 @@ mod tests {
             condvar: Condvar::new(),
         });
         spined.install_apply_gate(gate.clone());
-        let mut call = open_call(1);
+        let mut call = open_call(payer);
         call.tag = pq_sign(&payer_sk, &genesis.chain_id, &call.message());
         let mut request = vec![OP_SUBMIT_TURN];
         request.extend_from_slice(&encode_signed_call(&call).unwrap());
@@ -3143,15 +3165,16 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(snapshot::path_for(&path));
         let (controller_pk, controller_sk) = pq_principal(1);
-        let mut genesis = SpinedGenesis::new([0x61; 32], 1);
-        genesis.principals = vec![(1, controller_pk)];
+        let mut genesis = SpinedGenesis::new([0x61; 32], 0);
+        let controller = genesis.enroll(controller_pk);
+        genesis.controller = controller;
         genesis.nft_depth = 6;
         genesis.tct_log2_capacity = 8;
         Spined::create(&path, &genesis).unwrap();
         let spined = Spined::open_with_snapshot_every(&path, 0).unwrap();
         let before = std::fs::read(&path).unwrap();
         let head = spined.journal_head();
-        let request = vault_credit_request(&controller_sk, &genesis.chain_id, 1, 0, 7);
+        let request = vault_credit_request(&controller_sk, &genesis.chain_id, controller, 0, 7);
 
         spined.panic_next_apply();
         assert!(spined.handle(&request).is_err());
@@ -3163,7 +3186,7 @@ mod tests {
         let reopened = Spined::open_with_snapshot_every(&path, 0).unwrap();
         assert_eq!(reopened.replayed_frames(), 0);
         assert_eq!(reopened.journal_head(), head);
-        assert_eq!(reopened.host().bushel_host().pay_vaults().balance(&principal_account(1)), 0);
+        assert_eq!(reopened.host().bushel_host().pay_vaults().balance(&principal_account(controller)), 0);
         drop(reopened);
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -3177,18 +3200,19 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(&snapshot_path);
         let (controller_pk, controller_sk) = pq_principal(1);
-        let mut genesis = SpinedGenesis::new([0x62; 32], 1);
-        genesis.principals = vec![(1, controller_pk)];
+        let mut genesis = SpinedGenesis::new([0x62; 32], 0);
+        let controller = genesis.enroll(controller_pk);
+        genesis.controller = controller;
         genesis.nft_depth = 6;
         genesis.tct_log2_capacity = 8;
         Spined::create(&path, &genesis).unwrap();
         let spined = Spined::open_with_snapshot_every(&path, 2).unwrap();
         for (seq, amount) in [(0, 5), (1, 7)] {
-            let request = vault_credit_request(&controller_sk, &genesis.chain_id, 1, seq, amount);
+            let request = vault_credit_request(&controller_sk, &genesis.chain_id, controller, seq, amount);
             assert_eq!(spined.handle(&request).unwrap()[0], STATUS_OK);
         }
         assert_eq!(&std::fs::read(&snapshot_path).unwrap()[..8], SNAPSHOT_MAGIC);
-        let request = vault_credit_request(&controller_sk, &genesis.chain_id, 1, 2, 11);
+        let request = vault_credit_request(&controller_sk, &genesis.chain_id, controller, 2, 11);
         assert_eq!(spined.handle(&request).unwrap()[0], STATUS_OK);
         let expected_view = state_view(&spined.host());
         let expected_head = spined.journal_head();
@@ -3202,7 +3226,7 @@ mod tests {
         assert_eq!(reopened.replayed_frames(), 1);
         assert_eq!(state_view(&reopened.host()), expected_view);
         assert_eq!(reopened.journal_head(), expected_head);
-        assert_eq!(reopened.host().bushel_host().pay_vaults().balance(&principal_account(1)), 23);
+        assert_eq!(reopened.host().bushel_host().pay_vaults().balance(&principal_account(controller)), 23);
         reopened.checkpoint().unwrap();
         drop(reopened);
 
@@ -3217,7 +3241,7 @@ mod tests {
         Spined::create(&other_path, &genesis).unwrap();
         let other = Spined::open_with_snapshot_every(&other_path, 0).unwrap();
         for (seq, amount) in [(0, 6), (1, 7), (2, 11)] {
-            let request = vault_credit_request(&controller_sk, &genesis.chain_id, 1, seq, amount);
+            let request = vault_credit_request(&controller_sk, &genesis.chain_id, controller, seq, amount);
             assert_eq!(other.handle(&request).unwrap()[0], STATUS_OK);
         }
         other.checkpoint().unwrap();

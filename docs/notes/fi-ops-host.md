@@ -96,11 +96,12 @@ The [native buyer](paid-inference-cli.md) embeds its own Lair controller.
 **Persistent Bushel and Spine.** The [binary](../../panzk/crates/panzk-zkvm/src/bin/panzk-spined.rs)
 serves framed TCP. For an isolated new deployment use a fresh private state
 path, a dedicated 32-byte chain ID in hex and the controller's public
-ML-DSA-44 key. Enroll additional participants at genesis. Reopen the same
-state file on restart with one writer.
+ML-DSA-44 key. Enroll additional participants at genesis with `--principal
+KEY`; each principal's index is the one its key names, and `init` prints it.
+Reopen the same state file on restart with one writer.
 
 ```sh
-panzk-spined init --state-file "$journal" --chain-id "$chain_hex" --controller 10 --principal "10:$controller_public_key_file"
+panzk-spined init --state-file "$journal" --chain-id "$chain_hex" --controller "$controller_public_key_file"
 panzk-spined --listen 127.0.0.1:47924 --state-file "$journal" --snapshot-every 256
 ```
 

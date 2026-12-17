@@ -66,8 +66,11 @@ fn deployment(bytes: &[u8], initial: Digest50) -> Deployment {
     let mut r = WireReader::new(bytes).unwrap();
     let [issuer, admin, payer, payee]: [[u8; 1312]; 4] =
         std::array::from_fn(|_| r.blob(1312).unwrap().try_into().unwrap());
-    let mut genesis = SpinedGenesis::new(crate::bushel_host::DEFAULT_LOCAL_HOST_ID, ADMIN);
-    genesis.principals = vec![(ADMIN, admin), (PAYER, payer), (PAYEE, payee)];
+    let mut genesis = SpinedGenesis::new(crate::bushel_host::DEFAULT_LOCAL_HOST_ID, 0);
+    let admin_id = genesis.enroll(admin);
+    genesis.controller = admin_id;
+    let owner = genesis.enroll(payer);
+    genesis.enroll(payee);
     genesis.nft_depth = 6;
     genesis.tct_log2_capacity = 8;
     let holder = PqVerifierKey::mldsa44(payer.to_vec()).unwrap().party_id();
@@ -77,10 +80,10 @@ fn deployment(bytes: &[u8], initial: Digest50) -> Deployment {
     let seats = r.u8().unwrap();
     let seat_pins = (0..seats).map(|_| r.arr().unwrap()).collect();
     let condition = ThirdPartyCaveat {
-        verifier: ADMIN,
+        verifier: admin_id,
         caveat_id: 191,
     };
-    let terms = quote_terms(ADMIN, condition.caveat_id, seat_pins, Some(quote_template()));
+    let terms = quote_terms(admin_id, condition.caveat_id, seat_pins, Some(quote_template()));
     let registration = r.blob(4096).unwrap().to_vec();
     r.end().unwrap();
     Deployment {
@@ -89,7 +92,7 @@ fn deployment(bytes: &[u8], initial: Digest50) -> Deployment {
         registry,
         credentials,
         min_epoch: 7,
-        owner: PAYER,
+        owner,
         root,
         object: (TAB_BUSHEL, 1),
         profile: BinZkProfile::Everyday80,
@@ -101,20 +104,21 @@ fn deployment(bytes: &[u8], initial: Digest50) -> Deployment {
 
 fn base(bytes: &[u8]) -> BushelHost<ZkUniformBlindVcAuthenticator, AnyFloor> {
     let d = deployment(bytes, [0; 50]);
+    let (admin, owner) = (d.genesis.controller, d.owner);
     let profile = d.profile;
     let issuer = PqVerifierKey::mldsa44(d.issuer.to_vec()).unwrap();
     let mut auth = ZkUniformBlindVcAuthenticator::new(issuer, d.registry, profile).unwrap();
     auth.pin_issuer_snapshot(d.credentials, d.min_epoch);
-    for (id, key) in d.genesis.principals {
-        auth.enroll(id, PqVerifierKey::mldsa44(key.to_vec()).unwrap())
+    for key in d.genesis.principals {
+        auth.enroll(PqVerifierKey::mldsa44(key.to_vec()).unwrap())
             .unwrap();
     }
-    auth.pin_root(PAYER, &d.root, GrantScope::Object(TAB_BUSHEL, 1))
+    auth.pin_root(owner, &d.root, GrantScope::Object(TAB_BUSHEL, 1))
         .unwrap();
     let mut base = BushelHost::new(
         auth,
         AnyFloor,
-        class(),
+        class_of(admin),
         AnchorView {
             root_era: 0,
             now_era: 0,
@@ -123,13 +127,13 @@ fn base(bytes: &[u8]) -> BushelHost<ZkUniformBlindVcAuthenticator, AnyFloor> {
     .with_zk_profile(profile);
     assert!(base.bind_pay_vaults(*base.host_id()));
     let condition = ThirdPartyCaveat {
-        verifier: ADMIN,
+        verifier: admin,
         caveat_id: 191,
     };
     let digest = d.terms.digest();
     base.register_pqtlsn_oracle_caveat(d.terms, &d.registration)
         .unwrap();
-    base.require_delegated_oracle(PAYER, (TAB_BUSHEL, 1), condition, &digest)
+    base.require_delegated_oracle(owner, (TAB_BUSHEL, 1), condition, &digest)
         .unwrap();
     base
 }
@@ -154,7 +158,7 @@ fn consume() {
 
     let mut host = BushelHost::restore_checkpoint(&configured, before, &latest).unwrap();
     assert_eq!(host.snapshot_bytes().unwrap(), before);
-    assert_eq!(host.discharge_consumed(ADMIN, 73), replay);
+    assert_eq!(host.discharge_consumed(uid(ADMIN), 73), replay);
     let call = decode_folded_call(packet).unwrap();
     assert_eq!(encode_folded_call(&call).unwrap(), packet);
     if !replay {
@@ -167,7 +171,7 @@ fn consume() {
             fresh.submit(&call).unwrap().refusal(),
             Some(Refusal::Auth(AuthFailure::BadAuthorityProof))
         );
-        assert!(!fresh.discharge_consumed(ADMIN, 73));
+        assert!(!fresh.discharge_consumed(uid(ADMIN), 73));
         assert_eq!(fresh.tab(TAB_BUSHEL, 1).unwrap().settled, 0);
     }
     let result = host.submit(&call).unwrap();
@@ -179,7 +183,7 @@ fn consume() {
     } else {
         assert!(result.accepted().is_some());
     }
-    assert!(host.discharge_consumed(ADMIN, 73));
+    assert!(host.discharge_consumed(uid(ADMIN), 73));
     assert_eq!(host.tab(TAB_BUSHEL, 1).unwrap().settled, 350);
     assert_eq!(host.export_checkpoint().unwrap().1, expected);
     println!("{RESULT}");
@@ -283,7 +287,7 @@ pub(super) fn durable(
         current.answer.as_ref().unwrap().receipt
     );
     let interrupted = audit.tab_position().unwrap();
-    assert_eq!(interrupted.spent, [(ADMIN, 73)]);
+    assert_eq!(interrupted.spent, [(uid(ADMIN), 73)]);
     assert_eq!(interrupted.sequence, 2);
     assert!(
         d.open(&copy, &before.0, &head, |_, _| unreachable!())
@@ -319,22 +323,22 @@ fn participant() {
         let recovered = audit.answer.as_ref().unwrap();
         assert_eq!(
             (recovered.owner, recovered.delegate, recovered.object),
-            (PAYER, PAYEE, (TAB_BUSHEL, 1))
+            (uid(PAYER), uid(PAYEE), (TAB_BUSHEL, 1))
         );
         let st = &recovered.statement;
         assert_eq!(
             (st.eff_ops, st.eff_offset, st.eff_budget, st.eff_expiry),
             (SETTLE, 0, 500, 900)
         );
-        assert_eq!(recovered.approvals, [(ADMIN, 73)]);
+        assert_eq!(recovered.approvals, [(uid(ADMIN), 73)]);
         let answer = &recovered.receipt;
         assert_eq!(answer.index, first);
         let bushel = audit.host().bushel_host();
-        assert!(bushel.verify_log() && bushel.discharge_consumed(ADMIN, 73));
+        assert!(bushel.verify_log() && bushel.discharge_consumed(uid(ADMIN), 73));
         assert_eq!(bushel.tab(TAB_BUSHEL, 1).unwrap().settled, 350);
         assert_eq!(bushel.log().len() as u64, first + 3);
         let position = audit.tab_position().unwrap();
-        assert_eq!(position.spent, [(ADMIN, 73)]);
+        assert_eq!(position.spent, [(uid(ADMIN), 73)]);
         assert_eq!(
             (
                 position.sequence,
@@ -406,7 +410,7 @@ fn participant() {
             }
             "retry" => {
                 let call = decode_folded_call(r.blob(MAX_WIRE_BYTES).unwrap()).unwrap();
-                assert!(node.host().bushel_host().discharge_consumed(ADMIN, 73));
+                assert!(node.host().bushel_host().discharge_consumed(uid(ADMIN), 73));
                 let repeat = client.submit_folded(&call).unwrap();
                 assert_eq!(
                     repeat.verdict,
@@ -426,8 +430,8 @@ fn participant() {
             }
             "owner" => {
                 let mut roll = SignedCall {
-                    caller: PAYER,
-                    root: PAYER,
+                    caller: uid(PAYER),
+                    root: uid(PAYER),
                     authority: CallAuthority::Chain(vec![]),
                     evidence: CallEvidence::default(),
                     bushel_id: TAB_BUSHEL,
@@ -438,7 +442,7 @@ fn participant() {
                 };
                 let msg = node.host().bushel_host().signing_message(&roll.message());
                 // The delegate's own signature cannot stand for the owner.
-                let mut delegate = TabSigner::mldsa44([PAYEE as u8 + 10; 32]);
+                let mut delegate = uniform_signer(PAYEE);
                 roll.tag = ZkCapFoldAuthenticator::tag(&mut delegate, &msg).unwrap();
                 assert_eq!(
                     client.submit_turn(&roll).unwrap().verdict,
@@ -446,7 +450,7 @@ fn participant() {
                         code: Refusal::Auth(AuthFailure::BadCallTag).code()
                     }
                 );
-                let mut signer = TabSigner::mldsa44([PAYER as u8 + 10; 32]);
+                let mut signer = uniform_signer(PAYER);
                 roll.tag = ZkCapFoldAuthenticator::tag(&mut signer, &msg).unwrap();
                 let outcome = client.submit_turn(&roll).unwrap();
                 assert!(outcome.accepted(), "{outcome:?}");

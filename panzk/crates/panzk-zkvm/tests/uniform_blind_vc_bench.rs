@@ -15,7 +15,7 @@ use panzk_zkvm::uniform_blind_vc::{
     UniformBlindVcCircuit, UniformBlindVcError, UniformBlindVcPresentation, UniformBlindVcWitness, UniformBusLink,
     UniformCapRecord, UniformCapRegistry, issuer_pk_digest, vc_attr_leaf,
 };
-use qsag_cred::tab::TabSigner;
+use qsag_cred::tab::{PqVerifierKey, TabSigner};
 
 const OPS_ALL: u64 = 0b1111;
 const OPS_SETTLE: u64 = 0b0011;
@@ -208,28 +208,37 @@ fn uniform_blind_vc_e2e_teeth_bushel_host_and_benchmarks() {
     const TAB_BUSHEL: BushelId = 7;
     const SETTLE: u64 = 1 << TAB_SETTLE_BIT;
 
-    let mut signers: BTreeMap<PrincipalId, TabSigner> =
-        [ADMIN, PAYER, MID_P, PAYEE].into_iter().map(|p| (p, TabSigner::mldsa44([p as u8 + 10; 32]))).collect();
-    let bh_root = UniformCapRecord::root(signers[&PAYER].party_id(), 0, 1_000, 1_000, u64::MAX, [1, 2]);
+    // Each principal is the index its key names.
+    let id_of = |s: &TabSigner| {
+        let PqVerifierKey::MlDsa44 { public_key } = s.verifier_key() else { unreachable!("an ML-DSA-44 signer") };
+        dregg_authmesh::PrincipalGenesis::of_key(&public_key).id()
+    };
+    let mut signers: BTreeMap<PrincipalId, TabSigner> = [ADMIN, PAYER, MID_P, PAYEE]
+        .into_iter()
+        .map(|p| TabSigner::mldsa44([p as u8 + 10; 32]))
+        .map(|s| (id_of(&s), s))
+        .collect();
+    let [admin, payer, mid_p, payee] = [ADMIN, PAYER, MID_P, PAYEE].map(|p| id_of(&TabSigner::mldsa44([p as u8 + 10; 32])));
+    let bh_root = UniformCapRecord::root(signers[&payer].party_id(), 0, 1_000, 1_000, u64::MAX, [1, 2]);
     let mut bh_reg = UniformCapRegistry::new();
     bh_reg.add_root(bh_root);
-    let bh_mid = UniformCapRecord::child_of(&bh_root, signers[&MID_P].party_id(), 0, 800, 900, SETTLE | 0b110, [3, 4]);
-    let bh_leaf = UniformCapRecord::child_of(&bh_mid, signers[&PAYEE].party_id(), 0, 500, 900, SETTLE, [5, 6]);
-    for (grantor, parent, child) in [(PAYER, bh_root, bh_mid), (MID_P, bh_mid, bh_leaf)] {
+    let bh_mid = UniformCapRecord::child_of(&bh_root, signers[&mid_p].party_id(), 0, 800, 900, SETTLE | 0b110, [3, 4]);
+    let bh_leaf = UniformCapRecord::child_of(&bh_mid, signers[&payee].party_id(), 0, 500, 900, SETTLE, [5, 6]);
+    for (grantor, parent, child) in [(payer, bh_root, bh_mid), (mid_p, bh_mid, bh_leaf)] {
         let s = signers.get_mut(&grantor).unwrap();
         let sig = UniformCapRegistry::sign_grant(s, &child).unwrap();
         bh_reg.admit(&parent, &child, &s.verifier_key(), &sig).unwrap();
     }
     let mut auth = ZkUniformBlindVcAuthenticator::new(issuer_vk, bh_reg.root(), BinZkProfile::Standard128).unwrap();
     auth.pin_issuer_snapshot(cred_root, issuer_epoch);
-    for (p, s) in &signers {
-        auth.enroll(*p, s.verifier_key()).unwrap();
+    for s in signers.values() {
+        auth.enroll(s.verifier_key()).unwrap();
     }
-    auth.pin_root(PAYER, &bh_root, panzk_zkvm::bushel_host::GrantScope::Object(TAB_BUSHEL, 1)).unwrap();
+    auth.pin_root(payer, &bh_root, panzk_zkvm::bushel_host::GrantScope::Object(TAB_BUSHEL, 1)).unwrap();
     let genesis = MetaState {
         vk: table_digest(&[]),
         floor_spec: [3u8; 50],
-        controller: ADMIN,
+        controller: admin,
         default_domain: Some(OrderingDomain::LocalPeer),
         min_conservation_grade: panzk_zkvm::bushel_host::CertGrade::ImmediateZk,
         transfer_hook: None,
@@ -261,15 +270,15 @@ fn uniform_blind_vc_e2e_teeth_bushel_host_and_benchmarks() {
         c.tag = ZkCapFoldAuthenticator::tag(signers.get_mut(&caller).unwrap(), &msg).unwrap();
         c
     };
-    let reg_call = make_own(&host, &mut signers, ADMIN, (META_BUSHEL_ID, TAB_BUSHEL), 0, HostOp::Register { genesis, cert: vec![3u8; 50] });
+    let reg_call = make_own(&host, &mut signers, admin, (META_BUSHEL_ID, TAB_BUSHEL), 0, HostOp::Register { genesis, cert: vec![3u8; 50] });
     assert!(host.register_bushel(&reg_call).unwrap().accepted().is_some());
-    let params = TabParams { asset: TAB_BUSHEL, budget: 1000, grace: 10, expiry: 100, payer: PAYER, payee: PAYEE };
-    let open = make_own(&host, &mut signers, PAYER, (TAB_BUSHEL, 1), 0, HostOp::OpenTab(params));
+    let params = TabParams { asset: TAB_BUSHEL, budget: 1000, grace: 10, expiry: 100, payer, payee };
+    let open = make_own(&host, &mut signers, payer, (TAB_BUSHEL, 1), 0, HostOp::OpenTab(params));
     assert!(host.submit(&open).unwrap().accepted().is_some());
 
     let draft = SignedCall {
-        caller: PAYEE,
-        root: PAYER,
+        caller: payee,
+        root: payer,
         authority: CallAuthority::<()>::Folded(()),
         evidence: CallEvidence::default(),
         bushel_id: TAB_BUSHEL,
@@ -297,10 +306,10 @@ fn uniform_blind_vc_e2e_teeth_bushel_host_and_benchmarks() {
         bus_link: Some(UniformBusLink { bus_schema: 0xB005, bus_salt: [0xAB; 32] }),
     };
     let pres = circuit
-        .present(&bh_wit, &bh_reg, attestation, signers.get_mut(&PAYEE).unwrap(), &msg, BinZkProfile::Standard128, [0x42; 32])
+        .present(&bh_wit, &bh_reg, attestation, signers.get_mut(&payee).unwrap(), &msg, BinZkProfile::Standard128, [0x42; 32])
         .unwrap();
     let mut call = draft.with_authority(CallAuthority::Folded(pres));
-    call.tag = ZkCapFoldAuthenticator::tag(signers.get_mut(&PAYEE).unwrap(), &msg).unwrap();
+    call.tag = ZkCapFoldAuthenticator::tag(signers.get_mut(&payee).unwrap(), &msg).unwrap();
     assert!(host.submit(&call).unwrap().accepted().is_some());
     assert_eq!(host.tab(TAB_BUSHEL, 1).unwrap().settled, 350);
     assert!(host.verify_log());

@@ -481,12 +481,11 @@ The capability record has no object field. `ZkUniformBlindVcAuthenticator` pins 
   (102pt, 1fr, 1fr),
   [*Admission*], [*Ordinary spined*], [*Delegated spined*],
   [Selection], [Ordinary genesis and command-line loader], [Rust `delegation::Deployment` with `cap-fold` and a `DRGDELG1` genesis],
-  [ML-DSA context], [`panzk-spined/auth/v1`], [`bushel.authmesh.pq-call/v1` on the Bushel call digest],
   [Calls], [Clear links and slots], [Bushel turns including folded submission with opcode 21],
   [Recovery], [Compatible snapshot and journal tail, or full replay], [Authenticated initial handoff and full tagged journal replay],
 )
 
-Both use the chain ID as the Bushel host ID. The host binds the message to that ID before checking a signature. Each deployment selects one signature context for all its tags, including direct calls and oracle registration. The ordinary loader refuses the delegated genesis. A failed signature never gets a second try in another context.
+Both use the chain ID as the Bushel host ID. The host binds the message to that ID before checking a signature. Both check every tag the same way as `Mldsa44Keyring`: an ML-DSA-44 signature under the context `panzk-spined/auth/v1` over the bound message, whether it is on a direct call, a folded call or an oracle registration. Each principal is the index its key names. The ordinary loader refuses the delegated genesis.
 
 + *Before disconnecting*, retain the deployment independently of the packet. It fixes the chain and principals, issuer snapshot and minimum epoch, registry, root grant and object, signed PQTLSN terms and initial checkpoint digest. On open, install the signed declaration and mandatory requirement before restoring the private checkpoint. A policy-bearing V3 checkpoint commits to the policy and preserves spent approval keys. Its digest alone cannot rebuild the terms.
 + *Before sending*, save `delegation::request_id`. This 50-byte locator commits to the exact signed packet. Reproving can change it. It confers no access. The delegate can submit a prepared packet while the issuer, manager, owner and notary are offline.

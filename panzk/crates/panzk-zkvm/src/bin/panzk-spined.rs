@@ -2,7 +2,7 @@
 //! ([`panzk_zkvm::spined`]).
 //!
 //! ```text
-//! panzk-spined init --state-file PATH --chain-id HEX64 --controller ID [--principal ID:MLDSA44_PK_HEX_OR_FILE]...
+//! panzk-spined init --state-file PATH --chain-id HEX64 --controller MLDSA44_PK_HEX_OR_FILE [--principal MLDSA44_PK_HEX_OR_FILE]...
 //! panzk-spined --listen ADDR --state-file PATH
 //! ```
 
@@ -15,17 +15,19 @@ use dreggference_wire::mldsa44::MLDSA44_PK_LEN;
 use panzk_zkvm::spined::{SpineRpcClient, Spined, SpinedGenesis, TransitionRegistration};
 
 const USAGE: &str = "\
-panzk-spined init --state-file PATH --chain-id HEX64 --controller ID
-                  [--principal ID:MLDSA44_PK_HEX_OR_FILE]... [--zklean-face FILE]...
+panzk-spined init --state-file PATH --chain-id HEX64 --controller MLDSA44_PK_HEX_OR_FILE
+                  [--principal MLDSA44_PK_HEX_OR_FILE]... [--zklean-face FILE]...
                   [--weight-registry-root HEX64] [--meta-floor-spec HEX100] [--meta-layout HEX100]
                   [--native-asset N] [--era-len N] [--nft-depth N] [--tct-log2-capacity N]
                   [--initial-target N] [--genesis-time-ms N] [--min-bond N]
                   [--transition-wprg FILE --transition-lanes N --transition-initial a,b,...
                    [--transition-advice i,j,...]]
     Write a new state file holding the genesis. An existing file is never overwritten.
-    --principal enrolls a principal with its 1,312-byte ML-DSA-44 verifying key, as 2,624 hex
-    digits or a file containing raw bytes or hex; --zklean-face adds the floor of a ZLFACE
-    interface that class registrations are checked against.
+    --principal enrolls a principal by its 1,312-byte ML-DSA-44 verifying key, as 2,624 hex
+    digits or a file containing raw bytes or hex; its index is the one the key's bytes name, and
+    init prints it. --controller enrolls the controller of the meta class the same way.
+    --zklean-face adds the floor of a ZLFACE interface that class registrations are checked
+    against.
     Register a Lean word program as a recursive cycle with N applications per block, its
     initial state as unsigned decimal words and optional advice word indices, which each
     application publishes, in the order supplied by each lane.
@@ -69,17 +71,17 @@ fn hex<const N: usize>(s: &str, flag: &str) -> Result<[u8; N], String> {
     Ok(out)
 }
 
-fn principal_public_key(spec: &str) -> Result<[u8; MLDSA44_PK_LEN], String> {
+fn principal_public_key(spec: &str, flag: &str) -> Result<[u8; MLDSA44_PK_LEN], String> {
     if spec.len() == 2 * MLDSA44_PK_LEN && spec.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return hex(spec, "--principal");
+        return hex(spec, flag);
     }
-    let bytes = std::fs::read(spec).map_err(|e| format!("--principal key file {spec}: {e}"))?;
+    let bytes = std::fs::read(spec).map_err(|e| format!("{flag} key file {spec}: {e}"))?;
     if bytes.len() == MLDSA44_PK_LEN {
         return Ok(bytes.try_into().expect("MLDSA44_PK_LEN bytes"));
     }
     let encoded = std::str::from_utf8(&bytes)
-        .map_err(|_| "--principal file wants 1,312 raw bytes or 2,624 hex digits".to_string())?;
-    hex(encoded.trim(), "--principal file")
+        .map_err(|_| format!("{flag} file wants 1,312 raw bytes or 2,624 hex digits"))?;
+    hex(encoded.trim(), &format!("{flag} file"))
 }
 
 fn init(mut args: impl Iterator<Item = String>) -> Result<(), String> {
@@ -95,7 +97,9 @@ fn init(mut args: impl Iterator<Item = String>) -> Result<(), String> {
         match flag.as_str() {
             "--state-file" => state_file = Some(PathBuf::from(value(&mut args, &flag)?)),
             "--chain-id" => chain_id = Some(hex(&value(&mut args, &flag)?, &flag)?),
-            "--controller" => controller = Some(number(&mut args, &flag)?),
+            "--controller" => {
+                controller = Some(genesis.enroll(principal_public_key(&value(&mut args, &flag)?, &flag)?));
+            }
             "--transition-wprg" => program = Some(value(&mut args, &flag)?),
             "--transition-lanes" => lanes = Some(number(&mut args, &flag)?),
             "--transition-initial" => initial = Some(state_words(&value(&mut args, &flag)?, &flag)?),
@@ -105,10 +109,7 @@ fn init(mut args: impl Iterator<Item = String>) -> Result<(), String> {
                     .collect::<Result<Vec<_>, _>>().map_err(|_| "--transition-advice expects comma-separated word indices")?);
             }
             "--principal" => {
-                let spec = value(&mut args, &flag)?;
-                let (id, key) = spec.split_once(':').ok_or("--principal wants ID:MLDSA44_PK_HEX_OR_FILE")?;
-                let id: u64 = id.parse().map_err(|_| "--principal ID is not a number".to_string())?;
-                genesis.principals.push((id, principal_public_key(key)?));
+                genesis.enroll(principal_public_key(&value(&mut args, &flag)?, &flag)?);
             }
             "--zklean-face" => {
                 let path = value(&mut args, &flag)?;
@@ -142,6 +143,10 @@ fn init(mut args: impl Iterator<Item = String>) -> Result<(), String> {
     let state_file = state_file.ok_or("init needs --state-file")?;
     Spined::create(&state_file, &genesis).map_err(|e| format!("{}: {e}", state_file.display()))?;
     println!("panzk-spined: wrote genesis to {}", state_file.display());
+    println!("panzk-spined: controller {}", genesis.controller);
+    for key in &genesis.principals {
+        println!("panzk-spined: principal {}", dregg_authmesh::PrincipalGenesis::of_key(key).id());
+    }
     Ok(())
 }
 
