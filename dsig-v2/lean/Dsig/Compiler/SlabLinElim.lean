@@ -40,9 +40,9 @@ check would refuse are dropped). Its equations hold by construction: `elimSubst_
 witness maps both ways (`elimCompact_sound`, `elimCompact_complete`).
 
 What stays a word: public words that are not copies, `keep`, call ports, table slices, the
-outputs of non-linear rows, and words read under a shift by a form that is neither a copy nor
-a constant (the shift of a sum is not a single term: `applyOp?` composes a shift with a copy or a
-constant only).
+outputs of non-linear rows, and words read under a shift whose form has a shifted term (every
+shift distributes over a sum, `SlabShiftOp.eval_xor`, but two shifts in a row are not one
+`SlabShiftOp` in general, so `applyOp?` puts a shift only on unshifted terms).
 
 The run order of the result is found again by `Circuit.schedule` on it and checked by
 `Circuit.runOk`: substitution changes which rows define which words, so the old order does not
@@ -120,16 +120,97 @@ theorem copyOf_eval {e : SlabLin} {j : Nat} (h : copyOf e = some j) (w : Nat →
     exact BitVec.zero_xor
   · simp [copyOf] at h
 
-/-- `op` applied to the value of `e`, as one form: any shift of a copy or of a constant; a
-form of several terms only unshifted. -/
+/-! Every shift is GF(2)-linear: each output bit is one input bit or zero. -/
+
+theorem rotr_xor (x y : BitVec 64) (n : Nat) :
+    (x ^^^ y).rotateRight n = x.rotateRight n ^^^ y.rotateRight n := by
+  ext i hi; simp [BitVec.getElem_rotateRight]; split <;> simp
+theorem rotr32_xor (x y : BitVec 32) (n : Nat) :
+    (x ^^^ y).rotateRight n = x.rotateRight n ^^^ y.rotateRight n := by
+  ext i hi; simp [BitVec.getElem_rotateRight]; split <;> simp
+theorem extract_xor (x y : BitVec 64) (s l : Nat) :
+    BitVec.extractLsb' s l (x ^^^ y) = BitVec.extractLsb' s l x ^^^ BitVec.extractLsb' s l y := by
+  ext i hi; simp
+theorem append_xor (a b : BitVec 32) (c d : BitVec 32) :
+    (a ^^^ c).append (b ^^^ d) = a.append b ^^^ c.append d := by
+  apply BitVec.eq_of_getLsbD_eq
+  intro i hi
+  show ((a ^^^ c) ++ (b ^^^ d)).getLsbD i = ((a ++ b) ^^^ (c ++ d)).getLsbD i
+  simp only [BitVec.getLsbD_append, BitVec.getLsbD_xor]
+  split <;> rfl
+theorem append_xor' (a b : BitVec 32) (c d : BitVec 32) :
+    (a ^^^ c) ++ (b ^^^ d) = (a ++ b) ^^^ (c ++ d) :=
+  append_xor a b c d
+theorem shl_xor (a b : BitVec 64) (n : Nat) : (a ^^^ b) <<< n = a <<< n ^^^ b <<< n := by
+  apply BitVec.eq_of_getLsbD_eq
+  intro i hi
+  simp only [BitVec.getLsbD_shiftLeft, BitVec.getLsbD_xor]
+  cases decide (i < n) <;> cases decide (i < 64) <;> simp
+theorem shr_xor (a b : BitVec 64) (n : Nat) : (a ^^^ b) >>> n = a >>> n ^^^ b >>> n := by
+  apply BitVec.eq_of_getLsbD_eq
+  intro i hi
+  simp only [BitVec.getLsbD_ushiftRight, BitVec.getLsbD_xor]
+theorem sar_xor (a b : BitVec 64) (n : Nat) :
+    (a ^^^ b).sshiftRight n = a.sshiftRight n ^^^ b.sshiftRight n :=
+  BitVec.sshiftRight_xor_distrib a b n
+theorem shl32_xor (a b : BitVec 32) (n : Nat) : (a ^^^ b) <<< n = a <<< n ^^^ b <<< n := by
+  apply BitVec.eq_of_getLsbD_eq
+  intro i hi
+  simp only [BitVec.getLsbD_shiftLeft, BitVec.getLsbD_xor]
+  cases decide (i < n) <;> cases decide (i < 32) <;> simp
+theorem shr32_xor (a b : BitVec 32) (n : Nat) : (a ^^^ b) >>> n = a >>> n ^^^ b >>> n := by
+  apply BitVec.eq_of_getLsbD_eq
+  intro i hi
+  simp only [BitVec.getLsbD_ushiftRight, BitVec.getLsbD_xor]
+theorem SlabShiftOp.eval_xor (op : SlabShiftOp) (a b : BitVec 64) :
+    op.eval (a ^^^ b) = op.eval a ^^^ op.eval b := by
+  cases op with
+  | id => rfl
+  | sll s => simp only [SlabShiftOp.eval]; split <;> simp [shl_xor]
+  | srl s => simp only [SlabShiftOp.eval]; split <;> simp [shr_xor]
+  | sar s => simp only [SlabShiftOp.eval]; exact sar_xor a b _
+  | rotr32 s => simp only [SlabShiftOp.eval]; rw [extract_xor, extract_xor, rotr32_xor, rotr32_xor, append_xor]
+  | rotr64 s => exact rotr_xor a b _
+  | sll32 s => simp only [SlabShiftOp.eval]; split <;> simp [extract_xor, shl32_xor, append_xor']
+  | srl32 s => simp only [SlabShiftOp.eval]; split <;> simp [extract_xor, shr32_xor, append_xor']
+
+theorem SlabShiftOp.eval_zero (op : SlabShiftOp) : op.eval 0#64 = 0#64 := by
+  have h := SlabShiftOp.eval_xor op 0#64 0#64
+  rwa [BitVec.xor_self, BitVec.xor_self] at h
+
+/-- Each unshifted term of a list put under `op`. -/
+def shiftTerms (op : SlabShiftOp) : List Term → Option (List Term)
+  | [] => some []
+  | (j, o) :: ts =>
+    if o = .id then (shiftTerms op ts).map ((j, op) :: ·) else none
+
+theorem shiftTerms_eval {op : SlabShiftOp} (w : Nat → BitVec 64) :
+    ∀ {ts ts' : List Term}, shiftTerms op ts = some ts' →
+      termsXor w ts' = op.eval (termsXor w ts)
+  | [], ts', h => by
+    simp only [shiftTerms, Option.some.injEq] at h
+    subst h
+    rw [termsXor_nil, SlabShiftOp.eval_zero]
+  | (j, o) :: ts, ts', h => by
+    simp only [shiftTerms] at h
+    split at h
+    · rename_i ho
+      subst ho
+      cases hr : shiftTerms op ts with
+      | none => simp [hr] at h
+      | some rs =>
+        simp only [hr, Option.map_some, Option.some.injEq] at h
+        subst h
+        rw [termsXor_cons, termsXor_cons, shiftTerms_eval w hr, SlabShiftOp.eval_xor]
+        rfl
+    · cases h
+
+/-- `op` applied to the value of `e`, as one form: every shift distributes over a form whose
+terms are unshifted (`SlabShiftOp.eval_xor`); a form with a shifted term only unshifted. -/
 def applyOp? (op : SlabShiftOp) (e : SlabLin) : Option SlabLin :=
   match op with
   | .id => some e
-  | _ =>
-    match e with
-    | ⟨c, []⟩ => some ⟨op.eval c, []⟩
-    | ⟨c, [(j, .id)]⟩ => if c = 0#64 then some ⟨0#64, [(j, op)]⟩ else none
-    | _ => none
+  | _ => (shiftTerms op e.terms).map fun ts => ⟨op.eval e.constWord, ts⟩
 
 theorem applyOp?_eval {op : SlabShiftOp} {e l : SlabLin} (h : applyOp? op e = some l)
     (w : Nat → BitVec 64) : l.eval w = op.eval (e.eval w) := by
@@ -137,17 +218,12 @@ theorem applyOp?_eval {op : SlabShiftOp} {e l : SlabLin} (h : applyOp? op e = so
   split at h
   · cases h
     rfl
-  · split at h
-    · cases h
-      rfl
-    · split at h
-      · rename_i c j hc
-        cases h
-        subst hc
-        show 0#64 ^^^ op.eval (w j) = op.eval (0#64 ^^^ w j)
-        rw [BitVec.zero_xor, BitVec.zero_xor]
-      · cases h
-    · cases h
+  · cases hs : shiftTerms op e.terms with
+    | none => simp [hs] at h
+    | some ts =>
+      simp only [hs, Option.map_some, Option.some.injEq] at h
+      subst h
+      rw [eval_eq, eval_eq e, shiftTerms_eval w hs, SlabShiftOp.eval_xor]
 
 /-! ## Substitutions -/
 
@@ -592,7 +668,8 @@ theorem solveFor_eval {x : Nat} {L e : SlabLin} (h : solveFor x L = some e) {w :
   · cases h
 
 /-- What the search may solve for: `strict` words never, `port` words only as a copy, words
-some form reads `shifted` only as a copy or a constant. Indices past an array are strict. -/
+some form reads `shifted` only by a form whose terms are unshifted. Indices past an array are
+strict. -/
 structure Plan where
   strict : Array Bool
   port : Array Bool
@@ -608,7 +685,8 @@ def pick (P : Plan) (σ : Subst) (L : SlabLin) : Option Nat :=
       match solveFor t.1 L with
       | some e =>
         let cp := (copyOf e).isSome
-        !(P.port.getD t.1 false && !cp) && !(P.shifted.getD t.1 false && !cp && !e.terms.isEmpty)
+        !(P.port.getD t.1 false && !cp) &&
+          !(P.shifted.getD t.1 false && !e.terms.all (·.2 == .id))
       | none => false
   let best (ports : Bool) : Option Nat := L.terms.foldl (fun acc t =>
     if P.port.getD t.1 false == ports && eligible t then
