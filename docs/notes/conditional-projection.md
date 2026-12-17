@@ -50,11 +50,14 @@ current lease and verified answer and releases its voucher.
 The [operator's selection step](../../dreggference/web/ops/bonsai_eth.py)
 checks the signed fence and the earned tick before choosing a new
 transaction. A retry of the deputy's release returns the same voucher.
-When the original control connection disappears, a
-[fresh local worker](../../scripts/conditional_reattach.py) can recheck
-the deputy and credit the saved answer before collection. This
-reattachment path currently runs as a private script with access to
-the worker directory. The installed operator does not yet expose it.
+When the original control connection disappears, a fresh local worker
+can recheck the deputy and credit the saved answer before collection.
+The first fixture used
+[a private reattachment script](../../scripts/conditional_reattach.py).
+The [operator's locked `resume-conditional` action](../../dreggference/web/ops/bonsai_eth.py)
+now owns that path. It checks an operator-approved Rust verifier hash
+and the reply time signed by the observer selected in the payer
+mandate. The CLI has no network listener.
 
 ## What ran
 
@@ -91,6 +94,27 @@ the isolated fence cut. These are single runs under shared host load.
 Only a local contract, generated test accounts and a private model
 were used. The production service was not deployed.
 
+The new [service acceptance](../../scripts/check-conditional-service)
+used the established native buyer binary with controller-side
+pre-dispatch authorization. A fresh operator CLI paid tick two once
+after buyer and control death in 17.38 s. It rejected a separately
+valid signed request 47 under the request-48 mandate, a wrong or
+stale signed observer record, and an unapproved verifier binary.
+A same-channel reopening after an Anvil rollback with expiry
+increased by one second was also refused before collection. The
+new [Rust buyer hook](../../dreggference/crates/dreggference-node/src/paid_service/conditional_request.rs)
+typechecks and its two helper tests pass, but a new linked buyer
+binary has not yet been run because persvati has under 2 GiB free.
+
+The final production acceptance used a private tmpfs fixture with a
+10 GiB job cap. After tick-two settlement the deputy custody retained
+the exact request, receipt and signed observer record. The test
+removed only its disposable ingress capture, then a fresh CLI call
+using custody as `--capture` returned the same receipt with signer
+nonce still one. The payer refunded the two unused ticks on Anvil,
+and a further custody-only retry again returned that receipt without
+a new transaction.
+
 Focused payer mandate tests passed four cases, including rejected
 alternate worker pins, a changed request, tick, lease expiry and
 cap, a forged fence and process death on either side of release.
@@ -113,6 +137,8 @@ export VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/radeon_icd.json
 export DPW_STREAM_CPU_SCAN=1 DPW_FHAT_CACHE_MB=3072 DPW_WINDOW_BLOCKS=8
 swarm-build taskset -c 4,5 python3 -I scripts/check-conditional-projection \
   "$BUYER" "$WORKER" "$GGUF" "$COLD_REPLAY" --index 48 --fence-cut --reattach
+swarm-build taskset -c 4,5 python3 -I scripts/check-conditional-service \
+  "$BUYER" "$WORKER" "$GGUF" "$COLD_REPLAY"
 ```
 
 The script creates fresh private directories and a local chain. A
@@ -140,12 +166,11 @@ the worker's paid ciphertext service. The 32-byte prompt digest in
 this test was supplied from the original fixture, not recovered from
 the killed buyer's outbox.
 
-The production worker now enforces the signed pending fence at
-claim selection. Payer mandate creation, deputy custody, cold
-verification and reattachment are still in private Python scripts.
-The next service change is to put those steps behind an operator-owned
-local entry point and to give the native buyer an actual
-pre-dispatch authorization interface. The FAEST adaptor pilot in
+The production worker enforces the signed pending fence at claim
+selection. The operator now has the cold local entry point.
+The native buyer source has an opt-in pre-dispatch authorization
+interface. Its runtime path remains untested on a linked binary.
+The FAEST adaptor pilot in
 [its own note](faest-applications.md) demonstrates recovery of an
 already selected claim. This payment experiment does not use FAEST
 as the payment verifier.
