@@ -18,8 +18,8 @@ Graph (`RvsdgOp`, `RvsdgNode`, `RvsdgRegion`)** over any `CommRingOps R`:
      (`theta_rank_descent_terminates`, discharging fuel bounds via `checkBeforeBound_sound`).
 3. **Categorical `OpenHypergraph` / `AdjointOptic` Bridge (`rvsdgRegion_to_openHypergraph_sound`)**:
    - Acyclic linear `RvsdgRegion`s compile to `OpenHypergraph` (`toAdjointOptic`) preserving exact
-     forward evaluation AND automatic reverse-mode cotangent pullbacks with `0` committed intermediate
-     wires (`committedIntermediateWires = 0`).
+     forward evaluation and reverse-mode cotangent pullbacks. The optic is a function, not a
+     circuit: nothing here counts or commits witness columns.
 -/
 namespace Dsig.Compiler
 
@@ -852,9 +852,6 @@ def rvsdgRegionToOpenHypergraphOptic {R : Type} [CommRingOps R] {I O : Nat}
     (reg : AcyclicLinearRvsdg R I O) : AdjointOptic R I O :=
   composeOptic (compileLinearSpineOptic reg.spine) (readoutOptic reg.outPort)
 
-/-- Number of committed intermediate witness columns required by `rvsdgRegionToOpenHypergraphOptic` (`= 0`!). -/
-def committedIntermediateWires {R : Type} {I O : Nat} (_ : AcyclicLinearRvsdg R I O) : Nat := 0
-
 private theorem compileLinearSpineOptic_fwd_eq {R : Type} [LawfulCommRing R] {I : Nat} :
     ∀ {W : Nat} (sp : LinearRvsdgSpine R I W) (x : Vec R I),
       ((compileLinearSpineOptic sp).fwd x).2 = evalLinearSpine sp x
@@ -875,14 +872,13 @@ private theorem compileLinearSpineOptic_adjoint {R : Type} [LawfulCommRing R] {I
 
 /-- **Master Categorical / Denotational Bridge (`rvsdgRegion_to_openHypergraph_sound`)**:
     Every acyclic linear RVSDG region compiles through `OpenHypergraph` (`toAdjointOptic`) to an
-    `AdjointOptic R I O` with **`0` committed intermediate wires** that simultaneously:
+    `AdjointOptic R I O` that:
     1. Preserves exact forward evaluation (`(opt.fwd x).2 = evalAcyclicLinearRvsdg reg x`), AND
     2. Satisfies exact reverse-mode cotangent pullback (`⟨q, evalAcyclicLinearRvsdg reg x⟩ = ⟨opt.rev (m, q), x⟩`). -/
 theorem rvsdgRegion_to_openHypergraph_sound {R : Type} [LawfulCommRing R] {I O : Nat}
     (reg : AcyclicLinearRvsdg R I O) (x : Vec R I)
     (m : (rvsdgRegionToOpenHypergraphOptic reg).Tape) (q : Vec R O) :
     let opt := rvsdgRegionToOpenHypergraphOptic reg
-    committedIntermediateWires reg = 0 ∧
     (opt.fwd x).2 = evalAcyclicLinearRvsdg reg x ∧
     dot q (evalAcyclicLinearRvsdg reg x) = dot (opt.rev (m, q)) x := by
   intro opt
@@ -893,7 +889,7 @@ theorem rvsdgRegion_to_openHypergraph_sound {R : Type} [LawfulCommRing R] {I O :
     composeOptic_preserves_adjoint
       (compileLinearSpineOptic_adjoint reg.spine)
       (fun w _ dq => readout_scatter_adjoint reg.outPort w dq)
-  refine ⟨rfl, hFwd, ?_⟩
+  refine ⟨hFwd, ?_⟩
   rw [← hFwd]
   exact hAdj x m q
 
