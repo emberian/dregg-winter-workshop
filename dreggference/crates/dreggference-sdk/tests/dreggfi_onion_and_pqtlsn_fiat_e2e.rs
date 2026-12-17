@@ -4,58 +4,37 @@
 //!    `AffineSurbEnvelope` blind relayer ingress (`0` IP-to-nullifier correlation) for gasless
 //!    `Pool5JoinSplit`s and `ShieldedCoReceipt` swaps.
 //! 2. Non-custodial Private Fiat / Web2 HTTPS -> Shielded `USDC` `CoReceipt` atomic settlement
-//!    gated by `SemBusPredicateKind::PqTlsnFact` over `DRGLINK/BUS/v1` (`commit48`), proving a
-//!    redacted post-quantum TLS 1.3 (`GROUP_MLKEM1024`) banking confirmation JSON
-//!    `{"status":"COMPLETED","recipient_iban_hash":"...","amount_cents":150000}` while hiding the
-//!    sender's private account number and balance in zero knowledge.
-//! 3. Negative tamper refuters: wrong recipient IBAN hash, underpaid cents, forged notary key,
-//!    replayed TLS session, classical TLS 1.3 downgrade (`secp256r1`), mid-path onion forward/SURB
-//!    active-tagging tampering, and same-tick onion packet replay.
-
-use core::ops::Range;
+//!    gated by `SemBusPredicateKind::PqTlsnFact` over `DRGLINK/BUS/v1` (`commit48`): the payer's
+//!    bank confirmation `{"status":"COMPLETED","reference":...,"recipient_iban_hash":...,
+//!    "amount_cents":150000,"currency":"USD",...}` is a `pqtlsn` receipt (the `fiat-payment`
+//!    fixture, notarized by three seats with threshold two) whose response is read from its
+//!    disclosed `SATS_0`. That disclosure is temporary: the witnessed-call proof replaces it.
+//! 3. Refusals: another recipient, reference, currency, server, request line or seat set, an
+//!    underpaid amount, an altered receipt, a discharge signed by an unpinned key, a replayed
+//!    session, mid-path onion forward/SURB tagging, and same-tick onion packet replay.
 
 use dregg_onion::hornet::{
     AffineBackwardPacket, AffineSurbMode, CompactForwardPacket, AFFINE_SURB_LEN_1MAC,
 };
 use dreggference_sdk::dreggfi_router::{
     audit_discovery_envelopes_privacy, draw_os_bytes, open_onion_blind_reply,
-    seal_dreggfi_discovery_memo, seal_onion_blind_submission, verify_redacted_fiat_payment_response,
+    seal_dreggfi_discovery_memo, seal_onion_blind_submission, verify_fiat_payment_receipt,
     ChainDomain, ChainShieldedPool, DreggFiClientWallet, DreggFiRouterError,
-    GaslessInterchainRelayer, OnionBlindRelayerIngress, OnionBlindRouteKind, PqTlsnFiatPaymentSpec,
-    PqTlsnFiatSessionReplayGuard, ONION_DEFAULT_REPLY_PAYLOAD_LEN, ONION_SURB_BYTES_1MAC,
+    GaslessInterchainRelayer, OnionBlindRelayerIngress, OnionBlindRouteKind, PqtlsnFiatPaymentSpec,
+    PqtlsnSessionReplayGuard, ONION_DEFAULT_REPLY_PAYLOAD_LEN, ONION_SURB_BYTES_1MAC,
 };
 use dreggference_wire::coreceipt_flash::{
     coreceipt_fill_key, PartialFillCoReceipt, ShieldedCoReceiptTerms, SCHEMA_PQTLSN_ORACLE_V1,
 };
 use dreggference_wire::pool5::{pool5_nullifier, DrgPool5Note};
 use dsig_binfield::BinZkProfile;
-use dsig_field::keccak::{digest50_framed as digest50, sha3_256};
+use dsig_field::keccak::digest50_framed as digest50;
 use dsig_field::rng::XofRng;
-use dsig_realcrypto::sha256::{hmac_sha256, sha256};
 use dsig_slab::blinded_port::sample_port_salt;
 use dsig_solana_wire::pcs::SolanaSecurityTier;
 use panzk_passkey::prf_custody::NoteDiscoveryEnvelope;
-use panzk_zktls::aead::chacha20_poly1305_encrypt;
-use panzk_zktls::json::JsonPathSegment;
-use panzk_zktls::key_schedule::{
-    application_traffic_secret, hkdf_expand_label, open_server_handshake_flight, record_nonce,
-    server_handshake_traffic_secret, test_server, traffic_key_and_iv, Tls13Direction, WireRecord,
-    TLS13_CHACHA20_POLY1305_SHA256,
-};
-use panzk_zktls::pqtlsn_bridge::{
-    pqtlsn_merkle_records_commitment, pqtlsn_sats_commitment, pqtlsn_seat_keys_digest,
-    pqtlsn_server_id, pqtlsn_share_root, pqtlsn_transcript_id, pqtlsn_wire_record_bytes,
-    prove_pqtlsn_session_exchange, JortsEv80SigningKey, PqGroupPolicy, PqSeatPin, PqSeatScheme,
-    PqTlsnCommittee, PqTlsnNotarySeat, PqTlsnQuorumAttestation, PqTlsnReleaseBinding,
-    PqTlsnSeatEndorsement, PqTlsnSessionExchangeReceipt, PqTlsnSessionPolicy, PqTlsnWireRelease,
-    PqTlsnWireStatement, GROUP_MLKEM1024, GROUP_SECP256R1, PQTLSN_ENGINE_AUTHENTICATED,
-    PQTLSN_REQUEST_RECORDS_DOMAIN, PQTLSN_RESPONSE_RECORDS_DOMAIN,
-};
-use panzk_zktls::session::{
-    hideable_response_header_values, SessionRequestOpening, SessionResponseOpening,
-};
-use panzk_zktls::threshold_notary::{ExchangeWire, NotaryObservation};
-use panzk_zktls::tls13_record_aad;
+use panzk_zktls::pqtlsn_receipt::pqtlsn_wire::receipt::Receipt;
+use panzk_zktls::pqtlsn_receipt::{seat_key_digest, seat_key_pair, seat_sign, verify_receipt};
 use panzk_zkvm::bushel_host::{
     table_digest, AnchorView, BushelHost, BushelId, Digest50, FloorChecker, MacKeyring, MetaState,
     OrderingDomain,
@@ -70,12 +49,49 @@ use panzk_zkvm::residual_membrane::{
     capture_membrane, BushelMembraneSpec, MembraneExpr, WordLcnfBinOp, WordLcnfShiftOp,
 };
 
-const BANK_SNI: &[u8] = b"api.oracle.example";
-const NOW_UNIX_S: u64 = 1_797_300_000;
-const SENDER_SECRET_ACCOUNT: &str = "DE89-3704-0044-0532-0130-00-PRIVATE";
-const SENDER_SECRET_BALANCE: &str = "98421050_PRIVATE_CENTS";
-const AUTH_BEARER_SECRET: &[u8] = b"Bearer bank_live_secret_token_9f3c7a";
-const SET_COOKIE_SECRET: &str = "bank_sid=private_cookie_7741a8e; HttpOnly";
+/// The `fiat-payment` fixture: a `pqtlsn-receipt/6` of
+/// `GET /v1/transfers/tr_8KQ2M7` on `bank.test`, and its three seats' pins.
+const FIAT_RECEIPT: &[u8] = include_bytes!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../../panzk/crates/panzk-zktls/tests/fixtures/pqtlsn/fiat-payment.pqtlsn"
+));
+const FIAT_PINS_HEX: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../../panzk/crates/panzk-zktls/tests/fixtures/pqtlsn/fiat-payment.pins.hex"
+));
+/// The response's `recipient_iban_hash` (SHA3-256 of `DE44500105175407324931|MAKER-USDC-ESCROW`).
+const MAKER_IBAN_HASH: &str = "696ec5e5334f190475425522233aa18134c9192c7c55b940e2bad8063a94edda";
+
+fn fiat_pins() -> Vec<[u8; 32]> {
+    FIAT_PINS_HEX
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(|l| {
+            let b: Vec<u8> = (0..32).map(|i| u8::from_str_radix(&l[2 * i..2 * i + 2], 16).unwrap()).collect();
+            b.try_into().unwrap()
+        })
+        .collect()
+}
+
+/// The escrow terms the `fiat-payment` fixture meets.
+fn fiat_spec() -> PqtlsnFiatPaymentSpec {
+    PqtlsnFiatPaymentSpec {
+        request_prefix: "GET /v1/transfers/".to_string(),
+        expected_status: "COMPLETED".to_string(),
+        expected_reference: "DREGG-ESCROW-7F3A".to_string(),
+        expected_recipient_iban_hash: MAKER_IBAN_HASH.to_string(),
+        expected_currency: "USD".to_string(),
+        min_amount_cents: 150_000,         // $1,500.00 fiat payment required
+        escrow_usdc_amount: 1_500_000_000, // 1,500.00 USDC shielded escrow
+    }
+}
+
+/// The fixture's server identity and notarization time, from its signed statement.
+fn fiat_server_and_time() -> ([u8; 32], u64) {
+    let v = verify_receipt(FIAT_RECEIPT, &fiat_pins()).expect("the fiat-payment fixture verifies");
+    (v.statement.core.server_id, v.statement.core.time_unix)
+}
 
 #[derive(Clone, Copy)]
 struct AcceptFloor;
@@ -144,368 +160,15 @@ fn vault_caveat_spec() -> (Vec<Vec<u64>>, BushelMembraneSpec) {
     (tables, spec)
 }
 
-fn hex_lower(bytes: &[u8]) -> String {
-    let mut s = String::with_capacity(bytes.len() * 2);
-    for &b in bytes {
-        use std::fmt::Write as _;
-        let _ = write!(&mut s, "{b:02x}");
-    }
-    s
-}
-
-fn hs_msg(ty: u8, body: &[u8]) -> Vec<u8> {
-    let mut m = vec![
-        ty,
-        (body.len() >> 16) as u8,
-        (body.len() >> 8) as u8,
-        body.len() as u8,
-    ];
-    m.extend_from_slice(body);
-    m
-}
-
-fn build_client_hello(sni: &[u8], named_group: u16) -> Vec<u8> {
-    let mut name = vec![0u8];
-    name.extend_from_slice(&(sni.len() as u16).to_be_bytes());
-    name.extend_from_slice(sni);
-    let mut sni_body = (name.len() as u16).to_be_bytes().to_vec();
-    sni_body.extend_from_slice(&name);
-
-    let mut ext = Vec::new();
-    let push_ext = |out: &mut Vec<u8>, ty: u16, body: &[u8]| {
-        out.extend_from_slice(&ty.to_be_bytes());
-        out.extend_from_slice(&(body.len() as u16).to_be_bytes());
-        out.extend_from_slice(body);
-    };
-    push_ext(&mut ext, 0, &sni_body);
-    push_ext(&mut ext, 43, &[2, 3, 4]);
-    push_ext(
-        &mut ext,
-        10,
-        &[0, 2, (named_group >> 8) as u8, named_group as u8],
-    );
-
-    let mut ch = vec![3, 3];
-    ch.extend_from_slice(&[0x11; 32]);
-    ch.extend_from_slice(&[0, 0, 2, 0x13, 0x03, 1, 0]);
-    ch.extend_from_slice(&(ext.len() as u16).to_be_bytes());
-    ch.extend_from_slice(&ext);
-    hs_msg(1, &ch)
-}
-
-fn build_server_hello(named_group: u16) -> Vec<u8> {
-    let mut ext = Vec::new();
-    // supported_versions (43) = TLS 1.3 (0x0304)
-    ext.extend_from_slice(&43u16.to_be_bytes());
-    ext.extend_from_slice(&2u16.to_be_bytes());
-    ext.extend_from_slice(&[0x03, 0x04]);
-    // key_share (51) = named_group || 32-byte key_exchange
-    let mut ks = Vec::new();
-    ks.extend_from_slice(&named_group.to_be_bytes());
-    ks.extend_from_slice(&32u16.to_be_bytes());
-    ks.extend_from_slice(&[0xAB; 32]);
-    ext.extend_from_slice(&51u16.to_be_bytes());
-    ext.extend_from_slice(&(ks.len() as u16).to_be_bytes());
-    ext.extend_from_slice(&ks);
-
-    let mut sh = vec![3, 3];
-    sh.extend_from_slice(&[0x22; 32]);
-    sh.push(0); // legacy_session_id_echo
-    sh.extend_from_slice(&TLS13_CHACHA20_POLY1305_SHA256.to_be_bytes());
-    sh.push(0); // compression
-    sh.extend_from_slice(&(ext.len() as u16).to_be_bytes());
-    sh.extend_from_slice(&ext);
-    hs_msg(2, &sh)
-}
-
-fn seal_tls_record(secret: &[u8; 32], seq: u64, inner: &[u8]) -> WireRecord {
-    let (key, iv) = traffic_key_and_iv(secret);
-    let aad = tls13_record_aad(inner.len()).unwrap();
-    let (ciphertext, tag) = chacha20_poly1305_encrypt(&key, &record_nonce(&iv, seq), &aad, inner);
-    WireRecord { ciphertext, tag }
-}
-
-struct FiatTlsFixture {
-    wire: ExchangeWire,
-    receipt: PqTlsnSessionExchangeReceipt,
-    wire_stmt: PqTlsnWireStatement,
-    stmt_endorsements: Vec<PqTlsnSeatEndorsement>,
-    leaf_spki_hash: [u8; 32],
-}
-
-/// Build a complete post-quantum TLS 1.3 (`GROUP_MLKEM1024`) banking confirmation session,
-/// endorse it with `(2, 3)` post-quantum `JortsEv80` notary seats, redact the sender's private
-/// account number & balance strings + HTTP credentials, and prove it on `panzk-zktls`'s word spine.
-#[allow(clippy::too_many_arguments)]
-fn prove_fiat_bank_tls_session(
-    committee: &PqTlsnCommittee,
-    signers: &[JortsEv80SigningKey],
-    scheme: PqSeatScheme,
-    leaf_idx_for_sig: u32,
-    named_group: u16,
-    sid: [u8; 32],
-    context: [u8; 32],
-    template_digest: [u8; 32],
-    status: &str,
-    recipient_iban_hash: &str,
-    amount_cents: u64,
-    profile: BinZkProfile,
-) -> Result<FiatTlsFixture, String> {
-    let handshake_secret = draw_os_bytes::<32>().map_err(|e| format!("{e:?}"))?;
-    let client_hello = build_client_hello(BANK_SNI, named_group);
-    let server_hello = build_server_hello(named_group);
-    let hello_hash = sha256(&[client_hello.as_slice(), server_hello.as_slice()].concat());
-    let opened_shts = server_handshake_traffic_secret(&handshake_secret, &hello_hash);
-
-    let mut flight_plain = hs_msg(8, &[0, 0]);
-    let before_cert = [
-        client_hello.as_slice(),
-        server_hello.as_slice(),
-        flight_plain.as_slice(),
-    ]
-    .concat();
-    flight_plain.extend_from_slice(&test_server::certificate_messages(&before_cert));
-    let mut transcript_bytes = [client_hello.as_slice(), server_hello.as_slice()].concat();
-    transcript_bytes.extend_from_slice(&flight_plain);
-    let finished_key = hkdf_expand_label(&opened_shts, b"finished", b"", 32);
-    let finished = hs_msg(20, &hmac_sha256(&finished_key, &sha256(&transcript_bytes)));
-    flight_plain.extend_from_slice(&finished);
-    transcript_bytes.extend_from_slice(&finished);
-    let handshake_hash = sha256(&transcript_bytes);
-    flight_plain.push(0x16);
-
-    let cats_0 =
-        application_traffic_secret(&handshake_secret, Tls13Direction::Client, &handshake_hash);
-    let sats_0 =
-        application_traffic_secret(&handshake_secret, Tls13Direction::Server, &handshake_hash);
-
-    let mut request_pt = Vec::new();
-    request_pt.extend_from_slice(b"GET /v1/payments/sepa_9f2a HTTP/1.1\r\nHost: ");
-    request_pt.extend_from_slice(BANK_SNI);
-    request_pt.extend_from_slice(b"\r\nAuthorization: ");
-    let auth_start = request_pt.len();
-    request_pt.extend_from_slice(AUTH_BEARER_SECRET);
-    let auth_end = request_pt.len();
-    request_pt.extend_from_slice(b"\r\nContent-Length: 0\r\n\r\n");
-    request_pt.push(0x17);
-
-    let json_body = format!(
-        "{{\"sender_account\":\"{SENDER_SECRET_ACCOUNT}\",\"sender_balance_cents\":\"{SENDER_SECRET_BALANCE}\",\"status\":\"{status}\",\"recipient_iban_hash\":\"{recipient_iban_hash}\",\"amount_cents\":{amount_cents}}}"
-    );
-    let mut response_pt = format!(
-        "HTTP/1.1 200 OK\r\nSet-Cookie: {SET_COOKIE_SECRET}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
-        json_body.len(),
-        json_body
-    )
-    .into_bytes();
-    response_pt.push(0x17);
-
-    let acct_pos = response_pt
-        .windows(SENDER_SECRET_ACCOUNT.len())
-        .position(|w| w == SENDER_SECRET_ACCOUNT.as_bytes())
-        .ok_or("missing sender_account in response")?;
-    let bal_pos = response_pt
-        .windows(SENDER_SECRET_BALANCE.len())
-        .position(|w| w == SENDER_SECRET_BALANCE.as_bytes())
-        .ok_or("missing sender_balance_cents in response")?;
-    let response_hidden_headers =
-        hideable_response_header_values(&response_pt).map_err(|e| format!("{e:?}"))?;
-    let response_hidden_json: Vec<Range<usize>> = vec![
-        acct_pos..acct_pos + SENDER_SECRET_ACCOUNT.len(),
-        bal_pos..bal_pos + SENDER_SECRET_BALANCE.len(),
-    ];
-
-    let wire = ExchangeWire {
-        request_seq: 0,
-        request: seal_tls_record(&cats_0, 0, &request_pt),
-        response_seq: 0,
-        response: seal_tls_record(&sats_0, 0, &response_pt),
-    };
-    let req_wire = pqtlsn_wire_record_bytes(&wire.request).map_err(|e| format!("{e:?}"))?;
-    let resp_wire = pqtlsn_wire_record_bytes(&wire.response).map_err(|e| format!("{e:?}"))?;
-    let req_commit =
-        pqtlsn_merkle_records_commitment(PQTLSN_REQUEST_RECORDS_DOMAIN, &sid, &[&req_wire])
-            .map_err(|e| format!("{e:?}"))?;
-    let resp_commit =
-        pqtlsn_merkle_records_commitment(PQTLSN_RESPONSE_RECORDS_DOMAIN, &sid, &[&resp_wire])
-            .map_err(|e| format!("{e:?}"))?;
-    let sats_commit = pqtlsn_sats_commitment(&sats_0);
-    let release_binding = PqTlsnReleaseBinding::Relayed {
-        sats_commit,
-        resp_merkle_commit: resp_commit,
-    };
-
-    let observation = NotaryObservation {
-        client_hello,
-        server_hello,
-        flight: vec![seal_tls_record(&opened_shts, 0, &flight_plain)],
-        wire: wire.clone(),
-    };
-    let share_commitments = vec![
-        digest50(b"fiat.share", &[&[0u8][..], &sid[..]]),
-        digest50(b"fiat.share", &[&[1u8][..], &sid[..]]),
-        digest50(b"fiat.share", &[&[2u8][..], &sid[..]]),
-    ];
-    let cert_policy = test_server::pin_policy();
-    let group_policy = PqGroupPolicy::RequirePostQuantum;
-
-    // 2 of 3 post-quantum notary seats natively open the TLS 1.3 handshake flight, refuse
-    // classical downgrades, verify the WebPKI cert chain, and endorse the deferred transcript.
-    let mut transcript_opt = None;
-    let mut transcript_endorsements = Vec::new();
-    for seat_idx in [0usize, 2usize] {
-        let pk = signers[seat_idx].public_key().to_vec();
-        let mut seat =
-            PqTlsnNotarySeat::new(seat_idx, scheme, pk).map_err(|e| format!("{e:?}"))?;
-        let salt = draw_os_bytes::<20>().map_err(|e| format!("{e:?}"))?;
-        let endorsement = seat
-            .endorse_exchange(
-                committee,
-                &group_policy,
-                &share_commitments,
-                sid,
-                context,
-                PQTLSN_ENGINE_AUTHENTICATED,
-                release_binding,
-                &observation,
-                &opened_shts,
-                NOW_UNIX_S,
-                NOW_UNIX_S,
-                60,
-                &cert_policy,
-                |digest_bytes, _dom| {
-                    let d: &[u8; 32] = digest_bytes.try_into().ok()?;
-                    signers[seat_idx].sign(leaf_idx_for_sig, d, &salt)
-                },
-            )
-            .map_err(|e| format!("seat {seat_idx} endorse_exchange: {e:?}"))?;
-        transcript_opt = seat.endorsed_transcript().cloned();
-        transcript_endorsements.push(endorsement);
-    }
-    let transcript = transcript_opt.ok_or("missing endorsed transcript")?;
-    let attestation = PqTlsnQuorumAttestation::assemble(transcript.clone(), transcript_endorsements);
-
-    let mut prover_rng = XofRng::from_seed(draw_os_bytes::<32>().map_err(|e| format!("{e:?}"))?);
-    let receipt = prove_pqtlsn_session_exchange(
-        &handshake_secret,
-        committee,
-        &group_policy,
-        &wire,
-        &attestation,
-        &SessionRequestOpening {
-            inner_plaintext: &request_pt,
-            hidden_header_values: &[auth_start..auth_end],
-            body_reveal: None,
-        },
-        &SessionResponseOpening {
-            inner_plaintext: &response_pt,
-            hidden_header_values: &response_hidden_headers,
-            hidden_json_strings: &response_hidden_json,
-        },
-        Some(&[JsonPathSegment::Key(b"status")]),
-        profile,
-        &mut prover_rng,
-    )
-    .map_err(|e| format!("prove_pqtlsn_session_exchange: {e:?}"))?;
-
-    // Derive the exact 355-byte `pqtlsn/statement` v1 bound to the same handshake & records!
-    let opening = open_server_handshake_flight(
-        &observation.client_hello,
-        &observation.server_hello,
-        &observation.flight,
-        &opened_shts,
-    )
-    .map_err(|e| format!("{e:?}"))?;
-    let leaf_spki_hash = sha256(&test_server::leaf_der());
-    let server_id = pqtlsn_server_id(BANK_SNI, &leaf_spki_hash).ok_or("bad server_id")?;
-    let pk0 = signers[0].public_key();
-    let pk1 = signers[1].public_key();
-    let pk2 = signers[2].public_key();
-    let wire_stmt = PqTlsnWireStatement {
-        sid,
-        context,
-        time_unix: NOW_UNIX_S,
-        group: named_group,
-        suite: TLS13_CHACHA20_POLY1305_SHA256,
-        server_id,
-        template: template_digest,
-        req_commit,
-        sats_commit,
-        seat_keys: pqtlsn_seat_keys_digest(&[&pk0, &pk1, &pk2]),
-        share_root: pqtlsn_share_root(&[[0x41; 32], [0x42; 32], [0x43; 32]]),
-        engine: PQTLSN_ENGINE_AUTHENTICATED,
-        binding: 2,
-        split: 1,
-        seats: 3,
-        threshold: 2,
-        transcript_id: pqtlsn_transcript_id(
-            &opening.hello_hash,
-            &opening.handshake_hash,
-            &opened_shts,
-        ),
-        release: PqTlsnWireRelease::Relayed { resp_commit },
-    };
-    transcript
-        .check_against_wire_statement(&wire_stmt, &leaf_spki_hash, &wire)
-        .map_err(|e| format!("check_against_wire_statement: {e:?}"))?;
-
-    let stmt_digest = wire_stmt.digest();
-    let mut stmt_endorsements = Vec::new();
-    for seat_idx in [0usize, 2usize] {
-        let salt = draw_os_bytes::<20>().map_err(|e| format!("{e:?}"))?;
-        let sig = signers[seat_idx]
-            .sign(leaf_idx_for_sig + 1, &stmt_digest, &salt)
-            .ok_or("jorts wire_stmt sign failed")?;
-        stmt_endorsements.push(PqTlsnSeatEndorsement {
-            seat: seat_idx,
-            scheme,
-            public_key: signers[seat_idx].public_key().to_vec(),
-            signature: sig,
-        });
-    }
-
-    Ok(FiatTlsFixture {
-        wire,
-        receipt,
-        wire_stmt,
-        stmt_endorsements,
-        leaf_spki_hash,
-    })
-}
-
-fn build_notary_committee(height: u8) -> (PqTlsnCommittee, Vec<JortsEv80SigningKey>, PqSeatScheme) {
-    let scheme = PqSeatScheme::JortsEv80 { height };
-    let mut signers = Vec::new();
-    let mut pins = Vec::new();
-    for _ in 0..3 {
-        let sk_seed = draw_os_bytes::<32>().unwrap();
-        let pk_seed = draw_os_bytes::<20>().unwrap();
-        let kp = JortsEv80SigningKey::generate(sk_seed, pk_seed, usize::from(height));
-        pins.push(PqSeatPin::from_public_key(scheme, &kp.public_key()).unwrap());
-        signers.push(kp);
-    }
-    let committee = PqTlsnCommittee::new(2, pins).unwrap();
-    (committee, signers, scheme)
-}
-
 #[test]
 fn e2e_pqtlsn_fiat_https_to_shielded_usdc_coreceipt_via_180b_onion_surb() {
     let profile = BinZkProfile::Everyday80;
 
-    // 1. Setup post-quantum `(2, 3)` notary committee, Maker & Taker wallets, DRGPOOL5 shielded
-    //    USDC pool, BushelHost, and 3-hop `dregg-onion` (`ML-KEM-768 + Decaf448`) blind ingress!
-    let (committee, signers, scheme) = build_notary_committee(4);
-    let leaf_spki_hash = sha256(&test_server::leaf_der());
-    let server_id = pqtlsn_server_id(BANK_SNI, &leaf_spki_hash).unwrap();
-
-    let maker_iban_hash = hex_lower(&sha3_256(b"DE44500105175407324931|MAKER-USDC-ESCROW"));
-    let fiat_spec = PqTlsnFiatPaymentSpec {
-        expected_status: "COMPLETED".to_string(),
-        expected_recipient_iban_hash: maker_iban_hash.clone(),
-        min_amount_cents: 150_000,         // $1,500.00 fiat payment required
-        escrow_usdc_amount: 1_500_000_000, // 1,500.00 USDC shielded escrow
-    };
-    let template_digest = fiat_spec.template_digest();
+    // 1. The pinned `(2, 3)` notary seats, Maker & Taker wallets, DRGPOOL5 shielded USDC pool,
+    //    BushelHost, and 3-hop `dregg-onion` (`ML-KEM-768 + Decaf448`) blind ingress!
+    let pins = fiat_pins();
+    let (server_id, notarized_at) = fiat_server_and_time();
+    let fiat_spec = fiat_spec();
 
     let usdc_asset = [0xAA; 32];
     let fiat_receipt_asset = [0xF1; 32]; // virtual accounting unit for fiat proof discharge
@@ -537,11 +200,11 @@ fn e2e_pqtlsn_fiat_https_to_shielded_usdc_coreceipt_via_180b_onion_surb() {
         bus_schema: SCHEMA_PQTLSN_ORACLE_V1,
         required_commit48: None,
         kind: SemBusPredicateKind::PqTlsnFact {
-            committee: committee.clone(),
+            seat_pins: pins.clone(),
             expected_server_id: server_id,
-            expected_template: Some(template_digest),
-            min_timestamp: NOW_UNIX_S - 300,
-            max_timestamp: NOW_UNIX_S + 300,
+            expected_template: None,
+            min_timestamp: notarized_at - 300,
+            max_timestamp: notarized_at + 300,
         },
     };
     let pin_digest50 = sem_bus_pin.digest();
@@ -561,7 +224,7 @@ fn e2e_pqtlsn_fiat_https_to_shielded_usdc_coreceipt_via_180b_onion_surb() {
         min_lot: fiat_spec.escrow_usdc_amount,
         receive_precommit: maker.owner_root(),
         owner_root: maker.owner_root(),
-        predicate_vk_digest: template_digest,
+        predicate_vk_digest: [0u8; 32],
         linked_context_digest: linked_ctx32,
         nonce: maker_nonce,
     };
@@ -613,60 +276,24 @@ fn e2e_pqtlsn_fiat_https_to_shielded_usdc_coreceipt_via_180b_onion_surb() {
     )
     .expect("Maker creates CoReceipt gated by SemBusPredicateKind::PqTlsnFact");
 
-    // 3. Taker pays Maker $1,500.00 off-chain, proves the post-quantum TLS 1.3 confirmation JSON
-    //    (redacting sender's private account number & balance!), and discharges `PqTlsnFact` over
-    //    `DRGLINK/BUS/v1` (`commit48`).
-    let order_ctx = fiat_spec.context_digest(&escrow_order.order_id, &usdc_asset);
-    let tls_sid = draw_os_bytes::<32>().unwrap();
-    let tls_fix = prove_fiat_bank_tls_session(
-        &committee,
-        &signers,
-        scheme,
-        0,
-        GROUP_MLKEM1024,
-        tls_sid,
-        order_ctx,
-        template_digest,
-        "COMPLETED",
-        &maker_iban_hash,
-        150_000,
-        profile,
+    // 3. Taker pays Maker $1,500.00 off-chain under the maker's reference, holds the pqtlsn
+    //    receipt of the bank's confirmation, and discharges `PqTlsnFact` over `DRGLINK/BUS/v1`
+    //    (`commit48`) with the receipt's signed statement and seat signatures.
+    let payment = verify_fiat_payment_receipt(
+        FIAT_RECEIPT,
+        &pins,
+        &server_id,
+        notarized_at - 300,
+        notarized_at + 300,
+        &fiat_spec,
     )
-    .expect("Taker proves post-quantum TLS 1.3 fiat payment confirmation");
-
-    // Privacy invariant: sender's private account number, private balance, auth header, and
-    // Set-Cookie MUST NOT appear anywhere in the redacted TLS templates!
-    assert!(
-        !tls_fix
-            .receipt
-            .response_template
-            .windows(SENDER_SECRET_ACCOUNT.len())
-            .any(|w| w == SENDER_SECRET_ACCOUNT.as_bytes()),
-        "sender private account number must be redacted from response_template"
-    );
-    assert!(
-        !tls_fix
-            .receipt
-            .response_template
-            .windows(SENDER_SECRET_BALANCE.len())
-            .any(|w| w == SENDER_SECRET_BALANCE.as_bytes()),
-        "sender private balance must be redacted from response_template"
-    );
-    assert!(
-        !tls_fix
-            .receipt
-            .request_header_template
-            .windows(AUTH_BEARER_SECRET.len())
-            .any(|w| w == AUTH_BEARER_SECRET),
-        "request Authorization credential must be redacted"
-    );
-
-    let commit48 = pqtlsn_statement_commit48(SCHEMA_PQTLSN_ORACLE_V1, &tls_fix.wire_stmt);
+    .expect("the bank confirmation meets the escrow's terms");
+    let commit48 = pqtlsn_statement_commit48(SCHEMA_PQTLSN_ORACLE_V1, &payment.statement);
     let discharge = SemBusPredicateDischarge {
         commit48,
         payload: SemBusDischargePayload::PqTlsnFact {
-            wire_statement: tls_fix.wire_stmt,
-            endorsements: tls_fix.stmt_endorsements.clone(),
+            statement: payment.statement.clone(),
+            signatures: payment.signatures.clone(),
         },
     };
     let taker_fill = fill_co_receipt_with_sem_bus(
@@ -725,7 +352,7 @@ fn e2e_pqtlsn_fiat_https_to_shielded_usdc_coreceipt_via_180b_onion_surb() {
         &taker_circuit,
         onion_ingress.worker_public_key(),
         tick_id,
-        OnionBlindRouteKind::PqTlsnFiatCoReceipt,
+        OnionBlindRouteKind::PqtlsnFiatCoReceipt,
         ONION_DEFAULT_REPLY_PAYLOAD_LEN,
         &blind_req,
     )
@@ -748,23 +375,14 @@ fn e2e_pqtlsn_fiat_https_to_shielded_usdc_coreceipt_via_180b_onion_surb() {
     //    client IP, verifies the redacted TLS 1.3 payment confirmation + `DRGLINK/BUS/v1` `commit48`
     //    + TLS session replay guard + `BushelHost::accept_co_receipt`, and atomically releases the
     //    shielded `USDC` `BuyProceedsNote` into `usdc_pool`, returning the receipt over the `180 B` SURB!
-    let session_policy = PqTlsnSessionPolicy {
-        committee: committee.clone(),
-        group_policy: PqGroupPolicy::RequirePostQuantum,
-        sni_hostname: BANK_SNI.to_vec(),
-        min_timestamp: NOW_UNIX_S - 300,
-        max_timestamp: NOW_UNIX_S + 300,
-        expected_request_commitment: None,
-        require_peek_resistant: true,
-    };
     let mut bushel_host = make_bushel_host(profile);
-    let mut replay_guard = PqTlsnFiatSessionReplayGuard::new();
+    let mut replay_guard = PqtlsnSessionReplayGuard::new();
 
     let bwd_pkt = onion_ingress
         .process_blind_3hop(
             CompactForwardPacket::from_wire(&fwd_wire).unwrap(),
             |route, decrypted_req| {
-                assert_eq!(route, OnionBlindRouteKind::PqTlsnFiatCoReceipt);
+                assert_eq!(route, OnionBlindRouteKind::PqtlsnFiatCoReceipt);
                 let aw_len =
                     u32::from_le_bytes(decrypted_req[0..4].try_into().unwrap()) as usize;
                 let decoded_co = AssembledCoReceipt::from_wire_bytes(&decrypted_req[4..4 + aw_len])
@@ -774,42 +392,37 @@ fn e2e_pqtlsn_fiat_https_to_shielded_usdc_coreceipt_via_180b_onion_surb() {
                 let recip_dir: [u8; 32] = tail[32..64].try_into().unwrap();
                 let recip_ek: [u8; 1568] = tail[64..64 + 1568].try_into().unwrap();
 
-                // (a) Verify redacted post-quantum TLS 1.3 banking JSON proof!
-                let verified_fiat = verify_redacted_fiat_payment_response(
-                    &session_policy,
-                    &tls_fix.wire,
-                    &tls_fix.receipt,
+                // (a) Verify the bank confirmation receipt against the escrow's terms.
+                let verified_fiat = verify_fiat_payment_receipt(
+                    FIAT_RECEIPT,
+                    &pins,
+                    &server_id,
+                    notarized_at - 300,
+                    notarized_at + 300,
                     &fiat_spec,
-                    &escrow_order.order_id,
-                    &usdc_asset,
-                    profile,
                 )?;
                 assert_eq!(verified_fiat.status, "COMPLETED");
-                assert_eq!(verified_fiat.recipient_iban_hash, maker_iban_hash);
+                assert_eq!(verified_fiat.reference, "DREGG-ESCROW-7F3A");
+                assert_eq!(verified_fiat.recipient_iban_hash, MAKER_IBAN_HASH);
+                assert_eq!(verified_fiat.currency, "USD");
                 assert_eq!(verified_fiat.amount_cents, 150_000);
 
-                // (b) Bind the TLS 1.3 transcript to the discharged `PqTlsnWireStatement` + `commit48`!
+                // (b) The discharge carries that receipt's signed statement.
                 let dis = decoded_co
                     .fill
                     .sem_bus_discharge
                     .as_ref()
                     .ok_or_else(|| DreggFiRouterError::ZkTls("missing PqTlsnFact discharge".into()))?;
-                let SemBusDischargePayload::PqTlsnFact { wire_statement, .. } = &dis.payload else {
+                let SemBusDischargePayload::PqTlsnFact { statement, .. } = &dis.payload else {
                     return Err(DreggFiRouterError::ZkTls("wrong discharge kind".into()));
                 };
-                if wire_statement.context != order_ctx {
-                    return Err(DreggFiRouterError::ZkTls("order context mismatch".into()));
+                if *statement != verified_fiat.statement {
+                    return Err(DreggFiRouterError::ZkTls("the discharge is not the receipt's statement".into()));
                 }
-                tls_fix
-                    .receipt
-                    .attestation
-                    .transcript
-                    .check_against_wire_statement(wire_statement, &tls_fix.leaf_spki_hash, &tls_fix.wire)
-                    .map_err(|e| DreggFiRouterError::ZkTls(format!("{e:?}")))?;
 
                 // (c) Verify TLS session freshness BEFORE mutating any ledger (`#32`: consume ONLY
                 //     after BushelHost + pool settlement succeed, so failed validation never burns a session!).
-                replay_guard.check_fresh(&wire_statement.sid, &wire_statement.transcript_id)?;
+                replay_guard.check_fresh(&verified_fiat.sid, &verified_fiat.transcript_id)?;
 
                 // (d) Commit `AssembledCoReceipt` onto `BushelHost` (verifying `SemBusPredicateKind::PqTlsnFact`)!
                 let sub = bushel_host
@@ -879,7 +492,7 @@ fn e2e_pqtlsn_fiat_https_to_shielded_usdc_coreceipt_via_180b_onion_surb() {
                 };
                 usdc_pool.publish_memo(memo);
                 // Atomically commit TLS session replay consumption AFTER all ledger mutations succeeded!
-                replay_guard.consume(wire_statement.sid, wire_statement.transcript_id)?;
+                replay_guard.consume(verified_fiat.sid, verified_fiat.transcript_id)?;
 
                 // Return settled receipt bytes to be sealed into Taker's `180 B` `AffineSurbEnvelope`!
                 let mut receipt_out = Vec::with_capacity(4 + 32 + 48);
@@ -889,7 +502,7 @@ fn e2e_pqtlsn_fiat_https_to_shielded_usdc_coreceipt_via_180b_onion_surb() {
                 Ok(receipt_out)
             },
         )
-        .expect("3-hop onion unwrap + PqTlsnFiat settlement + 180 B SURB reply seal");
+        .expect("3-hop onion unwrap + pqtlsn fiat settlement + 180 B SURB reply seal");
 
     // 6. Taker opens the `AffineBackwardPacket` over his `180 B` SURB state and syncs his new
     //    shielded `1,500.00 USDC` `BuyProceedsNote` via `DRGDISC2` FMD!
@@ -932,7 +545,7 @@ fn e2e_pqtlsn_fiat_https_to_shielded_usdc_coreceipt_via_180b_onion_surb() {
     // 7. Replayed TLS session MUST be rejected on a second escrow attempt!
     assert!(
         matches!(
-            replay_guard.consume(tls_fix.wire_stmt.sid, tls_fix.wire_stmt.transcript_id),
+            replay_guard.consume(payment.sid, payment.transcript_id),
             Err(DreggFiRouterError::TamperDetected(_))
         ),
         "replayed TLS 1.3 session MUST be rejected"
@@ -940,237 +553,85 @@ fn e2e_pqtlsn_fiat_https_to_shielded_usdc_coreceipt_via_180b_onion_surb() {
 }
 
 #[test]
-fn pqtlsn_fiat_negative_refuters_wrong_recipient_underpaid_forged_notary_downgrade_and_replay() {
+fn pqtlsn_fiat_refusals_other_terms_seats_altered_receipt_unpinned_discharge_and_replay() {
     let profile = BinZkProfile::Everyday80;
-
-    let (committee, signers, scheme) = build_notary_committee(4);
-    let leaf_spki_hash = sha256(&test_server::leaf_der());
-    let server_id = pqtlsn_server_id(BANK_SNI, &leaf_spki_hash).unwrap();
-
-    let expected_iban = hex_lower(&sha3_256(b"DE44500105175407324931|MAKER-REAL"));
-    let attacker_iban = hex_lower(&sha3_256(b"DE00999999999999999999|ATTACKER-WRONG"));
-    let spec = PqTlsnFiatPaymentSpec {
-        expected_status: "COMPLETED".to_string(),
-        expected_recipient_iban_hash: expected_iban.clone(),
-        min_amount_cents: 150_000,
-        escrow_usdc_amount: 1_500_000_000,
+    let pins = fiat_pins();
+    let (server_id, at) = fiat_server_and_time();
+    let spec = fiat_spec();
+    let check = |receipt: &[u8], pins: &[[u8; 32]], server: &[u8; 32], lo: u64, hi: u64, spec: &PqtlsnFiatPaymentSpec| {
+        verify_fiat_payment_receipt(receipt, pins, server, lo, hi, spec)
     };
-    let tmpl = spec.template_digest();
-    let order_ctx = spec.context_digest(&[0x77; 32], &[0xAA; 32]);
-    let policy = PqTlsnSessionPolicy {
-        committee: committee.clone(),
-        group_policy: PqGroupPolicy::RequirePostQuantum,
-        sni_hostname: BANK_SNI.to_vec(),
-        min_timestamp: NOW_UNIX_S - 300,
-        max_timestamp: NOW_UNIX_S + 300,
-        expected_request_commitment: None,
-        require_peek_resistant: true,
+    let payment = check(FIAT_RECEIPT, &pins, &server_id, at - 300, at + 300, &spec).expect("the fixture meets its terms");
+    let refused_with = |r: Result<_, DreggFiRouterError>, needle: &str| match r {
+        Err(DreggFiRouterError::ZkTls(msg)) => assert!(msg.contains(needle), "expected {needle:?} in {msg:?}"),
+        other => panic!("expected a refusal naming {needle:?}, got {other:?}"),
     };
 
-    // Negative Refuter 1: WRONG RECIPIENT (`recipient_iban_hash` mismatch) -> REJECTED!
-    let wrong_recip_fix = prove_fiat_bank_tls_session(
-        &committee,
-        &signers,
-        scheme,
-        0,
-        GROUP_MLKEM1024,
-        draw_os_bytes::<32>().unwrap(),
-        order_ctx,
-        tmpl,
-        "COMPLETED",
-        &attacker_iban,
-        150_000,
-        profile,
-    )
-    .expect("TLS proof for wrong recipient builds honestly");
-    let err_recip = verify_redacted_fiat_payment_response(
-        &policy,
-        &wrong_recip_fix.wire,
-        &wrong_recip_fix.receipt,
-        &spec,
-        &[0x77; 32],
-        &[0xAA; 32],
-        profile,
-    )
-    .unwrap_err();
-    assert!(
-        matches!(err_recip, DreggFiRouterError::ZkTls(ref msg) if msg.contains("recipient_iban_hash")),
-        "wrong recipient IBAN hash must be rejected, got {err_recip:?}"
-    );
+    // The confirmation's terms: each field the escrow names must be the response's.
+    let with = |f: &dyn Fn(&mut PqtlsnFiatPaymentSpec)| {
+        let mut s = spec.clone();
+        f(&mut s);
+        check(FIAT_RECEIPT, &pins, &server_id, at - 300, at + 300, &s)
+    };
+    refused_with(with(&|s| s.expected_recipient_iban_hash = "00".repeat(32)), "recipient_iban_hash");
+    refused_with(with(&|s| s.expected_reference = "DREGG-ESCROW-0000".into()), "reference");
+    refused_with(with(&|s| s.expected_currency = "EUR".into()), "currency");
+    refused_with(with(&|s| s.expected_status = "PENDING".into()), "status");
+    refused_with(with(&|s| s.min_amount_cents = 150_001), "underpaid");
+    refused_with(with(&|s| s.request_prefix = "GET /v1/accounts/".into()), "request line");
 
-    // Negative Refuter 2: UNDERPAID CENTS (`149_999 < 150_000`) -> REJECTED!
-    let underpaid_fix = prove_fiat_bank_tls_session(
-        &committee,
-        &signers,
-        scheme,
-        2,
-        GROUP_MLKEM1024,
-        draw_os_bytes::<32>().unwrap(),
-        order_ctx,
-        tmpl,
-        "COMPLETED",
-        &expected_iban,
-        149_999,
-        profile,
-    )
-    .expect("TLS proof for underpaid payment builds honestly");
-    let err_cents = verify_redacted_fiat_payment_response(
-        &policy,
-        &underpaid_fix.wire,
-        &underpaid_fix.receipt,
-        &spec,
-        &[0x77; 32],
-        &[0xAA; 32],
-        profile,
-    )
-    .unwrap_err();
-    assert!(
-        matches!(err_cents, DreggFiRouterError::ZkTls(ref msg) if msg.contains("underpaid")),
-        "underpaid amount_cents must be rejected, got {err_cents:?}"
-    );
+    // The session: another server, a window that excludes the notarization, other seats.
+    refused_with(check(FIAT_RECEIPT, &pins, &[0x55; 32], at - 300, at + 300, &spec), "server_id");
+    refused_with(check(FIAT_RECEIPT, &pins, &server_id, at + 1, at + 300, &spec), "window");
+    let other_pins: Vec<[u8; 32]> = (0..3u8).map(|i| seat_key_digest(&seat_key_pair(&[0x11 * (i + 1); 32]).0)).collect();
+    refused_with(check(FIAT_RECEIPT, &other_pins, &server_id, at - 300, at + 300, &spec), "pqtlsn payment receipt");
 
-    // Negative Refuter 3: FORGED NOTARY KEY (unpinned rogue seat signer) -> REJECTED!
-    let honest_fix = prove_fiat_bank_tls_session(
-        &committee,
-        &signers,
-        scheme,
-        4,
-        GROUP_MLKEM1024,
-        draw_os_bytes::<32>().unwrap(),
-        order_ctx,
-        tmpl,
-        "COMPLETED",
-        &expected_iban,
-        150_000,
-        profile,
-    )
-    .unwrap();
-    // Hold the signed session and disclosed fields fixed. The local escrow
-    // independently pins the order, asset, and amount.
-    let mut different_amount = spec.clone();
-    different_amount.escrow_usdc_amount += 1;
-    for (expected, order, asset) in [
-        (&spec, [0x78; 32], [0xAA; 32]),
-        (&spec, [0x77; 32], [0xAB; 32]),
-        (&different_amount, [0x77; 32], [0xAA; 32]),
-    ] {
-        assert!(matches!(
-            verify_redacted_fiat_payment_response(
-                &policy, &honest_fix.wire, &honest_fix.receipt, expected, &order, &asset, profile
-            ),
-            Err(DreggFiRouterError::ZkTls(msg)) if msg.contains("escrow context")
-        ));
-    }
-    let mut reversed = honest_fix.receipt.clone();
-    let range = &mut reversed.response_hidden_json_strings[0];
-    assert!(range.start < range.end);
-    std::mem::swap(&mut range.start, &mut range.end);
-    assert!(matches!(
-        verify_redacted_fiat_payment_response(
-            &policy, &honest_fix.wire, &reversed, &spec, &[0x77; 32], &[0xAA; 32], profile
-        ),
-        Err(DreggFiRouterError::ZkTls(msg)) if msg.contains("hidden JSON string range")
-    ));
+    // An altered response record, or a receipt that keeps only one seat's signature, is refused.
+    let original = Receipt::from_bytes(FIAT_RECEIPT).expect("the fixture parses");
+    let mut altered = original.clone();
+    altered.response_records[0][10] ^= 1;
+    refused_with(check(&altered.to_bytes(), &pins, &server_id, at - 300, at + 300, &spec), "pqtlsn payment receipt");
+    let mut one_seat = original.clone();
+    one_seat.signatures.truncate(1);
+    refused_with(check(&one_seat.to_bytes(), &pins, &server_id, at - 300, at + 300, &spec), "pqtlsn payment receipt");
 
-    let rogue_key = JortsEv80SigningKey::generate(
-        draw_os_bytes::<32>().unwrap(),
-        draw_os_bytes::<20>().unwrap(),
-        4,
-    );
-    let rogue_salt = draw_os_bytes::<20>().unwrap();
-
-    // (3a) Forged notary key on `PqTlsnSessionExchangeReceipt` attestation:
-    let mut forged_receipt = honest_fix.receipt.clone();
-    let forged_tr_sig = rogue_key
-        .sign(
-            0,
-            &forged_receipt.attestation.transcript.endorsement_digest(),
-            &rogue_salt,
-        )
-        .unwrap();
-    forged_receipt.attestation.endorsements[0].public_key = rogue_key.public_key().to_vec();
-    forged_receipt.attestation.endorsements[0].signature = forged_tr_sig;
-    assert!(
-        verify_redacted_fiat_payment_response(
-            &policy,
-            &honest_fix.wire,
-            &forged_receipt,
-            &spec,
-            &[0x77; 32],
-            &[0xAA; 32],
-            profile
-        )
-        .is_err(),
-        "forged notary key on TLS session attestation MUST be rejected"
-    );
-
-    // (3b) Forged notary key on `SemBusPredicateDischarge` (`PqTlsnFact` over `DRGLINK/BUS/v1`):
+    // `PqTlsnFact`: the receipt's statement and signatures discharge the pin; a signature by a
+    // key that is not the seat's pinned key does not.
     let pin = SemBusPredicatePin {
         bus_schema: SCHEMA_PQTLSN_ORACLE_V1,
         required_commit48: None,
         kind: SemBusPredicateKind::PqTlsnFact {
-            committee: committee.clone(),
+            seat_pins: pins.clone(),
             expected_server_id: server_id,
-            expected_template: Some(tmpl),
-            min_timestamp: NOW_UNIX_S - 300,
-            max_timestamp: NOW_UNIX_S + 300,
+            expected_template: None,
+            min_timestamp: at - 300,
+            max_timestamp: at + 300,
         },
     };
-    let mut forged_endorsements = honest_fix.stmt_endorsements.clone();
-    forged_endorsements[0].public_key = rogue_key.public_key().to_vec();
-    forged_endorsements[0].signature = rogue_key
-        .sign(1, &honest_fix.wire_stmt.digest(), &rogue_salt)
-        .unwrap();
-    let forged_discharge = SemBusPredicateDischarge {
-        commit48: pqtlsn_statement_commit48(SCHEMA_PQTLSN_ORACLE_V1, &honest_fix.wire_stmt),
-        payload: SemBusDischargePayload::PqTlsnFact {
-            wire_statement: honest_fix.wire_stmt,
-            endorsements: forged_endorsements,
-        },
+    let discharge = |signatures: Vec<_>| SemBusPredicateDischarge {
+        commit48: pqtlsn_statement_commit48(SCHEMA_PQTLSN_ORACLE_V1, &payment.statement),
+        payload: SemBusDischargePayload::PqTlsnFact { statement: payment.statement.clone(), signatures },
     };
+    discharge(payment.signatures.clone()).verify(&pin, 100, profile).expect("the receipt's signatures discharge the pin");
+    let (other_pk, other_sk) = seat_key_pair(&[0x77; 32]);
+    let mut unpinned = payment.signatures.clone();
+    let seat = unpinned[0].seat;
+    unpinned[0] = seat_sign(seat, &other_pk, &other_sk, &payment.statement).unwrap();
     assert!(
-        forged_discharge.verify(&pin, 100, profile).is_err(),
-        "forged notary key on SemBusPredicateDischarge MUST be rejected"
+        discharge(unpinned).verify(&pin, 100, profile).is_err(),
+        "a signature under a key that is not the seat's pinned key must not discharge PqTlsnFact"
     );
 
-    // Negative Refuter 4: REPLAYED TLS SESSION (same `sid` or same `transcript_id`) -> REJECTED!
-    let mut replay_guard = PqTlsnFiatSessionReplayGuard::new();
-    replay_guard
-        .consume(honest_fix.wire_stmt.sid, honest_fix.wire_stmt.transcript_id)
-        .unwrap();
+    // Replayed session (same `sid` or same `transcript_id`) is refused.
+    let mut replay_guard = PqtlsnSessionReplayGuard::new();
+    replay_guard.consume(payment.sid, payment.transcript_id).unwrap();
     assert!(
-        matches!(
-            replay_guard.consume(honest_fix.wire_stmt.sid, [0x99; 32]),
-            Err(DreggFiRouterError::TamperDetected(_))
-        ),
+        matches!(replay_guard.consume(payment.sid, [0x99; 32]), Err(DreggFiRouterError::TamperDetected(_))),
         "replayed TLS session sid MUST be rejected"
     );
     assert!(
-        matches!(
-            replay_guard.consume([0x88; 32], honest_fix.wire_stmt.transcript_id),
-            Err(DreggFiRouterError::TamperDetected(_))
-        ),
+        matches!(replay_guard.consume([0x88; 32], payment.transcript_id), Err(DreggFiRouterError::TamperDetected(_))),
         "replayed TLS transcript_id MUST be rejected"
-    );
-
-    // Negative Refuter 5: CLASSICAL TLS 1.3 DOWNGRADE (`secp256r1 = 0x0017`) -> REJECTED!
-    let downgrade_res = prove_fiat_bank_tls_session(
-        &committee,
-        &signers,
-        scheme,
-        6,
-        GROUP_SECP256R1,
-        draw_os_bytes::<32>().unwrap(),
-        order_ctx,
-        tmpl,
-        "COMPLETED",
-        &expected_iban,
-        150_000,
-        profile,
-    );
-    assert!(
-        downgrade_res.is_err(),
-        "classical secp256r1 TLS 1.3 downgrade MUST be refused by PQ notary seats"
     );
 }
 

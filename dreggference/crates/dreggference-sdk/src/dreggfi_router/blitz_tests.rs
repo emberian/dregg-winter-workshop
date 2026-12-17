@@ -82,7 +82,7 @@ fn partial_lot_floor_respects_dust_bucket_cap_and_final_close() {
                     amount,
                     10,
                     0,
-                    &[(0, ExternalVenueKind::PqTlsnOtc, 64)],
+                    &[(0, ExternalVenueKind::PqtlsnOtc, 64)],
                 )
                 .unwrap();
             let mut remaining = amount;

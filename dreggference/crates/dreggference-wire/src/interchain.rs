@@ -43,7 +43,7 @@ pub enum ChainKind {
     Evm = 1,
     Solana = 2,
     LayerlessSpine = 3,
-    PqTlsnRail = 4,
+    PqtlsnRail = 4,
 }
 
 /// Errors raised by cross-chain `CoReceipt` validation, `pqtlsn` predicate matching, and settlement.
@@ -125,9 +125,11 @@ pub fn layerless_spine_scope(spine_id: &[u8; 32], genesis_tip_root: &[u8; 32]) -
 }
 
 /// Domain-separated `pqtlsn` off-chain fiat settlement rail scope (Wise / SEPA / bank API):
-/// `keccak256("DRGPOOL5/PQTLSN/SCOPE/v1" || committee_digest_32 || server_id_32)`.
-pub fn pqtlsn_rail_scope(committee_digest: &[u8; 32], server_id: &[u8; 32]) -> [u8; 32] {
-    keccak_cat_512(&[PQTLSN_SCOPE_DOMAIN, committee_digest, server_id])
+/// `keccak256("DRGPOOL5/PQTLSN/SCOPE/v1" || seat_pins_digest_32 || server_id_32)`, where
+/// `seat_pins_digest` is the digest of the pinned notary seat list
+/// (`panzk_zktls::pqtlsn_receipt::seat_pins_digest`, the statement's `seat_keys`).
+pub fn pqtlsn_rail_scope(seat_pins_digest: &[u8; 32], server_id: &[u8; 32]) -> [u8; 32] {
+    keccak_cat_512(&[PQTLSN_SCOPE_DOMAIN, seat_pins_digest, server_id])
 }
 
 /// Encode a 20-byte EVM ERC-20 address as a 32-byte canonical asset ID (left-padded with 12 zeros,
@@ -600,12 +602,12 @@ impl CrossChainCoReceiptTerms {
 // `pqtlsn` `GramPredicateAttestation` (Wise / SEPA Fiat Settlement Discharge over `DRGLINK/BUS/v1`)
 // -------------------------------------------------------------------------------------------------
 
-/// Post-quantum `(t, N)` notary-committee `pqtlsn` HTTPS predicate attestation discharging an
-/// off-chain fiat payment (e.g., Wise / SEPA instant transfer) against a `CrossChainCoReceiptTerms`
-/// via matching 48-byte `DRGLINK/BUS/v1` commitment!
+/// A `pqtlsn` HTTPS predicate attestation discharging an off-chain fiat payment (e.g., Wise / SEPA
+/// instant transfer) against a `CrossChainCoReceiptTerms` via matching 48-byte `DRGLINK/BUS/v1`
+/// commitment. `seat_pins_digest` names the pinned notary seats ([`pqtlsn_rail_scope`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GramPredicateAttestation {
-    pub committee_digest: [u8; 32],
+    pub seat_pins_digest: [u8; 32],
     pub server_id: [u8; 32],
     pub template_hash: [u8; 32],
     pub predicate_id: u64,
@@ -619,13 +621,13 @@ pub struct GramPredicateAttestation {
 
 impl GramPredicateAttestation {
     pub fn rail_scope(&self) -> [u8; 32] {
-        pqtlsn_rail_scope(&self.committee_digest, &self.server_id)
+        pqtlsn_rail_scope(&self.seat_pins_digest, &self.server_id)
     }
 
     pub fn statement_digest(&self) -> [u8; 32] {
         keccak_cat_512(&[
             PQTLSN_GRAM_PREDICATE_DOMAIN,
-            &self.committee_digest,
+            &self.seat_pins_digest,
             &self.server_id,
             &self.template_hash,
             &self.predicate_id.to_be_bytes(),
@@ -1644,7 +1646,7 @@ mod tests {
 
         // Now test pqtlsn GramPredicateAttestation (Wise/SEPA fiat settlement)!
         let gram = GramPredicateAttestation {
-            committee_digest: [0xA1; 32],
+            seat_pins_digest: [0xA1; 32],
             server_id: [0xA2; 32],
             template_hash: [0xA3; 32],
             predicate_id: 7,

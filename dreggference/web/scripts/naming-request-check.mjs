@@ -62,7 +62,7 @@ try {
 
   await mode("A web domain");
   await name.fill("example.org");
-  assert.deepEqual(await send(claim, "register"), { mode: "web_attested", name: "example.org", lab_notary: true });
+  assert.deepEqual(await send(claim, "register"), { mode: "web_attested", name: "example.org" });
 
   // A secret-holders lookup with no secret entered or held sends nothing.
   await mode("Secret holders");

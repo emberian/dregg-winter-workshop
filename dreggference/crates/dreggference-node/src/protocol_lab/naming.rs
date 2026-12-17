@@ -14,10 +14,13 @@
 //! - `scoped_secret` / `scoped_public`: `register_scoped_secret` / `register_scoped_public`. The
 //!   zero-reveal circuit proves `name_key = derive_name_key(name)` (the global-handle derivation),
 //!   so the SDK registers these modes by authenticated insertion with no proof.
-//! - `web_attested`: `register_web_attested` needs a `VerifiedWebAttestation`. Without
-//!   `"lab_notary": true` the route answers 422 with the reason. With it, the lab assembles a
-//!   `PqTlsnQuorumAttestation` signed by its own 2-of-3 ML-DSA-87 notary committee (the
-//!   construction of the SDK's four-mode test) and runs the real quorum verifier on it.
+//! - `web_attested`: `register_web_attested` needs a `VerifiedWebAttestation`, which only a
+//!   `pqtlsn` receipt yields (`VerifiedWebAttestation::verify_receipt`): the request carries
+//!   `pqtlsn_receipt_b64` (a receipt of `GET /.well-known/dregg.json` on the domain), the notary's
+//!   `seat_pins_hex`, and the `pk_prf_hex` / `owner_cap_commit_hex` whose owner root the page
+//!   states. The record is registered under that owner root. Without a receipt the route answers
+//!   422 with the reason. The page is read from the receipt's disclosed `SATS_0`; that disclosure
+//!   is temporary: the witnessed-call proof replaces it.
 //!
 //! `POST /v1/lab/naming/directory` reads what the directory itself publishes and changes nothing:
 //! the finalized roots, the epoch, the count, and for each occupied slot its 50-byte key, record
@@ -28,7 +31,7 @@
 //! [`EpochPirClient`], and runs the 2-phase lookup.
 
 use std::sync::Mutex;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::Instant;
 
 use dark_pouw::stream_reinspire::{BsgsSubringConfig, BsgsSubringResponse, Q_STREAM};
 use dark_pouw::xof::SeedSource;
@@ -47,13 +50,7 @@ use dsig_realcrypto::mlkem1024::{self, DK_BYTES as MLKEM1024_DK_BYTES, EK_BYTES 
 use dsig_realcrypto::sha256::sha256;
 use dsig_slab::micro_voleith::MicroVoleithProfile;
 use panzk_passkey::prf_custody::FaceIdPrfCustody;
-use panzk_zktls::pqtlsn_bridge::{
-    PqSeatPin, PqSeatScheme, PqTlsnCommittee, PqTlsnDeferredTranscript, PqTlsnQuorumAttestation,
-    PqTlsnReleaseBinding, PqTlsnSeatEndorsement, GROUP_X25519_MLKEM768, PQTLSN_BRIDGE_DOMAIN,
-    PQTLSN_ENGINE_AUTHENTICATED,
-};
-use panzk_zktls::{ExchangeWire, PqGroupPolicy, PqNamedGroup, WireRecord};
-use qsag_cred::{ml_dsa_keygen_from_seed, ml_dsa_sign_deterministic, MlDsaLevel};
+use panzk_passkey::prf_custody::compute_owner_root;
 use rand_core::{OsRng, RngCore};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use serde_json::{json, Value};
@@ -330,8 +327,14 @@ pub fn handle_register(body: &Value) -> (u16, Value) {
         Ok(r) => r,
         Err(resp) => return resp,
     };
-    let lab_notary = bool_field(body, "lab_notary");
-    match with_lab(|lab| register_in(lab, &req, lab_notary, bool_field(body, "include_artifacts"))) {
+    let web_claim = match req.kind {
+        ModeKind::WebAttested => match parse_web_claim(body) {
+            Ok(c) => c,
+            Err(resp) => return resp,
+        },
+        _ => None,
+    };
+    match with_lab(|lab| register_in(lab, &req, web_claim.as_ref(), bool_field(body, "include_artifacts"))) {
         Ok(resp) => resp,
         Err(e) => (500, json!({"error": e})),
     }
@@ -362,7 +365,37 @@ pub fn handle_directory(_body: &Value) -> (u16, Value) {
     }
 }
 
-fn register_in(lab: &mut NamingLab, req: &ModeRequest, lab_notary: bool, artifacts: bool) -> (u16, Value) {
+/// What a `web_attested` registration brings: a `pqtlsn` receipt of the domain's well-known page,
+/// the notary's seat pins, and the record keys whose owner root the page states.
+struct WebClaim {
+    receipt: Vec<u8>,
+    seat_pins: Vec<[u8; 32]>,
+    pk_prf: [u8; 32],
+    owner_cap_commit: [u8; 32],
+}
+
+/// The well-known page a web-attested domain states its owner root on.
+pub const WEB_OWNER_PATH: &str = "/.well-known/dregg.json";
+
+fn parse_web_claim(body: &Value) -> Result<Option<WebClaim>, (u16, Value)> {
+    let Some(receipt_b64) = str_field(body, "pqtlsn_receipt_b64") else { return Ok(None) };
+    let receipt = BASE64.decode(receipt_b64).map_err(|e| bad_request(format!("pqtlsn_receipt_b64: {e}")))?;
+    let seat_pins = body
+        .get("seat_pins_hex")
+        .and_then(Value::as_array)
+        .ok_or_else(|| bad_request("seat_pins_hex (array of 64-hex seat pins) is required with a receipt"))?
+        .iter()
+        .map(|v| v.as_str().and_then(parse_hex32).ok_or_else(|| bad_request("each seat pin must be 64 hex chars")))
+        .collect::<Result<Vec<_>, _>>()?;
+    let hex32 = |field: &str| {
+        str_field(body, field)
+            .and_then(parse_hex32)
+            .ok_or_else(|| bad_request(format!("{field} must be 64 hex chars")))
+    };
+    Ok(Some(WebClaim { receipt, seat_pins, pk_prf: hex32("pk_prf_hex")?, owner_cap_commit: hex32("owner_cap_commit_hex")? }))
+}
+
+fn register_in(lab: &mut NamingLab, req: &ModeRequest, web_claim: Option<&WebClaim>, artifacts: bool) -> (u16, Value) {
     if lab.dir.registered_count() >= MAX_LAB_REGISTRATIONS {
         let mut v = lab.summary();
         v["error"] = json!(format!(
@@ -495,43 +528,61 @@ fn register_in(lab: &mut NamingLab, req: &ModeRequest, lab_notary: bool, artifac
         }
         ModeKind::WebAttested => {
             let domain = req.web_domain();
-            if !lab_notary {
+            let Some(claim) = web_claim else {
                 return (
                     422,
                     json!({
-                        "error": "register_web_attested requires a VerifiedWebAttestation, constructible only by \
-                                  verify_pqtlsn_session_exchange (a live pqtlsn TLS 1.3 session with ZK HTTP/JSON \
-                                  proof) or verify_pqtlsn_quorum_attestation (a notary quorum over a TLS transcript); \
-                                  the lab runs no TLS session",
+                        "error": "register_web_attested requires a VerifiedWebAttestation, which only a pqtlsn receipt \
+                                  yields; the lab runs no TLS session",
                         "mode": "web_attested",
                         "domain": domain,
-                        "notes": "send \"lab_notary\": true to register through the quorum verifier with a lab-local \
-                                  2-of-3 ML-DSA-87 committee signing a fixture transcript for this domain (the \
-                                  construction used by the SDK's own four-mode test); that attests the lab \
-                                  committee's signatures, not WebPKI ownership",
+                        "notes": format!("send pqtlsn_receipt_b64 (a receipt of GET {WEB_OWNER_PATH} on the domain, whose \
+                                  JSON states owner_auth_root), seat_pins_hex (the notary's seat pins) and the \
+                                  pk_prf_hex / owner_cap_commit_hex whose owner root the page states"),
                     }),
                 );
-            }
-            let (att, att_info) = match lab_notary_attestation(domain, owner_auth_root, lab.generation) {
-                Ok(x) => x,
-                Err(e) => return e,
             };
+            let web_owner = compute_owner_root(&claim.pk_prf, &claim.owner_cap_commit);
+            let t = Instant::now();
+            let att = match VerifiedWebAttestation::verify_receipt(
+                domain,
+                web_owner,
+                &claim.receipt,
+                &claim.seat_pins,
+                WEB_OWNER_PATH,
+                "owner_auth_root",
+                0,
+            ) {
+                Ok(a) => a,
+                Err(e) => return naming_err("VerifiedWebAttestation::verify_receipt", e),
+            };
+            verify_ms = ms_since(t);
             name_key = match derive_web_attested_name_key(domain) {
                 Ok(k) => k,
                 Err(e) => return naming_err("derive_web_attested_name_key", e),
             };
+            let web_record = NamingRecord { pk_prf: claim.pk_prf, owner_cap_commit: claim.owner_cap_commit, ..record.clone() };
             let t = Instant::now();
-            slot_idx = match lab.dir.register_web_attested(&att, &record) {
+            slot_idx = match lab.dir.register_web_attested(&att, &web_record) {
                 Ok(s) => s,
                 Err(e) => return naming_err("ObliviousDirectory::register_web_attested", e),
             };
             apply_ms = ms_since(t);
             scope_mode = NamingScopeMode::WebAttested { domain: domain.to_string() };
             extra.insert("domain".into(), json!(domain));
-            extra.insert("attestation".into(), att_info);
+            extra.insert(
+                "attestation".into(),
+                json!({
+                    "verifier": "VerifiedWebAttestation::verify_receipt",
+                    "owner_auth_root_hex": hex(&web_owner),
+                    "named_group": att.named_group(),
+                    "statement_digest_hex": hex(&att.statement_digest()),
+                    "attestation_nullifier_hex": hex(&att.attestation_nullifier()),
+                }),
+            );
             notes.push(
-                "web attestation from a lab-local 2-of-3 ML-DSA-87 notary committee over a fixture TLS transcript \
-                 (no TLS session ran); the quorum verifier, SNI and PQ group checks are real"
+                "web attestation from a pqtlsn receipt checked under the given seat pins; the page is read from \
+                 the receipt's disclosed SATS_0"
                     .into(),
             );
         }
@@ -573,110 +624,6 @@ fn register_in(lab: &mut NamingLab, req: &ModeRequest, lab_notary: bool, artifac
         map.extend(extra);
     }
     (200, v)
-}
-
-/// Builds and verifies a `VerifiedWebAttestation` for `domain` from a lab-local notary quorum.
-/// Construction follows `four_pki_modes_and_unified_address_resolver_hit_webmiss_airgap` in
-/// `dreggference_sdk::oblivious_naming` tests.
-fn lab_notary_attestation(
-    domain: &str,
-    owner_auth_root: [u8; 32],
-    generation: u64,
-) -> Result<(VerifiedWebAttestation, Value), (u16, Value)> {
-    let fail = |stage: &str, e: String| (500, json!({"error": format!("{stage}: {e}"), "stage": stage}));
-    let t = Instant::now();
-    let keys: Vec<_> = (0..3u8)
-        .map(|i| ml_dsa_keygen_from_seed(MlDsaLevel::MlDsa87, &derive32(&format!("dreggference-lab/notary/{i}"), generation)))
-        .collect();
-    let mut pins = Vec::with_capacity(3);
-    for (pk, _) in &keys {
-        pins.push(PqSeatPin::from_public_key(PqSeatScheme::MlDsa87, pk).map_err(|e| fail("PqSeatPin", format!("{e:?}")))?);
-    }
-    let committee = PqTlsnCommittee::new(2, pins).map_err(|e| fail("PqTlsnCommittee::new", format!("{e:?}")))?;
-    let group_policy = PqGroupPolicy::Exact(PqNamedGroup::X25519MlKem768);
-    let wire = ExchangeWire {
-        request_seq: 0,
-        request: WireRecord {
-            ciphertext: format!("GET /.well-known/dregg.json HTTP/1.1\r\nHost: {domain}\r\n\r\n").into_bytes(),
-            tag: [0x11; 16],
-        },
-        response_seq: 0,
-        response: WireRecord {
-            ciphertext: format!("HTTP/1.1 200 OK\r\n\r\n{{\"owner_auth_root\":\"{}\"}}", hex(&owner_auth_root)).into_bytes(),
-            tag: [0x22; 16],
-        },
-    };
-    let (req_record_digest, resp_record_digest) =
-        wire.record_digests().map_err(|e| fail("ExchangeWire::record_digests", format!("{e:?}")))?;
-    let fixture = |tag: &str| derive32(&format!("dreggference-lab/notary-fixture/{tag}"), generation);
-    let sc = |i: u8| {
-        let mut d = [0u8; 50];
-        d[..32].copy_from_slice(&fixture(&format!("share-{i}")));
-        d
-    };
-    let transcript = PqTlsnDeferredTranscript {
-        threshold: committee.threshold(),
-        committee_size: committee.size(),
-        committee_digest: committee.digest(),
-        share_commitments: vec![sc(0), sc(1), sc(2)],
-        session_id: fixture("session-id"),
-        context: fixture("context"),
-        engine: PQTLSN_ENGINE_AUTHENTICATED,
-        sni_hostname: domain.as_bytes().to_vec(),
-        timestamp_unix_s: SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0),
-        named_group: GROUP_X25519_MLKEM768,
-        cipher_suite: 0x1303,
-        hello_hash: fixture("hello-hash"),
-        handshake_hash: fixture("handshake-hash"),
-        opened_shts: fixture("opened-shts"),
-        request_seq: 0,
-        req_record_digest,
-        response_seq: 0,
-        resp_record_digest,
-        release_binding: PqTlsnReleaseBinding::Deferred {
-            sats_commit: fixture("sats-commit"),
-            pad_commit: fixture("pad-commit"),
-            release_lock: fixture("release-lock"),
-        },
-    };
-    let msg = transcript.signing_message();
-    let mut endorsements = Vec::with_capacity(2);
-    for seat in [0usize, 2] {
-        let signature = ml_dsa_sign_deterministic(&keys[seat].1, &msg, PQTLSN_BRIDGE_DOMAIN)
-            .ok_or_else(|| fail("ml_dsa_sign_deterministic", "signing failed".into()))?;
-        endorsements.push(PqTlsnSeatEndorsement {
-            seat,
-            scheme: PqSeatScheme::MlDsa87,
-            public_key: keys[seat].0.clone(),
-            signature,
-        });
-    }
-    let sig_bytes: usize = endorsements.iter().map(|e| e.signature.len()).sum();
-    let att = PqTlsnQuorumAttestation::assemble(transcript, endorsements);
-    let sign_ms = ms_since(t);
-    let t = Instant::now();
-    let verified = VerifiedWebAttestation::verify_pqtlsn_quorum_attestation(
-        domain,
-        owner_auth_root,
-        &committee,
-        &group_policy,
-        &wire,
-        &att,
-    )
-    .map_err(|e| naming_err("VerifiedWebAttestation::verify_pqtlsn_quorum_attestation", e))?;
-    let verify_ms = ms_since(t);
-    let info = json!({
-        "verifier": "VerifiedWebAttestation::verify_pqtlsn_quorum_attestation",
-        "committee": "lab-local 2-of-3 ML-DSA-87",
-        "endorsing_seats": [0, 2],
-        "signature_bytes": sig_bytes,
-        "named_group": format!("{:?}", verified.named_group()),
-        "transcript_digest_hex": hex(&verified.transcript_digest()),
-        "attestation_nullifier_hex": hex(&verified.attestation_nullifier()),
-        "sign_ms": sign_ms,
-        "verify_ms": verify_ms,
-    });
-    Ok((verified, info))
 }
 
 /// Handler for `POST /v1/lab/naming/pir-query`.
@@ -919,11 +866,34 @@ mod tests {
         let (s, v) = handle_register(&json!({"mode": "scoped_public", "name": "inbox"}));
         assert_eq!(s, 200, "{v}");
 
-        // WebAttested: refused without the lab notary, registered with it.
-        let (s, v) = handle_register(&json!({"mode": "web_attested", "name": "ember.software"}));
+        // WebAttested: refused without a receipt, registered with the `web-owner` fixture (a pqtlsn
+        // receipt of `alice.test` stating the owner root of `pk_prf = [0x43; 32]`,
+        // `owner_cap_commit = [0x44; 32]`).
+        let (s, v) = handle_register(&json!({"mode": "web_attested", "name": "alice.test"}));
         assert_eq!(s, 422, "{v}");
         assert!(v["notes"].is_string());
-        let (s, v) = handle_register(&json!({"mode": "web_attested", "name": "x", "domain": "ember.software", "lab_notary": true}));
+        let fixture = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../panzk/crates/panzk-zktls/tests/fixtures/pqtlsn/");
+        let receipt = std::fs::read(format!("{fixture}web-owner.pqtlsn")).unwrap();
+        let pins: Vec<String> = std::fs::read_to_string(format!("{fixture}web-owner.pins.hex"))
+            .unwrap()
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(str::to_string)
+            .collect();
+        let claim = |domain: &str| {
+            json!({
+                "mode": "web_attested",
+                "name": domain,
+                "pqtlsn_receipt_b64": BASE64.encode(&receipt),
+                "seat_pins_hex": pins,
+                "pk_prf_hex": hex(&[0x43; 32]),
+                "owner_cap_commit_hex": hex(&[0x44; 32]),
+            })
+        };
+        let (s, v) = handle_register(&claim("bob.test"));
+        assert_eq!(s, 422, "a receipt of alice.test does not attest bob.test: {v}");
+        let (s, v) = handle_register(&claim("alice.test"));
         assert_eq!(s, 200, "{v}");
         eprintln!("register web_attested: {v}");
 

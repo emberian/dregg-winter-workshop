@@ -36,18 +36,16 @@ The daemon must remain on Solana Devnet, enable CORS for the app origin, and ret
   "relayer_pubkey": "base58",
   "relayer_owner_root": "64 hex digits",
   "recent_txs": [],
-  "pqtlsn_committee": {
-    "threshold": 2,
-    "seats": [{ "scheme_tag": "0308", "public_key_b64": "base64" }],
-    "seat_keys_digest": "64 hex digits",
-    "committee_digest": "100 hex digits"
+  "pqtlsn_seats": {
+    "seat_pins": ["64 hex digits"],
+    "seat_pins_digest": "64 hex digits"
   },
   "fiat_escrows": { "total": 0, "pending": 0 },
   "cross_layer_spent_l1_nullifiers": 0
 }
 ```
 
-`pqtlsn_committee` is the daemon's pinned notary committee (from `config.json`, or a `(2, 3)` devnet committee whose seat seeds are `0600` keyfiles in the state directory). `cross_layer_spent_l1_nullifiers` counts `DRGPOOL5` note nullifiers spent by settlements that never reach `DRGPOOL5`.
+`pqtlsn_seats` is the daemon's pinned notary seats: the SHA3-256 of each seat's ML-DSA-87 key, in seat order (from `config.json`'s `pqtlsn_seat_pins_hex`, or three devnet seats whose ML-DSA-87 seeds are `0600` keyfiles `pqtlsn_notary_seat_{i}.key` in the state directory), and their digest, which a statement's `seat_keys` must equal. `cross_layer_spent_l1_nullifiers` counts `DRGPOOL5` note nullifiers spent by settlements that never reach `DRGPOOL5`.
 
 The browser derives the canonical pool address from `pool_id` and the pinned
 Devnet program. It checks the scope using Devnet genesis and compares the
@@ -439,12 +437,12 @@ Authenticated operator sanctions route (`Authorization: Bearer <admin_token>`) t
 
 ## `POST /v1/fiat/escrow` & `GET /v1/receipt/<pickup_token>`
 
-- `POST /v1/fiat/escrow` locks a maker's funded shielded fiat/Web2 HTTPS `CoReceipt` escrow. The body carries `asset`, `terms_bytes`, `fill_secret`, `escrow_salt`, `expected_server_id`, `expected_status`, `expected_recipient_iban_hash`, `min_amount_cents`, `min_timestamp`, `max_timestamp`, and `funding_joinsplit`: a `/v1/relay/joinsplit` body (mandatory `Qrom128` PoI, no discovery frames or predicted placement, zero memo hash) whose `cm_out0` is the escrow note `terms.initial_note(fill_secret, escrow_salt)`, with `public_withdraw_amount = 0`, `relayer_fee = 0` and no `recipient`. The escrow is backed by the notes that JoinSplit spends. A request carrying `committee_seats` or `committee_threshold` is refused: settlement endorsements are checked only against the daemon's pinned committee (`/v1/status` `pqtlsn_committee`), and the statement's `seat_keys`, `seats` and `threshold` must name it. Neither the escrow note, its change, nor the USDC proceeds of its `pqtlsn` settlement are inserted into `DRGPOOL5`; all live in the spine tree (`escrow_tree` / `output_tree` are `"layerless_spine"`, and the proceeds memo is served under `spine_tree.drgdisc2_memos`). Escrows persist in `ledger.json` across restarts.
+- `POST /v1/fiat/escrow` locks a maker's funded shielded fiat/Web2 HTTPS `CoReceipt` escrow. The body carries `asset`, `terms_bytes`, `fill_secret`, `escrow_salt`, `expected_server_id`, `request_prefix` (the bank call's request line prefix, e.g. `GET /v1/transfers/`), `expected_status`, `expected_reference`, `expected_recipient_iban_hash`, `expected_currency`, `min_amount_cents`, `min_timestamp`, `max_timestamp`, and `funding_joinsplit`: a `/v1/relay/joinsplit` body (mandatory `Qrom128` PoI, no discovery frames or predicted placement, zero memo hash) whose `cm_out0` is the escrow note `terms.initial_note(fill_secret, escrow_salt)`, with `public_withdraw_amount = 0`, `relayer_fee = 0` and no `recipient`. The escrow is backed by the notes that JoinSplit spends. A request carrying `seat_pins` is refused: settlement is a `pqtlsn` receipt of the payer's bank confirmation (onion route `3`, body `{escrow_id, receipt_b64, recipient_descriptor_b64}`), checked only under the daemon's pinned seats (`/v1/status` `pqtlsn_seats`); the response's JSON `status`, `reference`, `recipient_iban_hash`, `currency` and `amount_cents` must meet the escrow's terms. The response is read from the receipt's disclosed `SATS_0`, which the witnessed-call proof will replace. Neither the escrow note, its change, nor the USDC proceeds of its `pqtlsn` settlement are inserted into `DRGPOOL5`; all live in the spine tree (`escrow_tree` / `output_tree` are `"layerless_spine"`, and the proceeds memo is served under `spine_tree.drgdisc2_memos`). Escrows persist in `ledger.json` across restarts.
 - `GET /v1/receipt/<pickup_token>` retrieves deferred large onion responses that exceed the hard `2048 B` `AffineSurbEnvelope` cell width.
 
 ## `POST /v1/onion/submit`
 
-Submits a gasless `Pool5JoinSplit`, `ShieldedCoReceipt` swap, `PqTlsnFiatCoReceipt`, or `WibeClaim` request through a 3-hop `dregg-onion` (`ML-KEM-768 + Decaf448`) Sphinx/HORNET envelope carrying a single-use `180 B` `AffineSurbEnvelope` return ticket (`reply_payload_len <= 2048`, `0` IP-to-nullifier correlation) with bounded multi-tick sliding replay protection:
+Submits a gasless `Pool5JoinSplit`, `ShieldedCoReceipt` swap, `PqtlsnFiatCoReceipt`, or `WibeClaim` request through a 3-hop `dregg-onion` (`ML-KEM-768 + Decaf448`) Sphinx/HORNET envelope carrying a single-use `180 B` `AffineSurbEnvelope` return ticket (`reply_payload_len <= 2048`, `0` IP-to-nullifier correlation) with bounded multi-tick sliding replay protection:
 
 ```json
 {
@@ -521,7 +519,7 @@ return `title`, `profile`, ordered `steps` with `role`, `action` and
 | `POST /v1/lab/market/run` | `{seed}` | Verify signed offers against a local model manifest and simulated bonds. Redraw after the selected operator starts unbonding. |
 | `POST /v1/lab/projection/run` | `{seed}` | Run an encrypted pattern match on a small insecure test ring, including a signed incorrect answer that fails the arithmetic check. |
 | `POST /v1/lab/tab/run` | `{seed,ticks}` | Release 1–8 ticks, collect a cumulative voucher in the grace period and refund the unused balance in memory. |
-| `POST /v1/lab/naming/register` | `{mode: "scoped_secret" \| "scoped_public" \| "web_attested" \| "global_handle", name, domain?, scope_secret_hex?, owner_root_hex?, lab_notary?, include_artifacts?}` or `{reset: true}` | Registration into a lab-owned `ObliviousDirectory` (depth 8, 32 registrations, then `409`). `global_handle` runs the zero-reveal prove → verify → apply path; the scoped modes are authenticated insertions without a proof (`proof_bytes: 0`). `web_attested` is `422` unless `lab_notary: true`, which signs a fixture transcript with a lab-local 2-of-3 ML-DSA-87 committee (not a WebPKI attestation). |
+| `POST /v1/lab/naming/register` | `{mode: "scoped_secret" \| "scoped_public" \| "web_attested" \| "global_handle", name, domain?, scope_secret_hex?, owner_root_hex?, pqtlsn_receipt_b64?, seat_pins_hex?, pk_prf_hex?, owner_cap_commit_hex?, include_artifacts?}` or `{reset: true}` | Registration into a lab-owned `ObliviousDirectory` (depth 8, 32 registrations, then `409`). `global_handle` runs the zero-reveal prove → verify → apply path; the scoped modes are authenticated insertions without a proof (`proof_bytes: 0`). `web_attested` is `422` unless the body carries `pqtlsn_receipt_b64` (a `pqtlsn` receipt of `GET /.well-known/dregg.json` on the domain, whose JSON states `owner_auth_root`), `seat_pins_hex` and the `pk_prf_hex` / `owner_cap_commit_hex` whose owner root the page states. |
 | `POST /v1/lab/naming/pir-query` | `{mode, name, domain?, scope_secret_hex?, owner_root_hex?, tamper?}` | `EpochPirMirror` snapshot of the lab directory (cached per root) and an `EpochPirClient` lookup: `result` `hit` \| `gap_miss` \| `rejected`, `gap_lo_hex`, `gap_hi_hex`, `non_existence_verified`, `record`, `sk_reads`, `pir_ms`, `compile_ms`. |
 | `POST /v1/lab/ble/demo` | `{message? (≤256 B), corrupt_roommate?, include_artifacts?, tier?: "everyday80" \| "standard128"}` | `DRGBLE1` depth-12, 3-choice Cuckoo: register alice and a roommate, encrypt, `Phi71LnpLiteZk` decryptability proof, verify, decrypt, roommate isolation. The message itself is sealed under the 32-byte `k_note` with AES-128-GCM by the route. |
 | `POST /v1/lab/lair/step` | `{action: "umem_turn" \| "soonvar_pipeline" \| "lvar_narrow" \| "reactive_stream" \| "ratchet" \| "reset", ...}` | `PrefixRadixUmem` turns with blind frames (50 B per blind sibling) and `diff_since`; `Soonvar` `call_on_soon` chains; LVar interval narrowing ending in `Unsatisfiable` (`disjoint: true`); a standing `ReactiveTrigger` with replay refusal; `MetaOp::RatchetOptimize` trials (`trial: "valid_optimization" \| "goodhart_lobotomy" \| "zero_drop_spam"`). |
