@@ -8,8 +8,8 @@
 //!   [`ONION_STAMP_D16_SLBC`]) and NIST FIPS 204 `ML-DSA-44` batch-root signatures
 //!   (`qsag_cred::fips204_ntt`). Because blind issuance is a single non-interactive commitment
 //!   admission (`leaf = TurboSHAKE256("DRGSTMP2/LEAF/v1" || epoch || relay_tier || auth_ticks || secret)`)
-//!   with zero linear interactive blind rounds, concurrent issuance is unconditionally immune to
-//!   ROS / Wagner `k`-tree attacks.
+//!   with zero linear interactive blind rounds, concurrent issuance has no ROS / Wagner `k`-tree
+//!   problem.
 //! - **Blind Relay-Binding & Public Tier Pricing (Zero Cross-Relay Spend, Zero Mint Leak):**
 //!   The client commits `(epoch, relay_id, tier, auth_ticks, secret)` into `leaf` before sending
 //!   only the 50-byte `leaf` digest to the mint. The mint learns `0` bits about `relay_id`,
@@ -33,11 +33,45 @@
 //!     ZK ops on steady-state conveyor ticks).
 //!   - **Mode B ([`BlindStamp`]):** Stateless per-packet stamp (`auth_ticks = 0`) attached inside
 //!     an onion layer for single-shot dead-drop PIR pickups or ad-hoc droplets.
+//!
+//! ## A spent stamp is an Authmesh grant
+//!
+//! What a stamp's proof proves is the public statement of an Authmesh grant ([`stamp_grant`]),
+//! presented in zero knowledge:
+//!
+//! - **root**: the mint, as the principal of the tier's `ML-DSA-44` key
+//!   ([`PqMintPublicKey::principal`], `PrincipalGenesis::of_key`);
+//! - **holder**: the anonymous bearer, one fixed principal no presenter chooses
+//!   ([`stamp_bearer`]). A holder derived from the nullifier would be chosen by whoever grinds
+//!   secrets, and a holder equal to the root acts for the root on every object;
+//! - **scope**: one object, this relay's bandwidth in this epoch ([`relay_bandwidth`]): the
+//!   relay id names the bushel and the epoch the instance, so a stamp for one relay or epoch
+//!   covers no other;
+//! - **operations**: the bit of its tier;
+//! - **slice**: `[0, authorized_ticks)` for a [`EpochPass`], `[0, 1)` (one packet) for a
+//!   [`BlindStamp`];
+//! - **expiry**: its epoch; no third-party caveats.
+//!
+//! [`RelayStampVerifier`] decides acceptance with `dregg_authmesh`, whose decisions are
+//! compiled from `PanZk.Authmesh.Decision` and proved equal to the kernel
+//! (`PanZk.Authmesh.DecisionSound`): `AuthCtx::of_grant` at the relay's own object and epoch,
+//! then `acts_for(tier)` is the mint exactly when the stamp is for this relay, this epoch and
+//! this tier (`covers64`, `permits64`, `live64`), and `Meter::debit` admits the ticks asked for
+//! exactly when they are positive and within the slice (`debit64`). The relay asks those
+//! questions about the statement before it pays for the proof, and accepts only when the
+//! signature and the proof verify too: they are what answers for the grant's issuance. The
+//! nullifier table is the consumed set of these one-shot presentations.
+//!
+//! What stays outside Authmesh is policy data, not authority: the tier-to-ticks price table
+//! ([`StampTier::max_authorized_ticks`], a public parameter of the mint, checked as part of
+//! issuance) and the relay's own ceiling on the passes it serves
+//! ([`RelayStampVerifier::with_max_epoch_pass_ticks`]).
 
 use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::{Mutex, OnceLock};
 
+use dregg_authmesh::{AuthCtx, AuthGrant, GrantScope, Meter, PrincipalGenesis, PrincipalId, Target, compact_index, digest50};
 use dsig_binfield::BinZkProfile;
 use dsig_field::keccak::{DIGEST_BYTES, turboshake256, words_to_digest50 as pub_words_to_digest50};
 use dsig_field::rng::XofRng;
@@ -181,12 +215,20 @@ pub enum StampError {
     InvalidWireLength { have: usize, want: usize },
     InvalidWireFormat(&'static str),
     InvalidTier(u8),
+    /// A mint's batch membership is for another epoch than the client's request.
     WrongEpoch { have: u64, want: u64 },
-    WrongRelay { have: u32, want: u32 },
+    /// A tier of the wrong mode: an epoch-pass tier where a stateless one is asked, or the
+    /// reverse.
     WrongTier { have: u8, want: u8 },
+    /// The stamp's grant does not make this relay serve its tier for the mint: Authmesh's
+    /// `actsFor` at this relay's bandwidth in this epoch is not the mint. The stamp is for
+    /// another relay, another epoch or another tier.
+    NotGranted,
     InvalidSignature,
     InvalidProof,
     DoubleSpend,
+    /// The ticks asked for are none, or more than the grant's slice (`Meter::debit`); or a pass's
+    /// denomination is above the relay's ceiling.
     TickCapExceeded { requested: u32, authorized: u32 },
     NullifierTableFull,
     BatchFull,
@@ -723,6 +765,7 @@ impl StampBatchTree {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PqMintPublicKey {
     pk_bytes: [u8; MLDSA44_PK_BYTES],
+    principal: PrincipalId,
 }
 
 impl PqMintPublicKey {
@@ -731,11 +774,16 @@ impl PqMintPublicKey {
         if qsag_cred::fips204_ntt::pk_decode(&MlDsaLevel::MlDsa44.params(), &bytes).is_none() {
             return Err(StampError::BadPublicKey("invalid ML-DSA-44 public key encoding"));
         }
-        Ok(Self { pk_bytes: bytes })
+        Ok(Self { principal: PrincipalGenesis::of_key(&bytes).id(), pk_bytes: bytes })
     }
 
     pub fn as_bytes(&self) -> &[u8; MLDSA44_PK_BYTES] {
         &self.pk_bytes
+    }
+
+    /// The Authmesh principal of this key: the root of every stamp it signs a batch for.
+    pub fn principal(&self) -> PrincipalId {
+        self.principal
     }
 
     /// Client Step 1 (1-round, ROS-immune): blind `msg` into a 50-byte `TurboSHAKE256` leaf
@@ -1300,6 +1348,24 @@ impl ExactNullifierTable {
         }
     }
 
+    /// Record `nullifier` once `verified` says its stamp's signature and proof check, refusing a
+    /// nullifier already recorded. Nothing is recorded for a stamp that does not verify.
+    fn spend_verified(&mut self, nullifier: &[u8; DIGEST50_BYTES], verified: impl FnOnce() -> bool) -> Result<(), StampError> {
+        if self.contains(nullifier) {
+            return Err(StampError::DoubleSpend);
+        }
+        if self.is_full() {
+            return Err(StampError::NullifierTableFull);
+        }
+        if !verified() {
+            return Err(StampError::InvalidProof);
+        }
+        if !self.check_and_insert(nullifier)? {
+            return Err(StampError::DoubleSpend);
+        }
+        Ok(())
+    }
+
     /// Clear all recorded nullifiers (called on epoch rollover).
     pub fn clear(&mut self) {
         self.slots.fill([0u8; DIGEST50_BYTES]);
@@ -1326,6 +1392,46 @@ impl ExactNullifierTable {
 
     pub fn bytes(&self) -> usize {
         self.slots.len() * DIGEST50_BYTES
+    }
+}
+
+// ============================================================================
+// The Authmesh Grant of a Stamp
+// ============================================================================
+
+/// The high word of the bushel id of a relay's bandwidth (`"STMP"`); the low word is the relay
+/// id.
+pub const RELAY_BANDWIDTH_BUSHEL_TAG: u64 = (u32::from_be_bytes(*b"STMP") as u64) << 32;
+
+/// The object a stamp is spent on: the bandwidth of relay `relay_id` in `epoch`. The relay id
+/// names the bushel and the epoch the instance, so two relays or two epochs are two objects.
+pub fn relay_bandwidth(relay_id: u32, epoch: u64) -> Target {
+    (RELAY_BANDWIDTH_BUSHEL_TAG | u64::from(relay_id), epoch)
+}
+
+/// The holder of every stamp grant: the anonymous bearer. It is one principal fixed by a label,
+/// so no presenter chooses it and it is never a mint's principal unless that mint chose its own
+/// key to make it so.
+pub fn stamp_bearer() -> PrincipalId {
+    static BEARER: OnceLock<PrincipalId> = OnceLock::new();
+    *BEARER.get_or_init(|| compact_index(&digest50(b"dregg-onion.DRGSTMP2.bearer.v1", &[])))
+}
+
+/// The grant a stamp's statement makes: on [`relay_bandwidth`]`(ctx.relay_id, ctx.epoch)`, the
+/// bearer may act for `mint` on the operation of tier `ctx.tier`, spending `[0, slice_len)`
+/// units, until `ctx.epoch`. A stamp whose signature and proof verify under `mint`'s key for
+/// `ctx` was issued with this grant.
+pub fn stamp_grant(mint: PrincipalId, ctx: &StampContext, slice_len: u64) -> AuthGrant {
+    let (bushel, instance) = relay_bandwidth(ctx.relay_id, ctx.epoch);
+    AuthGrant {
+        root: mint,
+        holder: stamp_bearer(),
+        scope: GrantScope::Object(bushel, instance),
+        ops_mask: 1u64.checked_shl(u32::from(ctx.tier)).unwrap_or(0),
+        offset: 0,
+        cap: slice_len,
+        expiry_era: ctx.epoch,
+        caveats: Vec::new(),
     }
 }
 
@@ -1382,9 +1488,10 @@ impl TierMintKeys {
     }
 }
 
-/// Local per-relay `DRGSTMP2` verifier enforcing relay-binding, epoch-binding, tier-binding,
-/// FIPS 204 `ML-DSA-44` batch-root signature validity, 128-bit QROM ZK Merkle membership +
-/// nullifier consistency, and exact double-spend rejection.
+/// One relay's acceptance of `DRGSTMP2` stamps in its current epoch. Whether a stamp is for
+/// this relay, this epoch and this tier, and covers the ticks asked for, is decided by Authmesh
+/// on the stamp's grant ([`stamp_grant`]); the `ML-DSA-44` batch-root signature and the ZK
+/// proof answer for its issuance; the nullifier table refuses a second spend.
 #[derive(Clone)]
 pub struct RelayStampVerifier {
     relay_id: u32,
@@ -1455,7 +1562,7 @@ impl RelayStampVerifier {
         Ok(())
     }
 
-    /// Verify and atomically spend a Mode B stateless [`BlindStamp`] under this relay's
+    /// Verify and spend a Mode B stateless [`BlindStamp`] presented for this relay's own
     /// `(epoch, relay_id, expected_tier)`.
     pub fn verify_and_spend_compact(
         &mut self,
@@ -1476,9 +1583,10 @@ impl RelayStampVerifier {
         )
     }
 
-    /// Verify and atomically spend a self-describing Mode B [`StampEnvelope`].
-    /// Verifies both `ML-DSA-44` batch root signature and ZK proof strictly BEFORE inserting the
-    /// nullifier so forged stamps never pollute or burn honest nullifiers.
+    /// Verify and spend a self-describing Mode B [`StampEnvelope`] for one packet of
+    /// `expected_tier`: Authmesh decides the stamp's grant (slice of one packet) at this relay,
+    /// then the signature and the proof are checked, and only then is the nullifier recorded, so
+    /// a stamp that does not verify consumes nothing.
     pub fn verify_and_spend_envelope(
         &mut self,
         env: &StampEnvelope,
@@ -1490,46 +1598,18 @@ impl RelayStampVerifier {
                 want: StampTier::StatelessDeadDropPir as u8,
             });
         }
-        if env.ctx.epoch != self.epoch {
-            return Err(StampError::WrongEpoch {
-                have: env.ctx.epoch,
-                want: self.epoch,
-            });
-        }
-        if env.ctx.relay_id != self.relay_id {
-            return Err(StampError::WrongRelay {
-                have: env.ctx.relay_id,
-                want: self.relay_id,
-            });
-        }
-        if env.ctx.tier != expected_tier as u8 {
-            return Err(StampError::WrongTier {
-                have: env.ctx.tier,
-                want: expected_tier as u8,
-            });
-        }
         let mint_pk = self
             .mint_keys
             .get(expected_tier)
             .ok_or(StampError::NoMintKeyForTier(expected_tier as u8))?;
-        if self.nullifiers.contains(&env.stamp.nullifier) {
-            return Err(StampError::DoubleSpend);
-        }
-        if self.nullifiers.is_full() {
-            return Err(StampError::NullifierTableFull);
-        }
-        if !mint_pk.verify_stamp(&env.ctx, &env.stamp) {
-            return Err(StampError::InvalidProof);
-        }
-        if !self.nullifiers.check_and_insert(&env.stamp.nullifier)? {
-            return Err(StampError::DoubleSpend);
-        }
-        Ok(())
+        self.decide(stamp_grant(mint_pk.principal(), &env.ctx, 1), mint_pk.principal(), expected_tier, 1)?;
+        self.nullifiers.spend_verified(&env.stamp.nullifier, || mint_pk.verify_stamp(&env.ctx, &env.stamp))
     }
 
-    /// Verify and spend a Mode A [`EpochPass`], enforcing tier denomination, relay tick ceiling,
-    /// `1 <= requested_ticks <= tier_ticks`, `(epoch, relay_id)`, `ML-DSA-44` root signature,
-    /// 128-bit QROM ZK membership + nullifier proof, and exact double-spend rejection.
+    /// Verify and spend a Mode A [`EpochPass`] for `requested_ticks` ticks: the pass's tier
+    /// selects the mint key and must be within the relay's ceiling, Authmesh decides the pass's
+    /// grant (slice `[0, authorized_ticks)`) at this relay, then the signature and the proof are
+    /// checked, and only then is the nullifier recorded.
     pub fn verify_and_spend_epoch_pass(
         &mut self,
         pass: &EpochPass,
@@ -1541,54 +1621,40 @@ impl RelayStampVerifier {
             have: env.ctx.tier,
             want: StampTier::ConveyorEpochPass as u8,
         })?;
-        if pass.authorized_ticks != tier_ticks {
-            return Err(StampError::TickCapExceeded {
-                requested: pass.authorized_ticks,
-                authorized: tier_ticks,
-            });
-        }
         if self.max_epoch_pass_ticks == 0 || tier_ticks > self.max_epoch_pass_ticks {
             return Err(StampError::TickCapExceeded {
                 requested: tier_ticks,
                 authorized: self.max_epoch_pass_ticks,
             });
         }
-        if requested_ticks == 0 || requested_ticks > tier_ticks {
-            return Err(StampError::TickCapExceeded {
-                requested: requested_ticks,
-                authorized: tier_ticks,
-            });
-        }
-        if env.ctx.epoch != self.epoch {
-            return Err(StampError::WrongEpoch {
-                have: env.ctx.epoch,
-                want: self.epoch,
-            });
-        }
-        if env.ctx.relay_id != self.relay_id {
-            return Err(StampError::WrongRelay {
-                have: env.ctx.relay_id,
-                want: self.relay_id,
-            });
-        }
         let mint_pk = self
             .mint_keys
             .get(tier)
             .ok_or(StampError::NoMintKeyForTier(tier as u8))?;
-        if self.nullifiers.contains(&env.stamp.nullifier) {
-            return Err(StampError::DoubleSpend);
+        let grant = stamp_grant(mint_pk.principal(), &env.ctx, u64::from(pass.authorized_ticks));
+        self.decide(grant, mint_pk.principal(), tier, requested_ticks)?;
+        self.nullifiers.spend_verified(&env.stamp.nullifier, || mint_pk.verify_epoch_pass(pass))
+    }
+
+    /// Authmesh's answer for a stamp's grant at this relay: the grant must make the relay's
+    /// bandwidth in its epoch serve `tier` for `mint` (`AuthCtx::of_grant`, `acts_for`), and
+    /// its slice must admit `ticks` (`Meter::debit` on a fresh meter: the nullifier makes each
+    /// grant one-shot).
+    fn decide(&self, grant: AuthGrant, mint: PrincipalId, tier: StampTier, ticks: u32) -> Result<(), StampError> {
+        let ctx = AuthCtx::of_grant(grant, relay_bandwidth(self.relay_id, self.epoch), self.epoch)
+            .ok_or(StampError::NotGranted)?;
+        if ctx.acts_for(u32::from(tier as u8)) != mint {
+            return Err(StampError::NotGranted);
         }
-        if self.nullifiers.is_full() {
-            return Err(StampError::NullifierTableFull);
-        }
-        if !mint_pk.verify_epoch_pass(pass) {
-            return Err(StampError::InvalidProof);
-        }
-        if !self.nullifiers.check_and_insert(&env.stamp.nullifier)? {
-            return Err(StampError::DoubleSpend);
+        if !Meter::default().debit(ctx.grant(), u64::from(ticks)) {
+            return Err(StampError::TickCapExceeded {
+                requested: ticks,
+                authorized: u32::try_from(ctx.grant().cap).unwrap_or(u32::MAX),
+            });
         }
         Ok(())
     }
+
 }
 
 #[cfg(test)]
@@ -1711,19 +1777,24 @@ mod tests {
     }
 
     #[test]
-    fn cross_relay_wrong_epoch_wrong_tier_and_tamper_rejected() {
+    fn a_stamp_is_refused_at_another_relay_epoch_or_tier_and_when_its_signature_differs() {
         let mint = test_mint(0x33);
+        let droplet_mint = test_mint(0x34);
         let pk = mint.public_key().clone();
         let msg = StampMsg::random(10, 1001, StampTier::StatelessDeadDropPir);
         let env = mint.issue_blind_stamp(&msg).unwrap();
+        let keys = || {
+            TierMintKeys::single(StampTier::StatelessDeadDropPir, pk.clone())
+                .with(StampTier::StatelessDroplet, droplet_mint.public_key().clone())
+                .unwrap()
+        };
 
-        // Wrong relay (relay 2002 cannot accept relay 1001's stamp even in compact mode).
-        let mut wrong_relay = RelayStampVerifier::new(
-            2002,
-            10,
-            TierMintKeys::single(StampTier::StatelessDeadDropPir, pk.clone()),
-            64,
-            256,
+        // Relay 2002 refuses relay 1001's stamp: as an envelope its grant covers relay 1001's
+        // bandwidth only, and in compact form the proof does not verify for relay 2002.
+        let mut wrong_relay = RelayStampVerifier::new(2002, 10, keys(), 64, 256);
+        assert_eq!(
+            wrong_relay.verify_and_spend_envelope(&env, StampTier::StatelessDeadDropPir),
+            Err(StampError::NotGranted)
         );
         assert_eq!(
             wrong_relay.verify_and_spend_compact(&env.stamp, StampTier::StatelessDeadDropPir),
@@ -1731,20 +1802,21 @@ mod tests {
         );
         assert_eq!(wrong_relay.spent_count(), 0);
 
-        // Wrong epoch rejected before ZK check.
-        let mut wrong_epoch = RelayStampVerifier::new(
-            1001,
-            11,
-            TierMintKeys::single(StampTier::StatelessDeadDropPir, pk.clone()),
-            64,
-            256,
-        );
-        assert_eq!(
-            wrong_epoch.verify_and_spend_envelope(&env, StampTier::StatelessDeadDropPir),
-            Err(StampError::WrongEpoch { have: 10, want: 11 })
-        );
+        // Another epoch, later or earlier, and another tier are refused by the grant, before
+        // the proof is checked.
+        for epoch in [9, 11] {
+            let mut v = RelayStampVerifier::new(1001, epoch, keys(), 64, 256);
+            assert_eq!(
+                v.verify_and_spend_envelope(&env, StampTier::StatelessDeadDropPir),
+                Err(StampError::NotGranted),
+                "epoch {epoch}"
+            );
+        }
+        let mut v = RelayStampVerifier::new(1001, 10, keys(), 64, 256);
+        assert_eq!(v.verify_and_spend_envelope(&env, StampTier::StatelessDroplet), Err(StampError::NotGranted));
+        assert_eq!(v.spent_count(), 0);
 
-        // Tampered root signature rejected and does not burn nullifier.
+        // A root signature one bit off is refused and records no nullifier.
         let mut bad_sig = env.clone();
         bad_sig.stamp.root_sig[0] ^= 0x01;
         let mut v = RelayStampVerifier::new(
@@ -1759,7 +1831,7 @@ mod tests {
             Err(StampError::InvalidProof)
         );
         assert_eq!(v.spent_count(), 0);
-        // Honest stamp still spends cleanly after forged attempt!
+        // The stamp itself still spends after that.
         v.verify_and_spend_envelope(&env, StampTier::StatelessDeadDropPir).unwrap();
     }
 
@@ -1793,7 +1865,7 @@ mod tests {
         let pass_bytes = short_pass.to_bytes();
         assert_eq!(EpochPass::from_bytes(&pass_bytes).unwrap(), short_pass);
 
-        // Escalation attempt: mutating tier to ConveyorEpochPass fails ML-DSA-44 + ZK check!
+        // The same pass relabelled as the full tier does not verify under that tier's key.
         let mut escalated = short_pass.clone();
         escalated.envelope.ctx.tier = StampTier::ConveyorEpochPass as u8;
         escalated.authorized_ticks = DEFAULT_MAX_EPOCH_PASS_TICKS;
@@ -1802,14 +1874,31 @@ mod tests {
             Err(StampError::InvalidProof)
         );
 
-        // Requesting more ticks than tier denomination fails cleanly.
+        // More ticks than the pass's slice, and none, are refused by the meter.
+        for requested in [SHORT_EPOCH_PASS_TICKS + 1, 0] {
+            assert_eq!(
+                verifier.verify_and_spend_epoch_pass(&short_pass, requested),
+                Err(StampError::TickCapExceeded { requested, authorized: SHORT_EPOCH_PASS_TICKS })
+            );
+        }
+        // Another relay, and another epoch on either side, are refused by the grant.
+        let short_keys =
+            || TierMintKeys::single(StampTier::ConveyorEpochPassShort, mint_short.public_key().clone());
+        for (relay, epoch) in [(78, 5), (77, 4), (77, 6)] {
+            let mut v = RelayStampVerifier::new(relay, epoch, short_keys(), 64, 256);
+            assert_eq!(
+                v.verify_and_spend_epoch_pass(&short_pass, 32),
+                Err(StampError::NotGranted),
+                "relay {relay} epoch {epoch}"
+            );
+        }
+        // A relay whose ceiling is below the pass's denomination refuses it.
+        let mut low = RelayStampVerifier::new(77, 5, short_keys(), 64, 256).with_max_epoch_pass_ticks(32);
         assert_eq!(
-            verifier.verify_and_spend_epoch_pass(&short_pass, SHORT_EPOCH_PASS_TICKS + 1),
-            Err(StampError::TickCapExceeded {
-                requested: SHORT_EPOCH_PASS_TICKS + 1,
-                authorized: SHORT_EPOCH_PASS_TICKS,
-            })
+            low.verify_and_spend_epoch_pass(&short_pass, 16),
+            Err(StampError::TickCapExceeded { requested: SHORT_EPOCH_PASS_TICKS, authorized: 32 })
         );
+        assert_eq!(verifier.spent_count(), 0);
 
         // Honest spend succeeds once, then double-spend fails.
         verifier.verify_and_spend_epoch_pass(&short_pass, 32).unwrap();
@@ -1817,6 +1906,42 @@ mod tests {
             verifier.verify_and_spend_epoch_pass(&short_pass, 32),
             Err(StampError::DoubleSpend)
         );
+    }
+
+    #[test]
+    fn the_grant_of_a_stamp_is_decided_on_relay_epoch_tier_and_ticks() {
+        let mint = test_mint(0x55);
+        let root = mint.public_key().principal();
+        assert_eq!(root, PrincipalGenesis::of_key(mint.public_key().as_bytes()).id());
+        let v = RelayStampVerifier::new(7, 42, TierMintKeys::new(), 64, 256);
+        let tier = StampTier::ConveyorEpochPassShort;
+        let at = |epoch, relay_id, tier: StampTier| StampContext { epoch, relay_id, tier: tier as u8 };
+        let grant = |ctx: StampContext| stamp_grant(root, &ctx, u64::from(SHORT_EPOCH_PASS_TICKS));
+
+        // A stamp grant is one the mint could issue from its own authority.
+        assert!(grant(at(42, 7, tier)).attenuates(&AuthGrant::own(root)));
+        assert_ne!(stamp_bearer(), root);
+
+        assert_eq!(v.decide(grant(at(42, 7, tier)), root, tier, 1), Ok(()));
+        assert_eq!(v.decide(grant(at(42, 7, tier)), root, tier, SHORT_EPOCH_PASS_TICKS), Ok(()));
+        let refused: [(&str, StampContext, PrincipalId, StampTier); 6] = [
+            ("relay", at(42, 8, tier), root, tier),
+            ("relay in the epoch word", at(7, 42, tier), root, tier),
+            ("earlier epoch", at(41, 7, tier), root, tier),
+            ("later epoch", at(43, 7, tier), root, tier),
+            ("tier", at(42, 7, StampTier::ConveyorEpochPass), root, tier),
+            ("another mint", at(42, 7, tier), root ^ 1, tier),
+        ];
+        for (what, ctx, mint, tier) in refused {
+            assert_eq!(v.decide(grant(ctx), mint, tier, 1), Err(StampError::NotGranted), "{what}");
+        }
+        for ticks in [0, SHORT_EPOCH_PASS_TICKS + 1] {
+            assert_eq!(
+                v.decide(grant(at(42, 7, tier)), root, tier, ticks),
+                Err(StampError::TickCapExceeded { requested: ticks, authorized: SHORT_EPOCH_PASS_TICKS }),
+                "{ticks} ticks"
+            );
+        }
     }
 
     #[test]

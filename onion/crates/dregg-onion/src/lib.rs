@@ -31,6 +31,8 @@
 //!   depth-16 `TurboSHAKE256` Merkle membership + deterministic nullifier at 128-bit QROM
 //!   `CosetBaseFold`) and tier-distinct NIST FIPS 204 `ML-DSA-44` batch-root signatures, with Mode
 //!   A `EpochPass`es, Mode B stateless per-packet stamps, and an exact 400-bit nullifier table.
+//!   A relay spends a verified stamp as an Authmesh grant: `dregg_authmesh` decides whether it is
+//!   for this relay, epoch and tier and covers the ticks asked for.
 //! - [`relay_pay`] (**`DRGRPAY1`**): per-hop relay bandwidth metering. The client pays each of
 //!   the three relays from an independent `DTIK0001` PayWord chain with no identifier shared
 //!   between hops; a relay forwards at most `max_unpaid_cells` cells ahead of payment
