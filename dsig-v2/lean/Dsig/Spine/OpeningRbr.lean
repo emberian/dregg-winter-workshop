@@ -33,22 +33,10 @@ false on some claim. Per round, with `l` members, `K` claims and `q = 2^320`: ro
 `l (K - 1 + 319) q` of the `q^2` coin pairs; each sum-check round, `l · 2q`. `openState_count`
 is the resulting count for every adaptive strategy.
 
-**What stays open** (the rounds after the sum-check, which the interactive statement covers through
-`CWYZ26_AffineBaseFoldSound`):
-
-* the fold rounds' proximity errors per round. `[CWYZ26]` Theorem 4.10 bounds the bad coins of each
-  fold (`N_j / q^2`, summed in `BinPcsShape.mcaNum`), but `CWYZ26_AffineBaseFoldSound` states only
-  the union, a set `badFold` of whole fold tuples. A round-by-round bound needs, per fold round and
-  for every prefix not yet bad, the fraction of that round's coins that make it bad; the
-  hypothesis has to be restated per round (a predicate on prefixes, monotone, with a per-step
-  count) before the fold rounds have a `FlipBound`;
-* the last round (final polynomial, grinding word, queries): from a doomed state whose fold coins
-  are not bad, the accepted queries are within `goodFib`, a `theta^queries` fraction
-  (`fiber_queries_agreement_le`), which `CWYZ26_AffineBaseFoldSound` gives; it has its own coin set
-  and is not counted here;
-* the η and α rounds are one round here: `binPcs_ring_switch_bad` bounds the pair. The accounting
-  (`binPcsRbrErrorPow`) charges them as two rounds, `l (K - 1) / q` and `319 l / q`; splitting
-  needs the batching and ring-switch bad sets separately.
+**The rounds after the sum-check** are stated per round in `Dsig.Spine.OpeningRounds`
+(`FoldRoundSound`, `QueryRoundSound`, assumed; `ring_switch_split` separates the η and α coins), and
+the state function over every round of the oracle protocol is `OpeningFs.openStateFs`, whose round
+`0` uses `openState_flip`.
 -/
 
 namespace Dsig.Spine.OpeningRbr

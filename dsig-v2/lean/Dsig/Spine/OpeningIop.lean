@@ -538,7 +538,7 @@ theorem msgAt_fsTxOf (pf : Proof) (o : Oracles) (c : Coins) (i : Nat)
   rw [List.getD_eq_getElem?_getD, List.getElem?_eq_getElem hi, Option.getD_some]
   have hall : ∀ e ∈ fsTxOf pf o c, e.1 = (pf, o) := by
     intro e he
-    simp only [fsTxOf, List.mem_cons, List.mem_append, List.mem_map, List.mem_singleton] at he
+    simp only [fsTxOf, List.mem_cons, List.mem_append, List.mem_map] at he
     rcases he with rfl | ⟨x, _, rfl⟩ | rfl | h
     · rfl
     · rfl

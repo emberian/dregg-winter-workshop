@@ -104,7 +104,7 @@ rounds on which `bad` is false, for a final polynomial that is no member's fold,
 Assumed. What would prove it: the agreement set of the committed word with the codewords the folds
 reach (the Johnson-radius argument of `[CWYZ26]` §4 behind (4.13)), with `goodFib` the fibers whose
 query walk passes. With `fiber_queries_agreement_le` it bounds the last round's flip
-(`OpeningFs.query_flip`). Nothing in the tree discharges it. -/
+(`OpeningFs.query_count`). Nothing in the tree discharges it. -/
 def QueryRoundSound {M : Type} (p : BinPcsShape) (trueFinals : List (List (E × E) → List E))
     (bad : List (M × (E × E)) → Bool) (goodFib : List (M × (E × E)) → List E → Nat → Bool) : Prop :=
   ∀ tx fin, tx.length = p.totalFolds → bad tx = false →
@@ -173,13 +173,15 @@ theorem CWYZ26_of_rounds (p : BinPcsShape)
     exact List.filter_congr fun cs _ => by rw [transcriptOf_const]
   · by_cases hg : good rf = true
     · dsimp only
-      rw [if_pos hg]
+      rw [show (if good rf = true then goodFib (toTx rf) (finalOf rf) else fun _ => false) =
+          goodFib (toTx rf) (finalOf rf) by simp [hg]]
       have hg' := hg
       simp only [good, Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true] at hg'
       exact hcount (toTx rf) (finalOf rf) (by simp [toTx, hg'.1]) hb
         (fun tf htf => by rw [hsnd]; exact hg'.2 tf htf)
     · dsimp only
-      rw [if_neg hg, List.countP_eq_zero.mpr fun _ _ h => Bool.noConfusion h, Nat.zero_mul]
+      rw [show (if good rf = true then goodFib (toTx rf) (finalOf rf) else fun _ => false) =
+          fun _ => false by simp [hg], List.countP_eq_zero.mpr fun _ _ h => Bool.noConfusion h, Nat.zero_mul]
       exact Nat.zero_le _
 
 /-! ## The ring switch, split into its two coins -/
