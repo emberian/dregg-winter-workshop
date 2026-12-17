@@ -83,11 +83,9 @@ fresh buffers).
   faster than 1/8); bytes, verifier time, Solana CU and EVM gas are best at the lowest rate, with
   sharply falling returns (1/16 to 1/64 saves 19% of bytes for 2.9x the prover time). **change to
   named profiles** (finding 1): prover-first 1/2-1/4, balanced 1/4-1/8, bytes-first as today.
-- **Per-level decreasing rates** (Flock, WHIR). Priced under a stand-in accounting
-  (`Dsig.Cost.LevelRates`): at 2^30, "1/4 then 1/16" is 404 KB / 4.13 s against single 1/8's 378 KB
-  / 5.35 s; "1/2 then 1/8" 606 KB / 3.16 s against single 1/2's 848 KB / 2.96 s. **cannot say
-  without the per-level soundness argument** (in progress, worker `levelrate`: per-round statements
-  in the form of `FoldRoundSound`/`QueryRoundSound` with a rate per stage, then real query counts).
+- **Per-level decreasing rates** (Flock, WHIR). **closed: sound with WHIR's boundary link; priced
+  at 0 to 7%; not built** (root, 2026-12-17). The argument, the price table and the commits are in
+  "Per-level rates" below.
 - **Fold schedule and first fold.** Chosen by the byte shortest path inside the rule (first fold 5-7,
   later 3-4, final 9-10). Bytes within 2% of the model; the commit and open fits do not depend on
   the folds at fixed rate. **keep.**
@@ -363,9 +361,61 @@ Where the width is fixed (the switch seat's work list, a big-bang):
   constants (`NUM_QUERIES` 195, unique-decoding accounting, its own fold shapes). Moving it to the
   affine-combiner rows is a change of the on-chain wire and verifier constants: the Solana lane's.
 
+### Per-level rates: sound with WHIR's boundary link; priced at 0 to 7%; not built
+
+Closed 2026-12-17 (root): the gain does not pay for a second prover and verifier path and a second
+soundness account. The Lean stays in the tree as the worked argument (commits `425ae49c8`,
+`a4438add0`).
+
+**The argument.** A rate change cannot be checked by reading the new, lower-rate oracle at the old
+query walk's points: its domain would have to contain the fold image, and a word equal to the fold
+there and to another codeword `u` elsewhere agrees with `u` on `1 - 2^-D` of its domain (`D` the
+drop in `log2` of the rate), so `u` is in its list and each later query sees the difference with
+probability `2^-D`. What closes is WHIR's link (STIR's Lemma 5.4 has the same error vector): per
+boundary a new oracle, an out-of-domain point and answer, the earlier segment's folded query values
+as constraints on the new polynomial (a codeword's value at `z` is `P~` at `(Ŵ_0(z), .., Ŵ_{l-1}(z))`
+in the novel basis, an eq-weight like the ring switch's), and a coin `γ` combining them with the
+running sum-check claim. A per-level opening is a list of segments, each a single-rate `Row` with
+its own witness and query count (`Dsig.ConcreteSecurity.BinPcsLevels.LevelRow`). Per-round errors
+(`LevelRow.errs`): the ring switch; each fold round at its segment's list bound and `foldN`
+numerator; per boundary the out-of-domain round `l^2 2^w / q`, the earlier segment's query round
+`θ^t / 2^pow` and the combination round `l (t + 1) / q`; the tail and last query rounds. Every
+schedule tried at 2^26 to 2^30, at `classical128`, `qrom128` and `common128`, meets its target.
+
+**Theorems** (std axioms): `OpeningLevels.ood_collisions_le`, `ood_unique` (off at most `C(l,2) d`
+points at most one list member matches the out-of-domain answer); `combine_roots_le` (two different
+claim lists of length `t + 2` combine to equal values at at most `t + 1` coins); `foldNums_sum`
+(all segments' per-round numerators sum to at most their `mcaNum`s); `level_of_rounds` (each
+segment's round hypotheses give `CWYZ26_AffineBaseFoldSound` at its shape); `errs_single`,
+`fsBound_single` (a one-segment row's per-round errors and Fiat-Shamir bound are
+`OpeningFs.errOf` and `fsBound`); `BinPcsLevels.LevelRow.levelOk_single`.
+
+**Still assumed:** `FoldRoundSound` and `QueryRoundSound` at each segment's shape ([CWYZ26]
+Theorem 4.10 and the agreement-set bound, as for the single-rate opening); that the affine fold
+carries the boundary's evaluation constraints ([CWYZ26] Theorem 5.1, linear claims). The per-level
+oracle verifier and its state function are not written; no prover or verifier exists.
+
+**The price** (`cost-model levels-best 26 30`; one Zen 5 core, grinding included; later segments'
+prices are the fits extrapolated to shapes they were not measured at; the fold schedule is the
+single-rate row's). Score = expected bytes + prover time at the destination's exchange:
+
+| size, target, destination | single-rate row | best split | score |
+|---|---|---|---|
+| 2^30 classical128 (`levels`) | 1/8: 378 KB, 5.93 s | 1/4 then 1/16: 416 KB, 4.78 s | - |
+| 2^30 classical128 (`levels`) | 1/2: 848 KB, 3.54 s | 1/2 then 1/8: 606 KB, 3.77 s | - |
+| 2^30 qrom128, chain | 1/8: 536 KB, 5.36 s | 1/4 then 1/16: 574 KB, 4.21 s | -7% |
+| 2^30 common128, chain | 1/4: 288 KB, 3.79 s | 1/4 x2 then 1/32: 245 KB, 4.00 s | -3% |
+| 2^29 common128, chain | 1/4: 262 KB, 1.89 s | 1/4 x2 then 1/32: 223 KB, 1.99 s | -6% |
+| 2^30 classical128, offchain | 1/2: 859 KB, 2.96 s | 1/2 x2 then 1/4: 777 KB, 2.98 s | -0.3% |
+| 2^30 common128, offchain | 1/2: 497 KB, 2.96 s | 1/2 x2 then 1/4: 439 KB, 2.99 s | +0.3% (none wins) |
+
+Off chain a split saves 8 to 12% of the bytes for about 1% more time; on chain the score falls by
+0 to 7%. The opening phase (2.2 to 2.7 s at 2^30) does not depend on the rate, and the first
+segment's queries stay at its own high rate. Only the first segment should grind.
+
 ## What would move these verdicts
 
-- The per-level soundness argument (`levelrate`) and its measured rows.
+- A per-level fold schedule search (the first segment's own folds), if per-level rates are reopened.
 - `sidecar`'s measured BLS rate points; `arxfloor`'s challenge-field residual and hash fixed costs.
 - A 256-bit product module under Jaune (payment proofs' exact gas at a certifying field).
 - The measurement box (`scripts/lassie/costmodel-calib.sh`): thread scaling, so the grinding and
