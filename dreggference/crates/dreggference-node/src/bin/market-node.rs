@@ -14,6 +14,18 @@ const HELP: &str = r#"market-node COMMAND [ARGUMENTS]
 
 Private registered inference and local D12 settlement. No live transactions.
 
+Open-weight prefill audit for trusted participants
+  audit-prove MODEL REQUESTS_JSON NEW_ARCHIVE
+  audit-verify MODEL REQUESTS_JSON ARCHIVE
+  audit-identity NEW_STATE
+  audit-serve LISTEN_IP:PORT STATE ARCHIVE ALLOWLIST
+  audit-fetch STATE PROVIDER PIN NEW_ARCHIVE
+
+  REQUESTS_JSON lists 1–4 nonempty arrays, up to 8 token IDs total.
+  Archives disclose activations. Share only with consenting auditors.
+  Fetch authenticates bytes. Verify separately with your model and prompts.
+  Each result reports argmax and digests. No VRF draw, approval or charge.
+
 Funding host
   funding-peer LISTEN_IP:PORT STATE
   compact-payout-host LISTEN_IP:PORT STATE

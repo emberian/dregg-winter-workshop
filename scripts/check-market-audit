@@ -1,0 +1,249 @@
+#!/usr/bin/env python3
+"""Exercise real pinned OWP1 proofs and private loopback delivery.
+
+Keep NEW_DIR private. The archive exposes inputs and intermediate activations.
+Only aggregate counts are printed, never identity, pin, prompt or proof bytes.
+"""
+from contextlib import contextmanager
+from concurrent.futures import ThreadPoolExecutor
+import filecmp
+import json
+import os
+from pathlib import Path
+import resource
+import select
+import stat
+import struct
+import subprocess as sp
+import sys
+
+THREADS = {"DSIG_THREADS": "2", "RAYON_NUM_THREADS": "2"}
+PROMPTS = [[760, 314], [314, 760], [760, 279], [279, 314]]
+CUT = 3 * 128 * 1024
+
+
+def check(ok, problem):
+    if not ok:
+        raise RuntimeError(problem)
+
+
+def private_size(path):
+    info = path.lstat()
+    check(stat.S_ISREG(info.st_mode) and stat.S_IMODE(info.st_mode) == 0o600,
+          "archive must be a private regular file")
+    return info.st_size
+
+
+def corruptions(archive, path, refuse):
+    # Mutate copies of the real archive only. Swap two intact, same-shaped
+    # frames, so a shape check alone cannot explain the rejection.
+    raw = archive.read_bytes()
+    pos = 0
+    shapes = {}
+    pair = None
+    for _ in range(97):
+        length, = struct.unpack_from("<I", raw, pos)
+        end = pos + 4 + length
+        header = raw[pos + 4:pos + 24]
+        check(header.startswith(b"OWP1") and length >= 52 and end <= len(raw), "bad OWP1 frame")
+        if pair is None and header in shapes:
+            pair = (*shapes[header], pos, end)
+        shapes[header] = (pos, end)
+        pos = end
+    check(pos == len(raw) and pair is not None, "expected 97 frames and a repeated shape")
+    a, b, c, d = pair
+    path.write_bytes(raw[:a] + raw[c:d] + raw[b:c] + raw[a:b] + raw[d:])
+    refuse(path, "same-shape projection swap")
+    # Change only the first weight binding, leaving the frame parseable.
+    path.write_bytes(raw)
+    with path.open("r+b") as changed:
+        changed.seek(4 + 20)
+        changed.write(bytes([raw[24] ^ 1]))
+    refuse(path, "altered weight binding")
+    path.write_bytes(raw + b"!")
+    refuse(path, "trailing byte")
+    path.unlink()
+
+
+def run(model, base):
+    node = Path(os.environ["MARKET_NODE"]).resolve(strict=True)
+    base.mkdir(mode=0o700)
+    requests = base / "requests.json"
+    requests.write_text(json.dumps(PROMPTS))
+    archive = base / "source.owp"
+
+    def invoke(cmd, *args, code=0, extra=None, file_limit=None):
+        output = sp.run([node, cmd, *args], cwd=base, env={**THREADS, **(extra or {})},
+                        stdin=sp.DEVNULL, stdout=sp.PIPE, stderr=sp.PIPE, timeout=300,
+                        preexec_fn=file_limit, restore_signals=file_limit is None)
+        check(output.returncode == code, f"{cmd} returned {output.returncode}, expected {code}")
+        if file_limit is not None:
+            check(b"File too large" in output.stderr or b"os error 27" in output.stderr,
+                  "interrupted writer did not fail at the file size limit")
+        if code:
+            check(not output.stdout, f"{cmd} returned output on failure")
+        return output.stdout
+
+    proved = json.loads(invoke("audit-prove", model, requests, archive))
+    rows = proved["results"]
+    check(len(rows) == len(PROMPTS) and all(
+        row["activation_digest"] and row["logit_digest"]
+        and type(row["argmax"]) is int and 0 <= row["argmax"] < 248320 for row in rows),
+        "expected one digest pair and in-vocabulary result per request")
+    check(rows[0]["activation_digest"] != rows[1]["activation_digest"],
+          "reordered input tokens produced the same activation transcript")
+    size = private_size(archive)
+    check(size > CUT and proved["archive_bytes"] == size and proved["profile"] == "OWP1",
+          "unexpected archive size or profile")
+
+    def verify(path):
+        output = invoke("audit-verify", model, requests, path)
+        check(json.loads(output) == proved, "cold result differs from producer")
+
+    verify(archive)
+    # Force EFBIG after a full frame and part of the next. Only the child
+    # gets a file-size limit. Ignore SIGXFSZ so the producer sees a write
+    # error and has the opportunity to unwind its private temporary file.
+    with archive.open("rb") as stream:
+        first_frame, = struct.unpack("<I", stream.read(4))
+    limit = 4 + first_frame + 17
+
+    def short_write():
+        resource.setrlimit(resource.RLIMIT_FSIZE, (limit, limit))
+
+    before = set(base.iterdir())
+    invoke("audit-prove", model, requests, base / "incomplete.owp", code=1, file_limit=short_write)
+    check(set(base.iterdir()) == before, "partial archive published or left behind")
+    invoke("audit-prove", model, requests, archive, code=1)
+    check(private_size(archive) == size, "existing archive overwritten")
+    states = [base / name for name in ("alice", "bob", "unlisted")]
+    ids = [invoke("audit-identity", state).strip() for state in states]
+    check(len(set(ids)) == 3 and all(len(key.split()) == 1 for key in ids), "expected three identities")
+    allow = base / "allowed"
+    allow.write_bytes(b"\n".join(ids[:2]) + b"\n")
+    host = base / "host"
+    provider = host / "provider"
+    first, second = base / "first.owp", base / "second.owp"
+
+    def fetch(state, path, offset):
+        reply = json.loads(invoke("audit-fetch", state, provider, pin, path))
+        check(reply["resumed_bytes"] == offset and reply["received_bytes"] == size - offset
+              and reply["archive_bytes"] == size and reply["frames"] == 97
+              and reply["pin"] == pin, "wrong transfer accounting")
+        check(private_size(path) == size and not archive.samefile(path)
+              and filecmp.cmp(archive, path, shallow=False), "transfer differs from source")
+        check(not Path(str(path) + ".part").exists(), "partial file left after publication")
+
+    pin = proved["pin"]
+
+    @contextmanager
+    def serving():
+        server = sp.Popen([node, "audit-serve", "127.0.0.1:0", host, archive, allow],
+                          cwd=base, env=THREADS, stdin=sp.DEVNULL, stdout=sp.PIPE, stderr=sp.DEVNULL)
+        try:
+            check(select.select([server.stdout], [], [], 30)[0], "audit server startup timed out")
+            reported = server.stdout.readline(128).decode("ascii").strip()
+            check(reported and provider.is_file() and server.poll() is None, "audit server failed to start")
+            check(reported == pin, "server manifest differs from the original producer pin")
+            yield server
+        finally:
+            server.terminate()
+            try:
+                server.wait(timeout=10)
+            except sp.TimeoutExpired:
+                server.kill()
+                server.wait()
+            server.stdout.close()
+
+    with serving() as server:
+        route = provider.read_bytes()
+        check(route.startswith(b"iroh://") and b"@127.0.0.1:" in route, "expected loopback provider")
+        different = base / "other-provider"
+        different.write_bytes(b"iroh://" + ids[2] + b"@" + route.split(b"@", 1)[1])
+        changed = pin[:-1] + ("2" if pin[-1] != "2" else "3")
+        for who, peer, expected, name in (
+                (states[2], provider, pin, "unlisted"),
+                (states[0], different, pin, "wrong-provider"),
+                (states[1], provider, changed, "wrong-archive")):
+            denied = base / (name + ".owp")
+            invoke("audit-fetch", who, peer, expected, denied, code=1)
+            check(not denied.exists() and not Path(str(denied) + ".part").exists(),
+                  name + " fetch retained data")
+
+        invoke("audit-fetch", states[0], provider, pin, first, code=76,
+               extra={"DREGG_CUT_AUDIT_BLOCK": "3"})
+        partial = Path(str(first) + ".part")
+        check(not first.exists() and private_size(partial) == CUT, "wrong durable cut")
+        with archive.open("rb") as stream:
+            check(partial.read_bytes() == stream.read(CUT), "cut prefix differs from original")
+        # Lose the serving process too. Changing the roster on restart
+        # must affect a resumed request despite its valid prefix and pin.
+        server.kill()
+        server.wait(timeout=10)
+    allow.write_bytes(ids[1] + b"\n")
+    with serving():
+        check(provider.read_bytes() == route, "server changed identity or socket after loss")
+        held = partial.read_bytes()
+        invoke("audit-fetch", states[0], provider, pin, first, code=1)
+        check(not first.exists() and partial.read_bytes() == held, "revoked reader advanced")
+        # A retained reader can make progress against this same server.
+        invoke("audit-fetch", states[1], provider, pin, second, code=76,
+               extra={"DREGG_CUT_AUDIT_BLOCK": "1"})
+        check(private_size(Path(str(second) + ".part")) == CUT // 3, "second reader stalled")
+    allow.write_bytes(b"\n".join(ids[:2]) + b"\n")
+    with serving():
+        check(provider.read_bytes() == route, "provider changed after roster restoration")
+        # A different prefix of the same length must never be spliced into
+        # this transfer. Keep the real partial intact for normal resumption.
+        damaged = base / "damaged.owp"
+        bad_part = base / "damaged.owp.part"
+        prefix = bytearray(partial.read_bytes())
+        prefix[-1] ^= 1
+        bad_part.write_bytes(prefix)
+        invoke("audit-fetch", states[0], provider, pin, damaged, code=1)
+        check(not damaged.exists() and bad_part.read_bytes() == prefix,
+              "invalid prefix accepted or overwritten")
+        bad_part.unlink()
+        # Force independent, concurrent positional reads on one file.
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            a = pool.submit(fetch, states[1], second, CUT // 3)
+            b = pool.submit(fetch, states[0], first, CUT)
+            a.result()
+            b.result()
+
+    # A complete local archive must remain reusable after its peer exits.
+    fetch(states[0], first, size)
+    verify(first)
+    verify(second)
+    wrong = base / "reordered.json"
+    wrong.write_text(json.dumps(PROMPTS[::-1]))
+    invoke("audit-verify", model, wrong, first, code=1)
+
+    # The flattened tokens and total shape stay the same. Only the caller's
+    # sequence boundaries change, which must also change the transcript.
+    split = [PROMPTS[0][:1], PROMPTS[0][1:] + PROMPTS[1], *PROMPTS[2:]]
+    wrong.write_text(json.dumps(split))
+    invoke("audit-verify", model, wrong, first, code=1)
+
+    def refuse(path, reason):
+        try:
+            invoke("audit-verify", model, requests, path, code=1)
+        except RuntimeError as error:
+            raise RuntimeError(f"{reason}: {error}") from None
+
+    corruptions(first, base / "changed.owp", refuse)
+    print(json.dumps(dict(requests=len(rows), frames=97, recipients=2, archive_bytes=size,
+                          resumed_bytes=CUT, received_after_resume=size - CUT,
+                          second_resumed_bytes=CUT // 3, server_restarts=2)))
+
+
+if __name__ == "__main__":
+    os.umask(0o077)
+    if len(sys.argv) != 3:
+        sys.exit("usage: check-market-audit MODEL NEW_DIR")
+    try:
+        run(Path(sys.argv[1]).resolve(strict=True), Path(sys.argv[2]).resolve())
+    except sp.TimeoutExpired:
+        sys.exit("audit command timed out")
+    except RuntimeError as error:
+        sys.exit(str(error))

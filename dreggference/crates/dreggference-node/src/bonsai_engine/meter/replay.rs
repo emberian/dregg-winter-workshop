@@ -403,3 +403,43 @@ mod tests {
 
 #[cfg(test)]
 mod window;
+
+/// A ragged cohort must agree with independent executions of the existing
+/// local replay path. No OpenWeight response supplies the reference values.
+#[test]
+#[ignore = "requires pinned DREGG_BONSAI_2B_GGUF"]
+fn open_weight_matches_local_paid_prefill() {
+    use super::super::{
+        argmax_f32, forward_tokens_verifiable, BonsaiModelState, VerifiableTokenMode,
+    };
+    use crate::paid_service::{config, PaidModel};
+    dark_3pc_core::par::set_num_threads(2);
+    let path = std::path::PathBuf::from(std::env::var_os("DREGG_BONSAI_2B_GGUF").unwrap());
+    let paid = PaidModel::load(&path).unwrap();
+    let prompts = vec![vec![760], vec![314, 760], vec![760, 279, 314, 279]];
+    let mut trace = tempfile::tempfile().unwrap();
+    let made = super::open_weight::prove(&paid, &prompts, &mut trace).unwrap();
+    std::io::Seek::rewind(&mut trace).unwrap();
+    let checked = super::open_weight::verify(&paid, &prompts, trace).unwrap();
+    assert_eq!(made, checked);
+    let model = paid.model();
+    let cfg = config();
+    for (i, prompt) in prompts.iter().enumerate() {
+        let mut state = BonsaiModelState::new_for_model(model, cfg.chunk_buf_config());
+        let mut local = LocalProjections::new(&cfg, None);
+        let (_, logits, acts, digest) = forward_tokens_verifiable(
+            model,
+            &mut local,
+            &mut state,
+            prompt,
+            VerifiableTokenMode::ChunkBuf,
+            true,
+            None,
+        )
+        .unwrap();
+        assert_eq!(local.projections, 97);
+        assert_eq!(checked[i].activation_digest, acts);
+        assert_eq!(checked[i].logit_digest, digest);
+        assert_eq!(checked[i].argmax, argmax_f32(&logits));
+    }
+}

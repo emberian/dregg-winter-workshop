@@ -94,6 +94,10 @@ impl PaidModel {
         }
     }
 
+    pub(crate) fn model(&self) -> &BonsaiGgufModel {
+        self.weights.model()
+    }
+
     pub fn into_weights(self) -> BonsaiGgufModel {
         self.weights.into_model()
     }
