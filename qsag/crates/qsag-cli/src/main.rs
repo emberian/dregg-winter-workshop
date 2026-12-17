@@ -18,7 +18,6 @@ mod keys;
 mod migrate;
 mod persist;
 mod policy;
-mod policy_caps;
 mod policy_ledger;
 mod quorum;
 mod quorum_coupon;
@@ -49,8 +48,7 @@ commands:
   hd                dealerless post-quantum HD inventory & 0-round watch-only child derivation
   migrate           prove that a legacy key (Bitcoin, Ethereum, Ed25519, BIP-32) authorises a
                     post-quantum address; verify; one-way migration registry
-  policy            persistent custody policy ledger (init, propose, approve, status) and
-                    attenuated capabilities (macaroon, biscuit)
+  policy            persistent custody policy ledger (init, propose, approve, status)
   kat               run the built-in known-answer tests
 
 exit codes:

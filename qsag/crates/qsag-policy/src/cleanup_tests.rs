@@ -171,201 +171,23 @@ fn cust06_monotone_replay_floor_compacts_without_unburning_and_survives_checkpoi
 #[test]
 fn capability_binding_distinguishes_complete_intents() {
     let (policy, intent) = crate::tests::phase_fixture(&[1, 2]);
-    let digest = |i: &TransactionIntent| {
-        capability_request_digest(&CapabilityRequest::from_policy_intent(
-            &policy,
-            i,
-            1,
-            intent.timestamp_secs,
-        ))
-    };
-    for field in 0..3 {
+    for field in 0..4 {
         let mut changed = intent.clone();
         match field {
             0 => changed.nonce[0] ^= 1,
             1 => changed.session_id[0] ^= 1,
-            _ => changed.payload_digest[0] ^= 1,
+            2 => changed.payload_digest[0] ^= 1,
+            _ => changed.amount_units ^= 1,
         }
         assert_ne!(intent.canonical_digest(), changed.canonical_digest());
         assert_ne!(
-            digest(&intent),
-            digest(&changed),
+            capability_action(&intent),
+            capability_action(&changed),
             "intent field {field} omitted"
         );
+        assert_eq!(capability_target(&policy, &intent), capability_target(&policy, &changed));
     }
-}
-
-#[test]
-fn policy_engine_integrates_macaroon_discharges_and_pq_biscuits_before_bdoz_barrier() {
-    let accel = qsag_accel::CpuReferenceBackend::new();
-    let (policy, mut intent) = crate::tests::phase_fixture(&[1, 2]);
-    intent.session_id = [0x71; 32];
-    intent.nonce = [0x72; 32];
-    let policy_digest = policy.canonical_digest();
-    let signing_bytes = intent.to_canonical_signing_bytes(&policy_digest);
-    intent.message_digest = cshake256_framed_32(b"QSAG.POLICY.MSG.V1", &[&signing_bytes]);
-
-    let mut guards = crate::tests::raw_test_guards([0x44; 32], &[1, 2]);
-    let engine = PolicyEngine::new(&policy, 0b0001);
-
-    // 1. Attenuated SpongeMacaroon with 3P discharge: narrower MaxAmount(1) refuses BEFORE
-    // consuming any BDOZ preprocessing slot!
-    let root_key = [0xA1; 32];
-    let third_key = [0xB2; 32];
-    let mut denied_mac = SpongeMacaroon::issue(&root_key, [0x01; 32], policy_digest);
-    denied_mac
-        .attenuate(Caveat::MaxAmount(intent.amount_units.saturating_sub(1)))
-        .unwrap();
-    let verifier = MacaroonVerifier::new(&root_key, [0x01; 32], policy_digest);
-    assert_eq!(
-        engine
-            .authorize_committed_barrier(
-                &intent,
-                intent.session_id,
-                intent.timestamp_secs,
-                Some(&mut CapabilityGate::Macaroon {
-                    verifier: &verifier,
-                    token: &denied_mac,
-                    discharges: &[],
-                }),
-                &mut guards,
-                &accel,
-            )
-            .err(),
-        Some(PolicyViolation::CapabilityDenied(CapabilityError::Denied))
-    );
-    assert_eq!(guards[0].next_slot.get(), 0);
-
-    let mut ok_mac = SpongeMacaroon::issue(&root_key, [0x01; 32], policy_digest);
-    ok_mac
-        .attenuate(Caveat::Resource(intent.recipient.commitment_256))
-        .unwrap();
-    ok_mac.attenuate(Caveat::Actions(0b0011)).unwrap();
-    ok_mac
-        .attenuate(Caveat::MaxAmount(intent.amount_units))
-        .unwrap();
-    ok_mac.attenuate(Caveat::ThirdParty([0xCC; 32])).unwrap();
-    let mut discharge = SpongeMacaroon::issue_discharge(&third_key, [0xCC; 32], policy_digest);
-    ok_mac.bind_discharge(&mut discharge).unwrap();
-    let discharges = [Discharge {
-        token: &discharge,
-        root_key: &third_key,
-    }];
-    let release = engine
-        .authorize_committed_barrier(
-            &intent,
-            intent.session_id,
-            intent.timestamp_secs,
-            Some(&mut CapabilityGate::Macaroon {
-                verifier: &verifier,
-                token: &ok_mac,
-                discharges: &discharges,
-            }),
-            &mut guards,
-            &accel,
-        )
-        .unwrap();
-    // Macaroons remain reusable bearer grants; the barrier, not the grant,
-    // binds the complete intent and rejects repeated executions.
-    assert_eq!(release.intent_digest(), &intent.canonical_digest());
-    assert_eq!(
-        engine
-            .authorize_committed_barrier(
-                &intent,
-                intent.session_id,
-                intent.timestamp_secs,
-                Some(&mut CapabilityGate::Macaroon {
-                    verifier: &verifier,
-                    token: &ok_mac,
-                    discharges: &discharges,
-                }),
-                &mut guards,
-                &accel,
-            )
-            .err(),
-        Some(PolicyViolation::DuplicateIntentNonce),
-    );
-    let party_tokens = release.into_quorum_party_tokens();
-    assert_eq!(party_tokens.len(), 2);
-    // The same macaroon authorizes a different intent: nothing in the engine treats
-    // it as spent. What stops a second execution is the intent's own nonce above.
-    let mut next_intent = intent.clone();
-    next_intent.session_id = [0x73; 32];
-    next_intent.nonce = [0x74; 32];
-    let next_bytes = next_intent.to_canonical_signing_bytes(&policy_digest);
-    next_intent.message_digest = cshake256_framed_32(b"QSAG.POLICY.MSG.V1", &[&next_bytes]);
-    let next_release = engine
-        .authorize_committed_barrier(
-            &next_intent,
-            next_intent.session_id,
-            next_intent.timestamp_secs,
-            Some(&mut CapabilityGate::Macaroon {
-                verifier: &verifier,
-                token: &ok_mac,
-                discharges: &discharges,
-            }),
-            &mut guards,
-            &accel,
-        )
-        .unwrap();
-    assert_eq!(
-        next_release.intent_digest(),
-        &next_intent.canonical_digest()
-    );
-    drop(next_release);
-
-    // 2. Ephemeral Compact1122 PqBiscuit 2-hop delegation chain + PoP seal gates BDOZ barrier!
-    let dp = qsag_fts::FrontierDpTable::build(qsag_fts::FrontierFtsProfile::Compact1122);
-    let mut auth = PqBiscuitAuthorityKey::keygen([0xD1; 32], [0xD2; 32], 1, &accel).unwrap();
-    let auth_pk = *auth.public_key();
-    let mut intent2 = intent.clone();
-    intent2.session_id = [0x81; 32];
-    intent2.nonce = [0x82; 32];
-    intent2.rolling_window_spent = intent.amount_units;
-    let sb2 = intent2.to_canonical_signing_bytes(&policy_digest);
-    intent2.message_digest = cshake256_framed_32(b"QSAG.POLICY.MSG.V1", &[&sb2]);
-
-    let (b0, s1) = auth
-        .mint(
-            &dp,
-            [0x91; 32],
-            policy_digest,
-            &[Caveat::Resource(intent2.recipient.commitment_256)],
-            [0x92; 32],
-            &[0x93; 32],
-            &accel,
-        )
-        .unwrap();
-    let (b1, s2) = s1
-        .attenuate(
-            &b0,
-            &dp,
-            &[
-                Caveat::Actions(0b0001),
-                Caveat::MaxAmount(intent2.amount_units),
-            ],
-            [0x94; 32],
-            &[0x95; 32],
-            &accel,
-        )
-        .unwrap();
-    let req2 =
-        CapabilityRequest::from_policy_intent(&policy, &intent2, 0b0001, intent2.timestamp_secs);
-    let b_sealed = s2.seal(&b1, &dp, Some(&req2), &[0x96; 32], &accel).unwrap();
-    let release2 = engine
-        .authorize_committed_barrier(
-            &intent2,
-            intent2.session_id,
-            intent2.timestamp_secs,
-            Some(&mut CapabilityGate::Biscuit {
-                authority_pk: &auth_pk,
-                dp: &dp,
-                token: &b_sealed,
-                domain: &mut MemorySealConsumptionStore::new(16),
-            }),
-            &mut guards,
-            &accel,
-        )
-        .unwrap();
-    assert_eq!(release2.quorum_ids(), &[1, 2]);
+    let mut other = intent.clone();
+    other.recipient.commitment_256[0] ^= 1;
+    assert_ne!(capability_target(&policy, &intent), capability_target(&policy, &other));
 }

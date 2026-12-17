@@ -11,17 +11,18 @@
 //!      into `qsag_cred::presentation::{BlindVcWitness, BlindVcStatement::derive, prove_presentation}`
 //!    - Exact cross-crate Poseidon2 rate-6 accumulator root equality, `~239 KiB` succinct proof wire
 //!      roundtrip, verification, and adversarial tamper rejection.
-//! 2. **Journey B (`qsag-addr` + `qsag-policy` + `SpongeMacaroon` + `Compact1122` `PqBiscuit` ->
+//! 2. **Journey B (`qsag-addr` + `qsag-policy` + an Authmesh grant ->
 //!    `qsag-cred::threshold_sign_mldsa_party_policy_gated` + upstream `fips204`):**
 //!    - Canonical `policy_signing_key_id` handshake parity (`C4-F3`, `C4-F6`) across `qsag-addr`,
 //!      `qsag-policy`, and `qsag-cred::ThresholdVerificationPack`
 //!    - Dealerless `PolicyGuardDkgRound1..2` + `finalize_distributed_policy_guard` provisioning
-//!    - Flow B1: `SpongeMacaroon` + bound 3rd-party `Discharge` -> `PolicyEngine::authorize_committed_barrier`
-//!      -> `AuthorizedSignReleaseToken::into_quorum_party_tokens` -> `threshold_sign_mldsa_party_policy_gated`
-//!      (with durable `FsNonceBurnStore` `QSCBURN3`) verified under `fips204::ml_dsa_44`
-//!    - Flow B2: Multi-hop offline `Compact1122` `PqBiscuit` (`PQ_BISCUIT_HOP_CRYPTO_BYTES = 1,154 B`)
-//!      with move-only `PqBiscuitStepKey::attenuate` + PoP request-bound `seal` -> `PolicyEngine` ->
-//!      `threshold_sign_mldsa_party_policy_gated`, plus pre-slot capability refusal and digest mismatch checks.
+//!    - Flow B1: a custody root's ML-DSA-44 grant to an agent (`dregg_authmesh::GrantRecord`), the
+//!      agent's signature on one intent -> `PolicyEngine::authorize_committed_barrier` ->
+//!      `AuthorizedSignReleaseToken::into_quorum_party_tokens` -> `threshold_sign_mldsa_party_policy_gated`
+//!      (with durable `FsNonceBurnStore` `QSCBURN3`) verified under `fips204::ml_dsa_44`; a grant
+//!      without a required operation and a signature for another intent are refused first
+//!    - Flow B2: the agent narrows its grant for a runner (a two-link chain); a widening link, a
+//!      release beyond the runner's slice and an expired grant are refused before any BDOZ slot
 //! 3. **Journey C (`TwoSlotHwmCrashModel` Paged Crash Journals: `QSBURN05` in `qsag-fts::wal` &
 //!    `QSHDQB05` in `qsag-hd::budget`):**
 //!    - Verifies 3-page `12,288 B` physical layout (`4096` Slot A, `8192` Slot B, `12288` records)
@@ -61,20 +62,24 @@ use qsag_cred::voprf_spdz::{SpdzConfig, SpdzServer, SpdzSession, spdz_blind, spd
 use qsag_cred::{
     FsNonceBurnStore, MlDsaLevel, MpcTransport, MpcTransportError, NonceBurnPersistence,
     RoundInbox, RoundInfo, RoundKind, ThresholdMlDsaDkgConfig, ThresholdMlDsaError,
-    ThresholdPolicyGate, ml_dsa_keygen_from_seed, ml_dsa_verify, threshold_mldsa_dkg_party,
+    ThresholdPolicyGate, ml_dsa_keygen_from_seed, ml_dsa_sign_deterministic, ml_dsa_verify,
+    threshold_mldsa_dkg_party,
     threshold_sign_mldsa_party_policy_gated,
 };
 use qsag_external_validation::spec_ref::cshake256_framed_32_nist_ref;
 use qsag_fts::wal::DurableBurnJournal;
-use qsag_fts::{FrontierDpTable, FrontierFtsProfile};
 use qsag_hd::HdError;
 use qsag_hd::budget::DurableQueryBudget;
+use dregg_authmesh::{
+    AuthFailure, AuthGrant, GrantRecord, GrantScope, HostId, MLDSA44_AUTH_CONTEXT, Meter,
+    PrincipalGenesis, RecordError,
+};
+use dregg_mldsa44::MLDSA44_PK_LEN;
 use qsag_policy::{
-    AuthorizedSignReleaseToken, CapabilityError, CapabilityGate, CapabilityRequest, Caveat,
-    Discharge, MacaroonVerifier, MemorySealConsumptionStore, PQ_BISCUIT_HOP_CRYPTO_BYTES,
-    PolicyAuthenticatedOt, PolicyEngine, PolicyGuardDkgRound1, PolicySignerGuardShare,
-    PolicyViolation, PqBiscuit, PqBiscuitAuthorityKey, QuorumTierRule, SigningPayloadBinding,
-    SpongeMacaroon, TransactionIntent, TransactionPolicy, finalize_distributed_policy_guard,
+    AuthmeshCapability, AuthorizedSignReleaseToken, PolicyAuthenticatedOt, PolicyEngine,
+    PolicyGuardDkgRound1, PolicySignerGuardShare, PolicyViolation, QuorumTierRule,
+    SigningPayloadBinding, TransactionIntent, TransactionPolicy, capability_action,
+    capability_target, finalize_distributed_policy_guard,
 };
 
 // ============================================================================
@@ -672,11 +677,11 @@ fn e2e_blind_vc_spdz_toprf_issuance_to_239kib_zk_hem_selective_disclosure() {
 }
 
 // ============================================================================
-// Journey B: `qsag-policy` + `SpongeMacaroon` / `PqBiscuit` -> `threshold_sign_mldsa_party_policy_gated`
+// Journey B: `qsag-policy` + an Authmesh grant -> `threshold_sign_mldsa_party_policy_gated`
 // ============================================================================
 
 #[test]
-fn e2e_policy_macaroon_and_compact1122_biscuit_to_threshold_mldsa_signing() {
+fn e2e_policy_authmesh_grant_to_threshold_mldsa_signing() {
     let accel = CpuReferenceBackend::new();
     let tmp = TempDirGuard::new("policy-mldsa");
 
@@ -779,7 +784,7 @@ fn e2e_policy_macaroon_and_compact1122_biscuit_to_threshold_mldsa_signing() {
         .collect();
 
     // ------------------------------------------------------------------------
-    // Flow B1: `SpongeMacaroon` + 3rd-party `Discharge` -> `PolicyEngine` -> `ThresholdMlDsa`
+    // Flow B1: an Authmesh grant -> `PolicyEngine` -> `ThresholdMlDsa`
     // ------------------------------------------------------------------------
     let session_b1 = [0x71; 32];
     let (mut intent_b1, _) =
@@ -805,80 +810,78 @@ fn e2e_policy_macaroon_and_compact1122_biscuit_to_threshold_mldsa_signing() {
         .expect("authenticate_initiated_intent B1");
     let intent_digest_b1 = intent_b1.canonical_digest();
 
-    let mac_root_key = [0x81; 32];
-    let mac_id = [0x82; 32];
-    let third_party_key = [0x83; 32];
-    let third_party_caveat_id = [0x84; 32];
-    let audience = policy.canonical_digest();
-    let mac_verifier = MacaroonVerifier::new(&mac_root_key, mac_id, audience);
-
-    let mut macaroon = SpongeMacaroon::issue(&mac_root_key, mac_id, audience);
-    macaroon.attenuate(Caveat::NotBefore(2_000)).unwrap();
-    macaroon.attenuate(Caveat::ExpiresAt(5_000)).unwrap();
-    macaroon
-        .attenuate(Caveat::Resource(recipient.commitment_256))
-        .unwrap();
-    macaroon.attenuate(Caveat::Actions(0b0111)).unwrap();
-    macaroon.attenuate(Caveat::MaxAmount(5_000)).unwrap();
-    macaroon
-        .attenuate(Caveat::ThirdParty(third_party_caveat_id))
-        .unwrap();
-
-    // Missing or unbound 3rd-party discharge MUST be rejected by `PolicyEngine` BEFORE BDOZ slot burn!
-    let unbound_discharge =
-        SpongeMacaroon::issue_discharge(&third_party_key, third_party_caveat_id, audience);
-    let mut bad_gate = CapabilityGate::Macaroon {
-        verifier: &mac_verifier,
-        token: &macaroon,
-        discharges: &[Discharge {
-            token: &unbound_discharge,
-            root_key: &third_party_key,
-        }],
+    // The custody root delegates to an agent: an Authmesh grant on this policy's object for
+    // the recipient, operations 0b0111, a slice of 6,000 units, until timestamp 5,000. The
+    // agent signs a presentation for this one intent.
+    let host: HostId = *b"qsag-validation-custody-host-v1.";
+    let key = |seed: u8| {
+        let (pk, sk) = ml_dsa_keygen_from_seed(MlDsaLevel::MlDsa44, &[seed; 32]);
+        (<[u8; MLDSA44_PK_LEN]>::try_from(pk.as_slice()).unwrap(), sk)
     };
-    assert_eq!(
-        engine
-            .authorize_committed_barrier(
-                &intent_b1,
-                session_b1,
-                2_500,
-                Some(&mut bad_gate),
-                &mut guards[1..4],
-                &accel,
-            )
-            .err(),
-        Some(PolicyViolation::CapabilityDenied(
-            CapabilityError::UnboundDischarge
-        ))
-    );
+    let sign = |sk: &qsag_cred::MlDsaSigningKey, m: &[u8]| {
+        ml_dsa_sign_deterministic(sk, m, MLDSA44_AUTH_CONTEXT).unwrap()
+    };
+    let (root_pk, root_sk) = key(0x81);
+    let (agent_pk, agent_sk) = key(0x82);
+    let (runner_pk, runner_sk) = key(0x83);
+    let root = PrincipalGenesis::of_key(&root_pk);
+    let pin = root.pin();
+    let (agent, runner) = (PrincipalGenesis::of_key(&agent_pk).id(), PrincipalGenesis::of_key(&runner_pk).id());
+    let target = capability_target(&policy, &intent_b1);
+    let scope = GrantScope::Object(target.0, target.1);
+    let delegate = |record: &mut GrantRecord, issuer_pk: &[u8; MLDSA44_PK_LEN], issuer_sk, child: AuthGrant| {
+        let tag = sign(issuer_sk, &record.delegation_message(&host, root.id(), &child));
+        record.push(*issuer_pk, child, tag);
+    };
+    let grant = AuthGrant { root: root.id(), holder: agent, scope, ops_mask: 0b0111, offset: 0, cap: 6_000, expiry_era: 5_000, caveats: vec![] };
+    let mut record = GrantRecord::default();
+    delegate(&mut record, &root_pk, &root_sk, grant.clone());
+    let present = |record: &GrantRecord, holder_pk: &[u8; MLDSA44_PK_LEN], holder_sk, intent: &TransactionIntent| {
+        let m = record.presentation_message(&host, holder_pk, capability_target(&policy, intent), capability_action(intent)).unwrap();
+        sign(holder_sk, &m)
+    };
+    let tag_b1 = present(&record, &agent_pk, &agent_sk, &intent_b1);
+    let mut meter = Meter::default();
+
+    // Refused before any BDOZ slot is used: a grant that lacks a required operation, and a
+    // signature made for another intent.
+    let mut narrow = GrantRecord::default();
+    delegate(&mut narrow, &root_pk, &root_sk, AuthGrant { ops_mask: 0b0001, ..grant.clone() });
+    let narrow_tag = present(&narrow, &agent_pk, &agent_sk, &intent_b1);
+    let mut other_intent = intent_b1.clone();
+    other_intent.nonce[0] ^= 1;
+    let other_tag = present(&record, &agent_pk, &agent_sk, &other_intent);
+    for (rec, tag, refusal) in [
+        (&narrow, &narrow_tag, RecordError::NotGranted),
+        (&record, &other_tag, RecordError::Auth(AuthFailure::BadCallTag)),
+    ] {
+        let mut cap = AuthmeshCapability { host_id: &host, root: &pin, record: rec, holder_key: &agent_pk, tag, meter: &mut meter };
+        assert_eq!(
+            engine
+                .authorize_committed_barrier(&intent_b1, session_b1, 2_500, Some(&mut cap), &mut guards[1..4], &accel)
+                .err(),
+            Some(PolicyViolation::CapabilityDenied(refusal))
+        );
+    }
     assert!(
         guards
             .iter()
             .all(|g| !g.is_poisoned() && g.accumulated_window_spend() == 0)
     );
+    assert_eq!(meter.spent(), 0);
 
-    // Bind discharge to parent macaroon and authorize through the 4-round BDOZ barrier!
-    let mut bound_discharge = unbound_discharge;
-    macaroon
-        .bind_discharge(&mut bound_discharge)
-        .expect("bind_discharge");
-    let mut mac_gate = CapabilityGate::Macaroon {
-        verifier: &mac_verifier,
-        token: &macaroon,
-        discharges: &[Discharge {
-            token: &bound_discharge,
-            root_key: &third_party_key,
-        }],
-    };
+    let mut cap_b1 = AuthmeshCapability { host_id: &host, root: &pin, record: &record, holder_key: &agent_pk, tag: &tag_b1, meter: &mut meter };
     let release_b1 = engine
         .authorize_committed_barrier(
             &intent_b1,
             session_b1,
             2_500,
-            Some(&mut mac_gate),
+            Some(&mut cap_b1),
             &mut guards[1..4],
             &accel,
         )
         .expect("PolicyEngine authorize B1");
+    assert_eq!(meter.spent(), 4_500);
     assert_eq!(guards[0].accumulated_window_spend(), 0);
     assert!(
         guards[1..4]
@@ -931,15 +934,8 @@ fn e2e_policy_macaroon_and_compact1122_biscuit_to_threshold_mldsa_signing() {
     assert!(upstream_pk.verify(&signing_bytes_b1, &sig_b1_arr, signing_ctx));
 
     // ------------------------------------------------------------------------
-    // Flow B2: Multi-hop `Compact1122` `PqBiscuit` (PoP request-bound) -> `PolicyEngine` -> `ThresholdMlDsa`
+    // Flow B2: the agent narrows its grant for a runner (a two-link chain) -> `ThresholdMlDsa`
     // ------------------------------------------------------------------------
-    assert_eq!(PQ_BISCUIT_HOP_CRYPTO_BYTES, 1154);
-    let dp_1122 = FrontierDpTable::build(FrontierFtsProfile::Compact1122);
-    let mut biscuit_auth =
-        PqBiscuitAuthorityKey::keygen([0xB1; 32], [0xB2; 32], 2, &accel).expect("PqBiscuit keygen");
-    let biscuit_auth_pk = *biscuit_auth.public_key();
-    assert_eq!(biscuit_auth.remaining_mints(), 4);
-
     let session_b2 = [0x72; 32];
     let (mut intent_b2, _) = TransactionIntent::builder(
         2026,
@@ -954,7 +950,7 @@ fn e2e_policy_macaroon_and_compact1122_biscuit_to_threshold_mldsa_signing() {
     .bind_signing_payload(
         &SigningPayloadBinding {
             key_id: canonical_key_id,
-            payload: b"wire-transfer-002: 800 units via Compact1122 PQ Biscuit",
+            payload: b"wire-transfer-002: 800 units under a narrowed Authmesh grant",
             ctx: signing_ctx,
             session_id: session_b2,
             policy_revision: 1,
@@ -969,90 +965,33 @@ fn e2e_policy_macaroon_and_compact1122_biscuit_to_threshold_mldsa_signing() {
         .expect("authenticate_initiated_intent B2");
     let intent_digest_b2 = intent_b2.canonical_digest();
 
-    // Root mint (hop 0) -> offline public-key attenuation (hop 1) -> PoP request-bound seal!
-    let (biscuit_hop0, step1) = biscuit_auth
-        .mint(
-            &dp_1122,
-            [0xC1; 32],
-            audience,
-            &[
-                Caveat::NotBefore(2_000),
-                Caveat::ExpiresAt(6_000),
-                Caveat::MaxAmount(5_000),
-            ],
-            [0xC2; 32],
-            &[0xC3; 32],
-            &accel,
-        )
-        .expect("PqBiscuit mint");
-    assert_eq!(biscuit_auth.remaining_mints(), 3);
-
-    // The audience's one seal-consumption domain, shared by every biscuit verification below.
-    let mut seal_domain = MemorySealConsumptionStore::new(16);
-
-    // Unsealed `PqBiscuit` MUST be rejected before latching any BDOZ slot!
-    let mut unsealed_gate = CapabilityGate::Biscuit {
-        authority_pk: &biscuit_auth_pk,
-        dp: &dp_1122,
-        token: &biscuit_hop0,
-        domain: &mut seal_domain,
-    };
-    assert!(
-        engine
-            .authorize_committed_barrier(
-                &intent_b2,
-                session_b2,
-                3_000,
-                Some(&mut unsealed_gate),
-                &mut guards[1..4],
-                &accel,
-            )
-            .is_err()
-    );
-
-    // Offline attenuation narrowing `MaxAmount` to `1_000` and pinning `Resource` + `Actions`.
-    let (biscuit_hop1, step2) = step1
-        .attenuate(
-            &biscuit_hop0,
-            &dp_1122,
-            &[
-                Caveat::MaxAmount(1_000),
-                Caveat::Resource(recipient.commitment_256),
-                Caveat::Actions(required_actions),
-            ],
-            [0xC4; 32],
-            &[0xC5; 32],
-            &accel,
-        )
-        .expect("PqBiscuit attenuate");
-    let bound_req =
-        CapabilityRequest::from_policy_intent(&policy, &intent_b2, required_actions, 3_000);
-    let sealed_biscuit = step2
-        .seal(
-            &biscuit_hop1,
-            &dp_1122,
-            Some(&bound_req),
-            &[0xC6; 32],
-            &accel,
-        )
-        .expect("PqBiscuit seal");
-
-    let biscuit_wire = sealed_biscuit.to_bytes().expect("PqBiscuit::to_bytes");
-    let decoded_biscuit = PqBiscuit::from_bytes(&biscuit_wire).expect("PqBiscuit::from_bytes");
-    assert_eq!(decoded_biscuit, sealed_biscuit);
-
-    let mut biscuit_gate = CapabilityGate::Biscuit {
-        authority_pk: &biscuit_auth_pk,
-        dp: &dp_1122,
-        token: &decoded_biscuit,
-        domain: &mut seal_domain,
-    };
-    // Replay at a different timestamp (`3_001 != 3_000`) fails PoP request-bound seal verification!
+    // The agent hands a runner a narrower grant out of the part of its slice it has not spent:
+    // operations 0b0011, units [4,500, 5,500), until 4,000. A link that widens is refused at
+    // presentation, and so is a release larger than the runner's slice.
+    let mut wide = record.clone();
+    delegate(&mut wide, &agent_pk, &agent_sk, AuthGrant { holder: runner, cap: 7_000, ..grant.clone() });
+    let wide_tag = present(&wide, &runner_pk, &runner_sk, &intent_b2);
+    let mut runner_meter = Meter::default();
+    let cap = AuthmeshCapability { host_id: &host, root: &pin, record: &wide, holder_key: &runner_pk, tag: &wide_tag, meter: &mut runner_meter };
     assert_eq!(
-        engine.verify_capability(&intent_b2, 3_001, &mut biscuit_gate),
-        Err(PolicyViolation::CapabilityDenied(
-            CapabilityError::InvalidTag
-        ))
+        engine.verify_capability(&intent_b2, 3_000, &cap).err(),
+        Some(PolicyViolation::CapabilityDenied(RecordError::Auth(AuthFailure::NotAnAttenuation)))
+    );
+    let mut chain = record.clone();
+    delegate(&mut chain, &agent_pk, &agent_sk, AuthGrant { holder: runner, ops_mask: 0b0011, offset: 5_500, cap: 500, expiry_era: 4_000, ..grant.clone() });
+    let tag_b2 = present(&chain, &runner_pk, &runner_sk, &intent_b2);
+    let cap = AuthmeshCapability { host_id: &host, root: &pin, record: &chain, holder_key: &runner_pk, tag: &tag_b2, meter: &mut runner_meter };
+    assert_eq!(engine.verify_capability(&intent_b2, 3_000, &cap).err(), Some(PolicyViolation::CapabilityBudgetExceeded));
+    let mut chain = record.clone();
+    delegate(&mut chain, &agent_pk, &agent_sk, AuthGrant { holder: runner, ops_mask: 0b0011, offset: 4_500, cap: 1_000, expiry_era: 4_000, ..grant.clone() });
+    let tag_b2 = present(&chain, &runner_pk, &runner_sk, &intent_b2);
+    // Wire round trip of the record the runner presents.
+    let chain = GrantRecord::from_bytes(&chain.to_bytes()).expect("AMGRANT1 round trip");
+    let mut cap_b2 = AuthmeshCapability { host_id: &host, root: &pin, record: &chain, holder_key: &runner_pk, tag: &tag_b2, meter: &mut runner_meter };
+    // At timestamp 4,001 the runner's grant has ended.
+    assert_eq!(
+        engine.verify_capability(&intent_b2, 4_001, &cap_b2).err(),
+        Some(PolicyViolation::CapabilityDenied(RecordError::Auth(AuthFailure::GrantExpired)))
     );
 
     let release_b2 = engine
@@ -1060,16 +999,12 @@ fn e2e_policy_macaroon_and_compact1122_biscuit_to_threshold_mldsa_signing() {
             &intent_b2,
             session_b2,
             3_000,
-            Some(&mut biscuit_gate),
+            Some(&mut cap_b2),
             &mut guards[1..4],
             &accel,
         )
-        .expect("PolicyEngine authorize B2 via Compact1122 PqBiscuit");
-    // The seal was consumed by that authorization: the same token and request are refused.
-    assert_eq!(
-        engine.verify_capability(&intent_b2, 3_000, &mut biscuit_gate),
-        Err(PolicyViolation::CapabilityDenied(CapabilityError::Replay))
-    );
+        .expect("PolicyEngine authorize B2 under the runner's grant");
+    assert_eq!(runner_meter.spent(), 800);
     assert!(
         guards[1..4]
             .iter()

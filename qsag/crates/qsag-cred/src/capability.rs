@@ -216,7 +216,7 @@ pub enum CapabilityZkError {
     Proof(ZkHemV2Error),
 }
 
-/// Conjunctive first-party capability caveats matching `qsag_policy::macaroon::Caveat`.
+/// Conjunctive first-party capability caveats of this bearer construction.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CapCaveat {
     /// Requires `request.now < expires_at` (`kind = 1`).

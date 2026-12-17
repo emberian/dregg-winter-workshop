@@ -6193,6 +6193,8 @@ dependencies = [
 name = "qsag-policy"
 version = "0.1.0"
 dependencies = [
+ "dregg-authmesh",
+ "dregg-mldsa44",
  "qsag-accel",
  "qsag-addr",
  "qsag-asm",

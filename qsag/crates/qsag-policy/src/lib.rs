@@ -9,9 +9,7 @@ extern crate alloc;
 #[cfg(any(test, feature = "std"))]
 extern crate std;
 
-pub mod biscuit;
 pub mod durable;
-pub mod macaroon;
 pub mod seal_store;
 
 mod barrier;
@@ -22,11 +20,6 @@ mod ledger;
 pub mod ot;
 mod party;
 pub use barrier::*;
-pub use biscuit::{
-    MAX_AUTHORITY_TREE_HEIGHT, MAX_BISCUIT_HOPS, PQ_BISCUIT_HOP_CRYPTO_BYTES, PqBiscuit,
-    PqBiscuitAuthorityKey, PqBiscuitAuthorityPublicKey, PqBiscuitHopBlock, PqBiscuitSeal,
-    PqBiscuitStepKey, capability_request_digest,
-};
 pub use dkg::*;
 pub use durable::PolicyGuardError;
 #[cfg(feature = "std")]
@@ -34,14 +27,11 @@ pub use durable::{FsPolicyDurableLedger, FsPolicyGenerationFence};
 pub use engine::*;
 pub use guard::*;
 pub use ledger::*;
-pub use macaroon::{
-    CapabilityError, CapabilityRequest, Caveat, Discharge, MacaroonVerifier, SpongeMacaroon,
-};
 pub use party::*;
 pub use qsag_addr::policy_signing_key_id;
 #[cfg(feature = "std")]
 pub use seal_store::{AnchoredSnapshot, FsSealConsumptionStore};
-pub use seal_store::{MemorySealConsumptionStore, SealConsumptionDomain};
+pub use seal_store::{MemorySealConsumptionStore, SealConsumptionDomain, SealError};
 
 use alloc::vec::Vec;
 use core::cell::Cell;
@@ -167,7 +157,11 @@ pub enum PolicyViolation {
         party_id: u16,
     },
     BarrierBdozMacFailed,
-    CapabilityDenied(CapabilityError),
+    /// The presented Authmesh capability did not verify, or does not confer the required
+    /// operations on the intent's target for the pinned root (see [`AuthmeshCapability`]).
+    CapabilityDenied(dregg_authmesh::RecordError),
+    /// The intent's amount does not fit what is left of the capability grant's slice.
+    CapabilityBudgetExceeded,
 }
 
 impl TransactionPolicy {

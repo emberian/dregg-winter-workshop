@@ -24,7 +24,6 @@ qsag-cred = { path = "../crates/qsag-cred", features = ["std"] }
 # `test-dealer` exposes the trusted-dealer setup that produces the real threshold
 # signature `fuzz_fips205_and_fts_decode` mutates.
 qsag-fts = { path = "../crates/qsag-fts", features = ["std", "test-dealer"] }
-qsag-policy = { path = "../crates/qsag-policy", features = ["std"] }
 qsag-addr = { path = "../crates/qsag-addr", features = ["std"] }
 qsag-quorum = { path = "../crates/qsag-quorum", features = ["std"] }
 qsag-migrate = { path = "../crates/qsag-migrate", features = ["std"] }
@@ -68,13 +67,6 @@ bench = false
 [[bin]]
 name = "fuzz_quorum_frames"
 path = "fuzz_targets/fuzz_quorum_frames.rs"
-test = false
-doc = false
-bench = false
-
-[[bin]]
-name = "fuzz_policy_tokens"
-path = "fuzz_targets/fuzz_policy_tokens.rs"
 test = false
 doc = false
 bench = false
