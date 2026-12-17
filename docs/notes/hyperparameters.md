@@ -436,10 +436,19 @@ independent coins instead of powers of one would lower the floor by about 10 bit
 which of 192/256/320 each tier admits. The Solana pool already runs Everyday80 over `GF(2^192)`
 (`Ext3`, `SolanaOpening.rows_check`).
 
-Prover time: the commitment and stage 0 are `GF(2^64)` work and do not move; the ring switch,
-sum-check rounds, later folds and the coprocessors' extension arithmetic scale with the extension's
-word count (5, 4 or 3 words). **cannot say** the measured split without `arxfloor`'s bench-only
-192- and 256-bit instantiation.
+Prover time, an estimate from measured operation counts until `arxfloor`'s 192- and 256-bit
+instantiation reports. The commitment is `GF(2^64)` work only (`opening_timing.rs --features
+opcount`, persvati `ops1.log`: commit phase `ExtMul = 0`) and does not move. The opening is
+extension arithmetic: at 2^26 bits rate 1/8 it counts 8.43M `GF(2^320)` products, 5.77M
+`GF(2^320) x GF(2^64)` products and 0.53M base products, 182M carry-less multiplies in all (about
+18 a full product, 5 a scalar one). With three 64-bit words a full product takes 6 carry-less
+multiplies (Karatsuba) and a scalar one 3; with four, 9 and 4. If time follows the carry-less
+count, the opening falls to 38% of today's over `GF(2^192)` and 55% over `GF(2^256)`; if it follows
+the word count per step (`arxfloor`'s instruction profile), to 60% and 80%. At 2^30 bits rate 1/8
+on one core (commit 2.22 s, open 2.51 s today): 3.1-3.7 s over `GF(2^192)` and 3.6-4.2 s over
+`GF(2^256)`, against 4.73 s. The coprocessors (hash, multiplier, Keccak GKR) are extension
+arithmetic too and should fall in the same proportion. **cannot say** the measured figure without
+`arxfloor`'s run.
 
 What would have to move (draft; `profile` corrects it, as for the digest width):
 
