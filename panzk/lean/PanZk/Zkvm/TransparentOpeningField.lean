@@ -761,7 +761,7 @@ theorem openingChecked_field (r : Row) (p : SemVmTranscript.TxPlan) (srcs : List
   simp only [TransparentOpening.fieldChecked, Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true,
     beq_iff_eq] at hF
   simp only [TransparentOpening.queryChecked, Bool.and_eq_true, beq_iff_eq] at hQ
-  exact ⟨hF.1.1, hF.1.2, hQ.1.1.1.1.1.1.1.2, hS.1.1.1, hS.1.1.2, hS.2⟩
+  exact ⟨hF.1.1.1, hF.1.1.2, hQ.1.1.1.1.1.1.1.2, hS.1.1.1, hS.1.1.2, hS.2⟩
 
 attribute [local irreducible] SP.regionC
 

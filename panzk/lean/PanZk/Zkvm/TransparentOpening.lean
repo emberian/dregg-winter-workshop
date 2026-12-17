@@ -256,12 +256,16 @@ def queryChecked (r : Row) (p : TxPlan) : Bool :=
 sum-check's rounds are the fold rounds and the final polynomial's variables, so that the rounds the
 program runs (`wordVars`) are the coins the model draws; and the final polynomial's `2 ^ finalVars`
 low coefficients (`5` words each from `finalPos`) lie below word `2 ^ 64`, so that the final
-evaluation region's block addresses (`5 · 2^fm · b + finalPos` in 64-bit words) are the model's. -/
+evaluation region's block addresses (`5 · 2^fm · b + finalPos` in 64-bit words) are the model's; and the
+final codeword has at least two cosets and its index, `finalVars + logInvRate` bits, fits a word, so that
+the final-codeword regions' lane and table addresses (shifts by up to `finalVars + 1` of indices below
+`2^(finalVars + logInvRate)`) are the model's positions. -/
 def fieldChecked (r : Row) (p : TxPlan) : Bool :=
   decide (2 * boundClaimsCell p.arena r.folds.length + 5 * r.bitVars + 5 < 2 ^ 64) &&
     p.offsets.lanes.all (fun o => decide (o + 320 < 2 ^ 64)) &&
     Dsig.Spine.BinPcsVerify.totalFolds r + r.finalVars == Dsig.Spine.BinPcsVerify.wordVars r &&
-    decide (p.offsets.finalPos + 5 * 2 ^ r.finalVars < 2 ^ 64)
+    decide (p.offsets.finalPos + 5 * 2 ^ r.finalVars < 2 ^ 64) &&
+    decide (1 ≤ r.logInvRate ∧ r.finalVars + r.logInvRate < 64)
 
 /-- **Everything the emitter decides of the opening**: its plan (`planChecked`), its coins
 (`coinsChecked`) and proof shape (`shapeChecked`) on the row, its regions numbered

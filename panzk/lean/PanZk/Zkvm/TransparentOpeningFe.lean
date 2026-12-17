@@ -684,7 +684,7 @@ theorem openingChecked_finPos (r : Row) (p : SemVmTranscript.TxPlan) (srcs : Lis
   simp only [TransparentOpening.openingChecked, Bool.and_eq_true] at h
   have hF := h.1.2
   simp only [TransparentOpening.fieldChecked, Bool.and_eq_true, decide_eq_true_eq] at hF
-  exact hF.2
+  exact hF.1.2
 
 /-- The opening's source after its stage regions and six field regions is the final evaluation. -/
 theorem openingBook_fe (r : Row) (desc : List Nat) (o : Nat) :
