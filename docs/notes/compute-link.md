@@ -13,11 +13,11 @@ spend, delivery or permission to retry from a transport failure alone.
 ## What changes on the wire
 
 The [compact grant](../../dreggference/crates/dreggference-sdk/examples/private_purchase/tender/grant.rs)
-verifies the typed signed reservation and operator acceptance. Both sides
-derive a separate 32-byte activation key from the 92-byte private channel
-record, canonical reservation and acceptance with domain separation. The
-channel includes its secret, salt, funding pin and leaf index. The adapter
-reads only the derived key and public records. Keep the derived key private.
+verifies the typed signed reservation and operator acceptance. In this
+pilot both sides derived a separate 32-byte activation key from the
+92-byte private channel record, canonical reservation and acceptance with domain separation. The
+channel includes its secret, salt, funding pin and leaf index. The link
+adapter read only the derived key and public records.
 The operator checks the active seat against the held request before issuing
 a challenge and again before admission. The buyer checks its pinned public
 identity against the reservation.
