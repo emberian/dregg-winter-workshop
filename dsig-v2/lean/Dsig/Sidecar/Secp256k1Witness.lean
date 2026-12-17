@@ -24,12 +24,6 @@ def ofN (x : Nat) : K := Fin.ofNat p x
 def putBits (a : Array K) (base n v : Nat) : Array K :=
   (List.range n).foldl (fun a t => a.set! (base + t) (if v.testBit t then 1 else 0)) a
 
-/-- `v < c`: the bits of `c - 1 - v` and the carry of the low halves. -/
-def putLt (a : Array K) (z : LtWit) (v c : Nat) : Array K :=
-  let zv := c - 1 - v
-  let a := putBits a z.base z.width zv
-  a.set! z.carry (ofN ((v % 2 ^ 128 + zv % 2 ^ 128) / 2 ^ 128))
-
 def putPt (a : Array K) (l : List Nat) (P : P3) : Array K :=
   ((a.set! (l.getD 0 0) P.X).set! (l.getD 1 0) P.Y).set! (l.getD 2 0) P.Z
 
