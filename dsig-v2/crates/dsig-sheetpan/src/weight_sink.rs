@@ -3,7 +3,7 @@
 use dsig_binfield::{
     BinExt,
     ext::pair_products_c02,
-    poly::{WordBitMap, eq_eval, eq_table, fold},
+    poly::{WordBitMap, eq_eval, eq_table, fold, transpose64},
 };
 use dsig_field::par;
 use dsig_slab::hidden::Tx;
@@ -64,6 +64,21 @@ pub trait WeightSink {
                     }
                 }
             });
+        });
+    }
+    /// Add `rows[r] * c` at word `base + stride * r + q` for every `(q, c)` in `words` (`q <
+    /// stride`), all under one 64-bit factor: bit `i` of each word weighs `bits[i]`. The weights
+    /// of a segment's slots or records, a row weight times a word weight. The default expands it
+    /// through [`Self::add_word_product`].
+    fn add_word_grid(&mut self, bits: &[BinExt; 64], base: usize, stride: usize, rows: &[BinExt], words: &[(usize, BinExt)]) {
+        self.add_word_product(bits, |add| {
+            for (r, &w) in rows.iter().enumerate() {
+                if w != BinExt::ZERO {
+                    for &(q, c) in words {
+                        add(&[base + stride * r + q], w * c);
+                    }
+                }
+            }
         });
     }
     fn add_eq(&mut self, z: &[BinExt], scale: BinExt);
@@ -197,6 +212,71 @@ impl WeightSink for Cross<'_> {
             }
         }
     }
+    /// Per word position `q`, the 64 sums `sum_r rows[r] bit_j(word(base + stride r + q))`, 64 rows
+    /// at a time through a transpose and a [`WordBitMap`] of their weights, the blocks as tasks of
+    /// the pool; then one product per position and sum.
+    fn add_word_grid(&mut self, bits: &[BinExt; 64], base: usize, stride: usize, rows: &[BinExt], words: &[(usize, BinExt)]) {
+        let table = self.words;
+        let fresh = || vec![[BinExt::ZERO; 64]; words.len()];
+        let per_word = par::fold_range(
+            rows.len().div_ceil(64),
+            4,
+            fresh,
+            |mut acc, blk| {
+                let r0 = 64 * blk;
+                let n = (rows.len() - r0).min(64);
+                let mut weights = [BinExt::ZERO; 64];
+                weights[..n].copy_from_slice(&rows[r0..r0 + n]);
+                if weights.iter().all(|&x| x == BinExt::ZERO) {
+                    return acc;
+                }
+                let map = WordBitMap::new(&weights);
+                for (sums, &(q, _)) in acc.iter_mut().zip(words) {
+                    let mut planes = [0u64; 64];
+                    let mut any = 0u64;
+                    for (k, plane) in planes.iter_mut().take(n).enumerate() {
+                        *plane = table[base + stride * (r0 + k) + q];
+                        any |= *plane;
+                    }
+                    if any == 0 {
+                        continue;
+                    }
+                    transpose64(&mut planes);
+                    for c in 0..8 {
+                        let chunk: &[u64; 8] = planes[8 * c..8 * c + 8].try_into().expect("eight planes");
+                        if chunk.iter().any(|&x| x != 0) {
+                            let vals = map.eval8(chunk);
+                            for i in 0..8 {
+                                sums[8 * c + i] ^= vals[i];
+                            }
+                        }
+                    }
+                }
+                acc
+            },
+            |mut x, y| {
+                for (a, b) in x.iter_mut().zip(&y) {
+                    for j in 0..64 {
+                        a[j] ^= b[j];
+                    }
+                }
+                x
+            },
+        );
+        let mut sums = [BinExt::ZERO; 64];
+        for (s, &(_, c)) in per_word.iter().zip(words) {
+            for j in 0..64 {
+                sums[j] ^= c * s[j];
+            }
+        }
+        for (i, &bit) in bits.iter().enumerate() {
+            if bit != BinExt::ZERO {
+                for (j, &sum) in sums.iter().enumerate() {
+                    self.entries[i * 64 + j] ^= bit * sum;
+                }
+            }
+        }
+    }
     fn add_eq(&mut self, z: &[BinExt], scale: BinExt) {
         if scale == BinExt::ZERO {
             return;
@@ -266,6 +346,28 @@ impl WeightSink for Bound<'_> {
             let contribution = scale * value;
             for &word in addresses {
                 self.weights[word] ^= contribution;
+            }
+        });
+    }
+    /// One product per word of the grid, the rows split across the pool (their words are
+    /// disjoint).
+    fn add_word_grid(&mut self, bits: &[BinExt; 64], base: usize, stride: usize, rows: &[BinExt], words: &[(usize, BinExt)]) {
+        if rows.is_empty() {
+            return;
+        }
+        let scale = self.eq.iter().zip(bits).fold(BinExt::ZERO, |z, (&a, &b)| z ^ a * b);
+        let scaled: Vec<(usize, BinExt)> = words.iter().map(|&(q, c)| (q, scale * c)).collect();
+        let end = (base + stride * rows.len()).min(self.weights.len());
+        par::for_each_aligned_chunk_mut(&mut self.weights[base..end], stride, 1 << 10, |off, part| {
+            for (i, slot) in part.chunks_mut(stride).enumerate() {
+                let w = rows[off / stride + i];
+                if w != BinExt::ZERO {
+                    for &(q, c) in &scaled {
+                        if q < slot.len() {
+                            slot[q] ^= w * c;
+                        }
+                    }
+                }
             }
         });
     }
@@ -372,6 +474,53 @@ mod tests {
                 }
                 Bound::scaled(&point, &mut actual, scale).add_word_product(&bits, emit);
                 assert_eq!(actual, expected);
+            }
+        }
+    }
+
+    /// A grid of row and word weights equals its literal word products on the dense, projected
+    /// and bound sinks, with zero rows, a partial last block of 64 rows and repeated positions.
+    #[test]
+    fn word_grids_match_their_word_products() {
+        let mut tx = BinTranscript::new(b"word-grid");
+        let words: Vec<u64> = (0..1usize << 12).map(|i| match i % 7 {
+            0 => 0,
+            1 => u64::MAX,
+            _ => (i as u64 + 3).wrapping_mul(0x9e37_79b9_7f4a_7c15),
+        }).collect();
+        let bits: [BinExt; 64] = tx.challenge_exts(64).try_into().unwrap();
+        for (base, stride, n_rows) in [(0usize, 8usize, 300usize), (40, 8, 64), (17, 3, 129), (0, 1, 4096)] {
+            let mut rows = tx.challenge_exts(n_rows);
+            for r in (0..n_rows).step_by(5) {
+                rows[r] = BinExt::ZERO;
+            }
+            let grid: Vec<(usize, BinExt)> = (0..stride).filter(|q| q % 2 == 0 || stride < 3).map(|q| (q, tx.challenge_ext())).chain([(0, BinExt::ONE)]).collect();
+            let emit = |add: &mut dyn FnMut(&[usize], BinExt)| {
+                for (r, &w) in rows.iter().enumerate() {
+                    if w != BinExt::ZERO {
+                        for &(q, c) in &grid {
+                            add(&[base + stride * r + q], w * c);
+                        }
+                    }
+                }
+            };
+            let mut dense = vec![BinExt::ZERO; words.len() * 64];
+            dense.add_word_product(&bits, emit);
+            let mut dense_grid = vec![BinExt::ZERO; words.len() * 64];
+            dense_grid.add_word_grid(&bits, base, stride, &rows, &grid);
+            assert_eq!(dense, dense_grid);
+            let mut cross = Cross::new(&words);
+            cross.add_word_product(&bits, emit);
+            let mut cross_grid = Cross::new(&words);
+            cross_grid.add_word_grid(&bits, base, stride, &rows, &grid);
+            assert_eq!(cross.entries, cross_grid.entries, "projected, base {base} stride {stride} rows {n_rows}");
+            for point in [tx.challenge_exts(6), vec![BinExt::ZERO; 6], vec![BinExt::ONE; 6]] {
+                let scale = tx.challenge_ext();
+                let mut expected = vec![BinExt::ZERO; words.len()];
+                let mut actual = expected.clone();
+                Bound::scaled(&point, &mut expected, scale).add_word_product(&bits, emit);
+                Bound::scaled(&point, &mut actual, scale).add_word_grid(&bits, base, stride, &rows, &grid);
+                assert_eq!(actual, expected, "bound, base {base} stride {stride} rows {n_rows}");
             }
         }
     }
