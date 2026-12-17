@@ -170,11 +170,6 @@ fn batch_sizes(var: &str) -> Vec<usize> {
 }
 
 /// Ed25519 batches (`ED25519_N`, both profiles, or `ED25519_PROFILE` = `everyday80` |
-/// `standard128` for one profile per process, so the peak resident set is that profile's). The
-/// witnesses are `ed25519_vectors.wit` repeated, or with `ED25519_SLOT=<slot>` the signatures of a
-/// captured mainnet slot (`circuits/ed25519_<slot>.wit`, `scripts/emit-all dsig/ed25519-slots`),
-/// `ED25519_N` defaulting to all of them.
-/// Ed25519 batches (`ED25519_N`, both profiles, or `ED25519_PROFILE` = `everyday80` |
 /// `standard128` for one profile per process, so the peak resident set is that profile's), at the
 /// batch opening's rate `SIDECAR_RATE` (`16`, the default, `8` or `4`). The witnesses are
 /// `ed25519_vectors.wit` repeated, or with `ED25519_SLOT=<slot>` the signatures of a captured
