@@ -1,0 +1,179 @@
+-- SPDX-License-Identifier: AGPL-3.0-or-later
+import Dreggference.Evm.Recording
+
+/-!
+# Which block statement covers each operation of a recorded block
+
+`evm-block-replay <dir> --ops` lists every operation of Jaune's `Body.operations` for the
+recorded block (the pre-execution system calls, the transactions, the withdrawals, the deposit
+requests, the request calls and the access-list steps), runs them in order from the recorded
+pre-state (`Body.step`; each transaction through `FastRun.runTransaction`, which is
+`Transaction.run`), and names for each the statement form of `BlockLog` that has the shape of the
+operation on the state it runs on, or the hypotheses of the nearest form it fails.
+
+The forms and the hypotheses tested here are those of:
+* `TxTreeStmt.rootStmt` (a transaction whose top-level frame is a `RootRuns` hypothesis):
+  `hto` (not a creation), `hauth` (no authorization list), `hpre` (the target is not a
+  precompile), `hdel` (the target's code is not a delegation designator);
+* `TxPlainTmpl.plainStmt` (a value transfer to a codeless account): sender, target and coinbase
+  distinct, no blob fee, the target not left empty;
+* `TxPlainTmpl.tmplStmt` / `tmplStmt_legacy` (an instance of the one plain-transfer template):
+  `plainStmt`'s, a fork from Prague to BPO2, a legacy or EIP-1559 transaction with no access
+  list, a sender without code, a target above the precompile range;
+* `SysStmt.sysStmt`, `SysStmt.requestStmt`, `SysStmt.depositStmt`, `SysStmt.balStmt` and
+  `BlockLog.withdrawalsStmt` for the operations that are not transactions.
+
+This is a classification of each operation by the shape a statement needs, computed on the
+replayed block; the statements themselves, and what their remaining hypotheses ask (a frame's
+`RootRuns`, admission, the read/write table), are in the modules named.
+-/
+
+namespace Dreggference.Evm.OpCensus
+
+open Jaune Recording
+
+/-- What a transaction is, on the state it runs on. -/
+structure TxShape where
+  create : Bool
+  auth : Bool
+  precompile : Bool
+  delegatedTarget : Bool
+  code : Bool
+  accessList : Bool
+  blob : Bool
+  delegatedSender : Bool
+  senderCode : Bool
+  sameST : Bool
+  coinbaseST : Bool
+  leftEmpty : Bool
+  tmplFork : Bool
+  lowTarget : Bool
+  kind : String
+
+def txKind (tx : Jaune.Transaction) : String :=
+  match tx.type with
+  | .legacy .. => "legacy"
+  | .eip2930 .. => "2930"
+  | .eip1559 .. => "1559"
+  | .eip4844 .. => "4844"
+  | .eip7702 .. => "7702"
+
+def shape (block : BlockContext) (st : State) (tx : Jaune.Transaction) : TxShape :=
+  let snd := (recoverSender block.chainId tx).toOption
+  let sCode := match snd with | some s => st.getCode s | none => .empty
+  let t := tx.type.to?
+  let tCode := match t with | some a => st.getCode a | none => .empty
+  let tAcc := match t with | some a => st.get a | none => Account.nil
+  { create := t.isNone
+    auth := !tx.authorizationList.isEmpty
+    precompile := match t with | some a => decide (block.rules.isPrecompile a) | none => false
+    delegatedTarget := decide (isValidDelegation tCode)
+    code := tCode.size != 0
+    accessList := !tx.accessList.isEmpty
+    blob := tx.isEip4844
+    delegatedSender := decide (isValidDelegation sCode)
+    senderCode := sCode.size != 0
+    sameST := t.isSome && t == snd
+    coinbaseST := snd == some block.coinbase || t == some block.coinbase
+    leftEmpty := tCode.size == 0 && tAcc.nonce.toNat == 0 && tAcc.balance.toNat + tx.value == 0
+    tmplFork := block.fork == .prague || block.fork == .osaka || block.fork == .bpo1 || block.fork == .bpo2
+    lowTarget := match t with | some a => a.toNat < 65536 | none => false
+    kind := txKind tx }
+
+/-- The covering form and, where none covers, the hypotheses the nearest form fails. -/
+def classifyTx (s : TxShape) : String × List String :=
+  if s.create then ("none", ["hto: creation"]) else
+  if s.auth then ("none", ["hauth: authorization list"]) else
+  if s.precompile then ("none", ["hpre: precompile target"]) else
+  if s.delegatedTarget then ("none", ["hdel: delegated target"]) else
+  if s.code then ("rootStmt", []) else
+  let plainFails :=
+    (if s.sameST || s.coinbaseST then ["sender, target, coinbase not distinct"] else []) ++
+    (if s.blob then ["blob fee"] else []) ++
+    (if s.leftEmpty then ["target left empty"] else [])
+  if !plainFails.isEmpty then ("none", plainFails) else
+  let tmplFails :=
+    (if !s.tmplFork then ["fork before Prague"] else []) ++
+    (if s.accessList then ["access list"] else []) ++
+    (if s.kind != "legacy" && s.kind != "1559" then ["type " ++ s.kind] else []) ++
+    (if s.delegatedSender then ["delegated sender"] else if s.senderCode then ["sender code"] else []) ++
+    (if s.lowTarget then ["target below 2^16"] else [])
+  if tmplFails.isEmpty then ("tmplStmt", []) else ("plainStmt", tmplFails.map ("not tmpl: " ++ ·))
+
+/-- The covering form of an operation that is not a transaction. -/
+def classifyOp (block : BlockContext) (st : State) : BodyOperation → String × List String
+  | .systemCall a _ _ =>
+    if (st.getCode a).size == 0 then ("none", ["system contract without code"]) else ("none", ["system call"])
+  | .withdrawals ws _ =>
+    let ok := (ws.foldl (fun (acc : State × Bool) w =>
+      let b := (acc.1.get w.address).balance + w.amount * (10 ^ 9 : Nat).toU256
+      (acc.1.addBalance w.address (w.amount * (10 ^ 9 : Nat).toU256), acc.2 && b != 0)) (st, true)).2
+    if ok then ("withdrawalsStmt", []) else ("none", ["WdOk: a credit leaves a zero balance"])
+  | .depositRequests => ("none", ["deposit requests"])
+  | .requestCall _ _ _ => ("none", ["request call"])
+  | .rewards .. => ("none", ["proof-of-work rewards"])
+  | .buildAccessList => ("none", ["access-list build"])
+  | .checkAccessListLimit => ("none", ["access-list limit"])
+  | .transaction tx _ => classifyTx (shape block st tx)
+
+def opName : BodyOperation → String
+  | .systemCall a _ _ => s!"systemCall 0x{a.toHex}"
+  | .transaction _ i => s!"transaction {i}"
+  | .withdrawals ws _ => s!"withdrawals ({ws.length})"
+  | .depositRequests => "depositRequests"
+  | .requestCall ty a _ => s!"requestCall {ty} 0x{a.toHex}"
+  | .rewards .. => "rewards"
+  | .buildAccessList => "buildAccessList"
+  | .checkAccessListLimit => "checkAccessListLimit"
+
+/-- Notes on a covered transaction that a later statement must still meet. -/
+def notes (s : TxShape) : List String :=
+  (if s.accessList then ["access list"] else []) ++ (if s.delegatedSender then ["delegated sender"] else []) ++
+  (if s.blob then ["blob"] else []) ++ (if s.sameST then ["target = sender"] else []) ++
+  (if s.coinbaseST then ["coinbase = sender or target"] else [])
+
+def run (dir : System.FilePath) : IO UInt32 := do
+  let r ← load dir
+  let state ← liftE "pre-state" (preState r)
+  let block := r.block
+  let txs ← r.transactions.toList.mapM fun raw => match decodeRaw raw with
+    | .ok tx => pure tx
+    | .error e => throw (IO.userError s!"decode: {e.render}")
+  let ops := Body.operations block txs [] r.withdrawals
+  IO.println s!"block {r.number} fork {repr r.fork}: {ops.length} operations"
+  let mut p := Body.Prefix.init state
+  let mut table : Std.HashMap String Nat := {}
+  let mut noteT : Std.HashMap String Nat := {}
+  for op in ops do
+    let (form, why) := classifyOp block p.state op
+    let row := form ++ (if why.isEmpty then "" else " [" ++ ", ".intercalate why ++ "]")
+    let kindTag := match op with
+      | .transaction tx _ => "tx " ++ txKind tx ++ ": "
+      | _ => opName op ++ ": "
+    let key := kindTag ++ row
+    table := table.insert key ((table.getD key 0) + 1)
+    match op with
+    | .transaction tx i =>
+      let s := shape block p.state tx
+      if form == "rootStmt" || form == "plainStmt" || form == "tmplStmt" then
+        for n in notes s do
+          let k := form ++ " with " ++ n
+          noteT := noteT.insert k ((noteT.getD k 0) + 1)
+      IO.println s!"{opName op} ({txKind tx}): {row}"
+      let (cert, _) := (FastRun.runTransaction (m := StateM Unit) (fun _ => pure ()) (fun _ => pure ())
+        block p.state p.toBlockOutput tx i s!"tx{i}").run ()
+      match cert.value with
+      | .ok (res, bout) => p := Body.Prefix.ofBlockOutput res.state bout
+      | .error e => throw (IO.userError s!"transaction {i}: {e.render}")
+    | _ =>
+      IO.println s!"{opName op}: {row}"
+      p ← stepOrThrow block p op (opName op)
+  IO.println "census:"
+  for (k, n) in table.toList.mergeSort (fun a b => a.2 > b.2 || (a.2 == b.2 && a.1 < b.1)) do
+    IO.println s!"  {n}  {k}"
+  IO.println "covered transactions with:"
+  for (k, n) in noteT.toList.mergeSort (fun a b => a.1 < b.1) do
+    IO.println s!"  {n}  {k}"
+  return 0
+
+end Dreggference.Evm.OpCensus

@@ -1,5 +1,6 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import Dreggference.Evm.Recording
+import Dreggference.Evm.OpCensus
 import Jaune.MessageCall.Trace
 
 /-!
@@ -16,7 +17,8 @@ From the trace it collects what each transaction reached: the account of every f
 receipt, and the accounts and slots the execution reached that the recording's touched set
 lacks; after the block, every account of Jaune's final state that the touched set lacks, and,
 for each touched account and slot, Jaune's final value against the value the recorded nodes prove
-under header `N`'s state root. With `--missing <file>` it writes what the execution reached beyond
+under header `N`'s state root. With `--ops` it lists instead which block statement covers each
+operation of the block (`OpCensus`). With `--missing <file>` it writes what the execution reached beyond
 the touched set, one account (`0x<address>`) or slot (`0x<address> 0x<slot>`) per line, the form
 `ethcap record --extra` reads.
 -/
@@ -178,4 +180,5 @@ def main (args : List String) : IO UInt32 := do
   match args with
   | [dir] => Dreggference.Evm.BlockReplay.run dir none
   | [dir, "--missing", out] => Dreggference.Evm.BlockReplay.run dir (some out)
-  | _ => IO.eprintln "usage: evm-block-replay <consensus/ethcap/mainnet/N> [--missing <file>]"; return 2
+  | [dir, "--ops"] => Dreggference.Evm.OpCensus.run dir
+  | _ => IO.eprintln "usage: evm-block-replay <consensus/ethcap/mainnet/N> [--missing <file> | --ops]"; return 2
