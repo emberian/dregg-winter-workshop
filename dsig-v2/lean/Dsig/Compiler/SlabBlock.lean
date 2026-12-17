@@ -353,6 +353,290 @@ theorem relayout_complete (ρ ρ' : Nat → Nat) (n : Nat) (c c' : Circuit) (h :
     exact rename_complete ρ n c hok.1 pubIo w _ (fun i hi => congrArg w (hok.2 i hi)) hs
   · simp [hok] at h
 
+/-! ## Lowering calls to a gadget's rows
+
+The reverse of `lift`: `lower g c` replaces every call of `g`'s coprocessor (by tag) by a copy of
+`g`'s rows at a fresh slot of `g.size` words of its own, its port offsets tied to the call's port
+words by equality rows. `lower_sound`: a satisfying witness of the result satisfies `c`, on the
+same words. `lower_complete`: a satisfying witness of `c`, each slot filled by the gadget's
+`fill` (`lowerW`), satisfies the result. Both take the registry's word that a tag names one
+relation (`hco`). -/
+
+/-- The instances of the calls named `tag`, in order: their input and output words. -/
+def callInsts (tag : String) (c : Circuit) : List (List Nat × List Nat) :=
+  (c.calls.filter fun b => b.co.tag == tag).flatMap fun b => b.families.flatMap fun f =>
+    (List.range f.count).map fun r => (f.inWords r, f.outWords r)
+
+/-- Rows `w (base + offs[t]) = w ws[t]`. -/
+def tieRows (base : Nat) (offs ws : List Nat) : List SlabAndRow :=
+  (offs.zip ws).map fun p => SlabAndRow.eqLin (SlabLin.word (base + p.1)) (SlabLin.word p.2)
+
+/-- What `lower` checks: the gadget's port offsets are distinct slot words outside its interior,
+every instance has the gadget's port counts, and the circuit reads only its own words. -/
+def lowerOk {co : Coprocessor} (g : Gadget co) (c : Circuit) : Bool :=
+  decide (g.ins ++ g.outs).Nodup && (g.ins ++ g.outs).all (fun j => !g.interior j && decide (j < g.size)) &&
+  (callInsts co.tag c).all (fun p => p.1.length == g.ins.length && p.2.length == g.outs.length) &&
+  decide c.WF
+
+/-- The rows of instance `q` at slot `n + q * g.size`. -/
+def instRows {co : Coprocessor} (g : Gadget co) (n q : Nat) (p : List Nat × List Nat) : List SlabAndRow :=
+  g.rows (n + q * g.size) ++ tieRows (n + q * g.size) g.ins p.1 ++ tieRows (n + q * g.size) g.outs p.2
+
+def lower {co : Coprocessor} (g : Gadget co) (c : Circuit) : Option Circuit :=
+  if lowerOk g c then
+    let insts := callInsts co.tag c
+    some { base := { c.base with
+             numWords := c.base.numWords + insts.length * g.size
+             andRows := c.base.andRows ++ (insts.mapIdx (instRows g c.base.numWords)).flatten },
+           calls := c.calls.filter fun b => b.co.tag != co.tag }
+  else none
+
+theorem tie_map (w : Nat → BitVec 64) (b : Nat) : ∀ (offs ws : List Nat), offs.length = ws.length →
+    (∀ r ∈ tieRows b offs ws, r.Sat w) → offs.map (fun j => w (b + j)) = ws.map w
+  | [], [], _, _ => rfl
+  | j :: offs, x :: ws, hl, h => by
+    have h0 := h _ (List.mem_cons_self ..)
+    rw [Dsig.Compiler.SlabGadgets.eqLin_sat_iff, Dsig.Compiler.SlabGadgets.eval_word,
+      Dsig.Compiler.SlabGadgets.eval_word] at h0
+    simp only [List.map_cons, h0, List.cons.injEq, true_and]
+    exact tie_map w b offs ws (by simpa using hl) fun r hr => h r (List.mem_cons_of_mem _ hr)
+
+theorem mem_callInsts {tag : String} {c : Circuit} {b : CallBlock} (hb : b ∈ c.calls) (ht : b.co.tag = tag)
+    {f : Family} (hf : f ∈ b.families) {r : Nat} (hr : r < f.count) :
+    (f.inWords r, f.outWords r) ∈ callInsts tag c :=
+  List.mem_flatMap.2 ⟨b, List.mem_filter.2 ⟨hb, by simp [ht]⟩,
+    List.mem_flatMap.2 ⟨f, hf, List.mem_map.2 ⟨r, List.mem_range.2 hr, rfl⟩⟩⟩
+
+theorem callInsts_mem {tag : String} {c : Circuit} {p : List Nat × List Nat} (hp : p ∈ callInsts tag c) :
+    ∃ b ∈ c.calls, b.co.tag = tag ∧ ∃ f ∈ b.families, ∃ r < f.count, p = (f.inWords r, f.outWords r) := by
+  obtain ⟨b, hb, hp⟩ := List.mem_flatMap.1 hp
+  obtain ⟨hb, ht⟩ := List.mem_filter.1 hb
+  obtain ⟨f, hf, hp⟩ := List.mem_flatMap.1 hp
+  obtain ⟨r, hr, rfl⟩ := List.mem_map.1 hp
+  exact ⟨b, hb, by simpa using ht, f, hf, r, List.mem_range.1 hr, rfl⟩
+
+theorem instRows_mem {co : Coprocessor} {g : Gadget co} {n : Nat} {insts : List (List Nat × List Nat)}
+    {q : Nat} (hq : q < insts.length) {r : SlabAndRow} (hr : r ∈ instRows g n q insts[q]) :
+    r ∈ (insts.mapIdx (instRows g n)).flatten :=
+  List.mem_flatten.2 ⟨_, List.mem_mapIdx.2 ⟨q, hq, rfl⟩, hr⟩
+
+/-- **Lowering is a backward simulation on the same words.** Who discharges `h`: the emitter;
+`hco`: the registry, under which a tag names one relation. -/
+theorem lower_sound {co : Coprocessor} (g : Gadget co) (c c' : Circuit) (h : lower g c = some c')
+    (hco : ∀ b ∈ c.calls, b.co.tag = co.tag → ∀ i o, co.Rel i o → b.co.Rel i o)
+    (pubIo : List (BitVec 64)) (w : Nat → BitVec 64) (hs : c'.Sat pubIo w) : c.Sat pubIo w := by
+  unfold lower at h
+  by_cases hok : lowerOk g c = true
+  · simp only [hok, ↓reduceIte, Option.some.injEq] at h
+    subst h
+    have hok' := hok
+    unfold lowerOk at hok'
+    simp only [Bool.and_eq_true, List.all_eq_true, beq_iff_eq] at hok'
+    obtain ⟨⟨_, hlen⟩, _⟩ := hok'
+    obtain ⟨⟨hl, hp, hrows, hmul, hreads⟩, hcalls⟩ := hs
+    simp only [SlabCircuit.allAndRows, List.mem_append] at hrows
+    refine ⟨⟨hl, hp, fun r hr => ?_, hmul, hreads⟩, fun b hb => ?_⟩
+    · simp only [SlabCircuit.allAndRows, List.mem_append] at hr
+      rcases hr with hr | hr
+      · exact hrows r (.inl hr)
+      · exact hrows r (.inr (.inl hr))
+    · by_cases ht : b.co.tag = co.tag
+      · intro f hf r hr
+        have hmem := mem_callInsts hb ht hf hr
+        obtain ⟨q, hq, hqe⟩ := List.getElem_of_mem hmem
+        have hin : ∀ x ∈ instRows g c.base.numWords q (callInsts co.tag c)[q], x.Sat w :=
+          fun x hx => hrows x (.inr (.inr (instRows_mem hq hx)))
+        rw [hqe] at hin
+        simp only [instRows, List.mem_append] at hin
+        have hrel := g.sound _ w fun x hx => hin x (.inl (.inl hx))
+        obtain ⟨l1, l2⟩ := hlen _ hmem
+        rw [tie_map w _ g.ins _ l1.symm fun x hx => hin x (.inl (.inr hx)),
+          tie_map w _ g.outs _ l2.symm fun x hx => hin x (.inr hx)] at hrel
+        exact hco b hb ht _ _ hrel
+      · exact hcalls b (List.mem_filter.2 ⟨hb, by simp [ht]⟩)
+  · simp [hok] at h
+
+/-- The value slot word `j` of an instance with ports `p` takes: the port word it is tied to. -/
+def slotVal {co : Coprocessor} (g : Gadget co) (p : List Nat × List Nat) (w : Nat → BitVec 64) (j : Nat) :
+    BitVec 64 :=
+  if j ∈ g.ins then w (p.1.getD (g.ins.idxOf j) 0)
+  else if j ∈ g.outs then w (p.2.getD (g.outs.idxOf j) 0) else 0
+
+/-- `w` with the slot at `b` holding its ports' values. -/
+def portW {co : Coprocessor} (g : Gadget co) (p : List Nat × List Nat) (b : Nat) (w : Nat → BitVec 64)
+    (i : Nat) : BitVec 64 :=
+  if b ≤ i ∧ i < b + g.size then slotVal g p w (i - b) else w i
+
+/-- The witness of a lowered circuit: slot `q` holds its ports' values and its interior as the
+gadget fills it. -/
+def lowerW {co : Coprocessor} (g : Gadget co) (n : Nat) (insts : List (List Nat × List Nat))
+    (w : Nat → BitVec 64) (i : Nat) : BitVec 64 :=
+  if n ≤ i ∧ i < n + insts.length * g.size then
+    let q := (i - n) / g.size
+    let j := (i - n) % g.size
+    let b := n + q * g.size
+    if g.interior j then g.fill (portW g (insts.getD q ([], [])) b w) b j
+    else portW g (insts.getD q ([], [])) b w i
+  else w i
+
+theorem portW_in {co : Coprocessor} (g : Gadget co) (hnd : (g.ins ++ g.outs).Nodup)
+    (hlt : ∀ j ∈ g.ins ++ g.outs, j < g.size) (p : List Nat × List Nat) (b : Nat) (w : Nat → BitVec 64)
+    (t : Nat) (ht : t < g.ins.length) : portW g p b w (b + g.ins[t]) = w (p.1.getD t 0) := by
+  have hj := hlt _ (List.mem_append.2 (.inl (List.getElem_mem ht)))
+  simp only [portW, Nat.le_add_right, true_and, Nat.add_lt_add_iff_left, hj, ↓reduceIte,
+    Nat.add_sub_cancel_left, slotVal, List.getElem_mem, (List.nodup_append.1 hnd).1.idxOf_getElem t ht]
+
+theorem portW_out {co : Coprocessor} (g : Gadget co) (hnd : (g.ins ++ g.outs).Nodup)
+    (hlt : ∀ j ∈ g.ins ++ g.outs, j < g.size) (p : List Nat × List Nat) (b : Nat) (w : Nat → BitVec 64)
+    (t : Nat) (ht : t < g.outs.length) : portW g p b w (b + g.outs[t]) = w (p.2.getD t 0) := by
+  obtain ⟨_, nd2, dis⟩ := List.nodup_append.1 hnd
+  have hj := hlt _ (List.mem_append.2 (.inr (List.getElem_mem ht)))
+  have hni : g.outs[t] ∉ g.ins := fun hm => dis _ hm _ (List.getElem_mem ht) rfl
+  simp only [portW, Nat.le_add_right, true_and, Nat.add_lt_add_iff_left, hj, ↓reduceIte,
+    Nat.add_sub_cancel_left, slotVal, hni, List.getElem_mem, nd2.idxOf_getElem t ht]
+
+theorem portW_ports {co : Coprocessor} (g : Gadget co) (hnd : (g.ins ++ g.outs).Nodup)
+    (hlt : ∀ j ∈ g.ins ++ g.outs, j < g.size) (p : List Nat × List Nat)
+    (h1 : p.1.length = g.ins.length) (h2 : p.2.length = g.outs.length) (b : Nat) (w : Nat → BitVec 64) :
+    g.ins.map (fun j => portW g p b w (b + j)) = p.1.map w ∧
+      g.outs.map (fun j => portW g p b w (b + j)) = p.2.map w := by
+  constructor
+  · apply List.ext_getElem (by simp [h1])
+    intro t ht1 _
+    have ht : t < g.ins.length := by simpa using ht1
+    simp only [List.getElem_map, portW_in g hnd hlt p b w t ht]
+    simp [List.getD, List.getElem?_eq_getElem (show t < p.1.length by omega)]
+  · apply List.ext_getElem (by simp [h2])
+    intro t ht1 _
+    have ht : t < g.outs.length := by simpa using ht1
+    simp only [List.getElem_map, portW_out g hnd hlt p b w t ht]
+    simp [List.getD, List.getElem?_eq_getElem (show t < p.2.length by omega)]
+
+theorem slot_decode (n size q j : Nat) (hj : j < size) :
+    (n + q * size + j - n) / size = q ∧ (n + q * size + j - n) % size = j := by
+  have e : n + q * size + j - n = j + q * size := by omega
+  rw [e, Nat.add_mul_div_right _ _ (by omega), Nat.div_eq_of_lt hj, Nat.add_mul_mod_self_right,
+    Nat.mod_eq_of_lt hj]
+  simp
+
+/-- **Lowering is complete.** A satisfying witness of the circuit, each instance's slot filled
+(`lowerW`), satisfies the lowered circuit. Who discharges `h`: the emitter; `hco`: the
+registry, under which a tag names one relation. -/
+theorem lower_complete {co : Coprocessor} (g : Gadget co) (c c' : Circuit) (h : lower g c = some c')
+    (hco : ∀ b ∈ c.calls, b.co.tag = co.tag → ∀ i o, b.co.Rel i o → co.Rel i o)
+    (pubIo : List (BitVec 64)) (w : Nat → BitVec 64) (hs : c.Sat pubIo w) :
+    c'.Sat pubIo (lowerW g c.base.numWords (callInsts co.tag c) w) := by
+  unfold lower at h
+  by_cases hok : lowerOk g c = true
+  · simp only [hok, ↓reduceIte, Option.some.injEq] at h
+    subst h
+    unfold lowerOk at hok
+    simp only [Bool.and_eq_true, List.all_eq_true, beq_iff_eq, decide_eq_true_eq, Bool.not_eq_true'] at hok
+    obtain ⟨⟨⟨hnd, hports⟩, hlen⟩, hwf⟩ := hok
+    obtain ⟨⟨hpubB, hrowB, hmulB, htabB, hrdB⟩, hcallB⟩ := hwf
+    obtain ⟨⟨hl, hp, hrows, hmul, hreads⟩, hcalls⟩ := hs
+    have F1 : ∀ i, i < c.base.numWords → lowerW g c.base.numWords (callInsts co.tag c) w i = w i := by
+      intro i hi
+      simp only [lowerW]
+      rw [ite_eq_right (by omega)]
+    have hrowW : ∀ r : SlabAndRow, r.Bounded c.base.numWords → r.Sat w →
+        r.Sat (lowerW g c.base.numWords (callInsts co.tag c) w) :=
+      fun r hb hsat => (row_sat_congr fun i hi => (F1 i (row_bounded_words hb i hi)).symm).1 hsat
+    -- every instance: the gadget's rows and its ties
+    have hinst : ∀ q (hq : q < (callInsts co.tag c).length),
+        ∀ r ∈ instRows g c.base.numWords q (callInsts co.tag c)[q],
+          r.Sat (lowerW g c.base.numWords (callInsts co.tag c) w) := by
+      intro q hq r hr
+      have hlt : ∀ j ∈ g.ins ++ g.outs, j < g.size := fun j hj => (hports j hj).2
+      have hpm : (callInsts co.tag c)[q] ∈ callInsts co.tag c := List.getElem_mem hq
+      obtain ⟨b, hb, ht, f, hf, r0, hr0, hpe⟩ := callInsts_mem hpm
+      obtain ⟨l1, l2⟩ := hlen _ hpm
+      obtain ⟨_, _, hbd⟩ := hcallB b hb f hf
+      have hport : ∀ i ∈ (callInsts co.tag c)[q].1 ++ (callInsts co.tag c)[q].2, i < c.base.numWords := by
+        rw [hpe]; exact hbd r0 hr0
+      have hrel : co.Rel ((callInsts co.tag c)[q].1.map w) ((callInsts co.tag c)[q].2.map w) := by
+        rw [hpe]; exact hco b hb ht _ _ (hcalls b hb f hf r0 hr0)
+      have hgd : (callInsts co.tag c).getD q ([], []) = (callInsts co.tag c)[q] := by
+        simp [List.getD, List.getElem?_eq_getElem hq]
+      -- the slot of instance `q`
+      have hslot : ∀ j, j < g.size →
+          lowerW g c.base.numWords (callInsts co.tag c) w (c.base.numWords + q * g.size + j) =
+            if g.interior j then
+              g.fill (portW g (callInsts co.tag c)[q] (c.base.numWords + q * g.size) w)
+                (c.base.numWords + q * g.size) j
+            else portW g (callInsts co.tag c)[q] (c.base.numWords + q * g.size) w
+              (c.base.numWords + q * g.size + j) := by
+        intro j hj
+        obtain ⟨d1, d2⟩ := slot_decode c.base.numWords g.size q j hj
+        have hin : c.base.numWords + q * g.size + j < c.base.numWords + (callInsts co.tag c).length * g.size := by
+          have : (q + 1) * g.size ≤ (callInsts co.tag c).length * g.size := Nat.mul_le_mul_right _ hq
+          rw [Nat.add_mul, Nat.one_mul] at this
+          omega
+        simp only [lowerW, d1, d2, hgd]
+        rw [ite_eq_left ⟨by omega, hin⟩]
+      obtain ⟨e1, e2⟩ := portW_ports g hnd hlt _ l1 l2 (c.base.numWords + q * g.size) w
+      simp only [instRows, List.mem_append] at hr
+      rcases hr with (hr | hr) | hr
+      · exact g.complete _ _ _ (by rw [e1, e2]; exact hrel) hslot r hr
+      · obtain ⟨t, ht', rfl⟩ := List.getElem_of_mem hr
+        simp only [tieRows, List.length_map, List.length_zip] at ht'
+        simp only [tieRows, List.getElem_map, List.getElem_zip]
+        rw [Dsig.Compiler.SlabGadgets.eqLin_sat_iff, Dsig.Compiler.SlabGadgets.eval_word,
+          Dsig.Compiler.SlabGadgets.eval_word]
+        have htg : t < g.ins.length := by omega
+        have hj := hlt _ (List.mem_append.2 (.inl (List.getElem_mem htg)))
+        have hint : g.interior g.ins[t] = false := by
+          simpa using (hports _ (List.mem_append.2 (.inl (List.getElem_mem htg)))).1
+        rw [hslot _ hj, hint, ite_eq_right (by simp), portW_in g hnd hlt _ _ w t htg,
+          F1 _ (hport _ (List.mem_append.2 (.inl (List.getElem_mem (by omega)))))]
+        simp [List.getD, List.getElem?_eq_getElem (show t < (callInsts co.tag c)[q].1.length by omega)]
+      · obtain ⟨t, ht', rfl⟩ := List.getElem_of_mem hr
+        simp only [tieRows, List.length_map, List.length_zip] at ht'
+        simp only [tieRows, List.getElem_map, List.getElem_zip]
+        rw [Dsig.Compiler.SlabGadgets.eqLin_sat_iff, Dsig.Compiler.SlabGadgets.eval_word,
+          Dsig.Compiler.SlabGadgets.eval_word]
+        have htg : t < g.outs.length := by omega
+        have hj := hlt _ (List.mem_append.2 (.inr (List.getElem_mem htg)))
+        have hint : g.interior g.outs[t] = false := by
+          simpa using (hports _ (List.mem_append.2 (.inr (List.getElem_mem htg)))).1
+        rw [hslot _ hj, hint, ite_eq_right (by simp), portW_out g hnd hlt _ _ w t htg,
+          F1 _ (hport _ (List.mem_append.2 (.inr (List.getElem_mem (by omega)))))]
+        simp [List.getD, List.getElem?_eq_getElem (show t < (callInsts co.tag c)[q].2.length by omega)]
+    refine ⟨⟨hl, ?_, ?_, ?_, ?_⟩, ?_⟩
+    · intro k hk hkw
+      show lowerW g c.base.numWords (callInsts co.tag c) w (c.base.pubIoWords[k]'hkw) = _
+      rw [F1 _ (hpubB _ (List.getElem_mem hkw))]
+      exact hp k hk hkw
+    · intro r hr
+      simp only [SlabCircuit.allAndRows, List.mem_append] at hr hrowB hrows
+      rcases hr with hr | hr | hr
+      · exact hrowW r (hrowB r (.inl hr)) (hrows r (.inl hr))
+      · exact hrowW r (hrowB r (.inr hr)) (hrows r (.inr hr))
+      · obtain ⟨_, hx, hr⟩ := List.mem_flatten.1 hr
+        obtain ⟨q, hq, rfl⟩ := List.mem_mapIdx.1 hx
+        exact hinst q hq r hr
+    · intro r hr
+      have hb := hmulB r hr
+      refine (mul_sat_congr fun i hi => ?_).1 (hmul r hr)
+      simp only [List.mem_append] at hi
+      rcases hi with ((hi | hi) | hi) | hi
+      · exact (F1 i (bounded_words hb.1 i hi)).symm
+      · exact (F1 i (bounded_words hb.2.1 i hi)).symm
+      · exact (F1 i (bounded_words hb.2.2.1 i hi)).symm
+      · exact (F1 i (bounded_words hb.2.2.2 i hi)).symm
+    · intro rd hrd
+      exact read_sat_below F1 (hrdB rd hrd) htabB (hreads rd hrd)
+    · intro b hb f hf' r hr
+      have hb' := (List.mem_filter.1 hb).1
+      obtain ⟨_, _, hbd⟩ := hcallB b hb' f hf'
+      have e1 : (f.inWords r).map (lowerW g c.base.numWords (callInsts co.tag c) w) = (f.inWords r).map w :=
+        List.map_congr_left fun i hi => F1 i (hbd r hr i (List.mem_append.2 (.inl hi)))
+      have e2 : (f.outWords r).map (lowerW g c.base.numWords (callInsts co.tag c) w) = (f.outWords r).map w :=
+        List.map_congr_left fun i hi => F1 i (hbd r hr i (List.mem_append.2 (.inr hi)))
+      rw [e1, e2]
+      exact hcalls b hb' f hf' r hr
+  · simp [hok] at h
+
 /-! ## Circuits of AND rows and blocks
 
 A cycle program is read from such a circuit (`Program::from_lean_slbc`). The passes above keep
@@ -564,4 +848,5 @@ end Dsig.Compiler.SlabCall
 #assert_std_axioms Dsig.Compiler.SlabCall.formBlock_sat Dsig.Compiler.SlabCall.rewire_sound
   Dsig.Compiler.SlabCall.rewire_complete Dsig.Compiler.SlabCall.relayout_sound
   Dsig.Compiler.SlabCall.relayout_complete Dsig.Compiler.SlabCall.gather_sound
-  Dsig.Compiler.SlabCall.gather_complete
+  Dsig.Compiler.SlabCall.gather_complete Dsig.Compiler.SlabCall.lower_sound
+  Dsig.Compiler.SlabCall.lower_complete
