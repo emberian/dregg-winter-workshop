@@ -29,7 +29,7 @@ theorem run_exit {r : Frame.Running} {e : Frame.Exit} (h : step r = .ok (.exit e
 /-- The outcome after an instruction that can halt exceptionally or go on at `pc`. -/
 def Res.cont (ctx : CallContext) (pc : Nat) :
     Except (ExceptionalHalt × Frame.State) Frame.State → Res
-  | .error _ => .halted
+  | .error (_, t) => .halted (HaltView.of t)
   | .ok s => Res.of (Frame.run ⟨pc, ctx, s⟩)
 
 theorem res_ofHalt {r : Frame.Running} {pc' : Nat}
@@ -60,7 +60,8 @@ theorem charge_of_machine {r : Frame.Running} {pc' : Nat}
     (hok : ∀ out, core r.state.machine = .ok out →
       out.gasLeft + c = r.state.machine.gasLeft ∧ out.stateGas = r.state.machine.stateGas ∧
         out.returnData = r.state.machine.returnData)
-    (herr : ∀ e out, core r.state.machine = .error (e, out) → r.state.machine.gasLeft < c)
+    (herr : ∀ e out, core r.state.machine = .error (e, out) →
+      r.state.machine.gasLeft < c ∧ out.stateGas = r.state.machine.stateGas)
     (hk : ∀ out, core r.state.machine = .ok out →
       (Res.of (Frame.run ⟨pc', r.context, r.state.withMachine out⟩)).Agrees
         (k.run env (strip (r.state.withMachine out)))) :
@@ -70,9 +71,11 @@ theorem charge_of_machine {r : Frame.Running} {pc' : Nat}
   cases hc : core r.state.machine with
   | error e =>
     obtain ⟨reason, out⟩ := e
-    have lt := herr reason out hc
+    obtain ⟨lt, hsg⟩ := herr reason out hc
     simp only [Tree.run, Res.cont]
     rw [ite_eq_right (by show ¬ c ≤ r.state.machine.gasLeft; omega)]
+    simp only [HaltView.of, strip, Frame.State.withMachine, hsg]
+    rfl
   | ok out =>
     obtain ⟨hg, hsg, hrd⟩ := hok out hc
     simp only [Tree.run, Res.cont]
@@ -133,12 +136,12 @@ theorem word_charge {r : Frame.Running} {pc' : Nat} {row : WordRow} {k : Tree} {
     obtain ⟨rfl, rfl⟩ := wordsToList_inj _ _ _ _ _ (hs.symm.trans hst)
     exact ⟨hgas, hsg, hrd⟩
   · intro e out h
-    rcases WordRow.step_error h with ⟨hno, _⟩ | ⟨_, hlen, _⟩ | ⟨args', rest', _, hst, hlt, _⟩ |
+    rcases WordRow.step_error h with ⟨hno, _⟩ | ⟨_, hlen, _⟩ | ⟨args', rest', _, hst, hlt, _, hout⟩ |
       ⟨args', rest', f, _, hst, _, _, hfull, _⟩
     · rw [hav] at hno; cases hno
     · rw [hs, List.length_append, wordsToList_length] at hlen; omega
     · obtain ⟨rfl, rfl⟩ := wordsToList_inj _ _ _ _ _ (hs.symm.trans hst)
-      exact hlt
+      exact ⟨hlt, by rw [hout]⟩
     · obtain ⟨rfl, rfl⟩ := wordsToList_inj _ _ _ _ _ (hs.symm.trans hst)
       omega
   · intro out h
@@ -196,10 +199,10 @@ theorem shuffle_charge {r : Frame.Running} {pc' : Nat} {row : ShuffleRow} {sh : 
     obtain ⟨_, hgas, sh', stack', _, _, _, rfl⟩ := ShuffleRow.step_ok h
     exact ⟨by show r.state.machine.gasLeft - row.cost + row.cost = _; omega, rfl, rfl⟩
   · intro e out h
-    rcases ShuffleRow.step_error h with ⟨hno, _⟩ | ⟨_, hlt, _⟩ | ⟨_, _, hnone, _⟩ |
+    rcases ShuffleRow.step_error h with ⟨hno, _⟩ | ⟨_, hlt, _, hout⟩ | ⟨_, _, hnone, _⟩ |
       ⟨sh', _, _, hsh', hnone, _⟩ | ⟨sh', stack', _, _, hsh', _, hgr, hfull, _⟩
     · rw [hav] at hno; cases hno
-    · exact hlt
+    · exact ⟨hlt, by rw [hout]⟩
     · rw [hsh] at hnone; cases hnone
     · rw [hsh] at hsh'; cases hsh'; rw [happ] at hnone; cases hnone
     · rw [hsh] at hsh'

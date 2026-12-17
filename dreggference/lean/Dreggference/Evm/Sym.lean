@@ -486,12 +486,13 @@ inductive Tree where
 def strip (s : Frame.State) : Frame.State :=
   s.withMachine { s.machine with stack := [], memory := .empty }
 
-/-- A frame's raw outcome without the stack and memory it ended with, and without the state of
-an exceptional halt, which the caller discards. -/
+/-- A frame's raw outcome without the stack and memory it ended with. Of an exceptional halt it
+keeps what a caller's settlement reads (`HaltView`: the state-gas meter, the trail and the
+RIPEMD-160 touch); the reason, the gas, the world and the rest of the substate are discarded. -/
 inductive Res where
   | finished (out : Bytes) (s : Frame.State)
   | reverted (out : Bytes) (s : Frame.State)
-  | halted
+  | halted (v : HaltView)
   | fault
   /-- The tree does not describe this run: a guard failed, or an observation is not the word the
   instruction returned. -/
@@ -500,7 +501,7 @@ inductive Res where
 def Res.of : Except Fault Frame.Exit → Res
   | .ok (.finished out s) => .finished out (strip s)
   | .ok (.reverted out s) => .reverted out (strip s)
-  | .ok (.halted _ _) => .halted
+  | .ok (.halted _ s) => .halted (HaltView.of s)
   | .error _ => .fault
 
 /-- A tree's outcome agrees with the real one: the tree does not describe the run, or it is the
@@ -519,43 +520,45 @@ theorem Res.Agrees.trans_eq {real tree tree' : Res} (h : real.Agrees tree) (e : 
 theorem Res.Agrees.eq {real tree : Res} (h : real.Agrees tree) (hne : tree ≠ .off) : real = tree :=
   h.resolve_left hne
 
-/-- One of Jaune's plain instructions on a machine whose stack is exactly its operands. -/
+/-- One of Jaune's plain instructions on a machine whose stack is exactly its operands: the state
+it goes on with, or the halt view of the state it halts with. -/
 def effStep (ctx : CallContext) (op : PlainOp) (args : List U256) (e : Frame.State) :
-    Option Frame.State :=
+    Except HaltView Frame.State :=
   match PlainOp.stepCore 0 ctx (e.withMachine { e.machine with stack := args }) op with
-  | .ok s => some (strip s)
-  | .error _ => none
+  | .ok s => .ok (strip s)
+  | .error (_, s) => .error (HaltView.of s)
 
 /-- `effStep`, with the words the instruction leaves on its bare stack. -/
 def effRun (ctx : CallContext) (op : PlainOp) (args : List U256) (e : Frame.State) :
-    Option (Frame.State × List U256) :=
+    Except HaltView (Frame.State × List U256) :=
   match PlainOp.stepCore 0 ctx (e.withMachine { e.machine with stack := args }) op with
-  | .ok s => some (strip s, s.machine.stack)
-  | .error _ => none
+  | .ok s => .ok (strip s, s.machine.stack)
+  | .error (_, s) => .error (HaltView.of s)
 
 def setGas (e : Frame.State) (g : Nat) : Frame.State :=
   e.withMachine { e.machine with gasLeft := g }
 
 def Tree.run (env : Env) : Tree → Frame.State → Res
   | .charge n k, e =>
-    if n ≤ e.machine.gasLeft then k.run env (setGas e (e.machine.gasLeft - n)) else .halted
+    if n ≤ e.machine.gasLeft then k.run env (setGas e (e.machine.gasLeft - n))
+    else .halted (HaltView.of e)
   | .sload key k, e =>
     match effStep env.ctx .sload [key.eval env] e with
-    | some e' => k.run env e'
-    | none => .halted
+    | .ok e' => k.run env e'
+    | .error v => .halted v
   | .sstore key val k, e =>
     match effStep env.ctx .sstore [key.eval env, val.eval env] e with
-    | some e' => k.run env e'
-    | none => .halted
+    | .ok e' => k.run env e'
+    | .error v => .halted v
   | .log topics data k, e =>
-    if env.ctx.isStatic then .halted
+    if env.ctx.isStatic then .halted (HaltView.of e)
     else k.run env (e.addLog ⟨env.ctx.recipient, topics.map (·.eval env), data.bytes env⟩)
   | .branch c nz z, e => if c.eval env = 0 then z.run env e else nz.run env e
   | .guard c d k, e => if decide (c.eval env ≠ 0) = d then k.run env e else .off
   | .eff op args out k, e =>
     match effRun env.ctx op (args.map (·.eval env)) e with
-    | none => .halted
-    | some (e', outs) => if outs = out.map env.obs then k.run env e' else .off
+    | .error v => .halted v
+    | .ok (e', outs) => if outs = out.map env.obs then k.run env e' else .off
   | .call op args msize input i n k, e =>
     let vs := args.map (·.eval env)
     let go : Frame.State → Res := fun s =>
@@ -563,7 +566,7 @@ def Tree.run (env : Env) : Tree → Frame.State → Res
           min (callArg op vs 3) (env.rd i).length = n then k.run env (strip s)
       else .off
     match MessageOp.step env.ctx (bareCall e vs msize (callArg op vs 0) (input.bytes env)) op with
-    | .done (.error _) => .halted
+    | .done (.error (_, s)) => .halted (HaltView.of s)
     | .done (.ok s) => go s
     | .spawn child p =>
       match resumeCaller env.ctx.block.rules child p (settled child) with
@@ -572,7 +575,7 @@ def Tree.run (env : Env) : Tree → Frame.State → Res
   | .ret data len, e => .finished ((data.bytes env).take len) e
   | .revert data len, e => .reverted ((data.bytes env).take len) e
   | .stop, e => .finished [] e
-  | .invalid, _ => .halted
+  | .invalid, e => .halted (HaltView.of e)
 
 /-- A tree without guards and without observing instructions: its run is never `off`
 (`Tree.run_ne_off`). -/

@@ -53,7 +53,7 @@ theorem cont_after {env : Env} {σ σ' : SymState} {k : Tree} {s : Frame.State}
 /-- The outcome of a jump-class instruction. -/
 def Res.jcont (ctx : CallContext) :
     Except (ExceptionalHalt × Frame.State) (Nat × Frame.State) → Res
-  | .error _ => .halted
+  | .error (_, t) => .halted (HaltView.of t)
   | .ok (pc, s) => Res.of (Frame.run ⟨pc, ctx, s⟩)
 
 theorem res_jump {r : Frame.Running} {j : JumpOp} (h : JumpOp.At r.context.code r.pc j) :
@@ -83,7 +83,7 @@ theorem jumpdest_cont {env : Env} {σ : SymState} {k : Tree}
       (s.machine.gasLeft - Gas.jumpdest)
     rw [← hm.stack] at this
     exact this
-  · simp only [hg, ite_false, Tree.run, strip_gasLeft, Res.jcont, Res.Agrees.refl]
+  · simp only [hg, ite_false, Tree.run, strip_gasLeft, Res.jcont]; exact Res.Agrees.of_eq rfl
 
 theorem jump_cont {env : Env} {σ : SymState} {k : Tree}
     (hat : JumpOp.At env.ctx.code σ.pc .jump)
@@ -101,7 +101,7 @@ theorem jump_cont {env : Env} {σ : SymState} {k : Tree}
     have := cont_after (σ' := { σ with pc := d % W, stack := rest }) hm hk rfl rfl rfl rfl
       (by rw [hσ] at hlen; simp at hlen ⊢; omega) (s.machine.gasLeft - Gas.mid)
     exact this
-  · simp only [hg, ite_false, Tree.run, strip_gasLeft, Res.jcont, Res.Agrees.refl]
+  · simp only [hg, ite_false, Tree.run, strip_gasLeft, Res.jcont]; exact Res.Agrees.of_eq rfl
 
 /-- `JUMPI` whose condition is nonzero exactly when `b`, with the target `d` when it jumps. -/
 theorem jumpi_cont {env : Env} {σ : SymState} {k : Tree}
@@ -134,7 +134,7 @@ theorem jumpi_cont {env : Env} {σ : SymState} {k : Tree}
       simp only [h0, ite_false, hdx, lit_toNat, hj, Except.assert, ite_true, bind, Except.bind,
         pure, Except.pure, Res.jcont]
       exact this
-  · simp only [hg, ite_false, Res.jcont, Res.Agrees.refl]
+  · simp only [hg, ite_false, Res.jcont]; exact Res.Agrees.of_eq rfl
 
 theorem jumpi_branch_cont {env : Env} {σ : SymState} {knz kz : Tree}
     (hat : JumpOp.At env.ctx.code σ.pc .jumpi)
@@ -339,20 +339,22 @@ theorem log_cont {env : Env} {σ : SymState} {k : Tree} {n : Fin 5}
   | error e =>
     obtain ⟨reason, m'⟩ := e
     simp only [Frame.State.liftLog, hr, Res.cont]
-    rcases LogRow.step_error hr with ⟨_, hshort, _⟩ | ⟨o, sz, tp, rs, hst, _, hlt, _⟩ |
-      ⟨o, sz, tp, rs, hst, _, hle, hstatic, _⟩
+    rcases LogRow.step_error hr with ⟨_, hshort, _⟩ | ⟨o, sz, tp, rs, hst, _, hlt, _, hout⟩ |
+      ⟨o, sz, tp, rs, hst, _, hle, hstatic, _, hout⟩
     · rw [hs] at hshort; simp at hshort; omega
     · rw [hs] at hst
       injection hst with h1 hst; injection hst with h2 _
       subst h1 h2
       rw [hcost s.machine rfl] at hlt
-      rw [strip_gasLeft, ite_eq_right (by intro hc; omega)]
+      rw [strip_gasLeft, ite_eq_right (by intro hc; omega), hout]
+      rfl
     · rw [hs] at hst
       injection hst with h1 hst; injection hst with h2 _
       subst h1 h2
       rw [hcost s.machine rfl] at hle
-      rw [strip_gasLeft, ite_eq_left hle]
-      simp only [hstatic, ite_true, Res.Agrees.refl]
+      rw [strip_gasLeft, ite_eq_left hle, hout]
+      simp only [hstatic, ite_true]
+      rfl
   | ok p =>
     obtain ⟨m', lg⟩ := p
     simp only [Frame.State.liftLog, hr, Res.cont]

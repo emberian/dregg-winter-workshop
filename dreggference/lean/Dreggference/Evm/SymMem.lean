@@ -21,6 +21,13 @@ set_option autoImplicit false
 theorem expansion_one (m : Machine) (i n : Nat) :
     m.memoryExpansionCost [(i, n)] = expCost m.memory.size i n := rfl
 
+/-- A Memory row that halts keeps the state-gas meter. -/
+theorem MemoryRow.error_stateGas {row : MemoryRow} {opcodes : OpcodeRules} {ctx : CallContext}
+    {m out : Machine} {h : ExceptionalHalt} (herr : row.step opcodes ctx m = .error (h, out)) :
+    out.stateGas = m.stateGas := by
+  rcases MemoryRow.step_error herr with ⟨_, _, rfl⟩ | ⟨_, _, _, rfl⟩ | ⟨_, _, _, _, _, _, rfl⟩ |
+    ⟨_, _, _, _, _, _, _, rfl⟩ | ⟨_, _, _, _, _, _, _, _, _, _, rfl⟩ <;> rfl
+
 /-- Any Memory row whose effect applies, with its operands on the stack. -/
 theorem memory_charge {r : Frame.Running} {pc' : Nat} {row : MemoryRow} {k : Tree} {env : Env}
     (hstep : step r = .ok (Step.ofHalt pc'
@@ -49,7 +56,7 @@ theorem memory_charge {r : Frame.Running} {pc' : Nat} {row : MemoryRow} {k : Tre
     · rw [hav] at hno; cases hno
     · rw [hs, List.length_append, wordsToList_length] at hlen; omega
     · obtain ⟨rfl, rfl⟩ := wordsToList_inj _ _ _ _ _ (hs.symm.trans hst)
-      exact hlt
+      exact ⟨hlt, MemoryRow.error_stateGas h⟩
     · obtain ⟨rfl, rfl⟩ := wordsToList_inj _ _ _ _ _ (hs.symm.trans hst)
       rw [happ] at hnone; cases hnone
     · obtain ⟨rfl, rfl⟩ := wordsToList_inj _ _ _ _ _ (hs.symm.trans hst)
@@ -382,11 +389,13 @@ theorem memory_halt {env : Env} {σ : SymState} {op : PlainOp} {row : MemoryRow}
     (hs : s.machine.stack = Jaune.Words.toList row.arity args ++ rest)
     (hnone : row.effect.apply env.ctx.calldata env.ctx.code s.machine.returnData args
       s.machine.memory = none) :
-    Res.of (Frame.run ⟨σ.pc, env.ctx, s⟩) = .halted := by
+    Res.of (Frame.run ⟨σ.pc, env.ctx, s⟩) = .halted (HaltView.of s) := by
   rw [res_ofHalt (step_plain_memory' hat hf s)]
   unfold Frame.State.liftMachine
   cases hc : row.step env.ctx.block.rules.opcodes env.ctx s.machine with
-  | error e => rfl
+  | error e =>
+    obtain ⟨h, out⟩ := e
+    simp only [Res.cont, HaltView.of, Frame.State.withMachine, MemoryRow.error_stateGas hc]
   | ok out =>
     obtain ⟨_, args', rest', pushed', hst, _, happ, _⟩ := MemoryRow.step_ok hc
     obtain ⟨rfl, rfl⟩ := wordsToList_inj _ _ _ _ _ (hs.symm.trans hst)

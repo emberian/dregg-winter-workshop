@@ -38,7 +38,8 @@ call depth left, static flag; `codeAddress`, `target`, `gas`, `stateGasGrant`,
 `transfersValue`, `disablePrecompiles`, `kind`) and the state it was spawned from, whose world,
 substate and trail the child is entered on. The callee publishes the same message and entry
 state, and its settled result: success (output, gas left, state-gas meter, world, substate,
-trail), revert (output, gas left, meter, trail) or exceptional halt (meter, trail). For a
+trail), revert (output, gas left, meter, trail) or exceptional halt (meter, trail; the reason is
+not part of the record, and the caller's resumption does not read it). For a
 creation the message is the init code, the new address, the endowment and the gas, the world it
 is entered on is the creator's with the new account set up, and a success's world has the returned
 code deposited at the new address. -/
@@ -134,21 +135,59 @@ theorem settle_strip (f : Frame) (out : Bytes) (s : Frame.State) :
     dsimp only
     cases f.message.context.block.rules.stateGas <;> rfl
 
-/-- The settled result a callee's tree gives, where it finishes or reverts: for a creation, with
-the code it returns deposited (`settle`). -/
+/-- A settled result without the reason of a halt: everything the caller's resumption reads
+(`resumeCaller_sansReason`). -/
+def Frame.Result.sansReason : Frame.Result → Frame.Result
+  | .halt _ sg tr => .halt (.outOfGas .none) sg tr
+  | r => r
+
+/-- The settled result of a child that halted exceptionally, from its halt view: `settle`'s halt
+branch (the meter refilled under state gas, the trail with the RIPEMD-160 touch the child made
+or that its own address carries), with the reason left as `outOfGas`. -/
+def haltSettled (child : Frame) (v : HaltView) : Frame.Result :=
+  let m := child.message
+  let rules := m.context.block.rules
+  let sg : StateGasMeter := match rules.stateGas with
+    | none => v.stateGas
+    | some _ => { v.stateGas with left := v.stateGas.baseline, spilled := 0 }
+  let selfTouch := rules.settlement.touchedSweep && (m.context.recipient == ripemd160Address) &&
+    decide (accountExistsAndIsEmpty child.enteredWorld.state m.context.recipient)
+  .halt (.outOfGas .none) sg { v.trail with touchedRIPEMD160 := selfTouch || v.ripemd }
+
+/-- **A halted frame settles from its halt view**, but for the reason. -/
+theorem settle_halted_view (f : Frame) (r : ExceptionalHalt) (s : Frame.State) :
+    (settle f (.halted r s)).map Frame.Result.sansReason = .ok (haltSettled f (HaltView.of s)) := by
+  simp only [settle, haltSettled, Except.map, Frame.Result.sansReason]
+  cases h : f.message.context.block.rules.stateGas <;> simp only [h] <;> rfl
+
+/-- **The caller's resumption does not read why its child halted.** -/
+theorem resumeCaller_sansReason (rules : ForkRules) (child : Frame) (p : Pending)
+    (x : Except Fault Frame.Result) :
+    resumeCaller rules child p (x.map Frame.Result.sansReason) = resumeCaller rules child p x := by
+  rcases x with f | (_ | _ | ⟨r, sg, tr⟩) <;> try rfl
+  simp only [Except.map, Frame.Result.sansReason, resumeCaller, resume, absorbMeters, Frame.Result.failed,
+    Frame.Result.gasLeft, Frame.Result.stateGas, Frame.Result.output, Frame.Result.trail, finishTarget,
+    ReturnTarget.status]
+  cases rules.stateGas <;> simp
+
+/-- The settled result a callee's tree gives, but for a halt's reason: where it finishes or
+reverts, `settle` of its outcome (for a creation, with the code it returns deposited); where it
+halts exceptionally, `haltSettled` of its halt view. -/
 def Res.settled (child : Frame) (r : Res) : Option (Except Fault Frame.Result) :=
   match r with
   | .finished out s => some (settle child (.finished out s))
   | .reverted out s => some (settle child (.reverted out s))
+  | .halted v => some (.ok (haltSettled child v))
   | _ => none
 
 /-- **A callee's statement determines its record's result.** If a child runs code (`enter`
 gives `cr`) and the child's run agrees with a tree's run `r` (the callee's lifted statement)
-that finishes or reverts, the settled result is the one `r` gives. -/
+that finishes, reverts or halts, the settled result is the one `r` gives, but for a halt's
+reason. -/
 theorem settled_of_callee {child : Frame} {cr : Frame.Running} {r : Res}
     {x : Except Fault Frame.Result} (hen : enter child = .run cr)
     (hcallee : (Res.of (Frame.run cr)).Agrees r) (hr : Res.settled child r = some x) :
-    settled child = x := by
+    (settled child).map Frame.Result.sansReason = x.map Frame.Result.sansReason := by
   have hs : settled child = Frame.run cr >>= settle child := by unfold settled; rw [hen]
   rw [hs]
   rcases hcallee with h | h
@@ -162,12 +201,15 @@ theorem settled_of_callee {child : Frame} {cr : Frame.Running} {r : Res}
       | finished out s =>
         simp only [Res.of, Res.settled, Option.some.injEq] at hr
         subst hr
-        exact ((settle_strip child out s).1).symm
+        exact congrArg _ ((settle_strip child out s).1).symm
       | reverted out s =>
         simp only [Res.of, Res.settled, Option.some.injEq] at hr
         subst hr
-        exact ((settle_strip child out s).2).symm
-      | halted _ _ => cases hr
+        exact congrArg _ ((settle_strip child out s).2).symm
+      | halted r s =>
+        simp only [Res.of, Res.settled, Option.some.injEq] at hr
+        subst hr
+        exact settle_halted_view child r s
 
 /-! ## The caller's run with its callees' statements -/
 
@@ -177,24 +219,25 @@ to its callees' statements. -/
 def Tree.runWith (sub : Frame → Option (Except Fault Frame.Result)) (env : Env) :
     Tree → Frame.State → Res
   | .charge n k, e =>
-    if n ≤ e.machine.gasLeft then k.runWith sub env (setGas e (e.machine.gasLeft - n)) else .halted
+    if n ≤ e.machine.gasLeft then k.runWith sub env (setGas e (e.machine.gasLeft - n))
+    else .halted (HaltView.of e)
   | .sload key k, e =>
     match effStep env.ctx .sload [key.eval env] e with
-    | some e' => k.runWith sub env e'
-    | none => .halted
+    | .ok e' => k.runWith sub env e'
+    | .error v => .halted v
   | .sstore key val k, e =>
     match effStep env.ctx .sstore [key.eval env, val.eval env] e with
-    | some e' => k.runWith sub env e'
-    | none => .halted
+    | .ok e' => k.runWith sub env e'
+    | .error v => .halted v
   | .log topics data k, e =>
-    if env.ctx.isStatic then .halted
+    if env.ctx.isStatic then .halted (HaltView.of e)
     else k.runWith sub env (e.addLog ⟨env.ctx.recipient, topics.map (·.eval env), data.bytes env⟩)
   | .branch c nz z, e => if c.eval env = 0 then z.runWith sub env e else nz.runWith sub env e
   | .guard c d k, e => if decide (c.eval env ≠ 0) = d then k.runWith sub env e else .off
   | .eff op args out k, e =>
     match effRun env.ctx op (args.map (·.eval env)) e with
-    | none => .halted
-    | some (e', outs) => if outs = out.map env.obs then k.runWith sub env e' else .off
+    | .error v => .halted v
+    | .ok (e', outs) => if outs = out.map env.obs then k.runWith sub env e' else .off
   | .call op args msize input i n k, e =>
     let vs := args.map (·.eval env)
     let go : Frame.State → Res := fun s =>
@@ -202,7 +245,7 @@ def Tree.runWith (sub : Frame → Option (Except Fault Frame.Result)) (env : Env
           min (callArg op vs 3) (env.rd i).length = n then k.runWith sub env (strip s)
       else .off
     match MessageOp.step env.ctx (bareCall e vs msize (callArg op vs 0) (input.bytes env)) op with
-    | .done (.error _) => .halted
+    | .done (.error (_, s)) => .halted (HaltView.of s)
     | .done (.ok s) => go s
     | .spawn child p =>
       match resumeCaller env.ctx.block.rules child p ((sub child).getD (settled child)) with
@@ -211,19 +254,23 @@ def Tree.runWith (sub : Frame → Option (Except Fault Frame.Result)) (env : Env
   | .ret data len, e => .finished ((data.bytes env).take len) e
   | .revert data len, e => .reverted ((data.bytes env).take len) e
   | .stop, e => .finished [] e
-  | .invalid, _ => .halted
+  | .invalid, e => .halted (HaltView.of e)
 
-/-- A substitution of settled results that are the children's own. -/
+/-- A substitution of settled results that are the children's own, but for a halt's reason. -/
 def SubSound (sub : Frame → Option (Except Fault Frame.Result)) : Prop :=
-  ∀ child x, sub child = some x → settled child = x
+  ∀ child x, sub child = some x →
+    (settled child).map Frame.Result.sansReason = x.map Frame.Result.sansReason
 
 theorem Tree.runWith_eq {sub : Frame → Option (Except Fault Frame.Result)} (hsub : SubSound sub)
     (env : Env) : ∀ (t : Tree) (e : Frame.State), t.runWith sub env e = t.run env e := by
-  have hget : ∀ child, (sub child).getD (settled child) = settled child := by
-    intro child
+  have hget : ∀ rules child p, resumeCaller rules child p ((sub child).getD (settled child)) =
+      resumeCaller rules child p (settled child) := by
+    intro rules child p
     cases h : sub child with
     | none => rfl
-    | some x => exact (hsub child x h).symm
+    | some x =>
+      show resumeCaller rules child p x = _
+      rw [← resumeCaller_sansReason rules child p x, ← hsub child x h, resumeCaller_sansReason]
   intro t
   induction t with
   | charge n k ih => intro e; simp only [Tree.runWith, Tree.run, ih]
