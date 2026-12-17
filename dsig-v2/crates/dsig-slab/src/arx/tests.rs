@@ -378,7 +378,9 @@ fn run_products(p: &ArxProgram, n: usize, change: Option<(usize, usize)>) -> Res
     assert_eq!(p.sub_slots().1, None);
     let layout = layout_for(p, n, &[("mask", MulShape::WORD.mask_segment_vars())]);
     let co = ArxCo::in_layout(p, &layout, "arx", n).unwrap();
-    let mul = IntMulCo::new(&layout, "arx", "mask", MulShape::WORD, co.mul_rows()).map_err(|e| format!("{e:?}"))?;
+    let (template, stride, count) = co.mul_template().expect("a product program");
+    let mul = IntMulCo::strided(&layout, "arx", "mask", MulShape::WORD.into(), template, 0, stride, count)
+        .map_err(|e| format!("{e:?}"))?;
     let mut rng = dsig_field::rng::SplitMix64::new(91);
     let ins: Vec<Vec<u64>> = (0..n).map(|_| vec![rng.next_u64(), rng.next_u64()]).collect();
     let mut words = vec![0u64; layout.words()];

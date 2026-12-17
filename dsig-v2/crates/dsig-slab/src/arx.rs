@@ -865,6 +865,19 @@ impl<'a> ArxCo<'a> {
         rows
     }
 
+    /// The multiplier's strided form of [`Self::mul_rows`]: the template (every product pair's
+    /// `[x, y, lo, hi]` slot words, in op order), the stride in segment words and the count, for
+    /// `IntMulCo::strided(layout, seg, mask, MulShape::WORD.into(), template, 0, stride, count)`;
+    /// the verifier then evaluates the gather in closed form. `None` without products.
+    pub fn mul_template(&self) -> Option<(Vec<u32>, u64, usize)> {
+        let pairs = self.program.mul_pairs();
+        if pairs.is_empty() {
+            return None;
+        }
+        let template = pairs.iter().flat_map(|row| row.iter().map(|&k| k as u32)).collect();
+        Some((template, 1u64 << (self.program.sub.0 - 6), self.instances))
+    }
+
     /// The committed words of instance `i` from the bits of sub-slot segments `a` and `b`.
     fn read_slot(&self, a: &[u64], b: &[u64], i: usize) -> Vec<u64> {
         let w = self.program.width;
