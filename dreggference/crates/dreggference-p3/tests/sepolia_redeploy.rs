@@ -194,6 +194,9 @@ fn sepolia_redeploy_on_anvil() {
     assert_eq!(paid.nf0, pool5_nullifier(&[2; 32], &sent.cm_out[0], 2, &scope));
     let call = bytes_call("exitPrivate(bytes,bytes)", &[&paid.fields().concat(), &exit_evm_body(&paid, &proof).unwrap()]);
     // The router is linked for chain 11155111: on another chain id the same call reverts.
+    // Anvil signs a dev account's transaction for the chain id it started with, so the
+    // relayer is impersonated (sent unsigned) across the switch.
+    node.call("anvil_impersonateAccount", json!([relayer])).unwrap();
     node.call("anvil_setChainId", json!([31337])).unwrap();
     assert_eq!(node.send(relayer, Some(router), &call, 0).unwrap()["status"], "0x0");
     node.call("anvil_setChainId", json!([CHAIN])).unwrap();
