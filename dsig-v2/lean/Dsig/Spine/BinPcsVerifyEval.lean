@@ -750,14 +750,161 @@ theorem gramRow_eq (j : Nat) (hj : j < 64) : gramRow j = gramRowT j := by
   refine foldl_congr_mem _ _ _ _ fun k hk acc => ?_
   rw [trace_xPow_mul j k hj (List.mem_range.mp hk)]
 
+/-! ### Gauss–Jordan with one pass over the rows
+
+`gaussCol` builds each new row list as `(List.range 64).map fun r => … l.getD r 0 …`, which the
+kernel evaluates by walking the list from its head for every row. `gaussColF` makes the same
+lists in one pass (`mapIdxFrom`, `mapIdx2From`); `gaussCol_eq` says they agree on 64-row
+states, so the kernel evaluates the elimination through `gaussColF`. -/
+
+/-- `f r x` over the entries `x` of a list, `r` their position counted from `i`. -/
+def mapIdxFrom (f : Nat → Nat → Nat) : Nat → List Nat → List Nat
+  | _, [] => []
+  | i, x :: l => f i x :: mapIdxFrom f (i + 1) l
+
+/-- `f r x y` over the entries of two lists side by side. -/
+def mapIdx2From (f : Nat → Nat → Nat → Nat) : Nat → List Nat → List Nat → List Nat
+  | i, x :: l, y :: l' => f i x y :: mapIdx2From f (i + 1) l l'
+  | _, _, _ => []
+
+theorem length_mapIdxFrom (f : Nat → Nat → Nat) : ∀ (i : Nat) (l : List Nat),
+    (mapIdxFrom f i l).length = l.length
+  | _, [] => rfl
+  | i, _ :: l => by simp [mapIdxFrom, length_mapIdxFrom f (i + 1) l]
+
+theorem length_mapIdx2From (f : Nat → Nat → Nat → Nat) : ∀ (i : Nat) (l l' : List Nat),
+    l.length = l'.length → (mapIdx2From f i l l').length = l.length
+  | _, [], _, _ => by simp [mapIdx2From]
+  | _, _ :: _, [], h => by simp at h
+  | i, _ :: l, _ :: l', h => by
+    simp only [mapIdx2From, List.length_cons] at h ⊢
+    rw [length_mapIdx2From f (i + 1) l l' (by omega)]
+
+theorem getElem_mapIdxFrom (f : Nat → Nat → Nat) : ∀ (i : Nat) (l : List Nat) (r : Nat)
+    (h : r < (mapIdxFrom f i l).length), (mapIdxFrom f i l)[r] = f (i + r) (l.getD r 0)
+  | _, [], _, h => by simp [mapIdxFrom] at h
+  | i, x :: l, 0, _ => by simp [mapIdxFrom]
+  | i, x :: l, r + 1, h => by
+    simp only [mapIdxFrom, List.getElem_cons_succ, List.getD_cons_succ]
+    rw [getElem_mapIdxFrom f (i + 1) l r]
+    congr 1
+    omega
+
+theorem getElem_mapIdx2From (f : Nat → Nat → Nat → Nat) : ∀ (i : Nat) (l l' : List Nat) (r : Nat)
+    (h : r < (mapIdx2From f i l l').length),
+    (mapIdx2From f i l l')[r] = f (i + r) (l.getD r 0) (l'.getD r 0)
+  | _, [], _, _, h => by simp [mapIdx2From] at h
+  | _, _ :: _, [], _, h => by simp [mapIdx2From] at h
+  | i, x :: l, y :: l', 0, _ => by simp [mapIdx2From]
+  | i, x :: l, y :: l', r + 1, h => by
+    simp only [mapIdx2From, List.getElem_cons_succ, List.getD_cons_succ]
+    rw [getElem_mapIdx2From f (i + 1) l l' r]
+    congr 1
+    omega
+
+theorem map_range_getD (f : Nat → Nat → Nat) (l : List Nat) (hl : l.length = 64) :
+    ((List.range 64).map fun r => f r (l.getD r 0)) = mapIdxFrom f 0 l := by
+  apply List.ext_getElem
+  · simp [length_mapIdxFrom, hl]
+  · intro r h1 h2
+    rw [getElem_mapIdxFrom, List.getElem_map, List.getElem_range, Nat.zero_add]
+
+theorem map_range_getD2 (f : Nat → Nat → Nat → Nat) (l l' : List Nat) (hl : l.length = 64)
+    (hl' : l'.length = 64) :
+    ((List.range 64).map fun r => f r (l.getD r 0) (l'.getD r 0)) = mapIdx2From f 0 l l' := by
+  apply List.ext_getElem
+  · simp [length_mapIdx2From f 0 l l' (by omega), hl]
+  · intro r h1 h2
+    rw [getElem_mapIdx2From, List.getElem_map, List.getElem_range, Nat.zero_add]
+
+/-- Row `r` after exchanging rows `col` and `piv`. -/
+def swRow (col piv : Nat) (l : List Nat) (r x : Nat) : Nat :=
+  if r = col then l.getD piv 0 else if r = piv then l.getD col 0 else x
+
+/-- Row `r` of the matrix after clearing column `col` with the pivot row `prow`. -/
+def elimRow (col prow r m : Nat) : Nat := if r ≠ col ∧ m.testBit col then m ^^^ prow else m
+
+/-- Row `r` of the inverse after the same step, `m` the matrix row before it. -/
+def elimInv (col pinv r v m : Nat) : Nat := if r ≠ col ∧ m.testBit col then v ^^^ pinv else v
+
+/-- `gaussCol` with its row lists made in one pass. -/
+def gaussColF (st : List Nat × List Nat) (col : Nat) : List Nat × List Nat :=
+  let (mat, inv) := st
+  match (List.range' col (64 - col)).find? fun r => (mat.getD r 0).testBit col with
+  | none => (mat, inv)
+  | some piv =>
+    let mat := mapIdxFrom (swRow col piv mat) 0 mat
+    let inv := mapIdxFrom (swRow col piv inv) 0 inv
+    (mapIdxFrom (elimRow col (mat.getD col 0)) 0 mat,
+      mapIdx2From (elimInv col (inv.getD col 0)) 0 inv mat)
+
+theorem sw_eq (col piv : Nat) (l : List Nat) (hl : l.length = 64) :
+    ((List.range 64).map fun r =>
+      if r = col then l.getD piv 0 else if r = piv then l.getD col 0 else l.getD r 0) =
+    mapIdxFrom (swRow col piv l) 0 l :=
+  map_range_getD (swRow col piv l) l hl
+
+theorem elim_eq (col : Nat) (M : List Nat) (hM : M.length = 64) :
+    ((List.range 64).map fun r =>
+      if r ≠ col ∧ (M.getD r 0).testBit col then M.getD r 0 ^^^ M.getD col 0 else M.getD r 0) =
+    mapIdxFrom (elimRow col (M.getD col 0)) 0 M :=
+  map_range_getD (elimRow col (M.getD col 0)) M hM
+
+theorem elimInv_eq (col : Nat) (I M : List Nat) (hI : I.length = 64) (hM : M.length = 64) :
+    ((List.range 64).map fun r =>
+      if r ≠ col ∧ (M.getD r 0).testBit col then I.getD r 0 ^^^ I.getD col 0 else I.getD r 0) =
+    mapIdx2From (elimInv col (I.getD col 0)) 0 I M :=
+  map_range_getD2 (elimInv col (I.getD col 0)) I M hI hM
+
+theorem gaussCol_eq (mat inv : List Nat) (col : Nat) (h1 : mat.length = 64) (h2 : inv.length = 64) :
+    gaussCol (mat, inv) col = gaussColF (mat, inv) col := by
+  unfold gaussCol gaussColF
+  dsimp only
+  cases (List.range' col (64 - col)).find? fun r => (mat.getD r 0).testBit col with
+  | none => rfl
+  | some piv =>
+    dsimp only
+    have hm : (mapIdxFrom (swRow col piv mat) 0 mat).length = 64 := by rw [length_mapIdxFrom, h1]
+    have hi : (mapIdxFrom (swRow col piv inv) 0 inv).length = 64 := by rw [length_mapIdxFrom, h2]
+    simp only [sw_eq col piv mat h1, sw_eq col piv inv h2]
+    simp only [elim_eq col _ hm, elimInv_eq col _ _ hi hm]
+
+theorem gaussColF_length (mat inv : List Nat) (col : Nat) (h1 : mat.length = 64) (h2 : inv.length = 64) :
+    (gaussColF (mat, inv) col).1.length = 64 ∧ (gaussColF (mat, inv) col).2.length = 64 := by
+  unfold gaussColF
+  dsimp only
+  cases (List.range' col (64 - col)).find? fun r => (mat.getD r 0).testBit col with
+  | none => exact ⟨h1, h2⟩
+  | some piv =>
+    dsimp only
+    refine ⟨?_, ?_⟩
+    · rw [length_mapIdxFrom, length_mapIdxFrom, h1]
+    · rw [length_mapIdx2From _ _ _ _ (by rw [length_mapIdxFrom, length_mapIdxFrom, h1, h2]),
+        length_mapIdxFrom, h2]
+
+theorem foldl_gaussCol_eq : ∀ (cols : List Nat) (mat inv : List Nat),
+    mat.length = 64 → inv.length = 64 → cols.foldl gaussCol (mat, inv) = cols.foldl gaussColF (mat, inv)
+  | [], _, _, _, _ => rfl
+  | c :: cols, mat, inv, h1, h2 => by
+    rw [List.foldl_cons, List.foldl_cons, gaussCol_eq mat inv c h1 h2]
+    obtain ⟨l1, l2⟩ := gaussColF_length mat inv c h1 h2
+    exact foldl_gaussCol_eq cols _ _ l1 l2
+
+theorem dualBasisGJF_eq :
+    ((List.range 64).foldl gaussColF ((List.range 64).map gramRowT, (List.range 64).map (2 ^ ·))).2 =
+      dualLit := by
+  decide +kernel
+
 /-- The Gauss–Jordan inverse of the trace Gram matrix (`dualBasisGJ`, the Rust's
 `gf64::dual_basis`) is the verifier's `dualBasis`, `dualLit`. -/
 theorem dualBasisGJ_eq : dualBasisGJ = dualBasis := by
   have hrows : (List.range 64).map gramRow = (List.range 64).map gramRowT :=
     List.map_congr_left fun j hj => gramRow_eq j (List.mem_range.mp hj)
   unfold dualBasisGJ
-  rw [hrows]
-  decide +kernel
+  dsimp only
+  rw [hrows, foldl_gaussCol_eq (List.range 64) ((List.range 64).map gramRowT)
+    ((List.range 64).map (2 ^ ·)) (by simp) (by simp), dualBasisGJF_eq]
+  rfl
 
 theorem dualBasis_eq : dualBasis = dualLit.map GF2_64.ofNat := rfl
 
