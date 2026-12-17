@@ -372,7 +372,7 @@ fn bench_three_gear_batched_prefill() {
     }
     println!("JOINT block (attn + mlp, T=64 each, one weight opening): prove_ms={pm:.2} verify_ms={vm:.2} bytes={bytes}");
 
-    // Legacy: per-matrix T = 1 Four-Russians + Standard128 Akita.
+    // Legacy: per-matrix T = 1 Four-Russians + Standard128 OuterLab71.
     for (mi, &(name, _, cols)) in shapes.iter().enumerate() {
         let w = cp.matrix(mi).clone();
         let t = Instant::now();
@@ -391,7 +391,7 @@ fn bench_three_gear_batched_prefill() {
         verify_matmul_sumcheck_transcript(&mut tv, &proof).unwrap();
         let vm = ms(t);
         println!(
-            "LEGACY {name} T=1 4R+Akita(Standard128): akita_commit_ms={commit_ms:.1} prove_ms={pm:.2} verify_ms={vm:.2} bytes={}",
+            "LEGACY {name} T=1 4R+OuterLab71(Standard128): outerlab_commit_ms={commit_ms:.1} prove_ms={pm:.2} verify_ms={vm:.2} bytes={}",
             proof.proof_bytes()
         );
     }

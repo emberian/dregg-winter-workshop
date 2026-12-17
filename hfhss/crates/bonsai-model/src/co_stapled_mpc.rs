@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! `0-of-N` Public `Standard128` ZK Integrity + `t-of-N` Privacy Confidential Inference Weld
-//! (`algebraic_mpc` -> `dsig_lattice_pcs::co_akita71`).
+//! (`algebraic_mpc` -> `dsig_lattice_pcs::co_outerlab71`).
 //!
 //! Welds the secret-shared output of confidential `Algebraic3` MPC passes
 //! ([`crate::algebraic_mpc::run_algebraic3_3pc_rss_unopened`] for `(1, 3)` / `(2, 3)` 3-custodian
 //! clusters and [`crate::algebraic_mpc::run_algebraic3_2seat_mpc_unopened`] for `(1, 2)` isolated
 //! 2-seat clusters) directly into the malicious general-`(t, N)` homomorphic `Ring71`
-//! collaborative prover [`dsig_lattice_pcs::co_akita71::prove_co_akita71_audited`]:
+//! collaborative prover [`dsig_lattice_pcs::co_outerlab71::prove_co_outerlab71_audited`]:
 //!
 //! 1. **Zero Custodian Cleartext Exposure (`t-of-N` Privacy):**
 //!    Final `hidden` and `logits` remain secret-shared across the custodians
@@ -22,8 +22,8 @@
 //!    activations, or a tampered model/prompt/projection/output digest, standalone
 //!    [`verify_confidential_stapled_receipt`] rejects unconditionally.
 //! 3. **Grief-Repellent `IdentifiableAbort { culprit }` (`0` Leaked Sumcheck Rounds):**
-//!    Active tampering during the `Algebraic3` MPC pass, at the MPC-to-`coAkita71` share-lift seam,
-//!    or inside any phase of `coAkita71` pinpoints the deviating seat and aborts with `0` leaked
+//!    Active tampering during the `Algebraic3` MPC pass, at the MPC-to-`coOuterLab71` share-lift seam,
+//!    or inside any phase of `coOuterLab71` pinpoints the deviating seat and aborts with `0` leaked
 //!    activations (and `0` sumcheck rounds opened on pre-sumcheck faults).
 
 use std::sync::Arc;
@@ -36,11 +36,11 @@ use dark_nonlin::turboshake::turboshake256;
 use dsig_field::ext5::{EXT_BYTES, Ext5};
 use dsig_field::fp::Fp;
 use dsig_field::rng::XofRng;
-use dsig_lattice_pcs::co_akita71::{
-    CoAkitaError, CoAkitaFault, CoAkitaLinearClaim, CoAkitaParams, CoAkitaReceipt, CoAkitaRelation,
-    CoAkitaShape, CoAkitaStatement, CoAkitaTelemetry, CoAkitaVerifyError, CoAkitaWitnessShare,
-    CO_AKITA_MAX_SEATS, CO_AKITA_MAX_WITNESS_ABS, CO_AKITA_SHARE_MAX, CO_AKITA_SMUDGE_BOUND,
-    co_akita_os_rng, prove_co_akita71_audited, verify_co_akita71,
+use dsig_lattice_pcs::co_outerlab71::{
+    CoOuterLabError, CoOuterLabFault, CoOuterLabLinearClaim, CoOuterLabParams, CoOuterLabReceipt, CoOuterLabRelation,
+    CoOuterLabShape, CoOuterLabStatement, CoOuterLabTelemetry, CoOuterLabVerifyError, CoOuterLabWitnessShare,
+    CO_OUTERLAB_MAX_SEATS, CO_OUTERLAB_MAX_WITNESS_ABS, CO_OUTERLAB_SHARE_MAX, CO_OUTERLAB_SMUDGE_BOUND,
+    co_outerlab_os_rng, prove_co_outerlab71_audited, verify_co_outerlab71,
 };
 use dsig_lattice_pcs::ring71::{SecurityTier, centered_fp, fp_from_signed};
 
@@ -62,7 +62,7 @@ pub const CO_STAPLED_WIRE_VERSION: u8 = 1;
 pub const CO_STAPLED_MAX_RECEIPT_BYTES: usize = 65_536;
 /// Number of LHL-blinded public linear projection claims bound into [`ConfidentialStapledReceipt`].
 pub const CO_STAPLED_NUM_CLAIMS: usize = 4;
-/// Bounded-quantized projection bound (`2^28 <= CO_AKITA_MAX_WITNESS_ABS = 2^30`).
+/// Bounded-quantized projection bound (`2^28 <= CO_OUTERLAB_MAX_WITNESS_ABS = 2^30`).
 pub const CO_STAPLED_BOUNDED_MAX_ABS: u64 = 1u64 << 28;
 /// Half-width per seat on bounded client-pad wires (`3 * 2^25 < 2^28`, `16` wires -> `> 416` bits/seat).
 const CLIENT_BOUNDED_PAD_SEAT_HALF: u64 = 1u64 << 25;
@@ -124,19 +124,19 @@ impl CoStapledWitnessMode {
         self.total_wires() - self.activation_wires()
     }
 
-    pub const fn relation(self) -> CoAkitaRelation {
+    pub const fn relation(self) -> CoOuterLabRelation {
         match self {
-            Self::BoundedQuantizedProjection => CoAkitaRelation::BoundedLinearActivation {
+            Self::BoundedQuantizedProjection => CoOuterLabRelation::BoundedLinearActivation {
                 max_abs: CO_STAPLED_BOUNDED_MAX_ABS,
             },
-            Self::TernarySignProjection => CoAkitaRelation::TernaryActivation,
+            Self::TernarySignProjection => CoOuterLabRelation::TernaryActivation,
         }
     }
 }
 
 /// Standalone `< 64 KiB` (`SecurityTier::Standard128`) confidential inference receipt binding
 /// model weights, client prompt commitment, public projection matrix seed, encrypted client output
-/// commitment, and the collaborative `Ring71` [`CoAkitaReceipt`].
+/// commitment, and the collaborative `Ring71` [`CoOuterLabReceipt`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ConfidentialStapledReceipt {
     pub witness_mode: CoStapledWitnessMode,
@@ -148,13 +148,13 @@ pub struct ConfidentialStapledReceipt {
     pub encrypted_client_output_commitment: [u8; 32],
     pub client_ciphertext_digest: [u8; 32],
     pub claim_targets: Vec<Ext5>,
-    pub co_akita_receipt: CoAkitaReceipt,
+    pub co_outerlab_receipt: CoOuterLabReceipt,
 }
 
 impl ConfidentialStapledReceipt {
     /// Exact serialized wire length in bytes (enforced `< 65_536 B`).
     pub fn wire_bytes(&self) -> usize {
-        8 + 5 * 32 + self.claim_targets.len() * EXT_BYTES + self.co_akita_receipt.wire_bytes()
+        8 + 5 * 32 + self.claim_targets.len() * EXT_BYTES + self.co_outerlab_receipt.wire_bytes()
     }
 
     pub fn to_bytes(&self) -> Vec<u8> {
@@ -172,7 +172,7 @@ impl ConfidentialStapledReceipt {
         for t in &self.claim_targets {
             out.extend_from_slice(&t.to_bytes());
         }
-        out.extend_from_slice(&self.co_akita_receipt.to_bytes());
+        out.extend_from_slice(&self.co_outerlab_receipt.to_bytes());
         debug_assert_eq!(out.len(), self.wire_bytes());
         out
     }
@@ -199,7 +199,7 @@ impl ConfidentialStapledReceipt {
         let num_claims = u16::from_le_bytes([hdr[6], hdr[7]]) as usize;
         if threshold_t == 0
             || threshold_t >= num_seats
-            || !(2..=CO_AKITA_MAX_SEATS).contains(&num_seats)
+            || !(2..=CO_OUTERLAB_MAX_SEATS).contains(&num_seats)
             || num_claims != CO_STAPLED_NUM_CLAIMS
         {
             return None;
@@ -218,8 +218,8 @@ impl ConfidentialStapledReceipt {
             }
             claim_targets.push(Ext5::from_raw_u64s(limbs)?);
         }
-        let shape = CoAkitaShape::standard128(witness_mode.num_vars(), num_seats)?;
-        let co_akita_receipt = CoAkitaReceipt::from_bytes(&shape, bytes)?;
+        let shape = CoOuterLabShape::standard128(witness_mode.num_vars(), num_seats)?;
+        let co_outerlab_receipt = CoOuterLabReceipt::from_bytes(&shape, bytes)?;
         Some(Self {
             witness_mode,
             threshold_t,
@@ -230,7 +230,7 @@ impl ConfidentialStapledReceipt {
             encrypted_client_output_commitment,
             client_ciphertext_digest,
             claim_targets,
-            co_akita_receipt,
+            co_outerlab_receipt,
         })
     }
 }
@@ -244,10 +244,10 @@ pub enum CoStapledVerifyError {
     ModelWeightsDigestMismatch,
     PromptCommitmentMismatch,
     EncryptedOutputCommitmentMismatch,
-    CoAkita(CoAkitaVerifyError),
+    CoOuterLab(CoOuterLabVerifyError),
 }
 
-/// End-to-end confidential MPC + `coAkita71` stapled proving and client decryption errors.
+/// End-to-end confidential MPC + `coOuterLab71` stapled proving and client decryption errors.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CoStapledError {
     Shape(&'static str),
@@ -259,7 +259,7 @@ pub enum CoStapledError {
     InvalidWitness,
     Mpc3pc(MpcError),
     Mpc2Seat(Algebraic2SeatError),
-    CoAkita(CoAkitaError),
+    CoOuterLab(CoOuterLabError),
     Verify(CoStapledVerifyError),
     ClientCiphertextIntegrity,
 }
@@ -290,12 +290,12 @@ pub struct ClientStapledSecret {
 impl ClientStapledSecret {
     /// Generate fresh client-only pad seeds from OS `/dev/urandom` CSPRNG.
     pub fn fresh(num_seats: usize) -> Result<Self, CoStapledError> {
-        let mut rng = co_akita_os_rng().map_err(|_| CoStapledError::Entropy)?;
+        let mut rng = co_outerlab_os_rng().map_err(|_| CoStapledError::Entropy)?;
         Self::with_rng(num_seats, &mut rng)
     }
 
     pub fn with_rng(num_seats: usize, rng: &mut XofRng) -> Result<Self, CoStapledError> {
-        if !(2..=CO_AKITA_MAX_SEATS).contains(&num_seats) {
+        if !(2..=CO_OUTERLAB_MAX_SEATS).contains(&num_seats) {
             return Err(CoStapledError::Shape("invalid num_seats"));
         }
         let mut pad_wire_seeds = vec![[0u8; 32]; num_seats];
@@ -350,10 +350,10 @@ pub struct CoStapledTelemetry {
     pub evaluators_opened_cleartext_output: bool,
     pub custodians_saw_cleartext_activations: bool,
     pub seam_mac_verified: bool,
-    pub co_akita: CoAkitaTelemetry,
+    pub co_outerlab: CoOuterLabTelemetry,
 }
 
-/// Adversarial fault-injection hooks across all three layers (MPC pass, handoff/lift seam, and `coAkita71`)
+/// Adversarial fault-injection hooks across all three layers (MPC pass, handoff/lift seam, and `coOuterLab71`)
 /// plus `N`-of-`N` full-custodian collusion vectors for testing `0`-of-`N` public soundness.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CoStapledFault {
@@ -367,8 +367,8 @@ pub enum CoStapledFault {
     TamperTernarySignBit { seat: usize },
     /// Custodian `seat` corrupts its share when opening the client-masked linear claim `c_out`.
     TamperClientClaimOpen { seat: usize },
-    /// Active fault or griefing false accusation inside `co_akita71`.
-    CoAkita(CoAkitaFault),
+    /// Active fault or griefing false accusation inside `co_outerlab71`.
+    CoOuterLab(CoOuterLabFault),
 }
 
 // -------------------------------------------------------------------------------------------------
@@ -480,7 +480,7 @@ pub fn compute_model_weights_digest(model: &AlgebraicBonsaiModel) -> [u8; 32] {
     hash32(DOM_WEIGHTS, &[&buf])
 }
 
-/// Deterministically derive the `co_akita71` `crs_seed` from all four public header commitments.
+/// Deterministically derive the `co_outerlab71` `crs_seed` from all four public header commitments.
 pub fn derive_stapled_crs_seed(
     witness_mode: CoStapledWitnessMode,
     threshold_t: usize,
@@ -1128,7 +1128,7 @@ fn mpc_extract_ternary_signs_and_client_pads(
     Ok(act_trits.concat(&pad_trits))
 }
 
-/// Zero-cleartext `F_p61 -> Z` 40-bit-smudged integer share lift producing `CoAkitaWitnessShare`s
+/// Zero-cleartext `F_p61 -> Z` 40-bit-smudged integer share lift producing `CoOuterLabWitnessShare`s
 /// with exact sum over `Z` (`0` mod-`p61` wraparound) and BDOZ consistency verification.
 fn lift_authenticated_shares_to_smudged_z(
     bdoz: &mut SeamBdoz,
@@ -1136,13 +1136,13 @@ fn lift_authenticated_shares_to_smudged_z(
     threshold_t: usize,
     rng: &mut XofRng,
     lift_tamper_seat: Option<usize>,
-) -> Result<Vec<CoAkitaWitnessShare>, CoStapledError> {
+) -> Result<Vec<CoOuterLabWitnessShare>, CoStapledError> {
     let n = bdoz.n;
     let m = w_auth.len;
     let smudge_bound = if n <= 8 {
-        CO_AKITA_SMUDGE_BOUND as u64
+        CO_OUTERLAB_SMUDGE_BOUND as u64
     } else {
-        ((CO_AKITA_SHARE_MAX - CO_AKITA_MAX_WITNESS_ABS as i64) / ((n - 1) as i64)) as u64
+        ((CO_OUTERLAB_SHARE_MAX - CO_OUTERLAB_MAX_WITNESS_ABS as i64) / ((n - 1) as i64)) as u64
     };
 
     let mut z_vals = vec![vec![0i64; m]; n];
@@ -1166,7 +1166,7 @@ fn lift_authenticated_shares_to_smudged_z(
         z_vals[0][k] = centered_fp(fp);
     }
 
-    // Verify BDOZ consistency `[w_auth] - sum_i [z_vals_i] == 0` before entering `co_akita71`.
+    // Verify BDOZ consistency `[w_auth] - sum_i [z_vals_i] == 0` before entering `co_outerlab71`.
     let z_fp_shares: Vec<Vec<Ext5>> = (0..n)
         .map(|i| z_vals[i].iter().map(|&v| Ext5::from_base(fp_from_signed(v))).collect())
         .collect();
@@ -1176,7 +1176,7 @@ fn lift_authenticated_shares_to_smudged_z(
     Ok(z_vals
         .into_iter()
         .enumerate()
-        .map(|(seat, values)| CoAkitaWitnessShare { seat, threshold_t, num_seats: n, values })
+        .map(|(seat, values)| CoOuterLabWitnessShare { seat, threshold_t, num_seats: n, values })
         .collect())
 }
 
@@ -1206,7 +1206,7 @@ fn prove_stapled_from_unopened_seats(
     telemetry: &mut CoStapledTelemetry,
 ) -> Result<CoStapledBundle, CoStapledError> {
     let n = seats.len();
-    if threshold_t == 0 || threshold_t >= n || !(2..=CO_AKITA_MAX_SEATS).contains(&n) {
+    if threshold_t == 0 || threshold_t >= n || !(2..=CO_OUTERLAB_MAX_SEATS).contains(&n) {
         return Err(CoStapledError::Shape("invalid (t, N) threshold"));
     }
     let dim = seats[0].hidden_zm.len();
@@ -1356,7 +1356,7 @@ fn prove_stapled_from_unopened_seats(
     let encrypted_client_output_commitment =
         compute_encrypted_output_commitment(&claim_targets, &client_ciphertext_digest);
 
-    // Lift `w_auth` to 40-bit-smudged integer `CoAkitaWitnessShare`s (`0` cleartext openings!).
+    // Lift `w_auth` to 40-bit-smudged integer `CoOuterLabWitnessShare`s (`0` cleartext openings!).
     let lift_tamper = match fault {
         Some(CoStapledFault::TamperModToZLift { seat }) => Some(seat),
         _ => None,
@@ -1373,27 +1373,27 @@ fn prove_stapled_from_unopened_seats(
         &public_projection_matrix_seed,
         &encrypted_client_output_commitment,
     );
-    let params = CoAkitaParams::setup_standard128(witness_mode.num_vars(), n, crs_seed)
-        .ok_or(CoStapledError::Shape("failed to build Standard128 CoAkitaParams"))?;
-    let linear_claims: Vec<CoAkitaLinearClaim> = claim_weight_vecs
+    let params = CoOuterLabParams::setup_standard128(witness_mode.num_vars(), n, crs_seed)
+        .ok_or(CoStapledError::Shape("failed to build Standard128 CoOuterLabParams"))?;
+    let linear_claims: Vec<CoOuterLabLinearClaim> = claim_weight_vecs
         .into_iter()
         .zip(&claim_targets)
-        .map(|(weights, &target)| CoAkitaLinearClaim { weights, target })
+        .map(|(weights, &target)| CoOuterLabLinearClaim { weights, target })
         .collect();
-    let stmt = CoAkitaStatement { relation: witness_mode.relation(), linear_claims };
+    let stmt = CoOuterLabStatement { relation: witness_mode.relation(), linear_claims };
     let co_fault = match fault {
-        Some(CoStapledFault::CoAkita(cf)) => Some(cf),
+        Some(CoStapledFault::CoOuterLab(cf)) => Some(cf),
         _ => None,
     };
 
-    let co_akita_receipt =
-        prove_co_akita71_audited(&params, &stmt, &z_shares, rng, co_fault, &mut telemetry.co_akita)
+    let co_outerlab_receipt =
+        prove_co_outerlab71_audited(&params, &stmt, &z_shares, rng, co_fault, &mut telemetry.co_outerlab)
             .map_err(|e| match e {
-                CoAkitaError::IdentifiableAbort { culprit } => {
-                    CoStapledError::IdentifiableAbort { culprit, stage: "co_akita71" }
+                CoOuterLabError::IdentifiableAbort { culprit } => {
+                    CoStapledError::IdentifiableAbort { culprit, stage: "co_outerlab71" }
                 }
-                CoAkitaError::InvalidWitness => CoStapledError::InvalidWitness,
-                other => CoStapledError::CoAkita(other),
+                CoOuterLabError::InvalidWitness => CoStapledError::InvalidWitness,
+                other => CoStapledError::CoOuterLab(other),
             })?;
 
     let receipt = ConfidentialStapledReceipt {
@@ -1406,7 +1406,7 @@ fn prove_stapled_from_unopened_seats(
         encrypted_client_output_commitment,
         client_ciphertext_digest,
         claim_targets,
-        co_akita_receipt,
+        co_outerlab_receipt,
     };
     if receipt.wire_bytes() >= CO_STAPLED_MAX_RECEIPT_BYTES {
         return Err(CoStapledError::Shape("ConfidentialStapledReceipt exceeded 64 KiB budget"));
@@ -1423,7 +1423,7 @@ fn prove_stapled_from_unopened_seats(
 }
 
 /// Run confidential 3PC `Algebraic3` (`(1, 3)` or `(2, 3)`) welded directly to `Standard128`
-/// `coAkita71` using fresh OS `/dev/urandom` CSPRNG entropy.
+/// `coOuterLab71` using fresh OS `/dev/urandom` CSPRNG entropy.
 pub fn run_algebraic3_3pc_co_stapled(
     compiled: Arc<CompiledAlgebraicModel>,
     token_ids: &[u32],
@@ -1433,7 +1433,7 @@ pub fn run_algebraic3_3pc_co_stapled(
     public_projection_matrix_seed: [u8; 32],
     client_pad_views: [CustodianClientPadView; 3],
 ) -> Result<CoStapledBundle, CoStapledError> {
-    let mut rng = co_akita_os_rng().map_err(|_| CoStapledError::Entropy)?;
+    let mut rng = co_outerlab_os_rng().map_err(|_| CoStapledError::Entropy)?;
     let mut tel = CoStapledTelemetry::default();
     let unopened = run_algebraic3_3pc_rss_unopened(
         Arc::clone(&compiled),
@@ -1528,7 +1528,7 @@ fn finish_3pc_co_stapled(
 }
 
 /// Run confidential 2-Seat `(1, 2)` Dishonest-Majority `Algebraic3` MPC welded directly to
-/// `Standard128` `coAkita71` using fresh OS `/dev/urandom` CSPRNG entropy.
+/// `Standard128` `coOuterLab71` using fresh OS `/dev/urandom` CSPRNG entropy.
 pub fn run_algebraic3_2seat_co_stapled(
     compiled: Arc<CompiledAlgebraicModel>,
     token_ids: &[u32],
@@ -1537,7 +1537,7 @@ pub fn run_algebraic3_2seat_co_stapled(
     public_projection_matrix_seed: [u8; 32],
     client_pad_views: [CustodianClientPadView; 2],
 ) -> Result<CoStapledBundle, CoStapledError> {
-    let mut rng = co_akita_os_rng().map_err(|_| CoStapledError::Entropy)?;
+    let mut rng = co_outerlab_os_rng().map_err(|_| CoStapledError::Entropy)?;
     let mut tel = CoStapledTelemetry::default();
     let unopened = run_algebraic3_2seat_mpc_unopened(
         Arc::clone(&compiled),
@@ -1641,7 +1641,7 @@ fn finish_2seat_co_stapled(
 /// 1. `wire_bytes() >= 65_536` or `tier != SecurityTier::Standard128`,
 /// 2. `model_weights_digest` or `prompt_commitment` mismatches the public statement,
 /// 3. `encrypted_client_output_commitment` mismatches `(claim_targets, client_ciphertext_digest)`, or
-/// 4. [`verify_co_akita71`] rejects under the transcript-derived `crs_seed` and `claim_weights`.
+/// 4. [`verify_co_outerlab71`] rejects under the transcript-derived `crs_seed` and `claim_weights`.
 pub fn verify_confidential_stapled_receipt(
     receipt: &ConfidentialStapledReceipt,
     expected_model_weights_digest: &[u8; 32],
@@ -1650,12 +1650,12 @@ pub fn verify_confidential_stapled_receipt(
     if receipt.wire_bytes() >= CO_STAPLED_MAX_RECEIPT_BYTES {
         return Err(CoStapledVerifyError::OversizedReceipt);
     }
-    if receipt.co_akita_receipt.tier != SecurityTier::Standard128 {
+    if receipt.co_outerlab_receipt.tier != SecurityTier::Standard128 {
         return Err(CoStapledVerifyError::NonStandard128Tier);
     }
     if receipt.threshold_t == 0
         || receipt.threshold_t >= receipt.num_seats
-        || !(2..=CO_AKITA_MAX_SEATS).contains(&receipt.num_seats)
+        || !(2..=CO_OUTERLAB_MAX_SEATS).contains(&receipt.num_seats)
         || receipt.claim_targets.len() != CO_STAPLED_NUM_CLAIMS
     {
         return Err(CoStapledVerifyError::Shape);
@@ -1680,7 +1680,7 @@ pub fn verify_confidential_stapled_receipt(
         &receipt.public_projection_matrix_seed,
         &receipt.encrypted_client_output_commitment,
     );
-    let params = CoAkitaParams::setup_standard128(
+    let params = CoOuterLabParams::setup_standard128(
         receipt.witness_mode.num_vars(),
         receipt.num_seats,
         crs_seed,
@@ -1688,13 +1688,13 @@ pub fn verify_confidential_stapled_receipt(
     .ok_or(CoStapledVerifyError::Shape)?;
     let claim_weight_vecs =
         expand_stapled_claim_weights(&receipt.public_projection_matrix_seed, receipt.witness_mode);
-    let linear_claims: Vec<CoAkitaLinearClaim> = claim_weight_vecs
+    let linear_claims: Vec<CoOuterLabLinearClaim> = claim_weight_vecs
         .into_iter()
         .zip(&receipt.claim_targets)
-        .map(|(weights, &target)| CoAkitaLinearClaim { weights, target })
+        .map(|(weights, &target)| CoOuterLabLinearClaim { weights, target })
         .collect();
-    let stmt = CoAkitaStatement { relation: receipt.witness_mode.relation(), linear_claims };
-    verify_co_akita71(&params, &stmt, &receipt.co_akita_receipt).map_err(CoStapledVerifyError::CoAkita)
+    let stmt = CoOuterLabStatement { relation: receipt.witness_mode.relation(), linear_claims };
+    verify_co_outerlab71(&params, &stmt, &receipt.co_outerlab_receipt).map_err(CoStapledVerifyError::CoOuterLab)
 }
 
 /// Client-side `Verify-Before-Decrypt` opening: strictly runs [`verify_confidential_stapled_receipt`]
@@ -1996,7 +1996,7 @@ mod tests {
 
         // 1. Mutating any of the 4 bound commitments or tier MUST fail standalone verification:
         let mut bad_tier = rec.clone();
-        bad_tier.co_akita_receipt.tier = SecurityTier::Everyday80;
+        bad_tier.co_outerlab_receipt.tier = SecurityTier::Everyday80;
         assert_eq!(
             verify_confidential_stapled_receipt(&bad_tier, &weights_digest, &prompt_com),
             Err(CoStapledVerifyError::NonStandard128Tier)
@@ -2021,7 +2021,7 @@ mod tests {
         assert!(verify_confidential_stapled_receipt(&bad_proj_seed, &weights_digest, &prompt_com).is_err());
 
         // 2. Full `3-of-3` custodian collusion attempting to substitute garbage `claim_targets`
-        //    AND recompute `encrypted_client_output_commitment`: rejected because `crs_seed` + `co_akita71` fail!
+        //    AND recompute `encrypted_client_output_commitment`: rejected because `crs_seed` + `co_outerlab71` fail!
         let mut colluded_claim = rec.clone();
         colluded_claim.claim_targets[0] += Ext5::ONE;
         assert_eq!(
@@ -2035,22 +2035,22 @@ mod tests {
         assert!(
             matches!(
                 verify_confidential_stapled_receipt(&colluded_claim, &weights_digest, &prompt_com),
-                Err(CoStapledVerifyError::CoAkita(_))
+                Err(CoStapledVerifyError::CoOuterLab(_))
             ),
-            "3-of-3 colluding custodians recomputing output commitment must fail verify_co_akita71"
+            "3-of-3 colluding custodians recomputing output commitment must fail verify_co_outerlab71"
         );
 
         // 3. Full `3-of-3` custodian collusion mutating Tier-0 commitment `u_x` or masked eval `omega_hat`:
         let mut bad_ux = rec.clone();
-        bad_ux.co_akita_receipt.u_x[0] = bad_ux.co_akita_receipt.u_x[0].add(&Ring71Coeff::one());
+        bad_ux.co_outerlab_receipt.u_x[0] = bad_ux.co_outerlab_receipt.u_x[0].add(&Ring71Coeff::one());
         assert!(verify_confidential_stapled_receipt(&bad_ux, &weights_digest, &prompt_com).is_err());
 
         let mut bad_om = rec.clone();
-        bad_om.co_akita_receipt.omega_hat[0] += Ext5::ONE;
+        bad_om.co_outerlab_receipt.omega_hat[0] += Ext5::ONE;
         assert!(verify_confidential_stapled_receipt(&bad_om, &weights_digest, &prompt_com).is_err());
 
         // 4. Full `3-of-3` custodian collusion attempting to prove an out-of-range ternary witness (`w[0] = 2`):
-        //    even if custodians collude on shares, `prove_co_akita71` rejects in Phase 0 with `0` openings!
+        //    even if custodians collude on shares, `prove_co_outerlab71` rejects in Phase 0 with `0` openings!
         let crs_seed = derive_stapled_crs_seed(
             rec.witness_mode,
             2,
@@ -2060,19 +2060,19 @@ mod tests {
             &rec.public_projection_matrix_seed,
             &rec.encrypted_client_output_commitment,
         );
-        let params = CoAkitaParams::setup_standard128(8, 3, crs_seed).unwrap();
+        let params = CoOuterLabParams::setup_standard128(8, 3, crs_seed).unwrap();
         let mut illegal_w = vec![1i64; 256];
         illegal_w[0] = 2; // out of {-1, 0, +1}!
         let colluded_shares = vec![
-            CoAkitaWitnessShare { seat: 0, threshold_t: 2, num_seats: 3, values: illegal_w },
-            CoAkitaWitnessShare { seat: 1, threshold_t: 2, num_seats: 3, values: vec![0; 256] },
-            CoAkitaWitnessShare { seat: 2, threshold_t: 2, num_seats: 3, values: vec![0; 256] },
+            CoOuterLabWitnessShare { seat: 0, threshold_t: 2, num_seats: 3, values: illegal_w },
+            CoOuterLabWitnessShare { seat: 1, threshold_t: 2, num_seats: 3, values: vec![0; 256] },
+            CoOuterLabWitnessShare { seat: 2, threshold_t: 2, num_seats: 3, values: vec![0; 256] },
         ];
-        let mut c_tel = CoAkitaTelemetry::default();
-        let stmt = CoAkitaStatement { relation: CoAkitaRelation::TernaryActivation, linear_claims: Vec::new() };
+        let mut c_tel = CoOuterLabTelemetry::default();
+        let stmt = CoOuterLabStatement { relation: CoOuterLabRelation::TernaryActivation, linear_claims: Vec::new() };
         assert_eq!(
-            prove_co_akita71_audited(&params, &stmt, &colluded_shares, &mut rng, None, &mut c_tel),
-            Err(CoAkitaError::InvalidWitness)
+            prove_co_outerlab71_audited(&params, &stmt, &colluded_shares, &mut rng, None, &mut c_tel),
+            Err(CoOuterLabError::InvalidWitness)
         );
         assert_eq!(c_tel.commitments_opened, 0);
         assert_eq!(c_tel.sumcheck_rounds_opened, 0);
@@ -2092,9 +2092,9 @@ mod tests {
             (CoStapledFault::TamperTernarySignBit { seat: 1 }, 1),
             (CoStapledFault::TamperClientClaimOpen { seat: 0 }, 0),
             (CoStapledFault::TamperModToZLift { seat: 2 }, 2),
-            (CoStapledFault::CoAkita(CoAkitaFault::TamperPreOpenGateShare { seat: 1 }), 1),
-            (CoStapledFault::CoAkita(CoAkitaFault::TamperTier1CommitReveal { seat: 0 }), 0),
-            (CoStapledFault::CoAkita(CoAkitaFault::SubstituteTier1Polynomial { seat: 2 }), 2),
+            (CoStapledFault::CoOuterLab(CoOuterLabFault::TamperPreOpenGateShare { seat: 1 }), 1),
+            (CoStapledFault::CoOuterLab(CoOuterLabFault::TamperTier1CommitReveal { seat: 0 }), 0),
+            (CoStapledFault::CoOuterLab(CoOuterLabFault::SubstituteTier1Polynomial { seat: 2 }), 2),
         ];
 
         for (idx, (fault, expected_culprit)) in pre_sumcheck_cases.into_iter().enumerate() {
@@ -2119,7 +2119,7 @@ mod tests {
                 "fault {fault:?}: expected culprit {expected_culprit}, got {err:?}"
             );
             assert_eq!(
-                tel.co_akita.sumcheck_rounds_opened, 0,
+                tel.co_outerlab.sumcheck_rounds_opened, 0,
                 "pre-sumcheck fault {fault:?} must leak 0 sumcheck rounds"
             );
         }
@@ -2136,7 +2136,7 @@ mod tests {
             [0x33; 32],
             views,
             [0x44; 32],
-            Some(CoStapledFault::CoAkita(CoAkitaFault::FalseMacAccusation {
+            Some(CoStapledFault::CoOuterLab(CoOuterLabFault::FalseMacAccusation {
                 accuser: 2,
                 target: 0,
                 round: 1,
@@ -2147,7 +2147,7 @@ mod tests {
         .unwrap_err();
         assert_eq!(
             err_grief,
-            CoStapledError::IdentifiableAbort { culprit: 2, stage: "co_akita71" }
+            CoStapledError::IdentifiableAbort { culprit: 2, stage: "co_outerlab71" }
         );
     }
 }

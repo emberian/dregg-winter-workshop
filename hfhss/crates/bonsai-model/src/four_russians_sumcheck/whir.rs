@@ -2,7 +2,7 @@
 //! `T`-token batched Four-Russians matmul sumchecks over one joint `dsig-whir` weight checkpoint.
 //!
 //! The per-matrix [`super::prove_matmul_sumcheck`] path spends almost all of a `T = 1` proof in
-//! the norm-bound `Akita` opening of its weight matrix; the sumcheck itself is a few
+//! the norm-bound `OuterLab71` opening of its weight matrix; the sumcheck itself is a few
 //! milliseconds. This module moves the weight commitment to a different place and amortizes it:
 //!
 //! 1. [`WhirModelCheckpoint`] lays every projection matrix of a checkpoint release (exact dyadic
