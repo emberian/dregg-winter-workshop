@@ -9,9 +9,10 @@
 //! The linked string is `2^g` groups of [`SHARED_BITS`] bits (`g` even, [`shape_g`]), so every
 //! table below has `g` more variables than for one group and the grand product `g / 2` more
 //! quartic layers. Positions past the linked bits are constant zeros (`None` in
-//! [`MacLinkWitnessSlots::x_slots`]): their sign is `+1`, with no committed slot. One group is the
-//! passkey's string; `n` sidecar copies of a circuit link their `linkRange` bits copy after copy
-//! (for secp256k1, `Dsig.Sidecar.Secp256k1.linkString`).
+//! [`MacLinkWitnessSlots::x_slots`]): their sign is `+1`, with no committed slot. This is the
+//! product link of one-round linked openings: the passkey's string, one group, its bits hidden
+//! by the masks. Batches of public data link by parity instead ([`crate::parity_link`]), whose
+//! prover and verifier do not grow with the leaf table here (`384 × bits / 12`).
 //!
 //! Challenge derivation (`panzk-passkey/mac/v2`, 400-bit TurboSHAKE256 seed) and bit ordering
 //! (768 bits = `qx || qy || e`, 256 bits LSB-first per 32-byte BE integer, 6 × 128-bit blocks)
@@ -221,18 +222,18 @@ fn pow2_s<S: Scalar>(e: usize) -> S {
 }
 
 /// Sparse linear accumulator `(slot, weight)` eliminating 18 dense `Vec<S>` allocations.
-struct SparseWeights<S: Scalar> {
-    terms: Vec<(usize, S)>,
+pub(crate) struct SparseWeights<S: Scalar> {
+    pub(crate) terms: Vec<(usize, S)>,
 }
 
 impl<S: Scalar> SparseWeights<S> {
     #[inline]
-    fn with_capacity(cap: usize) -> Self {
+    pub(crate) fn with_capacity(cap: usize) -> Self {
         Self { terms: Vec::with_capacity(cap) }
     }
 
     #[inline(always)]
-    fn add(&mut self, slot: usize, weight: S) {
+    pub(crate) fn add(&mut self, slot: usize, weight: S) {
         if !weight.is_zero() {
             self.terms.push((slot, weight));
         }
@@ -275,7 +276,7 @@ impl<S: Scalar> SparseWeights<S> {
 
 /// Univariate-separable mask of degree `deg` per round (`deg_last` on final round) over `n` vars.
 #[derive(Clone, Debug)]
-struct DegMask<S: Scalar> {
+pub(crate) struct DegMask<S: Scalar> {
     n: usize,
     deg: usize,
     deg_last: usize,
@@ -284,11 +285,11 @@ struct DegMask<S: Scalar> {
 }
 
 impl<S: Scalar> DegMask<S> {
-    const fn scalar_count(n: usize, deg: usize, deg_last: usize) -> usize {
+    pub(crate) const fn scalar_count(n: usize, deg: usize, deg_last: usize) -> usize {
         1 + (n - 1) * deg + deg_last
     }
 
-    fn sample(n: usize, deg: usize, deg_last: usize, rng: &mut XofRng) -> Self {
+    pub(crate) fn sample(n: usize, deg: usize, deg_last: usize, rng: &mut XofRng) -> Self {
         let m0 = S::sample_rng(rng);
         let mut coeffs = Vec::with_capacity(n);
         for k in 0..n {
@@ -298,7 +299,7 @@ impl<S: Scalar> DegMask<S> {
         Self { n, deg, deg_last, m0, coeffs }
     }
 
-    fn write_into(&self, base_slot: usize, input: &mut [S::Base]) {
+    pub(crate) fn write_into(&self, base_slot: usize, input: &mut [S::Base]) {
         let stride = S::BASE_SLOTS;
         let mut pos = base_slot;
         self.m0.write_base_slots(&mut input[pos..pos + stride]);
@@ -311,7 +312,7 @@ impl<S: Scalar> DegMask<S> {
         }
     }
 
-    fn hypercube_sum(&self) -> S {
+    pub(crate) fn hypercube_sum(&self) -> S {
         let mut s = S::ZERO;
         for row in &self.coeffs {
             for &c in row {
@@ -334,7 +335,7 @@ impl<S: Scalar> DegMask<S> {
         acc
     }
 
-    fn add_sum_weights_sparse(
+    pub(crate) fn add_sum_weights_sparse(
         n: usize,
         deg: usize,
         deg_last: usize,
@@ -356,7 +357,7 @@ impl<S: Scalar> DegMask<S> {
         }
     }
 
-    fn add_eval_weights_sparse(
+    pub(crate) fn add_eval_weights_sparse(
         pt: &[S],
         deg: usize,
         deg_last: usize,
@@ -566,7 +567,7 @@ pub struct MacLinkProof<S: Scalar> {
 }
 
 impl<S: Scalar> MacLinkProof<S> {
-    fn write_layer<const K: usize>(lp: &ProductLayerProof<S, K>, out: &mut Vec<u8>) {
+    pub(crate) fn write_layer<const K: usize>(lp: &ProductLayerProof<S, K>, out: &mut Vec<u8>) {
         lp.s_mask.append_bytes(out);
         out.push(lp.rounds.len() as u8);
         for r in &lp.rounds {
@@ -581,7 +582,7 @@ impl<S: Scalar> MacLinkProof<S> {
         }
     }
 
-    fn read_layer<const K: usize>(
+    pub(crate) fn read_layer<const K: usize>(
         input: &mut &[u8],
         expected_n: usize,
         deg: usize,
@@ -670,7 +671,7 @@ fn scale_small_i64<S: Scalar>(v: S, c: i64) -> S {
 /// * **Rounds 1..n:** stack accumulators with lazy `WideAcc` + in-place folding.
 /// * Returns `(rounds, challenges, final_sc, children, w_eval)` directly (avoiding a separate
 ///   `mle_eval_scalar(&w_tbl, &r_ch)` sweep!).
-fn prove_prod_sumcheck_signs<S: Scalar, const K: usize, const B: usize>(
+pub(crate) fn prove_prod_sumcheck_signs<S: Scalar, const K: usize, const B: usize>(
     mut w_tbl: Vec<S>,
     sign_cols: [&[u8]; K],
     rand: [S; K],
@@ -906,7 +907,7 @@ fn prove_prod_sumcheck_signs<S: Scalar, const K: usize, const B: usize>(
     Ok((rounds, challenges, claim, finals, w_eval))
 }
 
-fn verify_prod_sumcheck<S: Scalar>(
+pub(crate) fn verify_prod_sumcheck<S: Scalar>(
     rounds: &[MaskedRoundPoly<S>],
     n: usize,
     deg: usize,
@@ -1187,12 +1188,12 @@ fn bits_layer_eqs<S: Scalar>(
     }
 }
 
-struct SparseLinearEq<S: Scalar> {
-    weights: SparseWeights<S>,
-    target: S,
+pub(crate) struct SparseLinearEq<S: Scalar> {
+    pub(crate) weights: SparseWeights<S>,
+    pub(crate) target: S,
 }
 
-fn add_rand_weights_sparse<S: Scalar>(
+pub(crate) fn add_rand_weights_sparse<S: Scalar>(
     r_slot: usize,
     coeffs: &[S],
     scale: S,
@@ -1828,7 +1829,7 @@ pub fn verify_mac_link<S: Scalar>(
     Ok(batch_sparse_linear_eqs(slots.input_len, &eqs, t))
 }
 
-fn batch_sparse_linear_eqs<S: Scalar>(
+pub(crate) fn batch_sparse_linear_eqs<S: Scalar>(
     len: usize,
     eqs: &[SparseLinearEq<S>],
     t: &mut Transcript,

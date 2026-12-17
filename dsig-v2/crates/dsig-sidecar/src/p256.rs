@@ -445,11 +445,14 @@ impl P256Linked {
     }
 }
 
+/// The product link's phase 2 fails only on a mask count, which [`P256Linked::commit`] fixes.
+const PRODUCT_PHASE2: &str = "the product link's phase 2 after a commit with three masks";
+
 impl P256LinkedCommitted {
     pub fn draw_phase2(self, external: &[u8]) -> P256LinkedPhase2 {
         match self {
-            Self::Everyday80(c) => P256LinkedPhase2::Everyday80(Box::new(c.draw_phase2(external))),
-            Self::Standard128(c) => P256LinkedPhase2::Standard128(Box::new(c.draw_phase2(external))),
+            Self::Everyday80(c) => P256LinkedPhase2::Everyday80(Box::new(c.draw_phase2(external).expect(PRODUCT_PHASE2))),
+            Self::Standard128(c) => P256LinkedPhase2::Standard128(Box::new(c.draw_phase2(external).expect(PRODUCT_PHASE2))),
         }
     }
 }
@@ -457,8 +460,8 @@ impl P256LinkedCommitted {
 impl P256LinkedPhase2 {
     pub fn macs(&self) -> &[u128; REPS] {
         match self {
-            Self::Everyday80(p) => p.macs(),
-            Self::Standard128(p) => p.macs(),
+            Self::Everyday80(p) => p.macs().try_into().expect("three MACs"),
+            Self::Standard128(p) => p.macs().try_into().expect("three MACs"),
         }
     }
 

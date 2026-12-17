@@ -202,8 +202,9 @@ fn measure_secp256k1_batch() {
 }
 
 /// `n` secp256k1 copies in linked mode (`SECP256K1_N`, both profiles): every copy's 1,281 public
-/// bits tied to the binary side by one MAC over `2^g` groups. Prove (commit, MACs, GKR and MAC
-/// link, opening; cold, then warm) and verify times, proof bytes, peak RSS.
+/// bits tied to the binary side by the parity link (`dsig_sidecar::parity_link`, `2^(7 + k)`
+/// positions). Prove (commit, MACs and `V_aux`, GKR and link, openings; cold, then warm) and
+/// verify times, proof bytes, peak RSS.
 #[test]
 #[ignore = "measurement"]
 fn measure_secp256k1_linked() {
@@ -213,12 +214,11 @@ fn measure_secp256k1_linked() {
     fn one<S: dsig_sidecar::Scalar<Base = FpSecp256k1>>(real: &[Vec<FpSecp256k1>], n: usize, profile: CircleP256Profile) {
         let copies: Vec<Vec<FpSecp256k1>> = (0..n).map(|i| real[i % real.len()].clone()).collect();
         let sc = linked::<S>(n, profile).unwrap();
-        let masks = [1u128, 2, 3];
         let run = || {
             let mut rng = XofRng::from_seed([0x42; 32]);
             let t = Instant::now();
-            let p2 = sc.commit_linked::<S>(&copies, &masks, &mut rng).unwrap().draw_phase2(b"binary root");
-            let (macs, pubs) = (*p2.macs(), p2.public_bits().to_vec());
+            let p2 = sc.commit_linked::<S>(&copies, &[], &mut rng).unwrap().draw_phase2(b"binary root").unwrap();
+            let (macs, pubs) = (p2.macs().to_vec(), p2.public_bits().to_vec());
             let proof = p2.finish().unwrap();
             (t.elapsed().as_secs_f64() * 1e3, macs, pubs, proof)
         };
@@ -229,10 +229,13 @@ fn measure_secp256k1_linked() {
         let verify = t.elapsed().as_secs_f64() * 1e3;
         let bytes = sc.linked_proof_bytes(&proof).len();
         println!(
-            "secp256k1 linked {:12} n={n:5}: log_deg {:2} g {:2} | prove cold {cold:9.1} ms, warm {warm:9.1} ms ({:7.2} ms/sig) | verify {verify:8.1} ms | {bytes:9} B | peak RSS {}",
+            "secp256k1 linked {:12} n={n:5}: log_deg {:2} k {:2} | prove cold {cold:9.1} ms, warm {warm:9.1} ms ({:7.2} ms/sig) | verify {verify:8.1} ms | {bytes:9} B | peak RSS {}",
             profile.name(),
             sc.params.log_deg,
-            sc.link_groups().unwrap(),
+            match sc.link() {
+                Some(dsig_sidecar::linked::LinkedSlots::Parity { shape, .. }) => shape.k,
+                _ => unreachable!("a batch links by parity"),
+            },
             warm / n as f64,
             peak_rss(),
         );

@@ -24,11 +24,12 @@ pub struct Term<S: Scalar> {
     pub high: Vec<[S; 2]>,
 }
 
-/// `Σ terms`, over `2^log_len` slots.
+/// `Σ terms + Σ chains`, over `2^log_len` slots.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LinearForm<S: Scalar> {
     pub log_len: usize,
     pub terms: Vec<Term<S>>,
+    pub chains: Vec<ChainTerm<S>>,
 }
 
 /// The pairs of `eq(point, ·)`.
@@ -118,7 +119,7 @@ fn product_support<S: Scalar>(pairs: &[[S; 2]]) -> (Vec<usize>, Vec<S>) {
 
 impl<S: Scalar> LinearForm<S> {
     pub fn new(log_len: usize) -> Self {
-        Self { log_len, terms: Vec::new() }
+        Self { log_len, terms: Vec::new(), chains: Vec::new() }
     }
 
     /// `scale * Π_t pairs[t](bit t)` over all `log_len` bits.
@@ -156,6 +157,18 @@ impl<S: Scalar> LinearForm<S> {
             }
             self.terms.push(term);
         }
+        for mut chain in other.chains {
+            for x in &mut chain.row {
+                *x *= scale;
+            }
+            self.chains.push(chain);
+        }
+    }
+
+    /// Add a chain term ([`ChainTerm`]).
+    pub fn add_chain(&mut self, chain: ChainTerm<S>) {
+        debug_assert!(chain.blocks.iter().all(|b| b.digits_ok(self.log_len)));
+        self.chains.push(chain);
     }
 
     /// The weight vector, `2^log_len` entries (the prover's).
@@ -175,6 +188,10 @@ impl<S: Scalar> LinearForm<S> {
                     w[x + (i << m)] += c * v;
                 }
             }
+        }
+        let mut cache = LiftCache::default();
+        for chain in &self.chains {
+            chain.materialize_into(&mut w, &mut cache);
         }
         w
     }
@@ -244,7 +261,345 @@ impl<S: Scalar> LinearForm<S> {
                 }
             }
         }
+        let mut cache = LiftCache::default();
+        for chain in &self.chains {
+            chain.fold_into(challenges, self.log_len, &mut out, &mut cache);
+        }
         out
+    }
+}
+
+/// One factor of a chain digit: a map on 128-entry vectors that is the integer lift of a
+/// `GF(2)`-linear map (`Dsig.Sidecar.ParityLink.liftVec`).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum LiftOp {
+    /// `v'[a + 2^d] = v[a]`: multiplying by `z^(2^d)` on vectors supported below `2^d`, the only
+    /// vectors it meets (the bit `ℓ` of a position is built from `e_0` by these).
+    Shift(u32),
+    /// The 0/1 matrix of multiplying by `g` in `GF(2^128)`: column `a` holds the bits of `g z^a`.
+    Mul(u128),
+}
+
+/// One binary digit of a chain term's index.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Digit {
+    /// Either bit, with the ops of bit 0 and of bit 1 (applied in order).
+    Free(Vec<LiftOp>, Vec<LiftOp>),
+    /// Only this bit, with its ops; indices with the other bit weigh 0.
+    Fixed(bool, Vec<LiftOp>),
+}
+
+impl Digit {
+    fn ops(&self, bit: bool) -> Option<&[LiftOp]> {
+        match self {
+            Digit::Free(z, o) => Some(if bit { o } else { z }),
+            Digit::Fixed(b, ops) => (*b == bit).then_some(ops.as_slice()),
+        }
+    }
+
+    fn shift_only(&self) -> bool {
+        let only = |ops: &[LiftOp]| ops.iter().all(|o| matches!(o, LiftOp::Shift(_)));
+        [false, true].into_iter().all(|b| self.ops(b).is_none_or(only))
+    }
+}
+
+/// Indices `low | high << low_len` for every `low` digit list of `low` and every one of `high`
+/// (each list a disjoint set of indices: a subcube with some digits fixed).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChainBlock {
+    pub low: Vec<Vec<Digit>>,
+    pub high: Vec<Vec<Digit>>,
+}
+
+impl ChainBlock {
+    fn low_len(&self) -> usize {
+        self.low.first().map_or(0, Vec::len)
+    }
+
+    fn digits_ok(&self, log_len: usize) -> bool {
+        let e = self.low_len();
+        self.low.iter().all(|l| l.len() == e) && self.high.iter().all(|h| h.len() + e == log_len)
+    }
+}
+
+/// `w(i) = row · (ops of i's digits, lowest digit first) e_0` summed over the blocks' subcubes
+/// holding `i`: the weights of the parity link ([`crate::parity_link`]), whose entries are a
+/// product of `GF(2^128)` multiplication matrices taken as integer matrices. Folding by `M`
+/// challenges applies each digit's ops weighted by `eq(r_t, bit)` to one vector, so the verifier
+/// pays a 128-entry vector per digit and subcube, never a table of `2^log_len` entries.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChainTerm<S: Scalar> {
+    /// 128 entries.
+    pub row: Vec<S>,
+    pub blocks: Vec<ChainBlock>,
+}
+
+type Lv<S> = Box<[S; 128]>;
+
+/// The columns of multiplying by each `g` met.
+#[derive(Default)]
+struct LiftCache {
+    cols: std::collections::HashMap<u128, Box<[u128; 128]>>,
+}
+
+/// `a · z` in `GF(2^128) = GF(2)[z] / (z^128 + z^7 + z^2 + z + 1)`.
+#[inline]
+pub fn gf128_mul_z(a: u128) -> u128 {
+    (a << 1) ^ ((a >> 127) * 0x87)
+}
+
+impl LiftCache {
+    fn cols(&mut self, g: u128) -> &[u128; 128] {
+        self.cols.entry(g).or_insert_with(|| {
+            let mut c = Box::new([0u128; 128]);
+            let mut x = g;
+            for col in c.iter_mut() {
+                *col = x;
+                x = gf128_mul_z(x);
+            }
+            c
+        })
+    }
+
+    fn apply<S: Scalar>(&mut self, op: &LiftOp, v: &[S; 128]) -> Lv<S> {
+        let mut out = Box::new([S::ZERO; 128]);
+        match *op {
+            LiftOp::Shift(d) => {
+                let s = 1usize << d;
+                out[s..].copy_from_slice(&v[..128 - s]);
+            }
+            LiftOp::Mul(g) => {
+                let cols = self.cols(g);
+                for (a, &va) in v.iter().enumerate() {
+                    if va.is_zero() {
+                        continue;
+                    }
+                    let mut m = cols[a];
+                    while m != 0 {
+                        out[m.trailing_zeros() as usize] += va;
+                        m &= m - 1;
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// `row · op` (the row vector the op's transpose gives).
+    fn apply_row<S: Scalar>(&mut self, op: &LiftOp, row: &[S; 128]) -> Lv<S> {
+        let mut out = Box::new([S::ZERO; 128]);
+        match *op {
+            LiftOp::Shift(d) => {
+                let s = 1usize << d;
+                out[..128 - s].copy_from_slice(&row[s..]);
+            }
+            LiftOp::Mul(g) => {
+                let cols = self.cols(g);
+                for (a, o) in out.iter_mut().enumerate() {
+                    let mut m = cols[a];
+                    let mut acc = S::ZERO;
+                    while m != 0 {
+                        acc += row[m.trailing_zeros() as usize];
+                        m &= m - 1;
+                    }
+                    *o = acc;
+                }
+            }
+        }
+        out
+    }
+
+    fn apply_seq<S: Scalar>(&mut self, ops: &[LiftOp], v: &[S; 128]) -> Lv<S> {
+        let mut cur: Lv<S> = Box::new(*v);
+        for op in ops {
+            cur = self.apply(op, &cur);
+        }
+        cur
+    }
+
+    fn apply_row_seq<S: Scalar>(&mut self, ops: &[LiftOp], row: &[S; 128]) -> Lv<S> {
+        let mut cur: Lv<S> = Box::new(*row);
+        for op in ops.iter().rev() {
+            cur = self.apply_row(op, &cur);
+        }
+        cur
+    }
+
+    /// `Σ_bit eq(r, bit) · ops(bit) v`.
+    fn fold_digit<S: Scalar>(&mut self, d: &Digit, r: S, v: &[S; 128]) -> Lv<S> {
+        let mut out = Box::new([S::ZERO; 128]);
+        for (bit, e) in [(false, S::ONE - r), (true, r)] {
+            if let Some(ops) = d.ops(bit) {
+                let x = self.apply_seq(ops, v);
+                for (o, &xi) in out.iter_mut().zip(x.iter()) {
+                    *o += e * xi;
+                }
+            }
+        }
+        out
+    }
+
+    fn fold_all<S: Scalar>(&mut self, digits: &[Digit], rs: &[S], v: Lv<S>) -> Lv<S> {
+        digits.iter().zip(rs).fold(v, |v, (d, &r)| self.fold_digit(d, r, &v))
+    }
+
+    /// The vectors at every assignment of `digits` (bit `t` of the index for `digits[t]`).
+    fn expand<S: Scalar>(&mut self, v: Lv<S>, digits: &[Digit]) -> Vec<Option<Lv<S>>> {
+        let mut tab = vec![Some(v)];
+        for (t, d) in digits.iter().enumerate() {
+            let mut next: Vec<Option<Lv<S>>> = (0..tab.len() << 1).map(|_| None).collect();
+            for (idx, x) in tab.into_iter().enumerate() {
+                let Some(x) = x else { continue };
+                for bit in [false, true] {
+                    if let Some(ops) = d.ops(bit) {
+                        next[idx | ((bit as usize) << t)] = Some(self.apply_seq(ops, &x));
+                    }
+                }
+            }
+            tab = next;
+        }
+        tab
+    }
+}
+
+fn unit0<S: Scalar>() -> Lv<S> {
+    let mut v = Box::new([S::ZERO; 128]);
+    v[0] = S::ONE;
+    v
+}
+
+fn add_into<S: Scalar>(acc: &mut Option<Lv<S>>, x: &[S; 128]) {
+    match acc {
+        Some(a) => a.iter_mut().zip(x.iter()).for_each(|(a, &b)| *a += b),
+        None => *acc = Some(Box::new(*x)),
+    }
+}
+
+fn dot128<S: Scalar>(row: &[S], x: &[S; 128]) -> S {
+    let mut acc = S::wide_zero();
+    for (&a, &b) in row.iter().zip(x.iter()) {
+        if !b.is_zero() {
+            S::wide_add_prod(&mut acc, a, b);
+        }
+    }
+    S::wide_reduce(acc)
+}
+
+impl<S: Scalar> ChainTerm<S> {
+    /// `out[i] += Σ_{x < 2^M} eq(rs, x) w(x + 2^M i)`: [`LinearForm::fold_eval`]'s share.
+    fn fold_into(&self, rs: &[S], log_len: usize, out: &mut [S], cache: &mut LiftCache) {
+        let big_m = rs.len();
+        for b in &self.blocks {
+            debug_assert!(b.digits_ok(log_len));
+            let e = b.low_len();
+            if big_m >= e {
+                let mut v: Option<Lv<S>> = None;
+                for lo in &b.low {
+                    add_into(&mut v, &cache.fold_all(lo, &rs[..e], unit0()));
+                }
+                let Some(v) = v else { continue };
+                let mut groups: Vec<(&[Digit], Option<Lv<S>>)> = Vec::new();
+                for hi in &b.high {
+                    let w = cache.fold_all(&hi[..big_m - e], &rs[e..], v.clone());
+                    let rest = &hi[big_m - e..];
+                    match groups.iter_mut().find(|(r, _)| *r == rest) {
+                        Some((_, acc)) => add_into(acc, &w),
+                        None => groups.push((rest, Some(w))),
+                    }
+                }
+                for (rest, w) in groups {
+                    for (idx, x) in cache.expand(w.expect("summed"), rest).into_iter().enumerate() {
+                        if let Some(x) = x {
+                            out[idx] += dot128(&self.row, &x);
+                        }
+                    }
+                }
+            } else {
+                let mut low: Vec<Option<Lv<S>>> = (0..1usize << (e - big_m)).map(|_| None).collect();
+                for lo in &b.low {
+                    let v = cache.fold_all(&lo[..big_m], rs, unit0());
+                    for (idx, x) in cache.expand(v, &lo[big_m..]).into_iter().enumerate() {
+                        if let Some(x) = x {
+                            add_into(&mut low[idx], &x);
+                        }
+                    }
+                }
+                for hi in &b.high {
+                    for (idx, x) in low.iter().enumerate() {
+                        let Some(x) = x else { continue };
+                        for (j, y) in cache.expand(x.clone(), hi).into_iter().enumerate() {
+                            if let Some(y) = y {
+                                out[idx + (j << (e - big_m))] += dot128(&self.row, &y);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// `w[i] += ` this term's weight, for every `i` (the prover's).
+    fn materialize_into(&self, w: &mut [S], cache: &mut LiftCache) {
+        let row0: Lv<S> = Box::new(core::array::from_fn(|a| self.row[a]));
+        for b in &self.blocks {
+            let e = b.low_len();
+            // Rows `row · ops(high digits)`, top digit first.
+            let mut highs: Vec<(usize, Lv<S>)> = Vec::new();
+            for hi in &b.high {
+                let mut front = vec![(0usize, row0.clone())];
+                for t in (0..hi.len()).rev() {
+                    let mut next = Vec::with_capacity(front.len() * 2);
+                    for (idx, rho) in &front {
+                        for bit in [false, true] {
+                            if let Some(ops) = hi[t].ops(bit) {
+                                next.push((idx | ((bit as usize) << t), cache.apply_row_seq(ops, rho)));
+                            }
+                        }
+                    }
+                    front = next;
+                }
+                highs.extend(front);
+            }
+            for lo in &b.low {
+                // Digits below `s` move only `e_0`'s one entry: their weight is a row entry.
+                let s = lo.iter().take_while(|d| d.shift_only()).count();
+                for (hidx, rho) in &highs {
+                    let mut front = vec![(0usize, rho.clone())];
+                    for t in (s..e).rev() {
+                        let mut next = Vec::with_capacity(front.len() * 2);
+                        for (idx, r) in &front {
+                            for bit in [false, true] {
+                                if let Some(ops) = lo[t].ops(bit) {
+                                    next.push((idx | ((bit as usize) << t), cache.apply_row_seq(ops, r)));
+                                }
+                            }
+                        }
+                        front = next;
+                    }
+                    for (idx, r) in &front {
+                        for x in 0..1usize << s {
+                            let mut ell = 0usize;
+                            let mut ok = true;
+                            for (t, d) in lo[..s].iter().enumerate() {
+                                match d.ops((x >> t) & 1 == 1) {
+                                    Some(ops) => {
+                                        for op in ops {
+                                            if let LiftOp::Shift(sh) = op {
+                                                ell += 1usize << sh;
+                                            }
+                                        }
+                                    }
+                                    None => ok = false,
+                                }
+                            }
+                            if ok && ell < 128 {
+                                w[(hidx << e) | idx | x] += r[ell];
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
