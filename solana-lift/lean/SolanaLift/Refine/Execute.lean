@@ -281,19 +281,21 @@ set_option maxHeartbeats 1000000 in
     serializes the instruction into one writable region holding buffer `b`
     (`ok`, `input`, `regions`; for the aligned layout with copied data,
     `serialize_legacy`). If, from the state the runtime starts the program in
-    and for whatever instruction-data address it passes, trjitt's machine
-    runs the certified program under the handler `sysJ` to a successful exit
-    after `N` instructions, returning 0 and leaving the input region holding
-    `B'` of the same size, and the runtime's read-back of `B'` gives `t'`,
-    then `Svm.bpfExecute` succeeds with `t'` and charges the heap cost and `N`.
+    (with the instruction-data address it passes in r2), trjitt's machine
+    runs the certified program under the handler `sysJ` to a normal exit
+    after `N` instructions with `code` in r0 and the input region holding
+    `B'` of the same size, then `Svm.bpfExecute` charges the heap cost and
+    `N`, and: with `code = 0` it succeeds with the runtime's read-back `t'` of
+    `B'`; with any other code it fails with the program error the runtime
+    makes of `code`, the transaction's accounts as they were.
 
     `hk` is what each key of `sysJ` must meet against the runtime's handler:
     `keyRel_default` for a run without syscalls (`bpfExecute_of_run`), the
     per-key lemmas of `SolanaLift.Refine.SyscallKeys` for the memory and log
     syscalls (`SolanaLift.Refine.bpfExecute_of_path`). Program-independent:
     each leaf supplies its layout, its run (from its path certificate,
-    transported by `RuntimeCertificate.same`) and its read-back
-    (`deserialize_frame`). -/
+    transported by `RuntimeCertificate.same`) and, for `code = 0`, its
+    read-back (`deserialize_frame`). -/
 theorem bpfExecute_of_runWith (invoke : Svm.Invoker) (env : Svm.ExecEnv) {elf : ByteArray}
     (rc : RuntimeCertificate env.features elf) {sysJ : SyscallHandler}
     (hk : ∀ key, KeyRel (rc.loaded.toProgram env.features) Eq key sysJ
@@ -304,21 +306,24 @@ theorem bpfExecute_of_runWith (invoke : Svm.Invoker) (env : Svm.ExecEnv) {elf : 
     (regions : sr.regions = #[wholeRegion sr.buffer.size]) (small : sr.buffer.size < 2 ^ 32)
     (cu N : Nat) (hcu : cu < 2 ^ 63) (heap : 32768 ≤ env.heapSize)
     (heapMax : env.heapSize ≤ Svm.heapMax) (budget : Svm.heapCost env.heapSize + N ≤ cu)
-    {B' : ByteArray} {t' : Svm.TxnCtx} (size : B'.size = sr.buffer.size)
-    (run : ∀ r2 : UInt64, ∃ out : VmState, ∃ F : Nat, runFuel rc.prog sysJ F
+    {B' : ByteArray} {t' : Svm.TxnCtx} (code : UInt64) (size : B'.size = sr.buffer.size)
+    (run : ∃ out : VmState, ∃ F : Nat, runFuel rc.prog sysJ F
         (MainnetBench.scenarioVm rc.image rc.prog sr.buffer
-          (Int64.ofInt ((cu - Svm.heapCost env.heapSize : Nat) : Int)) r2) = .halt .ok out ∧
-      out.getReg 0 = 0 ∧
+          (Int64.ofInt ((cu - Svm.heapCost env.heapSize : Nat) : Int))
+          (UInt64.ofNat (if env.features.active .provide_instruction_data_offset_in_vm_r2 then
+            sr.instrDataAddr else 0))) = .halt .ok out ∧
+      out.getReg 0 = code ∧
       out.cu = Int64.ofInt ((cu - Svm.heapCost env.heapSize : Nat) : Int) - OfNat.ofNat N ∧
       out.mem.input.data = B')
-    (back : Svm.deserializeParameters (Svm.SerializeCfg.ofFeatures env.features) t instr false
-      sr.preLens B' = (.ok (), t')) :
+    (back : code = 0 → Svm.deserializeParameters (Svm.SerializeCfg.ofFeatures env.features) t instr
+      false sr.preLens B' = (.ok (), t')) :
     Svm.bpfExecute invoke env t instr cu ⟨rc.loaded, rc.loaded.toProgram env.features⟩ false =
-      ⟨t', cu - Svm.heapCost env.heapSize - N, .ok ()⟩ := by
+      if code = 0 then ⟨t', cu - Svm.heapCost env.heapSize - N, .ok ()⟩
+      else ⟨t, cu - Svm.heapCost env.heapSize - N, .fail (Svm.programError code.toNat)⟩ := by
   generalize hr2 : UInt64.ofNat
     (if env.features.active .provide_instruction_data_offset_in_vm_r2 then sr.instrDataAddr else 0) =
-    r2
-  obtain ⟨out, F, hrun₀, r0, left, hB⟩ := run r2
+    r2 at run
+  obtain ⟨out, F, hrun₀, r0, left, hB⟩ := run
   generalize hcost : Svm.heapCost env.heapSize = cost at budget hrun₀ left ⊢
   have start := start_rel rc (cu - cost) (by omega) env.heapSize heap
     (by unfold Svm.heapMax at heapMax; omega) (wholeInput sr.buffer) sr.buffer rfl rfl rfl
@@ -332,7 +337,7 @@ theorem bpfExecute_of_runWith (invoke : Svm.Invoker) (env : Svm.ExecEnv) {elf : 
   subst hc'
   simp only [ctx] at any
   obtain ⟨r', hin, -, hdata, -⟩ := hs'.mem.input
-  have status : (sv'.getReg 0).toNat = 0 := by
+  have status : (sv'.getReg 0).toNat = code.toNat := by
     rw [← hs'.reg 0 (by decide)]
     exact congrArg UInt64.toNat r0
   have left' : sv'.cu = cu - cost - N :=
@@ -346,14 +351,22 @@ theorem bpfExecute_of_runWith (invoke : Svm.Invoker) (env : Svm.ExecEnv) {elf : 
     simp only [Svm.Serialized.bufferAfter, regions, hin, wholeRegion]
     simp
     rw [copySlice_full _ _ sz, hbuf]
-  simp only [Svm.bpfExecute, ok, hcost, pure_bind, Id.run, show ¬ cost > cu by omega,
-    show ¬ env.heapSize > Svm.heapMax by omega, ite_false, input, hr2, any, Svm.bpfReturn, pull,
-    status, ne_eq, not_true_eq_false, after, back, left']
-  rfl
+  by_cases hc : code = 0
+  · subst hc
+    simp only [Svm.bpfExecute, ok, hcost, pure_bind, Id.run, show ¬ cost > cu by omega,
+      show ¬ env.heapSize > Svm.heapMax by omega, ite_false, input, hr2, any, Svm.bpfReturn, pull,
+      status, UInt64.toNat_zero, ne_eq, not_true_eq_false, after, back rfl, left', ite_true]
+    rfl
+  · have hne : code.toNat ≠ 0 := fun e => hc (UInt64.toNat_inj.mp e)
+    simp only [Svm.bpfExecute, ok, hcost, pure_bind, Id.run, show ¬ cost > cu by omega,
+      show ¬ env.heapSize > Svm.heapMax by omega, ite_false, input, hr2, any, Svm.bpfReturn, pull,
+      status, ne_eq, hne, not_false_eq_true, ite_true, left', hc]
+    rfl
 
 /-- **`Svm.bpfExecute` of a certified program, from one run without
-    syscalls**: `bpfExecute_of_runWith` at trjitt's handler that stops at
-    every syscall. -/
+    syscalls that returns zero**: `bpfExecute_of_runWith` at trjitt's handler
+    that stops at every syscall, for a run that returns 0 from every
+    instruction-data address. -/
 theorem bpfExecute_of_run (invoke : Svm.Invoker) (env : Svm.ExecEnv) {elf : ByteArray}
     (rc : RuntimeCertificate env.features elf) {t : Svm.TxnCtx} {instr : Svm.InstrInfo}
     {sr : Svm.Serialized}
@@ -373,8 +386,8 @@ theorem bpfExecute_of_run (invoke : Svm.Invoker) (env : Svm.ExecEnv) {elf : Byte
       sr.preLens B' = (.ok (), t')) :
     Svm.bpfExecute invoke env t instr cu ⟨rc.loaded, rc.loaded.toProgram env.features⟩ false =
       ⟨t', cu - Svm.heapCost env.heapSize - N, .ok ()⟩ :=
-  bpfExecute_of_runWith invoke env rc (keyRel_default _ _ · _) ok input regions small cu N hcu heap
-    heapMax budget size run back
+  (bpfExecute_of_runWith invoke env rc (keyRel_default _ _ · _) ok input regions small cu N hcu heap
+    heapMax budget 0 size (run _) (fun _ => back)).trans (ite_eq_left rfl)
 
 /-! ## The instruction -/
 

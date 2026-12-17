@@ -13,6 +13,15 @@ state is related by `StateRel` to trjitt's `MainnetBench.scenarioVm` on the
 same input bytes and r2, for the program a `RuntimeCertificate` certifies,
 given one serialized input region (no direct mapping) and a heap of at
 least 32 KiB (the runtime's minimum).
+
+The statement is the same for both versions the certificate admits. r10 is
+`0x200001000`, the top of the first frame, at v0 and at v3 (neither bumps the
+stack frame by hand). The read-only image is trjitt's `rodata` at its ELF
+address inside region 1 at v0, and at address 0, the start of region 0, at
+v3. The stack is the runtime's 256 KiB of zeros, of which trjitt's start
+state shows the first 4096 bytes (a program without internal calls) or 64
+or 128 KiB, the same at both versions; v3 has no frame gaps, which only
+matters once a program makes internal calls.
 -/
 
 namespace SolanaLift.Refine
@@ -45,8 +54,9 @@ theorem zeros_get (n i : Nat) : (Svm.Bytes.zeros n).get! i = 0 := by
   by_cases h : i < n <;> simp [h] <;> rfl
 
 theorem rodataB_window {img : Sbpf.LoadedElf} {l : Svm.Elf.Loaded} (h : rodataB img l = true) :
-    Window { vaddr := img.rodataVaddr, data := img.rodata, writable := false } 0x100000000
-      (img.rodataVaddr.toNat - 0x100000000) (l.image.extract 0 l.rodataSz) := by
+    Window { vaddr := roVaddr img, data := img.rodata, writable := false }
+      (if img.version.lowerRodataVaddr then 0 else 0x100000000)
+      ((roVaddr img).toNat - roBase img) (l.image.extract 0 l.rodataSz) := by
   simp only [rodataB, Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true, List.mem_range,
     beq_iff_eq] at h
   obtain ⟨⟨⟨⟨h1, h2⟩, h3⟩, h4⟩, h5⟩ := h
@@ -55,16 +65,34 @@ theorem rodataB_window {img : Sbpf.LoadedElf} {l : Svm.Elf.Loaded} (h : rodataB 
   refine ⟨?_, by rw [hsz]; exact h2, by rw [hsz]; exact h4, ?_⟩
   · apply UInt64.toNat_inj.mp
     rw [UInt64.toNat_add]
-    have : (UInt64.ofNat (img.rodataVaddr.toNat - 0x100000000)).toNat =
-        img.rodataVaddr.toNat - 0x100000000 := by simp; omega
-    rw [this]; simp; omega
+    have hk : (UInt64.ofNat ((roVaddr img).toNat - roBase img)).toNat =
+        (roVaddr img).toNat - roBase img := by
+      have := (roVaddr img).toNat_lt; simp; omega
+    rw [hk]
+    have hv := (roVaddr img).toNat_lt
+    unfold roBase at h1 ⊢
+    cases hl : img.version.lowerRodataVaddr
+    · simp only [hl, Bool.false_eq_true, ite_false] at h1 ⊢
+      simp; omega
+    · simp only [ite_true, UInt64.toNat_zero, Nat.zero_add, Nat.sub_zero]
+      exact (Nat.mod_eq_of_lt hv).symm
   · intro i hi
     change i < img.rodata.size at hi
     change img.rodata.get! i = _
     rw [h5 i hi]
     simp only [ByteArray.get!, ByteArray.data_extract, Array.getElem!_eq_getD,
       Array.getD_eq_getD_getElem?, Array.getElem?_extract]
-    simp [show img.rodataVaddr.toNat - 0x100000000 + i < min l.rodataSz l.image.size by omega]
+    simp [show (roVaddr img).toNat - roBase img + i < min l.rodataSz l.image.size by omega]
+
+/-- The versions the certificate admits start r10 at the top of the first frame
+    in both models. -/
+theorem bump_version {v : Sbpf.Version} (h : v.manualStackFrameBump = false) :
+    (version v).manualStackFrameBump = false := by
+  cases v <;> first | rfl | cases h
+
+theorem lowerRodata_version (v : Sbpf.Version) :
+    (version v).lowerRodataVaddr = v.lowerRodataVaddr := by
+  cases v <;> rfl
 
 /-- **The runtime's initial state is trjitt's scenario state.** -/
 theorem start_rel {f : Svm.FeatureSet} {elf : ByteArray} (rc : RuntimeCertificate f elf)
@@ -79,14 +107,16 @@ theorem start_rel {f : Svm.FeatureSet} {elf : ByteArray} (rc : RuntimeCertificat
           heap := Svm.Bytes.zeros heapSize, input := #[r], resizeDelta := resize } r2) := by
   have hp := rc.progRel
   have hv := rc.version
-  have hpv : rc.prog.version = .v0 :=
-    (Decompile.decoded_config _ rc.verified).1.version.trans hv
-  have hsv : (rc.loaded.toProgram f).version = .v0 := by rw [hp.version, hpv]; rfl
+  have hpv : rc.prog.version = rc.image.version :=
+    (Decompile.decoded_config _ rc.verified).1.version
+  have hsv : (rc.loaded.toProgram f).version = version rc.image.version := by rw [hp.version, hpv]
+  have hsb : (rc.loaded.toProgram f).version.manualStackFrameBump = false := by
+    rw [hsv]; exact bump_version hv
   refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
   · simp [MainnetBench.scenarioVm]
   · rintro ⟨q, hq16⟩ hq
     simp only at hq
-    simp only [MainnetBench.scenarioVm, Svm.Program.initState, Svm.Machine.getReg, hv, hsv]
+    simp only [MainnetBench.scenarioVm, Svm.Program.initState, Svm.Machine.getReg, hv, hsb]
     have : q = 0 ∨ q = 1 ∨ q = 2 ∨ q = 3 ∨ q = 4 ∨ q = 5 ∨ q = 6 ∨ q = 7 ∨ q = 8 ∨ q = 9 ∨
       q = 10 := by omega
     rcases this with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;>
@@ -95,8 +125,8 @@ theorem start_rel {f : Svm.FeatureSet} {elf : ByteArray} (rc : RuntimeCertificat
   · simpa [Svm.Program.initState] using hcu
   · rfl
   · simp [MainnetBench.scenarioVm, Svm.Program.initState, FramesRel]
-  · have hlow : (rc.loaded.toProgram f).memCfg.lowerRodata = false := by
-      simp [Svm.Program.memCfg, hsv, Svm.SbpfVersion.lowerRodataVaddr, Svm.SbpfVersion.geV3]
+  · have hlow : (rc.loaded.toProgram f).memCfg.lowerRodata = rc.image.version.lowerRodataVaddr := by
+      simp only [Svm.Program.memCfg, hsv, lowerRodata_version]
     have hstk : ∀ n : Nat, n ≤ Svm.stackMax →
         Window { vaddr := 0x200000000, data := Sbpf.zeroByteArray n, writable := true }
           Svm.stackRegionStart 0 (Svm.Bytes.zeros Svm.stackMax) := fun n hn =>
@@ -106,8 +136,7 @@ theorem start_rel {f : Svm.FeatureSet} {elf : ByteArray} (rc : RuntimeCertificat
         by simp only [Svm.Bytes.zeros, Svm.Bytes.size_mk, Array.size_replicate, Svm.stackMax]; omega,
         fun i _ => by rw [zeroByteArray_get, zeros_get]⟩
     refine ⟨rfl, ?_, ?_, rfl, ?_, ?_, rfl, ?_, rfl, hb⟩
-    · simp only [MainnetBench.scenarioVm, Svm.Program.initState, hlow, hv,
-        Sbpf.Version.lowerRodataVaddr, Bool.false_eq_true, if_false]
+    · simp only [MainnetBench.scenarioVm, Svm.Program.initState, hlow]
       exact ⟨_, rodataB_window rc.rodata⟩
     · simp only [MainnetBench.scenarioVm, Svm.Program.initState]
       apply hstk
