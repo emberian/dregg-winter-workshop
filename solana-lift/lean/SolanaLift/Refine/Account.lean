@@ -142,7 +142,7 @@ theorem transfer_effect {s x tt : List Word} (rel : Relation transferStep ports 
     (prog : t.programKey? instr = some pk)
     (call : TransferCall t instr k₀ k₁ k₂ a₀ a₁ a₂ (view s x) n)
     (src : AccountWords k₀ a₀ (view s x) srcW) (dst : AccountWords k₁ a₁ (view s x) dstW)
-    (rules : TransferRules t instr pk a₀ a₁ a₂) (cu : Nat) (hcu : cu < 2 ^ 63)
+    (rules : TransferRules t instr pk a₂) (cu : Nat) (hcu : cu < 2 ^ 63)
     (heap : 32768 ≤ env.heapSize) (heapMax : env.heapSize ≤ Svm.heapMax)
     (budget : Svm.heapCost env.heapSize + 76 ≤ cu) :
     ∃ d₀ d₁,

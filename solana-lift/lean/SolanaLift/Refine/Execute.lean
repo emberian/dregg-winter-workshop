@@ -1,6 +1,7 @@
 import SolanaLift.Refine.Return
 import SolanaLift.Refine.NoSyscalls
 import SolanaLift.Refine.Leaf
+import SolanaLift.Accounts
 import Svm.Spec.Runtime.Executor
 
 /-!
@@ -121,21 +122,70 @@ theorem AccountWords.of_buffer {b : ByteArray} {h : Nat} {k : Svm.Pubkey} {a : S
 /-! ## What the read-back needs beyond the layout -/
 
 /-- The account rules the read-back applies to an owner `Transfer`: source
-    and destination are writable and owned by the invoked program, the
-    transaction's data-growth total is within its limit, and the authority's
-    lamports fit a word.
+    and destination are writable, the invoked program is the SPL Token
+    program (the circuit's rows fix both accounts' owners to its id, so the
+    program owns them: `owner_of_relation`), the transaction's data-growth
+    total is within its limit, and the authority's lamports fit a word.
 
-    Discharged by: the transaction (writable flags), the token rows of the
-    circuit, which fix both owners to the SPL Token program id, the runtime's
-    growth accounting, and the bank's account invariants. -/
+    Discharged by: the transaction (writable flags, program id), the
+    runtime's growth accounting, and the bank's account invariants. -/
 structure TransferRules (t : Svm.TxnCtx) (instr : Svm.InstrInfo) (pk : Svm.Pubkey)
-    (a₀ a₁ a₂ : Svm.Account) : Prop where
+    (a₂ : Svm.Account) : Prop where
   writable₀ : (instr.accounts.getD 0 default).isWritable = true
   writable₁ : (instr.accounts.getD 1 default).isWritable = true
-  owner₀ : a₀.owner = pk
-  owner₁ : a₁.owner = pk
+  program : pk = Svm.Pubkey.tokenProgram
   growth : t.resizeDelta ≤ Svm.maxAccountDataAllocsPerTxn
   authLamports : a₂.lamports < 2 ^ 64
+
+/-- Addresses whose four words agree are equal. -/
+theorem pubkey_of_words {a b : Svm.Pubkey}
+    (h : ∀ i, i < 4 → readU64LE a.bytes (8 * i) = readU64LE b.bytes (8 * i)) : a = b := by
+  have bytes : ∀ j, j < 32 → a.bytes.get! j = b.bytes.get! j := by
+    intro j hj
+    have e := h (j / 8) (by omega)
+    have ja := byte_of_read a.bytes (8 * (j / 8)) (j % 8) (Nat.mod_lt _ (by decide))
+    have jb := byte_of_read b.bytes (8 * (j / 8)) (j % 8) (Nat.mod_lt _ (by decide))
+    rw [show 8 * (j / 8) + j % 8 = j by omega] at ja jb
+    rw [← ja, ← jb, e]
+  have data : a.bytes = b.bytes := by
+    apply ByteArray.ext
+    apply Array.ext_getElem?
+    intro j
+    have sa : a.bytes.data.size = 32 := a.size_eq
+    have sb : b.bytes.data.size = 32 := b.size_eq
+    by_cases hj : j < 32
+    · have e := bytes j hj
+      rw [get!_eq_getElem?, get!_eq_getElem?, Array.getElem?_eq_getElem (by omega),
+        Array.getElem?_eq_getElem (by omega)] at e
+      rw [Array.getElem?_eq_getElem (by omega), Array.getElem?_eq_getElem (by omega)]
+      exact congrArg some e
+    · rw [Array.getElem?_eq_none (by omega), Array.getElem?_eq_none (by omega)]
+  cases a; cases b; simp_all
+
+set_option maxRecDepth 48000 in
+/-- The circuit's program words are the runtime's SPL Token program id. -/
+theorem programWord_token : ∀ i, i < 4 →
+    programWord i = (readU64LE Svm.Pubkey.tokenProgram.bytes (8 * i)).toBitVec := by
+  decide
+
+/-- **The program owns both accounts.** In a step of the registered relation,
+    the accounts whose images the source and destination words are have the
+    SPL Token program as owner. -/
+theorem owner_of_relation {s x t : List Word} (rel : Relation transferStep ports s x t)
+    {k₀ k₁ : Svm.Pubkey} {a₀ a₁ : Svm.Account} (src : AccountWords k₀ a₀ (view s x) srcW)
+    (dst : AccountWords k₁ a₁ (view s x) dstW) :
+    a₀.owner = Svm.Pubkey.tokenProgram ∧ a₁.owner = Svm.Pubkey.tokenProgram := by
+  constructor
+  · apply pubkey_of_words
+    intro i hi
+    apply UInt64.eq_of_toBitVec_eq
+    rw [src.owner i hi, ← programWord_token i hi, ← (relation_program rel i hi).1]
+    rfl
+  · apply pubkey_of_words
+    intro i hi
+    apply UInt64.eq_of_toBitVec_eq
+    rw [dst.owner i hi, ← programWord_token i hi, ← (relation_program rel i hi).2]
+    rfl
 
 /-- The transaction after the transfer: the data of the source and of the
     destination replaced. -/
@@ -165,7 +215,8 @@ theorem transfer_deserialize (cfg : Svm.SerializeCfg) (hc : cfg.vasAdjust = fals
     {instr : Svm.InstrInfo} {pk k₀ k₁ k₂ : Svm.Pubkey} {a₀ a₁ a₂ : Svm.Account} {w : Nat → Word}
     {n : UInt64} (prog : t.programKey? instr = some pk)
     (call : TransferCall t instr k₀ k₁ k₂ a₀ a₁ a₂ w n) (src : AccountWords k₀ a₀ w srcW)
-    (dst : AccountWords k₁ a₁ w dstW) (rules : TransferRules t instr pk a₀ a₁ a₂) {b : ByteArray}
+    (dst : AccountWords k₁ a₁ w dstW) (rules : TransferRules t instr pk a₂) (owner₀ : a₀.owner = pk)
+    (owner₁ : a₁.owner = pk) {b : ByteArray}
     (R₀ : RecordAt b 8 (instr.accounts.getD 0 default).isSigner k₀ a₀)
     (R₁ : RecordAt b 10512 (instr.accounts.getD 1 default).isSigner k₁ a₁)
     (R₂ : RecordAt b 21016 (instr.accounts.getD 2 default).isSigner k₂ a₂) (y z : UInt64) :
@@ -203,7 +254,7 @@ theorem transfer_deserialize (cfg : Svm.SerializeCfg) (hc : cfg.vasAdjust = fals
     rw [setAccount_get _ acc₁, ite_eq_right ne₁₂]; exact acc₂'
   have step₀ := abiV1Step_data cfg hc instr #[165, 165, a₂.data.size] b' 0 8 #[] t _ a₀ ia₀
     call.acc₀ (by simp) (by rw [src.size]; rfl) l₀ n₀ (by rw [src.size]; exact big) f₀ o₀
-    (.inl (canResize_ok ia₀ call.acc₀ prog rules.writable₀ rules.owner₀
+    (.inl (canResize_ok ia₀ call.acc₀ prog rules.writable₀ owner₀
       (by rw [src.size]; exact big) rules.growth))
   rw [src.size, show 8 + Svm.AlignedRecord.dataOff + (Svm.maxPermittedDataIncrease + 165 +
     (Svm.Bytes.alignUp 165 Svm.bpfAlignOfU128 - 165)) + Svm.AlignedRecord.rentEpochSize = 10512
@@ -212,7 +263,7 @@ theorem transfer_deserialize (cfg : Svm.SerializeCfg) (hc : cfg.vasAdjust = fals
     (#[].push (instr.accounts.getD 0 default).indexInTxn) t₁ _ a₁ ia₁ acc₁
     (contains_one _ _ ne₀₁) (by rw [dst.size]; rfl) l₁ n₁
     (by rw [dst.size]; exact big) f₁ o₁
-    (.inl (canResize_ok (t := t₁) ia₁ acc₁ prog rules.writable₁ rules.owner₁
+    (.inl (canResize_ok (t := t₁) ia₁ acc₁ prog rules.writable₁ owner₁
       (by rw [dst.size]; exact big) rules.growth))
   rw [dst.size, show 10512 + Svm.AlignedRecord.dataOff + (Svm.maxPermittedDataIncrease + 165 +
     (Svm.Bytes.alignUp 165 Svm.bpfAlignOfU128 - 165)) + Svm.AlignedRecord.rentEpochSize = 21016
@@ -273,7 +324,7 @@ theorem transfer_bpfExecute {s x tt : List Word} (rel : Relation transferStep po
     (prog : t.programKey? instr = some pk)
     (call : TransferCall t instr k₀ k₁ k₂ a₀ a₁ a₂ (view s x) n)
     (src : AccountWords k₀ a₀ (view s x) srcW) (dst : AccountWords k₁ a₁ (view s x) dstW)
-    (rules : TransferRules t instr pk a₀ a₁ a₂) (cu : Nat) (hcu : cu < 2 ^ 63)
+    (rules : TransferRules t instr pk a₂) (cu : Nat) (hcu : cu < 2 ^ 63)
     (heap : 32768 ≤ env.heapSize) (heapMax : env.heapSize ≤ Svm.heapMax)
     (budget : Svm.heapCost env.heapSize + 76 ≤ cu) :
     ∃ d₀ d₁,
@@ -321,8 +372,10 @@ theorem transfer_bpfExecute {s x tt : List Word} (rel : Relation transferStep po
     simp only [Svm.Serialized.bufferAfter, regions, hin, wholeRegion]
     simp
     rw [copySlice_full _ _ size, hbuf]
+  obtain ⟨owner₀, owner₁⟩ := owner_of_relation rel src dst
   have des := transfer_deserialize (Svm.SerializeCfg.ofFeatures env.features) hvas prog call src dst
-    rules R₀ R₁ R₂ (U (view tt x 9)) (U (view tt x 40))
+    rules (owner₀.trans rules.program.symm) (owner₁.trans rules.program.symm) R₀ R₁ R₂
+    (U (view tt x 9)) (U (view tt x 40))
   have post' : SolanaLift.Transfer.Serialized n
       (write64 (write64 sr.buffer 160 (U (view tt x 9))) 10664 (U (view tt x 40))) (view tt x) srcW
       dstW := stores ▸ post
