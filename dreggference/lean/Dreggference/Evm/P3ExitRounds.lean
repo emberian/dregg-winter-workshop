@@ -1,5 +1,6 @@
 -- SPDX-License-Identifier: Apache-2.0 OR MIT
 import Dreggference.Evm.P3ExitDummy
+import Dreggference.Evm.P3MaskClosed
 
 /-!
 # The ExitP regular rounds in closed form
@@ -17,6 +18,9 @@ The round gates of the ports below 22 sit in whole 32-word cells:
 Both hold for every statement and point; nothing about the concrete graph is
 assumed. `regularConst` and `regularMatrix` are the round gates outside the
 two dummy ports, which the extra kernel covers (`P3ExitDummy`).
+`exit_close_closed` assembles the closing values: the regular rounds' closed
+forms, the kernel's and the ordinary tape's registers, and the masks' closed
+form (`P3MaskClosed.exitMaskMatrix_closed`).
 -/
 namespace Dreggference.Evm.P3ExitTape
 set_option autoImplicit false
@@ -226,13 +230,15 @@ theorem regularMatrix_closed (two : ∀ x : R, add x x = zero) (pub : List (BitV
         · exact f.2.2 x hx
       simpa [hv] using this) g
 
-/-- **The ExitP closing values with the round gates in closed form.** For the
-ExitP program of a statement, in every integral domain of characteristic
-two, the constant the verifier's last check uses is the regular rounds'
-closed form, plus the extra kernel's register `offset`, plus the ordinary
-tape's constant register; the extension of the weights at the logical point
-is the regular rounds' closed form, plus the kernel's register `linearAt`,
-plus the ordinary tape's matrix register, plus the masks' part. `reg` is
+/-- **The ExitP closing values in closed form.** For the ExitP program of a
+statement, in every integral domain of characteristic two, the constant the
+verifier's last check uses is the regular rounds' closed form, plus the extra
+kernel's register `offset`, plus the ordinary tape's constant register; the
+extension of the weights at the logical point is the regular rounds' closed
+form, plus the kernel's register `linearAt`, plus the ordinary tape's matrix
+register, plus the masks' closed form (`P3MaskClosed.maskClosed`, 20 rounds,
+masks from word 15872). What the closing check still needs is that each
+evaluator computes these closed forms and runs the two tapes. `reg` is
 evaluated by `kernelTight` on every build. -/
 theorem exit_close_closed (two : ∀ x : R, add x x = zero) (reg : regular = true)
     (basis : Nat → R) (u v : List R) (g e s : R) (pub : List (BitVec 64)) (hu : u.length = 20)
@@ -246,8 +252,9 @@ theorem exit_close_closed (two : ∀ x : R, add x x = zero) (reg : regular = tru
               ((v.drop 6).take 5) (v.drop 11) g)
             (den kernelInputs kernelOps (kernelRegs u v g) kernel.linearAt))
           (den exitp.inputCount (program exitp).ops (exitInputs u v g pub) (program exitp).matrix))
-          (exitMaskMatrix basis u g e v) := by
-  rw [← regularConst_closed two pub u g hu, ← regularMatrix_closed two pub u v g hu hv]
+          (P3MaskClosed.maskClosed basis maskAt 20 u g e (v.take 6) (v.drop 6)) := by
+  rw [← regularConst_closed two pub u g hu, ← regularMatrix_closed two pub u v g hu hv,
+    ← P3MaskClosed.exitMaskMatrix_closed two basis u v g e hu hv]
   exact exit_close_kernel two reg basis u v g e s pub hu hv
 
 end Dreggference.Evm.P3ExitTape
