@@ -440,7 +440,64 @@ theorem rows_eq (t5 : Tok env) (lam : UInt64) (qlam : F) (V : UInt64) (hlam : la
     (by simp [Dsig.Verifier.ArxCLag.lagList_length]; omega)]
 
 
-#assert_std_axioms rows_eq head_eq qlam_eq eqTerm_eq eqPoints_snoc eqFrom_eq eqVec_eq top_eq getD_flatMap pins_eq draws_eq recvs_eq loop_inv cubicRounds_eq pointOf_eq
+/-! ## The rounds as the node-value and the coefficient sum-check -/
+
+variable (env) in
+/-- The messages of a run of rounds as a strategy over the rounds' own challenges: after the
+challenges `B` drawn before the run and `pref` of the run's own, the first `K` values of message
+`n + pref.length`. -/
+def roundQ (K n : Nat) (B : List F) (pref : List F) : List F :=
+  (List.range K).map fun i => (env.P (B ++ pref) (n + pref.length)).getD i zero
+
+/-- **The compiled rounds run the node-value sum-check**: when the challenges are `B ++ rs ++ R`
+with `d = |B|`, the claims `cl` of the rounds along `rs` are `scRunNodes` of `roundQ`, from
+round `j` on. -/
+theorem cl_scRunNodes (K d n : Nat) (hK : 0 < K) (claim : F) (B rs R : List F) (hB : B.length = d)
+    (hch : env.ch = B ++ rs ++ R) :
+    ∀ j, j ≤ rs.length → scRunNodes env.node (roundQ env K n B) (fun _ => K) (rs.take j)
+      (cl env K d n claim j) (rs.drop j) = some (cl env K d n claim rs.length)
+  | j, hj => by
+    by_cases hlt : j < rs.length
+    · rw [List.drop_eq_getElem_cons hlt]
+      simp only [scRunNodes]
+      have hlen : (roundQ env K n B (rs.take j)).length = K := by simp [roundQ]
+      rw [ite_eq_left ⟨hlen, by omega⟩]
+      have htake : env.ch.take (d + j) = B ++ rs.take j := by
+        rw [hch, ← hB, List.append_assoc, List.take_append, List.take_append_of_le_length (by omega),
+          List.take_of_length_le (by omega), show B.length + j - B.length = j by omega]
+      have hQ : roundQ env K n B (rs.take j) = msgK env K (d + j) (n + j) := by
+        unfold roundQ msgK
+        rw [List.length_take, Nat.min_eq_left (by omega), htake]
+      have hr : rs[j] = env.ch.getD (d + j) zero := by
+        rw [hch, List.append_assoc, ← hB, List.getD_eq_getElem?_getD, List.getElem?_append_right (by omega),
+          show B.length + j - B.length = j by omega, List.getElem?_append_left hlt]
+        simp [hlt]
+      have ih := cl_scRunNodes K d n hK claim B rs R hB hch (j + 1) hlt
+      rw [hQ, hr, show rs.take j ++ [env.ch.getD (d + j) zero] = rs.take (j + 1) by
+        rw [List.take_add_one, List.getElem?_eq_getElem hlt, ← hr]; rfl]
+      exact ih
+    · obtain rfl : j = rs.length := by omega
+      rw [List.drop_length]
+      rfl
+  termination_by j => rs.length - j
+
+
+/-- **The compiled rounds run the coefficient sum-check** `scRun` (of
+`Dsig.Spine.IntMulSound.scRed`, `ArxSkipSound.rowsRed`) against the strategy `coeffStrategy` the
+messages stand for: along `rs` it accepts, ending at the compiled last claim. Hypotheses: the
+nodes are `0`, `1` and distinct (`Field::domain_node`, `ArxSkipSound`'s environment). -/
+theorem cl_scRun [DecidableEq F] (K d n : Nat) (hK : 0 < K) (claim : F) (B rs R : List F) (hB : B.length = d)
+    (hch : env.ch = B ++ rs ++ R) (h0 : env.node 0 = zero) (h1 : env.node 1 = one)
+    (hd : NodesDistinct env.node (K + 1)) :
+    scRun (coeffStrategy env.node (roundQ env K n B) (fun _ => K) claim) (fun _ => K) [] claim rs
+      = some (cl env K d n claim rs.length) := by
+  rw [← scRunNodes_eq_scRun env.node h0 h1 (roundQ env K n B) (fun _ => K) (fun _ => hd) claim rs [] claim rfl]
+  have h := cl_scRunNodes K d n hK claim B rs R hB hch 0 (Nat.zero_le _)
+  simp only [List.take_zero, List.drop_zero] at h
+  exact h
+
+
+#assert_std_axioms cl_scRun cl_scRunNodes rows_eq head_eq qlam_eq eqTerm_eq eqPoints_snoc eqFrom_eq eqVec_eq top_eq getD_flatMap pins_eq draws_eq recvs_eq loop_inv cubicRounds_eq pointOf_eq
   pow_eq onePlus_eq
 
 end Dsig.Verifier.ArxCRun
