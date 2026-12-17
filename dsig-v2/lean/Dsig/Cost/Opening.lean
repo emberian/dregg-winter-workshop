@@ -101,9 +101,11 @@ def canopyDepth (o : Opening) (h : Nat) : Nat :=
 /-- The itemized bytes at given per-stage counts, over any arithmetic `α` with `c : Nat → α`.
 Stage `0` sends `2^f_0` base symbols a fiber (less five under the reduced wire); stage `i > 0` sends
 `2^f_i` extension symbols a fiber less one for each fiber of stage `i - 1`, which the verifier
-folds. The canopy encoding adds a length word and `2^c` digests a stage. -/
+folds. The canopy encoding adds a length word and `2^c` digests a stage. Extension symbols are
+`ext` bytes (`extBytes`, the deployed `GF(2^320)`, unless named). -/
 def bytesWith {α} [Add α] [Mul α] [Sub α] (c : Nat → α) (o : Opening) (claims : Nat)
-    (opened : List (Opened α)) (digest : Nat := o.row.target.digestBytes) : Bytes α :=
+    (opened : List (Opened α)) (digest : Nat := o.row.target.digestBytes) (ext : Nat := extBytes) :
+    Bytes α :=
   let stages := o.stages
   let folds := o.row.folds
   let fiberBytes : List α :=
@@ -115,7 +117,7 @@ def bytesWith {α} [Add α] [Mul α] [Sub α] (c : Nat → α) (o : Opening) (cl
         | .full => fi * c (2 ^ k * baseBytes)
         | .reduced => fi * c ((2 ^ k - reducedSymbols) * baseBytes)
       else
-        (fi * c (2 ^ k) - (opened.getD (i - 1) ⟨c 0, c 0⟩).fibers) * c extBytes
+        (fi * c (2 ^ k) - (opened.getD (i - 1) ⟨c 0, c 0⟩).fibers) * c ext
   let canopyWords := match o.encoding with
     | .merged => 0
     | .canopy => stages
@@ -123,10 +125,10 @@ def bytesWith {α} [Add α] [Mul α] [Sub α] (c : Nat → α) (o : Opening) (cl
     | .merged => o.stageLeafBits.map fun _ => 0
     | .canopy => o.stageLeafBits.map fun h => 2 ^ o.canopyDepth h * digest
   { framing := c (countBytes * (7 + 3 * stages + canopyWords))
-    laneEvals := c (claims * 64 * extBytes)
-    sumcheck := c ((2 * o.wordVars + 2 * o.totalFolds) * extBytes)
+    laneEvals := c (claims * 64 * ext)
+    sumcheck := c ((2 * o.wordVars + 2 * o.totalFolds) * ext)
     innerRoots := c ((stages - 1) * digest)
-    finalCoeffs := c ((2 ^ o.row.finalVars + 1) * extBytes)
+    finalCoeffs := c ((2 ^ o.row.finalVars + 1) * ext)
     fibers := fiberBytes
     siblings := (List.range stages).map fun i =>
       (opened.getD i ⟨c 0, c 0⟩).siblings * c digest + c (canopyBytes.getD i 0)
@@ -219,10 +221,11 @@ def Opening.expectedOpened (o : Opening) : List (Opened Float) :=
 
 /-- The expected bytes of a proof of `claims` claims: what the plan table minimizes
 (`Dsig.Cost.PlanTable`), at the target's digest width (`Target.digestBytes`) unless `digest` names
-another (the 32-, 40- and 48-byte columns of `cost-model profile`). -/
-def Opening.expectedBytes (o : Opening) (claims : Nat) (digest : Nat := o.row.target.digestBytes) :
-    Bytes Float :=
-  o.bytesWith Nat.toFloat claims o.expectedOpened digest
+another (the 32-, 40- and 48-byte columns of `cost-model profile`), and at the challenge field's
+`ext` bytes a symbol (`40` for `GF(2^320)`; `Dsig.Cost.FieldWidth` prices `24` and `32`). -/
+def Opening.expectedBytes (o : Opening) (claims : Nat) (digest : Nat := o.row.target.digestBytes)
+    (ext : Nat := extBytes) : Bytes Float :=
+  o.bytesWith Nat.toFloat claims o.expectedOpened digest ext
 
 /-! ## The hiding plan's layout -/
 
