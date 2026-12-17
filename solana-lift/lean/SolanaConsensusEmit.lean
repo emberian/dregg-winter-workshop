@@ -12,8 +12,9 @@ of the funded order's outcome marker (the first new image of 174 bytes), the ban
 Join program with a close of the bank, the fold's Step program, and the light fold script (two
 changes of the bank, `SolanaLift.Consensus.Fold`). With `bank` it writes instead what the ignored
 tests read from a directory: `BankStep.stepCircuit` of the bank's whole change table, and the
-lattice term of its largest new image. With `fold` it writes `solana_fold.script`, the fold of the
-named consecutive banks (default `rollback.json fill.json`) into one chain. `Emit` documents the
+lattice term of its largest new image. With `fold` it writes `solana_fold_<k>.script`, the fold
+of the `k` named consecutive banks (default `rollback.json fill.json`) into one chain. `Emit`
+documents the
 vector format, `Fold` the script.
 -/
 

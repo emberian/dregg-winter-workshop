@@ -39,25 +39,8 @@ const BANK_SLCL: &[u8] = include_bytes!("../descriptors/solana_bank_hash.slcl");
 const BANK_VEC: &[u8] = include_bytes!("../descriptors/solana_bank_hash.vec");
 const CONTEXT: &[u8] = b"panzk-zkvm/tests/solana_lattice_term";
 
-/// The words a vector places and its trailer (`SolanaLift.Consensus.Emit`, "Vector format"):
-/// little-endian `u64`s, runs of `count, first word, count values` until a zero count.
-fn placed(bytes: &[u8]) -> (Vec<usize>, Vec<u64>, &[u8]) {
-    let word = |at: usize| u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap());
-    let (mut index, mut values, mut at) = (Vec::new(), Vec::new(), 0);
-    loop {
-        let count = word(at) as usize;
-        at += 8;
-        if count == 0 {
-            return (index, values, &bytes[at..]);
-        }
-        let first = word(at) as usize;
-        for k in 0..count {
-            index.push(first + k);
-            values.push(word(at + 8 + 8 * k));
-        }
-        at += 8 + 8 * count;
-    }
-}
+mod solana_vector;
+use solana_vector::placed;
 
 /// The witness of `circuit` from the words `index` holding `values`. No AND row defines a
 /// compression's output words, so the row solver takes them as inputs: a first pass with them at
