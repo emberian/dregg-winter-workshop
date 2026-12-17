@@ -1830,3 +1830,342 @@ theorem clz_core {v v4 v3 v2 v1 v0 vf : Nat} (hv : v < 2 ^ 64) (h4 : v4 = stepNa
       · rw [← hvf]; exact i0 hne
       · rw [← hvf]; exact l0
 
+
+theorem allOnes_mod {i : Nat} (hi : i ≤ 64) : (2 ^ 64 - 1) % 2 ^ i = 2 ^ i - 1 := by
+  apply Nat.eq_of_testBit_eq; intro j
+  rw [Nat.testBit_mod_two_pow, Nat.testBit_two_pow_sub_one, Nat.testBit_two_pow_sub_one]
+  by_cases h : j < i
+  · simp [h, show j < 64 by omega]
+  · simp [h]
+
+/-- `nz · 2 ^ k` from the carry word `c` of a stage whose tested field is at most `64 - k` bits
+wide: bits `63 - k .. 63` of `c` all hold `nz`. No rows. -/
+def flagLin (c k : Nat) : SlabLin :=
+  if k = 0 then SlabLin.shift c (shrOp 63)
+  else (SlabLin.shift c (shrOp (63 - k))).xor (SlabLin.shift c (shrOp (64 - k)))
+
+/-- Stage `k` of the leading-zero search on the shiftable word `t`: one carry row testing the top
+`2 ^ k` bits, one multiplexer row choosing `t` or `t <<< 2 ^ k`. Returns the next word and the
+flag `nz · 2 ^ k` (`nz`: the top bits are not all zero). -/
+def clzStepW (k : Nat) (t : SlabLin) : SlabM (SlabLin × SlabLin) := do
+  let c ← allocPrivWord
+  emitRow (carryRow (shOp (shrOp (64 - 2 ^ k)) t) (SlabLin.const (BitVec.allOnes 64)) SlabLin.zero
+    c.idx)
+  let t' ← mux1W (SlabLin.shift c.idx (sarOp 63)) t (shOp (shlOp (2 ^ k)) t)
+  pure (t', flagLin c.idx k)
+
+@[simp] theorem clzStepW_pubIoRev (k : Nat) (t : SlabLin) (s : SlabSt) :
+    ((clzStepW k t).run s).2.pubIoRev = s.pubIoRev := rfl
+
+theorem clzStepW_sound (w : Nat → BitVec 64) {k : Nat} (hk : 2 ^ k + k < 64) {t : SlabLin}
+    (ht : Shiftable t) :
+    SlabSound w (clzStepW k t) (fun r => Shiftable r.1 ∧
+      (r.1.eval w).toNat = stepNat k (t.eval w).toNat ∧
+      ∀ j, (r.2.eval w).getLsbD j =
+        (decide (j = k) && decide (2 ^ (64 - 2 ^ k) ≤ (t.eval w).toNat))) := by
+  unfold clzStepW
+  apply (allocPrivWord_sound w).step; intro c _
+  apply (emitRow_sound w _).step; intro _ hrow
+  simp only [carryRow, SlabAndRow.Sat, eval_xor, eval_word, eval_sl1] at hrow
+  have hcb := carry_bits (by rw [eval_zero]; exact zero_bits) hrow
+  have hs1 : 1 ≤ 2 ^ k := Nat.one_le_two_pow
+  have htv := (t.eval w).isLt
+  generalize hv : (t.eval w).toNat = v at htv
+  have hy : ((shOp (shrOp (64 - 2 ^ k)) t).eval w).toNat = v / 2 ^ (64 - 2 ^ k) := by
+    rw [eval_shOp _ _ ht, shrOp, eval_srl _ _ (by rw [uint8_ofNat_toNat (by omega)]; omega),
+      uint8_ofNat_toNat (by omega), BitVec.toNat_ushiftRight, Nat.shiftRight_eq_div_pow, hv]
+  have hylt : v / 2 ^ (64 - 2 ^ k) < 2 ^ (2 ^ k) := by
+    apply Nat.div_lt_of_lt_mul
+    rw [← Nat.pow_add, show 64 - 2 ^ k + 2 ^ k = 64 by omega]; exact htv
+  have hcj : ∀ j, 2 ^ k ≤ j + 1 → (w c.idx).getLsbD j =
+      (decide (j < 64) && decide (2 ^ (64 - 2 ^ k) ≤ v)) := by
+    intro j hj
+    by_cases hj64 : j < 64
+    · rw [hcb j hj64, BitVec.carry, hy, eval_const, BitVec.toNat_allOnes, allOnes_mod (by omega),
+        eval_zero]
+      have hpow : 2 ^ (2 ^ k) ≤ 2 ^ (j + 1) := Nat.pow_le_pow_right (by decide) hj
+      rw [Nat.mod_eq_of_lt (by omega)]
+      have hp := Nat.two_pow_pos (j + 1)
+      have key := Nat.le_div_iff_mul_le (x := 1) (y := v) (Nat.two_pow_pos (64 - 2 ^ k))
+      rw [Nat.one_mul] at key
+      simp only [BitVec.getLsbD_zero, Bool.toNat_false, Nat.add_zero, ge_iff_le, hj64,
+        decide_true, Bool.true_and]
+      apply decide_eq_decide.mpr
+      constructor
+      · intro h; exact key.1 (by omega)
+      · intro h; have := key.2 h; omega
+    · rw [BitVec.getLsbD_of_ge _ _ (by omega)]; simp [hj64]
+  have hmask : (SlabLin.shift c.idx (sarOp 63)).eval w =
+      if decide (2 ^ (64 - 2 ^ k) ≤ v) then BitVec.allOnes 64 else 0#64 := by
+    rw [eval_shift, sarOp63_eval, hcj 63 (by omega)]; rfl
+  apply (mux1W_sound w (mask_cases hmask) _ _).step; intro t' ⟨ht', he⟩
+  apply SlabSound.pure
+  refine ⟨ht', ?_, ?_⟩
+  · rw [he]; simp only [hmask, ite_mask_eq]; rw [stepNat]
+    by_cases hnz : 2 ^ (64 - 2 ^ k) ≤ v
+    · simp [hnz, hv]
+    · simp only [hnz, decide_false, Bool.false_eq_true, ite_false]
+      rw [eval_shOp _ _ ht, shlOp, eval_sll _ _ (by rw [uint8_ofNat_toNat (by omega)]; omega),
+        uint8_ofNat_toNat (by omega), BitVec.toNat_shiftLeft, Nat.shiftLeft_eq, hv]
+      apply Nat.mod_eq_of_lt
+      have : v * 2 ^ (2 ^ k) < 2 ^ (64 - 2 ^ k) * 2 ^ (2 ^ k) :=
+        Nat.mul_lt_mul_of_pos_right (by omega) (Nat.two_pow_pos _)
+      rwa [← Nat.pow_add, show 64 - 2 ^ k + 2 ^ k = 64 by omega] at this
+  · intro j
+    unfold flagLin
+    split
+    · rename_i hk0
+      subst hk0
+      rw [eval_shift, bit_shrOp (by decide)]
+      by_cases hj : j = 0
+      · subst hj; rw [hcj 63 (by omega)]; simp
+      · rw [BitVec.getLsbD_of_ge _ _ (by omega)]; simp [hj]
+    · rename_i hk0
+      rw [eval_xor, BitVec.getLsbD_xor, eval_shift, eval_shift, bit_shrOp (by omega),
+        bit_shrOp (by omega)]
+      by_cases hjk : j < k
+      · rw [hcj _ (by omega), hcj _ (by omega)]
+        simp [show 63 - k + j < 64 by omega, show 64 - k + j < 64 by omega, show j ≠ k by omega]
+      · by_cases hjk' : j = k
+        · subst hjk'
+          rw [hcj _ (by omega), BitVec.getLsbD_of_ge _ _ (by omega)]
+          simp [show 63 - j + j < 64 by omega]
+        · rw [BitVec.getLsbD_of_ge _ _ (by omega), BitVec.getLsbD_of_ge _ _ (by omega)]
+          simp [hjk']
+
+/-- Little-endian bits as a number. -/
+def bitsNat : List Bool → Nat
+  | [] => 0
+  | b :: bs => b.toNat + 2 * bitsNat bs
+
+theorem testBit_bitsNat : ∀ (bs : List Bool) (j : Nat), (bitsNat bs).testBit j = bs.getD j false
+  | [], j => by simp [bitsNat]
+  | b :: bs, 0 => by
+    simp only [bitsNat, Nat.testBit_zero, List.getD_cons_zero]
+    cases b <;> simp <;> omega
+  | b :: bs, j + 1 => by
+    rw [bitsNat, Nat.testBit_succ, List.getD_cons_succ, ← testBit_bitsNat bs j]
+    congr 1
+    cases b <;> simp <;> omega
+
+theorem bitsNat_lt : ∀ bs : List Bool, bitsNat bs < 2 ^ bs.length
+  | [] => by simp [bitsNat]
+  | b :: bs => by
+    have := bitsNat_lt bs
+    have := Bool.toNat_le b
+    simp only [bitsNat, List.length_cons, Nat.pow_succ]
+    omega
+
+/-- The leading zeros of four limbs, top limb `a` first, as Jaune counts them limb by limb. -/
+def clzNat (a b c d : Nat) : Nat :=
+  if a ≠ 0 then lz64 a else if b ≠ 0 then 64 + lz64 b else if c ≠ 0 then 128 + lz64 c
+  else 192 + lz64 d
+
+theorem bv_eq_zero_iff (x : BitVec 64) : x = 0#64 ↔ x.toNat = 0 := by
+  rw [BitVec.toNat_eq]; rfl
+
+/-- The leading zeros of four limbs (`256` for zero), as one limb. One OR row and one carry row
+test the top two limbs, two multiplexer rows keep them or move the low two up, one carry row and
+one multiplexer row pick the top non-zero limb of those, six stages of two rows search inside the
+word, and three AND rows place the limb-level flags and the count of a zero word: 21 rows. -/
+def clzW (xs : List SlabLin) : SlabM (List SlabLin) := do
+  let o7 ← orLins [xs.getD 3 SlabLin.zero, xs.getD 2 SlabLin.zero]
+  let n7 ← nzMaskW o7
+  let h1 ← mux1W n7 (xs.getD 3 SlabLin.zero) (xs.getD 1 SlabLin.zero)
+  let h0 ← mux1W n7 (xs.getD 2 SlabLin.zero) (xs.getD 0 SlabLin.zero)
+  let n6 ← nzMaskW h1
+  let t ← mux1W n6 h1 h0
+  let s5 ← clzStepW 5 t
+  let s4 ← clzStepW 4 s5.1
+  let s3 ← clzStepW 3 s4.1
+  let s2 ← clzStepW 2 s3.1
+  let s1 ← clzStepW 1 s2.1
+  let s0 ← clzStepW 0 s1.1
+  let g7 ← andConstW n7 (BitVec.ofNat 64 128)
+  let g6 ← andConstW n6 (BitVec.ofNat 64 64)
+  let gf ← andConstW ((shOp (sarOp 63) s0.1).xor (SlabLin.const (BitVec.allOnes 64)))
+    (BitVec.ofNat 64 511)
+  pure [(((((((((SlabLin.const (BitVec.ofNat 64 255)).xor s5.2).xor s4.2).xor s3.2).xor s2.2).xor
+    s1.2).xor s0.2).xor g7).xor g6).xor gf, SlabLin.zero, SlabLin.zero, SlabLin.zero]
+
+@[simp] theorem clzW_pubIoRev (xs : List SlabLin) (s : SlabSt) :
+    ((clzW xs).run s).2.pubIoRev = s.pubIoRev := by
+  simp [clzW]
+
+theorem mask_bit (b : Bool) {j : Nat} (hj : j < 64) :
+    (if b then BitVec.allOnes 64 else 0#64).getLsbD j = b := by
+  cases b
+  · simp
+  · rw [ite_eq_left rfl, BitVec.getLsbD_allOnes, decide_eq_true hj]
+
+theorem bit_ofNat_pow_sub_one (m j : Nat) (hm : m ≤ 64) :
+    (BitVec.ofNat 64 (2 ^ m - 1)).getLsbD j = decide (j < m) := by
+  rw [BitVec.getLsbD_ofNat, Nat.testBit_two_pow_sub_one]
+  by_cases h : j < m
+  · simp [h, show j < 64 by omega]
+  · simp [h]
+
+theorem bit_ofNat_pow (m j : Nat) (hm : m < 64) :
+    (BitVec.ofNat 64 (2 ^ m)).getLsbD j = decide (j = m) := by
+  rw [BitVec.getLsbD_ofNat, Nat.testBit_two_pow]
+  by_cases h : j = m
+  · subst h; simp [hm]
+  · simp [h, Ne.symm h]
+
+theorem bv_toNat_eq_zero (x : BitVec 64) : x.toNat = 0 ↔ x = 0#64 := (bv_eq_zero_iff x).symm
+
+theorem bit_ofNat_small (n j : Nat) (hn : n < 2 ^ 64) :
+    (BitVec.ofNat 64 n).getLsbD j = n.testBit j := by
+  rw [BitVec.getLsbD_ofNat]
+  by_cases hj : j < 64
+  · simp [hj]
+  · simp [hj, testBit_ge_of_lt hn (show 64 ≤ j by omega)]
+
+theorem clzW_sound (w : Nat → BitVec 64) (xs : List SlabLin) :
+    SlabSound w (clzW xs) (fun r => r.length = 4 ∧ linsVal w r =
+      clzNat ((xs.getD 3 SlabLin.zero).eval w).toNat ((xs.getD 2 SlabLin.zero).eval w).toNat
+        ((xs.getD 1 SlabLin.zero).eval w).toNat ((xs.getD 0 SlabLin.zero).eval w).toNat) := by
+  unfold clzW
+  apply (orLins_sound w _).step; intro o7 ho7
+  apply (nzMaskW_sound w o7).step; intro n7 hn7
+  have hn7' : n7.eval w = if !decide (o7.eval w = 0#64) then BitVec.allOnes 64 else 0#64 := by
+    rw [hn7]; by_cases h : o7.eval w = 0#64 <;> simp [h]
+  apply (mux1W_sound w (mask_cases hn7') _ _).step; intro h1 ⟨_, hh1⟩
+  apply (mux1W_sound w (mask_cases hn7') _ _).step; intro h0 ⟨_, hh0⟩
+  apply (nzMaskW_sound w h1).step; intro n6 hn6
+  have hn6' : n6.eval w = if !decide (h1.eval w = 0#64) then BitVec.allOnes 64 else 0#64 := by
+    rw [hn6]; by_cases h : h1.eval w = 0#64 <;> simp [h]
+  apply (mux1W_sound w (mask_cases hn6') _ _).step; intro t ⟨ht, hte⟩
+  apply (clzStepW_sound w (k := 5) (by decide) ht).step; intro s5 ⟨hs5, e5, f5⟩
+  apply (clzStepW_sound w (k := 4) (by decide) hs5).step; intro s4 ⟨hs4, e4, f4⟩
+  apply (clzStepW_sound w (k := 3) (by decide) hs4).step; intro s3 ⟨hs3, e3, f3⟩
+  apply (clzStepW_sound w (k := 2) (by decide) hs3).step; intro s2 ⟨hs2, e2, f2⟩
+  apply (clzStepW_sound w (k := 1) (by decide) hs2).step; intro s1 ⟨hs1, e1, f1⟩
+  apply (clzStepW_sound w (k := 0) (by decide) hs1).step; intro s0 ⟨hs0, e0, f0⟩
+  apply (andConstW_sound w _ _).step; intro g7 hg7
+  apply (andConstW_sound w _ _).step; intro g6 hg6
+  apply (andConstW_sound w _ _).step; intro gf hgf
+  apply SlabSound.pure
+  refine ⟨rfl, ?_⟩
+  rw [linsVal_low]
+  obtain ⟨lf, htop, hz, hcount⟩ := clz_core (t.eval w).isLt e5 e4 e3 e2 e1 e0
+  simp only [Nat.reducePow, Nat.reduceSub] at f5 f4 f3 f2 f1 f0 hcount htop lf
+  -- the top bit of the final word
+  have hsf : (s0.1.eval w).getLsbD 63 = decide (2 ^ 63 ≤ (s0.1.eval w).toNat) := by
+    rw [← BitVec.testBit_toNat]; exact testBit_top (L := 64) (by decide) (s0.1.eval w).isLt
+  -- the limb-level choice
+  simp only [List.mem_cons, List.mem_nil_iff, or_false, forall_eq_or_imp, forall_eq] at ho7
+  generalize hA : (!decide (o7.eval w = 0#64)) = A at hn7'
+  generalize hB : (!decide (h1.eval w = 0#64)) = B at hn6'
+  have hAiff : A = !decide ((xs.getD 3 SlabLin.zero).eval w = 0#64 ∧
+      (xs.getD 2 SlabLin.zero).eval w = 0#64) := by
+    rw [← hA]; congr 1; exact decide_eq_decide.mpr ho7
+  have hh1' : h1.eval w = if A then (xs.getD 3 SlabLin.zero).eval w
+      else (xs.getD 1 SlabLin.zero).eval w := by rw [hh1]; simp only [hn7', ite_mask_eq]
+  have hh0' : h0.eval w = if A then (xs.getD 2 SlabLin.zero).eval w
+      else (xs.getD 0 SlabLin.zero).eval w := by rw [hh0]; simp only [hn7', ite_mask_eq]
+  have hte' : t.eval w = if B then h1.eval w else h0.eval w := by
+    rw [hte]; simp only [hn6', ite_mask_eq]
+  rw [hh1'] at hB
+  generalize (xs.getD 3 SlabLin.zero).eval w = X3 at *
+  generalize (xs.getD 2 SlabLin.zero).eval w = X2 at *
+  generalize (xs.getD 1 SlabLin.zero).eval w = X1 at *
+  generalize (xs.getD 0 SlabLin.zero).eval w = X0 at *
+  rw [hh1', hh0'] at hte'
+  subst hAiff hB
+  have hbase : clzNat X3.toNat X2.toNat X1.toNat X0.toNat =
+      128 * (!(!decide (X3 = 0#64 ∧ X2 = 0#64))).toNat +
+      64 * (!(!decide ((if (!decide (X3 = 0#64 ∧ X2 = 0#64)) = true then X3 else X1) = 0#64))).toNat +
+      lz64 (t.eval w).toNat := by
+    rw [hte']
+    by_cases a3 : X3 = 0#64 <;> by_cases a2 : X2 = 0#64 <;> by_cases a1 : X1 = 0#64 <;>
+      simp [clzNat, a3, a2, a1, bv_toNat_eq_zero] <;> omega
+  have hzero : (t.eval w).toNat = 0 → X3 = 0#64 ∧ X2 = 0#64 ∧ X1 = 0#64 := by
+    rw [hte', bv_toNat_eq_zero]
+    by_cases a3 : X3 = 0#64 <;> by_cases a2 : X2 = 0#64 <;> by_cases a1 : X1 = 0#64 <;>
+      simp [a3, a2, a1]
+  have htop' : (s0.1.eval w).getLsbD 63 = !decide ((t.eval w).toNat = 0) := by
+    rw [hsf]
+    by_cases h : (t.eval w).toNat = 0 <;> simp [h, htop]
+  rw [hbase]
+  have hR : ∀ R : Nat, R < 2 ^ 64 → (∀ j, j < 64 → (decide (j < 8) ^^
+      (decide (j = 5) && decide (4294967296 ≤ (t.eval w).toNat)) ^^
+      (decide (j = 4) && decide (281474976710656 ≤ (s5.1.eval w).toNat)) ^^
+      (decide (j = 3) && decide (72057594037927936 ≤ (s4.1.eval w).toNat)) ^^
+      (decide (j = 2) && decide (1152921504606846976 ≤ (s3.1.eval w).toNat)) ^^
+      (decide (j = 1) && decide (4611686018427387904 ≤ (s2.1.eval w).toNat)) ^^
+      (decide (j = 0) && decide (9223372036854775808 ≤ (s1.1.eval w).toNat)) ^^
+      (!decide (X3 = 0#64 ∧ X2 = 0#64) && decide (j = 7)) ^^
+      (!decide ((if (!decide (X3 = 0#64 ∧ X2 = 0#64)) = true then X3 else X1) = 0#64) &&
+        decide (j = 6)) ^^
+      (decide ((t.eval w).toNat = 0) && decide (j < 9))) = R.testBit j) →
+      (((((((((((SlabLin.const (BitVec.ofNat 64 255)).xor s5.2).xor s4.2).xor s3.2).xor s2.2).xor
+        s1.2).xor s0.2).xor g7).xor g6).xor gf).eval w).toNat = R := by
+    intro R hRlt hbits
+    apply Nat.eq_of_testBit_eq; intro j
+    rw [BitVec.testBit_toNat]
+    by_cases hj : j < 64
+    · rw [← hbits j hj]
+      simp only [eval_xor, BitVec.getLsbD_xor, eval_const, f5, f4, f3, f2, f1, f0, hg7, hg6, hgf,
+        BitVec.getLsbD_and, hn7', hn6', mask_bit _ hj, eval_shOp _ _ hs0, sarOp63_eval, htop',
+        bit_ofNat_pow 7 j (by decide), bit_ofNat_pow 6 j (by decide),
+        show (255 : Nat) = 2 ^ 8 - 1 from rfl, show (511 : Nat) = 2 ^ 9 - 1 from rfl,
+        bit_ofNat_pow_sub_one 8 j (by decide), bit_ofNat_pow_sub_one 9 j (by decide),
+        BitVec.getLsbD_allOnes, hj, decide_true]
+      cases (decide ((t.eval w).toNat = 0)) <;> simp [hj]
+    · rw [BitVec.getLsbD_of_ge _ _ (by omega), testBit_ge_of_lt hRlt (by omega)]
+  by_cases hZ : (t.eval w).toNat = 0
+  · obtain ⟨z3, z2, z1⟩ := hzero hZ
+    have v4 : (s5.1.eval w).toNat = 0 := by rw [e5, hZ]; simp [stepNat]
+    have v3 : (s4.1.eval w).toNat = 0 := by rw [e4, v4]; simp [stepNat]
+    have v2 : (s3.1.eval w).toNat = 0 := by rw [e3, v3]; simp [stepNat]
+    have v1 : (s2.1.eval w).toNat = 0 := by rw [e2, v2]; simp [stepNat]
+    have v0 : (s1.1.eval w).toNat = 0 := by rw [e1, v1]; simp [stepNat]
+    rw [hZ, z3, z2, z1]
+    simp only [and_self, decide_true, Bool.not_true, Bool.not_false, ite_false, Bool.false_eq_true,
+      Bool.toNat_true]
+    rw [show 128 * 1 + 64 * 1 + lz64 0 = 2 ^ 8 by rfl]
+    apply hR _ (by decide)
+    intro j hj
+    rw [hZ, v4, v3, v2, v1, v0, z3, z2, z1, Nat.testBit_two_pow]
+    rcases (by omega : j < 8 ∨ j = 8 ∨ 8 < j) with h | h | h
+    · simp [h, show j < 9 by omega, show j ≠ 8 by omega, show ¬ (8 = j) by omega]
+    · subst h; simp
+    · simp [show ¬ j < 8 by omega, show ¬ j < 9 by omega, show j ≠ 5 by omega,
+        show j ≠ 4 by omega, show j ≠ 3 by omega, show j ≠ 2 by omega, show j ≠ 1 by omega,
+        show j ≠ 0 by omega, show ¬ (8 = j) by omega]
+  · rw [ite_eq_right hZ, Nat.add_zero] at hcount
+    rw [← hcount]
+    simp only [hZ, decide_false, Bool.false_and, Bool.xor_false] at hR
+    generalize decide (4294967296 ≤ (t.eval w).toNat) = n5 at hR
+    generalize decide (281474976710656 ≤ (s5.1.eval w).toNat) = n4 at hR
+    generalize decide (72057594037927936 ≤ (s4.1.eval w).toNat) = n3 at hR
+    generalize decide (1152921504606846976 ≤ (s3.1.eval w).toNat) = n2 at hR
+    generalize decide (4611686018427387904 ≤ (s2.1.eval w).toNat) = n1 at hR
+    generalize decide (9223372036854775808 ≤ (s1.1.eval w).toNat) = n0 at hR
+    generalize (!decide (X3 = 0#64 ∧ X2 = 0#64)) = a at hR
+    generalize (!decide ((if a = true then X3 else X1) = 0#64)) = b at hR
+    have hL : 128 * (!a).toNat + 64 * (!b).toNat + (32 * (!n5).toNat + 16 * (!n4).toNat +
+        8 * (!n3).toNat + 4 * (!n2).toNat + 2 * (!n1).toNat + (!n0).toNat) =
+        bitsNat [!n0, !n1, !n2, !n3, !n4, !n5, !b, !a] := by
+      simp only [bitsNat]; omega
+    rw [hL]
+    apply hR _ (Nat.lt_of_lt_of_le (bitsNat_lt _) (Nat.pow_le_pow_right (by decide) (by simp)))
+    intro j hj
+    rw [testBit_bitsNat]
+    rcases (by omega : j = 0 ∨ j = 1 ∨ j = 2 ∨ j = 3 ∨ j = 4 ∨ j = 5 ∨ j = 6 ∨ j = 7 ∨ 8 ≤ j) with
+      rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | h
+    · simp
+    · simp
+    · simp
+    · simp
+    · simp
+    · simp
+    · simp
+    · simp
+    · rw [getD_of_le (by simp; omega)]
+      simp [show ¬ j < 8 by omega, show j ≠ 5 by omega, show j ≠ 4 by omega, show j ≠ 3 by omega,
+        show j ≠ 2 by omega, show j ≠ 1 by omega, show j ≠ 0 by omega, show j ≠ 7 by omega,
+        show j ≠ 6 by omega]
+
+end PanZk.Zkvm.Word256
