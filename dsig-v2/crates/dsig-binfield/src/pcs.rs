@@ -924,7 +924,7 @@ fn additive_fft_luts(coeffs_rev: &[GF2_64], d: usize, luts: &[[[GF2_64; 256]; 4]
     };
     dsig_field::traffic::stream(core::mem::size_of_val(coeffs_rev), n * core::mem::size_of::<GF2_64>());
     trace.lap(format_args!("fft: spread and layers {s_cache}..{m} in cache"));
-    fft_passes(cur, d, s_cache, stop, luts, |n, align, min_units, pass| par::fill_vec_aligned(n, GF2_64::ZERO, align, min_units, pass))
+    fft_passes(cur, d, s_cache, stop, luts, None, |n, align, min_units, pass| par::fill_vec_aligned(n, GF2_64::ZERO, align, min_units, pass))
 }
 
 /// The in-cache part of [`additive_fft_luts`] for the block of `a.len() = 2^c` outputs at `off`:
@@ -947,7 +947,7 @@ fn fft_cache_block(
     let mut s = m;
     while s > s_cache {
         let g = fft_layers_in_one_pass(d, s, s_cache, false);
-        fft_pass(a, b, 0, d, s, g, luts);
+        fft_pass(a, b, 0, d, s, g, luts, None);
         core::mem::swap(a, b);
         s -= g;
     }
@@ -956,13 +956,15 @@ fn fft_cache_block(
 /// The layers `s - 1` down to `stop` of the transform of the codeword `cur`, up to six per pass
 /// over memory ([`fft_layers_in_one_pass`]); `new_buf(n, align, min_units, pass)` makes the second
 /// buffer, running `pass` on its aligned chunks ([`par::for_each_aligned_chunk_mut`]), the first
-/// time one is needed.
+/// time one is needed. `last(off, words)` sees each part of the finished codeword as the last pass
+/// writes it (a tile while it is in cache, [`fft_tile_pass`]).
 fn fft_passes<B: core::ops::DerefMut<Target = [GF2_64]> + Default>(
     mut cur: B,
     d: usize,
     mut s: usize,
     stop: usize,
     luts: &[[[GF2_64; 256]; 4]],
+    last: Option<&(dyn Fn(usize, &[GF2_64]) + Sync)>,
     new_buf: impl Fn(usize, usize, usize, &(dyn Fn(usize, &mut [GF2_64]) + Sync)) -> B,
 ) -> B {
     let n = 1usize << d;
@@ -972,7 +974,8 @@ fn fft_passes<B: core::ops::DerefMut<Target = [GF2_64]> + Default>(
         let g = fft_layers_in_one_pass(d, s, stop, true);
         {
             let src = &cur[..];
-            let pass = |off: usize, out: &mut [GF2_64]| fft_pass(src, out, off, d, s, g, luts);
+            let hook = if s - g == stop { last } else { None };
+            let pass = |off: usize, out: &mut [GF2_64]| fft_pass(src, out, off, d, s, g, luts, hook);
             // A small codeword is one task; a tile pass hands each task whole tiles; the others,
             // runs of 64 words.
             let (align, min_units) = if n < (1 << 16) {
@@ -996,14 +999,17 @@ fn fft_passes<B: core::ops::DerefMut<Target = [GF2_64]> + Default>(
     cur
 }
 
-/// How many of the layers `s - 1, s - 2, ..` (down to `s_lo`) one pass runs: up to six through
-/// tiles ([`fft_tile_pass`], with `tiles`: the passes over the whole codeword) when a tile fits the
+/// How many of the layers `s - 1, s - 2, ..` (down to `s_lo`) one pass runs: up to six, evenly
+/// split, through tiles ([`fft_tile_pass`], with `tiles`: the passes over the whole codeword) when a tile fits the
 /// codeword and its rows fit the halves, three when the halves hold a run of
 /// [`crate::clmul::additive_fft_group_lanes`] words, else one.
 fn fft_layers_in_one_pass(d: usize, s: usize, s_lo: usize, tiles: bool) -> usize {
     let half = 1usize << (d - s);
     let lanes = crate::clmul::additive_fft_group_lanes();
-    let g = (s - s_lo).min(FFT_TILE_LAYERS);
+    // Over the whole codeword the layers left go in as few passes as six a pass allows, split
+    // evenly (13 layers: 5 + 4 + 4, not 6 + 6 + 1): a pass of one layer still moves the codeword.
+    let left = s - s_lo;
+    let g = if tiles { left.div_ceil(left.div_ceil(FFT_TILE_LAYERS)) } else { left.min(FFT_TILE_LAYERS) };
     if tiles && g > 3 && half >= FFT_TILE_ROW && FFT_TILE_ROW.is_multiple_of(lanes) && d >= (FFT_TILE_ROW << g).trailing_zeros() as usize {
         g
     } else if half >= lanes {
@@ -1027,7 +1033,17 @@ const FFT_TILE_LAYERS: usize = 6;
 /// in a scratch. The scratch is then the same transform with half `8 FFT_TILE_ROW` and twiddles at
 /// offset `8 j0`, and its last `g - 3` layers write the tile's run of `FFT_TILE_ROW << g` outputs at
 /// `B b + 2^g j0` ([`crate::clmul::additive_fft_group`] for both steps).
-fn fft_tile_pass(src: &[GF2_64], out: &mut [GF2_64], out_off: usize, d: usize, s: usize, g: usize, luts: &[[[GF2_64; 256]; 4]]) {
+#[allow(clippy::too_many_arguments)]
+fn fft_tile_pass(
+    src: &[GF2_64],
+    out: &mut [GF2_64],
+    out_off: usize,
+    d: usize,
+    s: usize,
+    g: usize,
+    luts: &[[[GF2_64; 256]; 4]],
+    hook: Option<&(dyn Fn(usize, &[GF2_64]) + Sync)>,
+) {
     let row = FFT_TILE_ROW;
     let half = 1usize << (d - s);
     let (tile, block) = (row << g, half << g);
@@ -1044,17 +1060,31 @@ fn fft_tile_pass(src: &[GF2_64], out: &mut [GF2_64], out_off: usize, d: usize, s
             crate::clmul::additive_fft_group(src, part, 8 * half * ((b << (g - 3)) + u) + 8 * j0, half, &first, 0);
         }
         crate::clmul::additive_fft_group(&scratch, dst, 0, run, &rest, 8 * j0);
+        if let Some(h) = hook {
+            h(at, dst);
+        }
     }
 }
 
 /// Layers `s - 1` down to `s - g` of the transform from `src` to `out`, the part of the output at
 /// `out_off`; `src` starts at a block boundary of layer `s - g`.
-fn fft_pass(src: &[GF2_64], out: &mut [GF2_64], out_off: usize, d: usize, s: usize, g: usize, luts: &[[[GF2_64; 256]; 4]]) {
+/// `hook(out_off, out)` sees the part written, a tile at a time in a tile pass.
+#[allow(clippy::too_many_arguments)]
+fn fft_pass(
+    src: &[GF2_64],
+    out: &mut [GF2_64],
+    out_off: usize,
+    d: usize,
+    s: usize,
+    g: usize,
+    luts: &[[[GF2_64; 256]; 4]],
+    hook: Option<&(dyn Fn(usize, &[GF2_64]) + Sync)>,
+) {
     let half_bits = d - s;
     let half = 1usize << half_bits;
     let lanes = crate::clmul::additive_fft_group_lanes();
     if g > 3 {
-        fft_tile_pass(src, out, out_off, d, s, g, luts);
+        return fft_tile_pass(src, out, out_off, d, s, g, luts, hook);
     } else if half >= lanes && out.len().is_multiple_of(lanes << g) {
         let layer_luts: Vec<&[[GF2_64; 256]; 4]> = (0..g).map(|t| &luts[s - 1 - t]).collect();
         crate::clmul::additive_fft_group(src, out, out_off, half, &layer_luts, 0);
@@ -1063,6 +1093,9 @@ fn fft_pass(src: &[GF2_64], out: &mut [GF2_64], out_off: usize, d: usize, s: usi
         let pairs: &mut [[GF2_64; 2]] = out.as_chunks_mut::<2>().0;
         let flat: &mut [GF2_64] = pairs.as_flattened_mut();
         crate::clmul::additive_fft_chunk(src, flat, out_off / 2, half_bits, half, half - 1, half << 1, &luts[s - 1]);
+    }
+    if let Some(h) = hook {
+        h(out_off, out);
     }
 }
 
@@ -1617,7 +1650,8 @@ pub fn commit_with_accelerator(
 ///
 /// The coefficients are never bit-reversed in memory and the codeword's first pass is the
 /// second chain. Both tables come from the arena ([`arena`]). Smaller shapes run the composition.
-fn commit_tables(params: &BinPcsParams, words: &[u64]) -> (Buf<GF2_64>, Buf<GF2_64>) {
+fn commit_tables(params: &BinPcsParams, words: &[u64]) -> (Buf<GF2_64>, Buf<GF2_64>, BinMerkleTree) {
+    let f0 = 1usize << params.fold_schedule[0];
     let m = params.word_vars;
     let d = m + params.log_inv_rate;
     let subs = params.subspaces(m);
@@ -1629,7 +1663,8 @@ fn commit_tables(params: &BinPcsParams, words: &[u64]) -> (Buf<GF2_64>, Buf<GF2_
         let mut coeffs = arena::map(words.len(), 1 << 14, |i| GF2_64(words[i]));
         mobius_gf64(&mut coeffs);
         let code0 = arena::copied(&additive_fft_luts(&bit_reversed(&coeffs), d, &luts, 0));
-        return (coeffs, code0);
+        let tree0 = params.merkle_hash().tree_of_gf64_fibers(0, &code0, f0);
+        return (coeffs, code0, tree0);
     }
     let mut trace = PhaseTrace::start();
     let (rows, row) = (1usize << (m - low), 1usize << low);
@@ -1696,13 +1731,28 @@ fn commit_tables(params: &BinPcsParams, words: &[u64]) -> (Buf<GF2_64>, Buf<GF2_
         tile::run(row / 8, 1, scratch, &[&gather, &moebius, &store, &encode]);
     }
     trace.lap(format_args!("commit: Moebius layers of the high {} bits, bit reversal, transform layers {low}..{m} in cache", m - low));
-    let code0 = fft_passes(code0, d, low, 0, &luts, |n, align, min_units, pass| {
-        // SAFETY: the pass writes every word of each chunk it is given, and the chunks tile `0..n`.
-        let mut next: Buf<GF2_64> = unsafe { arena::uninit(n) };
-        par::for_each_aligned_chunk_mut(&mut next, align, min_units, pass);
-        next
-    });
-    (coeffs, code0)
+    // The tree's leaves are hashed as the transform's last pass writes each part of the code.
+    let hash = params.merkle_hash();
+    let leaves = 1usize << (d - params.fold_schedule[0]);
+    let mut nodes = par::fill_vec(2 * leaves, [0u8; BIN_DIGEST_BYTES], 1 << 12, |_, _| {});
+    let code0 = {
+        let leaf_out = tile::Out::new(&mut nodes[leaves..]);
+        let hash_part = |off: usize, part: &[GF2_64]| {
+            assert!(off.is_multiple_of(f0) && part.len().is_multiple_of(f0), "whole fibers");
+            // SAFETY: the parts of the last pass are disjoint, and so are their leaves.
+            let out = unsafe { leaf_out.range(off / f0, part.len() / f0) };
+            hash.hash_leaves_gf64_at(0, off / f0, part, f0, out);
+        };
+        fft_passes(code0, d, low, 0, &luts, Some(&hash_part), |n, align, min_units, pass| {
+            // SAFETY: the pass writes every word of each chunk it is given, and the chunks tile `0..n`.
+            let mut next: Buf<GF2_64> = unsafe { arena::uninit(n) };
+            par::for_each_aligned_chunk_mut(&mut next, align, min_units, pass);
+            next
+        })
+    };
+    dsig_field::traffic::stream(0, 2 * leaves * hash.digest_bytes());
+    let tree0 = hash.tree_of_leaves(0, nodes);
+    (coeffs, code0, tree0)
 }
 
 /// Commit a packed bit-table (`words.len() == 1 << (bit_vars - 6)`).
@@ -1713,12 +1763,9 @@ pub fn commit(params: &BinPcsParams, bit_words: &[u64]) -> (BinCommitment, BinPr
         return commit_with_accelerator(accel.as_ref(), params, bit_words);
     }
     let mut trace = PhaseTrace::start();
-    let (coeffs, code0) = commit_tables(params, bit_words);
+    let (coeffs, code0, tree0) = commit_tables(params, bit_words);
     let d0 = params.word_vars + params.log_inv_rate;
-    trace.lap(format_args!("commit: coefficients and code of 2^{d0}"));
-    let f0 = 1usize << params.fold_schedule[0];
-    let tree0 = params.merkle_hash().tree_of_gf64_fibers(0, &code0, f0);
-    trace.lap(format_args!("commit: merkle tree of 2^{} leaves of {f0} words", d0 - params.fold_schedule[0]));
+    trace.lap(format_args!("commit: coefficients, code of 2^{d0} and its tree"));
     let commitment = BinCommitment { root: tree0.root() };
     (
         commitment.clone(),
@@ -4071,8 +4118,9 @@ mod tests {
         assert_eq!(msg3, message(&q3, &v3, None));
     }
 
-    /// The commitment's two tile chains ([`commit_tables`]) give the coefficients and the code of
-    /// the composition (Möbius transform, bit reversal, additive transform): at rates 1/2 to 1/8,
+    /// The commitment's two tile chains ([`commit_tables`]) give the coefficients, the code and the
+    /// tree of the composition (Möbius transform, bit reversal, additive transform, then the tree
+    /// over the code's fibers; here the leaves are hashed in the last pass): at rates 1/2 to 1/8,
     /// on the subspace and on cosets, at shapes on both sides of where the chains take over.
     #[test]
     fn fused_commit_tables_are_the_composition() {
@@ -4080,13 +4128,18 @@ mod tests {
         for (m, r, offset) in [(14, 1, 0), (14, 3, 0), (15, 2, 1u64 << 20), (16, 1, 0), (16, 3, 5u64 << 30), (18, 1, 0), (19, 2, 0), (20, 3, 1u64 << 40)] {
             let base = BinPcsParams::new(13, 2, 3, BinTarget::Everyday80).unwrap();
             let params = BinPcsParams { word_vars: m, log_inv_rate: r, domain_offset: offset, ..base };
+            // One shape with the Keccak tree, whose leaves are addressed the same way.
+            let params = if m == 16 && r == 3 { params.with_keccak_merkle() } else { params };
             let words: Vec<u64> = (0..1usize << m).map(|_| rng.next_u64()).collect();
             let mut coeffs: Vec<GF2_64> = words.iter().map(|&w| GF2_64(w)).collect();
             mobius_gf64(&mut coeffs);
             let code0 = additive_fft(&bit_reversed(&coeffs), m + r, &params.subspaces(m));
-            let (c, code) = commit_tables(&params, &words);
+            let tree0 = params.merkle_hash().tree_of_gf64_fibers(0, &code0, 1 << params.fold_schedule[0]);
+            let (c, code, tree) = commit_tables(&params, &words);
             assert_eq!(&c[..], &coeffs[..], "coefficients, m {m} rate 1/2^{r}");
             assert_eq!(&code[..], &code0[..], "code, m {m} rate 1/2^{r}");
+            assert_eq!(tree.root(), tree0.root(), "tree, m {m} rate 1/2^{r}");
+            assert_eq!(tree.open(&[0, 5]), tree0.open(&[0, 5]), "paths, m {m} rate 1/2^{r}");
         }
     }
 

@@ -333,7 +333,7 @@ pub fn hash_leaves_gf64_batch(tree: u64, values: &[GF2_64], width: usize) -> Vec
 /// [`BinMerkleTree::from_heap_nodes`] buffer.
 pub fn hash_leaves_gf64_into(tree: u64, values: &[GF2_64], width: usize, out: &mut [BinDigest]) {
     assert!(width > 0 && values.len() == out.len() * width);
-    hash_gf64_columns(DigestWidth::W48, tree, width, out, |col, row| values[col * width + row]);
+    hash_gf64_columns(DigestWidth::W48, tree, 0, width, out, |col, row| values[col * width + row]);
 }
 
 /// Read one word from each leaf in a batch before moving to the next row.
@@ -341,6 +341,7 @@ pub fn hash_leaves_gf64_into(tree: u64, values: &[GF2_64], width: usize, out: &m
 pub(super) fn hash_gf64_columns(
     digest: DigestWidth,
     tree: u64,
+    first: usize,
     width: usize,
     out: &mut [BinDigest],
     word: impl Fn(usize, usize) -> GF2_64 + Sync,
@@ -369,7 +370,7 @@ pub(super) fn hash_gf64_columns(
                 }
             }
             for k in 0..take {
-                states[k][pos] ^= bin_leaf_addr(tree, (base + k) as u64);
+                states[k][pos] ^= bin_leaf_addr(tree, (first + base + k) as u64);
             }
             pos += 1;
             if pos == RATE_LANES {
@@ -395,7 +396,7 @@ fn tree_of_gf64_columns(tree: u64, rows: &[Vec<GF2_64>]) -> BinMerkleTree {
     let count = rows[0].len();
     assert!(count.is_power_of_two() && rows.iter().all(|row| row.len() == count));
     let mut nodes = vec![[0u8; BIN_DIGEST_BYTES]; 2 * count];
-    hash_gf64_columns(DigestWidth::W48, tree, rows.len(), &mut nodes[count..], |col, row| rows[row][col]);
+    hash_gf64_columns(DigestWidth::W48, tree, 0, rows.len(), &mut nodes[count..], |col, row| rows[row][col]);
     BinMerkleTree::from_heap_nodes(tree, nodes)
 }
 

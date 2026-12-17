@@ -207,10 +207,22 @@ impl BinMerkleHash {
         width: usize,
         out: &mut [BinDigest],
     ) {
+        self.hash_leaves_gf64_at(tree, 0, values, width, out)
+    }
+
+    /// [`Self::hash_leaves_gf64_into`] for the leaves `first ..` of the tree: `out[i]` is leaf
+    /// `first + i`, of the fiber `values[i width ..][..width]` (a leaf's address is its index).
+    pub fn hash_leaves_gf64_at(self, tree: u64, first: usize, values: &[GF2_64], width: usize, out: &mut [BinDigest]) {
         match self.kind {
-            MerkleKind::TurboShake => hash_gf64_columns(self.width, tree, width, out, |col, row| values[col * width + row]),
-            MerkleKind::Keccak => hash_keccak_leaves_into(self.width, tree, values, width, out),
+            MerkleKind::TurboShake => hash_gf64_columns(self.width, tree, first, width, out, |col, row| values[col * width + row]),
+            MerkleKind::Keccak => hash_keccak_leaves_into(self.width, tree, first, values, width, out),
         }
+    }
+
+    /// The tree over `nodes`, whose leaf half (`nodes[nodes.len() / 2 ..]`) holds its leaves'
+    /// digests ([`Self::hash_leaves_gf64_at`]): the inner nodes are hashed here.
+    pub fn tree_of_leaves(self, tree: u64, nodes: Vec<BinDigest>) -> BinMerkleTree {
+        BinMerkleTree::from_heap_nodes_with_hash(self, tree, nodes)
     }
 
     /// Hash consecutive BinExt fibers into the leaf half of a tree buffer.
@@ -223,7 +235,7 @@ impl BinMerkleHash {
     ) {
         match self.kind {
             MerkleKind::TurboShake => hash_ext_fibers(self.width, tree, values, width, out),
-            MerkleKind::Keccak => hash_keccak_leaves_into(self.width, tree, values, width, out),
+            MerkleKind::Keccak => hash_keccak_leaves_into(self.width, tree, 0, values, width, out),
         }
     }
 
@@ -241,7 +253,8 @@ impl BinMerkleHash {
         assert!(width > 0 && values.len().is_multiple_of(width));
         let count = values.len() / width;
         assert!(count.is_power_of_two());
-        let mut nodes = vec![[0u8; BIN_DIGEST_BYTES]; 2 * count];
+        // Zeroed by the workers, on huge pages where the OS gives them (`par::fill_vec`).
+        let mut nodes = par::fill_vec(2 * count, [0u8; BIN_DIGEST_BYTES], 1 << 12, |_, _| {});
         leaves(&mut nodes[count..]);
         dsig_field::traffic::stream(
             core::mem::size_of_val(values) + count * self.digest_bytes(),
@@ -251,7 +264,7 @@ impl BinMerkleHash {
     }
 }
 
-fn hash_keccak_leaves_into<F: Field>(digest: DigestWidth, tree: u64, values: &[F], width: usize, out: &mut [BinDigest]) {
+fn hash_keccak_leaves_into<F: Field>(digest: DigestWidth, tree: u64, first: usize, values: &[F], width: usize, out: &mut [BinDigest]) {
     assert!(width > 0 && values.len() == out.len() * width);
     par::for_each_chunk_mut(out, 256, |offset, chunk| {
         let mut input = Vec::new();
@@ -261,7 +274,7 @@ fn hash_keccak_leaves_into<F: Field>(digest: DigestWidth, tree: u64, values: &[F
                 digest,
                 &mut input,
                 tree,
-                index as u64,
+                (first + index) as u64,
                 &values[index * width..][..width],
             );
         }

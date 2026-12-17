@@ -574,7 +574,7 @@ pub(super) fn additive_fft_row_seq(
         let mut s = m;
         while s > s_cache {
             let g = fft_layers_in_one_pass(d, s, s_cache, false);
-            fft_pass(&a, &mut b, 0, d, s, g, luts);
+            fft_pass(&a, &mut b, 0, d, s, g, luts, None);
             core::mem::swap(&mut a, &mut b);
             s -= g;
         }
@@ -585,7 +585,7 @@ pub(super) fn additive_fft_row_seq(
         let mut s = s_cache;
         while s > 0 {
             let g = fft_layers_in_one_pass(d, s, 0, true);
-            fft_pass(&cur, &mut next, 0, d, s, g, luts);
+            fft_pass(&cur, &mut next, 0, d, s, g, luts, None);
             core::mem::swap(&mut cur, &mut next);
             s -= g;
         }
