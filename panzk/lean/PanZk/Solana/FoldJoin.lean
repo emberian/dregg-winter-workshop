@@ -16,12 +16,13 @@ namespace PanZk.Solana.FoldJoin
 
 open Dsig.Compiler.SlabCircuit Dsig.Compiler.SlabGadgets Dsig.Compiler.SlabDsl
 open PanZk.Passkey (sha256 digestBytes)
-open PanZk.Passkey.Sha256Slab (u wd oIdx addRow sumLin addRow_sum andRow_eq)
+open PanZk.Passkey.Sha256Slab (u wd addRow sumLin addRow_sum andRow_eq)
 open PanZk.Passkey.Sha256Words (stream stream_congr stream_add length_stream stream_getD beByte vget
   digestBytes_stream list_ext_getD getD_take)
-open PanZk.Passkey.Sha256Chain (mIdx hashRows hashRows_sound msgBytes outVec linkByteRow
-  linkByteRow_sound length_msgBytes)
-open PanZk.Solana.BankSlab (Raw serialize rawOf le64 bankHash)
+open PanZk.Passkey.Sha256ArxChain (ShaSat hashRows hash_sound msgBytes outVec length_msgBytes
+  chainInsts chainInsts_shape instsRows instsRows_sound)
+open PanZk.Solana.BankSlab (Raw serialize rawOf le64 bankHash bankInsts innerMsg innerOf digestOf
+  rawLinkRows rawLink_msg)
 open PanZk.Solana.Fold (stateWords tagAt h0At hAt kAt nAt firstAt lastAt activeAt accAt Word dec JAct)
 
 set_option autoImplicit false
@@ -36,17 +37,32 @@ structure Parts (w : Nat → BitVec 64) : Prop where
   close : ∀ r ∈ closeRows, r.Sat w
   chain : ∀ r ∈ chainRows, r.Sat w
   opening : ∀ r ∈ openRows, r.Sat w
-  bank : ∀ r ∈ bankRows, r.Sat w
+  bank : ∀ r ∈ BankSlab.bankRows accS bankBase, r.Sat w
+  sha : ∀ r ∈ shaRows, r.Sat w
 
 theorem parts {w : Nat → BitVec 64} (h : ∀ r ∈ joinRows, r.Sat w) : Parts w where
-  mode r hr := h r (by simp only [joinRows, List.mem_append]; exact .inl (.inl (.inl (.inl (.inl (.inl (.inl hr)))))))
-  add r hr := h r (by simp only [joinRows, List.mem_append]; exact .inl (.inl (.inl (.inl (.inl (.inl (.inr hr)))))))
-  acc r hr := h r (by simp only [joinRows, List.mem_append]; exact .inl (.inl (.inl (.inl (.inl (.inr hr))))))
-  concat r hr := h r (by simp only [joinRows, List.mem_append]; exact .inl (.inl (.inl (.inl (.inr hr)))))
-  close r hr := h r (by simp only [joinRows, List.mem_append]; exact .inl (.inl (.inl (.inr hr))))
-  chain r hr := h r (by simp only [joinRows, List.mem_append]; exact .inl (.inl (.inr hr)))
-  opening r hr := h r (by simp only [joinRows, List.mem_append]; exact .inl (.inr hr))
-  bank r hr := h r (by simp only [joinRows, List.mem_append]; exact .inr hr)
+  mode r hr := h r (by
+    simp only [joinRows, List.mem_append]; exact .inl (.inl (.inl (.inl (.inl (.inl (.inl (.inl hr))))))))
+  add r hr := h r (by
+    simp only [joinRows, List.mem_append]; exact .inl (.inl (.inl (.inl (.inl (.inl (.inl (.inr hr))))))))
+  acc r hr := h r (by
+    simp only [joinRows, List.mem_append]; exact .inl (.inl (.inl (.inl (.inl (.inl (.inr hr)))))))
+  concat r hr := h r (by
+    simp only [joinRows, List.mem_append]; exact .inl (.inl (.inl (.inl (.inl (.inr hr))))))
+  close r hr := h r (by simp only [joinRows, List.mem_append]; exact .inl (.inl (.inl (.inl (.inr hr)))))
+  chain r hr := h r (by simp only [joinRows, List.mem_append]; exact .inl (.inl (.inl (.inr hr))))
+  opening r hr := h r (by simp only [joinRows, List.mem_append]; exact .inl (.inl (.inr hr)))
+  bank r hr := h r (by simp only [joinRows, List.mem_append]; exact .inl (.inr hr))
+  sha r hr := h r (by simp only [joinRows, List.mem_append]; exact .inr hr)
+
+/-- The 68 compression instances hold. -/
+theorem sha_sound {w : Nat → BitVec 64} (P : Parts w) : ∀ x ∈ openInsts ++ bankInsts bankBase, ShaSat w x :=
+  instsRows_sound w _ shaBase (fun x hx => by
+    rcases List.mem_append.1 hx with hx | hx
+    · exact chainInsts_shape _ _ _ _ x hx
+    · rcases List.mem_append.1 hx with hx | hx
+      · exact chainInsts_shape _ _ _ _ x hx
+      · exact chainInsts_shape _ _ _ _ x hx) P.sha
 
 /-- The shared adder. -/
 theorem add_sound {w : Nat → BitVec 64} (P : Parts w) : (w addX).toNat + (w addY).toNat = (w addS).toNat :=
@@ -78,43 +94,13 @@ theorem stream_take (f : Nat → UInt32) (a b : Nat) : (stream f (a + b)).take (
   rw [stream_add]
   exact List.take_left' (length_stream f a)
 
-/-- The digest of a compression region is the stream of its output words. -/
-theorem digest_stream (b : Nat) (w : Nat → BitVec 64) :
-    digestBytes (outVec b w) = stream (fun j => u (w (oIdx b j))) 8 := by
+/-- The digest instance `k` of a chain writes is the stream of its output words. -/
+theorem digest_stream (ob k : Nat) (w : Nat → BitVec 64) :
+    digestBytes (outVec ob k w) = stream (fun j => u (w (ob + 8 * k + j))) 8 := by
   rw [digestBytes_stream]
   apply stream_congr
   intro j hj
   simp [vget, outVec, hj]
-
-/-- Message bytes `32 ..< 2080` of a chain whose words carry `rawLinkRows acc mw` are
-`serialize (rawOf w acc)`. -/
-theorem rawLink_take {acc : Fin 1024 → Nat} {mw : Nat → Nat} {w : Nat → BitVec 64}
-    (h : ∀ r ∈ rawLinkRows acc mw, r.Sat w) :
-    (stream (fun j => u (w (mw j))) (16 * (32 + 1))).take 2080 =
-      (stream (fun j => u (w (mw j))) (16 * (32 + 1))).take 32 ++ serialize (rawOf w acc) := by
-  apply list_ext_getD
-  · rw [List.length_take, length_stream, List.length_append, List.length_take, length_stream,
-      BankSlab.serialize_length]
-    decide
-  · intro p hp
-    rw [List.length_take, length_stream] at hp
-    rw [getD_take _ _ _ (by omega), stream_getD _ _ p (by omega)]
-    by_cases lo : p < 32
-    · rw [PanZk.Zkvm.Sha256XorAnd.getD_append_left (by rw [List.length_take, length_stream]; omega),
-        getD_take _ _ _ lo, stream_getD _ _ p (by omega)]
-    · rw [PanZk.Zkvm.Sha256XorAnd.getD_append_right (by rw [List.length_take, length_stream]; omega),
-        List.length_take, length_stream, show min 32 (4 * (16 * (32 + 1))) = 32 from rfl]
-      have row := h _ (List.mem_map.2 ⟨p - 32, List.mem_range.2 (by omega), rfl⟩)
-      have e := linkByteRow_sound (Nat.mod_lt _ (by decide)) (by omega) row
-      rw [show 32 + (p - 32) = p by omega] at e
-      rw [e]
-      simp only [serialize, List.getD_eq_getElem?_getD, List.getElem?_ofFn,
-        show p - 32 < 2048 by omega, ↓reduceDIte, Option.getD_some, rawOf]
-      rw [show (⟨(p - 32) / 2 % 1024, Nat.mod_lt _ (by decide)⟩ : Fin 1024) = ⟨(p - 32) / 2, by omega⟩
-        from Fin.ext (by simp only; omega)]
-      by_cases ev : (p - 32) % 2 = 0
-      · simp only [ev, ↓reduceIte, Nat.sub_zero, (BankSlab.beByte_low _).1]
-      · simp only [ev, ↓reduceIte, show 3 - (p - 32) % 2 = 2 by omega, (BankSlab.beByte_low _).2]
 
 /-- Eight little-endian bytes are `le64` of their value. -/
 theorem leBytes_leNat : ∀ (bs : List UInt8), PanZk.Solana.leBytes bs.length (Fold.leNat bs) = bs
@@ -309,8 +295,10 @@ private theorem closeHead {w : Nat → BitVec 64} (P : Parts w) {r : SlabAndRow}
 
 /-- The close's rows of word `j` of the hashes. -/
 private theorem closeWord {w : Nat → BitVec 64} (P : Parts w) {j : Nat} (hj : j < 8) {r : SlabAndRow}
-    (hr : r ∈ [lowRow fK (oIdx openOut j) (lW (hAt + j)), lowRow fK (mIdx bankBase j) (lW (hAt + j)),
-     eqRow fK (oW (h0At + j)) (wd (lW (h0At + j))), eqRow fK (oW (hAt + j)) (wd (oIdx digestBase j))]) :
+    (hr : r ∈ [lowRow fK (openOut + 8 * 32 + j) (lW (hAt + j)),
+     lowRow fK (innerMsg bankBase j) (lW (hAt + j)),
+     eqRow fK (oW (h0At + j)) (wd (lW (h0At + j))),
+     eqRow fK (oW (hAt + j)) (wd (BankSlab.digestBase bankBase + j))]) :
     r.Sat w :=
   P.close r (List.mem_append_right _ (List.mem_flatMap.2 ⟨j, List.mem_range.2 hj, hr⟩))
 
@@ -321,63 +309,46 @@ private theorem take72 (M : List UInt8) :
 
 theorem close_sound {w : Nat → BitVec 64} (P : Parts w) (hk : w fK = BitVec.allOnes 64) :
     JAct (dec (view w 0)) (dec (view w stateWords)) (dec (view w (2 * stateWords))) := by
+  have shas := sha_sound P
   -- The opening: the left chain's hash is SHA-256 of `inner ‖ serialize (rawOf w accX)`.
-  have oRows : ∀ r ∈ hashRows openBase 32 2080, r.Sat w := fun r hr => P.opening r (List.mem_append_left _ hr)
-  have oLink : ∀ r ∈ rawLinkRows accX (mIdx openBase), r.Sat w := fun r hr =>
-    P.opening r (List.mem_append_right _ hr)
-  have opening := hashRows_sound openBase 32 2080 w (by decide) oRows
-  have hOpen : digestBytes (outVec (openBase + 936 * 32) w) = (dec (view w 0)).h := by
+  have oRows : ∀ r ∈ hashRows (openIv + ·) openMsg 2080 (32 + 1), r.Sat w := fun r hr =>
+    P.opening r (List.mem_append_left _ hr)
+  have oLink : ∀ r ∈ rawLinkRows accX openMsg, r.Sat w := fun r hr => P.opening r (List.mem_append_right _ hr)
+  have opening := hash_sound w (openIv + ·) openMsg openOut 2080 32 (by decide) oRows
+    (fun x hx => shas x (List.mem_append_left _ hx))
+  have hOpen : digestBytes (outVec openOut 32 w) = (dec (view w 0)).h := by
     rw [digest_stream, h_view]
     apply stream_congr
     intro j hj
-    have e := lowRow_sound (closeWord P hj (r := lowRow fK (oIdx openOut j) (lW (hAt + j)))
+    have e := lowRow_sound (closeWord P hj (r := lowRow fK (openOut + 8 * 32 + j) (lW (hAt + j)))
       List.mem_cons_self) hk
     exact e.trans (by simp only [lW, Nat.zero_add])
-  -- The bank hash.
-  have b1 : ∀ r ∈ hashRows bankBase 1 72, r.Sat w := fun r hr =>
-    P.bank r (List.mem_append_left _ (List.mem_append_left _ (List.mem_append_left _ hr)))
-  have b2 : ∀ r ∈ hashRows outerBase 32 2080, r.Sat w := fun r hr =>
-    P.bank r (List.mem_append_left _ (List.mem_append_left _ (List.mem_append_right _ hr)))
-  have b3 : ∀ r ∈ innerLinkRows, r.Sat w := fun r hr =>
-    P.bank r (List.mem_append_left _ (List.mem_append_right _ hr))
-  have b4 : ∀ r ∈ rawLinkRows accS (mIdx outerBase), r.Sat w := fun r hr =>
-    P.bank r (List.mem_append_right _ hr)
-  have inner := hashRows_sound bankBase 1 72 w (by decide) b1
-  have outer := hashRows_sound outerBase 32 2080 w (by decide) b2
-  have innerLink : (stream (fun j => u (w (mIdx outerBase j))) (16 * (32 + 1))).take 32 =
-      digestBytes (outVec (bankBase + 936 * 1) w) := by
-    have t := stream_take (fun j => u (w (mIdx outerBase j))) 8 520
-    rw [show 4 * 8 = 32 from rfl, show 8 + 520 = 16 * (32 + 1) from rfl] at t
-    rw [t, digest_stream]
-    apply stream_congr
-    intro j hj
-    have e := (eqLin_sat_iff w _ _).1 (b3 _ (List.mem_map.2 ⟨j, List.mem_range.2 hj, rfl⟩))
-    rw [eval_word, eval_word] at e
-    rw [e]
-  have hA : (msgBytes bankBase (1 + 1) w).take 32 = (dec (view w 0)).h := by
-    have t := stream_take (fun j => u (w (mIdx bankBase j))) 8 24
-    rw [show 4 * 8 = 32 from rfl, show 8 + 24 = 16 * (1 + 1) from rfl] at t
+  -- The bank hash, with the inner message's first eight words the left chain's hash.
+  have hA : (msgBytes (innerMsg bankBase) 2 w).take 32 = (dec (view w 0)).h := by
+    have t := stream_take (fun j => u (w (innerMsg bankBase j))) 8 24
+    rw [show 4 * 8 = 32 from rfl, show 8 + 24 = 16 * 2 from rfl] at t
     rw [msgBytes, t, h_view]
     apply stream_congr
     intro j hj
-    have e := lowRow_sound (closeWord P hj (r := lowRow fK (mIdx bankBase j) (lW (hAt + j)))
+    have e := lowRow_sound (closeWord P hj (r := lowRow fK (innerMsg bankBase j) (lW (hAt + j)))
       (List.mem_cons_of_mem _ List.mem_cons_self)) hk
     simp only [lW, Nat.zero_add] at e ⊢
     rw [e]
-  have lenM : (msgBytes bankBase (1 + 1) w).length = 128 := by rw [length_msgBytes]
-  have lenS : (((msgBytes bankBase (1 + 1) w).drop 32).take 8).length = 8 := by
+  have lenM : (msgBytes (innerMsg bankBase) 2 w).length = 128 := by rw [length_msgBytes]
+  have lenS : (((msgBytes (innerMsg bankBase) 2 w).drop 32).take 8).length = 8 := by
     simp only [List.length_take, List.length_drop, lenM]; rfl
-  have dig : (dec (view w (2 * stateWords))).h = digestBytes (outVec digestBase w) := by
-    rw [digest_stream, h_view]
+  have dig : (dec (view w (2 * stateWords))).h = digestBytes (digestOf bankBase w) := by
+    rw [digestOf, digest_stream, h_view]
     apply stream_congr
     intro j hj
-    have e := eqRow_sound (closeWord P hj (r := eqRow fK (oW (hAt + j)) (wd (oIdx digestBase j)))
+    have e := eqRow_sound (closeWord P hj (r := eqRow fK (oW (hAt + j)) (wd (BankSlab.digestBase bankBase + j)))
       (List.mem_cons_of_mem _ (List.mem_cons_of_mem _ (List.mem_cons_of_mem _ List.mem_cons_self)))) hk
     rw [eval_word] at e
     simp only [oW, Nat.add_assoc] at e ⊢
-    rw [e]
-  apply JAct.close _ _ _ (UInt64.ofNat (Fold.leNat (((msgBytes bankBase (1 + 1) w).drop 32).take 8)))
-    (((msgBytes bankBase (1 + 1) w).drop 40).take 32) ((msgBytes openBase (32 + 1) w).take 32) (rawOf w accX)
+    rw [e, BankSlab.digestBase, Nat.add_assoc]
+  apply JAct.close _ _ _ (UInt64.ofNat (Fold.leNat (((msgBytes (innerMsg bankBase) 2 w).drop 32).take 8)))
+    (((msgBytes (innerMsg bankBase) 2 w).drop 40).take 32) ((msgBytes openMsg (32 + 1) w).take 32)
+    (rawOf w accX)
   · rw [banks_view, Nat.zero_add]; exact bitRow_sound (closeHead P (r := bitRow fK (lW tagAt) true) (by simp)) hk
   · rw [banks_view]; exact bitRow_sound (closeHead P (r := bitRow fK (rW tagAt) false) (by simp)) hk
   · rw [active_view]; exact bitRow_sound (closeHead P (r := bitRow fK (rW activeAt) false) (by simp)) hk
@@ -398,7 +369,7 @@ theorem close_sound {w : Nat → BitVec 64} (P : Parts w) (hk : w fK = BitVec.al
     omega
   · simp only [List.length_take, List.length_drop, lenM]; rfl
   · simp only [List.length_take, length_msgBytes]; rfl
-  · rw [← hOpen, ← opening, msgBytes, rawLink_take oLink]
+  · rw [← hOpen, ← opening, rawLink_msg accX openMsg w oLink]
   · rw [banks_view, ← oW, eqRow_sound (closeHead P (r := eqRow fK (oW tagAt) (SlabLin.const 1#64)) (by simp)) hk,
       eval_const]
     rfl
@@ -410,8 +381,8 @@ theorem close_sound {w : Nat → BitVec 64} (P : Parts w) (hk : w fK = BitVec.al
     rw [eval_word] at e
     simp only [oW, lW, Nat.add_assoc, Nat.zero_add] at e ⊢
     rw [e]
-  · rw [dig, show digestBase = outerBase + 936 * 32 from rfl, ← outer, msgBytes, rawLink_take b4, innerLink,
-      ← inner, take72, hA, bankHash, le64_leNat _ lenS, ← rawOf_accS P]
+  · rw [dig, BankSlab.bankRows_hash accS bankBase w P.bank (fun x hx => shas x (List.mem_append_right _ hx))
+      (by rw [innerOf, take72, hA, le64_leNat _ lenS]), rawOf_accS P]
   · rw [k_view, k_view, ← oW,
       eqRow_sound (closeHead P (r := eqRow fK (oW kAt) (wd addS)) (by simp)) hk, eval_word, ← add_sound P,
       eqRow_sound (closeHead P (r := eqRow fK addX (wd (lW kAt))) (by simp)) hk,

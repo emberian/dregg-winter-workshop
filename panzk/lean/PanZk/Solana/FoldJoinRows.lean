@@ -20,21 +20,24 @@ words: one adder (`n` of a concatenation, `k` of a close or a chain), the 1024 c
 `SHA-256(inner ‖ serialize raw)` and the bank hash. Every gadget is satisfiable for any words it
 reads, so the prover fills them in every mode.
 
-The two SHA-256 computations are `Sha256Chain.hashRows` chains (33 compressions for the opening,
-2 + 33 for the bank hash): a cycle program is a `WordCircuit`, which has AND rows only.
+Both hashes are stated as SHA-256 add-rotate-xor instances, as the bank circuits state them: the
+opening is a `Sha256ArxChain` chain of 33 instances with `BankSlab.rawLinkRows` tying its message to
+`serialize accX`, the bank hash is `BankSlab.bankRows accS` with `BankSlab.bankInsts` (35). A cycle
+program is a `WordCircuit`, which has AND rows only, so `Sha256ArxChain.instsRows` discharges the
+68 instances with one compression region each (`shaRows`).
 
 Words: the two input states and the output state, then the selectors, the order check of a
 concatenation (the zero tests of both `n`, the address bytes and their borrow chain, the selects
 of `first` and `last`), the shared adder, the bound on the closed bank's number of changes, the
-coordinate adders (`accX` the left operand, which is the opened parent vector in a close),
-then the opening hash and the bank hash.
+coordinate adders (`accX` the left operand, which is the opened parent vector in a close), the
+opening chain's words, the bank hash's words, then the 68 compression regions.
 -/
 
 namespace PanZk.Solana.FoldJoin
 
 open Dsig.Compiler.SlabCircuit Dsig.Compiler.SlabGadgets Dsig.Compiler.SlabDsl
-open PanZk.Passkey.Sha256Slab (wd oIdx addRow sumLin)
-open PanZk.Passkey.Sha256Chain (mIdx hashRows linkByteRow)
+open PanZk.Passkey.Sha256Slab (wd addRow sumLin)
+open PanZk.Passkey.Sha256ArxChain (hashRows chainInsts instsRows)
 open PanZk.Zkvm.WordCompile (WordCircuit slabRowToWord)
 open PanZk.Solana.Fold (stateWords tagAt h0At hAt kAt nAt firstAt lastAt activeAt accAt)
 
@@ -77,14 +80,15 @@ def boundC : Nat := wBase + 122
 def accX (i : Fin 1024) : Nat := wBase + 123 + i.val
 def accC (i : Fin 1024) : Nat := wBase + 1147 + i.val
 def accS (i : Fin 1024) : Nat := wBase + 2171 + i.val
-/-- The opening hash: 33 compressions. -/
-def openBase : Nat := wBase + 3195
-def openOut : Nat := openBase + 936 * 32
-/-- The bank hash: the inner hash (2 compressions), the outer hash (33) from `outerBase`. -/
-def bankBase : Nat := openBase + 936 * 33
-def outerBase : Nat := bankBase + 936 * 2
-def digestBase : Nat := outerBase + 936 * 32
-def joinWords : Nat := bankBase + 936 * 35
+/-- The opening chain: initial hash value, 528 message words, the 33 instances' outputs. -/
+def openIv : Nat := wBase + 3195
+def openMsg (j : Nat) : Nat := wBase + 3203 + j
+def openOut : Nat := wBase + 3731
+/-- The bank hash's words (`BankSlab.bankWords`). -/
+def bankBase : Nat := wBase + 3995
+/-- The 68 compression regions. -/
+def shaBase : Nat := bankBase + PanZk.Solana.BankSlab.bankWords
+def joinWords : Nat := shaBase + 936 * 68
 
 /-! ## Row shapes -/
 
@@ -103,13 +107,6 @@ def lowRow (g a b : Nat) : SlabAndRow :=
 /-- All-ones when the top bit of word `c` is set, otherwise zero. -/
 def mask (c : Nat) : SlabLin := SlabLin.shift c (.sar 63)
 
-/-- Message byte `32 + q` of the chain whose message word `j` is `mw j` is byte `q mod 2`
-(little-endian) of coordinate `q / 2`: the message is `inner ‖ serialize raw`. -/
-def rawLinkRows (acc : Fin 1024 → Nat) (mw : Nat → Nat) : List SlabAndRow :=
-  (List.range 2048).map fun q =>
-    linkByteRow (mw ((32 + q) / 4)) ((32 + q) % 4)
-      (acc ⟨q / 2 % 1024, Nat.mod_lt _ (by decide)⟩) (3 - q % 2)
-
 /-! ## Rows -/
 
 def modeRows : List SlabAndRow := [boolRow fC, boolRow fK, boolRow fH, oneRow [fC, fK, fH]]
@@ -120,19 +117,15 @@ def accRows : List SlabAndRow :=
     [addRow (wd (accX i)) (wd (rW (accAt + i.val))) (accC i),
      SlabAndRow.eqLin (wd (accS i)) (sumLin (wd (accX i)) (wd (rW (accAt + i.val))) (accC i))]
 
-/-- SHA-256 of `inner ‖ serialize (accX)`: 2080 bytes. -/
+/-- SHA-256 of `inner ‖ serialize (accX)`: 2080 bytes in 33 blocks. -/
 def openRows : List SlabAndRow :=
-  hashRows openBase 32 2080 ++ rawLinkRows accX (mIdx openBase)
+  hashRows (openIv + ·) openMsg 2080 33 ++ PanZk.Solana.BankSlab.rawLinkRows accX openMsg
 
-/-- The outer message's first eight words are the inner digest. -/
-def innerLinkRows : List SlabAndRow :=
-  (List.range 8).map fun j => SlabAndRow.eqLin (wd (mIdx outerBase j)) (wd (oIdx (bankBase + 936) j))
+def openInsts : List (List Nat × List Nat) := chainInsts (openIv + ·) openMsg openOut 33
 
-/-- The bank hash of `accS` (`BankSlab.bankHash`): the inner hash of 72 bytes, the outer hash of
-its digest and `serialize (accS)`. -/
-def bankRows : List SlabAndRow :=
-  hashRows bankBase 1 72 ++ hashRows outerBase 32 2080 ++ innerLinkRows ++
-    rawLinkRows accS (mIdx outerBase)
+/-- The 68 compressions as rows. -/
+def shaRows : List SlabAndRow :=
+  instsRows (openInsts ++ PanZk.Solana.BankSlab.bankInsts bankBase) shaBase
 
 /-- Concatenate two runs of changes. -/
 def concatRows : List SlabAndRow :=
@@ -162,8 +155,10 @@ def closeRows : List SlabAndRow :=
    eqRow fK (oW tagAt) (SlabLin.const 1#64),
    eqRow fK addX (wd (lW kAt)), eqRow fK addY (SlabLin.const 1#64), eqRow fK (oW kAt) (wd addS)] ++
   (List.range 8).flatMap fun j =>
-    [lowRow fK (oIdx openOut j) (lW (hAt + j)), lowRow fK (mIdx bankBase j) (lW (hAt + j)),
-     eqRow fK (oW (h0At + j)) (wd (lW (h0At + j))), eqRow fK (oW (hAt + j)) (wd (oIdx digestBase j))]
+    [lowRow fK (openOut + 8 * 32 + j) (lW (hAt + j)),
+     lowRow fK (PanZk.Solana.BankSlab.innerMsg bankBase j) (lW (hAt + j)),
+     eqRow fK (oW (h0At + j)) (wd (lW (h0At + j))),
+     eqRow fK (oW (hAt + j)) (wd (PanZk.Solana.BankSlab.digestBase bankBase + j))]
 
 /-- Chain two chains of banks. -/
 def chainRows : List SlabAndRow :=
@@ -176,7 +171,7 @@ def chainRows : List SlabAndRow :=
 
 def joinRows : List SlabAndRow :=
   modeRows ++ addNoOverflowRows addX addY addS ++ accRows ++ concatRows ++ closeRows ++
-    chainRows ++ openRows ++ bankRows
+    chainRows ++ openRows ++ PanZk.Solana.BankSlab.bankRows accS bankBase ++ shaRows
 
 /-! ## The program -/
 
@@ -189,6 +184,6 @@ def joinCircuit : WordCircuit :=
 def joinPorts : PanZk.Zkvm.CycleSound.Ports :=
   ⟨List.range (2 * stateWords), (List.range stateWords).map (· + 2 * stateWords), [], []⟩
 
-theorem joinWords_eq : joinWords = 70725 := rfl
+theorem joinWords_eq : joinWords = 72365 := rfl
 
 end PanZk.Solana.FoldJoin
