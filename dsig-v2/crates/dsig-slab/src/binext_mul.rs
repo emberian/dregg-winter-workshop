@@ -1179,29 +1179,6 @@ fn prove_ext_outer_unpadded(
     (rounds, challenges, finals)
 }
 
-fn prove_quad_inner(
-    mut w: Vec<BinExt>,
-    mut m: Vec<BinExt>,
-    label: &[u8],
-    tx: &mut Tx<'_>,
-) -> (Vec<[BinExt; 2]>, Vec<BinExt>, BinExt) {
-    assert_eq!(w.len(), m.len());
-    assert!(w.len().is_power_of_two());
-    let vars = w.len().trailing_zeros() as usize;
-    let mut rounds = Vec::with_capacity(vars);
-    let mut point = Vec::with_capacity(vars);
-    for _ in 0..vars {
-        let msg = pair_products_c02(&w, &m);
-        let sent = tx.send_pair(label, msg);
-        let r = tx.draw_challenge();
-        rounds.push(sent);
-        point.push(r);
-        w = fold(&w, r);
-        m = fold(&m, r);
-    }
-    (rounds, point, m[0])
-}
-
 /// Slot-granular factored inner sumcheck avoiding `512 * num_slots` (`40,960 B`/slot) bit-level
 /// `BinExt` buffers during the 9 intra-slot bit rounds (`512×` inner RAM & `clmul` cut, 0 wire
 /// change):
@@ -1561,7 +1538,7 @@ fn prove_binext_inner_factored(
     };
 
     // Step 4: Run the remaining `sv` slot rounds on `w_slot, m_slot`.
-    let (slot_rounds, slot_point, seg_val) = prove_quad_inner(w_slot, m_slot, label, tx);
+    let (slot_rounds, slot_point, seg_val) = crate::quad::prove_c02_rounds(w_slot, m_slot, label, tx);
     rounds.extend(slot_rounds);
     point.extend(slot_point);
     (rounds, point, seg_val)

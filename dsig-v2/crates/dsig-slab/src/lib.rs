@@ -68,6 +68,7 @@ pub mod mem_table;
 mod lean_arena;
 pub mod micro_voleith;
 pub mod piop;
+pub mod quad;
 pub mod pointer_link;
 pub mod self_shout;
 pub mod skip;

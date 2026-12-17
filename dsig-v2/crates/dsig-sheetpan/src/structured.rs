@@ -2742,49 +2742,21 @@ impl CoProver for StructuredLinkCo {
         }
         let eq_lo_scale = cur_eq_b[0];
 
-        let eq6 = eq_table(&point[..BIT_VARS]);
-        let mut lut = [[BinExt::ZERO; 256]; 8];
-        for b in 0..8 {
-            for m in 1usize..256 {
-                let lsb = m.trailing_zeros() as usize;
-                lut[b][m] = lut[b][m & (m - 1)] ^ eq6[8 * b + lsb];
-            }
-        }
-        let mut m_word = vec![BinExt::ZERO; num_words];
-        dsig_field::par::for_each_chunk_mut(&mut m_word, 1 << 11, |off, chunk| {
-            for (i, slot) in chunk.iter_mut().enumerate() {
-                let w = table.words[off + i];
-                if w != 0 {
-                    let bytes = w.to_le_bytes();
-                    let mut acc = lut[0][bytes[0] as usize];
-                    for b in 1..8 {
-                        acc ^= lut[b][bytes[b] as usize];
-                    }
-                    *slot = acc;
-                }
-            }
-        });
+        let eq6: [BinExt; 64] = eq_table(&point[..BIT_VARS]).try_into().unwrap();
         for ww in &mut w_word {
             if *ww != BinExt::ZERO {
                 *ww *= eq_lo_scale;
             }
         }
 
-        for _ in BIT_VARS..n {
-            let msg = if w_word.len() >= 1 << 12 {
-                dsig_field::sumcheck::quadratic_message(&w_word, &m_word)
-            } else {
-                pair_products_c02(&w_word, &m_word)
-            };
+        let (_, value) = dsig_slab::quad::c02_rounds_on_words(w_word, &table.words[..num_words], &eq6, |msg| {
             t.absorb_ext(LABEL_SL_ROUND, &msg);
             let r = t.challenge_ext();
             _claim = quad_next_claim(_claim, msg, r);
             rounds.push(msg);
             point.push(r);
-            w_word = fold(&w_word, r);
-            m_word = fold(&m_word, r);
-        }
-        let value = m_word[0];
+            r
+        });
         t.absorb_ext(LABEL_SL_VAL, &[value]);
         Ok((StructuredLinkProof { rounds, value }, vec![(point, value)]))
     }
