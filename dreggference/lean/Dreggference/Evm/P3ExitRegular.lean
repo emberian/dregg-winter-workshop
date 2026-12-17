@@ -229,7 +229,7 @@ structure Sparse where
 -- Compile eight fixed DAG edges per word. The high bit distinguishes
 -- multiplication from addition. The remaining bits are byte addresses
 -- in the packed register bank, always below 0x8000 in this profile.
-private def extra (plan : Sparse) :=
+def extra (plan : Sparse) :=
   let copy := fun i p n => mcopy (c (cell bank i)) (c p) (c (32*n))
   let stream := 0x8000
   let pair := eMload (t 0)

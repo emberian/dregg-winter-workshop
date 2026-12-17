@@ -33,8 +33,12 @@ What these theorems are about is `den exitp.inputCount (program exitp).ops`.
 `P3OrdinaryEvm.exitp_frame` proves that the compiled EVM interpreter
 `progLayout _ (plan exitp) 984 1144` returns the packed words of those two
 registers from its first byte, unless the tape has an explicit Keccak-256
-collision. How the round and mask parts are evaluated (`P3ExitRegular`, its
-extra kernel included) is not proved.
+collision. Of the round part, `P3ExitExtra.kernel_spec` proves that the
+extra kernel's loop and return in `P3ExitRegular.extra` add the kernel's two
+forms to the round evaluator's words, from memory holding the kernel inputs
+`kernelRegs u v g` where `extra` reads them; that the round evaluator before
+it leaves those inputs and its own words, and how the mask part is evaluated,
+are not proved.
 -/
 namespace Dreggference.Evm.P3ExitTape
 set_option autoImplicit false
