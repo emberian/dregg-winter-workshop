@@ -1,6 +1,7 @@
 //! The Keccak GKR layer kernels ([`dsig_vulkan::keccak_gkr`]) one at a time: for each batch size,
-//! the trace into VRAM, one layer's download, the skip-grid sums (weights, bit-matrix product)
-//! and the table, each as wall time and GPU kernel time (minimum over `reps`).
+//! the trace into VRAM, one layer's download, the skip-grid sums (weights, bit-matrix product),
+//! the table and its pack rounds and folds down to one row, each as wall time and GPU kernel time
+//! (minimum over `reps`).
 //!
 //! `cargo build --profile test -p dsig-vulkan --example keccak_gkr_kernels`, then
 //! `keccak_gkr_kernels [log2 instances...] [reps]` (default `14 16 17 3`).
@@ -60,17 +61,27 @@ fn main() {
         });
         let (_, sk, gk, _) = delta(s1, accel.stats());
         let s2 = accel.stats();
-        let tb_ms = best(&mut || {
-            std::hint::black_box(trace.table_checked(12, &coef).unwrap());
-        });
+        let tb_ms = best(&mut || trace.table_checked(12, &coef).unwrap());
         let (.., tbk) = delta(s2, accel.stats());
+        let s3 = accel.stats();
+        let tail_ms = best(&mut || {
+            trace.table_checked(12, &coef).unwrap();
+            for _ in 0..groups.trailing_zeros() {
+                std::hint::black_box(trace.tail_round_checked(&weights, &weights, false).unwrap());
+                trace.fold_checked(weights[7]).unwrap();
+            }
+            std::hint::black_box(trace.rows_checked().unwrap());
+        });
+        let tlk = accel.stats().tail_kernel_ms - s3.tail_kernel_ms;
         let r = reps as f64;
         println!(
-            "2^{log:<2} trace {t_ms:8.2} ms (kernel {:7.2}) | layer download {l_ms:7.2} ms | grid {g_ms:7.2} ms (scale {:6.2}, product+reduce {:6.2}) | table {tb_ms:7.2} ms (kernels {:6.2})",
+            "2^{log:<2} trace {t_ms:8.2} ms (kernel {:7.2}) | layer download {l_ms:7.2} ms | grid {g_ms:7.2} ms (scale {:6.2}, product+reduce {:6.2}) | table {tb_ms:7.2} ms (kernels {:6.2}) | table + {} pack rounds + row {tail_ms:7.2} ms (round kernels {:6.2})",
             tk / r,
             sk / r,
             gk / r,
             tbk / r,
+            groups.trailing_zeros(),
+            tlk / r,
         );
     }
 }

@@ -415,10 +415,26 @@ impl DeviceTrace for ServiceKeccakTrace {
         self.client.call(false, move |s| s.keccak_trace(id).grid_sums(layer, unsafe { weights.get() }, unsafe { eq_hi.get() }))
     }
 
-    fn table(&self, layer: usize, coef: &[BinExt]) -> Vec<BinExt> {
+    fn table(&self, layer: usize, coef: &[BinExt]) {
         let (id, coef) = (self.id, Lent::new(coef));
         // SAFETY: the lender blocks in `call` until this job has finished.
         self.client.call(false, move |s| s.keccak_trace(id).table(layer, unsafe { coef.get() }))
+    }
+
+    fn tail_round(&self, weights: &[BinExt], lin: &[BinExt], need_one: bool) -> Vec<[BinExt; 3]> {
+        let (id, weights, lin) = (self.id, Lent::new(weights), Lent::new(lin));
+        // SAFETY: the lender blocks in `call` until this job has finished.
+        self.client.call(false, move |s| s.keccak_trace(id).tail_round(unsafe { weights.get() }, unsafe { lin.get() }, need_one))
+    }
+
+    fn fold(&self, x: BinExt) {
+        let id = self.id;
+        self.client.call(false, move |s| s.keccak_trace(id).fold(x))
+    }
+
+    fn rows(&self) -> Vec<BinExt> {
+        let id = self.id;
+        self.client.call(false, move |s| s.keccak_trace(id).rows())
     }
 }
 

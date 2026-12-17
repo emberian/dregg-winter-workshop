@@ -1,8 +1,10 @@
 //! The Keccak GKR prover's passes over the whole trace on the GPU
 //! ([`dsig_keccak_gkr::KeccakGkrAccelerator`]): the trace stays in VRAM, and each layer asks for
 //! the sums over its skip grid (product sums and mixed points from one GF(2) bit-matrix product,
-//! `keccak_gkr_scale` + `keccak_gkr_grid` + `keccak_gkr_reduce`) and for its table
-//! (`keccak_gkr_lut` + `keccak_gkr_table`). The definitions are in [`dsig_keccak_gkr::accel`];
+//! `keccak_gkr_scale` + `keccak_gkr_grid` + `keccak_gkr_reduce`), forms its table in VRAM
+//! (`keccak_gkr_lut` + `keccak_gkr_table`) and runs the remaining pack rounds and folds there
+//! (`keccak_gkr_tail`, `keccak_gkr_fold`, bitsliced), so only one 1600-element row per layer
+//! comes back. The definitions are in [`dsig_keccak_gkr::accel`];
 //! every value is a sum of the same field products the CPU forms, so a proof made inside
 //! [`dsig_keccak_gkr::with_keccak_gkr_accelerator`] has the CPU proof's bytes.
 //!
@@ -77,6 +79,9 @@ pub struct KeccakGkrGpuStats {
     /// The bit-matrix product and its reduction (`keccak_gkr_grid`, `keccak_gkr_reduce`).
     pub grid_kernel_ms: f64,
     pub table_kernel_ms: f64,
+    pub tail_calls: usize,
+    /// The pack rounds and folds on the table.
+    pub tail_kernel_ms: f64,
 }
 
 /// The Keccak GKR accelerator on a Vulkan device.
@@ -139,8 +144,13 @@ impl GpuKeccakGkrAccelerator {
             coef: dev.buffer((MIN_INSTANCES * 40) as u64)?,
             lut: dev.buffer(32 * 256 * 40)?,
             table: dev.buffer((groups * STATE_BITS * 40) as u64)?,
+            table_b: dev.buffer(((groups / 2).max(1) * STATE_BITS * 40) as u64)?,
+            lin: dev.buffer((STATE_BITS * 40) as u64)?,
+            x: dev.buffer(40)?,
+            tail: dev.buffer(((groups / 2).max(1) * 5 * 3 * 40) as u64)?,
         };
-        Ok(GpuKeccakTrace { accel: self.clone(), trace, layers: rounds + 1, bufs })
+        let state = Cell::new(TableState { rows: 0, in_b: false });
+        Ok(GpuKeccakTrace { accel: self.clone(), trace, layers: rounds + 1, bufs, state })
     }
 }
 
@@ -150,6 +160,7 @@ pub struct GpuKeccakTrace {
     trace: GpuTrace,
     layers: usize,
     bufs: LayerBuffers,
+    state: Cell<TableState>,
 }
 
 /// The layer kernels' buffers, made once per trace (every layer has the same shapes).
@@ -162,7 +173,22 @@ struct LayerBuffers {
     sums: Buffer,
     coef: Buffer,
     lut: Buffer,
+    /// The table (`groups` rows of 1600) and the other half of the folds' ping-pong
+    /// (`groups / 2` rows).
     table: Buffer,
+    table_b: Buffer,
+    lin: Buffer,
+    /// The fold challenge.
+    x: Buffer,
+    /// Five partial `[z, o, i]` triples per pair of rows.
+    tail: Buffer,
+}
+
+/// Where the current table is: its rows, and whether it is in `table_b`.
+#[derive(Clone, Copy)]
+struct TableState {
+    rows: usize,
+    in_b: bool,
 }
 
 impl GpuKeccakTrace {
@@ -239,15 +265,14 @@ impl GpuKeccakTrace {
         Ok(flat.chunks_exact(PRODUCT_BITS).map(|c| c.try_into().expect("47 coefficients")).collect())
     }
 
-    /// `T[g 1600 + j]` of [`dsig_keccak_gkr::accel`] for trace layer `layer` and `coef` (256).
-    pub fn table_checked(&self, layer: usize, coef: &[BinExt]) -> Result<Vec<BinExt>, Error> {
+    /// Form `T[g 1600 + j]` of [`dsig_keccak_gkr::accel`] for trace layer `layer` and `coef`
+    /// (256) in VRAM, as the current table.
+    pub fn table_checked(&self, layer: usize, coef: &[BinExt]) -> Result<(), Error> {
         self.check_layer(layer)?;
         if coef.len() != MIN_INSTANCES {
             return Err(Error::Shape(format!("{} table coefficients (want {MIN_INSTANCES})", coef.len())));
         }
-        let dev = &self.accel.dev;
         let groups = self.groups();
-        let out_bytes = (groups * STATE_BITS * 40) as u64;
         let b = &self.bufs;
         let steps = [
             Step::Upload(&b.coef, binexts_as_bytes(coef)),
@@ -260,14 +285,79 @@ impl GpuKeccakTrace {
                 crate::to_u32(5 * groups, "workgroups")?,
             ),
             Step::TimerStop,
-            Step::Download(&b.table, 0, out_bytes),
         ];
-        let table = dev.run_with(&steps, |s| binexts_par(s[0]))?;
+        self.accel.dev.run_with(&steps, |_| ())?;
         self.accel.record(|s, ms| {
             s.table_calls += 1;
             s.table_kernel_ms += ms;
         });
-        Ok(table)
+        self.state.set(TableState { rows: groups, in_b: false });
+        Ok(())
+    }
+
+    fn current(&self) -> (&Buffer, &Buffer, TableState) {
+        let st = self.state.get();
+        if st.in_b { (&self.bufs.table_b, &self.bufs.table, st) } else { (&self.bufs.table, &self.bufs.table_b, st) }
+    }
+
+    /// The pack round on the current table: per pair of rows, `[z, o, i]` before the `eq`
+    /// weights (`dsig_keccak_gkr::DeviceTrace::tail_round`).
+    pub fn tail_round_checked(&self, weights: &[BinExt], lin: &[BinExt], need_one: bool) -> Result<Vec<[BinExt; 3]>, Error> {
+        let (cur, _, st) = self.current();
+        if weights.len() != STATE_BITS || lin.len() != STATE_BITS || st.rows < 2 {
+            return Err(Error::Shape(format!("{} weights, {} linear terms, {} table rows", weights.len(), lin.len(), st.rows)));
+        }
+        let pairs = st.rows / 2;
+        let b = &self.bufs;
+        let out_bytes = (pairs * 5 * 3 * 40) as u64;
+        let steps = [
+            Step::Upload(&b.weights, binexts_as_bytes(weights)),
+            Step::Upload(&b.lin, binexts_as_bytes(lin)),
+            Step::TimerStart,
+            Step::Dispatch(
+                Kernel::KeccakGkrTail,
+                vec![cur, &b.weights, &b.lin, &b.tail],
+                [need_one as u32, 0, 0, 0],
+                crate::to_u32(5 * pairs, "workgroups")?,
+            ),
+            Step::TimerStop,
+            Step::Download(&b.tail, 0, out_bytes),
+        ];
+        let parts = self.accel.dev.run_with(&steps, |s| copy_bytes_to_binexts(s[0]))?;
+        self.accel.record(|s, ms| {
+            s.tail_calls += 1;
+            s.tail_kernel_ms += ms;
+        });
+        Ok(parts
+            .chunks_exact(15)
+            .map(|p| core::array::from_fn(|k| (0..5).fold(BinExt::ZERO, |acc, s| acc ^ p[3 * s + k])))
+            .collect())
+    }
+
+    /// Fold the current table's rows in pairs at `x`.
+    pub fn fold_checked(&self, x: BinExt) -> Result<(), Error> {
+        let (src, dst, st) = self.current();
+        if st.rows < 2 {
+            return Err(Error::Shape(format!("fold of a table with {} rows", st.rows)));
+        }
+        let n = st.rows / 2 * STATE_BITS;
+        let steps = [
+            Step::Upload(&self.bufs.x, binexts_as_bytes(core::slice::from_ref(&x))),
+            Step::TimerStart,
+            Step::Dispatch(Kernel::KeccakGkrFold, vec![src, &self.bufs.x, dst], [crate::to_u32(n, "elements")?, 0, 0, 0], crate::groups64(n)?),
+            Step::TimerStop,
+        ];
+        self.accel.dev.run_with(&steps, |_| ())?;
+        self.accel.record(|s, ms| s.tail_kernel_ms += ms);
+        self.state.set(TableState { rows: st.rows / 2, in_b: !st.in_b });
+        Ok(())
+    }
+
+    /// The current table's rows.
+    pub fn rows_checked(&self) -> Result<Vec<BinExt>, Error> {
+        let (cur, _, st) = self.current();
+        let bytes = (st.rows * STATE_BITS * 40) as u64;
+        self.accel.dev.run_with(&[Step::Download(cur, 0, bytes)], |s| binexts_par(s[0]))
     }
 }
 
@@ -281,8 +371,21 @@ impl DeviceTrace for GpuKeccakTrace {
             .unwrap_or_else(|e| panic!("Vulkan Keccak GKR grid sums failed inside the GPU accelerator scope: {e}"))
     }
 
-    fn table(&self, layer: usize, coef: &[BinExt]) -> Vec<BinExt> {
+    fn table(&self, layer: usize, coef: &[BinExt]) {
         self.table_checked(layer, coef).unwrap_or_else(|e| panic!("Vulkan Keccak GKR table failed inside the GPU accelerator scope: {e}"))
+    }
+
+    fn tail_round(&self, weights: &[BinExt], lin: &[BinExt], need_one: bool) -> Vec<[BinExt; 3]> {
+        self.tail_round_checked(weights, lin, need_one)
+            .unwrap_or_else(|e| panic!("Vulkan Keccak GKR pack round failed inside the GPU accelerator scope: {e}"))
+    }
+
+    fn fold(&self, x: BinExt) {
+        self.fold_checked(x).unwrap_or_else(|e| panic!("Vulkan Keccak GKR fold failed inside the GPU accelerator scope: {e}"))
+    }
+
+    fn rows(&self) -> Vec<BinExt> {
+        self.rows_checked().unwrap_or_else(|e| panic!("Vulkan Keccak GKR table download failed inside the GPU accelerator scope: {e}"))
     }
 }
 
