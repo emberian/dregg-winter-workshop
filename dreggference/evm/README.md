@@ -11,36 +11,24 @@ uses an empty memo and needs no publication. This is experimental testnet
 software. The proof has no certified privacy tier. Deposits, withdrawals,
 gas payers and transfer timing are public.
 
-### Checking the Sepolia deployment
+### Deploying on Sepolia
 
-The [vault](https://sepolia.etherscan.io/address/0x8461d91c0f17cfb7945646b4a911ad92f7bfef40)
-and [router](https://sepolia.etherscan.io/address/0xba7a2b51f7d4ab932fa1822690d0767524007d93)
-were linked for Sepolia chain 11155111. The
-[bootstrap transaction](https://sepolia.etherscan.io/tx/0x8658385f1a7202aef16640d0c0b84ebba4da17e72a0f7a210b8311ab2c9e7fdd)
-completed at block 12,347,498. The twelve successful creation transactions
-used 227,159,995 gas and cost 0.001634613045822253 test ETH. Four earlier
-attempts with local gas limits failed and cost another 0.000074935222204950
-test ETH. The fresh build begins at nonce 4 to account for those attempts.
-
-To reconstruct the deployment record, run the following commands from
-the repository root with solc 0.8.30 and a Sepolia RPC that serves
-state at the deployment block. They send no public transactions.
-
-```sh
-work=$(mktemp -d)
-scripts/emit-pool5 s03-sepolia "$work/modules"
-cargo run --locked -p dreggference-p3 --bin pool5-plan -- "$work/modules" "$work/plan.json"
-cargo run --locked -p dreggference-p3 --bin pool5-plan -- verify "$work/plan.json" "$RPC_URL" \
-  0x8658385f1a7202aef16640d0c0b84ebba4da17e72a0f7a210b8311ab2c9e7fdd "$work/ethereum-deployment.json"
-```
-
-[`P3LocalLink.linkSepolia`](../lean/Dreggference/Evm/P3LocalLink.lean) links the
-eleven modules and the vault; every runtime hash matches the record. The
-verifier checks the bootstrap transaction's input against the plan, every
-runtime at the receipt block, the vault configuration and the router callback.
-The SHA-256 digest of the resulting `ethereum-deployment.json` is
-`10012b2689d42d8a1f016629b41dde10996dcfe4817674cb884299f74a6f344a`, the
-same as [the served record](../web/public/ethereum-deployment.json).
+Every deployment is fresh: nothing on chain is kept. One plan covers all
+Ethereum contracts. `scripts/emit-pool5 exitp CHAIN DEPLOYER NONCE DIR` links
+the Lean programs for that chain, deployer and first nonce: the eleven S03
+programs with the ExitP router, the vault, the ten ExitP programs and the P12
+kernel. `eth-deploy plan DIR WORKER WORKER_OWNER WEI_PER_TICK plan.json`
+([deployment.rs](../crates/dreggference-p3/src/deployment.rs)) adds the
+[bootstrap](script/PaymentBootstrap.sol) and the
+[inference escrow](script/InferenceLease.sol) (solc 0.8.30), and rehearses all
+24 CREATEs on a private Anvil with the same chain id. After the owner has sent
+them, `eth-deploy verify plan.json RPC BOOTSTRAP_TX LAST_EXITP_TX ESCROW_TX OUT_DIR [NETWORK.json [PUBLIC_RPC]]`
+writes `ethereum-deployment.json` and `inference-deployment.json` and the
+`ethereum` section of the network description. The steps are in
+[the runbook](../../docs/notes/fi-operations.md#sepolia-redeploy). The test
+`sepolia_redeploy_on_anvil` in dreggference-p3 runs the same plan on Anvil with
+chain id 11155111, then a deposit, an S03 transfer, an ExitP withdrawal and an
+escrow open, collect and refund.
 
 ### Rehearsing a new deployment
 
@@ -52,7 +40,7 @@ flash fills and cross-chain actions are absent. The general vault used in
 other experiments below has a larger interface.
 
 The local rehearsal emits the modules from Lake, plans with
-`pool5-plan`, deploys to a fresh loopback Anvil and settles from Chrome.
+`eth-deploy payment`, deploys to a fresh loopback Anvil and settles from Chrome.
 See [the dreggference-p3 README](../crates/dreggference-p3/README.md#reproduce-the-funded-run).
 
 ```sh
@@ -63,7 +51,7 @@ A deployment schedule is a chain id, a deployer and a first nonce.
 `scripts/emit-pool5 s03|exitp CHAIN DEPLOYER NONCE DIR` links the programs for it in
 Lean ([P3LocalLink](../lean/Dreggference/Evm/P3LocalLink.lean) `linkAtomic`,
 [ExitP](../lean/Dreggference/Evm/ExitP.lean) `linkAt`) and writes them with
-`schedule.json`; `pool5-plan DIR plan.json`
+`schedule.json`; `eth-deploy plan DIR …`
 ([deployment.rs](../crates/dreggference-p3/src/deployment.rs)) plans from that
 directory. Every router requires `CHAINID` to equal its chain id; in Lean,
 `NativePayment.atomicWithExit_chain` and `configuredFor_chain` state that the
@@ -95,17 +83,16 @@ in the same transaction. The bootstrap then becomes a three-byte reverting
 contract in the unused bridge slot. No separately callable initialization
 step is needed.
 
-After deployment, rebuild the plan and check the bootstrap transaction,
-every runtime hash and the vault configuration at the receipt block. An
-ExitP plan adds ten CREATEs after the bootstrap; give the last one's hash too,
-and its runtimes are read at that block.
-The reader rechecks that block's hash. Choose a sufficiently confirmed
+After deployment, `eth-deploy verify` checks the bootstrap, the last ExitP
+CREATE and the escrow CREATE against the plan, every runtime hash (the ExitP
+programs at the last one's block), the vault configuration, the router callback
+and the five escrow terms. The reader rechecks that block's hash. Choose a sufficiently confirmed
 receipt for publication. The verification command itself does not wait for
 finality.
 
 ```sh
-cargo run --locked -p dreggference-p3 --bin pool5-plan -- verify "$work/plan.json" "$RPC_URL" \
-  "$BOOTSTRAP_TX" [$LAST_EXITP_TX] "$work/ethereum-deployment.json"
+cargo run --locked -p dreggference-p3 --bin eth-deploy -- verify "$work/plan.json" "$RPC_URL" \
+  "$BOOTSTRAP_TX" "$LAST_EXITP_TX" "$ESCROW_TX" "$work/records"
 ```
 
 Serve the resulting `ethereum-deployment.json` under the site root and pin

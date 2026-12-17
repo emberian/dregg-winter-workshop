@@ -1,7 +1,6 @@
 //! Private integration runner. The live DPW buyer, encrypted worker,
 //! execution of the generated lease program, and contract are unmodified.
 //! Each case has a fresh Anvil instance and disposable payer and worker.
-mod deployment;
 mod fixture;
 mod local_chain;
 mod private_return;
@@ -604,8 +603,6 @@ fn ordinary(p: &Paths, order: &Order, chain: &Chain, bank: &Bank, case: Case) ->
     println!("native keyless relay paid four ticks, earlier contract-valid voucher refused, retry used one nonce");
     Ok(hash)
 }
-
-pub use deployment::main as deployment;
 
 pub fn run(args: &[String]) -> Result<()> {
     ensure!(args.len()>=4, "expected BUYER WORKER GGUF VERIFIER [--tick 1|2] [--case full|fault|reorg|no-ack|wrong-ack|cuts|relay|all] [--faest BINARY]");

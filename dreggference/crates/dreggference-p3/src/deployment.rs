@@ -147,7 +147,8 @@ fn module(dir: &Path, name: &str) -> Result<(Vec<u8>, Hash)> {
     Ok((init, keccak256(&runtime)))
 }
 
-fn constructor() -> Result<Vec<u8>> {
+/// Creation code of `contract` in `source`, compiled offline by solc 0.8.30 as `src/Experiment.sol`.
+fn solidity(source: &str, contract: &str) -> Result<Vec<u8>> {
     // The contract uses an exact 0.8.30 pragma. Prefer Foundry's offline SVM
     // install, then try solc on PATH. Use no filesystem import callback.
     let solc = env::home_dir()
@@ -158,14 +159,13 @@ fn constructor() -> Result<Vec<u8>> {
                 .find(|path| path.is_file())
         })
         .unwrap_or_else(|| "solc".into());
-    let source = include_str!("../../../evm/script/PaymentBootstrap.sol");
     let input = json!({
         "language": "Solidity",
         "sources": {"src/Experiment.sol": {"content": source}},
         "settings": {
             "viaIR": true, "evmVersion": "cancun",
             "optimizer": {"enabled": true, "runs": 10000},
-            "outputSelection": {"*": {"PaymentBootstrap": ["evm.bytecode.object"]}}
+            "outputSelection": {"*": {contract: ["evm.bytecode.object"]}}
         }
     });
     let mut compiler = Command::new(solc)
@@ -180,10 +180,10 @@ fn constructor() -> Result<Vec<u8>> {
         return Err(format!("solc failed: {}", output.status).into());
     }
     let compiled: Value = serde_json::from_slice(&output.stdout)?;
-    let code = compiled["contracts"]["src/Experiment.sol"]["PaymentBootstrap"]["evm"]["bytecode"]["object"]
+    let code = compiled["contracts"]["src/Experiment.sol"][contract]["evm"]["bytecode"]["object"]
         .as_str()
         .filter(|s| !s.is_empty() && s.is_ascii() && s.len() % 2 == 0)
-        .ok_or_else(|| format!("PaymentBootstrap compilation failed: {}", compiled["errors"]))?;
+        .ok_or_else(|| format!("{contract} compilation failed: {}", compiled["errors"]))?;
     Ok((0..code.len())
         .step_by(2)
         .map(|i| u8::from_str_radix(&code[i..i + 2], 16))
@@ -226,7 +226,7 @@ pub fn plan(dir: &Path) -> Result<Value> {
     let offset = (args.len() + 1) * 32;
     args.push(word(&offset.to_be_bytes()));
     args.push(word(&child.len().to_be_bytes()));
-    let mut init = constructor()?;
+    let mut init = solidity(include_str!("../../../evm/script/PaymentBootstrap.sol"), "PaymentBootstrap")?;
     init.extend_from_slice(args.as_flattened());
     init.extend_from_slice(&child);
     init.resize(init.len() + child.len().next_multiple_of(32) - child.len(), 0);
@@ -383,4 +383,246 @@ pub fn verify(plan: &Value, url: &str, bootstrap_tx: &str, exit_tx: Option<&str>
         fields.insert("exitPTx".into(), json!(hash));
     }
     Ok(record)
+}
+
+// ---------------------------------------------------------------------------
+// The whole Ethereum set: the payment deployment above, then the Lean P12
+// kernel and the InferenceLease escrow from the next two nonces.
+
+const SERVICE_PINS: &str = include_str!("../../../web/src/flows/service-pins.json");
+
+fn service_pin(name: &str) -> Result<Hash> {
+    let pins: Value = serde_json::from_str(SERVICE_PINS)?;
+    let raw = unhex(&json!(format!("0x{}", pins[name].as_str().ok_or("service pin")?)))?;
+    Ok(raw.try_into().map_err(|_| format!("service pin {name}"))?)
+}
+
+/// A private Anvil on loopback with the given chain id. It takes no outside URL.
+pub struct Anvil {
+    child: std::process::Child,
+    pub url: String,
+}
+
+impl Drop for Anvil {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Anvil {
+    pub fn start(chain: u64) -> Result<Self> {
+        let port = std::net::TcpListener::bind(("127.0.0.1", 0))?.local_addr()?.port();
+        let child = Command::new("anvil")
+            .args(["--host", "127.0.0.1", "--port", &port.to_string(), "--hardfork", "osaka"])
+            .args(["--chain-id", &chain.to_string(), "--silent"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("anvil: {e}"))?;
+        let anvil = Self { child, url: format!("http://127.0.0.1:{port}") };
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        loop {
+            if let Ok(id) = anvil.call("eth_chainId", json!([])) {
+                if quantity(&id)? != chain {
+                    return Err("Anvil chain id".into());
+                }
+                return Ok(anvil);
+            }
+            if std::time::Instant::now() > until {
+                return Err("Anvil did not start".into());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+
+    pub fn call(&self, method: &str, params: Value) -> Result<Value> {
+        let body = json!({"jsonrpc":"2.0","id":1,"method":method,"params":params}).to_string();
+        let out = Command::new("curl")
+            .args(["-qfsS", "--max-time", "300", "-H", "Content-Type: application/json"])
+            .args(["-d", &body, "--url", &self.url])
+            .output()?;
+        if !out.status.success() {
+            return Err(format!("{method}: curl {}", out.status).into());
+        }
+        let mut reply: Value = serde_json::from_slice(&out.stdout)?;
+        match reply.get_mut("result") {
+            Some(result) => Ok(result.take()),
+            None => Err(format!("{method}: {}", reply["error"]).into()),
+        }
+    }
+
+    /// Send one transaction and return its mined receipt, whatever its status.
+    pub fn send(&self, from: &Value, to: Option<&Value>, data: &[u8], value: u128) -> Result<Value> {
+        let mut tx = json!({"from":from,"data":hex(data),"gas":"0x1000000","value":format!("0x{value:x}")});
+        if let Some(to) = to {
+            tx["to"] = to.clone();
+        }
+        let hash = self.call("eth_sendTransaction", json!([tx]))?;
+        for _ in 0..500 {
+            let receipt = self.call("eth_getTransactionReceipt", json!([hash]))?;
+            if !receipt.is_null() {
+                return Ok(receipt);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        Err(format!("transaction {hash} not mined").into())
+    }
+}
+
+/// Send every planned CREATE as the planned deployer from its planned nonce, in order. Each must
+/// succeed at its planned address; a pinned runtime must match. Returns the receipts.
+pub fn deploy(anvil: &Anvil, deployer: &Value, nonce: u64, txs: &[Value]) -> Result<Vec<Value>> {
+    anvil.call("anvil_impersonateAccount", json!([deployer]))?;
+    anvil.call("anvil_setBalance", json!([deployer, "0x56bc75e2d63100000"]))?;
+    anvil.call("anvil_setNonce", json!([deployer, format!("0x{nonce:x}")]))?;
+    let mut receipts = Vec::new();
+    for tx in txs {
+        let receipt = anvil.send(deployer, None, &unhex(&tx["data"])?, 0)?;
+        if receipt["status"] != json!("0x1") || receipt["contractAddress"] != tx["address"] {
+            return Err(format!("CREATE {} failed", tx["name"]).into());
+        }
+        if !tx["runtimeHash"].is_null() {
+            let code = unhex(&anvil.call("eth_getCode", json!([tx["address"], "latest"]))?)?;
+            if json!(hex(&keccak256(&code))) != tx["runtimeHash"] {
+                return Err(fail(tx["name"].as_str().unwrap_or("contract")));
+            }
+        }
+        receipts.push(receipt);
+    }
+    Ok(receipts)
+}
+
+/// The whole Ethereum deployment from one emitted ExitP directory: the payment set, then the
+/// Lean P12 kernel and the escrow for `worker` (signer address) and `owner` (its Pool5 owner
+/// root) at `price` wei per tick, for the model the service pins name. It is rehearsed on a
+/// private Anvil with the plan's chain id, which fixes the escrow's runtime hash and measures
+/// the gas of every CREATE. Nothing is signed.
+pub fn plan_ethereum(dir: &Path, worker: Address, owner: Hash, price: u128) -> Result<Value> {
+    let at = Schedule::read(dir)?;
+    if !at.exit_p || worker == at.deployer || worker == [0; 20] || owner == [0; 32] || price == 0 {
+        return Err("need an ExitP schedule, a separate nonzero worker and owner, a positive price".into());
+    }
+    let payment = plan(dir)?;
+    let (kernel, kernel_hash) = module(dir, "p12")?;
+    let (p12, escrow) = (create(at.deployer, at.nonce + 22), create(at.deployer, at.nonce + 23));
+    let model = service_pin("model_sha256")?;
+    let mut init = solidity(include_str!("../../../evm/script/InferenceLease.sol"), "InferenceLease")?;
+    for arg in [word(&p12), word(&worker), owner, model, word(&price.to_be_bytes())] {
+        init.extend_from_slice(&arg);
+    }
+    let mut txs = payment["txs"].as_array().ok_or("payment txs")?.clone();
+    let tx = |name: &str, address: Address, hash: Value, nonce: u8, data: &[u8]| {
+        json!({"name":name,"address":hex(&address),"runtimeHash":hash,"nonce":nonce,"data":hex(data)})
+    };
+    txs.push(tx("p12", p12, json!(hex(&kernel_hash)), at.nonce + 22, &kernel));
+    txs.push(tx("escrow", escrow, Value::Null, at.nonce + 23, &init));
+
+    let anvil = Anvil::start(at.chain)?;
+    let receipts = deploy(&anvil, &payment["deployer"], at.nonce as u64, &txs)?;
+    let code = unhex(&anvil.call("eth_getCode", json!([hex(&escrow), "latest"]))?)?;
+    let escrow_hash = hex(&keccak256(&code));
+    txs[23]["runtimeHash"] = json!(escrow_hash);
+    let mut total = 0u64;
+    for (tx, receipt) in txs.iter_mut().zip(&receipts) {
+        let used = quantity(&receipt["gasUsed"])?;
+        tx["gasUsed"] = json!(used);
+        total += used;
+    }
+    let mut payment = payment;
+    payment["txs"] = json!(txs[..22]);
+    let inference = json!({
+        "chainId":at.chain, "deployer":hex(&at.deployer), "nonce":at.nonce as u64 + 22,
+        "worker":hex(&worker), "workerOwner":hex(&owner), "weiPerTick":price.to_string(),
+        "modelSha256":hex(&model), "p12":hex(&p12), "escrow":hex(&escrow),
+        "contracts":[
+            {"name":"p12","address":hex(&p12),"runtimeHash":hex(&kernel_hash)},
+            {"name":"escrow","address":hex(&escrow),"runtimeHash":escrow_hash}],
+        "txs": txs[22..]
+    });
+    Ok(json!({
+        "chainId":at.chain, "deployer":hex(&at.deployer), "nonce":at.nonce,
+        "ethereum":payment, "inference":inference, "anvilGas":total
+    }))
+}
+
+/// Check the escrow CREATE, both runtimes and the five escrow terms at its block.
+pub fn verify_inference(plan: &Value, url: &str, escrow_tx: &str) -> Result<Value> {
+    let txs = plan["txs"].as_array().ok_or("inference txs")?;
+    let chain = plan["chainId"].as_u64().ok_or("plan chainId")?;
+    if quantity(&rpc(url, "eth_chainId", json!([]))?)? != chain || txs.len() != 2 {
+        return Err(fail("chain"));
+    }
+    let receipt = mined(url, plan, &txs[1], escrow_tx)?;
+    let block = receipt["blockNumber"].clone();
+    for pin in plan["contracts"].as_array().ok_or("plan contracts")? {
+        let code = unhex(&rpc(url, "eth_getCode", json!([pin["address"], block]))?)?;
+        if json!(hex(&keccak256(&code))) != pin["runtimeHash"] {
+            return Err(fail(pin["name"].as_str().unwrap_or("contract")));
+        }
+    }
+    for name in ["worker", "workerOwner", "weiPerTick", "p12", "modelSha256"] {
+        let expected = if name == "weiPerTick" {
+            let price: u128 = plan[name].as_str().ok_or("price")?.parse()?;
+            word(&price.to_be_bytes())
+        } else {
+            word(&unhex(&plan[name])?)
+        };
+        let call = json!({"to":plan["escrow"],"data":hex(&selector(&format!("{name}()")))});
+        if unhex(&rpc(url, "eth_call", json!([call, block]))?)? != expected {
+            return Err(fail(name));
+        }
+    }
+    if rpc(url, "eth_getBlockByNumber", json!([block, false]))?["hash"] != receipt["blockHash"] {
+        return Err(fail("escrow block"));
+    }
+    let mut record = serde_json::Map::new();
+    record.insert("deploymentTx".into(), json!(escrow_tx));
+    record.insert("deploymentBlock".into(), json!(quantity(&block)?));
+    record.insert("deploymentHash".into(), receipt["blockHash"].clone());
+    for (k, v) in plan.as_object().ok_or("plan object")? {
+        if k != "txs" {
+            record.insert(k.clone(), v.clone());
+        }
+    }
+    Ok(Value::Object(record))
+}
+
+/// Both records of a deployed `plan_ethereum` plan, and the `ethereum` section of a network
+/// description (`dreggfi-network/1`) that names them.
+pub fn verify_ethereum(
+    plan: &Value,
+    url: &str,
+    bootstrap_tx: &str,
+    exit_tx: &str,
+    escrow_tx: &str,
+) -> Result<(Value, Value, Value)> {
+    let payment = verify(&plan["ethereum"], url, bootstrap_tx, Some(exit_tx))?;
+    let inference = verify_inference(&plan["inference"], url, escrow_tx)?;
+    let chain = plan["chainId"].as_u64().ok_or("plan chainId")?;
+    let header = rpc(url, "eth_getBlockByNumber", json!([format!("0x{:x}", payment["deploymentBlock"].as_u64().ok_or("block")?), false]))?;
+    let created = iso8601(quantity(&header["timestamp"])?);
+    let section = json!({
+        "chain_id": chain,
+        "name": if chain == 11155111 { "sepolia".to_string() } else { format!("chain-{chain}") },
+        "vault": payment["vault"], "verifier": payment["verifier"],
+        "inference_escrow": inference["escrow"], "deployment_block": payment["deploymentBlock"],
+        "created": created
+    });
+    Ok((payment, inference, section))
+}
+
+/// UTC `YYYY-MM-DDTHH:MM:SSZ` for a Unix time (proleptic Gregorian, days from civil).
+pub fn iso8601(unix: u64) -> String {
+    let (days, secs) = (unix / 86400, unix % 86400);
+    let z = days as i64 + 719468;
+    let era = z.div_euclid(146097);
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!("{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z", secs / 3600, secs / 60 % 60, secs % 60)
 }

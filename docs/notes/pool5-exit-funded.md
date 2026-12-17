@@ -121,16 +121,16 @@ anvil0=0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266
 scripts/build-pool5-private "$out/issuer"
 scripts/emit-pool5 s03 31337 "$anvil0" 0 "$out/s03"
 scripts/emit-pool5 exitp 31337 "$anvil0" 0 "$out/exitp"
-cargo run --locked -p dreggference-p3 --bin pool5-plan -- "$out/s03" "$out/s03.json"
-cargo run --locked -p dreggference-p3 --bin pool5-plan -- "$out/exitp" "$out/exitp.json"
+cargo run --locked -p dreggference-p3 --bin eth-deploy -- payment "$out/s03" "$out/s03.json"
+cargo run --locked -p dreggference-p3 --bin eth-deploy -- payment "$out/exitp" "$out/exitp.json"
 cd dreggference/web
 node scripts/p3-exit-private-fund.mjs "$out/s03.json" "$out/exitp.json" \
   "$DREGGFI_WASM_OUT/dreggfi_vault.wasm" "$out/issuer" "$out/results.json"
 ```
 
-The same deposit and ExitP withdrawal on chains 31337 and 11155111, natively:
-`POOL5_EXITP_MODULES=<exitp dir>:<exitp dir> cargo test -p dreggference-p3
---test exitp_anvil -- --ignored`.
+The whole deployment and an ExitP withdrawal, natively:
+`cargo test -p dreggference-p3 --test sepolia_redeploy -- --ignored` (chain 11155111, with an
+S03 transfer and the inference escrow).
 
 The report contains public counters only. Fresh proofs and addresses
 cause small differences.

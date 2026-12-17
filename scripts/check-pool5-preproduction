@@ -65,8 +65,8 @@ case "$1" in
     anvil0=0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266
     scripts/emit-pool5 s03 31337 "$anvil0" 0 "$out/s03"
     scripts/emit-pool5 exitp 31337 "$anvil0" 0 "$out/exitp"
-    "$CARGO_TARGET_DIR/debug/pool5-plan" "$out/s03" "$out/s03.json"
-    "$CARGO_TARGET_DIR/debug/pool5-plan" "$out/exitp" "$out/exitp.json"
+    "$CARGO_TARGET_DIR/debug/eth-deploy" payment "$out/s03" "$out/s03.json"
+    "$CARGO_TARGET_DIR/debug/eth-deploy" payment "$out/exitp" "$out/exitp.json"
     cd dreggference/web
     if [[ "$1" == fi-demo ]]; then
       node scripts/ethereum-wallet-check.mjs --fi-demo "$out/exitp.json" "$(dirname "$wasm")" "$CARGO_TARGET_DIR/debug/gateway"

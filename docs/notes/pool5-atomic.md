@@ -138,7 +138,7 @@ call to fail after a successful spend.
 Use the [browser prerequisites](pool5-wallet.md#reproduce) and set
 `DREGGFI_WASM_OUT` to the combined S03 directory. The atomic plan comes
 from the Lake-linked modules through `cargo run -p dreggference-p3 --bin
-pool5-plan`, which the preproduction runner calls.
+eth-deploy payment`, which the preproduction runner calls.
 
 ```sh
 export DSIG_THREADS=2 LEAN_NUM_THREADS=1 RAYON_NUM_THREADS=1
