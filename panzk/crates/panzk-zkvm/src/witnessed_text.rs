@@ -70,6 +70,20 @@ pub const VALUE_COMMIT_SEMBOOK_SHA256: &str = "e739c38b5e8838848e4541a2abe66e136
 /// in cells `0` and `1`.
 pub const COMMIT_STREAM_CELL: u64 = 16;
 
+/// The Lean-emitted body check of a streamed messages response (Lean
+/// `PanZk.WitnessedCall.Resp.Stream.book`): entry `resp_stream_check` on `(adv, pub)` reads the
+/// dechunked body as an event stream over parse trees the prover lays in the arena and checks the
+/// reveals `model`, `stop_reason` (shown) and the concatenated `delta.text` (committed). Lean
+/// `Stream.book_sound` says what a run with outcome `Ok` establishes on any heap. The string
+/// automaton's table lies at cell [`TABLE_CELL`], the second automaton's at
+/// [`RESPONSE_TABLE2_CELL`].
+pub const RESPONSE_STREAM_SEMBOOK: &[u8] =
+    include_bytes!("../artifacts/sem_vm/witnessed_call_response_stream.sembook");
+/// SHA-256 of [`RESPONSE_STREAM_SEMBOOK`].
+pub const RESPONSE_STREAM_SEMBOOK_SHA256: &str = "188cd963c9acf999ae7eab87c5a2fb27ffe52c1deec29b1177605d040e737595";
+/// The cell where the response book's second transition table starts (Lean `Stream.table2Base`).
+pub const RESPONSE_TABLE2_CELL: u64 = 4096;
+
 /// The cell where the string-body check reads its transition table (Lean: the entry's `tb`).
 pub const TABLE_CELL: u64 = 0;
 /// The cell where the string-body check's stream starts (Lean `streamBase`).
@@ -103,6 +117,16 @@ pub fn value_commit_program() -> Result<SemVmProgram, SemVmError> {
         return Err(SemVmError::InvalidProgram("pinned Lean book 'witnessed_call_value_commit' SHA-256 mismatch".into()));
     }
     SemVmProgram::from_lean_book_bytes(VALUE_COMMIT_SEMBOOK)
+}
+
+/// Load the pinned body check of a streamed messages response.
+pub fn response_stream_program() -> Result<SemVmProgram, SemVmError> {
+    if sha256_hex(RESPONSE_STREAM_SEMBOOK) != RESPONSE_STREAM_SEMBOOK_SHA256 {
+        return Err(SemVmError::InvalidProgram(
+            "pinned Lean book 'witnessed_call_response_stream' SHA-256 mismatch".into(),
+        ));
+    }
+    SemVmProgram::from_lean_book_bytes(RESPONSE_STREAM_SEMBOOK)
 }
 
 /// A layout's blocks from their little-endian bytes (four words a block).
@@ -228,6 +252,18 @@ pub fn text_arena(prog: &SemVmProgram, stream: &[u8]) -> Result<Vec<u64>, SemVmE
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn response_stream_book_loads_with_its_regions_in_id_order() {
+        let prog = response_stream_program().unwrap();
+        let names: Vec<&str> = prog.regions().iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names.len(), 29);
+        assert_eq!(names[0], "resp_stream_check");
+        assert_eq!(&names[1..5], ["str_scan_part", "str_scan_full", "str_table", "str_table"]);
+        assert_eq!(names[15], "sse_ev");
+        assert_eq!(&names[17..19], ["val_commit", "val_commit_block"]);
+        assert_eq!(names[28], "resp_body");
+    }
 
     #[test]
     fn stream_words_pack_little_endian_cells() {
