@@ -3,7 +3,7 @@
 //! receives no input opening, destination opening or agent debit witness.
 use super::{
     close, draw_os_bytes, mandate::circulation as agent, r1_report, sha256, tier, LocalMarket,
-    ReceiptPqKey, Result, QUOTE,
+    ReceiptPqKey, Result, quote,
 };
 use dreggference_node::paid_service::compact::circulate::{
     discover, prove, prove_payment, refresh,
@@ -84,7 +84,7 @@ fn open(ledger: &Path, dir: &Path, paid: Pin, slot: u8) -> Result<Value> {
     let pool = m.pool().ok_or("empty market")?;
     let input = refresh(pool, &wallet, incoming(&m, &wallet, paid, slot)?)?;
     Ok(
-        json!({"amount":input.note.amount,"index":input.leaf_idx,"vault":pool.vault_balance(&QUOTE)}),
+        json!({"amount":input.note.amount,"index":input.leaf_idx,"vault":pool.vault_balance(&quote())}),
     )
 }
 
@@ -97,7 +97,7 @@ fn incoming(m: &LocalMarket, v: &WasmPool5Vault, paid: Pin, slot: u8) -> Result<
     let offset = prior.published_memos().len();
     if after.tree().len() != first + 3
         || after.published_memos().len() != offset + 2
-        || prior.vault_balance(&QUOTE) != after.vault_balance(&QUOTE)
+        || prior.vault_balance(&quote()) != after.vault_balance(&quote())
     {
         return Err("not an internal payment".into());
     }
@@ -207,7 +207,7 @@ fn pay(
         effect: circulation_digest(base, channel, ticket.unwrap_or([0; 32]), statement),
         channel,
         recipient: recipient.owner_root,
-        asset: QUOTE,
+        asset: quote(),
         balance,
         amount,
         cap,
@@ -324,7 +324,7 @@ fn pay(
     }
     Ok(
         json!({"pin":label(terminal),"recovered":settled.is_some(),"payment":amount,
-        "change":change,"cap":cap,"vault":after.vault_balance(&QUOTE),"public_out":stmt.pub_out,
+        "change":change,"cap":cap,"vault":after.vault_balance(&quote()),"public_out":stmt.pub_out,
         "proof_bytes":packet.proof.len(),"mandate_bytes":packet.mandate.len(),"memo_bytes":frames.iter().map(Vec::len).sum::<usize>()}),
     )
 }
@@ -409,7 +409,7 @@ mod tests {
         close::retain(&worker, "key", &[46; 57])?;
         let opening = bank.opening()?;
         let reserved = terms.registered_amount().map_err(|e| format!("{e:?}"))?;
-        let note = terms.channel_note(QUOTE, reserved, &opening.secret, opening.salt);
+        let note = terms.channel_note(quote(), reserved, &opening.secret, opening.salt);
         let ledger = root.join("market");
         let mut market = LocalMarket::open(&ledger)?;
         let funded = market.commit(bank.into_funded_pool())?;
@@ -444,16 +444,18 @@ mod tests {
         })
     }
 
-    /// One run of ChainShieldedPool and LocalMarket through the route that
-    /// Dreggference.R1Onward.route_balance describes for the Lean list
-    /// ledger: a worker holding 8 retained units pays a supplier 5 under a
-    /// cap of 6, and the supplier pays 4 onward from the note it discovered.
-    /// The theorem is about that Lean model and does not cover this pool.
-    /// What the two share is linked code: each purchase is admitted, and
-    /// its change computed, by the compiled D12Room.onward64, and every
-    /// checkpoint passes the compiled D12Room.room. The expected change and
-    /// the per-purchase growth below come from those exports and from
-    /// SPEND_SHAPE, which is printed from the same Lean file.
+    /// One run of ChainShieldedPool and LocalMarket through a route of
+    /// Dreggference.R1Onward.route_balance: a worker holding 8 retained
+    /// units pays a supplier 5 under a cap of 6, and the supplier pays 4
+    /// onward from the note it discovered. The theorem is about
+    /// D12Ledger.step, the ordered ledger whose admission this pool links
+    /// (D12Room.credit64, debit64, room64) and whose transitions the sdk
+    /// test d12_ledger_replays_lean_vectors replays on it; proof
+    /// verification, signatures and the files of LocalMarket are outside
+    /// it. Each purchase's change is decided by the compiled
+    /// D12Room.onward64. The expected change and the per-purchase growth
+    /// below come from those exports and from SPEND_SHAPE, which is
+    /// printed from the same Lean file.
     ///
     /// Set DREGG_CIRCULATE_KEEP to keep the directory. Its `market`,
     /// `worker`, `supplier` and `downstream` then work with the market-node
@@ -481,7 +483,7 @@ mod tests {
             let market = LocalMarket::open(&ledger)?;
             Source::from_receipt(&worker, &market)?.input.note.amount
         };
-        assert_eq!((held, refund, start.vault_balance(&QUOTE)), (8, 2, 250));
+        assert_eq!((held, refund, start.vault_balance(&quote())), (8, 2, 250));
         let kept = onward_change(held, 5, 6).ok_or("first purchase refused")?;
         let left = onward_change(5, 4, 4).ok_or("onward purchase refused")?;
         let [leaves, markers, frames] = SPEND_SHAPE;

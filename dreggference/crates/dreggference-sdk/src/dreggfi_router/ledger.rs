@@ -44,6 +44,57 @@ unsafe extern "C" {
     safe fn dww_d12_room(leaves: u64, markers: u64, memos: u64, tickets: u64) -> u8;
     safe fn dww_d12_split(balance: u64, amount: u64) -> u64;
     safe fn dww_d12_onward(balance: u64, amount: u64, cap: u64) -> u64;
+    safe fn dww_d12_credit(leaves: u64, cap: u64, n: u64, bal: u64, amount: u64) -> u8;
+    #[allow(clippy::too_many_arguments)]
+    safe fn dww_d12_debit(
+        scope: u8,
+        root: u8,
+        nonzero: u8,
+        distinct: u8,
+        unspent: u8,
+        cms: u8,
+        leaves: u64,
+        cap: u64,
+        n: u64,
+        bal: u64,
+        amount: u64,
+    ) -> u8;
+}
+
+/// D12Room.credit64: may `n` new leaves credit `amount` to an asset whose
+/// vault holds `bal`, in a tree of `leaves` out of `cap` positions? Zero
+/// admits; otherwise the first refused check, as listed in D12Room.lean.
+pub(super) fn credit_code(leaves: u32, cap: u64, n: usize, bal: u64, amount: u64) -> u8 {
+    dww_d12_credit(leaves.into(), cap, n as u64, bal, amount)
+}
+
+/// The facts about a statement that need the pool's sets.
+pub(super) struct Facts {
+    pub scope: bool,
+    pub root: bool,
+    pub nonzero: bool,
+    pub distinct: bool,
+    pub unspent: bool,
+    pub cms: bool,
+}
+
+/// D12Room.debit64: may a statement with these facts burn its nullifiers,
+/// append `n` leaves and pay `amount` out of `bal`? Zero admits.
+pub(super) fn debit_code(f: Facts, leaves: u32, cap: u64, n: usize, bal: u64, amount: u64) -> u8 {
+    let b = u8::from;
+    dww_d12_debit(
+        b(f.scope),
+        b(f.root),
+        b(f.nonzero),
+        b(f.distinct),
+        b(f.unspent),
+        b(f.cms),
+        leaves.into(),
+        cap,
+        n as u64,
+        bal,
+        amount,
+    )
 }
 
 /// The payer's change when a note worth `balance` pays `amount`. Both the
@@ -805,5 +856,170 @@ mod tests {
         }
         p.published_memos[0] = vec![1; 32];
         assert!(p.export_ledger().is_err());
+    }
+
+    /// The transitions Dreggference.D12Ledger.step takes on the appends of
+    /// D12LedgerVectors.lean, printed when this crate is built, replayed on
+    /// this ledger: each append is admitted or refused with the same code,
+    /// and afterwards the leaves, spent nullifiers, frames, PayWord records,
+    /// tickets and both vaults agree. As in `LocalMarket`, an append counts
+    /// once `export_ledger` accepts the result, and a refused append leaves
+    /// the ledger unchanged. A ticket is released before the spend is
+    /// admitted, as `circulation_candidate` does.
+    #[test]
+    fn d12_ledger_replays_lean_vectors() {
+        use super::super::{DreggFiRouterError as E, Pool5Error as P};
+        use dreggference_wire::{
+            pool5::Pool5SpendPublic, pool5_discovery::TREE_POOL5_L1,
+            pool5_payword::Pool5PayWordSettlePublic,
+        };
+        let text = include_str!(concat!(env!("OUT_DIR"), "/d12_vectors.txt"));
+        let wallet = DreggFiClientWallet::from_webauthn_prf([42; 32], None).unwrap();
+        let owner = wallet.descriptor();
+        let word = |n: u64| {
+            let mut w = [0u8; 32];
+            w[..8].copy_from_slice(&n.to_le_bytes());
+            w
+        };
+        let code = |e: &E| match e {
+            E::InvalidConfig(_) => 1,
+            E::TamperDetected(_) => 2,
+            E::Pool5(P::UnknownRoot) => 3,
+            E::Pool5(P::ZeroNullifier) => 4,
+            E::Pool5(P::DuplicateNullifier) => 5,
+            E::Pool5(P::NullifierAlreadySpent) => 6,
+            E::Pool5(P::PoolFull) => 7,
+            E::Pool5(P::InsufficientVaultFunds) => 8,
+            E::Pool5(P::ZeroLeaf) => 9,
+            E::Pool5(P::Overflow) => 10,
+            E::Pool5(P::AssetMismatch) => 11,
+            other => panic!("unexpected refusal {other:?}"),
+        };
+        let mut p = pool();
+        let mut admitted = HashSet::new();
+        for line in text.lines() {
+            let (op, after) = line.split_once(" = ").unwrap();
+            let mut t = op.split_whitespace();
+            let kind = t.next().unwrap();
+            let mut num = || -> u64 { t.next().unwrap().parse().unwrap() };
+            let mut notes = |num: &mut dyn FnMut() -> u64| {
+                (0..num()).map(|_| [num(), num(), num(), num()]).collect::<Vec<_>>()
+            };
+            let scope = p.pool_scope();
+            let frame_pair = |p: &ChainShieldedPool| {
+                let pair = [1, 2].map(|i| DrgPool5Note::standard(word(9), i, owner.owner_root, [i as u8; 24]));
+                [0, 1].map(|slot| {
+                    seal_dreggfi_joinsplit_memo(&owner, &p.pool_scope(), &pair, TREE_POOL5_L1, slot)
+                        .unwrap()
+                })
+            };
+            let before = p.clone();
+            let result: Result<(), u64> = match kind {
+                "credit" => {
+                    let asset = num();
+                    let outs = notes(&mut num);
+                    let built: Vec<_> = outs
+                        .iter()
+                        .enumerate()
+                        .map(|(i, &[_, a, amount, _])| {
+                            DrgPool5Note::standard(word(a), amount, owner.owner_root, [i as u8 + 1; 24])
+                        })
+                        .collect();
+                    match built.as_slice() {
+                        [one] => p.deposit_note(*one).map(|_| ()),
+                        many => p.settle_shielded_proceeds(&word(asset), many).map(|_| ()),
+                    }
+                    .map_err(|e| code(&e))
+                }
+                "spend" => {
+                    let (known_scope, known_root) = (num() == 1, num() == 1);
+                    let burn: Vec<u64> = (0..num()).map(|_| num()).collect();
+                    let (asset, debit) = (num(), num());
+                    let outs = notes(&mut num);
+                    let frames = num();
+                    let release = t.next().unwrap();
+                    let stmt = Pool5SpendPublic {
+                        pool_root: if known_root { p.current_root() } else { [9; 32] },
+                        pool_scope: if known_scope { scope } else { [7; 32] },
+                        nf0: word(burn[0]),
+                        nf1: word(burn[1]),
+                        cm_out: [0, 1, 2].map(|i| word(outs[i][0])),
+                        pub_asset: word(asset),
+                        pub_out: debit,
+                        binding: [0; 32],
+                    };
+                    let held = match release.parse::<u64>() {
+                        Err(_) => Ok(()),
+                        Ok(c) => p.retained_exits.remove(&word(c)).map(|_| ()).ok_or(13),
+                    };
+                    held.and_then(|()| p.apply_spend_transition(&stmt).map_err(|e| code(&e)))
+                        .map(|_| {
+                            let pair = frame_pair(&p);
+                            for frame in pair.into_iter().take(frames as usize) {
+                                p.publish_memo(frame);
+                            }
+                        })
+                }
+                "collect" => {
+                    let (known_scope, known_root) = (num() == 1, num() == 1);
+                    let channel = num();
+                    let outs = notes(&mut num);
+                    let keep = num() == 1;
+                    match outs.as_slice() {
+                        [_] | [_, _] => {
+                            let stmt = Pool5PayWordSettlePublic {
+                                pool_root: if known_root { p.current_root() } else { [9; 32] },
+                                pool_scope: if known_scope { scope } else { [7; 32] },
+                                nf: word(channel),
+                                payee_proceeds_cm: word(outs[0][0]),
+                                payer_refund_cm: outs.get(1).map_or([0; 32], |o| word(o[0])),
+                                expiry_slot: 500,
+                                settle_mode: 0,
+                                binding: [0; 32],
+                            };
+                            let envelopes = if outs.len() == 2 {
+                                frame_pair(&p).to_vec()
+                            } else {
+                                let note = DrgPool5Note::standard(word(9), 1, owner.owner_root, [3; 24]);
+                                let leaf = p.tree().len().into();
+                                vec![seal_dreggfi_discovery_memo(
+                                    &owner.ek_1024, &owner.dir_id, &scope, &note, leaf, b"",
+                                )
+                                .unwrap()]
+                            };
+                            p.apply_verified_payword(&stmt, envelopes)
+                                .map_err(|e| code(&e))
+                                .map(|_| {
+                                    if keep {
+                                        p.retained_exits.insert(word(channel), [1; 32]);
+                                    }
+                                })
+                        }
+                        // settle_payword's statement has room for two outputs.
+                        _ => Err(14),
+                    }
+                }
+                other => panic!("unknown append {other}"),
+            };
+            let result = result.and_then(|()| p.export_ledger().map(|_| ()).map_err(|_| 12));
+            if result.is_err() {
+                p = before;
+            } else {
+                admitted.insert(kind);
+            }
+            let got = format!(
+                "{} {} {} {} {} {} {} {}",
+                result.err().unwrap_or(0),
+                p.tree().len(),
+                p.spent_nullifier_count(),
+                p.published_memos().len(),
+                p.payword_refunds.len(),
+                p.retained_exits.len(),
+                p.vault_balance(&word(1)),
+                p.vault_balance(&word(2)),
+            );
+            assert_eq!(got, after, "{op}");
+        }
+        assert_eq!(admitted.len(), 3);
     }
 }
