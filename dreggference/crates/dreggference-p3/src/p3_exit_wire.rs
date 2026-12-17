@@ -129,7 +129,7 @@ pub(super) fn layout(root: &[u8], point: &[F], proof: &salted::Proof) -> Result<
     let opening = &proof.opening;
     // (queries, row width, folds) per tree, then the six terminal variables.
     let (schedule, tail, wire_size): (&[(usize, usize, usize)], usize, usize) =
-        (&[(27, 128, 7), (17, 8, 3)], 6, 4480);
+        (&[(27, 64, 6), (18, 16, 4)], 6, 4480);
     if opening.rounds.len() + 1 != schedule.len() {
         return Err("wrong number of commitment trees".into());
     }
@@ -218,7 +218,7 @@ pub(super) fn layout(root: &[u8], point: &[F], proof: &salted::Proof) -> Result<
 #[cfg(test)]
 pub(super) fn algebra(point: &[F], proof: &salted::Proof) -> Result<Vec<u8>, String> {
     let l = layout(&[0; 32], point, proof)?;
-    Ok([&l.wire[560..2456], &l.wire[2488..4480], &l.rows].concat())
+    Ok([&l.wire[560..2408], &l.wire[2440..4480], &l.rows].concat())
 }
 
 pub(super) fn frame(

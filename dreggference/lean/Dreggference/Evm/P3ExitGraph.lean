@@ -41,43 +41,44 @@ are the logical table. The prover commits 2^15 words per share: the logical
 words, then a half no gate reads, filled at random. The opening's claim point
 is the wiring point with that extra word coordinate at 0, so the claim reads
 the logical table alone. Two shares make 16 packed variables, and WHIR folds
-7 then 3 and sends the last 6 (`p3_exit::pcs`; 27 queries on 17-bit and 17 on
-19-bit indices, 105.9 bits). The screen splits after the first fold group: 7
-low variables (128-word blocks) and 9 high ones (512 positions: 8 word
-variables and the share).
+6 then 4 and sends the last 6 (`p3_exit::pcs`; 27 queries on 18-bit and 18
+on 18-bit indices, 105.4 bits). The screen splits after the first fold
+group: 6 low variables (64-word blocks) and 10 high ones (1,024 positions: 9
+word variables and the share).
 
-* High side, every tape: 256 share pairs and the 128 free blocks of the upper
-  half are columns. Rows are the 192 binary coordinates of the switching
-  tensor (zero on the upper half), 3 for the commitment's out-of-domain answer
-  and at most 27 first-tree query positions, so at most 222.
+* High side, every tape: the 512 share pairs and the 256 free blocks of the
+  upper half are columns. Rows are the 192 binary coordinates of the
+  switching tensor, 3 for the commitment's out-of-domain answer and at most
+  27 first-tree query positions, so at most 222. The switching rows are zero
+  off the 256 logical pairs, so the low side cannot be wider than 64 words:
+  a first fold of 7 leaves 128 logical pairs for 192 rows (the run of
+  12946924e reached rank 128).
 * The kernel vectors D need free blocks. Over the Cantor basis the high basis
-  polynomial of share position `256 + g` is `X_g · W_8`, so a D supported on
-  share pairs alone is `P · (1 + W_8)`: zero at domain positions 256 to 511,
+  polynomial of share position `512 + g` is `X_g · W_9`, so a D supported on
+  share pairs alone is `P · (1 + W_9)`: zero at domain positions 512 to 1023,
   opened or not, and the screen's root check refuses it on every tape. A first
-  tree query in 256..511 (only the first query of each of the four strata can
-  land there, about 1 tape in 20) has a zero row on the pairs: that opened row
-  is a function of the witness alone, which is the rank refusal. A free block
-  `g` adds `X_g`, the product of `W_k` over the bits `k` of `g`, which on
-  256..511 is never zero and takes 256 distinct values exactly when `g` is odd
-  (checked over all 256 blocks). The screen takes its vectors from the last
-  free columns with an odd block, after any of the at most four such query
-  rows has used free columns of its own.
-* Low side: the 7-fold is 3 rows over K on each 128-word block, so each block
-  needs 3 free words; the graph leaves at least 8 per 128 (4 per 64).
+  tree query in that range has a zero row on the pairs: that opened row is a
+  function of the witness alone, which is the rank refusal. A free block `g`
+  adds `X_g`, the product of `W_k` over the bits `k` of `g`, never zero on
+  512..1023 and taking distinct values there for 121 of the 128 odd upper
+  blocks (no even one). The screen takes its vectors from the last free
+  columns with an odd block (511, 509, 507).
+* Low side: the 6-fold is 3 rows over K on each 64-word block, so each block
+  needs 3 free words; the graph leaves at least 4.
 * Wiring: 41 wire fields, 39 sent freely, 7,488 bits. One kernel vector D
-  with shifts D ⊗ E, E zero on the first 4 lanes of each 128-word leaf and in
-  the 7-fold kernel on the other 124 (rank 3), gives 121 × 64 = 7,744 bits;
-  the screen takes 2 kernel vectors (15,488 rows).
+  with shifts D ⊗ E, E zero on the first 4 lanes of each 64-word leaf and in
+  the 6-fold kernel on the other 60 (rank 3), gives 57 × 64 = 3,648 bits, so
+  the screen takes 3 kernel vectors (10,944 bits).
 
 History. At (4, 3, 3) the screen could not pass on any tape: split after 7
 folds it had 130 columns for at least 195 rows, and split at 6 the second
 tree's rows needed two high rows each. At (6, 3) over 2^14 words per share
 the graph fills every 64-word block, so no block is free: every tape failed
-the root check (`BadRoot` on the sampled withdrawal at seed 198) and about 1
-tape in 20 the rank check first (`HighRank` on the payment test's
-withdrawal). Leaving 7 whole 64-word blocks free in this graph would move
-Keccak states out of their cells; the larger committed table leaves the graph,
-its gates and its proofs unchanged.
+the root check (`BadRoot` on the sampled withdrawal at seed 198) and some
+tapes the rank check first (`HighRank` on the payment test's withdrawal).
+Leaving whole 64-word blocks free in this graph would move Keccak states out
+of their cells; the larger committed table leaves the graph, its gates and
+its proofs unchanged.
 -/
 namespace Dreggference.Evm.P3ExitGraph
 set_option autoImplicit false
