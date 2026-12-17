@@ -262,14 +262,22 @@ theorem laneElim_isLane {c L : SlabCircuit} {kept : Array Nat}
     exact IsLane.elim he
   · cases h
 
+/-- The roles `circuit-ir`'s lanes pass gives the words of an eliminated lane `L`
+(`SlabLinElim.findRoles`), except that the held word (the last public word, pinned to 1 by
+`withOne`) stays a lane word: the lane links compare each record's first word with it, so a
+lane form without it would have no links binding its published words. -/
+def heldRoles (L : SlabCircuit) : Dsig.Compiler.SlabLinElim.Roles :=
+  (Dsig.Compiler.SlabLinElim.findRoles ⟨L, []⟩).set! (L.pubIoWords.getLastD 0) none
+
 /-- The lane form of a path circuit, `circuit-ir`'s recipe on its eliminated lane (`laneElim`):
 port positions pinned to a constant and words no row reads stop being words
-(`SlabLinElim.lanes`), and word `k` of the lane form is word `kept[k]` of `withOne c`. -/
+(`SlabLinElim.lanes` with `heldRoles`), and word `k` of the lane form is word `kept[k]` of
+`withOne c`. -/
 def laneForm (c : SlabCircuit) :
     Option (Dsig.Compiler.SlabCall.Circuit × List Dsig.Compiler.SlabLinElim.PortForm × Array Nat) :=
   match laneElim c with
   | some (L, kept) =>
-    (Dsig.Compiler.SlabLinElim.lanes (Dsig.Compiler.SlabLinElim.findRoles ⟨L, []⟩) ⟨L, []⟩).map
+    (Dsig.Compiler.SlabLinElim.lanes (heldRoles L) ⟨L, []⟩).map
       fun (c3, forms, k3) => (c3, forms, k3.map fun k => kept.getD k 0)
   | none => none
 
@@ -285,8 +293,7 @@ theorem laneForm_sound {c : SlabCircuit} {c3 : Dsig.Compiler.SlabCall.Circuit}
   unfold laneForm at h
   split at h
   · rename_i L kept0 he
-    cases hl : Dsig.Compiler.SlabLinElim.lanes (Dsig.Compiler.SlabLinElim.findRoles ⟨L, []⟩)
-        ⟨L, []⟩ with
+    cases hl : Dsig.Compiler.SlabLinElim.lanes (heldRoles L) ⟨L, []⟩ with
     | none => rw [hl] at h; cases h
     | some q =>
       obtain ⟨c3', forms', k3⟩ := q
