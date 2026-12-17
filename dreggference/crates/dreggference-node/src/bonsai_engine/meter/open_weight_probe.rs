@@ -86,7 +86,7 @@ impl BonsaiProjectionBackend for Probe<'_> {
         let prover = WhirModelCheckpoint::new(vec![packed.as_ref().clone()]).unwrap();
         self.cost.prover_setup_us += t.elapsed().as_micros();
         // Pack directly from the authenticated GGUF. Never source the buyer
-        // checkpoint from the worker, its proof or the Akita row cache.
+        // checkpoint from the worker, its proof or the OuterLab71 row cache.
         let t = Instant::now();
         let buyer = WhirModelCheckpoint::new(vec![pack_stapled_weight(self.order[i])?]).unwrap();
         self.cost.buyer_setup_us += t.elapsed().as_micros();
@@ -159,8 +159,8 @@ impl BonsaiProjectionBackend for Probe<'_> {
         );
         self.cost.rejected += 1;
 
-        // Two trunk projections by default, or every projection when requested. Akita and OpenWeight use different
-        // transcripts. Compare the exact same Akita claim at its verified point.
+        // Two trunk projections by default, or every projection when requested. OuterLab71 and OpenWeight use different
+        // transcripts. Compare the exact same OuterLab71 claim at its verified point.
         if i < 2 || self.compare_all {
             let mut scales = ScaleTables::new();
             scales.insert_from_packed(buyer.matrix(0)).unwrap();
@@ -168,21 +168,21 @@ impl BonsaiProjectionBackend for Probe<'_> {
             let t = Instant::now();
             let mut pf =
                 prove_matmul_sumcheck_for_replay(&mut pt, packed, *root, &x, y, rows).unwrap();
-            let akita_prove = t.elapsed().as_micros();
+            let outerlab_prove = t.elapsed().as_micros();
             pf.x_vec = x;
             let mut vt = tr.clone();
             let t = Instant::now();
             let (_, rn, rk) =
                 verify_matmul_sumcheck_transcript_with_scales(&mut vt, &pf, Some(&scales)).unwrap();
-            let akita_verify = t.elapsed().as_micros();
+            let outerlab_verify = t.elapsed().as_micros();
             assert_eq!(pt.digest(), vt.digest());
             let t = Instant::now();
             let local = eval_w_mle_point(buyer.matrix(0), &rn, &rk);
             let local_eval = t.elapsed().as_micros();
             assert_eq!(pf.eval_w, local);
             self.cost.registered_count += 1;
-            self.cost.registered_prove_us += akita_prove;
-            self.cost.registered_verify_us += akita_verify;
+            self.cost.registered_prove_us += outerlab_prove;
+            self.cost.registered_verify_us += outerlab_verify;
             self.cost.local_eval_us += local_eval;
             self.cost.registered_opening_bytes += pf.weight_opening.wire_bytes();
             pf.eval_w = pf.eval_w + B61Ext5::ONE;
@@ -193,7 +193,7 @@ impl BonsaiProjectionBackend for Probe<'_> {
                 Some(&scales),
             )
             .is_err());
-            eprintln!("Standard128 i={i} prove_us={akita_prove} verify_us={akita_verify} local_eval_us={local_eval} weight_opening_bytes={}",pf.weight_opening.wire_bytes());
+            eprintln!("Standard128 i={i} prove_us={outerlab_prove} verify_us={outerlab_verify} local_eval_us={local_eval} weight_opening_bytes={}",pf.weight_opening.wire_bytes());
         }
         self.idx += 1;
         Ok(actual.proved_out)

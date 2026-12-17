@@ -142,7 +142,7 @@ impl RegisteredWorkerCache {
     }
 
     // Signed replay keeps the registered model and draws, but the stored
-    // session must never reopen as an Akita offer or under a new signer.
+    // session must never reopen as an OuterLab71 offer or under a new signer.
     pub(crate) fn signed_session(
         &self,
         worker: &WorkerMeter,
