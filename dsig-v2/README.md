@@ -1,7 +1,7 @@
 # dsig-v2
 
 [![Overview Page](https://img.shields.io/badge/Overview_Page-emberian.github.io%2Fdsig--v2-f0b429?style=flat-square)](https://emberian.github.io/dsig-v2/)
-[![License](https://img.shields.io/badge/license-AGPL--3.0--or--later-38bdf8?style=flat-square)](LICENSE)
+[![License](https://img.shields.io/badge/license-AGPL--3.0--or--later-38bdf8?style=flat-square)](../LICENSE)
 
 Lean 4 and Rust zero-knowledge coprocessors, binary and lattice polynomial commitments, compiler IR lowering, and 3-custodian dark batch auctions. Constraint systems are authored and proved sound in Lean 4, serialized to canonical RFC 8949 §4.2 dCBOR (`.dsig.cbor`), pinned by digest, and interpreted in Rust. `dsig-v2` serves as the proof backend for [`panzk`](https://github.com/emberian/panzk), the post-quantum guardrail prover for [`keygate`](https://github.com/emberian/keygate), and the descriptor prover for [`aikwua`](https://github.com/emberian/aikwua).
 
@@ -104,4 +104,4 @@ See [`GROUNDING.md`](GROUNDING.md) and [`notes/theorem-chain.md`](notes/theorem-
 
 ## License
 
-Licensed under [AGPL-3.0-or-later](LICENSE).
+Licensed under [AGPL-3.0-or-later](../LICENSE).

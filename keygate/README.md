@@ -1,6 +1,6 @@
 # keygate
 
-[![License](https://img.shields.io/badge/license-AGPL--3.0--or--later-34d399?style=flat-square)](LICENSE)
+[![License](https://img.shields.io/badge/license-AGPL--3.0--or--later-34d399?style=flat-square)](../LICENSE)
 
 A non-possession credential broker and process-isolated signing boundary in Rust for autonomous agents using HTTPS/LLM API keys, service tokens, and Solana Ed25519 keys.
 
@@ -120,4 +120,4 @@ On Linux, `scripts/multiuid-acceptance.sh ./target/release/keygate` exercises un
 
 ## License
 
-Licensed under [AGPL-3.0-or-later](LICENSE).
+Licensed under [AGPL-3.0-or-later](../LICENSE).

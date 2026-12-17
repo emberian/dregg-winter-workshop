@@ -3,7 +3,7 @@
 # qsag
 
 [![Overview Page](https://img.shields.io/badge/Overview_Page-emberian.github.io%2Fqsag-60a5fa?style=flat-square)](https://emberian.github.io/qsag/)
-[![License](https://img.shields.io/badge/license-AGPL--3.0--or--later-fb7185?style=flat-square)](LICENSE)
+[![License](https://img.shields.io/badge/license-AGPL--3.0--or--later-fb7185?style=flat-square)](../LICENSE)
 
 Post-quantum threshold custody, hash-based signature aggregation, and classical-to-PQ key migration in zero-runtime-dependency Rust and Lean 4. It pairs **Cut-the-Hash** MPC threshold signing (`SLH-DSA`, `Baggy`, `Jorts`, `JortsKeccak256`, `Corduroy`, `Compact1122`) with pure-quintic **Hem** / **zk-Hem v2** / **QSAGIVC2** aggregation over $\mathbb{F}_{p^5}$, a native `sol_keccak256` Solana SBF treasury (`1`-tx `Everyday80-1TX` default and `7`-tx `Standard128` dual-auth), portable and audited Vulkan GPU provers, and 19-chain migration proofs.
 
@@ -115,4 +115,4 @@ Standalone silicon/FPGA verifier designs live in [`qsag-chip`](https://github.co
 
 ## License
 
-Licensed under [AGPL-3.0-or-later](LICENSE).
+Licensed under [AGPL-3.0-or-later](../LICENSE).

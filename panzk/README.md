@@ -1,7 +1,7 @@
 # panzk
 
 [![Overview Page](https://img.shields.io/badge/Overview_Page-emberian.github.io%2Fpanzk-34d399?style=flat-square)](https://emberian.github.io/panzk/)
-[![License](https://img.shields.io/badge/license-AGPL--3.0--or--later-a78bfa?style=flat-square)](LICENSE)
+[![License](https://img.shields.io/badge/license-AGPL--3.0--or--later-a78bfa?style=flat-square)](../LICENSE)
 
 Semantic zkVM for [Pancake](https://cakeml.org/) (CakeML's low-level systems language) compiled to Lean-verified [`dsig-v2`](https://github.com/emberian/dsig-v2) descriptors, paired with a native `Circle-P256` + `GF(2^64)` zero-knowledge WebAuthn ES256 passkey verifier (`panzk-passkey`), verified angelic `@witness` certificates (`panzk-zkvm`), and a post-quantum zkTLS 1.3 oracle price prover (`panzk-zktls`). Instead of emulating a CPU fetch/decode loop, Pancake programs lower directly to RVSDG regions with `O(1)` Twist RAM ports and attach cryptography and parsers as coprocessors over a shared committed bit table.
 
@@ -117,4 +117,4 @@ cargo test --release -p panzk-passkey-wasm --test chan
 
 ## License
 
-Licensed under [AGPL-3.0-or-later](LICENSE).
+Licensed under [AGPL-3.0-or-later](../LICENSE).

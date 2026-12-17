@@ -70,4 +70,4 @@ python3 scripts/release_over_wall.py --export dreggference --out-dir /tmp/dreggf
 
 ## License
 
-Licensed under `AGPL-3.0-or-later`.
+Licensed under `AGPL-3.0-or-later` (see [`LICENSE`](LICENSE)).
