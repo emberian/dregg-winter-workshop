@@ -59,10 +59,10 @@ use std::sync::OnceLock;
 
 use dsig_binfield::ext::{dot, mul_add_slice};
 use dsig_binfield::poly::eq_table;
-use dsig_binfield::{BinExt, BinTranscript, GF2_64};
+use dsig_binfield::{BinExt, GF2_64};
 use dsig_field::par;
 
-use crate::hidden::{self, Algebra, Tx, Val};
+use crate::hidden::Tx;
 use rows::{RowsRegion, prove_rows};
 
 const PARAMS: &[u8] = include_bytes!("../descriptors/arx_skip.params");
@@ -599,57 +599,6 @@ pub fn prove(
     let (rows, point, finals) = prove_rows(tau, &bitw, product_regions, label_rows, tx);
     phase.lap("skip: row rounds");
     (SkipProof { skip, rows }, SkipOutcome { lambda, point, finals })
-}
-
-/// What the verifier of a skip zerocheck is left with.
-pub struct SkipClaims<V> {
-    pub lambda: BinExt,
-    pub point: Vec<BinExt>,
-    /// The row rounds' reduced claim: the caller checks that it is
-    /// [`final_claim`] of the regions' `(A, B)` it receives.
-    pub reduced: V,
-}
-
-/// Replay the skip message and the row rounds. `vars` is the largest region's row variables.
-pub fn verify<A: Algebra>(
-    a: &mut A,
-    t: &mut BinTranscript,
-    vars: usize,
-    proof: &SkipProof,
-    label_skip: &[u8],
-    label_rows: &[u8],
-) -> Option<SkipClaims<A::V>> {
-    if proof.skip.len() != BITS {
-        return None;
-    }
-    let d = domain();
-    let sent = a.recv(t, label_skip, &proof.skip);
-    let lambda = t.challenge_ext();
-    let all = d.point_weights(lambda);
-    let zero = A::V::from(BinExt::ZERO);
-    let q_at_lambda = sent.iter().zip(&all[BITS..]).fold(zero, |acc, (v, &w)| acc + v.clone() * w);
-    let (point, reduced) = hidden::verify_rounds(a, t, label_rows, q_at_lambda, &proof.rows, vars, 3)?;
-    Some(SkipClaims { lambda, point, reduced })
-}
-
-/// The weight of region `m`'s product `A_m B_m` in the row rounds' last claim:
-/// `eq(tau, r) alpha^m prod_{q >= v_m} (1 + r_q)`.
-pub fn final_weights(tau: &[BinExt], alpha: BinExt, point: &[BinExt], vars: &[usize]) -> Vec<BinExt> {
-    let eq = dsig_binfield::poly::eq_eval(tau, point);
-    let mut power = BinExt::ONE;
-    vars.iter()
-        .map(|&v| {
-            let zero_ext = point[v..].iter().fold(BinExt::ONE, |acc, &r| acc * (BinExt::ONE + r));
-            let out = eq * power * zero_ext;
-            power *= alpha;
-            out
-        })
-        .collect()
-}
-
-/// The value a [`Val`] sum takes for the regions' `A B + C` weighed by [`final_weights`].
-pub fn final_claim<V: Val>(weights: &[BinExt], products: Vec<V>) -> V {
-    products.into_iter().zip(weights).fold(V::from(BinExt::ZERO), |acc, (p, &w)| acc + p * w)
 }
 
 mod fold;

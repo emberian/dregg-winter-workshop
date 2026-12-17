@@ -77,9 +77,10 @@
 //! `eq(. , k >> 1) L_{64 (k & 1) + j}(lambda)` of every operand bit carried back through the
 //! program to the slot: a register's weight passes to the registers and advice words it is
 //! affine in, in reverse op order (an addition hands its weight to both operands and, shifted
-//! down one bit, to its carries; a rotation hands it back rotated). Prover and verifier both run
-//! it, in `O(ops * w)` field additions and `O(K w)` multiplications, independent of the number
-//! of instances. This is the Keccak coprocessor's linear-map transpose
+//! down one bit, to its carries; a rotation hands it back rotated). The prover runs it, in
+//! `O(ops * w)` field additions and `O(K w)` multiplications, independent of the number of
+//! instances; the receiver needs `W` only at `rho` and runs the program forward over the slot
+//! whose bits are `eq(rho, pos)` instead (`ArxC`'s module doc). This is the Keccak coprocessor's linear-map transpose
 //! ([`dsig_keccak_gkr::wiring_vector_sides`]) for a program, and Flock's (section 4.5) walk of
 //! an AND-only circuit.
 //!
@@ -100,6 +101,10 @@
 //! positions (not yet stated in Lean). Hiding: one product of hidden values (`A~ B~`) per part,
 //! everything else linear, the values included ([`crate::hidden`]).
 //!
+//! **The receiver** after the public header is one Lean definition compiled to C,
+//! `Dsig.Verifier.ArxC.receive` (module `lean`); a change of the protocol is a change of that
+//! definition. Its rounds are `Dsig.Piop.Twist.nodeNext` (`Dsig.Verifier.ArxCSound`).
+//!
 //! # Running it as a separate hash-only proof
 //!
 //! [`ArxCo`] is an ordinary coprocessor of a [`crate::layout::Layout`]: it runs inside a slab
@@ -115,7 +120,7 @@ use dsig_binfield::{BinExt, BinTranscript};
 use dsig_field::par;
 use dsig_field::rng::XofRng;
 
-use crate::hidden::{self, Algebra, Coprocessor, HiddenShape, Plain, PublicHeader, Tx};
+use crate::hidden::{Algebra, Coprocessor, HiddenShape, Plain, PublicHeader, Tx};
 use crate::layout::{Layout, SegId};
 use crate::slab::{Bits, Claim, CoProver, CoVerifier};
 use crate::skip::{self, BITS, SkipProof, SkipRegion};
@@ -168,12 +173,10 @@ pub enum ArxError {
     /// Instances not a multiple of the instances per operand word (two when `w = 32`), parts that
     /// are not the count's binary digits, or a segment missing or of the wrong size.
     InstanceCount,
+    /// The proof's messages are not of the lengths the statement gives them.
     ProofShape,
-    /// The row rounds do not end at `eq * A B`: some AND relation fails.
-    OuterFinal,
-    /// The positions sumcheck does not end at `W~(rho) X~(r_i, rho)`.
-    PositionsFinal,
-    /// The receiver compiled from Lean did not accept: one of its checks did not hold.
+    /// The receiver compiled from Lean (`ArxC`) did not accept: the statement's words are not a
+    /// program (`wordsOk`), or one of its checks did not hold.
     Refused,
 }
 
@@ -255,21 +258,6 @@ fn add_scaled(v: &[BinExt], s: BinExt, out: &mut [BinExt]) {
     for (o, &x) in out.iter_mut().zip(v) {
         *o ^= s * x;
     }
-}
-
-/// `sum_b v[b] c_b`.
-#[inline]
-fn const_dot(v: &[BinExt], c: u64) -> BinExt {
-    let mut acc = BinExt::ZERO;
-    let mut c = c;
-    while c != 0 {
-        let b = c.trailing_zeros() as usize;
-        if b < v.len() {
-            acc ^= v[b];
-        }
-        c &= c - 1;
-    }
-    acc
 }
 
 impl ArxProgram {
@@ -624,13 +612,13 @@ impl ArxProgram {
         }
     }
 
-    /// The slot weights `W` and the constant of `sides . (A~, B~, C~)` of the instance in half `h`
-    /// of a group's rows at the row's bit weights `bitw` and the weights `eq_k` of the constraint
-    /// pairs: `sides[0] A~ + sides[1] B~ + sides[2] C~ = sum_pos W[pos] X(pos) + const` with
+    /// The slot weights `W` of `sides . (A~, B~, C~)` of the instance in half `h` of a group's
+    /// rows at the row's bit weights `bitw` and the weights `eq_k` of the constraint pairs:
+    /// `sides[0] A~ + sides[1] B~ + sides[2] C~ = sum_pos W[pos] X(pos) + const` with
     /// `A~ = sum_k eq_k[k >> 1] sum_b bitw[64 (k & 1) + h w + b] A_k[b]` (likewise `B~`, `C~`)
     /// and `X` the instance's slot bits, `pos` the committed position `committed_index(k) w + b`
-    /// of slot word `k`, bit `b`.
-    fn slot_weights(&self, bitw: &[BinExt; BITS], h: usize, eq_k: &[BinExt], sides: [BinExt; 3]) -> (Vec<BinExt>, BinExt) {
+    /// of slot word `k`, bit `b`. The constant, which only the receiver needs, is `ArxC.cstSum`.
+    fn slot_weights(&self, bitw: &[BinExt; BITS], h: usize, eq_k: &[BinExt], sides: [BinExt; 3]) -> Vec<BinExt> {
         let w = self.width;
         let [sa, sb, sc] = sides;
         // The bit weights times each side (and times the sum of the sides, for the carry shift
@@ -647,7 +635,6 @@ impl ArxProgram {
         let regs = self.inputs + self.ops.len();
         let mut wr = vec![BinExt::ZERO; regs * w];
         let mut ws = vec![BinExt::ZERO; 1 << self.slot_vars()];
-        let mut cst = BinExt::ZERO;
         let adv_at = |a: usize| (self.inputs + a) * w;
         // Constraint contributions.
         for (n, op) in self.ops.iter().enumerate() {
@@ -667,12 +654,7 @@ impl ArxProgram {
                             seed(&wb, ek, a, &mut wr[j * w..(j + 1) * w]);
                             *i
                         }
-                        ArxOp::AddC(i, c) => {
-                            if let Some(sw) = &wb {
-                                cst ^= ek * const_dot(&sw[at(a)..at(a) + w], *c);
-                            }
-                            *i
-                        }
+                        ArxOp::AddC(i, _) => *i,
                         _ => unreachable!(),
                     };
                     seed(&wa, ek, a, &mut wr[i * w..(i + 1) * w]);
@@ -722,14 +704,12 @@ impl ArxProgram {
                     let pa = adv_at(a);
                     add_shl1_transpose(v, &mut ws[pa..pa + w]);
                 }
-                ArxOp::AddC(i, c) => {
+                ArxOp::AddC(i, _) => {
                     lo[i * w..(i + 1) * w].iter_mut().zip(v).for_each(|(x, &y)| *x ^= y);
-                    cst ^= const_dot(v, *c);
                     let pa = adv_at(a);
                     add_shl1_transpose(v, &mut ws[pa..pa + w]);
                 }
-                ArxOp::Lin(c, ts) => {
-                    cst ^= const_dot(v, *c);
+                ArxOp::Lin(_, ts) => {
                     for &(src, s) in ts {
                         s.transpose_add(v, &mut lo[src * w..(src + 1) * w]);
                     }
@@ -755,7 +735,7 @@ impl ArxProgram {
             }
             ws = placed;
         }
-        (ws, cst)
+        ws
     }
 
     /// Variable of the half of a group's row an instance occupies: one for `w = 32` (two
@@ -767,9 +747,9 @@ impl ArxProgram {
     /// [`ArxProgram::slot_weights`] for a group's rows of 128 bits with the bit weights `bitw`: the
     /// weights of the positions of the group's sub-slots A (`2^(sa + half)` entries, position
     /// `(h << sa) | bit` for the instance in half `h`) and B (`2^(sb + half)`, empty when the slot
-    /// is not split), and the constant. One entry per `(eq_k, sides)` of `each`; the walks of every
-    /// entry and half run as tasks of their own.
-    fn group_weights(&self, bitw: &[BinExt; BITS], each: &[(&[BinExt], [BinExt; 3])]) -> Vec<(Vec<BinExt>, Vec<BinExt>, BinExt)> {
+    /// is not split). One entry per `(eq_k, sides)` of `each`; the walks of every entry and half
+    /// run as tasks of their own.
+    fn group_weights(&self, bitw: &[BinExt; BITS], each: &[(&[BinExt], [BinExt; 3])]) -> Vec<(Vec<BinExt>, Vec<BinExt>)> {
         let hv = self.half_vars();
         let per = self.per_word();
         let (sa, sb) = self.sub;
@@ -782,15 +762,13 @@ impl ArxProgram {
             .map(|halves| {
                 let mut out_a = vec![BinExt::ZERO; 1 << (sa + hv)];
                 let mut out_b = sb.map_or_else(Vec::new, |sb| vec![BinExt::ZERO; 1 << (sb + hv)]);
-                let mut cst = BinExt::ZERO;
-                for (h, (ws, c)) in halves.iter().enumerate() {
-                    cst ^= *c;
+                for (h, ws) in halves.iter().enumerate() {
                     out_a[h << sa..(h + 1) << sa].copy_from_slice(&ws[..1 << sa]);
                     if let Some(sb) = sb {
                         out_b[h << sb..(h + 1) << sb].copy_from_slice(&ws[1 << sa..(1 << sa) + (1 << sb)]);
                     }
                 }
-                (out_a, out_b, cst)
+                (out_a, out_b)
             })
             .collect()
     }
@@ -1178,12 +1156,6 @@ impl<'a> ArxCo<'a> {
         part.instances.trailing_zeros() as usize - self.program.half_vars()
     }
 
-    /// Row variables of each part's region of the zerocheck: constraint pairs, then the part's
-    /// groups.
-    fn region_vars(&self) -> Vec<usize> {
-        self.parts.iter().map(|p| self.program.k_vars() - 1 + self.group_vars(p)).collect()
-    }
-
     /// The operand words `A`, `B` of a part of `instances` runs, words `k + K g`, from its
     /// sub-slot segments ([`lanes::Rows`], eight groups at a time). The zerocheck's prover forms
     /// the `C` side as `A & B`, which it is on every honest slot.
@@ -1383,7 +1355,7 @@ impl Coprocessor for ArxCo<'_> {
         let gamma = tx.draw_challenge();
         let bitw = skip::domain().bit_weights(out.lambda);
         let (s_k, s_g) = out.point.split_at(kv - 1);
-        let (ws_a, ws_b, _) = p.group_weights(&bitw, &[(&eq_table(s_k), [BinExt::ONE, gamma, gamma * gamma])]).remove(0);
+        let (ws_a, ws_b) = p.group_weights(&bitw, &[(&eq_table(s_k), [BinExt::ONE, gamma, gamma * gamma])]).remove(0);
         let scal = self.part_scalars(gamma);
         phase.lap("arx: slot weights");
         let (xs_a, xs_b) = self.fold_groups(&segs_a, &segs_b, s_g);
@@ -1418,6 +1390,9 @@ impl Coprocessor for ArxCo<'_> {
         Ok((proof, self.claims(table.layout, &rho, s_g, &values)))
     }
 
+    /// The public header, then the receiver compiled from Lean (`ArxC.receive`, the `lean`
+    /// module): a statement it does not accept, or an evaluation it marks failed, is
+    /// [`ArxError::Refused`].
     fn verify_in<A: Algebra>(
         &self,
         layout: &Layout,
@@ -1425,62 +1400,8 @@ impl Coprocessor for ArxCo<'_> {
         a: &mut A,
         t: &mut BinTranscript,
     ) -> Result<Vec<(Vec<BinExt>, A::V)>, ArxError> {
-        let (tau, alpha) = self.bind(layout, &mut PublicHeader::new(t))?;
-        let p = self.program;
-        let (kv, hv) = (p.k_vars(), p.half_vars());
-        let (sa, sb) = p.sub;
-        let parts = self.parts.len();
-        if proof.finals.len() != parts {
-            return Err(ArxError::ProofShape);
-        }
-        let region_vars = self.region_vars();
-        let zc = skip::verify(a, t, self.row_vars(), &proof.skip, LABEL_SKIP, LABEL_ROWS).ok_or(ArxError::ProofShape)?;
-        // The row rounds end at `eq(tau, s) sum_p alpha^p prod (1 + s_q) (A~_p B~_p + C~_p)`.
-        let mut fins = Vec::with_capacity(parts);
-        let mut products = Vec::with_capacity(parts);
-        for fin in &proof.finals {
-            let fin = a.recv(t, LABEL_FINALS, fin);
-            products.push(a.mul(fin[0].clone(), fin[1].clone()) + fin[2].clone());
-            fins.push(fin);
-        }
-        let weights = skip::final_weights(&tau, alpha, &zc.point, &region_vars);
-        if !a.zero(zc.reduced + skip::final_claim(&weights, products)) {
-            return Err(ArxError::OuterFinal);
-        }
-        let gamma = t.challenge_ext();
-        let gamma2 = gamma * gamma;
-        let bitw = skip::domain().bit_weights(zc.lambda);
-        let (s_k, s_g) = zc.point.split_at(kv - 1);
-        let (ws_a, ws_b, cst) = p.group_weights(&bitw, &[(&eq_table(s_k), [BinExt::ONE, gamma, gamma2])]).remove(0);
-        let scal = self.part_scalars(gamma);
-        // `sum_p gamma^(3p) (A~_p + gamma B~_p + gamma^2 C~_p)`, less the constants.
-        let consts = scal.iter().fold(BinExt::ZERO, |acc, &s| acc + s * cst);
-        let target = fins.iter().zip(&scal).fold(A::V::from(consts), |acc, (fin, &s)| {
-            acc + (fin[0].clone() + fin[1].clone() * gamma + fin[2].clone() * gamma2) * s
-        });
-        let (rho, reduced) =
-            hidden::verify_rounds(a, t, LABEL_POSITIONS, target, &proof.positions, sa + hv, 2).ok_or(ArxError::ProofShape)?;
-        let per = self.values_per_part();
-        if proof.values.len() != per * parts {
-            return Err(ArxError::ProofShape);
-        }
-        // The weights of a part's values: `W~` at `rho`, the zero-extended product with `z^2`.
-        let mut value_weights = vec![dot(&ws_a, &eq_table(&rho))];
-        if let Some(sb) = sb {
-            let z = rho[sb + hv..].iter().fold(BinExt::ONE, |acc, &r| acc * (BinExt::ONE + r));
-            value_weights.push(dot(&ws_b, &eq_table(&rho[..sb + hv])) * z * z);
-        }
-        let values = a.recv(t, LABEL_VALUE, &proof.values);
-        let mut sum = reduced;
-        for (m, vals) in values.chunks(per).enumerate() {
-            for (v, &w) in vals.iter().zip(&value_weights) {
-                sum = sum + v.clone() * (w * scal[m]);
-            }
-        }
-        if !a.zero(sum) {
-            return Err(ArxError::PositionsFinal);
-        }
-        Ok(self.claims(layout, &rho, s_g, &values))
+        self.absorb_header(layout, &mut PublicHeader::new(t))?;
+        self.receive(layout, proof, a, t)
     }
 }
 

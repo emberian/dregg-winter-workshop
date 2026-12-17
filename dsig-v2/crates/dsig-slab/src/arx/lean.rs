@@ -19,7 +19,7 @@ use dsig_field::field::Field as _;
 use super::{
     ArxCo, ArxError, ArxOp, ArxProof, LABEL_FINALS, LABEL_POSITIONS, LABEL_ROWS, LABEL_SKIP, LABEL_VALUE, Sh,
 };
-use crate::hidden::{Algebra, PublicHeader};
+use crate::hidden::Algebra;
 use crate::intmul_lean::{Arena, Labels, ONE_H, ZERO_H};
 use crate::layout::Layout;
 use crate::skip;
@@ -96,17 +96,18 @@ impl ArxCo<'_> {
         out
     }
 
-    /// The receiver compiled from Lean (`ArxC.receive`) after the public header, on the
-    /// statement's words and the proof's values in the order it receives them.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn verify_lean<A: Algebra>(
+    /// The receiver compiled from Lean (`ArxC.receive`), run after the public header on the
+    /// statement's words and the proof's values in the order it receives them: the claims of the
+    /// positions step ([`ArxCo::claims`]) at the point and values it leaves. Statement words
+    /// `ArxC.wordsOk` does not accept, or an evaluation it marks failed, are
+    /// [`ArxError::Refused`].
+    pub(super) fn receive<A: Algebra>(
         &self,
         layout: &Layout,
         proof: &ArxProof,
         a: &mut A,
         t: &mut BinTranscript,
     ) -> Result<Vec<(Vec<BinExt>, A::V)>, ArxError> {
-        self.absorb_header(layout, &mut PublicHeader::new(t))?;
         let p = self.program;
         let parts = self.parts.len();
         let vars = self.row_vars();
@@ -132,7 +133,7 @@ impl ArxCo<'_> {
         // SAFETY: the compiled code reaches the arena only through the operations below, each
         // given `cx`; the arena is not otherwise used until the call returns.
         if call(&mut arena, |cx| u64::from(unsafe { ax_words_ok(cx) })) != 1 || arena.failed() {
-            return Err(ArxError::Malformed("statement words"));
+            return Err(ArxError::Refused);
         }
         // SAFETY: as above.
         let tk = call(&mut arena, |cx| unsafe { ax_receive(cx, 0) }) as usize;
@@ -327,11 +328,11 @@ mod tests {
         include_bytes!("../../descriptors/sha512_compress.arxp"),
     ];
 
-    /// The compiled receiver and `verify_in` take the same proofs to the same claims and leave
-    /// the transcript in the same state, on the three hash programs at one part and at three
-    /// parts; with one sent value changed, both refuse.
+    /// The compiled receiver takes the prover's proofs to the prover's claims and leaves the
+    /// transcript where the prover left it, on the three hash programs at one part and at three
+    /// parts; with one sent value changed (the skip message, a part's finals, a value) it refuses.
     #[test]
-    fn the_compiled_receiver_is_verify_in() {
+    fn the_compiled_receiver_returns_the_prover_s_claims() {
         for bytes in PROGRAMS {
             let p = super::super::ArxProgram::from_bytes(bytes).unwrap();
             for n in [p.per_word() * 4, p.per_word() * 7] {
@@ -347,13 +348,10 @@ mod tests {
                 let bits = Bits { layout: &layout, words: &words };
                 let mut tp = BinTranscript::new(b"arx-lean");
                 let (proof, claims) = co.prove_in(&bits, &mut XofRng::from_seed([3; 32]), &mut Tx::plain(&mut tp)).unwrap();
-                let mut ta = BinTranscript::new(b"arx-lean");
-                let mut tb = ta.clone();
-                let rust = co.verify_in(&layout, &proof, &mut Plain, &mut ta).unwrap();
-                let lean = co.verify_lean(&layout, &proof, &mut Plain, &mut tb).unwrap();
-                assert_eq!(rust, lean, "{} bits x{n}", p.width);
-                assert_eq!(rust, claims);
-                assert_eq!(ta.challenge_ext(), tb.challenge_ext());
+                let mut tv = BinTranscript::new(b"arx-lean");
+                let got = co.verify_in(&layout, &proof, &mut Plain, &mut tv).unwrap();
+                assert_eq!(got, claims, "{} bits x{n}", p.width);
+                assert_eq!(tp.challenge_ext(), tv.challenge_ext());
                 for at in [0, 200, proof.values.len() - 1] {
                     let mut changed = proof.clone();
                     match at {
@@ -361,10 +359,8 @@ mod tests {
                         200 => changed.finals[0][1] += BinExt::ONE,
                         _ => changed.values[at] += BinExt::ONE,
                     }
-                    let mut ta = BinTranscript::new(b"arx-lean");
-                    let mut tb = ta.clone();
-                    assert!(co.verify_in(&layout, &changed, &mut Plain, &mut ta).is_err());
-                    assert!(co.verify_lean(&layout, &changed, &mut Plain, &mut tb).is_err());
+                    let mut tv = BinTranscript::new(b"arx-lean");
+                    assert_eq!(co.verify_in(&layout, &changed, &mut Plain, &mut tv), Err(ArxError::Refused));
                 }
             }
         }

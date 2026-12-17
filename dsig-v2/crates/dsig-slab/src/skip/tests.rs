@@ -1,5 +1,6 @@
 use super::*;
-use crate::hidden::Plain;
+use crate::hidden::{Algebra, Plain, verify_rounds};
+use dsig_binfield::BinTranscript;
 use dsig_field::rng::SplitMix64;
 
 fn ext(rng: &mut SplitMix64) -> BinExt {
@@ -117,8 +118,11 @@ fn the_kernel_computes_the_weighted_products() {
 
 /// One run of the reduction on regions of the given row variables with `C = A & B`; `change`
 /// flips one bit of region 0's `A` where `B` is set; `zero` sets that drawn coordinate of `tau` to
-/// zero (the prover then runs those rounds one at a time). Returns whether the verifier's checks
-/// hold.
+/// zero (the prover then runs those rounds one at a time). Returns whether the receiver's checks
+/// hold, written out here as `ArxC.receive` makes them (`Dsig.Compiler.ArxSkipSound`'s `qAt` and
+/// `finCheck`): `Q(lambda)` from the sent values and the point weights on `Lambda`, the row rounds
+/// of degree three, and `reduced + sum_m eq(tau, r) alpha^m prod_{q >= v_m} (1 + r_q)
+/// (A_m B_m + C_m) = 0` on the sent finals.
 fn run(vars: &[usize], seed: u64, change: bool, zero: Option<usize>) -> bool {
     let d = domain();
     let mut rng = SplitMix64::new(seed);
@@ -148,18 +152,32 @@ fn run(vars: &[usize], seed: u64, change: bool, zero: Option<usize>) -> bool {
 
     let mut tv = BinTranscript::new(b"skip-test");
     let mut alg = Plain;
-    let Some(claims) = verify(&mut alg, &mut tv, vars[0], &proof, b"skip", b"rows") else { return false };
-    assert_eq!((claims.lambda, &claims.point), (out.lambda, &out.point));
-    let values: Vec<BinExt> = finals.iter().map(|f| alg.recv(&mut tv, b"finals", f)).map(|f| (f[0] * f[1]) ^ f[2]).collect();
-    let weights = final_weights(&tau, alpha, &claims.point, vars);
-    let rows_ok = claims.reduced == final_claim(&weights, values);
+    assert_eq!(proof.skip.len(), BITS);
+    let sent = alg.recv(&mut tv, b"skip", &proof.skip);
+    let lambda = tv.challenge_ext();
+    let q_at_lambda = dot(&sent, &d.point_weights(lambda)[BITS..]);
+    let Some((point, reduced)) = verify_rounds(&mut alg, &mut tv, b"rows", q_at_lambda, &proof.rows, vars[0], 3)
+    else {
+        return false;
+    };
+    assert_eq!((lambda, &point), (out.lambda, &out.point));
+    let eq_tau = dsig_binfield::poly::eq_eval(&tau, &point);
+    let mut power = BinExt::ONE;
+    let mut sum = reduced;
+    for (f, &v) in finals.iter().zip(vars) {
+        let f = alg.recv(&mut tv, b"finals", f);
+        let zero_ext = point[v..].iter().fold(BinExt::ONE, |acc, &r| acc * (BinExt::ONE + r));
+        sum += eq_tau * power * zero_ext * ((f[0] * f[1]) + f[2]);
+        power *= alpha;
+    }
+    let rows_ok = sum == BinExt::ZERO;
     // The finals are the tables' extensions at (lambda, point).
-    let bitw = d.bit_weights(claims.lambda);
+    let bitw = d.bit_weights(lambda);
     let at = |p: [u64; 2]| (0..BITS).filter(|j| (p[j / 64] >> (j % 64)) & 1 == 1).fold(BinExt::ZERO, |acc, j| acc ^ bitw[j]);
     let row = |t: &[u64], x: usize| [t[WORDS * x], t[WORDS * x + 1]];
     let mut finals_ok = true;
     for (m, (a, b, c)) in tables.iter().enumerate() {
-        let eq = eq_table(&claims.point[..vars[m]]);
+        let eq = eq_table(&point[..vars[m]]);
         let ext_at = |t: &[u64]| (0..eq.len()).fold(BinExt::ZERO, |acc, x| acc ^ (eq[x] * at(row(t, x))));
         finals_ok &= finals[m] == [ext_at(a), ext_at(b), ext_at(c)];
     }
