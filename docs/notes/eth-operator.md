@@ -10,11 +10,13 @@ Use Python 3.11+ in a private virtual environment with [these direct dependencie
 | --- | --- |
 | `bin/bonsai_eth.py`, `bin/bonsai_worker.py` | ETH adapter and shared WebSocket supervisor |
 | `bin/lease_activity.py`, `bin/lease_program.py` | Matching interpreter and [compiled lease programs](../../activities/README.md) |
+| `bin/conditional_release.py`, `bin/conditional_replay` | Payer mandate, durable deputy custody, and native Everyday80 encrypted-answer checker for the experimental conditional path |
 | `bin/llama-dark-pouw-worker` and its libraries | The same Vulkan binary used by the Solana worker |
 | `venv/bin/python` | Interpreter with the pinned dependencies |
 | `operator/worker.key` | Hard link to the same private 57-byte GPU identity on both supervisors |
 | `operator/signer.key` | Raw 32-byte secret of a dedicated ETH collection account |
 | `operator/deployment.json` | Private operator RPC and public pins |
+| `operator/conditional-verifier.json` | Private administrator-approved SHA-256 of the native conditional verifier, required only for `resume-conditional` |
 | `operator/leases/` | Durable one-use lease records and fee reservations |
 
 Set mode 0700 for private directories and 0600 for the two keys. Use the same shared supervisor revision for both chains. Create the hard link while the original service is stopped. Changing the link count changes the file fingerprint, so restart that service before checking its offer. An exclusive file lock on this inode prevents simultaneous GPU leases. Admission stages the bank check before taking that lock. Only the winner publishes a one-use lease. Checking an offer never reserves capacity.
@@ -67,6 +69,49 @@ The worker checks the deployment at the safe head. It looks up the transaction o
 The worker publishes `early.json` with the initial credit. This reserves the only outstanding ETH lease across disconnects and restarts, even before the first tick. A missing receipt, a lagging provider or contradictory evidence cannot authorize payment. The operator waits for safe and latest lease state to agree on the original terms before signing or reserving gas. A safely funded zero-tick disconnect ends with `unearned.json`.
 
 If a reorganization removes the opening, the same terms can be included again. Otherwise the operator records an unpaid `orphaned.json` only after observing a different canonical block and either a different safe opening at that channel or an absent lease with a consumed payer nonce or safe expiry. A conflicting response during admission leaves the channel unreserved. Once admitted, unresolved evidence keeps new ETH sales suspended until the operator can establish the outcome.
+
+## Private conditional recovery
+
+The [conditional projection experiment](conditional-projection.md) uses
+one separate service promise. Before forwarding a chosen encrypted
+request, the payer signs its exact byte digest, lease terms, worker
+identities, selected voucher, and the hash of an independent observer
+key. The deputy writes the voucher to private custody and publishes a
+signed fence without the voucher in the worker lease directory. An
+observer trusted for this order signs the original reply time and
+request and response digests as soon as the reply arrives. Keep
+`observation.json` with the captured request and receipt. The observer
+key belongs to the controller or deputy ingress, since the native buyer
+may already have died.
+
+A cold operator can hold the exclusive `operator.lock` and run
+
+```sh
+venv/bin/python -I bin/bonsai_eth.py resume-conditional \
+  --root operator --model /private/pinned.gguf \
+  --custody /private/deputy/CHANNEL --capture /private/capture/CHANNEL \
+  --verifier bin/conditional_replay
+```
+
+The command derives verifier pins from the signed mandate, the
+operator's own worker identity, the live lease, and the native
+verifier's configuration. Before any deputy work, it checks the
+binary against the private administrator-approved digest in
+`operator/conditional-verifier.json`. That administrator and the
+selected observer are trusted for this local service. The command
+requires the payer-authorized observer
+signature over the original reply time. The verifier checks the
+signed R1 query and receipt and recomputes the encrypted answer from
+the pinned model. The operator persists the response before
+crediting the exact voucher through its ordinary delivery program,
+then reconciles collection. A repeat after settlement checks the
+original claim and chain receipt without sending a transaction.
+An observer clock up to 60 seconds ahead of the operator is accepted.
+The observer must still be trusted to report the time it actually
+saw the reply, and that signed time must precede lease expiry.
+The condition that a correct ciphertext was made available does not
+imply that the absent buyer recovered a decoded token. This CLI has
+no network listener and has only been exercised on private hosts.
 
 ## Local checks
 

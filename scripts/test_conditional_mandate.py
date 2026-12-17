@@ -195,12 +195,12 @@ class Mandate(unittest.TestCase):
 
 
 def child(path, cut):
-    original = m.atomic
+    original = m.implementation.atomic
     def stop_on_record(target, data):
         original(target, data)
         if target.name == cut:
             os._exit(71)
-    m.atomic = stop_on_record
+    m.implementation.atomic = stop_on_record
     m.publish(path, (path / "request.tmp").read_bytes(),
               (path / "reply.tmp").read_bytes(), verifier)
     raise RuntimeError("did not reach cut")
