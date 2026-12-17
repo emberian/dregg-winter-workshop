@@ -437,7 +437,9 @@ fn main() {
         return;
     }
     if let Some(request) = environment {
-        let dag = slice(&b.finish(), exports[request.export]);
+        // These requests identify positions in a frozen public image.
+        // Keep its original free-only placement for that explicit contract.
+        let dag = rebuild_with(&b.finish(), exports[request.export], None, Builder::finish_shared);
         if let Err(e) = request.run(&dag) {
             eprintln!("environment request refused: {e:?}");
             std::process::exit(1);
@@ -446,7 +448,7 @@ fn main() {
     }
     // A merged environment can mention terms outside an individual slice.
     // Keep the source of any rebuild unmerged and pack each final DAG once.
-    let full = if slices { b.finish() } else { b.finish_shared() };
+    let full = if slices { b.finish() } else { b.finish_compact() };
     let mut d = check_sections(full, &ends);
     let mut hist = [0; 11];
     for m in &d.w.memo {
@@ -649,6 +651,9 @@ fn slice(d: &Dag, k: u32) -> Dag {
     rebuild(d, k, None)
 }
 fn rebuild(d: &Dag, k: u32, cut: Option<u32>) -> Dag {
+    rebuild_with(d, k, cut, Builder::finish_compact)
+}
+fn rebuild_with(d: &Dag, k: u32, cut: Option<u32>, finish: fn(Builder) -> Dag) -> Dag {
     let mut b = Builder::new();
     for n in &d.w.tb.names {
         b.name(&n.iter().map(String::as_str).collect::<Vec<_>>());
@@ -668,7 +673,7 @@ fn rebuild(d: &Dag, k: u32, cut: Option<u32>) -> Dag {
     let t = sl.term(s.concl);
     let hs = sl.hyps(s.hyps);
     assert_eq!(sl.b.seq(p), &Seq { concl: t, hyps: hs });
-    let small = sl.b.finish_shared();
+    let small = finish(sl.b);
     check_dag(&small).unwrap();
     small
 }
