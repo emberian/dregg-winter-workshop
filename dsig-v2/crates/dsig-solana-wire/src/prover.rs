@@ -898,8 +898,8 @@ fn affine_round_terms<F: SlabExt>(t: &[F], w: &[F]) -> [F; 2] {
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
 fn fold0_pair<F: SlabExt>(
-    pre_r: &F::PreFold,
-    pre_beta: &F::PreMul,
+    r: F,
+    beta: F,
     gamma: F,
     delta: F,
     m: [GF2_64; 2],
@@ -908,7 +908,7 @@ fn fold0_pair<F: SlabExt>(
     y: GF2_64,
 ) -> F {
     let [lo, hi] = mask_join(gamma, delta, m, w, tw);
-    affine_fold_pair(pre_r, pre_beta, lo, hi, tw, y)
+    affine_fold_pair(r, beta, lo, hi, tw, y)
 }
 
 fn quad_round_msg<F: SlabExt>(a: &[F], b: &[F]) -> [F; 2] {
@@ -2512,8 +2512,6 @@ fn prove_solana_slab_batch_tier<P: ProverTier>(
             }
             drop(t_vals);
             w_rs = fold_ext_vec(&w_rs, r);
-            let pre_r = r.pre_fold();
-            let pre_beta = beta.pre_mul();
             let next_code: Vec<P::F> = if step == 0 {
                 if let Some(cw) = code_w_opt.as_deref() {
                     let mut folded = vec![P::F::ZERO; n_leaves0];
@@ -2527,13 +2525,12 @@ fn prove_solana_slab_batch_tier<P: ProverTier>(
                             for (tid, out_chunk) in folded.chunks_mut(chunk).enumerate() {
                                 let j_start = tid * chunk;
                                 s.spawn(move || {
-                                    let pre_r_local = r.pre_fold();
-                                    let pre_b_local = beta.pre_mul();
+
                                     for (k, dst) in out_chunk.iter_mut().enumerate() {
                                         let j = j_start + k;
                                         *dst = fold0_pair(
-                                            &pre_r_local,
-                                            &pre_b_local,
+                                            r,
+                                            beta,
                                             gamma_bf,
                                             delta_bf,
                                             [cm_ref[2 * j], cm_ref[2 * j + 1]],
@@ -2548,8 +2545,8 @@ fn prove_solana_slab_batch_tier<P: ProverTier>(
                     } else {
                         for (j, dst) in folded.iter_mut().enumerate() {
                             *dst = fold0_pair(
-                                &pre_r,
-                                &pre_beta,
+                                r,
+                                beta,
                                 gamma_bf,
                                 delta_bf,
                                 [code_m[2 * j], code_m[2 * j + 1]],
@@ -2562,8 +2559,8 @@ fn prove_solana_slab_batch_tier<P: ProverTier>(
                     #[cfg(all(target_arch = "wasm32", not(feature = "wasm-threads")))]
                     for (j, dst) in folded.iter_mut().enumerate() {
                         *dst = fold0_pair(
-                            &pre_r,
-                            &pre_beta,
+                            r,
+                            beta,
                             gamma_bf,
                             delta_bf,
                             [code_m[2 * j], code_m[2 * j + 1]],
@@ -2593,8 +2590,7 @@ fn prove_solana_slab_batch_tier<P: ProverTier>(
                             {
                                 let u_start = wid * blocks_per_worker;
                                 s.spawn(move || {
-                                    let pre_r_local = r.pre_fold();
-                                    let pre_b_local = beta.pre_mul();
+
                                     let mut blk_w = vec![P::F::ZERO; block_m];
                                     for (local_u, out_blk) in
                                         out_grp.chunks_mut(leaves_per_block).enumerate()
@@ -2605,8 +2601,8 @@ fn prove_solana_slab_batch_tier<P: ProverTier>(
                                         for (jl, dst) in out_blk.iter_mut().enumerate() {
                                             let j = j_base + jl;
                                             *dst = fold0_pair(
-                                                &pre_r_local,
-                                                &pre_b_local,
+                                                r,
+                                                beta,
                                                 gamma_bf,
                                                 delta_bf,
                                                 [cm_ref[2 * j], cm_ref[2 * j + 1]],
@@ -2629,8 +2625,8 @@ fn prove_solana_slab_batch_tier<P: ProverTier>(
                             for jl in 0..leaves_per_block {
                                 let j = j_base + jl;
                                 folded[j] = fold0_pair(
-                                    &pre_r,
-                                    &pre_beta,
+                                    r,
+                                    beta,
                                     gamma_bf,
                                     delta_bf,
                                     [code_m[2 * j], code_m[2 * j + 1]],
@@ -2659,13 +2655,12 @@ fn prove_solana_slab_batch_tier<P: ProverTier>(
                         for (tid, out_chunk) in folded.chunks_mut(chunk).enumerate() {
                             let j_start = tid * chunk;
                             s.spawn(move || {
-                                let pre_r_local = r.pre_fold();
-                                let pre_b_local = beta.pre_mul();
+
                                 for (k, dst) in out_chunk.iter_mut().enumerate() {
                                     let j = j_start + k;
                                     *dst = affine_fold_pair(
-                                        &pre_r_local,
-                                        &pre_b_local,
+                                        r,
+                                        beta,
                                         prev[2 * j],
                                         prev[2 * j + 1],
                                         dom_ref.twiddle(step, j),
@@ -2678,8 +2673,8 @@ fn prove_solana_slab_batch_tier<P: ProverTier>(
                 } else {
                     for (j, dst) in folded.iter_mut().enumerate() {
                         *dst = affine_fold_pair(
-                            &pre_r,
-                            &pre_beta,
+                            r,
+                            beta,
                             prev[2 * j],
                             prev[2 * j + 1],
                             dom.twiddle(step, j),
@@ -2690,8 +2685,8 @@ fn prove_solana_slab_batch_tier<P: ProverTier>(
                 #[cfg(all(target_arch = "wasm32", not(feature = "wasm-threads")))]
                 for (j, dst) in folded.iter_mut().enumerate() {
                     *dst = affine_fold_pair(
-                        &pre_r,
-                        &pre_beta,
+                        r,
+                        beta,
                         prev[2 * j],
                         prev[2 * j + 1],
                         dom.twiddle(step, j),

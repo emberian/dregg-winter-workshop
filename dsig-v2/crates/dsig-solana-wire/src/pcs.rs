@@ -706,18 +706,18 @@ pub fn verify_octopus_merkle<H: Keccak256Oracle>(
 
 /// The affine fold `[CWYZ26]` of one pair: the step's codeword holds `lo, hi` at the points
 /// `x = tw, x + 1`; the fold `A + (alpha + beta Y) B` (`B = lo + hi`, `A = lo + x B`) lands on the
-/// next step's point with coordinate `y`: `lo + (tw + alpha + beta y)(lo + hi)`. `pre_alpha` is
-/// `alpha.pre_fold()`, `pre_beta` is `beta.pre_mul()`; `y` is a coset coordinate (`< 2^32`).
+/// next step's point with coordinate `y`: `lo + (tw + alpha + beta y)(lo + hi)`, one product with
+/// the pair's coefficient [`affine_coeff`] (`y` a coset coordinate, `< 2^32`).
 #[inline(always)]
-pub fn affine_fold_pair<F: SlabExt>(
-    pre_alpha: &F::PreFold,
-    pre_beta: &F::PreMul,
-    lo: F,
-    hi: F,
-    tw: GF2_64,
-    y: GF2_64,
-) -> F {
-    F::pre_fold_pair(pre_alpha, lo, hi, tw) ^ F::pre_mul_apply(pre_beta, (lo ^ hi).mul_twiddle(y.0 as u32))
+pub fn affine_fold_pair<F: SlabExt>(alpha: F, beta: F, lo: F, hi: F, tw: GF2_64, y: GF2_64) -> F {
+    F::fold_pair_direct(lo, hi, tw, affine_coeff(alpha, beta, y))
+}
+
+/// `alpha + beta y`, the affine fold's coefficient at the next step's coordinate `y` (`< 2^32`); the
+/// pair at `y + 1` has this plus `beta`.
+#[inline(always)]
+pub fn affine_coeff<F: SlabExt>(alpha: F, beta: F, y: GF2_64) -> F {
+    alpha ^ beta.mul_twiddle(y.0 as u32)
 }
 
 /// The committed word and the mask at one stage-0 pair, joined by the affine combiner: `m` and
@@ -907,10 +907,9 @@ mod tests {
         }
         for step in 0..2 {
             let (alpha, beta) = (ext(), ext());
-            let (pre_a, pre_b) = (alpha.pre_fold(), beta.pre_mul());
-            code = (0..code.len() / 2)
+                        code = (0..code.len() / 2)
                 .map(|j| {
-                    affine_fold_pair::<Ext3>(&pre_a, &pre_b, code[2 * j], code[2 * j + 1], dom.twiddle(step, j), dom.point(step + 1, j))
+                    affine_fold_pair::<Ext3>(alpha, beta, code[2 * j], code[2 * j + 1], dom.twiddle(step, j), dom.point(step + 1, j))
                 })
                 .collect();
             let after = m - step - 1;
