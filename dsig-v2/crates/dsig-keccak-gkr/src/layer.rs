@@ -62,6 +62,7 @@ use dsig_field::par;
 use crate::layers::ChiGate;
 use crate::layout::{ROW_VARS, ROWS, STATE_BITS, Trace};
 use crate::power::{Poly5, Poly6, PowerBasis, draw_generator};
+use crate::profile::{Phase, time};
 use crate::rmfe::{EMBED, PACK, PRODUCT_BITS, PROJECT, clmul32, embed};
 
 pub(crate) const LABEL_PRODUCT: &[u8] = b"keccak-gkr/product";
@@ -778,7 +779,7 @@ pub(crate) fn prove_layer_with<C: GkrChannel>(
     } else {
         let grid = Grid::new(skip);
         // 2. The product polynomial.
-        let per_pack = product_sums(trace, layer - 1, shape, claim);
+        let per_pack = time(Phase::Products, || product_sums(trace, layer - 1, shape, claim));
         let eq_lo = eq_table(&claim.point[..skip]);
         let product: Vec<BinExt> = (0..PRODUCT_BITS)
             .map(|c| per_pack.iter().zip(&eq_lo).fold(BinExt::ZERO, |a, (v, &e)| a ^ e * v[c]))
@@ -796,7 +797,7 @@ pub(crate) fn prove_layer_with<C: GkrChannel>(
             sums[Grid::ternary(k, skip)] = poly_eval(v, s);
         }
         if skip > 0 {
-            let mixed = mixed_sums(trace, layer - 1, shape, claim, &basis, &grid);
+            let mixed = time(Phase::Mixed, || mixed_sums(trace, layer - 1, shape, claim, &basis, &grid));
             for (&tpt, v) in grid.mixed.iter().zip(mixed) {
                 sums[tpt] = v;
             }
@@ -818,55 +819,57 @@ pub(crate) fn prove_layer_with<C: GkrChannel>(
         (sent_product, mu, kappa, value)
     };
     // 4b. The remaining pack rounds, on the table.
-    let mut rows = table(trace, layer - 1, shape, &rho_y, &mu);
+    let mut rows = time(Phase::Table, || table(trace, layer - 1, shape, &rho_y, &mu));
     let lin = linear_coefficients(&claim.weights, kappa);
     for i in skip..shape.y_vars {
         let r = claim.point[i];
         let need_one = r == BinExt::ZERO;
-        let (q0, q1, qinf) = tail_round(&rows, &lin, &claim.weights, &claim.point[i + 1..], need_one);
+        let (q0, q1, qinf) = time(Phase::Tail, || tail_round(&rows, &lin, &claim.weights, &claim.point[i + 1..], need_one));
         // The claim is `(1 + r) q(0) + r q(1)`.
         let q1 = if need_one { q1 } else { (value ^ q0 ^ r * q0) * r.inverse() };
         let x = pack_round_with(ch, &mut packs, q0, q1, qinf, &mut value);
         rho_y.push(x);
-        rows = fold_rows(&rows, x);
+        rows = time(Phase::Fold, || fold_rows(&rows, x));
     }
     debug_assert_eq!(rows.len(), STATE_BITS);
 
-    // 5. The positions.
-    let m = maps();
-    let mut tables: Vec<[BinExt; 4]> = (0..ROWS)
-        .map(|j| {
-            if j < STATE_BITS {
-                [claim.weights[j], rows[j], rows[m.next1[j] as usize], rows[m.next2[j] as usize]]
-            } else {
-                [BinExt::ZERO; 4]
-            }
-        })
-        .collect();
-    let mut positions = Vec::with_capacity(3 * ROW_VARS);
-    let mut rho_x = Vec::with_capacity(ROW_VARS);
-    for _ in 0..ROW_VARS {
-        let h = position_round(&tables, kappa);
-        let sent = ch.send(LABEL_POSITION, &[h[0], h[2], h[3]]);
-        positions.extend_from_slice(&sent);
-        let x = ch.draw();
-        value = h[0] ^ x * (h[1] ^ x * (h[2] ^ x * h[3]));
-        rho_x.push(x);
-        tables = tables
-            .chunks_exact(2)
-            .map(|p| core::array::from_fn(|k| p[0][k] ^ x * (p[0][k] ^ p[1][k])))
+    // 5. The positions, and 6. batching and the linear map.
+    let (positions, values, next) = time(Phase::Positions, || {
+        let m = maps();
+        let mut tables: Vec<[BinExt; 4]> = (0..ROWS)
+            .map(|j| {
+                if j < STATE_BITS {
+                    [claim.weights[j], rows[j], rows[m.next1[j] as usize], rows[m.next2[j] as usize]]
+                } else {
+                    [BinExt::ZERO; 4]
+                }
+            })
             .collect();
-    }
-    let [w_at, t0, t1, t2] = tables[0];
-    debug_assert_eq!(value, w_at * (kappa * t0 ^ (kappa ^ t1) * t2), "the position rounds keep the claim");
-    let sent_vals = ch.send(LABEL_VALUES, &[t0, t1, t2]);
-    let values = [sent_vals[0], sent_vals[1], sent_vals[2]];
+        let mut positions = Vec::with_capacity(3 * ROW_VARS);
+        let mut rho_x = Vec::with_capacity(ROW_VARS);
+        for _ in 0..ROW_VARS {
+            let h = position_round(&tables, kappa);
+            let sent = ch.send(LABEL_POSITION, &[h[0], h[2], h[3]]);
+            positions.extend_from_slice(&sent);
+            let x = ch.draw();
+            value = h[0] ^ x * (h[1] ^ x * (h[2] ^ x * h[3]));
+            rho_x.push(x);
+            tables = tables
+                .chunks_exact(2)
+                .map(|p| core::array::from_fn(|k| p[0][k] ^ x * (p[0][k] ^ p[1][k])))
+                .collect();
+        }
+        let [w_at, t0, t1, t2] = tables[0];
+        debug_assert_eq!(value, w_at * (kappa * t0 ^ (kappa ^ t1) * t2), "the position rounds keep the claim");
+        let sent_vals = ch.send(LABEL_VALUES, &[t0, t1, t2]);
+        let values = [sent_vals[0], sent_vals[1], sent_vals[2]];
 
-    // 6. Batching and the linear map.
-    let beta = ch.draw();
-    let mut weights = ChiGate::wiring_vector(&eq_table(&rho_x), beta);
-    weights.truncate(STATE_BITS);
-    let next = Claim { value: t0 ^ beta * (t1 ^ beta * t2), mu, point: rho_y, weights };
+        // 6. Batching and the linear map.
+        let beta = ch.draw();
+        let mut weights = ChiGate::wiring_vector(&eq_table(&rho_x), beta);
+        weights.truncate(STATE_BITS);
+        (positions, values, Claim { value: t0 ^ beta * (t1 ^ beta * t2), mu, point: rho_y, weights })
+    });
     (LayerProof { product: sent_product, packs, positions, values }, next)
 }
 

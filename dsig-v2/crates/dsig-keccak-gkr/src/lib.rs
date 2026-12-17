@@ -39,6 +39,7 @@ mod layers;
 mod layout;
 mod mixed;
 mod power;
+mod profile;
 mod proof;
 mod prover;
 pub mod rmfe;
