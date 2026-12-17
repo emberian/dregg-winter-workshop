@@ -1,6 +1,6 @@
 -- SPDX-License-Identifier: Apache-2.0 OR MIT
 import Dreggference.Evm.SymStore
-import Dreggference.Evm.SymCallStep
+import Dreggference.Evm.SymCreate
 
 /-!
 # The lifted tree is the frame's run
@@ -408,7 +408,25 @@ theorem lift_cont {env : Env} {cfg : Cfg} (hcfg : cfg.Holds env.ctx)
         | message x =>
           simp only at h
           cases hx : callArity x with
-          | none => rw [hx] at h; cases h
+          | none =>
+            rw [hx] at h
+            simp only at h
+            cases hy : createArity x with
+            | none => rw [hy] at h; cases h
+            | some m =>
+              rw [hy] at h
+              simp only at h
+              cases hcc : conc ev [1, 2] σ with
+              | mk g σ₁ =>
+                rw [hcc] at h
+                simp only at h
+                obtain ⟨hpc, _⟩ := conc_at hcc
+                split at h
+                · rename_i node σ' hp
+                  obtain ⟨t', ht', rfl⟩ := Except.map_eq_ok h
+                  exact (conc_cont _ σ hcc).2 _
+                    (createStep_cont hy hp (by rw [hpc]; exact hat) (ih σ' t' ht'))
+                · cases h
           | some m =>
             rw [hx] at h
             simp only at h

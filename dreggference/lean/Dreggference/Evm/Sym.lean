@@ -456,13 +456,15 @@ inductive Tree where
   read records and state changes are Jaune's at every fork. The words it leaves on the stack are
   the observations `out` of the environment. -/
   | eff (op : PlainOp) (args : List Expr) (out : List Nat) (k : Tree)
-  /-- Jaune's own message call `op` (`CALL`, `CALLCODE`, `DELEGATECALL` or `STATICCALL`) on a
-  machine whose stack is exactly `args` and whose memory, of `msize` bytes, holds `input` at the
-  input offset: its gas, warming, value transfer and static-call rule, the child's whole run
-  (`settled`: a precompile at entry, any other code by `Frame.run`, then settlement) and the
-  caller's resumption are Jaune's at every fork. The word it pushes is the observation `i`, the
-  return data is the environment's `Env.rd i`, and its first `n` bytes are what the call writes
-  to the output range. -/
+  /-- Jaune's own message operation `op` (`CALL`, `CALLCODE`, `DELEGATECALL`, `STATICCALL`, or a
+  creation, `CREATE` or `CREATE2`) on a machine whose stack is exactly `args` and whose memory, of
+  `msize` bytes, holds `input` at the input offset (a creation's init code): its gas, warming, value
+  transfer and static-call rule, the new address and the creator's nonce, the child's whole run
+  (`settled`: a precompile at entry, any other code by `Frame.run`, then settlement, which for a
+  creation charges and deposits the returned code) and the caller's resumption are Jaune's at
+  every fork. The word it pushes is the observation `i` (for a creation the new address, or
+  zero), the return data is the environment's `Env.rd i`, and its first `n` bytes are what a call
+  writes to the output range (a creation writes none: `n = 0`). -/
   | call (op : MessageOp) (args : List Expr) (msize : Nat) (input : Data) (i n : Nat) (k : Tree)
   /-- Return the first `len` bytes of the data. -/
   | ret (data : Data) (len : Nat)
@@ -688,8 +690,7 @@ def effSpec : PlainOp → Option (Nat × Nat)
 inductive Stuck.Why where
   /-- The fuel ran out. -/
   | fuel
-  /-- An instruction the lifter does not model: a creation (`CREATE`, `CREATE2`), `SELFDESTRUCT`, an
-  EIP-8024 stack instruction, `CODECOPY` without the code (`Cfg.code`), or `RETURNDATACOPY` of
+  /-- An instruction the lifter does not model: `SELFDESTRUCT`, an EIP-8024 stack instruction, `CODECOPY` without the code (`Cfg.code`), or `RETURNDATACOPY` of
   return data the lifter does not know (`SymState.rd`). -/
   | outside
   /-- The stack operand at `pos` (`0` is the top) must be a literal. -/
@@ -976,6 +977,25 @@ def callStep (ev : Option (Expr → Nat)) (σ : SymState) (op : MessageOp) (m : 
                  mem := if n = 0 then σ.mem else (oo % W, .rd i 0 n .nil) :: σ.mem })
     | _ => stuck (Stuck.Why.lits (args.drop (m - 4)) 4 (m - 4))
 
+/-- A creation (`CREATE`, `CREATE2`) whose init code range is literal: the `call` node with the
+creation as its operation, and the state after it. The status word (the new address, or zero) is
+the next observation `i`, the return data is `Env.rd i` (none after a successful creation, the
+child's output after a failed one), the memory grows over the init code's range, and nothing is
+written to memory. After it `SLOAD` is an observation (`called`): the init code may call back. -/
+def createStep (σ : SymState) (op : MessageOp) (m : Nat) : Except Stuck ((Tree → Tree) × SymState) :=
+  let stuck : Stuck.Why → Except Stuck ((Tree → Tree) × SymState) :=
+    fun why => .error ⟨σ.pc, some (.next (.message op)), why⟩
+  match takeN m σ.stack with
+  | none => stuck .stack
+  | some (args, rest) =>
+    match args with
+    | _ :: .lit io :: .lit is :: _ =>
+      let i := σ.obs
+      .ok (.call op args σ.msize (readData σ.mem (io % W) (is % W)) i 0,
+        { σ with pc := σ.pc + 1, stack := .obs i :: rest, obs := i + 1, rd := some i, called := true
+                 msize := memorySizeAfterAccesses σ.msize [(io % W, is % W)] })
+    | _ => stuck (Stuck.Why.lits (args.drop 1) 2 1)
+
 /-- `STOP`, and `RETURN` or `REVERT` of a memory range at literal offsets, read as the words that
 cover it (`span`). -/
 def haltStep (σ : SymState) (h : HaltOp) : Except Stuck Tree :=
@@ -1080,12 +1100,19 @@ def lift (cfg : Cfg) (getOp : Nat → Option Op) (jumpOk : Nat → Bool) (ev : O
       | .error e => .error e
     | some (.next (.message x)) =>
       match callArity x with
-      | none => .error ⟨σ.pc, some (.next (.message x)), .outside⟩
       | some m =>
         let (g, σ₁) := conc ev [m - 4, m - 3, m - 2, m - 1] σ
         match callStep ev σ₁ x m with
         | .ok (node, σ') => (lift cfg getOp jumpOk ev fuel σ').map (g ∘ node)
         | .error e => .error e
+      | none =>
+        match createArity x with
+        | none => .error ⟨σ.pc, some (.next (.message x)), .outside⟩
+        | some m =>
+          let (g, σ₁) := conc ev [1, 2] σ
+          match createStep σ₁ x m with
+          | .ok (node, σ') => (lift cfg getOp jumpOk ev fuel σ').map (g ∘ node)
+          | .error e => .error e
     | some (.next n) => .error ⟨σ.pc, some (.next n), .outside⟩
 
 /-- Lift every execution from a symbolic state: both sides of every branch, no guards. -/

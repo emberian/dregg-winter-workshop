@@ -788,11 +788,20 @@ def callArity : MessageOp → Option Nat
   | .delegatecall | .staticcall => some 6
   | .create | .create2 => none
 
+/-- How many operands a creation pops: `CREATE` three (value, offset, size), `CREATE2` four (and
+the salt); `none` for the four calls. -/
+def createArity : MessageOp → Option Nat
+  | .create => some 3
+  | .create2 => some 4
+  | _ => none
+
 /-- The position of the input offset among the operands; the input size, the output offset and
-the output size follow it. -/
+the output size follow it. A creation's input is its init code; it has no output range, and the
+operands it reads past the size are past its own (`callArg` reads them as zero) or the salt. -/
 def callInPos : MessageOp → Nat
   | .call | .callcode => 3
-  | _ => 2
+  | .delegatecall | .staticcall => 2
+  | .create | .create2 => 1
 
 /-- The operand at `callInPos op + k`, as a number. -/
 def callArg (op : MessageOp) (args : List U256) (k : Nat) : Nat := (args.getD (callInPos op + k) 0).toNat
