@@ -3706,18 +3706,19 @@ impl DenseRegion {
         region
     }
 
-    /// A region of `sum_x k eq(tau_rows, x) A(x) B(x)` with no `C` side, whose bit variables are
-    /// already bound: a row is `bitw.len() / 64` consecutive words and `A(x) = sum_j bitw[j]
-    /// a[x]_j` (bit `j` of the row, bit `j % 64` of its word `j / 64`), likewise `B`. `u_claim` is
-    /// the sum without `k`.
-    fn product(bitw: &[BinExt], tau_rows: Vec<BinExt>, k: BinExt, u_claim: BinExt, a: Vec<u64>, b: Vec<u64>) -> Self {
+    /// A region of `sum_x k eq(tau_rows, x) (A(x) B(x) + C(x))` whose bit variables are already
+    /// bound: a row is `bitw.len() / 64` consecutive words and `A(x) = sum_j bitw[j] a[x]_j` (bit
+    /// `j` of the row, bit `j % 64` of its word `j / 64`), likewise `B`, `C` (`c` empty: no `C`
+    /// side). `u_claim` is the sum without `k`.
+    fn product(bitw: &[BinExt], tau_rows: Vec<BinExt>, k: BinExt, u_claim: BinExt, a: Vec<u64>, b: Vec<u64>, c: Vec<u64>) -> Self {
         let per = bitw.len() / 64;
         assert!(per >= 1 && bitw.len() == 64 * per && a.len() == b.len() && a.len() == per << tau_rows.len());
+        assert!(c.is_empty() || c.len() == a.len());
         let rows = a.len() / per;
         let weights: Vec<[BinExt; 64]> = bitw.chunks_exact(64).map(|w| w.try_into().expect("64 weights")).collect();
         let luts = weights.iter().map(crate::bit_stream::ByteLut::new).collect();
         let mut region = Self {
-            tables: DenseTables::Words { luts, weights, a, b, c: Vec::new() },
+            tables: DenseTables::Words { luts, weights, a, b, c },
             weight: DenseWeight::Eq { tau_rows, k },
             round: 0,
             u_claim,
@@ -4532,34 +4533,35 @@ fn prove_joint_outer(
 
 /// One region of [`prove_product_rows`]: `2^v` rows of packed words `a`, `b` (`bitw.len() / 64`
 /// words to a row), its scalar
-/// `weight`, and `claim = sum_x eq(tau[..v], x) A(x) B(x)` (without `weight` and the zero-suffix
-/// factor), which the honest prover knows from the step before.
+/// `weight`, and `claim = sum_x eq(tau[..v], x) (A(x) B(x) + C(x))` (without `weight` and the
+/// zero-suffix factor), which the honest prover knows from the step before.
 pub(crate) struct ProductRegion {
     pub weight: BinExt,
     pub claim: BinExt,
     pub a: Vec<u64>,
     pub b: Vec<u64>,
+    pub c: Vec<u64>,
 }
 
 /// The row rounds of a zerocheck whose bit variables were bound by a univariate skip
 /// ([`crate::skip`]): the sum-check of
 ///
 /// ```text
-/// sum_m weight_m sum_{x in {0,1}^V} chi_m(x_{v_m..}) eq(tau, x) A_m(x_{<v_m}) B_m(x_{<v_m}),
+/// sum_m weight_m sum_{x in {0,1}^V} chi_m(x_{v_m..}) eq(tau, x) (A_m B_m + C_m)(x_{<v_m}),
 /// A_m(x) = sum_j bitw[j] a_m[x]_j (bit j of row x),   chi_m(y) = prod_q (1 + y_q)
 /// ```
 ///
 /// over the `V = tau.len()` row variables, largest region first (`v_0 = V`); a region with fewer
 /// variables is zero beyond its own rows. Degree three; `V` messages as sent, the point, and each
-/// region's `(A_m, B_m)` at its prefix of the point. The receiver's last check is that the
-/// reduced claim is `eq(tau, r) sum_m weight_m prod_{q >= v_m} (1 + r_q) A_m B_m`.
+/// region's `(A_m, B_m, C_m)` at its prefix of the point. The receiver's last check is that the
+/// reduced claim is `eq(tau, r) sum_m weight_m prod_{q >= v_m} (1 + r_q) (A_m B_m + C_m)`.
 pub(crate) fn prove_product_rows(
     tau: &[BinExt],
     bitw: &[BinExt],
     regions: Vec<ProductRegion>,
     label: &[u8],
     tx: &mut Tx<'_>,
-) -> (Vec<Vec<BinExt>>, Vec<BinExt>, Vec<[BinExt; 2]>) {
+) -> (Vec<Vec<BinExt>>, Vec<BinExt>, Vec<[BinExt; 3]>) {
     let vars = tau.len();
     let x2 = BinExt::domain_node(2);
     let x3 = BinExt::domain_node(3);
@@ -4569,13 +4571,13 @@ pub(crate) fn prove_product_rows(
     for q in (0..vars).rev() {
         suf[q] = suf[q + 1] * (BinExt::ONE ^ tau[q]);
     }
-    let mut finals = vec![[BinExt::ZERO; 2]; regions.len()];
+    let mut finals = vec![[BinExt::ZERO; 3]; regions.len()];
     let mut finished = BinExt::ZERO;
     let mut active: Vec<(usize, BinExt, BinExt, DenseRegion)> = Vec::with_capacity(regions.len());
     let mut finish = |m: usize, weight: BinExt, dense: &DenseRegion| {
         let fin = dense.finals();
-        finals[m] = [fin[0], fin[1]];
-        weight * dense.final_weight() * fin[0] * fin[1]
+        finals[m] = fin;
+        weight * dense.final_weight() * ((fin[0] * fin[1]) ^ fin[2])
     };
     let mut made: Vec<(usize, BinExt, usize, Option<ProductRegion>, Option<DenseRegion>)> = regions
         .into_iter()
@@ -4583,7 +4585,7 @@ pub(crate) fn prove_product_rows(
         .map(|(m, reg)| {
             let per = bitw.len() / 64;
             let v = (reg.a.len() / per).trailing_zeros() as usize;
-            assert!(reg.a.len() == per << v && reg.b.len() == reg.a.len() && v <= vars, "a region of at most 2^V rows");
+            assert!(reg.a.len() == per << v && reg.b.len() == reg.a.len() && reg.c.len() == reg.a.len() && v <= vars, "a region of at most 2^V rows");
             (m, reg.weight, v, Some(reg), None)
         })
         .collect();
@@ -4592,7 +4594,7 @@ pub(crate) fn prove_product_rows(
         |(_, _, v, _, _)| 1usize << *v,
         |(_, _, v, reg, dense)| {
             let reg = reg.take().expect("each region once");
-            *dense = Some(DenseRegion::product(bitw, tau[..*v].to_vec(), BinExt::ONE, reg.claim, reg.a, reg.b));
+            *dense = Some(DenseRegion::product(bitw, tau[..*v].to_vec(), BinExt::ONE, reg.claim, reg.a, reg.b, reg.c));
         },
     );
     for (m, weight, v, _, dense) in made {

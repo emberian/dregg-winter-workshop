@@ -527,23 +527,24 @@ fn the_direct_opening_proves_the_batch() {
 }
 
 /// The operand words of [`ArxProgram::operands`], one instance at a time: the reference.
-fn operand_tables_by_slot(co: &ArxCo<'_>, instances: usize, seg_a: &[u64], seg_b: &[u64]) -> [Vec<u64>; 2] {
+fn operand_tables_by_slot(co: &ArxCo<'_>, instances: usize, seg_a: &[u64], seg_b: &[u64]) -> [Vec<u64>; 3] {
     let p = co.program;
     let kp = 1usize << p.k_vars();
     let per = p.per_word();
     let groups = instances / per;
-    let (mut a, mut b) = (vec![0u64; kp * groups], vec![0u64; kp * groups]);
+    let mut out: [Vec<u64>; 3] = core::array::from_fn(|_| vec![0u64; kp * groups]);
     let mut ops = vec![[0u64; 3]; p.constraints()];
     for g in 0..groups {
         for h in 0..per {
             p.operands(&co.read_slot(seg_a, seg_b, g * per + h), &mut ops);
             for (k, o) in ops.iter().enumerate() {
-                a[g * kp + k] |= o[0] << (h * p.width);
-                b[g * kp + k] |= o[1] << (h * p.width);
+                for side in 0..3 {
+                    out[side][g * kp + k] |= o[side] << (h * p.width);
+                }
             }
         }
     }
-    [a, b]
+    out
 }
 
 /// Segments of arbitrary bits (not runs of the program): zeros, ones, sparse and random words.

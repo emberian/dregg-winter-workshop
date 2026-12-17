@@ -102,29 +102,20 @@ fn the_kernel_computes_the_weighted_products() {
     let mut rng = SplitMix64::new(5);
     for v in 0..=11usize {
         let tau = tau_of(d, v, &mut rng);
-        let (a, b) = (rows(&mut rng, WORDS << v), rows(&mut rng, WORDS << v));
-        assert_eq!(d.products(&tau, &a, &b), d.products_by_definition(&tau, &a, &b), "{v} row variables");
+        let (a, b, c) = (rows(&mut rng, WORDS << v), rows(&mut rng, WORDS << v), rows(&mut rng, WORDS << v));
+        assert_eq!(d.products(&tau, &a, &b, &c), d.products_by_definition(&tau, &a, &b, &c), "{v} row variables");
     }
     for n in [1usize, 7, 8, 9, 64, 65, 200, 256] {
-        let (a, b) = (rows(&mut rng, WORDS * n), rows(&mut rng, WORDS * n));
+        let (a, b, c) = (rows(&mut rng, WORDS * n), rows(&mut rng, WORDS * n), rows(&mut rng, WORDS * n));
         let (mut x, mut y) = ([BinExt::ZERO; BITS], [BinExt::ZERO; BITS]);
-        d.block(&a, &b, &mut x);
-        d.block_portable(&a, &b, &mut y);
+        d.block(&a, &b, &c, &mut x);
+        d.block_portable(&a, &b, &c, &mut y);
         assert_eq!(x, y, "{n} rows");
     }
 }
 
-/// The column sums of the `C` side of rows with `C = A & B`.
-fn c_side(tau: &[BinExt], a: &[u64], b: &[u64]) -> [BinExt; BITS] {
-    let eq = eq_table(tau);
-    core::array::from_fn(|j| {
-        let word = |x: usize| WORDS * x + j / 64;
-        (0..eq.len()).filter(|&x| (a[word(x)] & b[word(x)]) >> (j % 64) & 1 == 1).fold(BinExt::ZERO, |acc, x| acc ^ eq[x])
-    })
-}
-
-/// One run of the reduction on regions of the given row variables; `change` flips one bit of
-/// region 0's `A` after its `C` side was summed. Returns whether the verifier's checks hold.
+/// One run of the reduction on regions of the given row variables with `C = A & B`; `change`
+/// flips one bit of region 0's `A` where `B` is set. Returns whether the verifier's checks hold.
 fn run(vars: &[usize], seed: u64, change: bool) -> bool {
     let d = domain();
     let mut rng = SplitMix64::new(seed);
@@ -134,14 +125,14 @@ fn run(vars: &[usize], seed: u64, change: bool) -> bool {
     let mut tables = Vec::new();
     for (m, &v) in vars.iter().enumerate() {
         let (mut a, b) = (rows(&mut rng, WORDS << v), rows(&mut rng, WORDS << v));
-        let c_s = c_side(&tau[..v], &a, &b);
+        let c: Vec<u64> = a.iter().zip(&b).map(|(x, y)| x & y).collect();
         if change && m == 0 {
             // A bit of A where B is set, so the row's product changes.
             let x = (0..a.len()).find(|&x| b[x] != 0).expect("a row with a set bit");
             a[x] ^= 1 << b[x].trailing_zeros();
         }
-        tables.push((a.clone(), b.clone()));
-        regions.push(SkipRegion { a, b, c_s });
+        tables.push((a.clone(), b.clone(), c.clone()));
+        regions.push(SkipRegion { a, b, c });
     }
     let mut tp = BinTranscript::new(b"skip-test");
     let mut tx = Tx::plain(&mut tp);
@@ -152,31 +143,20 @@ fn run(vars: &[usize], seed: u64, change: bool) -> bool {
     let mut alg = Plain;
     let Some(claims) = verify(&mut alg, &mut tv, vars[0], &proof, b"skip", b"rows") else { return false };
     assert_eq!((claims.lambda, &claims.point), (out.lambda, &out.point));
-    let products: Vec<BinExt> = finals.iter().map(|f| alg.recv(&mut tv, b"finals", f)).map(|f| f[0] * f[1]).collect();
+    let values: Vec<BinExt> = finals.iter().map(|f| alg.recv(&mut tv, b"finals", f)).map(|f| (f[0] * f[1]) ^ f[2]).collect();
     let weights = final_weights(&tau, alpha, &claims.point, vars);
-    let rows_ok = claims.reduced == final_claim(&weights, products);
-    // The finals are the tables' extensions at (lambda, point), and P_c(lambda) is the C side's.
+    let rows_ok = claims.reduced == final_claim(&weights, values);
+    // The finals are the tables' extensions at (lambda, point).
     let bitw = d.bit_weights(claims.lambda);
     let at = |p: [u64; 2]| (0..BITS).filter(|j| (p[j / 64] >> (j % 64)) & 1 == 1).fold(BinExt::ZERO, |acc, j| acc ^ bitw[j]);
     let row = |t: &[u64], x: usize| [t[WORDS * x], t[WORDS * x + 1]];
     let mut finals_ok = true;
-    let mut c_expected = BinExt::ZERO;
-    let scalars = region_scalars(&tau, alpha, vars);
-    for (m, (a, b)) in tables.iter().enumerate() {
+    for (m, (a, b, c)) in tables.iter().enumerate() {
         let eq = eq_table(&claims.point[..vars[m]]);
-        let fa = (0..eq.len()).fold(BinExt::ZERO, |acc, x| acc ^ (eq[x] * at(row(a, x))));
-        let fb = (0..eq.len()).fold(BinExt::ZERO, |acc, x| acc ^ (eq[x] * at(row(b, x))));
-        finals_ok &= finals[m] == [fa, fb];
-        let eq_tau = eq_table(&tau[..vars[m]]);
-        // C as committed: A & B of the rows before any change.
-        let c_rows = (0..eq_tau.len()).fold(BinExt::ZERO, |acc, x| {
-            let (ra, rb) = (row(a, x), row(b, x));
-            acc ^ (eq_tau[x] * at([ra[0] & rb[0], ra[1] & rb[1]]))
-        });
-        c_expected ^= scalars[m] * c_rows;
+        let ext_at = |t: &[u64]| (0..eq.len()).fold(BinExt::ZERO, |acc, x| acc ^ (eq[x] * at(row(t, x))));
+        finals_ok &= finals[m] == [ext_at(a), ext_at(b), ext_at(c)];
     }
-    let c_ok = claims.c_at_lambda == c_expected;
-    rows_ok && finals_ok && (c_ok || change)
+    rows_ok && finals_ok
 }
 
 #[test]
@@ -203,9 +183,10 @@ fn kernel_time() {
     let tau = tau_of(d, v, &mut rng);
     let a: Vec<u64> = (0..WORDS << v).map(|_| rng.next_u64()).collect();
     let b: Vec<u64> = (0..WORDS << v).map(|_| rng.next_u64()).collect();
+    let c: Vec<u64> = a.iter().zip(&b).map(|(x, y)| x & y).collect();
     for _ in 0..3 {
         let t = std::time::Instant::now();
-        let out = d.products(&tau, &a, &b);
+        let out = d.products(&tau, &a, &b, &c);
         let s = t.elapsed().as_secs_f64();
         println!("skip kernel: 2^{v} rows in {:.1} ms, {:.2} ns per row, threads {} ({:?})", s * 1e3, s / (1u64 << v) as f64 * 1e9, par::threads(), out[0].0[0]);
     }
