@@ -53,7 +53,7 @@ try {
   await assert.rejects(bridge.submitSwap({ ...intent, drgdisc3_memos:undefined }), /encrypted change/);
   await assert.rejects(bridge.submitSwap(intent), /sealed swap output/);
   await assert.rejects(bridge.submitSwap({ ...intent, order_leaf_idx:1 }), /no new funding outputs/);
-  await assert.rejects(bridge.submitSwap({ ...intent, settlement_mode:"dark_cow_queue" }), /no new funding outputs/);
+  await assert.rejects(bridge.submitSwap({ ...intent, settlement_mode:"dark_cow_queue" }), /encrypted change/);
   const frames = [0,1].map(slot => {
     const memo = Buffer.alloc(2136);
     memo.write("DRGJSM03");

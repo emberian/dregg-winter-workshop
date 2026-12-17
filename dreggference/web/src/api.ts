@@ -32,9 +32,8 @@ function checkSwapBody(wire: string) {
     }
     return value;
   });
-  // Explicit dark orders and existing order leaves do not fund a new L1 order.
-  if (body.settlement_mode === "dark_cow_queue" || body.settlement_mode === "dark_cow_netting" ||
-      body.order_leaf_idx !== undefined) {
+  // An existing order leaf does not fund a new L1 order.
+  if (body.order_leaf_idx !== undefined) {
     if ("drgdisc3_memos" in body || "memo_hash" in body) throw new Error("This route has no new funding outputs.");
     return;
   }

@@ -3,8 +3,11 @@ import { createServer } from "vite";
 const server = await createServer({ server: { middlewareMode: true, hmr: false } });
 try {
   const { swapOutcome, refreshAfterReceipt, relayFailure } = await server.ssrLoadModule("/src/settlement.ts");
-  assert.deepEqual(swapOutcome({ settlement_route: "dark_cow_queued", order_id: "abc" }), { kind: "queued", id: "abc" });
-  for (const route of ["atomic_flash_swap", "dark_cow_netted"]) {
+  // The relay keeps no order book: only an atomic fill is a filled swap.
+  for (const route of ["dark_cow_queued", "dark_cow_netted"]) {
+    assert.equal(swapOutcome({ settlement_route: route, order_id: "abc", sold_amount: "100", buy_delivered: "12" }).kind, "unknown");
+  }
+  for (const route of ["atomic_flash_swap"]) {
     const r = { settlement_route: route, sold_amount: "100" };
     assert.equal(swapOutcome(r).kind, "unknown");
     assert.deepEqual(swapOutcome({ ...r, buy_delivered: "12" }), { kind: "filled", route, sold: "100", delivered: "12" });

@@ -15,7 +15,7 @@ type ChainRecord = { signature:string; slot:number; blockTime:number; err:unknow
 const names:Record<string,string> = {
   faucet_usdc:"Deposit · USDC", faucet_wsol:"Deposit · wSOL", faucet_dregg:"Deposit · DREGG",
   joinsplit_direct_l1:"Private transfer", withdraw_direct_l1:"Withdrawal", init_zk_spine_vault:"Spine vault",
-  flash_swap:"Atomic swap", coreceipt_flash_swap:"Atomic swap", joinsplit_spine:"Spine transfer",
+  flash_swap:"Atomic swap", coreceipt_flash_swap:"Atomic swap", joinsplit_layerless_spine:"Spine transfer",
   flash_swap_usdc_to_wsol:"Swap · USDC → wSOL", flash_swap_wsol_to_usdc:"Swap · wSOL → USDC",
 };
 const operations = new Map<number,string>([[96,"Pool registration"],[97,"Deposit"],[98,"Private spend"],[99,"Swap funding"],[100,"Atomic swap"],[102,"PayWord settlement"],[103,"Private transfer"],[115,"RFQ settlement"],[116,"Service close"]]);
@@ -140,8 +140,7 @@ export function mountActivity(root:HTMLElement, network:boolean, target?:string)
     const service=element("section","","ac-sheet");
     service.append(element("h2","Settlement"));
     values(service,[["Gateway",base],["Deposit depth",String(d.pool_depth)],["Minimum proof tier",String(d.min_security_tier)],
-      ["Swap funding",d.atomic_swap_available===true?"Enabled":"Unavailable"],
-      ["Resting orders",String(d.dark_cow_resting_orders)]]);
+      ["Swap funding",d.atomic_swap_available===true?"Enabled":"Unavailable"]]);
     service.append(element("h2","Computation"));
     const offer=element("p","Checking worker…");
     service.append(offer,link("Bonsai 2B on Devnet","#buy"));

@@ -108,7 +108,6 @@ const ROUTES = Object.freeze([
   "onion_submit",
   "receipt_pickup",
   "intent_swap",
-  "dark_cow",
   "fiat_coreceipt",
   "relay_joinsplit",
   "wibe",
