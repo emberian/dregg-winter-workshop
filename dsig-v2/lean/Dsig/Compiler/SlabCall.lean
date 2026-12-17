@@ -475,8 +475,9 @@ def rankTable (numWords : Nat) (keep : Array Nat) : Array Nat :=
   (List.range keep.size).foldl (fun (t : Array Nat) k => t.set! (keep.getD k 0) k)
     (Array.replicate numWords 0)
 
-/-- Drop the words nothing reads. The result's witness is the original's restricted to
-`c.keep`. -/
+/-- Drop the words nothing reads: new word `k` is old word `c.keep[k]`. `compact_carries` is the
+direction a front end's theorem needs. The converse, that a satisfying witness of `c` restricted
+to `c.keep` satisfies the result, is not proved here. -/
 def Circuit.compact (c : Circuit) : Option Circuit :=
   if renameOk c then
     let keep := c.keep
