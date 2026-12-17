@@ -3161,6 +3161,19 @@ private def kernelPostIdx (post : Expr) : MetaM Expr :=
         return .done (mkApp2 (mkConst ``ValEnv.get) sub.appFn!.appArg! (mkNatLit (← kernelNat k)))
     return .continue)
 
+/-- The elements of a list whose spine `whnf` reaches (at most `2 ^ 20` of them). -/
+private partial def listElems (e : Expr) : MetaM (Option (Array Expr)) := do
+  let mut cur := e
+  let mut out : Array Expr := #[]
+  for _ in [:2 ^ 20] do
+    cur ← whnf cur
+    if cur.isAppOfArity ``List.nil 1 then return some out
+    else if cur.isAppOfArity ``List.cons 3 then
+      out := out.push cur.appFn!.appArg!
+      cur := cur.appArg!
+    else return none
+  return none
+
 private def sopBvcgenCore (useKernel : Bool) : TacticM Unit := withMainContext do
   let goal ← getMainGoal
   let tgt := (← instantiateMVars (← goal.getType)).consumeMData
@@ -3189,10 +3202,17 @@ private def sopBvcgenCore (useKernel : Bool) : TacticM Unit := withMainContext d
   let tailsArr := tailsRev.reverse
 
   -- 2. Extract initial `vars[0..nInit-1]` and normalize `tInit` to `((empty.set 0 v0).set 1 v1)...`
+  -- An environment `ValEnv.ofList l` (the inputs and carried values) is read off the list `l`;
+  -- `whnf` of each `ValEnv.get (ValEnv.ofList l) i` replays the whole fold of `set`s instead.
+  let listed? ← do
+    let t ← whnfR tInit
+    if t.isAppOfArity ``ValEnv.ofList 1 then listElems t.appArg! else pure none
   let mut initVars : Array Expr := #[]
   let mut normT := mkConst ``ValEnv.empty
   for i in [:nInit] do
-    let vi ← whnf (mkApp2 (mkConst ``ValEnv.get) tInit (mkNatLit i))
+    let vi ← match listed? with
+      | some xs => whnf (xs[i]?.getD (mkApp2 (mkConst ``BitVec.ofNat) (mkNatLit 64) (mkNatLit 0)))
+      | none => whnf (mkApp2 (mkConst ``ValEnv.get) tInit (mkNatLit i))
     initVars := initVars.push vi
     normT := mkSetEnv normT i vi
 
