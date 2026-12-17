@@ -599,7 +599,7 @@ mod tests {
                 };
                 let m = pqtlsn_discharge_message(&token, &transcript.wire_commitment());
                 let tag = ZkCapFoldAuthenticator::tag(&mut notary, &host.signing_message(&m)).unwrap();
-                d.evidence.discharges.push(SignedDischarge { token, tag, zktls: Some(Box::new(transcript.clone().into())) });
+                d.evidence.discharges.push(SignedDischarge { token, tag, transcript: Some(Box::new(transcript.clone().into())) });
                 prove(host, d, seed)
             };
             // All controls have fresh, valid holder proofs for their own messages.

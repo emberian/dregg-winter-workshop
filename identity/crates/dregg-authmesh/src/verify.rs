@@ -316,4 +316,15 @@ impl Meter {
         self.spent = next;
         true
     }
+
+    /// Charge `amount` units of `grant`'s slice, possibly none (`chargeFits64_iff`): admitted
+    /// when the used prefix with the charge added stays inside the slice. A meter already past
+    /// the slice admits no charge, not even an empty one.
+    pub fn charge(&mut self, grant: &AuthGrant, amount: u64) -> bool {
+        if !decide::charge_fits(grant.cap, self.spent, amount) {
+            return false;
+        }
+        self.spent += amount;
+        true
+    }
 }

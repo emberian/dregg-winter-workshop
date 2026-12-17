@@ -92,7 +92,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use dark_pouw::chain::{AsertParams, BondedWorkerSet, VerifiedDpwtCheckpoint};
 use dregg_tab::TAB_VOUCHER_WIRE_BYTES;
 use dregg_tab::vault::{PayChannel, UserVault};
-use dreggference_wire::mldsa44::{MLDSA44_PK_LEN, mldsa44_verify};
+use dreggference_wire::mldsa44::MLDSA44_PK_LEN;
 use dsig_binfield::{BinTarget, BinZkProfile};
 use dsig_field::keccak::digest50_framed;
 use dsig_slab::slab_circuit::SlabBatchProof;
@@ -148,8 +148,9 @@ pub const MAX_FRAME_BYTES: usize = 16 << 20;
 pub const CONNECTION_IDLE: Duration = Duration::from_secs(30);
 /// Maximum number of simultaneously accepted client connections.
 pub const MAX_CONCURRENT_CLIENTS: usize = 64;
-/// FIPS 204 context for every principal signature the daemon verifies.
-pub const MLDSA44_AUTH_CONTEXT: &[u8] = b"panzk-spined/auth/v1";
+/// FIPS 204 context for every principal signature the daemon verifies, and the keyring that
+/// verifies them.
+pub use dregg_authmesh::{MLDSA44_AUTH_CONTEXT, Mldsa44Keyring};
 
 pub const OP_QUERY_STATE: u8 = 1;
 pub const OP_MMR_PEAKS: u8 = 2;
@@ -415,8 +416,8 @@ pub(crate) fn put_evidence(out: &mut Vec<u8>, ev: &CallEvidence) -> Result<(), S
         }
         put_u64(out, t.expiry_era);
         put_bytes(out, &s.tag);
-        out.push(u8::from(s.zktls.is_some()));
-        if let Some(transcript) = &s.zktls {
+        out.push(u8::from(s.transcript.is_some()));
+        if let Some(transcript) = &s.transcript {
             put_bytes(out, &transcript.to_wire_bytes());
         }
     }
@@ -443,7 +444,7 @@ pub(crate) fn get_evidence(d: &mut Dec<'_>) -> Result<CallEvidence, SpinedError>
         let token =
             DischargeToken { verifier, caveat_id, subject, target_scope, discharge_nonce, call_bind, expiry_era };
         let tag = d.bytes()?;
-        let zktls = if d.flag()? {
+        let transcript = if d.flag()? {
             let encoded = d.bytes()?;
             Some(Box::new(
                 crate::zktls_oracle::ZkTlsDischargeTranscript::from_wire_bytes(&encoded)
@@ -452,7 +453,7 @@ pub(crate) fn get_evidence(d: &mut Dec<'_>) -> Result<CallEvidence, SpinedError>
         } else {
             None
         };
-        discharges.push(SignedDischarge { token, tag, zktls });
+        discharges.push(SignedDischarge { token, tag, transcript });
     }
     Ok(CallEvidence { amplifier, discharges })
 }
@@ -1020,40 +1021,6 @@ impl FloorChecker for SharedZkLeanFloors {
 
     fn check_layout(&self, old: &Digest50, new: &Digest50, cert: &[u8]) -> bool {
         self.0.check_layout(old, new, cert)
-    }
-}
-
-/// A public-key [`CallAuthenticator`] holding only enrolled ML-DSA-44 verifying keys.
-///
-/// The same verification authenticates calls, delegation links, discharges, PayWord payouts and
-/// vault operations. Signing keys remain with clients; no method on this type accepts or returns
-/// private key material.
-#[derive(Clone, Debug, Default)]
-pub struct Mldsa44Keyring {
-    keys: BTreeMap<PrincipalId, [u8; MLDSA44_PK_LEN]>,
-}
-
-impl Mldsa44Keyring {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn enroll(&mut self, principal: PrincipalId, public_key: [u8; MLDSA44_PK_LEN]) {
-        self.keys.insert(principal, public_key);
-    }
-}
-
-impl CallAuthenticator for Mldsa44Keyring {
-    type Folded = core::convert::Infallible;
-
-    fn verify_folded(&self, _: PrincipalId, _: PrincipalId, _: &Digest50, proof: &Self::Folded) -> Option<AuthGrant> {
-        match *proof {}
-    }
-
-    fn verify(&self, principal: PrincipalId, message: &[u8], tag: &[u8]) -> bool {
-        self.keys
-            .get(&principal)
-            .is_some_and(|public_key| mldsa44_verify(public_key, message, MLDSA44_AUTH_CONTEXT, tag))
     }
 }
 
@@ -2808,7 +2775,7 @@ mod tests {
                     rule_tag: vec![9; 32],
                     companion: vec![DelegationLink { grant, tag: vec![4; 32] }],
                 }),
-                discharges: vec![SignedDischarge { token, tag: vec![7; 32], zktls: None }],
+                discharges: vec![SignedDischarge { token, tag: vec![7; 32], transcript: None }],
             },
             bushel_id: 7,
             instance_id: 1,
@@ -2878,10 +2845,10 @@ mod tests {
         let (plaintext, at) = crate::zktls_oracle::tests::oracle_record("187.42", "", None, 0x17);
         let transcript = crate::zktls_oracle::tests::transcript(&proxy, [0x44; 32], &plaintext, at);
         let mut call = sample_call();
-        call.evidence.discharges[0].zktls = Some(Box::new(transcript.into()));
+        call.evidence.discharges[0].transcript = Some(Box::new(transcript.into()));
         let bytes = encode_signed_call(&call).unwrap();
         let decoded = decode_signed_call(&bytes).unwrap();
-        let request_header = match decoded.evidence.discharges[0].zktls.as_deref() {
+        let request_header = match decoded.evidence.discharges[0].transcript.as_deref() {
             Some(crate::zktls_oracle::ZkTlsDischargeTranscript::Legacy(transcript)) => {
                 &transcript.notarized.request_header_window
             }
@@ -2900,10 +2867,10 @@ mod tests {
 
         let (_caveat, session) = crate::zktls_oracle::tests::session::discharge(9, 78, 2, 3);
         let mut call = sample_call();
-        call.evidence.discharges[0].zktls = Some(Box::new(session.into()));
+        call.evidence.discharges[0].transcript = Some(Box::new(session.into()));
         let bytes = encode_signed_call(&call).unwrap();
         let decoded = decode_signed_call(&bytes).unwrap();
-        match decoded.evidence.discharges[0].zktls.as_deref() {
+        match decoded.evidence.discharges[0].transcript.as_deref() {
             Some(crate::zktls_oracle::ZkTlsDischargeTranscript::Session(transcript)) => {
                 assert_eq!(
                     transcript.receipt.request_body_reveal,

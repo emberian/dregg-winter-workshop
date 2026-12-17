@@ -529,6 +529,7 @@ end PanZk.Authmesh
   PanZk.Authmesh.satisfiedBy_iff
   PanZk.Authmesh.TagsBind.link_delegated
   PanZk.Authmesh.links_checked_sound
+  PanZk.Authmesh.Decision.chargeFits64_iff
   PanZk.Authmesh.Decision.debit64_ne_zero_iff
   PanZk.Authmesh.Decision.debit64_toNat
   PanZk.Authmesh.Decision.meter_sum

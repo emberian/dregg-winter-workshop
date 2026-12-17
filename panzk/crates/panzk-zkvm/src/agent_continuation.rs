@@ -1135,20 +1135,18 @@ pub(crate) fn resume_with_parked(
     let grant = caps
         .invoke_via_slot(form.owner, bounds.cap_slot, bounds.target, bounds.op_bit)
         .map_err(ContinuationError::Capability)?;
-    if debit > grant.cap {
-        return Err(ContinuationError::CapabilityBound(
-            "the debit exceeds the capability's slice",
-        ));
-    }
-    let post_boundary = post_boundary.debited(debit)?;
     // The committed boundary has one cumulative meter. Switching grant
     // slots must not reset it. Independent budgets require distinct agents.
-    if post_boundary.spent > grant.cap {
+    // The meter is `dregg_authmesh::Meter` (`chargeFits64`): the debit, which
+    // a membrane may compute as zero, must keep the cumulative total inside
+    // the capability's slice.
+    if !dregg_authmesh::Meter::at(post_boundary.spent).charge(grant, debit) {
         return Err(ContinuationError::CapabilityBound(
             "the agent's cumulative debit exceeds the capability's slice",
         ));
     }
-    if now_era > grant.expiry_era {
+    let post_boundary = post_boundary.debited(debit)?;
+    if !grant.live(now_era) {
         return Err(ContinuationError::CapabilityBound(
             "the capability has expired",
         ));
@@ -1909,7 +1907,7 @@ mod tests {
         assert_eq!(
             resume(&wide, action(&cap, 200, 2), &table),
             Err(ContinuationError::CapabilityBound(
-                "the debit exceeds the capability's slice"
+                "the agent's cumulative debit exceeds the capability's slice"
             ))
         );
         // Beyond the hidden budget (debit 1200 >= 950): the membrane does not accept.

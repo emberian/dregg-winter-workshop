@@ -260,6 +260,13 @@ fn a_meter_admits_positive_debits_up_to_the_slice_length_and_no_further() {
     assert_eq!(m.spent(), u64::MAX);
     // A meter past its cap, as a restored record might claim, admits nothing.
     assert!(!Meter::at(13).debit(&g, 1));
+    // A charge may be empty, and is otherwise the same rule.
+    let mut m = Meter::at(12);
+    assert!(m.charge(&g, 0) && !m.charge(&g, 1));
+    assert!(!Meter::at(13).charge(&g, 0));
+    let mut m = Meter::at(u64::MAX - 1);
+    assert!(!m.charge(&wide, 2) && m.charge(&wide, 1));
+    assert_eq!(m.spent(), u64::MAX);
 }
 
 #[test]

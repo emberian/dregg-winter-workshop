@@ -87,6 +87,7 @@ unsafe extern "C" {
         max_era: u64,
     ) -> u8;
     safe fn dww_authmesh_debit(cap: u64, spent: u64, amount: u64) -> u64;
+    safe fn dww_authmesh_charge_fits(cap: u64, spent: u64, amount: u64) -> u8;
 }
 
 /// The three words of a scope (`scopeTag`, `scopeB`, `scopeI`).
@@ -225,4 +226,9 @@ pub(crate) fn gate_frame(scope: &GrantScope, asked: Target, on: Target, era: u64
 /// `debit64`: the meter after the debit, or `0` when it is refused.
 pub(crate) fn debit(cap: u64, spent: u64, amount: u64) -> u64 {
     dww_authmesh_debit(cap, spent, amount)
+}
+
+/// `chargeFits64`: a charge of `amount`, possibly none, keeps the used prefix inside the slice.
+pub(crate) fn charge_fits(cap: u64, spent: u64, amount: u64) -> bool {
+    dww_authmesh_charge_fits(cap, spent, amount) != 0
 }
