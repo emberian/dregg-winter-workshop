@@ -36,18 +36,6 @@
 //! The statement absorbed before the first challenge is the 50-byte digest of the `SLBC` bytes,
 //! `pub_io` and the caller's `context`.
 //!
-//! `SLAX` v1 (Lean `Dsig.Compiler.SlabArx.encode`, read by [`LoadedSlabCircuit::from_slax_bytes`])
-//! is an `SLBC` circuit followed by *arx blocks*: an `ARXP` program ([`crate::arx`]) and, per
-//! instance, the witness words of its inputs and outputs, a `w`-bit register being the low `w`
-//! bits of its word. Little-endian `u32`s: `"SLAX" 1 n <n SLBC bytes> blocks`, then per block
-//! `m <m ARXP bytes> instances` and per instance the input words (`inputs` of them), then the
-//! output words. Each block is one [`ArxCo`] segment of a power of two of instances (at least two
-//! for `w = 32`; padding instances are honest runs on zero inputs and are not wired), and the
-//! circuit's [`Wiring`] equates every instance's input and output slot words with the low `w` bits
-//! of their witness words. That is Lean `SlabArxCircuit.Sat`: `ArxBlock.sat_of_rel` turns the
-//! per-instance `Arx.Rel` these enforce into `ArxBlock.Sat`. The digest is of the whole `SLAX`
-//! bytes, so the statement covers the blocks.
-//!
 //! `SLCL` v1 (Lean `Dsig.Compiler.SlabCall.encode`, read by [`LoadedSlabCircuit::from_slcl_bytes`])
 //! is an `SLBC` circuit followed by *call blocks*: a coprocessor tag, its parameter bytes, and
 //! families of instances whose ports are affine in the instance index (instance `r` of a family
@@ -61,7 +49,14 @@
 //!   `out = Keccak-f[1600](in)`. All instances are the ports of one [`KeccakInPlaceCo`]
 //!   ([`Variant::Keccak24`]) on the word segment: the Keccak-GKR reads the words in place and
 //!   commits nothing between them.
-//! * `arx` with an `ARXP` program as parameters: the arx blocks of `SLAX`, above.
+//! * `arx` with an `ARXP` program ([`crate::arx`]) as parameters (Lean `SlabCall.arxCo`): the
+//!   output words' low `w` bits are the program's value on the input words' low `w` bits, a
+//!   `w`-bit register being the low `w` bits of its word. Each block is one [`ArxCo`] segment of
+//!   a power of two of instances (at least two for `w = 32`; padding instances are honest runs
+//!   on zero inputs and are not wired), and the circuit's [`Wiring`] equates every instance's
+//!   input and output slot words with the low `w` bits of their witness words. Lean
+//!   `ArxBlock.sat_of_rel` turns the per-instance `Arx.Rel` these enforce into `ArxBlock.Sat`,
+//!   which `SlabCall.ofArxBlock_sat` says is the call block's meaning.
 //!
 //! A coprocessor new to the format is an arm of [`CallCo`], of [`CallProof`] and of the loader.
 //! The digest is of the whole `SLCL` bytes. Proofs of a circuit with call proofs are `SLPC`
@@ -105,8 +100,6 @@ const SLBC_MAGIC: &[u8; 4] = b"SLBC";
 const SLBC_V1: usize = 1;
 const SLBC_V2: usize = 2;
 const SLBC_V3: usize = 3;
-const SLAX_MAGIC: &[u8; 4] = b"SLAX";
-const SLAX_V1: usize = 1;
 const SLCL_MAGIC: &[u8; 4] = b"SLCL";
 const SLCL_V1: usize = 1;
 const SLRN_MAGIC: &[u8; 4] = b"SLRN";
@@ -294,7 +287,7 @@ struct ShoutTableBatch {
     log_n: usize,
 }
 
-/// One `SLAX` block (Lean `Dsig.Compiler.SlabArx.ArxBlock`): a program and, per instance, the
+/// One arx call block (Lean `Dsig.Compiler.SlabArx.ArxBlock`): a program and, per instance, the
 /// witness words of its inputs and of its outputs.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct SlabArxBlock {
@@ -378,8 +371,8 @@ impl CallProof {
     }
 }
 
-/// A decoded, validated and lowered `SLBC` circuit, with `SLAX` arx blocks when read by
-/// [`LoadedSlabCircuit::from_slax_bytes`]. The constructors are that and
+/// A decoded, validated and lowered `SLBC` circuit, with call blocks when read by
+/// [`LoadedSlabCircuit::from_slcl_bytes`]. The constructors are that and
 /// [`LoadedSlabCircuit::from_slbc_bytes`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LoadedSlabCircuit {
@@ -403,7 +396,7 @@ pub struct LoadedSlabCircuit {
     shout_batches: Vec<ShoutTableBatch>,
     /// The v2 blocks as written (templates, not instances).
     blocks: Vec<RowBlock>,
-    /// The `SLAX` arx blocks (none for an `SLBC` circuit).
+    /// The arx call blocks (none for an `SLBC` circuit).
     arx: Vec<SlabArxBlock>,
     /// The `SLCL` call blocks other than arx ones.
     calls: Vec<CallBlock>,
@@ -664,51 +657,6 @@ impl LoadedSlabCircuit {
         Ok(c)
     }
 
-    /// Decode Lean `Dsig.Compiler.SlabArx.encode` output (`SLAX` v1, module docs): an `SLBC`
-    /// circuit and its arx blocks. Every program is a well-formed `ARXP` program, and every
-    /// instance names one word below `numWords` per input and per output.
-    pub fn from_slax_bytes(bytes: &[u8]) -> Result<Self, SlabCircuitError> {
-        let mut r = Reader { bytes, pos: 0 };
-        if &r.take::<4>()? != SLAX_MAGIC || r.u32()? != SLAX_V1 {
-            return Err(SlabCircuitError::Malformed("magic or version"));
-        }
-        let part = |r: &mut Reader<'_>| -> Result<std::ops::Range<usize>, SlabCircuitError> {
-            let n = r.u32()?;
-            let end = r.pos.checked_add(n).filter(|&e| e <= bytes.len()).ok_or(SlabCircuitError::Malformed("truncated"))?;
-            let range = r.pos..end;
-            r.pos = end;
-            Ok(range)
-        };
-        let slbc = part(&mut r)?;
-        let mut c = Self::from_slbc_bytes(&bytes[slbc])?;
-        let n_blocks = r.u32()?;
-        check_wire_count(n_blocks, "too many arx blocks for wire format")?;
-        for _ in 0..n_blocks {
-            let prog = part(&mut r)?;
-            let program = ArxProgram::from_bytes(&bytes[prog]).map_err(SlabCircuitError::Arx)?;
-            let n_inst = r.u32()?;
-            let per = program.inputs + program.outputs.len();
-            if n_inst.checked_mul(per * 4).is_none_or(|need| need > bytes.len() - r.pos) {
-                return Err(SlabCircuitError::Malformed("truncated"));
-            }
-            let mut instances = Vec::with_capacity(n_inst);
-            for _ in 0..n_inst {
-                let mut words = (0..per).map(|_| r.u32()).collect::<Result<Vec<_>, _>>()?;
-                if words.iter().any(|&w| w >= c.num_words) {
-                    return Err(SlabCircuitError::Malformed("arx word index out of range"));
-                }
-                let outputs = words.split_off(program.inputs);
-                instances.push((words, outputs));
-            }
-            c.arx.push(SlabArxBlock { program, instances });
-        }
-        if r.pos != bytes.len() {
-            return Err(SlabCircuitError::Malformed("trailing bytes"));
-        }
-        turboshake256(bytes, DOMAIN_GATE_TABLE, &mut c.digest50);
-        Ok(c)
-    }
-
     /// Decode and validate `SLCL` v1 bytes (Lean `Dsig.Compiler.SlabCall.encode`): an `SLBC`
     /// circuit and its call blocks (module docs). Every instance names one word below `numWords`
     /// per port, the port counts are the coprocessor's, and an unknown tag is refused.
@@ -870,7 +818,7 @@ impl LoadedSlabCircuit {
         Ok(w)
     }
 
-    /// The number of call instances that are not arx instances (`0` for `SLBC` and `SLAX`).
+    /// The number of call instances that are not arx instances (`0` for `SLBC`).
     pub fn call_instances(&self) -> usize {
         self.calls.iter().map(|b| match b {
             CallBlock::KeccakF(ports) => ports.len(),
@@ -915,7 +863,7 @@ impl LoadedSlabCircuit {
         }).collect()
     }
 
-    /// The number of `SLAX` arx blocks (`0` for an `SLBC` circuit).
+    /// The number of arx call blocks (`0` for an `SLBC` circuit).
     pub fn arx_block_count(&self) -> usize {
         self.arx.len()
     }
@@ -1623,7 +1571,7 @@ pub struct SlabCircuitProof {
     pub and_proof: HiddenProof<WordAndProof>,
     pub mul_proofs: Vec<HiddenProof<IntMulProof>>,
     pub shout_proofs: Vec<HiddenProof<SelfShoutProof>>,
-    /// One per `SLAX` arx block.
+    /// One per arx call block.
     pub arx_proofs: Vec<HiddenProof<ArxProof>>,
     /// One per called coprocessor other than arx.
     pub call_proofs: Vec<CallProof>,
