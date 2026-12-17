@@ -47,3 +47,7 @@ dreggference/crates/dreggference-lease/src/bin/fi-roles.rs	mesh-offers
 dreggference/web/wasm/src/service_offer.rs	mesh-offers
 dreggference/crates/dreggference-node/src/protocol_lab/grants.rs	fidemo
 dreggference/web/src/	fidemo
+dreggference/crates/dreggference-fiat/	mesh-assoc
+dreggference/lean/Dreggference/FiatRelease.lean	mesh-assoc
+dreggference/crates/dreggference-node/src/bin/devnet/association.rs	mesh-assoc
+panzk/lean/PanZk/Pool/Pool5AssociationWprg.lean	mesh-assoc
