@@ -10,6 +10,14 @@ settled result from Jaune: `settled child`, which for a child that runs code is
 frame (its message, and the caller's state it was spawned from, of which entering reads the
 world, the substate and the trail) and its settled result.
 
+A creation (`CREATE`, `CREATE2`) is the same node with the same record: its child runs the init
+code (the message's code, with empty call data) at the new address, entered on the world Jaune
+sets up for it (`Frame.enteredWorld`: the new account's storage cleared and its nonce set), and
+its settlement charges and deposits the code the init code returns (`settle`, `depositCode`).
+`settle_strip` shows the deposit reads nothing a callee's tree drops, so the init code's lifted
+statement settles its creator's record exactly as a callee's does (`liftedCallee_sound` covers any
+child that runs lifted code, a creation's init code included).
+
 `Tree.runWith sub` is the caller's tree run with each child's settled result taken from `sub`
 where `sub` gives one. `compose` is the theorem that makes a circuit for the caller and one for
 the callee, linked by equating the record, one statement about the caller's `Frame.run`: if the
@@ -30,7 +38,10 @@ call depth left, static flag; `codeAddress`, `target`, `gas`, `stateGasGrant`,
 `transfersValue`, `disablePrecompiles`, `kind`) and the state it was spawned from, whose world,
 substate and trail the child is entered on. The callee publishes the same message and entry
 state, and its settled result: success (output, gas left, state-gas meter, world, substate,
-trail), revert (output, gas left, meter, trail) or exceptional halt (meter, trail). -/
+trail), revert (output, gas left, meter, trail) or exceptional halt (meter, trail). For a
+creation the message is the init code, the new address, the endowment and the gas, the world it
+is entered on is the creator's with the new account set up, and a success's world has the returned
+code deposited at the new address. -/
 structure CallRecord where
   child : Frame
   result : Except Fault Frame.Result
@@ -43,27 +54,93 @@ def callRecord (ctx : CallContext) (op : MessageOp) (b : Frame.State) : Option C
 
 /-! ## A callee's statement settles its child -/
 
-theorem settle_strip {f : Frame} (hk : f.message.kind = .call) (out : Bytes) (s : Frame.State) :
+/-- A computation's result with its state stripped, on both channels. -/
+def stripE : Except (ExceptionalHalt × Frame.State) Frame.State → Except (ExceptionalHalt × Frame.State) Frame.State
+  | .ok s => .ok (strip s)
+  | .error (r, s) => .error (r, strip s)
+
+theorem chargeGas_strip (c : Nat) (s : Frame.State) : (strip s).chargeGas c = stripE (s.chargeGas c) := by
+  obtain ⟨⟨st, me, g, sg, rd⟩, w, su, tr⟩ := s
+  simp only [Frame.State.chargeGas, Frame.State.liftMachine, Machine.chargeGas, strip, Frame.State.withMachine]
+  cases safeSub g c <;> rfl
+
+theorem chargeStateGas_strip (c : Nat) (s : Frame.State) :
+    (strip s).chargeStateGas c = stripE (s.chargeStateGas c) := by
+  obtain ⟨⟨st, me, g, sg, rd⟩, w, su, tr⟩ := s
+  simp only [Frame.State.chargeStateGas, Frame.State.liftMachine, Machine.chargeStateGas, strip,
+    Frame.State.withMachine]
+  by_cases h1 : c ≤ sg.left
+  · simp only [h1, ite_true]; rfl
+  · by_cases h2 : c - sg.left ≤ g
+    · simp only [h1, h2, ite_true, ite_false]; rfl
+    · simp only [h1, h2, ite_false]; rfl
+
+theorem stripE_bind (x : Except (ExceptionalHalt × Frame.State) Frame.State)
+    (k : Frame.State → Except (ExceptionalHalt × Frame.State) Frame.State)
+    (hk : ∀ s, k (strip s) = stripE (k s)) : stripE x >>= k = stripE (x >>= fun s => k s) := by
+  cases x with
+  | error e => obtain ⟨r, s⟩ := e; rfl
+  | ok s => exact hk s
+
+theorem chargeDeposit_strip (rules : ForkRules) (code : Bytes) (s : Frame.State) :
+    chargeDeposit rules code (strip s) = stripE (chargeDeposit rules code s) := by
+  unfold chargeDeposit
+  cases rules.stateGas with
+  | none =>
+    dsimp only
+    have h : ∀ x : Frame.State, (if rules.code.maxCodeSize < code.length then
+        (Except.error (.outOfGas .none, strip x) : Except (ExceptionalHalt × Frame.State) Frame.State)
+        else .ok (strip x)) = stripE (if rules.code.maxCodeSize < code.length then .error (.outOfGas .none, x)
+        else .ok x) := fun x => by split <;> rfl
+    split
+    · split
+      · rfl
+      · rw [chargeGas_strip, stripE_bind _ _ h]
+    · rw [chargeGas_strip, stripE_bind _ _ h]
+  | some state =>
+    dsimp only
+    split
+    · rfl
+    · split
+      · rfl
+      · rw [chargeGas_strip, stripE_bind _ _ (fun x => chargeStateGas_strip _ x)]
+
+/-- **Settlement does not read the stack or the memory** a frame ends with: a finished or reverted
+frame settles the same from its stripped state, for a call and for a creation, whose code deposit
+(`depositCode`: the charge per byte, the size and prefix rules, the code set at the new address)
+reads only the gas, the state-gas meter, the world, the substate and the trail. -/
+theorem settle_strip (f : Frame) (out : Bytes) (s : Frame.State) :
     settle f (.finished out (strip s)) = settle f (.finished out s) ∧
       settle f (.reverted out (strip s)) = settle f (.reverted out s) := by
-  obtain ⟨⟨st, me, g, sg, rd⟩, w, su, tr⟩ := s
   constructor
   · unfold settle
     dsimp only
-    rw [hk]
-    rfl
-  · unfold settle
+    cases f.message.kind
+    · obtain ⟨⟨st, me, g, sg, rd⟩, w, su, tr⟩ := s; rfl
+    · dsimp only
+      have e : Frame.State.recordTouch f.message.context.block.rules true f.message.context.recipient (strip s) =
+          strip (Frame.State.recordTouch f.message.context.block.rules true f.message.context.recipient s) := rfl
+      rw [e]
+      unfold depositCode
+      rw [chargeDeposit_strip]
+      generalize chargeDeposit _ _ _ = x
+      cases x with
+      | error e =>
+        obtain ⟨r, ⟨⟨st, me, g, sg, rd⟩, w, su, tr⟩⟩ := e
+        cases f.message.context.block.rules.stateGas <;> rfl
+      | ok t => obtain ⟨⟨st, me, g, sg, rd⟩, w, su, tr⟩ := t; rfl
+  · obtain ⟨⟨st, me, g, sg, rd⟩, w, su, tr⟩ := s
+    unfold settle
     dsimp only
     cases f.message.context.block.rules.stateGas <;> rfl
 
-/-- The settled result a callee's tree gives, where it finishes or reverts. -/
+/-- The settled result a callee's tree gives, where it finishes or reverts: for a creation, with
+the code it returns deposited (`settle`). -/
 def Res.settled (child : Frame) (r : Res) : Option (Except Fault Frame.Result) :=
-  if child.message.kind = .call then
-    match r with
-    | .finished out s => some (settle child (.finished out s))
-    | .reverted out s => some (settle child (.reverted out s))
-    | _ => none
-  else none
+  match r with
+  | .finished out s => some (settle child (.finished out s))
+  | .reverted out s => some (settle child (.reverted out s))
+  | _ => none
 
 /-- **A callee's statement determines its record's result.** If a child runs code (`enter`
 gives `cr`) and the child's run agrees with a tree's run `r` (the callee's lifted statement)
@@ -74,11 +151,6 @@ theorem settled_of_callee {child : Frame} {cr : Frame.Running} {r : Res}
     settled child = x := by
   have hs : settled child = Frame.run cr >>= settle child := by unfold settled; rw [hen]
   rw [hs]
-  have hk : child.message.kind = .call := by
-    unfold Res.settled at hr; split at hr
-    · assumption
-    · cases hr
-  simp only [Res.settled, hk, ite_true] at hr
   rcases hcallee with h | h
   · subst h; cases hr
   · subst h
@@ -88,13 +160,13 @@ theorem settled_of_callee {child : Frame} {cr : Frame.Running} {r : Res}
       rw [hrun] at hr
       cases ex with
       | finished out s =>
-        simp only [Res.of, Option.some.injEq] at hr
+        simp only [Res.of, Res.settled, Option.some.injEq] at hr
         subst hr
-        exact ((settle_strip hk out s).1).symm
+        exact ((settle_strip child out s).1).symm
       | reverted out s =>
-        simp only [Res.of, Option.some.injEq] at hr
+        simp only [Res.of, Res.settled, Option.some.injEq] at hr
         subst hr
-        exact ((settle_strip hk out s).2).symm
+        exact ((settle_strip child out s).2).symm
       | halted _ _ => cases hr
 
 /-! ## The caller's run with its callees' statements -/
@@ -227,9 +299,9 @@ def entryEnv (cr : Frame.Running) (obs : Nat → U256) (rd : Nat → Bytes) : En
   { ctx := cr.context, store := storeOf cr.context cr.state, obs, rd }
 
 open Classical in
-/-- The callee statement of code that lifts to `t`: for every child whose code is `code` and
-whose context satisfies `cfg`, `t` read in the child's entry environment with the observations
-`obs child` and return data `rd child`. -/
+/-- The callee statement of code that lifts to `t`: for every child whose code is `code` (for a
+creation, its init code) and whose context satisfies `cfg`, `t` read in the child's entry
+environment with the observations `obs child` and return data `rd child`. -/
 noncomputable def liftedCallee (cfg : Cfg) (code : ByteArray) (t : Tree)
     (obs : Frame → Nat → U256) (rd : Frame → Nat → Bytes) : Callees := fun child cr =>
   if cr.context.code = code ∧ cfg.Holds cr.context then some (t, entryEnv cr (obs child) (rd child))

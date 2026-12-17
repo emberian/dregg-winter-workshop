@@ -253,6 +253,16 @@ theorem callStep_keeps {env : Env} {ev : Option (Expr → Nat)} {σ σ' : SymSta
     · cases h; exact fun _ hk => hk
     · cases h
 
+theorem createStep_keeps {env : Env} {σ σ' : SymState} {op : MessageOp} {m : Nat}
+    {node : Tree → Tree} (h : createStep σ op m = .ok (node, σ')) : Keeps env node := by
+  unfold createStep at h
+  dsimp only at h
+  split at h
+  · cases h
+  · split at h
+    · cases h; exact fun _ hk => hk
+    · cases h
+
 theorem haltStep_described {env : Env} {σ : SymState} {l : HaltOp} {t : Tree}
     (h : haltStep σ l = .ok t) : t.Described env := by
   unfold haltStep at h
@@ -306,7 +316,23 @@ theorem lift_described {env : Env} {ev : Expr → Nat} (hev : EvOf env ev) (cfg 
         | message x =>
           simp only at h
           cases hx : callArity x with
-          | none => rw [hx] at h; cases h
+          | none =>
+            rw [hx] at h
+            simp only at h
+            cases hy : createArity x with
+            | none => rw [hy] at h; cases h
+            | some m =>
+              rw [hy] at h
+              simp only at h
+              cases hcc : conc (some ev) [1, 2] σ with
+              | mk g σ₁ =>
+                rw [hcc] at h
+                simp only at h
+                split at h
+                · rename_i node σ' hp
+                  obtain ⟨t', ht', rfl⟩ := Except.map_eq_ok h
+                  exact conc_keeps hev _ σ hcc _ (createStep_keeps hp _ (ih σ' t' ht'))
+                · cases h
           | some m =>
             rw [hx] at h
             simp only at h
