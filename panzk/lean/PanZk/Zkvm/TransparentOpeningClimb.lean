@@ -32,7 +32,7 @@ open PanZk.Zkvm.SemVmQueryPhase
 open PanZk.Zkvm.TransparentRun (heapStream)
 open PanZk.Zkvm.TransparentReplay (cellWord)
 open PanZk.Zkvm.TransparentDuplex (perm)
-open Dsig.Spine.BinPcsVerify (le64 Bytes hashNode)
+open Dsig.Spine.BinPcsVerify (le64 Bytes hashNode climbOne)
 open Dsig.Emit (KeccakState keccakP12 getLaneKs xorByteKs xorLaneKs squeezeByteList keccakRate)
 open Dsig.Emit.Duplex (wordBytes wordsBytes)
 open PanZk.WitnessedCall.Text (lanesOf perm_lane absorbFin turboShake_eq squeeze_eq)
@@ -942,7 +942,41 @@ theorem toNat_add_small (x : BitVec 64) (k : Nat) (h : x.toNat + k < 2 ^ 64) :
     (x + BitVec.ofNat 64 k).toNat = x.toNat + k := by
   rw [BitVec.toNat_add, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega : k < 2 ^ 64), Nat.mod_eq_of_lt h]
 
-#assert_std_axioms climbQ_cons climbQ_snoc sibsOf_cons sibsOf_nil phi_cons phi_append log2_half shl2_ofNat
+theorem climbQ_split (H : BitVec 64 → BitVec 64 × BitVec 64) (pQ : BitVec 64) (a b c : Nat) (hab : a ≤ b)
+    (hbc : b ≤ c) : climbQ H pQ a c = climbQ H pQ a b ++ climbQ H pQ b c := by
+  unfold climbQ
+  rw [show c - a = (b - a) + (c - b) by omega, List.range_add, List.map_append, List.map_map]
+  congr 1
+  apply List.map_congr_left
+  intro i _
+  simp only [Function.comp_apply]
+  congr 1; omega
+
+theorem qstep_merge (tree lvl half n : Nat) (d e : Bytes) (r : List Item) (S : List Bytes) :
+    qstep tree lvl half ((n, d) :: (n ^^^ 1, e) :: r) S =
+      some (r, (n / 2, hashNode tree (if n / 2 < half then lvl + 1 else lvl)
+        (n / 2 - if n / 2 < half then half / 2 else half) d e), S,
+        if n / 2 < half then lvl + 1 else lvl, if n / 2 < half then half / 2 else half) := by
+  simp only [qstep, beq_self_eq_true, ite_true]
+  split <;> simp_all
+
+theorem qstep_single (tree lvl half n : Nat) (d : Bytes) (r : List Item) (S : List Bytes)
+    (hr : ∀ m e r', r = (m, e) :: r' → m ≠ n ^^^ 1) :
+    qstep tree lvl half ((n, d) :: r) S =
+      (climbOne tree (if n / 2 < half then lvl + 1 else lvl) (if n / 2 < half then half / 2 else half) n d S).map
+        fun (x, s) => (r, x, s, if n / 2 < half then lvl + 1 else lvl, if n / 2 < half then half / 2 else half) := by
+  cases r with
+  | nil => simp only [qstep]; split <;> simp_all
+  | cons y r' =>
+    obtain ⟨m, e⟩ := y
+    have hm : (m == n ^^^ 1) = false := by simpa using hr m e r' rfl
+    simp only [qstep, hm, Bool.false_eq_true, ite_false]
+    split <;> simp_all
+
+theorem getLsbD0 (N : BitVec 64) : N.getLsbD 0 = decide (N.toNat % 2 = 1) := by
+  rw [BitVec.getLsbD, Nat.testBit_zero]
+
+#assert_std_axioms climb_close toNat_add_small climbQ_split qstep_merge qstep_single getLsbD0 climbQ_cons climbQ_snoc sibsOf_cons sibsOf_nil phi_cons phi_append log2_half shl2_ofNat
   idx3_ofNat ofNat4_succ
 
 end PanZk.Zkvm.TransparentOpeningClimb
