@@ -248,4 +248,33 @@ theorem sha256OneBlockPacked_sound (pubIo : List (BitVec 64)) (w : Nat → BitVe
     exact this.symm
   rw [hio, hb, hin, Dsig.Curves.Sha256Arx.prog_eval]
 
+/-- Two SHA-256 compressions of one program in one circuit, an `arx` block and an `arx2` block:
+words `0 .. 23` and `24 .. 31` as in `SlabArx.sha256OneBlock`, words `32 .. 43` and `44 .. 47`
+as in `sha256OneBlockPacked`; the public words are both blocks' outputs. `dsig_slab` proves the
+two blocks' instances with one `ArxCo` (blocks of one program share it). `arx-emit` writes it as
+`sha256_mixed_pair.slcl`. -/
+def sha256MixedPair : Circuit where
+  base := { numWords := 48, pubIoWords := (List.range 8).map (24 + ·) ++ (List.range 4).map (44 + ·),
+            andRows := [] }
+  calls := [⟨arxCo 32 Dsig.Curves.Sha256Arx.prog, [Family.one (List.range 24) ((List.range 8).map (24 + ·))]⟩,
+    ofPackedBlock Dsig.Curves.Sha256Arx.prog [((List.range 12).map (32 + ·), (List.range 4).map (44 + ·))]]
+
+/-- **Both blocks of `sha256MixedPair` compute SHA-256**: the low halves of words `24 .. 31` are
+the program at the low halves of words `0 .. 23`, and words `44 .. 47` pack the program at the
+values words `32 .. 43` pack. -/
+theorem sha256MixedPair_sound (pubIo : List (BitVec 64)) (w : Nat → BitVec 64)
+    (h : sha256MixedPair.Sat pubIo w) :
+    ((List.range 8).map (24 + ·)).map (fun i => (w i).setWidth 32) =
+        Dsig.Curves.Sha256Arx.prog.eval ((List.range 24).map fun i => (w i).setWidth 32) ∧
+      unpackList (((List.range 4).map (44 + ·)).map w) =
+        Dsig.Curves.Sha256Arx.prog.eval (unpackList (((List.range 12).map (32 + ·)).map w)) := by
+  obtain ⟨_, hcalls⟩ := h
+  have ha := hcalls _ (List.mem_cons_self ..) _ (List.mem_singleton_self _) 0 (by decide)
+  have hp := (ofPackedBlock_sat Dsig.Curves.Sha256Arx.prog (by decide)
+    [((List.range 12).map (32 + ·), (List.range 4).map (44 + ·))] w).1
+    (hcalls _ (by simp [sha256MixedPair])) _ (List.mem_singleton_self _)
+  refine ⟨?_, hp⟩
+  simpa [arxCo, Family.one, Family.inWords, Family.outWords, portWord, List.map_map,
+    Function.comp_def] using ha
+
 end Dsig.Compiler.SlabCall

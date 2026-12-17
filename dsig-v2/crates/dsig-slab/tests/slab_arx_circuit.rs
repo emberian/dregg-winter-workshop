@@ -8,6 +8,9 @@
 //! values a port word, inputs in words `0 .. 11` and outputs in words `12 .. 15`, the public
 //! words. Lean `sha256OneBlockPacked_sound` says their values are `sha256Compress` of the values
 //! the input words pack.
+//!
+//! Both blocks in one circuit (`SlabCall.sha256MixedPair`, `sha256MixedPair_sound`): two blocks of
+//! one program are proved by one `ArxCo`.
 
 use dsig_binfield::{BinTranscript, BinZkProfile};
 use dsig_field::rng::XofRng;
@@ -19,6 +22,7 @@ use dsig_slab::{ZkSlabError, ZkSlabProver};
 
 const SLCL: &[u8] = include_bytes!("../descriptors/sha256_one_block.slcl");
 const SLCL_PACKED: &[u8] = include_bytes!("../descriptors/sha256_one_block_packed.slcl");
+const SLCL_MIXED: &[u8] = include_bytes!("../descriptors/sha256_mixed_pair.slcl");
 
 const IV: [u64; 8] = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];
 const ABC: [u64; 16] = [0x61626380, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x18];
@@ -191,4 +195,40 @@ fn packed_arx_circuit_pins_both_halves() {
     w[5] ^= 1 << 33;
     let pub_io = w[12..16].to_vec();
     assert_eq!(c.check_witness(&pub_io, &w), Err(SlabCircuitError::ArxUnsatisfied(0, 0)));
+}
+
+/// An `arx` block and an `arx2` block of the same program share one `ArxCo`: one arx proof, the
+/// coprocessor holding both instances (block order: the `arx` instance, then the `arx2` one).
+#[test]
+fn blocks_of_one_program_share_one_arx_coprocessor() {
+    let c = LoadedSlabCircuit::from_slcl_bytes(SLCL_MIXED).expect("sha256_mixed_pair.slcl loads");
+    assert_eq!(c.arx_block_count(), 2);
+    assert_eq!(c.arx_instances(), vec![1, 1]);
+    let mut w = vec![0u64; c.num_words()];
+    w[..8].copy_from_slice(&IV);
+    w[8..24].copy_from_slice(&ABC);
+    w[32..36].copy_from_slice(&pack(&IV));
+    w[36..44].copy_from_slice(&pack(&ABC));
+    c.fill_arx(&mut w);
+    assert_eq!(w[24..32], DIGEST);
+    assert_eq!(w[44..48], pack(&DIGEST));
+    let pub_io: Vec<u64> = w[24..32].iter().chain(&w[44..48]).copied().collect();
+    assert_eq!(c.check_witness(&pub_io, &w), Ok(()));
+    let plan = c.build_plan(&pub_io).unwrap();
+    assert_eq!(plan.arx_cos.len(), 1);
+    assert_eq!(plan.arx_cos[0].parts.iter().map(|p| p.instances).sum::<usize>(), 2);
+
+    let profile = BinZkProfile::Everyday80;
+    let proof = prove_slab_circuit(&c, &pub_io, &w, b"ctx", profile, &mut XofRng::from_seed([11; 32])).unwrap();
+    assert_eq!(proof.arx_proofs.len(), 1);
+    assert_eq!(verify_slab_circuit(&c, &pub_io, b"ctx", profile, &proof), Ok(()));
+    let mut other = pub_io.clone();
+    other[9] ^= 1 << 35;
+    assert!(verify_slab_circuit(&c, &other, b"ctx", profile, &proof).is_err());
+    // The second block's output word is bound to the shared coprocessor's second instance.
+    let mut w2 = w.clone();
+    w2[45] ^= 1;
+    let pub_io2: Vec<u64> = w2[24..32].iter().chain(&w2[44..48]).copied().collect();
+    assert_eq!(c.check_witness(&pub_io2, &w2), Err(SlabCircuitError::ArxUnsatisfied(1, 0)));
+    assert_wiring_binds_outputs(&c, &w2, &pub_io2);
 }

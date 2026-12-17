@@ -55,10 +55,12 @@
 //!   commits nothing between them.
 //! * `arx` with an `ARXP` program ([`crate::arx`]) as parameters (Lean `SlabCall.arxCo`): the
 //!   output words' low `w` bits are the program's value on the input words' low `w` bits, a
-//!   `w`-bit register being the low `w` bits of its word. Each block is one [`ArxCo`] (segments
-//!   `arx_{k}` and, when its slot is split, `arx_{k}_b`, then the same under `arx_{k}_p{p}` for
-//!   its further parts: [`ArxCo::segments`]) of [`ArxCo::capacity`] instances, at most four
-//!   power-of-two parts (padding instances are honest runs on zero inputs and are not wired), and the circuit's [`Wiring`] equates every instance's
+//!   `w`-bit register being the low `w` bits of its word. The blocks of one program (`arx` and
+//!   `arx2` alike) are one [`ArxCo`], `g` the program's rank by first block (segments `arx_{g}`
+//!   and, when its slot is split, `arx_{g}_b`, then the same under `arx_{g}_p{p}` for its further
+//!   parts: [`ArxCo::segments`]), holding the blocks' instances in block order, of
+//!   [`ArxCo::capacity`] instances, at most four power-of-two parts (padding instances are honest
+//!   runs on zero inputs and are not wired), and the circuit's [`Wiring`] equates every instance's
 //!   input and output slot words with the low `w` bits of their witness words. Lean
 //!   `ArxBlock.sat_of_rel` turns the per-instance `Arx.Rel` these enforce into `ArxBlock.Sat`,
 //!   which `SlabCall.ofArxBlock_sat` says is the call block's meaning.
@@ -328,13 +330,25 @@ struct SlabArxBlock {
     packed: bool,
 }
 
-impl SlabArxBlock {
-    /// Instances of the block's [`ArxCo`] in the circuit's own proof ([`ArxCo::capacity`]): at
-    /// most four power-of-two parts, at most an eighth more than the block's instances.
-    fn capacity(&self) -> usize {
-        ArxCo::capacity(&self.program, self.instances.len())
-    }
+/// The arx blocks of one program: one [`ArxCo`] proves all their instances, the blocks' in block
+/// order, so a circuit pays the coprocessor's per-program cost (slot weights, the positions
+/// sum-check, its claims) once per program, not once per block.
+struct ArxGroup<'c> {
+    program: &'c ArxProgram,
+    /// Indices into [`LoadedSlabCircuit::arx`], in order.
+    blocks: Vec<usize>,
+    instances: usize,
+}
 
+impl ArxGroup<'_> {
+    /// Instances of the group's [`ArxCo`] in the circuit's own proof ([`ArxCo::capacity`]): at
+    /// most four power-of-two parts, at most an eighth more than the group's instances.
+    fn capacity(&self) -> usize {
+        ArxCo::capacity(self.program, self.instances)
+    }
+}
+
+impl SlabArxBlock {
     fn mask(&self) -> u64 {
         if self.program.width == 64 { u64::MAX } else { (1u64 << self.program.width) - 1 }
     }
@@ -1246,10 +1260,25 @@ impl LoadedSlabCircuit {
     /// halves), named under `prefix`.
     fn plan_segments(&self, prefix: &str) -> Vec<(String, usize)> {
         let mut segments = self.base_segments(prefix);
-        for (k, b) in self.arx.iter().enumerate() {
-            segments.extend(ArxCo::segments(&b.program, &format!("{prefix}arx_{k}"), b.capacity()));
+        for (g, group) in self.arx_groups().iter().enumerate() {
+            segments.extend(ArxCo::segments(group.program, &format!("{prefix}arx_{g}"), group.capacity()));
         }
         segments
+    }
+
+    /// The arx blocks grouped by program (equal `ARXP` bytes), groups in order of first block.
+    fn arx_groups(&self) -> Vec<ArxGroup<'_>> {
+        let mut groups: Vec<ArxGroup<'_>> = Vec::new();
+        for (k, b) in self.arx.iter().enumerate() {
+            match groups.iter_mut().find(|g| g.program.bytes() == b.program.bytes()) {
+                Some(g) => {
+                    g.blocks.push(k);
+                    g.instances += b.instances.len();
+                }
+                None => groups.push(ArxGroup { program: &b.program, blocks: vec![k], instances: b.instances.len() }),
+            }
+        }
+        groups
     }
 
     /// [`Self::plan_segments`] without the arx blocks' segments.
@@ -1315,45 +1344,51 @@ impl LoadedSlabCircuit {
         wiring: &mut Wiring,
     ) -> Result<InstanceCos<'_>, SlabCircuitError> {
         let (word_co, mul_cos, shout_cos) = self.lower_base(layout, prefix, pub_io, wiring)?;
-        let mut arx_cos = Vec::with_capacity(self.arx.len());
-        for (k, b) in self.arx.iter().enumerate() {
-            let co = ArxCo::in_layout(&b.program, layout, &format!("{prefix}arx_{k}"), b.capacity()).map_err(SlabCircuitError::Arx)?;
-            // Every port of every instance equals its values in the slot: an `arx` port's low
-            // `width` bits are one slot word; an `arx2` port's two halves are two slot words, one
-            // 64-bit run when the two are adjacent in the slot (they are in a split slot, whose
-            // ports are committed in order). A long family's instances inside one part of the
-            // coprocessor are one strided run per run of a port (the witness words step by the
-            // port's stride and the slot words by the instance's slot), which the wiring verifier
-            // evaluates in closed form; a shorter family is one copy per instance and run.
-            let pieces = port_pieces(b, &co, layout);
+        let groups = self.arx_groups();
+        let mut arx_cos = Vec::with_capacity(groups.len());
+        for (g, group) in groups.iter().enumerate() {
+            let co = ArxCo::in_layout(group.program, layout, &format!("{prefix}arx_{g}"), group.capacity())
+                .map_err(SlabCircuitError::Arx)?;
+            // The group's blocks hold its instances in block order: a block's instance `i` is
+            // instance `first + i` of the coprocessor, `first` the instances of the blocks before.
             let mut first = 0;
-            for (count, ports) in &b.families {
-                for part in &co.parts {
-                    let (lo, hi) = (first.max(part.first), (first + count).min(part.first + part.instances));
-                    if lo >= hi {
-                        continue;
-                    }
-                    if hi - lo < ARX_STRIDED_FAMILY {
-                        for i in lo..hi {
-                            for (&(off, stride), runs) in ports.iter().zip(&pieces) {
-                                for &(bit, slot, len) in runs {
-                                    let src = word_co.bit_position(layout, off + (i - first) * stride, bit);
-                                    wiring.equal_run(src, co.word_position(layout, i, slot, 0), len);
+            for b in group.blocks.iter().map(|&k| &self.arx[k]) {
+                // Every port of every instance equals its values in the slot: an `arx` port's low
+                // `width` bits are one slot word; an `arx2` port's two halves are two slot words, one
+                // 64-bit run when the two are adjacent in the slot (they are in a split slot, whose
+                // ports are committed in order). A long family's instances inside one part of the
+                // coprocessor are one strided run per run of a port (the witness words step by the
+                // port's stride and the slot words by the instance's slot), which the wiring verifier
+                // evaluates in closed form; a shorter family is one copy per instance and run.
+                let pieces = port_pieces(b, &co, layout);
+                for (count, ports) in &b.families {
+                    for part in &co.parts {
+                        let (lo, hi) = (first.max(part.first), (first + count).min(part.first + part.instances));
+                        if lo >= hi {
+                            continue;
+                        }
+                        if hi - lo < ARX_STRIDED_FAMILY {
+                            for i in lo..hi {
+                                for (&(off, stride), runs) in ports.iter().zip(&pieces) {
+                                    for &(bit, slot, len) in runs {
+                                        let src = word_co.bit_position(layout, off + (i - first) * stride, bit);
+                                        wiring.equal_run(src, co.word_position(layout, i, slot, 0), len);
+                                    }
                                 }
                             }
+                            continue;
                         }
-                        continue;
-                    }
-                    for (&(off, stride), runs) in ports.iter().zip(&pieces) {
-                        for &(bit, slot, len) in runs {
-                            let src = word_co.bit_position(layout, off + (lo - first) * stride, bit);
-                            let dst = co.word_position(layout, lo, slot, 0);
-                            let dst_stride = co.word_position(layout, lo + 1, slot, 0) - dst;
-                            wiring.equal_strided(src, stride << 6, dst, dst_stride, hi - lo, len);
+                        for (&(off, stride), runs) in ports.iter().zip(&pieces) {
+                            for &(bit, slot, len) in runs {
+                                let src = word_co.bit_position(layout, off + (lo - first) * stride, bit);
+                                let dst = co.word_position(layout, lo, slot, 0);
+                                let dst_stride = co.word_position(layout, lo + 1, slot, 0) - dst;
+                                wiring.equal_strided(src, stride << 6, dst, dst_stride, hi - lo, len);
+                            }
                         }
                     }
+                    first += count;
                 }
-                first += count;
             }
             arx_cos.push(co);
         }
@@ -1702,9 +1737,14 @@ impl LoadedSlabCircuit {
             co.fill_tuple_arena(layout, &entries, data);
             co.fill_tuple_queries(layout, &queries, data);
         }
-        for (b, co) in self.arx.iter().zip(arx_cos) {
-            let mut inputs: Vec<Vec<u64>> = (0..b.instances.len()).map(|i| b.inputs_of(witness, i)).collect();
-            inputs.resize(b.capacity(), vec![0; b.program.inputs]);
+        for (group, co) in self.arx_groups().iter().zip(arx_cos) {
+            let mut inputs: Vec<Vec<u64>> = group
+                .blocks
+                .iter()
+                .map(|&k| &self.arx[k])
+                .flat_map(|b| (0..b.instances.len()).map(move |i| b.inputs_of(witness, i)))
+                .collect();
+            inputs.resize(group.capacity(), vec![0; group.program.inputs]);
             co.fill(layout, &inputs, data);
         }
     }
@@ -1741,7 +1781,7 @@ impl ShoutPos for SelfShoutCo {
 }
 
 /// The coprocessors of one circuit instance: its word system, one multiplier per shape of
-/// multiplication row it has, one shout per read table and one [`ArxCo`] per arx block.
+/// multiplication row it has, one shout per read table and one [`ArxCo`] per arx program.
 type InstanceCos<'a> = (WordAndCo<'a>, Vec<IntMulCo>, Vec<SelfShoutCo>, Vec<ArxCo<'a>>);
 
 fn layout_of(segments: &[(String, usize)]) -> Result<Layout, SlabCircuitError> {
@@ -1810,7 +1850,7 @@ pub struct SlabCircuitProof {
     pub and_proof: HiddenProof<WordAndProof>,
     pub mul_proofs: Vec<HiddenProof<IntMulProof>>,
     pub shout_proofs: Vec<HiddenProof<SelfShoutProof>>,
-    /// One per arx call block.
+    /// One per arx program (the circuit's arx blocks grouped by program, in order of first block).
     pub arx_proofs: Vec<HiddenProof<ArxProof>>,
     /// One per called coprocessor other than arx.
     pub call_proofs: Vec<CallProof>,
