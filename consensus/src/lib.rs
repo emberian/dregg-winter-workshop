@@ -10,19 +10,21 @@ use sha3::Keccak256;
 
 #[cfg(unix)]
 pub mod anvil;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(any(not(target_arch = "wasm32"), feature = "browser-finality"))]
 pub mod bank;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(any(not(target_arch = "wasm32"), feature = "browser-finality"))]
 pub mod delta;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(any(not(target_arch = "wasm32"), feature = "browser-finality"))]
 mod decision;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(any(not(target_arch = "wasm32"), feature = "browser-finality"))]
 pub mod deployment;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(any(not(target_arch = "wasm32"), feature = "browser-finality"))]
 #[path = "bin/eth_replay/mod.rs"]
 pub mod ethereum;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(any(not(target_arch = "wasm32"), feature = "browser-finality"))]
 pub mod footer;
+#[cfg(any(not(target_arch = "wasm32"), feature = "browser-finality"))]
+pub mod paid;
 pub mod query;
 
 type Hash = [u8; 32];

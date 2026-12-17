@@ -6,7 +6,7 @@
 mod bls;
 mod lean;
 mod rlp;
-use blst::min_pk::PublicKey;
+use bls::Key;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use sha3::Keccak256;
@@ -14,6 +14,7 @@ type Check<T> = Result<T, &'static str>;
 type Word = [u8; 32];
 const ANCHOR: u64 = 15867904;
 const OBSERVED: u64 = 15879380;
+#[cfg(not(target_arch = "wasm32"))]
 const PERIOD: u64 = 8192;
 pub const UPDATE_LIMIT: usize = 192 * 1024;
 const CHECKPOINT: &str = "173df03aed0a96410ca4008cfd5b571d7ec951c0fe5ebbf6bd1fc63f8e0b4e44";
@@ -97,7 +98,7 @@ fn branch(mut leaf: Word, path: &Value, mut index: u64, root: Word) -> Check<()>
 fn keyroot(k: &[u8]) -> Word {
     pair(padded(&k[..32]), padded(&k[32..]))
 }
-fn committee(d: &Value, state: Word, name: &str, index: u64) -> Check<Vec<PublicKey>> {
+fn committee(d: &Value, state: Word, name: &str, index: u64) -> Check<Vec<Key>> {
     let c = &d[name];
     let values = array(&c["pubkeys"])?;
     require(values.len() == 512, "committee size")?;
@@ -110,13 +111,7 @@ fn committee(d: &Value, state: Word, name: &str, index: u64) -> Check<Vec<Public
         keyroot(&bytes(&c["aggregate_pubkey"], 48)?),
     );
     branch(root, &d[format!("{name}_branch")], index, state)?;
-    raw.iter()
-        .map(|b| {
-            let k = PublicKey::from_bytes(b).map_err(|_| "public key")?;
-            k.validate().map_err(|_| "public key subgroup")?;
-            Ok(k)
-        })
-        .collect()
+    bls::decode(&raw)
 }
 fn uint256(v: &Value) -> Check<Word> {
     let s = v.as_str().ok_or("uint256 string")?;
@@ -201,7 +196,7 @@ pub fn historical_mainnet() -> Anchor {
     }
 }
 
-fn bootstrap(w: &Value, pin: Anchor) -> Check<Vec<PublicKey>> {
+fn bootstrap(w: &Value, pin: Anchor) -> Check<Vec<Key>> {
     let d = fulu(w)?;
     let h = &d["header"];
     require(header(h)? == pin.beacon, "anchor")?;
@@ -216,13 +211,13 @@ fn bootstrap(w: &Value, pin: Anchor) -> Check<Vec<PublicKey>> {
 struct Advance<'a> {
     slot: u64,
     execution: &'a Value,
-    next: Option<Vec<PublicKey>>,
+    next: Option<Vec<Key>>,
     participants: usize,
 }
 fn advance<'a>(
     w: &'a Value,
     previous: u64,
-    keys: &[PublicKey],
+    keys: &[Key],
     stage: u8,
     pin: Anchor,
 ) -> Check<Advance<'a>> {
@@ -302,6 +297,7 @@ fn advance<'a>(
 /// payload and aggregate signature. An attested execution hash is insufficient.
 #[derive(Debug)]
 pub struct Finalized {
+    pub participants: usize,
     pub slot: u64,
     pub beacon: Word,
     pub block: Word,
@@ -333,6 +329,7 @@ pub fn finalized(pin: Anchor, evidence: &[u8]) -> Check<Finalized> {
     Ok(Finalized {
         slot: last.slot,
         beacon: header(&d["finality"]["data"]["finalized_header"])?,
+        participants: last.participants,
         block: word(&last.execution["block_hash"])?,
     })
 }
@@ -381,7 +378,12 @@ fn open(root: &[u8], p: &Value) -> Check<Vec<u8>> {
             .to_vec(),
     )
 }
-fn transfer(fields: &[Vec<u8>], d: &Value) -> Check<u64> {
+struct Transfer {
+    value: u64,
+    recipient: [u8; 20],
+    transaction: Word,
+}
+fn transfer(fields: &[Vec<u8>], d: &Value) -> Check<Transfer> {
     let tx = open(&fields[4], &d["transaction"])?;
     let receipt = open(&fields[5], &d["receipt"])?;
     require(
@@ -395,15 +397,76 @@ fn transfer(fields: &[Vec<u8>], d: &Value) -> Check<u64> {
     )?;
     let status = rlp::Item::parse(&receipt[1..])?.fields::<4>()?;
     require(status[0].bytes()? == [1], "execution status")?;
-    be_u64(body[6].bytes()?)
+    Ok(Transfer {
+        value: be_u64(body[6].bytes()?)?,
+        recipient: body[5].bytes()?.try_into().map_err(|_| "recipient")?,
+        transaction: keccak(&tx),
+    })
 }
+#[cfg(not(target_arch = "wasm32"))]
 fn replay(d: &Value) -> Check<String> {
     let (first, last) = checked(historical_mainnet(), d)?;
     let first = first.ok_or("handoff")?;
     let p = parent(last.execution, &d["headers"])?;
-    let value = transfer(&p, d)?;
+    let value = transfer(&p, d)?.value;
     Ok(format!("Finalized beacon slots {} ({}/512), {} ({}/512)\nFinalized EL {} {}\nEL {} index 2, success, {} wei",first.slot,first.participants,last.slot,last.participants,number(&last.execution["block_number"])?,last.execution["block_hash"].as_str().ok_or("block hash")?,be_u64(&p[8])?,value))
 }
+
+/// Verify an uploaded historical capture under the receiver-owned mainnet
+/// checkpoint, including both updates, execution ancestry and the pinned
+/// transaction/receipt openings. The fixture supplies evidence, not trust roots.
+/// Amounts are decimal strings to avoid JavaScript integer precision loss.
+/// All output hashes and addresses are lowercase hex without a prefix.
+pub fn browser(evidence: &[u8]) -> Result<Value, String> {
+    require(evidence.len() <= UPDATE_LIMIT, "update budget")?;
+    let d: Value = serde_json::from_slice(evidence).map_err(|_| "update JSON")?;
+    let pin = historical_mainnet();
+    let (first, last) = checked(pin, &d)?;
+    let first = first.ok_or("handoff")?;
+    let parent_fields = parent(last.execution, &d["headers"])?;
+    let transfer = transfer(&parent_fields, &d)?;
+    let parent_raw = hex(d["headers"][1].as_str().ok_or("header hex")?)?;
+    let update_details = |wrapper: &Value, update: &Advance<'_>| -> Check<Value> {
+        let data = &wrapper["data"];
+        let attested = number(&data["attested_header"]["beacon"]["slot"])?;
+        Ok(serde_json::json!({
+            "finalizedSlot": update.slot,
+            "beaconRoot": hex::encode(header(&data["finalized_header"])?),
+            "attestedSlot": attested,
+            "signatureSlot": number(&data["signature_slot"])?,
+            "attestationGap": attested.checked_sub(update.slot).ok_or("slots")?,
+            "participants": update.participants,
+            "memberCount": 512
+        }))
+    };
+    Ok(serde_json::json!({
+        "profile": "historical-mainnet-fulu",
+        "checkpoint": {
+            "slot": pin.slot,
+            "beaconRoot": hex::encode(pin.beacon),
+            "observedSlot": pin.observed
+        },
+        "updates": [
+            update_details(&d["update"], &first)?,
+            update_details(&d["finality"], &last)?
+        ],
+        "execution": {
+            "blockNumber": number(&last.execution["block_number"])?,
+            "blockHash": hex::encode(word(&last.execution["block_hash"])?)
+        },
+        "transfer": {
+            "blockNumber": be_u64(&parent_fields[8])?,
+            "blockHash": hex::encode(keccak(&parent_raw)),
+            "transactionHash": hex::encode(transfer.transaction),
+            "index": 2,
+            "status": 1,
+            "valueWei": transfer.value.to_string(),
+            "recipient": hex::encode(transfer.recipient)
+        }
+    }))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn controls(d: &Value) -> Check<()> {
     let zero = Value::String(format!("0x{}", "00".repeat(32)));
     let edits: [(&str, &str); 8] = [
@@ -468,6 +531,7 @@ fn controls(d: &Value) -> Check<()> {
     }
     Ok(())
 }
+#[cfg(not(target_arch = "wasm32"))]
 pub fn run() -> Result<(), String> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     if args == ["--bls"] {
@@ -485,7 +549,7 @@ pub fn run() -> Result<(), String> {
     }
     Ok(())
 }
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
     fn fixture() -> Value {

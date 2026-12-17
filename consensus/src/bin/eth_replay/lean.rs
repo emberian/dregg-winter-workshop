@@ -1,5 +1,5 @@
-//! Native cryptographic observations projected into the compiled Lean decision.
-//! This module does not duplicate its scalar acceptance predicate. Failed native
+//! Cryptographic observations projected into the compiled Lean decision.
+//! This module does not duplicate its scalar acceptance predicate. Failed host
 //! checks remain available for diagnostics; only Lean success authorizes advance.
 use super::{Anchor, Check};
 
