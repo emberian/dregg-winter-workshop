@@ -44,12 +44,14 @@ theorem admissionKeys_distinct {tx : Svm.Txn} {bank : Svm.Bank} {keys : Array Sv
 
 /-- **An admitted transaction's accounts are the bank's.** Its key list
     passed `admissionKeys`, its accounts before are the bank's at those keys
-    (an absent account read as empty), and it has one writable flag per key. -/
+    (an absent account read as empty), it has one writable flag per key, and
+    its compute budget is the one its instructions request. -/
 theorem admitTxn_ok {bank : Svm.Bank} {tx : Svm.Txn} {a : Svm.Admitted}
     (h : Svm.admitTxn bank tx = .ok a) :
     tx.admissionKeys bank = .ok a.keys ∧
       a.before = a.keys.map (fun k => (bank.account k).getD Svm.emptyAccount) ∧
-      a.writable = (Array.range a.keys.size).map (tx.isWritable a.keys) := by
+      a.writable = (Array.range a.keys.size).map (tx.isWritable a.keys) ∧
+      (tx.readBudget >>= fun p => p.resolve tx) = .ok a.budget := by
   unfold Svm.admitTxn at h
   by_cases hv : (tx.format.isV1 && !bank.features.active .enable_tx_v1) = true
   · simp [hv, bind, Except.bind, throw, throwThe, MonadExceptOf.throw] at h
@@ -76,6 +78,6 @@ theorem admitTxn_ok {bank : Svm.Bank} {tx : Svm.Txn} {a : Svm.Admitted}
             | ok nonce =>
               simp only [ha] at h
               cases h
-              exact ⟨rfl, rfl, rfl⟩
+              exact ⟨rfl, rfl, rfl, hd⟩
 
 end SolanaLift.Refine
