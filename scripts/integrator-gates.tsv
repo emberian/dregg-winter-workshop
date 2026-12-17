@@ -272,3 +272,4 @@ solana-lift-checked	panzk-zkvm	test:cycle_spl_transfer_checked	-	-	heavy	DSIG_TH
 evmlift-data	path:consensus/ethcap	test:recording	-	committed_recordings_verify_offline	light	-	-
 evmlift-data	path:consensus/ethcap	lib	-	trie::tests::	light	-	-
 solcap	path:consensus/solcap	bin:solcap	-	block::tests::	light	-	-
+sp-comb	dsig-sheetpan	lib	-	work::tests::join_of	light	-	-

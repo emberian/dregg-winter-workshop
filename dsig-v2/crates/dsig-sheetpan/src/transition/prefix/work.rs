@@ -33,6 +33,13 @@
 //! application only. `PanZk.Zkvm.CycleLanes.step_iff` states this relation.
 //! A receiver's work is independent of `copies`.
 //!
+//! A Join program repeated `k` times joins `k + 1` children in one node by
+//! a left comb: application 0 joins children 0 and 1, application `l + 1`
+//! joins the state and digest application `l` ends in (its left input,
+//! through the same shifted rows) with child `l + 2`, and the statement is
+//! the last application's (`PanZk.Zkvm.CycleWork.comb_sound`, the
+//! `CycleSound.Comb` of the children's frames).
+//!
 //! The rows, links, Keccak instances and statement positions of the Base,
 //! Step and Join keys are the Lean templates `Dsig.Sheetpan.Work.template`
 //! and `Dsig.Sheetpan.Work.Base.template` (`descriptors/work.spg`,
@@ -328,9 +335,11 @@ impl Program {
     }
 
     /// Apply this program `copies` times in one step. Application `l + 1`
-    /// starts from the state application `l` ends in. The statement keeps
-    /// its shape: the final state, the words the last application
-    /// publishes, and the digest extended once per application.
+    /// starts from the state application `l` ends in (for a Join program,
+    /// its left state; its right state is child `l + 2`'s). The statement
+    /// keeps its shape: the final state, the words the last application
+    /// publishes, and the digest extended once per application. A Join
+    /// program repeated `k` times is the Join of `k + 1` children.
     pub fn repeated(mut self, copies: usize) -> Result<Self, StepError> {
         if copies == 0 || self.copies != 1 {
             return Err(StepError::BadStatement("invalid copy count"));
@@ -484,14 +493,33 @@ impl Program {
         self.ports.public.iter().map(|&i| w[i]).collect()
     }
 
+    /// Children of a node of this program: one for a Step program, and
+    /// for a Join program one more than its applications.
+    pub fn children(&self) -> usize {
+        if self.joins() {
+            self.copies + 1
+        } else {
+            1
+        }
+    }
+
     /// Evaluate the registered relation on a complete witness. A prover
     /// uses this before spending a proof. Receivers never rely on it.
+    /// `old` is the children's states in order: one state for a Step
+    /// program, [`Self::children`] states for a Join program.
     pub fn check(&self, old: &[u64], witness: &[u64]) -> Result<(), StepError> {
+        let s = self.ports.state_out.len();
         if witness.len() != self.witness_words() {
             return Err(StepError::BadStatement("cycle witness length"));
         }
-        let mut state = old.to_vec();
+        if old.len() != self.children() * s {
+            return Err(StepError::BadStatement("cycle children's states length"));
+        }
+        let mut state = old[..self.ports.state_in.len()].to_vec();
         for copy in 0..self.copies {
+            if copy > 0 && self.joins() {
+                state.extend_from_slice(&old[(copy + 1) * s..(copy + 2) * s]);
+            }
             let w = self.trace(witness, copy);
             if self.ports.state_in.iter().map(|&i| w[i]).ne(state.iter().copied()) {
                 return Err(StepError::BadStatement("witness does not start at the old state"));
@@ -514,16 +542,17 @@ impl Program {
 
     /// `Dsig.Sheetpan.Work.Reg.params` of this program in a Step key, or
     /// with `join` a Join key, whose children's work words start at
-    /// statement word `at`. The test `params_are_lean_reg_params` checks
-    /// it against the words a Lean `#guard` computes for the same
-    /// registration (`PanZk.Zkvm.CycleWork.journalParams`).
-    fn params(&self, join: bool, at: usize, rows: Rows, tree_vars: usize) -> Vec<u64> {
+    /// statement word `at`, in a work segment of `work_vars` variables.
+    /// The test `params_are_lean_reg_params` checks it against the words a
+    /// Lean `#guard` computes for the same registration
+    /// (`PanZk.Zkvm.CycleWork.journalParams`).
+    fn params(&self, join: bool, at: usize, rows: Rows, tree_vars: usize, work_vars: usize) -> Vec<u64> {
         let sys = &self.system;
         let p = &self.ports;
         let header = [
             self.copies,
             self.word_vars,
-            self.vars - 6 - self.word_vars,
+            work_vars - 6 - self.word_vars,
             usize::from(join),
             at,
             rows.base,
@@ -564,12 +593,12 @@ impl Program {
     /// `Dsig.Sheetpan.Blocks.Reg.params` of this program's uniform blocks.
     /// The test `program_blocks` checks it against the words a Lean `#guard`
     /// computes from the same block (`Dsig.Compiler.SlabProgramBlocks`).
-    fn block_params(&self) -> Vec<u64> {
+    fn block_params(&self, work_vars: usize) -> Vec<u64> {
         let blocks = &self.system.blocks;
         let header = [
             self.copies,
             self.word_vars,
-            self.vars - 6 - self.word_vars,
+            work_vars - 6 - self.word_vars,
             blocks.len(),
         ];
         let mut lists = vec![];
@@ -604,12 +633,18 @@ impl Program {
         self.copies * (self.digest_blocks() + self.port_blocks())
     }
 
-    fn segment(&self, layout: &Layout, name: &str) -> Result<SegId, String> {
+    // The work segment `name` and its variables: at least this program's,
+    // so that a key of fewer applications installs into a segment a
+    // registration sizes for its widest program of the same rows (one Join
+    // program at two arities). The regions span the whole segment; rows
+    // are active on the first `copies` lanes.
+    fn segment(&self, layout: &Layout, name: &str) -> Result<(SegId, usize), String> {
         let seg = layout.id(name).ok_or("missing work segment")?;
-        if layout.segment(seg).vars != self.vars {
+        let vars = layout.segment(seg).vars;
+        if vars < self.vars {
             return Err("work segment width".into());
         }
-        Ok(seg)
+        Ok((seg, vars))
     }
 }
 
@@ -718,7 +753,7 @@ pub(super) fn base(
     spec: &mut UnifiedStepSpec,
     public: &mut Vec<u64>,
 ) -> Result<(), String> {
-    let seg = program.segment(layout, "work")?;
+    let (seg, vars) = program.segment(layout, "work")?;
     let p = &program.ports;
     let s = p.state_out.len();
     if s == 0 {
@@ -758,7 +793,7 @@ pub(super) fn base(
             program.system.word_count,
             program.pad,
             at,
-            program.vars - 6,
+            vars - 6,
             rows.instances,
             first,
             layout.segment(tree).vars - 11,
@@ -800,14 +835,18 @@ pub(super) fn step(
     )
 }
 
-/// Join key: run the join program from the two children's states, the
-/// left child's then the right child's, and publish the joined state, the
-/// Join's public words and the digest of the two children's digests with
-/// them. Both children's statements hold their work words at `at`.
+/// Join key: join the children by a left comb of the join program, one
+/// application per child after the first ([`Program::repeated`] with
+/// `children.len() - 1` copies): application 0 runs from child 0's state
+/// then child 1's, application `l + 1` from the state application `l` ends
+/// in then child `l + 2`'s. Publish the last application's state and
+/// public words and the digest chained once per application, each time
+/// over the next child's digest. Every child's statement holds its work
+/// words at `at`.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn join(
     layout: &Layout,
-    children: [(SegId, &[u64]); 2],
+    children: &[(SegId, &[u64])],
     program: &Program,
     witness: Option<&[u64]>,
     rows: Rows,
@@ -816,15 +855,16 @@ pub(super) fn join(
     spec: &mut UnifiedStepSpec,
     public: &mut [u64],
 ) -> Result<(), String> {
-    if program.copies != 1 {
-        return Err("a join program runs once".into());
+    if !program.joins() || children.len() != program.children() {
+        return Err("a join program applies once per child after the first".into());
     }
     apply(
-        layout, "join", &children, program, witness, rows, at, words, spec, public,
+        layout, "join", children, program, witness, rows, at, words, spec, public,
     )
 }
 
-// One child is a Step and two are a Join: write the traces, then install
+// A Step program has one child and a Join program one more than its
+// applications: write the traces, then install
 // `Dsig.Sheetpan.Work.template`, and `Dsig.Sheetpan.Blocks.template` for a
 // program with blocks.
 #[allow(clippy::too_many_arguments)]
@@ -840,13 +880,13 @@ fn apply(
     spec: &mut UnifiedStepSpec,
     public: &mut [u64],
 ) -> Result<(), String> {
-    let seg = program.segment(layout, name)?;
+    let (seg, vars) = program.segment(layout, name)?;
     let range = layout.word_range(seg);
     let p = &program.ports;
     let s = p.state_out.len();
     let m = p.public.len() + program.pad;
-    let join = children.len() == 2;
-    if p.state_in.len() != children.len() * s
+    let join = program.joins();
+    if children.len() != program.children()
         || children
             .iter()
             .any(|(_, pins)| at + s + m + 4 > pins.len() || pins.len() != public.len())
@@ -873,13 +913,13 @@ fn apply(
     let tree = tree(layout, spec, rows, first)?;
     let mut segs = vec![seg, tree];
     segs.extend(children.iter().map(|&(child, _)| child));
-    let params = program.params(join, at, rows, layout.segment(tree).vars);
+    let params = program.params(join, at, rows, layout.segment(tree).vars, vars);
     Template::decode(WORK)?
         .piece(&params)?
         .install(layout, &segs, words, spec)?;
     if !program.system.blocks.is_empty() {
         Template::decode(BLOCKS)?
-            .piece(&program.block_params())?
+            .piece(&program.block_params(vars))?
             .install(layout, &[seg], words, spec)?;
     }
     read_back(spec, words, at, s + m + 4, public);
@@ -1016,7 +1056,7 @@ mod tests {
             base: 100,
             instances: 128,
         };
-        assert_eq!(program.params(false, 5, rows, 14), JOURNAL_PARAMS);
+        assert_eq!(program.params(false, 5, rows, 14, program.vars()), JOURNAL_PARAMS);
     }
 
     // PanZk.Zkvm.CycleJournal: the head is the port's hash of the head and
@@ -1410,7 +1450,7 @@ mod tests {
     fn program_blocks() {
         let (sys, ports) = blocked_system();
         let program = Program::new(sys, ports, &[]).unwrap().repeated(2).unwrap();
-        assert_eq!(program.block_params(), BLOCK_PARAMS);
+        assert_eq!(program.block_params(program.vars()), BLOCK_PARAMS);
         let c = program.capacity();
         assert_eq!((c.words, c.rows, c.terms), (28, 6, 15));
         let old = [3, 1, 4, 1];
@@ -1494,6 +1534,197 @@ mod tests {
             Program::new(sys, ports, &[]),
             Err(StepError::BadStatement("uniform block wider than an application"))
         ));
+    }
+
+    // A Join program over four-word states: the joined state is the left
+    // state XOR the right state, its first word also XOR the public word.
+    fn xor_join() -> Program {
+        use dsig_slab::word_ops::WordLin;
+        let mut sys = WordSystem::new(13);
+        for i in 0..4 {
+            let mut c = WordLin::word(8 + i)
+                .xor_with(&WordLin::word(i))
+                .xor_with(&WordLin::word(4 + i));
+            if i == 0 {
+                c = c.xor_with(&WordLin::word(12));
+            }
+            sys.push_lin(&WordLin::zero(), &WordLin::zero(), &c);
+        }
+        let ports = Ports {
+            state_in: (0..8).collect(),
+            state_out: (8..12).collect(),
+            public: vec![12],
+            fixed: vec![],
+        };
+        Program::new(sys, ports, &[]).unwrap()
+    }
+
+    fn xor_join_trace(left: [u64; 4], right: [u64; 4], m: u64) -> Vec<u64> {
+        let mut w = left.to_vec();
+        w.extend(right);
+        w.extend((0..4).map(|i| left[i] ^ right[i] ^ if i == 0 { m } else { 0 }));
+        w.push(m);
+        w
+    }
+
+    // The comb of `kids` (state, digest) under one public word per
+    // application: the witness, the final state and the final digest.
+    fn xor_comb(kids: &[([u64; 4], Digest)], messages: &[u64]) -> (Vec<u64>, [u64; 4], Digest) {
+        let one = xor_join();
+        let (mut state, mut digest, mut witness) = (kids[0].0, kids[0].1, vec![]);
+        for (l, &m) in messages.iter().enumerate() {
+            let (right, d) = kids[l + 1];
+            let w = xor_join_trace(state, right, m);
+            state = one.state_of(&w).try_into().unwrap();
+            digest = one.join_digest(digest, d, &[m], &state).unwrap();
+            witness.extend(w);
+        }
+        (witness, state, digest)
+    }
+
+    // A Join node over stand-in child statements laid out as `assemble`
+    // lays out a Step's child, the statement at child 0's pins.
+    fn assemble_join(program: &Program, kids: &[([u64; 4], Digest)], witness: &[u64]) -> Fixture {
+        let names: Vec<String> = (0..kids.len()).map(|i| format!("main{i}")).collect();
+        let mut segments = vec![("tree", 25)];
+        segments.extend(names.iter().map(|n| (n.as_str(), uni::SEGMENT_VARS)));
+        segments.push(("join", program.vars()));
+        let layout = Layout::new(&segments).unwrap();
+        let mut words = vec![0; layout.words()];
+        let mut spec = empty();
+        let mut pins = vec![];
+        for (i, (state, digest)) in kids.iter().enumerate() {
+            let mut p = vec![7, 8, 9];
+            p.extend_from_slice(state);
+            p.extend(vec![0; program.public_words()]);
+            p.extend(digest);
+            let start = layout.word_range(layout.id(&names[i]).unwrap()).start;
+            for (j, &v) in p.iter().enumerate() {
+                words[start + uni::compact_pin_word(j)] = v;
+                if i == 0 {
+                    spec.dynamic_positions.push(start + uni::compact_pin_word(j));
+                }
+            }
+            pins.push(p);
+        }
+        let mut public = pins[0].clone();
+        let children: Vec<(SegId, &[u64])> = names
+            .iter()
+            .zip(&pins)
+            .map(|(n, p)| (layout.id(n).unwrap(), &p[..]))
+            .collect();
+        join(
+            &layout,
+            &children,
+            program,
+            Some(witness),
+            Rows {
+                instances: 8192,
+                base: super::super::super::wrap::COMPACT_TREE_BASE,
+            },
+            3,
+            &mut words,
+            &mut spec,
+            &mut public,
+        )
+        .unwrap();
+        spec.validate(&layout).unwrap();
+        Fixture {
+            layout,
+            spec,
+            words,
+            public,
+        }
+    }
+
+    const KIDS: [([u64; 4], Digest); 4] = [
+        ([1, 2, 3, 4], [11, 12, 13, 14]),
+        ([5, 6, 7, 8], [21, 22, 23, 24]),
+        ([9, 10, 11, 12], [31, 32, 33, 34]),
+        ([13, 14, 15, 16], [41, 42, 43, 44]),
+    ];
+
+    // Four children in one node: three applications of the join program,
+    // each from the state the one before ends in and the next child's
+    // (`PanZk.Zkvm.CycleWork.comb_sound`). The statement is the one three
+    // binary Joins down the left spine reach.
+    #[test]
+    fn join_of_four_children_is_a_left_comb() {
+        let program = xor_join().repeated(3).unwrap();
+        assert_eq!(program.children(), 4);
+        assert_eq!(program.statement_words(), xor_join().statement_words());
+        let (witness, state, digest) = xor_comb(&KIDS, &[0xa, 0xb, 0xc]);
+        let old: Vec<u64> = KIDS.iter().flat_map(|k| k.0).collect();
+        program.check(&old, &witness).unwrap();
+        assert!(program.check(&old[..12], &witness).is_err());
+        let mut f = assemble_join(&program, &KIDS, &witness);
+        check(&f).unwrap();
+        assert_eq!(&f.public[3..7], &state);
+        assert_eq!(f.public[7], 0xc);
+        assert_eq!(&f.public[8..], &digest);
+
+        // One registration for every witness.
+        let key = f.spec.spec_digest();
+        let (other, _, _) = xor_comb(&KIDS, &[1, 2, 3]);
+        let g = assemble_join(&program, &KIDS, &other);
+        assert_eq!(g.spec.spec_digest(), key);
+        check(&g).unwrap();
+        // A lane whose right state is not its child's: the lane and every
+        // lane after it are correct applications from the states they read.
+        for copy in 1..3 {
+            let mut w = witness.clone();
+            for lane in copy..3 {
+                let at = lane * 13;
+                if lane == copy {
+                    w[at + 4] ^= 1;
+                } else {
+                    w[at] ^= 1;
+                }
+                w[at + 8] ^= 1;
+            }
+            assert!(program.check(&old, &w).is_err());
+            let g = assemble_join(&program, &KIDS, &w);
+            assert_eq!(g.spec.spec_digest(), key);
+            assert!(check(&g).is_err(), "lane {copy} detached from child {}", copy + 1);
+        }
+
+        for i in 3..f.public.len() {
+            f.public[i] ^= 1;
+            assert!(check(&f).is_err(), "public word {i}");
+            f.public[i] ^= 1;
+        }
+        // Every child's state and digest pins are read.
+        for n in 0..4 {
+            let main = f.layout.word_range(f.layout.id(&format!("main{n}")).unwrap()).start;
+            for i in (3..7).chain(8..12) {
+                f.words[main + uni::compact_pin_word(i)] ^= 1;
+                assert!(check(&f).is_err(), "child {n} pin {i}");
+                f.words[main + uni::compact_pin_word(i)] ^= 1;
+            }
+        }
+        check(&f).unwrap();
+    }
+
+    // Two children are one application, the binary Join.
+    #[test]
+    fn join_of_two_children_is_one_application() {
+        let program = xor_join();
+        assert_eq!(program.children(), 2);
+        let (witness, state, digest) = xor_comb(&KIDS[..2], &[0xa]);
+        assert_eq!(
+            digest,
+            program.join_digest(KIDS[0].1, KIDS[1].1, &[0xa], &state).unwrap()
+        );
+        let f = assemble_join(&program, &KIDS[..2], &witness);
+        check(&f).unwrap();
+        assert_eq!(&f.public[3..7], &state);
+        assert_eq!(&f.public[8..], &digest);
+        assert_ne!(
+            f.spec.spec_digest(),
+            assemble_join(&xor_join().repeated(3).unwrap(), &KIDS, &xor_comb(&KIDS, &[0xa, 0xb, 0xc]).0)
+                .spec
+                .spec_digest()
+        );
     }
 
     #[test]

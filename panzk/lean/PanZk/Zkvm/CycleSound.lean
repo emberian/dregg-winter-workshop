@@ -846,11 +846,12 @@ variable {A : Type}
       proof-dependent equations, each on its own tape (`placed`).
       Discharged by: the same parties as `step` for each child's link, the
       size and kind gate and the child verifiers, `line_gate.rs` lowering
-      `LineFold.Rows` for every link and merge, and for `Comb` the join
-      rows of the work template applied `n - 1` times in one node
-      (`Dsig.Sheetpan.Work`), not yet lowered for more than one
-      application; for one application, `CycleWork.join_sound` (`J` of the
-      left state followed by the right, `G := joinDigest`).
+      `LineFold.Rows` for every link and merge, and for `Comb`
+      `CycleWork.comb_sound`: a table satisfying the Join work template
+      (`Dsig.Sheetpan.Work`) at `n - 1` copies joins the children's pinned
+      frames into the statement by `Comb` of `J` (the registered relation
+      of the left state followed by the right) and `G := joinDigest`;
+      `CycleWork.join_sound` is its case of two children.
     * `shared`: an accepted shared-opening Join shell exposes the same as
       `join` for `k.fan .shared` children, except that their equations hold
       only together, as `pooled`: no child has an opening of its own.

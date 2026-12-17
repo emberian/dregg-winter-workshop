@@ -21,11 +21,15 @@ domain byte `0x1f`. Through `CycleLanes.step_iff` this is `copies`
 applications of the registered relation, which with one copy is the
 `R`/`H` part of `CycleSound.Residual.step`.
 
-`join_sound`: the same for the Join template: the joined relation of the
-two children's states (`R` with the left state followed by the right) and
-`G`, the block chain from the left digest over the right digest, the
-published words and the new state, with domain byte `0x1e`. This is the
-`J`/`G` part of `CycleSound.Residual.join`.
+`comb_sound`: a table satisfying the Join template at `k` copies joins
+its `k + 1` children's pinned frames into the statement's frame by the
+left comb `CycleSound.Comb J G` of the joined relation (`J`: the
+registered relation from the left state followed by the right) and `G`,
+the block chain from the left digest over the right digest, the published
+words and the new state, with domain byte `0x1e`: application `i` is lane
+`i`, joining the result of application `i - 1` (child 0 for `i = 0`) with
+child `i + 1`. This is the `Comb` conjunct of `CycleSound.Residual.join`
+and `.shared`. `join_sound` is its one-copy case, two children.
 
 `base_sound`: a table satisfying the Base template publishes the start its
 leaf states (the registered constant or any state), zero words, and the leaf digest `leafDigest perm` of the
@@ -423,24 +427,201 @@ theorem step_one (perm : List UInt64 → List UInt64) (c : WordCircuit) (p : Por
 theorem ofHash_pin (w : Seg) (pw pos s own pad : Nat) :
     ofHash (pinFrame w pw pos s own pad).digest = (List.range 4).map fun i => w (pinAt pw (pos + s + own + pad + i)) := rfl
 
-/-- **A Join key applies the registered relation to the two children's
-    states.** For every circuit `c` without multiply rows, ports `p` whose
+/-- **A left comb from its applications.** Frames `kid 0, …, kid k` are
+    joined into `f` by a comb of `J`/`G` when application `i < k` joins
+    `left i` with `kid (i + 1)` into `out i`, where `left 0` is `kid 0`
+    and `left (i + 1)` the result `out i` of the application before, and
+    the last result `out (k - 1)` is `f`. -/
+theorem comb_of_apps {J : List Word → List Word → List Word → List Word → Prop} {G : Combine}
+    (k : Nat) (kid out left : Nat → Frame) (f : Frame)
+    (hl0 : left 0 = kid 0) (hls : ∀ i, left (i + 1) = out i)
+    (app : ∀ i < k,
+      J (left i).state (kid (i + 1)).state (out i).pub (out i).state ∧
+      G (left i).digest (kid (i + 1)).digest (out i).pub (out i).state = (out i).digest)
+    (hf : out (k - 1) = f) (hk : 0 < k) :
+    Comb J G ((List.range (k + 1)).map kid) f := by
+  have step : ∀ m i, 0 < m → i + m = k → Comb J G (left i :: (List.range' (i + 1) m).map kid) f := by
+    intro m
+    induction m with
+    | zero => intro _ h; exact absurd h (by omega)
+    | succ m ih =>
+      intro i _ him
+      obtain ⟨hj, hg⟩ := app i (by omega)
+      rw [List.range'_succ, List.map_cons]
+      cases m with
+      | zero =>
+        have e : out i = f := by rw [← hf]; congr 1; omega
+        rw [e] at hj hg
+        simp only [List.range'_zero, List.map_nil]
+        exact .last hj hg
+      | succ m =>
+        have tail := ih (i + 1) (by omega) (by omega)
+        rw [hls i] at tail
+        exact .next hj hg tail
+  have h := step k 0 hk (by omega)
+  rw [hl0] at h
+  rw [List.range_eq_range', List.range'_succ, List.map_cons]
+  exact h
+
+/-- **A Join key joins its children by a left comb of the registered
+    relation.** For every circuit `c` without multiply rows, ports `p` whose
     state-in words are two states (`2 s`, at least one word each), hash
-    ports of at most seventeen output words, one copy, every permutation `perm` and every table whose word
-    rows, links, Keccak instances and statement words satisfy `Work.template`
-    at `reg c p hs true y`: the registered relation (with hash ports `h :=
-    portHash perm`) holds from the left child's pinned state followed by the
-    right child's to the statement's published words and state, and the
-    statement's digest is `joinDigest perm` of the two pinned digests, the
-    published words and the state. This is `J`/`G` of `CycleSound.Residual.join`
-    for `J := fun l r x t => Hashed.Relation h c p hs (l ++ r) x t`.
+    ports of at most seventeen output words, `k ≥ 1` copies, every
+    permutation `perm` and every table whose word rows, links, Keccak
+    instances and statement words satisfy `Work.template` at
+    `reg c p hs true y`: the `k + 1` children's pinned frames, in order,
+    are joined into the statement's frame by `CycleSound.Comb` of
+    `J := fun l r x t => Hashed.Relation (portHash perm) c p hs (l ++ r) x t`
+    (the registered relation, with hash ports, from a left state followed
+    by a right state) and `G := joinDigest perm`, and the statement's
+    padding words are zero. Application `i` is lane `i` of the work
+    segment. This is the `Comb J G (cs.map Child.frame) f` conjunct of
+    `CycleSound.Residual.join` and `.shared` for a Join key with `k + 1`
+    children, whose frames are the ones their pins hold.
 
     Hypotheses: `hmul`, `hs0`, `hlen`, `hports` are checked by
-    `Program::join_from_lean_wprg`/`Program::new`, `hk1` by `work::join`; `hW`
-    by `StructuredWordCo`, `hL` by `StructuredLinkCo`, `hX` by the statement
-    binding, `hP` by the Keccak coprocessor over the tree segment with
-    `perm := keccakP12`. `E` and `hE` are as in `step_sound_with`: rows the
-    key enforces through another template, holding on the lane. -/
+    `Program::join_from_lean_wprg`/`Program::new`, `hk` by
+    `Program::repeated` (`work::join` checks that `copies` is the number of
+    children less one); `hW` by `StructuredWordCo`, `hL` by
+    `StructuredLinkCo`, `hX` by the statement binding, `hP` by the Keccak
+    coprocessor over the tree segment with `perm := keccakP12`. `E` and
+    `hE` are as in `step_sound_with`: rows the key enforces through another
+    template, holding on every lane. -/
+theorem comb_sound_with (perm : List UInt64 → List UInt64) (c : WordCircuit) (p : Ports)
+    (hs : List HashPort) (y : Layout) (seg : Nat → Seg) (x : Nat → UInt64)
+    (E : List WordAndRow)
+    (hE : ∀ l < y.copies, ∀ q ∈ E, q.Sat fun i => word (lane y.wordVars (seg 0) l i))
+    (hmul : c.mulRows = []) (hk : 0 < y.copies) (hs0 : 0 < p.stateOut.length)
+    (hlen : p.stateIn.length = 2 * p.stateOut.length)
+    (hports : ∀ q ∈ hs, q.output.length ≤ 17)
+    (hW : (template.piece (reg c p hs true y).params).WordsHold ops seg)
+    (hL : (template.piece (reg c p hs true y).params).Linked seg)
+    (hP : (template.piece (reg c p hs true y).params).Permuted perm seg)
+    (hX : (template.piece (reg c p hs true y).params).Published seg x) :
+    Comb (fun l r x t => Hashed.Relation (portHash perm) (withRows c E) p hs (l ++ r) x t) (joinDigest perm)
+      ((List.range (y.copies + 1)).map fun ch =>
+        pinFrame (seg (2 + ch)) y.pinWord y.pos p.stateOut.length p.pub.length y.pad)
+      (statementFrame x y.pos p.stateOut.length p.pub.length y.pad) ∧
+    ∀ j < y.pad, x (y.pos + p.stateOut.length + p.pub.length + j) = 0 := by
+  have M := apply_holds ops perm (reg c p hs true y) seg x ops_zero hk hs0
+    (by simp [reg, Work.Reg.s, hlen] <;> omega) hW hL hP hX
+  obtain ⟨Mrows, Mfixed, Mcarry, Mstate, Mdigest, Mhash, Mout, Mpub, Mpad, Mdig⟩ := M
+  let s := p.stateOut.length
+  have hsd : s = p.stateOut.length := rfl
+  -- The facts of `apply_holds` at this registration.
+  have hS : ∀ ch < 1 + y.copies, ∀ t < s,
+      lane y.wordVars (seg 0) (ch - 1) (p.stateIn.getD (min ch 1 * s + t) 0) =
+        seg (2 + ch) (pinAt y.pinWord (y.pos + t)) :=
+    fun ch hc t ht => Mstate ch (by simpa [reg, Work.Reg.children] using hc) t ht
+  have hC : ∀ l, l + 1 < y.copies → ∀ t < s,
+      lane y.wordVars (seg 0) (l + 1) (p.stateIn.getD t 0) = lane y.wordVars (seg 0) l (p.stateOut.getD t 0) :=
+    Mcarry
+  have hD : ∀ i < y.copies, entering (reg c p hs true y) seg (i + 1) =
+      digestChain perm 0x1e (entering (reg c p hs true y) seg i) (laneMessage (reg c p hs true y) seg i) :=
+    Mdigest
+  have hO : ∀ j < s, x (y.pos + j) = lane y.wordVars (seg 0) (y.copies - 1) (p.stateOut.getD j 0) := Mout
+  have hU : ∀ j < p.pub.length,
+      x (y.pos + s + j) = lane y.wordVars (seg 0) (y.copies - 1) (p.pub.getD j 0) := Mpub
+  have hG : ∀ i < 4, x (y.pos + s + p.pub.length + y.pad + i) =
+      (entering (reg c p hs true y) seg y.copies).getD i 0 := Mdig
+  let w : Nat → Nat → Word := fun l i => word (lane y.wordVars (seg 0) l i)
+  let kid : Nat → Frame := fun ch => pinFrame (seg (2 + ch)) y.pinWord y.pos s p.pub.length y.pad
+  let out : Nat → Frame := fun i =>
+    ⟨p.stateOut.map (w i), p.pub.map (w i), toHash (entering (reg c p hs true y) seg (i + 1))⟩
+  let left : Nat → Frame := fun i => Nat.casesOn (motive := fun _ => Frame) i (kid 0) fun i => out i
+  have hl0 : left 0 = kid 0 := rfl
+  have hls : ∀ i, left (i + 1) = out i := fun _ => rfl
+  refine ⟨comb_of_apps y.copies kid out left _ hl0 hls (fun i hi => ?_) ?_ hk, Mpad⟩
+  · -- application `i` is lane `i`
+    have hr : (kid (i + 1)).state.length = s := by simp [kid, pinFrame]
+    have hl : (left i).state.length = s := by
+      cases i with
+      | zero => rw [hl0]; simp [kid, pinFrame]
+      | succ i => rw [hls]; simp [out, s]
+    have hin : p.stateIn.map (w i) = (left i).state ++ (kid (i + 1)).state := by
+      apply List.ext_getElem (by simp [hl, hr, hlen, hsd]; omega)
+      intro t h0 h2
+      have h1 : t < p.stateIn.length := by simpa using h0
+      rw [List.getElem_map]
+      by_cases ht : t < s
+      · rw [List.getElem_append_left (by omega)]
+        cases i with
+        | zero =>
+          have := hS 0 (by omega) t ht
+          simp only [Nat.zero_sub, Nat.zero_min, Nat.zero_mul, Nat.zero_add, Nat.add_zero,
+            getD_of_lt h1] at this
+          simp only [hl0, kid, pinFrame, List.getElem_map, List.getElem_range]
+          exact congrArg word this
+        | succ i =>
+          have := hC i hi t ht
+          rw [getD_of_lt h1, getD_of_lt (show t < p.stateOut.length from ht)] at this
+          simp only [hls, out, List.getElem_map]
+          exact congrArg word this
+      · rw [List.getElem_append_right (by omega)]
+        have := hS (i + 1) (by omega) (t - s) (by omega)
+        simp only [Nat.add_sub_cancel, show min (i + 1) 1 = 1 by omega, Nat.one_mul,
+          show s + (t - s) = t by omega, getD_of_lt h1] at this
+        simp only [hl, kid, pinFrame, List.getElem_map, List.getElem_range]
+        exact congrArg word this
+    have hent : ofHash (left i).digest = entering (reg c p hs true y) seg i := by
+      cases i with
+      | zero => rw [hl0]; rfl
+      | succ i => rw [hls]; exact ofHash_toHash _ (entering_length _ seg (i + 1))
+    have hmsg : laneMessage (reg c p hs true y) seg i =
+        ofHash (kid (i + 1)).digest ++ ((out i).pub ++ (out i).state).map UInt64.ofBitVec := by
+      simp only [laneMessage, reg, out, ite_true, List.map_append, List.map_map, List.append_assoc]
+      rfl
+    refine ⟨⟨w i, hashed_withRows (hashed_lane perm c p hs true y seg hmul hports Mrows Mfixed Mhash i hi) E
+      (hE i hi), hin, rfl, rfl⟩, ?_⟩
+    show toHash (digestChain perm 0x1e (ofHash (left i).digest)
+      (ofHash (kid (i + 1)).digest ++ ((out i).pub ++ (out i).state).map UInt64.ofBitVec)) =
+        toHash (entering (reg c p hs true y) seg (i + 1))
+    rw [hent, ← hmsg, hD i hi]
+  · -- the last application's result is the statement's frame
+    show (⟨_, _, _⟩ : Frame) = ⟨_, _, _⟩
+    congr 1
+    · rw [← map_range_getD' (w (y.copies - 1)) p.stateOut]
+      apply List.map_congr_left
+      intro j hj
+      exact congrArg word (hO j (by simpa using hj)).symm
+    · rw [← map_range_getD' (w (y.copies - 1)) p.pub]
+      apply List.map_congr_left
+      intro j hj
+      exact congrArg word (hU j (by simpa using hj)).symm
+    · funext i
+      show toHash (entering (reg c p hs true y) seg (y.copies - 1 + 1)) i =
+        word (x (y.pos + s + p.pub.length + y.pad + i))
+      rw [show y.copies - 1 + 1 = y.copies by omega, hG i i.isLt]
+      rfl
+
+/-- `comb_sound_with` for a key that enforces the program's rows through
+    the work template alone. Hypotheses as there. -/
+theorem comb_sound (perm : List UInt64 → List UInt64) (c : WordCircuit) (p : Ports)
+    (hs : List HashPort) (y : Layout) (seg : Nat → Seg) (x : Nat → UInt64)
+    (hmul : c.mulRows = []) (hk : 0 < y.copies) (hs0 : 0 < p.stateOut.length)
+    (hlen : p.stateIn.length = 2 * p.stateOut.length)
+    (hports : ∀ q ∈ hs, q.output.length ≤ 17)
+    (hW : (template.piece (reg c p hs true y).params).WordsHold ops seg)
+    (hL : (template.piece (reg c p hs true y).params).Linked seg)
+    (hP : (template.piece (reg c p hs true y).params).Permuted perm seg)
+    (hX : (template.piece (reg c p hs true y).params).Published seg x) :
+    Comb (fun l r x t => Hashed.Relation (portHash perm) c p hs (l ++ r) x t) (joinDigest perm)
+      ((List.range (y.copies + 1)).map fun ch =>
+        pinFrame (seg (2 + ch)) y.pinWord y.pos p.stateOut.length p.pub.length y.pad)
+      (statementFrame x y.pos p.stateOut.length p.pub.length y.pad) ∧
+    ∀ j < y.pad, x (y.pos + p.stateOut.length + p.pub.length + j) = 0 := by
+  have h := comb_sound_with perm c p hs y seg x [] (fun _ _ _ hq => by cases hq) hmul hk hs0 hlen hports
+    hW hL hP hX
+  rwa [withRows_nil] at h
+
+/-- **One application: a Join key of two children.** `comb_sound_with` at
+    one copy, read by `Comb.pair_iff`: the registered relation (with hash
+    ports `h := portHash perm`) holds from the left child's pinned state
+    followed by the right child's to the statement's published words and
+    state, and the statement's digest is `joinDigest perm` of the two
+    pinned digests, the published words and the state. Hypotheses as in
+    `comb_sound_with`, with `hk1` (one copy) checked by `work::join` for
+    two children, and `hE` on the one lane. -/
 theorem join_sound_with (perm : List UInt64 → List UInt64) (c : WordCircuit) (p : Ports)
     (hs : List HashPort) (y : Layout) (seg : Nat → Seg) (x : Nat → UInt64)
     (E : List WordAndRow)
@@ -461,60 +642,10 @@ theorem join_sound_with (perm : List UInt64 → List UInt64) (c : WordCircuit) (
     joinDigest perm gL.digest gR.digest f.pub f.state = f.digest ∧
     ∀ j < y.pad, x (y.pos + s + own + j) = 0 := by
   intro s own gL gR f
-  have M := apply_holds ops perm (reg c p hs true y) seg x ops_zero (by simp [reg, hk1]) hs0
-    (fun _ => hk1) (by simp [reg, Work.Reg.s, hlen] <;> omega) hW hL hP hX
-  obtain ⟨Mrows, Mfixed, _, Mstate, Mdigest, Mhash, Mout, Mpub, Mpad, Mdig⟩ := M
-  let w0 : Nat → Word := fun i => word (lane (reg c p hs true y).wordVars (seg 0) 0 i)
-  have hk0 : y.copies - 1 = 0 := by omega
-  have hpub : f.pub = p.pub.map w0 := by
-    show (List.range p.pub.length).map _ = _
-    rw [← map_range_getD' w0 p.pub]
-    apply List.map_congr_left
-    intro j hj
-    have := Mpub j (by simpa [Work.Reg.own, reg] using hj)
-    simp only [reg, hk0] at this
-    exact congrArg word this
-  have hstate : f.state = p.stateOut.map w0 := by
-    show (List.range p.stateOut.length).map _ = _
-    rw [← map_range_getD' w0 p.stateOut]
-    apply List.map_congr_left
-    intro j hj
-    have := Mout j (by simpa [Work.Reg.s, reg] using hj)
-    simp only [reg, hk0] at this
-    exact congrArg word this
-  refine ⟨⟨w0, hashed_withRows (hashed_lane perm c p hs true y seg hmul hports Mrows Mfixed Mhash 0 (by omega)) E hE, ?_,
-    hpub.symm, hstate.symm⟩, ?_, Mpad⟩
-  · -- both children's states
-    apply List.ext_getElem (by simp [gL, gR, pinFrame, hlen, s]; omega)
-    intro i h1 h2
-    simp only [List.length_map] at h1
-    by_cases hi : i < s
-    · rw [List.getElem_append_left (by simpa [gL, pinFrame] using hi)]
-      have := Mstate 0 (by simp [reg]) i (by simpa [Work.Reg.s, reg] using hi)
-      rw [show 0 * (reg c p hs true y).s + i = i by simp,
-        getD_of_lt (show i < (reg c p hs true y).stateIn.length by simp [reg]; omega)] at this
-      simp only [List.getElem_map, gL, pinFrame, List.getElem_range]
-      exact congrArg word this
-    · have hgl : gL.state.length = s := by simp [gL, pinFrame, s]
-      rw [List.getElem_append_right (by simpa [gL, pinFrame] using hi)]
-      simp only [hgl]
-      have := Mstate 1 (by simp [reg]) (i - s) (by simp [Work.Reg.s, reg, s]; omega)
-      rw [show 1 * (reg c p hs true y).s + (i - s) = i by simp [Work.Reg.s, reg, s]; omega,
-        getD_of_lt (show i < (reg c p hs true y).stateIn.length by simp [reg]; omega)] at this
-      simp only [List.getElem_map, gR, pinFrame, List.getElem_range, List.length_map, List.length_range]
-      exact congrArg word this
-  · -- the digest
-    have hdom : (reg c p hs true y).dom = 0x1e := rfl
-    have hmsg : laneMessage (reg c p hs true y) seg 0 = ofHash gR.digest ++ (f.pub ++ f.state).map UInt64.ofBitVec := by
-      rw [hpub, hstate]
-      simp only [laneMessage, reg, ite_true, List.map_append, List.map_map, List.append_assoc]
-      rfl
-    funext i
-    show joinDigest perm gL.digest gR.digest f.pub f.state i = word (x (y.pos + s + own + y.pad + i))
-    rw [show y.pos + s + own + y.pad = (reg c p hs true y).pinned from rfl, Mdig i i.isLt]
-    have hc : (reg c p hs true y).copies = 0 + 1 := by simp [reg, hk1]
-    rw [hc, Mdigest 0 (by simp [reg, hk1]), hdom, hmsg]
-    rfl
+  obtain ⟨comb, pad⟩ := comb_sound_with perm c p hs y seg x E
+    (fun l hl => by rw [show l = 0 by omega]; exact hE) hmul (by omega) hs0 hlen hports hW hL hP hX
+  rw [hk1] at comb
+  exact ⟨(Comb.pair_iff.1 comb).1, (Comb.pair_iff.1 comb).2, pad⟩
 
 /-- `join_sound_with` for a key that enforces the program's rows through
     the work template alone. Hypotheses as there. -/
@@ -637,7 +768,8 @@ theorem base_sound (perm : List UInt64 → List UInt64) (c : WordCircuit) (p : P
     simp only [List.getElem_map, List.getElem_range, List.getElem_replicate]
     rw [Bpub j (by simpa using h1)]; rfl
 
-#assert_std_axioms step_sound_with step_sound step_one join_sound_with join_sound base_sound
+#assert_std_axioms step_sound_with step_sound step_one comb_of_apps comb_sound_with comb_sound join_sound_with
+  join_sound base_sound
 
 /-! ## `Program::params` is `reg`'s `Reg.params`
 
