@@ -37,7 +37,7 @@ Two directions still warrant engineering. First, regularize the [private paths](
 
 ## Exact changes
 
-1. The [pointer evaluator](../../dreggference/scripts/row_pointer_opt.py) pairs checkpoint reads, correlates low address blocks and reuses binary sums in the padding masks. The [word evaluator](../../dreggference/scripts/row_word_opt.py) changes the order of selector expansion and factors the fixed matrix. Combined with the six-layer reduction, the graph has 5,686 products and 6,950 XORs. The original live graph had 7,719 and 12,580. The exact-only control leaves the six-layer reduction out.
+1. The pointer evaluator pairs checkpoint reads, correlates low address blocks and reuses binary sums in the padding masks. The [word evaluator](../../dreggference/scripts/row_word_opt.py) changes the order of selector expansion and factors the fixed matrix. Combined with the six-layer reduction, the graph has 5,686 products and 6,950 XORs. The original live graph had 7,719 and 12,580. The exact-only control leaves the six-layer reduction out.
 2. The [Lean tower page](../../dreggference/lean/Dreggference/Evm/RowTower.lean) uses two binary GF32 polynomials in the low two bits of each byte per GF64 limb. Each of three quintic products takes fifteen MULMODs. Combining the high plane costs five more. Only the interior of a large page uses this representation. The smaller interval evaluations keep the wire engine. Conversion can lose on short pages. On the 330-instruction control, original and new cost 2,374,903 and 2,549,849. At 3,500 instructions they cost 9,988,104 and 8,097,312.
 3. [RowRadix](../../dreggference/lean/Dreggference/Evm/RowRadix.lean) checks the arithmetic model, including the tight bound 128 on reduced integer coefficients, the wire map and quintic recombination. The page theorem relates successful EvmDsl compilation to Jaune execution. The complete link from the stack schedule, memory tables and serialized bytes to that arithmetic model remains to prove. The [test emitter](../../dreggference/scripts/row_tower.py) also checks that emitting the old page still reproduces its exact creation bytes.
 4. The compiler partitions the large schedule into two pages in the reduced route. Each page arrives by [code references](../../dreggference/scripts/RowResident.sol.in). The verifier reconstructs the bytes and checks their original program hash before execution. Replacing the first reference failed. Deploying the four data contracts cost **14,272,918 gas once** for that program. This figure excludes engine and vault deployment. The two-page route went from 274,868 bytes and 59,955,024 gas to 210,004 bytes and 59,217,902 gas with resident programs. The associated floor fell much faster than execution. Program deployment amortizes only after repeated use.
@@ -47,7 +47,7 @@ Two directions still warrant engineering. First, regularize the [private paths](
 
 **Six related Keccak layers.** A public relay evaluates one pair of wiring polynomials at each of six points. Each point has 11 coordinates for each of two wires, one mixing coordinate, and seven values for the nonzero round-constant positions. The shift at the last layer is identically zero. The [compiler](../../dreggference/scripts/row_layers.py) uses degree bounds 23 and 14. Interpolate the inputs over six distinct nodes. The first composed polynomial has degree at most 115. Commit the 11 answers before combining the two output errors with a challenge. Send the 110 coefficients of a quotient by the six-node vanishing polynomial before drawing a final point. The relay adds 4,840 bytes. A comparison on one captured packet detected both altered advice and a wrong answer with its quotient recomputed. A wrong answer cannot be accepted merely by recomputing the quotient at the original nodes.
 
-**Contract Y without constructing the complete weight vector.** Start from the derived scalar after subtracting the sparse bank contribution. The [public prover](../../dreggference/scripts/phi_host.rs) reduces its remaining dot product against Y in nine quadratic rounds. Six Frobenius interval reductions then shrink 320 conjugate terms to five. The [host derivation](phi-reduction.md) and [EVM compiler](../../dreggference/scripts/row_phi.py) use the actual address permutation and GF320 basis. Sixteen thousand dense weights never cross the wire. The earlier direct scalar already avoided transmitting them. The new saving is the cost of computing the binary linear map and applying it to every nonzero coordinate. The isolated basis and project pair cost 20.46M. The corresponding new combined step in a funded run cost 8.97M including 5,800 bytes of advice.
+**Contract Y without constructing the complete weight vector.** Start from the derived scalar after subtracting the sparse bank contribution. The [public prover](../../dreggference/scripts/phi_host.rs) reduces its remaining dot product against Y in nine quadratic rounds. Six Frobenius interval reductions then shrink 320 conjugate terms to five. The [host derivation](phi-reduction.md) and EVM compiler use the actual address permutation and GF320 basis. Sixteen thousand dense weights never cross the wire. The earlier direct scalar already avoided transmitting them. The new saving is the cost of computing the binary linear map and applying it to every nonzero coordinate. The isolated basis and project pair cost 20.46M. The corresponding new combined step in a funded run cost 8.97M including 5,800 bytes of advice.
 
 To fit the last call, the prover also supplies the final claim and its 24 coordinates early, using 1,000 more bytes. The third transaction computes the five terms at this point with the original 14 authenticated word coordinates. It stores the hash of the full endpoint in the continuation. The fourth independently reconstructs this point from all the earlier messages and challenges and checks the hash. The endpoint cannot choose a new input to the original transcript. This lets the scalar and opening use one copy of Y in that last transaction. A changed endpoint, altered first column message, H answer, first and final line messages, tree and quotient were each refused. The ordinary two-call split remains available.
 
@@ -55,7 +55,7 @@ To fit the last call, the prover also supplies the final claim and its 24 coordi
 
 ## What can be shared across proofs
 
-Two wallets exchanged 100 wei for 250 local token units. Each supplied a normal independent proof and could leave before aggregation. In the [stream test](../../dreggference/scripts/row_stream.py) a fresh process appends a proof to the preceding public state. It carries 289 live coordinates, a projection challenge, a projected scalar, count and history in 11,680 bytes. The verifier binds 23 public map answers before drawing their projection challenge. Placing higher-degree outputs first bounds the projected polynomial degree by 45 in the original compiler. The new word compiler lowers that syntactic bound to 39. Each merge then needs 38 quotient elements instead of 44. One final evaluation checks the virtual point, including its six-layer reduction.
+Two wallets exchanged 100 wei for 250 local token units. Each supplied a normal independent proof and could leave before aggregation. In the stream test a fresh process appends a proof to the preceding public state. It carries 289 live coordinates, a projection challenge, a projected scalar, count and history in 11,680 bytes. The verifier binds 23 public map answers before drawing their projection challenge. Placing higher-degree outputs first bounds the projected polynomial degree by 45 in the original compiler. The new word compiler lowers that syntactic bound to 39. Each merge then needs 38 quotient elements instead of 44. One final evaluation checks the virtual point, including its six-layer reduction.
 
 Every child tail is still due. The chain authenticates its bytes, stores their hash and releases them in reverse order after the shared decision. A relay needs the public tails and receipt history. The carry alone cannot reconstruct a missing tail. Each leg must pass its own residual, scalar and opening. Only the final live pair transaction consumes both legs atomically. Expiry and a competing spend were exercised on separate local branches. The same router supports standalone exits without the original partner.
 
@@ -73,21 +73,7 @@ Related measurements cover [public-map folding](incremental-fold-research.md), [
 
 ## Reproduce
 
-Use the [local setup](joined-row.md), captured browser exports and a matching warm Rust library. Set ROW_TEST_BINARY to the warm row exporter when available. The commands run serially. The byte-table and tower helpers emit only into the chosen temporary directory.
-
-```sh
-export DSIG_THREADS=2 LEAN_NUM_THREADS=2 CARGO_BUILD_JOBS=2
-work=$(mktemp -d)
-lib=target/debug/deps/libdsig_binfield-06e621f831cb3f37.rlib
-python3 -B dreggference/scripts/row_tower.py --emit "$work/tower.bin"
-python3 -B dreggference/scripts/opening_gas.py /tmp/dww-row-{transfer,withdraw,standard} --emit "$work/opening"
-base=(--reduce --tower "$work/tower.bin" --byte-dir "$work/opening" --resident)
-extras=(--phi --join --rlib "$lib")
-driver=dreggference/scripts/check_row_sharing.py
-python3 -B "$driver" direct "${base[@]}"
-python3 -B "$driver" layers "${base[@]}" "${extras[@]}" | tee "$work/transfer.log"
-python3 -B "$driver" layers "${base[@]}" "${extras[@]}" --standard128
-python3 -B "$driver" stream "${base[@]}" "${extras[@]}" --rfq
-```
-
-The library hash is the local example. Use the matching row-lab artifact on another build. None of those targets passes on the present receipts.
+`lake exe emit-evm-probes OUT` in `dreggference/lean` writes the tower page
+(`RowTower`) and byte fold (`RowFoldByte`) these runs deployed. The Osaka
+drivers that combined them with the browser exports are in git history
+(`git log -- dreggference/scripts/check_row_sharing.py`).

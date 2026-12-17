@@ -76,12 +76,10 @@ From the repository root, with Foundry available, run
 
 ```sh
 (cd dreggference/evm && forge test --offline -j2 --match-path test/DreggFiSettlementCost.t.sol -vv)
-(cd dreggference/web && DSIG_THREADS=2 node scripts/evm-check.mjs --settle)
-(cd dreggference/web && DSIG_THREADS=2 node scripts/evm-check.mjs --rfq)
 ```
 
-See [the browser instructions](../web/README.md) for dependencies. The
-comparison matched new local measurements with published receipts. It did
+The browser settlement and RFQ rows came from `evm-check.mjs --settle` and
+`--rfq`, since removed. The comparison matched new local measurements with published receipts. It did
 not rerun the reference contracts.
 
 ## What the numbers cover

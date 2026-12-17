@@ -38,12 +38,6 @@ The invoice is a private delivery agreement. A quote memo alone cannot recover a
 
 ## Reproduce
 
-From the workshop root, run
-
-```sh
-DSIG_THREADS=2 python3 -B dreggference/scripts/rfq_host.py
-```
-
-The [seven scoped tests](../../dreggference/scripts/RfqHost.t.sol.in) exercise the actual Lean vault with a test-only predecessor and opening. They cover independent staging, the deadline boundary, replay, direct-spend exclusion, changed statement or hint, modified terms, duplicate or substituted legs, both capsule components, expiry cleanup and rollback on a stale second spend. These fixture gas readings cannot price a proof.
+Seven scoped Forge tests exercised the actual Lean vault with a test-only predecessor and opening. They covered independent staging, the deadline boundary, replay, direct-spend exclusion, changed statement or hint, modified terms, duplicate or substituted legs, both capsule components, expiry cleanup and rollback on a stale second spend. These fixture gas readings cannot price a proof.
 
 Budget both complete proof sequences and the final call as the trade. Keep setup, initial funding, experimental failure branches and independent withdrawals separate.
