@@ -296,7 +296,7 @@ mod tests {
         let roster = Roster::load()?;
         assert!(roster.peers.is_none(), "unset DREGG_TENDER_DIR for the fixture roster");
         let nonce = [5; 32];
-        let bid = |i: usize, slots: u32| {
+        let bid = |i: usize, slots: u64| {
             let signer = fixture_key(i);
             Offer {
                 request: request(nonce),
