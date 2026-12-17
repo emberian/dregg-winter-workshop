@@ -10,7 +10,8 @@
 //!   `ED25519_N` (default `1,16,64,256`) and both profiles: prove, verify, proof bytes, `log_deg`.
 //! * `ecfft_search_*`: find an elliptic-curve FFT tree over each prime (a Legendre curve
 //!   `y^2 = x (x - 1) (x - lambda)`, `lambda = 1 - k^2`, with a point of order `2^K`, `K` from
-//!   `ECFFT_TARGET`, default 26), print the `EcfftRaw` constant to pin in `src/fields.rs`, and build a `2^20` domain from it.
+//!   `ECFFT_TARGET`, default 22: a tree of order `2^22` carries codewords of `2^22` coefficients at
+//!   any rate, since larger domains are unions of cosets), print the `EcfftRaw` constant to pin in `src/fields.rs`, and build a `2^20` domain from it.
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -161,7 +162,7 @@ fn limbs<const N: usize>(name: &str, l: [u64; N]) -> String {
 }
 
 fn search<const N: usize, P: MontParams<N>>() {
-    let target: usize = std::env::var("ECFFT_TARGET").ok().and_then(|s| s.parse().ok()).unwrap_or(26);
+    let target: usize = std::env::var("ECFFT_TARGET").ok().and_then(|s| s.parse().ok()).unwrap_or(22);
     let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
     let t0 = Instant::now();
     let done = AtomicBool::new(false);
