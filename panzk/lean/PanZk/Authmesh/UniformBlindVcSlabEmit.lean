@@ -768,6 +768,11 @@ def quadMerkleStepSlotW (slotBase : Nat) (leafIdx : WWord) (t : Nat) (cur : WVec
     ((quadMerkleStepSlotW slotBase leafIdx t cur).run s).2.pubIoRev = s.pubIoRev := by
   simp [quadMerkleStepSlotW]
 
+/-- A bank-slot Merkle step allocates its four masks and four children: `20` words. -/
+theorem quadMerkleStepSlotW_adv (slotBase : Nat) (leafIdx : WWord) (t : Nat) (cur : WVec 4) :
+    PanZk.Authmesh.Pool5Spend.SlabAt.Adv (quadMerkleStepSlotW slotBase leafIdx t cur) 20 :=
+  fun _ => rfl
+
 theorem quadMerkleStepSlotW_sound (w : Nat → BitVec 64) (slotBase : Nat)
     (hperm : ∀ r ∈ emitTurboShake12OneBlock slotBase, r.Sat w)
     (leafIdx : WWord) (t : Nat) (ht : 2 * t + 1 < 64) (cur : WVec 4) :

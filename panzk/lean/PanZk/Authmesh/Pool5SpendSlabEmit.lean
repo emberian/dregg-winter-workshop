@@ -257,6 +257,55 @@ theorem allocPrivVec_run (w : Nat → BitVec 64) {n : Nat} {s s' : SlabSt} {x : 
   rw [hx]
   exact allocRangeWords_vals w s.nextWord n
 
+/-! ### How far a builder step moves the next free word
+
+Where a gadget's first word sits is the entry state's `nextWord` plus what every earlier step
+allocated. `Adv m k` says `m` allocates exactly `k` words from every state; the lemmas below give it
+for the primitives and for sequencing, so a position is computed from the builder itself. -/
+
+/-- `m` advances the next free word by exactly `k`, from every builder state. -/
+def Adv {α : Type} (m : SlabM α) (k : Nat) : Prop :=
+  ∀ s, (m.run s).2.nextWord = s.nextWord + k
+
+/-- The state a step leaves, read off the equation `SlabSoundAt.bind` supplies. -/
+theorem Adv.of_run {α : Type} {m : SlabM α} {k : Nat} (h : Adv m k) {s s' : SlabSt} {a : α}
+    (e : (a, s') = m.run s) : s'.nextWord = s.nextWord + k := by
+  rw [show s' = (m.run s).2 from congrArg Prod.snd e]
+  exact h s
+
+theorem Adv.pure {α : Type} (a : α) : Adv (Pure.pure a : SlabM α) 0 := fun _ => rfl
+
+theorem Adv.bind {α β : Type} {m : SlabM α} {k : α → SlabM β} {a b : Nat} (hm : Adv m a)
+    (hk : ∀ x, Adv (k x) b) : Adv (m >>= k) (a + b) := by
+  intro s
+  simp only [SlabM.run_bind]
+  rw [hk, hm, Nat.add_assoc]
+
+theorem Adv.congr {α : Type} {m : SlabM α} {a b : Nat} (h : Adv m a) (e : a = b) : Adv m b :=
+  e ▸ h
+
+theorem allocPrivWord_adv : Adv allocPrivWord 1 := fun _ => rfl
+
+theorem allocPrivVec_adv (n : Nat) : Adv (allocPrivVec n) n := fun _ => rfl
+
+theorem emitRow_adv (r : SlabAndRow) : Adv (emitRow r) 0 := fun _ => rfl
+
+theorem emitRows_adv (rs : List SlabAndRow) : Adv (emitRows rs) 0 := fun _ => rfl
+
+theorem turboShake1BlockW_adv {n : Nat} (pfx : List UInt8) (msg : WVec n) (domain : UInt8) :
+    Adv (turboShake1BlockW pfx msg domain) 325 := fun _ => rfl
+
+/-- A loop whose every body step allocates `k` words allocates `d * k`. -/
+theorem foldRangeM_adv {α : Type} (d : Nat) (init : α) (body : Nat → α → SlabM α) {k : Nat}
+    (h : ∀ t acc, Adv (body t acc) k) : Adv (foldRangeM d init body) (d * k) := by
+  induction d with
+  | zero =>
+    unfold foldRangeM
+    exact (Adv.pure init).congr (Nat.zero_mul k).symm
+  | succ t ih =>
+    unfold foldRangeM
+    exact (Adv.bind ih fun prev => h t prev).congr (by rw [Nat.succ_mul])
+
 end SlabAt
 
 /-! ## Word Layout (Bit-Identical to `dreggference_wire::pool5::Pool5SpendWitness`) -/
