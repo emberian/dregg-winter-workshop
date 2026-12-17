@@ -411,8 +411,8 @@ def recStartSrc : SemSrc := SP.regionC ridStart "rec_start" 1 nState do
   let ex ← SP.xor base e1
   let ex ← SP.xor ex e2
   let b1 ← neM ex hdr
-  let l16 ← SP.shr len 16
-  let b2 ← SP.neZero l16
+  let lok ← SP.ltu ctLen (← kc (2 ^ 16 - 16))
+  let b2 ← notM lok
   -- the content type is one of the three the stream knows, with its byte inside the record
   let t21 ← eqM typ (← kc 21)
   let t22 ← eqM typ (← kc 22)
@@ -637,6 +637,13 @@ def recEndSrc : SemSrc := SP.regionC ridEnd "rec_end" 1 nState do
   let pos := get st iPos
   let posL ← SP.add pos l
   let pos' ← SP.mux is23 posL pos
+  -- the stream position stays within the stream (`pos ≤ pos' ≤ streamLen`, no wrap) and the
+  -- sequence number below `2^64 - 1`
+  let wrap ← SP.ltu pos' pos
+  let past ← SP.ltu (get st iSlen) pos'
+  let seqTop ← SP.isZero (← SP.addK (get st iSeq) 1#64)
+  let bounds ← orM wrap past
+  let bounds ← orM bounds seqTop
   let posBad ← neM pos' (get st iSlen)
   let mut dxBad := posBad
   for (d, x) in [d0, d1, d2, d3].zip ((List.range 4).map fun i => get st (iDx + i)) do
@@ -646,6 +653,7 @@ def recEndSrc : SemSrc := SP.regionC ridEnd "rec_end" 1 nState do
   let fin ← andM fin is21
   let bad ← orM bad kuB
   let bad ← orM bad fin
+  let bad ← orM bad bounds
   SP.trapIf bad
   -- the next key, IV and secret on a KeyUpdate
   let adv := get st iAdv
