@@ -155,6 +155,8 @@ def run (mp tp op : String) (lim : Option Nat) : IO UInt32 := do
     | .error e _ => throw (IO.userError s!"infer-ref: {e}")
   let c := m.cfg
   IO.eprintln s!"infer-ref: model {c.layers} layers, d {c.d}, vocab {c.vocab}, ε = {c.epsM}/2^{c.epsE}, θ = {c.theta}, loaded in {(← IO.monoMsNow) - t0} ms"
+  IO.eprintln s!"infer-ref: census at position 0: {repr (m.census 0)}"
+  IO.eprintln s!"infer-ref: census at position 399: {repr (m.census 399)}"
   let t1 ← IO.monoMsNow
   let T := Tables.build ()
   let freqs := ropeFreqs c
