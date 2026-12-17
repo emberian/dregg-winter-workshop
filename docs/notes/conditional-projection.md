@@ -2,6 +2,77 @@
 
 16 December 2026 · personal · private persvati · R1 Everyday80
 
+## What counts as an implementation
+
+The experiment below establishes behavior of a Python controller and ETH
+operator with a native buyer and a native arithmetic verifier. Python
+still decides whether to release the voucher. In particular, after those
+checks [the cold delivery adapter](../../dreggference/web/ops/conditional_release.py)
+answers `answered` with `True`. The [Lean delivery theorem](../../activities/Delivery.lean)
+assumes a host implementing its stated answer relation. It does not show
+that a deputy checking one response satisfies that relation. The ordinary
+buyer and the deputy make different observations.
+
+### Two laws for the native design
+
+1. **What did the owner authorize?** The [Bushel host](../../panzk/crates/panzk-zkvm/src/bushel_host/agent.rs)
+   checks an owner tag covering the form, result and action. If the owner
+   leaves before the result exists, a grant must describe which pairs
+   the delegate may finish. [ResultCharge](../../panzk/lean/PanZk/Bushel/ResultCharge.lean)
+   proves that the inner Lean resume rule accepts evidence and actions
+   independently at a fixed form, world and time. If acceptable results
+   carry different prices, those checks alone cannot enforce exact
+   charging. The proposed executable `pricedResume` retains precisely the
+   originally permitted actions at the price specified for the verified
+   result. The theorem `delegation_iff` says exactly when this reproduces
+   an owner's individual decisions. Among otherwise admissible alternatives
+   for each output the owner must accept either none, or all and only the
+   alternatives at a single price. If two same-price cases differ by
+   supplier and that matters to the owner, carry the supplier distinction
+   into the verified result or the form. Existence uses choice. A concrete
+   offer must provide a computable price rule fixed by the authenticated
+   specification. Neither consumption nor durable publication follows
+   from accepting a pair.
+2. **Can a worker collect the earned prefix?** The ETH lease closes on
+   the first collection. The existing DRGTAB01 tab advances a cumulative
+   checkpoint. [ClaimOrder](../../dreggference/lean/Dreggference/ClaimOrder.lean)
+   proves when two claims admissible at the same cursor leave the same
+   ledger for every subsequent action sequence. The higher voucher must
+   extend the lower one. Incompatibility yields a hash collision witness.
+   Even for compatible vouchers, per-claim rounding can change the distribution.
+   The [native test](../../dreggference/crates/dreggference-wire/tests/claim_order.rs)
+   reproduced 8 worker / 0 treasury versus 7 worker / 1 treasury for
+   two four-unit increments versus one eight-unit claim, with no royalty
+   and the default treasury rate, before any recipient fallback.
+   For fixed terms, preserving each payee's cumulative entitlement forces
+   payment of its difference between checkpoints. Lean checks that this
+   rule is nonnegative, split independent and conserves each debit.
+   The actual payout policy has not changed.
+
+Both modules passed Lean 4.37.0-rc2 and `#assert_std_axioms` on persvati.
+The native test passed against a warm `dreggference-wire` library with
+matching escrow, payment split and voucher sources. To run from a checkout,
+build `PanZk.Bushel.ResultCharge` and `Dreggference.ClaimOrder` in their
+respective Lean workspaces and run
+`cargo test -p dreggference-wire --test claim_order` from the root.
+
+### Next decision
+
+Define one suspended purchase in Lean. Distinguish the owner's original
+offer, the verified result, the one permitted charge and the durable fact
+that discharges it. Account for the period after arming a request but
+before learning whether it left the buyer. A lost acknowledgment must not
+silently extinguish the previous earned claim. Specify the cancellation
+evidence or time bound that makes it safe to release that claim.
+
+The first Rust target is the existing [R1 grant and terminal decision](../../dreggference/crates/dreggference-node/src/paid_service/r1.rs)
+and [Lair obligation book](../../panzk/crates/panzk-zkvm/src/lair/obligations.rs).
+The D12 grant, incremental tab and ETH lease have different settlement
+rules. Only use a rule where the corresponding transition is established.
+The acceptance run must start from a native suspended call and finish on
+the same evidence after a crash, without a Python process deciding
+authorization, publication or retry.
+
 ## Question
 
 The current confidential buyer issues a PayWord voucher after it checks
