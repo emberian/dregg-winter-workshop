@@ -138,12 +138,16 @@ fn measure_ed25519_batch() {
         let t1 = Instant::now();
         let (pubs, proof) = sc.prove::<S>(&copies, &mut rng).unwrap();
         let prove = t1.elapsed().as_secs_f64() * 1e3;
+        let _ = dsig_circle_p256::op_count::take();
         let t2 = Instant::now();
         sc.verify(&pubs, &proof).unwrap();
         let verify = t2.elapsed().as_secs_f64() * 1e3;
+        // Base-field multiplications and Keccak-p permutations of the verifier (zero unless built
+        // with `--features op-count`).
+        let (muls, perms) = dsig_circle_p256::op_count::take();
         let bytes = proof.byte_len(&sc.params);
         println!(
-            "ed25519 sidecar {:12} n={n:5}: log_deg {:2} | setup {setup:9.1} ms | prove {prove:9.1} ms ({:7.2} ms/sig) | verify {verify:8.1} ms | {bytes:9} B ({:7.1} B/sig)",
+            "ed25519 sidecar {:12} n={n:5}: log_deg {:2} | setup {setup:9.1} ms | prove {prove:9.1} ms ({:7.2} ms/sig) | verify {verify:8.1} ms ({muls} mul, {perms} perm) | {bytes:9} B ({:7.1} B/sig)",
             profile.name(),
             sc.params.log_deg,
             prove / n as f64,

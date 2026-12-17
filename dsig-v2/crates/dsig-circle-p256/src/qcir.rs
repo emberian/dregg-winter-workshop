@@ -1,20 +1,20 @@
 //! Circuits authored and proved in Lean (`dsig-v2/lean/Dsig/Sidecar/QuadCircuit.lean`), read from
 //! their `QCR1` encoding and compiled onto the prover's [`Template`] layout.
 //!
-//! The Lean circuit is one copy; [`QCircuit::compile`] lays out `n` copies side by side exactly as
-//! the Lean `replicate` does (`replicate_holds`: the batch holds iff every copy holds on its own
-//! block), so a batch costs one template. Index maps:
+//! The Lean circuit is one copy; [`QCircuit::compile`] compiles that copy, and
+//! [`Template::stacked`] runs `n` of them in power-of-two blocks as the Lean `stack` lays them out
+//! (`stack_holds`: the batch, with every block's slot 0 pinned to one, holds iff every copy holds
+//! on its own block). Index maps within a copy:
 //!
-//! * input slot `s` of copy `c` (Lean `shiftIdx`: `s + c (inSize - 1)`, slot 0 shared) goes to
-//!   `one_wire + shiftIdx(s)`, where `one_wire` is the commitment's pad boundary;
-//! * wire `w >= 1` of an intermediate height in copy `c` goes to `2 + shiftIdx(w)`: the prover keeps
-//!   wire 0 for the one (which Lean's wire 0 also is) and wires 1, 2 for the zero-check
-//!   accumulators;
+//! * input slot `s` is input index `s` of the copy's block of `2^clog2(inSize)`; slot 0 is the
+//!   copy's one;
+//! * wire `w >= 1` of an intermediate height goes to `2 + w`: the prover keeps wire 0 for the one
+//!   (which Lean's wire 0 also is) and wires 1, 2 for the zero-check accumulators;
 //! * the output layer's own wires are not read by anything and `Holds` leaves them free, so only
 //!   its zero checks are kept (the prover's output layer is its two accumulators).
 
 use crate::field::PrimeField;
-use crate::template::{Template, TemplateBuilder};
+use crate::template::{Template, TemplateBuilder, clog2};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum QcirError {
@@ -162,58 +162,30 @@ impl<B: PrimeField> QCircuit<B> {
         self.layers.len()
     }
 
-    /// Committed input slots `n` copies use, the shared one included.
-    pub fn batch_input_slots(&self, n: usize) -> usize {
-        1 + n * (self.in_size - 1)
+    /// Input bits of one copy's block (Lean `lgStride 0` for a circuit satisfying `WF`).
+    pub fn log_block(&self) -> usize {
+        clog2(self.in_size)
     }
 
-    /// Input slot of copy `c`'s slot `s` (Lean `shiftIdx`).
-    #[inline]
-    pub fn shift(&self, stride: usize, c: usize, w: usize) -> usize {
-        if w == 0 { 0 } else { w + c * (stride - 1) }
-    }
-
-    /// The template of `n` copies, with the input's one at `one_wire` in a `2^log_input` vector.
-    /// `standalone` pins every copy's `pubBits` to public values.
-    pub fn compile(&self, n: usize, one_wire: usize, log_input: usize, standalone: bool) -> Template<B> {
-        assert!(n >= 1);
-        assert!(one_wire + self.batch_input_slots(n) <= 1usize << log_input, "input does not fit");
+    /// The template of one copy, reading its input block (slot 0 the one); stack it with
+    /// [`Template::stacked`].
+    pub fn compile(&self) -> Template<B> {
         let d = self.depth();
-        let mut tb = TemplateBuilder::<B>::init(d, one_wire, log_input);
+        let mut tb = TemplateBuilder::<B>::init(d, 0, self.log_block());
         // Height below GKR layer j: input for j = d - 1, else layer j + 1's wires.
-        let map_below = |j: usize, c: usize, w: u32| -> u32 {
-            if j + 1 == d {
-                (one_wire + self.shift(self.in_size, c, w as usize)) as u32
-            } else if w == 0 {
-                0
-            } else {
-                (2 + self.shift(self.sizes[j + 1], c, w as usize)) as u32
-            }
+        let map_below = |j: usize, w: u32| -> u32 {
+            if j + 1 == d || w == 0 { w } else { 2 + w }
         };
         for (j, layer) in self.layers.iter().enumerate() {
-            for c in 0..n {
-                if j > 0 {
-                    for &(out, t) in &layer.entries {
-                        if out == 0 {
-                            continue;
-                        }
-                        let o = (2 + self.shift(self.sizes[j], c, out as usize)) as u32;
-                        tb.raw_entry(j, o, map_below(j, c, t.left), map_below(j, c, t.right), t.coeff);
+            if j > 0 {
+                for &(out, t) in &layer.entries {
+                    if out != 0 {
+                        tb.raw_entry(j, 2 + out, map_below(j, t.left), map_below(j, t.right), t.coeff);
                     }
                 }
-                for chk in &layer.checks {
-                    tb.raw_check(
-                        j,
-                        chk.iter().map(|t| (map_below(j, c, t.left), map_below(j, c, t.right), t.coeff)).collect(),
-                    );
-                }
             }
-        }
-        if standalone {
-            for c in 0..n {
-                for &s in &self.pub_bits {
-                    tb.record_pub_bit_check((one_wire + self.shift(self.in_size, c, s)) as u32);
-                }
+            for chk in &layer.checks {
+                tb.raw_check(j, chk.iter().map(|t| (map_below(j, t.left), map_below(j, t.right), t.coeff)).collect());
             }
         }
         tb.finish()
@@ -297,25 +269,27 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn qcr1_toy_circuit_loads_replicates_and_evaluates() {
+    fn qcr1_toy_circuit_loads_stacks_and_evaluates() {
         let c = QCircuit::<Fp25519>::from_bytes(&toy()).expect("parse");
         assert_eq!((c.depth(), c.in_size, c.link_start, c.link_count), (2, 3, 1, 2));
         let n = 3;
-        let one_wire = 16;
-        let tmpl = c.compile(n, one_wire, 6, false);
+        assert_eq!(c.log_block(), 2);
+        let tmpl = c.compile().stacked(n);
+        assert_eq!(tmpl.log_copies(), 2);
         let (z1, z2) = build_z_powers(tmpl.num_checks(), Fp25519::from_u64(7), Fp25519::from_u64(11));
         let views = make_layer_views(&tmpl, &z1, &z2, None);
-        let mut input = vec![Fp25519::ZERO; 64];
-        input[one_wire] = Fp25519::ONE;
+        let mut input = vec![Fp25519::ZERO; 16];
         for i in 0..n {
-            input[one_wire + c.shift(3, i, 1)] = Fp25519::from_u64(2);
-            input[one_wire + c.shift(3, i, 2)] = Fp25519::from_u64(3);
+            input[4 * i] = Fp25519::ONE;
+            input[4 * i + 1] = Fp25519::from_u64(2);
+            input[4 * i + 2] = Fp25519::from_u64(3);
         }
         let vals = eval_all(&views, input.clone());
         assert!(vals[0].iter().all(|v| PrimeField::is_zero(*v)), "every copy holds");
         let mut bad = input;
-        bad[one_wire + c.shift(3, 2, 2)] = Fp25519::from_u64(4);
+        bad[4 * 2 + 2] = Fp25519::from_u64(4);
         let vals = eval_all(&views, bad);
-        assert!(vals[0].iter().any(|v| !PrimeField::is_zero(*v)), "copy 2 changed");
+        assert!(vals[0][..4].iter().all(|v| PrimeField::is_zero(*v)), "copies 0 and 1 hold");
+        assert!(vals[0][4..6].iter().any(|v| !PrimeField::is_zero(*v)), "copy 2 changed");
     }
 }

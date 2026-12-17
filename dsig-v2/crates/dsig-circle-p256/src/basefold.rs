@@ -53,6 +53,7 @@ use dsig_field::Transcript;
 
 use crate::domain::{FoldDomain, fold_scalar_in_place};
 use crate::field::{PrimeField, Scalar};
+use crate::linear_form::LinearForm;
 
 /// Pad slots of the unit tests' fixed toy layouts (`quad_gkr`, `mac_link` tests). Deployed layouts
 /// reserve [`CircleBaseFoldParams::pad_slots`], which grows with the query count.
@@ -401,6 +402,7 @@ const HASH_LANES: usize = 8;
 /// equal-length messages packed in `msgs`, written to `out[k * d..(k + 1) * d]`. Byte-identical
 /// to `turboshake256` on each message; every rate block costs one multi-way permutation.
 fn hash_lockstep(d: usize, msg_len: usize, msgs: &[u8], out: &mut [u8]) {
+    crate::op_count::perms(((out.len() / d) * (msg_len / RATE + 1)) as u64);
     let count = msgs.len() / msg_len;
     debug_assert!(count <= HASH_LANES && out.len() == count * d && d <= RATE);
     if count == 0 {
@@ -1237,21 +1239,22 @@ fn open_with<S: Scalar>(
     })
 }
 
-/// Verify an Interleaved Hiding BaseFold opening proof (one-round or multi-round).
+/// Verify an Interleaved Hiding BaseFold opening proof (one-round or multi-round) of
+/// `<V, form> = claim`. The weights are never built: the last check needs them folded by every
+/// challenge, which [`LinearForm::fold_eval`] computes per term.
 pub fn verify<S: Scalar>(
     params: &CircleBaseFoldParams,
     commitment: &CircleCommitment,
-    weights: &[S],
+    form: &LinearForm<S>,
     claim: S,
     proof: &CircleBaseFoldProof<S>,
     t: &mut Transcript,
 ) -> Result<(), BaseFoldError> {
     params.validate()?;
-    let deg = 1usize << params.log_deg;
     let d = params.digest_bytes;
     let steps = params.round_steps();
     if commitment.root.len() != d
-        || weights.len() != deg
+        || form.log_len != params.log_deg
         || proof.fold_sumcheck.len() != params.fold0
         || proof.final_poly.len() != params.final_len()
         || proof.opened_fibers.len() != params.queries * params.fiber_len()
@@ -1284,15 +1287,9 @@ pub fn verify<S: Scalar>(
         .collect();
     S::absorb_slice(t, b"cbf/final_g", &proof.final_poly);
 
-    // Fold the weights by every challenge and check `<final_poly, W_folded> == g_claim`.
-    let r0 = challenges[0];
-    let mut w_folded = Vec::with_capacity(weights.len() / 2);
-    for pair in weights.chunks_exact(2) {
-        w_folded.push(pair[0] + r0 * (pair[1] - pair[0]));
-    }
-    for &r in challenges[1..].iter().chain(round_challenges.iter().flatten()) {
-        fold_scalar_in_place(&mut w_folded, r);
-    }
+    // The weights folded by every challenge, and `<final_poly, W_folded> == g_claim`.
+    let all: Vec<S> = challenges.iter().chain(round_challenges.iter().flatten()).copied().collect();
+    let w_folded = form.fold_eval(&all);
     let mut lhs_acc = S::wide_zero();
     for (&gv, &wv) in proof.final_poly.iter().zip(w_folded.iter()) {
         S::wide_add_prod(&mut lhs_acc, gv, wv);
@@ -1447,6 +1444,8 @@ mod tests {
         for (&c, &w) in coeffs.iter().zip(weights.iter()) {
             claim += w.mul_base(c);
         }
+        let mut form = LinearForm::new(params.log_deg);
+        form.add_points(weights.iter().copied().enumerate().collect());
 
         let (com, state) = commit::<S>(&params, coeffs, &mut rng).unwrap();
         let mut tp = Transcript::new(b"test-cbf");
@@ -1462,12 +1461,12 @@ mod tests {
         assert!(CircleBaseFoldProof::<S>::from_bytes(&longer, &params).is_none());
 
         let mut tv = Transcript::new(b"test-cbf");
-        verify(&params, &com, &weights, claim, &decoded, &mut tv).unwrap();
+        verify(&params, &com, &form, claim, &decoded, &mut tv).unwrap();
 
         // Wrong claim.
         let mut tv_bad = Transcript::new(b"test-cbf");
         assert_eq!(
-            verify(&params, &com, &weights, claim + S::ONE, &decoded, &mut tv_bad),
+            verify(&params, &com, &form, claim + S::ONE, &decoded, &mut tv_bad),
             Err(BaseFoldError::ClaimCheck)
         );
 
@@ -1475,14 +1474,14 @@ mod tests {
         let mut changed = decoded.clone();
         changed.opened_fibers[0] += <S::Base as PrimeField>::ONE;
         let mut tv_bad = Transcript::new(b"test-cbf");
-        assert_eq!(verify(&params, &com, &weights, claim, &changed, &mut tv_bad), Err(BaseFoldError::Merkle));
+        assert_eq!(verify(&params, &com, &form, claim, &changed, &mut tv_bad), Err(BaseFoldError::Merkle));
 
         // A changed nonce.
         let mut bad_pow = decoded.clone();
         bad_pow.pow_nonce ^= 1;
         let mut tv_bad = Transcript::new(b"test-cbf");
         assert!(matches!(
-            verify(&params, &com, &weights, claim, &bad_pow, &mut tv_bad),
+            verify(&params, &com, &form, claim, &bad_pow, &mut tv_bad),
             Err(BaseFoldError::ProofOfWork | BaseFoldError::Merkle)
         ));
 
@@ -1491,7 +1490,7 @@ mod tests {
             let mut changed = decoded.clone();
             changed.rounds.last_mut().unwrap().opened[0] += S::ONE;
             let mut tv_bad = Transcript::new(b"test-cbf");
-            assert_eq!(verify(&params, &com, &weights, claim, &changed, &mut tv_bad), Err(BaseFoldError::Merkle));
+            assert_eq!(verify(&params, &com, &form, claim, &changed, &mut tv_bad), Err(BaseFoldError::Merkle));
 
             // A committed codeword that is not the fold of its predecessor (every entry off by
             // one, so every query sees it) fails the fold check at that round.
@@ -1500,7 +1499,7 @@ mod tests {
                 let shifted = open_with(&state, &weights, claim, &mut tp, Some(j)).unwrap();
                 let mut tv_bad = Transcript::new(b"test-cbf");
                 assert_eq!(
-                    verify(&params, &com, &weights, claim, &shifted, &mut tv_bad),
+                    verify(&params, &com, &form, claim, &shifted, &mut tv_bad),
                     Err(BaseFoldError::FoldConsistency),
                     "shifted round {j}"
                 );

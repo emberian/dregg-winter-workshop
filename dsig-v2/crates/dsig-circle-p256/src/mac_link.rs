@@ -14,6 +14,7 @@ use dsig_field::Transcript;
 
 use crate::domain::{PAR_MIN_PAIRS, eq_eval, eq_table, fold_scalar_in_place, mle_eval_scalar};
 use crate::field::{PrimeField, Scalar};
+use crate::linear_form::LinearForm;
 
 pub const SHARED_BITS: usize = 768;
 pub const BLOCKS: usize = 6;
@@ -873,7 +874,7 @@ fn verify_prod_sumcheck<S: Scalar>(
 /// Linear weights & target scalar produced by `MacLink` to merge into the single `CircleBaseFold`
 /// linear claim on `V_D`.
 pub struct MacLinkLinearClaim<S: Scalar> {
-    pub weights: Vec<S>,
+    pub form: LinearForm<S>,
     pub claim: S,
 }
 
@@ -1659,17 +1660,19 @@ fn batch_sparse_linear_eqs<S: Scalar>(
     t: &mut Transcript,
 ) -> MacLinkLinearClaim<S> {
     let eta = S::sample_transcript(t);
-    let mut weights = vec![S::ZERO; len];
+    let mut points = Vec::with_capacity(eqs.iter().map(|eq| eq.weights.terms.len()).sum());
     let mut claim = S::ZERO;
     let mut pow = S::ONE;
     for eq in eqs {
         for &(idx, w) in &eq.weights.terms {
-            weights[idx] += pow * w;
+            points.push((idx, pow * w));
         }
         claim += pow * eq.target;
         pow *= eta;
     }
-    MacLinkLinearClaim { weights, claim }
+    let mut form = LinearForm::new(len.trailing_zeros() as usize);
+    form.add_points(points);
+    MacLinkLinearClaim { form, claim }
 }
 
 #[cfg(test)]
@@ -1677,16 +1680,6 @@ mod tests {
     use super::*;
     use crate::basefold::PAD_SLOTS;
     use crate::fp256::{Fp256, Fp256Ext2};
-
-    fn dot_base<S: Scalar<Base = Fp256>>(w: &[S], x: &[Fp256]) -> S {
-        let mut acc = S::wide_zero();
-        for (&wi, &xi) in w.iter().zip(x.iter()) {
-            if !wi.is_zero() {
-                S::wide_add_prod_base(&mut acc, wi, xi);
-            }
-        }
-        S::wide_reduce(acc)
-    }
 
     #[test]
     fn interp_at_matches_naive_lagrange() {
@@ -1745,7 +1738,7 @@ mod tests {
 
         let mut tp = Transcript::new(b"test-ml");
         let (proof, lin_p) = prove_mac_link(slots, &input, &ch_a, &macs, &masks, &mut tp).unwrap();
-        assert_eq!(dot_base(&lin_p.weights, &input), lin_p.claim, "prover linear claim must match V_D");
+        assert_eq!(lin_p.form.eval_dense(&input), lin_p.claim, "prover linear claim must match V_D");
 
         let bytes = proof.to_bytes();
         let mut sl = bytes.as_slice();
@@ -1756,14 +1749,14 @@ mod tests {
         let mut tv = Transcript::new(b"test-ml");
         let lin_v = verify_mac_link(slots, &ch_a, &macs, &decoded, &mut tv).unwrap();
         assert_eq!(lin_v.claim, lin_p.claim);
-        assert_eq!(lin_v.weights, lin_p.weights);
+        assert_eq!(lin_v.form, lin_p.form);
 
         // Negative: flipping 1 MAC bit causes linear claim mismatch against V_D!
         let mut bad_macs = macs;
         bad_macs[1] ^= 1 << 42;
         let mut tv_bad = Transcript::new(b"test-ml");
         let lin_bad = verify_mac_link(slots, &ch_a, &bad_macs, &decoded, &mut tv_bad).unwrap();
-        assert_ne!(dot_base(&lin_bad.weights, &input), lin_bad.claim);
+        assert_ne!(lin_bad.form.eval_dense(&input), lin_bad.claim);
     }
 
     #[test]

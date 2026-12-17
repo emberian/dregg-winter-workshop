@@ -25,7 +25,7 @@ use crate::mac_link::{
     self, BLOCKS, MAC_BITS, MacLinkError, MacLinkMaskLayout, MacLinkMasks, MacLinkProof,
     MacLinkWitnessSlots, REPS, SHARED_BITS,
 };
-use crate::quad_gkr::{self, GkrError, MaskLayout, QuadGkrMasks, QuadGkrProof};
+use crate::quad_gkr::{self, DirectInput, GkrError, MaskLayout, QuadGkrMasks, QuadGkrProof};
 use crate::template::{LinRef, Template, TemplateBuilder, build_z_powers, eval_all, make_layer_views};
 
 const DEPTH: usize = 9;
@@ -1125,8 +1125,9 @@ fn prove_standalone_inner<S: Scalar<Base = Fp256>>(
     let pub_bits = mac_link::shared_bits(qx, qy, e);
     let layers = make_layer_views(tmpl, &z1_pows, &z2_pows, Some(&pub_bits[..]));
     let vals = eval_all(&layers, input);
-    let (gkr_proof, lin) = quad_gkr::prove_layers(tmpl.one_wire, &layers, &vals, &masks, &mut t)?;
-    let bf_proof = basefold::open(&state, &lin.weights, lin.claim, &mut t)?;
+    let direct = DirectInput { log_len: params.log_deg, one_wire: tmpl.one_wire };
+    let (gkr_proof, lin) = quad_gkr::prove_layers(&direct, &layers, &vals, &masks, &mut t)?;
+    let bf_proof = basefold::open(&state, &lin.form.materialize(), lin.claim, &mut t)?;
     Ok((com, gkr_proof, bf_proof))
 }
 
@@ -1159,8 +1160,9 @@ fn verify_standalone_inner<S: Scalar<Base = Fp256>>(
     let (z1_pows, z2_pows) = build_z_powers(tmpl.num_checks, z1, z2);
     let pub_bits = mac_link::shared_bits(qx, qy, e);
     let layers = make_layer_views(tmpl, &z1_pows, &z2_pows, Some(&pub_bits[..]));
-    let lin = quad_gkr::verify_layers(tmpl.one_wire, &layers, slots.gkr_mask_base, gkr_proof, &mut t)?;
-    basefold::verify(params, com, &lin.weights, lin.claim, bf_proof, &mut t)?;
+    let direct = DirectInput { log_len: params.log_deg, one_wire: tmpl.one_wire };
+    let lin = quad_gkr::verify_layers(&direct, &layers, slots.gkr_mask_base, gkr_proof, &mut t)?;
+    basefold::verify(params, com, &lin.form, lin.claim, bf_proof, &mut t)?;
     Ok(())
 }
 
@@ -1461,8 +1463,9 @@ fn finish_linked_inner<S: Scalar<Base = Fp256>>(
     let layers = make_layer_views(tmpl, &z1_pows, &z2_pows, None);
     let vals = eval_all(&layers, p2.committed.input.clone());
 
+    let direct = DirectInput { log_len: p2.committed.params.log_deg, one_wire: tmpl.one_wire };
     let (gkr_proof, lin_gkr) =
-        quad_gkr::prove_layers(tmpl.one_wire, &layers, &vals, &p2.committed.gkr_masks, &mut p2.transcript)?;
+        quad_gkr::prove_layers(&direct, &layers, &vals, &p2.committed.gkr_masks, &mut p2.transcript)?;
     let (ml_proof, lin_ml) = mac_link::prove_mac_link(
         p2.committed.ml_slots,
         &p2.committed.input,
@@ -1473,14 +1476,10 @@ fn finish_linked_inner<S: Scalar<Base = Fp256>>(
     )?;
 
     let gamma = S::sample_transcript(&mut p2.transcript);
-    let mut weights = lin_gkr.weights;
-    for (dst, &w) in weights.iter_mut().zip(lin_ml.weights.iter()) {
-        if !w.is_zero() {
-            *dst += gamma * w;
-        }
-    }
+    let mut form = lin_gkr.form;
+    form.add_scaled(gamma, lin_ml.form);
     let claim = lin_gkr.claim + gamma * lin_ml.claim;
-    let bf_proof = basefold::open(&p2.committed.state, &weights, claim, &mut p2.transcript)?;
+    let bf_proof = basefold::open(&p2.committed.state, &form.materialize(), claim, &mut p2.transcript)?;
     Ok((p2.committed.com, gkr_proof, ml_proof, bf_proof))
 }
 
@@ -1522,18 +1521,15 @@ fn verify_linked_inner<S: Scalar<Base = Fp256>>(
     let z2 = Fp256::sample_transcript(&mut t);
     let (z1_pows, z2_pows) = build_z_powers(tmpl.num_checks, z1, z2);
     let layers = make_layer_views(tmpl, &z1_pows, &z2_pows, None);
-    let lin_gkr = quad_gkr::verify_layers(tmpl.one_wire, &layers, slots.gkr_mask_base, gkr_proof, &mut t)?;
+    let direct = DirectInput { log_len: params.log_deg, one_wire: tmpl.one_wire };
+    let lin_gkr = quad_gkr::verify_layers(&direct, &layers, slots.gkr_mask_base, gkr_proof, &mut t)?;
     let lin_ml = mac_link::verify_mac_link(ml_slots, &challenges_a, macs, ml_proof, &mut t)?;
 
     let gamma = S::sample_transcript(&mut t);
-    let mut weights = lin_gkr.weights;
-    for (dst, &w) in weights.iter_mut().zip(lin_ml.weights.iter()) {
-        if !w.is_zero() {
-            *dst += gamma * w;
-        }
-    }
+    let mut form = lin_gkr.form;
+    form.add_scaled(gamma, lin_ml.form);
     let claim = lin_gkr.claim + gamma * lin_ml.claim;
-    basefold::verify(params, com, &weights, claim, bf_proof, &mut t)?;
+    basefold::verify(params, com, &form, claim, bf_proof, &mut t)?;
     Ok(link_challenge)
 }
 

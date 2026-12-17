@@ -15,13 +15,24 @@
 //! `num_checks / |F|` per accumulator means every check vanishes. Wire 0 of every intermediate
 //! layer is the constant one (`V_j[0] = V_{j+1}[one] * V_{j+1}[one]`).
 //!
+//! **Copies.** [`Template::stacked`] runs `n` copies of one template in one GKR, laid out as Lean's
+//! `Dsig.Sidecar.QuadCircuit.stack`: copy `c`'s wire `w` of a layer with `2^a` wires per copy is
+//! `w + 2^a c`, and each copy has its own one and its own accumulators. The prover's passes run
+//! copy by copy over the template's entries (in parallel), and the verifier evaluates one copy's
+//! wiring times the copy factor `Σ_{c < n} eq(g_hi, c) eq(u_hi, c) eq(v_hi, c)`
+//! ([`copy_factor`]; `Dsig.Sidecar.Succinct.wiringMle_stack`, `prefixPair_eq`), so its work does not
+//! grow with `n`.
+//!
 //! Producers: the NIST P-256 ECDSA circuit ([`crate::ecdsa`]) is emitted by Rust code onto the
 //! builder; circuits authored and proved in Lean arrive as `QCR1` bytes ([`crate::qcir`]).
 
 use std::collections::HashMap;
 
+use dsig_field::par;
+
+use crate::domain::eq_table;
 use crate::field::{PrimeField, Scalar};
-use crate::quad_gkr::{QuadEntry, QuadLayerOps};
+use crate::quad_gkr::{QuadEntry, QuadLayerOps, WiringPoint};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Coeff<B: PrimeField> {
@@ -96,12 +107,35 @@ pub(crate) struct LayerTemplate<B: PrimeField> {
     pub pub_bit_checks: Vec<(u32, u32)>,
 }
 
-/// A compiled circuit of depth `layers.len()`.
+/// A compiled circuit of depth `layers.len()`, run as `copies` copies.
 pub struct Template<B: PrimeField> {
     pub(crate) one_wire: usize,
     pub(crate) num_checks: usize,
+    /// Input bits of each GKR layer, the copy bits included.
     pub(crate) log_ins: Vec<usize>,
     pub(crate) layers: Vec<LayerTemplate<B>>,
+    pub(crate) copies: usize,
+    pub(crate) log_copies: usize,
+}
+
+/// `⌈log2 n⌉` (Lean `clog2`).
+pub fn clog2(n: usize) -> usize {
+    if n <= 1 { 0 } else { (usize::BITS - (n - 1).leading_zeros()) as usize }
+}
+
+/// `Σ_{c < n} eq(g, c) eq(u, c) eq(v, c)` over the copy bits, one pass from the top bit (Lean
+/// `prefixPair`, equal to that sum by `prefixPair_eq` and `eq3_prodAt`).
+pub(crate) fn copy_factor<S: Scalar>(g: &[S], u: &[S], v: &[S], n: usize) -> S {
+    let k = g.len();
+    debug_assert!(u.len() == k && v.len() == k);
+    let mut a = if n >> k >= 1 { S::ONE } else { S::ZERO };
+    let mut b = S::ONE;
+    for t in (0..k).rev() {
+        let f1 = g[t] * u[t] * v[t];
+        let f0 = (S::ONE - g[t]) * (S::ONE - u[t]) * (S::ONE - v[t]);
+        (a, b) = if (n >> t) % 2 == 0 { (f0 * a + f1 * a, f0 * b + f1 * a) } else { (f0 * b + f1 * a, f0 * b + f1 * b) };
+    }
+    a
 }
 
 impl<B: PrimeField> Template<B> {
@@ -110,6 +144,27 @@ impl<B: PrimeField> Template<B> {
     }
     pub fn log_ins(&self) -> &[usize] {
         &self.log_ins
+    }
+    pub fn copies(&self) -> usize {
+        self.copies
+    }
+    pub fn log_copies(&self) -> usize {
+        self.log_copies
+    }
+    /// Input bits of one copy.
+    pub fn copy_log_input(&self) -> usize {
+        self.layers.last().map_or(0, |l| l.log_in)
+    }
+    /// `n` copies of this one-copy template, each in its own power-of-two block at every layer.
+    pub fn stacked(mut self, n: usize) -> Self {
+        assert!(n >= 1 && self.copies == 1, "stack a one-copy template");
+        assert!(self.layers.iter().all(|l| l.pub_bit_checks.is_empty()), "copies pin public values in the input");
+        self.copies = n;
+        self.log_copies = clog2(n);
+        for l in &mut self.log_ins {
+            *l += self.log_copies;
+        }
+        self
     }
     pub fn num_checks(&self) -> usize {
         self.num_checks
@@ -130,6 +185,8 @@ pub(crate) struct LayerView<'a, B: PrimeField> {
     z1_pows: &'a [B],
     z2_pows: &'a [B],
     pub_bits: Option<&'a [bool]>,
+    copies: usize,
+    log_copies: usize,
 }
 
 pub(crate) fn build_z_powers<B: PrimeField>(num_checks: usize, z1: B, z2: B) -> (Vec<B>, Vec<B>) {
@@ -156,7 +213,14 @@ pub(crate) fn make_layer_views<'a, B: PrimeField>(
     tmpl.layers
         .iter()
         .enumerate()
-        .map(|(l, t)| LayerView { tmpl: t, z1_pows, z2_pows, pub_bits: if l == last { pub_bits } else { None } })
+        .map(|(l, t)| LayerView {
+            tmpl: t,
+            z1_pows,
+            z2_pows,
+            pub_bits: if l == last { pub_bits } else { None },
+            copies: tmpl.copies,
+            log_copies: tmpl.log_copies,
+        })
         .collect()
 }
 
@@ -182,9 +246,33 @@ fn mul_skip<B: PrimeField>(vl: B, vr: B) -> B {
 }
 
 impl<'a, B: PrimeField> LayerView<'a, B> {
+    /// Run `f(c, block)` on every copy's block of `table` (blocks of `2^log_block`), in parallel.
+    fn per_copy<T: Send>(&self, table: &mut [T], log_block: usize, f: impl Fn(usize, &mut [T]) + Sync) {
+        if self.copies == 1 {
+            f(0, &mut table[..1usize << log_block]);
+            return;
+        }
+        let n = self.copies;
+        par::for_each_aligned_chunk_mut(table, 1usize << log_block, 1, |off, chunk| {
+            for (j, blk) in chunk.chunks_mut(1usize << log_block).enumerate() {
+                let c = (off >> log_block) + j;
+                if c >= n {
+                    break;
+                }
+                f(c, blk);
+            }
+        });
+    }
+
     pub(crate) fn eval_base(&self, v_in: &[B]) -> Vec<B> {
+        let (a, b) = (self.tmpl.log_out, self.tmpl.log_in);
+        let mut out = vec![B::ZERO; 1usize << (a + self.log_copies)];
+        self.per_copy(&mut out, a, |c, blk| self.eval_copy(&v_in[c << b..(c + 1) << b], blk));
+        out
+    }
+
+    fn eval_copy(&self, v_in: &[B], out: &mut [B]) {
         let tmpl = self.tmpl;
-        let mut out = vec![B::ZERO; 1usize << tmpl.log_out];
         for e in &tmpl.static_entries {
             let vl = v_in[e.left as usize];
             let vr = v_in[e.right as usize];
@@ -221,21 +309,9 @@ impl<'a, B: PrimeField> LayerView<'a, B> {
                 }
             }
         }
-        out
-    }
-}
-
-impl<'a, B: PrimeField> QuadLayerOps<B> for LayerView<'a, B> {
-    #[inline]
-    fn log_out(&self) -> usize {
-        self.tmpl.log_out
-    }
-    #[inline]
-    fn log_in(&self) -> usize {
-        self.tmpl.log_in
     }
 
-    fn accumulate_phase1<S: Scalar<Base = B>>(&self, w_g: &[S], v_next_base: &[B], a_tbl: &mut [S]) {
+    fn phase1_copy<S: Scalar<Base = B>>(&self, w_g: &[S], v_next_base: &[B], a_tbl: &mut [S]) {
         let tmpl = self.tmpl;
         let entries = &tmpl.static_entries;
         let mut i = 0;
@@ -321,7 +397,7 @@ impl<'a, B: PrimeField> QuadLayerOps<B> for LayerView<'a, B> {
         }
     }
 
-    fn accumulate_phase2<S: Scalar<Base = B>>(&self, w_g: &[S], eq_u: &[S], h_tbl: &mut [S]) {
+    fn phase2_copy<S: Scalar<Base = B>>(&self, w_g: &[S], eq_u: &[S], h_tbl: &mut [S]) {
         let tmpl = self.tmpl;
         let entries = &tmpl.static_entries;
         let mut i = 0;
@@ -380,7 +456,7 @@ impl<'a, B: PrimeField> QuadLayerOps<B> for LayerView<'a, B> {
         }
     }
 
-    fn eval_c_uv<S: Scalar<Base = B>>(&self, w_g: &[S], eq_u: &[S], eq_v: &[S]) -> S {
+    fn wiring_copy<S: Scalar<Base = B>>(&self, w_g: &[S], eq_u: &[S], eq_v: &[S]) -> S {
         let tmpl = self.tmpl;
         let mut total = S::wide_zero();
 
@@ -457,6 +533,38 @@ impl<'a, B: PrimeField> QuadLayerOps<B> for LayerView<'a, B> {
         }
 
         S::wide_reduce(total)
+    }
+}
+
+impl<'a, B: PrimeField> QuadLayerOps<B> for LayerView<'a, B> {
+    #[inline]
+    fn log_out(&self) -> usize {
+        self.tmpl.log_out + self.log_copies
+    }
+    #[inline]
+    fn log_in(&self) -> usize {
+        self.tmpl.log_in + self.log_copies
+    }
+
+    fn accumulate_phase1<S: Scalar<Base = B>>(&self, w_g: &[S], v_next_base: &[B], a_tbl: &mut [S]) {
+        let (a, b) = (self.tmpl.log_out, self.tmpl.log_in);
+        self.per_copy(a_tbl, b, |c, blk| {
+            self.phase1_copy(&w_g[c << a..(c + 1) << a], &v_next_base[c << b..(c + 1) << b], blk)
+        });
+    }
+
+    fn accumulate_phase2<S: Scalar<Base = B>>(&self, w_g: &[S], eq_u: &[S], h_tbl: &mut [S]) {
+        let (a, b) = (self.tmpl.log_out, self.tmpl.log_in);
+        self.per_copy(h_tbl, b, |c, blk| self.phase2_copy(&w_g[c << a..(c + 1) << a], &eq_u[c << b..(c + 1) << b], blk));
+    }
+
+    /// One copy's wiring at the per-copy parts of the points, the output table scaled by the copy
+    /// factor of each point's copy part.
+    fn eval_wiring<S: Scalar<Base = B>>(&self, pt: &WiringPoint<'_, S>) -> S {
+        let (a, b) = (self.tmpl.log_out, self.tmpl.log_in);
+        let (u_hi, v_hi) = (&pt.u[b..], &pt.v[b..]);
+        let w_g = pt.output_table(a, |g_hi| copy_factor(g_hi, u_hi, v_hi, self.copies));
+        self.wiring_copy(&w_g, &eq_table(&pt.u[..b]), &eq_table(&pt.v[..b]))
     }
 }
 
@@ -721,6 +829,46 @@ impl<B: PrimeField> TemplateBuilder<B> {
                 }
             })
             .collect();
-        Template { one_wire: self.one_wire_input, num_checks: self.next_check_idx as usize, log_ins, layers }
+        Template {
+            one_wire: self.one_wire_input,
+            num_checks: self.next_check_idx as usize,
+            log_ins,
+            layers,
+            copies: 1,
+            log_copies: 0,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fields::Fp25519Ext2;
+    use crate::linear_form::eq_at;
+    use dsig_field::rng::XofRng;
+
+    #[test]
+    fn copy_factor_is_the_sum_over_copies() {
+        let mut rng = XofRng::from_seed([0x3c; 32]);
+        for k in 0..6 {
+            let pt = |rng: &mut XofRng| (0..k).map(|_| Fp25519Ext2::sample_rng(rng)).collect::<Vec<_>>();
+            let (g, u, v) = (pt(&mut rng), pt(&mut rng), pt(&mut rng));
+            for n in 0..=(1usize << k) + 1 {
+                let mut sum = Fp25519Ext2::ZERO;
+                for c in 0..n.min(1 << k) {
+                    sum += eq_at(&g, c) * eq_at(&u, c) * eq_at(&v, c);
+                }
+                assert_eq!(copy_factor(&g, &u, &v, n), sum, "k = {k}, n = {n}");
+            }
+            if k > 0 {
+                let full = copy_factor(&g, &u, &v, 1 << k);
+                let mut prod = Fp25519Ext2::ONE;
+                for t in 0..k {
+                    prod *= g[t] * u[t] * v[t] + (Fp25519Ext2::ONE - g[t]) * (Fp25519Ext2::ONE - u[t]) * (Fp25519Ext2::ONE - v[t]);
+                }
+                assert_eq!(full, prod);
+            }
+        }
+        assert_eq!((clog2(0), clog2(1), clog2(2), clog2(3), clog2(3343), clog2(4096), clog2(4097)), (0, 0, 1, 2, 12, 12, 13));
     }
 }

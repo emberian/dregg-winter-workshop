@@ -15,6 +15,7 @@ use dsig_field::Transcript;
 use crate::basefold::PAD_SLOTS;
 use crate::domain::{PAR_MIN_PAIRS, eq_table, eq_table_scaled, fold_scalar_in_place};
 use crate::field::{PrimeField, Scalar};
+use crate::linear_form::{LinearForm, push_slot_weight};
 
 /// Input-layer index holding the pinned constant `1` (just above the MDS pad slots).
 pub const ONE_WIRE: usize = PAD_SLOTS;
@@ -72,7 +73,33 @@ pub(crate) trait QuadLayerOps<B: PrimeField> {
     fn log_in(&self) -> usize;
     fn accumulate_phase1<S: Scalar<Base = B>>(&self, w_g: &[S], v_next_base: &[B], a_tbl: &mut [S]);
     fn accumulate_phase2<S: Scalar<Base = B>>(&self, w_g: &[S], eq_u: &[S], h_tbl: &mut [S]);
-    fn eval_c_uv<S: Scalar<Base = B>>(&self, w_g: &[S], eq_u: &[S], eq_v: &[S]) -> S;
+    /// The wiring's multilinear extension `Σ c (alpha eq(p, g) + beta eq(q, g)) eq(u, l) eq(v, r)`
+    /// at the verifier's points (`q` absent at the output layer).
+    fn eval_wiring<S: Scalar<Base = B>>(&self, pt: &WiringPoint<'_, S>) -> S;
+}
+
+/// The points at which a verifier evaluates one layer's wiring.
+pub(crate) struct WiringPoint<'a, S: Scalar> {
+    pub p: &'a [S],
+    pub alpha: S,
+    pub q: Option<&'a [S]>,
+    pub beta: S,
+    pub u: &'a [S],
+    pub v: &'a [S],
+}
+
+impl<S: Scalar> WiringPoint<'_, S> {
+    /// `alpha eq(p, ·) + beta eq(q, ·)` on the low `bits` output bits, each point's high part
+    /// scaled by `factor(high part)`.
+    pub(crate) fn output_table(&self, bits: usize, factor: impl Fn(&[S]) -> S) -> Vec<S> {
+        let mut w = eq_table_scaled(&self.p[..bits], self.alpha * factor(&self.p[bits..]));
+        if let Some(q) = self.q {
+            for (dst, e) in w.iter_mut().zip(eq_table_scaled(&q[..bits], self.beta * factor(&q[bits..]))) {
+                *dst += e;
+            }
+        }
+        w
+    }
 }
 
 impl<B: PrimeField> QuadLayerOps<B> for QuadLayer<B> {
@@ -145,7 +172,10 @@ impl<B: PrimeField> QuadLayerOps<B> for QuadLayer<B> {
         }
     }
 
-    fn eval_c_uv<S: Scalar<Base = B>>(&self, w_g: &[S], eq_u: &[S], eq_v: &[S]) -> S {
+    fn eval_wiring<S: Scalar<Base = B>>(&self, pt: &WiringPoint<'_, S>) -> S {
+        let w_g = pt.output_table(self.log_out, |_| S::ONE);
+        let eq_u = eq_table(pt.u);
+        let eq_v = eq_table(pt.v);
         let entries = &self.entries;
         let mut total = S::wide_zero();
         let mut i = 0;
@@ -329,23 +359,23 @@ impl<S: Scalar> LibraMask<S> {
     }
 
     /// Add linear weights for `scale * (sum_{x in {0,1}^n} M(x))` to `weights`.
-    fn add_sum_weights(n: usize, cubic_last: bool, base_slot: usize, scale: S, weights: &mut [S]) {
+    fn add_sum_weights(n: usize, cubic_last: bool, base_slot: usize, scale: S, weights: &mut Vec<(usize, S)>) {
         let stride = S::BASE_SLOTS;
         let pow_n = scale * pow2_scalar::<S>(n);
         let pow_nm1 = scale * pow2_scalar::<S>(n - 1);
         let mut pos = base_slot;
-        S::add_slot_weight(pow_n, pos, weights);
+        push_slot_weight(weights, pow_n, pos);
         pos += stride;
         for _ in 0..n {
-            S::add_slot_weight(pow_nm1, pos, weights);
+            push_slot_weight(weights, pow_nm1, pos);
             pos += stride;
         }
         for _ in 0..n {
-            S::add_slot_weight(pow_nm1, pos, weights);
+            push_slot_weight(weights, pow_nm1, pos);
             pos += stride;
         }
         if cubic_last {
-            S::add_slot_weight(pow_nm1, pos, weights);
+            push_slot_weight(weights, pow_nm1, pos);
         }
     }
 
@@ -355,24 +385,24 @@ impl<S: Scalar> LibraMask<S> {
         cubic_last: bool,
         base_slot: usize,
         scale: S,
-        weights: &mut [S],
+        weights: &mut Vec<(usize, S)>,
     ) {
         let n = point.len();
         let stride = S::BASE_SLOTS;
         let mut pos = base_slot;
-        S::add_slot_weight(scale, pos, weights);
+        push_slot_weight(weights, scale, pos);
         pos += stride;
         for &x in point {
-            S::add_slot_weight(scale * x, pos, weights);
+            push_slot_weight(weights, scale * x, pos);
             pos += stride;
         }
         for &x in point {
-            S::add_slot_weight(scale * x.square(), pos, weights);
+            push_slot_weight(weights, scale * x.square(), pos);
             pos += stride;
         }
         if cubic_last {
             let xl = point[n - 1];
-            S::add_slot_weight(scale * xl.square() * xl, pos, weights);
+            push_slot_weight(weights, scale * xl.square() * xl, pos);
         }
     }
 }
@@ -580,11 +610,43 @@ pub enum GkrError {
     Sumcheck,
 }
 
-/// Output of `prove` / `verify`: the single combined linear query `<V_D, weights> = claim`
+/// Output of `prove` / `verify`: the single combined linear query `<V_D, form> = claim`
 /// to discharge via `CircleBaseFold`.
 pub struct FinalLinearClaim<S: Scalar> {
-    pub weights: Vec<S>,
+    pub form: LinearForm<S>,
     pub claim: S,
+}
+
+/// How the GKR's input layer sits in the committed vector `V_D`, and what the committed vector
+/// pins besides the GKR's claims.
+pub(crate) trait InputMap<S: Scalar> {
+    /// `log2 |V_D|`.
+    fn log_len(&self) -> usize;
+    /// Add the linear weights on `V_D` whose value is `scale * V_in~(point)`, `V_in` the GKR's
+    /// input layer.
+    fn add_eval(&self, point: &[S], scale: S, form: &mut LinearForm<S>);
+    /// Add the pinned slots (the constant ones, public values) to the batch.
+    fn add_pins(&self, batch: &mut LinearBatch<S>, t: &mut Transcript);
+}
+
+/// The GKR's input layer is `V_D` itself, with the one at `one_wire` (the P-256 circuit).
+pub(crate) struct DirectInput {
+    pub log_len: usize,
+    pub one_wire: usize,
+}
+
+impl<S: Scalar> InputMap<S> for DirectInput {
+    fn log_len(&self) -> usize {
+        self.log_len
+    }
+    fn add_eval(&self, point: &[S], scale: S, form: &mut LinearForm<S>) {
+        form.add_eq(scale, point);
+    }
+    fn add_pins(&self, batch: &mut LinearBatch<S>, _t: &mut Transcript) {
+        let sc = batch.next_scale();
+        batch.form.add_points(vec![(self.one_wire, sc)]);
+        batch.claim += sc;
+    }
 }
 
 /// Run one masked sumcheck phase for `sum_x F(x) * V'(x) + M(x) = total_claim`, taking
@@ -811,27 +873,27 @@ fn verify_phase<S: Scalar>(
 }
 
 /// Accumulator that batches linear checks `<V_D, w_i> = target_i` with powers of `eta`.
-struct LinearBatch<S: Scalar> {
-    weights: Vec<S>,
-    claim: S,
+pub(crate) struct LinearBatch<S: Scalar> {
+    pub form: LinearForm<S>,
+    pub claim: S,
     eta: S,
     eta_pow: S,
 }
 
 impl<S: Scalar> LinearBatch<S> {
-    fn new(len: usize, eta: S) -> Self {
-        Self { weights: vec![S::ZERO; len], claim: S::ZERO, eta, eta_pow: S::ONE }
+    fn new(log_len: usize, eta: S) -> Self {
+        Self { form: LinearForm::new(log_len), claim: S::ZERO, eta, eta_pow: S::ONE }
     }
 
     #[inline]
-    fn next_scale(&mut self) -> S {
+    pub fn next_scale(&mut self) -> S {
         let s = self.eta_pow;
         self.eta_pow *= self.eta;
         s
     }
 
     fn finish(self) -> FinalLinearClaim<S> {
-        FinalLinearClaim { weights: self.weights, claim: self.claim }
+        FinalLinearClaim { form: self.form, claim: self.claim }
     }
 }
 
@@ -855,11 +917,12 @@ pub fn prove<S: Scalar>(
     masks: &QuadGkrMasks<S>,
     t: &mut Transcript,
 ) -> Result<(QuadGkrProof<S>, FinalLinearClaim<S>), GkrError> {
-    prove_layers(prog.one_wire, &prog.layers, layer_vals, masks, t)
+    let input = DirectInput { log_len: prog.log_input(), one_wire: prog.one_wire };
+    prove_layers(&input, &prog.layers, layer_vals, masks, t)
 }
 
-pub(crate) fn prove_layers<S: Scalar, L: QuadLayerOps<S::Base>>(
-    one_wire: usize,
+pub(crate) fn prove_layers<S: Scalar, L: QuadLayerOps<S::Base>, I: InputMap<S>>(
+    input: &I,
     layers: &[L],
     layer_vals: &[Vec<S::Base>],
     masks: &QuadGkrMasks<S>,
@@ -985,7 +1048,7 @@ pub(crate) fn prove_layers<S: Scalar, L: QuadLayerOps<S::Base>>(
 
     let log_ins: Vec<usize> = layers.iter().map(|l| l.log_in()).collect();
     let final_claim = build_final_linear_claim(
-        one_wire,
+        input,
         &log_ins,
         &masks.layout,
         &cur_p,
@@ -1006,11 +1069,15 @@ pub fn verify<S: Scalar>(
     proof: &QuadGkrProof<S>,
     t: &mut Transcript,
 ) -> Result<FinalLinearClaim<S>, GkrError> {
-    verify_layers(prog.one_wire, &prog.layers, mask_base_slot, proof, t)
+    let input = DirectInput { log_len: prog.log_input(), one_wire: prog.one_wire };
+    verify_layers(&input, &prog.layers, mask_base_slot, proof, t)
 }
 
-pub(crate) fn verify_layers<S: Scalar, L: QuadLayerOps<S::Base>>(
-    one_wire: usize,
+/// Verify every layer. The verifier's work per layer is its sum-checks and one evaluation of the
+/// layer's wiring at the challenge points ([`QuadLayerOps::eval_wiring`]); no table of the
+/// layer's size is built.
+pub(crate) fn verify_layers<S: Scalar, L: QuadLayerOps<S::Base>, I: InputMap<S>>(
+    input: &I,
     layers: &[L],
     mask_base_slot: usize,
     proof: &QuadGkrProof<S>,
@@ -1022,8 +1089,7 @@ pub(crate) fn verify_layers<S: Scalar, L: QuadLayerOps<S::Base>>(
     }
     let log_ins: Vec<usize> = layers.iter().map(|l| l.log_in()).collect();
     let layout = MaskLayout::compute_from_log_ins::<S>(&log_ins, mask_base_slot);
-    let input_len = 1usize << *log_ins.last().expect("non-empty layers");
-    if mask_base_slot + layout.total_base_slots > input_len {
+    if mask_base_slot + layout.total_base_slots > 1usize << input.log_len() {
         return Err(GkrError::MaskBudget);
     }
 
@@ -1038,13 +1104,6 @@ pub(crate) fn verify_layers<S: Scalar, L: QuadLayerOps<S::Base>>(
 
     for (j, (layer, lp)) in layers.iter().zip(proof.layers.iter()).enumerate() {
         let has_rand_next = j + 1 < d;
-        let mut w_g = eq_table_scaled(&cur_p, cur_alpha);
-        if let Some(ref q) = cur_q {
-            for (dst, eqv) in w_g.iter_mut().zip(eq_table_scaled(q, cur_beta)) {
-                *dst += eqv;
-            }
-        }
-
         let (prev_rand_slot, prev_ca, prev_cb) = if j > 0 {
             let prev_slot = layout.layers[j - 1].0;
             let n_out = layer.log_out();
@@ -1081,9 +1140,14 @@ pub(crate) fn verify_layers<S: Scalar, L: QuadLayerOps<S::Base>>(
         let (v_star, v2) = verify_phase(&lp.phase2, layer.log_in(), has_rand_next, v1 + lp.s2, b"gkr/p2", t)?;
         S::absorb_slice(t, b"gkr/yv", &[lp.y_v]);
 
-        let eq_u = eq_table(&u_star);
-        let eq_v = eq_table(&v_star);
-        let c_uv = layer.eval_c_uv(&w_g, &eq_u, &eq_v);
+        let c_uv = layer.eval_wiring(&WiringPoint {
+            p: &cur_p,
+            alpha: cur_alpha,
+            q: cur_q.as_deref(),
+            beta: cur_beta,
+            u: &u_star,
+            v: &v_star,
+        });
         let m2_rhs = v2 - lp.y_u * c_uv * lp.y_v;
         relations.push(MaskRelation::Phase2Eval { layer_idx: j, v_star: v_star.clone(), rhs: m2_rhs });
 
@@ -1097,7 +1161,7 @@ pub(crate) fn verify_layers<S: Scalar, L: QuadLayerOps<S::Base>>(
     }
 
     Ok(build_final_linear_claim(
-        one_wire,
+        input,
         &log_ins,
         &layout,
         &cur_p,
@@ -1111,8 +1175,8 @@ pub(crate) fn verify_layers<S: Scalar, L: QuadLayerOps<S::Base>>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn build_final_linear_claim<S: Scalar>(
-    one_wire: usize,
+fn build_final_linear_claim<S: Scalar, I: InputMap<S>>(
+    input: &I,
     log_ins: &[usize],
     layout: &MaskLayout,
     p_in: &[S],
@@ -1124,30 +1188,23 @@ fn build_final_linear_claim<S: Scalar>(
     t: &mut Transcript,
 ) -> FinalLinearClaim<S> {
     let d = log_ins.len();
-    let input_len = 1usize << *log_ins.last().expect("non-empty layers");
     let eta = S::sample_transcript(t);
-    let mut batch = LinearBatch::new(input_len, eta);
+    let mut batch = LinearBatch::new(input.log_len(), eta);
 
-    // 1. Input-layer evaluation claim: `<V_D, alpha * eq(p_in) + beta * eq(q_in)> == claim_in`.
+    // 1. The input layer's evaluation claim: `alpha V_in~(p_in) + beta V_in~(q_in) == claim_in`.
     {
         let sc = batch.next_scale();
-        let eq_p = eq_table_scaled(p_in, sc * alpha_in);
-        let eq_q = eq_table_scaled(q_in, sc * beta_in);
-        for i in 0..input_len {
-            batch.weights[i] += eq_p[i] + eq_q[i];
-        }
+        input.add_eval(p_in, sc * alpha_in, &mut batch.form);
+        input.add_eval(q_in, sc * beta_in, &mut batch.form);
         batch.claim += sc * claim_in;
     }
 
-    // 2. Pinned constant wire `V_D[one_wire] == 1`.
-    {
-        let sc = batch.next_scale();
-        batch.weights[one_wire] += sc;
-        batch.claim += sc;
-    }
+    // 2. The pinned slots.
+    input.add_pins(&mut batch, t);
 
-    // 3. All `3 * D` mask linear relations.
+    // 3. All `3 * D` mask linear relations, on the mask slots.
     let stride = S::BASE_SLOTS;
+    let mut points = Vec::new();
     for rel in relations {
         let sc = batch.next_scale();
         match rel {
@@ -1161,10 +1218,10 @@ fn build_final_linear_claim<S: Scalar>(
                 let n = log_ins[*layer_idx];
                 let has_rand = *layer_idx + 1 < d;
                 let p1_slot = layout.layers[*layer_idx].1;
-                LibraMask::add_sum_weights(n, has_rand, p1_slot, sc, &mut batch.weights);
+                LibraMask::add_sum_weights(n, has_rand, p1_slot, sc, &mut points);
                 if let Some(rs) = *prev_rand_slot {
-                    S::add_slot_weight(-(sc * *prev_rand_coeff_a), rs, &mut batch.weights);
-                    S::add_slot_weight(-(sc * *prev_rand_coeff_b), rs + stride, &mut batch.weights);
+                    push_slot_weight(&mut points, -(sc * *prev_rand_coeff_a), rs);
+                    push_slot_weight(&mut points, -(sc * *prev_rand_coeff_b), rs + stride);
                 }
                 batch.claim += sc * *s1;
             }
@@ -1173,18 +1230,19 @@ fn build_final_linear_claim<S: Scalar>(
                 let has_rand = *layer_idx + 1 < d;
                 let p1_slot = layout.layers[*layer_idx].1;
                 let p2_slot = layout.layers[*layer_idx].2;
-                LibraMask::add_sum_weights(n, has_rand, p2_slot, sc, &mut batch.weights);
-                LibraMask::add_eval_weights(u_star, has_rand, p1_slot, -sc, &mut batch.weights);
+                LibraMask::add_sum_weights(n, has_rand, p2_slot, sc, &mut points);
+                LibraMask::add_eval_weights(u_star, has_rand, p1_slot, -sc, &mut points);
                 batch.claim += sc * *s2;
             }
             MaskRelation::Phase2Eval { layer_idx, v_star, rhs } => {
                 let has_rand = *layer_idx + 1 < d;
                 let p2_slot = layout.layers[*layer_idx].2;
-                LibraMask::add_eval_weights(v_star, has_rand, p2_slot, sc, &mut batch.weights);
+                LibraMask::add_eval_weights(v_star, has_rand, p2_slot, sc, &mut points);
                 batch.claim += sc * *rhs;
             }
         }
     }
+    batch.form.add_points(points);
 
     batch.finish()
 }
@@ -1243,7 +1301,7 @@ mod tests {
         let mut tp = Transcript::new(b"test-gkr");
         tp.absorb(b"root", &com.root);
         let (gkr_proof, lin_p) = prove(&prog, &vals, &masks, &mut tp).unwrap();
-        let pcs_proof = basefold::open(&state, &lin_p.weights, lin_p.claim, &mut tp).unwrap();
+        let pcs_proof = basefold::open(&state, &lin_p.form.materialize(), lin_p.claim, &mut tp).unwrap();
 
         let gkr_bytes = gkr_proof.to_bytes();
         let mut slice = gkr_bytes.as_slice();
@@ -1255,14 +1313,15 @@ mod tests {
         tv.absorb(b"root", &com.root);
         let lin_v = verify(&prog, mask_base, &gkr_dec, &mut tv).unwrap();
         assert_eq!(lin_v.claim, lin_p.claim);
-        basefold::verify(&params, &com, &lin_v.weights, lin_v.claim, &pcs_proof, &mut tv).unwrap();
+        assert_eq!(lin_v.form, lin_p.form);
+        basefold::verify(&params, &com, &lin_v.form, lin_v.claim, &pcs_proof, &mut tv).unwrap();
 
         let mut bad_gkr = gkr_dec.clone();
         bad_gkr.layers[0].y_u += S::ONE;
         let mut tv_bad = Transcript::new(b"test-gkr");
         tv_bad.absorb(b"root", &com.root);
         let lin_bad = verify(&prog, mask_base, &bad_gkr, &mut tv_bad).unwrap();
-        assert!(basefold::verify(&params, &com, &lin_bad.weights, lin_bad.claim, &pcs_proof, &mut tv_bad).is_err());
+        assert!(basefold::verify(&params, &com, &lin_bad.form, lin_bad.claim, &pcs_proof, &mut tv_bad).is_err());
     }
 
     #[test]
