@@ -546,8 +546,8 @@ def cs (j : Nat) : Nat := nargs + j
 
 /-- The state after an accepted block. The recent times move down one place, from the oldest,
 so that each is read before it is overwritten. -/
-def blockBody (b : BlockOut) : BBody :=
-  sets (((List.range 10).reverse.map fun i => (cs (Cell.recent + i + 1), c (Cell.recent + i))) ++
+def blockList (b : BlockOut) : List (Nat × BExp) :=
+  (((List.range 10).reverse.map fun i => (cs (Cell.recent + i + 1), c (Cell.recent + i))) ++
     [(cs Cell.recent, o Op.time)] ++
     load 4 Op.hash (cs Cell.tip) ++
     [(cs Cell.count, .add (c Cell.count) (.lit 1)), (cs Cell.tipTime, o Op.time),
@@ -558,6 +558,9 @@ def blockBody (b : BlockOut) : BBody :=
     load 7 Op.ledgerPost (cs Cell.ledger) ++
     load 6 Op.spineTip (cs Cell.spineTip) ++
     [(cs (Cell.spineTip + 6), .and (o (Op.spineTip + 6)) (.lit 65535))])
+
+/-- The state after an accepted block, written in the order of `blockList`. -/
+def blockBody (b : BlockOut) : BBody := sets (blockList b)
 
 def blockP : PArm Why where
   tag := 1
