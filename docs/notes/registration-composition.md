@@ -1,6 +1,6 @@
 # Joining registration and encrypted selection under one provider
 
-[Catgrad graph and equations](cox-catgrad.md) · [Single-proof games](cox-security.md) · [Lean algebra](../../hfhss/lean/Hfhss/BonsaiQuadratic.lean) · [Joint extraction test](../../scripts/epoch27/registration_composition.py)
+[Catgrad graph and equations](cox-catgrad.md) · [Single-proof games](cox-security.md) · [Lean algebra](../../hfhss/lean/Hfhss/BonsaiQuadratic.lean)
 
 The important quantifier is **one table opening in one accepted exchange**. Two stand-alone knowledge extractors could output different adaptive statements. The following classical random-oracle reduction uses one initial accepting run, then forks two different prefixes of that same run. The full transcripts in the forks need not agree. The oracle inputs fix the join.
 
@@ -58,7 +58,7 @@ This direct argument avoids composing independent marginal probabilities. For th
 
 ## From forks to one answer
 
-For each ρ the three c responses yield slopes opening W,Z,T. Different openings on any branch give a generator relation. Otherwise the slopes are common across all 146 branches. The intercepts also open A_w,A_z,A_t by linearity. The scalar openings computed from the responses have a second divided difference committing to the identity. Either that difference yields a generator relation, or the quadratic term vanishes and the scalar intercept and slope open D₀,D₁. This recovers the five masking openings at each sampled ρ. The same degree-at-most-145 residual vanishes at 146 distinct points, forcing every equation and legal byte. See the [extractor](../../scripts/epoch27/challenge_game.py) and [Lean roots and byte realization results](../../hfhss/lean/Hfhss/BonsaiQuadratic.lean). The proof here uses the 146-by-three tree directly. It does not try to trigger the looser 147-times-cardinality count theorem using a sparse tree of 438 leaves.
+For each ρ the three c responses yield slopes opening W,Z,T. Different openings on any branch give a generator relation. Otherwise the slopes are common across all 146 branches. The intercepts also open A_w,A_z,A_t by linearity. The scalar openings computed from the responses have a second divided difference committing to the identity. Either that difference yields a generator relation, or the quadratic term vanishes and the scalar intercept and slope open D₀,D₁. This recovers the five masking openings at each sampled ρ. The same degree-at-most-145 residual vanishes at 146 distinct points, forcing every equation and legal byte. See the [joint extraction test](#what-ran) and the [Lean roots and byte realization results](../../hfhss/lean/Hfhss/BonsaiQuadratic.lean). The proof here uses the 146-by-three tree directly. It does not try to trigger the looser 147-times-cardinality count theorem using a sparse tree of 438 leaves.
 
 For the online fork subtract the two response vectors and divide by the difference of e values. The first messages cancel. The resulting (v₀,v₁,b_t,u) satisfies the lookup image equations
 
@@ -70,6 +70,6 @@ The anchor fixes T in both extracted statements. Compare these openings for T an
 
 ## What ran
 
-Run `python3 -B scripts/epoch27/registration_composition.py` with libsodium. The local test prover uses a reproducible mask tape to create controlled forks. The anchor goes through the ordinary hashed verifier and the opposite answer challenge is accepted only under a locally programmed oracle. The extractor checked **438 registration leaves, 730 mask openings and two online answers**. It recovered the same table values and blinder and verified the exact ciphertext equation. A repeated answer, an independent valid proof for the same query and a 145-branch registration tree all failed as extraction inputs.
+The joint extraction test uses libsodium. Its local test prover uses a reproducible mask tape to create controlled forks. The anchor goes through the ordinary hashed verifier and the opposite answer challenge is accepted only under a locally programmed oracle. The extractor checked **438 registration leaves, 730 mask openings and two online answers**. It recovered the same table values and blinder and verified the exact ciphertext equation. A repeated answer, an independent valid proof for the same query and a 145-branch registration tree all failed as extraction inputs.
 
 This exercises transcript algebra with chosen forks. The heavy-prefix reduction above is a mathematical argument, not an implementation that rewinds a deployed prover or a machine-checked security theorem. The printed example for 2⁴⁰ queries of each class has base term 2.249×10⁻⁶² before δ, runtime and the generator assumption. It is not a security-level estimate. Never recycle the demonstration masks in a real registration.

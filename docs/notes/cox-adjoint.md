@@ -1,6 +1,6 @@
 # A single residual linkage for a whole stack
 
-[Executable experiment](../../scripts/epoch27/adjoint_chain.py) · [Structured weight arithmetic](cox-architecture.md)
+[Structured weight arithmetic](cox-architecture.md)
 
 One triangular sum eliminates every hidden residual boundary from the committed witness. The proof reduces an arbitrary number of layers to three cubic sumchecks and three evaluations. Public Kronecker factors let the verifier evaluate both weight queries directly. This leaves **one opening of one committed product tensor**. Our experiment implements all the sumchecks and treats authentication of that opening as an ideal oracle. It has no cryptographic commitment implementation, hiding guarantee or noninteractive transform.
 
@@ -67,7 +67,7 @@ The deliberately weakened control drops c−x and B(i,qᵢ) together. It still t
 
 ## Cost and measured controls
 
-The dense reductions make one contraction over W after the first sumcheck and one over D after the second. This costs one extra pass over 17,112,760,320 unpadded weight entries at the full FFN dimensions, amortized across jobs. Opening the dense model would incur further costs. In the rank-two [Kronecker construction](../../scripts/epoch27/proof_arch.py), the challenge vector factors along both output axes. Contract each small factor first and form the outer product on the input axes. This works for both the prover's projections and the verifier's point evaluations. No expanded model is constructed. The public model has 7,323,648 signed factor entries and each position needs 695,205,888 integer factor MACs plus gates, modular reductions and residual additions.
+The dense reductions make one contraction over W after the first sumcheck and one over D after the second. This costs one extra pass over 17,112,760,320 unpadded weight entries at the full FFN dimensions, amortized across jobs. Opening the dense model would incur further costs. In the rank-two Kronecker construction, the challenge vector factors along both output axes. Contract each small factor first and form the outer product on the input axes. This works for both the prover's projections and the verifier's point evaluations. No expanded model is constructed. The public model has 7,323,648 signed factor entries and each position needs 695,205,888 integer factor MACs plus gates, modular reductions and residual additions.
 
 The tiny rank-two control expanded the entire 64-layer model and compared every hidden vector, every product and every sumcheck message with the factored implementation. All matched. For the larger runs the hidden axes are 80 × 64 and gate axes 136 × 128, padded to 8,192 and 32,768. Each run accepted its honest statement. Replaying the same transcript after changing one W factor, a D factor, one public output, or a T entry failed all four times.
 
@@ -81,13 +81,3 @@ First runs on one pinned hbox CPU core with Python and NumPy. Time includes in-p
 Moving the T edit from the last padded entry to the first active one also gave four rejections on both repeat runs. The single-job repeat took 0.516 s forward plus 1.573 s for the argument. Eight jobs took 4.749 s plus 12.537 s, for 3.64× combined.
 
 The 196 values would occupy 784 bytes at four bytes each before the T opening, commitment, verifier coins or protocol metadata. T itself occupies 64 MiB when padded at four bytes per field element. The reference prover retains U,V,H alongside T and works in int64. The witness reduction alone does not achieve a streaming prover. Dropping those arrays would require recomputation or a different commitment schedule. Jobs share the model and challenge schedule, so this design favors groups of independent computations.
-
-Run with NumPy and Python 3.10 or later. The no-argument command includes the dense falsifiers and dense-versus-factored transcript comparison.
-
-```sh
-python3 -B scripts/epoch27/adjoint_chain.py
-export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 SWARM_MEM_MAX=3G
-for jobs in 1 8; do
-  swarm-build taskset -c 17 python3 -B scripts/epoch27/adjoint_chain.py --full "$jobs"
-done
-```

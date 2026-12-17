@@ -2,7 +2,7 @@
 
 A block can share a projection of each expert matrix while testing every invocation separately. **Keep the random coefficient on the original token and route slot.** Giving the two branches of one token the same coefficient can hide opposite errors, even when the errors change the gated result.
 
-Run `python3 -B scripts/epoch27/route_cost.py` from the repository root. The [script](../../scripts/epoch27/route_cost.py) enumerates two small mathematical controls and prints scenarios. It uses no model data. The counts below describe a proposed verification pass over coefficients. They say nothing yet about proving seconds, proof bytes or the throughput of autoregressive generation.
+Two small mathematical controls were enumerated alongside the scenarios. It uses no model data. The counts below describe a proposed verification pass over coefficients. They say nothing yet about proving seconds, proof bytes or the throughput of autoregressive generation.
 
 ## Size of the target
 
@@ -17,12 +17,12 @@ For T positions, E equal-size experts per layer and k distinct selections per po
     k ≤ U ≤ D = min(E, kT)
     E[U] = E · (1 − (1 − k/E)^T)     under independent uniform k-subsets
 
-Repeated selections attain the lower bound. Taking consecutive groups of k from a cyclic list of E IDs attains the upper bound. For the mean, sum the probabilities of ever seeing each ID. Uniform marginal probabilities alone are insufficient. Draw one random subset and reuse it throughout the block and the mean stays at k. The script enumerates all route sequences for E from 2 through 5, every valid k and T from 1 through 3, checking both extrema and the mean.
+Repeated selections attain the lower bound. Taking consecutive groups of k from a cyclic list of E IDs attains the upper bound. For the mean, sum the probabilities of ever seeing each ID. Uniform marginal probabilities alone are insufficient. Draw one random subset and reuse it throughout the block and the mean stays at k. The control enumerates all route sequences for E from 2 through 5, every valid k and T from 1 through 3, checking both extrema and the mean.
 
 Let C be common parameters touched every position and M the size of one expert summed over routed layers. We assume the same E,k at each such layer and count each layer's weights separately. Separate scans cost T(C+kM). A pass paying for the actual union costs C plus the sum of layer-specific expert sizes times their respective U. A fixed schedule with D slots per layer costs C+DM. It requires a way to select matrices privately when D < E.
 
 * The [Qwen4-35B-A3B card](https://huggingface.co/Qwen/Qwen4-35B-A3B#model-overview) gives 40 layers, hidden width 2,048, expert width 512, 8 of 256 routed and one shared. Count three matrices per expert, so C = M = 40 × 3 × 2,048 × 512 for the **expert matrices only**. The remainder of the model is excluded.
-* For two **hypothetical** backbones solve C+EM = 2,400 and C+kM = 71 in billions. A uses E = 512 and k = 10, as in the [older Qwen3.8 config](https://huggingface.co/Qwen/Qwen3.8-2.4T-A95B/blob/main/config.json). B uses E = 1,024 and k = 8 to test sensitivity. These yield C = 24.606B and 52.661B. Using 8 of 256 for Max in this model would require at least 75B active even at C = 0. The script rejects that fit.
+* For two **hypothetical** backbones solve C+EM = 2,400 and C+kM = 71 in billions. A uses E = 512 and k = 10, as in the [older Qwen3.8 config](https://huggingface.co/Qwen/Qwen3.8-2.4T-A95B/blob/main/config.json). B uses E = 1,024 and k = 8 to test sensitivity. These yield C = 24.606B and 52.661B. Using 8 of 256 for Max in this model would require at least 75B active even at C = 0. The scenario calculation rejects that fit.
 
 | Scope | T | Separate (B) | Repeated (B) | Uniform mean (B) | Fixed cap (B) | Separate / cap |
 |---|---:|---:|---:|---:|---:|---:|
@@ -49,7 +49,7 @@ The right side projects each matrix once. The token-side work still scales with 
 
 Indeed, v lands in the kernel with probability q^(−rank R). Otherwise one linear constraint on r remains. More positions can raise the rank but correlated errors can stay rank one. A block supplies no automatic exponential amplification. This is an interactive field identity conditional on binding. Integer ranges, nonlinearities, rounding, commitment security and challenge generation are separate obligations.
 
-In the script two positions each use two experts. One coordinate on the first position's two outputs changes by +1 and −1. If their gate coefficients differ, this changes their weighted sum. A random scalar per **token** accepts every such pair. Over the field of order five all 15,625 draws accept with tied coefficients, counting repetitions. Independent slot coefficients accept 5,625 draws, exactly 9/25. The script also swaps expert assignments across time while preserving the entire expert histogram. Comparing the tagged rows catches the swap.
+In the control two positions each use two experts. One coordinate on the first position's two outputs changes by +1 and −1. If their gate coefficients differ, this changes their weighted sum. A random scalar per **token** accepts every such pair. Over the field of order five all 15,625 draws accept with tied coefficients, counting repetitions. Independent slot coefficients accept 5,625 draws, exactly 9/25. The control also swaps expert assignments across time while preserving the entire expert histogram. Comparing the tagged rows catches the swap.
 
 ## A fixed public shape for a private witness
 
@@ -58,7 +58,7 @@ In the script two positions each use two experts. One coordinate on the first po
 3. Pack the terminal records into D slots with constrained live bits and neutral dummies. Prove one-to-one matching with all live terminals. For D < E use hidden membership against the registered model, binding the matrix, layer and ID, with indistinguishable dummy work. At D = E scan the canonical bank with zero totals for absent experts. Both retain kT real invocation rows. Padding **each** expert to T rows would instead cost ET, since a single expert can receive all T positions.
 4. Hide all intermediate openings, projections, routing, group boundaries, paths and counts. Bind the release, initial state, ordered tokens, decoding rule, fresh request and final state. Include recurrent transitions, residual branches, N-gram lookups and the sparse attention indexer's actual selection. A correct computation on a chosen subset alone does not justify that choice. Count private reasoning positions too if the statement covers them. [Max's service](https://www.alibabacloud.com/help/en/model-studio/qwen4-max) supports thinking and sampling, so a greedy visible-token experiment covers a narrower contract.
 
-This is a design proposal. The executable checks plaintext equality and finite arithmetic. It supplies no hiding multiset proof, authenticated model projection or private memory protocol. A useful next benchmark is to compare a canonical scan and a fixed-cap private selection on the same small pinned matrix bank. Hold the public statement shape fixed across repeated and cyclic traces. Measure prover work, peak memory, transcript lengths and observable timing, then check swapped assignments and paired errors.
+This is a design proposal. The controls check plaintext equality and finite arithmetic. It supplies no hiding multiset proof, authenticated model projection or private memory protocol. A useful next benchmark is to compare a canonical scan and a fixed-cap private selection on the same small pinned matrix bank. Hold the public statement shape fixed across repeated and cyclic traces. Measure prover work, peak memory, transcript lengths and observable timing, then check swapped assignments and paired errors.
 
 ## What SL5 would require us to distinguish
 

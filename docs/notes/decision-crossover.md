@@ -36,7 +36,7 @@ Tests include every five-bit output pattern on five selected lanes, changes to h
 
     thresholdⱼ = score_w − scoreⱼ + [j > w].
 
-That is in integer ticks. For a maximum boost B, replace every threshold above B by the sentinel B+1. [The measurement](../../scripts/epoch27/decision_menu.py) uses the 72 fixed Bonsai 2.5 27B portable readouts from [the recorded trajectories](epoch27-teacher-exact.json). Every binary32 logit converted exactly to an integer at 2⁻⁴³ logit units. The script checked the winner digest and both sides of every challenger's switch point. There is no subsequent floating-point rounding or altered-token feedback into the model.
+That is in integer ticks. For a maximum boost B, replace every threshold above B by the sentinel B+1. The measurement uses the 72 fixed Bonsai 2.5 27B portable readouts from [the recorded trajectories](epoch27-teacher-exact.json). Every binary32 logit converted exactly to an integer at 2⁻⁴³ logit units. It checked the winner digest and both sides of every challenger's switch point. There is no subsequent floating-point rounding or altered-token feedback into the model.
 
 | Maximum boost in logits | Additional winning alternatives over 72 heads | Heads with a challenger | Sparse payload, bits |
 |---:|---:|---:|---:|
@@ -79,12 +79,11 @@ Finally, [JointObservation.lean](JointObservation.lean) proves that for finite s
 
 ## Reproduce
 
-From the repository root, run the following. The private capture is needed only to regenerate the aggregate JSON. No private capture is committed.
+From the repository root, run the following. No private capture is committed.
 
     d=$(mktemp -d)
     (cd hfhss/lean && lean +v4.37.0-rc2 -j2 -R Hfhss -o "$d/BonsaiContinuation.olean" Hfhss/BonsaiContinuation.lean)
     (cd docs/notes && export LEAN_PATH="$d" && for m in OpenMarket HostileScore DecisionInterface DecisionRefinement FusedDecision JointObservation SaturatedDecision; do lean +v4.37.0-rc2 -j2 -o "$d/$m.olean" "$m.lean" || exit 1; done)
-    python3 -B scripts/epoch27/decision_menu.py --test
     python3 -B docs/notes/epoch-mpc/shared_cut.py
     python3 -B docs/notes/epoch-mpc/refine_plan.py
     python3 -B docs/notes/epoch-mpc/cycle_probe.py

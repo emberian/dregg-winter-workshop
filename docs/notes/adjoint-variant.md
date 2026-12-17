@@ -1,6 +1,6 @@
 # Remove the product commitment by walking backwards
 
-[Runnable experiment](../../scripts/epoch27/adjoint_variant.py) · [Three-sumcheck version](cox-adjoint.md) · [Public Kronecker arithmetic](cox-architecture.md)
+[Three-sumcheck version](cox-adjoint.md) · [Public Kronecker arithmetic](cox-architecture.md)
 
 The earlier reduction eliminates all intermediate boundaries in three sumchecks, leaving a product opening. Here we trade **interaction for the entire commitment**. The provider proves a scalar assertion about each successive state until the verifier can check the original public input. No product, activation or weight opening oracle appears in the verifier. It does need the public model factors. The argument is interactive and reveals linear combinations of intermediate values. A recorded dialogue alone cannot convince an independent third party.
 
@@ -61,12 +61,3 @@ Individual runs on one hbox CPU core, Python and NumPy, local interactive calls.
 | Point | 5,376 | 2,112 | None |
 
 Counts exclude verifier coins and public inputs. Direct and point send 14,592 and 21,504 bytes respectively at four bytes per element. WAN latency would dominate these sequential messages. A practical point between these extremes might cut the computation into groups of layers, committing only to group boundaries.
-
-Run the controls and both public arguments with the same environment as the [first experiment](cox-adjoint.md).
-
-```sh
-python3 -B scripts/epoch27/adjoint_variant.py --blas
-export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 SWARM_MEM_MAX=3G
-swarm-build taskset -c 17 python3 -B scripts/epoch27/adjoint_variant.py --full 8 --blas
-swarm-build taskset -c 17 python3 -B scripts/epoch27/adjoint_variant.py --full 8 --blas --recompute
-```

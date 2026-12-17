@@ -1,8 +1,8 @@
 # How much does challenge timing buy?
 
-[Catgrad equations](cox-catgrad.md) · [Executable games](../../scripts/epoch27/challenge_game.py)
+[Catgrad equations](cox-catgrad.md)
 
-Run `python3 -B scripts/epoch27/challenge_game.py` with libsodium. The test generates its own local arithmetic fixtures. Repeated masks in hypothetical forks are intentional. Reusing them in a live protocol would expose the witness. These experiments give nearly tight interactive field examples, a registration extractor and an inner-product extraction lemma. They do not forge either hashed transcript.
+The libsodium experiments generate their own local arithmetic fixtures. Repeated masks in hypothetical forks are intentional. Reusing them in a live protocol would expose the witness. These experiments give nearly tight interactive field examples, a registration extractor and an inner-product extraction lemma. They construct no accepting hashed transcript for either protocol.
 
 Let P be the Ristretto255 scalar prime and N=P−1. All interactive challenges below are uniform on the nonzero field elements. The public sumcheck analysis idealizes the opening as binding to the product vector chosen before any challenge.
 
