@@ -27,8 +27,8 @@
 //! Both keep the `Everyday80` field, hashes, salts, transcript, wire format, rate (`1/16`) and fold
 //! shapes, and change only the grinding (`pow_bits = 20`) and the query count. Their counts below
 //! were sized for the one-challenge fold the opening had before the affine combiner; they fold with
-//! it now, and their rows are to be sized in `SolanaOpening.lean` with the EVM verifier's port
-//! (`dreggference/lean/Dreggference/Evm/KeccakSlabPcs.lean`).
+//! it now (as does the EVM verifier, `dreggference/lean/Dreggference/Evm/KeccakSlabPcs.lean`), and
+//! their own rows are still to be sized in `SolanaOpening.lean`.
 //! * `EvmUnique80` (`174` queries) was analysed at the unique decoding radius
 //!   `delta = 15/32` (`per_query = -log2(17/32) = 0.912537`), MCA term `192 - d0` (`[BCIKS20]`):
 //!   `>= 80.29` `[CDHZ25]` QROM bits at `t = 2^40`, `>= 107.98` classical ROM bits at `t = 2^64`
