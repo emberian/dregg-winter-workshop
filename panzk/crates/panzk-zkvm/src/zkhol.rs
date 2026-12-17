@@ -2,11 +2,12 @@
 //!
 //! This is the executable side of `lean/PanZk/ZkHol`: the same arena rows ([`Node`], 120 bits
 //! packed into two 64-bit words), memo rows ([`MRow`]) and step rows ([`Step`]), and
-//! [`check_dag`], which performs exactly the checks of `PanZk.ZkHol.checkDag`
-//! (`rowOk`, `tablesOk`, `envsOk`, `memoOk`, `absCovered`, `stepOk`). By
-//! `PanZk.ZkHol.zkHolDag_sound_implies_deriv`, every step of a DAG that `checkDag` accepts is a
-//! derivable sequent `Deriv axs hyps concl` of the HOL proof system, and so true in every model
-//! of the axioms (`deriv_sound`).
+//! [`check_dag`], a hand transliteration of `PanZk.ZkHol.checkDag`
+//! (`rowOk`, `tablesOk`, `envsOk`, `memoOk`, `absCovered`, `stepOk`) that the prover runs as a
+//! pre-check. By `PanZk.ZkHol.zkHolDag_sound_implies_deriv`, every step of a DAG that the Lean
+//! `checkDag` accepts is a derivable sequent `Deriv axs hyps concl` of the HOL proof system, and
+//! so true in every model of the axioms (`deriv_sound`); no theorem says [`check_dag`] agrees
+//! with `checkDag`.
 //!
 //! [`Builder`] is the honest prover: it hash-conses terms into the arena, produces the memo rows
 //! each rule needs (children before parents, so every memo pointer is backwards), and records
