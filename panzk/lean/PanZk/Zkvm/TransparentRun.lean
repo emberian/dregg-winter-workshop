@@ -160,4 +160,180 @@ def runSrc (regionId : Nat) (name : String) (ncarry : Nat) (prog : List VOp) : S
       ops := (compileOps ncarry prog).reverse ++ st.ops }
     pure (2 + ncarry)
 
+/-! ## Programs relative to an origin
+
+Two runs of one coprocessor with one shape have programs that differ only in
+the stream offsets they read at. A region holds the program with each step's
+origin subtracted (`relProg`), and the driver calls it on the stream pointers
+advanced by the origin, so equal runs call one region. An origin is a whole
+number of cells per stream, so advancing a pointer is an addition, and since
+`heapStream` adds in `BitVec 64`, reading from the advanced pointer is reading
+further along the stream with no condition on the pointer
+(`heapStream_advance`, `accepts_shift`). -/
+
+/-- A step's origin: the cells `(a, q, e)` the driver advances the absorbed,
+drawn and exports pointers by before it calls the step's region. -/
+abbrev Origin := Nat × Nat × Nat
+
+/-- The words origin `o` skips of stream `s`; none of a stream past the third. -/
+def Origin.words (o : Origin) : Nat → Nat
+  | 0 => 2 * o.1
+  | 1 => 2 * o.2.1
+  | 2 => 2 * o.2.2
+  | _ => 0
+
+/-- The step reading each stream word `Origin.words` further on. -/
+def VOp.shift (o : Origin) : VOp → VOp
+  | .input s off => .input s (off + o.words s)
+  | .word s off w => .word s (off + o.words s) w
+  | op => op
+
+/-- The step reading each stream word `Origin.words` further back. -/
+def VOp.unshift (o : Origin) : VOp → VOp
+  | .input s off => .input s (off - o.words s)
+  | .word s off w => .word s (off - o.words s) w
+  | op => op
+
+/-- The first word of stream `s` the step reads, if it reads `s`. -/
+def VOp.offIn (s : Nat) : VOp → Option Nat
+  | .input s' off => if s' = s then some off else none
+  | .word s' off _ => if s' = s then some off else none
+  | _ => none
+
+def lowStep (s : Nat) (m : Option Nat) (op : VOp) : Option Nat :=
+  match op.offIn s with
+  | some o => some (match m with
+    | some m => min m o
+    | none => o)
+  | none => m
+
+/-- The lowest first word of stream `s` the program reads. -/
+def lowOff (s : Nat) (prog : List VOp) : Option Nat := prog.foldl (lowStep s) none
+
+/-- The cells below every word the program reads, per stream. -/
+def origin (prog : List VOp) : Origin :=
+  ((lowOff 0 prog).getD 0 / 2, (lowOff 1 prog).getD 0 / 2, (lowOff 2 prog).getD 0 / 2)
+
+/-- The program a region holds for a step: its offsets less its origin. -/
+def relProg (prog : List VOp) : List VOp := prog.map (VOp.unshift (origin prog))
+
+theorem heapStream_advance (heap : BitVec 64 → BitVec 64 × BitVec 64) (b : BitVec 64) (k w : Nat) :
+    heapStream heap (b + BitVec.ofNat 64 k) w = heapStream heap b (w + 2 * k) := by
+  unfold heapStream
+  rw [show (w + 2 * k) / 2 = w / 2 + k by omega, show (w + 2 * k) % 2 = w % 2 by omega, BitVec.ofNat_add,
+    BitVec.add_assoc, BitVec.add_comm (BitVec.ofNat 64 k)]
+
+theorem laneStreams_advance (heap : BitVec 64 → BitVec 64 × BitVec 64) (A Q E : BitVec 64) (o : Origin)
+    (s w : Nat) :
+    laneStreams heap (A + BitVec.ofNat 64 o.1) (Q + BitVec.ofNat 64 o.2.1) [E + BitVec.ofNat 64 o.2.2] s w =
+      laneStreams heap A Q [E] s (w + o.words s) := by
+  match s with
+  | 0 => exact heapStream_advance heap A o.1 w
+  | 1 => exact heapStream_advance heap Q o.2.1 w
+  | 2 => exact heapStream_advance heap E o.2.2 w
+  | _ + 3 => rfl
+
+theorem vstep_shift (o : Origin) (S : Streams) (st : VSt) (op : VOp) :
+    vstep S st (op.shift o) = vstep (fun s w => S s (w + o.words s)) st op := by
+  cases op with
+  | input s off =>
+    simp only [VOp.shift, vstep, extAt]
+    rw [Nat.add_right_comm off 1, Nat.add_right_comm off 2, Nat.add_right_comm off 3, Nat.add_right_comm off 4]
+  | word s off w => rfl
+  | const => rfl
+  | lin => rfl
+  | mul => rfl
+  | zero => rfl
+
+/-- **A program read from advanced pointers** is the program shifted by the
+origin read from the pointers themselves. -/
+theorem accepts_shift (o : Origin) (heap : BitVec 64 → BitVec 64 × BitVec 64) (A Q E : BitVec 64)
+    (prog : List VOp) :
+    accepts (prog.map (VOp.shift o)) (laneStreams heap A Q [E]) ↔
+      accepts prog (laneStreams heap (A + BitVec.ofNat 64 o.1) (Q + BitVec.ofNat 64 o.2.1)
+        [E + BitVec.ofNat 64 o.2.2]) := by
+  have hS : (fun s w => laneStreams heap A Q [E] s (w + o.words s)) =
+      laneStreams heap (A + BitVec.ofNat 64 o.1) (Q + BitVec.ofNat 64 o.2.1) [E + BitVec.ofNat 64 o.2.2] :=
+    funext fun s => funext fun w => (laneStreams_advance heap A Q E o s w).symm
+  unfold accepts run
+  rw [List.foldl_map]
+  simp only [vstep_shift, hS]
+
+theorem lowStep_some (s : Nat) (a : Nat) (op : VOp) : ∃ a', lowStep s (some a) op = some a' ∧ a' ≤ a := by
+  unfold lowStep
+  split
+  · exact ⟨_, rfl, Nat.min_le_left _ _⟩
+  · exact ⟨a, rfl, Nat.le_refl a⟩
+
+theorem lowStep_off (s : Nat) (m : Option Nat) (op : VOp) (off : Nat) (h : op.offIn s = some off) :
+    ∃ a', lowStep s m op = some a' ∧ a' ≤ off := by
+  unfold lowStep
+  rw [h]
+  cases m with
+  | none => exact ⟨off, rfl, Nat.le_refl off⟩
+  | some m => exact ⟨_, rfl, Nat.min_le_right _ _⟩
+
+theorem lowFold (s : Nat) : ∀ (prog : List VOp) (acc : Option Nat),
+    (∀ a, acc = some a → ∃ m, prog.foldl (lowStep s) acc = some m ∧ m ≤ a) ∧
+      (∀ op ∈ prog, ∀ off, op.offIn s = some off → ∃ m, prog.foldl (lowStep s) acc = some m ∧ m ≤ off)
+  | [], _ => ⟨fun a h => ⟨a, h, Nat.le_refl a⟩, fun _ h => absurd h List.not_mem_nil⟩
+  | op :: rest, acc => by
+    rw [List.foldl_cons]
+    have ih := lowFold s rest (lowStep s acc op)
+    refine ⟨fun a ha => ?_, fun op' hop off hoff => ?_⟩
+    · subst ha
+      obtain ⟨a', h1, h2⟩ := lowStep_some s a op
+      obtain ⟨m, hm, hle⟩ := ih.1 a' h1
+      exact ⟨m, hm, Nat.le_trans hle h2⟩
+    · rcases List.mem_cons.mp hop with rfl | hop
+      · obtain ⟨a', h1, h2⟩ := lowStep_off s acc op' off hoff
+        obtain ⟨m, hm, hle⟩ := ih.1 a' h1
+        exact ⟨m, hm, Nat.le_trans hle h2⟩
+      · exact ih.2 op' hop off hoff
+
+/-- The origin of a program is below every word it reads. -/
+theorem origin_words_le (prog : List VOp) (op : VOp) (hop : op ∈ prog) (s off : Nat) (h : op.offIn s = some off) :
+    (origin prog).words s ≤ off := by
+  have low : ∀ t, op.offIn t = some off → 2 * ((lowOff t prog).getD 0 / 2) ≤ off := fun t ht => by
+    obtain ⟨m, hm, hle⟩ := (lowFold t prog none).2 op hop off ht
+    unfold lowOff
+    rw [hm, Option.getD_some]
+    omega
+  match s with
+  | 0 => exact low 0 h
+  | 1 => exact low 1 h
+  | 2 => exact low 2 h
+  | _ + 3 => exact Nat.zero_le _
+
+theorem VOp.shift_unshift (o : Origin) (op : VOp) (h : ∀ s off, op.offIn s = some off → o.words s ≤ off) :
+    (op.unshift o).shift o = op := by
+  cases op with
+  | input s off =>
+    have := h s off (by simp [VOp.offIn])
+    simp only [VOp.unshift, VOp.shift, VOp.input.injEq, true_and]
+    omega
+  | word s off w =>
+    have := h s off (by simp [VOp.offIn])
+    simp only [VOp.unshift, VOp.shift, VOp.word.injEq, true_and, and_true]
+    omega
+  | const => rfl
+  | lin => rfl
+  | mul => rfl
+  | zero => rfl
+
+/-- **A region's program read from its origin is the step's program.** -/
+theorem relProg_shift (prog : List VOp) : (relProg prog).map (VOp.shift (origin prog)) = prog := by
+  unfold relProg
+  rw [List.map_map]
+  conv => rhs; rw [← List.map_id prog]
+  exact List.map_congr_left fun op hop =>
+    VOp.shift_unshift _ op fun s off h => origin_words_le prog op hop s off h
+
+theorem wellFormed_relProg (n : Nat) (prog : List VOp) : wellFormed n (relProg prog) = wellFormed n prog := by
+  unfold wellFormed relProg
+  rw [List.all_map]
+  congr 1
+  funext op
+  cases op <;> rfl
+
 end PanZk.Zkvm.TransparentRun

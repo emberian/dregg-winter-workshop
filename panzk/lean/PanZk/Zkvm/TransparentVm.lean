@@ -51,6 +51,14 @@ structure St where
   rcalls : List (Nat × Bool) := []
   /-- Next word of the exports stream. -/
   epos : Nat := 0
+  /-- Absorbed words the program does not check, each with the word it must
+  be (`absorbPinned`), last first. The emitter checks them in a step of their
+  own. -/
+  pins : List (Nat × BitVec 64) := []
+  /-- Field values of the exports stream the program does not read, each with
+  the constant it must be (`skipExport`), last first. The emitter requires the
+  closing step to check each. -/
+  consts : List (Nat × Bool) := []
 
 def St.prog (st : St) : List VOp := st.rops.reverse
 def St.calls (st : St) : List (Nat × Bool) := st.rcalls.reverse
@@ -102,6 +110,14 @@ def absorbConst (w : BitVec 64) : VM Unit := do
   let off ← tickAbsorb
   check (.word 0 off w)
 
+/-- Absorb a word the schedule fixes but that differs between runs whose
+programs are otherwise equal (a run's index, a segment's index): the program
+does not check it, so equal runs share one region, and `St.pins` records it
+for the emitter's step of pinned words. -/
+def absorbPinned (w : BitVec 64) : VM Unit := do
+  let off ← tickAbsorb
+  modify fun st => { st with pins := (off, w) :: st.pins }
+
 /-- Absorb `n` words this program does not constrain; their first offset. -/
 def absorbFree (n : Nat) : VM Nat := do
   let off := (← get).cur.apos
@@ -148,6 +164,13 @@ def given : VM V := do
 def export1 (v : V) : VM Unit := do assertEq (← given) v
 
 def «export» (vs : List V) : VM Unit := vs.forM export1
+
+/-- Pass the next field value of the exports stream, which must be the
+constant `b`, without reading it: a coordinate of a lifted claim that the
+closing step checks (`TransparentClosing.claimPoint`). `St.consts` records it,
+and the emitter writes no book unless the closing step checks it. -/
+def skipExport (b : Bool) : VM Unit :=
+  modify fun st => { st with epos := st.epos + 5, consts := (st.epos, b) :: st.consts }
 
 /-- `eq(x, y) = Π_i (1 + x_i + y_i)` in characteristic two. -/
 def eqEval (xs ys : List V) : VM V := do
