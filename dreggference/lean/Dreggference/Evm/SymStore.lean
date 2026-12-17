@@ -50,19 +50,19 @@ theorem sstore_frame (row : SstoreRow) (st : Bool) (slot : U256 → SlotView) (m
     (k v : U256) (X : List U256) (hs : m.stack = k :: v :: X) (M0 : Memory) :
     (∀ out t, row.step st slot { m with stack := [k, v], memory := M0 } = .ok (out, t) →
       row.step st slot m = .ok ({ out with stack := X, memory := m.memory }, t)) ∧
-    ((∃ e, row.step st slot { m with stack := [k, v], memory := M0 } = .error e) →
-      ∃ e, row.step st slot m = .error e) := by
+    (∀ e mB t, row.step st slot { m with stack := [k, v], memory := M0 } = .error (e, mB, t) →
+      ∃ mT, row.step st slot m = .error (e, mT, t) ∧ mT.stateGas = mB.stateGas) := by
   unfold SstoreRow.step
   simp only [Machine.pop, hs]
   rw [credit_restack m _ X m.memory, chargeGas_restack _ _ X m.memory, credit_restack m _ [] M0,
     chargeGas_restack _ _ [] M0]
   by_cases h1 : (row.staticFirst && st) = true
   · simp only [h1, ite_true]
-    exact ⟨fun _ _ h => (by cases h), fun _ => ⟨_, rfl⟩⟩
+    exact ⟨fun _ _ h => (by cases h), fun _ _ _ h => by cases h; exact ⟨_, rfl, rfl⟩⟩
   simp only [h1, Bool.false_eq_true, ite_false]
   by_cases h2 : m.gasLeft < row.sentry (row.tracksWarmth && (slot k).cold)
   · simp only [h2, ite_true]
-    exact ⟨fun _ _ h => (by cases h), fun _ => ⟨_, rfl⟩⟩
+    exact ⟨fun _ _ h => (by cases h), fun _ _ _ h => by cases h; exact ⟨_, rfl, rfl⟩⟩
   simp only [h2, ite_false]
   cases hc : Machine.chargeGas (row.gasCost (row.tracksWarmth && (slot k).cold) v (slot k).original
       (slot k).current) (Machine.creditStateGasRefund (row.stateGasRefund v (slot k).original
@@ -70,7 +70,7 @@ theorem sstore_frame (row : SstoreRow) (st : Bool) (slot : U256 → SlotView) (m
   | error p =>
     obtain ⟨e, m'⟩ := p
     simp only [restack]
-    exact ⟨fun _ _ h => (by cases h), fun _ => ⟨_, rfl⟩⟩
+    exact ⟨fun _ _ h => (by cases h), fun _ _ _ h => by cases h; exact ⟨_, rfl, rfl⟩⟩
   | ok m4 =>
     simp only [restack]
     rw [chargeStateGas_restack m4 _ X m.memory, chargeStateGas_restack m4 _ [] M0]
@@ -78,17 +78,42 @@ theorem sstore_frame (row : SstoreRow) (st : Bool) (slot : U256 → SlotView) (m
     | error p =>
       obtain ⟨e, m'⟩ := p
       simp only [restack]
-      exact ⟨fun _ _ h => (by cases h), fun _ => ⟨_, rfl⟩⟩
+      exact ⟨fun _ _ h => (by cases h), fun _ _ _ h => by cases h; exact ⟨_, rfl, rfl⟩⟩
     | ok m5 =>
       simp only [restack]
       by_cases h3 : (!row.staticFirst && st) = true
       · simp only [h3, ite_true]
-        exact ⟨fun _ _ h => (by cases h), fun _ => ⟨_, rfl⟩⟩
+        exact ⟨fun _ _ h => (by cases h), fun _ _ _ h => by cases h; exact ⟨_, rfl, rfl⟩⟩
       · simp only [h3, Bool.false_eq_true, ite_false]
-        refine ⟨fun out t h => ?_, fun ⟨_, h⟩ => (by cases h)⟩
+        refine ⟨fun out t h => ?_, fun _ _ _ h => (by cases h)⟩
         simp only [Except.ok.injEq, Prod.mk.injEq] at h
         obtain ⟨rfl, rfl⟩ := h
         rfl
+
+theorem applyReadTouch_withMachine (rules : ForkRules) (t : ReadTouch) (s : Frame.State) (m : Machine) :
+    (s.withMachine m).applyReadTouch rules t = (s.applyReadTouch rules t).withMachine m := by
+  rcases t with ⟨_ | ⟨a⟩ | ⟨a, j⟩, _ | ⟨b⟩ | ⟨b, i⟩⟩ <;> rfl
+
+theorem applyStoreTouch_withMachine (rules : ForkRules) (a : Address) (t : StoreTouch)
+    (s : Frame.State) (m : Machine) :
+    (s.withMachine m).applyStoreTouch rules a t = (s.applyStoreTouch rules a t).withMachine m := by
+  obtain ⟨rs, wk, nr, ra, w⟩ := t
+  cases rs <;> cases wk <;> cases nr <;> cases ra <;>
+    (cases w with
+      | none => rfl
+      | some w => cases w <;> rfl)
+
+/-- A Word row that halts keeps the state-gas meter. -/
+theorem WordRow.error_stateGas {row : WordRow} {opcodes : OpcodeRules} {e : Word.Env}
+    {m out : Machine} {h : ExceptionalHalt} (herr : row.step opcodes e m = .error (h, out)) :
+    out.stateGas = m.stateGas := by
+  rcases WordRow.step_error herr with ⟨_, _, rfl⟩ | ⟨_, _, _, rfl⟩ | ⟨_, _, _, _, _, _, rfl⟩ |
+    ⟨_, _, _, _, _, _, _, _, _, rfl⟩ <;> rfl
+
+theorem view_withMachine (s : Frame.State) (m : Machine) :
+    HaltView.of (s.withMachine m) = { HaltView.of s with stateGas := m.stateGas } := rfl
+
+theorem view_strip (s : Frame.State) : HaltView.of (strip s) = HaltView.of s := rfl
 
 /-! ## `SLOAD` -/
 
@@ -177,7 +202,12 @@ theorem sload_cont {env : Env} {σ : SymState} {k : Tree}
     rfl
   · have hg' : ¬ (sloadRow.price.quote env.ctx.block.rules env.ctx s.readView (kx.eval env)).1 ≤
         u.machine.gasLeft := hg
-    simp only [hg, hg', ite_false, Frame.State.liftRead, Res.cont, Res.Agrees.refl]
+    simp only [hg, hg', ite_false, Frame.State.liftRead, Res.cont]
+    refine Res.Agrees.of_eq (congrArg Res.halted ?_)
+    rw [applyReadTouch_withMachine, applyReadTouch_withMachine, view_withMachine, view_withMachine,
+      show u = (strip s).withMachine u.machine from rfl, applyReadTouch_withMachine, view_withMachine,
+      ← strip_applyReadTouch, view_strip]
+    rfl
 
 /-! ## `SSTORE` -/
 
@@ -239,9 +269,11 @@ theorem sstore_cont {env : Env} {σ : SymState} {k : Tree}
       (s.slotView env.ctx.recipient env.ctx.tx.originalState)
       { s.machine with stack := [kx.eval env, vx.eval env], memory := .empty } with
   | error e =>
-    obtain ⟨e', hreal⟩ := fr.2 ⟨e, h0⟩
-    obtain ⟨r, m', t⟩ := e'
-    simp only [hreal, Res.cont, Res.Agrees.refl]
+    obtain ⟨r, mB, t⟩ := e
+    obtain ⟨mT, hreal, hsg⟩ := fr.2 r mB t h0
+    simp only [hreal, Res.cont]
+    refine Res.Agrees.of_eq (congrArg Res.halted ?_)
+    simp only [applyStoreTouch_withMachine, view_withMachine, ← strip_applyStoreTouch, view_strip, hsg]
   | ok p =>
     obtain ⟨out, t⟩ := p
     have hreal := fr.1 out t h0
@@ -308,7 +340,7 @@ structure Local (op : PlainOp) (n : Nat) : Prop where
     (x : ExceptionalHalt × Frame.State),
     args.length = n → s.machine.stack = args ++ rest →
     PlainOp.stepCore 0 ctx (bare s args) op = .error x →
-    ∃ y, PlainOp.stepCore pc ctx s op = .error y
+    ∃ y, PlainOp.stepCore pc ctx s op = .error y ∧ HaltView.of y.2 = HaltView.of x.2
   store : ∀ (ctx : CallContext) (s : Frame.State) (args : List U256) (t : Frame.State),
     PlainOp.stepCore 0 ctx (bare s args) op = .ok t →
     (Jaune.State.get t.world.state ctx.recipient).storage =
@@ -335,20 +367,21 @@ theorem eff_cont {env : Env} {σ : SymState} {k : Tree} {op : PlainOp} {n m : Na
     rw [hm.stack, hσ, List.map_append]
   have hn' : (args.map (Expr.eval env)).length = n := by simp [hn]
   show Res.Agrees _ (match effRun env.ctx op (args.map (Expr.eval env)) (strip s) with
-    | none => Res.halted
-    | some (e', outs) =>
+    | .error v => Res.halted v
+    | .ok (e', outs) =>
       if outs = (List.range' σ.obs m).map env.obs then k.run env e' else Res.off)
   have he : effRun env.ctx op (args.map (Expr.eval env)) (strip s) =
       (match PlainOp.stepCore 0 env.ctx (bare s (args.map (Expr.eval env))) op with
-        | .ok t => some (strip t, t.machine.stack)
-        | .error _ => none) := rfl
+        | .ok t => .ok (strip t, t.machine.stack)
+        | .error (_, t) => .error (HaltView.of t)) := rfl
   rw [he]
   cases hc : PlainOp.stepCore 0 env.ctx (bare s (args.map (Expr.eval env))) op with
   | error x =>
-    obtain ⟨y, hy⟩ := hloc.error σ.pc env.ctx s _ _ x hn' hs hc
+    obtain ⟨y, hy, hv⟩ := hloc.error σ.pc env.ctx s _ _ x hn' hs hc
     rw [hy]
     obtain ⟨reason, t⟩ := y
-    rfl
+    obtain ⟨reason', t'⟩ := x
+    exact Res.Agrees.of_eq (congrArg Res.halted hv)
   | ok t =>
     dsimp only
     by_cases ho : t.machine.stack = (List.range' σ.obs m).map env.obs
@@ -427,10 +460,6 @@ theorem readPush_ok {row : ReadRow} {f : CallContext → World → row.target.Ke
   rw [hres]
   simp only [ReadResult.finish, Machine.chargeGas, safeSub, hg, ite_true, Machine.push, hroom]
 
-theorem applyReadTouch_withMachine (rules : ForkRules) (t : ReadTouch) (s : Frame.State) (m : Machine) :
-    (s.withMachine m).applyReadTouch rules t = (s.applyReadTouch rules t).withMachine m := by
-  rcases t with ⟨_ | ⟨a⟩ | ⟨a, j⟩, _ | ⟨b⟩ | ⟨b, i⟩⟩ <;> rfl
-
 theorem readView_bare (s : Frame.State) (args : List U256) : (bare s args).readView = s.readView := rfl
 
 /-- **Every Read row that pushes a word is `Local`.** -/
@@ -481,16 +510,35 @@ theorem read_local {op : PlainOp} {row : ReadRow} (hf : PlainOp.family op = .rea
       obtain ⟨⟨st, me, gl, sg, rd⟩, w, sub, tr⟩ := s
       rfl
   · intro pc ctx s args rest x hn hs hb
-    rw [hcore]
-    unfold Frame.State.liftRead
-    cases hreal : row.step ctx.block.rules ctx s.readView s.machine with
-    | error e => obtain ⟨e, m, t⟩ := e; exact ⟨_, rfl⟩
-    | ok out =>
-      obtain ⟨out', hout'⟩ := bare_of_real ctx s args rest hn hs out hreal
-      rw [hcore] at hb
-      unfold Frame.State.liftRead at hb
-      rw [readView_bare, hout'] at hb
+    obtain ⟨key, hkey⟩ := ReadTarget.pop_args row.target args hn
+    rw [hcore] at hb ⊢
+    unfold Frame.State.liftRead at hb ⊢
+    rw [readView_bare] at hb
+    unfold ReadRow.step at hb ⊢
+    by_cases hav : row.available ctx.block.rules.opcodes = true
+    · simp only [hav, Bool.not_true, Bool.false_eq_true, ite_false] at hb ⊢
+      rw [hkey (bare s args).machine [] (by simp [bare])] at hb
+      rw [hkey s.machine rest hs]
+      dsimp only at hb ⊢
+      rw [hres] at hb ⊢
+      simp only [ReadResult.finish, Machine.chargeGas, safeSub] at hb ⊢
+      by_cases hg : (row.price.quote ctx.block.rules ctx s.readView key).1 ≤ s.machine.gasLeft
+      · have hg' : (row.price.quote ctx.block.rules ctx s.readView key).1 ≤
+            (bare s args).machine.gasLeft := hg
+        simp only [hg', ite_true, Machine.push] at hb
+        simp at hb
+      · have hg' : ¬ (row.price.quote ctx.block.rules ctx s.readView key).1 ≤
+            (bare s args).machine.gasLeft := hg
+        simp only [hg, hg', ite_false] at hb ⊢
+        cases hb
+        refine ⟨_, rfl, ?_⟩
+        simp only [bare, applyReadTouch_withMachine, view_withMachine, ← strip_applyReadTouch, view_strip]
+        rfl
+    · simp only [hav, Bool.not_false, ite_true] at hb ⊢
       cases hb
+      refine ⟨_, rfl, ?_⟩
+      simp only [bare, applyReadTouch_withMachine, view_withMachine, ← strip_applyReadTouch, view_strip]
+      rfl
   · intro ctx s args t hb
     rw [hcore] at hb
     unfold Frame.State.liftRead at hb
@@ -526,15 +574,6 @@ theorem tstore_ok (row : TstoreRow) (opcodes : OpcodeRules) {m : Machine} {k v :
   unfold TstoreRow.step
   simp [hav, Machine.pop, hs, Machine.chargeGas, safeSub, hg]
 
-theorem applyStoreTouch_withMachine (rules : ForkRules) (a : Address) (t : StoreTouch)
-    (s : Frame.State) (m : Machine) :
-    (s.withMachine m).applyStoreTouch rules a t = (s.applyStoreTouch rules a t).withMachine m := by
-  obtain ⟨rs, wk, nr, ra, w⟩ := t
-  cases rs <;> cases wk <;> cases nr <;> cases ra <;>
-    (cases w with
-      | none => rfl
-      | some w => cases w <;> rfl)
-
 theorem stepCore_tstore (pc : Nat) (ctx : CallContext) (s : Frame.State) :
     PlainOp.stepCore pc ctx s .tstore =
       s.liftStore ctx.block.rules ctx.recipient
@@ -568,7 +607,21 @@ theorem tstore_local : Local .tstore 2 := by
     unfold Frame.State.liftStore at hb ⊢
     cases hreal : (TstoreRow.ofRules ctx.block.rules).step ctx.block.rules.opcodes ctx.isStatic
         s.machine with
-    | error e => obtain ⟨e, m, t⟩ := e; exact ⟨_, rfl⟩
+    | error e =>
+      obtain ⟨e, m, t⟩ := e
+      refine ⟨_, rfl, ?_⟩
+      obtain ⟨_, _, hsg, _, _, rfl⟩ := TstoreRow.step_error hreal
+      cases hbare : (TstoreRow.ofRules ctx.block.rules).step ctx.block.rules.opcodes ctx.isStatic
+          (bare s args).machine with
+      | ok p => rw [hbare] at hb; cases hb
+      | error e' =>
+        obtain ⟨e', m', t'⟩ := e'
+        rw [hbare] at hb
+        cases hb
+        obtain ⟨_, _, hsg', _, _, rfl⟩ := TstoreRow.step_error hbare
+        simp only [bare, applyStoreTouch_withMachine, view_withMachine, ← strip_applyStoreTouch,
+          view_strip, hsg, hsg']
+        rfl
     | ok out =>
       obtain ⟨_, _, _, hav, hst, _, hg, _, _⟩ := TstoreRow.step_ok hreal
       match args, hn with
@@ -656,7 +709,18 @@ theorem context_local {op : PlainOp} {cost : Nat} {read : Word.View → U256}
     rw [hcore]
     unfold Frame.State.liftMachine
     cases hreal : (WordRow.context cost read).step ctx.block.rules.opcodes ⟨pc, ctx⟩ s.machine with
-    | error e => obtain ⟨e, m⟩ := e; exact ⟨_, rfl⟩
+    | error e =>
+      obtain ⟨e, m⟩ := e
+      refine ⟨_, rfl, ?_⟩
+      cases hbare : (WordRow.context cost read).step ctx.block.rules.opcodes ⟨0, ctx⟩ (bare s args).machine with
+      | ok p => rw [hcore] at hb; unfold Frame.State.liftMachine at hb; rw [hbare] at hb; cases hb
+      | error e' =>
+        obtain ⟨e', m'⟩ := e'
+        rw [hcore] at hb; unfold Frame.State.liftMachine at hb; rw [hbare] at hb
+        cases hb
+        show HaltView.of (s.withMachine m) = HaltView.of ((bare s args).withMachine m')
+        rw [view_withMachine, view_withMachine, WordRow.error_stateGas hreal, WordRow.error_stateGas hbare]
+        rfl
     | ok out =>
       obtain ⟨hg, _, _⟩ := context_ok_inv hreal
       match args, hn with

@@ -80,7 +80,7 @@ theorem transfer_of {w : Nat → BitVec 64} (pub : List WWord) (hlen : pub.lengt
     (hto : pubNat (pub.map (·.val w)) 3 = (Bytes.toU256 (ctx.calldata.sliceD 4 32 0)).toNat)
     (hreadA : (storeOf ctx s (Nat.toU256 (pubNat (pub.map (·.val w)) 4))).toNat = pubNat (pub.map (·.val w)) 6)
     (hreadB : (storeOf ctx s (Nat.toU256 (pubNat (pub.map (·.val w)) 5))).toNat = pubNat (pub.map (·.val w)) 7) :
-    Res.of (Frame.run ⟨0, ctx, s⟩) = .halted ∨
+    (∃ v, Res.of (Frame.run ⟨0, ctx, s⟩) = .halted v) ∨
       ∃ e', Res.of (Frame.run ⟨0, ctx, s⟩) = .finished (Nat.toU256 1).toBytes e' ∧
         storeOf ctx e' = applyPairs
           [(Nat.toU256 (pubNat (pub.map (·.val w)) 8), Nat.toU256 (pubNat (pub.map (·.val w)) 9)),
@@ -145,7 +145,7 @@ theorem transfer_proved {pubIo : List (BitVec 64)} {w : Nat → BitVec 64}
     (hto : pubNat pubIo 3 = (Bytes.toU256 (ctx.calldata.sliceD 4 32 0)).toNat)
     (hreadA : (storeOf ctx s (Nat.toU256 (pubNat pubIo 4))).toNat = pubNat pubIo 6)
     (hreadB : (storeOf ctx s (Nat.toU256 (pubNat pubIo 5))).toNat = pubNat pubIo 7) :
-    Res.of (Frame.run ⟨0, ctx, s⟩) = .halted ∨
+    (∃ v, Res.of (Frame.run ⟨0, ctx, s⟩) = .halted v) ∨
       ∃ e', Res.of (Frame.run ⟨0, ctx, s⟩) = .finished (Nat.toU256 1).toBytes e' ∧
         storeOf ctx e' = applyPairs
           [(Nat.toU256 (pubNat pubIo 8), Nat.toU256 (pubNat pubIo 9)),
@@ -181,7 +181,7 @@ theorem revert_run {t : Tree} {ds : List Bool} {P : PathSpec} (hw : (t.walk ds).
       pubNat pubIo j = (e.eval { ctx, store := storeOf ctx s }).toNat)
     (hreads : ∀ j, j < P.nl →
       (storeOf ctx s (Nat.toU256 (pubNat pubIo (P.nb + j)))).toNat = pubNat pubIo (P.nb + P.nl + j)) :
-    Res.of (Frame.run ⟨0, ctx, s⟩) = .halted ∨
+    (∃ v, Res.of (Frame.run ⟨0, ctx, s⟩) = .halted v) ∨
       ∃ e', Res.of (Frame.run ⟨0, ctx, s⟩) = .reverted [] e' ∧ storeOf ctx e' = storeOf ctx s := by
   subst hP
   have houts : (specAt t ds).outs = ((pathOf t ds).2.writes.flatMap fun (k, v) => [k, v]) ++ [] := by
@@ -252,7 +252,7 @@ theorem transferValueRevert_proved {pubIo : List (BitVec 64)} {w : Nat → BitVe
     (hcd : ctx.calldata = [0xa9, 0x05, 0x9c, 0xbb] ++ args)
     (s : Frame.State) (hs : s.machine.stack = []) (hm : s.machine.memory = .empty)
     (hvalue : pubNat pubIo 0 = ctx.value.toNat) :
-    Res.of (Frame.run ⟨0, ctx, s⟩) = .halted ∨
+    (∃ v, Res.of (Frame.run ⟨0, ctx, s⟩) = .halted v) ∨
       ∃ e', Res.of (Frame.run ⟨0, ctx, s⟩) = .reverted [] e' ∧ storeOf ctx e' = storeOf ctx s :=
   have h := valueRevertSpec_transfer
   revert_run h.1 h.2.1 h.2.2.1 h.2.2.2 rfl hsat ctx s
@@ -268,7 +268,7 @@ theorem approveValueRevert_proved {pubIo : List (BitVec 64)} {w : Nat → BitVec
     (hcd : ctx.calldata = [0x09, 0x5e, 0xa7, 0xb3] ++ args)
     (s : Frame.State) (hs : s.machine.stack = []) (hm : s.machine.memory = .empty)
     (hvalue : pubNat pubIo 0 = ctx.value.toNat) :
-    Res.of (Frame.run ⟨0, ctx, s⟩) = .halted ∨
+    (∃ v, Res.of (Frame.run ⟨0, ctx, s⟩) = .halted v) ∨
       ∃ e', Res.of (Frame.run ⟨0, ctx, s⟩) = .reverted [] e' ∧ storeOf ctx e' = storeOf ctx s :=
   have h := valueRevertSpec_approve
   revert_run h.1 h.2.1 h.2.2.1 h.2.2.2 rfl hsat ctx s
@@ -284,7 +284,7 @@ theorem transferFromValueRevert_proved {pubIo : List (BitVec 64)} {w : Nat → B
     (hcd : ctx.calldata = [0x23, 0xb8, 0x72, 0xdd] ++ args)
     (s : Frame.State) (hs : s.machine.stack = []) (hm : s.machine.memory = .empty)
     (hvalue : pubNat pubIo 0 = ctx.value.toNat) :
-    Res.of (Frame.run ⟨0, ctx, s⟩) = .halted ∨
+    (∃ v, Res.of (Frame.run ⟨0, ctx, s⟩) = .halted v) ∨
       ∃ e', Res.of (Frame.run ⟨0, ctx, s⟩) = .reverted [] e' ∧ storeOf ctx e' = storeOf ctx s :=
   have h := valueRevertSpec_transferFrom
   revert_run h.1 h.2.1 h.2.2.1 h.2.2.2 rfl hsat ctx s
@@ -330,7 +330,7 @@ theorem transferBalanceRevert_proved {pubIo : List (BitVec 64)} {w : Nat → Bit
     (hcaller : pubNat pubIo 1 = ctx.caller.toU256.toNat)
     (hwad : pubNat pubIo 2 = (Bytes.toU256 (ctx.calldata.sliceD 36 32 0)).toNat)
     (hread : (storeOf ctx s (Nat.toU256 (pubNat pubIo 3))).toNat = pubNat pubIo 4) :
-    Res.of (Frame.run ⟨0, ctx, s⟩) = .halted ∨
+    (∃ v, Res.of (Frame.run ⟨0, ctx, s⟩) = .halted v) ∨
       ∃ e', Res.of (Frame.run ⟨0, ctx, s⟩) = .reverted [] e' ∧ storeOf ctx e' = storeOf ctx s := by
   obtain ⟨hw, hwr, hleaf, hdefs, hbase, hnb, hnl⟩ := transferBalanceRevert_shape
   refine revert_run (P := transferBalanceRevertSpec) hw hwr hleaf rfl hdefs hsat ctx s
@@ -386,7 +386,7 @@ theorem transferFromBalanceRevert_proved {pubIo : List (BitVec 64)} {w : Nat →
     (hsrc : pubNat pubIo 1 = (Bytes.toU256 (ctx.calldata.sliceD 4 32 0)).toNat)
     (hwad : pubNat pubIo 2 = (Bytes.toU256 (ctx.calldata.sliceD 68 32 0)).toNat)
     (hread : (storeOf ctx s (Nat.toU256 (pubNat pubIo 3))).toNat = pubNat pubIo 4) :
-    Res.of (Frame.run ⟨0, ctx, s⟩) = .halted ∨
+    (∃ v, Res.of (Frame.run ⟨0, ctx, s⟩) = .halted v) ∨
       ∃ e', Res.of (Frame.run ⟨0, ctx, s⟩) = .reverted [] e' ∧ storeOf ctx e' = storeOf ctx s := by
   obtain ⟨hw, hwr, hleaf, hdefs, hbase, hnb, hnl⟩ := transferFromBalanceRevert_shape
   refine revert_run (P := transferFromBalanceRevertSpec) hw hwr hleaf rfl hdefs hsat ctx s
@@ -445,7 +445,7 @@ theorem transferFromAllowanceRevert_proved {pubIo : List (BitVec 64)} {w : Nat �
     (hcaller : pubNat pubIo 3 = ctx.caller.toU256.toNat)
     (hreadA : (storeOf ctx s (Nat.toU256 (pubNat pubIo 4))).toNat = pubNat pubIo 6)
     (hreadB : (storeOf ctx s (Nat.toU256 (pubNat pubIo 5))).toNat = pubNat pubIo 7) :
-    Res.of (Frame.run ⟨0, ctx, s⟩) = .halted ∨
+    (∃ v, Res.of (Frame.run ⟨0, ctx, s⟩) = .halted v) ∨
       ∃ e', Res.of (Frame.run ⟨0, ctx, s⟩) = .reverted [] e' ∧ storeOf ctx e' = storeOf ctx s := by
   obtain ⟨hw, hwr, hleaf, hdefs, hbase, hnb, hnl⟩ := transferFromAllowanceRevert_shape
   refine revert_run (P := transferFromAllowanceRevertSpec) hw hwr hleaf rfl hdefs hsat ctx s
@@ -486,7 +486,7 @@ theorem transfer_proved_calls {c : Dsig.Compiler.SlabCall.Circuit} (hc : transfe
     (hto : pubNat pubIo 3 = (Bytes.toU256 (ctx.calldata.sliceD 4 32 0)).toNat)
     (hreadA : (storeOf ctx s (Nat.toU256 (pubNat pubIo 4))).toNat = pubNat pubIo 6)
     (hreadB : (storeOf ctx s (Nat.toU256 (pubNat pubIo 5))).toNat = pubNat pubIo 7) :
-    Res.of (Frame.run ⟨0, ctx, s⟩) = .halted ∨
+    (∃ v, Res.of (Frame.run ⟨0, ctx, s⟩) = .halted v) ∨
       ∃ e', Res.of (Frame.run ⟨0, ctx, s⟩) = .finished (Nat.toU256 1).toBytes e' ∧
         storeOf ctx e' = applyPairs
           [(Nat.toU256 (pubNat pubIo 8), Nat.toU256 (pubNat pubIo 9)),

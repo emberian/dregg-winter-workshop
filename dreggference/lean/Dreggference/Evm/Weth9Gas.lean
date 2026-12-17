@@ -250,7 +250,7 @@ theorem transfer_of_gas {w : Nat → BitVec 64} (pub : List WWord) (hlen : pub.l
       some g' := by
     rw [meter_spine _ _ _ transferPath.2 hlf, hsp]; exact hmeter
   obtain ⟨e', hrun', hge, _⟩ := run_linear_metered { ctx, store := storeOf ctx s } hpr hstat transferPath.2 hleaf (strip s) hm'
-  rcases hstmt with h | ⟨e1, h, hst⟩
+  rcases hstmt with ⟨v, h⟩ | ⟨e1, h, hst⟩
   · rw [hrun, hrun'] at h
     cases h
   · have he : e' = e1 := by

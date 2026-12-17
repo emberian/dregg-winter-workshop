@@ -205,7 +205,7 @@ theorem storeOf_addLog (ctx : CallContext) (e : Frame.State) (l : Log) :
     storeOf ctx (e.addLog l) = storeOf ctx e := rfl
 
 theorem effStep_sload_store {ctx : CallContext} {k : U256} {e e' : Frame.State}
-    (h : effStep ctx .sload [k] e = some e') : storeOf ctx e' = storeOf ctx e := by
+    (h : effStep ctx .sload [k] e = .ok e') : storeOf ctx e' = storeOf ctx e := by
   unfold effStep at h
   split at h
   · rename_i s hs
@@ -225,7 +225,7 @@ theorem effStep_sload_store {ctx : CallContext} {k : U256} {e e' : Frame.State}
   · cases h
 
 theorem effStep_sstore_store {ctx : CallContext} {k v : U256} {e e' : Frame.State}
-    (h : effStep ctx .sstore [k, v] e = some e') :
+    (h : effStep ctx .sstore [k, v] e = .ok e') :
     storeOf ctx e' = fun x => if x = k then v else storeOf ctx e x := by
   unfold effStep at h
   split at h
@@ -260,7 +260,7 @@ theorem effStep_sstore_store {ctx : CallContext} {k v : U256} {e e' : Frame.Stat
 leaf's data, in a frame state whose storage is the entry storage with the path's writes applied
 in order. -/
 theorem run_linear (env : Env) : ∀ (t : Tree) {o : Ending} {d : Data} {n : Nat},
-    t.leaf = some (o, d, n) → ∀ e : Frame.State, t.run env e = .halted ∨
+    t.leaf = some (o, d, n) → ∀ e : Frame.State, (∃ v, t.run env e = .halted v) ∨
       ∃ e', t.run env e = o.res ((d.bytes env).take n) e' ∧
         storeOf env.ctx e' = applyWrites env t.writes (storeOf env.ctx e) := by
   intro t
@@ -270,7 +270,7 @@ theorem run_linear (env : Env) : ∀ (t : Tree) {o : Ending} {d : Data} {n : Nat
     simp only [Tree.run]
     split
     · exact ih hl _
-    · exact Or.inl rfl
+    · exact Or.inl ⟨_, rfl⟩
   | sload key k ih =>
     intro o d n hl e
     simp only [Tree.run]
@@ -279,7 +279,7 @@ theorem run_linear (env : Env) : ∀ (t : Tree) {o : Ending} {d : Data} {n : Nat
       rcases ih hl e1 with h | ⟨e', h, hs⟩
       · exact Or.inl h
       · exact Or.inr ⟨e', h, by rw [hs, effStep_sload_store he1]; rfl⟩
-    · exact Or.inl rfl
+    · exact Or.inl ⟨_, rfl⟩
   | sstore key v k ih =>
     intro o d n hl e
     simp only [Tree.run]
@@ -288,12 +288,12 @@ theorem run_linear (env : Env) : ∀ (t : Tree) {o : Ending} {d : Data} {n : Nat
       rcases ih hl e1 with h | ⟨e', h, hs⟩
       · exact Or.inl h
       · exact Or.inr ⟨e', h, by rw [hs, effStep_sstore_store he1]; rfl⟩
-    · exact Or.inl rfl
+    · exact Or.inl ⟨_, rfl⟩
   | log ts d k ih =>
     intro o d' n hl e
     simp only [Tree.run]
     split
-    · exact Or.inl rfl
+    · exact Or.inl ⟨_, rfl⟩
     · exact ih hl _
   | branch _ _ _ _ _ => intro o d n hl; cases hl
   | guard _ _ _ _ => intro o d n hl; cases hl

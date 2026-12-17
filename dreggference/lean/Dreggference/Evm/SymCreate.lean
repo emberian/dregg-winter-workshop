@@ -453,8 +453,9 @@ theorem create_cont {env : Env} {σ : SymState} {op : MessageOp} {m : Nat} (hop 
         | ok _ => exact hrel.elim
         | error eB =>
           obtain ⟨reason, st⟩ := eT
+          obtain ⟨reason', sb⟩ := eB
           rw [run_exit (e := .halted reason st) hstep]
-          exact Or.inr rfl
+          exact Or.inr (congrArg Res.halted hrel)
       | ok tT =>
         cases xB with
         | error _ => exact hrel.elim

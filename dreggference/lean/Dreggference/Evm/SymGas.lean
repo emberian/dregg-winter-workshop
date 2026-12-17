@@ -103,10 +103,14 @@ theorem mem_insert_key (S : KeySet) (a : Address) (k x : U256) :
       simp only [beq_iff_eq, Prod.mk.injEq, true_and]; exact fun h' => h h'.symm
     simp [Std.HashSet.mem_insert, h, this]
 
+theorem Except.eq_ok_of_toOption {ε α : Type} {x : Except ε α} {a : α} (h : x.toOption = some a) :
+    x = .ok a := by
+  cases x <;> simp_all [Except.toOption]
+
 /-- **`SLOAD` on a frame is `Gauge.sload` on its gauge.** -/
 theorem effStep_sload_gauge {ctx : CallContext} (hp : Priced ctx.block.rules) (k : U256) (e : Frame.State) :
-    (effStep ctx .sload [k] e).map (gaugeOf ctx) = (gaugeOf ctx e).sload k ∧
-      ∀ e', effStep ctx .sload [k] e = some e' → origOf ctx e' = origOf ctx e := by
+    (effStep ctx .sload [k] e).toOption.map (gaugeOf ctx) = (gaugeOf ctx e).sload k ∧
+      ∀ e', effStep ctx .sload [k] e = .ok e' → origOf ctx e' = origOf ctx e := by
   unfold effStep
   rw [stepCore_sload]
   simp only [Frame.State.liftRead]
@@ -122,7 +126,7 @@ theorem effStep_sload_gauge {ctx : CallContext} (hp : Priced ctx.block.rules) (k
     by_cases hg : Gas.warmStorageReadCost ≤ e.machine.gasLeft
     · simp only [hg, ite_true]
       refine ⟨?_, fun e' he' => ?_⟩
-      · simp only [Option.map, gaugeOf_read, Gauge.sload, hw', ite_true]
+      · simp only [Except.toOption, Option.map, gaugeOf_read, Gauge.sload, hw', ite_true]
         rw [if_pos (show Gas.warmStorageReadCost ≤ (gaugeOf ctx e).gas from hg)]
         congr 1
         refine Gauge.ext' rfl (fun x => ?_) (fun _ => rfl) rfl
@@ -134,14 +138,15 @@ theorem effStep_sload_gauge {ctx : CallContext} (hp : Priced ctx.block.rules) (k
         exact origOf_congr ctx (Frame.State.applyReadTouch_keeps _ _ _).2.2.2.2.2.2
     · simp only [hg, ite_false]
       refine ⟨?_, fun e' he' => by cases he'⟩
-      simp only [Option.map, Gauge.sload, hw', ite_true]
+      simp only [Except.toOption, Option.map, Gauge.sload, hw', ite_true]
       rw [if_neg (show ¬ Gas.warmStorageReadCost ≤ (gaugeOf ctx e).gas from hg)]
   · have hw' : (gaugeOf ctx e).warm k = false := by simpa [gaugeOf] using hw
     simp only [hw, ite_false, hgl]
     by_cases hg : Gas.coldSloadCost ≤ e.machine.gasLeft
     · simp only [hg, ite_true]
       refine ⟨?_, fun e' he' => ?_⟩
-      · simp only [Option.map, gaugeOf_read, Gauge.sload, hw', Bool.false_eq_true, ite_false]
+      · simp only [Except.toOption, Option.map, gaugeOf_read, Gauge.sload, hw', Bool.false_eq_true,
+          ite_false]
         rw [if_pos (show Gas.coldSloadCost ≤ (gaugeOf ctx e).gas from hg)]
         congr 1
         refine Gauge.ext' rfl (fun x => ?_) (fun _ => rfl) rfl
@@ -152,7 +157,7 @@ theorem effStep_sload_gauge {ctx : CallContext} (hp : Priced ctx.block.rules) (k
         exact origOf_congr ctx (Frame.State.applyReadTouch_keeps _ _ _).2.2.2.2.2.2
     · simp only [hg, ite_false]
       refine ⟨?_, fun e' he' => by cases he'⟩
-      simp only [Option.map, Gauge.sload, hw', Bool.false_eq_true, ite_false]
+      simp only [Except.toOption, Option.map, Gauge.sload, hw', Bool.false_eq_true, ite_false]
       rw [if_neg (show ¬ Gas.coldSloadCost ≤ (gaugeOf ctx e).gas from hg)]
 
 
@@ -186,9 +191,9 @@ theorem store_touch (ctx : CallContext) (rules : ForkRules) (e : Frame.State) (m
 /-- **`SSTORE` on a frame that is not static is `Gauge.sstore` on its gauge.** -/
 theorem effStep_sstore_gauge {ctx : CallContext} (hp : Priced ctx.block.rules) (hst : ctx.isStatic = false)
     (k v : U256) (e : Frame.State) :
-    (effStep ctx .sstore [k, v] e).map (gaugeOf ctx) =
+    (effStep ctx .sstore [k, v] e).toOption.map (gaugeOf ctx) =
         (gaugeOf ctx e).sstore ctx.block.rules (origOf ctx e) k v ∧
-      ∀ e', effStep ctx .sstore [k, v] e = some e' → origOf ctx e' = origOf ctx e := by
+      ∀ e', effStep ctx .sstore [k, v] e = .ok e' → origOf ctx e' = origOf ctx e := by
   obtain ⟨h1, h2, h3, h4⟩ := row_priced hp
   have hcold : (e.slotView ctx.recipient ctx.tx.originalState k).cold = !(gaugeOf ctx e).warm k := by
     simp [Frame.State.slotView, gaugeOf]
@@ -203,7 +208,7 @@ theorem effStep_sstore_gauge {ctx : CallContext} (hp : Priced ctx.block.rules) (
     ((gaugeOf ctx e).cur k) (gaugeOf ctx e).refund := ⟨_, rfl⟩
   rw [← hW] at hcold
   -- the step, computed
-  have hstep : effStep ctx .sstore [k, v] e =
+  have hstep : (effStep ctx .sstore [k, v] e).toOption =
       if e.machine.gasLeft < S then none
       else if C ≤ e.machine.gasLeft then
         some (strip ((e.withMachine { e.machine with stack := [], gasLeft := e.machine.gasLeft - C }).applyStoreTouch
@@ -223,10 +228,10 @@ theorem effStep_sstore_gauge {ctx : CallContext} (hp : Priced ctx.block.rules) (
       Machine.creditStateGasRefund, Machine.chargeGas, safeSub, Machine.chargeStateGas, Nat.zero_le,
       ite_true, Nat.zero_min, Nat.add_zero, Nat.sub_zero]
     by_cases hS' : e.machine.gasLeft < S
-    · simp only [hS', ite_true]
+    · simp only [hS', ite_true, Except.toOption]
     · by_cases hC' : C ≤ e.machine.gasLeft
-      · simp only [hS', hC', ite_true, ite_false]; rfl
-      · simp only [hS', hC', ite_false]
+      · simp only [hS', hC', ite_true, ite_false, Except.toOption]; rfl
+      · simp only [hS', hC', ite_false, Except.toOption]
   have hgas : (gaugeOf ctx e).gas = e.machine.gasLeft := rfl
   refine ⟨?_, fun e' he' => ?_⟩
   · unfold Gauge.sstore
@@ -254,9 +259,11 @@ theorem effStep_sstore_gauge {ctx : CallContext} (hp : Priced ctx.block.rules) (
               have : (gaugeOf ctx e).warm x = true := by rw [← hW, hWc]
               simpa [gaugeOf] using this
             · simp [hx, gaugeOf]
-        · exact congrFun (effStep_sstore_store hE) x
+        · exact congrFun (effStep_sstore_store (Except.eq_ok_of_toOption hE)) x
       · rw [hstep, if_neg hS', if_neg hC', if_neg hS', if_neg hC']; rfl
-  · rw [hstep] at he'
+  · have he'' : (effStep ctx .sstore [k, v] e).toOption = some e' := by rw [he']; rfl
+    rw [hstep] at he''
+    have he' := he''
     by_cases hS' : e.machine.gasLeft < S
     · rw [if_pos hS'] at he'; cases he'
     · by_cases hC' : C ≤ e.machine.gasLeft
@@ -296,7 +303,7 @@ rules and the call; `hl` is kernel evaluation on the path. -/
 theorem run_linear_gas (env : Env) (hp : Priced env.ctx.block.rules) (hst : env.ctx.isStatic = false) :
     ∀ (t : Tree) {o : Ending} {d : Data} {n : Nat}, t.leaf = some (o, d, n) → ∀ e : Frame.State,
       (t.meter env.ctx.block.rules (origOf env.ctx e) env (gaugeOf env.ctx e) = none →
-        t.run env e = .halted) ∧
+        ∃ v, t.run env e = .halted v) ∧
       ∀ g, t.meter env.ctx.block.rules (origOf env.ctx e) env (gaugeOf env.ctx e) = some g →
         ∃ e', t.run env e = o.res ((d.bytes env).take n) e' ∧ gaugeOf env.ctx e' = g ∧
           origOf env.ctx e' = origOf env.ctx e := by
@@ -310,17 +317,17 @@ theorem run_linear_gas (env : Env) (hp : Priced env.ctx.block.rules) (hst : env.
     · rw [if_pos hm, if_pos hm]
       exact ih hl (setGas e (e.machine.gasLeft - m))
     · rw [if_neg hm, if_neg hm]
-      exact ⟨fun _ => rfl, fun g h => by cases h⟩
+      exact ⟨fun _ => ⟨_, rfl⟩, fun g h => by cases h⟩
   | sload key k ih =>
     intro o d n hl e
     obtain ⟨hmap, horig⟩ := effStep_sload_gauge hp (key.eval env) e
     simp only [Tree.run, Tree.meter]
     cases hstep : effStep env.ctx .sload [key.eval env] e with
-    | none =>
+    | error v =>
       rw [hstep] at hmap
       rw [← hmap]
-      exact ⟨fun _ => rfl, fun g h => by cases h⟩
-    | some e1 =>
+      exact ⟨fun _ => ⟨_, rfl⟩, fun g h => by cases h⟩
+    | ok e1 =>
       rw [hstep] at hmap
       rw [← hmap]
       have := ih hl e1
@@ -331,11 +338,11 @@ theorem run_linear_gas (env : Env) (hp : Priced env.ctx.block.rules) (hst : env.
     obtain ⟨hmap, horig⟩ := effStep_sstore_gauge hp hst (key.eval env) (v.eval env) e
     simp only [Tree.run, Tree.meter]
     cases hstep : effStep env.ctx .sstore [key.eval env, v.eval env] e with
-    | none =>
+    | error w =>
       rw [hstep] at hmap
       rw [← hmap]
-      exact ⟨fun _ => rfl, fun g h => by cases h⟩
-    | some e1 =>
+      exact ⟨fun _ => ⟨_, rfl⟩, fun g h => by cases h⟩
+    | ok e1 =>
       rw [hstep] at hmap
       rw [← hmap]
       have := ih hl e1
@@ -386,7 +393,7 @@ theorem run_linear_metered (env : Env) (hp : Priced env.ctx.block.rules) (hst : 
       storeOf env.ctx e' = applyWrites env t.writes (storeOf env.ctx e) := by
   obtain ⟨e', h1, h2, _⟩ := (run_linear_gas env hp hst t hl e).2 g hg
   refine ⟨e', h1, h2, ?_⟩
-  rcases run_linear env t hl e with h | ⟨e1, h, hs⟩
+  rcases run_linear env t hl e with ⟨v, h⟩ | ⟨e1, h, hs⟩
   · rw [h1] at h
     cases o <;> cases h
   · rw [h1] at h

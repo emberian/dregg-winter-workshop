@@ -262,7 +262,8 @@ theorem setGas_setGas (e : Frame.State) (a b : Nat) : setGas (setGas e a) b = se
 
 theorem run_charge (env : Env) (n : Nat) (k : Tree) (e : Frame.State) :
     (Tree.charge n k).run env e =
-      if n ≤ e.machine.gasLeft then k.run env (setGas e (e.machine.gasLeft - n)) else .halted := rfl
+      if n ≤ e.machine.gasLeft then k.run env (setGas e (e.machine.gasLeft - n))
+      else .halted (HaltView.of e) := rfl
 
 theorem run_charged (env : Env) : ∀ (n : Nat) (t : Tree) (e : Frame.State),
     (Tree.charged n t).run env e = (Tree.charge n t).run env e := by
@@ -284,6 +285,7 @@ theorem run_charged (env : Env) : ∀ (n : Nat) (t : Tree) (e : Frame.State),
     · rw [if_neg h1]
       by_cases h2 : n ≤ e.machine.gasLeft
       · rw [if_pos h2, if_neg (by show ¬ m ≤ e.machine.gasLeft - n; omega)]
+        rfl
       · rw [if_neg h2]
   | log ts d k ih =>
     intro e
@@ -375,9 +377,9 @@ theorem Tree.run_simp (env : Env) : ∀ (t : Tree) (e : Frame.State), t.simp.run
   | sload k t ih =>
     intro e
     show (match effStep env.ctx .sload [k.simp.eval env] e with
-      | some e' => t.simp.run env e' | none => .halted) =
+      | .ok e' => t.simp.run env e' | .error v => .halted v) =
       (match effStep env.ctx .sload [k.eval env] e with
-      | some e' => t.run env e' | none => .halted)
+      | .ok e' => t.run env e' | .error v => .halted v)
     rw [Expr.eval_simp]
     split
     · rw [ih]
@@ -385,18 +387,18 @@ theorem Tree.run_simp (env : Env) : ∀ (t : Tree) (e : Frame.State), t.simp.run
   | sstore k v t ih =>
     intro e
     show (match effStep env.ctx .sstore [k.simp.eval env, v.simp.eval env] e with
-      | some e' => t.simp.run env e' | none => .halted) =
+      | .ok e' => t.simp.run env e' | .error v => .halted v) =
       (match effStep env.ctx .sstore [k.eval env, v.eval env] e with
-      | some e' => t.run env e' | none => .halted)
+      | .ok e' => t.run env e' | .error v => .halted v)
     rw [Expr.eval_simp, Expr.eval_simp]
     split
     · rw [ih]
     · rfl
   | log ts d k ih =>
     intro e
-    show (if env.ctx.isStatic then Res.halted else k.simp.run env (e.addLog ⟨env.ctx.recipient,
+    show (if env.ctx.isStatic then Res.halted (HaltView.of e) else k.simp.run env (e.addLog ⟨env.ctx.recipient,
         (ts.map Expr.simp).map (·.eval env), d.simp.bytes env⟩)) =
-      (if env.ctx.isStatic then Res.halted else k.run env (e.addLog ⟨env.ctx.recipient,
+      (if env.ctx.isStatic then Res.halted (HaltView.of e) else k.run env (e.addLog ⟨env.ctx.recipient,
         ts.map (·.eval env), d.bytes env⟩))
     rw [Data.bytes_simp, List.map_map, ih]
     congr 4
@@ -436,11 +438,11 @@ theorem Tree.run_simp (env : Env) : ∀ (t : Tree) (e : Frame.State), t.simp.run
       intro x _
       exact Expr.eval_simp env x
     show (match effRun env.ctx op ((args.map Expr.simp).map (·.eval env)) e with
-      | none => Res.halted
-      | some (e', outs) => if outs = out.map env.obs then k.simp.run env e' else .off) =
+      | .error v => Res.halted v
+      | .ok (e', outs) => if outs = out.map env.obs then k.simp.run env e' else .off) =
       (match effRun env.ctx op (args.map (·.eval env)) e with
-      | none => Res.halted
-      | some (e', outs) => if outs = out.map env.obs then k.run env e' else .off)
+      | .error v => Res.halted v
+      | .ok (e', outs) => if outs = out.map env.obs then k.run env e' else .off)
     rw [ha]
     split
     · rfl

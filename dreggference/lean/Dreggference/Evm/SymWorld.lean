@@ -112,7 +112,7 @@ theorem stepCore_writes {pc : Nat} {ctx : CallContext} {s s' : Frame.State} {op 
         exact writesOnlyStorage_of_eq rfl rfl rfl
 
 theorem effStep_writes {ctx : CallContext} {op : PlainOp} {args : List U256} {e e' : Frame.State}
-    (h : effStep ctx op args e = some e') : WritesOnlyStorage ctx.recipient e e' := by
+    (h : effStep ctx op args e = .ok e') : WritesOnlyStorage ctx.recipient e e' := by
   unfold effStep at h
   split at h
   · rename_i s hs
@@ -122,7 +122,7 @@ theorem effStep_writes {ctx : CallContext} {op : PlainOp} {args : List U256} {e 
   · cases h
 
 theorem effRun_writes {ctx : CallContext} {op : PlainOp} {args : List U256} {e e' : Frame.State}
-    {outs : List U256} (h : effRun ctx op args e = some (e', outs)) : WritesOnlyStorage ctx.recipient e e' := by
+    {outs : List U256} (h : effRun ctx op args e = .ok (e', outs)) : WritesOnlyStorage ctx.recipient e e' := by
   unfold effRun at h
   split at h
   · rename_i s hs
