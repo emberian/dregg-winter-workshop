@@ -25,12 +25,13 @@ struct Input {
 impl Input {
     fn dummy(child: &Key) -> Result<Self, String> {
         let z = BinExt::ZERO;
-        let mut wire = vec![0; GkrProof::encoded_len(Variant::TurboShake12, 8192)];
+        let instances = child.keccak.first().ok_or("child Keccak")?.instances;
+        let mut wire = vec![0; GkrProof::encoded_len(Variant::TurboShake12, instances)];
         wire[0] = Variant::TurboShake12.tag();
-        wire[8] = 13;
+        wire[8] = instances.ilog2() as u8;
         Ok(Self {
             kg: GkrProof::from_bytes(&wire).ok_or("Keccak shape")?,
-            lookup: if child.pcs.bit_vars == 27 {
+            lookup: if child.pcs.bit_vars != 29 {
                 SelfShoutProof {
                     read: z,
                     k_rounds: vec![vec![z; 2]; 13],
@@ -55,7 +56,7 @@ impl Input {
                     value: z,
                 }
             },
-            unified: uni::dummy(&child.spec),
+            unified: uni::dummy(&child.spec, child.layout.bit_vars())?,
             op: successor::dummy(&child.pcs),
         })
     }
@@ -174,14 +175,14 @@ fn compile_mode(
 ) -> Result<Compiled, String> {
     let (size, mut public) = packed_header(child, &digest, pins);
     let header = public.len();
-    let compact = child.pcs.bit_vars == 27;
+    let compact = matches!(child.pcs.bit_vars, 27 | 28);
     let layout = if let Some(program) = phase.program() {
         if !compact {
             return Err("expected compact projected source".into());
         }
-        cycle_layout(program)?
+        cycle_layout(program, child.pcs.bit_vars)?
     } else {
-        let mut segments = successor::segments(13);
+        let mut segments = successor::segments(13, 25);
         segments.extend([
             ("kg", SEGMENT_VARS),
             (
@@ -252,7 +253,10 @@ fn compile_mode(
     rec.absorb_witness_words(h, header, &words[first + header..first + header + 6]);
 
     rec.absorb_const_word(0);
-    let kg = FoldedKeccak { seg: id("kg") };
+    let kg = FoldedKeccak::new(
+        id("kg"),
+        child.keccak.first().ok_or("child Keccak")?.instances,
+    )?;
     kg.record(
         &mut rec,
         &mut dst,
@@ -457,11 +461,14 @@ fn compile_mode(
                 .len()
                 .checked_sub(cycle::EXTRA + job.program.statement_words())
                 .ok_or("work pins")?;
+            let layout = &assembly.key.layout;
+            let tree = layout.id("tree").ok_or("missing tree segment")?;
             super::work::step(
-                &assembly.key.layout,
+                layout,
                 main,
                 job.program,
                 job.witness,
+                wrap::rows(layout, tree, &child.pcs)?,
                 pins,
                 at,
                 &mut assembly.words,
@@ -479,10 +486,16 @@ fn compile_mode(
         taps,
     })
 }
-/// The segments of every key of a cycle registration: a compact verifier
-/// of one child, the counter, line and pin gates, and the program.
-fn cycle_layout(program: &super::work::Program) -> Result<Layout, String> {
-    let mut segments = successor::segments(13);
+/// The segments of every key of a cycle registration whose tables have
+/// `vars` variables: a compact verifier of one child, the counter, line
+/// and pin gates, and the program. The Keccak segment is a quarter of the
+/// table. A 28-variable table that these do not fill is completed by a
+/// segment no equation reads.
+fn cycle_layout(program: &super::work::Program, vars: usize) -> Result<Layout, String> {
+    if !matches!(vars, 27 | 28) {
+        return Err("unsupported cycle table width".into());
+    }
+    let mut segments = successor::segments(13, vars - 2);
     segments.extend([
         ("kg", SEGMENT_VARS),
         ("ss", tuples::SEGMENT_VARS),
@@ -492,7 +505,15 @@ fn cycle_layout(program: &super::work::Program) -> Result<Layout, String> {
     ]);
     segments.extend(cycle::SEGMENTS);
     segments.push(("work", program.vars()));
-    Layout::new(&segments).map_err(reason)
+    let mut layout = Layout::new(&segments).map_err(reason)?;
+    if layout.bit_vars() < vars {
+        segments.push(("spare", vars - 1));
+        layout = Layout::new(&segments).map_err(reason)?;
+    }
+    if layout.bit_vars() != vars || layout.committed_vars() != vars {
+        return Err("cycle segments exceed the table".into());
+    }
+    Ok(layout)
 }
 
 fn append_query(out: &mut Vec<u64>, coords: &[BinExt], response: [BinExt; 2]) {
@@ -614,4 +635,4 @@ impl ProjectedVerifier<'_, '_> {
 
 #[path = "cycle.rs"]
 pub(super) mod cycle;
-pub use cycle::{Accepted, Count, Cycle};
+pub use cycle::{Accepted, Count, Cycle, Size};

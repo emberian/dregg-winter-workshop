@@ -179,7 +179,7 @@ pub fn compile_into(
     let folds = t.folds.len();
     let final_vars = match (point.len(), folds) {
         (29, 11) => 12,
-        (29, 14) | (27, 12) | (26, 11) => 9,
+        (29, 14) | (28, 13) | (27, 12) | (26, 11) => 9,
         _ => return Err("unsupported opening dimensions".into()),
     };
     let word_vars = folds + final_vars;

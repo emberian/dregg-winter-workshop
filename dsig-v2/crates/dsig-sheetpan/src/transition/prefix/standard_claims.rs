@@ -77,7 +77,7 @@ pub fn prepare_tuple(
     words: &mut [u64],
     spec: &mut UnifiedStepSpec,
 ) -> Result<[Claim; 4], String> {
-    if child_layout.bit_vars() != 27
+    if !matches!(child_layout.bit_vars(), 27 | 28)
         || child_layout.id("tuples") != Some(ss.arena)
         || child_layout.id("reads") != Some(ss.queries)
     {
@@ -218,7 +218,7 @@ pub fn finish(
     if words.len() != layout.words()
         || main == seg
         || layout.segment(seg).vars != VARS
-        || !matches!(dim, 27 | 29)
+        || !matches!(dim, 27..=29)
         || proof.inner.len() != dim
         || slots.r_outer.len() != max
         || slots.tau_outer.len() != max
@@ -336,9 +336,7 @@ fn check_lifted_priors(tuple: bool) {
     .unwrap();
     let main = layout.id("main").unwrap();
     let seg = layout.id("claims").unwrap();
-    let kg = FoldedKeccak {
-        seg: layout.id("kg").unwrap(),
-    };
+    let kg = FoldedKeccak::new(layout.id("kg").unwrap(), 8192).unwrap();
     let k = child.id(if tuple { "tree" } else { "keccak" }).unwrap();
     let ss = StandardLookup {
         seg: layout.id("ss").unwrap(),

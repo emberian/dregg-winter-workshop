@@ -31,7 +31,7 @@ impl Query {
         }
         v.extend(&s.fft_r0);
         v.extend(&s.fft_batch);
-        v.extend((0..if s.rho.len() == 27 { 10 } else { 12 }).map(|i| fft::R_COEFFS_WORD / 8 + i));
+        v.extend((0..if s.rho.len() == 29 { 12 } else { 10 }).map(|i| fft::R_COEFFS_WORD / 8 + i));
         v.extend(&s.rho);
         // Remaining challenges in UnifiedStepCo::linear_query order.
         v.extend([s.alpha_in, s.gamma_w, s.gamma_be]);
@@ -124,9 +124,9 @@ impl Query {
         lifted: Option<crate::unified::Powers>,
     ) -> Result<[E; 2], String> {
         if self.len() != coords.len()
-            || !matches!(layout.bit_vars(), 27 | 29)
+            || !matches!(layout.bit_vars(), 27..=29)
             || if lifted.is_some() {
-                !pins.is_empty() || layout.bit_vars() != 27
+                !pins.is_empty() || layout.bit_vars() == 29
             } else {
                 pins.len() != spec.dynamic_positions.len()
             }
@@ -136,7 +136,7 @@ impl Query {
         {
             return Err("unsupported projected key".into());
         }
-        let compact = layout.bit_vars() == 27;
+        let compact = layout.bit_vars() != 29;
         if compact == spec.bshout.is_some() {
             return Err("wrong lookup schedule".into());
         }

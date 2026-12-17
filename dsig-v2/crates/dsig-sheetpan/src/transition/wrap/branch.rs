@@ -12,9 +12,9 @@ use dsig_binfield::BinDigest;
 use dsig_field::keccak::{DOMAIN_NODE, keccak_p12};
 use dsig_slab::{Layout, word_ops::ShiftOp};
 
+use super::authenticated::PathLayout;
 #[cfg(test)]
-use super::DRAWS;
-use super::{INSTANCES, authenticated::PathLayout};
+use super::{DRAWS, INSTANCES};
 
 // The first 128 lanes of 32 words hold the constants 0..21, the node
 // delimiter and the last padding bit. All levels reuse those columns.
@@ -29,7 +29,8 @@ pub(super) fn build(
     shape: PathLayout,
 ) -> Result<(), String> {
     let count = shape.heights.into_iter().sum::<usize>() * shape.draws;
-    let tree_base = super::tree_base(spec);
+    let tree_base = shape.base;
+    let instances = shape.instances;
     let first = tree_base + (shape.last[2] + 1) * shape.draws;
     let tree = layout.id("tree").ok_or("missing tree segment")?;
     let route = layout.id("route").ok_or("missing route segment")?;
@@ -38,10 +39,10 @@ pub(super) fn build(
     let r = layout.word_range(route);
     let b = layout.word_range(branches);
     if words.len() != layout.words()
-        || k.len() != 2 * INSTANCES * 32
+        || k.len() != 2 * instances * 32
         || r.len() != 128 * 32
         || b.len() < 2 * (ADDR + count)
-        || first + count > INSTANCES
+        || first + count > instances
     {
         return Err("incompatible ThreeStage path layout".into());
     }
@@ -61,7 +62,7 @@ pub(super) fn build(
         }
     }
     let mut addr = StructWordRegion::new(branches, layout.segment(branches).vars - 7, 1);
-    let mut mux = StructWordRegion::new(tree, 14, 5);
+    let mut mux = StructWordRegion::new(tree, layout.segment(tree).vars - 11, 5);
     // The parent index is also word 14 in the node preimage.
     spec.link_ranges.push(LinkRangeRule {
         src_seg: branches,
@@ -125,7 +126,7 @@ pub(super) fn build(
                     W::same(w).with_term(T::shifted(
                         w,
                         ShiftOp::Id,
-                        (INSTANCES + previous - row) as i32,
+                        (instances + previous - row) as i32,
                     )),
                 );
             }
@@ -160,7 +161,7 @@ pub(super) fn build(
                 let at = b.start + 2 * (base + level * shape.draws + q);
                 words[at] = index >> 1;
                 words[at + 1] = index << 63;
-                let child = k.start + 32 * (INSTANCES + prev + q);
+                let child = k.start + 32 * (instances + prev + q);
                 let side = 6 * (index as usize & 1);
                 let mut state = [0; 25];
                 state[side..side + 6].copy_from_slice(&words[child..child + 6]);
@@ -175,14 +176,14 @@ pub(super) fn build(
                 let input = k.start + 32 * (row + q);
                 words[input..input + 25].copy_from_slice(&state);
                 keccak_p12(&mut state);
-                let output = input + 32 * INSTANCES;
+                let output = input + 32 * instances;
                 words[output..output + 25].copy_from_slice(&state);
             }
         }
         let last = start + (height - 1) * shape.draws;
         spec.link_ranges.push(LinkRangeRule {
             src_seg: tree,
-            src_word_base: 32 * (INSTANCES + last),
+            src_word_base: 32 * (instances + last),
             src_stride_log: 5,
             dst_seg: route,
             dst_word_base: 4 + 6 * stage,

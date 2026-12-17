@@ -17,8 +17,29 @@ const B: usize = WIDTH - 2;
 const S: usize = WIDTH - 1;
 const TAPS: usize = SELECT - 37;
 // See docs/notes/cycle-degree.md. Independent power coordinates
-// bound the widest term by 1 + 7 + 28 + 43 = 79.
+// bound the widest term by 1 + 7 + 28 + 43 = 79 over a 27-variable
+// table, and by 80 over a 28-variable one, whose weight has one more
+// table coordinate.
 const DEGREE: usize = 80;
+
+/// The table every key of a registration is proved over.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Size {
+    /// 27 variables and 8,192 Keccak rows.
+    Compact,
+    /// 28 variables and 16,384 Keccak rows: about 9,000 more rows for a
+    /// program's own hashes, at about twice the proving work.
+    Wide,
+}
+
+impl Size {
+    fn vars(self) -> usize {
+        match self {
+            Self::Compact => 27,
+            Self::Wide => 28,
+        }
+    }
+}
 type Quotient<'a> = dyn Fn(&[E], &[E], &mut [E]) -> Result<(), String> + 'a;
 /// The kind word, the Step key digest, five size words and the carried
 /// line claim.
@@ -98,7 +119,7 @@ impl Maps {
     fn check(key: &Key) -> Result<(), String> {
         let spec = &key.spec;
         let (r, l, p) = spec.link_dims();
-        if key.layout.bit_vars() != 27
+        if !matches!(key.layout.bit_vars(), 27 | 28)
             || spec.max_outer_vars() > 31
             || r + l + p > 43
             || spec.word_regions.len() + spec.binext_regions.len() > 128
@@ -539,8 +560,9 @@ fn leaf(
     program: &Program,
     initial: &[u64],
     step: &[u8; 50],
+    vars: usize,
 ) -> Result<(successor::Assembly, Vec<u64>), String> {
-    let layout = cycle_layout(program)?;
+    let layout = cycle_layout(program, vars)?;
     let mut words = vec![0; layout.words()];
     let mut spec = opening::empty();
     let line = layout.id("line").unwrap();
@@ -551,6 +573,13 @@ fn leaf(
     let at = layout.word_range(line).start + gate::T_WORD;
     words[at..at + 5].copy_from_slice(&t.0.map(|x| x.0));
     tape::compile_into(&layout, layout.id("tree").unwrap(), rec, &dst, &mut words, &mut spec)?;
+    // A parent replays its child's unified argument, which draws tail
+    // challenges for the child's extension regions. A leaf has no
+    // extension equation, so it registers one region without rows, at the
+    // geometry of the Step's line fold and with no tail lane.
+    let mut rowless = RowBinExtRegion::new(line, gate::VARS - 9, 0);
+    rowless.tail_lane_end = 0;
+    spec.binext_regions.push(rowless);
     let mut public = vec![];
     super::super::work::base(
         &layout,
@@ -569,9 +598,22 @@ fn leaf(
 }
 
 impl Cycle<'static, 'static> {
-    /// Register a cycle whose first state is `initial`, with no anchor.
+    /// Register a cycle whose first state is `initial`, with no anchor,
+    /// over the compact table.
     pub fn register(program: Program, initial: Vec<u64>) -> Result<Self, StepError> {
-        let (a, _) = leaf(&program, &initial, &[0; 50]).map_err(StepError::Verifier)?;
+        Self::register_sized(program, initial, Size::Compact)
+    }
+
+    /// [`Self::register`] over a table of the given size. The size is
+    /// part of the registration: keys of different sizes have different
+    /// digests and accept none of each other's receipts.
+    pub fn register_sized(
+        program: Program,
+        initial: Vec<u64>,
+        size: Size,
+    ) -> Result<Self, StepError> {
+        let (a, _) =
+            leaf(&program, &initial, &[0; 50], size.vars()).map_err(StepError::Verifier)?;
         Self::settle(None, a.key, program, Start::Constant(initial)).map_err(StepError::Verifier)
     }
 }
@@ -717,11 +759,17 @@ impl<'g, 'a> Cycle<'g, 'a> {
     /// already reserves. Each further hash port or digest block takes one.
     pub fn free_hash_instances(&self) -> usize {
         let c = self.program.capacity();
-        let calls = self.maps.step.spec.transcript.as_ref().unwrap().t_calls;
-        wrap::COMPACT_TREE_BASE - c.digest_blocks - c.hashes - calls
+        let k = &self.maps.step;
+        let calls = k.spec.transcript.as_ref().unwrap().t_calls;
+        let base = k
+            .layout
+            .id("tree")
+            .and_then(|tree| wrap::rows(&k.layout, tree, &k.pcs).ok())
+            .map_or(0, |rows| rows.base);
+        base.saturating_sub(c.digest_blocks + c.hashes + calls)
     }
 
-    /// Bits of the 27-variable table not occupied by any segment.
+    /// Bits of the table not occupied by any segment.
     pub fn free_table_bits(&self) -> usize {
         let layout = &self.maps.step.layout;
         (1usize << layout.bit_vars())
@@ -790,6 +838,16 @@ impl Anchor<'_, '_> {
         Ok(public)
     }
 }
+/// How the last node of a receipt is opened.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Ending {
+    /// BinPcs, transparent: the receipt can be advanced.
+    Open,
+    /// The Ring71 lattice wrap: compression, ends the history.
+    Lattice,
+    /// The hiding mode on the uniform opening: ends the history.
+    Sealed,
+}
 struct Frame<'a> {
     outputs: Vec<State>,
     anchor: Vec<E>,
@@ -854,10 +912,10 @@ impl Cycle<'_, '_> {
     /// `state` and `digest` with the expected values. [`Program::digest`]
     /// recomputes a requested history.
     pub fn verify(&self, count: Count, bytes: &[u8]) -> Result<Accepted, StepError> {
-        self.decide(count, bytes, false)
+        self.decide(count, bytes, Ending::Open)
     }
 
-    fn decide(&self, count: Count, bytes: &[u8], terminal: bool) -> Result<Accepted, StepError> {
+    fn decide(&self, count: Count, bytes: &[u8], ending: Ending) -> Result<Accepted, StepError> {
         let frame = self.read(count, bytes)?;
         let pins = self.public(
             &frame.outputs,
@@ -871,10 +929,10 @@ impl Cycle<'_, '_> {
         } else {
             &self.maps.step
         };
-        if terminal {
-            terminal::verify(key, &pins, frame.proof)
-        } else {
-            key.verify_values(&pins, frame.proof)
+        match ending {
+            Ending::Open => key.verify_values(&pins, frame.proof),
+            Ending::Lattice => terminal::verify(key, &pins, frame.proof),
+            Ending::Sealed => terminal::verify_sealed(key, &pins, frame.proof),
         }
         .map_err(StepError::Verifier)?;
         if self
@@ -903,7 +961,7 @@ impl Cycle<'_, '_> {
         mut a: successor::Assembly,
         public: Vec<u64>,
         seed: [u8; 32],
-        terminal: bool,
+        ending: Ending,
     ) -> Result<Vec<u8>, StepError> {
         let k = &mut a.key;
         self.maps
@@ -935,10 +993,10 @@ impl Cycle<'_, '_> {
         for word in &mut a.words[at..at + 4] {
             *word = salt.next_u64();
         }
-        let proof = if terminal {
-            terminal::prove(key, &public, a.words, seed)
-        } else {
-            key.prove_values(&public, a.words, seed)
+        let proof = match ending {
+            Ending::Open => key.prove_values(&public, a.words, seed),
+            Ending::Lattice => terminal::prove(key, &public, a.words, seed),
+            Ending::Sealed => terminal::prove_sealed(key, &public, a.words, seed),
         }
         .map_err(StepError::Prover)?;
         let mut w = Writer::new();
@@ -986,7 +1044,7 @@ impl Cycle<'_, '_> {
         )
         .map_err(StepError::Prover)?;
         anchor.extend_from_slice(&c.coords);
-        self.issue(&outputs, [0; 5], &anchor, c.assembly, c.public, seed, false)
+        self.issue(&outputs, [0; 5], &anchor, c.assembly, c.public, seed, Ending::Open)
     }
 
     /// Prove the leaf of a cycle registered with [`Cycle::register`].
@@ -997,9 +1055,10 @@ impl Cycle<'_, '_> {
         if self.anchor.is_some() {
             return Err(StepError::BadStatement("cycle starts at an anchor"));
         }
+        let vars = self.maps.step.layout.bit_vars();
         let (a, public) =
-            leaf(&self.program, initial, &self.maps.step_id).map_err(StepError::Prover)?;
-        self.issue(&[], [0; 5], &[], a, public, seed, false)
+            leaf(&self.program, initial, &self.maps.step_id, vars).map_err(StepError::Prover)?;
+        self.issue(&[], [0; 5], &[], a, public, seed, Ending::Open)
     }
 
     /// The line restriction's quotient by T(T+1), as an honest issuer
@@ -1030,7 +1089,7 @@ impl Cycle<'_, '_> {
             witness,
             seed,
             |old, fresh, out| self.quotient(old, fresh, out),
-            false,
+            Ending::Open,
         )
     }
 
@@ -1049,7 +1108,7 @@ impl Cycle<'_, '_> {
         fill: impl Fn(&[E], &[E], &mut [E]) -> Result<(), String>,
     ) -> Result<Vec<u8>, StepError> {
         let frame = self.read(count, bytes)?;
-        self.advance_frame(frame, count, witness, seed, fill, false)
+        self.advance_frame(frame, count, witness, seed, fill, Ending::Open)
     }
 
     fn advance_frame(
@@ -1059,7 +1118,7 @@ impl Cycle<'_, '_> {
         witness: &[u64],
         seed: [u8; 32],
         fill: impl Fn(&[E], &[E], &mut [E]) -> Result<(), String>,
-        terminal: bool,
+        ending: Ending,
     ) -> Result<Vec<u8>, StepError> {
         if witness.len() != self.program.witness_words() {
             return Err(StepError::BadStatement("cycle witness length"));
@@ -1091,7 +1150,7 @@ impl Cycle<'_, '_> {
         };
         let c = compile_mode(child, id, &pins, &input, false, Phase::Step(job))
             .map_err(StepError::Prover)?;
-        self.issue(&frame.outputs, next, &frame.anchor, c.assembly, c.public, seed, terminal)
+        self.issue(&frame.outputs, next, &frame.anchor, c.assembly, c.public, seed, ending)
     }
 }
 

@@ -32,6 +32,7 @@
 //! application only. `PanZk.Zkvm.CycleLanes.step_iff` states this relation.
 //! A receiver's work is independent of `copies`.
 use super::standard_unified as uni;
+use super::super::wrap::Rows;
 use crate::circuit::StepError;
 use crate::structured::{LinkRangeRule, StructWordLin as W, StructWordRegion, StructWordTerm as T};
 use crate::transition::HashPort;
@@ -43,9 +44,9 @@ use dsig_slab::{Layout, SegId};
 pub type Digest = [u64; 4];
 /// Message words absorbed by one digest block after the carried digest.
 const CHUNK: usize = 16;
-const INSTANCES: usize = 8192;
 /// Largest work segment: 2^19 words. The 27-variable table has 41.4M free
 /// bits beside the verifier's own segments, so one 2^25-bit segment fits.
+/// A 28-variable table has room for more, which this bound does not use.
 /// Lanes and the words of one lane are each rounded up to a power of two.
 pub const MAX_VARS: usize = 25;
 
@@ -422,11 +423,16 @@ fn link_each(
     }
 }
 
-// The common KeccakCo covers all 8192 rows of the tree segment. Program
+// The common KeccakCo covers every row of the tree segment. Program
 // instances sit directly below the Merkle range and above the duplex.
-fn tree(layout: &Layout, spec: &UnifiedStepSpec, first: usize) -> Result<SegId, String> {
+fn tree(
+    layout: &Layout,
+    spec: &UnifiedStepSpec,
+    rows: Rows,
+    first: usize,
+) -> Result<SegId, String> {
     let tree = layout.id("tree").ok_or("missing tree segment")?;
-    if layout.word_range(tree).len() != 2 * INSTANCES * 32
+    if layout.word_range(tree).len() != 2 * rows.instances * 32
         || spec
             .transcript
             .as_ref()
@@ -437,9 +443,10 @@ fn tree(layout: &Layout, spec: &UnifiedStepSpec, first: usize) -> Result<SegId, 
     Ok(tree)
 }
 
+// `row` is the whole tree segment: inputs, then as many outputs.
 fn fill(row: &mut [u64], instance: usize, mut state: [u64; 25]) -> Digest {
     let input = instance * 32;
-    let output = (INSTANCES + instance) * 32;
+    let output = row.len() / 2 + input;
     row[input..input + 25].copy_from_slice(&state);
     row[input + 25..input + 32].fill(0);
     keccak_p12(&mut state);
@@ -519,6 +526,7 @@ pub(super) fn step(
     main: SegId,
     program: &Program,
     witness: Option<&[u64]>,
+    rows: Rows,
     pins: &[u64],
     at: usize,
     words: &mut [u64],
@@ -560,10 +568,11 @@ pub(super) fn step(
     // row hash0 + q * k + c. Each column is one strided link.
     let blocks = program.digest_blocks();
     let ports = program.hashes.len();
-    let first = super::super::wrap::COMPACT_TREE_BASE
+    let first = rows
+        .base
         .checked_sub(k * (blocks + ports))
         .ok_or("too many program hashes")?;
-    let tree = tree(layout, spec, first)?;
+    let tree = tree(layout, spec, rows, first)?;
     let tree_range = layout.word_range(tree);
     let lane = |copy: usize, i: usize| words[range.start + copy * stride + i];
     let message: Vec<usize> = p.public.iter().chain(&p.state_out).copied().collect();
@@ -579,10 +588,10 @@ pub(super) fn step(
                 .collect()
         })
         .collect();
-    let mut constants = StructWordRegion::new(tree, 14, 5);
+    let mut constants = StructWordRegion::new(tree, layout.segment(tree).vars - 11, 5);
     let row = &mut words[tree_range.clone()];
     let input = |instance: usize| (tree, instance * 32);
-    let output = |instance: usize| (tree, (INSTANCES + instance) * 32);
+    let output = |instance: usize| (tree, (rows.instances + instance) * 32);
     let carried: Vec<(usize, usize)> = (0..4).map(|i| (i, i)).collect();
 
     // Rolling digest. Block j carries the output of block j-1, and the
@@ -679,7 +688,7 @@ pub(super) fn step(
     spec.word_regions.push(constants);
 
     let last = range.start + (k - 1) * stride;
-    let out = tree_range.start + (INSTANCES + hash0 - 1) * 32;
+    let out = tree_range.start + (rows.instances + hash0 - 1) * 32;
     for i in 0..s + m + 4 {
         let position = if i < s {
             last + p.state_out[i]
@@ -773,6 +782,10 @@ mod tests {
             main,
             program,
             Some(witness),
+            Rows {
+                instances: 8192,
+                base: super::super::super::wrap::COMPACT_TREE_BASE,
+            },
             &pins,
             3,
             &mut words,

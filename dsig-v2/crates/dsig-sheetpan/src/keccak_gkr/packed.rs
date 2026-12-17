@@ -70,9 +70,59 @@ fn next_rc(l: usize) -> u64 {
 /// coordinate off before inserting I/O and lifting the local segment.
 pub type PackedKeccak = KeccakReduction<PACKED_POINT>;
 
-/// SFR2 uses an ordinary 8,192-instance KeccakCo. Append I/O directly
-/// after coordinate 23, then lift into the parent table.
-pub type FoldedKeccak = KeccakReduction<FOLDED_POINT>;
+/// The ordinary KeccakCo of an SFR2 or compact key, over
+/// `2^log_instances` instances: 13 for an 8,192-row Keccak segment and 14
+/// for a 16,384-row one. Append I/O directly after the last instance
+/// coordinate, then lift into the parent table. The position and boundary
+/// slots are those of [`KeccakReduction`]. Only the pack chains lengthen.
+#[derive(Clone, Copy, Debug)]
+pub struct FoldedKeccak {
+    pub seg: SegId,
+    pub log_instances: usize,
+}
+
+impl FoldedKeccak {
+    /// The reduction of a KeccakCo with `instances` instances.
+    pub fn new(seg: SegId, instances: usize) -> Result<Self, &'static str> {
+        if !matches!(instances, 8192 | 16384) {
+            return Err("unsupported folded Keccak instance count");
+        }
+        Ok(Self {
+            seg,
+            log_instances: instances.ilog2() as usize,
+        })
+    }
+
+    fn schedule(&self) -> Schedule {
+        Schedule {
+            seg: self.seg,
+            point: POS + self.log_instances,
+            header: SLAB_STATEMENT,
+        }
+    }
+
+    /// Segment-relative BinExt slot numbers, each eight u64 words.
+    /// The output claim comes first, then the input claim.
+    pub fn boundary_slots(&self) -> [(Vec<usize>, usize); 2] {
+        self.schedule().boundary_slots()
+    }
+
+    pub fn regions(&self) -> Vec<Region> {
+        self.schedule().regions()
+    }
+    pub fn links(&self) -> Vec<LinkRangeRule> {
+        self.schedule().links()
+    }
+    pub fn record(
+        &self,
+        rec: &mut TranscriptRecorder,
+        dst: &mut Vec<SqueezeDstSpan>,
+        proof: &GkrProof,
+        words: &mut [u64],
+    ) -> Result<(), &'static str> {
+        self.schedule().record(rec, dst, proof, words)
+    }
+}
 
 /// POINT fixes both the recursive key and its Fiat–Shamir schedule.
 /// Keep the position and boundary slots fixed across the two layouts.

@@ -46,7 +46,7 @@ pub fn finish(
     // A missing lookup on an SFR2 transcript must never enable compact mode.
     let with_lookup = match (slots.rho.len(), slots.bs_r_k.len()) {
         (29, 14) => true,
-        (27, 0) => false,
+        (27 | 28, 0) => false,
         _ => return Err("unsupported unified target profile".into()),
     };
     if words.len() != layout.words()
@@ -92,131 +92,6 @@ pub fn finish(
     // The template's last link carries the total to the claims segment.
     let result = spec.link_ranges.last().ok_or("target link")?.src_word_base / 8;
     Ok(Region::read_slot(&words[layout.word_range(main)], 0, result, 0))
-}
-
-
-/// The rows as this file wrote them by hand before they came from Lean,
-/// kept only to compare the two registrations. Removed once compared.
-#[cfg(test)]
-mod hand {
-    use super::super::standard_bs::{Gates, at, frob};
-    use super::*;
-    use crate::structured::LinkRangeRule;
-    pub(super) fn finish(
-        layout: &Layout,
-        main: SegId,
-        claims: SegId,
-        slots: &Slots,
-        correction: E,
-        words: &mut [u64],
-        spec: &mut UnifiedStepSpec,
-    ) -> Result<E, String> {
-        let n = slots.word_finals.len() + slots.be_finals.len();
-        // These counts are fixed by the registered child and its recorder.
-        // A missing lookup on an SFR2 transcript must never enable compact mode.
-        let with_lookup = match (slots.rho.len(), slots.bs_r_k.len()) {
-            (29, 14) => true,
-            (27, 0) => false,
-            _ => return Err("unsupported unified target profile".into()),
-        };
-        if words.len() != layout.words()
-            || layout
-                .segments()
-                .get(main.0)
-                .is_none_or(|s| s.vars != SEGMENT_VARS)
-            || layout
-                .segments()
-                .get(claims.0)
-                .is_none_or(|s| s.vars != VARS)
-            || n > MAX_TRIPLES
-        {
-            return Err("inner target layout".into());
-        }
-        let w = &mut words[layout.word_range(main)];
-        Region::write_slot(w, 0, BASE, 0, correction);
-        let mut g = Gates::new(main, w, BASE + 1);
-        let alpha = at(slots.alpha_in);
-
-        // Reverse Horner expansion in the exact order of next_a(). SFQ1
-        // consumes no lookup scales. Both profiles must still reserve one
-        // link exponent, whose contribution lives wholly in correction.
-        let mut acc = g.fma(alpha.clone(), at(COEFFS_WORD / 8), at(CW_WORD / 8));
-        if with_lookup {
-            for i in [IND_TARGET_WORD / 8, slots.bs_read, slots.bs_t_val] {
-                acc = g.fma(alpha.clone(), acc, at(i));
-            }
-        }
-        acc = g.mul(alpha.clone(), acc);
-
-        for (rows, gamma) in [
-            (&slots.be_finals, at(slots.gamma_be)),
-            (&slots.word_finals, at(slots.gamma_w)),
-        ] {
-            for &[a, b, c] in rows.iter().rev() {
-                let inner = g.fma(gamma.clone(), at(c), at(b));
-                let triple = g.fma(gamma.clone(), inner, at(a));
-                acc = g.fma(alpha.clone(), acc, triple);
-            }
-        }
-        // x^(2^2) = x^4. Neither mix needs inversion, even at zero.
-        let result = g.next;
-        g.fma(frob(slots.alpha_in, 2), acc, at(BASE));
-        spec.binext_regions.push(g.row);
-        spec.link_ranges.push(LinkRangeRule {
-            src_seg: main,
-            src_word_base: result * 8,
-            src_stride_log: 0,
-            dst_seg: claims,
-            dst_word_base: TARGET_WORD,
-            dst_stride_log: 0,
-            count: 1,
-            word_pairs: (0..5).map(|j| (j, j)).collect(),
-        });
-        Ok(Region::read_slot(w, 0, result, 0))
-    }
-}
-
-#[test]
-fn lean_target_rows_equal_the_hand_rows() {
-    use crate::transition::join::wrap::opening::empty;
-    use dsig_binfield::BinTranscript;
-    let layout = Layout::new(&[("main", SEGMENT_VARS), ("claims", VARS)]).unwrap();
-    let main = layout.id("main").unwrap();
-    let claims = layout.id("claims").unwrap();
-    let mut tx = BinTranscript::new(b"target-lean-hand");
-    let mut compared = 0;
-    for with_lookup in [false, true] {
-        for (nw, nb) in [(0, 0), (1, 0), (0, 1), (6, 29), (41, 87), (1, 127)] {
-            let mut cells = (0..nw + nb).map(|i| [5 + 3 * i, 6 + 3 * i, 1000 + 7 * i]);
-            let s = Slots {
-                rho: vec![0; if with_lookup { 29 } else { 27 }],
-                bs_r_k: if with_lookup { vec![0; 14] } else { vec![] },
-                alpha_in: 600,
-                gamma_w: 1,
-                gamma_be: 2,
-                bs_t_val: 3,
-                bs_read: 4,
-                word_finals: cells.by_ref().take(nw).collect(),
-                be_finals: cells.collect(),
-                ..Default::default()
-            };
-            let mut words = vec![0; layout.words()];
-            let w = &mut words[layout.word_range(main)];
-            for i in (0..1700).chain([IND_TARGET_WORD / 8, CW_WORD / 8, COEFFS_WORD / 8]) {
-                Region::write_slot(w, 0, i, 0, tx.challenge_ext());
-            }
-            let correction = tx.challenge_ext();
-            let mut other = words.clone();
-            let (mut a, mut b) = (empty(), empty());
-            let x = finish(&layout, main, claims, &s, correction, &mut words, &mut a).unwrap();
-            let y = hand::finish(&layout, main, claims, &s, correction, &mut other, &mut b).unwrap();
-            assert_eq!(x, y);
-            assert_eq!(a.spec_digest(), b.spec_digest(), "lookup={with_lookup} nw={nw} nb={nb}");
-            assert_eq!(words, other);
-            compared += 1;
-        }
-    }
-    println!("compared {compared} registrations");
 }
 
 #[test]
