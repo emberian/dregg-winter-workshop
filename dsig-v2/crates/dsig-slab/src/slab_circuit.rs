@@ -2969,6 +2969,57 @@ mod tests {
         // Each kernel vector, scaled by the 64 bits of `GF(2^64)`, adds at most 64 dimensions over
         // `GF(2)`, so the residual's `n_bits` need at least `n_bits / 64` of them; take twice that.
         let kernels = solver.pad_kernel_shifts(2 * n_bits / 64).expect("pad kernels");
+
+        // Where each table word comes from, for the report below: segment `s` as `s + 1`, the
+        // mask bank as `u64::MAX`, and 0 for a word neither writes (reserved or uniform).
+        let origin: Vec<u64> = {
+            let lay = &plan.layout;
+            let mut logical = vec![0u64; lay.words()];
+            for s in 0..lay.segments().len() {
+                logical[lay.word_range(SegId(s))].fill(s as u64 + 1);
+            }
+            let bank = vec![BinExt(core::array::from_fn(|_| GF2_64(u64::MAX))); total_slots];
+            let mut out = vec![0u64; n_words];
+            reserved.fill_committed_table(&logical, &bank, &mut out).unwrap();
+            out
+        };
+        let origin_name = |i: usize| -> String {
+            match origin[i] {
+                0 if uplan.is_uniform(i) => "uniform".into(),
+                0 => "reserved".into(),
+                u64::MAX => "bank".into(),
+                s => plan.layout.segments()[s as usize - 1].name.clone(),
+            }
+        };
+        // The nonzero words of `v` as runs `origin start..end`.
+        let runs = |v: &[u64]| -> String {
+            let mut out = Vec::new();
+            let mut i = 0;
+            while i < v.len() {
+                if v[i] == 0 {
+                    i += 1;
+                    continue;
+                }
+                let (start, name) = (i, origin_name(i));
+                while i < v.len() && v[i] != 0 && origin_name(i) == name {
+                    i += 1;
+                }
+                out.push(format!("{name} {start}..{i}"));
+            }
+            out.join(", ")
+        };
+        // Per active slot, whether a packed vector is nonzero on it.
+        let slots_hit = |v: &[u64]| -> Vec<bool> { v.chunks(5).map(|c| c.iter().any(|&w| w != 0)).collect() };
+        let residual_source: Vec<u64> = d0_full.iter().zip(&d1_full).map(|(&a, &b)| a ^ b).collect();
+        let residual_before = slots_hit(&pack_bits(&q_1));
+        let mut reach = vec![0usize; active_idx.len()];
+        let mut kernel_words = vec![0u64; n_words];
+        for kv in &kernels {
+            for (acc, &w) in kernel_words.iter_mut().zip(kv) {
+                *acc |= w;
+            }
+        }
+
         let mut basis: Vec<(Vec<u64>, usize, Vec<(usize, u64)>)> = Vec::with_capacity(n_bits);
         let mut target = pack_bits(&q_1);
         let mut solved_comb: Vec<(usize, u64)> = Vec::new();
@@ -2977,6 +3028,9 @@ mod tests {
                 let scale = GF2_64(1u64 << bit);
                 let scaled: Vec<u64> = kv.iter().map(|&w| if w == 0 { 0 } else { (GF2_64(w) * scale).0 }).collect();
                 let mut vec_b = pack_bits(&eval_q_batch(&scaled));
+                for (r, hit) in reach.iter_mut().zip(slots_hit(&vec_b)) {
+                    *r += usize::from(hit);
+                }
                 let mut comb: Vec<(usize, u64)> = vec![(ki, 1u64 << bit)];
                 for (brow, p, bcomb) in &basis {
                     if (vec_b[p / 64] >> (p % 64)) & 1 == 1 {
@@ -3007,6 +3061,31 @@ mod tests {
                     }
                     basis.push((vec_b, p, comb));
                 }
+            }
+        }
+        if target.iter().any(|&w| w != 0) {
+            let left: Vec<u32> = target.chunks(5).map(|c| c.iter().map(|w| w.count_ones()).sum()).collect();
+            println!(
+                "claim batch: {} committed vars, pad_bits {}, row_bits {}, rows {}, uniform rows {}, batch slots {batch_slots}",
+                nc,
+                uplan.pad_bits,
+                uplan.row_bits(),
+                uplan.rows(),
+                uplan.uniform_rows
+            );
+            println!("segments: {:?}", plan.layout.segments().iter().map(|s| (&s.name, s.vars)).collect::<Vec<_>>());
+            println!("bank ranges: {:?}", reserved.bank_ranges());
+            println!("residual source (d0 ^ d1): {}", runs(&residual_source));
+            println!("kernel vectors' words: {}", runs(&kernel_words));
+            for (k, &idx) in active_idx.iter().enumerate() {
+                println!(
+                    "active slot {idx} (round {}, {}): residual before kernels {}, kernel vectors reaching it {}, bits left {}",
+                    idx / 2,
+                    if idx % 2 == 0 { "c0" } else { "c2" },
+                    if residual_before[k] { "nonzero" } else { "zero" },
+                    reach[k],
+                    left[k]
+                );
             }
         }
         assert!(
