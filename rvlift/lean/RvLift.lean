@@ -10,3 +10,4 @@ import RvLift.Run.Mem
 import RvLift.Run.Machine
 import RvLift.Elf
 import RvLift.Sha256
+import RvLift.Run.Examples
