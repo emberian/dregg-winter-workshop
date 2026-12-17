@@ -11,6 +11,7 @@ import type { DreggFiApi, JsonObject } from "./api";
 import { type BenchProof, type BenchReport, type BenchWorkload, JOINSPLIT_TIERS, runProverBench, workloadLabel } from "./prover-bench";
 import { readEvmSnapshot, type Provider } from "./evm-snapshot";
 import { defaultProverThreads, multiThreadAvailable, VaultWasm, WALLET_PROOF_TIER } from "./vault";
+import { badge, type Source } from "./bench";
 
 type Child = Node | string | number | null | undefined | false;
 type Attrs = Record<string, string | boolean | undefined>;
@@ -65,7 +66,7 @@ function inspectRun({ root, children }: LabGraph): HTMLElement {
   offerObject(root);
   const link = (obj: Inspectable) => {
     const btn = h("button", { type: "button" }, obj.title,
-      obj.bytes && h("span", {}, " · " + fmtBytes(obj.bytes.length)));
+      obj.bytes && h("span", {}, " " + fmtBytes(obj.bytes.length)));
     btn.addEventListener("click", () => inspectObject(obj));
     return btn;
   };
@@ -170,8 +171,8 @@ class ResultView {
     this.displayed = display;
     this.renderJson();
     this.copy.textContent = "Copy JSON";
-    this.summaryLabel.textContent = `JSON · ${display.length.toLocaleString("en-US")} characters` +
-      (privateFields ? " · private values omitted" : "");
+    this.summaryLabel.textContent = `JSON, ${display.length.toLocaleString("en-US")} characters` +
+      (privateFields ? ", private values omitted" : "");
   }
 }
 
@@ -280,16 +281,17 @@ function toggle(label: string, hint: string): { el: HTMLLabelElement; input: HTM
   return { el: h("label", { class: "lab-toggle" }, input, h("span", {}, h("strong", {}, label), hint ? h("small", {}, hint) : null)), input };
 }
 
-function tool(context: string, title: string, summary: string, ...content: Child[]): HTMLElement {
+/** One tool: its name, where it runs (one badge), at most one sentence the controls do not say, then the controls. */
+function tool(source: Source | "", title: string, summary: string, ...content: Child[]): HTMLElement {
   return h("section", { class: "lab-tool" },
-    h("div", { class: "lab-tool-heading" }, h("h2", {}, title), context ? h("code", {}, context) : null),
+    h("div", { class: "lab-tool-heading" }, h("h2", {}, title), source ? badge(source) : null),
     summary && h("p", { class: "lab-blurb" }, summary), ...content);
 }
 
 const roleSummaries = {
-  market: "Verify signed offers for a two-layer model. The seed controls a bond-weighted draw and a second selection after the first operator starts unbonding. The daemon uses public keys and simulated chain records.",
-  projection: "Compare a valid pattern match with a signed incorrect result. The verifier checks the arithmetic before decryption. This run uses synthetic data and an insecure test ring.",
-  tab: "Settle the last cumulative voucher after the payer disconnects and refund the unused balance. Both parties and the escrow run in memory. No funds move.",
+  market: "The seed drives a bond-weighted draw among signed offers for a two-layer model, then a second draw after the first operator starts unbonding. Chain records are simulated.",
+  projection: "The verifier checks the arithmetic of a valid pattern match and of a signed incorrect result before decryption. Synthetic data on an insecure test ring.",
+  tab: "Settle the last cumulative voucher after the payer disconnects and refund the unused balance. Both parties and the escrow run in memory; no funds move.",
 };
 
 interface LastRun {
@@ -315,13 +317,13 @@ function roleTrace(data: JsonObject, inputs: string, previous: LastRun): HTMLEle
     ...metrics.map(({ label, value }) => {
       const old = previous.metrics.get(label);
       return h("div", {}, h("dt", {}, label), h("dd", {}, value),
-        old !== undefined && old !== value && h("small", {}, `Previous (${previous.inputs}) · ${old}`));
+        old !== undefined && old !== value && h("small", {}, `Previous (${previous.inputs}): ${old}`));
     }));
   previous.inputs = inputs;
   previous.metrics = new Map(metrics.map(m => [m.label, m.value]));
   return h("section", { class: "lab-trace" },
     h("div", { class: "lab-trace-head" }, h("h3", {}, title), chip(inputs, "info")),
-    h("p", { class: "lab-blurb" }, h("b", {}, profile), " · ", scope),
+    h("p", { class: "lab-blurb" }, h("b", {}, profile), ". ", scope),
     outcomes, timeline);
 }
 
@@ -385,8 +387,11 @@ class ProtocolLab {
     const shown = labTools.filter(tool => only.includes(tool.path.split("/")[0]!));
     this.first = shown[0]!.path;
     const nav = h("nav", { class: "lab-index", "aria-label": "Experiments" });
-    for (const group of new Set(shown.map(tool => tool.group))) {
-      const section = h("div", {}, h("h2", { class: "lab-label" }, group));
+    const groups = new Set(shown.map(tool => tool.group));
+    // Group names head the list only where a group holds more than one tool.
+    const headed = groups.size < shown.length;
+    for (const group of groups) {
+      const section = h("div", {}, headed && h("h2", { class: "lab-label" }, group));
       const options = h("optgroup", { label: group });
       for (const { path, label, description } of shown.filter(tool => tool.group === group)) {
         const link = h("a", { href: `#lab/${path}`, title: description }, toolIcon(path), label);
@@ -401,17 +406,6 @@ class ProtocolLab {
     this.page = h("div", { class: "lab-layout", "data-solo": shown.length === 1 }, nav, this.picker, this.workspace);
   }
 
-  private destination(path: string) {
-    const live = path === "requests" || path === "bounty";
-    const strip = (mode: string, target: string, url?: string) =>
-      h("div", { class: "lab-endpoint", "data-live": live },
-        h("strong", {}, mode), target, url && h("code", {}, url));
-    if (path === "exchange") return strip("Local replay", "Two browser proofs · deployed Solana binaries in LiteSVM");
-    if (path === "prover") return strip("Local only", "This browser");
-    if (path === "vault") return strip("Read only", "Ethereum wallet provider");
-    return strip(live ? "Live request" : path === "zkml" ? "Read only" : "Test data", "Daemon", this.api.baseUrl);
-  }
-
   mount(root: HTMLElement, route: string): void {
     const path = route.replace(/^lab\/?/, "").replace(/\/$/, "");
     const key = path === "roles" ? "roles/market" : this.tools.has(path) ? path : this.first;
@@ -422,7 +416,7 @@ class ProtocolLab {
     }
     this.picker.value = key;
     selected.panel ??= selected.build();
-    if (selected.panel.parentElement !== this.workspace) this.workspace.replaceChildren(this.destination(key), selected.panel);
+    if (selected.panel.parentElement !== this.workspace) this.workspace.replaceChildren(selected.panel);
     if (this.page.parentElement !== root) root.replaceChildren(this.page);
   }
 
@@ -469,7 +463,7 @@ class ProtocolLab {
       event.preventDefault();
       if (run.disabled) return;
       const body = { seed: seed.valueAsNumber, ...(ticks && { ticks: ticks.valueAsNumber }) };
-      const inputs = `Seed ${body.seed}` + (ticks ? ` · Ticks ${body.ticks}` : "");
+      const inputs = `Seed ${body.seed}` + (ticks ? `, ticks ${body.ticks}` : "");
       run.disabled = true;
       view.pending(name);
       try {
@@ -482,7 +476,7 @@ class ProtocolLab {
         run.disabled = false;
       }
     });
-    return tool(`POST ${path}`, name, roleSummaries[id], controls, view.el);
+    return tool("local", name, roleSummaries[id], controls, view.el);
   }
 
   private blePanel(): HTMLElement {
@@ -502,7 +496,7 @@ class ProtocolLab {
         kvGrid(outcome, ["is_cuckoo_roommate", "alice_isolated", "alice_decrypts_after"]),
         kvGrid(data, ["proof_verified", "directory_root_digest_hex", "anchor_hex"]));
     };
-    return tool("DRGBLE1", "Cuckoo encryption",
+    return tool("local", "Cuckoo encryption",
       "Seal a message for Alice in a depth-12 cuckoo directory. The run checks her decryptability proof and whether Bob can read it.",
       h("div", { class: "lab-form" }, field("Message", bleMsg, "Up to 256 bytes. The daemon sees it in plain text."), field("Tier", tier)),
       h("div", { class: "lab-actions" }, roommate.el,
@@ -512,8 +506,8 @@ class ProtocolLab {
   }
 
   private requestsPanel(): HTMLElement {
-    return this.daemonConsole("Live daemon", "Escrow and messaging",
-      "These routes accept wallet-built requests and can change daemon state. A successful sweep_and_graduate claim adds the recipient to the daemon’s directory. The standalone lab server does not accept live requests.",
+    return this.daemonConsole("Escrow and messaging",
+      "These requests change the daemon’s state; a sweep_and_graduate claim adds its recipient to the directory. The standalone lab server refuses them.",
       [
         ["/v1/wibe/deposit", { asset: "usdc", amount: "1", condition: {}, rabe1_memo_b64: "", auth_grant_b64: "", force_wibe: false }],
         ["/v1/wibe/claim", { action: "extract_blinded_shares", escrow_id: "", condition: {}, witness: {}, seat_requests: [], drgdisc2_memos: [] }],
@@ -527,7 +521,7 @@ class ProtocolLab {
     const umemView = new ResultView();
     const depth = integer(4, 1, 12);
     const prefix = h("input", { placeholder: "Next leaf", spellcheck: "false", autocomplete: "off" });
-    const umem = tool("", "Blind frame",
+    const umem = tool("local", "Blind frame",
       "A frame commits to the changed prefix and one 50-byte sibling per level.",
       h("div", { class: "lab-form" }, field("Depth", depth, "1 to 12; a change rebuilds the tree"), field("Active prefix", prefix, "0s and 1s, as many as the depth")),
       h("div", { class: "lab-actions" },
@@ -543,7 +537,7 @@ class ProtocolLab {
       umemView.el);
 
     const soonView = new ResultView();
-    const soon = tool("", "Pipelined calls",
+    const soon = tool("local", "Pipelined calls",
       "The call_on_soon chain waits for both the target and the argument to resolve.",
       h("div", { class: "lab-actions" },
         this.runner("Pipeline calls", "primary", soonView, path, () => ({ action: "soonvar_pipeline" }),
@@ -553,7 +547,7 @@ class ProtocolLab {
     const intervals = h("input", { value: "[[0,1000],[100,900],[250,600],[400,500]]", spellcheck: "false" });
     const disjoint = toggle("End on a disjoint write", "Append an interval outside the current bounds.");
     const lvarView = new ResultView();
-    const lvar = tool("", "Interval narrowing",
+    const lvar = tool("local", "Interval narrowing",
       "Each write narrows the interval. A disjoint write yields Unsatisfiable.",
       h("div", { class: "lab-form" }, field("Interval writes (JSON)", intervals)),
       h("div", { class: "lab-actions" }, disjoint.el,
@@ -566,7 +560,7 @@ class ProtocolLab {
 
     const fires = integer(6, 1, 64);
     const streamView = new ResultView();
-    const stream = tool("", "Event replay",
+    const stream = tool("local", "Event replay",
       "The standing trigger fires once per fresh event. SlidingReactionBitmap512 checks for repeated sequence numbers.",
       h("div", { class: "lab-form" }, field("Fires", fires, "1 to 64")),
       h("div", { class: "lab-actions" },
@@ -589,7 +583,7 @@ class ProtocolLab {
     };
     const trialBtn = (trial: string, label: string, kind: string) =>
       this.runner(label, kind, ratchetView, path, () => ({ action: "ratchet", trial }), ratchetVisual);
-    const ratchet = tool("", "Measure ratchet",
+    const ratchet = tool("local", "Measure ratchet",
       "A change must lower the measure and preserve every feature. The other trials delete a feature or repeat the current measure.",
       h("div", { class: "lab-actions" },
         trialBtn("valid_optimization", "Optimize", "primary"),
@@ -634,7 +628,7 @@ class ProtocolLab {
     const amount = integer(10, 1, Number.MAX_SAFE_INTEGER);
     const withAmount = (action: string, extra: JsonObject = {}) =>
       amount.reportValidity() ? { action, amount: amount.valueAsNumber, ...extra } : null;
-    return tool("CommonsMind", "Public operatorless agent",
+    return tool("local", "Public operatorless agent",
       "The lab service keeps one shared agent with a keyless treasury. Mail pays its own gas. Each turn a worker runs a small model on the agent's constitution, memory and mail, signs a replay receipt for every token, and the service recomputes each token before it joins the agent's memory. The model is a four-layer test model with seeded weights, so its words mean nothing. The spending rules (cap, floor, mail gas) are compiled from Lean; the beacon is drawn locally by the lab service.",
       h("div", { class: "lab-form" }, field("Amount", amount, "Mail gas or spend per wakeup"), field("Beacon step", attack, "For a floor breach, schedule wakeups and roll the epoch first.")),
       h("div", { class: "lab-actions" },
@@ -664,8 +658,8 @@ class ProtocolLab {
       single_point: "single-point CRT4 passed off as ideal membership",
       cyclic_rank: "cyclic union-find rank witness",
       unrelated_query: "query terms never merged",
-      forged_iota: "forged iota reduction in the witness",
-      smuggled_axiom: "axiom smuggled into the witness",
+      forged_iota: "altered iota reduction in the witness",
+      smuggled_axiom: "extra axiom inside the witness",
       shadow_const_id: "constant id shadowing a base declaration",
     };
     const tactic = selectOf(tactics.map(([v, l]) => [v, l]));
@@ -679,8 +673,8 @@ class ProtocolLab {
     refreshTraps();
     const view = new ResultView();
     const profile = selectOf([["everyday80", "Everyday80"], ["standard128", "Standard128"]]);
-    return tool(".zolean · SemVm", "Reflective kernel",
-      "Choose a statement and examine which rules the kernel uses. A satisfiable instance, for example, cannot produce a refutation.",
+    return tool("local", "Reflective kernel",
+      "Every case other than the reference statement is one the kernel must refuse.",
       h("div", { class: "lab-form" }, field("Tactic", tactic), field("Case", trap), field("Profile", profile)),
       h("div", { class: "lab-actions" },
         this.runner("Prove & verify", "primary", view, "/v1/lab/zolean/prove", () => ({ include_artifacts: true, tactic: tactic.value, trap: trap.value || null, profile: profile.value }),
@@ -701,14 +695,14 @@ class ProtocolLab {
         status.disabled = false;
       }
     });
-    return tool("GET /v1/inference/status", "Native inference status",
-      "Read the latest report from the selected endpoint. This requires an inference reporter. Payment approval stays in the native client.",
+    return tool("local", "Native inference status",
+      "Needs an inference reporter on the lab service. Payment approval stays in the native client.",
       h("div", { class: "lab-actions" }, status), view.el);
   }
 
   private bountyPanel(): HTMLElement {
-    return this.daemonConsole("Live daemon", "Bounty proof",
-      "The daemon checks a Flappy FDRP0002 proof against a registered dungeon root. An accepted claim records a local acknowledgement and nullifier. Payment requires a separate sponsor.",
+    return this.daemonConsole("Bounty proof",
+      "The daemon checks a Flappy FDRP0002 proof against a registered dungeon root and records an acknowledgement and nullifier. Payment needs a separate sponsor.",
       [["/v1/flappy/bounty", { action: "claim", escrow_id_hex: "", proof_hex: "" }]]);
   }
 
@@ -743,7 +737,7 @@ class ProtocolLab {
     pageMemory.input.id = "prover-bench-page-memory";
     pageMemory.input.disabled = !memoryAvailable;
     const status = h("p", { class: "lab-blurb", id: "prover-bench-status", role: "status" },
-      threaded ? "Single-threaded first, then multithreaded." : "Only single-threaded proving is available in this browser.");
+      threaded ? "" : "Only single-threaded proving is available in this browser.");
     const results = h("div", { class: "lab-stack", id: "prover-bench-results" });
     const json = h("pre", { class: "lab-json", id: "prover-bench-json" });
     const details = h("details", { class: "lab-drawer", hidden: true }, h("summary", {}, "Measurement JSON"), json);
@@ -769,8 +763,8 @@ class ProtocolLab {
         });
         const sample = report.runs[0]!.proofMs.length > 1 ? "Warm" : "Cold";
         status.textContent = report.speedup !== undefined
-          ? `${report.workload} · ${sample} ST / MT time ratio ${report.speedup.toFixed(2)}×`
-          : `${report.workload} · single-threaded`;
+          ? `${report.workload}: ${sample.toLowerCase()} single-threaded time is ${report.speedup.toFixed(2)}× the multithreaded`
+          : `${report.workload}: single-threaded`;
         results.replaceChildren(benchTable(report), inspectRun(benchmarkGraph(report, samples)),
           h("small", {}, "Proofs and statements are from the final repetition in each mode."));
         json.textContent = JSON.stringify(report, null, 2);
@@ -782,15 +776,15 @@ class ProtocolLab {
         run.classList.remove("is-busy");
       }
     });
-    return tool("WebAssembly · local", "Browser prover",
-      "Benchmark the vault with synthetic Ethereum notes or dummy inputs. Ethereum runs include local verification. No transaction or daemon request is sent.",
+    return tool("browser", "Browser prover",
+      "Ethereum workloads also verify each proof.",
       h("div", { class: "lab-form" }, workloadField, field("Proofs per mode", repetitions, "First proof is cold. Warm time is the median of the rest."),
         field("Threads", threads, "Multithreaded run only"), pageMemory.el),
       h("div", { class: "lab-actions" }, run), status, results, details);
   }
 
   private snapshotPanel(): HTMLElement {
-    const network = selectOf([["inspect", "Selected wallet network · inspect only"], ["sepolia", "Sepolia · check deployment record"]]);
+    const network = selectOf([["inspect", "Your wallet’s network, inspect only"], ["sepolia", "Sepolia, checked against a deployment record"]]);
     const scope = h("input", { placeholder: "0x…", autocomplete: "off" });
     const spendKey = h("input", { placeholder: "0x…", autocomplete: "off" });
     const verifier = h("input", { placeholder: "0x…", autocomplete: "off" });
@@ -833,8 +827,8 @@ class ProtocolLab {
             "Sepolia deployment settings match the supplied record",
             `Verifier ${snapshot.pins.verifier}`,
             `Spend key digest ${snapshot.pins.spendVkDigest}`,
-          ] : ["Inspection only · deployment settings unchecked"]),
-          `Chain ${BigInt(snapshot.chainId)} · block ${BigInt(snapshot.block)}`,
+          ] : ["Inspection only; deployment settings not checked"]),
+          `Chain ${BigInt(snapshot.chainId)}, block ${BigInt(snapshot.block)}`,
           `Published ${snapshot.count} of ${snapshot.total} leaves`,
           `Root ${snapshot.current}`,
           `Scope ${snapshot.scope}`,
@@ -847,15 +841,15 @@ class ProtocolLab {
         check.disabled = false;
       }
     });
-    return tool("Ethereum · read only", "Vault snapshot",
-      "Use the network selected in your Ethereum wallet. Your provider sees the vault and block range. The leaf index stays in this browser.",
+    return tool("live", "Vault snapshot",
+      "Your Ethereum wallet’s provider sees the vault and block range; the leaf index stays in this browser.",
       field("Network check", network), pins,
       h("div", { class: "lab-form" }, field("Vault address", address), field("First block", deployment), field("Leaf index", index)),
       h("div", { class: "lab-actions" }, check), result, details);
   }
 
   /** Raw request console for live daemon routes that need wallet-built inputs. */
-  private daemonConsole(eyebrow: string, title: string, blurb: string, routes: [string, JsonObject][]): HTMLElement {
+  private daemonConsole(title: string, blurb: string, routes: [string, JsonObject][]): HTMLElement {
     const route = selectOf(routes.map(([p]) => [p, `POST ${p}`]));
     const body = h("textarea", { rows: "10", spellcheck: "false", autocomplete: "off" });
     const drafts = new Map(routes.map(([path, example]) => [path, JSON.stringify(example, null, 2)]));
@@ -869,7 +863,7 @@ class ProtocolLab {
     const send = h("button", { class: "lab-button primary", type: "button" }, "Send to daemon");
     send.addEventListener("click", async () => {
       let parsed: unknown;
-      try { parsed = JSON.parse(body.value); } catch (e) { view.show({ status: 0, data: { error: `Invalid JSON · ${e instanceof Error ? e.message : e}` }, clientMs: 0 }); return; }
+      try { parsed = JSON.parse(body.value); } catch (e) { view.show({ status: 0, data: { error: `Invalid JSON: ${e instanceof Error ? e.message : e}` }, clientMs: 0 }); return; }
       if (!isObject(parsed)) { view.show({ status: 0, data: { error: "The body must be a JSON object." }, clientMs: 0 }); return; }
       route.disabled = send.disabled = body.readOnly = true;
       view.pending(route.value);
@@ -879,13 +873,13 @@ class ProtocolLab {
         route.disabled = send.disabled = body.readOnly = false;
       }
     });
-    return tool(eyebrow, title, blurb, h("div", { class: "lab-form" }, field("Route", route), field("Body", body)), h("div", { class: "lab-actions" }, send), view.el);
+    return tool("local", title, blurb, h("div", { class: "lab-form" }, field("Route", route), field("Body", body)), h("div", { class: "lab-actions" }, send), view.el);
   }
 }
 
 function benchTable(report: BenchReport): HTMLElement {
   const rows = report.runs.map((r) => ({
-    mode: r.mode === "mt" ? `MT · ${r.threads} threads` : `ST${r.simd128 ? " · SIMD128" : ""}`,
+    mode: r.mode === "mt" ? `MT, ${r.threads} threads` : `ST${r.simd128 ? ", SIMD128" : ""}`,
     load: fmtMs(r.loadMs),
     cold: fmtMs(r.coldMs),
     warm: r.proofMs.length > 1 ? fmtMs(r.warmMs) : "—",

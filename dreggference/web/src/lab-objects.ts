@@ -269,13 +269,13 @@ export function labGraph(path: string, data: JsonObject): LabGraph | undefined {
 }
 
 export function benchmarkGraph(report: BenchReport, samples: Map<string, BenchProof[]>): LabGraph {
-  const g = graph("ProverBenchmark", "Browser prover", "WebAssembly · synthetic notes", {
+  const g = graph("ProverBenchmark", "Browser prover", "WebAssembly, synthetic notes", {
     workload: report.workload, settled: false, sample: "Final repetition in each mode",
   });
   for (const run of report.runs) {
     const mode = run.mode.toUpperCase();
     for (const [i, p] of (samples.get(run.mode) ?? []).entries()) {
-      const label = mode + " · " + (i + 1);
+      const label = mode + " " + (i + 1);
       const stmt = p.statement instanceof Uint8Array
         ? add(g, "PublicStatement", "Statement " + label, {}, p.statement)
         : add(g, "PublicStatement", "Statement " + label, { ...p.statement });

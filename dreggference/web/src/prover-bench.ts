@@ -19,13 +19,13 @@ export const JOINSPLIT_TIERS: [number, string][] = [
 
 export function workloadLabel(workload: BenchWorkload): string {
   if (workload.kind === "evm") {
-    const label = { transfer: "2 notes · self", fee: "2 notes · fee note", withdraw: "2 notes · ETH exit + fee", single: "1 note · self" };
-    return `Ethereum · ${label[workload.action]} · BinPcs ${evmProfile(workload.schedule).tier} · d16 · ${workload.schedule}`;
+    const label = { transfer: "2 notes to self", fee: "2 notes with a fee note", withdraw: "2 notes, ETH exit and fee", single: "1 note to self" };
+    return `Ethereum, ${label[workload.action]}, BinPcs ${evmProfile(workload.schedule).tier}, d16, ${workload.schedule}`;
   }
-  if (workload.kind === "poi") return `Association · Solana verifier batch Everyday80 · depth ${workload.depth} · 2 statements`;
+  if (workload.kind === "poi") return `Association, Solana verifier batch Everyday80, depth ${workload.depth}, 2 statements`;
   const tier = JOINSPLIT_TIERS.find(([tag]) => tag === workload.tier)?.[1];
   if (!tier) throw new Error(`Unknown Pool5 proof tier ${workload.tier}`);
-  return `Pool5JoinSplit · ${tier} · depth ${workload.depth} · dummy inputs`;
+  return `Pool5JoinSplit, ${tier}, depth ${workload.depth}, dummy inputs`;
 }
 
 export interface BenchRun {
@@ -196,7 +196,7 @@ async function benchMode(threads: number, options: BenchOptions): Promise<BenchR
   const vault = await VaultWasm.load({ threads });
   const loadMs = performance.now() - loadStarted;
   const info = vault.prover;
-  const label = info.mode === "mt" ? `MT · ${info.threads} threads` : "ST";
+  const label = info.mode === "mt" ? `MT, ${info.threads} threads` : "ST";
   const prf = randomBytes(32);
   try {
     const owner = await vault.open(prf);
