@@ -15,8 +15,9 @@
 //!   the table claims each run returned.
 //! * [`TransparentChildTrace::replay`] is the statement that ties the two streams to one duplex
 //!   run, written from the duplex's definition.
-//! * [`TransparentChildTrace::arena`] is the heap a book reads the streams from, and
-//!   [`run_book_on_trace`] executes a book on it.
+//! * [`TransparentChildTrace::arena`] is the heap a book reads the streams from, the child's
+//!   opening's arena ([`TransparentChild::opening_arena`]) included, and [`run_book_on_trace`]
+//!   executes a book on it.
 //! * [`q22_leaf_child`] and [`TransparentChild::fixture_files`] are the fixture the Lean emitter
 //!   reads (`artifacts/sem_vm/transparent_q22/`, written by the
 //!   `transparent_child_fixture` example and compared by the `transparent_child` integration tests).
@@ -27,7 +28,7 @@
 use std::cell::RefCell;
 use std::fmt::Write as _;
 
-use dsig_binfield::{BinExt, BinPcsParams, BinTranscript};
+use dsig_binfield::{BinExt, BinPcsParams, BinPcsProof, BinTranscript};
 use dsig_field::duplex::{DUPLEX_BLOCK, DUPLEX_RATE, duplex_tap_cursor, with_duplex_tap};
 use dsig_field::keccak::{DOMAIN_DUPLEX, keccak_p12};
 use dsig_slab::Claim;
@@ -241,21 +242,25 @@ impl TransparentChildTrace {
         let mut state = [0u64; 25];
         let (mut words, mut blocks) = (self.absorbed.iter(), self.squeezed.iter());
         for &(blk_len, is_squeeze) in &self.calls {
-            if blk_len > DUPLEX_BLOCK {
+            if !duplex_call(&mut state, blk_len, &mut words) {
                 return false;
             }
-            for s in &mut state[..blk_len] {
-                let Some(w) = words.next() else { return false };
-                *s ^= w;
-            }
-            state[blk_len] ^= DOMAIN_DUPLEX as u64;
-            state[DUPLEX_BLOCK] ^= 0x80 << 56;
-            keccak_p12(&mut state);
             if is_squeeze && blocks.next().is_none_or(|b| b[..] != state[..DUPLEX_RATE]) {
                 return false;
             }
         }
         words.next().is_none() && blocks.next().is_none()
+    }
+
+    /// The duplex state the opening resumes from: the state after the calls before
+    /// [`Self::opening_start`] on [`Self::absorbed`], from the zero state.
+    pub fn opening_state(&self) -> [u64; 25] {
+        let mut state = [0u64; 25];
+        let mut words = self.absorbed.iter();
+        for &(blk_len, _) in &self.calls[..self.opening_start.calls] {
+            assert!(duplex_call(&mut state, blk_len, &mut words), "the recorded calls absorb the recorded words");
+        }
+        state
     }
 
     /// The exports stream and each run's first word in it, each field element as its five limbs,
@@ -308,33 +313,57 @@ impl TransparentChildTrace {
     /// and the descriptor's cell pointer.
     ///
     /// Cell 0 is zero and no stream starts there. Cells 1 and 2 are the descriptor,
-    /// `[absorbed_ptr, squeezed_ptr]` and `[exports_ptr, 0]`, each pointer a stream's first
-    /// cell. Then come the absorbed words, the squeezed blocks concatenated (block `b` is stream
-    /// words `17b .. 17b + 17`) and `exports`, each from a cell boundary: word `w` of a stream is
-    /// half `w % 2` of cell `ptr + w / 2`.
-    pub fn arena(&self, exports: &[u64]) -> (Vec<u64>, u64) {
+    /// `[absorbed_ptr, squeezed_ptr]` and `[exports_ptr, opening_ptr]`, each pointer a stream's
+    /// first cell. Then come the absorbed words before the opening, the blocks drawn before it
+    /// concatenated (block `b` is stream words `17b .. 17b + 17`) followed by the 25 words of the
+    /// duplex state the opening resumes from ([`Self::opening_state`]), `exports`, each from a
+    /// cell boundary: word `w` of a stream is half `w % 2` of cell `ptr + w / 2`. Last, from an
+    /// even cell, `opening`: the opening's arena ([`TransparentChild::opening_arena`]), whose
+    /// own cell `c` is the heap's cell `opening_ptr + c`.
+    pub fn arena(&self, exports: &[u64], opening: &[u64]) -> (Vec<u64>, u64) {
         const DESCRIPTOR: u64 = 1;
+        let start = &self.opening_start;
         let mut words = vec![0u64; 6];
-        let absorbed = push_stream(&mut words, self.absorbed.iter().copied());
-        let squeezed = push_stream(&mut words, self.squeezed.iter().flatten().copied());
+        let absorbed = push_stream(&mut words, self.absorbed[..start.absorbed].iter().copied());
+        let drawn = self.squeezed[..start.squeeze_blocks].iter().flatten().copied();
+        let squeezed = push_stream(&mut words, drawn.chain(self.opening_state()));
         let exported = push_stream(&mut words, exports.iter().copied());
+        words.resize(words.len().next_multiple_of(4), 0);
+        let opened = push_stream(&mut words, opening.iter().copied());
         if !words.len().is_multiple_of(2) {
             words.push(0);
         }
-        words[2 * DESCRIPTOR as usize..][..3].copy_from_slice(&[absorbed, squeezed, exported]);
+        words[2 * DESCRIPTOR as usize..][..4].copy_from_slice(&[absorbed, squeezed, exported, opened]);
         (words, DESCRIPTOR)
     }
 }
 
-/// Execute `book` from region 0 on the trace's heap: `arg0` is the descriptor's cell pointer,
-/// `arg1` is `selector`. The outcome of the run.
+/// One duplex call on `state`: xor the next `blk_len` words of `words` into it, pad, permute.
+/// `false` when the block is longer than a duplex block or `words` runs out.
+fn duplex_call<'a>(state: &mut [u64; 25], blk_len: usize, words: &mut impl Iterator<Item = &'a u64>) -> bool {
+    if blk_len > DUPLEX_BLOCK {
+        return false;
+    }
+    for s in &mut state[..blk_len] {
+        let Some(w) = words.next() else { return false };
+        *s ^= w;
+    }
+    state[blk_len] ^= DOMAIN_DUPLEX as u64;
+    state[DUPLEX_BLOCK] ^= 0x80 << 56;
+    keccak_p12(state);
+    true
+}
+
+/// Execute `book` from region 0 on the trace's heap with the opening's arena `opening`: `arg0`
+/// is the descriptor's cell pointer, `arg1` is `selector`. The outcome of the run.
 pub fn run_book_on_trace(
     book: &SemVmProgram,
     trace: &TransparentChildTrace,
     exports: &[u64],
+    opening: &[u64],
     selector: u64,
 ) -> Result<SemOutcome, SemVmError> {
-    let (arena, descriptor) = trace.arena(exports);
+    let (arena, descriptor) = trace.arena(exports, opening);
     Ok(book.execute(0, descriptor, selector, 1 << 40, [0; 4], arena)?.statement.outcome)
 }
 
@@ -373,6 +402,29 @@ impl TransparentChild<'_> {
         Ok(BinPcsParams::for_target(layout.committed_vars(), self.policy.target)
             .map_err(|e| SemVmError::Opening(format!("params: {e:?}")))?
             .with_encoding(self.policy.encoding))
+    }
+
+    /// The arena of the child's opening for the parent's book: the bound one-claim `BinPcs`
+    /// verifier program the Lean emitter relocates into it, laid out from the plans it writes
+    /// (`opening.txplan`, `opening.qpplan` of the fixture directory) for the opening proof `pcs`
+    /// (the child's own is `self.proof.opening.pcs`), the commitment root, the trace's opening
+    /// claim and the duplex state the opening resumes from.
+    pub fn opening_arena(
+        &self,
+        trace: &TransparentChildTrace,
+        pcs: &BinPcsProof,
+        tx_plan: &[u8],
+        qp_plan: &[u8],
+    ) -> Result<Vec<u64>, SemVmError> {
+        let params = self.pcs_params(&self.layout()?)?;
+        let [(point, value)] = &trace.opening_claims[..] else {
+            return Err(SemVmError::Opening(format!("{} opening claims, the opening program takes one", trace.opening_claims.len())));
+        };
+        crate::sem_vm::pcs_advice::bound_opening_arena(
+            tx_plan, qp_plan, &params, &self.proof.opening.commitment.root, point, *value, pcs, trace.opening_state(),
+        )
+        .map(|a| a.words)
+        .ok_or_else(|| SemVmError::Opening("the opening proof does not fit the opening's plans".into()))
     }
 
     /// The parts of the proof's header in absorb order (`notes/wire.md` 2.3) and the words of

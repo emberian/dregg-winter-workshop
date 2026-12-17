@@ -8,7 +8,7 @@ use std::sync::OnceLock;
 
 use dsig_field::Duplex;
 use dsig_field::duplex::{DUPLEX_RATE, with_duplex_tap};
-use panzk_zkvm::sem_vm::{SemOutcome, SemVmProgram};
+use panzk_zkvm::sem_vm::{SemOutcome, SemVmError, SemVmProgram};
 use panzk_zkvm::transparent_child::{
     RunCursor, TransparentChild, TransparentChildTrace, q22_leaf_child, run_book_on_trace,
 };
@@ -44,6 +44,7 @@ fn driven(ops: &[Option<u64>], align_at: &[usize]) -> TransparentChildTrace {
         }
         d.align();
     });
+    let (n_abs, n_blocks, n_calls) = (tap.absorbed.len(), tap.squeezed.len(), tap.calls.len());
     TransparentChildTrace {
         absorbed: tap.absorbed,
         squeezed: tap.squeezed,
@@ -51,7 +52,14 @@ fn driven(ops: &[Option<u64>], align_at: &[usize]) -> TransparentChildTrace {
         runs: Vec::new(),
         claims: Vec::new(),
         end: cursor("end"),
-        opening_start: cursor("opening_start"),
+        opening_start: RunCursor {
+            name: "opening_start".into(),
+            absorbed: n_abs,
+            squeeze_blocks: n_blocks,
+            calls: n_calls,
+            pending: 0,
+            squeeze_pos: None,
+        },
         run_shapes: Vec::new(),
         tiling: Vec::new(),
         opening_claims: Vec::new(),
@@ -117,34 +125,70 @@ fn replay_agrees_with_the_duplex() {
 }
 
 /// Word `w` of a stream is half `w % 2` of cell `ptr + w / 2`, for each of the three
-/// streams, whatever the parities of their lengths; no stream starts at cell 0.
+/// streams, whatever the parities of their lengths; no stream starts at cell 0. The drawn stream
+/// ends with the 25 words of the duplex state the opening resumes from, and the opening's arena
+/// starts at an even cell.
 #[test]
 fn arena_streams_start_on_cells() {
-    for (n_abs, n_blocks, n_exp) in [(0, 0, 0), (1, 1, 1), (2, 2, 3), (5, 1, 0), (16, 3, 4)] {
+    for (n_abs, n_blocks, n_exp, n_open) in [(0, 0, 0, 0), (1, 1, 1, 3), (2, 2, 3, 1), (5, 1, 0, 4), (16, 3, 4, 7)] {
         let mut trace = driven(&[], &[]);
         trace.absorbed = (0..n_abs).map(|i| 0x1000 + i as u64).collect();
         trace.squeezed = (0..n_blocks).map(|b| core::array::from_fn(|w| 0x2000 + (17 * b + w) as u64)).collect();
+        trace.calls = Vec::new();
+        trace.opening_start = RunCursor {
+            name: "opening_start".into(),
+            absorbed: n_abs,
+            squeeze_blocks: n_blocks,
+            calls: 0,
+            pending: 0,
+            squeeze_pos: None,
+        };
         let exports: Vec<u64> = (0..n_exp).map(|i| 0x3000 + i as u64).collect();
-        let (arena, descriptor) = trace.arena(&exports);
+        let opening: Vec<u64> = (0..n_open).map(|i| 0x4000 + i as u64).collect();
+        let (arena, descriptor) = trace.arena(&exports, &opening);
         assert!(arena.len().is_multiple_of(2));
         assert_eq!(arena[..2], [0, 0]);
         let cell = |c: u64| [arena[2 * c as usize], arena[2 * c as usize + 1]];
         let word = |ptr: u64, w: usize| cell(ptr + (w / 2) as u64)[w % 2];
         let [absorbed, squeezed] = cell(descriptor);
-        let [exported, zero] = cell(descriptor + 1);
-        assert_eq!(zero, 0);
+        let [exported, opened] = cell(descriptor + 1);
         assert!(descriptor != 0 && absorbed > descriptor + 1 && squeezed >= absorbed && exported >= squeezed);
-        assert!(exported as usize * 2 + n_exp <= arena.len());
+        assert!(opened > exported && opened.is_multiple_of(2));
+        assert!(opened as usize * 2 + n_open <= arena.len());
         for (w, x) in trace.absorbed.iter().enumerate() {
             assert_eq!(word(absorbed, w), *x);
         }
-        for (w, x) in trace.squeezed.iter().flatten().enumerate() {
+        let drawn: Vec<u64> = trace.squeezed.iter().flatten().copied().chain(trace.opening_state()).collect();
+        for (w, x) in drawn.iter().enumerate() {
             assert_eq!(word(squeezed, w), *x);
         }
         for (w, x) in exports.iter().enumerate() {
             assert_eq!(word(exported, w), *x);
         }
+        for (w, x) in opening.iter().enumerate() {
+            assert_eq!(word(opened, w), *x);
+        }
     }
+}
+
+/// The state the opening resumes from is the duplex's after the calls before it.
+#[test]
+fn opening_state_is_the_duplex_state() {
+    let ops: Vec<Option<u64>> = (0..40).map(|i| if i % 7 == 6 { None } else { Some(0x51 * i as u64) }).collect();
+    let mut trace = driven(&ops, &[]);
+    let mut state = [0u64; 25];
+    let mut words = trace.absorbed.iter();
+    for &(blk_len, _) in &trace.calls {
+        for s in &mut state[..blk_len] {
+            *s ^= words.next().unwrap();
+        }
+        state[blk_len] ^= dsig_field::keccak::DOMAIN_DUPLEX as u64;
+        state[16] ^= 0x80 << 56;
+        dsig_field::keccak::keccak_p12(&mut state);
+    }
+    assert_eq!(trace.opening_state(), state);
+    trace.absorbed[0] ^= 1;
+    assert_ne!(trace.opening_state(), state);
 }
 
 /// The recorded transcript of a real q22 RAM leaf is one duplex run; its runs are the
@@ -315,8 +359,9 @@ fn emitted_run_regions_follow_the_trace() {
     let book_path = dir.join("transparent_runs.sembook");
     let book_bytes = std::fs::read(&book_path).unwrap_or_else(|e| panic!("{}: {e}", book_path.display()));
     let book = SemVmProgram::from_lean_book_bytes(&book_bytes).unwrap();
-    let (_, trace) = fixture();
+    let (child, trace) = fixture();
     let exports = trace.exports().0;
+    let opening = opening_arena(child, trace, &child.proof.opening.pcs).expect("the opening's arena");
 
     let mut lines = 0;
     let mut failures = Vec::new();
@@ -329,7 +374,7 @@ fn emitted_run_regions_follow_the_trace() {
         let (selector, first, last) = (number(selector), number(first) as usize, number(last) as usize);
         assert!(first < last && last <= trace.absorbed.len(), "manifest line {}: {line:?}", n + 1);
         lines += 1;
-        match run_book_on_trace(&book, trace, &exports, selector) {
+        match run_book_on_trace(&book, trace, &exports, &opening, selector) {
             Ok(SemOutcome::Ok) => {}
             other => failures.push(format!("line {} ({name}): the recorded trace ended {other:?}", n + 1)),
         }
@@ -337,12 +382,122 @@ fn emitted_run_regions_follow_the_trace() {
         for (j, w) in words.into_iter().enumerate() {
             let mut changed = trace.clone();
             changed.absorbed[w] ^= 1 << ((11 * j + w) % 64);
-            match run_book_on_trace(&book, &changed, &exports, selector) {
+            match run_book_on_trace(&book, &changed, &exports, &opening, selector) {
                 Ok(SemOutcome::Trap) => {}
                 other => failures.push(format!("line {} ({name}): with absorbed word {w} changed the run ended {other:?}", n + 1)),
             }
         }
     }
     eprintln!("{lines} manifest lines run, {} failures", failures.len());
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// The opening's arena for the opening proof `pcs`, from the plans the emitter wrote next to the
+/// book.
+fn opening_arena(
+    child: &TransparentChild<'_>,
+    trace: &TransparentChildTrace,
+    pcs: &dsig_binfield::BinPcsProof,
+) -> Result<Vec<u64>, SemVmError> {
+    let read = |name: &str| std::fs::read(fixture_dir().join(name)).unwrap_or_else(|e| panic!("{name}: {e}"));
+    child.opening_arena(trace, pcs, &read("opening.txplan"), &read("opening.qpplan"))
+}
+
+/// The selector of the binding step and the opening (`TransparentEmit.openingSelector`).
+const OPENING: u64 = 1100;
+
+/// The whole emitted book on the real leaf: from the driver with selector 0 (every step, the
+/// replay up to the opening and its hand-off, the binding step and the child's `BinPcs` opening)
+/// it ends `Ok`. With the binding step and the opening alone it ends in a trap when one word of
+/// each kind of opening data is changed in the opening's arena (a sum-check message, a fold
+/// message, a final codeword word, a query leaf word, a Merkle sibling), when the arena is laid
+/// out for an opening proof with a changed leaf word or sibling, when one root word of the
+/// absorbed stream is changed, when the exported claim's value is changed, and when one word of
+/// the state the drawn stream ends with is changed.
+#[test]
+fn whole_book_runs_the_opening_on_the_leaf() {
+    let dir = fixture_dir();
+    let book = SemVmProgram::from_lean_book_bytes(&std::fs::read(dir.join("transparent_runs.sembook")).unwrap()).unwrap();
+    let (child, trace) = fixture();
+    let exports = trace.exports().0;
+    let pcs = &child.proof.opening.pcs;
+    let opening = opening_arena(child, trace, pcs).expect("the opening's arena");
+    let run = |trace: &TransparentChildTrace, exports: &[u64], opening: &[u64], selector| {
+        run_book_on_trace(&book, trace, exports, opening, selector)
+    };
+    assert_eq!(run(trace, &exports, &opening, 0).unwrap(), SemOutcome::Ok, "the whole book on the leaf");
+    assert_eq!(run(trace, &exports, &opening, OPENING).unwrap(), SemOutcome::Ok, "the opening on the leaf");
+    // What the parent pays: lanes per region and the permutations (aligned ports) and sponge
+    // instances (hash ports) each lane makes, for the replay, its hand-off, the binding step and
+    // the opening's regions.
+    let (arena, descriptor) = trace.arena(&exports, &opening);
+    let lanes = book.execute(0, descriptor, 0, 1 << 40, [0; 4], arena).unwrap().activation_counts;
+    let (mut perms, mut sponges) = (0, 0);
+    for (r, n) in book.regions().iter().zip(&lanes) {
+        if r.name.starts_with("pcs") || r.name.starts_with("transparent_replay") || r.name == "transparent_bind" {
+            eprintln!("{:<40} lanes {n:>6} perms/lane {:>3} sponges/lane {:>3}", r.name, r.aligned_ports.len(), r.hash_ports.len());
+            if r.name.starts_with("pcs") {
+                perms += n * r.aligned_ports.len();
+                sponges += n * r.hash_ports.len();
+            }
+        }
+    }
+    eprintln!("the opening: {perms} permutations, {sponges} sponge instances; arena {} words", opening.len());
+
+    let mut failures: Vec<String> = Vec::new();
+    let trap = |what: &str, outcome: Result<SemOutcome, SemVmError>| {
+        (!matches!(outcome, Ok(SemOutcome::Trap))).then(|| format!("{what}: {outcome:?}"))
+    };
+    // The opening's absorbed words come first in its arena: the lane evaluations (64 field
+    // values per claim), then per fold round a sum-check message and a fold message (two field
+    // values each), the inner roots between stages, the final codeword, the last rounds' messages
+    // and the nonce (`SemVmTranscript.txEvents`).
+    let p = &pcs.lane_evals;
+    let lanes = 5 * 64 * p.len();
+    let tx = std::fs::read(dir.join("opening.txplan")).unwrap();
+    let plan = |i: usize| u64::from_le_bytes(tx[8 * i..8 * i + 8].try_into().unwrap()) as usize;
+    let header = plan(7); // `qpHdr`: the first stage's header cell
+    let [_, _, _, sib_cell, sym_cell, ..] = core::array::from_fn::<usize, 8, _>(|i| opening[2 * header + i] as usize);
+    let folds = pcs.fold_terms.len();
+    let final_word = lanes + 20 * folds + 6 * (pcs.inner_roots.len());
+    for (what, word) in [
+        ("a sum-check message word", lanes),
+        ("a fold message word", lanes + 10),
+        ("a final codeword word", final_word),
+        ("a query leaf word", 2 * sym_cell),
+        ("a Merkle sibling word", 2 * sib_cell + 1),
+    ] {
+        let mut changed = opening.clone();
+        changed[word] ^= 1 << 7;
+        failures.extend(trap(what, run(trace, &exports, &changed, OPENING)));
+    }
+    let mut leaf = pcs.clone();
+    leaf.openings[0].base_fibers[0].0 ^= 1;
+    let mut sibling = pcs.clone();
+    sibling.openings[0].siblings[0][0] ^= 1;
+    for (what, changed) in [("an opening proof with a changed leaf word", leaf), ("one with a changed sibling", sibling)] {
+        match opening_arena(child, trace, &changed) {
+            Ok(arena) => failures.extend(trap(what, run(trace, &exports, &arena, OPENING))),
+            Err(e) => failures.push(format!("{what}: no arena ({e:?})")),
+        }
+    }
+    let root = child.header_parts().unwrap()[..5].iter().map(|p| p.1).sum::<usize>();
+    let mut changed = trace.clone();
+    changed.absorbed[root + 2] ^= 1;
+    failures.extend(trap("a root word of the absorbed stream", run(&changed, &exports, &opening, OPENING)));
+    let mut changed = exports.clone();
+    let last = changed.len() - 1;
+    changed[last] ^= 1;
+    failures.extend(trap("the exported claim's value", run(trace, &changed, &opening, OPENING)));
+    let (mut arena, descriptor) = trace.arena(&exports, &opening);
+    let squeezed = arena[2 * descriptor as usize + 1] as usize;
+    arena[2 * squeezed + 17 * trace.opening_start.squeeze_blocks + 3] ^= 1;
+    for selector in [1000, OPENING] {
+        failures.extend(trap(
+            &format!("a word of the state the drawn stream ends with, selector {selector}"),
+            book.execute(0, descriptor, selector, 1 << 40, [0; 4], arena.clone()).map(|e| e.statement.outcome),
+        ));
+    }
+    eprintln!("{} changed runs failed to trap", failures.len());
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
