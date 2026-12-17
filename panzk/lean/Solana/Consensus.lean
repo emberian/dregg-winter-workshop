@@ -52,11 +52,12 @@ What each hypothesis stands for, and who discharges it:
   it (`circuit_bls`, from `Dsig.Sidecar.Bls.accepts_sound`), so `alpenglowCircuit_safe` follows from
   `alpenglow_safe`. That implication takes `Dsig.Bls12381.EndoG1`, `G1` membership by the
   endomorphism test, proved from Mathlib in `DsigReal.Bls12381Group.endoG1`.
-* `opens` (the BlockId opening to the footer's bank hash) and `Votor.Binding`: the footer tree of
-  `consensus/src/footer.rs`, not yet a Lean definition.
+* `opens` (the BlockId opening to the footer's bank hash) and `Votor.Binding`: the shred Merkle
+  tree, `Solana.AlpenglowBlock` (`opens`, and `alpenglow_safe` there, binding up to a collision of
+  SHA-256 truncated to 20 bytes).
 * `votesFor` of the tower regime: the vote transaction's message decoded as a `TowerSync` naming
-  that slot and hash; the Helius capture tool decodes it in Rust (`consensus/helius`), a Lean
-  decoder is not yet written.
+  that slot and hash, by the runtime specification's own decoders
+  (`SolanaLift.Consensus.Tower.votesFor`, with a mainnet vote as a `#guard`).
 * `transition`: the next epoch's voter table from the stake and vote accounts the chain's changes
   determine (`Succession`, `succession_binds`); `rule` is Agave's epoch-stake computation, whose
   ranking is Svm's `Alpenglow.ranked`: `SolanaLift.Consensus.Ranked.ranks_schedule` proves Votor ranks
