@@ -1,7 +1,7 @@
 # Binding private request bytes to a certified turn
 
 [request-origin.rs](request-origin.rs) checks the additional constraints for
-the [Messages fixture](../../panzk/crates/panzk-zktls/src/pqtlsn_bridge.rs)
+the Messages fixture of the deleted `pqtlsn_bridge.rs`
 in [Stapled API](stapled-api.md). The producer must already certify that
 the authorized transition for the current turn selected these exact bytes.
 The consumer can check its opening inside the existing request proof.

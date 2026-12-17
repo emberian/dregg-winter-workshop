@@ -27,7 +27,9 @@ alphabets, and equality of the second occurrence of `x` to the first. Those
 conditions suffice to reconstruct a rendering. No extra commitment to a
 second copy of the prompt is needed.
 
-The [request policy](../../panzk/crates/panzk-zktls/src/pqtlsn_bridge.rs)
+The request policy of the deleted `pqtlsn_bridge.rs` (a workshop copy of the notary
+protocol; the caveat now reads pqtlsn's own receipt through
+[pqtlsn_receipt.rs](../../panzk/crates/panzk-zktls/src/pqtlsn_receipt.rs))
 uses one NUL per private byte and one slot ID per maximal NUL run. The
 [parser](../../panzk/crates/panzk-zktls/src/json.rs) consumes the complete
 template, disallowing holes in keys, punctuation and escapes, and rejects

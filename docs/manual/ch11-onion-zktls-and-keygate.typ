@@ -351,19 +351,21 @@ In the Bushel quote test, the pinned request is `POST /v1/quote` for mint `SOL`.
 In the fixture, missing evidence, an unbound token and a fresh holder proof for 351 with the authorization for 350 all fail. The original 350 succeeds once. #link(<sec-folded-restart>)[Chapter 12] follows the receipt through a restart. The Lean result in `DelegatedOracle.lean` begins with a verified authorization context. It proves attenuation and consumption properties under that premise.
 
 #spec-card(
-  "PQTLSN exchange and Bushel oracle",
-  tag: "PZKTLS/PQTLSN-BRIDGE/v1",
-  purpose: [Check an agreed request and response predicate as a condition of one delegated operation.],
-  inputs: [Pinned committee, group and engine policy, host and time bounds, method and target, body policy, response path and expected bytes, proof profile and signed discharge.],
-  outputs: [A verified exchange claim. The host decides whether the operation is authorized and records consumption.],
-  law: [The client and server proofs bind the same transcript. A repeated slot binds identical bytes. A required approval binds one action.],
-  refusals: [Unknown committee, inadmissible group, wrong target, altered slot equality, wrong response value, expired or spent approval.],
-  proof: [panzk-zktls/src/{pqtlsn\_bridge,json,lib}.rs · panzk-zkvm/src/{zktls\_oracle,bushel\_host}.rs],
+  "pqtlsn receipt and Bushel oracle",
+  tag: "pqtlsn-receipt/6",
+  purpose: [Check an agreed request and response predicate, read from a pqtlsn notary's own receipt, as a condition of one delegated operation.],
+  inputs: [Pinned seat keys (the SHA3-256 of each ML-DSA-87 key, seat by seat), allowed groups and engine, host and time bounds, method and target, body policy, response path and expected bytes, and the signed discharge.],
+  outputs: [A verified receipt and the caveat's terms read from it. The host decides whether the operation is authorized and records consumption.],
+  law: [The seats' signed statement commits to both record lists and to both traffic secrets. A disclosed secret opens records only after it matches its commitment. A required approval binds one action.],
+  refusals: [Other seat keys, fewer signatures than the signed threshold, an inadmissible group, a changed record, wrong target, wrong response value, expired or spent approval.],
+  proof: [panzk-zktls/src/pqtlsn\_receipt.rs (pqtlsn's `pqtlsn-wire` types) · panzk-zkvm/src/{zktls\_oracle,bushel\_host}.rs],
 )
 
+The response is read today from the disclosed server secret. The witnessed-call proof (`PanZk.WitnessedCall`) replaces that disclosure with a proof about the hidden plaintext. The word-spine exchange proof that the Messages fixture above measured belonged to a workshop copy of the notary protocol, which is deleted; its sizes describe that prover and no current path.
+
 #counterexample-box("Checking a payment claim", [
-  A maker's `PqTlsnFiatPaymentSpec` fixes a status, recipient IBAN hash and minimum cents. The SDK's `verify_redacted_fiat_payment_response` checks those fields against the verified response and derives the expected context from the order, asset, amount and template. The daemon's `PqTlsnFiatCoReceipt` handler checks a signed wire statement and compares submitted fields with escrow terms separately. An acceptance on that route alone cannot establish that the SDK verified the redacted body. Its proceeds appear in the local Spine mirror. Check the recipient's actual spend path before calling the payment collected.
-], src: "dreggference-sdk/src/dreggfi_router.rs · dreggference-node/src/bin/dreggfi-devnetd.rs")
+  A maker's `PqtlsnFiatPaymentSpec` fixes a request, a status, a reference, a recipient IBAN hash, a currency and minimum cents. The SDK's `verify_fiat_payment_receipt` verifies the receipt under the pinned seats and reads those fields from the response the receipt opens. The daemon's fiat handler takes the same receipt bytes and reads the payment facts from them, where it once compared values its caller submitted. Its proceeds appear in the local Spine mirror. Check the recipient's actual spend path before calling the payment collected.
+], src: "dreggference-sdk/src/{dreggfi_router,pqtlsn_https}.rs · dreggference-node/src/bin/dreggfi-devnetd.rs")
 
 == Operator identity and evidence after rotation
 
