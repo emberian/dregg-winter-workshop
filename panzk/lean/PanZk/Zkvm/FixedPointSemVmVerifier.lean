@@ -297,7 +297,8 @@ set_option maxRecDepth 4096 in
 /-- Region 3 (`fp_child_plan_row`, `ncarry = 25`): reconstructs child `SemVmStatement` & `BinPcs`
 opening digests in-circuit, enforces `UniformPlan` (`J == 16`, `pad_null >= 5`, `check_shape`,
 `Qrom148` headroom), verifies self-recursion fixed-point claims, and folds frontier transitions. -/
-def fpChildPlanRowWith (opening : Option OpeningCheck) (leafMode : LeafMode := .transition) : SemSrc := SP.regionC 3 "fp_child_plan_row" 1 25 do
+def fpChildPlanRowWith (opening : Option OpeningCheck) (leafMode : LeafMode := .transition)
+    (sourceId : Option Nat := none) : SemSrc := SP.regionC 3 "fp_child_plan_row" 1 25 do
   let one ← SP.const 1#64; let z ← SP.const 0#64; let two ← SP.const 2#64
   let selfId ← SP.const 3#64; let spId ← SP.const 2#64
   let cpId ← SP.const 4#64; let sinkId ← SP.const 7#64
@@ -346,6 +347,12 @@ def fpChildPlanRowWith (opening : Option OpeningCheck) (leafMode : LeafMode := .
   -- absorbed sources. Recursive children occupy the prefix of each group.
   let (nRec, _) ← SP.consRead one (← SP.const 6#64)
   let (nGroups, pGroups) ← SP.consRead one (← SP.const 7#64)
+  if sourceId.isSome then
+    let pLeaf ← SP.add (← SP.shl pGroups 1) (← SP.shl nGroups 2)
+    let leafHdr ← arenaWordsDyn one pLeaf 2
+    SP.trapIf (← orAll [
+      ← neqWords [nChildren] [← SP.const 2#64],
+      ← neqWords [leafHdr.getD 0 z] [← SP.sub nChildren nRec]])
   let nextRec ← SP.add recIdx isRec
   let matPtr ← SP.callC recMask (← SP.const 9#64) z nGroups [z,z,z,z,pGroups,pAbsorbed,nextRec]
   let (m0,m1,m2,m3) ← SP.hashRead recMask matPtr
@@ -493,6 +500,10 @@ def fpChildPlanRowWith (opening : Option OpeningCheck) (leafMode : LeafMode := .
   -- The registered parallel leaf bank checker also follows these child
   -- coprocessor descriptors, although its frontier is not sequential.
   let (_, pCops) ← SP.consRead one (← SP.const 5#64)
+  if let some sid := sourceId then
+    let leafSource ← SP.and (← SP.isZero recMask) (← SP.isZero chainMode)
+    let _ ← SP.callC leafSource (← SP.const (BitVec.ofNat 64 sid)) idx z
+      [pGroups, nGroups, pAbsorbed, pSqueezed, pCops, cumCops, uw.getD 2 z, nClaims]
   let entry ← readCells sequential (← SP.add pCops (← mul5NoMulSP cumCops)) 5
   let run ← SP.addK aRootOff 6#64
   let segValOff ← SP.addK run 277#64

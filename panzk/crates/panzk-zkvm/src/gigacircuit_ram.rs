@@ -325,6 +325,40 @@ fn merge_settled_root(
 /// Gigacircuit Sparse-Dictionary Mutable-RAM Sharder & Binary `DagPcd` Tree-Cancellation Engine.
 pub struct GigacircuitSparseRamSharder;
 
+/// The sixteen-operation, four-shard RAM trace whose two leaf shapes the
+/// `fp_parallel_q22` grammars register. The registered parallel book accepts
+/// leaves of exactly these shapes.
+pub fn q22_registered_fixture() -> Vec<GigacircuitShardSpec> {
+    use SparseRamOp::{Read, Write};
+    let a0 = 0x0000_1000_0000_0040;
+    let a1 = 0x0000_7fff_8000_0108;
+    let a2 = 0x1234_5678_9abc_def0;
+    let a3 = 0xdead_beef_cafe_0008;
+    let initial = BTreeMap::from([(a0, 100), (a1, 200)]);
+    let ops = [
+        Read { addr: a0, val: 100 },
+        Write { addr: a0, val: 125 },
+        Write { addr: a0, val: 150 },
+        Write { addr: a1, val: 250 },
+        Read { addr: a0, val: 150 },
+        Write { addr: a0, val: 999 },
+        Write { addr: a2, val: 777 },
+        Read { addr: a2, val: 777 },
+        Read { addr: a1, val: 250 },
+        Write { addr: a1, val: 500 },
+        Read { addr: a2, val: 777 },
+        Write { addr: a2, val: 888 },
+        Read { addr: a0, val: 999 },
+        Read { addr: a1, val: 500 },
+        Read { addr: a2, val: 888 },
+        Write { addr: a3, val: 2387 },
+    ];
+    let (specs, final_ram) = GigacircuitSparseRamSharder::partition_ram_trace(&initial, &ops, 4)
+        .expect("public fixture partitions");
+    assert_eq!(final_ram.get(&a3), Some(&2387));
+    specs
+}
+
 impl GigacircuitSparseRamSharder {
     /// Partition a global mutable-RAM RMW trace into `S = ceil(ops.len() / max_ops_per_shard)`
     /// parallel shards (`0` global `(addr, timestamp)` merge-sort: each shard builds only its own

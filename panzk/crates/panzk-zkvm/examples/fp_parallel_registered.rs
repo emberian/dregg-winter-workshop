@@ -6,46 +6,12 @@ use panzk_zkvm::{
     dag_pcd::DagPcdSecurityBudget,
     fixed_point_recursion::{FixedPointRegistration, FixedPointVerifier},
     gigacircuit_ram::{
-        GigacircuitShardSpec, GigacircuitSparseRamSharder, SparseRamOp,
-        embedded_gigacircuit_shard_program, sparse_dict_digests,
+        GigacircuitShardSpec, GigacircuitSparseRamSharder,
+        embedded_gigacircuit_shard_program, q22_registered_fixture, sparse_dict_digests,
     },
     sem_vm::{HashSpongeKind, SemVmProgram},
 };
-use std::{collections::BTreeMap, env, fs, path::Path, time::Instant};
-
-fn fixture() -> Vec<GigacircuitShardSpec> {
-    use SparseRamOp::{Read, Write};
-    let a0 = 0x0000_1000_0000_0040;
-    let a1 = 0x0000_7fff_8000_0108;
-    let a2 = 0x1234_5678_9abc_def0;
-    let a3 = 0xdead_beef_cafe_0008;
-    let initial = BTreeMap::from([(a0, 100), (a1, 200)]);
-    let ops = [
-        Read { addr: a0, val: 100 },
-        Write { addr: a0, val: 125 },
-        Write { addr: a0, val: 150 },
-        Write { addr: a1, val: 250 },
-        Read { addr: a0, val: 150 },
-        Write { addr: a0, val: 999 },
-        Write { addr: a2, val: 777 },
-        Read { addr: a2, val: 777 },
-        Read { addr: a1, val: 250 },
-        Write { addr: a1, val: 500 },
-        Read { addr: a2, val: 777 },
-        Write { addr: a2, val: 888 },
-        Read { addr: a0, val: 999 },
-        Read { addr: a1, val: 500 },
-        Read { addr: a2, val: 888 },
-        Write {
-            addr: a3,
-            val: 2387,
-        },
-    ];
-    let (specs, final_ram) = GigacircuitSparseRamSharder::partition_ram_trace(&initial, &ops, 4)
-        .expect("public fixture partitions");
-    assert_eq!(final_ram.get(&a3), Some(&2387));
-    specs
-}
+use std::{env, fs, path::Path, time::Instant};
 
 fn combine(a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
     HashSpongeKind::TurboShake12.hash64([a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]])
@@ -85,16 +51,18 @@ fn main() {
     assert!(args.next().is_none());
     let expected: BinDigest = fs::read(pin).expect("receiver book pin")
         .try_into().expect("48-byte book digest pin");
-    let registration = FixedPointRegistration::from_book(
+    let leaf = embedded_gigacircuit_shard_program().expect("pinned RAM leaf book");
+    let registration = FixedPointRegistration::from_parallel_book(
         &program_bytes,
         &expected,
         (role == "issue").then(|| Path::new(&plans).to_path_buf()),
+        leaf,
+        include_bytes!("../artifacts/sem_vm/fp_parallel_q22/source.txt"),
     )
     .expect("book registration");
-    let leaf = embedded_gigacircuit_shard_program().expect("pinned RAM leaf book");
     let verifier = FixedPointVerifier::new_registered(leaf, registration.program())
         .expect("receiver matrix registry");
-    let specs = fixture();
+    let specs = q22_registered_fixture();
     let (pre, post) = pins(&specs);
     let budget = DagPcdSecurityBudget::ZERO_LOSS_128_1M;
     let now = Instant::now();

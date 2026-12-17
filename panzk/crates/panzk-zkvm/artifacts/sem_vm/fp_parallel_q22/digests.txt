@@ -1,10 +1,12 @@
 # Receiver-pinned two-grammar q22 Qrom148 fixed-point book.
 # Emitted by PanZk.Zkvm.FpPcs --positional --parallel with the two
-# verifier-owned 21-run grammars for the four-shard RAM leaf shapes.
-# The full fp_batch_tail and registered lambda^223 schedule are present.
-fp_with_leaf.sembook bytes=4820600 sha256=5f67a41313f2f712034f0a664c3edbb1eb3145088c3bc9dac51a60ec88020f11
+# verifier-owned 21-run grammars for the four-shard RAM leaf shapes and
+# the receiver source table of the registered RAM leaf program.
+# 49 regions: fp_batch_tail is region 47, fp_ragged_leaf_source region 48.
+fp_with_leaf.sembook bytes=10494144 sha256=db2862f8608e1c1d4a31f836bbd81e5033a772081327588c5a107ad920714f4e
 q22.txplan bytes=162064 sha256=35ec45a2db489aca7eef3d54ccb5278a7b5caaeb922bfc1434a2c39340bb2da3
 q22.qpplan bytes=104 sha256=a96a7cfbee129a84db41174cbbcfc3b6aa2c2b092b44e4e564bab5c72a50b495
-semvm_book_digest48=2d764a0970449fd335788c8b43b477ed9e2a45510983c6c9873a69fc1d664ff93b25f09b72fb00bb0071abace781d969
+semvm_book_digest48=61be2c2a816a8aa0cd80d90486eff0895f3ef847505348da42d54af91409d7a6f8775ee5adcbedd5c4b2c8960ff26b5b
 grammar0.txt sha256=4a7eb7d84a2ee132f7459e3fb5f143e9c3078bf9ad0f733cf340f6b8b90457d9
 grammar3.txt sha256=7388bf1ac48267d47f44582dfc8999509884c76a6b92b5b057daeddeab742000
+source.txt sha256=0845269124afb984abcee2e4a921b09271818a9593b14a53a36ed5fe8501a912
