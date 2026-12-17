@@ -9,7 +9,8 @@
 //! of `ARX_FLOOR_TRIALS` trials after one warm-up is reported, as Flock reports the best of three.
 //!
 //! ```text
-//! ARX_FLOOR=blake3:14,sha256:13,keccak:12   primitive:log2(instances), comma separated
+//! ARX_FLOOR=blake3:14,sha256:13,keccak:12   primitive:log2(instances), comma separated;
+//!                                           file=PATH.arxp:12 for any ARXP program (random inputs)
 //! ARX_FLOOR_MODE=transparent|hiding         SlabProver, or ZkSlabProver at Everyday80
 //! ARX_FLOOR_TARGET=everyday80|classical128|conventional128   transparent mode's opening target (default everyday80)
 //! ARX_FLOOR_RATE=1..4                       transparent mode: code rate 2^-r instead of the plan's
@@ -277,6 +278,13 @@ fn arx_floor_batches() {
             "sha256" => arx(&cfg, "sha256", SHA256, log_n),
             "sha512" => arx(&cfg, "sha512", SHA512, log_n),
             "keccak" => keccak(&cfg, log_n),
+            // Any `ARXP` file, e.g. a region `rv-arx` lifted from a RISC-V program.
+            other if other.starts_with("file=") => {
+                let path = &other["file=".len()..];
+                let bytes = std::fs::read(path).unwrap_or_else(|e| panic!("{path}: {e}"));
+                let label = std::path::Path::new(path).file_name().map_or(path, |f| f.to_str().unwrap_or(path));
+                arx(&cfg, label, &bytes, log_n)
+            }
             other => panic!("unknown primitive {other}"),
         }
     }
