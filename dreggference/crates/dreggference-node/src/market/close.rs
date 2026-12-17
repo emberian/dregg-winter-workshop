@@ -1084,7 +1084,7 @@ mod tests {
                 terms,
                 nf,
             }
-            .balance(0, 0, 12, Some(host), pin, false, false)
+            .balance(0, 0, 12, Some(host), pin, false, false, None)
         };
         assert!(balance(prior).is_err());
         assert!(balance(current).is_err());
