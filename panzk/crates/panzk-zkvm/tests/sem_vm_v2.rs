@@ -230,8 +230,8 @@ fn scenario2_while_loop_lazy_merkle_dag_variable_depths() {
         assert_eq!(exec.activation_counts, vec![depth + 1]);
         assert_eq!(exec.hash_ops.len(), depth);
 
-        let proof = prog.prove(&exec, &SemProveOptions::new(SemBinPcsPolicy::new(BinTarget::Classical128), [0x22; 32])).unwrap();
-        prog.verify(&exec.statement, &proof, &SemBinPcsPolicy::new(BinTarget::Classical128)).unwrap();
+        let proof = prog.prove(&exec, &SemProveOptions::new(SemBinPcsPolicy::new(BinTarget::Everyday80), [0x22; 32])).unwrap();
+        prog.verify(&exec.statement, &proof, &SemBinPcsPolicy::new(BinTarget::Everyday80)).unwrap();
     }
 }
 
@@ -279,10 +279,10 @@ fn scenario3_dynamic_dispatch_across_open_region_book() {
     assert_eq!(exec.statement.settled_root, [expected_acc, 0, 0, 0]);
     assert_eq!(exec.activation_counts, vec![5, 2, 2, 0]);
 
-    let proof = prog.prove(&exec, &SemProveOptions::new(SemBinPcsPolicy::new(BinTarget::Classical128), [0x33; 32])).unwrap();
+    let proof = prog.prove(&exec, &SemProveOptions::new(SemBinPcsPolicy::new(BinTarget::Everyday80), [0x33; 32])).unwrap();
     assert_eq!(proof.trace_shape.region_lane_vars, vec![Some(3), Some(1), Some(1), None]);
     assert!(proof.inner.intmul.is_some());
-    prog.verify(&exec.statement, &proof, &SemBinPcsPolicy::new(BinTarget::Classical128)).unwrap();
+    prog.verify(&exec.statement, &proof, &SemBinPcsPolicy::new(BinTarget::Everyday80)).unwrap();
 }
 
 // ================================================================================================
@@ -313,16 +313,16 @@ fn scenario4_provable_out_of_fuel_atomic_state_revert_and_falsifiers() {
     assert_eq!(exec.hash_ops.len(), 2);
 
     // 1. Honest `OutOfFuel` state-reverting proof verifies cleanly!
-    let proof = prog.prove(&exec, &SemProveOptions::new(SemBinPcsPolicy::new(BinTarget::Classical128), [0x44; 32])).unwrap();
-    prog.verify(&exec.statement, &proof, &SemBinPcsPolicy::new(BinTarget::Classical128)).unwrap();
+    let proof = prog.prove(&exec, &SemProveOptions::new(SemBinPcsPolicy::new(BinTarget::Everyday80), [0x44; 32])).unwrap();
+    prog.verify(&exec.statement, &proof, &SemBinPcsPolicy::new(BinTarget::Everyday80)).unwrap();
 
     // 2. Falsifier A: malicious prover claims `settled_root != pre_root` on `OutOfFuel` -> REJECTED!
     let mut forged_exec_revert = exec.clone();
     forged_exec_revert.statement.settled_root = honest_root;
     let bad_tbl = prog.assemble_plain_table(&forged_exec_revert, false).unwrap();
-    if let Ok(bad_proof) = prog.prove(SemProveInput::PlainTable { statement: &forged_exec_revert.statement, table: bad_tbl }, &SemProveOptions::new(SemBinPcsPolicy::new(BinTarget::Classical128), [0x45; 32])) {
+    if let Ok(bad_proof) = prog.prove(SemProveInput::PlainTable { statement: &forged_exec_revert.statement, table: bad_tbl }, &SemProveOptions::new(SemBinPcsPolicy::new(BinTarget::Everyday80), [0x45; 32])) {
         assert!(
-            prog.verify(&forged_exec_revert.statement, &bad_proof, &SemBinPcsPolicy::new(BinTarget::Classical128))
+            prog.verify(&forged_exec_revert.statement, &bad_proof, &SemBinPcsPolicy::new(BinTarget::Everyday80))
                 .is_err(),
             "forged settled_root != pre_root on OutOfFuel MUST be rejected"
         );
@@ -334,9 +334,9 @@ fn scenario4_provable_out_of_fuel_atomic_state_revert_and_falsifiers() {
     forged_exec_ok.statement.settled_root = honest_root;
     forged_exec_ok.post_root = honest_root;
     let bad_tbl2 = prog.assemble_plain_table(&forged_exec_ok, false).unwrap();
-    if let Ok(bad_proof2) = prog.prove(SemProveInput::PlainTable { statement: &forged_exec_ok.statement, table: bad_tbl2 }, &SemProveOptions::new(SemBinPcsPolicy::new(BinTarget::Classical128), [0x46; 32])) {
+    if let Ok(bad_proof2) = prog.prove(SemProveInput::PlainTable { statement: &forged_exec_ok.statement, table: bad_tbl2 }, &SemProveOptions::new(SemBinPcsPolicy::new(BinTarget::Everyday80), [0x46; 32])) {
         assert!(
-            prog.verify(&forged_exec_ok.statement, &bad_proof2, &SemBinPcsPolicy::new(BinTarget::Classical128))
+            prog.verify(&forged_exec_ok.statement, &bad_proof2, &SemBinPcsPolicy::new(BinTarget::Everyday80))
                 .is_err(),
             "fabricated Ok without sufficient fuel MUST be rejected"
         );
@@ -361,11 +361,11 @@ fn scenario5_adversarial_falsifiers_outerlab_compression_and_hiding_zk() {
     {
         let mut tbl = tree_prog.assemble_plain_table(&tree_exec, false).unwrap();
         tbl.flip_region_word_bit(&tree_prog.regions()[1], 0, tree_prog.regions()[1].ret0_word, 3);
-        let res = tree_prog.prove(SemProveInput::PlainTable { statement: &tree_exec.statement, table: tbl }, &SemProveOptions::new(SemBinPcsPolicy::new(BinTarget::Classical128), [0x51; 32]));
+        let res = tree_prog.prove(SemProveInput::PlainTable { statement: &tree_exec.statement, table: tbl }, &SemProveOptions::new(SemBinPcsPolicy::new(BinTarget::Everyday80), [0x51; 32]));
         let rejected = match res {
             Err(_) => true,
             Ok(bp) => tree_prog
-                .verify(&tree_exec.statement, &bp, &SemBinPcsPolicy::new(BinTarget::Classical128))
+                .verify(&tree_exec.statement, &bp, &SemBinPcsPolicy::new(BinTarget::Everyday80))
                 .is_err(),
         };
         assert!(rejected, "forged return value MUST be rejected");
@@ -375,11 +375,11 @@ fn scenario5_adversarial_falsifiers_outerlab_compression_and_hiding_zk() {
     {
         let mut tbl = tree_prog.assemble_plain_table(&tree_exec, false).unwrap();
         tbl.flip_arena_word_bit(0, 0);
-        let res = tree_prog.prove(SemProveInput::PlainTable { statement: &tree_exec.statement, table: tbl }, &SemProveOptions::new(SemBinPcsPolicy::new(BinTarget::Classical128), [0x52; 32]));
+        let res = tree_prog.prove(SemProveInput::PlainTable { statement: &tree_exec.statement, table: tbl }, &SemProveOptions::new(SemBinPcsPolicy::new(BinTarget::Everyday80), [0x52; 32]));
         if let Ok(bp) = res {
             assert!(
                 tree_prog
-                    .verify(&tree_exec.statement, &bp, &SemBinPcsPolicy::new(BinTarget::Classical128))
+                    .verify(&tree_exec.statement, &bp, &SemBinPcsPolicy::new(BinTarget::Everyday80))
                     .is_err(),
                 "corrupted arena cons entry MUST be rejected"
             );
@@ -393,9 +393,9 @@ fn scenario5_adversarial_falsifiers_outerlab_compression_and_hiding_zk() {
         let fst_word = r0.arena_ports[0].val_words[0];
         let mut tbl = tree_prog.assemble_plain_table(&tree_exec, false).unwrap();
         tbl.flip_region_word_bit(r0, 0, fst_word, 11);
-        let rejected = match tree_prog.prove(SemProveInput::PlainTable { statement: &tree_exec.statement, table: tbl }, &SemProveOptions::new(SemBinPcsPolicy::new(BinTarget::Classical128), [0x5b; 32])) {
+        let rejected = match tree_prog.prove(SemProveInput::PlainTable { statement: &tree_exec.statement, table: tbl }, &SemProveOptions::new(SemBinPcsPolicy::new(BinTarget::Everyday80), [0x5b; 32])) {
             Err(_) => true,
-            Ok(bp) => tree_prog.verify(&tree_exec.statement, &bp, &SemBinPcsPolicy::new(BinTarget::Classical128)).is_err(),
+            Ok(bp) => tree_prog.verify(&tree_exec.statement, &bp, &SemBinPcsPolicy::new(BinTarget::Everyday80)).is_err(),
         };
         assert!(rejected, "forged arena read value in a region lane MUST be rejected");
     }
@@ -403,13 +403,13 @@ fn scenario5_adversarial_falsifiers_outerlab_compression_and_hiding_zk() {
     // Falsifier 2c: A proof whose trace shape drops the arena while arena ports are active: with no
     // arena there is no lookup to hold an enabled port to a cell, so the shape itself is refused.
     {
-        let honest = tree_prog.prove(&tree_exec, &SemProveOptions::new(SemBinPcsPolicy::new(BinTarget::Classical128), [0x5c; 32])).unwrap();
-        tree_prog.verify(&tree_exec.statement, &honest, &SemBinPcsPolicy::new(BinTarget::Classical128)).unwrap();
+        let honest = tree_prog.prove(&tree_exec, &SemProveOptions::new(SemBinPcsPolicy::new(BinTarget::Everyday80), [0x5c; 32])).unwrap();
+        tree_prog.verify(&tree_exec.statement, &honest, &SemBinPcsPolicy::new(BinTarget::Everyday80)).unwrap();
         let mut forged = honest;
         forged.trace_shape.arena = None;
         forged.inner.arena_link = None;
         assert!(
-            tree_prog.verify(&tree_exec.statement, &forged, &SemBinPcsPolicy::new(BinTarget::Classical128)).is_err(),
+            tree_prog.verify(&tree_exec.statement, &forged, &SemBinPcsPolicy::new(BinTarget::Everyday80)).is_err(),
             "an arena-less shape with active arena ports MUST be rejected"
         );
     }
@@ -430,11 +430,11 @@ fn scenario5_adversarial_falsifiers_outerlab_compression_and_hiding_zk() {
         let mut tbl = merkle_prog.assemble_plain_table(&m_exec, false).unwrap();
         let r0 = &merkle_prog.regions()[0];
         tbl.flip_region_word_bit(r0, 0, r0.hash_ports[0].val_words[4], 5);
-        let res = merkle_prog.prove(SemProveInput::PlainTable { statement: &m_exec.statement, table: tbl }, &SemProveOptions::new(SemBinPcsPolicy::new(BinTarget::Classical128), [0x53; 32]));
+        let res = merkle_prog.prove(SemProveInput::PlainTable { statement: &m_exec.statement, table: tbl }, &SemProveOptions::new(SemBinPcsPolicy::new(BinTarget::Everyday80), [0x53; 32]));
         if let Ok(bp) = res {
             assert!(
                 merkle_prog
-                    .verify(&m_exec.statement, &bp, &SemBinPcsPolicy::new(BinTarget::Classical128))
+                    .verify(&m_exec.statement, &bp, &SemBinPcsPolicy::new(BinTarget::Everyday80))
                     .is_err(),
                 "forged lazy Merkle sibling MUST be rejected"
             );
@@ -443,14 +443,14 @@ fn scenario5_adversarial_falsifiers_outerlab_compression_and_hiding_zk() {
 
     // Falsifier 3b: a proof whose trace shape drops the sponge table while hash ports are active.
     {
-        let honest = merkle_prog.prove(&m_exec, &SemProveOptions::new(SemBinPcsPolicy::new(BinTarget::Classical128), [0x55; 32])).unwrap();
-        merkle_prog.verify(&m_exec.statement, &honest, &SemBinPcsPolicy::new(BinTarget::Classical128)).unwrap();
+        let honest = merkle_prog.prove(&m_exec, &SemProveOptions::new(SemBinPcsPolicy::new(BinTarget::Everyday80), [0x55; 32])).unwrap();
+        merkle_prog.verify(&m_exec.statement, &honest, &SemBinPcsPolicy::new(BinTarget::Everyday80)).unwrap();
         let mut forged = honest;
         forged.trace_shape.hash_log_instances = None;
         forged.inner.keccak = None;
         forged.inner.hash_link = None;
         assert!(
-            merkle_prog.verify(&m_exec.statement, &forged, &SemBinPcsPolicy::new(BinTarget::Classical128)).is_err(),
+            merkle_prog.verify(&m_exec.statement, &forged, &SemBinPcsPolicy::new(BinTarget::Everyday80)).is_err(),
             "a sponge-less shape with active hash ports MUST be rejected"
         );
     }
@@ -601,7 +601,7 @@ fn trap_outcome_triggers_atomic_state_revert_across_binpcs_and_outerlab() {
     assert_eq!(exec_trap.statement.ret0, 0);
     assert_eq!(exec_trap.statement.settled_root, pre_root);
 
-    let binpcs = SemBinPcsPolicy::new(BinTarget::Classical128);
+    let binpcs = SemBinPcsPolicy::new(BinTarget::Everyday80);
     let p_bin = prog.prove(&exec_trap, &SemProveOptions::new(binpcs, [0x61; 32])).unwrap();
     prog.verify(&exec_trap.statement, &p_bin, &binpcs).unwrap();
 
@@ -768,10 +768,10 @@ fn scenario6_skewed_multi_region_ragged_sumcheck_benchmark_and_falsifiers() {
     for (reg_idx, lane) in [(0usize, 0usize), (2usize, 13usize), (4usize, 255usize)] {
         let mut bad_tbl = prog.assemble_plain_table(&exec, false).unwrap();
         bad_tbl.flip_region_word_bit(&prog.regions()[reg_idx], lane, prog.regions()[reg_idx].ret0_word, 9);
-        let res = prog.prove(SemProveInput::PlainTable { statement: &exec.statement, table: bad_tbl }, &SemProveOptions::new(SemBinPcsPolicy::new(BinTarget::Classical128), [0x73 + reg_idx as u8; 32]));
+        let res = prog.prove(SemProveInput::PlainTable { statement: &exec.statement, table: bad_tbl }, &SemProveOptions::new(SemBinPcsPolicy::new(BinTarget::Everyday80), [0x73 + reg_idx as u8; 32]));
         if let Ok(bp) = res {
             assert!(
-                prog.verify(&exec.statement, &bp, &SemBinPcsPolicy::new(BinTarget::Classical128)).is_err(),
+                prog.verify(&exec.statement, &bp, &SemBinPcsPolicy::new(BinTarget::Everyday80)).is_err(),
                 "1-bit tamper in skewed region R_{reg_idx} (lane {lane}) MUST be rejected"
             );
         }

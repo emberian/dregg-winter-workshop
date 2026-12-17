@@ -34,8 +34,8 @@ fn merkle_path(arena: &mut Vec<u64>, depth: usize) -> (u64, u64) {
 }
 
 fn prove_verify(prog: &SemVmProgram, e: &SemExecution) -> Result<(), SemVmError> {
-    let proof = prog.prove(e, &SemProveOptions::new(SemBinPcsPolicy::new(BinTarget::Classical128), [3; 32]))?;
-    prog.verify(&e.statement, &proof, &SemBinPcsPolicy::new(BinTarget::Classical128))
+    let proof = prog.prove(e, &SemProveOptions::new(SemBinPcsPolicy::new(BinTarget::Everyday80), [3; 32]))?;
+    prog.verify(&e.statement, &proof, &SemBinPcsPolicy::new(BinTarget::Everyday80))
 }
 
 /// The Merkle walk three ways (lookups; the hash aligned and the loop adjacent; the digest carried

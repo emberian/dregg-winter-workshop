@@ -1048,6 +1048,7 @@ fn put_nft_proof(out: &mut WireWriter, proof: &NftBatchProof) {
             out.u8(match target {
                 BinTarget::Qrom128 => 0,
                 BinTarget::Classical128 => 1,
+                BinTarget::Everyday80 => 2,
                 _ => 0xFF,
             });
         }
@@ -1064,6 +1065,7 @@ fn get_nft_proof(r: &mut WireReader<'_>) -> Result<NftBatchProof, WireError> {
             let target = match r.u8()? {
                 0 => BinTarget::Qrom128,
                 1 => BinTarget::Classical128,
+                2 => BinTarget::Everyday80,
                 _ => return invalid("NFT proof target"),
             };
             Ok(NftBatchProof::SlabProof { post_nft_root, proof, target })

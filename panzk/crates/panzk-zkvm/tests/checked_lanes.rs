@@ -601,8 +601,7 @@ fn best<T>(reps: usize, mut f: impl FnMut() -> (Duration, T)) -> (Duration, T) {
 /// * `block`: one `SLBC` v2 `UniformRowBlock` of N instances of the template;
 /// * `simd`: one [`SimdWordAndCo`] of N lanes of the template (no link).
 ///
-/// `flat` and `block` run twice: hiding, through `prove_slab_circuit` (Everyday80, the
-/// transparent forms' Classical128 target), and transparent, the circuit's [`WordSystem`] by one
+/// `flat` and `block` run twice: hiding, through `prove_slab_circuit` (Everyday80), and transparent, the circuit's [`WordSystem`] by one
 /// [`WordAndCo`] on a [`SlabProver`] as `simd` runs. The descriptor is the `SLBC` bytes, or for
 /// `simd` the template's `WPRG` bytes.
 #[test]

@@ -71,9 +71,9 @@ fn field_rows_sumcheck_rounds_native() {
 fn field_rows_round_trip_binpcs_and_outerlab() {
     let prog = SemVmProgram::embedded_sumcheck_rounds().unwrap();
     let exec = run(&prog, 8, rounds_arena(8, 2));
-    let p = prog.prove(&exec, &SemProveOptions::new(SemBinPcsPolicy::new(BinTarget::Classical128), [0x31; 32])).unwrap();
+    let p = prog.prove(&exec, &SemProveOptions::new(SemBinPcsPolicy::new(BinTarget::Everyday80), [0x31; 32])).unwrap();
     assert_eq!(p.inner.fields.len(), 1);
-    prog.verify(&exec.statement, &p, &SemBinPcsPolicy::new(BinTarget::Classical128)).unwrap();
+    prog.verify(&exec.statement, &p, &SemBinPcsPolicy::new(BinTarget::Everyday80)).unwrap();
     let a = prog.prove(&exec, &SemProveOptions::new(SemOuterLabPolicy, [0x32; 32])).unwrap();
     prog.verify(&exec.statement, &a, &SemOuterLabPolicy).unwrap();
 }
@@ -82,8 +82,8 @@ fn field_rows_round_trip_binpcs_and_outerlab() {
 fn rejected_by(prog: &SemVmProgram, exec: &SemExecution, lane: usize, word: usize, bit: usize) -> String {
     let mut tbl = prog.assemble_plain_table(exec, false).unwrap();
     tbl.flip_region_word_bit(&prog.regions()[0], lane, word, bit);
-    let p = prog.prove(SemProveInput::PlainTable { statement: &exec.statement, table: tbl }, &SemProveOptions::new(SemBinPcsPolicy::new(BinTarget::Classical128), [0x33; 32])).unwrap();
-    match prog.verify(&exec.statement, &p, &SemBinPcsPolicy::new(BinTarget::Classical128)) {
+    let p = prog.prove(SemProveInput::PlainTable { statement: &exec.statement, table: tbl }, &SemProveOptions::new(SemBinPcsPolicy::new(BinTarget::Everyday80), [0x33; 32])).unwrap();
+    match prog.verify(&exec.statement, &p, &SemBinPcsPolicy::new(BinTarget::Everyday80)) {
         Err(SemVmError::Rejected { coprocessor, .. }) => coprocessor,
         other => panic!("forged lane accepted or refused elsewhere: {other:?}"),
     }
@@ -118,7 +118,7 @@ fn cuts(prog: &SemVmProgram, tbl: &panzk_zkvm::sem_vm::SemPlainTable, k: usize) 
 fn commit_refuses(prog: &SemVmProgram, exec: &SemExecution, k: usize, lane: usize, word: usize, bit: usize) -> bool {
     let mut tbl = prog.assemble_plain_table(exec, false).unwrap();
     tbl.flip_region_word_bit(&prog.regions()[k], lane, word, bit);
-    let refused = prog.prove(SemProveInput::PlainTable { statement: &exec.statement, table: tbl }, &SemProveOptions::new(SemBinPcsPolicy::new(BinTarget::Classical128), [0x33; 32]));
+    let refused = prog.prove(SemProveInput::PlainTable { statement: &exec.statement, table: tbl }, &SemProveOptions::new(SemBinPcsPolicy::new(BinTarget::Everyday80), [0x33; 32]));
     matches!(&refused, Err(SemVmError::Prove(e)) if e.contains("Padding"))
 }
 
@@ -162,8 +162,8 @@ fn words_outside_a_lanes_parts_have_no_commitment() {
                 free += 1;
                 let mut tbl = prog.assemble_plain_table(exec, false).unwrap();
                 tbl.flip_region_word_bit(r, 0, fb.body_words, 5);
-                let p = prog.prove(SemProveInput::PlainTable { statement: &exec.statement, table: tbl }, &SemProveOptions::new(SemBinPcsPolicy::new(BinTarget::Classical128), [0x35; 32])).unwrap();
-                prog.verify(&exec.statement, &p, &SemBinPcsPolicy::new(BinTarget::Classical128)).unwrap();
+                let p = prog.prove(SemProveInput::PlainTable { statement: &exec.statement, table: tbl }, &SemProveOptions::new(SemBinPcsPolicy::new(BinTarget::Everyday80), [0x35; 32])).unwrap();
+                prog.verify(&exec.statement, &p, &SemBinPcsPolicy::new(BinTarget::Everyday80)).unwrap();
             }
         }
     }

@@ -54,10 +54,10 @@ fn main() {
         let assemble_ms = t_prove.elapsed().as_secs_f64() * 1e3;
         let layout = tbl.layout.clone();
         let proof =
-            prog.prove(SemProveInput::PlainTable { statement: &exec.statement, table: tbl }, &SemProveOptions::new(SemBinPcsPolicy::new(BinTarget::Classical128), [0x40; 32])).expect("prove");
+            prog.prove(SemProveInput::PlainTable { statement: &exec.statement, table: tbl }, &SemProveOptions::new(SemBinPcsPolicy::new(BinTarget::Everyday80), [0x40; 32])).expect("prove");
         let prove_ms = t_prove.elapsed().as_secs_f64() * 1e3;
         let t_verify = Instant::now();
-        prog.verify(&exec.statement, &proof, &SemBinPcsPolicy::new(BinTarget::Classical128)).expect("verify");
+        prog.verify(&exec.statement, &proof, &SemBinPcsPolicy::new(BinTarget::Everyday80)).expect("verify");
         let verify_ms = t_verify.elapsed().as_secs_f64() * 1e3;
 
         let muls = n * rows_per_round;

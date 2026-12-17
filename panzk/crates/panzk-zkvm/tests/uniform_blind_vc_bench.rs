@@ -138,7 +138,7 @@ fn uniform_blind_vc_e2e_teeth_bushel_host_and_benchmarks() {
     let current_slot = 500u64;
 
     for (profile, label, seed_b) in [
-        (BinZkProfile::Everyday80, "Everyday80 (Classical128)", 0xE8u8),
+        (BinZkProfile::Everyday80, "Everyday80", 0xE8u8),
         (BinZkProfile::Standard128, "Standard128 (Qrom128)", 0x51u8),
     ] {
         let t_prove = Instant::now();

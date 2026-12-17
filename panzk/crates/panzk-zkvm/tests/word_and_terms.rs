@@ -79,7 +79,7 @@ where
     <C as CoProver>::Error: std::fmt::Debug,
     <C as CoVerifier>::Error: std::fmt::Debug,
 {
-    let target = BinTarget::Classical128;
+    let target = BinTarget::Everyday80;
     let mut rng = XofRng::from_seed([0x7e; 32]);
     let mut t = BinTranscript::new(STATEMENT);
     let s = Instant::now();

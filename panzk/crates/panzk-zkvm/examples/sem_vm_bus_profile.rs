@@ -24,7 +24,8 @@
 //! and framing. The EIP-7623 floor assumes a transaction containing only these proof bytes.
 //! It excludes the statement, ABI and verifier execution. No transaction is submitted.
 //!
-//! The transparent proofs are at `BinTarget::Classical128`, or `Qrom128` with the argument `qrom`.
+//! The transparent proofs are at `BinTarget::Everyday80`, `Classical128` with the argument
+//! `classical`, or `Qrom128` with the argument `qrom`.
 //! Built with `--features comparison-params`, the argument `conventional` selects
 //! `BinTarget::Conventional128`, a parameter set for comparisons with systems that use the
 //! conventional accounting; it is not a security target (see its docs in `dsig-binfield`), and
@@ -277,8 +278,10 @@ fn main() {
         }
         #[cfg(not(feature = "comparison-params"))]
         panic!("`conventional` needs a build with `--features comparison-params`")
-    } else {
+    } else if args.iter().any(|a| a == "classical") {
         BinTarget::Classical128
+    } else {
+        BinTarget::Everyday80
     };
     let which = args.iter().find(|a| matches!(a.as_str(), "tree" | "merkle" | "both")).map_or("both", String::as_str);
     let sizes: Vec<usize> = args.iter().filter_map(|s| s.parse().ok()).collect();

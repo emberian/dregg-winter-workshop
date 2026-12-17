@@ -609,7 +609,7 @@ fn inline_transparent(circuit: &LoadedSlabCircuit, io: &[u64], witness: &[u64], 
 /// The bank step (6,041 BLAKE3 and 68 SHA-256 compressions) and the 174-byte lattice term (34
 /// BLAKE3 compressions) as one block whose arx blocks are all deferred into one table proved once
 /// (`dsig_slab::deferred`, Lean `Dsig.Compiler.SlabCallDefer.block_sat`), beside each circuit
-/// proved inline, both transparent at `Classical128` (the PCS target of `Everyday80`). Prints the
+/// proved inline, both transparent at `Everyday80` (chain rows). Prints the
 /// main proofs' and the table proof's prove and verify ms and bytes. Then the same block hiding
 /// (`Everyday80`) as one batch: both circuits under one commitment with one `ArxCo` per program
 /// for the two of them, linked by wiring inside the commitment; its prove and verify ms and bytes.
@@ -631,7 +631,7 @@ fn bank_step_and_term_with_deferred_arx_tables() {
     let term_io: Vec<u64> = term.pub_io_words().iter().map(|&i| term_w[i]).collect();
     term.check_witness(&term_io, &term_w).unwrap();
 
-    let target = BinTarget::Classical128;
+    let target = BinTarget::Everyday80;
     for (name, c, io, w) in [("bank step", &step, &step_io, &step_w), ("174-byte term", &term, &term_io, &term_w)] {
         let (p, v, b) = inline_transparent(c, io, w, target, Destination::Chain);
         println!("inline transparent, {name}: prove {p:.1} ms, verify {v:.1} ms, proof {b} B");
