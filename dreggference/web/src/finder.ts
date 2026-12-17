@@ -14,11 +14,6 @@ function catalog(){
     return m;
   }).catch(e=>{loading=undefined;throw e});
 }
-// Fill the section tabs' counts once the directory has loaded.
-export function warmWorkshop(){
-  void catalog().then(m=>document.querySelectorAll<HTMLElement>("[data-w-count]")
-    .forEach(el=>el.textContent=String(m.counts[Number(el.dataset.wCount)]??""))).catch(()=>{});
-}
 function setPos(i:number){
   if(!visible.length){input.removeAttribute("aria-activedescendant");return;}
   results.children[pos]?.removeAttribute("aria-selected");
@@ -31,8 +26,8 @@ function setPos(i:number){
   if(bottom>0)results.scrollTop+=bottom;
   else if(top<0)results.scrollTop+=top;
 }
-const defaults=["home","wallet","buy","verify","agent","verify/finality","explorer","image/inference",
-  "lab/roles/projection","lab/prover","protocol","protocol/recover"];
+const defaults=["desk","wallet","names","grants","agent","buy","interchain","proofs","explorer","verify/finality",
+  "image/inference","protocol"];
 function render(){
   const q=normal(input.value);
   const words=q.split(" ");
@@ -44,7 +39,7 @@ function render(){
   };
   visible=q?index.map(d=>({d,s:score(d)})).filter(o=>o.s>=0).sort((a,b)=>b.s-a.s).map(o=>o.d):
     defaults.map(id=>index.find(d=>d.path===id)!).filter(Boolean);
-  status.textContent=!q?"Shortcuts":visible.length===0?"No matches. Try a tool, a network or a proof.":visible.length===1?"1 match":visible.length+" matches";
+  status.textContent=!q?"Shortcuts":visible.length===0?"No matches. Try an object, a network or a proof.":visible.length===1?"1 match":visible.length+" matches";
   const frag=document.createDocumentFragment();
   visible.forEach((d,i)=>{
     const a=document.createElement("a");
