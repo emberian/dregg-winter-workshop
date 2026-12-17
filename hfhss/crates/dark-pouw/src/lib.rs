@@ -35,6 +35,7 @@ pub mod coheld5;
 pub mod compact_mlwe;
 pub mod crt;
 pub mod deferred_rmsnorm;
+pub mod folded_readout;
 pub mod edge_head;
 pub mod epoch_pouw;
 pub mod field;
