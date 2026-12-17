@@ -65,15 +65,19 @@ budget, digest, slot, path or hop count is public, and no grant id is.
   grants (`Reaches`) each linked to its parent's id, monotone in every caveat and with a
   `regDepth`-level path from its unrevoked leaf to the public registry root (`RegMember`), and the
   leaf's holder and caveats the public ones. No hash assumption.
-  `capFoldSlabCircuit_sat_implies_hopAttenuation` is the same with each grant's slot and path
-  named: those of a hop `i < D` of the trace (`HopMember`).
+* `capFoldSlabCircuit_sat_implies_hopAttenuation` states the same chain on the trace's own words
+  (`ChainAt`): the root record is `recOf w 0`, the leaf record `recOf w D`, and every hop
+  `i < D` is `HopStepAt`: with its mask word all ones, its grant record `grantOf w i` attenuates
+  `recOf w i`, names its id, is admitted through hop `i`'s own slot word and path
+  (`HopAdmits`), and is `recOf w (i + 1)`; with its mask word zero, `recOf w (i + 1)` is
+  `recOf w i`. `ChainAt.valid` turns it into `ValidUnrevokedAttenuation`.
 * `capFold_registry_sound`: if the public registry root is the root `regRootOf reg` of a registry
   `reg`, then either some hop `i < D` of the trace exhibits, in its own membership check, a
   collision between two of the hash calls of that check (`QueryCollision (regPathQueries ...)`:
   the path's node messages, the tree's node messages beside them, the hop's leaf message and the
   registry's leaf message at the slot reached) or its leaf message hashing to the empty leaf, or
-  every grant of the chain sits in `reg` at a slot `< 2^16` with flag `0`. The calls are a finite
-  list fixed by the trace and the registry.
+  the trace's chain (`ChainAt`) has every active hop's grant record in `reg` at a slot `< 2^16`
+  with flag `0`. The calls are a finite list fixed by the trace and the registry.
 -/
 
 namespace PanZk.Authmesh.CapFold
@@ -307,6 +311,10 @@ def ValidUnrevokedAttenuation (D : Nat) (root leaf eff : List (BitVec 64))
   ∃ (r0 rk : List (BitVec 64)) (n : Nat), n ≤ D ∧ r0.length = recLen ∧ capDigest r0 = root ∧
     Reaches Mem n r0 rk ∧ holderOf rk = leaf ∧ effOf rk = eff
 
+theorem GrantOk.mono {M M' : List (BitVec 64) → Prop} (hM : ∀ id, M id → M' id)
+    {p c : List (BitVec 64)} (h : GrantOk M p c) : GrantOk M' p c :=
+  ⟨h.1, h.2.1, h.2.2.1, hM _ h.2.2.2⟩
+
 theorem Reaches.mono {M M' : List (BitVec 64) → Prop} (hM : ∀ id, M id → M' id) :
     ∀ {n a b}, Reaches M n a b → Reaches M' n a b
   | _, _, _, .refl r => .refl r
@@ -509,16 +517,75 @@ theorem pathOf_sib (w : Nat → BitVec 64) (i t : Nat) :
 def hopId (w : Nat → BitVec 64) (i : Nat) : List (BitVec 64) :=
   (List.range 4).map fun j => w (cW i + 300 + j)
 
-/-- `id` is the grant id of a hop `i < D` of the trace `w`, and that hop's own slot word and
-authentication path climb from `id`'s unrevoked leaf to `R`. This is `RegMember` with the
+/-- Hop `i`'s own admission of `id`: `id` is hop `i`'s grant id, and hop `i`'s slot word and
+authentication path climb from `id`'s unrevoked leaf to `R`. -/
+def HopAdmits (w : Nat → BitVec 64) (i : Nat) (R id : List (BitVec 64)) : Prop :=
+  id = hopId w i ∧ pathRoot (pathOf w i regDepth) (leafHash (w (sW i)) id 0#64) = R
+
+/-- `id` is admitted by a hop `i < D` of the trace `w` (`HopAdmits`). This is `RegMember` with the
 slot and path named: the ones the trace holds. -/
 def HopMember (w : Nat → BitVec 64) (D : Nat) (R id : List (BitVec 64)) : Prop :=
-  ∃ i, i < D ∧ id = hopId w i ∧ pathRoot (pathOf w i regDepth) (leafHash (w (sW i)) id 0#64) = R
+  ∃ i, i < D ∧ HopAdmits w i R id
 
 theorem HopMember.regMember {w : Nat → BitVec 64} {D : Nat} {R id : List (BitVec 64)}
     (h : HopMember w D R id) : RegMember R id := by
   obtain ⟨i, -, -, hp⟩ := h
   exact ⟨w (sW i), pathOf w i regDepth, pathOf_length w i _, pathOf_sib w i _, hp⟩
+
+/-! ## The chain on the trace's words -/
+
+/-- What hop `i` of `w` does, on its own words. With its mask word all ones, its grant record
+`grantOf w i` is a grant admitted by `Mem` that names `recOf w i`'s id as parent and attenuates it,
+and the capability after the hop, `recOf w (i + 1)`, is that grant. With its mask word zero, the
+capability after the hop is the one before it. -/
+def HopStepAt (Mem : List (BitVec 64) → Prop) (w : Nat → BitVec 64) (i : Nat) : Prop :=
+  (w (mW i) = BitVec.allOnes 64 ∧ GrantOk Mem (recOf w i) (grantOf w i) ∧
+      recOf w (i + 1) = grantOf w i) ∨
+    (w (mW i) = 0#64 ∧ recOf w (i + 1) = recOf w i)
+
+theorem HopStepAt.mono {M M' : List (BitVec 64) → Prop} (hM : ∀ id, M id → M' id)
+    {w : Nat → BitVec 64} {i : Nat} (h : HopStepAt M w i) : HopStepAt M' w i :=
+  h.imp (fun ⟨hm, hg, he⟩ => ⟨hm, hg.mono hM, he⟩) id
+
+/-- The delegation chain of `w` on its own words: the root record `recOf w 0` has digest `root`,
+every hop `i < D` is `HopStepAt` under hop `i`'s admission `Mem i`, and the record `recOf w D` the
+hops end in is held by `leaf` with caveats `eff`. -/
+def ChainAt (D : Nat) (root leaf eff : List (BitVec 64)) (Mem : Nat → List (BitVec 64) → Prop)
+    (w : Nat → BitVec 64) : Prop :=
+  capDigest (recOf w 0) = root ∧ (∀ i, i < D → HopStepAt (Mem i) w i) ∧
+    holderOf (recOf w D) = leaf ∧ effOf (recOf w D) = eff
+
+theorem ChainAt.mono {D : Nat} {root leaf eff : List (BitVec 64)}
+    {Mem Mem' : Nat → List (BitVec 64) → Prop} {w : Nat → BitVec 64}
+    (hM : ∀ i, i < D → ∀ id, Mem i id → Mem' i id) (h : ChainAt D root leaf eff Mem w) :
+    ChainAt D root leaf eff Mem' w :=
+  ⟨h.1, fun i hi => (h.2.1 i hi).mono (hM i hi), h.2.2⟩
+
+/-- The first `t` hops lead from `recOf w 0` to `recOf w t` through the grants of the active
+ones. -/
+theorem reaches_of_hopSteps {D : Nat} {Mem : Nat → List (BitVec 64) → Prop}
+    (w : Nat → BitVec 64) :
+    ∀ t, t ≤ D → (∀ i, i < t → HopStepAt (Mem i) w i) →
+      ∃ n, n ≤ t ∧ Reaches (fun id => ∃ i, i < D ∧ Mem i id) n (recOf w 0) (recOf w t)
+  | 0, _, _ => ⟨0, Nat.le_refl 0, .refl _⟩
+  | t + 1, ht, hs => by
+    obtain ⟨n, hn, hr⟩ :=
+      reaches_of_hopSteps (D := D) (Mem := Mem) w t (by omega) fun i hi => hs i (by omega)
+    rcases hs t (by omega) with ⟨-, hg, he⟩ | ⟨-, he⟩
+    · refine ⟨n + 1, by omega, ?_⟩
+      rw [he]
+      exact .step hr (hg.mono fun id hm => ⟨t, by omega, hm⟩)
+    · exact ⟨n, by omega, by rw [he]; exact hr⟩
+
+/-- A chain on the trace's words is a valid unrevoked attenuation, its grants admitted by the
+admission of some hop. -/
+theorem ChainAt.valid {D : Nat} {root leaf eff : List (BitVec 64)}
+    {Mem : Nat → List (BitVec 64) → Prop} {w : Nat → BitVec 64}
+    (h : ChainAt D root leaf eff Mem w) :
+    ValidUnrevokedAttenuation D root leaf eff (fun id => ∃ i, i < D ∧ Mem i id) := by
+  obtain ⟨hd, hs, hh, he⟩ := h
+  obtain ⟨n, hn, hr⟩ := reaches_of_hopSteps w D (Nat.le_refl _) hs
+  exact ⟨recOf w 0, recOf w D, n, hn, by simp [recOf], hd, hr, hh, he⟩
 
 /-! ## One hop -/
 
@@ -527,9 +594,7 @@ theorem hop_step (D i : Nat) (hi : i < D) (w : Nat → BitVec 64)
     (hand : ∀ r ∈ (capFoldSlabCircuit D).andRows, r.Sat w)
     (R : List (BitVec 64)) (hR : R = regRootW.map w)
     (hdg : dgOf w i = capId (recOf w i)) :
-    (recOf w (i + 1) = recOf w i ∧ dgOf w (i + 1) = dgOf w i) ∨
-      (GrantOk (HopMember w D R) (recOf w i) (recOf w (i + 1)) ∧
-        dgOf w (i + 1) = capId (recOf w (i + 1))) := by
+    HopStepAt (HopAdmits w i R) w i ∧ dgOf w (i + 1) = capId (recOf w (i + 1)) := by
   have hr : ∀ r ∈ hopRows i, r.Sat w := fun r hr =>
     hand r (List.mem_append_right _ (List.mem_flatMap.2 ⟨i, List.mem_range.2 hi, hr⟩))
   unfold hopRows at hr
@@ -545,24 +610,24 @@ theorem hop_step (D i : Nat) (hi : i < D) (w : Nat → BitVec 64)
     capId_of_commit w _ _ hgd
   rcases boolRow_sat hmask with hm | hm
   · -- passthrough
-    left
-    refine ⟨?_, ?_⟩
-    · exact List.map_congr_left fun j hj => (muxRow_sel (hmuxr j (List.mem_range.1 hj))).1 hm
-    · exact List.map_congr_left fun j hj => (muxRow_sel (hmuxd j (List.mem_range.1 hj))).1 hm
+    have hrec : recOf w (i + 1) = recOf w i :=
+      List.map_congr_left fun j hj => (muxRow_sel (hmuxr j (List.mem_range.1 hj))).1 hm
+    have hd : dgOf w (i + 1) = dgOf w i :=
+      List.map_congr_left fun j hj => (muxRow_sel (hmuxd j (List.mem_range.1 hj))).1 hm
+    exact ⟨Or.inr ⟨hm, hrec⟩, by rw [hd, hdg, hrec]⟩
   · -- an active grant
-    right
     have hrec : recOf w (i + 1) = grantOf w i :=
       List.map_congr_left fun j hj => (muxRow_sel (hmuxr j (List.mem_range.1 hj))).2 hm
     have hdg' : dgOf w (i + 1) = (List.range 4).map fun j => w (cW i + 300 + j) :=
       List.map_congr_left fun j hj => (muxRow_sel (hmuxd j (List.mem_range.1 hj))).2 hm
-    have hf : ∀ k, k < recLen → fld (recOf w (i + 1)) k = w (gW i k) := by
-      intro k hk
-      rw [hrec]
-      exact getD_map_range _ hk
+    have hf : ∀ k, k < recLen → fld (grantOf w i) k = w (gW i k) := fun k hk =>
+      getD_map_range _ hk
     have hp : ∀ k, k < recLen → fld (recOf w i) k = w (stRec i k) := fun k hk =>
       fld_recOf w i hk
-    refine ⟨⟨?_, ?_, ?_, ?_⟩, ?_⟩
-    · simp [recOf]
+    have hg : GrantOk (HopAdmits w i R) (recOf w i) (grantOf w i) := ?_
+    · exact ⟨Or.inl ⟨hm, hg, hrec⟩, by rw [hdg', hrec, hgid]⟩
+    refine ⟨?_, ?_, ?_, ?_⟩
+    · simp [grantOf]
     · -- the parent link
       rw [← hdg]
       apply List.map_congr_left
@@ -589,8 +654,8 @@ theorem hop_step (D i : Nat) (hi : i < D) (w : Nat → BitVec 64)
         exact hzero
       have hl0 := turboShake12Commit_sound _ _ _ _ w hleafc
       rw [commit_curOf_zero] at hl0
-      have hleaf : curOf w i 0 = leafHash (w (sW i)) (capId (recOf w (i + 1))) 0#64 := by
-        rw [hl0, hrec, hgid, leafHash, wordHash]
+      have hleaf : curOf w i 0 = leafHash (w (sW i)) (capId (grantOf w i)) 0#64 := by
+        rw [hl0, hgid, leafHash, wordHash]
         simp [leafWords, List.range_succ, hz]
       have hlv : ∀ t, t < regDepth → ∀ r ∈ lvlRows i t, r.Sat w := fun t ht r hr =>
         hlvl r (List.mem_flatMap.2 ⟨t, List.mem_range.2 ht, hr⟩)
@@ -602,35 +667,40 @@ theorem hop_step (D i : Nat) (hi : i < D) (w : Nat → BitVec 64)
         simp only [rootRow, SlabAndRow.Sat, eval_word, eval_xor, eval_zero, BitVec.xor_zero] at this
         rw [hm, BitVec.allOnes_and, BitVec.xor_eq_zero_iff] at this
         exact this
-      refine ⟨i, hi, by rw [hrec, hgid]; rfl, ?_⟩
+      refine ⟨by rw [hgid]; rfl, ?_⟩
       rw [← hleaf, ← cur_path w i hlv regDepth (Nat.le_refl _), htop]
-    · rw [hdg', hrec, hgid]
 
 /-! ## Soundness -/
 
-theorem hops_reach (D : Nat) (w : Nat → BitVec 64)
+/-- Every hop of the trace is a `HopStepAt` under its own admission, and the id words after the
+hops are the id of the record they end in. -/
+theorem hops_chain (D : Nat) (w : Nat → BitVec 64)
     (hand : ∀ r ∈ (capFoldSlabCircuit D).andRows, r.Sat w)
     (R : List (BitVec 64)) (hR : R = regRootW.map w)
     (h0 : dgOf w 0 = capId (recOf w 0)) :
-    ∀ i, i ≤ D → ∃ n, n ≤ i ∧ Reaches (HopMember w D R) n (recOf w 0) (recOf w i) ∧
-      dgOf w i = capId (recOf w i)
-  | 0, _ => ⟨0, Nat.le_refl _, .refl _, h0⟩
-  | i + 1, hi => by
-    obtain ⟨n, hn, hreach, hdg⟩ := hops_reach D w hand R hR h0 i (by omega)
-    rcases hop_step D i (by omega) w hand R hR hdg with ⟨he, hd⟩ | ⟨hg, hd⟩
-    · refine ⟨n, by omega, ?_, by rw [hd, he, hdg]⟩
-      rw [he]
-      exact hreach
-    · exact ⟨n + 1, by omega, .step hreach hg, hd⟩
+    ∀ t, t ≤ D → (∀ i, i < t → HopStepAt (HopAdmits w i R) w i) ∧ dgOf w t = capId (recOf w t)
+  | 0, _ => ⟨fun _ hi => absurd hi (Nat.not_lt_zero _), h0⟩
+  | t + 1, ht => by
+    obtain ⟨hs, hdg⟩ := hops_chain D w hand R hR h0 t (by omega)
+    obtain ⟨hst, hd⟩ := hop_step D t (by omega) w hand R hR hdg
+    refine ⟨fun i hi => ?_, hd⟩
+    by_cases hlt : i < t
+    · exact hs i hlt
+    · have he : i = t := by omega
+      subst he
+      exact hst
 
-/-- **Soundness of the folded attenuation circuit, with each grant's path named.** Every grant of
-the chain is the grant of a hop `i < D` of `w`, admitted through that hop's own slot and path. -/
+/-- **Soundness of the folded attenuation circuit, on the trace's words.** The root record is
+`recOf w 0` with the public root digest, every hop `i < D` either carries the capability through
+(mask word zero) or makes its own grant record `grantOf w i`, an attenuation of the capability
+before it admitted through that hop's own slot word and path, the capability after it (mask word
+all ones), and the record after the last hop holds the public leaf holder and caveats. -/
 theorem capFoldSlabCircuit_sat_implies_hopAttenuation (D : Nat)
     (root leaf eff regRoot : List (BitVec 64))
     (hroot : root.length = 7) (hleaf : leaf.length = 4) (heff : eff.length = 4)
     (w : Nat → BitVec 64)
     (h : (capFoldSlabCircuit D).Sat (root ++ leaf ++ eff ++ regRoot) w) :
-    ValidUnrevokedAttenuation D root leaf eff (HopMember w D regRoot) := by
+    ChainAt D root leaf eff (fun i => HopAdmits w i regRoot) w := by
   rw [sat_iff_pubIo] at h
   obtain ⟨hio, hand, -, -⟩ := h
   simp only [capFoldSlabCircuit, List.map_append] at hio
@@ -645,8 +715,8 @@ theorem capFoldSlabCircuit_sat_implies_hopAttenuation (D : Nat)
   have h0 : dgOf w 0 = capId (recOf w 0) := by
     rw [capId_of_commit w _ _ hd0]
     rfl
-  obtain ⟨n, hn, hreach, -⟩ := hops_reach D w hand regRoot hreg h0 D (Nat.le_refl _)
-  refine ⟨recOf w 0, recOf w D, n, hn, by simp [recOf], by rw [hroot', hd0]; rfl, hreach, ?_, ?_⟩
+  obtain ⟨hs, -⟩ := hops_chain D w hand regRoot hreg h0 D (Nat.le_refl _)
+  refine ⟨by rw [hroot', hd0]; rfl, hs, ?_, ?_⟩
   · rw [hleaf', leafW, List.map_map]
     apply List.map_congr_left
     intro j hj
@@ -663,8 +733,8 @@ theorem capFoldSlabCircuit_sat_implies_validUnrevokedAttenuation (D : Nat)
     (w : Nat → BitVec 64)
     (h : (capFoldSlabCircuit D).Sat (root ++ leaf ++ eff ++ regRoot) w) :
     ValidUnrevokedAttenuation D root leaf eff (RegMember regRoot) :=
-  (capFoldSlabCircuit_sat_implies_hopAttenuation D root leaf eff regRoot hroot hleaf heff w h).mono
-    fun _ hm => hm.regMember
+  (capFoldSlabCircuit_sat_implies_hopAttenuation D root leaf eff regRoot hroot hleaf heff w h).valid.mono
+    fun _ hm => HopMember.regMember hm
 
 /-! ## The registry behind the root -/
 
@@ -851,20 +921,21 @@ theorem regMember_sound (reg : Registry) (slot : BitVec 64) (id : List (BitVec 6
 /-- **Soundness against a registry.** If the public registry root is the root of `reg`, a
 satisfying trace `w` either has a hop `i < D` whose own membership check exhibits a collision
 among its calls or an empty-leaf hash of its own leaf (`RegPathEscape` of that hop's slot, grant
-id and path), or yields a valid chain every grant of which is admitted in `reg` with its
-revocation flag clear. -/
+id and path), or its chain on its own words (`ChainAt`) has every active hop's grant record
+admitted in `reg` with its revocation flag clear. `ChainAt.valid` gives the
+`ValidUnrevokedAttenuation` against `InRegistry reg`. -/
 theorem capFold_registry_sound (D : Nat) (root leaf eff : List (BitVec 64)) (reg : Registry)
     (hroot : root.length = 7) (hleaf : leaf.length = 4) (heff : eff.length = 4)
     (w : Nat → BitVec 64)
     (h : (capFoldSlabCircuit D).Sat (root ++ leaf ++ eff ++ regRootOf reg) w) :
     (∃ i, i < D ∧ RegPathEscape reg (w (sW i)) (hopId w i) (pathOf w i regDepth)) ∨
-      ValidUnrevokedAttenuation D root leaf eff (InRegistry reg) := by
+      ChainAt D root leaf eff (fun _ => InRegistry reg) w := by
   have hv := capFoldSlabCircuit_sat_implies_hopAttenuation D root leaf eff
     (regRootOf reg) hroot hleaf heff w h
   by_cases hesc : ∃ i, i < D ∧ RegPathEscape reg (w (sW i)) (hopId w i) (pathOf w i regDepth)
   · exact Or.inl hesc
-  refine Or.inr (hv.mono fun id hm => ?_)
-  obtain ⟨i, hi, hid, hp⟩ := hm
+  refine Or.inr (hv.mono fun i hi id hm => ?_)
+  obtain ⟨hid, hp⟩ := hm
   rcases regMember_sound reg (w (sW i)) id (pathOf w i regDepth) (pathOf_length w i _)
     (pathOf_sib w i _) hp with he | hin
   · subst hid

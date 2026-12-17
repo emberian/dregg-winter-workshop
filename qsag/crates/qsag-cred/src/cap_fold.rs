@@ -7,8 +7,11 @@
 //! `n <= CAP_FOLD_DEPTH` grants each naming its parent's id, attenuating it in budget interval,
 //! expiry and operations, and each with a [`CAP_REGISTRY_DEPTH`]-level `TurboSHAKE256` Merkle path
 //! from its unrevoked leaf to the public registry root, and a leaf whose holder and caveats are
-//! public. `capFold_registry_sound` turns that, for a root built as [`CapRegistry`] builds it, into
-//! "every grant is admitted and unrevoked in the registry, or some hop's own membership check
+//! public. `capFoldSlabCircuit_sat_implies_hopAttenuation` states that chain on the trace's own
+//! words: hop `i`'s mask word, grant record and the capability records before and after it
+//! (`ChainAt`, `HopStepAt`). `capFold_registry_sound` turns that, for a root built as
+//! [`CapRegistry`] builds it, into "every active hop's grant record is admitted and unrevoked in
+//! the registry, or some hop's own membership check
 //! exhibits a `TurboSHAKE256` collision between two of its hash calls (the path's node messages,
 //! the tree's beside them, the hop's leaf and the registry's leaf at that slot) or the hop's leaf
 //! hashing to the empty leaf". Its `SLBC` v1 bytes are emitted by Lean and
