@@ -29,8 +29,15 @@ use dsig_field::rng::XofRng;
 use dsig_slab::slab_circuit::{prove_slab_circuit, verify_slab_circuit, LoadedSlabCircuit};
 use panzk_zkvm::bundle::BinZkProfile;
 
+/// The crate's directory as the run gives it (cargo sets it when it runs a test; a built test
+/// binary run on another machine is given its tree's directory), so a binary built in one tree
+/// reads the artifacts of the tree it runs in.
+fn crate_dir() -> String {
+    std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR names the dreggference-sdk directory")
+}
+
 fn artifact(name: &str) -> Vec<u8> {
-    let path = format!("{}/artifacts/evm/{name}", env!("CARGO_MANIFEST_DIR"));
+    let path = format!("{}/artifacts/evm/{name}", crate_dir());
     std::fs::read(&path).unwrap_or_else(|e| panic!("{path}: {e} (run scripts/emit-all dregg/evm-block-state)"))
 }
 
@@ -44,7 +51,7 @@ fn le_words(bytes: &[u8]) -> Vec<u64> {
 /// The state roots of the recorded headers (`block.json`, each header's RLP: the state root is
 /// its fourth field, after the parent hash, the ommers hash and the coinbase).
 fn header_state_roots() -> Vec<Vec<u64>> {
-    let path = format!("{}/../../../consensus/ethcap/mainnet/26651203/block.json", env!("CARGO_MANIFEST_DIR"));
+    let path = format!("{}/../../../consensus/ethcap/mainnet/26651203/block.json", crate_dir());
     let fx: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).expect("recorded block")).expect("json");
     fx["headers"]
         .as_array()
