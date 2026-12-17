@@ -47,8 +47,17 @@ The [ExitP graph](../../lean/Dreggference/Evm/ExitP.json) is authored in Lean as
 and 724 ordinary rows as a function of the withdrawal relation, and the Lake build compares
 its `json` with the file this crate pins. The EVM wiring schedule inside it (`ordinaryTape`,
 `ordinaryFields`, `extraKernel`) is still carried verbatim from
-[ExitPOrdinary.json](../../lean/Dreggference/Evm/ExitPOrdinary.json). The build checks the
-file's digest and encodes it in Rust. The program key is asserted against the local S03 vault
+[ExitPOrdinary.json](../../lean/Dreggference/Evm/ExitPOrdinary.json).
+[P3ExitProgram.lean](../../lean/Dreggference/Evm/P3ExitProgram.lean) states the gates as a
+twenty-variable program with both laws, and
+[P3ExitValid.lean](../../lean/Dreggference/Evm/P3ExitValid.lean) proves `valid`: a table
+satisfying every ExitP gate for a full-withdrawal statement carries a valid vault spend (real
+note under the root worth the public amount, its nullifier at its leaf index, a zero-value
+dummy whose nullifier uses index word 2^63, empty outputs), with key, guardian root, salts and
+leaf index read from the table. `sound_withdrawal` gives the interactive bound, 125 |S|^62 of
+|S|^63 tuples. The test `exit_forms_are_the_lean_gates` compares `Circuit::build` with the
+Lean gates through [ExitPForms.keccak](../../lean/Dreggference/Evm/ExitPForms.keccak). The
+build checks the file's digest and encodes it in Rust. The program key is asserted against the local S03 vault
 plan. No Python, external compiler driver, generated witness,
 local Plonky3 checkout, browser, or Anvil is needed by Cargo.
 
