@@ -1,4 +1,5 @@
 import Dsig.Verifier.IntMulCColRun
+import Dsig.Spine.IntMulSound.Compose
 
 /-! # The compiled receiver's column phase runs `Plan.colPhase`
 
@@ -113,5 +114,226 @@ theorem colFn_eq : colFn env t3 = St.mk (cT12 env t3).s ((cT8 env t3).d + (decod
   rw [hW', hA, sub_def, decide_sub_eq, hd, hok, add_def]
 
 end Final
+
+/-! ## The verdict only conjoins -/
+
+theorem wAll_ok (t : Tok env) (sb0 n D0 gb kb r2b : UInt64) :
+    (IntMulC.wAll (H := Model env) t sb0 n D0 gb kb r2b).ok = t.ok := by
+  unfold IntMulC.wAll
+  dsimp only
+  refine (loop_ok_eq (α := Tok env) _ _ St.ok (fun a i => loop_ok_eq (α := Tok env) _ _ St.ok
+    (fun b k => pushAll_ok _ _ _) 0 a) 0 _).trans ?_
+  exact loop_ok_eq (α := Tok env) _ _ St.ok (fun a i => by
+    unfold IntMulC.twistTab; dsimp only
+    exact loop_ok_eq (α := Tok env) _ _ St.ok (fun b j => by
+      dsimp only [IntMulC.twistBlock]; rw [push_def]; exact pushAll_ok _ _ _) 0 a) 0 _
+
+theorem colFn_mono (hW : WordsOk env.w) (t3 : Tok env) (h : SS env ≤ t3.s.length) (hL : t3.s.length < 2 ^ 40) :
+    (colFn env t3).ok = true → t3.ok = true := by
+  intro hc
+  unfold colFn at hc
+  dsimp only at hc
+  rw [assertZero_ok, Bool.and_eq_true] at hc
+  have h12 := hc.1
+  unfold cT12 at h12
+  rw [wAll_ok] at h12
+  unfold cT11 at h12
+  rw [recv_def] at h12
+  dsimp only at h12
+  unfold cT10 at h12
+  rw [pointOf_ok] at h12
+  unfold cT9 at h12
+  rw [cubicRounds_ok, (cT8_eq hW t3 h hL).2.1, cT7_ok, cT6_ok hW, cT5_eq hW t3 h hL] at h12
+  exact h12
+
+/-! ## The five steps of `colRed` -/
+
+section Steps
+
+variable (env)
+
+/-- The columns' context: the first batch's state and the sent columns. -/
+noncomputable def x3At (t3 : Tok env) (bt : BT F) : Ctx3 F := (bt, msg3 t3)
+
+/-- What the column phase ends in. -/
+noncomputable def colOutAt (t3 : Tok env) (bt : BT F) : ColC F :=
+  (((x3At env t3 bt, gam env t3), qv env t3), r2v env t3, msg5 env t3)
+
+end Steps
+
+section Steps2
+
+variable (hW : WordsOk env.w) (t3 : Tok env) (h : SS env ≤ t3.s.length) (hL : t3.s.length < 2 ^ 40)
+  (hN : t3.d + ((decode env.w).kb + (decode env.w).n) ≤ env.ch.length)
+include hW h hL hN
+
+theorem cT5_d : (cT5 env t3).d = t3.d := by rw [cT5_eq hW t3 h hL]
+
+theorem cT6_eq' : cT6 env t3 = St.mk ((cT5 env t3).s ++ (env.ch.drop t3.d).take (decode env.w).kb)
+    (t3.d + (decode env.w).kb) t3.ok := by
+  rw [cT6_eq hW t3 (by rw [cT5_d hW t3 h hL hN]; omega), cT5_d hW t3 h hL hN, cT5_eq hW t3 h hL]
+
+theorem cT8_d' : (cT8 env t3).d = t3.d + (decode env.w).kb := by
+  rw [cT8_d hW t3 h hL, cT6_eq' hW t3 h hL hN]
+
+theorem hN8 : (cT8 env t3).d + (decode env.w).n ≤ env.ch.length := by rw [cT8_d' hW t3 h hL hN]; omega
+
+theorem gam_eq : gam env t3 = (env.ch.drop t3.d).take (decode env.w).kb := by
+  unfold gam
+  rw [cT6_eq' hW t3 h hL hN, ← Nat.add_zero (cT5 env t3).s.length]
+  simp only []
+  have hl : ((env.ch.drop t3.d).take (decode env.w).kb).length = (decode env.w).kb := by simp; omega
+  rw [vec_mid]
+  have := vec_self ((env.ch.drop t3.d).take (decode env.w).kb)
+  rwa [hl] at this
+
+theorem cT10_d : (cT10 env t3).d = (cT8 env t3).d + (decode env.w).n := by
+  rw [cT10_eq hW t3 h hL (hN8 hW t3 h hL hN), cT9_eq hW t3 h hL (hN8 hW t3 h hL hN)]; rfl
+
+theorem cT10_ok : (cT10 env t3).ok = (cT8 env t3).ok := by
+  rw [cT10_eq hW t3 h hL (hN8 hW t3 h hL hN), cT9_eq hW t3 h hL (hN8 hW t3 h hL hN)]; rfl
+
+/-- Step `3`: the sent columns. -/
+theorem step3_runs (inA : BT F → Bool) (bt : BT F) :
+    RunsAt (Red.step 3 (fun o msg => some (o, msg)) inA : Red F (BT F) (Ctx3 F)) t3 bt (cT5 env t3)
+      (fun _ x => x = x3At env t3 bt) where
+  mono hok := by rwa [cT5_eq hW t3 h hL] at hok
+  run _ := by
+    refine ⟨by rw [cT5_eq hW t3 h hL]; simp [Red.step], fun b hb => ⟨by rw [cT5_d hW t3 h hL hN]; rfl, ?_⟩⟩
+    simp only [Red.step, stratAt, List.append_nil, Option.some.injEq] at hb
+    exact hb.symm
+
+/-- `γ`: `kb` challenges. -/
+theorem zero_runs (tab : Ctx3 F → Nat → F) (ok : Ctx3 F → Bool) (x : Ctx3 F) :
+    RunsAt (zeroRed (decode env.w).kb tab ok) (cT5 env t3) x (cT6 env t3)
+      (fun _ y => y = (x, gam env t3)) where
+  mono hok := by rwa [cT6_ok hW] at hok
+  run _ := by
+    refine ⟨by rw [cT6_ok hW]; simp [zeroRed], fun b hb => ⟨by rw [cT6_eq' hW t3 h hL hN, cT5_d hW t3 h hL hN]; rfl, ?_⟩⟩
+    simp only [zeroRed, Option.some.injEq] at hb
+    rw [← hb, gam_eq hW t3 h hL hN, cT5_d hW t3 h hL hN]
+
+/-- Step `4`: `Q` and the twisted claim. -/
+theorem step4_runs (seg : Nat → BitVec 64) (gen : F) (inA : Ctx3 F × List F → Bool) (bt : BT F) :
+    RunsAt (Red.step 4 (twistStep ((decode env.w).cols seg gen)) inA) (cT6 env t3) (x3At env t3 bt, gam env t3)
+      (cT8 env t3) (fun _ y => y = (((x3At env t3 bt, gam env t3), qv env t3), add (twTot env t3) (qv env t3))) where
+  mono hok := by rwa [cT8_ok hW t3 h hL] at hok
+  run _ := by
+    refine ⟨by rw [cT8_ok hW t3 h hL]; simp [Red.step, twistStep],
+      fun b hb => ⟨by rw [cT8_d hW t3 h hL]; rfl, ?_⟩⟩
+    simp only [Red.step, twistStep, stratAt, List.append_nil, Option.some.injEq] at hb
+    rw [← hb]
+    rfl
+
+/-- The Frobenius sum-check: `r2` and its last claim. -/
+theorem sc_runs (ts : Ctx4 F → List (Term F)) (ok : Ctx4 F → Bool) (c4 : Ctx4 F) :
+    RunsAt (scRedC 6 (decode env.w).n 3 ts ok) (cT8 env t3) (c4, add (twTot env t3) (qv env t3)) (cT10 env t3)
+      (fun _ y => y = (c4, r2v env t3, scRunC (frobQ env t3) 3 [] (add (twTot env t3) (qv env t3)) (r2v env t3))) where
+  mono hok := by rwa [cT10_ok hW t3 h hL hN] at hok
+  run _ := by
+    refine ⟨by rw [cT10_ok hW t3 h hL hN]; simp [scRedC], fun b hb => ⟨cT10_d hW t3 h hL hN, ?_⟩⟩
+    simp only [scRedC, Option.some.injEq] at hb
+    rw [← hb]
+    rfl
+
+/-- The Frobenius step's final check at the sent values is `colFn_eq`'s. -/
+theorem frobCheck_eq (seg : Nat → BitVec 64) (gen : F) (bt : BT F)
+    (hr1 : ∀ g, g < (decode env.w).G → ((bt.2.2 (2 * g)).1).take (decode env.w).n = r1G env t3 g) :
+    frobCheck ((decode env.w).cols seg gen) (colPt ((decode env.w).cols seg gen) (decode env.w).n (x3At env t3 bt))
+      (gam env t3) (r2v env t3) (fun k => (msg5 env t3).getD k zero)
+      (fun k => (msg5 env t3).getD (((decode env.w).cols seg gen).K + k) zero)
+    = add (sumTo (wcol env t3) (decode env.w).LB)
+        (sumTo (fun k => mul (add ((msg5 env t3).getD k zero) one) ((msg5 env t3).getD ((decode env.w).K + k) zero))
+          (decode env.w).K) := by
+  unfold frobCheck
+  congr 1
+  apply sumTo_congr
+  intro c hc
+  have hg : ((decode env.w).colOf c).1 < (decode env.w).G := (blockOf_lt (decode env.w).LBg (decode env.w).G c hc).1
+  unfold wCol wcol
+  show mul (eqTab (gam env t3) c) (eqPoints (((bt.2.2 (2 * ((decode env.w).colOf c).1)).1.take (decode env.w).n).map
+    fun r => sqIter r ((decode env.w).jcol c)) (r2v env t3)) = _
+  rw [hr1 ((decode env.w).colOf c).1 hg]
+
+/-- Step `5`: the sent `Âbar_k` and `B_k` and the final check. -/
+theorem step5_runs (seg : Nat → BitVec 64) (gen : F) (inA : Ctx4 F × List F × F → Bool) (bt : BT F)
+    (hr1 : ∀ g, g < (decode env.w).G → ((bt.2.2 (2 * g)).1).take (decode env.w).n = r1G env t3 g) :
+    RunsAt (Red.step 5 (frobFinal ((decode env.w).cols seg gen) (decode env.w).n) inA) (cT10 env t3)
+      (((x3At env t3 bt, gam env t3), qv env t3), r2v env t3,
+        scRunC (frobQ env t3) 3 [] (add (twTot env t3) (qv env t3)) (r2v env t3))
+      (colFn env t3) (fun _ co => co = colOutAt env t3 bt) where
+  mono hok := by
+    rw [colFn_eq hW t3 h hL (hN8 hW t3 h hL hN), Bool.and_eq_true] at hok
+    rw [cT10_ok hW t3 h hL hN]; exact hok.1
+  run _ := by
+    have hrun : (Red.step 5 (frobFinal ((decode env.w).cols seg gen) (decode env.w).n) inA).run
+        (stratAt env (cT10 env t3).d) (((x3At env t3 bt, gam env t3), qv env t3), r2v env t3,
+          scRunC (frobQ env t3) 3 [] (add (twTot env t3) (qv env t3)) (r2v env t3))
+          ((env.ch.drop (cT10 env t3).d).take
+            (Red.step 5 (frobFinal ((decode env.w).cols seg gen) (decode env.w).n) inA).N)
+        = if scRunC (frobQ env t3) 3 [] (add (twTot env t3) (qv env t3)) (r2v env t3)
+            = add (sumTo (wcol env t3) (decode env.w).LB)
+              (sumTo (fun k => mul (add ((msg5 env t3).getD k zero) one) ((msg5 env t3).getD ((decode env.w).K + k) zero))
+                (decode env.w).K)
+          then some (colOutAt env t3 bt) else none := by
+      simp only [Red.step, frobFinal, stratAt, List.append_nil, cT10_d hW t3 h hL hN]
+      rw [show env.P (env.ch.take ((cT8 env t3).d + (decode env.w).n)) 5 = msg5 env t3 from rfl,
+        frobCheck_eq hW t3 h hL hN seg gen bt hr1, r2v_length hW t3 h hL (hN8 hW t3 h hL hN)]
+      simp only [true_and]
+      rfl
+    rw [hrun, colFn_eq hW t3 h hL (hN8 hW t3 h hL hN), cT10_ok hW t3 h hL hN]
+    refine ⟨?_, fun b hb => ⟨by rw [cT10_d hW t3 h hL hN]; rfl, ?_⟩⟩
+    · by_cases hc : scRunC (frobQ env t3) 3 [] (add (twTot env t3) (qv env t3)) (r2v env t3)
+          = add (sumTo (wcol env t3) (decode env.w).LB)
+            (sumTo (fun k => mul (add ((msg5 env t3).getD k zero) one) ((msg5 env t3).getD ((decode env.w).K + k) zero))
+              (decode env.w).K)
+      · rw [ite_eq_left hc, decide_eq_true hc]; rfl
+      · rw [ite_eq_right hc, decide_eq_false hc]; rfl
+    · split at hb
+      · exact (Option.some.inj hb).symm
+      · cases hb
+
+end Steps2
+
+theorem colPhase_N (seg : Nat → BitVec 64) (gen : F) (basis : Nat → F) (mbit : Nat → Bool) :
+    ((decode env.w).colPhase seg gen basis mbit).N = (decode env.w).kb + (decode env.w).n := by
+  simp only [Plan.colPhase, colRed, Red.comp_N, Red.step, zeroRed, scRedC]; omega
+
+/-- **The compiled column phase runs `Plan.colPhase`** of the decoded plan: from the token `t3`
+the first batch leaves, with its state at its depth below `cap` (`encBT`, what `phase1_runs`
+ends in), `colFn` accepts exactly when the column phase does, and its output claim is
+`colOutAt t3 bt`. -/
+theorem col_runs (hW : WordsOk env.w) (seg : Nat → BitVec 64) (gen : F) (basis : Nat → F) (mbit : Nat → Bool)
+    (t3 : Tok env) (bt : BT F) (cap : Nat) (hcap : cap ≤ 2 ^ 40)
+    (hbt : encBT cap (decode env.w).d0 (decode env.w).n (2 * (decode env.w).G) (decode env.w).D0 (decode env.w).D0 t3 bt) :
+    RunsAt ((decode env.w).colPhase seg gen basis mbit) t3 bt (colFn env t3) (fun _ co => co = colOutAt env t3 bt) := by
+  obtain ⟨hS, hcapL, _, _, hleaf⟩ := hbt
+  have h : SS env ≤ t3.s.length := hS
+  simp only [Nat.sub_self, Nat.zero_mul, Nat.add_zero] at hcapL
+  have hL : t3.s.length < 2 ^ 40 := by omega
+  have hr1 : ∀ g, g < (decode env.w).G → ((bt.2.2 (2 * g)).1).take (decode env.w).n = r1G env t3 g := by
+    intro g hg
+    have hd : (decode env.w).d0 (2 * g) ≤ (decode env.w).D0 := le_maxDepth _ _ _ (by omega)
+    rw [(hleaf (2 * g) (by omega) hd).2, vec_add, List.take_left' (vec_length _ _ _)]
+    unfold r1G lpN SS
+    congr 1
+    omega
+  refine ⟨colFn_mono hW t3 h hL, fun hN => ?_⟩
+  rw [colPhase_N] at hN
+  have R : RunsAt ((decode env.w).colPhase seg gen basis mbit) t3 bt (colFn env t3)
+      (fun _ co => co = colOutAt env t3 bt) := by
+   unfold Plan.colPhase colRed
+   exact RunsAt.comp (RunsAt.comp (RunsAt.comp (RunsAt.comp
+    (step3_runs hW t3 h hL hN (colIn ((decode env.w).cols seg gen) (decode env.w).n (decode env.w).kbg
+      ((decode env.w).carry0 seg gen)) bt)
+    (fun b hb => by subst hb; exact zero_runs hW t3 h hL hN _ _ _)
+    (fun hok => by rwa [cT6_ok hW] at hok))
+    (fun b hb => by subst hb; exact step4_runs hW t3 h hL hN seg gen _ bt)
+    (fun hok => by rwa [cT8_ok hW t3 h hL] at hok))
+    (fun b hb => by subst hb; exact sc_runs hW t3 h hL hN _ _ _)
+    (fun hok => by rwa [cT10_ok hW t3 h hL hN] at hok))
+    (fun b hb => by subst hb; exact step5_runs hW t3 h hL hN seg gen _ bt hr1)
+    (fun hok => (step5_runs hW t3 h hL hN seg gen (fun _ => true) bt hr1).mono hok)
+  exact R.run (by rw [colPhase_N]; omega)
 
 end Dsig.Verifier.IntMulCColPhase
