@@ -22,16 +22,6 @@ them in Rust.
 one word of a selection. A gate with two children is built from the same
 rows.
 
-A registration with a Join key has two more descriptors. `joinGate`
-(`join_gate.wprg`) is the gate of the Join key: two children, each of kind
-0, 1 or 2, each child's digest selected among Base, Step and Join, and a new
-size that is the sum of the two children's sizes plus one
-(`joinGate_sound`). `treeStepGate` (`tree_gate.wprg`) is the gate of the
-Step key in that registration: one child of kind 0, 1 or 2 and its size
-plus one (`treeStepGate_sound`). Each child slot of both gates holds its
-two selector bits as words, 1 exactly at kind 1 and at kind 2, which is
-what the child's claim links its two selector coordinates to.
-
 A registration with a second Join key, the shared-opening Join, has four
 kinds of receipt: 0 a leaf, 1 a Step, 2 a Join over closed receipts and 3 a
 shared-opening Join. Its three gates select each child's digest among Base,
@@ -371,193 +361,14 @@ example : decodeWordCircuitWprg (encodeWordCircuitWprg stepGate) = .ok stepGate 
   unfold WordCircuit.FitsU32
   decide +kernel
 
-/-! ## The gate of a Join key -/
-
-/-- The digest a parent verifies a child of kind `k` under: the
-    registered Base digest at 0, the carried Step digest at 1 and the
-    carried Join digest at 2. -/
-def pick (k b s j : Word) : Word :=
-  if k = 0#64 then b else if k = 1#64 then s else j
-
-/-- One child slot: kind word `k`, its bits as sign words `s0` and `s1`
-    (with `h = k >>> 1`), the Base-or-Step choice `t` and the selected
-    digest `d`, seven words each, and the low bit `l = k ^^^ (h <<< 1)`.
-    `l` and `h` are the slot's two selector words: `l` is 1 exactly at kind
-    1 (Step) and `h` exactly at kind 2 (Join). Words 0..6 carry the Step
-    digest, 7..13 the Join digest and 14..20 the registered Base digest. -/
-def slotRows (k h s0 s1 t d l : Nat) : List WordAndRow :=
-  [WordAndRow.eqLin (WordLin.shift k (.srl 2)) WordLin.zero,
-   WordAndRow.eqLin (wd h) (WordLin.shift k (.srl 1)),
-   WordAndRow.eqLin (wd s0) (WordLin.shift k (.sll 63)),
-   WordAndRow.eqLin (wd s1) (WordLin.shift h (.sll 63)),
-   ⟨wd s0, wd s1, WordLin.zero⟩,
-   WordAndRow.eqLin (wd l) ((wd k).xor (WordLin.shift h (.sll 1)))] ++
-  (List.range 7).flatMap fun i => [muxRow s0 i (14 + i) (t + i), muxRow s1 (7 + i) (t + i) (d + i)]
-
-/-- Words 0..6 the carried Step digest, 7..13 the carried Join digest,
-    14..20 the registered Base digest (fixed by the key), 21 the left
-    child's kind and 22..26 its size, 27 the right child's kind and 28..32
-    its size, 33..39 and 40..46 the digests the two children are verified
-    under, 47..51 the new size. The rest are working words: 52 the
-    constant one; for the left slot 53 `h`, 54 and 55 the sign words, 59..65
-    the Base-or-Step choice and 94 `l`; for the right slot 56 `h`, 57 and 58
-    the sign words, 66..72 the choice and 95 `l`; per limb `i` of the sum,
-    73 + i the left size plus carry in, 78 + i and 83 + i the two partial
-    carries and 88 + i the carry out; 92 (the last carry out) and 93 are
-    fixed to zero. The selector words of the left child are 94 and 53, of
-    the right child 95 and 56. -/
-def joinGate : WordCircuit :=
-  { numWords := 96, inputWords := 33, outputOffset := 33, outputWords := 19,
-    andRows :=
-      [WordAndRow.eqLin (wd 52) (WordLin.const 1#64),
-       WordAndRow.eqLin (wd 93) WordLin.zero,
-       WordAndRow.eqLin (wd 92) WordLin.zero,
-       WordAndRow.eqLin (WordLin.shift 6 (.srl 16)) WordLin.zero,
-       WordAndRow.eqLin (WordLin.shift 13 (.srl 16)) WordLin.zero] ++
-      slotRows 21 53 54 55 59 33 94 ++ slotRows 27 56 57 58 66 40 95 ++
-      sumRows 22 28 47 52 73 78 83 88 93,
-    mulRows := [] }
-
-theorem eval_srl2 (v : Word) : (ShiftOp.srl 2).eval v = v >>> 2 := rfl
-
-private theorem kinds (k : Word) (top : k >>> 2 = 0#64)
-    (both : (k <<< 63) &&& ((k >>> 1) <<< 63) = 0#64) :
-    k = 0#64 ∨ k = 1#64 ∨ k = 2#64 := by
-  have q := congrArg BitVec.toNat top
-  rw [BitVec.toNat_ushiftRight, Nat.shiftRight_eq_div_pow] at q
-  change k.toNat / 4 = 0 at q
-  have small : k.toNat = 0 ∨ k.toNat = 1 ∨ k.toNat = 2 ∨ k.toNat = 3 := by omega
-  rcases small with z | o | t | th
-  · exact .inl (BitVec.eq_of_toNat_eq (by simpa using z))
-  · exact .inr (.inl (BitVec.eq_of_toNat_eq (by simpa using o)))
-  · exact .inr (.inr (BitVec.eq_of_toNat_eq (by simpa using t)))
-  · have e : k = 3#64 := BitVec.eq_of_toNat_eq (by simpa using th)
-    subst e
-    exact absurd both (by decide)
-
-theorem slotRows_sound {k h s0 s1 t d l : Nat} {w : Nat → Word}
-    (rows : ∀ r ∈ slotRows k h s0 s1 t d l, r.Sat w) :
-    (w k = 0#64 ∨ w k = 1#64 ∨ w k = 2#64) ∧
-    (∀ i, i < 7 → w (d + i) = pick (w k) (w (14 + i)) (w i) (w (7 + i))) ∧
-    w l = (if w k = 1#64 then 1#64 else 0#64) ∧
-    w h = (if w k = 2#64 then 1#64 else 0#64) := by
-  simp only [slotRows, List.cons_append, List.nil_append, List.forall_mem_cons,
-    List.forall_mem_flatMap, List.mem_range, WordAndRow.sat_eqLin_iff, wd,
-    WordLin.eval_word, WordLin.eval_zero, WordLin.eval_xor, WordLin.eval_shift, eval_srl1,
-    eval_srl2, eval_sll63, eval_sll] at rows
-  obtain ⟨top, hh, h0, h1, both, lo, mux⟩ := rows
-  have both' : (w k <<< 63) &&& ((w k >>> 1) <<< 63) = 0#64 := by
-    simpa [WordAndRow.Sat, wd, WordLin.eval_word, WordLin.eval_zero, h0, h1, hh] using both
-  have kind := kinds (w k) top both'
-  have sel : w l = (if w k = 1#64 then 1#64 else 0#64) ∧
-      w h = (if w k = 2#64 then 1#64 else 0#64) := by
-    rw [lo, hh]
-    rcases kind with e | e | e <;> rw [e] <;> decide
-  refine ⟨kind, fun i hi => ?_, sel⟩
-  have m := mux i hi
-  simp only [List.not_mem_nil, false_imp_iff, implies_true, and_true] at m
-  obtain ⟨first, second⟩ := m
-  rcases kind with z | o | two
-  · have a := muxRow_sound (bit := 0#64) (.inl rfl) (by rw [h0, z]) first
-    have b := muxRow_sound (bit := 0#64) (.inl rfl) (by rw [h1, hh, z]; decide) second
-    simp only [ite_true] at a b
-    simp [pick, z, b, a]
-  · have a := muxRow_sound (bit := 1#64) (.inr rfl) (by rw [h0, o]) first
-    have b := muxRow_sound (bit := 0#64) (.inl rfl) (by rw [h1, hh, o]; decide) second
-    simp only [ite_true, show (1#64 : Word) ≠ 0#64 by decide, ite_false] at a b
-    simp [pick, o, b, a]
-  · have a := muxRow_sound (bit := 0#64) (.inl rfl) (by rw [h0, two]; decide) first
-    have b := muxRow_sound (bit := 1#64) (.inr rfl) (by rw [h1, hh, two]; decide) second
-    simp only [ite_true, show (1#64 : Word) ≠ 0#64 by decide, ite_false] at a b
-    simp [pick, two, b]
-
-/-- **Every satisfying trace selects both children's keys by kind, adds
-    the two sizes and one exactly, and holds each child's two selector
-    bits.** No assumption is made about how the trace was produced. -/
-theorem joinGate_sound (w : Nat → Word) (h : joinGate.Sat w) :
-    (w 21 = 0#64 ∨ w 21 = 1#64 ∨ w 21 = 2#64) ∧
-    (w 27 = 0#64 ∨ w 27 = 1#64 ∨ w 27 = 2#64) ∧
-    (∀ i, i < 7 → w (33 + i) = pick (w 21) (w (14 + i)) (w i) (w (7 + i))) ∧
-    (∀ i, i < 7 → w (40 + i) = pick (w 27) (w (14 + i)) (w i) (w (7 + i))) ∧
-    value (fun i => w (47 + i.val)) =
-      value (fun i => w (22 + i.val)) + value (fun i => w (28 + i.val)) + 1 ∧
-    w 6 >>> 16 = 0#64 ∧ w 13 >>> 16 = 0#64 ∧
-    w 94 = (if w 21 = 1#64 then 1#64 else 0#64) ∧
-    w 53 = (if w 21 = 2#64 then 1#64 else 0#64) ∧
-    w 95 = (if w 27 = 1#64 then 1#64 else 0#64) ∧
-    w 56 = (if w 27 = 2#64 then 1#64 else 0#64) := by
-  have rows := h.1
-  simp only [joinGate, List.cons_append, List.nil_append, List.forall_mem_cons,
-    List.forall_mem_append, WordAndRow.sat_eqLin_iff, wd, WordLin.eval_word,
-    WordLin.eval_const, WordLin.eval_zero, WordLin.eval_shift, eval_srl16] at rows
-  obtain ⟨one, zero, last, hs, hj, ⟨left, right⟩, sum⟩ := rows
-  obtain ⟨kl, dl, lol, hil⟩ := slotRows_sound left
-  obtain ⟨kr, dr, lor, hir⟩ := slotRows_sound right
-  exact ⟨kl, kr, dl, dr, sumRows_sound sum one zero last, hs, hj, lol, hil, lor, hir⟩
-
-#assert_std_axioms slotRows_sound joinGate_sound
-
-/-- The emitted bytes of the gate decode back to it. -/
-example : decodeWordCircuitWprg (encodeWordCircuitWprg joinGate) = .ok joinGate := by
-  apply decodeWordCircuitWprg_encode
-  unfold WordCircuit.FitsU32
-  decide +kernel
-
-/-! ## The gate of a Step key in a registration with a Join key -/
-
-/-- The gate of a Step key in a registration that has a Join key: one
-    child of kind 0, 1 or 2. Words 0..6 the carried Step digest, 7..13 the
-    carried Join digest, 14..20 the registered Base digest (fixed by the
-    key), 21 the child's kind, 22..26 its size, 27..33 the digest the child
-    is verified under, 34..38 the new size. The rest are working words:
-    39 the constant one, which is also the kind the Step key publishes for
-    itself, 40 the kind shifted right by one, 41 and 42 the kind's two bits
-    as sign words, 43..49 the Base-or-Step choice, 50..54 the carries (54
-    fixed to zero), 55 the kind's low bit. The child's selector words are
-    55 (1 exactly at kind 1) and 40 (1 exactly at kind 2). -/
-def treeStepGate : WordCircuit :=
-  { numWords := 56, inputWords := 27, outputOffset := 27, outputWords := 12,
-    andRows :=
-      [WordAndRow.eqLin (wd 39) (WordLin.const 1#64),
-       WordAndRow.eqLin (wd 54) WordLin.zero,
-       WordAndRow.eqLin (WordLin.shift 6 (.srl 16)) WordLin.zero,
-       WordAndRow.eqLin (WordLin.shift 13 (.srl 16)) WordLin.zero] ++
-      slotRows 21 40 41 42 43 27 55 ++ incRows 22 39 34 50,
-    mulRows := [] }
-
-/-- **Every satisfying trace selects the child's key by kind among Base,
-    Step and Join, adds one to its size exactly, and holds the child's two
-    selector bits.** No assumption is made about how the trace was
-    produced. -/
-theorem treeStepGate_sound (w : Nat → Word) (h : treeStepGate.Sat w) :
-    (w 21 = 0#64 ∨ w 21 = 1#64 ∨ w 21 = 2#64) ∧
-    (∀ i, i < 7 → w (27 + i) = pick (w 21) (w (14 + i)) (w i) (w (7 + i))) ∧
-    value (fun i => w (34 + i.val)) = value (fun i => w (22 + i.val)) + 1 ∧
-    w 6 >>> 16 = 0#64 ∧ w 13 >>> 16 = 0#64 ∧
-    w 55 = (if w 21 = 1#64 then 1#64 else 0#64) ∧
-    w 40 = (if w 21 = 2#64 then 1#64 else 0#64) := by
-  have rows := h.1
-  simp only [treeStepGate, List.cons_append, List.nil_append, List.forall_mem_cons,
-    List.forall_mem_append, WordAndRow.sat_eqLin_iff, wd, WordLin.eval_word,
-    WordLin.eval_const, WordLin.eval_zero, WordLin.eval_shift, eval_srl16] at rows
-  obtain ⟨one, last, hs, hj, slot, inc⟩ := rows
-  obtain ⟨kind, sel, lo, hi⟩ := slotRows_sound slot
-  exact ⟨kind, sel, incRows_sound inc one last, hs, hj, lo, hi⟩
-
-#assert_std_axioms treeStepGate_sound
-
-/-- The emitted bytes of the gate decode back to it. -/
-example : decodeWordCircuitWprg (encodeWordCircuitWprg treeStepGate) = .ok treeStepGate := by
-  apply decodeWordCircuitWprg_encode
-  unfold WordCircuit.FitsU32
-  decide +kernel
-
 /-! ## The gates of a registration with two Join keys
 
 A registration with the shared-opening Join key has four kinds of receipt:
 0 a leaf, 1 a Step, 2 a Join over closed receipts and 3 a shared-opening
 Join. Every gate begins with the three carried digests and the registered
 Base digest: words 0..6 Step, 7..13 Join, 14..20 Shared, 21..27 Base. -/
+
+theorem eval_srl2 (v : Word) : (ShiftOp.srl 2).eval v = v >>> 2 := rfl
 
 /-- The digest a parent verifies a child of kind `k` under: the registered
     Base digest at 0 and the carried Step, Join and Shared digests at 1, 2

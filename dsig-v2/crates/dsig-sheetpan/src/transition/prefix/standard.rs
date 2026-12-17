@@ -168,8 +168,9 @@ fn compile(
     pins: &[u64],
     input: &Input,
     registration: bool,
+    size: cycle::Size,
 ) -> Result<Compiled, String> {
-    compile_mode(
+    compile_sized(
         &[Child {
             key: child,
             digest,
@@ -178,7 +179,17 @@ fn compile(
         }],
         registration,
         cycle::Phase::Plain,
+        size,
     )
+}
+
+// The keys of a cycle take their table from the registered programs.
+fn compile_mode(
+    children: &[Child<'_>],
+    registration: bool,
+    phase: cycle::Phase<'_>,
+) -> Result<Compiled, String> {
+    compile_sized(children, registration, phase, cycle::Size::Compact)
 }
 
 // What the prefix verifier of one child leaves for its opening and for
@@ -199,11 +210,16 @@ struct Verified<'a> {
 /// application of a registered program with the line folds. The
 /// children's transcripts share the Keccak segment: the first child's
 /// stream, then for each further child a new duplex with its stream, then
-/// the folds. Every child has the same parameters.
-fn compile_mode(
+/// the folds. Every child has the same parameters. `size` is the table of
+/// a key outside a cycle: 27 variables, or 28 in the shape of a tree's
+/// children (16,384 Keccak rows and the two-block codeword arena, of
+/// which it fills one block), so that the leaf of a tree verifies it as
+/// it would any child.
+fn compile_sized(
     children: &[Child<'_>],
     registration: bool,
     phase: cycle::Phase<'_>,
+    size: cycle::Size,
 ) -> Result<Compiled, String> {
     let first = children.first().ok_or("a verifier needs a child")?;
     let pcs = &first.key.pcs;
@@ -212,7 +228,12 @@ fn compile_mode(
         cycle::Phase::Node(job) => Some(job),
         _ => None,
     };
-    if (children.len() > 1 && node.is_none_or(|job| job.gate() != cycle_key::Gate::Join))
+    // Two children are verified by the two keys of a tree whose gates
+    // have two child slots.
+    let pair = |job: cycle::Job<'_>| {
+        matches!(job.gate(), cycle_key::Gate::Join | cycle_key::Gate::Shared)
+    };
+    if (children.len() > 1 && !node.is_some_and(pair))
         || children
             .iter()
             .any(|c| c.key.pcs != *pcs || c.pins.len() != first.pins.len())
@@ -226,7 +247,16 @@ fn compile_mode(
         cycle_layout(programs, pcs.bit_vars)?
     } else {
         let header = packed_header(first.key, &first.digest, first.pins).1.len();
-        let mut segments = successor::segments(13, 25);
+        let wide = size == cycle::Size::Wide;
+        let mut segments = successor::segments(13, if wide { 26 } else { 25 });
+        if wide {
+            for (name, width) in &mut segments {
+                if matches!(*name, "tuples" | "reads") {
+                    *width += 1;
+                }
+            }
+            segments.push((successor::COEFFS, 20));
+        }
         segments.extend([
             ("kg", SEGMENT_VARS),
             (
@@ -246,7 +276,15 @@ fn compile_mode(
                     .ilog2() as usize,
             ),
         ]);
-        Layout::new(&segments).map_err(reason)?
+        let mut layout = Layout::new(&segments).map_err(reason)?;
+        if wide && layout.bit_vars() < 28 {
+            segments.push(("spare", 27));
+            layout = Layout::new(&segments).map_err(reason)?;
+        }
+        if layout.bit_vars() != if wide { 28 } else { 27 } {
+            return Err("projected verifier segments exceed the table".into());
+        }
+        layout
     };
     let mut words = vec![0; layout.words()];
     let mut spec = opening::empty();
@@ -258,6 +296,7 @@ fn compile_mode(
             &job.base,
             &job.step,
             &job.join,
+            &job.shared,
             job.children,
             &mut words,
             &mut spec,
@@ -672,7 +711,7 @@ fn cycle_layout(programs: cycle::Programs<'_>, vars: usize) -> Result<Layout, St
             }
         }
     }
-    let counter = form.gate(1).vars();
+    let counter = form.step().vars();
     segments.extend([
         ("kg", SEGMENT_VARS),
         ("ss", ss),
@@ -728,22 +767,34 @@ pub struct ProjectedVerifier<'g, 'a> {
     key: Key,
     query: Query,
     digest: [u8; 50],
+    size: cycle::Size,
 }
 impl<'a> Graph<'a> {
     /// Register the whole proof-dependent verifier, before seeing a child.
     pub fn register_projected(&self) -> Result<ProjectedVerifier<'_, 'a>, StepError> {
+        self.register_projected_sized(cycle::Size::Compact)
+    }
+
+    /// [`Self::register_projected`] over a table of the given size. The
+    /// wide key is the anchor a tree registration starts from: it has the
+    /// table of that tree's keys.
+    pub fn register_projected_sized(
+        &self,
+        size: cycle::Size,
+    ) -> Result<ProjectedVerifier<'_, 'a>, StepError> {
         let child = self.register_folded()?;
         let blank = vec![[0; 4]; self.nodes.len()];
         let pins = child.values(&blank)?;
         let dummy = Input::dummy(&child.key).map_err(StepError::Verifier)?;
         let digest = child.key.spec.spec_digest();
         let compiled =
-            compile(&child.key, digest, &pins, &dummy, true).map_err(StepError::Verifier)?;
+            compile(&child.key, digest, &pins, &dummy, true, size).map_err(StepError::Verifier)?;
         Ok(ProjectedVerifier {
             child,
             key: compiled.assembly.key,
             query: compiled.query,
             digest,
+            size,
         })
     }
 }
@@ -763,6 +814,7 @@ impl ProjectedVerifier<'_, '_> {
             &self.child.values(&outputs)?,
             &input,
             false,
+            self.size,
         )
         .map_err(StepError::Prover)?;
         if !self.key.same_registration(&compiled.assembly.key) || compiled.query != self.query {
