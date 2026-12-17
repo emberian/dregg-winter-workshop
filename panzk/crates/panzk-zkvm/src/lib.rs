@@ -82,6 +82,8 @@ pub mod transparent_child;
 #[cfg(feature = "cap-fold")]
 pub mod uniform_blind_vc;
 pub mod wire;
+#[cfg(feature = "full")]
+pub mod witnessed_call;
 pub mod witnessed_text;
 pub mod word_ivc;
 pub mod zkhol;

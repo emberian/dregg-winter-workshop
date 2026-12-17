@@ -1,0 +1,143 @@
+//! One direction of a witnessed call's TLS 1.3 records, opened inside a hiding `sem_vm` proof by
+//! the Lean book `witnessed_records.sembook` (`PanZk.WitnessedCall.RecordBook`).
+//!
+//! The session here is built in the test from the reference cipher: a `NewSessionTicket`,
+//! application data cut at record boundaries that fall inside 16-byte stream cells, a record with
+//! zero padding after its content type, a `KeyUpdate`, more data under the next secret, and the
+//! peer's `close_notify`. The proof's statement is checked against the records' chain digest and
+//! the secret's commitment, as a verifier holding the records and the notary's statement would.
+
+use std::time::Instant;
+
+use dsig_binfield::BinZkProfile;
+use panzk_zktls::aead::chacha20_poly1305_encrypt;
+use panzk_zktls::key_schedule::{hkdf_expand_label, record_nonce, traffic_key_and_iv};
+use panzk_zktls::pqtlsn_receipt::open_stream;
+use panzk_zkvm::sem_vm::{SemHidingPolicy, SemOutcome, SemProveOptions};
+use panzk_zkvm::witnessed_call::{Direction, check_statement, execute_direction, records_program, secret_commitment};
+
+const PROFILE: BinZkProfile = BinZkProfile::Standard128;
+
+struct Sealer {
+    secret: [u8; 32],
+    key: [u8; 32],
+    iv: [u8; 12],
+    seq: u64,
+}
+
+impl Sealer {
+    fn new(secret: [u8; 32]) -> Self {
+        let (key, iv) = traffic_key_and_iv(&secret);
+        Sealer { secret, key, iv, seq: 0 }
+    }
+
+    /// A protected record of `content` with content type `typ` and `pad` zero bytes after it.
+    fn seal(&mut self, content: &[u8], typ: u8, pad: usize) -> Vec<u8> {
+        let mut inner = content.to_vec();
+        inner.push(typ);
+        inner.resize(inner.len() + pad, 0);
+        let len = (inner.len() + 16) as u16;
+        let hdr = [0x17, 0x03, 0x03, (len >> 8) as u8, len as u8];
+        let (ct, tag) = chacha20_poly1305_encrypt(&self.key, &record_nonce(&self.iv, self.seq), &hdr, &inner);
+        self.seq += 1;
+        [&hdr[..], &ct, &tag].concat()
+    }
+
+    fn key_update(&mut self) -> Vec<u8> {
+        let rec = self.seal(&[24, 0, 0, 1, 0], 22, 0);
+        self.secret = hkdf_expand_label(&self.secret, b"traffic upd", b"", 32);
+        (self.key, self.iv) = traffic_key_and_iv(&self.secret);
+        self.seq = 0;
+        rec
+    }
+}
+
+/// A server's response direction: ticket, event-stream data in uneven records, a key update,
+/// more data, `close_notify`.
+fn session() -> ([u8; 32], Vec<Vec<u8>>, Vec<u8>) {
+    let secret: [u8; 32] = core::array::from_fn(|i| (7 * i + 3) as u8);
+    let mut s = Sealer::new(secret);
+    let body = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n\
+        5a\r\nevent: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"model\":\"m\"}}\n\n\r\n\
+        44\r\nevent: content_block_delta\ndata: {\"delta\":{\"text\":\"\\u00e9t\\u00e9\"}}\n\n\r\n0\r\n\r\n";
+    let mut ticket = vec![4u8, 0, 0, 12];
+    ticket.extend_from_slice(&[0x42; 12]);
+    let mut records = vec![s.seal(&ticket, 22, 0)];
+    let cuts = [37, 1, 64, 0, 99];
+    let mut at = 0;
+    for (i, &n) in cuts.iter().enumerate() {
+        records.push(s.seal(&body[at..at + n], 23, if i == 2 { 9 } else { 0 }));
+        at += n;
+        if i == 3 {
+            records.push(s.key_update());
+        }
+    }
+    records.push(s.seal(&body[at..], 23, 0));
+    records.push(s.seal(&[1, 0], 21, 0));
+    (secret, records, body.to_vec())
+}
+
+#[test]
+fn one_direction_opens_in_a_hiding_proof_and_verifies() {
+    let prog = records_program().unwrap();
+    let (secret, records, body) = session();
+    let opened = open_stream(&secret, &records).unwrap();
+    assert_eq!(opened.plaintext, body);
+    assert!(opened.close_notify);
+
+    let t = Instant::now();
+    let run = execute_direction(&prog, Direction::Response, &secret, &records).unwrap();
+    let exec_time = t.elapsed();
+    assert_eq!(run.execution.statement.outcome, SemOutcome::Ok);
+    assert_eq!(run.stream, body);
+    let commitment = secret_commitment(Direction::Response, &secret);
+    check_statement(&run.execution.statement, Direction::Response, &commitment, &records).unwrap();
+    println!(
+        "records {}, ciphertext bytes {}, lanes per region {:?}, native run {exec_time:?}",
+        records.len(),
+        records.iter().map(|r| r.len() - 21).sum::<usize>(),
+        run.execution.activation_counts
+    );
+
+    let t = Instant::now();
+    let proof = prog
+        .prove(&run.execution, &SemProveOptions::with_fixed_seed_for_testing(SemHidingPolicy::new(PROFILE), [0x5e; 32]))
+        .unwrap();
+    let prove_time = t.elapsed();
+    let bytes = proof.to_bytes();
+    let t = Instant::now();
+    prog.verify(&run.execution.statement, &proof, &SemHidingPolicy::new(PROFILE)).unwrap();
+    println!("hiding proof {} B, prove {prove_time:?}, verify {:?}", bytes.len(), t.elapsed());
+}
+
+#[test]
+fn a_statement_for_other_records_or_another_secret_is_not_this_proofs() {
+    let prog = records_program().unwrap();
+    let (secret, records, _) = session();
+    let run = execute_direction(&prog, Direction::Response, &secret, &records).unwrap();
+    let stmt = &run.execution.statement;
+    let commitment = secret_commitment(Direction::Response, &secret);
+    check_statement(stmt, Direction::Response, &commitment, &records).unwrap();
+
+    // One ciphertext byte of one record changed: a different chain digest.
+    let mut other = records.clone();
+    other[3][9] ^= 1;
+    assert!(check_statement(stmt, Direction::Response, &commitment, &other).is_err());
+    // Another secret's commitment, and the request direction's prefix.
+    let mut s2 = secret;
+    s2[0] ^= 1;
+    assert!(check_statement(stmt, Direction::Response, &secret_commitment(Direction::Response, &s2), &records).is_err());
+    assert!(check_statement(stmt, Direction::Response, &secret_commitment(Direction::Request, &secret), &records).is_err());
+
+    // The book itself refuses records that do not open under the secret: the run traps.
+    let bad = execute_direction(&prog, Direction::Response, &s2, &records);
+    assert!(bad.is_err() || bad.unwrap().execution.statement.outcome != SemOutcome::Ok);
+
+    // A proof does not verify against a statement whose settled root names other records.
+    let proof = prog
+        .prove(&run.execution, &SemProveOptions::with_fixed_seed_for_testing(SemHidingPolicy::new(PROFILE), [0x5f; 32]))
+        .unwrap();
+    let mut moved = stmt.clone();
+    moved.settled_root[2] ^= 1 << 9;
+    assert!(prog.verify(&moved, &proof, &SemHidingPolicy::new(PROFILE)).is_err());
+}

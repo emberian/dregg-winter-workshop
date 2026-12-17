@@ -25,6 +25,7 @@ import PanZk.Zkvm.EqSatAndCfgBooks
 import PanZk.Zkvm.DagPcdAndMegacircuit
 import PanZk.Zkvm.FixedPointSemVmVerifier
 import PanZk.Zkvm.GigacircuitSparseRam
+import PanZk.WitnessedCall.RecordBook
 
 open PanZk.Pancake PanZk.Compile PanZk.Zkvm PanZk.Zkvm.BinaryCircuit PanZk.Zkvm.WordCompile
 open PanZk.Zkvm.ProgramBundle PanZk.Zkvm.ProgramSexp
@@ -77,6 +78,9 @@ open Dsig.Compiler.RegionDescriptor
   `turboshake12_64b`, `entry_{retword,arenahash}_{plain,oblivious}`) and all 7
   `SemVm` region-book `.sembook` artifacts (`PanZk.Zkvm.SemVmRegionsEmit`) into `OUT_DIR`, and
   `chacha20_block.sembook` (`PanZk.Zkvm.SemVmChaCha.chachaBook`, a region hosting the ChaCha20 block).
+* `panzk-zkvm-emit witnessed-call-artifacts OUT_DIR`:
+  write `witnessed_records.sembook` (`PanZk.WitnessedCall.RecordBook.recordBook`: one direction of a
+  witnessed call's TLS 1.3 records opened under a hidden traffic secret) into `OUT_DIR`.
 * `panzk-zkvm-emit sem-vm-state-artifacts OUT_DIR`:
   write `tab_turn.semstate` (`PanZk.Zkvm.SemVmTabTurn.tabTurnStateBook`: the tab escrow turn as an
   `SVS1` state book with its two state entries) and `state_book_digests.txt` into `OUT_DIR`.
@@ -251,6 +255,9 @@ def main (args : List String) : IO UInt32 := do
     PanZk.Zkvm.SemVmChaCha.emitChaChaBook outDir
     PanZk.Zkvm.SemVmBookDigest.emitBookDigests outDir
       (PanZk.Zkvm.SemVmRegionsEmit.allSemBookArtifacts ++ [("chacha20_block.sembook", PanZk.Zkvm.SemVmChaCha.chachaBook)])
+    return 0
+  | ["witnessed-call-artifacts", outDir] =>
+    PanZk.WitnessedCall.RecordBook.emitRecordBook outDir
     return 0
   | ["sem-vm-state-artifacts", outDir] =>
     PanZk.Zkvm.SemVmTabTurn.emitTabTurn outDir
