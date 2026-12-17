@@ -5,16 +5,20 @@ import SolanaLift.Compile.BushelExp
 
 `cellFun_run`: on a memory whose argument and cell slots hold the words of a call, the
 `LcnfFun` that `cellFun` writes for a `BushelProg` aborts with the code of the first check of
-the call that fails, and otherwise returns `0` with the cells `BushelProg.run` commits at the
-cell addresses, or aborts with `rejectCode` when the program rejects. The memories it passes
-through are those `Frame` describes. `Kit.Class.cellFun_step` carries it to every class of the
-kit: the cells are the class's state after its step and the step's results.
+`pre` that fails; otherwise, when the program accepts, it leaves the cells `BushelProg.run`
+commits at the cell addresses and then aborts with the code of the first check of `post` that
+fails on that memory or returns `0`, and when the program rejects it aborts with `rejectCode`.
+The memories it passes through are those `Frame` describes. `Kit.Class.cellFun_step` carries it
+to every class of the kit: the cells are the class's state after its step and the step's
+results.
 
-The proof follows the translation: `trBody_run` for bodies (join points for `ite`, a loop of
-`forIter`'s iterations for `forRange`), `trProg_run` for programs, then the checks (`trPre_run`)
-and the zeroing of the result cells (`fill_run`). Bodies and programs are stated for every
-environment of `evalLcnf` that binds the input address, the scratch address and the memory
-(`EnvOK`), with the continuation of a body given by what it does from any such environment.
+The proof follows the translation: the checks (`trChk_run`, `trChks_run`, `trPre_run`, a join
+point for a group that a zero word skips), `trBody_run` for bodies (join points for `ite`, a
+loop of `forIter`'s iterations for `forRange`), `trProg_run` for programs whose `accept` is any
+code with a stated outcome, `withExit_run` for the exit through the checks `post`, and the
+zeroing of the result cells (`fill_run`). Bodies and programs are stated for every environment
+of `evalLcnf` that binds the base register, the scratch address and the memory (`EnvOK`), with
+the continuation given by what it does from any such environment.
 -/
 
 namespace SolanaLift.Compile.Bushel
@@ -152,6 +156,214 @@ theorem step_assert (a b : LcnfArg) (va vb c : UInt64) (k : LcnfCode) (m : Guest
 
 end Steps
 
+/-! ## The checks -/
+
+/-- What the code of the checks needs of the environment: the base register and the memory. -/
+def PreEnv (L : Layout) (inp : UInt64) (env : LcnfEnv) (mem : GuestMem) : Prop :=
+  env vBase = some (.u64 (inp + UInt64.ofNat L.mid)) ∧ env vTok = some (.memTok mem)
+
+/-- After a load into temporary `r`. -/
+theorem PreEnv.load {L : Layout} {inp : UInt64} {env : LcnfEnv} {mem : GuestMem}
+    (h : PreEnv L inp env mem) (r : Nat) (x : UInt64) :
+    PreEnv L inp ((env.set (vTmp r) (.u64 x)).set vTok (.memTok mem)) mem :=
+  ⟨by rw [LcnfEnv.set_ne _ _ _ _ (by simp [vBase, vTok]),
+      LcnfEnv.set_ne _ _ _ _ (by simp only [vBase, vTmp]; omega)]; exact h.1,
+   LcnfEnv.set_self _ _ _⟩
+
+/-- An environment with the base register, after the memory token is bound. -/
+theorem PreEnv.tok {L : Layout} {inp : UInt64} {env : LcnfEnv} {m : GuestMem}
+    (h : env vBase = some (.u64 (inp + UInt64.ofNat L.mid))) :
+    PreEnv L inp (env.set vTok (.memTok m)) m :=
+  ⟨by rw [LcnfEnv.set_ne _ _ _ _ (by simp [vBase, vTok])]; exact h, LcnfEnv.set_self _ _ _⟩
+
+/-- The outcome of checks whose first failure is `o`, in memory `m`, before a continuation whose
+    outcome is `P`. -/
+def failOr (o : Option UInt64) (m : GuestMem) (P : LcnfOutcome) : LcnfOutcome :=
+  match o with
+  | some c => .abort c m
+  | none => P
+
+theorem failOr_ne (o : Option UInt64) (m : GuestMem) (P : LcnfOutcome) (h : P ≠ .outOfFuel) :
+    failOr o m P ≠ .outOfFuel := by
+  cases o
+  · exact h
+  · simp [failOr]
+
+theorem failOr_preFail_cons (m : GuestMem) (inp : UInt64) (q : Pre) (ps : List Pre)
+    (P : LcnfOutcome) :
+    failOr (preFail m inp (q :: ps)) m P =
+      failOr (q.fail m inp) m (failOr (preFail m inp ps) m P) := by
+  simp only [preFail]
+  cases q.fail m inp <;> rfl
+
+/-- Steps of the code of a comparison. -/
+def chkFuel : Chk → Nat
+  | .is .. => 2
+  | .same .. => 3
+
+def chksFuel : List Chk → Nat
+  | [] => 0
+  | c :: cs => chkFuel c + chksFuel cs
+
+/-- Steps that suffice for the code of the checks. -/
+def preFuel : List Pre → Nat
+  | [] => 0
+  | .chk c :: ps => chkFuel c + preFuel ps
+  | .unlessZero _ cs :: ps => chksFuel cs + 4 + preFuel ps
+
+/-- **The code of a comparison** continues when it holds and aborts with its code otherwise, the
+    memory unchanged. -/
+theorem trChk_run (L : Layout) (inp : UInt64) (mem : GuestMem) (c : Chk) (hfit : c.fits L)
+    (hmap : (c.holds? mem inp).isSome) (env : LcnfEnv) (hE : PreEnv L inp env mem) :
+    ∃ env', PreEnv L inp env' mem ∧ ∀ k f jps,
+      evalLcnf (f + chkFuel c) env jps (trChk L c k) =
+        if c.holds? mem inp = some true then evalLcnf f env' jps k else .abort c.code mem := by
+  cases c with
+  | is w off v code =>
+    obtain ⟨x, hx⟩ : ∃ x, mem.load w (inp + UInt64.ofNat off) = some x := by
+      simp only [Chk.holds?] at hmap
+      cases h : mem.load w (inp + UInt64.ofNat off) with
+      | none => rw [h] at hmap; cases hmap
+      | some x => exact ⟨x, rfl⟩
+    have hx' : mem.load w (effMemAddr (inp + UInt64.ofNat L.mid) (L.rel off)) = some x := by
+      rw [effMemAddr_rel L inp off hfit]; exact hx
+    have hE1 := hE.load 0 x
+    refine ⟨_, hE1, fun k f jps => ?_⟩
+    have hx1 : ((env.set (vTmp 0) (.u64 x)).set vTok (.memTok mem)) (vTmp 0) = some (.u64 x) := by
+      rw [LcnfEnv.set_ne _ _ _ _ (by simp only [vTok, vTmp]; omega), LcnfEnv.set_self]
+    show evalLcnf (f + 1 + 1) env jps (trChk L (.is w off v code) k) = _
+    simp only [trChk, tmp]
+    rw [step_loadW (f + 1) env jps 0 vBase w _ _ _ x mem hE.1 hE.2 hx',
+      step_assert f _ jps _ _ x v code _ mem (evalArgU64_var _ hx1) (evalArgU64_lit _ _) hE1.2]
+    simp only [Chk.holds?, hx, Option.map_some, Chk.code]
+    by_cases hxv : x = v <;> simp [hxv]
+  | same o₁ o₂ code =>
+    obtain ⟨x, y, hx, hy⟩ : ∃ x y, mem.load .b8 (inp + UInt64.ofNat o₁) = some x ∧
+        mem.load .b8 (inp + UInt64.ofNat o₂) = some y := by
+      simp only [Chk.holds?] at hmap
+      cases h1 : mem.load .b8 (inp + UInt64.ofNat o₁) with
+      | none => rw [h1] at hmap; cases hmap
+      | some x =>
+        cases h2 : mem.load .b8 (inp + UInt64.ofNat o₂) with
+        | none => rw [h1, h2] at hmap; cases hmap
+        | some y => exact ⟨x, y, rfl, rfl⟩
+    have hx' : mem.load .b8 (effMemAddr (inp + UInt64.ofNat L.mid) (L.rel o₁)) = some x := by
+      rw [effMemAddr_rel L inp o₁ hfit.1]; exact hx
+    have hy' : mem.load .b8 (effMemAddr (inp + UInt64.ofNat L.mid) (L.rel o₂)) = some y := by
+      rw [effMemAddr_rel L inp o₂ hfit.2]; exact hy
+    have hE1 := hE.load 0 x
+    have hE2 := hE1.load 1 y
+    refine ⟨_, hE2, fun k f jps => ?_⟩
+    have hx2 : ((((env.set (vTmp 0) (.u64 x)).set vTok (.memTok mem)).set (vTmp 1) (.u64 y)).set
+        vTok (.memTok mem)) (vTmp 0) = some (.u64 x) := by
+      rw [LcnfEnv.set_ne _ _ _ _ (by simp only [vTok, vTmp]; omega),
+        LcnfEnv.set_ne _ _ _ _ (by simp only [vTmp]; omega),
+        LcnfEnv.set_ne _ _ _ _ (by simp only [vTok, vTmp]; omega), LcnfEnv.set_self]
+    have hy2 : ((((env.set (vTmp 0) (.u64 x)).set vTok (.memTok mem)).set (vTmp 1) (.u64 y)).set
+        vTok (.memTok mem)) (vTmp 1) = some (.u64 y) := by
+      rw [LcnfEnv.set_ne _ _ _ _ (by simp only [vTok, vTmp]; omega), LcnfEnv.set_self]
+    show evalLcnf (f + 1 + 1 + 1) env jps (trChk L (.same o₁ o₂ code) k) = _
+    simp only [trChk, tmp]
+    rw [step_loadW (f + 1 + 1) env jps 0 vBase .b8 _ _ _ x mem hE.1 hE.2 hx',
+      step_loadW (f + 1) _ jps 1 vBase .b8 _ _ _ y mem hE1.1 hE1.2 hy',
+      step_assert f _ jps _ _ x y code _ mem (evalArgU64_var _ hx2) (evalArgU64_var _ hy2) hE2.2]
+    simp only [Chk.holds?, hx, hy, Chk.code]
+    by_cases hxy : x = y <;> simp [hxy]
+
+/-- **The code of a list of comparisons**: it aborts with the code of the first that does not
+    hold, or continues with `k`, whose outcome from any environment with the base register and
+    the memory is `P`. -/
+theorem trChks_run (L : Layout) (inp : UInt64) (mem : GuestMem) (k : LcnfCode) (jps : LcnfJpEnv)
+    (P : LcnfOutcome) (f : Nat) (hP : P ≠ .outOfFuel)
+    (hK : ∀ env', PreEnv L inp env' mem → evalLcnf f env' jps k = P) :
+    ∀ (cs : List Chk), (∀ c ∈ cs, c.fits L) → (∀ c ∈ cs, (c.holds? mem inp).isSome) →
+    ∀ env, PreEnv L inp env mem → ∀ f', f + chksFuel cs ≤ f' →
+      evalLcnf f' env jps (trChks L cs k) = failOr (chkFail mem inp cs) mem P
+  | [], _, _, env, hE, f', hf' =>
+    evalLcnf_fuel_mono (hK env hE) hP (by simp only [chksFuel] at hf'; omega)
+  | c :: cs, hfit, hmap, env, hE, f', hf' => by
+    obtain ⟨env1, hE1, hrun⟩ := trChk_run L inp mem c (hfit c List.mem_cons_self)
+      (hmap c List.mem_cons_self) env hE
+    obtain ⟨g, rfl⟩ : ∃ g, f' = g + chkFuel c := ⟨f' - chkFuel c, by
+      simp only [chksFuel] at hf'; omega⟩
+    simp only [trChks]
+    rw [hrun]
+    simp only [chkFail]
+    by_cases h : c.holds? mem inp = some true
+    · rw [ite_eq_left h, ite_eq_left h]
+      exact trChks_run L inp mem k jps P f hP hK cs
+        (fun c' h' => hfit c' (List.mem_cons_of_mem _ h'))
+        (fun c' h' => hmap c' (List.mem_cons_of_mem _ h')) env1 hE1 g
+        (by simp only [chksFuel] at hf'; omega)
+    · rw [ite_eq_right h, ite_eq_right h]; rfl
+
+/-- **The code of the checks**: it aborts with the code of the first check that fails and the
+    memory it was given, or continues with `k`, whose outcome from any environment with the base
+    register and the memory is `P`. A group that a zero word skips is a join point whose body is
+    the rest of the checks and `k`. -/
+theorem trPre_run (L : Layout) (inp : UInt64) (mem : GuestMem) (k : LcnfCode) (jps : LcnfJpEnv)
+    (P : LcnfOutcome) (f : Nat) (hP : P ≠ .outOfFuel)
+    (hK : ∀ env', PreEnv L inp env' mem → evalLcnf f env' jps k = P) :
+    ∀ (pre : List Pre), (∀ q ∈ pre, q.fits L) → (∀ q ∈ pre, q.mapped mem inp) →
+    ∀ env, PreEnv L inp env mem → ∀ f', f + preFuel pre ≤ f' →
+      evalLcnf f' env jps (trPre L pre k) = failOr (preFail mem inp pre) mem P
+  | [], _, _, env, hE, f', hf' =>
+    evalLcnf_fuel_mono (hK env hE) hP (by simp only [preFuel] at hf'; omega)
+  | .chk c :: ps, hfit, hmap, env, hE, f', hf' => by
+    have IH := trPre_run L inp mem k jps P f hP hK ps
+      (fun q h' => hfit q (List.mem_cons_of_mem _ h'))
+      (fun q h' => hmap q (List.mem_cons_of_mem _ h'))
+    obtain ⟨env1, hE1, hrun⟩ := trChk_run L inp mem c (hfit _ List.mem_cons_self)
+      (hmap _ List.mem_cons_self) env hE
+    obtain ⟨g, rfl⟩ : ∃ g, f' = g + chkFuel c := ⟨f' - chkFuel c, by
+      simp only [preFuel] at hf'; omega⟩
+    simp only [trPre]
+    rw [hrun, failOr_preFail_cons]
+    by_cases h : c.holds? mem inp = some true
+    · have hq : Pre.fail mem inp (.chk c) = none := by simp [Pre.fail, chkFail, h]
+      rw [hq, ite_eq_left h]
+      exact IH env1 hE1 g (by simp only [preFuel] at hf'; omega)
+    · have hq : Pre.fail mem inp (.chk c) = some c.code := by simp [Pre.fail, chkFail, h]
+      rw [hq, ite_eq_right h]; rfl
+  | .unlessZero off cs :: ps, hfit, hmap, env, hE, f', hf' => by
+    have IH := trPre_run L inp mem k jps P f hP hK ps
+      (fun q h' => hfit q (List.mem_cons_of_mem _ h'))
+      (fun q h' => hmap q (List.mem_cons_of_mem _ h'))
+    obtain ⟨hr, hcf⟩ := hfit _ List.mem_cons_self
+    obtain ⟨hm0, hcm⟩ := hmap _ List.mem_cons_self
+    obtain ⟨x, hx⟩ : ∃ x, mem.load .b8 (inp + UInt64.ofNat off) = some x :=
+      Option.isSome_iff_exists.mp hm0
+    have hx' : mem.load .b8 (effMemAddr (inp + UInt64.ofNat L.mid) (L.rel off)) = some x := by
+      rw [effMemAddr_rel L inp off hr]; exact hx
+    have hE1 := hE.load 0 x
+    have hx1 : ((env.set (vTmp 0) (.u64 x)).set vTok (.memTok mem)) (vTmp 0) = some (.u64 x) := by
+      rw [LcnfEnv.set_ne _ _ _ _ (by simp only [vTok, vTmp]; omega), LcnfEnv.set_self]
+    have hJ : ∀ env', PreEnv L inp env' mem → ∀ h, f + preFuel ps + 1 ≤ h →
+        evalLcnf h env' (⟨preJp, [tokP], env, trPre L ps k, false⟩ :: jps) (.jmp preJp [tok]) =
+          failOr (preFail mem inp ps) mem P := by
+      intro env' hE' h hh
+      obtain ⟨h0, rfl⟩ : ∃ h0, h = h0 + 1 := ⟨h - 1, by omega⟩
+      rw [step_jmp_tok h0 env' jps preJp env _ mem hE'.2]
+      exact IH _ (PreEnv.tok hE.1) h0 (by omega)
+    obtain ⟨g, rfl⟩ : ∃ g, f' = g + 1 + 1 + 1 := ⟨f' - 3, by simp only [preFuel] at hf'; omega⟩
+    simp only [trPre]
+    rw [step_jpDecl, step_loadW (g + 1) env _ 0 vBase .b8 _ _ _ x mem hE.1 hE.2 hx',
+      step_if g _ _ .eq (tmp 0) (.litU64 0) x 0 _ _ (evalArgU64_var _ hx1) (evalArgU64_lit _ _),
+      failOr_preFail_cons]
+    by_cases h0 : x = 0
+    · subst h0
+      have hq : Pre.fail mem inp (.unlessZero off cs) = none := by simp [Pre.fail, hx]
+      have hj : evalJcc64 .eq (0 : UInt64) 0 = true := by simp [evalJcc64]
+      rw [hq, hj, ite_eq_left rfl]
+      exact hJ _ hE1 g (by simp only [preFuel] at hf'; omega)
+    · have hq : Pre.fail mem inp (.unlessZero off cs) = chkFail mem inp cs := by
+        simp [Pre.fail, hx, h0]
+      have hj : evalJcc64 .eq x 0 = false := by simp [evalJcc64, h0]
+      rw [hq, hj, ite_eq_right (by simp)]
+      exact trChks_run L inp mem _ _ _ (f + preFuel ps + 1) (failOr_ne _ _ _ hP)
+        (fun env' hE' => hJ env' hE' _ (Nat.le_refl _)) cs hcf hcm _ hE1 g
+        (by simp only [preFuel] at hf'; omega)
+
 /-! ## Writing a slot -/
 
 section Run
@@ -169,17 +381,19 @@ theorem storeSlot_eval (mem : GuestMem) (hR : R mem) (v : Nat) (hv : v < n)
       ∀ env y K f jps, EnvOK L inp env mem → evalArgU64 env y = some w →
         evalLcnf (f + 1) env jps (storeSlot sg L v y K) =
           evalLcnf f (env.set vTok (.memTok mem')) jps K := by
-  obtain ⟨b, off, hloc⟩ := loc_at_exists sg L v hvf
   obtain ⟨a, ha⟩ : ∃ a, slotAddr sg L inp v = some a := by
-    simp only [slotAddr, hloc]; exact ⟨_, rfl⟩
+    cases h : loc sg L v with
+    | zero => exact absurd ((loc_zero_iff sg L v).mp h) hvf
+    | input off => exact ⟨inp + UInt64.ofNat off, by simp only [slotAddr, h]⟩
+    | scratch off => exact ⟨L.scratch + UInt64.ofNat off, by simp only [slotAddr, h]⟩
   obtain ⟨mem', hst, hR', hld, hoth⟩ := fr.write mem hR v a w hv hva ha
   refine ⟨mem', hR', fun a' ha' => ?_, hoth, ?_⟩
   · rw [ha] at ha'; cases ha'; exact hld
   · intro env y K f jps hE hy
-    obtain ⟨base, hb, haddr⟩ := slot_base sg L inp env n v hfit hv hE.1 b off hloc
+    obtain ⟨b, o, base, hb, haddr, -, hstore⟩ := slot_base sg L inp env n v hfit hv hE.1 hvf
     rw [ha] at haddr
     cases haddr
-    simp only [storeSlot, hloc]
+    rw [hstore]
     exact step_store f env jps b _ y K base w mem mem' hb hy hE.2 hst
 
 /-! ## Bodies -/
@@ -420,19 +634,20 @@ theorem trBody_run : ∀ (b : BBody) (d : Nat) (fz : List Nat) (senv : List Word
 
 /-! ## Programs -/
 
-/-- Steps that suffice for the code of a program. -/
-def progFuel (sg : ProgSig) : BushelProg → Nat
-  | .letE e k => expFuel sg e + 1 + progFuel sg k
-  | .block b k => bodyFuel sg b + progFuel sg k
-  | .ite c t e => condFuel sg c + max (progFuel sg t) (progFuel sg e)
+/-- Steps that suffice for the code of a program whose `accept` takes `a` steps. -/
+def progFuel (sg : ProgSig) (a : Nat) : BushelProg → Nat
+  | .letE e k => expFuel sg e + 1 + progFuel sg a k
+  | .block b k => bodyFuel sg b + progFuel sg a k
+  | .ite c t e => condFuel sg c + max (progFuel sg a t) (progFuel sg a e)
   | .reject => 1
-  | .accept => 1
+  | .accept => a
 
-/-- The outcome of the code for a result of `BushelProg.run`: `0` with the committed cells at
-    the cell addresses, or `rejectCode`, in a memory `R` holds of. -/
-def ProgOut (sg : ProgSig) (L : Layout) (inp : UInt64) (R : GuestMem → Prop) :
-    Option (List Word) → LcnfOutcome → Prop
-  | some out, P => ∃ mem', R mem' ∧ P = .ok 0 mem' ∧ ∀ j a, j < sg.ncells →
+/-- The outcome of the code for a result of `BushelProg.run`: what `accept` does (`Acc`) in a
+    memory with the committed cells at the cell addresses, or `rejectCode`, in a memory `R`
+    holds of. -/
+def ProgOut (sg : ProgSig) (L : Layout) (inp : UInt64) (R : GuestMem → Prop)
+    (Acc : GuestMem → LcnfOutcome) : Option (List Word) → LcnfOutcome → Prop
+  | some out, P => ∃ mem', R mem' ∧ P = Acc mem' ∧ ∀ j a, j < sg.ncells →
       slotAddr sg L inp (sg.nargs + j) = some a → mem'.load .b8 a = some (UInt64.ofBitVec (out.getD j 0))
   | none, P => ∃ mem', R mem' ∧ P = .abort rejectCode mem'
 
@@ -441,13 +656,20 @@ theorem cellsOf_getD (sg : ProgSig) (env : List Word) (j : Nat) (hj : j < sg.nce
     (cellsOf sg env).getD j 0 = env.getD (sg.nargs + j) 0 := by
   simp [cellsOf, List.getD_eq_getElem?_getD, hj]
 
-/-- **The code of a program runs `BushelProg.run`.** -/
-theorem trProg_run : ∀ (p : BushelProg) (d : Nat) (senv : List Word) (mem : GuestMem),
+/-- **The code of a program runs `BushelProg.run`**, when its `accept` is code `acc` whose
+    outcome, from every memory `R` holds of and in every list of join points `J` admits, is
+    `Acc` of the memory. -/
+theorem trProg_run (acc : LcnfCode) (J : LcnfJpEnv → Prop) (Acc : GuestMem → LcnfOutcome)
+    (a : Nat)
+    (hacc : ∀ jps, J jps → ∀ m env, R m → EnvOK L inp env m → ∀ f, a ≤ f →
+      evalLcnf f env jps acc = Acc m)
+    (hAcc : ∀ m, R m → Acc m ≠ .outOfFuel) :
+    ∀ (p : BushelProg) (d : Nat) (senv : List Word) (mem : GuestMem),
     p.wf sg d = true → senv.length = d → flagIx sg < d → d + p.need ≤ n →
     p.maxLoop < 2 ^ 64 → Holds sg L inp senv mem → R mem →
-    ∃ P, P ≠ .outOfFuel ∧ ProgOut sg L inp R (p.run sg senv).1 P ∧
-      ∀ env jps, EnvOK L inp env mem → ∀ f, progFuel sg p ≤ f →
-        evalLcnf f env jps (trProg sg L p d) = P
+    ∃ P, P ≠ .outOfFuel ∧ ProgOut sg L inp R Acc (p.run sg senv).1 P ∧
+      ∀ env jps, J jps → EnvOK L inp env mem → ∀ f, progFuel sg a p ≤ f →
+        evalLcnf f env jps (trProg sg L acc p d) = P
   | .letE e k, d, senv, mem, hw, hd, hfl, hn, hml, hH, hR => by
     simp only [BushelProg.wf, Bool.and_eq_true] at hw
     simp only [BushelProg.need] at hn
@@ -457,9 +679,9 @@ theorem trProg_run : ∀ (p : BushelProg) (d : Nat) (senv : List Word) (mem : Gu
         (by omega) (UInt64.ofBitVec (e.eval senv))
     have hH1 : Holds sg L inp (senv ++ [e.eval senv]) mem1 :=
       hH.push (n := n) (by omega) (by omega) _ (by rw [hd]; exact hself) (by rw [hd]; exact hoth)
-    obtain ⟨P, hP, hout, hrun⟩ := trProg_run k (d + 1) _ mem1 hw.2 (by simp [hd]) (by omega)
-      (by omega) hml hH1 hR1
-    refine ⟨P, hP, ?_, fun env jps hE f hf => ?_⟩
+    obtain ⟨P, hP, hout, hrun⟩ := trProg_run acc J Acc a hacc hAcc k (d + 1) _ mem1 hw.2
+      (by simp [hd]) (by omega) (by omega) hml hH1 hR1
+    refine ⟨P, hP, ?_, fun env jps hJ hE f hf => ?_⟩
     · simp only [BushelProg.run]; exact hout
     · obtain ⟨env1, hB1, hexp⟩ := trExp_eval hfit hH (by omega) e (by rw [hd]; exact hw.1)
         0 env hE
@@ -467,7 +689,7 @@ theorem trProg_run : ∀ (p : BushelProg) (d : Nat) (senv : List Word) (mem : Gu
         simp only [progFuel] at hf; omega⟩
       simp only [trProg]
       rw [hexp, hstep env1 (tmp 0) _ g jps hB1.1 (evalArgU64_var env1 hB1.2.1)]
-      exact hrun _ jps (EnvOK.setTok hB1.1.1 mem1) g (by simp only [progFuel] at hf; omega)
+      exact hrun _ jps hJ (EnvOK.setTok hB1.1.1 mem1) g (by simp only [progFuel] at hf; omega)
   | .block b k, d, senv, mem, hw, hd, hfl, hn, hml, hH, hR => by
     simp only [BushelProg.wf, Bool.and_eq_true] at hw
     simp only [BushelProg.need] at hn
@@ -475,23 +697,24 @@ theorem trProg_run : ∀ (p : BushelProg) (d : Nat) (senv : List Word) (mem : Gu
     obtain ⟨mem1, hR1, hH1, hc1⟩ := trBody_run hfit fr b d _ senv mem hw.1 hd hfl (by omega)
       (by omega) (fun v hv => List.mem_cons_of_mem _ (List.mem_range.mpr hv))
       List.mem_cons_self hH hR
-    obtain ⟨P, hP, hout, hrun⟩ := trProg_run k d _ mem1 hw.2 (by rw [BBody.run_length, hd])
-      hfl (by omega) (by omega) hH1 hR1
-    refine ⟨P, hP, ?_, fun env jps hE f hf => ?_⟩
+    obtain ⟨P, hP, hout, hrun⟩ := trProg_run acc J Acc a hacc hAcc k d _ mem1 hw.2
+      (by rw [BBody.run_length, hd]) hfl (by omega) (by omega) hH1 hR1
+    refine ⟨P, hP, ?_, fun env jps hJ hE f hf => ?_⟩
     · simp only [BushelProg.run]; exact hout
     · simp only [trProg]
-      exact hc1 0 _ jps P (progFuel sg k) hP (fun env' hE' => hrun env' jps hE' _ (Nat.le_refl _))
+      exact hc1 bodyJp _ jps P (progFuel sg a k) hP
+        (fun env' hE' => hrun env' jps hJ hE' _ (Nat.le_refl _))
         env hE f (by simp only [progFuel] at hf; omega)
   | .ite c t e, d, senv, mem, hw, hd, hfl, hn, hml, hH, hR => by
     simp only [BushelProg.wf, Bool.and_eq_true] at hw
     simp only [BushelProg.need] at hn
     simp only [BushelProg.maxLoop] at hml
-    obtain ⟨PT, hPT, houtT, hrunT⟩ := trProg_run t d senv mem hw.2.1 hd hfl (by omega)
-      (by omega) hH hR
-    obtain ⟨PE, hPE, houtE, hrunE⟩ := trProg_run e d senv mem hw.2.2 hd hfl (by omega)
-      (by omega) hH hR
+    obtain ⟨PT, hPT, houtT, hrunT⟩ := trProg_run acc J Acc a hacc hAcc t d senv mem hw.2.1 hd
+      hfl (by omega) (by omega) hH hR
+    obtain ⟨PE, hPE, houtE, hrunE⟩ := trProg_run acc J Acc a hacc hAcc e d senv mem hw.2.2 hd
+      hfl (by omega) (by omega) hH hR
     by_cases hc0 : c.eval senv = 0
-    · refine ⟨PE, hPE, ?_, fun env jps hE f hf => ?_⟩
+    · refine ⟨PE, hPE, ?_, fun env jps hJ hE f hf => ?_⟩
       · simp only [BushelProg.run, hc0, ↓reduceIte]; exact houtE
       · obtain ⟨env1, hE1, hcond⟩ := trCond_eval hfit hH (by omega) c (by rw [hd]; exact hw.1)
           env hE
@@ -499,8 +722,8 @@ theorem trProg_run : ∀ (p : BushelProg) (d : Nat) (senv : List Word) (mem : Gu
           simp only [progFuel] at hf; omega⟩
         simp only [trProg]
         rw [hcond, ite_eq_left hc0]
-        exact hrunE env1 jps hE1 g (by simp only [progFuel] at hf; omega)
-    · refine ⟨PT, hPT, ?_, fun env jps hE f hf => ?_⟩
+        exact hrunE env1 jps hJ hE1 g (by simp only [progFuel] at hf; omega)
+    · refine ⟨PT, hPT, ?_, fun env jps hJ hE f hf => ?_⟩
       · simp only [BushelProg.run, hc0, ↓reduceIte]; exact houtT
       · obtain ⟨env1, hE1, hcond⟩ := trCond_eval hfit hH (by omega) c (by rw [hd]; exact hw.1)
           env hE
@@ -508,17 +731,18 @@ theorem trProg_run : ∀ (p : BushelProg) (d : Nat) (senv : List Word) (mem : Gu
           simp only [progFuel] at hf; omega⟩
         simp only [trProg]
         rw [hcond, ite_eq_right hc0]
-        exact hrunT env1 jps hE1 g (by simp only [progFuel] at hf; omega)
+        exact hrunT env1 jps hJ hE1 g (by simp only [progFuel] at hf; omega)
   | .reject, d, senv, mem, _, _, _, _, _, _, hR => by
-    refine ⟨.abort rejectCode mem, by simp, ⟨mem, hR, rfl⟩, fun env jps hE f hf => ?_⟩
+    refine ⟨.abort rejectCode mem, by simp, ⟨mem, hR, rfl⟩, fun env jps _ hE f hf => ?_⟩
     obtain ⟨g, rfl⟩ : ∃ g, f = g + 1 := ⟨f - 1, by simp only [progFuel] at hf; omega⟩
     exact step_abort g env jps rejectCode mem hE.2
   | .accept, d, senv, mem, _, hd, hfl, _, _, hH, hR => by
-    refine ⟨.ok 0 mem, by simp, ⟨mem, hR, rfl, fun j a hj ha => ?_⟩, fun env jps hE f hf => ?_⟩
+    refine ⟨Acc mem, hAcc mem hR, ⟨mem, hR, rfl, fun j a' hj ha => ?_⟩,
+      fun env jps hJ hE f hf => ?_⟩
     · rw [cellsOf_getD sg senv j hj]
-      exact hH.load _ a (by simp only [flagIx] at hfl; omega) ha
-    · obtain ⟨g, rfl⟩ : ∃ g, f = g + 1 := ⟨f - 1, by simp only [progFuel] at hf; omega⟩
-      exact step_ret g env jps mem hE.2
+      exact hH.load _ a' (by simp only [flagIx] at hfl; omega) ha
+    · simp only [trProg]
+      exact hacc jps hJ mem env hR hE f (by simp only [progFuel] at hf; omega)
 
 /-! ## Zeroing the result cells -/
 
@@ -580,153 +804,53 @@ theorem fill_run : ∀ (cnt j : Nat) (s : List Word) (mem : GuestMem),
     exact hc K jps P f hK _ (EnvOK.setTok hE.1 mem1)
       (by rw [LcnfEnv.set_ne _ _ _ _ (by simp only [vTok, vTmp]; omega)]; exact h0)
 
+/-! ## The exit -/
+
+/-- The outcome of an accepted call in memory `m`: the checks `post`, then `0`. -/
+def exitOut (inp : UInt64) (post : List Pre) (m : GuestMem) : LcnfOutcome :=
+  failOr (preFail m inp post) m (.ok 0 m)
+
+/-- **The program with its exit**: `accept` makes the checks `post` on the memory the program
+    left and returns `0`. -/
+theorem withExit_run (post : List Pre) (hpostfit : ∀ q ∈ post, q.fits L)
+    (hpost : ∀ m, R m → ∀ q ∈ post, q.mapped m inp) (p : BushelProg) (senv : List Word)
+    (mem : GuestMem) (hw : p.wf sg (sg.nargs + sg.ncells + 1) = true)
+    (hd : senv.length = sg.nargs + sg.ncells + 1) (hn : sg.nargs + sg.ncells + 1 + p.need ≤ n)
+    (hml : p.maxLoop < 2 ^ 64) (hH : Holds sg L inp senv mem) (hR : R mem) :
+    ∃ P, P ≠ .outOfFuel ∧ ProgOut sg L inp R (exitOut inp post) (p.run sg senv).1 P ∧
+      ∀ env, EnvOK L inp env mem → ∀ f, progFuel sg (preFuel post + 2) p + 1 ≤ f →
+        evalLcnf f env [] (withExit sg L post p) = P := by
+  have hAcc : ∀ m, R m → exitOut inp post m ≠ .outOfFuel := fun m _ => failOr_ne _ _ _ (by simp)
+  cases post with
+  | nil =>
+    obtain ⟨P, hP, hout, hrun⟩ := trProg_run hfit fr (.ret (.litU64 0) tok) (fun _ => True)
+      (exitOut inp []) (preFuel [] + 2)
+      (fun jps _ m env _ hE f hf => by
+        obtain ⟨g, rfl⟩ : ∃ g, f = g + 1 := ⟨f - 1, by simp only [preFuel] at hf; omega⟩
+        exact step_ret g env jps m hE.2)
+      hAcc p _ senv mem hw hd (by simp only [flagIx]; omega) hn hml hH hR
+    exact ⟨P, hP, hout, fun env hE f hf => hrun env [] trivial hE f (by omega)⟩
+  | cons q qs =>
+    obtain ⟨P, hP, hout, hrun⟩ := trProg_run hfit fr (.jmp accJp [tok])
+      (fun jps => ∃ denv rest, denv vBase = some (.u64 (inp + UInt64.ofNat L.mid)) ∧
+        jps = ⟨accJp, [tokP], denv, trPre L (q :: qs) (.ret (.litU64 0) tok), false⟩ :: rest)
+      (exitOut inp (q :: qs)) (preFuel (q :: qs) + 2)
+      (fun jps hJ m env hm hE f hf => by
+        obtain ⟨denv, rest, hdb, rfl⟩ := hJ
+        obtain ⟨g, rfl⟩ : ∃ g, f = g + 1 := ⟨f - 1, by omega⟩
+        rw [step_jmp_tok g env rest accJp denv _ m hE.2]
+        exact trPre_run L inp m (.ret (.litU64 0) tok) rest (.ok 0 m) 1 (by simp)
+          (fun env' hE' => step_ret 0 env' rest m hE'.2) (q :: qs) hpostfit (hpost m hm)
+          _ (PreEnv.tok hdb) g (by omega))
+      hAcc p _ senv mem hw hd (by simp only [flagIx]; omega) hn hml hH hR
+    refine ⟨P, hP, hout, fun env hE f hf => ?_⟩
+    obtain ⟨g, rfl⟩ : ∃ g, f = g + 1 := ⟨f - 1, by omega⟩
+    show evalLcnf (g + 1) env [] (.jpDecl accJp [tokP] (trPre L (q :: qs) (.ret (.litU64 0) tok))
+      (trProg sg L (.jmp accJp [tok]) p (sg.nargs + sg.ncells + 1))) = P
+    rw [step_jpDecl]
+    exact hrun env _ ⟨env, [], hE.1.base, rfl⟩ hE g (by omega)
+
 end Run
-
-/-! ## The checks on the input -/
-
-/-- Steps of the code of the checks. -/
-def preFuel : List Pre → Nat
-  | [] => 0
-  | .is .. :: ps => 2 + preFuel ps
-  | .same .. :: ps => 3 + preFuel ps
-
-/-- **The code of the checks**: it aborts with the first failing check's code and the memory it
-    was given, or continues with the input address and the memory as they were. -/
-theorem trPre_run (mem : GuestMem) (inp : UInt64) : ∀ (pre : List Pre) (env : LcnfEnv),
-    env vInp = some (.u64 inp) → env vTok = some (.memTok mem) → (∀ q ∈ pre, q.fits) →
-    (∀ q ∈ pre, (q.holds? mem inp).isSome) →
-    match preFail mem inp pre with
-    | some c => ∀ k f jps, preFuel pre ≤ f → evalLcnf f env jps (trPre pre k) = .abort c mem
-    | none => ∃ env', env' vInp = some (.u64 inp) ∧ env' vTok = some (.memTok mem) ∧
-        ∀ k f jps, evalLcnf (f + preFuel pre) env jps (trPre pre k) = evalLcnf f env' jps k
-  | [], env, hi, ht, _, _ => ⟨env, hi, ht, fun _ _ _ => rfl⟩
-  | .is w off v code :: ps, env, hi, ht, hfits, hsome => by
-    have hoff : off < 32768 := hfits _ List.mem_cons_self
-    obtain ⟨x, hx⟩ : ∃ x, mem.load w (inp + UInt64.ofNat off) = some x := by
-      have := hsome _ List.mem_cons_self
-      simp only [Pre.holds?] at this
-      cases h : mem.load w (inp + UInt64.ofNat off) with
-      | none => rw [h] at this; cases this
-      | some x => exact ⟨x, rfl⟩
-    have hx' : mem.load w (effMemAddr inp (Int16.ofNat off)) = some x := by
-      rw [effMemAddr_ofNat' _ _ hoff]; exact hx
-    let env1 := (env.set (vTmp 0) (.u64 x)).set vTok (.memTok mem)
-    have hi1 : env1 vInp = some (.u64 inp) := by
-      simp only [env1]
-      rw [LcnfEnv.set_ne _ _ _ _ (by simp only [vInp, vTok]; omega),
-        LcnfEnv.set_ne _ _ _ _ (by simp only [vInp, vTmp]; omega)]; exact hi
-    have ht1 : env1 vTok = some (.memTok mem) := LcnfEnv.set_self _ _ _
-    have hx1 : env1 (vTmp 0) = some (.u64 x) := by
-      simp only [env1]
-      rw [LcnfEnv.set_ne _ _ _ _ (by simp only [vTok, vTmp]; omega), LcnfEnv.set_self]
-    have IH := trPre_run mem inp ps env1 hi1 ht1 (fun q hq => hfits q (List.mem_cons_of_mem _ hq))
-      (fun q hq => hsome q (List.mem_cons_of_mem _ hq))
-    have hstep : ∀ k g jps, evalLcnf (g + 1 + 1) env jps (trPre (.is w off v code :: ps) k) =
-        if x = v then evalLcnf g env1 jps (trPre ps k) else .abort code mem := by
-      intro k g jps
-      simp only [trPre]
-      rw [step_loadW (g + 1) env jps 0 vInp w _ _ inp x mem hi ht hx']
-      exact step_assert g env1 jps _ _ x v code _ mem (evalArgU64_var _ hx1) (evalArgU64_lit _ _)
-        ht1
-    by_cases hxv : x = v
-    · have hpf : preFail mem inp (.is w off v code :: ps) = preFail mem inp ps := by
-        simp only [preFail, Pre.holds?, hx, Option.map_some, hxv, beq_self_eq_true, ↓reduceIte]
-      rw [hpf]
-      revert IH
-      cases preFail mem inp ps with
-      | some c =>
-        intro IH k f jps hf
-        obtain ⟨g, rfl⟩ : ∃ g, f = g + 1 + 1 := ⟨f - 2, by simp only [preFuel] at hf; omega⟩
-        rw [hstep, ite_eq_left hxv]
-        exact IH k g jps (by simp only [preFuel] at hf; omega)
-      | none =>
-        intro IH
-        obtain ⟨env', hi', ht', hrun⟩ := IH
-        refine ⟨env', hi', ht', fun k f jps => ?_⟩
-        rw [show f + preFuel (.is w off v code :: ps) = (f + preFuel ps) + 1 + 1 from by
-          simp only [preFuel]; omega, hstep, ite_eq_left hxv]
-        exact hrun k f jps
-    · have hpf : preFail mem inp (.is w off v code :: ps) = some code := by
-        have : (x == v) = false := beq_false_of_ne hxv
-        simp only [preFail, Pre.holds?, hx, Option.map_some, this, Option.some.injEq,
-          Bool.false_eq_true, ↓reduceIte, Pre.code]
-      rw [hpf]
-      intro k f jps hf
-      obtain ⟨g, rfl⟩ : ∃ g, f = g + 1 + 1 := ⟨f - 2, by simp only [preFuel] at hf; omega⟩
-      rw [hstep, ite_eq_right hxv]
-  | .same o₁ o₂ code :: ps, env, hi, ht, hfits, hsome => by
-    have hoff : o₁ < 32768 ∧ o₂ < 32768 := hfits _ List.mem_cons_self
-    obtain ⟨x, y, hx, hy⟩ : ∃ x y, mem.load .b8 (inp + UInt64.ofNat o₁) = some x ∧
-        mem.load .b8 (inp + UInt64.ofNat o₂) = some y := by
-      have := hsome _ List.mem_cons_self
-      simp only [Pre.holds?] at this
-      cases h1 : mem.load .b8 (inp + UInt64.ofNat o₁) with
-      | none => rw [h1] at this; cases this
-      | some x =>
-        cases h2 : mem.load .b8 (inp + UInt64.ofNat o₂) with
-        | none => rw [h1, h2] at this; cases this
-        | some y => exact ⟨x, y, rfl, rfl⟩
-    have hx' : mem.load .b8 (effMemAddr inp (Int16.ofNat o₁)) = some x := by
-      rw [effMemAddr_ofNat' _ _ hoff.1]; exact hx
-    have hy' : mem.load .b8 (effMemAddr inp (Int16.ofNat o₂)) = some y := by
-      rw [effMemAddr_ofNat' _ _ hoff.2]; exact hy
-    let env1 := (env.set (vTmp 0) (.u64 x)).set vTok (.memTok mem)
-    let env2 := (env1.set (vTmp 1) (.u64 y)).set vTok (.memTok mem)
-    have hi1 : env1 vInp = some (.u64 inp) := by
-      simp only [env1]
-      rw [LcnfEnv.set_ne _ _ _ _ (by simp only [vInp, vTok]; omega),
-        LcnfEnv.set_ne _ _ _ _ (by simp only [vInp, vTmp]; omega)]; exact hi
-    have ht1 : env1 vTok = some (.memTok mem) := LcnfEnv.set_self _ _ _
-    have hi2 : env2 vInp = some (.u64 inp) := by
-      simp only [env2]
-      rw [LcnfEnv.set_ne _ _ _ _ (by simp only [vInp, vTok]; omega),
-        LcnfEnv.set_ne _ _ _ _ (by simp only [vInp, vTmp]; omega)]; exact hi1
-    have ht2 : env2 vTok = some (.memTok mem) := LcnfEnv.set_self _ _ _
-    have hx2 : env2 (vTmp 0) = some (.u64 x) := by
-      simp only [env2, env1]
-      rw [LcnfEnv.set_ne _ _ _ _ (by simp only [vTok, vTmp]; omega),
-        LcnfEnv.set_ne _ _ _ _ (by simp only [vTmp]; omega),
-        LcnfEnv.set_ne _ _ _ _ (by simp only [vTok, vTmp]; omega), LcnfEnv.set_self]
-    have hy2 : env2 (vTmp 1) = some (.u64 y) := by
-      simp only [env2]
-      rw [LcnfEnv.set_ne _ _ _ _ (by simp only [vTok, vTmp]; omega), LcnfEnv.set_self]
-    have IH := trPre_run mem inp ps env2 hi2 ht2 (fun q hq => hfits q (List.mem_cons_of_mem _ hq))
-      (fun q hq => hsome q (List.mem_cons_of_mem _ hq))
-    have hstep : ∀ k g jps, evalLcnf (g + 1 + 1 + 1) env jps
-        (trPre (.same o₁ o₂ code :: ps) k) =
-        if x = y then evalLcnf g env2 jps (trPre ps k) else .abort code mem := by
-      intro k g jps
-      simp only [trPre]
-      rw [step_loadW (g + 1 + 1) env jps 0 vInp .b8 _ _ inp x mem hi ht hx',
-        step_loadW (g + 1) env1 jps 1 vInp .b8 _ _ inp y mem hi1 ht1 hy']
-      exact step_assert g env2 jps _ _ x y code _ mem (evalArgU64_var _ hx2)
-        (evalArgU64_var _ hy2) ht2
-    by_cases hxy : x = y
-    · have hpf : preFail mem inp (.same o₁ o₂ code :: ps) = preFail mem inp ps := by
-        simp only [preFail, Pre.holds?, hx, hy, hxy, beq_self_eq_true, ↓reduceIte]
-      rw [hpf]
-      revert IH
-      cases preFail mem inp ps with
-      | some c =>
-        intro IH k f jps hf
-        obtain ⟨g, rfl⟩ : ∃ g, f = g + 1 + 1 + 1 := ⟨f - 3, by simp only [preFuel] at hf; omega⟩
-        rw [hstep, ite_eq_left hxy]
-        exact IH k g jps (by simp only [preFuel] at hf; omega)
-      | none =>
-        intro IH
-        obtain ⟨env', hi', ht', hrun⟩ := IH
-        refine ⟨env', hi', ht', fun k f jps => ?_⟩
-        rw [show f + preFuel (.same o₁ o₂ code :: ps) = (f + preFuel ps) + 1 + 1 + 1 from by
-          simp only [preFuel]; omega, hstep, ite_eq_left hxy]
-        exact hrun k f jps
-    · have hpf : preFail mem inp (.same o₁ o₂ code :: ps) = some code := by
-        have : (x == y) = false := beq_false_of_ne hxy
-        simp only [preFail, Pre.holds?, hx, hy, this, Option.some.injEq, Bool.false_eq_true,
-          ↓reduceIte, Pre.code]
-      rw [hpf]
-      intro k f jps hf
-      obtain ⟨g, rfl⟩ : ∃ g, f = g + 1 + 1 + 1 := ⟨f - 3, by simp only [preFuel] at hf; omega⟩
-      rw [hstep, ite_eq_right hxy]
 
 /-! ## The function -/
 
@@ -772,116 +896,130 @@ theorem startEnv_getD (sg : ProgSig) (args cells : List Word) (k : Nat)
   · rw [ite_eq_right (by omega), gd_append_ge _ _ _ (by omega), gd_append_ge _ _ _ (by omega), hlT,
       hlS]
 
-/-- Fuel that suffices for every run of `cellFun sg L pre k p`. -/
-def cellFuel (sg : ProgSig) (pre : List Pre) (k : Nat) (p : BushelProg) : Nat :=
-  preFuel pre + 2 + (sg.ncells - k) + progFuel sg p
+/-- Fuel that suffices for every run of `cellFun sg L pre post k p`. -/
+def cellFuel (sg : ProgSig) (pre post : List Pre) (k : Nat) (p : BushelProg) : Nat :=
+  preFuel pre + (sg.ncells - k) + progFuel sg (preFuel post + 2) p + 4
 
-theorem evalLcnfFun_cellFun (fuel : Nat) (sg : ProgSig) (L : Layout) (pre : List Pre) (k : Nat)
-    (p : BushelProg) (inp : UInt64) (mem : GuestMem) :
-    evalLcnfFun fuel (cellFun sg L pre k p) [inp] mem =
+theorem evalLcnfFun_cellFun (fuel : Nat) (sg : ProgSig) (L : Layout) (pre post : List Pre)
+    (k : Nat) (p : BushelProg) (inp : UInt64) (mem : GuestMem) :
+    evalLcnfFun fuel (cellFun sg L pre post k p) [inp] mem =
       evalLcnf fuel ((LcnfEnv.empty.set vInp (.u64 inp)).set vTok (.memTok mem)) []
-        (trPre pre (.letVal ⟨vStk, .many⟩ (.arg (.litU64 L.scratch))
-          (.letVal (tmpP 0) (.arg (.litU64 0))
-            (fillCells sg L k (sg.ncells - k) (trProg sg L p (sg.nargs + sg.ncells + 1)))))) :=
+        (.letVal ⟨vBase, .many⟩ (.primOp .add64 (.var vInp) (.litU64 (UInt64.ofNat L.mid)))
+          (trPre L pre (.letVal ⟨vStk, .many⟩ (.arg (.litU64 L.scratch))
+            (.letVal (tmpP 0) (.arg (.litU64 0))
+              (fillCells sg L k (sg.ncells - k) (withExit sg L post p)))))) :=
   rfl
 
 /-- **`cellFun` computes `BushelProg.run`.** On a memory whose argument and cell slots hold
     `args` and `cells`, the function aborts with the code of the first check in `pre` that
-    fails, with memory untouched; otherwise it returns `0` with the cells `p.run` commits (from
-    the environment with cells `k ..` zeroed) at the cell addresses, or aborts with
-    `rejectCode` when `p.run` rejects. Every final memory is one `R` holds of.
+    fails, with memory untouched. Otherwise, when `p.run` (from the environment with cells
+    `k ..` zeroed) accepts, it reaches a memory with the cells `p.run` commits at the cell
+    addresses and there aborts with the code of the first check in `post` that fails or returns
+    `0`; when `p.run` rejects, it aborts with `rejectCode`. Every final memory is one `R` holds
+    of.
 
     The caller discharges: `hok` and `hk` by `decide` at the program (`Kit.Class.ok`,
-    `Kit.Class.k_le` for a class); `hn`, `hfit` and `hprefit` from the layout, by arithmetic on
-    numerals; `fr`, `hR`, `hpre` and `hmem` from the memory the runtime builds for the call. -/
-theorem cellFun_run (sg : ProgSig) (L : Layout) (pre : List Pre) (k : Nat) (p : BushelProg)
+    `Kit.Class.k_le` for a class); `hn`, `hfit`, `hprefit` and `hpostfit` from the layout, by
+    arithmetic on numerals; `fr`, `hR`, `hpre`, `hpost` and `hmem` from the memory the runtime
+    builds for the call (`hpost` for every memory of the frame: the program writes only slots). -/
+theorem cellFun_run (sg : ProgSig) (L : Layout) (pre post : List Pre) (k : Nat) (p : BushelProg)
     (hok : p.ok sg = true) (hk : k ≤ sg.ncells)
     (n : Nat) (hn : sg.nargs + sg.ncells + 1 + p.need ≤ n) (hfit : L.fits sg n)
-    (hprefit : ∀ q ∈ pre, q.fits)
+    (hprefit : ∀ q ∈ pre, q.fits L) (hpostfit : ∀ q ∈ post, q.fits L)
     (inp : UInt64) (R : GuestMem → Prop) (fr : Frame sg L inp n R)
     (mem : GuestMem) (hR : R mem)
-    (hpre : ∀ q ∈ pre, (q.holds? mem inp).isSome)
+    (hpre : ∀ q ∈ pre, q.mapped mem inp)
+    (hpost : ∀ mem', R mem' → ∀ q ∈ post, q.mapped mem' inp)
     (args cells : List Word) (hargs : args.length = sg.nargs) (hcells : cells.length = sg.ncells)
     (hmem : ∀ i a, i < sg.nargs + sg.ncells → slotAddr sg L inp i = some a →
       mem.load .b8 a = some (UInt64.ofBitVec ((args ++ cells).getD i 0)))
-    (fuel : Nat) (hfuel : cellFuel sg pre k p ≤ fuel) :
+    (fuel : Nat) (hfuel : cellFuel sg pre post k p ≤ fuel) :
     match preFail mem inp pre with
-    | some code => evalLcnfFun fuel (cellFun sg L pre k p) [inp] mem = .abort code mem
+    | some code => evalLcnfFun fuel (cellFun sg L pre post k p) [inp] mem = .abort code mem
     | none =>
       match (p.run sg (opEnv args (cells.take k ++ List.replicate (sg.ncells - k) 0))).1 with
       | some out => ∃ mem', R mem' ∧
-          evalLcnfFun fuel (cellFun sg L pre k p) [inp] mem = .ok 0 mem' ∧
-          ∀ j a, j < sg.ncells → slotAddr sg L inp (sg.nargs + j) = some a →
-            mem'.load .b8 a = some (UInt64.ofBitVec (out.getD j 0))
+          (∀ j a, j < sg.ncells → slotAddr sg L inp (sg.nargs + j) = some a →
+            mem'.load .b8 a = some (UInt64.ofBitVec (out.getD j 0))) ∧
+          evalLcnfFun fuel (cellFun sg L pre post k p) [inp] mem =
+            match preFail mem' inp post with
+            | some code => .abort code mem'
+            | none => .ok 0 mem'
       | none => ∃ mem', R mem' ∧
-          evalLcnfFun fuel (cellFun sg L pre k p) [inp] mem = .abort rejectCode mem' := by
+          evalLcnfFun fuel (cellFun sg L pre post k p) [inp] mem = .abort rejectCode mem' := by
   obtain ⟨_, _, hml, hw⟩ := BushelProg.ok_parts hok
-  have hi0 : ((LcnfEnv.empty.set vInp (.u64 inp)).set vTok (.memTok mem)) vInp =
-      some (.u64 inp) := by
-    rw [LcnfEnv.set_ne _ _ _ _ (by simp only [vInp, vTok]; omega), LcnfEnv.set_self]
-  have hP := trPre_run mem inp pre _ hi0 (LcnfEnv.set_self _ _ _) hprefit hpre
-  simp only [cellFuel] at hfuel
+  -- the memory holds the call's words before the cells are zeroed
+  have hS0 : Holds sg L inp (args ++ cells ++ [0]) mem := by
+    refine ⟨fun i a hi ha => ?_, ?_⟩
+    · have hif : i ≠ flagIx sg := by
+        intro h
+        simp only [slotAddr, (loc_zero_iff sg L i).mpr h, reduceCtorEq] at ha
+      have hlt : i < sg.nargs + sg.ncells := by
+        simp only [List.length_append, List.length_singleton, hargs, hcells] at hi
+        simp only [flagIx] at hif; omega
+      rw [gd_append_lt _ _ _ (by simp only [List.length_append, hargs, hcells]; omega)]
+      exact hmem i a hlt ha
+    · rw [gd_append_ge _ _ _ (by simp only [List.length_append, hargs, hcells, flagIx]; omega)]
+      simp only [List.length_append, hargs, hcells, flagIx, Nat.sub_self]; rfl
+  obtain ⟨memF, hRF, hHF, hcF⟩ := fill_run hfit fr (sg.ncells - k) k _ mem
+    (by simp only [List.length_append, List.length_singleton, hargs, hcells, flagIx])
+    (by omega) (by simp only [flagIx]; omega) hS0 hR
+  have hlenT : (opEnv args (cells.take k ++ List.replicate (sg.ncells - k) 0)).length =
+      sg.nargs + sg.ncells + 1 := by
+    simp only [opEnv, List.length_append, List.length_take, List.length_replicate,
+      List.length_singleton, hargs, hcells]; omega
+  have hHT : Holds sg L inp (opEnv args (cells.take k ++ List.replicate (sg.ncells - k) 0))
+      memF :=
+    hHF.congr (by
+        rw [fillList_length, hlenT]
+        simp only [List.length_append, List.length_singleton, hargs, hcells])
+      (fun i _ => startEnv_getD sg args cells k hargs hcells hk i)
+      (by rw [startEnv_getD sg args cells k hargs hcells hk]; exact hHF.flag)
+  obtain ⟨P, hPne, hout, hrunP⟩ := withExit_run hfit fr post hpostfit hpost p _ memF hw hlenT
+    hn hml hHT hRF
+  have heval : evalLcnfFun fuel (cellFun sg L pre post k p) [inp] mem =
+      failOr (preFail mem inp pre) mem P := by
+    rw [evalLcnfFun_cellFun]
+    simp only [cellFuel] at hfuel
+    obtain ⟨g, rfl⟩ : ∃ g, fuel = g + 1 := ⟨fuel - 1, by omega⟩
+    have hi0 : ((LcnfEnv.empty.set vInp (.u64 inp)).set vTok (.memTok mem)) vInp =
+        some (.u64 inp) := by
+      rw [LcnfEnv.set_ne _ _ _ _ (by simp only [vInp, vTok]; omega), LcnfEnv.set_self]
+    rw [step_prim g _ [] vBase .add64 (.var vInp) (.litU64 _) inp _
+      (inp + UInt64.ofNat L.mid) _ (evalArgU64_var _ hi0) (evalArgU64_lit _ _) rfl]
+    refine trPre_run L inp mem _ [] P
+      (progFuel sg (preFuel post + 2) p + 1 + (sg.ncells - k) + 1 + 1) hPne ?_ pre hprefit hpre
+      _ ⟨LcnfEnv.set_self _ _ _, by
+        rw [LcnfEnv.set_ne _ _ _ _ (by simp [vBase, vTok])]; exact LcnfEnv.set_self _ _ _⟩
+      g (by omega)
+    intro env' hE'
+    have hE3 : EnvOK L inp ((env'.set vStk (.u64 L.scratch)).set (vTmp 0) (.u64 0)) mem :=
+      ⟨⟨by rw [LcnfEnv.set_ne _ _ _ _ (by simp only [vBase, vTmp]; omega),
+            LcnfEnv.set_ne _ _ _ _ (by simp only [vBase, vStk]; omega)]; exact hE'.1,
+          by rw [LcnfEnv.set_ne _ _ _ _ (by simp only [vStk, vTmp]; omega),
+            LcnfEnv.set_self]⟩,
+        by rw [LcnfEnv.set_ne _ _ _ _ (by simp only [vTok, vTmp]; omega),
+          LcnfEnv.set_ne _ _ _ _ (by simp only [vTok, vStk]; omega)]; exact hE'.2⟩
+    refine (step_letVal _ env' [] vStk _ L.scratch _ rfl).trans ?_
+    refine (step_letVal _ _ [] (vTmp 0) _ 0 _ rfl).trans ?_
+    exact hcF _ [] P _ (fun env'' hE'' _ => hrunP env'' hE'' _ (Nat.le_refl _)) _ hE3
+      (LcnfEnv.set_self _ _ _)
   split
   · rename_i code hc
-    rw [hc] at hP
-    rw [evalLcnfFun_cellFun]
-    exact hP _ fuel [] (by omega)
+    rw [heval, hc]; rfl
   · rename_i hc
-    rw [hc] at hP
-    obtain ⟨env1, hi1, ht1, hrun1⟩ := hP
-    -- the memory holds the call's words before the cells are zeroed
-    have hS0 : Holds sg L inp (args ++ cells ++ [0]) mem := by
-      refine ⟨fun i a hi ha => ?_, ?_⟩
-      · have hif : i ≠ flagIx sg := by
-          intro h
-          simp only [slotAddr, (loc_zero_iff sg L i).mpr h, reduceCtorEq] at ha
-        have hlt : i < sg.nargs + sg.ncells := by
-          simp only [List.length_append, List.length_singleton, hargs, hcells] at hi
-          simp only [flagIx] at hif; omega
-        rw [gd_append_lt _ _ _ (by simp only [List.length_append, hargs, hcells]; omega)]
-        exact hmem i a hlt ha
-      · rw [gd_append_ge _ _ _ (by simp only [List.length_append, hargs, hcells, flagIx]; omega)]
-        simp only [List.length_append, hargs, hcells, flagIx, Nat.sub_self]; rfl
-    obtain ⟨memF, hRF, hHF, hcF⟩ := fill_run hfit fr (sg.ncells - k) k _ mem
-      (by simp only [List.length_append, List.length_singleton, hargs, hcells, flagIx])
-      (by omega) (by simp only [flagIx]; omega) hS0 hR
-    have hlenT : (opEnv args (cells.take k ++ List.replicate (sg.ncells - k) 0)).length =
-        sg.nargs + sg.ncells + 1 := by
-      simp only [opEnv, List.length_append, List.length_take, List.length_replicate,
-        List.length_singleton, hargs, hcells]; omega
-    have hHT : Holds sg L inp (opEnv args (cells.take k ++ List.replicate (sg.ncells - k) 0))
-        memF :=
-      hHF.congr (by
-          rw [fillList_length, hlenT]
-          simp only [List.length_append, List.length_singleton, hargs, hcells])
-        (fun i _ => startEnv_getD sg args cells k hargs hcells hk i)
-        (by rw [startEnv_getD sg args cells k hargs hcells hk]; exact hHF.flag)
-    obtain ⟨P, hPne, hout, hrunP⟩ := trProg_run hfit fr p (sg.nargs + sg.ncells + 1) _ memF hw
-      hlenT (by simp only [flagIx]; omega) hn hml hHT hRF
-    have heval : evalLcnfFun fuel (cellFun sg L pre k p) [inp] mem = P := by
-      rw [evalLcnfFun_cellFun]
-      obtain ⟨g, rfl⟩ : ∃ g, fuel = (g + (sg.ncells - k)) + 1 + 1 + preFuel pre :=
-        ⟨fuel - preFuel pre - 2 - (sg.ncells - k), by omega⟩
-      rw [hrun1]
-      have hE3 : EnvOK L inp (((env1.set vStk (.u64 L.scratch)).set (vTmp 0) (.u64 0))) mem :=
-        ⟨⟨by rw [LcnfEnv.set_ne _ _ _ _ (by simp only [vInp, vTmp]; omega),
-              LcnfEnv.set_ne _ _ _ _ (by simp only [vInp, vStk]; omega)]; exact hi1,
-            by rw [LcnfEnv.set_ne _ _ _ _ (by simp only [vStk, vTmp]; omega),
-              LcnfEnv.set_self]⟩,
-          by rw [LcnfEnv.set_ne _ _ _ _ (by simp only [vTok, vTmp]; omega),
-            LcnfEnv.set_ne _ _ _ _ (by simp only [vTok, vStk]; omega)]; exact ht1⟩
-      refine (step_letVal _ env1 [] vStk _ L.scratch _ rfl).trans ?_
-      refine (step_letVal _ _ [] (vTmp 0) _ 0 _ rfl).trans ?_
-      exact hcF _ [] P g (fun env' hE' _ => hrunP env' [] hE' g (by omega)) _ hE3
-        (LcnfEnv.set_self _ _ _)
+    rw [heval, hc]
     split
     · rename_i out hres
       rw [hres] at hout
       obtain ⟨mem', hR', hPeq, hcells'⟩ := hout
-      exact ⟨mem', hR', heval.trans hPeq, hcells'⟩
+      refine ⟨mem', hR', hcells', ?_⟩
+      rw [hPeq]
+      simp only [exitOut]
+      cases preFail mem' inp post <;> rfl
     · rename_i hres
       rw [hres] at hout
       obtain ⟨mem', hR', hPeq⟩ := hout
-      exact ⟨mem', hR', heval.trans hPeq⟩
+      exact ⟨mem', hR', hPeq⟩
 
 end SolanaLift.Compile.Bushel
