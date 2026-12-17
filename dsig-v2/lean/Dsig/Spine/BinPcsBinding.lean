@@ -12,10 +12,10 @@ import Dsig.Tactics.StdAxioms
 escapes to and states the two results with it as a disjunct of the conclusion, so they assume
 nothing about it.
 
-**The event (`MerkleCollision db r root pf`).** The query phase `BinPcsVerify.queryPhase` checks, per
+**The event (`MerkleCollision ms r root pf`).** The query phase `BinPcsVerify.queryPhase` checks, per
 stage, a merged Merkle multi-opening of the leaves it rebuilt (`openingsOf`: stage `0` from the
 base fibers under `root`, the later stages from the rebuilt fibers under `pf.roots`). Every hash it
-computes is addressed: a leaf hashes its payload with `(tree, index)` (`leafDigest`, which is
+computes is addressed: a leaf hashes its payload with `(tree, index)` (`hashLeaf`, which is
 `hashLeafGf` / `hashLeafExt`), a node its two children with `(tree, level, index)` (`hashNode`), and
 the nodes an accepted opening computes are those of the pruned tree it certifies
 (`BinPcsPaths.openingTree`, `rootFromOpening_tree`). `MerkleCollision r root pf` says: at two coin
@@ -34,7 +34,7 @@ open, which is the binding the proximity statement's proof reads the committed w
   `MerkleCollision r root pf` holds.
 * `uniformZkVerify_sound_extracts_sat_or_collision`: an accepting fraction of the `ZKU1` verifier
   above `zku1SoundnessBound` gives a list member whose unmasked projection satisfies the circuit, or
-  `MerkleCollision u.row.target.digestBytes u.row root (pfOf cs)` for some statement coin `cs`.
+  `MerkleCollision (.turboShake u.row.target.digestBytes) u.row root (pfOf cs)` for some statement coin `cs`.
 
 Both keep the proximity hypothesis `hbf` (`[CWYZ26]`, open; met on the honest branch by
 `BinPcsVerifySound.CWYZ26_honest_branch` for every escape event, so also for this one). Fiat–Shamir
@@ -64,16 +64,11 @@ section Generic
 
 variable [Permutation]
 
-/-- The addressed leaf hash: the sponge of `payload | le64((tree << 56) | index)`, domain `0x1A`,
-`db` bytes (`TurboSHAKE256` at the Keccak instance). -/
-def leafDigest (db tree idx : Nat) (payload : Bytes) : Bytes :=
-  Permutation.sponge (payload ++ leafAddr tree idx) 0x1A db
+theorem hashLeafGf_eq (ms : MerkleSuite) (tree idx : Nat) (vals : List GF2_64) :
+    hashLeafGf ms tree idx vals = hashLeaf ms tree idx (vals.flatMap gfBytes) := rfl
 
-theorem hashLeafGf_eq (db tree idx : Nat) (vals : List GF2_64) :
-    hashLeafGf db tree idx vals = leafDigest db tree idx (vals.flatMap gfBytes) := rfl
-
-theorem hashLeafExt_eq (db tree idx : Nat) (vals : List E) :
-    hashLeafExt db tree idx vals = leafDigest db tree idx (extsBytes vals) := rfl
+theorem hashLeafExt_eq (ms : MerkleSuite) (tree idx : Nat) (vals : List E) :
+    hashLeafExt ms tree idx vals = hashLeaf ms tree idx (extsBytes vals) := rfl
 
 /-- One stage's Merkle multi-opening as the query phase checks it: the tree, its height, the opened
 leaves `(index, payload)` and the siblings. -/
@@ -114,19 +109,19 @@ def StageOpening.leafCalls (o : StageOpening) : List (Nat × Nat × Bytes) :=
 
 /-- A stage's node calls `(tree, level, index, left, right)`: those of the pruned tree its opening
 certifies when it is accepted (`BinPcsPaths.rootFromOpening_tree`). -/
-def StageOpening.nodeCalls (db : Nat) (o : StageOpening) : List (Nat × Nat × Nat × Bytes × Bytes) :=
-  ((openingTree o.height (o.leaves.map fun (i, p) => (i, leafDigest db o.tree i p)) o.sibs).nodes
-    db o.tree o.height 0).map fun (l, i, a, b) => (o.tree, l, i, a, b)
+def StageOpening.nodeCalls (ms : MerkleSuite) (o : StageOpening) : List (Nat × Nat × Nat × Bytes × Bytes) :=
+  ((openingTree o.height (o.leaves.map fun (i, p) => (i, hashLeaf ms o.tree i p)) o.sibs).nodes
+    ms o.tree o.height 0).map fun (l, i, a, b) => (o.tree, l, i, a, b)
 
 /-- Two different payloads at one leaf address with equal digests. -/
-def LeafCollision (db : Nat) (S : List (Nat × Nat × Bytes)) : Prop :=
+def LeafCollision (ms : MerkleSuite) (S : List (Nat × Nat × Bytes)) : Prop :=
   ∃ tree idx p₁ p₂, (tree, idx, p₁) ∈ S ∧ (tree, idx, p₂) ∈ S ∧ p₁ ≠ p₂ ∧
-    leafDigest db tree idx p₁ = leafDigest db tree idx p₂
+    hashLeaf ms tree idx p₁ = hashLeaf ms tree idx p₂
 
 /-- Two different child pairs at one node address with equal digests. -/
-def NodeCollision (db : Nat) (S : List (Nat × Nat × Nat × Bytes × Bytes)) : Prop :=
+def NodeCollision (ms : MerkleSuite) (S : List (Nat × Nat × Nat × Bytes × Bytes)) : Prop :=
   ∃ tree lvl idx l₁ r₁ l₂ r₂, (tree, lvl, idx, l₁, r₁) ∈ S ∧ (tree, lvl, idx, l₂, r₂) ∈ S ∧
-    (l₁, r₁) ≠ (l₂, r₂) ∧ hashNode db tree lvl idx l₁ r₁ = hashNode db tree lvl idx l₂ r₂
+    (l₁, r₁) ≠ (l₂, r₂) ∧ hashNode ms tree lvl idx l₁ r₁ = hashNode ms tree lvl idx l₂ r₂
 
 /-- The leaf calls of the openings at `(rFold, qIdx)`. -/
 def leafCallsOf (r : Row) (pf : Proof) (rFold : List (E × E)) (qIdx : List Nat) :
@@ -134,24 +129,24 @@ def leafCallsOf (r : Row) (pf : Proof) (rFold : List (E × E)) (qIdx : List Nat)
   (openingsOf r pf rFold qIdx).flatMap StageOpening.leafCalls
 
 /-- The node calls of the openings at `(rFold, qIdx)`. -/
-def nodeCallsOf (db : Nat) (r : Row) (pf : Proof) (rFold : List (E × E)) (qIdx : List Nat) :
+def nodeCallsOf (ms : MerkleSuite) (r : Row) (pf : Proof) (rFold : List (E × E)) (qIdx : List Nat) :
     List (Nat × Nat × Nat × Bytes × Bytes) :=
-  (openingsOf r pf rFold qIdx).flatMap (StageOpening.nodeCalls db)
+  (openingsOf r pf rFold qIdx).flatMap (StageOpening.nodeCalls ms)
 
 /-- **The Merkle event.** At two coin choices at which the query phase accepts `pf` against `root`
-with `db`-byte digests, the hash calls of the two runs hold two different inputs at one address with
+with `ms`-byte digests, the hash calls of the two runs hold two different inputs at one address with
 equal digests. -/
-def MerkleCollision (db : Nat) (r : Row) (root : Bytes) (pf : Proof) : Prop :=
+def MerkleCollision (ms : MerkleSuite) (r : Row) (root : Bytes) (pf : Proof) : Prop :=
   ∃ (rFold₁ : List (E × E)) (fin₁ : List E) (qIdx₁ : List Nat)
     (rFold₂ : List (E × E)) (fin₂ : List E) (qIdx₂ : List Nat),
-    queryPhase db r root pf rFold₁ fin₁ qIdx₁ = .ok () ∧ queryPhase db r root pf rFold₂ fin₂ qIdx₂ = .ok () ∧
-    (LeafCollision db (leafCallsOf r pf rFold₁ qIdx₁ ++ leafCallsOf r pf rFold₂ qIdx₂) ∨
-      NodeCollision db (nodeCallsOf db r pf rFold₁ qIdx₁ ++ nodeCallsOf db r pf rFold₂ qIdx₂))
+    queryPhase ms r root pf rFold₁ fin₁ qIdx₁ = .ok () ∧ queryPhase ms r root pf rFold₂ fin₂ qIdx₂ = .ok () ∧
+    (LeafCollision ms (leafCallsOf r pf rFold₁ qIdx₁ ++ leafCallsOf r pf rFold₂ qIdx₂) ∨
+      NodeCollision ms (nodeCallsOf ms r pf rFold₁ qIdx₁ ++ nodeCallsOf ms r pf rFold₂ qIdx₂))
 
 /-- The query phase refuses a proof with another number of stage openings than the row's stages
 at every coin, so for it the event is false: it is not a proposition that holds whatever the proof. -/
-theorem not_merkleCollision_of_openings_length (db : Nat) (r : Row) (root : Bytes) (pf : Proof)
-    (h : pf.openings.length ≠ r.folds.length) : ¬ MerkleCollision db r root pf := by
+theorem not_merkleCollision_of_openings_length (ms : MerkleSuite) (r : Row) (root : Bytes) (pf : Proof)
+    (h : pf.openings.length ≠ r.folds.length) : ¬ MerkleCollision ms r root pf := by
   rintro ⟨rFold, fin, qIdx, _, _, _, hacc, _, _⟩
   have hb : (pf.openings.length != r.folds.length || rFold.length != totalFolds r) = true := by
     simp [h]
@@ -161,26 +156,26 @@ theorem not_merkleCollision_of_openings_length (db : Nat) (r : Row) (root : Byte
 
 /-- A same-address node collision in one stage's tree, between the node calls of two accepted runs,
 is the event (the form `BinPcsPaths.CollisionAmong` states for one tree). -/
-theorem merkleCollision_of_collisionAmong (db : Nat) (r : Row) (root : Bytes) (pf : Proof)
+theorem merkleCollision_of_collisionAmong (ms : MerkleSuite) (r : Row) (root : Bytes) (pf : Proof)
     (rFold₁ : List (E × E)) (fin₁ : List E) (qIdx₁ : List Nat)
     (rFold₂ : List (E × E)) (fin₂ : List E) (qIdx₂ : List Nat)
-    (h₁ : queryPhase db r root pf rFold₁ fin₁ qIdx₁ = .ok ())
-    (h₂ : queryPhase db r root pf rFold₂ fin₂ qIdx₂ = .ok ())
+    (h₁ : queryPhase ms r root pf rFold₁ fin₁ qIdx₁ = .ok ())
+    (h₂ : queryPhase ms r root pf rFold₂ fin₂ qIdx₂ = .ok ())
     (o₁ o₂ : StageOpening) (ho₁ : o₁ ∈ openingsOf r pf rFold₁ qIdx₁)
     (ho₂ : o₂ ∈ openingsOf r pf rFold₂ qIdx₂) (htree : o₁.tree = o₂.tree)
-    (hc : BinPcsPaths.CollisionAmong db o₁.tree
-      ((openingTree o₁.height (o₁.leaves.map fun (i, p) => (i, leafDigest db o₁.tree i p)) o₁.sibs).nodes
-          db o₁.tree o₁.height 0 ++
-        (openingTree o₂.height (o₂.leaves.map fun (i, p) => (i, leafDigest db o₂.tree i p)) o₂.sibs).nodes
-          db o₂.tree o₂.height 0)) :
-    MerkleCollision db r root pf := by
+    (hc : BinPcsPaths.CollisionAmong ms o₁.tree
+      ((openingTree o₁.height (o₁.leaves.map fun (i, p) => (i, hashLeaf ms o₁.tree i p)) o₁.sibs).nodes
+          ms o₁.tree o₁.height 0 ++
+        (openingTree o₂.height (o₂.leaves.map fun (i, p) => (i, hashLeaf ms o₂.tree i p)) o₂.sibs).nodes
+          ms o₂.tree o₂.height 0)) :
+    MerkleCollision ms r root pf := by
   obtain ⟨lvl, idx, l₁, r₁, l₂, r₂, hx, hy, hne, heq⟩ := hc
-  have mem : ∀ x, x ∈ (openingTree o₁.height (o₁.leaves.map fun (i, p) => (i, leafDigest db o₁.tree i p))
-        o₁.sibs).nodes db o₁.tree o₁.height 0 ++
-      (openingTree o₂.height (o₂.leaves.map fun (i, p) => (i, leafDigest db o₂.tree i p)) o₂.sibs).nodes
-        db o₂.tree o₂.height 0 →
+  have mem : ∀ x, x ∈ (openingTree o₁.height (o₁.leaves.map fun (i, p) => (i, hashLeaf ms o₁.tree i p))
+        o₁.sibs).nodes ms o₁.tree o₁.height 0 ++
+      (openingTree o₂.height (o₂.leaves.map fun (i, p) => (i, hashLeaf ms o₂.tree i p)) o₂.sibs).nodes
+        ms o₂.tree o₂.height 0 →
       (o₁.tree, x.1, x.2.1, x.2.2.1, x.2.2.2) ∈
-        nodeCallsOf db r pf rFold₁ qIdx₁ ++ nodeCallsOf db r pf rFold₂ qIdx₂ := by
+        nodeCallsOf ms r pf rFold₁ qIdx₁ ++ nodeCallsOf ms r pf rFold₂ qIdx₂ := by
     intro x hx
     rcases List.mem_append.mp hx with hx | hx
     · exact List.mem_append_left _ (List.mem_flatMap.mpr ⟨o₁, ho₁, List.mem_map.mpr ⟨x, hx, rfl⟩⟩)
@@ -207,13 +202,13 @@ the case soundness is about; `hhonest` holds for every word's member
 query phase, open (what its proof takes: `BinPcsVerifySound`'s module doc; it is satisfiable on the
 honest branch, `BinPcsVerifySound.CWYZ26_honest_branch`). Fiat–Shamir is not a hypothesis here: the
 bound is over the interactive verifier's coins. -/
-theorem verify_opening_sound_or_collision (db : Nat) (r : Row) (hr : r.OpeningSound) (root : Bytes) (pf : Proof)
+theorem verify_opening_sound_or_collision (ms : MerkleSuite) (r : Row) (hr : r.OpeningSound) (root : Bytes) (pf : Proof)
     (N : Nat) (hN : 0 < N) (claims : List (Claim E))
     (hK : claims.length ≤ Dsig.ConcreteSecurity.BinPcsPlan.Row.maxClaims)
     (hclLen : ∀ cl ∈ claims, cl.1.length = 6 + r.shape.wordVars) (members : List BinPcsMember)
     (hhonest : ∀ m ∈ members, m.Honest r.shape claims (finalEvalOf r.finalVars) (wEvalOf claims))
-    (hbf : ∀ η α, CWYZ26_AffineBaseFoldSound r.shape (baseFoldOf db r root pf η α)
-      (members.map BinPcsMember.trueFinal) (MerkleCollision db r root pf))
+    (hbf : ∀ η α, CWYZ26_AffineBaseFoldSound r.shape (baseFoldOf ms r root pf η α)
+      (members.map BinPcsMember.trueFinal) (MerkleCollision ms r root pf))
     (hfalse : ∀ m ∈ members, ∃ cl ∈ claims, ¬ cl.Holds (committedBitTable m.wTable)) :
     let p := r.shape
     let S := BinExt320.elems
@@ -223,14 +218,14 @@ theorem verify_opening_sound_or_collision (db : Nat) (r : Row) (hr : r.OpeningSo
     let accPow := AllCoinsPow.filter fun c =>
       (c.1 % 2 ^ r.powBits == 0) &&
       binPcsVerifyAt p claims (laneEvalsOf pf) (ringPOf r claims pf) (finalOf pf)
-        (finalEvalOf r.finalVars) (wEvalOf claims) (baseFoldOf db r root pf)
+        (finalEvalOf r.finalVars) (wEvalOf claims) (baseFoldOf ms r root pf)
         c.2.1.1 c.2.1.2 c.2.2.1 c.2.2.2
     Frac.ofDiv accPow.length AllCoinsPow.length ≤ Frac.twoNeg r.openingBits ∨
-      MerkleCollision db r root pf := by
+      MerkleCollision ms r root pf := by
   intro p S AllCoins AllCoinsPow accPow
-  by_cases hc : MerkleCollision db r root pf
+  by_cases hc : MerkleCollision ms r root pf
   · exact .inr hc
-  · exact .inl (verify_opening_sound db r hr root pf N hN claims hK hclLen (MerkleCollision db r root pf)
+  · exact .inl (verify_opening_sound ms r hr root pf N hN claims hK hclLen (MerkleCollision ms r root pf)
       members hhonest hbf hfalse hc)
 
 end Generic
@@ -239,7 +234,7 @@ open Dsig.Compiler.SlabCircuit Dsig.Compiler.SlabPiopSound in
 /-- **The `ZKU1` verifier extracts a satisfying witness, or the Merkle event holds.** If the
 `ZKU1` verifier accepts on more than `zku1SoundnessBound` of its joint statement-and-opening coins,
 some member of the `[CWYZ26]` list projects (`extractUniformWitness`) to a witness of `c.Sat pubIo`,
-or the opening's query phase has the Merkle event `MerkleCollision u.row.target.digestBytes u.row root (pfOf cs)` at some
+or the opening's query phase has the Merkle event `MerkleCollision (.turboShake u.row.target.digestBytes) u.row root (pfOf cs)` at some
 statement coin `cs`.
 
 Who discharges each hypothesis: `hValid`, `hPubLen`, `hRows`, `hK`, `hclLen` are the plan and the
@@ -265,19 +260,19 @@ theorem uniformZkVerify_sound_extracts_sat_or_collision
     (hhonest : ∀ cStmt, ∀ m ∈ members,
       m.Honest u.row.shape (claimsOf cStmt) (finalEvalOf u.row.finalVars) (wEvalOf (claimsOf cStmt)))
     (hbf : ∀ cStmt η α, CWYZ26_AffineBaseFoldSound u.row.shape
-      (baseFoldOf u.row.target.digestBytes u.row root (pfOf cStmt) η α) (members.map BinPcsMember.trueFinal)
-      (∃ cs, MerkleCollision u.row.target.digestBytes u.row root (pfOf cs)))
+      (baseFoldOf (.turboShake u.row.target.digestBytes) u.row root (pfOf cStmt) η α) (members.map BinPcsMember.trueFinal)
+      (∃ cs, MerkleCollision (.turboShake u.row.target.digestBytes) u.row root (pfOf cs)))
     (hAbove :
       let AllZku1 := UniformZkVerifySound.zku1CoinSpace u.row N rowVars
       let acc := AllZku1.filter (UniformZkVerifySound.zku1VerifyAt u root claimsOf pfOf andP pubIoEval andTermEval)
       UniformZkVerifySound.zku1SoundnessBound u.row members.length pubIo.length rowVars <
         Frac.ofDiv acc.length AllZku1.length) :
     (∃ m ∈ members, c.Sat pubIo (UniformZkVerifySound.extractUniformWitness u P m.wTable)) ∨
-      ∃ cs, MerkleCollision u.row.target.digestBytes u.row root (pfOf cs) := by
-  by_cases hc : ∃ cs, MerkleCollision u.row.target.digestBytes u.row root (pfOf cs)
+      ∃ cs, MerkleCollision (.turboShake u.row.target.digestBytes) u.row root (pfOf cs) := by
+  by_cases hc : ∃ cs, MerkleCollision (.turboShake u.row.target.digestBytes) u.row root (pfOf cs)
   · exact .inr hc
   · exact .inl (UniformZkVerifySound.uniformZkVerify_sound_extracts_sat u hValid c P pubIo hPubLen rowVars hRows root N hN
-      claimsOf pfOf andP pubIoEval andTermEval hK hclLen hBind (∃ cs, MerkleCollision u.row.target.digestBytes u.row root (pfOf cs))
+      claimsOf pfOf andP pubIoEval andTermEval hK hclLen hBind (∃ cs, MerkleCollision (.turboShake u.row.target.digestBytes) u.row root (pfOf cs))
       hc members hhonest hbf hAbove)
 
 #assert_std_axioms hashLeafGf_eq hashLeafExt_eq not_merkleCollision_of_openings_length

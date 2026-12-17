@@ -131,7 +131,7 @@ byte `0x1B` and the final `0x80`) are, as bytes, `BinPcsVerify.hashNode` of the 
 index and the children's bytes: one `TurboSHAKE256` block of the 120 message bytes. -/
 theorem perm_hashNode (l r : List (BitVec 64)) (hl : l.length = 6) (hr : r.length = 6) (t lv ix : BitVec 64) :
     dig6 (fun i => (perm 12 (l ++ r ++ [t, lv, ix, 0x1B#64, 0x8000000000000000#64] ++ List.replicate 8 0#64)).getD i 0#64) =
-      hashNode 48 t.toNat lv.toNat ix.toNat (dig6 (l.getD · 0#64)) (dig6 (r.getD · 0#64)) := by
+      hashNode (.turboShake 48) t.toNat lv.toNat ix.toNat (dig6 (l.getD · 0#64)) (dig6 (r.getD · 0#64)) := by
   let U : List UInt64 := (l ++ r ++ [t, lv, ix]).map UInt64.ofBitVec
   have hU : U.length = 15 := by simp [U, hl, hr]
   have hmsg : dig6 (l.getD · 0#64) ++ dig6 (r.getD · 0#64) ++ le64 t.toNat ++ le64 lv.toNat ++ le64 ix.toNat =
@@ -142,8 +142,7 @@ theorem perm_hashNode (l r : List (BitVec 64)) (hl : l.length = 6) (hr : r.lengt
     simp only [← le64_wordBytes, UInt64.toNat_ofBitVec]
   have hR : (wordsBytes U).length = 120 := by rw [Dsig.Emit.Duplex.wordsBytes_length, hU]
   have hsp : (Dsig.Emit.Duplex.Permutation.keccak).sponge = Dsig.Emit.turboShake256List := rfl
-  unfold hashNode
-  rw [hsp]
+  rw [Dsig.Spine.BinPcsVerify.hashNode_turboShake, hsp]
   rw [hmsg, turboShake_eq, hR, show 120 / 136 = 0 from rfl]
   simp only [absorbFin, hR]
   let S := xorByteKs (xorByteKs (xorBytesFrom (wordsBytes U) {} 0) 120 0x1B) 135 0x80
@@ -383,7 +382,7 @@ theorem tri_nodeHashI (I : List Nat) (tree lvl idx : Nat) (l r : List Nat)
     (ht : tree ∈ I) (hv : lvl ∈ I) (hi : idx ∈ I) (hlI : ∀ x ∈ l, x ∈ I) (hrI : ∀ x ∈ r, x ∈ I) :
     Tri E (fun n _ => Ids I n) (nodeHash48 tree lvl idx l r) (fun os n _ => Ids (os ++ I) n ∧ (os.length = 6 ∧
       (l.length = 6 → r.length = 6 → E.sponge = PanZk.Zkvm.TransparentDuplex.realSponge 12 0x1F →
-        dig6 (fun k => E.w (os.getD k 0)) = hashNode 48 (E.w tree).toNat (E.w lvl).toNat (E.w idx).toNat
+        dig6 (fun k => E.w (os.getD k 0)) = hashNode (.turboShake 48) (E.w tree).toNat (E.w lvl).toNat (E.w idx).toNat
           (dig6 fun k => E.w (l.getD k 0)) (dig6 fun k => E.w (r.getD k 0))))) := by
   unfold nodeHash48
   refine tri_then E (tri_constI E I _) (fun _ => by grows) fun dom hdom => ?_
@@ -520,7 +519,7 @@ def ClimbLane (E : Env) (rid tree rootPos : Nat) : Prop :=
     if merge then cellWord H ha (1 + k) else if odd then cellWord H sa k else cellWord H ha (1 + k)
   let rw : Nat → BitVec 64 := fun k =>
     if merge then cellWord H (ha + 4#64) (1 + k) else if odd then cellWord H ha (1 + k) else cellWord H sa k
-  let out := hashNode 48 (BitVec.ofNat 64 tree).toNat curLvl.toNat (on - curHalf).toNat (dig6 lw) (dig6 rw)
+  let out := hashNode (.turboShake 48) (BitVec.ofNat 64 tree).toNat curLvl.toNat (on - curHalf).toNat (dig6 lw) (dig6 rw)
   let ta := E.w 3 + E.w 1 <<< 2
   let spn := if merge then E.w 2 else E.w 2 + 1#64
   let hpn := if merge then E.w 0 + 2#64 else E.w 0 + 1#64

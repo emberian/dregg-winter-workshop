@@ -4,8 +4,8 @@ import Dsig.Tactics.StdAxioms
 /-!
 # `Dsig.Spine.BinPcsPaths` — the canopy-path encoding of an addressed Merkle opening, beside the merged one
 
-wire.md 3.1, 3.3: one commitment, the root of one addressed binary tree of `db`-byte digests
-(`DigestWidth`) for stage `tree`,
+wire.md 3.1, 3.3: one commitment, the root of one addressed binary tree in a Merkle hash suite
+(`MerkleSuite`: TurboSHAKE256 or Keccak-256 at a digest width) for stage `tree`,
 and two encodings of an opening. Every internal node at level `lvl ≥ 1` above the leaves and
 0-based horizontal index `idx` within `lvl` hashes `(tree, lvl, idx)` with its two children
 (`Dsig.Spine.BinPcsVerify.hashNode`). The merged opening (encoding 0) is
@@ -44,55 +44,55 @@ namespace Dsig.Spine.BinPcsPaths
 
 set_option autoImplicit false
 
-open Dsig.Spine.BinPcsVerify (Bytes hashNode climbOne climb climbAll increasing rootFromOpening)
+open Dsig.Spine.BinPcsVerify (Bytes MerkleSuite hashNode climbOne climb climbAll increasing rootFromOpening)
 open Dsig.Emit.Duplex (Permutation)
 
-/-! Every definition and theorem below the teeth holds for any permutation and digest width `db`:
+/-! Every definition and theorem below the teeth holds for any permutation and Merkle suite `ms`:
 the hashes are those of the `Permutation` instance in scope (`Permutation.keccak` when none is
-given), squeezed to `db` bytes. The teeth are at `48` bytes. -/
+given) in the suite. The teeth are at `.turboShake 48`. -/
 
 section Generic
 
-variable [Permutation] {db : Nat}
+variable [Permutation] {ms : MerkleSuite}
 
 /-! ## The canopy-path verifier (wire.md 3.3, encoding 1) -/
 
 /-- A digest at `(tree, lvl, i)` climbed through its siblings (`bin_climb_path` starts at `lvl = 0`). -/
-def climbPath (db tree lvl i : Nat) (d : Bytes) : List Bytes → Bytes
+def climbPath (ms : MerkleSuite) (tree lvl i : Nat) (d : Bytes) : List Bytes → Bytes
   | [] => d
   | s :: ss =>
-    climbPath db tree (lvl + 1) (i / 2)
-      (if i % 2 == 0 then hashNode db tree (lvl + 1) (i / 2) d s else hashNode db tree (lvl + 1) (i / 2) s d) ss
+    climbPath ms tree (lvl + 1) (i / 2)
+      (if i % 2 == 0 then hashNode ms tree (lvl + 1) (i / 2) d s else hashNode ms tree (lvl + 1) (i / 2) s d) ss
 
 /-- One level `lvl` of the fixed tree over the canopy: adjacent nodes hashed in pairs starting at
 horizontal index `idx`. -/
-def pairUp (db tree lvl idx : Nat) : List Bytes → List Bytes
-  | a :: b :: rest => hashNode db tree lvl idx a b :: pairUp db tree lvl (idx + 1) rest
+def pairUp (ms : MerkleSuite) (tree lvl idx : Nat) : List Bytes → List Bytes
+  | a :: b :: rest => hashNode ms tree lvl idx a b :: pairUp ms tree lvl (idx + 1) rest
   | _ => []
 
 /-- The root of a fixed subtree of depth `c` over `2^c` canopy nodes at level `baseLvl`, starting
 at horizontal index `2^c * idx` within `baseLvl` (root at `(baseLvl + c, idx)`). -/
-def canopyRootAt (db tree : Nat) : Nat → Nat → Nat → List Bytes → Bytes
+def canopyRootAt (ms : MerkleSuite) (tree : Nat) : Nat → Nat → Nat → List Bytes → Bytes
   | _, _, 0, l => l.headD []
   | baseLvl, idx, c + 1, l =>
-    canopyRootAt db tree (baseLvl + 1) idx c (pairUp db tree (baseLvl + 1) (2 ^ c * idx) l)
+    canopyRootAt ms tree (baseLvl + 1) idx c (pairUp ms tree (baseLvl + 1) (2 ^ c * idx) l)
 
 /-- The root of the fixed tree over `2^c` canopy nodes at level `baseLvl = h - c` (`bin_canopy_root`). -/
-def canopyRoot (db tree baseLvl c : Nat) (canopy : List Bytes) : Bytes :=
-  canopyRootAt db tree baseLvl 0 c canopy
+def canopyRoot (ms : MerkleSuite) (tree baseLvl c : Nat) (canopy : List Bytes) : Bytes :=
+  canopyRootAt ms tree baseLvl 0 c canopy
 
 /-- One query `(i, d, path)` alone: in range, `h - c` siblings, and the climb of `d` from `(0, i)`
 is the canopy node at `i >>> (h - c)`. -/
-def queryOk (db tree h c : Nat) (canopy : List Bytes) (q : Nat × Bytes × List Bytes) : Bool :=
+def queryOk (ms : MerkleSuite) (tree h c : Nat) (canopy : List Bytes) (q : Nat × Bytes × List Bytes) : Bool :=
   q.1 < 2 ^ h && q.2.2.length == h - c &&
-    canopy[q.1 >>> (h - c)]? == some (climbPath db tree 0 q.1 q.2.1 q.2.2)
+    canopy[q.1 >>> (h - c)]? == some (climbPath ms tree 0 q.1 q.2.1 q.2.2)
 
 /-- The canopy-path verifier for stage `tree` of height `h`, canopy depth `c`: every query checked
 alone against the canopy, the canopy hashed once to the root. -/
-def rootFromPaths (db tree h c : Nat) (canopy : List Bytes) (queries : List (Nat × Bytes × List Bytes)) :
+def rootFromPaths (ms : MerkleSuite) (tree h c : Nat) (canopy : List Bytes) (queries : List (Nat × Bytes × List Bytes)) :
     Option Bytes :=
-  if c ≤ h ∧ canopy.length = 2 ^ c ∧ queries.all (queryOk db tree h c canopy) = true then
-    some (canopyRoot db tree (h - c) c canopy)
+  if c ≤ h ∧ canopy.length = 2 ^ c ∧ queries.all (queryOk ms tree h c canopy) = true then
+    some (canopyRoot ms tree (h - c) c canopy)
   else none
 
 /-! ## Pruned trees and consistency -/
@@ -108,12 +108,12 @@ namespace PTree
 
 /-- The addressed digest of a subtree of height `k` (level `k` above the leaves) at horizontal
 index `idx` within level `k`, in stage `tree`. -/
-def hash (db tree : Nat) : Nat → Nat → PTree → Bytes
+def hash (ms : MerkleSuite) (tree : Nat) : Nat → Nat → PTree → Bytes
   | _, _, hidden d => d
   | _, _, leaf d => d
   | 0, _, node _ _ => []
   | k + 1, idx, node l r =>
-    hashNode db tree (k + 1) idx (l.hash db tree k (2 * idx)) (r.hash db tree k (2 * idx + 1))
+    hashNode ms tree (k + 1) idx (l.hash ms tree k (2 * idx)) (r.hash ms tree k (2 * idx + 1))
 
 /-- An index moved right by `k`. -/
 def sh (k : Nat) (p : Nat × Bytes) : Nat × Bytes := (p.1 + k, p.2)
@@ -127,13 +127,13 @@ def leaves : Nat → PTree → List (Nat × Bytes)
 
 /-- The addressed internal-node calls `(lvl, idx, leftDigest, rightDigest)` of a subtree of height
 `k` at horizontal index `idx` within level `k`, in stage `tree`. -/
-def nodes (db tree : Nat) : Nat → Nat → PTree → List (Nat × Nat × Bytes × Bytes)
+def nodes (ms : MerkleSuite) (tree : Nat) : Nat → Nat → PTree → List (Nat × Nat × Bytes × Bytes)
   | _, _, hidden _ => []
   | _, _, leaf _ => []
   | 0, _, node _ _ => []
   | k + 1, idx, node l r =>
-    l.nodes db tree k (2 * idx) ++ r.nodes db tree k (2 * idx + 1) ++
-      [(k + 1, idx, l.hash db tree k (2 * idx), r.hash db tree k (2 * idx + 1))]
+    l.nodes ms tree k (2 * idx) ++ r.nodes ms tree k (2 * idx + 1) ++
+      [(k + 1, idx, l.hash ms tree k (2 * idx), r.hash ms tree k (2 * idx + 1))]
 
 end PTree
 
@@ -147,21 +147,21 @@ inductive Shaped : Nat → PTree → Prop
 
 /-- The leaf set `L` is consistent with the root `R` of stage `tree` of height `h`: some pruned
 tree of that shape hashes to `R` at `(h, 0)` and has exactly the leaves `L`. -/
-def Consistent (db tree h : Nat) (L : List (Nat × Bytes)) (R : Bytes) : Prop :=
-  ∃ t : PTree, Shaped h t ∧ t.hash db tree h 0 = R ∧ t.leaves h = L
+def Consistent (ms : MerkleSuite) (tree h : Nat) (L : List (Nat × Bytes)) (R : Bytes) : Prop :=
+  ∃ t : PTree, Shaped h t ∧ t.hash ms tree h 0 = R ∧ t.leaves h = L
 
 /-- A same-address collision of `hashNode tree` among the addressed node calls `S`: two distinct
 child pairs `(l₁, r₁) ≠ (l₂, r₂)` hashed at one `(lvl, idx)` to the same digest. Nodes at different
 addresses are distinct inputs and never meet in a path or tree comparison. -/
-def CollisionAmong (db tree : Nat) (S : List (Nat × Nat × Bytes × Bytes)) : Prop :=
+def CollisionAmong (ms : MerkleSuite) (tree : Nat) (S : List (Nat × Nat × Bytes × Bytes)) : Prop :=
   ∃ lvl idx l₁ r₁ l₂ r₂,
     (lvl, idx, l₁, r₁) ∈ S ∧ (lvl, idx, l₂, r₂) ∈ S ∧ (l₁, r₁) ≠ (l₂, r₂) ∧
-    hashNode db tree lvl idx l₁ r₁ = hashNode db tree lvl idx l₂ r₂
+    hashNode ms tree lvl idx l₁ r₁ = hashNode ms tree lvl idx l₂ r₂
 
 theorem hashNode_inj_on {tree : Nat} {S : List (Nat × Nat × Bytes × Bytes)}
-    (hnc : ¬CollisionAmong db tree S) {lvl idx : Nat} {l₁ r₁ l₂ r₂ : Bytes}
+    (hnc : ¬CollisionAmong ms tree S) {lvl idx : Nat} {l₁ r₁ l₂ r₂ : Bytes}
     (hx : (lvl, idx, l₁, r₁) ∈ S) (hy : (lvl, idx, l₂, r₂) ∈ S)
-    (h : hashNode db tree lvl idx l₁ r₁ = hashNode db tree lvl idx l₂ r₂) : (l₁, r₁) = (l₂, r₂) :=
+    (h : hashNode ms tree lvl idx l₁ r₁ = hashNode ms tree lvl idx l₂ r₂) : (l₁, r₁) = (l₂, r₂) :=
   Classical.byContradiction fun hne => hnc ⟨lvl, idx, l₁, r₁, l₂, r₂, hx, hy, hne, h⟩
 
 /-! ## Facts about indices -/
@@ -262,13 +262,13 @@ def merge : PTree → PTree → PTree
   | .node l r, .node l' r' => .node (merge l l') (merge r r')
   | a, _ => a
 
-theorem merge_spec {tree : Nat} {S : List (Nat × Nat × Bytes × Bytes)} (hnc : ¬CollisionAmong db tree S) :
+theorem merge_spec {tree : Nat} {S : List (Nat × Nat × Bytes × Bytes)} (hnc : ¬CollisionAmong ms tree S) :
     ∀ {k : Nat} (idx : Nat) {a b : PTree}, Shaped k a → Shaped k b →
-      a.hash db tree k idx = b.hash db tree k idx →
-      (∀ x ∈ a.nodes db tree k idx, x ∈ S) → (∀ x ∈ b.nodes db tree k idx, x ∈ S) →
-      Shaped k (merge a b) ∧ (merge a b).hash db tree k idx = a.hash db tree k idx ∧
+      a.hash ms tree k idx = b.hash ms tree k idx →
+      (∀ x ∈ a.nodes ms tree k idx, x ∈ S) → (∀ x ∈ b.nodes ms tree k idx, x ∈ S) →
+      Shaped k (merge a b) ∧ (merge a b).hash ms tree k idx = a.hash ms tree k idx ∧
         (∀ p, p ∈ (merge a b).leaves k ↔ p ∈ a.leaves k ∨ p ∈ b.leaves k) ∧
-        ∀ x ∈ (merge a b).nodes db tree k idx, x ∈ a.nodes db tree k idx ∨ x ∈ b.nodes db tree k idx
+        ∀ x ∈ (merge a b).nodes ms tree k idx, x ∈ a.nodes ms tree k idx ∨ x ∈ b.nodes ms tree k idx
   | _, idx, _, b, .hidden k d, hb, he, _, _ => by
     refine ⟨hb, he.symm, fun p => ?_, fun x hx => .inr hx⟩
     simp [merge, leaves]
@@ -286,12 +286,12 @@ theorem merge_spec {tree : Nat} {S : List (Nat × Nat × Bytes × Bytes)} (hnc :
       rename_i l' r'
       simp only [PTree.hash] at he
       have e := hashNode_inj_on hnc
-        (hSa (k + 1, idx, l.hash db tree k (2 * idx), r.hash db tree k (2 * idx + 1)) (by simp [PTree.nodes]))
-        (hSb (k + 1, idx, l'.hash db tree k (2 * idx), r'.hash db tree k (2 * idx + 1)) (by simp [PTree.nodes])) he
+        (hSa (k + 1, idx, l.hash ms tree k (2 * idx), r.hash ms tree k (2 * idx + 1)) (by simp [PTree.nodes]))
+        (hSb (k + 1, idx, l'.hash ms tree k (2 * idx), r'.hash ms tree k (2 * idx + 1)) (by simp [PTree.nodes])) he
       simp only [Prod.mk.injEq] at e
       obtain ⟨e1, e2⟩ := e
-      have sub {t u : PTree} (h : ∀ x ∈ (PTree.node t u).nodes db tree (k + 1) idx, x ∈ S) :
-          (∀ x ∈ t.nodes db tree k (2 * idx), x ∈ S) ∧ ∀ x ∈ u.nodes db tree k (2 * idx + 1), x ∈ S :=
+      have sub {t u : PTree} (h : ∀ x ∈ (PTree.node t u).nodes ms tree (k + 1) idx, x ∈ S) :
+          (∀ x ∈ t.nodes ms tree k (2 * idx), x ∈ S) ∧ ∀ x ∈ u.nodes ms tree k (2 * idx + 1), x ∈ S :=
         ⟨fun x hx => h x (by simp [PTree.nodes, hx]), fun x hx => h x (by simp [PTree.nodes, hx])⟩
       obtain ⟨sl, hl1, ml, pl⟩ := merge_spec hnc (2 * idx) hl hl' e1 (sub hSa).1 (sub hSb).1
       obtain ⟨sr, hr1, mr, pr⟩ := merge_spec hnc (2 * idx + 1) hr hr' e2 (sub hSa).2 (sub hSb).2
@@ -326,8 +326,8 @@ def pathTree (i : Nat) (t : PTree) : List Bytes → PTree
   | s :: ss => pathTree (i / 2) (if i % 2 == 0 then .node t (.hidden s) else .node (.hidden s) t) ss
 
 theorem pathTree_hash (tree : Nat) : ∀ (ss : List Bytes) (lvl i : Nat) (t : PTree),
-    (pathTree i t ss).hash db tree (lvl + ss.length) (i / 2 ^ ss.length) =
-      climbPath db tree lvl i (t.hash db tree lvl i) ss
+    (pathTree i t ss).hash ms tree (lvl + ss.length) (i / 2 ^ ss.length) =
+      climbPath ms tree lvl i (t.hash ms tree lvl i) ss
   | [], lvl, i, t => by rw [List.length_nil, Nat.add_zero, Nat.pow_zero, Nat.div_one]; rfl
   | s :: ss, lvl, i, t => by
     simp only [pathTree, climbPath, List.length_cons]
@@ -379,7 +379,7 @@ theorem pathTree_leaves : ∀ (ss : List Bytes) (i0 k : Nat) (t : PTree) (d : By
 /-! ## The fixed tree over the canopy -/
 
 theorem pairUp_append (tree lvl : Nat) : ∀ (a b : List Bytes) (idx : Nat), a.length % 2 = 0 →
-    pairUp db tree lvl idx (a ++ b) = pairUp db tree lvl idx a ++ pairUp db tree lvl (idx + a.length / 2) b
+    pairUp ms tree lvl idx (a ++ b) = pairUp ms tree lvl idx a ++ pairUp ms tree lvl (idx + a.length / 2) b
   | [], _, _, _ => rfl
   | [_], _, _, h => by simp at h
   | x :: y :: a, b, idx, h => by
@@ -392,16 +392,16 @@ theorem pairUp_append (tree lvl : Nat) : ∀ (a b : List Bytes) (idx : Nat), a.l
       show idx + 1 + a.length / 2 = idx + (a.length / 2 + 1) by omega]
 
 theorem length_pairUp (tree lvl : Nat) : ∀ (l : List Bytes) (idx : Nat),
-    (pairUp db tree lvl idx l).length = l.length / 2
+    (pairUp ms tree lvl idx l).length = l.length / 2
   | [], _ => rfl
   | [_], _ => by simp [pairUp]
   | x :: y :: l, idx => by simp only [pairUp, List.length_cons, length_pairUp tree lvl l]; omega
 
 theorem canopyRootAt_append (tree : Nat) : ∀ (c baseLvl idx : Nat) (a b : List Bytes),
     a.length = 2 ^ c → b.length = 2 ^ c →
-    canopyRootAt db tree baseLvl idx (c + 1) (a ++ b) =
-      hashNode db tree (baseLvl + c + 1) idx (canopyRootAt db tree baseLvl (2 * idx) c a)
-        (canopyRootAt db tree baseLvl (2 * idx + 1) c b)
+    canopyRootAt ms tree baseLvl idx (c + 1) (a ++ b) =
+      hashNode ms tree (baseLvl + c + 1) idx (canopyRootAt ms tree baseLvl (2 * idx) c a)
+        (canopyRootAt ms tree baseLvl (2 * idx + 1) c b)
   | 0, baseLvl, idx, a, b, ha, hb => by
     obtain ⟨x, rfl⟩ := List.length_eq_one_iff.mp (by simpa using ha)
     obtain ⟨y, rfl⟩ := List.length_eq_one_iff.mp (by simpa using hb)
@@ -409,18 +409,18 @@ theorem canopyRootAt_append (tree : Nat) : ∀ (c baseLvl idx : Nat) (a b : List
       List.headD_cons, Nat.add_zero]
   | c + 1, baseLvl, idx, a, b, ha, hb => by
     have hp : 2 ^ (c + 1) = 2 ^ c * 2 := Nat.pow_succ ..
-    show canopyRootAt db tree (baseLvl + 1) idx (c + 1) (pairUp db tree (baseLvl + 1) (2 ^ (c + 1) * idx) (a ++ b)) =
-      hashNode db tree (baseLvl + (c + 1) + 1) idx
-        (canopyRootAt db tree (baseLvl + 1) (2 * idx) c (pairUp db tree (baseLvl + 1) (2 ^ c * (2 * idx)) a))
-        (canopyRootAt db tree (baseLvl + 1) (2 * idx + 1) c (pairUp db tree (baseLvl + 1) (2 ^ c * (2 * idx + 1)) b))
+    show canopyRootAt ms tree (baseLvl + 1) idx (c + 1) (pairUp ms tree (baseLvl + 1) (2 ^ (c + 1) * idx) (a ++ b)) =
+      hashNode ms tree (baseLvl + (c + 1) + 1) idx
+        (canopyRootAt ms tree (baseLvl + 1) (2 * idx) c (pairUp ms tree (baseLvl + 1) (2 ^ c * (2 * idx)) a))
+        (canopyRootAt ms tree (baseLvl + 1) (2 * idx + 1) c (pairUp ms tree (baseLvl + 1) (2 ^ c * (2 * idx + 1)) b))
     rw [pairUp_append tree (baseLvl + 1) a b (2 ^ (c + 1) * idx) (by rw [ha, hp]; omega)]
     have hidx1 : 2 ^ (c + 1) * idx = 2 ^ c * (2 * idx) := by rw [hp]; ac_rfl
     have hidx2 : 2 ^ c * (2 * idx) + a.length / 2 = 2 ^ c * (2 * idx + 1) := by
       rw [ha, hp, Nat.mul_add, Nat.mul_one, Nat.mul_div_cancel _ (by decide)]
     rw [hidx1, hidx2]
     have hrec := canopyRootAt_append tree c (baseLvl + 1) idx
-      (pairUp db tree (baseLvl + 1) (2 ^ c * (2 * idx)) a)
-      (pairUp db tree (baseLvl + 1) (2 ^ c * (2 * idx + 1)) b)
+      (pairUp ms tree (baseLvl + 1) (2 ^ c * (2 * idx)) a)
+      (pairUp ms tree (baseLvl + 1) (2 ^ c * (2 * idx + 1)) b)
       (by rw [length_pairUp, ha, hp]; omega) (by rw [length_pairUp, hb, hp]; omega)
     rwa [show baseLvl + 1 + c + 1 = baseLvl + (c + 1) + 1 by omega] at hrec
 
@@ -434,9 +434,9 @@ theorem map_range_append {β : Type} (f : Nat → β) (n m : Nat) :
   rw [List.range_add, List.map_append, List.map_map]; rfl
 
 theorem fullTree_hash (tree : Nat) : ∀ (c k idx : Nat) (ts : List PTree), ts.length = 2 ^ c →
-    (fullTree c ts).hash db tree (k + c) idx =
-      canopyRootAt db tree k idx c
-        ((List.range (2 ^ c)).map fun j => (ts.getD j (.hidden [])).hash db tree k (2 ^ c * idx + j))
+    (fullTree c ts).hash ms tree (k + c) idx =
+      canopyRootAt ms tree k idx c
+        ((List.range (2 ^ c)).map fun j => (ts.getD j (.hidden [])).hash ms tree k (2 ^ c * idx + j))
   | 0, k, idx, ts, h => by
     obtain ⟨t, rfl⟩ := List.length_eq_one_iff.mp (by simpa using h)
     simp [fullTree, canopyRootAt]
@@ -450,9 +450,9 @@ theorem fullTree_hash (tree : Nat) : ∀ (c k idx : Nat) (ts : List PTree), ts.l
     have hsplit : 2 ^ (c + 1) = 2 ^ c + 2 ^ c := by rw [hp]; omega
     rw [hsplit, map_range_append]
     have hL : ((List.range (2 ^ c)).map fun j =>
-        (ts.getD j (.hidden [])).hash db tree k ((2 ^ c + 2 ^ c) * idx + j)) =
+        (ts.getD j (.hidden [])).hash ms tree k ((2 ^ c + 2 ^ c) * idx + j)) =
         ((List.range (2 ^ c)).map fun j =>
-          ((ts.take (2 ^ c)).getD j (.hidden [])).hash db tree k (2 ^ c * (2 * idx) + j)) := by
+          ((ts.take (2 ^ c)).getD j (.hidden [])).hash ms tree k (2 ^ c * (2 * idx) + j)) := by
       refine List.map_congr_left fun j hj => ?_
       have hj' := List.mem_range.mp hj
       have hget : (ts.take (2 ^ c)).getD j (.hidden []) = ts.getD j (.hidden []) := by
@@ -461,9 +461,9 @@ theorem fullTree_hash (tree : Nat) : ∀ (c k idx : Nat) (ts : List PTree), ts.l
         rw [Nat.two_mul, Nat.add_mul, Nat.mul_add]
       rw [hget, hid]
     have hR : ((List.range (2 ^ c)).map fun j =>
-        (ts.getD (2 ^ c + j) (.hidden [])).hash db tree k ((2 ^ c + 2 ^ c) * idx + (2 ^ c + j))) =
+        (ts.getD (2 ^ c + j) (.hidden [])).hash ms tree k ((2 ^ c + 2 ^ c) * idx + (2 ^ c + j))) =
         ((List.range (2 ^ c)).map fun j =>
-          ((ts.drop (2 ^ c)).getD j (.hidden [])).hash db tree k (2 ^ c * (2 * idx + 1) + j)) := by
+          ((ts.drop (2 ^ c)).getD j (.hidden [])).hash ms tree k (2 ^ c * (2 * idx + 1) + j)) := by
       refine List.map_congr_left fun j _ => ?_
       have hget : (ts.drop (2 ^ c)).getD j (.hidden []) = ts.getD (2 ^ c + j) (.hidden []) := by
         simp only [List.getD_eq_getElem?_getD, List.getElem?_drop]
@@ -529,7 +529,7 @@ def qTree (h c : Nat) (canopy : List Bytes) (q : Nat × Bytes × List Bytes) : P
 
 theorem range_map_hidden_hash (tree k : Nat) (canopy : List Bytes) (n : Nat) (hlen : canopy.length = n) :
     ((List.range n).map fun j =>
-      ((canopy.map PTree.hidden).getD j (.hidden [])).hash db tree k j) = canopy := by
+      ((canopy.map PTree.hidden).getD j (.hidden [])).hash ms tree k j) = canopy := by
   apply List.ext_getElem?
   intro j
   by_cases hj : j < n
@@ -541,8 +541,8 @@ theorem range_map_hidden_hash (tree k : Nat) (canopy : List Bytes) (n : Nat) (hl
   · rw [List.getElem?_eq_none (by simp; omega), List.getElem?_eq_none (by omega)]
 
 theorem qTree_spec {tree h c : Nat} {canopy : List Bytes} {q : Nat × Bytes × List Bytes} (hch : c ≤ h)
-    (hlen : canopy.length = 2 ^ c) (hq : queryOk db tree h c canopy q = true) :
-    Shaped h (qTree h c canopy q) ∧ (qTree h c canopy q).hash db tree h 0 = canopyRoot db tree (h - c) c canopy ∧
+    (hlen : canopy.length = 2 ^ c) (hq : queryOk ms tree h c canopy q = true) :
+    Shaped h (qTree h c canopy q) ∧ (qTree h c canopy q).hash ms tree h 0 = canopyRoot ms tree (h - c) c canopy ∧
       ∀ p, p ∈ (qTree h c canopy q).leaves h ↔ p = (q.1, q.2.1) := by
   obtain ⟨i, d, ss⟩ := q
   simp only [queryOk, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at hq
@@ -554,7 +554,7 @@ theorem qTree_spec {tree h c : Nat} {canopy : List Bytes} {q : Nat × Bytes × L
   have hp : i / 2 ^ (h - c) < 2 ^ c := (Nat.div_lt_iff_lt_mul hpos).mpr (by rw [← hpow]; exact hi)
   have hP := pathTree_shaped ss i 0 (.leaf d) (.leaf d)
   rw [Nat.zero_add, hss] at hP
-  have hPh := pathTree_hash (db := db) tree ss 0 i (.leaf d)
+  have hPh := pathTree_hash (ms := ms) tree ss 0 i (.leaf d)
   rw [Nat.zero_add, hss] at hPh
   have hPl := pathTree_leaves ss i 0 (.leaf d) d (by simp [leaves, Nat.mod_one])
   simp only [Nat.pow_zero, Nat.div_one, Nat.zero_add, hss] at hPl
@@ -567,7 +567,7 @@ theorem qTree_spec {tree h c : Nat} {canopy : List Bytes} {q : Nat × Bytes × L
       · simp only [List.mem_map] at ht; obtain ⟨_, _, rfl⟩ := ht; exact .hidden _ _
       · exact hP)
     rwa [hk] at this
-  · have hfth := fullTree_hash (db := db) tree c (h - c) 0 _ hts
+  · have hfth := fullTree_hash (ms := ms) tree c (h - c) 0 _ hts
     rw [hk] at hfth
     rw [hfth]
     unfold canopyRoot
@@ -608,17 +608,17 @@ theorem qTree_spec {tree h c : Nat} {canopy : List Bytes} {q : Nat × Bytes × L
       simp only [Prod.mk.injEq, and_true]
       rw [Nat.mul_comm]; exact (Nat.div_add_mod i _).symm
 
-theorem foldl_merge {tree : Nat} {S : List (Nat × Nat × Bytes × Bytes)} (hnc : ¬CollisionAmong db tree S)
+theorem foldl_merge {tree : Nat} {S : List (Nat × Nat × Bytes × Bytes)} (hnc : ¬CollisionAmong ms tree S)
     {h : Nat} {R : Bytes} (f : Nat × Bytes × List Bytes → PTree) :
-    ∀ (Q : List (Nat × Bytes × List Bytes)) (acc : PTree), Shaped h acc → acc.hash db tree h 0 = R →
-      (∀ x ∈ acc.nodes db tree h 0, x ∈ S) →
-      (∀ q ∈ Q, Shaped h (f q) ∧ (f q).hash db tree h 0 = R ∧ (∀ p, p ∈ (f q).leaves h ↔ p = (q.1, q.2.1)) ∧
-        ∀ x ∈ (f q).nodes db tree h 0, x ∈ S) →
+    ∀ (Q : List (Nat × Bytes × List Bytes)) (acc : PTree), Shaped h acc → acc.hash ms tree h 0 = R →
+      (∀ x ∈ acc.nodes ms tree h 0, x ∈ S) →
+      (∀ q ∈ Q, Shaped h (f q) ∧ (f q).hash ms tree h 0 = R ∧ (∀ p, p ∈ (f q).leaves h ↔ p = (q.1, q.2.1)) ∧
+        ∀ x ∈ (f q).nodes ms tree h 0, x ∈ S) →
       Shaped h (Q.foldl (fun a q => merge a (f q)) acc) ∧
-        (Q.foldl (fun a q => merge a (f q)) acc).hash db tree h 0 = R ∧
+        (Q.foldl (fun a q => merge a (f q)) acc).hash ms tree h 0 = R ∧
         (∀ p, p ∈ (Q.foldl (fun a q => merge a (f q)) acc).leaves h ↔
           p ∈ acc.leaves h ∨ p ∈ Q.map (fun q => (q.1, q.2.1))) ∧
-        ∀ x ∈ (Q.foldl (fun a q => merge a (f q)) acc).nodes db tree h 0, x ∈ S
+        ∀ x ∈ (Q.foldl (fun a q => merge a (f q)) acc).nodes ms tree h 0, x ∈ S
   | [], acc, hs, he, hS, _ => ⟨hs, he, fun p => by simp, hS⟩
   | q :: Q, acc, hs, he, hS, hQ => by
     obtain ⟨hs1, he1, hl1, hS1⟩ := hQ q (by simp)
@@ -640,10 +640,10 @@ theorem foldl_merge {tree : Nat} {S : List (Nat × Nat × Bytes × Bytes)} (hnc 
 
 /-- The addressed node calls of the trees the queries describe: the canopy's fixed tree and, per
 query, that tree with the query's path under its canopy node. -/
-def pathsNodes (db tree h c : Nat) (canopy : List Bytes) (Q : List (Nat × Bytes × List Bytes)) :
+def pathsNodes (ms : MerkleSuite) (tree h c : Nat) (canopy : List Bytes) (Q : List (Nat × Bytes × List Bytes)) :
     List (Nat × Nat × Bytes × Bytes) :=
-  (fullTree c (canopy.map .hidden)).nodes db tree h 0 ++
-    Q.flatMap fun q => (qTree h c canopy q).nodes db tree h 0
+  (fullTree c (canopy.map .hidden)).nodes ms tree h 0 ++
+    Q.flatMap fun q => (qTree h c canopy q).nodes ms tree h 0
 
 /-- The pruned tree the queries describe: their trees merged into the canopy's fixed tree. -/
 def pathsTree (h c : Nat) (canopy : List Bytes) (Q : List (Nat × Bytes × List Bytes)) : PTree :=
@@ -652,11 +652,11 @@ def pathsTree (h c : Nat) (canopy : List Bytes) (Q : List (Nat × Bytes × List 
 /-- Accepted queries without a same-address collision among `pathsNodes` describe a pruned tree of
 height `h` with root `R` whose leaves are the queries' pairs. -/
 theorem rootFromPaths_tree (tree h c : Nat) (canopy : List Bytes) (Q : List (Nat × Bytes × List Bytes))
-    (R : Bytes) (hacc : rootFromPaths db tree h c canopy Q = some R)
-    (hnc : ¬CollisionAmong db tree (pathsNodes db tree h c canopy Q)) :
-    Shaped h (pathsTree h c canopy Q) ∧ (pathsTree h c canopy Q).hash db tree h 0 = R ∧
+    (R : Bytes) (hacc : rootFromPaths ms tree h c canopy Q = some R)
+    (hnc : ¬CollisionAmong ms tree (pathsNodes ms tree h c canopy Q)) :
+    Shaped h (pathsTree h c canopy Q) ∧ (pathsTree h c canopy Q).hash ms tree h 0 = R ∧
       (∀ p, p ∈ (pathsTree h c canopy Q).leaves h ↔ p ∈ Q.map (fun q => (q.1, q.2.1))) ∧
-      ∀ x ∈ (pathsTree h c canopy Q).nodes db tree h 0, x ∈ pathsNodes db tree h c canopy Q := by
+      ∀ x ∈ (pathsTree h c canopy Q).nodes ms tree h 0, x ∈ pathsNodes ms tree h c canopy Q := by
   unfold rootFromPaths at hacc
   split at hacc
   · rename_i hc
@@ -669,7 +669,7 @@ theorem rootFromPaths_tree (tree h c : Nat) (canopy : List Bytes) (Q : List (Nat
     have s0 := fullTree_shaped c (h - c) _ hts (fun t ht => by
       simp only [List.mem_map] at ht; obtain ⟨_, _, rfl⟩ := ht; exact .hidden _ _)
     rw [hk] at s0
-    have e0 : (fullTree c (canopy.map PTree.hidden)).hash db tree h 0 = canopyRoot db tree (h - c) c canopy := by
+    have e0 : (fullTree c (canopy.map PTree.hidden)).hash ms tree h 0 = canopyRoot ms tree (h - c) c canopy := by
       conv => lhs; rw [← hk]
       rw [fullTree_hash tree c (h - c) 0 _ hts]
       simp only [Nat.mul_zero, Nat.zero_add]
@@ -696,11 +696,11 @@ stage `tree` with root `R` whose leaves are exactly the queries' `(index, digest
 increasing in index (so the pairs sorted and deduplicated), or there is a same-address collision
 of `hashNode tree` among the addressed node calls the canopy and the queries make. -/
 theorem rootFromPaths_sound (tree h c : Nat) (canopy : List Bytes) (Q : List (Nat × Bytes × List Bytes))
-    (R : Bytes) (hacc : rootFromPaths db tree h c canopy Q = some R) :
+    (R : Bytes) (hacc : rootFromPaths ms tree h c canopy Q = some R) :
     (∃ L : List (Nat × Bytes), increasing (L.map (·.1)) = true ∧
-        (∀ p, p ∈ L ↔ p ∈ Q.map (fun q => (q.1, q.2.1))) ∧ Consistent db tree h L R) ∨
-      CollisionAmong db tree (pathsNodes db tree h c canopy Q) := by
-  by_cases hnc : CollisionAmong db tree (pathsNodes db tree h c canopy Q)
+        (∀ p, p ∈ L ↔ p ∈ Q.map (fun q => (q.1, q.2.1))) ∧ Consistent ms tree h L R) ∨
+      CollisionAmong ms tree (pathsNodes ms tree h c canopy Q) := by
+  by_cases hnc : CollisionAmong ms tree (pathsNodes ms tree h c canopy Q)
   · exact .inr hnc
   obtain ⟨sT, eT, lT, _⟩ := rootFromPaths_tree tree h c canopy Q R hacc hnc
   exact .inl ⟨_, (increasing_iff _).2 (leaves_bound sT).2, lT, _, sT, eT, rfl⟩
@@ -731,8 +731,8 @@ def tClimbAll : Nat → List (Nat × PTree) → List Bytes → Option (List (Nat
 
 /-- A positioned tree's digest at depth `k` below the root (heap indices in `[2^k, 2^(k+1))`) and
 height `j` above the leaves. -/
-def hp (db tree k j : Nat) (x : Nat × PTree) : Nat × Bytes :=
-  (x.1, x.2.hash db tree j (x.1 - 2 ^ k))
+def hp (ms : MerkleSuite) (tree k j : Nat) (x : Nat × PTree) : Nat × Bytes :=
+  (x.1, x.2.hash ms tree j (x.1 - 2 ^ k))
 
 theorem xor_one (n : Nat) : n ^^^ 1 = 2 * (n / 2) + (1 - n % 2) := by
   apply Nat.eq_of_testBit_eq
@@ -764,8 +764,8 @@ def HL (j : Nat) (lv : List (Nat × PTree)) : List (Nat × Bytes) :=
   lv.flatMap fun x => (x.2.leaves j).map fun q => (x.1 * 2 ^ j + q.1, q.2)
 
 theorem climbOne_hp (tree k j n : Nat) (t : PTree) (sibs : List Bytes) (hn : 2 ^ (k + 1) ≤ n) :
-    climbOne db tree (j + 1) (2 ^ k) n (t.hash db tree j (n - 2 ^ (k + 1))) sibs =
-      (tClimbOne n t sibs).map fun r => (hp db tree k (j + 1) r.1, r.2) := by
+    climbOne ms tree (j + 1) (2 ^ k) n (t.hash ms tree j (n - 2 ^ (k + 1))) sibs =
+      (tClimbOne n t sibs).map fun r => (hp ms tree k (j + 1) r.1, r.2) := by
   have hp1 : 2 ^ (k + 1) = 2 * 2 ^ k := by rw [Nat.pow_succ]; omega
   cases sibs with
   | nil => rfl
@@ -785,20 +785,20 @@ theorem climbOne_hp (tree k j n : Nat) (t : PTree) (sibs : List Bytes) (hn : 2 ^
 
 theorem climb_hp (tree k j : Nat) : ∀ (lv : List (Nat × PTree)) (sibs : List Bytes),
     (∀ x ∈ lv, 2 ^ (k + 1) ≤ x.1) → (lv.map (·.1)).Pairwise (· < ·) →
-    climb db tree (j + 1) (2 ^ k) (lv.map (hp db tree (k + 1) j)) sibs =
-      (tClimb lv sibs).map fun r => (r.1.map (hp db tree k (j + 1)), r.2)
+    climb ms tree (j + 1) (2 ^ k) (lv.map (hp ms tree (k + 1) j)) sibs =
+      (tClimb lv sibs).map fun r => (r.1.map (hp ms tree k (j + 1)), r.2)
   | [], _, _, _ => by simp [climb, tClimb]
   | [(n, t)], sibs, hge, _ => by
-    show climb db tree (j + 1) (2 ^ k) [(n, t.hash db tree j (n - 2 ^ (k + 1)))] sibs = _
+    show climb ms tree (j + 1) (2 ^ k) [(n, t.hash ms tree j (n - 2 ^ (k + 1)))] sibs = _
     simp only [climb, tClimb, climbOne_hp tree k j n t sibs (hge (n, t) (by simp))]
     cases tClimbOne n t sibs <;> rfl
   | (n, t) :: (m, u) :: rest, sibs, hge, hpw => by
     have hn : 2 ^ (k + 1) ≤ n := hge (n, t) (by simp)
     have hp1 : 2 ^ (k + 1) = 2 * 2 ^ k := by rw [Nat.pow_succ]; omega
     have hnm : n < m := List.rel_of_pairwise_cons hpw (by simp)
-    show climb db tree (j + 1) (2 ^ k)
-      ((n, t.hash db tree j (n - 2 ^ (k + 1))) :: (m, u.hash db tree j (m - 2 ^ (k + 1))) ::
-        rest.map (hp db tree (k + 1) j)) sibs = _
+    show climb ms tree (j + 1) (2 ^ k)
+      ((n, t.hash ms tree j (n - 2 ^ (k + 1))) :: (m, u.hash ms tree j (m - 2 ^ (k + 1))) ::
+        rest.map (hp ms tree (k + 1) j)) sibs = _
     simp only [climb, tClimb]
     by_cases hm : (m == n ^^^ 1) = true
     · simp only [hm, ↓reduceIte,
@@ -822,7 +822,7 @@ theorem climb_hp (tree k j : Nat) : ∀ (lv : List (Nat × PTree)) (sibs : List 
         simp only [Option.map_some]
         have := climb_hp tree k j ((m, u) :: rest) s (fun y hy => hge y (by simp_all)) hpw.of_cons
         simp only [List.map_cons] at this
-        rw [show hp db tree (k + 1) j (m, u) = (m, u.hash db tree j (m - 2 ^ (k + 1))) from rfl] at this
+        rw [show hp ms tree (k + 1) j (m, u) = (m, u.hash ms tree j (m - 2 ^ (k + 1))) from rfl] at this
         rw [this]
         cases tClimb ((m, u) :: rest) s <;> rfl
 
@@ -965,8 +965,8 @@ theorem tClimb_spec : ∀ (lv : List (Nat × PTree)) (sibs : List Bytes) (lv' : 
 
 theorem climbAll_hp (tree : Nat) : ∀ (d j : Nat) (lv : List (Nat × PTree)) (sibs : List Bytes),
     Lvl d j lv →
-    climbAll db tree d (j + 1) (lv.map (hp db tree d j)) sibs =
-      (tClimbAll d lv sibs).map fun r => (r.1.map (hp db tree 0 (j + d)), r.2)
+    climbAll ms tree d (j + 1) (lv.map (hp ms tree d j)) sibs =
+      (tClimbAll d lv sibs).map fun r => (r.1.map (hp ms tree 0 (j + d)), r.2)
   | 0, _, _, _, _ => rfl
   | d + 1, j, lv, sibs, hL => by
     simp only [climbAll, tClimbAll, climb_hp tree d j lv sibs (fun x hx => (hL.1 x hx).1) hL.2]
@@ -1028,8 +1028,8 @@ def openingTree (h : Nat) (L : List (Nat × Bytes)) (sibs : List Bytes) : PTree 
 /-- An accepted merged opening describes a pruned tree of height `h` with root `R` whose leaves
 are exactly the opened `(index, digest)` pairs. -/
 theorem rootFromOpening_tree (tree h : Nat) (L : List (Nat × Bytes)) (sibs : List Bytes) (R : Bytes)
-    (hacc : rootFromOpening db tree h L sibs = some R) :
-    Shaped h (openingTree h L sibs) ∧ (openingTree h L sibs).hash db tree h 0 = R ∧
+    (hacc : rootFromOpening ms tree h L sibs = some R) :
+    Shaped h (openingTree h L sibs) ∧ (openingTree h L sibs).hash ms tree h 0 = R ∧
       (openingTree h L sibs).leaves h = L := by
   unfold rootFromOpening at hacc
   split at hacc
@@ -1084,7 +1084,7 @@ theorem rootFromOpening_tree (tree h : Nat) (L : List (Nat × Bytes)) (sibs : Li
       · simp only [lv0, List.map_map]
         simp only [List.pairwise_map] at hpw ⊢
         exact hpw.imp (fun h => by simp only [Function.comp]; omega)
-    have hmap : (L.map fun (i, d) => (2 ^ h + i, d)) = lv0.map (hp db tree h 0) := by
+    have hmap : (L.map fun (i, d) => (2 ^ h + i, d)) = lv0.map (hp ms tree h 0) := by
       simp only [lv0, List.map_map]
       apply List.map_congr_left; intro p _; rfl
     rw [hmap, climbAll_hp tree h 0 lv0 sibs (by simpa using h00)] at heq
@@ -1112,7 +1112,7 @@ theorem rootFromOpening_tree (tree h : Nat) (L : List (Nat × Bytes)) (sibs : Li
       simp only [openingTree]
       rw [show (L.map fun p => (2 ^ h + p.1, PTree.leaf p.2)) = lv0 from rfl, ht]
     rw [hot]
-    have hhash : x.2.hash db tree h 0 = (([x].map (hp db tree 0 (0 + h))).headD (0, [])).2 := by
+    have hhash : x.2.hash ms tree h 0 = (([x].map (hp ms tree 0 (0 + h))).headD (0, [])).2 := by
       simp [hp, hx1]
     refine ⟨hx.2.2, hhash, ?_⟩
     have e1 : HL 0 lv0 = L.map fun p => (2 ^ h + p.1, p.2) := by
@@ -1130,7 +1130,7 @@ theorem rootFromOpening_tree (tree h : Nat) (L : List (Nat × Bytes)) (sibs : Li
 /-- **Soundness of the merged opening.** An accepted opening certifies a pruned tree for stage
 `tree` with root `R` whose leaves are exactly the opened `(index, digest)` pairs. -/
 theorem rootFromOpening_sound (tree h : Nat) (L : List (Nat × Bytes)) (sibs : List Bytes) (R : Bytes)
-    (hacc : rootFromOpening db tree h L sibs = some R) : Consistent db tree h L R :=
+    (hacc : rootFromOpening ms tree h L sibs = some R) : Consistent ms tree h L R :=
   ⟨_, rootFromOpening_tree tree h L sibs R hacc⟩
 
 /-! ## Completeness of the merged opening
@@ -1152,21 +1152,21 @@ def cut : Nat → Nat → PTree → List (Nat × PTree)
 
 /-- The siblings the climb takes from depth `d + 1` to depth `d` under a subtree of height `k` at
 horizontal index `idx`. -/
-def sibsAt (db tree : Nat) : Nat → Nat → Nat → PTree → List Bytes
+def sibsAt (ms : MerkleSuite) (tree : Nat) : Nat → Nat → Nat → PTree → List Bytes
   | 0, k + 1, idx, .node l r =>
     if hasLeaf l && hasLeaf r then []
-    else if hasLeaf l then [r.hash db tree k (2 * idx + 1)]
-    else if hasLeaf r then [l.hash db tree k (2 * idx)]
+    else if hasLeaf l then [r.hash ms tree k (2 * idx + 1)]
+    else if hasLeaf r then [l.hash ms tree k (2 * idx)]
     else []
   | d + 1, k + 1, idx, .node l r =>
-    sibsAt db tree d k (2 * idx) l ++ sibsAt db tree d k (2 * idx + 1) r
+    sibsAt ms tree d k (2 * idx) l ++ sibsAt ms tree d k (2 * idx + 1) r
   | _, _, _, _ => []
 
 /-- The honest siblings of a tree `t` of height `h` for its top `d ≤ h` levels, in the order the
 climb takes them. -/
-def honestSibs (db tree h : Nat) : Nat → PTree → List Bytes
+def honestSibs (ms : MerkleSuite) (tree h : Nat) : Nat → PTree → List Bytes
   | 0, _ => []
-  | d + 1, t => sibsAt db tree d h 0 t ++ honestSibs db tree h d t
+  | d + 1, t => sibsAt ms tree d h 0 t ++ honestSibs ms tree h d t
 
 theorem leaves_nil_of_hasLeaf : ∀ {k : Nat} {t : PTree}, hasLeaf t = false → t.leaves k = []
   | _, .hidden _, _ => by simp [leaves]
@@ -1193,48 +1193,48 @@ theorem cut_idx : ∀ (d n : Nat) (t : PTree), ∀ x ∈ cut d n t, x.1 / 2 ^ d 
 
 theorem climb_append (tree lvl half : Nat) : ∀ (A B : List (Nat × Bytes)) (s : List Bytes),
     (∀ a ∈ A, ∀ b ∈ B, a.1 / 2 < b.1 / 2) →
-    climb db tree lvl half (A ++ B) s =
-      (climb db tree lvl half A s).bind fun r => (climb db tree lvl half B r.2).map fun r' => (r.1 ++ r'.1, r'.2)
+    climb ms tree lvl half (A ++ B) s =
+      (climb ms tree lvl half A s).bind fun r => (climb ms tree lvl half B r.2).map fun r' => (r.1 ++ r'.1, r'.2)
   | [], B, s, _ => by
     simp only [List.nil_append, climb, Option.bind_some, List.nil_append]
-    cases climb db tree lvl half B s <;> rfl
+    cases climb ms tree lvl half B s <;> rfl
   | [(n, d)], [], s, _ => by
     simp only [List.append_nil, climb]
-    cases climbOne db tree lvl half n d s <;> rfl
+    cases climbOne ms tree lvl half n d s <;> rfl
   | [(n, d)], (m, e) :: B, s, hAB => by
     have hne : (m == n ^^^ 1) = false := by
       have := hAB (n, d) (by simp) (m, e) (by simp)
       simp only [beq_eq_false_iff_ne, ne_eq, xor_one]; simp only at this; omega
     simp only [List.cons_append, List.nil_append, climb, hne, Bool.false_eq_true, ↓reduceIte]
-    cases climbOne db tree lvl half n d s with
+    cases climbOne ms tree lvl half n d s with
     | none => rfl
-    | some r => simp only [Option.map_some, Option.bind_some]; cases climb db tree lvl half ((m, e) :: B) r.2 <;> rfl
+    | some r => simp only [Option.map_some, Option.bind_some]; cases climb ms tree lvl half ((m, e) :: B) r.2 <;> rfl
   | (n, d) :: (m, e) :: A, B, s, hAB => by
     simp only [List.cons_append, climb]
     by_cases hm : (m == n ^^^ 1) = true
     · simp only [hm, ↓reduceIte]
       rw [climb_append tree lvl half A B s (fun a ha b hb => hAB a (by simp [ha]) b hb)]
-      cases climb db tree lvl half A s with
+      cases climb ms tree lvl half A s with
       | none => rfl
-      | some r => simp only [Option.bind_some, Option.map_some, Option.map_map]; cases climb db tree lvl half B r.2 <;> rfl
+      | some r => simp only [Option.bind_some, Option.map_some, Option.map_map]; cases climb ms tree lvl half B r.2 <;> rfl
     · simp only [hm, Bool.false_eq_true, ↓reduceIte]
-      cases climbOne db tree lvl half n d s with
+      cases climbOne ms tree lvl half n d s with
       | none => rfl
       | some r =>
         simp only
         have := climb_append tree lvl half ((m, e) :: A) B r.2 (fun a ha b hb => hAB a (by simp_all) b hb)
         simp only [List.cons_append] at this
         rw [this]
-        cases climb db tree lvl half ((m, e) :: A) r.2 with
+        cases climb ms tree lvl half ((m, e) :: A) r.2 with
         | none => rfl
-        | some r' => simp only [Option.bind_some, Option.map_some, Option.map_map]; cases climb db tree lvl half B r'.2 <;> rfl
+        | some r' => simp only [Option.bind_some, Option.map_some, Option.map_map]; cases climb ms tree lvl half B r'.2 <;> rfl
 
 theorem cut_climb (tree : Nat) : ∀ (d r n k : Nat) (t : PTree),
     Shaped k t → d + 1 ≤ k → 2 ^ r ≤ n → n < 2 ^ (r + 1) → ∀ rest : List Bytes,
-    climb db tree (k - d) (2 ^ (r + d))
-      ((cut (d + 1) n t).map (hp db tree (r + d + 1) (k - (d + 1))))
-      (sibsAt db tree d k (n - 2 ^ r) t ++ rest) =
-      some ((cut d n t).map (hp db tree (r + d) (k - d)), rest)
+    climb ms tree (k - d) (2 ^ (r + d))
+      ((cut (d + 1) n t).map (hp ms tree (r + d + 1) (k - (d + 1))))
+      (sibsAt ms tree d k (n - 2 ^ r) t ++ rest) =
+      some ((cut d n t).map (hp ms tree (r + d) (k - d)), rest)
   | 0, r, n, _, t, hs, hk, hn1, _, rest => by
     cases hs with
     | hidden _ _ => simp [cut, sibsAt, hasLeaf, climb]
@@ -1279,25 +1279,25 @@ theorem cut_climb (tree : Nat) : ∀ (d r n k : Nat) (t : PTree),
       have heq3 : k + 1 - (d + 1 + 1) = k - (d + 1) := by omega
       rw [heq1, heq2, heq3, ← hiR, ← hiL]
       rw [cut_climb tree d (r + 1) (2 * n) k l hl (by omega) (by omega) (by omega)
-        (sibsAt db tree d k (2 * n + 1 - 2 ^ (r + 1)) r' ++ rest)]
+        (sibsAt ms tree d k (2 * n + 1 - 2 ^ (r + 1)) r' ++ rest)]
       simp only [Option.bind_some]
       rw [cut_climb tree d (r + 1) (2 * n + 1) k r' hr (by omega) (by omega) (by omega) rest]
       rfl
 
 theorem climbAll_cut (tree : Nat) : ∀ (d k : Nat) (t : PTree), Shaped k t → d ≤ k → ∀ rest : List Bytes,
-    climbAll db tree d (k - d + 1) ((cut d 1 t).map (hp db tree d (k - d))) (honestSibs db tree k d t ++ rest) =
-      some ((cut 0 1 t).map (hp db tree 0 k), rest)
+    climbAll ms tree d (k - d + 1) ((cut d 1 t).map (hp ms tree d (k - d))) (honestSibs ms tree k d t ++ rest) =
+      some ((cut 0 1 t).map (hp ms tree 0 k), rest)
   | 0, k, _, _, _, _ => by simp [climbAll, honestSibs]
   | d + 1, k, t, hs, hk, rest => by
     simp only [climbAll, honestSibs, List.append_assoc]
-    have h1 := cut_climb (db := db) tree d 0 1 k t hs hk (by decide) (by decide) (honestSibs db tree k d t ++ rest)
+    have h1 := cut_climb (ms := ms) tree d 0 1 k t hs hk (by decide) (by decide) (honestSibs ms tree k d t ++ rest)
     simp only [Nat.zero_add, Nat.pow_zero, Nat.sub_self] at h1
     have hlvl : k - (d + 1) + 1 = k - d := by omega
     rw [hlvl, h1]
     exact climbAll_cut tree d k t hs (by omega) rest
 
 theorem cut_leaves (tree : Nat) : ∀ (k r n : Nat) (t : PTree), Shaped k t →
-    (cut k n t).map (hp db tree (r + k) 0) = (t.leaves k).map fun q => (n * 2 ^ k + q.1, q.2)
+    (cut k n t).map (hp ms tree (r + k) 0) = (t.leaves k).map fun q => (n * 2 ^ k + q.1, q.2)
   | _, _, n, _, .hidden k d => by cases k <;> simp [cut, hasLeaf, leaves]
   | _, _, n, _, .leaf d => by simp [cut, hasLeaf, leaves, hp, PTree.hash]
   | _, r, n, _, @Shaped.node k l r' hl hr => by
@@ -1314,8 +1314,8 @@ theorem cut_leaves (tree : Nat) : ∀ (k r n : Nat) (t : PTree), Shaped k t →
 /-- **Completeness of the merged opening.** A leaf set consistent with `R` in stage `tree`,
 nonempty, in a tree of height below `64`, is accepted with root `R` by the honest siblings. -/
 theorem rootFromOpening_complete (tree h : Nat) (L : List (Nat × Bytes)) (R : Bytes)
-    (hc : Consistent db tree h L R) (hne : L ≠ []) (h64 : h < 64) :
-    ∃ sibs, rootFromOpening db tree h L sibs = some R := by
+    (hc : Consistent ms tree h L R) (hne : L ≠ []) (h64 : h < 64) :
+    ∃ sibs, rootFromOpening ms tree h L sibs = some R := by
   obtain ⟨t, hs, hR, hL⟩ := hc
   obtain ⟨hb, hpw⟩ := leaves_bound hs
   rw [hL] at hb hpw
@@ -1332,17 +1332,17 @@ theorem rootFromOpening_complete (tree h : Nat) (L : List (Nat × Bytes)) (R : B
       refine ⟨[], ?_⟩
       simp only [leaves] at hL; subst hL; subst hR
       simp [rootFromOpening, increasing, PTree.hash]
-  refine ⟨honestSibs db tree h h t, ?_⟩
+  refine ⟨honestSibs ms tree h h t, ?_⟩
   obtain ⟨a, ha⟩ : ∃ a, L.getLast? = some a := by
     cases e : L.getLast? with
     | none => simp [List.getLast?_eq_none_iff] at e; exact absurd e hne
     | some a => exact ⟨a, rfl⟩
   have hla : a.1 < 2 ^ h := hb a (List.mem_of_getLast? ha)
-  have hmap : (L.map fun (i, d) => (2 ^ h + i, d)) = (cut h 1 t).map (hp db tree h 0) := by
-    have hcl0 := cut_leaves (db := db) tree h 0 1 t hs
+  have hmap : (L.map fun (i, d) => (2 ^ h + i, d)) = (cut h 1 t).map (hp ms tree h 0) := by
+    have hcl0 := cut_leaves (ms := ms) tree h 0 1 t hs
     simp only [Nat.zero_add, Nat.one_mul, hL] at hcl0
     exact hcl0.symm
-  have hcl := climbAll_cut (db := db) tree h h t hs (Nat.le_refl _) []
+  have hcl := climbAll_cut (ms := ms) tree h h t hs (Nat.le_refl _) []
   rw [List.append_nil, Nat.sub_self, Nat.zero_add] at hcl
   simp only [cut, ht, ↓reduceIte, List.map_cons, List.map_nil] at hcl
   have hdiv : a.1 >>> h = 0 := by
@@ -1366,15 +1366,15 @@ def FullTo : Nat → PTree → Prop
 
 /-- The addressed digests at depth `c` below a subtree of height `baseLvl + c` at horizontal index
 `idx`. -/
-def canopyOfAt (db tree baseLvl : Nat) : Nat → Nat → PTree → List Bytes
-  | 0, idx, t => [t.hash db tree baseLvl idx]
+def canopyOfAt (ms : MerkleSuite) (tree baseLvl : Nat) : Nat → Nat → PTree → List Bytes
+  | 0, idx, t => [t.hash ms tree baseLvl idx]
   | c + 1, idx, .node l r =>
-    canopyOfAt db tree baseLvl c (2 * idx) l ++ canopyOfAt db tree baseLvl c (2 * idx + 1) r
+    canopyOfAt ms tree baseLvl c (2 * idx) l ++ canopyOfAt ms tree baseLvl c (2 * idx + 1) r
   | _ + 1, _, _ => []
 
 /-- The addressed nodes of `t` (height `h`) at depth `c` below the root, left to right. -/
-def canopyOf (db tree h c : Nat) (t : PTree) : List Bytes :=
-  canopyOfAt db tree (h - c) c 0 t
+def canopyOf (ms : MerkleSuite) (tree h c : Nat) (t : PTree) : List Bytes :=
+  canopyOfAt ms tree (h - c) c 0 t
 
 /-- The subtree at depth `c` and position `p`. -/
 def descend : Nat → Nat → PTree → PTree
@@ -1384,23 +1384,23 @@ def descend : Nat → Nat → PTree → PTree
 
 /-- The leaf at local index `i` of a subtree of height `k` at horizontal index `baseIdx` within
 level `k`, and its addressed siblings from the leaf up. -/
-def pathIn (db tree : Nat) : Nat → Nat → Nat → PTree → Option (Bytes × List Bytes)
+def pathIn (ms : MerkleSuite) (tree : Nat) : Nat → Nat → Nat → PTree → Option (Bytes × List Bytes)
   | 0, _, _, .leaf d => some (d, [])
   | k + 1, baseIdx, i, .node l r =>
     if i < 2 ^ k then
-      (pathIn db tree k (2 * baseIdx) i l).map fun x => (x.1, x.2 ++ [r.hash db tree k (2 * baseIdx + 1)])
+      (pathIn ms tree k (2 * baseIdx) i l).map fun x => (x.1, x.2 ++ [r.hash ms tree k (2 * baseIdx + 1)])
     else
-      (pathIn db tree k (2 * baseIdx + 1) (i - 2 ^ k) r).map fun x => (x.1, x.2 ++ [l.hash db tree k (2 * baseIdx)])
+      (pathIn ms tree k (2 * baseIdx + 1) (i - 2 ^ k) r).map fun x => (x.1, x.2 ++ [l.hash ms tree k (2 * baseIdx)])
   | _, _, _, _ => none
 
 /-- The honest query for index `i` in stage `tree`: the leaf digest and its `h - c` siblings. -/
-def honestQuery (db tree h c : Nat) (t : PTree) (i : Nat) : Nat × Bytes × List Bytes :=
+def honestQuery (ms : MerkleSuite) (tree h c : Nat) (t : PTree) (i : Nat) : Nat × Bytes × List Bytes :=
   let p := i / 2 ^ (h - c)
-  let x := (pathIn db tree (h - c) p (i % 2 ^ (h - c)) (descend c p t)).getD ([], [])
+  let x := (pathIn ms tree (h - c) p (i % 2 ^ (h - c)) (descend c p t)).getD ([], [])
   (i, x.1, x.2)
 
 theorem canopyOfAt_length (tree baseLvl : Nat) : ∀ (c idx : Nat) (t : PTree), FullTo c t →
-    (canopyOfAt db tree baseLvl c idx t).length = 2 ^ c
+    (canopyOfAt ms tree baseLvl c idx t).length = 2 ^ c
   | 0, _, _, _ => rfl
   | c + 1, idx, .node l r, hf => by
     simp only [canopyOfAt, List.length_append, canopyOfAt_length tree baseLvl c _ l hf.1,
@@ -1410,11 +1410,11 @@ theorem canopyOfAt_length (tree baseLvl : Nat) : ∀ (c idx : Nat) (t : PTree), 
   | _ + 1, _, .leaf _, hf => hf.elim
 
 theorem canopyOf_length (tree h c : Nat) (t : PTree) (hf : FullTo c t) :
-    (canopyOf db tree h c t).length = 2 ^ c :=
+    (canopyOf ms tree h c t).length = 2 ^ c :=
   canopyOfAt_length tree (h - c) c 0 t hf
 
 theorem canopyRootAt_canopyOfAt (tree baseLvl : Nat) : ∀ (c idx : Nat) (t : PTree), FullTo c t →
-    canopyRootAt db tree baseLvl idx c (canopyOfAt db tree baseLvl c idx t) = t.hash db tree (baseLvl + c) idx
+    canopyRootAt ms tree baseLvl idx c (canopyOfAt ms tree baseLvl c idx t) = t.hash ms tree (baseLvl + c) idx
   | 0, _, _, _ => rfl
   | c + 1, idx, .node l r, hf => by
     rw [show baseLvl + (c + 1) = (baseLvl + c) + 1 by omega]
@@ -1427,13 +1427,13 @@ theorem canopyRootAt_canopyOfAt (tree baseLvl : Nat) : ∀ (c idx : Nat) (t : PT
   | _ + 1, _, .leaf _, hf => hf.elim
 
 theorem canopyRoot_canopyOf (tree h c : Nat) (t : PTree) (hf : FullTo c t) (hc : c ≤ h) :
-    canopyRoot db tree (h - c) c (canopyOf db tree h c t) = t.hash db tree h 0 := by
+    canopyRoot ms tree (h - c) c (canopyOf ms tree h c t) = t.hash ms tree h 0 := by
   unfold canopyRoot canopyOf
   rw [canopyRootAt_canopyOfAt tree (h - c) c 0 t hf, show h - c + c = h by omega]
 
 theorem canopyOfAt_getElem? (tree baseLvl : Nat) : ∀ (c idx : Nat) (t : PTree) (p : Nat),
     FullTo c t → p < 2 ^ c →
-    (canopyOfAt db tree baseLvl c idx t)[p]? = some ((descend c p t).hash db tree baseLvl (2 ^ c * idx + p))
+    (canopyOfAt ms tree baseLvl c idx t)[p]? = some ((descend c p t).hash ms tree baseLvl (2 ^ c * idx + p))
   | 0, idx, t, p, _, hp => by
     have : p = 0 := by simpa using hp
     subst this; simp [canopyOfAt, descend]
@@ -1457,13 +1457,13 @@ theorem canopyOfAt_getElem? (tree baseLvl : Nat) : ∀ (c idx : Nat) (t : PTree)
   | _ + 1, _, .leaf _, _, hf, _ => hf.elim
 
 theorem canopyOf_getElem? (tree h c : Nat) (t : PTree) (p : Nat) (hf : FullTo c t) (hp : p < 2 ^ c) :
-    (canopyOf db tree h c t)[p]? = some ((descend c p t).hash db tree (h - c) p) := by
-  have h1 := canopyOfAt_getElem? (db := db) tree (h - c) c 0 t p hf hp
+    (canopyOf ms tree h c t)[p]? = some ((descend c p t).hash ms tree (h - c) p) := by
+  have h1 := canopyOfAt_getElem? (ms := ms) tree (h - c) c 0 t p hf hp
   simpa [canopyOf] using h1
 
 theorem climbPath_append (tree : Nat) : ∀ (ss ts : List Bytes) (lvl i : Nat) (d : Bytes),
-    climbPath db tree lvl i d (ss ++ ts) =
-      climbPath db tree (lvl + ss.length) (i / 2 ^ ss.length) (climbPath db tree lvl i d ss) ts
+    climbPath ms tree lvl i d (ss ++ ts) =
+      climbPath ms tree (lvl + ss.length) (i / 2 ^ ss.length) (climbPath ms tree lvl i d ss) ts
   | [], _, lvl, i, _ => by simp [climbPath]
   | s :: ss, ts, lvl, i, d => by
     simp only [List.cons_append, climbPath, List.length_cons]
@@ -1472,8 +1472,8 @@ theorem climbPath_append (tree : Nat) : ∀ (ss ts : List Bytes) (lvl i : Nat) (
 
 theorem pathIn_spec (tree : Nat) : ∀ (k baseIdx : Nat) (u : PTree) (i : Nat) (d : Bytes),
     Shaped k u → (i, d) ∈ u.leaves k →
-    ∃ ss, pathIn db tree k baseIdx i u = some (d, ss) ∧ ss.length = k ∧
-      climbPath db tree 0 (baseIdx * 2 ^ k + i) d ss = u.hash db tree k baseIdx
+    ∃ ss, pathIn ms tree k baseIdx i u = some (d, ss) ∧ ss.length = k ∧
+      climbPath ms tree 0 (baseIdx * 2 ^ k + i) d ss = u.hash ms tree k baseIdx
   | _, _, _, i, d, .hidden k e, hm => by simp [leaves] at hm
   | _, baseIdx, _, i, d, .leaf e, hm => by
     simp only [leaves, List.mem_singleton, Prod.mk.injEq] at hm
@@ -1487,7 +1487,7 @@ theorem pathIn_spec (tree : Nat) : ∀ (k baseIdx : Nat) (u : PTree) (i : Nat) (
     rcases hm with hm | ⟨⟨j, e⟩, hj, he⟩
     · have hi : i < 2 ^ k := bl _ hm
       obtain ⟨ss, h1, h2, h3⟩ := pathIn_spec tree k (2 * baseIdx) l i d hl hm
-      refine ⟨ss ++ [r.hash db tree k (2 * baseIdx + 1)], by simp [pathIn, hi, h1], by simp [h2], ?_⟩
+      refine ⟨ss ++ [r.hash ms tree k (2 * baseIdx + 1)], by simp [pathIn, hi, h1], by simp [h2], ?_⟩
       have heq : baseIdx * 2 ^ (k + 1) + i = (2 * baseIdx) * 2 ^ k + i := by
         rw [Nat.pow_succ]; ac_rfl
       have hdiv : ((2 * baseIdx) * 2 ^ k + i) / 2 ^ k = 2 * baseIdx := by
@@ -1501,7 +1501,7 @@ theorem pathIn_spec (tree : Nat) : ∀ (k baseIdx : Nat) (u : PTree) (i : Nat) (
       obtain ⟨ss, h1, h2, h3⟩ := pathIn_spec tree k (2 * baseIdx + 1) r j e hr hj
       have hsub : j + 2 ^ k - 2 ^ k = j := by omega
       have hnl : ¬ j + 2 ^ k < 2 ^ k := by omega
-      refine ⟨ss ++ [l.hash db tree k (2 * baseIdx)], by simp [pathIn, hsub, hnl, h1], by simp [h2], ?_⟩
+      refine ⟨ss ++ [l.hash ms tree k (2 * baseIdx)], by simp [pathIn, hsub, hnl, h1], by simp [h2], ?_⟩
       have heq : baseIdx * 2 ^ (k + 1) + (j + 2 ^ k) = (2 * baseIdx + 1) * 2 ^ k + j := by
         rw [Nat.pow_succ, Nat.add_mul, Nat.one_mul]; ac_rfl
       have hdiv : ((2 * baseIdx + 1) * 2 ^ k + j) / 2 ^ k = 2 * baseIdx + 1 := by
@@ -1560,13 +1560,13 @@ theorem mem_leaves_descend : ∀ (c k : Nat) (t : PTree) (i : Nat) (d : Bytes), 
 `c`, every list of its leaf indices (repeats allowed, any order) is accepted with the tree's root,
 from its canopy and its honest paths, and each query carries the leaf's digest. -/
 theorem rootFromPaths_complete (tree h c : Nat) (L : List (Nat × Bytes)) (R : Bytes) (t : PTree)
-    (hs : Shaped h t) (hR : t.hash db tree h 0 = R) (hL : t.leaves h = L) (hf : FullTo c t) (hc : c ≤ h)
+    (hs : Shaped h t) (hR : t.hash ms tree h 0 = R) (hL : t.leaves h = L) (hf : FullTo c t) (hc : c ≤ h)
     (Q : List Nat) (hQ : ∀ i ∈ Q, i ∈ L.map (·.1)) :
-    rootFromPaths db tree h c (canopyOf db tree h c t) (Q.map (honestQuery db tree h c t)) = some R ∧
-      ∀ q ∈ Q.map (honestQuery db tree h c t), (q.1, q.2.1) ∈ L := by
+    rootFromPaths ms tree h c (canopyOf ms tree h c t) (Q.map (honestQuery ms tree h c t)) = some R ∧
+      ∀ q ∈ Q.map (honestQuery ms tree h c t), (q.1, q.2.1) ∈ L := by
   have hk : h = c + (h - c) := by omega
-  have hq : ∀ i ∈ Q, queryOk db tree h c (canopyOf db tree h c t) (honestQuery db tree h c t i) = true ∧
-      ((honestQuery db tree h c t i).1, (honestQuery db tree h c t i).2.1) ∈ L := by
+  have hq : ∀ i ∈ Q, queryOk ms tree h c (canopyOf ms tree h c t) (honestQuery ms tree h c t i) = true ∧
+      ((honestQuery ms tree h c t i).1, (honestQuery ms tree h c t i).2.1) ∈ L := by
     intro i hi
     obtain ⟨⟨idx0, d⟩, hm, rfl⟩ := List.mem_map.1 (hQ i hi)
     dsimp only at hm hi ⊢
@@ -1582,7 +1582,7 @@ theorem rootFromPaths_complete (tree h c : Nat) (L : List (Nat × Bytes)) (R : B
     have hpos := Nat.two_pow_pos (h - c)
     have hp : idx0 / 2 ^ (h - c) < 2 ^ c :=
       (Nat.div_lt_iff_lt_mul hpos).2 (by rw [← Nat.pow_add, ← hk]; exact hb)
-    have hqeq : honestQuery db tree h c t idx0 = (idx0, d, ss) := by
+    have hqeq : honestQuery ms tree h c t idx0 = (idx0, d, ss) := by
       dsimp only [honestQuery]
       rw [h1]
       rfl
@@ -1594,13 +1594,13 @@ theorem rootFromPaths_complete (tree h c : Nat) (L : List (Nat × Bytes)) (R : B
     congr 2
     rw [Nat.mul_comm, Nat.div_add_mod]
   refine ⟨?_, ?_⟩
-  · have hall : (Q.map (honestQuery db tree h c t)).all (queryOk db tree h c (canopyOf db tree h c t)) = true := by
+  · have hall : (Q.map (honestQuery ms tree h c t)).all (queryOk ms tree h c (canopyOf ms tree h c t)) = true := by
       rw [List.all_eq_true]
       intro q hq'
       obtain ⟨i, hi, rfl⟩ := List.mem_map.1 hq'
       exact (hq i hi).1
-    have hcond : c ≤ h ∧ (canopyOf db tree h c t).length = 2 ^ c ∧
-        (Q.map (honestQuery db tree h c t)).all (queryOk db tree h c (canopyOf db tree h c t)) = true :=
+    have hcond : c ≤ h ∧ (canopyOf ms tree h c t).length = 2 ^ c ∧
+        (Q.map (honestQuery ms tree h c t)).all (queryOk ms tree h c (canopyOf ms tree h c t)) = true :=
       ⟨hc, canopyOf_length tree h c t hf, hall⟩
     simp only [rootFromPaths, hcond, and_self, ↓reduceIte, canopyRoot_canopyOf tree h c t hf hc, hR]
   · intro q hq'
@@ -1629,16 +1629,16 @@ theorem fullTo_of_full : ∀ (c k : Nat) (t : PTree), Shaped k t → Full t → 
     ⟨fullTo_of_full c k l hl hf.1 (by omega), fullTo_of_full c k r hr hf.2 (by omega)⟩
 
 theorem CollisionAmong.mono {tree : Nat} {S S' : List (Nat × Nat × Bytes × Bytes)}
-    (h : CollisionAmong db tree S) (hs : ∀ x ∈ S, x ∈ S') : CollisionAmong db tree S' := by
+    (h : CollisionAmong ms tree S) (hs : ∀ x ∈ S, x ∈ S') : CollisionAmong ms tree S' := by
   obtain ⟨lvl, idx, l₁, r₁, l₂, r₂, hx, hy, hne, he⟩ := h
   exact ⟨lvl, idx, l₁, r₁, l₂, r₂, hs _ hx, hs _ hy, hne, he⟩
 
 /-- Without a same-address collision among `S` holding the addressed nodes of `P` and `T`, a
 pruned tree with the addressed hash of a full tree has only leaves of it. -/
-theorem leaves_sub {tree : Nat} {S : List (Nat × Nat × Bytes × Bytes)} (hnc : ¬CollisionAmong db tree S) :
+theorem leaves_sub {tree : Nat} {S : List (Nat × Nat × Bytes × Bytes)} (hnc : ¬CollisionAmong ms tree S) :
     ∀ {k : Nat} (idx : Nat) {P T : PTree}, Shaped k P → Shaped k T → Full T →
-      P.hash db tree k idx = T.hash db tree k idx →
-      (∀ x ∈ P.nodes db tree k idx, x ∈ S) → (∀ x ∈ T.nodes db tree k idx, x ∈ S) →
+      P.hash ms tree k idx = T.hash ms tree k idx →
+      (∀ x ∈ P.nodes ms tree k idx, x ∈ S) → (∀ x ∈ T.nodes ms tree k idx, x ∈ S) →
       ∀ p ∈ P.leaves k, p ∈ T.leaves k
   | _, _, _, _, .hidden _ _, _, _, _, _, _, p, hp => by simp [leaves] at hp
   | _, _, _, T, .leaf d, hT, hf, he, _, _, p, hp => by
@@ -1651,11 +1651,11 @@ theorem leaves_sub {tree : Nat} {S : List (Nat × Nat × Bytes × Bytes)} (hnc :
     | @node _ l' r' hl' hr' =>
       simp only [PTree.hash] at he
       have e := hashNode_inj_on hnc
-        (hP (k + 1, idx, l.hash db tree k (2 * idx), r.hash db tree k (2 * idx + 1)) (by simp [PTree.nodes]))
-        (hTS (k + 1, idx, l'.hash db tree k (2 * idx), r'.hash db tree k (2 * idx + 1)) (by simp [PTree.nodes])) he
+        (hP (k + 1, idx, l.hash ms tree k (2 * idx), r.hash ms tree k (2 * idx + 1)) (by simp [PTree.nodes]))
+        (hTS (k + 1, idx, l'.hash ms tree k (2 * idx), r'.hash ms tree k (2 * idx + 1)) (by simp [PTree.nodes])) he
       simp only [Prod.mk.injEq] at e
-      have sub {t u : PTree} (h : ∀ x ∈ (PTree.node t u).nodes db tree (k + 1) idx, x ∈ S) :
-          (∀ x ∈ t.nodes db tree k (2 * idx), x ∈ S) ∧ ∀ x ∈ u.nodes db tree k (2 * idx + 1), x ∈ S :=
+      have sub {t u : PTree} (h : ∀ x ∈ (PTree.node t u).nodes ms tree (k + 1) idx, x ∈ S) :
+          (∀ x ∈ t.nodes ms tree k (2 * idx), x ∈ S) ∧ ∀ x ∈ u.nodes ms tree k (2 * idx + 1), x ∈ S :=
         ⟨fun x hx => h x (by simp [PTree.nodes, hx]), fun x hx => h x (by simp [PTree.nodes, hx])⟩
       simp only [leaves, List.mem_append, List.mem_map] at hp ⊢
       rcases hp with hp | ⟨q, hq, rfl⟩
@@ -1672,7 +1672,7 @@ def prune (tree : Nat) : Nat → Nat → Nat → List Nat → PTree → PTree
     .node (prune tree k (2 * idx) off S l) (prune tree k (2 * idx + 1) (off + 2 ^ k) S r)
 
 theorem prune_spec (tree : Nat) : ∀ {k : Nat} {t : PTree} (idx off : Nat) (S : List Nat), Shaped k t →
-    Shaped k (prune tree k idx off S t) ∧ (prune tree k idx off S t).hash db tree k idx = t.hash db tree k idx ∧
+    Shaped k (prune tree k idx off S t) ∧ (prune tree k idx off S t).hash ms tree k idx = t.hash ms tree k idx ∧
       (prune tree k idx off S t).leaves k = (t.leaves k).filter fun q => off + q.1 ∈ S
   | _, _, idx, off, S, .hidden k d => by
     rw [show prune tree k idx off S (.hidden d) = .hidden d by simp [prune]]
@@ -1696,7 +1696,7 @@ theorem prune_spec (tree : Nat) : ∀ {k : Nat} {t : PTree} (idx off : Nat) (S :
 /-- A strictly increasing set of a tree's leaves is consistent with its root. -/
 theorem consistent_of_sub {tree h : Nat} {T : PTree} (hT : Shaped h T) {L : List (Nat × Bytes)}
     (hinc : (L.map (·.1)).Pairwise (· < ·)) (hsub : ∀ p ∈ L, p ∈ T.leaves h) :
-    Consistent db tree h L (T.hash db tree h 0) := by
+    Consistent ms tree h L (T.hash ms tree h 0) := by
   obtain ⟨s, e, l⟩ := prune_spec tree 0 0 (L.map (·.1)) hT
   refine ⟨_, s, e, ?_⟩
   rw [l]
@@ -1721,28 +1721,28 @@ of `T` or `hashNode tree` has a same-address collision among the addressed nodes
 tree the accepted opening describes. -/
 theorem opening_iff_paths (tree h c : Nat) (T : PTree) (hT : Shaped h T) (hF : Full T) (hc : c ≤ h)
     (h64 : h < 64) (L : List (Nat × Bytes)) (hne : L ≠ []) (hinc : increasing (L.map (·.1)) = true) :
-    ((∀ p ∈ L, p ∈ T.leaves h) → ∃ sibs, rootFromOpening db tree h L sibs = some (T.hash db tree h 0)) ∧
-    (∀ sibs, rootFromOpening db tree h L sibs = some (T.hash db tree h 0) →
-      (∀ p ∈ L, p ∈ T.leaves h) ∨ CollisionAmong db tree (T.nodes db tree h 0 ++ (openingTree h L sibs).nodes db tree h 0)) ∧
+    ((∀ p ∈ L, p ∈ T.leaves h) → ∃ sibs, rootFromOpening ms tree h L sibs = some (T.hash ms tree h 0)) ∧
+    (∀ sibs, rootFromOpening ms tree h L sibs = some (T.hash ms tree h 0) →
+      (∀ p ∈ L, p ∈ T.leaves h) ∨ CollisionAmong ms tree (T.nodes ms tree h 0 ++ (openingTree h L sibs).nodes ms tree h 0)) ∧
     ((∀ p ∈ L, p ∈ T.leaves h) → ∃ (canopy : List Bytes) (Q : List (Nat × Bytes × List Bytes)),
-      Q.map (fun q => (q.1, q.2.1)) = L ∧ rootFromPaths db tree h c canopy Q = some (T.hash db tree h 0)) ∧
+      Q.map (fun q => (q.1, q.2.1)) = L ∧ rootFromPaths ms tree h c canopy Q = some (T.hash ms tree h 0)) ∧
     (∀ (canopy : List Bytes) (Q : List (Nat × Bytes × List Bytes)),
-      Q.map (fun q => (q.1, q.2.1)) = L → rootFromPaths db tree h c canopy Q = some (T.hash db tree h 0) →
-      (∀ p ∈ L, p ∈ T.leaves h) ∨ CollisionAmong db tree (T.nodes db tree h 0 ++ pathsNodes db tree h c canopy Q)) := by
+      Q.map (fun q => (q.1, q.2.1)) = L → rootFromPaths ms tree h c canopy Q = some (T.hash ms tree h 0) →
+      (∀ p ∈ L, p ∈ T.leaves h) ∨ CollisionAmong ms tree (T.nodes ms tree h 0 ++ pathsNodes ms tree h c canopy Q)) := by
   have hpw := (increasing_iff _).1 hinc
   have hTpw := (leaves_bound hT).2
   refine ⟨fun hsub => rootFromOpening_complete tree h L _ (consistent_of_sub hT hpw hsub) hne h64,
     fun sibs hacc => ?_, fun hsub => ?_, fun canopy Q hQ hacc => ?_⟩
-  · by_cases hcol : CollisionAmong db tree (T.nodes db tree h 0 ++ (openingTree h L sibs).nodes db tree h 0)
+  · by_cases hcol : CollisionAmong ms tree (T.nodes ms tree h 0 ++ (openingTree h L sibs).nodes ms tree h 0)
     · exact .inr hcol
     obtain ⟨sP, eP, lP⟩ := rootFromOpening_tree tree h L sibs _ hacc
     refine .inl fun p hp => leaves_sub hcol 0 sP hT hF eP (fun x hx => by simp [hx])
       (fun x hx => by simp [hx]) p (by rw [lP]; exact hp)
-  · have hall := rootFromPaths_complete (db := db) tree h c _ _ T hT rfl rfl (fullTo_of_full c h T hT hF hc) hc
+  · have hall := rootFromPaths_complete (ms := ms) tree h c _ _ T hT rfl rfl (fullTo_of_full c h T hT hF hc) hc
       (L.map (·.1)) (fun i hi => by
         obtain ⟨p, hp, rfl⟩ := List.mem_map.1 hi
         exact List.mem_map.2 ⟨p, hsub p hp, rfl⟩)
-    refine ⟨canopyOf db tree h c T, (L.map (·.1)).map (honestQuery db tree h c T), ?_, hall.1⟩
+    refine ⟨canopyOf ms tree h c T, (L.map (·.1)).map (honestQuery ms tree h c T), ?_, hall.1⟩
     rw [List.map_map, List.map_map]
     conv => rhs; rw [← List.map_id L]
     apply List.map_congr_left
@@ -1750,9 +1750,9 @@ theorem opening_iff_paths (tree h c : Nat) (T : PTree) (hT : Shaped h T) (hF : F
     have hq := hall.2 _ (List.mem_map.2 ⟨p.1, List.mem_map.2 ⟨p, hp, rfl⟩, rfl⟩)
     simp only [Function.comp, honestQuery] at hq ⊢
     exact Prod.ext rfl (digest_unique hTpw hq (hsub p hp))
-  · by_cases hcol : CollisionAmong db tree (T.nodes db tree h 0 ++ pathsNodes db tree h c canopy Q)
+  · by_cases hcol : CollisionAmong ms tree (T.nodes ms tree h 0 ++ pathsNodes ms tree h c canopy Q)
     · exact .inr hcol
-    have hnc : ¬CollisionAmong db tree (pathsNodes db tree h c canopy Q) :=
+    have hnc : ¬CollisionAmong ms tree (pathsNodes ms tree h c canopy Q) :=
       fun h' => hcol (h'.mono fun x hx => by simp [hx])
     obtain ⟨sP, eP, lP, pP⟩ := rootFromPaths_tree tree h c canopy Q _ hacc hnc
     refine .inl fun p hp => leaves_sub hcol 0 sP hT hF eP (fun x hx => by simp [pP x hx])
@@ -1763,10 +1763,10 @@ by some canopy paths, or `hashNode tree` has a same-address collision among the 
 `T` and of that opening. -/
 theorem opening_to_paths (tree h c : Nat) (T : PTree) (hT : Shaped h T) (hF : Full T) (hc : c ≤ h)
     (h64 : h < 64) (L : List (Nat × Bytes)) (hne : L ≠ []) (hinc : increasing (L.map (·.1)) = true)
-    (sibs : List Bytes) (hacc : rootFromOpening db tree h L sibs = some (T.hash db tree h 0)) :
+    (sibs : List Bytes) (hacc : rootFromOpening ms tree h L sibs = some (T.hash ms tree h 0)) :
     (∃ (canopy : List Bytes) (Q : List (Nat × Bytes × List Bytes)),
-      Q.map (fun q => (q.1, q.2.1)) = L ∧ rootFromPaths db tree h c canopy Q = some (T.hash db tree h 0)) ∨
-      CollisionAmong db tree (T.nodes db tree h 0 ++ (openingTree h L sibs).nodes db tree h 0) := by
+      Q.map (fun q => (q.1, q.2.1)) = L ∧ rootFromPaths ms tree h c canopy Q = some (T.hash ms tree h 0)) ∨
+      CollisionAmong ms tree (T.nodes ms tree h 0 ++ (openingTree h L sibs).nodes ms tree h 0) := by
   obtain ⟨_, ho, hp, _⟩ := opening_iff_paths tree h c T hT hF hc h64 L hne hinc
   exact (ho sibs hacc).imp_left hp
 
@@ -1774,9 +1774,9 @@ theorem opening_to_paths (tree h c : Nat) (T : PTree) (hT : Shaped h T) (hF : Fu
 theorem paths_to_opening (tree h c : Nat) (T : PTree) (hT : Shaped h T) (hF : Full T) (hc : c ≤ h)
     (h64 : h < 64) (L : List (Nat × Bytes)) (hne : L ≠ []) (hinc : increasing (L.map (·.1)) = true)
     (canopy : List Bytes) (Q : List (Nat × Bytes × List Bytes)) (hQ : Q.map (fun q => (q.1, q.2.1)) = L)
-    (hacc : rootFromPaths db tree h c canopy Q = some (T.hash db tree h 0)) :
-    (∃ sibs, rootFromOpening db tree h L sibs = some (T.hash db tree h 0)) ∨
-      CollisionAmong db tree (T.nodes db tree h 0 ++ pathsNodes db tree h c canopy Q) := by
+    (hacc : rootFromPaths ms tree h c canopy Q = some (T.hash ms tree h 0)) :
+    (∃ sibs, rootFromOpening ms tree h L sibs = some (T.hash ms tree h 0)) ∨
+      CollisionAmong ms tree (T.nodes ms tree h 0 ++ pathsNodes ms tree h c canopy Q) := by
   obtain ⟨hm, _, _, hq⟩ := opening_iff_paths tree h c T hT hF hc h64 L hne hinc
   exact (hq canopy Q hQ hacc).imp_left hm
 
@@ -1796,54 +1796,54 @@ theorem T2_full : Full T2 := ⟨⟨trivial, trivial⟩, trivial, trivial⟩
 
 theorem T2_leaves : T2.leaves 2 = [(0, [1]), (1, [2]), (2, [3]), (3, [4])] := rfl
 
-theorem T2_hash : T2.hash 48 0 2 0 = hashNode 48 0 2 0 (hashNode 48 0 1 0 [1] [2]) (hashNode 48 0 1 1 [3] [4]) := rfl
+theorem T2_hash : T2.hash (.turboShake 48) 0 2 0 = hashNode (.turboShake 48) 0 2 0 (hashNode (.turboShake 48) 0 1 0 [1] [2]) (hashNode (.turboShake 48) 0 1 1 [3] [4]) := rfl
 
 /-- The merged opening of leaves 1 and 2 (siblings: leaf 0, then leaf 3) is accepted. -/
 theorem instance_opening :
-    rootFromOpening 48 0 2 [(1, [2]), (2, [3])] [[1], [4]] =
-      some (hashNode 48 0 2 0 (hashNode 48 0 1 0 [1] [2]) (hashNode 48 0 1 1 [3] [4])) := by
+    rootFromOpening (.turboShake 48) 0 2 [(1, [2]), (2, [3])] [[1], [4]] =
+      some (hashNode (.turboShake 48) 0 2 0 (hashNode (.turboShake 48) 0 1 0 [1] [2]) (hashNode (.turboShake 48) 0 1 1 [3] [4])) := by
   simp [rootFromOpening, increasing, climbAll, climb, climbOne]
 
 /-- Canopy depth 1: queries 1, 1 and 3 (a repeat, out of order) are accepted from the canopy and
 the honest paths, by `rootFromPaths_complete`. -/
 theorem instance_paths :
-    rootFromPaths 48 0 2 1 [hashNode 48 0 1 0 [1] [2], hashNode 48 0 1 1 [3] [4]]
+    rootFromPaths (.turboShake 48) 0 2 1 [hashNode (.turboShake 48) 0 1 0 [1] [2], hashNode (.turboShake 48) 0 1 1 [3] [4]]
       [(1, [2], [[1]]), (1, [2], [[1]]), (3, [4], [[3]])] =
-      some (hashNode 48 0 2 0 (hashNode 48 0 1 0 [1] [2]) (hashNode 48 0 1 1 [3] [4])) :=
+      some (hashNode (.turboShake 48) 0 2 0 (hashNode (.turboShake 48) 0 1 0 [1] [2]) (hashNode (.turboShake 48) 0 1 1 [3] [4])) :=
   (rootFromPaths_complete 0 2 1 _ _ T2 T2_shaped rfl rfl ⟨trivial, trivial⟩ (by decide) [1, 1, 3]
     (by rw [T2_leaves]; decide)).1
 
 set_option maxRecDepth 100000 in
 /-- `hashNode` separates the pairs the teeth change (`TurboSHAKE256` evaluated by `decide`). -/
-theorem hashNode_12_ne_92 : hashNode 48 0 1 0 [1] [2] ≠ hashNode 48 0 1 0 [9] [2] := by decide
+theorem hashNode_12_ne_92 : hashNode (.turboShake 48) 0 1 0 [1] [2] ≠ hashNode (.turboShake 48) 0 1 0 [9] [2] := by decide
 
 set_option maxRecDepth 100000 in
 theorem hashNode_root_ne :
-    hashNode 48 0 2 0 (hashNode 48 0 1 0 [9] [2]) (hashNode 48 0 1 1 [3] [4]) ≠
-      hashNode 48 0 2 0 (hashNode 48 0 1 0 [1] [2]) (hashNode 48 0 1 1 [3] [4]) := by decide
+    hashNode (.turboShake 48) 0 2 0 (hashNode (.turboShake 48) 0 1 0 [9] [2]) (hashNode (.turboShake 48) 0 1 1 [3] [4]) ≠
+      hashNode (.turboShake 48) 0 2 0 (hashNode (.turboShake 48) 0 1 0 [1] [2]) (hashNode (.turboShake 48) 0 1 1 [3] [4]) := by decide
 
 set_option maxRecDepth 100000 in
 /-- Address separation: identical children at horizontal indices `0` and `1` have distinct digests. -/
-theorem hashNode_addr_ne : hashNode 48 0 1 0 [1] [2] ≠ hashNode 48 0 1 1 [1] [2] := by decide
+theorem hashNode_addr_ne : hashNode (.turboShake 48) 0 1 0 [1] [2] ≠ hashNode (.turboShake 48) 0 1 1 [1] [2] := by decide
 
 /-- The tooth: query 1 with its sibling changed from `[1]` to `[9]` is refused. -/
 theorem tooth_paths_sibling :
-    rootFromPaths 48 0 2 1 [hashNode 48 0 1 0 [1] [2], hashNode 48 0 1 1 [3] [4]] [(1, [2], [[9]])] = none := by
+    rootFromPaths (.turboShake 48) 0 2 1 [hashNode (.turboShake 48) 0 1 0 [1] [2], hashNode (.turboShake 48) 0 1 1 [3] [4]] [(1, [2], [[9]])] = none := by
   simp [rootFromPaths, queryOk, climbPath, hashNode_12_ne_92]
 
 /-- Address-binding tooth: presenting index `1`'s valid subtree `([2], [[1]])` at index `3`
 against canopy node `1` (`hashNode 0 1 0 [1] [2]`, copied from index `0`) is refused because the
 climb hashes at `(0, 1, 1)`. -/
 theorem tooth_paths_wrong_index :
-    rootFromPaths 48 0 2 1 [hashNode 48 0 1 0 [1] [2], hashNode 48 0 1 0 [1] [2]] [(3, [2], [[1]])] = none := by
+    rootFromPaths (.turboShake 48) 0 2 1 [hashNode (.turboShake 48) 0 1 0 [1] [2], hashNode (.turboShake 48) 0 1 0 [1] [2]] [(3, [2], [[1]])] = none := by
   simp [rootFromPaths, queryOk, climbPath, hashNode_addr_ne]
 
 /-- The merged opening's tooth: changing a sibling gives another root. -/
 theorem tooth_opening_sibling :
-    rootFromOpening 48 0 2 [(1, [2]), (2, [3])] [[9], [4]] ≠
-      some (hashNode 48 0 2 0 (hashNode 48 0 1 0 [1] [2]) (hashNode 48 0 1 1 [3] [4])) := by
-  have : rootFromOpening 48 0 2 [(1, [2]), (2, [3])] [[9], [4]] =
-      some (hashNode 48 0 2 0 (hashNode 48 0 1 0 [9] [2]) (hashNode 48 0 1 1 [3] [4])) := by
+    rootFromOpening (.turboShake 48) 0 2 [(1, [2]), (2, [3])] [[9], [4]] ≠
+      some (hashNode (.turboShake 48) 0 2 0 (hashNode (.turboShake 48) 0 1 0 [1] [2]) (hashNode (.turboShake 48) 0 1 1 [3] [4])) := by
+  have : rootFromOpening (.turboShake 48) 0 2 [(1, [2]), (2, [3])] [[9], [4]] =
+      some (hashNode (.turboShake 48) 0 2 0 (hashNode (.turboShake 48) 0 1 0 [9] [2]) (hashNode (.turboShake 48) 0 1 1 [3] [4])) := by
     simp [rootFromOpening, increasing, climbAll, climb, climbOne]
   rw [this]
   simpa using hashNode_root_ne
