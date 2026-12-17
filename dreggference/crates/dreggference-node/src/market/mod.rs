@@ -20,6 +20,7 @@ mod rpc_client;
 mod rpc_start;
 mod notice;
 mod open_run;
+mod pool5;
 
 use dreggference_node::paid_service::compact::tree as compact_tree;
 mod operator_claim;
@@ -38,6 +39,14 @@ fn net() -> &'static Deployment {
     market_network::current().expect("market-node selects its network before dispatch")
 }
 /// The quote asset of every channel on this network.
+/// The host clock in UNIX seconds: the era of Authmesh grants and the window of signed offers.
+fn unix_now() -> std::result::Result<u64, String> {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .map_err(|_| "host clock before 1970".into())
+}
+
 fn quote() -> [u8; 32] {
     net().asset
 }
@@ -55,8 +64,10 @@ fn advance(portal: &mut AnchorPortalHost, now: u64) -> Result<()> {
     }
     Ok(())
 }
+/// The roles below need the network's ledger: a Pool5 pool on chain, or the
+/// ordered local ledger directory.
 fn require_market() -> Result<()> {
-    if std::env::var_os("DREGG_MARKET_ROOT").is_none() {
+    if pool5::deployment().is_none() && std::env::var_os("DREGG_MARKET_ROOT").is_none() {
         return Err("set DREGG_MARKET_ROOT to the shared private ledger directory".into());
     }
     Ok(())
@@ -289,17 +300,31 @@ pub(crate) fn run_args(mut args: Vec<String>) -> Result<()> {
         Some("--operator" | "--resume-operator")
     ) {
         let peer = std::env::var_os("DREGG_FUNDING_PEER").is_some();
-        if peer != std::env::var_os("DREGG_LISTEN").is_some() {
+        let listen = std::env::var_os("DREGG_LISTEN").is_some();
+        if pool5::deployment().is_some() {
+            // The operator reads the pool itself; it has no funding peer.
+            if peer || !listen {
+                return Err("an operator on a Pool5 network listens on iroh (DREGG_LISTEN) and reads the pool, with no DREGG_FUNDING_PEER".into());
+            }
+        } else if peer != listen {
             return Err("iroh operators require both DREGG_LISTEN and DREGG_FUNDING_PEER".into());
-        }
-        if !peer {
+        } else if !peer {
             require_market()?;
         }
         return resident::run(&args);
     }
     if args[0] == "--funding-peer" {
+        if pool5::deployment().is_some() {
+            return Err("a Pool5 network has no funding peer: operators read the pool".into());
+        }
         require_market()?;
         return Ok(funding_peer::run(&args)?);
+    }
+    if args[0] == "--retain" {
+        return pool5::retain(&args);
+    }
+    if args[0] == "--release" {
+        return pool5::release(&args);
     }
     if matches!(
         args[0].as_str(),
@@ -525,17 +550,26 @@ pub(crate) fn run_args(mut args: Vec<String>) -> Result<()> {
                 incumbent: None,
                 switch_cost: 0,
             };
-            let operator = ReceiptPqKey::from_xi(&[61; 32]);
+            let mut endpoints = Vec::new();
+            dreggference_wire::operator_endpoint::push_entry(
+                &mut endpoints,
+                dreggference_wire::operator_endpoint::kind::LOCAL,
+                dir.to_str().ok_or("invalid order directory")?.as_bytes(),
+            )
+            .ok_or("order directory path too long for an endpoint entry")?;
+            let now_unix_s = unix_now()?;
+            let seller = dreggference_node::market_authority::Seller::workshop([61; 57], endpoints, now_unix_s + 3600)?;
+            let operator = seller.receipt_key();
             let ready_at = net().now()?;
-            let bid = Offer {
+            let lot = Offer {
                 request: tender,
                 payee: request.worker,
                 unit_price: request.unit_price,
                 capacity: request.max_ticks,
                 ready_at,
                 slots_per_tick: net().schedule.slots_per_tick,
-            }
-            .sign(*operator.pk(), |m, c| operator.sign_message(m, c))?;
+            };
+            let bid = seller.bid(lot, now_unix_s)?.bid;
             let plan = Market::default().award(
                 &tender,
                 &policy,
@@ -655,52 +689,29 @@ pub(crate) fn run_args(mut args: Vec<String>) -> Result<()> {
                 bs58::encode(reservation.leaf).into_string()
             );
         }
-        let mut shared = shared_market()?;
-        let (pool, delivery) = escrow::auction_on(shared.as_ref().and_then(|m| m.pool()).cloned())?;
-        if pool.pool_scope() != scope {
-            return Err("unexpected auction deployment".into());
-        }
-
-        let (bank, authorized) =
-            escrow::fund_authorized(pool, delivery, terms, secret, salt, |recovered| {
-                let decision = mandate
-                    .admit(
-                        &dir,
-                        &request,
-                        &reservation,
-                        socket.as_deref(),
-                        &acceptance,
-                        &approval,
-                        recovered,
-                    )
-                    .map_err(|e| e.to_string())?;
-                purchase.approve(&approval)?;
-                Ok(decision)
-            })?;
-        admission = authorized;
-        let opening = bank.opening()?;
-        let index = u64::from(opening.index);
-        let lease = LiveLease::admit_local(
-            bank.funded_pool(),
-            request.scope,
-            quote(),
-            opening.index.into(),
-            terms,
-            secret,
-            salt,
-            // Funding proves for a while. Observe the lease at a fresh slot.
-            net().fresh()?,
-        )?;
-        if bank.live_leaf(terms)? != leaf {
-            return Err("funding changed accepted leaf".into());
-        }
-        let refund_descriptor = opening.buyer.clone();
-        codec::provision(&dir, opening, terms)?;
-        close::retain(&dir, close::EXPIRY, &terms.expiry_slot.to_le_bytes())?;
-        let (ledger, pin) = bank.funded_pool().export_ledger()?;
-        close::retain(&dir, "funded.bin", &ledger)?;
-        let records = if let Some(path) = &socket {
-            Some(recovery::Records::new(
+        let (lease, records, recovered_quote) = if pool5::deployment().is_some() {
+            // A Pool5 network: the buyer funds the channel from its own account
+            // and the chain orders the deposit. The operator admits it from the
+            // buyer's grant by reading the pool; no shared directory is written.
+            let socket = socket.as_ref().ok_or("a Pool5 network buys from an operator")?;
+            let balance = pool5::balance()?;
+            let (decision, _) = mandate.admit_balance(
+                &dir,
+                &request,
+                &reservation,
+                Some(socket.as_path()),
+                &acceptance,
+                &approval,
+                balance,
+            )?;
+            purchase.approve(&approval)?;
+            admission = decision;
+            let funded = pool5::fund(&dir, terms, request.reservation()?, &secret, &salt)?;
+            if funded.grant.opening.commitment.0 != leaf {
+                return Err("funding changed accepted leaf".into());
+            }
+            close::retain(&dir, close::EXPIRY, &terms.expiry_slot.to_le_bytes())?;
+            let records = recovery::Records::new(
                 &dir,
                 recovery::Order {
                     mandate_pin: admission.pin,
@@ -708,47 +719,115 @@ pub(crate) fn run_args(mut args: Vec<String>) -> Result<()> {
                     temperature: request.temperature_q16,
                     steps: request.steps,
                     budget: request.budget,
-                    recovered: bank.recovered_quote,
-                    socket: path.clone(),
+                    recovered: balance,
+                    socket: socket.clone(),
                     reservation: reservation.to_bytes()?,
                     acceptance: acceptance.to_vec(),
-                    funded_pin: pin,
+                    funded_pin: leaf,
                 },
                 request.scope,
                 leaf,
                 approval.nonce,
-            )?)
+            )?;
+            drop(funding_guard);
+            (funded.lease, Some(records), balance)
         } else {
-            None
-        };
-        // The local host exposes the new funding head only after its buyer
-        // can recover the approved order without a second funding action.
-        if let Some(host) = &mut shared {
-            close::retain(&dir, "market.pin", &pin)?;
-            if network {
-                capacity::index_order(&dir, &reservation)?;
-                let market_dir = PathBuf::from(
-                    std::env::var_os("DREGG_MARKET_ROOT").ok_or("missing market directory")?,
-                );
-                let observation = funding::inspect(&reservation, pin, index, secret, salt)?;
-                payout::register(&market_dir, &observation, &reservation, &refund_descriptor)?;
-                close::retain(
-                    &market_dir,
-                    &format!("observed-{}", bs58::encode(leaf).into_string()),
-                    &bincode::serialize(&observation)?,
-                )?;
+            let mut shared = shared_market()?;
+            let (pool, delivery) = escrow::auction_on(shared.as_ref().and_then(|m| m.pool()).cloned())?;
+            if pool.pool_scope() != scope {
+                return Err("unexpected auction deployment".into());
             }
-            // Preparation is complete. No winning portal entry can precede
-            // the buyer checkpoint, the operator grant or the exact ledger.
-            host.commit_funding(bank.funded_pool().clone(), admission.funding, pin)?;
-        }
-        close::retain(&dir, "funded.pin", &pin)?;
-        drop(shared);
-        drop(funding_guard);
-        eprintln!(
-            "Funded local auction lease. Retain ledger pin {}",
-            bs58::encode(pin).into_string()
-        );
+
+            let (bank, authorized) =
+                escrow::fund_authorized(pool, delivery, terms, secret, salt, |recovered| {
+                    let decision = mandate
+                        .admit(
+                            &dir,
+                            &request,
+                            &reservation,
+                            socket.as_deref(),
+                            &acceptance,
+                            &approval,
+                            recovered,
+                        )
+                        .map_err(|e| e.to_string())?;
+                    purchase.approve(&approval)?;
+                    Ok(decision)
+                })?;
+            admission = authorized;
+            let opening = bank.opening()?;
+            let index = u64::from(opening.index);
+            let lease = LiveLease::admit_local(
+                bank.funded_pool(),
+                request.scope,
+                quote(),
+                opening.index.into(),
+                terms,
+                secret,
+                salt,
+                // Funding proves for a while. Observe the lease at a fresh slot.
+                net().fresh()?,
+            )?;
+            if bank.live_leaf(terms)? != leaf {
+                return Err("funding changed accepted leaf".into());
+            }
+            let refund_descriptor = opening.buyer.clone();
+            codec::provision(&dir, opening, terms)?;
+            close::retain(&dir, close::EXPIRY, &terms.expiry_slot.to_le_bytes())?;
+            let (ledger, pin) = bank.funded_pool().export_ledger()?;
+            close::retain(&dir, "funded.bin", &ledger)?;
+            let records = if let Some(path) = &socket {
+                Some(recovery::Records::new(
+                    &dir,
+                    recovery::Order {
+                        mandate_pin: admission.pin,
+                        prompt: request.prompt.clone(),
+                        temperature: request.temperature_q16,
+                        steps: request.steps,
+                        budget: request.budget,
+                        recovered: bank.recovered_quote,
+                        socket: path.clone(),
+                        reservation: reservation.to_bytes()?,
+                        acceptance: acceptance.to_vec(),
+                        funded_pin: pin,
+                    },
+                    request.scope,
+                    leaf,
+                    approval.nonce,
+                )?)
+            } else {
+                None
+            };
+            // The local host exposes the new funding head only after its buyer
+            // can recover the approved order without a second funding action.
+            if let Some(host) = &mut shared {
+                close::retain(&dir, "market.pin", &pin)?;
+                if network {
+                    capacity::index_order(&dir, &reservation)?;
+                    let market_dir = PathBuf::from(
+                        std::env::var_os("DREGG_MARKET_ROOT").ok_or("missing market directory")?,
+                    );
+                    let observation = funding::inspect(&reservation, pin, index, secret, salt)?;
+                    payout::register(&market_dir, &observation, &reservation, &refund_descriptor)?;
+                    close::retain(
+                        &market_dir,
+                        &format!("observed-{}", bs58::encode(leaf).into_string()),
+                        &bincode::serialize(&observation)?,
+                    )?;
+                }
+                // Preparation is complete. No winning portal entry can precede
+                // the buyer checkpoint, the operator grant or the exact ledger.
+                host.commit_funding(bank.funded_pool().clone(), admission.funding, pin)?;
+            }
+            close::retain(&dir, "funded.pin", &pin)?;
+            drop(shared);
+            drop(funding_guard);
+            eprintln!(
+                "Funded local auction lease. Retain ledger pin {}",
+                bs58::encode(pin).into_string()
+            );
+            (lease, records, bank.recovered_quote)
+        };
         if matches!(args[0].as_str(), "--reserve-only" | "--prepare-buy") {
             return Ok(());
         }
@@ -760,7 +839,7 @@ pub(crate) fn run_args(mut args: Vec<String>) -> Result<()> {
             socket,
             local_key,
             Some(purchase),
-            bank.recovered_quote,
+            recovered_quote,
             records,
             None,
         )
@@ -1055,7 +1134,8 @@ pub(crate) fn run_args(mut args: Vec<String>) -> Result<()> {
         &[LeaseUsage { terms, paid }],
     )?;
     let accounting: serde_json::Value = serde_json::from_str(&bill.json_accounting()?)?;
-    let result = serde_json::json!({"funding":"local_auction", "settlement":"awaiting_collection", "budget":request.budget,
+    let funding = if pool5::deployment().is_some() { "pool5_deposit" } else { "local_auction" };
+    let result = serde_json::json!({"funding":funding, "settlement":"awaiting_collection", "budget":request.budget,
         "profile": if signed_replay() {"signed-replay"} else {"stapled"}, "buyer_resumed":resumed, "reconnects":reconnects, "prompt":request.prompt, "tokens":purchase.tokens(), "projected_accounting":accounting});
     let result_path = dir.join("result.json");
     let result = if restart && result_path.try_exists()? {

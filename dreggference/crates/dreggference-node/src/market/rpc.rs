@@ -3,7 +3,7 @@
 pub(super) use super::rpc_bids::{bids, reserve};
 use super::{
     access, directory, frontier, funding, operator_claim, resident::Provider,
-    rpc_client::PeerWorker, LiveLease, PaidWorker, ReceiptPqKey, Request, ReservationRequest,
+    rpc_client::PeerWorker, LiveLease, PaidWorker, Request, ReservationRequest,
     ServingWorker, SessionChallenge,
 };
 use dreggference_node::paid_service::{
@@ -176,7 +176,7 @@ fn dispatch(
                     p.holds.check_jobs(remaining)?;
                 }
                 Ok(
-                    directory::bid_reply(net, request, &p.key, p.price, p.capacity, &p.holds)?
+                    directory::bid_reply(net, request, &p.seller, p.price, p.capacity, &p.holds)?
                         .to_bytes()
                         .to_vec(),
                 )
@@ -196,7 +196,7 @@ fn dispatch(
                     return Err("unsupported plan".into());
                 }
                 Ok(
-                    directory::hold_reply(net, &r, &p.key, p.price, p.capacity, &mut p.holds)?
+                    directory::hold_reply(net, &r, p.seller.key(), p.price, p.capacity, &mut p.holds)?
                         .to_vec(),
                 )
             })();
@@ -217,11 +217,12 @@ fn dispatch(
         if r.plan.request.model_plan != p.plan {
             return Err("unsupported model plan".into());
         }
-        let acceptance = directory::accepted(net, &r, &p.key, p.price, p.capacity)?;
+        let acceptance = directory::accepted(net, &r, p.seller.key(), p.price, p.capacity)?;
         let domain = b"dreggference/operator-opening/v1";
         let statement = sha256(&[domain, &peer::binding(conn)?, &body]);
         let sig = p
-            .key
+            .seller
+            .key()
             .sign_message(&statement, domain)
             .ok_or("signing failed")?;
         Ok((r, acceptance, sig))
@@ -239,7 +240,16 @@ fn dispatch(
     };
     let a = m.inner;
     let admitted = (|| -> super::Result<_> {
-        let (lease, obs) = funding::remote(&p.ledger, &r, &a)?;
+        let (lease, obs, grant) = match super::pool5::deployment() {
+            Some(_) => {
+                let (lease, obs, grant) = super::pool5::admit(&r, &a)?;
+                (lease, obs, Some(grant))
+            }
+            None => {
+                let (lease, obs) = funding::remote(&p.ledger, &r, &a)?;
+                (lease, obs, None)
+            }
+        };
         let challenge = SessionChallenge::receive(
             &a.challenge,
             &r,
@@ -248,11 +258,11 @@ fn dispatch(
             &net.schedule,
             clock.now(),
         )?;
-        let signature = challenge.answer(&p.key)?.to_bytes().to_vec();
+        let signature = challenge.answer(p.seller.key())?.to_bytes().to_vec();
         let nonce = draw_os_bytes().map_err(|_| "operator entropy unavailable")?;
-        Ok((lease, obs, challenge, signature, nonce))
+        Ok((lease, obs, grant, challenge, signature, nonce))
     })();
-    let (lease, obs, challenge, signature, nonce) = match admitted {
+    let (lease, obs, grant, challenge, signature, nonce) = match admitted {
         Ok(v) => v,
         Err(e) => {
             let _ = rt.block_on(m.tx.send(Err("funding or session refused".into())));
@@ -291,6 +301,15 @@ fn dispatch(
             File::open(p.state.join("jobs"))?.sync_all()?;
         }
         operator_claim::retain(&path, &r, &a.secret, &a.salt)?;
+        // On a Pool5 network the job keeps the buyer's grant: the worker
+        // collects the channel from it (`market-node retain`).
+        if let Some(grant) = &grant {
+            dreggference_node::inference_funding::wallet::save(&path, "grant.json", grant, false)
+                .or_else(|e| match fs::read(path.join("grant.json")) {
+                    Ok(held) if held == *grant => Ok(()),
+                    _ => Err(e),
+                })?;
+        }
         let mut input = temperature.to_le_bytes().to_vec();
         for t in &tokens {
             input.extend_from_slice(&t.to_le_bytes());
@@ -315,7 +334,7 @@ fn dispatch(
             journal,
             &p.state.join("rows"),
         )?
-        .with_session_key(ReceiptPqKey::from_xi(&p.seed));
+        .with_session_key(p.seller.receipt_key());
         let worker = match open {
             Some((lease, draws)) => worker.with_open_run(lease, draws),
             None => super::serving_profile(worker),

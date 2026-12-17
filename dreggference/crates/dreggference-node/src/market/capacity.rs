@@ -210,6 +210,18 @@ impl Capacity {
         if self.uncertain {
             return Err("reopen operator after uncertain reservation write".into());
         }
+        if super::pool5::deployment().is_some() {
+            // An active lease ends when its channel's nullifier exists on
+            // chain. An unactivated hold ends at its window ([`Self::expire`]).
+            let Some((ticket, Some(obs))) = self.state.current else {
+                return Ok(false);
+            };
+            if !super::pool5::spent(&obs).map_err(|e| e.to_string())? {
+                return Ok(false);
+            }
+            self.retire(ticket)?;
+            return Ok(true);
+        }
         if let Some(peer) = std::env::var_os("DREGG_FUNDING_PEER") {
             let Some((ticket, observed)) = self.state.current else {
                 return Ok(false);
@@ -588,7 +600,14 @@ mod tests {
             ready_at: SLOT,
             slots_per_tick: 1,
         }
-        .sign(*key.pk(), |m, c| key.sign_message(m, c))
+        .sign(
+            dreggference_node::market_authority::workshop_standing(
+                [5; 32],
+                dreggference_node::market_authority::local_endpoint("/operator.sock").unwrap(),
+            ),
+            *key.pk(),
+            |m, c| key.sign_message(m, c),
+        )
         .unwrap();
         let policy = BuyerPolicy {
             ticks: 2,

@@ -264,6 +264,28 @@ impl Grant {
         )
     }
 
+    /// The lease of this channel as its wallet recorded it at `slot`, to replay
+    /// a retained purchase after the channel closed. It checks only that the
+    /// grant opens its own commitment; it reads no cluster, so it admits
+    /// nothing and must never serve a new step.
+    pub fn recorded(&self, pool: &FundingPool, slot: u64) -> Result<LiveLease> {
+        let terms = self.request.terms(self.opening.commitment)?;
+        LiveLease::checked_opening(
+            pool.scope,
+            pool.asset,
+            self.opening.index,
+            terms,
+            self.request.channel_secret.0,
+            self.request.channel_salt.0,
+            |leaf, _, _| {
+                if leaf != self.opening.commitment.0 {
+                    return Err("grant opens another channel".into());
+                }
+                Ok(slot)
+            },
+        )
+    }
+
     /// The bank slot at which [`Self::admit`] observed the channel.
     pub fn observe(
         &self,

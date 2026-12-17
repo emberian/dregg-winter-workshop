@@ -174,7 +174,11 @@ fn open(dir: &Path, read_only: bool, reserve_only: bool) -> Result<Reopened> {
     {
         return Err("changed order or wallet".into());
     }
-    escrow::worker_descriptor(terms.payee_owner_root)?;
+    let chain = super::pool5::deployment().is_some();
+    // On a Pool5 network the buyer never holds the operator's wallet.
+    if !chain {
+        escrow::worker_descriptor(terms.payee_owner_root)?;
+    }
     if read(&dir.join("operator.pin"), 32)? != reservation.operator {
         return Err("operator changed".into());
     }
@@ -236,61 +240,69 @@ fn open(dir: &Path, read_only: bool, reserve_only: bool) -> Result<Reopened> {
     } else {
         Progress::Active(body.to_vec(), inner.try_into()?)
     };
-    let pool = ChainShieldedPool::reopen_ledger(
-        &read(&dir.join("funded.bin"), MAX_LEDGER_BYTES)?,
-        order.funded_pin,
-    )?;
-    let (o, t) = codec::read_opening(dir, terms.max_ticks, terms.unit_price, terms.expiry_slot)?;
-    if escrow::verify_reserve_source(&pool, o.index, &terms)? != order.recovered {
-        return Err("buyer reserve amount differs from spent auction quote".into());
+    if read_only && !reserve_only && !matches!(progress, Progress::Active(..)) {
+        return Err("no completed controller record".into());
     }
-    if t != terms || pool.current_root() != o.root {
-        return Err("funded order changed".into());
-    }
-    if read_only {
-        let market = super::shared_market()?.ok_or("missing ordered history")?;
-        if !market.contains(order.funded_pin)? {
-            return Err("order outside accepted history".into());
+    let lease = if chain {
+        if order.funded_pin != reservation.leaf {
+            return Err("funded order changed".into());
         }
-        if !reserve_only && !matches!(progress, Progress::Active(..)) {
-            return Err("no completed controller record".into());
-        }
+        super::pool5::reopen(dir, &reservation, read_only)?
     } else {
-        super::check_head(
+        let pool = ChainShieldedPool::reopen_ledger(
+            &read(&dir.join("funded.bin"), MAX_LEDGER_BYTES)?,
             order.funded_pin,
+        )?;
+        let (o, t) = codec::read_opening(dir, terms.max_ticks, terms.unit_price, terms.expiry_slot)?;
+        if escrow::verify_reserve_source(&pool, o.index, &terms)? != order.recovered {
+            return Err("buyer reserve amount differs from spent auction quote".into());
+        }
+        if t != terms || pool.current_root() != o.root {
+            return Err("funded order changed".into());
+        }
+        if read_only {
+            let market = super::shared_market()?.ok_or("missing ordered history")?;
+            if !market.contains(order.funded_pin)? {
+                return Err("order outside accepted history".into());
+            }
+        } else {
+            super::check_head(
+                order.funded_pin,
+                &pool,
+                o.index.into(),
+                terms,
+                o.secret,
+                o.salt,
+            )?;
+        }
+        // A live order is observed at the network slot and refused once its
+        // channel has expired. Reading the retained history of a closed order
+        // observes the funded snapshot at the last slot of the channel's life.
+        let now = super::net().fresh()?;
+        let observed = if read_only {
+            now.min(terms.expiry_slot.saturating_sub(1))
+        } else {
+            now
+        };
+        let lease = LiveLease::admit_local(
             &pool,
+            scope,
+            quote(),
             o.index.into(),
             terms,
             o.secret,
             o.salt,
+            observed,
         )?;
-    }
-    // A live order is observed at the network slot and refused once its
-    // channel has expired. Reading the retained history of a closed order
-    // observes the funded snapshot at the last slot of the channel's life.
-    let now = super::net().fresh()?;
-    let observed = if read_only {
-        now.min(terms.expiry_slot.saturating_sub(1))
-    } else {
-        now
+        let funding = dir.join("funded.pin");
+        if !read_only && !funding.try_exists()? && matches!(progress, Progress::Approved(_)) {
+            close::retain(dir, "funded.pin", &order.funded_pin)?;
+        }
+        if read(&funding, 32)? != order.funded_pin {
+            return Err("funding pin changed".into());
+        }
+        lease
     };
-    let lease = LiveLease::admit_local(
-        &pool,
-        scope,
-        quote(),
-        o.index.into(),
-        terms,
-        o.secret,
-        o.salt,
-        observed,
-    )?;
-    let funding = dir.join("funded.pin");
-    if !read_only && !funding.try_exists()? && matches!(progress, Progress::Approved(_)) {
-        close::retain(dir, "funded.pin", &order.funded_pin)?;
-    }
-    if read(&funding, 32)? != order.funded_pin {
-        return Err("funding pin changed".into());
-    }
     Ok(Reopened {
         admission,
         request,

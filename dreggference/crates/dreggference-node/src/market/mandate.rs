@@ -218,6 +218,33 @@ impl Pending {
         )
     }
 
+    /// [`Self::admit`] on a Pool5 network: the buyer funds the channel from
+    /// its own account, whose `balance` the debit draws on.
+    #[allow(clippy::too_many_arguments)]
+    pub fn admit_balance(
+        self,
+        dir: &Path,
+        request: &PurchaseRequest,
+        r: &ReservationRequest,
+        socket: Option<&Path>,
+        accepted: &Acceptance,
+        approval: &FundingSummary,
+        balance: u64,
+    ) -> Result<(Admission, u64)> {
+        if super::pool5::deployment().is_none() {
+            return Err("only a Pool5 network funds a channel from the buyer's account".into());
+        }
+        if approval.scope != request.scope
+            || approval.asset != request.asset
+            || approval.terms != r.terms
+            || approval.amount != request.reservation()?
+            || approval.model != super::registration()?.commitment
+        {
+            return Err("buyer approval does not describe selected reservation".into());
+        }
+        self.finish(dir, request, r, socket, accepted, approval.nonce, balance, None)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn finish(
         mut self,
@@ -239,7 +266,10 @@ impl Pending {
             &[*accepted],
             schedule.accepted_at(r.offer.offer.ready_at),
         )?;
-        if recovered != workshop::EXPECTED_PROCEEDS {
+        // On a Pool5 network the buyer spends its own account and the chain
+        // orders its deposit, so the award is published in the order itself.
+        let chain = super::pool5::deployment().is_some();
+        if !chain && recovered != workshop::EXPECTED_PROCEEDS {
             return Err("unexpected recovered quote".into());
         }
         let award = sha256(&[
@@ -252,7 +282,7 @@ impl Pending {
         ]);
         let mode = match &saved {
             Some((_, _, pin)) => anchor::Mode::Recover(*pin),
-            None if socket.is_some() => anchor::Mode::Prepare,
+            None if socket.is_some() && !chain => anchor::Mode::Prepare,
             None => anchor::Mode::Isolated,
         };
         let (proof, sig) = match saved {
@@ -278,10 +308,10 @@ impl Pending {
         }
         let pin = sha256(&[&bytes]);
         let root = match socket {
-            Some(_) => PathBuf::from(
+            Some(_) if !chain => PathBuf::from(
                 std::env::var_os("DREGG_MARKET_ROOT").ok_or("missing market directory")?,
             ),
-            None => dir.to_owned(),
+            _ => dir.to_owned(),
         };
         if !matches!(mode, anchor::Mode::Recover(_)) {
             close::retain(dir, "reserve.bin", &bytes)?;

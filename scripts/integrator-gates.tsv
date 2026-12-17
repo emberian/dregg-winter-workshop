@@ -165,6 +165,8 @@ mesh-retain	dreggference-node	test:pool5_ticket_driver	-	retained_ticket_through
 mesh-retain	dreggference-node	lib	-	chain::payword::	light	-	-
 mesh-market	dreggference-node	lib	-	inference_funding::	light	-	-
 mesh-market	dreggference-node	bin:inference-tab	-	tests::	light	-	-
+mesh-market	dreggference-node	test:market_pool5	-	market_settles_on_pool5_deposit_retain_onward_and_withdraw	heavy	DREGG_PROGRAM_SO=/home/ember/mdpool/dww-integ/sbf/current/dreggference_program.so DSIG_SOLANA_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/dsig_solana_sbf.so	--ignored --nocapture --exact
+mesh-market	dreggference-node	lib	-	market_network::	light	-	-
 sp-hiding	dsig-sheetpan	lib	-	unified::tests::plain_mode_matches_the_transparent_prover unified::tests::hidden:: unified::tests::unified_step_co_combines inner_stream::tests weight_sink::tests	light	DSIG_THREADS=4 RAYON_NUM_THREADS=4	-
 zkinfer	dsig-hypergraph	test:clear_infer	-	-	light	-	--nocapture
 mesh-agent	dreggference-node	test:agent_journey	-	agent_buys_its_thought_on_the_local_stack	light	-	--nocapture --exact

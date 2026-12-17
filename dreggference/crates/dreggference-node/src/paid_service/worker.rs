@@ -365,6 +365,12 @@ impl<'a> PaidWorker<'a> {
         self.meter.paid_frame()
     }
 
+    /// Digest of the response the latest payment acknowledged, which a claim
+    /// ([`Self::prepare_claim`]) must name.
+    pub fn paid_digest(&self) -> Option<[u8; 32]> {
+        self.meter.paid_digest()
+    }
+
     pub(super) fn lease_identity(&self) -> ([u8; 32], u64) {
         (self.leaf, self.index)
     }
