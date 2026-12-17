@@ -1737,20 +1737,32 @@ pub static POOL5_CONSOLIDATE_D2_WPRG_GZ: &[u8] =
     include_bytes!("../artifacts/pool5_consolidate_d2.wprg.gz");
 
 #[cfg(feature = "std")]
-static POOL5_CONSOLIDATE_D2_VK: std::sync::OnceLock<(Vec<u8>, [u8; 32])> =
-    std::sync::OnceLock::new();
+fn inflate_pool5_vk(gz: &[u8], capacity: usize) -> (Vec<u8>, [u8; 32]) {
+    use std::io::Read;
+    let mut dec = flate2::read::GzDecoder::new(gz);
+    let mut wprg = Vec::with_capacity(capacity);
+    dec.read_to_end(&mut wprg)
+        .expect("embedded Lean Pool5 WPRG gzip must decompress");
+    dsig_solana_wire::prover::encode_vk_payload(&wprg, &[], &[])
+}
+
+/// Host verifier key for the same Lean depth-12 spend circuit used by the wallet.
+#[cfg(feature = "std")]
+pub fn pool5_spend_d12_vk() -> &'static (Vec<u8>, [u8; 32]) {
+    static VK: std::sync::OnceLock<(Vec<u8>, [u8; 32])> = std::sync::OnceLock::new();
+    VK.get_or_init(|| {
+        inflate_pool5_vk(
+            include_bytes!("../artifacts/pool5_spend_d12.wprg.gz"),
+            2_600_000,
+        )
+    })
+}
 
 /// Lazily decompress and return the cached `(vk_payload, vk_digest)` of `pool5ConsolidateCircuit 2`.
 #[cfg(feature = "std")]
 pub fn pool5_consolidate_d2_vk() -> &'static (Vec<u8>, [u8; 32]) {
-    POOL5_CONSOLIDATE_D2_VK.get_or_init(|| {
-        use std::io::Read;
-        let mut dec = flate2::read::GzDecoder::new(POOL5_CONSOLIDATE_D2_WPRG_GZ);
-        let mut wprg = Vec::with_capacity(2_650_000);
-        dec.read_to_end(&mut wprg)
-            .expect("embedded Lean pool5_consolidate_d2.wprg.gz must decompress");
-        dsig_solana_wire::prover::encode_vk_payload(&wprg, &[], &[])
-    })
+    static VK: std::sync::OnceLock<(Vec<u8>, [u8; 32])> = std::sync::OnceLock::new();
+    VK.get_or_init(|| inflate_pool5_vk(POOL5_CONSOLIDATE_D2_WPRG_GZ, 2_650_000))
 }
 
 /// Only depth 2 has a registered consolidation key. A valid depth-12 witness

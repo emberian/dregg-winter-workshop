@@ -1,22 +1,29 @@
 //! Keep an authenticated PayWord receipt in the private D12 ledger.
 //!
 //! The caller still authenticates the award, payment and signer, verifies the
-//! PayWord proof and calls settle_payword. These APIs check *effects* and
-//! durable checkpoint capacity. They never replace the proof verifier.
-//! A ticket buys space for one operator cash-out. It confers no authority
+//! PayWord proof and calls settle_payword. The payout and cash-out APIs
+//! check effects and durable checkpoint capacity. Circulation also verifies
+//! its D12 spend proof here. A ticket buys space for one cash-out or the
+//! equivalent leaves and markers for a private spend. It confers no authority
 //! to spend a note and reserves neither funds, inclusion nor refund capacity.
+use super::super::ChainDomain;
 use super::{ChainShieldedPool, LocalMarket, Pin};
 use dreggference_wire::{
     mldsa44::mldsa44_verify,
-    pool5::Pool5SpendPublic,
+    pool5::{pool5_spend_binding, pool5_spend_d12_vk, Pool5SpendPublic},
     pool5_discovery::{v3_envelope, TREE_POOL5_L1},
     pool5_joinsplit::pool5_joinsplit_memo_hash,
     receipt::sha256,
+};
+use dsig_solana_wire::{
+    pcs::SolanaSecurityTier,
+    prover::{verify_solana_slab_host_min_tier, ProvedSlab},
 };
 
 const ZERO: Pin = [0; 32];
 pub const RETAIN_CONTEXT: &[u8] = b"market/retain-intent/v1";
 pub const RESERVED_EXIT_CONTEXT: &[u8] = b"market/reserved-exit/v1";
+pub const CIRCULATION_CONTEXT: &[u8] = b"market/circulation/v1";
 
 /// Private terms reconstructed independently by host and operator.
 /// The host obtains ticks and due from its authenticated grant and voucher.
@@ -110,7 +117,112 @@ pub fn reserved_exit_digest(base: Pin, channel: Pin, effect: Pin, stmt: &Pool5Sp
     ])
 }
 
+/// Two ordered, encrypted output deliveries and no public recipient.
+/// The third output is padding under the wallet's signed policy.
+pub fn circulation_binding(chain: ChainDomain, frames: &[Vec<u8>]) -> Result<Pin, String> {
+    let ChainDomain::Solana {
+        program_id,
+        pool_id,
+        ..
+    } = chain
+    else {
+        return Err("circulation requires a Solana pool".into());
+    };
+    let [payment, change] = frames else {
+        return Err("expected payment and change deliveries".into());
+    };
+    if v3_envelope(payment, TREE_POOL5_L1, 0).is_none()
+        || v3_envelope(change, TREE_POOL5_L1, 1).is_none()
+    {
+        return Err("invalid circulation delivery order or framing".into());
+    }
+    let memo = pool5_joinsplit_memo_hash(&[payment, change]);
+    Ok(pool5_spend_binding(
+        &program_id,
+        &pool_id,
+        &ZERO,
+        &ZERO,
+        0,
+        &memo,
+    ))
+}
+
+/// Keep ordinary payments distinct in the proof itself. Stripping a retained
+/// payment's signed ticket release must not make it an ordinary payment.
+pub fn private_payment_binding(chain: ChainDomain, frames: &[Vec<u8>]) -> Result<Pin, String> {
+    Ok(sha256(&[
+        b"DREGGFI/PRIVATE-PAYMENT/v1",
+        &circulation_binding(chain, frames)?,
+    ]))
+}
+
+/// Sign only after matching nf0 to the opened retained note, checking the
+/// destination, amount and change, and computing the binding over both frames.
+pub fn circulation_digest(base: Pin, channel: Pin, effect: Pin, stmt: &Pool5SpendPublic) -> Pin {
+    sha256(&[
+        b"DREGGFI/CIRCULATION/v1",
+        &base,
+        &channel,
+        &effect,
+        &stmt.statements_root(),
+    ])
+}
+
+/// This authorization releases capacity. Both paths require a spend proof.
+#[derive(Clone, Copy)]
+struct TicketRelease<'a> {
+    channel: Pin,
+    effect: Pin,
+    pk: &'a [u8],
+    sig: &'a [u8],
+}
+
 impl ChainShieldedPool {
+    /// Construct a candidate only. The host must verify its spend proof before
+    /// committing, or match the entire candidate to an already accepted pin.
+    fn circulation_candidate(
+        &self,
+        base: Pin,
+        stmt: &Pool5SpendPublic,
+        frames: &[Vec<u8>],
+        release: Option<TicketRelease<'_>>,
+    ) -> Result<Self, String> {
+        if stmt.pub_out != 0
+            || stmt.pub_asset != ZERO
+            || stmt.pool_root != self.current_root()
+            || stmt.pool_scope != self.pool_scope()
+        {
+            return Err("circulation terms refused".into());
+        }
+        let mut next = self.clone();
+        if let Some(TicketRelease {
+            channel,
+            effect,
+            pk,
+            sig,
+        }) = release
+        {
+            if stmt.binding != circulation_binding(self.chain(), frames)?
+                || self.retained_exits.get(&channel) != Some(&ticket(effect, pk))
+                || !mldsa44_verify(
+                    pk,
+                    &circulation_digest(base, channel, effect, stmt),
+                    CIRCULATION_CONTEXT,
+                    sig,
+                )
+            {
+                return Err("circulation ticket approval refused".into());
+            }
+            next.retained_exits.remove(&channel);
+        } else if stmt.binding != private_payment_binding(self.chain(), frames)? {
+            return Err("ordinary payment binding refused".into());
+        }
+        next.apply_spend_transition(stmt)
+            .map_err(|_| "circulation spend refused")?;
+        next.published_memos.extend_from_slice(frames);
+        Ok(next)
+    }
+
     /// Check the exact transition against the accepted predecessor. Reapply
     /// the deterministic append to check untouched balances, markers, memo
     /// placement, refund lookup, root rings and every existing reservation.
@@ -196,6 +308,139 @@ impl ChainShieldedPool {
 }
 
 impl LocalMarket {
+    /// Spend an ordinary private note against the current head. The proof
+    /// authorizes the payment. No retained capacity can be used or released.
+    pub fn commit_private_payment(
+        &mut self,
+        base: Pin,
+        stmt: &Pool5SpendPublic,
+        proof: &[u8],
+        tier: SolanaSecurityTier,
+        frames: &[Vec<u8>],
+    ) -> Result<Pin, String> {
+        self.commit_payment(base, stmt, proof, tier, frames, None)
+    }
+
+    /// Verify a private spend and atomically consume the operator's ticket.
+    /// Supply the host's configured tier. The proof establishes spend authority
+    /// and conservation. Only the signing wallet can link nf0 to this channel
+    /// and check the private output policy. Both discovery slots are
+    /// reserved by the retained ticket.
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_circulation(
+        &mut self,
+        base: Pin,
+        channel: Pin,
+        effect: Pin,
+        stmt: &Pool5SpendPublic,
+        proof: &[u8],
+        tier: SolanaSecurityTier,
+        frames: &[Vec<u8>],
+        pk: &[u8],
+        sig: &[u8],
+    ) -> Result<Pin, String> {
+        let release = TicketRelease {
+            channel,
+            effect,
+            pk,
+            sig,
+        };
+        self.commit_payment(base, stmt, proof, tier, frames, Some(release))
+    }
+
+    fn commit_payment(
+        &mut self,
+        base: Pin,
+        stmt: &Pool5SpendPublic,
+        proof: &[u8],
+        tier: SolanaSecurityTier,
+        frames: &[Vec<u8>],
+        release: Option<TicketRelease<'_>>,
+    ) -> Result<Pin, String> {
+        if self.pin() != Some(base)
+            || proof.is_empty()
+            || proof.len() > 16 << 20
+            || !matches!(
+                tier,
+                SolanaSecurityTier::Everyday80 | SolanaSecurityTier::Standard128
+            )
+        {
+            return Err("wrong circulation head, proof size or tier".into());
+        }
+        let prior = self.pool().ok_or("missing funded pool")?;
+        let next = prior.circulation_candidate(base, stmt, frames, release)?;
+        let (vk, digest) = pool5_spend_d12_vk();
+        let slab = ProvedSlab {
+            proof_bytes: proof.to_vec(),
+            vk_digest: *digest,
+            statements_root: stmt.statements_root(),
+            batch_count: 1,
+            security_tier: tier.tag(),
+        };
+        verify_solana_slab_host_min_tier(vk, &slab, tier)
+            .map_err(|_| "D12 circulation proof refused")?;
+        if release.is_some() {
+            self.commit_ordered(next)
+        } else {
+            self.commit(next)
+        }
+    }
+
+    /// Identify the exact accepted payment, including both deliveries and
+    /// preservation of all tickets. Does not submit another spend.
+    pub fn recover_private_payment(
+        &self,
+        base: Pin,
+        stmt: &Pool5SpendPublic,
+        frames: &[Vec<u8>],
+    ) -> Result<Pin, String> {
+        self.recover_payment(base, stmt, frames, None)
+    }
+
+    /// Resolve a lost reply against the accepted history, even after later
+    /// appends. A matching marker alone does not establish this payment.
+    #[allow(clippy::too_many_arguments)]
+    pub fn recover_circulation(
+        &self,
+        base: Pin,
+        channel: Pin,
+        effect: Pin,
+        stmt: &Pool5SpendPublic,
+        frames: &[Vec<u8>],
+        pk: &[u8],
+        sig: &[u8],
+    ) -> Result<Pin, String> {
+        let release = TicketRelease {
+            channel,
+            effect,
+            pk,
+            sig,
+        };
+        self.recover_payment(base, stmt, frames, Some(release))
+    }
+
+    fn recover_payment(
+        &self,
+        base: Pin,
+        stmt: &Pool5SpendPublic,
+        frames: &[Vec<u8>],
+        release: Option<TicketRelease<'_>>,
+    ) -> Result<Pin, String> {
+        let pin = self
+            .first_spend(stmt.nf0)?
+            .ok_or("unspent circulation input")?;
+        if self.predecessor(pin)? != Some(base) {
+            return Err("circulation predecessor differs".into());
+        }
+        let next = self
+            .snapshot(base)?
+            .circulation_candidate(base, stmt, frames, release)?;
+        if next.export_ledger()?.1 != pin {
+            return Err("accepted spend differs from requested payment".into());
+        }
+        Ok(pin)
+    }
+
     /// Publish an already proof-verified candidate under the operator key
     /// independently authenticated by the caller. Adds the capacity ticket
     /// to the same atomic checkpoint. Return the *final* pin to the wallet.
