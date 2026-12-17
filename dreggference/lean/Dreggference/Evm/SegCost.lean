@@ -4,6 +4,7 @@ import Dreggference.Evm.LowerCost
 import Dreggference.Evm.SegLift
 import Dsig.Cost.Circuit
 import PanZk.Keccak.KeccakCall
+import Dreggference.Evm.PathKey
 
 /-!
 # Segment templates: what a cut costs, measured on recorded blocks
@@ -1120,8 +1121,9 @@ def TStat.add (a b : TStat) : TStat :=
   ⟨a.ands + b.ands, a.muls + b.muls, a.terms + b.terms, a.words + b.words, Brk.merge a.brk b.brk,
     a.fails + b.fails, a.calls + b.calls, a.refused + b.refused⟩
 
-/-- The path circuit of a branch-free template tree with its Keccak-f permutations as calls
-(`KeccakCall.liftKeccak`, as the key is); with `brk`, its `breakdown`. -/
+/-- The key of a branch-free template tree (`Sym.keyOf` of its path circuit: Keccak-f permutations
+as calls, then linear elimination, as `segKey` is); with `brk`, the `breakdown` of its path circuit
+before elimination. -/
 def lowerTmpl (t : Sym.Tree) (nHand : Option Nat) (brk : Bool) : TStat :=
   match t.walk [] with
   | some (cs, t') =>
@@ -1131,7 +1133,8 @@ def lowerTmpl (t : Sym.Tree) (nHand : Option Nat) (brk : Bool) : TStat :=
     let bk := if brk then breakdown P (2 * t'.allWrites.length) nHand else {}
     let terms (c : SlabCircuit) := c.andRows.foldl (fun a r => a + r.a.terms.length + r.b.terms.length + r.c.terms.length) 0
     match PanZk.Keccak.KeccakCall.liftKeccak cc with
-    | some c1 =>
+    | some _ =>
+      let c1 := Sym.keyOf cc
       ⟨c1.base.andRows.length, c1.base.mulRows.length, terms c1.base, c1.base.numWords, bk, fails,
         (c1.calls.map (·.instances)).sum, 0⟩
     | none => ⟨cc.andRows.length, cc.mulRows.length, terms cc, cc.numWords, bk, fails, 0, 1⟩
@@ -1367,7 +1370,7 @@ def runLift (contracts : System.FilePath) (dirs : List String) : IO UInt32 := do
     IO.println s!"Keccak-f calls (the keys' permutations, KeccakCall.liftKeccak): {fmt tot.calls} in the distinct templates, {fmt lb.inst.calls} in the instances; circuits the lift refused: {fmt tot.refused}"
     IO.println s!"rows no witness satisfies (Sym.failRow): {fmt tot.fails} in the distinct templates ({fmt (lb.tmpls.fold (fun a _ v => if v.fails > 0 then a + 1 else a) 0)} templates), {fmt lb.inst.fails} in the instances"
     let bt := lb.inst.brk.total
-    IO.println s!"   breakdown sums to {fmt bt.ands} AND, {fmt bt.muls} mul, {fmt bt.words} words (the circuits: {fmt lb.inst.ands}, {fmt lb.inst.muls}, {fmt lb.inst.words})"
+    IO.println s!"   breakdown (the path circuits with Keccak-f as calls, before linear elimination) sums to {fmt bt.ands} AND, {fmt bt.muls} mul, {fmt bt.words} words; the keys after elimination: {fmt lb.inst.ands}, {fmt lb.inst.muls}, {fmt lb.inst.words}"
     IO.println "WHERE THE INSTANCES' ROWS GO (sum over covered executions), beside form C (C1) on the same executed instructions:"
     let fcx := lb.fcCov
     let fcRows : List (String × Sym.Cost) := fcx.byOp.toList ++
