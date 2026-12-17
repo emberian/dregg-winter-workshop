@@ -404,6 +404,15 @@ dreggference/web/public/*.wasm
 /dreggference/crates/dreggference-sdk/artifacts/evm/plain_46.run
 /dreggference/crates/dreggference-sdk/artifacts/evm/plain_46.sec
 /dreggference/crates/dreggference-sdk/artifacts/evm/plain_46.slcl
+/dreggference/crates/dreggference-sdk/artifacts/evm/plain_run_0.in
+/dreggference/crates/dreggference-sdk/artifacts/evm/plain_run_0.wprg
+/dreggference/crates/dreggference-sdk/artifacts/evm/plain_run_1.in
+/dreggference/crates/dreggference-sdk/artifacts/evm/plain_run_1.wprg
+/dreggference/crates/dreggference-sdk/artifacts/evm/plain_run_2.in
+/dreggference/crates/dreggference-sdk/artifacts/evm/plain_run_2.wprg
+/dreggference/crates/dreggference-sdk/artifacts/evm/plain_run_3.in
+/dreggference/crates/dreggference-sdk/artifacts/evm/plain_run_3.wprg
+/dreggference/crates/dreggference-sdk/artifacts/evm/plain_run.roots
 /dreggference/crates/dreggference-sdk/artifacts/oblivious_name_v1.slbc
 /dreggference/flappy-dreggon/wasm/descriptors/flappy_run_v1.slbc
 /dreggference/evm/artifacts/kats/zku1_roundchain.json

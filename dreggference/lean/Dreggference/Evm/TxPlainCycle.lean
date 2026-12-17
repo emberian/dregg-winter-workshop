@@ -17,8 +17,8 @@ the byte lengths of their fields) is its own program.
 * `PlainNames x block tx snd`: the words `x` name an EIP-1559 or legacy transfer `tx` with no
   call data in `block`, sent by `snd`. `plainNamesB` decides it (`plainNamesB_sound`), so a
   program evaluates the hypothesis on recorded transactions (`emit-evm-plain`).
-* `plain_meaning`: every shape's step relation has `TxCycle.Meaning PlainNames plainGas`, through
-  `plain_root` and `plain_root_legacy`. `plain_listed`: so has the step relation of any list of
+* `plain_meaning`: every shape's step relation has `TxCycle.Meaning (TxNames PlainNames)
+  plainGas`, through `plain_root` and `plain_root_legacy`. `plain_listed`: so has the step relation of any list of
   shapes.
 * `plain_transfers`: a decided receipt of a registration whose Step programs are plain-transfer
   shapes is Jaune's run of the transfers it binds (`TxCycle.receipt` at `plain_listed`).
@@ -161,14 +161,15 @@ theorem pubBytes_after {s t x : List Word} (hs : s.length = 4) (ht : t.length = 
 /-! ## Every shape is a transaction of Jaune -/
 
 /-- **A plain-transfer step is a transaction of Jaune.** For every shape the circuit takes,
-the registered step relation has `Meaning PlainNames plainGas`: from every prefix whose state a
+the registered step relation has `Meaning (TxNames PlainNames) plainGas`: from every prefix whose state a
 trie with the root before holds, Jaune's `Body.step` on every transfer the words name, signed by
 the named sender and within the block's gas, succeeds, adds the published gas used to both gas
 counters, and leaves a state held by a trie with the root after; or Keccak-256 has a collision.
 Who discharges `hS`: `decide` on the shape (the emitter checks `PlainShape.ok`). -/
 theorem plain_meaning (S : PlainShape) (hS : S.ok = true) (inputWords : Nat) :
-    Meaning PlainNames plainGas (Relation (plainStep S inputWords) plainPorts) := by
-  intro s x t h block p tx index snd hN hrec hfit T hT hroot
+    Meaning (TxNames PlainNames) plainGas (Relation (plainStep S inputWords) plainPorts) := by
+  intro s x t h block p op hop T hT hroot
+  obtain ⟨tx, index, snd, rfl, hN, hrec, hfit⟩ := hop
   obtain ⟨hs, ht, w, hsat⟩ := relation_plain S hS inputWords h
   have e := fun i => pubNat_words (x := x) hs ht i
   have hroot' : rootOf T = pubBytes (s ++ t ++ x) 0 := by rw [pubBytes_before hs]; exact hroot
@@ -207,7 +208,7 @@ theorem plain_meaning (S : PlainShape) (hS : S.ok = true) (inputWords : Nat) :
 programs are the shapes `shapes` (with their declared input counts) has the meaning. Who
 discharges `hS`: `decide` on each shape. -/
 theorem plain_listed (shapes : List (PlainShape × Nat)) (hS : ∀ q ∈ shapes, q.1.ok = true) :
-    Meaning PlainNames plainGas (Listed (shapes.map fun q => plainStep q.1 q.2) plainPorts) :=
+    Meaning (TxNames PlainNames) plainGas (Listed (shapes.map fun q => plainStep q.1 q.2) plainPorts) :=
   meaning_listed fun c hc => by
     obtain ⟨q, hq, rfl⟩ := List.mem_map.1 hc
     exact plain_meaning q.1 (hS q hq) q.2
@@ -238,10 +239,10 @@ theorem plain_transfers (shapes : List (PlainShape × Nat)) (hS : ∀ q ∈ shap
     (clean : ¬ Failure A (Listed (shapes.map fun q => plainStep q.1 q.2) plainPorts) (fun _ _ _ _ => False)
       L H G k play κ count coins) :
     ∃ s es, e.start a s ∧ es.length = value count ∧ rolling H (L s) es = f.digest ∧
-      ∀ (block : BlockContext) (p : Body.Prefix) (calls : List Call),
-        Named PlainNames plainGas block p.executionGasUsed es.reverse calls →
+      ∀ (block : BlockContext) (p : Body.Prefix) (ops : List BodyOperation),
+        Named (TxNames PlainNames) plainGas block p.executionGasUsed es.reverse ops →
         ∀ T, Holds T p.state → rootOf T = root s →
-        Collision ∨ ∃ q, (calls.map Call.op).foldlM (Body.step block) p = .ok q ∧
+        Collision ∨ ∃ q, ops.foldlM (Body.step block) p = .ok q ∧
           q.executionGasUsed = p.executionGasUsed + gasOf plainGas es ∧
           q.cumulativeGasUsed = p.cumulativeGasUsed + gasOf plainGas es ∧
           (∃ U, Holds U q.state ∧ rootOf U = root f.state) ∧
