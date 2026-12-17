@@ -105,9 +105,6 @@ pub fn deliver<E>(mut ask: impl FnMut(DeliveryOp) -> Result<bool, E>) -> Result<
     k8(&mut ask)
 }
 
-#[cfg(test)]
-const DELIVER_SPEC: &str = "answered(live(verifyVoucher(consecutive(persistEarned(persistCredit(acknowledge(+,-),-),-),-),-),-),-)";
-
 pub fn worker<E>(mut ask: impl FnMut(WorkerOp) -> Result<bool, E>) -> Result<bool, E> {
     fn k2<E>(ask: &mut impl FnMut(WorkerOp) -> Result<bool, E>) -> Result<bool, E> {
         if ask(WorkerOp::ExpireUsed)? { Ok(true) } else { Ok(false) }
@@ -253,9 +250,6 @@ pub fn worker<E>(mut ask: impl FnMut(WorkerOp) -> Result<bool, E>) -> Result<boo
     k48(&mut ask)
 }
 
-#[cfg(test)]
-const WORKER_SPEC: &str = "finished(+,early(pin(confirmEarly(earned(verifyVoucher(expiredUnpaid(safeDeadline(unpaidSafe(claim(readClaim(idleNonce(receipt(revertedSafe(expireUsed(+,-),-),nonceEqual(known(-,expireUnused(+,-)),-)),-),-),expireUnused(+,-)),-),-),pinsMatch(claim(readClaim(receipt(succeeded(paidSafe(settled(+,-),-),-),openForRetry(known(receipt(succeeded(paidSafe(settled(+,-),-),-),-),nonceMatches(latestMargin(hasWire(exactWire(broadcast(wait(receipt(succeeded(paidSafe(settled(+,-),-),-),-),-),-),-),restoreWire(broadcast(wait(receipt(succeeded(paidSafe(settled(+,-),-),-),-),-),-),-)),-),-)),-)),-),canSelect(capacity(estimate(margin(sign(persistClaim(receipt(succeeded(paidSafe(settled(+,-),-),-),openForRetry(known(receipt(succeeded(paidSafe(settled(+,-),-),-),-),nonceMatches(latestMargin(hasWire(exactWire(broadcast(wait(receipt(succeeded(paidSafe(settled(+,-),-),-),-),-),-),-),restoreWire(broadcast(wait(receipt(succeeded(paidSafe(settled(+,-),-),-),-),-),-),-)),-),-)),-)),-),-),-),-),-),-)),-)),-),unearned(+,-)),claim(-,orphaned(+,-))),-),earned(pin(latest(verifyVoucher(expiredUnpaid(safeDeadline(unpaidSafe(claim(readClaim(idleNonce(receipt(revertedSafe(expireUsed(+,-),-),nonceEqual(known(-,expireUnused(+,-)),-)),-),-),expireUnused(+,-)),-),-),pinsMatch(claim(readClaim(receipt(succeeded(paidSafe(settled(+,-),-),-),openForRetry(known(receipt(succeeded(paidSafe(settled(+,-),-),-),-),nonceMatches(latestMargin(hasWire(exactWire(broadcast(wait(receipt(succeeded(paidSafe(settled(+,-),-),-),-),-),-),-),restoreWire(broadcast(wait(receipt(succeeded(paidSafe(settled(+,-),-),-),-),-),-),-)),-),-)),-)),-),canSelect(capacity(estimate(margin(sign(persistClaim(receipt(succeeded(paidSafe(settled(+,-),-),-),openForRetry(known(receipt(succeeded(paidSafe(settled(+,-),-),-),-),nonceMatches(latestMargin(hasWire(exactWire(broadcast(wait(receipt(succeeded(paidSafe(settled(+,-),-),-),-),-),-),-),restoreWire(broadcast(wait(receipt(succeeded(paidSafe(settled(+,-),-),-),-),-),-),-)),-),-)),-)),-),-),-),-),-),-)),-)),-),-),-),+)))";
-
 pub fn relay<E>(mut ask: impl FnMut(RelayOp) -> Result<bool, E>) -> Result<bool, E> {
     fn k2<E>(ask: &mut impl FnMut(RelayOp) -> Result<bool, E>) -> Result<bool, E> {
         if ask(RelayOp::Settled)? { Ok(true) } else { Ok(false) }
@@ -316,9 +310,6 @@ pub fn relay<E>(mut ask: impl FnMut(RelayOp) -> Result<bool, E>) -> Result<bool,
     }
     k20(&mut ask)
 }
-
-#[cfg(test)]
-const RELAY_SPEC: &str = "finished(+,claim(pin(latest(verifyVoucher(pinsMatch(readClaim(receipt(succeeded(paidSafe(settled(+,-),-),-),openForRetry(known(receipt(succeeded(paidSafe(settled(+,-),-),-),-),nonceMatches(latestMargin(exactWire(broadcast(wait(receipt(succeeded(paidSafe(settled(+,-),-),-),-),-),-),-),-),-)),-)),-),-),-),-),-),-))";
 
 #[cfg(test)]
 fn observer<E>(mut ask: impl FnMut(WorkerOp) -> Result<bool, E>) -> Result<bool, E> {
@@ -459,9 +450,6 @@ fn observer<E>(mut ask: impl FnMut(WorkerOp) -> Result<bool, E>) -> Result<bool,
     }
     k46(&mut ask)
 }
-
-#[cfg(test)]
-const OBSERVER_SPEC: &str = "finished(+,early(pin(confirmEarly(earned(verifyVoucher(expiredUnpaid(safeDeadline(unpaidSafe(claim(readClaim(idleNonce(receipt(revertedSafe(expireUsed(+,-),-),nonceEqual(known(-,expireUnused(+,-)),-)),-),-),expireUnused(+,-)),-),-),pinsMatch(claim(readClaim(receipt(succeeded(paidSafe(settled(+,-),-),-),openForRetry(known(receipt(succeeded(paidSafe(settled(+,-),-),-),-),nonceMatches(latestMargin(exactWire(broadcast(wait(receipt(succeeded(paidSafe(settled(+,-),-),-),-),-),-),-),-),-)),-)),-),canSelect(capacity(estimate(margin(sign(persistClaim(receipt(succeeded(paidSafe(settled(+,-),-),-),openForRetry(known(receipt(succeeded(paidSafe(settled(+,-),-),-),-),nonceMatches(latestMargin(exactWire(broadcast(wait(receipt(succeeded(paidSafe(settled(+,-),-),-),-),-),-),-),-),-)),-)),-),-),-),-),-),-)),-)),-),unearned(+,-)),claim(-,orphaned(+,-))),-),earned(pin(latest(verifyVoucher(expiredUnpaid(safeDeadline(unpaidSafe(claim(readClaim(idleNonce(receipt(revertedSafe(expireUsed(+,-),-),nonceEqual(known(-,expireUnused(+,-)),-)),-),-),expireUnused(+,-)),-),-),pinsMatch(claim(readClaim(receipt(succeeded(paidSafe(settled(+,-),-),-),openForRetry(known(receipt(succeeded(paidSafe(settled(+,-),-),-),-),nonceMatches(latestMargin(exactWire(broadcast(wait(receipt(succeeded(paidSafe(settled(+,-),-),-),-),-),-),-),-),-)),-)),-),canSelect(capacity(estimate(margin(sign(persistClaim(receipt(succeeded(paidSafe(settled(+,-),-),-),openForRetry(known(receipt(succeeded(paidSafe(settled(+,-),-),-),-),nonceMatches(latestMargin(exactWire(broadcast(wait(receipt(succeeded(paidSafe(settled(+,-),-),-),-),-),-),-),-),-)),-)),-),-),-),-),-),-)),-)),-),-),-),+)))";
 
 #[cfg(test)]
 fn visible(op: WorkerOp) -> Option<WorkerOp> {

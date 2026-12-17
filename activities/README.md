@@ -1,17 +1,22 @@
 # Restarting a delegated inference lease
 
-The [ETH worker](../dreggference/web/ops/bonsai_eth.py) runs the generated
-[tables](../dreggference/web/ops/lease_program.py) for voucher delivery,
-collection, expiry and cold relay. A worker chooses when to close the lease
-and which cumulative voucher to use. A relay can carry out that one signed
-choice after the worker disappears. A relay cannot select a new transaction.
+Lean [generates Rust functions](../dreggference/crates/dreggference-lease/src/program/generated.rs)
+for voucher delivery, collection, expiry and cold relay. Each function calls
+a typed host effect and branches directly to a continuation. The compiler
+shares common tails through ordinary function calls. A worker chooses
+when to close the lease and which cumulative voucher to use. A relay can carry out that one signed
+choice after the worker disappears. Its operation type excludes signing,
+selection and legacy reconstruction.
 
 ## Check or inspect
 
-Use Lean 4.37.0-rc2 via elan, Python 3.11+ with the [operator dependencies](../dreggference/web/ops/bonsai-eth-requirements.txt),
-Foundry and cached solc 0.8.30. From the project root on a private build host run
+Use Lean 4.37.0-rc2 via elan and Rust. The compiler gate checks the
+same functions and tests as the lease crate against the standard library.
+From the project root on a private build host run
 
 ```sh
+swarm-build taskset -c 4,5 cargo test -j2 -p dreggference-lease --lib program::tests
+swarm-build taskset -c 4,5 cargo test -j2 -p dreggference-lease --test absence -- --nocapture
 swarm-build taskset -c 4,5 scripts/check-activities
 activities/build/activity report
 activities/build/activity inspect worker -finished -early +earned
@@ -19,19 +24,40 @@ activities/build/activity paths
 ```
 
 The inspection above stops at `pin`. Signs indicate returned Booleans.
-If an RPC fails, the operation has no returned Boolean. A restart begins
-at entry and rereads durable evidence. A recorded program counter cannot
-authorize sending a transaction. Use `activities/build.sh --write` after
-editing the Lean program to regenerate the table. The ordinary check
-compares the shipped file byte for byte and [reifies its literals](reflect.py)
-for a Lean kernel equality check against the compiler.
+If an RPC fails the Rust `?` propagates the error without calling either
+continuation. A restart begins at entry and rereads durable evidence. Use
+`activities/build.sh --write` after editing a Lean program to regenerate
+the functions.
+
+The [Cargo test](CheckRust.rs) interrupts every native dispatch and
+retries each prefix with both answers. Every visible worker prefix must
+agree with the independently generated observer. That observer runs only
+in tests. Cargo compares every path to the Lean source's `paths` and
+invokes Lean to check the recovered trees against the original programs
+with `decide +kernel`. The compiler gate also compares the emitted file
+to the shipped file byte for byte and audits the proof dependencies.
 
 ## What the proofs say
 
+* [Conditional](Conditional.lean) is the executable decision for an armed
+  request. The Rust [host](../dreggference/crates/dreggference-lease/src/host.rs)
+  authenticates the payer's offer, observer and reply, and rereads live
+  funding. It passes the corresponding digests, counters and clock
+  observations to the compiled Lean function. The [build](../dreggference/crates/dreggference-lease/build.rs)
+  checks the proofs and pins the executable's SHA-256 in the Rust host.
+  The proof covers the temporal choice and its connection to delivery.
+  The host must implement non-replacing writes on a single ordered journal.
+  See the [native exercise](../docs/notes/conditional-projection.md).
 * [Core](Core.lean) compiles finite, Boolean-branching requests with shared
   tails. It preserves traces, host state and verdict, including prefixes and
   interruption after a host effect. Each invocation is finite. A supervisor
   may restart it arbitrarily often.
+* [Native](Native.lean) links the compiler's graph into direct calls.
+  `native_correct` proves equality with the source's relational semantics
+  for any host, including an interrupted operation that changed host state.
+  `native_execution` connects this result to the compiled execution rules
+  used by the lease proofs. The numbering serves only to name functions
+  while compiling.
 * [Delivery](Delivery.lean) orders durable earned credit before ACK.
   [Lease](Lease.lean) defines worker and relay admission separately.
   [Projection](Projection.lean) reconstructs the visible schedule under a
@@ -49,24 +75,26 @@ for a Lean kernel equality check against the compiler.
   original fee. A terminal success can mean an empty lease or expiry.
   Require a confirmed receipt and the safe paid tick to assert payment.
 
-The Python interpreter, RPC, keys, filesystem, artifact reader and
-cryptography are trusted boundaries. No proof covers rollback of the
-operator's whole disk, competing signers, network progress or correctness
-of the inference. The application still has hand-written effects, payload
-codecs and a separate native buyer.
+The Rust compiler, the code that records the calls and the physical host
+operations still require trust. The schedule comparison includes neither
+cryptographic payload verification nor filesystem behavior. No proof covers
+rollback of the operator's whole disk, competing signers, network progress
+or correctness of the inference.
 
 ## Private handoff
 
-Use `export_claim(directory, destination)` with a fresh private destination
-named for the same channel. Transfer its returned transaction hash over a
-separately authenticated route. Give the relay the exported `earned` and
-`claim.json`, the expected hash and independent deployment pins.
-`await relay_claim(bank, destination, expected_hash)` checks the voucher,
-signer and transaction fields before reconciling. See the
-[operator instructions](../docs/notes/eth-operator.md) for custody and
-the indefinite nonce hold after an uncertain export.
+The selected transaction is an exercise of authority. Keep the signed
+bytes private and authenticate the selected hash independently. Once a
+copy has left the signer, the absence of a transaction at one RPC
+provider cannot establish that no future submission is possible.
 
-On persvati the check audited 51 theorem dependencies, compared 335
-terminal traces and 331 interruption cuts, and passed 42 Python tests.
-The [two real buyer cuts](../docs/notes/conditional-inference.md) show
-what this handoff can and cannot achieve before the final voucher exists.
+On persvati the native check audited 54 theorem dependencies for the
+activity compiler and lease programs plus 10 for conditional decisions, compared
+335 terminal traces and 331 interrupted dispatches, and checked 64
+capacity cases including maximum-width values. A stateful callback test
+preserved one selection after losing the publication reply, interrupted
+the hidden wire probe, then restarted and broadcast once without signing
+again. In a scratch copy we reversed the ACK branches and lowered the
+lifetime budget by one wei. The Lean kernel rejected both changes.
+The [buyer cuts](../docs/notes/conditional-inference.md)
+explain what a handoff can and cannot achieve before the final voucher exists.
