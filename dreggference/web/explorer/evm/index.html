@@ -13,16 +13,18 @@
   <body>
     <div class="evm-desk">
       <section class="evm-public" aria-label="Public testnet">
-        <div class="evm-row">
-          <h1>Ethereum proofs</h1>
+        <header class="bn-head">
+          <div>
+            <h1>Ethereum proofs</h1>
+            <p>Each payment proof is checked on chain by the verifier contract. An archived wallet test on Sepolia:
+              Alice deposits 200 wei, and two test wallets withdraw 150 and 50 wei to one public address.</p>
+          </div>
           <nav aria-label="Sepolia">
-            <a href="#image/sepolia">Walkthrough</a>
-            <a href="#activity/ethereum">Recent activity</a>
-            <a href="#sepolia">Open wallet</a>
+            <a class="bn-key" data-kind="quiet" href="#image/sepolia">Walkthrough →</a>
+            <a class="bn-key" data-kind="quiet" href="#activity/ethereum">Recent activity →</a>
+            <a class="bn-key" data-kind="quiet" href="#sepolia">Open wallet →</a>
           </nav>
-        </div>
-        <p>The verifier contracts check each payment proof on chain. Below: an archived wallet test on Ethereum Sepolia,
-          in which Alice deposits 200 wei and two test wallets withdraw 150 and 50 wei to the same public address.</p>
+        </header>
         <nav id="evm-public-calls" aria-label="Open a Sepolia call in its walkthrough"></nav>
       </section>
       <div class="evm-title">
@@ -126,12 +128,6 @@
             <p id="evm-outcome" role="status"></p>
           </div>
         </div>
-        <p class="evm-boundary">A match establishes membership at the recorded root. Finality, ownership and unspent status require separate evidence.</p>
-        <nav class="evm-related" aria-label="Related workshop tools and runs">
-          <a href="#lab/vault">Check a note in the vault tool</a>
-          <a href="#protocol/payments/salted-16">Follow a 16-wallet payment</a>
-          <a href="#protocol/recover">Recovery cases</a>
-        </nav>
       </section>
     </div>
   </body>
