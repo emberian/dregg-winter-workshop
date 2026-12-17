@@ -40,3 +40,9 @@ root = "HornFixtures"
 name = "linear-fixtures"
 srcDir = "scripts"
 root = "LinearFixtures"
+
+# SmallWood Hankel vectors that scripts/check-smallwood compares with the Rust.
+[[lean_exe]]
+name = "smallwood-vectors"
+srcDir = "../../scripts"
+root = "SmallWoodVectors"
