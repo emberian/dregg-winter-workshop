@@ -95,6 +95,7 @@ fi
 LOGS=$OUT/.emit-all-logs
 mkdir -p "$LOGS"
 
+BROKEN=()   # project:exe pairs whose build failed
 # ---- build -------------------------------------------------------------------------------------
 if [ $BUILD = 1 ]; then
   projects=()
@@ -111,9 +112,18 @@ if [ $BUILD = 1 ]; then
       dup=0; for e in "${exes[@]}"; do [ "$e" = "${T[$i]}" ] && dup=1; done; [ $dup = 1 ] || exes+=("${T[$i]}")
     done
     echo "emit-all: lake build ${exes[*]} in $p"
-    (cd "$REPO/$p" && lake build -q --log-level=error "${exes[@]}") \
-      > "$LOGS/build-$(tr '/' '_' <<<"$p").log" 2>&1 \
-      || { echo "emit-all: lake build failed in $p (log $LOGS/build-$(tr '/' '_' <<<"$p").log)" >&2; tail -20 "$LOGS/build-$(tr '/' '_' <<<"$p").log" >&2; exit 1; }
+    blog="$LOGS/build-$(tr '/' '_' <<<"$p").log"
+    if ! (cd "$REPO/$p" && lake build -q --log-level=error "${exes[@]}") > "$blog" 2>&1; then
+      # Find which executables are red, one at a time; their jobs fail without running, so no
+      # binary from an earlier build stands in for one that does not build now.
+      for e in "${exes[@]}"; do
+        if ! (cd "$REPO/$p" && lake build -q --log-level=error "$e") > "$blog.$e" 2>&1; then
+          BROKEN+=("$p:$e")
+          echo "emit-all: lake build $e failed in $p (log $blog.$e)" >&2
+          grep -m3 '^error' "$blog.$e" >&2 || tail -3 "$blog.$e" >&2
+        fi
+      done
+    fi
   done
 fi
 
@@ -164,6 +174,12 @@ while :; do
           case ${STATE[$j]} in ok) ;; fail|skip) blocked=1 ;; *) ready=0 ;; esac
         done
       done
+    fi
+    if [ "${K[$i]}" = lean ]; then
+      for x in "${BROKEN[@]}"; do
+        [ "$x" = "${D[$i]}:${T[$i]}" ] && { STATE[$i]=fail; failed+=("${N[$i]} (its emitter does not build)"); echo "emit-all: FAIL ${N[$i]} (${T[$i]} does not build)" >&2; }
+      done
+      [ "${STATE[$i]}" = wait ] || continue
     fi
     if [ $blocked = 1 ]; then STATE[$i]=skip; failed+=("${N[$i]} (after a failed job)"); echo "emit-all: SKIP ${N[$i]}" >&2; continue; fi
     [ $ready = 1 ] || continue
