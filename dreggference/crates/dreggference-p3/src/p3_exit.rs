@@ -904,6 +904,16 @@ pub(crate) fn opening_bits() -> f64 {
         .bits()
 }
 
+/// The verifier's challenger hash calls on a packet, each as u32-LE length,
+/// message and digest: public data only. The EVM transcript kernel's
+/// protocol labels are read from these messages.
+#[cfg(workshop_p3)]
+pub(crate) fn transcript(statement: &[u8; 352], packet: &[u8]) -> Result<Vec<u8>, String> {
+    let recorder = p3_exit_wire::Recorder::default();
+    verify(&KECCAK, &request_words(statement), packet, recorder.clone())?;
+    Ok(recorder.recorded())
+}
+
 #[cfg(workshop_p3)]
 pub(crate) fn evm_body(statement: &[u8; 352], packet: &[u8]) -> Result<Vec<u8>, String> {
     let recorder = p3_exit_wire::Recorder::default();

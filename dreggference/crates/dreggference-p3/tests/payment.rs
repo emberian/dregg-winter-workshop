@@ -98,6 +98,21 @@ fn transfer_then_recipient_exit() {
     assert_eq!(ordinary.vault_spend_digest(), paid.vault_spend_digest());
     let body = dreggference_p3::exit_evm_body(&paid, &proof).unwrap();
     assert_eq!(&body[..2600], &proof[..2600]);
+    // The challenger messages that carry protocol labels, for the EVM
+    // transcript kernel: every hash call of the opening up to 1,200 bytes.
+    let trace = dreggference_p3::exit_transcript(&paid, &proof).unwrap();
+    let mut rest = &trace[..];
+    let mut call = 0;
+    while !rest.is_empty() {
+        let n = u32::from_le_bytes(rest[..4].try_into().unwrap()) as usize;
+        let msg = &rest[4..4 + n];
+        if n <= 1200 {
+            let hex: String = msg.iter().map(|b| format!("{b:02x}")).collect();
+            eprintln!("ExitP challenger call {call} ({n} bytes): {hex}");
+        }
+        rest = &rest[36 + n..];
+        call += 1;
+    }
     eprintln!(
         "S03 {} bytes, ExitP {} native bytes, {} EVM body bytes",
         payment.len(),
