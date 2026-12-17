@@ -161,7 +161,7 @@ theorem sload_cont {env : Env} {σ : SymState} {k : Tree}
             rest.map (Expr.eval env),
           gasLeft := s.machine.gasLeft -
             (sloadRow.price.quote env.ctx.block.rules env.ctx s.readView (kx.eval env)).1 })
-      refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩
+      refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
       · rw [keep.1]
         show _ :: _ = (Expr.load σ.store kx).eval env :: _
         congr 1
@@ -171,6 +171,7 @@ theorem sload_cont {env : Env} {σ : SymState} {k : Tree}
       · rw [keep.1]; exact hm.size
       · exact hm.aligned
       · intro key; rw [keep.2.1]; exact hm.store key
+      · intro j hj; rw [keep.1]; exact hm.rd j hj
     rw [strip_applyReadTouch, strip_applyReadTouch]
     rfl
   · have hg' : ¬ (sloadRow.price.quote env.ctx.block.rules env.ctx s.readView (kx.eval env)).1 ≤
@@ -250,7 +251,7 @@ theorem sstore_cont {env : Env} {σ : SymState} {k : Tree}
     simp only [hreal, Res.cont]
     refine Res.Agrees.trans_eq (hk _ ?hm) ?_
     case hm =>
-      refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩
+      refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
       · rw [applyStoreTouch_machine]; rfl
       · simp [hσ] at hlen ⊢; omega
       · rw [applyStoreTouch_machine]; exact hm.mem
@@ -264,6 +265,13 @@ theorem sstore_cont {env : Env} {σ : SymState} {k : Tree}
         by_cases hk : key = kx.eval env
         · subst hk; rw [if_pos rfl, Storage.get_set_self]
         · rw [if_neg hk, Storage.get_set_ne _ (Ne.symm hk), ← hm.store key]
+      · intro j hj
+        rw [applyStoreTouch_machine]
+        have hrd := SstoreRow.step_returnData (SstoreRow.ofRules env.ctx.block.rules) env.ctx.isStatic
+          (s.slotView env.ctx.recipient env.ctx.tx.originalState)
+          { s.machine with stack := [kx.eval env, vx.eval env], memory := .empty }
+        rw [h0] at hrd
+        exact ⟨hrd.trans (hm.rd j hj).1, (hm.rd j hj).2⟩
     rw [strip_applyStoreTouch, strip_applyStoreTouch]
     rfl
 
@@ -304,6 +312,9 @@ structure Local (op : PlainOp) (n : Nat) : Prop where
     PlainOp.stepCore 0 ctx (bare s args) op = .ok t →
     (Jaune.State.get t.world.state ctx.recipient).storage =
       (Jaune.State.get s.world.state ctx.recipient).storage
+  rd : ∀ (ctx : CallContext) (s : Frame.State) (args : List U256) (t : Frame.State),
+    args.length = n → PlainOp.stepCore 0 ctx (bare s args) op = .ok t →
+    t.machine.returnData = s.machine.returnData
 
 /-- **An instruction that is `Local` is its `eff` node.** The words it leaves are the next
 observations of the environment; where they are not, the tree is `off`. -/
@@ -346,7 +357,7 @@ theorem eff_cont {env : Env} {σ : SymState} {k : Tree} {op : PlainOp} {n m : Na
       rw [hloc.ok σ.pc env.ctx s _ _ t hn' hs hc hroom', ← strip_reattach t (rest.map (Expr.eval env))
         s.machine.memory]
       apply hk
-      refine ⟨?_, ?_, hm.mem, hm.size, hm.aligned, ?_⟩
+      refine ⟨?_, ?_, hm.mem, hm.size, hm.aligned, ?_, ?_⟩
       · show t.machine.stack ++ rest.map (Expr.eval env) = _
         rw [ho, List.map_append, List.map_map]
         rfl
@@ -356,6 +367,10 @@ theorem eff_cont {env : Env} {σ : SymState} {k : Tree} {op : PlainOp} {n m : Na
         show (Jaune.State.get t.world.state env.ctx.recipient).storage.get key = _
         rw [hloc.store env.ctx s _ t hc]
         exact hm.store key
+      · intro j hj
+        show t.machine.returnData = _ ∧ _
+        rw [hloc.rd env.ctx s _ t hn' hc]
+        exact hm.rd j hj
     · rw [if_neg ho]
       exact .off _
 
@@ -440,7 +455,7 @@ theorem read_local {op : PlainOp} {row : ReadRow} (hf : PlainOp.family op = .rea
     obtain ⟨hg, _, _⟩ := hdone
     exact ⟨_, readPush_ok hres _ _ _ (hkey (bare s args).machine [] (by simp [bare])) hav
       hg (by simp)⟩
-  refine ⟨?_, ?_, ?_⟩
+  refine ⟨?_, ?_, ?_, ?_⟩
   · intro pc ctx s args rest t hn hs hb hroom
     obtain ⟨key, hkey⟩ := ReadTarget.pop_args row.target args hn
     rw [hcore] at hb ⊢
@@ -483,6 +498,22 @@ theorem read_local {op : PlainOp} {row : ReadRow} (hf : PlainOp.family op = .rea
     · cases hb
       rw [(Frame.State.applyReadTouch_keeps _ _ _).2.1]
       rfl
+  · intro ctx s args t hn hb
+    obtain ⟨key, hkey⟩ := ReadTarget.pop_args row.target args hn
+    rw [hcore] at hb
+    unfold Frame.State.liftRead at hb
+    split at hb
+    · cases hb
+    · rename_i m' touch hbare
+      cases hb
+      obtain ⟨hav, key', m₁, hpop, _, _, _, hdone⟩ := ReadRow.step_ok hbare
+      rw [hkey _ [] (by simp [bare])] at hpop
+      simp only [Except.ok.injEq, Prod.mk.injEq] at hpop
+      obtain ⟨rfl, rfl⟩ := hpop
+      rw [hres] at hdone
+      obtain ⟨_, _, rfl⟩ := hdone
+      rw [(Frame.State.applyReadTouch_keeps _ _ _).1]
+      rfl
 
 /-! ## `TSTORE` -/
 
@@ -510,7 +541,7 @@ theorem stepCore_tstore (pc : Nat) (ctx : CallContext) (s : Frame.State) :
 
 /-- **`TSTORE` is `Local`.** -/
 theorem tstore_local : Local .tstore 2 := by
-  refine ⟨?_, ?_, ?_⟩
+  refine ⟨?_, ?_, ?_, ?_⟩
   · intro pc ctx s args rest t hn hs hb _
     rw [stepCore_tstore] at hb ⊢
     unfold Frame.State.liftStore at hb ⊢
@@ -553,6 +584,16 @@ theorem tstore_local : Local .tstore 2 := by
       cases hb
       obtain ⟨key, nv, rest', hav, hst, hstk, hg, rfl, rfl⟩ := TstoreRow.step_ok hbare
       rfl
+  · intro ctx s args t _ hb
+    rw [stepCore_tstore] at hb
+    unfold Frame.State.liftStore at hb
+    split at hb
+    · cases hb
+    · rename_i m' touch hbare
+      cases hb
+      obtain ⟨key, nv, rest', hav, hst, hstk, hg, rfl, rfl⟩ := TstoreRow.step_ok hbare
+      rw [applyStoreTouch_machine]
+      rfl
 
 /-! ## Context reads of the gas left and the return data -/
 
@@ -590,7 +631,7 @@ theorem context_local {op : PlainOp} {cost : Nat} {read : Word.View → U256}
       s.liftMachine ((WordRow.context cost read).step ctx.block.rules.opcodes ⟨pc, ctx⟩) := by
     intro pc ctx s
     simp only [PlainOp.stepCore, hf, Family.step]
-  refine ⟨?_, ?_, ?_⟩
+  refine ⟨?_, ?_, ?_, ?_⟩
   · intro pc ctx s args rest t hn hs hb hroom
     match args, hn with
     | [], _ =>
@@ -629,6 +670,15 @@ theorem context_local {op : PlainOp} {cost : Nat} {read : Word.View → U256}
     split at hb
     · cases hb
     · cases hb
+      rfl
+  · intro ctx s args t _ hb
+    rw [hcore] at hb
+    unfold Frame.State.liftMachine at hb
+    split at hb
+    · cases hb
+    · rename_i m' hbare
+      cases hb
+      obtain ⟨_, _, rfl⟩ := context_ok_inv hbare
       rfl
 
 /-! ## The instructions lifted as `eff` nodes -/

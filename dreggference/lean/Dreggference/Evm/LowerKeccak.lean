@@ -72,9 +72,16 @@ theorem msg_bytes (x : U256) :
 
 /-! ## The gadget -/
 
+/-- The words of a byte string of whole words (`Data.whole`). -/
 def Data.toList : Data → List Expr
-  | .nil => []
   | .cons w ws => w :: ws.toList
+  | _ => []
+
+/-- The byte string is whole words: the circuits take words. -/
+def Data.whole : Data → Bool
+  | .nil => true
+  | .cons _ ws => ws.whole
+  | _ => false
 
 /-- The big-endian message words of one word's limbs. -/
 def wordMsgW (ls : List SlabLin) : SlabM (List WWord) := do
@@ -137,22 +144,23 @@ theorem dataMsgW_sound (w : Nat → BitVec 64) (env : Env) (ins : Inputs)
     rw [List.map_append, List.flatMap_append, hm, hr]
     rfl
 
-theorem Data.bytes_toList (env : Env) : ∀ ws : Data,
+theorem Data.bytes_toList (env : Env) : ∀ ws : Data, ws.whole = true →
     ws.bytes env = (ws.toList.map fun e => (e.eval env).toBytes).flatten
-  | .nil => rfl
-  | .cons w ws => by
+  | .nil, _ => rfl
+  | .cons w ws, h => by
     show (w.eval env).toBytes ++ ws.bytes env = _
-    rw [Data.bytes_toList env ws]
+    rw [Data.bytes_toList env ws h]
     rfl
 
 theorem keccakW_sound (w : Nat → BitVec 64) (env : Env) (ins : Inputs)
-    (hins : InputsHold w env ins) (ws : Data) (hs : ∀ e ∈ ws.toList, Supported (ins.map Prod.fst) e = true) :
+    (hins : InputsHold w env ins) (ws : Data) (hw : ws.whole = true)
+    (hs : ∀ e ∈ ws.toList, Supported (ins.map Prod.fst) e = true) :
     SlabSound w (keccakW ins ws) (fun ls => Holds w ls ((Expr.keccak ws).eval env)) := by
   unfold keccakW
   apply (dataMsgW_sound w env ins hins ws.toList hs).step; intro msg hmsg
   apply (keccak256FlatW_sound w [] ⟨msg, rfl⟩).step; intro dg hdg
   have hmsgv : (⟨msg, rfl⟩ : WVec msg.length).vals w = msg.map (·.val w) := rfl
-  rw [hmsgv, List.nil_append, hmsg, ← Data.bytes_toList] at hdg
+  rw [hmsgv, List.nil_append, hmsg, ← Data.bytes_toList env ws hw] at hdg
   have hk := KeccakBridge.keccak256Words_eq_jaune (ws.bytes env)
   rw [← hdg] at hk
   have hl : dg.words.length = 4 := dg.len_eq

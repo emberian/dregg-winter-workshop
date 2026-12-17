@@ -32,7 +32,8 @@ theorem Cont.of_stack {env : Env} {σ : SymState} {st : List Expr} {k : Tree}
     (heq : st.map (Expr.eval env) = σ.stack.map (Expr.eval env)) (hl : st.length = σ.stack.length)
     (hk : Cont env { σ with stack := st } k) : Cont env σ k := by
   intro s hm
-  exact hk s ⟨by rw [hm.stack, heq], by rw [hl]; exact hm.len, hm.mem, hm.size, hm.aligned, hm.store⟩
+  exact hk s ⟨by rw [hm.stack, heq], by rw [hl]; exact hm.len, hm.mem, hm.size, hm.aligned, hm.store,
+    hm.rd⟩
 
 theorem map_set_eval {env : Env} : ∀ (l : List Expr) (p : Nat) (e x : Expr), l[p]? = some e →
     x.eval env = e.eval env → (l.set p x).map (Expr.eval env) = l.map (Expr.eval env)
@@ -86,14 +87,6 @@ theorem conc_at {ev : Option (Expr → Nat)} {ps : List Nat} {σ σ₁ : SymStat
   exact ⟨rfl, hl⟩
 
 /-! ## `EXP` at the size of one execution -/
-
-theorem ltCheck_ne_zero (x y : U256) : decide (U256.ltCheck x y ≠ 0) = decide (x.toNat < y.toNat) := by
-  unfold U256.ltCheck
-  by_cases h : x < y
-  · rw [if_pos h, decide_eq_true (U256.lt_iff_toNat_lt_toNat.mp h)]
-    decide
-  · rw [if_neg h, decide_eq_false (fun h' => h (U256.lt_iff_toNat_lt_toNat.mpr h'))]
-    decide
 
 theorem lt_guard {env : Env} {x : Expr} {p : Nat} (hp : p < W) {d : Bool}
     (hg : decide ((Expr.op2 .lt x (.lit p)).eval env ≠ 0) = d) :
@@ -150,7 +143,7 @@ theorem plainStep_cont {env : Env} {cfg : Cfg} (hcfg : cfg.Holds env.ctx) {ev : 
       · rename_i hroom
         cases h
         refine shuffle_cont (sh := .dup n.val)
-          (σ' := { σ with pc := σ.pc + 1, stack := x :: σ.stack }) hat rfl ?_ (Or.inl hroom) rfl rfl rfl rfl
+          (σ' := { σ with pc := σ.pc + 1, stack := x :: σ.stack }) hat rfl ?_ (Or.inl hroom) rfl rfl rfl rfl rfl
           (by simp; omega) hk
         show ((σ.stack.map (Expr.eval env))[n.val]?).map (· :: σ.stack.map (Expr.eval env)) = _
         rw [List.getElem?_map, hx]
@@ -162,7 +155,7 @@ theorem plainStep_cont {env : Env} {cfg : Cfg} (hcfg : cfg.Holds env.ctx) {ev : 
     · rename_i stack hsw
       cases h
       refine shuffle_cont (sh := .swap n.val)
-        (σ' := { σ with pc := σ.pc + 1, stack := stack }) hat rfl ?_ (Or.inr rfl) rfl rfl rfl rfl
+        (σ' := { σ with pc := σ.pc + 1, stack := stack }) hat rfl ?_ (Or.inr rfl) rfl rfl rfl rfl rfl
         (by rw [List.swap_length hsw]; exact hlen) hk
       show List.swap (σ.stack.map (Expr.eval env)) n.val = _
       rw [List.swap_map, hsw]
@@ -175,11 +168,8 @@ theorem plainStep_cont {env : Env} {cfg : Cfg} (hcfg : cfg.Holds env.ctx) {ev : 
     · cases h
   · split at h
     · rename_i off rest heq
-      split at h
-      · rename_i x hx
-        cases h
-        exact mload_cont hat heq hlen hx hk
-      · cases h
+      cases h
+      exact mload_cont hat heq hlen hk
     · cases h
   · split at h
     · rename_i off x rest heq
@@ -188,11 +178,42 @@ theorem plainStep_cont {env : Env} {cfg : Cfg} (hcfg : cfg.Holds env.ctx) {ev : 
     · cases h
   · split at h
     · rename_i off len rest heq
+      cases h
+      exact keccak_cont hat heq hlen hk
+    · cases h
+  · split at h
+    · rename_i off x rest heq
+      cases h
+      exact mstore8_cont hat heq hlen hk
+    · cases h
+  · split at h
+    · rename_i d o n rest heq
+      cases h
+      exact calldatacopy_cont hat heq hlen hk
+    · cases h
+  · split at h
+    · rename_i d o n rest heq
       split at h
-      · rename_i ws hws
+      · rename_i c hc
         cases h
-        exact keccak_cont hat heq hlen hws hk
+        exact codecopy_cont (hcfg.code c hc) hat heq hlen hk
       · cases h
+    · cases h
+  · split at h
+    · rename_i d o n rest heq
+      split at h
+      · rename_i j hj
+        cases h
+        exact returndatacopy_cont hj hat heq hlen hk
+      · cases h
+    · cases h
+  · split at h
+    · rename_i d s n rest heq
+      split at h
+      · cases h
+      · rename_i hmiss
+        cases h
+        exact mcopy_cont hat (Cfg.avail hcfg hmiss) heq hlen hk
     · cases h
   · split at h
     · rename_i kx rest heq
@@ -208,10 +229,9 @@ theorem plainStep_cont {env : Env} {cfg : Cfg} (hcfg : cfg.Holds env.ctx) {ev : 
     split at h
     · rename_i off len more heq
       split at h
-      · rename_i topics rest ws ht hws
+      · rename_i topics rest ht
         cases h
-        exact log_cont hat heq hlen ht hws hk
-      · cases h
+        exact log_cont hat heq hlen ht hk
       · cases h
     · cases h
   · split at h
@@ -233,7 +253,7 @@ theorem plainStep_cont {env : Env} {cfg : Cfg} (hcfg : cfg.Holds env.ctx) {ev : 
       cases h
       exact pc_cont hat hroom hk
     · cases h
-  · rename_i op _ _ _ _ _ _ _ _ _ _ _ _ _
+  · rename_i op _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
     split at h
     · rename_i n m hspec
       split at h
@@ -297,19 +317,13 @@ theorem haltStep_cont {env : Env} {σ : SymState} {l : HaltOp} {t : Tree}
   · cases h; exact stop_cont hat
   · split at h
     · rename_i off len rest heq
-      split at h
-      · rename_i ws hws
-        cases h
-        exact return_cont hat heq hws
-      · cases h
+      cases h
+      exact return_cont hat heq
     · cases h
   · split at h
     · rename_i off len rest heq
-      split at h
-      · rename_i ws hws
-        cases h
-        exact revert_cont hat heq hws
-      · cases h
+      cases h
+      exact revert_cont hat heq
     · cases h
   · cases h
 
@@ -517,7 +531,8 @@ def storeOf (ctx : CallContext) (s : Frame.State) : U256 → U256 :=
 theorem match_entry (env : Env) (s : Frame.State) (hs : s.machine.stack = [])
     (hm : s.machine.memory = .empty) (hst : env.store = storeOf env.ctx s) :
     Match env .entry s := by
-  refine ⟨hs, by decide, ?_, by rw [hm]; rfl, ⟨0, rfl⟩, fun k => by rw [show (SymState.entry).store = .init from rfl, Store.eval, hst]; rfl⟩
+  refine ⟨hs, by decide, ?_, by rw [hm]; rfl, ⟨0, rfl⟩, fun k => by rw [show (SymState.entry).store = .init from rfl, Store.eval, hst]; rfl,
+    fun _ h => by cases h⟩
   funext j
   rw [hm]
   rfl

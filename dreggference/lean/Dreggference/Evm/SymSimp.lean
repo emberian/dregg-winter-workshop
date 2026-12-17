@@ -20,8 +20,6 @@ namespace Dreggference.Evm.Sym
 open Jaune
 set_option autoImplicit false
 
-deriving instance DecidableEq for Expr
-
 /-! ## Expressions -/
 
 def addrMask : Nat := 2 ^ 160 - 1
@@ -62,10 +60,16 @@ def Expr.simp : Expr → Expr
   | .op3 o a b c => .op3 o a.simp b.simp c.simp
   | .keccak ws => .keccak ws.simp
   | .load h k => .load h.simp k.simp
+  | .word d => .word d.simp
   | e => e
 def Data.simp : Data → Data
   | .nil => .nil
   | .cons w ws => .cons w.simp ws.simp
+  | .part e s l ws => .part e.simp s l ws.simp
+  | .cd o l ws => .cd o l ws.simp
+  | .lit bs ws => .lit bs ws.simp
+  | .rd j o l ws => .rd j o l ws.simp
+  | .zeros l ws => .zeros l ws.simp
 def Store.simp : Store → Store
   | .init => .init
   | .write h k v => .write h.simp k.simp v.simp
@@ -192,11 +196,31 @@ theorem Expr.eval_simp (env : Env) : (e : Expr) → e.simp.eval env = e.eval env
   | .load h k => by
     show h.simp.eval env (k.simp.eval env) = h.eval env (k.eval env)
     rw [Store.eval_simp env h, Expr.eval_simp env k]
+  | .word d => by
+    show Bytes.toU256 (d.simp.bytes env) = Bytes.toU256 (d.bytes env)
+    rw [Data.bytes_simp env d]
+  | .rdsize _ => rfl
 theorem Data.bytes_simp (env : Env) : (ws : Data) → ws.simp.bytes env = ws.bytes env
   | .nil => rfl
   | .cons w ws => by
     show (w.simp.eval env).toBytes ++ ws.simp.bytes env = (w.eval env).toBytes ++ ws.bytes env
     rw [Expr.eval_simp env w, Data.bytes_simp env ws]
+  | .part e s l ws => by
+    show Jaune.List.sliceD (e.simp.eval env).toBytes s l 0 ++ ws.simp.bytes env =
+      Jaune.List.sliceD (e.eval env).toBytes s l 0 ++ ws.bytes env
+    rw [Expr.eval_simp env e, Data.bytes_simp env ws]
+  | .cd o l ws => by
+    show _ ++ ws.simp.bytes env = _ ++ ws.bytes env
+    rw [Data.bytes_simp env ws]
+  | .lit bs ws => by
+    show _ ++ ws.simp.bytes env = _ ++ ws.bytes env
+    rw [Data.bytes_simp env ws]
+  | .rd j o l ws => by
+    show _ ++ ws.simp.bytes env = _ ++ ws.bytes env
+    rw [Data.bytes_simp env ws]
+  | .zeros l ws => by
+    show _ ++ ws.simp.bytes env = _ ++ ws.bytes env
+    rw [Data.bytes_simp env ws]
 theorem Store.eval_simp (env : Env) : (h : Store) → h.simp.eval env = h.eval env
   | .init => rfl
   | .write h k v => by

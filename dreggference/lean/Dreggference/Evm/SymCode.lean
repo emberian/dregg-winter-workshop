@@ -183,14 +183,40 @@ structure Code where
   depth : Nat
   ops : Tbl (Option Op)
   starts : Tbl Bool
+  /-- The code's length and bytes. -/
+  size : Nat
+  bytes : Tbl UInt8
 
 def Code.ofBytes (depth : Nat) (bytes : List UInt8) : Code where
   depth := depth
   ops := Tbl.ofList (some (.halt .stop)) depth (decodeAll bytes)
   starts := Tbl.ofList false depth (Jaune.opStarts ⟨⟨bytes⟩⟩)
+  size := bytes.length
+  bytes := Tbl.ofList 0 depth bytes
 
 def Code.getOp (c : Code) (pc : Nat) : Option Op :=
   if pc < 2 ^ c.depth then c.ops.get (some (.halt .stop)) c.depth pc else some (.halt .stop)
+
+/-- The byte at `i`, zero past the end (`Jaune.ByteArray.byteD`). -/
+def Code.byteAt (c : Code) (i : Nat) : UInt8 :=
+  if i < c.size then c.bytes.get 0 c.depth i else 0
+
+/-- The code table has the bytes of the code. -/
+structure Code.Bytes (c : Code) (code : ByteArray) : Prop where
+  size : c.size = code.size
+  byteAt : ∀ i, c.byteAt i = code.byteD i
+
+theorem Code.bytes_ofBytes (depth : Nat) (bytes : List UInt8) (h : bytes.length ≤ 2 ^ depth) :
+    (Code.ofBytes depth bytes).Bytes ⟨⟨bytes⟩⟩ := by
+  refine ⟨rfl, fun i => ?_⟩
+  unfold Code.byteAt ByteArray.byteD
+  show (if i < bytes.length then (Tbl.ofList 0 depth bytes).get 0 depth i else 0) =
+    if h : i < bytes.length then _ else 0
+  by_cases hi : i < bytes.length
+  · rw [if_pos hi, dif_pos hi, Tbl.get_ofList 0 depth bytes i (by omega),
+      List.getD_eq_getElem?_getD, List.getElem?_eq_getElem hi, Option.getD_some]
+    rfl
+  · rw [if_neg hi, dif_neg hi]
 
 def Code.jumpOk (c : Code) (d : Nat) : Bool :=
   (match c.getOp d with

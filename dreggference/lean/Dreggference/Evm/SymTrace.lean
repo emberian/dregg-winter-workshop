@@ -222,12 +222,19 @@ theorem expGuards_keeps {env : Env} {x : Expr} {v n : Nat} (hv : v = (x.eval env
     exact decide_eq_true hup
   · exact lo
 
+theorem rdCopy_keeps (env : Env) (j o n c : Nat) : Keeps env (rdCopy j o n c) := by
+  unfold rdCopy
+  split
+  · exact fun _ _ => trivial
+  · exact fun _ hk => ⟨trivial, hk⟩
+
 theorem plainStep_keeps {env : Env} {ev : Expr → Nat} (hev : EvOf env ev) {cfg : Cfg}
     {σ σ' : SymState} {op : PlainOp} {node : Tree → Tree}
     (h : plainStep cfg (some ev) σ op = .ok (node, σ')) : Keeps env node := by
   unfold plainStep at h
   dsimp only at h
-  split at h <;> (repeat' split at h) <;> (try cases h) <;> (try exact fun _ hk => hk)
+  split at h <;> (repeat' split at h) <;> (try cases h) <;> (try exact fun _ hk => hk) <;>
+    (try exact rdCopy_keeps env _ _ _ _)
   all_goals
     intro k hk
     have hf := Option.some.inj ‹some ev = some _›

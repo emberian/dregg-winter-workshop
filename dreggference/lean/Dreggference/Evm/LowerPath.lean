@@ -47,9 +47,13 @@ def Expr.plan : Expr → Plan → Plan
   | .op3 _ a b c, p => c.plan (b.plan (a.plan p))
   | .keccak ws, p => let p := ws.plan p; { p with keccaks := addU p.keccaks ws }
   | .load h x, p => h.planLoad x (x.plan p)
+  | .word d, p => d.plan p
+  | .rdsize _, p => p
 def Data.plan : Data → Plan → Plan
   | .nil, p => p
   | .cons w ws, p => ws.plan (w.plan p)
+  | .part e _ _ ws, p => ws.plan (e.plan p)
+  | .cd _ _ ws, p | .lit _ ws, p | .rd _ _ _ ws, p | .zeros _ ws, p => ws.plan p
 def Store.planLoad : Store → Expr → Plan → Plan
   | .init, x, p => { p with loads := addU p.loads x }
   | .write h k v, x, p => h.planLoad x (v.plan (k.plan p))
@@ -183,7 +187,8 @@ theorem Supported_mono (keys more : List Expr) : ∀ e : Expr, Supported keys e 
     rcases h with hm | ⟨hx, hl⟩
     · exact Or.inl (List.mem_append_left _ hm)
     · exact Or.inr ⟨Supported_mono keys more x hx, supLoad_mono keys more hh x hl⟩
-  | .arg _, h | .env _, h | .obs _, h | .op3 _ _ _ _, h | .keccak _, h => by
+  | .arg _, h | .env _, h | .obs _, h | .op3 _ _ _ _, h | .keccak _, h | .word _, h
+  | .rdsize _, h => by
     simp only [Supported, decide_eq_true_eq] at h ⊢
     exact List.mem_append_left _ h
 theorem supLoad_mono (keys more : List Expr) : ∀ (h : Store) (x : Expr), supLoad keys h x = true →
@@ -202,7 +207,8 @@ end
 /-- Each Keccak term's words are supported by the atoms and the Keccak terms before it. -/
 def KeccaksOk (keys : List Expr) : List Data → Bool
   | [] => true
-  | ws :: rest => ws.toList.all (Supported keys) && KeccaksOk (keys ++ [.keccak ws]) rest
+  | ws :: rest =>
+    ws.whole && ws.toList.all (Supported keys) && KeccaksOk (keys ++ [.keccak ws]) rest
 
 theorem keccakPass_sound (w : Nat → BitVec 64) (env : Env) :
     ∀ (ks : List Data) (ins : Inputs), InputsHold w env ins →
@@ -213,7 +219,7 @@ theorem keccakPass_sound (w : Nat → BitVec 64) (env : Env) :
   | ws :: rest, ins, hins, hok => by
     simp only [KeccaksOk, Bool.and_eq_true, List.all_eq_true] at hok
     unfold keccakPass
-    apply (keccakW_sound w env ins hins ws hok.1).step; intro ls hls
+    apply (keccakW_sound w env ins hins ws hok.1.1 hok.1.2).step; intro ls hls
     have hins' : InputsHold w env (ins ++ [(Expr.keccak ws, ls)]) := by
       intro e c hm
       rcases List.mem_append.mp hm with hm | hm
