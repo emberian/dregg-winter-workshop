@@ -23,7 +23,8 @@ set_option autoImplicit false
 open Dsig.Piop Dsig.Piop.Twist CommRingOps LawfulCommRing
 open Dsig.Compiler.SlabCircuit Dsig.Compiler.SlabKeccak
 open Dreggference.Evm.P3OrdinaryTape Dreggference.Evm.P3ExitGraph
-open Dreggference.Evm.P3ExitProgram (rowAt rowAt_mem rowAt_fits lane_lt lane_inj mem_roundList
+open Dreggference.Evm.NativePaymentSound
+open Dreggference.Evm.P3ExitProgram (system rowAt rowAt_mem rowAt_fits lane_lt lane_inj mem_roundList
   roundList_nodup)
 
 /-- The cells of the rounds of ports below 22: state, successor state and
@@ -225,7 +226,32 @@ theorem regularMatrix_closed (two : ∀ x : R, add x x = zero) (pub : List (BitV
         · exact f.2.2 x hx
       simpa [hv] using this) g
 
+/-- **The ExitP closing values with the round gates in closed form.** For the
+ExitP program of a statement, in every integral domain of characteristic
+two, the constant the verifier's last check uses is the regular rounds'
+closed form, plus the extra kernel's register `offset`, plus the ordinary
+tape's constant register; the extension of the weights at the logical point
+is the regular rounds' closed form, plus the kernel's register `linearAt`,
+plus the ordinary tape's matrix register, plus the masks' part. `reg` is
+evaluated by `kernelTight` on every build. -/
+theorem exit_close_closed (two : ∀ x : R, add x x = zero) (reg : regular = true)
+    (basis : Nat → R) (u v : List R) (g e s : R) (pub : List (BitVec 64)) (hu : u.length = 20)
+    (hv : v.length = 20) :
+    (system basis pub).program.constant u g e =
+        add (add (krConstClosed exitCells (u.take 6) ((u.drop 6).take 5) (u.drop 11) g)
+            (den kernelInputs kernelOps (kernelRegs u v g) kernel.offset))
+          (den exitp.inputCount (program exitp).ops (exitInputs u v g pub) (program exitp).constant) ∧
+      mle (dup ((system basis pub).program.weight u g e)).tab (s :: v) =
+        add (add (add (krMatrixClosed exitCells (u.take 6) (v.take 6) ((u.drop 6).take 5) (u.drop 11)
+              ((v.drop 6).take 5) (v.drop 11) g)
+            (den kernelInputs kernelOps (kernelRegs u v g) kernel.linearAt))
+          (den exitp.inputCount (program exitp).ops (exitInputs u v g pub) (program exitp).matrix))
+          (exitMaskMatrix basis u g e v) := by
+  rw [← regularConst_closed two pub u g hu, ← regularMatrix_closed two pub u v g hu hv]
+  exact exit_close_kernel two reg basis u v g e s pub hu hv
+
 end Dreggference.Evm.P3ExitTape
 
 open Dreggference.Evm.P3ExitTape in
 #assert_std_axioms roundRow_keccak exitCells_nodup exitCells_placed regularConst_closed regularMatrix_closed
+  exit_close_closed
