@@ -1,16 +1,17 @@
 //! Plan, rehearse and verify the Ethereum deployment (`dreggference_p3::deployment`).
 //!
-//! `eth-deploy plan MODULES WORKER WORKER_OWNER WEI_PER_TICK FRESH_PLAN.json`: from the directory
+//! `eth-deploy plan MODULES OPERATORS.json FRESH_PLAN.json`: from the directory
 //! `scripts/emit-pool5 exitp CHAIN DEPLOYER NONCE MODULES` wrote, the 24 unsigned CREATEs of the
-//! payment vault, routers, verifiers and ExitP programs, the P12 kernel and the inference escrow,
+//! payment vault, routers, verifiers and ExitP programs, the P12 kernel and one inference escrow
+//! per operator (`[{"worker", "workerOwner", "weiPerTick"}]`, the terms of its enrolment),
 //! rehearsed on a private Anvil with the same chain id (local gas per CREATE). Needs `anvil` and
 //! offline solc 0.8.30. Nothing is signed.
 //! `eth-deploy payment MODULES FRESH_PLAN.json`: the payment CREATEs alone (local harnesses).
-//! `eth-deploy verify PLAN.json RPC BOOTSTRAP_TX LAST_EXITP_TX ESCROW_TX OUT_DIR [NETWORK.json [PUBLIC_RPC]]`:
+//! `eth-deploy verify PLAN.json RPC BOOTSTRAP_TX LAST_EXITP_TX LAST_ESCROW_TX OUT_DIR [NETWORK.json [PUBLIC_RPC]]`:
 //! read the chain with read-only methods, check every CREATE, runtime and configuration, write
 //! `OUT_DIR/ethereum-deployment.json` and `OUT_DIR/inference-deployment.json`, and rewrite the
 //! `ethereum` section of a `dreggfi-network/1` description in place.
-use dreggference_p3::deployment::{Result, plan, plan_ethereum, unhex, verify_ethereum};
+use dreggference_p3::deployment::{Operator, Result, plan, plan_ethereum, unhex, verify_ethereum};
 use serde_json::{Value, json};
 use std::{env, fs, io::Write, path::Path};
 
@@ -41,10 +42,19 @@ fn main() -> Result<()> {
     let args = args.iter().map(String::as_str).collect::<Vec<_>>();
     match args.as_slice() {
         ["payment", dir, output] => write(Path::new(output), &plan(Path::new(dir))?),
-        ["plan", dir, worker, owner, price, output] => write(
-            Path::new(output),
-            &plan_ethereum(Path::new(dir), fixed(worker, "worker")?, fixed(owner, "worker owner")?, price.parse()?)?,
-        ),
+        ["plan", dir, operators, output] => {
+            let list: Value = serde_json::from_slice(&fs::read(operators)?)?;
+            let mut parsed = Vec::new();
+            for o in list.as_array().ok_or("operators: expected a JSON array")? {
+                let field = |k: &str| o[k].as_str().ok_or_else(|| format!("operator {k}"));
+                parsed.push(Operator {
+                    worker: fixed(field("worker")?, "worker")?,
+                    owner: fixed(field("workerOwner")?, "worker owner")?,
+                    price: field("weiPerTick")?.parse()?,
+                });
+            }
+            write(Path::new(output), &plan_ethereum(Path::new(dir), &parsed)?)
+        }
         ["verify", plan, url, bootstrap, exit, escrow, out, rest @ ..] if rest.len() <= 2 => {
             let plan: Value = serde_json::from_slice(&fs::read(plan)?)?;
             let (payment, inference, mut section) = verify_ethereum(
@@ -72,9 +82,9 @@ fn main() -> Result<()> {
             }
             Ok(())
         }
-        _ => Err("usage: eth-deploy plan MODULES WORKER WORKER_OWNER WEI_PER_TICK FRESH_PLAN.json\n       \
+        _ => Err("usage: eth-deploy plan MODULES OPERATORS.json FRESH_PLAN.json\n       \
                   eth-deploy payment MODULES FRESH_PLAN.json\n       \
-                  eth-deploy verify PLAN.json RPC BOOTSTRAP_TX LAST_EXITP_TX ESCROW_TX OUT_DIR [NETWORK.json [PUBLIC_RPC]]"
+                  eth-deploy verify PLAN.json RPC BOOTSTRAP_TX LAST_EXITP_TX LAST_ESCROW_TX OUT_DIR [NETWORK.json [PUBLIC_RPC]]"
             .into()),
     }
 }

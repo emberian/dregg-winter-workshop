@@ -17,12 +17,12 @@ Every deployment is fresh: nothing on chain is kept. One plan covers all
 Ethereum contracts. `scripts/emit-pool5 exitp CHAIN DEPLOYER NONCE DIR` links
 the Lean programs for that chain, deployer and first nonce: the eleven S03
 programs with the ExitP router, the vault, the ten ExitP programs and the P12
-kernel. `eth-deploy plan DIR WORKER WORKER_OWNER WEI_PER_TICK plan.json`
+kernel. `eth-deploy plan DIR OPERATORS.json plan.json`
 ([deployment.rs](../crates/dreggference-p3/src/deployment.rs)) adds the
 [bootstrap](script/PaymentBootstrap.sol) and the
-[inference escrow](script/InferenceLease.sol) (solc 0.8.30), and rehearses all
-24 CREATEs on a private Anvil with the same chain id. After the owner has sent
-them, `eth-deploy verify plan.json RPC BOOTSTRAP_TX LAST_EXITP_TX ESCROW_TX OUT_DIR [NETWORK.json [PUBLIC_RPC]]`
+[inference escrow](script/InferenceLease.sol) per operator (solc 0.8.30), and
+rehearses every CREATE on a private Anvil with the same chain id. After the owner has sent
+them, `eth-deploy verify plan.json RPC BOOTSTRAP_TX LAST_EXITP_TX LAST_ESCROW_TX OUT_DIR [NETWORK.json [PUBLIC_RPC]]`
 writes `ethereum-deployment.json` and `inference-deployment.json` and the
 `ethereum` section of the network description. The steps are in
 [the runbook](../../docs/notes/fi-operations.md#sepolia-redeploy). The test
@@ -92,7 +92,7 @@ finality.
 
 ```sh
 cargo run --locked -p dreggference-p3 --bin eth-deploy -- verify "$work/plan.json" "$RPC_URL" \
-  "$BOOTSTRAP_TX" "$LAST_EXITP_TX" "$ESCROW_TX" "$work/records"
+  "$BOOTSTRAP_TX" "$LAST_EXITP_TX" "$LAST_ESCROW_TX" "$work/records"
 ```
 
 Serve the resulting `ethereum-deployment.json` under the site root and pin

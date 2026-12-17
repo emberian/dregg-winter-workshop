@@ -1,4 +1,4 @@
-//! The whole Ethereum deployment, as `eth-deploy plan` writes it, on a fresh Anvil with chain
+//! The whole Ethereum deployment, as `eth-deploy plan` writes it for two operators, on a fresh Anvil with chain
 //! id 11155111: every CREATE as the planned deployer from its planned nonce, both records
 //! verified, then a deposit, an S03 transfer, an ExitP withdrawal of the received note and an
 //! inference escrow open and collect.
@@ -8,7 +8,7 @@
 //! 0.8.30.
 use dreggference_p3::{
     EvmNote, Input, Witness,
-    deployment::{self, Anvil, hex, quantity, selector, unhex, word},
+    deployment::{self, Anvil, Operator, hex, quantity, selector, unhex, word},
     exit_evm_body, prove_exit, prove_transfer, verify_exit, verify_transfer,
 };
 use dreggference_wire::{
@@ -107,9 +107,12 @@ fn emitted(root: &Path) -> PathBuf {
 fn sepolia_redeploy_on_anvil() {
     let scratch = std::env::temp_dir().join(format!("sepolia-redeploy-{}", std::process::id()));
     let dir = emitted(&scratch);
-    let plan = deployment::plan_ethereum(&dir, WORKER, WORKER_OWNER, PRICE).unwrap();
+    // Two operators: escrows share the kernel and differ only in their immutables.
+    let operators = [Operator { worker: WORKER, owner: WORKER_OWNER, price: PRICE },
+        Operator { worker: [0x78; 20], owner: [0x67; 32], price: 2 * PRICE }];
+    let plan = deployment::plan_ethereum(&dir, &operators).unwrap();
     assert_eq!(plan["chainId"], json!(CHAIN));
-    eprintln!("planned 24 CREATEs, {} gas on the rehearsal", plan["anvilGas"]);
+    eprintln!("planned 25 CREATEs, {} gas on the rehearsal", plan["anvilGas"]);
 
     // Deploy as the owner will: every CREATE from the planned deployer and nonce.
     let node = Anvil::start(CHAIN).unwrap();
@@ -117,11 +120,14 @@ fn sepolia_redeploy_on_anvil() {
         .iter()
         .flat_map(|t| t.as_array().unwrap().clone())
         .collect();
-    assert_eq!(txs.len(), 24);
+    assert_eq!(txs.len(), 25);
     let receipts = deployment::deploy(&node, &plan["deployer"], plan["nonce"].as_u64().unwrap(), &txs).unwrap();
     let hash = |i: usize| receipts[i]["transactionHash"].as_str().unwrap().to_owned();
     let (payment, inference, section) =
-        deployment::verify_ethereum(&plan, &node.url, &hash(11), &hash(21), &hash(23)).unwrap();
+        deployment::verify_ethereum(&plan, &node.url, &hash(11), &hash(21), &hash(24)).unwrap();
+    let escrows = inference["operators"].as_array().unwrap();
+    assert_eq!(escrows.len(), 2);
+    assert_ne!(escrows[0]["runtimeHash"], escrows[1]["runtimeHash"]);
     assert_eq!(payment["exitP"], json!(true));
     assert_eq!(section["inference_escrow"], inference["escrow"]);
     let (vault, router, escrow) = (&payment["vault"], &payment["verifier"], &inference["escrow"]);
