@@ -215,6 +215,11 @@ pub(crate) fn run_args(mut args: Vec<String>) -> Result<()> {
             | "--compact-payout-host"
             | "--compact-payout"
             | "--encrypted-payout"
+            | "--retain-host"
+            | "--compact-retain"
+            | "--encrypted-retain"
+            | "--compact-redeem"
+            | "--encrypted-redeem"
     ) {
         return payout::run(&args);
     }
@@ -263,17 +268,28 @@ pub(crate) fn run_args(mut args: Vec<String>) -> Result<()> {
     }
     if matches!(
         args.first().map(String::as_str),
-        Some("--collect" | "--balance" | "--recover-balance" | "--timeout")
+        Some(
+            "--collect"
+                | "--balance"
+                | "--recover-balance"
+                | "--retained-balance"
+                | "--recover-retained-balance"
+                | "--timeout"
+        )
     ) {
         return close::run(&args);
     }
-    if args[0] == "--encrypted-balance" {
+    if matches!(
+        args[0].as_str(),
+        "--encrypted-balance" | "--encrypted-retained-balance"
+    ) {
         let [_, dir, authority] = args.as_slice() else {
             return Err("expected --encrypted-balance DIR EXIT_AUTHORITY".into());
         };
         return close::encrypted_balance(
             std::path::Path::new(dir),
             std::path::Path::new(authority),
+            args[0] == "--encrypted-retained-balance",
         );
     }
     let read_only = export || args[0] == "--recover-result";

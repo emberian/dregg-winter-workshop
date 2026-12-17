@@ -2,6 +2,18 @@
 //! Only independently replayed transitions enter host history.
 #[path = "compact.rs"]
 mod compact;
+#[path = "redeem.rs"]
+mod redeem;
+#[path = "retain.rs"]
+mod retain;
+use dreggference_sdk::dreggfi_router::local_market::RetainTerms;
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum HostMode {
+    Full,
+    Compact,
+    Retain,
+}
+
 use super::{
     close, funding_peer::Observation, operator_claim, payout_apply, payout_rpc, policy_digest,
     LocalMarket, ReceiptPqKey, ReservationRequest, Result, QUOTE,
@@ -66,6 +78,27 @@ enum Request<'a> {
         claim: &'a [u8],
         spend: &'a [u8],
     },
+    RedeemFetch {
+        payment: &'a [u8],
+        nf0: Word,
+    },
+    RedeemSubmit {
+        payment: &'a [u8],
+        base: Word,
+        effect: Word,
+        signature: &'a [u8],
+        spend: &'a [u8],
+    },
+    RetainFetch {
+        payment: &'a [u8],
+    },
+    RetainSubmit {
+        payment: &'a [u8],
+        base: Word,
+        effect: Word,
+        signature: &'a [u8],
+        claim: &'a [u8],
+    },
 }
 #[derive(Serialize, Deserialize)]
 enum Reply<'a> {
@@ -104,6 +137,25 @@ enum Reply<'a> {
         receipt: compact::Receipt,
     },
     CompactAccepted(compact::Receipt),
+    ExitWitness {
+        base: Word,
+        root: Word,
+        first: u32,
+        path: &'a [u8],
+        accepted: Option<(Word, Word)>,
+    },
+    Redeemed {
+        terminal: Word,
+        root: Word,
+    },
+    Retained {
+        funding: Word,
+        index: u32,
+        nf: Word,
+        reservation: Word,
+        receipt: compact::Receipt,
+        note: &'a [u8],
+    },
 }
 fn take<const N: usize>(bytes: &mut &[u8]) -> Result<[u8; N]> {
     let (word, rest) = bytes
@@ -174,7 +226,10 @@ fn signed(key: &ReceiptPqKey, binding: Word, leaf: Word, body: &[u8]) -> Result<
     Ok([leaf.as_slice(), key.pk(), &sig, body].concat())
 }
 
-fn authenticate(binding: Word, mut packet: &[u8]) -> Result<(Word, Word, Request<'_>)> {
+fn authenticate(
+    binding: Word,
+    mut packet: &[u8],
+) -> Result<(Word, [u8; MLDSA44_PK_LEN], Request<'_>)> {
     let leaf = take::<32>(&mut packet)?;
     let pk = take::<MLDSA44_PK_LEN>(&mut packet)?;
     let sig = take::<MLDSA44_SIG_LEN>(&mut packet)?;
@@ -182,17 +237,22 @@ fn authenticate(binding: Word, mut packet: &[u8]) -> Result<(Word, Word, Request
     if !mldsa44_verify(&pk, &digest, DOMAIN, &sig) {
         return Err("invalid operator signature".into());
     }
-    Ok((leaf, sha256(&[&pk]), decode(packet)?))
+    Ok((leaf, pk, decode(packet)?))
 }
 
-pub(super) fn handle(root: &Path, binding: Word, packet: &[u8], compact: bool) -> Result<Vec<u8>> {
-    let (leaf, key, request) = authenticate(binding, packet)?;
-    if compact
-        != matches!(
-            request,
-            Request::CompactFetch { .. } | Request::CompactSubmit { .. }
-        )
-    {
+pub(super) fn handle(root: &Path, binding: Word, packet: &[u8], mode: HostMode) -> Result<Vec<u8>> {
+    let (leaf, pk, request) = authenticate(binding, packet)?;
+    let key = sha256(&[&pk]);
+    let compact = mode != HostMode::Full;
+    let requested = match &request {
+        Request::Fetch { .. } | Request::Submit { .. } => HostMode::Full,
+        Request::CompactFetch { .. } | Request::CompactSubmit { .. } => HostMode::Compact,
+        Request::RetainFetch { .. }
+        | Request::RetainSubmit { .. }
+        | Request::RedeemFetch { .. }
+        | Request::RedeemSubmit { .. } => HostMode::Retain,
+    };
+    if mode != requested {
         return Err("payout disclosure mode differs from host".into());
     }
     // A funded operator alone has no read access. Require the buyer's
@@ -201,7 +261,11 @@ pub(super) fn handle(root: &Path, binding: Word, packet: &[u8], compact: bool) -
         Request::Fetch { payment }
         | Request::Submit { payment, .. }
         | Request::CompactFetch { payment }
-        | Request::CompactSubmit { payment, .. } => *payment,
+        | Request::CompactSubmit { payment, .. }
+        | Request::RedeemFetch { payment, .. }
+        | Request::RedeemSubmit { payment, .. }
+        | Request::RetainFetch { payment }
+        | Request::RetainSubmit { payment, .. } => *payment,
     };
     // Never reinterpret a registered token as an encrypted group. An R1
     // award names a composite identity, and its buyer separately commits
@@ -285,18 +349,60 @@ pub(super) fn handle(root: &Path, binding: Word, packet: &[u8], compact: bool) -
         }
     }
     let head = host.pin().ok_or("missing checkpoint")?;
+    let amount = r
+        .terms
+        .registered_amount()
+        .map_err(|_| "invalid payout amount")?;
+    let terms = |base| RetainTerms {
+        base,
+        funding: leaf,
+        index: g.index,
+        reservation,
+        channel: g.nf,
+        asset: QUOTE,
+        reserved: amount,
+        due: earned,
+        ticks: tick,
+    };
     if !pool.is_nullifier_spent(&g.nf) {
-        let amount = r
-            .terms
-            .registered_amount()
-            .map_err(|_| "invalid payout amount")?;
-        pool.check_payout_room(earned < amount)?;
+        if mode == HostMode::Retain {
+            pool.check_retain_room(earned < amount)?;
+        } else {
+            pool.check_payout_room(earned < amount)?;
+        }
         if pool.vault_balance(&QUOTE) < earned {
             return Err("insufficient payout reserves".into());
         }
     }
     let reply = |value: Reply<'_>| -> Result<Vec<u8>> { Ok(bincode::serialize(&value)?) };
     match request {
+        Request::RedeemFetch { nf0, .. } => redeem::fetch(&host, g.nf, nf0),
+        Request::RedeemSubmit {
+            base,
+            effect,
+            signature,
+            spend,
+            ..
+        } => {
+            if base != head {
+                return reply(Reply::Moved);
+            }
+            if spend.len() > LIMIT || !pool.has_retained(g.nf) || signature.len() != MLDSA44_SIG_LEN
+            {
+                return Err("missing ticket or malformed reserved exit".into());
+            }
+            let prior = pool.clone();
+            drop(host);
+            let stmt = payout_apply::verified_exit(&prior, earned, spend)?;
+            let mut host = LocalMarket::open(root)?;
+            if host.pin() != Some(base) {
+                return reply(Reply::Moved);
+            }
+            let terminal =
+                host.commit_verified_reserved_exit(base, g.nf, effect, &stmt, &pk, signature)?;
+            let root = host.pool().ok_or("missing reserved exit")?.current_root();
+            reply(Reply::Redeemed { terminal, root })
+        }
         Request::Fetch { .. } => {
             if let Some(terminal) = host.first_spend(g.nf)? {
                 return reply(Reply::Spent {
@@ -321,8 +427,14 @@ pub(super) fn handle(root: &Path, binding: Word, packet: &[u8], compact: bool) -
                 ledger: &bytes,
             })
         }
-        Request::CompactFetch { .. } => {
+        Request::CompactFetch { .. } | Request::RetainFetch { .. } => {
             if let Some(terminal) = host.first_spend(g.nf)? {
+                if mode == HostMode::Retain {
+                    let base = host
+                        .predecessor(terminal)?
+                        .ok_or("missing retained predecessor")?;
+                    return retain::recover(&host, terminal, terms(base), g.funding);
+                }
                 let receipt = compact::recover(&host, terminal, g.nf, earned)?;
                 return reply(Reply::CompactSpent {
                     funding: g.funding,
@@ -344,6 +456,48 @@ pub(super) fn handle(root: &Path, binding: Word, packet: &[u8], compact: bool) -
                 first: pool.tree().len(),
                 witness: &witness,
             })
+        }
+        Request::RetainSubmit {
+            base,
+            effect,
+            signature,
+            claim,
+            ..
+        } => {
+            if claim.len() > LIMIT
+                || signature.len() != MLDSA44_SIG_LEN
+                || earned == 0
+                || pool.is_nullifier_spent(&g.nf)
+                || !mldsa44_verify(
+                    &pk,
+                    &effect,
+                    dreggference_sdk::dreggfi_router::local_market::RETAIN_CONTEXT,
+                    signature,
+                )
+            {
+                return Err("invalid retained payment".into());
+            }
+            if base != head {
+                return reply(Reply::Moved);
+            }
+            let candidate = pool.clone();
+            drop(host);
+            let candidate = payout_apply::claim_only(candidate, g.nf, earned, claim)?;
+            let mut host = LocalMarket::open(root)?;
+            if host.pin() != Some(head) {
+                return reply(Reply::Moved);
+            }
+            let t = terms(base);
+            if candidate.retained_effect_since(host.pool().ok_or("empty retained ledger")?, t)?
+                != effect
+            {
+                return Err("operator and host disagree on retained payment".into());
+            }
+            let terminal = host.commit_retained(candidate, t, &pk, signature)?;
+            if std::env::var_os("DREGG_CUT_PAYOUT_COMMIT").is_some() {
+                std::process::exit(75);
+            }
+            retain::recover(&host, terminal, t, g.funding)
         }
         Request::Submit {
             base,
@@ -460,15 +614,15 @@ fn withdraw(dir: &Path, authority: &[u8; 72]) -> Result<Word> {
 
 pub(super) fn run(args: &[String]) -> Result<()> {
     if let [cmd, listen, state] = args {
-        if cmd == "--payout-host" || cmd == "--compact-payout-host" {
+        if let Some(mode) = match cmd.as_str() {
+            "--payout-host" => Some(HostMode::Full),
+            "--compact-payout-host" => Some(HostMode::Compact),
+            "--retain-host" => Some(HostMode::Retain),
+            _ => None,
+        } {
             let root =
                 std::env::var_os("DREGG_MARKET_ROOT").ok_or("payout host needs ordered ledger")?;
-            return payout_rpc::serve(
-                listen,
-                Path::new(state),
-                Path::new(&root),
-                cmd == "--compact-payout-host",
-            );
+            return payout_rpc::serve(listen, Path::new(state), Path::new(&root), mode);
         }
     }
     let [cmd, state, id, tick, provider] = args else {
@@ -478,7 +632,12 @@ pub(super) fn run(args: &[String]) -> Result<()> {
     };
     let root = Path::new(state);
     let expected: u32 = tick.parse()?;
-    let encrypted = cmd == "--encrypted-payout";
+    let encrypted = matches!(
+        cmd.as_str(),
+        "--encrypted-payout" | "--encrypted-retain" | "--encrypted-redeem"
+    );
+    let redeeming = matches!(cmd.as_str(), "--compact-redeem" | "--encrypted-redeem");
+    let retaining = matches!(cmd.as_str(), "--compact-retain" | "--encrypted-retain");
     let _owner = if encrypted {
         None
     } else {
@@ -499,7 +658,7 @@ pub(super) fn run(args: &[String]) -> Result<()> {
             operator_claim::recover_encrypted(root, leaf, expected)?,
         )
     } else {
-        if cmd != "--payout" && cmd != "--compact-payout" {
+        if cmd != "--payout" && cmd != "--compact-payout" && !retaining && !redeeming {
             return Err("invalid payout command".into());
         }
         let leaf: Word = bs58::decode(id)
@@ -516,8 +675,18 @@ pub(super) fn run(args: &[String]) -> Result<()> {
             signed(key, binding, leaf, &bincode::serialize(&body)?)
         })
     };
-    if encrypted || cmd == "--compact-payout" {
-        let Some(terminal) = compact::collect(&job, &paid, leaf, expected, call)? else {
+    if redeeming {
+        let approval = retain::Authorization {
+            job: &job,
+            paid: &paid,
+            leaf,
+            expected,
+        };
+        let terminal = redeem::run(&approval, call)?;
+        return Ok(std::io::stdout().lock().write_all(&terminal)?);
+    }
+    if encrypted || retaining || cmd == "--compact-payout" {
+        let Some(terminal) = compact::collect(&job, &paid, leaf, expected, retaining, call)? else {
             // Prepared only. No terminal, seat release or success receipt.
             return Ok(());
         };

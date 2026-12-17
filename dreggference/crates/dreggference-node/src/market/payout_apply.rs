@@ -35,6 +35,40 @@ pub(super) fn apply(
     {
         return Err("missing, oversized or zero payout".into());
     }
+    pool = claim_only(pool, nf, due, claim_bytes)?;
+    let balance = pool
+        .vault_balance(&QUOTE)
+        .checked_sub(due)
+        .ok_or("vault overdraft")?;
+    let candidate = &mut pool;
+    let statement = verified_exit(candidate, due, response)?;
+    candidate
+        .apply_spend_transition(&statement)
+        .map_err(|e| format!("payout spend refused: {e:?}"))?;
+    let (bytes, terminal) = candidate.export_ledger()?;
+    let mut reopened = ChainShieldedPool::reopen_ledger(&bytes, terminal)?;
+    if !reopened.is_nullifier_spent(&nf)
+        || !reopened.is_nullifier_spent(&statement.nf0)
+        || !reopened.is_nullifier_spent(&statement.nf1)
+        || reopened.vault_balance(&QUOTE) != balance
+        || reopened.apply_spend_transition(&statement).is_ok()
+        || reopened.export_ledger()?.1 != terminal
+    {
+        return Err("unexpected payout terminal effects".into());
+    }
+    Ok((pool, terminal))
+}
+
+/// Both modes require the same checked claim before any terminal action.
+pub(super) fn claim_only(
+    mut pool: ChainShieldedPool,
+    nf: [u8; 32],
+    due: u64,
+    claim_bytes: &[u8],
+) -> Result<ChainShieldedPool> {
+    if due == 0 || claim_bytes.is_empty() || claim_bytes.len() > 16 << 20 {
+        return Err("missing or oversized claim".into());
+    }
     let domain = ChainDomain::Solana {
         cluster_genesis: [2; 32],
         program_id: [1; 32],
@@ -46,7 +80,7 @@ pub(super) fn apply(
     let claim = codec::parse(claim_bytes)?;
     let s = &claim.stmt;
     let before = pool.vault_balance(&QUOTE);
-    let balance = before.checked_sub(due).ok_or("vault overdraft")?;
+    before.checked_sub(due).ok_or("vault overdraft")?;
     if s.nf != nf
         || pool.is_nullifier_spent(&nf)
         || s.pool_scope != pool.pool_scope()
@@ -82,6 +116,17 @@ pub(super) fn apply(
     {
         return Err("unexpected payout claim effects".into());
     }
+    Ok(pool)
+}
+
+pub(super) fn verified_exit(
+    candidate: &ChainShieldedPool,
+    due: u64,
+    response: &[u8],
+) -> Result<Pool5SpendPublic> {
+    if due == 0 || response.len() <= 160 || response.len() > 16 << 20 {
+        return Err("missing, oversized or zero withdrawal".into());
+    }
     let mut proof = response;
     let statement = Pool5SpendPublic {
         pool_root: candidate.current_root(),
@@ -100,19 +145,5 @@ pub(super) fn apply(
         tier(),
         proof,
     )?;
-    candidate
-        .apply_spend_transition(&statement)
-        .map_err(|e| format!("payout spend refused: {e:?}"))?;
-    let (bytes, terminal) = candidate.export_ledger()?;
-    let mut reopened = ChainShieldedPool::reopen_ledger(&bytes, terminal)?;
-    if !reopened.is_nullifier_spent(&nf)
-        || !reopened.is_nullifier_spent(&statement.nf0)
-        || !reopened.is_nullifier_spent(&statement.nf1)
-        || reopened.vault_balance(&QUOTE) != balance
-        || reopened.apply_spend_transition(&statement).is_ok()
-        || reopened.export_ledger()?.1 != terminal
-    {
-        return Err("unexpected payout terminal effects".into());
-    }
-    Ok((pool, terminal))
+    Ok(statement)
 }

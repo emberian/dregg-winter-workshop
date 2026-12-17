@@ -28,6 +28,8 @@ Open-weight prefill audit for trusted participants
 
 Funding host
   funding-peer LISTEN_IP:PORT STATE
+  retain-host LISTEN_IP:PORT STATE
+  Accept signed claim-only payments on a separate compact endpoint.
   compact-payout-host LISTEN_IP:PORT STATE
   Send bounded D12 paths. Trust the pinned host for the opaque ledger pin.
   payout-host LISTEN_IP:PORT STATE
@@ -41,6 +43,12 @@ Operator
   resume-operator MODEL STATE - PRICE CAPACITY JOBS
   encrypted-payout SIGNER_STATE HEX_LEAF EXPECTED_TICK PAYOUT_PROVIDER > terminal.bin
   Requires the operator's own R1 signer records and exact confirmed voucher.
+  compact-retain STATE BASE58_LEAF EXPECTED_TICK RETAIN_PROVIDER > terminal.bin
+  encrypted-retain SIGNER_STATE HEX_LEAF EXPECTED_TICK RETAIN_PROVIDER > terminal.bin
+  Leave proceeds shielded and save the encrypted note in the worker job.
+  compact-redeem STATE BASE58_LEAF EXPECTED_TICK RETAIN_PROVIDER > exit.bin
+  encrypted-redeem SIGNER_STATE HEX_LEAF EXPECTED_TICK RETAIN_PROVIDER > exit.bin
+  Withdraw a retained payment to the fixed workshop destination.
   compact-payout STATE BASE58_LEAF EXPECTED_TICK PAYOUT_PROVIDER > terminal.bin
   Stop serving before payout. The compact wallet runs inside the operator.
   payout STATE BASE58_LEAF EXPECTED_TICK PAYOUT_PROVIDER > terminal.bin
@@ -88,6 +96,9 @@ Settlement on the funding host
   collect ORDER CAPACITY PRICE TICK FUNDED_PIN > authority.bin
   timeout ORDER CAPACITY PRICE SLOT FUNDED_PIN > terminal.bin
   recover-balance ORDER CAPACITY PRICE TICK FUNDED_PIN
+  recover-retained-balance ORDER CAPACITY PRICE TICK FUNDED_PIN
+  retained-balance ORDER CAPACITY PRICE TICK FUNDED_PIN < terminal.bin
+  encrypted-retained-balance DIR EXIT_AUTHORITY < terminal.bin
   balance ORDER CAPACITY PRICE TICK FUNDED_PIN < terminal.bin
   encrypted-balance DIR EXIT_AUTHORITY < terminal.bin
 
