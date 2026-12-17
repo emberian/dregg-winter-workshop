@@ -1,8 +1,72 @@
 /-
 # `Dsig.Spine.SharedLinkBatch` — joint soundness of the shared pointer-link batch
 
-DOC
--/
+`crates/dsig-slab/src/pointer_link/shared.rs` (taken when `PointerLink::shared_batches` is set)
+reduces the claim batches of every host of a pointer link, the `SegClaims` pairs `pending` that
+`row_claims` builds, with one degree-2 sum-check instead of one sum-check per batch. A segment
+`s` has `vars_s` free variables (`SegClaims::free_vars`), a table `m_s` over them (the
+segment's fold) and claims `⟨L_si, m_s⟩ = v_si`. Over `n ≥ max_s vars_s` variables:
+
+1. one coefficient challenge `β_s` per segment; target `t_s = Σ_i β_s^i v_si`, weight
+   `w_s = Σ_i β_s^i L_si`;
+2. for `i = 0, …, n`: each segment with `n - vars_s = i` draws its own mix `μ_s` and the claim
+   gains `μ_s t_s`; then, for `i < n`, the sender's round polynomial of degree at most two must
+   sum over `{0, 1}` to the claim, a challenge `r_i` is drawn, and the claim becomes the
+   polynomial's value at `r_i`;
+3. the sender sends `v_s` per segment and the verifier checks
+   `claim = Σ_s μ_s v_s W_s(β_s, point[n - vars_s ..])`; each `(point_s, v_s)` is handed on as
+   a claim on the table.
+
+A segment enters exactly when the variables left are its own, so it never carries a dummy
+variable and the batch is sound over any integral domain. The characteristic-2 remark in the
+Rust header explains why a segment cannot enter earlier: summed over `n - vars_s` dummy
+variables its sum would be multiplied by `2^(n - vars_s) = 0`.
+
+* `shared_link_batch_sound`: if some claim of some segment is false, then for any sender whose
+  round polynomials and terminal values depend on every coin drawn before them, the coin tuples
+  on which the verifier accepts *and* every reduced claim `m~_s(point_s) = v_s` is true are at
+  most `(Σ_s (K_s - 1) + E + 2n) · |S|^(2E + n - 1)` of the `|S|^(2E + n)`, `E` the number of
+  segments and `K_s` the claims of segment `s`. The coefficient challenges are counted here:
+  the hypothesis is a false claim before `β_s` is drawn, and `β_s` hides it on at most
+  `K_s - 1` values (`batch_bad_challenges_le`). Each mix hides a false target on at most one
+  value (the gap `(c - T) + μ (t_s - T_s)` is linear in `μ` and not zero), and each round on at
+  most two (`sumcheck_round_agree_le`). The count is `Twist.rbr_count` over the coins in
+  transcript order (`schedule`), with the state function `Live`: the claim is the true value
+  `Σ_{entered} μ_s psum_s` and every segment not yet entered is true.
+* `shared_link_batch_complete`: with true claims, the sender of the true round polynomials
+  (`honestP`) and terminal values (`honestE`) is accepted on every coin tuple.
+* `example_bound`, `example_zero_mix`: two segments of one and zero free variables, one false
+  claim; at most half of the `8^5` tuples get through, and the one bad value of the false
+  segment's mix does let the false claim through.
+
+Correspondence with `shared.rs`:
+
+* `schedule`: `verify` draws `t.challenge_exts(2 * groups.len())`, one per segment with the
+  groups flattened as host, pointer, host, pointer, …, then runs `for i in 0..=n`, drawing the
+  mixes of the segments with `n - free_vars = i` in that order and then the round challenge.
+* `claimStep`: a mix is `claim = claim + h.target(c[0]) * mix[0]`; a round is
+  `a.reduce_round(claim, &recv, 2, r)`.
+* `Seg.target`, `Seg.wt`, `Seg.weightAt`: `SegClaims::target`, `SegClaims::weights`,
+  `SegClaims::weight_eval`.
+* `segPoint`, `finalSum`, `accepts`: `&point[n - h.free_vars()..]`, the closing loop over the
+  groups, and `a.zero(claim)`; `reducedTrue`: the claims pushed onto `claims`.
+* `honestP`, `honestE`: `prove`, whose terms with `w.len() == 1 << (n - i)` are exactly the
+  entered segments.
+
+Separate obligations:
+
+* `dsig_field::sumcheck::reduce_round` of degree 2 on `[h(0), h(x_2)]` evaluates at `r` the
+  polynomial of degree at most two with those values and `h(0) + h(1) = claim`, so every Rust
+  round message is a polynomial that passes the round check here.
+* `Weight::eval` (a point or a `Gather`) is the multilinear extension of the table
+  `Weight::add_to` writes, which makes `weight_eval` equal to `weightAt`.
+* `fold_shared` is the segment's table with the shared block bound, `dsig_field::poly::fold`
+  binds the lowest index bit first as `mle` binds its first coordinate, and `layout.lift` with
+  `SegClaims::point` places `(point_s, v_s)` on the slab.
+* The counts are for fresh independent public coins; the Fiat–Shamir framing over
+  `BinTranscript`, including that every claim and round message is absorbed before the coins
+  after it, is separate.
+* This is the transparent mode; the hidden `Algebra` mode is separate. -/
 import Dsig.Spine.ClaimBatch
 
 namespace Dsig.Spine.SharedLinkBatch
@@ -919,7 +983,7 @@ theorem filter_le_succ (f : Nat → Nat) (j : Nat) : ∀ (L : List Nat),
       have h3 : ¬ f a = j + 1 := by omega
       simp [h1, h2, h3, ih]; omega
     · by_cases h3 : f a = j + 1
-      · simp [h1, h3, ih]; omega
+      · simp [h3, ih]; omega
       · have h2 : ¬ f a ≤ j + 1 := by omega
         simp [h1, h2, h3, ih]
 
@@ -986,5 +1050,335 @@ theorem schedule_deg (n : Nat) (hvars : ∀ g ∈ segs, g.vars ≤ n) :
   omega
 
 end ScheduleFacts
+
+theorem getD_cons_drop (gs : List Stage) (k : Nat) (h : k < gs.length) :
+    gs.drop k = gs.getD k .round :: gs.drop (k + 1) := by
+  rw [List.drop_eq_getElem_cons h, List.getD_eq_getElem?_getD, List.getElem?_eq_getElem h]
+  rfl
+
+theorem run_nil [CommRingOps R] [DecidableEq R] (segs : List (Seg R)) (P : List R → UniPoly R)
+    (gs : List Stage) (st : Pub R × Option R) : run segs P gs st [] = st := by
+  cases gs <;> rfl
+
+theorem run_snoc' [CommRingOps R] [DecidableEq R] (segs : List (Seg R)) (P : List R → UniPoly R)
+    (gs : List Stage) (st : Pub R × Option R) (pref : List R) (r : R) (h : pref.length < gs.length) :
+    run segs P gs st (pref ++ [r]) = step segs P (run segs P gs st pref) (gs.getD pref.length .round) r := by
+  rw [run_snoc segs P gs st pref r h, List.getD_eq_getElem?_getD, List.getElem?_eq_getElem h]
+  rfl
+
+/-! ## Soundness and completeness -/
+
+section Main
+
+variable [LawfulIntegralDomain R] [DecidableEq R]
+
+theorem sumBelow_zero : ∀ E, sumBelow (fun _ => (zero : R)) E = zero
+  | 0 => rfl
+  | E + 1 => by
+    show add (sumBelow _ E) zero = zero
+    rw [sumBelow_zero E, add_zero]
+
+theorem inv_init (segs : List (Seg R)) (n : Nat) (hvars : ∀ g ∈ segs, g.vars ≤ n) :
+    Inv segs n (schedule segs n) Pub.init := by
+  refine ⟨?_, fun s hs hm => absurd ?_ hm⟩
+  · show ([] : List R).length + rounds (schedule segs n) = n
+    rw [rounds_schedule, List.length_nil, Nat.zero_add]
+  · exact List.mem_append_right _ ((mem_body_mix segs s n).mpr ⟨hs, hvars _ (seg_mem segs s hs)⟩)
+
+/-- At the start every segment is ahead, the claim is zero, and the state is live exactly when
+every claim holds. -/
+theorem live_init_iff (segs : List (Seg R)) (n : Nat) (hvars : ∀ g ∈ segs, g.vars ≤ n) :
+    Live segs n (schedule segs n) (Pub.init, some zero) ↔ ∀ g ∈ segs, g.Holds := by
+  have hmix : ∀ s, s < segs.length → Stage.mix s ∈ schedule segs n := fun s hs =>
+    List.mem_append_right _ ((mem_body_mix segs s n).mpr ⟨hs, hvars _ (seg_mem segs s hs)⟩)
+  have hcoef : ∀ s, s < segs.length → Stage.coef s ∈ schedule segs n := fun s hs =>
+    List.mem_append_left _ (List.mem_map.mpr ⟨s, List.mem_range.mpr hs, rfl⟩)
+  have htv : trueVal segs n (schedule segs n) Pub.init = zero := by
+    unfold trueVal entSum
+    rw [sumBelow_congr _ (fun _ => zero) _ (fun s hs => ite_eq_left (hmix s hs)), sumBelow_zero]
+  constructor
+  · rintro ⟨_, hok⟩ g hg
+    obtain ⟨s, hs, rfl⟩ := List.mem_iff_getElem.mp hg
+    have := ((hok s hs) (hmix s hs)).1 (hcoef s hs)
+    simpa [seg, List.getElem?_eq_getElem hs] using this
+  · intro h
+    refine ⟨?_, fun s hs _ => ⟨fun _ => h _ (seg_mem segs s hs), fun hc => absurd (hcoef s hs) hc⟩⟩
+    show (some zero : Option R) = some (trueVal segs n (schedule segs n) Pub.init)
+    rw [htv]
+
+/-- After the last stage the true value is the final check's sum at the true terminal values. -/
+theorem trueVal_nil (segs : List (Seg R)) (n : Nat) (p : Pub R) (v : Nat → R)
+    (hv : ∀ s, s < segs.length → v s = mle (segPoint segs n p s) (seg segs s).table) :
+    trueVal segs n [] p = finalSum segs n p v := by
+  unfold trueVal entSum finalSum
+  refine sumBelow_congr _ _ _ (fun s hs => ?_)
+  simp only [List.not_mem_nil, ↓reduceIte]
+  show mul (p.mix s) ((seg segs s).psum 0 (p.beta s) (segPoint segs n p s)) = _
+  rw [Seg.psum_zero, Seg.mle_wt, hv s hs]
+  field_alg
+
+/-- The state function on coin prefixes. -/
+noncomputable def liveAt (segs : List (Seg R)) (n : Nat) (P : List R → UniPoly R) (pref : List R) : Bool :=
+  liveB segs n ((schedule segs n).drop pref.length) (run segs P (schedule segs n) (Pub.init, some zero) pref)
+
+theorem flip_at (segs : List (Seg R)) (n : Nat) (P : List R → UniPoly R) (S : List R) (hS : S.Nodup)
+    (hvars : ∀ g ∈ segs, g.vars ≤ n) (pref : List R) (hlen : pref.length < (schedule segs n).length)
+    (hdead : liveAt segs n P pref = false) :
+    (S.filter fun r => liveAt segs n P (pref ++ [r])).length
+      ≤ ((schedule segs n).map (stageDeg segs)).getD pref.length 0 := by
+  have hdrop := getD_cons_drop (schedule segs n) pref.length hlen
+  have hdeg : ((schedule segs n).map (stageDeg segs)).getD pref.length 0 =
+      stageDeg segs ((schedule segs n).getD pref.length .round) := by
+    rw [List.getD_eq_getElem?_getD, List.getElem?_map, List.getD_eq_getElem?_getD,
+      List.getElem?_eq_getElem hlen]
+    rfl
+  have hwf := WF_drop segs pref.length _ (WF_schedule segs n hvars)
+  have hinv := inv_run segs n _ _ pref (WF_schedule segs n hvars) (inv_init segs n hvars)
+  rw [← run_fst segs P _ (Pub.init, some zero)] at hinv
+  have hdead' : ¬ Live segs n ((schedule segs n).drop pref.length)
+      (run segs P (schedule segs n) (Pub.init, some zero) pref) := by
+    intro h
+    unfold liveAt at hdead
+    rw [(liveB_iff segs n _ _).mpr h] at hdead
+    exact absurd hdead (by decide)
+  have hstep : ∀ r, liveAt segs n P (pref ++ [r]) =
+      liveB segs n ((schedule segs n).drop (pref.length + 1))
+        (step segs P (run segs P (schedule segs n) (Pub.init, some zero) pref)
+          ((schedule segs n).getD pref.length .round) r) := by
+    intro r
+    unfold liveAt
+    rw [List.length_append, List.length_singleton, run_snoc' segs P _ _ pref r hlen]
+  simp only [hstep]
+  rw [hdeg]
+  rw [hdrop] at hwf hinv hdead'
+  generalize (schedule segs n).getD pref.length .round = g at hwf hinv hdead' ⊢
+  cases g with
+  | coef s => exact flip_coef segs n S hS P s _ _ hwf.1 hdead'
+  | mix s => exact flip_mix segs n S hS P s _ _ hwf.1 hinv hdead'
+  | round => exact flip_round segs n S hS P _ _ hinv hdead'
+
+theorem accept_live (segs : List (Seg R)) (n : Nat) (P : List R → UniPoly R) (e : List R → Nat → R)
+    (rs : List R) (hlen : rs.length = (schedule segs n).length)
+    (hacc : (accepts segs n P e rs && reducedTrue segs n e rs) = true) : liveAt segs n P rs = true := by
+  rw [Bool.and_eq_true] at hacc
+  obtain ⟨ha, hr⟩ := hacc
+  have hv : ∀ s, s < segs.length → e rs s =
+      mle (segPoint segs n (run segs P (schedule segs n) (Pub.init, some zero) rs).1 s) (seg segs s).table := by
+    intro s hs
+    rw [run_fst]
+    exact of_decide_eq_true (List.all_eq_true.mp hr s (List.mem_range.mpr hs))
+  unfold liveAt
+  rw [hlen, List.drop_length, liveB_iff]
+  unfold accepts at ha
+  revert ha hv
+  generalize run segs P (schedule segs n) (Pub.init, some zero) rs = st
+  rcases st with ⟨p, _ | c⟩
+  · intro ha; exact absurd ha (by simp)
+  · intro ha hv
+    refine ⟨?_, fun s _ h => absurd h List.not_mem_nil⟩
+    show some c = some (trueVal segs n [] p)
+    rw [trueVal_nil segs n p (e rs) hv]
+    exact congrArg some (of_decide_eq_true ha)
+
+/-- **Soundness of the shared pointer-link batch.** Segments `segs` (host, pointer, host,
+pointer, …) of at most `n` free variables, at least one with a false claim. For any sender
+whose round polynomials `P` and terminal values `e` depend on every coin drawn before them, the
+coin tuples (one coefficient challenge and one mix per segment, `n` round challenges, in the
+order of `shared::verify`) on which the verifier accepts *and* every reduced claim
+`m~_s(point_s) = v_s` is true number at most
+`(Σ_s (K_s - 1) + E + 2n) · |S|^(2E + n - 1)` of the `|S|^(2E + n)`, `K_s` the claims of
+segment `s` and `E` the number of segments. -/
+theorem shared_link_batch_sound (S : List R) (hS : S.Nodup) (segs : List (Seg R)) (n : Nat)
+    (hvars : ∀ g ∈ segs, g.vars ≤ n) (hfalse : ∃ g ∈ segs, ¬ g.Holds)
+    (P : List R → UniPoly R) (e : List R → Nat → R) :
+    ((tuples S (2 * segs.length + n)).filter
+        (fun rs => accepts segs n P e rs && reducedTrue segs n e rs)).length * S.length
+      ≤ ((segs.map fun g => g.claims.length - 1).sum + segs.length + 2 * n)
+          * S.length ^ (2 * segs.length + n) := by
+  have hN := schedule_length segs n hvars
+  have hdead : liveAt segs n P [] = false := by
+    unfold liveAt
+    apply liveB_false
+    intro h
+    rw [List.length_nil, List.drop_zero, run_nil] at h
+    obtain ⟨g, hg, hbad⟩ := hfalse
+    exact hbad ((live_init_iff segs n hvars).mp h g hg)
+  have hb := rbr_count S (liveAt segs n P) (fun i => ((schedule segs n).map (stageDeg segs)).getD i 0)
+    (schedule segs n).length (fun pref hlen hd => flip_at segs n P S hS hvars pref hlen hd)
+    (schedule segs n).length [] (by simp) hdead
+  have hsum : degSum (fun i => ((schedule segs n).map (stageDeg segs)).getD i 0) 0 (schedule segs n).length =
+      (segs.map fun g => g.claims.length - 1).sum + segs.length + 2 * n := by
+    have := degSum_getD ((schedule segs n).map (stageDeg segs))
+      (fun i => ((schedule segs n).map (stageDeg segs)).getD i 0) 0 (fun i => by simp)
+    rw [List.length_map, schedule_deg segs n hvars] at this
+    exact this
+  rw [countLive_eq_filter_length, List.length_nil, hsum, hN] at hb
+  refine Nat.le_trans (Nat.mul_le_mul_right _ (length_filter_mono _ _ _ (fun rs hrs hacc => ?_))) hb
+  rw [List.nil_append]
+  exact accept_live segs n P e rs (by rw [mem_tuples_length S _ rs hrs, hN]) hacc
+
+/-! ### Completeness -/
+
+/-- The honest sender's round polynomial: the true one at the state its coins reach. -/
+def honestP (segs : List (Seg R)) (n : Nat) (coins : List R) : UniPoly R :=
+  roundPoly segs n ((schedule segs n).drop (coins.length + 1)) (pubRun (schedule segs n) Pub.init coins)
+
+/-- The honest terminal values `m~_s(point_s)`. -/
+def honestE (segs : List (Seg R)) (n : Nat) (rs : List R) (s : Nat) : R :=
+  mle (segPoint segs n (pubRun (schedule segs n) Pub.init rs) s) (seg segs s).table
+
+theorem live_step_honest (segs : List (Seg R)) (n : Nat) (P : List R → UniPoly R) (g : Stage)
+    (L : List Stage) (st : Pub R × Option R) (r : R) (hh : HeadOk segs g L)
+    (hinv : Inv segs n (g :: L) st.1) (hl : Live segs n (g :: L) st)
+    (hP : g = .round → P st.1.coins = roundPoly segs n L st.1) :
+    Live segs n L (step segs P st g r) := by
+  cases g with
+  | coef s =>
+    obtain ⟨_, hcL, hmL⟩ := hh
+    refine ⟨?_, fun t ht => ?_⟩
+    · show claimStep segs P st.1 (.coef s) r st.2 = some (trueVal segs n L (pubStep st.1 (.coef s) r))
+      rw [trueVal_coef segs n s L st.1 r hmL, hl.1]
+      rfl
+    · by_cases hts : t = s
+      · subst hts
+        intro _
+        have hH := ((hl.2 t ht) (List.mem_cons_of_mem _ hmL)).1 List.mem_cons_self
+        refine ⟨fun h => absurd h hcL, fun _ => ?_⟩
+        show (seg segs t).target (if t = t then r else st.1.beta t) =
+          (seg segs t).truth (if t = t then r else st.1.beta t)
+        simp only [↓reduceIte]
+        rw [Seg.truth_eq]
+        show rlc r ((seg segs t).claims.map fun c => c.2) = _
+        rw [List.map_congr_left (fun c hc => (hH c hc).symm)]
+      · exact (segOk_coef segs s t L st.1 r hts).mpr (hl.2 t ht)
+  | mix s =>
+    have hh' := hh
+    obtain ⟨hsE, hcL, hmL, _⟩ := hh'
+    have htt := ((hl.2 s hsE) List.mem_cons_self).2 (by simpa using hcL)
+    refine ⟨?_, fun t ht => ?_⟩
+    · show claimStep segs P st.1 (.mix s) r st.2 = some (trueVal segs n L (pubStep st.1 (.mix s) r))
+      rw [hl.1, trueVal_mix segs n s L st.1 r hh hinv]
+      show some (add _ (mul r ((seg segs s).target (st.1.beta s)))) = _
+      rw [htt]
+    · by_cases hts : t = s
+      · subst hts; exact fun h => absurd h hmL
+      · exact (segOk_mix segs s t L st.1 r hts).mpr (hl.2 t ht)
+  | round =>
+    refine ⟨?_, fun t ht => (segOk_round segs t L st.1 r).mpr (hl.2 t ht)⟩
+    have hchk : (P st.1.coins).coeffs.length ≤ 3 ∧
+        add ((P st.1.coins).eval zero) ((P st.1.coins).eval one) = trueVal segs n (.round :: L) st.1 := by
+      rw [hP rfl, trueVal_round_before]
+      exact ⟨roundPoly_length segs n L st.1, rfl⟩
+    show claimStep segs P st.1 .round r st.2 = some (trueVal segs n L (pubStep st.1 .round r))
+    rw [hl.1]
+    simp only [claimStep, hchk, and_self, ↓reduceIte]
+    rw [hP rfl, trueVal_round_after segs n L st.1 r hinv]
+
+theorem live_prefix_honest (segs : List (Seg R)) (n : Nat) (hvars : ∀ g ∈ segs, g.vars ≤ n)
+    (htrue : ∀ g ∈ segs, g.Holds) (rs : List R) (hlen : rs.length = (schedule segs n).length) :
+    ∀ k, k ≤ (schedule segs n).length →
+      Live segs n ((schedule segs n).drop k)
+        (run segs (honestP segs n) (schedule segs n) (Pub.init, some zero) (rs.take k))
+  | 0, _ => by
+    rw [List.take_zero, run_nil, List.drop_zero]
+    exact (live_init_iff segs n hvars).mpr htrue
+  | k + 1, hk => by
+    have ih := live_prefix_honest segs n hvars htrue rs hlen k (by omega)
+    have hlt : k < (schedule segs n).length := by omega
+    have hlen' : (rs.take k).length = k := by rw [List.length_take]; omega
+    have htake : rs.take (k + 1) = rs.take k ++ [rs[k]'(by omega)] := by
+      rw [List.take_add_one, List.getElem?_eq_getElem (by omega)]; rfl
+    rw [htake, run_snoc' segs _ _ _ _ _ (by rw [hlen']; exact hlt), hlen']
+    rw [getD_cons_drop _ k hlt] at ih
+    have hwf := WF_drop segs k _ (WF_schedule segs n hvars)
+    rw [getD_cons_drop _ k hlt] at hwf
+    have hinv := inv_run segs n _ _ (rs.take k) (WF_schedule segs n hvars) (inv_init segs n hvars)
+    rw [← run_fst segs (honestP segs n) _ (Pub.init, some zero), hlen',
+      getD_cons_drop _ k hlt] at hinv
+    refine live_step_honest segs n _ _ _ _ _ hwf.1 hinv ih (fun _ => ?_)
+    have hc : (run segs (honestP segs n) (schedule segs n) (Pub.init, some zero) (rs.take k)).1.coins =
+        rs.take k := by
+      rw [run_fst, pubRun_coins _ _ _ (by rw [hlen']; omega)]; rfl
+    show honestP segs n _ = _
+    rw [hc]
+    unfold honestP
+    rw [hlen', run_fst]
+
+/-- **Completeness.** When every claim holds, the honest sender is accepted on every coin tuple
+and the reduced claims it hands on are true. -/
+theorem shared_link_batch_complete (segs : List (Seg R)) (n : Nat) (hvars : ∀ g ∈ segs, g.vars ≤ n)
+    (htrue : ∀ g ∈ segs, g.Holds) (rs : List R) (hlen : rs.length = 2 * segs.length + n) :
+    accepts segs n (honestP segs n) (honestE segs n) rs = true ∧
+      reducedTrue segs n (honestE segs n) rs = true := by
+  have hN := schedule_length segs n hvars
+  have hl := live_prefix_honest segs n hvars htrue rs (by rw [hN]; exact hlen) _ (Nat.le_refl _)
+  rw [List.take_of_length_le (by omega), List.drop_length] at hl
+  refine ⟨?_, List.all_eq_true.mpr (fun s _ => decide_eq_true rfl)⟩
+  have hv : ∀ s, s < segs.length → honestE segs n rs s =
+      mle (segPoint segs n (run segs (honestP segs n) (schedule segs n) (Pub.init, some zero) rs).1 s)
+        (seg segs s).table := by
+    intro s _
+    rw [run_fst]; rfl
+  unfold accepts
+  revert hl hv
+  generalize run segs (honestP segs n) (schedule segs n) (Pub.init, some zero) rs = st
+  rcases st with ⟨p, _ | c⟩
+  · intro hl; exact absurd hl.1 (by simp)
+  · intro hl hv
+    have hc : c = trueVal segs n [] p := Option.some.inj hl.1
+    exact decide_eq_true (by rw [hc]; exact trueVal_nil segs n p _ hv)
+
+#assert_std_axioms shared_link_batch_sound shared_link_batch_complete
+
+end Main
+
+/-! ## A concrete instance
+
+Over `Int`: segment `0` has one free variable, the table `m = (3, 5)` and the false claim
+`m~(0) = 4`; segment `1` has no free variable, the table `7` and the true claim `m = 7`. With
+`n = 1` the coins are `β_0, β_1, μ_0, r, μ_1`. -/
+
+section Example
+
+def exAt0 : List Bool → Int := fun x => if x = [false] then 1 else 0
+
+def exTable : List Bool → Int := fun x => if x = [true] then 5 else 3
+
+def exA : Seg Int := ⟨1, exTable, [(exAt0, 4)]⟩
+
+def exB : Seg Int := ⟨0, fun _ => 7, [(fun _ => 1, 7)]⟩
+
+def exSegs : List (Seg Int) := [exA, exB]
+
+def exS : List Int := [0, 1, 2, 3, 4, 5, 6, 7]
+
+theorem example_schedule :
+    schedule exSegs 1 = [.coef 0, .coef 1, .mix 0, .round, .mix 1] := by decide
+
+theorem example_false : ¬ exA.Holds ∧ exB.Holds := by
+  refine ⟨fun h => absurd (h _ List.mem_cons_self) (by decide), fun c hc => ?_⟩
+  simp only [exB, List.mem_singleton] at hc
+  subst hc
+  decide
+
+/-- **The bound bites**: on the instance at most half of the `8^5` coin tuples accept with true
+reduced claims, whatever the sender does. -/
+theorem example_bound (P : List Int → UniPoly Int) (e : List Int → Nat → Int) :
+    ((tuples exS 5).filter (fun rs => accepts exSegs 1 P e rs && reducedTrue exSegs 1 e rs)).length * 8
+      ≤ 4 * 8 ^ 5 :=
+  shared_link_batch_sound exS (by decide) exSegs 1 (by decide) ⟨exA, List.mem_cons_self, example_false.1⟩ P e
+
+/-- **The mix coin is where the false claim hides, once.** The sender of the true round
+polynomials and true terminal values is accepted, with true reduced claims, when segment `0`'s
+mix is `0`, and refused when it is `1`. -/
+theorem example_zero_mix :
+    (accepts exSegs 1 (honestP exSegs 1) (honestE exSegs 1) [1, 1, 0, 2, 1] &&
+        reducedTrue exSegs 1 (honestE exSegs 1) [1, 1, 0, 2, 1]) = true ∧
+      accepts exSegs 1 (honestP exSegs 1) (honestE exSegs 1) [1, 1, 1, 2, 1] = false := by
+  decide
+
+end Example
+
+#assert_std_axioms example_bound example_zero_mix
 
 end Dsig.Spine.SharedLinkBatch
