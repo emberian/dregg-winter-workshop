@@ -112,6 +112,22 @@ who discharges it:
 * Withdrawals: `WdOk`, that each credit leaves a nonzero balance (words). Deposit requests and the
   access-list build: nothing. The access-list limit: `limit_none` on every fork without a block
   access list (Prague to BPO2).
+* The state between operations, for a later piece (decided by the lane's lead): the EIP-161
+  invariant `NoEmpty st := ∀ a acc, st[a]? = some acc → ¬ acc.isEmpty` (no empty account in
+  Jaune's state map). Under it an empty account is absent, so it holds no storage, and
+  `AccountExists st a` is `view st (.acct a) ≠ .acct emptyW` (unless Keccak-256 collides): both
+  facts the view alone does not give. It is chained by one general lemma about Jaune,
+  `Body.step block p op = .ok p' → NoEmpty p.state → NoEmpty p'.state`, per operation kind:
+  transactions through `Transaction.prepare`, `TopLevel.run` (`authorizationLoop`,
+  `Frame.State.writeDelegation`, `Frame.run`, whose writes go through `State.writeAccount`'s
+  empty rules) and `Transaction.settle` (`State.addBalance`, `settleSelfDestructs`,
+  `sweepTouchedAccounts`: every present empty account at the frame's end is touched); system and
+  request calls through `SystemCall.run`; withdrawals through `processWithdrawalsState`; the other
+  steps keep the state. `block_flat` would take `NoEmpty parent.state` and conclude
+  `NoEmpty q.state`; statements may then assume it of the state they run on. It would replace
+  `noCodeStmt`'s `hTe` (an empty codeless target is absent with no storage, so the sweep changes
+  no word: the blob transactions to an empty target), fix the authorization refund of a tuple
+  applied to an empty authority (none: it is absent), and make `WdOk` unnecessary.
 * Not covered by any form: creation transactions and precompile targets (neither occurs in the
   two recorded blocks); a set-code transaction one of whose tuples applies (its authority's write,
   the authorization refund and the frame's checkpoint world after it are not stated; where the
