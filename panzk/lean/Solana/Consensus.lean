@@ -311,16 +311,30 @@ included keys are exactly the keys Votor selects (`included_keyTable`), so the r
 `circuitChecks`' BLS check of Votor's vote (`received_bls`). The ranked voters are Svm's
 `Alpenglow.ranked` (`SolanaLift.Consensus.Ranked.ranks_schedule`). -/
 
-/-- The key table of an aggregate over the ranked voters `vs` with bitmap `bits`: each voter's
-48-byte key with its bit, in rank order, as far as the bitmap goes. -/
-def keyTable (vs : List Voter) (bits : List Bool) : List (List UInt8 × Bool) :=
-  (vs.zip bits).map fun p => (PanZk.Passkey.beBytes 48 p.1.key, p.2)
+/-- The key table of an aggregate over the ranked voters `vs` with bitmap `bits`: every voter's
+48-byte key in rank order with its bit, a voter past the bitmap's end with bit `false` (Base2's
+missing suffix, `Votor.select`). Its keys are the ranked voters' whatever the bitmap's length, so
+one epoch proof on them serves every certificate of the epoch. -/
+def keyTable : List Voter → List Bool → List (List UInt8 × Bool)
+  | [], _ => []
+  | v :: vs, [] => (PanZk.Passkey.beBytes 48 v.key, false) :: keyTable vs []
+  | v :: vs, b :: bs => (PanZk.Passkey.beBytes 48 v.key, b) :: keyTable vs bs
+
+/-- The table's keys are the ranked voters' keys. -/
+theorem keyTable_keys : ∀ (vs : List Voter) (bits : List Bool),
+    (keyTable vs bits).map (·.1) = vs.map fun v => PanZk.Passkey.beBytes 48 v.key
+  | [], _ => rfl
+  | v :: vs, [] => by simp [keyTable, keyTable_keys vs []]
+  | v :: vs, _ :: bs => by simp [keyTable, keyTable_keys vs bs]
 
 theorem included_keyTable : ∀ (vs : List Voter) (bits : List Bool),
     Dsig.Sidecar.Bls.included (keyTable vs bits) =
       (Votor.select vs bits).map fun v => PanZk.Passkey.beBytes 48 v.key
   | [], _ => by simp [keyTable, Dsig.Sidecar.Bls.included, Votor.select]
-  | _ :: _, [] => by simp [keyTable, Dsig.Sidecar.Bls.included, Votor.select]
+  | v :: vs, [] => by
+    have ih := included_keyTable vs []
+    simp only [keyTable, Dsig.Sidecar.Bls.included] at ih ⊢
+    cases vs <;> simp_all [Votor.select]
   | v :: vs, b :: bs => by
     have ih := included_keyTable vs bs
     simp only [keyTable, Dsig.Sidecar.Bls.included] at ih ⊢
@@ -337,7 +351,10 @@ theorem received_bls {opens : Votor.Target → Prop} {transition : Schedule → 
     (circuitChecks opens transition).bls v ((Votor.select vs bits).map Voter.key) sig = true := by
   have keys : ∀ e ∈ keyTable vs bits, e.1.length = 48 := by
     intro e he
-    obtain ⟨p, _, rfl⟩ := List.mem_map.1 he
+    have hk : e.1 ∈ (keyTable vs bits).map (·.1) := List.mem_map_of_mem he
+    rw [keyTable_keys] at hk
+    obtain ⟨v, _, hv⟩ := List.mem_map.1 hk
+    rw [← hv]
     exact PanZk.Passkey.Sha256Words.beBytes_length 48 _
   have acc := Dsig.Sidecar.Bls.received_accepts keys (PanZk.Passkey.Sha256Words.beBytes_length 96 sig) received
   rw [included_keyTable] at acc
