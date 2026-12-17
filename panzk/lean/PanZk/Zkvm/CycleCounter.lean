@@ -22,12 +22,20 @@ them in Rust.
 one word of a selection. A gate with two children is built from the same
 rows.
 
+A registration with a Join key has two more descriptors. `joinGate`
+(`join_gate.wprg`) is the gate of the Join key: two children, each of kind
+0, 1 or 2, each child's digest selected among Base, Step and Join, and a new
+size that is the sum of the two children's sizes plus one
+(`joinGate_sound`). `treeStepGate` (`tree_gate.wprg`) is the gate of the
+Step key in that registration: one child of kind 0, 1 or 2 and its size
+plus one (`treeStepGate_sound`).
+
 A phase bit or a rolling hash could not replace the size: a local step
 relation can then admit a proof with no leaf below it. Every node is
 strictly larger than its children.
 
 Regenerate from panzk/lean with
-`lake env lean -M 12000 --run PanZk/Zkvm/CycleCounterEmit.lean ../../dsig-v2/crates/dsig-sheetpan/descriptors`.
+`lake env lean -M 8000 --run PanZk/Zkvm/CycleCounterEmit.lean ../../dsig-v2/crates/dsig-sheetpan/descriptors`.
 -/
 
 namespace PanZk.Zkvm.CycleCounter
@@ -436,5 +444,69 @@ theorem joinGate_decode :
   decide +kernel
 
 #assert_std_axioms joinGate_decode
+
+/-! ## The gate of a Step key in a registration with a Join key -/
+
+/-- The gate of a Step key in a registration that has a Join key: one
+    child of kind 0, 1 or 2. Words 0..6 the carried Step digest, 7..13 the
+    carried Join digest, 14..20 the registered Base digest (fixed by the
+    key), 21 the child's kind, 22..26 its size, 27..33 the digest the child
+    is verified under, 34..38 the new size. The rest are working words:
+    39 the constant one, which is also the kind the Step key publishes for
+    itself, 40 the kind shifted right by one, 41 and 42 the kind's two bits
+    as sign words, 43..49 the Base-or-Step choice, 50..54 the carries. -/
+def treeStepGate : WordCircuit :=
+  { numWords := 55, inputWords := 27, outputOffset := 27, outputWords := 12,
+    andRows :=
+      [WordAndRow.eqLin (wd 39) (WordLin.const 1#64),
+       WordAndRow.eqLin (wd 54) WordLin.zero,
+       WordAndRow.eqLin (WordLin.shift 6 (.srl 16)) WordLin.zero,
+       WordAndRow.eqLin (WordLin.shift 13 (.srl 16)) WordLin.zero] ++
+      slotRows 21 40 41 42 43 27 ++
+      (halfRows 22 39 34 50 ++ halfRows 23 50 35 51 ++ halfRows 24 51 36 52 ++
+        halfRows 25 52 37 53 ++ halfRows 26 53 38 54),
+    mulRows := [] }
+
+/-- **Every satisfying trace selects the child's key by kind among Base,
+    Step and Join and adds one to its size exactly.** No assumption is made
+    about how the trace was produced. -/
+theorem treeStepGate_sound (w : Nat → Word) (h : treeStepGate.Sat w) :
+    (w 21 = 0#64 ∨ w 21 = 1#64 ∨ w 21 = 2#64) ∧
+    (∀ i, i < 7 → w (27 + i) = pick (w 21) (w (14 + i)) (w i) (w (7 + i))) ∧
+    value (fun i => w (34 + i.val)) = value (fun i => w (22 + i.val)) + 1 ∧
+    w 6 >>> 16 = 0#64 ∧ w 13 >>> 16 = 0#64 := by
+  have rows := h.1
+  simp only [treeStepGate, List.cons_append, List.nil_append, List.forall_mem_cons,
+    List.forall_mem_append, WordAndRow.sat_eqLin_iff, wd, WordLin.eval_word,
+    WordLin.eval_const, WordLin.eval_zero, WordLin.eval_shift, eval_srl16] at rows
+  obtain ⟨one, last, hs, hj, slot, ⟨⟨⟨⟨a0, a1⟩, a2⟩, a3⟩, a4⟩⟩ := rows
+  obtain ⟨kind, sel⟩ := slotRows_sound slot
+  have h0 := halfRows_sound a0
+  have h1 := halfRows_sound a1
+  have h2 := halfRows_sound a2
+  have h3 := halfRows_sound a3
+  have h4 := halfRows_sound a4
+  refine ⟨kind, sel, ?_, hs, hj⟩
+  have unit : (w 39).toNat = 1 := by rw [one]; rfl
+  have zero : (w 54).toNat = 0 := by rw [last]; rfl
+  unfold value radix
+  simp only [Fin.isValue, Fin.val_zero, Fin.val_one, Fin.val_two, Nat.add_zero]
+  show (w 34).toNat + 2 ^ 64 * (w 35).toNat + (2 ^ 64) ^ 2 * (w 36).toNat +
+    (2 ^ 64) ^ 3 * (w 37).toNat + (2 ^ 64) ^ 4 * (w 38).toNat =
+    (w 22).toNat + 2 ^ 64 * (w 23).toNat + (2 ^ 64) ^ 2 * (w 24).toNat +
+    (2 ^ 64) ^ 3 * (w 25).toNat + (2 ^ 64) ^ 4 * (w 26).toNat + 1
+  omega
+
+#assert_std_axioms treeStepGate_sound
+
+/-- Instance check: the emitted bytes of the tree Step gate decode back to
+    it. -/
+theorem treeStepGate_decode :
+    decodeWordCircuitWprg (encodeWordCircuitWprg treeStepGate) = .ok treeStepGate := by
+  apply decodeWordCircuitWprg_encode
+  unfold WordCircuit.FitsU32
+  decide +kernel
+
+#assert_std_axioms treeStepGate_decode
 
 end PanZk.Zkvm.CycleCounter
