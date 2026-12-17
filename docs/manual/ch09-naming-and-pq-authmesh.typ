@@ -25,7 +25,7 @@
 
 Alice wants to pay Bob before he has a wallet. All she has is `github:bob`. Later, Bob will ask an auditor to read the terms of a grant and a worker to exercise it. Follow three questions through these exchanges. How does Alice find the right key? Who can open the envelope? Whose signature will the object accept?
 
-Authmesh connects these decisions through a name, a scope and an authenticated principal. The directory lets the sender check a binding at a particular epoch. The delivery scheme decides who can recover the plaintext. A Bushel checks a grant afresh when someone tries to use it. Each decision can outlive the people who made the previous one.
+The directory lets the sender check a binding at a particular epoch. The delivery scheme decides who can recover the plaintext. A scoped name also resolves to an Authmesh principal, the hash of an ML-DSA-44 verifying key, so a grant can be issued to or by "whoever `bob` names", and the one Authmesh verifier checks it afresh when someone tries to use it, whether the object is a Bushel or the name itself. Each decision can outlive the people who made the previous one.
 
 == What public naming leaks
 
@@ -68,6 +68,14 @@ Four namespaces share the directory, each with its own key derivation. A `Global
 The `SortedGapTree` represents the directory as a sorted list of keys whose Merkle leaves are the gaps between consecutive keys. A registration proves that its key lies between the two endpoints of an existing gap, $"lo" < "name_key" < "hi"$, and splits it in two. A duplicate key has no gap to fall into (`zero_reveal_name_syntax_and_gap_uniqueness_sound`). Two registrations can both start from the same gap. Ordering determines which runs first. Once the first split is accepted, the old witness is stale. The directory model also includes a *forced box* of at most `4,096` pending items. Anyone may enqueue a registration there, `finalizeEpoch` refuses to advance past an epoch while any queued item is older than `forceWindow` slots, and anyone may drain the box one item at a time, so a directory operator who ignores a registration stalls the whole directory instead of quietly dropping it.
 
 On the user's device, `PetnameBook` maps human-chosen petnames to `(owner_root, name_key)` pairs. Before pinning a petname it computes a confusable skeleton. The normalization rejects control, bidirectional-override, and zero-width characters, folds fullwidth forms, Cyrillic and Greek lookalikes, and digit lookalikes (`0` to `o`, `1` and `l` to `i`, `5` to `s`), and collapses `rn` to `m` and `vv` to `w`. A new petname whose skeleton, owner, or key collides with an existing one is refused, so `paypa1` cannot sit next to `paypal` in Alice's contacts.
+
+=== A scoped name is a principal
+
+An Authmesh principal is the commitment of a verifying key (`PrincipalGenesis::of_key`): a 50-byte TurboSHAKE256 digest under `"bushel.id.principal.v1"` of the key's own digest under `"bushel.id.principal.key.v1"`. Its 64-bit `PrincipalId` is the first eight bytes. A `ScopedSecret` or `ScopedPublic` record stores the first 32 bytes of that commitment for an ML-DSA-44 key in the field the code calls `owner_cap_commit`. A reader who has resolved the name therefore knows the principal's id with no key at all, and when someone presents a key, `ResolvedNameRecord::enroll` admits it to an `Mldsa44Keyring` only if its commitment starts with all 256 pinned bits. From then on the name is an ordinary principal. Alice can write a grant whose holder is the principal `bob` resolves to and tag its delegation link, and a verifier who knows only the two names, the directory root and the presented keys can check Bob's call with `Verifier::authorize`, the same function a Bushel host calls. The billing key of a named invoice and the endorsing key of a named solver are such principals.
+
+The directory itself cannot open a scoped record, so each scoped entry also publishes a *controller*, $"TS256"("DRGNAME/CONTROLLER/v1" || "directory_scope" || "name_key" || "pin")_[0..32]$. Mixing in the name key keeps two names of one owner from publishing the same value. A resolver refuses an entry whose controller its record does not pin. A scoped record is replaced through `update_scoped`, which enrolls the presented keys, takes as owner the one whose pin matches the controller, and runs the Authmesh verifier on the update. The name is the object `(NAMING_BUSHEL, first 8 bytes of name_key)` and the directory scope is the verifier's deployment, so a tag made for one directory is not a tag in another. Replacing the record needs operation `NAME_UPDATE` done for the controller. Changing the controller, which is how a key is rotated or a name handed over, needs `NAME_ROTATE`. The owner acting alone presents an empty chain. A delegate presents the owner's link, and also needs the name's opening secret to seal the new record. The record sequence must be the current one, so a presentation is good once. After a rotation, links from the old key no longer reach the name, and a grant issued to the old key is not the new principal's.
+
+The other namespaces name no principal. A global handle's `owner_cap_commit` is the guardian policy root inside its `owner_root`, and its registration and every update are authorized by the zero-knowledge proof of the owner's spending secret against the pinned circuit. A web-attested domain is authorized by its `pqtlsn` attestation, and a graduated gate by its escrow. No grant governs who may resolve a name: a `ScopedSecret` name is readable by whoever holds its salt, and the mirror cannot tell which name a query asks for. Registration of a scoped name is first come, checked only by its fee nullifier. What the reader still trusts is its own: the `DirectoryRoot` it resolves against, the era it passes as the clock for leases and grant expiry, and its `PetnameBook`, whose minimum sequence and epoch make it refuse a name resolved at a root older than one it has already seen.
 
 #spec-card(
   "One-step zero-reveal ObliviousNaming",
@@ -196,7 +204,7 @@ An owner who controls several roles—a treasury, an auditor, and a signer, say,
 
 === Conditional release with DRGWIBE1
 
-A conventional identity-based scheme lets Alice encrypt to a string and trusts a master key generator to release the decryption key. `DRGWIBE1` distributes one master-key column over $"Ring"_(71)$ across a $(t, N)$ committee. The Standard128 parameters use $k = 43$, $eta = 4$ and estimated $beta = 500$. The master public key takes `22,984 B` and the compressed ciphertext header `18,212 B`. A `GateCondition` can refer to a GitHub handle, DNS or PDS identity, or an Authmesh policy. The custodian checks the supplied witness against a pinned anchor. The application must decide which evidence that anchor authenticates.
+A conventional identity-based scheme lets Alice encrypt to a string and trusts a master key generator to release the decryption key. `DRGWIBE1` distributes one master-key column over $"Ring"_(71)$ across a $(t, N)$ committee. The Standard128 parameters use $k = 43$, $eta = 4$ and estimated $beta = 500$. The master public key takes `22,984 B` and the compressed ciphertext header `18,212 B`. A `GateCondition` can refer to a GitHub handle, DNS or PDS identity, or an Authmesh policy. For an identity, the custodian checks the supplied witness against a pinned anchor, and the application must decide which evidence that anchor authenticates. For an Authmesh policy, each seat verifies a presented grant (#link(<sec-mesh-release>)[below]).
 
 Four attacks shape the construction (#link(<appC-threshold-lwe>)[Appendix C.3]).
 
@@ -248,21 +256,26 @@ The fourth is a lying seat. A seat that returns garbage would block the claim, a
 
 === Reading an encrypted grant and exercising it <sec-mesh-release>
 
-Suppose the payload is a grant to settle up to 500 units on tab `(71, 42)` through era 50. Alice wants an auditor to read it. She wants only the payee to settle. The SDK test `mesh_release.rs` builds a call for tick 350 with a payer-authenticated delegation link. The caller's signature is still missing.
+Suppose the payload is a grant to settle up to 500 units on tab `(71, 42)` through era 50. Alice wants an auditor to read it. She wants only the payee to settle. The SDK test `mesh_release.rs` seals the payer's instruction, a settle call for tick 350 without its authority or the caller's signature. The payee holds the payer's tagged delegation link separately: a `2,420 B` ML-DSA-44 tag beside the call would not fit the `4,096 B` envelope.
 
-The auditor opens a `DRGRABE1` role slot. The payee obtains the fallback secret through seats 0 and 2 of a three-seat `DRGWIBE1` committee. Both recover exactly the same bytes. The role policy ID binds the root, canonical region, operation mask and expiry. The WIBE fixture pins a digest that also binds the envelope hash and the claimant's ephemeral key root. This exact-anchor check accepts a fixed witness. It never asks a running Bushel whether a discharge is still fresh.
+The auditor opens a `DRGRABE1` role slot. The payee obtains the fallback secret through seats 0 and 2 of a three-seat `DRGWIBE1` committee. Both recover exactly the same bytes. The role policy ID binds the root, canonical region, operation mask and expiry. The WIBE gate pins the commitment of the payer's ML-DSA-44 key, the host's deployment id, the tab as its scope, the settle operation and a last era. The payee claims with the payer's tagged link and tags a message that names the gate, the ciphertext and the root of its one-time seat keys, so a claim made for one ciphertext or one key root is not a claim for another. Each seat checks the claim with `Verifier::authorize` of `dregg-authmesh` at the seat's own era, decides it with `PolicyGate::admits`, and consumes the one-shot discharges the claim uses once per seat. These are the compiled decisions of `PanZk.Authmesh.Decision`.
 
 #block(breakable: false, manual-table(
   (130pt, 114pt, 1fr),
-  [*Submission*], [*Host verdict*], [*Reason*],
-  [Auditor signs as caller], [`BadLinkTag`], [The payer authorized the named payee.],
-  [Payee sends the draft], [`BadCallTag`], [The holder must authenticate this call.],
-  [Payee signs tick 501], [`BudgetExceeded`], [The grant caps settlement at 500.],
-  [Payee signs tick 350], [Accepted once], [A retry has the old sequence.],
-  [Payee signs tick 400 at era 51], [`GrantExpired`], [The release witness still verifies. The grant ended at era 50.],
+  [*Submission*], [*Verdict*], [*Reason*],
+  [Auditor claims a share], [Seat: `BadLinkTag`], [The payer's link names the payee.],
+  [Payee claims with the auditor's link], [Seat: `BadLinkTag`], [That grant is the auditor's.],
+  [Claim tagged for another key root], [Seat: `BadCallTag`], [The tag covers the keys the share is sealed to.],
+  [Link without the settle bit], [Seat: policy not satisfied], [The gate requires settlement for the payer.],
+  [Claim at a seat in era 51], [Seat: `GrantExpired`], [Each seat checks at its own era.],
+  [Auditor signs as caller], [Host: `BadLinkTag`], [The payer authorized the named payee.],
+  [Payee sends the draft], [Host: `BadCallTag`], [The holder must authenticate this call.],
+  [Payee signs tick 501], [Host: `BudgetExceeded`], [The grant caps settlement at 500.],
+  [Payee signs tick 350], [Host: accepted once], [A retry has the old sequence.],
+  [Payee signs tick 400 at era 51], [Host: `GrantExpired`], [The grant ended at era 50.],
 ))
 
-This test uses a local keyring, a test floor and an explicit link. The daemon's `auth_grant_b64` test transports example bytes. #link(<ch-qsag>)[Chapter 12] follows a separate call whose intermediate delegator stays hidden. In all three cases the recipient can keep a copy after the owner rotates keys. A rotated key changes future delivery. The object decides which future actions are valid.
+This test uses ML-DSA-44 keys, a test floor and an explicit link. A seat whose authenticator understands folded presentations takes one through `extract_blinded_partial_presented_with_rng`; this test does not exercise that path. The daemon's `auth_grant_b64` test transports example bytes. #link(<ch-qsag>)[Chapter 12] follows a separate call whose intermediate delegator stays hidden. In all three cases the recipient can keep a copy after the owner rotates keys. A rotated key changes future delivery. The object decides which future actions are valid.
 
 === Offline senders with DRGBLE1
 
