@@ -18,7 +18,12 @@ specification (`Statement.recordNonce`, `Primitives.chacha20Block`, `polyClamp`)
   `chacha20Block key ctr nonce` reads (`chachaIns`) holds at output word `j` its input word
   `6 + j` xor word `j` of RFC 8439's block (`ksWord`);
 * `ptWord_chunk`: a record's plaintext word `y / 8 + i` is a chunk's ciphertext word xor that
-  block word. -/
+  block word.
+
+`start_satisfies`: the emitted `rec_start` region satisfies `startC`. The proof runs
+`sop_bvcgen (kernel)` over the region's operations and hands the words it leaves to `start_post`,
+which reads the traps, the hosted block (`chachaBlock_bridge`) and the header block's Poly1305 step
+(`polyStepW_acc`) and applies `chunk`'s contract to `RecSoFar` at `y = 0` (`start_recSoFar`). -/
 
 namespace PanZk.WitnessedCall.RecordBook
 
@@ -337,6 +342,410 @@ theorem ptWord_chunk (mem : Heap) (hp : BitVec 64) (key nonce : Bytes) (y i : Na
   have h4 : (8 * (y / 8 + i) + k) % 64 = 8 * i + k := by omega
   rw [h1, h2, h3, h4]
 
+/-! ## 6. The carried state -/
+
+theorem cw_range (x : Nat → BitVec 64) (n k : Nat) (hk : k < n) : cw ((List.range n).map x) k = x k := by
+  simp [cw, List.getD_eq_getElem?_getD, hk]
+
+theorem leWords_length : ∀ (n : Nat) (b : Bytes), (leWords n b).length = n
+  | 0, _ => rfl
+  | n + 1, b => by simp [leWords, leWords_length n]
+
+theorem hkdfExpandLabel_len (s : Bytes) (hs : s.length = 32) (label : String) (len : Nat) (h1 : 1 ≤ len)
+    (h32 : len ≤ 32) (hm : (RecordKdf.labelMsg label len).length ≤ 55) :
+    (hkdfExpandLabel s (ascii label) [] len).length = len ∧ ByteRange (hkdfExpandLabel s (ascii label) [] len) := by
+  rw [RecordKdf.hkdf_outer s hs label len h1 h32 hm]
+  refine ⟨?_, ?_⟩
+  · simp [ofU8, PanZk.Passkey.Sha256Words.length_digestBytes]; omega
+  · intro b hb
+    obtain ⟨u, _, rfl⟩ := List.mem_map.mp (List.mem_of_mem_take hb)
+    exact UInt8.toNat_lt u
+
+/-- The key, IV and next secret of a 32-byte secret are 32, 12 and 32 bytes. -/
+theorem keySched_bytes (s : Bytes) (hs : Secret32 s) :
+    (trafficKeyIv realPrimitives s).1.length = 32 ∧ ByteRange (trafficKeyIv realPrimitives s).1 ∧
+    (trafficKeyIv realPrimitives s).2.length = 12 ∧ ByteRange (trafficKeyIv realPrimitives s).2 ∧
+    Secret32 (nextSecret realPrimitives s) := by
+  have hk := hkdfExpandLabel_len s hs.1 "key" 32 (by decide) (by decide) (by decide +kernel)
+  have hv := hkdfExpandLabel_len s hs.1 "iv" 12 (by decide) (by decide) (by decide +kernel)
+  have hn := hkdfExpandLabel_len s hs.1 "traffic upd" 32 (by decide) (by decide) (by decide +kernel)
+  exact ⟨hk.1, hk.2, hv.1, hv.2, hn.1, hn.2⟩
+
+/-- The words `KeyIn` reads. -/
+theorem keyIn_words (cs : List (BitVec 64)) (s : Bytes) (h : KeyIn cs s) :
+    [cw cs 0, cw cs 1, cw cs 2, cw cs 3] = leWords 4 (trafficKeyIv realPrimitives s).1 ∧
+    cw cs 4 = BitVec.ofNat 64 (leNat ((trafficKeyIv realPrimitives s).2.take 4)) ∧
+    cw cs 5 = BitVec.ofNat 64 (leNat ((trafficKeyIv realPrimitives s).2.drop 4)) ∧
+    [cw cs 7, cw cs 8, cw cs 9, cw cs 10] = leWords 4 (nextSecret realPrimitives s) := by
+  unfold KeyIn keyState at h
+  simp only [cws, iKey, iNxt, leWords, List.range_succ, List.range_zero, List.map_cons,
+    List.map_nil, List.nil_append, List.cons_append, List.cons.injEq, and_true, Nat.add_zero,
+    Nat.reduceAdd] at h
+  simp only [leWords]
+  obtain ⟨h0, h1, h2, h3, h4, h5, h7, h8, h9, h10⟩ := h
+  exact ⟨by rw [h0, h1, h2, h3], h4, h5, by rw [h7, h8, h9, h10]⟩
+
+theorem keyIn_congr (cs cs' : List (BitVec 64)) (s : Bytes) (h : KeyIn cs s) (he : ∀ i < 11, cw cs' i = cw cs i) :
+    KeyIn cs' s := by
+  unfold KeyIn at h ⊢
+  rw [← h]
+  simp only [cws, iKey, iNxt, List.range_succ, List.range_zero, List.map_append, List.map_cons, List.map_nil]
+  rw [he 0 (by decide), he 1 (by decide), he 2 (by decide), he 3 (by decide), he 4 (by decide), he 5 (by decide),
+    he 7 (by decide), he 8 (by decide), he 9 (by decide), he 10 (by decide)]
+
+
+theorem leWords_two (b : Bytes) :
+    leWords 2 b = [BitVec.ofNat 64 (leNat (b.take 8)), BitVec.ofNat 64 (leNat ((b.drop 8).take 8))] := rfl
+
+/-- The hosted block's key words are the key's. -/
+theorem chachaIns_key (key : Bytes) (ctr : Nat) (n : Bytes) (i : Nat) (hi : i < 4) :
+    chachaIns key ctr n i = (leWords 4 key).getD i 0#64 := by
+  unfold chachaIns
+  rw [List.getD_eq_getElem?_getD, List.getElem?_append_left (by rw [leWords_length]; exact hi),
+    ← List.getD_eq_getElem?_getD]
+
+theorem leNat_replicate_zero (k : Nat) : leNat (List.replicate k 0) = 0 := by
+  induction k with
+  | zero => rfl
+  | succ k ih => simp [List.replicate_succ, leNat] at ih ⊢; rw [ih]
+
+theorem leNat_lt_of_len (b : Bytes) (hb : ByteRange b) (k : Nat) (hl : b.length ≤ k) : leNat b < 256 ^ k :=
+  Nat.lt_of_lt_of_le (leNat_lt b hb) (Nat.pow_le_pow_right (by decide) hl)
+
+/-- The hosted block's counter-and-nonce words: the counter in the low half of word 4 under
+nonce bytes `0 .. 4`, nonce bytes `4 .. 12` in word 5. -/
+theorem chachaIns_ctr (key : Bytes) (ctr : Nat) (n : Bytes) (hn : n.length = 12)
+    (hc : ctr < 2 ^ 32) :
+    chachaIns key ctr n 4 = BitVec.ofNat 64 (ctr + 2 ^ 32 * leNat (n.take 4)) ∧
+      chachaIns key ctr n 5 = BitVec.ofNat 64 (leNat (n.drop 4)) := by
+  have h4 : (leBytes 4 ctr).length = 4 := leBytes_length 4 ctr
+  unfold chachaIns
+  rw [List.getD_eq_getElem?_getD, List.getElem?_append_right (by rw [leWords_length]; omega),
+    List.getD_eq_getElem?_getD, List.getElem?_append_right (by rw [leWords_length]; omega)]
+  simp only [leWords_length, leWords_two]
+  refine ⟨?_, ?_⟩
+  · show BitVec.ofNat 64 (leNat ((leBytes 4 ctr ++ n).take 8)) = _
+    rw [List.take_append, h4, show 8 - 4 = 4 from rfl, List.take_of_length_le (by omega), leNat_append, h4,
+      leNat_leBytes, Nat.mod_eq_of_lt (by omega)]
+  · show BitVec.ofNat 64 (leNat (((leBytes 4 ctr ++ n).drop 8).take 8)) = _
+    rw [List.drop_append, h4, List.drop_of_length_le (by omega), List.nil_append, show 8 - 4 = 4 from rfl,
+      List.take_of_length_le (by simp; omega)]
+
+theorem cws_eq4 (cs : List (BitVec 64)) (i : Nat) : cws cs i 4 = [cw cs i, cw cs (i + 1), cw cs (i + 2), cw cs (i + 3)] := rfl
+theorem cws_eq2 (cs : List (BitVec 64)) (i : Nat) : cws cs i 2 = [cw cs i, cw cs (i + 1)] := rfl
+
+/-- The carried state `rec_start` passes to `chunk`. -/
+def startCarry (x : Nat → BitVec 64) (ct l typ hdr nlo nhi h0 h1 h2 r0 r1 sk0 sk1 : BitVec 64) :
+    List (BitVec 64) :=
+  (List.range 23).map x ++
+    [h0, h1, h2, r0, r1, r1 + (ShiftOp.srl 2).eval r1, sk0, sk1, ct, l, typ, nlo, nhi, 1#64, 0#64, 0#64,
+      maskOf ((x 16).getLsbD 0), maskOf (((ShiftOp.srl 1).eval (x 16)).getLsbD 0),
+      maskOf (((ShiftOp.srl 2).eval (x 16)).getLsbD 0), (ShiftOp.srl 3).eval (x 16),
+      shlVarW (BitVec.allOnes 64) (maskOf ((x 16).getLsbD 0)) (maskOf (((ShiftOp.srl 1).eval (x 16)).getLsbD 0))
+        (maskOf (((ShiftOp.srl 2).eval (x 16)).getLsbD 0)),
+      isZeroMask64 (typ ^^^ 23#64), 0#64, 0#64, hdr, l + (x 16 &&& 7#64), l + 1#64, x 50]
+
+
+theorem startCarry_lt (x : Nat → BitVec 64) (ct l typ hdr nlo nhi h0 h1 h2 r0 r1 sk0 sk1 : BitVec 64) (k : Nat)
+    (hk : k < 23) : cw (startCarry x ct l typ hdr nlo nhi h0 h1 h2 r0 r1 sk0 sk1) k = x k := by
+  unfold cw startCarry
+  rw [List.getD_eq_getElem?_getD, List.getElem?_append_left (by simp; omega)]
+  simp [hk]
+
+/-- What `rec_start` establishes for `chunk` at the record's first ciphertext cell: `RecSoFar`
+at `y = 0`. -/
+theorem start_recSoFar (H : Hash8) (mem : Heap) (a0 : BitVec 64) (x : Nat → BitVec 64) (s : Bytes)
+    (hs : Secret32 s) (hkey : KeyIn ((List.range 51).map x) s)
+    (hdr ct l typ : BitVec 64) (hm : mem a0 = (hdr, ct)) (hct : ct.toNat < 2 ^ 16 - 16) (hl : l.toNat < ct.toNat)
+    (htyp : typ = 21#64 ∨ typ = 22#64 ∨ typ = 23#64)
+    (hhdr : hdr = BitVec.ofNat 64 (leNat [23, 3, 3, (ct.toNat + 16) / 256, (ct.toNat + 16) % 256]))
+    (w : Nat → BitVec 64) (hsat : PanZk.Zkvm.SemVmChaCha.chachaBlock.val.Sat w)
+    (hin : ∀ i < 14, w i = [x 0, x 1, x 2, x 3, (ShiftOp.sll 32).eval (x 4), x 5 ^^^ bswap64W (x 6), 0#64, 0#64,
+      0#64, 0#64, 0#64, 0#64, 0#64, 0#64].getD i 0#64)
+    (h0 h1 h2 : BitVec 64)
+    (hpoly : (h0, h1, h2) = polyStepW 0#64 0#64 0#64 (w 174 &&& 1152921487695413247#64)
+      (w 175 &&& 1152921487695413244#64)
+      ((w 175 &&& 1152921487695413244#64) + (ShiftOp.srl 2).eval (w 175 &&& 1152921487695413244#64)) hdr 0#64) :
+    RecSoFar H mem (a0 + 1#64)
+      (startCarry x ct l typ hdr ((ShiftOp.sll 32).eval (x 4)) (x 5 ^^^ bswap64W (x 6)) h0 h1 h2
+        (w 174 &&& 1152921487695413247#64) (w 175 &&& 1152921487695413244#64) (w 176) (w 177))
+      s (cws ((List.range 51).map x) iDg 4) := by
+  obtain ⟨hkl, hkb, hivl, hivb, _⟩ := keySched_bytes s hs
+  obtain ⟨hK, hIvLo, hIvHi, _⟩ := keyIn_words _ _ hkey
+  simp (disch := omega) only [cw_range] at hK hIvLo hIvHi
+  generalize hkv : trafficKeyIv realPrimitives s = kv at *
+  -- the nonce
+  have hsplit := recordNonce_split kv.2 hivl (x 6).toNat (x 6).isLt
+  generalize hnon : recordNonce kv.2 (x 6).toNat = nonce at *
+  have hnl : nonce.length = 12 := by rw [hsplit]; simp [hivl, beBytes]
+  have hn4 : nonce.take 4 = kv.2.take 4 := by rw [hsplit]; simp [hivl]
+  have hn8 : nonce.drop 4 = ((kv.2.drop 4).zip (beBytes 8 (x 6).toNat)).map fun p => p.1 ^^^ p.2 := by
+    rw [hsplit]; simp [hivl]
+  have hivdb : ByteRange (kv.2.take 4) := fun b hb => hivb b (List.mem_of_mem_take hb)
+  have hiv4 : leNat (kv.2.take 4) < 2 ^ 32 :=
+    Nat.lt_of_lt_of_le (leNat_lt_of_len _ hivdb 4 (by simp; omega)) (by decide)
+  have hnlo : (ShiftOp.sll 32).eval (x 4) = BitVec.ofNat 64 (0 + 2 ^ 32 * leNat (nonce.take 4)) := by
+    rw [hIvLo, hn4, sll_eval _ _ (by decide)]
+    apply BitVec.eq_of_toNat_eq
+    simp only [BitVec.toNat_shiftLeft, BitVec.toNat_ofNat, show (32 : UInt8).toNat = 32 from rfl, Nat.shiftLeft_eq]
+    omega
+  have hnhi : x 5 ^^^ bswap64W (x 6) = BitVec.ofNat 64 (leNat (nonce.drop 4)) := by
+    rw [hn8]
+    exact nonceHi_eq (x 5) (x 6) (kv.2.drop 4) (by simp [hivl]) (fun b hb => hivb b (List.mem_of_mem_drop hb)) hIvHi
+  -- the one-time key
+  have hctr := chachaIns_ctr kv.1 0 nonce hnl (by decide)
+  have hinC : ∀ i < 6, w i = chachaIns kv.1 0 nonce i := by
+    intro i hi
+    rw [hin i (by omega)]
+    match i, hi with
+    | 0, _ => rw [chachaIns_key _ _ _ 0 (by decide), ← hK]; rfl
+    | 1, _ => rw [chachaIns_key _ _ _ 1 (by decide), ← hK]; rfl
+    | 2, _ => rw [chachaIns_key _ _ _ 2 (by decide), ← hK]; rfl
+    | 3, _ => rw [chachaIns_key _ _ _ 3 (by decide), ← hK]; rfl
+    | 4, _ => rw [hctr.1, ← hnlo]; rfl
+    | 5, _ => rw [hctr.2, ← hnhi]; rfl
+  have hks : ∀ j < 8, w (174 + j) = ksWord kv.1 0 nonce j := by
+    intro j hj
+    rw [chachaBlock_bridge w hsat kv.1 nonce 0 hinC j hj, hin (6 + j) (by omega)]
+    have hz : [x 0, x 1, x 2, x 3, (ShiftOp.sll 32).eval (x 4), x 5 ^^^ bswap64W (x 6), 0#64, 0#64,
+        0#64, 0#64, 0#64, 0#64, 0#64, 0#64].getD (6 + j) 0#64 = 0#64 := by
+      match j, hj with
+      | 0, _ => rfl | 1, _ => rfl | 2, _ => rfl | 3, _ => rfl
+      | 4, _ => rfl | 5, _ => rfl | 6, _ => rfl | 7, _ => rfl
+    rw [hz, BitVec.zero_xor]
+  have k0 := hks 0 (by decide)
+  have k1 := hks 1 (by decide)
+  have k2 := hks 2 (by decide)
+  have k3 := hks 3 (by decide)
+  simp only [Nat.add_zero, Nat.reduceAdd] at k0 k1 k2 k3
+  rw [k0, k1] at hpoly
+  rw [k0, k1, k2, k3]
+  generalize hotk : chacha20Block kv.1 0 nonce = otk at *
+  have hol : otk.length = 64 := hotk ▸ chacha20Block_length _ _ _
+  have hob : ByteRange otk := hotk ▸ chacha20Block_byteRange _ _ _
+  have hw01 : (ksWord kv.1 0 nonce 0).toNat + 2 ^ 64 * (ksWord kv.1 0 nonce 1).toNat = leNat (otk.take 16) := by
+    apply leWords2_val _ (by simp [hol]) (fun b hb => hob b (List.mem_of_mem_take hb))
+    rw [leWords_two, ksWord, ksWord, hotk, slice, slice, List.take_take, List.drop_take]
+    simp [List.take_take]
+  obtain ⟨hr0, hr1⟩ := clamp_of_words (ksWord kv.1 0 nonce 0) (ksWord kv.1 0 nonce 1)
+  rw [hw01] at hr0 hr1
+  generalize hR : polyClamp (leNat (otk.take 16)) = R at *
+  have hRlt : R < 2 ^ 124 := hR ▸ polyClamp_lt _
+  have hS1 : BitVec.ofNat 64 (R / 2 ^ 64) + (ShiftOp.srl 2).eval (BitVec.ofNat 64 (R / 2 ^ 64)) =
+      BitVec.ofNat 64 (R / 2 ^ 64 + R / 2 ^ 64 / 4) := by
+    apply BitVec.eq_of_toNat_eq
+    rw [BitVec.toNat_add, srl2_toNat]
+    simp only [BitVec.toNat_ofNat]
+    omega
+  rw [hr0, hr1, hS1] at hpoly
+  rw [hr0, hr1]
+  generalize hCd : startCarry x ct l typ hdr ((ShiftOp.sll 32).eval (x 4)) (x 5 ^^^ bswap64W (x 6)) h0 h1 h2
+    (BitVec.ofNat 64 (R % 2 ^ 64)) (BitVec.ofNat 64 (R / 2 ^ 64)) (ksWord kv.1 0 nonce 2) (ksWord kv.1 0 nonce 3) = C
+  have eY : cw C iY = 0#64 := by rw [← hCd]; rfl
+  have eCt : cw C iCt = ct := by rw [← hCd]; rfl
+  have eL : cw C iL = l := by rw [← hCd]; rfl
+  have eTyp : cw C iTyp = typ := by rw [← hCd]; rfl
+  have ePos : cw C iPos = x 16 := by rw [← hCd]; rfl
+  have eSeq : cw C iSeq = x 6 := by rw [← hCd]; rfl
+  have eBase : cw C iBase = x 15 := by rw [← hCd]; rfl
+  have eHdr : cw C iHdr = hdr := by rw [← hCd]; rfl
+  have eNlo : cw C iNlo = (ShiftOp.sll 32).eval (x 4) := by rw [← hCd]; rfl
+  have eNhi : cw C iNhi = x 5 ^^^ bswap64W (x 6) := by rw [← hCd]; rfl
+  have eCtr : cw C iCtr = 1#64 := by rw [← hCd]; rfl
+  have eR0 : cw C iR0 = BitVec.ofNat 64 (R % 2 ^ 64) := by rw [← hCd]; rfl
+  have eR1 : cw C iR1 = BitVec.ofNat 64 (R / 2 ^ 64) := by rw [← hCd]; rfl
+  have eS1 : cw C iS1 = BitVec.ofNat 64 (R / 2 ^ 64 + R / 2 ^ 64 / 4) := by rw [← hCd, ← hS1]; rfl
+  have eSk : cws C iSk 2 = [ksWord kv.1 0 nonce 2, ksWord kv.1 0 nonce 3] := by rw [← hCd]; rfl
+  have eH0 : cw C iH = h0 := by rw [← hCd]; rfl
+  have eH1 : cw C (iH + 1) = h1 := by rw [← hCd]; rfl
+  have eH2 : cw C (iH + 2) = h2 := by rw [← hCd]; rfl
+  have eDg : cws C iDg 4 = cws ((List.range 51).map x) iDg 4 := by
+    rw [← hCd, cws_eq4, cws_eq4]
+    simp (disch := omega) only [cw_range, iDg]
+    rfl
+  have eTA : cw C iTypAcc = 0#64 := by rw [← hCd]; rfl
+  have ePrev : cw C iPrev = 0#64 := by rw [← hCd]; rfl
+  have ePt0 : cw C iPt0 = 0#64 := by rw [← hCd]; rfl
+  have eSb : ∀ j < 3, cw C (iSb + j) = maskOf ((x 16).toNat.testBit j) := by
+    intro j hj
+    rw [← hCd]
+    match j, hj with
+    | 0, _ => rfl
+    | 1, _ => show maskOf (((ShiftOp.srl 1).eval (x 16)).getLsbD 0) = _; rw [getLsbD_srl _ _ (by decide)]; rfl
+    | 2, _ => show maskOf (((ShiftOp.srl 2).eval (x 16)).getLsbD 0) = _; rw [getLsbD_srl _ _ (by decide)]; rfl
+  have eK0 : cw C iK0 = (ShiftOp.srl 3).eval (x 16) := by rw [← hCd]; rfl
+  have eLowM : cw C iLowM = shlVarW (BitVec.allOnes 64) (maskOf ((x 16).getLsbD 0))
+      (maskOf (((ShiftOp.srl 1).eval (x 16)).getLsbD 0)) (maskOf (((ShiftOp.srl 2).eval (x 16)).getLsbD 0)) := by
+    rw [← hCd]; rfl
+  have eOn : cw C iOn = isZeroMask64 (typ ^^^ 23#64) := by rw [← hCd]; rfl
+  have eLs : cw C iLs = l + (x 16 &&& 7#64) := by rw [← hCd]; rfl
+  have eL1 : cw C iL1 = l + 1#64 := by rw [← hCd]; rfl
+  unfold RecSoFar
+  simp only [eY, eCt, eL, eTyp, ePos, eSeq, eBase, eHdr, eNlo, eNhi, eCtr, eR0, eR1, eS1, eSk, eH0, eH1, eH2, eDg,
+    eTA, ePrev, ePt0, eK0, eLowM, eOn, eLs, eL1, hkv, hnon, hotk, hR]
+  have hhp : a0 + 1#64 - BitVec.ofNat 64 (1 + (0#64).toNat / 16) = a0 := by
+    simp only [BitVec.toNat_zero, Nat.zero_div, Nat.add_zero]
+    exact BitVec.add_sub_cancel a0 1#64
+  rw [hhp]
+  have hp8 : ∀ j < 3, ((x 16).toNat % 8).testBit j = (x 16).toNat.testBit j := by
+    intro j hj
+    rw [show (8 : Nat) = 2 ^ 3 from rfl, Nat.testBit_mod_two_pow, decide_eq_true hj, Bool.true_and]
+  have hbm : (maskOf ((x 16).getLsbD 0), maskOf (((ShiftOp.srl 1).eval (x 16)).getLsbD 0),
+      maskOf (((ShiftOp.srl 2).eval (x 16)).getLsbD 0)) = bitMasks ((x 16).toNat % 8) := by
+    simp only [bitMasks, getLsbD_srl _ _ (show (1 : UInt8).toNat < 64 by decide),
+      getLsbD_srl _ _ (show (2 : UInt8).toNat < 64 by decide), hp8 0 (by decide), hp8 1 (by decide),
+      hp8 2 (by decide)]
+    rfl
+  have hl16 : l.toNat < 2 ^ 16 := by omega
+  obtain ⟨hh0, hh1, hh2⟩ : h0 = (polyStepW 0#64 0#64 0#64 (BitVec.ofNat 64 (R % 2 ^ 64)) (BitVec.ofNat 64 (R / 2 ^ 64))
+      (BitVec.ofNat 64 (R / 2 ^ 64 + R / 2 ^ 64 / 4)) hdr 0#64).1 ∧
+      h1 = (polyStepW 0#64 0#64 0#64 (BitVec.ofNat 64 (R % 2 ^ 64)) (BitVec.ofNat 64 (R / 2 ^ 64))
+      (BitVec.ofNat 64 (R / 2 ^ 64 + R / 2 ^ 64 / 4)) hdr 0#64).2.1 ∧
+      h2 = (polyStepW 0#64 0#64 0#64 (BitVec.ofNat 64 (R % 2 ^ 64)) (BitVec.ofNat 64 (R / 2 ^ 64))
+      (BitVec.ofNat 64 (R / 2 ^ 64 + R / 2 ^ 64 / 4)) hdr 0#64).2.2 := by
+    rw [← hpoly]; exact ⟨rfl, rfl, rfl⟩
+  have hhdrN : hdr.toNat = leNat [23, 3, 3, (ct.toNat + 16) / 256, (ct.toNat + 16) % 256] := by
+    rw [hhdr, BitVec.toNat_ofNat]
+    apply Nat.mod_eq_of_lt
+    simp only [leNat, List.foldr]
+    omega
+  have hacc := polyStepW_acc (leNat (otk.take 16)) 0 0 [] ([23, 3, 3, (ct.toNat + 16) / 256, (ct.toNat + 16) % 256] ++
+    List.replicate 11 0) 0#64 0#64 0#64 _ _ _ hdr 0#64 (by decide) (by rw [hR]) (by rw [hR]) (by rw [hR])
+    (by simp [polyVal, polyAcc]) rfl (Nat.le_refl 0) (by simp)
+    (by rw [hhdrN, leNat_append, leNat_replicate_zero]; simp)
+  rw [hR, ← hh0, ← hh1, ← hh2] at hacc
+  refine ⟨by simp, by simp, hct, hl, ?_, hm, hhdr, ?_, by simp, trivial, trivial, trivial, ?_, ?_, hacc.2, ?_, ?_, ?_,
+    ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, by rw [BitVec.toNat_add]; simp; omega⟩
+  · rcases htyp with h | h | h <;> simp [h]
+  · unfold nonceWords
+    rw [hnon, hnlo, hnhi, Nat.zero_add, Nat.mul_comm]
+  · rw [leWords_two, ksWord, ksWord, hotk]
+    simp [slice, List.take_take, List.drop_take, List.drop_drop]
+  · rw [hacc.1]
+    simp
+  · simp [chainChunks]
+  · intro _ i _ h; simp at h
+  · intro i _ h; simp at h
+  · intro i _ h; simp at h
+  · simp
+  · simp
+  · simp
+  · intro j hj
+    rw [eSb j hj, ← hp8 j hj]
+    rfl
+  · rw [srl_eval _ _ (by decide), BitVec.toNat_ushiftRight, Nat.shiftRight_eq_div_pow]; rfl
+  · have e := shlVarW_eq (BitVec.allOnes 64) _ (Nat.mod_lt (x 16).toNat (show 0 < 8 by decide))
+    rw [← hbm] at e
+    exact e
+  · by_cases h : typ = 23#64
+    · subst h; rfl
+    · have h' : typ.toNat ≠ 23 := fun e => h (BitVec.eq_of_toNat_eq (by simp [e]))
+      simp only [isZeroMask64, BitVec.xor_eq_zero_iff, h, decide_false, h', ↓reduceIte]
+      rfl
+  · rw [BitVec.toNat_add, BitVec.toNat_and]
+    simp only [show (7#64).toNat = 2 ^ 3 - 1 from rfl, Nat.and_two_pow_sub_one_eq_mod]
+    omega
+
+/-- **What a status-0 run of `rec_start` establishes, over its operations' words.** Stated over the
+words `sop_bvcgen` leaves (the header cell `(hdr, ct)`, the two trap words, the hosted block's
+assignment `w` on the key and nonce words, the Poly1305 step of the header block, and the call to
+`chunk` with the carried state `startCarry`): `startC`. A zero header word ends the records (the
+trap gives the stream whole, the chain digest final and no `close_notify` required); otherwise
+`chunk`'s contract, applied to `RecSoFar` at `y = 0` (`start_recSoFar`), gives the direction's
+tail from the header cell. -/
+theorem start_post (H : Hash8) (mem : Heap) (a0 a1 ret : BitVec 64) (x : Nat → BitVec 64)
+    (hdr ct l typ : BitVec 64) (hm : mem a0 = (hdr, ct))
+    (htrapE : (isZeroMask64 hdr &&& ((((((x 50 &&& 1#64) ||| neZeroMask64 (x 16 ^^^ x 17)) |||
+      neZeroMask64 (x 11 ^^^ x 18)) ||| neZeroMask64 (x 12 ^^^ x 19)) ||| neZeroMask64 (x 13 ^^^ x 20)) |||
+      neZeroMask64 (x 14 ^^^ x 21))).getLsbD 0 = false)
+    (htrapL : ((((neZeroMask64 (197399#64 ^^^ (ShiftOp.sll 24).eval ((ShiftOp.srl 8).eval (ct + 16#64)) ^^^
+      (ShiftOp.sll 32).eval ((ct + 16#64) &&& 255#64) ^^^ hdr) ||| ~~~ltuMask64 ct 65520#64) |||
+      ~~~((isZeroMask64 (typ ^^^ 21#64) ||| isZeroMask64 (typ ^^^ 22#64)) ||| isZeroMask64 (typ ^^^ 23#64))) |||
+      ~~~ltuMask64 l ct) &&& ~~~isZeroMask64 hdr).getLsbD 0 = false)
+    (w : Nat → BitVec 64) (hsat : PanZk.Zkvm.SemVmChaCha.chachaBlock.val.Sat w)
+    (hin : ∀ i < 14, w i = [x 0, x 1, x 2, x 3, (ShiftOp.sll 32).eval (x 4), x 5 ^^^ bswap64W (x 6), 0#64, 0#64,
+      0#64, 0#64, 0#64, 0#64, 0#64, 0#64].getD i 0#64)
+    (h0 h1 h2 : BitVec 64)
+    (hpoly : (h0, h1, h2) = polyStepW 0#64 0#64 0#64 (w 174 &&& 1152921487695413247#64)
+      (w 175 &&& 1152921487695413244#64)
+      ((w 175 &&& 1152921487695413244#64) + (ShiftOp.srl 2).eval (w 175 &&& 1152921487695413244#64)) hdr 0#64)
+    (retc : BitVec 64)
+    (hcall : (~~~isZeroMask64 hdr).getLsbD 0 = true →
+      chunkC H mem (a0 + 1#64) ((ShiftOp.srl 6).eval (ct + 63#64))
+        (startCarry x ct l typ hdr ((ShiftOp.sll 32).eval (x 4)) (x 5 ^^^ bswap64W (x 6)) h0 h1 h2
+          (w 174 &&& 1152921487695413247#64) (w 175 &&& 1152921487695413244#64) (w 176) (w 177)) retc) :
+    startC H mem a0 a1 ((List.range 51).map x) ret := by
+  intro s hs hkey
+  simp only [isZeroMask64, neZeroMask64, ltuMask64, BitVec.getLsbD_and, BitVec.getLsbD_or, BitVec.getLsbD_not,
+    maskOf_bit0, BitVec.xor_eq_zero_iff, decide_true, Bool.true_and, Nat.zero_lt_succ, ne_eq] at htrapE htrapL hcall
+  have hx : ∀ k < 51, cw ((List.range 51).map x) k = x k := fun k hk => cw_range x 51 k hk
+  by_cases hz : hdr = 0#64
+  · -- a zero header word: the records end here
+    simp only [hz, decide_true, Bool.true_and, Bool.or_eq_false_iff, decide_eq_false_iff_not,
+      Decidable.not_not] at htrapE
+    obtain ⟨⟨⟨⟨⟨hc, hp⟩, h1⟩, h2⟩, h3⟩, h4⟩ := htrapE
+    rw [show (1#64 : BitVec 64).getLsbD 0 = true from rfl, Bool.and_true] at hc
+    unfold DirTail
+    rw [cws_eq4, cws_eq4, hx _ (by decide), hx _ (by decide), hx _ (by decide), hx _ (by decide),
+      hx _ (by decide), hx _ (by decide), hx _ (by decide), hx _ (by decide), hx _ (by decide), hx _ (by decide),
+      hx _ (by decide), hx _ (by decide), hx _ (by decide)]
+    simp only [iClose, iSeq, iPos, iBase, iSlen, iDg, iDx, Nat.reduceAdd]
+    refine ⟨by rw [hp]; exact Nat.le_refl _, [], trivial, ?_, ?_⟩
+    · simp only [chainDigest, List.foldl_nil, h1, h2, h3, h4]
+    · simp only [hc, hp, Nat.sub_self, appStream, Bool.false_eq_true, ↓reduceIte, streamBytes,
+        List.range_zero, List.map_nil]
+  · simp only [hz, decide_false, Bool.not_false, Bool.and_true, Bool.or_eq_false_iff, Bool.not_eq_false',
+      decide_eq_false_iff_not, decide_eq_true_eq, Decidable.not_not] at htrapL
+    obtain ⟨⟨⟨hh, hctb⟩, htyp⟩, hlt⟩ := htrapL
+    have hct : ct.toNat < 2 ^ 16 - 16 := by simpa using hctb
+    have htyp' : typ = 21#64 ∨ typ = 22#64 ∨ typ = 23#64 := by
+      simp only [Bool.or_eq_true, decide_eq_true_eq] at htyp
+      rcases htyp with (h | h) | h <;> simp [h]
+    have hrec := start_recSoFar H mem a0 x s hs hkey hdr ct l typ hm hct hlt htyp' (hh.symm.trans (hdrWord_eq ct hct))
+      w hsat hin h0 h1 h2 hpoly
+    generalize hCd : startCarry x ct l typ hdr ((ShiftOp.sll 32).eval (x 4)) (x 5 ^^^ bswap64W (x 6)) h0 h1 h2
+      (w 174 &&& 1152921487695413247#64) (w 175 &&& 1152921487695413244#64) (w 176) (w 177) = C at hrec hcall
+    have eC : ∀ k < 23, cw C k = x k := fun k hk => hCd ▸ startCarry_lt _ _ _ _ _ _ _ _ _ _ _ _ _ _ k hk
+    have eY : cw C iY = 0#64 := by rw [← hCd]; rfl
+    have eCt : cw C iCt = ct := by rw [← hCd]; rfl
+    have eCl : cw C iClose = x 50 := by rw [← hCd]; rfl
+    have hcount : ((ShiftOp.srl 6).eval (ct + 63#64)).toNat + (cw C iY).toNat / 64 = ctCells (cw C iCt).toNat / 4 := by
+      rw [eY, eCt, srl_eval _ _ (by decide), BitVec.toNat_ushiftRight, Nat.shiftRight_eq_div_pow, BitVec.toNat_add]
+      simp only [BitVec.toNat_ofNat, show (6 : UInt8).toNat = 6 from rfl, ctCells]
+      omega
+    have hC := hcall (by simp [hz]) s (cws ((List.range 51).map x) iDg 4) hs
+      (keyIn_congr _ _ s hkey (fun i hi => by rw [eC i (by omega), hx i (by omega)])) hrec hcount
+    have hhc : hdrCell (a0 + 1#64) C = a0 := by
+      unfold hdrCell
+      rw [eY]
+      simp only [BitVec.toNat_zero, Nat.zero_div, Nat.add_zero]
+      exact BitVec.add_sub_cancel a0 1#64
+    have e2 : ∀ k < 23, cw C k = cw ((List.range 51).map x) k := fun k hk => (eC k hk).trans (hx k (by omega)).symm
+    have eDx : cws C iDx 4 = cws ((List.range 51).map x) iDx 4 := by
+      simp only [cws_eq4, iDx, Nat.reduceAdd]
+      rw [e2 18 (by decide), e2 19 (by decide), e2 20 (by decide), e2 21 (by decide)]
+    have eCl' : cw C iClose = cw ((List.range 51).map x) iClose := eCl.trans (hx 50 (by decide)).symm
+    unfold StateTail at hC
+    rw [hhc, eDx, eCl', e2 iSeq (by decide), e2 iPos (by decide), e2 iBase (by decide), e2 iSlen (by decide)] at hC
+    exact hC
+
+set_option maxHeartbeats 4000000 in
+/-- **`rec_start` satisfies `startC`.** Every status-0 run of the emitted `rec_start` region, whose
+heap, sponge and hosted-circuit replies are the ones `ReplyOk` allows and whose call to `chunk`
+satisfied `chunkC`, establishes `startC`: for the secret whose key schedule the state carries, the
+records from the header cell open as `Statement.appStream` reads them, their application data is
+the stream from the state's position, and their chain digest from the state's is its final one. -/
+theorem start_satisfies (H : Hash8) :
+    RegionSatisfiesContract recordBook (spongeOf H) (recordContracts H) recStartSrc := by
+  unfold recStartSrc
+  refine regionSatisfiesContract_regionC _ _ _ _ _ _ _ _ ?_
+  refine regionSatisfiesContract_of_carried _ _ _ _ (by decide +kernel) rfl ?_
+  intro mem a0 a1 fuelIn x
+  sop_bvcgen (kernel)
+  change startC H mem a0 a1 ((List.range 51).map x) v247
+  exact start_post H mem a0 a1 v247 x v55 v56 v57 v58 rfl htrap24 htrap58 w98 hsat98 hin98 v215 v218 v221 rfl
+    v247 (fun h => hcallT181 h rfl)
+
 end PanZk.WitnessedCall.RecordBook
 
 #assert_std_axioms
@@ -346,3 +755,4 @@ end PanZk.WitnessedCall.RecordBook
   PanZk.WitnessedCall.RecordBook.clamp_of_words
   PanZk.WitnessedCall.RecordBook.chachaBlock_bridge
   PanZk.WitnessedCall.RecordBook.ptWord_chunk
+  PanZk.WitnessedCall.RecordBook.start_satisfies
