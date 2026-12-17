@@ -1,4 +1,5 @@
 import SolanaLift.Decode
+import SolanaLift.Refine.Loaded
 import Trjitt.MainnetInputs
 
 /-!
@@ -10,7 +11,9 @@ The first input is trjitt's recorded Transfer scenario
 is the input buffer the previous run left, with the next amount written into
 the instruction. For every step this executable checks the pinned ELF digest,
 certifies the ELF (`Trjitt.Decompile.SplToken.certify`: loader, verifier,
-entry, the 76 lifted words), checks `checks` (so `decode_serialized` gives the
+entry, the 76 lifted words) and relates it to the `Svm` runtime model's load
+of the same bytes (`SolanaLift.Refine.certifyRuntime`, which yields `ProgRel`),
+checks `checks` (so `decode_serialized` gives the
 `Serialized` hypothesis of `executes` for that buffer), runs the reference
 machine `runFuel` and requires success with r0 = 0.
 
@@ -28,6 +31,10 @@ open Trjitt.Decompile.SplToken SolanaLift SolanaLift.Transfer
 
 /-- `sha256` of `spl_token.so` in trjitt's `corpus/mainnet.sha256`. -/
 def pinned : String := "8190d3f7ceb6cb7a7a8d8924bff89f9f611e15ce1f806f2b6237f3311a98f697"
+
+/-- Every feature active except `virtual_address_space_adjustments`, which is
+pending on mainnet (`Svm`'s `data/mainnet_features.json`). -/
+def features : Svm.FeatureSet := { active := fun g => g != Svm.Feature.virtual_address_space_adjustments }
 
 def amounts : List UInt64 := [250000, 1, 4242, 99999, 7, 123456, 3, 65536]
 
@@ -48,9 +55,10 @@ def main (args : List String) : IO Unit := do
   let elf ← IO.FS.readBinFile elfPath
   let digest := String.join ((sha256 elf).data.toList.map hexByte)
   unless digest == pinned do throw (IO.userError s!"ELF digest {digest} is not the pinned program")
-  let c ← match certify elf with
+  let rc ← match SolanaLift.Refine.certifyRuntime features elf with
     | .ok c => pure c
     | .error e => throw (IO.userError e)
+  let c := rc.trj
   let some sc := splTokenScenarios.find? (·.label == "Transfer")
     | throw (IO.userError "missing Transfer scenario")
   let mut b := sc.input
