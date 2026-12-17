@@ -807,6 +807,15 @@ theorem toCircuit_val (F : St q) (inSize : Nat) (link : Nat × Nat) (pub : List 
     · simp only [hh, ite_true]
     · simp only [hh, ite_false, wiresAt_ge (show F.hs.length ≤ h + 1 by omega)]
 
+theorem toCircuit_oneWires {F : St q} (hI : OneInv F) (inSize : Nat) (link : Nat × Nat) (pub : List Nat) :
+    (toCircuit F inSize link pub).OneWires := by
+  intro h hh
+  have hh' : h < F.hs.length - 1 := by simpa [toCircuit] using hh
+  rw [toCircuit_layerAt]
+  simp only [hh', ite_true]
+  have := hI (h + 1) (by omega) (by omega)
+  rw [List.head?_eq_getElem?, Array.getElem?_toList, this]
+
 /-- **Compiler soundness.** On every input on which the compiled circuit holds, every gadget's
 meaning holds. -/
 theorem compile_sound_aux (bit : Nat → Nat → Nat) (gs : List (Gadget q)) (inSize : Nat) (link : Nat × Nat)
@@ -831,6 +840,11 @@ open Compile in
 def compile {q : Nat} [NeZero q] (bit : Nat → Nat → Nat) (gs : List (Gadget q)) (inSize : Nat)
     (link : Nat × Nat) (pub : List Nat) : QCircuit q :=
   toCircuit (build bit gs) inSize link pub
+
+/-- Every layer of a compiled circuit starts with the one wire. -/
+theorem compile_oneWires {q : Nat} [NeZero q] (bit : Nat → Nat → Nat) (gs : List (Gadget q)) (inSize : Nat)
+    (link : Nat × Nat) (pub : List Nat) : (compile bit gs inSize link pub).OneWires :=
+  Compile.toCircuit_oneWires (Compile.build_spec bit gs Compile.init Compile.init_inv).1.2.1 inSize link pub
 
 /-- **Compiler soundness.** On every input on which the compiled circuit `Holds`, every gadget
 holds: booleanity and linear relations of the input slots, and for every program, under the
