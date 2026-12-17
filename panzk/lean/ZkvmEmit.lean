@@ -16,6 +16,7 @@ import PanZk.Bushel.SaltedLeafSlab
 import PanZk.ZkTls.ChaChaPolyEmit
 import PanZk.Zkvm.SemVmChaCha
 import PanZk.Zkvm.SemVmBookDigest
+import PanZk.Zkvm.SemVmTabTurnSound
 import PanZk.Zkvm.SemVmTranscript
 import PanZk.Zkvm.SemVmQueryPhase
 import PanZk.ZkLean.SemVmBook
@@ -76,6 +77,9 @@ open Dsig.Compiler.RegionDescriptor
   `turboshake12_64b`, `entry_{retword,arenahash}_{plain,oblivious}`) and all 7
   `SemVm` region-book `.sembook` artifacts (`PanZk.Zkvm.SemVmRegionsEmit`) into `OUT_DIR`, and
   `chacha20_block.sembook` (`PanZk.Zkvm.SemVmChaCha.chachaBook`, a region hosting the ChaCha20 block).
+* `panzk-zkvm-emit sem-vm-state-artifacts OUT_DIR`:
+  write `tab_turn.semstate` (`PanZk.Zkvm.SemVmTabTurn.tabTurnStateBook`: the tab escrow turn as an
+  `SVS1` state book with its two state entries) and `state_book_digests.txt` into `OUT_DIR`.
 * `panzk-zkvm-emit zktls-chacha-poly-artifacts OUT_DIR`:
   write all 5 `ChaCha20-Poly1305` word-spine CSR `WPRG` v1 sub-circuits (`chacha20_otk.wprog`,
   `chacha20_enc_block.wprog`, `poly1305_step0.wprog`, `poly1305_step.wprog`, `poly1305_finalize.wprog`)
@@ -247,6 +251,9 @@ def main (args : List String) : IO UInt32 := do
     PanZk.Zkvm.SemVmChaCha.emitChaChaBook outDir
     PanZk.Zkvm.SemVmBookDigest.emitBookDigests outDir
       (PanZk.Zkvm.SemVmRegionsEmit.allSemBookArtifacts ++ [("chacha20_block.sembook", PanZk.Zkvm.SemVmChaCha.chachaBook)])
+    return 0
+  | ["sem-vm-state-artifacts", outDir] =>
+    PanZk.Zkvm.SemVmTabTurn.emitTabTurn outDir
     return 0
   | ["sem-vm-tx-artifacts", outDir] =>
     PanZk.Zkvm.SemVmTranscript.emitTxArtifacts outDir
