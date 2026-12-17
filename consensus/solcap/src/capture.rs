@@ -513,14 +513,24 @@ fn sbnk_account(b: &[u8], at: &mut usize) -> Result<Option<Account>, String> {
     }
 }
 
-/// The accounts an `SBNK` record says the block changed: address, before and after.
+/// The accounts an `SBNK` record (version 2) says the block changed: address, before and after.
+/// The header: magic, version, slot, parent slot, hard forks crossed, parent bank hash, parent
+/// inner hash, blockhash, bank hash, signature count, parent and child lattice hashes.
 pub fn read_bank_change(b: &[u8]) -> Result<(u64, [u8; 32], Vec<(Key, Option<Account>, Option<Account>)>), String> {
+    const HEADER: usize = 4 + 4 + 8 + 8 + 8 + 32 + 32 + 32 + 32 + 8 + 2048 + 2048;
     if b.get(..4) != Some(b"SBNK") {
         return Err("not an SBNK record".into());
     }
+    if b.len() < HEADER + 8 {
+        return Err("truncated bank change".into());
+    }
+    let version = u32::from_le_bytes(b[4..8].try_into().unwrap());
+    if version != 2 {
+        return Err(format!("SBNK version {version}, expected 2"));
+    }
     let slot = u64::from_le_bytes(b[8..16].try_into().unwrap());
-    let bank_hash: [u8; 32] = b[96..128].try_into().unwrap();
-    let mut at = 4 + 4 + 8 + 8 + 8 + 32 + 32 + 32 + 8 + 2048 + 2048;
+    let bank_hash: [u8; 32] = b[128..160].try_into().unwrap();
+    let mut at = HEADER;
     let n = u64::from_le_bytes(b.get(at..at + 8).ok_or("truncated bank change")?.try_into().unwrap());
     at += 8;
     let mut out = Vec::new();
