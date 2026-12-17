@@ -12,9 +12,11 @@
 //! same result and leave identical account data, and records the compute units each consumed.
 //!
 //! The ELFs: `WETH_LEAN_SO` and `WETH_RS_SO`, else `artifacts/weth_transfer_lean.so` and
-//! `artifacts/weth_transfer_rs.so` beside this crate's manifest. With `WETH_LEAN_STEP_BOUND` set
-//! (the `stepBound` `trjitt-compile` prints for the ELF it wrote), the Lean program's compute
-//! units are checked to be at most that bound in every case. Run with `--nocapture` for the table.
+//! `artifacts/weth_transfer_rs.so` beside this crate's manifest. `trjitt-compile` writes the
+//! `stepBound` of the ELF it wrote to `<elf>.stepbound` (a decimal number, or `none` for a program
+//! with a loop); the test reads that file and checks the Lean program's compute units to be at
+//! most the bound in every case, which is what `wethElf_runs` proves of trjitt's machine. Run with
+//! `--nocapture` for the table.
 
 use litesvm::LiteSVM;
 use solana_account::Account;
@@ -264,9 +266,13 @@ fn e_flags(elf: &[u8]) -> u32 {
 fn lean_compiled_weth_transfer_matches_rust_in_the_runtime() {
     let (lean_path, lean) = elf("WETH_LEAN_SO", "weth_transfer_lean.so");
     let (rs_path, rs) = elf("WETH_RS_SO", "weth_transfer_rs.so");
-    let bound: Option<u64> = std::env::var("WETH_LEAN_STEP_BOUND")
-        .ok()
-        .map(|s| s.parse().unwrap_or_else(|e| panic!("WETH_LEAN_STEP_BOUND={s}: {e}")));
+    let bound_path = PathBuf::from(format!("{}.stepbound", lean_path.display()));
+    let bound_text = std::fs::read_to_string(&bound_path)
+        .unwrap_or_else(|e| panic!("cannot read {}: {e}", bound_path.display()));
+    let bound: Option<u64> = match bound_text.trim() {
+        "none" => None,
+        s => Some(s.parse().unwrap_or_else(|e| panic!("{}: {s:?}: {e}", bound_path.display()))),
+    };
     println!("lean: {} ({} bytes, e_flags {})", lean_path.display(), lean.len(), e_flags(&lean));
     println!("rust: {} ({} bytes, e_flags {})", rs_path.display(), rs.len(), e_flags(&rs));
 
@@ -296,6 +302,6 @@ fn lean_compiled_weth_transfer_matches_rust_in_the_runtime() {
     }
     match bound {
         Some(b) => println!("Lean stepBound {b}: every case at or under it"),
-        None => println!("WETH_LEAN_STEP_BOUND unset: the Lean program's compute units are not bounded here"),
+        None => println!("{}: no stepBound (the program has a loop)", bound_path.display()),
     }
 }
