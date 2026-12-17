@@ -1805,9 +1805,10 @@ mod tests {
         let (proof, opening) = prove_plain(&layout, &co, &words).unwrap();
         verify_plain(&layout, &co, &proof, &opening).unwrap();
 
-        // One bit of one operand or product, anywhere in the rows.
+        // One bit of an operand of row 0 (both operands nonzero there), or of a product word of
+        // row 0 or of row 2 (whose product is zero): each makes its row false.
         let base = layout.word_range(co.seg).start;
-        for (word, bit) in [(2usize, 9u32), (3, 63), (4, 0), (5, 17), (10, 1), (11, 40)] {
+        for (word, bit) in [(0usize, 5u32), (1, 63), (2, 9), (3, 63), (10, 1), (11, 40)] {
             let mut bad = words.clone();
             bad[base + word] ^= 1u64 << bit;
             match prove_plain(&layout, &co, &bad) {
