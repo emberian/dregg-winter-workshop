@@ -198,7 +198,7 @@ pub fn circle_points(log_size: usize) -> Vec<CirclePoint> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::fold_coeffs_base;
+    use crate::domain::{PairTwiddles, fold_coeffs_base};
     use crate::field::Scalar;
     use crate::fp256::Fp256Ext2;
     use dsig_field::rng::XofRng;

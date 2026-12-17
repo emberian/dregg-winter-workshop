@@ -113,125 +113,6 @@ impl<B: PrimeField + Scalar<Base = B>> FoldDomain<B> {
         buf
     }
 
-    /// Evaluate `coeffs` at the single position `idx` of the `fold_skip`-times folded domain.
-    pub fn eval_folded_at<S: Scalar<Base = B>>(&self, coeffs: &[S], fold_skip: usize, idx: usize) -> S {
-        assert!(fold_skip < self.log_size);
-        let vars = self.log_size - fold_skip;
-        assert!(coeffs.len() <= 1usize << vars && idx < 1usize << vars);
-        if coeffs.is_empty() {
-            return S::ZERO;
-        }
-        let live = coeffs.len().next_power_of_two().trailing_zeros() as usize;
-        let mut cur = coeffs.to_vec();
-        cur.resize(1usize << live, S::ZERO);
-        for v in 0..live {
-            let z = self.twiddle(fold_skip + v, idx >> v);
-            let half = cur.len() / 2;
-            for i in 0..half {
-                cur[i] = cur[2 * i] + cur[2 * i + 1].mul_base(z);
-            }
-            cur.truncate(half);
-        }
-        cur[0]
-    }
-
-    /// Evaluate `coeffs` at all `sorted_indices` (ascending, unique) of the folded domain through a
-    /// pruned top-down DIF tree (equal to [`Self::eval_folded_at`] at every index).
-    pub fn eval_folded_batch<S: Scalar<Base = B>>(
-        &self,
-        coeffs: &[S],
-        fold_skip: usize,
-        sorted_indices: &[usize],
-    ) -> Vec<S> {
-        assert!(fold_skip < self.log_size);
-        let vars = self.log_size - fold_skip;
-        assert!(coeffs.len() <= 1usize << vars);
-        if sorted_indices.is_empty() {
-            return Vec::new();
-        }
-        if coeffs.is_empty() {
-            return vec![S::ZERO; sorted_indices.len()];
-        }
-        let live = coeffs.len().next_power_of_two().trailing_zeros() as usize;
-        let block_len = 1usize << live;
-        let mut out = vec![S::ZERO; sorted_indices.len()];
-        if live == 0 {
-            out.fill(coeffs[0]);
-            return out;
-        }
-        let mut scratch = vec![S::ZERO; block_len];
-        let mut pos = 0usize;
-        while pos < sorted_indices.len() {
-            let top_blk = sorted_indices[pos] >> live;
-            let mut end = pos + 1;
-            while end < sorted_indices.len() && (sorted_indices[end] >> live) == top_blk {
-                end += 1;
-            }
-            scratch[..coeffs.len()].copy_from_slice(coeffs);
-            if coeffs.len() < block_len {
-                scratch[coeffs.len()..block_len].fill(S::ZERO);
-            }
-            self.eval_pruned_dif(
-                fold_skip,
-                live - 1,
-                top_blk,
-                &mut scratch[..block_len],
-                &sorted_indices[pos..end],
-                &mut out[pos..end],
-            );
-            pos = end;
-        }
-        out
-    }
-
-    fn eval_pruned_dif<S: Scalar<Base = B>>(
-        &self,
-        fold_skip: usize,
-        v: usize,
-        blk: usize,
-        buf: &mut [S],
-        indices: &[usize],
-        out: &mut [S],
-    ) {
-        let half = 1usize << v;
-        debug_assert_eq!(buf.len(), 2 * half);
-        let layer = fold_skip + v;
-        let t0 = self.tw0[layer][blk];
-        let t1 = match &self.tw1 {
-            None => -t0,
-            Some(tw1) => tw1[layer][blk],
-        };
-        let bit = 1usize << v;
-        let mid = indices.partition_point(|&idx| (idx & bit) == 0);
-        let (lo, hi) = buf.split_at_mut(half);
-
-        if v == 0 {
-            if mid > 0 {
-                out[0] = lo[0] + hi[0].mul_base(t0);
-            }
-            if mid < indices.len() {
-                out[mid] = lo[0] + hi[0].mul_base(t1);
-            }
-            return;
-        }
-
-        if mid > 0 && mid < indices.len() {
-            self.butterfly(layer, blk, lo, hi);
-            self.eval_pruned_dif(fold_skip, v - 1, blk * 2, lo, &indices[..mid], &mut out[..mid]);
-            self.eval_pruned_dif(fold_skip, v - 1, blk * 2 + 1, hi, &indices[mid..], &mut out[mid..]);
-        } else if mid == indices.len() {
-            for j in 0..half {
-                lo[j] += hi[j].mul_base(t0);
-            }
-            self.eval_pruned_dif(fold_skip, v - 1, blk * 2, lo, indices, out);
-        } else {
-            for j in 0..half {
-                lo[j] += hi[j].mul_base(t1);
-            }
-            self.eval_pruned_dif(fold_skip, v - 1, blk * 2 + 1, lo, indices, out);
-        }
-    }
-
     /// One DIF butterfly over a block at `layer`: `(lo + tw0 hi, lo + tw1 hi)`.
     #[inline(always)]
     fn butterfly<S: Scalar<Base = B>>(&self, layer: usize, blk: usize, lo: &mut [S], hi: &mut [S]) {
@@ -313,24 +194,37 @@ impl<B: PrimeField + Scalar<Base = B>> FoldDomain<B> {
         }
     }
 
-    /// Split one pair `(v0, v1)` at layer `s`, pair index `b`, into its `(lo, hi)` coefficients.
+}
+
+/// The twiddles of the pairs a verifier reads: `(x(2b), x(2b + 1), (x(2b) - x(2b + 1))^-1)` of
+/// pair `b` at layer `s`. A whole [`FoldDomain`] has them all; [`PathTwiddles`] has only those on
+/// the queried paths, computed without building the domain.
+pub trait PairTwiddles<B: PrimeField + Scalar<Base = B>> {
+    fn log_size(&self) -> usize;
+    fn pair(&self, s: usize, b: usize) -> (B, B, B);
+
+    /// The coordinate at layer `s`, position `pos`.
+    #[inline]
+    fn twiddle_at(&self, s: usize, pos: usize) -> B {
+        let (t0, t1, _) = self.pair(s, pos >> 1);
+        if pos & 1 == 1 { t1 } else { t0 }
+    }
+
+    /// Split one pair `(v0, v1)` at layer `s`, pair index `b`, into its `(lo, hi)` coefficients:
+    /// `hi = (v0 - v1) / (t0 - t1)`, `lo = v0 - hi t0`.
     #[inline(always)]
     fn split_pair<S: Scalar<Base = B>>(&self, s: usize, b: usize, v0: S, v1: S) -> (S, S) {
-        match &self.tw1 {
-            None => ((v0 + v1).mul_base(<B as PrimeField>::INV2), (v0 - v1).mul_base(self.inv_diff[s][b])),
-            Some(_) => {
-                let hi = (v0 - v1).mul_base(self.inv_diff[s][b]);
-                (v0 - hi.mul_base(self.tw0[s][b]), hi)
-            }
-        }
+        let (t0, _, inv) = self.pair(s, b);
+        let hi = (v0 - v1).mul_base(inv);
+        (v0 - hi.mul_base(t0), hi)
     }
 
     /// Fold the `2^steps`-point base-field fiber at `fiber_idx` by `challenges[0..steps]`
     /// (`(1 - r) lo + r hi` per layer), returning the folded value.
-    pub fn fold_fiber<S: Scalar<Base = B>>(&self, fiber_idx: usize, fiber: &[B], challenges: &[S]) -> S {
+    fn fold_fiber<S: Scalar<Base = B>>(&self, fiber_idx: usize, fiber: &[B], challenges: &[S]) -> S {
         let steps = challenges.len();
         assert_eq!(fiber.len(), 1usize << steps);
-        assert!(steps < self.log_size);
+        assert!(steps < self.log_size());
         let pairs0 = 1usize << (steps - 1);
         let mut cur: Vec<S> = Vec::with_capacity(pairs0);
         let r0 = challenges[0];
@@ -352,10 +246,10 @@ impl<B: PrimeField + Scalar<Base = B>> FoldDomain<B> {
     /// Fold the `2^steps`-point fiber at `fiber_idx` of the `layer`-times folded domain by
     /// `challenges[0..steps]` (layers `layer .. layer + steps`), returning the value of the folded
     /// codeword at position `fiber_idx` of the `(layer + steps)`-times folded domain.
-    pub fn fold_fiber_at<S: Scalar<Base = B>>(&self, layer: usize, fiber_idx: usize, fiber: &[S], challenges: &[S]) -> S {
+    fn fold_fiber_at<S: Scalar<Base = B>>(&self, layer: usize, fiber_idx: usize, fiber: &[S], challenges: &[S]) -> S {
         let steps = challenges.len();
         assert!(steps >= 1 && fiber.len() == 1usize << steps);
-        assert!(layer + steps <= self.log_size);
+        assert!(layer + steps <= self.log_size());
         let mut cur = fiber.to_vec();
         for (s, &rs) in challenges.iter().enumerate() {
             let pairs = 1usize << (steps - 1 - s);
@@ -366,6 +260,156 @@ impl<B: PrimeField + Scalar<Base = B>> FoldDomain<B> {
             cur.truncate(pairs);
         }
         cur[0]
+    }
+
+    /// Evaluate `coeffs` at the single position `idx` of the `fold_skip`-times folded domain.
+    fn eval_folded_at<S: Scalar<Base = B>>(&self, coeffs: &[S], fold_skip: usize, idx: usize) -> S {
+        assert!(fold_skip < self.log_size());
+        let vars = self.log_size() - fold_skip;
+        assert!(coeffs.len() <= 1usize << vars && idx < 1usize << vars);
+        if coeffs.is_empty() {
+            return S::ZERO;
+        }
+        let live = coeffs.len().next_power_of_two().trailing_zeros() as usize;
+        let mut cur = coeffs.to_vec();
+        cur.resize(1usize << live, S::ZERO);
+        for v in 0..live {
+            let z = self.twiddle_at(fold_skip + v, idx >> v);
+            let half = cur.len() / 2;
+            for i in 0..half {
+                cur[i] = cur[2 * i] + cur[2 * i + 1].mul_base(z);
+            }
+            cur.truncate(half);
+        }
+        cur[0]
+    }
+
+    /// Evaluate `coeffs` at all `sorted_indices` (ascending, unique) of the folded domain through a
+    /// pruned top-down DIF tree (equal to [`Self::eval_folded_at`] at every index).
+    fn eval_folded_batch<S: Scalar<Base = B>>(&self, coeffs: &[S], fold_skip: usize, sorted_indices: &[usize]) -> Vec<S> {
+        assert!(fold_skip < self.log_size());
+        let vars = self.log_size() - fold_skip;
+        assert!(coeffs.len() <= 1usize << vars);
+        if sorted_indices.is_empty() {
+            return Vec::new();
+        }
+        if coeffs.is_empty() {
+            return vec![S::ZERO; sorted_indices.len()];
+        }
+        let live = coeffs.len().next_power_of_two().trailing_zeros() as usize;
+        let block_len = 1usize << live;
+        let mut out = vec![S::ZERO; sorted_indices.len()];
+        if live == 0 {
+            out.fill(coeffs[0]);
+            return out;
+        }
+        let mut scratch = vec![S::ZERO; block_len];
+        let mut pos = 0usize;
+        while pos < sorted_indices.len() {
+            let top_blk = sorted_indices[pos] >> live;
+            let mut end = pos + 1;
+            while end < sorted_indices.len() && (sorted_indices[end] >> live) == top_blk {
+                end += 1;
+            }
+            scratch[..coeffs.len()].copy_from_slice(coeffs);
+            if coeffs.len() < block_len {
+                scratch[coeffs.len()..block_len].fill(S::ZERO);
+            }
+            self.eval_pruned_dif(fold_skip, live - 1, top_blk, &mut scratch[..block_len], &sorted_indices[pos..end], &mut out[pos..end]);
+            pos = end;
+        }
+        out
+    }
+
+    /// One level `v` of the pruned DIF tree over block `blk` of layer `fold_skip + v`.
+    fn eval_pruned_dif<S: Scalar<Base = B>>(
+        &self,
+        fold_skip: usize,
+        v: usize,
+        blk: usize,
+        buf: &mut [S],
+        indices: &[usize],
+        out: &mut [S],
+    ) {
+        let half = 1usize << v;
+        debug_assert_eq!(buf.len(), 2 * half);
+        let layer = fold_skip + v;
+        let (t0, t1, _) = self.pair(layer, blk);
+        let bit = 1usize << v;
+        let mid = indices.partition_point(|&idx| (idx & bit) == 0);
+        let (lo, hi) = buf.split_at_mut(half);
+
+        if v == 0 {
+            if mid > 0 {
+                out[0] = lo[0] + hi[0].mul_base(t0);
+            }
+            if mid < indices.len() {
+                out[mid] = lo[0] + hi[0].mul_base(t1);
+            }
+            return;
+        }
+
+        if mid > 0 && mid < indices.len() {
+            for (l, h) in lo.iter_mut().zip(hi.iter_mut()) {
+                let u = *l;
+                let w = *h;
+                *l = u + w.mul_base(t0);
+                *h = u + w.mul_base(t1);
+            }
+            self.eval_pruned_dif(fold_skip, v - 1, blk * 2, lo, &indices[..mid], &mut out[..mid]);
+            self.eval_pruned_dif(fold_skip, v - 1, blk * 2 + 1, hi, &indices[mid..], &mut out[mid..]);
+        } else if mid == indices.len() {
+            for j in 0..half {
+                lo[j] += hi[j].mul_base(t0);
+            }
+            self.eval_pruned_dif(fold_skip, v - 1, blk * 2, lo, indices, out);
+        } else {
+            for j in 0..half {
+                lo[j] += hi[j].mul_base(t1);
+            }
+            self.eval_pruned_dif(fold_skip, v - 1, blk * 2 + 1, lo, indices, out);
+        }
+    }
+}
+
+impl<B: PrimeField + Scalar<Base = B>> PairTwiddles<B> for FoldDomain<B> {
+    #[inline]
+    fn log_size(&self) -> usize {
+        self.log_size
+    }
+    #[inline(always)]
+    fn pair(&self, s: usize, b: usize) -> (B, B, B) {
+        let t0 = self.tw0[s][b];
+        let t1 = match &self.tw1 {
+            None => -t0,
+            Some(tw1) => tw1[s][b],
+        };
+        (t0, t1, self.inv_diff[s][b])
+    }
+}
+
+/// The pairs on a verifier's query paths, keyed by `(layer, pair)`.
+#[derive(Clone, Debug, Default)]
+pub struct PathTwiddles<B: PrimeField> {
+    pub log_size: usize,
+    pub pairs: std::collections::HashMap<(usize, usize), (B, B, B)>,
+}
+
+impl<B: PrimeField + Scalar<Base = B>> PairTwiddles<B> for PathTwiddles<B> {
+    #[inline]
+    fn log_size(&self) -> usize {
+        self.log_size
+    }
+    #[inline]
+    fn pair(&self, s: usize, b: usize) -> (B, B, B) {
+        *self.pairs.get(&(s, b)).unwrap_or_else(|| panic!("pair {b} of layer {s} is not on a query path"))
+    }
+}
+
+impl<B: PrimeField + Scalar<Base = B>> PathTwiddles<B> {
+    /// The pairs `needs` read from a whole domain.
+    pub fn from_domain(dom: &FoldDomain<B>, needs: &[(usize, usize)]) -> Self {
+        Self { log_size: dom.log_size, pairs: needs.iter().map(|&(s, b)| ((s, b), dom.pair(s, b))).collect() }
     }
 }
 
