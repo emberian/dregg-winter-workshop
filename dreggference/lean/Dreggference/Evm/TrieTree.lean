@@ -317,4 +317,411 @@ end
 
 #assert_std_axioms Tree.digW_sound
 
+/-! ## Reading and writing through a tree -/
+
+mutual
+/-- The bottom nodes of a tree. -/
+def Tree.bots : Tree → List Nat
+  | .bot i => [i]
+  | .ext _ c => c.bots
+  | .br _ _ kids => kids.bots
+def Kids.bots : Kids → List Nat
+  | .nil => []
+  | .cons _ t rest => t.bots ++ rest.bots
+end
+
+mutual
+/-- Each bottom node with its nibble path from the tree's top. -/
+def Tree.paths : Tree → List (Nat × List Nat)
+  | .bot i => [(i, [])]
+  | .ext p c => c.paths.map fun e => (e.1, p ++ e.2)
+  | .br _ _ kids => kids.paths
+def Kids.paths : Kids → List (Nat × List Nat)
+  | .nil => []
+  | .cons j t rest => t.paths.map (fun e => (e.1, j :: e.2)) ++ rest.paths
+end
+
+/-- The opened child at index `k`. -/
+def Kids.find : Kids → Nat → Option Tree
+  | .nil, _ => none
+  | .cons j t rest, k => if k = j then some t else rest.find k
+
+mutual
+/-- Every branch's opened children have distinct indices. -/
+def Tree.Dist : Tree → Prop
+  | .bot _ => True
+  | .ext _ c => c.Dist
+  | .br _ _ kids => kids.idxs.Nodup ∧ kids.Dist
+def Kids.Dist : Kids → Prop
+  | .nil => True
+  | .cons _ t rest => t.Dist ∧ rest.Dist
+end
+
+theorem Kids.lookup_build (w : Nat → BitVec 64) (sb : Nat) (lf : Nat → Node) :
+    ∀ (kids : Kids) (k : Nat), (kids.build w sb lf).lookup k = (kids.find k).map (·.build w sb lf)
+  | .nil, _ => rfl
+  | .cons j t rest, k => by
+    simp only [Kids.build, List.lookup_cons, Kids.find]
+    by_cases h : k = j
+    · subst h; simp
+    · have hb : (k == j) = false := by simp [h]
+      simp [hb, h, Kids.lookup_build w sb lf rest k]
+
+theorem Kids.find_mem_idx : ∀ (kids : Kids) {k : Nat} {t : Tree}, kids.find k = some t → k ∈ kids.idxs
+  | .nil, _, _, h => by cases h
+  | .cons j _ rest, k, t, h => by
+    simp only [Kids.find] at h
+    split at h
+    · next e => subst e; simp [Kids.idxs]
+    · simp [Kids.idxs, Kids.find_mem_idx rest h]
+
+theorem Kids.find_sub : ∀ (kids : Kids) {k : Nat} {t : Tree}, kids.find k = some t → ∀ x ∈ t.bots, x ∈ kids.bots
+  | .nil, _, _, h => by cases h
+  | .cons j u rest, k, t, h => by
+    simp only [Kids.find] at h
+    intro x hx
+    split at h
+    · cases h; simp [Kids.bots, hx]
+    · simp [Kids.bots, Kids.find_sub rest h x hx]
+
+theorem Kids.find_dist : ∀ (kids : Kids), kids.Dist → ∀ {k : Nat} {t : Tree}, kids.find k = some t → t.Dist
+  | .nil, _, _, _, h => by cases h
+  | .cons j u rest, hd, k, t, h => by
+    simp only [Kids.find] at h
+    split at h
+    · cases h; exact hd.1
+    · exact Kids.find_dist rest hd.2 h
+
+/-- Distinct opened children of a branch whose bottom nodes appear once share no bottom node. -/
+theorem Kids.find_disjoint : ∀ (kids : Kids), kids.bots.Nodup → kids.idxs.Nodup →
+    ∀ {j j' : Nat} {t t' : Tree}, kids.find j = some t → kids.find j' = some t' → j ≠ j' →
+      ∀ x ∈ t.bots, x ∉ t'.bots
+  | .nil, _, _, _, _, _, _, h, _, _ => by cases h
+  | .cons k u rest, hb, hi, j, j', t, t', h, h', hne => by
+    simp only [Kids.bots, List.nodup_append] at hb
+    simp only [Kids.idxs, List.nodup_cons] at hi
+    simp only [Kids.find] at h h'
+    intro x hx hx'
+    split at h <;> split at h'
+    · next e e' => exact hne (e.trans e'.symm)
+    · cases h
+      exact hb.2.2 x hx x (Kids.find_sub rest h' x hx') rfl
+    · cases h'
+      exact hb.2.2 x hx' x (Kids.find_sub rest h x hx) rfl
+    · exact Kids.find_disjoint rest hb.2.1 hi.2 h h' hne x hx hx'
+
+theorem Kids.paths_find : ∀ (kids : Kids) {i : Nat} {q : List Nat}, (i, q) ∈ kids.paths → kids.idxs.Nodup →
+    ∃ j q' t, q = j :: q' ∧ kids.find j = some t ∧ (i, q') ∈ t.paths
+  | .nil, _, _, h, _ => by simp [Kids.paths] at h
+  | .cons k u rest, i, q, h, hi => by
+    simp only [Kids.paths, List.mem_append, List.mem_map] at h
+    simp only [Kids.idxs, List.nodup_cons] at hi
+    rcases h with ⟨e, he, he'⟩ | h
+    · obtain ⟨i', q'⟩ := e
+      simp only [Prod.mk.injEq] at he'
+      obtain ⟨rfl, rfl⟩ := he'
+      exact ⟨k, q', u, rfl, by simp [Kids.find], he⟩
+    · obtain ⟨j, q', t, rfl, hf, hp⟩ := Kids.paths_find rest h hi.2
+      have hjk : j ≠ k := fun e => hi.1 (e ▸ Kids.find_mem_idx rest hf)
+      exact ⟨j, q', t, rfl, by simp [Kids.find, hjk, hf], hp⟩
+
+mutual
+theorem Tree.paths_bots : ∀ (t : Tree) {i : Nat} {q : List Nat}, (i, q) ∈ t.paths → i ∈ t.bots
+  | .bot j, i, q, h => by simp [Tree.paths] at h; simp [Tree.bots, h.1]
+  | .ext _ c, i, q, h => by
+    simp only [Tree.paths, List.mem_map] at h
+    obtain ⟨e, he, he'⟩ := h
+    simp only [Prod.mk.injEq] at he'
+    obtain ⟨rfl, _⟩ := he'
+    exact Tree.paths_bots c he
+  | .br _ _ kids, i, q, h => Kids.paths_bots kids h
+theorem Kids.paths_bots : ∀ (kids : Kids) {i : Nat} {q : List Nat}, (i, q) ∈ kids.paths → i ∈ kids.bots
+  | .nil, _, _, h => by simp [Kids.paths] at h
+  | .cons _ u rest, i, q, h => by
+    simp only [Kids.paths, List.mem_append, List.mem_map] at h
+    simp only [Kids.bots, List.mem_append]
+    rcases h with ⟨e, he, he'⟩ | h
+    · simp only [Prod.mk.injEq] at he'
+      obtain ⟨rfl, _⟩ := he'
+      exact .inl (Tree.paths_bots u he)
+    · exact .inr (Kids.paths_bots rest h)
+end
+
+mutual
+/-- A tree spells the same node over bottom nodes that agree on its own. -/
+theorem Tree.build_congr (w : Nat → BitVec 64) (sb : Nat) {lf lf' : Nat → Node} :
+    ∀ t : Tree, (∀ i ∈ t.bots, lf i = lf' i) → t.build w sb lf = t.build w sb lf'
+  | .bot i, h => h i (by simp [Tree.bots])
+  | .ext p c, h => by simp only [Tree.build, Tree.build_congr w sb c (fun i hi => h i hi)]
+  | .br id ks kids, h => by simp only [Tree.build, Kids.build_congr w sb kids (fun i hi => h i hi)]
+theorem Kids.build_congr (w : Nat → BitVec 64) (sb : Nat) {lf lf' : Nat → Node} :
+    ∀ kids : Kids, (∀ i ∈ kids.bots, lf i = lf' i) → kids.build w sb lf = kids.build w sb lf'
+  | .nil, _ => rfl
+  | .cons j t rest, h => by
+    simp only [Kids.build, Kids.bots, List.mem_append] at h ⊢
+    rw [Tree.build_congr w sb t (fun i hi => h i (.inl hi)), Kids.build_congr w sb rest (fun i hi => h i (.inr hi))]
+end
+
+theorem Kids.find_ok : ∀ (kids : Kids), kids.Ok = true → ∀ {k : Nat} {t : Tree}, kids.find k = some t →
+    t.Ok = true ∧ k < 16
+  | .nil, _, _, _, h => by cases h
+  | .cons j u rest, hok, k, t, h => by
+    simp only [Kids.Ok, Bool.and_eq_true, decide_eq_true_eq] at hok
+    simp only [Kids.find] at h
+    split at h
+    · next e => cases h; exact ⟨hok.1.2, e ▸ hok.1.1⟩
+    · exact Kids.find_ok rest hok.2 h
+
+theorem Kids.find_sizeOf : ∀ (kids : Kids) {k : Nat} {t : Tree}, kids.find k = some t → sizeOf t < sizeOf kids
+  | .nil, _, _, h => by cases h
+  | .cons j u rest, k, t, h => by
+    simp only [Kids.find] at h
+    split at h
+    · cases h; simp; omega
+    · have := Kids.find_sizeOf rest h; simp; omega
+
+theorem getD_range_map (f : Nat → Node) {j : Nat} (hj : j < 16) : ((List.range 16).map f).getD j .empty = f j := by
+  rw [List.getD_eq_getElem?_getD, List.getElem?_map, List.getElem?_range hj]; rfl
+
+/-- **Reading a bottom node's key through the tree reads the bottom node.** -/
+theorem Tree.get_build (w : Nat → BitVec 64) (sb : Nat) (lf : Nat → Node) :
+    ∀ (t : Tree), t.Ok = true → t.Dist → ∀ {i : Nat} {q : List Nat}, (i, q) ∈ t.paths →
+      ∀ k, (t.build w sb lf).get (q ++ k) = (lf i).get k
+  | .bot j, _, _, i, q, h, k => by
+    simp [Tree.paths] at h; obtain ⟨rfl, rfl⟩ := h; rfl
+  | .ext p c, hok, hd, i, q, h, k => by
+    simp only [Tree.Ok, Bool.and_eq_true] at hok
+    simp only [Tree.paths, List.mem_map] at h
+    obtain ⟨⟨i', q'⟩, he, he'⟩ := h
+    simp only [Prod.mk.injEq] at he'
+    obtain ⟨rfl, rfl⟩ := he'
+    rw [Tree.build, get_ext, List.append_assoc, isPrefixOf_append, if_pos rfl, List.drop_left]
+    exact Tree.get_build w sb lf c hok.2 hd he k
+  | .br id ks kids, hok, hd, i, q, h, k => by
+    simp only [Tree.Ok, Bool.and_eq_true] at hok
+    obtain ⟨j, q', t, rfl, hf, hp⟩ := Kids.paths_find kids h hd.1
+    have hj : j < 16 := (Kids.find_ok kids hok.2 hf).2
+    rw [Tree.build, List.cons_append, get_branch_cons, getD_range_map _ hj, kidAt,
+      Kids.lookup_build, hf]
+    exact Tree.get_build w sb lf t (Kids.find_ok kids hok.2 hf).1 (Kids.find_dist kids hd.2 hf) hp k
+termination_by t => sizeOf t
+decreasing_by
+  all_goals simp_wf
+  · omega
+  · have := Kids.find_sizeOf kids hf; omega
+
+#assert_std_axioms Tree.get_build
+
+theorem Kids.find_nodup : ∀ (kids : Kids), kids.bots.Nodup → ∀ {k : Nat} {t : Tree}, kids.find k = some t →
+    t.bots.Nodup
+  | .nil, _, _, _, h => by cases h
+  | .cons j u rest, hu, k, t, h => by
+    simp only [Kids.bots, List.nodup_append] at hu
+    simp only [Kids.find] at h
+    split at h
+    · cases h; exact hu.1
+    · exact Kids.find_nodup rest hu.2.1 h
+
+theorem set_range_map (f : Nat → Node) (j : Nat) (x : Node) :
+    ((List.range 16).map f).set j x = (List.range 16).map fun m => if m = j then x else f m := by
+  apply List.ext_getElem (by simp)
+  intro m h1 h2
+  rw [List.getElem_set]
+  simp only [List.getElem_map, List.getElem_range]
+  by_cases h : j = m
+  · subst h; simp
+  · simp [h, Ne.symm h]
+
+/-- **Writing one bottom leaf in place.** If bottom node `i`, at path `q`, is the leaf `.leaf r v`,
+putting `v'` at `q ++ r` gives the tree over the same bottom nodes with that leaf's value `v'`. -/
+theorem Tree.put_build (w : Nat → BitVec 64) (sb : Nat) (lf : Nat → Node) :
+    ∀ (t : Tree), t.Ok = true → t.Dist → t.bots.Nodup → ∀ {i : Nat} {q : List Nat}, (i, q) ∈ t.paths →
+      ∀ (r : List Nat) (v v' : Raw), lf i = .leaf r v →
+      (t.build w sb lf).put (q ++ r) v' =
+        some (t.build w sb (fun k => if k = i then .leaf r v' else lf k))
+  | .bot j, _, _, _, i, q, h, r, v, v', hl => by
+    simp [Tree.paths] at h; obtain ⟨rfl, rfl⟩ := h
+    simp [Tree.build, hl, Node.put]
+  | .ext p c, hok, hd, hu, i, q, h, r, v, v', hl => by
+    simp only [Tree.Ok, Bool.and_eq_true] at hok
+    simp only [Tree.paths, List.mem_map] at h
+    obtain ⟨⟨i', q'⟩, he, he'⟩ := h
+    simp only [Prod.mk.injEq] at he'
+    obtain ⟨rfl, rfl⟩ := he'
+    rw [Tree.build, List.append_assoc]
+    simp only [Node.put, split_self]
+    rw [Tree.put_build w sb lf c hok.2 hd hu he r v v' hl]
+    rfl
+  | .br id ks kids, hok, hd, hu, i, q, h, r, v, v', hl => by
+    simp only [Tree.Ok, Bool.and_eq_true] at hok
+    obtain ⟨j, q', t, rfl, hf, hp⟩ := Kids.paths_find kids h hd.1
+    obtain ⟨htok, hj⟩ := Kids.find_ok kids hok.2 hf
+    have hit : i ∈ t.bots := Tree.paths_bots t hp
+    rw [Tree.build, List.cons_append]
+    simp only [Node.put]
+    rw [putKids_eq _ _ _ _ (by simpa using hj), getD_range_map _ hj, kidAt, Kids.lookup_build, hf]
+    simp only [Option.map_some]
+    rw [Tree.put_build w sb lf t htok (Kids.find_dist kids hd.2 hf)
+      (Kids.find_nodup kids hu hf)
+      hp r v v' hl]
+    · simp only [Option.map_some, set_range_map]
+      congr 2
+      apply List.map_congr_left
+      intro m _
+      by_cases hm : m = j
+      · subst hm; simp [kidAt, Kids.lookup_build, hf]
+      · simp only [hm, ite_false, kidAt, Kids.lookup_build]
+        cases hfm : kids.find m with
+        | none => rfl
+        | some t' =>
+          simp only [Option.map_some]
+          refine Tree.build_congr w sb t' fun x hx => ?_
+          have hxi : x ≠ i := fun e => Kids.find_disjoint kids hu hd.1 hf hfm (Ne.symm hm) i hit (e ▸ hx)
+          simp [hxi]
+termination_by t => sizeOf t
+decreasing_by
+  all_goals simp_wf
+  · omega
+  · have := Kids.find_sizeOf kids hf; omega
+#assert_std_axioms Tree.put_build
+
+/-- Bottom leaves with paths `lp` (below their place in the tree) and values `val`. -/
+def leaves (lp : Nat → List Nat) (val : Nat → Raw) : Nat → Node := fun k => .leaf (lp k) (val k)
+
+mutual
+theorem Tree.paths_fst : ∀ t : Tree, t.paths.map (·.1) = t.bots
+  | .bot _ => rfl
+  | .ext _ c => by
+    simp only [Tree.paths, Tree.bots, List.map_map]
+    exact Tree.paths_fst c
+  | .br _ _ kids => Kids.paths_fst kids
+theorem Kids.paths_fst : ∀ kids : Kids, kids.paths.map (·.1) = kids.bots
+  | .nil => rfl
+  | .cons _ t rest => by
+    simp only [Kids.paths, Kids.bots, List.map_append, List.map_map]
+    rw [← Tree.paths_fst t, ← Kids.paths_fst rest]
+    rfl
+end
+
+/-- **Writing touched leaves in place, in order.** Writing each listed bottom leaf's value after
+at its key, on the tree over the values before, gives the tree over the values after on the
+listed leaves. -/
+theorem Tree.setAll_build (w : Nat → BitVec 64) (sb : Nat) (t : Tree) (hok : t.Ok = true) (hd : t.Dist)
+    (hu : t.bots.Nodup) (lp : Nat → List Nat) :
+    ∀ (ps : List (Nat × List Nat)) (vB vA : Nat → Raw), (∀ e ∈ ps, e ∈ t.paths) → (ps.map (·.1)).Nodup →
+      setAll (t.build w sb (leaves lp vB)) (ps.map fun e => (e.2 ++ lp e.1, some (vA e.1))) =
+        some (t.build w sb (leaves lp fun k => if k ∈ ps.map (·.1) then vA k else vB k))
+  | [], vB, vA, _, _ => by simp [setAll]
+  | (i, q) :: ps, vB, vA, hps, hn => by
+    have hp := hps (i, q) (List.mem_cons_self ..)
+    simp only [List.map_cons, List.nodup_cons] at hn
+    simp only [List.map_cons, setAll]
+    have h1 : setKey (t.build w sb (leaves lp vB)) (q ++ lp i) (some (vA i)) =
+        some (t.build w sb (leaves lp fun k => if k = i then vA i else vB k)) := by
+      rw [setKey, Tree.put_build w sb (leaves lp vB) t hok hd hu hp (lp i) (vB i) (vA i) rfl]
+      congr 2; funext k; by_cases h : k = i <;> simp [leaves, h]
+    rw [h1, Option.bind_some, Tree.setAll_build w sb t hok hd hu lp ps _ vA
+      (fun e he => hps e (List.mem_cons_of_mem _ he)) hn.2]
+    congr 3; funext k
+    by_cases hk : k ∈ ps.map (·.1)
+    · simp [hk]
+    · by_cases hki : k = i
+      · subst hki; simp [hk]
+      · simp [hk, hki]
+
+mutual
+/-- Extension paths are nibbles, shorter than `2 ^ 32`. -/
+def Tree.NibsOk : Tree → Prop
+  | .bot _ => True
+  | .ext p c => Nibs p ∧ p.length < 2 ^ 32 ∧ c.NibsOk
+  | .br _ _ kids => kids.NibsOk
+def Kids.NibsOk : Kids → Prop
+  | .nil => True
+  | .cons _ t rest => t.NibsOk ∧ rest.NibsOk
+end
+
+theorem Kids.find_nibs : ∀ (kids : Kids), kids.NibsOk → ∀ {k : Nat} {t : Tree}, kids.find k = some t → t.NibsOk
+  | .nil, _, _, _, h => by cases h
+  | .cons j u rest, hn, k, t, h => by
+    simp only [Kids.find] at h
+    split at h
+    · cases h; exact hn.1
+    · exact Kids.find_nibs rest hn.2 h
+
+/-- The tree over well-formed bottom nodes is an opened trie as `refines_of_root` takes it. -/
+theorem Tree.wf_build (w : Nat → BitVec 64) (sb : Nat) (lf : Nat → Node) (hlf : ∀ i, Wf true (lf i)) :
+    ∀ t : Tree, t.NibsOk → Wf true (t.build w sb lf)
+  | .bot i, _ => hlf i
+  | .ext p c, hn => .ext hn.1 hn.2.1 (Tree.wf_build w sb lf hlf c hn.2.2)
+  | .br id ks kids, hn => by
+    refine .branch (by simp) fun m => ?_
+    by_cases hm : m < 16
+    · rw [getD_range_map _ hm, kidAt, Kids.lookup_build]
+      cases hf : kids.find m with
+      | some t => exact Tree.wf_build w sb lf hlf t (Kids.find_nibs kids hn hf)
+      | none =>
+        simp only [Option.map_none]
+        split
+        · exact .stub (by rw [stubDig, wordBytes_length, stubWs_length])
+        · exact .empty true
+    · rw [List.getD_eq_getElem?_getD, List.getElem?_eq_none (by simpa using hm)]
+      exact .empty true
+termination_by t => sizeOf t
+decreasing_by
+  all_goals simp_wf
+  · omega
+  · have := Kids.find_sizeOf kids hf; omega
+
+theorem Tree.build_not_stub (w : Nat → BitVec 64) (sb : Nat) (lf : Nat → Node) (hlf : ∀ i, (lf i).isStub = false) :
+    ∀ t : Tree, (t.build w sb lf).isStub = false
+  | .bot i => hlf i
+  | .ext _ _ => rfl
+  | .br _ _ _ => rfl
+
+/-- **Many keys under one root, written in place.** Let `t` be a tree over the touched leaves,
+bottom leaf `i` at path `q` (`(i, q) ∈ t.paths`) with the rest of its key `lp i`, its value `vB i`
+before and `vA i` after, and `bB`, `bA` their digest words (the leaf pieces). Every accepted
+witness of the tree's digests over the leaves before and over the leaves after, with the same
+stub words, gives words `rB` and `rA` such that, for every trie `T` without stubs (`Wf false`)
+whose root is `rB`: either two distinct byte strings have one Keccak-256 digest, or `T` holds
+`vB i` at every touched key, and writing `vA i` at every touched key gives a trie whose root
+is `rA`.
+
+Who discharges the hypotheses: `hok`, `hd`, `hu`, `hn` are checks on the tree's shape (the
+block's touched set); `hB`, `hA` are the leaf pieces' (each leaf's digest and length, as
+`TrieCircuit.leaf_digest` and `TrieAcct`'s account leaf give them); `hwf` is each leaf's paths
+and values being short; `Wf false T` holds of every trie in Ethereum's shape (`canon_wf`). -/
+theorem tree_root (w : Nat → BitVec 64) (sb : Nat) (t : Tree) (hok : t.Ok = true) (hd : t.Dist)
+    (hu : t.bots.Nodup) (hn : t.NibsOk) (lp : Nat → List Nat) (vB vA : Nat → Raw) (bB bA : Nat → WVec 4)
+    (hB : ∀ i, Hashed w (bB i) (leaves lp vB i)) (hA : ∀ i, Hashed w (bA i) (leaves lp vA i))
+    (hwf : ∀ i, Wf true (leaves lp vB i)) :
+    SlabSound w (do let rB ← t.digW sb bB; let rA ← t.digW sb bA; pure (rB, rA)) fun r =>
+      ∀ T : Node, Wf false T → rootOf T = wordBytes w r.1.indices →
+        Collision ∨ ((∀ e ∈ t.paths, T.get (e.2 ++ lp e.1) = some (some (vB e.1))) ∧
+          ∃ T', setAll T (t.paths.map fun e => (e.2 ++ lp e.1, some (vA e.1))) = some T' ∧
+            rootOf T' = wordBytes w r.2.indices) := by
+  apply (Tree.digW_sound w sb bB _ hB t hok).step; intro rB hrB
+  apply (Tree.digW_sound w sb bA _ hA t hok).step; intro rA hrA
+  refine SlabSound.pure w _ fun T hT hroot => ?_
+  have hPs : (t.build w sb (leaves lp vB)).isStub = false := Tree.build_not_stub w sb _ (fun _ => rfl) t
+  have hPr : rootOf (t.build w sb (leaves lp vB)) = rootOf T := by
+    rw [hroot]; exact hrB.1.symm
+  rcases refines_of_root (Tree.wf_build w sb _ hwf t hn) hT hPs hPr with href | hc
+  · right
+    refine ⟨fun e he => refines_get href _ _ ?_, ?_⟩
+    · rw [Tree.get_build w sb _ t hok hd he]
+      simp [leaves]
+    · have hs := Tree.setAll_build w sb t hok hd hu lp t.paths vB vA (fun e he => he)
+        (by rw [Tree.paths_fst]; exact hu)
+      obtain ⟨T', hT', hr'⟩ := refines_setAll _ href hs
+      refine ⟨T', hT', ?_⟩
+      rw [← refines_root hr' (Tree.build_not_stub w sb _ (fun _ => rfl) t)]
+      have hc : t.build w sb (leaves lp fun k => if k ∈ t.paths.map (·.1) then vA k else vB k) =
+          t.build w sb (leaves lp vA) :=
+        Tree.build_congr w sb t fun i hi => by simp [leaves, Tree.paths_fst, hi]
+      rw [hc]; exact hrA.1.symm
+  · exact .inl hc
+
+#assert_std_axioms Tree.setAll_build Tree.wf_build tree_root
+
 end Dreggference.Evm.TrieTree
