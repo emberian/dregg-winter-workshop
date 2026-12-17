@@ -7,7 +7,7 @@ Ember Arlynx. Published on Zenodo under CC BY 4.0. The bundled code and
 fonts retain their own notices.
 
 - [All versions](https://doi.org/10.5281/zenodo.25310948)
-- [Current article v0.3.0](https://doi.org/10.5281/zenodo.________) <!-- FILL IN: v0.3.0 version DOI -->
+- [Current article v0.3.0](https://doi.org/10.5281/zenodo.25318967)
 - [Earlier v0.2.0](https://doi.org/10.5281/zenodo.25311238)
 - [Earlier v0.1.0](https://doi.org/10.5281/zenodo.25310949)
 
