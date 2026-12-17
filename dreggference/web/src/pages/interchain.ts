@@ -310,7 +310,7 @@ export function mountInterchain(root: HTMLElement, path: string): () => void {
   const hopPanel = h("section", { class: "bn-panel ic-detail", "aria-live": "polite" }, h("header", {}, hopHead), hopBody);
 
   // Evidence checks.
-  const log = turnLog("Nothing checked yet. Each key runs a verifier compiled to WebAssembly on a capture bundled with this page.", 40);
+  const log = turnLog(40);
   const rackBox = h("div", { class: "ic-racks" });
   const racks = new Map<RackId, { el: HTMLElement; status: HTMLElement; run: () => Promise<void> }>();
   const evidencePanel = h("section", { class: "bn-panel ic-evidence", id: "interchain-evidence" },
@@ -353,10 +353,10 @@ export function mountInterchain(root: HTMLElement, path: string): () => void {
         "A history check establishes execution evidence only. It cannot choose the canonical chain, pay a solver or issue a refund.",
         h("span", {}, "The journeys are local fixtures from 15 Dec 2026 (LiteSVM and Osaka Anvil), not Devnet or Sepolia. See ", chapter("ch-interchain", "Manual §10"), " and ", chapter("ch-foreign", "§20"), ".")]),
     deeper([
-      ["#verify/finality", "Chain finality", "Every capture, with its trust inputs and committee map"],
-      ["#protocol/interchain/" + run.id, "Recorded events", "The record behind this page, with its sources"],
-      ["#sepolia", "Sepolia wallet", "The Ethereum side, live on a test network"],
-      ["#ethereum", "Ethereum proofs", "What the Ethereum verifiers check"],
+      ["#verify/finality", "Chain finality"],
+      ["#protocol/interchain/" + run.id, "Recorded events"],
+      ["#sepolia", "Sepolia wallet"],
+      ["#ethereum", "Ethereum proofs"],
     ])));
   const eventsLink = root.querySelector<HTMLAnchorElement>('.bn-deeper a[href^="#protocol/interchain"]')!;
 

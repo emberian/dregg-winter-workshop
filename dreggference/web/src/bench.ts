@@ -47,21 +47,22 @@ export function setBadge(el: HTMLElement, kind: Source, label?: string) {
   el.title = title;
 }
 
-/** A dark readout. `set` flashes the value when it changes. */
+/** A dark readout, absent until it has a value. `set` flashes the value when it changes; `set("")` removes it. */
 export type Plate = { el: HTMLElement; set(value: string, sub?: string, state?: "ok" | "down" | "wait"): void };
 export function plate(label: string, href?: string): Plate {
-  const value = h("strong", {}, "—"), sub = h("small", {});
-  const el = href ? h("a", { class: "bn-plate", href, "data-state": "wait" }, h("span", {}, label), value, sub)
-    : h("div", { class: "bn-plate", "data-state": "wait" }, h("span", {}, label), value, sub);
+  const value = h("strong", {}), sub = h("small", {});
+  const el = href ? h("a", { class: "bn-plate", href, hidden: true }, h("span", {}, label), value, sub)
+    : h("div", { class: "bn-plate", hidden: true }, h("span", {}, label), value, sub);
   return {
     el,
     set(next, detail = "", state = "ok") {
+      el.hidden = !next;
       el.dataset.state = state;
       sub.textContent = detail;
       if (value.textContent === next) return;
-      const first = value.textContent === "—";
+      const first = !value.textContent;
       value.textContent = next;
-      if (first) return;
+      if (first || !next) return;
       el.removeAttribute("data-tick");
       void el.offsetWidth;
       el.setAttribute("data-tick", "");
@@ -86,10 +87,11 @@ export function meter(label: string): Meter {
   };
 }
 
-/** Numbered turn log, newest first. */
+/** Numbered turn log, newest first. It takes no room until it has a turn; a panel marked
+ *  `data-until-turn` is absent until its log does. */
 export type Turn = { kind: "ok" | "refused" | "note"; title: string; detail?: Child[]; tag?: string };
-export function turnLog(empty: string, limit = 80) {
-  const el = h("ol", { class: "bn-log", "data-empty": empty });
+export function turnLog(limit = 80) {
+  const el = h("ol", { class: "bn-log" });
   let n = 0;
   return {
     el,
@@ -113,16 +115,20 @@ export function facts(rows: [string, Child, boolean?][]): HTMLElement {
   return dl;
 }
 
+/** The page's reference on what is proved, checked on this device and trusted: closed until asked for.
+ *  A caveat that changes what a visitor should do belongs beside that action, not only here. */
 export function claims(proved: Child[], checked: Child[], trusted: Child[]): HTMLElement {
-  const column = (title: string, items: Child[]) =>
-    h("div", {}, h("h3", {}, title), h("ul", {}, ...items.map(item => h("li", {}, item))));
-  return h("section", { class: "bn-claims", "aria-label": "What this page establishes" },
-    column("Proved", proved), column("Checked here", checked), column("Trusted", trusted));
+  const column = (title: string, items: Child[]) => items.length
+    ? h("div", { "data-kind": title.split(" ")[0]!.toLowerCase() }, h("h3", {}, title), h("ul", {}, ...items.map(item => h("li", {}, item)))) : null;
+  return h("details", { class: "bn-claims" },
+    h("summary", {}, "What is proved, checked here and trusted"),
+    h("div", {}, column("Proved", proved), column("Checked here", checked), column("Trusted", trusted)));
 }
 
-export function deeper(links: [string, string, string][]): HTMLElement {
-  return h("nav", { class: "bn-deeper", "aria-label": "Go deeper" },
-    ...links.map(([href, label, note]) => h("a", { href }, label, h("small", {}, note))));
+/** Links to pages this one's tabs and the header do not already offer. */
+export function deeper(links: [string, string][]): HTMLElement {
+  return h("nav", { class: "bn-deeper", "aria-label": "Related pages" },
+    ...links.map(([href, label]) => h("a", { href }, label)));
 }
 
 export const short = (v: string, head = 8, tail = 6) => v.length > head + tail + 1 ? v.slice(0, head) + "…" + v.slice(-tail) : v;

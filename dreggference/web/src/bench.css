@@ -51,12 +51,10 @@
 }
 .bn-badge::before {content:"";width:6px;height:6px;border-radius:50%;background:currentColor;box-shadow:0 0 0 1px #00142533}
 .bn-badge[data-kind=live] {color:var(--positive)}
-.bn-badge[data-kind=live]::before {animation:bn-pulse 2.4s ease-in-out infinite}
 .bn-badge[data-kind=local] {color:var(--tangerine)}
 .bn-badge[data-kind=recorded] {color:var(--engrave)}
 .bn-badge[data-kind=browser] {color:var(--blue)}
 .bn-badge[data-kind=down] {color:var(--negative)}
-@keyframes bn-pulse {50% {opacity:.35}}
 
 /* Readout plates: dark wells for numbers that move. */
 .bn-plates {
@@ -72,8 +70,11 @@
 .bn a.bn-plate:hover {text-decoration:none;filter:brightness(1.14)}
 .bn a.bn-key:not([data-kind=quiet],[data-kind=primary]) {color:var(--ink)}
 .bn a.bn-key[data-kind=primary] {color:#fff}
-.bn-plate:first-child {border-radius:5px 0 0 5px}
-.bn-plate:last-child {border-radius:0 5px 5px 0}
+.bn-plate[hidden] {display:none}
+.bn-plates:not(:has(>.bn-plate:not([hidden]))) {display:none}
+.bn-plate:nth-child(1 of :not([hidden])) {border-radius:5px 0 0 5px}
+.bn-plate:nth-last-child(1 of :not([hidden])) {border-radius:0 5px 5px 0}
+.bn-plate:nth-child(1 of :not([hidden])):nth-last-child(1 of :not([hidden])) {border-radius:5px}
 .bn-plate>span {font-size:10.5px;letter-spacing:.06em;color:var(--bn-lcd-dim);text-transform:uppercase;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .bn-plate>strong {font:550 17px/1.15 var(--mono);letter-spacing:-.035em;text-shadow:0 0 6px #68eec83b;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .bn-plate>small {font-size:11px;color:var(--bn-lcd-dim);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
@@ -155,7 +156,8 @@
 
 /* Turn log: numbered rows, newest first. A row is a receipt or a refusal. */
 .bn-log {display:grid;max-height:var(--bn-log-height,420px);overflow:auto;background:var(--panel);border-top:1px solid var(--rule)}
-.bn-log:empty::before {content:attr(data-empty);padding:18px 16px;color:var(--muted);font-size:13px}
+.bn-log:empty {display:none}
+.bn-panel[data-until-turn]:not(:has(.bn-log>li)) {display:none}
 .bn-log>li {
   display:grid;grid-template-columns:44px minmax(0,1fr) auto;gap:2px 10px;align-items:baseline;
   padding:9px 16px;border-top:1px solid var(--rule);font-size:13px;
@@ -172,7 +174,7 @@
 .bn-log>li[data-kind=refused]>strong {color:var(--negative)}
 .bn-log>li[data-kind=refused]>strong::before {content:"Refused · "}
 .bn-log>li[data-new] {animation:bn-enter .5s ease-out}
-@keyframes bn-enter {from {opacity:0;transform:translateY(-6px);background:var(--selected)}}
+@keyframes bn-enter {from {opacity:0;background:var(--selected)}}
 
 /* A refusal on its own: names the clause and where the rule comes from. */
 .bn-refusal {
@@ -188,27 +190,25 @@
 .bn-accept strong {color:var(--positive)}
 .bn-accept small {color:var(--muted);font-size:12px}
 
-/* What a page establishes: three fixed columns, always in the same place. */
-.bn-claims {
-  display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:0;margin-top:18px;
-  border:1px solid var(--control-border);border-radius:10px;background:var(--enamel);box-shadow:var(--rim);
-}
-.bn-claims>div {padding:13px 16px;display:grid;gap:5px;align-content:start;font-size:12.5px;line-height:1.5;color:var(--muted)}
-.bn-claims>div+div {border-left:1px solid var(--rule)}
+/* What a page establishes: a reference at its foot, closed until asked for. */
+.bn-claims {margin-top:18px;border:1px solid var(--control-border);border-radius:10px;background:var(--enamel);box-shadow:var(--rim)}
+.bn-claims>summary {padding:9px 16px;font-size:13px;font-weight:590;color:var(--ink);cursor:pointer}
+.bn-claims>div {display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));border-top:1px solid var(--rule)}
+.bn-claims>div>div {padding:13px 16px;display:grid;gap:5px;align-content:start;font-size:12.5px;line-height:1.5;color:var(--muted)}
+.bn-claims>div>div+div {border-left:1px solid var(--rule)}
 .bn-claims h3 {display:flex;align-items:center;gap:7px;color:var(--ink)}
 .bn-claims h3::before {content:"";width:8px;height:8px;border-radius:2px;background:var(--positive)}
-.bn-claims>div:nth-child(2) h3::before {background:var(--blue)}
-.bn-claims>div:nth-child(3) h3::before {background:var(--tangerine)}
+.bn-claims [data-kind=checked] h3::before {background:var(--blue)}
+.bn-claims [data-kind=trusted] h3::before {background:var(--tangerine)}
 .bn-claims ul {display:grid;gap:4px}
 .bn-claims a {font-weight:560}
 
 /* Deeper: a row of links to what lies behind an object. */
 .bn-deeper {display:flex;gap:8px;flex-wrap:wrap;margin-top:14px}
 .bn-deeper a {
-  display:grid;gap:1px;padding:8px 12px;border:1px solid var(--control-border);border-radius:8px;
-  background:var(--key-face);box-shadow:var(--rim);font-size:13px;font-weight:590;min-width:150px;flex:1 1 150px;max-width:260px;
+  padding:7px 12px;border:1px solid var(--control-border);border-radius:8px;
+  background:var(--key-face);box-shadow:var(--rim);font-size:13px;font-weight:590;
 }
-.bn-deeper a small {font-weight:400;color:var(--muted);font-size:11.5px}
 .bn-deeper a:hover {border-color:var(--blue);text-decoration:none}
 
 .bn-hex {font-family:var(--mono);font-size:12px;letter-spacing:-.02em}
@@ -216,8 +216,7 @@
 .bn-stack {display:grid;gap:16px;align-content:start;min-width:0}
 @media(max-width:900px) {
   .bn-split {grid-template-columns:minmax(0,1fr)}
-  .bn-claims {grid-template-columns:minmax(0,1fr)}
-  .bn-claims>div+div {border-left:0;border-top:1px solid var(--rule)}
+  .bn-claims>div>div+div {border-left:0;border-top:1px solid var(--rule)}
 }
 @media(max-width:560px) {
   .bn h1 {font-size:24px}

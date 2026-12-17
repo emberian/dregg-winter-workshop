@@ -71,7 +71,7 @@ export function mountDesk(root: HTMLElement): () => void {
   // The private send recorded on this deployment, when there is one, is verified on this device.
   const send = captured("transfer");
   checked.set("—", send ? "press Verify below" : "press Follow below", "wait");
-  const verifyLog = turnLog("Nothing checked yet. What is checked is bundled with this page; no network is used.", 12);
+  const verifyLog = turnLog(12);
   // A finality capture, checked by the Rust and Lean verifier in WebAssembly: the one bundled check without a send.
   const finality = busy(key("Follow 512 committee signatures to a payment", send ? undefined : "primary"), async () => {
     const started = performance.now();

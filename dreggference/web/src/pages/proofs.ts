@@ -125,7 +125,7 @@ export function mountProofs(root: HTMLElement, _path: string): () => void {
     fastest.set(ms + " ms", label);
   };
 
-  const log = turnLog("Nothing checked yet. Every proof above is bundled with this page; no network is used.", 40);
+  const log = turnLog(40);
   const cards = here.map(r => {
     if (!r.verify) return card(r, [], r.href ? [h("a", { href: r.href }, "Open →")] : []);
     const verdict = h("p", { class: "pf-verdict", "data-empty": "Not checked yet." });
@@ -172,10 +172,10 @@ export function mountProofs(root: HTMLElement, _path: string): () => void {
         "Recorded numbers: they come from the named test on the named machine; this page does not rerun them.",
         "The security estimate behind Everyday80, which rests on the published cost of the best known methods."]),
     deeper([
-      ["#image", "Walkthroughs", "Follow one proof byte by byte"],
-      ["#lab/zolean", "Reflective kernel", "Prove a statement in this browser"],
-      ["#lab/prover", "Browser prover benchmark", "Measure proving on this device"],
-      ["#protocol", "All recorded runs", "Payments, swaps, interchain, inference"],
+      ["#image", "Walkthroughs"],
+      ["#lab/zolean", "Reflective kernel"],
+      ["#lab/prover", "Browser prover benchmark"],
+      ["#protocol", "All recorded runs"],
     ])));
   return () => { life.abort(); root.replaceChildren(); };
 }

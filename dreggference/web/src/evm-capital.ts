@@ -59,10 +59,10 @@ function bench(view: HTMLElement) {
         "The cost runs were measured on a local Anvil node (Osaka rules, chain 31337) with synthetic funds, not on Sepolia.",
         "A membership match holds at the recorded root only; finality, ownership and unspent status need separate evidence."]),
     deeper([
-      ["#image/sepolia", "Walkthrough", "The Sepolia payment, call by call"],
-      ["#lab/vault", "Vault tool", "Check a note against the vault"],
-      ["#protocol/payments/salted-16", "16-wallet payment", "A recorded run"],
-      ["#protocol/recover", "Recovery cases", "When a payment stops halfway"],
+      ["#image/sepolia", "Walkthrough"],
+      ["#lab/vault", "Vault tool"],
+      ["#protocol/payments/salted-16", "16-wallet payment"],
+      ["#protocol/recover", "Recovery cases"],
     ]));
 }
 

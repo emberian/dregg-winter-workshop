@@ -39,7 +39,7 @@ export function mountAgent(root: HTMLElement, _path: string): () => void {
   const mark = badge("local");
   const lifecycle = plate("Lifecycle"), turns = plate("Turns taken"), epochPlate = plate("Epoch"),
     vaultPlate = plate("Vault"), escrow = plate("Mail escrow"), slot = plate("Lab slot");
-  const log = turnLog("No turns yet. Send it mail, or let it wake on its own.");
+  const log = turnLog();
   const epoch = meter("Epoch grant"), vault = meter("Vault");
   let state: JsonObject = {}, spec: JsonObject = {};
 
@@ -203,9 +203,9 @@ export function mountAgent(root: HTMLElement, _path: string): () => void {
        "The model is synthetic. The registered Bonsai 2B runs the same path only in a test that needs the weights file.",
        "The digest comparisons and signature checks are Rust; Lean decides which are required and in what order."]),
     deeper([
-      ["#grants", "Grants", "The epoch grant is an Authmesh grant: mint one yourself"],
-      ["#buy", "Inference", "The worker and receipts the agent's thought uses"],
-      ["#protocol/authority", "A recorded delegation", "Grant delivery, a spending limit and expiry"],
+      ["#grants", "Grants"],
+      ["#buy", "Inference"],
+      ["#protocol/authority", "A recorded delegation"],
     ]));
   root.replaceChildren(page);
 
