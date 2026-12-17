@@ -4,8 +4,8 @@ import PanZk.Zkvm.CycleLanes
 /-! # A journal head as a cycle program with a hash port
 
 State: a four-word head and a sequence number. A step publishes a four-word
-request. The new head is the one-block hash of the old head and the
-request, and the sequence number grows by one without wrapping.
+request. The new head is the first four words of the hash of the old
+head and the request, and the sequence number grows by one without wrapping.
 
 The hash is a port, not rows: `journalPort` names eight input words and
 four output words, and the Step key constrains them through one Keccak row
@@ -37,13 +37,13 @@ def journalPorts : Ports := ⟨[0, 1, 2, 3, 4], [10, 11, 12, 13, 14], [5, 6, 7, 
 /-- Appending request `x` to a journal at `head` with sequence number `n`. -/
 structure Appended (h : List Word → List Word) (s x t : List Word) : Prop where
   shape : s.length = 5 ∧ x.length = 4 ∧ t.length = 5
-  head : t.take 4 = h (s.take 4 ++ x)
+  head : t.take 4 = (h (s.take 4 ++ x)).take 4
   next : (t.getD 4 0).toNat = (s.getD 4 0).toNat + 1
 
 /-- **Every satisfying trace appends one request.** For any function `h`
     in place of the hash, the registered relation of `journalStep` with
-    `journalPort` relates `s`, `x` and `t` only if the new head is `h` of
-    the old head and the request and the sequence number grew by exactly
+    `journalPort` relates `s`, `x` and `t` only if the new head is the first four words of
+    `h` of the old head and the request and the sequence number grew by exactly
     one. -/
 theorem journal_sound (h : List Word → List Word) (s x t : List Word)
     (rel : Hashed.Relation h journalStep journalPorts [journalPort] s x t) :

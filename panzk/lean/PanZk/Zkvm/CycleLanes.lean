@@ -21,24 +21,24 @@ of `CycleSound`, and `Chain.executed` composes `n` such steps into `k * n`
 applications.
 
 A registration may also carry hash ports (`HashPort` of
-`dsig-sheetpan/src/transition.rs`): eight witness words whose one-block
-TurboSHAKE12 image is four other witness words. `Hashed.Relation` is the
-registered relation with those equations, for any function `h` in place of
-the hash, and `Hashed.relation_nil` shows it is `CycleSound.Relation` when
+`dsig-sheetpan/src/transition.rs`): output witness words that are the first
+words of the TurboSHAKE12 sponge of the input witness words, any number of
+each. `Hashed.Relation` is the registered relation with those equations,
+for any function `h` in place of the squeezed sponge state, and `Hashed.relation_nil` shows it is `CycleSound.Relation` when
 there are none.
 
 `CycleWork.step_sound` proves that every table satisfying the work
 template `work::step` installs (its word rows, links, Keccak instances and
 statement words) satisfies `Lanes.Step` between the child's pinned frame
-and the statement, with `h` one block of the sponge and `H` the block chain.
+and the statement, with `h` the sponge and `H` the block chain.
 -/
 namespace PanZk.Zkvm.CycleLanes
 open PanZk.Zkvm.CycleSound PanZk.Zkvm.CycleCounter
 open PanZk.Zkvm.WordCompile (WordCircuit)
 set_option autoImplicit false
 
-/-- A registered hash port: the words at `output` are the image of the
-    words at `input`. -/
+/-- A registered hash port: the words at `output` are the first words of
+    the image of the words at `input`. -/
 structure HashPort where
   input : List Nat
   output : List Nat
@@ -46,7 +46,7 @@ structure HashPort where
 /-- One trace satisfies a circuit, its fixed words and its hash ports. -/
 def Hashed (h : List Word → List Word) (c : WordCircuit) (p : Ports) (hs : List HashPort)
     (w : Nat → Word) : Prop :=
-  c.Sat w ∧ (∀ q ∈ p.fixed, w q.1 = q.2) ∧ ∀ q ∈ hs, q.output.map w = h (q.input.map w)
+  c.Sat w ∧ (∀ q ∈ p.fixed, w q.1 = q.2) ∧ ∀ q ∈ hs, q.output.map w = (h (q.input.map w)).take q.output.length
 
 /-- The relation a Step key registers for a program with hash ports. -/
 def Hashed.Relation (h : List Word → List Word) (c : WordCircuit) (p : Ports)

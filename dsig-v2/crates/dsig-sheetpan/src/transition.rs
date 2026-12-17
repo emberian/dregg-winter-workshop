@@ -47,16 +47,26 @@ pub struct TransitionCapacity {
     pub assertions: Capacity,
 }
 
-/// One always-active TurboSHAKE12 hash in each linked application lane.
-/// The registered indices select eight message words and four result words.
-/// Domain, final rate bit and zero capacity are constraints of the parent.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+/// A TurboSHAKE12 sponge in each application lane: the words at `output`
+/// are the first words squeezed after absorbing the words at `input`
+/// (`Dsig.Sheetpan.WorkSound.sponge`): Keccak-p[1600,12], a rate of
+/// seventeen words, the domain byte `0x1f` right after the input words,
+/// the final bit in word 16 of the last block, [`HashPort::blocks`]
+/// blocks, at most seventeen output words. A transition lane's ports
+/// (`Transition::with_hashes`) have eight input and four output words.
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct HashPort {
-    pub input: [usize; 8],
-    pub output: [usize; 4],
+    pub input: Vec<usize>,
+    pub output: Vec<usize>,
 }
 
 impl HashPort {
+    /// Keccak blocks: the input words and the domain byte after them.
+    pub fn blocks(&self) -> usize {
+        self.input.len() / 17 + 1
+    }
+
+    /// Rate words of one block of eight message words.
     pub(crate) fn padded(message: [u64; 8]) -> [u64; 25] {
         let mut state = [0; 25];
         state[..8].copy_from_slice(&message);
@@ -65,11 +75,36 @@ impl HashPort {
         state
     }
 
+    /// Each block's permutation input and output, absorbing the lane's
+    /// input words.
+    pub(crate) fn sponge(&self, lane: &[u64]) -> Vec<([u64; 25], [u64; 25])> {
+        let n = self.input.len();
+        let blocks = self.blocks();
+        let mut state = [0u64; 25];
+        let mut out = Vec::with_capacity(blocks);
+        for t in 0..blocks {
+            for i in 0..17 {
+                let g = 17 * t + i;
+                state[i] ^= if g < n { lane[self.input[g]] } else { 0 }
+                    ^ if g == n { 0x1f } else { 0 }
+                    ^ if t + 1 == blocks && i == 16 { 1 << 63 } else { 0 };
+            }
+            let input = state;
+            dsig_field::keccak::keccak_p(&mut state, 12);
+            out.push((input, state));
+        }
+        out
+    }
+
+    /// The words the sponge outputs.
+    pub(crate) fn digest(&self, lane: &[u64]) -> Vec<u64> {
+        let (_, last) = *self.sponge(lane).last().expect("a sponge has a block");
+        last[..self.output.len()].to_vec()
+    }
+
+    /// The one block of a transition lane's port.
     pub(crate) fn permutation(&self, lane: &[u64]) -> ([u64; 25], [u64; 25]) {
-        let state = Self::padded(self.input.map(|i| lane[i]));
-        let mut out = state;
-        dsig_field::keccak::keccak_p(&mut out, 12);
-        (state, out)
+        self.sponge(lane)[0]
     }
 }
 
@@ -198,10 +233,9 @@ impl Transition {
     ) -> Result<Self, StepError> {
         if hashes.len().saturating_mul(ports.lanes) > crate::circuit_layout::RECEIPT_PERMS
             || hashes.iter().any(|h| {
-                h.input
-                    .iter()
-                    .chain(&h.output)
-                    .any(|&i| i >= system.word_count)
+                h.input.len() != 8
+                    || h.output.len() != 4
+                    || h.input.iter().chain(&h.output).any(|&i| i >= system.word_count)
             })
         {
             return Err(StepError::BadStatement(
@@ -416,7 +450,7 @@ impl Transition {
                 ));
             }
             for h in &self.vk.application_hashes {
-                if h.permutation(lane).1[..4] != h.output.map(|i| lane[i]) {
+                if h.digest(lane).iter().ne(h.output.iter().map(|&i| &lane[i])) {
                     return Err(StepError::BadStatement("incorrect application hash"));
                 }
             }

@@ -74,8 +74,8 @@ impl Builder {
         let d = hash(inputs.map(|i| self.words[i]));
         let output = d.map(|v| self.input(v));
         self.hashes.push(HashPort {
-            input: inputs,
-            output,
+            input: inputs.to_vec(),
+            output: output.to_vec(),
         });
         output
     }
