@@ -575,6 +575,38 @@ impl Layout {
         out
     }
 
+    /// What [`Self::terms`] reads of the layout, as the parameters of the Lean closing step
+    /// (`PanZk.Zkvm.TransparentClosing`): `0` when no axis is cut; otherwise `1`, the number of
+    /// segments, and per segment `vars`, `offset >> vars`, its parts (per part the number of axes
+    /// and each axis's `vars`) and its pieces (per piece its part, `vars`, `offset >> vars` in the
+    /// committed table, and per axis of the part its cover: `0 free offset` for a block,
+    /// `1 live` for a repeat).
+    pub fn tiling_shape(&self) -> Vec<u64> {
+        if !self.is_tiled() {
+            return vec![0];
+        }
+        let mut out = vec![1, self.segments.len() as u64];
+        for (s, seg) in self.segments.iter().enumerate() {
+            out.extend([seg.vars as u64, seg.offset_bits >> seg.vars, self.parts[s].len() as u64]);
+            for axes in &self.parts[s] {
+                out.push(axes.len() as u64);
+                out.extend(axes.iter().map(|a| a.vars as u64));
+            }
+            let pieces = &self.pieces[self.piece_range[s].clone()];
+            out.push(pieces.len() as u64);
+            for p in pieces {
+                out.extend([p.part as u64, p.vars as u64, p.offset >> p.vars]);
+                for c in &p.covers {
+                    match *c {
+                        Cover::Block { free, offset } => out.extend([0, free as u64, offset as u64]),
+                        Cover::Repeat { live } => out.extend([1, live as u64]),
+                    }
+                }
+            }
+        }
+        out
+    }
+
     /// The terms of the claim `P~(z) = v` on the committed table (`z` a logical table point):
     /// `P~(z) = sum_k coef_k W~(z_k)`. With no axis cut, the claim itself.
     pub fn terms(&self, z: &[BinExt]) -> Vec<Term> {
