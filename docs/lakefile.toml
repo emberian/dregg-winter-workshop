@@ -74,7 +74,7 @@ roots = [
   "MeterRecovery", "MinimalRecovery", "ObservationBatch", "OrderRecovery", "ParticipantRecovery",
   "PreparedExit", "PrivateRender", "Provenance", "QuantizerRelation", "ReadProjection",
   "RecursiveContinuity", "ResumedSettlement", "SheetpanDag", "ShortReceipt",
-  "TransitionPacking", "TransitionSheetpan", "«p3-salted-simulation»"
+  "TransitionPacking", "TransitionSheetpan"
 ]
 
 [[lean_lib]]
