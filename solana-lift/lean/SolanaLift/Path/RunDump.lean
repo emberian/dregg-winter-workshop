@@ -467,7 +467,7 @@ partial def replay (image : LoadedElf) (prog : VerifiedProgram) (d : Run) (acc :
 def program (d : Run) : Except String (LoadedElf × VerifiedProgram) := do
   let image ← match parseElf d.elf with
     | .ok i => pure i
-    | .error _ => throw s!"run {d.index}: ELF relocation failed"
+    | .error e => throw s!"run {d.index}: ELF relocation failed: {reprStr e}"
   -- the runtime's stack has gaps only for sBPF v0 without `virtual_address_space_adjustments`
   let cfg := { AgaveConfig.forElf image with
     enableStackFrameGaps := image.version.stackFrameGaps && !d.vasAdjust }
