@@ -12,7 +12,7 @@ const FOLDS: usize = FINAL + 32 * 24;
 const POINTS: usize = FOLDS + (N0 + N1 + N2) * 24;
 const TOTAL: usize = POINTS + (13 * N0 + 9 * N1 + 5 * N2) * 8;
 
-// Native polynomial-basis Cantor vectors from p3_fold.cantor_basis().
+// Native polynomial-basis Cantor vectors of Plonky3 0d80373 binary-field.
 // W_j(domain(i)) = domain(i >> j). Use one lookup per six bits.
 const CANTOR: [u64; 24] = [
     1,

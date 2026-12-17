@@ -1,6 +1,6 @@
 # One binary trace for a direct Pool5 payment
 
-The [host test](../../dreggference/scripts/p3_payment_shape.py) fits the depth-16 wallet's hash rounds, ordinary word products and remaining witness words into **1,824 of 2,048 rows**. This suggests testing one Boolean trace with Plonky3's GF64 commitment and GF192 challenges. The proof would be made by the wallet with its private witness. A relay holding only a completed JSP2 packet cannot make it.
+The host test fits the depth-16 wallet's hash rounds, ordinary word products and remaining witness words into **1,824 of 2,048 rows**. This suggests testing one Boolean trace with Plonky3's GF64 commitment and GF192 challenges. The proof would be made by the wallet with its private witness. A relay holding only a completed JSP2 packet cannot make it.
 
 Three deterministic Rust witnesses passed the host equations. They cover an ETH transfer, partial token withdrawal and token withdrawal with a dummy input. The check compares every sixth round with the native trace. It exercises the proposed equations directly in Python. There is no Plonky3 payment proof, ZK guarantee, EVM verifier or new key here.
 

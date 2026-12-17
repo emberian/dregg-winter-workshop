@@ -149,7 +149,7 @@ private def process (count offset start output columns : Nat) (small : Bool) : E
   .callFn (P3Wide.fns.size + if small then 1 else 2)]
 
 -- Plonky3 Cantor vectors in the wire polynomial basis, as derived by
--- p3_fold.cantor_basis from the six tower generators. Only the first
+-- Plonky3 0d80373 from the six tower generators. Only the first
 -- 13 + rate vectors occur. W_j(domain(i)) = domain(i >> j), since
 -- x²+x sends each vector to its predecessor (and sends 1 to zero).
 private def cantor : Array Nat := #[
