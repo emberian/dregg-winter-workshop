@@ -126,7 +126,17 @@ pub fn pack(archive: &[u8], compact: bool, history: bool) -> Check<Vec<u8>> {
 /// Only the receiver selects its deployment policy and optional local ELF.
 /// All original blob digests are checked after reattaching the ELF.
 pub fn restore(packet: &[u8], pins: &Value, approved: Option<&[u8]>) -> Check<Value> {
-    let mut doc = decode(packet)?;
+    restore_decoded(decode(packet)?, pins, approved)
+}
+
+/// Also used by the browser after splitting the full archive into the two
+/// bank openings and independent EVM comparison records. Avoid compressing
+/// and inflating the same multi-megabyte bodies a second time.
+pub(crate) fn restore_decoded(
+    mut doc: Value,
+    pins: &Value,
+    approved: Option<&[u8]>,
+) -> Check<Value> {
     let key = references(&doc)?;
     let mut blobs = doc["blobs"].take();
     if let Some(elf) = approved {

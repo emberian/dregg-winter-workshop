@@ -7,15 +7,22 @@
 //! [crate::delta]. The genesis-only loader profile uses Some(zero key).
 //! A reported ELF digest is never a substitute for opening both accounts.
 
+mod browser;
+pub use browser::browser;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod local;
+#[cfg(not(target_arch = "wasm32"))]
 pub use local::local_anchor;
 
 use crate::delta::{self, fixed, sysvar as address, Image, Opened};
 use crate::footer;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::path::Path;
-use std::process::{Command, Stdio};
+#[cfg(not(target_arch = "wasm32"))]
+use std::{
+    path::Path,
+    process::{Command, Stdio},
+};
 
 type Key = [u8; 32];
 type Check<T> = Result<T, String>;
@@ -69,7 +76,41 @@ fn slot(w: &Value) -> Check<u64> {
 /// Returns the authenticated bank hash, last tick and producer nanoseconds.
 /// The block-local, optional bank/last labels on proof manifests are
 /// cross-checks. Neither selects the endpoint.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn certified_headers(cert: &Path, anchor: &Value, w: &Value) -> Check<(Key, Key, u64)> {
+    checked_headers(anchor, w, |vote| {
+        let status = Command::new(cert)
+            .arg(hex::encode(vote.key))
+            .arg(vote.stake.to_string())
+            .arg(vote.version.to_string())
+            .arg(vote.target.to_string())
+            .arg(hex::encode(vote.block))
+            .arg(hex::encode(vote.signature))
+            .arg(SOLE_RANK)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .status()
+            .map_err(|error| format!("launch frozen-cert: {error}"))?;
+        check(status.success(), "fast certificate")
+    })
+}
+
+const SOLE_RANK: &str = "00010001";
+
+struct FastVote {
+    key: [u8; 48],
+    stake: u64,
+    version: u16,
+    target: u64,
+    block: Key,
+    signature: [u8; 96],
+}
+
+fn checked_headers(
+    anchor: &Value,
+    w: &Value,
+    verify: impl FnOnce(&FastVote) -> Check<()>,
+) -> Check<(Key, Key, u64)> {
     for field in ["genesis", "program", "elf", "version"] {
         check(anchor[field] == w[field], "deployment")?;
     }
@@ -84,21 +125,15 @@ pub fn certified_headers(cert: &Path, anchor: &Value, w: &Value) -> Check<(Key, 
     let block = fixed::<32>(&w["block"])?;
     let sig = fixed::<96>(&w["signature"])?;
     // Only one enrolled rank. Do not let the sender supply a stake table.
-    const SOLE_RANK: &str = "00010001";
     check(w["bitmap"] == SOLE_RANK, "fast certificate")?;
-    let status = Command::new(cert)
-        .arg(hex::encode(key))
-        .arg(stake.to_string())
-        .arg(version.to_string())
-        .arg(target.to_string())
-        .arg(hex::encode(block))
-        .arg(hex::encode(sig))
-        .arg(SOLE_RANK)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .status()
-        .map_err(|error| format!("launch frozen-cert: {error}"))?;
-    check(status.success(), "fast certificate")?;
+    verify(&FastVote {
+        key,
+        stake,
+        version,
+        target,
+        block,
+        signature: sig,
+    })?;
     let header = footer::open(target, version, block, &w["footer"])?;
     check(header.parent_slot == target - 1, "nonconsecutive parent")?;
     for (field, expected) in [("bank", header.bank), ("last", header.last)] {
@@ -111,6 +146,7 @@ pub fn certified_headers(cert: &Path, anchor: &Value, w: &Value) -> Check<(Key, 
 
 /// Authenticate the complete delta and execution clock. Deployment, order
 /// and party checks are separate. See [observe_credits] for the full path.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn authenticate(cert: &Path, anchor: &Value, w: &Value) -> Check<Opened> {
     let (bank, last, nanos) = certified_headers(cert, anchor, w)?;
     check(
@@ -214,6 +250,7 @@ fn project(
 /// Run7 comparison control, with externally replayed deployment history.
 /// The caller selects the type of transition, even when the marker bytes
 /// happen to be identical. The reported record must match the computed one.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn accept(
     cert: &Path,
     anchor: &Value,
@@ -249,6 +286,7 @@ fn credits(
 
 /// One certificate, complete opening and deployment for an ordered batch.
 /// Refuse the entire batch on a mismatch. No sender-selected expected result.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn observe_credits(
     cert: &Path,
     anchor: &Value,
@@ -292,6 +330,7 @@ pub fn lookup(image: &Image, current: u64, wanted: u64) -> Check<Key> {
 /// Recover Run10's ordered credit and two expiries from the slot-12
 /// certificate alone. The older packet still needs every account change
 /// and the last tick, whose value is bound by its reconstructed bank hash.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn recover(cert: &Path, pins: &Value, packet: &Value) -> Check<Vec<Record>> {
     let anchor = &pins["anchor"];
     let p = &pins["policy"];
