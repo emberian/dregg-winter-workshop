@@ -87,7 +87,14 @@ fn main() {
     let tree = projected
         && matches!(
             action.as_str(),
-            "tree" | "tree-check" | "tree-detached" | "tree-reject"
+            "tree"
+                | "tree-check"
+                | "tree-detached"
+                | "tree-reject"
+                | "matrix"
+                | "matrix-check"
+                | "matrix-detached"
+                | "matrix-reject"
         );
     if index > 0 {
         assert!(matches!(
@@ -352,8 +359,14 @@ fn payment_tree(
     role: &str,
 ) {
     use TreeNode::{Join, Leaf, Read};
-    let issue = matches!(role, "tree" | "tree-detached");
-    let detached = matches!(role, "tree-detached" | "tree-reject");
+    let issue = matches!(
+        role,
+        "tree" | "tree-detached" | "matrix" | "matrix-detached"
+    );
+    let detached = matches!(
+        role,
+        "tree-detached" | "tree-reject" | "matrix-detached" | "matrix-reject"
+    );
     let genesis = journal.frontiers().unwrap().0;
     let first = key.extend(genesis, &requests[..LANES]).unwrap();
     if !issue {
@@ -411,6 +424,90 @@ fn payment_tree(
     assert_eq!(tree.tip(), points[2 * count].commitment());
     assert_eq!(tree.steps(), (2 * count * LANES) as u64);
     let setup = start.elapsed();
+    if role.starts_with("matrix") {
+        let t = Instant::now();
+        let links = tree.fold_links().unwrap();
+        println!(
+            "{role} tree setup={setup:?} matrix setup={:?} groups={:?} overhead={}",
+            t.elapsed(),
+            links.groups(),
+            links.overhead()
+        );
+        let t = Instant::now();
+        if issue {
+            let original = fs::read("parent").unwrap();
+            let candidate = links.prove(&original).unwrap();
+            assert_eq!(&candidate[links.overhead()..], original);
+            println!(
+                "matrix packet {} bytes from {} in {:?}",
+                candidate.len(),
+                original.len(),
+                t.elapsed()
+            );
+            fs::write("matrix", candidate).unwrap();
+        } else {
+            let bytes = fs::read("matrix").unwrap();
+            let result = links.verify(&bytes);
+            if detached {
+                let e = result.unwrap_err();
+                assert!(matches!(e, dsig_sheetpan::StepError::Verifier(_)));
+                println!("refused detached folded tree {e:?}");
+                return;
+            }
+            result.unwrap();
+            println!("folded decision {:?}", t.elapsed());
+            let start = Instant::now();
+            tree.verify(&bytes[links.overhead()..]).unwrap();
+            println!("direct decision {:?}", start.elapsed());
+            // Alternate the first reader. Hold the tree, inputs and
+            // registered key fixed for a like-for-like warm comparison.
+            let mut samples = [Vec::new(), Vec::new()];
+            for i in 0..8 {
+                for route in [i % 2, 1 - i % 2] {
+                    let now = Instant::now();
+                    if route == 0 {
+                        tree.verify(&bytes[links.overhead()..]).unwrap();
+                    } else {
+                        links.verify(&bytes).unwrap();
+                    }
+                    samples[route].push(now.elapsed().as_secs_f64() * 1000.0);
+                }
+            }
+            for (name, mut row) in ["direct", "folded"].into_iter().zip(samples) {
+                row.sort_by(f64::total_cmp);
+                println!(
+                    "{name} n=8 min={:.2} median={:.2} max={:.2} ms",
+                    row[0],
+                    (row[3] + row[4]) / 2.0,
+                    row[7]
+                );
+            }
+            assert!(links.overhead() > 88);
+            let mut bad = bytes.clone();
+            for offset in [
+                0,
+                8,
+                links.overhead() - 41,
+                links.overhead() - 1,
+                links.overhead() + 8,
+                bytes.len() - 1,
+            ] {
+                bad[offset] ^= 1;
+                assert!(links.verify(&bad).is_err(), "changed word at {offset}");
+                bad[offset] ^= 1;
+            }
+            bad[8..88].rotate_left(40);
+            assert!(links.verify(&bad).is_err());
+            assert!(links.verify(&bytes[..bytes.len() - 1]).is_err());
+            assert!(tree.verify(&bytes).is_err());
+            let changed = ProofTree::register(&leaves, &plan[..plan.len() - 1]).unwrap();
+            assert!(changed.fold_links().unwrap().verify(&bytes).is_err());
+            println!(
+                "matrix scalar, order, rounds, root, query, source, truncation and topology refused"
+            );
+        }
+        return;
+    }
     if issue {
         let packets: Vec<_> = (0..count)
             .map(|i| fs::read(format!("leaf-{i}")).unwrap())

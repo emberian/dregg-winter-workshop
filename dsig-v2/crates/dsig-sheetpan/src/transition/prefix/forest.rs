@@ -180,13 +180,40 @@ impl<'g, 'a> ProofTree<'g, 'a> {
         Ok(w.finish())
     }
 
+    /// Register a different transport for the same tree. Each group
+    /// of equal wiring matrices is checked at one sumcheck endpoint.
+    pub fn fold_links(&self) -> Result<FoldedLinks<'_, 'g, 'a>, StepError> {
+        let plan =
+            super::matrix::Plan::new(self.branches.iter().flat_map(|b| b.cycle.link_sources()))
+                .map_err(StepError::Verifier)?;
+        Ok(FoldedLinks { tree: self, plan })
+    }
+
     pub fn verify(&self, packet: &[u8]) -> Result<(), StepError> {
+        self.decide(packet, None)
+    }
+
+    fn decide(&self, packet: &[u8], mut links: Option<&[BinExt]>) -> Result<(), StepError> {
         let mut r = Reader::new(packet);
         r.tag(TAG).ok_or(StepError::Codec)?;
-        let mut public = vec![];
+        let mut public = Vec::with_capacity(self.branches.len());
         for branch in &self.branches {
             let coords = r.exts(branch.cycle.query_count()).ok_or(StepError::Codec)?;
-            public.push(branch.cycle.values(&branch.outputs, &coords)?);
+            let values = match links {
+                Some(all) => {
+                    let n = branch.cycle.depth();
+                    let (group, rest) = all.split_at_checked(n).ok_or(StepError::Codec)?;
+                    links = Some(rest);
+                    branch
+                        .cycle
+                        .folded_values(&branch.outputs, &coords, group)?
+                }
+                None => branch.cycle.values(&branch.outputs, &coords)?,
+            };
+            public.push(values);
+        }
+        if links.is_some_and(|s| !s.is_empty()) {
+            return Err(StepError::Codec);
         }
         let views: Vec<_> = self
             .branches
@@ -195,5 +222,65 @@ impl<'g, 'a> ProofTree<'g, 'a> {
             .map(|(b, p)| (b.cycle.key(), p.as_slice()))
             .collect();
         forest_co::verify(&views, &self.statement, r.rest()).map_err(StepError::Verifier)
+    }
+}
+
+/// Carries the same public coordinates and forest proof, plus a
+/// separately decided sumcheck over each repeated link matrix.
+pub struct FoldedLinks<'t, 'g, 'a> {
+    tree: &'t ProofTree<'g, 'a>,
+    plan: super::matrix::Plan<'t>,
+}
+const LINK_TAG: &[u8; 4] = b"SFM1";
+
+impl FoldedLinks<'_, '_, '_> {
+    /// Matrix dimension and live occurrences, in canonical ID order.
+    pub fn groups(&self) -> Vec<(usize, usize)> {
+        self.plan.summary()
+    }
+    pub fn overhead(&self) -> usize {
+        8 + self.plan.bytes()
+    }
+
+    fn coords(&self, source: &[u8]) -> Result<Vec<BinExt>, StepError> {
+        let mut r = Reader::new(source);
+        r.tag(TAG).ok_or(StepError::Codec)?;
+        let n = self
+            .tree
+            .branches
+            .iter()
+            .map(|b| b.cycle.query_count())
+            .sum();
+        let coords = r.exts(n).ok_or(StepError::Codec)?;
+        r.tag(b"SFF1").ok_or(StepError::Codec)?;
+        Ok(coords)
+    }
+
+    /// Anyone holding the receipt can issue this alternative encoding.
+    /// Issuance neither needs a witness archive nor decides the receipt.
+    pub fn prove(&self, source: &[u8]) -> Result<Vec<u8>, StepError> {
+        let coords = self.coords(source)?;
+        let advice = self
+            .plan
+            .issue(&self.tree.statement, source, &coords)
+            .map_err(StepError::Prover)?;
+        let mut w = Writer::new();
+        w.tag(LINK_TAG);
+        w.part(&advice);
+        w.part(source);
+        Ok(w.finish())
+    }
+
+    pub fn verify(&self, packet: &[u8]) -> Result<(), StepError> {
+        let mut r = Reader::new(packet);
+        r.tag(LINK_TAG).ok_or(StepError::Codec)?;
+        let advice = r.part(self.plan.bytes()).ok_or(StepError::Codec)?;
+        let source = r.rest();
+        let coords = self.coords(source)?;
+        let links = self
+            .plan
+            .decide(&self.tree.statement, source, &coords, advice)
+            .map_err(StepError::Verifier)?;
+        self.tree.decide(source, Some(&links))
     }
 }

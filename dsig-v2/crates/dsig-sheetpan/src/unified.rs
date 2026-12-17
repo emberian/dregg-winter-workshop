@@ -194,6 +194,52 @@ impl UnifiedStepSpec {
         self.max_word_outer_vars().max(self.max_be_outer_vars())
     }
 
+    /// Evaluation of the fixed copy and XOR incidence matrix. Excludes
+    /// the low-bit equality factor, dynamic pins and outer link scale.
+    pub(crate) fn link_weight(
+        &self, layout:&Layout, eq_tr:&[BinExt], tau_l:&[BinExt], tau_p:&[BinExt],
+        beta_t:BinExt, rho_hi:&[BinExt],
+    )->BinExt {
+        let eq_tp = eq_table(tau_p);
+        let mut w_link = BinExt::ZERO;
+        let mut fixed = FixedQuery::new(rho_hi, &eq_tp);
+        let lane_zero = eq_at_index(tau_l, 0);
+
+        for (ri, r) in self.link_ranges.iter().enumerate() {
+            let er = eq_tr[ri];
+            if er == BinExt::ZERO || r.count == 0 {
+                continue;
+            }
+            let s_start = layout.word_range(r.src_seg).start + r.src_word_base;
+            let d_start = layout.word_range(r.dst_seg).start + r.dst_word_base;
+            if r.count == 1 && rho_hi.len() <= 26 {
+                w_link ^= (er * lane_zero) * fixed.sum(s_start, d_start, &r.word_pairs);
+                continue;
+            }
+            for (pi, &(sw, dw)) in r.word_pairs.iter().enumerate() {
+                let s_w = eval_strided_word_sum(tau_l, rho_hi, s_start + sw, r.src_stride_log, r.count);
+                let d_w = eval_strided_word_sum(tau_l, rho_hi, d_start + dw, r.dst_stride_log, r.count);
+                w_link ^= (er * eq_tp[pi]) * (s_w ^ d_w);
+            }
+        }
+        for (ti, r) in self.link_triples.iter().enumerate() {
+            let et = beta_t * eq_tr[ti];
+            if et == BinExt::ZERO || r.count == 0 {
+                continue;
+            }
+            let a_start = layout.word_range(r.a_seg).start + r.a_word_base;
+            let b_start = layout.word_range(r.b_seg).start + r.b_word_base;
+            let c_start = layout.word_range(r.c_seg).start + r.c_word_base;
+            for (pi, &(aw, bw, cw)) in r.word_triples.iter().enumerate() {
+                let aw_s = eval_strided_word_sum(tau_l, rho_hi, a_start + aw, r.a_stride_log, r.count);
+                let bw_s = eval_strided_word_sum(tau_l, rho_hi, b_start + bw, r.b_stride_log, r.count);
+                let cw_s = eval_strided_word_sum(tau_l, rho_hi, c_start + cw, r.c_stride_log, r.count);
+                w_link ^= (et * eq_tp[pi]) * (aw_s ^ bw_s ^ cw_s);
+            }
+        }
+        w_link
+    }
+
     pub fn link_dims(&self) -> (usize, usize, usize) {
         let max_r = self
             .link_ranges
@@ -1249,7 +1295,7 @@ impl<'a> UnifiedStepCo<'a> {
             _ => return Err(UnifiedError::Shape),
         };
 
-        self.linear_query(layout, Some(proof), 0, r_outer, bshout_ob, rf_ob, fft_ob, &mut |n| t.challenge_exts(n))
+        self.linear_query(layout, Some(proof), 0, r_outer, bshout_ob, rf_ob, fft_ob, None, &mut |n| t.challenge_exts(n))
     }
 
     /// Separate the public linear query from the transcript interpreter.
@@ -1266,6 +1312,9 @@ impl<'a> UnifiedStepCo<'a> {
         bshout_ob: Option<crate::bshout::BinExtShoutObligation>,
         rf_ob: Option<crate::ring_frob_gkr::RingFrobGkrObligation>,
         fft_ob: Option<crate::fft_gkr::Radix4FftGkrObligation>,
+        // Only the registered, separately decided matrix fold supplies
+        // this value. All direct readers evaluate the full expression.
+        static_link: Option<BinExt>,
         draw: &mut dyn FnMut(usize) -> Vec<BinExt>,
     ) -> Result<(BinExt, impl FnOnce(&[BinExt]) -> BinExt + use<'a, 'b>), UnifiedError> {
         let k_w = self.spec.word_regions.len();
@@ -1461,43 +1510,9 @@ impl<'a> UnifiedStepCo<'a> {
                 let rho_lo = &rho[..BIT_VARS];
                 let rho_hi = &rho[BIT_VARS..];
                 let eq_lo = eq_eval(&tau_b, rho_lo);
-                let eq_tp = eq_table(&tau_p);
-                let mut w_link = BinExt::ZERO;
-                let mut fixed = FixedQuery::new(rho_hi, &eq_tp);
-                let lane_zero = eq_at_index(&tau_l, 0);
-
-                for (ri, r) in self.spec.link_ranges.iter().enumerate() {
-                    let er = eq_tr[ri];
-                    if er == BinExt::ZERO || r.count == 0 {
-                        continue;
-                    }
-                    let s_start = layout.word_range(r.src_seg).start + r.src_word_base;
-                    let d_start = layout.word_range(r.dst_seg).start + r.dst_word_base;
-                    if r.count == 1 && rho_hi.len() <= 26 {
-                        w_link ^= (er * lane_zero) * fixed.sum(s_start, d_start, &r.word_pairs);
-                        continue;
-                    }
-                    for (pi, &(sw, dw)) in r.word_pairs.iter().enumerate() {
-                        let s_w = eval_strided_word_sum(&tau_l, rho_hi, s_start + sw, r.src_stride_log, r.count);
-                        let d_w = eval_strided_word_sum(&tau_l, rho_hi, d_start + dw, r.dst_stride_log, r.count);
-                        w_link ^= (er * eq_tp[pi]) * (s_w ^ d_w);
-                    }
-                }
-                for (ti, r) in self.spec.link_triples.iter().enumerate() {
-                    let et = beta_t * eq_tr[ti];
-                    if et == BinExt::ZERO || r.count == 0 {
-                        continue;
-                    }
-                    let a_start = layout.word_range(r.a_seg).start + r.a_word_base;
-                    let b_start = layout.word_range(r.b_seg).start + r.b_word_base;
-                    let c_start = layout.word_range(r.c_seg).start + r.c_word_base;
-                    for (pi, &(aw, bw, cw)) in r.word_triples.iter().enumerate() {
-                        let aw_s = eval_strided_word_sum(&tau_l, rho_hi, a_start + aw, r.a_stride_log, r.count);
-                        let bw_s = eval_strided_word_sum(&tau_l, rho_hi, b_start + bw, r.b_stride_log, r.count);
-                        let cw_s = eval_strided_word_sum(&tau_l, rho_hi, c_start + cw, r.c_stride_log, r.count);
-                        w_link ^= (et * eq_tp[pi]) * (aw_s ^ bw_s ^ cw_s);
-                    }
-                }
+                let w_link = static_link.unwrap_or_else(|| {
+                    self.spec.link_weight(layout, &eq_tr, &tau_l, &tau_p, beta_t, rho_hi)
+                });
                 let mut w_dyn = BinExt::ZERO;
                 for (fi, &wp) in self.spec.dynamic_positions.iter().enumerate() {
                     w_dyn ^= eq_tr[fi] * eq_at_index(rho_hi, wp);

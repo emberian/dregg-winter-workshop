@@ -12,6 +12,10 @@ coordinates. Those coordinates accumulate. Each depth has its own
 registration. These facts prevent a depth-independent size or work claim.
 The tree parent is terminal. It is not itself an input to the unary wrapper.
 
+[The registered link experiment](matrix-accumulator.md) now folds
+the static copy and XOR checks in these same receipts. The full depth
+audit found twelve different matrix IDs.
+
 ## Ordered dependencies
 
 The receiver describes a topological list of [nodes](../../dsig-v2/crates/dsig-sheetpan/src/transition/prefix/forest.rs).
