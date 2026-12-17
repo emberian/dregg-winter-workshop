@@ -10,10 +10,13 @@ import Dreggference.Evm.P3NativeRegular
 import Dreggference.Evm.P3NativeOrdinary
 import Dreggference.Evm.P3NativeAir
 
-/-! Link the rate-8 DWWP3S03 atomic delivery programs on chain 31337.
-The first eleven programs use CREATE nonces 0–10. The bootstrap at nonce
-11 deploys the vault at its own nonce 1. Its initialization arguments come
-from the deployment planner, so emit the bare vault program here.
+/-! Link the rate-8 DWWP3S03 delivery programs for one deployer.
+The first eleven programs use CREATE nonces `first` to `first + 10`. The
+bootstrap at the next nonce deploys the vault at its own nonce 1. Its
+initialization arguments come from the deployment planner, so emit the bare
+vault program here. `link` is the atomic local schedule on chain 31337 from
+Anvil's first account at nonce 0. `linkSepolia` is the published Sepolia
+schedule: deployer `0xcffa…5500` from nonce 4 with the Sepolia router.
 -/
 namespace Dreggference.Evm.P3LocalLink
 set_option autoImplicit false
@@ -24,7 +27,8 @@ private def create (sender nonce : Nat) : Nat :=
   let tag := if nonce = 0 then 0x80 else nonce
   (keccak256Word ([0xd6, 0x94] ++ natToBytesBE 20 sender ++ [UInt8.ofNat tag])).toNat % (2^160)
 
-private def addr := create 0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266
+private def anvil := 0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266
+private def sepoliaDeployer := 0xcffa81f7541bb9c92eea5074bbb858bbc0fc5500
 private def vk := 0xa949cc51fc1c0e76ccf0689afffb378e29235c07e49bd3fe7c80e4d1b6028d45
 
 -- P3LocalLink.tape is the public data returned by the S03 ordinary book
@@ -43,7 +47,9 @@ private def ordinary : P3NativeOrdinary.Plan := {
   matrixAt := 5242
 }
 
-def link (tape : ByteArray) : Except String (List (String × EvmProg)) := do
+def linkAt (deployer first : Nat) (router : NativePayment.Links → EvmProg) (tape : ByteArray) :
+    Except String (List (String × EvmProg)) := do
+  let addr := fun i => create deployer (first + i)
   if tape.size != ordinary.size || (keccak256Word tape.data.toList).toNat != ordinary.digest then
     throw "unexpected S03 ordinary wiring tape"
   let mut words := #[]
@@ -64,14 +70,18 @@ def link (tape : ByteArray) : Except String (List (String × EvmProg)) := do
     ("book", P3NativeOrdinary.book tape.size words.toList),
     ("ordinary", P3NativeOrdinary.prog (addr 7) ordinary),
     ("air", P3NativeAir.profile true vk (addr 6) (addr 8) 0),
-    ("router", NativePayment.atomicDelivery ⟨pool, addr 9, addr 5, vk⟩),
+    ("router", router ⟨pool, addr 9, addr 5, vk⟩),
     ("vault", NativePayment.paymentVault)]
 
-def emit (args : List String) : IO Unit := do
+def link := linkAt anvil 0 NativePayment.atomicDelivery
+
+def linkSepolia := linkAt sepoliaDeployer 4 NativePayment.sepoliaDelivery
+
+def emit (args : List String) (linker := link) : IO Unit := do
   let [output, tape] := args | throw (IO.userError "expected output-dir P3LocalLink.tape")
   let dir := System.FilePath.mk output
   if ← dir.pathExists then throw (IO.userError "choose a fresh output directory")
-  let linked ← IO.ofExcept (link (← IO.FS.readBinFile tape))
+  let linked ← IO.ofExcept (linker (← IO.FS.readBinFile tape))
   IO.FS.createDirAll (dir.parent.getD ".")
   IO.FS.createDir dir
   for (name, prog) in linked do

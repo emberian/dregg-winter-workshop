@@ -6,6 +6,9 @@ import Dreggference.Evm.ExitP
 def main : List String → IO Unit
   | ["s03", out] =>
     Dreggference.Evm.P3LocalLink.emit [out, "Dreggference/Evm/P3LocalLink.tape"]
+  | ["s03-sepolia", out] =>
+    Dreggference.Evm.P3LocalLink.emit [out, "Dreggference/Evm/P3LocalLink.tape"]
+      Dreggference.Evm.P3LocalLink.linkSepolia
   | ["exit", plan, out, graph] =>
     Dreggference.Evm.ExitP.emit [plan, out, graph]
-  | _ => throw (IO.userError "expected s03 DIR or exit PLAN DIR GRAPH")
+  | _ => throw (IO.userError "expected s03 DIR, s03-sepolia DIR or exit PLAN DIR GRAPH")
