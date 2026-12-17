@@ -301,7 +301,9 @@ def OT.build (st : Nat → Raw) (lf : Nat → Node) : OT → Node
   | .leaf i => lf i
   | .hole h => .stub (st h)
   | .ext p c => .ext p (c.build st lf)
-  | .br kids => .branch ((List.range 16).map fun j => ((kids.build st lf).lookup j).getD .empty)
+  | .br kids =>
+    let ns := kids.build st lf
+    .branch ((List.range 16).map fun j => (ns.lookup j).getD .empty)
 def OKids.build (st : Nat → Raw) (lf : Nat → Node) : OKids → List (Nat × Node)
   | .nil => []
   | .cons j t rest => (j, t.build st lf) :: rest.build st lf
