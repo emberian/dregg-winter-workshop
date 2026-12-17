@@ -32,6 +32,7 @@ pub mod operator_keys;
 pub mod paid_service;
 pub mod paychannel;
 pub mod pool5_events;
+pub mod program_upgrade;
 pub mod preflight;
 pub mod protocol_lab;
 pub mod receipt_pq;
