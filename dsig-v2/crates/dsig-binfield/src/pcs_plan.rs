@@ -298,7 +298,7 @@ mod tests {
     /// formula uses.
     #[test]
     fn opened_counts_match_merkle_open_and_their_expectation() {
-        let p = BinPcsParams::new_with_schedule(24, 3, vec![5, 3], 10, BinTarget::Classical128, 0).unwrap();
+        let p = BinPcsParams::new_with_schedule(24, 3, vec![5, 3], 10, BinTarget::Everyday80, 0).unwrap();
         let bits = p.stage_leaf_bits();
         let mut rng = SplitMix64::new(77);
         let trials = 400;

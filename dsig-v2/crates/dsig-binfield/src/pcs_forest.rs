@@ -666,9 +666,9 @@ mod tests {
     fn tables_open_together_and_each_part_is_checked() {
         let mut rng = SplitMix64::new(0xF0_4E57);
         for (params, counts) in [
-            (BinPcsParams::new_with_schedule(19, 2, vec![4, 2], 7, BinTarget::Classical128, 0).unwrap(), vec![1usize, 2]),
-            (BinPcsParams::new_with_schedule(16, 3, vec![2, 2], 6, BinTarget::Classical128, 8).unwrap(), vec![2, 1, 3, 1]),
-            (BinPcsParams::new_with_schedule(16, 1, vec![4], 6, BinTarget::Classical128, 0).unwrap(), vec![1, 1]),
+            (BinPcsParams::new_with_schedule(19, 2, vec![4, 2], 7, BinTarget::Everyday80, 0).unwrap(), vec![1usize, 2]),
+            (BinPcsParams::new_with_schedule(16, 3, vec![2, 2], 6, BinTarget::Everyday80, 8).unwrap(), vec![2, 1, 3, 1]),
+            (BinPcsParams::new_with_schedule(16, 1, vec![4], 6, BinTarget::Everyday80, 0).unwrap(), vec![1, 1]),
         ] {
             let tables: Vec<Table> = counts.iter().map(|&c| table(&params, &mut rng, c)).collect();
             let claims: Vec<Vec<(Vec<BinExt>, BinExt)>> = tables.iter().map(|t| t.claims.clone()).collect();
@@ -713,7 +713,7 @@ mod tests {
     #[test]
     fn a_claim_is_on_the_table_under_its_own_root() {
         let mut rng = SplitMix64::new(0x0BAD_C1A1);
-        let params = BinPcsParams::new_with_schedule(19, 2, vec![4, 2], 7, BinTarget::Classical128, 0).unwrap();
+        let params = BinPcsParams::new_with_schedule(19, 2, vec![4, 2], 7, BinTarget::Everyday80, 0).unwrap();
         let a = table(&params, &mut rng, 1);
         let mut b = table(&params, &mut rng, 1);
         // Claim on `b` the value `a` has at `b`'s point, and prove with `a`'s polynomial twice.
