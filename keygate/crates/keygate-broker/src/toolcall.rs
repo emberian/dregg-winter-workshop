@@ -43,7 +43,10 @@ use dregg_authmesh::{
     SignedDischarge,
 };
 use dregg_mldsa44::MLDSA44_PK_LEN;
-use dregg_toolcall::{CallAuth, CallRecord, Capability, Clause, Episode, Filled, HoleView, Outcome, SlotFill, ToolPlan, call_clause, presentation_action, render, witnessed_context};
+use dregg_toolcall::{
+    CallAuth, CallRecord, Capability, Clause, Episode, Filled, HoleView, Outcome, RunLengths, SlotFill, ToolPlan, call_clause, presentation_action,
+    render, witnessed_context,
+};
 use keygate_core::audit::AuditEvent;
 use keygate_core::proto::{Code, Refusal};
 
@@ -84,6 +87,16 @@ pub struct Witnessed {
     /// credential included, so it never leaves the broker. It is the witness of the call's
     /// certificate (`PanZk.WitnessedCall`), which the broker proves.
     pub sealed: Vec<u8>,
+}
+
+/// What the broker keeps of a witnessed call to prove its certificate from: the session's receipt
+/// with both traffic secrets disclosed (it opens the credential, so it never leaves the broker) and
+/// the request's run lengths, which with the capability and the slot views fix the request's
+/// layout blocks (`dregg_toolcall::layout_blocks`).
+#[derive(Clone)]
+pub struct Sealed {
+    pub receipt: Vec<u8>,
+    pub lengths: RunLengths,
 }
 
 /// Makes one request to a server with a notary witnessing it, the statement carrying `context`.
@@ -136,8 +149,8 @@ pub struct ToolDesk {
     tools: BTreeMap<[u8; 32], ToolRow>,
     meters: Mutex<BTreeMap<[u8; 32], u64>>,
     journal: Mutex<Vec<CallRecord>>,
-    /// Each witnessed call's fully disclosed receipt, by record digest: the prover's witness.
-    sealed: Mutex<BTreeMap<[u8; 32], Vec<u8>>>,
+    /// What the prover keeps of each witnessed call, by record digest.
+    sealed: Mutex<BTreeMap<[u8; 32], Sealed>>,
     /// The one-shot discharge keys admitted calls used.
     consumed: Mutex<ConsumedDischarges>,
     witness: Box<dyn Witness>,
@@ -175,9 +188,9 @@ impl ToolDesk {
         Ok(digest)
     }
 
-    /// The fully disclosed receipt of the witnessed call whose record has digest `record`: the
-    /// witness the broker proves the call's certificate from. It opens the credential.
-    pub fn sealed_receipt(&self, record: &[u8; 32]) -> Option<Vec<u8>> {
+    /// What the broker keeps of the witnessed call whose record has digest `record`: the witness
+    /// it proves the call's certificate from. Its receipt opens the credential.
+    pub fn sealed(&self, record: &[u8; 32]) -> Option<Sealed> {
         self.sealed.lock().unwrap_or_else(|p| p.into_inner()).get(record).cloned()
     }
 
@@ -368,13 +381,14 @@ impl ToolDesk {
                 return Err(Refusal::new(Code::UpstreamFailed, why));
             }
         };
+        let lengths = filled.lengths.clone();
         drop(filled);
         let record = CallRecord {
             auth,
             outcome: Outcome::Witnessed { statement: witnessed.statement.clone(), run, index, prev },
         };
         let record = self.finish(record, Some(&witnessed.statement));
-        self.sealed.lock().unwrap_or_else(|p| p.into_inner()).insert(record.digest(), witnessed.sealed);
+        self.sealed.lock().unwrap_or_else(|p| p.into_inner()).insert(record.digest(), Sealed { receipt: witnessed.sealed, lengths });
         Ok(Ok(ToolAnswer { record, receipt: Some(witnessed.receipt), response: Some(witnessed.response) }))
     }
 
