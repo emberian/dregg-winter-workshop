@@ -503,17 +503,9 @@ pub unsafe extern "C" fn dw_pool5_keys(ptr: *const u8, len: usize) -> i32 {
         f.finish()?;
         Ok(pack(&[
             &pool5_spend_vk_digest(mode),
-            &JoinSplitTarget::Host.vk_digest(mode),
             &JoinSplitTarget::Solana.vk_digest(mode),
         ]))
     })
-}
-
-/// # Safety
-/// `ptr..ptr+len` must be readable linear memory.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn dw_prove_joinsplit(ptr: *const u8, len: usize) -> i32 {
-    prove_joinsplit(unsafe { request(ptr, len) }, JoinSplitTarget::Host)
 }
 
 /// # Safety

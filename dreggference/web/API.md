@@ -16,7 +16,6 @@ The daemon must remain on Solana Devnet, enable CORS for the app origin, and ret
   "pool5_pda": "base58",
   "pool_id": "64 hex digits",
   "direct_joinsplit_vk_digest": "64 hex digits",
-  "spine_joinsplit_vk_digest": "64 hex digits",
   "coreceipt_funding_vk_digest": "64 hex digits",
   "atomic_swap_available": true,
   "atomic_swap_change": "DRGJSM03",
@@ -29,7 +28,6 @@ The daemon must remain on Solana Devnet, enable CORS for the app origin, and ret
   "pool_scope": "64 hex digits",
   "pool_depth": 12,
   "leaf_count": 0,
-  "spine_tree": { "pool_root": "64 hex digits", "leaf_count": 0 },
   "current_slot": "0",
   "clean_assoc_root": "64 hex digits",
   "bad_gap_root": "64 hex digits",
@@ -40,8 +38,11 @@ The daemon must remain on Solana Devnet, enable CORS for the app origin, and ret
     "seat_pins": ["64 hex digits"],
     "seat_pins_digest": "64 hex digits"
   },
-  "fiat_escrows": { "total": 0, "pending": 0 },
-  "cross_layer_spent_l1_nullifiers": 0
+  "fiat_committee": {
+    "threshold": 2,
+    "seat_keys": "64 hex digits",
+    "seats": [{ "seat": "64 hex digits", "jorts": "80 hex digits", "height": 10 }]
+  }
 }
 ```
 
@@ -82,21 +83,11 @@ Returns bounded public pool state pages (`limit` clamped to `1..=2048`, plus `pa
     "0": [{ "position": 0, "siblings": ["64 hex digits", "64 hex digits", "64 hex digits"] }]
   },
   "spent_nullifiers": ["64 hex digits"],
-  "association_witnesses": [],
-  "spine_tree": {
-    "pool_root": "64 hex digits",
-    "leaf_count": 0,
-    "clean_assoc_root": "64 hex digits",
-    "bad_gap_root": "64 hex digits",
-    "paths": {},
-    "association_witnesses": [],
-    "drgdisc3_pairs": [],
-    "drgdisc2_memos": ["base64 envelope"]
-  }
+  "association_witnesses": []
 }
 ```
 
-The top-level `pool_root`, `leaf_count`, `paths`, `association_witnesses`, and `drgdisc2_memos` describe the `DRGPOOL5` tree and match the on-chain `Pool5State` leaf for leaf. Outputs of `layerless_spine` settlements never enter `DRGPOOL5`; they live in a separate spine tree whose indices start at 0, served under `spine_tree`. A note discovered from a `spine_tree.drgdisc2_memos` envelope is opened with `spine_tree.paths` and proven against `spine_tree.pool_root`, and its Proof-of-Innocence uses `spine_tree.clean_assoc_root` / `spine_tree.bad_gap_root` and `spine_tree.association_witnesses`.
+`pool_root`, `leaf_count`, `paths`, `association_witnesses`, and `drgdisc2_memos` describe the `DRGPOOL5` tree and match the on-chain `Pool5State` leaf for leaf.
 
 The relay serves ordered JoinSplit output pairs under
 `drgdisc3_pairs` in each tree. The entry belongs to the page containing
@@ -131,7 +122,7 @@ Here the pair’s `cm_out0` and `cm_out1` correspond to funding outputs
 An inclusion path establishes membership relative to the supplied root.
 Authenticating the root and the append transaction independently requires
 a trusted source of settlement state. The devnet wallet relies on the
-daemon's view. A spine record is local to that ordering domain.
+daemon's view.
 
 A path may alternatively be one packed base64 value (`97 × depth` bytes). Each association witness contains:
 
@@ -256,9 +247,8 @@ The current browser route is `Spend → FlashBegin → Swap → FlashSettle`. Re
 ## `POST /v1/relay/joinsplit`
 
 A [v3 frame](../crates/dreggference-wire/src/pool5_discovery.rs) is
-`DRGJSM03 || tree:u8 || slot:u8 || DRGDISC2 envelope`. Tree 0 is
-`pool5_l1` for `direct_l1`. Tree 1 is `layerless_spine` for
-`layerless_spine`. Slots are 0 and 1 in that order. Each frame is 2,136
+`DRGJSM03 || tree:u8 || slot:u8 || DRGDISC2 envelope`. The relay's
+JoinSplits use tree 0 (`pool5_l1`). Slots are 0 and 1 in that order. Each frame is 2,136
 bytes, including a 2,126-byte envelope. Use the two complete decoded
 frames in `pool5_joinsplit_memo_hash` and in the JoinSplit proof.
 A later append
@@ -320,11 +310,10 @@ relayer, both amounts and the memo hash, so a different payout account
 fails the receipt check on chain. The relay creates either token account
 if it is missing. The browser seals both outputs to itself (a zero note
 and the change) and reads the payout back from a public Devnet RPC.
-`layerless_spine` refuses a nonzero `public_withdraw_amount` with HTTP
-400: the relay ledger has no payout. The settled transaction is listed in
+The settled transaction is listed in
 `recent_txs` as `withdraw_direct_l1`.
 
-Before a `direct_l1` settlement, a swap funding spend, a swap's proceeds and a
+Before a JoinSplit settlement, a swap funding spend, a swap's proceeds and a
 faucet deposit, the relay publishes the encrypted frames on chain (opcodes
 122 and 123): the program checks them against `memo_hash` and logs
 `["DRGMEMO1", memo_hash, count || (len || frame)*]` in the pool's history.
@@ -335,14 +324,11 @@ notes from them with no relay.
 
 The WIBE `sweep_and_graduate` action uses this same ordered pair and
 memo hash in the claim body, an SBF-form proof, the bound `recipient`
-and `output_tree` set to `pool5_l1`: it settles with opcode 103 like a
-`direct_l1` send. Its recipient directory and escrow checks also apply.
+and it settles with opcode 103 like a send. Its recipient directory and escrow checks also apply.
 
 Each association proof has `depth`, `profile: "Qrom128"`, `statement`, `proof_bytes`, `proof_encoding: "base64"`, and `locally_verified: true`. Its statement includes `pool_scope`, `bus_schema`, `poi_link_commit`, `clean_assoc_root`, `bad_gap_root`, and `mode`.
 
-The daemon must verify both proofs and their two JoinSplit bus links, the memo hash, relayer binding, roots, nullifiers, and tier. The sender specifies the destination tree and binds the two ordered outputs. The relay assigns the real positions after inclusion. `settlement_mode` selects the destination. `direct_l1` appends to `pool5_l1` on chain; `layerless_spine` appends to the relay ledger's `layerless_spine` tree with no transaction (the response has `tx_signature: null` and `settled_on_chain: false`). `layerless_spine` spends only spine-tree notes and refuses `DRGPOOL5` inputs with HTTP 400; `direct_l1` spends only `DRGPOOL5` notes. The optional `input_tree` (`pool5_l1` or `layerless_spine`) declares which; it must hold `pool_root`, and it is required when both trees share `pool_root` (two empty trees).
-
-Nullifiers are exclusive across layers. `DRGPOOL5` records the nullifiers of every `direct_l1` spend as on-chain markers. The relay ledger records spine-tree spends, and the `DRGPOOL5` nullifiers that a fiat escrow funding spent there (cross-layer spends, refused on every route with `409`); `DRGPOOL5` cannot see those, so they exist only in `ledger.json`. The relay sends no `ZkSpineVault` instruction.
+The daemon must verify both proofs and their two JoinSplit bus links, the memo hash, relayer binding, roots, nullifiers, and tier. The sender binds the two ordered outputs; the relay assigns the real positions after inclusion. Every JoinSplit settles on chain with opcode 103 and spends only `DRGPOOL5` notes, whose nullifiers the program records as markers. The relay sends no `ZkSpineVault` instruction.
 
 Response:
 
@@ -350,8 +336,6 @@ Response:
 {
   "tx_signature": "base58 signature",
   "poi_verified": true,
-  "settlement_mode": "layerless_spine",
-  "output_tree": "layerless_spine",
   "out0_leaf_index": "0",
   "out1_leaf_index": "1",
   "output_tree_root": "64 hex digits",
@@ -359,14 +343,12 @@ Response:
 }
 ```
 
-`output_tree` is `pool5_l1` for `direct_l1`.
-
 Save the request's `memo_hash` before sending. If confirmation succeeds
 but the relay cannot verify placement (HTTP 502) or commit its mirror
 (HTTP 500), the error includes `tx_signature`, `tx_status: "confirmed"`
 and `mirror_status: "reconciliation_required"`. It omits output positions
 and the root. Confirmation here is the relay's report at Solana's
-confirmed commitment. The spine tip can still be challenged.
+confirmed commitment.
 
 A confirmation timeout with a known signature returns HTTP 502 with
 `tx_signature` and `tx_status: "unknown"`. Even a lost response can
@@ -435,9 +417,13 @@ The old registration and tick submission endpoints have been removed. Existing r
 
 Authenticated operator sanctions route (`Authorization: Bearer <admin_token>`) that inserts `deposit_leaf_idx` into `BadDepositGapTree` and persists across restarts.
 
-## `POST /v1/fiat/escrow` & `GET /v1/receipt/<pickup_token>`
+## Fiat escrows (`POST /v1/fiat/escrow`, `POST /v1/fiat/reclaim`) & `GET /v1/receipt/<pickup_token>`
 
-- `POST /v1/fiat/escrow` locks a maker's funded shielded fiat/Web2 HTTPS `CoReceipt` escrow. The body carries `asset`, `terms_bytes`, `fill_secret`, `escrow_salt`, `expected_server_id`, `request_prefix` (the bank call's request line prefix, e.g. `GET /v1/transfers/`), `expected_status`, `expected_reference`, `expected_recipient_iban_hash`, `expected_currency`, `min_amount_cents`, `min_timestamp`, `max_timestamp`, and `funding_joinsplit`: a `/v1/relay/joinsplit` body (mandatory `Qrom128` PoI, no discovery frames or predicted placement, zero memo hash) whose `cm_out0` is the escrow note `terms.initial_note(fill_secret, escrow_salt)`, with `public_withdraw_amount = 0`, `relayer_fee = 0` and no `recipient`. The escrow is backed by the notes that JoinSplit spends. A request carrying `seat_pins` is refused: settlement is a `pqtlsn` receipt of the payer's bank confirmation (onion route `3`, body `{escrow_id, receipt_b64, recipient_descriptor_b64}`), checked only under the daemon's pinned seats (`/v1/status` `pqtlsn_seats`); the response's JSON `status`, `reference`, `recipient_iban_hash`, `currency` and `amount_cents` must meet the escrow's terms. The response is read from the receipt's disclosed `SATS_0`, which the witnessed-call proof will replace. Neither the escrow note, its change, nor the USDC proceeds of its `pqtlsn` settlement are inserted into `DRGPOOL5`; all live in the spine tree (`escrow_tree` / `output_tree` are `"layerless_spine"`, and the proceeds memo is served under `spine_tree.drgdisc2_memos`). Escrows persist in `ledger.json` across restarts.
+A fiat escrow is decided on chain by opcode 124 ([`dreggference_wire::fiat_escrow`](../crates/dreggference-wire/src/fiat_escrow.rs)); the relay pays the fees, operates the devnet notary seats and keeps no escrow state.
+
+- `POST /v1/fiat/escrow`: `{spec_b64, funding_joinsplit}`. `spec_b64` is a `FiatEscrowSpec` (CoReceipt terms, fill key, salt, the statement's server, template and time window, `payment_terms`, and the committee of `/v1/status` `fiat_committee`). `funding_joinsplit` is a `/v1/relay/joinsplit` body (with `association` and `recipient`, no discovery frames) whose `cm_out0` is the escrow note and whose `memo_hash` is the spec's digest, with no public outflow. The relay records the spec (`OPEN`) and settles the JoinSplit with `BIND` in its transaction; the response names the escrow account, its leaf index and nullifier. From then on no CoReceipt arm can spend the escrow note.
+- Settlement is onion route `3`: `{escrow, receipt_b64, payment, proceeds_owner_root, proceeds_salt, recipient_descriptor_b64}`. `payment` is the escrow's `PqtlsnFiatPaymentSpec` (`request_prefix`, `expected_status`, `expected_reference`, `expected_recipient_iban_hash`, `expected_currency`, `min_amount_cents`), whose digest the spec pins. The statement's `context` must be `fiat_context(escrow_cm, mint, amount, template, proceeds_cm)` for the proceeds note `standard(mint, amount, proceeds_owner_root, proceeds_salt)`. As the seats' operator, the relay checks the receipt under the pinned seats and `config.json` `fiat_trust_anchors_der_b64` and its JSON against `payment`, posts the statement, endorses for each seat whose ML-DSA-87 signature checks, and releases; the program decides each step. The proceeds note is a `DRGPOOL5` leaf with a published delivery memo.
+- `POST /v1/fiat/reclaim`: `{escrow}`. After `terms.expiry_slot`, an escrow no seat endorsed returns its refund note to the maker.
 - `GET /v1/receipt/<pickup_token>` retrieves deferred large onion responses that exceed the hard `2048 B` `AffineSurbEnvelope` cell width.
 
 ## `POST /v1/onion/submit`

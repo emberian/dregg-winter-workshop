@@ -14,13 +14,11 @@ export const deployment = {
   relayer_pubkey: "07".repeat(32),
   pool_depth: 12, atomic_swap_available: true, atomic_swap_change: "DRGJSM03",
   direct_joinsplit_vk_digest: "17bde09e12a441d03a1390acadcbd5f75397de3ad0b0f03f771ffcfc17c6d43d",
-  spine_joinsplit_vk_digest: "9b3a8de7eaf10b8dd71c1790a040da2935712602535762f096e913f9eafa26be",
   coreceipt_funding_vk_digest: "6ed8efa2c150572787070485e484a5801a73d473502b6bebf3b0d6386d8b82d1",
 };
 export const d2 = {
   ...deployment, pool_depth: 2,
   direct_joinsplit_vk_digest: "00465a46fd1c4e91f98436a1c65988b56dddb45c5c7fa3c4e72a5d0e1790a306",
-  spine_joinsplit_vk_digest: "00465a46fd1c4e91f98436a1c65988b56dddb45c5c7fa3c4e72a5d0e1790a306",
   coreceipt_funding_vk_digest: "16ef711d96a7561662220497b9da612ce7bdf4e8476d42019430c2727f4d720a",
 };
 
@@ -159,7 +157,6 @@ export async function fixture(server) {
     if (path === "/v1/relay/joinsplit") {
       const proof=body.joinsplit;
       const stmt=proof.statement;
-      assert.equal(body.settlement_mode,"direct_l1");
       assert.equal(body.recipient,status.relayer_pubkey);
       assert.equal(body.public_withdraw_amount,"0");
       assert.equal(proof.vk_digest,status.direct_joinsplit_vk_digest);
@@ -179,7 +176,7 @@ export async function fixture(server) {
       commitments.push(bytes(stmt.cm_out0),bytes(stmt.cm_out1));
       pairs.push({first_leaf_index:String(first),cm_out0:stmt.cm_out0,cm_out1:stmt.cm_out1,memo_hash:body.memo_hash,memos:body.drgdisc3_memos});
       spent.push(stmt.nf0,stmt.nf1);
-      return {tx_signature,poi_verified:true,settlement_mode:body.settlement_mode,output_tree:"pool5_l1",
+      return {tx_signature,poi_verified:true,
         out0_leaf_index:String(first),out1_leaf_index:String(first+1),output_tree_root:snapshot().pool_root,
         public_withdraw_amount:body.public_withdraw_amount};
     }

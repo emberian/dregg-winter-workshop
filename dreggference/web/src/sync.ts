@@ -5,13 +5,6 @@ import type { DiscoveredNote, PoiWitnessInput, QuadPathStep, VaultWasm, WalletDe
 
 export type AssetKey = "wsol" | "usdc" | "dregg";
 
-/**
- * Which note tree a leaf lives in. `pool5_l1` is the on-chain `DRGPOOL5` tree; `layerless_spine` holds
- * what the relay settles in its own ledger (fiat escrows and proceeds, and spine JoinSplits of
- * those notes). Leaf indices restart at 0 in each tree.
- */
-export type LeafTree = "pool5_l1" | "layerless_spine";
-
 export interface AssetInfo {
   key: AssetKey;
   symbol: string;
@@ -28,7 +21,6 @@ export interface NetworkInfo {
   poolScope: Uint8Array | undefined;
   poolDepth: number;
   leafCount: number;
-  spineLeafCount: number;
   currentSlot?: bigint;
   cleanAssociationRoot: Uint8Array | undefined;
   badGapRoot: Uint8Array | undefined;
@@ -64,8 +56,6 @@ export interface SyncInfo extends TreeSync {
   poolDepth: number | undefined;
   poiDepth: number;
   spentNullifiers: Set<string>;
-  /** The daemon's `spine_tree` section; absent from daemons that predate it. */
-  spine: TreeSync | undefined;
 }
 
 function optionalBytes32(value: unknown, ...keys: string[]): Uint8Array | undefined {
@@ -112,7 +102,6 @@ export function readNetworkStatus(raw: JsonObject): NetworkInfo {
     poolRoot: optionalBytes32(raw, "current_pool_root", "pool_root"),
     poolScope: optionalBytes32(raw, "pool_scope", "pool5_scope"),
     leafCount: safeCount(raw, "leaf_count", "leaves") ?? 0,
-    spineLeafCount: safeCount(objectValue(raw, "spine_tree"), "leaf_count") ?? 0,
     ...(slot && /^\d+$/.test(slot) ? { currentSlot: BigInt(slot) } : {}),
     cleanAssociationRoot: optionalBytes32(raw, "clean_assoc_root"),
     badGapRoot: optionalBytes32(raw, "bad_gap_root"),
@@ -246,17 +235,12 @@ function readTree(raw: JsonObject): TreeSync {
 export function readSync(raw: JsonObject): SyncInfo {
   const poiDepth = safeCount(raw, "poi_depth", "association_depth") ?? 2;
   if (![2, 6, 12].includes(poiDepth)) throw new Error("Daemon returned an unsupported association-tree depth.");
-  const spineRaw = objectValue(raw, "spine_tree");
-  if (spineRaw !== undefined && (typeof spineRaw !== "object" || spineRaw === null || Array.isArray(spineRaw))) {
-    throw new Error("Daemon sync spine_tree must be an object.");
-  }
   return {
     ...readTree(raw),
     poolScope: optionalBytes32(raw, "pool_scope", "pool5_scope"),
     poolDepth: safeCount(raw, "pool_depth", "pool5_depth"),
     poiDepth,
     spentNullifiers: readSpent(raw),
-    spine: spineRaw === undefined ? undefined : readTree(spineRaw as JsonObject),
   };
 }
 
@@ -292,16 +276,13 @@ async function collectPages(
     if ((safeCount(raw, "page_after") ?? 0) !== cursor) throw changed();
     if (all) {
       if (id(page.poolScope) !== id(all.poolScope) || page.poolDepth !== all.poolDepth ||
-          page.poiDepth !== all.poiDepth ||
-          Boolean(page.spine) !== Boolean(all.spine)) throw changed();
+          page.poiDepth !== all.poiDepth) throw changed();
       checkTree(all, page);
-      if (all.spine && page.spine) checkTree(all.spine, page.spine);
     }
     await consume?.(page, cursor);
     if (!all) all = page;
     else {
       merge(all, page);
-      if (all.spine && page.spine) merge(all.spine, page.spine);
       for (const nf of page.spentNullifiers) all.spentNullifiers.add(nf);
     }
     if (!objectBoolean(raw, "has_more")) {
@@ -317,32 +298,32 @@ async function collectPages(
   return all;
 }
 
-/** Bind both outputs and the destination tree before their actual placement is known. */
+/** Bind both outputs before their actual placement is known. */
 export async function sealTransfer(
   vault: VaultWasm, scope: Uint8Array, recipients: [WalletDescriptor, WalletDescriptor],
-  outputs: [Uint8Array, Uint8Array], tree: LeafTree,
+  outputs: [Uint8Array, Uint8Array],
 ) {
-  const memos = await vault.sealJoinSplitPair(scope, recipients, outputs, tree);
-  return { memos, relayFields: { output_tree: tree, drgdisc3_memos: memos.map(bytesToBase64) } };
+  const memos = await vault.sealJoinSplitPair(scope, recipients, outputs);
+  return { memos, relayFields: { drgdisc3_memos: memos.map(bytesToBase64) } };
 }
 
-export type SendPlacement = { tree: LeafTree; firstIndex: bigint; swapHint?: boolean };
-export type OwnedNote = DiscoveredNote & { tree: LeafTree; pairHash: string | null };
+export type SendPlacement = { firstIndex: bigint; swapHint?: boolean };
+export type OwnedNote = DiscoveredNote & { pairHash: string | null };
 
 /** Only record pairs whose change slot we opened. A legacy envelope at
  * the same index must never count as evidence for a paired delivery. */
-export async function scanTree(vault: VaultWasm, scope: Uint8Array, tree: LeafTree, depth: number, sync: TreeSync,
+export async function scanTree(vault: VaultWasm, scope: Uint8Array, depth: number, sync: TreeSync,
                                returns?: Map<string, SendPlacement>) {
-  const found: OwnedNote[] = (await vault.scan(scope, sync.envelopes)).map(note => ({ ...note, tree, pairHash: null }));
+  const found: OwnedNote[] = (await vault.scan(scope, sync.envelopes)).map(note => ({ ...note, pairHash: null }));
   for (const pair of sync.placements) {
     if (!sync.poolRoot) throw new Error("JoinSplit discovery requires the tree root.");
-    const opened = await vault.scanJoinSplitMemos(scope, tree, sync.poolRoot, depth, pair);
+    const opened = await vault.scanJoinSplitMemos(scope, sync.poolRoot, depth, pair);
     const pairHash = bytesToHex(pair.memoHash);
     if (returns && opened.some(note => note.memoIndex === 1)) {
       // A wrong display hint must never suppress a match by exact hash.
-      returns.set(pairHash, { tree, firstIndex: pair.firstIndex, ...(pair.atomicSwap && { swapHint: true }) });
+      returns.set(pairHash, { firstIndex: pair.firstIndex, ...(pair.atomicSwap && { swapHint: true }) });
     }
-    for (const note of opened) found.push({ ...note, tree, pairHash });
+    for (const note of opened) found.push({ ...note, pairHash });
   }
   return found;
 }
@@ -354,9 +335,7 @@ export async function scanSyncPages(
   defaults: Pick<NetworkInfo, "poolScope" | "poolDepth">,
 ) {
   const found: Awaited<ReturnType<typeof scanTree>> = [];
-  const discovered: Record<LeafTree, Map<string, number>> = {
-    pool5_l1: new Map(), layerless_spine: new Map(),
-  };
+  const discovered = new Map<string, number>();
   const ownedNullifiers = new Set<string>();
   const sendPlacements = new Map<string, SendPlacement>();
   let envelopeCount = 0;
@@ -364,11 +343,11 @@ export async function scanSyncPages(
   let replayBefore = 0;
 
   function prune(page: SyncInfo, cursor: number, replay: boolean) {
-    function retain(tree: LeafTree, data: TreeSync) {
+    function retain(data: TreeSync) {
       // On replay only recover witnesses for notes discovered *after* this
       // page. Never replace the paths already checked with a paired memo.
       const keep = (key: string) => {
-        const first = discovered[tree].get(key);
+        const first = discovered.get(key);
         return first !== undefined && (!replay || first > cursor);
       };
       for (const key of data.paths.keys()) if (!keep(key)) data.paths.delete(key);
@@ -379,8 +358,7 @@ export async function scanSyncPages(
       data.envelopes = [];
       data.placements = [];
     }
-    retain("pool5_l1", page);
-    if (page.spine) retain("layerless_spine", page.spine);
+    retain(page);
     for (const nf of page.spentNullifiers) if (!ownedNullifiers.has(nf)) page.spentNullifiers.delete(nf);
   }
 
@@ -388,20 +366,19 @@ export async function scanSyncPages(
     const scope = page.poolScope ?? defaults.poolScope;
     if (!scope) throw new Error("The daemon must provide pool_scope.");
     const depth = page.poolDepth ?? defaults.poolDepth;
-    const consume = async (tree: LeafTree, data: TreeSync) => {
+    const consume = async (data: TreeSync) => {
       // Use public feed shape only. Even an empty wallet requests the same
       // prefix and never asks the daemon for a particular owned leaf.
       if (data.envelopes.length || (sawSpent && data.placements.length)) replayBefore = cursor;
       envelopeCount += data.envelopes.length + 2 * data.placements.length;
-      for (const note of await scanTree(vault, scope, tree, depth, data, sendPlacements)) {
+      for (const note of await scanTree(vault, scope, depth, data, sendPlacements)) {
         const key = String(note.leafIndex);
-        if (!discovered[tree].has(key)) discovered[tree].set(key, cursor);
+        if (!discovered.has(key)) discovered.set(key, cursor);
         ownedNullifiers.add(bytesToHex(note.nullifier));
         found.push(note);
       }
     };
-    await consume("pool5_l1", page);
-    if (page.spine) await consume("layerless_spine", page.spine);
+    await consume(page);
     sawSpent ||= page.spentNullifiers.size > 0;
     prune(page, cursor, false);
   });
@@ -414,13 +391,12 @@ export async function scanSyncPages(
   // Paired deliveries already verified both paths inside the vault.
   for (const note of found) {
     if (note.pairHash || note.amount === 0n || note.appTag.some(Boolean)) continue;
-    const tree = note.tree === "pool5_l1" ? sync : sync.spine;
-    const path = tree?.paths.get(String(note.leafIndex));
+    const path = sync.paths.get(String(note.leafIndex));
     const scope = sync.poolScope ?? defaults.poolScope;
-    if (!scope || !path || !tree?.poolRoot || tree.leafCount === undefined || note.leafIndex >= BigInt(tree.leafCount)) {
+    if (!scope || !path || !sync.poolRoot || sync.leafCount === undefined || note.leafIndex >= BigInt(sync.leafCount)) {
       throw new Error("A deposit is missing its position in this snapshot.");
     }
-    await vault.openDeposit(scope, tree.poolRoot, sync.poolDepth ?? defaults.poolDepth, note.leafIndex, note.preimage, path);
+    await vault.openDeposit(scope, sync.poolRoot, sync.poolDepth ?? defaults.poolDepth, note.leafIndex, note.preimage, path);
   }
   return { sync, found, envelopeCount, sendPlacements };
 }

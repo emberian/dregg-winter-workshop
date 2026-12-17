@@ -310,12 +310,12 @@ try {
     throw new Error("Swap requested but relay registration unavailable.");
   }
   if (relay) {
-    relay.status.direct_joinsplit_vk_digest = relay.status.spine_joinsplit_vk_digest;
+    relay.status.direct_joinsplit_vk_digest = "00".repeat(32);
     delete relay.status.atomic_swap_change;
     await alice.cold();
     await alice.open();
     assert.equal(await alice.page.isEnabled("#settlement-direct"),false);
-    assert.equal(await alice.page.isEnabled("#settlement-layerless"),true);
+    assert.equal(await alice.page.isEnabled("#send-submit"),false);
     assert.equal(await alice.page.isEnabled("#swap-submit"),false);
   }
   if (bank) await bank.finish();

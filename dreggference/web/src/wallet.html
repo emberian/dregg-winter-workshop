@@ -78,11 +78,6 @@
           </tr>
         </tbody>
       </table>
-      <div id="spine-holdings" class="panel-row" hidden>
-        <div><strong>Layerless Spine</strong><p id="spine-amounts"></p>
-          <small>These notes exist only in the relay’s own ledger, not on chain. You can send them within that ledger. Only Pool5 notes can be withdrawn to a Solana wallet.</small>
-        </div>
-      </div>
       <div id="balance-lock" class="panel-row">
         <svg class="icon" aria-hidden="true"><use href="#wallet-lock-icon"/></svg>
         Unlock to scan for your notes.
@@ -261,8 +256,7 @@
             <fieldset class="settlement-options">
               <legend>Settlement route</legend>
               <label><input id="settlement-direct" type="radio" name="settlement" value="direct_l1" checked><span>Solana Devnet<small id="direct-route-status">Checking Pool5 registration…</small></span></label>
-              <label><input id="settlement-layerless" type="radio" name="settlement" value="layerless_spine"><span>Relay ledger (Layerless Spine)<small id="spine-route-status">Checking the Spine key…</small></span></label>
-              <small>On Solana Devnet the program checks your proof. On the relay ledger only the relay checks it and records the new notes; the chain sees nothing.</small>
+              <small>The program checks your proof and records both new notes on Solana Devnet.</small>
             </fieldset>
             <label id="pair-option" hidden>
               <span><input type="checkbox" id="pair-proof" autocomplete="off"> Use one paired proof for this send</span>
@@ -286,7 +280,6 @@
       <dl class="metrics">
         <div><dt>Slot</dt><dd id="network-slot">—</dd></div>
         <div><dt>Pool leaves</dt><dd id="hero-leaf-count">—</dd></div>
-        <div><dt>Relay-ledger notes</dt><dd id="hero-spine-tip" title="Notes the relay records only in its own ledger">—</dd></div>
       </dl>
       <dl class="kv">
         <div><dt>Pool5</dt><dd><a id="pool-link" target="_blank" rel="noopener noreferrer">—</a></dd></div>
