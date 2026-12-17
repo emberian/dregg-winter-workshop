@@ -8,11 +8,14 @@ import Dreggference.Evm.SymSound
 `Tree.walk t ds` follows the branch directions `ds` and returns the conditions taken and the
 branch-free tree of that path. `walk_run`: when the conditions hold, the tree runs as its path.
 
-For a branch-free tree, `finished_store` states what a successful run did to the recipient's
-storage: it is the entry storage updated by the path's writes, in order, each key and value read
-in the same environment the tree's expressions are read in. `finished_output` states that the
-returned bytes are the leaf's data. Neither assumes enough gas: a run that runs out of gas or
-writes in a static context halts, and these lemmas say nothing about a halted run.
+`run_linear`: a branch-free tree whose leaf returns, stops or reverts (`Tree.leaf`) either halts
+exceptionally or ends as its leaf does, with the leaf's data, in a frame state whose recipient
+storage is the entry storage updated by the path's writes, in order, each key and value read in
+the same environment the tree's expressions are read in. It does not assume enough gas: a run
+that runs out of gas or writes in a static context halts, and the lemma says nothing more about
+a halted run. For a revert, that frame state is the state at the `REVERT`; Jaune's settlement
+(`Jaune.settle`) keeps only a reverted frame's output, gas and trail, so the caller continues
+from the world it had before the call.
 -/
 
 namespace Dreggference.Evm.Sym
@@ -134,10 +137,26 @@ def Tree.writes : Tree → List (Expr × Expr)
   | .sstore key v k => (key, v) :: k.writes
   | _ => []
 
-/-- The data a tree returns. -/
-def Tree.retData : Tree → Option (Data × Nat)
-  | .charge _ k | .sload _ k | .sstore _ _ k | .log _ _ k => k.retData
-  | .ret d n => some (d, n)
+/-- How a branch-free path ends. -/
+inductive Ending where
+  /-- `RETURN`, or `STOP`, which returns no bytes: the frame finishes. -/
+  | ret
+  /-- `REVERT`: the frame reverts. -/
+  | revert
+  deriving DecidableEq, Repr
+
+/-- The frame result of an ending with its output and final state. -/
+def Ending.res : Ending → Bytes → Frame.State → Res
+  | .ret => .finished
+  | .revert => .reverted
+
+/-- How a branch-free tree ends, with the words and byte length of its data; `none` for a tree
+with a branch or an undefined instruction. -/
+def Tree.leaf : Tree → Option (Ending × Data × Nat)
+  | .charge _ k | .sload _ k | .sstore _ _ k | .log _ _ k => k.leaf
+  | .ret d n => some (.ret, d, n)
+  | .revert d n => some (.revert, d, n)
+  | .stop => some (.ret, .nil, 0)
   | _ => none
 
 /-- Storage updated by writes, keys and values read in `env`. -/
@@ -203,99 +222,61 @@ theorem effStep_sstore_store {ctx : CallContext} {k v : U256} {e e' : Frame.Stat
       · rw [if_neg hx, Storage.get_set_ne _ (Ne.symm hx)]; rfl
   · cases h
 
-/-- A tree without branches. -/
-def Tree.noBranch : Tree → Bool
-  | .charge _ k | .sload _ k | .sstore _ _ k | .log _ _ k => k.noBranch
-  | .branch _ _ _ => false
-  | _ => true
-
-theorem walk_noBranch : ∀ (t : Tree) (ds : List Bool) (cs : List (Expr × Bool)) (t' : Tree),
-    t.walk ds = some (cs, t') → t'.noBranch = true := by
+/-- A run of a branch-free tree either halts exceptionally or ends as its leaf does, with the
+leaf's data, in a frame state whose storage is the entry storage with the path's writes applied
+in order. -/
+theorem run_linear (env : Env) : ∀ (t : Tree) {o : Ending} {d : Data} {n : Nat},
+    t.leaf = some (o, d, n) → ∀ e : Frame.State, t.run env e = .halted ∨
+      ∃ e', t.run env e = o.res ((d.bytes env).take n) e' ∧
+        storeOf env.ctx e' = applyWrites env t.writes (storeOf env.ctx e) := by
   intro t
   induction t with
-  | charge n k ih | sload n k ih | log n _ k ih =>
-    intro ds cs t' h
-    simp only [Tree.walk] at h
-    obtain ⟨⟨cs', t''⟩, hw, he⟩ := Option.map_eq_some_iff.mp h
-    simp only [Prod.mk.injEq] at he
-    obtain ⟨rfl, rfl⟩ := he
-    exact ih ds cs' t'' hw
-  | sstore key v k ih =>
-    intro ds cs t' h
-    simp only [Tree.walk] at h
-    obtain ⟨⟨cs', t''⟩, hw, he⟩ := Option.map_eq_some_iff.mp h
-    simp only [Prod.mk.injEq] at he
-    obtain ⟨rfl, rfl⟩ := he
-    exact ih ds cs' t'' hw
-  | branch c nz z ihnz ihz =>
-    intro ds cs t' h
-    cases ds with
-    | nil => simp [Tree.walk] at h
-    | cons d ds =>
-      cases d <;> simp only [Tree.walk] at h <;>
-      obtain ⟨⟨cs', t''⟩, hw, he⟩ := Option.map_eq_some_iff.mp h <;>
-      simp only [Prod.mk.injEq] at he <;> obtain ⟨rfl, rfl⟩ := he
-      · exact ihz ds cs' t'' hw
-      · exact ihnz ds cs' t'' hw
-  | ret _ _ | revert _ _ | stop | invalid =>
-    intro ds cs t' h
-    cases ds with
-    | nil => simp only [Tree.walk, Option.some.injEq, Prod.mk.injEq] at h; obtain ⟨_, rfl⟩ := h; rfl
-    | cons _ _ => simp [Tree.walk] at h
-
-/-- A successful run of a branch-free tree: the storage it leaves is the writes applied in order
-to the storage it started with, and it returned the leaf's data. -/
-theorem finished_linear (env : Env) : ∀ (t : Tree), t.noBranch = true →
-    ∀ (e : Frame.State) (out : Bytes) (e' : Frame.State), t.run env e = .finished out e' →
-      storeOf env.ctx e' = applyWrites env t.writes (storeOf env.ctx e) ∧
-      out = ((t.retData).map fun (d, n) => (d.bytes env).take n).getD [] := by
-  intro t
-  induction t with
-  | charge n k ih =>
-    intro hb e out e' h
-    simp only [Tree.run] at h
-    split at h
-    · have := ih hb _ _ _ h
-      rwa [storeOf_setGas] at this
-    · cases h
+  | charge m k ih =>
+    intro o d n hl e
+    simp only [Tree.run]
+    split
+    · exact ih hl _
+    · exact Or.inl rfl
   | sload key k ih =>
-    intro hb e out e' h
-    simp only [Tree.run] at h
-    split at h
+    intro o d n hl e
+    simp only [Tree.run]
+    split
     · rename_i e1 he1
-      rw [← effStep_sload_store he1]
-      exact ih hb _ _ _ h
-    · cases h
+      rcases ih hl e1 with h | ⟨e', h, hs⟩
+      · exact Or.inl h
+      · exact Or.inr ⟨e', h, by rw [hs, effStep_sload_store he1]; rfl⟩
+    · exact Or.inl rfl
   | sstore key v k ih =>
-    intro hb e out e' h
-    simp only [Tree.run] at h
-    split at h
+    intro o d n hl e
+    simp only [Tree.run]
+    split
     · rename_i e1 he1
-      have hs := effStep_sstore_store he1
-      obtain ⟨h1, h2⟩ := ih hb _ _ _ h
-      refine ⟨?_, h2⟩
-      rw [h1, hs]
-      rfl
-    · cases h
+      rcases ih hl e1 with h | ⟨e', h, hs⟩
+      · exact Or.inl h
+      · exact Or.inr ⟨e', h, by rw [hs, effStep_sstore_store he1]; rfl⟩
+    · exact Or.inl rfl
   | log ts d k ih =>
-    intro hb e out e' h
-    simp only [Tree.run] at h
-    split at h
-    · cases h
-    · have := ih hb _ _ _ h
-      rwa [storeOf_addLog] at this
-  | branch _ _ _ _ _ => intro hb; cases hb
+    intro o d' n hl e
+    simp only [Tree.run]
+    split
+    · exact Or.inl rfl
+    · exact ih hl _
+  | branch _ _ _ _ _ => intro o d n hl; cases hl
   | ret d n =>
-    intro _ e out e' h
-    simp only [Tree.run, Res.finished.injEq] at h
-    obtain ⟨rfl, rfl⟩ := h
-    exact ⟨rfl, rfl⟩
-  | revert d n => intro _ e out e' h; cases h
+    intro o d' n' hl e
+    simp only [Tree.leaf, Option.some.injEq, Prod.mk.injEq] at hl
+    obtain ⟨rfl, rfl, rfl⟩ := hl
+    exact Or.inr ⟨e, rfl, rfl⟩
+  | revert d n =>
+    intro o d' n' hl e
+    simp only [Tree.leaf, Option.some.injEq, Prod.mk.injEq] at hl
+    obtain ⟨rfl, rfl, rfl⟩ := hl
+    exact Or.inr ⟨e, rfl, rfl⟩
   | stop =>
-    intro _ e out e' h
-    simp only [Tree.run, Res.finished.injEq] at h
-    obtain ⟨rfl, rfl⟩ := h
-    exact ⟨rfl, rfl⟩
-  | invalid => intro _ e out e' h; cases h
+    intro o d n hl e
+    simp only [Tree.leaf, Option.some.injEq, Prod.mk.injEq] at hl
+    obtain ⟨rfl, rfl, rfl⟩ := hl
+    exact Or.inr ⟨e, rfl, rfl⟩
+  | invalid => intro o d n hl; cases hl
 
 end Dreggference.Evm.Sym

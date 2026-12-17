@@ -28,8 +28,9 @@ allowance paths are dead: `caller = caller`), 11 of 14 storage reads, 8 of 10 wr
 logs; the two exact numbers are the `example`s below.
 
 `transferFrom`, `approve` and `allowance` are lifted the same way (`transferFrom_rel`,
-`approve_rel`, `allowance_rel`). For `transferFrom` the sender is a call data word, so all
-eight paths stay live; the rewrites take 821 gas charges to 32. `approve` and `allowance` keep
+`approve_rel`, `allowance_rel`). For `transferFrom` the sender is a call data word, so the
+allowance paths stay; two of its eight paths test `eq(src, caller)` twice with opposite results,
+so no call takes them. The rewrites take 821 gas charges to 32. `approve` and `allowance` keep
 their two paths (no value sent, or revert) with 157 and 151 charges become 3.
 -/
 
