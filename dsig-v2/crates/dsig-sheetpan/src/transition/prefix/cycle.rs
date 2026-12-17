@@ -207,6 +207,18 @@ impl Maps {
     fn check(key: &Key) -> Result<(), String> {
         let spec = &key.spec;
         let (r, l, p) = spec.link_dims();
+        // The fresh point carries sixteen binary powers of the transcript
+        // coordinate (`Powers::zeta`), which index 2^16 stream words: a
+        // key's whole tape is at most 4,096 permutation calls.
+        if let Some(t) = spec.transcript.as_ref().filter(|t| t.lift_width() > 16) {
+            return Err(format!(
+                "a key's transcript of {} permutation calls is past the 4,096 that the fresh \
+                 point's sixteen transcript powers index ({} regions, links {})",
+                t.t_calls,
+                spec.word_regions.len() + spec.binext_regions.len(),
+                r + l + p
+            ));
+        }
         if !matches!(key.layout.bit_vars(), 27 | 28)
             || spec.max_outer_vars() > 31
             || r + l + p > 43
@@ -976,6 +988,14 @@ impl Cycle {
     /// registration: every key's table has that many child slots, so a
     /// tree of four leaves room for smaller programs and fewer of their
     /// hashes than a tree of two.
+    ///
+    /// Four does not register yet. Its table, regions and Keccak rows fit
+    /// (124 regions of 128, 4,620 transcript calls below the 4,813 rows
+    /// under the paths, for the payment tree), but a key's tape is at most
+    /// 4,096 calls, the stream words that the fresh point's sixteen
+    /// transcript powers index, so registration returns that error. A
+    /// seventeenth power (`unified::Powers::zeta`, the ladders of
+    /// `Dsig.Sheetpan.Line.Bind`, `KeyWeight`) lifts it.
     pub fn register_tree_with(
         step: Program,
         join: Program,
