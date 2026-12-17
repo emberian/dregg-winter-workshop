@@ -20,7 +20,7 @@ use dsig_binfield::BinExt;
 pub use dsig_vulkan;
 pub use dsig_vulkan::binpcs::{BinPcsGpuStats, GpuBinPcsAccelerator};
 pub use dsig_vulkan::pointer_link::{MAX_POINTER_LINK_CHUNKS, POINTER_LINK_ROW_CPU_TAIL, PointerLinkRowStats};
-pub use dsig_vulkan::service::{GpuClient, GpuService, ServiceDenseSumcheck, ServicePointerLinkRowSumcheck, ServiceZerocheck};
+pub use dsig_vulkan::service::{GpuClient, GpuService, Pending, ServiceDenseSumcheck, ServicePointerLinkRowSumcheck, ServiceZerocheck};
 pub use dsig_vulkan::{Device, TransferStats, VulkanError};
 use dsig_vulkan::sumcheck::{CHIMERA_CPU_TAIL_ELEMS, SumcheckStats};
 

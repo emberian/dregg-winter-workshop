@@ -3114,8 +3114,17 @@ enum DenseTables {
     /// The tables on the GPU of a `dsig_slab::gpu` scope (an `eq` weight only), until they are
     /// [`crate::gpu::ZEROCHECK_CPU_TAIL_ROWS`] long.
     #[cfg(feature = "vulkan")]
-    Gpu(crate::gpu::ServiceZerocheck),
+    Gpu {
+        session: crate::gpu::ServiceZerocheck,
+        rows: usize,
+        start: crate::slab::Span,
+        /// The queued sums of the current round, collected by [`DenseRegion::settle`].
+        pending: Option<GpuSums>,
+    },
 }
+
+#[cfg(feature = "vulkan")]
+type GpuSums = crate::gpu::Pending<Result<Option<[BinExt; 2]>, dsig_vulkan::Error>>;
 
 /// A dense region's weight `e(x)` on its remaining row variables: `k eq(tau_rows[round..], x)`
 /// with `k = eq(tau_j, rho) prod eq(tau_rows[i], r_i)` over the bound rounds, or a table.
@@ -3354,10 +3363,9 @@ impl DenseRegion {
             && let Some(mut session) = crate::gpu::maybe_start_zerocheck_words(&a, &b, &c, &eq6)
         {
             let (lo, hi) = Self::eq_factors(tau_rows, 0);
-            let [t0, tinf] = session.sums(&lo, &hi).unwrap_or_else(|e| panic!("Vulkan zerocheck sums failed inside try_with_gpu scope: {e}"));
-            let mut region = Self { tables: DenseTables::Gpu(session), weight, round: 0, u_claim, cur_t: [BinExt::ZERO; 3], msg: [BinExt::ZERO; 4] };
-            region.set_message([t0, BinExt::ZERO, tinf, BinExt::ZERO]);
-            return region;
+            let pending = Some(session.sums(lo, hi));
+            let tables = DenseTables::Gpu { session, rows, start: crate::slab::Span::now(), pending };
+            return Self { tables, weight, round: 0, u_claim, cur_t: [BinExt::ZERO; 3], msg: [BinExt::ZERO; 4] };
         }
         let mut region = Self {
             tables: DenseTables::Words { luts: vec![crate::bit_stream::ByteLut::new(&eq6)], weights: vec![eq6], a, b, c },
@@ -3374,29 +3382,43 @@ impl DenseRegion {
         region
     }
 
-    /// Bind a GPU region's variable to `r`: the device folds the tables and returns the next
-    /// round's `[T0, Tinf]`; the tables come to the host once they are short.
+    /// Bind a GPU region's variable to `r`: the device folds the tables and computes the next
+    /// round's `[T0, Tinf]`, queued; [`Self::settle`] collects them.
     #[cfg(feature = "vulkan")]
     fn bind_gpu(&mut self, r: BinExt) {
         let DenseWeight::Eq { tau_rows, k } = &mut self.weight else { unreachable!("GPU regions have an eq weight") };
-        let DenseTables::Gpu(session) = &mut self.tables else { unreachable!("a GPU region") };
+        let DenseTables::Gpu { session, pending, .. } = &mut self.tables else { unreachable!("a GPU region") };
+        assert!(pending.is_none(), "a GPU region's round is settled before its bind");
         let has_next = session.len() / 2 >= 2;
         let [t0, t1, tinf] = self.cur_t;
         self.u_claim = t0 ^ (r * ((t0 ^ t1) ^ ((BinExt::ONE ^ r) * tinf)));
         *k *= BinExt::ONE ^ tau_rows[self.round] ^ r;
         self.round += 1;
         let factors = has_next.then(|| Self::eq_factors(tau_rows, self.round));
-        let sums = session
-            .bind(r, factors.as_ref().map(|(lo, hi)| (&lo[..], &hi[..])))
-            .unwrap_or_else(|e| panic!("Vulkan zerocheck bind failed inside try_with_gpu scope: {e}"));
-        if session.len() <= crate::gpu::ZEROCHECK_CPU_TAIL_ROWS {
-            let (tables, ms) = session.download().unwrap_or_else(|e| panic!("Vulkan zerocheck download failed inside try_with_gpu scope: {e}"));
-            crate::gpu::record_zerocheck_kernel_ms(ms);
-            self.tables = DenseTables::Field(tables);
-        }
-        match sums {
-            Some([t0, tinf]) => self.set_message([t0, BinExt::ZERO, tinf, BinExt::ZERO]),
-            None => self.msg = [BinExt::ZERO; 4],
+        *pending = Some(session.bind(r, factors));
+    }
+
+    /// Collect a GPU region's queued sums into the round's message; the tables come to the host
+    /// once they are [`crate::gpu::ZEROCHECK_CPU_TAIL_ROWS`] long. Nothing for a CPU region.
+    fn settle(&mut self) {
+        #[cfg(feature = "vulkan")]
+        if let DenseTables::Gpu { session, rows, start, pending } = &mut self.tables
+            && let Some(sums) = pending.take()
+        {
+            let sums = sums.wait().unwrap_or_else(|e| panic!("Vulkan zerocheck round failed inside try_with_gpu scope: {e}"));
+            if session.len() <= crate::gpu::ZEROCHECK_CPU_TAIL_ROWS {
+                let (tables, ms) = session.download().unwrap_or_else(|e| panic!("Vulkan zerocheck download failed inside try_with_gpu scope: {e}"));
+                crate::gpu::record_zerocheck_kernel_ms(ms);
+                if crate::slab::trace_enabled() {
+                    let (log_rows, rounds) = (rows.trailing_zeros(), self.round);
+                    crate::slab::trace("zerocheck: GPU region", *start, format_args!("2^{log_rows} rows, {rounds} rounds, kernels {ms:.3} ms"));
+                }
+                self.tables = DenseTables::Field(tables);
+            }
+            match sums {
+                Some([t0, tinf]) => self.set_message([t0, BinExt::ZERO, tinf, BinExt::ZERO]),
+                None => self.msg = [BinExt::ZERO; 4],
+            }
         }
     }
 
@@ -3406,7 +3428,7 @@ impl DenseRegion {
             DenseTables::Words { luts, a, .. } => a.len() / luts.len(),
             DenseTables::Field(t) => t[0].len(),
             #[cfg(feature = "vulkan")]
-            DenseTables::Gpu(session) => session.len(),
+            DenseTables::Gpu { session, .. } => session.len(),
         }
     }
 
@@ -3419,7 +3441,7 @@ impl DenseRegion {
             }
             DenseTables::Field(t) => [t[0][0], t[1][0], t[2].first().copied().unwrap_or(BinExt::ZERO)],
             #[cfg(feature = "vulkan")]
-            DenseTables::Gpu(_) => unreachable!("a GPU region's tables reach the host before one entry"),
+            DenseTables::Gpu { .. } => unreachable!("a GPU region's tables reach the host before one entry"),
         }
     }
 
@@ -3450,7 +3472,7 @@ impl DenseRegion {
             }),
             DenseTables::Field(t) => Self::field_t1(&eq, pairs, t),
             #[cfg(feature = "vulkan")]
-            DenseTables::Gpu(session) => {
+            DenseTables::Gpu { session, .. } => {
                 let (t, _) = session.download().unwrap_or_else(|e| panic!("Vulkan zerocheck download failed inside try_with_gpu scope: {e}"));
                 Self::field_t1(&eq, pairs, &t)
             }
@@ -3574,7 +3596,7 @@ impl DenseRegion {
     /// table) and reads the next round's message off each folded block.
     fn bind(&mut self, r: BinExt) {
         #[cfg(feature = "vulkan")]
-        if matches!(self.tables, DenseTables::Gpu(_)) {
+        if matches!(self.tables, DenseTables::Gpu { .. }) {
             return self.bind_gpu(r);
         }
         let h = self.len() / 2;
@@ -3600,14 +3622,14 @@ impl DenseRegion {
             DenseTables::Words { c, .. } => !c.is_empty(),
             DenseTables::Field(t) => !t[2].is_empty(),
             #[cfg(feature = "vulkan")]
-            DenseTables::Gpu(_) => unreachable!("GPU regions bind on the device"),
+            DenseTables::Gpu { .. } => unreachable!("GPU regions bind on the device"),
         };
         let sides = if has_c { 3 } else { 2 };
         let src_bytes = match &self.tables {
             DenseTables::Words { a, .. } => sides * a.len() * 8,
             DenseTables::Field(t) => sides * t[0].len() * BIN_EXT_BYTES,
             #[cfg(feature = "vulkan")]
-            DenseTables::Gpu(_) => unreachable!("GPU regions bind on the device"),
+            DenseTables::Gpu { .. } => unreachable!("GPU regions bind on the device"),
         } + e_old.as_ref().map_or(0, |e| e.len() * BIN_EXT_BYTES);
         // Table `i` of `out` is written when `live[i]`: `out[2]` is `C`, `out[3]` the weight table.
         let live = [true, true, has_c, e_old.is_some()];
@@ -3675,7 +3697,7 @@ impl DenseRegion {
                     }
                     (DenseTables::Words { .. }, None) => unreachable!("the words' byte tables"),
                     #[cfg(feature = "vulkan")]
-                    (DenseTables::Gpu(_), _) => unreachable!("GPU regions bind on the device"),
+                    (DenseTables::Gpu { .. }, _) => unreachable!("GPU regions bind on the device"),
                 }
                 if let Some(e) = &e_old {
                     fold_slice(&e[2 * at..2 * (at + len)], r, &mut t[3]);
@@ -4160,6 +4182,8 @@ fn prove_joint_outer(
     let mut rounds = Vec::with_capacity(w_max);
     let mut challenges = Vec::with_capacity(w_max);
     for round_idx in 0..w_max {
+        // GPU regions' queued work of the last round (or their start) becomes their message.
+        active.iter_mut().for_each(|(_, _, _, dense)| dense.settle());
         let mut sums = if packed.is_empty() {
             [BinExt::ZERO; 4]
         } else {
