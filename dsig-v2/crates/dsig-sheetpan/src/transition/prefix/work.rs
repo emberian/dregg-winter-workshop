@@ -57,6 +57,7 @@ use crate::lean_piece::{Template, BLOCKS, WORK, WORK_BASE};
 use crate::transition::HashPort;
 use crate::unified::UnifiedStepSpec;
 use dsig_field::keccak::keccak_p12;
+use dsig_slab::slab_circuit::LoadedSlabCircuit;
 use dsig_slab::word_ops::{UniformWordBlock, WordBlockRef, WordCircuitBundle, WordSystem};
 use dsig_slab::{Layout, SegId};
 
@@ -219,6 +220,41 @@ impl Program {
             fixed: vec![],
         };
         Self::from_bundle(bundle, ports, &[])
+    }
+
+    /// A Step program from a Lean `SLBC` circuit (`Dsig.Compiler.SlabCircuit`), which unlike a
+    /// `WPRG` carries uniform blocks (`Dsig.Compiler.SlabBlock.formBlock`): the template of a
+    /// repeated gadget is registered once. The circuit's public words are the program's ports in
+    /// order: the `state` words it starts from, the words it publishes, the `state` words it
+    /// ends in. Only AND rows and blocks are a program's rows; anything else is refused.
+    pub fn from_lean_slbc(bytes: &[u8], state: usize) -> Result<Self, StepError> {
+        Self::from_slbc(bytes, state, state)
+    }
+
+    /// [`Self::from_lean_slbc`] for a Join key: the public words are the left child's state,
+    /// the right child's state, the published words, then the joined state.
+    pub fn join_from_lean_slbc(bytes: &[u8], state: usize) -> Result<Self, StepError> {
+        Self::from_slbc(bytes, 2 * state, state)
+    }
+
+    fn from_slbc(bytes: &[u8], state_in: usize, state_out: usize) -> Result<Self, StepError> {
+        let circuit = LoadedSlabCircuit::from_slbc_bytes(bytes).map_err(|_| StepError::Codec)?;
+        if !circuit.is_word_and_only() {
+            return Err(StepError::BadStatement("a cycle program has AND rows and blocks only"));
+        }
+        let io = circuit.pub_io_words();
+        if state_out == 0 || io.len() < state_in + state_out {
+            return Err(StepError::BadStatement("fewer public words than state words"));
+        }
+        let (ins, rest) = io.split_at(state_in);
+        let (public, outs) = rest.split_at(rest.len() - state_out);
+        let ports = Ports {
+            state_in: ins.to_vec(),
+            state_out: outs.to_vec(),
+            public: public.to_vec(),
+            fixed: vec![],
+        };
+        Self::new(circuit.word_system().clone(), ports, &[])
     }
 
     /// Register a decoded circuit under explicit ports.
