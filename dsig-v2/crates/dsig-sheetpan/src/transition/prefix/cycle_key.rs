@@ -294,7 +294,7 @@ pub fn build(
             }
         }
         Gate::Join => {
-            // `limbRows`: left + carry in, then + right, and the two
+            // `sumLimb`: left + carry in, then + right, and the two
             // partial carries added to the carry out.
             let mut carry = 1;
             for i in 0..5 {
