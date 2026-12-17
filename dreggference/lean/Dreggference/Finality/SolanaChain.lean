@@ -3,7 +3,6 @@ import PanZk.Solana.Blake3
 import PanZk.Solana.BankSlab
 import PanZk.Passkey.Sha256
 import Dreggference.Finality.Bank
-import Dsig.Curves.Ed25519
 
 /-!
 # The consensus half of a proof of Solana
@@ -12,8 +11,8 @@ What a proof of a chain of Solana banks establishes, given the account changes o
 form the Accounts Lattice Hash consumes (`PanZk.Solana.Change`, `PanZk.Solana.image`), and what its
 verifier must already hold.
 
-**Held by the verifier (the checkpoint).** One bank hash it trusts (`Checkpoint.bank`) and, for
-Alpenglow finality, the voter table of the checkpoint's epoch (`Checkpoint.schedule`). Nothing
+**Held by the verifier (the checkpoint).** One bank hash it trusts (`Checkpoint.bank`), and for
+finality what its consensus regime holds (a voter table; `SolanaConsensus.Regime.Held`). Nothing
 else: the checkpoint's lattice vector is opened inside the proof against the trusted hash
 (`Opens`), and each later bank hash is computed inside it.
 
@@ -41,12 +40,14 @@ coordinate). No property of the hash functions is assumed; the failure cases are
 objects whose existence their security rules out. So a receipt ending at the bank hash that
 consensus finalized speaks for the chain's real account changes.
 
-**Finality.** Alpenglow certificates sign `(slot, BlockId)` (`Votor.Vote.payload`); the BlockId
-opens to the bank hash through the block's shred Merkle tree. The two cryptographic facts this
-module does not prove are explicit parameters, each the statement a circuit will discharge:
-`SignatureFacts.aggregate` (the `curves` lane: BLS12-381) and `FooterOpens` (the footer tree,
-`consensus/src/footer.rs`). `checks` turns them into the `Votor.Checks` that
-`Votor.unique_target_given_honest` and `Votor.unique_received_given_honest` take.
+**Finality** is `Dreggference.Finality.SolanaConsensus`: which bank hash a slot finalizes, under
+each of Solana's consensus regimes (tower votes, Alpenglow certificates, and the hash-based votes
+that are to replace them), and that a receipt ending at a finalized bank hash binds the changes.
+
+**Where a step comes from.** `PanZk.Solana.Table.Step` states one bank over its accounts;
+`SolanaStep.step_of_table` makes it a `Step`. The runtime side proves Svm's block execution gives
+one (`SolanaLift.Consensus.Step`), the circuit side that a satisfied bank circuit does
+(`SolanaStep.stepCircuit_step`).
 -/
 
 namespace Dreggference.Finality.SolanaChain
@@ -108,7 +109,6 @@ inductive Chain : State → List Block → State → Prop
 structure Checkpoint where
   bank : Bytes
   slot : Nat
-  schedule : Votor.Schedule
 
 /-- The checkpoint's lattice vector, opened inside the proof against the trusted hash: some
 32-byte inner hash and this vector hash to it. -/
@@ -243,148 +243,5 @@ theorem chain_binds {cp : Checkpoint} {s0 s0' s s' : State} {bs bs' : List Block
             · rw [List.getElem?_append_left (len' ▸ lt)]; exact hy
         · exact .inr (.inl c)
       · exact .inr (.inl c)
-
-/-! ## Finality and signatures -/
-
-/-- The signature facts this module takes as hypotheses, each the statement a circuit of the
-`curves` lane discharges (its soundness theorem then instantiates the field).
-
-* `aggregate msg keys sig`: `sig` (96 bytes, compressed BLS12-381 G2) verifies on `msg` under the
-  unweighted sum of `keys` (48 bytes each, compressed G1), min-pk with DST
-  `BLS_SIG_BLS12381G2_XMD:SHA-256_SSWU_RO_POP_` (solana-bls-signatures 4.0.2). Alpenglow: `msg`
-  is a `Votor.Vote.payload` (`01 ‖ LE64 slot ‖ BlockId ‖ LE16 shred version` to notarize,
-  `02 ‖ LE64 slot ‖ LE16 shred version` to finalize), `keys` the bitmap's ranks, each once.
-* `ed25519 msg key sig`: RFC 8032 `verify_strict` of the 64-byte `sig` on `msg` under the
-  32-byte `key`. Tower BFT (before Alpenglow): `msg` is a vote transaction's serialized message
-  carrying `VoteInstruction::TowerSync` (bincode tag 14) with the voted bank hash, `key` the vote
-  account's authorized voter. -/
-structure SignatureFacts where
-  aggregate : Bytes → List Bytes → Bytes → Prop
-  ed25519 : Bytes → Bytes → Bytes → Prop
-
-/-- The signature facts with Ed25519 discharged by a circuit: `ed25519 msg key sig` is that some
-trace satisfies the emitted Ed25519 circuit for those bytes (`Dsig.Curves.Ed25519.Accepts`;
-`accepts_sound`: `k = SHA-512(R ‖ A ‖ msg) mod L`, `key` and `R` decode, `S < L`,
-`[S]B + [k](-A) = R`, and neither `A` nor `R` has small order (`NotSmallOrder`: `X([8]P) ≠ 0`),
-the checks of `verify_strict`). The BLS aggregate stays a parameter until the `curves` lane has
-its circuit. -/
-def withEd25519Circuit (aggregate : Bytes → List Bytes → Bytes → Prop) : SignatureFacts :=
-  ⟨aggregate, Dsig.Curves.Ed25519.Accepts⟩
-
-/-- The checks Votor's theorems take, from the signature facts, the footer opening (a target's
-BlockId commits to a block whose footer records its bank hash, last blockhash and time; the
-footer tree of `consensus/src/footer.rs`) and the schedule succession (`Succession`). -/
-noncomputable def checks (sig : SignatureFacts) (opens : Votor.Target → Prop)
-    (transition : Votor.Schedule → Votor.Schedule → Prop) : Votor.Checks := by
-  classical
-  exact ⟨fun v keys s => decide (∃ msg, v.payload = some msg ∧
-      sig.aggregate msg (keys.map (PanZk.Passkey.beBytes 48)) (PanZk.Passkey.beBytes 96 s)),
-    fun t _ => decide (opens t), fun a b => decide (transition a b)⟩
-
-/-- The whole relation: a chain receipt from the checkpoint to the bank hash of a target that a
-Votor certificate finalizes, under the checkpoint's schedule advanced by authenticated
-successions. -/
-def Finalized (sig : SignatureFacts) (opens : Votor.Target → Prop)
-    (transition : Votor.Schedule → Votor.Schedule → Prop) (cp : Checkpoint)
-    (successions : List Votor.Schedule) (blocks : List Block) (cert : Votor.Certificate)
-    (footer : Votor.Footer) : Prop :=
-  Receipt cp blocks (PanZk.Passkey.beBytes 32 footer.target.bank) ∧
-    Votor.receive (checks sig opens transition) cp.schedule successions cert footer = some footer.target
-
-/-- **Finality binds the account changes.** Two finalized receipts for the same slot, from the
-same checkpoint and with chains of equal length, remove and add the same account images at
-every bank, unless a SHA-256 collision or a lattice relation is exhibited. The consensus
-premises are Votor's (`Votor.unique_received_given_honest`): succession is functional
-(`Votor.Canonical`), a footer opening binds its target (`Votor.Binding`), and in every schedule
-reached less than a fifth of the stake is faulty and honest voters notarize one block per slot
-(`Votor.HonestVotes`, which rests on BLS unforgeability and the voting rule). -/
-theorem finalized_binds {sig : SignatureFacts} {opens : Votor.Target → Prop}
-    {transition : Votor.Schedule → Votor.Schedule → Prop} {cp : Checkpoint}
-    {xs ys : List Votor.Schedule} {bs bs' : List Block} {c d : Votor.Certificate}
-    {f g : Votor.Footer}
-    (left : Finalized sig opens transition cp xs bs c f)
-    (right : Finalized sig opens transition cp ys bs' d g)
-    (slot : f.target.slot = g.target.slot) (len : bs.length = bs'.length)
-    (canonical : Votor.Canonical (checks sig opens transition))
-    (binding : Votor.Binding (checks sig opens transition))
-    (discipline : ∀ b, Votor.Chain (checks sig opens transition) cp.schedule xs b →
-      ∃ bad : Votor.Voter → Bool, 5 * Votor.weight ((Votor.ranks b).filter bad) <
-        Votor.weight (Votor.ranks b) ∧ Votor.HonestVotes (checks sig opens transition) b bad) :
-    (∀ (k : Nat) (b b' : Block), bs[k]? = some b → bs'[k]? = some b' →
-        delta b.changes = delta b'.changes) ∨
-      Collision ∨
-      ∃ k : Nat, ∃ b b' : Block, bs[k]? = some b ∧ bs'[k]? = some b' ∧ Relation b.changes b'.changes := by
-  have same := Votor.unique_received_given_honest left.2 right.2 slot canonical binding discipline
-  obtain ⟨s0, s, o, ch, hs⟩ := left.1
-  obtain ⟨s0', s', o', ch', hs'⟩ := right.1
-  rw [same] at hs
-  rcases chain_binds o o' ch ch' len (hs.trans hs'.symm) with ⟨_, all⟩ | c | r
-  · exact .inl all
-  · exact .inr (.inl c)
-  · exact .inr (.inr r)
-
-/-! ## Stake and epochs -/
-
-/-- Every account owned by the stake or vote program, by key in increasing order. -/
-abbrev StakeAccounts := List (Bytes × PanZk.Solana.Account)
-
-/-- Apply the changes of one bank to the tracked accounts: a change whose old or new account is
-owned by one of `programs` replaces (or removes) that key's entry. Because a step's table is the
-bank's complete net change (`chain_binds`), the tracked set stays complete. -/
-def track (programs : List Bytes) (sa : StakeAccounts) (cs : List Change) : StakeAccounts :=
-  cs.foldl (fun sa c =>
-    let owned := fun (a : PanZk.Solana.Account) => programs.contains a.owner
-    let relevant := (c.old.map owned).getD false || (c.new.map owned).getD false
-    if !relevant then sa else
-    let rest := sa.filter (·.1 != c.key)
-    match c.new with
-    | none => rest
-    | some a => (rest ++ [(c.key, a)]).mergeSort (fun x y => decide (x.1 ≤ y.1))) sa
-
-/-- Validator-set succession. At the checkpoint the verifier holds, besides the bank hash, the
-complete stake and vote accounts (`held`; a lattice hash cannot open a subset of accounts, so
-completeness at the checkpoint is trusted, and afterwards maintained by `track`). `rule` is
-Agave's epoch-stakes computation (`runtime/src/epoch_stakes.rs`, `vote/src/vote_account.rs`:
-activation against stake history, the BLS key of each vote account, the VAT filter and the 2000
-cap, ranks by descending stake then ascending key) from the tracked accounts at the first bank of
-an epoch. A schedule `b` succeeds `a` when it is `rule` applied to the accounts tracked along
-the chain up to that boundary. -/
-def Succession (programs : List Bytes) (rule : StakeAccounts → Nat → Votor.Schedule)
-    (held : StakeAccounts) (blocks : List Block) (boundary : Nat → Nat)
-    (a b : Votor.Schedule) : Prop :=
-  b.epoch = a.epoch + 1 ∧
-    b = rule ((blocks.take (boundary b.epoch)).foldl (fun sa x => track programs sa x.changes) held) b.epoch
-
-/-- **The receipt determines the schedules.** Two chains whose change tables agree image for
-image at every bank (the first case of `chain_binds`) and whose tables are canonical determine
-the same tracked accounts, hence the same successor schedule. -/
-theorem succession_binds (programs : List Bytes) (rule : StakeAccounts → Nat → Votor.Schedule)
-    (held : StakeAccounts) (boundary : Nat → Nat) {bs bs' : List Block}
-    (same : ∀ (k : Nat) (b b' : Block), bs[k]? = some b → bs'[k]? = some b' → b.changes = b'.changes)
-    (len : bs.length = bs'.length) {a b b' : Votor.Schedule}
-    (hb : Succession programs rule held bs boundary a b)
-    (hb' : Succession programs rule held bs' boundary a b') (epoch : b.epoch = b'.epoch) :
-    b = b' := by
-  have tables : bs.map Block.changes = bs'.map Block.changes := by
-    apply List.ext_getElem?
-    intro k
-    simp only [List.getElem?_map]
-    cases hk : bs[k]? with
-    | none =>
-      have : bs'[k]? = none := by
-        rw [List.getElem?_eq_none_iff] at hk ⊢; omega
-      simp [this]
-    | some x =>
-      obtain ⟨y, hy⟩ : ∃ y, bs'[k]? = some y := by
-        have := (List.getElem?_eq_some_iff.1 hk).1
-        exact ⟨bs'[k]'(by omega), by simp [show k < bs'.length by omega]⟩
-      simp [hy, same k x y hk hy]
-  have fold (n : Nat) : (bs.take n).foldl (fun sa x => track programs sa x.changes) held =
-      (bs'.take n).foldl (fun sa x => track programs sa x.changes) held := by
-    have t : (bs.take n).map Block.changes = (bs'.take n).map Block.changes := by
-      rw [List.map_take, List.map_take, tables]
-    rw [← List.foldl_map (f := Block.changes) (g := track programs),
-      ← List.foldl_map (f := Block.changes) (g := track programs), t]
-  rw [hb.2, hb'.2, epoch, fold]
 
 end Dreggference.Finality.SolanaChain
