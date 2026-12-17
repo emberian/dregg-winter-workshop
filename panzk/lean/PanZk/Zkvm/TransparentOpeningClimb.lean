@@ -976,7 +976,167 @@ theorem qstep_single (tree lvl half n : Nat) (d : Bytes) (r : List Item) (S : Li
 theorem getLsbD0 (N : BitVec 64) : N.getLsbD 0 = decide (N.toNat % 2 = 1) := by
   rw [BitVec.getLsbD, Nat.testBit_zero]
 
-#assert_std_axioms climb_close toNat_add_small climbQ_split qstep_merge qstep_single getLsbD0 climbQ_cons climbQ_snoc sibsOf_cons sibsOf_nil phi_cons phi_append log2_half shl2_ofNat
+set_option maxHeartbeats 4000000 in
+/-- **One lane of the chain.** A lane's `ClimbLane`, and `ClimbG` of every lane it calls, give its
+own `ClimbG`. -/
+theorem climb_step (E : Env) (rid tree rootPos : Nat) (htree : tree < 2 ^ 64) (hL : ClimbLane E rid tree rootPos)
+    (hIH : ∀ a0 a1 cs, Called E (BitVec.ofNat 64 rid) a0 a1 cs → ClimbG E.heap tree rootPos a0 a1 cs) :
+    ClimbG E.heap tree rootPos (E.w 0) (E.w 1) [E.w 2, E.w 3, E.w 4, E.w 5, E.w 6, E.w 7] := by
+  unfold ClimbG
+  simp only [List.getD_cons_succ, List.getD_cons_zero]
+  intro hlt hQ hphi hlv
+  unfold ClimbLane at hL
+  dsimp only at hL
+  generalize hNdef : cellWord E.heap (E.w 3 + E.w 0 <<< 2) 0 = N at hL
+  obtain ⟨hS1, hT0, hT1, hroot, hnext⟩ := hL
+  rw [climbQ_cons _ _ _ _ hlt] at hQ hphi ⊢
+  have hitem : itemAt E.heap (E.w 3) (E.w 0).toNat =
+      (N.toNat, dig6 fun k => cellWord E.heap (E.w 3 + E.w 0 <<< 2) (1 + k)) := by
+    simp only [itemAt, ← shl2_ofNat, hNdef]
+  rw [hitem] at hQ hphi ⊢
+  have hn := hQ _ List.mem_cons_self
+  simp only at hn
+  rw [phi_cons] at hphi
+  simp only at hphi
+  have hlogn : 1 ≤ Nat.log2 N.toNat := by have := log2_half N.toNat hn.1; omega
+  have htp : (E.w 1).toNat + 1 < 2 ^ 64 := by omega
+  have hon : (N >>> 1).toNat = N.toNat / 2 := by
+    rw [BitVec.toNat_ushiftRight, Nat.shiftRight_eq_div_pow]
+  have hhalf2 : (E.w 7 >>> 1).toNat = (E.w 7).toNat / 2 := by
+    rw [BitVec.toNat_ushiftRight, Nat.shiftRight_eq_div_pow]
+  have hlvl1 : (E.w 6 + 1#64).toNat = (E.w 6).toNat + 1 := toNat_add_small _ 1 (by omega)
+  let cl := if N.toNat / 2 < (E.w 7).toNat then (E.w 6).toNat + 1 else (E.w 6).toNat
+  let ch := if N.toNat / 2 < (E.w 7).toNat then (E.w 7).toNat / 2 else (E.w 7).toNat
+  have hcl : (if decide ((N >>> 1).toNat < (E.w 7).toNat) = true then E.w 6 + 1#64 else E.w 6).toNat = cl := by
+    simp only [hon, cl, decide_eq_true_eq]; split <;> simp [hlvl1]
+  have hchv : (if decide ((N >>> 1).toNat < (E.w 7).toNat) = true then E.w 7 >>> 1 else E.w 7).toNat = ch := by
+    simp only [hon, ch, decide_eq_true_eq]; split <;> simp [hhalf2]
+  have hch_le : ch ≤ N.toNat / 2 := by
+    simp only [ch]; split
+    · exact Nat.div_le_div_right hn.2
+    · omega
+  have hidx : (N >>> 1 - if decide ((N >>> 1).toNat < (E.w 7).toNat) = true then E.w 7 >>> 1 else E.w 7).toNat =
+      N.toNat / 2 - ch := by
+    rw [BitVec.toNat_sub_of_le (by rw [BitVec.le_def, hchv, hon]; exact hch_le), hchv, hon]
+  have htreeN : (BitVec.ofNat 64 tree).toNat = tree := by rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt htree]
+  simp only [htreeN, hcl, hidx] at hT1 hroot
+  generalize hMB : (decide ((E.w 0 + 1#64).toNat < (E.w 1).toNat) &&
+      decide (cellWord E.heap (E.w 3 + E.w 0 <<< 2 + 4#64) 0 = N ^^^ 1#64)) = MB at hS1 hT1 hroot hnext
+  have hhp1 : (E.w 0 + 1#64).toNat = (E.w 0).toNat + 1 := toNat_add_small _ 1 (by omega)
+  have htp1 : (E.w 1 + 1#64).toNat = (E.w 1).toNat + 1 := toNat_add_small _ 1 htp
+  have hhb : E.w 3 + E.w 0 <<< 2 + 4#64 = E.w 3 + BitVec.ofNat 64 (4 * ((E.w 0).toNat + 1)) := by
+    rw [shl2_ofNat, BitVec.add_assoc, ofNat4_succ]
+  have hta : E.w 3 + E.w 1 <<< 2 = E.w 3 + BitVec.ofNat 64 (4 * (E.w 1).toNat) := by rw [shl2_ofNat]
+  have hsa : E.w 4 + (E.w 2 <<< 1 + E.w 2) = E.w 4 + BitVec.ofNat 64 (3 * (E.w 2).toNat) := by rw [idx3_ofNat]
+  have hitemT : itemAt E.heap (E.w 3) (E.w 1).toNat =
+      (N.toNat / 2, dig6 fun k => cellWord E.heap (E.w 3 + E.w 1 <<< 2) (1 + k)) := by
+    simp only [itemAt, ← hta, hT0, hon]
+  have hchh : ch ≤ (E.w 7).toNat := by simp only [ch]; split <;> omega
+  have hclose : ∀ (hpnB spB : BitVec 64), (E.w 0).toNat + 1 ≤ hpnB.toNat → hpnB.toNat ≤ (E.w 1).toNat →
+      N.toNat / 2 ≠ 1 →
+      Called E (BitVec.ofNat 64 rid) hpnB (E.w 1 + 1#64) [spB, E.w 3, E.w 4, E.w 5,
+        if decide ((N >>> 1).toNat < (E.w 7).toNat) = true then E.w 6 + 1#64 else E.w 6,
+        if decide ((N >>> 1).toNat < (E.w 7).toNat) = true then E.w 7 >>> 1 else E.w 7] →
+      ∃ f, qrun tree f cl ch (climbQ E.heap (E.w 3) hpnB.toNat (E.w 1).toNat ++
+        [(N.toNat / 2, dig6 fun k => cellWord E.heap (E.w 3 + E.w 1 <<< 2) (1 + k))])
+        (sibsOf E.heap (E.w 4) spB.toNat (E.w 5).toNat) = some (dig6 fun k => heapStream E.heap 0#64 (rootPos + k), []) := by
+    intro hpnB spB h1 h2 h3 hc
+    have G := hIH _ _ _ hc
+    unfold ClimbG at G
+    simp only [List.getD_cons_succ, List.getD_cons_zero] at G
+    rw [htp1, climbQ_snoc _ _ _ _ h2, hitemT, hcl, hchv] at G
+    have hsplit := climbQ_split E.heap (E.w 3) ((E.w 0).toNat + 1) hpnB.toNat (E.w 1).toNat h1 h2
+    have hlh := log2_half N.toNat hn.1
+    refine G (by omega) (fun x hx => ?_) ?_ ?_
+    · rcases List.mem_append.mp hx with hx | hx
+      · have := hQ x (List.mem_cons_of_mem _ (by rw [hsplit]; exact List.mem_append_right _ hx))
+        exact ⟨this.1, by omega⟩
+      · rw [List.mem_singleton] at hx
+        subst hx
+        exact ⟨by omega, hch_le⟩
+    · rw [phi_append, phi_cons, show phi [] = 0 from rfl]
+      rw [hsplit, phi_append] at hphi
+      simp only
+      omega
+    · simp only [cl, ch]; split <;> omega
+  have hS0 : (E.w 2).toNat = (E.w 5).toNat → sibsOf E.heap (E.w 4) (E.w 2).toNat (E.w 5).toNat = [] :=
+    fun h => sibsOf_nil _ _ _ _ (by omega)
+  have hon1 : N.toNat / 2 = 1 → N >>> 1 = 1#64 := fun h => BitVec.eq_of_toNat_eq (by rw [hon, h]; rfl)
+  have hon1' : N.toNat / 2 ≠ 1 → N >>> 1 ≠ 1#64 := fun h e => h (by rw [← hon, e]; rfl)
+  -- a lone node: the next sibling
+  have hsingle : MB = false → (∀ m e r', climbQ E.heap (E.w 3) ((E.w 0).toNat + 1) (E.w 1).toNat = (m, e) :: r' →
+      m ≠ N.toNat ^^^ 1) → ∃ f, qrun tree f (E.w 6).toNat (E.w 7).toNat
+        ((N.toNat, dig6 fun k => cellWord E.heap (E.w 3 + E.w 0 <<< 2) (1 + k)) ::
+          climbQ E.heap (E.w 3) ((E.w 0).toNat + 1) (E.w 1).toNat)
+        (sibsOf E.heap (E.w 4) (E.w 2).toNat (E.w 5).toNat) = some (dig6 fun k => heapStream E.heap 0#64 (rootPos + k), []) := by
+    intro hF hr
+    subst hF
+    have hsp := hS1 rfl
+    simp only [Bool.false_eq_true, ite_false] at hT1 hroot hnext
+    let D := dig6 fun k => cellWord E.heap (E.w 3 + E.w 0 <<< 2) (1 + k)
+    let sb := sibAt E.heap (E.w 4) (E.w 2).toNat
+    let OUT := if N.toNat % 2 == 0 then hashNode tree cl (N.toNat / 2 - ch) D sb
+      else hashNode tree cl (N.toNat / 2 - ch) sb D
+    have hsel : hashNode tree cl (N.toNat / 2 - ch)
+        (dig6 fun k => if N.getLsbD 0 = true then cellWord E.heap (E.w 4 + (E.w 2 <<< 1 + E.w 2)) k
+          else cellWord E.heap (E.w 3 + E.w 0 <<< 2) (1 + k))
+        (dig6 fun k => if N.getLsbD 0 = true then cellWord E.heap (E.w 3 + E.w 0 <<< 2) (1 + k)
+          else cellWord E.heap (E.w 4 + (E.w 2 <<< 1 + E.w 2)) k) = OUT := by
+      simp only [OUT, D, sb, sibAt, ← hsa, getLsbD0]
+      by_cases hodd : N.toNat % 2 = 1
+      · simp [hodd]
+      · have h0 : N.toNat % 2 = 0 := by omega
+        simp [hodd, h0]
+    rw [hsel] at hT1 hroot
+    have hsp1 : (E.w 2 + 1#64).toNat = (E.w 2).toNat + 1 := toNat_add_small _ 1 (by omega)
+    rw [sibsOf_cons _ _ _ _ hsp]
+    refine climb_close (rest := climbQ E.heap (E.w 3) ((E.w 0).toNat + 1) (E.w 1).toNat)
+      (x := (N.toNat / 2, OUT)) (S' := sibsOf E.heap (E.w 4) ((E.w 2).toNat + 1) (E.w 5).toNat) (cl := cl) (ch := ch)
+      ?_ (fun h1 => ?_) fun h1 => ?_
+    · rw [qstep_single _ _ _ _ _ _ _ hr]
+      simp [climbOne, OUT, cl, ch, D, sb]
+    · obtain ⟨h2, h3⟩ := hroot (hon1 h1)
+      refine ⟨h2.symm, sibsOf_nil _ _ _ _ ?_⟩
+      have := congrArg BitVec.toNat h3
+      rw [hsp1] at this; omega
+    · have := hclose (E.w 0 + 1#64) (E.w 2 + 1#64) (by omega) (by omega) h1 (hnext (hon1' h1))
+      rw [hhp1, hsp1, hT1] at this
+      exact this
+  by_cases hB : (E.w 0).toNat + 1 < (E.w 1).toNat
+  · have hc2 := climbQ_cons E.heap (E.w 3) _ _ hB
+    have hit1 : itemAt E.heap (E.w 3) ((E.w 0).toNat + 1) =
+        ((cellWord E.heap (E.w 3 + BitVec.ofNat 64 (4 * ((E.w 0).toNat + 1))) 0).toNat,
+          dig6 fun k => cellWord E.heap (E.w 3 + BitVec.ofNat 64 (4 * ((E.w 0).toNat + 1))) (1 + k)) := rfl
+    by_cases hm : (cellWord E.heap (E.w 3 + BitVec.ofNat 64 (4 * ((E.w 0).toNat + 1))) 0).toNat = N.toNat ^^^ 1
+    · have hMBt : MB = true := by
+        rw [← hMB, hhp1, hhb]
+        simp only [Bool.and_eq_true, decide_eq_true_eq]
+        exact ⟨hB, BitVec.eq_of_toNat_eq (by rw [BitVec.toNat_xor, hm]; rfl)⟩
+      subst hMBt
+      simp only [ite_true] at hT1 hroot hnext
+      rw [hhb] at hT1 hroot
+      rw [hc2, hit1, hm]
+      have hhp2 : (E.w 0 + 2#64).toNat = (E.w 0).toNat + 2 := toNat_add_small _ 2 (by omega)
+      refine climb_close (qstep_merge tree (E.w 6).toNat (E.w 7).toNat N.toNat _ _ _ _) (fun h1 => ?_) fun h1 => ?_
+      · obtain ⟨h2, h3⟩ := hroot (hon1 h1)
+        exact ⟨h2.symm, hS0 (congrArg BitVec.toNat h3)⟩
+      · have := hclose (E.w 0 + 2#64) (E.w 2) (by omega) (by omega) h1 (hnext (hon1' h1))
+        rw [hhp2, hT1] at this
+        exact this
+    · refine hsingle ?_ fun m e r' h => ?_
+      · rw [← hMB, hhp1, hhb]
+        simp only [Bool.and_eq_false_iff, decide_eq_false_iff_not]
+        exact Or.inr fun h => hm (by rw [h, BitVec.toNat_xor]; rfl)
+      · rw [hc2, hit1] at h
+        simp only [List.cons.injEq, Prod.mk.injEq] at h
+        rw [← h.1.1]; exact hm
+  · refine hsingle ?_ fun m e r' h => ?_
+    · rw [← hMB, hhp1]
+      simp only [Bool.and_eq_false_iff, decide_eq_false_iff_not]
+      exact Or.inl hB
+    · simp [climbQ, show (E.w 1).toNat - ((E.w 0).toNat + 1) = 0 by omega] at h
+
+#assert_std_axioms climb_close toNat_add_small climbQ_split qstep_merge qstep_single getLsbD0 climb_step climbQ_cons climbQ_snoc sibsOf_cons sibsOf_nil phi_cons phi_append log2_half shl2_ofNat
   idx3_ofNat ofNat4_succ
 
 end PanZk.Zkvm.TransparentOpeningClimb
