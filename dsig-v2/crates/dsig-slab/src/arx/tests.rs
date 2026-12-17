@@ -215,3 +215,70 @@ fn plain_mode_matches_the_transparent_prover() {
     assert_eq!(ca, cb);
     assert_eq!(pa.field_count(), Some(co.hidden_shape(&layout).sends));
 }
+
+const SHA256: &[u8] = include_bytes!("../../descriptors/sha256_compress.arxp");
+const SHA512: &[u8] = include_bytes!("../../descriptors/sha512_compress.arxp");
+
+const SHA256_H0: [u64; 8] = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];
+const SHA512_H0: [u64; 8] = [
+    0x6a09e667f3bcc908, 0xbb67ae8584caa73b, 0x3c6ef372fe94f82b, 0xa54ff53a5f1d36f1,
+    0x510e527fade682d1, 0x9b05688c2b3e6c1f, 0x1f83d9abfb41bd6b, 0x5be0cd19137e2179,
+];
+
+/// The emitted programs compute FIPS 180-4's compression of the one-block "abc" message
+/// (Lean: `Sha256Arx.prog_eval`, `Sha512Arx.prog_eval`).
+#[test]
+fn emitted_sha2_programs_hash_abc() {
+    let p = ArxProgram::from_bytes(SHA256).unwrap();
+    assert_eq!((p.width, p.inputs, p.advice_words(), p.outputs.len()), (32, 24, 728, 8));
+    let mut inp = SHA256_H0.to_vec();
+    inp.extend([0x61626380u64]);
+    inp.extend([0u64; 14]);
+    inp.push(0x18);
+    assert_eq!(
+        p.outputs_of(&inp),
+        [0xba7816bf, 0x8f01cfea, 0x414140de, 0x5dae2223, 0xb00361a3, 0x96177a9c, 0xb410ff61, 0xf20015ad]
+    );
+    let p = ArxProgram::from_bytes(SHA512).unwrap();
+    assert_eq!((p.width, p.inputs, p.advice_words(), p.outputs.len()), (64, 24, 920, 8));
+    let mut inp = SHA512_H0.to_vec();
+    inp.push(0x6162638000000000);
+    inp.extend([0u64; 14]);
+    inp.push(0x18);
+    assert_eq!(
+        p.outputs_of(&inp),
+        [
+            0xddaf35a193617aba, 0xcc417349ae204131, 0x12e6fa4e89a97ea2, 0x0a9eeee64b55d39a,
+            0x2192992a274fc1a8, 0x36ba3c23a3feebbd, 0x454d4423643ce80e, 0x2a9ac94fa54ca49f,
+        ]
+    );
+}
+
+fn sha_batch(bytes: &[u8], n: usize, seed: u64) -> (ArxProgram, Layout, Vec<u64>) {
+    let p = ArxProgram::from_bytes(bytes).unwrap();
+    let layout = Layout::new(&[("arx", ArxCo::vars(&p, n))]).unwrap();
+    let co = ArxCo::new(&p, layout.id("arx").unwrap(), n).unwrap();
+    let mut rng = dsig_field::rng::SplitMix64::new(seed);
+    let ins: Vec<Vec<u64>> = (0..n).map(|_| (0..p.inputs).map(|_| rng.next_u64() & mask(p.width)).collect()).collect();
+    let mut words = vec![0u64; layout.words()];
+    co.fill(&layout, &ins, &mut words);
+    (p, layout, words)
+}
+
+/// Batches of SHA-256 and SHA-512 compressions on random chaining values and blocks prove and
+/// verify, in both modes, and a changed digest bit in one of them is not accepted.
+#[test]
+fn sha2_compression_batches_prove() {
+    for (bytes, n) in [(SHA256, 2), (SHA256, 64), (SHA512, 1), (SHA512, 16)] {
+        let (p, layout, mut words) = sha_batch(bytes, n, 11);
+        let co = ArxCo::new(&p, layout.id("arx").unwrap(), n).unwrap();
+        let t = std::time::Instant::now();
+        let size = run(&co, &layout, &words).unwrap();
+        eprintln!("arx sha{} x{n}: proof {size} B, prove+verify {:.1} ms", p.width * 8, t.elapsed().as_secs_f64() * 1e3);
+        hidden(&p, n, &words, &layout, &co).unwrap();
+        let at = co.slot_bit(n - 1, co.output_word(7), 1);
+        let range = layout.word_range(co.seg);
+        words[range.start + at / 64] ^= 1 << (at % 64);
+        assert!(run(&co, &layout, &words).is_err());
+    }
+}
