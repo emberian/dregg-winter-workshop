@@ -838,8 +838,8 @@ impl WordResponses {
 // The selector and six low rounds still read each sparse gate form. A
 // part's cell sum and its expansion over the low rounds are the same for
 // every vector; a vector's weight only selects which expanded words each of
-// its 64 shifts adds. The expansion is kept as Poly64 limbs, so a selection
-// is a sum of limb rows.
+// its 64 shifts adds. The expansion is kept as Poly64 limbs in sixteen
+// four-bit tables, so a selection is a sum of at most sixteen limb rows.
 #[allow(clippy::too_many_arguments)]
 fn make_rows(
     shape: &Shape,
@@ -855,6 +855,7 @@ fn make_rows(
     let lanes = 1 << shape.group;
     let mut rows = vec![vec![[0; WIDTH]; lanes * 64]; weights.len()];
     let mut acc = vec![Z; sparse.stencil.len()];
+    let mut tables = vec![[0u64; LIMBS]; 256];
     for i in 4..lanes {
         for (n, part) in parts.iter().enumerate() {
             let mut word = [Z; 64];
@@ -889,10 +890,20 @@ fn make_rows(
                     word[t] = word[2 * t] + v[k] * (word[2 * t] + word[2 * t + 1]);
                 }
             }
-            let mut limbs = [[0u64; LIMBS]; 64];
-            for (l, b) in limbs.iter_mut().zip(&bits) {
+            // Entry m of table c sums the rows of positions 4c + j over the
+            // bits j of m: a selection adds one entry per nonzero nibble.
+            for (p, b) in bits.iter().enumerate() {
+                let row = &mut tables[16 * (p / 4) + (1 << (p % 4))];
                 for (h, &x) in b.iter().enumerate() {
-                    l[3 * h..3 * h + 3].copy_from_slice(&to_bits(x));
+                    row[3 * h..3 * h + 3].copy_from_slice(&to_bits(x));
+                }
+            }
+            for c in 0..16 {
+                for m in [3usize, 5, 6, 7, 9, 10, 11, 12, 13, 14, 15] {
+                    let (rest, bit) = (16 * c + (m & (m - 1)), 16 * c + (m & m.wrapping_neg()));
+                    for h in 0..LIMBS {
+                        tables[16 * c + m][h] = tables[rest][h] ^ tables[bit][h];
+                    }
                 }
             }
             for (out, w) in rows.iter_mut().zip(weights) {
@@ -901,12 +912,19 @@ fn make_rows(
                     continue;
                 }
                 for (q, r) in out[64 * i..][..64].iter_mut().enumerate() {
-                    let mut x = (a * K::new(1 << q)).to_bits();
-                    while x != 0 {
-                        for (y, &z) in r[..LIMBS].iter_mut().zip(&limbs[x.trailing_zeros() as usize]) {
-                            *y ^= z;
+                    let x = (a * K::new(1 << q)).to_bits();
+                    let mut sum = [0u64; LIMBS];
+                    for c in 0..16 {
+                        let m = (x >> (4 * c)) as usize & 15;
+                        if m != 0 {
+                            let entry = &tables[16 * c + m];
+                            for h in 0..LIMBS {
+                                sum[h] ^= entry[h];
+                            }
                         }
-                        x &= x - 1;
+                    }
+                    for h in 0..LIMBS {
+                        r[h] ^= sum[h];
                     }
                 }
             }
