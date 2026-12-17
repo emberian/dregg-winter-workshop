@@ -525,3 +525,79 @@ fn the_direct_opening_proves_the_batch() {
     let co = ArxCo::in_layout(&p, &layout, "arx", 8).unwrap();
     run_direct(&co, &layout, &words).unwrap();
 }
+
+/// The operand words of [`ArxProgram::operands`], one instance at a time: the reference.
+fn operand_tables_by_slot(co: &ArxCo<'_>, instances: usize, seg_a: &[u64], seg_b: &[u64]) -> [Vec<u64>; 2] {
+    let p = co.program;
+    let kp = 1usize << p.k_vars();
+    let per = p.per_word();
+    let groups = instances / per;
+    let (mut a, mut b) = (vec![0u64; kp * groups], vec![0u64; kp * groups]);
+    let mut ops = vec![[0u64; 3]; p.constraints()];
+    for g in 0..groups {
+        for h in 0..per {
+            p.operands(&co.read_slot(seg_a, seg_b, g * per + h), &mut ops);
+            for (k, o) in ops.iter().enumerate() {
+                a[g * kp + k] |= o[0] << (h * p.width);
+                b[g * kp + k] |= o[1] << (h * p.width);
+            }
+        }
+    }
+    [a, b]
+}
+
+/// Segments of arbitrary bits (not runs of the program): zeros, ones, sparse and random words.
+fn arbitrary_words(n: usize, rng: &mut dsig_field::rng::SplitMix64) -> Vec<u64> {
+    (0..n)
+        .map(|_| match rng.next_u64() % 6 {
+            0 => 0,
+            1 => u64::MAX,
+            2 => 1u64 << (rng.next_u64() % 64),
+            _ => rng.next_u64(),
+        })
+        .collect()
+}
+
+/// The lane kernel computes the reference's operand words on arbitrary segments, for every
+/// emitted program and the test programs, at group counts below, at and above the lane count.
+#[test]
+fn the_lane_kernel_computes_the_operand_words() {
+    let programs = [mini(32), mini(64), products(), ArxProgram::from_bytes(BLAKE3).unwrap(), ArxProgram::from_bytes(SHA256).unwrap(), ArxProgram::from_bytes(SHA512).unwrap()];
+    let mut rng = dsig_field::rng::SplitMix64::new(29);
+    for p in &programs {
+        let (sa, sb) = p.sub_slots();
+        for log_n in [1usize, 2, 4, 5] {
+            let n = 1usize << log_n;
+            if n < p.per_word() {
+                continue;
+            }
+            let co = ArxCo::new(p, &[(SegId(0), sb.map(|_| SegId(1)))], n).unwrap();
+            let seg_a = arbitrary_words(((n << sa) / 64).max(1), &mut rng);
+            let seg_b = sb.map_or_else(Vec::new, |sb| arbitrary_words(((n << sb) / 64).max(1), &mut rng));
+            assert_eq!(co.operand_tables(n, &seg_a, &seg_b), operand_tables_by_slot(&co, n, &seg_a, &seg_b), "w {} n {n}", p.width);
+        }
+    }
+}
+
+/// The block-ordered fold is the sum of the slots weighed by `eq(r, .)`.
+#[test]
+fn the_fold_is_the_weighed_sum_of_the_slots() {
+    let p = mini(32);
+    let co = ArxCo::new(&p, &[(SegId(0), None)], 2).unwrap();
+    let mut rng = dsig_field::rng::SplitMix64::new(31);
+    for (sv, log_n) in [(6usize, 0usize), (6, 3), (7, 6), (8, 7), (6, 9)] {
+        let n = 1usize << log_n;
+        let seg = arbitrary_words((n << sv) / 64, &mut rng);
+        let r: Vec<BinExt> = (0..log_n).map(|_| BinExt(core::array::from_fn(|_| dsig_binfield::GF2_64::new(rng.next_u64())))).collect();
+        let eq = eq_table(&r);
+        let by_def: Vec<BinExt> = (0..1usize << sv)
+            .map(|pos| {
+                (0..n).fold(BinExt::ZERO, |acc, i| {
+                    let bit = (i << sv) | pos;
+                    if (seg[bit / 64] >> (bit % 64)) & 1 == 1 { acc ^ eq[i] } else { acc }
+                })
+            })
+            .collect();
+        assert_eq!(co.fold_instances(&seg, sv, &r), by_def, "sv {sv} n {n}");
+    }
+}
