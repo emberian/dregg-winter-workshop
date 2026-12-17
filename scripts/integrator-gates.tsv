@@ -297,7 +297,6 @@ semvm-shrink	panzk-zkvm	lib	-	sem_vm::tests::book_region_encodings_expand_to_the
 leansbpf	path:dreggference/crates/weth-transfer-rs	test:lean_sbpf_weth_litesvm	-	-	light	-	--nocapture
 leansbpf	path:dreggference/crates/voice-cell-rs	test:lean_sbpf_voice_litesvm	-	-	light	-	--nocapture
 circuit-ir-bench	panzk-zkvm	test:checked_lanes	-	sixteen_reduced_lanes	light	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--nocapture
-solcost	dsig-solana-sbf	test:svm_pq_zk_verifier	-	litesvm_sbfv3_benchmark2_conservation_k4	light	DSIG_SOLANA_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/dsig_solana_sbf.so	--nocapture
 costmodel	dsig-binfield	test:lean_binpcs_plan	-	-	light	-	-
 evmlift-receipt	dreggference-sdk	test:evm_plain_cycle	-	plain_run	heavy	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--nocapture
 costmodel	dsig-binfield	test:lean_opening_bytes	-	-	light	-	-
@@ -309,5 +308,6 @@ costmodel	dsig-binfield	test:opening_timing	-	-	heavy	DSIG_THREADS=1 RAYON_NUM_T
 ethlc	panzk-zkvm	test:eth_light_bls	-	recorded_mainnet_updates_verify_with_their_aggregates_proved	heavy	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--ignored --nocapture
 ethlc	panzk-zkvm	test:eth_light_bls	-	recorded_mainnet_aggregates_verify_natively_with_blst	light	-	--nocapture
 intmul-leanc	dsig-slab	lib	-	intmul_lean::tests::	light	-	-
-memtable	dsig-slab	lib	-	mem_table::tests::	light	-	-
+lv-fs3	dsig-binfield	lib	-	pcs::verify_kat::codeword0_kat_file_is_current	light	-	--exact
 solcons	panzk-zkvm	lib	-	simd_jit::tests::packed_lane_adder_solves_lane_by_lane simd_jit::tests::feedback_matches_serial_rows simd_jit::tests::simd_jit_all_shift_ops	light	-	-
+memtable	dsig-slab	lib	-	mem_table::tests::	light	-	-
