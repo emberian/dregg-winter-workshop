@@ -412,3 +412,64 @@ fn check_affine(compact: bool, depths: [usize; 3], domain: usize, rows: usize) {
         words[affine + word] ^= 1;
     }
 }
+
+// Two tables' stage-0 folds combine by the index weights: on the table
+// `combine` assigns, slot `combined(2)` of every draw holds
+// `e_0 fold_0 + e_1 fold_1`, the rows and links hold, and they bind the
+// weights, the other table's fold and the combination.
+#[test]
+fn folds_of_two_tables_combine_by_the_index_weights() {
+    use dsig_binfield::GF2_64;
+    use dsig_slab::Bits;
+
+    let layout = Layout::new(&[("affine", 24), ("affine1", 24), ("d", 22)]).unwrap();
+    let id = |name: &str| layout.id(name).unwrap();
+    let start = |name: &str| layout.word_range(id(name)).start;
+    let mut words = vec![0; layout.words()];
+    let mut rng = dsig_field::rng::SplitMix64::new(0x666f_6c64);
+    let mut sample = || BinExt([(); 5].map(|_| GF2_64(rng.next_u64())));
+    let (draws, cell) = (DRAWS, 7000);
+    let weights = [sample(), sample()];
+    for (i, &w) in weights.iter().enumerate() {
+        Region::write_slot(&mut words[start("d")..], 0, cell + i, 0, w);
+    }
+    let folds: Vec<[BinExt; 2]> = (0..draws).map(|_| [sample(), sample()]).collect();
+    for (q, pair) in folds.iter().enumerate() {
+        for (name, &v) in ["affine", "affine1"].into_iter().zip(pair) {
+            Region::write_slot(&mut words[start(name)..], SLOT_VARS, q, OUT[0], v);
+        }
+    }
+    let mut spec = crate::transition::wrap::opening::empty();
+    let fibers = [id("affine"), id("affine1")];
+    combine(&layout, &mut words, &mut spec, &fibers, (id("d"), cell), draws).unwrap();
+    spec.validate(&layout).unwrap();
+    for (q, pair) in folds.iter().enumerate() {
+        assert_eq!(
+            Region::read_slot(&words[start("affine")..], SLOT_VARS, q, combined(2)),
+            weights[0] * pair[0] ^ weights[1] * pair[1]
+        );
+    }
+    let check = |words: &[u64]| {
+        spec.check_witness(
+            &Bits {
+                layout: &layout,
+                words,
+            },
+            &[],
+        )
+    };
+    check(&words).unwrap();
+    let last = (draws - 1) << STRIDE;
+    for at in [
+        start("d") + 8 * (cell + 1),
+        start("affine1") + last + 8 * OUT[0],
+        start("affine") + last + 8 * OUT[0],
+        start("affine") + last + 8 * combined(2),
+        start("affine") + (SHARED << STRIDE) + 8 * WEIGHT,
+    ] {
+        words[at] ^= 1;
+        assert!(check(&words).is_err(), "unbound word {at}");
+        words[at] ^= 1;
+    }
+    assert!(combine(&layout, &mut words, &mut spec, &fibers[..1], (id("d"), cell), draws).is_err());
+}
