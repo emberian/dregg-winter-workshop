@@ -190,11 +190,12 @@ wibe	dreggference-node	bin:dreggfi-devnetd	-	authmesh_gate_and_presentation_json
 mesh-market	path:dreggference/crates/dreggference-fiat	lib	-	linked_decisions_match_the_lean_evaluation	light	-	-
 certcall-records	panzk-zkvm	test:witnessed_call_records	-	one_direction_opens_in_a_hiding_proof_and_verifies a_statement_for_other_records_or_another_secret_is_not_this_proofs the_notarized_call_opens_in_both_directions_against_its_signed_commitments one_call_opens_both_directions_and_checks_the_request_in_one_hiding_proof	heavy	-	--nocapture
 hashco	panzk-zkvm	test:hash_cost	-	-	heavy	HASH_COST_DIR=/home/hbox/lanes/dww-integ/hash-cost DSIG_THREADS=16 RAYON_NUM_THREADS=16	--ignored --nocapture --test-threads=1
-sidecar	dsig-circle-p256	lib	-	roundtrip fft_matches low_degree eq_table mac_link gkr montgomery_fields qcr1 rfc6979 ed25519_sidecar secp256k1_sidecar ecfft_25519 multi_round batch_params pinned_ecfft linear_form copy_factor input_layout chain_pin	light	-	-
+sidecar	dsig-circle-p256	lib	-	roundtrip fft_matches low_degree eq_table mac_link gkr montgomery_fields qcr1 rfc6979 ed25519_sidecar secp256k1_sidecar ecfft_25519 multi_round batch_params pinned_ecfft linear_form copy_factor input_layout chain_pin bls_pairing_sidecar bls_key_batch	light	-	-
 sidecar	dsig-circle-p256	test:lean_concrete_security	-	deployed_params	light	-	-
 sidecar	dsig-circle-p256	test:measure	-	measure_circle_p256	heavy	-	--ignored --nocapture --test-threads=1
 sidecar	dsig-circle-p256	test:measure	op-count	measure_ed25519_batch	heavy	ED25519_N=1,64,1024 SIDECAR_TRACE=1	--ignored --nocapture --test-threads=1
 sidecar	dsig-circle-p256	test:measure	op-count	measure_secp256k1_batch	heavy	SECP256K1_N=1,64,256 SIDECAR_TRACE=1	--ignored --nocapture --test-threads=1
+sidecar	dsig-circle-p256	test:measure	-	measure_bls12381_aggregate	heavy	BLS_N=512,1000 SIDECAR_TRACE=1	--ignored --nocapture --test-threads=1
 hashco	dsig-slab	lib	-	arx::	light	-	--nocapture
 intmul	dsig-slab	lib	-	intmul::tests::	light	-	-
 intmul	dsig-slab	lib	-	slab_circuit::tests::	light	-	-
@@ -232,7 +233,7 @@ zkinfer	dsig-hypergraph	test:clear_infer	-	measure_the_small_stack	heavy	-	--ign
 zkinfer	dsig-hypergraph	test:clear_infer	-	measure_the_tiny_stack	heavy	-	--ignored --nocapture
 semvm-cost	panzk-zkvm	lib	-	dag_pcd_reconvergent_diamond_cone_hiding_standard128_and_refusal_teeth in_circuit_recursive_claim_fold_reduces_k_children_and_refuses_tampering horizontal_megacircuit_sharding_associative_boundary_and_tree_folded_matrices successor_matches_verified_opening sem_vm_uniform_zkpcs_roundtrip_tiled_refusals_and_gp_restart	light	DSIG_THREADS=4	--test-threads=1 --nocapture
 evmlift	dreggference-sdk	test:evm_weth9_cycle	-	weth9_transfers_fold	heavy	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--nocapture
-provercore	dsig-sheetpan	lib	-	structured::tests::evaluator_tables_and_kept_sums_match_direct_evaluation structured::tests::shifted_and_child_eq_kernels_match_dense_sums	light	-	-
+provercore	dsig-sheetpan	lib	-	structured::tests::evaluator_tables_and_kept_sums_match_direct_evaluation structured::tests::shifted_and_child_eq_kernels_match_dense_sums weight_sink::tests::word_grids_match_their_word_products	light	-	-
 authmesh	dreggference-sdk	test:mesh_release	-	a_folded_claim_releases_through_two_seats_without_showing_its_chain	light	-	-
 authmesh	qsag-cred	lib	cap-fold	cap_fold::tests::presentation_round_trip_and_context_binding	light	-	-
 authmesh	panzk-zkvm	lib	-	bushel_cap_fold::tests::a_folded_presentation_authorizes bushel_cap_fold::tests::a_presentation_is_bound bushel_cap_fold::tests::enrollment_names_each_key	light	-	-
@@ -256,7 +257,12 @@ solcons-data	path:consensus/helius	bin:helius	-	wire::tests::	light	-	-
 certcall-response	panzk-zkvm	test:witnessed_response	-	the_fixture_response_body_is_checked_and_its_reveals_proved_in_one_hiding_proof public_cells_other_than_the_responses_trap	heavy	-	--nocapture
 certcall-response	panzk-zkvm	lib	-	witnessed_response::	light	-	-
 toolcalls	keygate-witness	test:tool_call	-	-	heavy	-	--nocapture
+toolcalls	dreggference-node	test:open_agent_tool_episode	-	-	heavy	-	--nocapture
 mesh-market	dreggference-node	test:market_pool5	-	market_settles_on_pool5_deposit_retain_onward_and_withdraw	heavy	-	--ignored --nocapture --exact
+sp-leaf	dsig-sheetpan	test:cycle	-	mixer_cycle_from_stated_leaves	light	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--nocapture
 ethlc	panzk-zkvm	test:eth_light_step	-	recorded_mainnet_bootstraps_and_updates_prove_one_by_one	light	DSIG_THREADS=4	--nocapture
 ethlc	panzk-zkvm	test:eth_light_cycle	-	six_mainnet_periods_fold_into_one_receipt	heavy	ETH_STEP_DIR=/tank/lanes/dww-integ/eth-step DSIG_THREADS=4 RAYON_NUM_THREADS=4	--ignored --nocapture
+authmesh	dreggference-sdk	lib	-	a_scoped_name_is_updated_on_the_authority_of_its_controller	light	-	-
+authmesh	panzk-zkvm	test:cell_tab	-	-	light	-	-
+zkinfer	panzk-zkvm	test:infer_cycle	-	a_block_of_nano_tokens_folds_into_one_receipt	heavy	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--nocapture
 sp-evaluator	dsig-sheetpan	test:cycle	-	mixer_cycle_compiled_key_weight	light	-	--nocapture
