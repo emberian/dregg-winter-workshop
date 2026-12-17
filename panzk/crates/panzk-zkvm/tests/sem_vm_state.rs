@@ -74,8 +74,8 @@ fn the_tab_turn_book_declares_its_interface_and_has_the_lean_digest() {
     let book = SemVmProgram::embedded_tab_turn().unwrap();
     assert_eq!(book.state_abi(), Some(StateAbi { nargs: 5, nouts: 3 }));
     let hex: String = book.book_digest().iter().map(|b| format!("{b:02x}")).collect();
-    let line = include_str!("../artifacts/sem_vm/state_book_digests.txt");
-    assert_eq!(line.trim(), format!("tab_turn.semstate {hex}"));
+    let lines = include_str!("../artifacts/sem_vm/state_book_digests.txt");
+    assert!(lines.lines().any(|l| l == format!("tab_turn.semstate {hex}")));
     // A statement of another width is refused before any proof is read.
     let exec = run(&book, OPENED, root(OPENED), settle(300, 0, 1_000));
     let mut narrow = exec.statement.clone();
@@ -218,4 +218,128 @@ fn turns_whose_roots_meet_compose_and_a_refused_call_leaves_the_escrow() {
     let mut moved = stmt.clone();
     moved.pre_root = root(OPENED);
     assert!(!accepts(&book, &moved, proof));
+}
+
+/// The batch book's context words after `n, caller`: `actor0 actor1 actor2 floor ceil era` (Lean
+/// `SemVmTabBatchSound.tabCtxWords` without its first word).
+type Ctx = [u64; 6];
+
+/// A batch's arena: the escrow's eight cells (cells `0..3`), then one cell `(tag, x)` per call.
+fn batch_arena(cells: Cells, ops: &[(u64, u64)]) -> Vec<u64> {
+    cells.iter().copied().chain(ops.iter().flat_map(|&(t, x)| [t, x])).collect()
+}
+
+/// What the pinned Lean step says of the batch: the cells after the last call and the totals
+/// `[accepted, asset, delta]` (Lean `SemVmTabBatch.aggW`).
+fn lean_batch(cells: Cells, caller: u64, ctx: Ctx, ops: &[(u64, u64)]) -> (Cells, [u64; 3]) {
+    let mut at = cells;
+    let mut tot = [0u64; 3];
+    for &(tag, x) in ops {
+        let actor = match tag {
+            0 => ctx[0],
+            1 => ctx[1],
+            _ => ctx[2],
+        };
+        let (after, [why, d_asset, d_delta]) = lean_step(at, [tag, x, caller, actor, ctx[3], ctx[4], ctx[5]]);
+        tot[0] += u64::from(why == 0);
+        tot[1] |= d_asset;
+        tot[2] = tot[2].wrapping_add(d_delta);
+        at = after;
+    }
+    (at, tot)
+}
+
+fn run_batch(book: &SemVmProgram, cells: Cells, pre: Root, caller: u64, ctx: Ctx, ops: &[(u64, u64)]) -> SemExecution {
+    let n = ops.len() as u64;
+    book.execute_with_args(0, n, caller, &ctx, n + 1, pre, batch_arena(cells, ops)).expect("the batch runs")
+}
+
+#[test]
+fn the_tab_batch_book_declares_its_interface_and_has_the_lean_digest() {
+    let book = SemVmProgram::embedded_tab_batch().unwrap();
+    assert_eq!(book.state_abi(), Some(StateAbi { nargs: 6, nouts: 3 }));
+    let hex: String = book.book_digest().iter().map(|b| format!("{b:02x}")).collect();
+    let lines = include_str!("../artifacts/sem_vm/state_book_digests.txt");
+    assert!(lines.lines().any(|l| l == format!("tab_batch.semstate {hex}")));
+}
+
+#[test]
+fn a_batch_of_calls_is_one_transition_of_the_lean_step() {
+    let book = SemVmProgram::embedded_tab_batch().unwrap();
+    // The payee settles on the payer's grant: 100, a stale 50, 300, past the budget, then the payer
+    // rolls the expiry and the payee settles to 450.
+    let ctx: Ctx = [PAYER, PAYER, PAYER, 0, 1_000, 50];
+    let ops = [(0, 100), (0, 50), (0, 300), (0, 2_000), (1, 200), (0, 450)];
+    let (after, totals) = lean_batch(OPENED, PAYEE, ctx, &ops);
+    assert_eq!((after[3], after[4]), (200, 450));
+    assert_eq!(totals, [4, 7, 0u64.wrapping_sub(450)], "four accepted calls drew 450 of asset 7");
+
+    let exec = run_batch(&book, OPENED, root(OPENED), PAYEE, ctx, &ops);
+    let stmt = &exec.statement;
+    assert_eq!(stmt.outcome, SemOutcome::Ok);
+    assert_eq!(stmt.settled_root, root(after), "the post-state root commits the Lean fold's last cells");
+    assert_eq!(stmt.outs, totals);
+
+    let proof = prove(&book, &exec, 20);
+    let bytes = proof.to_bytes();
+    let decoded = SemVmZkProof::from_bytes(&bytes).expect("canonical proof bytes");
+    assert!(accepts(&book, stmt, &decoded));
+    println!("tab batch of {}: proof {} B, activations {:?}", ops.len(), bytes.len(), exec.activation_counts);
+
+    // Each public word is bound: the count, the context and every total.
+    let mut other = stmt.clone();
+    other.arg0 = 5;
+    assert!(!accepts(&book, &other, &proof), "another count");
+    let mut other = stmt.clone();
+    other.args[4] = 449; // ceil
+    assert!(!accepts(&book, &other, &proof), "another allowance ceiling");
+    let mut other = stmt.clone();
+    other.outs[0] = 5;
+    assert!(!accepts(&book, &other, &proof), "another number of accepted calls");
+    let mut other = stmt.clone();
+    other.settled_root[0] ^= 1;
+    assert!(!accepts(&book, &other, &proof), "another post-state root");
+}
+
+#[test]
+fn a_batch_ends_where_its_single_turns_end() {
+    // The single-call book and the batch book agree: proving the calls one by one settles the root
+    // the batch settles, and the batch's totals are the sums of the turns' outputs.
+    let single = SemVmProgram::embedded_tab_turn().unwrap();
+    let batch = SemVmProgram::embedded_tab_batch().unwrap();
+    let ctx: Ctx = [PAYER, PAYER, PAYER, 0, 1_000, 50];
+    let ops = [(0, 300), (0, 450), (1, 120), (0, 1_200)];
+    let mut cells = OPENED;
+    let mut tot = [0u64; 3];
+    for &(tag, x) in &ops {
+        let call = [tag, x, PAYEE, PAYER, ctx[3], ctx[4], ctx[5]];
+        let exec = run(&single, cells, root(cells), call);
+        let (after, outs) = lean_step(cells, call);
+        assert_eq!(exec.statement.settled_root, root(after));
+        tot[0] += u64::from(outs[0] == 0);
+        tot[1] |= outs[1];
+        tot[2] = tot[2].wrapping_add(outs[2]);
+        cells = after;
+    }
+    let exec = run_batch(&batch, OPENED, root(OPENED), PAYEE, ctx, &ops);
+    assert_eq!(exec.statement.settled_root, root(cells));
+    assert_eq!(exec.statement.outs, tot);
+}
+
+#[test]
+fn a_batch_on_cells_that_do_not_open_its_root_or_with_an_unknown_tag_settles_nothing() {
+    let book = SemVmProgram::embedded_tab_batch().unwrap();
+    let ctx: Ctx = [PAYER, PAYER, PAYER, 0, 1_000, 50];
+    let mut inflated = OPENED;
+    inflated[1] = 1_000_000;
+    let exec = run_batch(&book, inflated, root(OPENED), PAYEE, ctx, &[(0, 300), (0, 5_000)]);
+    assert_eq!((exec.statement.outcome, exec.statement.settled_root), (SemOutcome::Trap, root(OPENED)));
+    let proof = prove(&book, &exec, 21);
+    assert!(accepts(&book, &exec.statement, &proof));
+    // An unknown tag in the third call traps the whole batch.
+    let exec = run_batch(&book, OPENED, root(OPENED), PAYEE, ctx, &[(0, 300), (1, 200), (7, 0)]);
+    assert_eq!((exec.statement.outcome, exec.statement.settled_root), (SemOutcome::Trap, root(OPENED)));
+    // A batch of no calls is refused.
+    let exec = run_batch(&book, OPENED, root(OPENED), PAYEE, ctx, &[]);
+    assert_eq!(exec.statement.outcome, SemOutcome::Trap);
 }

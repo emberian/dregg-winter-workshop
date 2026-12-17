@@ -426,7 +426,12 @@ pub const CHACHA20_BLOCK_SEMBOOK_SHA256: &str = "bba627453a093ab6d6985dea6f2d709
 /// The Bushel tab escrow step as a state book (Lean `PanZk.Zkvm.SemVmTabTurn.tabTurnStateBook`;
 /// its digest is the line of `artifacts/sem_vm/state_book_digests.txt`).
 pub const TAB_TURN_SEMSTATE: &[u8] = include_bytes!("../artifacts/sem_vm/tab_turn.semstate");
-pub const TAB_TURN_SEMSTATE_SHA256: &str = "3845bb27a85d88a49f0b2a36cfc1f24a54eb63365c780676e07a234e115743ab";
+pub const TAB_TURN_SEMSTATE_SHA256: &str = "6ef9963f4a79f09c913703d754a39fb6b82f6f9ac6a1c7a21159dd933d55a179";
+
+/// `n` Bushel tab escrow calls under one context as a state book (Lean
+/// `PanZk.Zkvm.SemVmTabBatch.tabBatchStateBook`; digest line in `state_book_digests.txt`).
+pub const TAB_BATCH_SEMSTATE: &[u8] = include_bytes!("../artifacts/sem_vm/tab_batch.semstate");
+pub const TAB_BATCH_SEMSTATE_SHA256: &str = "a705735fce377717e80eb252e29eaca471e724742334f78cf06616ab5fd5aa55";
 
 fn sha256_hex(bytes: &[u8]) -> String {
     sha256(bytes).iter().map(|b| format!("{b:02x}")).collect()
@@ -2997,6 +3002,21 @@ impl SemVmProgram {
             return Err(SemVmError::InvalidProgram("pinned Lean state book 'tab_turn' SHA-256 mismatch".into()));
         }
         Self::from_lean_state_book_bytes(TAB_TURN_SEMSTATE)
+    }
+
+    /// `n` Bushel tab escrow calls in one proof (Lean `SemVmTabBatch.tabBatchBook`): a state book.
+    /// Region `0` on `(n, caller)` and the public arguments `actor0, actor1, actor2, floor, ceil,
+    /// era` (the principal settle, roll and expire are done for, the allowance slice, the verified
+    /// era) reads the escrow's eight cells from arena cells `0..3`, requires their hash to be
+    /// `pre_root` and calls the first lane of region `1` on the operation list at arena cell `4`.
+    /// Lane `i` reads operation `i` as the cell `(tag, x)`, steps the cells by `Bushel.tabStep` and
+    /// passes them to the next lane; the last returns the hash of the cells as `post_root` with the
+    /// totals `accepted, asset, delta` (Lean `SemVmTabBatchSound.tab_batch_sound`).
+    pub fn embedded_tab_batch() -> Result<Self, SemVmError> {
+        if sha256_hex(TAB_BATCH_SEMSTATE) != TAB_BATCH_SEMSTATE_SHA256 {
+            return Err(SemVmError::InvalidProgram("pinned Lean state book 'tab_batch' SHA-256 mismatch".into()));
+        }
+        Self::from_lean_state_book_bytes(TAB_BATCH_SEMSTATE)
     }
 
     /// Execute the program book natively starting at `(entry_region, arg0, arg1, fuel_limit)` with

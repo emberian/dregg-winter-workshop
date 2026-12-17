@@ -13,6 +13,10 @@
 //! * `payment`: two debits from a committed account (`tests/sem_payment/payment.sembook`).
 //! * `ledger append`: the lazy Merkle loop book climbing a 20-level path to its root.
 //!
+//! `what_a_turn_costs_in_a_batch` proves 1, 12 and 90 tab calls in one proof
+//! (`SemVmProgram::embedded_tab_batch`; `SEM_BATCH_SIZES=1,12,90` chooses the sizes) and prints the
+//! cost per call.
+//!
 //! Per workload the test prints the execution's counts, the table (logical segments, the mask
 //! bank, the plan's reserved words), the mask slots of each coprocessor family, the proof's bytes
 //! by section and the opening's by item, and the median prove and decode-and-verify times over
@@ -106,7 +110,14 @@ fn opening_report(book: &SemVmProgram, exec: &SemExecution, policy: &SemHidingPo
     o
 }
 
-fn proof_report(book: &SemVmProgram, exec: &SemExecution, policy: SemHidingPolicy<'_>, label: &str) {
+/// Proves, prints the report, and returns the proof's bytes and the median prove and
+/// decode-and-verify times in ms (`None` when the policy has no proof for the execution).
+fn proof_report(
+    book: &SemVmProgram,
+    exec: &SemExecution,
+    policy: SemHidingPolicy<'_>,
+    label: &str,
+) -> Option<(usize, f64, f64)> {
     let options = SemProveOptions::with_fixed_seed_for_testing(policy, [0x5C; 32]);
     let stmt = &exec.statement;
     reset_peak_rss();
@@ -115,7 +126,7 @@ fn proof_report(book: &SemVmProgram, exec: &SemExecution, policy: SemHidingPolic
         Ok(proof) => proof,
         Err(e) => {
             println!("  {label}: no proof under this policy: {e:?}");
-            return;
+            return None;
         }
     };
     let (mut proving, mut verifying) = (Vec::new(), Vec::new());
@@ -179,6 +190,7 @@ fn proof_report(book: &SemVmProgram, exec: &SemExecution, policy: SemHidingPolic
     let opened = OpenedCounts::of(&shape.params, &pcs_full);
     let counts: Vec<String> = opened.iter().map(|o| format!("{} fibers, {} siblings", o.fibers, o.siblings)).collect();
     println!("    opened per stage: {}", counts.join("; "));
+    Some((wire.len(), median(proving), median(verifying)))
 }
 
 fn workload(name: &str, book: &SemVmProgram, exec: &SemExecution) {
@@ -397,4 +409,47 @@ fn the_small_table_rows_are_the_lean_rows() {
         rust.push(lean_line(&params));
     }
     assert_eq!(lean, rust);
+}
+
+/// What a tab escrow call costs when `n` of them are proved together (`SemVmProgram::embedded_tab_batch`):
+/// the escrow opened once, one lane a call, the cells committed once at the end. Batches of 1,
+/// 12 and 90 calls; per batch the table, the proof by part, and bytes and times per call.
+#[test]
+fn what_a_turn_costs_in_a_batch() {
+    let book = SemVmProgram::embedded_tab_batch().unwrap();
+    let (payer, payee) = (0x5041_5945_5200_0001u64, 0x5041_5945_4500_0002u64);
+    let cells = [7u64, 1_000_000, 5, 100, 0, 0, payer, payee];
+    let pre = HashSpongeKind::TurboShake12.hash64(cells);
+    let ctx = [payer, payer, payer, 0, 1_000_000, 50];
+    let sizes: Vec<usize> = std::env::var("SEM_BATCH_SIZES")
+        .ok()
+        .map(|v| v.split(',').filter_map(|s| s.parse().ok()).collect())
+        .unwrap_or_else(|| vec![1, 12, 90]);
+    for n in sizes {
+        // Settlements of ten units each, with a roll of the expiry every seventh call.
+        let ops: Vec<(u64, u64)> =
+            (1..=n as u64).map(|i| if i % 7 == 0 { (1, 100 + i) } else { (0, 10 * i) }).collect();
+        let mut arena: Vec<u64> = cells.to_vec();
+        arena.extend(ops.iter().flat_map(|&(t, x)| [t, x]));
+        let exec = book.execute_with_args(0, n as u64, payee, &ctx, n as u64 + 1, pre, arena).expect("the batch runs");
+        assert_eq!(exec.statement.outcome, panzk_zkvm::sem_vm::SemOutcome::Ok);
+        assert_eq!(exec.statement.outs[0], n as u64, "every call is accepted");
+        let name = format!("tab batch of {n} calls");
+        println!("== {name}");
+        table_report(&book, &exec);
+        for (policy, label) in [
+            (SemHidingPolicy::new(PROFILE), "default"),
+            (SemHidingPolicy::Compact, "compact"),
+            (SemHidingPolicy::new(BinZkProfile::Everyday80), "everyday80"),
+        ] {
+            if let Some((bytes, prove_ms, verify_ms)) = proof_report(&book, &exec, policy, label) {
+                println!(
+                    "  {label} per call: {:.0} B, prove {:.3} ms, decode+verify {:.3} ms",
+                    bytes as f64 / n as f64,
+                    prove_ms / n as f64,
+                    verify_ms / n as f64
+                );
+            }
+        }
+    }
 }
