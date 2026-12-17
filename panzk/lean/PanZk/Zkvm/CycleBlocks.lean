@@ -12,9 +12,9 @@ and its digest through `Dsig.Sheetpan.Work.template`, as for a program
 without blocks, and the blocks through `Dsig.Sheetpan.Blocks.template` over
 the same work segment (`Program::new`, `Program::from_lean_slbc`).
 
-`step_sound_blocks` and `join_sound_blocks`: a table satisfying both
-templates satisfies the conclusion of `CycleWork.step_sound` and
-`CycleWork.join_sound` for the circuit `withBlocks c bs`: the rows of `c` and
+`step_sound_blocks`, `comb_sound_blocks` and `join_sound_blocks`: a table
+satisfying both templates satisfies the conclusion of `CycleWork.step_sound`,
+`CycleWork.comb_sound` and `CycleWork.join_sound` for the circuit `withBlocks c bs`: the rows of `c` and
 every row of every instance of every block. So a registered program with
 blocks is, to `CycleLanes` and `CycleSound`, the ordinary `WordCircuit` with
 its instances written out, and nothing downstream distinguishes the two.
@@ -137,6 +137,30 @@ theorem join_sound_blocks (perm : List UInt64 → List UInt64) (c : WordCircuit)
     ∀ j < y.pad, x (y.pos + s + own + j) = 0 :=
   join_sound_with perm c p hs y seg x _ (blocks_lanes bs y seg hkb hB 0 (by omega)) hmul hk1 hs0 hlen hports
     hW hL hP hX
+
+/-- **A Join key of a program with blocks, over `k + 1` children.** As
+    `CycleWork.comb_sound`, for `withBlocks c bs`: the children's pinned
+    frames are joined into the statement's frame by the left comb of the
+    registered relation and the Join digest. Hypotheses: those of
+    `comb_sound`, with the same dischargers; `hkb` and `hB` as in
+    `blocks_lanes`. -/
+theorem comb_sound_blocks (perm : List UInt64 → List UInt64) (c : WordCircuit) (p : Ports)
+    (hs : List HashPort) (bs : List PBlock) (y : Layout) (seg : Nat → Seg) (x : Nat → UInt64)
+    (hmul : c.mulRows = []) (hk : 0 < y.copies) (hs0 : 0 < p.stateOut.length)
+    (hlen : p.stateIn.length = 2 * p.stateOut.length)
+    (hports : ∀ q ∈ hs, q.output.length ≤ 17) (hkb : ∀ b ∈ bs, b.k ≤ y.wordVars)
+    (hW : (template.piece (reg c p hs true y).params).WordsHold ops seg)
+    (hL : (template.piece (reg c p hs true y).params).Linked seg)
+    (hP : (template.piece (reg c p hs true y).params).Permuted perm seg)
+    (hX : (template.piece (reg c p hs true y).params).Published seg x)
+    (hB : (Blocks.template.piece (blocksReg bs y).params).WordsHold ops seg) :
+    Comb (fun l r x t => Hashed.Relation (portHash perm) (withBlocks c bs) p hs (l ++ r) x t)
+      (joinDigest perm)
+      ((List.range (y.copies + 1)).map fun ch =>
+        pinFrame (seg (2 + ch)) y.pinWord y.pos p.stateOut.length p.pub.length y.pad)
+      (statementFrame x y.pos p.stateOut.length p.pub.length y.pad) ∧
+    ∀ j < y.pad, x (y.pos + p.stateOut.length + p.pub.length + j) = 0 :=
+  comb_sound_with perm c p hs y seg x _ (blocks_lanes bs y seg hkb hB) hmul hk hs0 hlen hports hW hL hP hX
 
 /-! ## The blocks of a slab circuit -/
 
@@ -385,5 +409,6 @@ theorem slab_program_rows (c : SlabCircuit) (Ps : List PBlock)
 end PanZk.Zkvm.CycleWork
 
 #assert_std_axioms PanZk.Zkvm.CycleWork.blocks_lanes PanZk.Zkvm.CycleWork.step_sound_blocks
-  PanZk.Zkvm.CycleWork.join_sound_blocks PanZk.Zkvm.CycleWork.pblockOf_sat
+  PanZk.Zkvm.CycleWork.join_sound_blocks PanZk.Zkvm.CycleWork.comb_sound_blocks
+  PanZk.Zkvm.CycleWork.pblockOf_sat
   PanZk.Zkvm.CycleWork.pblockOf_block PanZk.Zkvm.CycleWork.slab_program_rows

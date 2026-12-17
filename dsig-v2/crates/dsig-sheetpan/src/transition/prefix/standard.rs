@@ -319,7 +319,7 @@ fn compile_mode(
         let mains = [id(0), id(1)].map(|m| m.ok_or("missing unified segment"));
         super::work::join(
             layout,
-            [(mains[0]?, left.pins), (mains[1]?, right.pins)],
+            &[(mains[0]?, left.pins), (mains[1]?, right.pins)],
             program,
             job.witness,
             rows,
