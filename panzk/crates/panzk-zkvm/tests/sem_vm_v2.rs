@@ -20,7 +20,8 @@ use dsig_binfield::{BinTarget, BinZkProfile};
 use panzk_zkvm::sem_vm::{
     ArenaShape, CondSClkEnvelope, EnvelopeBucket, HashSpongeKind,
     SEM_AKITA_PROOF_MAGIC, SEM_BINPCS_PROOF_MAGIC,
-    SemOpeningMode, SemOutcome, SemVmAkitaProof, SemVmBinPcsProof, SemVmProgram,
+    SemAkitaPolicy, SemBinPcsPolicy, SemHidingPolicy, SemOutcome, SemProveInput, SemProveOptions,
+    SemVmAkitaProof, SemVmBinPcsProof, SemVmProgram,
 };
 
 // ================================================================================================
@@ -167,7 +168,7 @@ fn scenario1_recursive_adt_tree_evaluator_and_untaken_zero_cost() {
     assert_eq!(exec.activation_counts, vec![7, 4, 0]);
 
     // Prove & verify in Transparent BinPcs (`SPO1`) mode + binary wire codec roundtrip.
-    let proof = prog.prove_binpcs(&exec, BinTarget::Qrom128, [0x11; 32]).unwrap();
+    let proof = prog.prove(&exec, &SemProveOptions::new(SemBinPcsPolicy::new(BinTarget::Qrom128), [0x11; 32])).unwrap();
     assert_eq!(proof.trace_shape.region_lane_vars, vec![Some(3), Some(2), None]);
     // Untaken region R_2 produces ZERO region entries, and active regions share ONE ragged outer sumcheck!
     assert_eq!(proof.inner.regions.num_regions(), 2);
@@ -181,13 +182,13 @@ fn scenario1_recursive_adt_tree_evaluator_and_untaken_zero_cost() {
     assert_eq!(decoded, proof);
     assert!(SemVmBinPcsProof::from_bytes(&wire[..wire.len() - 1]).is_none());
 
-    prog.verify_binpcs(&exec.statement, BinTarget::Qrom128, &decoded).unwrap();
+    prog.verify(&exec.statement, &decoded, &SemBinPcsPolicy::new(BinTarget::Qrom128)).unwrap();
 
     // Mutating expected result in public statement must be rejected.
     let mut wrong_stmt = exec.statement.clone();
     wrong_stmt.ret0 ^= 1;
     wrong_stmt.settled_root[0] ^= 1;
-    assert!(prog.verify_binpcs(&wrong_stmt, BinTarget::Qrom128, &decoded).is_err());
+    assert!(prog.verify(&wrong_stmt, &decoded, &SemBinPcsPolicy::new(BinTarget::Qrom128)).is_err());
 }
 
 // ================================================================================================
@@ -229,8 +230,8 @@ fn scenario2_while_loop_lazy_merkle_dag_variable_depths() {
         assert_eq!(exec.activation_counts, vec![depth + 1]);
         assert_eq!(exec.hash_ops.len(), depth);
 
-        let proof = prog.prove_binpcs(&exec, BinTarget::Classical128, [0x22; 32]).unwrap();
-        prog.verify_binpcs(&exec.statement, BinTarget::Classical128, &proof).unwrap();
+        let proof = prog.prove(&exec, &SemProveOptions::new(SemBinPcsPolicy::new(BinTarget::Classical128), [0x22; 32])).unwrap();
+        prog.verify(&exec.statement, &proof, &SemBinPcsPolicy::new(BinTarget::Classical128)).unwrap();
     }
 }
 
@@ -278,10 +279,10 @@ fn scenario3_dynamic_dispatch_across_open_region_book() {
     assert_eq!(exec.statement.settled_root, [expected_acc, 0, 0, 0]);
     assert_eq!(exec.activation_counts, vec![5, 2, 2, 0]);
 
-    let proof = prog.prove_binpcs(&exec, BinTarget::Classical128, [0x33; 32]).unwrap();
+    let proof = prog.prove(&exec, &SemProveOptions::new(SemBinPcsPolicy::new(BinTarget::Classical128), [0x33; 32])).unwrap();
     assert_eq!(proof.trace_shape.region_lane_vars, vec![Some(3), Some(1), Some(1), None]);
     assert!(proof.inner.intmul.is_some());
-    prog.verify_binpcs(&exec.statement, BinTarget::Classical128, &proof).unwrap();
+    prog.verify(&exec.statement, &proof, &SemBinPcsPolicy::new(BinTarget::Classical128)).unwrap();
 }
 
 // ================================================================================================
@@ -312,21 +313,16 @@ fn scenario4_provable_out_of_fuel_atomic_state_revert_and_falsifiers() {
     assert_eq!(exec.hash_ops.len(), 2);
 
     // 1. Honest `OutOfFuel` state-reverting proof verifies cleanly!
-    let proof = prog.prove_binpcs(&exec, BinTarget::Classical128, [0x44; 32]).unwrap();
-    prog.verify_binpcs(&exec.statement, BinTarget::Classical128, &proof).unwrap();
+    let proof = prog.prove(&exec, &SemProveOptions::new(SemBinPcsPolicy::new(BinTarget::Classical128), [0x44; 32])).unwrap();
+    prog.verify(&exec.statement, &proof, &SemBinPcsPolicy::new(BinTarget::Classical128)).unwrap();
 
     // 2. Falsifier A: malicious prover claims `settled_root != pre_root` on `OutOfFuel` -> REJECTED!
     let mut forged_exec_revert = exec.clone();
     forged_exec_revert.statement.settled_root = honest_root;
     let bad_tbl = prog.assemble_plain_table(&forged_exec_revert, false).unwrap();
-    if let Ok(bad_proof) = prog.prove_plain_table_binpcs(
-        &forged_exec_revert.statement,
-        bad_tbl,
-        BinTarget::Classical128,
-        [0x45; 32],
-    ) {
+    if let Ok(bad_proof) = prog.prove(SemProveInput::PlainTable { statement: &forged_exec_revert.statement, table: bad_tbl }, &SemProveOptions::new(SemBinPcsPolicy::new(BinTarget::Classical128), [0x45; 32])) {
         assert!(
-            prog.verify_binpcs(&forged_exec_revert.statement, BinTarget::Classical128, &bad_proof)
+            prog.verify(&forged_exec_revert.statement, &bad_proof, &SemBinPcsPolicy::new(BinTarget::Classical128))
                 .is_err(),
             "forged settled_root != pre_root on OutOfFuel MUST be rejected"
         );
@@ -338,14 +334,9 @@ fn scenario4_provable_out_of_fuel_atomic_state_revert_and_falsifiers() {
     forged_exec_ok.statement.settled_root = honest_root;
     forged_exec_ok.post_root = honest_root;
     let bad_tbl2 = prog.assemble_plain_table(&forged_exec_ok, false).unwrap();
-    if let Ok(bad_proof2) = prog.prove_plain_table_binpcs(
-        &forged_exec_ok.statement,
-        bad_tbl2,
-        BinTarget::Classical128,
-        [0x46; 32],
-    ) {
+    if let Ok(bad_proof2) = prog.prove(SemProveInput::PlainTable { statement: &forged_exec_ok.statement, table: bad_tbl2 }, &SemProveOptions::new(SemBinPcsPolicy::new(BinTarget::Classical128), [0x46; 32])) {
         assert!(
-            prog.verify_binpcs(&forged_exec_ok.statement, BinTarget::Classical128, &bad_proof2)
+            prog.verify(&forged_exec_ok.statement, &bad_proof2, &SemBinPcsPolicy::new(BinTarget::Classical128))
                 .is_err(),
             "fabricated Ok without sufficient fuel MUST be rejected"
         );
@@ -370,16 +361,11 @@ fn scenario5_adversarial_falsifiers_akita_compression_and_hiding_zk() {
     {
         let mut tbl = tree_prog.assemble_plain_table(&tree_exec, false).unwrap();
         tbl.flip_region_word_bit(&tree_prog.regions()[1], 0, tree_prog.regions()[1].ret0_word, 3);
-        let res = tree_prog.prove_plain_table_binpcs(
-            &tree_exec.statement,
-            tbl,
-            BinTarget::Classical128,
-            [0x51; 32],
-        );
+        let res = tree_prog.prove(SemProveInput::PlainTable { statement: &tree_exec.statement, table: tbl }, &SemProveOptions::new(SemBinPcsPolicy::new(BinTarget::Classical128), [0x51; 32]));
         let rejected = match res {
             Err(_) => true,
             Ok(bp) => tree_prog
-                .verify_binpcs(&tree_exec.statement, BinTarget::Classical128, &bp)
+                .verify(&tree_exec.statement, &bp, &SemBinPcsPolicy::new(BinTarget::Classical128))
                 .is_err(),
         };
         assert!(rejected, "forged return value MUST be rejected");
@@ -389,16 +375,11 @@ fn scenario5_adversarial_falsifiers_akita_compression_and_hiding_zk() {
     {
         let mut tbl = tree_prog.assemble_plain_table(&tree_exec, false).unwrap();
         tbl.flip_arena_word_bit(0, 0);
-        let res = tree_prog.prove_plain_table_binpcs(
-            &tree_exec.statement,
-            tbl,
-            BinTarget::Classical128,
-            [0x52; 32],
-        );
+        let res = tree_prog.prove(SemProveInput::PlainTable { statement: &tree_exec.statement, table: tbl }, &SemProveOptions::new(SemBinPcsPolicy::new(BinTarget::Classical128), [0x52; 32]));
         if let Ok(bp) = res {
             assert!(
                 tree_prog
-                    .verify_binpcs(&tree_exec.statement, BinTarget::Classical128, &bp)
+                    .verify(&tree_exec.statement, &bp, &SemBinPcsPolicy::new(BinTarget::Classical128))
                     .is_err(),
                 "corrupted arena cons entry MUST be rejected"
             );
@@ -412,9 +393,9 @@ fn scenario5_adversarial_falsifiers_akita_compression_and_hiding_zk() {
         let fst_word = r0.arena_ports[0].val_words[0];
         let mut tbl = tree_prog.assemble_plain_table(&tree_exec, false).unwrap();
         tbl.flip_region_word_bit(r0, 0, fst_word, 11);
-        let rejected = match tree_prog.prove_plain_table_binpcs(&tree_exec.statement, tbl, BinTarget::Classical128, [0x5b; 32]) {
+        let rejected = match tree_prog.prove(SemProveInput::PlainTable { statement: &tree_exec.statement, table: tbl }, &SemProveOptions::new(SemBinPcsPolicy::new(BinTarget::Classical128), [0x5b; 32])) {
             Err(_) => true,
-            Ok(bp) => tree_prog.verify_binpcs(&tree_exec.statement, BinTarget::Classical128, &bp).is_err(),
+            Ok(bp) => tree_prog.verify(&tree_exec.statement, &bp, &SemBinPcsPolicy::new(BinTarget::Classical128)).is_err(),
         };
         assert!(rejected, "forged arena read value in a region lane MUST be rejected");
     }
@@ -422,13 +403,13 @@ fn scenario5_adversarial_falsifiers_akita_compression_and_hiding_zk() {
     // Falsifier 2c: A proof whose trace shape drops the arena while arena ports are active: with no
     // arena there is no lookup to hold an enabled port to a cell, so the shape itself is refused.
     {
-        let honest = tree_prog.prove_binpcs(&tree_exec, BinTarget::Classical128, [0x5c; 32]).unwrap();
-        tree_prog.verify_binpcs(&tree_exec.statement, BinTarget::Classical128, &honest).unwrap();
+        let honest = tree_prog.prove(&tree_exec, &SemProveOptions::new(SemBinPcsPolicy::new(BinTarget::Classical128), [0x5c; 32])).unwrap();
+        tree_prog.verify(&tree_exec.statement, &honest, &SemBinPcsPolicy::new(BinTarget::Classical128)).unwrap();
         let mut forged = honest;
         forged.trace_shape.arena = None;
         forged.inner.arena_link = None;
         assert!(
-            tree_prog.verify_binpcs(&tree_exec.statement, BinTarget::Classical128, &forged).is_err(),
+            tree_prog.verify(&tree_exec.statement, &forged, &SemBinPcsPolicy::new(BinTarget::Classical128)).is_err(),
             "an arena-less shape with active arena ports MUST be rejected"
         );
     }
@@ -449,16 +430,11 @@ fn scenario5_adversarial_falsifiers_akita_compression_and_hiding_zk() {
         let mut tbl = merkle_prog.assemble_plain_table(&m_exec, false).unwrap();
         let r0 = &merkle_prog.regions()[0];
         tbl.flip_region_word_bit(r0, 0, r0.hash_ports[0].val_words[4], 5);
-        let res = merkle_prog.prove_plain_table_binpcs(
-            &m_exec.statement,
-            tbl,
-            BinTarget::Classical128,
-            [0x53; 32],
-        );
+        let res = merkle_prog.prove(SemProveInput::PlainTable { statement: &m_exec.statement, table: tbl }, &SemProveOptions::new(SemBinPcsPolicy::new(BinTarget::Classical128), [0x53; 32]));
         if let Ok(bp) = res {
             assert!(
                 merkle_prog
-                    .verify_binpcs(&m_exec.statement, BinTarget::Classical128, &bp)
+                    .verify(&m_exec.statement, &bp, &SemBinPcsPolicy::new(BinTarget::Classical128))
                     .is_err(),
                 "forged lazy Merkle sibling MUST be rejected"
             );
@@ -467,14 +443,14 @@ fn scenario5_adversarial_falsifiers_akita_compression_and_hiding_zk() {
 
     // Falsifier 3b: a proof whose trace shape drops the sponge table while hash ports are active.
     {
-        let honest = merkle_prog.prove_binpcs(&m_exec, BinTarget::Classical128, [0x55; 32]).unwrap();
-        merkle_prog.verify_binpcs(&m_exec.statement, BinTarget::Classical128, &honest).unwrap();
+        let honest = merkle_prog.prove(&m_exec, &SemProveOptions::new(SemBinPcsPolicy::new(BinTarget::Classical128), [0x55; 32])).unwrap();
+        merkle_prog.verify(&m_exec.statement, &honest, &SemBinPcsPolicy::new(BinTarget::Classical128)).unwrap();
         let mut forged = honest;
         forged.trace_shape.hash_log_instances = None;
         forged.inner.keccak = None;
         forged.inner.hash_link = None;
         assert!(
-            merkle_prog.verify_binpcs(&m_exec.statement, BinTarget::Classical128, &forged).is_err(),
+            merkle_prog.verify(&m_exec.statement, &forged, &SemBinPcsPolicy::new(BinTarget::Classical128)).is_err(),
             "a sponge-less shape with active hash ports MUST be rejected"
         );
     }
@@ -497,13 +473,13 @@ fn scenario5_adversarial_falsifiers_akita_compression_and_hiding_zk() {
     let b_exec = merkle_prog
         .execute(0, b_leaf, b_head, 1_000, [5, 6, 7, 8], b_arena)
         .unwrap();
-    let binpcs_proof = merkle_prog.prove_binpcs(&b_exec, BinTarget::Qrom128, [0x54; 32]).unwrap();
+    let binpcs_proof = merkle_prog.prove(&b_exec, &SemProveOptions::new(SemBinPcsPolicy::new(BinTarget::Qrom128), [0x54; 32])).unwrap();
     merkle_prog
-        .verify_binpcs(&b_exec.statement, BinTarget::Qrom128, &binpcs_proof)
+        .verify(&b_exec.statement, &binpcs_proof, &SemBinPcsPolicy::new(BinTarget::Qrom128))
         .unwrap();
     let binpcs_open_bytes = binpcs_proof.opening.to_bytes().len();
 
-    let akita_proof = merkle_prog.prove_akita(&b_exec, [0x54; 32]).unwrap();
+    let akita_proof = merkle_prog.prove(&b_exec, &SemProveOptions::new(SemAkitaPolicy, [0x54; 32])).unwrap();
     let akita_params = merkle_prog.akita_params(&akita_proof.trace_shape).unwrap();
     let akita_open_bytes = akita_proof.opening.to_bytes(&akita_params).len();
     let akita_wire = akita_proof.to_bytes(&akita_params);
@@ -531,29 +507,29 @@ fn scenario5_adversarial_falsifiers_akita_compression_and_hiding_zk() {
     let akita_dec = SemVmAkitaProof::from_bytes(&merkle_prog, &akita_wire).unwrap();
     assert_eq!(akita_dec, akita_proof);
     assert!(SemVmAkitaProof::from_bytes(&merkle_prog, &akita_wire[..akita_wire.len() - 1]).is_none());
-    merkle_prog.verify_akita(&b_exec.statement, &akita_dec).unwrap();
+    merkle_prog.verify(&b_exec.statement, &akita_dec, &SemAkitaPolicy).unwrap();
 
     // Wrong statement rejected by Akita verifier.
     let mut bad_m_stmt = b_exec.statement.clone();
     bad_m_stmt.settled_root[0] ^= 1;
-    assert!(merkle_prog.verify_akita(&bad_m_stmt, &akita_dec).is_err());
+    assert!(merkle_prog.verify(&bad_m_stmt, &akita_dec, &SemAkitaPolicy).is_err());
 
     // --- Part C: Hiding Zero-Knowledge Mode (word rows + `PointerLinkCo` via `run_hidden`) ---
-    // 1. Recursive ADT tree evaluator in Hiding ZK mode via unified `prove` / `verify` API!
-    let zk_mode = SemOpeningMode::Zk(BinZkProfile::Everyday80);
-    let zk_tree = tree_prog.prove(&tree_exec, zk_mode, [0x55; 32]).unwrap();
-    tree_prog.verify(&tree_exec.statement, zk_mode, &zk_tree).unwrap();
+    // 1. Recursive ADT tree evaluator in Hiding ZK mode!
+    let zk_policy = SemHidingPolicy::new(BinZkProfile::Everyday80);
+    let zk_tree = tree_prog.prove(&tree_exec, &SemProveOptions::new(zk_policy, [0x55; 32])).unwrap();
+    tree_prog.verify(&tree_exec.statement, &zk_tree, &zk_policy).unwrap();
     // Profile downgrade / mismatch rejected.
     assert!(
         tree_prog
-            .verify(&tree_exec.statement, SemOpeningMode::Zk(BinZkProfile::Standard128), &zk_tree)
+            .verify(&tree_exec.statement, &zk_tree, &SemHidingPolicy::new(BinZkProfile::Standard128))
             .is_err()
     );
     // Wrong statement rejected in ZK mode.
     let mut bad_t_stmt = tree_exec.statement.clone();
     bad_t_stmt.ret0 ^= 1;
     bad_t_stmt.settled_root[0] ^= 1;
-    assert!(tree_prog.verify(&bad_t_stmt, zk_mode, &zk_tree).is_err());
+    assert!(tree_prog.verify(&bad_t_stmt, &zk_tree, &zk_policy).is_err());
 
     // 2. Lazy Merkle DAG `while` loop in Hiding ZK mode (depth 2, the TurboShake12 sponge as
     //    word rows + call, arena and hash `PointerLinkCo` under `run_hidden`)!
@@ -565,16 +541,16 @@ fn scenario5_adversarial_falsifiers_akita_compression_and_hiding_zk() {
         .execute(0, zk_leaf_ptr, zk_path_head, 50, [1, 1, 1, 1], zk_m_arena)
         .unwrap();
     let zk_merkle = merkle_prog
-        .prove_zk_with_fixed_seed_for_testing(&zk_m_exec, BinZkProfile::Everyday80, [0x56; 32])
+        .prove(&zk_m_exec, &SemProveOptions::with_fixed_seed_for_testing(SemHidingPolicy::new(BinZkProfile::Everyday80), [0x56; 32]))
         .unwrap();
     merkle_prog
-        .verify_zk(&zk_m_exec.statement, BinZkProfile::Everyday80, &zk_merkle)
+        .verify(&zk_m_exec.statement, &zk_merkle, &SemHidingPolicy::new(BinZkProfile::Everyday80))
         .unwrap();
     assert!(zk_merkle.byte_len() > 0);
 
     // Also verify Akita opening on the recursive ADT tree evaluator (smaller bit_vars!) and
     // test verifier-side rejection of a mutated ChannelProof / SelfShoutProof / SpongeProof.
-    let tree_akita = tree_prog.prove_akita(&tree_exec, [0x57; 32]).unwrap();
+    let tree_akita = tree_prog.prove(&tree_exec, &SemProveOptions::new(SemAkitaPolicy, [0x57; 32])).unwrap();
     let tree_akita_params = tree_prog.akita_params(&tree_akita.trace_shape).unwrap();
     let tree_akita_bytes = tree_akita.opening.to_bytes(&tree_akita_params).len();
     eprintln!(
@@ -583,14 +559,14 @@ fn scenario5_adversarial_falsifiers_akita_compression_and_hiding_zk() {
         tree_akita_bytes,
         tree_akita_bytes as f64 / 1024.0
     );
-    tree_prog.verify_akita(&tree_exec.statement, &tree_akita).unwrap();
+    tree_prog.verify(&tree_exec.statement, &tree_akita, &SemAkitaPolicy).unwrap();
 
     // Mutate a valid BinPcs proof's call/return link and confirm verifier rejects!
     let mut bad_chan_proof = binpcs_proof.clone();
     bad_chan_proof.inner.exec_link.rv ^= dsig_binfield::BinExt::ONE;
     assert!(
         merkle_prog
-            .verify_binpcs(&m_exec.statement, BinTarget::Qrom128, &bad_chan_proof)
+            .verify(&m_exec.statement, &bad_chan_proof, &SemBinPcsPolicy::new(BinTarget::Qrom128))
             .is_err(),
         "a mutated exec link proof must be rejected by verifier"
     );
@@ -606,11 +582,11 @@ fn scenario5_adversarial_falsifiers_akita_compression_and_hiding_zk() {
     let d_exec = disp_prog.execute(0, 0x9999_AAAA, l1, 50, [3, 4, 5, 6], d_arena).unwrap();
     assert_eq!(d_exec.statement.outcome, SemOutcome::Ok);
     assert_eq!(d_exec.activation_counts, vec![3, 1, 1, 0]);
-    let zk_disp = disp_prog.prove_zk_with_fixed_seed_for_testing(&d_exec, BinZkProfile::Everyday80, [0x58; 32]).unwrap();
+    let zk_disp = disp_prog.prove(&d_exec, &SemProveOptions::with_fixed_seed_for_testing(SemHidingPolicy::new(BinZkProfile::Everyday80), [0x58; 32])).unwrap();
     assert!(matches!(zk_disp.opening, dsig_slab::zk::ZkSlabOpening::Uniform(_)));
     assert!(zk_disp.intmul.is_some());
     assert_eq!(zk_disp.trace_shape.region_lane_vars[3], None);
-    disp_prog.verify_zk(&d_exec.statement, BinZkProfile::Everyday80, &zk_disp).unwrap();
+    disp_prog.verify(&d_exec.statement, &zk_disp, &SemHidingPolicy::new(BinZkProfile::Everyday80)).unwrap();
 }
 
 #[test]
@@ -625,19 +601,20 @@ fn trap_outcome_triggers_atomic_state_revert_across_binpcs_and_akita() {
     assert_eq!(exec_trap.statement.ret0, 0);
     assert_eq!(exec_trap.statement.settled_root, pre_root);
 
-    let p_bin = prog.prove(&exec_trap, SemOpeningMode::BinPcs(BinTarget::Classical128), [0x61; 32]).unwrap();
-    prog.verify(&exec_trap.statement, SemOpeningMode::BinPcs(BinTarget::Classical128), &p_bin).unwrap();
+    let binpcs = SemBinPcsPolicy::new(BinTarget::Classical128);
+    let p_bin = prog.prove(&exec_trap, &SemProveOptions::new(binpcs, [0x61; 32])).unwrap();
+    prog.verify(&exec_trap.statement, &p_bin, &binpcs).unwrap();
 
-    let p_akita = prog.prove(&exec_trap, SemOpeningMode::Akita, [0x62; 32]).unwrap();
-    prog.verify(&exec_trap.statement, SemOpeningMode::Akita, &p_akita).unwrap();
+    let p_akita = prog.prove(&exec_trap, &SemProveOptions::new(SemAkitaPolicy, [0x62; 32])).unwrap();
+    prog.verify(&exec_trap.statement, &p_akita, &SemAkitaPolicy).unwrap();
 
     // Non-trapping run settles `settled_root == [arg0 + 1, 0, 0, 0]`.
     let exec_ok = prog.execute(0, 41, 0, 20, pre_root, vec![]).unwrap();
     assert_eq!(exec_ok.statement.outcome, SemOutcome::Ok);
     assert_eq!(exec_ok.statement.ret0, 42);
     assert_eq!(exec_ok.statement.settled_root, [42, 0, 0, 0]);
-    let p_ok = prog.prove(&exec_ok, SemOpeningMode::Akita, [0x63; 32]).unwrap();
-    prog.verify(&exec_ok.statement, SemOpeningMode::Akita, &p_ok).unwrap();
+    let p_ok = prog.prove(&exec_ok, &SemProveOptions::new(SemAkitaPolicy, [0x63; 32])).unwrap();
+    prog.verify(&exec_ok.statement, &p_ok, &SemAkitaPolicy).unwrap();
 }
 
 #[test]
@@ -663,7 +640,7 @@ fn scenario6_skewed_multi_region_ragged_sumcheck_benchmark_and_falsifiers() {
     assert_eq!(exec.activation_counts, vec![1, 4, 16, 64, 256, 0]);
 
     // End-to-end `BinPcs` & `Akita` roundtrip on the skewed 5-active-region execution!
-    let binpcs_proof = prog.prove_binpcs(&exec, BinTarget::Qrom128, [0x71; 32]).unwrap();
+    let binpcs_proof = prog.prove(&exec, &SemProveOptions::new(SemBinPcsPolicy::new(BinTarget::Qrom128), [0x71; 32])).unwrap();
     assert_eq!(
         binpcs_proof.trace_shape.region_lane_vars,
         vec![Some(0), Some(2), Some(4), Some(6), Some(8), None]
@@ -676,14 +653,14 @@ fn scenario6_skewed_multi_region_ragged_sumcheck_benchmark_and_falsifiers() {
     let binpcs_wire = binpcs_proof.to_bytes();
     let binpcs_dec = SemVmBinPcsProof::from_bytes(&binpcs_wire).unwrap();
     assert_eq!(binpcs_dec, binpcs_proof);
-    prog.verify_binpcs(&exec.statement, BinTarget::Qrom128, &binpcs_dec).unwrap();
+    prog.verify(&exec.statement, &binpcs_dec, &SemBinPcsPolicy::new(BinTarget::Qrom128)).unwrap();
 
-    let akita_proof = prog.prove_akita(&exec, [0x72; 32]).unwrap();
+    let akita_proof = prog.prove(&exec, &SemProveOptions::new(SemAkitaPolicy, [0x72; 32])).unwrap();
     let akita_params = prog.akita_params(&akita_proof.trace_shape).unwrap();
     let akita_wire = akita_proof.to_bytes(&akita_params);
     let akita_dec = SemVmAkitaProof::from_bytes(&prog, &akita_wire).unwrap();
     assert_eq!(akita_dec, akita_proof);
-    prog.verify_akita(&exec.statement, &akita_dec).unwrap();
+    prog.verify(&exec.statement, &akita_dec, &SemAkitaPolicy).unwrap();
 
     // Direct side-by-side coprocessor benchmark: 1 `RaggedSimdWordAndCo` vs 5 separate `SimdWordAndCo`s!
     let plain_tbl = prog.assemble_plain_table(&exec, false).unwrap();
@@ -790,15 +767,10 @@ fn scenario6_skewed_multi_region_ragged_sumcheck_benchmark_and_falsifiers() {
     for (reg_idx, lane) in [(0usize, 0usize), (2usize, 13usize), (4usize, 255usize)] {
         let mut bad_tbl = prog.assemble_plain_table(&exec, false).unwrap();
         bad_tbl.flip_region_word_bit(&prog.regions()[reg_idx], lane, prog.regions()[reg_idx].ret0_word, 9);
-        let res = prog.prove_plain_table_binpcs(
-            &exec.statement,
-            bad_tbl,
-            BinTarget::Classical128,
-            [0x73 + reg_idx as u8; 32],
-        );
+        let res = prog.prove(SemProveInput::PlainTable { statement: &exec.statement, table: bad_tbl }, &SemProveOptions::new(SemBinPcsPolicy::new(BinTarget::Classical128), [0x73 + reg_idx as u8; 32]));
         if let Ok(bp) = res {
             assert!(
-                prog.verify_binpcs(&exec.statement, BinTarget::Classical128, &bp).is_err(),
+                prog.verify(&exec.statement, &bp, &SemBinPcsPolicy::new(BinTarget::Classical128)).is_err(),
                 "1-bit tamper in skewed region R_{reg_idx} (lane {lane}) MUST be rejected"
             );
         }
@@ -828,10 +800,10 @@ fn scenario7_oblivious_cond_sclk_hides_branches_and_loop_trip_counts() {
     assert_eq!(exec_b.activation_counts, vec![1, 0, 1, 7]);
 
     let proof_a = prog
-        .prove_zk_oblivious_with_fixed_seed_for_testing(&exec_a, &envelope, BinZkProfile::Everyday80, [0xA1; 32])
+        .prove(&exec_a, &SemProveOptions::with_fixed_seed_for_testing(SemHidingPolicy::oblivious(BinZkProfile::Everyday80, &envelope), [0xA1; 32]))
         .unwrap();
     let proof_b = prog
-        .prove_zk_oblivious_with_fixed_seed_for_testing(&exec_b, &envelope, BinZkProfile::Everyday80, [0xB2; 32])
+        .prove(&exec_b, &SemProveOptions::with_fixed_seed_for_testing(SemHidingPolicy::oblivious(BinZkProfile::Everyday80, &envelope), [0xB2; 32]))
         .unwrap();
 
     // Both traces produce IDENTICALLY shaped proofs across every coprocessor & opening batch!
@@ -862,37 +834,37 @@ fn scenario7_oblivious_cond_sclk_hides_branches_and_loop_trip_counts() {
     assert_ne!(exec_a.statement.fuel_out, exec_b.statement.fuel_out);
     assert_eq!(pub_stmt_a.fuel_out, pub_stmt_b.fuel_out);
 
-    prog.verify_zk_oblivious(&pub_stmt_a, &envelope, BinZkProfile::Everyday80, &proof_a)
+    prog.verify(&pub_stmt_a, &proof_a, &SemHidingPolicy::oblivious(BinZkProfile::Everyday80, &envelope))
         .unwrap();
-    prog.verify_zk_oblivious(&pub_stmt_b, &envelope, BinZkProfile::Everyday80, &proof_b)
+    prog.verify(&pub_stmt_b, &proof_b, &SemHidingPolicy::oblivious(BinZkProfile::Everyday80, &envelope))
         .unwrap();
 
     // Negative controls:
-    // 0. Unquantized cleartext `fuel_out` MUST be rejected by `verify_zk_oblivious`!
+    // 0. Unquantized cleartext `fuel_out` MUST be rejected under the oblivious policy!
     assert!(
-        prog.verify_zk_oblivious(&exec_a.statement, &envelope, BinZkProfile::Everyday80, &proof_a)
+        prog.verify(&exec_a.statement, &proof_a, &SemHidingPolicy::oblivious(BinZkProfile::Everyday80, &envelope))
             .is_err(),
-        "unquantized cleartext fuel_out MUST be rejected by verify_zk_oblivious"
+        "unquantized cleartext fuel_out MUST be rejected under the oblivious policy"
     );
     // 1. Wrong `CondSClkEnvelope` rejected by verifier.
     let wrong_env = CondSClkEnvelope::new(vec![0, 0, 0, 2], None, None);
     assert!(
-        prog.verify_zk_oblivious(&pub_stmt_a, &wrong_env, BinZkProfile::Everyday80, &proof_a)
+        prog.verify(&pub_stmt_a, &proof_a, &SemHidingPolicy::oblivious(BinZkProfile::Everyday80, &wrong_env))
             .is_err(),
         "mismatched CondSClkEnvelope MUST be rejected"
     );
     // 2. Execution exceeding envelope capacity rejected by prover (`7 > 4`).
     assert!(
-        prog.prove_zk_oblivious_with_fixed_seed_for_testing(&exec_b, &wrong_env, BinZkProfile::Everyday80, [0xC3; 32])
+        prog.prove(&exec_b, &SemProveOptions::with_fixed_seed_for_testing(SemHidingPolicy::oblivious(BinZkProfile::Everyday80, &wrong_env), [0xC3; 32]))
             .is_err(),
         "execution exceeding CondSClkEnvelope MUST be rejected"
     );
     // 3. Non-oblivious proof rejected by oblivious verifier (domain + shape separation).
-    let non_obliv = prog.prove_zk_with_fixed_seed_for_testing(&exec_a, BinZkProfile::Everyday80, [0xD4; 32]).unwrap();
+    let non_obliv = prog.prove(&exec_a, &SemProveOptions::with_fixed_seed_for_testing(SemHidingPolicy::new(BinZkProfile::Everyday80), [0xD4; 32])).unwrap();
     assert!(
-        prog.verify_zk_oblivious(&pub_stmt_a, &envelope, BinZkProfile::Everyday80, &non_obliv)
+        prog.verify(&pub_stmt_a, &non_obliv, &SemHidingPolicy::oblivious(BinZkProfile::Everyday80, &envelope))
             .is_err(),
-        "non-oblivious proof MUST be rejected by verify_zk_oblivious"
+        "non-oblivious proof MUST be rejected under the oblivious policy"
     );
 }
 
@@ -936,10 +908,10 @@ fn scenario8_oblivious_fuel_quantization_hides_secret_loop_trip_counts() {
     assert_eq!(pub_stmt_short.fuel_out, fuel_limit - bucket.fuel_envelope);
 
     let proof_short = prog
-        .prove_zk_oblivious_with_fixed_seed_for_testing(&exec_short, &envelope, BinZkProfile::Everyday80, [0xE1; 32])
+        .prove(&exec_short, &SemProveOptions::with_fixed_seed_for_testing(SemHidingPolicy::oblivious(BinZkProfile::Everyday80, &envelope), [0xE1; 32]))
         .unwrap();
     let proof_long = prog
-        .prove_zk_oblivious_with_fixed_seed_for_testing(&exec_long, &envelope, BinZkProfile::Everyday80, [0xE2; 32])
+        .prove(&exec_long, &SemProveOptions::with_fixed_seed_for_testing(SemHidingPolicy::oblivious(BinZkProfile::Everyday80, &envelope), [0xE2; 32]))
         .unwrap();
 
     // Identical proof shapes & coprocessor silhouettes across both secret trip counts!
@@ -954,27 +926,27 @@ fn scenario8_oblivious_fuel_quantization_hides_secret_loop_trip_counts() {
     assert_eq!(proof_short.opening.batch_byte_len(), proof_long.opening.batch_byte_len());
 
     // BOTH proofs verify against the EXACT SAME quantized public statement!
-    prog.verify_zk_oblivious(&pub_stmt_short, &envelope, BinZkProfile::Everyday80, &proof_short)
+    prog.verify(&pub_stmt_short, &proof_short, &SemHidingPolicy::oblivious(BinZkProfile::Everyday80, &envelope))
         .unwrap();
-    prog.verify_zk_oblivious(&pub_stmt_short, &envelope, BinZkProfile::Everyday80, &proof_long)
+    prog.verify(&pub_stmt_short, &proof_long, &SemHidingPolicy::oblivious(BinZkProfile::Everyday80, &envelope))
         .unwrap();
 
     // Negative control 1: unquantized statement rejected by verifier.
     assert!(
-        prog.verify_zk_oblivious(&exec_short.statement, &envelope, BinZkProfile::Everyday80, &proof_short)
+        prog.verify(&exec_short.statement, &proof_short, &SemHidingPolicy::oblivious(BinZkProfile::Everyday80, &envelope))
             .is_err()
     );
     // Negative control 2: tighter `EnvelopeBucket` below actual fuel spent (`15 < 20`) rejected by prover.
     let tight_env = envelope.clone().with_fuel_envelope(15);
     assert!(
-        prog.prove_zk_oblivious_with_fixed_seed_for_testing(&exec_long, &tight_env, BinZkProfile::Everyday80, [0xE3; 32])
+        prog.prove(&exec_long, &SemProveOptions::with_fixed_seed_for_testing(SemHidingPolicy::oblivious(BinZkProfile::Everyday80, &tight_env), [0xE3; 32]))
             .is_err()
     );
     // Negative control 3: mismatched `EnvelopeBucket` rejected by verifier even with re-quantized statement.
     let other_env = envelope.clone().with_fuel_envelope(40);
     let other_stmt = other_env.quantize_statement(&prog, &exec_short.statement);
     assert!(
-        prog.verify_zk_oblivious(&other_stmt, &other_env, BinZkProfile::Everyday80, &proof_short)
+        prog.verify(&other_stmt, &proof_short, &SemHidingPolicy::oblivious(BinZkProfile::Everyday80, &other_env))
             .is_err()
     );
 }
@@ -990,21 +962,21 @@ fn scenario9_zk_pointer_links_reject_lies_and_keep_oblivious_silhouettes() {
     let steps = vec![(false, [11, 22, 33, 44]), (true, [55, 66, 77, 88])];
     let (leaf_ptr, head, _) = build_merkle_path(&mut arena, HashSpongeKind::TurboShake12, [9, 8, 7, 6], &steps);
     let exec = merkle_prog.execute(0, leaf_ptr, head, 50, [1, 1, 1, 1], arena).unwrap();
-    let proof = merkle_prog.prove_zk_with_fixed_seed_for_testing(&exec, BinZkProfile::Everyday80, [0x61; 32]).unwrap();
+    let proof = merkle_prog.prove(&exec, &SemProveOptions::with_fixed_seed_for_testing(SemHidingPolicy::new(BinZkProfile::Everyday80), [0x61; 32])).unwrap();
     assert!(proof.arena_link.is_some() && proof.hash_link.is_some());
-    merkle_prog.verify_zk(&exec.statement, BinZkProfile::Everyday80, &proof).unwrap();
+    merkle_prog.verify(&exec.statement, &proof, &SemHidingPolicy::new(BinZkProfile::Everyday80)).unwrap();
 
     let rejected_by = |e: panzk_zkvm::sem_vm::SemVmError| format!("{e:?}");
     // An arena cell that a port reads, changed after the execution.
     let mut lie = exec.clone();
     let (cell, _) = lie.arena_queries[0];
     lie.arena_words[2 * cell as usize] ^= 1 << 17;
-    let err = rejected_by(merkle_prog.prove_zk_with_fixed_seed_for_testing(&lie, BinZkProfile::Everyday80, [0x62; 32]).unwrap_err());
+    let err = rejected_by(merkle_prog.prove(&lie, &SemProveOptions::with_fixed_seed_for_testing(SemHidingPolicy::new(BinZkProfile::Everyday80), [0x62; 32])).unwrap_err());
     assert!(err.contains("arena_link") && err.contains("Masks"), "{err}");
     // A sponge instance hashing another message: the port's `(in, out)` record is not in the table.
     let mut lie = exec.clone();
     lie.hash_ops[0].0[3] ^= 1;
-    let err = rejected_by(merkle_prog.prove_zk_with_fixed_seed_for_testing(&lie, BinZkProfile::Everyday80, [0x63; 32]).unwrap_err());
+    let err = rejected_by(merkle_prog.prove(&lie, &SemProveOptions::with_fixed_seed_for_testing(SemHidingPolicy::new(BinZkProfile::Everyday80), [0x63; 32])).unwrap_err());
     assert!(err.contains("hash_link") && err.contains("Masks"), "{err}");
     // A dropped activation: the second activation's lane run disabled (`en = 0`, its effects at
     // their disabled values). Every lane still satisfies its region; the call that reads it finds
@@ -1013,19 +985,19 @@ fn scenario9_zk_pointer_links_reject_lies_and_keep_oblivious_silhouettes() {
     let mut lie = exec.clone();
     let l1 = &exec.region_lane_inputs[0][1];
     lie.region_lane_inputs[0][1] = merkle_prog.regions()[0].disabled_lane_inputs(l1[1], l1[2], l1[3]).unwrap();
-    let err = rejected_by(merkle_prog.prove_zk_with_fixed_seed_for_testing(&lie, BinZkProfile::Everyday80, [0x66; 32]).unwrap_err());
+    let err = rejected_by(merkle_prog.prove(&lie, &SemProveOptions::with_fixed_seed_for_testing(SemHidingPolicy::new(BinZkProfile::Everyday80), [0x66; 32])).unwrap_err());
     assert!(err.contains("exec_link") && err.contains("Masks"), "{err}");
 
     // Verifier-side refusal: mutating any hiding pointer link proof is rejected.
     let mut bad_a = proof.clone();
     bad_a.arena_link.as_mut().unwrap().tamper_for_test(|inner, _, _, _| inner.rv += dsig_binfield::BinExt::ONE);
-    assert!(merkle_prog.verify_zk(&exec.statement, BinZkProfile::Everyday80, &bad_a).is_err());
+    assert!(merkle_prog.verify(&exec.statement, &bad_a, &SemHidingPolicy::new(BinZkProfile::Everyday80)).is_err());
     let mut bad_h = proof.clone();
     bad_h.hash_link.as_mut().unwrap().tamper_for_test(|inner, _, _, _| inner.t_vals[0] += dsig_binfield::BinExt::ONE);
-    assert!(merkle_prog.verify_zk(&exec.statement, BinZkProfile::Everyday80, &bad_h).is_err());
+    assert!(merkle_prog.verify(&exec.statement, &bad_h, &SemHidingPolicy::new(BinZkProfile::Everyday80)).is_err());
     let mut bad_e = proof;
     bad_e.exec_link.tamper_for_test(|_, _, _, opened| opened[0] += dsig_binfield::BinExt::ONE);
-    assert!(merkle_prog.verify_zk(&exec.statement, BinZkProfile::Everyday80, &bad_e).is_err());
+    assert!(merkle_prog.verify(&exec.statement, &bad_e, &SemHidingPolicy::new(BinZkProfile::Everyday80)).is_err());
 
     // Oblivious: two trees of different depth inside one envelope with an arena.
     let tree_prog = build_recursive_tree_program();
@@ -1040,8 +1012,8 @@ fn scenario9_zk_pointer_links_reject_lies_and_keep_oblivious_silhouettes() {
     let mut log_k = big.arena_words.len().next_power_of_two().trailing_zeros() as usize;
     log_k += log_k % 2;
     let envelope = CondSClkEnvelope::new(lanes, Some(ArenaShape { log_k }), None);
-    let pa = tree_prog.prove_zk_oblivious_with_fixed_seed_for_testing(&small, &envelope, BinZkProfile::Everyday80, [0x64; 32]).unwrap();
-    let pb = tree_prog.prove_zk_oblivious_with_fixed_seed_for_testing(&big, &envelope, BinZkProfile::Everyday80, [0x65; 32]).unwrap();
+    let pa = tree_prog.prove(&small, &SemProveOptions::with_fixed_seed_for_testing(SemHidingPolicy::oblivious(BinZkProfile::Everyday80, &envelope), [0x64; 32])).unwrap();
+    let pb = tree_prog.prove(&big, &SemProveOptions::with_fixed_seed_for_testing(SemHidingPolicy::oblivious(BinZkProfile::Everyday80, &envelope), [0x65; 32])).unwrap();
     let (la, lb) = (pa.arena_link.as_ref().unwrap(), pb.arena_link.as_ref().unwrap());
     assert_eq!(la.inner().byte_len(), lb.inner().byte_len());
     assert_eq!(la.added_bytes(), lb.added_bytes());
@@ -1052,7 +1024,7 @@ fn scenario9_zk_pointer_links_reject_lies_and_keep_oblivious_silhouettes() {
         lb.inner().hosts.iter().map(|h| h.row_rounds.len()).collect::<Vec<_>>()
     );
     for (x, stmt) in [(&pa, &small.statement), (&pb, &big.statement)] {
-        tree_prog.verify_zk_oblivious(&envelope.quantize_statement(&tree_prog, stmt), &envelope, BinZkProfile::Everyday80, x).unwrap();
+        tree_prog.verify(&envelope.quantize_statement(&tree_prog, stmt), x, &SemHidingPolicy::oblivious(BinZkProfile::Everyday80, &envelope)).unwrap();
     }
 }
 
@@ -1077,8 +1049,8 @@ fn sem_vm_oblivious_uniform_zkpcs_hides_branch_and_tree_depth() {
     let envelope = CondSClkEnvelope::new(lanes, Some(ArenaShape { log_k }), None);
     let profile = BinZkProfile::Everyday80;
 
-    let pa = tree_prog.prove_zk_oblivious_with_mode_with_fixed_seed_for_testing(&small, &envelope, profile, ZkPcsMode::Uniform, [0x91; 32]).unwrap();
-    let pb = tree_prog.prove_zk_oblivious_with_mode_with_fixed_seed_for_testing(&big, &envelope, profile, ZkPcsMode::Uniform, [0x92; 32]).unwrap();
+    let pa = tree_prog.prove(&small, &SemProveOptions::with_fixed_seed_for_testing(SemHidingPolicy::oblivious(profile, &envelope), [0x91; 32])).unwrap();
+    let pb = tree_prog.prove(&big, &SemProveOptions::with_fixed_seed_for_testing(SemHidingPolicy::oblivious(profile, &envelope), [0x92; 32])).unwrap();
     assert_eq!(pa.opening.mode(), ZkPcsMode::Uniform);
     assert_eq!(pb.opening.mode(), ZkPcsMode::Uniform);
     assert_eq!(pa.trace_shape, pb.trace_shape);
@@ -1089,8 +1061,8 @@ fn sem_vm_oblivious_uniform_zkpcs_hides_branch_and_tree_depth() {
 
     for (x, stmt) in [(&pa, &small.statement), (&pb, &big.statement)] {
         let qstmt = envelope.quantize_statement(&tree_prog, stmt);
-        tree_prog.verify_zk_oblivious_with_mode(&qstmt, &envelope, profile, ZkPcsMode::Uniform, x).unwrap();
-        assert!(tree_prog.verify_zk_oblivious_with_mode(&qstmt, &envelope, BinZkProfile::Standard128, ZkPcsMode::Uniform, x).is_err());
-        assert!(tree_prog.verify_zk_oblivious_with_mode(stmt, &envelope, profile, ZkPcsMode::Uniform, x).is_err());
+        tree_prog.verify(&qstmt, x, &SemHidingPolicy::oblivious(profile, &envelope)).unwrap();
+        assert!(tree_prog.verify(&qstmt, x, &SemHidingPolicy::oblivious(BinZkProfile::Standard128, &envelope)).is_err());
+        assert!(tree_prog.verify(stmt, x, &SemHidingPolicy::oblivious(profile, &envelope)).is_err());
     }
 }

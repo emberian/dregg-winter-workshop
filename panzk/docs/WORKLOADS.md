@@ -51,7 +51,7 @@ Add a 32-byte successor per receipt plus the public order. One prover knows
 both witnesses. No intermediate state is independently settled. The pair
 adds just 440 B outside the opening relative to a single order. Compact20
 uses 2²³ encoded symbols, reduced fibers and a distinct transcript. Select it
-explicitly on both sides with `prove_zk_compact20` and `verify_zk_compact20`
+explicitly on both sides with the policy `SemHidingPolicy::Compact20`
 when the data and masks fit 9,216 words. A proof cannot choose the schedule.
 The default and oblivious paths retain their existing wire formats.
 
@@ -129,6 +129,29 @@ apply directly to Compact20. The default schedule has less expansion.
 
 Compact20 decoding and verification took 5.62 ms before and 5.64 ms
 after. The 32-byte successor is extra. All six payment tests passed.
+
+## Checking a HOL4 library theorem
+
+The [library test](../crates/panzk-zkvm/tests/zkhol_library_theorem.rs)
+replays the nine vendored [HOL4 core-theory articles](../articles/hol4)
+in theory order: 492 exports, 115,326 primitive inferences, 80 definitions
+taken as axioms. It slices out one theorem's whole derivation, back to the
+articles' imports and definitions, and proves it on `zkhol_semvm`. The
+receiver holds a pinned theory root (names, strings and the ordered axiom
+sequents) and builds the goal hash itself from the statement. The proof
+does not show that the axioms hold or that the definitions are
+conservative. The derivation stays hidden apart from its size class and
+which regions ran.
+
+| Theorem | Steps | Arena / memo rows | Activations | SemVM arena words | Proof | Prove | Verify | Peak RSS |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `boolTheory.IMP_ANTISYM_AX` | 565 | 1,205 / 2,119 | TBD | TBD | TBD | TBD | TBD | TBD |
+| `optionTheory.OPTREL_eq` | 3,593 | 6,587 / 15,348 | TBD | TBD | TBD | TBD | TBD | TBD |
+| `pairTheory.transitive_LEX` | 6,452 | 11,985 / 38,695 | TBD | TBD | TBD | TBD | TBD | TBD |
+| `sumTheory.SUM_EQUIV` | 8,411 | 18,556 / 53,814 | TBD | TBD | TBD | TBD | TBD | TBD |
+
+`pairTheory.WF_LEX` (9,986 steps, 74,692 memo rows) checks natively. The book
+cannot take it: `countsWord` packs the four table lengths into 16-bit fields.
 
 ## Optimizing exported Lean derivations
 

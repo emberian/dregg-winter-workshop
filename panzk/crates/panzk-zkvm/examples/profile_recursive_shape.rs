@@ -51,6 +51,8 @@ impl Trace {
                 fuel_out: 0,
                 outcome: SemOutcome::Ok,
                 settled_root: [0; 4],
+                args: Vec::new(),
+                outs: Vec::new(),
             },
             post_root: [0; 4],
             activation_counts: self.counts.clone(),

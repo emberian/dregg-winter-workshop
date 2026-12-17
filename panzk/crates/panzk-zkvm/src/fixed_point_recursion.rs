@@ -30,6 +30,7 @@ use crate::dag_pcd::{DagPcdError, DagPcdSecurityBudget, FoldedMatrixGroupSummary
 use crate::sem_vm::{
     ExtractedChildZkTrace, ExtractedCoprocessorStep, SemChannelPort, SemChannelSpec, SemOutcome,
     SemVmError, SemVmProgram, SemVmStatement, SemVmZkProof,
+    SemHidingPolicy, SemProveOptions,
 };
 use crate::sem_vm::pcs_advice::PcsAdviceSelection;
 use crate::zolean::{BusPortDir, ZoleanBusPort, ZoleanBusWitness};
@@ -1844,12 +1845,12 @@ impl ClosedFixedPointRecursiveProver {
             let seed = fresh_zk_seed(b"panzk-zkvm/fixed-point/terminal-demo/v1", caller_entropy)
                 .map_err(|e| DagPcdError::Entropy(e.to_string()))?;
             let start = std::time::Instant::now();
-            let demo = self_prog.prove_zk(&exec, BinZkProfile::Everyday80, seed)?;
+            let demo = self_prog.prove(&exec, &SemProveOptions::new(SemHidingPolicy::new(BinZkProfile::Everyday80), seed))?;
             let prove = start.elapsed();
             let start = std::time::Instant::now();
-            self_prog.verify_zk(&exec.statement, BinZkProfile::Everyday80, &demo)?;
+            self_prog.verify(&exec.statement, &demo, &SemHidingPolicy::new(BinZkProfile::Everyday80))?;
             let verify = start.elapsed();
-            assert!(self_prog.verify_zk(&exec.statement, profile, &demo).is_err());
+            assert!(self_prog.verify(&exec.statement, &demo, &SemHidingPolicy::new(profile)).is_err());
             let wire = demo.encode_with_sizes(|_, _| {});
             eprintln!("standalone terminal Everyday80 semvm_wire={} opening={} prove={prove:?} verify={verify:?} (outside recursive budget)",
                 wire.len(), demo.opening.byte_len());
@@ -1858,7 +1859,7 @@ impl ClosedFixedPointRecursiveProver {
             .map_err(|e| DagPcdError::Entropy(e.to_string()))?;
         #[cfg(test)]
         let prove_start = std::time::Instant::now();
-        let zk_proof = self_prog.prove_zk(&exec, profile, step_entropy)?;
+        let zk_proof = self_prog.prove(&exec, &SemProveOptions::new(SemHidingPolicy::new(profile), step_entropy))?;
         #[cfg(test)]
         if inline_pcs_dir().is_some() {
             let dsig_slab::zk::ZkSlabOpening::Uniform(op) = &zk_proof.opening;
@@ -1915,7 +1916,7 @@ impl ClosedFixedPointRecursiveProver {
         Self::check_public_claims(proof, expected_leaf_book, expected_budget,
             expected_pre_state, expected_post_state, verifier, lookup)?;
         let (_, profile, _) = encode_budget_word(expected_budget)?;
-        verifier.verify_zk(&proof.statement, profile, &proof.zk_proof)?;
+        verifier.verify(&proof.statement, &proof.zk_proof, &SemHidingPolicy::new(profile))?;
         Ok(())
     }
 

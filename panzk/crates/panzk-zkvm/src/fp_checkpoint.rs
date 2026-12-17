@@ -38,6 +38,8 @@ impl EndpointCall {
             fuel_out: self.fuel_out,
             outcome: SemOutcome::Ok,
             settled_root: program.hash_kind().hash64([a, b, c, d, e, f, g, h]),
+            args: Vec::new(),
+            outs: Vec::new(),
         }
     }
 }
@@ -347,7 +349,7 @@ impl<'a> EndpointJournal<'a> {
             let stmt = step.call.statement(self.program, to.state, step.after);
             let head =
                 StatementHead::extend(to.head, self.program, &stmt, &step.proof.trace_shape)?;
-            self.program.verify_zk(&stmt, profile, step.proof)?;
+            self.program.verify(&stmt, step.proof, &SemHidingPolicy::new(profile))?;
             to = Position {
                 state: step.after,
                 head: Some(head),

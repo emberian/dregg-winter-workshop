@@ -81,7 +81,7 @@ impl SemVmProgram {
         }))
     }
 
-    /// Resolve the same standard non-oblivious schedule as [Self::verify_zk].
+    /// Resolve the same standard non-oblivious schedule as [`Self::verify`] under [`SemHidingPolicy::new`].
     /// Bind the book (including channels), statement, shape and profile at
     /// the caller. Successful placement alone says nothing about execution.
     pub fn zk_successor(
@@ -301,9 +301,9 @@ mod tests {
         let exec = prog.execute(0, 5, 37, 1 << 30, [0; 4], vec![]).unwrap();
         let profile = BinZkProfile::Everyday80;
         let mut proof = prog
-            .prove_zk_with_fixed_seed_for_testing(&exec, profile, [0x41; 32])
+            .prove(&exec, &SemProveOptions::with_fixed_seed_for_testing(SemHidingPolicy::new(profile), [0x41; 32]))
             .unwrap();
-        prog.verify_zk(&exec.statement, profile, &proof).unwrap();
+        prog.verify(&exec.statement, &proof, &SemHidingPolicy::new(profile)).unwrap();
         let plan = prog
             .zk_successor(&exec.statement, &proof.trace_shape, profile)
             .unwrap();

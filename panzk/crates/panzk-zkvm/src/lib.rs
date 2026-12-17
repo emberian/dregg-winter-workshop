@@ -78,6 +78,7 @@ pub mod spine_forks;
 pub mod spine_sheetpan;
 #[cfg(feature = "full")]
 pub mod spined;
+pub mod transparent_child;
 #[cfg(feature = "cap-fold")]
 pub mod uniform_blind_vc;
 pub mod wire;

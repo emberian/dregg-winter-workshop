@@ -74,6 +74,8 @@ fn wrap() {
             fuel_out: c.fuel_remaining,
             outcome: SemOutcome::Ok,
             settled_root: join(a, b),
+            args: Vec::new(),
+            outs: Vec::new(),
         };
         (st, pf, b, c.goal_expr_hash, bytes.len())
     });

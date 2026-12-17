@@ -16,7 +16,7 @@
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
-use dsig_binfield::{BinDigest, BinExt, GF2_64};
+use dsig_binfield::{BinDigest, BinExt, BinZkProfile, GF2_64};
 use dsig_field::keccak::keccak_p;
 use dsig_field::rng::XofRng;
 use dsig_slab::Layout;
@@ -32,7 +32,7 @@ use crate::fixed_point_recursion::{
     ChildTwistTurnInput, ClosedFixedPointProof, ClosedFixedPointRecursiveProver,
     FixedPointChildInput, FixedPointRegistration,
 };
-use crate::sem_vm::{SemOutcome, SemVmError, SemVmProgram, SemVmStatement, SemVmZkProof};
+use crate::sem_vm::{SemExecution, SemOutcome, SemVmError, SemVmProgram, SemVmStatement, SemVmZkProof, SemHidingPolicy, SemProveOptions};
 use crate::zolean::{BusPortDir, ZoleanBusPort, ZoleanBusWitness};
 use crate::{fresh_zk_seed, ts12};
 
@@ -359,6 +359,29 @@ pub fn q22_registered_fixture() -> Vec<GigacircuitShardSpec> {
     specs
 }
 
+/// The native execution of leaf `shard_index` of [`q22_registered_fixture`] with the leaf's
+/// hiding randomness (the twist turn's seed and the export salt) fixed, so the execution, and
+/// any transparent proof of it under a fixed seed, is the same in every process.
+/// [`GigacircuitSparseRamSharder::prove_leaf_shard_zk`] draws both fresh.
+pub fn q22_registered_leaf_execution(shard_index: usize) -> Result<SemExecution, DagPcdError> {
+    let specs = q22_registered_fixture();
+    let spec = specs.get(shard_index).ok_or(DagPcdError::EmptyBatch)?;
+    let profile = DagPcdSecurityBudget::ZERO_LOSS_128_1M.node_zk_profile()?;
+    let salt = core::array::from_fn(|i| 0x7132_3200 + i as u64);
+    Ok(GigacircuitSparseRamSharder::leaf_shard_run(spec, profile, [0x42; 32], salt)?.exec)
+}
+
+/// What a leaf shard has before its `SemVm` proof ([`GigacircuitSparseRamSharder::leaf_shard_run`]).
+struct LeafShardRun {
+    log_k: usize,
+    log_t: usize,
+    umem_chain: UmemChainProof,
+    pre_dict_digest: [u64; 4],
+    post_dict_digest: [u64; 4],
+    export_bus_port: ZoleanBusPort,
+    exec: SemExecution,
+}
+
 impl GigacircuitSparseRamSharder {
     /// Partition a global mutable-RAM RMW trace into `S = ceil(ops.len() / max_ops_per_shard)`
     /// parallel shards (`0` global `(addr, timestamp)` merge-sort: each shard builds only its own
@@ -430,6 +453,55 @@ impl GigacircuitSparseRamSharder {
         budget: DagPcdSecurityBudget,
         caller_entropy: [u8; 32],
     ) -> Result<(GigacircuitLeafShardProof, GigacircuitNodeWitness), DagPcdError> {
+        let profile = budget.node_zk_profile()?;
+        let twist_seed = derive_node_seed(b"panzk-zkvm/gigacircuit/twist-leaf/v1", spec.shard_index as u64, caller_entropy)?;
+        let export_salt = sample_node_salt4(
+            b"panzk-zkvm/gigacircuit/leaf-bus-salt/v1",
+            spec.shard_index as u64,
+            caller_entropy,
+        )?;
+        let run = Self::leaf_shard_run(spec, profile, twist_seed, export_salt)?;
+        let sem_seed = derive_node_seed(b"panzk-zkvm/gigacircuit/leaf-semvm/v1", spec.shard_index as u64, caller_entropy)?;
+        let sem_zk_proof = embedded_gigacircuit_shard_program()?.prove(&run.exec, &SemProveOptions::new(SemHidingPolicy::new(profile), sem_seed))?;
+
+        let wit = GigacircuitNodeWitness {
+            start_idx: spec.shard_index,
+            end_idx: spec.shard_index + 1,
+            slots: spec.slots.clone(),
+            pre_dict_digest: run.pre_dict_digest,
+            post_dict_digest: run.post_dict_digest,
+            export_salt,
+            export_bus_port: run.export_bus_port.clone(),
+        };
+        Ok((
+            GigacircuitLeafShardProof {
+                shard_index: spec.shard_index,
+                budget,
+                log_k: run.log_k,
+                log_t: run.log_t,
+                pre_umem_root: run.umem_chain.roots[0],
+                post_umem_root: run.umem_chain.roots[1],
+                umem_chain: run.umem_chain,
+                pre_dict_digest: run.pre_dict_digest,
+                post_dict_digest: run.post_dict_digest,
+                export_bus_port: run.export_bus_port,
+                sem_statement: run.exec.statement,
+                sem_zk_proof,
+            },
+            wit,
+        ))
+    }
+
+    /// Everything a leaf shard does before its `SemVm` proof: the hiding [`UmemTwistCo`] turn
+    /// drawn from `twist_seed`, and the native execution of
+    /// `gigacircuit_sparse_ram_shard.sembook` on the arena built from the turn's roots, the
+    /// dictionary and `export_salt`. A function of its arguments.
+    fn leaf_shard_run(
+        spec: &GigacircuitShardSpec,
+        profile: BinZkProfile,
+        twist_seed: [u8; 32],
+        export_salt: [u64; 4],
+    ) -> Result<LeafShardRun, DagPcdError> {
         if spec.slots.is_empty() || spec.ops.is_empty() {
             return Err(DagPcdError::EmptyBatch);
         }
@@ -440,7 +512,6 @@ impl GigacircuitSparseRamSharder {
                 ));
             }
         }
-        let profile = budget.node_zk_profile()?;
         let (log_k, log_t, tp, twist_layout) = shard_twist_layout(spec.slots.len(), spec.ops.len())?;
         let num_cells = 1usize << log_k;
         let num_cycles = 1usize << log_t;
@@ -503,7 +574,6 @@ impl GigacircuitSparseRamSharder {
         let (twist_wit, twist_post) = TwistWitness::execute_ops(&tp, &Init::Image(init_mem.clone()), &twist_ops)
             .map_err(|e| DagPcdError::SemVm(SemVmError::Prove(format!("Twist trace: {e:?}"))))?;
         debug_assert_eq!(twist_post, final_mem);
-        let twist_seed = derive_node_seed(b"panzk-zkvm/gigacircuit/twist-leaf/v1", spec.shard_index as u64, caller_entropy)?;
         let mut twist_rng = XofRng::from_seed(twist_seed);
         let umem_chain = prove_umem_chain(
             &twist_layout,
@@ -548,11 +618,6 @@ impl GigacircuitSparseRamSharder {
         }
         let acc_s = post_prod * pre_prod.inverse();
 
-        let export_salt = sample_node_salt4(
-            b"panzk-zkvm/gigacircuit/leaf-bus-salt/v1",
-            spec.shard_index as u64,
-            caller_entropy,
-        )?;
         let summary = giga_summary_256(spec.shard_index as u64, (spec.shard_index + 1) as u64, pre_d, post_d);
         let export_port = ZoleanBusWitness {
             direction: BusPortDir::Export,
@@ -614,35 +679,15 @@ impl GigacircuitSparseRamSharder {
             return Err(DagPcdError::ComplianceTrap("gigacircuit_sparse_ram_shard.sembook trapped"));
         }
         debug_assert_eq!(exec.statement.settled_root, settled_root);
-        let sem_seed = derive_node_seed(b"panzk-zkvm/gigacircuit/leaf-semvm/v1", spec.shard_index as u64, caller_entropy)?;
-        let sem_zk_proof = prog.prove_zk(&exec, profile, sem_seed)?;
-
-        let wit = GigacircuitNodeWitness {
-            start_idx: spec.shard_index,
-            end_idx: spec.shard_index + 1,
-            slots: spec.slots.clone(),
+        Ok(LeafShardRun {
+            log_k,
+            log_t,
+            umem_chain,
             pre_dict_digest: pre_d,
             post_dict_digest: post_d,
-            export_salt,
-            export_bus_port: export_port.clone(),
-        };
-        Ok((
-            GigacircuitLeafShardProof {
-                shard_index: spec.shard_index,
-                budget,
-                log_k,
-                log_t,
-                pre_umem_root,
-                post_umem_root,
-                umem_chain,
-                pre_dict_digest: pre_d,
-                post_dict_digest: post_d,
-                export_bus_port: export_port,
-                sem_statement: exec.statement,
-                sem_zk_proof,
-            },
-            wit,
-        ))
+            export_bus_port: export_port,
+            exec,
+        })
     }
 
     /// Merge left child `L` and right child `R` in-circuit inside `gigacircuit_sparse_ram_merge.sembook`
@@ -756,7 +801,7 @@ impl GigacircuitSparseRamSharder {
         }
         debug_assert_eq!(exec.statement.settled_root, settled_root);
         let sem_seed = derive_node_seed(b"panzk-zkvm/gigacircuit/merge-semvm/v1", node_tag, caller_entropy)?;
-        let sem_zk_proof = prog.prove_zk(&exec, profile, sem_seed)?;
+        let sem_zk_proof = prog.prove(&exec, &SemProveOptions::new(SemHidingPolicy::new(profile), sem_seed))?;
 
         let out_wit = GigacircuitNodeWitness {
             start_idx: left.start_idx,
@@ -911,7 +956,7 @@ impl GigacircuitSparseRamSharder {
             if st.outcome != SemOutcome::Ok || st.entry_region != 0 || st.arg0 != 0 || st.arg1 != 0 || st.settled_root != want_settled {
                 return Err(DagPcdError::StatementMismatch("leaf shard statement pins or settled_root mismatch"));
             }
-            shard_prog.verify_zk(st, profile, &leaf.sem_zk_proof)?;
+            shard_prog.verify(st, &leaf.sem_zk_proof, &SemHidingPolicy::new(profile))?;
             cur_frontier.push((i, i + 1, leaf.export_bus_port.clone()));
         }
 
@@ -948,7 +993,7 @@ impl GigacircuitSparseRamSharder {
                     if st.outcome != SemOutcome::Ok || st.entry_region != 0 || st.arg0 != 0 || st.arg1 != 0 || st.settled_root != want_settled {
                         return Err(DagPcdError::StatementMismatch("merge node settled_root mismatch"));
                     }
-                    merge_prog.verify_zk(st, profile, &mpf.sem_zk_proof)?;
+                    merge_prog.verify(st, &mpf.sem_zk_proof, &SemHidingPolicy::new(profile))?;
                     next_frontier.push((mpf.start_idx, mpf.end_idx, mpf.export_bus_port.clone()));
                 } else {
                     next_frontier.push(pair[0].clone());

@@ -32,7 +32,7 @@ use dsig_slab::slab_circuit::{
 };
 use dsig_slab::zk::ZkPcsMode;
 
-use crate::sem_vm::{SemOutcome, SemVmError, SemVmProgram, SemVmStatement, SemVmZkProof};
+use crate::sem_vm::{SemOutcome, SemVmError, SemVmProgram, SemVmStatement, SemVmZkProof, SemHidingPolicy, SemProveOptions};
 
 const PROTOCOL_MEMBRANE: &[u8] = b"panzk-zkvm/residual-membrane/v2";
 
@@ -1600,6 +1600,8 @@ impl SemDslMembraneFillStatement {
                 fuel_out,
                 outcome,
                 settled_root,
+                args: Vec::new(),
+                outs: Vec::new(),
             },
         })
     }
@@ -1625,12 +1627,11 @@ impl SemDslMembraneFillProof {
 
 /// Execute and prove a hiding `SemDsl` residual membrane fill, binding `settled_root` into a
 /// 48-byte `DRGLINK/BUS/v1` commitment (`bus_commit256_to_digest48`).
-pub fn prove_semdsl_membrane_fill_with_mode(
+pub fn prove_semdsl_membrane_fill(
     captured: &CapturedSemDslMembrane,
     arg0: u64,
     arg1: u64,
     profile: BinZkProfile,
-    mode: ZkPcsMode,
     seed: [u8; 32],
 ) -> Result<(SemDslMembraneFillStatement, SemDslMembraneFillProof), MembraneError> {
     let vk = &captured.vk_semdsl;
@@ -1662,7 +1663,7 @@ pub fn prove_semdsl_membrane_fill_with_mode(
     })?;
     let zk_proof = vk
         .program
-        .prove_zk_with_mode(&exec, profile, mode, fresh)
+        .prove(&exec, &SemProveOptions::new(SemHidingPolicy::new(profile), fresh))
         .map_err(|e| MembraneError::Rejected {
             coprocessor: "semdsl-prove",
             reason: format!("{e:?}"),
@@ -1680,11 +1681,10 @@ pub fn prove_semdsl_membrane_fill_with_mode(
 }
 
 /// Verify a hiding `SemDsl` residual membrane fill proof and its 48-byte `DRGLINK/BUS/v1` binding.
-pub fn verify_semdsl_membrane_fill_with_mode(
+pub fn verify_semdsl_membrane_fill(
     vk: &SemDslMembraneVk,
     stmt: &SemDslMembraneFillStatement,
     profile: BinZkProfile,
-    mode: ZkPcsMode,
     proof: &SemDslMembraneFillProof,
 ) -> Result<(), MembraneError> {
     if stmt.vk_digest != vk.vk_digest {
@@ -1720,7 +1720,7 @@ pub fn verify_semdsl_membrane_fill_with_mode(
         });
     }
     vk.program
-        .verify_zk_with_mode(s, profile, mode, &proof.zk_proof)
+        .verify(s, &proof.zk_proof, &SemHidingPolicy::new(profile))
         .map_err(|e| MembraneError::Rejected {
             coprocessor: "semdsl-verify",
             reason: format!("{e:?}"),

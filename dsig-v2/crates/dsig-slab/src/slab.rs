@@ -455,6 +455,11 @@ impl SlabVerifier {
         &self.bound
     }
 
+    /// The table claims collected so far, in the order the runs returned them.
+    pub fn collected_claims(&self) -> &[Claim] {
+        &self.claims
+    }
+
     /// Append externally verified table claims, absorbing their count, points and values into `t`
     /// before returning (`wire.md` §2.3, §9.5).
     pub fn push_claims(

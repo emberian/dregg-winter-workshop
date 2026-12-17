@@ -46,6 +46,7 @@ use dsig_slab::carried_public::{
 use crate::sem_vm::{
     SemChannelPort, SemChannelSpec, SemOutcome, SemVmBinPcsProof, SemVmDeferredAdvice, SemVmError,
     SemVmProgram, SemVmStatement, SemVmZkProof,
+    SemBinPcsPolicy, SemHidingPolicy, SemProveOptions,
 };
 use crate::zolean::{BusPortDir, ZoleanBusPort, ZoleanBusWitness, ZoleanError};
 use crate::{drglink_bus_commit48, fresh_zk_seed, ts12};
@@ -876,25 +877,14 @@ impl InCircuitRecursiveFolder {
         let mut oracles_by_id: BTreeMap<BinDigest, Box<dyn PublicMatrixOracle + 'a>> = BTreeMap::new();
 
         for child in children {
-            let (advice, _adv_oracles) = match child.program.collect_binpcs_deferred_advice(
-                child.statement,
-                child.target,
-                child.proof,
-            ) {
+            let (advice, _adv_oracles) = match child.program.collect_binpcs_deferred_advice(child.statement, &SemBinPcsPolicy::new(child.target), child.proof) {
                 Ok(v) => v,
                 Err(e) => {
                     acc.discard_on_error();
                     return Err(DagPcdError::SemVm(e));
                 }
             };
-            let (child_stmt_digest, child_oracles) = match child.program.verify_binpcs_deferred(
-                child.statement,
-                child.target,
-                child.proof,
-                &advice,
-                child.vp_settled_root.is_none(),
-                &mut acc,
-            ) {
+            let (child_stmt_digest, child_oracles) = match child.program.verify_binpcs_deferred(child.statement, &SemBinPcsPolicy::new(child.target), child.proof, &advice, child.vp_settled_root.is_none(), &mut acc) {
                 Ok(v) => v,
                 Err(e) => {
                     acc.discard_on_error();
@@ -1030,7 +1020,7 @@ impl InCircuitRecursiveFolder {
             ));
         }
         debug_assert_eq!(exec.statement.settled_root, expected_root);
-        let parent_zk_proof = prog.prove_zk(&exec, profile, caller_entropy)?;
+        let parent_zk_proof = prog.prove(&exec, &SemProveOptions::new(SemHidingPolicy::new(profile), caller_entropy))?;
 
         Ok(RecursiveClaimFoldBatchProof {
             profile,
@@ -1171,7 +1161,7 @@ impl InCircuitRecursiveFolder {
             ));
         }
         let prog = embedded_recursive_claim_fold_program()?;
-        prog.verify_zk(ps, expected_profile, &batch.parent_zk_proof)?;
+        prog.verify(ps, &batch.parent_zk_proof, &SemHidingPolicy::new(expected_profile))?;
 
         // Discharge the single folded root claim per matrix via `PendingMatrixClaims::decide`!
         let mut acc = CarriedMatrixAccumulator::new();
@@ -1580,7 +1570,7 @@ impl MegacircuitSharder {
             shard_dom.extend_from_slice(&(spec.shard_index as u64).to_le_bytes());
             let shard_entropy =
                 fresh_zk_seed(&shard_dom, caller_entropy).map_err(|e| DagPcdError::Entropy(e.to_string()))?;
-            let proof = prog.prove_zk(&exec, profile, shard_entropy)?;
+            let proof = prog.prove(&exec, &SemProveOptions::new(SemHidingPolicy::new(profile), shard_entropy))?;
             shards.push(MegacircuitShardProof {
                 shard_index: spec.shard_index,
                 env_root: spec.env_root,
@@ -1630,8 +1620,8 @@ impl MegacircuitSharder {
             let mut s = [0u8; 32];
             XofRng::bound(seed_base, b"panzk-zkvm/megacircuit-shard-binpcs/v1", &[&(i as u64).to_le_bytes()], &[])
                 .fill(&mut s);
-            let proof = prog.prove_binpcs(&exec, target, s)?;
-            let (advice, _) = prog.collect_binpcs_deferred_advice(&exec.statement, target, &proof)?;
+            let proof = prog.prove(&exec, &SemProveOptions::new(SemBinPcsPolicy::new(target), s))?;
+            let (advice, _) = prog.collect_binpcs_deferred_advice(&exec.statement, &SemBinPcsPolicy::new(target), &proof)?;
 
             let mut acc = CarriedMatrixAccumulator::new();
             Self::collect_shard_deferred_matrix_claims(
@@ -1761,7 +1751,7 @@ impl MegacircuitSharder {
     ) -> Result<(), DagPcdError> {
         // Genuine deferred verification: defers `WordSystemWiring`, `WordSystemConst`,
         // `KeccakThetaRhoPi`, `KeccakIota`, and `ClaimBatchTiling` into `acc` without eager matrix eval!
-        let (_digest, oracles) = prog.verify_binpcs_deferred(stmt, target, proof, advice, true, acc)?;
+        let (_digest, oracles) = prog.verify_binpcs_deferred(stmt, &SemBinPcsPolicy::new(target), proof, advice, true, acc)?;
         for o in oracles {
             oracles_out.entry(o.matrix_id()).or_insert(o);
         }
@@ -1837,7 +1827,7 @@ impl MegacircuitSharder {
                             return Err(DagPcdError::StatementMismatch("megacircuit shard ZK profile mismatch"));
                         }
                     }
-                    prog.verify_zk(&s.statement, *profile, proof).map_err(DagPcdError::from)
+                    prog.verify(&s.statement, proof, &SemHidingPolicy::new(*profile)).map_err(DagPcdError::from)
                 }
                 ShardBackendProof::DeferredBinPcs { target, proof, deferred_advice } => {
                     if let Some(exp_t) = expected_pcs_target {
@@ -2346,7 +2336,7 @@ impl DagPcdEngine {
             return Err(DagPcdError::ComplianceTrap("dag_pcd_node.sembook trapped"));
         }
         debug_assert_eq!(exec.statement.settled_root, settled_root);
-        let proof = prog.prove_zk(&exec, profile, caller_entropy)?;
+        let proof = prog.prove(&exec, &SemProveOptions::new(SemHidingPolicy::new(profile), caller_entropy))?;
 
         let cert = DagPcdCertificate {
             vk_domain: node.vk_domain,
@@ -2398,7 +2388,7 @@ impl DagPcdEngine {
             ));
         }
         let prog = embedded_dag_pcd_node_program()?;
-        prog.verify_zk(statement, expected_profile, proof)?;
+        prog.verify(statement, proof, &SemHidingPolicy::new(expected_profile))?;
         Ok(())
     }
 
@@ -2747,8 +2737,8 @@ mod tests {
         };
         let c_exec0 = child_prog.execute(0, 0, 0, 1 << 20, [0; 4], make_child_arena(10, 101)).unwrap();
         let c_exec1 = child_prog.execute(0, 0, 0, 1 << 20, [0; 4], make_child_arena(20, 202)).unwrap();
-        let c_pf0 = child_prog.prove_binpcs(&c_exec0, BinTarget::Classical128, [0xA0; 32]).unwrap();
-        let c_pf1 = child_prog.prove_binpcs(&c_exec1, BinTarget::Classical128, [0xA1; 32]).unwrap();
+        let c_pf0 = child_prog.prove(&c_exec0, &SemProveOptions::new(SemBinPcsPolicy::new(BinTarget::Classical128), [0xA0; 32])).unwrap();
+        let c_pf1 = child_prog.prove(&c_exec1, &SemProveOptions::new(SemBinPcsPolicy::new(BinTarget::Classical128), [0xA1; 32])).unwrap();
         let child_inputs = [
             ChildRecursiveInput {
                 program: child_prog,

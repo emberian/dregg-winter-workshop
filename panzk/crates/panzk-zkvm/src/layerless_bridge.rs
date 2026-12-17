@@ -1189,7 +1189,7 @@ mod tests {
     };
     use crate::residual_membrane::{
         canonical_dark_fba_clearing_spec, canonical_vault_caveat_spec, capture_membrane,
-        capture_semdsl_membrane, prove_semdsl_membrane_fill_with_mode,
+        capture_semdsl_membrane, prove_semdsl_membrane_fill,
     };
     use crate::zklean::{ZkLeanTables, DEFAULT_WIT};
     use crate::zolean::{
@@ -1265,12 +1265,11 @@ mod tests {
             [9, 8, 7, 6],
         )
         .expect("capture SemDsl membrane");
-        let (sem_stmt, sem_proof) = prove_semdsl_membrane_fill_with_mode(
+        let (sem_stmt, sem_proof) = prove_semdsl_membrane_fill(
             &sem_cap,
             fact_in.pack(),
             win_in.pack(),
             profile,
-            mode,
             [0x41; 32],
         )
         .expect("prove SemDsl membrane fill");

@@ -19,9 +19,9 @@
 use std::sync::OnceLock;
 
 use dsig_binfield::{BinDigest, BinTarget, BinZkProfile};
-use dsig_slab::zk::{ZkPcsMode, ZkSlabOpening};
+use dsig_slab::zk::ZkSlabOpening;
 
-use crate::sem_vm::{SemExecution, SemOutcome, SemVmError, SemVmProgram, SemVmStatement, SemVmZkProof};
+use crate::sem_vm::{SemExecution, SemOutcome, SemVmError, SemVmProgram, SemVmStatement, SemVmZkProof, SemHidingPolicy, SemProveOptions};
 use crate::zolean::{
     BusPortDir, HolographicEnv, ZOLEAN_PROP_BUS_SCHEMA, ZoleanCert, ZoleanError, ZoleanExprKind,
     ZoleanLevelKind, ZoleanProof, build_modus_ponens_linker_witness, digest48_to_words,
@@ -391,7 +391,7 @@ impl PreparedReflectiveRun {
                 exec.statement.outcome
             )));
         }
-        let pf = reflective_tactics_program().prove_zk(&exec, profile, caller_entropy)?;
+        let pf = reflective_tactics_program().prove(&exec, &SemProveOptions::new(SemHidingPolicy::new(profile), caller_entropy))?;
         Ok((exec, pf))
     }
 
@@ -411,7 +411,7 @@ impl PreparedReflectiveRun {
             )));
         }
         let pf = reflective_tactics_program()
-            .prove_zk_with_fixed_seed_for_testing(&exec, profile, seed)?;
+            .prove(&exec, &SemProveOptions::with_fixed_seed_for_testing(SemHidingPolicy::new(profile), seed))?;
         Ok((exec, pf))
     }
 }
@@ -432,7 +432,7 @@ pub fn verify_reflective_zk(
             "expected hiding ZkPcsMode::Uniform opening".into(),
         ));
     }
-    reflective_tactics_program().verify_zk_with_mode(stmt, profile, ZkPcsMode::Uniform, proof)
+    reflective_tactics_program().verify(stmt, proof, &SemHidingPolicy::new(profile))
 }
 
 // ============================================================================

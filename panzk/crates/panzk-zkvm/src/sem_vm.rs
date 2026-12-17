@@ -91,13 +91,13 @@ use dsig_slab::word_ops::{
     SimdWordAndCo, SimdWordAndProof, WordAndCo, WordAndProof,
     WordCircuitBundle, WordSystem,
 };
-use dsig_slab::zk::{ZkPcsMode, ZkSlabError, ZkSlabOpening, ZkSlabProver, ZkSlabVerifier};
+use dsig_slab::zk::{ZkSlabError, ZkSlabOpening, ZkSlabProver, ZkSlabVerifier};
 use dsig_slab::{Axis, CoProver, CoVerifier, Layout, SegId, SlabOpening, SlabProver, SlabVerifier};
 
 use crate::bundle::{INTMUL_OFF_A, INTMUL_OFF_B, INTMUL_OFF_C, WordMulBinding};
 use crate::simd_jit::CompiledWordWitness;
 
-const PROTOCOL_BINPCS: &[u8] = b"panzk-zkvm/sem-vm/binpcs/v8";
+pub(crate) const PROTOCOL_BINPCS: &[u8] = b"panzk-zkvm/sem-vm/binpcs/v8";
 const PROTOCOL_AKITA: &[u8] = b"panzk-zkvm/sem-vm/akita/v8";
 const PROTOCOL_ZK: &[u8] = b"panzk-zkvm/sem-vm/zk/v10";
 const PROTOCOL_ZK_OBLIVIOUS: &[u8] = b"panzk-zkvm/sem-vm/zk-oblivious/v10";
@@ -112,8 +112,7 @@ struct SemZkSchedule {
 }
 
 impl SemZkSchedule {
-    fn standard(profile: BinZkProfile, mode: ZkPcsMode, oblivious: bool) -> Self {
-        let ZkPcsMode::Uniform = mode;
+    fn standard(profile: BinZkProfile, oblivious: bool) -> Self {
         let protocol = if oblivious { PROTOCOL_ZK_OBLIVIOUS } else { PROTOCOL_ZK };
         Self { profile, params: None, wire: FiberWire::Full, protocol }
     }
@@ -164,44 +163,31 @@ impl SemOutcome {
 
 /// How the top-level `"entry"` settlement boundary derives `post_root` when `outcome == Ok`.
 ///
-/// **Existential heap regime (`DRIFT_LEDGER` V2-8):** neither mode authenticates `initial_arena`
-/// against `pre_root`. A verified proof certifies `∃ immutable_heap` consistent with every read
-/// and allocation in the trace, with `pre_root` wired solely into the entry revert mux
-/// (`settled_root = if outcome == Ok { post_root } else { pre_root }`). See [`StateRegime`].
+/// In every mode the arena is one immutable heap consistent with every read and allocation of the
+/// trace, chosen by the prover: a cell the book reads at a fixed address is advice. What a proof
+/// says about the state it started from depends on the entry, not on this mode. Under the two
+/// entries pinned here (`RetWord`, `ArenaHashPtr` without a [`StateAbi`]) the book never sees
+/// `pre_root`, which reaches only the revert mux. A state book ([`SemVmProgram::state_abi`]) is
+/// handed `pre_root` as carried inputs of its root call and has to open it (Lean
+/// `PanZk.Zkvm.SemVmState`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StateRootMode {
     /// `post_root = [ret0, 0, 0, 0]` (application return word placed in lane 0 of `settled_root`).
     RetWord,
-    /// When `outcome == Ok`, `ret0` is the existential-arena hash record whose cells `ret0` and
-    /// `ret0 ^ 1` hold the 256-bit `post_root`. `pre_root` is NOT bound to the input arena unless
-    /// the book itself explicitly hashes/authenticates its arena inputs.
+    /// When `outcome == Ok`, `post_root` is a hash record of the arena (cells `p` and `p ^ 1`):
+    /// `p = ret0` under the pinned entry, and under a state entry `ret0` names the cons cell
+    /// `(p, outs)`.
     ArenaHashPtr,
 }
 
-impl StateRootMode {
-    /// The state-binding regime enforced by the entry and arena circuits for this root mode.
-    pub const fn state_regime(self) -> StateRegime {
-        StateRegime::ExistentialHeap { root_mode: self }
-    }
-}
-
-/// Explicit state-binding regime enforced by a [`SemVmProgram`] proof (`DRIFT_LEDGER` V2-8).
+/// The public interface of a state book's root region beyond `arg0, arg1` (Lean
+/// `SemVmState.StateAbi`): the root call carries the four words of `pre_root`, then `nargs` public
+/// argument words; on `Ok` its return word names a cons cell `(root_ptr, outs)`, `root_ptr` a hash
+/// record holding `post_root` and `outs` a cons list whose first `nouts` words are public outputs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum StateRegime {
-    /// The arena commits one total immutable heap consistent with every read and allocation
-    /// (`∃ heap, BookSem ...`). `pre_root` is a public revert fallback wired solely into the entry
-    /// revert mux (`settled_root = if outcome == Ok { post_root } else { pre_root }`) and does
-    /// NOT authenticate `initial_arena` unless the book explicitly authenticates its arena inputs.
-    ExistentialHeap { root_mode: StateRootMode },
-}
-
-impl StateRegime {
-    /// Whether the entry circuit cryptographically binds `initial_arena` to `pre_root`.
-    pub const fn authenticates_pre_root(self) -> bool {
-        match self {
-            StateRegime::ExistentialHeap { .. } => false,
-        }
-    }
+pub struct StateAbi {
+    pub nargs: usize,
+    pub nouts: usize,
 }
 
 mod sponge_fill;
@@ -352,6 +338,11 @@ pub const STATIC_READS_SEMBOOK_SHA256: &str = "8f998658107ad32f74015bbb3d572044d
 
 pub const CHACHA20_BLOCK_SEMBOOK: &[u8] = include_bytes!("../artifacts/sem_vm/chacha20_block.sembook");
 pub const CHACHA20_BLOCK_SEMBOOK_SHA256: &str = "bba627453a093ab6d6985dea6f2d7096d4a8ab38c787ec61d4cec5814f95f7cc";
+
+/// The Bushel tab escrow step as a state book (Lean `PanZk.Zkvm.SemVmTabTurn.tabTurnStateBook`;
+/// its digest is the line of `artifacts/sem_vm/state_book_digests.txt`).
+pub const TAB_TURN_SEMSTATE: &[u8] = include_bytes!("../artifacts/sem_vm/tab_turn.semstate");
+pub const TAB_TURN_SEMSTATE_SHA256: &str = "3845bb27a85d88a49f0b2a36cfc1f24a54eb63365c780676e07a234e115743ab";
 
 fn sha256_hex(bytes: &[u8]) -> String {
     sha256(bytes).iter().map(|b| format!("{b:02x}")).collect()
@@ -943,11 +934,39 @@ struct EntrySystem {
     /// ZK via `actual_fuel_spent = w_fuel_in - w_fuel_out <= w_fuel_envelope` without pinning
     /// cleartext `w_fuel_out`.
     w_fuel_envelope: Option<usize>,
-    /// The root call, reading the record of the activation it starts (Lean `entryExecPorts`).
+    /// The root call, reading the record of the activation it starts (Lean `entryExecPorts`,
+    /// `SemVmState.stateEntryExecPorts`).
     exec_ports: Vec<LinkPort>,
     /// `ArenaHashPtr`: the root's hash record, cells `ret0` and `ret0 ^ 1`, read when
-    /// `status = 0` (Lean `entryArenaPorts`, `entry_ports_sound`).
+    /// `status = 0` (Lean `entryArenaPorts`, `entry_ports_sound`). A state entry: the return cell,
+    /// the two cells of `post_root`'s record and one cons cell per output word, all read when
+    /// `status = 0` (Lean `SemVmState.stateEntryArenaPorts`, `stateEntry_reads`).
     arena_ports: Vec<LinkPort>,
+    /// A state entry's further words; `None` under the pinned entries.
+    state: Option<StateEntryWords>,
+}
+
+/// The words a state entry has beyond the pinned layout (Lean `SemVmState`: `sArg`, `sRootPtr`,
+/// `sSpine`, `sOut`).
+#[derive(Clone, Debug)]
+struct StateEntryWords {
+    /// The public argument words, carried by the root call after `pre_root`.
+    w_args: Vec<usize>,
+    /// The pointer to `post_root`'s hash record: the first word of the return cell.
+    w_root_ptr: usize,
+    /// The pointers to the output list's cons cells, one more than the outputs: the first is the
+    /// second word of the return cell, each next one the second word of the cell before.
+    w_spine: Vec<usize>,
+    /// The public output words: the first word of each cons cell.
+    w_outs: Vec<usize>,
+}
+
+impl EntrySystem {
+    /// The words of the root call's record: eight, and under a state entry `pre_root` and the
+    /// public arguments as carried inputs.
+    fn record_words(&self) -> usize {
+        self.exec_ports[0].val_words.len()
+    }
 }
 
 /// Decode an `SVE1` entry artifact for `(root_mode, oblivious)`, checking only its shape.
@@ -1004,6 +1023,91 @@ fn decode_entry(bytes: &[u8], root_mode: StateRootMode, oblivious: bool) -> Resu
         w_fuel_envelope,
         exec_ports,
         arena_ports,
+        state: None,
+    })
+}
+
+/// Magic of a Lean-emitted state entry (`SemVmState.encodeStateEntry`).
+pub const SEM_STATE_ENTRY_MAGIC: [u8; 4] = *b"SVE2";
+
+/// Magic of a Lean-emitted state book (`SemVmState.encodeStateBook`): an `SVB6` book and its two
+/// state entries (plain, oblivious).
+pub const SEM_STATE_BOOK_MAGIC: [u8; 4] = *b"SVS1";
+
+/// Decode an `SVE2` state entry artifact, checking only its shape: the root call's record is the
+/// eight record words, `pre_root` and the argument words in that order; the arena ports are the
+/// return cell, the two cells of `post_root`'s record and one cons cell per output word.
+fn decode_state_entry(bytes: &[u8], oblivious: bool) -> Result<EntrySystem, SemVmError> {
+    let mut rd = ByteReader { b: bytes, pos: 0 };
+    if rd.take(4)? != SEM_STATE_ENTRY_MAGIC || rd.u32()? != 1 {
+        return Err(SemVmError::Codec);
+    }
+    if rd.u8()? != u8::from(oblivious) {
+        return Err(SemVmError::InvalidProgram("state entry artifact of another mode".into()));
+    }
+    let sys = WordSystem::from_lean_wprg_bytes(rd.bytes()?)
+        .map_err(|e| SemVmError::InvalidProgram(format!("state entry WPRG: {e:?}")))?;
+    let wc = sys.word_count;
+    let record = rd.words::<8>(wc)?;
+    let [w_en, w_region, w_arg0, w_arg1, w_fuel_in, w_ret0, w_fuel_out, w_status] = record;
+    let w_pre_root = rd.words::<4>(wc)?;
+    let w_post_root = rd.words::<4>(wc)?;
+    let w_settled_root = rd.words::<4>(wc)?;
+    let w_fuel_envelope = match rd.u8()? {
+        0 => None,
+        1 => Some(rd.word(wc)?),
+        _ => return Err(SemVmError::Codec),
+    };
+    let word_list = |rd: &mut ByteReader<'_>| -> Result<Vec<usize>, SemVmError> {
+        let n = rd.u32()?;
+        (0..n).map(|_| rd.word(wc)).collect()
+    };
+    let w_args = word_list(&mut rd)?;
+    let w_root_ptr = rd.word(wc)?;
+    let w_spine = word_list(&mut rd)?;
+    let w_outs = word_list(&mut rd)?;
+    let exec_ports = rd.ports(wc)?;
+    check_ports(&exec_ports, false, 12 + w_args.len(), "state entry", "exec")?;
+    let arena_ports = rd.ports(wc)?;
+    check_ports(&arena_ports, true, 2, "state entry", "arena")?;
+    let carried: Vec<usize> = record.iter().chain(&w_pre_root).chain(&w_args).copied().collect();
+    let cell = |addr: usize, fst: usize, snd: usize| (Some(addr), vec![fst, snd]);
+    let mut reads = vec![cell(w_ret0, w_root_ptr, *w_spine.first().ok_or(SemVmError::Codec)?)];
+    reads.push(cell(w_root_ptr, w_post_root[0], w_post_root[1]));
+    // The second cell of `post_root`'s record is addressed by a word the rows hold to
+    // `root_ptr ^ 1`; its address word is read from the port.
+    let root1 = arena_ports.get(2).and_then(|p| p.addr_word).ok_or(SemVmError::Codec)?;
+    reads.push(cell(root1, w_post_root[2], w_post_root[3]));
+    for (j, &out) in w_outs.iter().enumerate() {
+        reads.push(cell(w_spine[j], out, *w_spine.get(j + 1).ok_or(SemVmError::Codec)?));
+    }
+    if rd.pos != bytes.len()
+        || exec_ports.len() != 1
+        || exec_ports[0].val_words != carried
+        || w_fuel_envelope.is_some() != oblivious
+        || w_spine.len() != w_outs.len() + 1
+        || arena_ports.len() != reads.len()
+        || arena_ports.iter().zip(&reads).any(|(p, r)| (p.addr_word, &p.val_words) != (r.0, &r.1))
+    {
+        return Err(SemVmError::Codec);
+    }
+    Ok(EntrySystem {
+        sys,
+        w_en,
+        w_region,
+        w_arg0,
+        w_arg1,
+        w_fuel_in,
+        w_ret0,
+        w_fuel_out,
+        w_status,
+        w_pre_root,
+        w_post_root,
+        w_settled_root,
+        w_fuel_envelope,
+        exec_ports,
+        arena_ports,
+        state: Some(StateEntryWords { w_args, w_root_ptr, w_spine, w_outs }),
     })
 }
 
@@ -1032,11 +1136,15 @@ fn load_entry_system(root_mode: StateRootMode, oblivious: bool) -> EntrySystem {
         .clone()
 }
 
+/// The entry's words for `stmt`. Under a state entry the pointer words are read from `arena` (the
+/// return cell and the output list's cons cells, when the outcome is `Ok`), and the output words
+/// are the statement's.
 fn fill_entry_witness(
     entry: &EntrySystem,
     stmt: &SemVmStatement,
     post_root: [u64; 4],
     fuel_envelope: Option<u64>,
+    arena: &[u64],
 ) -> Vec<u64> {
     let mut w = vec![0u64; entry.sys.word_count];
     w[entry.w_en] = u64::MAX;
@@ -1071,6 +1179,24 @@ fn fill_entry_witness(
     if !entry.arena_ports.is_empty() {
         base_inputs.extend_from_slice(&entry.w_post_root);
     }
+    if let Some(st) = &entry.state {
+        for (&word, &v) in st.w_args.iter().zip(&stmt.args).chain(st.w_outs.iter().zip(&stmt.outs)) {
+            w[word] = v;
+        }
+        if stmt.outcome == SemOutcome::Ok {
+            let cell = |c: u64| -> [u64; 2] {
+                usize::try_from(c).ok().and_then(|c| c.checked_mul(2)).and_then(|a| arena.get(a..a.checked_add(2)?)).map_or([0, 0], |s| [s[0], s[1]])
+            };
+            let [root_ptr, mut next] = cell(stmt.ret0);
+            w[st.w_root_ptr] = root_ptr;
+            for &word in &st.w_spine {
+                w[word] = next;
+                next = cell(next)[1];
+            }
+        }
+        base_inputs.extend(st.w_args.iter().chain(&st.w_outs).chain(&st.w_spine).copied());
+        base_inputs.push(st.w_root_ptr);
+    }
     let jit = CompiledWordWitness::compile(&entry.sys, &base_inputs).expect("entry WordSystem compiles");
     let in_vals: Vec<u64> = base_inputs.iter().map(|&idx| w[idx]).collect();
     let out = jit.eval_1_vec(&in_vals);
@@ -1088,23 +1214,32 @@ fn fill_entry_witness(
 
 /// Public statement of a Semantic zkVM v2 execution (`∃ immutable_heap, BookSem ...`).
 ///
-/// Under [`StateRegime::ExistentialHeap`] (`DRIFT_LEDGER` V2-8), `pre_root` is a public revert
-/// fallback value wired only into the entry revert mux (`settled_root = if outcome == Ok {
-/// post_root } else { pre_root }`) and does NOT authenticate `initial_arena`.
+/// Under the pinned entries `pre_root` is a public revert fallback wired only into the entry
+/// revert mux (`settled_root = if outcome == Ok { post_root } else { pre_root }`) and the book
+/// never sees it. Under a state entry ([`SemVmProgram::state_abi`]) the root region receives
+/// `pre_root` and `args` as carried inputs, and `outs` are the head of the list its return cell
+/// names (zeros unless `outcome == Ok`): with a book whose root region opens `pre_root`, the
+/// statement is a transition from a state `pre_root` commits to a state `settled_root` commits
+/// (Lean `SemVmState.state_entry_contract`, `Turn`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SemVmStatement {
     pub entry_region: u64,
     pub arg0: u64,
     pub arg1: u64,
     pub fuel_limit: u64,
-    /// Public revert fallback root returned as `settled_root` when `outcome != Ok` (not bound to
-    /// `initial_arena` under [`StateRegime::ExistentialHeap`]).
+    /// The pre-state root: the revert fallback returned as `settled_root` when `outcome != Ok`,
+    /// and under a state entry the first four carried inputs of the root call.
     pub pre_root: [u64; 4],
     pub ret0: u64,
     pub fuel_out: u64,
     pub outcome: SemOutcome,
     /// Entry-muxed application output root: `post_root` on `Ok`, `pre_root` on `OutOfFuel`/`Trap`.
     pub settled_root: [u64; 4],
+    /// The public argument words after `arg0, arg1`: [`StateAbi::nargs`] of them under a state
+    /// entry, none otherwise.
+    pub args: Vec<u64>,
+    /// The public output words: [`StateAbi::nouts`] of them under a state entry, none otherwise.
+    pub outs: Vec<u64>,
 }
 
 impl SemVmStatement {
@@ -1126,7 +1261,11 @@ impl SemVmStatement {
             self.settled_root[1],
             self.settled_root[2],
             self.settled_root[3],
-        ] {
+        ]
+        .into_iter()
+        .chain(self.args.iter().copied())
+        .chain(self.outs.iter().copied())
+        {
             out.extend_from_slice(&v.to_le_bytes());
         }
         out
@@ -1145,7 +1284,7 @@ pub struct ArenaShape {
 
 /// Public fuel quantization bucket ceiling for control-flow-oblivious ZK proofs.
 ///
-/// In oblivious mode ([`SemVmProgram::prove_zk_oblivious`] / [`SemVmProgram::verify_zk_oblivious`]),
+/// In oblivious mode (a [`SemHidingPolicy::oblivious`] policy),
 /// exact remaining fuel (`exec.statement.fuel_out`) is NEVER exposed in the public statement,
 /// because `fuel_limit - fuel_out` leaks private loop trip counts and branch costs. Instead, the
 /// entry `WordSystem` proves `actual_fuel_spent = fuel_limit - actual_fuel_out <= fuel_envelope`
@@ -1830,6 +1969,9 @@ pub struct SemVmProgram {
     /// Optional zero-column [`ChannelCo`] linear-capability conservation channels attached directly
     /// to committed region lane words.
     channels: Vec<SemChannelSpec>,
+    /// A state book's own entries (plain, oblivious), decoded from its `SVS1` bytes; `None` for a
+    /// book that runs under the entries pinned here.
+    state_entries: Option<std::sync::Arc<[EntrySystem; 2]>>,
 }
 
 /// Borrowed and owned coprocessors in a verifier plan. Construct them
@@ -1939,15 +2081,36 @@ impl SemVmProgram {
         self.root_mode
     }
 
-    /// Explicit state-binding regime enforced by this program's entry and arena circuits (`V2-8`).
-    pub fn state_regime(&self) -> StateRegime {
-        self.root_mode.state_regime()
+    /// The interface of a state book's root region; `None` for a book under the pinned entries,
+    /// whose root region gets two argument words and never sees `pre_root`.
+    pub fn state_abi(&self) -> Option<StateAbi> {
+        let st = self.state_entries.as_ref()?[0].state.as_ref()?;
+        Some(StateAbi { nargs: st.w_args.len(), nouts: st.w_outs.len() })
     }
 
-    /// Whether the entry circuit cryptographically binds `initial_arena` to `pre_root` (`false`
-    /// under [`StateRegime::ExistentialHeap`]; `DRIFT_LEDGER` V2-8).
-    pub fn authenticates_pre_root(&self) -> bool {
-        self.state_regime().authenticates_pre_root()
+    /// The entry this program runs under: its own for a state book, else the pinned one of its
+    /// root mode.
+    fn entry_system(&self, oblivious: bool) -> EntrySystem {
+        match &self.state_entries {
+            Some(e) => e[usize::from(oblivious)].clone(),
+            None => load_entry_system(self.root_mode, oblivious),
+        }
+    }
+
+    /// Check that a statement has the public argument and output words this program's entry
+    /// declares.
+    fn check_statement_widths(&self, stmt: &SemVmStatement) -> Result<(), SemVmError> {
+        let abi = self.state_abi().unwrap_or(StateAbi { nargs: 0, nouts: 0 });
+        if (stmt.args.len(), stmt.outs.len()) != (abi.nargs, abi.nouts) {
+            return Err(SemVmError::InvalidStatement(format!(
+                "statement has {} argument and {} output words, the entry declares {} and {}",
+                stmt.args.len(),
+                stmt.outs.len(),
+                abi.nargs,
+                abi.nouts
+            )));
+        }
+        Ok(())
     }
     /// The name a statement gives this program: `TurboSHAKE256` ([`DOMAIN_SEM_BOOK`]) of the
     /// Lean-emitted `SVB6` bytes it was decoded from, at the width of the commitment's digest
@@ -2047,7 +2210,7 @@ impl SemVmProgram {
                 )));
             }
         }
-        Ok(Self { name: name.into(), regions, hash_kind, root_mode, book_digest, channels: Vec::new() })
+        Ok(Self { name: name.into(), regions, hash_kind, root_mode, book_digest, channels: Vec::new(), state_entries: None })
     }
 
     /// Override the 64-byte sponge hash primitive (e.g. `Keccak256` vs `TurboShake12`) for a
@@ -2397,6 +2560,35 @@ impl SemVmProgram {
         Self::new(book_name, regions, hash_kind, root_mode, book_digest)
     }
 
+    /// Decode a Lean-emitted `SVS1` state book (`PanZk.Zkvm.SemVmState.encodeStateBook`): an
+    /// `SVB6` book whose root mode is `ArenaHashPtr`, and its plain and oblivious state entries.
+    /// The program's digest is of the whole `SVS1` bytes, so a statement binds the entry (the
+    /// widths of the public arguments and outputs, and that `pre_root` is carried into the book)
+    /// with the regions.
+    pub fn from_lean_state_book_bytes(bytes: &[u8]) -> Result<Self, SemVmError> {
+        let mut rd = ByteReader { b: bytes, pos: 0 };
+        if rd.take(4)? != SEM_STATE_BOOK_MAGIC || rd.u32()? != 1 {
+            return Err(SemVmError::Codec);
+        }
+        let mut prog = Self::from_lean_book_bytes(rd.bytes()?)?;
+        let plain = decode_state_entry(rd.bytes()?, false)?;
+        let oblivious = decode_state_entry(rd.bytes()?, true)?;
+        let widths = |e: &EntrySystem| e.state.as_ref().map(|s| (s.w_args.len(), s.w_outs.len()));
+        if rd.pos != bytes.len() || prog.root_mode != StateRootMode::ArenaHashPtr || widths(&plain) != widths(&oblivious) {
+            return Err(SemVmError::Codec);
+        }
+        if !prog.regions.iter().any(|r| r.record.len() == plain.record_words()) {
+            return Err(SemVmError::InvalidProgram(format!(
+                "state book '{}': no region takes the {} carried words of the entry's root call",
+                prog.name,
+                plain.record_words() - RECORD_WORDS
+            )));
+        }
+        dsig_field::keccak::turboshake256(bytes, DOMAIN_SEM_BOOK, &mut prog.book_digest);
+        prog.state_entries = Some(std::sync::Arc::new([plain, oblivious]));
+        Ok(prog)
+    }
+
     /// Return `true` iff `word` is statically constrained to `0` on every lane of `sys`
     /// (propagating flat `A & B == C` rows where `A & B` is identically `0` and `C` isolates `word`).
     fn word_statically_zero(sys: &WordSystem, word: usize) -> bool {
@@ -2693,6 +2885,18 @@ impl SemVmProgram {
         Self::from_pinned_sembook(CHACHA20_BLOCK_SEMBOOK, CHACHA20_BLOCK_SEMBOOK_SHA256, "chacha20_block")
     }
 
+    /// The Bushel tab escrow turn (Lean `SemVmTabTurn.tabTurnBook`): a state book. Region `0` on
+    /// `(tag, x)` and the public arguments `caller, actor, floor, ceil, era` reads the escrow's
+    /// eight cells from arena cells `0..3`, requires their hash to be `pre_root`, decides the call
+    /// by `Bushel.tabStep`, and returns the hash of the successor cells as `post_root` with the
+    /// outputs `why, dAsset, dDelta` (Lean `SemVmTabTurnSound.tab_turn_sound`).
+    pub fn embedded_tab_turn() -> Result<Self, SemVmError> {
+        if sha256_hex(TAB_TURN_SEMSTATE) != TAB_TURN_SEMSTATE_SHA256 {
+            return Err(SemVmError::InvalidProgram("pinned Lean state book 'tab_turn' SHA-256 mismatch".into()));
+        }
+        Self::from_lean_state_book_bytes(TAB_TURN_SEMSTATE)
+    }
+
     /// Execute the program book natively starting at `(entry_region, arg0, arg1, fuel_limit)` with
     /// optional pre-populated write-once `initial_arena` (pairs of words: cell `c` is words
     /// `2c, 2c + 1`; a hash record is the cells `p` and `p ^ 1`).
@@ -2705,8 +2909,33 @@ impl SemVmProgram {
         pre_root: [u64; 4],
         initial_arena: Vec<u64>,
     ) -> Result<SemExecution, SemVmError> {
+        self.execute_with_args(entry_region, arg0, arg1, &[], fuel_limit, pre_root, initial_arena)
+    }
+
+    /// [`Self::execute`] with the public argument words `args` after `arg0, arg1`: as many as the
+    /// program's entry declares ([`Self::state_abi`]; none under the pinned entries). Under a
+    /// state entry the root region runs on the carried inputs `pre_root ++ args`, and
+    /// `initial_arena` is the advice the book reads at fixed cells (what it opens `pre_root` with).
+    pub fn execute_with_args(
+        &self,
+        entry_region: u64,
+        arg0: u64,
+        arg1: u64,
+        args: &[u64],
+        fuel_limit: u64,
+        pre_root: [u64; 4],
+        initial_arena: Vec<u64>,
+    ) -> Result<SemExecution, SemVmError> {
         if !initial_arena.len().is_multiple_of(2) {
             return Err(SemVmError::Execution("initial_arena word length must be even (cons pairs)".into()));
+        }
+        let abi = self.state_abi();
+        if args.len() != abi.map_or(0, |a| a.nargs) {
+            return Err(SemVmError::Execution(format!(
+                "{} public argument words for an entry that declares {}",
+                args.len(),
+                abi.map_or(0, |a| a.nargs)
+            )));
         }
         let mut st = ExecState {
             arena_words: initial_arena,
@@ -2716,22 +2945,33 @@ impl SemVmProgram {
             region_records: vec![Vec::new(); self.regions.len()],
             pending: (0..self.regions.len()).map(|_| Vec::new()).collect(),
         };
-        let (ret0, fuel_out, outcome) = self.exec_region(entry_region, arg0, arg1, fuel_limit, &mut st)?;
+        let carry: Vec<u64> = if abi.is_some() { pre_root.iter().chain(args).copied().collect() } else { Vec::new() };
+        let (ret0, fuel_out, outcome) = self.exec_region(entry_region, arg0, arg1, &carry, fuel_limit, &mut st)?;
 
-        let post_root = match self.root_mode {
-            StateRootMode::RetWord => [ret0, 0, 0, 0],
-            StateRootMode::ArenaHashPtr => {
-                if outcome == SemOutcome::Ok {
-                    let [a, b] = st.read_cell(ret0)?;
-                    let [c, d] = st.read_cell(ret0 ^ 1)?;
-                    [a, b, c, d]
-                } else {
-                    [0u64; 4]
+        let ok = outcome == SemOutcome::Ok;
+        let mut outs = vec![0u64; abi.map_or(0, |a| a.nouts)];
+        let post_root = match (self.root_mode, abi) {
+            (StateRootMode::RetWord, _) => [ret0, 0, 0, 0],
+            (StateRootMode::ArenaHashPtr, _) if !ok => [0u64; 4],
+            (StateRootMode::ArenaHashPtr, None) => {
+                let [a, b] = st.read_cell(ret0)?;
+                let [c, d] = st.read_cell(ret0 ^ 1)?;
+                [a, b, c, d]
+            }
+            // The entry's reads, in the order of its arena ports: the return cell
+            // `(root_ptr, outs)`, the two cells of `post_root`'s record, one cons cell per output.
+            (StateRootMode::ArenaHashPtr, Some(_)) => {
+                let [root_ptr, mut next] = st.read_cell(ret0)?;
+                let [a, b] = st.read_cell(root_ptr)?;
+                let [c, d] = st.read_cell(root_ptr ^ 1)?;
+                for out in &mut outs {
+                    [*out, next] = st.read_cell(next)?;
                 }
+                [a, b, c, d]
             }
         };
 
-        let settled_root = if outcome == SemOutcome::Ok { post_root } else { pre_root };
+        let settled_root = if ok { post_root } else { pre_root };
         debug_assert!(st.pending.iter().flatten().all(Option::is_none), "every chain is finished");
         let activation_counts = st.region_lane_inputs.iter().map(Vec::len).collect();
         let region_lane_inputs = st.region_lane_inputs;
@@ -2745,6 +2985,8 @@ impl SemVmProgram {
             fuel_out,
             outcome,
             settled_root,
+            args: args.to_vec(),
+            outs,
         };
         Ok(SemExecution {
             statement,
@@ -2770,6 +3012,7 @@ impl SemVmProgram {
         region_id: u64,
         arg0: u64,
         arg1: u64,
+        carry: &[u64],
         fuel_in: u64,
         st: &mut ExecState,
     ) -> Result<(u64, u64, SemOutcome), SemVmError> {
@@ -2798,7 +3041,8 @@ impl SemVmProgram {
             Ok(Frame { region_id: region_id as usize, region, words: region.lane_start(inputs), stage: 0, adj, adj_child: None, row, read: false })
         };
         let head_row = |st: &ExecState, region_id: u64| st.region_lane_inputs.get(region_id as usize).map_or(0, Vec::len);
-        let mut stack = vec![open(region_id, &[u64::MAX, arg0, arg1, fuel_in], false, head_row(st, region_id))?];
+        let root_inputs: Vec<u64> = [u64::MAX, arg0, arg1, fuel_in].into_iter().chain(carry.iter().copied()).collect();
+        let mut stack = vec![open(region_id, &root_inputs, false, head_row(st, region_id))?];
         loop {
             let top = stack.last_mut().expect("an activation is running");
             let (region, mut stage, row, reader) = (top.region, top.stage, top.row, top.region_id);
@@ -2978,7 +3222,7 @@ impl SemVmProgram {
             })
             .collect();
 
-        let plain_entry = load_entry_system(self.root_mode, false);
+        let plain_entry = self.entry_system(false);
         let arena_hosts = !self.link_hosts(LinkKind::Arena, &plain_entry, &region_lane_vars).is_empty();
         let hash_hosts = !self.link_hosts(LinkKind::Hash, &plain_entry, &region_lane_vars).is_empty();
         let arena = if exec.arena_queries.is_empty() && !arena_hosts {
@@ -3080,7 +3324,7 @@ impl SemVmProgram {
                 return Err(SemVmError::InvalidStatement("intmul_log_n too small for active mul slots".into()));
             }
         }
-        let entry = load_entry_system(self.root_mode, false);
+        let entry = self.entry_system(false);
         let active = || self.regions.iter().zip(&shape.region_lane_vars).filter_map(|(r, lv)| lv.map(|_| r));
         if let Some(a) = shape.arena {
             if a.log_k < 2 || !a.log_k.is_multiple_of(2) || a.log_k > 32 {
@@ -3096,16 +3340,15 @@ impl SemVmProgram {
                 return Err(SemVmError::InvalidStatement("active hash ports need a sponge table".into()));
             }
         }
-        // Entry's root call (width `RECORD_WORDS`) is always enabled, so an active region of width
-        // `RECORD_WORDS` must exist. When a carried-input lookup call width `w` has zero active
+        // Entry's root call is always enabled, so an active region of its record's width (eight
+        // words, more under a state entry) must exist. When a carried-input lookup call width `w` has zero active
         // target regions, `adjacent_co` links every active
         // caller's width-`w` lookup call ports against an empty `PublicTable` (all-zero record),
         // proving `en == 0` on every lane without allocating pointer columns.
-        if entry.exec_ports.iter().chain(active().flat_map(|r| &r.exec_ports)).any(|p| p.val_words.len() == RECORD_WORDS)
-            && !active().any(|r| r.record.len() == RECORD_WORDS)
-        {
+        let root_width = entry.record_words();
+        if !active().any(|r| r.record.len() == root_width) {
             return Err(SemVmError::InvalidStatement(format!(
-                "active call ports of record width {RECORD_WORDS} and no active region of that width"
+                "the root call's record has {root_width} words and no active region has that width"
             )));
         }
         // Every active chained region (peeked producer or cross-region unkeyed shift reader) must
@@ -3156,7 +3399,7 @@ impl SemVmProgram {
     /// What a proof's transcript absorbs as its statement (`wire.md` §2.3): the 48-byte program
     /// digest ([`Self::book_digest`]: six words), the active hash kind's domain word and round
     /// count word (one word each), then the public statement values and trace shape as words.
-    fn statement_bytes(&self, stmt: &SemVmStatement, shape: &SemTraceShape) -> Vec<u8> {
+    pub(crate) fn statement_bytes(&self, stmt: &SemVmStatement, shape: &SemTraceShape) -> Vec<u8> {
         let mut out = Vec::new();
         if !skip_check("book") {
             out.extend_from_slice(&self.book_digest);
@@ -3247,7 +3490,7 @@ impl SemVmProgram {
     /// leaves the committed table no larger than their exact extents would make it: the first of
     /// [`CUT_DIGITS`] that does. A coarser cut is fewer pieces for a few more committed zeros;
     /// a table twice the size is never worth them.
-    fn build_plain_layout(&self, shape: &SemTraceShape) -> Result<Layout, SemVmError> {
+    pub(crate) fn build_plain_layout(&self, shape: &SemTraceShape) -> Result<Layout, SemVmError> {
         let exact = self.plain_layout_cut(shape, usize::MAX)?;
         let cuts = shape.tiles.is_some() && self.regions.iter().zip(&shape.region_lane_vars).any(|(r, lv)| lv.is_some() && r.field.is_some());
         if cuts {
@@ -3264,7 +3507,7 @@ impl SemVmProgram {
     /// [`Self::build_plain_layout`] with the field regions' ranges cut with at most `digits`
     /// binary digits.
     fn plain_layout_cut(&self, shape: &SemTraceShape, digits: usize) -> Result<Layout, SemVmError> {
-        let entry = load_entry_system(self.root_mode, false);
+        let entry = self.entry_system(false);
         let tiles = shape.tiles.as_ref();
         // Axes of a segment of `vars` variables; whole without counts. Axes without variables drop.
         let cut = |vars: usize, axes: Vec<Axis>| -> Result<Vec<Axis>, SemVmError> {
@@ -3435,10 +3678,17 @@ impl SemVmProgram {
         groups
     }
 
-    /// The record widths of the lookup call ports (the entry's root call is one of width `8`).
+    /// The width of the root call's record: eight words, and under a state entry `pre_root` and
+    /// the public arguments carried after them.
+    fn root_record_words(&self) -> usize {
+        self.state_entries.as_ref().map_or(RECORD_WORDS, |e| e[0].record_words())
+    }
+
+    /// The record widths of the lookup call ports (the entry's root call is one).
     fn exec_widths(&self) -> Vec<usize> {
-        let mut ws: Vec<usize> =
-            core::iter::once(RECORD_WORDS).chain(self.regions.iter().flat_map(|r| r.exec_ports.iter().map(|p| p.val_words.len()))).collect();
+        let mut ws: Vec<usize> = core::iter::once(self.root_record_words())
+            .chain(self.regions.iter().flat_map(|r| r.exec_ports.iter().map(|p| p.val_words.len())))
+            .collect();
         ws.sort_unstable();
         ws.dedup();
         ws
@@ -3752,13 +4002,13 @@ impl SemVmProgram {
 
     /// The transparent call/return link. Every trace has one: the entry's root call is a port.
     fn exec_link(&self, layout: &Layout, entry: &EntrySystem, shape: &SemTraceShape) -> Result<PointerLinkCo, SemVmError> {
-        self.build_link(LinkKind::Exec(RECORD_WORDS), layout, entry, shape)?.ok_or_else(|| SemVmError::Layout("no exec link".into()))
+        self.build_link(LinkKind::Exec(entry.record_words()), layout, entry, shape)?.ok_or_else(|| SemVmError::Layout("no exec link".into()))
     }
 
     /// The lookup links of the wider records (carried inputs), in order of width.
     fn wide_exec_links(&self, layout: &Layout, entry: &EntrySystem, shape: &SemTraceShape) -> Result<Vec<PointerLinkCo>, SemVmError> {
         let mut out = Vec::new();
-        for w in self.exec_widths().into_iter().filter(|&w| w != RECORD_WORDS) {
+        for w in self.exec_widths().into_iter().filter(|&w| w != entry.record_words()) {
             if let Some(co) = self.build_link(LinkKind::Exec(w), layout, entry, shape)? {
                 out.push(co);
             }
@@ -3768,7 +4018,7 @@ impl SemVmProgram {
 
     /// The hiding call/return link ([`Self::exec_link`]), run via [`ZkSlabProver::run_hidden`].
     fn exec_zk_link(&self, layout: &Layout, entry: &EntrySystem, shape: &SemTraceShape) -> Result<PointerLinkCo, SemVmError> {
-        self.build_zk_link(LinkKind::Exec(RECORD_WORDS), layout, entry, shape)?.ok_or_else(|| SemVmError::Layout("no exec link".into()))
+        self.build_zk_link(LinkKind::Exec(entry.record_words()), layout, entry, shape)?.ok_or_else(|| SemVmError::Layout("no exec link".into()))
     }
 
     /// The hiding lookups of one kind of port ([`Self::link_parts`] with `zk = true` so the hash
@@ -3839,7 +4089,7 @@ impl SemVmProgram {
     /// permutations, and wiring are the transparent coprocessors' segments, with no blinding rows:
     /// every coprocessor runs hiding via [`ZkSlabProver::run_hidden`].
     ///
-    /// Under [`ZkPcsMode::Uniform`] (`ZKU1`), segments are tiled strictly by **public static
+    /// Under the uniform opening (`ZKU1`), segments are tiled strictly by **public static
     /// program constants** (`word_count`, `FieldBlock` static ranges, sponge instance word count,
     /// host `ports.len()`) — never private activation counts, arena words, or hash counts — so
     /// `UniformPlan` commits only live static words while keeping every private count hidden
@@ -3869,7 +4119,7 @@ impl SemVmProgram {
     }
 
     fn zk_layout_cut(&self, shape: &SemTraceShape, oblivious: bool, digits: usize) -> Result<ZkPlan, SemVmError> {
-        let entry = load_entry_system(self.root_mode, oblivious);
+        let entry = self.entry_system(oblivious);
         let cut = |vars: usize, axes: Vec<Axis>| -> Result<Vec<Axis>, SemVmError> {
             let axes: Vec<Axis> = axes.into_iter().filter(|a| a.vars > 0).collect();
             if 6 + axes.iter().map(|a| a.vars).sum::<usize>() != vars {
@@ -4038,6 +4288,7 @@ impl SemVmProgram {
         stmt: &SemVmStatement,
         shape: &SemTraceShape,
     ) -> Result<Wiring, SemVmError> {
+        self.check_statement_widths(stmt)?;
         let mut w = Wiring::default();
         let entry_co = WordAndCo::bound(layout, "entry", &entry.sys)
             .map_err(|e| SemVmError::Layout(format!("entry co: {e:?}")))?;
@@ -4080,6 +4331,7 @@ impl SemVmProgram {
         shape: &SemTraceShape,
         fuel_envelope: Option<u64>,
     ) -> Result<Wiring, SemVmError> {
+        self.check_statement_widths(stmt)?;
         let layout = &plan.layout;
         let mut w = Wiring::default();
         let entry_co = WordAndCo::bound(layout, "entry", &plan.entry.sys)
@@ -4123,17 +4375,17 @@ impl SemVmProgram {
     }
 
     /// Assemble the transparent spine table for `exec` using 1-pass SIMD witness evaluation
-    /// ([`CompiledWordWitness::eval_batch`]). Returned [`SemPlainTable`] can be passed to
-    /// [`Self::prove_plain_table_binpcs`] / [`Self::prove_plain_table_akita`] (or mutated in
-    /// adversarial falsifier tests).
+    /// ([`CompiledWordWitness::eval_batch`]). The returned [`SemPlainTable`] is what the
+    /// transparent backends commit; [`Self::prove`] also takes it, perhaps edited, as a
+    /// [`SemProveInput::PlainTable`]. A table for [`SemAkitaPolicy`] is assembled with `akita`.
     pub fn assemble_plain_table(&self, exec: &SemExecution, akita: bool) -> Result<SemPlainTable, SemVmError> {
         let shape = self.compute_shape(exec, false, akita);
-        let entry = load_entry_system(self.root_mode, false);
+        let entry = self.entry_system(false);
         let layout = self.build_plain_layout(&shape)?;
         let mut words = vec![0u64; layout.words()];
 
         // 1. Entry segment.
-        let entry_w = fill_entry_witness(&entry, &exec.statement, exec.post_root, None);
+        let entry_w = fill_entry_witness(&entry, &exec.statement, exec.post_root, None, &exec.arena_words);
         let entry_co = WordAndCo::bound(&layout, "entry", &entry.sys)
             .map_err(|e| SemVmError::Prove(format!("entry co: {e:?}")))?;
         entry_co.fill(&layout, &entry_w, &mut words);
@@ -4225,7 +4477,7 @@ impl SemVmProgram {
         rng: &mut XofRng,
         t: &mut BinTranscript,
     ) -> Result<SemTransparentInner, SemVmError> {
-        let entry = load_entry_system(self.root_mode, false);
+        let entry = self.entry_system(false);
         let entry_co = WordAndCo::bound(layout, "entry", &entry.sys)
             .map_err(|e| SemVmError::Layout(format!("entry: {e:?}")))?;
         let entry_proof = sp.run_co("entry", &entry_co, rng, t)?;
@@ -4312,7 +4564,7 @@ impl SemVmProgram {
         inner: &SemTransparentInner,
         t: &mut BinTranscript,
     ) -> Result<(), SemVmError> {
-        let entry = load_entry_system(self.root_mode, false);
+        let entry = self.entry_system(false);
         let entry_co = WordAndCo::bound(layout, "entry", &entry.sys)
             .map_err(|e| SemVmError::Layout(format!("entry: {e:?}")))?;
         let regions_co = self.build_ragged_regions_co(layout, shape)?;
@@ -4390,21 +4642,31 @@ impl SemVmProgram {
         Ok(())
     }
 
+    /// The table a transparent backend commits for `input`: assembled from an execution, or the
+    /// caller's own.
+    fn plain_table_input<'a>(
+        &self,
+        input: SemProveInput<'a>,
+        akita: bool,
+    ) -> Result<(&'a SemVmStatement, SemPlainTable), SemVmError> {
+        match input {
+            SemProveInput::Execution(exec) => Ok((&exec.statement, self.assemble_plain_table(exec, akita)?)),
+            SemProveInput::PlainTable { statement, table } => Ok((statement, table)),
+        }
+    }
+
     /// Prove a transparent `BinPcs` (`SPO2` [`SlabOpening`]) proof from an assembled table under
-    /// the given [`OpeningEncoding`].
-    pub fn prove_plain_table_binpcs_with_encoding(
+    /// `policy`'s target and [`OpeningEncoding`].
+    fn prove_binpcs_table(
         &self,
         stmt: &SemVmStatement,
         assembled: SemPlainTable,
-        target: BinTarget,
-        encoding: OpeningEncoding,
+        policy: &SemBinPcsPolicy,
         seed: [u8; 32],
     ) -> Result<SemVmBinPcsProof, SemVmError> {
         self.validate_shape(&assembled.shape, false)?;
         let (layout, shape) = (assembled.layout, assembled.shape);
-        let pcs_params = BinPcsParams::for_target(layout.committed_vars(), target)
-            .map_err(|e| SemVmError::Prove(format!("params: {e:?}")))?
-            .with_encoding(encoding);
+        let pcs_params = policy.params(&layout).map_err(SemVmError::Prove)?;
         let mut rng = XofRng::from_seed(seed);
         let mut t = BinTranscript::new(PROTOCOL_BINPCS);
         let stmt_bytes = self.statement_bytes(stmt, &shape);
@@ -4415,107 +4677,74 @@ impl SemVmProgram {
         Ok(SemVmBinPcsProof { trace_shape: shape, opening, inner })
     }
 
-    /// Prove a transparent `BinPcs` (`SPO2` [`SlabOpening`]) proof from an assembled table.
-    pub fn prove_plain_table_binpcs(
+    /// Verify a transparent `BinPcs` (`SPO2`) proof against `(self, stmt, policy)`.
+    fn verify_binpcs(
         &self,
         stmt: &SemVmStatement,
-        assembled: SemPlainTable,
-        target: BinTarget,
-        seed: [u8; 32],
-    ) -> Result<SemVmBinPcsProof, SemVmError> {
-        self.prove_plain_table_binpcs_with_encoding(stmt, assembled, target, OpeningEncoding::Merged, seed)
-    }
-
-    /// Prove a transparent `BinPcs` (`SPO2`) proof for `exec` under the given [`OpeningEncoding`].
-    pub fn prove_binpcs_with_encoding(
-        &self,
-        exec: &SemExecution,
-        target: BinTarget,
-        encoding: OpeningEncoding,
-        seed: [u8; 32],
-    ) -> Result<SemVmBinPcsProof, SemVmError> {
-        let assembled = self.assemble_plain_table(exec, false)?;
-        self.prove_plain_table_binpcs_with_encoding(&exec.statement, assembled, target, encoding, seed)
-    }
-
-    /// Prove a transparent `BinPcs` (`SPO2`) proof for `exec`.
-    pub fn prove_binpcs(
-        &self,
-        exec: &SemExecution,
-        target: BinTarget,
-        seed: [u8; 32],
-    ) -> Result<SemVmBinPcsProof, SemVmError> {
-        self.prove_binpcs_with_encoding(exec, target, OpeningEncoding::Merged, seed)
-    }
-
-    /// Verify a transparent `BinPcs` (`SPO2`) proof against `(self, stmt, target, encoding)`.
-    pub fn verify_binpcs_with_encoding(
-        &self,
-        stmt: &SemVmStatement,
-        target: BinTarget,
-        encoding: OpeningEncoding,
+        policy: &SemBinPcsPolicy,
         proof: &SemVmBinPcsProof,
     ) -> Result<(), SemVmError> {
-        let (bound, claims, state) = self.binpcs_opening_bound_with_encoding(stmt, target, encoding, proof)?;
+        self.verify_binpcs_transcript(stmt, policy, proof).map(|_| ())
+    }
+
+    /// [`Self::verify`] under a [`SemBinPcsPolicy`], returning the transcript as the opening's
+    /// verifier left it.
+    pub(crate) fn verify_binpcs_transcript(
+        &self,
+        stmt: &SemVmStatement,
+        policy: &SemBinPcsPolicy,
+        proof: &SemVmBinPcsProof,
+    ) -> Result<BinTranscript, SemVmError> {
+        let (bound, claims, state) = self.binpcs_opening_bound(stmt, policy, proof)?;
         let mut t = BinTranscript::from_aligned_state(state);
         verify_traced("opening", || dsig_binfield::pcs::verify_bound(&bound, &proof.opening.commitment, &claims, &proof.opening.pcs, &mut t))
-            .map_err(|e| SemVmError::Opening(format!("{:?}", dsig_slab::OpeningError::from(e))))
+            .map_err(|e| SemVmError::Opening(format!("{:?}", dsig_slab::OpeningError::from(e))))?;
+        Ok(t)
     }
 
-    /// Verify a transparent `BinPcs` (`SPO2`) proof against `(self, stmt, target)`.
-    pub fn verify_binpcs(
+    /// Everything [`Self::verify`] checks under a [`SemBinPcsPolicy`] before the table's one
+    /// `BinPcs` opening, returning its transcript-bound [`dsig_binfield::pcs::BoundStatement`],
+    /// opening claims, and aligned 25-word duplex transcript state (`wire.md` §2.3, §9.3).
+    pub fn binpcs_opening_bound(
         &self,
         stmt: &SemVmStatement,
-        target: BinTarget,
-        proof: &SemVmBinPcsProof,
-    ) -> Result<(), SemVmError> {
-        self.verify_binpcs_with_encoding(stmt, target, OpeningEncoding::Merged, proof)
-    }
-
-    /// Everything [`Self::verify_binpcs_with_encoding`] checks before the table's one `BinPcs`
-    /// opening, returning its transcript-bound [`dsig_binfield::pcs::BoundStatement`], opening
-    /// claims, and aligned 25-word duplex transcript state (`wire.md` §2.3, §9.3).
-    pub fn binpcs_opening_bound_with_encoding(
-        &self,
-        stmt: &SemVmStatement,
-        target: BinTarget,
-        encoding: OpeningEncoding,
+        policy: &SemBinPcsPolicy,
         proof: &SemVmBinPcsProof,
     ) -> Result<(dsig_binfield::pcs::BoundStatement, Vec<(Vec<BinExt>, BinExt)>, DuplexState), SemVmError> {
         let shape = &proof.trace_shape;
         self.validate_shape(shape, false)?;
         let layout = self.build_plain_layout(shape)?;
-        let pcs_params = BinPcsParams::for_target(layout.committed_vars(), target)
-            .map_err(|e| SemVmError::Opening(format!("params: {e:?}")))?
-            .with_encoding(encoding);
+        let pcs_params = policy.params(&layout).map_err(SemVmError::Opening)?;
         let mut t = BinTranscript::new(PROTOCOL_BINPCS);
         let stmt_bytes = self.statement_bytes(stmt, shape);
         let mut sv = verify_traced("bind", || SlabVerifier::new_with_params(layout.clone(), &proof.opening.commitment, pcs_params, &stmt_bytes, &mut t))
             .map_err(|e| SemVmError::Opening(format!("{e:?}")))?;
         self.verify_transparent(&mut sv, &layout, stmt, shape, &proof.inner, &mut t)?;
+        crate::transparent_child::runs_end(&t);
         let claims = verify_traced("claim_batch", || sv.opening_claims(&proof.opening, &mut t)).map_err(|e| SemVmError::Opening(format!("{e:?}")))?;
         assert!(t.is_aligned(), "opening_claims leaves the transcript aligned");
+        crate::transparent_child::opening_starts(&t);
         Ok((sv.bound_statement().clone(), claims, *t.state()))
     }
 
-    /// Everything [`Self::verify_binpcs_with_encoding`] checks before the table's one `BinPcs`
-    /// opening, and that opening's input: its parameters, its claims, and the 25 state words of
-    /// the aligned duplex transcript where `pcs::verify_bound` resumes (`wire.md` §2.3, §9.3).
-    pub fn binpcs_opening_input_with_encoding(
+    /// Everything [`Self::verify`] checks under a [`SemBinPcsPolicy`] before the table's one
+    /// `BinPcs` opening, and that opening's input: its parameters, its claims, and the 25 state
+    /// words of the aligned duplex transcript where `pcs::verify_bound` resumes (`wire.md` §2.3,
+    /// §9.3).
+    pub fn binpcs_opening_input(
         &self,
         stmt: &SemVmStatement,
-        target: BinTarget,
-        encoding: OpeningEncoding,
+        policy: &SemBinPcsPolicy,
         proof: &SemVmBinPcsProof,
     ) -> Result<(BinPcsParams, Vec<(Vec<BinExt>, BinExt)>, DuplexState), SemVmError> {
-        let (bound, claims, state) = self.binpcs_opening_bound_with_encoding(stmt, target, encoding, proof)?;
+        let (bound, claims, state) = self.binpcs_opening_bound(stmt, policy, proof)?;
         Ok((bound.params().clone(), claims, state))
     }
 
     /// One recursive opening step, checked as a whole: the native prefix of `step.child_proof`
-    /// (everything [`Self::binpcs_opening_bound_with_encoding`] checks, ending in the claim
-    /// batch), the vp book's proof that the child's one `BinPcs` opening verifies, and the link
-    /// between them, `step.vp_stmt.settled_root == binpcs_opening_stmt_digest(params, state, root, claims)`.
+    /// (everything [`Self::binpcs_opening_bound`] checks, ending in the claim batch), the vp
+    /// book's proof that the child's one `BinPcs` opening verifies, and the link between them,
+    /// `step.vp_stmt.settled_root == binpcs_opening_stmt_digest(params, state, root, claims)`.
     ///
     /// `self` is the child program. `BinPcsParams` (`params.descriptor_words()`) are
     /// cryptographically pinned inside [`binpcs_opening_stmt_digest`] via [`binpcs_params_digest`]
@@ -4533,9 +4762,9 @@ impl SemVmProgram {
     /// with the step.
     ///
     /// Returns the child opening's statement digest (the vp statement's `settled_root`).
-    pub fn verify_recursive_opening_step(
+    pub fn verify_recursive_opening_step<P: SemVerifyPolicy>(
         &self,
-        step: &RecursiveOpeningStep<'_>,
+        step: &RecursiveOpeningStep<'_, P>,
         carried: dsig_slab::carried_public::CarriedMatrixAccumulator,
         parent_acc: &mut dsig_slab::carried_public::CarriedMatrixAccumulator,
         parent_t: &mut BinTranscript,
@@ -4555,9 +4784,8 @@ impl SemVmProgram {
         Ok(digest)
     }
 
-    fn check_recursive_opening_step(&self, step: &RecursiveOpeningStep<'_>) -> Result<[u64; 4], SemVmError> {
-        let (bound, claims, state) =
-            self.binpcs_opening_bound_with_encoding(step.child_stmt, step.child_target, step.child_encoding, step.child_proof)?;
+    fn check_recursive_opening_step<P: SemVerifyPolicy>(&self, step: &RecursiveOpeningStep<'_, P>) -> Result<[u64; 4], SemVmError> {
+        let (bound, claims, state) = self.binpcs_opening_bound(step.child_stmt, &step.child_policy, step.child_proof)?;
         let digest = binpcs_opening_stmt_digest(
             bound.params(),
             &state,
@@ -4576,12 +4804,12 @@ impl SemVmProgram {
                 "vp statement settled_root is not the child opening's statement digest".into(),
             ));
         }
-        step.vp_book.verify(vs, step.vp_mode, step.vp_proof)?;
+        step.vp_book.verify(vs, step.vp_proof, &step.vp_policy)?;
         Ok(digest)
     }
 
     /// Prove a compressed [`SlabAkitaProof`] (a table opening under 64 KiB) from an assembled table.
-    pub fn prove_plain_table_akita(
+    fn prove_akita_table(
         &self,
         stmt: &SemVmStatement,
         assembled: SemPlainTable,
@@ -4601,12 +4829,6 @@ impl SemVmProgram {
         Ok(SemVmAkitaProof { trace_shape: shape, opening, inner })
     }
 
-    /// Prove a compressed [`SlabAkitaProof`] for `exec`.
-    pub fn prove_akita(&self, exec: &SemExecution, seed: [u8; 32]) -> Result<SemVmAkitaProof, SemVmError> {
-        let assembled = self.assemble_plain_table(exec, true)?;
-        self.prove_plain_table_akita(&exec.statement, assembled, seed)
-    }
-
     /// Return the [`SlabAkitaParams`] for a given [`SemTraceShape`] (used for wire serialization).
     pub fn akita_params(&self, shape: &SemTraceShape) -> Result<SlabAkitaParams, SemVmError> {
         self.validate_shape(shape, false)?;
@@ -4616,7 +4838,7 @@ impl SemVmProgram {
     }
 
     /// Verify a compressed [`SemVmAkitaProof`] against `(self, stmt)`.
-    pub fn verify_akita(&self, stmt: &SemVmStatement, proof: &SemVmAkitaProof) -> Result<(), SemVmError> {
+    fn verify_akita(&self, stmt: &SemVmStatement, proof: &SemVmAkitaProof) -> Result<(), SemVmError> {
         let shape = &proof.trace_shape;
         self.validate_shape(shape, false)?;
         let layout = self.build_plain_layout(shape)?;
@@ -4631,15 +4853,9 @@ impl SemVmProgram {
             .map_err(|e| SemVmError::Opening(format!("{e:?}")))
     }
 
-    /// The layout of the table [`Self::prove_zk`] commits for `exec` (the plain counterpart is
-    /// [`SemPlainTable::layout`]).
+    /// The layout of the table the hiding backend commits for `exec` without an envelope (the
+    /// plain counterpart is [`SemPlainTable::layout`]).
     pub fn zk_layout(&self, exec: &SemExecution) -> Result<Layout, SemVmError> {
-        self.zk_layout_with_mode(exec, ZkPcsMode::Uniform)
-    }
-
-    /// The layout of the table [`Self::prove_zk_with_mode`] commits for `exec` under `mode`.
-    pub fn zk_layout_with_mode(&self, exec: &SemExecution, mode: ZkPcsMode) -> Result<Layout, SemVmError> {
-        let ZkPcsMode::Uniform = mode;
         let shape = self.compute_shape(exec, true, false);
         self.validate_shape(&shape, true)?;
         Ok(self.build_zk_systems_and_layout(&shape, false)?.layout)
@@ -4672,292 +4888,76 @@ impl SemVmProgram {
         Ok(costs)
     }
 
-    /// Prove a hiding zero-knowledge [`SemVmZkProof`] under the default [`ZkPcsMode::Uniform`]
-    /// (`ZKU1`) opening: word rows, field rows, integer multiplications, pointer links,
-    /// static/adjacent links, and wiring all run hiding via [`ZkSlabProver::run_hidden`].
+    /// Prove `input` for the receiver whose policy is `options.policy`: the one proving entry
+    /// point of every backend.
     ///
-    /// The proof hides the table's contents but publishes its size classes in
-    /// [`SemVmZkProof::trace_shape`]: which regions ran and each one's activation count rounded up
-    /// to a power of two, and the power-of-two classes of the arena, the hash operations and the
-    /// multiplications. Only [`Self::prove_zk_oblivious`] hides them, behind a public envelope.
+    /// The policy picks the backend and with it the proof's type: [`SemBinPcsPolicy`] gives a
+    /// [`SemVmBinPcsProof`], [`SemAkitaPolicy`] a [`SemVmAkitaProof`], [`SemHidingPolicy`] a
+    /// [`SemVmZkProof`]. `input` is a [`SemExecution`]; the transparent backends also take a
+    /// [`SemProveInput::PlainTable`]. The receiver runs [`Self::verify`] with the same policy.
     ///
-    /// Every mask, pad and blind is drawn from 32 fresh bytes of the operating system's generator
-    /// mixed with `caller_entropy` ([`fresh_zk_seed`]), so two proofs of one execution differ and
-    /// hiding never rests on what the caller passes. A constant `caller_entropy` is safe wherever
-    /// an operating system exists; on freestanding `wasm32` it is the only entropy there is.
-    pub fn prove_zk(
+    /// [`SemProveOptions::randomness`] seeds the prover and [`SemProveOptions::device`] says
+    /// where its kernels run. Neither changes what the receiver checks.
+    pub fn prove<'a, P: SemVerifyPolicy>(
         &self,
-        exec: &SemExecution,
-        profile: BinZkProfile,
-        caller_entropy: [u8; 32],
-    ) -> Result<SemVmZkProof, SemVmError> {
-        self.prove_zk_with_mode(exec, profile, ZkPcsMode::Uniform, caller_entropy)
+        input: impl Into<P::Input<'a>>,
+        options: &SemProveOptions<P>,
+    ) -> Result<P::Proof, SemVmError> {
+        let input = input.into();
+        let seed = options.policy.seed(options.randomness)?;
+        match &options.device {
+            SemDevice::Cpu => options.policy.prove(self, input, seed),
+            #[cfg(feature = "vulkan")]
+            SemDevice::Vulkan { device, stats } => {
+                let (proof, run) = dsig_slab::gpu::try_with_vulkan_device(device.clone(), || options.policy.prove(self, input, seed))
+                    .map_err(|e| SemVmError::Prove(format!("vulkan device error: {e:?}")))?;
+                stats.set(run);
+                proof
+            }
+        }
     }
 
-    /// [`Self::prove_zk`] with every mask, pad and blind a function of `seed` and the execution
-    /// alone, so the proof is reproducible. Anyone who knows `seed` can test a guessed witness by
-    /// proving it again and comparing bytes: tests and measurements only.
-    #[cfg(any(test, feature = "deterministic-testing"))]
-    pub fn prove_zk_with_fixed_seed_for_testing(
+    /// Check `proof` of `stmt` against this receiver's `policy`: the one verifying entry point of
+    /// every backend. The policy is the receiver's own and nothing in it is read from the proof
+    /// ([`SemVerifyPolicy`]).
+    pub fn verify<P: SemVerifyPolicy>(
+        &self,
+        stmt: &SemVmStatement,
+        proof: &P::Proof,
+        policy: &P,
+    ) -> Result<(), SemVmError> {
+        policy.verify(self, stmt, proof)
+    }
+
+    /// Prove a hiding [`SemVmZkProof`] of `exec` under `policy`, every mask, pad and blind drawn
+    /// from `seed` ([`Self::zk_prover_rng`]).
+    fn prove_hiding(
         &self,
         exec: &SemExecution,
-        profile: BinZkProfile,
+        policy: &SemHidingPolicy<'_>,
         seed: [u8; 32],
     ) -> Result<SemVmZkProof, SemVmError> {
-        self.prove_zk_with_mode_seeded(exec, profile, ZkPcsMode::Uniform, seed)
+        match *policy {
+            SemHidingPolicy::Standard { profile, envelope: None } => {
+                let shape = self.compute_shape(exec, true, false);
+                self.prove_zk_with_shape(exec, &exec.statement, shape, None, SemZkSchedule::standard(profile, false), seed, None)
+            }
+            SemHidingPolicy::Standard { profile, envelope: Some(envelope) } => {
+                envelope.check_execution_fits_for(self, exec)?;
+                let shape = envelope.to_trace_shape(self)?;
+                let bucket = envelope.resolved_fuel_bucket(self);
+                let pub_stmt = envelope.quantize_statement(self, &exec.statement);
+                self.prove_zk_with_shape(exec, &pub_stmt, shape, Some(bucket.fuel_envelope), SemZkSchedule::standard(profile, true), seed, None)
+            }
+            SemHidingPolicy::Compact20 => {
+                let shape = self.compute_shape(exec, true, false);
+                self.prove_zk_with_shape(exec, &exec.statement, shape, None, SemZkSchedule::compact20()?, seed, None)
+            }
+        }
     }
 
-    /// Prove a hiding zero-knowledge [`SemVmZkProof`] under an explicit [`ZkPcsMode`]
-    /// (`Uniform`), from fresh operating-system entropy mixed with `caller_entropy`
-    /// ([`Self::prove_zk`]).
-    pub fn prove_zk_with_mode(
-        &self,
-        exec: &SemExecution,
-        profile: BinZkProfile,
-        mode: ZkPcsMode,
-        caller_entropy: [u8; 32],
-    ) -> Result<SemVmZkProof, SemVmError> {
-        self.prove_zk_with_mode_seeded(exec, profile, mode, fresh_zk_seed(caller_entropy)?)
-    }
-
-    /// [`Self::prove_zk_with_mode`] reproducibly from `seed` alone
-    /// ([`Self::prove_zk_with_fixed_seed_for_testing`]): tests and measurements only.
-    #[cfg(any(test, feature = "deterministic-testing"))]
-    pub fn prove_zk_with_mode_with_fixed_seed_for_testing(
-        &self,
-        exec: &SemExecution,
-        profile: BinZkProfile,
-        mode: ZkPcsMode,
-        seed: [u8; 32],
-    ) -> Result<SemVmZkProof, SemVmError> {
-        self.prove_zk_with_mode_seeded(exec, profile, mode, seed)
-    }
-
-    fn prove_zk_with_mode_seeded(
-        &self,
-        exec: &SemExecution,
-        profile: BinZkProfile,
-        mode: ZkPcsMode,
-        seed: [u8; 32],
-    ) -> Result<SemVmZkProof, SemVmError> {
-        let shape = self.compute_shape(exec, true, false);
-        self.prove_zk_with_shape(exec, &exec.statement, shape, None, SemZkSchedule::standard(profile, mode, false), seed, None)
-    }
-
-    /// Prove under the opt-in Standard128 compact schedule. Trades a larger
-    /// code domain (2^23 base symbols) for a smaller opening. The data and
-    /// aligned mask bank must fit 9,216 words. Oversize executions fail rather
-    /// than switching backends. Use [`Self::verify_zk_compact20`] on the other side.
-    pub fn prove_zk_compact20(
-        &self,
-        exec: &SemExecution,
-        caller_entropy: [u8; 32],
-    ) -> Result<SemVmZkProof, SemVmError> {
-        self.prove_zk_compact20_seeded(exec, fresh_zk_seed(caller_entropy)?)
-    }
-
-    /// Reproducible compact measurements only. A public seed defeats hiding.
-    #[cfg(any(test, feature = "deterministic-testing"))]
-    pub fn prove_zk_compact20_with_fixed_seed_for_testing(
-        &self,
-        exec: &SemExecution,
-        seed: [u8; 32],
-    ) -> Result<SemVmZkProof, SemVmError> {
-        self.prove_zk_compact20_seeded(exec, seed)
-    }
-
-    fn prove_zk_compact20_seeded(&self, exec: &SemExecution, seed: [u8; 32]) -> Result<SemVmZkProof, SemVmError> {
-        let shape = self.compute_shape(exec, true, false);
-        self.prove_zk_with_shape(exec, &exec.statement, shape, None, SemZkSchedule::compact20()?, seed, None)
-    }
-
-    /// Verify only the compact Standard128 schedule. The caller pins the
-    /// protocol out of band, independently of the serialized proof.
-    pub fn verify_zk_compact20(&self, stmt: &SemVmStatement, proof: &SemVmZkProof) -> Result<(), SemVmError> {
-        self.verify_zk_inner(stmt, None, None, SemZkSchedule::compact20()?, proof)
-    }
-
-    /// Prove a control-flow-oblivious hiding zero-knowledge [`SemVmZkProof`] padded to a public
-    /// [`CondSClkEnvelope`] under [`ZkPcsMode::Uniform`] (`ZKU1`).
-    ///
-    /// Verify the returned proof against `envelope.quantize_statement(self, &exec.statement)` via
-    /// [`SemVmProgram::verify_zk_oblivious`].
-    ///
-    /// Drawn from fresh operating-system entropy mixed with `caller_entropy` ([`Self::prove_zk`]).
-    pub fn prove_zk_oblivious(
-        &self,
-        exec: &SemExecution,
-        envelope: &CondSClkEnvelope,
-        profile: BinZkProfile,
-        caller_entropy: [u8; 32],
-    ) -> Result<SemVmZkProof, SemVmError> {
-        self.prove_zk_oblivious_with_mode(exec, envelope, profile, ZkPcsMode::Uniform, caller_entropy)
-    }
-
-    /// [`Self::prove_zk_oblivious`] reproducibly from `seed` alone
-    /// ([`Self::prove_zk_with_fixed_seed_for_testing`]): tests and measurements only.
-    #[cfg(any(test, feature = "deterministic-testing"))]
-    pub fn prove_zk_oblivious_with_fixed_seed_for_testing(
-        &self,
-        exec: &SemExecution,
-        envelope: &CondSClkEnvelope,
-        profile: BinZkProfile,
-        seed: [u8; 32],
-    ) -> Result<SemVmZkProof, SemVmError> {
-        self.prove_zk_oblivious_with_mode_seeded(exec, envelope, profile, ZkPcsMode::Uniform, seed)
-    }
-
-    /// Prove a control-flow-oblivious hiding zero-knowledge [`SemVmZkProof`] padded to a public
-    /// [`CondSClkEnvelope`] under an explicit [`ZkPcsMode`], from fresh operating-system entropy
-    /// mixed with `caller_entropy` ([`Self::prove_zk`]).
-    pub fn prove_zk_oblivious_with_mode(
-        &self,
-        exec: &SemExecution,
-        envelope: &CondSClkEnvelope,
-        profile: BinZkProfile,
-        mode: ZkPcsMode,
-        caller_entropy: [u8; 32],
-    ) -> Result<SemVmZkProof, SemVmError> {
-        let seed = fresh_zk_seed(caller_entropy)?;
-        self.prove_zk_oblivious_with_mode_seeded(exec, envelope, profile, mode, seed)
-    }
-
-    /// [`Self::prove_zk_oblivious_with_mode`] reproducibly from `seed` alone
-    /// ([`Self::prove_zk_with_fixed_seed_for_testing`]): tests and measurements only.
-    #[cfg(any(test, feature = "deterministic-testing"))]
-    pub fn prove_zk_oblivious_with_mode_with_fixed_seed_for_testing(
-        &self,
-        exec: &SemExecution,
-        envelope: &CondSClkEnvelope,
-        profile: BinZkProfile,
-        mode: ZkPcsMode,
-        seed: [u8; 32],
-    ) -> Result<SemVmZkProof, SemVmError> {
-        self.prove_zk_oblivious_with_mode_seeded(exec, envelope, profile, mode, seed)
-    }
-
-    fn prove_zk_oblivious_with_mode_seeded(
-        &self,
-        exec: &SemExecution,
-        envelope: &CondSClkEnvelope,
-        profile: BinZkProfile,
-        mode: ZkPcsMode,
-        seed: [u8; 32],
-    ) -> Result<SemVmZkProof, SemVmError> {
-        envelope.check_execution_fits_for(self, exec)?;
-        let shape = envelope.to_trace_shape(self)?;
-        let bucket = envelope.resolved_fuel_bucket(self);
-        let pub_stmt = envelope.quantize_statement(self, &exec.statement);
-        self.prove_zk_with_shape(exec, &pub_stmt, shape, Some(bucket.fuel_envelope), SemZkSchedule::standard(profile, mode, true), seed, None)
-    }
-
-    /// Prove a transparent `BinPcs` (`SPO2`) proof explicitly on Vulkan GPU `dev` (zero silent CPU
-    /// fallback; output proof bytes are 100% bit-identical to [`Self::prove_binpcs`]).
-    #[cfg(feature = "vulkan")]
-    pub fn prove_binpcs_vulkan(
-        &self,
-        dev: std::rc::Rc<dsig_slab::gpu::Device>,
-        exec: &SemExecution,
-        target: BinTarget,
-        seed: [u8; 32],
-    ) -> Result<(SemVmBinPcsProof, dsig_slab::gpu::GpuScopeStats), SemVmError> {
-        let (res, stats) = dsig_slab::gpu::try_with_vulkan_device(dev, || self.prove_binpcs(exec, target, seed))
-            .map_err(|e| SemVmError::Prove(format!("vulkan device error: {e:?}")))?;
-        Ok((res?, stats))
-    }
-
-    /// Prove a hiding zero-knowledge [`SemVmZkProof`] (`ZKU1`) explicitly on Vulkan GPU `dev`
-    /// (zero silent CPU fallback), from fresh operating-system entropy mixed with `caller_entropy`
-    /// ([`Self::prove_zk`]).
-    #[cfg(feature = "vulkan")]
-    pub fn prove_zk_vulkan(
-        &self,
-        dev: std::rc::Rc<dsig_slab::gpu::Device>,
-        exec: &SemExecution,
-        profile: BinZkProfile,
-        caller_entropy: [u8; 32],
-    ) -> Result<(SemVmZkProof, dsig_slab::gpu::GpuScopeStats), SemVmError> {
-        self.prove_zk_vulkan_seeded(dev, exec, profile, fresh_zk_seed(caller_entropy)?)
-    }
-
-    /// [`Self::prove_zk_vulkan`] reproducibly from `seed` alone: the proof bytes are 100%
-    /// bit-identical to [`Self::prove_zk_with_fixed_seed_for_testing`] under the same `seed`.
-    /// Tests and measurements only.
-    #[cfg(all(feature = "vulkan", any(test, feature = "deterministic-testing")))]
-    pub fn prove_zk_vulkan_with_fixed_seed_for_testing(
-        &self,
-        dev: std::rc::Rc<dsig_slab::gpu::Device>,
-        exec: &SemExecution,
-        profile: BinZkProfile,
-        seed: [u8; 32],
-    ) -> Result<(SemVmZkProof, dsig_slab::gpu::GpuScopeStats), SemVmError> {
-        self.prove_zk_vulkan_seeded(dev, exec, profile, seed)
-    }
-
-    #[cfg(feature = "vulkan")]
-    fn prove_zk_vulkan_seeded(
-        &self,
-        dev: std::rc::Rc<dsig_slab::gpu::Device>,
-        exec: &SemExecution,
-        profile: BinZkProfile,
-        seed: [u8; 32],
-    ) -> Result<(SemVmZkProof, dsig_slab::gpu::GpuScopeStats), SemVmError> {
-        let (res, stats) = dsig_slab::gpu::try_with_vulkan_device(dev, || {
-            self.prove_zk_with_mode_seeded(exec, profile, ZkPcsMode::Uniform, seed)
-        })
-        .map_err(|e| SemVmError::Prove(format!("vulkan device error: {e:?}")))?;
-        Ok((res?, stats))
-    }
-
-    /// Prove a control-flow-oblivious hiding [`SemVmZkProof`] (`ZKU1`) explicitly on Vulkan GPU
-    /// `dev` (zero silent CPU fallback), from fresh operating-system entropy mixed with
-    /// `caller_entropy` ([`Self::prove_zk`]).
-    #[cfg(feature = "vulkan")]
-    pub fn prove_zk_oblivious_vulkan(
-        &self,
-        dev: std::rc::Rc<dsig_slab::gpu::Device>,
-        exec: &SemExecution,
-        envelope: &CondSClkEnvelope,
-        profile: BinZkProfile,
-        caller_entropy: [u8; 32],
-    ) -> Result<(SemVmZkProof, dsig_slab::gpu::GpuScopeStats), SemVmError> {
-        let seed = fresh_zk_seed(caller_entropy)?;
-        self.prove_zk_oblivious_vulkan_seeded(dev, exec, envelope, profile, seed)
-    }
-
-    /// [`Self::prove_zk_oblivious_vulkan`] reproducibly from `seed` alone: bit-identical to
-    /// [`Self::prove_zk_oblivious_with_fixed_seed_for_testing`] under the same `seed`. Tests and
-    /// measurements only.
-    #[cfg(all(feature = "vulkan", any(test, feature = "deterministic-testing")))]
-    pub fn prove_zk_oblivious_vulkan_with_fixed_seed_for_testing(
-        &self,
-        dev: std::rc::Rc<dsig_slab::gpu::Device>,
-        exec: &SemExecution,
-        envelope: &CondSClkEnvelope,
-        profile: BinZkProfile,
-        seed: [u8; 32],
-    ) -> Result<(SemVmZkProof, dsig_slab::gpu::GpuScopeStats), SemVmError> {
-        self.prove_zk_oblivious_vulkan_seeded(dev, exec, envelope, profile, seed)
-    }
-
-    #[cfg(feature = "vulkan")]
-    fn prove_zk_oblivious_vulkan_seeded(
-        &self,
-        dev: std::rc::Rc<dsig_slab::gpu::Device>,
-        exec: &SemExecution,
-        envelope: &CondSClkEnvelope,
-        profile: BinZkProfile,
-        seed: [u8; 32],
-    ) -> Result<(SemVmZkProof, dsig_slab::gpu::GpuScopeStats), SemVmError> {
-        let (res, stats) = dsig_slab::gpu::try_with_vulkan_device(dev, || {
-            self.prove_zk_oblivious_with_mode_seeded(exec, envelope, profile, ZkPcsMode::Uniform, seed)
-        })
-        .map_err(|e| SemVmError::Prove(format!("vulkan device error: {e:?}")))?;
-        Ok((res?, stats))
-    }
-
-    /// The hiding prover's generator: keyed on `seed` ([`fresh_zk_seed`] outside the
-    /// `*_with_fixed_seed_for_testing` entry points) and on everything the
+    /// The hiding prover's generator: keyed on `seed` ([`fresh_zk_seed`] of the caller's entropy
+    /// unless the options fix it for a test) and on everything the
     /// execution's table is built from (both statements, the post-state root, every region's
     /// activation inputs, the arena and its queries, the hash operations). The segments' blinding
     /// halves are drawn from it before the table exists, so it cannot wait for the slab's own
@@ -5011,10 +5011,10 @@ impl SemVmProgram {
         let profile = BinZkProfile::Standard128;
         let target = dsig_slab::zk::uniform_target(profile);
         let start = std::time::Instant::now();
-        let baseline = self.prove_zk(exec, profile, [0x90; 32]).unwrap();
+        let baseline = self.prove(exec, &SemProveOptions::new(SemHidingPolicy::new(profile), [0x90; 32])).unwrap();
         let prove = start.elapsed();
         let start = std::time::Instant::now();
-        self.verify_zk(&exec.statement, profile, &baseline).unwrap();
+        self.verify(&exec.statement, &baseline, &SemHidingPolicy::new(profile)).unwrap();
         let verify = start.elapsed();
         eprintln!("RV64 default proof={} opening={} prove={prove:.2?} verify={verify:.2?}",
             baseline.to_bytes().len(), baseline.opening.to_bytes().len());
@@ -5085,7 +5085,7 @@ impl SemVmProgram {
         // 1. Entry segment.
         let entry_co = WordAndCo::bound(layout, "entry", &plan.entry.sys)
             .map_err(|e| SemVmError::Prove(format!("entry zk: {e:?}")))?;
-        let entry_w = fill_entry_witness(&plan.entry, &exec.statement, exec.post_root, fuel_envelope);
+        let entry_w = fill_entry_witness(&plan.entry, &exec.statement, exec.post_root, fuel_envelope, &exec.arena_words);
         entry_co.fill(layout, &entry_w, &mut data_words);
 
         // 2. Active regions, evaluated in one pass by the SIMD JIT into their segments.
@@ -5305,61 +5305,33 @@ impl SemVmProgram {
         Err(SemVmError::Prove("zk open: exceeded GeneralPosition retry limit".into()))
     }
 
-    /// Verify a hiding zero-knowledge [`SemVmZkProof`] strictly enforcing `profile` under
-    /// [`ZkPcsMode::Uniform`] (`ZKU1`).
-    pub fn verify_zk(
+    /// Verify a hiding [`SemVmZkProof`] against `(self, stmt, policy)`, strictly enforcing the
+    /// policy's profile and schedule and, with an envelope, its public `CondSClk` shape and
+    /// quantized public fuel bucket.
+    fn verify_hiding(
         &self,
         stmt: &SemVmStatement,
-        profile: BinZkProfile,
+        policy: &SemHidingPolicy<'_>,
         proof: &SemVmZkProof,
     ) -> Result<(), SemVmError> {
-        self.verify_zk_with_mode(stmt, profile, ZkPcsMode::Uniform, proof)
-    }
-
-    /// Verify a hiding zero-knowledge [`SemVmZkProof`] strictly enforcing `profile` and `mode`.
-    pub fn verify_zk_with_mode(
-        &self,
-        stmt: &SemVmStatement,
-        profile: BinZkProfile,
-        mode: ZkPcsMode,
-        proof: &SemVmZkProof,
-    ) -> Result<(), SemVmError> {
-        self.verify_zk_inner(stmt, None, None, SemZkSchedule::standard(profile, mode, false), proof)
-    }
-
-    /// Verify a control-flow-oblivious hiding zero-knowledge [`SemVmZkProof`] strictly enforcing
-    /// `envelope` (public `CondSClk` shape), quantized public fuel bucket, and `profile` under
-    /// [`ZkPcsMode::Uniform`] (`ZKU1`).
-    pub fn verify_zk_oblivious(
-        &self,
-        stmt: &SemVmStatement,
-        envelope: &CondSClkEnvelope,
-        profile: BinZkProfile,
-        proof: &SemVmZkProof,
-    ) -> Result<(), SemVmError> {
-        self.verify_zk_oblivious_with_mode(stmt, envelope, profile, ZkPcsMode::Uniform, proof)
-    }
-
-    /// Verify a control-flow-oblivious hiding zero-knowledge [`SemVmZkProof`] strictly enforcing
-    /// `envelope`, quantized public fuel bucket, `profile`, and `mode`.
-    pub fn verify_zk_oblivious_with_mode(
-        &self,
-        stmt: &SemVmStatement,
-        envelope: &CondSClkEnvelope,
-        profile: BinZkProfile,
-        mode: ZkPcsMode,
-        proof: &SemVmZkProof,
-    ) -> Result<(), SemVmError> {
-        let expected_shape = envelope.to_trace_shape(self)?;
-        let bucket = envelope.resolved_fuel_bucket(self);
-        let expected_fuel_out = stmt.fuel_limit.saturating_sub(bucket.fuel_envelope);
-        if stmt.fuel_out != expected_fuel_out {
-            return Err(SemVmError::InvalidStatement(format!(
-                "oblivious statement fuel_out ({}) must equal quantized bucket ceiling ({expected_fuel_out})",
-                stmt.fuel_out
-            )));
+        match *policy {
+            SemHidingPolicy::Standard { profile, envelope: None } => {
+                self.verify_zk_inner(stmt, None, None, SemZkSchedule::standard(profile, false), proof)
+            }
+            SemHidingPolicy::Standard { profile, envelope: Some(envelope) } => {
+                let expected_shape = envelope.to_trace_shape(self)?;
+                let bucket = envelope.resolved_fuel_bucket(self);
+                let expected_fuel_out = stmt.fuel_limit.saturating_sub(bucket.fuel_envelope);
+                if stmt.fuel_out != expected_fuel_out {
+                    return Err(SemVmError::InvalidStatement(format!(
+                        "oblivious statement fuel_out ({}) must equal quantized bucket ceiling ({expected_fuel_out})",
+                        stmt.fuel_out
+                    )));
+                }
+                self.verify_zk_inner(stmt, Some(&expected_shape), Some(bucket.fuel_envelope), SemZkSchedule::standard(profile, true), proof)
+            }
+            SemHidingPolicy::Compact20 => self.verify_zk_inner(stmt, None, None, SemZkSchedule::compact20()?, proof),
         }
-        self.verify_zk_inner(stmt, Some(&expected_shape), Some(bucket.fuel_envelope), SemZkSchedule::standard(profile, mode, true), proof)
     }
 
     fn hidden_coprocessors<'a>(
@@ -5470,64 +5442,20 @@ impl SemVmProgram {
             .map_err(|e| SemVmError::Opening(format!("{e:?}")))
     }
 
-    /// Unified proving entry point across all three opening backends (`BinPcs`, `Akita`, `Zk`).
-    ///
-    /// The transparent backends hide nothing and are functions of `seed`. The `Zk` backend mixes
-    /// `seed` with fresh operating-system entropy ([`Self::prove_zk`]).
-    pub fn prove(
-        &self,
-        exec: &SemExecution,
-        mode: SemOpeningMode,
-        seed: [u8; 32],
-    ) -> Result<SemVmProof, SemVmError> {
-        match mode {
-            SemOpeningMode::BinPcs(target) => Ok(SemVmProof::BinPcs(self.prove_binpcs(exec, target, seed)?)),
-            SemOpeningMode::Akita => Ok(SemVmProof::Akita(self.prove_akita(exec, seed)?)),
-            SemOpeningMode::Zk(profile) => Ok(SemVmProof::Zk(self.prove_zk(exec, profile, seed)?)),
-        }
-    }
-
-    /// Unified verification entry point across all three opening backends.
-    pub fn verify(
-        &self,
-        stmt: &SemVmStatement,
-        mode: SemOpeningMode,
-        proof: &SemVmProof,
-    ) -> Result<(), SemVmError> {
-        match (mode, proof) {
-            (SemOpeningMode::BinPcs(target), SemVmProof::BinPcs(p)) => self.verify_binpcs(stmt, target, p),
-            (SemOpeningMode::Akita, SemVmProof::Akita(p)) => self.verify_akita(stmt, p),
-            (SemOpeningMode::Zk(profile), SemVmProof::Zk(p)) => self.verify_zk(stmt, profile, p),
-            _ => Err(SemVmError::InvalidStatement("proof backend does not match opening mode".into())),
-        }
-    }
-
     /// Collect prover-side deferred public-matrix advice (`RaggedDeferredAdvice`, optional
-    /// `KeccakDeferredAdvice`, and `ClaimBatch` tiling advice) for [`Self::verify_binpcs_deferred`].
+    /// `KeccakDeferredAdvice`, and `ClaimBatch` tiling advice) for
+    /// [`Self::verify_binpcs_deferred`], under the transparent prover's policy.
     pub fn collect_binpcs_deferred_advice(
         &self,
         stmt: &SemVmStatement,
-        target: BinTarget,
-        proof: &SemVmBinPcsProof,
-    ) -> Result<(SemVmDeferredAdvice, Vec<Box<dyn dsig_slab::carried_public::PublicMatrixOracle + '_>>), SemVmError> {
-        self.collect_binpcs_deferred_advice_with_encoding(stmt, target, OpeningEncoding::Merged, proof)
-    }
-
-    /// Collect advice under the same opening encoding as the transparent prover.
-    pub fn collect_binpcs_deferred_advice_with_encoding(
-        &self,
-        stmt: &SemVmStatement,
-        target: BinTarget,
-        encoding: OpeningEncoding,
+        policy: &SemBinPcsPolicy,
         proof: &SemVmBinPcsProof,
     ) -> Result<(SemVmDeferredAdvice, Vec<Box<dyn dsig_slab::carried_public::PublicMatrixOracle + '_>>), SemVmError> {
         let shape = &proof.trace_shape;
         self.validate_shape(shape, false)?;
         let layout = self.build_plain_layout(shape)?;
-        let pcs_params = BinPcsParams::for_target(layout.committed_vars(), target)
-            .map_err(|e| SemVmError::Opening(format!("params: {e:?}")))?
-            .with_encoding(encoding);
-        let entry = load_entry_system(self.root_mode, false);
+        let pcs_params = policy.params(&layout).map_err(SemVmError::Opening)?;
+        let entry = self.entry_system(false);
         let entry_co = WordAndCo::bound(&layout, "entry", &entry.sys)
             .map_err(|e| SemVmError::Layout(format!("entry: {e:?}")))?;
         let regions_co = self.build_ragged_regions_co(&layout, shape)?;
@@ -5634,26 +5562,13 @@ impl SemVmProgram {
     /// Verify a transparent `SemVmBinPcsProof` in **genuine deferred public-matrix mode**: skips
     /// eager `WordSystemWiring`, `WordSystemConst`, `KeccakThetaRhoPi`, `KeccakIota`, and
     /// `ClaimBatchTiling` evaluations, pushing their real [`dsig_slab::carried_public::PublicMatrixClaim`]
-    /// obligations into `acc` and returning `(opening_stmt_digest, active_oracles)`!
+    /// obligations into `acc` and returning `(opening_stmt_digest, active_oracles)`. The
+    /// receiver's policy binds the target and the encoding even when the opening is checked by a
+    /// parent.
     pub fn verify_binpcs_deferred(
         &self,
         stmt: &SemVmStatement,
-        target: BinTarget,
-        proof: &SemVmBinPcsProof,
-        advice: &SemVmDeferredAdvice,
-        verify_opening_now: bool,
-        acc: &mut dsig_slab::carried_public::CarriedMatrixAccumulator,
-    ) -> Result<([u64; 4], Vec<Box<dyn dsig_slab::carried_public::PublicMatrixOracle + '_>>), SemVmError> {
-        self.verify_binpcs_deferred_with_encoding(stmt, target, OpeningEncoding::Merged, proof, advice, verify_opening_now, acc)
-    }
-
-    /// Bind the verifier-selected encoding even when the opening is checked by a parent.
-    #[allow(clippy::too_many_arguments)]
-    pub fn verify_binpcs_deferred_with_encoding(
-        &self,
-        stmt: &SemVmStatement,
-        target: BinTarget,
-        encoding: OpeningEncoding,
+        policy: &SemBinPcsPolicy,
         proof: &SemVmBinPcsProof,
         advice: &SemVmDeferredAdvice,
         verify_opening_now: bool,
@@ -5662,10 +5577,8 @@ impl SemVmProgram {
         let shape = &proof.trace_shape;
         self.validate_shape(shape, false)?;
         let layout = self.build_plain_layout(shape)?;
-        let pcs_params = BinPcsParams::for_target(layout.committed_vars(), target)
-            .map_err(|e| SemVmError::Opening(format!("params: {e:?}")))?
-            .with_encoding(encoding);
-        let entry = load_entry_system(self.root_mode, false);
+        let pcs_params = policy.params(&layout).map_err(SemVmError::Opening)?;
+        let entry = self.entry_system(false);
         let entry_co = WordAndCo::bound(&layout, "entry", &entry.sys)
             .map_err(|e| SemVmError::Layout(format!("entry: {e:?}")))?;
         let regions_co = self.build_ragged_regions_co(&layout, shape)?;
@@ -6171,6 +6084,13 @@ fn pin_entry_statement(
         w.fix_word(pos(entry.w_pre_root[j]), stmt.pre_root[j], 64);
         w.fix_word(pos(entry.w_settled_root[j]), stmt.settled_root[j], 64);
     }
+    // A state entry's public argument and output words (their counts are the statement's:
+    // `SemVmProgram::check_statement_widths`).
+    if let Some(st) = &entry.state {
+        for (&word, &v) in st.w_args.iter().zip(&stmt.args).chain(st.w_outs.iter().zip(&stmt.outs)) {
+            w.fix_word(pos(word), v, 64);
+        }
+    }
 }
 
 fn wire_intmul_slot(
@@ -6347,8 +6267,11 @@ impl TransparentVerifier for SlabVerifier {
     where
         C::Error: core::fmt::Debug,
     {
+        crate::transparent_child::run_starts(name, t, self.collected_claims().len());
         verify_traced(name, || self.run(c, proof, t))
-            .map_err(|e| SemVmError::Rejected { coprocessor: name.into(), reason: format!("{e:?}") })
+            .map_err(|e| SemVmError::Rejected { coprocessor: name.into(), reason: format!("{e:?}") })?;
+        crate::transparent_child::run_ends(self.collected_claims());
+        Ok(())
     }
 }
 
@@ -6384,18 +6307,257 @@ impl SemPlainTable {
 }
 
 // ------------------------------------------------------------------------------------------------
-// Three Opening Modes & Wire Codecs
+// Policies, Prover Options & Wire Codecs
 // ------------------------------------------------------------------------------------------------
 
-/// Opening backend selector for [`SemVmProgram::prove`] / [`SemVmProgram::verify`].
+mod backend {
+    use super::{SemRandomness, SemVmError, SemVmProgram, SemVmStatement};
+
+    /// What [`SemVmProgram::prove`] and [`SemVmProgram::verify`] ask of a policy. The trait is
+    /// public in a private module, so the three policies beside it are its only implementors.
+    pub trait Backend {
+        /// The proof the backend produces and its receiver checks.
+        type Proof;
+        /// What the prover starts from.
+        type Input<'a>;
+        /// The seed of the prover's generator.
+        fn seed(&self, randomness: SemRandomness) -> Result<[u8; 32], SemVmError>;
+        fn prove(&self, program: &SemVmProgram, input: Self::Input<'_>, seed: [u8; 32]) -> Result<Self::Proof, SemVmError>;
+        fn verify(&self, program: &SemVmProgram, stmt: &SemVmStatement, proof: &Self::Proof) -> Result<(), SemVmError>;
+    }
+}
+
+/// What the prover and the receiver of a proof fix out of band: the opening backend and its
+/// parameters. The three policies are [`SemBinPcsPolicy`], [`SemAkitaPolicy`] and
+/// [`SemHidingPolicy`].
+///
+/// A receiver hands its own value to [`SemVmProgram::verify`]. None of it is read from the proof,
+/// so a proof cannot choose its backend, target, encoding, profile, schedule or envelope; and the
+/// policy's type fixes the proof's type, so a proof of another backend is not an argument
+/// `verify` takes.
+pub trait SemVerifyPolicy: backend::Backend + Copy + core::fmt::Debug {}
+
+impl SemVerifyPolicy for SemBinPcsPolicy {}
+impl SemVerifyPolicy for SemAkitaPolicy {}
+impl SemVerifyPolicy for SemHidingPolicy<'_> {}
+
+/// Transparent `BinPcs` (`SPO2` [`SlabOpening`]) at a [`BinTarget`], its Merkle openings in an
+/// [`OpeningEncoding`]. Hides nothing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SemOpeningMode {
-    /// Transparent `BinPcs` (`SPO1` [`SlabOpening`]).
-    BinPcs(BinTarget),
-    /// Compressed `Ring71` LaBRADOR [`SlabAkitaProof`] (`SPA1`).
-    Akita,
-    /// Hiding zero-knowledge [`ZkSlabProver`] ([`SemVmProgram::prove_zk`]).
-    Zk(BinZkProfile),
+pub struct SemBinPcsPolicy {
+    pub target: BinTarget,
+    pub encoding: OpeningEncoding,
+}
+
+impl SemBinPcsPolicy {
+    /// `target` under [`OpeningEncoding::Merged`], for proofs a native verifier reads.
+    pub fn new(target: BinTarget) -> Self {
+        Self { target, encoding: OpeningEncoding::Merged }
+    }
+
+    /// The same target under `encoding` ([`OpeningEncoding::CanopyPaths`] for proofs a program
+    /// verifies). A receiver of one encoding refuses the other.
+    pub fn with_encoding(self, encoding: OpeningEncoding) -> Self {
+        Self { encoding, ..self }
+    }
+
+    /// The opening parameters of a table with this layout.
+    fn params(&self, layout: &Layout) -> Result<BinPcsParams, String> {
+        Ok(BinPcsParams::for_target(layout.committed_vars(), self.target)
+            .map_err(|e| format!("params: {e:?}"))?
+            .with_encoding(self.encoding))
+    }
+}
+
+/// Compressed `Ring71` LaBRADOR [`SlabAkitaProof`] (`SPA1`), a table opening under 64 KiB. Hides
+/// nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SemAkitaPolicy;
+
+/// Hiding zero-knowledge [`ZkSlabProver`] under the uniform opening (`ZKU1`): word rows, field
+/// rows, integer multiplications, pointer links, static/adjacent links and wiring all run hiding
+/// ([`ZkSlabProver::run_hidden`]).
+#[derive(Clone, Copy, Debug)]
+pub enum SemHidingPolicy<'a> {
+    /// The full-fiber schedule at `profile`.
+    ///
+    /// Without an envelope the proof hides the table's contents but publishes its size classes in
+    /// [`SemVmZkProof::trace_shape`]: which regions ran and each one's activation count rounded
+    /// up to a power of two, and the power-of-two classes of the arena, the hash operations and
+    /// the multiplications.
+    ///
+    /// With an envelope the proof is control-flow oblivious: padded to the public
+    /// [`CondSClkEnvelope`], its remaining fuel quantized to the envelope's bucket. Its receiver
+    /// verifies against `envelope.quantize_statement(program, &exec.statement)`.
+    Standard { profile: BinZkProfile, envelope: Option<&'a CondSClkEnvelope> },
+    /// The compact `Standard128` schedule: a larger code domain (`2^23` base symbols) for a
+    /// smaller opening, under its own protocol label, so the receiver of one schedule refuses a
+    /// proof of the other. The data and aligned mask bank must fit 9,216 words; an oversize
+    /// execution fails rather than switching schedules. It has the one profile and no oblivious
+    /// form.
+    Compact20,
+}
+
+impl<'a> SemHidingPolicy<'a> {
+    /// The full-fiber schedule at `profile`, publishing the trace's size classes.
+    pub fn new(profile: BinZkProfile) -> Self {
+        Self::Standard { profile, envelope: None }
+    }
+
+    /// The full-fiber schedule at `profile`, padded to the public `envelope`.
+    pub fn oblivious(profile: BinZkProfile, envelope: &'a CondSClkEnvelope) -> Self {
+        Self::Standard { profile, envelope: Some(envelope) }
+    }
+}
+
+/// What a transparent backend proves from.
+pub enum SemProveInput<'a> {
+    /// A native execution, whose table the prover assembles.
+    Execution(&'a SemExecution),
+    /// A table from [`SemVmProgram::assemble_plain_table`], which the caller may have edited
+    /// (the checks of what a receiver refuses prove from such tables), with the statement to
+    /// prove it against. A table for [`SemAkitaPolicy`] is assembled with `akita = true`.
+    PlainTable { statement: &'a SemVmStatement, table: SemPlainTable },
+}
+
+impl<'a> From<&'a SemExecution> for SemProveInput<'a> {
+    fn from(exec: &'a SemExecution) -> Self {
+        Self::Execution(exec)
+    }
+}
+
+/// The bytes the prover's generator is seeded from.
+#[derive(Clone, Copy)]
+pub enum SemRandomness {
+    /// Bytes from the caller. The hiding backend mixes them with 32 fresh bytes of the operating
+    /// system's generator ([`crate::fresh_zk_seed`]; on freestanding `wasm32`, the host's
+    /// `getrandom` backend) and refuses to prove where there is none, so two proofs of one
+    /// execution differ and hiding never rests on what the caller passes: a constant is safe.
+    /// The transparent backends hide nothing and are a function of these bytes.
+    CallerEntropy([u8; 32]),
+    /// Every mask, pad and blind a function of this seed and the execution alone, so the proof is
+    /// reproducible. Anyone who knows the seed can test a guessed witness by proving it again and
+    /// comparing bytes: tests and measurements only, and absent from a production build.
+    #[cfg(any(test, feature = "deterministic-testing"))]
+    FixedSeedForTesting([u8; 32]),
+}
+
+impl SemRandomness {
+    fn bytes(self) -> [u8; 32] {
+        match self {
+            Self::CallerEntropy(bytes) => bytes,
+            #[cfg(any(test, feature = "deterministic-testing"))]
+            Self::FixedSeedForTesting(bytes) => bytes,
+        }
+    }
+}
+
+/// Where the prover's kernels run. The proof bytes do not depend on it.
+#[derive(Clone, Default)]
+pub enum SemDevice {
+    #[default]
+    Cpu,
+    /// This Vulkan device (`dsig_slab::gpu`). `stats` receives what the last proof ran on it,
+    /// CPU fallbacks included.
+    #[cfg(feature = "vulkan")]
+    Vulkan {
+        device: std::rc::Rc<dsig_slab::gpu::Device>,
+        stats: std::rc::Rc<std::cell::Cell<dsig_slab::gpu::GpuScopeStats>>,
+    },
+}
+
+/// Everything [`SemVmProgram::prove`] is told beside its input: the receiver's policy, and the
+/// prover's own randomness and device.
+#[derive(Clone)]
+pub struct SemProveOptions<P> {
+    pub policy: P,
+    pub randomness: SemRandomness,
+    pub device: SemDevice,
+}
+
+impl<P: SemVerifyPolicy> SemProveOptions<P> {
+    /// Prove for `policy` on the CPU from `caller_entropy` ([`SemRandomness::CallerEntropy`]).
+    pub fn new(policy: P, caller_entropy: [u8; 32]) -> Self {
+        Self { policy, randomness: SemRandomness::CallerEntropy(caller_entropy), device: SemDevice::Cpu }
+    }
+
+    /// Prove for `policy` reproducibly from `seed` ([`SemRandomness::FixedSeedForTesting`]).
+    #[cfg(any(test, feature = "deterministic-testing"))]
+    pub fn with_fixed_seed_for_testing(policy: P, seed: [u8; 32]) -> Self {
+        Self { policy, randomness: SemRandomness::FixedSeedForTesting(seed), device: SemDevice::Cpu }
+    }
+
+    /// The same options on the Vulkan device `device`.
+    #[cfg(feature = "vulkan")]
+    pub fn on_vulkan(self, device: std::rc::Rc<dsig_slab::gpu::Device>) -> Self {
+        Self { device: SemDevice::Vulkan { device, stats: Default::default() }, ..self }
+    }
+
+    /// What the last proof under these options ran on their Vulkan device.
+    #[cfg(feature = "vulkan")]
+    pub fn vulkan_stats(&self) -> Option<dsig_slab::gpu::GpuScopeStats> {
+        match &self.device {
+            SemDevice::Cpu => None,
+            SemDevice::Vulkan { stats, .. } => Some(stats.get()),
+        }
+    }
+}
+
+impl backend::Backend for SemBinPcsPolicy {
+    type Proof = SemVmBinPcsProof;
+    type Input<'a> = SemProveInput<'a>;
+
+    fn seed(&self, randomness: SemRandomness) -> Result<[u8; 32], SemVmError> {
+        Ok(randomness.bytes())
+    }
+
+    fn prove(&self, program: &SemVmProgram, input: SemProveInput<'_>, seed: [u8; 32]) -> Result<SemVmBinPcsProof, SemVmError> {
+        let (stmt, table) = program.plain_table_input(input, false)?;
+        program.prove_binpcs_table(stmt, table, self, seed)
+    }
+
+    fn verify(&self, program: &SemVmProgram, stmt: &SemVmStatement, proof: &SemVmBinPcsProof) -> Result<(), SemVmError> {
+        program.verify_binpcs(stmt, self, proof)
+    }
+}
+
+impl backend::Backend for SemAkitaPolicy {
+    type Proof = SemVmAkitaProof;
+    type Input<'a> = SemProveInput<'a>;
+
+    fn seed(&self, randomness: SemRandomness) -> Result<[u8; 32], SemVmError> {
+        Ok(randomness.bytes())
+    }
+
+    fn prove(&self, program: &SemVmProgram, input: SemProveInput<'_>, seed: [u8; 32]) -> Result<SemVmAkitaProof, SemVmError> {
+        let (stmt, table) = program.plain_table_input(input, true)?;
+        program.prove_akita_table(stmt, table, seed)
+    }
+
+    fn verify(&self, program: &SemVmProgram, stmt: &SemVmStatement, proof: &SemVmAkitaProof) -> Result<(), SemVmError> {
+        program.verify_akita(stmt, proof)
+    }
+}
+
+impl backend::Backend for SemHidingPolicy<'_> {
+    type Proof = SemVmZkProof;
+    type Input<'a> = &'a SemExecution;
+
+    fn seed(&self, randomness: SemRandomness) -> Result<[u8; 32], SemVmError> {
+        match randomness {
+            SemRandomness::CallerEntropy(entropy) => fresh_zk_seed(entropy),
+            #[cfg(any(test, feature = "deterministic-testing"))]
+            SemRandomness::FixedSeedForTesting(seed) => Ok(seed),
+        }
+    }
+
+    fn prove(&self, program: &SemVmProgram, exec: &SemExecution, seed: [u8; 32]) -> Result<SemVmZkProof, SemVmError> {
+        program.prove_hiding(exec, self, seed)
+    }
+
+    fn verify(&self, program: &SemVmProgram, stmt: &SemVmStatement, proof: &SemVmZkProof) -> Result<(), SemVmError> {
+        program.verify_hiding(stmt, self, proof)
+    }
 }
 
 /// Shared transparent coprocessor proof payload used by both `BinPcs` and `Akita` modes.
@@ -6981,19 +7143,26 @@ impl SemVmZkProof {
 const RECURSIVE_OPENING_STEP_DOMAIN: &[u8] = b"sem-vm/recursive-opening-step/v1";
 
 /// Inputs of [`SemVmProgram::verify_recursive_opening_step`]: the child's statement and
-/// transparent `BinPcs` proof (whose one opening is handed to the vp book at an aligned
-/// in-proof duplex state), and the vp book with its statement and proof of execution.
-#[derive(Clone, Copy, Debug)]
-pub struct RecursiveOpeningStep<'a> {
+/// transparent `BinPcs` proof under the child receiver's policy (the proof's one opening is
+/// handed to the vp book at an aligned in-proof duplex state), and the vp book with its
+/// statement, its receiver's policy and its proof of execution.
+pub struct RecursiveOpeningStep<'a, P: SemVerifyPolicy> {
     pub child_stmt: &'a SemVmStatement,
-    pub child_target: BinTarget,
-    pub child_encoding: OpeningEncoding,
+    pub child_policy: SemBinPcsPolicy,
     pub child_proof: &'a SemVmBinPcsProof,
     pub vp_book: &'a SemVmProgram,
     pub vp_stmt: &'a SemVmStatement,
-    pub vp_mode: SemOpeningMode,
-    pub vp_proof: &'a SemVmProof,
+    pub vp_policy: P,
+    pub vp_proof: &'a P::Proof,
 }
+
+impl<P: SemVerifyPolicy> Clone for RecursiveOpeningStep<'_, P> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<P: SemVerifyPolicy> Copy for RecursiveOpeningStep<'_, P> {}
 
 /// TurboSHAKE256 domain separator for `SemVmQueryPhase.paramsDigest` (`0x2D`).
 pub const DOMAIN_BINPCS_PARAMS: u8 = 0x2D;
@@ -7039,14 +7208,6 @@ pub fn binpcs_opening_stmt_digest(
     core::array::from_fn(|i| u64::from_le_bytes(out[8 * i..8 * i + 8].try_into().unwrap()))
 }
 
-/// Unified proof enum covering all three opening backends.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum SemVmProof {
-    BinPcs(SemVmBinPcsProof),
-    Akita(SemVmAkitaProof),
-    Zk(SemVmZkProof),
-}
-
 #[cfg(test)]
 #[path = "sem_vm_transcript_tests.rs"]
 mod transcript_tests;
@@ -7084,21 +7245,19 @@ mod tests {
         let target = BinTarget::Classical128;
         assert_eq!(stmt.outcome, SemOutcome::Ok);
         for encoding in [OpeningEncoding::Merged, OpeningEncoding::CanopyPaths] {
-            let proof = program.prove_binpcs_with_encoding(&exec, target, encoding, [29; 32]).unwrap();
-            program.verify_binpcs_with_encoding(stmt, target, encoding, &proof).unwrap();
-            let (params, claims, state) = program.binpcs_opening_input_with_encoding(stmt, target, encoding, &proof).unwrap();
+            let proof = program.prove(&exec, &SemProveOptions::new(SemBinPcsPolicy::new(target).with_encoding(encoding), [29; 32])).unwrap();
+            program.verify(stmt, &proof, &SemBinPcsPolicy::new(target).with_encoding(encoding)).unwrap();
+            let (params, claims, state) = program.binpcs_opening_input(stmt, &SemBinPcsPolicy::new(target).with_encoding(encoding), &proof).unwrap();
             let expected = binpcs_opening_stmt_digest(&params, &state, &proof.opening.commitment.root, &claims);
-            let (advice, _) = program.collect_binpcs_deferred_advice_with_encoding(stmt, target, encoding, &proof).unwrap();
+            let (advice, _) = program.collect_binpcs_deferred_advice(stmt, &SemBinPcsPolicy::new(target).with_encoding(encoding), &proof).unwrap();
             if encoding == OpeningEncoding::Merged {
-                assert_eq!(program.collect_binpcs_deferred_advice(stmt, target, &proof).unwrap().0, advice);
+                assert_eq!(program.collect_binpcs_deferred_advice(stmt, &SemBinPcsPolicy::new(target), &proof).unwrap().0, advice);
             } else {
-                assert!(program.collect_binpcs_deferred_advice(stmt, target, &proof).is_err());
+                assert!(program.collect_binpcs_deferred_advice(stmt, &SemBinPcsPolicy::new(target), &proof).is_err());
             }
             for opening_now in [false, true] {
                 let mut acc = CarriedMatrixAccumulator::new();
-                let (digest, oracles) = program.verify_binpcs_deferred_with_encoding(
-                    stmt, target, encoding, &proof, &advice, opening_now, &mut acc,
-                ).unwrap();
+                let (digest, oracles) = program.verify_binpcs_deferred(stmt, &SemBinPcsPolicy::new(target).with_encoding(encoding), &proof, &advice, opening_now, &mut acc).unwrap();
                 assert_eq!(digest, expected);
                 assert!(!acc.is_empty());
                 let mut pending = acc.into_grouped_by_matrix();
@@ -7242,13 +7401,13 @@ mod tests {
 
         let run = |e: &SemExecution| -> Result<(), String> {
             let tbl = prog.assemble_plain_table(e, false).map_err(|x| format!("{x:?}"))?;
-            let proof = prog.prove_plain_table_binpcs(&e.statement, tbl, BinTarget::Classical128, [3; 32]).map_err(|x| format!("{x:?}"))?;
-            prog.verify_binpcs(&e.statement, BinTarget::Classical128, &proof).map_err(|x| format!("{x:?}"))
+            let proof = prog.prove(SemProveInput::PlainTable { statement: &e.statement, table: tbl }, &SemProveOptions::new(SemBinPcsPolicy::new(BinTarget::Classical128), [3; 32])).map_err(|x| format!("{x:?}"))?;
+            prog.verify(&e.statement, &proof, &SemBinPcsPolicy::new(BinTarget::Classical128)).map_err(|x| format!("{x:?}"))
         };
         // The exec link alone on the assembled table (the same table `run` proves).
         let link_only = |e: &SemExecution| -> Result<(), String> {
             let tbl = prog.assemble_plain_table(e, false).map_err(|x| format!("{x:?}"))?;
-            let entry = load_entry_system(prog.root_mode, false);
+            let entry = prog.entry_system(false);
             let co = prog.exec_link(&tbl.layout, &entry, &tbl.shape).map_err(|x| format!("{x:?}"))?;
             let mut t = BinTranscript::new(b"exec-link-only");
             let mut sp = dsig_slab::SlabProver::commit(tbl.layout.clone(), tbl.words, BinTarget::Classical128, b"", &mut t).unwrap();
@@ -7370,8 +7529,8 @@ mod tests {
         arena.extend([0, 5]);
         let exec = prog.execute(0, root, 0, 1 << 20, [1, 2, 3, 4], arena).unwrap();
         assert_eq!(exec.statement.outcome, SemOutcome::Ok);
-        let honest = prog.prove_binpcs(&exec, BinTarget::Classical128, [9; 32]).unwrap();
-        prog.verify_binpcs(&exec.statement, BinTarget::Classical128, &honest).unwrap();
+        let honest = prog.prove(&exec, &SemProveOptions::new(SemBinPcsPolicy::new(BinTarget::Classical128), [9; 32])).unwrap();
+        prog.verify(&exec.statement, &honest, &SemBinPcsPolicy::new(BinTarget::Classical128)).unwrap();
 
         // The root activation is the last lane of region 0 (lanes are recorded as they return).
         let r0 = &prog.regions[0];
@@ -7387,8 +7546,8 @@ mod tests {
         assert_eq!((lane[port.en_word], lane[port.addr_word.unwrap()]), (u64::MAX, far));
 
         let tbl = prog.assemble_plain_table(&lie, false).unwrap();
-        let forged = prog.prove_plain_table_binpcs(&lie.statement, tbl, BinTarget::Classical128, [9; 32]).unwrap();
-        let err = format!("{:?}", prog.verify_binpcs(&lie.statement, BinTarget::Classical128, &forged).unwrap_err());
+        let forged = prog.prove(SemProveInput::PlainTable { statement: &lie.statement, table: tbl }, &SemProveOptions::new(SemBinPcsPolicy::new(BinTarget::Classical128), [9; 32])).unwrap();
+        let err = format!("{:?}", prog.verify(&lie.statement, &forged, &SemBinPcsPolicy::new(BinTarget::Classical128)).unwrap_err());
         assert!(err.contains("arena_link"), "{err}");
     }
 
@@ -7406,8 +7565,8 @@ mod tests {
         assert_eq!(exec.statement.outcome, SemOutcome::Ok);
         assert_eq!(exec.activation_counts, vec![1, 1, 0, 2]);
         let profile = BinZkProfile::Everyday80;
-        let honest = prog.prove_zk_with_fixed_seed_for_testing(&exec, profile, [5; 32]).unwrap();
-        prog.verify_zk(&exec.statement, profile, &honest).unwrap();
+        let honest = prog.prove(&exec, &SemProveOptions::with_fixed_seed_for_testing(SemHidingPolicy::new(profile), [5; 32])).unwrap();
+        prog.verify(&exec.statement, &honest, &SemHidingPolicy::new(profile)).unwrap();
 
         // The root lane (`dispatch`, region 0) and its call into `branch_even` (region 1): one
         // activation, so the callee's segment is that one lane and holds no other word.
@@ -7485,23 +7644,23 @@ mod tests {
         let shape = prog.compute_shape(&lie, true, false);
         // 1. Planting a forged lane into tail padding is refused immediately by tiled `Uniform`
         //    zero-padding enforcement at commitment time (`Padding`).
-        let forged_padded = prog.prove_zk_with_shape(&lie, &lie.statement, shape.clone(), None, SemZkSchedule::standard(profile, ZkPcsMode::Uniform, false), [6; 32], Some(&plant));
+        let forged_padded = prog.prove_zk_with_shape(&lie, &lie.statement, shape.clone(), None, SemZkSchedule::standard(profile, false), [6; 32], Some(&plant));
         let err_pad = format!("{:?}", forged_padded.expect_err("a false statement was proved through planted padding"));
         assert!(err_pad.contains("Padding"), "{err_pad}");
         // 2. Without planted padding, `entry` and `regions` pass, and the hiding `exec_link`
         //    (`PointerLinkCo` under `run_hidden`) refuses the table when replaying its checks
         //    against the mask bank.
-        let forged = prog.prove_zk_with_shape(&lie, &lie.statement, shape, None, SemZkSchedule::standard(profile, ZkPcsMode::Uniform, false), [6; 32], None);
+        let forged = prog.prove_zk_with_shape(&lie, &lie.statement, shape, None, SemZkSchedule::standard(profile, false), [6; 32], None);
         let err = format!("{:?}", forged.expect_err("a false statement was proved through an unconstrained lane"));
         assert!(err.contains("exec_link") && err.contains("Masks"), "{err}");
 
         // Verifier-side refusal: mutating `exec_link` in the honest hiding proof is refused.
         let mut bad_link = honest.clone();
         bad_link.exec_link.tamper_for_test(|inner, _, _, _| inner.rv += BinExt::ONE);
-        assert!(prog.verify_zk(&exec.statement, profile, &bad_link).is_err());
+        assert!(prog.verify(&exec.statement, &bad_link, &SemHidingPolicy::new(profile)).is_err());
         let mut bad_prod = honest;
         bad_prod.exec_link.tamper_for_test(|_, products, _, _| products[0] += BinExt::ONE);
-        assert!(prog.verify_zk(&exec.statement, profile, &bad_prod).is_err());
+        assert!(prog.verify(&exec.statement, &bad_prod, &SemHidingPolicy::new(profile)).is_err());
     }
 
     /// The word rows of the hiding mode (the entry's, the regions', the sponge's) at the level of
@@ -7545,11 +7704,10 @@ mod tests {
         let profile = BinZkProfile::Everyday80;
         let shape = prog.compute_shape(&exec, true, false);
         let prove = |tamper: Option<&dyn Fn(&Layout, &mut [u64])>| {
-            prog.prove_zk_with_shape(&exec, &exec.statement, shape.clone(), None, SemZkSchedule::standard(profile, ZkPcsMode::Uniform, false), [7; 32], tamper)
+            prog.prove_zk_with_shape(&exec, &exec.statement, shape.clone(), None, SemZkSchedule::standard(profile, false), [7; 32], tamper)
         };
         let honest = prove(None).unwrap();
-        assert_eq!(honest.opening.mode(), ZkPcsMode::Uniform);
-        prog.verify_zk(&exec.statement, profile, &honest).unwrap();
+        prog.verify(&exec.statement, &honest, &SemHidingPolicy::new(profile)).unwrap();
         assert!(honest.keccak.is_some());
 
         // In `words` (one lane, one instance, the entry), the first bit 5 whose flip makes a row
@@ -7564,7 +7722,7 @@ mod tests {
                 })
                 .expect("some word is bound by a row")
         };
-        let entry = load_entry_system(prog.root_mode, false);
+        let entry = prog.entry_system(false);
         let (r0, kz) = (&prog.regions[0], keccak_zk_system(kind));
         let lies: [(&str, &str, &WordSystem, usize); 3] = [
             ("entry", "entry zk", &entry.sys, 0),
@@ -7596,7 +7754,7 @@ mod tests {
         for (what, change) in changes {
             let mut bad = honest.clone();
             change(&mut bad);
-            match prog.verify_zk(&exec.statement, profile, &bad) {
+            match prog.verify(&exec.statement, &bad, &SemHidingPolicy::new(profile)) {
                 Err(SemVmError::Opening(_)) | Err(SemVmError::Rejected { .. }) => {}
                 other => panic!("{what}: {other:?}"),
             }
@@ -7609,9 +7767,9 @@ mod tests {
         SKIP_CHECK.with(|c| c.set(skip));
         let out = (|| {
             let tbl = prog.assemble_plain_table(e, false).map_err(|x| format!("{x:?}"))?;
-            let proof = prog.prove_plain_table_binpcs(&e.statement, tbl, BinTarget::Classical128, [7; 32]).map_err(|x| format!("{x:?}"))?;
+            let proof = prog.prove(SemProveInput::PlainTable { statement: &e.statement, table: tbl }, &SemProveOptions::new(SemBinPcsPolicy::new(BinTarget::Classical128), [7; 32])).map_err(|x| format!("{x:?}"))?;
             let proof = SemVmBinPcsProof::from_bytes(&proof.to_bytes()).ok_or("codec")?;
-            prog.verify_binpcs(&e.statement, BinTarget::Classical128, &proof).map_err(|x| format!("{x:?}"))
+            prog.verify(&e.statement, &proof, &SemBinPcsPolicy::new(BinTarget::Classical128)).map_err(|x| format!("{x:?}"))
         })();
         SKIP_CHECK.with(|c| c.set(""));
         out
@@ -8109,7 +8267,7 @@ mod tests {
     }
 
     /// Single-chain `[1, 4, 4]` displaced-reader origin anchor tooth + `n = 0` empty-case guard
-    /// + `StateRegime::ExistentialHeap` (`DRIFT_LEDGER` V2-8) clarity test.
+    /// test; the book runs under a pinned entry, so it has no state interface.
     ///
     /// On a `[1, 4, 4]` single-chain run (`n = 4`, `s0 = 5`), `T[0]->T[1]->T[2]->T[3]` and
     /// `D[0]->D[1]->D[2]->D[3]` are each ONE valid chain passing `AdjacentHost::chain = true`.
@@ -8118,10 +8276,9 @@ mod tests {
     /// single valid chain of length 4, `SP.callRow0` pins `start`'s call directly to `D[0]`'s full
     /// record and rejects even when `AdjacentHost::chain` is completely satisfied (or off!).
     #[test]
-    fn static_reads_single_chain_4_origin_anchor_empty_n_trap_and_state_regime() {
+    fn static_reads_single_chain_4_origin_anchor_empty_n_trap() {
         let prog = SemVmProgram::embedded_static_reads().unwrap();
-        assert_eq!(prog.state_regime(), StateRegime::ExistentialHeap { root_mode: StateRootMode::RetWord });
-        assert!(!prog.authenticates_pre_root());
+        assert_eq!((prog.root_mode(), prog.state_abi()), (StateRootMode::RetWord, None));
 
         // n = 0 must cleanly trap (reverting settled_root to pre_root) rather than folding a bogus row 0.
         let pre = [0x1111, 0x2222, 0x3333, 0x4444];
@@ -8494,22 +8651,22 @@ mod tests {
         let first = |e: &SemExecution| prog.zk_prover_rng(e, &e.statement, &shape, None, seed).next_u64();
         assert_eq!(first(&a), first(&a));
         assert_ne!(first(&a), first(&b), "one seed, two executions");
-        let pa = prog.prove_zk_with_fixed_seed_for_testing(&a, BinZkProfile::Everyday80, seed).unwrap();
+        let pa = prog.prove(&a, &SemProveOptions::with_fixed_seed_for_testing(SemHidingPolicy::new(BinZkProfile::Everyday80), seed)).unwrap();
         assert_eq!(
             pa,
-            prog.prove_zk_with_fixed_seed_for_testing(&a, BinZkProfile::Everyday80, seed).unwrap(),
+            prog.prove(&a, &SemProveOptions::with_fixed_seed_for_testing(SemHidingPolicy::new(BinZkProfile::Everyday80), seed)).unwrap(),
             "one fixed seed, one execution: one proof"
         );
         // The default entry point draws operating-system entropy: one caller value and one
         // execution give two unrelated proofs, both accepted.
         let (fa, fb) = (
-            prog.prove_zk(&a, BinZkProfile::Everyday80, seed).unwrap(),
-            prog.prove_zk(&a, BinZkProfile::Everyday80, seed).unwrap(),
+            prog.prove(&a, &SemProveOptions::new(SemHidingPolicy::new(BinZkProfile::Everyday80), seed)).unwrap(),
+            prog.prove(&a, &SemProveOptions::new(SemHidingPolicy::new(BinZkProfile::Everyday80), seed)).unwrap(),
         );
         assert_ne!(fa.opening.commitment_root(), fb.opening.commitment_root(), "fresh entropy per proof");
         assert_ne!(fa.opening.commitment_root(), pa.opening.commitment_root(), "never the fixed-seed proof");
-        prog.verify_zk(&a.statement, BinZkProfile::Everyday80, &fa).unwrap();
-        prog.verify_zk(&a.statement, BinZkProfile::Everyday80, &fb).unwrap();
+        prog.verify(&a.statement, &fa, &SemHidingPolicy::new(BinZkProfile::Everyday80)).unwrap();
+        prog.verify(&a.statement, &fb, &SemHidingPolicy::new(BinZkProfile::Everyday80)).unwrap();
     }
 
     /// A statement names its program by the book's digest. A proof made for one book is refused
@@ -8537,10 +8694,10 @@ mod tests {
             let out = (|| {
                 let tbl = a.assemble_plain_table(&exec, false).map_err(|x| format!("prove: {x:?}"))?;
                 let proof = a
-                    .prove_plain_table_binpcs(&exec.statement, tbl, BinTarget::Classical128, [7; 32])
+                    .prove(SemProveInput::PlainTable { statement: &exec.statement, table: tbl }, &SemProveOptions::new(SemBinPcsPolicy::new(BinTarget::Classical128), [7; 32]))
                     .map_err(|x| format!("prove: {x:?}"))?;
-                a.verify_binpcs(&exec.statement, BinTarget::Classical128, &proof).map_err(|x| format!("own book: {x:?}"))?;
-                b.verify_binpcs(&exec.statement, BinTarget::Classical128, &proof).map_err(|x| format!("{x:?}"))
+                a.verify(&exec.statement, &proof, &SemBinPcsPolicy::new(BinTarget::Classical128)).map_err(|x| format!("own book: {x:?}"))?;
+                b.verify(&exec.statement, &proof, &SemBinPcsPolicy::new(BinTarget::Classical128)).map_err(|x| format!("{x:?}"))
             })();
             SKIP_CHECK.with(|c| c.set(""));
             out
@@ -8550,9 +8707,9 @@ mod tests {
         cross("book").expect("without the digest nothing tells the two books apart");
 
         // The hiding mode binds the program the same way.
-        let zk = a.prove_zk_with_fixed_seed_for_testing(&exec, BinZkProfile::Everyday80, [8; 32]).unwrap();
-        a.verify_zk(&exec.statement, BinZkProfile::Everyday80, &zk).unwrap();
-        assert!(b.verify_zk(&exec.statement, BinZkProfile::Everyday80, &zk).is_err());
+        let zk = a.prove(&exec, &SemProveOptions::with_fixed_seed_for_testing(SemHidingPolicy::new(BinZkProfile::Everyday80), [8; 32])).unwrap();
+        a.verify(&exec.statement, &zk, &SemHidingPolicy::new(BinZkProfile::Everyday80)).unwrap();
+        assert!(b.verify(&exec.statement, &zk, &SemHidingPolicy::new(BinZkProfile::Everyday80)).is_err());
     }
 
     /// Rust's digest of every embedded book is the one Lean computes (`SemVmBookDigest.bookDigest`,
@@ -8603,10 +8760,10 @@ mod tests {
         assert_eq!(exec.statement.ret0, static_reads_ref(n, s0));
 
         let profile = BinZkProfile::Everyday80;
-        let proof = prog.prove_zk_with_fixed_seed_for_testing(&exec, profile, [0x41; 32]).unwrap();
+        let proof = prog.prove(&exec, &SemProveOptions::with_fixed_seed_for_testing(SemHidingPolicy::new(profile), [0x41; 32])).unwrap();
         assert!(proof.adjacent.is_some());
         assert!(proof.wide_exec_links.is_empty(), "both chain heads are row-0 anchored in adjacent_link");
-        prog.verify_zk(&exec.statement, profile, &proof).unwrap();
+        prog.verify(&exec.statement, &proof, &SemHidingPolicy::new(profile)).unwrap();
 
         // Lies consistent with every region's own rows: refused specifically by `adjacent_link`.
         for (what, lie) in [
@@ -8614,14 +8771,14 @@ mod tests {
             ("broadcast", static_reads_lie(&prog, n, s0, (2, 1, 0, 6, 1))),
             ("forged_chain", static_reads_forged_chain(&prog, n, s0, s1)),
         ] {
-            let err = format!("{:?}", prog.prove_zk_with_fixed_seed_for_testing(&lie, profile, [0x42; 32]).expect_err(what));
+            let err = format!("{:?}", prog.prove(&lie, &SemProveOptions::with_fixed_seed_for_testing(SemHidingPolicy::new(profile), [0x42; 32])).expect_err(what));
             assert!(err.contains("adjacent_link") && err.contains("Masks"), "{what}: {err}");
         }
 
         // Tampered `adjacent` proof rejected by `verify_zk`.
         let mut bad_adj = proof;
         bad_adj.adjacent.as_mut().unwrap().tamper_for_test(|inner, _, _, _| inner.hosts[0].shift_vals[0] += BinExt::ONE);
-        assert!(prog.verify_zk(&exec.statement, profile, &bad_adj).is_err());
+        assert!(prog.verify(&exec.statement, &bad_adj, &SemHidingPolicy::new(profile)).is_err());
     }
 
     /// Public-table reads (`SemEffect::TableRead` -> `AdjacentLinkCo` with `RecordSource::Public`)
@@ -8647,18 +8804,18 @@ mod tests {
                 target,
                 table: table.clone(),
             }));
-            let proof = prog.prove_zk_with_fixed_seed_for_testing(&honest, profile, [0x43; 32]).unwrap();
+            let proof = prog.prove(&honest, &SemProveOptions::with_fixed_seed_for_testing(SemHidingPolicy::new(profile), [0x43; 32])).unwrap();
             assert!(proof.adjacent.is_some());
-            prog.verify_zk(&honest.statement, profile, &proof).unwrap();
+            prog.verify(&honest.statement, &proof, &SemHidingPolicy::new(profile)).unwrap();
 
             // A lane holding a different `arg1` disagrees with the public table -> refused at `adjacent_link`.
-            let err = format!("{:?}", prog.prove_zk_with_fixed_seed_for_testing(&lie, profile, [0x44; 32]).expect_err("wrong public-table value"));
+            let err = format!("{:?}", prog.prove(&lie, &SemProveOptions::with_fixed_seed_for_testing(SemHidingPolicy::new(profile), [0x44; 32])).expect_err("wrong public-table value"));
             assert!(err.contains("adjacent_link") && err.contains("Masks"), "{target:?}: {err}");
 
             // Tampered proof rejected by `verify_zk`.
             let mut bad = proof;
             bad.adjacent.as_mut().unwrap().tamper_for_test(|_, products, _, _| products[0] += BinExt::ONE);
-            assert!(prog.verify_zk(&honest.statement, profile, &bad).is_err());
+            assert!(prog.verify(&honest.statement, &bad, &SemHidingPolicy::new(profile)).is_err());
         }
     }
 
@@ -8699,17 +8856,16 @@ mod tests {
         assert_eq!(exec.statement.outcome, SemOutcome::Ok);
 
         // Public-count tiled hiding layout shrinks committed bits without exposing private counts.
-        let tiled_layout = prog.zk_layout_with_mode(&exec, ZkPcsMode::Uniform).unwrap();
+        let tiled_layout = prog.zk_layout(&exec).unwrap();
         assert!(tiled_layout.is_tiled());
 
-        let proof = prog.prove_zk_with_mode_with_fixed_seed_for_testing(&exec, profile, ZkPcsMode::Uniform, [0xA1; 32]).unwrap();
-        assert_eq!(proof.opening.mode(), ZkPcsMode::Uniform);
+        let proof = prog.prove(&exec, &SemProveOptions::with_fixed_seed_for_testing(SemHidingPolicy::new(profile), [0xA1; 32])).unwrap();
         assert_eq!(proof.opening.profile(), profile);
 
         // Both verifiers must consume exactly the same pre-opening
         // transcript, including every squeeze and full permutation state.
         use dsig_field::duplex::with_duplex_tap;
-        let (native, full) = with_duplex_tap(|| prog.verify_zk(&exec.statement, profile, &proof));
+        let (native, full) = with_duplex_tap(|| prog.verify(&exec.statement, &proof, &SemHidingPolicy::new(profile)));
         native.unwrap();
         let (recorded, prefix) = with_duplex_tap(|| prog.verify_zk_and_record(&exec.statement, profile, &proof));
         let trace = recorded.unwrap();
@@ -8728,7 +8884,7 @@ mod tests {
         let mut extra = proof.clone();
         extra.wide_exec_links.push(proof.exec_link.clone());
         for wrong_shape in [missing, extra] {
-            assert!(matches!(prog.verify_zk(&exec.statement, profile, &wrong_shape),
+            assert!(matches!(prog.verify(&exec.statement, &wrong_shape, &SemHidingPolicy::new(profile)),
                 Err(SemVmError::Rejected { coprocessor, .. }) if coprocessor == "shape"));
             let (bad, tap) = with_duplex_tap(|| prog.verify_zk_and_record(&exec.statement, profile, &wrong_shape));
             assert!(matches!(bad, Err(SemVmError::Rejected { coprocessor, .. }) if coprocessor == "shape"));
@@ -8736,11 +8892,11 @@ mod tests {
         }
 
         // Profile mismatch refused.
-        assert!(prog.verify_zk_with_mode(&exec.statement, BinZkProfile::Standard128, ZkPcsMode::Uniform, &proof).is_err());
+        assert!(prog.verify(&exec.statement, &proof, &SemHidingPolicy::new(BinZkProfile::Standard128)).is_err());
         // Wrong statement refused.
         let mut wrong_stmt = exec.statement.clone();
         wrong_stmt.ret0 ^= 1;
-        assert!(prog.verify_zk_with_mode(&wrong_stmt, profile, ZkPcsMode::Uniform, &proof).is_err());
+        assert!(prog.verify(&wrong_stmt, &proof, &SemHidingPolicy::new(profile)).is_err());
 
         // Tampered proof components refused across coprocessors and opening.
         let changes: [(&str, &dyn Fn(&mut SemVmZkProof)); 6] = [
@@ -8757,7 +8913,7 @@ mod tests {
         for (what, change) in changes {
             let mut bad = proof.clone();
             change(&mut bad);
-            assert!(prog.verify_zk_with_mode(&exec.statement, profile, ZkPcsMode::Uniform, &bad).is_err(), "{what} tamper must be refused");
+            assert!(prog.verify(&exec.statement, &bad, &SemHidingPolicy::new(profile)).is_err(), "{what} tamper must be refused");
         }
 
         // False witness row refused by honest prover (`Masks`).
@@ -8767,35 +8923,35 @@ mod tests {
             words[base + 1] ^= 1 << 5;
         };
         let err = prog
-            .prove_zk_with_shape(&exec, &exec.statement, shape, None, SemZkSchedule::standard(profile, ZkPcsMode::Uniform, false), [0xA2; 32], Some(&flip_entry))
+            .prove_zk_with_shape(&exec, &exec.statement, shape, None, SemZkSchedule::standard(profile, false), [0xA2; 32], Some(&flip_entry))
             .expect_err("false entry row refused");
         assert!(format!("{err:?}").contains("Masks"), "{err:?}");
 
         // Forced `GeneralPosition` restart: attempt 0 aborts on GP, attempt 1 draws fresh uniform words
         // producing a DIFFERENT commitment root at header item #7 and verifies cleanly!
         dsig_slab::zk::set_force_general_position_fails_for_test(1);
-        let restarted = prog.prove_zk_with_mode_with_fixed_seed_for_testing(&exec, profile, ZkPcsMode::Uniform, [0xA1; 32]).unwrap();
+        let restarted = prog.prove(&exec, &SemProveOptions::with_fixed_seed_for_testing(SemHidingPolicy::new(profile), [0xA1; 32])).unwrap();
         assert_ne!(
             restarted.opening.commitment_root(),
             proof.opening.commitment_root(),
             "GP restart draws fresh uniform words -> new root at item #7"
         );
-        prog.verify_zk_with_mode(&exec.statement, profile, ZkPcsMode::Uniform, &restarted).unwrap();
+        prog.verify(&exec.statement, &restarted, &SemHidingPolicy::new(profile)).unwrap();
 
         // 2. Field rows (`fc_butterfly_rows` with 2-part tiled `FieldBlock`) + static reads under `Uniform`!
         let fb_prog = SemVmProgram::from_lean_book_bytes(FC_BUTTERFLY_ROWS_SEMBOOK).unwrap();
         let fb_exec = fb_prog.execute(0, 4, 7, 1 << 20, [0; 4], vec![]).unwrap();
         assert_eq!(fb_exec.statement.outcome, SemOutcome::Ok);
-        let fb_proof = fb_prog.prove_zk_with_mode_with_fixed_seed_for_testing(&fb_exec, profile, ZkPcsMode::Uniform, [0xA3; 32]).unwrap();
+        let fb_proof = fb_prog.prove(&fb_exec, &SemProveOptions::with_fixed_seed_for_testing(SemHidingPolicy::new(profile), [0xA3; 32])).unwrap();
         assert!(!fb_proof.fields.is_empty());
-        fb_prog.verify_zk_with_mode(&fb_exec.statement, profile, ZkPcsMode::Uniform, &fb_proof).unwrap();
+        fb_prog.verify(&fb_exec.statement, &fb_proof, &SemHidingPolicy::new(profile)).unwrap();
 
         // 3. Static reads (`adjacent_link`) under `Uniform`!
         let sr_prog = SemVmProgram::from_lean_book_bytes(STATIC_READS_SEMBOOK).unwrap();
         let sr_exec = sr_prog.execute(0, 5, 0x1234, 1 << 20, [0; 4], vec![]).unwrap();
-        let sr_proof = sr_prog.prove_zk_with_mode_with_fixed_seed_for_testing(&sr_exec, profile, ZkPcsMode::Uniform, [0xA4; 32]).unwrap();
+        let sr_proof = sr_prog.prove(&sr_exec, &SemProveOptions::with_fixed_seed_for_testing(SemHidingPolicy::new(profile), [0xA4; 32])).unwrap();
         assert!(sr_proof.adjacent.is_some());
-        sr_prog.verify_zk_with_mode(&sr_exec.statement, profile, ZkPcsMode::Uniform, &sr_proof).unwrap();
+        sr_prog.verify(&sr_exec.statement, &sr_proof, &SemHidingPolicy::new(profile)).unwrap();
     }
 
     /// End-to-end zero-column `ChannelCo` linear capabilities in `SemVmProgram`:
@@ -8850,37 +9006,37 @@ mod tests {
         let plain_tbl_ch = ch_prog.assemble_plain_table(&exec, false).unwrap();
         assert_eq!(plain_tbl_ch.layout.committed_vars(), plain_tbl_base.layout.committed_vars());
         assert_eq!(
-            ch_prog.zk_layout_with_mode(&exec, ZkPcsMode::Uniform).unwrap().committed_vars(),
-            base_prog.zk_layout_with_mode(&exec, ZkPcsMode::Uniform).unwrap().committed_vars(),
+            ch_prog.zk_layout(&exec).unwrap().committed_vars(),
+            base_prog.zk_layout(&exec).unwrap().committed_vars(),
         );
 
         // 2. Transparent BinPcs roundtrip + wire codec + tamper rejection.
-        let bp = ch_prog.prove_binpcs(&exec, BinTarget::Classical128, [0xC1; 32]).unwrap();
+        let bp = ch_prog.prove(&exec, &SemProveOptions::new(SemBinPcsPolicy::new(BinTarget::Classical128), [0xC1; 32])).unwrap();
         assert_eq!(bp.inner.channels.len(), 1);
-        ch_prog.verify_binpcs(&exec.statement, BinTarget::Classical128, &bp).unwrap();
+        ch_prog.verify(&exec.statement, &bp, &SemBinPcsPolicy::new(BinTarget::Classical128)).unwrap();
         let bp_bytes = bp.to_bytes();
         let bp_dec = SemVmBinPcsProof::from_bytes(&bp_bytes).expect("binpcs channel proof decodes");
         assert_eq!(bp_dec, bp);
-        ch_prog.verify_binpcs(&exec.statement, BinTarget::Classical128, &bp_dec).unwrap();
+        ch_prog.verify(&exec.statement, &bp_dec, &SemBinPcsPolicy::new(BinTarget::Classical128)).unwrap();
 
         // Tampered channel proof rejected in transparent mode.
         let mut bad_bp = bp.clone();
         bad_bp.inner.channels[0].emit[0].port_prod ^= BinExt::ONE;
-        assert!(ch_prog.verify_binpcs(&exec.statement, BinTarget::Classical128, &bad_bp).is_err());
+        assert!(ch_prog.verify(&exec.statement, &bad_bp, &SemBinPcsPolicy::new(BinTarget::Classical128)).is_err());
 
         // 3. Hiding ZkPcsMode::Uniform roundtrip + wire codec + tamper rejection.
         let profile = BinZkProfile::Everyday80;
-        let zp = ch_prog.prove_zk_with_mode_with_fixed_seed_for_testing(&exec, profile, ZkPcsMode::Uniform, [0xC2; 32]).unwrap();
+        let zp = ch_prog.prove(&exec, &SemProveOptions::with_fixed_seed_for_testing(SemHidingPolicy::new(profile), [0xC2; 32])).unwrap();
         assert_eq!(zp.channels.len(), 1);
-        ch_prog.verify_zk_with_mode(&exec.statement, profile, ZkPcsMode::Uniform, &zp).unwrap();
+        ch_prog.verify(&exec.statement, &zp, &SemHidingPolicy::new(profile)).unwrap();
         let zp_bytes = zp.to_bytes();
         let zp_dec = SemVmZkProof::from_bytes(&zp_bytes).expect("zk channel proof decodes");
         assert_eq!(zp_dec, zp);
-        ch_prog.verify_zk_with_mode(&exec.statement, profile, ZkPcsMode::Uniform, &zp_dec).unwrap();
+        ch_prog.verify(&exec.statement, &zp_dec, &SemHidingPolicy::new(profile)).unwrap();
 
         let mut bad_zp = zp.clone();
         bad_zp.channels[0].tamper_for_test(|inn, _, _, _| inn.emit[0].port_prod ^= BinExt::ONE);
-        assert!(ch_prog.verify_zk_with_mode(&exec.statement, profile, ZkPcsMode::Uniform, &bad_zp).is_err());
+        assert!(ch_prog.verify(&exec.statement, &bad_zp, &SemHidingPolicy::new(profile)).is_err());
 
         // 4. Unbalanced double-emit channel (`5` active emits vs `1` recv) rejected in BOTH modes!
         let mut dbl_emit = emit_ports.clone();
@@ -8893,18 +9049,18 @@ mod tests {
                 recv: recv_ports,
             })
             .unwrap();
-        let unbal_bp = bad_ch_prog.prove_binpcs(&exec, BinTarget::Classical128, [0xC3; 32]).unwrap();
+        let unbal_bp = bad_ch_prog.prove(&exec, &SemProveOptions::new(SemBinPcsPolicy::new(BinTarget::Classical128), [0xC3; 32])).unwrap();
         assert!(
-            bad_ch_prog.verify_binpcs(&exec.statement, BinTarget::Classical128, &unbal_bp).is_err(),
+            bad_ch_prog.verify(&exec.statement, &unbal_bp, &SemBinPcsPolicy::new(BinTarget::Classical128)).is_err(),
             "unbalanced double-emit channel must be rejected in transparent mode"
         );
         let unbal_zk_err = bad_ch_prog
-            .prove_zk_with_mode_with_fixed_seed_for_testing(&exec, profile, ZkPcsMode::Uniform, [0xC4; 32])
+            .prove(&exec, &SemProveOptions::with_fixed_seed_for_testing(SemHidingPolicy::new(profile), [0xC4; 32]))
             .expect_err("unbalanced double-emit channel must be refused under Uniform ZK");
         assert!(format!("{unbal_zk_err:?}").contains("Masks"), "{unbal_zk_err:?}");
 
         // 5. Empty-channel program stays wire-compatible (no trailing channel bytes).
-        let base_bp = base_prog.prove_binpcs(&exec, BinTarget::Classical128, [0xC5; 32]).unwrap();
+        let base_bp = base_prog.prove(&exec, &SemProveOptions::new(SemBinPcsPolicy::new(BinTarget::Classical128), [0xC5; 32])).unwrap();
         assert!(base_bp.inner.channels.is_empty());
         assert_eq!(SemVmBinPcsProof::from_bytes(&base_bp.to_bytes()).unwrap(), base_bp);
     }

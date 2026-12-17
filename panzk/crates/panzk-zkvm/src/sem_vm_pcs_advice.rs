@@ -394,7 +394,7 @@ fn kat_of(
 }
 
 /// The `sem_vm` proof of `recursive_tree` depth `depth`, and the `BinPcs` opening inside it under
-/// `encoding` with its aligned 25-word `DuplexState` (`SemVmProgram::binpcs_opening_input_with_encoding`).
+/// `encoding` with its aligned 25-word `DuplexState` (`SemVmProgram::binpcs_opening_input`).
 fn dwords(d: &BinDigest) -> [u64; 6] {
     core::array::from_fn(|i| u64::from_le_bytes(d[8 * i..8 * i + 8].try_into().unwrap()))
 }

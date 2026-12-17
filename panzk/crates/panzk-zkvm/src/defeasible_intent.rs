@@ -19,10 +19,10 @@ use dreggference_wire::pool5::{
 use dreggference_wire::pool_spend::{QuadStep, quad_node_hash};
 use dsig_binfield::{BinDigest, BinZkProfile};
 use dsig_field::keccak::turboshake256;
-use dsig_slab::zk::ZkPcsMode;
 
 use crate::sem_vm::{
     SemExecution, SemOutcome, SemVmError, SemVmProgram, SemVmStatement, SemVmZkProof,
+    SemHidingPolicy, SemProveOptions,
 };
 
 /// Lean-emitted `SVB6` bytes of `PanZk.Bushel.DefeasibleReasonsAndIntention.defeasiblePolicyBook`.
@@ -410,7 +410,7 @@ pub fn prove_defeasible_policy(
         return Err(DefeasibleIntentError::BusCommitMismatch);
     }
 
-    let proof = prog.prove_zk_with_mode(&exec, profile, ZkPcsMode::Uniform, seed)?;
+    let proof = prog.prove(&exec, &SemProveOptions::new(SemHidingPolicy::new(profile), seed))?;
     Ok(DefeasiblePolicyCert {
         profile,
         book_digest: *prog.book_digest(),
@@ -440,12 +440,7 @@ pub fn verify_defeasible_policy(cert: &DefeasiblePolicyCert) -> Result<(), Defea
     if cert.statement.settled_root != cert.bus_commit {
         return Err(DefeasibleIntentError::BusCommitMismatch);
     }
-    prog.verify_zk_with_mode(
-        &cert.statement,
-        cert.profile,
-        ZkPcsMode::Uniform,
-        &cert.proof,
-    )?;
+    prog.verify(&cert.statement, &cert.proof, &SemHidingPolicy::new(cert.profile))?;
     Ok(())
 }
 
