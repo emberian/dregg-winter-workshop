@@ -35,6 +35,31 @@ open Dsig.Compiler.SlabCircuit Dsig.Compiler.SlabGadgets Dsig.Compiler.SlabDsl
 open PanZk.Zkvm.Word256
 set_option autoImplicit false
 
+/-! ## The spec of a path -/
+
+/-- The outputs of a branch-free path: each write's key and value, then the leaf's data words. -/
+def outsOf (t : Tree) : List Expr :=
+  (t.writes.flatMap fun (k, v) => [k, v]) ++ ((t.leaf.map (·.2.1.toList)).getD [])
+
+/-- The circuit spec of a path with conditions `cs` and branch-free tree `t`. -/
+def specOf (cs : List (Expr × Bool)) (t : Tree) : PathSpec :=
+  let outs := outsOf t
+  { plan := (cs.map Prod.fst ++ outs).foldl (fun p e => e.plan p) {}, conds := cs, outs := outs }
+
+/-- The path of `t` along the branch directions `ds`. -/
+def pathOf (t : Tree) (ds : List Bool) : List (Expr × Bool) × Tree := (t.walk ds).getD ([], .invalid)
+
+def specAt (t : Tree) (ds : List Bool) : PathSpec := specOf (pathOf t ds).1 (pathOf t ds).2
+
+theorem walk_pathOf {t : Tree} {ds : List Bool} (h : (t.walk ds).isSome = true) :
+    t.walk ds = some (pathOf t ds) := by
+  unfold pathOf
+  obtain ⟨p, hp⟩ := Option.isSome_iff_exists.mp h
+  rw [hp]; rfl
+
+deriving instance DecidableEq for Plan
+deriving instance DecidableEq for PathSpec
+
 /-- Little-endian limbs as a natural. -/
 def natLE : List (BitVec 64) → Nat
   | [] => 0
