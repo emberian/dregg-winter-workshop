@@ -7,15 +7,12 @@ They use identical PCS parameters but different hidden runs and statements.
 Use the two sponge choices for the same payment as a negative test for a
 registry keyed only by the book digest.
 
-[Run the census](guest-portfolio.py) from the repository root. It links
-[the fixture driver](guest-portfolio.rs) against an existing full debug
-build, printing the selected library filenames to stderr. It does no Cargo
-build. Pin a library with `--lib 48c0d544fb4189b9` to use the local build
-measured below when available, or select another target with `--build`.
+Run [the census](../../panzk/crates/panzk-zkvm/examples/guest_portfolio.rs)
+from the repository root.
 
 ```sh
-D=$(mktemp -d)
-python3 docs/notes/guest-portfolio.py --save "$D/leaves" > "$D/census.tsv"
+D=$(mktemp -d); mkdir "$D/leaves"
+cargo run --locked -p panzk-zkvm --example guest_portfolio -- "$D/leaves" > "$D/census.tsv"
 awk -F '\t' '$1=="plan" {print $3, $4}' "$D/census.tsv" | sort -un
 ```
 

@@ -1,5 +1,7 @@
-//! Standalone application census. Link against an existing full PanZK build.
-//! All inputs are public fixtures. Run from the repository root.
+//! Application census over public fixtures; see docs/notes/guest-portfolio.md.
+//! `cargo run --locked -p panzk-zkvm --example guest_portfolio -- [DIR]` prints
+//! the census as TSV. With an existing empty DIR it also saves each case's
+//! proof, book and statement there.
 use HashSpongeKind::{Keccak256, TurboShake12};
 use dsig_binfield::{BinTarget, BinZkProfile};
 use dsig_slab::zk::resolve_uniform_plan;
@@ -35,7 +37,7 @@ fn measure(name: &str, p: &SemVmProgram, e: SemExecution) {
             "carry32" => LAZY_MERKLE_CARRIED_SEMBOOK,
             "chacha1KiB" => CHACHA20_BLOCK_SEMBOOK,
             _ if name.starts_with("pay") => {
-                include_bytes!("../../panzk/crates/panzk-zkvm/tests/sem_payment/payment.sembook")
+                include_bytes!("../tests/sem_payment/payment.sembook")
             }
             _ => unreachable!(),
         };
@@ -117,7 +119,7 @@ fn join(h: HashSpongeKind, a: Digest, b: Digest) -> Digest {
 }
 
 fn payment() {
-    let raw = include_bytes!("../../panzk/crates/panzk-zkvm/tests/sem_payment/payment.sembook");
+    let raw = include_bytes!("../tests/sem_payment/payment.sembook");
     for h in [Keccak256, TurboShake12] {
         let p = SemVmProgram::from_lean_book_bytes(raw)
             .unwrap()
