@@ -764,6 +764,22 @@ dreggference/web/public/*.wasm
 /panzk/crates/panzk-zkvm/descriptors/eth_light/mainnet-periods-1934-1939.6.bls
 /panzk/crates/panzk-zkvm/descriptors/eth_light/mainnet.1.bls
 /panzk/crates/panzk-zkvm/descriptors/eth_light/mainnet.2.bls
+/panzk/crates/panzk-zkvm/descriptors/eth_light/mainnet-periods-1934-1939.1.keys.wit
+/panzk/crates/panzk-zkvm/descriptors/eth_light/mainnet-periods-1934-1939.1.pairing.wit
+/panzk/crates/panzk-zkvm/descriptors/eth_light/mainnet-periods-1934-1939.2.keys.wit
+/panzk/crates/panzk-zkvm/descriptors/eth_light/mainnet-periods-1934-1939.2.pairing.wit
+/panzk/crates/panzk-zkvm/descriptors/eth_light/mainnet-periods-1934-1939.3.keys.wit
+/panzk/crates/panzk-zkvm/descriptors/eth_light/mainnet-periods-1934-1939.3.pairing.wit
+/panzk/crates/panzk-zkvm/descriptors/eth_light/mainnet-periods-1934-1939.4.keys.wit
+/panzk/crates/panzk-zkvm/descriptors/eth_light/mainnet-periods-1934-1939.4.pairing.wit
+/panzk/crates/panzk-zkvm/descriptors/eth_light/mainnet-periods-1934-1939.5.keys.wit
+/panzk/crates/panzk-zkvm/descriptors/eth_light/mainnet-periods-1934-1939.5.pairing.wit
+/panzk/crates/panzk-zkvm/descriptors/eth_light/mainnet-periods-1934-1939.6.keys.wit
+/panzk/crates/panzk-zkvm/descriptors/eth_light/mainnet-periods-1934-1939.6.pairing.wit
+/panzk/crates/panzk-zkvm/descriptors/eth_light/mainnet.1.keys.wit
+/panzk/crates/panzk-zkvm/descriptors/eth_light/mainnet.1.pairing.wit
+/panzk/crates/panzk-zkvm/descriptors/eth_light/mainnet.2.keys.wit
+/panzk/crates/panzk-zkvm/descriptors/eth_light/mainnet.2.pairing.wit
 
 # emit-all (late): written by scripts/emit-all, listed in scripts/artifacts.tsv
 /dsig-v2/crates/dsig-sheetpan/descriptors/blocks.spg

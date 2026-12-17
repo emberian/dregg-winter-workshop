@@ -35,6 +35,10 @@ qsag-cred = { path = "../../../qsag/crates/qsag-cred", features = ["cap-fold"], 
 getrandom = { workspace = true, features = ["custom"] }
 
 [dev-dependencies]
+# The light client's updates with their BLS aggregates proved (eth_light_bls): the sidecar prover
+# and blst's hash to G2 for the receiver's own H.
+dsig-sidecar = { workspace = true }
+blst = "0.3.17"
 # The Accounts Lattice Hash computed independently of the Lean rows (cycle_spl_transfer).
 blake3 = { workspace = true }
 # Test-only tamper hook on `dsig_slab::hidden::HiddenProof` for verifier refusal tests.
