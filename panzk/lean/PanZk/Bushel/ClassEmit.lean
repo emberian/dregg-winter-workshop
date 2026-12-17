@@ -1,0 +1,65 @@
+import PanZk.Bushel.EscrowCell
+import PanZk.Bushel.VoiceCell
+import PanZk.Bushel.CapCell
+
+/-! Write the classes of the kit as the cycle registers them. For each class
+`<name>_step.wprog` is its circuit (`Kit.Class.circuit`, as `WPRG` v1) and
+`<name>_step.ports` its ports (`Kit.Class.ports`, as `WPRT` v1): the escrow
+(`Escrow.cls`), the voice (`Voice.cls`) and the capability (`Cap.cls`). The
+bytes are written only when they decode to a circuit of the same counters.
+Run from panzk/lean: `lake exe panzk-class-emit ../crates/panzk-zkvm/artifacts`
+(`scripts/emit-all`, job `panzk/class-steps`). `panzk-zkvm` registers each
+with `cell::Class::kit`.
+
+`lake exe panzk-class-emit sizes` prints what each part of each class costs
+in and-rows. A compiled operation reads and writes its cells at fixed
+addresses (`PanZk.Compile.FoldKnown`): loading a cell is a copy from its
+port into its field slot and storing it a copy back. Most of a class's rows
+are the branches of its operation tree: the word circuit of a branch
+multiplexes every port of the environment, the cells and field slots
+included, so rows grow with cells times guards. The escrow's fifty-five
+cells and eleven operations are 22,322 rows (495 to load and refuse, 22,199
+with every guard), against 1,641 for the tab step's twelve cells
+(`panzk-cycle-tab-emit sizes`). -/
+
+open PanZk.Bushel PanZk.Bushel.Kit PanZk.Zkvm.WordCompile
+
+variable {C S R Y : Type}
+
+/-- The and-row count of the circuit of `arms` over the cells of `cl`. -/
+def rowsOf (cl : Kit.Class C S R Y) (arms : List (PArm Y)) : Nat :=
+  (progCircuit cl.K.sg (padProg .small (dispatch cl.K arms))).andRows.length
+
+/-- What each part of a class costs in rows. -/
+def sizes (name : String) (cl : Kit.Class C S R Y) : IO Unit := do
+  IO.println s!"{name}: no arm (load, reject): {rowsOf cl []}"
+  for a in cl.parms do
+    IO.println s!"{name}: arm {a.tag} alone: {rowsOf cl [a]} ({a.gs.length} guards)"
+  IO.println s!"{name}: every arm, guards only: {rowsOf cl (cl.parms.map fun a => { a with body := .skip })}"
+  IO.println s!"{name}: every arm: {rowsOf cl cl.parms}"
+
+/-- Write `<name>_step.wprog` and `<name>_step.ports` for a class. -/
+def emit (dir name : String) (cl : Kit.Class C S R Y) : IO Unit := do
+  let c := cl.circuit
+  IO.println s!"{name} step: {c.numWords} words, {c.andRows.length} and rows, {c.mulRows.length} mul rows, output offset {c.outputOffset}"
+  let bytes := encodeWordCircuitWprg c
+  match decodeWordCircuitWprg bytes with
+  | .ok d =>
+    if d.numWords != c.numWords || d.andRows.length != c.andRows.length ||
+        d.mulRows.length != c.mulRows.length || d.outputOffset != c.outputOffset then
+      throw (IO.userError s!"{name}_step.wprog does not decode to the circuit")
+  | .error _ => throw (IO.userError s!"{name}_step.wprog does not decode")
+  IO.FS.writeBinFile s!"{dir}/{name}_step.wprog" bytes
+  IO.FS.writeBinFile s!"{dir}/{name}_step.ports" (PanZk.Zkvm.CycleTab.encodePorts cl.ports)
+  IO.println s!"wrote {bytes.size} bytes"
+
+def main (args : List String) : IO Unit := do
+  if args == ["sizes"] then
+    sizes "escrow" PanZk.Bushel.Escrow.cls
+    sizes "voice" PanZk.Bushel.Voice.cls
+    sizes "cap" PanZk.Bushel.Cap.cls
+    return
+  let [dir] := args | throw (IO.userError "expected the artifacts directory")
+  emit dir "escrow" PanZk.Bushel.Escrow.cls
+  emit dir "voice" PanZk.Bushel.Voice.cls
+  emit dir "cap" PanZk.Bushel.Cap.cls

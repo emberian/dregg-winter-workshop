@@ -40,7 +40,7 @@
 use crate::bushel_host::{AuthCtx, TabState, Target};
 use crate::word_ivc::cycle::{StepProgram, class_step, tab_step};
 use crate::word_ivc::{Tip, WordIvcError};
-use dsig_field::keccak::digest50_framed;
+use dsig_field::keccak::{Digest, digest50_framed, digest50_to_words};
 use dsig_sheetpan::StepError;
 use dsig_sheetpan::transition::prefix::Cycle;
 
@@ -98,6 +98,18 @@ impl Class {
     /// writes them).
     pub fn from_lean(wprg: &[u8], ports: &[u8], genesis: Vec<u64>) -> Result<Self, CellError> {
         Self::register(class_step(wprg, ports).map_err(CellError::Program)?, genesis)
+    }
+
+    /// Register a class written with the Lean class kit
+    /// (`PanZk.Bushel.Kit.Class`): its compiled bytes under its cell ports,
+    /// at the start of all zero words. One registration serves every cell
+    /// of the class: a cell is vacant until its opening call names it, and
+    /// the Lean theorems about a class's receipts are stated at this start
+    /// (`Voice.receipt_latch`, `Cap.receipt_lineage`).
+    pub fn kit(wprg: &[u8], ports: &[u8]) -> Result<Self, CellError> {
+        let step = class_step(wprg, ports).map_err(CellError::Program)?;
+        let vacant = vec![0; step.program().state_words()];
+        Self::register(step, vacant)
     }
 
     /// The tab escrow opened at `opened` (`PanZk.Bushel.Examples.tabStepProg`,
@@ -238,6 +250,56 @@ impl Cell {
             ctx.slice_end(),
             ctx.verified_era(),
         ]);
+        let (next, turn, _) = class.apply(&self.live, &args)?;
+        self.live = next;
+        self.pending.push(args);
+        Ok(turn)
+    }
+
+    /// Make operation `tag` of a kit class ([`Class::kit`]) with `operands`
+    /// under the verified context `ctx`, as the call signed at the cell's
+    /// sequence number `seq` whose digest is `signed`. The words are the
+    /// layout every kit class reads: the tag, the caller, the principal the
+    /// operation is done for, the first unit and the end of the grant's
+    /// slice, the verified era, `seq`, the second signer `co` (zero for
+    /// none), then the operands, zero filled. The turn also publishes
+    /// `signed` as seven words no program reads, so a receiver that holds
+    /// the turns finds the signed call of each. A call the class refuses is
+    /// a step too, and its [`Turn`] carries the reason.
+    #[allow(clippy::too_many_arguments)]
+    pub fn turn(
+        &mut self,
+        class: &Class,
+        ctx: &AuthCtx,
+        tag: u32,
+        seq: u64,
+        co: u64,
+        operands: &[u64],
+        signed: &Digest,
+    ) -> Result<Turn, CellError> {
+        const CONTEXT: usize = 8;
+        const HEADER: usize = 7;
+        if ctx.target() != self.target {
+            return Err(CellError::WrongTarget);
+        }
+        let room = class.args.checked_sub(CONTEXT + HEADER).ok_or(CellError::Shape)?;
+        if operands.len() > room {
+            return Err(CellError::Shape);
+        }
+        let mut args = Vec::with_capacity(class.args);
+        args.extend([
+            u64::from(tag),
+            ctx.caller(),
+            ctx.acts_for(tag),
+            ctx.grant().offset,
+            ctx.slice_end(),
+            ctx.verified_era(),
+            seq,
+            co,
+        ]);
+        args.extend_from_slice(operands);
+        args.resize(CONTEXT + room, 0);
+        args.extend(digest50_to_words(signed));
         let (next, turn, _) = class.apply(&self.live, &args)?;
         self.live = next;
         self.pending.push(args);

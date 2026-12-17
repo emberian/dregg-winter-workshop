@@ -185,11 +185,11 @@ root = "PanZk.ZkTls.HttpHeaderValueEmit"
 name = "panzk-cycle-tab-emit"
 root = "PanZk.Zkvm.CycleTabEmit"
 
-# escrow_step.wprog and escrow_step.ports, the escrow class (PanZk.Bushel.EscrowCell):
-# `lake exe panzk-escrow-emit ../crates/panzk-zkvm/artifacts`.
+# <name>_step.wprog and <name>_step.ports for every class of the kit (PanZk.Bushel.Kit.Class):
+# the escrow, the voice and the capability. `lake exe panzk-class-emit ../crates/panzk-zkvm/artifacts`.
 [[lean_exe]]
-name = "panzk-escrow-emit"
-root = "PanZk.Bushel.EscrowEmit"
+name = "panzk-class-emit"
+root = "PanZk.Bushel.ClassEmit"
 
 # tool_journal.wprog and tool_journal.ports, an agent's journal of tool calls as a cell class
 # (PanZk.ToolCall.JournalCell): `lake exe panzk-tool-journal-emit ../crates/panzk-zkvm/artifacts`.
