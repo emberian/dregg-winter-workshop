@@ -256,6 +256,81 @@ theorem masked_twist (h2 : Char2 R) (s q : R) (j : Nat) :
 
 end Twist
 
+/-! ## Rows wider than the order: the exponent modulo the order, completed by a second modulus
+
+A product of two 256-bit words against `q * p + r` does not fit below the order `M = 2^320 - 1`,
+so its tree roots agree exactly when the two sides agree modulo `M` (`exponent_eq_iff_mod`).
+Both sides are below `M * N` for `N = 2^200`, which is coprime to `M`, so agreement modulo `N`
+as well makes them equal (`eq_of_mod_eq_of_coprime`, `wide_row_exact`). Modulo `2^200` the two
+sides depend on the low 200 bits of the operands only, and those partial products do fit below
+the order, so that congruence is a relation of the first kind, with a quotient word. This is
+the relation of a multiplication modulo `2^255 - 19` that needs no carry rows: the words of
+`q`, `r` and the quotient are its only advice. It is stated here; no coprocessor row runs it
+yet. -/
+
+section Wide
+
+variable [LawfulIntegralDomain R]
+
+/-- With no bound on the exponents, two powers of an element of order `M` are equal exactly when
+the exponents are congruent modulo `M`. -/
+theorem exponent_eq_iff_mod {g : R} {M : Nat} (h : HasOrder g M) (hM : 0 < M) (u v : Nat) :
+    npow g u = npow g v ↔ u % M = v % M := by
+  have hgM : npow g M = one := (h M).2 (Nat.dvd_refl M)
+  have red : ∀ w, npow g w = npow g (w % M) := fun w => by
+    have hw : npow g w = npow g (w % M + M * (w / M)) := by rw [Nat.mod_add_div]
+    rw [hw, npow_add, ← npow_npow, hgM, npow_one, mul_one]
+  constructor
+  · intro he
+    rw [red u, red v] at he
+    exact npow_inj_of_lt h (Nat.mod_lt u hM) (Nat.mod_lt v hM) he
+  · intro he
+    rw [red u, red v, he]
+
+end Wide
+
+/-- Two numbers below `M * N` that agree modulo coprime `M` and `N` are equal. -/
+theorem eq_of_mod_eq_of_coprime {M N u v : Nat} (hc : Nat.Coprime M N) (hu : u < M * N)
+    (hv : v < M * N) (hM : u % M = v % M) (hN : u % N = v % N) : u = v := by
+  have key : ∀ {x y : Nat}, y ≤ x → x < M * N → x % M = y % M → x % N = y % N → x = y := by
+    intro x y hle hx h1 h2
+    have d1 : M ∣ x - y := Nat.dvd_of_mod_eq_zero (Nat.sub_mod_eq_zero_of_mod_eq h1)
+    have d2 : N ∣ x - y := Nat.dvd_of_mod_eq_zero (Nat.sub_mod_eq_zero_of_mod_eq h2)
+    have d : M * N ∣ x - y := Nat.Coprime.mul_dvd_of_dvd_of_dvd hc d1 d2
+    have : x - y = 0 := Nat.eq_zero_of_dvd_of_lt d (by omega)
+    omega
+  rcases Nat.le_total v u with hle | hle
+  · exact key hle hu hM hN
+  · exact (key hle hv hM.symm hN.symm).symm
+
+/-- **The wide row.** If the tree roots of `a * b` and of `c` agree and the two numbers agree
+modulo `N`, coprime to the order, then they are equal as soon as both are below `M * N`.
+Hypotheses: `h` by the generator's order certificate; `hc` by `coprime_order_two_pow` for the
+power of two the row uses; the bounds by the row's bit widths; `hroot` by the row's tree
+argument; `hlow` by the row's relation on the low bits. -/
+theorem wide_row_exact {R : Type} [LawfulIntegralDomain R] {g : R} {M N : Nat} (h : HasOrder g M)
+    (hM : 0 < M) (hc : Nat.Coprime M N) {a b c : Nat} (hab : a * b < M * N) (hcb : c < M * N)
+    (hroot : npow (npow g a) b = npow g c) (hlow : (a * b) % N = c % N) : a * b = c := by
+  rw [npow_npow] at hroot
+  exact eq_of_mod_eq_of_coprime hc hab hcb ((exponent_eq_iff_mod h hM _ _).1 hroot) hlow
+
+set_option exponentiation.threshold 1024 in
+/-- The order `2^320 - 1` is coprime to `2^200`. -/
+theorem coprime_order_two_pow : Nat.Coprime (2 ^ 320 - 1) (2 ^ 200) := by decide +kernel
+
+set_option exponentiation.threshold 1024 in
+/-- The two sides of `a * b = q * p + r` for four-word `a`, `b`, a `q` of 258 bits and a
+four-word `r`, with `p = 2^255 - 19`, are below `(2^320 - 1) * 2^200`. -/
+theorem p25519_sides_lt {a b q r : Nat} (ha : a < 2 ^ 256) (hb : b < 2 ^ 256) (hq : q < 2 ^ 258)
+    (hr : r < 2 ^ 256) :
+    a * b < (2 ^ 320 - 1) * 2 ^ 200 ∧ q * (2 ^ 255 - 19) + r < (2 ^ 320 - 1) * 2 ^ 200 := by
+  have h1 : a * b < 2 ^ 256 * 2 ^ 256 := Nat.mul_lt_mul'' ha hb
+  have h2 : q * (2 ^ 255 - 19) ≤ 2 ^ 258 * (2 ^ 255 - 19) := Nat.mul_le_mul_right _ (Nat.le_of_lt hq)
+  have e1 : (2 : Nat) ^ 256 * 2 ^ 256 ≤ (2 ^ 320 - 1) * 2 ^ 200 := by decide +kernel
+  have e2 : (2 : Nat) ^ 258 * (2 ^ 255 - 19) + 2 ^ 256 ≤ (2 ^ 320 - 1) * 2 ^ 200 := by decide +kernel
+  exact ⟨Nat.lt_of_lt_of_le h1 e1,
+    Nat.lt_of_lt_of_le (Nat.add_lt_add_of_le_of_lt h2 hr) e2⟩
+
 /-! ## The error numerator -/
 
 /-- Challenges of one product-tree GKR of depth `k` over `n` row variables, weighted by degree:
