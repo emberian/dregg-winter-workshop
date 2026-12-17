@@ -319,7 +319,7 @@ impl Tape<'_> {
         put(self.w, id, v);
         v
     }
-    pub(super) fn rounds(&mut self, msgs: &[Vec<E>], slot: fn(usize) -> usize) -> Vec<E> {
+    pub(super) fn rounds(&mut self, msgs: &[Vec<E>], slot: impl Fn(usize) -> usize) -> Vec<E> {
         msgs.iter()
             .enumerate()
             .map(|(i, msg)| {
