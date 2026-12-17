@@ -1,15 +1,21 @@
 # Does a rejected retry mean I lost?
 
 Give the calendar author, the wallet author and a fresh operator three
-minutes apart. Run [predict.py](predict.py) without arguments first. Each
+minutes apart. Give each the questions below first. Each
 person writes down what they expect to see, the smallest record that would
 change their answer and which participant actually has it. Include
 “unknown” among the possible outcomes. Save the answers before comparing.
 
-```sh
-python3 -B docs/notes/node-design/predict.py
-python3 -B docs/notes/node-design/predict.py reveal
-```
+> Two subscribers A and B compete for one public calendar slot. The
+> proposal records its winner in the slot and in reply 7. A loses contact
+> before learning who won. The calendar later clears the slot. The same
+> worker completed 24 verified projections on an independent lease, has one
+> durable voucher, disconnected, and saw no settlement reply.
+>
+> 1. Can A infer who won from an immediate exact retry? After clearing?
+> 2. Can the live revision, digest and bytes distinguish the winners?
+> 3. Which additional record lets A answer? What must A trust?
+> 4. If A won, can the worker infer whether another debit is required?
 
 ## Why two correct implementations can confuse a user
 

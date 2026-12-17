@@ -46,9 +46,8 @@ fresh observations requires explicit issuer support.
 
 ## Separating test
 
-Run `python3 -B docs/notes/node-design/futures.py`. The [small model](futures.py)
-finds the witness, drops the first reply after commit, reopens SQLite
-from a sibling branch, then retries the original choice in both worlds
+A small model found the witness, dropped the first reply after commit,
+reopened SQLite from a sibling branch, then retried the original choice in both worlds
 and both orders. Predict the same sibling refusal in every case. This
 models a trusted issuer holding one ticket. Authentication, independent
 rollback protection, timing leakage and real host integration remain open.
