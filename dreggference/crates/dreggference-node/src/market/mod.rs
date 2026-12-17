@@ -9,6 +9,7 @@ mod rpc;
 mod rpc_bids;
 mod rpc_client;
 mod rpc_start;
+mod notice;
 
 use dreggference_node::paid_service::compact::tree as compact_tree;
 mod operator_claim;
@@ -307,6 +308,7 @@ pub(crate) fn run_args(mut args: Vec<String>) -> Result<()> {
             "--collect"
                 | "--balance"
                 | "--recover-balance"
+                | "--export-notice"
                 | "--retained-balance"
                 | "--recover-retained-balance"
                 | "--timeout"

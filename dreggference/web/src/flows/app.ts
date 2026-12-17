@@ -1,5 +1,6 @@
 // Portable edition. Only the local tools and reference terms run here.
 // Online wallet, explorer and lab links always open the hosted application.
+import { mountNotice } from "../notice";
 import { mountProtocol } from "../protocol";
 import { mountNetwork } from "./network";
 import { mountService } from "./service";
@@ -12,15 +13,16 @@ const views = {
 let dispose: (() => void) | undefined;
 function route() {
   const hash = location.hash.slice(1);
-  const page = hash === "buy" || hash === "network" ? hash : "protocol";
+  const page = hash === "activity/receipts" ? "network" : hash === "buy" || hash === "network" ? hash : "protocol";
   dispose?.();
   dispose = undefined;
   for (const [id, root] of Object.entries(views)) root.hidden = id !== page;
   for (const a of document.querySelectorAll<HTMLAnchorElement>(".df-nav a")) {
-    if (a.hash === "#" + page) a.setAttribute("aria-current", "page");
+    if (a.hash === "#" + (hash === "activity/receipts" ? hash : page)) a.setAttribute("aria-current", "page");
     else a.removeAttribute("aria-current");
   }
-  if (page === "buy") dispose = mountService(views.buy);
+  if (hash === "activity/receipts") dispose = mountNotice(views.network);
+  else if (page === "buy") dispose = mountService(views.buy);
   else if (page === "network") mountNetwork(views.network);
   else {
     // Older portable links used #payments/group-16 etc.

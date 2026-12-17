@@ -50,6 +50,7 @@ pub mod datalog;
 pub mod descriptors;
 pub mod json;
 pub mod net;
+pub mod notice;
 pub mod policy;
 pub mod receipt;
 pub mod scenario;

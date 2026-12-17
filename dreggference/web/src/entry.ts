@@ -221,6 +221,11 @@ async function route() {
         break;
       }
       case "pool": {
+        if (tab === "activity" && id === "receipts") {
+          const { mountNotice } = await import("./notice");
+          if (token === generation) release = mountNotice(root);
+          break;
+        }
         if (eth) {
           const { mountEthActivity } = await import("./ethereum-activity");
           if (token === generation) release = mountEthActivity(root, reference);

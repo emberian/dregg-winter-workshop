@@ -143,6 +143,32 @@ fn checked_purchase_reaches_the_observer() {
         (bill["charge"].as_str().unwrap().to_owned(), amount)
     };
     let original = inspect();
+    if env::var("DREGG_INFERENCE_PROFILE").as_deref() == Ok("signed-replay") {
+        let directory = Scratch(env::temp_dir().join(format!(
+            "dregg-notice-{:032x}",
+            u128::from_le_bytes(draw_os_bytes().unwrap())
+        )));
+        fs::create_dir(&directory.0).unwrap();
+        let path = directory.0.join("charge.notice");
+        let issued = command("export-notice")
+            .args(&args)
+            .arg(&path)
+            .output()
+            .unwrap();
+        assert!(issued.status.success(), "could not export a settled charge");
+        let record: serde_json::Value = serde_json::from_slice(&issued.stdout).unwrap();
+        let bytes = fs::read(path).unwrap();
+        let digest = dsig_calltree::calltree::hex(&sha256(&[&bytes]));
+        assert_eq!(digest, record["sha256"].as_str().unwrap().as_bytes());
+        let checked = dsig_calltree::notice::verify(&bytes).unwrap();
+        assert_eq!(checked.action.kind, dsig_calltree::ActionKind::Webhook);
+        assert_eq!(checked.action.amount, original.1);
+        assert_eq!(checked.action.charge, original.0.as_bytes());
+        eprintln!(
+            "Verified the native buyer export ({} B) against the original withdrawal",
+            bytes.len()
+        );
+    }
     eprintln!(
         "D12 confirmed {ticks} ticks, {} paid; opening an observation only",
         original.1

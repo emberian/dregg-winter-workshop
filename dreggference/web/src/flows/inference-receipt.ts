@@ -147,6 +147,10 @@ export function mountInferenceReceipt(root: HTMLElement): void {
     if (current === revision) show(value, "Local summary");
   };
   show(publishedInference, "Recorded run");
+  const check = document.createElement("a");
+  check.href = "#activity/receipts";
+  check.textContent = "Check a receipt from the native market";
+  root.append(check);
   const panel = document.createElement("section");
   root.append(panel);
   mountLocalClaim(panel);
