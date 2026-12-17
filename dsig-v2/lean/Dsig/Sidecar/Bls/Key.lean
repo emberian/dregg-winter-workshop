@@ -22,10 +22,11 @@ copy takes one 48-byte ZCash-compressed key and establishes:
   doublings and 132 chord additions with committed slopes and inverse witnesses
   (`tangent_eq`, `chord_eq`), and the last addition `[r - 1] P + P` with equal `x` and opposite
   `y` (`cancel_eq`);
-* the running sum `(f, X, Y)`, read as `rep f X Y = (if f = 1 then O else (X, Y))`: its value out
-  is its value in plus `P`, in all four cases of `Pt.add` (the sum in is `O`; chord; tangent when
-  the sum in is `P`; `O` when it is `-P`), chosen by committed one-hot case bits (the sum's own
-  flags `f_in`, `f_out` and the chord and tangent bits).
+* the running sum `(f, X, Y)`, read as `rep f X Y = (if f = 1 then O else (X, Y))`: the sum in
+  plus `P` is computed in all four cases of `Pt.add` (the sum in is `O`; chord; tangent when the
+  sum in is `P`; `O` when it is `-P`), chosen by committed one-hot case bits (`f_in`, chord,
+  tangent, cancel); the sum out is that sum when the public inclusion bit `b` is one and the sum
+  in when it is zero, each output equation multiplied by `b` or `1 - b`.
 
 Every check is a zero check over the committed input (`Dsig.Sidecar.Expr`), of degree at most
 two, so the compiled circuit has one layer.
@@ -46,16 +47,17 @@ out: the hypotheses `keys.mapM decodeG1 = some pks` and `∀ P ∈ pks, P ≠ O 
 | `0` | the one |
 | `1 .. 381` | `x`: bits `0 .. 380` of `N`, bit `t` at `1 + t` |
 | `382`, `383`, `384` | bits 381 (sign `s`), 382 (infinity), 383 (compression) of `N` |
-| `385 .. 387` | the running sum in `(f, X, Y)` (`chainIns`) |
-| `388 .. 390` | the running sum out (`chainOuts`) |
-| `391 .. 394` | `x`, `x²`, `y`, `t` as field elements |
-| `395 .. 402` | the sum step: chord bit, tangent bit, denominator, numerator, slope, inverse, `x3`, `y3` |
-| `403 .. 782` | the bits of `t` |
-| `783 .. 1165` | `x < p`: the bits of `p - 1 - x`, two carries |
-| `1166 .. 1547` | `t < (p + 1) / 2`: the bits of `(p - 1) / 2 - t`, two carries |
-| `1548 + 8 j ..` | step `j < 254` of `[r] P`: slope, inverse, `x`, `y` of the doubling, then of the addition |
+| `385` | the inclusion bit `b` |
+| `386 .. 388` | the running sum in `(f, X, Y)` (`chainIns`) |
+| `389 .. 391` | the running sum out (`chainOuts`) |
+| `392 .. 395` | `x`, `x²`, `y`, `t` as field elements |
+| `396 .. 406` | the sum step: chord, tangent and cancel bits, denominator, numerator, slope, inverse, `x3`, `y3`, the sum `(u_X, u_Y)` before gating |
+| `407 .. 786` | the bits of `t` |
+| `787 .. 1169` | `x < p`: the bits of `p - 1 - x`, two carries |
+| `1170 .. 1551` | `t < (p + 1) / 2`: the bits of `(p - 1) / 2 - t`, two carries |
+| `1552 + 8 j ..` | step `j < 254` of `[r] P`: slope, inverse, `x`, `y` of the doubling, then of the addition (`inSize = 3584`) |
 
-`pubBits` are slots `1 .. 384`; `linkRange` is empty (no binary-side link).
+`pubBits` are slots `1 .. 385` (`N`, then `b`); `linkRange` is empty (no binary-side link).
 -/
 
 namespace Dsig.Sidecar.Bls.Key
