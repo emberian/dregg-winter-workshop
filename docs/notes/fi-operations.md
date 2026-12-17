@@ -255,23 +255,31 @@ on-chain ledger steps need instructions that the deployed image lacks.
 
 ### On-chain ledger state
 
-Retained exit tickets and the spends that release them are program
-instructions after the upgrade: an operator's approval job (117), a
-PayWord collection kept with a ticket (118) and the spend that releases
-it (119). Worker earnings kept shielded without a ticket are the
-existing collection (102) and ordinary private payments the existing
-spend (98). The accounts are in `dreggference-wire/src/pool5_ledger.rs`.
+Retained exit tickets and the spends that release them are instructions
+of the core program `fi-stack deploy` installs: an operator's approval
+job (117), a PayWord collection kept with a ticket (118) and the spend
+that releases it (119). Worker earnings kept shielded without a ticket
+are the collection (102) and ordinary private payments the spend (98).
+The accounts are in `dreggference-wire/src/pool5_ledger.rs`. The node
+submits both arms with its journaled Pool5 driver
+(`dreggference-node/src/chain/payword/ledger.rs`): the fee book records
+the operator's approval job as its own packet before the arm that
+consumes it.
 
 No account needs initializing by the owner. The pool's ledger account
 `[b"drgpool5_ledger", pool_id]` is created by the first retained
 collection and each ticket `[b"drgpool5_ticket", pool_id, channel]` by
 its collection, with the fee payer funding the rent. A ticket's rent
-returns to whoever submits its release.
+returns to whoever submits its release. Every instruction that appends to
+the pool (97, 98, 100, 101, 102, 103, 115, 116) carries the ledger account
+as its last account and is refused when it would take positions an
+outstanding ticket reserves.
 
-1. After the upgrade, simulate (signature-free) one empty instruction
-   per opcode 117, 118 and 119 against the core program. Check: each
-   answers `NotEnoughAccountKeys`, not `InvalidInstruction`. Way back:
-   the program image, as in the upgrade subsection.
+1. After step 3 of the Solana redeploy, simulate (signature-free) one
+   empty instruction per opcode 117, 118 and 119 against the core program
+   id in `RUN/solana/deployment.json`. Check: each answers
+   `NotEnoughAccountKeys`, not `InvalidInstruction`. Way back: none
+   needed; nothing is written.
 2. For each operator who will approve tickets: its `OperatorNodeIdentity`
    must pin the ML-DSA-44 receipt key it signs with (see Enrolling an
    operator). Check: `getAccountInfo` of `[b"nodeid", operator]` shows a
@@ -280,19 +288,12 @@ returns to whoever submits its release.
 
 What stays outside the program: an agent's onward purchase spends from a
 segregated allowance its principal funded with an ordinary private
-payment, so the cap is the pool's value conservation; stopping the agent
-after its grant expires is done off chain by the counterparty who signs
-the 119 approval. A spend circuit with a public expiry bound would move
-that stop on chain; it does not exist yet.
-
-Every instruction that appends to the pool (97, 98, 100, 101, 102, 103,
-115, 116) now carries the ledger account as its last account and is
-refused when it would take positions an outstanding ticket reserves. A
-relay or wallet built before the upgrade sends one account fewer and is
-refused (`NotEnoughAccountKeys`, or the wrong account read as the ledger
-account); this is why the relay is replaced after the upgrade, never
-before. The browser deposit names the ledger account from the same site
-build.
+payment, so the cap is the pool's value conservation. The operator who
+signs a 119 approval first admits the purchase under the buyer's
+spending grant (`PurchaseBook::admit`), which refuses a purchase past the
+grant's cap or after the grant ends; that refusal is the operator's, not
+the program's. A spend circuit with a public expiry bound would move it
+on chain; it does not exist yet.
 
 ### Solana withdrawal and wallet recovery
 

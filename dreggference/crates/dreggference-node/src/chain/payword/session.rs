@@ -63,6 +63,12 @@ impl Session {
         digest.update(&(job.args.len() as u64).to_le_bytes());
         digest.update(&job.args);
         digest.update(&job.proof);
+        if let Some(ledger) = &job.ledger {
+            let mut arm = ledger.clone();
+            // The approval may be signed after staging starts; the stage stays.
+            arm.approval.clear();
+            digest.update(&serde_json::to_vec(&arm).map_err(|_| bad("ledger encode"))?);
+        }
         Ok(*digest.finalize().as_bytes())
     }
 
@@ -103,8 +109,7 @@ impl Session {
             Some((pinned, tail)) if pinned == layout => tail,
             Some(_) => return Err(bad("stage layout changed during submission")),
             None => {
-                let key =
-                    VkView::parse(&pool5_payword_d12_vk().0).ok_or_else(|| bad("VK parse"))?;
+                let key = VkView::parse(job.vk_payload()).ok_or_else(|| bad("VK parse"))?;
                 let tail = slab_tail_len(&key, job.tier, layout);
                 self.layout_tail = Some((layout, tail));
                 tail

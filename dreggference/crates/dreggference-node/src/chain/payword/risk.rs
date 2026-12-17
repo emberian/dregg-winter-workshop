@@ -163,6 +163,13 @@ impl SponsorBook {
     pub fn obligations(&self) -> usize {
         self.obligations.len()
     }
+    /// Operator approval packets (`117`) of the ledger arms whose outcome this book recorded.
+    pub fn approvals(&self) -> usize {
+        self.states()
+            .flat_map(|s| &s.charges)
+            .filter(|c| c.kind == Kind::Approve && !c.unknown)
+            .count()
+    }
 }
 
 pub(super) struct Journal<'a> {
@@ -298,15 +305,16 @@ impl<'a> Journal<'a> {
 
 impl Job {
     /// A channel-derived nullifier is the common on-chain spend identity
-    /// of a worker collection, a regenerated proof, and a payer timeout.
+    /// of a worker collection, a regenerated proof, and a payer timeout. A
+    /// ticket release is identified by its first input's nullifier.
     pub fn obligation(&self) -> Result<String, ChainError> {
-        let (args, _) = self.statement()?;
+        let nullifier = self.staged()?.nullifiers[0];
         let mut h = blake3::Hasher::new_derive_key("dreggference Pool5 PayWord obligation v1");
         for field in [
             &self.route.program,
             &self.route.pool_id,
             &self.scope,
-            &args.nullifier,
+            &nullifier,
         ] {
             h.update(field);
         }

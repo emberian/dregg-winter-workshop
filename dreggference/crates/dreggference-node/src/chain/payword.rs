@@ -1,13 +1,23 @@
-//! Durable Pool5 PayWord submission. Persist the public Job and delivery
+//! Durable Pool5 submission of one staged proof and the instruction that
+//! consumes it: a PayWord collection or refund (`102`), the same collection
+//! kept with a retained exit ticket (`118`), or the spend that releases a
+//! ticket (`119`). The two ledger arms first open the operator's approval job
+//! (`117`) in its own journaled packet. Persist the public Job and delivery
 //! envelopes before calling step. Initialize one private SponsorBook per payer across all Jobs.
 //! Confirmed means RPC confirmation, subject to rollback.
 use super::*;
 pub mod rescue;
-use dreggference_sdk::{coreceipt_flash::ix_settle_or_refund_pool5_payword, pool_tab::*};
+mod ledger;
+pub use ledger::{Arm, Ledger, Onward};
+use dreggference_sdk::{
+    coreceipt_flash::{ix_settle_or_refund_pool5_payword, pool5_pda},
+    pool_tab::*,
+};
 use dreggference_wire::{
     coreceipt_flash::SettleOrRefundPool5PayWordArgs as Args,
     pool5::{pool5_scope, refresh::PREFIX_PROOF_BYTES, Pool5State, POOL5_QUAD_DEPTH},
     pool5_payword::*,
+    pq_receipt::job_state,
 };
 use dsig_solana_wire::{pcs::SolanaSecurityTier, wire::*, wprg::VkView};
 use serde::{Deserialize, Serialize};
@@ -32,6 +42,10 @@ pub struct Job {
     tier: u8,
     args: Vec<u8>,
     proof: Vec<u8>,
+    /// The ledger arm this job runs instead of `102`. `args` is then the `102`
+    /// body for [`Arm::Retain`] and the `98` body for [`Arm::Release`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ledger: Option<Ledger>,
     // Replaceable public transport data, excluded from package, stage salt
     // and obligation. Pending packets always replay their exact signed bytes.
     #[serde(skip)]
@@ -96,6 +110,8 @@ impl Route {
 enum Kind {
     Upload,
     Crank,
+    /// The operator's approval job of a ledger arm (`117`, attestation inline).
+    Approve,
     Consume,
     Close,
 }
@@ -135,7 +151,7 @@ pub use dreggference_sdk::pool_tab::payword::sbf_key_digest;
 impl Job {
     /// Original proven root for a public mirror to locate in append history.
     pub fn spend_root(&self) -> Result<[u8; 32], ChainError> {
-        Ok(self.statement()?.0.pool_root)
+        Ok(self.staged()?.pool_root)
     }
 
     /// Attach the result of SparsePool5Tree::prefix_proof for this run.
@@ -156,26 +172,28 @@ impl Job {
     /// checks that the saved route and the envelope digest match the proof.
     pub fn verify(&self) -> Result<(), ChainError> {
         use dsig_solana_wire::prover::{verify_solana_slab_host, ProvedSlab};
-        let (a, root) = self.statement()?;
-        a.to_public(
-            self.scope,
-            self.route
-                .binding(&self.scope, a.expiry_slot, a.settle_mode),
-        )
-        .check_onchain_invariants(a.expiry_slot)
-        .map_err(|_| bad("invalid settlement"))?;
-        let (vk, _) = pool5_payword_d12_vk();
+        let staged = self.staged()?;
+        if self.is_payword() {
+            let (a, _) = self.statement()?;
+            a.to_public(
+                self.scope,
+                self.route
+                    .binding(&self.scope, a.expiry_slot, a.settle_mode),
+            )
+            .check_onchain_invariants(a.expiry_slot)
+            .map_err(|_| bad("invalid settlement"))?;
+        }
         verify_solana_slab_host(
-            vk,
+            self.vk_payload(),
             &ProvedSlab {
                 proof_bytes: self.proof.clone(),
-                statements_root: root,
-                vk_digest: sbf_key_digest(),
+                statements_root: staged.root,
+                vk_digest: self.key_digest(),
                 batch_count: 1,
                 security_tier: self.tier,
             },
         )
-        .map_err(|_| bad("invalid saved PayWord proof"))
+        .map_err(|_| bad("invalid saved proof"))
     }
 
     /// Authenticate the saved proof before recovering a private delivery.
@@ -190,7 +208,11 @@ impl Job {
         ))
     }
 
+    /// The PayWord statement of a `102` or `118` job and its statements root.
     fn statement(&self) -> Result<(Args, [u8; 32]), ChainError> {
+        if !self.is_payword() {
+            return Err(bad("not a PayWord job"));
+        }
         let a = Args::decode(self.args.get(1..).ok_or_else(|| bad("missing opcode"))?)
             .ok_or_else(|| bad("payword arguments"))?;
         let r = self.route;
@@ -199,6 +221,9 @@ impl Job {
             || self.args != a.encode_bytes()
         {
             return Err(bad("incorrect route or tier"));
+        }
+        if let Some(l) = &self.ledger {
+            self.check_retain(l, &a)?;
         }
         let binding = r.binding(&self.scope, a.expiry_slot, a.settle_mode);
         Ok((a, a.to_public(self.scope, binding).statements_root()))
@@ -266,6 +291,7 @@ impl Job {
         }
         if action == Action::Settle {
             self.verify()?;
+            self.check_approval()?;
         }
         let mut bounded;
         let rpc = if deadline.is_some() {
@@ -313,6 +339,7 @@ impl Job {
             tier: tier.tag(),
             args: args.encode_bytes().to_vec(),
             proof: proof.proof_bytes,
+            ledger: None,
             prefix: None,
         })
     }
@@ -355,23 +382,39 @@ impl Job {
     fn check_marker(&self, rpc: &RpcChainClient, slot: u64) -> Result<(), ChainError> {
         use dreggference_sdk::coreceipt_flash::pool5_nullifier_pda;
         use dreggference_wire::anon_pool::PoolNullifierRecord;
-        let (args, _) = self.statement()?;
+        let nullifiers = self.staged()?.nullifiers;
         let app = Address::from(self.route.program);
-        let (addr, bump) = pool5_nullifier_pda(&app, &self.route.pool_id, &args.nullifier);
-        let (_, entries) = headers(rpc, &[addr], slot, PoolNullifierRecord::LEN + 1)?;
-        let rec = entries[0]
-            .as_ref()
-            .filter(|x| x.owner == app)
-            .and_then(|x| PoolNullifierRecord::unpack(&x.data))
-            .ok_or_else(|| bad("missing or invalid spend marker"))?;
-        if rec.pool_id != self.route.pool_id
-            || rec.nullifier != args.nullifier
-            || rec.spent_slot != slot
-            || rec.bump != bump
-            || rec.chan_nym != [0; 32]
-            || rec.channel_pda != [0; 32]
-        {
-            return Err(bad("spend marker disagrees with confirmation"));
+        let markers: Vec<_> = nullifiers
+            .iter()
+            .map(|nf| pool5_nullifier_pda(&app, &self.route.pool_id, nf))
+            .collect();
+        let mut keys: Vec<_> = markers.iter().map(|(addr, _)| *addr).collect();
+        let len = match &self.ledger {
+            None => PoolNullifierRecord::LEN,
+            Some(l) => {
+                keys.push(l.ticket(&self.route));
+                PoolNullifierRecord::LEN.max(dreggference_wire::pool5_ledger::Pool5Ticket::LEN)
+            }
+        };
+        let (_, entries) = headers(rpc, &keys, slot, len + 1)?;
+        for ((nf, (_, bump)), entry) in nullifiers.iter().zip(&markers).zip(&entries) {
+            let rec = entry
+                .as_ref()
+                .filter(|x| x.owner == app)
+                .and_then(|x| PoolNullifierRecord::unpack(&x.data))
+                .ok_or_else(|| bad("missing or invalid spend marker"))?;
+            if rec.pool_id != self.route.pool_id
+                || rec.nullifier != *nf
+                || rec.spent_slot != slot
+                || rec.bump != *bump
+                || rec.chan_nym != [0; 32]
+                || rec.channel_pda != [0; 32]
+            {
+                return Err(bad("spend marker disagrees with confirmation"));
+            }
+        }
+        if let Some(l) = &self.ledger {
+            l.check_effect(&self.route, entries[markers.len()].as_ref())?;
         }
         Ok(())
     }
@@ -407,35 +450,26 @@ impl Job {
         let verifier = Address::from(r.verifier);
         let vk = Address::from(r.vk);
         let stage = zk_stage_pda(&verifier, &writer, &salt);
-        let (args, root) = self.statement()?;
-        let stmt = args.to_public(
-            self.scope,
-            r.binding(&self.scope, args.expiry_slot, args.settle_mode),
-        );
+        let staged = self.staged()?;
+        let root = staged.root;
         let app = Address::from(r.program);
-        let mut consumer = ix_settle_or_refund_pool5_payword(
-            &app,
-            &writer,
-            &verifier,
-            &stage,
-            &r.pool_id,
-            &Address::from(r.recipient),
-            &args,
-            r.recipient_token.map(Address::from).as_ref(),
-        );
-        let (slot, a) = headers(
-            rpc,
-            &[
-                stage,
-                consumer.accounts[2].pubkey,
-                consumer.accounts[3].pubkey,
-            ],
-            s.slot,
-            dreggference_wire::pool5::POOL5_STATE_LEN,
-        )?;
+        let markers = staged.markers(&app, &r.pool_id);
+        let mut keys = vec![stage, pool5_pda(&app, &r.pool_id).0];
+        keys.extend_from_slice(&markers);
+        // A ledger arm also reads the operator's approval job and the ticket.
+        let approval = self.ledger.as_ref().map(|l| l.job(self, &writer)).transpose()?;
+        if let (Some(l), Some((job, _))) = (&self.ledger, approval) {
+            keys.extend([job, l.ticket(&r)]);
+        }
+        let (slot, a) = headers(rpc, &keys, s.slot, dreggference_wire::pool5::POOL5_STATE_LEN)?;
+        let occupied = a[2..2 + markers.len()].iter().any(Option::is_some);
+        let (job_account, ticket_account) = match approval {
+            Some(_) => (a[2 + markers.len()].as_ref(), a[3 + markers.len()].as_ref()),
+            None => (None, None),
+        };
         // An expired packet can reappear in transaction history. The
         // occupied marker triggers a lookup, never a presumption of success.
-        if a[2].is_some() {
+        if occupied {
             if let Some(Progress::Confirmed { signature, slot }) = self.observe_attempt(rpc, s)? {
                 let charge = s
                     .charges
@@ -465,6 +499,7 @@ impl Job {
             }
         }
         s.slot = slot;
+        let key = self.key_digest();
         let data = if let Some(acc) = &a[0] {
             let d = &acc.data;
             if acc.owner != verifier
@@ -472,7 +507,7 @@ impl Job {
                 || &d[..8] != STAGE_MAGIC
                 || &d[STAGE_WRITER..STAGE_VK_KEY] != writer.as_ref()
                 || &d[STAGE_VK_KEY..STAGE_VK_DIGEST] != vk.as_ref()
-                || d[STAGE_VK_DIGEST..STAGE_STATEMENTS_ROOT] != sbf_key_digest()
+                || d[STAGE_VK_DIGEST..STAGE_STATEMENTS_ROOT] != key
                 || d[STAGE_STATEMENTS_ROOT..STAGE_TIER] != root
                 || d[STAGE_TIER] != self.tier
             {
@@ -483,18 +518,23 @@ impl Job {
             None
         };
         let (kind, ixs) = if close {
-            if data.is_none() {
+            let mut ixs = Vec::new();
+            if data.is_some() {
+                ixs.push(ix_zk_close_stage(&verifier, &writer, &stage));
+            }
+            // An approval the arm never consumed holds the payer's rent.
+            if let (Some((_, digest)), Some(_)) = (approval, job_account.filter(|x| x.owner == app)) {
+                ixs.push(dreggference_sdk::pq_receipt::ix_close_mldsa_receipt_job(&app, &writer, &digest));
+            }
+            if ixs.is_empty() {
                 s.closed = true;
                 s.reserve_close = false;
                 journal.save()?;
                 return Ok(Progress::Closed);
             }
-            (
-                Kind::Close,
-                vec![ix_zk_close_stage(&verifier, &writer, &stage)],
-            )
+            (Kind::Close, ixs)
         } else {
-            if a[2].is_some() {
+            if occupied {
                 return Err(bad("nullifier occupied, settlement outcome unknown"));
             }
             let pool = a[1]
@@ -502,25 +542,38 @@ impl Job {
                 .filter(|x| x.owner == app)
                 .and_then(|x| Pool5State::load(&x.data))
                 .ok_or_else(|| bad("missing Pool5"))?;
-            let key = &sbf_key_digest();
+            let pinned = if self.is_payword() {
+                pool.payword_vk_digest()
+            } else {
+                pool.spend_vk_digest()
+            };
             if usize::from(pool.depth()) != POOL5_QUAD_DEPTH
                 || pool.pool_id() != &r.pool_id
                 || pool.pool_scope(&r.program) != self.scope
                 || pool.verifier_program() != &r.verifier
-                || pool.payword_vk_digest() != key
+                || pinned != &key
                 || pool.min_security_tier() > self.tier
             {
                 return Err(bad("stale opening or wrong deployment"));
             }
             let suffix = self.prefix.as_deref().map_or(&[][..], |p| p.as_slice());
-            pool.check_spend_root(&args.pool_root, suffix)
+            pool.check_spend_root(&staged.pool_root, suffix)
                 .map_err(|_| bad("stale opening or invalid Pool5 prefix proof"))?;
-            consumer.data.extend_from_slice(suffix);
-            if args.settle_mode == PAYWORD_SETTLE_MODE_REFUND && slot < args.expiry_slot {
-                return Ok(Progress::WaitingForExpiry(args.expiry_slot));
-            }
-            stmt.check_onchain_invariants(slot)
+            if self.is_payword() {
+                let (args, _) = self.statement()?;
+                if args.settle_mode == PAYWORD_SETTLE_MODE_REFUND && slot < args.expiry_slot {
+                    return Ok(Progress::WaitingForExpiry(args.expiry_slot));
+                }
+                args.to_public(
+                    self.scope,
+                    r.binding(&self.scope, args.expiry_slot, args.settle_mode),
+                )
+                .check_onchain_invariants(slot)
                 .map_err(|_| bad("invalid settlement"))?;
+            }
+            if let Some(l) = &self.ledger {
+                l.check_ticket(&r, ticket_account)?;
+            }
             if s.uploaded != 0 && data.is_none() {
                 return Err(bad("stage and journal disagree"));
             }
@@ -532,10 +585,23 @@ impl Job {
                         && x.data.starts_with(VK_MAGIC)
                         && x.data.get(VK_DIGEST..VK_PHASE) == Some(key.as_slice())
                 }) {
-                    return Err(bad("missing frozen PayWord VK"));
+                    return Err(bad("missing frozen verification key"));
                 }
             }
-            session.packet(self, writer, salt, stage, root, data, consumer)?
+            let consumer = self.consumer(&writer, &stage, suffix)?;
+            let packet = session.packet(self, writer, salt, stage, root, data, consumer)?;
+            match (&self.ledger, approval) {
+                // The operator's approval job is opened, verified and journaled
+                // before the packet that consumes it, never in the same one.
+                (Some(l), Some((_, digest))) if packet.0 == Kind::Consume => {
+                    match l.job_state(&app, &writer, &digest, job_account)? {
+                        Some(job_state::ACCEPTED) => packet,
+                        Some(_) => return Err(bad("operator approval job rejected; close it")),
+                        None => (Kind::Approve, vec![l.approval_ix(self, &writer, &digest)?]),
+                    }
+                }
+                _ => packet,
+            }
         };
         let serial = journal.ticket(kind)?;
         let offset = if kind == Kind::Upload {
