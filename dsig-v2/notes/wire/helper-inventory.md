@@ -253,7 +253,7 @@ in Rust only. The same file computes an application digest with `hash_node`
 | `dsig-v2/lean/Dsig/Spine/Batch.lean:1919-1930` | `classicalRomEnvelope` (`2 ^ 400`), `qromEnvelope` |
 | `dsig-v2/lean/Dsig/ConcreteSecurity/BinZkPlan.lean:67-68`, `:91`, `:94`, `:207` | `standard128 => ⟨128, 64, 200, 400, 20⟩`, envelopes at 400 |
 | `dsig-v2/lean/Dsig/ConcreteSecurity/SecurityTier.lean:63-65` | `tierBudget` with `2 ^ 400` (not checked whether B, F or both use it) |
-| `dsig-v2/lean/Dsig/Spine/SheetpanIvcBridge.lean:157`, `panzk/lean/PanZk/Zkvm/SheetpanStepSound.lean:437-443` | IVC budget `4 Q_ro^2 / 2^400` |
+| `dsig-v2/lean/Dsig/Spine/SheetpanIvcBridge.lean: sheetpan_q_query_union_bound` | IVC budget, now `4 Q_ro^2 / 2^384` (48-byte proof-system digests; was `2^400`) |
 
 Lean `Dsig.Digest50` (`dsig-v2/lean/Dsig/Digest50.lean:31`, `abbrev Digest50 := BitVec 400`) is
 not used by any of these: the class-B Lean model works on `Bytes` with literal `50`s. `Digest50`
