@@ -215,7 +215,7 @@ def receive (h : Checks) (initial : Schedule) (changes : List Schedule)
 /- Any two notarizations accepted against this very same ranked table
 share honest stake under the Votor fault budget. No independence of
 rounds or equal weights is presumed. -/
-private theorem weight_mono {a b : List Voter} (sub : a.Sublist b) :
+theorem weight_mono {a b : List Voter} (sub : a.Sublist b) :
     weight a ≤ weight b := by
   induction sub with
   | slnil => exact Nat.le_refl 0
@@ -242,7 +242,9 @@ theorem fork_fifths (vs : List Voter) (bits : List Bool) (minimum : UInt64)
     Nat.mod_eq_of_lt z, Nat.le_div_iff_mul_le nonzero]
   simp [length, nonzero]
 
-private theorem cover (bad : Voter → Bool) (vs : List Voter) (p q : List Bool)
+/-- If every voter two selections share is faulty, their weights together are at most the
+table's plus the faulty weight. -/
+theorem cover (bad : Voter → Bool) (vs : List Voter) (p q : List Bool)
     (no : ∀ v ∈ select vs p, v ∈ select vs q → bad v = true) :
     weight (select vs p) + weight (select vs q) ≤ weight vs + weight (vs.filter bad) := by
   induction vs generalizing p q with
