@@ -6,15 +6,21 @@
 //! zero padding after its content type, a `KeyUpdate`, more data under the next secret, and the
 //! peer's `close_notify`. The proof's statement is checked against the records' chain digest and
 //! the secret's commitment, as a verifier holding the records and the notary's statement would.
+//! The notary's fixture call is opened in both directions, each against the commitment its signed
+//! statement carries.
 
 use std::time::Instant;
 
 use dsig_binfield::BinZkProfile;
 use panzk_zktls::aead::chacha20_poly1305_encrypt;
 use panzk_zktls::key_schedule::{hkdf_expand_label, record_nonce, traffic_key_and_iv};
-use panzk_zktls::pqtlsn_receipt::open_stream;
+use panzk_zktls::pqtlsn_receipt::{open_stream, verify_receipt, witness};
 use panzk_zkvm::sem_vm::{SemHidingPolicy, SemOutcome, SemProveOptions};
 use panzk_zkvm::witnessed_call::{Direction, check_statement, execute_direction, records_program, secret_commitment};
+
+/// The witnessed-call fixture: a real `pqtlsn-receipt/6` (`panzk_zktls::pqtlsn_receipt`).
+const RECEIPT: &[u8] = include_bytes!("../../panzk-zktls/tests/fixtures/pqtlsn/witnessed-call.pqtlsn");
+const PINS: &str = include_str!("../../panzk-zktls/tests/fixtures/pqtlsn/witnessed-call.pins.hex");
 
 const PROFILE: BinZkProfile = BinZkProfile::Standard128;
 
@@ -140,4 +146,53 @@ fn a_statement_for_other_records_or_another_secret_is_not_this_proofs() {
     let mut moved = stmt.clone();
     moved.settled_root[2] ^= 1 << 9;
     assert!(prog.verify(&moved, &proof, &SemHidingPolicy::new(PROFILE)).is_err());
+}
+
+fn pins() -> Vec<[u8; 32]> {
+    PINS.lines()
+        .map(|l| {
+            let b: Vec<u8> = (0..l.len()).step_by(2).map(|i| u8::from_str_radix(&l[i..i + 2], 16).unwrap()).collect();
+            b.try_into().unwrap()
+        })
+        .collect()
+}
+
+#[test]
+fn the_notarized_call_opens_in_both_directions_against_its_signed_commitments() {
+    let prog = records_program().unwrap();
+    let v = verify_receipt(RECEIPT, &pins()).expect("the fixture verifies under its pinned seats");
+    let (_, w) = witness(&v).unwrap();
+    let core = &v.statement.core;
+    let sides = [
+        (Direction::Request, w.cats, &w.request_records, core.cats_commit, v.request.as_ref().unwrap()),
+        (Direction::Response, w.sats, &w.response_records, core.sats_commit, v.response.as_ref().unwrap()),
+    ];
+    for (dir, secret, records, signed, opened) in sides {
+        assert_eq!(secret_commitment(dir, &secret), signed, "{dir:?}: the statement commits to this secret");
+        let t = Instant::now();
+        let run = execute_direction(&prog, dir, &secret, records).unwrap();
+        let exec_time = t.elapsed();
+        assert_eq!(run.execution.statement.outcome, SemOutcome::Ok, "{dir:?}");
+        assert_eq!(run.stream, opened.plaintext, "{dir:?}: the book's stream is the opened plaintext");
+        check_statement(&run.execution.statement, dir, &signed, records).unwrap();
+
+        let t = Instant::now();
+        let proof = prog
+            .prove(&run.execution, &SemProveOptions::with_fixed_seed_for_testing(SemHidingPolicy::new(PROFILE), [0x61; 32]))
+            .unwrap();
+        let prove_time = t.elapsed();
+        let bytes = proof.to_bytes();
+        let t = Instant::now();
+        prog.verify(&run.execution.statement, &proof, &SemHidingPolicy::new(PROFILE)).unwrap();
+        println!(
+            "{dir:?}: records {}, ciphertext bytes {}, plaintext bytes {}, lanes per region {:?}, native run {exec_time:?}, \
+             hiding proof {} B, prove {prove_time:?}, verify {:?}",
+            records.len(),
+            records.iter().map(|r| r.len() - 21).sum::<usize>(),
+            run.stream.len(),
+            run.execution.activation_counts,
+            bytes.len(),
+            t.elapsed()
+        );
+    }
 }

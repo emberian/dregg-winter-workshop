@@ -168,8 +168,8 @@ fn next_secret(secret: &[u8; 32]) -> [u8; 32] {
 }
 
 /// Lay out the arena for one direction and run the book on it natively. `secret` is the
-/// direction's first application traffic secret, `records` its protected records in order (the
-/// last the peer's `close_notify`).
+/// direction's first application traffic secret, `records` its protected records in order (for
+/// the response the last is the server's `close_notify`; the request may end without one).
 pub fn execute_direction(prog: &SemVmProgram, dir: Direction, secret: &[u8; 32], records: &[Vec<u8>]) -> Result<DirectionRun, SemVmError> {
     let mut ar = Arena(vec![0; 2 * ROOT_ADVICE as usize]);
     let root = ar.cell(0, 0);
@@ -211,6 +211,9 @@ pub fn execute_direction(prog: &SemVmProgram, dir: Direction, secret: &[u8; 32],
         }
         adv.extend(cells);
     }
+    // A zero header cell after the last record: where a direction that need not end with
+    // `close_notify` (the request) ends.
+    ar.cell(0, 0);
     let adv_ptr = (ar.0.len() / 2) as u64;
     for c in &adv {
         ar.cell(c[0], c[1]);

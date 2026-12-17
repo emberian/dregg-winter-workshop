@@ -123,12 +123,13 @@ def chainDigest (H : Hash8) (d : List (BitVec 64)) (recs : List Bytes) : List (B
 /-! ## 3. The interfaces -/
 
 /-- **The rest of a direction, from cell `p`.** The records laid out from `p` open under the
-traffic secret `s` from sequence number `seq` (`Statement.appStream`), their application data is
-the stream's bytes from `pos` to `slen`, and their chain digest from `dg` is `dx`. -/
-def DirTail (H : Hash8) (mem : Heap) (p : BitVec 64) (s : Bytes) (seq pos : Nat) (base : BitVec 64)
-    (slen : Nat) (dg dx : List (BitVec 64)) : Prop :=
+traffic secret `s` from sequence number `seq` (`Statement.appStream`, ending with `close_notify`
+when `closed`), their application data is the stream's bytes from `pos` to `slen`, and their
+chain digest from `dg` is `dx`. -/
+def DirTail (H : Hash8) (mem : Heap) (closed : Bool) (p : BitVec 64) (s : Bytes) (seq pos : Nat)
+    (base : BitVec 64) (slen : Nat) (dg dx : List (BitVec 64)) : Prop :=
   pos ≤ slen ∧ ∃ recs, RecordsAt mem p recs ∧ chainDigest H dg recs = dx ∧
-    appStream realPrimitives s seq recs = some (streamBytes mem base pos (slen - pos))
+    appStream realPrimitives closed s seq recs = some (streamBytes mem base pos (slen - pos))
 
 /-- `kdf`'s contract: its carried words are a secret's four words, then that secret's key, IV and
 next secret (`keyState`). -/
@@ -140,7 +141,7 @@ carries, the rest of the direction from `a0` (`DirTail`), from the state's seque
 stream position, stream base and length and chain digests. -/
 def startC (H : Hash8) : RegionContract := fun mem a0 _ cs _ =>
   ∀ s, Secret32 s → KeyIn cs s →
-    DirTail H mem a0 s (cw cs iSeq).toNat (cw cs iPos).toNat (cw cs iBase) (cw cs iSlen).toNat
+    DirTail H mem ((cw cs iClose).getLsbD 0) a0 s (cw cs iSeq).toNat (cw cs iPos).toNat (cw cs iBase) (cw cs iSlen).toNat
       (cws cs iDg 4) (cws cs iDx 4)
 
 /-! ## 4. The state inside a record -/
@@ -230,7 +231,8 @@ def hdrCell (p : BitVec 64) (cs : List (BitVec 64)) : BitVec 64 :=
 /-- The direction's tail from the current record's header, under the state `cs`. -/
 def StateTail (H : Hash8) (mem : Heap) (hp : BitVec 64) (cs : List (BitVec 64)) (s : Bytes)
     (dg0 : List (BitVec 64)) : Prop :=
-  DirTail H mem hp s (cw cs iSeq).toNat (cw cs iPos).toNat (cw cs iBase) (cw cs iSlen).toNat dg0
+  DirTail H mem ((cw cs iClose).getLsbD 0) hp s (cw cs iSeq).toNat (cw cs iPos).toNat (cw cs iBase)
+    (cw cs iSlen).toNat dg0
     (cws cs iDx 4)
 
 /-- `chunk`'s contract on the chunk's first cell `a0` with `a1` chunks left in the record: given
@@ -259,7 +261,8 @@ def commitPrefix (dir : BitVec 64) : Bytes :=
   ascii (if dir.getLsbD 0 then "pqtlsn/cats" else "pqtlsn/sats")
 
 /-- **`dir_root`'s contract** on the root advice `a0` and the direction `a1`: some traffic secret
-`s`, whose words are the advice's first four, opens the whole direction from the record pointer
+`s`, whose words are the advice's first four, opens the whole direction (ending with
+`close_notify` for the response, `a1` bit 0 clear) from the record pointer
 (advice word 14) from sequence number 0 and stream position 0, its application data is the
 stream at the base (word 15) of the length (word 16), the records' chain digest from zero is the
 advice's final digest `dx` (words 18 .. 22), and the returned hash record holds the book
@@ -268,7 +271,7 @@ def rootC (H : Hash8) : RegionContract := fun mem a0 a1 _ ret =>
   let w := adviceWord mem a0
   let dx := (List.range 4).map fun i => w (18 + i)
   ∃ s, Secret32 s ∧ (List.range 4).map w = leWords 4 s ∧
-    DirTail H mem (w 14) s 0 0 (w 15) (w 16).toNat (List.replicate 4 0#64) dx ∧
+    DirTail H mem (!a1.getLsbD 0) (w 14) s 0 0 (w 15) (w 16).toNat (List.replicate 4 0#64) dx ∧
     let hs := H (PanZk.Keccak.Keccak256Slab.keccak256Words (toU8 (commitPrefix a1 ++ s)) ++ dx)
     mem ret = (hs.getD 0 0#64, hs.getD 1 0#64) ∧ mem (ret ^^^ 1#64) = (hs.getD 2 0#64, hs.getD 3 0#64)
 

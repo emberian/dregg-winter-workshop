@@ -37,7 +37,8 @@ the plaintext.
 * The record area at `recPtr`, record after record: a header cell `(hdr, ctLen)` (the five
   header bytes, little-endian, and the ciphertext length without the tag), the ciphertext cells
   (16 bytes each, zero past the ciphertext, padded with zero cells to a multiple of four), the tag
-  cell.
+  cell; after the last record a zero cell (read only by a direction that may end without
+  `close_notify`).
 * Per-record advice at `adv`, six cells a record: `(L, type)` the content length and the content
   type, then for a `KeyUpdate` the next key, IV and next-next secret (as at the root).
 * The stream cells from `base`.
@@ -307,7 +308,8 @@ def iPt0 : Nat := 46
 def iHdr : Nat := 47
 def iLs : Nat := 48      -- `L + pos mod 8`
 def iL1 : Nat := 49      -- `L + 1`
-def nState : Nat := 50
+def iClose : Nat := 50   -- mask: the direction must end with `close_notify`
+def nState : Nat := 51
 
 /-- The incoming state of a record region: its carried inputs. -/
 def inState : Array V := (Array.range nState).map (2 + ·)
@@ -393,7 +395,9 @@ def kdfSrc : SemSrc := SP.regionC ridKdf "kdf" 1 14 do
   kc 0
 
 /-- `rec_start` (region 2) on the header cell `arg0`: the record's nonce and one-time key, the
-additional data's Poly1305 block, the stream parameters; continues with `chunk`. -/
+additional data's Poly1305 block, the stream parameters; continues with `chunk`. A zero header
+word instead ends the direction's records (`Statement.appStream` without `closed`), allowed only
+when the state's `iClose` mask is clear, with the stream whole and the chain digest final. -/
 def recStartSrc : SemSrc := SP.regionC ridStart "rec_start" 1 nState do
   let st := inState
   let p ← SP.arg0
@@ -401,6 +405,18 @@ def recStartSrc : SemSrc := SP.regionC ridStart "rec_start" 1 nState do
   let z ← kc 0
   let (hdr, ctLen) ← SP.consRead tru p
   let (l, typ) ← SP.consRead tru (get st iAdv)
+  -- a zero header word ends the records: allowed when the direction need not end with
+  -- `close_notify`, with the stream whole and the chain digest the root's
+  let isEnd ← SP.isZero hdr
+  let live ← notM isEnd
+  let posEnd ← neM (get st iPos) (get st iSlen)
+  let mut endBad ← andK (get st iClose) 1
+  endBad ← orM endBad posEnd
+  for i in [0:4] do
+    let e ← neM (get st (iDg + i)) (get st (iDx + i))
+    endBad ← orM endBad e
+  let endTrap ← andM isEnd endBad
+  SP.trapIf endTrap
   -- the header: application data, TLS 1.2 version, length `ctLen + 16 < 2^16`
   let len ← SP.addK ctLen 16#64
   let lhi ← SP.shr len 8
@@ -425,6 +441,7 @@ def recStartSrc : SemSrc := SP.regionC ridStart "rec_start" 1 nState do
   let bad ← orM b1 b2
   let bad ← orM bad b3
   let bad ← orM bad b4
+  let bad ← andM bad live
   SP.trapIf bad
   -- nonce: the IV xor the big-endian sequence number
   let nlo ← SP.shl (get st iIvLo) 32
@@ -455,7 +472,7 @@ def recStartSrc : SemSrc := SP.regionC ridStart "rec_start" 1 nState do
   let nch ← SP.shr c63 6
   let p1 ← SP.addK p 1#64
   let cid ← kc ridChunk
-  SP.callC tru cid p1 nch st'.toList
+  SP.callC live cid p1 nch st'.toList
 
 /-- Checks of one plaintext word `pt` (record bytes `y .. y + 8`) and the stream word it fills:
 the stream bytes the record's content covers equal it (shifted by `pos mod 8`), the padding bytes
@@ -740,6 +757,8 @@ def rootSrc : SemSrc := SP.region ridRoot "dir_root" 1 do
   let st0 := setAt st0 iSlen [ws[16]!]
   let st0 := setAt st0 iDx ((List.range 4).map fun i => ws[18 + i]!)
   let st0 := setAt st0 iAdv [ws[17]!]
+  let closedM ← notM reqM
+  let st0 := setAt st0 iClose [closedM]
   let sid ← kc ridStart
   let _ ← SP.callC tru sid (ws[14]!) z st0.toList
   let (h0, h1, h2, h3) ← SP.hash64 tru ((List.range 4).map (out.getD · 0) ++ (List.range 4).map fun i => ws[18 + i]!)
