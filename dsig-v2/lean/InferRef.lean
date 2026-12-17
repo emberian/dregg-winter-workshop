@@ -41,12 +41,19 @@ def rdUInt (n : Nat) : Rd Nat := do
   let b ← rdBytes n
   return (List.range n).foldr (fun i acc => acc * 256 + (b.get! i).toNat) 0
 
-/-- A `binary64`'s value as `m / 2^e` (`m ≥ 0`, positive finite input). -/
+/-- A `binary64`'s value as `m / 2^e` in lowest terms (`m ≥ 0`, positive finite input). -/
 def f64Ratio (bits : Nat) : Nat × Nat :=
   let ex := (bits >>> 52) % 2048
   let m := bits % 2 ^ 52
   let (mm, e) : Nat × Int := if ex = 0 then (m, -1074) else (m + 2 ^ 52, (ex : Int) - 1075)
-  if e ≥ 0 then (mm * 2 ^ e.toNat, 0) else (mm, (-e).toNat)
+  if e ≥ 0 then (mm * 2 ^ e.toNat, 0) else
+  -- Lowest terms: strip the factors of two the mantissa shares with `2^-e`.
+  let tz := min (Nat.log2 (mm &&& (2 ^ 64 - mm % 2 ^ 64) % 2 ^ 64)) (-e).toNat
+  (mm >>> tz, (-e).toNat - tz)
+
+#guard f64Ratio 0x416312D000000000 = (10000000, 0)
+#guard f64Ratio 0x3FF0000000000000 = (1, 0)
+#guard f64Ratio 0x3FE0000000000000 = (1, 1)
 
 def rdF32s : Rd F32 := do
   let n ← rdUInt 8
