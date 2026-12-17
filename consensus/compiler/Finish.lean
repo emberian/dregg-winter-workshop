@@ -123,7 +123,7 @@ def render : Verdict → String
 def exampleBinding : Binding := ⟨"request-A","draft-A","grant-head-1","challenge-A"⟩
 def missing : Input := ⟨exampleBinding,exampleBinding,true,true,false,exampleBinding,false⟩
 
-theorem controls :
+example :
     evaluate missing = .requestReply exampleBinding ∧
     evaluate (complete missing exampleBinding true) = .finish exampleBinding ∧
     evaluate {missing with grantLive := false} = .blocked .grant ∧

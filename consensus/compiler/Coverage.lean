@@ -138,7 +138,7 @@ def revoked : Snapshot := { good with context := ⟨10,[]⟩ }
 def expensive : Snapshot := { good with funds := fun _ => 24 }
 def late : Snapshot := { good with context := ⟨18,[9]⟩ }
 
-theorem controls :
+example :
     (inspect examplePlan good).failure = none ∧
     (refresh (inspect examplePlan good) examplePlan good).accepted = true ∧
     (refresh (inspect examplePlan good) examplePlan sibling).accepted = false ∧

@@ -209,27 +209,24 @@ def refund (s : Store) : Nat :=
   | .error _ => 0
   | .ok (_, debit) => (0 - debit).toNat
 
-theorem same_close_inputs :
-    Agree closeOnly.dependencies (exampleStore 2) (exampleStore 7) := by
-  intro k hk
-  simp [Footprint.dependencies, closeOnly] at hk
-  rcases hk with rfl | rfl | rfl | rfl | rfl <;> rfl
-
-theorem differing_refunds : refund (exampleStore 2) = 8 ∧ refund (exampleStore 7) = 3 := by
-  decide
-
-theorem missing_reply : ¬ Local (expire 1 13) closeOnly := by
+/-- The two example stores agree on every key the close footprint lists,
+yet expiry refunds 8 and 3: that footprint omits a reply dependency. -/
+example : ¬ Local (expire 1 13) closeOnly := by
   intro h
-  have eq := h.reply _ _ same_close_inputs
+  have same : Agree closeOnly.dependencies (exampleStore 2) (exampleStore 7) := by
+    intro k hk
+    simp [Footprint.dependencies, closeOnly] at hk
+    rcases hk with rfl | rfl | rfl | rfl | rfl <;> rfl
   have amounts : refund (exampleStore 2) = refund (exampleStore 7) := by
     unfold refund
-    rw [eq]
-  rw [differing_refunds.1, differing_refunds.2] at amounts
+    rw [h.reply _ _ same]
+  have refunds : refund (exampleStore 2) = 8 ∧ refund (exampleStore 7) = 3 := by decide
+  rw [refunds.1, refunds.2] at amounts
   contradiction
 
 /-- Two authorized settles end at the same paid tick. Call 4 succeeds in
 one order and is stale in the other. Equal final stores cannot justify the swap. -/
-theorem refusal_changes :
+example :
     let s := exampleStore 2
     let a := settle 1 2 4
     let b := settle 1 2 7
@@ -243,7 +240,7 @@ theorem refusal_changes :
     simp [Action.next, settle, single, settlement, exampleStore, h]
 
 /-- Even the safe settle/roll swap cannot hide an intermediate balance query. -/
-theorem intermediate_differs :
+example :
     (settle 1 2 4).next (exampleStore 2) 4 ≠
       (roll 1 12).next (exampleStore 2) 4 := by decide
 

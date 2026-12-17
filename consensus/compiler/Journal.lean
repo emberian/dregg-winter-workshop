@@ -118,19 +118,17 @@ theorem obligations (xs : File) (rs : List Restart) (endSlot : Nat)
 private def first : Frame := ⟨10002, 24720, 1⟩
 private def second : Frame := ⟨10019, 24720, 2⟩
 
-theorem mixed_boundary :
+example :
     run [first, second] [⟨[], 63432, true⟩] = ([first, second], 0) ∧
     run [first, second] [⟨[], 63433, false⟩] = ([first, second], 0) ∧
     run [first, second] [⟨[], 63433, true⟩, ⟨[], 63449, true⟩] = ([second], 24720) ∧
     run [first, second] [⟨[], 63433, true⟩, ⟨[], 63450, true⟩] = ([], 24720) := by decide
 
 -- Even a one-slot overstatement can invalidate the conclusion at the actual boundary.
-theorem clock_matters :
+example :
     due 63432 (run [first, second] [⟨[], 63433, true⟩]).1 ≠ due 63432 [first, second] := by decide
 
 #print axioms amortized
 #print axioms window_exact
 #print axioms obligations
-#print axioms mixed_boundary
-#print axioms clock_matters
 end Journal

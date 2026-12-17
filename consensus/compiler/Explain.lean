@@ -206,7 +206,7 @@ def demo : String := describe examplePlan ⟨10,[1]⟩ exampleFunds
 
 /-- Neither adding one lamport nor starting one slot earlier alone
 repairs the first branch. The second branch needs only the keeper. -/
-theorem example_repairs :
+example :
     let topUp := fun i : Nat => exampleFunds i + (if i == 0 then 1 else 0)
     ¬runs examplePlan ⟨10,[1]⟩ exampleFunds ∧
     ¬runs examplePlan ⟨10,[1]⟩ topUp ∧
@@ -217,7 +217,7 @@ theorem example_repairs :
 
 /-- The checker rejects a fabricated balance, a pruned controller
 alternative, and the same failure against a repaired context. -/
-theorem example_tampering :
+example :
     (Id.run do
       let c : Context := ⟨10,[1]⟩
       let some f := explain examplePlan c exampleFunds | return false

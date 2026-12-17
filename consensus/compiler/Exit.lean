@@ -143,13 +143,24 @@ def quote (q : Request) (complete : Bool) (m : Mode) : Option Nat :=
     required (program q complete m) (context q) q.fee
   else none
 
+private theorem repeated (a : Action) (role : a.role = 0) (n : Nat) (p : Plan) :
+    single ((List.replicate n a).foldr Plan.act p) = single p := by
+  induction n with
+  | zero => rfl
+  | succ n ih => simp [List.replicate_succ, single, role, ih]
+
+/-- Every request compiles to a plan with the single operator role, so
+the boundary in `required` never rejects an exit program. -/
+theorem one_role (q : Request) (complete : Bool) (m : Mode) :
+    single (program q complete m) = true := by
+  cases m <;> simp [program, branch, single, requireKeys, repeated]
+
 theorem quote_exact (q : Request) (complete : Bool) (m : Mode) (available : Nat)
-    (bounds : 0 < q.turns ∧ q.turns ≤ 36 ∧ 0 < q.latency ∧ q.latency ≤ 1000)
-    (one : single (program q complete m) = true) :
+    (bounds : 0 < q.turns ∧ q.turns ≤ 36 ∧ 0 < q.latency ∧ q.latency ≤ 1000) :
     (∃ n, quote q complete m = some n ∧ n ≤ available) ↔
       q.fee ≤ available ∧ runs (program q complete m) (context q) (funds (available-q.fee)) := by
   simpa [quote, bounds.1, bounds.2.1, bounds.2.2.1, bounds.2.2.2] using
-    required_exact (program q complete m) (context q) one q.fee available
+    required_exact (program q complete m) (context q) (one_role q complete m) q.fee available
 
 example : quote ⟨10,85,36,2,5000,890880,946560,true,true,true⟩ true .pay = some 2078120 := by decide +kernel
 

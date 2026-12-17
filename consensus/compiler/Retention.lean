@@ -66,7 +66,7 @@ private def lastOne : Candidate := ⟨0, 0, [1]⟩
 private def sibling : Candidate := ⟨1, 32, [1, 15]⟩
 private def opening : Candidate := ⟨2, 128, [1, 15]⟩
 
-theorem receipt_controls :
+example :
     select [1] [opening, sibling, lastOne] = some lastOne ∧
     select [15] [lastOne] = none ∧
     select [15] [opening, lastOne] = some opening ∧
@@ -74,7 +74,7 @@ theorem receipt_controls :
 
 /-- Two obligations with individually cheap witnesses. Only a bundle
 serving both is admissible before we know which one will be needed. -/
-theorem sharing_controls :
+example :
     let left : Candidate := ⟨0, 32, [0]⟩
     let right : Candidate := ⟨1, 32, [1]⟩
     let both : Candidate := ⟨2, 64, [0, 1]⟩

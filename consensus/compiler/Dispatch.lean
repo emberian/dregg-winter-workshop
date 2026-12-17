@@ -213,6 +213,32 @@ theorem accepted_exact (now latency cash floor : Nat) (jobs : List Job) :
       Ready now latency cash floor jobs 0 0 := by
   simpa [Report.accepted] using report_exact now latency cash floor jobs 0 0
 
+/-- A cash-only booking (zero packets) adds its quote to the purse and
+changes nothing in the timed schedule. -/
+theorem cleanup_untimed (now latency cash floor : Nat) (j : Job) (jobs : List Job)
+    (cash_only : j.packets = 0) :
+    (report now latency cash floor (j :: jobs)).delay = (report now latency cash floor jobs).delay ∧
+    (report now latency cash floor (j :: jobs)).needed = j.quote + (report now latency cash floor jobs).needed := by
+  constructor
+  · simp [report, timed, cash_only]
+  · simp only [report, total, List.map_cons, List.sum_cons]
+    omega
+
+/-- Acceptance does not depend on the order in which jobs are submitted. -/
+theorem accepted_perm (now latency cash floor : Nat) {jobs other : List Job}
+    (p : jobs.Perm other) :
+    (report now latency cash floor jobs).accepted = (report now latency cash floor other).accepted := by
+  apply Bool.eq_iff_iff.mpr
+  rw [accepted_exact, accepted_exact]
+  have cost : total floor jobs = total floor other := by
+    unfold total
+    rw [(p.map Job.quote).sum_nat]
+  have due : (timed jobs).Perm (timed other) := p.filter _
+  unfold Ready
+  rw [cost]
+  exact and_congr Iff.rfl
+    ⟨fun ⟨s, hs, m⟩ => ⟨s, hs.trans due, m⟩, fun ⟨s, hs, m⟩ => ⟨s, hs.trans due.symm, m⟩⟩
+
 private def first : Job := ⟨"alpha",37,85,2078120⟩
 private def second : Job := ⟨"beta",37,85,2078120⟩
 private def cleanup : Job := ⟨"cleanup",0,0,900880⟩
@@ -220,7 +246,7 @@ private def cleanup : Job := ⟨"cleanup",0,0,900880⟩
 /-- The Agave wallet's two jobs can each fit its original timeline and
 still overload a shared timeline. Cash-only cleanup does not compete for
 the pre-expiry queue. All quotes include their individual funding fee. -/
-theorem controls :
+example :
     (report 10 2 2969000 890880 [first]).accepted = true ∧
     (report 10 2 2969000 890880 [second]).accepted = true ∧
     report 10 2 3869880 890880 [first, second] = ⟨5047120,1177240,⟨74,some second⟩⟩ ∧

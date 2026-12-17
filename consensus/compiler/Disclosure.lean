@@ -200,15 +200,15 @@ def ackHistories (retry : Bool) : List History :=
 /-- 0 = missing reply, 1 = authenticated admission status, 2 = full journal. -/
 def ackCatalog : List Field := [⟨0,1⟩, ⟨1,2⟩, ⟨2,9⟩]
 
-theorem ack_single : synthesize (ackHistories false) ackCatalog = some [⟨1,2⟩] := by
+example : synthesize (ackHistories false) ackCatalog = some [⟨1,2⟩] := by
   decide
 
-theorem ack_retry :
+example :
     synthesize (ackHistories true) ackCatalog = some [] ∧
     decideAction (ackHistories true) [] [] = some 2 := by
   decide
 
-theorem ack_reply_insufficient :
+example :
     ¬ Sufficient (ackHistories false) [⟨0,1⟩] := by
   rw [← valid_iff]
   decide
@@ -222,7 +222,7 @@ def ac : History := ⟨[0,2], fun _ => 1⟩
 def triple : List History := [ab,bc,ac]
 def bitField : Field := ⟨3,1⟩
 
-theorem three_way :
+example :
     Sufficient [ab,bc] [] ∧ Sufficient [bc,ac] [] ∧ Sufficient [ab,ac] [] ∧
     ¬ Sufficient triple [] ∧ synthesize triple [] = none ∧
     synthesize triple [bitField] = some [bitField] ∧

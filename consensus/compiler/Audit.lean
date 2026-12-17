@@ -17,7 +17,9 @@ import Remedy
 #print axioms Portfolio.reserve_exact
 #print axioms Portfolio.sharp
 
+#print axioms Exit.one_role
 #print axioms Exit.quote_exact
+#print axioms Portfolio.reserve_mono
 
 #print axioms Coverage.recheck_exact
 #print axioms Remedy.suggestion_safe
