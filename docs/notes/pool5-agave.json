@@ -1,0 +1,56 @@
+{
+  "signature": "5ZwapzCbRRnUqNMR8hTxF3Ux2VCzWgf19VB9xxUS4cnBRhYkjmwtz4QVbkqzXdxRzXtxSufGNFbUCcrFNckfH1gx",
+  "slot": 395,
+  "commitment": "finalized",
+  "logs": [
+    "Program ComputeBudget111111111111111111111111111111 invoke [1]",
+    "Program ComputeBudget111111111111111111111111111111 success",
+    "Program ComputeBudget111111111111111111111111111111 invoke [1]",
+    "Program ComputeBudget111111111111111111111111111111 success",
+    "Program 4wrNLFWSEBbQPbPRT6rJYJnd7aULW8V62YgtTBh9UW4a invoke [1]",
+    "Program BjY7RhDXchJM1QKXgnzjV3WWU14EgBDBf9j9ubmTZ1PS invoke [2]",
+    "Program BjY7RhDXchJM1QKXgnzjV3WWU14EgBDBf9j9ubmTZ1PS consumed 367 of 1374224 compute units",
+    "Program return: BjY7RhDXchJM1QKXgnzjV3WWU14EgBDBf9j9ubmTZ1PS UFFWRVJGMDIXveCeEqRB0DoTkKyty9X3U5feOtCw8D93H/z8F8bUPcG35LyXpnp3Bb/X3oUw4m342CuxLxaKvbWOx0J3uofmAQABAOoBBAA=",
+    "Program BjY7RhDXchJM1QKXgnzjV3WWU14EgBDBf9j9ubmTZ1PS success",
+    "Program 11111111111111111111111111111111 invoke [2]",
+    "Program 11111111111111111111111111111111 success",
+    "Program 11111111111111111111111111111111 invoke [2]",
+    "Program 11111111111111111111111111111111 success",
+    "Program data: RFJHRElTQzI= dUJtWPBMbA5EyZWAw51OLdj/DeJ9RJ2mBWgEjMWMngQ= bu0V3AkuWLhv/lcAmONi6irIqCFwU/xbrMmG071Phlc= 2BEqqS7kcwEEojA+myR85cIllvTFE385YjX1Y4sq544= AQAAAA== lxBQA6qBKJFzZLfKPs8f3CnIL/Tq2gNyaJnUOtL1Dig= E4Z85ETnBX2VIDnL1lfLg15S0cQxm9dMOKK7sR3z5ro= E5Jr2BW0NZgum0g//j4872rCnoFkO1+VJC30wYqjiH8= kEyhh8qSu7IkP8C5JbSOmLk3wbTK8Y21nNosiAEGwJQ=",
+    "Program 4wrNLFWSEBbQPbPRT6rJYJnd7aULW8V62YgtTBh9UW4a consumed 185863 of 1399700 compute units",
+    "Program 4wrNLFWSEBbQPbPRT6rJYJnd7aULW8V62YgtTBh9UW4a success"
+  ],
+  "count": 3,
+  "liability": 25000000,
+  "backing": 25000000,
+  "root": "2a95b847c53b9ef36312fee3a7cf11bb4f34269d9ebe6f4f0920bf54c12d3b24",
+  "burns": [
+    {
+      "nullifier": "97105003aa8128917364b7ca3ecf1fdc29c82ff4eada03726899d43ad2f50e28",
+      "marker": "6N6CqpHLT27J8cEg8XiQaYge2KDA64wTZXXQnWuixEVs",
+      "owner": "4wrNLFWSEBbQPbPRT6rJYJnd7aULW8V62YgtTBh9UW4a",
+      "spentSlot": 395,
+      "spent": true
+    },
+    {
+      "nullifier": "13867ce444e7057d952039cbd657cb835e52d1c4319bd74c38a2bbb11df3e6ba",
+      "marker": "63UoBY56CKbwCHoGMiLgr2qtz7B8pfUCiAsgNdyj56r7",
+      "owner": "4wrNLFWSEBbQPbPRT6rJYJnd7aULW8V62YgtTBh9UW4a",
+      "spentSlot": 395,
+      "spent": true
+    }
+  ],
+  "program": "4wrNLFWSEBbQPbPRT6rJYJnd7aULW8V62YgtTBh9UW4a",
+  "verifier": "BjY7RhDXchJM1QKXgnzjV3WWU14EgBDBf9j9ubmTZ1PS",
+  "pool": "BYu5TXc1CJLw1Z5GjFmAauyXVNuQ7CrpGx6PH4HY5Bwc",
+  "vault": "4Eu7D8ccKLYnNcZWbeApg3zWZo9VkAHj7htJaxBrxShM",
+  "tokenVault": "77qaAe5QTXQGYryXwr5T3A4TSfDqou2UBpHzvKfqQcfi",
+  "relayer": "GmaDrppBC7P5ARKV8g3djiwP89vz1jLK23V2GBjuAEGB",
+  "cu": 90751465,
+  "peakCu": 1163424,
+  "finalCu": 186163,
+  "fees": 1979377,
+  "packets": 376,
+  "bytes": 364078,
+  "maxBytes": 1201
+}
