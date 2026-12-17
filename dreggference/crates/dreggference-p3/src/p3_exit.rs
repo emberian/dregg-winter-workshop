@@ -539,12 +539,13 @@ fn committed(
     })
 }
 
-fn prove(
+/// The packet the prover would release, before its screen.
+fn attempt(
     plan: &Permutation,
     public: &Request,
     opening: &Opening,
     seed: [u8; 32],
-) -> Result<Vec<u8>, String> {
+) -> Result<(Circuit, Vec<u8>), String> {
     let Committed {
         cs,
         gates,
@@ -585,6 +586,17 @@ fn prove(
     packet.extend(tape.rounds);
     packet.extend(encode(&[y]));
     packet.extend(tail);
+    Ok((cs, packet))
+}
+
+fn prove(
+    plan: &Permutation,
+    public: &Request,
+    opening: &Opening,
+    seed: [u8; 32],
+) -> Result<Vec<u8>, String> {
+    #[cfg_attr(not(all(workshop_p3, p3_rank_check)), allow(unused_variables))]
+    let (cs, packet) = attempt(plan, public, opening, seed)?;
     // The screen before release, as for S03: it reads only the public
     // transcript of this packet, replayed by the verifier. A refusal returns
     // an error and no packet; it never retries with the same seed.
@@ -1061,6 +1073,24 @@ mod measured {
             fixed.algebra
         );
         fixed
+    }
+
+    /// Where the screen's high side stands on the payment test's withdrawal:
+    /// the rank of each row group on the screen's columns.
+    #[test]
+    fn exitp_high_ranks_at_a_fixed_seed() {
+        let (statement, opening) = crate::exit_opening(&crate::p3_native::sample_exit()).unwrap();
+        let public = request_words(&crate::encode(&statement));
+        let (cs, packet) = attempt(&KECCAK, &public, &opening, [198; 32]).unwrap();
+        let recorder = Recorder::default();
+        let verified = verify(&KECCAK, &public, &packet, recorder.clone()).unwrap();
+        let (draws, index) =
+            p3_native_ring::extract(&recorder.recorded(), [27, 18], [6, 3], 6).unwrap();
+        let tape = hiding::exit_tape(verified.meta, &draws, &index).unwrap();
+        let ranks = hiding::high_ranks(&hiding::EXIT, used(&cs), &tape);
+        let sides = |emit: &mut dyn FnMut(usize, usize, &[Term])| forms(&cs, emit);
+        let screen = hiding::rank(&hiding::EXIT, &sides, used(&cs), &tape);
+        eprintln!("ExitP high side: {ranks}; screen {screen:?}");
     }
 
     #[test]

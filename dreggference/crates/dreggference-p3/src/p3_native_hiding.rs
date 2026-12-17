@@ -847,6 +847,44 @@ pub(crate) fn rank(
     })
 }
 
+/// The high side of the screen at one tape, row group by row group: for the
+/// switching rows alone, then with the out-of-domain rows, then with the
+/// opened positions, the number of rows and the rank on the share-pair and
+/// free-block columns; and the number of free blocks.
+#[cfg(test)]
+pub(crate) fn high_ranks(shape: &Shape, mut used: Vec<bool>, tape: &Tape) -> String {
+    for i in 0..shape.masks {
+        for j in 0..3 {
+            used[shape.mask_at + 4 * i + j] = true;
+        }
+    }
+    let free: Vec<_> = used
+        .chunks_exact(shape.block())
+        .enumerate()
+        .filter_map(|(i, b)| (!b.contains(&true)).then_some(i))
+        .collect();
+    let rows: Vec<Vec<K>> = high(shape, tape)
+        .iter()
+        .map(|row| {
+            (0..256)
+                .map(|i| row[i] + row[256 + i])
+                .chain(free.iter().map(|&g| row[g]))
+                .collect()
+        })
+        .collect();
+    let ends = [192, 192 + 3 * tape.ood.len(), rows.len()];
+    let ranks: Vec<_> = ends
+        .iter()
+        .map(|&n| (n, reduce(&mut rows[..n].to_vec()).len()))
+        .collect();
+    format!(
+        "free blocks {}, columns {}, (rows, rank) {ranks:?}, selected {}",
+        free.len(),
+        256 + free.len(),
+        tape.selected.len()
+    )
+}
+
 fn field(b: &[u8]) -> F {
     F::new(core::array::from_fn(|j| {
         K::from_le_bytes(core::array::from_fn(|i| b[8 * j + i]))
