@@ -175,6 +175,7 @@ impl Key {
                 ],
                 pow_nonce: 0,
                 canopies: vec![],
+                digest_width: dsig_binfield::merkle::DigestWidth::W48,
             },
         };
         let trees = core::array::from_fn(|_| vec![[0; 48]; 256]);

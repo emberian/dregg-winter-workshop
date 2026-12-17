@@ -1,6 +1,6 @@
 //! Production witness advice for a receiver-registered uniform PCS opening book.
 use super::*;
-use dsig_binfield::merkle::{bin_hash_node, hash_leaf_ext, hash_leaf_gf64};
+use dsig_binfield::merkle::{DigestWidth, bin_hash_node, hash_leaf_ext, hash_leaf_gf64};
 use dsig_binfield::pcs::{dual_x_frob_tables, dual_y_frob_tables, final_codeword, powers_alpha, OpenedFibers, OpeningEncoding, RingFrobCoeffs, Subspaces};
 #[cfg(test)]
 use dsig_binfield::pcs::TreeOpening;
@@ -220,7 +220,7 @@ pub(super) fn replay(k: &Kat, params: &BinPcsParams) -> (ReplayOut, Vec<Vec<u64>
 }
 
 fn replay_impl(k: &Kat, params: &BinPcsParams) -> (ReplayOut, Vec<Vec<u64>>) {
-    let pf = BinPcsProof::from_bytes(&k.proof).expect("a proof");
+    let pf = BinPcsProof::from_bytes(&k.proof, params.digest_width()).expect("a proof");
     let mut d = match k.bound_state {
         Some(st) => WordDuplex::from_aligned(st),
         None => WordDuplex::new(&k.proto),
@@ -415,12 +415,12 @@ fn queue_climb(tree: u64, h: usize, leaves: &[(u64, BinDigest)], sibs: &[BinDige
         let index = parent - (1u64 << depth_from_root);
         let node = if hp + 1 < q.len() && q[hp + 1].0 == n ^ 1 {
             hp += 2;
-            bin_hash_node(tree, level, index, &d, &q[hp - 1].1)
+            bin_hash_node(DigestWidth::W48, tree, level, index, &d, &q[hp - 1].1)
         } else {
             let Some(s) = sibs.get(sp) else { break };
             sp += 1;
             hp += 1;
-            if n % 2 == 0 { bin_hash_node(tree, level, index, &d, s) } else { bin_hash_node(tree, level, index, s, &d) }
+            if n % 2 == 0 { bin_hash_node(DigestWidth::W48, tree, level, index, &d, s) } else { bin_hash_node(DigestWidth::W48, tree, level, index, s, &d) }
         };
         q.push((parent, node));
         if parent == 1 {
@@ -431,7 +431,7 @@ fn queue_climb(tree: u64, h: usize, leaves: &[(u64, BinDigest)], sibs: &[BinDige
 }
 
 /// Build the `2^(c + 1)`-slot addressed canopy heap (`heap[2^c + i] = canopy[i]`, `heap[1] = root`,
-/// `heap[node] = bin_hash_node(tree, h - depth, idx, heap[2*node], heap[2*node+1])`).
+/// `heap[node] = bin_hash_node(DigestWidth::W48, tree, h - depth, idx, heap[2*node], heap[2*node+1])`).
 fn build_canopy_heap(tree: u64, h: usize, c: usize, canopy: &[BinDigest]) -> Vec<[u64; 6]> {
     let mut heap = vec![[0u8; BIN_DIGEST_BYTES]; 1usize << (c + 1)];
     let base = 1usize << c;
@@ -442,7 +442,7 @@ fn build_canopy_heap(tree: u64, h: usize, c: usize, canopy: &[BinDigest]) -> Vec
         let start = 1usize << d;
         for idx in 0..start {
             let node = start + idx;
-            heap[node] = bin_hash_node(tree, lvl, idx as u64, &heap[2 * node], &heap[2 * node + 1]);
+            heap[node] = bin_hash_node(DigestWidth::W48, tree, lvl, idx as u64, &heap[2 * node], &heap[2 * node + 1]);
         }
     }
     heap.iter().map(dwords).collect()

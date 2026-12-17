@@ -969,7 +969,7 @@ impl QromJortsBatchProof {
             lo_rounds.push([ext(&mut rest)?, ext(&mut rest)?]);
         }
         let table_eval = ext(&mut rest)?;
-        let commit_proof = BatchCommitProof::from_bytes(rest)?;
+        let commit_proof = BatchCommitProof::from_bytes(rest, BinTarget::Qrom128.digest_width())?;
         Some(Self { hints, wiring: WiringProof { hi_rounds, family_evals, lo_rounds, table_eval }, commit_proof })
     }
 }

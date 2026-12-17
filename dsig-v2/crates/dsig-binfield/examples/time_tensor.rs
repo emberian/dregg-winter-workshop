@@ -310,7 +310,7 @@ fn main() {
     let mut wire = proof.opening.to_bytes();
     let pcs_bytes = wire.len();
     wire[0] ^= 1;
-    if let Some(bad) = BinPcsProof::from_bytes(&wire) {
+    if let Some(bad) = BinPcsProof::from_bytes(&wire, dsig_binfield::merkle::DigestWidth::W48) {
         proof.opening = bad;
         assert!(!verify(&reads, &proof));
     }

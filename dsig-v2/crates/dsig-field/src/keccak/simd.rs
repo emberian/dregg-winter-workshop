@@ -12,7 +12,8 @@
 #[cfg(feature = "std")]
 use std::sync::OnceLock;
 
-use super::{DIGEST_BYTES, DIGEST48_BYTES, DOMAIN_NODE, DOMAIN_SALTED_NODE, Digest, Digest32, Digest48, RATE, RC, State, keccak_p, round};
+use crate::binmerkle::DigestWidth;
+use super::{DIGEST_BYTES, DOMAIN_NODE, DOMAIN_SALTED_NODE, Digest, Digest32, Digest48, RATE, RC, State, keccak_p, round};
 
 /// Active multi-way Keccak SIMD backend.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -378,41 +379,53 @@ pub fn hash_salted_nodes_batch(tree_salt: &[u8; 32], first_parent_idx: u64, chil
         .expect("hash_salted_nodes_batch requires valid child slice and non-overflowing node indices");
 }
 
-/// Padded 120-byte state of an addressed 48-byte Merkle node (`notes/wire.md` 3.1):
-/// `TurboSHAKE256(left || right || le64(tree) || le64(level) || le64(index), DOMAIN_NODE, 48)`.
+/// Padded state of an addressed Merkle node of `w`-word digests (`notes/wire.md` 3.1):
+/// `TurboSHAKE256(left[..w] || right[..w] || le64(tree) || le64(level) || le64(index), DOMAIN_NODE)`:
+/// words `0..w` and `w..2w` the children, `2w..2w + 3` the address, `2w + 3` the domain byte and
+/// word 16 the pad bit (`2w + 24 <= 120` of the 136 rate bytes).
 #[inline(always)]
-pub(crate) fn load_addressed_node48_state(
+pub(crate) fn load_addressed_node_state(
+    width: DigestWidth,
     tree: u64,
     level: u32,
     index: u64,
     left: &Digest48,
     right: &Digest48,
 ) -> State {
+    let w = width.words();
     let mut s = [0u64; 25];
-    for i in 0..6 {
+    for i in 0..w {
         s[i] = u64::from_le_bytes(left[8 * i..8 * i + 8].try_into().unwrap());
+        s[w + i] = u64::from_le_bytes(right[8 * i..8 * i + 8].try_into().unwrap());
     }
-    for i in 0..6 {
-        s[6 + i] = u64::from_le_bytes(right[8 * i..8 * i + 8].try_into().unwrap());
-    }
-    s[12] = tree;
-    s[13] = level as u64;
-    s[14] = index;
-    s[15] = DOMAIN_NODE as u64;
+    s[2 * w] = tree;
+    s[2 * w + 1] = level as u64;
+    s[2 * w + 2] = index;
+    s[2 * w + 3] = DOMAIN_NODE as u64;
     s[16] = 0x8000_0000_0000_0000;
     s
 }
 
-/// Checked variant of [`hash_addressed_nodes48_batch`]: validates `children.len() >= 2 * parents.len()`
+/// The first `width` bytes of a permuted state, zero-padded to 48.
+#[inline(always)]
+pub(crate) fn store_digest_width(words: &[u64], width: DigestWidth) -> Digest48 {
+    let mut out = [0u8; 48];
+    for i in 0..width.words() {
+        out[8 * i..8 * i + 8].copy_from_slice(&words[i].to_le_bytes());
+    }
+    out
+}
+
+/// Checked variant of [`hash_addressed_nodes_batch`]: validates `children.len() >= 2 * parents.len()`
 /// and checks that `first_index + (parents.len() - 1)` does not overflow `u64`.
-pub fn try_hash_addressed_nodes48_batch(
+pub fn try_hash_addressed_nodes_batch(
+    digest: DigestWidth,
     tree: u64,
     level: u32,
     first_index: u64,
     children: &[Digest48],
     parents: &mut [Digest48],
 ) -> Result<(), NodeBatchError> {
-    const { assert!(DIGEST48_BYTES == 48) };
     let n = parents.len();
     validate_children_len(children.len(), n)?;
     validate_index_range(first_index, n)?;
@@ -423,7 +436,8 @@ pub fn try_hash_addressed_nodes48_batch(
         while j + 8 <= n {
             // SAFETY: AVX-512F was verified by `backend()`, and slice/index bounds are checked above.
             unsafe {
-                hash_addressed_nodes48_x8_avx512(
+                hash_addressed_nodes_x8_avx512(
+                    digest,
                     tree,
                     level,
                     first_index + j as u64,
@@ -441,7 +455,8 @@ pub fn try_hash_addressed_nodes48_batch(
     while j + w <= n && w > 1 {
         for k in 0..w {
             let idx = first_index + (j + k) as u64;
-            states[k] = load_addressed_node48_state(
+            states[k] = load_addressed_node_state(
+                digest,
                 tree,
                 level,
                 idx,
@@ -451,31 +466,32 @@ pub fn try_hash_addressed_nodes48_batch(
         }
         keccak_p12_batch(&mut states[..w]);
         for k in 0..w {
-            store_digest(&states[k], &mut parents[j + k]);
+            parents[j + k] = store_digest_width(&states[k], digest);
         }
         j += w;
     }
     while j < n {
         let idx = first_index + j as u64;
-        let mut s = load_addressed_node48_state(tree, level, idx, &children[2 * j], &children[2 * j + 1]);
+        let mut s = load_addressed_node_state(digest, tree, level, idx, &children[2 * j], &children[2 * j + 1]);
         keccak_p(&mut s, 12);
-        store_digest(&s, &mut parents[j]);
+        parents[j] = store_digest_width(&s, digest);
         j += 1;
     }
     Ok(())
 }
 
-/// Hash `parents.len()` pairs of adjacent 48-byte `children` (`children.len() >= 2 * parents.len()`)
-/// at `(tree, level, first_index + j)` using multi-way SIMD `Keccak-p[1600, 12]`.
-pub fn hash_addressed_nodes48_batch(
+/// Hash `parents.len()` pairs of adjacent `children` digests of `width` (`children.len() >= 2 *
+/// parents.len()`) at `(tree, level, first_index + j)` using multi-way SIMD `Keccak-p[1600, 12]`.
+pub fn hash_addressed_nodes_batch(
+    digest: DigestWidth,
     tree: u64,
     level: u32,
     first_index: u64,
     children: &[Digest48],
     parents: &mut [Digest48],
 ) {
-    try_hash_addressed_nodes48_batch(tree, level, first_index, children, parents)
-        .expect("hash_addressed_nodes48_batch requires valid child slice and non-overflowing node indices");
+    try_hash_addressed_nodes_batch(digest, tree, level, first_index, children, parents)
+        .expect("hash_addressed_nodes_batch requires valid child slice and non-overflowing node indices");
 }
 
 // ================================================================================================
@@ -814,7 +830,8 @@ unsafe fn hash_nodes_x8_avx512<const N: usize>(children: &[[u8; N]], parents: &m
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f")]
-unsafe fn hash_addressed_nodes48_x8_avx512(
+unsafe fn hash_addressed_nodes_x8_avx512(
+    digest: DigestWidth,
     tree: u64,
     level: u32,
     first_index: u64,
@@ -825,12 +842,15 @@ unsafe fn hash_addressed_nodes48_x8_avx512(
     debug_assert_eq!(children.len(), 16);
     debug_assert_eq!(parents.len(), 8);
     let zero = _mm512_setzero_si512();
+    let dw = digest.words();
     let mut rows = [[0u64; 16]; 8];
     let ptr = children.as_ptr().cast::<u8>();
     for (k, row) in rows.iter_mut().enumerate() {
-        for (i, w) in row[..12].iter_mut().enumerate() {
-            // SAFETY: pair `k` is bytes `96k .. 96(k + 1)` of the 16 contiguous 48-byte children.
-            *w = u64::from_le(unsafe { ptr.add(8 * (12 * k + i)).cast::<u64>().read_unaligned() });
+        for i in 0..dw {
+            // SAFETY: pair `k` is bytes `96k .. 96(k + 1)` of the 16 contiguous 48-byte children,
+            // and word `i < dw <= 6` of each child lies inside it.
+            row[i] = u64::from_le(unsafe { ptr.add(96 * k + 8 * i).cast::<u64>().read_unaligned() });
+            row[dw + i] = u64::from_le(unsafe { ptr.add(96 * k + 48 + 8 * i).cast::<u64>().read_unaligned() });
         }
     }
     let mut a = [zero; 25];
@@ -838,14 +858,14 @@ unsafe fn hash_addressed_nodes48_x8_avx512(
     let hi_rows: [__m512i; 8] = core::array::from_fn(|k| unsafe { _mm512_loadu_si512(rows[k].as_ptr().add(8).cast()) });
     a[..8].copy_from_slice(&transpose8x8_u64_avx512(lo_rows));
     let hi_cols = transpose8x8_u64_avx512(hi_rows);
-    a[8..12].copy_from_slice(&hi_cols[..4]);
-    a[12] = _mm512_set1_epi64(tree as i64);
-    a[13] = _mm512_set1_epi64((level as u64) as i64);
-    a[14] = _mm512_add_epi64(
+    a[8..2 * dw].copy_from_slice(&hi_cols[..2 * dw - 8]);
+    a[2 * dw] = _mm512_set1_epi64(tree as i64);
+    a[2 * dw + 1] = _mm512_set1_epi64((level as u64) as i64);
+    a[2 * dw + 2] = _mm512_add_epi64(
         _mm512_set1_epi64(first_index as i64),
         _mm512_set_epi64(7, 6, 5, 4, 3, 2, 1, 0),
     );
-    a[15] = _mm512_set1_epi64(DOMAIN_NODE as i64);
+    a[2 * dw + 3] = _mm512_set1_epi64(DOMAIN_NODE as i64);
     a[16] = _mm512_set1_epi64(0x8000_0000_0000_0000u64 as i64);
 
     keccak_p_x8_avx512_core::<12>(&mut a);
@@ -855,7 +875,7 @@ unsafe fn hash_addressed_nodes48_x8_avx512(
     for k in 0..8 {
         // SAFETY: `tmp` is 64 writable bytes.
         unsafe { _mm512_storeu_si512(tmp.as_mut_ptr().cast(), out_rows[k]) };
-        store_digest(&tmp, &mut parents[k]);
+        parents[k] = store_digest_width(&tmp, digest);
     }
 }
 
@@ -1631,28 +1651,32 @@ mod tests {
     }
 
     #[test]
-    fn simd_hash_addressed_nodes48_batch_matches_turboshake() {
-        use crate::keccak::{hash_addressed_node48, turboshake256};
+    fn simd_hash_addressed_nodes_batch_matches_turboshake_at_every_width() {
+        use crate::keccak::{hash_addressed_node, turboshake256};
         let mut rng = SplitMix64::new(0xADD4_0048);
-        for pairs in [0usize, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 25] {
-            let children = random_digests::<48>(&mut rng, 2 * pairs);
-            let mut got = vec![[0u8; 48]; pairs];
-            let tree = 3u64;
-            let level = 7u32;
-            let first_idx = 100u64;
-            hash_addressed_nodes48_batch(tree, level, first_idx, &children, &mut got);
-            for j in 0..pairs {
-                let idx = first_idx + j as u64;
-                let mut cat = [0u8; 120];
-                cat[..48].copy_from_slice(&children[2 * j]);
-                cat[48..96].copy_from_slice(&children[2 * j + 1]);
-                cat[96..104].copy_from_slice(&tree.to_le_bytes());
-                cat[104..112].copy_from_slice(&(level as u64).to_le_bytes());
-                cat[112..120].copy_from_slice(&idx.to_le_bytes());
-                let mut want = [0u8; 48];
-                turboshake256(&cat, DOMAIN_NODE, &mut want);
-                assert_eq!(got[j], want, "pair {j}/{pairs}");
-                assert_eq!(hash_addressed_node48(tree, level, idx, &children[2 * j], &children[2 * j + 1]), want);
+        for width in DigestWidth::ALL {
+            let dw = width.bytes();
+            for pairs in [0usize, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 25] {
+                let mut children = random_digests::<48>(&mut rng, 2 * pairs);
+                children.iter_mut().for_each(|c| c[dw..].fill(0));
+                let mut got = vec![[0u8; 48]; pairs];
+                let tree = 3u64;
+                let level = 7u32;
+                let first_idx = 100u64;
+                hash_addressed_nodes_batch(width, tree, level, first_idx, &children, &mut got);
+                for j in 0..pairs {
+                    let idx = first_idx + j as u64;
+                    let mut cat = [0u8; 120];
+                    cat[..dw].copy_from_slice(&children[2 * j][..dw]);
+                    cat[dw..2 * dw].copy_from_slice(&children[2 * j + 1][..dw]);
+                    cat[2 * dw..2 * dw + 8].copy_from_slice(&tree.to_le_bytes());
+                    cat[2 * dw + 8..2 * dw + 16].copy_from_slice(&(level as u64).to_le_bytes());
+                    cat[2 * dw + 16..2 * dw + 24].copy_from_slice(&idx.to_le_bytes());
+                    let mut want = [0u8; 48];
+                    turboshake256(&cat[..2 * dw + 24], DOMAIN_NODE, &mut want[..dw]);
+                    assert_eq!(got[j], want, "{width:?} pair {j}/{pairs}");
+                    assert_eq!(hash_addressed_node(width, tree, level, idx, &children[2 * j], &children[2 * j + 1]), want);
+                }
             }
         }
     }
@@ -1694,7 +1718,7 @@ mod tests {
         // Empty batches succeed even at `first_index = u64::MAX`.
         assert_eq!(try_hash_nodes_batch_n::<32>(&[], &mut empty_p32), Ok(()));
         assert_eq!(try_hash_salted_nodes_batch(&salt, u64::MAX, &[], &mut empty_p32), Ok(()));
-        assert_eq!(try_hash_addressed_nodes48_batch(1, 2, u64::MAX, &[], &mut empty_p48), Ok(()));
+        assert_eq!(try_hash_addressed_nodes_batch(DigestWidth::W48, 1, 2, u64::MAX, &[], &mut empty_p48), Ok(()));
 
         // Single-element batch at `first_index = u64::MAX` succeeds (max index is `u64::MAX`).
         let ch32 = [[1u8; 32]; 2];
@@ -1702,7 +1726,7 @@ mod tests {
         assert_eq!(try_hash_salted_nodes_batch(&salt, u64::MAX, &ch32, &mut p32_one), Ok(()));
         let ch48 = [[2u8; 48]; 2];
         let mut p48_one = [[0u8; 48]; 1];
-        assert_eq!(try_hash_addressed_nodes48_batch(1, 2, u64::MAX, &ch48, &mut p48_one), Ok(()));
+        assert_eq!(try_hash_addressed_nodes_batch(DigestWidth::W48, 1, 2, u64::MAX, &ch48, &mut p48_one), Ok(()));
 
         // Two-element batch at `first_index = u64::MAX` overflows `u64` and must return IndexOverflow!
         let ch32_4 = [[1u8; 32]; 4];
@@ -1714,7 +1738,7 @@ mod tests {
         let ch48_4 = [[2u8; 48]; 4];
         let mut p48_two = [[0u8; 48]; 2];
         assert_eq!(
-            try_hash_addressed_nodes48_batch(1, 2, u64::MAX, &ch48_4, &mut p48_two),
+            try_hash_addressed_nodes_batch(DigestWidth::W48, 1, 2, u64::MAX, &ch48_4, &mut p48_two),
             Err(NodeBatchError::IndexOverflow { first_index: u64::MAX, count: 2 })
         );
 
@@ -1728,7 +1752,7 @@ mod tests {
             Err(NodeBatchError::InsufficientChildren { needed: 2, got: 1 })
         );
         assert_eq!(
-            try_hash_addressed_nodes48_batch(1, 2, 0, &ch48[..1], &mut p48_one),
+            try_hash_addressed_nodes_batch(DigestWidth::W48, 1, 2, 0, &ch48[..1], &mut p48_one),
             Err(NodeBatchError::InsufficientChildren { needed: 2, got: 1 })
         );
     }

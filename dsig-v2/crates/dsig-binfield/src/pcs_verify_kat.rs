@@ -84,7 +84,7 @@ struct Kat {
 impl Kat {
     /// Verify `bytes` as the Rust does and record the case.
     fn case(&mut self, name: &str, protocol: &[u8], params: &BinPcsParams, root: &BinDigest, claims: &Claims, bytes: &[u8]) -> String {
-        let v = match BinPcsProof::from_bytes(bytes) {
+        let v = match BinPcsProof::from_bytes(bytes, params.digest_width()) {
             None => "decode".to_string(),
             Some(p) => verdict(verify(params, &BinCommitment { root: *root }, claims, &p, &mut BinTranscript::new(protocol))),
         };

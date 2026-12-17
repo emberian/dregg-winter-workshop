@@ -103,7 +103,7 @@ fn bin_merkle_48b_addressed_matches_cpu_across_trees_widths_and_canopies() {
                 let path_len = height - depth;
                 for (j, &idx) in drawn.iter().enumerate() {
                     let leaf = hash_leaf_gf64(tree_id, idx as u64, &vals[idx * width..(idx + 1) * width]);
-                    let climbed = bin_climb_path(tree_id, idx, leaf, &gpu_paths[j * path_len..(j + 1) * path_len]);
+                    let climbed = bin_climb_path(dsig_binfield::merkle::DigestWidth::W48, tree_id, idx, leaf, &gpu_paths[j * path_len..(j + 1) * path_len]);
                     assert_eq!(climbed, canopy[idx >> path_len]);
                 }
             }

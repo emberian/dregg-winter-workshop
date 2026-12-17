@@ -44,7 +44,7 @@ impl BatchCommitProof {
         let gkr_bytes = self.gkr.to_bytes();
         let pcs_bytes = self.pcs.to_bytes();
         let mut w = Writer::with_capacity(BIN_DIGEST_BYTES + 2 * COUNT_BYTES + gkr_bytes.len() + pcs_bytes.len());
-        w.digest(&self.commitment.root);
+        w.digest_at(self.pcs.digest_width, &self.commitment.root);
         w.count(gkr_bytes.len());
         w.part(&gkr_bytes);
         w.count(pcs_bytes.len());
@@ -52,16 +52,18 @@ impl BatchCommitProof {
         w.finish()
     }
 
-    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+    /// Digests are `digest_width` bytes, the width of the opening's target
+    /// ([`BinTarget::digest_width`]).
+    pub fn from_bytes(bytes: &[u8], digest_width: dsig_binfield::merkle::DigestWidth) -> Option<Self> {
         let mut r = Reader::new(bytes);
-        let root = r.digest()?;
+        let root = r.digest_at(digest_width)?;
         let gkr_len = r.count()?;
         let gkr = GkrProof::from_bytes(r.part(gkr_len)?)?;
         let pcs_len = r.count()?;
         if r.remaining() != pcs_len {
             return None;
         }
-        let pcs = BinPcsProof::from_bytes(r.rest())?;
+        let pcs = BinPcsProof::from_bytes(r.rest(), digest_width)?;
         Some(Self { commitment: BinCommitment { root }, gkr, pcs })
     }
 }

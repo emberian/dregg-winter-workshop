@@ -60,9 +60,9 @@ fn decode_receipt(p: &TwistParams, bytes: &[u8]) -> Option<UmemChainProof> {
     let mut r = Reader::new(bytes);
     let first = decode_turn(p, part(&mut r)?)?;
     let second = decode_turn(p, part(&mut r)?)?;
-    let initial = UmemOpening::from_bytes(part(&mut r)?)?;
-    let shared = UmemOpening::from_bytes(part(&mut r)?)?;
-    let last = UmemOpening::from_bytes(r.rest())?;
+    let initial = UmemOpening::from_bytes(part(&mut r)?, PROFILE)?;
+    let shared = UmemOpening::from_bytes(part(&mut r)?, PROFILE)?;
+    let last = UmemOpening::from_bytes(r.rest(), PROFILE)?;
     Some(UmemChainProof {
         roots: vec![first.boundary.init_root, first.boundary.final_root, second.boundary.final_root],
         turns: vec![first, second],
@@ -122,7 +122,7 @@ fn bob(layout: &Layout, p: &TwistParams, pins: UmemBoundary, packet: &[u8]) -> R
     let private = r.part(32 + (8 << p.log_k)).ok_or(UmemChainError::Shape)?;
     let first_bytes = part(&mut r).ok_or(UmemChainError::Shape)?;
     let first = decode_turn(p, first_bytes).ok_or(UmemChainError::Shape)?;
-    let initial = UmemOpening::from_bytes(r.rest()).ok_or(UmemChainError::Shape)?;
+    let initial = UmemOpening::from_bytes(r.rest(), PROFILE).ok_or(UmemChainError::Shape)?;
     if first.boundary != pins {
         return Err(UmemChainError::BoundaryLinkMismatch { turn: 0 });
     }

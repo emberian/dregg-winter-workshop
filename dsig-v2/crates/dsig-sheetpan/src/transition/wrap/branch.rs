@@ -237,7 +237,7 @@ fn check_paths(shape: PathLayout) {
             let siblings: Vec<BinDigest> = (0..height)
                 .map(|l| [((q + l + 99) ^ stage) as u8; 48])
                 .collect();
-            let root = bin_climb_path(stage as u64, index, leaf, &siblings);
+            let root = bin_climb_path(dsig_binfield::merkle::DigestWidth::W48, stage as u64, index, leaf, &siblings);
             let route = r + 32 * q;
             words[route + 1 + stage] = index as u64;
             let output = k + 32 * (INSTANCES + TREE_BASE + shape.last[stage] * DRAWS + q);

@@ -194,7 +194,9 @@ impl UmemOpening {
         w.finish()
     }
 
-    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+    /// The opening of a memory committed at `profile` (its digest width is the width of the
+    /// profile's target).
+    pub fn from_bytes(bytes: &[u8], profile: BinZkProfile) -> Option<Self> {
         let mut r = Reader::new(bytes);
         r.tag(Self::WIRE_TAG)?;
         let n_rounds = r.count()?;
@@ -208,7 +210,7 @@ impl UmemOpening {
             rounds.push([c0, c2]);
         }
         let val = r.ext()?;
-        let pcs = BinPcsProof::from_bytes(r.rest())?;
+        let pcs = BinPcsProof::from_bytes(r.rest(), umem_target(profile).digest_width())?;
         Some(Self { rounds, val, pcs })
     }
 }

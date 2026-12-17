@@ -505,7 +505,7 @@ impl AggregateProof {
         let n = count(&mut rest)?;
         let hints = take(&mut rest, n.checked_mul(Hint::BYTES)?)?.as_chunks().0.iter().map(Hint::from_bytes).collect();
         let batch_len = count(&mut rest)?;
-        let batch = BatchCommitProof::from_bytes(take(&mut rest, batch_len)?)?;
+        let batch = BatchCommitProof::from_bytes(take(&mut rest, batch_len)?, BinTarget::Qrom128.digest_width())?;
         let (hi, families, lo) = (count(&mut rest)?, count(&mut rest)?, count(&mut rest)?);
         if rest.len() != BIN_EXT_BYTES.checked_mul(2usize.checked_mul(hi)?.checked_add(families)?.checked_add(2usize.checked_mul(lo)?)?.checked_add(1)?)? {
             return None;

@@ -16,9 +16,9 @@ use crate::ext5::Ext5;
 use crate::fp::{Fp, P};
 
 pub use simd::{
-    KeccakBackend, NodeBatchError, hash_addressed_nodes48_batch, hash_nodes32_batch, hash_nodes_batch,
+    KeccakBackend, NodeBatchError, hash_addressed_nodes_batch, hash_nodes32_batch, hash_nodes_batch,
     hash_nodes_batch_n, hash_salted_nodes_batch, keccak_f_batch, keccak_p12_batch, keccak_p12_x4_portable,
-    keccak_p12_x4_transposed, try_hash_addressed_nodes48_batch, try_hash_nodes_batch_n,
+    keccak_p12_x4_transposed, try_hash_addressed_nodes_batch, try_hash_nodes_batch_n,
     try_hash_salted_nodes_batch,
 };
 #[cfg(target_arch = "x86_64")]
@@ -989,22 +989,21 @@ pub fn hash_node(left: &Digest, right: &Digest) -> Digest {
     hash_node_n::<DIGEST_BYTES>(left, right)
 }
 
-/// An addressed 48-byte internal Merkle node (`notes/wire.md` 3.1):
-/// `TurboSHAKE256(left | right | le64(tree) | le64(level) | le64(index), DOMAIN_NODE, 48)` (120 of
-/// 136 rate bytes, one 12-round permutation).
+/// An addressed internal Merkle node of `w`-byte digests (`notes/wire.md` 3.1, `w = width.bytes()`):
+/// `TurboSHAKE256(left[..w] | right[..w] | le64(tree) | le64(level) | le64(index), DOMAIN_NODE, w)`
+/// (`2w + 24` of 136 rate bytes, one 12-round permutation), zero-padded to 48 bytes.
 #[inline]
-pub fn hash_addressed_node48(
+pub fn hash_addressed_node(
+    width: crate::binmerkle::DigestWidth,
     tree: u64,
     level: u32,
     index: u64,
     left: &Digest48,
     right: &Digest48,
 ) -> Digest48 {
-    let mut state = simd::load_addressed_node48_state(tree, level, index, left, right);
+    let mut state = simd::load_addressed_node_state(width, tree, level, index, left, right);
     keccak_p(&mut state, 12);
-    let mut out = [0u8; DIGEST48_BYTES];
-    simd::store_digest(&state, &mut out);
-    out
+    simd::store_digest_width(&state, width)
 }
 
 /// A tree-salted, index-tweaked 32-byte internal Merkle node:

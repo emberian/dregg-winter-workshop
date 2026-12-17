@@ -244,7 +244,7 @@ mod tests {
                 let (comm, state) = pcs::commit(&p, &words);
                 let proof = pcs::open(&p, &state, &claims, &mut BinTranscript::new(b"plan-rt")).unwrap();
                 let wire = proof.to_bytes();
-                assert_eq!(pcs::BinPcsProof::from_bytes(&wire).as_ref(), Some(&proof));
+                assert_eq!(pcs::BinPcsProof::from_bytes(&wire, p.digest_width()).as_ref(), Some(&proof));
                 pcs::verify(&p, &comm, &claims, &proof, &mut BinTranscript::new(b"plan-rt")).unwrap();
 
                 let mut bad = claims.clone();

@@ -289,7 +289,7 @@ fn tree_opening_probe() {
 /// A 48-byte digest as six exact little-endian words.
 fn the_case(sh: &Shape, k: &Kat, honest_folds: Option<&[Vec<BinExt>]>) -> Option<(Run, BinPcsProof, Vec<u64>)> {
     let p = params_of(sh);
-    let pf = BinPcsProof::from_bytes(&k.proof)?;
+    let pf = BinPcsProof::from_bytes(&k.proof, p.digest_width())?;
     let plan: TxPlan = tx_plan(sh.tx);
     let n_claims = reference(sh).claims.len();
     if !encodable(&pf, &p, k, n_claims) {

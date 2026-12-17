@@ -1,5 +1,6 @@
 //! Fixed-width repetition from a leaf. The leaf key and the recursive keys
 //! share a message schedule but have distinct equations.
+use dsig_binfield::merkle::DigestWidth;
 use super::super::{
     cycle_key as ck, line_gate as gate, line_poly, pin_gate,
     uniform::Shape,
@@ -1638,7 +1639,7 @@ impl Cycle {
             );
             accepted.push(self.accept(frame)?);
         }
-        let proof = forest::ForestProof::from_bytes(r.rest()).ok_or(StepError::Codec)?;
+        let proof = forest::ForestProof::from_bytes(r.rest(), DigestWidth::W48).ok_or(StepError::Codec)?;
         opening::verify_bundle(pcs, &replayed, &proof).map_err(StepError::Verifier)?;
         Ok(accepted)
     }

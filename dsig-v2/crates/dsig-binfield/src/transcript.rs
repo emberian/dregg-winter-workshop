@@ -145,10 +145,16 @@ impl BinTranscript {
         self.absorb_word(_label, count as u64);
     }
 
-    /// A digest of the binary system's Merkle trees ([`BinDigest`]), six words.
+    /// A 48-byte digest ([`BinDigest`]), six words.
     #[inline]
     pub fn absorb_digest(&mut self, _label: &[u8], digest: &BinDigest) {
         words_of(digest).for_each(|w| self.absorb_word(_label, w));
+    }
+
+    /// A Merkle digest of `width`: its `width.words()` words.
+    #[inline]
+    pub fn absorb_digest_at(&mut self, _label: &[u8], digest: &BinDigest, width: crate::merkle::DigestWidth) {
+        words_of(digest).take(width.words()).for_each(|w| self.absorb_word(_label, w));
     }
 
     /// An application digest (`Digest50`: a nullifier, a key, a statement digest) absorbed on a
