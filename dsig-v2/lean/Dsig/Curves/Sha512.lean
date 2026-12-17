@@ -90,7 +90,7 @@ def IV : List W64 := [0x6a09e667f3bcc908#64, 0xbb67ae8584caa73b#64, 0x3c6ef372fe
   0xa54ff53a5f1d36f1#64, 0x510e527fade682d1#64, 0x9b05688c2b3e6c1f#64, 0x1f83d9abfb41bd6b#64,
   0x5be0cd19137e2179#64]
 
-/-- FIPS 180-2 appendix C.1: `SHA-512("abc")`, one padded block. -/
+-- FIPS 180-2 appendix C.1: `SHA-512("abc")`, one padded block.
 #guard compress IV
     [0x6162638000000000#64, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x18#64] ==
   [0xddaf35a193617aba#64, 0xcc417349ae204131#64, 0x12e6fa4e89a97ea2#64, 0x0a9eeee64b55d39a#64,
