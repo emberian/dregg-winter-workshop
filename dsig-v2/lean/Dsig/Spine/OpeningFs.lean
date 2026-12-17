@@ -18,7 +18,7 @@ assumption named:
   on at most an `err i` fraction of round `i`'s coins (`RbrPremises`): every strategy within `Q`
   permutation queries (forward or inverse) outputs an accepted opening whose committed word, read
   off its query log (`OpeningExtract.extract0`), is false for its claims on at most a
-  `(Q + openRounds r) · max_i err i + 4 (Q + verifierCalls r)^2 / 2^384` fraction of the
+  `(Q + openRounds r) · max_i err i + 4 (Q + verifierCalls r)^2 / 2^(8 d)` fraction of the
   permutations. It is the transform, not the opening's soundness: it says nothing until a state
   function is exhibited. `rbrPremises_sat` shows its premises are met together at every row.
 * `opening_fs_sound`: the opening's soundness at a random permutation, from `RbrFiatShamir`, the
@@ -34,13 +34,15 @@ assumption named:
 
 **The collision term.** In the lazy-sampling proof of `RbrFiatShamir` the extraction and the
 round-by-round accounting fail only if, among the `t = Q + V` permutation calls of the strategy and
-of the verifier (`V = verifierCalls r`): two calls' outputs agree on their first 48 bytes, the
-Merkle digest (at most `t^2 / 2 · 2^-384`); a call's output capacity (512 bits) equals the zero
-capacity or another call's input or output capacity, which breaks the chaining `chainBack` follows
-and lets an inverse query land inside a chain (at most `t^2 · 2^-512 ≤ t^2 / 2 · 2^-384`); or a
-call the verifier makes on data the strategy never queried returns the digest it compares against
-(at most `t · 2^-384`). Together at most `(t^2 + t) / 2^384 ≤ 2 t^2 / 2^384`; the term charges
-`4 t^2 / 2^384`, the accounting's `classicalRomEnvelope` form. `verifierCalls r = 2^20 (1 + queries)`
+of the verifier (`V = verifierCalls r`): two calls' outputs agree on their first `d` bytes, the
+Merkle digest (`d = r.target.digestBytes`; at most `t^2 / 2 · 2^-(8d)`); a call's output capacity
+(512 bits) equals the zero capacity or another call's input or output capacity, which breaks the
+chaining `chainBack` follows and lets an inverse query land inside a chain (at most
+`t^2 · 2^-512 ≤ t^2 / 2 · 2^-(8d)`, as `d ≤ 64`); or a call the verifier makes on data the strategy
+never queried returns the digest it compares against (at most `t · 2^-(8d)`). Together at most
+`(t^2 + t) / 2^(8d) ≤ 2 t^2 / 2^(8d)`; the term charges `4 t^2 / 2^(8d)`, the accounting's
+`classicalRomEnvelope` form: `4 t^2 / 2^384` at 48-byte digests, `4 t^2 / 2^256` at the 32-byte
+digests of `common128`, where at `t = 2^64` it is `2^-126`. `verifierCalls r = 2^20 (1 + queries)`
 bounds the verifier's calls from the decoder's limits: at most `1024 · 64 · 5 + 4097 · 5 + 64 · 16`
 transcript words (under `2^19` calls, a call per absorbed or drawn word at most) plus, per query and
 stage, at most `78` leaf blocks and `64` nodes (under `2^14` per query over `≤ 64` stages).
@@ -102,10 +104,11 @@ def FsEvent (r : Row) (A : Strategy Output) (p pinv : KeccakState → KeccakStat
   Accepts p r (A.run p pinv).1 ∧
     ExtractedFalse r (A.run p pinv).2 (A.run p pinv).1.root (A.run p pinv).1.claims
 
-/-- The bound: `(Q + openRounds r) · max_i err i + 4 (Q + verifierCalls r)^2 / 2^384`. -/
+/-- The bound: `(Q + openRounds r) · max_i err i + 4 (Q + verifierCalls r)^2 / 2^(8 d)`, `d` the
+row's digest width in bytes (`Target.digestBytes`: 48, and 32 at `common128`). -/
 def fsBound (r : Row) (Q : Nat) (err : Nat → Frac) : Frac :=
   ⟨Q + openRounds r, 1, Nat.one_pos⟩ * maxErr err (openRounds r) +
-    ⟨4 * (Q + verifierCalls r) ^ 2, 2 ^ 384, Nat.pow_pos (by decide)⟩
+    ⟨4 * (Q + verifierCalls r) ^ 2, 2 ^ (8 * r.target.digestBytes), Nat.two_pow_pos _⟩
 
 /-- **Named hypothesis: the Fiat–Shamir transform of the opening over the duplex.** For every
 state function and per-round errors meeting `RbrPremises`, every strategy within `Q` forward and
@@ -886,7 +889,8 @@ round sound round by round (`FoldRoundSound`, `QueryRoundSound` at per-round num
 the final polynomials `pcs::open` sends, `OpeningHonest.deployedFold`):
 every strategy within `Q` permutation queries outputs an accepted opening whose committed word
 (read off its query log) is false for its claims on at most
-`(Q + openRounds r) · max_i errOf r N i + 4 (Q + verifierCalls r)^2 / 2^384` of the permutations.
+`(Q + openRounds r) · max_i errOf r N i + 4 (Q + verifierCalls r)^2 / 2^(8 d)` of the permutations,
+`d = r.target.digestBytes`.
 
 Who discharges what: `RbrFiatShamir` — a duplex-sponge Fiat–Shamir theorem (lazy sampling,
 extraction, capacity bound), not in the tree; `ListDecodes` — `[CWYZ26]` Lemma 3.2 (a Johnson bound),
