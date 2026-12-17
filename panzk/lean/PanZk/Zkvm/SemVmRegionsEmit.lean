@@ -3629,6 +3629,34 @@ theorem compile_ports_sound (src : SemSrc) (h1 : 1 ≤ src.cost) (h64 : src.cost
     · obtain ⟨hi, hs, _, _⟩ := compile_inv src h1 h64 w hsat
       exact ⟨(hi.2.2 w hs).1.1, fun h => h⟩
 
+/-- A step's field state depends on the field state alone: not on the word state, not on where the
+slot block is. -/
+theorem stepX_snd (sb sb' : Nat) {p q : RSt × XSt} (h : p.2 = q.2) (op : SOp) :
+    (stepX sb p op).2 = (stepX sb' q op).2 := by
+  obtain ⟨_, x⟩ := p
+  obtain ⟨_, y⟩ := q
+  simp only at h
+  subst h
+  cases op
+  case extLin c ts => rfl
+  case extMul a b => rfl
+  case extFromWords ws => rfl
+  case extToWords a =>
+    simp only [stepX]
+    cases ELin.bareSlot? (xval x a) <;> rfl
+  all_goals rfl
+
+theorem foldl_stepX_snd (sb sb' : Nat) : ∀ (ops : List SOp) (p q : RSt × XSt), p.2 = q.2 →
+    (ops.foldl (stepX sb) p).2 = (ops.foldl (stepX sb') q).2
+  | [], _, _, h => h
+  | _ :: ops, _, _, h => foldl_stepX_snd sb sb' ops _ _ (stepX_snd sb sb' h _)
+
+/-- The field state of a region's run does not depend on where its slot block is. -/
+theorem run2_snd_slotBase (i : Nat) (name : String) (c : Nat) (ops : List SOp) (ret s s' k : Nat) :
+    (run2 ⟨i, name, c, ops, ret, s, k⟩).2 = (run2 ⟨i, name, c, ops, ret, s', k⟩).2 :=
+  foldl_stepX_snd _ _ _ _ _ rfl
+
+theorem compile_nslot (src : SemSrc) : (compile src).nslot = (run2 src).2.nslot := rfl
 end SemReg
 
 structure PB where
@@ -3740,6 +3768,26 @@ def regionC (regionId : Nat) (name : String) (cost ncarry : Nat) (prog : SP Nat)
     let blk := 8 * 2 ^ SemReg.clog2 n
     let body := (SemReg.compile { src with slotBase := 2 ^ 40 }).ret0Word + 1
     { src with slotBase := (body + blk - 1) / blk * blk }
+
+/-- `regionC` as compiled code runs it: the slot count read off the probe compile (equal to
+`runX`'s by `SemReg.run2_snd_slotBase`), so a region with field values runs its operations twice
+(the probe here and the compile of the book), not three times. -/
+def regionCF (regionId : Nat) (name : String) (cost ncarry : Nat) (prog : SP Nat) : SemSrc :=
+  let r := prog.run { nvals := 2 + ncarry, nexts := 0, ops := [] }
+  let src : SemSrc := { regionId, name, cost, ops := r.2.ops.reverse, ret := r.1, slotBase := 0, ncarry }
+  let probe := SemReg.compile { src with slotBase := 2 ^ 40 }
+  let n := probe.nslot
+  if n = 0 then src else
+    let blk := 8 * 2 ^ SemReg.clog2 n
+    let body := probe.ret0Word + 1
+    { src with slotBase := (body + blk - 1) / blk * blk }
+
+@[csimp] theorem regionC_eq_regionCF : @regionC = @regionCF := by
+  funext regionId name cost ncarry prog
+  simp only [regionC, regionCF, SemReg.compile_nslot, SemReg.runX]
+  have e := fun i name c ops ret k => SemReg.run2_snd_slotBase i name c ops ret (2 ^ 40) 0 k
+  simp only [e]
+  rfl
 
 /-- A region without carried inputs. -/
 def region (regionId : Nat) (name : String) (cost : Nat) (prog : SP Nat) : SemSrc := regionC regionId name cost 0 prog
@@ -5208,6 +5256,8 @@ end PanZk.Zkvm.SemVmRegionsEmit
 #assert_std_axioms PanZk.Zkvm.SemVmRegionsEmit.SemReg.preamble_rows_sound
 
 #assert_std_axioms PanZk.Zkvm.SemVmRegionsEmit.SemReg.run2_eq_run2F
+
+#assert_std_axioms PanZk.Zkvm.SemVmRegionsEmit.SP.regionC_eq_regionCF
 
 #assert_std_axioms PanZk.Zkvm.SemVmRegionsEmit.SemReg.good_step
 
