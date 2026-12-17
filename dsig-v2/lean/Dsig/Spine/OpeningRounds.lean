@@ -21,10 +21,12 @@ proves what follows from it.
   and no later ones.
 * `QueryRoundSound p trueFinals bad goodFib` (**assumed**): off `bad`, for a final polynomial that
   is no member's fold, `goodFib` is at most an `agreement / 2^20` fraction of the stage-`0` fibers.
-* `CWYZ26_of_rounds`: the two, for the query check of a fixed proof, imply
-  `CWYZ26_AffineBaseFoldSound` (with `badFold` the fold tuples whose transcript ends bad, counted
-  by `rbr_count_adaptive`, when the per-round numerators sum to at most `mcaNum`), so the union
-  form is a consequence of the per-round form and the list bound.
+* `foldN_sum`: the per-round numerators sum to at most `mcaNum` at every shape (a lemma about
+  `mcaSum`'s fold, `foldl_opt_sum`, not an evaluation of a row).
+* `CWYZ26_of_rounds`: the two, at the numerators `foldN`, for the query check of a fixed proof,
+  imply `CWYZ26_AffineBaseFoldSound` (with `badFold` the fold tuples whose transcript ends bad,
+  counted by `rbr_count_adaptive`), so the union form is a consequence of the per-round form and
+  the list bound.
 * `FoldRoundSound_of_rejects`, `QueryRoundSound_of_rejects`: both are met by a query check that
   accepts nothing, so neither is unsatisfiable by its form.
 * `ring_switch_split`: the ring switch's bad coins separate into
@@ -59,9 +61,8 @@ theorem length_coins2 : (coinPairs BinExt320.elems BinExt320.elems).length = 2 ^
 
 /-- The summand of `BinPcsAffine.mcaSum` at fold round `j` (level `j + 1`). -/
 def levelN (w r f c m bigD j : Nat) : Nat :=
-  match Dsig.ConcreteSecurity.BinPcsAffine.level w r f c (j + 1) with
-  | some (n, d, a) => (Dsig.ConcreteSecurity.BinPcsAffine.levelBound n d a m bigD).getD 0
-  | none => 0
+  ((Dsig.ConcreteSecurity.BinPcsAffine.level w r f c (j + 1)).bind fun nda =>
+    Dsig.ConcreteSecurity.BinPcsAffine.levelBound nda.1 nda.2.1 nda.2.2 m bigD).getD 0
 
 /-- **Theorem 4.10's numerator at fold round `j`**: `N_{j+1}` with `ε_{j+1} ≤ N_{j+1} / q^2`, `0`
 when the shape's proximity analysis fails. `BinPcsAffine.mcaSum` adds these over the fold rounds
@@ -70,6 +71,81 @@ numerators `N` as a parameter, this is the instance the accounting charges. -/
 def foldN (p : BinPcsShape) (j : Nat) : Nat :=
   if p.proximity.isSome then levelN p.wordVars p.logInvRate p.finalVars p.agreement p.mcaM p.mcaD j
   else 0
+
+/-- `Σ_{i < n+1} f (s + i)` splits off its last term. -/
+theorem degSum_snoc (f : Nat → Nat) : ∀ (s n : Nat), degSum f s (n + 1) = degSum f s n + f (s + n)
+  | s, 0 => by simp [degSum]
+  | s, n + 1 => by
+    rw [degSum, degSum_snoc f (s + 1) n, degSum, show s + 1 + n = s + (n + 1) by omega]
+    omega
+
+/-- A left fold that adds a term per index while every term exists, and gives up otherwise, sums
+the terms: the shape of `BinPcsAffine.mcaSum`. -/
+theorem foldl_opt_sum (step : Option Nat → Nat → Option Nat) (g : Nat → Nat)
+    (hnone : ∀ i, step none i = none) (hsome : ∀ s i v, step (some s) i = some v → v = s + g i) :
+    ∀ (n s0 s : Nat), (List.range n).foldl step (some s0) = some s → s = s0 + degSum g 0 n
+  | 0, s0, s, h => by
+    simp only [List.range_zero, List.foldl_nil, Option.some.injEq] at h
+    simp [h, degSum]
+  | n + 1, s0, s, h => by
+    rw [List.range_succ, List.foldl_append, List.foldl_cons, List.foldl_nil] at h
+    cases hf : (List.range n).foldl step (some s0) with
+    | none => rw [hf, hnone] at h; cases h
+    | some s' =>
+      rw [hf] at h
+      rw [hsome s' n s h, foldl_opt_sum step g hnone hsome n s0 s' hf, degSum_snoc, Nat.zero_add,
+        Nat.add_assoc]
+
+/-- **The per-round numerators sum to `mcaNum`**, at every shape: when the proximity analysis
+holds, `BinPcsAffine.mcaSum` is the sum of the levels' bounds `foldN p j` over the fold rounds;
+otherwise every `foldN p j` is `0`. -/
+theorem foldN_sum (p : BinPcsShape) : degSum (foldN p) 0 p.totalFolds ≤ p.mcaNum := by
+  cases hp : p.proximity with
+  | none =>
+    have h0 : foldN p = fun _ => 0 := funext fun j => by simp [foldN, hp]
+    have hz : ∀ s n, degSum (fun _ => 0) s n = 0 := fun s n => by
+      induction n generalizing s with
+      | zero => rfl
+      | succ n ih => simp [degSum, ih]
+    rw [h0, hz]
+    exact Nat.zero_le _
+  | some lm =>
+    obtain ⟨l, mca⟩ := lm
+    have hN : BinPcsShape.mcaNum p = mca := by unfold BinPcsShape.mcaNum; rw [hp]
+    have hf : foldN p = levelN p.wordVars p.logInvRate p.finalVars p.agreement p.mcaM p.mcaD :=
+      funext fun j => by simp [foldN, hp]
+    have hm : Dsig.ConcreteSecurity.BinPcsAffine.mcaSum p.wordVars p.logInvRate p.finalVars
+        p.agreement p.mcaM p.mcaD = some mca := by
+      unfold BinPcsShape.proximity Dsig.ConcreteSecurity.BinPcsAffine.proximity at hp
+      split at hp
+      · cases hp
+      · split at hp
+        · rename_i hm
+          simp only [Option.some.injEq, Prod.mk.injEq] at hp
+          rw [hm, hp.2]
+        · cases hp
+    unfold Dsig.ConcreteSecurity.BinPcsAffine.mcaSum at hm
+    have := foldl_opt_sum _ (levelN p.wordVars p.logInvRate p.finalVars p.agreement p.mcaM p.mcaD)
+      (fun i => by simp) (fun s i v hv => by
+        split at hv
+        · rename_i s' n d a hs hl
+          cases hs
+          show v = s + ((Dsig.ConcreteSecurity.BinPcsAffine.level p.wordVars p.logInvRate p.finalVars
+            p.agreement (i + 1)).bind fun nda =>
+              Dsig.ConcreteSecurity.BinPcsAffine.levelBound nda.1 nda.2.1 nda.2.2 p.mcaM p.mcaD).getD 0
+          rw [hl, Option.bind_some]
+          cases hb : Dsig.ConcreteSecurity.BinPcsAffine.levelBound n d a p.mcaM p.mcaD with
+          | none => rw [hb] at hv; cases hv
+          | some b =>
+            rw [hb] at hv
+            simp only [Option.map_some, Option.some.injEq] at hv
+            simp only [Option.getD_some]
+            omega
+        · cases hv)
+      _ 0 mca hm
+    rw [hN, hf]
+    show degSum _ 0 (p.wordVars - p.finalVars) ≤ mca
+    omega
 
 /-! ## The named round hypotheses -/
 
@@ -137,14 +213,14 @@ theorem transcriptOf_const {C : Type} : ∀ (cs done : List C),
 proof, if the list is within the bound and, without a Merkle collision, the fold rounds and the
 query round are sound round by round (`FoldRoundSound`, `QueryRoundSound` with no prover messages),
 then `CWYZ26_AffineBaseFoldSound` holds: `badFold` is the fold tuples whose transcript ends bad,
-counted by `rbr_count_adaptive`; `goodFib` is the round hypothesis's, at a final
+counted by `rbr_count_adaptive` and `foldN_sum`; `goodFib` is the round hypothesis's, at a final
 polynomial that is no member's fold and a full fold transcript, and empty otherwise. -/
 theorem CWYZ26_of_rounds (p : BinPcsShape)
     (accepts : List (E × E) → List E → List Nat → Bool)
     (trueFinals : List (List (E × E) → List E)) (merkleCollision : Prop)
-    (hl : trueFinals.length ≤ p.listBound) (N : Nat → Nat) (hN : degSum N 0 p.totalFolds ≤ p.mcaNum)
+    (hl : trueFinals.length ≤ p.listBound)
     (h : ¬ merkleCollision → ∃ bad goodFib,
-      FoldRoundSound (M := Unit) p N trueFinals (fun tx fin q => accepts (tx.map Prod.snd) fin q) bad goodFib ∧
+      FoldRoundSound (M := Unit) p (foldN p) trueFinals (fun tx fin q => accepts (tx.map Prod.snd) fin q) bad goodFib ∧
       QueryRoundSound p trueFinals bad goodFib) :
     CWYZ26_AffineBaseFoldSound p accepts trueFinals merkleCollision := by
   refine ⟨hl, fun hmc finalOf => ?_⟩
@@ -166,9 +242,9 @@ theorem CWYZ26_of_rounds (p : BinPcsShape)
       exact hq (toTx rf) (finalOf rf) qIdx (by simp [toTx, hlen]) hfl
         (fun tf htf => by rw [hsnd]; exact hnot tf htf) hbad
         (show accepts ((toTx rf).map Prod.snd) (finalOf rf) qIdx = true by rw [hsnd]; exact hacc)
-  · have hc := rbr_count_adaptive (coinPairs BinExt320.elems BinExt320.elems) bad p.totalFolds N hflip hb0 (fun _ => ())
+  · have hc := rbr_count_adaptive (coinPairs BinExt320.elems BinExt320.elems) bad p.totalFolds (foldN p) hflip hb0 (fun _ => ())
     rw [length_coins2] at hc
-    refine Nat.le_trans (Nat.le_of_eq ?_) (Nat.le_trans hc (Nat.mul_le_mul_right _ hN))
+    refine Nat.le_trans (Nat.le_of_eq ?_) (Nat.le_trans hc (Nat.mul_le_mul_right _ (foldN_sum p)))
     congr 2
     exact List.filter_congr fun cs _ => by rw [transcriptOf_const]
   · by_cases hg : good rf = true
@@ -262,7 +338,7 @@ theorem ring_switch_split (wordVars : Nat) (wTable : Nat → GF2_64)
   rw [hT0]
   exact of_decide_eq_false hα
 
-#assert_std_axioms FoldRoundSound_of_rejects QueryRoundSound_of_rejects CWYZ26_of_rounds
+#assert_std_axioms foldN_sum FoldRoundSound_of_rejects QueryRoundSound_of_rejects CWYZ26_of_rounds
   ring_switch_split
 
 end Dsig.Spine.OpeningRounds
