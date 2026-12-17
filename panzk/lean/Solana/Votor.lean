@@ -211,6 +211,48 @@ def receive (h : Checks) (initial : Schedule) (changes : List Schedule)
   let s ← follow h initial changes
   verify h s c f
 
+/-! ### A stronger BLS check receives less
+
+`receive` uses the BLS check only as a condition to pass, so replacing it by one that implies it
+(the same footer opening and succession) can only remove receipts: what a receiver that checks
+proofs of the BLS circuits receives, the receiver that computes `blsVerify` receives too. -/
+
+theorem follow_congr {h h' : Checks} (e : h.transition = h'.transition) :
+    ∀ (a : Schedule) (l : List Schedule), follow h a l = follow h' a l
+  | _, [] => rfl
+  | a, b :: bs => by rw [follow, follow, follow_congr e b bs, advance, advance, e]
+
+theorem votes_mono {h h' : Checks}
+    (bls : ∀ v keys sig, h.bls v keys sig = true → h'.bls v keys sig = true)
+    {vs : List Voter} {msg : Vote} {a : Aggregate} {fraction : Nat}
+    (ok : votes h vs msg a fraction = true) : votes h' vs msg a fraction = true := by
+  simp only [votes, Bool.and_eq_true] at ok ⊢
+  exact ⟨ok.1, bls _ _ _ ok.2⟩
+
+theorem quorum_mono {h h' : Checks}
+    (bls : ∀ v keys sig, h.bls v keys sig = true → h'.bls v keys sig = true)
+    {s : Schedule} {c : Certificate} (ok : quorum h s c = true) : quorum h' s c = true := by
+  simp only [quorum, Bool.and_eq_true] at ok ⊢
+  refine ⟨votes_mono bls ok.1, ?_⟩
+  have fin := ok.2
+  cases hf : c.finalize with
+  | none => rfl
+  | some f =>
+    simp only [hf] at fin ⊢
+    exact votes_mono bls fin
+
+theorem receive_mono {h h' : Checks}
+    (bls : ∀ v keys sig, h.bls v keys sig = true → h'.bls v keys sig = true)
+    (opens : h.opens = h'.opens) (transition : h.transition = h'.transition)
+    {initial : Schedule} {changes : List Schedule} {c : Certificate} {f : Footer} {t : Target}
+    (r : receive h initial changes c f = some t) : receive h' initial changes c f = some t := by
+  unfold receive at r ⊢
+  rw [← follow_congr transition]
+  cases hw : wellFormed initial <;> cases hs : follow h initial changes <;>
+    simp [hw, hs, verify] at r ⊢
+  obtain ⟨⟨⟨wf, q⟩, o⟩, rt⟩ := r
+  exact ⟨⟨⟨wf, quorum_mono bls q⟩, opens ▸ o⟩, rt⟩
+
 
 /- Any two notarizations accepted against this very same ranked table
 share honest stake under the Votor fault budget. No independence of
