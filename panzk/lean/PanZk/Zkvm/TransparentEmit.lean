@@ -17,8 +17,10 @@ import PanZk.Zkvm.TransparentLinks
   `<run index> <family> <parameter>..`.
 
 and writes `transparent_runs.sembook` and `manifest.txt` there. Region 0
-reads the stream pointers from the descriptor cells at `arg0` and calls one
-region per registered step on them; `arg1 = k > 0` runs only step `k`
+reads the stream pointers from the descriptor cells at `arg0`, stops with
+status 2 unless each is below the bound (`ptrBound`) that keeps the replay
+chain's word addresses from wrapping, and calls one region per registered
+step on them; `arg1 = k > 0` runs only step `k`
 (step 1 is the header, step `i + 2` is run `i`, step `replaySelector` is the
 duplex replay of `TransparentReplay` over the receiver's call table).
 
@@ -78,24 +80,49 @@ def headerProg (words : List Nat) : VM Unit :=
 /-- The selector of the duplex replay step. -/
 def replaySelector : Nat := 1000
 
-/-- Region 0: read the stream pointers and call the selected steps. `steps`
-pairs each step's selector with its region; the replay chain is region
-`replayId` over `ncalls` calls. -/
-def driverSrc (steps : List (Nat × Nat)) (replayId ncalls : Nat) : SemSrc := SP.region 0 "transparent_runs" 1 do
-  let one ← SP.const 1#64
-  let z ← SP.const 0#64
-  let desc ← SP.arg0
-  let sel ← SP.arg1
-  let (absorbed, squeezed) ← SP.consRead one desc
-  let (exports, _) ← SP.consRead one (← SP.addK desc 1#64)
-  let all ← SP.isZero sel
-  for (selector, region) in steps do
-    let en ← SP.or all (← SP.eq sel (← SP.const (BitVec.ofNat 64 selector)))
-    let _ ← SP.callC en (← SP.const (BitVec.ofNat 64 region)) absorbed squeezed [exports]
-  let en ← SP.or all (← SP.eq sel (← SP.const (BitVec.ofNat 64 replaySelector)))
-  let _ ← SP.callRow0 en replayId z (← SP.const (BitVec.ofNat 64 ncalls))
-    ((List.replicate 27 z) ++ [absorbed, squeezed])
-  pure one
+/-- Below this bound a cell pointer `p` has `2 p + total < 2 ^ 64`, so the
+word addresses `2 p + w` (`w < total`) of a stream from `p` do not wrap. -/
+def ptrBound (total : Nat) : Nat := (2 ^ 64 - total) / 2
+
+/-- The words the replay chain absorbs from stream 0. -/
+def absorbedWords (calls : List (Nat × Bool)) : Nat := (calls.map (·.1)).sum
+
+/-- The words the replay chain reads from stream 1: 17 per drawn-from call. -/
+def drawnWords (calls : List (Nat × Bool)) : Nat := 17 * (calls.filter (·.2)).length
+
+/-- One step at value id `nw`: enabled when the selector is `0` or `sel`, a
+call of region `region` on the two stream pointers and the exports pointer. -/
+def stepOps (nw sel region : Nat) : List SOp :=
+  [.const (BitVec.ofNat 64 sel), .xor 1 nw, .isZero (nw + 1), .or 10 (nw + 2), .const (BitVec.ofNat 64 region),
+    .call (nw + 3) (nw + 4) 4 5 [8] false]
+
+def stepsOps : Nat → List (Nat × Nat) → List SOp
+  | _, [] => []
+  | nw, (sel, region) :: rest => stepOps nw sel region ++ stepsOps (nw + 6) rest
+
+/-- Region 0's operations. Values `0` and `1` are the descriptor's cell
+pointer and the selector; `2` is one, `3` zero, `4` and `5` the stream
+pointers, `8` the exports pointer, `10` whether every step runs. The two
+stream pointers must be below the bounds that keep the replay chain's word
+addresses from wrapping. -/
+def driverOps (steps : List (Nat × Nat)) (replayId : Nat) (calls : List (Nat × Bool)) : List SOp :=
+  [.const 1#64, .const 0#64, .consRead 2 0, .const 1#64, .add 0 6, .consRead 2 7, .isZero 1,
+    .const (BitVec.ofNat 64 (ptrBound (absorbedWords calls))), .ltu 4 11, .not 12, .trap 13,
+    .const (BitVec.ofNat 64 (ptrBound (drawnWords calls))), .ltu 5 14, .not 15, .trap 16] ++
+  stepsOps 17 steps ++
+  [.const (BitVec.ofNat 64 replaySelector), .xor 1 (17 + 6 * steps.length), .isZero (18 + 6 * steps.length),
+    .or 10 (19 + 6 * steps.length), .const (BitVec.ofNat 64 calls.length),
+    .callRow0 (20 + 6 * steps.length) replayId 3 (21 + 6 * steps.length) (List.replicate 27 3 ++ [4, 5])]
+
+/-- Region 0: read the stream pointers, check their bounds and call the
+selected steps. `steps` pairs each step's selector with its region; the
+replay chain is region `replayId` over the call table `calls`. -/
+def driverSrc (steps : List (Nat × Nat)) (replayId : Nat) (calls : List (Nat × Bool)) : SemSrc :=
+  SP.region 0 "transparent_runs" 1 do
+    modify fun st => { st with
+      nvals := st.nvals + 21 + 6 * steps.length
+      ops := (driverOps steps replayId calls).reverse ++ st.ops }
+    pure 2
 
 structure Step where
   selector : Nat
@@ -103,6 +130,19 @@ structure Step where
   first : Nat
   last : Nat
   prog : List VOp
+
+/-- Each step's selector with its region: step `i` is region `i + 1`. -/
+def stepPairs (steps : List Step) : List (Nat × Nat) := (steps.zipIdx 1).map fun (s, region) => (s.selector, region)
+
+/-- Each step's region. -/
+def stepSrcs (steps : List Step) : List SemSrc := (steps.zipIdx 1).map fun (s, region) => runSrc region s.name 1 s.prog
+
+/-- The book: region 0 the driver, region `i + 1` step `i`, region
+`1 + steps.length` the replay chain over `calls`. -/
+def book (steps : List Step) (calls : List (Nat × Bool)) : SemBook :=
+  { name := "transparent_runs", hashKind := .turboShake12, rootMode := .retWord,
+    srcs := driverSrc (stepPairs steps) (1 + steps.length) calls :: stepSrcs steps ++
+      [TransparentReplay.replaySrc (1 + steps.length) calls] }
 
 def emit (dir : String) : IO Unit := do
   let header ← (rows (← IO.FS.readFile s!"{dir}/header.txt")).mapM fun r =>
@@ -140,12 +180,9 @@ def emit (dir : String) : IO Unit := do
     match r.mapM parseNat with
     | some [len, sq] => pure (len, sq == 1)
     | _ => throw (IO.userError s!"calls.txt: bad line {r}")
-  let srcs := (steps.zipIdx 1).map fun (s, region) => runSrc region s.name 1 s.prog
-  let replayId := 1 + steps.length
-  let book : SemBook :=
-    { name := "transparent_runs", hashKind := .turboShake12, rootMode := .retWord,
-      srcs := driverSrc ((steps.zipIdx 1).map fun (s, region) => (s.selector, region)) replayId calls.length ::
-        srcs ++ [TransparentReplay.replaySrc replayId calls] }
+  if calls.isEmpty then throw (IO.userError "calls.txt: no calls")
+  unless calls.all (·.1 ≤ 16) do throw (IO.userError "calls.txt: a block is longer than 16 words")
+  let book := book steps calls
   IO.FS.writeBinFile s!"{dir}/transparent_runs.sembook" (encodeSemBook book)
   let total := calls.foldl (fun acc c => acc + c.1) 0
   let lines := (steps.map fun s => s!"{s.selector} {s.name} {s.first} {s.last}") ++
