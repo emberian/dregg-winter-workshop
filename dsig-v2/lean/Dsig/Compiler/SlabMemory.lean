@@ -626,33 +626,30 @@ to zero). -/
 def zeroEntry (vw z : Nat) (p : ZeroPort) : EntryPorts := ⟨p.en, [p.key], List.replicate vw z⟩
 
 /-- **Consistent memory with table-supplied initial cells, without hypotheses on the table.**
-`L.init` is the publishers' entries `pub` followed by the table's cells `zp`; the table's key
-words are strictly increasing (`sortedRows`, one gap word per neighbour pair) and carry the field
-`c` (`fieldRow`). Who discharges the rest: the publishers, that their enabled keys are distinct
-and none is one word with field `c` (a stack or heap address is not an input-region address). -/
+`L.init` is the publishers' entries `pub` followed by the table's cells `zp`, whose key words are
+distinct (`zero_nodup_of_sorted` from flat `sortedRows`, or `zero_nodup_of_lane_rows` from one
+lane per cell) and carry the field `c` (`fieldRow`). Who discharges the rest: the publishers, that
+their enabled keys are distinct and none is one word with field `c` (a stack or heap address is
+not an input-region address). -/
 theorem valid_of_sat_zero (hwf : L.WF) (w : Nat → Word) (hcall : L.call.Sat w)
     (hrows : ∀ r ∈ L.orderRows, r.Sat w) (pub : List EntryPorts) (z : Nat) (zp : List ZeroPort)
-    (ds : List Nat) (sh : UInt8) (hs : sh.toNat < 64) (mask c : Word)
+    (sh : UInt8) (hs : sh.toNat < 64) (mask c : Word)
     (hinit : L.init = pub ++ zp.map (zeroEntry L.vw z))
-    (hlen : zp.length ≤ ds.length + 1)
-    (hsort : ∀ r ∈ sortedRows (zp.map (·.key)) ds, r.Sat w)
+    (hz : (zp.map fun p => w p.key).Nodup)
     (hfield : ∀ p ∈ zp, (fieldRow p.key sh mask c).Sat w)
     (hpub : ((pub.filter fun e => on w e.en).map fun e => e.key.map w).Nodup)
     (hdisj : ∀ e ∈ pub, on w e.en = true → ∀ x, e.key.map w = [x] → (x >>> sh.toNat) &&& mask ≠ c) :
     Valid (L.initEntries w) (L.records w) (finVals (L.finTokens w)) := by
   apply L.holds_of_sat hwf w hcall hrows
-  have hsorted := sorted_of_rows w (zp.map (·.key)) ds (by simpa using hlen) hsort
-  rw [List.pairwise_map, List.pairwise_map] at hsorted
   unfold initEntries
   rw [hinit, List.filter_append, List.map_append, List.map_append, List.map_map, List.map_map]
   refine List.nodup_append.2 ⟨?_, ?_, ?_⟩
   · simpa [Function.comp_def] using hpub
   · rw [List.filter_map, List.map_map]
-    refine List.pairwise_map.2 ((hsorted.sublist List.filter_sublist).imp fun h he => ?_)
-    simp only [Function.comp_apply, zeroEntry, List.map_cons, List.map_nil, List.cons.injEq,
-      and_true] at he
-    rw [he] at h
-    exact Nat.lt_irrefl _ h
+    simp only [Function.comp_def, zeroEntry, List.map_cons, List.map_nil]
+    rw [show (fun x : ZeroPort => [w x.key]) = (fun y => [y]) ∘ (fun p : ZeroPort => w p.key) from rfl,
+      ← List.map_map]
+    exact (hz.sublist (List.filter_sublist.map _)).map _ fun a b h he => h (List.cons.inj he).1
   · intro a ha b hb hab
     obtain ⟨e, he, rfl⟩ := List.mem_map.1 ha
     rw [List.filter_map, List.map_map] at hb
@@ -662,6 +659,51 @@ theorem valid_of_sat_zero (hwf : L.WF) (w : Nat → Word) (hcall : L.call.Sat w)
     have hf := (fieldRow_sat_iff w p.key sh hs mask c).1 (hfield p hpz)
     have he' := List.mem_filter.1 he
     exact hdisj e he'.1 he'.2 _ hab hf
+
+/-- **Flat sorted rows make the cells' keys distinct**: `sortedRows` over their key words in list
+order, one gap word per neighbour pair. -/
+theorem zero_nodup_of_sorted (w : Nat → Word) (zp : List ZeroPort) (ds : List Nat)
+    (hlen : zp.length ≤ ds.length + 1) (hsort : ∀ r ∈ sortedRows (zp.map (·.key)) ds, r.Sat w) :
+    (zp.map fun p => w p.key).Nodup := by
+  have hsorted := sorted_of_rows w (zp.map (·.key)) ds (by simpa using hlen) hsort
+  rw [List.pairwise_map, List.pairwise_map] at hsorted
+  rw [List.Nodup, List.pairwise_map]
+  refine hsorted.imp fun {a b} h he => ?_
+  rw [he] at h
+  exact Nat.lt_irrefl _ h
+
+/-- Cells one per lane: lane `i` holds its enable word `en i` and key word `key i`. -/
+def zeroLanes (n : Nat) (en key : Nat → Nat) : List ZeroPort := (List.range n).map fun i => ⟨en i, key i⟩
+
+/-- Each lane's order rows: the next lane's key word, copied into the lane as `next i`, is below
+the lane's own (`gtRows (next i) (gap i) (key i)`). -/
+def zeroLaneRows (n : Nat) (key next gap : Nat → Nat) : List SlabAndRow :=
+  (List.range n).flatMap fun i => gtRows (next i) (gap i) (key i)
+
+/-- **Lane rows and the adjacent link make the cells' keys distinct** (strictly decreasing by
+lane). Who discharges: `hrows` the lanes' word system (the same two AND rows in every lane, one
+SIMD word-AND proof); `hlink` the adjacent link (`dsig_slab::adjacent_link`, `StaticTarget::Shift
+1`: lane `i`'s `next` word is lane `i + 1`'s key word, zeros past the last lane, so the last
+lane's key is above zero). -/
+theorem zero_nodup_of_lane_rows (w : Nat → Word) (n : Nat) (en key next gap : Nat → Nat)
+    (hrows : ∀ r ∈ zeroLaneRows n key next gap, r.Sat w)
+    (hlink : ∀ i, i + 1 < n → w (next i) = w (key (i + 1))) :
+    ((zeroLanes n en key).map fun p => w p.key).Nodup := by
+  have step : ∀ i, i + 1 < n → (w (key (i + 1))).toNat < (w (key i)).toNat := fun i hi => by
+    rw [← hlink i hi]
+    exact gtRows_sound fun r hr => hrows r (List.mem_flatMap.2 ⟨i, List.mem_range.2 (by omega), hr⟩)
+  have lt : ∀ i d, i + d + 1 < n → (w (key (i + d + 1))).toNat < (w (key i)).toNat := by
+    intro i d
+    induction d with
+    | zero => exact step i
+    | succ d ih => intro h; exact Nat.lt_trans (step (i + d + 1) h) (ih (by omega))
+  simp only [zeroLanes, List.map_map, List.Nodup, List.pairwise_map]
+  refine List.pairwise_lt_range.imp_of_mem fun {a b} _ hb hab he => ?_
+  have := lt a (b - a - 1) (by simp only [List.mem_range] at hb; omega)
+  rw [show a + (b - a - 1) + 1 = b by omega] at this
+  simp only [Function.comp_apply] at he
+  rw [he] at this
+  exact Nat.lt_irrefl _ this
 
 end MemLayout
 
