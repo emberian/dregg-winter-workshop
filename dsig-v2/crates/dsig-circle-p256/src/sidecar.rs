@@ -359,13 +359,44 @@ impl<B: PrimeField> Sidecar<B> {
                 if B::fold_depth(params.log_domain()) < log_deg {
                     return Err(SidecarError::Layout);
                 }
-                return Ok(Self { circuit, n, params, template, layout, gkr_mask_base, digest });
+                return Ok(Self { circuit, n, params, template, layout, gkr_mask_base, digest, chain: None });
             }
         }
         Err(SidecarError::Layout)
     }
 
-    fn transcript(&self, pub_bits: &[bool]) -> Transcript {
+    /// Carry `chain` from each copy to the next. Its slots must be distinct, in `1 .. inSize`, and
+    /// not public-bit slots; `ins`, `outs` and `init` the same nonzero length.
+    pub fn with_chain(mut self, chain: ChainPin<B>) -> Result<Self, SidecarError> {
+        let m = chain.ins.len();
+        let mut slots: Vec<usize> = chain.ins.iter().chain(&chain.outs).copied().collect();
+        slots.sort_unstable();
+        slots.dedup();
+        if m == 0
+            || chain.outs.len() != m
+            || chain.init.len() != m
+            || slots.len() != 2 * m
+            || slots.iter().any(|&s| s == 0 || s >= self.circuit.in_size || self.circuit.pub_bits.contains(&s))
+        {
+            return Err(SidecarError::Layout);
+        }
+        self.chain = Some(chain);
+        Ok(self)
+    }
+
+    pub fn chain(&self) -> Option<&ChainPin<B>> {
+        self.chain.as_ref()
+    }
+
+    /// The chain's end values must match its slot count (none without a chain).
+    fn check_fin(&self, fin: &[B]) -> Result<(), SidecarError> {
+        if fin.len() != self.chain.as_ref().map_or(0, |ch| ch.outs.len()) {
+            return Err(SidecarError::PublicInput("chain end value count"));
+        }
+        Ok(())
+    }
+
+    fn transcript(&self, pub_bits: &[bool], fin: &[B]) -> Transcript {
         let mut t = Transcript::with_domain(b"dsig-sidecar/qcir/v2", self.params.profile.name().as_bytes());
         t.absorb(b"circuit", &self.digest);
         t.absorb(b"copies", &(self.n as u64).to_le_bytes());
@@ -374,19 +405,56 @@ impl<B: PrimeField> Sidecar<B> {
             packed[i / 8] |= (b as u8) << (i % 8);
         }
         t.absorb(b"public", &packed);
+        if let Some(chain) = &self.chain {
+            let slots: Vec<u8> = chain.ins.iter().chain(&chain.outs).flat_map(|&s| (s as u32).to_le_bytes()).collect();
+            t.absorb(b"chain slots", &slots);
+            let field_bytes = |vs: &[B]| {
+                let mut out = vec![0u8; vs.len() * B::BYTES];
+                for (v, chunk) in vs.iter().zip(out.chunks_exact_mut(B::BYTES)) {
+                    v.write_le(chunk);
+                }
+                out
+            };
+            t.absorb(b"chain init", &field_bytes(&chain.init));
+            t.absorb(b"chain fin", &field_bytes(fin));
+        }
         t
     }
 
-    fn input_map<'a>(&'a self, pub_bits: &'a [bool]) -> SidecarInput<'a> {
-        SidecarInput { layout: &self.layout, copies: self.n, pub_slots: &self.circuit.pub_bits, pub_bits: Some(pub_bits) }
+    fn input_map<'a>(&'a self, pub_bits: &'a [bool], fin: &'a [B]) -> SidecarInput<'a, B> {
+        SidecarInput {
+            layout: &self.layout,
+            copies: self.n,
+            pub_slots: &self.circuit.pub_bits,
+            pub_bits: Some(pub_bits),
+            chain: self.chain.as_ref().map(|ch| (ch, fin)),
+        }
     }
 
     /// The committed vector `V_D` (pads from `rng`, masks not yet written) and the GKR's input
-    /// layer, for `copies` (each the copy's slots `1 .. inSize`).
-    pub fn input(&self, copies: &[Vec<B>], rng: &mut XofRng) -> Result<(Vec<B>, Vec<B>), SidecarError> {
+    /// layer, for `copies` (each the copy's slots `1 .. inSize`) and the chain's end values `fin`
+    /// (empty without a chain). With a chain, the copies must link (copy 0's ins are `init`, each
+    /// copy's ins the previous copy's outs, copy `n − 1`'s outs `fin`), and every padding block's
+    /// ins and outs hold `fin`, so the links continue through the padding (`chain_claim`).
+    pub fn input(&self, copies: &[Vec<B>], fin: &[B], rng: &mut XofRng) -> Result<(Vec<B>, Vec<B>), SidecarError> {
         let c = &self.circuit;
         if copies.len() != self.n || copies.iter().any(|v| v.len() + 1 != c.in_size) {
             return Err(SidecarError::Witness("copy count or slot count"));
+        }
+        self.check_fin(fin)?;
+        if let Some(chain) = &self.chain {
+            let at = |copy: usize, s: usize| copies[copy][s - 1];
+            for (j, (&si, &so)) in chain.ins.iter().zip(&chain.outs).enumerate() {
+                if at(0, si) != chain.init[j] {
+                    return Err(SidecarError::Witness("chain start differs from init"));
+                }
+                if (1..self.n).any(|i| at(i, si) != at(i - 1, so)) {
+                    return Err(SidecarError::Witness("chain link broken"));
+                }
+                if at(self.n - 1, so) != fin[j] {
+                    return Err(SidecarError::Witness("chain end differs from fin"));
+                }
+            }
         }
         let l = &self.layout;
         let mut v_d = vec![B::ZERO; 1usize << l.log_len];
@@ -404,6 +472,14 @@ impl<B: PrimeField> Sidecar<B> {
                 v_in[(i << l.log_block) + s + 1] = v;
             }
         }
+        if let Some(chain) = &self.chain {
+            for blk in self.n..1usize << l.log_copies {
+                for (&s, &v) in chain.ins.iter().chain(&chain.outs).zip(fin.iter().chain(fin)) {
+                    v_d[l.slot(blk, s)] = v;
+                    v_in[(blk << l.log_block) + s] = v;
+                }
+            }
+        }
         Ok((v_d, v_in))
     }
 
@@ -418,20 +494,32 @@ impl<B: PrimeField> Sidecar<B> {
         out
     }
 
+    /// [`Self::prove_chained`] for a batch without a chain.
     pub fn prove<S: Scalar<Base = B>>(
         &self,
         copies: &[Vec<B>],
         rng: &mut XofRng,
     ) -> Result<(Vec<bool>, SidecarProof<S>), SidecarError> {
+        self.prove_chained(copies, &[], rng)
+    }
+
+    /// Prove `copies`, with the chain's end values `fin` (empty without a chain); returns the
+    /// public bits the verifier needs.
+    pub fn prove_chained<S: Scalar<Base = B>>(
+        &self,
+        copies: &[Vec<B>],
+        fin: &[B],
+        rng: &mut XofRng,
+    ) -> Result<(Vec<bool>, SidecarProof<S>), SidecarError> {
         let mut phase = Phases::new();
-        let (mut v_d, v_in) = self.input(copies, rng)?;
+        let (mut v_d, v_in) = self.input(copies, fin, rng)?;
         let pub_bits = self.public_bits(copies);
         let masks =
             QuadGkrMasks::<S>::sample_and_write_log_ins(self.template.log_ins(), self.gkr_mask_base, &mut v_d, rng)?;
         phase.mark("input");
         let (commitment, state) = basefold::commit::<S>(&self.params, v_d, rng)?;
         phase.mark("commit");
-        let mut t = self.transcript(&pub_bits);
+        let mut t = self.transcript(&pub_bits, fin);
         t.absorb(b"root", &commitment.root);
         let z1 = B::sample_transcript(&mut t);
         let z2 = B::sample_transcript(&mut t);
@@ -442,7 +530,7 @@ impl<B: PrimeField> Sidecar<B> {
             return Err(SidecarError::Witness("the circuit does not hold on this witness"));
         }
         phase.mark("eval");
-        let (gkr, lin) = quad_gkr::prove_layers(&self.input_map(&pub_bits), &layers, &vals, &masks, &mut t)?;
+        let (gkr, lin) = quad_gkr::prove_layers(&self.input_map(&pub_bits, fin), &layers, &vals, &masks, &mut t)?;
         drop(vals);
         phase.mark("gkr");
         let weights = lin.form.materialize();
@@ -453,17 +541,30 @@ impl<B: PrimeField> Sidecar<B> {
         Ok((pub_bits, SidecarProof { commitment, gkr, basefold: bf }))
     }
 
+    /// [`Self::verify_chained`] for a batch without a chain.
     pub fn verify<S: Scalar<Base = B>>(&self, pub_bits: &[bool], proof: &SidecarProof<S>) -> Result<(), SidecarError> {
+        self.verify_chained(pub_bits, &[], proof)
+    }
+
+    /// Verify a proof against the public bits and the chain's end values `fin` (empty without a
+    /// chain).
+    pub fn verify_chained<S: Scalar<Base = B>>(
+        &self,
+        pub_bits: &[bool],
+        fin: &[B],
+        proof: &SidecarProof<S>,
+    ) -> Result<(), SidecarError> {
         if pub_bits.len() != self.n * self.circuit.pub_bits.len() {
             return Err(SidecarError::PublicInput("public bit count"));
         }
-        let mut t = self.transcript(pub_bits);
+        self.check_fin(fin)?;
+        let mut t = self.transcript(pub_bits, fin);
         t.absorb(b"root", &proof.commitment.root);
         let z1 = B::sample_transcript(&mut t);
         let z2 = B::sample_transcript(&mut t);
         let (z1p, z2p) = build_z_powers(self.template.num_checks(), z1, z2);
         let layers = make_layer_views(&self.template, &z1p, &z2p, None);
-        let lin = quad_gkr::verify_layers(&self.input_map(pub_bits), &layers, self.gkr_mask_base, &proof.gkr, &mut t)?;
+        let lin = quad_gkr::verify_layers(&self.input_map(pub_bits, fin), &layers, self.gkr_mask_base, &proof.gkr, &mut t)?;
         basefold::verify(&self.params, &proof.commitment, &lin.form, lin.claim, &proof.basefold, &mut t)?;
         Ok(())
     }
@@ -500,7 +601,7 @@ mod tests {
             }
         }
         let u: Vec<Fp25519Ext2> = (0..b + k).map(|_| Fp25519Ext2::sample_rng(&mut rng)).collect();
-        let map = SidecarInput { layout: &layout, copies: 1 << k, pub_slots: &[], pub_bits: None };
+        let map = SidecarInput::<Fp25519> { layout: &layout, copies: 1 << k, pub_slots: &[], pub_bits: None, chain: None };
         let mut form = LinearForm::new(l);
         map.add_eval(&u, Fp25519Ext2::ONE, &mut form);
         let mut want = Fp25519Ext2::ZERO;
@@ -527,5 +628,99 @@ mod tests {
     fn qcr1_sidecar_roundtrip_over_ecfft_25519() {
         roundtrip::<Fp25519>(CircleP256Profile::Everyday80);
         roundtrip::<Fp25519Ext2>(CircleP256Profile::Standard128);
+    }
+
+    /// One step over 2^255 − 19, in `QCR1`: input slots 1 = `in`, 2 = `x`, 3 = `out`; height 1
+    /// wire 1 is `out − in − x`, checked zero over the input and again at the output.
+    fn step_bytes() -> Vec<u8> {
+        let le = |x: u32| x.to_le_bytes();
+        let coeff = |v: Fp25519| {
+            let mut b = vec![0u8; 32];
+            v.write_le(&mut b);
+            b
+        };
+        let term = |out: &mut Vec<u8>, l: u32, r: u32, c: Fp25519| {
+            out.extend(le(l));
+            out.extend(le(r));
+            out.extend(coeff(c));
+        };
+        let (one, neg) = (Fp25519::ONE, -Fp25519::ONE);
+        let mut out = b"QCR1".to_vec();
+        out.extend(le(32));
+        out.push(0xed);
+        out.extend([0xff; 30]);
+        out.push(0x7f);
+        for w in [2, 4, 1, 2] {
+            out.extend(le(w)); // depth, inSize, layer 0 wires, layer 1 wires
+        }
+        // Layer 0: the one; check `wire1 * one`.
+        out.extend(le(1));
+        out.extend(le(0));
+        term(&mut out, 0, 0, one);
+        out.extend(le(1));
+        out.extend(le(1));
+        term(&mut out, 1, 0, one);
+        // Layer 1: the one and wire 1 = out − in − x; check the same over the input.
+        let diff = [(3, one), (1, neg), (2, neg)];
+        out.extend(le(4));
+        out.extend(le(0));
+        term(&mut out, 0, 0, one);
+        for (s, c) in diff {
+            out.extend(le(1));
+            term(&mut out, s, 0, c);
+        }
+        out.extend(le(1));
+        out.extend(le(3));
+        for (s, c) in diff {
+            term(&mut out, s, 0, c);
+        }
+        for w in [1, 3, 0] {
+            out.extend(le(w)); // linkStart, linkCount, no public bits
+        }
+        out
+    }
+
+    /// Copies chained by `in_c = out_(c−1)`, from `in_0 = 5`, with `x_c = c + 1`.
+    fn step_copies(n: usize) -> (Vec<Vec<Fp25519>>, Fp25519) {
+        let mut acc = Fp25519::from_u64(5);
+        let copies = (0..n)
+            .map(|c| {
+                let x = Fp25519::from_u64(c as u64 + 1);
+                let slots = vec![acc, x, acc + x];
+                acc += x;
+                slots
+            })
+            .collect();
+        (copies, acc)
+    }
+
+    /// The chain pin links consecutive copies (`chain_claim`): a chained batch over a power of two
+    /// and over padding proves and verifies; a broken link stops the prover; another end value
+    /// fails verification.
+    #[test]
+    fn qcr1_sidecar_chain_pin_links_consecutive_copies() {
+        let chain = ChainPin { ins: vec![1], outs: vec![3], init: vec![Fp25519::from_u64(5)] };
+        for n in [1, 3, 4] {
+            let sc = Sidecar::<Fp25519>::new::<Fp25519>(&step_bytes(), n, CircleP256Profile::Everyday80)
+                .unwrap()
+                .with_chain(chain.clone())
+                .unwrap();
+            let (copies, fin) = step_copies(n);
+            assert_eq!(fin, Fp25519::from_u64(5 + (n * (n + 1) / 2) as u64));
+            let mut rng = XofRng::from_seed([0x6e; 32]);
+            let (pubs, proof) = sc.prove_chained::<Fp25519>(&copies, &[fin], &mut rng).unwrap();
+            sc.verify_chained(&pubs, &[fin], &proof).unwrap();
+            assert!(sc.verify_chained(&pubs, &[fin + Fp25519::ONE], &proof).is_err());
+            assert!(matches!(sc.verify(&pubs, &proof), Err(SidecarError::PublicInput(_))));
+            if n > 1 {
+                // Copy 1 still holds `out = in + x`, but its `in` is not copy 0's `out`.
+                let mut bad = copies.clone();
+                bad[1][0] += Fp25519::ONE;
+                bad[1][2] += Fp25519::ONE;
+                assert!(matches!(sc.prove_chained::<Fp25519>(&bad, &[fin], &mut rng), Err(SidecarError::Witness(_))));
+            }
+        }
+        let sc = Sidecar::<Fp25519>::new::<Fp25519>(&step_bytes(), 2, CircleP256Profile::Everyday80).unwrap();
+        assert!(sc.with_chain(ChainPin { ins: vec![1], outs: vec![1], init: vec![Fp25519::ZERO] }).is_err());
     }
 }
