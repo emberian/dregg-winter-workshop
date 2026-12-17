@@ -19,7 +19,9 @@
 //!
 //! Instances: P-256 ECDSA standalone and passkey-linked ([`ecdsa`]); Ed25519 batches
 //! ([`ed25519`], `Dsig.Sidecar.Ed25519`, concluding the same `Core` predicate as the binary
-//! circuit); secp256k1 ECDSA and key recovery ([`secp256k1`], `Dsig.Sidecar.Secp256k1`).
+//! circuit); secp256k1 ECDSA and key recovery ([`secp256k1`], `Dsig.Sidecar.Secp256k1`);
+//! BLS12-381 aggregate verification, a chained key batch and one pairing check
+//! ([`bls12381`], `Dsig.Sidecar.Bls`).
 //! Two profiles: [`CircleP256Profile::Everyday80`] (at least 80-bit QROM, 128-bit classical) and
 //! [`CircleP256Profile::Standard128`] (128-bit QROM at `t = 2^64`, 400-bit Merkle digests,
 //! challenges in the quadratic extension).
@@ -27,6 +29,7 @@
 #![deny(warnings)]
 
 pub mod basefold;
+pub mod bls12381;
 pub mod circle;
 pub mod domain;
 pub mod ecdsa;

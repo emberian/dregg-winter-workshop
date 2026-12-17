@@ -14,5 +14,9 @@ op-count = []
 dsig-field = { path = "../dsig-field" }
 dsig-binfield = { path = "../dsig-binfield" }
 
+[dev-dependencies]
+# The tests compare the circuits' public inputs with blst's hash to G2 and key aggregation.
+blst = "0.3.17"
+
 [lints]
 workspace = true
