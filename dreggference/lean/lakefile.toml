@@ -118,7 +118,8 @@ root = "EmitPool5"
 name = "emit-flappy-run"
 root = "FlappyRunEmit"
 
-# The round-chain cases of Dreggference.Evm.Zku1 for the Foundry test Zku1SemVmVerifier.t.sol:
+# The known answers of the ZKU1 bytecode (Dreggference.Evm.Zku1.katChecks, run compiled: it exits 1
+# naming a failing one), then the round-chain cases for the Foundry test Zku1SemVmVerifier.t.sol:
 # `zku1-roundchain-kat ../evm/artifacts/kats/zku1_roundchain.json`.
 [[lean_exe]]
 name = "zku1-roundchain-kat"

@@ -823,55 +823,12 @@ def extModel (a b : List Nat) : List Nat :=
 def chunk (n : Nat) (xs : List Nat) : List (List Nat) :=
   (List.range (xs.length / n)).map fun i => (xs.drop (n * i)).take n
 
--- The bytecode fits EIP-170.
-#guard match zku1Prog.compile with | .ok c => c.size ≤ maxCodeSize | .error _ => false
-
--- `Keccak-p[1600, 12]`: the Rust permutation's output, which is also the Lean model's.
-#guard callKeccak Kat.keccakIn == some Kat.keccakOut
-#guard callKeccak Kat.keccakIn == some (ksWords (Dsig.Emit.keccakP12 (ksOf Kat.keccakIn)))
-
--- The duplex: every schedule `dsig_field::duplex` recorded, and a `BinTranscript` schedule with
--- `align` (contexts, ext absorbs and draws, digests, partial blocks).
 def duplexKatParse (line : String) : List Nat × List Nat :=
   (line.splitOn " ").foldr (fun tok (ops, ws) =>
     match tok.splitOn ":" with
     | ["a", w] => (w.toList.foldl (fun acc c => 16 * acc + hexVal c) 0 :: ops, ws)
     | ["d", w] => (2 ^ 64 :: ops, w.toList.foldl (fun acc c => 16 * acc + hexVal c) 0 :: ws)
     | _ => (ops, ws)) ([], [])
-#guard Dsig.Emit.DuplexKat.katLines.all fun line =>
-  let (ops, want) := duplexKatParse line
-  callDuplex ops == some want
-#guard callDuplex Kat.transcriptOps == some Kat.transcriptDrawn
--- A changed absorbed word changes the draws.
-#guard callDuplex (Kat.transcriptOps.set 3 (Kat.transcriptOps.getD 3 0 ^^^ 1)) != some Kat.transcriptDrawn
-
--- `GF(2^64)` and `GF(2^320)` products: the Rust products, which are also the Lean models'.
-#guard (Kat.gf64A.zip (Kat.gf64B.zip Kat.gf64C)).all fun (a, b, c) =>
-  callGf64 a b == some c && Dsig.BinField.GF64.rmul a b == c
-#guard ((chunk 5 Kat.extA).zip ((chunk 5 Kat.extB).zip (chunk 5 Kat.extC))).all fun (a, b, c) =>
-  callExt a b == some c && extModel a b == c
-
--- Addressed Merkle node and one-leaf openings: the Rust digests and roots, which are also
--- `BinPcsVerify.hashNode` / `rootFromOpening`'s.
-#guard callNode 3 7 21 (unhex Kat.nodeChildren) == some (unhex Kat.nodeDigest)
-#guard callNode 3 7 21 (unhex Kat.nodeChildren) ==
-  some (Dsig.Spine.BinPcsVerify.hashNode 3 7 21 ((unhex Kat.nodeChildren).take 48) ((unhex Kat.nodeChildren).drop 48))
-#guard Kat.pathKats.all fun (tree, idx, leaf, path, root) =>
-  let (l, p, r) := (unhex leaf, unhex path, unhex root)
-  let model := Dsig.Spine.BinPcsVerify.rootFromOpening tree (p.length / 48)
-    [(idx, Dsig.Emit.turboShake256List (l ++ Dsig.Spine.BinPcsVerify.leafAddr tree idx) 0x1A 48)]
-    ((List.range (p.length / 48)).map fun i => (p.drop (48 * i)).take 48)
-  callPathRoot tree idx l p == some r && model == some r && callVerifyPath tree idx l p r == some 1
--- Teeth: a mutated sibling, a mutated root, a mutated leaf limb, a neighbouring index and another
--- stage are refused; an index outside the tree reverts.
-#guard Kat.pathKats.all fun (tree, idx, leaf, path, root) =>
-  let (l, p, r) := (unhex leaf, unhex path, unhex root)
-  callVerifyPath tree idx l (flipByte p 17 1) r == some 0 &&
-  callVerifyPath tree idx l p (flipByte r 0 0x80) == some 0 &&
-  callVerifyPath tree idx (flipByte l 3 4) p r == some 0 &&
-  callVerifyPath tree (idx ^^^ 1) l p r == some 0 &&
-  callVerifyPath (tree + 1) idx l p r == some 0 &&
-  callVerifyPath tree (idx + 2 ^ (p.length / 48)) l p r == none
 
 /-! ### The `BinPcs` sum-check rounds on real openings
 
@@ -920,19 +877,71 @@ def roundChainAgrees (name : String) : Bool :=
   | some (st, sig, plan, wire, fin, ok) => ok && callRoundChain st sig plan wire == some fin
   | none => false
 
--- One stage (`c13`) and four stages with inner roots (`c17`).
-#guard roundChainAgrees "c13/honest"
-#guard roundChainAgrees "c17/honest"
--- Teeth: a flipped bit of the first round's `c0`, of a fold term, and of an inner root each move
--- the final claim off the one the final check accepts; a plan that misreads the wire reverts.
-#guard match roundChainCase "c17/honest" with
-  | some (st, sig, plan, wire, fin, _) =>
-    callRoundChain st sig plan (flipByte wire 0 1) != some fin &&
-    callRoundChain st sig plan (flipByte wire 100 2) != some fin &&
-    callRoundChain st sig plan (flipByte wire (160 * 4 + 5) 1) != some fin &&
-    callRoundChain st (sig.set 0 (sig.getD 0 0 ^^^ 1)) plan wire != some fin &&
-    callRoundChain st sig (plan.set 0 2) wire == none
-  | none => false
+/-! ### The known answers, run compiled
+
+Each check runs the emitted bytecode under Jaune (`runOut`) on a known answer, and most also
+compare it with the Lean model. Interpreted inside this module they took over five minutes, so
+`katChecks` lists them by name and the executable `zku1-roundchain-kat` runs them compiled:
+it exits nonzero, naming each check that fails, before writing the round-chain cases, so every
+`scripts/emit-all` run (the verdict's `emit` step included) checks them. `zku1Prog_refines`
+below is what makes a run of the bytecode a run of `zku1Prog.eval`. -/
+
+/-- The known-answer checks of the bytecode, by name. They take `Unit` so compiled code does not
+run them at module initialization. -/
+def katChecks (_ : Unit) : List (String × Bool) := [
+  -- The bytecode fits EIP-170.
+  ("code fits EIP-170", match zku1Prog.compile with | .ok c => c.size ≤ maxCodeSize | .error _ => false),
+  -- `Keccak-p[1600, 12]`: the Rust permutation's output, which is also the Lean model's.
+  ("keccak: Rust output", callKeccak Kat.keccakIn == some Kat.keccakOut),
+  ("keccak: Lean model", callKeccak Kat.keccakIn == some (ksWords (Dsig.Emit.keccakP12 (ksOf Kat.keccakIn)))),
+  -- The duplex: every schedule `dsig_field::duplex` recorded, and a `BinTranscript` schedule with
+  -- `align` (contexts, ext absorbs and draws, digests, partial blocks).
+  ("duplex: recorded schedules", Dsig.Emit.DuplexKat.katLines.all fun line =>
+    let (ops, want) := duplexKatParse line
+    callDuplex ops == some want),
+  ("duplex: transcript schedule", callDuplex Kat.transcriptOps == some Kat.transcriptDrawn),
+  -- A changed absorbed word changes the draws.
+  ("duplex: changed word", callDuplex (Kat.transcriptOps.set 3 (Kat.transcriptOps.getD 3 0 ^^^ 1)) != some Kat.transcriptDrawn),
+  -- `GF(2^64)` and `GF(2^320)` products: the Rust products, which are also the Lean models'.
+  ("gf64 products", (Kat.gf64A.zip (Kat.gf64B.zip Kat.gf64C)).all fun (a, b, c) =>
+    callGf64 a b == some c && Dsig.BinField.GF64.rmul a b == c),
+  ("ext products", ((chunk 5 Kat.extA).zip ((chunk 5 Kat.extB).zip (chunk 5 Kat.extC))).all fun (a, b, c) =>
+    callExt a b == some c && extModel a b == c),
+  -- Addressed Merkle node and one-leaf openings: the Rust digests and roots, which are also
+  -- `BinPcsVerify.hashNode` / `rootFromOpening`'s.
+  ("merkle node: Rust digest", callNode 3 7 21 (unhex Kat.nodeChildren) == some (unhex Kat.nodeDigest)),
+  ("merkle node: Lean model", callNode 3 7 21 (unhex Kat.nodeChildren) ==
+    some (Dsig.Spine.BinPcsVerify.hashNode 3 7 21 ((unhex Kat.nodeChildren).take 48) ((unhex Kat.nodeChildren).drop 48))),
+  ("merkle paths", Kat.pathKats.all fun (tree, idx, leaf, path, root) =>
+    let (l, p, r) := (unhex leaf, unhex path, unhex root)
+    let model := Dsig.Spine.BinPcsVerify.rootFromOpening tree (p.length / 48)
+      [(idx, Dsig.Emit.turboShake256List (l ++ Dsig.Spine.BinPcsVerify.leafAddr tree idx) 0x1A 48)]
+      ((List.range (p.length / 48)).map fun i => (p.drop (48 * i)).take 48)
+    callPathRoot tree idx l p == some r && model == some r && callVerifyPath tree idx l p r == some 1),
+  -- Teeth: a mutated sibling, a mutated root, a mutated leaf limb, a neighbouring index and another
+  -- stage are refused; an index outside the tree reverts.
+  ("merkle paths: changed inputs", Kat.pathKats.all fun (tree, idx, leaf, path, root) =>
+    let (l, p, r) := (unhex leaf, unhex path, unhex root)
+    callVerifyPath tree idx l (flipByte p 17 1) r == some 0 &&
+    callVerifyPath tree idx l p (flipByte r 0 0x80) == some 0 &&
+    callVerifyPath tree idx (flipByte l 3 4) p r == some 0 &&
+    callVerifyPath tree (idx ^^^ 1) l p r == some 0 &&
+    callVerifyPath (tree + 1) idx l p r == some 0 &&
+    callVerifyPath tree (idx + 2 ^ (p.length / 48)) l p r == none),
+  -- One stage (`c13`) and four stages with inner roots (`c17`).
+  ("round chain c13", roundChainAgrees "c13/honest"),
+  ("round chain c17", roundChainAgrees "c17/honest"),
+  -- Teeth: a flipped bit of the first round's `c0`, of a fold term, and of an inner root each move
+  -- the final claim off the one the final check accepts; a plan that misreads the wire reverts.
+  ("round chain c17: changed inputs", match roundChainCase "c17/honest" with
+    | some (st, sig, plan, wire, fin, _) =>
+      callRoundChain st sig plan (flipByte wire 0 1) != some fin &&
+      callRoundChain st sig plan (flipByte wire 100 2) != some fin &&
+      callRoundChain st sig plan (flipByte wire (160 * 4 + 5) 1) != some fin &&
+      callRoundChain st (sig.set 0 (sig.getD 0 0 ^^^ 1)) plan wire != some fin &&
+      callRoundChain st sig (plan.set 0 2) wire == none
+    | none => false)]
+
 
 def hexOfBytes (bs : List UInt8) : String :=
   let digit (n : Nat) : Char := if n < 10 then Char.ofNat (48 + n) else Char.ofNat (87 + n)
@@ -958,7 +967,7 @@ def roundChainKatJson (_ : Unit) : String :=
 
 /-- **The emitted bytecode runs the program.** For the code `EvmProg.compile` returns, Jaune's
 `Frame.run` of that code and `zku1Prog.eval` exit observationally equal from every state with an
-empty stack (`evmCompile_sound_jaune_exit`): the `#guard` runs above are runs of the bytecode. -/
+empty stack (`evmCompile_sound_jaune_exit`): the `katChecks` runs above are runs of the bytecode. -/
 theorem zku1Prog_refines (code : ByteArray) (hComp : zku1Prog.compile = .ok code)
     (ctx : Jaune.CallContext) (hCode : ctx.code = code) (s : Jaune.Frame.State)
     (hEmpty : s.machine.stack = []) :
