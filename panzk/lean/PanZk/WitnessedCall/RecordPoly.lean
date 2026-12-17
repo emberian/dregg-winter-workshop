@@ -21,6 +21,8 @@ namespace PanZk.WitnessedCall.RecordBook
 open PanZk.Zkvm.WordCompile (ShiftOp)
 open PanZk.Zkvm.SemBookWP (ltuMask64 neZeroMask64 muxVal64)
 open PanZk.Zkvm.SemVmRefine (maskOf)
+open PanZk.Zkvm.SemBookWP (Heap)
+open PanZk.WitnessedCall.Text (streamBytes streamByte byteOf)
 
 set_option autoImplicit false
 
@@ -131,11 +133,26 @@ theorem and3_toNat (x : BitVec 64) : (x &&& BitVec.ofNat 64 3).toNat = x.toNat %
   rw [BitVec.toNat_and, BitVec.toNat_ofNat]
   exact Nat.and_two_pow_sub_one_eq_mod x.toNat 2
 
+theorem nat_and_hi (n : Nat) (hn : n < 2 ^ 64) : n &&& (2 ^ 64 - 4) = 4 * (n / 4) := by
+  apply Nat.eq_of_testBit_eq
+  intro i
+  have hm : (2 ^ 64 - 4 : Nat) = (2 ^ 62 - 1) <<< 2 := by decide
+  have h4 : 4 * (n / 4) = (n >>> 2) <<< 2 := by
+    rw [Nat.shiftLeft_eq, Nat.shiftRight_eq_div_pow]; omega
+  rw [Nat.testBit_and, hm, h4, Nat.testBit_shiftLeft, Nat.testBit_shiftLeft, Nat.testBit_shiftRight,
+    Nat.testBit_two_pow_sub_one]
+  by_cases hi : 2 ≤ i
+  · have e : 2 + (i - 2) = i := by omega
+    rw [e]
+    by_cases h64 : i < 64
+    · simp [hi, show i - 2 < 62 by omega]
+    · have : n.testBit i = false :=
+        Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le hn (Nat.pow_le_pow_right (by decide) (by omega)))
+      simp [this]
+  · simp [hi]
+
 theorem andHi_toNat (x : BitVec 64) : (x &&& BitVec.ofNat 64 (2 ^ 64 - 4)).toNat = 4 * (x.toNat / 4) := by
-  have h : x &&& BitVec.ofNat 64 (2 ^ 64 - 4) = x - (x &&& BitVec.ofNat 64 3) := by bv_decide
-  rw [h, BitVec.toNat_sub_of_le, and3_toNat]
-  · omega
-  · rw [BitVec.le_def, and3_toNat]; omega
+  rw [BitVec.toNat_and, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by decide), nat_and_hi _ x.isLt]
 
 theorem srl2_toNat (x : BitVec 64) : (ShiftOp.eval (.srl 2) x).toNat = x.toNat / 4 := by
   simp only [ShiftOp.eval, show ((2 : UInt8).toNat ≥ 64) = False by decide, ite_false,
@@ -146,21 +163,15 @@ theorem srl2_toNat (x : BitVec 64) : (ShiftOp.eval (.srl 2) x).toNat = x.toNat /
 theorem clamp_bounds (r0 r1 : BitVec 64) (hr0 : r0 = r0 &&& BitVec.ofNat 64 0x0ffffffc0fffffff)
     (hr1 : r1 = r1 &&& BitVec.ofNat 64 0x0ffffffc0ffffffc) :
     r0.toNat < 2 ^ 60 ∧ r1.toNat < 2 ^ 60 ∧ r1.toNat % 4 = 0 := by
+  have e0 := congrArg BitVec.toNat hr0
+  have e1 := congrArg BitVec.toNat hr1
+  rw [BitVec.toNat_and, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by decide)] at e0 e1
   refine ⟨?_, ?_, ?_⟩
-  · have : r0 >>> 60 = 0#64 := by bv_decide
-    have h := congrArg BitVec.toNat this
-    rw [BitVec.toNat_ushiftRight, Nat.shiftRight_eq_div_pow] at h
-    simp at h
-    omega
-  · have : r1 >>> 60 = 0#64 := by bv_decide
-    have h := congrArg BitVec.toNat this
-    rw [BitVec.toNat_ushiftRight, Nat.shiftRight_eq_div_pow] at h
-    simp at h
-    omega
-  · have : r1 &&& BitVec.ofNat 64 3 = 0#64 := by bv_decide
-    have h := congrArg BitVec.toNat this
-    rw [and3_toNat] at h
-    simpa using h
+  · rw [e0]; exact Nat.lt_of_le_of_lt Nat.and_le_right (by decide)
+  · rw [e1]; exact Nat.lt_of_le_of_lt Nat.and_le_right (by decide)
+  · rw [e1, ← Nat.and_two_pow_sub_one_eq_mod _ 2, Nat.and_assoc]
+    have : (0x0ffffffc0ffffffc : Nat) &&& (2 ^ 2 - 1) = 0 := by decide
+    rw [this, Nat.and_zero]
 
 /-! ## 3. One step -/
 
@@ -404,4 +415,339 @@ theorem polyTagW_spec (h0 h1 h2 s0 s1 : BitVec 64) (hh2 : h2.toNat ≤ 4) :
     unfold polyVal
     omega
 
+/-! ## 5. Bytes and words -/
+
+theorem leNat_append (a b : Bytes) : leNat (a ++ b) = leNat a + 256 ^ a.length * leNat b := by
+  induction a with
+  | nil => simp [leNat]
+  | cons x a ih =>
+    simp only [leNat, List.cons_append, List.foldr_cons, List.length_cons] at ih ⊢
+    rw [ih, Nat.pow_succ]
+    grind
+
+theorem leNat_lt (b : Bytes) (hb : ByteRange b) : leNat b < 256 ^ b.length := by
+  induction b with
+  | nil => simp [leNat]
+  | cons x b ih =>
+    have hx : x < 256 := hb x (by simp)
+    have := ih (fun y hy => hb y (by simp [hy]))
+    simp only [leNat, List.foldr_cons, List.length_cons] at this ⊢
+    rw [Nat.pow_succ]
+    generalize List.foldr (fun x acc => x + 256 * acc) 0 b = v at *
+    generalize 256 ^ b.length = P at *
+    have : v + 1 ≤ P := this
+    have : 256 * (v + 1) ≤ 256 * P := Nat.mul_le_mul_left _ this
+    rw [Nat.mul_comm P]
+    omega
+
+@[simp] theorem leBytes_length (k n : Nat) : (leBytes k n).length = k := by
+  induction k generalizing n with
+  | zero => rfl
+  | succ k ih => simp [leBytes, ih]
+
+theorem leNat_leBytes (k n : Nat) : leNat (leBytes k n) = n % 256 ^ k := by
+  induction k generalizing n with
+  | zero => simp [leBytes, leNat, Nat.mod_one]
+  | succ k ih =>
+    simp only [leBytes, leNat, List.foldr_cons] at ih ⊢
+    rw [ih, Nat.pow_succ, Nat.mul_comm (256 ^ k) 256, Nat.mod_mul]
+
+theorem leBytes_add (a b n : Nat) : leBytes (a + b) n = leBytes a n ++ leBytes b (n / 256 ^ a) := by
+  induction a generalizing n with
+  | zero => simp [leBytes]
+  | succ a ih =>
+    rw [Nat.add_right_comm, leBytes, leBytes, ih, Nat.pow_succ, Nat.mul_comm (256 ^ a), Nat.div_div_eq_div_mul]
+    rfl
+
+theorem leBytes_byteRange (k n : Nat) : ByteRange (leBytes k n) := by
+  induction k generalizing n with
+  | zero => intro x hx; simp [leBytes] at hx
+  | succ k ih =>
+    intro x hx
+    simp only [leBytes, List.mem_cons] at hx
+    rcases hx with rfl | hx
+    · exact Nat.mod_lt _ (by decide)
+    · exact ih _ x hx
+
+theorem leNat_wordBytes (w : BitVec 64) : leNat (wordBytes w) = w.toNat := by
+  rw [wordBytes, leNat_leBytes, Nat.mod_eq_of_lt (by have := w.isLt; simpa using this)]
+
+/-- The 16 bytes of a cell are its two words' little-endian bytes. -/
+theorem cellBytes16 (mem : Heap) (p : BitVec 64) :
+    streamBytes mem p 0 16 = wordBytes (mem p).1 ++ wordBytes (mem p).2 := by
+  simp only [streamBytes, wordBytes, leBytes, streamByte, byteOf]
+  simp [List.range_succ, Nat.div_div_eq_div_mul]
+
+theorem leNat_cell (mem : Heap) (p : BitVec 64) :
+    leNat (streamBytes mem p 0 16) = (mem p).1.toNat + 2 ^ 64 * (mem p).2.toNat := by
+  rw [cellBytes16, leNat_append, leNat_wordBytes, leNat_wordBytes]
+  simp [wordBytes]
+
+/-- A 16-byte string's two little-endian words, as values. -/
+theorem leWords2_val (b : Bytes) (hl : b.length = 16) (hb : ByteRange b) (w0 w1 : BitVec 64)
+    (hw : [w0, w1] = leWords 2 b) : w0.toNat + 2 ^ 64 * w1.toNat = leNat b := by
+  simp only [leWords, List.cons.injEq, and_true] at hw
+  obtain ⟨rfl, rfl⟩ := hw
+  have hs : b = b.take 8 ++ (b.drop 8).take 8 := by
+    rw [List.take_of_length_le (l := b.drop 8) (by simp [hl])]
+    simp
+  have r0 : ByteRange (b.take 8) := fun x hx => hb x (List.mem_of_mem_take hx)
+  have r1 : ByteRange ((b.drop 8).take 8) := fun x hx => hb x (List.mem_of_mem_drop (List.mem_of_mem_take hx))
+  have l0 := leNat_lt _ r0
+  have l1 := leNat_lt _ r1
+  have e0 : (b.take 8).length = 8 := by simp [hl]
+  have e1 : ((b.drop 8).take 8).length = 8 := by simp [hl]
+  rw [e0] at l0
+  rw [e1] at l1
+  conv => rhs; rw [hs]
+  rw [leNat_append, e0, BitVec.toNat_ofNat, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by simpa using l0),
+    Nat.mod_eq_of_lt (by simpa using l1)]
+
+/-! ## 6. `polyAcc` block by block -/
+
+theorem polyAcc_nil (r k acc : Nat) : polyAcc r k [] acc = acc := by
+  cases k <;> simp [polyAcc]
+
+theorem polyAcc_succ (r k : Nat) (msg : Bytes) (acc : Nat) (hm : msg ≠ []) :
+    polyAcc r (k + 1) msg acc = polyAcc r k (msg.drop 16) ((acc + leNat (msg.take 16) + 2 ^ (8 * (msg.take 16).length)) * r % polyP) := by
+  simp [polyAcc, hm]
+
+/-- Further blocks past the end of the message change nothing. -/
+theorem polyAcc_more (r k d : Nat) (msg : Bytes) (acc : Nat) (hm : msg.length ≤ 16 * k) :
+    polyAcc r (k + d) msg acc = polyAcc r k msg acc := by
+  induction k generalizing msg acc with
+  | zero =>
+    have : msg = [] := List.eq_nil_of_length_eq_zero (by omega)
+    subst this
+    simp [polyAcc_nil]
+  | succ k ih =>
+    by_cases h : msg = []
+    · subst h; simp [polyAcc_nil]
+    · rw [Nat.add_right_comm, polyAcc_succ _ _ _ _ h, polyAcc_succ _ _ _ _ h, ih]
+      simp; omega
+
+/-- Whole blocks first: `polyAcc` over `M ++ rest` with `M` of `j` full blocks. -/
+theorem polyAcc_append (r j n : Nat) (M rest : Bytes) (acc : Nat) (hM : M.length = 16 * j) :
+    polyAcc r (j + n) (M ++ rest) acc = polyAcc r n rest (polyAcc r j M acc) := by
+  induction j generalizing M acc with
+  | zero =>
+    have : M = [] := List.eq_nil_of_length_eq_zero (by omega)
+    subst this
+    simp [polyAcc]
+  | succ j ih =>
+    have hne : M ≠ [] := by intro h; subst h; simp at hM
+    have hne' : M ++ rest ≠ [] := by simp [hne]
+    rw [Nat.add_right_comm, polyAcc_succ _ _ _ _ hne', polyAcc_succ _ _ _ _ hne]
+    have ht : (M ++ rest).take 16 = M.take 16 := List.take_append_of_le_length (by omega)
+    have hd : (M ++ rest).drop 16 = M.drop 16 ++ rest := List.drop_append_of_le_length (by omega)
+    rw [ht, hd, ih]
+    simp; omega
+
+/-- One full block. -/
+theorem polyAcc_block (r : Nat) (blk : Bytes) (acc : Nat) (hb : blk.length = 16) :
+    polyAcc r 1 blk acc = (acc + leNat blk + 2 ^ 128) * r % polyP := by
+  have hne : blk ≠ [] := by intro h; subst h; simp at hb
+  rw [polyAcc_succ _ _ _ _ hne, polyAcc]
+  rw [List.take_of_length_le (by omega), hb]
+
+theorem mulmod_congr (a b c R : Nat) (h : a % polyP = b % polyP) :
+    (a + c) * R % polyP = (b + c) * R % polyP := by
+  rw [Nat.mul_mod, Nat.add_mod, h, ← Nat.add_mod, ← Nat.mul_mod]
+
+/-- `polyAcc` modulo `2^130 - 5` depends on its start only modulo `2^130 - 5`. -/
+theorem polyAcc_mod (r k : Nat) (msg : Bytes) (acc : Nat) :
+    polyAcc r k msg acc % polyP = polyAcc r k msg (acc % polyP) % polyP := by
+  cases k with
+  | zero => simp [polyAcc]
+  | succ k =>
+    by_cases h : msg = []
+    · subst h; simp [polyAcc_nil]
+    · rw [polyAcc_succ _ _ _ _ h, polyAcc_succ _ _ _ _ h]
+      rw [mulmod_congr (acc + leNat (msg.take 16)) (acc % polyP + leNat (msg.take 16)) _ _
+        (Nat.mod_add_mod acc polyP _).symm]
+
+/-! ## 7. The clamped key's limbs -/
+
+theorem polyClamp_lt (x : Nat) : polyClamp x < 2 ^ 124 :=
+  Nat.lt_of_le_of_lt (Nat.and_le_right) (by decide)
+
+theorem clampLo_ok (x : Nat) :
+    BitVec.ofNat 64 (polyClamp x % 2 ^ 64) =
+      BitVec.ofNat 64 (polyClamp x % 2 ^ 64) &&& BitVec.ofNat 64 0x0ffffffc0fffffff := by
+  apply BitVec.eq_of_toNat_eq
+  rw [BitVec.toNat_and]
+  simp only [BitVec.toNat_ofNat, Nat.mod_mod]
+  have hc : (0x0ffffffc0fffffff : Nat) % 2 ^ 64 = 0x0ffffffc0ffffffc0ffffffc0fffffff % 2 ^ 64 := by decide
+  rw [hc]
+  apply Nat.eq_of_testBit_eq
+  intro i
+  simp only [polyClamp, Nat.testBit_and, Nat.testBit_mod_two_pow]
+  cases decide (i < 64) <;> cases Nat.testBit x i <;> cases Nat.testBit 0x0ffffffc0ffffffc0ffffffc0fffffff i <;> rfl
+
+theorem clampHi_ok (x : Nat) :
+    BitVec.ofNat 64 (polyClamp x / 2 ^ 64) =
+      BitVec.ofNat 64 (polyClamp x / 2 ^ 64) &&& BitVec.ofNat 64 0x0ffffffc0ffffffc := by
+  apply BitVec.eq_of_toNat_eq
+  rw [BitVec.toNat_and]
+  have hlt : polyClamp x / 2 ^ 64 < 2 ^ 64 := by have := polyClamp_lt x; omega
+  simp only [BitVec.toNat_ofNat, Nat.mod_eq_of_lt hlt]
+  have hc : (0x0ffffffc0ffffffc : Nat) % 2 ^ 64 = 0x0ffffffc0ffffffc0ffffffc0fffffff / 2 ^ 64 := by decide
+  rw [hc]
+  apply Nat.eq_of_testBit_eq
+  intro i
+  simp only [polyClamp, Nat.testBit_and, Nat.testBit_div_two_pow]
+  cases Nat.testBit x (i + 64) <;> cases Nat.testBit 0x0ffffffc0ffffffc0ffffffc0fffffff (i + 64) <;> rfl
+
+/-- The record regions' form of the clamped key (`RecSoFar`: `r0`, `r1`, `s1` from `r`) meets
+`polyStepW_spec`'s hypotheses, and its limbs make `r`. -/
+theorem clamp_words (x : Nat) (r0 r1 s1 : BitVec 64)
+    (hr0 : r0 = BitVec.ofNat 64 (polyClamp x % 2 ^ 64)) (hr1 : r1 = BitVec.ofNat 64 (polyClamp x / 2 ^ 64))
+    (hs1 : s1 = BitVec.ofNat 64 (polyClamp x / 2 ^ 64 + polyClamp x / 2 ^ 64 / 4)) :
+    r0 = r0 &&& BitVec.ofNat 64 0x0ffffffc0fffffff ∧ r1 = r1 &&& BitVec.ofNat 64 0x0ffffffc0ffffffc ∧
+      s1 = r1 + r1 >>> 2 ∧ r0.toNat + 2 ^ 64 * r1.toNat = polyClamp x := by
+  have hlt := polyClamp_lt x
+  subst hr0 hr1 hs1
+  refine ⟨clampLo_ok x, clampHi_ok x, ?_, ?_⟩
+  · apply BitVec.eq_of_toNat_eq
+    rw [BitVec.toNat_add, BitVec.toNat_ushiftRight, Nat.shiftRight_eq_div_pow]
+    simp only [BitVec.toNat_ofNat]
+    omega
+  · simp only [BitVec.toNat_ofNat]
+    omega
+
+/-! ## 8. The bridge to RFC 8439 -/
+
+/-- **A step over one more whole block.** An accumulator congruent to `polyAcc r k M` over `j ≤ k`
+whole blocks `M`, stepped with the words of a 16-byte block `blk`, is congruent to
+`polyAcc r (k + 1) (M ++ blk)`, its top limb at most 4. The key's words are those of
+`r = polyClamp x` as the record regions hold them. -/
+theorem polyStepW_acc (x k j : Nat) (M blk : Bytes) (h0 h1 h2 r0 r1 s1 m0 m1 : BitVec 64)
+    (hh2 : h2.toNat ≤ 4)
+    (hr0 : r0 = BitVec.ofNat 64 (polyClamp x % 2 ^ 64)) (hr1 : r1 = BitVec.ofNat 64 (polyClamp x / 2 ^ 64))
+    (hs1 : s1 = BitVec.ofNat 64 (polyClamp x / 2 ^ 64 + polyClamp x / 2 ^ 64 / 4))
+    (hacc : polyVal h0 h1 h2 % polyP = polyAcc (polyClamp x) k M 0 % polyP)
+    (hM : M.length = 16 * j) (hjk : j ≤ k) (hb : blk.length = 16)
+    (hm : m0.toNat + 2 ^ 64 * m1.toNat = leNat blk) :
+    polyVal (polyStepW h0 h1 h2 r0 r1 s1 m0 m1).1 (polyStepW h0 h1 h2 r0 r1 s1 m0 m1).2.1
+        (polyStepW h0 h1 h2 r0 r1 s1 m0 m1).2.2 % polyP =
+      polyAcc (polyClamp x) (k + 1) (M ++ blk) 0 % polyP ∧
+    (polyStepW h0 h1 h2 r0 r1 s1 m0 m1).2.2.toNat ≤ 4 := by
+  obtain ⟨c0, c1, c2, cr⟩ := clamp_words x r0 r1 s1 hr0 hr1 hs1
+  have st := polyStepW_spec h0 h1 h2 r0 r1 s1 m0 m1 hh2 c0 c1 c2
+  refine ⟨?_, st.2⟩
+  rw [st.1, cr]
+  obtain ⟨d, rfl⟩ : ∃ d, k = j + d := ⟨k - j, by omega⟩
+  have hk : polyAcc (polyClamp x) (j + d) M 0 = polyAcc (polyClamp x) j M 0 :=
+    polyAcc_more _ _ _ _ _ (by omega)
+  have hk1 : polyAcc (polyClamp x) (j + d + 1) (M ++ blk) 0 = polyAcc (polyClamp x) (j + 1) (M ++ blk) 0 := by
+    rw [Nat.add_right_comm]
+    exact polyAcc_more _ _ _ _ _ (by simp [hM, hb]; omega)
+  rw [hk] at hacc
+  have e1 : polyVal h0 h1 h2 + m0.toNat + 2 ^ 64 * m1.toNat + 2 ^ 128 = polyVal h0 h1 h2 + (leNat blk + 2 ^ 128) := by
+    omega
+  rw [hk1, polyAcc_append _ _ _ _ _ _ hM, polyAcc_block _ _ _ hb, Nat.mod_mod, e1, Nat.add_assoc (polyAcc _ _ _ _)]
+  exact mulmod_congr _ _ _ _ hacc
+
+theorem leBytes_mod (k n : Nat) : leBytes k (n % 256 ^ k) = leBytes k n := by
+  induction k generalizing n with
+  | zero => rfl
+  | succ k ih =>
+    simp only [leBytes]
+    rw [Nat.pow_succ, Nat.mul_comm (256 ^ k) 256, Nat.mod_mul_right_mod, Nat.mod_mul_right_div_self, ih]
+
+theorem chacha20Block_length (key : Bytes) (ctr : Nat) (nonce : Bytes) :
+    (chacha20Block key ctr nonce).length = 64 := by
+  simp [chacha20Block, wordBytes, List.range_succ]
+
+theorem chacha20Block_byteRange (key : Bytes) (ctr : Nat) (nonce : Bytes) :
+    ByteRange (chacha20Block key ctr nonce) := by
+  intro x hx
+  simp only [chacha20Block, List.mem_flatMap] at hx
+  obtain ⟨i, _, hx⟩ := hx
+  split at hx
+  · exact leBytes_byteRange _ _ x hx
+  · simp at hx
+
+theorem pad16_length (b : Bytes) : (b ++ pad16 b).length % 16 = 0 := by
+  simp [pad16]
+  omega
+
+/-- **The tag, from the accumulator over the padded additional data and ciphertext.** An
+accumulator `h` (top limb at most 4) congruent to `polyAcc r k` over `aad ‖ pad16 aad ‖ ct ‖
+pad16 ct` (with `k` blocks enough), stepped with the lengths block (`aad.length`, `ct.length`)
+and finished by `polyTag` with the one-time key's `s` words, gives the bytes of RFC 8439's
+`aeadTag key nonce aad ct`. The key's words are those of block 0 of `key` and `nonce` as the
+record regions hold them (`RecSoFar`). -/
+theorem aeadTag_words (key nonce aad ct : Bytes) (k : Nat) (h0 h1 h2 r0 r1 s1 sk0 sk1 : BitVec 64)
+    (hh2 : h2.toNat ≤ 4)
+    (hr0 : r0 = BitVec.ofNat 64 (polyClamp (leNat ((chacha20Block key 0 nonce).take 16)) % 2 ^ 64))
+    (hr1 : r1 = BitVec.ofNat 64 (polyClamp (leNat ((chacha20Block key 0 nonce).take 16)) / 2 ^ 64))
+    (hs1 : s1 = BitVec.ofNat 64 (polyClamp (leNat ((chacha20Block key 0 nonce).take 16)) / 2 ^ 64 +
+      polyClamp (leNat ((chacha20Block key 0 nonce).take 16)) / 2 ^ 64 / 4))
+    (hsk : [sk0, sk1] = leWords 2 (slice (chacha20Block key 0 nonce) 16 16))
+    (hacc : polyVal h0 h1 h2 % polyP =
+      polyAcc (polyClamp (leNat ((chacha20Block key 0 nonce).take 16))) k (aad ++ pad16 aad ++ ct ++ pad16 ct) 0 % polyP)
+    (hk : (aad ++ pad16 aad ++ ct ++ pad16 ct).length ≤ 16 * k) :
+    aeadTag key nonce aad ct =
+      wordBytes (polyTagW (polyStepW h0 h1 h2 r0 r1 s1 (BitVec.ofNat 64 aad.length) (BitVec.ofNat 64 ct.length)).1
+          (polyStepW h0 h1 h2 r0 r1 s1 (BitVec.ofNat 64 aad.length) (BitVec.ofNat 64 ct.length)).2.1
+          (polyStepW h0 h1 h2 r0 r1 s1 (BitVec.ofNat 64 aad.length) (BitVec.ofNat 64 ct.length)).2.2 sk0 sk1).1 ++
+      wordBytes (polyTagW (polyStepW h0 h1 h2 r0 r1 s1 (BitVec.ofNat 64 aad.length) (BitVec.ofNat 64 ct.length)).1
+          (polyStepW h0 h1 h2 r0 r1 s1 (BitVec.ofNat 64 aad.length) (BitVec.ofNat 64 ct.length)).2.1
+          (polyStepW h0 h1 h2 r0 r1 s1 (BitVec.ofNat 64 aad.length) (BitVec.ofNat 64 ct.length)).2.2 sk0 sk1).2 := by
+  unfold aeadTag poly1305
+  simp only []
+  generalize hotk : chacha20Block key 0 nonce = otk at *
+  generalize hR : polyClamp (leNat (otk.take 16)) = R at *
+  generalize hA : aad ++ pad16 aad ++ ct ++ pad16 ct = A at *
+  have hAl : A.length % 16 = 0 := by
+    rw [← hA, List.length_append, List.length_append, ← List.length_append, ← List.length_append]
+    have := pad16_length aad
+    have := pad16_length ct
+    simp only [List.length_append] at *
+    omega
+  have h64 : (256 : Nat) ^ 8 = 2 ^ 64 := by decide
+  -- the lengths block
+  have hlb : (leBytes 8 aad.length ++ leBytes 8 ct.length).length = 16 := by simp
+  have hlv : (BitVec.ofNat 64 aad.length).toNat + 2 ^ 64 * (BitVec.ofNat 64 ct.length).toNat =
+      leNat (leBytes 8 aad.length ++ leBytes 8 ct.length) := by
+    rw [leNat_append, leNat_leBytes, leNat_leBytes, leBytes_length, h64, BitVec.toNat_ofNat, BitVec.toNat_ofNat]
+  have st := polyStepW_acc (leNat (otk.take 16)) k (A.length / 16) A _ h0 h1 h2 r0 r1 s1 _ _ hh2
+    (hR ▸ hr0) (hR ▸ hr1) (hR ▸ hs1) (hR ▸ hacc) (by omega) (by omega) hlb hlv
+  rw [hR] at st
+  generalize polyStepW h0 h1 h2 r0 r1 s1 (BitVec.ofNat 64 aad.length) (BitVec.ofNat 64 ct.length) = o at *
+  -- the tag key half
+  have hol : otk.length = 64 := hotk ▸ chacha20Block_length key 0 nonce
+  have hob : ByteRange otk := hotk ▸ chacha20Block_byteRange key 0 nonce
+  have hsl : (slice otk 16 16).length = 16 := by simp [slice, hol]
+  have hsb : ByteRange (slice otk 16 16) := fun x hx => hob x (List.mem_of_mem_drop (List.mem_of_mem_take hx))
+  have hS := leWords2_val _ hsl hsb sk0 sk1 hsk
+  have tg := polyTagW_spec o.1 o.2.1 o.2.2 sk0 sk1 st.2
+  rw [hS] at tg
+  -- the specification's accumulator
+  have hacc' : polyAcc R (A.length / 16 + 1) (A ++ (leBytes 8 aad.length ++ leBytes 8 ct.length)) 0 =
+      polyAcc R (k + 1) (A ++ (leBytes 8 aad.length ++ leBytes 8 ct.length)) 0 := by
+    obtain ⟨d, hd⟩ : ∃ d, k = A.length / 16 + d := ⟨k - A.length / 16, by omega⟩
+    rw [hd, Nat.add_right_comm]
+    exact (polyAcc_more _ _ _ _ _ (by simp; omega)).symm
+  have hlt : polyAcc R (A.length / 16 + 1) (A ++ (leBytes 8 aad.length ++ leBytes 8 ct.length)) 0 < polyP := by
+    rw [polyAcc_append _ _ _ _ _ _ (by omega : A.length = 16 * (A.length / 16)),
+      polyAcc_block _ _ _ hlb]
+    exact Nat.mod_lt _ (by decide)
+  rw [← hacc', Nat.mod_eq_of_lt hlt] at st
+  have ht16 : (otk.take 32).take 16 = otk.take 16 := by simp only [List.take_take]; rfl
+  have hs16 : slice (otk.take 32) 16 16 = slice otk 16 16 := by simp [slice, List.drop_take, List.take_take]
+  rw [ht16, hR, hs16, List.append_assoc A]
+  have hml : ((A ++ (leBytes 8 aad.length ++ leBytes 8 ct.length)).length + 15) / 16 = A.length / 16 + 1 := by
+    simp; omega
+  rw [hml, ← st.1, show (16 : Nat) = 8 + 8 from rfl, leBytes_add, h64, wordBytes, wordBytes, tg.1, tg.2, ← h64,
+    leBytes_mod]
+
 end PanZk.WitnessedCall.RecordBook
+
+#assert_std_axioms
+  PanZk.WitnessedCall.RecordBook.polyStepW_spec
+  PanZk.WitnessedCall.RecordBook.polyTagW_spec
+  PanZk.WitnessedCall.RecordBook.polyStepW_acc
+  PanZk.WitnessedCall.RecordBook.aeadTag_words
+  PanZk.WitnessedCall.RecordBook.leNat_cell
