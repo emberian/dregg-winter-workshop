@@ -1132,6 +1132,216 @@ theorem storage_transition {n : Nat} {P T : Node} (hT : Shaped n T) (h : Refines
 
 #assert_std_axioms storage_transition
 
+/-! ## Canonical tries are determined by what they hold
+
+`Canon n t`: a nonempty subtree in the shape Ethereum hashes, for keys of `n` nibbles: a leaf;
+an extension with a nonempty path over a branch; a branch of 16 children, each empty or
+canonical, at least two of them nonempty. `canon_unique`: two canonical subtrees that read the
+same at every key of `n` nibbles are equal, so they have one encoding and one root. -/
+
+inductive Canon : Nat → Node → Prop
+  | leaf {n : Nat} {p : List Nat} {v : Raw} : p.length = n → Nibs p → Canon n (.leaf p v)
+  | ext {n : Nat} {p : List Nat} {cs : List Node} : p ≠ [] → p.length ≤ n → Nibs p →
+      Canon (n - p.length) (.branch cs) → Canon n (.ext p (.branch cs))
+  | branch {n : Nat} {cs : List Node} : cs.length = 16 →
+      (∀ i, (cs.getD i .empty).isEmpty = false → Canon n (cs.getD i .empty)) →
+      (∃ i j, i ≠ j ∧ (cs.getD i .empty).isEmpty = false ∧ (cs.getD j .empty).isEmpty = false) →
+      Canon (n + 1) (.branch cs)
+
+theorem canon_branch_pos : ∀ {m : Nat} {cs : List Node}, Canon m (.branch cs) → 0 < m
+  | _, _, .branch .. => Nat.succ_pos _
+
+theorem canon_branch_pred {m : Nat} {cs : List Node} (h : Canon m (.branch cs)) :
+    Canon ((m - 1) + 1) (.branch cs) := by
+  rw [Nat.sub_add_cancel (canon_branch_pos h)]; exact h
+
+/-- Every canonical subtree holds a key of its depth. -/
+theorem canon_key {n : Nat} {t : Node} (h : Canon n t) : ∃ k v, k.length = n ∧ t.get k = some (some v) := by
+  induction h with
+  | @leaf n p v hp _ => exact ⟨p, v, hp, by simp⟩
+  | @ext n p cs _ hle _ _ ih =>
+    obtain ⟨k, v, hk, hg⟩ := ih
+    exact ⟨p ++ k, v, by simp [hk]; omega, by rw [get_ext, isPrefixOf_append]; simpa using hg⟩
+  | @branch n cs _ hch htwo ih =>
+    obtain ⟨i, _, _, hi, _⟩ := htwo
+    obtain ⟨k, v, hk, hg⟩ := ih i hi
+    exact ⟨i :: k, v, by simp [hk], by simpa using hg⟩
+
+/-- A canonical branch holds two keys that differ in their first nibble. -/
+theorem branch_two {n : Nat} {cs : List Node} (h : Canon (n + 1) (.branch cs)) :
+    ∃ i j r s v w, i ≠ j ∧ r.length = n ∧ s.length = n ∧
+      (Node.branch cs).get (i :: r) = some (some v) ∧ (Node.branch cs).get (j :: s) = some (some w) := by
+  cases h with
+  | branch _ hch htwo =>
+    obtain ⟨i, j, hij, hi, hj⟩ := htwo
+    have key : ∀ i, (cs.getD i .empty).isEmpty = false →
+        ∃ r v, r.length = n ∧ (cs.getD i .empty).get r = some (some v) := by
+      intro i hi
+      obtain ⟨r, v, hr, hg⟩ := canon_key (hch i hi); exact ⟨r, v, hr, hg⟩
+    obtain ⟨r, v, hr, hg⟩ := key i hi
+    obtain ⟨s, w, hs, hg'⟩ := key j hj
+    exact ⟨i, j, r, s, v, w, hij, hr, hs, by simpa using hg, by simpa using hg'⟩
+
+/-- Every key a canonical extension holds starts with its path. -/
+theorem ext_keys {p k : List Nat} {c : Node} {v : Raw} (h : (Node.ext p c).get k = some (some v)) :
+    ∃ r, k = p ++ r := by
+  rw [get_ext] at h
+  split at h
+  · exact prefix_of_isPrefixOf ‹_›
+  · cases h
+
+theorem leaf_key {p k : List Nat} {w v : Raw} (h : (Node.leaf p w).get k = some (some v)) : p = k ∧ w = v := by
+  rw [get_leaf] at h
+  split at h
+  · cases h; exact ⟨‹_›, rfl⟩
+  · cases h
+
+theorem get_eq_of_isEmpty {c : Node} (h : c.isEmpty = true) : ∀ k, c.get k = some none :=
+  isEmpty_get h
+
+theorem canon_not_empty {n : Nat} {t : Node} (h : Canon n t) : t.isEmpty = false := by
+  cases h <;> rfl
+
+theorem prefix_le {p q r1 r2 a1 a2 : List Nat} {i j : Nat} (hij : i ≠ j)
+    (e1 : p ++ i :: r1 = q ++ a1) (e2 : p ++ j :: r2 = q ++ a2) : q.length ≤ p.length := by
+  rcases Nat.lt_or_ge p.length q.length with h | h
+  · exfalso
+    have c1 := congrArg (·[p.length]?) e1
+    have c2 := congrArg (·[p.length]?) e2
+    simp only [List.getElem?_append_left h, List.getElem?_append_right (Nat.le_refl _),
+      Nat.sub_self, List.getElem?_cons_zero] at c1 c2
+    exact hij (Option.some.inj (c1.trans c2.symm))
+  · exact h
+
+theorem canon_unique {n : Nat} {t : Node} (h : Canon n t) :
+    ∀ {t' : Node}, Canon n t' → (∀ k, k.length = n → t.get k = t'.get k) → t = t' := by
+  induction h with
+  | @leaf n p v hp hpn =>
+    intro t' h' hg
+    have hl := hg p hp
+    rw [get_leaf, if_pos rfl] at hl
+    cases h' with
+    | @leaf _ q w hq _ =>
+      obtain ⟨rfl, rfl⟩ := leaf_key hl.symm; rfl
+    | @ext _ q cs hqne hqle _ hb =>
+      exfalso
+      obtain ⟨r, rfl⟩ := ext_keys hl.symm
+      obtain ⟨i, j, r1, r2, v1, v2, hij, h1, h2, g1, g2⟩ := branch_two (canon_branch_pred hb)
+      have := canon_branch_pos hb
+      have k1 := hg (q ++ i :: r1) (by simp at hp h1 ⊢; omega)
+      have k2 := hg (q ++ j :: r2) (by simp at hp h2 ⊢; omega)
+      rw [get_ext, isPrefixOf_append] at k1 k2
+      simp only [ite_true, List.drop_left] at k1 k2
+      rw [g1, get_leaf] at k1; rw [g2, get_leaf] at k2
+      split at k1 <;> split at k2 <;> simp_all
+    | @branch m cs _ _ htwo =>
+      exfalso
+      obtain ⟨i, j, r1, r2, v1, v2, hij, h1, h2, g1, g2⟩ := branch_two (Canon.branch ‹_› ‹_› htwo)
+      have k1 := hg (i :: r1) (by simp [h1])
+      have k2 := hg (j :: r2) (by simp [h2])
+      rw [g1, get_leaf] at k1; rw [g2, get_leaf] at k2
+      split at k1 <;> split at k2 <;> simp_all
+  | @ext n p cs hne hle hpn hb ih =>
+    intro t' h' hg
+    obtain ⟨i, j, r1, r2, v1, v2, hij, h1, h2, g1, g2⟩ := branch_two (canon_branch_pred hb)
+    have hk1 : (Node.ext p (.branch cs)).get (p ++ i :: r1) = some (some v1) := by
+      rw [get_ext, isPrefixOf_append]; simpa using g1
+    have hk2 : (Node.ext p (.branch cs)).get (p ++ j :: r2) = some (some v2) := by
+      rw [get_ext, isPrefixOf_append]; simpa using g2
+    have hlen1 : (p ++ i :: r1).length = n := by have := canon_branch_pos hb; simp at h1 ⊢; omega
+    have hlen2 : (p ++ j :: r2).length = n := by have := canon_branch_pos hb; simp at h2 ⊢; omega
+    have k1 := (hg _ hlen1).symm.trans hk1
+    have k2 := (hg _ hlen2).symm.trans hk2
+    cases h' with
+    | leaf =>
+      obtain ⟨e1, _⟩ := leaf_key k1; obtain ⟨e2, _⟩ := leaf_key k2
+      have := e1.symm.trans e2
+      simp at this; exact absurd this.1 hij
+    | @ext _ q cs' hqne hqle _ hb' =>
+      -- both paths are the longest common prefix of the keys
+      obtain ⟨i', j', s1, s2, w1, w2, hij', hs1, hs2, g1', g2'⟩ := branch_two (canon_branch_pred hb')
+      have hq1 : (Node.ext q (.branch cs')).get (q ++ i' :: s1) = some (some w1) := by
+        rw [get_ext, isPrefixOf_append]; simpa using g1'
+      have hq2 : (Node.ext q (.branch cs')).get (q ++ j' :: s2) = some (some w2) := by
+        rw [get_ext, isPrefixOf_append]; simpa using g2'
+      have hl1 : (q ++ i' :: s1).length = n := by have := canon_branch_pos hb'; simp at hs1 ⊢; omega
+      have hl2 : (q ++ j' :: s2).length = n := by have := canon_branch_pos hb'; simp at hs2 ⊢; omega
+      have m1 := (hg _ hl1).trans hq1
+      have m2 := (hg _ hl2).trans hq2
+      obtain ⟨a1, e1⟩ := ext_keys k1
+      obtain ⟨a2, e2⟩ := ext_keys k2
+      obtain ⟨b1, f1⟩ := ext_keys m1
+      obtain ⟨b2, f2⟩ := ext_keys m2
+      have hpq : p = q :=
+        (List.append_inj e1 (Nat.le_antisymm (prefix_le hij' f1 f2) (prefix_le hij e1 e2))).1
+      subst hpq
+      have hc := ih hb' (fun r hr => by
+        have := hg (p ++ r) (by simp; omega)
+        rw [get_ext, get_ext, isPrefixOf_append] at this
+        simpa using this)
+      rw [hc]
+    | @branch m cs' _ _ htwo =>
+      exfalso
+      obtain ⟨i', j', s1, s2, w1, w2, hij', hs1, hs2, g1', g2'⟩ := branch_two (Canon.branch ‹_› ‹_› htwo)
+      have m1 := (hg (i' :: s1) (by simp [hs1])).trans g1'
+      have m2 := (hg (j' :: s2) (by simp [hs2])).trans g2'
+      obtain ⟨a1, e1⟩ := ext_keys m1
+      obtain ⟨a2, e2⟩ := ext_keys m2
+      cases p with
+      | nil => exact hne rfl
+      | cons x p =>
+        simp at e1 e2
+        exact hij' (e1.1.trans e2.1.symm)
+  | @branch n cs hl hch htwo ih =>
+    intro t' h' hg
+    obtain ⟨i, j, r1, r2, v1, v2, hij, h1, h2, g1, g2⟩ := branch_two (Canon.branch hl hch htwo)
+    have k1 := (hg (i :: r1) (by simp [h1])).symm.trans g1
+    have k2 := (hg (j :: r2) (by simp [h2])).symm.trans g2
+    cases h' with
+    | leaf =>
+      obtain ⟨e1, _⟩ := leaf_key k1; obtain ⟨e2, _⟩ := leaf_key k2
+      have := e1.symm.trans e2
+      simp at this; exact absurd this.1 hij
+    | @ext _ q _ hqne _ _ _ =>
+      exfalso
+      obtain ⟨a1, e1⟩ := ext_keys k1
+      obtain ⟨a2, e2⟩ := ext_keys k2
+      cases q with
+      | nil => exact absurd rfl hqne
+      | cons x q =>
+        simp at e1 e2
+        exact hij (e1.1.trans e2.1.symm)
+    | @branch _ cs' hl' hch' _ =>
+      congr 1
+      apply List.ext_getElem (by rw [hl, hl'])
+      intro m hm hm'
+      have hcm : cs.getD m .empty = cs'.getD m .empty := by
+        have hgm : ∀ r, r.length = n → (cs.getD m .empty).get r = (cs'.getD m .empty).get r := by
+          intro r hr
+          have := hg (m :: r) (by simp [hr])
+          simpa using this
+        cases he : (cs.getD m .empty).isEmpty with
+        | true =>
+          cases he' : (cs'.getD m .empty).isEmpty with
+          | true =>
+            generalize cs.getD m .empty = a at he hgm
+            generalize cs'.getD m .empty = b at he' hgm
+            cases a <;> cases b <;> simp_all [Node.isEmpty]
+          | false =>
+            exfalso
+            obtain ⟨r, v, hr, hgv⟩ := canon_key (hch' m he')
+            rw [← hgm r hr, isEmpty_get he] at hgv; cases hgv
+        | false =>
+          cases he' : (cs'.getD m .empty).isEmpty with
+          | true =>
+            exfalso
+            obtain ⟨r, v, hr, hgv⟩ := canon_key (hch m he)
+            rw [hgm r hr, isEmpty_get he'] at hgv; cases hgv
+          | false => exact ih m he (hch' m he') hgm
+      simpa [List.getD_eq_getElem?_getD, List.getElem?_eq_getElem hm, List.getElem?_eq_getElem hm'] using hcm
+
+#assert_std_axioms canon_unique
+
 /-! ## A recorded storage trie
 
 The WETH9 token's storage on the anvil node of `dreggference/fixtures/evm/weth9-transfer-anvil.json`
