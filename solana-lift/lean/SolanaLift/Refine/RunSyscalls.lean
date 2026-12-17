@@ -7,8 +7,10 @@ import SolanaLift.Path.Lift
 
 trjitt's handler for lifted paths is `memLogHandler c`: its built-in handler under the
 syscall configuration `c` on the keys of `memLogKeys`, every other key stopping the
-program. It meets the symbolic executor's assumption (`sysOk_memLog`), so
-`SolanaLift.Path.path_run` applies to it, and against the runtime's `Svm.syscallHandler`
+program. It meets the symbolic executor's assumption on the executor keys it keeps
+(`sysOk_memLog`, `memLogSymKeys`), so `Sym.run_sound` applies to it for a context whose keys
+are those (`sol_memcmp_`, which the executor also has a rule for, waits for its key relation),
+and against the runtime's `Svm.syscallHandler`
 it meets `HandlerRel` (`handlerRel_memLog`) whenever `c` translates slices as the runtime
 does for the program (`CfgRel`, which the program certificate gives for
 `SyscallCfg.ofProgram`): trjitt's slice helpers translate a v0 stack across its frame
@@ -36,9 +38,17 @@ def memLogKeys : List UInt32 :=
 def memLogHandler (c : SyscallCfg) : SyscallHandler :=
   restrict memLogKeys (solanaBuiltinSyscallHandler c)
 
-/-- The symbolic executor's assumption holds of `memLogHandler`. -/
-theorem sysOk_memLog (c : SyscallCfg) : Decompile.Sym.SysOk c.vm (memLogHandler c) :=
-  sysOk_restrict (Decompile.Sym.sys_ok_builtin c) (by decide) (by decide)
+/-- The executor's syscall keys whose runtime bodies are proved to match trjitt's
+    (`sol_memcmp_` joins when a `memcmp_keyRel` exists). -/
+def memLogSymKeys : List UInt32 := [SYS_SOL_MEMCPY, SYS_SOL_MEMMOVE, SYS_SOL_MEMSET, SYS_SOL_LOG]
+
+/-- The symbolic executor's assumption holds of `memLogHandler` on `memLogSymKeys`. -/
+theorem sysOk_memLog (c : SyscallCfg) :
+    Decompile.Sym.SysOkOn memLogSymKeys c.vm (memLogHandler c) :=
+  sysOk_restrict (Decompile.Sym.sys_ok_builtin_on _ c) (by
+    intro k hk
+    simp only [memLogSymKeys, List.mem_cons, List.not_mem_nil, or_false] at hk
+    rcases hk with rfl | rfl | rfl | rfl <;> simp [memLogKeys])
 
 theorem keyRel_memLog {p : Svm.Program} {c : SyscallCfg} (hcr : CfgRel c.vm p)
     (hv : p.vasAdjust = false) (f : Svm.FeatureSet) (invoke : Svm.Invoker) (key : UInt32) :
@@ -72,7 +82,7 @@ theorem handlerRel_memLog {p : Svm.Program} {c : SyscallCfg} (hcr : CfgRel c.vm 
     Who discharges the hypotheses: `hp` is the program certificate's
     (`RuntimeCertificate.progRel`); `hv` the feature set (the copy and set keys are proved for a
     runtime without `virtual_address_space_adjustments`); `hs` the start state (`start_rel`);
-    `hr` the lifted run (`SolanaLift.Path.path_run` with `sysOk_memLog`). -/
+    `hr` the lifted run (`Sym.run_sound` with `sysOk_memLog`, for a context whose keys are `memLogSymKeys`). -/
 theorem run_memLog {prog : VerifiedProgram} {p : Svm.Program} (hp : ProgRel prog p)
     (hv : p.vasAdjust = false)
     (f : Svm.FeatureSet) (invoke : Svm.Invoker) (ctx : Svm.InvokeCtx) {fuel : Nat}
@@ -106,7 +116,7 @@ set_option maxHeartbeats 1000000 in
 
     Who discharges the hypotheses: `ok`, `input`, `regions`, `small` the
     serialized layout (`serialize_legacy`); `hcu`, `heap`, `heapMax`,
-    `budget` the invocation's budget; `run` the path (`path_run` with `sysOk_memLog`, whose final expressions
+    `budget` the invocation's budget; `run` the path (`Sym.run_sound` with `sysOk_memLog` on a context with keys `memLogSymKeys`, whose final expressions
     evaluate to 0 in `r0` and to `B'` on the input); `back` the read-back
     (`deserialize_frame`); `hvas` the feature set: the single copied buffer is the runtime's
     input only without `virtual_address_space_adjustments`. -/
