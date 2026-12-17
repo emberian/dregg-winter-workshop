@@ -90,6 +90,7 @@ members = [
     # identity (edition 2021)
     "identity/crates/dregg-id",
     "identity/crates/dregg-tab",
+    "identity/crates/dregg-authmesh",
 ]
 
 # Standalone #![no_std] Solana SBF programs, Charon/Aeneas extraction roots,
@@ -207,6 +208,7 @@ tee-verify-core = { path = "tee-verify/crates/tee-verify-core" }
 
 dregg-onion = { path = "onion/crates/dregg-onion" }
 dregg-tab = { path = "identity/crates/dregg-tab", default-features = false }
+dregg-authmesh = { path = "identity/crates/dregg-authmesh" }
 
 # ---- Shared external crates ----
 aes = "0.8"

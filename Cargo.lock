@@ -1927,6 +1927,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "dregg-authmesh"
+version = "0.1.0"
+dependencies = [
+ "dreggference-wire",
+ "dsig-field",
+]
+
+[[package]]
 name = "dregg-id"
 version = "0.1.0"
 dependencies = [
@@ -2033,6 +2041,7 @@ dependencies = [
  "dsig-solana-wire",
  "dsig-twist",
  "ed25519-dalek 2.2.0",
+ "futures-util",
  "hfhss-wire",
  "http-body-util",
  "hyper",
@@ -2075,7 +2084,10 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-rustls",
+ "tokio-tungstenite",
  "ureq",
+ "webpki-roots 1.0.12",
  "wincode",
  "zeroize",
 ]
