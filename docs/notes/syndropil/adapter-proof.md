@@ -27,7 +27,7 @@ Column medians of three complete 64-decision jobs per seed on an Apple M2 Max wi
 | Seed | Draws per proof | Rows per proof | Total bytes | Issue s | Verify s |
 |---|---:|---:|---:|---:|---:|
 | v1 | 1 | 42,709 | 4,876,448 | 2.584 | 0.437 |
-| v1 | 8 | 175,912 | 1,087,584 | 0.594 | 0.110 |
+| v1 | 8 | 175,912 | 1,087,584 | 0.594 | 0.109 |
 | v1 | 64 | 1,241,536 | 213,292 | 0.631 | 0.181 |
 | v2 | 1 | 42,709 | 4,879,360 | 2.574 | 0.436 |
 | v2 | 8 | 175,912 | 1,087,280 | 0.596 | 0.110 |

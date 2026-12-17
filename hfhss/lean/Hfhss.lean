@@ -62,6 +62,8 @@ import Hfhss.BonsaiQuadratic
 import Hfhss.BonsaiReadout
 import Hfhss.BonsaiBand
 import Hfhss.TrajectoryProbe
+import Hfhss.ProbeLifetime
+import Hfhss.RepeatedView
 import Hfhss.TrajectoryMargin
 import Hfhss.EquilibriumWinner
 import Hfhss.LosslessTrace

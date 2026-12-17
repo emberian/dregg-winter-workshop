@@ -83,6 +83,8 @@ mod epoch_check;
 pub use epoch_check::{BsgsCheckKey, BsgsCheckTable};
 mod epoch_client;
 pub use epoch_client::BsgsEpochClient;
+mod window_client;
+pub use window_client::{BsgsWindowClient, BsgsWindowPlan};
 pub mod sketch_io;
 pub mod cpp_header;
 pub mod ntt_q_simd;
@@ -8631,6 +8633,22 @@ impl BsgsSubringSession {
         bsgs_noise_stream(&self.noise_seed, b"bsgs-query-noise", layer, slot as u64)
     }
 
+    // Every encryption path burns slots in this one session ledger.
+    fn reserve_slots(&self, layer: u64, first: usize, rows: usize) -> Result<(), StreamError> {
+        let slots = self.config.t_slots();
+        if first >= slots || rows == 0 || rows > slots - first {
+            return Err(StreamError::Shape);
+        }
+        let mut used = self.used_slots.lock().expect("bsgs slot ledger");
+        let ledger = used.entry(layer).or_insert_with(|| vec![false; slots]);
+        let range = &mut ledger[first..first + rows];
+        if range.iter().any(|&taken| taken) {
+            return Err(StreamError::SecretReuse);
+        }
+        range.fill(true);
+        Ok(())
+    }
+
     fn query_slice_inner<T: QueryActScalar>(
         &self,
         lp: &BsgsSubringLayerParams,
@@ -8650,18 +8668,7 @@ impl BsgsSubringSession {
         {
             return Err(StreamError::Shape);
         }
-        {
-            let mut used = self.used_slots.lock().expect("bsgs slot ledger");
-            let slots = used.entry(lp.layer).or_insert_with(|| vec![false; t_slots]);
-            for t in row_offset..row_offset + active_rows {
-                if slots[t] {
-                    return Err(StreamError::SecretReuse);
-                }
-            }
-            for t in row_offset..row_offset + active_rows {
-                slots[t] = true;
-            }
-        }
+        self.reserve_slots(lp.layer, row_offset, active_rows)?;
 
         let eta = self.config.cbd_eta();
         let d_feat = self.config.d_feat;
@@ -9220,6 +9227,37 @@ impl BsgsSubringServerLayer {
         let engine = BsgsSubringEngine::new(config, seed)?;
         let (blocks, mask) = engine.compile_layer(seed, layer, w)?;
         public.mask_digest = mask.digest(config, seed, layer, &public.w_digest);
+        Ok((Self { setup_digest: public.digest(), public, engine, blocks }, mask))
+    }
+
+    /// Import blocks produced by a TRUSTED local compiler, e.g. an accelerator
+    /// supplying the correlations for `compile_coefficients`. Match the layer
+    /// descriptor and public masks against an independent pinned registration.
+    /// This checks shape, weight and mask identity. The public mask alone does
+    /// not authenticate the digit arrays. Never build verifier material from
+    /// externally supplied blocks without independent checks of all digits.
+    pub fn from_trusted_blocks(
+        registered: &BsgsSubringLayerParams,
+        w: &IntWeight,
+        blocks: Vec<BsgsCompiledBlock>,
+    ) -> Result<(Self, BsgsPublicMask), StreamError> {
+        let cfg = &registered.config;
+        registered.check_ranges()?;
+        let n = cfg.n;
+        if blocks.len() != registered.out_blocks || blocks.iter().any(|b| {
+            b.d1.len() != cfg.b1 * cfg.b2 * cfg.ell * n ||
+            b.d2.len() != cfg.b2 * cfg.ell * n ||
+            b.a_pub.len() != n || b.a_pub.iter().any(|&v| v >= Q_STREAM)
+        }) {
+            return Err(StreamError::Shape);
+        }
+        let mask = BsgsPublicMask { a_pub: blocks.iter().map(|b| b.a_pub.clone()).collect() };
+        let digest = mask.digest(cfg, &registered.seed, registered.layer, &registered.w_digest);
+        let public = BsgsSubringLayerParams::derive(cfg, &registered.seed, registered.layer, w, digest)?;
+        if public.digest() != registered.digest() {
+            return Err(StreamError::Weight);
+        }
+        let engine = BsgsSubringEngine::new(cfg, &registered.seed)?;
         Ok((Self { setup_digest: public.digest(), public, engine, blocks }, mask))
     }
 

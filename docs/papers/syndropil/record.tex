@@ -1,0 +1,33 @@
+\section{Experimental record and reproducibility}\label{app:record}
+
+The appendices give the derivations and test conditions behind the survey. The register on page~\pageref{app:register} identifies the underlying studies, including negative outcomes and related experiments outside the long-model runs. The source archive maps each register entry to its original record. Repeated observations on one input, proof variants and controls using one activation capture are dependent evidence.
+
+\begin{center}
+\begin{tabularx}{\linewidth}{@{}lXr@{}}
+\toprule
+Appendix & Construction or evidence & Page\\\midrule
+\ref{app:semisymbolic} & Semisymbolic computation, elimination and disclosure & \pageref{app:semisymbolic}\\
+\ref{app:encrypted} & Single-provider encrypted projections and verification & \pageref{app:encrypted}\\
+\ref{app:hidden} & Registration, hidden evaluation and decision arguments & \pageref{app:hidden}\\
+\ref{app:budgets} & Convex discrepancies, directional bounds and probabilistic claims & \pageref{app:budgets}\\
+\ref{app:frequency} & Frequency probes, Prony recovery, coding and convolution & \pageref{app:frequency}\\
+\ref{app:register} & Experiment register and source identifiers & \pageref{app:register}\\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\paragraph{Checkpoint and workloads.}
+The pinned model in the portable and native 27B comparisons is \texttt{Ternary-Bonsai-2.5-27B-PTQ1\_0-mtp.gguf} with SHA-256 digest
+\begin{center}
+\small\texttt{e0fc5f3d47b9c926d52677d303b19df356a2376614b3e1cb9973865fc04ca431}.
+\end{center}
+The five-decision workload uses prompt IDs $(760,6511,314,9338,369)$. The portable long fixture uses $(72240,279,21388,314,7478,10482,13)$. The cache comparison changes the third prompt ID from 21388 to 13159. The 72-position controls are three separate 24-decision traces. A teacher-forced intervention after a changed winner measures a counterfactual on fixed inputs. It is not a free-running continuation.
+
+\paragraph{Hardware and arithmetic.}
+The portable long runs use six pinned workers on an AMD Ryzen AI 9 HX PRO 370. The encrypted job used ten logical CPUs for preparation and eight for execution. The integrated GPU is a Radeon 890M. The slab proof controls used two workers on an Apple M2 Max. Runtime, clock variation, warm caches, setup and instrumented paths differ. Unless repetitions are given, numbers describe individual runs on shared systems. The portable proof fixtures use Rust 1.99.1. The evidence notes supply the individual runner settings. No timing is an estimate of a tail percentile, mobile latency or a cost to serve a user across the Internet.
+
+\paragraph{Verification levels.}
+The lightweight checker recomputes ranks' reported distributions, sampling arithmetic, timing aggregates and receipt medians from included records. Its optional mode repeats the entire synthetic directional experiment. Rebuilding the proof cases needs their specified libraries. Replaying the language model also needs a compatible checkout, hardware and the checkpoint. The archive excludes activation dumps, private session material, the checkpoint and third-party paper files.
+
+\paragraph{Formal scope.}
+The Lean files establish implications conditional on their specified inputs. For example, \texttt{TrajectoryProbe} uses a right inverse on selected rows. The numerical rank measurements have no kernel-checked inverse certificates. \texttt{LosslessTrace} assumes that adjacent gate energies are wired consistently. \texttt{EquilibriumWinner} verifies a bound for rational equilibria with a common denominator, a sign-constrained ring and a valid second-place bound. It does not verify that the Rust compiler realized those assumptions. The encrypted and proof implementations, numerical measurements and machine-checked algebra require distinct validation.

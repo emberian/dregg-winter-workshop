@@ -1,0 +1,14 @@
+Rounded GDN writes	The triangular solve matched all 384 complete 27B chunks. Combining two rounding steps into one changed 2,307,018 of 18,874,368 write entries.	docs/notes/chunk-factors.md
+Reversing one GDN flush	At the second flush, low bits and known updates recovered 36,618,240 entries across 2,235 heads. Zero decay erased the old matrix term in 69 other heads.	docs/notes/vfhe-branches.md
+Selective GDN replay	Replaying 521 erased heads restored all 384 GDN boundaries. Retained data fell from 317.33 to 187.08 MiB and reversal time rose from 2.15 to 2.22 s in one CPU run.	docs/notes/decay-rank.md
+Speculative rollback	Across 48 GDN layers, accepting 3 of 4 rows at a chunk boundary matched serial replay. Delaying the flush retained 171,264 bytes versus 626,982,528 for snapshots.	scripts/epoch27/rollback.md
+Draft decoding	On 17 draws, deferring the last flush preserved all greedy tokens and accepted 9 of 20 drafts. One local CPU run took 23.666 s against 16.758 s for greedy decoding.	scripts/epoch27/rollback.md
+Causal batch replay	Across 72 draws, portable batching matched all 17,879,040 logit words and 29,491,200 hidden words. Trunk projection calls fell from 6,144 to 256 per prompt.	docs/notes/epoch27-teacher-exact.json
+Packed replay width	Checking 64 known decisions on a packed CPU model took 24.818 s at width 1 and 16.039 s at width 64. Final cache bits matched. Both times exclude packing.	docs/notes/trajectory-replay.md
+Mixer substitution	Scaling a GDN output in layer 37 by −256 changed the final token from 248045 to 38350. Replay caught layer 37 even though layer 38 passed on its supplied input.	docs/notes/linkage.md
+Cache substitution	Swapping only the layer 37 cache changed 1,489,911 of 1,489,920 subsequent logit words but preserved all 6 tokens. Of 27 affected layers, only one failed local replay.	docs/notes/trajectory.md
+RMSNorm double rounding	Rounding the reciprocal square root once rejected 314 of 1,161 honest factors. Checking both roundings reproduced all 5,923,840 live binary32 outputs.	docs/notes/rms-bracket.md
+One rounding tie	Rounding −222.5 to −222 instead of −223 in layer 0 changed 133,113 of 133,120 reachable hidden words by layer 1. All 24 greedy choices on the garden prompt survived.	docs/notes/epoch27-dynamics.md
+Activation steering	A −1% shift at layer 55 preserved all 12 winners on the garden prompt. Concentrating the same energy on the second draw changed token 248068 to 8160.	docs/notes/steering-trace.md
+Walsh gate constraints	None of 322,048 FFN tiles could satisfy any of 64 Walsh masks within its rounding cells. Enforcing parity modulo 3 changed 7.29% of integers and 0 of 37 top choices.	docs/notes/walsh-quality.md
+Integer radio head	In a Lean example outside Bonsai, two identical terms gave squared bandwidths 2 and 0 at thresholds 30 and 60. Threshold 61 gave silence.	hfhss/lean/Hfhss/RadioLock.lean

@@ -16,6 +16,9 @@ mod packed;
 pub(crate) use packed::Packed;
 #[path = "trajectory_adapter.rs"]
 mod trajectory_adapter;
+#[path = "trajectory_head.rs"]
+mod trajectory_head;
+use trajectory_head::{Head, Readout};
 #[cfg(history)]
 #[path = "trajectory_seam.rs"]
 mod trajectory_seam;
@@ -66,6 +69,7 @@ struct Trace {
     logits: Vec<u32>,
     layers: Vec<Vec<u32>>,
     state: BonsaiModelState,
+    digests: Vec<([u8; 32], [u8; 32])>,
 }
 fn run(
     m: &BonsaiGgufModel,
@@ -87,6 +91,30 @@ fn run_with_policy(
     reference: Option<&Trace>,
     claim: Option<&[u32]>,
     capture: bool,
+    choose: impl FnMut(&[f32], usize) -> Result<u32, Box<dyn std::error::Error>>,
+) -> Result<Trace, Box<dyn std::error::Error>> {
+    run_head(
+        m,
+        n,
+        width,
+        weights,
+        reference,
+        claim,
+        capture,
+        Head::Local,
+        choose,
+    )
+}
+
+fn run_head(
+    m: &BonsaiGgufModel,
+    n: usize,
+    width: usize,
+    weights: &[Packed],
+    reference: Option<&Trace>,
+    claim: Option<&[u32]>,
+    capture: bool,
+    kernel: Head<'_>,
     mut choose: impl FnMut(&[f32], usize) -> Result<u32, Box<dyn std::error::Error>>,
 ) -> Result<Trace, Box<dyn std::error::Error>> {
     let start = Instant::now();
@@ -96,13 +124,23 @@ fn run_with_policy(
     }
     .try_chunk_buf_config()?;
     let mut state = BonsaiModelState::new_for_model(m, cfg);
-    let mut b = Backend {
+    let trunk = Backend {
         weights,
         calls: 0,
         hidden: vec![],
         layers: if capture { vec![vec![]; 64] } else { vec![] },
         projection: Duration::ZERO,
     };
+    let stream = !matches!(kernel, Head::Local);
+    let mut b = Readout {
+        trunk,
+        weight: &m.lm_head,
+        kernel,
+        elapsed: Duration::ZERO,
+        rows: 0,
+    };
+    let mut tail_s = Duration::ZERO;
+    let mut digests = Vec::new();
     let mut tokens = Vec::new();
     let mut logits = Vec::new();
     let h = m.config.hidden_size;
@@ -124,23 +162,26 @@ fn run_with_policy(
             ids.extend_from_slice(PROMPT);
         }
         ids.extend_from_slice(&claim[first.saturating_sub(1)..end - 1]);
-        b.hidden = m.embed(&ids)?;
-        let (last, tail, ..) = forward_tokens_verifiable(
+        b.trunk.hidden = m.embed(&ids)?;
+        let before = b.elapsed;
+        let (last, tail, activations, logits_hash) = forward_tokens_verifiable(
             m,
             &mut b,
             &mut state,
             &ids,
             VerifiableTokenMode::ChunkBuf,
-            false,
+            stream,
             Some(Q),
         )?;
+        tail_s += b.elapsed - before;
+        digests.push((activations, logits_hash));
         let offset = (ids.len() - 1) * h;
         assert!(last
             .iter()
             .map(|v| v.to_bits())
-            .eq(b.hidden[offset..].iter().map(|v| v.to_bits())));
+            .eq(b.trunk.hidden[offset..].iter().map(|v| v.to_bits())));
         let earlier = end - first - 1;
-        let hidden = std::mem::take(&mut b.hidden);
+        let hidden = std::mem::take(&mut b.trunk.hidden);
         let prev = if earlier == 0 {
             Vec::new()
         } else {
@@ -149,7 +190,7 @@ fn run_with_policy(
                 &hidden[offset - earlier * h..offset],
                 earlier,
                 &m.output_norm,
-                false,
+                stream,
                 Some(Q),
             )?
         };
@@ -180,23 +221,40 @@ fn run_with_policy(
         ),
         (rows, 0, n, if capture { n * m.lm_head.n } else { 0 })
     );
-    assert_eq!(b.calls, 256 * n.div_ceil(width));
-    for row in &b.layers {
+    assert_eq!(b.trunk.calls, 256 * n.div_ceil(width));
+    for row in &b.trunk.layers {
         assert_eq!(row.len(), rows * h);
     }
     if let Some(r) = reference {
         assert!(r.logits == logits);
-        assert!(r.layers == b.layers);
+        assert!(r.layers == b.trunk.layers);
         assert!(r.state.state_bit_eq(&state, true));
     } else if requested.is_none() {
         eprintln!("tokens={tokens:?}");
     }
+    if stream {
+        assert_eq!(b.rows, n);
+        if let Some(r) = reference {
+            assert_eq!(r.digests, digests);
+        }
+        let label = if matches!(kernel, Head::Control) {
+            "control"
+        } else {
+            "fast"
+        };
+        print!(
+            "head={label} head_projection_s={:.6} included_tail_s={:.6} ",
+            b.elapsed.as_secs_f64(),
+            tail_s.as_secs_f64()
+        );
+    }
     print!("packed={} ", !weights.is_empty());
-    println!("width={width} calls={} elapsed_s={seconds:.6} trunk_projections_s={:.6} compared={} logits={} hidden={}",b.calls,b.projection.as_secs_f64(),reference.is_some(),logits.len(),rows*h*b.layers.len());
+    println!("width={width} calls={} elapsed_s={seconds:.6} trunk_projections_s={:.6} compared={} logits={} hidden={}",b.trunk.calls,b.trunk.projection.as_secs_f64(),reference.is_some(),logits.len(),rows*h*b.trunk.layers.len());
     Ok(Trace {
         tokens,
         logits,
-        layers: b.layers,
+        layers: b.trunk.layers,
+        digests,
         state,
     })
 }
@@ -222,7 +280,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         assert_eq!(n, 10);
         return trajectory_seam::compare(&model);
     }
-    if args.get(3).is_some_and(|a| a == "--verify") {
+    if matches!(
+        args.get(3).map(String::as_str),
+        Some("--verify" | "--check-head" | "--verify-head")
+    ) {
         // The buyer controls the budget and width independently of the claim.
         // Read one ordered little-endian u32 stream, including the final draw.
         use std::io::Read;
@@ -239,7 +300,47 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .collect();
         let width = args[4].parse()?;
         let weights = pack(&model);
-        run(&model, n, width, &weights, None, Some(&claim))?;
+        if args[3] == "--verify" {
+            run(&model, n, width, &weights, None, Some(&claim))?;
+        } else {
+            let greedy = |row: &[f32], step: usize| {
+                Ok(sample_verifiable_token(row, &[0; 32], step as u64, 0))
+            };
+            let check = args[3] == "--check-head";
+            let reference = if check {
+                Some(run_head(
+                    &model,
+                    n,
+                    width,
+                    &weights,
+                    None,
+                    Some(&claim),
+                    true,
+                    Head::Control,
+                    greedy,
+                )?)
+            } else {
+                None
+            };
+            let start = Instant::now();
+            let packed = Packed::new(&model.lm_head);
+            println!(
+                "head_pack_s={:.6} bytes={}",
+                start.elapsed().as_secs_f64(),
+                packed.bytes()
+            );
+            run_head(
+                &model,
+                n,
+                width,
+                &weights,
+                reference.as_ref(),
+                Some(&claim),
+                check,
+                Head::Fast(&packed),
+                greedy,
+            )?;
+        }
         println!("accepted {n} draws");
         return Ok(());
     }

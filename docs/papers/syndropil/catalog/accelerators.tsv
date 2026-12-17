@@ -1,0 +1,13 @@
+Vulkan trace capture	For 16 draws on 27B, median wall time was 1,643.53 ms clear, 1,700.03 ms with serial hashing and 1,654.32 ms with queued hashing. The digest binds only the record.	docs/notes/whole-bonsai.md
+Vulkan replay in batches	On one prompt, eight-row batches replayed 64 decisions in 2,247.02 ms against 6,419.76 ms serial. All IDs matched despite 15,644,064 of 15,892,480 logits changing bits.	docs/notes/epoch27-vulkan-replay.json
+Vulkan prompt variation	With serial prefixes, batched replay changed 2 of 288 decisions on 2 of 12 selected prompts. One-row replay restored all logit bits on both prompts.	docs/notes/epoch27-vulkan-varied.json
+TPU ternary layouts	On v5e the synthetic one-row gate/up kernel took 0.371 ms for int8, 1.011 ms for two-bit and 26.479 ms for base three. All 34,816 integer outputs agreed.	docs/notes/tpu-vfhe-v5e.json
+TPU timing calibration	For fused one-row gate/up, compiler hints totaled 19,001 cycles for both tiles. Medians on v5e were 627.55 and 360.95 microseconds at 256 and 1,024 columns.	docs/notes/epoch27-tpu-calibration.json
+TPU full model schedule	All 4 v5e programs retained 257 packed projections. In decode, 175 of 225 weight transfers spanned another projection in compiler order. Overlap remains unmeasured.	docs/notes/whole-bonsai.md
+TPU tile width control	Wider tiles cut calculated trunk grid iterations from 6,784 to 5,312. In two synthetic CPU simulations, 7,204 of 10,240 FP32 decode outputs changed.	docs/notes/whole-bonsai.md
+TPU residue products	For one prime and one component at 18,432 positions, synthetic 5,120-square products on v5e took 14.372 ms in XLA and 22.632 ms in Pallas. Inputs were prepacked.	docs/notes/tpu-bonsai.md
+TPU channel fold	On v5e both layouts matched 19,611,648 synthetic coordinates. Kernel medians summed over 24 digits were 4.209 ms padded and 4.294 ms flat.	docs/notes/tpu-bonsai.md
+TPU ring projection	Across 45 prime groups, v5e kernel medians summed to 15.630 ms for 117,120 synthetic values. A changed word failed. Timing excludes host checks and proving.	docs/notes/tpu-bonsai.md
+vFHE stack integrity	After one word changed in block 2 and block 3 was recomputed, a suffix check passed. The full private check rejected block 2. Three ciphertexts cost 160,432,128 B.	docs/notes/vfhe-ffn.md
+vFHE pipeline overlap	Three synthetic FFNs with 12 verifier threads took 3,008.77 ms serial and 2,586.57 ms overlapped through readback. Bare encrypted evaluation cost 555.9 times clear FP32.	docs/notes/pipeline-ffn.json
+vFHE extension field	On exported gate digits, 22,413,312 coordinates agreed across 152 prime groups. Each changed last word failed. The identity covers only the projection.	docs/notes/vfhe-branches.md

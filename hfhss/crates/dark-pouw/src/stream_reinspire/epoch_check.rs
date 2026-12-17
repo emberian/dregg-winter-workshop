@@ -22,7 +22,7 @@ pub struct BsgsCheckKey<'a> {
 pub struct BsgsCheckTable<'a> {
     session: &'a BsgsSubringSession,
     record: &'a BsgsSketchRecord,
-    tags: Zeroizing<Vec<u64>>,
+    pub(super) tags: Zeroizing<Vec<u64>>,
 }
 
 impl<'a> BsgsCheckKey<'a> {

@@ -1,0 +1,12 @@
+Scale representation	All 35,094,528 public projection outputs matched with private-format significands and exponents. Global scaling by 2^47 overflowed centered p61 on 239 values.	docs/notes/syndropil/scale-absorption.md
+Rounding thresholds	24,084 cut probes and 80,000 synthetic outputs checked. Omitting a binary64 rounding operation can change an honest decision.	docs/notes/syndropil/rounded-cells.md
+Hidden linear endpoint	An order-five control enumerated all 25 openings of one commitment. Each produced the same 3,125 transcripts under the tested nonlinear challenge.	docs/notes/syndropil/weight-openings.md
+Logarithmic opening	Using 256 actual widths but only one synthetic sparse row each, the standalone proof was 9,344 bytes. The matrices and trunk were not proved.	docs/notes/syndropil/log-opening.md
+Private score link	A seven-row discrete decision used 1,408 bytes with shared points. Omitting the quotient bound admitted a false winner under the weaker check.	docs/notes/syndropil/consumer-bridge.md
+Hidden column scales	Three scaled rows of width 5,120 needed 1,280 B of registration evidence and 1,856 B per proof. The first winner after flooring differed from the raw maximum.	docs/notes/syndropil/private-scales.md
+Full block commitment	Folding one 64-step sequence with three hidden scores per step reduced proof size from 10,304 to 2,080 B. Verification rose from 0.93 to 1.60 s.	docs/notes/syndropil/private-readout-fold.md
+Trit enrollment	The 3 by 5,120 fixture used a 2,208 B bit argument plus 1,280 B scale proof. A row containing 2 failed both tested misrepresentations.	docs/notes/syndropil/trit-registration.md
+Coded registration	A 4 by 4 binary-extension case checked two jobs using the same 512 B book. A single sampled column gives insufficient worst-case detection.	docs/notes/syndropil/registration.md
+Tiled projections	A 704 B proof checked synthetic 48 by 3 and 32 by 5 matrices. A shape model for 16-output tiles predicts 537,760 group terms per cohort.	docs/notes/syndropil/private-prover.md
+MoE selection	1,364 toy assignments and 16,384 top-k tests passed. Projected 35B expert-only coded storage was 150 GiB. No private routing proof ran.	docs/notes/syndropil/moe.md
+Basis equivalence	All 4,096 synthetic layer vectors agreed after relabeling. Signed permutations preserve observable invariants and provide no cryptographic hiding.	docs/notes/syndropil/basis-change.md

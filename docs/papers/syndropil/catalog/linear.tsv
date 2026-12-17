@@ -1,0 +1,13 @@
+C127 private LoRA	Both relinearization modes recovered all 2,621,440 outputs of an encrypted rank-32 adapter on 512 rows of width 5,120.	hfhss/validation/results/c127_ctct_lora.json
+C127 coefficient GEMM	For 576 by 512 weights on RX 6750 XT, coefficient GEMM took 11.09 ms for 9,216 slots and tensor plus trace took 46.48 ms for 512 slots, minima of three.	hfhss/validation/results/fhe_exact_pt_matmul.json
+Toy BGV refresh	At ring dimension 72 and prime 3,049, refresh matched client rounding for multipliers 1 and 7. It left 5 of 44 levels.	hfhss/notes/fhe-exact-bootstrap.md
+30-bit RNS kernels	Nine RX 6750 XT checks compared 1,485,378 words per driver with zero mismatches on both AMDVLK and RADV, including base conversion and key switching.	hfhss/validation/results/rx6750xt_fhe30_bench.json
+StreamReinsPIRe direct	One exact 54-bit scan of a 5,120 by 2,048 matrix took 6.505 ms online with zero online NTTs after 2,496.170 ms of mask preparation.	hfhss/validation/results/stream_reinspire_direct_wavefront.json
+StreamReinsPIRe slots	For one row and a synthetic 5,120 by 2,048 ternary matrix, 58-bit mask preparation took 6,567.96 ms with auxiliary limbs and 255.88 ms in slots. Both were exact.	hfhss/validation/results/stream_reinspire_slot_engine.json
+StreamReinsPIRe GPU	On Radeon 890M, the one- and eight-row scans and fused chain inputs matched the CPU. The standalone mask polynomial comparison failed at degree 2,048.	hfhss/validation/results/stream_reinspire_gpu_everyday80.json
+Packed direct parity	Five toy cases at degrees 64 and 128 check packed INT8 and fused INT16 against integer products, including five active rows in eight slots.	hfhss/crates/dark-pouw/src/stream_reinspire.rs
+Packed ternary scan	The GPU test compares two-bit trits and dense INT8 with CPU results on a 512 by 387 matrix for 1, 2, 3, 8, 9 and 37 rows, including zero scales.	dark-pouw/test-stream-reinspire.cpp
+27B BSGS compilation	Public compilation of 256 matrices took 1,459.53 s initially and 860.18 s after optimization. All 249,561,088 public coefficients matched.	docs/notes/epoch27.json
+27B Vulkan rebuild	The 423.79 s rebuild matched 499,122,176 key-specific coefficients across two uploads. A separate 64-matrix cache replay took 10.51 s.	docs/notes/epoch27.md
+27B mask verification	Private linear checks accepted 2,304 prepared mask rows in 0.996 s without an activation query. They rejected 256 altered cases across four fault types.	docs/notes/epoch27-service.md
+27B client masks	With client-generated M31 masks, moving mixer outputs to the client reduced worker calls from 1,280 to 960. Both runs matched all 1,280 projections.	docs/notes/epoch27-service.md
