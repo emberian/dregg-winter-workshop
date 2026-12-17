@@ -332,21 +332,32 @@ def hexWord (w : Word) : String :=
   let d := "0123456789abcdef".toList
   String.ofList (w.toList.flatMap fun b => [d[b.toNat / 16]!, d[b.toNat % 16]!])
 
+/-- The aggregate's inputs for the sidecar BLS proofs: the signing root (32 bytes), the
+participation bits (SSZ `Bitvector[512]`, 64 bytes), the signature (96), the committee's aggregate
+key (48), then its 512 keys (48 each) in committee order. -/
+def blsInputs (u : Update) (c : Committee) : ByteArray :=
+  let keys := (List.finRange 512).foldl (fun b i => b ++ ⟨(c.keys i).toArray⟩) ByteArray.empty
+  ⟨(u.signingRoot mainnet).toArray⟩ ++ Quorum.encode u.bits ++ ⟨u.signature.toArray⟩ ++
+    ⟨c.aggregate.toArray⟩ ++ keys
+
 /-- The updates of a recorded file with the stores the light client passes through. -/
 def stores (j : Json) :
-    Except String (Bootstrap × State × List (State × Update × State × Word)) := do
-  let (b, _) ← bootstrap (← field j "bootstrap")
+    Except String (Bootstrap × State × List (State × Update × State × Word × Committee)) := do
+  let (b, c0) ← bootstrap (← field j "bootstrap")
   let items ← match j.getObjVal? "updates" with
     | .ok a => pure (← a.getArr?).toList
     | .error _ => pure (["update", "finality"].filterMap fun k => (j.getObjVal? k).toOption)
   let some s0 := bootCheck (b.header.beacon.root sha) b | throw "bootstrap rejected"
   let mut s := s0
   let mut out := []
+  let mut known : List Committee := [c0]
   for i in items do
-    let (u, _) ← update i
+    let (u, next) ← update i
     let some t := stepCheck s u | throw "update rejected by stepCheck"
     let some r := signer s u | throw "no signing committee"
-    out := out ++ [(s, u, t, r)]
+    let some c := known.find? (fun c => c.root sha == r) | throw "no recorded committee has the signer root"
+    out := out ++ [(s, u, t, r, c)]
+    known := known ++ next.toList
     s := t
   return (b, s0, out)
 
@@ -362,7 +373,7 @@ def emitFile (dir : System.FilePath) (cb : Dsig.Compiler.SlabCall.Circuit) (path
   IO.FS.writeBinFile (dir / s!"{name}.boot.vec") (vector [(0, wb)] bootPub)
   IO.println s!"{name} bootstrap: root {hexWord root}, slot {s0.slot}; bootRows, {bootInsts.length} compressions and the opened store hold"
   let mut prev : Option Wit := some wb
-  for ((s, u, t, r), k) in steps.zipIdx do
+  for ((s, u, t, r, c), k) in steps.zipIdx do
     let a ← IO.ofExcept (witness s t u r)
     IO.ofExcept (checkStep a u t)
     if let some p := prev then
@@ -375,6 +386,9 @@ def emitFile (dir : System.FilePath) (cb : Dsig.Compiler.SlabCall.Circuit) (path
     unless (Array.range 92).all (fun i => b.getD i 0 == a.getD i 0) do
       throw (IO.userError s!"{name} update {k + 1}: the blocked witness's public words differ")
     IO.FS.writeBinFile (dir / s!"{name}.{k + 1}.vec") (vector [(0, a)] pub)
+    unless wordOf (view a) signerG == c.root sha do
+      throw (IO.userError s!"{name} update {k + 1}: the committee's root is not the published signer root")
+    IO.FS.writeBinFile (dir / s!"{name}.{k + 1}.bls") (blsInputs u c)
     IO.FS.writeBinFile (dir / s!"{name}.{k + 1}.blocked.vec")
       (vector ((0, b.extract 0 shaBase) :: (List.range 196).map fun q =>
         (slotBase + 1024 * q, b.extract (slotBase + 1024 * q) (slotBase + 1024 * q + 936))) pub)

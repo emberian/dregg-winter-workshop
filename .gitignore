@@ -730,6 +730,14 @@ dreggference/web/public/*.wasm
 /panzk/crates/panzk-zkvm/descriptors/eth_light/mainnet.1.blocked.vec
 /panzk/crates/panzk-zkvm/descriptors/eth_light/mainnet.2.vec
 /panzk/crates/panzk-zkvm/descriptors/eth_light/mainnet.2.blocked.vec
+/panzk/crates/panzk-zkvm/descriptors/eth_light/mainnet-periods-1934-1939.1.bls
+/panzk/crates/panzk-zkvm/descriptors/eth_light/mainnet-periods-1934-1939.2.bls
+/panzk/crates/panzk-zkvm/descriptors/eth_light/mainnet-periods-1934-1939.3.bls
+/panzk/crates/panzk-zkvm/descriptors/eth_light/mainnet-periods-1934-1939.4.bls
+/panzk/crates/panzk-zkvm/descriptors/eth_light/mainnet-periods-1934-1939.5.bls
+/panzk/crates/panzk-zkvm/descriptors/eth_light/mainnet-periods-1934-1939.6.bls
+/panzk/crates/panzk-zkvm/descriptors/eth_light/mainnet.1.bls
+/panzk/crates/panzk-zkvm/descriptors/eth_light/mainnet.2.bls
 
 # emit-all (late): written by scripts/emit-all, listed in scripts/artifacts.tsv
 /dsig-v2/crates/dsig-sheetpan/descriptors/blocks.spg
