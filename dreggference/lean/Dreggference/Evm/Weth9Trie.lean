@@ -69,15 +69,39 @@ def stubWords : Node → List Level → List UInt64
   | .ext _ c, .ext _ :: ls => List.replicate 64 0 ++ stubWords c ls
   | _, _ :: _ => []
 
+/-- The 32-byte digest a parent holds for a hashed child: a stub's own digest, else Keccak-256
+of the child's encoding. -/
+def digestOf : Node → Raw
+  | .stub r => r.drop 1
+  | n => kec n.enc
+
 /-- The child digests of every level of the path to `key` in the trie `t`, for a circuit that
 takes the key from its witness (`TrieKey.chain2K`): 64 words per level, child `j`'s digest at
 words `4 j ..< 4 j + 4` for every child the pattern holds, the one on the path included. -/
 def kidWords : Node → List Nat → List (List Bool) → List UInt64
   | .branch cs, i :: key, ks :: rest =>
     ((List.range 16).flatMap fun j =>
-      if ks.getD j false then leWords (kec (cs.getD j .empty).enc) else List.replicate 4 0) ++
+      if ks.getD j false then leWords (digestOf (cs.getD j .empty)) else List.replicate 4 0) ++
       kidWords (cs.getD i .empty) key rest
   | _, _, _ => []
+
+/-- A path of full branches from level `d` to `depth` along `key`, every other child a stub with
+a deterministic digest, ending in the leaf holding `v`. -/
+def deepPath (key : List Nat) (depth : Nat) (v : Nat) : Nat → Nat → Node
+  | 0, _ => .leaf (key.drop depth) (rlpBytes (beBytes v))
+  | n + 1, d => .branch ((List.range 16).map fun j =>
+      if j = key.getD d 0 then deepPath key depth v n (d + 1)
+      else .stub (rlpBytes (kec [UInt8.ofNat d, UInt8.ofNat j, UInt8.ofNat (key.getD 0 0)])))
+
+/-- A storage trie holding the two balances each under `depth` full branches, for measuring a
+transfer at mainnet depth: the root branch opens both paths, every other child is a stub. -/
+def deepStorage (depth balA balB : Nat) : Node :=
+  let ka := slotKey slotA
+  let kb := slotKey slotB
+  .branch ((List.range 16).map fun j =>
+    if j = ka.getD 0 0 then deepPath ka depth balA (depth - 1) 1
+    else if j = kb.getD 0 0 then deepPath kb depth balB (depth - 1) 1
+    else .stub (rlpBytes (kec [0, UInt8.ofNat j])))
 
 /-- Little-endian limbs of a 256-bit value. -/
 def limbs (n : Nat) : List UInt64 := (List.range 4).map fun i => UInt64.ofNat (n / 2 ^ (64 * i))
