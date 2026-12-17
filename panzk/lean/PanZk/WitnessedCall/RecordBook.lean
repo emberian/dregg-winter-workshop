@@ -459,8 +459,9 @@ def recStartSrc : SemSrc := SP.regionC ridStart "rec_start" 1 nState do
 
 /-- Checks of one plaintext word `pt` (record bytes `y .. y + 8`) and the stream word it fills:
 the stream bytes the record's content covers equal it (shifted by `pos mod 8`), the padding bytes
-after the type byte are zero; returns the failures and the type byte in place. -/
-def checkWord (st : Array V) (pt prev y : V) : SP (V × V) := do
+after the type byte are zero; returns the failures, the type byte in place, and the mask of the
+word's bytes inside the ciphertext. -/
+def checkWord (st : Array V) (pt prev y : V) : SP (V × V × V) := do
   let sb := (get st iSb, get st (iSb + 1), get st (iSb + 2))
   let a ← shlVar pt sb
   let pv ← SP.shr prev 8
@@ -492,11 +493,13 @@ def checkWord (st : Array V) (pt prev y : V) : SP (V × V) := do
   let tm ← SP.and gtL natL
   let tb ← SP.and pt tm
   let bad ← SP.or bad1 bad2
-  return (bad, tb)
+  return (bad, tb, ltCt)
 
 /-- `chunk` (region 3) on the ciphertext cells `arg0 .. arg0 + 4`, `arg1` chunks left in the
 record: one ChaCha20 block, four Poly1305 steps (those inside the ciphertext), the chain digest,
-the eight plaintext words checked; continues with `chunk` or `rec_end`. -/
+the eight plaintext words checked, the ciphertext bytes past the ciphertext's length zero (so the
+cells are the ciphertext padded as RFC 8439 §2.8 pads it for the tag); continues with `chunk` or
+`rec_end`. -/
 def chunkSrc : SemSrc := SP.regionC ridChunk "chunk" 1 nState do
   let st := inState
   let p ← SP.arg0
@@ -533,8 +536,12 @@ def chunkSrc : SemSrc := SP.regionC ridChunk "chunk" 1 nState do
   for i in [0:8] do
     let yi ← if i = 0 then pure y else SP.addK y (BitVec.ofNat 64 (8 * i))
     let w := pt.getD i 0
-    let (b, tb) ← checkWord st w prev yi
+    let (b, tb, inCt) ← checkWord st w prev yi
+    -- the ciphertext word is zero past the ciphertext
+    let outCt ← SP.not inCt
+    let pad ← SP.and (cts[i]!) outCt
     bad ← SP.or bad b
+    bad ← SP.or bad pad
     typAcc ← SP.or typAcc tb
     prev := w
   let nb ← SP.neZero bad
@@ -567,7 +574,7 @@ def recEndSrc : SemSrc := SP.regionC ridEnd "rec_end" 1 nState do
   let z ← kc 0
   let (t0, t1) ← SP.consRead tru p
   let y := get st iY
-  let (b0, tb) ← checkWord st z (get st iPrev) y
+  let (b0, tb, _) ← checkWord st z (get st iPrev) y
   let typAcc ← SP.or (get st iTypAcc) tb
   let five ← kc 5
   let (h0, h1, h2) ← polyStep (get st iH) (get st (iH + 1)) (get st (iH + 2)) (get st iR0) (get st iR1)
