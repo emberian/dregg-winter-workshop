@@ -1,5 +1,6 @@
 import Dsig.Sheetpan.Fft
 import Dsig.Sheetpan.GatesSound
+import Dsig.Spine.Radix4FftGkr
 
 /-!
 # `Dsig.Sheetpan.FftSound`: what the FFT-GKR finals compute
@@ -11,11 +12,21 @@ by layer from the codeword claim at `r0` (`Walk`), and the output slots hold
 the codeword claim, the coefficient claim, `r0` and the coefficient point.
 The subject is the template `dsig-sheetpan` loads, for all parameter words;
 the twiddles are those `Fft` computes with `BinPcsVerify.twBases`.
+
+`verifies`: the same tables finish the transparent verifier itself
+(`Dsig.Spine.Radix4FftGkr.verify`, the model of `verify_in` shared with
+the transparent children). For every proof and challenge stream recorded
+where the parameter words point (`Recorded`: the round challenges, betas
+and finals, and each layer's final claim as its rounds' reduction of its
+initial claim), the verifier accepts and returns the obligation the output
+slots hold. `layerRhs_eq` and `foldFinals_eq` are the step: the verifier's
+check and fold are `layerClaim` and `fold4` in characteristic two.
 -/
 
 namespace Dsig.Sheetpan.FftSound
 
 open Lean.Grind Dsig.Sheetpan Dsig.Sheetpan.Gen Dsig.Sheetpan.Gates Dsig.Sheetpan.GatesSound Dsig.Sheetpan.Fft
+open Dsig.Spine.Radix4FftGkr (interp)
 
 set_option autoImplicit false
 
@@ -24,11 +35,6 @@ set_option autoImplicit false
 section spec
 variable {F : Type} [CommRing F]
 
-
-/-- `xs.enumerate().fold(acc, |acc, (u, x)| acc + x * B(j + u))`. -/
-def interp (B : Nat → F) : Nat → List F → F → F
-  | _, [], acc => acc
-  | j, x :: xs, acc => interp B (j + 1) xs (acc + x * B j)
 
 /-- The value `verify` requires of a layer's final claim, at point `r`,
     round challenges `rho` and finals `v00 v01 v10 v11`; `tw0 tw1` are the
@@ -309,5 +315,174 @@ theorem accepts (hd : d.Lawful) (p : Profile) (hp : p ∈ profiles) (seg : Nat �
     simp only [r0Of, List.map_map]; rfl
   rw [e] at this
   exact this
+
+/-! ## The verifier the rows finish: `Radix4FftGkr.verify` -/
+
+/-- The verifier's spec for profile `p` with `bv` block variables. -/
+def specOf (p : Profile) (bv : Nat) : Spine.Radix4FftGkr.Spec :=
+  ⟨p.d0, p.totalFolds, p.finalVars, p.logInvRate, bv⟩
+
+variable (d) in
+/-- `BinExt::from_gf64` under the reading: a twiddle as the rows write it. -/
+def emb (x : Dsig.BinField.GF2_64) : F := T d (gfL x)
+
+theorem getD_emb (hd : d.Lawful) (xs : List Dsig.BinField.GF2_64) (u : Nat) :
+    (xs.map (emb d)).getD u 0 = T d ((xs.map gfL).getD u {}) := by
+  simp only [List.getD_eq_getElem?_getD, List.getElem?_map]
+  cases xs[u]? <;> simp [emb, T_zero hd]
+
+theorem eqEval_eq (hd : d.Lawful) : ∀ xs ys : List F,
+    Spine.Radix4FftGkr.eqEval xs ys = eqProd 1 xs ys
+  | x :: xs, y :: ys => by
+    rw [Spine.Radix4FftGkr.eqEval, eqProd, eqEval_eq hd xs ys]
+    have := hd.char2 x; have := hd.char2 y; have := hd.char2 (x * y)
+    congr 1; grind
+  | [], _ => by simp [Spine.Radix4FftGkr.eqEval, eqProd]
+  | _ :: _, [] => by simp [Spine.Radix4FftGkr.eqEval, eqProd]
+
+/-- The verifier's right side of a layer check is `layerClaim`. -/
+theorem layerRhs_eq (hd : d.Lawful) (ho : T d one = 1) (p : Profile) (l : Nat) (r rho : List F)
+    (v0 v1 v2 v3 : F) :
+    Spine.Radix4FftGkr.layerRhs (emb d) (subs p) (step p l) (r.getD 0 0) (r.getD 1 0)
+        ((r.drop 2).take rho.length) rho (v0, v1, v2, v3) =
+      layerClaim (T d (tw0 p l)) (T d (tw1 p l)) (T d one)
+        (fun u => T d ((basis0 p l).getD u {})) (fun u => T d ((basis1 p l).getD u {})) r rho v0 v1 v2 v3 := by
+  simp only [Spine.Radix4FftGkr.layerRhs, layerClaim, basis0, basis1, Spine.Radix4FftGkr.stepBasis,
+    getD_emb hd, eqEval_eq hd, ho, tw0, tw1, emb]
+  grind
+
+theorem foldFinals_eq (b0 b1 v0 v1 v2 v3 : F) :
+    Spine.Radix4FftGkr.foldFinals b0 b1 (v0, v1, v2, v3) = fold4 b0 b1 v0 v1 v2 v3 := by
+  simp only [Spine.Radix4FftGkr.foldFinals, fold4]; grind
+
+variable (d w ps) in
+/-- The transcript of layers `l, l + 1, …` of a proof, recorded where the
+    parameter words point: the layer has its `q` rounds, its round
+    challenges are the draws from `pos` on and its betas the two after
+    them, its finals are the four values, and its final claim is its
+    rounds' reduction of its initial claim. -/
+def Recorded (p : Profile) (ch : Nat → F) : Nat → Nat → List (Spine.Radix4FftGkr.Layer F) → Prop
+  | _, _, [] => True
+  | l, pos, lp :: rest =>
+    let b := layerBase p l
+    lp.rounds.length = p.q l ∧
+    (∀ j, j < p.q l → pv d w ps (b + 8 + j) = ch (pos + j)) ∧
+    pv d w ps (b + 6) = ch (pos + p.q l) ∧ pv d w ps (b + 7) = ch (pos + p.q l + 1) ∧
+    lp.finals = (pv d w ps (b + 2), pv d w ps (b + 3), pv d w ps (b + 4), pv d w ps (b + 5)) ∧
+    pv d w ps (b + 1) = Spine.Radix4FftGkr.chain (pv d w ps b) lp.rounds
+      ((List.range (p.q l)).map fun j => ch (pos + j)) ∧
+    Recorded p ch (l + 1) (pos + p.q l + 2) rest
+
+variable [DecidableEq F]
+
+theorem verifyLayers_of_walk (hd : d.Lawful) (ho : T d one = 1) (p : Profile) (bv : Nat) (ch : Nat → F) :
+    ∀ (layers : List (Spine.Radix4FftGkr.Layer F)) (l pos : Nat) (r : List F) (carried : F),
+    (∀ l', l ≤ l' → l' < l + layers.length → 1 ≤ p.q l') → r.length = p.d →
+    Recorded d w ps p ch l pos layers → Walk d w ps p l layers.length r carried →
+    ∃ r' v', Spine.Radix4FftGkr.verifyLayers (emb d) (specOf p bv) ch l pos r carried layers = some (r', v') ∧
+      r'.length = p.d ∧ Walk d w ps p (l + layers.length) 0 r' v'
+  | [], l, _, r, carried, _, hr, _, hw => ⟨r, carried, rfl, hr, by simpa [Walk] using hw⟩
+  | lp :: rest, l, pos, r, carried, hq, hr, hrec, hw => by
+    have hql := hq l (Nat.le_refl l) (by simp)
+    have hqd : p.q l + 2 ≤ p.d := by simp only [Profile.q] at hql ⊢; omega
+    simp only [Recorded] at hrec
+    obtain ⟨hn, hrho, hb0, hb1, hfin, hch, hrest⟩ := hrec
+    simp only [List.length_cons, Walk] at hw
+    obtain ⟨w0, w1, w2⟩ := hw
+    have erho : ((List.range (p.q l)).map fun j => pv d w ps (layerBase p l + 8 + j)) =
+        (List.range (p.q l)).map fun j => ch (pos + j) :=
+      List.map_congr_left fun j hj => hrho j (List.mem_range.1 hj)
+    rw [erho] at w1 w2
+    have hlen : ((List.range (p.q l)).map fun j => ch (pos + j)).length = p.q l := by simp
+    have hrhs := layerRhs_eq hd ho p l r ((List.range (p.q l)).map fun j => ch (pos + j))
+      (pv d w ps (layerBase p l + 2)) (pv d w ps (layerBase p l + 3))
+      (pv d w ps (layerBase p l + 4)) (pv d w ps (layerBase p l + 5))
+    rw [hlen] at hrhs
+    have hcheck : Spine.Radix4FftGkr.chain carried lp.rounds ((List.range (p.q l)).map fun j => ch (pos + j)) +
+        Spine.Radix4FftGkr.layerRhs (emb d) (subs p) (step p l) (r.getD 0 0) (r.getD 1 0)
+          ((r.drop 2).take (p.q l)) ((List.range (p.q l)).map fun j => ch (pos + j)) lp.finals = 0 := by
+      rw [hfin, hrhs, ← w0, ← hch, ← w1]
+      exact hd.char2 _
+    have hnext : ((List.range (p.q l)).map fun j => ch (pos + j)) ++ [ch (pos + p.q l), ch (pos + p.q l + 1)] ++
+        r.drop (2 + p.q l) = ((List.range (p.q l)).map fun j => ch (pos + j)) ++
+          [pv d w ps (layerBase p l + 6 + 0), pv d w ps (layerBase p l + 6 + 1)] ++ r.drop (p.q l + 2) := by
+      rw [Nat.add_comm 2 (p.q l)]; simp [hb0, hb1]
+    have hlen' : (((List.range (p.q l)).map fun j => ch (pos + j)) ++ [ch (pos + p.q l), ch (pos + p.q l + 1)] ++
+        r.drop (2 + p.q l)).length = p.d := by simp [hr]; omega
+    have hfold : Spine.Radix4FftGkr.foldFinals (ch (pos + p.q l)) (ch (pos + p.q l + 1)) lp.finals =
+        fold4 (pv d w ps (layerBase p l + 6 + 0)) (pv d w ps (layerBase p l + 6 + 1))
+          (pv d w ps (layerBase p l + 2 + 0)) (pv d w ps (layerBase p l + 2 + 1))
+          (pv d w ps (layerBase p l + 2 + 2)) (pv d w ps (layerBase p l + 2 + 3)) := by
+      rw [hfin, foldFinals_eq, ← hb0, ← hb1]
+    obtain ⟨r', v', e1, e2, e3⟩ := verifyLayers_of_walk hd ho p bv ch rest (l + 1) (pos + p.q l + 2)
+      (((List.range (p.q l)).map fun j => ch (pos + j)) ++ [ch (pos + p.q l), ch (pos + p.q l + 1)] ++
+        r.drop (2 + p.q l)) (Spine.Radix4FftGkr.foldFinals (ch (pos + p.q l)) (ch (pos + p.q l + 1)) lp.finals)
+      (fun l' h1 h2 => hq l' (by omega) (by simp at h2 ⊢; omega)) hlen' hrest
+      (by rw [hnext, hfold]; exact w2)
+    refine ⟨r', v', ?_, e2, by simpa [Nat.add_assoc, Nat.add_comm 1] using e3⟩
+    simp only [Spine.Radix4FftGkr.verifyLayers]
+    have eq : (specOf p bv).q l = p.q l := rfl
+    have es : (specOf p bv).subs = subs p := rfl
+    have et : (specOf p bv).totalFolds + 2 * l = step p l := rfl
+    rw [eq, es, et, hn]
+    simp only [ne_eq, not_true_eq_false, ↓reduceIte, hcheck]
+    exact e1
+
+/-- **The FFT-GKR finals finish `Radix4FftGkrSpec::verify`.** On every
+    table satisfying `Fft.template` at parameter words `ps` naming a profile
+    `p` of `Fft.profiles`, for every proof `pf` and challenge stream `ch`
+    whose transcript the parameter words point at, the transparent verifier
+    (`Radix4FftGkr.verify`, at `p` with any `bv` block variables) accepts,
+    and the obligation it returns is what the output slots hold: the
+    codeword claim, `r0`, the coefficient point and the coefficient claim.
+
+    Who discharges the hypotheses: `hd` and `ho` per reading
+    (`CyclePieces.reading_lawful`, `CyclePieces.gates_one` for
+    `BinExt320`); `hp`, `hps` and `hlen` by `standard_fft.rs`, which passes
+    the registered profile and rejects others; `hcw`, `hr0` and `hrec` by
+    the recorder of `standard_unified.rs` (`Writer::draws`, `message`,
+    `rounds`, `scalar`, bound to the duplex by the transcript tape), except
+    the round-chain conjunct of `hrec`, which the rows of
+    `emit_sumcheck_deg4_monomial_rows` state. -/
+theorem verifies (hd : d.Lawful) (ho : T d one = 1) (p : Profile) (hp : p ∈ profiles) (seg : Nat → Seg)
+    (hw : seg 0 = w) (hps : ps.take 5 = p.header) (h : (Fft.template.piece ps).Holds d seg)
+    (bv : Nat) (pf : Spine.Radix4FftGkr.Proof F) (ch : Nat → F) (hlen : pf.layers.length = p.layers)
+    (hcw : pv d w ps 5 = pf.cwVal) (hr0 : ∀ i, i < p.d → pv d w ps (7 + i) = ch i)
+    (hrec : Recorded d w ps p ch 0 (p.d + bv) pf.layers) :
+    Spine.Radix4FftGkr.verify (emb d) (specOf p bv) ch pf = some
+      { r0 := (List.range p.d).map fun i => X d w (r0Out + i),
+        rBatch := (List.range bv).map fun k => ch (p.d + k),
+        rCoeffs := (List.range p.finalVars).map fun i => X d w (rCoeffsOut + i),
+        cwVal := X d w cwOut, coeffsVal := X d w coeffsOut } := by
+  have hwalk := accepts hd p hp seg hw hps h
+  have er0 : ((List.range p.d).map fun i => pv d w ps (7 + i)) = (List.range p.d).map ch :=
+    List.map_congr_left fun i hi => hr0 i (List.mem_range.1 hi)
+  rw [er0, hcw, ← hlen] at hwalk
+  have hq : ∀ l, 0 ≤ l → l < 0 + pf.layers.length → 1 ≤ p.q l := by
+    rw [hlen]
+    simp only [profiles, List.mem_cons, List.mem_nil_iff, or_false] at hp
+    intro l _ hl
+    rcases hp with rfl | rfl | rfl | rfl <;>
+      simp only [Profile.layers, Profile.q, Profile.d] at hl ⊢ <;> omega
+  obtain ⟨r', v', e1, e2, e3⟩ := verifyLayers_of_walk hd ho p bv ch pf.layers 0 (p.d + bv) _ _ hq
+    (by simp) hrec hwalk
+  simp only [Walk] at e3
+  obtain ⟨o0, o1, o2, o3, o4⟩ := e3
+  have hl : (specOf p bv).layers = p.layers := rfl
+  simp only [Spine.Radix4FftGkr.verify, hl, hlen, ne_eq, not_true_eq_false, ↓reduceIte]
+  have ed : (specOf p bv).d = p.d := rfl
+  have eb : (specOf p bv).batchVars = bv := rfl
+  have ef : (specOf p bv).finalVars = p.finalVars := rfl
+  rw [ed, eb, ef, e1]
+  simp only [Option.some.injEq, Spine.Radix4FftGkr.Obligation.mk.injEq]
+  refine ⟨?_, trivial, ?_, by rw [o1, hcw], by rw [o2, ← o0]⟩
+  · refine List.map_congr_left fun i hi => ?_
+    have hi := List.mem_range.1 hi
+    rw [o3 i hi, hr0 i hi]
+  · refine List.map_congr_left fun i hi => ?_
+    have hi := List.mem_range.1 hi
+    have hid : i < p.d := by simp only [Profile.d]; omega
+    rw [o4 i hi, List.getD_eq_getElem?_getD, List.getD_eq_getElem?_getD, List.getElem?_reverse (by omega)]
+    rw [e2]
 
 end Dsig.Sheetpan.FftSound
