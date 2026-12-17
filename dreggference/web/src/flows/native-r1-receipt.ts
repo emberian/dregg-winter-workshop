@@ -14,6 +14,7 @@ export type Receipt = {
   profile: "Everyday80";
   status: "settled" | "refunded";
   transport: "local" | "peer";
+  settlement?: "local_worker_retained";
   legs: Leg[];
   before: 250;
   after: number;
@@ -27,7 +28,11 @@ function fields(value: unknown, names: string[]): boolean {
 
 function checkSchedule(value: unknown): asserts value is Receipt {
   const r = value as Receipt;
-  if (!fields(r, ["kind", "model_sha256", "commitment", "profile", "status", "transport", "legs", "before", "after", "remaining"]) ||
+  const retained = r?.settlement === "local_worker_retained";
+  const names = ["kind", "model_sha256", "commitment", "profile", "status", "transport", "legs", "before", "after", "remaining"];
+  if (retained) names.push("settlement");
+  if (!fields(r, names) ||
+      (retained && (r.transport !== "local" || r.status !== "settled")) ||
       typeof r.commitment !== "string" || !/^[0-9a-f]{64}$/.test(r.commitment) ||
       r.kind !== "dregg.r1.local.v1" || r.model_sha256 !== model || r.profile !== "Everyday80" ||
       (r.transport !== "local" && r.transport !== "peer") ||
@@ -36,7 +41,7 @@ function checkSchedule(value: unknown): asserts value is Receipt {
     throw Error("Expected a local R1 Bonsai receipt with one or two channels.");
   }
   let base = 0;
-  let withdrawn = 0;
+  let paid = 0;
   for (const [index, leg] of r.legs.entries()) {
     if (!fields(leg, ["worker", "capacity", "ticks", "paid", "refund"]) ||
         (leg.worker !== 43 && !(index === 1 && leg.worker === 45)) ||
@@ -49,22 +54,32 @@ function checkSchedule(value: unknown): asserts value is Receipt {
         throw Error("Idle expiry must return the whole primary deposit.");
       }
     } else {
-      // One cumulative withdrawal per leaf. Local ticks restart at handoff
+      // One cumulative payment per leaf. Local ticks restart at handoff
       // while absolute matrix positions continue across the two channels.
       const row = r1Rows.find(p => p.ticks === leg.capacity && p.price === 2 && p.expiry === 500 && p.tick === leg.ticks);
       if (!row || row.first !== 24 * (base + leg.ticks - 1) || row.terminal !== (index === r.legs.length - 1) ||
           leg.paid !== row.earned || leg.refund !== row.refund) {
-        throw Error("Withdrawal or refund disagrees with the R1 schedule.");
+        throw Error("Payment or refund disagrees with the R1 schedule.");
       }
     }
     if (leg.paid + leg.refund !== 2 * leg.capacity) throw Error("The channel deposit does not reconcile.");
     base += leg.ticks;
-    withdrawn += leg.paid;
+    paid += leg.paid;
   }
-  if (base !== (r.status === "settled" ? 4 : 0) || withdrawn !== 2 * base ||
-      r.before !== 250 || r.after !== r.before - withdrawn || r.remaining !== 140 - withdrawn) {
+  const withdrawn = retained ? 0 : paid;
+  if (base !== (r.status === "settled" ? 4 : 0) || paid !== 2 * base ||
+      r.before !== 250 || r.after !== r.before - withdrawn || r.remaining !== 140 - paid) {
     throw Error("The job, vault and buyer balances do not reconcile.");
   }
+}
+
+export function settlementSummary(receipt: Receipt): string {
+  if (receipt.settlement === "local_worker_retained") {
+    return `At close, workers held their earnings as shielded notes. No units left the local vault (${receipt.after} units). This receipt cannot spend the notes or show later transfers.`;
+  }
+  return receipt.status === "settled"
+    ? `Workers withdrew ${receipt.before - receipt.after} units from the local vault (${receipt.before} → ${receipt.after}).`
+    : `The local vault stayed at ${receipt.after} units.`;
 }
 
 export type Delivery = { tokens: number[]; text: string | null; bytes: number[] };
