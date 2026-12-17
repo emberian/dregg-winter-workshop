@@ -383,6 +383,45 @@ theorem qpEntryMerged_nonce (E : Env) (pws : List (BitVec 64)) (ar : TxArena) (s
 
 #assert_std_axioms nInv_mono qpEntryMerged_nonce
 
+/-! ## The field half's calls from the entry's values -/
+
+open PanZk.Zkvm.SpTri (FieldCalls tri_runFieldHalf)
+
+set_option maxHeartbeats 1000000 in
+/-- **The entry runs the field half**: a run of the bound query-phase entry whose operations hold
+makes the field half's calls (`SpTri.FieldCalls`) from the base after its stage regions, the codeword
+table at the cell its header names. -/
+theorem qpEntryMerged_field (E : Env) (pws : List (BitVec 64)) (ar : TxArena) (sts : List QpStage)
+    (fs : FcShape) (fd : FdShape) (powBits : Nat) (o : Nat) (sp : List Nat) (kk r : Nat) :
+    Tri E (fun _ _ => True) (qpEntryMerged pws ar sts fs fd powBits {} o sp kk r)
+      (fun _ _ _ => ∃ p, FieldCalls E (o + 3 + 2 * sts.length) fs fd p) := by
+  unfold qpEntryMerged
+  have t : Mono fun _ _ => True := fun _ _ _ _ _ _ h => h
+  refine tri_seq E (SpGrows.grows_const _) t fun one => ?_
+  refine tri_seq E (SpGrows.grows_const _) t fun z => ?_
+  dsimp only
+  refine tri_seq E (SpGrows.grows_const _) t fun dc => ?_
+  refine tri_seq E (SpGrows.readCells_grows ..) t fun dw => ?_
+  refine tri_seq E (SpGrows.stmtWords_grows ..) t fun sw => ?_
+  refine tri_seq E (SpGrows.neqWords_grows ..) t fun badD => ?_
+  refine tri_seq E (SpGrows.grows_const _) t fun nc => ?_
+  refine tri_bind E (tri_conseq E (SpTri.tri_consRead E _ _ _) (fun _ _ h => h)
+    fun x n e ⟨_, _, hn, _⟩ => (show x.2 < n by omega)) fun x => ?_
+  obtain ⟨_, pFC⟩ := x
+  dsimp only
+  refine tri_bind E (tri_conseq E (tri_const E _ 1#64) (fun _ _ h => h)
+    fun q n e ⟨hp, hn, hw⟩ => (show pFC < n ∧ q < n ∧ E.w q = 1#64 from ⟨by omega, by omega, hw⟩)) fun qOn => ?_
+  refine tri_bind E (tri_runFieldHalf E _ fs fd pFC qOn) fun _ => ?_
+  have hm : Mono fun _ _ => FieldCalls E (o + 3 + 2 * sts.length) fs fd (E.w pFC) := fun _ _ _ _ _ _ h => h
+  refine tri_conseq E (tri_grows E (by
+    grows
+    all_goals first | exact SpGrows.readCells_grows .. | exact SpGrows.neqWords_grows .. |
+      exact SpGrows.arenaWordsAt_grows .. | exact SpGrows.orAll_grows ..) _ hm) (fun _ _ h => h)
+    fun _ _ _ h => ⟨_, h⟩
+
+#assert_std_axioms qpEntryMerged_field
+
+
 /-! ## The open lemma `coins` from the derivation -/
 
 open PanZk.Zkvm.TransparentOpening (openingChecked planChecked coinsChecked shapeChecked openingPlan openingBook
@@ -487,6 +526,31 @@ theorem opening_entry (steps : List Step) (calls : List (Nat × Bool)) (op : Ope
   simp only [hop]
   exact e0
 
+theorem flatMap_two_length {α β : Type} (f g : α → β) : ∀ l : List α,
+    (l.flatMap fun a => [f a, g a]).length = 2 * l.length
+  | [] => rfl
+  | a :: l => by
+    rw [List.flatMap_cons, List.length_append, flatMap_two_length f g l, List.length_cons]
+    simp only [List.length_cons, List.length_nil]
+    omega
+
+/-- The opening's source after its stage regions and two field regions is the claims region. -/
+theorem openingBook_cols (r : Row) (desc : List Nat) (o : Nat) :
+    (openingBook r desc o).srcs[3 + 2 * r.folds.length + 2]? = some (SemVmQueryPhase.colsSrc
+      (o + 3 + 2 * r.folds.length + 2) (o + 3 + 2 * r.folds.length + 3) (SemVmQueryPhase.fdShape r (openingPlan r))
+      ⟨2 ^ ((SemVmQueryPhase.fcShape r (openingPlan r)).fv + (SemVmQueryPhase.fcShape r (openingPlan r)).lir),
+        (SemVmQueryPhase.fdShape r (openingPlan r)).K⟩ {}) := by
+  unfold openingBook
+  show (List.set _ 0 _)[_]? = _
+  rw [List.getElem?_set_ne (by omega)]
+  unfold SemVmQueryPhase.vpBook
+  simp only [show (openingPlan r).encoding = .merged from rfl]
+  rw [List.getElem?_append_right (by
+    rw [List.length_append, flatMap_two_length, List.length_zipIdx, qpStages_length]; simp)]
+  rw [List.length_append, flatMap_two_length, List.length_zipIdx, qpStages_length]
+  simp only [List.length_cons, List.length_nil, show 3 + 2 * r.folds.length + 2 - (0 + 1 + 1 + 1 + 2 * r.folds.length) = 2 by omega]
+  rfl
+
 /-- **The opening's transcript chain, from the derivation.** For the book the emitter writes
 (`hop`, `hchk`), in an accepted run over the real sponge (`hder`, `hreg`, `hsel`, `hstatus`), the
 opening's plan passes the emitter's checks and its transcript chain meets `TxCalls` over the real
@@ -587,6 +651,75 @@ theorem obligations_nonce (steps : List Step) (calls : List (Nat × Bool)) (op :
   rfl
 
 #assert_std_axioms opening_entry obligations_nonce
+
+/-- **The field half's records, from the derivation.** For the book the emitter writes, in an
+accepted run over the real sponge, the opening's entry calls each region of the field half (base
+`4 + nRegions steps + 3 + 2 · folds`, `SpTri.FieldCallsP`), and each call's record derives with
+status `0`. Hypotheses as `opening_chain`'s. -/
+theorem opening_field (steps : List Step) (calls : List (Nat × Bool)) (op : Opening) (r : Row)
+    (desc : List Nat) (rootPos claimOff : Nat)
+    (hop : op = ⟨bindProg (bindPairs (TransparentEmit.drawnWords calls) rootPos claimOff r.bitVars
+      (stateWord r) (rootWord r) (claimWord r)), openingBook r desc (4 + nRegions steps), openingPlan r, r⟩)
+    (hchk : bookChecked steps calls op = true)
+    (heap : BitVec 64 → BitVec 64 × BitVec 64) (r0 : SRec)
+    (hder : BookSem (book steps calls op) heap (realSponge 12 0x1F) r0)
+    (hreg : r0.region = 0#64) (hsel : r0.arg1 = 0#64) (hstatus : r0.status = 0#64) :
+    ∃ p, SpTri.FieldCallsP (fun k a0 a1 cs => ∃ f ret fuel,
+      BookSem (book steps calls op) heap (realSponge 12 0x1F) ⟨k, a0, a1, f, ret, fuel, 0#64, cs⟩)
+      (4 + nRegions steps + 3 + 2 * r.folds.length) (SemVmQueryPhase.fcShape r (openingPlan r))
+      (SemVmQueryPhase.fdShape r (openingPlan r)) p := by
+  obtain ⟨hentry, re, hent, hre, hres⟩ := opening_entry steps calls op r desc rootPos claimOff hop hchk heap r0 hder
+    hreg hsel hstatus
+  obtain ⟨E, -, -, -, hcalls, htri⟩ := entry_tri _ heap _ _ _ _ _ _ _ hentry re hent hre hres
+  obtain ⟨_, _, _, p, h⟩ := htri _ (tri_txEntryTail E _ _ _ _ _ _ _ _ _ fun a b c => qpEntryMerged_field E _ _ _ _ _ _ _ a b c)
+  rw [qpStages_length] at h
+  exact ⟨p, SpTri.FieldCallsP.mono (fun k a0 a1 cs ⟨f, rep, hmem, hst⟩ =>
+    ⟨f, rep.getD 0 0#64, rep.getD 1 0#64, by have h := hcalls _ _ _ _ _ _ hmem; rw [hst] at h; exact h⟩) h⟩
+
+#assert_std_axioms opening_field
+
+/-- **The claims region's lane, from the derivation.** For the book the emitter writes, in an
+accepted run over the real sponge, the book's sources with the claims region's id are
+`colsSrc` of the opening's shape, and its lane `0` on the first claim's point and lane words (weight
+`1`, the codeword table at some cell `p`) derives with status `0`. Hypotheses as
+`opening_chain`'s. -/
+theorem opening_cols (steps : List Step) (calls : List (Nat × Bool)) (op : Opening) (r : Row)
+    (desc : List Nat) (rootPos claimOff : Nat)
+    (hop : op = ⟨bindProg (bindPairs (TransparentEmit.drawnWords calls) rootPos claimOff r.bitVars
+      (stateWord r) (rootWord r) (claimWord r)), openingBook r desc (4 + nRegions steps), openingPlan r, r⟩)
+    (hchk : bookChecked steps calls op = true)
+    (heap : BitVec 64 → BitVec 64 × BitVec 64) (r0 : SRec)
+    (hder : BookSem (book steps calls op) heap (realSponge 12 0x1F) r0)
+    (hreg : r0.region = 0#64) (hsel : r0.arg1 = 0#64) (hstatus : r0.status = 0#64) :
+    (∀ src ∈ (book steps calls op).srcs, BitVec.ofNat 64 src.regionId =
+        BitVec.ofNat 64 (4 + nRegions steps + 3 + 2 * r.folds.length + 2) →
+      src = SemVmQueryPhase.colsSrc (4 + nRegions steps + 3 + 2 * r.folds.length + 2)
+        (4 + nRegions steps + 3 + 2 * r.folds.length + 3) (SemVmQueryPhase.fdShape r (openingPlan r))
+        ⟨2 ^ ((SemVmQueryPhase.fcShape r (openingPlan r)).fv + (SemVmQueryPhase.fcShape r (openingPlan r)).lir),
+          (SemVmQueryPhase.fdShape r (openingPlan r)).K⟩ {}) ∧
+    ∃ p f ret fuel, BookSem (book steps calls op) heap (realSponge 12 0x1F)
+      ⟨BitVec.ofNat 64 (4 + nRegions steps + 3 + 2 * r.folds.length + 2), 0#64,
+        BitVec.ofNat 64 (SemVmQueryPhase.fdShape r (openingPlan r)).K, f, ret, fuel, 0#64,
+        [BitVec.ofNat 64 ((SemVmQueryPhase.fdShape r (openingPlan r)).points.headD 0),
+          BitVec.ofNat 64 ((SemVmQueryPhase.fdShape r (openingPlan r)).lanes.headD 0), 1#64, 0#64, 0#64, 0#64, 0#64, p]⟩ := by
+  obtain ⟨p, -, -, ⟨f, ret, fuel, hcols⟩, -⟩ := opening_field steps calls op r desc rootPos claimOff hop hchk heap r0
+    hder hreg hsel hstatus
+  refine ⟨fun src hs hid => ?_, p, f, ret, fuel, hcols⟩
+  obtain ⟨-, -, -, -, -, -, -, -, hoc, hsize, -⟩ := TransparentDuplex.bookChecked_facts steps calls op hchk
+  rw [hop] at hoc hsize
+  obtain ⟨-, -, -, hids⟩ := openingChecked_facts _ _ _ _ hoc
+  have hb := book_opening_at steps calls op (by rw [hop]; exact hids) (by rw [hop]; exact hsize)
+  have e := openingBook_cols r desc (4 + nRegions steps)
+  rw [List.getElem?_eq_some_iff] at e
+  obtain ⟨hlt, e⟩ := e
+  have := hb (3 + 2 * r.folds.length + 2) (by rw [hop]; exact hlt) src hs
+    (by rw [show 4 + nRegions steps + (3 + 2 * r.folds.length + 2) = 4 + nRegions steps + 3 + 2 * r.folds.length + 2
+      by omega]; exact hid)
+  rw [this]
+  simp only [hop]
+  rw [e]
+
+#assert_std_axioms opening_cols
 
 open PanZk.Zkvm.TransparentOpeningSound (Obligations verifyBound_of_obligations digestW claimAt extW_congr
   flatMap_congr arenaProof resumed coinsAt)

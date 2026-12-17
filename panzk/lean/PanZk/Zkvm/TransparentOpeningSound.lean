@@ -198,7 +198,10 @@ the shape (`TransparentOpeningCoins.obligations_shape`), the coins
 The open lemmas, each a field of `Obligations`, to be proved from the
 derivation of the opening's entry:
 * `field`: the field-half regions (`colsSrc`, `wSrc`, `frobSrc`, `sigSrc`,
-  `feSrc`, `finSrc`).
+  `feSrc`, `finSrc`). The entry calls each of them and their records derive
+  with status `0` (`TransparentOpeningEntry.opening_field`); the claims
+  region's lane `0` is `colsSrc` of the opening's shape (`opening_cols`). What
+  remains is each region's run against its model (`colsOk`, `sumcheckOk`).
 * `query`: the query list (`q_chain_sound`, `queries_sorted`), the leaf and
   climb chains (`qrun_iff_rootFromOpening`) and the final codeword
   (`fcaSrc`, `fcbSrc`). -/
