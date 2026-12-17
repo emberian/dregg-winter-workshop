@@ -30,25 +30,8 @@ const STATE: usize = 1294;
 /// `Fold.hAt`: the bank hash a chain reaches, big-endian per word.
 const H_AT: usize = 9;
 
-/// The words a vector places and its trailer (`SolanaLift.Consensus.Emit`, "Vector format"):
-/// little-endian `u64`s, runs of `count, first word, count values` until a zero count.
-fn placed(bytes: &[u8]) -> (Vec<usize>, Vec<u64>, &[u8]) {
-    let word = |at: usize| u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap());
-    let (mut index, mut values, mut at) = (Vec::new(), Vec::new(), 0);
-    loop {
-        let count = word(at) as usize;
-        at += 8;
-        if count == 0 {
-            return (index, values, &bytes[at..]);
-        }
-        let first = word(at) as usize;
-        for k in 0..count {
-            index.push(first + k);
-            values.push(word(at + 8 + 8 * k));
-        }
-        at += 8 + 8 * count;
-    }
-}
+mod solana_vector;
+use solana_vector::placed;
 
 #[test]
 fn join_closes_a_captured_bank_at_agaves_frozen_bank_hash() {
@@ -67,7 +50,10 @@ fn join_closes_a_captured_bank_at_agaves_frozen_bank_hash() {
     for (&i, &v) in index.iter().zip(&values) {
         assert_eq!(witness[i], v, "input word {i}");
     }
-    assert!(bundle.and_system.eval_check(&witness), "a row of the Join program does not hold");
+    assert!(
+        bundle.and_system.eval_check(&witness),
+        "a row of the Join program does not hold"
+    );
 
     let program = Program::join_from_lean_wprg(WPRG).unwrap();
     assert_eq!(program.state_words(), 2 * STATE);

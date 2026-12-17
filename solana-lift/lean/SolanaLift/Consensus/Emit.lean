@@ -116,11 +116,14 @@ def sha256 (msg : ByteArray) : ByteArray := Svm.Crypto.Sha256.hash msg
 
 /-! ## A bank -/
 
-/-- One changed account: its address and the image (`PanZk.Solana.image`) on each side it is live. -/
+/-- One changed account: its address, the image (`PanZk.Solana.image`) on each side it is live,
+and its contribution to the lattice vector (the new image's lattice hash minus the old one's). -/
 structure Change where
   key : ByteArray
   old : Option ByteArray
   new : Option ByteArray
+  delta : ByteArray
+  deriving Inhabited
 
 /-- A frozen bank as the consensus circuits see it. `parent` and `child` are lattice vectors;
 `parentHash` is the parent's bank hash, which `parentInner ‖ parent` hashes to. -/
@@ -173,9 +176,11 @@ def Bank.load (json : Json) (name : String) : Except String Bank := do
     unless key.size = 32 do throw s!"key is {key.size} bytes"
     let old ← side key row "old"
     let new ← side key row "new"
-    if let some x := old then child := addLanes child (latticeHash x) (sub := true)
-    if let some x := new then child := addLanes child (latticeHash x)
-    changes := changes.push { key, old, new }
+    let mut delta := ByteArray.mk (Array.replicate 2048 0)
+    if let some x := old then delta := addLanes delta (latticeHash x) (sub := true)
+    if let some x := new then delta := addLanes delta (latticeHash x)
+    child := addLanes child delta
+    changes := changes.push { key, old, new, delta }
   let b : Bank :=
     { parentInner, parent, parentHash := sha256 (parentInner ++ parent)
       signatures := (← j.getObjValAs? Nat "signatures").toUInt64
@@ -238,13 +243,16 @@ def Vec.image (v : Vec) (img : ByteArray) (b : Nat) : Vec :=
   if img.size % 4 = 0 then (v.put (ib + full) 0).put (ib + full + 1) 0
   else v.put (ib + full + 1) (leWord img full)
 
-/-- The message words of a bank hash region at `base` (`BankSlab.innerMsg`, `outerMsg`). The first
-eight outer words are the inner digest, which the circuit computes. -/
-def Vec.bankHash (v : Vec) (b : Bank) (base : Nat) : Vec :=
-  let inner := sha256Padded b.inner
-  let outer := sha256Padded b.outer
-  let v := v.fill 32 (innerMsg base) (beWord inner)
+/-- The message words of a bank hash region at `base` (`BankSlab.innerMsg`, `outerMsg`) for the
+72-byte inner message `inner` and the lattice vector `child`. The first eight outer words are the
+inner digest, which the circuit computes. -/
+def Vec.hashMsg (v : Vec) (inner child : ByteArray) (base : Nat) : Vec :=
+  let outer := sha256Padded (sha256 inner ++ child)
+  let v := v.fill 32 (innerMsg base) (beWord (sha256Padded inner))
   v.fill 520 (fun j => outerMsg base (j + 8)) (fun j => beWord outer (j + 8))
+
+/-- The message words of bank `b`'s hash at `base`. -/
+def Vec.bankHash (v : Vec) (b : Bank) (base : Nat) : Vec := v.hashMsg b.inner b.child base
 
 /-- 1024 coordinates as `u64`s: what a test compares public coordinate words with. -/
 def lanes (x : ByteArray) (out : ByteArray) : ByteArray := Id.run do
