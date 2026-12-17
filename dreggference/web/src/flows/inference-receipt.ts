@@ -110,7 +110,7 @@ export function mountInferenceReceipt(root: HTMLElement): void {
       <a download="bonsai-full-summary.json">Download recorded totals ↓</a>
       <a href="https://github.com/emberian/dregg-winter-workshop/blob/main/docs/notes/fi-inference-evidence.md" target="_blank" rel="noopener">Make a summary from a local run ↗</a>
     </details>
-    <small>Open only the exported JSON summary. Files stay in your browser. The check covers sizes and accounting. It cannot authenticate the log, verify signatures or prove the inference or payment.</small>`;
+    <small>Open only the exported JSON summary. The check covers sizes and accounting; it cannot authenticate the log, verify signatures or prove the inference or payment.</small>`;
   const input = root.querySelector("input")!;
   const result = root.querySelector<HTMLElement>("[data-result]")!;
   const info = root.querySelector("code")!;
@@ -124,10 +124,10 @@ export function mountInferenceReceipt(root: HTMLElement): void {
     try {
       const { ticks, overhead, payload } = checkInferenceReport(value);
       const r = value as typeof publishedInference;
-      result.textContent = `${source} · Totals match. ${fmt(payload)} payload bytes and ${ticks} vouchers. The worker earns ${r.worker} units and the buyer keeps ${r.buyer}.`;
+      result.textContent = `${source}: totals match. ${fmt(payload)} payload bytes and ${ticks} vouchers. The worker earns ${r.worker} units and the buyer keeps ${r.buyer}.`;
       info.textContent = `Key + queries + answers = ${fmt(r.keyBytes)} + ${fmt(r.queryBytes)} + ${fmt(r.replyBytes)} B. Claim = ${fmt(r.proofBytes)} + ${fmt(overhead)} = ${fmt(r.packageBytes)} B.`;
     } catch (error) {
-      result.textContent = `${source} · Rejected. ${error instanceof Error ? error.message : "Invalid report."}`;
+      result.textContent = `${source}: rejected. ${error instanceof Error ? error.message : "Invalid report."}`;
     }
   }
   root.querySelector<HTMLButtonElement>("[data-record]")!.onclick = () =>

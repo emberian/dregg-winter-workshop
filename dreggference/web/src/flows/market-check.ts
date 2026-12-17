@@ -153,7 +153,7 @@ export function mountMarketCheck(container: HTMLElement, run: string): void {
   button(...check.example);
   button("Reset", ...check.recorded);
   const scope = document.createElement("small");
-  scope.textContent = "This calculator compares amounts with the test terms. No proofs run or funds move.";
+  scope.textContent = "Arithmetic against the test terms only; no proof runs and no funds move.";
   form.append(output, scope);
   form.addEventListener("input", update);
   load(...check.recorded);

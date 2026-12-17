@@ -37,7 +37,7 @@ export const market: Flow = {
   platform: "Pool5, local fixture",
   method: "Settlement rules",
   chapter: [8.5, "sec-batch-auction"],
-  links: [["Operator offers", "lab/roles/market"], ["Funded inference", "protocol/inference/full"]],
+  links: [["The inference these proceeds paid for", "protocol/inference/full"]],
   environment: "A local fixture: Pool5 on an in-memory ledger, with simulated passkeys.",
   actors: ["Seller", "Pool5", "Buyer", "Workers"],
   runs: [

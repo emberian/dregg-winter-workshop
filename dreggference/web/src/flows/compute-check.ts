@@ -3,12 +3,7 @@ import { concatBytes, randomBytes, textBytes, u32le, u64le } from "../encoding";
 
 // docs/notes/compute-log.md, funded continuation. Resume stops here at
 // the interruption, before the second session earns two more vouchers.
-const boundaries = new Map<string, [number, string]>([
-  ["full", [4, "The worker saved each voucher despite two lost replies per voucher."]],
-  ["resume", [2, "The worker saved voucher 2 before the disconnect. Work resumed from there."]],
-  ["endwithhold", [4, "The buyer withheld voucher 4."]],
-  ["stranded", [2, "Voucher 2 stayed in the buyer’s outbox."]],
-]);
+const boundaries = new Map<string, number>([["full", 4], ["resume", 2], ["endwithhold", 4], ["stranded", 2]]);
 
 const capacity = 5,
   jobLimit = 4,
@@ -67,18 +62,17 @@ export function openChannel() {
 }
 
 export function mountComputeCheck(container: HTMLElement, run: string): void {
-  const boundary = boundaries.get(run);
-  if (!boundary) {
+  const tick = boundaries.get(run) ?? 0;
+  if (!tick) {
     container.replaceChildren();
     return;
   }
-  const [tick, observation] = boundary;
   let channel = openChannel();
   let pending: Uint8Array;
   const heading = document.createElement("h3");
   heading.textContent = "PayWord authorization";
   const intro = document.createElement("p");
-  intro.textContent = observation + " Local channel state before delivery · " + tick * 24 + " checked answers.";
+  intro.textContent = "The channel just before voucher " + tick + " is delivered, with " + tick * 24 + " answers checked.";
   const total = document.createElement("output");
   const feedback = document.createElement("p");
   feedback.setAttribute("role", "status");
@@ -97,15 +91,14 @@ export function mountComputeCheck(container: HTMLElement, run: string): void {
     prepare();
   });
   const limit = document.createElement("small");
-  limit.textContent =
-    "The local channel uses fresh 108-byte PayWord vouchers at 2 units per group. This checks authorization only. No inference or settlement.";
+  limit.textContent = "Fresh 108-byte PayWord vouchers at 2 units per group, in this tab; this checks authorization only.";
 
   function show(message: string) {
     const paid = price * channel.earned();
-    total.value = "Worker " + paid + " units   ·   Buyer " + (140 - paid) + " units";
+    total.value = "Worker " + paid + " units, buyer " + (140 - paid) + " units";
     feedback.textContent = message;
     send.textContent =
-      channel.earned() === tick ? "Resend voucher" : "Send voucher " + tick + " · Drop reply";
+      channel.earned() === tick ? "Resend voucher" : "Send voucher " + tick + ", drop the reply";
   }
   function prepare() {
     for (let i = 1; i < tick; i++) {
