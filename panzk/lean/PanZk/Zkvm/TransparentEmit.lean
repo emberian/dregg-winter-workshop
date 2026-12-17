@@ -32,7 +32,9 @@ for it, and the emitter refuses to write a book unless the position the Lean
 program ends at is the position the native verifier starts the next run at, and the duplex calls the
 Lean program makes are the calls the native verifier made over that span.
 The schedule is thus checked against Rust once, when the book is emitted,
-and the regions then read every word at a fixed offset. -/
+and the regions then read every word at a fixed offset. It also refuses a
+step that reads a drawn word past the ones the call table draws
+(`readsBelow`), which `TransparentDuplex.driver_sound_real` takes as given. -/
 
 namespace PanZk.Zkvm.TransparentEmit
 
@@ -214,6 +216,9 @@ def emit (dir : String) : IO Unit := do
     unless wellFormed 1 st.prog do
       throw (IO.userError s!"{idx} ({fam}) names a stream the region does not have")
     steps := steps ++ [⟨selector, start.name, start.cur.apos, next.cur.apos, st.prog⟩]
+  for s in steps do
+    unless readsBelow 1 (drawnWords calls) s.prog do
+      throw (IO.userError s!"step {s.name} reads stream 1 at or past word {drawnWords calls}, which no call of the table draws")
   let book := book steps calls
   IO.FS.writeBinFile s!"{dir}/transparent_runs.sembook" (encodeSemBook book)
   let total := calls.foldl (fun acc c => acc + c.1) 0

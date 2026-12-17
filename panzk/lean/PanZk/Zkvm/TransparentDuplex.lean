@@ -753,7 +753,94 @@ theorem schedule_split (p : List (BitVec 64) → List (BitVec 64)) (es₁ es₂ 
   rw [cursorRun_append]
   exact ⟨rfl, rfl, rfl, i4, i5⟩
 
+/-! ## 4. The driver over the real sponge -/
+
+open PanZk.Zkvm.SemVmRegionsEmit PanZk.Zkvm.SemVmRefine
+open PanZk.Zkvm.TransparentRun (VOp VSt Streams vstep run accepts extAt readsBelow wellFormed laneStreams heapStream)
+open PanZk.Zkvm.TransparentEmit (Step book)
+
+theorem vstep_congr (S S' : Streams) (s n : Nat) (hS : ∀ i w, (i ≠ s ∨ w < n) → S i w = S' i w) (st : VSt)
+    (op : VOp) (h : op.readsBelow s n = true) : vstep S st op = vstep S' st op := by
+  cases op with
+  | input i off =>
+    simp only [VOp.readsBelow, Bool.or_eq_true, bne_iff_ne, ne_eq, decide_eq_true_eq] at h
+    have hw : ∀ j < 5, S i (off + j) = S' i (off + j) := fun j hj => hS i (off + j) (by omega)
+    have h0 : S i off = S' i off := hw 0 (by decide)
+    simp only [vstep, extAt, h0, hw 1 (by decide), hw 2 (by decide), hw 3 (by decide), hw 4 (by decide)]
+  | word i off w =>
+    simp only [VOp.readsBelow, Bool.or_eq_true, bne_iff_ne, ne_eq, decide_eq_true_eq] at h
+    simp only [vstep, hS i off (by omega)]
+  | const => rfl
+  | lin => rfl
+  | mul => rfl
+  | zero => rfl
+
+/- A challenge at offset 12 reads words 12 .. 16 of one drawn-from call; at 13 it
+reads word 17, which a one-call table does not draw. -/
+#guard readsBelow 1 17 [.input 1 12, .word 1 16 0#64, .input 0 40] == true
+#guard readsBelow 1 17 [.input 1 13] == false
+#guard readsBelow 1 17 [.word 1 17 0#64] == false
+
+/-- **A program sees only the words it reads.** Two stream families that agree
+on every word except words `≥ n` of stream `s` give the same verdict to a
+program that reads no word of stream `s` at or past `n`. -/
+theorem accepts_congr (prog : List VOp) (S S' : Streams) (s n : Nat) (hb : readsBelow s n prog = true)
+    (hS : ∀ i w, (i ≠ s ∨ w < n) → S i w = S' i w) : accepts prog S ↔ accepts prog S' := by
+  have key : ∀ (ops : List VOp) (init : VSt), ops.all (VOp.readsBelow s n) = true →
+      ops.foldl (vstep S) init = ops.foldl (vstep S') init := by
+    intro ops
+    induction ops with
+    | nil => intro _ _; rfl
+    | cons op rest ih =>
+      intro init h
+      rw [List.all_cons, Bool.and_eq_true] at h
+      rw [List.foldl_cons, List.foldl_cons, vstep_congr S S' s n hS init op h.1]
+      exact ih _ h.2
+  unfold accepts run
+  rw [key prog _ hb]
+
+/-- **What an accepted run of the transparent child book establishes over the
+real sponge.** In `driver_sound`'s setting, with the book's sponge relation
+the one `SemVmLinkChecks.trace_sound_real` gives (`realSponge rounds dom`) and
+`A` the absorbed stream at the descriptor's first pointer: the drawn stream
+holds `squeezed (perm rounds) calls A` on every word the call table draws, and
+every step's program accepts on the lane streams with stream 1 replaced by
+`squeezed (perm rounds) calls A`, the drawn words of the duplex run of `calls`
+on `A` under `Keccak-p[1600, rounds]`.
+
+Who discharges each hypothesis: `hwf` and `hdraw` are checked by the emitter
+for every step of the book it writes (`TransparentEmit.emit` refuses a program
+naming a stream the region does not have, or reading stream 1 at or past
+`drawnWords calls`, which is `17 * drawn calls`); `hne` and `hlen16` are
+checked by `emit` on the call table; `hn` and `hsteps` bound the lengths of
+the call table and the step list; `hder` is `SemVmLinkChecks.trace_sound_real`
+for the entry record (its sponge relation is `realSponge rounds dom`), and
+`hreg`, `hsel`, `hstatus` are the entry record's region, selector and status,
+fixed by the fold driver that calls it. -/
+theorem driver_sound_real (steps : List Step) (calls : List (Nat × Bool))
+    (hwf : ∀ s ∈ steps, wellFormed 1 s.prog = true)
+    (hdraw : ∀ s ∈ steps, readsBelow 1 (17 * drawn calls) s.prog = true)
+    (hne : calls ≠ []) (hlen16 : ∀ c ∈ calls, c.1 ≤ 16)
+    (hn : calls.length < 2 ^ 64) (hsteps : steps.length + 1 < 2 ^ 64)
+    (heap : BitVec 64 → BitVec 64 × BitVec 64) (rounds : Nat) (dom : UInt8) (r : SRec)
+    (hder : BookSem (book steps calls) heap (realSponge rounds dom) r) (hreg : r.region = 0#64)
+    (hsel : r.arg1 = 0#64) (hstatus : r.status = 0#64) :
+    (∀ n < 17 * drawn calls,
+      heapStream heap (heap r.arg0).2 n = squeezed (perm rounds) calls (heapStream heap (heap r.arg0).1) n) ∧
+    ∀ s ∈ steps, accepts s.prog (fun i w =>
+      if i = 1 then squeezed (perm rounds) calls (heapStream heap (heap r.arg0).1) w
+      else laneStreams heap (heap r.arg0).1 (heap r.arg0).2 [(heap (r.arg0 + 1#64)).1] i w) := by
+  obtain ⟨hrep, hacc⟩ :=
+    TransparentDriver.driver_sound steps calls hwf hne hlen16 hn hsteps heap _ r hder hreg hsel hstatus
+  have hQ := (replays_real rounds dom calls _ _).mp hrep
+  refine ⟨hQ, fun s hs => (accepts_congr s.prog _ _ 1 (17 * drawn calls) (hdraw s hs) fun i w h => ?_).mp (hacc s hs)⟩
+  by_cases hi : i = 1
+  · subst hi
+    rw [ite_eq_left rfl]
+    exact hQ w (h.resolve_left (fun h => h rfl))
+  · rw [ite_eq_right hi]
+
 #assert_std_axioms permStep_real replays_real squeezed_append squeezed_last cursorRun_append duplexRun_append
-  run_inv schedule_sound schedule_split
+  tick_run run_inv schedule_sound schedule_split accepts_congr driver_sound_real
 
 end PanZk.Zkvm.TransparentDuplex
