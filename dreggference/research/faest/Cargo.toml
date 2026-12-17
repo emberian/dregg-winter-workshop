@@ -1,0 +1,25 @@
+[workspace]
+exclude = ["adaptor-faest", "adaptor-faest/faest-rs"]
+
+[package]
+name = "dww-faest-release"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "lease"
+path = "lease.rs"
+
+[dependencies]
+aes-siv = "0.7"
+anyhow = "1"
+dregg-id = { path = "../../../identity/crates/dregg-id", default-features = false }
+faest = { path = "adaptor-faest/faest-rs" }
+generic-array = { version = "1", features = ["alloc"] }
+hex = "0.4"
+hkdf = "0.12"
+rand = "0.8"
+serde_json = "1"
+sha2 = "0.10"
+zeroize = "1"

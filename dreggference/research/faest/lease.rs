@@ -1,18 +1,27 @@
 // Private interoperability fixture for zama-ai/adaptor-faest at 98c53a75.
-// This file is copied to src/bin/lease.rs. Include the two upstream modules
-// intact so the fixture can encode their private fields without a fork.
+// Include the two pinned upstream modules, unchanged, for their private codecs.
 #![allow(dead_code)]
 use std::io::{self, IsTerminal, Read, Write};
 
 mod onizk {
-    include!("../onizk.rs");
+    include!("adaptor-faest/src/onizk.rs");
     pub fn restore<O: OWFParameters>(inner: SecretKey<O>) -> ONIZKSecretKey<O> {
         ONIZKSecretKey { inner }
+    }
+    pub fn masked<P: FAESTParameters>(off: &Poff<P>, on: &Pon<P>) -> Vec<u8> {
+        let full = reassemble_signature::<P>(&off.c, &on.inner);
+        slice_d::<P, P::OWF>(&full).to_vec()
+    }
+    pub fn opening<P: FAESTParameters>(seed: &[u8]) -> (Vec<u8>, Vec<u8>) {
+        let mut iv = IV::default();
+        faest_hash_iv::<P>(&mut iv);
+        let (com, c, mask) = faest_volecommit_for_adaptor::<P>(GenericArray::from_slice(seed), &iv);
+        ([com.as_slice(), &c].concat(), mask.as_slice().to_vec())
     }
 }
 
 mod standard {
-    include!("../standard.rs");
+    include!("adaptor-faest/src/standard.rs");
     use faest::{
         ByteEncoding,
         faest_internal::{FAEST128fParameters as P, faest_volecommit_c_size},
@@ -75,13 +84,42 @@ mod standard {
             return None;
         }
         let w = as_ext::<P>(&pre, f);
-        let mut bytes = f.public_key.owf_input().to_vec();
+        verified_key(&f.public_key, &w)
+    }
+
+    fn verified_key(public: &PublicKey<O>, w: &[u8]) -> Option<Vec<u8>> {
+        let mut bytes = public.owf_input().to_vec();
         bytes.extend_from_slice(w.get(..16)?);
         let check = SecretKey::<O>::try_from(bytes.as_slice()).ok()?;
-        if check.as_public_key() != *f.public_key || O::witness(&check).as_slice() != w {
+        if check.as_public_key() != *public || O::witness(&check).as_slice() != w {
             return None;
         }
         Some(w[..16].to_vec())
+    }
+
+    /// Only called after the custodian certificate, order and signature
+    /// have all checked. A checkpoint is protected by the retaining host.
+    pub(super) fn project(full: &[u8]) -> Option<Vec<u8>> {
+        let f = decode(full)?;
+        let mut offline = Vec::new();
+        f.p_off.append_to(&mut offline);
+        let masked = crate::onizk::masked(&f.p_off, &f.p_on);
+        if masked.len() != 160 {
+            return None;
+        }
+        Some([&full[..32], &crate::release::hash(&offline), &masked].concat())
+    }
+
+    pub(super) fn reopen(header: &[u8], seed: &[u8]) -> Option<Vec<u8>> {
+        if header.len() != 224 || seed.len() != 16 {
+            return None;
+        }
+        let (off, mask) = crate::onizk::opening::<P>(seed);
+        if header[32..64] != crate::release::hash(&off) {
+            return None;
+        }
+        let w: Vec<_> = header[64..].iter().zip(mask).map(|(d, u)| d ^ u).collect();
+        verified_key(&public(&header[..32])?, &w)
     }
 
     pub fn run(command: &str, input: &[u8]) -> Option<Vec<u8>> {
@@ -176,13 +214,25 @@ mod standard {
     }
 }
 
+mod release;
+
 fn main() {
     let command = std::env::args().nth(1).unwrap_or_default();
     if command != "bench" && io::stdout().is_terminal() {
         std::process::exit(2)
     }
     let mut input = Vec::new();
-    io::stdin().take(16385).read_to_end(&mut input).unwrap();
+    io::stdin().take(1 << 20).read_to_end(&mut input).unwrap();
+    if let Some(out) = release::command(&command, &input) {
+        match out {
+            Ok(bytes) => io::stdout().write_all(&bytes).unwrap(),
+            Err(error) => {
+                eprintln!("{error}");
+                std::process::exit(1)
+            }
+        }
+        return;
+    }
     match standard::run(&command, &input) {
         Some(bytes) => io::stdout().write_all(&bytes).unwrap(),
         None => std::process::exit(1),
