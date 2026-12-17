@@ -28,6 +28,7 @@ open Dreggference.Evm.P3OrdinaryTape (den regBase opVal runs encode pushU16BE Pr
 open Dreggference.Evm.P3GateField (F)
 open Dreggference.Evm.P3WideField (rep)
 open Dreggference.Evm.ViewCall (HaltOk rd upd)
+open Dreggference.Evm.P3WideTimes (word word_length rd_upd_word rd_upd_apart)
 open Dreggference.Evm.Tactics (EvmHoare hoare_seq)
 set_option autoImplicit false
 
@@ -109,6 +110,11 @@ theorem flatMap_ins_length (xs : List Op) : (xs.flatMap ins).length = 4 * xs.len
   induction xs with
   | nil => rfl
   | cons o xs ih => simp [List.flatMap_cons, ih, ins_length]; omega
+
+theorem flatMap_pins_length (xs : List Op) : (xs.flatMap pins).length = 4 * xs.length := by
+  induction xs with
+  | nil => rfl
+  | cons o xs ih => simp [List.flatMap_cons, ih, pins_length]; omega
 
 theorem flatMap_ins_nil {xs : List Op} : xs.flatMap ins = [] ↔ xs = [] := by
   constructor
@@ -411,6 +417,235 @@ theorem alt_loop (hR : HaltOk R) (hE : ∀ e, R (.error e)) (hfn : fns[0]? = som
           (alt_run p n0 inp T hR hE hfn hrank wf true j hl') u ⟨G, hu, hg⟩
 
 #assert_std_axioms alt_loop
+
+/-! ## The checks and the return -/
+
+/-- A run that returns `out` when it finishes normally; any other ending is allowed. -/
+def Returns (out : Bytes) : Except Fault Frame.Exit → Prop
+  | .ok (.finished o _) => o = out
+  | _ => True
+
+theorem returns_haltOk (out : Bytes) : HaltOk (Returns out) := fun _ _ => trivial
+
+theorem returns_error (out : Bytes) (e : Fault) : Returns out (.error e) := trivial
+
+section Tail
+variable {fns : Array EvmFn} {ctx : CallContext} {rank hidden : Nat}
+  {R : Except Fault Frame.Exit → Prop} {w : World}
+
+theorem pstep_mload (cd : Bytes) (F : Nat → UInt8) (a : Nat) (st : List Nat) :
+    pstep cd (.coreOp 0x51) (F, a :: st) = some (F, val F a :: st) := rfl
+
+theorem pstep_mstore (cd : Bytes) (F : Nat → UInt8) (a v : Nat) (st : List Nat) :
+    pstep cd (.coreOp 0x52) (F, a :: v :: st) = some (upd F a (word v), st) := rfl
+
+theorem eq_run (cd : Bytes) (a N : Nat) (F : Nat → UInt8) (st : List Nat) :
+    prun cd (EvmDsl.eEq (EvmDsl.eMload (EvmDsl.pushNat a)) (EvmDsl.pushNat N)) (F, st) =
+      some (F, (if val F (a % 2 ^ 256) = N % 2 ^ 256 then 1 else 0) :: st) := by
+  simp only [EvmDsl.eEq, EvmDsl.binOp, EvmDsl.seqList, EvmDsl.eMload, EvmDsl.unOp, prun,
+    prun_pushNat, Option.bind_some]
+  rfl
+
+/-- `need x` continues when `x` pushes a nonzero word. -/
+theorem need_line (hR : HaltOk R) {x : EvmStmt} {F : Nat → UInt8} {v : Nat}
+    (hx : prun ctx.calldata x (F, []) = some (F, [v])) (hv : v ≠ 0) :
+    EvmHoare fns ctx rank hidden (Line w F []) (Line w F []) R (P3NativeOrdinary.need x) := by
+  refine hoare_seq (Tactics.hoare_weaken (fun _ h => h)
+    (fun _ h => branch_of_line (Ib := Line w F []) (Q := fun _ => False) (fun _ _ ht => ht)
+      (fun h0 => absurd h0 hv) h) (fun _ h => h) (prun_sound hR _ hx)) ?_
+  exact hoare_if hR (line_stable w F []) (Tactics.hoare_skip fun _ h => h) (fun _ h => h.elim)
+
+theorem rd_two_words (F : Nat → UInt8) (a b : Nat) :
+    rd (upd (upd F 3072 (word a)) 3104 (word b)) 3072 64 = word a ++ word b := by
+  rw [show (64 : Nat) = 32 + 32 from rfl, rd_split,
+    rd_upd_apart _ _ _ _ _ (by rw [word_length]; omega), rd_upd_word, rd_upd_word]
+
+theorem line_return {Q : Frame.State → Prop} {F : Nat → UInt8} {out : Bytes} (h : rd F 3072 64 = out) :
+    EvmHoare fns ctx rank 0 (Line w F [3072, 64]) Q (Returns out) (.halt .returnOp) := by
+  intro s hs
+  obtain ⟨x, y, rest, hl, hx, hy, hr⟩ := map_cons2 hs.2.2
+  have hrest : rest = [] := List.map_eq_nil_iff.mp hr
+  have := ViewCall.st_return (fns := fns) (ctx := ctx) (rank := rank) (w0 := w) (F := F) (Q := Q) x y []
+    (out := out) (by rw [hx, hy]; exact h) s ⟨hs.1, hs.2.1, by rw [hl, hrest]⟩
+  revert this
+  cases evalStmt fns ctx rank (.halt .returnOp) 0 s with
+  | cont t => exact id
+  | halt o =>
+    intro ho
+    match o, ho with
+    | .ok (.finished o t), ho => exact ho.1
+    | .ok (.reverted _ _), _ => trivial
+    | .ok (.halted _ _), _ => trivial
+
+theorem ms_run (cd : Bytes) (k a : Nat) (F : Nat → UInt8) (st : List Nat) :
+    prun cd (EvmDsl.mstore (EvmDsl.pushNat k) (EvmDsl.eMload (EvmDsl.pushNat a))) (F, st) =
+      some (upd F (k % 2 ^ 256) (word (val F (a % 2 ^ 256))), st) := by
+  simp only [EvmDsl.mstore, EvmDsl.eMload, EvmDsl.unOp, EvmDsl.seqList, prun, prun_pushNat,
+    Option.bind_some, pstep_mload, pstep_mstore]
+
+/-- `returnWords [ld a, ld b]` returns the two words at `a` and `b`. -/
+theorem return_two (F : Nat → UInt8) (a b : Nat) :
+    EvmHoare fns ctx rank 0 (Line w F []) (fun _ => False)
+      (Returns (word (val F (a % 2 ^ 256)) ++
+        word (val (upd F 3072 (word (val F (a % 2 ^ 256)))) (b % 2 ^ 256))))
+      (EvmDsl.returnWords [EvmDsl.eMload (EvmDsl.pushNat a), EvmDsl.eMload (EvmDsl.pushNat b)]) := by
+  have hR := returns_haltOk (word (val F (a % 2 ^ 256)) ++
+        word (val (upd F 3072 (word (val F (a % 2 ^ 256)))) (b % 2 ^ 256)))
+  show EvmHoare _ _ _ _ _ _ _
+    (.seq (EvmDsl.mstore (EvmDsl.pushNat 3072) (EvmDsl.eMload (EvmDsl.pushNat a)))
+      (.seq (EvmDsl.mstore (EvmDsl.pushNat 3104) (EvmDsl.eMload (EvmDsl.pushNat b)))
+        (.seq (EvmDsl.pushNat 64) (.seq (EvmDsl.pushNat 3072) (.halt .returnOp)))))
+  refine hoare_seq (prun_sound hR _ (ms_run ctx.calldata 3072 a F []))
+    (hoare_seq (prun_sound hR _ (ms_run ctx.calldata 3104 b _ []))
+      (hoare_seq (prun_sound hR _ (prun_pushNat ctx.calldata 64 _ []))
+        (hoare_seq (prun_sound hR _ (prun_pushNat ctx.calldata 3072 _ [_])) (line_return ?_))))
+  exact rd_two_words _ _ _
+
+end Tail
+
+section End
+variable (p : Program) (n0 : Nat) (inp : Nat → F) (T : Nat → UInt8)
+variable {fns : Array EvmFn} {ctx : CallContext} {rank : Nat} {w : World}
+
+theorem left_end (h : p.cut ≤ p.ops.size) : left p (p.ops.size - p.cut) = [] := by
+  simp only [left, show p.cut + (p.ops.size - p.cut) = p.ops.size by omega]
+  exact List.drop_eq_nil_of_le (by simp)
+
+/-- **The end of the program**: after every operation, the two position checks pass and the
+program returns the packed words of the constant and matrix registers. -/
+theorem tail_spec (wf : WF p n0) (hc : p.constant < n0 + p.ops.size) (hm : p.matrix < n0 + p.ops.size) :
+    EvmHoare fns ctx rank 0
+      (fun s => ∃ F, Line w F [] s ∧ Alt p n0 inp T false F (p.ops.size - p.cut)) (fun _ => False)
+      (Returns (word (rep (den n0 p.ops inp p.constant)) ++ word (rep (den n0 p.ops inp p.matrix))))
+      (.seq (P3NativeOrdinary.need
+          (EvmDsl.eEq (EvmDsl.eMload (EvmDsl.pushNat 0x400)) (EvmDsl.pushNat (tapeEnd p))))
+        (.seq (P3NativeOrdinary.need (EvmDsl.eEq (EvmDsl.eMload (EvmDsl.pushNat 0x420))
+            (EvmDsl.pushNat (P3NativeOrdinary.reg (n0 + p.ops.size)))))
+          (EvmDsl.returnWords [EvmDsl.eMload (EvmDsl.pushNat (P3NativeOrdinary.reg p.constant)),
+            EvmDsl.eMload (EvmDsl.pushNat (P3NativeOrdinary.reg p.matrix))]))) := by
+  intro s ⟨F, hs, ha⟩
+  obtain ⟨_, hroom, hcut, hsz⟩ := wf.bounds
+  have hend := tapeEnd_le p
+  have hl := left_end p hcut
+  have hf := ha.fin
+  rw [hl, runBytes_nil, List.length_nil, Nat.add_zero] at hf
+  have hd := ha.dst
+  rw [show n0 + p.cut + (p.ops.size - p.cut) = n0 + p.ops.size by omega] at hd
+  have hreg (r : Nat) (hr : r ≤ n0 + p.ops.size) : P3NativeOrdinary.reg r % 2 ^ 256 = regAt r := by
+    rw [regAt_eq, Nat.mod_eq_of_lt (by unfold regAt regBase; omega)]
+  have hR := returns_haltOk (word (rep (den n0 p.ops inp p.constant)) ++ word (rep (den n0 p.ops inp p.matrix)))
+  refine hoare_seq (need_line hR (eq_run ctx.calldata 0x400 (tapeEnd p) F []) ?_)
+    (hoare_seq (need_line hR (eq_run ctx.calldata 0x420 _ F []) ?_)
+      (Tactics.hoare_weaken (fun _ h => h) (fun _ h => h) (fun o h => ?_)
+        (return_two F (P3NativeOrdinary.reg p.constant) (P3NativeOrdinary.reg p.matrix)))) s hs
+  · rw [Nat.mod_eq_of_lt (by decide : (0x400 : Nat) < 2 ^ 256), hf, Nat.mod_eq_of_lt (by omega),
+      if_pos rfl]; decide
+  · rw [Nat.mod_eq_of_lt (by decide : (0x420 : Nat) < 2 ^ 256), hd, ← hreg _ (by omega), if_pos rfl]
+    decide
+  · have rge := regAt_ge p.matrix
+    rw [hreg _ (by omega), hreg _ (by omega), val_upd_apart _ _ (word_length _) (by omega),
+      ha.regs _ (by omega), ha.regs _ (by omega)] at h
+    exact h
+
+#assert_std_axioms tail_spec
+
+end End
+
+/-! ## From the inputs and the prefix to the return -/
+
+/-- The statements of a `seq` spine after the first `n`. -/
+def rest : Nat → EvmStmt → EvmStmt
+  | 0, s => s
+  | n + 1, .seq _ r => rest n r
+  | _ + 1, s => s
+
+section FromPub
+variable (p : Program) (n0 : Nat) (inp : Nat → F) (T : Nat → UInt8)
+variable {fns : Array EvmFn} {ctx : CallContext} {rank : Nat} {w : World}
+
+theorem rest8_eq (addr : Nat) (sb fb : Nat) : rest 8 (P3NativeOrdinary.progLayout addr (planOf n0 p) sb fb).main =
+    .seq (EvmDsl.mstore (EvmDsl.pushNat 0x400) (EvmDsl.pushNat (0x30000 + 4 * p.cut)))
+      (.seq (EvmDsl.mstore (EvmDsl.pushNat 0x420)
+          (EvmDsl.pushNat (P3NativeOrdinary.reg (n0 + 4 * p.cut / 4))))
+        (.seq (.whileNz (moreS (tapeEnd p)) (.seq (P3NativeOrdinary.run false)
+            (.seq (moreS (tapeEnd p)) (.ifNz (P3NativeOrdinary.run true) .skip))))
+          (.seq (P3NativeOrdinary.need
+              (EvmDsl.eEq (EvmDsl.eMload (EvmDsl.pushNat 0x400)) (EvmDsl.pushNat (tapeEnd p))))
+            (.seq (P3NativeOrdinary.need (EvmDsl.eEq (EvmDsl.eMload (EvmDsl.pushNat 0x420))
+                (EvmDsl.pushNat (P3NativeOrdinary.reg (n0 + p.ops.size)))))
+              (EvmDsl.returnWords [EvmDsl.eMload (EvmDsl.pushNat (P3NativeOrdinary.reg p.constant)),
+                EvmDsl.eMload (EvmDsl.pushNat (P3NativeOrdinary.reg p.matrix))]))))) := rfl
+
+theorem put_run (cd : Bytes) (k v : Nat) (G : Nat → UInt8) (st : List Nat) :
+    prun cd (EvmDsl.mstore (EvmDsl.pushNat k) (EvmDsl.pushNat v)) (G, st) =
+      some (upd G (k % 2 ^ 256) (word (v % 2 ^ 256)), st) := by
+  simp only [EvmDsl.mstore, EvmDsl.seqList, prun, prun_pushNat, Option.bind_some, pstep_mstore]
+
+/-- What the program holds when the tape's runs begin: the tape image `T` from `0x30000` on and
+every register below `n0 + p.cut` holding its `den` value. -/
+def Pub (F : Nat → UInt8) : Prop :=
+  Above T F ∧ ∀ r, r < n0 + p.cut → val F (regAt r) = rep (den n0 p.ops inp r)
+
+/-- **The runs and the return**: from `Pub`, with the tape image holding `encode p`, the rest of
+`progLayout` returns the packed words of `den` at the constant and matrix registers. -/
+theorem from_pub (wf : WF p n0) (hc : p.constant < n0 + p.ops.size) (hm : p.matrix < n0 + p.ops.size)
+    (htape : Holds T 0x30000 (bs (encode p))) (addr sb fb : Nat) :
+    EvmHoare P3Wide.fns ctx P3Wide.fns.size 0 (fun s => ∃ F, Line w F [] s ∧ Pub p n0 inp T F)
+      (fun _ => False)
+      (Returns (word (rep (den n0 p.ops inp p.constant)) ++ word (rep (den n0 p.ops inp p.matrix))))
+      (rest 8 (P3NativeOrdinary.progLayout addr (planOf n0 p) sb fb).main) := by
+  have hR := returns_haltOk (word (rep (den n0 p.ops inp p.constant)) ++ word (rep (den n0 p.ops inp p.matrix)))
+  have hE := returns_error (word (rep (den n0 p.ops inp p.constant)) ++ word (rep (den n0 p.ops inp p.matrix)))
+  obtain ⟨hpre, hroom, hcut, hsz⟩ := wf.bounds
+  rw [rest8_eq]
+  intro s ⟨F, hs, htF, hregs⟩
+  let F1 := upd F (0x400 % 2 ^ 256) (word ((0x30000 + 4 * p.cut) % 2 ^ 256))
+  let F2 := upd F1 (0x420 % 2 ^ 256) (word (P3NativeOrdinary.reg (n0 + 4 * p.cut / 4) % 2 ^ 256))
+  have hb := encode_bytes p
+  have ht := htape
+  rw [hb] at ht
+  obtain ⟨_, hrun⟩ := ht.append
+  have hpl : ((p.ops.toList.take p.cut).flatMap pins).length = 4 * p.cut := by
+    rw [flatMap_pins_length]; simp; omega
+  rw [hpl] at hrun
+  have hend : 0x30000 + (bs (encode p)).length = tapeEnd p := by rw [bs_length]; rfl
+  rw [hb, List.length_append, hpl] at hend
+  have alt0 : Alt p n0 inp T false F2 0 := by
+    have v400 : val F2 0x400 = 0x30000 + 4 * p.cut := by
+      show val (upd F1 _ _) _ = _
+      rw [val_upd_apart _ _ (word_length _) (by decide)]
+      show val (upd F _ _) _ = _
+      rw [val_word _ _ (Nat.mod_lt _ (by decide)), Nat.mod_eq_of_lt (by omega)]
+    have up (H : Nat → UInt8) (a1 : Nat) (v : Nat) (k : Nat) (hk : k < a1 ∨ a1 + 32 ≤ k) :
+        upd H a1 (word v) k = H k := upd_apart H a1 (word v) (by rw [word_length]; exact hk)
+    refine ⟨htF.step fun k hk => ?_, by omega, by rw [v400]; omega, ?_, ?_, ?_, fun r hr => ?_⟩
+    · have e4 : (0x400 : Nat) % 2 ^ 256 = 0x400 := by decide
+      have e42 : (0x420 : Nat) % 2 ^ 256 = 0x420 := by decide
+      show upd F1 _ _ k = F k
+      rw [up _ _ _ k (by rw [e42]; omega)]
+      show upd F _ _ k = F k
+      rw [up _ _ _ k (by rw [e4]; omega)]
+    · rw [v400]; simpa [left] using hrun
+    · rw [v400]; simp only [left, Nat.add_zero]; omega
+    · show val (upd F1 _ _) _ = _
+      rw [val_word _ _ (Nat.mod_lt _ (by decide)), Nat.mod_eq_of_lt (by unfold P3NativeOrdinary.reg P3NativeOrdinary.regs; omega),
+        regAt_eq]
+      congr 1; omega
+    · have := regAt_ge r
+      show val (upd F1 _ _) _ = _
+      rw [val_upd_apart _ _ (word_length _) (by omega)]
+      show val (upd F _ _) _ = _
+      rw [val_upd_apart _ _ (word_length _) (by omega)]
+      exact hregs r (by omega)
+  exact hoare_seq (prun_sound hR _ (put_run ctx.calldata 0x400 _ F []))
+    (hoare_seq (prun_sound hR _ (put_run ctx.calldata 0x420 _ F1 []))
+      (hoare_seq (Tactics.hoare_weaken (fun t ht => ⟨F2, 0, ht, alt0⟩) (fun _ h => h) (fun _ h => h)
+        (alt_loop p n0 inp T hR hE P3WideTimes.fns_zero (by decide) wf))
+        (tail_spec p n0 inp T wf hc hm))) s hs
+
+#assert_std_axioms from_pub
+
+end FromPub
 
 end Loop
 
