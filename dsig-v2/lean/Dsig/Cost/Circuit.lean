@@ -118,6 +118,63 @@ def hidingClass (target : Target) (bits bank : Nat) : Option Row :=
     r.target == target &&
       decide (bits + 64 * bank ≤ 64 * (Dsig.Cost.HidingPlan.dataWords ⟨⟨r, .merged, .full⟩, 16⟩))
 
+/-! ## A multiplier instance's fixed cost
+
+`intmul` (bus, 2026-12-17, protocol v3 at `dfb9b4c09`, `IntMulCo::hidden_shape` in
+`crates/dsig-slab/src/intmul.rs`): one `IntMulCo` instance over `2^n` rows of `G` row groups and
+`K` products sends `S` padded field elements and checks `P` products of hidden values, whatever
+the row count; each of its `S + 3 P` bank slots is 320 committed bits and 40 proof bytes, and each
+of the `LB` bits of the `b` operands is a public column of 40 bytes. -/
+
+/-- `⌈log2 x⌉`, at least one. -/
+def clog (x : Nat) : Nat := max 1 (Nat.log2 (stride x))
+
+/-- `B(n, D) = Σ_{l < max D} (3 (n + l) + 2 #{d ∈ D : d > l})`. -/
+def treeSends (n : Nat) (depths : List Nat) : Nat :=
+  ((List.range (depths.foldl max 0)).map fun l => 3 * (n + l) + 2 * (depths.filter (· > l)).length).sum
+
+/-- One multiplier instance: `n` row variables, `m` segment word variables, and per group the
+`b`-operand bits and result bits, per product the `a`-operand bits. -/
+structure MulInstance where
+  n : Nat
+  m : Nat
+  groups : List (Nat × Nat)
+  products : List Nat
+  deriving Repr
+
+namespace MulInstance
+
+def lb (i : MulInstance) : Nat := (i.groups.map (·.1)).sum
+def kbs (i : MulInstance) : List Nat := i.groups.map fun g => clog g.1
+def kcs (i : MulInstance) : List Nat := i.groups.map fun g => clog g.2
+def kas (i : MulInstance) : List Nat := i.products.map clog
+def mm (i : MulInstance) : Nat := clog (5 * i.lb)
+
+/-- Padded sends. -/
+def sends (i : MulInstance) : Nat :=
+  i.groups.length + treeSends i.n (i.kbs ++ i.kcs) + 1 + 3 * i.n + 2 * i.products.length
+    + treeSends i.n i.kas + 12 + 1 + 2 * i.m + 1 + 2 * i.mm + 1
+
+/-- Products of hidden values. -/
+def hiddenProducts (i : MulInstance) : Nat :=
+  i.kbs.sum + i.kcs.sum + i.kas.sum + i.products.length
+
+def bankSlots (i : MulInstance) : Nat := i.sends + 3 * i.hiddenProducts
+
+/-- Proof bytes of the instance: its bank slots and its public columns. -/
+def proofBytes (i : MulInstance) : Nat := 40 * (i.bankSlots + i.lb)
+
+/-- Committed bits beyond the rows' words: the bank slots and the mask segment. -/
+def committedBits (i : MulInstance) : Nat := 320 * i.bankSlots + 2 ^ (i.mm + 6)
+
+end MulInstance
+
+/-- A 64×64 instance (`MulShape::WORD`): one group of 64 `b` bits and 128 result bits. -/
+def mulWord (n m : Nat) : MulInstance := ⟨n, m, [(64, 128)], [64]⟩
+
+-- `intmul`: 20 products of hidden values for 64×64 (`6 + 6 + 7 + 1`).
+#guard (mulWord 10 12).hiddenProducts = 20
+
 /-! ## Against a measured lane
 
 `svmexec` (2026-12-17, 293619c36): 65,536 lanes of one lifted sBPF path, 180 words and 131 rows a
