@@ -134,7 +134,6 @@ registration and bind the per-session work separately.
 
 ```sh
 cargo run --locked --offline --profile test -j2 -p dark-pouw --example encrypted_projection_settlement -- /tmp/stream-public --batch
-python3 dreggference/scripts/inference_budget.py --warm /tmp/stream-public-warm.bin
 ```
 
 ## Rotate the key-switch calculation

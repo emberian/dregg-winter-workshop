@@ -83,30 +83,3 @@ Times sum browser proving for both legs in each individual capture.
 Log inverse rate 8 saved 2,673,493 gas over the first folded run while
 adding 10.34 seconds of proving. See the [settlement report](direct-p3-payment.md) for the scope of
 the fixed-challenge rank checks on folded proofs. Hiding and end-to-end soundness remain open.
-
-## Reproduction
-
-Run from the repository root. The generator reads the recorded measurements and requires no network.
-
-```sh
-mkdir -p output/pdf
-python3 -B dreggference/scripts/cost_floors.py --csv output/pdf/workshop-costs.csv --markdown output/pdf/workshop-costs.md
-python3 -B scripts/check-direct-p3-payment --archive
-python3 -B dreggference/scripts/test_cost_floors.py
-python3 -B dreggference/scripts/test_workshop_costs.py
-python3 -B dreggference/scripts/workshop_pdf.py
-```
-
-The PDF generator uses ReportLab. To refresh the counts, follow the existing [browser setup](joined-row.md) and [quote rehearsal](settlement-rfq.md) with warm artifacts. Keep fresh runs in separate files and check the receipts before replacing the snapshot.
-
-```sh
-export DSIG_THREADS=2 CARGO_BUILD_JOBS=2 LEAN_NUM_THREADS=2
-(cd dreggference/web && node scripts/evm-check.mjs --settle) > /tmp/send.log
-(cd dreggference/web && node scripts/evm-check.mjs --settle --standard128) > /tmp/standard.log
-(cd dreggference/web && node scripts/evm-check.mjs --rfq) > /tmp/quote.log
-python3 -B dreggference/scripts/measure_wire.py browser /tmp/browser.json /tmp/send.log /tmp/standard.log /tmp/quote.log
-python3 -B dreggference/scripts/measure_wire.py controls /tmp/controls.json
-python3 -B dreggference/scripts/cost_host.py --json /tmp/host.json
-```
-
-The wire snapshot is the union of the browser and control JSON objects. The arithmetic-only tapes use the original deterministic sender and the seed-1215 combined opening controls use the original code paths. No private data is required by the catalog.

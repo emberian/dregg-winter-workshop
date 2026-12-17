@@ -89,7 +89,6 @@ python3 -B "$driver" layers "${base[@]}" "${extras[@]}" | tee "$work/transfer.lo
 python3 -B "$driver" layers "${base[@]}" "${extras[@]}" --standard128
 python3 -B "$driver" stream "${base[@]}" "${extras[@]}" --rfq
 python3 -B dreggference/scripts/spend_price.py "$work/transfer.log"
-python3 -B dreggference/scripts/workshop_costs.py --json
 ```
 
 The library hash is the local example. Use the matching row-lab artifact on another build. Pass `--target 25000000`, `--target 8000000` or `--target 2000000` to spend_price.py to require **both** solo spends to pass individually. It rejects conditional-service logs and does not score an isolated stage or a pair average. None of those targets passes on the present receipts.

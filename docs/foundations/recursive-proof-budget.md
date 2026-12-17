@@ -311,7 +311,6 @@ cannot be added to obtain a transaction cost.
 ```sh
 export COHORT_FIXTURES="$(mktemp -d)"
 DSIG_THREADS=2 cargo test --offline -j2 -p dreggference-wire --lib --features evm-proof cohort:: -- --nocapture
-python3 dreggference/scripts/cohort_budget.py "$COHORT_FIXTURES"
 (cd dreggference/evm && forge test --offline --match-path test/CohortPrefix.t.sol -vv)
 ```
 
