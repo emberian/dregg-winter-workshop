@@ -386,6 +386,154 @@ theorem reduceRound_model (d : Nat) (hd : 0 < d) (hd64 : d < 2 ^ 64) (c : BinExt
       a * Sumcheck.prodExcept (d + 1) k fun j => node k - node j) 1 from rfl] at *
   grind
 
-#assert_std_axioms verifyQuadRounds_spec quadRounds_model eqEval_spec reduceRound_model
+theorem All₂.imp {α β : Type} {R R' : α → β → Prop} (h : ∀ a b, R a b → R' a b) {as : List α} {bs : List β}
+    (hr : All₂ R as bs) : All₂ R' as bs := by
+  induction hr with
+  | nil => exact .nil
+  | cons h1 _ ih => exact .cons (h _ _ h1) ih
+
+theorem All₂.snoc {α β : Type} {R : α → β → Prop} {as : List α} {bs : List β} {a : α} {b : β}
+    (hr : All₂ R as bs) (h1 : R a b) : All₂ R (as ++ [a]) (bs ++ [b]) := by
+  induction hr with
+  | nil => exact .cons h1 .nil
+  | cons h2 _ ih => exact .cons h2 ih
+
+theorem All₂.drop1 {α β : Type} {R : α → β → Prop} {as : List α} {bs : List β} (hr : All₂ R as bs) :
+    All₂ R (as.drop 1) (bs.drop 1) := by
+  cases hr with
+  | nil => exact .nil
+  | cons _ h => exact h
+
+theorem All₂.getD {α β : Type} {R : α → β → Prop} {as : List α} {bs : List β} (hr : All₂ R as bs) (a0 : α)
+    (b0 : β) : ∀ i, i < as.length → R (as.getD i a0) (bs.getD i b0) := by
+  induction hr with
+  | nil => intro i hi; exact absurd hi (Nat.not_lt_zero _)
+  | cons h1 _ ih =>
+    intro i hi
+    cases i with
+    | zero => exact h1
+    | succ i => exact ih i (Nat.lt_of_succ_lt_succ hi)
+
+/-- A term of a `lin`: its coefficient and the value its register holds. -/
+def TermRel (S : Streams) (s : St) (t : V × BinExt320) (p : BinExt320 × BinExt320) : Prop :=
+  t.2 = p.1 ∧ Holds S s t.1 p.2
+
+/-- `lin c ts` holds `c + Σ κ · x` over the terms' coefficients and values. -/
+theorem lin_terms {s : St} (h : TransparentVmSpec.Inv S s) (c : BinExt320) {ts : List (V × BinExt320)}
+    {ps : List (BinExt320 × BinExt320)} (hx : All₂ (TermRel S s) ts ps) :
+    Spec S s (TransparentVm.lin c ts) True (Val S s (ps.foldl (fun acc p => acc + p.1 * p.2) c)) := by
+  refine value_spec h ?_
+  show some (ts.foldl (fun acc t => acc + t.2 * (den S s).x t.1) c) = some _
+  congr 1
+  induction hx generalizing c with
+  | nil => rfl
+  | cons h1 _ ih => simp only [List.foldl_cons]; rw [h1.1, h1.2.2]; exact ih _
+
+/-- The inner loop of `reduceRound`: a running product over the registers `ds`. -/
+theorem rrInner (dv : Nat → BinExt320) (ds : List V) (body : Nat → V → VM (ForInStep V))
+    (hbody : ∀ (j : Nat) (acc : V) (a : BinExt320) (s : St), TransparentVmSpec.Inv S s →
+      Holds S s (ds.getD j 0) (dv j) → Holds S s acc a →
+      Spec S s (body j acc) True (fun r s' => ∃ acc', r = ForInStep.yield acc' ∧ Val S s (a * dv j) acc' s')) :
+    ∀ (L : List Nat) (acc : V) (a : BinExt320) (s : St), TransparentVmSpec.Inv S s →
+      (∀ j ∈ L, Holds S s (ds.getD j 0) (dv j)) → Holds S s acc a →
+      Spec S s (forIn L acc body) True (Val S s (L.foldl (fun a j => a * dv j) a))
+  | [], acc, a, s, hs, _, ha => by
+    rw [List.forIn_nil]; exact Spec.pure hs acc ⟨ha, rfl, rfl⟩
+  | j :: L, acc, a, s, hs, hds, ha => by
+    rw [List.forIn_cons]
+    refine Spec.bindT (hbody j acc a s hs (hds j (List.mem_cons_self ..)) ha) ?_
+    rintro r s1 hE ⟨acc', rfl, hacc, hcur, hep⟩
+    refine (rrInner dv ds body hbody L acc' _ s1 hE.inv
+      (fun k hk => (hds k (List.mem_cons_of_mem _ hk)).mono hE) hacc).conseq Iff.rfl ?_
+    intro r' s2 _ ⟨hv, hc2, he2⟩
+    exact ⟨hv, hc2.trans hcur, he2.trans hep⟩
+
+/-- The outer loop of `reduceRound`: one term per node. `F` is what the body
+needs of the state; it must survive extensions. -/
+theorem rrOuter (n : Nat) (w num : Nat → BinExt320) (F : St → Prop)
+    (hF : ∀ (s s' : St) (c : Prop), Ext S s s' c → F s → F s')
+    (body : Nat → List (V × BinExt320) → VM (ForInStep (List (V × BinExt320))))
+    (hbody : ∀ (i : Nat) (terms : List (V × BinExt320)) (s : St), i < n → TransparentVmSpec.Inv S s → F s →
+      Spec S s (body i terms) True
+        (fun r s' => ∃ acc, r = ForInStep.yield (terms ++ [(acc, w i)]) ∧ Holds S s' acc (num i) ∧ Same s s')) :
+    ∀ (L : List Nat) (terms : List (V × BinExt320)) (ps : List (BinExt320 × BinExt320)) (s : St),
+      TransparentVmSpec.Inv S s → F s → (∀ i ∈ L, i < n) → All₂ (TermRel S s) terms ps →
+      Spec S s (forIn L terms body) True
+        (fun terms' s' => All₂ (TermRel S s') terms' (ps ++ L.map fun i => (w i, num i)) ∧ Same s s')
+  | [], terms, ps, s, hs, _, _, ht => by
+    rw [List.forIn_nil]
+    exact Spec.pure hs terms ⟨by rw [List.map_nil, List.append_nil]; exact ht, rfl, rfl⟩
+  | i :: L, terms, ps, s, hs, hf, hL, ht => by
+    rw [List.forIn_cons]
+    refine Spec.bindT (hbody i terms s (hL i (List.mem_cons_self ..)) hs hf) ?_
+    rintro r s1 hE ⟨acc, rfl, hacc, hcur, hep⟩
+    have ht1 : All₂ (TermRel S s1) (terms ++ [(acc, w i)]) (ps ++ [(w i, num i)]) :=
+      (ht.imp fun _ _ hr => ⟨hr.1, hr.2.mono hE⟩).snoc ⟨rfl, hacc⟩
+    refine (rrOuter n w num F hF body hbody L _ _ s1 hE.inv (hF _ _ _ hE hf)
+      (fun k hk => hL k (List.mem_cons_of_mem _ hk)) ht1).conseq Iff.rfl ?_
+    intro r' s2 _ ⟨hv, hc2, he2⟩
+    refine ⟨?_, hc2.trans hcur, he2.trans hep⟩
+    rw [List.append_assoc] at hv; exact hv
+
+/-- **`reduceRound`**: on a claim register holding `c`, message registers
+holding `ms` (`d ≥ 1` of them) and a challenge register holding `r`, it checks
+nothing and returns a register holding `rrVal d c ms r`, which is
+`Sumcheck.reduceRound` (`reduceRound_model`). -/
+theorem reduceRound_spec {s : St} (h : TransparentVmSpec.Inv S s) (d : Nat) {claim r : V} {msg : List V}
+    {c xr : BinExt320} {ms : List BinExt320} (hc : Holds S s claim c) (hmsg : HoldsL S s msg ms)
+    (hlen : msg.length = d) (hd : 0 < d) (hr : Holds S s r xr) :
+    Spec S s (TransparentVm.reduceRound d claim msg r) True (Val S s (rrVal d c ms xr)) := by
+  unfold TransparentVm.reduceRound
+  have hm0 : Holds S s (msg.getD 0 0) (ms.getD 0 0) := All₂.getD hmsg 0 0 0 (by omega)
+  refine Spec.bindT (add_spec h hc hm0) ?_
+  rintro p1 s1 hE1 ⟨hp1, hc1, he1⟩
+  have hys1 : HoldsL S s1 ([msg.getD 0 0, p1] ++ msg.drop 1) (rrYs c ms) :=
+    .cons (hm0.mono hE1) (.cons hp1 (HoldsL.mono hE1 hmsg).drop1)
+  have hylen : ([msg.getD 0 0, p1] ++ msg.drop 1).length = d + 1 := by
+    simp only [List.length_append, List.length_cons, List.length_nil, List.length_drop, hlen]; omega
+  refine Spec.bindT ((Spec.mapM _ (List.range (d + 1)) (fun j g s' => Holds S s' g (node j + 1 * xr))
+    (fun _ s' => Same s1 s' ∧ Holds S s' r xr) (fun _ => True) (fun i g s s' c hE hg => hg.mono hE) ?dstep
+    s1 hE1.inv ⟨⟨rfl, rfl⟩, hr.mono hE1⟩).conseq (by simp) fun _ _ _ hq => hq) ?rest
+  case dstep =>
+    rintro j hj s2 h2 ⟨⟨hc2, he2⟩, hr2⟩
+    rw [List.getElem_range]
+    refine (lin_spec' h2 (node j) (.cons hr2 .nil)).conseq Iff.rfl ?_
+    rintro g s3 hE3 ⟨hg, hc3, he3⟩
+    exact ⟨hg, ⟨hc3.trans hc2, he3.trans he2⟩, hr2.mono hE3⟩
+  case rest =>
+    rintro ds s2 hE2 ⟨hdlen, hds, ⟨hc2, he2⟩, -⟩
+    rw [List.length_range] at hdlen
+    have hds2 : ∀ j, j < d + 1 → Holds S s2 (ds.getD j 0) (node j + 1 * xr) := by
+      intro j hj
+      have hj' : j < ds.length := by omega
+      rw [List.getD_eq_getElem?_getD, List.getElem?_eq_getElem hj']
+      exact hds j hj'
+    refine Spec.bindT (rrOuter (d + 1) (fun i => (cachedWeights d).getD i 0) (rrNum d (rrYs c ms) xr)
+      (fun s' => HoldsL S s' ([msg.getD 0 0, p1] ++ msg.drop 1) (rrYs c ms) ∧
+        ∀ j, j < d + 1 → Holds S s' (ds.getD j 0) (node j + 1 * xr))
+      (fun _ _ _ hE hf => ⟨HoldsL.mono hE hf.1, fun j hj => (hf.2 j hj).mono hE⟩) _ ?obody
+      (List.range (d + 1)) [] [] s2 hE2.inv ⟨HoldsL.mono hE2 hys1, hds2⟩
+      (fun i hi => List.mem_range.mp hi) .nil) ?fin
+    case obody =>
+      intro i terms s3 hi h3 ⟨hys3, hds3⟩
+      dsimp only
+      refine Spec.bindT (rrInner (fun j => node j + 1 * xr) ds _ ?ibody
+        ((List.range (d + 1)).filter (· != i)) _ _ s3 h3
+        (fun j hj => hds3 j (List.mem_range.mp (List.mem_filter.mp hj).1))
+        (All₂.getD hys3 0 0 i (by omega))) ?_
+      case ibody =>
+        intro j acc a s4 h4 hdj ha
+        refine Spec.bindT (mul_spec h4 ha hdj) ?_
+        rintro m s5 hE5 hm
+        exact Spec.pure hE5.inv _ ⟨m, rfl, hm⟩
+      rintro acc s6 hE6 ⟨hacc, hc6, he6⟩
+      exact Spec.pure hE6.inv _ ⟨acc, rfl, hacc, hc6, he6⟩
+    case fin =>
+      rintro terms s7 hE7 ⟨hterms, hc7, he7⟩
+      refine (lin_terms hE7.inv 0 hterms).conseq Iff.rfl ?_
+      rintro v s8 _ ⟨hv, hc8, he8⟩
+      exact ⟨hv, by rw [hc8, hc7, hc2, hc1], by rw [he8, he7, he2, he1]⟩
+
+#assert_std_axioms verifyQuadRounds_spec quadRounds_model eqEval_spec reduceRound_model reduceRound_spec
 
 end PanZk.Zkvm.TransparentVmSumcheck
