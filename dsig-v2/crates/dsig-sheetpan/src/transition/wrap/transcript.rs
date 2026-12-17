@@ -129,13 +129,12 @@ fn root(bytes: &[u8; 48]) -> [u64; 6] {
     core::array::from_fn(|i| u64::from_le_bytes(bytes[i * 8..i * 8 + 8].try_into().unwrap()))
 }
 
-// Whether `params` is one of the compact schedules, whose transcript is
-// bounded by the rows below the opening hashes.
-fn compact(params: &BinPcsParams) -> Result<bool, String> {
+// The schedules a cycle key opens under (`compact_params`). Their
+// transcripts are bounded by the rows below the opening hashes.
+fn registered(params: &BinPcsParams) -> Result<(), String> {
     match (params.word_vars, params.total_folds(), params.final_vars) {
-        (23, 11, 12) | (23, 14, 9) => Ok(false),
-        (21, 12, 9) if params.fold_schedule == [6, 3, 3] => Ok(true),
-        (22, 13, 9) if params.fold_schedule == [6, 4, 3] => Ok(true),
+        (21, 12, 9) if params.fold_schedule == [6, 3, 3] => Ok(()),
+        (22, 13, 9) if params.fold_schedule == [6, 4, 3] => Ok(()),
         _ => Err("unsupported verifier schedule".into()),
     }
 }
@@ -154,9 +153,9 @@ fn begin(
     params: &BinPcsParams,
 ) -> Result<([u64; 25], usize, usize), String> {
     let (state, prior) = recorder.checkpoint();
-    // The compact tree uses fewer rows, so its prefix may run past
-    // INSTANCES. Bound the complete tape below instead.
-    if prior == 0 || (!compact(params)? && prior > INSTANCES) {
+    // The prefix may run past INSTANCES: `seal` bounds the complete tape.
+    registered(params)?;
+    if prior == 0 {
         return Err("invalid verifier prefix length".into());
     }
     let Segs { keccak, tape, data } = segs;
@@ -529,14 +528,9 @@ pub(in crate::transition) fn seal(
     if total > layout.word_range(keccak).len() / 64 {
         return Err("PCS transcript call overflow".into());
     }
-    if compact(params)? || params.total_folds() == 14 {
-        let limit = super::rows(layout, keccak, params)?.base;
-        if total > limit {
-            return Err("projected transcript exceeds reserved rows".into());
-        }
-    } else {
-        crate::gadgets::wrap_fiber::auth::check_space(total, params.queries)
-            .map_err(|_| "insufficient Keccak rows for opening authentication")?;
+    registered(params)?;
+    if total > super::rows(layout, keccak, params)?.base {
+        return Err("projected transcript exceeds reserved rows".into());
     }
     let auth_start = crate::transition::prefix::tape::compile_recorded(
         layout, keccak, rec, dst, words, spec,
