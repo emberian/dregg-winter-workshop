@@ -247,8 +247,12 @@ fn spl_transfer_cycle() {
     let t = Instant::now();
     let accepted = batch.verify(count(1), &receipt).unwrap();
     let batch_verified = t.elapsed();
+    // A repeated program keeps the statement's shape: the final state, the
+    // words the last application publishes, and the digest extended once per
+    // application, so the one receipt binds all eight transfers.
     assert_eq!(&accepted.state, &steps[7].1);
-    assert_eq!(accepted.public.len(), PUBLIC * steps.len());
+    assert_eq!(accepted.public, steps[7].0);
+    assert_eq!(accepted.digest, expected[8].1);
 
     eprintln!(
         "anchor {anchored:?}; per transfer step {:?} to {:?}; mean verification {verified:?}; receipts {:?}; eight transfers in one step {batched:?}, verified in {batch_verified:?}, {} bytes; total {:?}",
