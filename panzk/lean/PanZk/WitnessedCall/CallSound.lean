@@ -323,6 +323,12 @@ theorem callBook_regions : ∀ src ∈ callBook.srcs, RegionSatisfiesContract ca
       realSponge src h
 
 
+/-- **The call book passes the anchor gate at `call_root`**, decided over its regions' facts
+(`SemBookFacts.checkBookAnchors_eq_facts`), which read the operations and compile no region. -/
+theorem callBook_anchors : checkBookAnchors callBook ridCall = true := by
+  rw [PanZk.Zkvm.SemBookFacts.checkBookAnchors_eq_facts]
+  decide +kernel
+
 /-- **Soundness of the call book.** On any heap, every run of the entry `call_root` with nothing
 carried that ends with status `0`, over the relation `trace_sound_real` exports, satisfies `callC`:
 the two automata's tables are in the arena (`Tables`) and `CallFacts` holds of the call advice and
@@ -335,15 +341,14 @@ committed text's words.
 
 Who discharges the hypotheses: `hsem` (with `realSponge`) is what `SemVmLinkChecks.trace_sound_real`
 gives an accepted trace of `callBook` (`prove_sembook_sound`'s premise); `hentry`, `hcarry` are the
-statement's entry region and the root call's empty carry, read off the public statement; `hanch`
-is `checkBookAnchors callBook 5`, which `emitCallBook` evaluates before it writes the book (with
-`row0Once`), and which `SemBookFacts.anchors_of_facts` is to decide as a theorem. -/
-theorem callBook_sound (hanch : checkBookAnchors callBook ridCall = true) (mem : Heap) (rec : SRec)
+statement's entry region and the root call's empty carry, read off the public statement. The anchor
+gate is the theorem `callBook_anchors`. -/
+theorem callBook_sound (mem : Heap) (rec : SRec)
     (hsem : BookSem callBook mem realSponge rec) (hentry : rec.region = BitVec.ofNat 64 ridCall)
     (hcarry : rec.carry = []) (hok : rec.status = 0#64) :
     callC mem rec.arg0 rec.arg1 [] rec.ret := by
-  have h := prove_sembook_sound callBook ridCall hanch realSponge callContracts callBook_regions mem rec
-    hsem hentry hok
+  have h := prove_sembook_sound callBook ridCall callBook_anchors realSponge callContracts callBook_regions
+    mem rec hsem hentry hok
   rw [hcarry] at h
   exact h
 
