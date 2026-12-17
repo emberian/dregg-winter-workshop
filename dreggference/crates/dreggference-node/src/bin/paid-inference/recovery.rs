@@ -13,21 +13,19 @@ use dsig_solana_wire::pcs::SolanaSecurityTier;
 use panzk_passkey::prf_custody::FaceIdPrfCustody;
 use panzk_passkey_wasm::pool5::{Pool5WalletDescriptor, POOL5_DESCRIPTOR_LEN};
 
-impl Request {
-    fn recover_worker(&self, terms: Terms, path: &Path) -> Result<WorkerMeter> {
-        WorkerMeter::open(
-            self.scope.0,
-            self.commitment.0,
-            self.asset.0,
-            terms.payee_owner_root,
-            terms.unit_price,
-            terms,
-            &self.channel_secret.0,
-            self.channel_salt.0,
-            WorkerJournal::Resume(path),
-        )
-        .map_err(|_| "worker journal unavailable, damaged or already open".into())
-    }
+fn recover_worker(r: &Request, terms: Terms, path: &Path) -> Result<WorkerMeter> {
+    WorkerMeter::open(
+        r.scope.0,
+        r.commitment.0,
+        r.asset.0,
+        terms.payee_owner_root,
+        terms.unit_price,
+        terms,
+        &r.channel_secret.0,
+        r.channel_salt.0,
+        WorkerJournal::Resume(path),
+    )
+    .map_err(|_| "worker journal unavailable, damaged or already open".into())
 }
 
 #[derive(Deserialize)]
@@ -205,7 +203,7 @@ pub(super) fn prepare(path: &Path, collect: bool) -> Result<()> {
     let worker = w
         .worker_journal
         .as_ref()
-        .map(|p| r.recover_worker(terms, p))
+        .map(|p| recover_worker(&r, terms, p))
         .transpose()?;
     let package = if collect {
         let frame = if let Some(worker) = &worker {
@@ -334,7 +332,7 @@ pub(super) fn reconcile(p: &Purchase, tick: Option<u32>) -> Result<()> {
         .as_slice()
         .try_into()
         .map_err(|_| "invalid retained execution plan")?;
-    let mut worker = r.recover_worker(terms, &dir.join("worker.journal"))?;
+    let mut worker = recover_worker(&r, terms, &dir.join("worker.journal"))?;
     let history = InferenceMeter::issued_history(
         &dir.join("client.journal"),
         p.scope.0,

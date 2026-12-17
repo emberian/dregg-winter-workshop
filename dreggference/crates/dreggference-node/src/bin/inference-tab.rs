@@ -9,12 +9,14 @@ mod helius;
 mod inspect;
 #[path = "inference-tab/recovery.rs"]
 mod recovery;
-#[path = "paid-inference/wallet.rs"]
-mod wallet;
 
 use dreggference_node::{
     chain::{payword::Route, ChainClient, RpcChainClient},
-    inference_funding::{Deployment, FundingObserver, FundingPool},
+    inference_funding::{
+        deposit::check_cluster,
+        wallet::{hex, private_bytes, private_json, save, Grant, Hex, Opening, Word},
+        Deployment, FundingObserver, FundingPool,
+    },
     paid_service::SettlementPackage,
 };
 use dreggference_sdk::{
@@ -36,7 +38,8 @@ use std::{
     io::{self, IsTerminal, Write},
     path::Path,
 };
-use wallet::{hex, private_bytes, private_json, Hex, Opening, Request, Word};
+#[cfg(test)]
+use dreggference_node::inference_funding::wallet::{RefundContact, Request};
 use zeroize::Zeroizing;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -156,31 +159,6 @@ impl Config {
     }
 }
 
-/// The RPC must serve the cluster whose genesis the pool's scope binds.
-fn check_cluster(pool: &FundingPool, rpc: &mut RpcChainClient) -> Result<()> {
-    let genesis: Address = rpc
-        .verify_not_mainnet()?
-        .parse()
-        .map_err(|_| "unreadable genesis hash")?;
-    pool.check_genesis(genesis.as_array())
-        .map_err(|_| "RPC serves another cluster than the deployment")?;
-    Ok(())
-}
-
-fn save(dir: &Path, name: &str, bytes: &[u8], replace: bool) -> Result<()> {
-    let mut file = tempfile::NamedTempFile::new_in(dir)?;
-    file.write_all(bytes)?;
-    file.as_file().sync_all()?;
-    let target = dir.join(name);
-    if replace {
-        file.persist(target)?;
-    } else {
-        file.persist_noclobber(target)?;
-    }
-    File::open(dir)?.sync_all()?;
-    Ok(())
-}
-
 fn read32(dir: &Path, name: &str) -> Result<Zeroizing<[u8; 32]>> {
     let raw = private_bytes(&dir.join(name))?;
     let value = Zeroizing::new(<[u8; 32]>::try_from(raw.as_slice())?);
@@ -203,131 +181,19 @@ fn owner(dir: &Path) -> Result<(FaceIdPrfCustody, WalletPublicDescriptor)> {
     Ok((key, desc))
 }
 
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct RefundContact {
-    pk_prf: Word,
-    dir_id: Word,
-    ek_1024: Hex<1568>,
-}
-
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct Grant {
-    request: Request,
-    opening: Opening,
-    buyer: RefundContact,
-}
-
-impl Grant {
-    fn check(
-        &self,
-        pool: &FundingPool,
-        worker: [u8; 32],
-        max_ticks: u64,
-    ) -> Result<(Terms, WalletPublicDescriptor)> {
-        let r = &self.request;
-        let o = &self.opening;
-        let terms = r.terms(o.commitment)?;
-        if o.version != 1
-            || o.index >= 1 << 24
-            || r.program.0 != pool.program.to_bytes()
-            || r.pool_id.0 != pool.pool_id
-            || r.verifier.0 != pool.verifier.to_bytes()
-            || r.scope.0 != pool.scope
-            || r.asset.0 != pool.asset
-            || terms.payee_owner_root != worker
-            || !valid_ticks(terms.max_ticks)
-            || terms.max_ticks > max_ticks
-            || terms.unit_price != PRICE
-            || terms.payer_refund_owner_root == worker
-        {
-            return Err("lease differs from local worker, price or pool".into());
-        }
-        let buyer = WalletPublicDescriptor {
-            pk_prf: self.buyer.pk_prf.0,
-            guardian_policy_root: [0; 32],
-            owner_root: terms.payer_refund_owner_root,
-            dir_id: self.buyer.dir_id.0,
-            ek_1024: self.buyer.ek_1024.0,
-        };
-        buyer
-            .verify()
-            .map_err(|_| "invalid buyer delivery descriptor")?;
-        Ok((terms, buyer))
+/// The grant of a lease this wallet serves or buys: the library's checks at
+/// this service's price and lease sizes.
+fn check_grant(
+    grant: &Grant,
+    pool: &FundingPool,
+    worker: [u8; 32],
+    max_ticks: u64,
+) -> Result<(Terms, WalletPublicDescriptor)> {
+    let (terms, buyer) = grant.check_lease(pool, worker, PRICE, max_ticks)?;
+    if !valid_ticks(terms.max_ticks) {
+        return Err("lease differs from local worker, price or pool".into());
     }
-
-    fn path(&self) -> [QuadStep; POOL5_QUAD_DEPTH] {
-        let o = &self.opening;
-        std::array::from_fn(|i| QuadStep {
-            position: ((o.index >> (2 * i)) & 3) as u8,
-            siblings: o.siblings[i].map(|w| w.0),
-        })
-    }
-
-    fn observe(
-        &self,
-        pool: &FundingPool,
-        rpc: &mut RpcChainClient,
-        terms: Terms,
-        floor: u64,
-    ) -> Result<u64> {
-        Ok(pool
-            .admit(
-                rpc,
-                floor,
-                self.opening.index,
-                terms,
-                self.request.channel_secret.0,
-                self.request.channel_salt.0,
-                &self.path(),
-            )?
-            .1)
-    }
-
-    // The service maximum and the amount authorized for this specific
-    // purchase can differ. The prefix always comes from the committed terms.
-    fn buyer_prefix(
-        &self,
-        seed: &[u8; 32],
-        pool: &FundingPool,
-        terms: Terms,
-        slot: u64,
-        out: &mut impl Write,
-    ) -> Result<()> {
-        let opened = Terms::open_registered(
-            seed,
-            terms.max_ticks,
-            terms.unit_price,
-            terms.expiry_slot,
-            terms.payee_owner_root,
-            terms.payer_refund_owner_root,
-        )
-        .map_err(|_| "invalid payer seed")?;
-        if opened != terms || terms != self.request.terms(self.opening.commitment)? {
-            return Err("payer seed or funded terms mismatch".into());
-        }
-        for w in [
-            seed,
-            &pool.scope,
-            &self.opening.commitment.0,
-            &terms.payee_owner_root,
-            &terms.payer_refund_owner_root,
-            &terms.pay_root,
-        ] {
-            out.write_all(w)?;
-        }
-        for n in [terms.max_ticks, terms.unit_price, terms.expiry_slot, slot] {
-            out.write_all(&n.to_le_bytes())?;
-        }
-        Ok(())
-    }
-
-    fn credit(&self, dir: &Path, tick: u8) -> Result<()> {
-        let mut credit = self.opening.commitment.0.to_vec();
-        credit.push(tick);
-        save(dir, "credit", &credit, true)
-    }
+    Ok((terms, buyer))
 }
 
 fn tick(terms: Terms, scope: [u8; 32], frame: &[u8]) -> Result<u8> {
@@ -477,7 +343,7 @@ fn run(args: &[String]) -> Result<()> {
                 cfg.sponsor_key = Some(word(key)?);
             }
             cfg.pool(&deployment)?;
-            return save(dir, "deployment.json", &serde_json::to_vec(&cfg)?, false);
+            return Ok(save(dir, "deployment.json", &serde_json::to_vec(&cfg)?, false)?);
         }
         ("fund", [payer, _, limit, _, tail @ ..])
             if payer == "--devnet-payer"
@@ -508,7 +374,7 @@ fn run(args: &[String]) -> Result<()> {
         return Err("wrong wallet for this role".into());
     }
     if cmd == "check" {
-        return deposit::check(&pool, deployment.vk, &mut rpc);
+        return Ok(deposit::check(&pool, deployment.vk, &mut rpc)?);
     }
     if cmd == "fund" {
         return deposit::fund(
@@ -535,7 +401,7 @@ fn run(args: &[String]) -> Result<()> {
         return Err("oversized grant".into());
     }
     let mut grant: Grant = serde_json::from_slice(&bytes).map_err(|_| "bad grant")?;
-    let (terms, buyer) = grant.check(&pool, worker, cfg.max_ticks)?;
+    let (terms, buyer) = check_grant(&grant, &pool, worker, cfg.max_ticks)?;
     if !is_worker && me != buyer {
         return Err("different buyer wallet".into());
     }
