@@ -4,10 +4,10 @@
 use crate::bshout::BinExtShoutProof;
 use crate::fft_gkr::{Radix4FftGkrProof, Radix4FftLayerProof};
 use crate::gadgets::{
-    SumcheckHighDegLayout, emit_sumcheck_deg2_rows, emit_sumcheck_deg3_rows,
-    emit_sumcheck_deg4_monomial_rows, fill_sumcheck_deg2, fill_sumcheck_deg3,
+    SumcheckHighDegLayout, emit_sumcheck_deg3_rows, fill_sumcheck_deg2, fill_sumcheck_deg3,
     fill_sumcheck_deg4_monomial,
 };
+use crate::lean_piece::{deg2_chain, deg4_chain};
 use crate::structured::{RowBinExtLin as L, RowBinExtRegion as Region, RowBinExtTerm as T};
 use crate::transcript_tape::{SqueezeDstSpan, TranscriptRecorder};
 use crate::unified::{UnifiedStepProof, UnifiedStepSpec};
@@ -492,7 +492,7 @@ fn record_core(
             )
         };
         equal(&mut reg, K, s.bs_read);
-        emit_sumcheck_deg2_rows(&mut reg, K, b.log_k);
+        deg2_chain(&mut reg, K, b.log_k)?;
         let r = wr.values(&s.bs_r_k);
         fill_sumcheck_deg2(wr.words, K, bs.read, &bs.k_rounds, &r);
         [s.bs_t_val, s.bs_e_val] = wr.message(&[bs.t_val, bs.e_val]);
@@ -534,7 +534,7 @@ fn record_core(
         let slots = wr.rounds(start, &layer.rounds);
         let r = wr.values(&slots);
         s.fft_rho.push(slots);
-        emit_sumcheck_deg4_monomial_rows(&mut reg, start, count, scratch);
+        deg4_chain(&mut reg, start, count, scratch)?;
         fill_sumcheck_deg4_monomial(wr.words, start, scratch, v, &layer.rounds, &r);
         s.fft_finals.push(wr.message(&layer.finals));
         let betas = [wr.scalar(), wr.scalar()];
@@ -596,7 +596,7 @@ fn record_core(
     if wr.next > 6000 {
         return Err("unified slots overflow".into());
     }
-    emit_sumcheck_deg2_rows(&mut reg, INNER, dim);
+    deg2_chain(&mut reg, INNER, dim)?;
     // The caller replaces this zero by the independently assembled target.
     // Challenges, messages and verification equations do not depend on it.
     fill_sumcheck_deg2(wr.words, INNER, E::ZERO, &proof.inner, &point);

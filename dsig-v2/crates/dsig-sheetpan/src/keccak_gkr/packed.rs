@@ -5,7 +5,7 @@
 use super::{KECCAK_GKR_LAYERS as N, KECCAK_RC_BITS, KeccakGkrLayout as K, KeccakLayerWitness, V};
 use crate::circuit_layout::STEP_KECCAK_LOG_INSTANCES;
 use crate::gadgets::{
-    emit_sumcheck_deg2_rows, emit_sumcheck_deg3_monomial_rows, emit_sumcheck_gruen_rows,
+    emit_sumcheck_deg3_monomial_rows, emit_sumcheck_gruen_rows,
     fill_sumcheck_deg2, fill_sumcheck_deg3_monomial, fill_sumcheck_deg3_monomial_boundary,
     fill_sumcheck_gruen, fill_sumcheck_gruen_boundary,
 };
@@ -290,7 +290,9 @@ impl Schedule {
                 start = end;
             }
         }
-        emit_sumcheck_deg2_rows(&mut chains, self.input(), INPUT);
+        // The template is compiled in and its three parameters fit in u64.
+        crate::lean_piece::deg2_chain(&mut chains, self.input(), INPUT)
+            .expect("Dsig.Sheetpan.Chain.deg2 at a fixed Keccak input chain");
         vec![a, b, chains]
     }
 

@@ -309,7 +309,6 @@ fn lifted_tuple_priors_and_ragged_finals() {
 
 #[cfg(test)]
 fn check_lifted_priors(tuple: bool) {
-    use crate::gadgets::emit_sumcheck_deg2_rows;
     use crate::structured::{StructWordRegion, quad_next_claim};
     use crate::transition::join::wrap::opening::empty;
     use dsig_binfield::BinTranscript;
@@ -449,7 +448,7 @@ fn check_lifted_priors(tuple: bool) {
         table_val: E::ONE,
     };
     let mut chain = Region::new(main, standard_unified::SEGMENT_VARS - 12, 3);
-    emit_sumcheck_deg2_rows(&mut chain, inner, dim);
+    crate::lean_piece::deg2_chain(&mut chain, inner, dim).unwrap();
     spec.binext_regions.push(chain);
     // Reference decomposition: remove the alpha-weighted prior claims.
     let mut rest = [target, weight];

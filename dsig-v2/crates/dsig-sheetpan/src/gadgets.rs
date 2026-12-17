@@ -68,24 +68,6 @@ pub fn subspace_g0_invs(d: usize, max_steps: usize) -> Vec<GF2_64> {
 // 1. SumcheckChainGadget (deg-2, Gruen, deg-3)
 // ------------------------------------------------------------------------------------------------
 
-/// Emit 2 `RowBinExtRow`s enforcing `count` chained degree-2 `[c0, c2]` sumcheck rounds.
-///
-/// Lane `l` holds: `0: claim, 1: c0, 2: c2, 3: r, 4: t = r * c2` (`slots 5, 6, 7` remain free!).
-/// Writes `next_claim` into `Shift(+1)` `slot 0`.
-pub fn emit_sumcheck_deg2_rows(reg: &mut RowBinExtRegion, start: usize, count: usize) {
-    if count == 0 {
-        return;
-    }
-    reg.push_mul(start, count, RowBinExtLin::same(3), RowBinExtLin::same(2), RowBinExtLin::same(4));
-    reg.push_mul(
-        start,
-        count,
-        RowBinExtLin::same(3),
-        RowBinExtLin::same(0).with_term(RowBinExtTerm::same(2)).with_term(RowBinExtTerm::same(4)),
-        RowBinExtLin::same(1).with_term(RowBinExtTerm::shifted(0, 0, 1)),
-    );
-}
-
 /// Fill `count` chained degree-2 `[c0, c2]` rounds starting at `start`, returning `f_final`.
 pub fn fill_sumcheck_deg2(
     seg_words: &mut [u64],
@@ -411,59 +393,6 @@ pub fn fill_sumcheck_deg3_boundary(seg_words: &mut [u64], lane: usize, final_cla
     for s in 2..8 {
         RowBinExtRegion::write_slot(seg_words, 3, lane, s, BinExt::ZERO);
     }
-}
-
-/// Emit 4 `RowBinExtRow`s enforcing `count` chained degree-4 monomial Horner `[c0, c2, c3, c4]` rounds.
-///
-/// Lane `start + k` holds: `0: claim, 1: c0, 2: c2, 3: c3, 4: c4, 5: r, 6: t1, 7: t2`, while
-/// `t3` lives in `slot 7` of `t3_slot7_base + k` (reusing free `slot 7` of Deg-2 lanes!).
-/// Writes `next_claim` into `Shift(+1)` `slot 0`.
-pub fn emit_sumcheck_deg4_monomial_rows(
-    reg: &mut RowBinExtRegion,
-    start: usize,
-    count: usize,
-    t3_slot7_base: usize,
-) {
-    if count == 0 {
-        return;
-    }
-    let delta = t3_slot7_base as i32 - start as i32;
-    // 1. `t1 = c4 * r ^ c3`
-    reg.push_mul(
-        start,
-        count,
-        RowBinExtLin::same(4),
-        RowBinExtLin::same(5),
-        RowBinExtLin::same(3).with_term(RowBinExtTerm::same(6)),
-    );
-    // 2. `t2 = t1 * r ^ c2`
-    reg.push_mul(
-        start,
-        count,
-        RowBinExtLin::same(6),
-        RowBinExtLin::same(5),
-        RowBinExtLin::same(2).with_term(RowBinExtTerm::same(7)),
-    );
-    // 3. `t3 = t2 * r ^ (claim ^ c2 ^ c3 ^ c4)`
-    reg.push_mul(
-        start,
-        count,
-        RowBinExtLin::same(7),
-        RowBinExtLin::same(5),
-        RowBinExtLin::same(0)
-            .with_term(RowBinExtTerm::same(2))
-            .with_term(RowBinExtTerm::same(3))
-            .with_term(RowBinExtTerm::same(4))
-            .with_term(RowBinExtTerm::shifted(7, 0, delta)),
-    );
-    // 4. `next_claim = t3 * r ^ c0`
-    reg.push_mul(
-        start,
-        count,
-        RowBinExtLin::zero().with_term(RowBinExtTerm::shifted(7, 0, delta)),
-        RowBinExtLin::same(5),
-        RowBinExtLin::same(1).with_term(RowBinExtTerm::shifted(0, 0, 1)),
-    );
 }
 
 /// Fill `count` chained degree-4 monomial Horner `[c0, c2, c3, c4]` rounds starting at `start`,
@@ -2138,7 +2067,7 @@ mod tests {
             let layout = Layout::new(&[("sc", 22)]).unwrap(); // 1024 lanes x 8 slots
             let seg = layout.id("sc").unwrap();
             let mut reg = RowBinExtRegion::new(seg, 10, 3);
-            emit_sumcheck_deg2_rows(&mut reg, 0, 5);
+            crate::lean_piece::deg2_chain(&mut reg, 0, 5).unwrap();
             emit_sumcheck_gruen_rows(&mut reg, 10, 4);
             emit_sumcheck_deg3_rows(&mut reg, 20, 4);
             let hd8 = SumcheckHighDegLayout { base_lane: 32, count: 13, deg: 8 };
@@ -2227,7 +2156,7 @@ mod tests {
             let seg = layout.id("b").unwrap();
             let mut reg = RowBinExtRegion::new(seg, 7, 3);
             // 2 deg-2 chains (len 3 + boundary + len 2 -> 6 active lanes at 0..6, 7 total 0..7)
-            emit_sumcheck_deg2_rows(&mut reg, 0, 6);
+            crate::lean_piece::deg2_chain(&mut reg, 0, 6).unwrap();
             // 2 deg-2 lagrange chains (len 2 + boundary + len 2 -> 5 active lanes at 10..15)
             emit_sumcheck_deg2_lagrange_rows(&mut reg, 10, 5);
             // 2 gruen chains (len 2 + boundary + len 2 -> 5 active lanes at 20..25)
@@ -2235,7 +2164,7 @@ mod tests {
             // 2 deg-3 chains (len 2 + boundary + len 2 -> 5 active lanes at 30..35)
             emit_sumcheck_deg3_rows(&mut reg, 30, 5);
             // 2 deg-4 monomial chains (len 2 + boundary + len 2 -> 5 active lanes at 40..45, t3 at 50..55)
-            emit_sumcheck_deg4_monomial_rows(&mut reg, 40, 5, 50);
+            crate::lean_piece::deg4_chain(&mut reg, 40, 5, 50).unwrap();
             // 2 deg-3 monomial chains (len 2 + boundary + len 2 -> 5 active lanes at 60..65)
             emit_sumcheck_deg3_monomial_rows(&mut reg, 60, 5);
 
