@@ -6,12 +6,28 @@ use super::{
     tuple_lookup::TupleLookup,
 };
 use crate::keccak_gkr::packed::FoldedKeccak;
-use crate::structured::{LinkRangeRule, RowBinExtLin as L, RowBinExtRegion as Region};
+use crate::structured::{
+    LinkRangeRule, RowBinExtLin as L, RowBinExtRegion as Region, RowBinExtTerm as T,
+};
 use crate::unified::{UnifiedStepProof, UnifiedStepSpec};
 use dsig_binfield::BinExt as E;
 use dsig_slab::{Claim, Layout, SegId};
 
+/// Variables of the narrowest claims segment: one lane of 1,024 cells.
+/// The arithmetic of a child whose key has many regions takes more cells
+/// than that: [`vars`].
 pub const VARS: usize = 19;
+/// Variables of the claims segment of a registration whose keys verify up
+/// to `children` children. A key of more than two has more regions than
+/// one lane of cells serves (about six cells a region), so its children's
+/// claims segments have two lanes.
+pub const fn vars(children: usize) -> usize {
+    if children > 2 { VARS + 1 } else { VARS }
+}
+/// Whether a segment of `vars` variables is a claims segment.
+pub(super) const fn fits(vars: usize) -> bool {
+    vars == VARS || vars == VARS + 1
+}
 pub const TARGET_WORD: usize = 0;
 pub const WEIGHT_WORD: usize = 8;
 // One 32-slot row per lifted point plus its adjacent value. The width
@@ -129,6 +145,9 @@ fn prepare_inner(
     prior.try_into().map_err(|_| "expected four claims".into())
 }
 
+// Cell `i` of the segment is slot `i % 1024` of lane `i / 1024`. Every
+// row is active on the first lane and names a cell of a later lane by
+// that lane.
 struct Arithmetic {
     reg: Region,
     wires: Vec<E>,
@@ -138,17 +157,27 @@ impl Arithmetic {
     fn input(&mut self, v: E) -> L {
         let i = self.wires.len();
         self.wires.push(v);
-        L::same(i as u32)
+        let (lane, slot) = ((i >> SLOT_VARS) as u32, (i & ((1 << SLOT_VARS) - 1)) as u32);
+        if lane == 0 {
+            L::same(slot)
+        } else {
+            L::zero().with_term(T::fixed(slot, 0, lane))
+        }
     }
     fn read(&mut self, src: &[u64], slot: usize) -> L {
         self.copies.push((slot, self.wires.len()));
         self.input(Region::read_slot(src, 0, slot, 0))
     }
     fn eval(&self, a: &L) -> E {
-        // Only same-lane identity terms are constructed by this builder.
-        a.terms
-            .iter()
-            .fold(a.constant, |x, t| x ^ self.wires[t.slot as usize])
+        // Only identity terms are constructed by this builder: of the
+        // row's own lane, the first, or of a named lane.
+        a.terms.iter().fold(a.constant, |x, t| {
+            let lane = match t.lane_ref {
+                crate::structured::LaneRef::Fixed(lane) => lane as usize,
+                _ => 0,
+            };
+            x ^ self.wires[(lane << SLOT_VARS) + t.slot as usize]
+        })
     }
     fn mul(&mut self, a: L, b: L) -> L {
         let c = self.input(self.eval(&a) * self.eval(&b));
@@ -187,7 +216,7 @@ pub fn finish(
     let dim = slots.rho.len();
     if words.len() != layout.words()
         || main == seg
-        || layout.segment(seg).vars != VARS
+        || !fits(layout.segment(seg).vars)
         || !matches!(dim, 27..=29)
         || proof.inner.len() != dim
         || slots.r_outer.len() != max
@@ -200,7 +229,7 @@ pub fn finish(
         return Err("projected claims shape".into());
     }
     let mut b = Arithmetic {
-        reg: Region::new(seg, 0, SLOT_VARS),
+        reg: Region::new(seg, layout.segment(seg).vars - VARS, SLOT_VARS),
         wires: vec![],
         copies: vec![],
     };
@@ -257,7 +286,12 @@ pub fn finish(
     b.reg.push_mul(0, 1, weight, table, terminal);
     let w = &mut words[layout.word_range(seg)];
     if b.wires.len() > w.len() / 8 {
-        return Err("claim arena exhausted".into());
+        return Err(format!(
+            "claim arena exhausted: {} cells for {} word and {} extension regions",
+            b.wires.len(),
+            child_spec.word_regions.len(),
+            child_spec.binext_regions.len()
+        ));
     }
     for (i, v) in b.wires.into_iter().enumerate() {
         Region::write_slot(w, 0, i, 0, v);
