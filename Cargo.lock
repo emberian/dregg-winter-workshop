@@ -1950,6 +1950,7 @@ dependencies = [
 name = "dreggference-node"
 version = "0.1.0"
 dependencies = [
+ "aes-gcm-siv",
  "aikwua-telemetry",
  "base64 0.22.1",
  "bincode",

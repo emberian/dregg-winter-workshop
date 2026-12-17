@@ -105,7 +105,7 @@ fn final_path(root: &Path, leaf: Word) -> PathBuf {
     root.join(format!("r1-final-{}", bs58::encode(leaf).into_string()))
 }
 
-fn read(path: &Path, max: usize) -> Result<Vec<u8>, String> {
+pub(super) fn read(path: &Path, max: usize) -> Result<Vec<u8>, String> {
     let mut f = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -123,7 +123,7 @@ fn read(path: &Path, max: usize) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-fn immutable(path: &Path, bytes: &[u8]) -> Result<(), String> {
+pub(super) fn immutable(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let dir = path.parent().ok_or("missing grant directory")?;
     let mut tmp = tempfile::NamedTempFile::new_in(dir).map_err(|e| e.to_string())?;
     tmp.write_all(bytes)
