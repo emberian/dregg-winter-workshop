@@ -13,6 +13,8 @@ op-count = []
 [dependencies]
 dsig-field = { path = "../dsig-field" }
 dsig-binfield = { path = "../dsig-binfield" }
+# SSZ roots of Ethereum sync committees (`bls12381::eth_committee_root`).
+sha2 = { workspace = true }
 
 [dev-dependencies]
 # The tests compare the circuits' public inputs with blst's hash to G2 and key aggregation.
