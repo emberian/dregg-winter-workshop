@@ -285,14 +285,15 @@ theorem flatMap_getElem {α β γ : Type} (f : α → List γ) (g : β → List 
         (fun k k1 k2 => hlen (k + 1) (by simpa using k1) (by simpa using k2)) hrest j
         (by simpa using h1) (by simpa using h2)
 
-/-- **The hashing circuit's acceptance on bytes.** Some trace has, for every signature `j`, the
-little-endian values of its key and its encoding of `R` in the words of `A_j` and `R_j`, and
+/-- **The hashing circuit on bytes.** Every trace satisfying the circuit with the signatures'
+padded blocks as public words has, for every signature `j`, the little-endian values of its key
+and its encoding of `R` in the words of `A_j` and `R_j`, and
 `k_j = SHA-512(R_j ‖ A_j ‖ msg_j) mod L` (`Spec.challenge`) in its words of `k`. -/
-theorem accepts_sound {sigs : List Signed} (h : Accepts sigs) :
-    ∃ w, (hashCircuit (counts sigs)).Sat (statement sigs) w ∧
-      ∀ j (hj : j < sigs.length), SectionBytes w (layoutOf (counts sigs) j) sigs[j] := by
-  obtain ⟨hl, w, hw⟩ := h
-  refine ⟨w, hw, fun j hj => ?_⟩
+theorem sat_bytes {sigs : List Signed} {w : Nat → BitVec 64}
+    (hl : ∀ s ∈ sigs, s.2.1.length = 32 ∧ s.2.2.length = 32)
+    (hw : (hashCircuit (counts sigs)).Sat (statement sigs) w) :
+    ∀ j (hj : j < sigs.length), SectionBytes w (layoutOf (counts sigs) j) sigs[j] := by
+  intro j hj
   obtain ⟨hpub, hsec⟩ := hashCircuit_sound _ hw
   have hlen : (lays (counts sigs)).length = sigs.length := by simp [lays, layouts_length, counts]
   have hj' : j < (lays (counts sigs)).length := by rw [hlen]; exact hj
@@ -316,5 +317,13 @@ theorem accepts_sound {sigs : List Signed} (h : Accepts sigs) :
   rw [hsj] at hp hb
   rw [hlay]
   exact section_bytes w _ sigs[j] (hl _ (List.getElem_mem hj)).1 (hl _ (List.getElem_mem hj)).2 hp hb
+
+/-- What acceptance means: some trace satisfies the circuit and has `SectionBytes` for every
+signature (`sat_bytes`). -/
+theorem accepts_sound {sigs : List Signed} (h : Accepts sigs) :
+    ∃ w, (hashCircuit (counts sigs)).Sat (statement sigs) w ∧
+      ∀ j (hj : j < sigs.length), SectionBytes w (layoutOf (counts sigs) j) sigs[j] :=
+  let ⟨hl, w, hw⟩ := h
+  ⟨w, hw, sat_bytes hl hw⟩
 
 end Dsig.Curves.HashCircuit
