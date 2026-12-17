@@ -8,7 +8,7 @@ A buyer publishes the original public packet and names a primary and backup resp
 
 On the quiet route the vault applies the result after an observation period. **An undisputed wrong result can therefore be accepted.** No threshold, bond size or payment split establishes that a watch service exists. A funded, independent watcher with sufficient data, computation and timely inclusion is a real extra assumption. A second observer that always trusts the first observer supplies no independent coverage.
 
-The [local router](../../dreggference/scripts/RowService.sol.in) restricts the experiment to chain 31337 and excludes RFQ legs. It deploys a separate instance of a fixed [judge](../../dreggference/scripts/RowJudge.sol.in) per order. The normal verifier stays callable. An order reserves no nullifiers. In the browser test a fourth account paid the full nine transactions from public bytes with a live challenge. Both nullifiers were consumed. The later conditional claim was refused. That sponsor bore the actual gas and had no right to the challenge deposit. This is permissionless direct payment of network fees, with no protocol-sponsored loan or guarantee against paying for a stale spend.
+The [local router](../../dreggference/scripts/RowService.sol.in) restricts the experiment to chain 31337 and excludes RFQ legs. It deploys a separate instance of a fixed judge per order. The normal verifier stays callable. An order reserves no nullifiers. In the browser test a fourth account paid the full nine transactions from public bytes with a live challenge. Both nullifiers were consumed. The later conditional claim was refused. That sponsor bore the actual gas and had no right to the challenge deposit. This is permissionless direct payment of network fees, with no protocol-sponsored loan or guarantee against paying for a stale spend.
 
 ## What remains due after ordinary settlement
 
@@ -61,7 +61,7 @@ A challenger forcing all nine accepted replies spends 0.180 ETH plus its own fee
 
 [RowDispute.lean](../../dreggference/lean/Dreggference/Evm/RowDispute.lean) models up to nine distinct requests. Every finite adaptive prefix conserves paid and claimable amounts. On success or expiry, aggregate deposits less aggregate challenger refunds equal the total fees for completed answers. A separate identity covers a positive contradiction. A cost policy only admits an attempt if irrevocable income plus explicit risk covers spent and reserved costs. With zero risk it must refuse unfunded work. The policy is a model, not an enforced gas-price oracle. Accounting assumes successful transfers are final.
 
-The [differential](../../dreggference/scripts/row_judge.py) checks 55 representatives of all request and response counts against actual Osaka credits, exercises each index separately, and collects an earned fee before a later failure. It does not exhaustively enumerate participant coalitions. The browser test additionally checks backup handover and a full sponsor bypass.
+The differential checks 55 representatives of all request and response counts against actual Osaka credits, exercises each index separately, and collects an earned fee before a later failure. It does not exhaustively enumerate participant coalitions. The browser test additionally checks backup handover and a full sponsor bypass.
 
 The model shows why a retainer is insufficient. If a checker can skip work for the same compensation, checking is rational only when its incremental expected reward and avoided penalty cover its cost. Rare errors can make bounty-only checking unprofitable. The buyer and challenger can be the same economic actor, so an indemnity creates a joint interest in delay. A registered complainant may also benefit from someone else's refutation. Blocking inclusion can have external value. Unbounded outside benefits defeat any fixed deterrent.
 
@@ -69,12 +69,8 @@ A fair scheduler can still serve every request too late. Bounding delays for eac
 
 ## Reproduce
 
-Use the [joined-row setup](joined-row.md) and a warm browser exporter. The command uses an isolated Anvil instance.
+The payout arithmetic and scheduling model builds in Lean:
 
 ```sh
-export DSIG_THREADS=2 CARGO_BUILD_JOBS=2 LEAN_NUM_THREADS=2
 (cd dreggference/lean && lean -j1 Dreggference/Evm/RowDispute.lean)
-python3 -B dreggference/scripts/row_judge.py /tmp/dww-row-transfer
-python3 -B dreggference/scripts/check_row_sharing.py service
-python3 -B dreggference/scripts/check_row_sharing.py service --standard128
 ```

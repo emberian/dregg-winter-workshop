@@ -30,4 +30,4 @@ These checks complement stronger Lean work. For example, [PikkuFold's acceptance
 
 The [transcript test](../../dreggference/lean/Dreggference/Evm/KeccakSlabKernels.lean) computes the start of its dynamic bytes as 36 plus the ABI offset. That is exactly the four-byte selector plus the offset and a 32-byte length word. Adding another 32 would skip the digest.
 
-The [payout runner](../../dreggference/scripts/row_judge.py) appends its driver to [Lean source](../../dreggference/lean/Dreggference/Evm/RowDispute.lean) that explicitly prints axiom dependencies. A reviewer reading just the Python command missed this. An explicit theorem allowlist would still give better coverage than searching the output for a forbidden string.
+The payout runner appends its driver to [Lean source](../../dreggference/lean/Dreggference/Evm/RowDispute.lean) that explicitly prints axiom dependencies. A reviewer reading just the Python command missed this. An explicit theorem allowlist would still give better coverage than searching the output for a forbidden string.

@@ -107,14 +107,12 @@ Emit the following contracts from the repository root if needed.
     lake env lean --run Dreggference/Evm/EmitMain.lean --only "$name" || exit 1
   done)
 (cd dreggference/web && DSIG_THREADS=2 CARGO_BUILD_JOBS=2 npm run build:wasm)
-(cd dreggference/web && DSIG_THREADS=2 node scripts/evm-check.mjs --settle)
 ```
 
-Add `--standard128` for the stronger control. The local relayer reuses
-the scoped Rust test exporter to reconstruct leaves and prepare quotient
-hints. Set `ROW_TEST_BINARY` to a warm dreggference-wire row-lab test
-executable to skip the cargo invocation. The relayer receives only public
-statement and proof bytes. Its acceptance decision has no EVM authority.
+The browser settlement run that combined these contracts with a local
+relayer is in git history (`git log -- dreggference/web/scripts/row-settle.mjs`).
+The relayer received only public statement and proof bytes. Its acceptance
+decision had no EVM authority.
 
 ## What the vault accepts
 
