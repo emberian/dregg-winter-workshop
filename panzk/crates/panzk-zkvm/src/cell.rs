@@ -42,7 +42,7 @@ use crate::word_ivc::cycle::{StepProgram, class_step, tab_step};
 use crate::word_ivc::{Tip, WordIvcError};
 use dsig_field::keccak::{Digest, digest50_framed, digest50_to_words};
 use dsig_sheetpan::StepError;
-use dsig_sheetpan::transition::prefix::Cycle;
+use dsig_sheetpan::transition::prefix::{Capacity, Cycle};
 
 #[derive(Debug)]
 pub enum CellError {
@@ -122,6 +122,19 @@ impl Class {
     /// receiver.
     pub fn key_digests(&self) -> [[u8; 50]; 2] {
         self.cycle.key_digests()
+    }
+
+    /// The words, rows, state and published words of the registered
+    /// program, and the digest blocks and segment variables of its step.
+    pub fn capacity(&self) -> Capacity {
+        self.step.program().capacity()
+    }
+
+    /// The Step key's table variables, public words, local query fields,
+    /// transcript calls and structured regions, and the bits of the table
+    /// no segment occupies.
+    pub fn dimensions(&self) -> ((usize, usize, usize, usize, usize), usize) {
+        (self.cycle.dimensions(), self.cycle.free_table_bits())
     }
 
     /// The statement of a cell no call has been made on.
