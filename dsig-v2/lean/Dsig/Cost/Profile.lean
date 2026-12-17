@@ -20,12 +20,13 @@ rounds, in the unique-decoding or Johnson regime, grinding added in full to the 
 **The destination.** A proof that is posted to or verified on a chain pays for its bytes and its
 queries there (Solana: 3,805 payload bytes a transaction and 4,307 compute units a query a tree;
 Ethereum: calldata and the verifier's work per query); a proof that is only folded or joined off
-chain pays for the prover's time. `Destination.psPerByte` states the exchange as one number: the
-picoseconds of one-core proving that saving one proof byte is worth. `chain` is 10 ms a kilobyte;
-`offchain` is 0.3 ms a kilobyte. `bestFor d n target` is the row of `n` bits with the least
-`score` (expected bytes plus prover time at that exchange) over every rate `1/2 .. 1/512`, every
-grinding level of the plan table and every schedule (`PlanTable.bestScheduleWith`, exact byte
-objective). Prover time is `Dsig.Cost.Timing`'s fit (commitment, opening and the expected
+chain pays for the prover's time. A chain row is bytes first, with prover time only as a cap; an
+off-chain row exchanges them at `Destination.psPerByte`, the picoseconds of one-core proving that
+saving one proof byte is worth (0.3 ms a kilobyte). `bestFor d n target` searches every rate
+`1/2 .. 1/512`, every grinding level of the plan table and every schedule
+(`PlanTable.bestScheduleWith`, exact byte objective): for `chain`, the fewest bytes within
+`chainProverCap` (4) times the fastest row's prover time, ties to fewer Solana compute units; for
+`offchain`, the least `score`. Prover time is `Dsig.Cost.Timing`'s fit (commitment, opening and the expected
 grinding, one Zen 5 core at 4.0 GHz), measured at `2^24 .. 2^30` bits and rates `1/2 .. 1/64` and
 extrapolated outside that range.
 
@@ -53,35 +54,85 @@ def Destination.code : Destination → String
   | .chain => "chain"
   | .offchain => "offchain"
 
-/-- Picoseconds of one-core proving that one proof byte is worth: 10 ms a kilobyte on a chain,
-0.3 ms a kilobyte off it. -/
+/-- Picoseconds of one-core proving that one proof byte is worth off chain, 0.3 ms a kilobyte (the
+chain objective does not exchange them; its entry is unused). -/
 def Destination.psPerByte : Destination → Nat
   | .chain => 10000000
   | .offchain => 300000
 
-/-- The opening's one-core prover time at a row: commitment, opening and expected grinding. -/
-def proverPs (r : Row) : Nat :=
-  Timing.commitPs r.bitVars r.logInvRate + Timing.openPs r.bitVars r.logInvRate r.powBits
+/-- Threads the grinding runs on. Grinding is pure compute and splits across cores, while the
+commitment and the opening are memory-bound and leave cores idle; so a box's grinding runs on its
+physical cores less the few those phases saturate. `grindThreadsBox` is a 12-core prover less two;
+`grindThreadsBrowser` a single-thread or Wasm prover, which pays every try on its one core. -/
+def grindThreadsBox : Nat := 10
+def grindThreadsBrowser : Nat := 1
 
-def score (d : Destination) (r : Row) (bytes : Float) : Float :=
-  bytes + (proverPs r).toFloat / d.psPerByte.toFloat
+/-- The opening's prover wall time at a row: commitment and opening on one core, and the expected
+grinding split over `grindThreads` threads. -/
+def proverPs (r : Row) (grindThreads : Nat := grindThreadsBox) : Nat :=
+  Timing.commitPs r.bitVars r.logInvRate + Timing.openPs r.bitVars r.logInvRate 0
+    + Timing.grindPs r.powBits / max 1 grindThreads
+
+def score (d : Destination) (r : Row) (bytes : Float) (grindThreads : Nat := grindThreadsBox) : Float :=
+  bytes + (proverPs r grindThreads).toFloat / d.psPerByte.toFloat
 
 /-- The rates a row may take (`Row.shapeOk`). -/
 def rates : List Nat := [1, 2, 3, 4, 5, 6, 7, 8, 9]
 
-/-- The row of `n` bits at `target` with the least score for the destination, and its expected
-bytes. -/
-def bestFor (d : Destination) (n : Nat) (target : Target) (pows : List Nat := PlanTable.powLevels) :
-    Option (Row × Float) := Id.run do
-  let mut best : Option (Row × Float) := none
-  for rate in rates do
+/-- The opening's part of the Solana verifier at a row and its bytes: compute units (queries by
+trees, and the uploads) and upload transactions. -/
+def solOpening (r : Row) (bytes : Nat) : Nat × Nat :=
+  let p := Solana.run16
+  let uploads := Solana.ceilDiv bytes p.uploadPayload
+  (p.perQueryTree * r.queries * r.folds.length + uploads * p.uploadTx, uploads)
+
+/-- Intrinsic calldata gas of a proof's bytes, every byte nonzero. -/
+def evmCalldataGas (bytes : Nat) : Nat := 16 * bytes
+
+/-- The prover-time cap of a chain row: at most this many times the one-core prover time of the
+fastest admissible row of the size (ember, 2026-12-17: "larger proofs REALLY REALLY REALLY hurt
+onchain. maybe more than the speedup gains"). -/
+def chainProverCap : Nat := 4
+
+/-- The grinding levels a destination row may take: the plan table's and 26, 28 and 30 bits. -/
+def grindLevels : List Nat := PlanTable.powLevels ++ [26, 28, 30]
+
+/-- Every admissible row of `n` bits at `target`: per rate and grinding level, the schedule with
+the fewest expected bytes, with those bytes. -/
+def candidates (n : Nat) (target : Target) (pows : List Nat := grindLevels) : List (Row × Float) :=
+  rates.flatMap fun rate =>
     let wit := PlanTable.witnesses n rate
-    for pow in pows do
-      let some (r, b) := PlanTable.bestScheduleWith wit n target rate pow (exact := true) | continue
+    pows.filterMap fun pow => PlanTable.bestScheduleWith wit n target rate pow (exact := true)
+
+/-- The row of `n` bits at `target` for the destination, and its expected bytes.
+* `chain`: the fewest bytes among the rows whose one-core prover time is at most `chainProverCap`
+  times the fastest row's; ties to fewer Solana opening compute units, then to less prover time.
+* `offchain`: the least `score` (bytes plus prover time at 0.3 ms a kilobyte). -/
+def bestFor (d : Destination) (n : Nat) (target : Target) (pows : List Nat := grindLevels)
+    (grindThreads : Nat := grindThreadsBox) : Option (Row × Float) := Id.run do
+  let cs := candidates n target pows
+  let proverPs := fun r => proverPs r grindThreads
+  match d with
+  | .offchain =>
+    let mut best : Option (Row × Float) := none
+    for (r, b) in cs do
       match best with
-      | some (r', b') => if score d r b < score d r' b' then best := some (r, b)
+      | some (r', b') =>
+        if score d r b grindThreads < score d r' b' grindThreads then best := some (r, b)
       | none => best := some (r, b)
-  return best
+    return best
+  | .chain =>
+    let fastest := cs.foldl (fun m (r, _) => min m (proverPs r)) (2 ^ 80)
+    let cu := fun (r : Row) (b : Float) => (solOpening r b.round.toUInt64.toNat).1
+    let mut best : Option (Row × Float) := none
+    for (r, b) in cs do
+      if proverPs r > chainProverCap * fastest then continue
+      match best with
+      | some (r', b') =>
+        if b < b' || (b == b' && (cu r b < cu r' b' || (cu r b == cu r' b' && proverPs r < proverPs r'))) then
+          best := some (r, b)
+      | none => best := some (r, b)
+    return best
 
 /-- The valid hiding plans of `n` bits at the destination row's rate and grinding. -/
 def hidingFor (d : Destination) (n : Nat) (target : Target) : List Candidate :=
@@ -94,16 +145,6 @@ def hidingFor (d : Destination) (n : Nat) (target : Target) : List Candidate :=
 
 def hidingLead (d : Destination) (n : Nat) (target : Target) : Option Candidate :=
   leadOf (hidingFor d n target)
-
-/-- The opening's part of the Solana verifier at a row and its bytes: compute units (queries by
-trees, and the uploads) and upload transactions. -/
-def solOpening (r : Row) (bytes : Nat) : Nat × Nat :=
-  let p := Solana.run16
-  let uploads := Solana.ceilDiv bytes p.uploadPayload
-  (p.perQueryTree * r.queries * r.folds.length + uploads * p.uploadTx, uploads)
-
-/-- Intrinsic calldata gas of a proof's bytes, every byte nonzero. -/
-def evmCalldataGas (bytes : Nat) : Nat := 16 * bytes
 
 /-- One line of the profile table: the row, one-core prover milliseconds, and at each digest width
 of `digests` (the row's own first) its expected bytes, Solana opening compute units and upload
