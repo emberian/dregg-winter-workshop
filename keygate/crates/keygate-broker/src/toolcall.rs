@@ -7,11 +7,14 @@
 //! 1. finds the capability the call names ([`ToolRow`]: a Lean-defined capability, the service row
 //!    whose secret fills its credential header, the values of the holes it pins, and the
 //!    principal whose grants it honors);
-//! 2. checks the agent's presentation: its `AMGRANT1` delegation chain from that principal and its
-//!    ML-DSA-44 tag on [`dregg_toolcall::presentation_action`] (`GrantRecord::authorize_ops`, the one Authmesh
-//!    verifier), giving the verified grant;
+//! 2. checks the agent's presentation: its `AMGRANT1` delegation chain from that principal, its
+//!    ML-DSA-44 tag on [`dregg_toolcall::presentation_action`] and the discharges it presents for
+//!    the grant's third-party caveats, each tagged by its verifier and not consumed by an earlier
+//!    call (`GrantRecord::authorize_ops_discharged`, the one Authmesh verifier), giving the
+//!    verified grant and tokens;
 //! 3. decides the call with [`dregg_toolcall::call_clause`] against the grant's meter; a refusal is
-//!    journaled with its clause and nothing is released;
+//!    journaled with its clause and nothing is released; an admitted call consumes the one-shot
+//!    keys of the discharges it used;
 //! 4. debits the meter, assembles the request ([`dregg_toolcall::render`], the credential and the
 //!    hidden slot values as the ranges the notary's seats do not see), appends the `ToolCall`
 //!    admission to the audit log (durable, broker-signed) before any upstream effect, and hands the
@@ -35,7 +38,10 @@
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 
-use dregg_authmesh::{AuthFailure, AuthGrant, GrantRecord, HostId, PrincipalGenesis, PrincipalPin, RecordError};
+use dregg_authmesh::{
+    AuthFailure, AuthGrant, ConsumedDischarges, GrantRecord, GrantScope, HostId, PolicyGate, PrincipalGenesis, PrincipalPin, RecordError,
+    SignedDischarge,
+};
 use dregg_mldsa44::MLDSA44_PK_LEN;
 use dregg_toolcall::{CallAuth, CallRecord, Capability, Clause, Episode, Filled, HoleView, Outcome, SlotFill, ToolPlan, call_clause, presentation_action, render, witnessed_context};
 use keygate_core::audit::AuditEvent;
@@ -92,8 +98,13 @@ pub struct Presented {
     pub grant: GrantRecord,
     /// The agent's ML-DSA-44 verifying key: its principal is the chain's last holder.
     pub agent_key: [u8; MLDSA44_PK_LEN],
-    /// The agent's tag on the Authmesh presentation of [`dregg_toolcall::presentation_action`].
+    /// The agent's tag on the Authmesh presentation of [`dregg_toolcall::presentation_action`]
+    /// with `discharges` (`GrantRecord::presentation_message_discharged`).
     pub tag: Vec<u8>,
+    /// The discharges presented for the grant's third-party caveats, each tagged by its verifier.
+    pub discharges: Vec<SignedDischarge>,
+    /// The ML-DSA-44 keys of those verifiers: each is the principal its bytes name.
+    pub verifier_keys: Vec<[u8; MLDSA44_PK_LEN]>,
 }
 
 /// One call as an agent asks for it.
@@ -127,6 +138,8 @@ pub struct ToolDesk {
     journal: Mutex<Vec<CallRecord>>,
     /// Each witnessed call's fully disclosed receipt, by record digest: the prover's witness.
     sealed: Mutex<BTreeMap<[u8; 32], Vec<u8>>>,
+    /// The one-shot discharge keys admitted calls used.
+    consumed: Mutex<ConsumedDischarges>,
     witness: Box<dyn Witness>,
 }
 
@@ -143,6 +156,7 @@ impl ToolDesk {
             meters: Mutex::new(BTreeMap::new()),
             journal: Mutex::new(Vec::new()),
             sealed: Mutex::new(BTreeMap::new()),
+            consumed: Mutex::new(ConsumedDischarges::default()),
             witness,
         }
     }
@@ -207,7 +221,17 @@ impl ToolDesk {
         let claimed_root = req.presented.grant.root().unwrap_or(0);
         let tip = req.presented.grant.tip(claimed_root);
         let spent_of = |g: &AuthGrant| *self.meters.lock().unwrap_or_else(|p| p.into_inner()).get(&Self::meter_key(g)).unwrap_or(&0);
-        let mut auth = CallAuth { agent, root: claimed_root, grant: tip.clone(), capability: req.capability, args: args.clone(), spent: spent_of(&tip), era };
+        let presented_tokens = req.presented.discharges.iter().map(|d| d.token).collect();
+        let mut auth = CallAuth {
+            agent,
+            root: claimed_root,
+            grant: tip.clone(),
+            discharges: presented_tokens,
+            capability: req.capability,
+            args: args.clone(),
+            spent: spent_of(&tip),
+            era,
+        };
 
         let Some(tool) = self.tools.get(&req.capability) else {
             return Ok(self.refuse(auth, Clause::Capability));
@@ -222,8 +246,30 @@ impl ToolDesk {
         auth.root = owner;
         let action = presentation_action(&req.capability, &args, &req.run, req.index, &req.prev);
         let presented = &req.presented;
-        match presented.grant.authorize_ops(&self.host, owner_pin, &presented.agent_key, cap.object(), 1 << bit, action, &presented.tag, era) {
-            Ok(ctx) => auth.grant = ctx.grant().clone(),
+        let verifier_keys: Vec<&[u8; MLDSA44_PK_LEN]> = presented.verifier_keys.iter().collect();
+        let authorized = {
+            let consumed = self.consumed.lock().unwrap_or_else(|p| p.into_inner());
+            presented.grant.authorize_ops_discharged(
+                &self.host,
+                owner_pin,
+                &presented.agent_key,
+                cap.object(),
+                1 << bit,
+                action,
+                &presented.tag,
+                era,
+                &presented.discharges,
+                &verifier_keys,
+                &consumed,
+            )
+        };
+        let mut verified = None;
+        match authorized {
+            Ok(ctx) => {
+                auth.grant = ctx.grant().clone();
+                auth.discharges = ctx.discharges().to_vec();
+                verified = Some(ctx);
+            }
             // The chain and the tag verified; the grant does not cover the call. `call_clause`
             // names which clause.
             Err(RecordError::NotGranted) => auth.grant = presented.grant.tip(owner),
@@ -233,6 +279,16 @@ impl ToolDesk {
         auth.spent = spent_of(&auth.grant);
         if let Err(clause) = call_clause(cap, &auth) {
             return Ok(self.refuse(auth, clause));
+        }
+        // Admitted: consume the discharges the call used, once (a concurrent call with the same
+        // token finds it consumed). Without discharges a grant the gate refused fails a spend
+        // clause first; with them, the gate also refuses a presented token the call does not use.
+        let Some(ctx) = &verified else {
+            return Ok(self.refuse(auth, Clause::Caveat));
+        };
+        let gate = PolicyGate { root: owner, scope: GrantScope::on(cap.object()), required_ops_mask: 1 << bit, max_era: u64::MAX };
+        if !self.consumed.lock().unwrap_or_else(|p| p.into_inner()).admit(&gate, ctx, cap.object()) {
+            return Ok(self.refuse(auth, Clause::Caveat));
         }
 
         Ok(self.release(tool, auth, &req.slots, req.run, req.index, req.prev)?.unwrap_or_else(|auth| self.refuse(auth, Clause::Budget)))

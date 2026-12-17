@@ -7,11 +7,15 @@
 //! leaves a record and a receipt that a fresh receiver accepts; outside it (another host, a slot the
 //! capability does not have, an expired grant, past the budget) the call is refused with the clause
 //! named and the refusal is journaled; the credential reaches the server and appears in nothing
-//! the agent gets back.
+//! the agent gets back. A grant that waits on a third party's caveat is refused without the
+//! verifier's discharge, admitted once with it, and the same discharge is not admitted twice.
 
 use std::collections::BTreeMap;
 
-use dregg_authmesh::{AuthGrant, GrantRecord, GrantScope, HostId, MLDSA44_AUTH_CONTEXT, PrincipalGenesis};
+use dregg_authmesh::{
+    AuthGrant, DischargeToken, GrantRecord, GrantScope, HostId, MLDSA44_AUTH_CONTEXT, PrincipalGenesis, SignedDischarge, ThirdPartyCaveat,
+    discharge_message, host_bound_message,
+};
 use dregg_toolcall::{Capability, Clause, HoleView, Outcome, SlotFill, presentation_action};
 use keygate_broker::toolcall::{Owner, Presented, ToolAnswer, ToolDesk, ToolRequest, ToolRow};
 use keygate_broker::{Broker, BrokerOptions, Caller};
@@ -65,15 +69,24 @@ struct Agent<'a> {
     key: Key,
     record: GrantRecord,
     notes: &'a Capability,
+    /// Discharges for the grant's third-party caveats, and their verifiers' keys.
+    discharges: Vec<SignedDischarge>,
+    verifier_keys: Vec<[u8; 1312]>,
 }
 
 impl Agent<'_> {
     fn ask(&self, cap: &Capability, slots: Vec<SlotFill>, run: [u8; 32], index: u64, prev: [u8; 32]) -> ToolRequest {
         let args: Vec<(Vec<u8>, HoleView)> = slots.iter().map(|s| (s.name.clone(), s.view.clone())).collect();
         let action = presentation_action(&cap.digest(), &args, &run, index, &prev);
-        let message = self.record.presentation_message(&HOST, &self.key.pk, cap.object(), action).unwrap();
+        let message = self.record.presentation_message_discharged(&HOST, &self.key.pk, cap.object(), action, &self.discharges).unwrap();
         ToolRequest {
-            presented: Presented { grant: self.record.clone(), agent_key: self.key.pk, tag: self.key.sign(&message) },
+            presented: Presented {
+                grant: self.record.clone(),
+                agent_key: self.key.pk,
+                tag: self.key.sign(&message),
+                discharges: self.discharges.clone(),
+                verifier_keys: self.verifier_keys.clone(),
+            },
             capability: cap.digest(),
             slots,
             run,
@@ -128,7 +141,7 @@ fn a_tool_call_inside_its_grant_is_witnessed_and_outside_it_is_refused_by_clause
         expiry_era: t + 3600,
         caveats: vec![],
     };
-    let agent = Agent { record: grant(&owner, narrowed.clone()), key: agent_key, notes: &notes };
+    let agent = Agent { record: grant(&owner, narrowed.clone()), key: agent_key, notes: &notes, discharges: vec![], verifier_keys: vec![] };
     let run = [7u8; 32];
     let zero = [0u8; 32];
 
@@ -148,13 +161,42 @@ fn a_tool_call_inside_its_grant_is_witnessed_and_outside_it_is_refused_by_clause
         SlotFill { name: b"text".to_vec(), value: b"hello".to_vec(), view: HoleView::Hidden },
     ];
     let other_host = desk.call(agent.ask(&mail, mail_slots, run, 1, prev), t).unwrap();
-    let stale = Agent { record: grant(&owner, AuthGrant { expiry_era: t - 10, ..narrowed.clone() }), key: Key::new(2), notes: &notes };
+    let stale = Agent {
+        record: grant(&owner, AuthGrant { expiry_era: t - 10, ..narrowed.clone() }),
+        key: Key::new(2),
+        notes: &notes,
+        discharges: vec![],
+        verifier_keys: vec![],
+    };
     let expired = desk.call(stale.note("late", "too late", run, 1, prev), t).unwrap();
 
     // Inside again, then past the budget (5 + 5 + 5 > 12).
     let second = desk.call(agent.note("errands", "post office", run, 1, prev), t).unwrap();
     let Outcome::Witnessed { statement: s2, .. } = &second.record.outcome else { panic!("refused: {:?}", second.record.outcome) };
     let over = desk.call(agent.note("more", "one too many", run, 2, dregg_toolcall::keccak(b"", s2)), t).unwrap();
+
+    // A grant that waits on verifier 3's caveat 77: refused without its discharge, admitted with
+    // it, and the same one-shot discharge is not admitted again.
+    let verifier = Key::new(3);
+    let waiting = AuthGrant { caveats: vec![ThirdPartyCaveat { verifier: verifier.id(), caveat_id: 77 }], ..narrowed.clone() };
+    let token = DischargeToken {
+        verifier: verifier.id(),
+        caveat_id: 77,
+        subject: agent.key.id(),
+        target_scope: GrantScope::Bushel(Capability::host_bushel(&notes.server)),
+        discharge_nonce: 1,
+        call_bind: None,
+        expiry_era: t + 600,
+    };
+    let signed = SignedDischarge { token, tag: verifier.sign(&host_bound_message(&HOST, &discharge_message(&token))), transcript: None };
+    let undischarged = Agent { record: grant(&owner, waiting.clone()), key: Key::new(2), notes: &notes, discharges: vec![], verifier_keys: vec![] };
+    let discharged = Agent { discharges: vec![signed], verifier_keys: vec![verifier.pk], ..Agent { record: grant(&owner, waiting), key: Key::new(2), notes: &notes, discharges: vec![], verifier_keys: vec![] } };
+    let run3 = [8u8; 32];
+    let no_discharge = desk.call(undischarged.note("wait", "for the third party", run3, 0, zero), t).unwrap();
+    let third = desk.call(discharged.note("approved", "after the third party", run3, 0, zero), t).unwrap();
+    let Outcome::Witnessed { statement: s3, .. } = &third.record.outcome else { panic!("refused: {:?}", third.record.outcome) };
+    assert_eq!(third.record.auth.discharges, vec![token]);
+    let replayed = desk.call(discharged.note("again", "same discharge", run3, 1, dregg_toolcall::keccak(b"", s3)), t).unwrap();
 
     let clause = |a: &ToolAnswer| match &a.record.outcome {
         Outcome::Refused(c) => Some(c.clone()),
@@ -164,12 +206,14 @@ fn a_tool_call_inside_its_grant_is_witnessed_and_outside_it_is_refused_by_clause
     assert_eq!(clause(&other_host), Some(Clause::Scope));
     assert_eq!(clause(&expired), Some(Clause::Expired));
     assert_eq!(clause(&over), Some(Clause::Budget));
+    assert_eq!(clause(&no_discharge), Some(Clause::Caveat));
+    assert_eq!(clause(&replayed), Some(Clause::Presentation));
     assert_eq!(second.record.auth.spent, 5);
     assert_eq!(over.record.auth.spent, 10);
 
     // Every call is journaled once, in order, refusals included.
     let journal = desk.journal();
-    let answers = [&first, &unknown, &other_host, &expired, &second, &over];
+    let answers = [&first, &unknown, &other_host, &expired, &second, &over, &no_discharge, &third, &replayed];
     assert_eq!(journal.len(), answers.len());
     for (r, a) in journal.iter().zip(answers) {
         assert_eq!(r.digest(), a.record.digest());
@@ -177,7 +221,7 @@ fn a_tool_call_inside_its_grant_is_witnessed_and_outside_it_is_refused_by_clause
 
     // The server received the credential; the agent received it nowhere.
     let seen = servers.seen();
-    assert_eq!(seen.len(), 2, "only the two admitted calls reached the server");
+    assert_eq!(seen.len(), 3, "only the three admitted calls reached the server");
     for s in &seen {
         assert!(s.client_finished_ok);
         assert!(contains(&s.request, format!("authorization: Bearer {SECRET}").as_bytes()));
@@ -192,14 +236,26 @@ fn a_tool_call_inside_its_grant_is_witnessed_and_outside_it_is_refused_by_clause
     assert_eq!(first.response.as_deref(), Some(RESPONSE));
 
     // A fresh receiver: the owner's pin, the deployment, the seats' keys and the test root.
-    for (a, presented_by) in [(&first, &agent), (&second, &agent)] {
+    for (a, presented_by) in [(&first, &agent), (&second, &agent), (&third, &discharged)] {
         let receipt = a.receipt.as_deref().unwrap();
         let seats = PqtlsnWitness::pins(receipt).unwrap();
         let Outcome::Witnessed { run: r, index, prev: p, .. } = &a.record.outcome else { unreachable!() };
         let action = presentation_action(&a.record.auth.capability, &a.record.auth.args, r, *index, p);
-        let message = presented_by.record.presentation_message(&HOST, &presented_by.key.pk, notes.object(), action).unwrap();
+        let message = presented_by
+            .record
+            .presentation_message_discharged(&HOST, &presented_by.key.pk, notes.object(), action, &presented_by.discharges)
+            .unwrap();
         let tag = presented_by.key.sign(&message);
-        let evidence = Evidence { record: &a.record, capability: &notes, grant: &presented_by.record, agent_key: &presented_by.key.pk, tag: &tag, receipt: Some(receipt) };
+        let evidence = Evidence {
+            record: &a.record,
+            capability: &notes,
+            grant: &presented_by.record,
+            agent_key: &presented_by.key.pk,
+            tag: &tag,
+            discharges: &presented_by.discharges,
+            verifier_keys: &presented_by.verifier_keys,
+            receipt: Some(receipt),
+        };
         let pins = Pins { host: &HOST, owner: &owner_pin, seats: &seats, roots: std::slice::from_ref(&servers.root) };
         assert_eq!(verify_call(&evidence, &pins), Ok(()));
         // The same receipt under another call's authorization is not this call.
@@ -209,10 +265,19 @@ fn a_tool_call_inside_its_grant_is_witnessed_and_outside_it_is_refused_by_clause
         assert!(matches!(verify_call(&evidence, &pins), Err(Rejected::Presentation(_) | Rejected::Receipt(_))));
     }
     // A refusal checks as the clause the admission names for it.
-    for a in [&unknown, &other_host, &expired, &over] {
+    for a in [&unknown, &other_host, &expired, &over, &no_discharge] {
         let cap = if a.record.auth.capability == mail.digest() { &mail } else { &notes };
         let pins = Pins { host: &HOST, owner: &owner_pin, seats: &[], roots: &[] };
-        let evidence = Evidence { record: &a.record, capability: cap, grant: &agent.record, agent_key: &agent.key.pk, tag: &[], receipt: None };
+        let evidence = Evidence {
+            record: &a.record,
+            capability: cap,
+            grant: &agent.record,
+            agent_key: &agent.key.pk,
+            tag: &[],
+            discharges: &[],
+            verifier_keys: &[],
+            receipt: None,
+        };
         assert_eq!(verify_call(&evidence, &pins), Ok(()));
     }
 }

@@ -228,7 +228,7 @@ fn call(b: &Bench, lab: &mut Lab, body: &Value) -> Result<Value, String> {
     let message = record.presentation_message(&HOST_ID, &agent_key, cap.object(), action).ok_or("the chain is empty")?;
     let tag = b.sign_as(grants::AGENT, &message);
     let request = ToolRequest {
-        presented: Presented { grant: record.clone(), agent_key, tag: tag.clone() },
+        presented: Presented { grant: record.clone(), agent_key, tag: tag.clone(), discharges: vec![], verifier_keys: vec![] },
         capability: cap.digest(),
         slots,
         run: lab.run,
@@ -248,7 +248,7 @@ fn call(b: &Bench, lab: &mut Lab, body: &Value) -> Result<Value, String> {
         let receipt = answer.receipt.as_deref().unwrap_or_default();
         let seats = PqtlsnWitness::pins(receipt)?;
         let owner = PrincipalGenesis::of_key(b.member_key(OWNER).ok_or("the bench has no owner")?).pin();
-        let evidence = Evidence { record: &answer.record, capability: &cap, grant: &record, agent_key: &agent_key, tag: &tag, receipt: Some(receipt) };
+        let evidence = Evidence { record: &answer.record, capability: &cap, grant: &record, agent_key: &agent_key, tag: &tag, discharges: &[], verifier_keys: &[], receipt: Some(receipt) };
         let pins = Pins { host: &HOST_ID, owner: &owner, seats: &seats, roots: std::slice::from_ref(&lab.stand_in_root) };
         let verdict = verify_call(&evidence, &pins);
         out["receipt_hex"] = json!(hex(receipt));

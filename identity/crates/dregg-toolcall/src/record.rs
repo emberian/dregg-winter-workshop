@@ -1,6 +1,6 @@
 //! `CallAuth`, `Clause`, `Outcome`, `CallRecord` and the admission `callClause`.
 
-use dregg_authmesh::AuthGrant;
+use dregg_authmesh::{AuthGrant, DischargeToken};
 use dregg_authmesh::word::{SpendClause, SpendWords, spend_clause};
 
 use crate::capability::{Capability, HoleView};
@@ -16,6 +16,9 @@ pub struct CallAuth {
     pub root: u64,
     /// The presented grant's public statement.
     pub grant: AuthGrant,
+    /// The discharge tokens presented for the grant's third-party caveats (their tags are checked
+    /// by Authmesh's verifier; the broker consumes each one-shot key once).
+    pub discharges: Vec<DischargeToken>,
     /// [`Capability::digest`] of the capability called.
     pub capability: [u8; 32],
     /// The caller's slot fills as the verifier sees them, in the caller's order.
@@ -33,6 +36,10 @@ impl CallAuth {
         le8(&mut out, self.agent);
         le8(&mut out, self.root);
         framed(&mut out, &self.grant.bytes());
+        le8(&mut out, self.discharges.len() as u64);
+        for d in &self.discharges {
+            framed(&mut out, &d.bytes());
+        }
         framed(&mut out, &self.capability);
         le8(&mut out, self.args.len() as u64);
         for (name, view) in &self.args {
@@ -216,6 +223,14 @@ fn args_clause(cap: &Capability, args: &[(Vec<u8>, HoleView)]) -> Result<(), Cla
     Ok(())
 }
 
+/// `dischargesOk`: every caveat of the grant is discharged for the agent on the capability by a
+/// presented token bound to no call, every token is live at the call's era, and no two share a
+/// one-shot key.
+fn discharges_ok(a: &CallAuth, cap: &Capability) -> bool {
+    let fresh = a.discharges.iter().enumerate().all(|(i, d)| a.discharges[..i].iter().all(|e| e.key() != d.key()));
+    a.grant.discharged(a.agent, cap.object(), None, &a.discharges) && a.discharges.iter().all(|d| a.era <= d.expiry_era) && fresh
+}
+
 /// **`callClause`**: `Ok` admits the call `a` on `cap`; otherwise the first clause that does not
 /// hold, in the order the Lean definition checks them (`callClause_eq_none_iff`,
 /// `callClause_some_fails`). The spend clauses are the linked `spendClause64`
@@ -235,7 +250,7 @@ pub fn call_clause(cap: &Capability, a: &CallAuth) -> Result<(), Clause> {
         SpendClause::Operation => Clause::Operation,
         SpendClause::Budget => Clause::Budget,
     })?;
-    if !a.grant.caveats.is_empty() {
+    if !discharges_ok(a, cap) {
         return Err(Clause::Caveat);
     }
     args_clause(cap, &a.args)

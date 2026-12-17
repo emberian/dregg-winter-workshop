@@ -138,7 +138,7 @@ def Episode.run (e : Episode) : Bytes := keccak "toolcall/episode/v1" (e.canonic
 
 /-- The authorization of a call of intent `i` at meter `m`. -/
 def Episode.auth (plan : ToolPlan) (e : Episode) (i : Intent) (m : UInt64) : CallAuth :=
-  ⟨e.agent, e.agent, plan.grant e.agent e.epoch, i.capability.digest, i.args e.thought e.mail, m, e.era⟩
+  ⟨e.agent, e.agent, plan.grant e.agent e.epoch, [], i.capability.digest, i.args e.thought e.mail, m, e.era⟩
 
 /-- The calls of intents `is` from meter `m`: each one's capability, authorization and admission. A
 call the admission refuses spends nothing. -/
@@ -391,10 +391,10 @@ def episode : Episode where
 #guard hex episode.run == "a1a95d2d487464a08bbc323e567af5fcc59fedf7da11c22696c67beb9567bc94"
 #guard hex plan.digest == "4543879f32142aa8996300bf28b8fcb0697be0ac1f06a1ccf8af470fa18e31e9"
 #guard (episode.planned plan).map (fun p => hex p.2.1.digest) ==
-  ["1ab5356683d0cfd338c97eccde2924890e54dd0ada56d71d7e562c20bd264694",
-   "3f347ea2f47a11350f50f2ae18dec47fa435644a72b201140e73516f842cc444",
-   "7d74e3c087e2cb69765601c11188aa78f6afbcddf8dd5d200f97fff8dca56b4f",
-   "6826e1707d5b96f57c55569e49b4a77081b0c41cda522daa020a52afc0b6cd4d"]
+  ["e33cbae78c8d1337a25a18243814b996f11e058cf0b35d13a9f5379943eaebe2",
+   "89720709396c3d65b6bd9bd3bd0f71a2d48266ede0db52d9722f84e5c517ddc2",
+   "41b619e6f1655ef366bd34c2ce0e13f8e5106b87c1cbb2e1a80c1ee2e1267d01",
+   "fe870b86352f23d9b438e2775de76fbcbe47bd76bf0d08813304942d4346f878"]
 
 end Kat
 

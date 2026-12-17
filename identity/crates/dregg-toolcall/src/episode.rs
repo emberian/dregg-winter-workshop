@@ -211,6 +211,7 @@ impl Episode {
                     agent: self.agent,
                     root: self.agent,
                     grant: grant.clone(),
+                    discharges: vec![],
                     capability: i.capability.digest(),
                     args: i.args(&self.thought, &self.mail),
                     spent: m,
