@@ -199,7 +199,7 @@ fn report(label: &str, layout: &Layout, cop_slots: usize) -> Result<usize> {
     // the exact last fitting slot count including alignment and index policy.
     let fits = |slots: usize| {
         layout
-            .place_with_reserved(n, &plan.reserved_blocks(), 5 * slots, 1 << plan.pad_bits)
+            .place_with_reserved(n, &plan.reserved_blocks(), 5 * slots, 1 << plan.row_bits())
             .is_ok_and(|r| r.bank_index_mask().count_ones() <= WORD_CLAIM_INDEX_BITS)
     };
     let mut lo = cop_slots + 2 * n;

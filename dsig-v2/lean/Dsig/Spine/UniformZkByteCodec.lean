@@ -682,7 +682,8 @@ def placeLevels (wordVars : Nat) : Nat → List Nat → Array (List Nat) → Lis
     | none => none
     | some (b', acc', next) => placeLevels wordVars w next b' acc'
 
-/-- Exact `Layout::place_with_reserved` for a single untiled `"words"` segment of `segVars` bits. -/
+/-- Exact `Layout::place_with_reserved` for a single untiled `"words"` segment of `segVars` bits,
+with the bank's end aligned to a row (`dsig_slab::zk`): the pieces start on a fresh row after it. -/
 def placeWithReserved (segVars layoutBitVars committedVars dataRows rowBits padBits bankWords : Nat) :
     Option ReservedPlacement :=
   let wordVars := committedVars - 6
@@ -693,7 +694,7 @@ def placeWithReserved (segVars layoutBitVars committedVars dataRows rowBits padB
     (fun (rem, bAcc, fAcc) (s, e) =>
       if rem > 0 then
         let take := min rem (e - s)
-        let endAl := min (nextMultipleOf (s + take) padLen) e
+        let endAl := min (nextMultipleOf (s + take) rowLen) e
         let fAcc' := if endAl < e then (endAl, e) :: fAcc else fAcc
         (rem - take, (s, take) :: bAcc, fAcc')
       else (0, bAcc, (s, e) :: fAcc)) (bankWords, [], [])

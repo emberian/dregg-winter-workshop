@@ -12,7 +12,7 @@ fn checkpoint_model(u: &UniformPlan, cut: usize) {
     let slots = hash + 135 + 4 * (vars - 12);
     let bank = 5 * (slots + 40);
     let fits = |l: Layout| {
-        l.place_with_reserved(20, &u.reserved_blocks(), bank, 1 << u.pad_bits)
+        l.place_with_reserved(20, &u.reserved_blocks(), bank, 1 << u.row_bits())
             .is_ok()
     };
     let tiled = fits(Layout::tiled(&[("host", &[Axis::zero(vars, words)])]).unwrap());
