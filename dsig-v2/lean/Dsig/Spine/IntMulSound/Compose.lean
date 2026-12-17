@@ -20,9 +20,12 @@ segment's extension at `(θ, ρ_w)` and the mask's at `τ` (`Plan.finalOut`).
 * `chain_count_generator`: the same for `GF(2^320)` and the generator `1 + XY` of the Rust, whose
   order is `Dsig.Spine.IntMulOrder.generator_hasOrder`.
 
-The receiver's run reads only public data (the plan, `g`, the basis) and the prover's messages;
-the committed tables enter only the claims. Its last step also checks the lengths of the points
-it built (true of every run on `N` challenges). The link from `Plan.chain` to `verify_in` in
+* `Plan.chain_run_public`: the receiver reads no committed data. Two committed segments and
+  masks give receivers with the same challenges and the same run (`Red.SameRun`); the committed
+  tables enter only the claims.
+
+The receiver's last step also checks the lengths of the points it built (true of every run on
+`N` challenges). The link from `Plan.chain` to `verify_in` in
 `crates/dsig-slab/src/intmul.rs` is by reading only.
 -/
 import Dsig.Spine.IntMulSound.Instance
@@ -462,5 +465,141 @@ theorem chain_count_generator (P : Plan) (hP : P.OK) (seg : Nat → BitVec 64) (
           * S.length ^ ((P.chain seg Dsig.Spine.IntMulOrder.generator basis mbit).N - 1) :=
   P.chain_count' seg _ basis mbit Dsig.Piop.Twist.binExt_char2 Dsig.Spine.IntMulOrder.generator_hasOrder hP
     hbad S hS Pr
+
+section SameRun
+
+variable {R : Type}
+
+/-- Two reductions with the same number of challenges and the same receiver: on every strategy,
+input claim and challenges they run the same checks and leave the same claim. -/
+def Red.SameRun {A B : Type} (ρ ρ' : Red R A B) : Prop := ρ.N = ρ'.N ∧ ρ.run = ρ'.run
+
+theorem Red.SameRun.comp {A B C : Type} {ρ₁ ρ₁' : Red R A B} {ρ₂ ρ₂' : Red R B C}
+    (h₁ : ρ₁.SameRun ρ₁') (h₂ : ρ₂.SameRun ρ₂') : (ρ₁.comp ρ₂).SameRun (ρ₁'.comp ρ₂') := by
+  obtain ⟨hN₁, hr₁⟩ := h₁
+  obtain ⟨hN₂, hr₂⟩ := h₂
+  refine ⟨by simp only [Red.comp_N, hN₁, hN₂], ?_⟩
+  unfold Red.comp
+  dsimp only
+  rw [hN₁, hr₁, hr₂]
+
+theorem Red.SameRun.frame {A B C : Type} {ρ ρ' : Red R A B} (h : ρ.SameRun ρ') (inC inC' : C → Bool) :
+    (ρ.frame inC).SameRun (ρ'.frame inC') := by
+  obtain ⟨hN, hr⟩ := h
+  refine ⟨hN, ?_⟩
+  unfold Red.frame
+  dsimp only
+  rw [hr]
+
+theorem Red.SameRun.frameL {A B C : Type} {ρ ρ' : Red R A B} (h : ρ.SameRun ρ') (inC inC' : C → Bool) :
+    (ρ.frameL inC).SameRun (ρ'.frameL inC') := by
+  obtain ⟨hN, hr⟩ := h
+  refine ⟨hN, ?_⟩
+  unfold Red.frameL
+  dsimp only
+  rw [hr]
+
+theorem step_sameRun {A B : Type} (k : Nat) (f : A → List R → Option B) (inA inA' : A → Bool) :
+    (Red.step k f inA).SameRun (Red.step k f inA') := ⟨rfl, rfl⟩
+
+variable [LawfulIntegralDomain R] [DecidableEq R]
+
+theorem scRed_sameRun {X : Type} (k N : Nat) (D : Nat → Nat) (ts ts' : X → List (Term R))
+    (ok ok' : X → Bool) : (scRed k N D ts ok).SameRun (scRed k N D ts' ok') := ⟨rfl, rfl⟩
+
+theorem powRed_sameRun {X : Type} (M : Nat) (cs cs' : X → List R) (ok ok' : X → Bool) :
+    (powRed M cs ok).SameRun (powRed M cs' ok') := ⟨rfl, rfl⟩
+
+theorem zeroRed_sameRun {X : Type} (n : Nat) (tab tab' : X → Nat → R) (ok ok' : X → Bool) :
+    (zeroRed n tab ok).SameRun (zeroRed n tab' ok') := ⟨rfl, rfl⟩
+
+theorem rootRed_sameRun (n kb kc : Nat) (LV LC LV' LC' : Nat → R) :
+    (rootRed n kb kc LV LC).SameRun (rootRed n kb kc LV' LC') := ⟨rfl, rfl⟩
+
+theorem treeRed_sameRun (tagR tagC : Nat) (L L' : Nat → R) :
+    ∀ k d, (treeRed tagR tagC L d k).SameRun (treeRed tagR tagC L' d k)
+  | 0, _ => ⟨rfl, rfl⟩
+  | k + 1, d => Red.SameRun.comp ⟨rfl, rfl⟩ (treeRed_sameRun tagR tagC L L' k (d + 1))
+
+theorem colRed_sameRun (C C' : Cols R) (hK : C.K = C'.K) (hLB : C.LB = C'.LB) (hjc : C.jc = C'.jc)
+    (q q' : Nat → R) (n kb : Nat) : (colRed C q n kb).SameRun (colRed C' q' n kb) := by
+  obtain ⟨K, LB, kc, jc, bits, base, abar⟩ := C
+  obtain ⟨K', LB', kc', jc', bits', base', abar'⟩ := C'
+  simp only at hK hLB hjc
+  subst hK hLB hjc
+  have h4 : twistStep (R := R) ⟨K, LB, kc, jc, bits, base, abar⟩
+      = twistStep ⟨K, LB, kc', jc, bits', base', abar'⟩ := rfl
+  have h5 : frobFinal (R := R) ⟨K, LB, kc, jc, bits, base, abar⟩ n
+      = frobFinal ⟨K, LB, kc', jc, bits', base', abar'⟩ n := rfl
+  unfold colRed
+  rw [h4, h5]
+  exact ((((step_sameRun _ _ _ _).comp (zeroRed_sameRun _ _ _ _ _)).comp (step_sameRun _ _ _ _)).comp
+    (scRed_sameRun _ _ _ _ _ _ _)).comp (step_sameRun _ _ _ _)
+
+theorem forestBatch_sameRun {X : Type} (n κ K : Nat) (abar abar' : Nat → Nat → R) (r2 : X → List R)
+    (Ahat : X → Nat → R) (ok ok' : X → Bool) :
+    (forestBatch n κ K abar r2 Ahat ok).SameRun (forestBatch n κ K abar' r2 Ahat ok') := ⟨rfl, rfl⟩
+
+theorem bitRed_sameRun {X : Type} (G G' : Words) (hn : G.n = G'.n) (hm : G.m = G'.m)
+    (hc : G.count = G'.count) (hM : G.M = G'.M) (hW : G.W = G'.W) (hrd : G.rd = G'.rd)
+    (B : Batch X R) (ok ok' : X → Bool) : (bitRed G B ok).SameRun (bitRed G' B ok') := by
+  obtain ⟨n, m, count, M, W, rd, wbit⟩ := G
+  obtain ⟨n', m', count', M', W', rd', wbit'⟩ := G'
+  simp only at hn hm hc hM hW hrd
+  subst hn hm hc hM hW hrd
+  have hf : B.gatherFinal ⟨n, m, count, M, W, rd, wbit⟩ = B.gatherFinal ⟨n, m, count, M, W, rd, wbit'⟩ :=
+    rfl
+  unfold bitRed
+  rw [hf]
+  exact ((((powRed_sameRun _ _ _ _ _).comp (step_sameRun _ _ _ _)).comp (scRed_sameRun _ _ _ _ _ _ _)).comp
+    ((step_sameRun _ _ _ _).comp (scRed_sameRun _ _ _ _ _ _ _))).comp (step_sameRun _ _ _ _)
+
+theorem maskRed_sameRun {X : Type} (Mk Mk' : Mask R) (hkb : Mk.kb = Mk'.kb) (hLB : Mk.LB = Mk'.LB)
+    (hjc : Mk.jc = Mk'.jc) (hb : Mk.basis = Mk'.basis) (rhoV gam : X → List R) (valA Qv : X → R)
+    (ok ok' : X → Bool) (tagR tagF : Nat) :
+    (maskRed Mk rhoV gam valA Qv ok tagR tagF).SameRun (maskRed Mk' rhoV gam valA Qv ok' tagR tagF) := by
+  obtain ⟨kb, LB, jc, basis, mbit⟩ := Mk
+  obtain ⟨kb', LB', jc', basis', mbit'⟩ := Mk'
+  simp only at hkb hLB hjc hb
+  subst hkb hLB hjc hb
+  have hf : maskFinal (R := R) ⟨kb, LB, jc, basis, mbit⟩ rhoV gam
+      = maskFinal ⟨kb, LB, jc, basis, mbit'⟩ rhoV gam := rfl
+  unfold maskRed
+  rw [hf]
+  exact (((powRed_sameRun 2 _ _ _ _).comp (step_sameRun 0 _ _ _)).comp
+    (scRed_sameRun _ _ _ _ _ _ _)).comp (step_sameRun _ _ _ _)
+
+/-- **The receiver reads no committed data.** Two committed segments and masks give receivers
+with the same challenges and the same run: the committed tables enter `Plan.chain` only through
+the claims its soundness is about. -/
+theorem Plan.chain_run_public (P : Plan) (seg seg' : Nat → BitVec 64) (g : R) (basis : Nat → R)
+    (mbit mbit' : Nat → Bool) : (P.chain seg g basis mbit).SameRun (P.chain seg' g basis mbit') := by
+  have sA := rootRed_sameRun P.n P.kb P.kc ((P.cols seg g).leaf P.n) ((P.lin seg g).leaf P.n)
+    ((P.cols seg' g).leaf P.n) ((P.lin seg' g).leaf P.n)
+  have sB := (treeRed_sameRun 10 11 ((P.cols seg g).leaf P.n) ((P.cols seg' g).leaf P.n) P.kb P.n).frame
+    (treeIn ((P.lin seg g).leaf P.n) P.n P.kc) (treeIn ((P.lin seg' g).leaf P.n) P.n P.kc)
+  have sC := (colRed_sameRun (P.cols seg g) (P.cols seg' g) rfl rfl rfl (P.mask basis mbit).q
+    (P.mask basis mbit').q P.n P.kb).frame (treeIn ((P.lin seg g).leaf P.n) P.n P.kc)
+    (treeIn ((P.lin seg' g).leaf P.n) P.n P.kc)
+  have sD := forestBatch_sameRun P.n P.κ P.K (P.cols seg g).abar (P.cols seg' g).abar
+    (fun x : ColC R × PtC R => x.1.2.1) (fun x k => x.1.2.2.getD k zero) (P.okD seg g basis mbit)
+    (P.okD seg' g basis mbit')
+  have sE := (treeRed_sameRun 12 13 ((P.forest seg g).leaf P.n) ((P.forest seg' g).leaf P.n) P.ka
+    (P.n + P.κ)).frame (fun x : ColC R × PtC R => P.okD seg g basis mbit x && decide (x.1.2.1.length = P.n))
+    (fun x => P.okD seg' g basis mbit' x && decide (x.1.2.1.length = P.n))
+  have sF := ((treeRed_sameRun 14 15 ((P.lin seg g).leaf P.n) ((P.lin seg' g).leaf P.n) P.kc P.n).frameL
+    (P.inCO seg g basis mbit) (P.inCO seg' g basis mbit')).frameL
+    (treeIn ((P.forest seg g).leaf P.n) (P.n + P.κ + P.ka) 0)
+    (treeIn ((P.forest seg' g).leaf P.n) (P.n + P.κ + P.ka) 0)
+  have sG := bitRed_sameRun (P.words seg) (P.words seg') rfl rfl rfl rfl rfl rfl (P.batch g)
+    (P.okY seg g basis mbit) (P.okY seg' g basis mbit')
+  have sH := maskRed_sameRun (P.mask basis mbit) (P.mask basis mbit') rfl rfl rfl rfl
+    (fun z : BitC R => z.1.1.1.2.1.1.1.1.2.1) (fun z => z.1.1.1.2.1.1.1.2) P.valA
+    (fun z => z.1.1.1.2.1.1.2) (P.okH seg g) (P.okH seg' g) 19 20
+  have sI : (Red.step (R := R) 0 (P.finalCheck g) (Mask.out (P.mask basis mbit) (P.okH seg g))).SameRun
+      (Red.step 0 (P.finalCheck g) (Mask.out (P.mask basis mbit') (P.okH seg' g))) := ⟨rfl, rfl⟩
+  exact ((((((((sA.comp sB).comp sC).comp sD).comp sE).comp sF).comp sG).comp sH).comp sI)
+
+end SameRun
 
 end Dsig.Spine.IntMulSound
