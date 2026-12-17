@@ -316,8 +316,8 @@ fn sha_batch(bytes: &[u8], n: usize, seed: u64) -> (ArxProgram, Layout, Vec<u64>
 }
 
 /// Batches of SHA-256 and SHA-512 compressions on random chaining values and blocks prove and
-/// verify, in both modes, and a changed digest bit (in sub-slot B for SHA-256) or input bit (in
-/// sub-slot A) in one of them is not accepted.
+/// verify, in both modes, and a changed digest bit, input bit (both in sub-slot B for SHA-256) or
+/// carry bit (the first advice word, in sub-slot A) in one of them is not accepted.
 #[test]
 fn sha2_compression_batches_prove() {
     for (bytes, n) in [(SHA256, 2), (SHA256, 64), (SHA512, 1), (SHA512, 16), (SHA256, 6), (SHA512, 3)] {
@@ -327,7 +327,7 @@ fn sha2_compression_batches_prove() {
         let size = run(&co, &layout, &words).unwrap();
         eprintln!("arx sha{} x{n}: proof {size} B, prove+verify {:.1} ms", p.width * 8, t.elapsed().as_secs_f64() * 1e3);
         hidden(&p, n, &words, &layout, &co).unwrap();
-        for (i, word, b) in [(n - 1, co.output_word(7), 1), (0, 3, 9)] {
+        for (i, word, b) in [(n - 1, co.output_word(7), 1), (0, 3, 9), (n / 2, p.inputs, 4)] {
             let at = co.word_position(&layout, i, word, b);
             let mut changed = words.clone();
             changed[at / 64] ^= 1 << (at % 64);
@@ -458,6 +458,14 @@ fn sub_slots_place_every_slot_bit_once() {
             .flatten()
             .map(|s| layout.position(s, 0)..layout.position(s, 0) + (1 << layout.segment(s).vars))
             .collect();
+        // The ports of a split slot are all in sub-slot B.
+        if let Some(seg_b) = co.parts[0].seg_b {
+            let b_range = layout.position(seg_b, 0)..layout.position(seg_b, 0) + (1 << layout.segment(seg_b).vars);
+            for k in (0..p.inputs).chain((0..p.outputs.len()).map(|q| co.output_word(q))) {
+                assert!(b_range.contains(&co.word_position(&layout, n - 1, k, 0)), "port word {k}");
+            }
+            assert!(!b_range.contains(&co.word_position(&layout, 0, p.inputs, 0)), "the first advice word is in A");
+        }
         let mut seen = std::collections::HashSet::new();
         for i in 0..n {
             for k in 0..p.slot_words() {

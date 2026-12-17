@@ -20,10 +20,15 @@
 //! **Two sub-slots.** The slot's `bits = slot_words w` bits are committed as two power-of-two
 //! sub-slots in two segments ([`ArxProgram::sub_slots`], [`ArxCo::segments`]): sub-slot A of
 //! `2^sa` bits, `sa = floor(log2 bits)`, in segment `seg`, and sub-slot B of `2^sb` bits holding
-//! the rest, `sb = max(6, ceil(log2 (bits - 2^sa)))`, in segment `seg_b`. Slot word `k`, bit `b`
-//! of instance `i` is bit `(i << sa) | (k w + b)` of A when `k w < 2^sa`, else bit
-//! `(i << sb) | (k w - 2^sa + b)` of B ([`ArxCo::word_position`]). BLAKE3's 12,160 bits are
-//! `8,192 + 4,096` instead of `16,384`, SHA-256's 24,320 are `16,384 + 8,192` instead of `32,768`.
+//! the rest, `sb = max(6, ceil(log2 (bits - 2^sa)))`, in segment `seg_b`. A split slot commits
+//! its words advice first, then inputs, then outputs: slot word `k` is committed word `c`
+//! (`c = k - inputs` for an advice word, `advice + k` for an input, `k` for an output), and its
+//! bit `b` of instance `i` is bit `(i << sa) | (c w + b)` of A when `c w < 2^sa`, else bit
+//! `(i << sb) | (c w - 2^sa + b)` of B ([`ArxCo::word_position`]). So the ports, the only words
+//! a circuit's wiring touches, are in B, and the wiring's sum-check (which runs over every
+//! segment it touches) leaves A alone. BLAKE3's 12,160 bits are `8,192 + 4,096` (256 advice
+//! words; 80 advice words and the 44 ports) instead of `16,384`, SHA-256's 24,320 are
+//! `16,384 + 8,192` instead of `32,768`.
 //! The slot stays one segment of `2^slot_vars` bits when that is no larger (SHA-512's 60,928 bits
 //! would be `32,768 + 32,768`) and for a program with products, whose multiplier rows name words
 //! of one segment.
@@ -70,7 +75,7 @@
 //! Keccak coprocessor's linear-map transpose ([`dsig_keccak_gkr::wiring_vector_sides`]) for a
 //! program, and Flock's (Succinct, arXiv 2607.27491, section 4.5) walk of an AND-only circuit.
 //!
-//! **The positions.** `W` is indexed by the contiguous slot position `k w + b` (`2^slot_vars`
+//! **The positions.** `W` is indexed by the committed slot position `c w + b` (`2^slot_vars`
 //! entries); `W_A` is its first `2^sa` entries and `W_B` the `2^sb` after them. One degree-2
 //! sumcheck over A's `sa` variables of `W_A(x) X_A~(r_i, x) + W_B'(x) X_B'~(r_i, x)`, with B
 //! zero-extended to `sa` variables (`W_B'(x) = W_B(x_low) [x_high = 0]`, likewise `X_B'`), ends at
@@ -421,8 +426,9 @@ impl ArxProgram {
         if sb >= sa { (full, None) } else { (sa, Some(sb)) }
     }
 
-    /// The variables of an instance's sub-slots: A, and B when the slot is split. Slot word `k`,
-    /// bit `b` is bit `k w + b` of A when `k w < 2^sa`, else bit `k w - 2^sa + b` of B.
+    /// The variables of an instance's sub-slots: A, and B when the slot is split. Committed word
+    /// `c` (advice, then inputs, then outputs), bit `b` is bit `c w + b` of A when `c w < 2^sa`,
+    /// else bit `c w - 2^sa + b` of B.
     pub fn sub_slots(&self) -> (usize, Option<usize>) {
         self.sub
     }
@@ -452,6 +458,21 @@ impl ArxProgram {
     /// AND relations per instance: one per advised op, one per output.
     pub fn constraints(&self) -> usize {
         self.advice + self.outputs.len()
+    }
+
+    /// The place of slot word `k` (inputs, advice, outputs) among the committed words of a slot.
+    /// A split slot holds its advice words first, then the inputs and the outputs: the ports,
+    /// which a circuit's wiring reads, lie together at the end, in sub-slot B once the advice
+    /// fills sub-slot A, and the wiring's sum-check runs over B and not over A. An unsplit slot
+    /// is in slot order.
+    fn committed_index(&self, k: usize) -> usize {
+        if self.sub.1.is_none() || k >= self.inputs + self.advice {
+            k
+        } else if k < self.inputs {
+            self.advice + k
+        } else {
+            k - self.inputs
+        }
     }
 
     /// Slot word of a committed register: an input, or the advice word of a `mul`, `mulhi` or
@@ -592,7 +613,8 @@ impl ArxProgram {
     }
 
     /// The slot weights `W` and the constant of `A~ + gamma B~ + gamma^2 C~` at `(r_b, r_k)`:
-    /// `A~ + gamma B~ + gamma^2 C~ = sum_pos W[pos] X~(r_i, pos) + const`.
+    /// `A~ + gamma B~ + gamma^2 C~ = sum_pos W[pos] X~(r_i, pos) + const`, `pos` the committed
+    /// position `committed_index(k) w + b` of slot word `k`, bit `b`.
     fn slot_weights(&self, eq_b: &[BinExt], eq_k: &[BinExt], gamma: BinExt) -> (Vec<BinExt>, BinExt) {
         let w = self.width;
         debug_assert_eq!(eq_b.len(), w);
@@ -706,6 +728,15 @@ impl ArxProgram {
             }
         }
         ws[..self.inputs * w].iter_mut().zip(&wr[..self.inputs * w]).for_each(|(x, &y)| *x ^= y);
+        if self.sub.1.is_some() {
+            // From slot order to the committed order.
+            let mut placed = vec![BinExt::ZERO; ws.len()];
+            for k in 0..self.slot_words() {
+                let at = self.committed_index(k) * w;
+                placed[at..at + w].copy_from_slice(&ws[k * w..(k + 1) * w]);
+            }
+            ws = placed;
+        }
         (ws, cst)
     }
 }
@@ -897,7 +928,7 @@ impl<'a> ArxCo<'a> {
     /// Where bit `b` of slot word `word` lives in `part`: the segment, its sub-slot's variables
     /// and the bit within the sub-slot.
     fn locate(&self, part: &ArxPart, word: usize, b: usize) -> (SegId, usize, usize) {
-        let bit = word * self.program.width + b;
+        let bit = self.program.committed_index(word) * self.program.width + b;
         let (sa, sb) = self.program.sub;
         match (part.seg_b, sb) {
             (Some(seg_b), Some(sb)) if bit >= 1 << sa => (seg_b, sb, bit - (1 << sa)),
@@ -977,7 +1008,7 @@ impl<'a> ArxCo<'a> {
         let (sa, sb) = self.program.sub;
         (0..self.program.slot_words())
             .map(|k| {
-                let bit = k * w;
+                let bit = self.program.committed_index(k) * w;
                 let (seg, at) = match sb {
                     Some(sb) if bit >= 1 << sa => (b, (i << sb) + bit - (1 << sa)),
                     _ => (a, (i << sa) + bit),
