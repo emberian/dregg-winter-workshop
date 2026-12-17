@@ -17,9 +17,9 @@ use dsig_binfield::poly::{eq_at_index, eq_eval, eq_table};
 use dsig_binfield::{BIN_EXT_BYTES, BinExt, BinTranscript, GF2_64};
 use dsig_field::par;
 use dsig_field::rng::XofRng;
-use dsig_field::sumcheck::verify_rounds;
 use dsig_slab::binext_mul::SLOT_BIT_VARS;
 use dsig_binfield::wire::{Reader, Writer};
+use dsig_slab::hidden::{Algebra, Coprocessor, FieldPayload, HiddenShape, Plain, PublicHeader, Tx, Val};
 use dsig_slab::{Bits, Claim, CoProver, CoVerifier, Layout, SegId};
 
 use crate::bshout::{BinExtShoutProof, BinExtShoutSpec};
@@ -29,7 +29,7 @@ use crate::structured::{
     LaneRef, LinkRangeRule, LinkTripleRule, RowBinExtRegion, RowSimdBinExtCo, StructWordRegion,
     StructuredError, StructuredWordCo, eq_range_sum, eq_shifted_range, eval_strided_word_sum,
     expand_binext_frob_weights, expand_gf64_frob_weights, read_quad_rounds, shift_bilinear,
-    tilde_beta_gf64, verify_quad_inner, write_quad_rounds,
+    tilde_beta_gf64, write_quad_rounds,
 };
 use crate::transcript_tape::{SqueezeCheckSpec, TranscriptCheckSpec};
 
@@ -548,21 +548,44 @@ pub(crate) struct Powers {
 }
 
 impl<'a> UnifiedStepCo<'a> {
-    fn bind_header(&self, layout: &Layout, t: &mut BinTranscript) -> Result<(), UnifiedError> {
+    fn check_statement(&self, layout: &Layout) -> Result<(), UnifiedError> {
         self.spec.validate(layout)?;
         if self.dynamic_values.len() != self.spec.dynamic_positions.len()
             || self.prior_claims.iter().any(|(z, _)| z.len() != layout.bit_vars())
         {
             return Err(UnifiedError::Shape);
         }
-        let derived_spec_digest = self.spec.spec_digest();
-        t.absorb_app_digest(LABEL_UNI_BIND, &derived_spec_digest);
-        t.absorb_app_digest(LABEL_UNI_VK, &self.vk_digest);
-        t.absorb_words(LABEL_UNI_STMT, self.dynamic_values);
-        t.absorb_count(LABEL_UNI_PRIOR, self.prior_claims.len());
+        Ok(())
+    }
+
+    fn bind_public(&self, h: &mut PublicHeader<'_>) {
+        h.absorb_app_digest(LABEL_UNI_BIND, &self.spec.spec_digest());
+        h.absorb_app_digest(LABEL_UNI_VK, &self.vk_digest);
+        h.absorb_words(LABEL_UNI_STMT, self.dynamic_values);
+        h.absorb_count(LABEL_UNI_PRIOR, self.prior_claims.len());
+    }
+
+    // The prior claims are a transparent run's: their values are public there. A hiding run
+    // leaves every claim to the slab's own batch and has none.
+    fn absorb_prior(&self, t: &mut BinTranscript) {
         for (z, v) in self.prior_claims {
             t.absorb_ext(LABEL_UNI_PRIOR, z);
             t.absorb_ext(LABEL_UNI_PRIOR, &[*v]);
+        }
+    }
+
+    fn bind_header(&self, layout: &Layout, t: &mut BinTranscript) -> Result<(), UnifiedError> {
+        self.check_statement(layout)?;
+        self.bind_public(&mut PublicHeader::new(t));
+        self.absorb_prior(t);
+        Ok(())
+    }
+
+    fn bind_header_in(&self, layout: &Layout, tx: &mut Tx<'_>) -> Result<(), UnifiedError> {
+        self.check_statement(layout)?;
+        tx.bind_public_header(|h| self.bind_public(h));
+        if !self.prior_claims.is_empty() {
+            self.absorb_prior(tx.transparent().ok_or(UnifiedError::Shape)?);
         }
         Ok(())
     }
@@ -758,22 +781,7 @@ impl CoProver for UnifiedStepCo<'_> {
         _rng: &mut XofRng,
         t: &mut BinTranscript,
     ) -> Result<(UnifiedStepProof, Vec<Claim>), UnifiedError> {
-        assert_eq!(table.words.len()*64,1usize<<table.layout.bit_vars());
-        let mut replay = t.clone();
-        let mut cross = crate::weight_sink::Cross::new(table.words);
-        let mut proof = self.prove_prefix_into(table, t, &mut cross)?;
-        let (rounds, point) = cross.rounds(LABEL_UNI_INNER, t);
-        let mut weights = vec![BinExt::ZERO; table.words.len()];
-        let mut bound = crate::weight_sink::Bound::new(&point, &mut weights);
-        let replayed = self.prove_prefix_into(table, &mut replay, &mut bound)?;
-        assert_eq!(proof, replayed, "deterministic prefix replay");
-        let (inner, rho, table_val) = crate::weight_sink::finish(
-            weights, table.words, LABEL_UNI_INNER, t, rounds, point,
-        );
-        t.absorb_ext(LABEL_UNI_VAL, &[table_val]);
-        proof.inner = inner;
-        proof.table_val = table_val;
-        Ok((proof, vec![(rho, table_val)]))
+        self.prove_tx(table, &mut Tx::plain(t))
     }
 }
 
@@ -787,28 +795,164 @@ impl CoVerifier for UnifiedStepCo<'_> {
         proof: &UnifiedStepProof,
         t: &mut BinTranscript,
     ) -> Result<Vec<Claim>, UnifiedError> {
-        let (target, weight) = self.verify_prefix(layout, proof, t)?;
-        // 4. Verify single whole-table inner sumcheck.
-        let (rho, f_inner) =
-            verify_quad_inner(target, &proof.inner, layout.bit_vars(), LABEL_UNI_INNER, t)
-                .ok_or(UnifiedError::Shape)?;
-        t.absorb_ext(LABEL_UNI_VAL, &[proof.table_val]);
+        self.verify_with(layout, proof, &mut Plain, t)
+    }
+}
 
-        if f_inner != weight(&rho) * proof.table_val {
-            return Err(UnifiedError::InnerFinal);
+impl UnifiedStepProof {
+    /// Every field element of the proof in the order the prover sends it: the outer rounds, the
+    /// word and extension finals, the FFT argument, the inner rounds and the table value. `None`
+    /// for a proof with a BinExtShout or RingFrob part, which have only the transparent wire.
+    pub fn to_fields(&self) -> Option<Vec<BinExt>> {
+        if self.bshout.is_some() || self.ring_frob.is_some() {
+            return None;
         }
-        Ok(vec![(rho, proof.table_val)])
+        let mut out = Vec::new();
+        self.outer.iter().for_each(|m| out.extend_from_slice(m));
+        self.word_finals.iter().chain(&self.be_finals).for_each(|f| out.extend_from_slice(f));
+        if let Some(fg) = &self.fft_gkr {
+            out.push(fg.cw_val);
+            for l in &fg.layers {
+                l.rounds.iter().for_each(|r| out.extend_from_slice(r));
+                out.extend_from_slice(&l.finals);
+            }
+        }
+        self.inner.iter().for_each(|r| out.extend_from_slice(r));
+        out.push(self.table_val);
+        Some(out)
+    }
+}
+
+impl UnifiedStepSpec {
+    /// The shape of a hiding run on `layout`: the field elements the prover sends and one product
+    /// of hidden values per outer region. `None` when the spec has a BinExtShout or RingFrob part,
+    /// which have no hiding implementation.
+    pub fn hidden_shape(&self, layout: &Layout) -> Option<HiddenShape> {
+        if self.bshout.is_some() || self.ring_frob.is_some() {
+            return None;
+        }
+        let regions = self.word_regions.len() + self.binext_regions.len();
+        let outer = if regions > 0 { 3 * self.max_outer_vars() } else { 0 };
+        let fft = self.fft_gkr.as_ref().map_or(0, Radix4FftGkrSpec::sends);
+        Some(HiddenShape { sends: outer + 3 * regions + fft + 2 * layout.bit_vars() + 1, products: regions })
+    }
+
+    /// The proof whose [`UnifiedStepProof::to_fields`] is `fields`, its structure read from this
+    /// spec; `None` unless the length is exactly [`Self::hidden_shape`]'s.
+    pub fn proof_from_fields(&self, layout: &Layout, fields: &[BinExt]) -> Option<UnifiedStepProof> {
+        if self.hidden_shape(layout)?.sends != fields.len() {
+            return None;
+        }
+        let mut rest = fields;
+        let mut take = |n: usize| {
+            let (head, tail) = rest.split_at(n);
+            rest = tail;
+            head
+        };
+        let regions = self.word_regions.len() + self.binext_regions.len();
+        let outer_rounds = if regions > 0 { self.max_outer_vars() } else { 0 };
+        let outer = (0..outer_rounds).map(|_| take(3).to_vec()).collect();
+        let mut triple = || -> [BinExt; 3] { take(3).try_into().expect("three") };
+        let word_finals = (0..self.word_regions.len()).map(|_| triple()).collect();
+        let be_finals = (0..self.binext_regions.len()).map(|_| triple()).collect();
+        let fft_gkr = self.fft_gkr.as_ref().map(|fg| {
+            let cw_val = take(1)[0];
+            let layers = (0..fg.num_layers())
+                .map(|l| crate::fft_gkr::Radix4FftLayerProof {
+                    rounds: (0..fg.d_final() - 2 * l - 2).map(|_| take(4).try_into().expect("four")).collect(),
+                    finals: take(4).try_into().expect("four"),
+                })
+                .collect();
+            Radix4FftGkrProof { cw_val, layers }
+        });
+        let inner = (0..layout.bit_vars()).map(|_| take(2).try_into().expect("two")).collect();
+        let table_val = take(1)[0];
+        Some(UnifiedStepProof { outer, word_finals, be_finals, bshout: None, ring_frob: None, fft_gkr, inner, table_val })
+    }
+}
+
+/// [`UnifiedStepCo`] in `dsig_slab::hidden`'s mode, on the same prover and verifier as the
+/// transparent traits above: every message goes through the channel and the verifier computes
+/// on the mode's values. The payload is the sent field elements in send order
+/// ([`UnifiedStepProof::to_fields`]), read back by [`UnifiedStepSpec::proof_from_fields`]. A
+/// spec with a BinExtShout or RingFrob part, and prior claims (public only in a transparent
+/// run; a hiding run leaves every claim to the slab's batch), are refused in the hiding mode.
+impl Coprocessor for UnifiedStepCo<'_> {
+    type Proof = FieldPayload;
+    type Error = UnifiedError;
+
+    fn hidden_shape(&self, layout: &Layout) -> HiddenShape {
+        self.spec.hidden_shape(layout).unwrap_or(HiddenShape { sends: 0, products: 0 })
+    }
+
+    fn prove_in(&self, table: &Bits<'_>, _rng: &mut XofRng, tx: &mut Tx<'_>) -> Result<(FieldPayload, Vec<Claim>), UnifiedError> {
+        self.spec.hidden_shape(table.layout).ok_or(UnifiedError::Shape)?;
+        let (proof, claims) = self.prove_tx(table, tx)?;
+        Ok((FieldPayload::new(proof.to_fields().ok_or(UnifiedError::Shape)?), claims))
+    }
+
+    fn verify_in<A: Algebra>(
+        &self,
+        layout: &Layout,
+        proof: &FieldPayload,
+        a: &mut A,
+        t: &mut BinTranscript,
+    ) -> Result<Vec<(Vec<BinExt>, A::V)>, UnifiedError> {
+        let proof = self.spec.proof_from_fields(layout, proof.as_slice()).ok_or(UnifiedError::Shape)?;
+        self.verify_with(layout, &proof, a, t)
     }
 }
 
 impl<'a> UnifiedStepCo<'a> {
+    /// Prove in the mode of `tx`. The proof carries the values as sent; the claim carries the
+    /// table's true value. The first six inner rounds are projected from the prefix's messages,
+    /// then the prefix is replayed from the same position of `tx` (same pads, same draws) to
+    /// bind the weights at their point.
+    fn prove_tx(&self, table: &Bits<'_>, tx: &mut Tx<'_>) -> Result<(UnifiedStepProof, Vec<Claim>), UnifiedError> {
+        assert_eq!(table.words.len()*64,1usize<<table.layout.bit_vars());
+        let start = tx.mark();
+        let mut cross = crate::weight_sink::Cross::new(table.words);
+        let mut proof = self.prove_prefix_into(table, tx, &mut cross)?;
+        let (rounds, point) = cross.rounds(LABEL_UNI_INNER, tx);
+        let mut weights = vec![BinExt::ZERO; table.words.len()];
+        let mut bound = crate::weight_sink::Bound::new(&point, &mut weights);
+        let replayed = tx.replay(&start, |again| self.prove_prefix_into(table, again, &mut bound))?;
+        assert_eq!(proof, replayed, "deterministic prefix replay");
+        let (inner, rho, table_val) = crate::weight_sink::finish(
+            weights, table.words, LABEL_UNI_INNER, tx, rounds, point,
+        );
+        proof.inner = inner;
+        proof.table_val = tx.send(LABEL_UNI_VAL, &[table_val])[0];
+        Ok((proof, vec![(rho, table_val)]))
+    }
+
+    /// Verify in the mode of `a`; the claim's value is the mode's.
+    fn verify_with<A: Algebra>(
+        &self,
+        layout: &Layout,
+        proof: &UnifiedStepProof,
+        a: &mut A,
+        t: &mut BinTranscript,
+    ) -> Result<Vec<(Vec<BinExt>, A::V)>, UnifiedError> {
+        let (target, weight) = self.verify_prefix_in(layout, proof, a, t)?;
+        // 4. Verify single whole-table inner sumcheck.
+        let (rho, f_inner) = dsig_slab::hidden::verify_quad_rounds(a, t, LABEL_UNI_INNER, target, &proof.inner, layout.bit_vars())
+            .ok_or(UnifiedError::Shape)?;
+        let table_val = a.recv(t, LABEL_UNI_VAL, &[proof.table_val]).pop().ok_or(UnifiedError::Shape)?;
+        let w = weight(&rho);
+        if !a.zero(f_inner + table_val.clone() * w) {
+            return Err(UnifiedError::InnerFinal);
+        }
+        Ok(vec![(rho, table_val)])
+    }
+
     /// Stop before the linear table sumcheck. Both the projection and
     /// its replay must emit the same proof and additive weights.
-    fn prove_prefix_into(
-        &self, table: &Bits<'_>, t: &mut BinTranscript, w_table: &mut (impl WeightSink + ?Sized),
+    pub(crate) fn prove_prefix_into(
+        &self, table: &Bits<'_>, tx: &mut Tx<'_>, w_table: &mut (impl WeightSink + ?Sized),
     ) -> Result<UnifiedStepProof, UnifiedError> {
         let layout = table.layout;
-        self.bind_header(layout, t)?;
+        self.bind_header_in(layout, tx)?;
 
         // 1. Merged ragged degree-3 outer sumcheck covering ALL word_regions and binext_regions!
         let k_w = self.spec.word_regions.len();
@@ -817,8 +961,8 @@ impl<'a> UnifiedStepCo<'a> {
         let w_max = self.spec.max_outer_vars();
 
         let (outer, r_outer, word_finals, be_finals) = if k_total > 0 {
-            let tau = t.challenge_exts(w_max);
-            let alpha = t.challenge_ext();
+            let tau = tx.draw_challenges(w_max);
+            let alpha = tx.draw_challenge();
             // Prepare bit-packed word regions (`wm >= 6`) and BinExt regions (`wm >= 0`).
             let mut packed_w = Vec::with_capacity(k_w);
             for reg in &self.spec.word_regions {
@@ -868,28 +1012,37 @@ impl<'a> UnifiedStepCo<'a> {
             }
 
             let (rounds, point, mut word_finals) =
-                dsig_slab::word_ops::prove_mixed_zerocheck(&tau, alpha, packed_w, active_be, LABEL_UNI_OUTER, t);
+                dsig_slab::word_ops::prove_mixed_zerocheck_in(&tau, alpha, packed_w, active_be, LABEL_UNI_OUTER, tx);
             let be_finals = word_finals.split_off(k_w);
-            for fin in &word_finals {
-                t.absorb_ext(LABEL_UNI_W_FINALS, fin);
-            }
-            for fin in &be_finals {
-                t.absorb_ext(LABEL_UNI_BE_FINALS, fin);
-            }
+            let mut send = |label: &[u8], fins: Vec<[BinExt; 3]>| -> Vec<[BinExt; 3]> {
+                fins.iter().map(|fin| {
+                    let s = tx.send(label, fin);
+                    [s[0], s[1], s[2]]
+                }).collect()
+            };
+            let word_finals = send(LABEL_UNI_W_FINALS, word_finals);
+            let be_finals = send(LABEL_UNI_BE_FINALS, be_finals);
             (rounds, point, word_finals, be_finals)
         } else {
             (Vec::new(), Vec::new(), Vec::new(), Vec::new())
         };
 
         // 2b. Optional BinExt-native SelfShout sumchecks (folded into single inner sumcheck below!).
-        let bshout_res = self.spec.bshout.as_ref().map(|bs| bs.prove(layout, table.words, t));
+        // BinExtShout and RingFrob have only the transparent implementation.
+        let bshout_res = match &self.spec.bshout {
+            Some(bs) => Some(bs.prove(layout, table.words, tx.transparent().ok_or(UnifiedError::Shape)?)),
+            None => None,
+        };
         // 2c. Optional RingFrob 5-layer binary-tree GKR (folded into single inner sumcheck below!).
-        let rf_res = self.spec.ring_frob.as_ref().map(|rf| rf.prove(layout, table.words, t));
+        let rf_res = match &self.spec.ring_frob {
+            Some(rf) => Some(rf.prove(layout, table.words, tx.transparent().ok_or(UnifiedError::Shape)?)),
+            None => None,
+        };
         // 2d. Optional Radix-4 Additive FFT GKR (folded into single inner sumcheck below!).
-        let fft_res = self.spec.fft_gkr.as_ref().map(|fg| fg.prove(layout, table.words, t));
+        let fft_res = self.spec.fft_gkr.as_ref().map(|fg| fg.prove_in(layout, table.words, tx));
 
         // 3. Draw inner batching & sub-protocol challenges.
-        let alpha_in = t.challenge_ext();
+        let alpha_in = tx.draw_challenge();
         let mut a_cur = BinExt::ONE;
         let mut next_a = || {
             let v = a_cur;
@@ -906,7 +1059,7 @@ impl<'a> UnifiedStepCo<'a> {
 
         // 3b. Word regions inner weights (shared `gamma_w` across disjoint word regions!).
         if k_w > 0 {
-            let gamma = t.challenge_ext();
+            let gamma = tx.draw_challenge();
             let g2 = gamma.square();
             let eq_r_j = eq_table(&r_outer[..BIT_VARS]);
             for reg in &self.spec.word_regions {
@@ -974,14 +1127,14 @@ impl<'a> UnifiedStepCo<'a> {
 
         // 3c. BinExt regions inner weights (shared `gamma_be` & shared canonical tail point!).
         if k_be > 0 {
-            let gamma = t.challenge_ext();
+            let gamma = tx.draw_challenge();
             let g2 = gamma.square();
             let g3 = g2 * gamma;
             let max_sv = self.spec.binext_regions.iter().map(|r| r.slot_vars).max().unwrap_or(0);
             let max_lv = self.spec.binext_regions.iter().map(|r| r.lane_vars).max().unwrap_or(0);
-            let tau_tail_bit = t.challenge_exts(SLOT_BIT_VARS);
-            let tau_tail_slot_all = t.challenge_exts(max_sv);
-            let tau_tail_lane_all = t.challenge_exts(max_lv);
+            let tau_tail_bit = tx.draw_challenges(SLOT_BIT_VARS);
+            let tau_tail_slot_all = tx.draw_challenges(max_sv);
+            let tau_tail_lane_all = tx.draw_challenges(max_lv);
             let tail_bits = eq_table(&tau_tail_bit[..BIT_VARS]);
             let tail_words = eq_table(&tau_tail_bit[BIT_VARS..]);
 
@@ -1114,12 +1267,12 @@ impl<'a> UnifiedStepCo<'a> {
         // 3d. Link ranges, link triples, and dynamic public statement word pins (shared `tau_r, tau_l, tau_p`!).
         let sc_link = next_a();
         let (r_vars, l_vars, p_vars) = self.spec.link_dims();
-        let tau_b = t.challenge_exts(BIT_VARS);
-        let tau_r = t.challenge_exts(r_vars);
-        let tau_l = t.challenge_exts(l_vars);
-        let tau_p = t.challenge_exts(p_vars);
-        let beta_t = t.challenge_ext();
-        let beta_f = t.challenge_ext();
+        let tau_b = tx.draw_challenges(BIT_VARS);
+        let tau_r = tx.draw_challenges(r_vars);
+        let tau_l = tx.draw_challenges(l_vars);
+        let tau_p = tx.draw_challenges(p_vars);
+        let beta_t = tx.draw_challenge();
+        let beta_f = tx.draw_challenge();
 
         let eq_tb = eq_table(&tau_b);
         let eq_tr = eq_table(&tau_r);
@@ -1207,15 +1360,15 @@ impl<'a> UnifiedStepCo<'a> {
         // 3f. Optional BinTranscript word-duplex identity.
         if let Some(ts) = &self.spec.transcript {
             let sc_tr = next_a();
-            let zeta = t.challenge_ext();
-            let eta = t.challenge_ext();
+            let zeta = tx.draw_challenge();
+            let eta = tx.draw_challenge();
             ts.accumulate_weights(layout, sc_tr, zeta, eta, w_table);
         }
 
         // 3g. Optional SqueezeCheckSpec polynomial squeeze-stream binding (homogeneous, target += 0).
         if let Some(sq) = &self.spec.squeeze {
             let sc_sq = next_a();
-            let zeta_sqz = t.challenge_ext();
+            let zeta_sqz = tx.draw_challenge();
             sq.accumulate_weights(layout, sc_sq, zeta_sqz, w_table);
         }
 
@@ -1234,6 +1387,14 @@ impl<'a> UnifiedStepCo<'a> {
     pub(crate) fn verify_prefix<'b>(
         &'b self, layout: &'b Layout, proof: &UnifiedStepProof, t: &mut BinTranscript,
     ) -> Result<(BinExt, impl FnOnce(&[BinExt]) -> BinExt + use<'a, 'b>), UnifiedError> {
+        self.verify_prefix_in(layout, proof, &mut Plain, t)
+    }
+
+    /// [`Self::verify_prefix`] in the mode of `a`: the right-hand side is a value of the mode.
+    /// The hiding mode takes one product of hidden values per outer region (`A B` of its finals).
+    pub(crate) fn verify_prefix_in<'b, A: Algebra>(
+        &'b self, layout: &'b Layout, proof: &UnifiedStepProof, a: &mut A, t: &mut BinTranscript,
+    ) -> Result<(A::V, impl FnOnce(&[BinExt]) -> BinExt + use<'a, 'b, A>), UnifiedError> {
         self.bind_header(layout, t)?;
         let k_w = self.spec.word_regions.len();
         let k_be = self.spec.binext_regions.len();
@@ -1243,45 +1404,40 @@ impl<'a> UnifiedStepCo<'a> {
         }
 
         // 1. Merged ragged outer sumcheck verification.
-        let r_outer = if k_total > 0 {
+        let (r_outer, word_finals, be_finals) = if k_total > 0 {
             let w_max = self.spec.max_outer_vars();
             let tau = t.challenge_exts(w_max);
             let alpha = t.challenge_ext();
             let (r_outer, f_outer) =
-                verify_rounds(t, LABEL_UNI_OUTER, BinExt::ZERO, &proof.outer, w_max, 3)
+                dsig_slab::hidden::verify_rounds(a, t, LABEL_UNI_OUTER, A::V::from(BinExt::ZERO), &proof.outer, w_max, 3)
                     .ok_or(UnifiedError::Shape)?;
-            for fin in &proof.word_finals {
-                t.absorb_ext(LABEL_UNI_W_FINALS, fin);
-            }
-            for fin in &proof.be_finals {
-                t.absorb_ext(LABEL_UNI_BE_FINALS, fin);
-            }
+            let mut recv = |label: &[u8], fins: &[[BinExt; 3]]| -> Option<Vec<[A::V; 3]>> {
+                fins.iter().map(|fin| a.recv(t, label, fin).try_into().ok()).collect()
+            };
+            let word_finals = recv(LABEL_UNI_W_FINALS, &proof.word_finals).ok_or(UnifiedError::Shape)?;
+            let be_finals = recv(LABEL_UNI_BE_FINALS, &proof.be_finals).ok_or(UnifiedError::Shape)?;
             let eq_all = eq_eval(&tau, &r_outer);
             let mut suf_1_r = vec![BinExt::ONE; w_max + 1];
             for q in (0..w_max).rev() {
                 suf_1_r[q] = suf_1_r[q + 1] * (BinExt::ONE ^ r_outer[q]);
             }
-            let mut expected = BinExt::ZERO;
+            let mut expected = f_outer;
             let mut ap = BinExt::ONE;
-            for (m, reg) in self.spec.word_regions.iter().enumerate() {
-                let [va, vb, vc] = proof.word_finals[m];
-                expected ^= ap * eq_all * suf_1_r[reg.outer_vars()] * ((va * vb) ^ vc);
+            let regions = self.spec.word_regions.iter().map(StructWordRegion::outer_vars)
+                .chain(self.spec.binext_regions.iter().map(RowBinExtRegion::outer_vars));
+            for (vars, [va, vb, vc]) in regions.zip(word_finals.iter().chain(&be_finals).cloned()) {
+                expected = expected + (a.mul(va, vb) + vc) * (ap * eq_all * suf_1_r[vars]);
                 ap *= alpha;
             }
-            for (mb, reg) in self.spec.binext_regions.iter().enumerate() {
-                let [va, vb, vc] = proof.be_finals[mb];
-                expected ^= ap * eq_all * suf_1_r[reg.outer_vars()] * ((va * vb) ^ vc);
-                ap *= alpha;
-            }
-            if f_outer != expected {
+            if !a.zero(expected) {
                 return Err(UnifiedError::OuterFinal);
             }
-            r_outer
+            (r_outer, word_finals, be_finals)
         } else {
             if !proof.outer.is_empty() {
                 return Err(UnifiedError::Shape);
             }
-            Vec::new()
+            (Vec::new(), Vec::new(), Vec::new())
         };
 
         // 2b. Optional BinExtShout verification.
@@ -1298,34 +1454,36 @@ impl<'a> UnifiedStepCo<'a> {
         };
         // 2d. Optional Radix4FftGkr verification.
         let fft_ob = match (&self.spec.fft_gkr, &proof.fft_gkr) {
-            (Some(fg), Some(fg_proof)) => Some(fg.verify(fg_proof, t).ok_or(UnifiedError::Shape)?),
+            (Some(fg), Some(fg_proof)) => Some(fg.verify_in(a, fg_proof, t).ok_or(UnifiedError::Shape)?),
             (None, None) => None,
             _ => return Err(UnifiedError::Shape),
         };
 
-        self.linear_query(layout, Some(proof), 0, r_outer, bshout_ob, rf_ob, fft_ob, None, None, &mut |n| t.challenge_exts(n))
+        self.linear_query(layout, Some((&word_finals[..], &be_finals[..])), 0, r_outer, bshout_ob, rf_ob, fft_ob, None, None, &mut |n| t.challenge_exts(n))
     }
 
     /// Separate the public linear query from the transcript interpreter.
     /// With finals omitted, the caller reserves the first powers for its
     /// constrained prior claims. Zero scalar obligations then leave only
     /// the public correction and the registered table weight.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn linear_query<'b>(
+    /// The right-hand side is a value of the verifier's mode (`V`): the finals and the FFT
+    /// obligation's claims enter it linearly, everything else is public.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    pub(crate) fn linear_query<'b, V: Val>(
         &'b self,
         layout: &'b Layout,
-        finals: Option<&UnifiedStepProof>,
+        finals: Option<(&[[V; 3]], &[[V; 3]])>,
         skip_prior: usize,
         r_outer: Vec<BinExt>,
         bshout_ob: Option<crate::bshout::BinExtShoutObligation>,
         rf_ob: Option<crate::ring_frob_gkr::RingFrobGkrObligation>,
-        fft_ob: Option<crate::fft_gkr::Radix4FftGkrObligation>,
+        fft_ob: Option<crate::fft_gkr::Radix4FftGkrObligation<V>>,
         // Only the registered, separately decided matrix fold supplies
         // this value. All direct readers evaluate the full expression.
         static_link: Option<BinExt>,
         lifted: Option<Powers>,
         draw: &mut dyn FnMut(usize) -> Vec<BinExt>,
-    ) -> Result<(BinExt, impl FnOnce(&[BinExt]) -> BinExt + use<'a, 'b>), UnifiedError> {
+    ) -> Result<(V, impl FnOnce(&[BinExt]) -> BinExt + use<'a, 'b, V>), UnifiedError> {
         let k_w = self.spec.word_regions.len();
         let k_be = self.spec.binext_regions.len();
         // 3. Draw inner challenges & accumulate scalar target.
@@ -1346,7 +1504,9 @@ impl<'a> UnifiedStepCo<'a> {
             }
         };
 
+        // The public part of the right-hand side; the finals and the FFT claims join it at the end.
         let mut target = BinExt::ZERO;
+        let mut hidden = V::from(BinExt::ZERO);
 
         let mut prior_scales = Vec::with_capacity(self.prior_claims.len());
         for (_, v) in self.prior_claims {
@@ -1366,8 +1526,11 @@ impl<'a> UnifiedStepCo<'a> {
                 let r_i = &r_outer[BIT_VARS..BIT_VARS + rv];
                 let r_lane = &r_outer[BIT_VARS + rv..BIT_VARS + rv + reg.lane_vars];
                 let const_sum = StructuredWordCo::eval_region_const_sum(reg, &eq_r_j, r_i, r_lane, gamma);
-                let [va, vb, vc] = finals.map_or([BinExt::ZERO; 3], |proof| proof.word_finals[m]);
-                target ^= sc * (va ^ (gamma * vb) ^ (g2 * vc) ^ const_sum);
+                if let Some((word_finals, _)) = finals {
+                    let [va, vb, vc] = word_finals[m].clone();
+                    hidden = hidden + (va + vb * gamma + vc * g2) * sc;
+                }
+                target ^= sc * const_sum;
                 scales.push(sc);
             }
             (Some(gamma), scales, eq_r_j)
@@ -1388,8 +1551,11 @@ impl<'a> UnifiedStepCo<'a> {
                 let r_i = &r_outer[..rv];
                 let r_lane = &r_outer[rv..rv + reg.lane_vars];
                 let const_sum = RowSimdBinExtCo::eval_region_const_sum(reg, r_i, r_lane, gamma);
-                let [va, vb, vc] = finals.map_or([BinExt::ZERO; 3], |proof| proof.be_finals[m]);
-                target ^= sc * (va ^ (gamma * vb) ^ (g2 * vc) ^ const_sum);
+                if let Some((_, be_finals)) = finals {
+                    let [va, vb, vc] = be_finals[m].clone();
+                    hidden = hidden + (va + vb * gamma + vc * g2) * sc;
+                }
+                target ^= sc * const_sum;
                 scales.push(sc);
             }
             (Some(gamma), Some(tail), scales)
@@ -1434,7 +1600,7 @@ impl<'a> UnifiedStepCo<'a> {
         let fft_scales = if let Some(ob) = &fft_ob {
             let sc_cw = next_a();
             let sc_coeffs = next_a();
-            target ^= (sc_cw * ob.cw_val) ^ (sc_coeffs * ob.coeffs_val);
+            hidden = hidden + ob.cw_val.clone() * sc_cw + ob.coeffs_val.clone() * sc_coeffs;
             Some((sc_cw, sc_coeffs))
         } else {
             None
@@ -1461,7 +1627,7 @@ impl<'a> UnifiedStepCo<'a> {
             None
         };
 
-        Ok((target, move |rho: &[BinExt]| {
+        Ok((hidden + V::from(target), move |rho: &[BinExt]| {
             // 5. Evaluate total analytical weight `W_total(rho)`.
             let mut w_total = BinExt::ZERO;
 
@@ -1636,8 +1802,20 @@ mod tests {
         }
     }
 
-    #[test]
-    fn unified_step_co_combines_word_binext_links_transcript_and_prior_claims() {
+    /// A Keccak segment whose duplex capacity a word region chains and whose calls a recorded
+    /// transcript checks, an extension region of products, one three-way XOR link and one
+    /// public word, with a table that meets them.
+    struct Fixture {
+        layout: Layout,
+        words: Vec<u64>,
+        spec: UnifiedStepSpec,
+        keccak_co: KeccakCo,
+        pub_word_val: u64,
+        aux_start: usize,
+        k_seg: SegId,
+    }
+
+    fn fixture() -> Fixture {
         let mut rng = SplitMix64::new(0x1234_5678);
         let mut rand_ext = || BinExt([(); 5].map(|_| GF2_64(rng.next_u64())));
 
@@ -1750,6 +1928,12 @@ mod tests {
         assert!(spec.check_witness(&Bits { layout: &layout, words: &words }, &[pub_word_val]).is_ok());
 
         let keccak_co = KeccakCo { variant: Variant::TurboShake12, seg: k_seg, instances: 128 };
+        Fixture { layout, words, spec, keccak_co, pub_word_val, aux_start, k_seg }
+    }
+
+    #[test]
+    fn unified_step_co_combines_word_binext_links_transcript_and_prior_claims() {
+        let Fixture { layout, words, spec, keccak_co, pub_word_val, aux_start, k_seg } = fixture();
         let vk_digest = [0x5Au8; 50];
 
         let run = |tbl: Vec<u64>, dyn_val: u64| -> Result<(), ()> {
@@ -1766,7 +1950,7 @@ mod tests {
             let mut new_t = tp.clone();
             let (new, _) = uni.prove(&bits, &mut xrng, &mut new_t).unwrap();
             let mut weights = vec![BinExt::ZERO; 1 << layout.bit_vars()];
-            let mut old = uni.prove_prefix_into(&bits, &mut old_t, &mut weights).unwrap();
+            let mut old = uni.prove_prefix_into(&bits, &mut Tx::plain(&mut old_t), &mut weights).unwrap();
             let (rounds, _, value) = crate::structured::prove_quad_bits(weights, bits.words, LABEL_UNI_INNER, &mut old_t);
             old_t.absorb_ext(LABEL_UNI_VAL, &[value]);
             old.inner = rounds;
@@ -1799,6 +1983,138 @@ mod tests {
         let mut bad_tr = words;
         bad_tr[layout.word_range(k_seg).start + 16] ^= 1;
         assert!(run(bad_tr, pub_word_val).is_err());
+    }
+
+    // The transparent mode of the hiding implementation sends exactly the transparent prover's
+    // messages, with and without prior claims, and its verifier reaches the same claims on the
+    // same transcript.
+    #[test]
+    fn plain_mode_matches_the_transparent_prover() {
+        let f = fixture();
+        let bits = Bits { layout: &f.layout, words: &f.words };
+        let mut rng = XofRng::from_seed([5; 32]);
+        let mut tp = BinTranscript::new(b"uni-modes");
+        let mut sp = SlabProver::commit(f.layout.clone(), f.words.clone(), BinTarget::Classical128, b"u", &mut tp).unwrap();
+        sp.run(&f.keccak_co, &mut rng, &mut tp).unwrap();
+        let prior = sp.take_claims();
+        for prior_claims in [&prior[..], &[][..]] {
+            let uni = UnifiedStepCo { spec: &f.spec, vk_digest: [7; 50], dynamic_values: &[f.pub_word_val], prior_claims };
+            let (mut a, mut b) = (tp.clone(), tp.clone());
+            let (pa, ca) = CoProver::prove(&uni, &bits, &mut rng, &mut a).unwrap();
+            let (pb, cb) = uni.prove_in(&bits, &mut rng, &mut Tx::plain(&mut b)).unwrap();
+            assert_eq!(pa.to_fields().unwrap(), pb.as_slice());
+            assert_eq!(f.spec.proof_from_fields(&f.layout, pb.as_slice()).as_ref(), Some(&pa));
+            assert_eq!(pb.len(), uni.hidden_shape(&f.layout).sends);
+            assert_eq!(ca, cb);
+            assert_eq!(a.challenge_ext(), b.challenge_ext());
+
+            let (mut a, mut b) = (tp.clone(), tp.clone());
+            assert_eq!(CoVerifier::verify(&uni, &f.layout, &pa, &mut a).unwrap(), ca);
+            assert_eq!(uni.verify_in(&f.layout, &pb, &mut Plain, &mut b).unwrap(), ca);
+            assert_eq!(a.challenge_ext(), b.challenge_ext());
+        }
+    }
+
+    /// [`UnifiedStepCo`] proved and verified in `dsig_slab::hidden`'s mode on the uniform opening.
+    mod hidden {
+        use super::*;
+        use crate::fft_gkr::{CodewordOrder, eval_additive_fft_layers, write_planar_cw};
+        use dsig_binfield::BinZkProfile;
+        use dsig_slab::BinExtSystem;
+        use dsig_slab::zk::{ZkSlabError, ZkSlabProver, ZkSlabVerifier};
+
+        /// Commit `words`, run `prover` hiding, open; a fresh receiver replays `receiver` (the same
+        /// coprocessor, possibly with another public statement) and checks the opening.
+        fn hidden(layout: &Layout, words: &[u64], prover: &UnifiedStepCo<'_>, receiver: &UnifiedStepCo<'_>) -> Result<(), String> {
+            let shapes = vec![prover.hidden_shape(layout).mask_shape()];
+            let mut rng = XofRng::from_seed([3; 32]);
+            for _ in 0..16 {
+                let mut t = BinTranscript::new(b"uni-hidden");
+                let mut p = ZkSlabProver::commit_uniform(layout.clone(), words, &shapes, b"stmt", BinZkProfile::Everyday80, &mut rng, &mut t)
+                    .map_err(|e| format!("commit: {e:?}"))?;
+                let proof = p.run_hidden(prover, &mut rng, &mut t).map_err(|e| format!("prove: {e:?}"))?;
+                assert_eq!(proof.products().len(), prover.hidden_shape(layout).products);
+                let opening = match p.open_uniform(&mut t) {
+                    Ok(o) => o,
+                    Err(ZkSlabError::GeneralPosition) => continue,
+                    Err(e) => return Err(format!("open: {e:?}")),
+                };
+                let mut t = BinTranscript::new(b"uni-hidden");
+                let mut v = ZkSlabVerifier::new_uniform(layout.clone(), &shapes, &opening, b"stmt", BinZkProfile::Everyday80, &mut t)
+                    .map_err(|e| format!("receiver: {e:?}"))?;
+                v.run_hidden(receiver, &proof, &mut t).map_err(|e| format!("run: {e:?}"))?;
+                return v.finish_uniform(&opening, &mut t).map_err(|e| format!("finish: {e:?}"));
+            }
+            Err("general position retries exhausted".into())
+        }
+
+        fn co<'a>(spec: &'a UnifiedStepSpec, values: &'a [u64], prior_claims: &'a [Claim]) -> UnifiedStepCo<'a> {
+            UnifiedStepCo { spec, vk_digest: [7; 50], dynamic_values: values, prior_claims }
+        }
+
+        #[test]
+        fn hidden_mode_proves_regions_links_transcript_and_public_words() {
+            let f = fixture();
+            let (public, other) = ([f.pub_word_val], [f.pub_word_val ^ 1]);
+            let uni = co(&f.spec, &public, &[]);
+            assert_eq!(uni.hidden_shape(&f.layout).products, 2);
+            hidden(&f.layout, &f.words, &uni, &uni).unwrap();
+            // The receiver's public word is not the table's.
+            assert!(hidden(&f.layout, &f.words, &uni, &co(&f.spec, &other, &[])).is_err());
+            // A table whose three-way XOR link fails: the prover's checks of its own pads stop it.
+            let mut bad = f.words.clone();
+            bad[f.aux_start + 20] ^= 1;
+            assert_eq!(hidden(&f.layout, &bad, &uni, &uni).unwrap_err(), "prove: Masks");
+            // Prior claims are public only in a transparent run.
+            let prior = [(vec![BinExt::ZERO; f.layout.bit_vars()], BinExt::ONE)];
+            let with_prior = co(&f.spec, &public, &prior);
+            assert!(hidden(&f.layout, &f.words, &with_prior, &with_prior).is_err());
+        }
+
+        #[test]
+        fn hidden_mode_proves_the_fft_relation() {
+            let (total_folds, final_vars, log_inv_rate) = (4usize, 6usize, 3usize);
+            let d_final = final_vars + log_inv_rate;
+            let layout = Layout::new(&[("cw", 6 + d_final + 3), ("coeffs", SLOT_BIT_VARS + final_vars)]).unwrap();
+            let fg = Radix4FftGkrSpec {
+                order: CodewordOrder::Planar,
+                d0: total_folds + d_final,
+                total_folds,
+                final_vars,
+                log_inv_rate,
+                cw_seg: layout.id("cw").unwrap(),
+                coeffs_seg: layout.id("coeffs").unwrap(),
+                coeffs_sub: 0,
+                batch_vars: 0,
+            };
+            let mut rng = dsig_field::rng::SplitMix64::new(0x0ff7);
+            let coeffs: Vec<BinExt> = (0..1 << final_vars).map(|_| BinExt([(); 5].map(|_| GF2_64(rng.next_u64())))).collect();
+            let mut words = vec![0u64; layout.words()];
+            let code = eval_additive_fft_layers(&coeffs, fg.d0, total_folds, final_vars, log_inv_rate);
+            write_planar_cw(&mut words[layout.word_range(fg.cw_seg)], d_final, &code[0]);
+            for (i, &c) in coeffs.iter().enumerate() {
+                BinExtSystem::write_slot(&mut words[layout.word_range(fg.coeffs_seg)], i, c);
+            }
+            let spec = UnifiedStepSpec {
+                word_regions: vec![],
+                binext_regions: vec![],
+                link_ranges: vec![],
+                link_triples: vec![],
+                dynamic_positions: vec![],
+                min_link_dims: [0; 3],
+                bshout: None,
+                ring_frob: None,
+                fft_gkr: Some(fg),
+                transcript: None,
+                squeeze: None,
+            };
+            let uni = UnifiedStepCo { spec: &spec, vk_digest: [9; 50], dynamic_values: &[], prior_claims: &[] };
+            assert_eq!(uni.hidden_shape(&layout), HiddenShape { sends: fg.sends() + 2 * layout.bit_vars() + 1, products: 0 });
+            hidden(&layout, &words, &uni, &uni).unwrap();
+            // One codeword position that is not the transform of the coefficients.
+            words[layout.word_range(fg.cw_seg).start + 5] ^= 1 << 9;
+            assert_eq!(hidden(&layout, &words, &uni, &uni).unwrap_err(), "prove: Masks");
+        }
     }
 }
 

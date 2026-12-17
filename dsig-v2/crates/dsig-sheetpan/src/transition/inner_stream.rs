@@ -5,6 +5,7 @@
 use super::{LABEL_UNI_INNER, UnifiedError, UnifiedStepCo, UnifiedStepProof};
 use crate::weight_sink::{Bound, Cross, WeightSink, finish};
 use dsig_binfield::{BinExt, BinTranscript};
+use dsig_slab::hidden::Tx;
 use dsig_slab::{Bits, Claim, Layout};
 
 type Inner = (Vec<[BinExt; 2]>, Vec<BinExt>, BinExt);
@@ -48,7 +49,7 @@ pub(crate) fn many_inner(
     for (i, (co, _)) in views.iter().enumerate() {
         let local = table(i);
         let mut cross = Cross::new(local.words);
-        proofs.push(co.prove_prefix_into(&local, t, &mut cross)?);
+        proofs.push(co.prove_prefix_into(&local, &mut Tx::plain(t), &mut cross)?);
         crosses.push(cross);
     }
     let (scales, coeffs) = mix(t);
@@ -62,11 +63,11 @@ pub(crate) fn many_inner(
     for ((z, _), &c) in boundary.iter().zip(&coeffs) {
         joint.add_eq(z, c);
     }
-    let (rounds, point) = joint.rounds(LABEL_UNI_INNER, t);
+    let (rounds, point) = joint.rounds(LABEL_UNI_INNER, &mut Tx::plain(t));
     let mut weights = vec![BinExt::ZERO; words.len()];
     for (i, (co, _)) in views.iter().enumerate() {
         let mut slice = Bound::scaled(&point, &mut weights[i * n..(i + 1) * n], scales[i]);
-        if proofs[i] != co.prove_prefix_into(&table(i), &mut replay, &mut slice)? {
+        if proofs[i] != co.prove_prefix_into(&table(i), &mut Tx::plain(&mut replay), &mut slice)? {
             return Err(UnifiedError::Shape);
         }
     }
@@ -76,7 +77,7 @@ pub(crate) fn many_inner(
     }
     Ok((
         proofs,
-        finish(weights, words, LABEL_UNI_INNER, t, rounds, point),
+        finish(weights, words, LABEL_UNI_INNER, &mut Tx::plain(t), rounds, point),
     ))
 }
 
@@ -191,7 +192,7 @@ mod tests {
                     words: &words[i * n..(i + 1) * n],
                 };
                 assert_eq!(
-                    view(i).prove_prefix_into(&table, &mut dense, dst).unwrap(),
+                    view(i).prove_prefix_into(&table, &mut Tx::plain(&mut dense), dst).unwrap(),
                     proofs[i]
                 );
             }

@@ -13,6 +13,7 @@ use dsig_field::rng::XofRng;
 use dsig_field::sumcheck::{encode_round_evals, verify_rounds};
 use dsig_slab::binext_mul::{SLOT_BIT_VARS, SLOT_WORD_STRIDE, tilde_beta_frob};
 use dsig_binfield::wire::{Reader, Writer};
+use dsig_slab::hidden::{Algebra, Plain, Tx};
 use dsig_slab::{Bits, Claim, CoProver, CoVerifier, Layout, SegId};
 
 pub const LABEL_FFT_BIND: &[u8] = b"dsig-recursion/fft-gkr/v1";
@@ -653,14 +654,16 @@ impl Radix4FftGkrProof {
 }
 
 /// Verified challenges and scalar claims folded directly into `UnifiedStepCo`'s single inner sumcheck.
+/// The two claims are values of the verifier's mode ([`dsig_slab::hidden::Algebra::V`]): field
+/// elements in the transparent mode, hidden values in the hiding mode.
 #[derive(Clone, Debug)]
-pub struct Radix4FftGkrObligation {
+pub struct Radix4FftGkrObligation<V = BinExt> {
     pub r0: Vec<BinExt>,
     /// The block coordinate, empty for a single codeword.
     pub r_batch: Vec<BinExt>,
     pub r_coeffs: Vec<BinExt>,
-    pub cw_val: BinExt,
-    pub coeffs_val: BinExt,
+    pub cw_val: V,
+    pub coeffs_val: V,
 }
 
 /// Physical order of the two word axes. Tuple order shares the
@@ -765,18 +768,35 @@ impl Radix4FftGkrSpec {
         if self.batch_vars == 0 { Vec::new() } else { t.challenge_exts(self.batch_vars) }
     }
 
+    /// The field elements the prover sends: `cw_val`, then per layer its rounds and four finals.
+    pub fn sends(&self) -> usize {
+        1 + (0..self.num_layers()).map(|l| 4 * (self.d_final() - 2 * l - 2) + 4).sum::<usize>()
+    }
+
+    /// The transparent prover: [`Self::prove_in`] on the transparent channel.
     pub fn prove(
         &self,
         layout: &Layout,
         words: &[u64],
         t: &mut BinTranscript,
     ) -> (Radix4FftGkrProof, Radix4FftGkrObligation) {
+        self.prove_in(layout, words, &mut Tx::plain(t))
+    }
+
+    /// Prove in the mode of `tx`. The proof carries the values as sent; the obligation carries
+    /// their true values.
+    pub fn prove_in(
+        &self,
+        layout: &Layout,
+        words: &[u64],
+        tx: &mut Tx<'_>,
+    ) -> (Radix4FftGkrProof, Radix4FftGkrObligation) {
         let d_final = self.d_final();
         let n_cw = 1usize << d_final;
         let n_coeffs = 1usize << self.final_vars;
 
-        let r0 = t.challenge_exts(d_final);
-        let r_batch = self.draw_batch(t);
+        let r0 = tx.draw_challenges(d_final);
+        let r_batch = if self.batch_vars == 0 { Vec::new() } else { tx.draw_challenges(self.batch_vars) };
         let eq_batch = eq_table(&r_batch);
 
         // The transform is linear and the same in every block, so the
@@ -808,7 +828,7 @@ impl Radix4FftGkrSpec {
             });
             acc ^ (eb * at_r0)
         });
-        t.absorb_ext(LABEL_R4FFT_CW_VAL, &[cw_val]);
+        let cw_sent = tx.send(LABEL_R4FFT_CW_VAL, &[cw_val])[0];
 
         let subs = Subspaces::coset(self.d0, self.total_folds + self.final_vars);
         let eval_nodes = [BinExt::domain_node(2), BinExt::domain_node(3), BinExt::domain_node(4)];
@@ -897,10 +917,10 @@ impl Radix4FftGkrSpec {
                     }
                 }
                 let msg = deg4_evals_to_monomial_c0234(evals);
-                t.absorb_ext(LABEL_R4FFT_LAYER, &msg);
-                let r = t.challenge_ext();
+                let sent = tx.send(LABEL_R4FFT_LAYER, &msg);
+                let r = tx.draw_challenge();
                 v_cur = deg4_monomial_next_claim(v_cur, msg, r);
-                rounds.push(msg);
+                rounds.push([sent[0], sent[1], sent[2], sent[3]]);
                 rho_j.push(r);
                 e_tbl = fold(&e_tbl, r);
                 a_tbl = fold(&a_tbl, r);
@@ -910,9 +930,9 @@ impl Radix4FftGkrSpec {
                 }
             }
             let finals = [f[0][0], f[1][0], f[2][0], f[3][0]];
-            t.absorb_ext(LABEL_R4FFT_FIN, &finals);
-            let beta0 = t.challenge_ext();
-            let beta1 = t.challenge_ext();
+            let sent = tx.send(LABEL_R4FFT_FIN, &finals);
+            let beta0 = tx.draw_challenge();
+            let beta1 = tx.draw_challenge();
             let lo = finals[0] ^ (beta0 * (finals[0] ^ finals[1]));
             let hi = finals[2] ^ (beta0 * (finals[2] ^ finals[3]));
             v_cur = lo ^ (beta1 * (lo ^ hi));
@@ -923,28 +943,40 @@ impl Radix4FftGkrSpec {
             next_r.push(beta1);
             next_r.extend_from_slice(r_b);
             r_cur = next_r;
-            layers.push(Radix4FftLayerProof { rounds, finals });
+            layers.push(Radix4FftLayerProof { rounds, finals: [sent[0], sent[1], sent[2], sent[3]] });
         }
 
         let r_coeffs: Vec<BinExt> = (0..self.final_vars).map(|k| r_cur[d_final - 1 - k]).collect();
         (
-            Radix4FftGkrProof { cw_val, layers },
+            Radix4FftGkrProof { cw_val: cw_sent, layers },
             Radix4FftGkrObligation { r0, r_batch, r_coeffs, cw_val, coeffs_val: v_cur },
         )
     }
 
+    /// The transparent verifier: [`Self::verify_in`] in the transparent mode.
     pub fn verify(&self, proof: &Radix4FftGkrProof, t: &mut BinTranscript) -> Option<Radix4FftGkrObligation> {
+        self.verify_in(&mut Plain, proof, t)
+    }
+
+    /// Verify in the mode of `a`. Every check is linear in the sent values, so the hiding mode
+    /// takes no product of hidden values.
+    pub fn verify_in<A: Algebra>(
+        &self,
+        a: &mut A,
+        proof: &Radix4FftGkrProof,
+        t: &mut BinTranscript,
+    ) -> Option<Radix4FftGkrObligation<A::V>> {
         let d_final = self.d_final();
         if proof.layers.len() != self.num_layers() {
             return None;
         }
         let r0 = t.challenge_exts(d_final);
         let r_batch = self.draw_batch(t);
-        t.absorb_ext(LABEL_R4FFT_CW_VAL, &[proof.cw_val]);
+        let cw_val = a.recv(t, LABEL_R4FFT_CW_VAL, &[proof.cw_val]).pop()?;
 
         let subs = Subspaces::coset(self.d0, self.total_folds + self.final_vars);
         let mut r_cur = r0.clone();
-        let mut v_cur = proof.cw_val;
+        let mut v_cur = cw_val.clone();
 
         for (l, lp) in proof.layers.iter().enumerate() {
             let s0 = 2 * l;
@@ -961,10 +993,12 @@ impl Radix4FftGkrSpec {
 
             let mut claim = v_cur;
             let mut rho_j = Vec::with_capacity(q_bits);
-            for &msg in &lp.rounds {
-                t.absorb_ext(LABEL_R4FFT_LAYER, &msg);
+            for msg in &lp.rounds {
+                let [c0, c2, c3, c4]: [A::V; 4] = a.recv(t, LABEL_R4FFT_LAYER, msg).try_into().ok()?;
                 let r = t.challenge_ext();
-                claim = deg4_monomial_next_claim(claim, msg, r);
+                // `deg4_monomial_next_claim` written out as a linear form in the claim and message.
+                let r2 = r.square();
+                claim = c0 + claim * r + c2 * (r2 ^ r) + c3 * ((r2 * r) ^ r) + c4 * (r2.square() ^ r);
                 rho_j.push(r);
             }
 
@@ -982,18 +1016,18 @@ impl Radix4FftGkrSpec {
             let b_u1 = b_val ^ r_u1;
             let a_u1k = a_val ^ u1_k;
             let c11 = (a_val * b_u1) ^ (u1_k * (b_val ^ BinExt::ONE));
-            let [v00, v01, v10, v11] = lp.finals;
-            let rhs = eq_eval(r_j, &rho_j) * (v00 ^ (b_u1 * v01) ^ (a_u1k * v10) ^ (c11 * v11));
-            if claim != rhs {
+            let [v00, v01, v10, v11]: [A::V; 4] = a.recv(t, LABEL_R4FFT_FIN, &lp.finals).try_into().ok()?;
+            let eq = eq_eval(r_j, &rho_j);
+            let rhs = v00.clone() * eq + v01.clone() * (b_u1 * eq) + v10.clone() * (a_u1k * eq) + v11.clone() * (c11 * eq);
+            if !a.zero(claim + rhs) {
                 return None;
             }
 
-            t.absorb_ext(LABEL_R4FFT_FIN, &lp.finals);
             let beta0 = t.challenge_ext();
             let beta1 = t.challenge_ext();
-            let lo = v00 ^ (beta0 * (v00 ^ v01));
-            let hi = v10 ^ (beta0 * (v10 ^ v11));
-            v_cur = lo ^ (beta1 * (lo ^ hi));
+            let lo = v00 * (BinExt::ONE ^ beta0) + v01 * beta0;
+            let hi = v10 * (BinExt::ONE ^ beta0) + v11 * beta0;
+            v_cur = lo * (BinExt::ONE ^ beta1) + hi * beta1;
 
             let mut next_r = Vec::with_capacity(d_final);
             next_r.extend_from_slice(&rho_j);
@@ -1004,7 +1038,7 @@ impl Radix4FftGkrSpec {
         }
 
         let r_coeffs: Vec<BinExt> = (0..self.final_vars).map(|k| r_cur[d_final - 1 - k]).collect();
-        Some(Radix4FftGkrObligation { r0, r_batch, r_coeffs, cw_val: proof.cw_val, coeffs_val: v_cur })
+        Some(Radix4FftGkrObligation { r0, r_batch, r_coeffs, cw_val, coeffs_val: v_cur })
     }
 
     /// Accumulate BOTH planar `CW~(r0)` (`sc_cw`) and `final_coeffs~(r_coeffs)` (`sc_coeffs`)
@@ -1053,10 +1087,10 @@ impl Radix4FftGkrSpec {
     }
 
     /// Analytical evaluation at whole-table point `rho` matching [`Self::accumulate_weights`].
-    pub fn eval_weight(
+    pub fn eval_weight<V>(
         &self,
         layout: &Layout,
-        ob: &Radix4FftGkrObligation,
+        ob: &Radix4FftGkrObligation<V>,
         sc_cw: BinExt,
         sc_coeffs: BinExt,
         rho: &[BinExt],
