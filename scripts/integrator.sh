@@ -139,7 +139,10 @@ export CARGO_TARGET_DIR=${JOB_TARGET:-$R/target} CARGO_TERM_COLOR=never ${JOB_EN
 SWARM_MEM_MAX=$cap swarm-build bash -c 'cg=/sys/fs/cgroup\$(cut -d: -f3 /proc/self/cgroup); $q; rc=\$?; cat \$cg/memory.peak > $Lh/$id.peak 2>/dev/null; grep oom_kill \$cg/memory.events > $Lh/$id.oom 2>/dev/null; exit \$rc'"
   printf '%s\n' "$cmd" | hssh "$h" "mkdir -p $Lh && cat > $Lh/$id.sh" || { local e=$?; RC=255; PEAK=0; log "rjob $h $id: writing the job script failed (exit $e)"; return; }
   # The PID file holds timeout's PID, which leads the job's process group: kill -- -<pid> stops it.
-  hssh "$h" "cd $Lh && nohup setsid bash -c 'timeout $tl bash $id.sh > $id.log 2>&1 < /dev/null & echo \$! > $id.pid; wait \$!; echo \$? > $id.rc' > /dev/null 2>&1 < /dev/null &" < /dev/null \
+  # Only nohup is backgrounded: `cd X && nohup ... &` would background the whole list in a subshell
+  # that keeps ssh's channel open and waits for the job, so the launch returned only when the job
+  # ended, and from 12:18 (two-minute bound) every job over two minutes looked like a failed launch.
+  hssh "$h" "cd $Lh || exit 1; nohup setsid bash -c 'timeout $tl bash $id.sh > $id.log 2>&1 < /dev/null & echo \$! > $id.pid; wait \$!; echo \$? > $id.rc' > /dev/null 2>&1 < /dev/null &" < /dev/null \
     || { local e=$?; RC=255; PEAK=0; log "rjob $h $id: launching failed (exit $e); the job may still run"; return; }
   deadline=$(( $(date +%s) + $(sed -E 's/h$/*3600/; s/m$/*60/' <<< "$tl" | bc) + 900 ))
   local fails=0 r

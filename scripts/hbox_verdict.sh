@@ -251,7 +251,9 @@ while read -r o; do
 done < <(bash "$STAGE/scripts/emit-all" --outputs)
 rsync -rlc --no-times --delete --exclude .lake/ --exclude /target/ ${PROTECT[@]+"${PROTECT[@]}"} \
   -e "ssh -o ServerAliveInterval=15" "$STAGE/" "hbox:$D/src/"
-"${SSH[@]}" "cd $D/src && nohup setsid timeout 8h bash scripts/hbox_verdict.sh --on-hbox $D/logs/$RUN ${SEL[*]+${SEL[*]}} > $D/logs/$RUN/driver.log 2>&1 < /dev/null & echo \$! > $D/run/verdict.pid; echo $REV $SHA ${WITH[*]+with ${WITH[*]}} > $D/logs/$RUN/rev"
+# Only nohup is backgrounded (`cd X && nohup ... &` would leave a subshell holding ssh's channel
+# until the run ends, and $! would name that subshell instead of timeout, the group leader).
+"${SSH[@]}" "cd $D/src || exit 1; nohup setsid timeout 8h bash scripts/hbox_verdict.sh --on-hbox $D/logs/$RUN ${SEL[*]+${SEL[*]}} > $D/logs/$RUN/driver.log 2>&1 < /dev/null & echo \$! > $D/run/verdict.pid; echo $REV $SHA ${WITH[*]+with ${WITH[*]}} > $D/logs/$RUN/rev"
 echo "hbox_verdict: run $RUN ($REV = $SHA) started; scripts/hbox_verdict.sh --show $RUN"
 if [ "$WAIT" -eq 1 ]; then
   while running; do sleep 60; done
