@@ -26,7 +26,7 @@ namespace Dsig.Verifier.ArxCRun
 
 open Dsig.Piop Dsig.Piop.Twist CommRingOps LawfulCommRing
 open Dsig.Verifier.ArxCSound
-open Dsig.Verifier.ArxCLag (getD_cur getD_old)
+open Dsig.Verifier.ArxCLag (getD_cur getD_old pre_congr)
 
 set_option autoImplicit false
 
@@ -244,5 +244,57 @@ theorem cubicRounds_eq (t : Tok env) (dn : UInt64) (claim : F) (V tag : UInt64)
       rw [hdn3, getD_old _ _ _ (by omega)]; exact hXd i hi)]
   simp only [St.mk.injEq, Nat.add_assoc, and_self, and_true]
   rfl
+
+/-! ## Gathered points, powers and products -/
+
+/-- **`pointOf` gathers the rounds' challenges**: entry `rb + 1 + w j + (w - 2)` for `j < vars`,
+all already on the list. -/
+theorem pointOf_eq (t : Tok env) (rb w vars : UInt64)
+    (hin : rb.toNat + 1 + w.toNat * vars.toNat ≤ t.s.length) (hw : 2 ≤ w.toNat)
+    (hL : t.s.length + vars.toNat < 2 ^ 64) :
+    ArxC.pointOf (H := Model env) t rb w vars
+      = ({ t with s := (t.s ++ (List.range vars.toNat).map
+          (fun j => t.s.getD (rb.toNat + 1 + w.toNat * j + (w.toNat - 2)) zero)) } : St F) := by
+  unfold ArxC.pointOf
+  refine pushAll_eq t vars _ _ fun j hj => ?_
+  have hwj : w.toNat * j + w.toNat ≤ w.toNat * vars.toNat := by
+    have := Nat.mul_le_mul_left w.toNat (show j + 1 ≤ vars.toNat by omega)
+    rw [Nat.mul_succ] at this; exact this
+  have hidx : (rb + 1 + w * UInt64.ofNat j + (w - 2)).toNat = rb.toNat + 1 + w.toNat * j + (w.toNat - 2) := by
+    have hw2 : (w - 2).toNat = w.toNat - 2 :=
+      UInt64.toNat_sub_of_le _ _ (UInt64.le_iff_toNat_le.2 (by simpa using hw))
+    have hmul : (w * UInt64.ofNat j).toNat = w.toNat * j := by
+      rw [UInt64.toNat_mul, u_ofNat (by omega), Nat.mod_eq_of_lt (by omega)]
+    rw [u_add (by rw [hw2, u_add (by rw [hmul, u_add (by simp; omega)]; simp; omega), hmul,
+        u_add (by simp; omega)]; simp; omega),
+      hw2, u_add (by rw [hmul, u_add (by simp; omega)]; simp; omega), hmul, u_add (by simp; omega)]
+    simp
+  rw [get_def, hidx, getD_old _ _ _ (by omega)]
+
+theorem pre_const_npow (h : F) : ∀ m, pre (fun _ => h) m = Dsig.BinField.npow h m
+  | 0 => rfl
+  | m + 1 => by
+    show mul (pre (fun _ => h) m) h = mul h (Dsig.BinField.npow h m)
+    rw [pre_const_npow h m, mul_comm]
+
+/-- `pow h k` is `h^k`. -/
+theorem pow_eq (h : Model env) (k : UInt64) : (ArxC.pow (H := Model env) h k : F) = Dsig.BinField.npow (h : F) k.toNat := by
+  unfold ArxC.pow
+  rw [prod_eq, pre_const_npow]
+
+/-- `onePlus t xb lo hi` is `Π_{q < hi - lo} (1 + x_(lo + q))`. -/
+theorem onePlus_eq (t : Tok env) (xb lo hi : UInt64) (hl : lo ≤ hi)
+    (hb : xb.toNat + hi.toNat < 2 ^ 64) :
+    (ArxC.onePlus (H := Model env) t xb lo hi : F)
+      = pre (fun q => add one (t.s.getD (xb.toNat + lo.toNat + q) zero)) (hi.toNat - lo.toNat) := by
+  unfold ArxC.onePlus
+  rw [prod_eq, UInt64.toNat_sub_of_le _ _ hl]
+  have hl' : lo.toNat ≤ hi.toNat := UInt64.le_iff_toNat_le.1 hl
+  refine pre_congr _ fun q hq => ?_
+  show add one (t.s.getD (xb + lo + UInt64.ofNat q).toNat zero) = _
+  rw [u_add (by rw [u_add (by omega), u_ofNat (by omega)]; omega), u_add (by omega), u_ofNat (by omega)]
+
+#assert_std_axioms top_eq getD_flatMap pins_eq draws_eq recvs_eq loop_inv cubicRounds_eq pointOf_eq
+  pow_eq onePlus_eq
 
 end Dsig.Verifier.ArxCRun
