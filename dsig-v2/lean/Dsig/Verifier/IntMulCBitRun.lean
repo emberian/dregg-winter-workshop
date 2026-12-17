@@ -265,4 +265,84 @@ theorem tgt_eq : (tgtC env t3 : F)
 
 end Target
 
+/-! ## The bit sum-check, `θ` and the split -/
+
+section Bits
+
+variable (env)
+
+noncomputable def bT17 (t3 : Tok env) : Tok env := IntMulC.quadRounds (H := Model env) (bT16 env t3) (tgtC env t3) 6 16
+
+noncomputable def bT18 (t3 : Tok env) : Tok env :=
+  IntMulC.pointOf (H := Model env) (bT17 env t3) (IntMulC.Ops.len (H := Model env) (bT16 env t3)) 4 6
+
+noncomputable def bT19 (t3 : Tok env) : Tok env := IntMulC.Ops.recv (H := Model env) (bT18 env t3) 19 1
+
+/-- `θ`: the bit sum-check's six challenges. -/
+noncomputable def thv (t3 : Tok env) : List F := (env.ch.drop ((b2Fn env t3).d + 1)).take 6
+
+/-- The bit sum-check's rounds as `roundsSt` pushes them. -/
+noncomputable def bitQ (t3 : Tok env) : List F → List F := fun p => stratAt env ((b2Fn env t3).d + 1) p 16
+
+end Bits
+
+section BitTokens
+
+variable (hW : WordsOk env.w) (t3 : Tok env) (hL : (b2Fn env t3).s.length < 2 ^ 40)
+  (hN : (b2Fn env t3).d + 7 ≤ env.ch.length)
+include hW hL hN
+
+theorem bT16_d : (bT16 env t3).d = (b2Fn env t3).d + 1 := by rw [bT16_eq hW t3 (by omega)]
+
+theorem bT16_len : (bT16 env t3).s.length = (b2Fn env t3).s.length + 1 + (2 * (decode env.w).K + 2 * (decode env.w).G + 1) := by
+  rw [bT16_eq hW t3 (by omega)]; simp; omega
+
+theorem thv_length : (thv env t3).length = 6 := by unfold thv; simp; omega
+
+/-- **The bit sum-check**: six compiled quadratic rounds of message `16` from the target. -/
+theorem bT17_s : (bT17 env t3).s = (bT16 env t3).s ++ (tgtC env t3 : F) :: rBlock (bitQ env t3) 2 [] (tgtC env t3) (thv env t3) := by
+  have hK := K_lt20 hW; have hG := G_lt hW
+  unfold bT17
+  rw [show (6 : UInt64) = UInt64.ofNat 6 from rfl, quadRounds_eq _ _ _ _ (by rw [bT16_d hW t3 hL hN]; omega)
+    (by rw [bT16_len hW t3 hL hN]; omega)]
+  simp only [roundsSt, List.take_take, Nat.min_self, bT16_d hW t3 hL hN]
+  rfl
+
+theorem bT17_d : (bT17 env t3).d = (b2Fn env t3).d + 7 := by
+  have hK := K_lt20 hW; have hG := G_lt hW
+  unfold bT17
+  rw [show (6 : UInt64) = UInt64.ofNat 6 from rfl, quadRounds_eq _ _ _ _ (by rw [bT16_d hW t3 hL hN]; omega)
+    (by rw [bT16_len hW t3 hL hN]; omega)]
+  simp only [roundsSt, bT16_d hW t3 hL hN]
+
+theorem bT17_ok : (bT17 env t3).ok = (b2Fn env t3).ok := by
+  unfold bT17; rw [quadRounds_ok, bT16_eq hW t3 (by omega)]
+
+theorem bT17_len : (bT17 env t3).s.length = (bT16 env t3).s.length + 1 + 4 * 6 := by
+  rw [bT17_s hW t3 hL hN]; simp [rBlock_length, thv_length hW t3 hL hN]
+
+/-- The bit sum-check's last claim `f`. -/
+theorem bT17_claim : (bT17 env t3).s.getD ((bT16 env t3).s.length + 4 * 6) zero
+    = scRunC (bitQ env t3) 2 [] (tgtC env t3) (thv env t3) := by
+  rw [bT17_s hW t3 hL hN, getD_mid, ← rBlock_claim, thv_length hW t3 hL hN]
+
+/-- **`θ`**: `pointOf` reads the bit rounds' challenges. -/
+theorem bT18_eq : bT18 env t3 = St.mk ((bT17 env t3).s ++ thv env t3) (bT17 env t3).d (bT17 env t3).ok := by
+  have hK := K_lt20 hW; have hG := G_lt hW
+  have hr := thv_length hW t3 hL hN
+  unfold bT18
+  rw [len_def, show (4 : UInt64) = UInt64.ofNat (2 + 2) from rfl, show (6 : UInt64) = UInt64.ofNat (thv env t3).length by
+    rw [hr]; rfl]
+  exact pointOf_rounds _ (bT16 env t3).s [] (bitQ env t3) 2 [] _ _ (by rw [bT17_s hW t3 hL hN, List.append_nil])
+    (by rw [bT17_len hW t3 hL hN, hr, bT16_len hW t3 hL hN]; omega)
+
+/-- **The split**: the one value of message `19`, the mask part `f_mask`. -/
+theorem bT19_eq : bT19 env t3 = St.mk ((bT18 env t3).s ++
+    [(env.P (env.ch.take ((b2Fn env t3).d + 7)) 19).getD 0 zero]) ((b2Fn env t3).d + 7) (b2Fn env t3).ok := by
+  unfold bT19
+  rw [recv_def, bT18_eq hW t3 hL hN, bT17_d hW t3 hL hN, bT17_ok hW t3 hL hN]
+  rfl
+
+end BitTokens
+
 end Dsig.Verifier.IntMulCBitRun
