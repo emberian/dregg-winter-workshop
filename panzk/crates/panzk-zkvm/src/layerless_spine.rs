@@ -813,6 +813,36 @@ pub struct NecessityState {
     pub mortal_ring: MortalRingCommit,
 }
 
+impl NecessityState {
+    /// The ledger digest: the 50-byte length-framed digest of every field, the era ring's
+    /// anchors and the mortal ring's commitment included. The chain's cell holds the ledger as
+    /// these seven words ([`dsig_field::keccak::digest50_to_words`]); a block's ledger leaf
+    /// states the digests before and after it (`crate::chain_cell`).
+    pub fn digest(&self) -> Digest50 {
+        let mut anchors = Vec::with_capacity(8 + self.era_ring.anchors.len() * (DIGEST_BYTES + 8));
+        anchors.extend_from_slice(&(self.era_ring.anchors.len() as u64).to_le_bytes());
+        for (root, excess) in &self.era_ring.anchors {
+            anchors.extend_from_slice(root);
+            anchors.extend_from_slice(&excess.to_le_bytes());
+        }
+        digest50_tagged(
+            b"layerless.spine.ledger.v1",
+            &[
+                &self.tct_root,
+                &self.nft_root,
+                &self.nft_next_free.to_le_bytes(),
+                &self.era_ring.era.to_le_bytes(),
+                &anchors,
+                &self.fee_excess.to_le_bytes(),
+                &self.height.to_le_bytes(),
+                &self.cum_work.to_le_bytes(),
+                &self.weight_registry_root,
+                &self.mortal_ring.digest(),
+            ],
+        )
+    }
+}
+
 /// Bucket silhouette class (`PanZk.Layerless.Spine.EnvelopeBucket`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EnvelopeBucket {

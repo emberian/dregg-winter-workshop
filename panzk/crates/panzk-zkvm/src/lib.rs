@@ -22,6 +22,8 @@ pub mod catena_umem;
 #[cfg(feature = "full")]
 pub mod cell;
 #[cfg(feature = "full")]
+pub mod chain_cell;
+#[cfg(feature = "full")]
 pub mod co_receipt;
 #[cfg(feature = "full")]
 pub mod commons_mind;
