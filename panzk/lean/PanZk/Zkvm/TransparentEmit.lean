@@ -13,7 +13,9 @@ import PanZk.Zkvm.TransparentFlow
 * `header.txt`: the words the child's transcript absorbs before its first
   coprocessor run (format word, context, opening parameters, layout,
   statement, commitment root);
-* `cursors.txt`: the duplex position at the start of every run, in order;
+* `cursors.txt`: the duplex position at the start of every run, in order,
+  and when the transcript is whole a last line named `close`, the position
+  after the opening;
 * `calls.txt`: the child's duplex calls in order, `<block length> <0|1>`
   with 1 for a call whose output is drawn from;
 * `runs.txt` (optional): for each run a verifier is registered for, a line
@@ -34,7 +36,16 @@ Lean program makes are the calls the native verifier made over that span.
 The schedule is thus checked against Rust once, when the book is emitted,
 and the regions then read every word at a fixed offset. It writes a book
 only when `bookChecked` holds of it, the one hypothesis
-`TransparentDuplex.driver_sound_real` takes about the book. -/
+`TransparentDuplex.driver_sound_real` takes about the book.
+
+A child's transcript binds an absorbed word only by a later duplex call.
+`TransparentDuplex.schedule_sound` gives `absorbed calls + pend` as the
+number of absorbed words, `pend` the cursor's pending count (zero while
+squeezing), so with a `close` line the emitter requires that count to be zero
+(or the cursor squeezing) and the call table to absorb exactly the `close`
+line's absorbed words: the replay chain then covers every absorbed word of the
+transcript. Without a `close` line the book is a partial one and the emitter
+says so. -/
 
 namespace PanZk.Zkvm.TransparentEmit
 
@@ -228,6 +239,15 @@ def emit (dir : String) : IO Unit := do
     throw (IO.userError (s!"the book fails bookChecked: steps {bad.map (·.name)} name a stream the region " ++
       s!"does not have or read stream 1 at or past word {drawnWords calls}; {calls.length} calls, " ++
       s!"every block at most 16 words: {calls.all (·.1 ≤ 16)}"))
+  match cursors.find? (·.name == "close") with
+  | some close =>
+    unless close.cur.squeezing || close.cur.pend == 0 do
+      throw (IO.userError s!"the transcript ends with {close.cur.pend} absorbed words that no duplex call binds")
+    unless absorbedWords calls == close.cur.apos do
+      throw (IO.userError
+        s!"the call table absorbs {absorbedWords calls} words, the transcript {close.cur.apos}")
+  | none =>
+    IO.println "cursors.txt has no close line: a partial book, its call table not checked to cover a whole transcript"
   let book := book steps calls
   IO.FS.writeBinFile s!"{dir}/transparent_runs.sembook" (encodeSemBook book)
   let total := calls.foldl (fun acc c => acc + c.1) 0
