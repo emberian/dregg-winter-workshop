@@ -13,10 +13,11 @@ import {
   bytesToBase64, bytesToBase64Url, bytesToHex, formatUnits,
   asArrayBuffer, parseDecimal, randomBytes, textBytes,
 } from "./encoding";
+import { joinSplitPayload } from "./joinsplit-wire";
 import { associationWitness, readNetworkStatus, scanSyncPages, sealTransfer } from "./sync";
 import type { AssetInfo, AssetKey, LeafTree, NetworkInfo, OwnedNote, SendPlacement, SyncInfo, TreeSync } from "./sync";
 import {
-  VaultWasm, associationProofToJson, encodeCoReceiptTerms,
+  VaultWasm, encodeCoReceiptTerms,
   makeStandardNote, spendProofToJson, walletProofTier,
 } from "./vault";
 import type {
@@ -1055,7 +1056,7 @@ async function send(event: SubmitEvent): Promise<void> {
       if (poi.statement.poi_link_commit !== expected) throw new Error(`PoI link ${index} does not match the JoinSplit statement.`);
     });
     const poiMs = performance.now() - poiStarted;
-    await confirmRoute(settlementMode, scope, proof.vkDigest);
+    const confirmed = await confirmRoute(settlementMode, scope, proof.vkDigest);
     if (!input(settlementMode === "direct_l1" ? "settlement-direct" : "settlement-layerless").checked) {
       throw new Error("Settlement route changed. Review the destination and try again.");
     }
@@ -1064,15 +1065,14 @@ async function send(event: SubmitEvent): Promise<void> {
     checkRecipient();
     if (!network.poolScope || bytesToHex(scope) !== bytesToHex(network.poolScope)) throw new Error("Pool changed. Rescan before sending.");
     const request = {
-      joinsplit: spendProofToJson(proof, depth),
       memo_hash: bytesToHex(proof.memoHash),
-      ...relayFields,
-      association_proofs: poiProofs.map(associationProofToJson),
+      output_tree: relayFields.output_tree,
       poi_mode: poiMode, settlement_mode: settlementMode,
       recipient: bytesToHex(publicRecipient), target_chain_scope: bytesToHex(scope),
       relayer_fee: fee.toString(), public_withdraw_amount: "0",
       input_tree: tree,
     };
+    const payload = joinSplitPayload(confirmed.raw.joinsplit_wire, request, depth, proof, poiProofs, memos);
     new OperationRecovery(scope, activeDescriptor.ownerRoot, sessionStorage).beginSend(request.memo_hash);
     select("recovered-send").value = "";
     input("send-reference").value = request.memo_hash;
@@ -1081,7 +1081,7 @@ async function send(event: SubmitEvent): Promise<void> {
     setText("send-placement", "Awaiting the relay. Save the reference before closing this tab.");
     submitted = true;
     showResult("send-result", { title: "Waiting for Devnet settlement", pending: true, fields: [["Send reference", request.memo_hash]] });
-    const response = await api.relayJoinSplit(request);
+    const response = await api.relayJoinSplit(payload);
     if (descriptor !== session) return;
     const signature = responseSignature(response);
     const verified = objectBoolean(response, "poi_verified") === true;

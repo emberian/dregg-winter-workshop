@@ -49,6 +49,8 @@ mod pool_deployment;
 mod helius;
 #[path = "devnet/native_history.rs"]
 mod native_history;
+#[path = "devnet/joinsplit_wire.rs"]
+mod joinsplit_wire;
 #[path = "devnet/crank.rs"]
 mod crank;
 #[path = "devnet/swap.rs"]
@@ -2939,6 +2941,7 @@ fn handle_status(state: &Arc<Mutex<DaemonState>>) -> (u16, Value) {
             "col_dispute_program_id": col_dispute_program_id,
             "pool5_pda": pool5_pda,
             "pool_id": pool_id,
+            "joinsplit_wire": "DRGJSB01",
             "direct_joinsplit_vk_digest": direct_joinsplit,
             "spine_joinsplit_vk_digest": hex_encode(&pool5_joinsplit_vk(POOL_DEPTH).unwrap().1),
             "coreceipt_funding_vk_digest": coreceipt_funding,
@@ -4352,7 +4355,7 @@ fn getu64_field(obj: &Value, key: &str) -> Result<u64, String> {
         .ok_or_else(|| format!("missing/invalid {key}"))
 }
 
-fn parse_joinsplit_request(body: &Value) -> Result<JoinSplitRequest, (u16, Value)> {
+fn parse_joinsplit_request(body: &Value, binary: Option<&[u8]>) -> Result<JoinSplitRequest, (u16, Value)> {
     let bad = |e: String| (400, json!({"error": e}));
     let js = body.get("joinsplit").ok_or_else(|| bad("missing joinsplit object".into()))?;
     let depth = js.get("depth").and_then(Value::as_u64).unwrap_or(POOL_DEPTH as u64) as usize;
@@ -4367,12 +4370,14 @@ fn parse_joinsplit_request(body: &Value) -> Result<JoinSplitRequest, (u16, Value
     };
     let vk_digest = get_js32("vk_digest")?;
     let statements_root = get_js32("statements_root")?;
-    let proof_bytes = js
-        .get("proof_bytes")
-        .and_then(Value::as_str)
-        .ok_or_else(|| "missing joinsplit.proof_bytes".to_string())
-        .and_then(|b| BASE64.decode(b).map_err(|e| e.to_string()))
-        .map_err(bad)?;
+    let proof_bytes = match binary {
+        Some(bytes) => bytes.to_vec(),
+        None => js.get("proof_bytes")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "missing joinsplit.proof_bytes".to_string())
+            .and_then(|b| BASE64.decode(b).map_err(|e| e.to_string()))
+            .map_err(bad)?,
+    };
     let stmt_obj = js.get("statement").ok_or_else(|| bad("missing joinsplit.statement".into()))?;
     let get32 = |key: &str| -> Result<[u8; 32], String> {
         stmt_obj
@@ -4462,8 +4467,9 @@ fn parse_joinsplit_request(body: &Value) -> Result<JoinSplitRequest, (u16, Value
 fn parse_relay_request(
     body: &Value,
     settlement: JoinSplitSettlement,
+    binary: Option<&[u8]>,
 ) -> Result<(JoinSplitRequest, Box<DiscoveryPair>), (u16, Value)> {
-    let req = parse_joinsplit_request(body)?;
+    let req = parse_joinsplit_request(body, binary)?;
     let tree = settlement.output_tree();
     if body.get("output_tree").and_then(Value::as_str) != Some(tree.as_str()) {
         return Err((400, json!({"error": "output_tree must match settlement_mode"})));
@@ -4561,6 +4567,7 @@ fn verify_joinsplit_request(
     ctx: &JoinSplitContext,
     req: &JoinSplitRequest,
     body: &Value,
+    associations: Option<[&[u8]; 2]>,
 ) -> Result<(), (u16, Value)> {
     let stmt = &req.stmt;
     let pool_scope = ctx.pool_scope;
@@ -4661,13 +4668,19 @@ fn verify_joinsplit_request(
             Some(m) if m == req_mode => m,
             _ => return Err((400, json!({"error": format!("PoI #{idx} mode mismatch (expected Both)")}))),
         };
-        let p_bytes = item
-            .get("proof_bytes")
-            .and_then(Value::as_str)
-            .ok_or("missing PoI proof_bytes".to_string())
-            .and_then(|b| BASE64.decode(b).map_err(|e| e.to_string()))
-            .map_err(|e| (400, json!({"error": e})))?;
-        let mv_proof = match MicroVoleithProof::from_bytes(&p_bytes) {
+        let decoded;
+        let p_bytes = match associations {
+            Some(pair) => pair[idx],
+            None => {
+                decoded = item.get("proof_bytes")
+                    .and_then(Value::as_str)
+                    .ok_or("missing PoI proof_bytes".to_string())
+                    .and_then(|b| BASE64.decode(b).map_err(|e| e.to_string()))
+                    .map_err(|e| (400, json!({"error": e})))?;
+                decoded.as_slice()
+            }
+        };
+        let mv_proof = match MicroVoleithProof::from_bytes(p_bytes) {
             Some(p) => p,
             None => return Err((400, json!({"error": format!("PoI #{idx} malformed MicroVoleithProof")}))),
         };
@@ -4691,9 +4704,10 @@ fn verify_before_settlement<'a>(
     req: &JoinSplitRequest,
     body: &Value,
     settlement: JoinSplitSettlement,
+    associations: Option<[&[u8]; 2]>,
 ) -> Result<(std::sync::MutexGuard<'a, DaemonState>, LeafTree), (u16, Value)> {
     let ctx = joinsplit_context(&state.lock().unwrap(), req, settlement)?;
-    verify_joinsplit_request(&ctx, req, body)?;
+    verify_joinsplit_request(&ctx, req, body, associations)?;
     let st = state.lock().unwrap();
     let input_tree = recheck_joinsplit(&st, req, settlement, &ctx)?;
     Ok((st, input_tree))
@@ -4839,6 +4853,12 @@ fn check_l1_pair_placement<D: AsRef<[u8]>>(
 }
 
 fn handle_relay_joinsplit(state: &Arc<Mutex<DaemonState>>, body: &Value) -> (u16, Value) {
+    handle_joinsplit_payload(state, body, None)
+}
+
+fn handle_joinsplit_payload(
+    state: &Arc<Mutex<DaemonState>>, body: &Value, proofs: Option<[&[u8]; 3]>,
+) -> (u16, Value) {
     let settlement = match JoinSplitSettlement::parse(
         body.get("settlement_mode")
             .and_then(Value::as_str)
@@ -4847,11 +4867,11 @@ fn handle_relay_joinsplit(state: &Arc<Mutex<DaemonState>>, body: &Value) -> (u16
         Some(s) => s,
         None => return (400, json!({"error": "settlement_mode must be layerless_spine or direct_l1"})),
     };
-    let (req, pair) = match parse_relay_request(body, settlement) {
+    let (req, pair) = match parse_relay_request(body, settlement, proofs.map(|p| p[0])) {
         Ok(parsed) => parsed,
         Err(e) => return e,
     };
-    let (mut st, input_tree) = match verify_before_settlement(state, &req, body, settlement) {
+    let (mut st, input_tree) = match verify_before_settlement(state, &req, body, settlement, proofs.map(|p| [p[1], p[2]])) {
         Ok(t) => t,
         Err(e) => return e,
     };
@@ -5165,7 +5185,7 @@ fn handle_fiat_escrow(state: &Arc<Mutex<DaemonState>>, body: &Value) -> (u16, Va
             );
         }
     };
-    let funding = match parse_joinsplit_request(funding_body) {
+    let funding = match parse_joinsplit_request(funding_body, None) {
         Ok(r) => r,
         Err(e) => return e,
     };
@@ -5196,7 +5216,7 @@ fn handle_fiat_escrow(state: &Arc<Mutex<DaemonState>>, body: &Value) -> (u16, Va
 
     // The lock settles inside the daemon, so it is verified as a spine settlement: outputs to the
     // spine tree, inputs from either tree.
-    let (mut st, input_tree) = match verify_before_settlement(state, &funding, funding_body, JoinSplitSettlement::LayerlessSpine) {
+    let (mut st, input_tree) = match verify_before_settlement(state, &funding, funding_body, JoinSplitSettlement::LayerlessSpine, None) {
         Ok(t) => t,
         Err(e) => return e,
     };
@@ -6779,7 +6799,7 @@ fn handle_wibe_claim(state: &Arc<Mutex<DaemonState>>, body: &Value) -> (u16, Val
             // The payment and graduation paths share the same proof envelope,
             // ordered discovery pair and append logic. The escrow authorizes this
             // sweep through its registered nullifier and recipient below.
-            let (req, pair) = match parse_relay_request(body, JoinSplitSettlement::LayerlessSpine) {
+            let (req, pair) = match parse_relay_request(body, JoinSplitSettlement::LayerlessSpine, None) {
                 Ok(parsed) => parsed,
                 Err(e) => return e,
             };
@@ -7757,6 +7777,12 @@ fn handle_connection(mut stream: TcpStream, state: Arc<Mutex<DaemonState>>) {
             match st.receipt_pickup_cache.get(token) {
                 Some(v) => (200, v.clone()),
                 None => (404, json!({"error": "unknown or expired receipt pickup token"})),
+            }
+        }
+        ("POST", "/v1/relay/joinsplit") if raw_body.starts_with(joinsplit_wire::MAGIC) => {
+            match joinsplit_wire::decode(&raw_body) {
+                Ok((body, proofs)) => handle_joinsplit_payload(&state, &body, Some(proofs)),
+                Err(e) => (400, json!({"error": e})),
             }
         }
         ("POST", "/v1/devnet/faucet")
@@ -11130,11 +11156,11 @@ mod tests {
                     "recipient": hex_encode(&direct.relayer_terms.recipient),
                     "memo_hash": hex_encode(&memo_hash), "poi_mode": "Both", "association_proofs": proofs,
                 });
-                let request = parse_joinsplit_request(&body).unwrap();
+                let request = parse_joinsplit_request(&body, None).unwrap();
                 let mut ctx = joinsplit_context(&st, &request, JoinSplitSettlement::DirectL1).unwrap();
-                verify_joinsplit_request(&ctx, &request, &body).unwrap();
+                verify_joinsplit_request(&ctx, &request, &body, None).unwrap();
                 ctx.settlement = JoinSplitSettlement::LayerlessSpine;
-                assert!(verify_joinsplit_request(&ctx, &request, &body).is_err());
+                assert!(verify_joinsplit_request(&ctx, &request, &body, None).is_err());
             }
             json!({
                 "joinsplit": joinsplit_json(&stmt, &proof),
@@ -11146,25 +11172,25 @@ mod tests {
             })
         });
         let settlement = JoinSplitSettlement::LayerlessSpine;
-        let (req, _) = parse_relay_request(&bodies[0], settlement).unwrap();
+        let (req, _) = parse_relay_request(&bodies[0], settlement, None).unwrap();
         let mut mixed = bodies[0].clone();
         mixed["expected_leaf_index"] = json!(0);
-        assert!(parse_relay_request(&mixed, settlement).is_err());
+        assert!(parse_relay_request(&mixed, settlement, None).is_err());
         mixed.as_object_mut().unwrap().remove("expected_leaf_index");
         mixed["drgdisc2_memos"] = json!([]);
-        assert!(parse_relay_request(&mixed, settlement).is_err());
+        assert!(parse_relay_request(&mixed, settlement, None).is_err());
         let mut swapped = bodies[0].clone();
         swapped["drgdisc3_memos"].as_array_mut().unwrap().swap(0, 1);
-        assert!(parse_relay_request(&swapped, settlement).is_err());
+        assert!(parse_relay_request(&swapped, settlement, None).is_err());
         let mut relabeled = bodies[0].clone();
         relabeled["output_tree"] = json!("pool5_l1");
-        assert!(parse_relay_request(&relabeled, settlement).is_err());
-        assert!(parse_relay_request(&bodies[0], JoinSplitSettlement::DirectL1).is_err());
+        assert!(parse_relay_request(&relabeled, settlement, None).is_err());
+        assert!(parse_relay_request(&bodies[0], JoinSplitSettlement::DirectL1, None).is_err());
 
         for (i, body) in bodies.iter().enumerate() {
-            let (req, pair) = parse_relay_request(body, settlement).unwrap();
+            let (req, pair) = parse_relay_request(body, settlement, None).unwrap();
             let mut ctx = joinsplit_context(&st, &req, settlement).unwrap();
-            verify_joinsplit_request(&ctx, &req, body).unwrap();
+            verify_joinsplit_request(&ctx, &req, body, None).unwrap();
             ctx.roots.1[0] ^= 1;
             assert_eq!(recheck_joinsplit(&st, &req, settlement, &ctx).unwrap_err().0, 409);
             ctx.roots.1[0] ^= 1;

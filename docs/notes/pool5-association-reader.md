@@ -47,9 +47,9 @@ profile or changing either policy root caused verification to refuse.
    The on-chain instruction carries their link commitments.
 
 This test uses a synthetic scope derived from the fixture's program,
-genesis and pool. It fixes the relayer independently, freezes the first
-JSON statement's association roots as the shared fixture policy and
-requires both encodings to match them. This cannot attest that an
+genesis and pool. It fixes the relayer independently and reads the
+pool and policy roots from the separate 96-byte fixture-pins file.
+Both encodings must match those roots. This cannot attest that an
 authority endorsed those roots or that a note remains unspent. It does
 not run the HTTP server, actual ledger, SBF or a transaction.
 
@@ -75,8 +75,9 @@ starts in a second fresh process. Its temporary input directory contains
 the original Flat JoinSplit, metadata, two discovery frames, the
 experimental Slab pair and three public fixture pins. Neither old
 association proof nor any previous verdict enters that directory.
-The pins are the pool, clean and gap roots extracted from the baseline
-fixture for a matched comparison. These are synthetic anchors. A real
+The supplier tree computes the pool, clean and gap roots separately
+from the serialized proof statements. The Chrome test obtains those
+roots from the fixture ledger before the payment. They are synthetic anchors. A real
 receiver must obtain its own authorized roots and deployment context.
 
 The receiver checks the same ordered envelope hashes and D12 JoinSplit.
@@ -108,7 +109,7 @@ DSIG_THREADS=2 scripts/check-pool5-association-wire --fixture "$work" --pair-lab
 DSIG_THREADS=2 scripts/check-pool5-association-reader "$work" --pair-lab
 ```
 
-For a captured local Chrome wallet send use `--chrome-wallet --pair-lab`
+For the [local Chrome wallet rehearsal](pool5-browser-wire.md) use `--chrome-wallet --pair-lab`
 to select the fixture's deployment scope. This route checks the declared
 fee against the proved fee. The one-real-input plus dummy case passed
 the ordinary daemon verification functions in both encodings. The
