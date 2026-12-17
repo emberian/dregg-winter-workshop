@@ -210,7 +210,12 @@ theorem zlCheckEqStructSrc_refines_kernel
     have h0 : (maskOf (decide (v189 ≠ 0#64))).getLsbD 0 = false := htrap180
     rw [maskOf_getLsbD_zero] at h0
     exact Classical.not_not.mp (of_decide_eq_false h0)
+  -- `hErr0` is the program's error word, an `|||` chain of gated differences: the class check,
+  -- then the per-`sub` conditions in program order; `dK` names the ones the branches below use.
   rcases or_zero_split hErr0 with ⟨hE, _⟩
+  rcases or_zero_split hE with ⟨hE, _⟩
+  rcases or_zero_split hE with ⟨hE, _⟩
+  rcases or_zero_split hE with ⟨hE, _⟩
   rcases or_zero_split hE with ⟨hE, _⟩
   rcases or_zero_split hE with ⟨hE, _⟩
   rcases or_zero_split hE with ⟨hE, _⟩
@@ -232,17 +237,17 @@ theorem zlCheckEqStructSrc_refines_kernel
   rcases or_zero_split hE with ⟨hE, d6⟩
   rcases or_zero_split hE with ⟨hE, d5⟩
   rcases or_zero_split hE with ⟨hE, d4⟩
-  rcases or_zero_split hE with ⟨hE, d3⟩
-  rcases or_zero_split hE with ⟨hE, d2⟩
+  rcases or_zero_split hE with ⟨hE, _⟩
+  rcases or_zero_split hE with ⟨hE, _⟩
   rcases or_zero_split hE with ⟨hClsXor, d1⟩
   have hClsEq := BitVec.xor_eq_zero_iff.mp hClsXor
   match hSubN : ((mem advPtr).1 &&& 0xFF#64).toNat with
   | 0 =>
     have hs : ((mem advPtr).1 &&& 0xFF#64) = 0#64 := BitVec.eq_of_toNat_eq hSubN
     have hCls0 : ((mem advPtr).2 &&& 0xFF#64) = 0#64 := by
-      simpa +zetaDelta [hs, muxVal64, maskOf_getLsbD_zero] using hClsEq
+      simpa +zetaDelta [hs, muxVal64, isZeroMask64, maskOf_getElem_zero, maskOf_getLsbD_zero] using hClsEq
     have hLR : ((mem (advPtr ^^^ 1#64)).2 &&& 0xFFFFFFFF#64) = ((mem (advPtr ^^^ 1#64)).2 >>> 32) :=
-      diff_active_eq (by simpa +zetaDelta [hs] using d1)
+      diff_active_eq (by simpa +zetaDelta [hs, isZeroMask64, neZeroMask64, maskOf_getElem_zero] using d1)
     dsimp only [FactRecDenotes]
     change (((mem advPtr).2 &&& 0xFF#64).toNat = 0 → _) ∧ _
     rw [hCls0]
@@ -254,14 +259,14 @@ theorem zlCheckEqStructSrc_refines_kernel
   | 1 =>
     have hs : ((mem advPtr).1 &&& 0xFF#64) = 1#64 := BitVec.eq_of_toNat_eq hSubN
     have hCls0 : ((mem advPtr).2 &&& 0xFF#64) = 0#64 := by
-      simpa +zetaDelta [hs, muxVal64, maskOf_getLsbD_zero] using hClsEq
-    have hp1Cls : _ = 0#64 := diff_active_eq (by simpa +zetaDelta [hs] using d4)
+      simpa +zetaDelta [hs, muxVal64, isZeroMask64, maskOf_getElem_zero, maskOf_getLsbD_zero] using hClsEq
+    have hp1Cls : _ = 0#64 := diff_active_eq (by simpa +zetaDelta [hs, isZeroMask64, neZeroMask64, maskOf_getElem_zero] using d4)
     have hp1G : ((mem (advPtr ^^^ 1#64)).1 &&& 0xFFFFFFFF#64) = _ :=
-      diff_active_eq (by simpa +zetaDelta [hs] using d5)
+      diff_active_eq (by simpa +zetaDelta [hs, isZeroMask64, neZeroMask64, maskOf_getElem_zero] using d5)
     have hp1B : ((mem (advPtr ^^^ 1#64)).2 &&& 0xFFFFFFFF#64) = _ :=
-      diff_active_eq (by simpa +zetaDelta [hs] using d6)
+      diff_active_eq (by simpa +zetaDelta [hs, isZeroMask64, neZeroMask64, maskOf_getElem_zero] using d6)
     have hp1A : ((mem (advPtr ^^^ 1#64)).2 >>> 32) = _ :=
-      diff_active_eq (by simpa +zetaDelta [hs] using d7)
+      diff_active_eq (by simpa +zetaDelta [hs, isZeroMask64, neZeroMask64, maskOf_getElem_zero] using d7)
     have hCall1 := he3 (by simp +zetaDelta [hs])
     have hP1 := hPremOk _ rfl rfl hCall1
     dsimp only [FactRecDenotes, readHash4] at hP1 ⊢
@@ -274,19 +279,19 @@ theorem zlCheckEqStructSrc_refines_kernel
   | 2 =>
     have hs : ((mem advPtr).1 &&& 0xFF#64) = 2#64 := BitVec.eq_of_toNat_eq hSubN
     have hCls0 : ((mem advPtr).2 &&& 0xFF#64) = 0#64 := by
-      simpa +zetaDelta [hs, muxVal64, maskOf_getLsbD_zero] using hClsEq
-    have hp1Cls : _ = 0#64 := diff_active_eq (by simpa +zetaDelta [hs] using d8)
-    have hp2Cls : _ = 0#64 := diff_active_eq (by simpa +zetaDelta [hs, maskOf_or_maskOf] using d10)
+      simpa +zetaDelta [hs, muxVal64, isZeroMask64, maskOf_getElem_zero, maskOf_getLsbD_zero] using hClsEq
+    have hp1Cls : _ = 0#64 := diff_active_eq (by simpa +zetaDelta [hs, isZeroMask64, neZeroMask64, maskOf_getElem_zero] using d8)
+    have hp2Cls : _ = 0#64 := diff_active_eq (by simpa +zetaDelta [hs, maskOf_or_maskOf, isZeroMask64, neZeroMask64, maskOf_getElem_zero] using d10)
     have hp1G : ((mem (advPtr ^^^ 1#64)).1 &&& 0xFFFFFFFF#64) = _ :=
-      diff_active_eq (by simpa +zetaDelta [hs, maskOf_or_maskOf] using d11)
+      diff_active_eq (by simpa +zetaDelta [hs, maskOf_or_maskOf, isZeroMask64, neZeroMask64, maskOf_getElem_zero] using d11)
     have hp2G : ((mem (advPtr ^^^ 1#64)).1 &&& 0xFFFFFFFF#64) = _ :=
-      diff_active_eq (by simpa +zetaDelta [hs, maskOf_or_maskOf] using d12)
+      diff_active_eq (by simpa +zetaDelta [hs, maskOf_or_maskOf, isZeroMask64, neZeroMask64, maskOf_getElem_zero] using d12)
     have hp1A : ((mem (advPtr ^^^ 1#64)).2 &&& 0xFFFFFFFF#64) = _ :=
-      diff_active_eq (by simpa +zetaDelta [hs, maskOf_or_maskOf] using d13)
+      diff_active_eq (by simpa +zetaDelta [hs, maskOf_or_maskOf, isZeroMask64, neZeroMask64, maskOf_getElem_zero] using d13)
     have hMid : _ = _ :=
-      diff_active_eq (by simpa +zetaDelta [hs, maskOf_or_maskOf] using d14)
+      diff_active_eq (by simpa +zetaDelta [hs, maskOf_or_maskOf, isZeroMask64, neZeroMask64, maskOf_getElem_zero] using d14)
     have hp2B : ((mem (advPtr ^^^ 1#64)).2 >>> 32) = _ :=
-      diff_active_eq (by simpa +zetaDelta [hs, maskOf_or_maskOf] using d15)
+      diff_active_eq (by simpa +zetaDelta [hs, maskOf_or_maskOf, isZeroMask64, neZeroMask64, maskOf_getElem_zero] using d15)
     have hP1 := hPremOk _ rfl rfl (he3 (by simp +zetaDelta [hs]))
     have hP2 := hPremOk _ rfl rfl (he5 (by simp +zetaDelta [hs]))
     dsimp only [FactRecDenotes, readHash4] at hP1 hP2 ⊢
@@ -301,19 +306,19 @@ theorem zlCheckEqStructSrc_refines_kernel
   | 3 =>
     have hs : ((mem advPtr).1 &&& 0xFF#64) = 3#64 := BitVec.eq_of_toNat_eq hSubN
     have hCls1 : ((mem advPtr).2 &&& 0xFF#64) = 1#64 := by
-      simpa +zetaDelta [hs, muxVal64, maskOf_getLsbD_zero, maskOf_or_maskOf] using hClsEq
-    have hp1Cls : _ = 1#64 := diff_active_eq (by simpa +zetaDelta [hs] using d9)
-    have hp2Cls : _ = 0#64 := diff_active_eq (by simpa +zetaDelta [hs, maskOf_or_maskOf] using d10)
+      simpa +zetaDelta [hs, muxVal64, isZeroMask64, maskOf_getElem_zero, maskOf_getLsbD_zero, maskOf_or_maskOf] using hClsEq
+    have hp1Cls : _ = 1#64 := diff_active_eq (by simpa +zetaDelta [hs, isZeroMask64, neZeroMask64, maskOf_getElem_zero] using d9)
+    have hp2Cls : _ = 0#64 := diff_active_eq (by simpa +zetaDelta [hs, maskOf_or_maskOf, isZeroMask64, neZeroMask64, maskOf_getElem_zero] using d10)
     have hp1G : ((mem (advPtr ^^^ 1#64)).1 &&& 0xFFFFFFFF#64) = _ :=
-      diff_active_eq (by simpa +zetaDelta [hs, maskOf_or_maskOf] using d11)
+      diff_active_eq (by simpa +zetaDelta [hs, maskOf_or_maskOf, isZeroMask64, neZeroMask64, maskOf_getElem_zero] using d11)
     have hp2G : ((mem (advPtr ^^^ 1#64)).1 &&& 0xFFFFFFFF#64) = _ :=
-      diff_active_eq (by simpa +zetaDelta [hs, maskOf_or_maskOf] using d12)
+      diff_active_eq (by simpa +zetaDelta [hs, maskOf_or_maskOf, isZeroMask64, neZeroMask64, maskOf_getElem_zero] using d12)
     have hp1A : ((mem (advPtr ^^^ 1#64)).2 &&& 0xFFFFFFFF#64) = _ :=
-      diff_active_eq (by simpa +zetaDelta [hs, maskOf_or_maskOf] using d13)
+      diff_active_eq (by simpa +zetaDelta [hs, maskOf_or_maskOf, isZeroMask64, neZeroMask64, maskOf_getElem_zero] using d13)
     have hMid : _ = _ :=
-      diff_active_eq (by simpa +zetaDelta [hs, maskOf_or_maskOf] using d14)
+      diff_active_eq (by simpa +zetaDelta [hs, maskOf_or_maskOf, isZeroMask64, neZeroMask64, maskOf_getElem_zero] using d14)
     have hp2B : ((mem (advPtr ^^^ 1#64)).2 >>> 32) = _ :=
-      diff_active_eq (by simpa +zetaDelta [hs, maskOf_or_maskOf] using d15)
+      diff_active_eq (by simpa +zetaDelta [hs, maskOf_or_maskOf, isZeroMask64, neZeroMask64, maskOf_getElem_zero] using d15)
     have hP1 := hPremOk _ rfl rfl (he3 (by simp +zetaDelta [hs]))
     have hP2 := hPremOk _ rfl rfl (he5 (by simp +zetaDelta [hs]))
     dsimp only [FactRecDenotes, readHash4] at hP1 hP2 ⊢
@@ -328,14 +333,14 @@ theorem zlCheckEqStructSrc_refines_kernel
   | 4 =>
     have hs : ((mem advPtr).1 &&& 0xFF#64) = 4#64 := BitVec.eq_of_toNat_eq hSubN
     have hCls1 : ((mem advPtr).2 &&& 0xFF#64) = 1#64 := by
-      simpa +zetaDelta [hs, muxVal64, maskOf_getLsbD_zero, maskOf_or_maskOf] using hClsEq
+      simpa +zetaDelta [hs, muxVal64, isZeroMask64, maskOf_getElem_zero, maskOf_getLsbD_zero, maskOf_or_maskOf] using hClsEq
     have hGEmpty : ((mem (advPtr ^^^ 1#64)).1 &&& 0xFFFFFFFF#64) = emptyCtxSentinel :=
-      diff_active_eq (by simpa +zetaDelta [hs] using d16)
-    have hp1Cls : _ = 1#64 := diff_active_eq (by simpa +zetaDelta [hs] using d17)
+      diff_active_eq (by simpa +zetaDelta [hs, isZeroMask64, neZeroMask64, maskOf_getElem_zero] using d16)
+    have hp1Cls : _ = 1#64 := diff_active_eq (by simpa +zetaDelta [hs, isZeroMask64, neZeroMask64, maskOf_getElem_zero] using d17)
     have hp1A : ((mem (advPtr ^^^ 1#64)).2 &&& 0xFFFFFFFF#64) = _ :=
-      diff_active_eq (by simpa +zetaDelta [hs] using d18)
+      diff_active_eq (by simpa +zetaDelta [hs, isZeroMask64, neZeroMask64, maskOf_getElem_zero] using d18)
     have hp1B : ((mem (advPtr ^^^ 1#64)).2 >>> 32) = _ :=
-      diff_active_eq (by simpa +zetaDelta [hs] using d19)
+      diff_active_eq (by simpa +zetaDelta [hs, isZeroMask64, neZeroMask64, maskOf_getElem_zero] using d19)
     rcases or_zero_split hErr0 with ⟨hA, _⟩
     rcases or_zero_split hA with ⟨hA, _⟩
     rcases or_zero_split hA with ⟨hA, _⟩
@@ -345,9 +350,9 @@ theorem zlCheckEqStructSrc_refines_kernel
     rcases or_zero_split hA with ⟨hA, dp1Gp2C⟩
     rcases or_zero_split hA with ⟨hA, dp2N3⟩
     rcases or_zero_split hA with ⟨_, dp2Cls⟩
-    have hp2Cls : _ = 2#64 := diff_active_eq (by simpa +zetaDelta [hs] using dp2Cls)
-    have hp2N3 : _ = 0#64 := diff_active_eq (by simpa +zetaDelta [hs] using dp2N3)
-    have hp1Gp2C : _ = _ := diff_active_eq (by simpa +zetaDelta [hs] using dp1Gp2C)
+    have hp2Cls : _ = 2#64 := diff_active_eq (by simpa +zetaDelta [hs, isZeroMask64, neZeroMask64, maskOf_getElem_zero] using dp2Cls)
+    have hp2N3 : _ = 0#64 := diff_active_eq (by simpa +zetaDelta [hs, isZeroMask64, neZeroMask64, maskOf_getElem_zero] using dp2N3)
+    have hp1Gp2C : _ = _ := diff_active_eq (by simpa +zetaDelta [hs, isZeroMask64, neZeroMask64, maskOf_getElem_zero] using dp1Gp2C)
     have hP1 := hPremOk _ rfl rfl (he3 (by simp +zetaDelta [hs]))
     have hP2 := hPremOk _ rfl rfl (he5 (by simp +zetaDelta [hs]))
     dsimp only [FactRecDenotes, readHash4] at hP1 hP2 ⊢
@@ -411,7 +416,9 @@ theorem zlCheckModusPonens_refines_hasType
   have hBodyRng0 : (E ((mem (ePi ^^^ 1#64)).1 >>> 32).toNat).bvarRange ≤ 0 := by
     rw [dBody.2.1, hrng0]; decide
   have happ := HasType.app hTyF hTyA
+  dsimp only [Expr.inst1] at happ
   rw [Expr.instAt_of_range_le _ 0 _ hBodyRng0] at happ
+  dsimp only [readHash4]
   rw [hRet]
   dsimp only [FactRecDenotes]
   rw [hCls1, eAppEq, hRhsBody]
@@ -441,6 +448,7 @@ theorem zlCheckOpKeep_refines_kernel
   obtain ⟨hCls4, hLR, _, hOp01, hOp2, _⟩ := h7 (by rw [hSub7]; rfl)
   have dL := hOpenOk _ rfl rfl hcL (lo32_hi0 _); rw [mask32_idem] at dL
   dsimp only [ExprEntryDenotes, readHash4] at dL
+  dsimp only [readHash4]
   rw [hRet]
   dsimp only [FactRecDenotes]
   rw [hCls4, ← hLR]
@@ -505,6 +513,7 @@ theorem zlCheckEtaLam_refines_defEq
   rw [hp2Cut0, hp2K1, hp2Src, hp2Dst] at hLift
   change Expr.liftLoose 0 1 _ = _ at hLift
   change _ = Expr.bvar 0 at eBvarEq
+  dsimp only [readHash4]
   rw [hRet]
   dsimp only [FactRecDenotes]
   rw [hCls0, eLEq, eLamEq, eBvarEq, ← hLift]
@@ -587,7 +596,7 @@ theorem zlRootSrc_refines_closed_hasType
     -- and `hrn1, hrn2, hrn3` are `cls = 1`, `goalCtx = emptyCtxSentinel`, `geHash = gh0..3`:
     have hGoalFact := hPremOk _ rfl rfl hucall2
     have hGoalExpr := hOpenOk _ rfl rfl hucall3 (shr32_hi0 _)
-    rw [shr32_mask32] at hGoalExpr
+    erw [shr32_mask32] at hGoalExpr
     dsimp only [FactRecDenotes, ExprEntryDenotes] at hGoalFact hGoalExpr
     have hCls1 : ((readHash4 mem _).1 &&& 0xFF#64) = 1#64 := hrn1
     have hCtxE : ((readHash4 mem _).2.1 &&& 0xFFFFFFFF#64) = emptyCtxSentinel := hrn2
@@ -603,7 +612,7 @@ theorem zlRootSrc_refines_closed_hasType
         (fun b hb => Or.inl (hGoalExpr.2.2.2.1 b hb))
         (fun b hb => Or.inr hb)
         hGoalExpr.1 hGoalBounded hHashMatch
-    rw [hExprEq] at hTyped
+    rw [← hExprEq]
     exact ⟨_, hTyped⟩
 
 end PanZk.ZkLean.SemVmBookSound
