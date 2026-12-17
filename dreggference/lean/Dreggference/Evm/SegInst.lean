@@ -93,4 +93,79 @@ theorem segKey_inst {feats : List Feature} {code : ByteArray} {start : Nat}
     intro k hroom
     exact seg_ends_deep hcfg hc hr hroom
 
+/-! ## The route map of an instance is the template's -/
+
+theorem beq_shift (b : Nat) (x a : Expr) : (x.rename (b + ·) == a.rename (b + ·)) = (x == a) := by
+  apply Bool.eq_iff_iff.2
+  rw [beq_iff_eq, beq_iff_eq]
+  exact Expr.rename_shift_eq_iff
+
+theorem eraseDups_map_shift (b : Nat) : ∀ l : List Expr,
+    (l.map (·.rename (b + ·))).eraseDups = l.eraseDups.map (·.rename (b + ·))
+  | [] => rfl
+  | a :: as => by
+    rw [List.map_cons, List.eraseDups_cons, List.eraseDups_cons, List.map_cons, List.filter_map]
+    have hp : ((fun x => !x == a.rename (b + ·)) ∘ fun x : Expr => x.rename (b + ·)) = fun x => !x == a := by
+      funext x; simp only [Function.comp, beq_shift]
+    rw [hp, eraseDups_map_shift b (as.filter fun x => !x == a)]
+termination_by l => l.length
+decreasing_by
+  simp only [List.length_cons]
+  have := List.length_filter_le (fun x => !x == a) as
+  omega
+
+theorem idxOf_map_shift (b : Nat) (e : Expr) : ∀ l : List Expr,
+    (l.map (·.rename (b + ·))).idxOf (e.rename (b + ·)) = l.idxOf e
+  | [] => rfl
+  | a :: as => by
+    simp only [List.map_cons, List.idxOf_cons, idxOf_map_shift b e as, beq_shift]
+
+theorem entrySlot_rename (b depth : Nat) (e : Expr) :
+    entrySlot b depth (e.rename (b + ·)) = entrySlot 0 depth e := by
+  cases e <;> simp [entrySlot, Expr.rename]
+
+theorem computed_rename (b depth : Nat) (e : Expr) :
+    computed b depth (e.rename (b + ·)) = computed 0 depth e := by
+  cases e with
+  | obs i =>
+    simp only [computed, Expr.rename, entrySlot]
+    by_cases h : i < depth <;> simp [h]
+  | _ => simp [computed, Expr.rename, entrySlot]
+
+/-- **The published words of an instance are the template's, shifted.** -/
+theorem pubWords_rename (b depth : Nat) (stack : List Expr) :
+    pubWords b depth (stack.map (·.rename (b + ·))) = (pubWords 0 depth stack).map (·.rename (b + ·)) := by
+  unfold pubWords
+  rw [List.filter_map]
+  have : (computed b depth ∘ fun x : Expr => x.rename (b + ·)) = computed 0 depth := by
+    funext e; exact computed_rename b depth e
+  rw [this, eraseDups_map_shift]
+
+theorem routeOf_nonlit {c depth : Nat} {pubs : List Expr} {e : Expr} (h : ∀ n, e ≠ .lit n) :
+    routeOf c depth pubs e = match entrySlot c depth e with
+      | some i => .slot i
+      | none => .pub (pubs.idxOf e) := by
+  unfold routeOf
+  split
+  · rename_i n; exact absurd rfl (h n)
+  · rfl
+
+/-- **An instance's route map is the template's.** At a cut of the instance at base `b` (the
+template's cut state shifted, `segKey_inst`), the route of every position is the template's route:
+a function of the code. -/
+theorem routeAt_rename (b depth : Nat) (σ : SymState) (j : Nat) :
+    routeAt b depth (σ.rename (b + ·)) j = routeAt 0 depth σ j := by
+  unfold routeAt
+  simp only [SymState.rename, List.getElem?_map, List.length_map]
+  cases σ.stack[j]? with
+  | none => rfl
+  | some e =>
+    simp only [Option.map_some]
+    rw [pubWords_rename]
+    by_cases hl : ∃ n, e = .lit n
+    · obtain ⟨n, rfl⟩ := hl; rfl
+    · have hl' : ∀ n, e ≠ .lit n := fun n h => hl ⟨n, h⟩
+      have hr : ∀ n, e.rename (b + ·) ≠ .lit n := fun n h => hl' n (Expr.rename_eq_lit.1 h)
+      rw [routeOf_nonlit hr, routeOf_nonlit hl', entrySlot_rename, idxOf_map_shift]
+
 end Dreggference.Evm.Seg
