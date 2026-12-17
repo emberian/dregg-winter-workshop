@@ -23,8 +23,8 @@ The direct Pool5 transfer proves 2^16 word gates `a & b = c` over a table of
 `address`, the copies and the relocated rows, in the `DRGBOOL1` layout that
 `dreggference-p3` parses in `p3_native_trace.rs`. `P3S03Graph.bin` beside
 this file holds those bytes. The crate includes that file and pins its digest,
-and `#assert_pinned_graph` below compares it with `encode` byte for byte on
-every build. The executable `emit-p3-graphs` writes it.
+and `P3S03Pins` compares it with `encode` byte for byte on every build. The
+executable `emit-p3-graphs` writes it.
 -/
 namespace Dreggference.Evm.P3S03Graph
 set_option autoImplicit false
@@ -159,8 +159,6 @@ elab "#assert_pinned_graph " path:str : command => do
   unless ok do throwError "the S03 graph does not fit its layout"
   unless got.data == pinned.data do
     throwError "the S03 graph is {got.size} bytes and differs from the pinned {pinned.size}"
-
-#assert_pinned_graph "P3S03Graph.bin"
 
 /-! ## What the gates say
 

@@ -22,9 +22,10 @@ the recipient nullifier derived from the sent commitment and its leaf index.
 
 The S03 graph is authored in Lean.
 [P3S03Graph.lean](../../lean/Dreggference/Evm/P3S03Graph.lean) places the words of the
-depth-16 JoinSplit glue circuit in the table and lists every gate. Its build compares the
-encoding with [P3S03Graph.bin](../../lean/Dreggference/Evm/P3S03Graph.bin), the bytes this
-crate includes and [the build](build.rs) pins. The theorem `valid` there says that a table
+depth-16 JoinSplit glue circuit in the table and lists every gate. The Lake build compares
+the encoding with [P3S03Graph.bin](../../lean/Dreggference/Evm/P3S03Graph.bin), the bytes
+this crate includes and [the build](build.rs) pins
+([P3S03Pins.lean](../../lean/Dreggference/Evm/P3S03Pins.lean)). The theorem `valid` there says that a table
 satisfying every gate carries a valid JoinSplit for the statement, with both input openings
 read from that table. This crate regenerates the round, copy and statement gates in
 `Plan::forms`. The test `forms_are_the_lean_gates` compares that expansion, term for term,
@@ -200,8 +201,10 @@ Node Wasm runner, omit `POOL5_CHROME`. Optional `ATOMIC_PLAN` and
 [The bootstrap](../../evm/script/PaymentBootstrap.sol) still uses solc.
 [The S03 linker](../../lean/Dreggference/Evm/P3LocalLink.lean) deploys the
 ordinary wiring tape that [P3OrdinaryTape](../../lean/Dreggference/Evm/P3OrdinaryTape.lean)
-compiles from the S03 graph, byte for byte the original deployment's. The
-test `ordinary_tape_matches_the_ordinary_terms` runs it at sampled points
+compiles from the S03 graph. The compiler writes the constant and the matrix
+as sums over the graph's own gate sides and keeps a cheaper expression only
+when it expands to the same polynomial. The test
+`ordinary_tape_matches_the_ordinary_terms` runs the tape at sampled points
 against the ordinary part of `p3_native_wire::evaluate`. That the tape
 computes the multilinear extension of the S03 weights is not yet a theorem.
 
