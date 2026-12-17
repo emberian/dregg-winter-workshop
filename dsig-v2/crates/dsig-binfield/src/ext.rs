@@ -1300,10 +1300,14 @@ mod x86_simd {
     /// Core 15-mul Karatsuba over `GF(2^64)[Y]/(Y^5+Y^2+1)` entirely in XMM registers:
     /// loads directly into XMM (zero GP->XMM transfers), forms all 10 sums with 5 vector XORs,
     /// and uses the GF(2)-cancelled 19-XOR recombination tree.
+    ///
+    /// A macro, expanded in `Backend::mul`: a `#[target_feature]` function of this size is not
+    /// inlined into the kernels (`#[inline(always)]` cannot be combined with it), and as a call it
+    /// returns its five registers through memory.
     macro_rules! mul_unreduced_xmm_body {
         ($a:expr, $b:expr) => {{
-            // SAFETY: `a` and `b` are `&[GF2_64; 5]` (40 bytes), `GF2_64` is `#[repr(transparent)]` over `u64`.
-            let (a01, a23, a4) = unsafe {
+            // `a` and `b` are `&[GF2_64; 5]` (40 bytes), `GF2_64` is `#[repr(transparent)]` over `u64`.
+            let (a01, a23, a4) = {
                 let ptr = $a.as_ptr().cast::<u64>();
                 (
                     _mm_loadu_si128(ptr.cast()),
@@ -1311,7 +1315,7 @@ mod x86_simd {
                     _mm_loadl_epi64(ptr.add(4).cast()),
                 )
             };
-            let (b01, b23, b4) = unsafe {
+            let (b01, b23, b4) = {
                 let ptr = $b.as_ptr().cast::<u64>();
                 (
                     _mm_loadu_si128(ptr.cast()),
@@ -1368,18 +1372,6 @@ mod x86_simd {
         }};
     }
 
-    #[inline]
-    #[target_feature(enable = "pclmulqdq")]
-    fn mul_unreduced_xmm(a: &[GF2_64; 5], b: &[GF2_64; 5]) -> [__m128i; 5] {
-        mul_unreduced_xmm_body!(a, b)
-    }
-
-    #[inline]
-    #[target_feature(enable = "pclmulqdq,avx2")]
-    fn mul_unreduced_xmm_avx2(a: &[GF2_64; 5], b: &[GF2_64; 5]) -> [__m128i; 5] {
-        mul_unreduced_xmm_body!(a, b)
-    }
-
     /// Reduce all five coefficients with VEX 128-bit shifts (no YMM transition / `vzeroupper`
     /// overhead and exact 16-byte store-to-load forwarding on Zen 3 / Skylake).
     #[inline]
@@ -1434,7 +1426,7 @@ mod x86_simd {
         }
         #[inline(always)]
         unsafe fn mul(a: &BinExt, b: &BinExt) -> Self::Acc {
-            unsafe { mul_unreduced_xmm(&a.0, &b.0) }
+            unsafe { mul_unreduced_xmm_body!(&a.0, &b.0) }
         }
         #[inline(always)]
         unsafe fn mul_gf64(a: &BinExt, s: u64) -> Self::Acc {
@@ -1495,7 +1487,7 @@ mod x86_simd {
         }
         #[inline(always)]
         unsafe fn mul(a: &BinExt, b: &BinExt) -> Self::Acc {
-            unsafe { mul_unreduced_xmm_avx2(&a.0, &b.0) }
+            unsafe { mul_unreduced_xmm_body!(&a.0, &b.0) }
         }
         #[inline(always)]
         unsafe fn mul_gf64(a: &BinExt, s: u64) -> Self::Acc {
@@ -2086,38 +2078,11 @@ mod avx512_vpclmul {
         _mm512_permutexvar_epi64(_mm512_set_epi64(3, 3, 2, 2, 1, 1, 0, 0), raw)
     }
 
-    #[target_feature(enable = "avx512f,avx512vl,vpclmulqdq")]
-    pub(super) unsafe fn mul(a: &BinExt, b: &BinExt) -> BinExt {
-        reduce5_single(mul_unreduced_single(a, b))
-    }
-
-    #[target_feature(enable = "avx512f,avx512vl,vpclmulqdq")]
-    pub(super) unsafe fn mul_gf64(a: &BinExt, s: GF2_64) -> BinExt {
-        // SAFETY: `a` has 5 contiguous `u64` limbs.
-        let va = unsafe { _mm512_maskz_loadu_epi64(0x1F, a.0.as_ptr().cast()) };
-        let vs = _mm512_set1_epi64(s.0 as i64);
-        let pe = _mm512_clmulepi64_epi128::<0x00>(va, vs);
-        let po = _mm512_clmulepi64_epi128::<0x11>(va, vs);
-        let red = reduce_pair_zmm(pe, po);
-        let mut out = [GF2_64::ZERO; 5];
-        // SAFETY: `out` is 5 writable `u64` entries.
-        unsafe { _mm512_mask_storeu_epi64(out.as_mut_ptr().cast(), 0x1F, red) };
-        BinExt(out)
-    }
-
-    #[target_feature(enable = "avx512f,avx512vl,vpclmulqdq")]
-    pub(super) unsafe fn square(a: &BinExt) -> BinExt {
-        // SAFETY: `a` has 5 contiguous `u64` limbs.
-        let va = unsafe { _mm512_maskz_loadu_epi64(0x1F, a.0.as_ptr().cast()) };
-        let pe = _mm512_clmulepi64_epi128::<0x00>(va, va); // [s0, s2, s4, 0]
-        let po = _mm512_clmulepi64_epi128::<0x11>(va, va); // [s1, s3, 0,  0]
-        let s0 = _mm512_castsi512_si128(pe);
-        let s2 = _mm512_extracti32x4_epi32::<1>(pe);
-        let s4 = _mm512_extracti32x4_epi32::<2>(pe);
-        let s1 = _mm512_castsi512_si128(po);
-        let s3 = _mm512_extracti32x4_epi32::<1>(po);
-        reduce5_single([_mm_xor_si128(s0, s4), s3, _mm_xor_si128(s1, s4), _mm_xor_si128(s3, s4), s2])
-    }
+    // One product on its own gains nothing from 512-bit registers: its masked 40-byte load waits
+    // on whatever narrower stores wrote the operand, and its masked store blocks the caller's
+    // reload. Measured on Zen 5 (`kernel_bench`, "each" rows): 22 ns that way against 10 ns for
+    // the 128-bit product, 14 against 5 for a `GF(2^64)` scalar, 17 against 5 for a square.
+    pub(super) use super::pclmul_avx2::{mul, mul_gf64, square};
 
     #[target_feature(enable = "avx512f,avx512vl,vpclmulqdq")]
     pub(super) unsafe fn dot(a: &[BinExt], b: &[BinExt]) -> BinExt {
