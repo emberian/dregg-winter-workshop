@@ -28,8 +28,9 @@ Who discharges what:
   error (Circle-BaseFold opening and Quad-GKR over `F_p`), which is not stated in Lean; that the
   proof's linear claim pins slot `0` to one and the linked slots are the committed ones is
   `dsig-sidecar/src/linked.rs`, also outside Lean.
-* `GroupLaw`: `DsigReal.P256Group.groupLaw` derives it from `DsigReal.Weierstrass.MsmSound p256
-  formulas`, which is open.
+* `GroupLaw`: proved, `DsigReal.P256Group.groupLaw` (the Mathlib project `dsig-v2/lean-real`,
+  through `DsigReal.P256Group.msmSound`); it stays a hypothesis here because this project does
+  not import Mathlib.
 * The MAC block equality (`sidecar_passkey_sound`) is what the verifier's MAC comparison gives
   when the revealed MACs were computed from the committed bits. The counting bound on challenges
   for which differing bits give equal MACs is Lean (`MacLink.mac_reps_sound`, case (b) of

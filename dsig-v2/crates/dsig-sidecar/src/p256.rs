@@ -9,8 +9,8 @@
 //! for each copy, `Rel Q e r s` (`Dsig/Curves/P256.lean`) of the copy's committed integers: `Q`
 //! and `R = (r, y_R)` on the curve with canonical coordinates, `r, s ∈ [1, n)`, `e < 2^256`, and
 //! `e G + r Q - s R = O` by the Renes–Costello–Batina complete formulas. Under the group-law step
-//! (`P256.GroupLaw`, a named hypothesis no formalization here discharges yet) that is FIPS 186-5
-//! verification (`p256Sidecar_verify`). The public slots `1 .. 768` (`Q_x | Q_y | e`, least
+//! (`P256.GroupLaw`, proved as `DsigReal.P256Group.groupLaw`) that is FIPS 186-5
+//! verification (`p256Sidecar_verify`, `DsigReal.EcdsaSidecar.p256_verify`). The public slots `1 .. 768` (`Q_x | Q_y | e`, least
 //! significant bit first) are bits whenever the circuit holds (`pubBits_bits`); they are also its
 //! `linkRange` (`pubBits_eq`, `linkRange_eq`), which linked mode ties to the binary prover
 //! ([`crate::linked`]). `r`, `s` and `y_R` stay private in both modes.
