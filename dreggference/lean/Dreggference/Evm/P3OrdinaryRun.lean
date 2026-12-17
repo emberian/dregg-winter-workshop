@@ -17,8 +17,10 @@ one run of the tape does.
   instruction names into register `dst + 32 i`, and changes no other memory than that register
   and, for a product, the 96 scratch bytes of `times`.
 * `At` is the state after `j` instructions of a run of `len` operations of one kind that start
-  at register `m0` (`Seg`: each reads registers below its own): registers below `m0 + j` hold
-  the packed words of `den`, `pos` and `dst` point at instruction and register `j`.
+  at register `m0` (`Seg`: each reads registers below its own), for any input count `n0`:
+  registers below `m0 + j` hold the packed words of `den n0`, `pos` and `dst` point at
+  instruction and register `j`, and every byte from the tape on (`0x30000`) is still that of the
+  tape image `T` the run's instructions are read from.
   `rest_loop` (the one-at-a-time loop) and `wide_loop` (sixteen at a time) keep it;
   `run_spec` composes the header with both loops: `run kind` from `Ready` (`pos` at a header
   holding `4 len`) ends with all `len` instructions done.
@@ -342,7 +344,7 @@ theorem val_word (F : Nat → UInt8) (i : Nat) {v : Nat} (hv : v < 2 ^ 256) :
 
 /-! ## Runs -/
 
-open Dreggference.Evm.P3OrdinaryTape (den inputCount regBase opVal)
+open Dreggference.Evm.P3OrdinaryTape (den regBase opVal)
 open Dreggference.Evm.P3GateField (F)
 open Dreggference.Evm.P3WideField (rep rep_add product_rep rep_lt)
 open Dsig.Piop CommRingOps
@@ -350,9 +352,9 @@ open Dsig.Piop CommRingOps
 section Runs
 variable (ops : Array (Bool × Nat × Nat)) (inp : Nat → F)
 
-theorem den_at {n : Nat} {k : Bool} {a b : Nat} (hn : inputCount ≤ n)
-    (h : ops[n - inputCount]? = some (k, a, b)) (ha : a < n) (hb : b < n) :
-    den inputCount ops inp n = opVal k (den inputCount ops inp a) (den inputCount ops inp b) := by
+theorem den_at {n0 n : Nat} {k : Bool} {a b : Nat} (hn : n0 ≤ n)
+    (h : ops[n - n0]? = some (k, a, b)) (ha : a < n) (hb : b < n) :
+    den n0 ops inp n = opVal k (den n0 ops inp a) (den n0 ops inp b) := by
   rw [den, ite_eq_right (by omega), h]
   simp only
   rw [ite_eq_left ⟨ha, hb⟩]
@@ -360,27 +362,30 @@ theorem den_at {n : Nat} {k : Bool} {a b : Nat} (hn : inputCount ≤ n)
 /-- Agreement from the tape start on. -/
 def Above (F G : Nat → UInt8) : Prop := ∀ k, 0x30000 ≤ k → G k = F k
 
-/-- The `len` operations from register `m0` on are a run of `kind`, each reading registers below
-its own, and their instructions are written at `P0`. -/
-structure Seg (kind : Bool) (F : Nat → UInt8) (P0 m0 len : Nat) : Prop where
-  base : inputCount ≤ m0
-  hP : 0x30000 ≤ P0
-  ins : ∀ j, j < len → ∃ a b, ops[m0 + j - inputCount]? = some (kind, a, b) ∧ a < m0 + j ∧
-    b < m0 + j ∧ regBase + a < 2 ^ 15 ∧ regBase + b < 2 ^ 15 ∧
-    rd F (P0 + 4 * j) 4 = u16 (regBase + a) ++ u16 (regBase + b)
+theorem Above.step {T F G : Nat → UInt8} (h : Above T F) (hG : ∀ k, 0x30000 ≤ k → G k = F k) :
+    Above T G := fun k hk => (hG k hk).trans (h k hk)
 
-theorem Seg.above {kind : Bool} {F G : Nat → UInt8} {P0 m0 len : Nat} (h : Seg ops kind F P0 m0 len)
-    (hG : Above F G) : Seg ops kind G P0 m0 len := by
-  refine ⟨h.base, h.hP, fun j hj => ?_⟩
-  obtain ⟨a, b, e, ha, hb, ha', hb', hc⟩ := h.ins j hj
-  refine ⟨a, b, e, ha, hb, ha', hb', ?_⟩
-  rw [rd_congr (fun k hk _ => hG k (by have := h.hP; omega)), hc]
+/-- The `len` operations from register `m0` on are a run of `kind`, each reading registers below
+its own, and their instructions are written at `P0` of the tape bytes `T`. -/
+structure Seg (n0 : Nat) (kind : Bool) (T : Nat → UInt8) (P0 m0 len : Nat) : Prop where
+  base : n0 ≤ m0
+  hP : 0x30000 ≤ P0
+  ins : ∀ j, j < len → ∃ a b, ops[m0 + j - n0]? = some (kind, a, b) ∧ a < m0 + j ∧
+    b < m0 + j ∧ regBase + a < 2 ^ 15 ∧ regBase + b < 2 ^ 15 ∧
+    rd T (P0 + 4 * j) 4 = u16 (regBase + a) ++ u16 (regBase + b)
+
+theorem Seg.code {n0 : Nat} {kind : Bool} {T F : Nat → UInt8} {P0 m0 len : Nat}
+    (h : Seg ops n0 kind T P0 m0 len) (hF : Above T F) {j : Nat} {bs : List UInt8}
+    (hc : rd T (P0 + 4 * j) 4 = bs) : rd F (P0 + 4 * j) 4 = bs := by
+  rw [rd_congr (fun k hk _ => hF k (by have := h.hP; omega)), hc]
 
 /-- The interpreter after `j` instructions of a run: registers below `m0 + j` hold their values,
-`pos` is at instruction `j`, `dst` at register `m0 + j`, `endRun` at the end of the run. -/
-structure At (kind : Bool) (F : Nat → UInt8) (P0 m0 len j : Nat) : Prop where
-  seg : Seg ops kind F P0 m0 len
-  regs : ∀ r, r < m0 + j → val F (regAt r) = rep (den inputCount ops inp r)
+`pos` is at instruction `j`, `dst` at register `m0 + j`, `endRun` at the end of the run, and the
+memory from the tape on is still `T`. -/
+structure At (n0 : Nat) (kind : Bool) (T F : Nat → UInt8) (P0 m0 len j : Nat) : Prop where
+  seg : Seg ops n0 kind T P0 m0 len
+  tape : Above T F
+  regs : ∀ r, r < m0 + j → val F (regAt r) = rep (den n0 ops inp r)
   pos : val F 0x400 = P0 + 4 * j
   dst : val F 0x420 = regAt (m0 + j)
   endr : val F 0x440 = P0 + 4 * len
@@ -415,11 +420,11 @@ theorem kval_rep (kind : Bool) (x y : F) : kval kind (rep x) (rep y) = rep (opVa
 
 /-- One instruction, at the memory level: after `Sets` for the next register, `pos` advanced by
 4 and `dst` by 32, the run is one instruction further. -/
-theorem At.next {kind : Bool} {F G : Nat → UInt8} {P0 m0 len j : Nat}
-    (h : At ops inp kind F P0 m0 len j) (hj : j < len) {a b : Nat}
-    (hop : ops[m0 + j - inputCount]? = some (kind, a, b)) (ha : a < m0 + j) (hb : b < m0 + j)
+theorem At.next {n0 : Nat} {kind : Bool} {T F G : Nat → UInt8} {P0 m0 len j : Nat}
+    (h : At ops inp n0 kind T F P0 m0 len j) (hj : j < len) {a b : Nat}
+    (hop : ops[m0 + j - n0]? = some (kind, a, b)) (ha : a < m0 + j) (hb : b < m0 + j)
     (hG : Sets F G (m0 + j) (kval kind (val F (regAt a)) (val F (regAt b)))) :
-    At ops inp kind
+    At ops inp n0 kind T
       (upd (upd G 0x400 (word ((val G 0x400 + 4) % 2 ^ 256))) 0x420
         (word ((val (upd G 0x400 (word ((val G 0x400 + 4) % 2 ^ 256))) 0x420 + 32) % 2 ^ 256)))
       P0 m0 len (j + 1) := by
@@ -441,9 +446,8 @@ theorem At.next {kind : Bool} {F G : Nat → UInt8} {P0 m0 len j : Nat}
     rw [Nat.mod_eq_of_lt (by omega)]; unfold regAt regBase; omega]
   have up (H : Nat → UInt8) (a1 : Nat) (v : Nat) (k : Nat) (hk : k < a1 ∨ a1 + 32 ≤ k) :
       upd H a1 (word v) k = H k := upd_apart H a1 (word v) (by rw [word_length]; exact hk)
-  refine ⟨h.seg.above ops ?_, ?_, ?_, ?_, ?_, by omega, h.top, h.room⟩
-  · intro k hk
-    rw [up _ _ _ k (by omega), up _ _ _ k (by omega), hG.rest k (by omega) (by omega)]
+  refine ⟨h.seg, h.tape.step fun k hk => ?_, ?_, ?_, ?_, ?_, by omega, h.top, h.room⟩
+  · rw [up _ _ _ k (by omega), up _ _ _ k (by omega), hG.rest k (by omega) (by omega)]
   · intro r hr
     rw [val_upd_apart _ _ (word_length _) (by unfold regAt regBase; omega),
       val_upd_apart _ _ (word_length _) (by unfold regAt regBase; omega)]
@@ -525,15 +529,16 @@ variable {fns : Array EvmFn} {ctx : CallContext} {rank hidden : Nat}
 
 /-- One instruction of a run with its `pos` and `dst` increments, as a Hoare triple. -/
 theorem one_instr (hR : HaltOk R) (hfn : fns[0]? = some P3Wide.productFn) (hrank : 0 < rank)
-    {kind : Bool} {F : Nat → UInt8} {P0 m0 len j : Nat} (h : At ops inp kind F P0 m0 len j)
-    (hj : j < len) :
+    {n0 : Nat} {kind : Bool} {T F : Nat → UInt8} {P0 m0 len j : Nat}
+    (h : At ops inp n0 kind T F P0 m0 len j) (hj : j < len) :
     EvmHoare fns ctx rank hidden (Line w F [])
-      (fun s => ∃ G, Line w G [] s ∧ At ops inp kind G P0 m0 len (j + 1)) R
+      (fun s => ∃ G, Line w G [] s ∧ At ops inp n0 kind T G P0 m0 len (j + 1)) R
       (.seq (P3NativeOrdinary.step kind 0) (.seq (P3NativeOrdinary.inc P3NativeOrdinary.pos 4)
         (P3NativeOrdinary.inc P3NativeOrdinary.dst 32))) := by
   obtain ⟨a, b, hop, ha, hb, ha', hb', hc⟩ := h.seg.ins j hj
   have slot : Slot F 0 a b :=
-    ⟨by rw [h.pos]; have := h.top; omega, by rw [h.pos, Nat.mul_zero, Nat.add_zero]; exact hc, ha', hb'⟩
+    ⟨by rw [h.pos]; have := h.top; omega,
+     by rw [h.pos, Nat.mul_zero, Nat.add_zero]; exact h.seg.code ops h.tape hc, ha', hb'⟩
   have hd : addr (val F 0x420) (32 * 0) = regAt (m0 + j) := by rw [h.dst]; rfl
   have rge := regAt_ge (m0 + j)
   cases kind
@@ -556,11 +561,12 @@ theorem one_instr (hR : HaltOk R) (hfn : fns[0]? = some P3Wide.productFn) (hrank
 /-- **The remainder loop of a run** finishes the run: from any number `j` of instructions done,
 `whileDo (pos < endRun) (step 0; pos += 4; dst += 32)` ends with all `len` done. -/
 theorem rest_loop (hR : HaltOk R) (hE : ∀ e, R (.error e)) (hfn : fns[0]? = some P3Wide.productFn)
-    (hrank : 0 < rank) (kind : Bool) (P0 m0 len : Nat) :
-    EvmHoare fns ctx rank hidden (fun s => ∃ F j, Line w F [] s ∧ At ops inp kind F P0 m0 len j)
-      (fun s => ∃ F, Line w F [] s ∧ At ops inp kind F P0 m0 len len) R
+    (hrank : 0 < rank) (n0 : Nat) (kind : Bool) (T : Nat → UInt8) (P0 m0 len : Nat) :
+    EvmHoare fns ctx rank hidden (fun s => ∃ F j, Line w F [] s ∧ At ops inp n0 kind T F P0 m0 len j)
+      (fun s => ∃ F, Line w F [] s ∧ At ops inp n0 kind T F P0 m0 len len) R
       (.whileNz (cnd (part 4 (P3NativeOrdinary.run kind))) (bdy (part 4 (P3NativeOrdinary.run kind)))) := by
-  refine hoare_while hR hE (Ib := fun s => ∃ F j, Line w F [] s ∧ At ops inp kind F P0 m0 len j ∧ j < len)
+  refine hoare_while hR hE
+    (Ib := fun s => ∃ F j, Line w F [] s ∧ At ops inp n0 kind T F P0 m0 len j ∧ j < len)
     (fun s t ⟨F, j, hs, ha⟩ k e => ⟨F, j, line_stable w F [] s t hs k e, ha⟩) ?_ ?_
   · refine hoare_ex fun F => hoare_ex fun j => ?_
     intro s ⟨hs, ha⟩
@@ -591,9 +597,10 @@ theorem rest_loop (hR : HaltOk R) (hE : ∀ e, R (.error e)) (hfn : fns[0]? = so
       (one_instr ops inp hR hfn hrank ha hj) s hs
 
 /-- Inside the sixteen-wide body: `j` instructions done before it, `i` of its slots done. -/
-structure Mid (kind : Bool) (F : Nat → UInt8) (P0 m0 len j i : Nat) : Prop where
-  seg : Seg ops kind F P0 m0 len
-  regs : ∀ r, r < m0 + j + i → val F (regAt r) = rep (den inputCount ops inp r)
+structure Mid (n0 : Nat) (kind : Bool) (T F : Nat → UInt8) (P0 m0 len j i : Nat) : Prop where
+  seg : Seg ops n0 kind T P0 m0 len
+  tape : Above T F
+  regs : ∀ r, r < m0 + j + i → val F (regAt r) = rep (den n0 ops inp r)
   pos : val F 0x400 = P0 + 4 * j
   dst : val F 0x420 = regAt (m0 + j)
   endr : val F 0x440 = P0 + 4 * len
@@ -602,12 +609,12 @@ structure Mid (kind : Bool) (F : Nat → UInt8) (P0 m0 len j i : Nat) : Prop whe
   top : P0 + 4 * len + 64 < 2 ^ 256
   room : regAt (m0 + len) ≤ 0x30000
 
-theorem Mid.step {kind : Bool} {F G : Nat → UInt8} {P0 m0 len j i : Nat}
-    (h : Mid ops inp kind F P0 m0 len j i) (hi : i < 16) {a b : Nat}
-    (hop : ops[m0 + j + i - inputCount]? = some (kind, a, b)) (ha : a < m0 + j + i)
+theorem Mid.step {n0 : Nat} {kind : Bool} {T F G : Nat → UInt8} {P0 m0 len j i : Nat}
+    (h : Mid ops inp n0 kind T F P0 m0 len j i) (hi : i < 16) {a b : Nat}
+    (hop : ops[m0 + j + i - n0]? = some (kind, a, b)) (ha : a < m0 + j + i)
     (hb : b < m0 + j + i)
     (hG : Sets F G (m0 + j + i) (kval kind (val F (regAt a)) (val F (regAt b)))) :
-    Mid ops inp kind G P0 m0 len j (i + 1) := by
+    Mid ops inp n0 kind T G P0 m0 len j (i + 1) := by
   have room := h.room
   have rge := regAt_ge (m0 + j + i)
   have rlt : regAt (m0 + j + i) + 32 ≤ 0x30000 := by
@@ -616,7 +623,7 @@ theorem Mid.step {kind : Bool} {F G : Nat → UInt8} {P0 m0 len j i : Nat}
     omega
   have sl (q : Nat) (hq0 : 96 ≤ q) (hq : q + 32 ≤ 8352) : val G q = val F q :=
     val_congr fun k h1 h2 => hG.rest k (by omega) (by omega)
-  refine ⟨h.seg.above ops fun k hk => hG.rest k (by omega) (by omega), ?_,
+  refine ⟨h.seg, h.tape.step fun k hk => hG.rest k (by omega) (by omega), ?_,
     by rw [sl _ (by decide) (by decide), h.pos], by rw [sl _ (by decide) (by decide), h.dst],
     by rw [sl _ (by decide) (by decide), h.endr], h.hji, by omega, h.top, h.room⟩
   intro r hr
@@ -637,9 +644,9 @@ theorem dst_addr {F : Nat → UInt8} {D i : Nat} (hD : val F 0x420 = regAt D) (h
 
 /-- Slot `i` of the sixteen-wide body as a Hoare triple. -/
 theorem slot_hoare (hR : HaltOk R) (hfn : fns[0]? = some P3Wide.productFn) (hrank : 0 < rank)
-    (kind : Bool) (P0 m0 len j i : Nat) (hi : i < 16) :
-    EvmHoare fns ctx rank hidden (fun s => ∃ F, Line w F [] s ∧ Mid ops inp kind F P0 m0 len j i)
-      (fun s => ∃ G, Line w G [] s ∧ Mid ops inp kind G P0 m0 len j (i + 1)) R
+    (n0 : Nat) (kind : Bool) (T : Nat → UInt8) (P0 m0 len j i : Nat) (hi : i < 16) :
+    EvmHoare fns ctx rank hidden (fun s => ∃ F, Line w F [] s ∧ Mid ops inp n0 kind T F P0 m0 len j i)
+      (fun s => ∃ G, Line w G [] s ∧ Mid ops inp n0 kind T G P0 m0 len j (i + 1)) R
       (P3NativeOrdinary.step kind i) := by
   refine hoare_ex fun F => ?_
   intro s ⟨hs, h⟩
@@ -647,11 +654,12 @@ theorem slot_hoare (hR : HaltOk R) (hfn : fns[0]? = some P3Wide.productFn) (hran
   obtain ⟨a, b, hop, ha, hb, ha', hb', hc⟩ := h.seg.ins (j + i) (by omega)
   have slot : Slot F i a b :=
     ⟨by rw [h.pos]; have := h.top; omega,
-     by rw [h.pos, show P0 + 4 * j + 4 * i = P0 + 4 * (j + i) by omega]; exact hc, ha', hb'⟩
+     by rw [h.pos, show P0 + 4 * j + 4 * i = P0 + 4 * (j + i) by omega]; exact h.seg.code ops h.tape hc,
+     ha', hb'⟩
   have hd : addr (val F 0x420) (32 * i) = regAt (m0 + j + i) :=
     dst_addr h.dst (by have := h.room; unfold regAt regBase at *; omega)
   have rge := regAt_ge (m0 + j + i)
-  have hop' : ops[m0 + j + i - inputCount]? = some (kind, a, b) := by rw [Nat.add_assoc]; exact hop
+  have hop' : ops[m0 + j + i - n0]? = some (kind, a, b) := by rw [Nat.add_assoc]; exact hop
   cases kind
   · have st := step_xor (fns := fns) (ctx := ctx) (rank := rank) (hidden := hidden) (w := w) hR hi slot []
     rw [hd] at st
@@ -665,17 +673,17 @@ theorem slot_hoare (hR : HaltOk R) (hfn : fns[0]? = some P3Wide.productFn) (hran
       (by omega) (by omega) (sets_mul F _ _ _ (by omega))⟩) (fun _ h => h) st s hs
 
 theorem chain (hR : HaltOk R) (hfn : fns[0]? = some P3Wide.productFn) (hrank : 0 < rank)
-    (kind : Bool) (P0 m0 len j : Nat) : ∀ n i, i + n = 16 → 0 < n →
-    EvmHoare fns ctx rank hidden (fun s => ∃ F, Line w F [] s ∧ Mid ops inp kind F P0 m0 len j i)
-      (fun s => ∃ G, Line w G [] s ∧ Mid ops inp kind G P0 m0 len j 16) R
+    (n0 : Nat) (kind : Bool) (T : Nat → UInt8) (P0 m0 len j : Nat) : ∀ n i, i + n = 16 → 0 < n →
+    EvmHoare fns ctx rank hidden (fun s => ∃ F, Line w F [] s ∧ Mid ops inp n0 kind T F P0 m0 len j i)
+      (fun s => ∃ G, Line w G [] s ∧ Mid ops inp n0 kind T G P0 m0 len j 16) R
       (EvmDsl.seqList ((List.range' i n).map (P3NativeOrdinary.step kind)))
   | 0, _, _, h => absurd h (by decide)
   | 1, i, h, _ => by
     obtain rfl : i = 15 := by omega
-    exact slot_hoare ops inp hR hfn hrank kind P0 m0 len j 15 (by decide)
+    exact slot_hoare ops inp hR hfn hrank n0 kind T P0 m0 len j 15 (by decide)
   | n + 2, i, h, _ =>
-    hoare_seq (slot_hoare ops inp hR hfn hrank kind P0 m0 len j i (by omega))
-      (chain hR hfn hrank kind P0 m0 len j (n + 1) (i + 1) (by omega) (by omega))
+    hoare_seq (slot_hoare ops inp hR hfn hrank n0 kind T P0 m0 len j i (by omega))
+      (chain hR hfn hrank n0 kind T P0 m0 len j (n + 1) (i + 1) (by omega) (by omega))
 
 set_option maxRecDepth 100000 in
 theorem wide_cond_run (cd : Bytes) (kind : Bool) (F : Nat → UInt8) (st : List Nat) :
@@ -696,12 +704,13 @@ theorem wide_incs_run (cd : Bytes) (G : Nat → UInt8) (st : List Nat) :
         (word ((val (upd G 0x400 (word ((val G 0x400 + 64) % 2 ^ 256))) 0x420 + 512) % 2 ^ 256)), st) := by
   rfl
 
-theorem Mid.of_at {kind : Bool} {F : Nat → UInt8} {P0 m0 len j : Nat} (h : At ops inp kind F P0 m0 len j)
-    (hj : j + 16 ≤ len) : Mid ops inp kind F P0 m0 len j 0 :=
-  ⟨h.seg, fun r hr => h.regs r (by omega), h.pos, h.dst, h.endr, hj, by decide, h.top, h.room⟩
+theorem Mid.of_at {n0 : Nat} {kind : Bool} {T F : Nat → UInt8} {P0 m0 len j : Nat}
+    (h : At ops inp n0 kind T F P0 m0 len j) (hj : j + 16 ≤ len) : Mid ops inp n0 kind T F P0 m0 len j 0 :=
+  ⟨h.seg, h.tape, fun r hr => h.regs r (by omega), h.pos, h.dst, h.endr, hj, by decide, h.top, h.room⟩
 
-theorem Mid.close {kind : Bool} {F : Nat → UInt8} {P0 m0 len j : Nat} (h : Mid ops inp kind F P0 m0 len j 16) :
-    At ops inp kind
+theorem Mid.close {n0 : Nat} {kind : Bool} {T F : Nat → UInt8} {P0 m0 len j : Nat}
+    (h : Mid ops inp n0 kind T F P0 m0 len j 16) :
+    At ops inp n0 kind T
       (upd (upd F 0x400 (word ((val F 0x400 + 64) % 2 ^ 256))) 0x420
         (word ((val (upd F 0x400 (word ((val F 0x400 + 64) % 2 ^ 256))) 0x420 + 512) % 2 ^ 256)))
       P0 m0 len (j + 16) := by
@@ -717,8 +726,8 @@ theorem Mid.close {kind : Bool} {F : Nat → UInt8} {P0 m0 len j : Nat} (h : Mid
     rw [Nat.mod_eq_of_lt (by unfold regAt regBase at *; omega)]; unfold regAt regBase; omega]
   have up (H : Nat → UInt8) (a1 : Nat) (v : Nat) (k : Nat) (hk : k < a1 ∨ a1 + 32 ≤ k) :
       upd H a1 (word v) k = H k := upd_apart H a1 (word v) (by rw [word_length]; exact hk)
-  refine ⟨h.seg.above ops ?_, ?_, ?_, ?_, ?_, by omega, h.top, h.room⟩
-  · intro k hk; rw [up _ _ _ k (by omega), up _ _ _ k (by omega)]
+  refine ⟨h.seg, h.tape.step fun k hk => ?_, ?_, ?_, ?_, ?_, by omega, h.top, h.room⟩
+  · rw [up _ _ _ k (by omega), up _ _ _ k (by omega)]
   · intro r hr
     have := regAt_ge r
     rw [val_upd_apart _ _ (word_length _) (by omega), val_upd_apart _ _ (word_length _) (by omega),
@@ -731,12 +740,12 @@ theorem Mid.close {kind : Bool} {F : Nat → UInt8} {P0 m0 len j : Nat} (h : Mid
 /-- **The sixteen-wide loop of a run**: from `j` instructions done it ends with fewer than
 sixteen left. -/
 theorem wide_loop (hR : HaltOk R) (hE : ∀ e, R (.error e)) (hfn : fns[0]? = some P3Wide.productFn)
-    (hrank : 0 < rank) (kind : Bool) (P0 m0 len : Nat) :
-    EvmHoare fns ctx rank hidden (fun s => ∃ F j, Line w F [] s ∧ At ops inp kind F P0 m0 len j)
-      (fun s => ∃ F j, Line w F [] s ∧ At ops inp kind F P0 m0 len j) R
+    (hrank : 0 < rank) (n0 : Nat) (kind : Bool) (T : Nat → UInt8) (P0 m0 len : Nat) :
+    EvmHoare fns ctx rank hidden (fun s => ∃ F j, Line w F [] s ∧ At ops inp n0 kind T F P0 m0 len j)
+      (fun s => ∃ F j, Line w F [] s ∧ At ops inp n0 kind T F P0 m0 len j) R
       (.whileNz (cnd (part 3 (P3NativeOrdinary.run kind))) (bdy (part 3 (P3NativeOrdinary.run kind)))) := by
   refine hoare_while hR hE
-    (Ib := fun s => ∃ F j, Line w F [] s ∧ At ops inp kind F P0 m0 len j ∧ j + 16 ≤ len)
+    (Ib := fun s => ∃ F j, Line w F [] s ∧ At ops inp n0 kind T F P0 m0 len j ∧ j + 16 ≤ len)
     (fun s t ⟨F, j, hs, ha⟩ k e => ⟨F, j, line_stable w F [] s t hs k e, ha⟩) ?_ ?_
   · refine hoare_ex fun F => hoare_ex fun j => ?_
     intro s ⟨hs, ha⟩
@@ -758,9 +767,9 @@ theorem wide_loop (hR : HaltOk R) (hE : ∀ e, R (.error e)) (hfn : fns[0]? = so
   · rw [wide_body_eq]
     refine hoare_ex fun F => hoare_ex fun j => ?_
     intro s ⟨hs, ha, hj⟩
-    refine (hoare_seq (M := fun s => ∃ G, Line w G [] s ∧ Mid ops inp kind G P0 m0 len j 16) ?_ ?_) s hs
+    refine (hoare_seq (M := fun s => ∃ G, Line w G [] s ∧ Mid ops inp n0 kind T G P0 m0 len j 16) ?_ ?_) s hs
     · exact Tactics.hoare_weaken (fun t ht => ⟨F, ht, Mid.of_at ops inp ha hj⟩) (fun _ h => h)
-        (fun _ h => h) (chain ops inp hR hfn hrank kind P0 m0 len j 16 0 rfl (by decide))
+        (fun _ h => h) (chain ops inp hR hfn hrank n0 kind T P0 m0 len j 16 0 rfl (by decide))
     · refine hoare_ex fun G => ?_
       intro t ⟨ht, hm⟩
       exact Tactics.hoare_weaken (fun _ h => h) (fun u hu => ⟨_, j + 16, hu, hm.close ops inp⟩)
@@ -799,22 +808,24 @@ theorem val_hdr {F : Nat → UInt8} {p L : Nat} (h : rd F p 2 = u16 L) (hL : L <
 
 /-- What a run needs before its header: `pos` at the header, `dst` at register `m0`, the header
 the run length in bytes, the instructions after it, the registers below `m0`. -/
-structure Ready (kind : Bool) (F : Nat → UInt8) (P m0 len : Nat) : Prop where
+structure Ready (n0 : Nat) (kind : Bool) (T F : Nat → UInt8) (P m0 len : Nat) : Prop where
   pos : val F 0x400 = P
   dst : val F 0x420 = regAt m0
-  hdr : rd F P 2 = u16 (4 * len)
+  hP : 0x30000 ≤ P
+  hdr : rd T P 2 = u16 (4 * len)
   hlen : 4 * len < 2 ^ 16
-  seg : Seg ops kind F (P + 2) m0 len
-  regs : ∀ r, r < m0 → val F (regAt r) = rep (den inputCount ops inp r)
+  seg : Seg ops n0 kind T (P + 2) m0 len
+  tape : Above T F
+  regs : ∀ r, r < m0 → val F (regAt r) = rep (den n0 ops inp r)
   top : P + 2 + 4 * len + 64 < 2 ^ 256
   room : regAt (m0 + len) ≤ 0x30000
 
 /-- **One run**: `P3NativeOrdinary.run kind` executes the `len` instructions after its header,
 leaving registers below `m0 + len` holding their values and `pos` after the run. -/
 theorem run_spec (hR : HaltOk R) (hE : ∀ e, R (.error e)) (hfn : fns[0]? = some P3Wide.productFn)
-    (hrank : 0 < rank) (kind : Bool) (P m0 len : Nat) :
-    EvmHoare fns ctx rank hidden (fun s => ∃ F, Line w F [] s ∧ Ready ops inp kind F P m0 len)
-      (fun s => ∃ F, Line w F [] s ∧ At ops inp kind F (P + 2) m0 len len) R
+    (hrank : 0 < rank) (n0 : Nat) (kind : Bool) (T : Nat → UInt8) (P m0 len : Nat) :
+    EvmHoare fns ctx rank hidden (fun s => ∃ F, Line w F [] s ∧ Ready ops inp n0 kind T F P m0 len)
+      (fun s => ∃ F, Line w F [] s ∧ At ops inp n0 kind T F (P + 2) m0 len len) R
       (P3NativeOrdinary.run kind) := by
   rw [run_eq]
   refine hoare_ex fun F => ?_
@@ -823,7 +834,7 @@ theorem run_spec (hR : HaltOk R) (hE : ∀ e, R (.error e)) (hfn : fns[0]? = som
   have top := h.top
   have room := h.room
   have rge := regAt_ge 0
-  have hL := val_hdr h.hdr h.hlen
+  have hL := val_hdr (rd_congr (fun k hk _ => h.tape k (by have := h.hP; omega)) |>.trans h.hdr) h.hlen
   -- after the header
   let F1 := upd F 0x440 (word (val F (val F 0x400) >>> 240))
   let F2 := upd F1 0x400 (word ((val F1 0x400 + 2) % 2 ^ 256))
@@ -838,10 +849,10 @@ theorem run_spec (hR : HaltOk R) (hE : ∀ e, R (.error e)) (hfn : fns[0]? = som
     rw [val_upd_apart _ _ (word_length _) (by omega)]
     show val (upd F 0x440 _) 0x440 = _
     rw [h.pos, hL, val_word _ _ (by omega)]
-  have at0 : At ops inp kind F3 (P + 2) m0 len 0 := by
+  have at0 : At ops inp n0 kind T F3 (P + 2) m0 len 0 := by
     have up (H : Nat → UInt8) (a1 : Nat) (v : Nat) (k : Nat) (hk : k < a1 ∨ a1 + 32 ≤ k) :
         upd H a1 (word v) k = H k := upd_apart H a1 (word v) (by rw [word_length]; exact hk)
-    refine ⟨hseg.above ops fun k hk => ?_, fun r hr => ?_, ?_, ?_, ?_, by omega, top, by omega⟩
+    refine ⟨hseg, h.tape.step fun k hk => ?_, fun r hr => ?_, ?_, ?_, ?_, by omega, top, by omega⟩
     · show upd F2 0x440 _ k = F k
       rw [up _ _ _ k (by omega)]; show upd F1 0x400 _ k = F k
       rw [up _ _ _ k (by omega)]; show upd F 0x440 _ k = F k
@@ -864,8 +875,8 @@ theorem run_spec (hR : HaltOk R) (hE : ∀ e, R (.error e)) (hfn : fns[0]? = som
     (hoare_seq (prun_sound hR _ (head1_run ctx.calldata kind F1 []))
       (hoare_seq (prun_sound hR _ (head2_run ctx.calldata kind F2 [])) ?_))) s hs
   refine hoare_seq (Tactics.hoare_weaken (fun t ht => ⟨F3, 0, ht, at0⟩) (fun _ h => h) (fun _ h => h)
-    (wide_loop ops inp hR hE hfn hrank kind (P + 2) m0 len)) ?_
-  exact rest_loop ops inp hR hE hfn hrank kind (P + 2) m0 len
+    (wide_loop ops inp hR hE hfn hrank n0 kind T (P + 2) m0 len)) ?_
+  exact rest_loop ops inp hR hE hfn hrank n0 kind T (P + 2) m0 len
 
 end Loops
 
