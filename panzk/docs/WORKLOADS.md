@@ -119,15 +119,15 @@ A second fold stage costs more than the final polynomial it shortens, and a
 wider first fold more in fibers than it saves in paths. Past rate 1/64 a
 further halving of the rate buys 1 KB to 3 KB and doubles the code.
 
-A hiding table of up to 2²¹ bits now opens under the first of three rows that
+A hiding table of up to 2²¹ bits now opens under the first of the rows that
 holds it (`SMALL_TABLE_ROWS`: 2¹⁹, 2²⁰ and 2²¹ bits at rate 1/64, one stage,
-no grinding), its fibers sent without the five symbols the final polynomial
-fixes. `SemHidingPolicy::Compact` uses rate 1/512 with 58 queries
+no grinding; rows to 2²⁴ bits below), its fibers sent without the five
+symbols the final polynomial fixes. `SemHidingPolicy::Compact` uses rate 1/512 with 58 queries
 (`COMPACT_TABLE_ROWS`, the old Compact20 shape and one row either side).
 [Lean](../../dsig-v2/lean/Dsig/ConcreteSecurity/SemTurnPlan.lean) proves each
 row meets its target under the opening's exact accounting and misses it with
-one query fewer, and the test holds the Rust rows to the Lean lines. Larger
-tables still take the plan table's rows.
+one query fewer, and the test holds the Rust rows to the Lean lines. Tables
+past 2²⁴ bits take the plan table's rows.
 
 | Workload | Before | Default | Compact | Before: opening + rest | Now: opening + rest |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -179,10 +179,13 @@ The same Merkle-climb book at four depths, default schedule:
 
 | Levels | Data words | Mask slots | Proof | Opening shape |
 | ---: | ---: | ---: | ---: | --- |
-| 1 | 857 | 656 | 105,632 B | 2²⁰ bits, rate 1/64 |
-| 20 | 12,539 | 761 | 133,832 B | 2²¹ bits, rate 1/64 |
-| 160 | 102,171 | 897 | 284,496 B | 2²⁴ bits, plan table |
-| 1,280 | 800,795 | 1,016 | 423,048 B | 2²⁷ bits, plan table |
+| 1 | 857 | 656 | 105,008 B | 2²⁰ bits, rate 1/64 |
+| 20 | 12,539 | 761 | 132,776 B | 2²¹ bits, rate 1/64 |
+| 160 | 102,171 | 897 | 233,808 B | 2²⁴ bits, rate 1/32, two stages |
+| 1,280 | 800,795 | 1,016 | 423,504 B | 2²⁷ bits, plan table |
+
+(hbox, December 17, b3d7f89d8; under the plan table the 160-level climb was
+284,496 B.)
 
 Twenty times the work adds 28 KB, and of that 24 KB is the step to the next
 table size; the part outside the opening grows by 4.2 KB. Within a size class
@@ -191,45 +194,53 @@ of the lane count. So many small turns proved together cost one opening.
 
 The batch book (`SemVmProgram::embedded_tab_batch`, Lean
 [`SemVmTabBatch`](../lean/PanZk/Zkvm/SemVmTabBatch.lean), `tab_batch_sound`)
-proves `n` tab escrow calls under one call context: the escrow is opened
-against `pre_root` once, each call is one lane of a loop region that carries
-the eight cells and three totals to the next by an adjacent call, and the
-last lane hashes the cells into the post-state root. The operations are
-read from the arena and are not public; the totals (accepted calls, asset,
-sum of deltas) are. `what_a_turn_costs_in_a_batch` in the cost test, hbox,
-`DSIG_THREADS=4`, December 17, load average 30 to 56 (times are not quiet;
-bytes are exact):
+proves `n` tab escrow calls under one call context. The root region opens the
+escrow against `pre_root` and runs the first call itself; each further call is
+one lane of a loop region, which carries the eight cells and three totals to
+the next lane by an adjacent call, and the last call hashes the cells into the
+post-state root. Every call is one Lean fragment (`tabLaneM`) proved once. The
+operations are read from the arena and are not public; the totals (accepted
+calls, asset, sum of deltas) are. `what_a_turn_costs_in_a_batch` in the cost
+test, hbox, `DSIG_THREADS=4`, December 17 (b3d7f89d8). The bytes are exact; the
+box ran at load average 50 to 90 and the times are not quiet:
 
-| Calls | Data words | Mask slots | Table | Default | Per call | Everyday80 per call | Compact per call | Prove per call |
+| Calls | Data words | Mask slots | Opening | Default | Per call | Everyday80 per call | Compact per call | Prove, whole batch |
 | ---: | ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: |
-| 1 | 979 | 971 | 2²¹ bits, rate 1/64 | 141,264 B | 141,264 B | 123,024 B | 112,200 B | 127 ms |
-| 12 | 3,079 | 1,033 | 2²¹ bits, rate 1/64 | 144,840 B | 12,070 B | 10,394 B | 9,541 B | 11.7 ms |
-| 90 | 18,951 | 1,132 | 2²² bits, plan table | 219,816 B | 2,442 B | 2,283 B | none | 1.2 ms |
+| 1 | 942 | 684 | 2²⁰ bits, rate 1/64 | 105,816 B | 105,816 B | 94,920 B | 100,760 B | 84 ms |
+| 2 | 1,083 | 993 | 2²¹ bits, rate 1/64 | 143,528 B | 71,764 B | 62,308 B | 56,036 B | 134 ms |
+| 12 | 3,183 | 1,052 | 2²¹ bits, rate 1/64 | 144,928 B | 12,077 B | 10,517 B | 9,616 B | 143 ms |
+| 60 | 10,095 | 1,128 | 2²¹ bits, rate 1/64 | 148,016 B | 2,467 B | 2,155 B | 2,190 B | 596 ms |
+| 90 | 19,055 | 1,153 | 2²² bits, rate 1/64 | 173,352 B | 1,926 B | 1,692 B | none | 667 ms |
+| 180 | 37,743 | 1,174 | 2²³ bits, rate 1/64, two stages | 202,776 B | 1,127 B | 949 B | none | 1.9 s |
+| 360 | 73,583 | 1,191 | 2²⁴ bits, rate 1/32, two stages | 241,920 B | 672 B | 562 B | none | 1.5 s |
+| 720 | 148,335 | 1,256 | 2²⁴ bits, rate 1/32, two stages | 247,624 B | 344 B | 283 B | none | 2.2 s |
 
-A further call costs about 200 data words and 325 bytes inside a size class.
-The single-call book is the cheaper proof of one call (104,544 B): the batch
-book's root call carries eighteen words into the loop, which costs a wide
-exec link and an adjacent link, 335 mask slots, and puts even a batch of one
-in the 2²¹-bit class. About 60 calls fit the 2²¹-bit row (near 2.4 KB a
-call); 90 pass it and fall to the plan table's 2²²-bit shape, whose opening
-is 173 KB where the 2²² row below would be 126 KB (near 1.9 KB a call).
-Peak resident memory stayed at 55 MiB to 58 MiB. The prover of a batch holds
+A batch of one is one activation of the root region and costs what the
+single-call book does (105,816 B against 105,384 B). The second call adds the
+loop region, the root's eighteen-word call into it (a wide exec link, 141 mask
+slots) and the adjacent link: 309 mask slots, and the 2²¹-bit class. Inside a
+class a further call costs about 210 data words and 140 bytes (12 calls
+against 2). Before the root ran the first call, a batch of one was 141,264 B;
+before the rows past 2²¹ bits, 90 calls were 219,816 B under the plan table's
+2²²-bit shape. Peak resident memory: 30 MiB for one call, 53 MiB to 2²¹ bits,
+108 MiB at 2²², about 200 MiB at 2²³ and 2²⁴. The prover of a batch holds
 every call's witness, and nothing is settled between its calls.
 
-Past 2²¹ bits the proof falls back to the plan table and more than doubles.
-The sweep covers 2²² to 2²⁴ bits. Against the plan table's shapes at those
-sizes (174,408 B, 207,528 B, 246,376 B for the opening alone):
+A hiding table of 2²² to 2²⁴ bits opens under rows of its own
+(`SMALL_TABLE_ROWS`, Lean `SemTurnPlan`): against the plan table's shapes at
+those sizes (174,408 B, 207,528 B, 246,376 B for the opening alone):
 
 | Table | Shape | Opening | Code symbols |
 | --- | --- | ---: | ---: |
 | 2²² bits | rate 1/64, one stage of 6, final 2¹⁰ | 125,856 B | 2²² |
-| 2²³ bits | rate 1/64, stages of 5 and 3, final 2⁹ | 151,144 B | 2²³ |
-| 2²⁴ bits | rate 1/32, stages of 6 and 3, final 2⁹ | 193,784 B | 2²³ |
-| 2²⁴ bits | rate 1/64, stages of 6 and 3, final 2⁹ | 175,208 B | 2²⁴ |
+| 2²³ bits | rate 1/64, stages of 5 and 3, final 2⁹, full fibers | 151,144 B | 2²³ |
+| 2²⁴ bits | rate 1/32, stages of 6 and 3, final 2⁹, full fibers | 193,784 B | 2²³ |
 
-These rows are not in use yet. A hiding child of 2²² bits whose opening a
-registered book consumes is verified at the plan table's shape, so the rows
-need a policy that keeps such children there.
+The rate-1/64 code is eight times the plan table's: the 90-call batch took
+256 ms to prove under the 2²² row at load average about 80, against 108 ms
+under the plan table at 30 to 56; a quiet comparison is still owed. A hiding child whose opening a registered book consumes is
+proved at `Qrom148`, which has no small-table rows; the recorder refuses
+inline advice for a child opened under any row.
 
 ### The floor
 
