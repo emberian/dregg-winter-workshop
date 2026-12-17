@@ -75,7 +75,7 @@ opening error. The test asks the actual instances for `readings_security(1, fals
 | Relation | Variables | First fold / reduction / later fold | Queries | Opening bits |
 |---|---:|---|---|---:|
 | S03 | 23 | 4 / 2 / 4 | 27 + 22 + 17 | 105.7161 |
-| ExitP | 21 | 6 / 2 / 3 | 27 + 18 | not yet measured |
+| ExitP | 22 | 6 / 2 / 4 | 27 + 18 | 105.3817 |
 
 [Workshop accounting](../../../dsig-v2/crates/dsig-binfield/src/accounting.rs)
 requires Everyday80 to achieve 104 classical ROM bits at 2^64 queries and 80 QROM
@@ -84,7 +84,7 @@ and 384-bit digests. Both profiles specify 20 grinding bits. We credit none.
 
 **Neither profile is certified.** Even substituting the opening estimates for the
 missing whole-protocol round-by-round bound and minimizing the challenge penalty
-with k = 0 gives only 41.72 / 17.37 for S03 and 41.22 / 16.87 for ExitP at the
+with k = 0 gives only 41.72 / 17.37 for S03 and 41.38 / 17.04 for ExitP at the
 Everyday80 budgets. These are hypothetical calculator outputs. There is no proved
 conversion from the opening report to that input. The outer gate and wiring checks,
 list size, transcript and hash reductions still need accounting. Gas at a certified
@@ -187,6 +187,12 @@ What is established, and how:
   bytes from the real gate prover, the real wiring prover and the stock opening.
   `closing_polynomial_reads_the_logical_table` checks the closing sums.
   These are measurements at seeded tapes, not a proof for every tape.
+  `exitp_opening_ignores_the_modeled_kernel` and
+  `exitp_sampled_views_are_real_prover_outputs` (src/p3_exit.rs) run the same
+  two measurements on the payment test's withdrawal at seed 198: 24,624
+  algebraic bytes unchanged on two uniform samples of the 802 × 61 kernel, and
+  two sampled views (65 gate fields, 41 wiring fields, 24,624 opening bytes)
+  reproduced by the real prover paths.
 * **A screen on each S03 and ExitP packet.** `prove_s03` and `prove_exit` refuse
   to release a packet whose tape fails the rank conditions. The screen reads
   public data only. It is not linked to the Lean certificate. Natively it takes
@@ -204,8 +210,7 @@ What is established, and how:
 Still open for S03: Lean definitions of the opening and wiring measurements, a
 proof that the screen implies the certificate, the pointwise implementation link,
 and the hash layer (salted leaves, seed expansion, Fiat–Shamir). ExitP is checked
-before release, not proved; its two sampled-view tests (`exitp_*` in
-src/p3_exit.rs, the S03 tests at ExitP's shape) have no recorded run yet.
+before release and measured, not proved; the same items are open for it.
 
 ## Reproduce the funded run
 
