@@ -29,6 +29,52 @@ proofs below state their facts in. -/
 macro "sop_prune_lets_lit" : tactic =>
   `(tactic| (sop_prune_lets; try simp (config := { decide := true }) only [UInt8.reduceToNat, ↓reduceIte] at *))
 
+section PruneWiresElab
+open Lean Meta Elab Tactic
+
+/-- A `sop_bvcgen` SSA wire: a `let` named `v` followed by digits. -/
+private def isSopWireName : Name → Bool
+  | .str .anonymous s =>
+    match s.toList with
+    | 'v' :: ds => !ds.isEmpty && ds.all Char.isDigit
+    | _ => false
+  | _ => false
+
+/-- Pair projections written as `Expr.proj` (as `sop_bvcgen` builds its wires) become `Prod.fst`
+/ `Prod.snd` applications, the form elaborated proof text has, so `omega`, `simp` and `rw` see one
+term for each heap word. -/
+private def prodProjToApp (e : Lean.Expr) : MetaM Lean.Expr :=
+  Meta.transform e (post := fun e => do
+    match e with
+    | .proj ``Prod 0 s => return .done (← mkAppM ``Prod.fst #[s])
+    | .proj ``Prod 1 s => return .done (← mkAppM ``Prod.snd #[s])
+    | _ => return .continue)
+
+/-- `sop_prune_lets_lit` for the region wires only: unfolds the `v<n>` let wires of `sop_bvcgen` in
+every hypothesis and the goal and clears them, keeping the `let` abbreviations a region proof
+introduces (`w0`, `ar`, ...) in scope and folded; pair projections come out as `Prod.fst` /
+`Prod.snd` applications; then literal shifts are reduced as `sop_prune_lets_lit` does. -/
+elab "sop_prune_wires" : tactic => withMainContext do
+  let lctx ← getLCtx
+  let wires := lctx.foldl (init := #[]) fun acc decl =>
+    if decl.isLet && isSopWireName decl.userName then acc.push decl.fvarId else acc
+  let mut goal ← getMainGoal
+  for decl in lctx do
+    if !decl.isImplementationDetail && !decl.isLet then
+      let ty ← instantiateMVars decl.type
+      let ty' ← prodProjToApp (← zetaDeltaFVars ty wires)
+      if ty' != ty then goal ← goal.replaceLocalDeclDefEq decl.fvarId ty'
+  let tgt ← instantiateMVars (← goal.getType)
+  goal ← goal.replaceTargetDefEq (← prodProjToApp (← zetaDeltaFVars tgt wires))
+  for fid in wires.reverse do
+    goal ← goal.tryClear fid
+  replaceMainGoal [goal]
+  evalTactic (← `(tactic| try dsimp only [shiftOp_srl, shiftOp_sll] at *))
+  evalTactic (← `(tactic|
+    try simp (config := { decide := true }) only [UInt8.reduceToNat, ↓reduceIte] at *))
+
+end PruneWiresElab
+
 theorem pack_kind_depth_base (kind depth baseIdx : Nat)
     (hk : kind < 4) (hd : depth < 30) (hb : baseIdx < 2 ^ 31) :
     let a0 := (BitVec.ofNat 64 kind ||| ((BitVec.ofNat 64 depth) <<< 8)) ||| ((BitVec.ofNat 64 baseIdx) <<< 16)
