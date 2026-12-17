@@ -23,6 +23,7 @@ pub mod fp256;
 pub mod mac_link;
 pub mod qcir;
 pub mod quad_gkr;
+pub mod sidecar;
 pub mod template;
 
 pub use basefold::{

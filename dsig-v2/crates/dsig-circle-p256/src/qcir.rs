@@ -221,7 +221,7 @@ impl<B: PrimeField> QCircuit<B> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::fields::Fp25519;
     use crate::template::{build_z_powers, eval_all, make_layer_views};
@@ -290,6 +290,10 @@ mod tests {
         out.extend(le32(2)); // linkCount
         out.extend(le32(0)); // no public bits
         out
+    }
+
+    pub(crate) fn toy_bytes() -> Vec<u8> {
+        toy()
     }
 
     #[test]
