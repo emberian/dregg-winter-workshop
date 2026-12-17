@@ -67,7 +67,9 @@
 //! zero-extended to `sa` variables (`W_B'(x) = W_B(x_low) [x_high = 0]`, likewise `X_B'`), ends at
 //! `rho`. The prover sends `v_A = X_A~(r_i, rho)` and `v_B = X_B~(r_i, rho[..sb])`, the
 //! coprocessor's two claims on the table, and the verifier checks the sumcheck's final claim is
-//! `W_A~(rho) v_A + W_B~(rho[..sb]) prod_{j >= sb} (1 + rho_j) v_B` from its own `W`. Without
+//! `W_A~(rho) v_A + W_B~(rho[..sb]) z^2 v_B`, `z = prod_{j >= sb} (1 + rho_j)`, from its own `W`
+//! (both zero-extended factors carry `z`: the sumcheck's final claim is the product of their
+//! extensions). Without
 //! a sub-slot B this is one product `W X~` and one claim.
 //!
 //! Soundness: the zerocheck's (`3 (6 + k_vars + g_vars)` over `|E| = 2^320`), the batching
@@ -1036,7 +1038,8 @@ impl<'a> ArxCo<'a> {
         out
     }
 
-    /// `W_A~(rho)` and, when split, `W_B~(rho[..sb]) prod_{j >= sb} (1 + rho_j)`: the weights of
+    /// `W_A~(rho)` and, when split, `W_B~(rho[..sb]) z^2` with `z = prod_{j >= sb} (1 + rho_j)`,
+    /// once for each zero-extended factor (`W_B'` and `X_B'`): the weights of
     /// the values in the positions sum-check's final claim.
     fn value_weights(&self, ws: &[BinExt], rho: &[BinExt]) -> Vec<BinExt> {
         let (sa, sb) = self.program.sub;
@@ -1045,7 +1048,7 @@ impl<'a> ArxCo<'a> {
             Some(sb) => {
                 let wa = dot(&ws[..1 << sa], &eq_table(rho));
                 let zero_ext = rho[sb..].iter().fold(BinExt::ONE, |acc, &r| acc * (BinExt::ONE + r));
-                let wb = dot(&ws[1 << sa..(1 << sa) + (1 << sb)], &eq_table(&rho[..sb])) * zero_ext;
+                let wb = dot(&ws[1 << sa..(1 << sa) + (1 << sb)], &eq_table(&rho[..sb])) * zero_ext * zero_ext;
                 vec![wa, wb]
             }
         }
