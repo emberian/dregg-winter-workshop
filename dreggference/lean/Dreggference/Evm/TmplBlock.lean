@@ -1,5 +1,6 @@
 -- SPDX-License-Identifier: Apache-2.0 OR MIT
 import Dsig.Compiler.SlabGadgets
+import Dsig.Compiler.SlabKey
 import Dsig.Tactics.StdAxioms
 
 /-!
@@ -16,6 +17,11 @@ words in turn, instance `0` first.
 `tmpl_sat`: a witness of `tmplCircuit c count` with public words `pub` gives, for every instance
 `r < count`, a witness of `c` with public words `instPub c pub r` (instance `r`'s slice of `pub`).
 So every theorem about `c` (`SlabCircuit.Sat c pubIo w → Spec pubIo`) holds of every instance.
+
+A key with coprocessor calls (`SlabKey.Key`: a Keccak-f permutation as a call) repeats the same
+way: `tmplKey k count` is `tmplCircuit k.base count` with each call family of one instance made
+one family over all lanes (port `(off, _)` of lane `r` at word `off + r * numWords`), and
+`tmplKey_sat` gives `k.Sat R` of every lane under the node's relations `R`.
 -/
 
 namespace Dreggference.Evm.TmplBlock
@@ -95,5 +101,67 @@ theorem tmpl_sat (c : SlabCircuit) (count : Nat) (hb : c.blocks = []) (hr : c.sh
   · simp [SlabCircuit.allShoutReads, hb, hr]
 
 #assert_std_axioms tmpl_sat
+
+/-! ## Keys with calls -/
+
+open Dsig.Compiler.SlabCall (Family portWord) in
+/-- A call family of one instance as the family of `count` lanes of `n` words: port `(off, _)` of
+lane `r` at word `off + r * n`. -/
+def laneFam (n count : Nat) (f : Dsig.Compiler.SlabCall.Family) : Dsig.Compiler.SlabCall.Family :=
+  ⟨count, f.ins.map fun p => (p.1, n), f.outs.map fun p => (p.1, n)⟩
+
+/-- A call block of one instance per family as the block of `count` lanes. -/
+def laneForm (n count : Nat) (b : Dsig.Compiler.SlabKey.CallForm) : Dsig.Compiler.SlabKey.CallForm :=
+  { b with families := b.families.map (laneFam n count) }
+
+/-- **`count` lanes of a key**: its rows as `tmplCircuit`, each call family over all lanes. -/
+def tmplKey (k : Dsig.Compiler.SlabKey.Key) (count : Nat) : Dsig.Compiler.SlabKey.Key :=
+  ⟨tmplCircuit k.base count, k.calls.map (laneForm k.base.numWords count)⟩
+
+/-- Every call family of the key is one instance whose ports are words of the key. -/
+def OneCalls (k : Dsig.Compiler.SlabKey.Key) : Prop :=
+  ∀ b ∈ k.calls, ∀ f ∈ b.families, f.count = 1 ∧ ∀ p ∈ f.ins ++ f.outs, p.1 < k.base.numWords
+
+theorem laneFam_words (n count : Nat) (f : Dsig.Compiler.SlabCall.Family) (r : Nat) (w : Nat → BitVec 64)
+    (v : Nat → BitVec 64) (hv : ∀ p ∈ f.ins ++ f.outs, v p.1 = w (p.1 + r * n)) :
+    ((laneFam n count f).inWords r).map w = (f.inWords 0).map v ∧
+      ((laneFam n count f).outWords r).map w = (f.outWords 0).map v := by
+  simp only [laneFam, Dsig.Compiler.SlabCall.Family.inWords, Dsig.Compiler.SlabCall.Family.outWords,
+    List.map_map]
+  constructor
+  · apply List.map_congr_left; intro p hp
+    simp only [Function.comp_apply, Dsig.Compiler.SlabCall.portWord, Nat.zero_mul, Nat.add_zero]
+    exact (hv p (List.mem_append.2 (.inl hp))).symm
+  · apply List.map_congr_left; intro p hp
+    simp only [Function.comp_apply, Dsig.Compiler.SlabCall.portWord, Nat.zero_mul, Nat.add_zero]
+    exact (hv p (List.mem_append.2 (.inr hp))).symm
+
+/-- **Every lane of a key with calls satisfies the key.** For a key whose rows are flat (no blocks,
+no lookups, public words among its words) and whose call families are one instance each
+(`OneCalls`): a witness of `tmplKey k count` under the relations `R` with public words `pub`
+gives, for every lane `r < count`, a witness of `k` under `R` (lane `r`'s view) with public words
+`instPub k.base pub r`.
+
+Who discharges the hypotheses: `hb`, `hr`, `hp` and `hone` are facts about the key, which the
+receiver checks of the key it computed (`BlockKeys.flat`); `hsat` is the proof's verification. -/
+theorem tmplKey_sat (R : Dsig.Compiler.SlabKey.Rels) (k : Dsig.Compiler.SlabKey.Key) (count : Nat)
+    (hb : k.base.blocks = []) (hr : k.base.shoutReads = [])
+    (hp : ∀ i ∈ k.base.pubIoWords, i < k.base.numWords) (hone : OneCalls k)
+    {pub : List (BitVec 64)} {w : Nat → BitVec 64} (hsat : (tmplKey k count).Sat R pub w) :
+    ∀ r, r < count → k.Sat R (instPub k.base pub r) ((block k.base count).view r w) := by
+  intro r hrc
+  refine ⟨tmpl_sat k.base count hb hr hp hsat.1 r hrc, ?_⟩
+  intro b hb' f hf r' hr'
+  obtain ⟨h1, hports⟩ := hone b hb' f hf
+  have h0 : r' = 0 := by omega
+  subst h0
+  have hcall := hsat.2 (laneForm k.base.numWords count b) (List.mem_map_of_mem hb')
+    (laneFam k.base.numWords count f) (List.mem_map_of_mem hf) r hrc
+  obtain ⟨e1, e2⟩ := laneFam_words k.base.numWords count f r w ((block k.base count).view r w)
+    (fun p hp' => view_lt k.base count r w (hports p hp'))
+  rw [e1, e2] at hcall
+  exact hcall
+
+#assert_std_axioms tmplKey_sat
 
 end Dreggference.Evm.TmplBlock
