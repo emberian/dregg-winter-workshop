@@ -19,9 +19,9 @@ use crate::keccak::{DIGEST32_BYTES, DIGEST48_BYTES, Digest, Digest48, Keccak256O
 use crate::pcs::{
     BaseFoldParams, MAX_FINAL_COEFFS, MAX_QUERIES, MAX_QUERIES_S128, MAX_TREES, STAGE0_SALT_BYTES,
     STAGE0_SALT_BYTES_S128, SolanaSecurityTier, TIER_EVERYDAY80, TIER_EVM_JOHNSON106,
-    TIER_EVM_JOHNSON128, TIER_EVM_UNIQUE80, TIER_STANDARD128,
+    TIER_EVM_JOHNSON128, TIER_EVM_UNIQUE80, TIER_STANDARD128, affine_fold_pair,
     hash_inner_leaf_4, hash_inner_leaf_4_s128, hash_merkle_node, hash_merkle_node_s128,
-    hash_stage0_leaf, hash_stage0_leaf_s128,
+    hash_stage0_leaf, hash_stage0_leaf_s128, mask_join,
 };
 use crate::slbc::{
     BlockRef, CLUSTER_SPAN, DP_CAP, MAX_BLOCK_REFS, MAX_ODD_STRIDE, SlbcVk, affine_cluster_sum_f,
@@ -314,12 +314,17 @@ trait TierLayout: Sized {
     const SCR_FINAL_COEFFS: usize = Self::SCR_ROOTS + MAX_TREES * Self::DIGEST_BYTES;
     // Sorted fibers compact into ACTIVE in place. No second index/value
     // array is required, including across Standard128 continuations.
-    const SCR_S_WORK: usize = Self::SCR_FINAL_COEFFS + MAX_FINAL_COEFFS * Self::F::BYTES;
+    // `2^final_vars` low coefficients and the affine fold's high one.
+    const SCR_S_WORK: usize = Self::SCR_FINAL_COEFFS + (MAX_FINAL_COEFFS + 1) * Self::F::BYTES;
     const SCR_FINAL_CODE: usize = Self::SCR_S_WORK + 64 * Self::F::BYTES;
     const SCR_FINAL_TMP: usize = Self::SCR_FINAL_CODE + 64 * Self::F::BYTES;
     const SCR_DOM_TW: usize = Self::SCR_FINAL_TMP + 64 * Self::F::BYTES;
     const SCR_DOM_SH: usize = Self::SCR_DOM_TW + 16 * DOM_W * 8;
     const SCR_R_FOLD: usize = Self::SCR_DOM_SH + 16 * 8;
+    /// The affine fold's second challenge `beta` of every fold round.
+    const SCR_B_FOLD: usize = Self::SCR_R_FOLD + MAX_TOTAL_FOLDS * Self::F::BYTES;
+    /// The mask join's second challenge `delta`.
+    const SCR_D_MASK: usize = Self::SCR_B_FOLD + MAX_TOTAL_FOLDS * Self::F::BYTES;
     /// The final check's two transform buffers (`2^d_final` elements each, `d_final <= 7` at
     /// `rho = 1/16`), placed over regions dead by `STEP_FINAL_CHECK`: the Merkle hash workspace
     /// (all trees climbed) and `s_work | final_code | final_tmp` (ring switch and `W_final` done).
@@ -527,8 +532,10 @@ pub const EXT3_CRANK_FIELDS: &[(&str, usize, usize)] = &[
     ("zk_g_eval", STAGE_STATE_OFF + <TierE80 as TierLayout>::ST_ZK_G_EVAL, EXT3_BYTES),
     ("active_idx_u32", STAGE_SCRATCH_OFF + <TierE80 as TierLayout>::SCR_ACTIVE_IDX, <TierE80 as TierLayout>::Q_CAP * 4),
     ("roots", STAGE_SCRATCH_OFF + <TierE80 as TierLayout>::SCR_ROOTS, MAX_TREES * DIGEST32_BYTES),
-    ("final_coeffs", STAGE_SCRATCH_OFF + <TierE80 as TierLayout>::SCR_FINAL_COEFFS, MAX_FINAL_COEFFS * EXT3_BYTES),
+    ("final_coeffs", STAGE_SCRATCH_OFF + <TierE80 as TierLayout>::SCR_FINAL_COEFFS, (MAX_FINAL_COEFFS + 1) * EXT3_BYTES),
     ("r_fold", STAGE_SCRATCH_OFF + <TierE80 as TierLayout>::SCR_R_FOLD, MAX_TOTAL_FOLDS * EXT3_BYTES),
+    ("b_fold", STAGE_SCRATCH_OFF + <TierE80 as TierLayout>::SCR_B_FOLD, MAX_TOTAL_FOLDS * EXT3_BYTES),
+    ("d_mask", STAGE_SCRATCH_OFF + <TierE80 as TierLayout>::SCR_D_MASK, EXT3_BYTES),
 ];
 
 /// Offsets inside the table region (`tbl`).
@@ -562,14 +569,14 @@ const _: () = {
     assert!(TierE80::SCR_SMALL_BYTES + 2 * 512 * EXT3_BYTES <= STAGE_SCRATCH_BYTES);
     assert!(TierE80::SCR_SMALL_BYTES + (512 + TBL_SHOUT_R_T_ENTRY + 8) * EXT3_BYTES <= STAGE_SCRATCH_BYTES);
     assert!(MAX_QUERIES <= TierE80::Q_CAP);
-    assert!(TierE80::SCR_R_FOLD + MAX_TOTAL_FOLDS * EXT3_BYTES <= STAGE_SCRATCH_BYTES);
+    assert!(TierE80::SCR_D_MASK + EXT3_BYTES <= STAGE_SCRATCH_BYTES);
 
     // Standard128 layout assertions.
     assert!(TierS128::ST_ZK_G_EVAL + EXT5_BYTES <= STAGE_STATE_BYTES_S128);
     assert!(TierS128::SCR_SMALL_BYTES + 2 * 512 * EXT5_BYTES <= STAGE_SCRATCH_BYTES_S128);
     assert!(TierS128::SCR_SMALL_BYTES + (512 + TBL_SHOUT_R_T_ENTRY + 8) * EXT5_BYTES <= STAGE_SCRATCH_BYTES_S128);
     assert!(MAX_QUERIES_S128 <= TierS128::Q_CAP);
-    assert!(TierS128::SCR_R_FOLD + MAX_TOTAL_FOLDS * EXT5_BYTES <= STAGE_SCRATCH_BYTES_S128);
+    assert!(TierS128::SCR_D_MASK + EXT5_BYTES <= STAGE_SCRATCH_BYTES_S128);
 
     // Final-check transform buffers: `2^7` `Ext3` (`EvmUnique80`/`EvmJohnson128`, `final_vars = 3`
     // at `rho = 1/16`) and `2^6` `Ext5` fit both dead regions, which overlap nothing the check reads.
@@ -1088,6 +1095,12 @@ fn dom_twiddle(d: usize, step: usize, j: usize) -> GF2_64 {
     let x = j | (1 << (d - step - 1));
     GF2_64((row[x & 15] ^ row[16 + ((x >> 4) & 15)] ^ row[32 + ((x >> 8) & 15)]
         ^ row[48 + ((x >> 12) & 15)] ^ row[64 + ((x >> 16) & 15)]) as u64)
+}
+
+/// The step-`step` coordinate of the point at index `idx`: `dom_twiddle(idx >> 1)` plus the low bit.
+#[inline(always)]
+fn dom_point(d: usize, step: usize, idx: usize) -> GF2_64 {
+    GF2_64(dom_twiddle(d, step, idx >> 1).0 ^ (idx & 1) as u64)
 }
 
 #[test]
@@ -3668,23 +3681,35 @@ fn crank_bf_sumcheck<L: TierLayout, H: Keccak256Oracle>(
         }
         z0[wv_total] = rho_b;
 
+        // The mask joins by the affine combiner: `m + (gamma + delta Y) omega`, so the claim gains
+        // `gamma <omega, w> + delta <low(Y omega), w>`.
         let mask_claim = read_proof_elem::<L::F>(proof, &mut cur)?;
-        t.absorb_elems(h, TAG_BF_MASK, &[mask_claim]);
+        let e_mask = read_proof_elem::<L::F>(proof, &mut cur)?;
+        t.absorb_elems(h, TAG_BF_MASK, &[mask_claim, e_mask]);
         let gamma_bf = t.challenge_nonzero(h);
+        let delta_bf = t.challenge(h);
+        delta_bf.write_le(scratch, L::SCR_D_MASK);
 
-        let mut bf_claim = target_rs ^ (gamma_bf * mask_claim);
+        let mut bf_claim = target_rs ^ (gamma_bf * mask_claim) ^ (delta_bf * e_mask);
         scratch[L::SCR_ROOTS..L::SCR_ROOTS + L::DIGEST_BYTES]
             .copy_from_slice(&proof[12..12 + L::DIGEST_BYTES]);
 
         let mut tree_idx = 0usize;
         let mut next_commit_step = params.fold_schedule[0];
+        // Each fold round is the affine fold's ([CWYZ26]): `(c0, c2)` of the round polynomial and
+        // `(e0, e1)` of the term `low(Y p_o)`, then `(r, beta)`; the claim becomes
+        // `q(r) + beta (e0 + r e1)`.
         for step in 0..total_folds {
             let c0 = read_proof_elem::<L::F>(proof, &mut cur)?;
             let c2 = read_proof_elem::<L::F>(proof, &mut cur)?;
-            t.absorb_elems(h, TAG_BF_RD, &[c0, c2]);
+            let e0 = read_proof_elem::<L::F>(proof, &mut cur)?;
+            let e1 = read_proof_elem::<L::F>(proof, &mut cur)?;
+            t.absorb_elems(h, TAG_BF_RD, &[c0, c2, e0, e1]);
             let r = t.challenge(h);
-            bf_claim = quad_next_claim_f(bf_claim, c0, c2, r);
+            let beta = t.challenge(h);
+            bf_claim = quad_next_claim_f(bf_claim, c0, c2, r) ^ (beta * (e0 ^ (r * e1)));
             r_fold[step] = r;
+            beta.write_le(scratch, L::SCR_B_FOLD + step * L::F::BYTES);
 
             if step + 1 == next_commit_step && tree_idx + 1 < params.num_trees {
                 tree_idx += 1;
@@ -3698,7 +3723,7 @@ fn crank_bf_sumcheck<L: TierLayout, H: Keccak256Oracle>(
 
         let n_final = 1usize << params.final_vars;
         let fc_start = cur;
-        for i in 0..n_final {
+        for i in 0..=n_final {
             let c = read_proof_elem::<L::F>(proof, &mut cur)?;
             c.write_le(scratch, L::SCR_FINAL_COEFFS + i * L::F::BYTES);
         }
@@ -4014,8 +4039,10 @@ fn crank_tree0_leaves<L: TierLayout, H: Keccak256Oracle>(
     let mut cur = rd_u32(stage, STAGE_PROOF_CURSOR) as usize;
     let (header, state_buf, scratch, proof, _tail) = split_stage::<L>(stage, proof_len);
 
-    let pre_gamma = L::F::read_le(state_buf, L::ST_GAMMA_BF).pre_mul();
+    let gamma = L::F::read_le(state_buf, L::ST_GAMMA_BF);
+    let delta = L::F::read_le(scratch, L::SCR_D_MASK);
     let pre_r0 = L::F::read_le(scratch, L::SCR_R_FOLD).pre_fold();
+    let pre_beta0 = L::F::read_le(scratch, L::SCR_B_FOLD).pre_mul();
 
     let leaf0_bytes: usize = 16 + 2 * L::F::BYTES + L::SALT_BYTES;
     let end = start.saturating_add(L::LEAF0_CHUNK).min(count);
@@ -4039,9 +4066,9 @@ fn crank_tree0_leaves<L: TierLayout, H: Keccak256Oracle>(
         L::hash_leaf0(h, m0, m1, w0, w1, salt, &mut scratch[h_off..h_off + L::DIGEST_BYTES]);
 
         let tw = dom_twiddle(params.d0(), 0, q);
-        let fold_m = L::F::pre_fold_pair_gf64(&pre_r0, m0, m1, tw);
-        let fold_w = L::F::pre_fold_pair(&pre_r0, w0, w1, tw);
-        let folded = fold_m ^ L::F::pre_mul_apply(&pre_gamma, fold_w);
+        let y = dom_point(params.d0(), 1, q);
+        let [lo, hi] = mask_join(gamma, delta, [m0, m1], [w0, w1], tw);
+        let folded = affine_fold_pair::<L::F>(&pre_r0, &pre_beta0, lo, hi, tw, y);
         folded.write_le(scratch, L::SCR_ACTIVE_VAL + i * L::F::BYTES);
     }
     cur = leaves_end;
@@ -4254,6 +4281,8 @@ fn crank_inner_tree<L: TierLayout, H: Keccak256Oracle>(
         let mut next_count = if merkle_cnt == 0 { 0usize } else { merkle_cnt };
         let pre_r0 = L::F::read_le(scratch, L::SCR_R_FOLD + step0 * L::F::BYTES).pre_fold();
         let pre_r1 = L::F::read_le(scratch, L::SCR_R_FOLD + (step0 + 1) * L::F::BYTES).pre_fold();
+        let pre_b0 = L::F::read_le(scratch, L::SCR_B_FOLD + step0 * L::F::BYTES).pre_mul();
+        let pre_b1 = L::F::read_le(scratch, L::SCR_B_FOLD + (step0 + 1) * L::F::BYTES).pre_mul();
 
         let mut done_fibers = 0usize;
         while a_pos < count && done_fibers < L::INNER_FIBER_CHUNK {
@@ -4273,13 +4302,16 @@ fn crank_inner_tree<L: TierLayout, H: Keccak256Oracle>(
             let h_off = L::SCR_MERKLE_HASH + next_count * L::DIGEST_BYTES;
             L::hash_inner4(h, &full_fiber, &mut scratch[h_off..h_off + L::DIGEST_BYTES]);
 
+            // The fiber's pairs `2 fib, 2 fib + 1` land on the next step's points `y0, y0 + 1`
+            // (`point` is `twiddle(fib)` plus the low bit), which fold to `fib` on the one after.
             let base_j = fib << 1;
             let tw0 = dom_twiddle(params.d0(), step0, base_j);
             let tw1 = tw0 ^ GF2_64(COSET_WINDOWS[step0][1] as u64);
-            let u0 = L::F::pre_fold_pair(&pre_r0, full_fiber[0], full_fiber[1], tw0);
-            let u1 = L::F::pre_fold_pair(&pre_r0, full_fiber[2], full_fiber[3], tw1);
             let tw_hi = dom_twiddle(params.d0(), step0 + 1, fib);
-            let folded = L::F::pre_fold_pair(&pre_r1, u0, u1, tw_hi);
+            let u0 = affine_fold_pair::<L::F>(&pre_r0, &pre_b0, full_fiber[0], full_fiber[1], tw0, tw_hi);
+            let u1 = affine_fold_pair::<L::F>(&pre_r0, &pre_b0, full_fiber[2], full_fiber[3], tw1, GF2_64(tw_hi.0 ^ 1));
+            let y_hi = dom_point(params.d0(), step0 + 2, fib);
+            let folded = affine_fold_pair::<L::F>(&pre_r1, &pre_b1, u0, u1, tw_hi, y_hi);
 
             // Each completed fiber consumes at least one active slot.
             // Its output can overwrite an already consumed input; the
@@ -4356,6 +4388,9 @@ fn crank_final_check<L: TierLayout>(vk: &VkView<'_>, stage: &mut [u8], proof_len
     for i in 0..n_final {
         final_coeffs[i] = L::F::read_le(scratch, L::SCR_FINAL_COEFFS + i * L::F::BYTES);
     }
+    // The affine folds' high coefficient: its basis polynomial is the coordinate of step
+    // `code_word_vars`, one value on each block of `2^final_vars` final points.
+    let high = L::F::read_le(scratch, L::SCR_FINAL_COEFFS + n_final * L::F::BYTES);
 
     let m = params.final_vars;
     let start_step = params.total_folds();
@@ -4407,7 +4442,9 @@ fn crank_final_check<L: TierLayout>(vk: &VkView<'_>, stage: &mut [u8], proof_len
         if pos >= code_len {
             return Err(ERR_FINAL_POLY_FAILED);
         }
-        let expected = L::F::read_le(scratch, final_off + pos * L::F::BYTES);
+        let y = dom_point(params.d0(), params.code_word_vars, pos >> m);
+        let expected = L::F::read_le(scratch, final_off + pos * L::F::BYTES)
+            ^ high.mul_twiddle(y.0 as u32);
         let got = L::F::read_le(scratch, L::SCR_ACTIVE_VAL + i * L::F::BYTES);
         if got != expected {
             return Err(ERR_FINAL_POLY_FAILED);

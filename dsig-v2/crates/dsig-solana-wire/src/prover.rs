@@ -27,7 +27,7 @@ use crate::keccak::{
 };
 use crate::pcs::{
     BaseFoldParams, MAX_QUERIES_S128, STAGE0_SALT_BYTES, STAGE0_SALT_BYTES_S128,
-    SolanaSecurityTier, eval_phi_f, hash_inner_leaf_4, hash_inner_leaf_4_s128, hash_merkle_node,
+    SolanaSecurityTier, affine_fold_pair, eval_phi_f, mask_join, times_y, times_y_odd, hash_inner_leaf_4, hash_inner_leaf_4_s128, hash_merkle_node,
     hash_merkle_node_s128, hash_stage0_leaf, hash_stage0_leaf_s128,
 };
 use crate::slab::*;
@@ -854,6 +854,61 @@ fn fold_ext_vec<F: SlabExt>(v: &[F], r: F) -> Vec<F> {
     v.chunks_exact(2)
         .map(|p| p[0] ^ F::pre_mul_apply(&pre, p[0] ^ p[1]))
         .collect()
+}
+
+/// The hypercube values of `low(Y p_o)` for the hypercube values `vals` of a round's polynomial
+/// ([`times_y_odd`] on its novel-basis coefficients), and its top coefficient `p[2^n - 1]`, the
+/// sum of all values.
+fn times_y_odd_values<F: SlabExt>(vals: &[F], scales: &[GF2_64]) -> (Vec<F>, F) {
+    let mut coeffs = vals.to_vec();
+    xor_transform_f(&mut coeffs);
+    let top = coeffs[coeffs.len() - 1];
+    let mut t: Vec<F> = (0..vals.len() / 2).map(|x| times_y_odd(&coeffs, x, scales)).collect();
+    drop(coeffs);
+    xor_transform_f(&mut t);
+    (t, top)
+}
+
+/// The hypercube values of `low(Y p)` for the hypercube values `vals` of a polynomial ([`times_y`]
+/// on its novel-basis coefficients), and its top coefficient `p[2^n - 1]`.
+fn times_y_values<F: SlabExt>(vals: &[F], scales: &[GF2_64]) -> (Vec<F>, F) {
+    let mut coeffs = vals.to_vec();
+    xor_transform_f(&mut coeffs);
+    let top = coeffs[coeffs.len() - 1];
+    let mut t: Vec<F> = (0..vals.len()).map(|x| times_y(&coeffs, x, scales)).collect();
+    drop(coeffs);
+    xor_transform_f(&mut t);
+    (t, top)
+}
+
+/// A fold round's affine terms against the weight `w` (hypercube values): `e0 = <T, w_e>` and
+/// `e1 = <T, w_e + w_o>`, so the folded claim is `q(r) + beta (e0 + r e1)`.
+fn affine_round_terms<F: SlabExt>(t: &[F], w: &[F]) -> [F; 2] {
+    let (mut e0, mut e1) = (F::ZERO, F::ZERO);
+    for (&tv, q) in t.iter().zip(w.chunks_exact(2)) {
+        e0 ^= tv * q[0];
+        e1 ^= tv * (q[0] ^ q[1]);
+    }
+    [e0, e1]
+}
+
+/// The first fold of the interleaved stage-0 code at pair `j`: the committed `GF(2^64)` symbols
+/// `m` and the mask's symbols `w` at the points `tw, tw + 1`, joined as
+/// `m + (gamma + delta Y) w` ([`mask_join`]), then folded by [`affine_fold_pair`].
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn fold0_pair<F: SlabExt>(
+    pre_r: &F::PreFold,
+    pre_beta: &F::PreMul,
+    gamma: F,
+    delta: F,
+    m: [GF2_64; 2],
+    w: [F; 2],
+    tw: GF2_64,
+    y: GF2_64,
+) -> F {
+    let [lo, hi] = mask_join(gamma, delta, m, w, tw);
+    affine_fold_pair(pre_r, pre_beta, lo, hi, tw, y)
 }
 
 fn quad_round_msg<F: SlabExt>(a: &[F], b: &[F]) -> [F; 2] {
@@ -1986,7 +2041,7 @@ fn prove_solana_slab_batch_tier<P: ProverTier>(
     let m = params.code_word_vars;
     let d0 = params.d0();
     let h = HostKeccak256;
-    let dom = CosetDomain::disjoint(d0, m);
+    let dom = CosetDomain::disjoint(d0, m + 1);
 
     let half_words = 1usize << wv_total;
     let mv = rv_total.min(wv_total - 2);
@@ -2390,22 +2445,41 @@ fn prove_solana_slab_batch_tier<P: ProverTier>(
                 w_rs[mask_off + ((limb << 6) | v)] = zk_mu * P::F::limb_basis(limb) * mono[v];
             }
         }
+        // The mask joins the committed word by the affine combiner ([CWYZ26]), as a fold does:
+        // `m + (gamma + delta Y) omega` on the step-0 domain, `Y` its coordinate. The sum-check runs
+        // on `m + gamma omega + delta T` (`T` the values of `low(Y omega)`) against the claim
+        // `<m, w> + gamma <omega, w> + delta <T, w>`; the coefficient of `Y omega` past the end
+        // starts `high`, which every fold keeps and adds to.
         let mut mask_claim = P::F::ZERO;
         for (om, wr) in omega.iter().zip(&w_rs) {
             mask_claim ^= *om * *wr;
         }
+        let scales_mask = dom.times_y_scales(0, m);
+        let (t_mask, top_mask) = times_y_values(&omega, &scales_mask[..=m]);
+        let mut e_mask = P::F::ZERO;
+        for (tv, wr) in t_mask.iter().zip(&w_rs) {
+            e_mask ^= *tv * *wr;
+        }
         P::push_elem(mask_claim, &mut proof);
-        t.absorb_elems(&h, TAG_BF_MASK, &[mask_claim]);
+        P::push_elem(e_mask, &mut proof);
+        t.absorb_elems(&h, TAG_BF_MASK, &[mask_claim, e_mask]);
         let gamma_bf = t.challenge_nonzero(&h);
+        let delta_bf = t.challenge(&h);
+        let mut high = delta_bf * top_mask.mul_gf64(scales_mask[m]);
 
         let pre_gamma_bf = gamma_bf.pre_mul();
+        let pre_delta_bf = delta_bf.pre_mul();
         let mut p_gamma: Vec<P::F> = p_m
             .iter()
             .zip(&omega)
-            .map(|(&pm, &om)| P::F::from_gf64(pm) ^ P::F::pre_mul_apply(&pre_gamma_bf, om))
+            .zip(&t_mask)
+            .map(|((&pm, &om), &tv)| {
+                P::F::from_gf64(pm) ^ P::F::pre_mul_apply(&pre_gamma_bf, om) ^ P::F::pre_mul_apply(&pre_delta_bf, tv)
+            })
             .collect();
         drop(p_m);
         drop(omega);
+        drop(t_mask);
 
         let total_folds = params.total_folds();
         let mut inner_trees: Vec<(Vec<P::F>, MerkleTree<P>)> = Vec::with_capacity(params.num_trees - 1);
@@ -2413,16 +2487,33 @@ fn prove_solana_slab_batch_tier<P: ProverTier>(
         let mut next_commit_step = params.fold_schedule[0];
         let mut code_cur: Option<Vec<P::F>> = None;
 
+        // The affine fold ([CWYZ26]): round `step` sends `(c0, c2)` and `(e0, e1)`, draws
+        // `(r, beta)`, and the polynomial (hypercube values) becomes `p_e + r p_o + beta T` with `T`
+        // the values of `low(Y p_o)`; the coefficient of `Y p_o` past the end goes to `high`, which
+        // every later fold keeps (its basis polynomial takes one value on each folded pair).
         for step in 0..total_folds {
             let [c0, c2] = quad_round_msg(&p_gamma, &w_rs);
-            P::push_elem(c0, &mut proof);
-            P::push_elem(c2, &mut proof);
-            t.absorb_elems(&h, TAG_BF_RD, &[c0, c2]);
+            let after = m - step - 1;
+            let scales = dom.times_y_scales(step + 1, after);
+            let (t_vals, top) = times_y_odd_values(&p_gamma, &scales[..=after]);
+            let [e0, e1] = affine_round_terms(&t_vals, &w_rs);
+            for v in [c0, c2, e0, e1] {
+                P::push_elem(v, &mut proof);
+            }
+            t.absorb_elems(&h, TAG_BF_RD, &[c0, c2, e0, e1]);
             let r = t.challenge(&h);
+            let beta = t.challenge(&h);
+            high ^= beta * top.mul_gf64(scales[after]);
 
             p_gamma = fold_ext_vec(&p_gamma, r);
+            let pre_beta_t = beta.pre_mul();
+            for (p, &tv) in p_gamma.iter_mut().zip(&t_vals) {
+                *p ^= P::F::pre_mul_apply(&pre_beta_t, tv);
+            }
+            drop(t_vals);
             w_rs = fold_ext_vec(&w_rs, r);
             let pre_r = r.pre_fold();
+            let pre_beta = beta.pre_mul();
             let next_code: Vec<P::F> = if step == 0 {
                 if let Some(cw) = code_w_opt.as_deref() {
                     let mut folded = vec![P::F::ZERO; n_leaves0];
@@ -2437,43 +2528,49 @@ fn prove_solana_slab_batch_tier<P: ProverTier>(
                                 let j_start = tid * chunk;
                                 s.spawn(move || {
                                     let pre_r_local = r.pre_fold();
-                                    let pre_g_local = gamma_bf.pre_mul();
+                                    let pre_b_local = beta.pre_mul();
                                     for (k, dst) in out_chunk.iter_mut().enumerate() {
                                         let j = j_start + k;
-                                        let tw = dom_ref.twiddle(0, j);
-                                        let fm = P::F::pre_fold_pair_gf64(
+                                        *dst = fold0_pair(
                                             &pre_r_local,
-                                            cm_ref[2 * j],
-                                            cm_ref[2 * j + 1],
-                                            tw,
+                                            &pre_b_local,
+                                            gamma_bf,
+                                            delta_bf,
+                                            [cm_ref[2 * j], cm_ref[2 * j + 1]],
+                                            [cw[2 * j], cw[2 * j + 1]],
+                                            dom_ref.twiddle(0, j),
+                                            dom_ref.point(1, j),
                                         );
-                                        let fw = P::F::pre_fold_pair(
-                                            &pre_r_local,
-                                            cw[2 * j],
-                                            cw[2 * j + 1],
-                                            tw,
-                                        );
-                                        *dst = fm ^ P::F::pre_mul_apply(&pre_g_local, fw);
                                     }
                                 });
                             }
                         });
                     } else {
                         for (j, dst) in folded.iter_mut().enumerate() {
-                            let tw = dom.twiddle(0, j);
-                            let fm =
-                                P::F::pre_fold_pair_gf64(&pre_r, code_m[2 * j], code_m[2 * j + 1], tw);
-                            let fw = P::F::pre_fold_pair(&pre_r, cw[2 * j], cw[2 * j + 1], tw);
-                            *dst = fm ^ P::F::pre_mul_apply(&pre_gamma_bf, fw);
+                            *dst = fold0_pair(
+                                &pre_r,
+                                &pre_beta,
+                                gamma_bf,
+                                delta_bf,
+                                [code_m[2 * j], code_m[2 * j + 1]],
+                                [cw[2 * j], cw[2 * j + 1]],
+                                dom.twiddle(0, j),
+                                dom.point(1, j),
+                            );
                         }
                     }
                     #[cfg(all(target_arch = "wasm32", not(feature = "wasm-threads")))]
                     for (j, dst) in folded.iter_mut().enumerate() {
-                        let tw = dom.twiddle(0, j);
-                        let fm =
-                            P::F::pre_fold_pair_gf64(&pre_r, code_m[2 * j], code_m[2 * j + 1], tw);
-                        let fw = P::F::pre_fold_pair(&pre_r, cw[2 * j], cw[2 * j + 1], tw);
-                        *dst = fm ^ P::F::pre_mul_apply(&pre_gamma_bf, fw);
+                        *dst = fold0_pair(
+                            &pre_r,
+                            &pre_beta,
+                            gamma_bf,
+                            delta_bf,
+                            [code_m[2 * j], code_m[2 * j + 1]],
+                            [cw[2 * j], cw[2 * j + 1]],
+                            dom.twiddle(0, j),
+                            dom.point(1, j),
+                        );
                     }
                     folded
                 } else {
@@ -2497,7 +2594,7 @@ fn prove_solana_slab_batch_tier<P: ProverTier>(
                                 let u_start = wid * blocks_per_worker;
                                 s.spawn(move || {
                                     let pre_r_local = r.pre_fold();
-                                    let pre_g_local = gamma_bf.pre_mul();
+                                    let pre_b_local = beta.pre_mul();
                                     let mut blk_w = vec![P::F::ZERO; block_m];
                                     for (local_u, out_blk) in
                                         out_grp.chunks_mut(leaves_per_block).enumerate()
@@ -2507,20 +2604,16 @@ fn prove_solana_slab_batch_tier<P: ProverTier>(
                                         let j_base = u * leaves_per_block;
                                         for (jl, dst) in out_blk.iter_mut().enumerate() {
                                             let j = j_base + jl;
-                                            let tw = dom_ref.twiddle(0, j);
-                                            let fm = P::F::pre_fold_pair_gf64(
+                                            *dst = fold0_pair(
                                                 &pre_r_local,
-                                                cm_ref[2 * j],
-                                                cm_ref[2 * j + 1],
-                                                tw,
+                                                &pre_b_local,
+                                                gamma_bf,
+                                                delta_bf,
+                                                [cm_ref[2 * j], cm_ref[2 * j + 1]],
+                                                [blk_w[2 * jl], blk_w[2 * jl + 1]],
+                                                dom_ref.twiddle(0, j),
+                                                dom_ref.point(1, j),
                                             );
-                                            let fw = P::F::pre_fold_pair(
-                                                &pre_r_local,
-                                                blk_w[2 * jl],
-                                                blk_w[2 * jl + 1],
-                                                tw,
-                                            );
-                                            *dst = fm ^ P::F::pre_mul_apply(&pre_g_local, fw);
                                         }
                                     }
                                 });
@@ -2535,20 +2628,16 @@ fn prove_solana_slab_batch_tier<P: ProverTier>(
                             let j_base = u * leaves_per_block;
                             for jl in 0..leaves_per_block {
                                 let j = j_base + jl;
-                                let tw = dom.twiddle(0, j);
-                                let fm = P::F::pre_fold_pair_gf64(
+                                folded[j] = fold0_pair(
                                     &pre_r,
-                                    code_m[2 * j],
-                                    code_m[2 * j + 1],
-                                    tw,
+                                    &pre_beta,
+                                    gamma_bf,
+                                    delta_bf,
+                                    [code_m[2 * j], code_m[2 * j + 1]],
+                                    [blk_w[2 * jl], blk_w[2 * jl + 1]],
+                                    dom.twiddle(0, j),
+                                    dom.point(1, j),
                                 );
-                                let fw = P::F::pre_fold_pair(
-                                    &pre_r,
-                                    blk_w[2 * jl],
-                                    blk_w[2 * jl + 1],
-                                    tw,
-                                );
-                                folded[j] = fm ^ P::F::pre_mul_apply(&pre_gamma_bf, fw);
                             }
                         }
                     }
@@ -2571,13 +2660,16 @@ fn prove_solana_slab_batch_tier<P: ProverTier>(
                             let j_start = tid * chunk;
                             s.spawn(move || {
                                 let pre_r_local = r.pre_fold();
+                                let pre_b_local = beta.pre_mul();
                                 for (k, dst) in out_chunk.iter_mut().enumerate() {
                                     let j = j_start + k;
-                                    *dst = P::F::pre_fold_pair(
+                                    *dst = affine_fold_pair(
                                         &pre_r_local,
+                                        &pre_b_local,
                                         prev[2 * j],
                                         prev[2 * j + 1],
                                         dom_ref.twiddle(step, j),
+                                        dom_ref.point(step + 1, j),
                                     );
                                 }
                             });
@@ -2585,12 +2677,26 @@ fn prove_solana_slab_batch_tier<P: ProverTier>(
                     });
                 } else {
                     for (j, dst) in folded.iter_mut().enumerate() {
-                        *dst = P::F::pre_fold_pair(&pre_r, prev[2 * j], prev[2 * j + 1], dom.twiddle(step, j));
+                        *dst = affine_fold_pair(
+                            &pre_r,
+                            &pre_beta,
+                            prev[2 * j],
+                            prev[2 * j + 1],
+                            dom.twiddle(step, j),
+                            dom.point(step + 1, j),
+                        );
                     }
                 }
                 #[cfg(all(target_arch = "wasm32", not(feature = "wasm-threads")))]
                 for (j, dst) in folded.iter_mut().enumerate() {
-                    *dst = P::F::pre_fold_pair(&pre_r, prev[2 * j], prev[2 * j + 1], dom.twiddle(step, j));
+                    *dst = affine_fold_pair(
+                        &pre_r,
+                        &pre_beta,
+                        prev[2 * j],
+                        prev[2 * j + 1],
+                        dom.twiddle(step, j),
+                        dom.point(step + 1, j),
+                    );
                 }
                 folded
             };
@@ -2650,7 +2756,7 @@ fn prove_solana_slab_batch_tier<P: ProverTier>(
         let mut final_coeffs = p_gamma;
         xor_transform_f(&mut final_coeffs);
         let fc_start = proof.len();
-        for &c in &final_coeffs {
+        for &c in final_coeffs.iter().chain(core::iter::once(&high)) {
             P::push_elem(c, &mut proof);
         }
         t.absorb_bytes(&h, TAG_BF_FINAL, &proof[fc_start..]);
