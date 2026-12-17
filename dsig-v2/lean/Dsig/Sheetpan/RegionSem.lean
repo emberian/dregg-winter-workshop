@@ -73,6 +73,54 @@ def Link.Holds (seg : Nat → Seg) (l : Link) : Prop :=
 def Piece.Holds (d : Decode F) (seg : Nat → Seg) (p : Piece) : Prop :=
   (∀ r ∈ p.regions, r.Holds d (seg r.seg)) ∧ ∀ l ∈ p.links, l.Holds seg
 
+/-! ## Word rows, Keccak instances and statement words
+
+`StructWordRegion::check_witness`, the Keccak coprocessor of a segment and
+the binding of `dynamic_positions` decide these on a concrete table. Word
+`i` of lane `l` is `w (l * 2 ^ wordVars + i)`, which is the loader's
+`(l << word_vars) | i` because it rejects a term with `i ≥ 2 ^ wordVars`. -/
+
+/-- `ops n x` is the shift whose `ShiftOp::pack` is `n`, applied to `x`. -/
+def WLin.eval (ops : Nat → UInt64 → UInt64) (wordVars : Nat) (w : Seg) (lane : Nat)
+    (l : WLin) : UInt64 :=
+  l.terms.foldl (fun acc t => acc ^^^ ops t.op (w (t.lane.resolve lane * 2 ^ wordVars + t.word)))
+    (UInt64.ofNat l.const)
+
+/-- `(a & b) ⊕ c = 0` on every active lane. -/
+def WRow.Holds (ops : Nat → UInt64 → UInt64) (wordVars : Nat) (w : Seg) (r : WRow) : Prop :=
+  ∀ l, r.start ≤ l → l < r.start + r.count →
+    (r.a.eval ops wordVars w l &&& r.b.eval ops wordVars w l) ^^^ r.c.eval ops wordVars w l = 0
+
+def WRegion.Holds (ops : Nat → UInt64 → UInt64) (w : Seg) (r : WRegion) : Prop :=
+  ∀ row ∈ r.rows, row.Holds ops r.wordVars w
+
+/-- The 25 words of segment `w` from `pos`. -/
+def state25 (w : Seg) (pos : Nat) : List UInt64 := (List.range 25).map fun t => w (pos + t)
+
+/-- Every instance's output is `perm` of its input. -/
+def Perm.Holds (perm : List UInt64 → List UInt64) (w : Seg) (p : Perm) : Prop :=
+  ∀ i, i < p.count → state25 w (p.dst + i * 2 ^ p.stride) = perm (state25 w (p.src + i * 2 ^ p.stride))
+
+/-- Statement `x` carries the listed table words. -/
+def Publish.Holds (w : Seg) (x : Nat → UInt64) (p : Publish) : Prop :=
+  ∀ q ∈ p.pairs, x q.1 = w q.2
+
+/-- The word rows of a piece, with piece-local segment `i` read as `seg i`. -/
+def Piece.WordsHold (ops : Nat → UInt64 → UInt64) (seg : Nat → Seg) (p : Piece) : Prop :=
+  ∀ r ∈ p.words, r.Holds ops (seg r.seg)
+
+/-- The links of a piece. -/
+def Piece.Linked (seg : Nat → Seg) (p : Piece) : Prop :=
+  ∀ l ∈ p.links, l.Holds seg
+
+/-- The Keccak instances of a piece. -/
+def Piece.Permuted (perm : List UInt64 → List UInt64) (seg : Nat → Seg) (p : Piece) : Prop :=
+  ∀ q ∈ p.perms, q.Holds perm (seg q.seg)
+
+/-- The statement words a piece publishes. -/
+def Piece.Published (seg : Nat → Seg) (x : Nat → UInt64) (p : Piece) : Prop :=
+  ∀ q ∈ p.publishes, q.Holds (seg q.seg) x
+
 /-- The readings under which the theorems about pieces are stated: zero
     limbs are zero, `frob` is repeated squaring, and `F` has characteristic 2. -/
 structure Decode.Lawful (d : Decode F) : Prop where

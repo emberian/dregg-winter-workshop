@@ -10,6 +10,9 @@ number in it is an expression `Ex` over the parameter words of a
 registration and the variables bound by enclosing loops, and its lists are
 built by `Many`: concatenation, a loop over `0 ≤ j < n`, a condition, a
 binding, and a loop that carries state and hands its final state on.
+A template lists items: extension-field regions, word regions (whose forms
+may have as many terms as a parameter says), links, Keccak instances,
+statement words and assignment-only copies (`Dsig.Sheetpan.Item`).
 
 `Tmpl.piece t ps` is the piece at parameters `ps`. `SPG1` is the byte form
 of a template: `dsig-sheetpan/src/lean_piece.rs` decodes it and evaluates it
@@ -43,6 +46,8 @@ inductive Ex where
   | bit (a b : Ex)
   /-- `a` if `c ≠ 0`, else `b`. -/
   | ite (c a b : Ex)
+  /-- `a * 2 ^ b`. -/
+  | shl (a b : Ex)
   deriving Repr, Inhabited
 
 instance (n : Nat) : OfNat Ex n := ⟨.lit n⟩
@@ -65,6 +70,7 @@ def Ex.eval (ps env : List Nat) : Ex → Nat
   | .lt a b => if a.eval ps env < b.eval ps env then 1 else 0
   | .bit a b => if (a.eval ps env).testBit (b.eval ps env) then 1 else 0
   | .ite c a b => if c.eval ps env = 0 then b.eval ps env else a.eval ps env
+  | .shl a b => a.eval ps env * 2 ^ b.eval ps env
 
 /-- A list of `α` templates. -/
 inductive Many (α : Type) where
@@ -157,9 +163,56 @@ structure TLink where
   copy : Bool := true
   deriving Repr, Inhabited
 
+/-- A term of a word form (`WTerm`). -/
+structure TWTerm where
+  word : Ex
+  op : Ex := 0
+  lane : TLane := .same
+  deriving Repr, Inhabited
+
+/-- A word form (`WLin`). Its terms are a list template, so a form may have
+    as many terms as a registration value says. -/
+structure TWLin where
+  terms : Many TWTerm := .nil
+  const : Ex := 0
+  deriving Repr, Inhabited
+
+structure TWRow where
+  start : Ex
+  count : Ex
+  a : TWLin := {}
+  b : TWLin := {}
+  c : TWLin := {}
+  dst : Option Ex := none
+  deriving Repr, Inhabited
+
+structure TWRegion where
+  seg : Ex
+  laneVars : Ex
+  wordVars : Ex
+  rows : Many TWRow
+  deriving Repr, Inhabited
+
+structure TPerm where
+  seg : Ex
+  src : Ex
+  dst : Ex
+  stride : Ex := 0
+  count : Ex := 1
+  deriving Repr, Inhabited
+
+structure TPublish where
+  seg : Ex
+  pairs : Many (Ex × Ex)
+  deriving Repr, Inhabited
+
 inductive TItem where
   | link (l : TLink)
   | region (r : TRegion)
+  | word (r : TWRegion)
+  | perm (p : TPerm)
+  | publish (p : TPublish)
+  | fill (l : TLink)
   deriving Repr, Inhabited
 
 /-- A piece template. -/
@@ -204,9 +257,34 @@ def TLink.inst (ps env : List Nat) (l : TLink) : Link :=
     dstBase := l.dstBase.eval ps env, dstStride := l.dstStride.eval ps env,
     count := l.count.eval ps env, pairs := l.pairs.eval pairInst ps env, copy := l.copy }
 
+def TWTerm.inst (ps env : List Nat) (t : TWTerm) : WTerm :=
+  { word := t.word.eval ps env, op := t.op.eval ps env, lane := t.lane.inst ps env }
+
+def TWLin.inst (ps env : List Nat) (l : TWLin) : WLin :=
+  { terms := l.terms.eval TWTerm.inst ps env, const := l.const.eval ps env }
+
+def TWRow.inst (ps env : List Nat) (r : TWRow) : WRow :=
+  { start := r.start.eval ps env, count := r.count.eval ps env, a := r.a.inst ps env,
+    b := r.b.inst ps env, c := r.c.inst ps env, dst := r.dst.map (·.eval ps env) }
+
+def TWRegion.inst (ps env : List Nat) (r : TWRegion) : WRegion :=
+  { seg := r.seg.eval ps env, laneVars := r.laneVars.eval ps env,
+    wordVars := r.wordVars.eval ps env, rows := r.rows.eval TWRow.inst ps env }
+
+def TPerm.inst (ps env : List Nat) (p : TPerm) : Perm :=
+  { seg := p.seg.eval ps env, src := p.src.eval ps env, dst := p.dst.eval ps env,
+    stride := p.stride.eval ps env, count := p.count.eval ps env }
+
+def TPublish.inst (ps env : List Nat) (p : TPublish) : Publish :=
+  { seg := p.seg.eval ps env, pairs := p.pairs.eval pairInst ps env }
+
 def TItem.inst (ps env : List Nat) : TItem → Item
   | .link l => .link (l.inst ps env)
   | .region r => .region (r.inst ps env)
+  | .word r => .word (r.inst ps env)
+  | .perm p => .perm (p.inst ps env)
+  | .publish p => .publish (p.inst ps env)
+  | .fill l => .fill (l.inst ps env)
 
 /-- The piece a template denotes at parameter words `ps`. -/
 def Tmpl.piece (t : Tmpl) (ps : List Nat) : Piece := ⟨t.eval TItem.inst ps []⟩
@@ -256,6 +334,7 @@ def Ex.put (o : Out) : Ex → Out
   | .lt a b => b.put (a.put (o.push 9))
   | .bit a b => b.put (a.put (o.push 10))
   | .ite c a b => b.put (a.put (c.put (o.push 11)))
+  | .shl a b => b.put (a.put (o.push 12))
 
 def putOpt (o : Out) : Option Ex → Out
   | none => o.push 0
@@ -300,9 +379,29 @@ def TLink.put (o : Out) (l : TLink) : Out :=
   let o := (l.count.put o).push (if l.copy then 1 else 0)
   l.pairs.put (fun o p => p.2.put (p.1.put o)) o
 
+def TWTerm.put (o : Out) (t : TWTerm) : Out := t.lane.put (t.op.put (t.word.put o))
+
+def TWLin.put (o : Out) (l : TWLin) : Out := l.terms.put TWTerm.put (l.const.put o)
+
+def TWRow.put (o : Out) (r : TWRow) : Out :=
+  putOpt (r.c.put (r.b.put (r.a.put (r.count.put (r.start.put o))))) r.dst
+
+def TWRegion.put (o : Out) (r : TWRegion) : Out :=
+  r.rows.put TWRow.put (r.wordVars.put (r.laneVars.put (r.seg.put o)))
+
+def TPerm.put (o : Out) (p : TPerm) : Out :=
+  p.count.put (p.stride.put (p.dst.put (p.src.put (p.seg.put o))))
+
+def TPublish.put (o : Out) (p : TPublish) : Out :=
+  p.pairs.put (fun o q => q.2.put (q.1.put o)) (p.seg.put o)
+
 def TItem.put (o : Out) : TItem → Out
   | .link l => l.put (o.push 0)
   | .region r => r.put (o.push 1)
+  | .word r => r.put (o.push 2)
+  | .perm p => p.put (o.push 3)
+  | .publish p => p.put (o.push 4)
+  | .fill l => l.put (o.push 5)
 
 /-- ASCII `SPG1`, little-endian. -/
 def magic : UInt64 := 0x31475053

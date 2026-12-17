@@ -24,9 +24,12 @@
 //! template.
 use crate::structured::{
     LaneRef, LinkRangeRule, RowBinExtLin, RowBinExtRegion, RowBinExtRow, RowBinExtTerm,
+    StructWordLin, StructWordRegion, StructWordRow, StructWordTerm,
 };
 use crate::unified::UnifiedStepSpec;
 use dsig_binfield::{BinExt, GF2_64};
+use dsig_field::keccak::keccak_p12;
+use dsig_slab::word_ops::ShiftOp;
 use dsig_slab::{Layout, SegId};
 
 /// Layout constants of the pieces, emitted with them.
@@ -42,6 +45,14 @@ pub const TARGET: &[u8] = include_bytes!("../descriptors/target.spg");
 pub const FFT: &[u8] = include_bytes!("../descriptors/fft.spg");
 /// `Dsig.Sheetpan.Bs.template`.
 pub const BS: &[u8] = include_bytes!("../descriptors/bs.spg");
+/// `Dsig.Sheetpan.Work.template`.
+pub const WORK: &[u8] = include_bytes!("../descriptors/work.spg");
+/// `Dsig.Sheetpan.Work.Base.template`.
+pub const WORK_BASE: &[u8] = include_bytes!("../descriptors/work_base.spg");
+/// `Dsig.Sheetpan.Chain.deg4`: degree-four monomial round chains.
+pub const CHAIN4: &[u8] = include_bytes!("../descriptors/chain4.spg");
+/// `Dsig.Sheetpan.Chain.deg2`: degree-two `[c0, c2]` round chains.
+pub const CHAIN2: &[u8] = include_bytes!("../descriptors/chain2.spg");
 
 const MAGIC: u64 = 0x3147_5053;
 const DEPTH: usize = 64;
@@ -101,14 +112,53 @@ struct TRow {
 }
 
 #[derive(Clone, Debug)]
+struct TWTerm {
+    word: Ex,
+    op: Ex,
+    lane: TLane,
+}
+
+#[derive(Clone, Debug)]
+struct TWLin {
+    constant: Ex,
+    terms: Many<TWTerm>,
+}
+
+#[derive(Clone, Debug)]
+struct TWRow {
+    start: Ex,
+    count: Ex,
+    a: TWLin,
+    b: TWLin,
+    c: TWLin,
+    dst: Option<Ex>,
+}
+
+#[derive(Clone, Debug)]
+struct TLink {
+    src: [Ex; 3],
+    dst: [Ex; 3],
+    count: Ex,
+    copy: bool,
+    pairs: Many<(Ex, Ex)>,
+}
+
+#[derive(Clone, Debug)]
 enum TItem {
-    Link {
-        src: [Ex; 3],
-        dst: [Ex; 3],
-        count: Ex,
-        copy: bool,
+    Link(TLink),
+    Word {
+        seg: Ex,
+        lane_vars: Ex,
+        word_vars: Ex,
+        rows: Many<TWRow>,
+    },
+    /// Segment, source, destination, stride, count.
+    Perm([Ex; 5]),
+    Publish {
+        seg: Ex,
         pairs: Many<(Ex, Ex)>,
     },
+    Fill(TLink),
     Region {
         seg: Ex,
         lane_vars: Ex,
@@ -154,7 +204,7 @@ impl Reader<'_> {
                 0 => Ex::Lit(r.word()?),
                 1 => Ex::Param(Box::new(r.ex()?)),
                 2 => Ex::Var(r.size()?),
-                op @ 3..=10 => Ex::Bin(op, Box::new(r.ex()?), Box::new(r.ex()?)),
+                op @ (3..=10 | 12) => Ex::Bin(op, Box::new(r.ex()?), Box::new(r.ex()?)),
                 11 => Ex::Ite(Box::new(r.ex()?), Box::new(r.ex()?), Box::new(r.ex()?)),
                 _ => return Err("Lean template expression".into()),
             })
@@ -234,26 +284,63 @@ impl Reader<'_> {
             dst: self.opt()?,
         })
     }
+    fn pair(&mut self) -> R<(Ex, Ex)> {
+        Ok((self.ex()?, self.ex()?))
+    }
+    fn link(&mut self) -> R<TLink> {
+        let src = [self.ex()?, self.ex()?, self.ex()?];
+        let dst = [self.ex()?, self.ex()?, self.ex()?];
+        let count = self.ex()?;
+        let copy = match self.word()? {
+            0 => false,
+            1 => true,
+            _ => return Err("Lean template copy flag".into()),
+        };
+        let pairs = self.many(&mut Self::pair)?;
+        Ok(TLink {
+            src,
+            dst,
+            count,
+            copy,
+            pairs,
+        })
+    }
+    fn wlin(&mut self) -> R<TWLin> {
+        let constant = self.ex()?;
+        let terms = self.many(&mut |r: &mut Self| {
+            Ok(TWTerm {
+                word: r.ex()?,
+                op: r.ex()?,
+                lane: r.lane()?,
+            })
+        })?;
+        Ok(TWLin { constant, terms })
+    }
+    fn wrow(&mut self) -> R<TWRow> {
+        Ok(TWRow {
+            start: self.ex()?,
+            count: self.ex()?,
+            a: self.wlin()?,
+            b: self.wlin()?,
+            c: self.wlin()?,
+            dst: self.opt()?,
+        })
+    }
     fn item(&mut self) -> R<TItem> {
         Ok(match self.word()? {
-            0 => {
-                let src = [self.ex()?, self.ex()?, self.ex()?];
-                let dst = [self.ex()?, self.ex()?, self.ex()?];
-                let count = self.ex()?;
-                let copy = match self.word()? {
-                    0 => false,
-                    1 => true,
-                    _ => return Err("Lean template copy flag".into()),
-                };
-                let pairs = self.many(&mut |r: &mut Self| Ok((r.ex()?, r.ex()?)))?;
-                TItem::Link {
-                    src,
-                    dst,
-                    count,
-                    copy,
-                    pairs,
-                }
-            }
+            0 => TItem::Link(self.link()?),
+            2 => TItem::Word {
+                seg: self.ex()?,
+                lane_vars: self.ex()?,
+                word_vars: self.ex()?,
+                rows: self.many(&mut Self::wrow)?,
+            },
+            3 => TItem::Perm([self.ex()?, self.ex()?, self.ex()?, self.ex()?, self.ex()?]),
+            4 => TItem::Publish {
+                seg: self.ex()?,
+                pairs: self.many(&mut Self::pair)?,
+            },
+            5 => TItem::Fill(self.link()?),
             1 => TItem::Region {
                 seg: self.ex()?,
                 lane_vars: self.ex()?,
@@ -299,7 +386,13 @@ impl Env<'_> {
                     7 => a.checked_rem(b).unwrap_or(a),
                     8 => a.min(b),
                     9 => u64::from(a < b),
-                    _ => u64::from(b < 64 && (a >> b) & 1 == 1),
+                    10 => u64::from(b < 64 && (a >> b) & 1 == 1),
+                    _ if a == 0 => 0,
+                    _ => u32::try_from(b)
+                        .ok()
+                        .filter(|&b| b < 64 && a.leading_zeros() >= b)
+                        .map(|b| a << b)
+                        .ok_or_else(over)?,
                 }
             }
             Ex::Ite(c, a, b) => {
@@ -377,6 +470,16 @@ impl Env<'_> {
         Ok(())
     }
 
+    fn lane(&self, lane: &TLane) -> R<LaneRef> {
+        Ok(match lane {
+            TLane::Same => LaneRef::Same,
+            TLane::Shift(a, b) => LaneRef::Shift(self.offset(a, b)?),
+            TLane::Child(a, b) => LaneRef::Child(self.offset(a, b)?),
+            TLane::Stride4(a, b) => LaneRef::Stride4(self.offset(a, b)?),
+            TLane::Fixed(l) => LaneRef::Fixed(self.small(l)?),
+        })
+    }
+
     /// The form as written, before any reordering.
     fn raw(&self, l: &TLin) -> R<RowBinExtLin> {
         let mut terms = Vec::with_capacity(l.terms.len());
@@ -384,13 +487,7 @@ impl Env<'_> {
             terms.push(RowBinExtTerm {
                 slot: self.small(&t.slot)?,
                 frob: self.small(&t.frob)?,
-                lane_ref: match &t.lane {
-                    TLane::Same => LaneRef::Same,
-                    TLane::Shift(a, b) => LaneRef::Shift(self.offset(a, b)?),
-                    TLane::Child(a, b) => LaneRef::Child(self.offset(a, b)?),
-                    TLane::Stride4(a, b) => LaneRef::Stride4(self.offset(a, b)?),
-                    TLane::Fixed(l) => LaneRef::Fixed(self.small(l)?),
-                },
+                lane_ref: self.lane(&t.lane)?,
                 gf64_word: t.gf.as_ref().map(|w| self.small(w)).transpose()?,
             });
         }
@@ -441,35 +538,125 @@ impl Env<'_> {
         Ok((row, dst))
     }
 
+    fn pairs(&mut self, pairs: &Many<(Ex, Ex)>) -> R<Vec<(usize, usize)>> {
+        let mut out = vec![];
+        self.many(
+            pairs,
+            &mut |e: &Self, (a, b): &(Ex, Ex)| Ok((e.size(a)?, e.size(b)?)),
+            &mut out,
+        )?;
+        Ok(out)
+    }
+
+    fn rule(&mut self, l: &TLink) -> R<LinkRangeRule> {
+        Ok(LinkRangeRule {
+            src_seg: SegId(self.size(&l.src[0])?),
+            src_word_base: self.size(&l.src[1])?,
+            src_stride_log: self.size(&l.src[2])?,
+            dst_seg: SegId(self.size(&l.dst[0])?),
+            dst_word_base: self.size(&l.dst[1])?,
+            dst_stride_log: self.size(&l.dst[2])?,
+            count: self.size(&l.count)?,
+            word_pairs: self.pairs(&l.pairs)?,
+        })
+    }
+
+    /// `TWLin.inst`: the terms as written, shifts decoded by `ShiftOp::unpack`.
+    fn wlin(&mut self, l: &TWLin) -> R<StructWordLin> {
+        let mut terms = vec![];
+        self.many(
+            &l.terms,
+            &mut |e: &Self, t: &TWTerm| {
+                Ok(StructWordTerm {
+                    word_idx: e.small(&t.word)?,
+                    op: ShiftOp::unpack(e.small(&t.op)?).ok_or("Lean template shift")?,
+                    lane_ref: e.lane(&t.lane)?,
+                })
+            },
+            &mut terms,
+        )?;
+        Ok(StructWordLin {
+            terms,
+            constant: self.eval(&l.constant)?,
+        })
+    }
+
+    fn wrow(&mut self, r: &TWRow) -> R<(StructWordRow, Option<StructWordTerm>)> {
+        let row = StructWordRow {
+            active_start: self.size(&r.start)?,
+            active_count: self.size(&r.count)?,
+            a: self.wlin(&r.a)?,
+            b: self.wlin(&r.b)?,
+            b_cross: None,
+            c: self.wlin(&r.c)?,
+        };
+        let dst = match r.dst.as_ref().map(|d| self.size(d)).transpose()? {
+            None => None,
+            Some(i) => {
+                // An unshifted word of the row's own lane that no other
+                // term of the row reads, so the assignment satisfies the row.
+                let t = *row.c.terms.get(i).ok_or("Lean template destination")?;
+                let terms = row.a.terms.iter().chain(&row.b.terms).chain(&row.c.terms);
+                if t.op != ShiftOp::Id
+                    || t.lane_ref != LaneRef::Same
+                    || terms.filter(|u| u.word_idx == t.word_idx).count() != 1
+                {
+                    return Err("Lean template destination term".into());
+                }
+                Some(t)
+            }
+        };
+        Ok((row, dst))
+    }
+
     fn item(&mut self, t: &TItem) -> R<Item> {
         Ok(match t {
-            TItem::Link {
-                src,
-                dst,
-                count,
-                copy,
-                pairs,
+            TItem::Link(l) => Item::Link {
+                rule: self.rule(l)?,
+                copy: l.copy,
+            },
+            TItem::Fill(l) => Item::Fill(self.rule(l)?),
+            TItem::Word {
+                seg,
+                lane_vars,
+                word_vars,
+                rows,
             } => {
-                let mut word_pairs = vec![];
+                let mut region = StructWordRegion::new(
+                    SegId(self.size(seg)?),
+                    self.size(lane_vars)?,
+                    self.size(word_vars)?,
+                );
+                let mut out = vec![];
                 self.many(
-                    pairs,
-                    &mut |e: &Self, (a, b): &(Ex, Ex)| Ok((e.size(a)?, e.size(b)?)),
-                    &mut word_pairs,
-                )?;
-                Item::Link {
-                    rule: LinkRangeRule {
-                        src_seg: SegId(self.size(&src[0])?),
-                        src_word_base: self.size(&src[1])?,
-                        src_stride_log: self.size(&src[2])?,
-                        dst_seg: SegId(self.size(&dst[0])?),
-                        dst_word_base: self.size(&dst[1])?,
-                        dst_stride_log: self.size(&dst[2])?,
-                        count: self.size(count)?,
-                        word_pairs,
+                    rows,
+                    &mut |e: &Self, r: &TWRow| {
+                        Env {
+                            ps: e.ps,
+                            vars: e.vars.clone(),
+                        }
+                        .wrow(r)
                     },
-                    copy: *copy,
+                    &mut out,
+                )?;
+                let dst = out.iter().map(|(_, d)| *d).collect();
+                region.rows = out.into_iter().map(|(r, _)| r).collect();
+                Item::Word { region, dst }
+            }
+            TItem::Perm(p) => {
+                let [seg, src, dst, stride, count] = p;
+                Item::Perm {
+                    seg: SegId(self.size(seg)?),
+                    src: self.size(src)?,
+                    dst: self.size(dst)?,
+                    stride: self.size(stride)?,
+                    count: self.size(count)?,
                 }
             }
+            TItem::Publish { seg, pairs } => Item::Publish {
+                seg: SegId(self.size(seg)?),
+                pairs: self.pairs(pairs)?,
+            },
             TItem::Region {
                 seg,
                 lane_vars,
@@ -506,6 +693,22 @@ enum Item {
     Link {
         rule: LinkRangeRule,
         copy: bool,
+    },
+    Fill(LinkRangeRule),
+    Word {
+        region: StructWordRegion,
+        dst: Vec<Option<StructWordTerm>>,
+    },
+    Perm {
+        seg: SegId,
+        src: usize,
+        dst: usize,
+        stride: usize,
+        count: usize,
+    },
+    Publish {
+        seg: SegId,
+        pairs: Vec<(usize, usize)>,
     },
     Region {
         region: RowBinExtRegion,
@@ -578,28 +781,98 @@ impl Piece {
         if words.len() != layout.words() {
             return Err("Lean piece table".into());
         }
+        let copy = |rule: &LinkRangeRule, words: &mut [u64]| -> R<()> {
+            let (src, dst) = (layout.word_range(rule.src_seg), layout.word_range(rule.dst_seg));
+            for l in 0..rule.count {
+                for &(a, b) in &rule.word_pairs {
+                    let from = src.start + rule.src_word_base + (l << rule.src_stride_log) + a;
+                    let to = dst.start + rule.dst_word_base + (l << rule.dst_stride_log) + b;
+                    if from >= src.end || to >= dst.end {
+                        return Err("Lean piece link range".into());
+                    }
+                    words[to] = words[from];
+                }
+            }
+            Ok(())
+        };
         for item in self.items {
             match item {
-                Item::Link { mut rule, copy } => {
+                Item::Link { mut rule, copy: assign } => {
                     rule.src_seg = seg(rule.src_seg)?;
                     rule.dst_seg = seg(rule.dst_seg)?;
-                    if copy {
-                        let (src, dst) = (
-                            layout.word_range(rule.src_seg),
-                            layout.word_range(rule.dst_seg),
-                        );
-                        for l in 0..rule.count {
-                            for &(a, b) in &rule.word_pairs {
-                                let from = src.start + rule.src_word_base + (l << rule.src_stride_log) + a;
-                                let to = dst.start + rule.dst_word_base + (l << rule.dst_stride_log) + b;
-                                if from >= src.end || to >= dst.end {
-                                    return Err("Lean piece link range".into());
-                                }
-                                words[to] = words[from];
+                    if assign {
+                        copy(&rule, words)?;
+                    }
+                    spec.link_ranges.push(rule);
+                }
+                Item::Fill(mut rule) => {
+                    rule.src_seg = seg(rule.src_seg)?;
+                    rule.dst_seg = seg(rule.dst_seg)?;
+                    copy(&rule, words)?;
+                }
+                Item::Word { mut region, dst } => {
+                    region.seg = seg(region.seg)?;
+                    region
+                        .validate(layout)
+                        .map_err(|e| format!("Lean piece word region: {e:?}"))?;
+                    let w = &mut words[layout.word_range(region.seg)];
+                    for (row, dst) in region.rows.iter().zip(dst) {
+                        let Some(t) = dst else { continue };
+                        for lane in row.active_start..row.active_start + row.active_count {
+                            let at = (lane << region.word_vars) | t.word_idx as usize;
+                            w[at] = 0;
+                            let v = |l: &StructWordLin, w: &[u64]| {
+                                StructWordRegion::eval_lin(l, w, region.word_vars, lane)
+                            };
+                            let value = (v(&row.a, w) & v(&row.b, w)) ^ v(&row.c, w);
+                            w[at] = value;
+                        }
+                    }
+                    spec.word_regions.push(region);
+                }
+                Item::Perm {
+                    seg: local,
+                    src,
+                    dst,
+                    stride,
+                    count,
+                } => {
+                    let range = layout.word_range(seg(local)?);
+                    let w = &mut words[range];
+                    let end = |base: usize| {
+                        count
+                            .checked_sub(1)
+                            .and_then(|i| i.checked_shl(stride as u32))
+                            .and_then(|o| base.checked_add(o)?.checked_add(32))
+                            .is_some_and(|e| e <= w.len())
+                    };
+                    if count > 0 && !(end(src) && end(dst)) {
+                        return Err("Lean piece Keccak range".into());
+                    }
+                    for i in 0..count {
+                        let (from, to) = (src + (i << stride), dst + (i << stride));
+                        let mut state: [u64; 25] = w[from..from + 25].try_into().unwrap();
+                        keccak_p12(&mut state);
+                        w[to..to + 25].copy_from_slice(&state);
+                        w[to + 25..to + 32].fill(0);
+                    }
+                }
+                Item::Publish { seg: local, pairs } => {
+                    let range = layout.word_range(seg(local)?);
+                    for (i, w) in pairs {
+                        let at = range.start + w;
+                        if at >= range.end {
+                            return Err("Lean piece statement word".into());
+                        }
+                        let positions = &mut spec.dynamic_positions;
+                        match i.cmp(&positions.len()) {
+                            std::cmp::Ordering::Less => positions[i] = at,
+                            std::cmp::Ordering::Equal => positions.push(at),
+                            std::cmp::Ordering::Greater => {
+                                return Err("Lean piece statement position".into());
                             }
                         }
                     }
-                    spec.link_ranges.push(rule);
                 }
                 Item::Region { mut region, dst } => {
                     region.seg = seg(region.seg)?;
@@ -625,4 +898,70 @@ impl Piece {
         }
         Ok(())
     }
+}
+
+impl Piece {
+    /// Append the rows of a piece made of row regions to `reg`, the region
+    /// the caller is building: piece-local segment 0 is `reg.seg`, and each
+    /// region must have `reg`'s lane and slot variables and no region-level
+    /// settings (packed slots, minimum row variables, tail lanes), which
+    /// stay `reg`'s. A row that defines a cell needs the table, so such a
+    /// piece is installed, not appended.
+    pub fn extend(self, reg: &mut RowBinExtRegion) -> R<()> {
+        for item in self.items {
+            let Item::Region { region, dst } = item else {
+                return Err("Lean piece appends only rows".into());
+            };
+            if region.seg != SegId(0)
+                || region.lane_vars != reg.lane_vars
+                || region.slot_vars != reg.slot_vars
+                || region.packed_gf64_slots != 0
+                || region.min_row_vars != 0
+                || region.tail_lane_start != 0
+                || region.tail_lane_end != usize::MAX
+                || dst.iter().any(Option::is_some)
+            {
+                return Err("Lean piece rows do not fit the region".into());
+            }
+            reg.rows.extend(region.rows);
+        }
+        Ok(())
+    }
+}
+
+/// Append template `bytes` at parameter words `ps` to `reg`.
+fn extend_with(
+    cache: &'static std::sync::OnceLock<R<Template>>,
+    bytes: &[u8],
+    ps: &[u64],
+    reg: &mut RowBinExtRegion,
+) -> R<()> {
+    cache
+        .get_or_init(|| Template::decode(bytes))
+        .as_ref()
+        .map_err(Clone::clone)?
+        .piece(ps)?
+        .extend(reg)
+}
+
+/// `count` degree-four monomial rounds `[c0, c2, c3, c4]` from lane `start`
+/// of `reg` (`Dsig.Sheetpan.Chain.deg4`): lane `start + k` holds the claim,
+/// the message, `r`, `t1`, `t2`, slot 7 of lane `t3 + k` holds `t3`, and the
+/// next claim is slot 0 of the next lane. `ChainSound.deg4_chain` states that
+/// the last claim is the first reduced by `Radix4FftGkrSpec::verify`'s rounds.
+pub fn deg4_chain(reg: &mut RowBinExtRegion, start: usize, count: usize, t3: usize) -> R<()> {
+    static T: std::sync::OnceLock<R<Template>> = std::sync::OnceLock::new();
+    let ps = [reg.lane_vars, start, count, t3].map(|x| x as u64);
+    extend_with(&T, CHAIN4, &ps, reg)
+}
+
+/// `count` degree-two rounds `[c0, c2]` from lane `start` of `reg`
+/// (`Dsig.Sheetpan.Chain.deg2`): lane `start + k` holds the claim, the
+/// message, `r` and `t = r c2`, and the next claim is slot 0 of the next
+/// lane. `ChainSound.deg2_chain` states that the last claim is the first
+/// reduced by `verify_quad_inner`'s rounds.
+pub fn deg2_chain(reg: &mut RowBinExtRegion, start: usize, count: usize) -> R<()> {
+    static T: std::sync::OnceLock<R<Template>> = std::sync::OnceLock::new();
+    let ps = [reg.lane_vars, start, count].map(|x| x as u64);
+    extend_with(&T, CHAIN2, &ps, reg)
 }

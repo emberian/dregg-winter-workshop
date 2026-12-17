@@ -17,6 +17,11 @@ rows. A row that names a destination term is also an assignment: the loader
 fills that cell with `A * B + C'`, where `C'` is `C` without the term, so no
 piece needs witness code of its own.
 
+Besides extension-field rows a piece holds 64-bit word rows
+`(A & B) ⊕ C = 0` (`StructWordRegion`), Keccak-p instances whose outputs
+the loader computes and the key's Keccak coprocessor checks, statement
+words read from table words, and assignment-only copies.
+
 The meaning of a `Piece` over a field is in `Dsig.Sheetpan.RegionSem`.
 -/
 
@@ -142,9 +147,73 @@ structure Link where
   copy : Bool := true
   deriving Repr, Inhabited
 
+/-- One term of a 64-bit word form (`StructWordTerm`): word `word` of the
+    referenced lane under the shift whose `ShiftOp::pack` is `op`. -/
+structure WTerm where
+  word : Nat
+  op : Nat := 0
+  lane : LaneRef := .same
+  deriving Repr, DecidableEq, Inhabited
+
+/-- `const ⊕ terms` over 64-bit words (`StructWordLin`), with the terms in
+    the order written. -/
+structure WLin where
+  terms : List WTerm := []
+  const : Nat := 0
+  deriving Repr, DecidableEq, Inhabited
+
+/-- `(a & b) ⊕ c = 0` on lanes `start ≤ l < start + count`
+    (`StructWordRow`). With `dst = some i`, term `i` of `c`, an unshifted
+    word of the row's own lane read nowhere else in the row, is the word
+    the loader's assignment writes. -/
+structure WRow where
+  start : Nat
+  count : Nat
+  a : WLin := {}
+  b : WLin := {}
+  c : WLin := {}
+  dst : Option Nat := none
+  deriving Repr, DecidableEq, Inhabited
+
+/-- `2 ^ laneVars` lanes of `2 ^ wordVars` words over one segment
+    (`StructWordRegion`). -/
+structure WRegion where
+  seg : Nat
+  laneVars : Nat
+  wordVars : Nat
+  rows : List WRow := []
+  deriving Repr, Inhabited
+
+/-- `count` Keccak-p[1600,12] instances of segment `seg`: for `i < count`,
+    the 25 words from `dst + i <<< stride` are the permutation of the 25
+    words from `src + i <<< stride`. The loader writes the outputs and
+    zeroes the words of each output after the 25th, up to 32; the key's
+    Keccak coprocessor over the segment checks the permutation. -/
+structure Perm where
+  seg : Nat
+  src : Nat
+  dst : Nat
+  stride : Nat := 0
+  count : Nat := 1
+  deriving Repr, Inhabited
+
+/-- Statement word `i` is word `w` of `seg`, for each `(i, w)` in `pairs`
+    (`UnifiedStepSpec::dynamic_positions`). -/
+structure Publish where
+  seg : Nat
+  pairs : List (Nat × Nat)
+  deriving Repr, Inhabited
+
 inductive Item where
   | link (l : Link)
   | region (r : Region)
+  | word (r : WRegion)
+  | perm (p : Perm)
+  | publish (p : Publish)
+  /-- An assignment only: the loader copies the link's destination words
+      from its source words at this point and registers nothing. It orders
+      the witness where a registered link's copy would come too early. -/
+  | fill (l : Link)
   deriving Repr, Inhabited
 
 /-- Rows and links in the order the key registers them, which is also the
@@ -154,9 +223,18 @@ structure Piece where
   deriving Repr, Inhabited
 
 def Piece.regions (p : Piece) : List Region :=
-  p.items.filterMap fun | .region r => some r | .link _ => none
+  p.items.filterMap fun | .region r => some r | _ => none
 
 def Piece.links (p : Piece) : List Link :=
-  p.items.filterMap fun | .link l => some l | .region _ => none
+  p.items.filterMap fun | .link l => some l | _ => none
+
+def Piece.words (p : Piece) : List WRegion :=
+  p.items.filterMap fun | .word r => some r | _ => none
+
+def Piece.perms (p : Piece) : List Perm :=
+  p.items.filterMap fun | .perm q => some q | _ => none
+
+def Piece.publishes (p : Piece) : List Publish :=
+  p.items.filterMap fun | .publish q => some q | _ => none
 
 end Dsig.Sheetpan
