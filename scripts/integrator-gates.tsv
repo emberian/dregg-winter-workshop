@@ -68,8 +68,6 @@ pyret-g1	dreggference-sdk	lib	-	retained_tests	light	-	-
 pyret-g4	dark-pouw	lib	-	ntt_h_prime_extractor_matches_respond_at_n32_n256_n2048	light	-	-
 pyret-g5	dreggference-node	bin:dreggfi-devnetd	-	joinsplit_wire::tests discovery_v3_overlapping_spine	light	-	-
 pyret-g5	panzk-zkvm	lib	-	word_ivc::arena::projection::requests::tests	heavy	-	--include-ignored
-pyret-g5	panzk-zkvm	lib	-	word_ivc::arena::requests	heavy	-	--include-ignored
-pyret-g5	panzk-zkvm	lib	-	word_ivc::arena::requests	heavy	-	--include-ignored --test-threads=1
 pyret-g5b	dreggference-node	bin:buy-confidential	-	-	light	-	-
 pyret-g5b	dreggference-node	bin:dreggfi-devnetd	-	joinsplit_wire::tests discovery_v3_overlapping_spine	light	-	-
 pyret-g5b	dreggference-node	example:private_step	-	delivery::tests	light	-	-
