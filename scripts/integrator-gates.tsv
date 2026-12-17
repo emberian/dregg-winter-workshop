@@ -121,7 +121,7 @@ pyret	panzk-zkvm	test:pool5_joinsplit_poi	-	association_pair_batch_receiver_chec
 mesh-wallet	dreggference-node	bin:dreggfi-devnetd	-	-	light	-	-
 sp-lanes	panzk-zkvm	test:cycle_tab	-	tab_escrow_batch_capacity	heavy	PANZK_TAB_FORM=unrolled PANZK_TAB_COPIES=1,33 DSIG_THREADS=4 RAYON_NUM_THREADS=4	--ignored --nocapture
 pyret-g3	path:panzk/research/bank	bin:bank-xof	-	plan::tests::equal_suffix_with_different_predecessors_stays_distinct	light	-	-
-mesh-offers	dreggference-node	test:full_system_litesvm_acceptance	-	enrolment registry_roster	light	DREGG_PROGRAM_SO=/home/hbox/lanes/dww-integ/sbf/ledger/dreggference_program.so	--nocapture
+mesh-offers	dreggference-node	test:full_system_litesvm_acceptance	-	enrolment registry_roster	light	DREGG_PROGRAM_SO=/home/ember/mdpool/dww-integ/sbf/current/dreggference_program.so	--nocapture
 pyret-g5	dreggference-node	bin:buy-confidential	-	-	light	-	-
 pyret-g5	dreggference-node	example:private_step	-	delivery::tests	light	-	-
 pyret-g5	dreggference-sdk	example:private_purchase	-	tender::tests	light	-	-
