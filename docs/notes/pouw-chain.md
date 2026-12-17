@@ -131,9 +131,10 @@ The Manual has no Dark-PoUW chapter; ch14 mentions only a local helper binary.
 |---|---|---|
 | `NecessityState` (note MMR root, sorted-gap nullifier tree, era ring, fee excess, height, cum_work, weight registry root, mortal ring) and its one transition | test (24 tests, e.g. `layerless_spine_end_to_end_conservation_permuted_bushel_tab_nft_tct_dpwt_and_fork_choice`) | `panzk/crates/panzk-zkvm/src/layerless_spine.rs` |
 | Same, in Lean (`spineStep_*`, `nf_reorg_invariant`, `price_path_independent`) | theorem about a model; the Rust is a hand mirror checked by value parity (`fake_exp_and_telescoping_match_lean_spine_transition`) | `panzk/lean/PanZk/Layerless/SpineTransition.lean` |
+| One block as a cell-class step (ledger by `spineStep`, ticket statement as a leaf, ASERT, time window, content binding, governed work): `accepts_iff`, `valid_cumWork_lt`, `run_cumWork`, `prefers_trichotomous` | theorem (b8d79fc13); the class's program is not yet emitted and the Rust does not yet evaluate it | `panzk/lean/PanZk/Layerless/ChainBlock.lean` |
 | Conservation kernel as emitted bytes | theorem about the artifact (`conservationWprg_sound_iff`, `permutedConservationSlab_sound`) | `WprgEmit.lean`, `PermutedConservationSlab.lean` |
 | `panzk-spined` daemon: framed TCP, 26 opcodes incl. `APPLY_CHECKPOINT_BLOCK`, hash-chained journal | test (9) | `panzk/crates/panzk-zkvm/src/spined.rs` |
-| `ForkTracker` (multi-branch, finality depth) | dormant, 0 tests | `panzk/crates/panzk-zkvm/src/spine_forks.rs` |
+| `ForkTracker` (multi-branch, finality depth) and its block producer `produce_at` (`dark_pouw::chain::LpnProducer`) | test `three_nodes_agree_on_the_heaviest_chain_by_cumulative_work` (7ab3f0779; was dormant) | `panzk/crates/panzk-zkvm/src/spine_forks.rs` |
 | Light-client checkpoint: a sheetpan proof that the nullifier tree took exactly the block's nullifiers and the burned fee | test (2) | `spine_sheetpan.rs`, `dsig-v2/crates/dsig-sheetpan/src/{block,nft_step}.rs`; does not cover turn validity |
 | Spine throughput | missing ("3 ms" in `layerless_bridge.rs` has no measurement) | |
 | `LAYERLESS-EXPERIMENTAL.md`, cited by `DpwtForkChoice.lean` | missing from the tree and its history | |
@@ -245,8 +246,8 @@ Light clients of other chains (Ethereum, Alpenglow) enter as cells too, which gi
 | Block validity receipt (fold of turns, nullifiers, ticket, work arithmetic) | Large | Four-child joins, sheetpan nullifier step, conservation slab; the ticket check in a circuit is unwritten |
 | Lean statement of the block relation over what runs (the spine is a hand mirror today) | Large | `SpineTransition.lean`, `DpwtForkChoice.lean` as models; conservation artifacts proved |
 | Data availability | Medium | ZODA (`dsig-binfield/src/zoda.rs`) and k-of-n coding, attached to nothing |
-| Block producer loop (miner to `DpwtCheckpointBlock` to `apply_checkpoint_block`) | Small | `mine_block_lpn_cpu/gpu`, `verify_dpwt_checkpoint_block_with_content` |
-| Fork handling under test | Small | `ForkTracker`, dormant |
+| Block producer loop (miner to `DpwtCheckpointBlock` to `apply_checkpoint_block`) | Done for one process (7ab3f0779) | `ForkTracker::produce_at`, `LpnProducer::mine_useful` |
+| Fork handling under test | Done (three trackers agree, 7ab3f0779) | `ForkTracker` |
 | Mempool and fee market | Medium | Era-pinned bucket fees and fee-excess telescoping (`price_path_independent`) |
 | Genesis and upgrade (re-genesis) | Small / medium | `panzk-spined init`, `SpinedGenesis`; re-genesis appears only in `docs/foundations/survey/minidregg.md:488` |
 | Economics: subsidy, issuance, custodian pay | Medium, needs ember | Burn governor (theorem about model); nothing on issuance |
