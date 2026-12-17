@@ -123,8 +123,7 @@ function render(){
  const budget=[19,20,40,140].includes(+el('budget').value)?+el('budget').value:20;
  const needModel=registered?'Set DREGG_BONSAI_2B_GGUF to the absolute path of the pinned Ternary-Bonsai-2-2B PTQ1_0 GGUF. Cold proving can take hours.':'Uses the four-layer model fixture. No GGUF is needed.';
  const runEnv=base+'\nunset DREGG_BILL DREGG_ORDER_PIN DREGG_SYNTHETIC_ARCHIVE DREGG_BONSAI_2B_GGUF\nDREGG_AUCTION_TIER='+tier+' ';
- const argv=(registered?'--registered-local '+modelVar:'--synthetic')+' --budget '+budget+' --tier '+tier;
- const buy='python3 scripts/buy-verified-service.py '+argv;
+ const mode=registered?'--registered-local':'--synthetic';
  const compare='node scripts/service-receipt.mjs '+pathFor('bill.json')+' --budget '+budget+' --tier '+tier+' --model '+model+' --max-unit-price 2';
  const pair=(billCmd,pin)=>'(\n  IFS= read -r order_id < '+pin+' &&\n  '+billCmd+' --purchase-id "$order_id"\n)';
  const shell=cmd=>'(\n  set -eu\n  '+cmd.split('\n').join('\n  ')+'\n)';
@@ -152,13 +151,13 @@ function render(){
    link('What is verified','market-guarantees.md');link('Mailbox and payment logic',sdk+'private_purchase.rs');link('Cold claim',sdk+'private_purchase/cold.rs');break}
  case 'delegated':
    show(budget<20?[19,20,0]:[20,8,132],budget<20?['limit','required reserve','quote spent']:['quote reserved','quote paid','buyer quote'],'The budget is a ceiling. This fixture always reserves 20 and pays 8 for four tokens, regardless of tier or model. Both leases must be funded first. The delegate acts in the local Lair. Workers see the prompt.',budget<20?'The review must refuse before starting a worker. Increase the limit to at least 20 to continue.':'Expect 4 quote per worker, 12 released from the reserve and 120 change. The native audit uses private proof records. The exported bill is an unsigned summary.');
-   step('Review without spending',buy,needModel);
+   step('Build the local network',build('service_network'),needModel);
+   step('Review without spending','DREGG_AUCTION_TIER='+tier+' '+exe('service_network')+' --describe','Check the model, reservation and proof tier before proceeding.');
+   step('Run this local purchase',tmp+' &&\n'+shell(base+'\nunset DREGG_SYNTHETIC_ARCHIVE'+(registered?'':' DREGG_BONSAI_2B_GGUF')+'\nDREGG_AUCTION_TIER='+tier+' DREGG_SERVICE_BUDGET='+budget+' DREGG_ORDER_PIN='+pathFor('order.pin')+' DREGG_BILL='+pathFor('bill.json')+' '+exe('service_network')+' '+mode),budget<20?'The example refuses a budget under 20 before starting a worker.':'This starts the workers. The example writes the order pin before service and the bill after the final audit. Keep order.pin separately from the unsigned bill. An interruption may leave only the pin, which cannot establish completion.');
    if(budget>=20){
-    step('Build the local network',build('service_network'),'Check the reviewed model, spending cap and proof tier before proceeding.');
-    step('Approve this local purchase',tmp+' &&\n'+buy+' --approve --bill '+pathFor('bill.json')+' --order-pin '+pathFor('order.pin'),'This starts the workers. The buyer tool checks the controller’s order pin before publishing the two new files. Keep order.pin separately from the unsigned bill. An interruption may leave only the pin, which cannot establish completion.');
     step('Compare the bill with the order',pair(compare,pathFor('order.pin')),'Requires Node.js. Expect purchase_reference_compared true and proof_verified false. The purchase ID is visible in process arguments. On a shared host, use the local bill viewer to compare the ID instead.');
    }
-   link('Buyer tool',helpers+'buy-verified-service.py');link('Reserve grant',sdk+'service_network/grant.rs');link('Bill viewer','../../dreggference/web/market.html');break;
+   link('Producer',sdk+'service_network.rs');link('Reserve grant',sdk+'service_network/grant.rs');link('Bill viewer','../../dreggference/web/market.html');break;
  case 'exit':
    show([4,136,246],['worker withdrawal','buyer quote','vault after exit'],'This is a payment receipt fixture with two authorized ticks. No model runs. A copied ledger has no independent chain finality.','Look for a fresh host confirming vault 246 and buyer 136. Check that the worker withdrew 4 and that duplicate claim, withdrawal and redirection attempts were refused.');
    step('Build the exit program',build('earned_exit'),'Use this route to isolate funding, claim verification, independent discovery and withdrawal.');
@@ -186,12 +185,12 @@ function render(){
    step('Optionally replay with trusted weights',audit+' --gguf '+modelVar,'Requires the correct model manifest, placement of the head, MTP setting and CRS seed in the trusted pin set. Set DREGG_BONSAI_2B_GGUF to the independently trusted file for this capture.');
    link('Pins and replay logic','../../dreggference/crates/dreggference-node/src/cli_total/packed_audit.rs');break}
  case 'archive':
-   show([4,8,132],['verified steps','quote paid','buyer quote'],'Only synthetic proof records can be exported here. The copy check proves integrity relative to the supplied digest. A copy alone cannot establish who produced the record. Independent replay still needs authenticated expectations and the original model.','The producer prints DREGG_SYNTHETIC_SHA256. Supply that hex digest to the replica tool from your trusted record. A missing or mismatched digest must prevent a successful comparison.');
+   show([4,8,132],['verified steps','quote paid','buyer quote'],'Only synthetic proof records can be exported here. The copy check proves integrity relative to the supplied digest. A copy alone cannot establish who produced the record. Independent replay still needs authenticated expectations and the original model.','The producer prints DREGG_SYNTHETIC_SHA256. Compare the SHA-256 of the copy with that digest from your trusted record. A missing or mismatched digest must prevent a successful comparison.');
    step('Build the local network',build('service_network'),'This route performs a new local purchase and creates a private copy of its response archive.');
    step('Export synthetic responses',tmp+' &&\n'+shell(runEnv+'DREGG_SERVICE_BUDGET=20 DREGG_ORDER_PIN='+pathFor('order.pin')+' DREGG_BILL='+pathFor('bill.json')+' DREGG_SYNTHETIC_ARCHIVE='+pathFor('responses')+' '+exe('service_network')+' --synthetic'),'DREGG_ORDER_PIN records the purchase ID before service. DREGG_BILL writes an unsigned invoice after the audit. These files and the archive require three distinct new absolute paths. Keep the DREGG_SYNTHETIC_SHA256 digest separately for replication. The order pin is a different value.');
-   step('Create a replica','mkdir -m 700 '+pathFor('replica')+' &&\npython3 scripts/replicate-service-archive.py '+pathFor('responses')+' '+pathFor('replica')+' --sha256 -','Supply the trusted hex digest on standard input, then send EOF. Use a separate storage domain for an independent backup.');
-   step('Check the copy','python3 scripts/replicate-service-archive.py --verify-only '+pathFor('replica')+' --sha256 -','Supply the original digest again. This exercises two directories on the same host.');
-   link('Archive tool',helpers+'replicate-service-archive.py');link('Producer',sdk+'service_network.rs');break;
+   step('Create a replica','mkdir -m 700 '+pathFor('replica')+' &&\ncp -p '+pathFor('responses')+' '+pathFor('replica/responses'),'Use a separate storage domain for an independent backup.');
+   step('Check the copy','shasum -a 256 '+pathFor('replica/responses'),'Compare the printed digest with the trusted DREGG_SYNTHETIC_SHA256 value. This exercises two directories on the same host.');
+   link('Producer',sdk+'service_network.rs');break;
  }
  document.title=label+' · Dreggference';
 }
