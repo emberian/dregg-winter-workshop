@@ -53,7 +53,7 @@ use crate::bushel_host::{
     digest50, words_bytes,
 };
 use crate::prefix_umem::{BitPrefix, BlindFrameSpine, PrefixUmemError, UmemRegionSlot};
-use dsig_hypergraph::clear_infer;
+pub use dsig_hypergraph::clear_infer;
 
 // Compiled from panzk/lean/PanZk/Bushel/CommonsMindDecide.lean by build.rs. spend64_iff,
 // mail64_iff, openEnvelope64_iff, openWorker64_iff and openReceipt64_iff there relate each
@@ -514,7 +514,7 @@ pub enum CognitionEvidence {
     /// Open-weights thought under the same sealed inbox and beacon, proved in the clear: the
     /// opened prompt, the tokens generated from it, and one certificate that the model pinned by
     /// [`OpenWeightsPin::model`] samples exactly those tokens after that prompt with the draws of
-    /// the beacon seed ([`open_weights_draw`]) at the pinned temperature. Checked by
+    /// the beacon seed ([`proved_draw`]) at the pinned temperature. Checked by
     /// [`verify_proved_thought`]; no worker is named.
     OpenWeightsProved {
         prompt_digest: Digest50,
@@ -642,11 +642,56 @@ impl OpenReceiptFacts {
     }
 }
 
-/// The public 32-bit draw of step `step` of an open-weights thought proved in the clear: no
-/// party chooses it once the beacon seed is fixed.
-pub fn open_weights_draw(seed: &Digest50, step: u64) -> u32 {
-    let d = digest50(b"bushel.commons_mind.open_draw.v1", &[seed, &step.to_le_bytes()]);
+/// The public 32-bit draw of step `step` of an open-weights thought proved in the clear: a word
+/// of the step's two draw nonces ([`CommonsMindSpec::open_weights_draw`]), so no party chooses it
+/// once the beacon seed is fixed.
+pub fn proved_draw(seed: &Digest50, step: u64) -> u32 {
+    let (client, server) = CommonsMindSpec::open_weights_draw(seed, step);
+    let d = sha256(&[b"bushel.commons_mind.open_draw.word.v1", &client, &server]);
     u32::from_le_bytes([d[0], d[1], d[2], d[3]])
+}
+
+/// The pin of a constitution that thinks with the integer model `model`: the model file's
+/// commitment, which fixes the program, its tables and its weights, is also its plan.
+pub fn proved_pin(
+    model: &clear_infer::Model,
+    temperature_q16: u32,
+    max_thought_tokens: u32,
+    cortex_window: u32,
+) -> OpenWeightsPin {
+    OpenWeightsPin {
+        plan: model.commitment(),
+        model: model.commitment(),
+        temperature_q16,
+        max_thought_tokens,
+        cortex_window,
+    }
+}
+
+/// A host that holds the model file: it decides [`CognitionEvidence::OpenWeightsProved`] by its
+/// certificate and accepts nothing else. It keeps no worker registry and never runs the model.
+pub struct ProvedHost<'a> {
+    pub model: &'a clear_infer::Model,
+}
+
+impl CommonsMindCognitionVerifier for ProvedHost<'_> {
+    fn verify_cognition(
+        &self,
+        spec: &CommonsMindSpec,
+        _canonical_prompt: &Digest50,
+        evidence: &CognitionEvidence,
+    ) -> Result<(), CommonsMindError> {
+        verify_proved_thought(spec, self.model, evidence)
+    }
+
+    fn verify_canary(
+        &self,
+        _spec: &CommonsMindSpec,
+        _claim: &DeprecationClaim,
+        _canary: &CanaryRefutation,
+    ) -> Result<(), CommonsMindError> {
+        Err(CommonsMindError::VerifierRejected("a proved open-weights host has no frontier canary".into()))
+    }
 }
 
 /// The inverse temperature the integer model reads, in units of `1 / 256`, for a `Q16`
@@ -665,7 +710,7 @@ pub fn prove_thought(
     prompt: &OpenPrompt,
     tokens: u32,
 ) -> Result<(Vec<u32>, Vec<u8>), CommonsMindError> {
-    let draws: Vec<u32> = (0..u64::from(tokens)).map(|i| open_weights_draw(seed, i)).collect();
+    let draws: Vec<u32> = (0..u64::from(tokens)).map(|i| proved_draw(seed, i)).collect();
     model
         .prove_session(open_weights_inv_t(spec.open_weights.temperature_q16), &prompt.tokens(), &draws)
         .map_err(|e| CommonsMindError::VerifierRejected(format!("thought cannot be proved: {e:?}")))
@@ -688,7 +733,7 @@ pub fn verify_proved_thought(
         return Err(CommonsMindError::VerifierRejected("model file is not the pinned model".into()));
     }
     let draws: Vec<u32> =
-        (0..thought.len() as u64).map(|i| open_weights_draw(&sealed_beacon.derived_seed, i)).collect();
+        (0..thought.len() as u64).map(|i| proved_draw(&sealed_beacon.derived_seed, i)).collect();
     model
         .verify_session(
             open_weights_inv_t(spec.open_weights.temperature_q16),
@@ -2179,29 +2224,6 @@ mod tests {
         .into_bytes()
     }
 
-    /// A host that holds the model file: it decides a proved thought by its certificate.
-    struct ModelHost(clear_infer::Model);
-
-    impl CommonsMindCognitionVerifier for ModelHost {
-        fn verify_cognition(
-            &self,
-            spec: &CommonsMindSpec,
-            _canonical_prompt: &Digest50,
-            evidence: &CognitionEvidence,
-        ) -> Result<(), CommonsMindError> {
-            verify_proved_thought(spec, &self.0, evidence)
-        }
-
-        fn verify_canary(
-            &self,
-            _spec: &CommonsMindSpec,
-            _claim: &DeprecationClaim,
-            _canary: &CanaryRefutation,
-        ) -> Result<(), CommonsMindError> {
-            Err(CommonsMindError::VerifierRejected("no canary in this test".into()))
-        }
-    }
-
     /// An open-weights step whose evidence is a proof in the clear: the Lean-emitted nano model
     /// (`dsig-hypergraph/descriptors/clear_infer_nano.dsig.cbor`) samples the thought from the
     /// opened prompt under the beacon seed's draws, and the envelope accepts the step from a host
@@ -2243,7 +2265,7 @@ mod tests {
             deprecation_window_eras: 2,
             min_worker_bond: 100,
             treasury,
-            open_weights: OpenWeightsPin { model: model.commitment(), ..test_pin() },
+            open_weights: proved_pin(&model, 65_536, 3, 4),
         };
         let vault = UserVault::opened(
             treasury.vault_owner_pda,
@@ -2306,7 +2328,7 @@ mod tests {
             pay_channel_terms: None,
             deltas: Vec::new(),
         };
-        let host = ModelHost(model);
+        let host = ProvedHost { model: &model };
         bundle.validate_envelope(&spec, &vault, &anchor, &host).unwrap();
 
         // The certificate is of this thought under this seed and this pinned model only.
@@ -2363,7 +2385,7 @@ mod tests {
             receipts: vec![vec![0xD1]; 3],
         };
         assert_eq!(
-            verify_proved_thought(&spec, &host.0, &replay),
+            verify_proved_thought(&spec, host.model, &replay),
             Err(CommonsMindError::InvalidCognition("evidence is not a proved open-weights thought"))
         );
     }
