@@ -228,10 +228,11 @@ theorem recordBook_srcs : recordBook.srcs = [rootSrc, kdfSrc, recStartSrc, chunk
 attribute [local irreducible] RegionSatisfiesContract in
 /-- **The record book from its regions.** When every record region satisfies its contract and the
 book passes `checkBookAnchors`, every status-0 root record of `recordBook` satisfies `rootC`.
-`root_satisfies` supplies `dir_root`; the other hypotheses are discharged by the theorems of the
-other record regions (`kdf` in `RecordKdf.lean`, `rec_start`, `chunk`, `rec_end` by `records-chain`)
-and `hanch` by deciding `checkBookAnchors recordBook 0`, whose kernel evaluation of
-`compile chunkSrc` needs more than 12 GB. -/
+`root_satisfies` supplies `dir_root`; `RecordKdf.kdf_satisfies`, `start_satisfies`,
+`end_satisfies` (RecordChain.lean) and `chunk_satisfies` (RecordChunk.lean) the other regions, and
+`recordBook_sound` (RecordChunk.lean) applies them. `hanch` is decided by
+`checkBookAnchors recordBook 0`, whose kernel evaluation of `compile chunkSrc` needs more than
+12 GB. -/
 theorem recordBook_sound_of (H : Hash8) (hanch : checkBookAnchors recordBook 0 = true)
     (hkdf : RegionSatisfiesContract recordBook (spongeOf H) (recordContracts H) kdfSrc)
     (hstart : RegionSatisfiesContract recordBook (spongeOf H) (recordContracts H) recStartSrc)
