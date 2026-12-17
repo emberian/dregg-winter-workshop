@@ -1,6 +1,7 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import Dreggference.Evm.Weth9Prove
 import Dreggference.Evm.Weth9Trie
+import Dreggference.Evm.TrieCall
 import Dreggference.Finality.Trie
 import PanZk.Pool.PoolSpendSlabEmit
 import Lean.Data.Json
@@ -27,7 +28,9 @@ It also writes `weth9_storage_deep.*`: the sender's write under six full branche
 (`Weth9Trie.updDeep`, mainnet depth) over deterministic stub digests, to measure state access at
 mainnet depth, and `weth9_account_deep.*`: the token's account under seven full branches of the
 state trie (`Weth9Trie.acctDeep`), its storage root moving from the deep write's root before to
-its root after. And for each of the transfer's two storage writes in order (`Weth9Trie.updA`, then
+its root after; `weth9_storage_deep.slcl` and `weth9_account_deep.slcl` are those two circuits with
+every Keccak permutation a coprocessor call (`TrieCall.emitCalls`), each with a `.keep` map from
+its witness words to the row circuit's. And for each of the transfer's two storage writes in order (`Weth9Trie.updA`, then
 `updB`), `weth9_storage_<a|b>.wprg` (`TrieCircuit.updateCircuit`; words `0 ..< 16` public,
 then 64 private stub-digest words), `.pub` (the storage root before and after the write, the
 balance before and after) and `.sec` (the stub digests). The words are computed from the trie
@@ -197,6 +200,10 @@ def run (fixture outDir : String) : ExceptT String IO Unit := do
   IO.FS.writeBinFile s!"{outDir}/weth9_account_deep.pub" (bytesOf ap)
   IO.FS.writeBinFile s!"{outDir}/weth9_account_deep.sec" (bytesOf as)
   IO.println s!"account update at depth 7: circuit words {ca.numWords}, rows {ca.andRows.length}"
+  -- The two deep circuits with every Keccak permutation a coprocessor call (`TrieCall`), and
+  -- for each word of their witnesses the word of the row circuit's witness it is.
+  TrieCall.emitCalls outDir "weth9_storage_deep" cd
+  TrieCall.emitCalls outDir "weth9_account_deep" ca
 
 end Dreggference.Evm.Weth9Emit
 

@@ -1,0 +1,80 @@
+-- SPDX-License-Identifier: AGPL-3.0-or-later
+import Dreggference.Evm.TrieCircuit
+import PanZk.Keccak.KeccakCall
+
+/-!
+# The trie circuits with their Keccak permutations as coprocessor calls
+
+`TrieCircuit.updateCircuit` and `acctCircuit` hash every opened node with
+`TrieKeccak.keccakLayW`, which writes each Keccak-f permutation as a 625-word slot of 600 rows.
+`updateCalls U` and `acctCalls U` are the same circuits after `KeccakCall.liftKeccak`: each slot
+is one call of `KeccakCall.keccakFCo` on its 25 input and 25 output words, and the 575 interior
+words are gone from the witness. Nothing in `TrieCircuit` changes: the theorems below are its
+theorems, carried by `KeccakCall.liftKeccak_carries`.
+
+For the write of `Weth9Trie.updDeep` (six full branches, 50 permutations) the circuit goes from
+31,696 words and 31,312 rows to 2,922 words, 1,312 rows and 50 calls.
+-/
+
+namespace Dreggference.Evm.TrieCall
+open Dreggference.Finality
+open Dreggference.Finality.History (Raw)
+open Dreggference.Evm.StateTrie Dreggference.Evm.TrieCircuit
+open Dsig.Compiler.SlabCall PanZk.Keccak.KeccakCall
+set_option autoImplicit false
+
+/-- `updateCircuit U` with every Keccak-f slot a coprocessor call. -/
+def updateCalls (U : Update) : Option Circuit := liftKeccak (updateCircuit U)
+
+/-- `acctCircuit U` with every Keccak-f slot a coprocessor call. -/
+def acctCalls (U : AcctUpdate) : Option Circuit := liftKeccak (acctCircuit U)
+
+/-- `TrieCircuit.update_proved` for the circuit with calls. Who discharges `hc`: the emitter,
+which writes `c` only when `updateCalls U` returns it; `hU` as in `TrieCircuit`. -/
+theorem update_proved (U : Update) (hU : U.ok = true) {c : Circuit} (hc : updateCalls U = some c)
+    {pubIo : List (BitVec 64)} {w : Nat → BitVec 64} (hsat : c.Sat pubIo w) :
+    ∃ P P' : Node, Wf true P ∧ P.isStub = false ∧ rootOf P = pubBytes pubIo 0 ∧
+      P.get U.key = some (some (rlpBytes (beBytes (Sym.pubNat pubIo 2)))) ∧
+      P.storeAll [(U.key, Sym.pubNat pubIo 3)] = some P' ∧ rootOf P' = pubBytes pubIo 1 :=
+  liftKeccak_carries _ c hc pubIo _ (fun _ h => TrieCircuit.update_proved U hU h) w hsat
+
+/-- `TrieCircuit.update_root` for the circuit with calls: an accepted write moves the storage
+root as Ethereum does, unless Keccak-256 has a collision. -/
+theorem update_root (U : Update) (hU : U.ok = true) (hk : U.key.length = 64) (hkn : Nibs U.key)
+    {c : Circuit} (hc : updateCalls U = some c)
+    {pubIo : List (BitVec 64)} {w : Nat → BitVec 64} (hsat : c.Sat pubIo w)
+    (T : Node) (hT : CanonRoot 64 T) (hv : Vals T) (hroot : rootOf T = pubBytes pubIo 0) :
+    Collision ∨ (T.get U.key = some (some (rlpBytes (beBytes (Sym.pubNat pubIo 2)))) ∧
+      ∀ V, CanonRoot 64 V → (∀ k, k.length = 64 → V.get k = readAfter [(U.key, Sym.pubNat pubIo 3)] T.get k) →
+        rootOf V = pubBytes pubIo 1) :=
+  liftKeccak_carries _ c hc pubIo _
+    (fun _ h => TrieCircuit.update_root U hU hk hkn h T hT hv hroot) w hsat
+
+/-- `TrieCircuit.acct_root` for the circuit with calls. -/
+theorem acct_root (U : AcctUpdate) (hU : U.ok = true) (hk : U.key.length = 64) (hkn : Nibs U.key)
+    {c : Circuit} (hc : acctCalls U = some c)
+    {pubIo : List (BitVec 64)} {w : Nat → BitVec 64} (hsat : c.Sat pubIo w)
+    (T : Node) (hT : CanonRoot 64 T) (hv : Vals T) (hroot : rootOf T = pubBytes pubIo 0) :
+    Collision ∨ (T.get U.key = some (some (acctRLP U.acct (pubBytes pubIo 2))) ∧
+      ∀ V, CanonRoot 64 V → (∀ k, k.length = 64 → V.get k =
+          if k = U.key then some (some (acctRLP U.acct (pubBytes pubIo 3))) else T.get k) →
+        rootOf V = pubBytes pubIo 1) :=
+  liftKeccak_carries _ c hc pubIo _
+    (fun _ h => TrieCircuit.acct_root U hU hk hkn h T hT hv hroot) w hsat
+
+#assert_std_axioms update_proved update_root acct_root
+
+/-- Write `<dir>/<name>.slcl`, the circuit `c` with its Keccak permutations as calls
+(`SlabCall.encode` of `liftKeccak c`), and `<dir>/<name>.keep`: one little-endian `u32` per word of
+the new witness, the word of `c`'s witness it is. Refuses when the lift does. -/
+def emitCalls (dir name : String) (c : Dsig.Compiler.SlabCircuit.SlabCircuit) : IO Unit := do
+  match liftKeccakWith c with
+  | none => throw (IO.userError s!"{name}: the Keccak lift refused the circuit")
+  | some (c', keep) =>
+    let bytes := encode c'
+    IO.FS.writeBinFile s!"{dir}/{name}.slcl" bytes
+    IO.FS.writeBinFile s!"{dir}/{name}.keep" (keep.foldl Dsig.Compiler.SlabCircuit.pushU32LE ByteArray.empty)
+    let a := c'.cost
+    IO.println s!"{name} with calls: words {c.numWords} -> {a.words}, rows {c.andRows.length} -> {a.andRows}, calls {repr a.calls}, {bytes.size} bytes"
+
+end Dreggference.Evm.TrieCall
