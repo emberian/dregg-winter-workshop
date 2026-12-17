@@ -27,16 +27,7 @@ gguf = edit(gguf, "mod direct;", "mod direct {\n" + source("gguf_import/direct")
 emit("gguf_import", gguf)
 
 engine = until(source("bonsai_engine"), "// Share exactly the engine test weights")
-# The 2B model ties the vocabulary head to token_embd.weight. Share those
-# immutable bytes when the loader clones the embedding for the head. Wrapping
-# the Vec itself also avoids a temporary copy into an Arc<[u8]> allocation.
-engine = edit(engine, "pub raw_blocks: Vec<u8>,", "pub raw_blocks: std::sync::Arc<Vec<u8>>,")
-engine = edit(engine, "pub token_embd_raw: Vec<u8>,", "pub token_embd_raw: std::sync::Arc<Vec<u8>>,")
-engine = edit(engine, "\n            raw_blocks,\n", "\n            raw_blocks: raw_blocks.into(),\n")
-engine = edit(engine, "\n                raw_blocks,\n", "\n                raw_blocks: raw_blocks.into(),\n")
-engine = edit(engine, "        if ek != d || en != config.vocab_size {",
-               "        let token_embd_raw = std::sync::Arc::new(token_embd_raw);\n"
-               "        if ek != d || en != config.vocab_size {")
+# Tied vocabulary bytes are shared by the native loader itself.
 emit("bonsai_engine", """
 use std::{collections::HashMap, fs::File, io::{BufReader, Read}, path::Path, time::Instant};
 use dark_pouw::{

@@ -940,8 +940,8 @@ pub struct BonsaiGgufModel {
     pub algebraic: AlgebraicProfile,
     pub layers: Vec<BonsaiLayerWeights>,
     pub output_norm: Vec<f32>,
-    /// Raw `PTQ1_0` bytes of `token_embd.weight` (`vocab_size * (D / 128) * 28` bytes).
-    pub token_embd_raw: Vec<u8>,
+    /// Only an explicit output.weight requires storage distinct from the LM head.
+    untied_token_embd_raw: Option<Vec<u8>>,
     pub token_embd_inverse_rotated: bool,
     /// Output LM head (`output.weight` if untied, or tied `token_embd.weight`).
     pub lm_head: BonsaiPtq1Weight,
@@ -1053,23 +1053,24 @@ impl BonsaiGgufModel {
         }
         let token_embd_inverse_rotated = hadamard.is_inverse_rotated("token_embd.weight");
 
-        let lm_head = if header.find_tensor("output.weight").is_some() {
+        let (lm_head, untied_token_embd_raw) = if header.find_tensor("output.weight").is_some() {
             let mut w = Self::load_ptq1_checked(&header, &mut f, "output.weight", &hadamard, d, config.vocab_size)?;
             if header.algebraic.is_some() && hadamard.weight_names.is_empty() {
                 // `AlgebraicBonsaiModel::load_from_gguf` stores untied `output.weight` in the
                 // forward-rotated Hadamard basis when explicit `weight_names` are omitted.
                 w.rotated = true;
             }
-            w
+            (w, Some(token_embd_raw))
         } else {
-            BonsaiPtq1Weight {
+            let tied = BonsaiPtq1Weight {
                 name: "token_embd.weight".into(),
                 k: ek,
                 n: en,
                 rotated: token_embd_inverse_rotated || hadamard.tied_output,
                 quant: BonsaiWeightQuant::Ptq1_0,
-                raw_blocks: token_embd_raw.clone(),
-            }
+                raw_blocks: token_embd_raw,
+            };
+            (tied, None)
         };
 
         // Load trailing `blk.<num_layers>` MTP head when stored in any supported quantization
@@ -1133,7 +1134,7 @@ impl BonsaiGgufModel {
             algebraic,
             layers,
             output_norm,
-            token_embd_raw,
+            untied_token_embd_raw,
             token_embd_inverse_rotated,
             lm_head,
             mtp,
@@ -1495,12 +1496,18 @@ impl BonsaiGgufModel {
         buf
     }
 
+    /// Raw PTQ1 embeddings. With tied weights the LM head owns the sole copy.
+    pub fn token_embd_raw(&self) -> &[u8] {
+        self.untied_token_embd_raw.as_deref().unwrap_or(&self.lm_head.raw_blocks)
+    }
+
     /// Look up and dequantize token embeddings for `token_ids`, applying inverse Hadamard
     /// rotation when `token_embd.weight` is listed in `prism.hadamard.inverse_weight_names`.
     pub fn embed(&self, token_ids: &[u32]) -> Result<Vec<f32>, InferenceError> {
         let d = self.config.hidden_size;
         let kb = d / 128;
         let row_bytes = kb * 28;
+        let embeddings = self.token_embd_raw();
         let mut out = vec![0f32; token_ids.len() * d];
         let mut trits = [0i8; 128];
         for (r, &tid) in token_ids.iter().enumerate() {
@@ -1511,7 +1518,7 @@ impl BonsaiGgufModel {
                     self.config.vocab_size
                 )));
             }
-            let raw = &self.token_embd_raw[idx * row_bytes..(idx + 1) * row_bytes];
+            let raw = &embeddings[idx * row_bytes..(idx + 1) * row_bytes];
             let dst = &mut out[r * d..(r + 1) * d];
             for bl in 0..kb {
                 let blk = &raw[bl * 28..(bl + 1) * 28];
@@ -1739,8 +1746,10 @@ impl BonsaiGgufModel {
 
         hash_f32_row(&mut h, &self.output_norm);
         h.update(&[u8::from(self.token_embd_inverse_rotated)]);
-        h.update(&(self.token_embd_raw.len() as u64).to_le_bytes());
-        h.update(&self.token_embd_raw);
+        // The registered plan commits both uses even when they share storage.
+        let embeddings = self.token_embd_raw();
+        h.update(&(embeddings.len() as u64).to_le_bytes());
+        h.update(embeddings);
         hash_ptq1_weight(&mut h, &self.lm_head);
         h.finalize().into()
     }
@@ -12250,7 +12259,7 @@ mod fixtures {
             algebraic,
             layers,
             output_norm: vec![1.0; d],
-            token_embd_raw: emb.raw_blocks.clone(),
+            untied_token_embd_raw: None,
             token_embd_inverse_rotated: true,
             lm_head: emb,
             mtp,
@@ -12288,6 +12297,30 @@ pub(crate) mod tests {
         crate::gguf_import::decode_ptq1_trit_block(&weight.raw_blocks[..26], &mut trits);
         trits[0] = if trits[0] < 1 { trits[0] + 1 } else { 0 };
         weight.raw_blocks[..26].copy_from_slice(&pack_trits_128(&trits));
+    }
+
+    #[test]
+    fn tied_embeddings_share_storage_and_untied_heads_are_independent() {
+        let mut model = synth_verifiable_model(47);
+        let plan = |m: &BonsaiGgufModel| {
+            m.verifiable_model_plan_digest(
+                VerifiableTokenMode::ChunkBuf,
+                BonsaiRunConfig::default().chunk_buf_config(),
+                10,
+                (ScaleQuantMode::ColMaxNorm7, 10),
+            )
+        };
+        let original = model.embed(&[0, 1]).unwrap();
+        let digest = plan(&model);
+        assert!(std::ptr::eq(model.token_embd_raw(), model.lm_head.raw_blocks.as_slice()));
+
+        // Recreate the old two-buffer representation without changing the plan.
+        model.untied_token_embd_raw = Some(model.lm_head.raw_blocks.clone());
+        assert_eq!(plan(&model), digest);
+        assert!(!std::ptr::eq(model.token_embd_raw(), model.lm_head.raw_blocks.as_slice()));
+        perturb_one_ptq1_trit(&mut model.lm_head);
+        assert_eq!(model.embed(&[0, 1]).unwrap(), original);
+        assert_ne!(plan(&model), digest);
     }
 
     fn synth_verifiable_model(seed: u64) -> BonsaiGgufModel {
@@ -18053,7 +18086,7 @@ pub(crate) mod tests {
             "token_embd.weight",
             model.config.hidden_size,
             model.config.vocab_size,
-            model.token_embd_raw.clone(),
+            model.token_embd_raw().to_vec(),
             model.lm_head.rotated,
         );
         let alg_model = AlgebraicBonsaiModel {
