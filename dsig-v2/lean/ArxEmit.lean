@@ -1,0 +1,21 @@
+import Dsig.Curves.Sha256Arx
+import Dsig.Curves.Sha512Arx
+
+/-! `lake exe arx-emit <dir>`: writes the `ARXP` programs that `dsig_slab::arx` loads,
+`sha256_compress.arxp` (`Sha256Arx.prog`, proved by `Sha256Arx.prog_eval`) and
+`sha512_compress.arxp` (`Sha512Arx.prog`, proved by `Sha512Arx.prog_eval`), and prints each
+file's size and its program's advice words per instance. -/
+
+open Dsig.Compiler.Arx
+
+def artifacts : List (String × ByteArray × Nat) :=
+  [ ("sha256_compress.arxp", encode Dsig.Curves.Sha256Arx.prog, Dsig.Curves.Sha256Arx.prog.adviceWords),
+    ("sha512_compress.arxp", encode Dsig.Curves.Sha512Arx.prog, Dsig.Curves.Sha512Arx.prog.adviceWords) ]
+
+def main (args : List String) : IO UInt32 := do
+  let dir := args.headD "."
+  IO.FS.createDirAll dir
+  for (name, bytes, advice) in artifacts do
+    IO.FS.writeBinFile (dir ++ "/" ++ name) bytes
+    IO.println s!"{name} {bytes.size} bytes, {advice} advice words"
+  return 0

@@ -60,3 +60,8 @@ root = "SmallWoodVectors"
 [[lean_exe]]
 name = "sheetpan-pieces"
 root = "SheetpanPieces"
+
+# ARXP programs (SHA-256 and SHA-512 compression) for dsig-v2/crates/dsig-slab/descriptors.
+[[lean_exe]]
+name = "arx-emit"
+root = "ArxEmit"
