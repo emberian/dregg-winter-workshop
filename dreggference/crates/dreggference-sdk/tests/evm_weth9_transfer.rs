@@ -13,6 +13,14 @@
 //! This test proves the circuit with the hiding word-bundle prover, verifies the proof, checks
 //! that a statement with a different written balance is refused, and prints proof bytes, prover
 //! and verifier time and peak RSS beside the opcode trace of the same transaction.
+//!
+//! The transfer's two storage writes are proved as well, as state access: each is
+//! `Dreggference.Evm.TrieCircuit.updateCircuit` of `Weth9Trie.updA` / `updB`
+//! (`artifacts/evm/weth9_storage_{a,b}.*`), which hashes the opened Merkle-Patricia nodes before
+//! and after the write. `TrieCircuit.update_root` states what an accepted proof means: for every
+//! storage trie in Ethereum's shape whose root is public digest 0, either Keccak-256 has a
+//! collision, or the trie holds public value 2 at the slot's key and public digest 1 is the
+//! storage root after writing public value 3 there.
 
 use std::time::Instant;
 
@@ -142,6 +150,110 @@ fn weth9_transfer_proves_and_verifies() {
         fx["trace"]["opcodes"],
         fx["trace"]["keccak256"],
         fx["trace"]["gas"],
+        fx["pre"]["storageHash"].as_str().unwrap(),
+        fx["post"]["storageHash"].as_str().unwrap(),
+    );
+}
+
+/// The 32 bytes of a digest published as four little-endian words from word `4 i`.
+fn digest_bytes(words: &[u64], i: usize) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    for k in 0..4 {
+        out[8 * k..8 * k + 8].copy_from_slice(&words[4 * i + k].to_le_bytes());
+    }
+    out
+}
+
+fn le_words(bytes: &[u8]) -> Vec<u64> {
+    bytes
+        .chunks_exact(8)
+        .map(|c| u64::from_le_bytes(c.try_into().expect("8 bytes")))
+        .collect()
+}
+
+#[test]
+fn weth9_transfer_storage_writes_prove_and_verify() {
+    let parts: [(&str, &[u8], &[u8], &[u8]); 2] = [
+        (
+            "a",
+            include_bytes!("../artifacts/evm/weth9_storage_a.wprg"),
+            include_bytes!("../artifacts/evm/weth9_storage_a.pub"),
+            include_bytes!("../artifacts/evm/weth9_storage_a.sec"),
+        ),
+        (
+            "b",
+            include_bytes!("../artifacts/evm/weth9_storage_b.wprg"),
+            include_bytes!("../artifacts/evm/weth9_storage_b.pub"),
+            include_bytes!("../artifacts/evm/weth9_storage_b.sec"),
+        ),
+    ];
+    let fx: serde_json::Value = serde_json::from_str(FIXTURE).expect("fixture json");
+    let pre = fx["pre"]["storageProof"].as_array().unwrap();
+    let post = fx["post"]["storageProof"].as_array().unwrap();
+    let pre_root = hex32(fx["pre"]["storageHash"].as_str().unwrap());
+    let post_root = hex32(fx["post"]["storageHash"].as_str().unwrap());
+
+    let pubs: Vec<Vec<u64>> = parts.iter().map(|p| le_words(p.2)).collect();
+    // The writes chain: the sender's write starts from the pre-state storage root, the
+    // recipient's starts where it ended and ends at the post-state storage root.
+    assert_eq!(digest_bytes(&pubs[0], 0), pre_root);
+    assert_eq!(digest_bytes(&pubs[0], 1), digest_bytes(&pubs[1], 0));
+    assert_eq!(digest_bytes(&pubs[1], 1), post_root);
+    for j in 0..2 {
+        assert_eq!(word_be(&pubs[j], 2), hex32(pre[j]["value"].as_str().unwrap()));
+        assert_eq!(word_be(&pubs[j], 3), hex32(post[j]["value"].as_str().unwrap()));
+    }
+
+    let mut total_bytes = 0usize;
+    let mut total_prove = 0f64;
+    let mut total_verify = 0f64;
+    for ((name, wprg, _, sec), words) in parts.iter().zip(&pubs) {
+        let sec = le_words(sec);
+        let spec = WordBundleSpec {
+            name: format!("weth9_storage_{name}"),
+            pub_input_words: (0..16).collect(),
+            sec_input_words: (16..16 + sec.len()).collect(),
+            pub_output_words: vec![],
+            muls: vec![],
+        };
+        let bundle = WordBundle::from_wprg_bytes(spec, wprg).expect("Lean-emitted WPRG loads");
+        let (wit, outputs) = bundle.evaluate(words, &sec).expect("the recorded write satisfies the circuit");
+        let stmt = WordBundleStatement { pub_inputs: words.clone(), pub_outputs: outputs };
+
+        let t = Instant::now();
+        let proof = prove_word_bundle_zk(&bundle, &stmt, &wit, BinZkProfile::Everyday80, [0x58; 32])
+            .expect("prove");
+        let prove_time = t.elapsed();
+        let t = Instant::now();
+        verify_word_bundle_zk(&bundle, &stmt, BinZkProfile::Everyday80, &proof).expect("verify");
+        let verify_time = t.elapsed();
+
+        // Another post-state root is refused by the verifier for this proof and by the
+        // circuit for any witness.
+        let mut other = words.clone();
+        other[4] ^= 1;
+        let other_stmt = WordBundleStatement { pub_inputs: other.clone(), pub_outputs: vec![] };
+        assert!(verify_word_bundle_zk(&bundle, &other_stmt, BinZkProfile::Everyday80, &proof).is_err());
+        assert!(bundle.evaluate(&other, &sec).is_err());
+
+        let (bytes, _) = proof.byte_len();
+        total_bytes += bytes;
+        total_prove += prove_time.as_secs_f64() * 1e3;
+        total_verify += verify_time.as_secs_f64() * 1e3;
+        eprintln!(
+            "EVM_WETH9_STORAGE_WRITE {name} | circuit {} words {} rows (4 Keccak-f permutations: leaf and root branch, before and after) | proof {} B | prove {:.1} ms | verify {:.1} ms",
+            bundle.system.word_count,
+            bundle.system.num_rows(),
+            bytes,
+            prove_time.as_secs_f64() * 1e3,
+            verify_time.as_secs_f64() * 1e3,
+        );
+    }
+    eprintln!(
+        "EVM_WETH9_STORAGE_WRITES | both writes, depth-1 storage trie | proofs {} B | prove {:.1} ms | verify {:.1} ms | pre {} -> post {}",
+        total_bytes,
+        total_prove,
+        total_verify,
         fx["pre"]["storageHash"].as_str().unwrap(),
         fx["post"]["storageHash"].as_str().unwrap(),
     );

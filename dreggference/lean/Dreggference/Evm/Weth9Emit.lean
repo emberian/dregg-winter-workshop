@@ -1,5 +1,6 @@
 -- SPDX-License-Identifier: Apache-2.0 OR MIT
 import Dreggference.Evm.Weth9Prove
+import Dreggference.Evm.Weth9Trie
 import Dreggference.Finality.Trie
 import PanZk.Pool.PoolSpendSlabEmit
 import Lean.Data.Json
@@ -21,6 +22,14 @@ Before writing, it checks the published storage words against the fixture's Merk
 proofs with `Dreggference.Finality.Trie.lookup`: each read word at its key under the pre-state
 storage root, and each written word at its key under the post-state storage root. This check
 is outside the circuit.
+
+It also writes, for each of the transfer's two storage writes in order (`Weth9Trie.updA`, then
+`updB`), `weth9_storage_<a|b>.wprg` (`TrieCircuit.updateCircuit`; words `0 ..< 16` public,
+then 64 private stub-digest words), `.pub` (the storage root before and after the write, the
+balance before and after) and `.sec` (the stub digests). The words are computed from the trie
+holding the token's whole storage, built with `Node.store` from the pre-state balances; the
+emitter checks that trie's root is the fixture's pre-state storage root and that the root after
+both writes is its post-state storage root.
 -/
 
 namespace Dreggference.Evm.Weth9Emit
@@ -135,6 +144,36 @@ def run (fixture outDir : String) : ExceptT String IO Unit := do
   IO.FS.writeBinFile s!"{outDir}/weth9_transfer.pub" pubBytes
   IO.println s!"public words {words.length * 4}, circuit words {transferCircuit.numWords}, rows {transferCircuit.andRows.length}"
   IO.println s!"pre-state root {preRoot} opens {preVals}; post-state root {postRoot} opens the writes {writes}"
+  -- The storage writes as update circuits, from the trie holding the whole storage.
+  let some t0 := preVals.foldlM (fun t (k, v) => t.store (StateTrie.slotKey k) v) StateTrie.Node.empty
+    | throw "the pre-state balances do not build a trie"
+  unless StateTrie.rootOf t0 = Trie.word preRoot do
+    throw "the fixture's storage holds slots its proofs do not open: the built trie's root is not the pre-state root"
+  let mut t := t0
+  let mut names : List String := ["a", "b"]
+  for (k, v') in writes do
+    let U ← if k = StateTrie.slotA then pure Weth9Trie.updA
+      else if k = StateTrie.slotB then pure Weth9Trie.updB
+      else throw s!"no update shape for slot {k}"
+    let v := ((preVals.find? (·.1 = k)).map (·.2)).getD 0
+    unless (StateTrie.beBytes v).length = U.len ∧ (StateTrie.beBytes v').length = U.len' do
+      throw s!"slot {k}: the shape's value lengths do not match {v} -> {v'}"
+    let some pw := Weth9Trie.pubWords U t v v' | throw s!"slot {k}: the write does not apply"
+    let sw := Weth9Trie.stubWords t U.levels
+    let some t' := t.store U.key v' | throw s!"slot {k}: the write does not apply"
+    let name := names.headD "x"
+    names := names.drop 1
+    let c := TrieCircuit.updateCircuit U
+    IO.FS.writeBinFile s!"{outDir}/weth9_storage_{name}.wprg"
+      (PanZk.Pool.PoolSpend.encodeSlabCircuitWprg c (16 + sw.length) 0 0)
+    let bytesOf (ws : List UInt64) : ByteArray := ws.foldl (fun b (x : UInt64) =>
+      (List.range 8).foldl (fun b i => b.push (UInt8.ofNat (x.toNat / 256 ^ i))) b) ByteArray.empty
+    IO.FS.writeBinFile s!"{outDir}/weth9_storage_{name}.pub" (bytesOf pw)
+    IO.FS.writeBinFile s!"{outDir}/weth9_storage_{name}.sec" (bytesOf sw)
+    IO.println s!"storage write {name}: slot {k} {v} -> {v'}; circuit words {c.numWords}, rows {c.andRows.length}"
+    t := t'
+  unless StateTrie.rootOf t = Trie.word postRoot do
+    throw "the root after both writes is not the fixture's post-state storage root"
 
 end Dreggference.Evm.Weth9Emit
 
