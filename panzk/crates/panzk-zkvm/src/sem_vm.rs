@@ -8597,6 +8597,7 @@ mod tests {
             hash_ops: Vec::new(),
             region_lane_inputs: Vec::new(),
             region_records: Vec::new(),
+            fixed_rows: Vec::new(),
             pending: Vec::new(),
         };
         assert_eq!(st.read_cell(0).unwrap(), [11, 22]);
