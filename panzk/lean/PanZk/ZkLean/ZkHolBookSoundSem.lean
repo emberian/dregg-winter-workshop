@@ -1,5 +1,6 @@
 import PanZk.ZkLean.SemVmBookSoundBase
 import PanZk.ZkHol.Soundness
+import PanZk.Zkvm.SemBookLookFree
 
 /-!
 # `PanZk.ZkLean.ZkHolBookSoundSem`: Trace-Scoped `zkHolSemBook` Semantic Hashing & Arena Extraction
@@ -31,8 +32,15 @@ set_option maxRecDepth 8192
 set_option maxHeartbeats 800000
 
 /-- Whole-book structural & active row-0 anchoring check for `zkHolSemBook` (`entryId = 0`). -/
-theorem zkHolSemBook_anchors_ok : checkBookAnchors zkHolSemBook 0 = true := by
-  decide +kernel
+theorem zkHolSemBook_anchors_ok : checkBookAnchors zkHolSemBook 0 = true :=
+  PanZk.Zkvm.SemBookLookFree.checkBookAnchors_of_noLook zkHolSemBook 0
+    (by decide +kernel) (by decide +kernel)
+
+/-- `BitVec.getLsbD_ushiftRight` with the index written `i + n`, the order the bit-packing proofs
+of the zkHol regions use. -/
+theorem getLsbD_ushiftRight_add {w : Nat} (x : BitVec w) (n i : Nat) :
+    (x >>> n).getLsbD i = x.getLsbD (i + n) := by
+  rw [BitVec.getLsbD_ushiftRight, Nat.add_comm]
 
 /-- Monotonicity of HOL `Deriv` in its axiom list `axs`. -/
 theorem deriv_mono_axs {axs₁ axs₂ : List (List Term × Term)}
@@ -689,7 +697,7 @@ theorem semAt_decTy_eq_on {H : Sponge64} {Q QRun : Block64 → Prop}
         subst hIdxEq
         rw [decTy_tyvar hv, decTy_tyvar hv, hAgreeS _ hIdxLt, hStrEq]
         exact ⟨rfl, rfl⟩
-      all_goals exact absurd hTag (by decide)
+      all_goals exact absurd hTag (by simp [viewSemTag])
   | .mk 0 (.op _ (.def _ _) _), _, _, _, hTy, _, _ => by simp [holTySemHash?] at hTy
   | .mk 0 (.op nm .undef []), h, sh, hh, hTy, hQ, hEq => by
     simp only [holTySemHash?, Option.bind_eq_bind] at hTy
@@ -712,7 +720,7 @@ theorem semAt_decTy_eq_on {H : Sponge64} {Q QRun : Block64 → Prop}
         subst hIdxEq
         rw [decTy_tyop0 hv, decTy_tyop0 hv, hAgreeN _ hIdxLt, hNmEq]
         exact ⟨rfl, rfl⟩
-      all_goals exact absurd hTag (by decide)
+      all_goals exact absurd hTag (by simp [viewSemTag])
   | .mk 0 (.op nm .undef [a]), h, sh, hh, hTy, hQ, hEq => by
     simp only [holTySemHash?, Option.bind_eq_bind] at hTy
     cases hfn : findNameIdx? tb nm with
@@ -741,7 +749,7 @@ theorem semAt_decTy_eq_on {H : Sponge64} {Q QRun : Block64 → Prop}
           obtain ⟨iha1, iha2⟩ := semAt_decTy_eq_on hInj hRun hwf hAgreeN hAgreeS hSem a (Nat.lt_trans hbLt hh) hfa hSubQ hbh
           rw [decTy_tyop1 hv hbLt, decTy_tyop1 hv hbLt, hAgreeN _ hIdxLt, hNmEq, iha1, iha2]
           exact ⟨rfl, rfl⟩
-        all_goals exact absurd hTag (by decide)
+        all_goals exact absurd hTag (by simp [viewSemTag])
   | .mk 0 (.op nm .undef [a, b]), h, sh, hh, hTy, hQ, hEq => by
     simp only [holTySemHash?, Option.bind_eq_bind] at hTy
     cases hfn : findNameIdx? tb nm with
@@ -779,7 +787,7 @@ theorem semAt_decTy_eq_on {H : Sponge64} {Q QRun : Block64 → Prop}
             obtain ⟨ihb1, ihb2⟩ := semAt_decTy_eq_on hInj hRun hwf hAgreeN hAgreeS hSem b (Nat.lt_trans hcLt hh) hfb hSubB hch
             rw [decTy_tyop2 hv hbLt hcLt, decTy_tyop2 hv hbLt hcLt, hAgreeN _ hIdxLt, hNmEq, iha1, iha2, ihb1, ihb2]
             exact ⟨rfl, rfl⟩
-          all_goals exact absurd hTag (by decide)
+          all_goals exact absurd hTag (by simp [viewSemTag])
   | .mk 0 (.op _ .undef (_ :: _ :: _ :: _)), _, _, _, hTy, _, _ => by simp [holTySemHash?] at hTy
 
 /-- Trace-scoped collision-resistant `Term` decoding theorem (`semAt_decTm_eq_on`). -/
@@ -828,7 +836,7 @@ theorem semAt_decTm_eq_on {H : Sponge64} {Q QRun : Block64 → Prop}
             (hash256_of_words hw3 hw4 hw5 hw6)
           rw [decTm_const hv, decTm_const hv, hAgreeN _ hIdxLt, hNmEq, hty1, hty2]
           exact ⟨rfl, rfl⟩
-        all_goals exact absurd hTag (by decide)
+        all_goals exact absurd hTag (by simp [viewSemTag])
   | .mk 0 (.fvar nm ty), h, sh, hh, hTm, hQ, hEq => by
     simp only [holTmSemHash?, Option.bind_eq_bind] at hTm
     cases hfn : findNameIdx? tb nm with
@@ -857,7 +865,7 @@ theorem semAt_decTm_eq_on {H : Sponge64} {Q QRun : Block64 → Prop}
             (hash256_of_words hw3 hw4 hw5 hw6)
           rw [decTm_fvar hv, decTm_fvar hv, hAgreeN _ hIdxLt, hNmEq, hty1, hty2]
           exact ⟨rfl, rfl⟩
-        all_goals exact absurd hTag (by decide)
+        all_goals exact absurd hTag (by simp [viewSemTag])
   | .mk 0 (.bvar i ty), h, sh, hh, hTm, hQ, hEq => by
     simp only [holTmSemHash?, Option.bind_eq_bind] at hTm
     split at hTm
@@ -884,7 +892,7 @@ theorem semAt_decTm_eq_on {H : Sponge64} {Q QRun : Block64 → Prop}
             (hash256_of_words hw3 hw4 hw5 hw6)
           rw [decTm_bvar hv, decTm_bvar hv, hty1, hty2]
           exact ⟨rfl, rfl⟩
-        all_goals exact absurd hTag (by decide)
+        all_goals exact absurd hTag (by simp [viewSemTag])
     · simp at hTm
   | .mk 0 (.app f x ty), h, sh, hh, hTm, hQ, hEq => by
     simp only [holTmSemHash?, Option.bind_eq_bind] at hTm
@@ -927,7 +935,7 @@ theorem semAt_decTm_eq_on {H : Sponge64} {Q QRun : Block64 → Prop}
             obtain ⟨iht1, iht2⟩ := semAt_decTy_eq_on hInj hRun hwf hAgreeN hAgreeS hSem ty (Nat.lt_trans hcLt hh) hty hSubT hch
             rw [decTm_app hv haLt hbLt, decTm_app hv haLt hbLt, ihf1, ihf2, ihx1, ihx2, iht1, iht2]
             exact ⟨rfl, rfl⟩
-          all_goals exact absurd hTag (by decide)
+          all_goals exact absurd hTag (by simp [viewSemTag])
   | .mk 0 (.abs bty body ty), h, sh, hh, hTm, hQ, hEq => by
     simp only [holTmSemHash?, Option.bind_eq_bind] at hTm
     cases ha : holTySemHash? H tb bty with
@@ -969,7 +977,7 @@ theorem semAt_decTm_eq_on {H : Sponge64} {Q QRun : Block64 → Prop}
             obtain ⟨iht1, iht2⟩ := semAt_decTy_eq_on hInj hRun hwf hAgreeN hAgreeS hSem ty (Nat.lt_trans hcLt hh) hty hSubT hch
             rw [decTm_abs hv hbLt, decTm_abs hv hbLt, iha1, iha2, ihb1, ihb2, iht1, iht2]
             exact ⟨rfl, rfl⟩
-          all_goals exact absurd hTag (by decide)
+          all_goals exact absurd hTag (by simp [viewSemTag])
 
 /-- Trace-scoped collision-resistant `List Term` decoding theorem (`semAt_decL_eq_on`). -/
 theorem semAt_decL_eq_on {H : Sponge64} {Q QRun : Block64 → Prop}
@@ -994,7 +1002,7 @@ theorem semAt_decL_eq_on {H : Sponge64} {Q QRun : Block64 → Prop}
     cases hv : viewAt ar h <;> rw [hv] at hTag
     case hnil =>
       rw [decL_hnil hv, decL_hnil hv]; exact ⟨rfl, rfl⟩
-    all_goals exact absurd hTag (by decide)
+    all_goals exact absurd hTag (by simp [viewSemTag])
   | t :: ts, h, sh, hh, hL, hQ, hEq => by
     simp only [holListSemHash?, Option.bind_eq_bind] at hL
     cases ht : holTmSemHash? H tb t with
@@ -1026,7 +1034,7 @@ theorem semAt_decL_eq_on {H : Sponge64} {Q QRun : Block64 → Prop}
           obtain ⟨ihts1, ihts2⟩ := semAt_decL_eq_on hInj hRun hwf hAgreeN hAgreeS hSem ts (Nat.lt_trans hbLt hh) hts hSubTs hbh
           rw [decL_hcons hv hbLt, decL_hcons hv hbLt, iht1, iht2, ihts1, ihts2]
           exact ⟨rfl, rfl⟩
-        all_goals exact absurd hTag (by decide)
+        all_goals exact absurd hTag (by simp [viewSemTag])
 
 /-- Decode a 2-word (`120`-bit) HOL `Node` from `(w0, w1)`. -/
 def decodeHolNode (w0 w1 : BitVec 64) : Node :=
@@ -1129,9 +1137,8 @@ theorem decodeHolNode_view_isTy {w0 w1 : BitVec 64} :
   obtain ⟨ht, _⟩ := decodeHolNode_fields w0 w1
   unfold Node.view View.isTy
   rw [ht]
-  match (w0 &&& 0xFF#64).toNat with
-  | 0 | 1 | 2 | 3 => dsimp; omega
-  | _ + 4 => dsimp; constructor <;> intro h <;> first | contradiction | omega
+  generalize (w0 &&& 0xFF#64).toNat = k
+  rcases k with _|_|_|_|_|_|_|_|_|_|_|k <;> simp
 
 theorem decodeHolNode_view_isTm {w0 w1 : BitVec 64} :
     (decodeHolNode w0 w1).view.isTm = true ↔
@@ -1139,10 +1146,8 @@ theorem decodeHolNode_view_isTm {w0 w1 : BitVec 64} :
   obtain ⟨ht, _⟩ := decodeHolNode_fields w0 w1
   unfold Node.view View.isTm
   rw [ht]
-  match (w0 &&& 0xFF#64).toNat with
-  | 0 | 1 | 2 | 3 => dsimp; constructor <;> intro h <;> first | contradiction | omega
-  | 4 | 5 | 6 | 7 | 8 => dsimp; omega
-  | _ + 9 => dsimp; constructor <;> intro h <;> first | contradiction | omega
+  generalize (w0 &&& 0xFF#64).toNat = k
+  rcases k with _|_|_|_|_|_|_|_|_|_|_|k <;> simp
 
 theorem decodeHolNode_view_isList {w0 w1 : BitVec 64} :
     (decodeHolNode w0 w1).view.isList = true ↔
@@ -1273,7 +1278,6 @@ theorem arenaOk_rng_eq_of_view_eq {ar : List Node} {tb : Tables}
     rw [ri.2, rj.2]
   case bad => simp at ri
 
-end ZkHolExtractionAndContracts
 
 -- Draft of Part B2: Environment, Memo, Step Extraction & 12-Region zkHolSemBook Soundness
 section ZkHolFullSoundness
@@ -1407,14 +1411,6 @@ def extractHolDag (mem : Heap) (bundlePtr : BitVec 64) (tbExt : Tables) : Dag :=
       decodeHolStep mem bundlePtr k rule_aux p0_p1 hyps_concl o1_o2 o3_o4 }
 
 end ZkHolFullSoundness
-
-section ZkHolContractsDraft
-
-open PanZk.OpenTheory
-open PanZk.HolMeta
-open PanZk.ZkHol
-
-/-- `nodeCertArr[0 .. nA - 1]` and `memoCertArr[0 .. nM - 1]` match the `itemPtr` certificates in
 
 end PanZk.ZkLean.SemVmBookSound
 
