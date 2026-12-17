@@ -184,11 +184,13 @@ pub(super) fn deploy(args: &[String]) -> Result<(), String> {
         fs::create_dir(run.join(sub)).map_err(|e| e.to_string())?;
     }
 
-    // 1. Programs.
+    // 1. Programs, the largest image first: a deploy holds its write buffer (the image's size
+    // in rent) until it finishes, so the authority's peak is the verifier's program and buffer
+    // (10.49 SOL at Devnet rent) instead of those plus the core program (13.08 SOL).
     let mut images = Vec::new();
     let programs = [
-        ("core", "--core-so", true),
         ("verifier", "--verifier-so", true),
+        ("core", "--core-so", true),
         ("court", "--court-so", true),
         ("fill_adapter", "--fill-so", false),
     ];
@@ -221,7 +223,7 @@ pub(super) fn deploy(args: &[String]) -> Result<(), String> {
         images.push(Image { name, so, sha256: sha256_hex(&bytes), bytes, id: keypair.pubkey() });
     }
     let deployed_slot = rpc.get_slot().map_err(|e| e.to_string())?;
-    let (core, verifier, court) = (&images[0], &images[1], &images[2]);
+    let (verifier, core, court) = (&images[0], &images[1], &images[2]);
 
     // 2. State.
     let state_dir = run.join("relay");

@@ -782,6 +782,18 @@ pub fn ix_zk_close_stage(verifier: &Address, writer: &Address, stage: &Address) 
     )
 }
 
+/// Retire a verifier key in any phase, frozen included, and return its rent to `writer`, who
+/// must be the key's recorded writer. Nothing on chain refers to a key's address: a pool pins
+/// the key's digest and every stage re-checks it, so a pool whose key is closed accepts no new
+/// proof until a key with that digest is registered again.
+pub fn ix_zk_close_vk(verifier: &Address, writer: &Address, vk: &Address) -> Instruction {
+    zk_ix(
+        verifier,
+        vec![AccountMeta::new(*writer, true), AccountMeta::new(*vk, false)],
+        vec![dsig_solana_wire::wire::OP_CLOSE_VK],
+    )
+}
+
 /// Experimental JSP2 row stage and permissionless continuation.
 pub mod row;
 

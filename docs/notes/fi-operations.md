@@ -322,14 +322,52 @@ account overhead; SBPF v3 images built from the tree at 08:00 on 2026-12-17):
 | relayer | pool, mints, token accounts, lookup table, swap accounts | about 0.1 |
 | relayer | operator rent and fees | 0.2 |
 
-Hold at least 15 SOL on the authority and 36 SOL on the relayer;
-`B1Hby…tsmY` held 10.42 SOL at 03:00. Closing the 2026-12-13 programs,
-both under `B1Hby…tsmY`, returns about 7.2 SOL to it:
-`solana -ud -k /tank/dreggfi/devnet/keys/relayer.json program close 4wrNLFWSEBbQPbPRT6rJYJnd7aULW8V62YgtTBh9UW4a --bypass-warning`
-and the same for `BjY7RhDXchJM1QKXgnzjV3WWU14EgBDBf9j9ubmTZ1PS`. Their four
-frozen key accounts (25.6 SOL) cannot be closed: the verifier has no close
-for a frozen key. Closing makes the previous deployment unusable, so do it
-only after step 4 succeeds.
+The deploy (step 3) needs about 45.9 SOL: 10.49 on the authority (its
+peak is the verifier's program plus its write buffer, deployed first;
+8.45 stays in the four programs) and 35.4 on the relayer (the table, the
+JoinSplit's temporary proof stage, about 1.5, and fees). The Banked
+JoinSplit key (about 0.64 MB against 2.82 MB) would need 5.6 less, and
+a 1 + 1 SOL float instead of 3 + 2 another 3.
+
+The 2026-12-13 deployment returns 37.2 SOL to `B1Hby…tsmY`, which held
+10.42 SOL on 2026-12-17 at 14:30, so the deploy needs no faucet. Read
+on Devnet then (balances, owners, the keys' writer and phase):
+
+| Account | What | SOL back |
+|---|---|---|
+| `CFE7…cszEFT`, `HEKy…tNNq`, `2RZF…AdE9`, `7apw…XUj2` | the four frozen keys of verifier `BjY7R…` (spend, fill, PayWord, JoinSplit), writer `B1Hby…tsmY` | 25.590 |
+| `8JSY…m47X` | the frozen fill key of the earlier verifier `2wdZX…`, writer `B1Hby…tsmY` | 4.392 |
+| program data of `4wrNL…` and `BjY7R…` | core and verifier, upgrade authority `B1Hby…tsmY` | 7.229 |
+
+Both deployed verifier images close a frozen key for its writer: each
+was dumped from Devnet (`solana program dump`, BjY7R… sha256
+`9ba6096c…c2bca3`) and run on a local validator with a copy of a key
+whose writer was replaced by a local key; the close returned the key's
+4.392 SOL, and the same image refused a stranger
+(`IncorrectAuthority`). The earlier verifier `2wdZX…` (5.019 SOL) and
+court `CRAo…` (0.148 SOL) have upgrade authority `4zrxtw5c…`, not a key
+in `/tank/dreggfi/devnet/keys`; whoever holds it can close them too.
+
+In this order, after step 2 and before step 3; nothing here can be
+undone, and the old pool stops accepting proofs at the first close
+(its vaults hold test assets and stay where they are):
+
+1. Dry run, which reads each key and prints what it returns:
+   `dreggfi-devnetd close-vks --rpc-url <devnet> --writer-keypair /tank/dreggfi/devnet/keys/relayer.json --verifier BjY7RhDXchJM1QKXgnzjV3WWU14EgBDBf9j9ubmTZ1PS --vk CFE7Apt3Fmrj7baxrBye3B4b2pDhXRrVifhCCfcszEFT --vk HEKyT5qaj4S1sdjUJBcu6VHRHSQdNdmoEG6dEjDmtNNq --vk 2RZFKaLtZShjLWHon9o3vGgkQhk4tp2HV8rSKjq1AdE9 --vk 7apwVHUgxtMXg9dzPt5By6RhBnSwNoxWhqEk5LyNXUj2`
+   and the same with `--verifier 2wdZXyWXYKQuZvhKeUNtx2V1Lxg2qcN6FNQsvU9nGK14 --vk 8JSYp6iRPXMTeh1oPDFxZeSNCXXhevjDLgCF1LrHm47X`.
+   Check: totals 25.590 and 4.392.
+2. The same two commands with `--apply`. Close the keys before their
+   verifier program: a closed program can no longer close its keys.
+   Check: `solana -ud balance B1HbyyXjJoh2xmh3VjBAnUBwHtn1kUwNkU9Ma5S9tsmY` about 40.4.
+3. The programs:
+   `solana -ud -k /tank/dreggfi/devnet/keys/relayer.json program close 4wrNLFWSEBbQPbPRT6rJYJnd7aULW8V62YgtTBh9UW4a --bypass-warning`
+   and the same for `BjY7RhDXchJM1QKXgnzjV3WWU14EgBDBf9j9ubmTZ1PS`. Check: about 47.6.
+4. If `authority.json` is a new key, transfer 10.6 SOL to it from the
+   relayer. Never more than the relayer holds; step 3 then deploys.
+
+The demo is down from step 1 of the Solana steps until step 5 (publish):
+the key closes, the deploy (program uploads, five keys, the journeys)
+and the publish.
 
 **Steps**, on hbox as `hbox`:
 
