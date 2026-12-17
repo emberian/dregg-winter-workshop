@@ -242,7 +242,7 @@ def liftMain (files : List String) (outDir : Option String) : IO UInt32 := do
     unless CondSupported P.atoms x do IO.println s!"  condition not lowered: {condStr x}"
   for e in P.outs do
     unless Supported P.atoms e do IO.println s!"  output not lowered: {eStr e}"
-  IO.println s!"Ok {P.Ok}, Simple {P.Simple}"
+  IO.println s!"Ok {P.Ok}"
   let some c := pathCircuit? P | IO.println "the lowering built no circuit"; return 1
   IO.println s!"circuit: {c.numWords} words, {c.pubIoWords.length} public, {c.andRows.length} AND rows, {c.mulRows.length} multiplication rows"
   let A := P.atoms.length
@@ -253,6 +253,9 @@ def liftMain (files : List String) (outDir : Option String) : IO UInt32 := do
   let nw := forms.countP fun | .word _ => true | _ => false
   let nc := forms.countP fun | .const _ => true | _ => false
   IO.println s!"lane form: {c3.base.numWords} words, {c3.base.andRows.length} AND rows, {c3.base.mulRows.length} multiplication rows; {forms.length} port positions: {nw} words, {nc} constants, {forms.length - nw - nc} free values"
+  unless c3.base.mulRows.all (fun r => [r.lhs, r.rhs, r.lo, r.hi].all fun l =>
+      (Dsig.Compiler.SlabCall.bareWord? l).isSome) do
+    IO.println "a multiplication row of the lane form is not on four words"; return 1
   unless laneOk plain A do IO.println "laneOk fails on the plain lane"; return 1
   let vals := lifted.toList.map fun M => P.atoms.map fun e => e.eval M.env
   IO.println s!"register 0 output: {(P.outputs []).getD 0 0#64} (constant outputs have no public word)"

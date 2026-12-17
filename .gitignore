@@ -165,6 +165,12 @@ dreggference/web/public/*.wasm
 /solana-lift/artifacts/slot482658242/tx167_run3_plain.slbc
 /solana-lift/artifacts/slot482658242/tx167_run3.slrn
 /solana-lift/artifacts/slot482658242/tx167_run3.lanes
+/solana-lift/artifacts/slot482658242/tx104_run0.slbc
+/solana-lift/artifacts/slot482658242/tx104_run0.keep
+/solana-lift/artifacts/slot482658242/tx104_run0.forms
+/solana-lift/artifacts/slot482658242/tx104_run0_plain.slbc
+/solana-lift/artifacts/slot482658242/tx104_run0.slrn
+/solana-lift/artifacts/slot482658242/tx104_run0.lanes
 /aikwua/crates/aikwua-telemetry/artifacts/state_chain.dsig.cbor
 /aikwua/crates/aikwua-telemetry/artifacts/envelope.dsig.cbor
 /consensus/compiler/receipt_activity.table

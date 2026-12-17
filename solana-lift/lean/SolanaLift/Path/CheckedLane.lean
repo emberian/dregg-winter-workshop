@@ -8,7 +8,8 @@ import Dsig.Compiler.SlabLinElim
 A path circuit is proved many times over as the lanes of one proof. The link between lanes needs
 a word every lane holds at `1` (a port's enable is compared with it), so a lane is the path
 circuit with one more public word, last, held to `1` by one row: `withOne c`. Linear witness
-elimination (`Dsig.Compiler.SlabLinElim.elimCompact`, nothing kept beyond the public words)
+elimination (`Dsig.Compiler.SlabLinElim.elimCompact`, keeping the words of the multiplication rows
+beyond the public words)
 gives the second lane form. `IsLane c L` names both.
 
 * `IsLane.sound`: a satisfying witness of a lane gives one of the path circuit on the public
@@ -111,8 +112,8 @@ theorem withOne_scoped {c : SlabCircuit} (h : CircScoped c) : CircScoped (withOn
 /-- The lane circuits of `c`: `withOne c`, and its linear witness elimination. -/
 inductive IsLane (c : SlabCircuit) : SlabCircuit → Prop
   | plain : IsLane c (withOne c)
-  | elim {L : SlabCircuit} {kept : Array Nat} :
-      Dsig.Compiler.SlabLinElim.elimCompact [] ⟨withOne c, []⟩ = some (⟨L, []⟩, kept) →
+  | elim {L : SlabCircuit} {keep : List Nat} {kept : Array Nat} :
+      Dsig.Compiler.SlabLinElim.elimCompact keep ⟨withOne c, []⟩ = some (⟨L, []⟩, kept) →
       IsLane c L
 
 /-- **A satisfied lane is a satisfied path circuit.** Its last public word is `1` and the
@@ -173,20 +174,20 @@ def laneOk (L : SlabCircuit) (atoms : Nat) : Bool :=
       (laneDefs L atoms)
 
 /-- **Running a lane's definitions proves the path.** For a lane (`hL`) of the circuit the
-lowering built of a `Simple` path (`hc`, `hs`), that `laneOk` accepts (`hok`; these three are
-computations `solana-lift-path` evaluates), every environment of the path's version (`hver`) in
-which its conditions hold (`hconds`), and starting words that hold each atom's value at that
+lowering built of a path (`hc`), that `laneOk` accepts (`hok`; both computations
+`solana-lift-path` and `solana-lift-mixed` evaluate), every environment of the path's version
+(`hver`) in which its conditions hold (`hconds`), and starting words that hold each atom's value at that
 atom's word (`hw0`, what `LoadedSlabCircuit::run` writes from the `SLRN` inputs): the run of the
 lane's definitions satisfies the lane, with public words `pathPub P ρ` followed by `1`. -/
 theorem lane_run_sat {P : PathSpec} {c L : SlabCircuit} (hc : pathCircuit? P = some c)
-    (hs : P.Simple = true) (hL : IsLane c L) (hok : laneOk L P.atoms.length = true) (ρ : Env)
+    (hL : IsLane c L) (hok : laneOk L P.atoms.length = true) (ρ : Env)
     (hver : ρ.ver = P.ver) (hconds : ∀ cd ∈ P.conds, cd.holds ρ) (w0 : Nat → BitVec 64)
     (hw0 : ∀ k, k < P.atoms.length →
       w0 (L.pubIoWords.getD k 0) = ((P.atoms.getD k (.k 0)).eval ρ).toBitVec) :
     L.Sat (pathPub P ρ ++ [1#64])
       ((Dsig.Compiler.SlabCall.Circuit.mk L []).run (fun _ => none) (laneDefs L P.atoms.length) w0) := by
   simp only [laneOk, Bool.and_eq_true] at hok
-  obtain ⟨w, hsat, hsc, _⟩ := pathCircuit_complete hc hs ρ hver hconds
+  obtain ⟨w, hsat, hsc, _⟩ := pathCircuit_complete hc ρ hver hconds
   obtain ⟨w', hL'⟩ := hL.complete hsc hsat
   have hfn : Dsig.Compiler.SlabCall.FnOk (Dsig.Compiler.SlabCall.Circuit.mk L []) (fun _ => none) :=
     fun _ _ _ _ h => by cases h
@@ -247,9 +248,13 @@ theorem checkedLane_run {elf : ByteArray} (c : CheckedCertificate elf)
 
 /-! ## What `solana-lift-path` writes -/
 
+/-- The words of `c`'s multiplication rows: elimination keeps them, so each multiplication row of
+the eliminated lane is on four bare words, as a lane's multiplier (`IntMulCo::strided`) reads them. -/
+def mulKeep (c : SlabCircuit) : List Nat := c.mulRows.flatMap mulWords
+
 /-- The eliminated lane of `c`, when elimination succeeds and leaves no calls. -/
 def laneElim (c : SlabCircuit) : Option (SlabCircuit × Array Nat) :=
-  match Dsig.Compiler.SlabLinElim.elimCompact [] ⟨withOne c, []⟩ with
+  match Dsig.Compiler.SlabLinElim.elimCompact (mulKeep c) ⟨withOne c, []⟩ with
   | some (⟨L, []⟩, kept) => some (L, kept)
   | _ => none
 

@@ -18,7 +18,7 @@ the lowering accepts it (`PathSpec.Ok`) and its cost (`PathSpec.cost`: committed
 words, AND rows, multiplication rows).
 
 It then evaluates what `lane_run_sat` and `checkedLane_run`
-(`SolanaLift.Path.CheckedLane`) take as computations: `PathSpec.Simple`, and for
+(`SolanaLift.Path.CheckedLane`) take as computations: for
 both lanes (`withOne` of the circuit, and its linear witness elimination,
 `laneElim`) `laneOk`. It runs each lane's definitions on a chain of sixteen
 TransferChecked lanes (lane `u` moves `1 + u % 8` from the source balance to the
@@ -75,6 +75,8 @@ def runLane (L : Dsig.Compiler.SlabCircuit.SlabCircuit) (xs : List UInt64) : Arr
       | .row dst r => a.set! dst (Dsig.Compiler.SlabCall.rowVal dst r w)
       | .carry dst x y cin _ =>
         a.set! dst (Dsig.Compiler.SlabCall.carryWord (x.eval w) (y.eval w) ((cin.eval w).getLsbD 0))
+      | .mul lo hi r =>
+        (a.set! lo (Dsig.Compiler.SlabCall.mulLo r w)).set! hi (Dsig.Compiler.SlabCall.mulHi r w)
       | .call .. => a) init
 
 def rowHolds (w : Nat → BitVec 64) (r : Dsig.Compiler.SlabCircuit.SlabAndRow) : Bool :=
@@ -159,9 +161,6 @@ def main (args : List String) : IO UInt32 := do
     | none => IO.println "the lowering built no circuit"; return 1
     | some circ =>
       IO.println s!"circuit: {circ.numWords} words, {circ.pubIoWords.length} public, {circ.andRows.length} AND rows, {circ.mulRows.length} multiplication rows (hand-written CheckedRows: 180 words, 131 rows)"
-      IO.println s!"Simple {P.Simple}"
-      unless P.Simple do
-        IO.println "the path has an expression or condition outside PathSpec.Simple"; return 1
       let A := P.atoms.length
       let plain := withOne circ
       let some (elim, _) := laneElim circ
