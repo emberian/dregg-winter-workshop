@@ -815,14 +815,17 @@ variable {A : Type}
 
     * `base`: an accepted leaf states a start `s` the registration admits,
       its state is `s`, its digest the leaf digest `L s`, its size zero and
-      its carry neutral. A theorem for the registered Base key:
-      `CycleBase.base_field` proves this field for the experiment whose
-      Base shells are the tables on which the Base key's two Lean pieces
-      hold (`Work.Base.template`, `Leaf.template`), at the start predicate
-      and leaf digest that template publishes. Left to the cryptographic
-      assumptions: that an accepted Base receipt has such a table
-      (knowledge soundness of the Slab proof under the Base key, and
-      Fiat–Shamir for its transcript).
+      its carry neutral. A theorem for the registered Base key at
+      `L := CycleWork.leafDigest perm`: `CycleBase.base_field` proves this
+      field for the experiment whose Base shells are the tables on which
+      the Base key's two Lean pieces hold (`Work.Base.template`,
+      `Leaf.template`), for any start predicate that admits what the key's
+      rows allow; `base_stated`, `base_constant` and `base_checkpoint` are
+      its instances for the three starts `work::Start` registers. Left to
+      the cryptographic assumptions: that an accepted Base receipt has such
+      a table (knowledge soundness of the Slab proof under the Base key,
+      and Fiat–Shamir for its transcript), and that the key's Keccak
+      coprocessor computes `perm`.
     * `step`: an accepted Step shell exposes a child statement `g` of some
       kind `κ`, the child's key digest selected by `κ`, the line-fold
       equations of `Link`, size `old + 1`, the registered relation `R` from
