@@ -95,7 +95,7 @@ def endpoints (t : F) (plain masks : Vec 3) : Vec 3 :=
 def recover (t : F) (plain target : Vec 3) : Vec 3 :=
   fun j => mul (inverse (factor t)) (add (plain j) (target j))
 
-variable {t : F} (h₀ : t ≠ zero) (h₁ : t ≠ one)
+variable {t : F} (h₀ : t ≠ zero) (h₁ : t ≠ one) {k : Nat}
 include h₀ h₁ in
 theorem recover_endpoints (plain masks : Vec 3) :
     recover t plain (endpoints t plain masks) = masks := by
@@ -112,25 +112,26 @@ theorem endpoints_recover (plain target : Vec 3) :
   funext j
   rw [endpoints, recover, ← mul_assoc, inv, one_mul, ← add_assoc, two, zero_add]
 
-/-- At a fixed challenge tape, the unblinded 5 + 21*3 coefficients
-may depend arbitrarily on the three endpoint masks. -/
-def gate (h₀ : t ≠ zero) (h₁ : t ≠ one) (plain : Vec 3) (messages : Vec 3 → Vec 68) :
-    Gate (192*3) (192*68) where
+/-- At a fixed challenge tape, the `k` unblinded coefficients (S03:
+5 + 21*3 = 68 over 22 gate variables; ExitP: 5 + 19*3 = 62 over 20) may
+depend arbitrarily on the three endpoint masks. -/
+def gate (h₀ : t ≠ zero) (h₁ : t ≠ one) (plain : Vec 3) (messages : Vec 3 → Vec k) :
+    Gate (192*3) (192*k) where
   forward w := pack (endpoints t plain (unpack w))
   back w := pack (recover t plain (unpack w))
   left w := by rw [unpack_pack, recover_endpoints h₀ h₁, pack_unpack]
   right w := by rw [unpack_pack, endpoints_recover h₀ h₁, pack_unpack]
   shift w := pack (messages (unpack w))
 
-variable (plain : Vec 3) (messages : Vec 3 → Vec 68)
+variable (plain : Vec 3) (messages : Vec 3 → Vec k)
 
-theorem gate_send (mu : Vec 3) (masks : Vec 68) :
+theorem gate_send (mu : Vec 3) (masks : Vec k) :
     (gate h₀ h₁ plain messages).send (pack mu, pack masks) =
       (pack (endpoints t plain mu), pack (fun i => add (messages mu i) (masks i))) := by
   simp only [Gate.send, gate, unpack_pack, pack_add]
   rw [BitVec.xor_comm]
 
-theorem match_gates (target : Vec 3) (msg : Vec 68) :
+theorem match_gates (target : Vec 3) (msg : Vec k) :
     let mu := recover t plain target
     (gate h₀ h₁ plain messages).send
       (pack mu, pack (fun i => add (messages mu i) (msg i))) = (pack target, pack msg) := by
@@ -166,9 +167,9 @@ theorem gate_actual (P : Program F) (z : Nat → F) (ts : List F) :
 /-- The endpoint permutation and coefficient translations are discharged.
 The separate linear opening and free wiring conditions still belong to Maps. -/
 theorem exact_view {b v h q : Nat} (d : Maps b v h q)
-    (offset : Fields (192*3) (192*68) → BitVec v)
-    {O : Type} (observe : View (192*3) (192*68) h q → O)
-    (coins : List (Coins (192*3) (192*68) b v q)) (distinct : coins.Nodup)
+    (offset : Fields (192*3) (192*k) → BitVec v)
+    {O : Type} (observe : View (192*3) (192*k) h q → O)
+    (coins : List (Coins (192*3) (192*k) b v q)) (distinct : coins.Nodup)
     (full : ∀ r, r ∈ coins) :
     List.Perm (coins.map (observe ∘ real (gate h₀ h₁ plain messages) d offset))
       (coins.map (observe ∘ sim d)) :=
@@ -187,7 +188,7 @@ theorem dense_endpoints (rows : Fin 3 → Nat → F) (mu : Vec 3) (front rest : 
 
 /-- The gate projection is uniform even before specifying any opening
 or wiring maps. This statement includes both the messages and endpoints. -/
-theorem gate_uniform (coins : List (Fields (192*3) (192*68))) (distinct : coins.Nodup)
+theorem gate_uniform (coins : List (Fields (192*3) (192*k))) (distinct : coins.Nodup)
     (full : ∀ r, r ∈ coins) :
     List.Perm (coins.map (gate h₀ h₁ plain messages).send) coins := by
   let a := gate h₀ h₁ plain messages
@@ -233,8 +234,8 @@ theorem uniforms_full {m n : Nat} (r : Fields m n) : r ∈ uniforms m n := by
   rw [BitVec.extractLsb'_append_eq_right, BitVec.extractLsb'_append_eq_left]
 
 theorem s03_uniform :
-    List.Perm ((uniforms (192*3) (192*68)).map (gate h₀ h₁ plain messages).send)
-      (uniforms (192*3) (192*68)) :=
+    List.Perm ((uniforms (192*3) (192*k)).map (gate h₀ h₁ plain messages).send)
+      (uniforms (192*3) (192*k)) :=
   gate_uniform h₀ h₁ plain messages _ (uniforms_distinct _ _) uniforms_full
 
 end Dreggference.Evm.P3GatePrivacy

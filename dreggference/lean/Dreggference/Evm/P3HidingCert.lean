@@ -247,11 +247,11 @@ theorem sum_bits (a : GF2_64) :
 
 /-- The committed bits of a table of cells: cell `(p, l)` is the word at high
 position `p` and low lane `l`. -/
-def ofCells (T : Nat → Nat → GF2_64) : BitVec tableBits :=
-  ofPred tableBits fun j => (T (highOf j) (laneOf j)).val.testBit (bitOf j)
+def ofCells (T : Nat → Nat → GF2_64) : BitVec s03.bits :=
+  ofPred s03.bits fun j => (T (highOf s03 j) (laneOf s03 j)).val.testBit (bitOf j)
 
-theorem ofCells_bit (T : Nat → Nat → GF2_64) {j : Nat} (hj : j < tableBits) :
-    (ofCells T).getLsbD j = (T (highOf j) (laneOf j)).val.testBit (bitOf j) := by
+theorem ofCells_bit (T : Nat → Nat → GF2_64) {j : Nat} (hj : j < s03.bits) :
+    (ofCells T).getLsbD j = (T (highOf s03 j) (laneOf s03 j)).val.testBit (bitOf j) := by
   rw [ofCells, ofPred_bit, decide_eq_true hj, Bool.true_and]
 
 theorem ofCells_add (T T' : Nat → Nat → GF2_64) :
@@ -262,10 +262,10 @@ theorem ofCells_add (T T' : Nat → Nat → GF2_64) :
     Nat.testBit_xor]
 
 private theorem index (s b l g : Nat) (hs : s < 2) (hb : b < 64) (hl : l < 256) (_hg : g < 256) :
-    highOf (s + 2 * (b + 64 * (l + 256 * g))) = g + 256 * s ∧
-    laneOf (s + 2 * (b + 64 * (l + 256 * g))) = l ∧
+    highOf s03 (s + 2 * (b + 64 * (l + 256 * g))) = g + 256 * s ∧
+    laneOf s03 (s + 2 * (b + 64 * (l + 256 * g))) = l ∧
     bitOf (s + 2 * (b + 64 * (l + 256 * g))) = b := by
-  unfold highOf laneOf bitOf wordOf shareOf
+  simp only [highOf_s03, laneOf_s03, bitOf, wordOf, shareOf]
   omega
 
 /-- The committed bits in cell order: share, then the high block `g`, the
@@ -287,7 +287,7 @@ theorem sum_cells {R : Type} [LawfulCommRing R] (f : Nat → R) :
 /-- **A reading of the cells.** A reading whose weight on bit `b` of cell
 `(p, l)` is `M p l · kOf b` reads `Σ_p Σ_l M p l · T p l`. -/
 theorem reading_cells (M : Nat → Nat → F) (T : Nat → Nat → GF2_64) :
-    reading (fun j => mul (M (highOf j) (laneOf j)) (kOf (bitOf j))) (ofCells T) =
+    reading (fun j => mul (M (highOf s03 j) (laneOf s03 j)) (kOf (bitOf j))) (ofCells T) =
       sumTo (fun p => sumTo (fun l => mul (M p l) (kEmb (T p l))) 256) 512 := by
   let G : Nat → Nat → Nat → F := fun p l b =>
     mul (M p l) (mul (kOf b) (bitF ((T p l).val.testBit b)))
@@ -296,14 +296,14 @@ theorem reading_cells (M : Nat → Nat → F) (T : Nat → Nat → GF2_64) :
     simp only [G]
     rw [sumTo_mul_left, sum_bits]
   unfold reading
-  have bits : ∀ j, j < 2 ^ 23 → mul (mul (M (highOf j) (laneOf j)) (kOf (bitOf j)))
-      (bitF ((ofCells T).getLsbD j)) = G (highOf j) (laneOf j) (bitOf j) := by
+  have bits : ∀ j, j < 2 ^ 23 → mul (mul (M (highOf s03 j) (laneOf s03 j)) (kOf (bitOf j)))
+      (bitF ((ofCells T).getLsbD j)) = G (highOf s03 j) (laneOf s03 j) (bitOf j) := by
     intro j hj
     rw [ofCells_bit _ hj, LawfulCommRing.mul_assoc]
   refine (sumTo_congr (2 ^ 23) bits).trans ?_
   have part : ∀ s, s < 2 →
       sumTo (fun g => sumTo (fun l => sumTo (fun b =>
-        G (highOf (s + 2 * (b + 64 * (l + 256 * g)))) (laneOf (s + 2 * (b + 64 * (l + 256 * g))))
+        G (highOf s03 (s + 2 * (b + 64 * (l + 256 * g)))) (laneOf s03 (s + 2 * (b + 64 * (l + 256 * g))))
           (bitOf (s + 2 * (b + 64 * (l + 256 * g))))) 64) 256) 256 =
       sumTo (fun g => sumTo (fun l => mul (M (g + 256 * s) l) (kEmb (T (g + 256 * s) l))) 256) 256 := by
     intro s hs
@@ -338,8 +338,8 @@ theorem measure_zero {N n : Nat} (cs : Fin n → Nat → F) (x : BitVec N)
   exact pack_zero
 
 theorem foldCoef_cells (eqLow : Nat → F) (p : Nat) :
-    foldCoef eqLow p = fun j =>
-      mul (if highOf j = p then eqLow (laneOf j) else zero) (kOf (bitOf j)) := by
+    foldCoef s03 eqLow p = fun j =>
+      mul (if highOf s03 j = p then eqLow (laneOf s03 j) else zero) (kOf (bitOf j)) := by
   funext j
   unfold foldCoef
   split
@@ -347,8 +347,8 @@ theorem foldCoef_cells (eqLow : Nat → F) (p : Nat) :
   · exact (LawfulCommRing.zero_mul _).symm
 
 theorem rowCoef_cells (r : Nat → F) (l : Nat) :
-    rowCoef r l = fun j =>
-      mul (if laneOf j = l then r (highOf j) else zero) (kOf (bitOf j)) := by
+    rowCoef s03 r l = fun j =>
+      mul (if laneOf s03 j = l then r (highOf s03 j) else zero) (kOf (bitOf j)) := by
   funext j
   unfold rowCoef
   split
@@ -365,12 +365,12 @@ private theorem getD_cases {α : Type} (l : List α) (i : Nat) (d : α) : l.getD
 kernel of every high row and its low factor in the kernel of the fold. -/
 theorem opening_tensor (vHigh : List F) (ood : List (F × Nat)) (selected : List Nat) (low : List F)
     (D E : Nat → GF2_64)
-    (rows : ∀ r ∈ highRows vHigh ood selected, sumTo (fun p => mul (r p) (kEmb (D p))) 512 = zero)
+    (rows : ∀ r ∈ highRows s03 vHigh ood selected, sumTo (fun p => mul (r p) (kEmb (D p))) 512 = zero)
     (fold : sumTo (fun l => mul (tab low l) (kEmb (E l))) 256 = zero) :
-    openingH vHigh ood selected low (ofCells (tensor D E)) = 0 := by
+    openingH s03 vHigh ood selected low (ofCells (tensor D E)) = 0 := by
   apply measure_zero
   intro k
-  unfold openingCoefs
+  rw [openingCoefs_s03]
   split
   · rw [foldCoef_cells, reading_cells (fun p' l' => if p' = k.val then tab low l' else zero)]
     apply sumTo_eq_zero
@@ -385,10 +385,10 @@ theorem opening_tensor (vHigh : List F) (ood : List (F × Nat)) (selected : List
       intro l _
       rw [ite_eq_right e, LawfulCommRing.zero_mul]
   · rw [rowCoef_cells, reading_cells (fun p' l' => if l' = (k.val - 512) % 256 then
-      (highRows vHigh ood selected).getD ((k.val - 512) / 256) (fun _ => zero) p' else zero)]
-    generalize hr : (highRows vHigh ood selected).getD ((k.val - 512) / 256) (fun _ => zero) = r
+      (highRows s03 vHigh ood selected).getD ((k.val - 512) / 256) (fun _ => zero) p' else zero)]
+    generalize hr : (highRows s03 vHigh ood selected).getD ((k.val - 512) / 256) (fun _ => zero) = r
     have kill : sumTo (fun p => mul (r p) (kEmb (D p))) 512 = zero := by
-      rcases getD_cases (highRows vHigh ood selected) ((k.val - 512) / 256) (fun _ => zero) with h | h
+      rcases getD_cases (highRows s03 vHigh ood selected) ((k.val - 512) / 256) (fun _ => zero) with h | h
       · rw [hr] at h
         exact rows r h
       · rw [hr] at h
@@ -423,12 +423,12 @@ def selectRowK (i p : Nat) : GF2_64 :=
   ((List.range 9).filter fun k => p.testBit k).foldl
     (fun m k => mul m (subspace (domainPoint i) k)) one
 
-/-- The high rows of `highRows` with their values in `K`. -/
+/-- The high rows of `highRows s03` with their values in `K`. -/
 def highRowsK (vHigh : List F) (ood : List (F × Nat)) (selected : List Nat) : List (Nat → GF2_64) :=
   switchRowsK vHigh ++ oodRowsK ood ++ selected.map selectRowK
 
 theorem highRows_eq (vHigh : List F) (ood : List (F × Nat)) (selected : List Nat) :
-    highRows vHigh ood selected = (highRowsK vHigh ood selected).map fun r p => kEmb (r p) := by
+    highRows s03 vHigh ood selected = (highRowsK vHigh ood selected).map fun r p => kEmb (r p) := by
   simp only [highRows, highRowsK, List.map_append, switchRows, switchRowsK, oodRows, oodRowsK,
     List.map_map, List.map_flatMap]
   congr 2
@@ -440,7 +440,7 @@ theorem highRows_eq (vHigh : List F) (ood : List (F × Nat)) (selected : List Na
 /-- A vector `D` is in the kernel of the high rows, read in `K`. -/
 theorem rows_kill (vHigh : List F) (ood : List (F × Nat)) (selected : List Nat) (D : Nat → GF2_64)
     (h : ∀ r ∈ highRowsK vHigh ood selected, sumTo (fun p => mul (r p) (D p)) 512 = zero) :
-    ∀ r ∈ highRows vHigh ood selected, sumTo (fun p => mul (r p) (kEmb (D p))) 512 = zero := by
+    ∀ r ∈ highRows s03 vHigh ood selected, sumTo (fun p => mul (r p) (kEmb (D p))) 512 = zero := by
   intro r hr
   rw [highRows_eq, List.mem_map] at hr
   obtain ⟨r', hr', rfl⟩ := hr
@@ -456,33 +456,33 @@ theorem fold_kill (low : List F) (E : Nat → GF2_64)
   rw [co_sum, sumTo_congr 256 (fun l _ => co_mulk _ _ c)]
   exact h c hc
 
-/-! ## The image of `embed` -/
+/-! ## The image of `embed s03` -/
 
 /-- Coins for a table of committed bits: the second share's bits as the odd
 coins, the sum of both shares as the even coins. -/
-def pre (x : BitVec tableBits) : BitVec tableBits :=
-  ofPred tableBits fun j => if j % 2 = 1 then x.getLsbD j else x.getLsbD j ^^ x.getLsbD (j + 1)
+def pre (x : BitVec s03.bits) : BitVec s03.bits :=
+  ofPred s03.bits fun j => if j % 2 = 1 then x.getLsbD j else x.getLsbD j ^^ x.getLsbD (j + 1)
 
 /-- Both shares of a table of cells agree at every word `free` does not mark. -/
 def Sym (free : Nat → Bool) (T : Nat → Nat → GF2_64) : Prop :=
   ∀ g l, g < 256 → l < 256 → free (256 * g + l) = false → T g l = T (g + 256) l
 
-private theorem pair_index (j : Nat) (hj : j < tableBits) (even : j % 2 = 0) :
-    highOf j < 256 ∧ laneOf j < 256 ∧ highOf (j + 1) = highOf j + 256 ∧
-      laneOf (j + 1) = laneOf j ∧ bitOf (j + 1) = bitOf j ∧ wordOf j = 256 * highOf j + laneOf j := by
-  unfold highOf laneOf bitOf wordOf shareOf
-  simp only [tableBits] at hj
+private theorem pair_index (j : Nat) (hj : j < s03.bits) (even : j % 2 = 0) :
+    highOf s03 j < 256 ∧ laneOf s03 j < 256 ∧ highOf s03 (j + 1) = highOf s03 j + 256 ∧
+      laneOf s03 (j + 1) = laneOf s03 j ∧ bitOf (j + 1) = bitOf j ∧ wordOf j = 256 * highOf s03 j + laneOf s03 j := by
+  simp only [highOf_s03, laneOf_s03, bitOf, wordOf, shareOf]
+  simp only [s03_bits] at hj
   omega
 
-/-- **`embed` reaches every table whose shares agree off the spare words.** -/
+/-- **`embed s03` reaches every table whose shares agree off the spare words.** -/
 theorem embed_pre (free : Nat → Bool) (T : Nat → Nat → GF2_64) (h : Sym free T) :
-    embed free (pre (ofCells T)) = ofCells T := by
+    embed s03 free (pre (ofCells T)) = ofCells T := by
   apply BitVec.eq_of_getLsbD_eq
   intro j hj
-  rw [embed_bit free _ j hj]
+  rw [embed_bit s03 free _ j hj]
   split
   · rename_i even
-    have h1 : j + 1 < tableBits := by simp only [tableBits] at hj ⊢; omega
+    have h1 : j + 1 < s03.bits := by simp only [s03_bits] at hj ⊢; omega
     have odd : (j + 1) % 2 = 1 := by omega
     rw [pre, ofPred_bit, ofPred_bit, decide_eq_true hj, decide_eq_true h1, Bool.true_and,
       Bool.true_and, ite_eq_left odd, ite_eq_right (by omega)]
@@ -526,24 +526,25 @@ private theorem unit_bit {n : Nat} (i : Fin n) (j : Nat) (hj : j < n) :
 
 /-- **Committed bit `i` is one cell**: the word `X^b` at its high position and
 lane. -/
-theorem unit_cells (i : Fin tableBits) :
+theorem unit_cells (i : Fin s03.bits) :
     RankColumns.unit i =
-      ofCells (tensor (ind (highOf i.val)) (lane (laneOf i.val) (GF2_64.ofNat (2 ^ bitOf i.val)))) := by
+      ofCells (tensor (ind (highOf s03 i.val)) (lane (laneOf s03 i.val) (GF2_64.ofNat (2 ^ bitOf i.val)))) := by
   apply BitVec.eq_of_getLsbD_eq
   intro j hj
   have hi := i.isLt
-  simp only [tableBits] at hj hi
+  have hj23 : j < 2 ^ 23 := hj
+  have hi23 : i.val < 2 ^ 23 := hi
   rw [unit_bit _ _ hj, ofCells_bit _ hj, tensor, ind, lane]
   have hb : bitOf i.val < 64 := by unfold bitOf; omega
-  by_cases h1 : highOf j = highOf i.val
-  · by_cases h2 : laneOf j = laneOf i.val
+  by_cases h1 : highOf s03 j = highOf s03 i.val
+  · by_cases h2 : laneOf s03 j = laneOf s03 i.val
     · rw [ite_eq_left h1, ite_eq_left h2, LawfulCommRing.one_mul]
       show decide (j = i.val) = (2 ^ bitOf i.val % 2 ^ 64).testBit (bitOf j)
       rw [Nat.mod_eq_of_lt (Nat.pow_lt_pow_right (by decide) hb), Nat.testBit_two_pow]
       apply Bool.eq_iff_iff.mpr
       simp only [decide_eq_true_eq]
       clear hb
-      simp only [highOf, laneOf, bitOf, wordOf, shareOf] at h1 h2 ⊢
+      simp only [highOf_s03, laneOf_s03, bitOf, wordOf, shareOf] at h1 h2 ⊢
       constructor
       · intro e
         rw [e]
@@ -602,14 +603,14 @@ def lowFix (low : List F) (g l : Nat) (a : GF2_64) (l' : Nat) : GF2_64 :=
 `a = X^b`: `high p ⊗ (a e_l + E) + e_p ⊗ E` with `E` the low correction. Its
 difference from the unit is `(high p + e_p) ⊗ (a e_l + E)`. -/
 def repT (low : List F) (i : Nat) : Nat → Nat → GF2_64 := fun p' l' =>
-  add (tensor (c.high (highOf i))
-      (fun l' => add (lane (laneOf i) (GF2_64.ofNat (2 ^ bitOf i)) l')
-        (c.lowFix low (highOf i % 256) (laneOf i) (GF2_64.ofNat (2 ^ bitOf i)) l')) p' l')
-    (tensor (ind (highOf i)) (c.lowFix low (highOf i % 256) (laneOf i)
+  add (tensor (c.high (highOf s03 i))
+      (fun l' => add (lane (laneOf s03 i) (GF2_64.ofNat (2 ^ bitOf i)) l')
+        (c.lowFix low (highOf s03 i % 256) (laneOf s03 i) (GF2_64.ofNat (2 ^ bitOf i)) l')) p' l')
+    (tensor (ind (highOf s03 i)) (c.lowFix low (highOf s03 i % 256) (laneOf s03 i)
       (GF2_64.ofNat (2 ^ bitOf i))) p' l')
 
 /-- The certificate as columns of `P3Privacy.RankColumns`. -/
-def columns (low : List F) : RankColumns tableBits tableBits (192 * 43) (64 * c.pairs.length) where
+def columns (low : List F) : RankColumns s03.bits s03.bits (192 * 43) (64 * c.pairs.length) where
   repair i := pre (ofCells (c.repT low i.val))
   generator i := pre (ofCells (c.genT i.val))
   solve j := ofPred _ (c.solve j.val)
@@ -632,7 +633,7 @@ namespace Cert
 variable (c : Cert)
 
 /-- Every generator pair is quiet for the opening and lies in the image of
-`embed`. -/
+`embed s03`. -/
 def quietOK (free : Nat → Bool) (rows : List (Nat → GF2_64)) (low : List F) : Bool :=
   c.pairs.all fun d => killsRows rows d.1 && killsFold low d.2 && symOK free d.1 d.2
 
@@ -649,10 +650,10 @@ def lowOK (free : Nat → Bool) (low : List F) : Bool :=
       (List.range 256).all fun l => c.low g c' l == zero || free (256 * g + l)
 
 /-- The wiring fields of the generators reach every wire bit through `solve`. -/
-def wiresOK (free : Nat → Bool) (W : BitVec tableBits → BitVec (192 * 43)) : Bool :=
+def wiresOK (free : Nat → Bool) (W : BitVec s03.bits → BitVec (192 * 43)) : Bool :=
   (List.range (192 * 43)).all fun j =>
     if h : j < 192 * 43 then
-      RankColumns.mix (fun i : Fin (64 * c.pairs.length) => W (embed free (pre (ofCells (c.genT i.val)))))
+      RankColumns.mix (fun i : Fin (64 * c.pairs.length) => W (embed s03 free (pre (ofCells (c.genT i.val)))))
         (ofPred _ (c.solve j)) == RankColumns.unit (⟨j, h⟩ : Fin (192 * 43))
     else true
 
@@ -731,11 +732,11 @@ theorem Cert.pair_ok (c : Cert) {free : Nat → Bool} {rows : List (Nat → GF2_
     · exact sumTo_eq_zero 256 fun _ _ => LawfulCommRing.mul_zero _
 
 /-- **Every generator is quiet**: the opening reads nothing of it, and
-`embed` reaches it. -/
+`embed s03` reaches it. -/
 theorem Cert.gen_quiet (c : Cert) (free : Nat → Bool) (vHigh : List F) (ood : List (F × Nat))
     (selected : List Nat) (low : List F)
     (ok : c.quietOK free (highRowsK vHigh ood selected) low = true) (i : Nat) :
-    openingH vHigh ood selected low (embed free (pre (ofCells (c.genT i)))) = 0 := by
+    openingH s03 vHigh ood selected low (embed s03 free (pre (ofCells (c.genT i)))) = 0 := by
   have d := c.pair_ok ok (i / 64)
   have sym : Sym free (c.genT i) := by
     apply sym_tensor
@@ -754,21 +755,21 @@ theorem Cert.gen_quiet (c : Cert) (free : Nat → Bool) (vHigh : List F) (ood : 
     rw [sumTo_congr 512 (fun p _ => scale p), sumTo_mul_left, d.rows r hr, LawfulCommRing.mul_zero]
   · exact fold_kill low _ d.fold
 
-/-- **Every committed bit is repaired**: its repair is reached by `embed` and
+/-- **Every committed bit is repaired**: its repair is reached by `embed s03` and
 the opening reads it as it reads the unit bit. -/
 theorem Cert.repair_covers (c : Cert) (free : Nat → Bool) (vHigh : List F) (ood : List (F × Nat))
     (selected : List Nat) (low : List F)
     (hi : c.highOK free (highRowsK vHigh ood selected) = true) (lo : c.lowOK free low = true)
-    (i : Fin tableBits) :
-    openingH vHigh ood selected low (embed free (pre (ofCells (c.repT low i.val)))) =
-      openingH vHigh ood selected low (RankColumns.unit i) := by
+    (i : Fin s03.bits) :
+    openingH s03 vHigh ood selected low (embed s03 free (pre (ofCells (c.repT low i.val)))) =
+      openingH s03 vHigh ood selected low (RankColumns.unit i) := by
   have hi' := i.isLt
-  simp only [tableBits] at hi'
-  generalize hp : highOf i.val = p
-  generalize hl : laneOf i.val = l
+  simp only [s03_bits] at hi'
+  generalize hp : highOf s03 i.val = p
+  generalize hl : laneOf s03 i.val = l
   generalize ha : GF2_64.ofNat (2 ^ bitOf i.val) = a
-  have p512 : p < 512 := by rw [← hp]; unfold highOf wordOf shareOf; omega
-  have l256 : l < 256 := by rw [← hl]; unfold laneOf wordOf; omega
+  have p512 : p < 512 := by rw [← hp]; simp only [highOf_s03, wordOf, shareOf]; omega
+  have l256 : l < 256 := by rw [← hl]; simp only [laneOf_s03, wordOf]; omega
   have g256 : p % 256 < 256 := Nat.mod_lt _ (by decide)
   have hD := all_range hi p512
   simp only [Bool.and_eq_true] at hD
@@ -819,7 +820,7 @@ theorem Cert.repair_covers (c : Cert) (free : Nat → Bool) (vHigh : List F) (oo
     funext p' l'
     simp only [tensor, X]
     field_alg
-  have zero : openingH vHigh ood selected low
+  have zero : openingH s03 vHigh ood selected low
       (ofCells (fun p' l' => add (c.repT low i.val p' l') (tensor (ind p) (lane l a) p' l'))) = 0 := by
     rw [diff]
     apply opening_tensor
@@ -864,7 +865,7 @@ theorem Cert.repair_covers (c : Cert) (free : Nat → Bool) (vHigh : List F) (oo
 theorem check_of_accepts (c : Cert) (free : Nat → Bool) (basis : Nat → F) (pub : List (BitVec 64))
     (u : List F) (g e : F) (v : List F) (ood : List (F × Nat)) (selected : List Nat) (low : List F)
     (ok : c.accepts free basis pub u g e v ood selected low = true) :
-    (c.columns low).check (embed free) (s03H v ood selected low) (s03W basis pub u g e v) = true := by
+    (c.columns low).check (embed s03 free) (s03H v ood selected low) (s03W basis pub u g e v) = true := by
   simp only [Cert.accepts, Bool.and_eq_true] at ok
   obtain ⟨⟨⟨q, h⟩, l⟩, w⟩ := ok
   apply check_intro
@@ -886,15 +887,15 @@ theorem s03_hiding_accepted (c : Cert) (free : Nat → Bool) (basis : Nat → F)
     (selected : List Nat) (low : List F)
     (ok : c.accepts free basis pub u g e v ood selected low = true)
     {t : F} (h₀ : t ≠ zero) (h₁ : t ≠ one) (plain : Vec 3) (messages : Vec 3 → Vec 68)
-    (offset : Fields (192*3) (192*68) → BitVec tableBits)
+    (offset : Fields (192*3) (192*68) → BitVec s03.bits)
     {O : Type} (observe : View (192*3) (192*68)
-      (192 * (512 + (highRows ((v.drop 15) ++ [v.headD zero]) ood selected).length * 256))
+      (192 * (512 + (highRows s03 ((v.drop 15) ++ [v.headD zero]) ood selected).length * 256))
       (192 * 43) → O)
-    (coins : List (Coins (192*3) (192*68) tableBits tableBits (192 * 43)))
+    (coins : List (Coins (192*3) (192*68) s03.bits s03.bits (192 * 43)))
     (distinct : coins.Nodup) (full : ∀ c, c ∈ coins) :
     List.Perm
       (coins.map fun c =>
-        let z := offset c.1 ^^^ embed free c.2.1
+        let z := offset c.1 ^^^ embed s03 free c.2.1
         observe ((P3GatePrivacy.gate h₀ h₁ plain messages).send c.1,
           s03H v ood selected low z, s03W basis pub u g e v z))
       (coins.map fun c => observe (c.1, s03H v ood selected low c.2.2.1, c.2.2.2)) :=
@@ -911,15 +912,15 @@ theorem s03_hiding_spare (c : Cert) (basis : Nat → F) (pub : List (BitVec 64))
     (g e : F) (v : List F) (ood : List (F × Nat)) (selected : List Nat) (low : List F)
     (ok : c.accepts (s03Free pub) basis pub u g e v ood selected low = true)
     {t : F} (h₀ : t ≠ zero) (h₁ : t ≠ one) (plain : Vec 3) (messages : Vec 3 → Vec 68)
-    (offset : Fields (192*3) (192*68) → BitVec tableBits)
+    (offset : Fields (192*3) (192*68) → BitVec s03.bits)
     {O : Type} (observe : View (192*3) (192*68)
-      (192 * (512 + (highRows ((v.drop 15) ++ [v.headD zero]) ood selected).length * 256))
+      (192 * (512 + (highRows s03 ((v.drop 15) ++ [v.headD zero]) ood selected).length * 256))
       (192 * 43) → O)
-    (coins : List (Coins (192*3) (192*68) tableBits tableBits (192 * 43)))
+    (coins : List (Coins (192*3) (192*68) s03.bits s03.bits (192 * 43)))
     (distinct : coins.Nodup) (full : ∀ c, c ∈ coins) :
     List.Perm
       (coins.map fun c =>
-        let z := offset c.1 ^^^ embed (s03Free pub) c.2.1
+        let z := offset c.1 ^^^ embed s03 (s03Free pub) c.2.1
         observe ((P3GatePrivacy.gate h₀ h₁ plain messages).send c.1,
           s03H v ood selected low z, s03W basis pub u g e v z))
       (coins.map fun c => observe (c.1, s03H v ood selected low c.2.2.1, c.2.2.2)) :=
