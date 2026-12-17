@@ -1,5 +1,6 @@
 import Dsig.Verifier.WiringC
 import Dsig.Verifier.WiringSums
+import Dsig.Verifier.WiringSumsSplit
 
 /-! # The compiled wiring kernels against their sums
 
@@ -620,6 +621,17 @@ end run
 
 /-! ## `bitRun` -/
 
+/-- With `count ≤ 2 ^ K`, a full count run as zero and class `count = 2 ^ K`, the class of
+an instance `r < 2 ^ K` is the kernel's class exactly when `r < count`. -/
+theorem cmpAt_full (K count r : Nat) (hr : r < 2 ^ K) (hc : count ≤ 2 ^ K) :
+    cmpAt (if count = 2 ^ K then 0 else count) r K = decide (count = 2 ^ K) ↔ r < count := by
+  rw [cmpAt_eq_decide]
+  by_cases hf : count = 2 ^ K
+  · simp [hf, hr]
+  · have hlt : count < 2 ^ K := Nat.lt_of_le_of_ne hc hf
+    simp only [hf, ite_false, decide_false, Nat.mod_eq_of_lt hlt, Nat.mod_eq_of_lt hr,
+      decide_eq_false_iff_not, Nat.not_le]
+
 /-- With stride one from `lo < 2 ^ B`, the path sums after `B` bits of the instances below
 `width ≤ 2 ^ B` are the parts of the bit run in each block. -/
 theorem pathSum_bitRun (rb ρlo : List F) (B lo width : Nat) (hrb : rb.length = B)
@@ -635,14 +647,7 @@ theorem pathSum_bitRun (rb ρlo : List F) (B lo width : Nat) (hrb : rb.length = 
     rw [Nat.div_eq_of_lt hlo, Nat.div_eq_of_lt hr] at h
     simp only [Nat.add_zero, Nat.mul_one, Nat.zero_add] at h
     exact h.symm
-  have hcmp : cmpAt (if width = 2 ^ B then 0 else width) r B = decide (width = 2 ^ B) ↔
-      r < width := by
-    rw [cmpAt_eq_decide]
-    by_cases hf : width = 2 ^ B
-    · simp [hf, hr]
-    · have hlt : width < 2 ^ B := Nat.lt_of_le_of_ne hw hf
-      simp only [hf, ite_false, decide_false, Nat.mod_eq_of_lt hlt, Nat.mod_eq_of_lt hr,
-        decide_eq_false_iff_not, Nat.not_le]
+  have hcmp := cmpAt_full B width r hr hw
   have ht1 : rb.take B = rb := by rw [← hrb]; exact List.take_length
   have ht2 : ρlo.take B = ρlo := by rw [← hρ]; exact List.take_length
   simp only [affineRow]
@@ -702,5 +707,181 @@ theorem bitRun_cells (rbb wb B lo width : UInt64) (ht : t.length < 2 ^ 62) (hB :
   exact pathSum_bitRun _ _ _ _ _ (vec_length _ _ _) (vec_length _ _ _) hlo hw' _
 
 end kernels
+
+/-! ## `affine`, `strideSum`, `stridedSide` -/
+
+theorem vec_take (x : List F) (b n k : UInt64) (hk : k.toNat ≤ n.toNat) :
+    (vec x b n).take k.toNat = vec x b k := by
+  apply List.ext_getElem
+  · simp [vec_length, Nat.min_eq_left hk]
+  · intro i h1 h2
+    simp [vec]
+
+theorem vec_drop (x : List F) (b n k : UInt64) (hk : k.toNat ≤ n.toNat) :
+    (vec x b n).drop k.toNat = vec x (b + k) (n - k) := by
+  apply List.ext_getElem
+  · simp [vec_length, u_sub hk]
+  · intro i h1 h2
+    simp only [vec, List.getElem_drop, List.getElem_map, List.getElem_range]
+    rw [UInt64.ofNat_add, UInt64.ofNat_toNat, UInt64.add_assoc]
+
+theorem pathSum_take (z w : List F) (base cnt s k : Nat) :
+    pathSum z (w.take k) base cnt s k = pathSum z w base cnt s k := by
+  funext cmp c
+  simp [pathSum, affineRow, List.take_take]
+
+/-- The automaton's last row against the high coordinates of `ρ`: the strided sum. -/
+theorem affine_sum (z ρ : List F) (base s count : Nat) (hzρ : z.length ≤ ρ.length)
+    (hc : count ≤ 2 ^ z.length) :
+    sumTo (fun c => mul (pathSum z ρ base (if count = 2 ^ z.length then 0 else count) s z.length
+        (decide (count = 2 ^ z.length)) c) (eqVec (ρ.drop z.length) (base / 2 ^ z.length + c)))
+      (s + 2) = WiringSums.strideSum z ρ base s count := by
+  unfold pathSum WiringSums.strideSum
+  simp only [← sumTo_mul_right_local]
+  rw [sumTo_comm_local, ← sumTo_ite_lt _ count (2 ^ z.length) hc]
+  apply sumTo_congr
+  intro r hr
+  have hcr := carry_lt base s r z.length
+  rw [sumTo_unique _ _ _ hcr (fun i _ hi => by
+    simp only [affineRow]
+    rw [ite_f _ _ (fun h => hi h.1.symm), zero_mul])]
+  have hcmp := cmpAt_full z.length count r hr hc
+  by_cases hrc : r < count
+  · rw [affineRow, ite_t _ _ ⟨rfl, hcmp.2 hrc⟩, ite_t _ _ hrc,
+      affine_tail_identity [(one : F)] z ρ base s 0 r hr hzρ]
+    simp [one_mul]
+  · rw [affineRow, ite_f _ _ (fun h => hrc (hcmp.1 h.2)), zero_mul, ite_f _ _ hrc]
+
+theorem tzFrom_le (x k : UInt64) : (tzFrom x k).toNat ≤ 63 := by
+  fun_induction tzFrom x k with
+  | case1 k h hb =>
+    have := UInt64.lt_iff_toNat_lt.1 h; simp only [UInt64.reduceToNat] at this; omega
+  | case2 k h hb ih => exact ih
+  | case3 k h => decide
+
+/-- A position `base + k · stride` computed in `UInt64` wraps modulo `2 ^ 64`. -/
+theorem toNat_add_mul (base stride : UInt64) (k : Nat) (hk : k < 2 ^ 64) :
+    (base + UInt64.ofNat k * stride).toNat = (base.toNat + k * stride.toNat) % 2 ^ 64 := by
+  rw [UInt64.toNat_add, UInt64.toNat_mul, u_ofNat hk, Nat.add_mod_mod]
+
+section kernels2
+
+variable (env : Env F) (t : List F)
+
+/-- The compiled automaton sum is the strided sum with an odd part `s`. -/
+theorem affine_eq (zb K wb n base s count : UInt64) (ht : t.length < 2 ^ 62)
+    (hK : K.toNat < 64) (hKn : K.toNat ≤ n.toNat) (hc : count.toNat ≤ 2 ^ K.toNat)
+    (hb : base.toNat < 2 ^ 62) (hs : s.toNat < 2 ^ 32) :
+    ∃ tail : List F, affine (H := Model env) t zb K wb n base s count = t ++ tail ∧
+      tail.length = 2 * (s.toNat + 2) * (K.toNat + 1) + 1 ∧
+      top (H := Model env) (t ++ tail) =
+        WiringSums.strideSum (vec env.x zb K) (vec env.x wb n) base.toNat s.toNat count.toNat := by
+  have hL : (s + 2).toNat = s.toNat + 2 := u_add (by simp only [UInt64.reduceToNat]; omega)
+  have hfull : (count == pow2 K) = decide (count.toNat = 2 ^ K.toNat) := by
+    rw [Bool.beq_eq_decide_eq]
+    exact decide_eq_decide.2 (by rw [← UInt64.toNat_inj, pow2_toNat K hK])
+  have hprod : 2 * (s.toNat + 2) * (K.toNat + 1) ≤ 2 * (2 ^ 32 + 2) * 64 :=
+    Nat.mul_le_mul (Nat.mul_le_mul_left 2 (by omega)) (by omega)
+  have hprod' : 2 * (s.toNat + 2) * K.toNat ≤ 2 * (2 ^ 32 + 2) * 64 :=
+    Nat.mul_le_mul (Nat.mul_le_mul_left 2 (by omega)) (by omega)
+  have hsucc : 2 * (s.toNat + 2) * (K.toNat + 1) = 2 * (s.toNat + 2) * K.toNat + 2 * (s.toNat + 2) :=
+    Nat.mul_succ _ _
+  unfold affine
+  simp only []
+  obtain ⟨tail, h1, h2, h3⟩ := run_W (env := env) t zb wb K (s + 2) s base
+    (if (count == pow2 K) = true then 0 else count) (count == pow2 K) hK hL hs ht
+    (fun h => by simp only [h, ite_true])
+  rw [hL] at h2 h3
+  rw [h1]
+  refine ⟨tail ++ [_], by rw [push_def, List.append_assoc], by simp [h2], ?_⟩
+  rw [← List.append_assoc, top_append _ _ (by simp; omega), sum_eq, hL]
+  have hrow : (Ops.len (H := Model env) (t ++ tail) - 2 * (s + 2)).toNat =
+      t.length + 2 * (s.toNat + 2) * K.toNat := by
+    have h2L : (2 * (s + 2)).toNat = 2 * (s.toNat + 2) :=
+      by rw [u_mul (by simp only [UInt64.reduceToNat]; omega), hL]; rfl
+    rw [len_def, u_sub (by rw [h2L, u_ofNat (by simp; omega)]; simp; omega), h2L,
+      u_ofNat (by simp; omega)]
+    simp; omega
+  have hW : RowIs (t ++ tail) (Ops.len (H := Model env) (t ++ tail) - 2 * (s + 2)).toNat
+      (s + 2).toNat (pathSum (vec env.x zb K) (vec env.x wb K) base.toNat
+        (if (count == pow2 K) = true then 0 else count).toNat s.toNat K.toNat) := by
+    rw [hrow, hL]; exact h3
+  have hcnt : (if (count == pow2 K) = true then (0 : UInt64) else count).toNat =
+      if count.toNat = 2 ^ K.toNat then 0 else count.toNat := by
+    rw [hfull]; by_cases h : count.toNat = 2 ^ K.toNat <;> simp [h]
+  have hz : K.toNat = (vec env.x zb K).length := (vec_length _ _ _).symm
+  have key := affine_sum (vec env.x zb K) (vec env.x wb n) base.toNat s.toNat count.toNat
+    (by rw [vec_length, vec_length]; exact hKn) (by rw [vec_length]; exact hc)
+  rw [vec_length] at key
+  rw [← key]
+  apply sumTo_congr
+  intro c hc'
+  have hc64 : (UInt64.ofNat c).toNat = c := u_ofNat (by omega)
+  rw [mul_def, cell_W hW (by rw [hrow, hL]; simp; omega) _ _ (by rw [hc64, hL]; exact hc'), eq_def,
+    hc64, hcnt, hfull, ← vec_take env.x wb n K hKn, pathSum_take, ← vec_drop env.x wb n K hKn,
+    u_add (by rw [u_shr _ _ hK, hc64]; have := Nat.div_le_self base.toNat (2 ^ K.toNat); omega),
+    u_shr _ _ hK, hc64]
+
+/-- The compiled strided sum is the sum. -/
+theorem strideSum_eq (zb K wb n base stride count : UInt64) (ht : t.length < 2 ^ 62)
+    (hn : n.toNat ≤ 64) :
+    ∃ tail : List F,
+      strideSum (H := Model env) t zb K wb n base stride count = t ++ tail ∧ tail.length ≤ 2 ^ 41 ∧
+      top (H := Model env) (t ++ tail) =
+        WiringSums.strideSum (vec env.x zb K) (vec env.x wb n) base.toNat stride.toNat
+          count.toNat := by
+  have htz63 : (if (stride == 0) = true then (0 : UInt64) else tzOf stride).toNat ≤ 63 := by
+    split
+    · decide
+    · exact tzFrom_le _ _
+  unfold strideSum
+  simp only []
+  generalize (if (stride == 0) = true then (0 : UInt64) else tzOf stride) = tz at htz63 ⊢
+  have htz : tz.toNat < 64 := by omega
+  split
+  · rename_i h
+    simp only [Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at h
+    obtain ⟨⟨⟨⟨⟨⟨⟨⟨hK, -⟩, htzn⟩, hKn⟩, hsh⟩, hc⟩, hb⟩, hs⟩, -⟩ := h
+    have hK' : K.toNat < 64 := UInt64.lt_iff_toNat_lt.1 hK
+    have htzn' : tz.toNat ≤ n.toNat := UInt64.le_iff_toNat_le.1 htzn
+    have hKn' : K.toNat ≤ (n - tz).toNat := UInt64.le_iff_toNat_le.1 hKn
+    have hc' : count.toNat ≤ 2 ^ K.toNat := by
+      rw [← pow2_toNat K hK']; exact UInt64.le_iff_toNat_le.1 hc
+    have hb' : (base >>> tz).toNat < 2 ^ 62 := by
+      have := UInt64.lt_iff_toNat_lt.1 hb
+      rw [pow2_toNat 62 (by decide)] at this
+      rw [u_shr _ _ htz]; exact Nat.lt_of_le_of_lt (Nat.div_le_self _ _) this
+    have hs' : (stride >>> tz).toNat < 2 ^ 32 := by
+      have := UInt64.lt_iff_toNat_lt.1 hs
+      rwa [pow2_toNat 32 (by decide)] at this
+    have hdvd : 2 ^ tz.toNat ∣ stride.toNat := by
+      have h1 := congrArg UInt64.toNat hsh
+      rw [UInt64.toNat_shiftLeft, Nat.mod_eq_of_lt htz, Nat.shiftLeft_eq, u_shr _ _ htz] at h1
+      have hle : stride.toNat / 2 ^ tz.toNat * 2 ^ tz.toNat ≤ stride.toNat := Nat.div_mul_le_self _ _
+      rw [Nat.mod_eq_of_lt (Nat.lt_of_le_of_lt hle stride.toNat_lt)] at h1
+      exact ⟨stride.toNat / 2 ^ tz.toNat, by rw [Nat.mul_comm]; exact h1.symm⟩
+    obtain ⟨tail, h1, h2, h3⟩ := affine_eq env t zb K (wb + tz) (n - tz) (base >>> tz)
+      (stride >>> tz) count ht hK' hKn' hc' hb' hs'
+    rw [h1]
+    refine ⟨tail ++ [_], by rw [push_def, List.append_assoc], ?_, ?_⟩
+    · have hprod : 2 * ((stride >>> tz).toNat + 2) * (K.toNat + 1) ≤ 2 * (2 ^ 32 + 2) * 64 :=
+        Nat.mul_le_mul (Nat.mul_le_mul_left 2 (by omega)) (by omega)
+      simp only [List.length_append, List.length_singleton]; omega
+    · have hprod : 2 * ((stride >>> tz).toNat + 2) * (K.toNat + 1) ≤ 2 * (2 ^ 32 + 2) * 64 :=
+        Nat.mul_le_mul (Nat.mul_le_mul_left 2 (by omega)) (by omega)
+      rw [← List.append_assoc, top_append _ _ (by simp; omega), mul_def, eq_def, h3,
+        WiringSumsSplit.strideSum_factor (vec env.x zb K) (vec env.x wb n) base.toNat stride.toNat
+          count.toNat tz.toNat (by rw [vec_length]; exact htzn') hdvd,
+        vec_take env.x wb n tz htzn', vec_drop env.x wb n tz htzn', u_shr _ _ htz, u_shr _ _ htz]
+  · refine ⟨[_], rfl, by simp, ?_⟩
+    rw [top_append _ _ (by omega), sum_eq]
+    unfold WiringSums.strideSum
+    apply sumTo_congr
+    intro k hk
+    have hk64 : k < 2 ^ 64 := Nat.lt_trans hk count.toNat_lt
+    rw [mul_def, eq_def, eq_def, u_ofNat hk64, toNat_add_mul _ _ _ hk64,
+      WiringSumsSplit.eqVec_mod64 _ (by rw [vec_length]; exact hn)]
+
+end kernels2
 
 end Dsig.Verifier.WiringCSound
