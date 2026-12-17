@@ -65,10 +65,15 @@ budget, digest, slot, path or hop count is public, and no grant id is.
   grants (`Reaches`) each linked to its parent's id, monotone in every caveat and with a
   `regDepth`-level path from its unrevoked leaf to the public registry root (`RegMember`), and the
   leaf's holder and caveats the public ones. No hash assumption.
+  `capFoldSlabCircuit_sat_implies_hopAttenuation` is the same with each grant's slot and path
+  named: those of a hop `i < D` of the trace (`HopMember`).
 * `capFold_registry_sound`: if the public registry root is the root `regRootOf reg` of a registry
-  `reg`, then either the trace exhibits a `TurboSHAKE256` collision (`TurboShakeCollision`: a
-  `Dsig.Digest50.Collision` of the word hash under one tag), or a leaf preimage of the empty leaf
-  (`EmptyPreimage`), or every grant of the chain sits in `reg` at a slot `< 2^16` with flag `0`.
+  `reg`, then either some hop `i < D` of the trace exhibits, in its own membership check, a
+  collision between two of the hash calls of that check (`QueryCollision (regPathQueries ...)`:
+  the path's node messages, the tree's node messages beside them, the hop's leaf message and the
+  registry's leaf message at the slot reached) or its leaf message hashing to the empty leaf, or
+  every grant of the chain sits in `reg` at a slot `< 2^16` with flag `0`. The calls are a finite
+  list fixed by the trace and the registry.
 -/
 
 namespace PanZk.Authmesh.CapFold
@@ -500,6 +505,21 @@ theorem pathOf_sib (w : Nat → BitVec 64) (i t : Nat) :
   obtain ⟨u, -, rfl⟩ := List.mem_map.1 hp
   simp [sibOf]
 
+/-- Hop `i`'s grant id: the first 4 words of its commitment gadget. -/
+def hopId (w : Nat → BitVec 64) (i : Nat) : List (BitVec 64) :=
+  (List.range 4).map fun j => w (cW i + 300 + j)
+
+/-- `id` is the grant id of a hop `i < D` of the trace `w`, and that hop's own slot word and
+authentication path climb from `id`'s unrevoked leaf to `R`. This is `RegMember` with the
+slot and path named: the ones the trace holds. -/
+def HopMember (w : Nat → BitVec 64) (D : Nat) (R id : List (BitVec 64)) : Prop :=
+  ∃ i, i < D ∧ id = hopId w i ∧ pathRoot (pathOf w i regDepth) (leafHash (w (sW i)) id 0#64) = R
+
+theorem HopMember.regMember {w : Nat → BitVec 64} {D : Nat} {R id : List (BitVec 64)}
+    (h : HopMember w D R id) : RegMember R id := by
+  obtain ⟨i, -, -, hp⟩ := h
+  exact ⟨w (sW i), pathOf w i regDepth, pathOf_length w i _, pathOf_sib w i _, hp⟩
+
 /-! ## One hop -/
 
 /-- What the rows of hop `i` say. -/
@@ -508,7 +528,7 @@ theorem hop_step (D i : Nat) (hi : i < D) (w : Nat → BitVec 64)
     (R : List (BitVec 64)) (hR : R = regRootW.map w)
     (hdg : dgOf w i = capId (recOf w i)) :
     (recOf w (i + 1) = recOf w i ∧ dgOf w (i + 1) = dgOf w i) ∨
-      (GrantOk (RegMember R) (recOf w i) (recOf w (i + 1)) ∧
+      (GrantOk (HopMember w D R) (recOf w i) (recOf w (i + 1)) ∧
         dgOf w (i + 1) = capId (recOf w (i + 1))) := by
   have hr : ∀ r ∈ hopRows i, r.Sat w := fun r hr =>
     hand r (List.mem_append_right _ (List.mem_flatMap.2 ⟨i, List.mem_range.2 hi, hr⟩))
@@ -582,7 +602,7 @@ theorem hop_step (D i : Nat) (hi : i < D) (w : Nat → BitVec 64)
         simp only [rootRow, SlabAndRow.Sat, eval_word, eval_xor, eval_zero, BitVec.xor_zero] at this
         rw [hm, BitVec.allOnes_and, BitVec.xor_eq_zero_iff] at this
         exact this
-      refine ⟨w (sW i), pathOf w i regDepth, pathOf_length w i _, pathOf_sib w i _, ?_⟩
+      refine ⟨i, hi, by rw [hrec, hgid]; rfl, ?_⟩
       rw [← hleaf, ← cur_path w i hlv regDepth (Nat.le_refl _), htop]
     · rw [hdg', hrec, hgid]
 
@@ -592,7 +612,7 @@ theorem hops_reach (D : Nat) (w : Nat → BitVec 64)
     (hand : ∀ r ∈ (capFoldSlabCircuit D).andRows, r.Sat w)
     (R : List (BitVec 64)) (hR : R = regRootW.map w)
     (h0 : dgOf w 0 = capId (recOf w 0)) :
-    ∀ i, i ≤ D → ∃ n, n ≤ i ∧ Reaches (RegMember R) n (recOf w 0) (recOf w i) ∧
+    ∀ i, i ≤ D → ∃ n, n ≤ i ∧ Reaches (HopMember w D R) n (recOf w 0) (recOf w i) ∧
       dgOf w i = capId (recOf w i)
   | 0, _ => ⟨0, Nat.le_refl _, .refl _, h0⟩
   | i + 1, hi => by
@@ -603,13 +623,14 @@ theorem hops_reach (D : Nat) (w : Nat → BitVec 64)
       exact hreach
     · exact ⟨n + 1, by omega, .step hreach hg, hd⟩
 
-/-- **Soundness of the folded attenuation circuit.** -/
-theorem capFoldSlabCircuit_sat_implies_validUnrevokedAttenuation (D : Nat)
+/-- **Soundness of the folded attenuation circuit, with each grant's path named.** Every grant of
+the chain is the grant of a hop `i < D` of `w`, admitted through that hop's own slot and path. -/
+theorem capFoldSlabCircuit_sat_implies_hopAttenuation (D : Nat)
     (root leaf eff regRoot : List (BitVec 64))
     (hroot : root.length = 7) (hleaf : leaf.length = 4) (heff : eff.length = 4)
     (w : Nat → BitVec 64)
     (h : (capFoldSlabCircuit D).Sat (root ++ leaf ++ eff ++ regRoot) w) :
-    ValidUnrevokedAttenuation D root leaf eff (RegMember regRoot) := by
+    ValidUnrevokedAttenuation D root leaf eff (HopMember w D regRoot) := by
   rw [sat_iff_pubIo] at h
   obtain ⟨hio, hand, -, -⟩ := h
   simp only [capFoldSlabCircuit, List.map_append] at hio
@@ -635,28 +656,43 @@ theorem capFoldSlabCircuit_sat_implies_validUnrevokedAttenuation (D : Nat)
     intro j hj
     exact fld_recOf w D (by have := List.mem_range.1 hj; unfold recLen; omega)
 
+/-- **Soundness of the folded attenuation circuit.** -/
+theorem capFoldSlabCircuit_sat_implies_validUnrevokedAttenuation (D : Nat)
+    (root leaf eff regRoot : List (BitVec 64))
+    (hroot : root.length = 7) (hleaf : leaf.length = 4) (heff : eff.length = 4)
+    (w : Nat → BitVec 64)
+    (h : (capFoldSlabCircuit D).Sat (root ++ leaf ++ eff ++ regRoot) w) :
+    ValidUnrevokedAttenuation D root leaf eff (RegMember regRoot) :=
+  (capFoldSlabCircuit_sat_implies_hopAttenuation D root leaf eff regRoot hroot hleaf heff w h).mono
+    fun _ hm => hm.regMember
+
 /-! ## The registry behind the root -/
 
-/-- `wordHash` as the canonical `Dsig.Digest50`. -/
-def wordDigest (tag : List UInt8) (ws : List (BitVec 64)) : Dsig.Digest50 :=
-  turboShake256Block50Digest (tag ++ ws.flatMap le8) capDomain
+/-- A hash call: a domain tag and a word message. -/
+abbrev HashQuery := List UInt8 × List (BitVec 64)
 
-theorem wordDigest_eq_of_wordHash {tag : List UInt8} {a b : List (BitVec 64)}
-    (h : wordHash tag a = wordHash tag b) : wordDigest tag a = wordDigest tag b := by
-  simp only [wordHash, turboShake256Block50, List.cons.injEq] at h
-  obtain ⟨h0, h1, h2, h3, h4, h5, h6, -⟩ := h
-  simp only [wordDigest, turboShake256Block50Digest, Dsig.Digest50.ofWords]
-  rw [h0, h1, h2, h3, h4, h5, h6]
+/-- Two distinct messages under one tag with equal `wordHash`, **both drawn from the listed calls**
+`qs`. The pair comes from a finite list fixed by the trace and the registry, never from the whole
+message space, so this is false whenever the listed calls have pairwise distinct digests. -/
+def QueryCollision (qs : List HashQuery) : Prop :=
+  ∃ (tag : List UInt8) (a b : List (BitVec 64)),
+    (tag, a) ∈ qs ∧ (tag, b) ∈ qs ∧ a ≠ b ∧ wordHash tag a = wordHash tag b
 
-/-- A `Dsig.Digest50.Collision` of the word hash under some tag. -/
-def TurboShakeCollision : Prop :=
-  ∃ tag : List UInt8, Nonempty (Dsig.Digest50.Collision (wordDigest tag))
+theorem QueryCollision.mono {qs qs' : List HashQuery} (hsub : ∀ q ∈ qs, q ∈ qs')
+    (h : QueryCollision qs) : QueryCollision qs' := by
+  obtain ⟨tag, a, b, ha, hb, hne, heq⟩ := h
+  exact ⟨tag, a, b, hsub _ ha, hsub _ hb, hne, heq⟩
+
+theorem QueryCollision.pair {tag : List UInt8} {a b : List (BitVec 64)} (hne : a ≠ b)
+    (heq : wordHash tag a = wordHash tag b) : QueryCollision [(tag, a), (tag, b)] :=
+  ⟨tag, a, b, List.mem_cons_self .., List.mem_cons_of_mem _ (List.mem_cons_self ..), hne, heq⟩
+
+theorem not_queryCollision_nil : ¬ QueryCollision [] := by
+  rintro ⟨_, _, _, ha, -⟩
+  exact nomatch ha
 
 /-- The leaf of an empty slot. -/
 def emptyLeaf : List (BitVec 64) := List.replicate 7 0#64
-
-/-- A leaf message whose digest is the empty leaf. -/
-def EmptyPreimage : Prop := ∃ a, wordHash leafTag a = emptyLeaf
 
 /-- The registrar's tree over leaf digests `lf`: `treeNode lf k j` is node `j` of level `k`
 counted from the leaves. -/
@@ -700,83 +736,140 @@ theorem pathIdx_lt : ∀ (ps : List (Bool × List (BitVec 64))) (j : Nat),
     show pathIdx ps (2 * j + b.toNat) < (j + 1) * 2 ^ (ps.length + 1)
     omega
 
+/-- The message a path hashes one level up from `cur`: `cur` is the right child when `b`. -/
+def climbMsg (b : Bool) (sib cur : List (BitVec 64)) : List (BitVec 64) :=
+  if b then sib ++ cur else cur ++ sib
+
+theorem climbStep_eq (b : Bool) (sib cur : List (BitVec 64)) :
+    climbStep b sib cur = wordHash nodeTag (climbMsg b sib cur) := by
+  cases b <;> rfl
+
+/-- The node calls of checking a path against the tree over `lf` from node `j`: at each level the
+message the path hashes and the message the tree hashes at that position. -/
+def pathQueries (lf : Nat → List (BitVec 64)) :
+    List (Bool × List (BitVec 64)) → List (BitVec 64) → Nat → List HashQuery
+  | [], _, _ => []
+  | (b, s) :: ps, L, j =>
+    [(nodeTag, climbMsg b s (pathRoot ps L)),
+     (nodeTag, treeNode lf ps.length (2 * j) ++ treeNode lf ps.length (2 * j + 1))] ++
+      pathQueries lf ps L (2 * j + b.toNat)
+
 /-- **Path extraction.** A path whose root is node `j` of the tree either leads to the tree's
-leaf at `pathIdx ps j` or exhibits a collision. -/
+leaf at `pathIdx ps j`, or two of the node calls along that path (the path's own message and the
+tree's message at the same position) collide. -/
 theorem pathRoot_extract (lf : Nat → List (BitVec 64)) (hlf : ∀ j, (lf j).length = 7) :
     ∀ (ps : List (Bool × List (BitVec 64))) (L : List (BitVec 64)) (j : Nat),
       L.length = 7 → (∀ p ∈ ps, p.2.length = 7) → pathRoot ps L = treeNode lf ps.length j →
-      TurboShakeCollision ∨ L = lf (pathIdx ps j)
+      QueryCollision (pathQueries lf ps L j) ∨ L = lf (pathIdx ps j)
   | [], L, j, _, _, h => Or.inr h
   | (b, s) :: ps, L, j, hL, hs, h => by
     have hs0 : s.length = 7 := hs _ (List.mem_cons_self ..)
     have hps : ∀ p ∈ ps, p.2.length = 7 := fun p hp => hs p (List.mem_cons_of_mem _ hp)
     have hX := pathRoot_length ps L hL
     have hT := treeNode_length lf hlf ps.length
-    simp only [pathRoot, List.length_cons, treeNode, climbStep, nodeHash] at h
-    cases b with
-    | false =>
-      simp only [Bool.false_eq_true, ite_false] at h
-      by_cases heq : pathRoot ps L ++ s =
-          treeNode lf ps.length (2 * j) ++ treeNode lf ps.length (2 * j + 1)
-      · have hx := (List.append_inj heq (by rw [hX, hT])).1
-        have := pathRoot_extract lf hlf ps L (2 * j) hL hps hx
-        simpa [pathIdx] using this
-      · exact Or.inl ⟨nodeTag, ⟨⟨_, _, heq, wordDigest_eq_of_wordHash h⟩⟩⟩
-    | true =>
-      simp only [ite_true] at h
-      by_cases heq : s ++ pathRoot ps L =
-          treeNode lf ps.length (2 * j) ++ treeNode lf ps.length (2 * j + 1)
-      · have hx := (List.append_inj heq (by rw [hs0, hT])).2
-        have := pathRoot_extract lf hlf ps L (2 * j + 1) hL hps hx
-        simpa [pathIdx] using this
-      · exact Or.inl ⟨nodeTag, ⟨⟨_, _, heq, wordDigest_eq_of_wordHash h⟩⟩⟩
+    have h' : wordHash nodeTag (climbMsg b s (pathRoot ps L)) =
+        wordHash nodeTag (treeNode lf ps.length (2 * j) ++ treeNode lf ps.length (2 * j + 1)) := by
+      rw [← climbStep_eq]
+      exact h
+    have hhead : QueryCollision [(nodeTag, climbMsg b s (pathRoot ps L)),
+        (nodeTag, treeNode lf ps.length (2 * j) ++ treeNode lf ps.length (2 * j + 1))] →
+        QueryCollision (pathQueries lf ((b, s) :: ps) L j) :=
+      QueryCollision.mono fun q hq => List.mem_append_left _ hq
+    have htail : QueryCollision (pathQueries lf ps L (2 * j + b.toNat)) ∨
+        L = lf (pathIdx ps (2 * j + b.toNat)) →
+        QueryCollision (pathQueries lf ((b, s) :: ps) L j) ∨ L = lf (pathIdx ((b, s) :: ps) j) :=
+      fun hr => hr.imp_left (QueryCollision.mono fun q hq => List.mem_append_right _ hq)
+    by_cases heq : climbMsg b s (pathRoot ps L) =
+        treeNode lf ps.length (2 * j) ++ treeNode lf ps.length (2 * j + 1)
+    · cases b with
+      | false =>
+        have hx := (List.append_inj heq (by rw [hX, hT])).1
+        exact htail (pathRoot_extract lf hlf ps L (2 * j) hL hps hx)
+      | true =>
+        have hx := (List.append_inj heq (by rw [hs0, hT])).2
+        exact htail (pathRoot_extract lf hlf ps L (2 * j + 1) hL hps hx)
+    · exact Or.inl (hhead (QueryCollision.pair heq h'))
 
 theorem regLeaf_length (reg : Registry) (j : Nat) : (regLeaf reg j).length = 7 := by
   unfold regLeaf
   split <;> rfl
 
-/-- **Membership under a registrar's root.** -/
-theorem regMember_sound (reg : Registry) (id : List (BitVec 64))
-    (h : RegMember (regRootOf reg) id) :
-    TurboShakeCollision ∨ EmptyPreimage ∨ InRegistry reg id := by
-  obtain ⟨slot, ps, hlen, hs, hroot⟩ := h
+/-- The leaf message of `id` at `slot` with a clear flag. -/
+def leafMsg (slot : BitVec 64) (id : List (BitVec 64)) : List (BitVec 64) := [slot] ++ id ++ [0#64]
+
+/-- The registry's leaf message at slot `j`, if the slot is admitted. -/
+def regLeafMsgs (reg : Registry) (j : Nat) : List (List (BitVec 64)) :=
+  match reg j with
+  | none => []
+  | some (id, fl) => [[BitVec.ofNat 64 j] ++ id ++ [fl]]
+
+/-- Every hash call of checking membership of `id` at `slot` along `ps` against the registry:
+the node calls of the path and of the tree beside it, the trace's leaf message, and the registry's
+leaf message at the slot the path leads to. -/
+def regPathQueries (reg : Registry) (slot : BitVec 64) (id : List (BitVec 64))
+    (ps : List (Bool × List (BitVec 64))) : List HashQuery :=
+  pathQueries (regLeaf reg) ps (leafHash slot id 0#64) 0 ++
+    ((leafTag, leafMsg slot id) :: (regLeafMsgs reg (pathIdx ps 0)).map fun m => (leafTag, m))
+
+/-- What a path that reaches the registry root without its leaf being admitted exhibits: a
+collision among the calls of that very check (`regPathQueries`), or its own leaf message hashing
+to the empty leaf. -/
+def RegPathEscape (reg : Registry) (slot : BitVec 64) (id : List (BitVec 64))
+    (ps : List (Bool × List (BitVec 64))) : Prop :=
+  QueryCollision (regPathQueries reg slot id ps) ∨ leafHash slot id 0#64 = emptyLeaf
+
+/-- **Membership under a registrar's root.** A `regDepth`-level path from `id`'s unrevoked leaf
+at `slot` to `regRootOf reg` either exhibits a collision among the calls of that check or an
+empty-leaf hash of its own leaf message, or `id` is admitted in `reg` with a clear flag. -/
+theorem regMember_sound (reg : Registry) (slot : BitVec 64) (id : List (BitVec 64))
+    (ps : List (Bool × List (BitVec 64))) (hlen : ps.length = regDepth)
+    (hs : ∀ p ∈ ps, p.2.length = 7) (hroot : pathRoot ps (leafHash slot id 0#64) = regRootOf reg) :
+    RegPathEscape reg slot id ps ∨ InRegistry reg id := by
   rw [regRootOf, ← hlen] at hroot
   rcases pathRoot_extract (regLeaf reg) (regLeaf_length reg) ps _ 0 (wordHash_length _ _) hs hroot
     with hc | hl
-  · exact Or.inl hc
+  · exact Or.inl (Or.inl (hc.mono fun q hq => List.mem_append_left _ hq))
   · have hidx : pathIdx ps 0 < 2 ^ regDepth := by
       have := pathIdx_lt ps 0
       rw [hlen] at this
       simpa using this
     unfold regLeaf at hl
     split at hl
-    · exact Or.inr (Or.inl ⟨_, hl⟩)
+    · exact Or.inl (Or.inr hl)
     · rename_i id' fl hreg
       by_cases heq : [slot] ++ id ++ [0#64] = [BitVec.ofNat 64 (pathIdx ps 0)] ++ id' ++ [fl]
       · have ⟨hid, hfl⟩ := List.append_inj' heq rfl
         have hid' : id = id' := List.cons.inj hid |>.2
         have hfl' : (0#64) = fl := List.cons.inj hfl |>.1
         subst hid' hfl'
-        exact Or.inr (Or.inr ⟨_, hidx, hreg⟩)
-      · exact Or.inl ⟨leafTag, ⟨⟨_, _, heq, wordDigest_eq_of_wordHash hl⟩⟩⟩
+        exact Or.inr ⟨_, hidx, hreg⟩
+      · refine Or.inl (Or.inl ⟨leafTag, _, _, ?_, ?_, heq, hl⟩)
+        · exact List.mem_append_right _ (List.mem_cons_self ..)
+        · refine List.mem_append_right _ (List.mem_cons_of_mem _ ?_)
+          simp [regLeafMsgs, hreg]
 
 /-- **Soundness against a registry.** If the public registry root is the root of `reg`, a
-satisfying trace yields a `TurboSHAKE256` collision, a preimage of the empty leaf, or a valid
-chain every grant of which is admitted in `reg` with its revocation flag clear. -/
+satisfying trace `w` either has a hop `i < D` whose own membership check exhibits a collision
+among its calls or an empty-leaf hash of its own leaf (`RegPathEscape` of that hop's slot, grant
+id and path), or yields a valid chain every grant of which is admitted in `reg` with its
+revocation flag clear. -/
 theorem capFold_registry_sound (D : Nat) (root leaf eff : List (BitVec 64)) (reg : Registry)
     (hroot : root.length = 7) (hleaf : leaf.length = 4) (heff : eff.length = 4)
     (w : Nat → BitVec 64)
     (h : (capFoldSlabCircuit D).Sat (root ++ leaf ++ eff ++ regRootOf reg) w) :
-    TurboShakeCollision ∨ EmptyPreimage ∨
+    (∃ i, i < D ∧ RegPathEscape reg (w (sW i)) (hopId w i) (pathOf w i regDepth)) ∨
       ValidUnrevokedAttenuation D root leaf eff (InRegistry reg) := by
-  have hv := capFoldSlabCircuit_sat_implies_validUnrevokedAttenuation D root leaf eff
+  have hv := capFoldSlabCircuit_sat_implies_hopAttenuation D root leaf eff
     (regRootOf reg) hroot hleaf heff w h
-  rcases Classical.em TurboShakeCollision with hc | hc
-  · exact Or.inl hc
-  rcases Classical.em EmptyPreimage with he | he
-  · exact Or.inr (Or.inl he)
-  exact Or.inr (Or.inr (hv.mono fun id hm =>
-    ((regMember_sound reg id hm).resolve_left hc).resolve_left he))
+  by_cases hesc : ∃ i, i < D ∧ RegPathEscape reg (w (sW i)) (hopId w i) (pathOf w i regDepth)
+  · exact Or.inl hesc
+  refine Or.inr (hv.mono fun id hm => ?_)
+  obtain ⟨i, hi, hid, hp⟩ := hm
+  rcases regMember_sound reg (w (sW i)) id (pathOf w i regDepth) (pathOf_length w i _)
+    (pathOf_sib w i _) hp with he | hin
+  · subst hid
+    exact absurd ⟨i, hi, he⟩ hesc
+  · exact hin
 
 /-! ## Emission -/
 
