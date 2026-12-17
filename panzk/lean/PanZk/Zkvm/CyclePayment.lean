@@ -1,33 +1,110 @@
-import PanZk.Zkvm.CycleWork
-import PanZk.Zkvm.WordCompile
+import PanZk.Zkvm.CycleSound
 
 /-!
-# The payment step as an emitted word circuit
+# The payment step as an emitted word circuit, and its cycle
 
 `paymentStep` is the program a payment cycle registers: four ordered calls,
 each a mandatory transfer and an optional second transfer, on the state
-`[payer, recipient, fees]` with eight public amounts. `main` writes its `WPRG`
+`[payer, recipient, fees]` with eight public amounts. `CyclePaymentEmit` writes its `WPRG`
 bytes to `dsig-v2/crates/dsig-sheetpan/descriptors/cycle_payment.wprg`. The
 recursive Step key lowers those rows index for index, so there is no second
 description of them in Rust.
 
 `paymentStep_sound` holds for every word trace: a satisfying trace has state
-and amount words related by `CycleWork.Block`. Every row is in a form the
-native witness compiler solves from the eleven input words (an addition or an
-OR-scan with its unknown shifted only upward), so a prover derives the trace
-from these same bytes.
+and amount words related by `Block`, four legal calls over the unsigned
+integers. `payments` is the instance of `CycleSound.reaches` at the relation
+of this circuit: outside the failure event an accepted receipt at count `n`
+is a path of `4n` legal calls from the registered start, with conservation
+and the fee totals. It inherits the undischarged `CycleSound.Residual`.
+
+Every row is in a form the native witness compiler solves from the eleven
+input words (an addition or an OR-scan with its unknown shifted only upward),
+so a prover derives the trace from these same bytes. Completeness of the
+rows (every legal block has a satisfying trace) is not proved here. The
+Rust tests exhibit satisfying traces for the blocks they run.
 
 Regenerate from panzk/lean with
-`lake env lean -M 12000 --run PanZk/Zkvm/CyclePayment.lean ../../dsig-v2/crates/dsig-sheetpan/descriptors`.
+`lake env lean -M 12000 --run PanZk/Zkvm/CyclePaymentEmit.lean ../../dsig-v2/crates/dsig-sheetpan/descriptors`.
 -/
 
 namespace PanZk.Zkvm.CyclePayment
 
 open PanZk.Zkvm.WordCompile
-open PanZk.Zkvm.CycleWork (Legal Call Block cost call_iff)
-open PanZk.Zkvm.CycleSound (Word)
+open PanZk.Zkvm.CycleCounter (Word value)
+open PanZk.Zkvm.CycleSound
 
 set_option autoImplicit false
+
+/-! ## Payments over the unsigned integers -/
+
+structure State where
+  payer : Word
+  recipient : Word
+  fees : Word
+  deriving DecidableEq
+
+def State.total (s : State) := s.payer.toNat + s.recipient.toNat + s.fees.toNat
+
+def cost (amount : Word) : Nat := if amount = 0 then 0 else 1
+
+structure Call where
+  x : Word
+  y : Word
+  deriving DecidableEq
+
+def Call.amount (r : Call) := r.x.toNat + r.y.toNat
+def Call.fees (r : Call) := 1 + cost r.y
+
+/-- Mandatory x, optional y, a unit fee for each transfer made. No word
+    wraps: these are equations between natural numbers. -/
+structure Legal (src : State) (r : Call) (dst : State) : Prop where
+  mandatory : 0 < r.x.toNat
+  debit : src.payer.toNat = dst.payer.toNat + r.amount + r.fees
+  credit : dst.recipient.toNat = src.recipient.toNat + r.amount
+  charge : dst.fees.toNat = src.fees.toNat + r.fees
+
+inductive Path (start : State) : List Call → State → Prop where
+  | nil : Path start [] start
+  | push {xs mid r dst} : Path start xs mid → Legal mid r dst → Path start (xs ++ [r]) dst
+
+structure Ops where
+  a : Call
+  b : Call
+  c : Call
+  d : Call
+  deriving DecidableEq
+
+def Ops.calls (x : Ops) := [x.a,x.b,x.c,x.d]
+
+def Block (start : State) (ops : Ops) (stop : State) : Prop :=
+  ∃ i j k, Legal start ops.a i ∧ Legal i ops.b j ∧ Legal j ops.c k ∧ Legal k ops.d stop
+
+theorem Block.append {s m t : State} {xs : List Call} {x : Ops}
+    (block : Block m x t) (path : Path s xs m) : Path s (xs ++ x.calls) t := by
+  obtain ⟨i,j,k,a,b,c,d⟩ := block
+  simpa [Ops.calls] using ((((path.push a).push b).push c).push d)
+
+structure Totals (s : State) (xs : List Call) (t : State) : Prop where
+  fees : t.fees.toNat = s.fees.toNat + (xs.map Call.fees).sum
+  received : t.recipient.toNat = s.recipient.toNat + (xs.map Call.amount).sum
+  conserved : t.total = s.total
+  strict : t.payer.toNat + 2 * xs.length ≤ s.payer.toNat
+
+theorem Path.totals {s t : State} {xs : List Call} (path : Path s xs t) :
+    Totals s xs t := by
+  induction path with
+  | nil => constructor <;> simp
+  | @push xs mid r dst _ op prev =>
+    obtain ⟨hf,hr,ht,hb⟩ := prev
+    obtain ⟨hp,hd,hc,hg⟩ := op
+    unfold State.total at ht
+    have amount : 1 ≤ r.amount := by unfold Call.amount; omega
+    have fees : 1 ≤ r.fees := by unfold Call.fees; omega
+    constructor <;> simp [State.total] <;> omega
+
+#assert_std_axioms Block.append Path.totals
+
+/-! ## The emitted rows -/
 
 private def wd (i : Nat) : WordLin := WordLin.word i
 private def sl (i : Nat) : WordLin := WordLin.shift i (.sll 1)
@@ -170,8 +247,8 @@ theorem paymentStep_sound (w : Nat → Word) (h : paymentStep.Sat w) :
   simp only [paymentStep, List.forall_mem_cons, List.forall_mem_append,
     WordAndRow.sat_eqLin_iff, wd, WordLin.eval_word, WordLin.eval_const] at rows
   obtain ⟨one, ⟨⟨a, b⟩, c⟩, d⟩ := rows
-  exact ⟨_, _, _, call_iff.mpr (callRows_sound one a), call_iff.mpr (callRows_sound one b),
-    call_iff.mpr (callRows_sound one c), call_iff.mpr (callRows_sound one d)⟩
+  exact ⟨_, _, _, callRows_sound one a, callRows_sound one b, callRows_sound one c,
+    callRows_sound one d⟩
 
 #assert_std_axioms top_carry
 #assert_std_axioms addRows_iff
@@ -189,10 +266,70 @@ theorem paymentStep_decode :
 
 #assert_std_axioms paymentStep_decode
 
+/-! ## The payment cycle as an instance of the general induction -/
+
+/-- The ports `Program::from_lean_wprg` derives from the header. -/
+def ports : Ports := ⟨[0, 1, 2], [53, 54, 55], [3, 4, 5, 6, 7, 8, 9, 10], []⟩
+
+def State.words (s : State) : List Word := [s.payer, s.recipient, s.fees]
+
+def Ops.words (o : Ops) : List Word :=
+  [o.a.x, o.a.y, o.b.x, o.b.y, o.c.x, o.c.y, o.d.x, o.d.y]
+
+theorem State.words_inj {s t : State} (h : s.words = t.words) : s = t := by
+  cases s
+  cases t
+  simp only [State.words, List.cons.injEq, and_true] at h
+  obtain ⟨rfl, rfl, rfl⟩ := h
+  rfl
+
+/-- The registered relation of the emitted circuit relates only legal
+    blocks, for every state, published words and successor. -/
+theorem relation_block {s x t : List Word} (h : Relation paymentStep ports s x t) :
+    ∃ (src dst : State) (ops : Ops),
+      s = src.words ∧ x = ops.words ∧ t = dst.words ∧ Block src ops dst := by
+  obtain ⟨w, sat, _, rfl, rfl, rfl⟩ := h
+  exact ⟨⟨w 0, w 1, w 2⟩, ⟨w 53, w 54, w 55⟩,
+    ⟨⟨w 3, w 4⟩, ⟨w 5, w 6⟩, ⟨w 7, w 8⟩, ⟨w 9, w 10⟩⟩, rfl, rfl, rfl, paymentStep_sound w sat⟩
+
+theorem executed_path {init : State} {es : List Entry} {t : List Word}
+    (h : Executed (Relation paymentStep ports) init.words es t) :
+    ∃ (final : State) (calls : List Call),
+      t = final.words ∧ calls.length = 4 * es.length ∧ Path init calls final := by
+  induction h with
+  | nil => exact ⟨init, [], rfl, rfl, .nil⟩
+  | push _ rel ih =>
+    obtain ⟨mid, calls, eq, len, path⟩ := ih
+    obtain ⟨src, dst, ops, hs, _, ht, block⟩ := relation_block rel
+    have same : src = mid := State.words_inj (hs.symm.trans eq)
+    subst same
+    refine ⟨dst, calls ++ ops.calls, ht, ?_, block.append path⟩
+    simp only [List.length_append, List.length_cons, len, Ops.calls, List.length_nil]
+    omega
+
+variable {A : Type} {H : Compress} {k : Keys} {p : Play} {e : Experiment A} {a : A}
+  {f : Frame} {count : CycleCounter.Counter} {coins : List LineFold.E}
+
+/-- **The payment cycle**, as the instance of `CycleSound.reaches` at the
+    relation of the emitted circuit. Undischarged premise: `Residual`. -/
+theorem payments (res : Residual (Relation paymentStep ports) H k p e)
+    (ok : Decision k e a f count coins)
+    (clean : ¬ Failure A (Relation paymentStep ports) H k p count coins)
+    (init : State) (start : e.start a = init.words) :
+    e.sfq a ∧ ∃ (final : State) (calls : List Call),
+      f.state = final.words ∧ calls.length = 4 * value count ∧
+      Path init calls final ∧ Totals init calls final ∧
+      final.total = init.total ∧
+      final.payer.toNat + 8 * value count ≤ init.payer.toNat := by
+  obtain ⟨sfq, es, n, exec, _⟩ := reaches res ok clean
+  rw [start] at exec
+  obtain ⟨final, calls, eq, len, path⟩ := executed_path exec
+  have totals := path.totals
+  have strict := totals.strict
+  exact ⟨sfq, final, calls, eq, by omega, path, totals, totals.conserved, by omega⟩
+
+#assert_std_axioms relation_block
+#assert_std_axioms executed_path
+#assert_std_axioms payments
+
 end PanZk.Zkvm.CyclePayment
-
-open PanZk.Zkvm.CyclePayment PanZk.Zkvm.WordCompile
-
-def main (args : List String) : IO Unit := do
-  let [dir] := args | throw (IO.userError "expected descriptor directory")
-  IO.FS.writeBinFile s!"{dir}/cycle_payment.wprg" (encodeWordCircuitWprg paymentStep)

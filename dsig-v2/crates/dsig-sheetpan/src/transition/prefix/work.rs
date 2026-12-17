@@ -6,7 +6,7 @@
 //! registered constants. Optional [`HashPort`]s constrain one-block
 //! TurboSHAKE12 hashes between witness words. Everything else in the witness
 //! is existential advice. The relation a Step key enforces is
-//! `PanZk.Zkvm.CycleProgram.Relation` of exactly these rows and ports.
+//! `PanZk.Zkvm.CycleSound.Relation` of exactly these rows and ports.
 //!
 //! Every row is an index-for-index copy of a loaded row. This module adds
 //! only equalities to the predecessor statement, the registered constants

@@ -1,170 +1,58 @@
 import PanZk.Zkvm.LineFold
 import PanZk.Zkvm.TreeSound
-import Init.Data.BitVec.Bitblast
+import PanZk.Zkvm.CycleCounter
+import PanZk.Zkvm.WordCompile
 
-/-! # Fixed-width SCY1 verification
+/-! # Induction for the recursive cycle of a registered program
 
-The verification count advances even when the represented application
-history is unchanged. The anchor includes the graph outputs, receiver tip
-and the two original query vectors. A separate endpoint soundness argument
-is required for the anchored SFQ1 statement.
+One construction: a Base key and a Step key over an anchored statement,
+a five-word counter, a line fold carrying one claim, and a registered step
+program. Everything here is quantified over the step relation `R`, the
+digest function `H`, the keys, the prover strategy and the count.
+`Relation c ports` is the relation of a registered word circuit, and
+`reaches` at that relation is the statement a receiver obtains for any
+registered program. `CyclePayment` is one instance.
 
-The local contracts below refer to the same registered pair and one
-extraction experiment. The two algebraic challenges at each layer have
-distinct binding cuts. The finite challenge count does not give a
-Fiat–Shamir reduction, extraction theorem or degree audit of Rust.
+What is proved: if every accepted shell satisfies the local equations
+collected in `Residual`, then an accepted receipt at count `n` has a Base
+ancestor exactly `n` steps back, the state is reached from the registered
+start by `n` applications of `R`, and the digest is the rolling digest of
+the published words, except on the event `Failure`, whose count over
+uniformly drawn fold challenges is bounded by `adaptive`.
+
+What is assumed is exactly `Residual` and the two degree bounds of
+`adaptive`. Its docstring names who must discharge each field. No theorem
+here is about a hand-written model of rows: the step relation is the
+satisfaction of the emitted circuit.
 -/
 namespace PanZk.Zkvm.CycleSound
 open Dsig.Piop Dsig.Category Dsig.BinField
-open PanZk.Zkvm.LineFold
+open PanZk.Zkvm.LineFold PanZk.Zkvm.CycleCounter
+open PanZk.Zkvm.WordCompile (WordCircuit)
 set_option autoImplicit false
 
-abbrev Word := BitVec 64
-abbrev Digest := Fin 7 → Word
+/-! ## The relation of a registered program -/
 
-/-- The reduction and mask rows of transition/prefix/cycle_key.rs. -/
-def orRow (x y : Word) (n : Nat) : Prop :=
-  (x &&& (x >>> n)) = x ^^^ (x >>> n) ^^^ y
+/-- Which witness words of a program are ports. This is `work::Ports` of
+    `dsig-sheetpan/src/transition/prefix/work.rs`. -/
+structure Ports where
+  stateIn : List Nat
+  stateOut : List Nat
+  pub : List Nat
+  fixed : List (Nat × Word)
 
-structure CountRows (old new sel : Word) (base step key : Digest) : Prop where
-  oldHi : old >>> 32 = 0
-  newHi : new >>> 32 = 0
-  low : (old ^^^ new) &&& 1 = 1
-  ripple : old &&& (old ^^^ new) = (old >>> 1) ^^^ (new >>> 1)
-  reduce : ∃ a b c d e : Word, orRow old a 16 ∧ orRow a b 8 ∧
-    orRow b c 4 ∧ orRow c d 2 ∧ orRow d e 1 ∧ e &&& 1 = sel
-  pad : step 6 >>> 16 = 0
-  mask : ∀ i, ((sel <<< 63).sshiftRight 63 &&& (step i ^^^ base i)) = key i ^^^ base i
+/-- The relation a Step key registers for circuit `c` under `p`: some word
+    trace satisfies every row and every fixed word, starts at state `s`,
+    publishes `x` and ends at state `t`. All other words are existential. -/
+def Relation (c : WordCircuit) (p : Ports) (s x t : List Word) : Prop :=
+  ∃ w : Nat → Word, c.Sat w ∧ (∀ q ∈ p.fixed, w q.1 = q.2) ∧
+    p.stateIn.map w = s ∧ p.pub.map w = x ∧ p.stateOut.map w = t
 
-private theorem inc (old new : Word) (oh : old >>> 32 = 0) (nh : new >>> 32 = 0)
-    (l : (old ^^^ new) &&& 1 = 1)
-    (r : old &&& (old ^^^ new) = (old >>> 1) ^^^ (new >>> 1)) :
-    new = old + 1 ∧ old < 4294967295#64 ∧ new ≤ 4294967295#64 := by
-  have bits (i : Nat) : (old ^^^ new).getLsbD i = BitVec.carry i old 0#64 true := by
-    induction i with
-    | zero =>
-      have h := congrArg (fun x : Word => x.getLsbD 0) l
-      simpa using h
-    | succ i ih =>
-      have h := congrArg (fun x : Word => x.getLsbD i) r
-      simp only [BitVec.getLsbD_and, BitVec.getLsbD_xor, BitVec.getLsbD_ushiftRight,
-        Nat.add_comm 1 i] at h
-      rw [BitVec.carry_succ, ← ih]
-      simp only [BitVec.getLsbD_xor, ← h, BitVec.getLsbD_zero, Bool.atLeastTwo]
-      cases old.getLsbD i <;> cases new.getLsbD i <;> rfl
-  have eq : new = old + 1 := by
-    apply BitVec.eq_of_getLsbD_eq
-    intro i hi
-    have h := BitVec.getLsbD_add_add_bool hi old 0#64 true
-    change (old + 0#64 + 1).getLsbD i = _ at h
-    rw [BitVec.add_zero, ← bits] at h
-    rw [h]
-    simp only [BitVec.getLsbD_zero, BitVec.getLsbD_xor]
-    cases old.getLsbD i <;> cases new.getLsbD i <;> rfl
-  have upper (x : Word) (hx : x >>> 32 = 0) : x.toNat < 2^32 := by
-    have he := congrArg BitVec.toNat hx
-    rw [BitVec.toNat_ushiftRight, Nat.shiftRight_eq_div_pow] at he
-    change x.toNat / 2^32 = 0 at he
-    omega
-  have h1 := upper old oh
-  have h2 := upper new nh
-  have h3 := congrArg BitVec.toNat eq
-  rw [BitVec.toNat_add] at h3
-  change new.toNat = (old.toNat + 1) % 18446744073709551616 at h3
-  refine ⟨eq,?_,?_⟩
-  · change old.toNat < 4294967295
-    omega
-  · change new.toNat ≤ 4294967295
-    omega
+/-! ## Keys and the terminal claim -/
 
-private theorem orRow.bits {x y : Word} {n : Nat} (h : orRow x y n) (i : Nat) :
-    y.getLsbD i = (x.getLsbD i || x.getLsbD (i+n)) := by
-  have he := congrArg (fun v : Word => v.getLsbD i) h
-  simp only [BitVec.getLsbD_and,BitVec.getLsbD_xor,BitVec.getLsbD_ushiftRight,
-    Nat.add_comm n i] at he
-  revert he
-  cases x.getLsbD i <;> cases x.getLsbD (i+n) <;> cases y.getLsbD i <;> decide
-
-private theorem orRow.back {x y : Word} {n : Nat} (h : orRow x y n)
-    (zero : ∀ i, i < n → y.getLsbD i = false) :
-    ∀ i, i < 2*n → x.getLsbD i = false := by
-  intro i hi
-  by_cases lt : i < n
-  · have e := (h.bits i).symm.trans (zero i lt)
-    exact (Bool.or_eq_false_iff.mp e).1
-  · have e := (h.bits (i-n)).symm.trans (zero (i-n) (by omega))
-    simpa only [Nat.sub_add_cancel (by omega : n ≤ i)] using (Bool.or_eq_false_iff.mp e).2
-
-private theorem orRow.zero {x y : Word} {n : Nat} (h : orRow x y n)
-    (e : x = 0) : y = 0 := by
-  apply BitVec.eq_of_getLsbD_eq
-  intro i _
-  simp [h.bits,e]
-
-private theorem selector (x a b c d e sel : Word) (oh : x >>> 32 = 0)
-    (h : orRow x a 16 ∧ orRow a b 8 ∧ orRow b c 4 ∧
-       orRow c d 2 ∧ orRow d e 1 ∧ e &&& 1 = sel) :
-    sel = if x = 0 then 0 else 1 := by
-  obtain ⟨ha,hb,hc,hd,he,rfl⟩ := h
-  split
-  · rename_i hx
-    rw [he.zero (hd.zero (hc.zero (hb.zero (ha.zero hx))))]
-    rfl
-  · rename_i hx
-    have nz : e.getLsbD 0 = true := by
-      cases eq : e.getLsbD 0 with
-      | true => rfl
-      | false =>
-        have low := ha.back (hb.back (hc.back (hd.back (he.back
-          (by intro i hi; have hz : i = 0 := (by omega); rw [hz]; exact eq)))))
-        apply False.elim
-        apply hx
-        apply BitVec.eq_of_getLsbD_eq
-        intro i hi
-        by_cases lt : i < 32
-        · simpa using low i lt
-        · have h := congrArg (fun v : Word => v.getLsbD (i-32)) oh
-          simp only [BitVec.getLsbD_ushiftRight] at h
-          rw [show i = (i-32)+32 by omega]
-          simpa [Nat.add_comm] using h
-    apply BitVec.eq_of_getLsbD_eq
-    intro i _
-    by_cases z : i = 0 <;> simp [z,nz]
-
-private theorem mux (x b s k : Word) (sel : Word)
-    (bit : sel = if x = 0 then 0 else 1)
-    (mask : ((sel <<< 63).sshiftRight 63 &&& (s ^^^ b)) = k ^^^ b) :
-    k = if x = 0 then b else s := by
-  apply (BitVec.xor_left_inj b).mp
-  rw [← mask,bit]
-  split
-  · change 0#64 &&& _ = b ^^^ b
-    simp
-  · change BitVec.allOnes 64 &&& _ = s ^^^ b
-    exact BitVec.allOnes_and
-
-def choose {α : Type} (old : Word) (base step : α) := if old = 0 then base else step
-
-theorem CountRows.correct {o n s : Word} {b k v : Digest} (h : CountRows o n s b k v) :
-    n.toNat = o.toNat + 1 ∧ n.toNat < 2^32 ∧ s = choose o 0 1 ∧ v = choose o b k := by
-  obtain ⟨eq,lt,hi⟩ := inc o n h.oldHi h.newHi h.low h.ripple
-  change o.toNat < 4294967295 at lt
-  change n.toNat ≤ 4294967295 at hi
-  obtain ⟨a,c,d,e,f,r⟩ := h.reduce
-  have bit := selector o a c d e f s h.oldHi r
-  refine ⟨?_,by omega,bit,?_⟩
-  · rw [eq, BitVec.toNat_add]
-    change (o.toNat + 1) % 18446744073709551616 = _
-    exact Nat.mod_eq_of_lt (by omega)
-  · funext i
-    have m := mux o (b i) (k i) (v i) s bit (h.mask i)
-    unfold choose
-    split <;> simp_all
-
-#assert_std_axioms CountRows.correct
-
-/-- SCY1 serializes 222 point coordinates, a batching scalar and an answer.
-    The last point coordinate selects the map. Mixed points use both maps. -/
+/-- A receipt serializes 222 point coordinates, a batching scalar and an
+    answer. The last point coordinate selects the map. Mixed points use
+    both maps. -/
 abbrev I := Fin 222
 abbrev Point := I → E
 abbrev Carry := Claim I
@@ -198,12 +86,12 @@ theorem terminal (k : Keys) (c : Carry) :
 theorem neutral_valid (k : Keys) : neutral.Holds k.maps := by
   simp [terminal,neutral,k.zero]; grind
 
-private theorem at_selector (k : Keys) (old sel : Word) (x : Point)
-    (h : sel = choose old 0 1) (p : x 221 = if sel = 0 then 0 else 1) :
-    k.maps.weight x = (choose old k.first k.later).weight x ∧
-    k.maps.correction x = (choose old k.first k.later).correction x := by
-  unfold choose at *
-  by_cases z : old = 0#64
+private theorem at_selector (k : Keys) (old : Counter) (sel : Word) (x : Point)
+    (h : sel = if value old = 0 then 0#64 else 1#64) (p : x 221 = if sel = 0 then 0 else 1) :
+    k.maps.weight x = (chooseKey old k.first k.later).weight x ∧
+    k.maps.correction x = (chooseKey old k.first k.later).correction x := by
+  unfold chooseKey
+  by_cases z : value old = 0
   · simp [z] at h
     simp [Keys.maps,blend,p,h,z]
   · simp [z] at h
@@ -224,26 +112,41 @@ theorem budget_pairs (count : Nat) :
     simp
     omega
 
+/-! ## One verification step -/
+
 /-- Two cuts per verification. The fresh query and both proposed answers
-    precede b. The quotient may depend on b, but must precede t. -/
+    precede b. The quotient may depend on b, but must precede t. The
+    counter gates increment exactly and select the child key. -/
 structure Link (k : Keys) (play : Play) (past : List E) (b t : E)
-    (old new sel : Word) (child : Digest) (a out : Carry) (x : Point) (w c : E) : Prop where
-  count : CountRows old new sel k.base k.step child
-  flag : x 221 = if sel = 0 then 0 else 1
+    (old new : Counter) (child : Digest) (a out : Carry) (x : Point) (w c : E) : Prop where
+  count : Nonempty (WideRaw old new)
+  key : ∃ g : KeyGates old k.base k.step child,
+    x 221 = if g.selector.selected = 0 then 0 else 1
   leaf : play past.reverse = .leaf x w c
   gate : ∃ (fresh : Carry) (q : List E) (size : q.length = 79) (h : Nat → E) (s : E),
     fresh.x = x ∧ fresh.mix = b ∧ Rows a fresh out w c t q h s ∧
     play (b :: past).reverse = .fold a fresh ⟨q⟩ size
 
-theorem unwind {k : Keys} {play : Play} {past : List E} {b t : E}
-    {old new sel : Word} {child : Digest} {a out : Carry} {x : Point} {w c : E}
-    (h : Link k play past b t old new sel child a out x w c)
-    (len : past.length = 2*old.toNat)
+variable {k : Keys} {play : Play} {past : List E} {b t : E} {old new : Counter}
+  {child : Digest} {a out : Carry} {x : Point} {w c : E}
+
+theorem Link.step (h : Link k play past b t old new child a out x w c) :
+    value new = value old + 1 :=
+  let ⟨g⟩ := h.count
+  g.exact
+
+theorem Link.selects (h : Link k play past b t old new child a out x w c) :
+    child = chooseKey old k.base k.step :=
+  let ⟨g, _⟩ := h.key
+  g.correct
+
+theorem unwind (h : Link k play past b t old new child a out x w c)
+    (len : past.length = 2 * value old)
     (clean : ¬Leak budget play k.maps (t :: b :: past))
     (final : out.Holds k.maps) :
     ¬Leak budget play k.maps past ∧ a.Holds k.maps ∧
-    w = (choose old k.first k.later).weight x ∧
-    c = (choose old k.first k.later).correction x := by
+    w = (chooseKey old k.first k.later).weight x ∧
+    c = (chooseKey old k.first k.later).correction x := by
   obtain ⟨fresh,q,size,hor,s,fx,fb,rows,fold⟩ := h.gate
   obtain ⟨eq,merged⟩ := rows.correct
   have valid : (play (b :: past).reverse).valid k.maps := by
@@ -253,7 +156,7 @@ theorem unwind {k : Keys} {play : Play} {past : List E} {b t : E}
     right
     refine ⟨⟨?_,bad⟩,?_⟩
     · rw [fold,Step.cost,List.length_cons,len]
-      simp [budget,show (2*old.toNat + 1)%2 = 1 by omega]
+      simp [budget,show (2 * value old + 1)%2 = 1 by omega]
     · rw [fold,Step.out,← merged]
       exact final
   rw [fold,Step.valid] at valid
@@ -268,61 +171,176 @@ theorem unwind {k : Keys} {play : Play} {past : List E} {b t : E}
       simp [budget]
     · rw [h.leaf,Step.out,← fx,← fb,← eq]
       exact valid.2
-  obtain ⟨hw,hc⟩ := at_selector k old sel x h.count.correct.2.2.1 h.flag
+  obtain ⟨g,flag⟩ := h.key
+  obtain ⟨hw,hc⟩ := at_selector k old g.selector.selected x g.selector.selected_eq flag
   rw [h.leaf,Step.valid,hw,hc] at leaf
   exact ⟨fun hh => clean (.inl (.inl hh)),valid.1,leaf⟩
 
 #assert_std_axioms unwind
 
-/-- A family of proof experiments under one fixed registration. A indexes
-    the retained public anchor. The reverse tape identifying each shell
-    is part of the extraction experiment, not an independently selectable
-    string after the verifier has accepted. Pending means the compiled
-    verifier's proof-dependent equations with proposed static answers.
-    It does not include an external acceptance flag. -/
+/-! ## Statements, digests and executions -/
+
+abbrev Hash := Fin 4 → Word
+
+/-- The public tail of a receipt: state, the words published by the latest
+    step, and the rolling digest. -/
+structure Frame where
+  state : List Word
+  pub : List Word
+  digest : Hash
+
+/-- One step of the digest: previous digest, published words, new state.
+    The Rust chain of one-block TurboSHAKE12 is one such function. Only its
+    inputs are reasoned about, never its cryptographic quality. -/
+abbrev Compress := Hash → List Word → List Word → Hash
+
+structure Entry where
+  pub : List Word
+  after : List Word
+  deriving DecidableEq
+
+/-- Most recent entry first. -/
+def rolling (H : Compress) : List Entry → Hash
+  | [] => fun _ => 0
+  | e :: es => H (rolling H es) e.pub e.after
+
+/-- `es.length` applications of `R` from `s`, each new state being the
+    state the next application consumes. -/
+inductive Executed (R : List Word → List Word → List Word → Prop) (s : List Word) :
+    List Entry → List Word → Prop where
+  | nil : Executed R s [] s
+  | push {es m t x} : Executed R s es m → R m x t → Executed R s (⟨x,t⟩ :: es) t
+
+theorem Executed.mono {R Q : List Word → List Word → List Word → Prop}
+    (sub : ∀ s x t, R s x t → Q s x t) {s t : List Word} {es : List Entry}
+    (h : Executed R s es t) : Executed Q s es t := by
+  induction h with
+  | nil => exact .nil
+  | push _ rel ih => exact .push ih (sub _ _ _ rel)
+
+/-- Two histories of equal length with one digest, differing first at a
+    located pair of distinct inputs to `H` with equal outputs. -/
+def Clash (H : Compress) (left right : List Entry) : Prop :=
+  ∃ suffix x y xs ys, left = suffix ++ x :: xs ∧ right = suffix ++ y :: ys ∧
+    xs.length = ys.length ∧ (rolling H xs, x) ≠ (rolling H ys, y) ∧
+    H (rolling H xs) x.pub x.after = H (rolling H ys) y.pub y.after
+
+theorem unroll (H : Compress) (left right : List Entry) (len : left.length = right.length)
+    (eq : rolling H left = rolling H right) : left = right ∨ Clash H left right := by
+  induction left generalizing right with
+  | nil => cases right <;> simp_all
+  | cons x xs ih =>
+    cases right with
+    | nil => simp at len
+    | cons y ys =>
+      have same : xs.length = ys.length := by simpa using len
+      by_cases pre : (rolling H xs, x) = (rolling H ys, y)
+      · obtain ⟨prev,rfl⟩ := Prod.mk.inj pre
+        rcases ih ys same prev with rfl | ⟨tail,u,v,us,vs,hl,hr,mismatch⟩
+        · exact .inl rfl
+        · exact .inr ⟨x::tail,u,v,us,vs,by simp only [hl,List.cons_append],
+            by simp only [hr,List.cons_append],mismatch⟩
+      · exact .inr ⟨[],x,y,xs,ys,rfl,rfl,same,pre,eq⟩
+
+#assert_std_axioms Executed.mono unroll
+
+/-! ## The residual assumption and the induction -/
+
+/-- A family of proof experiments under one fixed registration. `A` indexes
+    the retained public anchor and `start` is the registered first state.
+    The reverse tape identifying each shell is part of the extraction
+    experiment, not an independently selectable string after the verifier
+    has accepted. Pending means the compiled verifier's proof-dependent
+    equations with proposed static answers. It does not include an
+    external acceptance flag. -/
 structure Experiment (A : Type) where
-  shell : List E → Digest → A → Word → Carry → Prop
-  pending : List E → Digest → A → Word → Carry → Point → E → E → Prop
+  start : A → List Word
   sfq : A → Prop
+  shell : List E → Digest → A → Frame → Counter → Carry → Prop
+  pending : List E → Digest → A → Frame → Counter → Carry → Point → E → E → Prop
 
 variable {A : Type}
 
-/-- Three local refinement obligations after excluding extraction, pin
-    binding and challenge-framing failures. The anchor and Step key are
-    invariant. Only resolve may turn a partial check of a predecessor
-    into a shell, and it requires both exact static answers. The dynamic
-    pin term remains part of the proof-dependent equations in pending. -/
-structure Contract (k : Keys) (p : Play) (e : Experiment A) : Prop where
-  base : ∀ a y, e.shell [] k.base a 0 y → y = neutral ∧ e.sfq a
-  step : ∀ past b t a new out, e.shell (t::b::past) k.step a new out →
-    ∃ old sel child prev x w c,
-      Link k p past b t old new sel child prev out x w c ∧
-      e.pending past child a old prev x w c
-  resolve : ∀ past a old prev x,
-    e.pending past (choose old k.base k.step) a old prev x
-      ((choose old k.first k.later).weight x)
-      ((choose old k.first k.later).correction x) →
-    e.shell past (choose old k.base k.step) a old prev
+/-- **The one assumption of this file.** What must hold of every shell the
+    extraction experiment accepts under the Base and Step keys. Nothing in
+    Lean instantiates it for the Rust keys. Each field names its discharger.
 
-/-- Every accepted shell in the extracted history has a true carry.
-    The number of applications in the SFQ1 anchor is deliberately
-    independent of this count of verification steps. -/
-inductive History (k : Keys) (e : Experiment A) (a : A) :
-    List E → Word → Carry → Prop where
-  | start : e.shell [] k.base a 0 neutral → e.sfq a → History k e a [] 0 neutral
-  | push {past old prev b t new out} :
-      History k e a past old prev →
-      new.toNat = old.toNat + 1 → new.toNat < 2^32 →
-      e.shell (t::b::past) k.step a new out → out.Holds k.maps →
-      History k e a (t::b::past) new out
+    * `base`: an accepted Base shell has a valid anchor, the registered
+      start, the empty digest and the neutral carry. Discharged by: the
+      Base equations of `work::base` and `cycle::base_bind` (lowering of
+      Rust emitters, unproved), knowledge soundness of the Slab proof under
+      the Base key, and Fiat–Shamir for its transcript.
+    * `step`: an accepted Step shell exposes a predecessor statement `g`,
+      the counter and line-fold equations of `Link`, the registered
+      relation `R` from `g.state` to `f.state` publishing `f.pub`, the
+      digest equation, and the child verifier's proof-dependent equations.
+      Discharged by: `work::step` lowering the registered rows index for
+      index (for `R := Relation c ports` this is the statement that the
+      committed work segment is a satisfying trace with those ports),
+      `cycle_key.rs` and `line_gate.rs` lowering `WideRaw`, `KeyGates` and
+      `LineFold.Rows`, the in-circuit child verifier emitters, knowledge
+      soundness of the Slab proof under the Step key, and Fiat–Shamir.
+    * `resolve`: the child's proof-dependent equations together with the
+      two exact static answers are a full acceptance of the child. This is
+      the completeness direction of the split of the child verifier into a
+      proof-dependent part and the registered polynomial `Maps::at`.
+      Discharged by: the correspondence between `Query::evaluate_at` and
+      the in-circuit weight and correction ports.
 
-theorem History.anchor {k : Keys} {e : Experiment A} {a : A}
-    {tape : List E} {count : Word} {y : Carry} (tr : History k e a tape count y) :
-    e.sfq a ∧ tape.length = 2 * count.toNat ∧ count.toNat < 2^32 ∧ y.Holds k.maps := by
+    Empty experiments satisfy all three fields. The theorems below are
+    therefore about whatever experiments do satisfy them, and say nothing
+    until the lowering is established for the real keys. -/
+structure Residual (R : List Word → List Word → List Word → Prop) (H : Compress)
+    (k : Keys) (p : Play) (e : Experiment A) : Prop where
+  base : ∀ a f c y, value c = 0 → e.shell [] k.base a f c y →
+    e.sfq a ∧ f.state = e.start a ∧ f.digest = (fun _ => 0) ∧ y = neutral
+  step : ∀ past b t a f new out, e.shell (t::b::past) k.step a f new out →
+    ∃ g old child prev x w c,
+      Link k p past b t old new child prev out x w c ∧
+      R g.state f.pub f.state ∧
+      H g.digest f.pub f.state = f.digest ∧
+      e.pending past child a g old prev x w c
+  resolve : ∀ past a g old prev x,
+    e.pending past (chooseKey old k.base k.step) a g old prev x
+      ((chooseKey old k.first k.later).weight x)
+      ((chooseKey old k.first k.later).correction x) →
+    e.shell past (chooseKey old k.base k.step) a g old prev
+
+variable {R : List Word → List Word → List Word → Prop} {H : Compress}
+
+/-- The extracted lineage of an accepted receipt: a Base ancestor and one
+    application of `R` with a true carry at every later count. -/
+inductive History (R : List Word → List Word → List Word → Prop) (H : Compress)
+    (k : Keys) (e : Experiment A) (a : A) :
+    List E → Counter → Frame → Carry → Prop where
+  | start {f c} : value c = 0 → e.sfq a → f.state = e.start a →
+      f.digest = (fun _ => 0) → History R H k e a [] c f neutral
+  | push {past old g prev b t new f out} :
+      History R H k e a past old g prev →
+      value new = value old + 1 →
+      R g.state f.pub f.state → H g.digest f.pub f.state = f.digest →
+      out.Holds k.maps →
+      History R H k e a (t::b::past) new f out
+
+theorem History.reaches {e : Experiment A} {a : A}
+    {tape : List E} {count : Counter} {f : Frame} {y : Carry}
+    (tr : History R H k e a tape count f y) :
+    e.sfq a ∧ tape.length = 2 * value count ∧ y.Holds k.maps ∧
+    ∃ es, es.length = value count ∧ Executed R (e.start a) es f.state ∧
+      rolling H es = f.digest := by
   induction tr with
-  | start _ h => exact ⟨h,rfl,by decide,neutral_valid k⟩
-  | push _ inc lt _ ok ih =>
-    exact ⟨ih.1,by simp only [List.length_cons, ih.2.1, inc]; omega,lt,ok⟩
+  | start z sfq st dg =>
+    refine ⟨sfq,by simp [z],neutral_valid k,[],by simp [z],?_,?_⟩
+    · rw [st]
+      exact .nil
+    · rw [dg]
+      rfl
+  | push _ inc rel dig ok ih =>
+    obtain ⟨sfq,len,_,es,n,exec,roll⟩ := ih
+    refine ⟨sfq,by simp only [List.length_cons,len,inc]; omega,ok,⟨_,_⟩ :: es,
+      by simp [n,inc],.push exec rel,?_⟩
+    rw [rolling,roll]
+    exact dig
 
 private theorem pairInduction {motive : List E → Prop} (nil : motive [])
     (singleton : ∀ x, motive [x])
@@ -331,54 +349,53 @@ private theorem pairInduction {motive : List E → Prop} (nil : motive [])
   | [x] => singleton x
   | t::b::past => cons t b past (pairInduction nil singleton cons past)
 
-theorem induction_at {k : Keys} {e : Experiment A} {p : Play}
-    (localOK : Contract k p e) (a : A)
-    (tape : List E) (count : Word) (y : Carry)
-    (len : tape.length = 2 * count.toNat)
-    (outer : e.shell tape (choose count k.base k.step) a count y)
+/-- **Full induction at any count.** An accepted shell with a true final
+    carry and no earlier fold failure has a complete lineage. The counter
+    is the measure: no assumption is made about any predecessor. -/
+theorem induction_at {e : Experiment A} {p : Play}
+    (localOK : Residual R H k p e) (a : A)
+    (tape : List E) (count : Counter) (f : Frame) (y : Carry)
+    (len : tape.length = 2 * value count)
+    (outer : e.shell tape (chooseKey count k.base k.step) a f count y)
     (last : y.Holds k.maps) (clean : ¬Leak budget p k.maps tape) :
-    History k e a tape count y := by
-  induction tape using pairInduction generalizing count y with
+    History R H k e a tape count f y := by
+  induction tape using pairInduction generalizing count f y with
   | nil =>
-    have hc : count = 0 := by
-      apply BitVec.eq_of_toNat_eq
-      change 0 = 2 * count.toNat at len
-      change count.toNat = 0
+    have z : value count = 0 := by
+      change 0 = 2 * value count at len
       omega
-    subst count
-    simp [choose] at outer
-    obtain ⟨rfl,base⟩ := localOK.base a y outer
-    exact .start outer base
+    simp only [chooseKey, z, ite_true] at outer
+    obtain ⟨sfq,st,dg,rfl⟩ := localOK.base a f count y z outer
+    exact .start z sfq st dg
   | singleton => simp only [List.length_singleton] at len; omega
   | cons t b past ih =>
     simp only [List.length_cons] at len
-    have nz : count ≠ 0 := by
-      intro z
-      rw [z] at len
-      simp at len
-    have here : e.shell (t::b::past) k.step a count y := by
-      unfold choose at outer
-      simp only [nz, ite_false] at outer
-      exact outer
-    obtain ⟨old,sel,child,prev,x,w,c,h,partialOK⟩ := localOK.step past b t a count y here
-    obtain ⟨inc,lt,_,selected⟩ := h.count.correct
-    have earlier : past.length = 2*old.toNat := by omega
+    have nz : value count ≠ 0 := by omega
+    have here : e.shell (t::b::past) k.step a f count y := by
+      simpa only [chooseKey, nz, ite_false] using outer
+    obtain ⟨g,old,child,prev,x,w,c,h,rel,dig,partialOK⟩ :=
+      localOK.step past b t a f count y here
+    have inc := h.step
+    have earlier : past.length = 2 * value old := by omega
     obtain ⟨ok,holds,hw,hc⟩ := unwind h earlier clean last
-    rw [selected,hw,hc] at partialOK
-    have accepted := localOK.resolve past a old prev x partialOK
-    exact .push (ih old prev earlier accepted holds ok) inc lt here last
+    rw [h.selects,hw,hc] at partialOK
+    have accepted := localOK.resolve past a g old prev x partialOK
+    exact .push (ih old g prev earlier accepted holds ok) inc rel dig last
 
-#assert_std_axioms induction_at
+#assert_std_axioms History.reaches induction_at
+
+/-! ## The failure event and its count -/
 
 /-- Fresh-coins risk after local extraction. A failed verification lineage
-    is already counted, even when the underlying SFQ1 happened to be valid.
-    The extracted experiment and anchor may depend on the tape. The two
-    pre-challenge cuts must be explained by a single adaptive strategy. -/
-def Failure (A : Type) (k : Keys) (p : Play) (count : Word) (coins : List E) : Prop :=
-  ∃ (e : Experiment A) (a : A) (y : Carry), Contract k p e ∧
-    coins.length = 2 * count.toNat ∧
-    e.shell coins.reverse (choose count k.base k.step) a count y ∧ y.Holds k.maps ∧
-    ¬ History k e a coins.reverse count y
+    is already counted, even when the underlying anchor happened to be
+    valid. The extracted experiment and anchor may depend on the tape. The
+    two pre-challenge cuts must be explained by a single adaptive strategy. -/
+def Failure (A : Type) (R : List Word → List Word → List Word → Prop) (H : Compress)
+    (k : Keys) (p : Play) (count : Counter) (coins : List E) : Prop :=
+  ∃ (e : Experiment A) (a : A) (f : Frame) (y : Carry), Residual R H k p e ∧
+    coins.length = 2 * value count ∧
+    e.shell coins.reverse (chooseKey count k.base k.step) a f count y ∧ y.Holds k.maps ∧
+    ¬ History R H k e a coins.reverse count f y
 
 private noncomputable def escaped (k : Keys) (p : Play) (coins : List E) : Bool := by
   classical
@@ -404,31 +421,36 @@ private theorem escape (k : Keys) (p : Play)
   · rw [List.filter_eq_nil_iff.mpr (fun t _ h => ex ⟨t,h⟩)]
     exact Nat.zero_le _
 
-noncomputable def failures (A : Type) (k : Keys) (p : Play) (count : Word) (S : List E) : Nat := by
+noncomputable def failures (A : Type) (R : List Word → List Word → List Word → Prop)
+    (H : Compress) (k : Keys) (p : Play) (count : Counter) (S : List E) : Nat := by
   classical
-  exact ((Twist.tuples S (2 * count.toNat)).filter fun xs =>
-    decide (Failure A k p count xs)).length
+  exact ((Twist.tuples S (2 * value count)).filter fun xs =>
+    decide (Failure A R H k p count xs)).length
 
 /-- Divide by |S|^(2*count+1) for the conditional algebraic loss.
     Using leak prefixes instead of assuming a correct complete trace
-    is essential. A false fresh answer can block predecessor extraction. -/
-theorem adaptive (A : Type) (k : Keys) (p : Play) (count : Word)
+    is essential. A false fresh answer can block predecessor extraction.
+    Undischarged premises: `Residual` (inside `Failure`) and the degree
+    bounds `hw`, `hc` of the registered maps, which no theorem establishes
+    for the Rust keys (docs/notes/cycle-degree.md argues them by hand). -/
+theorem adaptive (A : Type) (R : List Word → List Word → List Word → Prop) (H : Compress)
+    (k : Keys) (p : Play) (count : Counter)
     (hw : Bounded 80 k.maps.weight) (hc : Bounded 79 k.maps.correction)
     (S : List E) (nd : S.Nodup) :
-    failures A k p count S * S.length ≤ 81 * count.toNat * S.length^(2 * count.toNat) := by
+    failures A R H k p count S * S.length ≤ 81 * value count * S.length^(2 * value count) := by
   classical
-  let rounds := 2 * count.toNat
+  let rounds := 2 * value count
   let h := escaped k p
-  have inc : failures A k p count S ≤ ((Twist.tuples S rounds).filter h).length := by
+  have inc : failures A R H k p count S ≤ ((Twist.tuples S rounds).filter h).length := by
     unfold failures
     apply Twist.length_filter_mono
     intro tape _ ha
-    obtain ⟨e, a, y, ok, len, outer, final, bad⟩ := of_decide_eq_true ha
+    obtain ⟨e, a, f, y, ok, len, outer, final, bad⟩ := of_decide_eq_true ha
     unfold h escaped
     apply decide_eq_true
     apply Classical.byContradiction
     intro clean
-    exact bad (induction_at ok a _ count y
+    exact bad (induction_at ok a _ count f y
       (by rw [List.length_reverse]; exact len) outer final clean)
   have init : h [] = false := by simp [h,escaped,Leak]
   have b := Twist.rbr_count S h budget rounds (fun pre _ c => escape k p hw hc S nd pre c)
@@ -438,50 +460,69 @@ theorem adaptive (A : Type) (k : Keys) (p : Play) (count : Word)
   exact Nat.le_trans (Nat.mul_le_mul_right S.length inc) b
 
 set_option exponentiation.threshold 321 in
-theorem full_field (A : Type) (k : Keys) (p : Play) (count : Word)
+/-- `adaptive` over all of GF(2^320). Same undischarged premises. -/
+theorem full_field (A : Type) (R : List Word → List Word → List Word → Prop) (H : Compress)
+    (k : Keys) (p : Play) (count : Counter)
     (hw : Bounded 80 k.maps.weight) (hc : Bounded 79 k.maps.correction) :
-    failures A k p count BinExt320.elems * 2^320 ≤
-      81 * count.toNat * (2^320)^(2 * count.toNat) := by
-  have h := adaptive A k p count hw hc BinExt320.elems BinExt320.nodup_elems
+    failures A R H k p count BinExt320.elems * 2^320 ≤
+      81 * value count * (2^320)^(2 * value count) := by
+  have h := adaptive A R H k p count hw hc BinExt320.elems BinExt320.nodup_elems
   rw [BinExt320.length_elems] at h
   exact h
 
-#assert_std_axioms History.anchor full_field
+#assert_std_axioms adaptive full_field
 
-/-- The last 32-bit counter value cannot be a predecessor. -/
-theorem exhausted {o n s : Word} {b k v : Digest} (last : o.toNat = 2^32 - 1) :
-    ¬CountRows o n s b k v := by
-  intro h
-  obtain ⟨inc,lt,_⟩ := h.correct
-  omega
+/-! ## What a receiver obtains -/
 
-set_option exponentiation.threshold 321 in
-/-- At any wire-representable count, the conditional algebraic bound is
-    below 2^(-281). This does not cover the proof system's own errors. -/
-theorem capped (A : Type) (k : Keys) (p : Play) (count : Word)
-    (wire : count.toNat < 2^32)
-    (hw : Bounded 80 k.maps.weight) (hc : Bounded 79 k.maps.correction) :
-    failures A k p count BinExt320.elems * 2^281 < (2^320)^(2 * count.toNat) := by
-  have h := full_field A k p count hw hc
-  have coeff : 81 * count.toNat < 2^39 := by omega
-  have strict := Nat.lt_of_le_of_lt h (Nat.mul_lt_mul_of_pos_right coeff
-    (Nat.pow_pos (by decide : 0 < (2:Nat)^320)))
-  rw [Nat.mul_comm (2^39), show (2:Nat)^320 = 2^281 * 2^39 by decide,
-    ← Nat.mul_assoc] at strict
-  have bound := Nat.lt_of_mul_lt_mul_right strict
-  rw [show (2:Nat)^281 * 2^39 = 2^320 by decide] at bound
-  exact bound
+variable {p : Play} {e : Experiment A} {a : A} {f : Frame} {count : Counter} {coins : List E}
+
+/-- The count is supplied by the reader. The outer proof has to use the
+    key selected by this count and finish the line claim. -/
+structure Decision (k : Keys) (e : Experiment A) (a : A) (f : Frame)
+    (count : Counter) (coins : List E) : Prop where
+  length : coins.length = 2 * value count
+  shell : ∃ y, e.shell coins.reverse (chooseKey count k.base k.step) a f count y ∧
+    y.Holds k.maps
+
+/-- **The statement of an accepted receipt, for any registered relation.**
+    Outside the failure event the anchor is valid and the state is reached
+    from the registered start by exactly `value count` applications of `R`
+    whose published words have rolling digest `f.digest`.
+    Undischarged premise: `Residual`. -/
+theorem reaches (res : Residual R H k p e) (ok : Decision k e a f count coins)
+    (clean : ¬ Failure A R H k p count coins) :
+    e.sfq a ∧ ∃ es, es.length = value count ∧
+      Executed R (e.start a) es f.state ∧ rolling H es = f.digest := by
+  obtain ⟨y,accepted,last⟩ := ok.shell
+  have tr : History R H k e a coins.reverse count f y :=
+    Classical.byContradiction fun h =>
+      clean ⟨e,a,f,y,res,ok.length,accepted,last,h⟩
+  obtain ⟨sfq,_,_,es⟩ := tr.reaches
+  exact ⟨sfq,es⟩
+
+/-- A separately retained request fixes both the length and the ordered
+    digest. A different executed sequence gives a located collision between
+    the receiver's and the extracted inputs at one index.
+    Undischarged premise: `Residual`. -/
+theorem checked_request (res : Residual R H k p e) (ok : Decision k e a f count coins)
+    (want : List Entry) (len : want.length = value count)
+    (pinned : rolling H want = f.digest) :
+    (e.sfq a ∧ Executed R (e.start a) want f.state) ∨
+    (∃ es, Executed R (e.start a) es f.state ∧ Clash H es want) ∨
+    Failure A R H k p count coins := by
+  by_cases fail : Failure A R H k p count coins
+  · exact .inr (.inr fail)
+  obtain ⟨sfq,es,n,exec,eq⟩ := reaches res ok fail
+  rcases unroll H es want (n.trans len.symm) (eq.trans pinned.symm) with rfl | clash
+  · exact .inl ⟨sfq,exec⟩
+  · exact .inr (.inl ⟨es,exec,clash⟩)
 
 open TreeSound DagPcdAndMegacircuit in
 /-- Compose with the conditional soundness of the application anchor.
-    The anchor binding is an explicit hypothesis about the receiver's
-    enrollment. A verification step alone appends no journal request. -/
+    Undischarged premises: `Residual`, `TreeSound.Local` for the anchor
+    graph, and `binding`, a hypothesis about the receiver's enrollment. -/
 theorem checked_journal {K D : Type} {n : Nat}
-    {k : Keys} {p : Play} {e : Experiment A} (localOK : Contract k p e)
-    (a : A) (coins : List E) (count : Word) (y : Carry)
-    (len : coins.length = 2 * count.toNat)
-    (outer : e.shell coins.reverse (choose count k.base k.step) a count y)
-    (last : y.Holds k.maps)
+    (res : Residual R H k p e) (ok : Decision k e a f count coins)
     (g : Graph K D n) (lanes : K → Nat)
     (hash : D → D → D) (legal : K → D → D → D → Prop)
     {accept bad : Fin n → Prop} (tree : Local g (Edge hash legal) lanes accept bad)
@@ -490,12 +531,12 @@ theorem checked_journal {K D : Type} {n : Nat}
     (pins : g.claim root = requested hash key s xs) :
     Path legal key s.root xs (xs.foldl (advance hash) s).root ∨
     Located hash legal key s xs ∨
-    (∃ i, InCausalCone g.parents i root ∧ bad i) ∨ Failure A k p count coins := by
-  by_cases tr : History k e a coins.reverse count y
-  · have ok := binding tr.anchor.1
-    exact (journal g lanes hash legal tree root ok key s xs pins).imp_right
+    (∃ i, InCausalCone g.parents i root ∧ bad i) ∨ Failure A R H k p count coins := by
+  by_cases fail : Failure A R H k p count coins
+  · exact .inr (.inr (.inr fail))
+  · have sfq := (reaches res ok fail).1
+    exact (journal g lanes hash legal tree root (binding sfq) key s xs pins).imp_right
       (fun hr => hr.imp_right Or.inl)
-  · exact .inr (.inr (.inr ⟨e,a,y,localOK,len,outer,last,tr⟩))
 
-#assert_std_axioms exhausted capped checked_journal
+#assert_std_axioms reaches checked_request checked_journal
 end PanZk.Zkvm.CycleSound
