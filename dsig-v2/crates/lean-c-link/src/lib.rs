@@ -78,6 +78,18 @@ pub fn link(project: &Path, module: &str, exports: &[(&str, &str)], lib_name: &s
             .arg(root.join("include/clang"))
             .arg("-I")
             .arg(root.join("include"));
+        // The object takes the wasm features the Rust target enables. A shared-memory module
+        // (the -threads targets) links only objects built with atomics and bulk memory, and
+        // rustc does not list atomics in CARGO_CFG_TARGET_FEATURE, so the target name says it.
+        let features = env::var("CARGO_CFG_TARGET_FEATURE").unwrap_or_default();
+        for feature in features.split(',') {
+            if matches!(feature, "bulk-memory" | "mutable-globals" | "simd128") {
+                clang.arg(format!("-m{feature}"));
+            }
+        }
+        if env::var("TARGET").unwrap().ends_with("-threads") {
+            clang.args(["-matomics", "-mbulk-memory"]);
+        }
         (clang, root.join("bin/llvm-ar"), None)
     } else if os == "solana" {
         // The platform-tools clang of the rustc cargo-build-sbf runs, with Lean's headers and no
