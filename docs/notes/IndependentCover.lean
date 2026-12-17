@@ -69,11 +69,17 @@ def geom (q : Nat) : Nat → Nat
   | 0 => 0
   | n+1 => q * geom q n + 1
 
+-- Two ways an observable integer inherits the same support constraint.
 -- For an explicit pair of quotas, a single quota bounds the permitted
--- split to a band of width S.
+-- split. For a seller count x and buyer fill count z, stock and cash
+-- bound how far the venue may deviate. The two services differ otherwise.
 theorem quota_band {x left right : Nat} (hx : x ≤ M) (hl : x ≤ left)
     (hr : M - x ≤ right) (cap : left + right ≤ M + S) :
     x ≤ left ∧ left ≤ x + S := by omega
+
+theorem reserve_band {x z cash stock : Nat} (buy : x ≤ z + cash)
+    (sell : z ≤ x + stock) :
+    x ≤ z + cash ∧ z + cash ≤ x + (cash + stock) := by omega
 
 theorem bridge (q d N : Nat) (high low : Nat → Nat) (k l : Nat)
     (sum : high k + low k = N) (left : high 0 = 0) (right : low (k+l) = 0)
