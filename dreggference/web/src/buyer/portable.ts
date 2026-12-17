@@ -129,7 +129,7 @@ export async function importPending(storage: PaymentStorage, file: File, service
       const query = plain.subarray(length + 4, end);
       const reply = end === plain.length ? undefined : plain.subarray(end);
       if (typeof h.operator !== "object" || h.operator === null)
-        throw new Error("This recovery file predates signed operator offers. Open it with the previous buyer.");
+        throw new Error("Unreadable operator in this recovery file.");
       const paid: Service = { ...service, ...identity(h.operator) };
       await check(h, paid, query, reply);
       // Rebuild a stopped observation from the allowlist above. Importing
