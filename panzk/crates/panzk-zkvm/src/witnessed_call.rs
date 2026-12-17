@@ -275,9 +275,10 @@ pub fn execute_direction(prog: &SemVmProgram, dir: Direction, secret: &[u8; 32],
 }
 
 /// The composed book of one witnessed call (Lean `PanZk.WitnessedCall.RecordBook.callBook`): both
-/// directions' record regions, the request check and the response check (regions 14 .. 42) in
-/// `call_body` (region 43), entry `call_root`, which makes the call's row-0 calls (the two
-/// automata's tables) and returns what `call_body` returns on its advice.
+/// directions' record regions, the request check, the event-stream response check (regions 14 ..
+/// 42), `call_body` (region 43) and the response shapes (`shape_model` 44, `shape_json` 45 with
+/// `resp_check_json` 46 and `resp_body_json` 47), entry `call_root`, which makes the call's row-0
+/// calls (the two automata's tables) and returns what `call_body` returns on its advice.
 pub const WITNESSED_CALL_SEMBOOK: &[u8] = include_bytes!("../artifacts/sem_vm/witnessed_call.sembook");
 
 /// The entry region of [`WITNESSED_CALL_SEMBOOK`].
@@ -291,9 +292,9 @@ pub const RESP_TABLE_REGION: u64 = 15;
 /// The cell of the call advice (`call_root`'s `arg0`), past the two tables.
 pub const CALL_ADVICE: u64 = 8192;
 
-/// The reveals the call book checks of the response, in its order (Lean `callStreamIds`): the
-/// model of the `message_start` event and the stop reason of the `message_delta` event, shown, and
-/// the text of the deltas, committed under `text_salt`.
+/// The reveals the call book checks of a model API's response, in its order (Lean
+/// `callStreamIds`): the model of the `message_start` event and the stop reason of the
+/// `message_delta` event, shown, and the text of the deltas, committed under `text_salt`.
 pub fn call_reveals(text_salt: [u8; 32]) -> Vec<ResponseReveal<'static>> {
     vec![
         ResponseReveal::First(vec![b"message", b"model"]),
@@ -302,7 +303,7 @@ pub fn call_reveals(text_salt: [u8; 32]) -> Vec<ResponseReveal<'static>> {
     ]
 }
 
-/// What a verifier is told of a call's response: the shown model and stop reason (their
+/// What a verifier is told of a model API's response: the shown model and stop reason (their
 /// canonical serializations) and the commitment of the answer's text.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CallReveals {
@@ -318,6 +319,76 @@ impl CallReveals {
                 Ok(CallReveals { model: model.clone(), stop: stop.clone(), text_commitment: *commitment })
             }
             _ => Err(SemVmError::InvalidProgram("the call's reveals are two shown values and a committed text".into())),
+        }
+    }
+}
+
+/// How the prover reads a call's response: the shape region `call_body` runs (Lean `shape_model`,
+/// `shape_json`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResponseKind {
+    /// A model API's streamed messages response, its answer's text committed under `text_salt`.
+    ModelApi { text_salt: [u8; 32] },
+    /// A response whose body is one JSON document (a tool's answer), nothing of it revealed.
+    Json,
+}
+
+impl ResponseKind {
+    /// The form word of the call advice's fourth cell: `call_body` runs `shape_model + form`.
+    fn form(&self) -> u64 {
+        match self {
+            ResponseKind::ModelApi { .. } => 0,
+            ResponseKind::Json => 1,
+        }
+    }
+}
+
+/// **What a verifier holds of a call's response** (Lean `CallHolds.RespShape`): its shape and what
+/// the shape reveals. The verifier gets the reveals from the prover and checks them against the
+/// proof through the call's root ([`call_settled_root`]); a JSON-document response reveals
+/// nothing, so its shape alone is public.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RespShape {
+    /// A model API's event stream: the shown model and stop reason, the answer's commitment.
+    ModelApi(CallReveals),
+    /// One JSON document.
+    Json,
+}
+
+impl RespShape {
+    /// The shape's part of the call's root (Lean `RespShape.root`): for a model API
+    /// `H(H(vModel ‖ vStop) ‖ c)`, `vModel` and `vStop` the value commitments of the shown model and
+    /// stop reason under 32 zero bytes, `c` the answer's commitment; for a JSON document
+    /// `H(0⁴ ‖ H([1, 0, 0, 0] ‖ 0⁴))` (Lean `jsonShapeWords`).
+    pub fn root(&self) -> [u64; 4] {
+        let h = |a: [u64; 4], b: [u64; 4]| SPONGE.hash64([a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]]);
+        match self {
+            RespShape::ModelApi(r) => {
+                let vm = words4(&crate::witnessed_response::value_commitment(&[0; 32], &r.model));
+                let vs = words4(&crate::witnessed_response::value_commitment(&[0; 32], &r.stop));
+                h(h(vm, vs), words4(&r.text_commitment))
+            }
+            RespShape::Json => h([0; 4], h([1, 0, 0, 0], [0; 4])),
+        }
+    }
+
+    /// The most hash records any shape's response part allocates ([`Self::allocations`]).
+    pub const MOST_ALLOCATIONS: u64 = 4;
+
+    /// The hash records the call's response part allocates: the shape's root record, and for a
+    /// model API the commitments of the two shown values and of the answer's text.
+    pub fn allocations(&self) -> u64 {
+        match self {
+            RespShape::ModelApi(_) => 4,
+            RespShape::Json => 1,
+        }
+    }
+
+    /// The model API's reveals, if the shape is one.
+    pub fn model_api(&self) -> Option<&CallReveals> {
+        match self {
+            RespShape::ModelApi(r) => Some(r),
+            RespShape::Json => None,
         }
     }
 }
@@ -339,33 +410,35 @@ pub struct CallRun {
     pub execution: SemExecution,
     pub request: Vec<u8>,
     pub response: Vec<u8>,
-    pub reveals: CallReveals,
+    pub shape: RespShape,
 }
 
 /// Lay out the composed book's arena and run it natively: the two tables ([`Arena::with_tables`]),
 /// the call advice at [`CALL_ADVICE`], then [`append_call`]'s areas. `blocks` and `salts` are the
 /// request layout (Lean `RequestRegions.layoutBlocks` of the call template, each run's salt,
-/// `witnessed_text::append_layout`); `text_salt` salts the answer's commitment.
+/// `witnessed_text::append_layout`); `kind` how the response is read.
 pub fn execute_call(
     prog: &SemVmProgram,
     request: CallSide<'_>,
     response: CallSide<'_>,
     blocks: &[[u64; 4]],
     salts: &[[u8; 32]],
-    text_salt: [u8; 32],
+    kind: ResponseKind,
 ) -> Result<CallRun, SemVmError> {
     let mut ar = Arena::with_tables(prog)?;
-    let (call, request, response, reveals) = append_call(&mut ar, prog, request, response, blocks, salts, text_salt)?;
+    let (call, request, response, shape) = append_call(&mut ar, prog, request, response, blocks, salts, kind)?;
     debug_assert_eq!(call, CALL_ADVICE);
     let execution = prog.execute(CALL_ROOT, call, 0, FUEL, [0; 4], ar.0)?;
-    Ok(CallRun { execution, request, response, reveals })
+    Ok(CallRun { execution, request, response, shape })
 }
 
-/// Append one call's area to the arena: its call advice (three cells: `(respAdv, reqAdv)`,
-/// `(lay, ra)`, `(pub, zs)`), the response and request directions, the request layout, the
-/// response check's cells over the response direction's stream ([`crate::witnessed_response::append_response`])
-/// and the zero salt of the shown values' commitments. Returns the call advice cell
-/// (`call_body`'s `arg0`), the request's and the response's application data, and the reveals.
+/// Append one call's area to the arena: its call advice (four cells: `(respAdv, reqAdv)`,
+/// `(lay, ra)`, `(pub, zs)`, `(form, 0)`), the response and request directions, the request layout,
+/// the response check's cells over the response direction's stream (a model API's:
+/// [`crate::witnessed_response::append_response`]; a JSON document's:
+/// [`crate::witnessed_response::append_response_json`]) and the zero salt of the shown values'
+/// commitments. Returns the call advice cell (`call_body`'s `arg0`), the request's and the
+/// response's application data, and the response's shape.
 pub(crate) fn append_call(
     ar: &mut Arena,
     prog: &SemVmProgram,
@@ -373,56 +446,63 @@ pub(crate) fn append_call(
     response: CallSide<'_>,
     blocks: &[[u64; 4]],
     salts: &[[u8; 32]],
-    text_salt: [u8; 32],
-) -> Result<(u64, Vec<u8>, Vec<u8>, CallReveals), SemVmError> {
+    kind: ResponseKind,
+) -> Result<(u64, Vec<u8>, Vec<u8>, RespShape), SemVmError> {
     let call = ar.cell(0, 0);
+    ar.cell(0, 0);
     ar.cell(0, 0);
     ar.cell(0, 0);
     let (resp_adv, resp_stream, resp_base) = append_direction(ar, response.secret, response.records)?;
     let (req_adv, req_stream, _) = append_direction(ar, request.secret, request.records)?;
     let lay = crate::witnessed_text::append_layout(&mut ar.0, prog.hash_kind(), blocks, salts)?;
-    let part = crate::witnessed_response::append_response(&mut ar.0, resp_base, &resp_stream, &call_reveals(text_salt))?;
+    let (part, shape) = match kind {
+        ResponseKind::ModelApi { text_salt } => {
+            let part = crate::witnessed_response::append_response(&mut ar.0, resp_base, &resp_stream, &call_reveals(text_salt))?;
+            let reveals = CallReveals::of(&part.revealed)?;
+            (part, RespShape::ModelApi(reveals))
+        }
+        ResponseKind::Json => (crate::witnessed_response::append_response_json(&mut ar.0, resp_base, &resp_stream)?, RespShape::Json),
+    };
     let zs = ar.cell(0, 0);
     ar.cell(0, 0);
     ar.cell(0, 0);
     ar.set(call, resp_adv, req_adv);
     ar.set(call + 1, lay, part.ra);
     ar.set(call + 2, part.pub_cell, zs);
-    Ok((call, req_stream, resp_stream, CallReveals::of(&part.revealed)?))
+    ar.set(call + 3, kind.form(), 0);
+    Ok((call, req_stream, resp_stream, shape))
 }
 
 /// The composed book's settled root (Lean `CallHolds.callRootWords`, the root `CallCheck` has a
-/// verifier recompute): `H(H(H(respRoot ‖ reqRoot) ‖ layoutDigest) ‖ H(H(vModel ‖ vStop) ‖ c))`,
-/// each direction's root [`settled_root`] of its secret's commitment and its records' chain
-/// digest, `vModel` and `vStop` the value commitments of the shown model and stop reason under 32
-/// zero bytes, `c` the answer's commitment.
+/// verifier recompute): `H(H(H(respRoot ‖ reqRoot) ‖ layoutDigest) ‖ shapeRoot)`, each direction's
+/// root [`settled_root`] of its secret's commitment and its records' chain digest, the shape's root
+/// [`RespShape::root`]. For a model API this is `H(H(H(respRoot ‖ reqRoot) ‖ layoutDigest) ‖
+/// H(H(vModel ‖ vStop) ‖ c))` (Lean `callRootWords_modelApi`).
 pub fn call_settled_root(
     request: (&[u8; 32], &[Vec<u8>]),
     response: (&[u8; 32], &[Vec<u8>]),
     blocks: &[[u64; 4]],
-    reveals: &CallReveals,
+    shape: &RespShape,
 ) -> Result<[u64; 4], SemVmError> {
     let h = |a: [u64; 4], b: [u64; 4]| SPONGE.hash64([a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]]);
     let r = settled_root(response.0, &chain_digest(response.1)?);
     let q = settled_root(request.0, &chain_digest(request.1)?);
     let l = crate::witnessed_text::layout_digest(SPONGE, [0; 4], blocks);
-    let vm = words4(&crate::witnessed_response::value_commitment(&[0; 32], &reveals.model));
-    let vs = words4(&crate::witnessed_response::value_commitment(&[0; 32], &reveals.stop));
-    Ok(h(h(h(r, q), l), h(h(vm, vs), words4(&reveals.text_commitment))))
+    Ok(h(h(h(r, q), l), shape.root()))
 }
 
 /// What a verifier checks of a call's statement beside the proof: the entry `call_root` on the
 /// call advice ended `Ok` and settled the root of the statement's `cats_commit` and
 /// `sats_commit` (`request.0`, `response.0`), the records it holds, the template's layout and the
-/// response's reveals.
+/// response's shape with its reveals.
 pub fn check_call_statement(
     stmt: &SemVmStatement,
     request: (&[u8; 32], &[Vec<u8>]),
     response: (&[u8; 32], &[Vec<u8>]),
     blocks: &[[u64; 4]],
-    reveals: &CallReveals,
+    shape: &RespShape,
 ) -> Result<(), SemVmError> {
-    let want = call_settled_root(request, response, blocks, reveals)?;
+    let want = call_settled_root(request, response, blocks, shape)?;
     if stmt.entry_region != CALL_ROOT
         || stmt.arg0 != CALL_ADVICE
         || stmt.arg1 != 0

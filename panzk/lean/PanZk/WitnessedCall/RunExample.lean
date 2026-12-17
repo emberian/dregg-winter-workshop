@@ -1,22 +1,29 @@
 import PanZk.WitnessedCall.RunBook
 
-/-! # `PanZk.WitnessedCall.RunExample` — a three-call run, as its requests and answers
+/-! # `PanZk.WitnessedCall.RunExample` — a four-call run, as its requests and answers
 
-A conversation with a streaming messages API in three calls. Every request carries the system
-prompt (hole 0, hidden and committed to one value in all three), the user's turns (hidden) and the
-answers the earlier calls gave (hidden, each committed to the value the answering call's
-`committedText` reveal of `delta.text` carries: `Run.CarryOk`). Call `i` has `i` earlier turns:
+A conversation with a streaming messages API in three calls, then a tool call that files the last
+answer. Every model request carries the system prompt (hole 0, hidden and committed to one value in
+all three), the user's turns (hidden) and the answers the earlier calls gave (hidden, each
+committed to the value the answering call's `committedText` reveal of `delta.text` carries:
+`Run.CarryOk`). Call `i < 3` has `i` earlier turns:
 
     {"model":"claude-opus-4-5","max_tokens":1024,"temperature":0,"system":⟨0⟩,
      "messages":[{"role":"user","content":⟨1⟩},{"role":"assistant","content":⟨2⟩}, …,
                  {"role":"user","content":⟨2 i + 1⟩}],"stream":true}
 
+Call 3 is a tool's: `POST /v1/notes` to `notes.workshop.test` under a bearer credential, its body
+`{"title":"release plan","text":⟨6⟩}` with hole 6 committed to call 2's answer, so the note it
+files is the answer the model gave (`Run.CarryOk` again); the tool answers one JSON document
+(`ResponseForm.json`, the call book's `shape_json`).
+
 `emitRunExample` writes, for each call, the request's bytes, its private ranges, its layout
-blocks and run salts (what `panzk_zkvm::witnessed_run` lays in the arena), and the HTTP response
-the local server answers (a chunked event stream whose `delta.text` concatenate to the answer);
-and the run's identifier with a known answer of `Run.context`. pqtlsn's fixture generator
-(`workshop_fixtures run`) notarizes the three sessions from these files, each session's context
-`Run.context` of the run, its position and the previous statement's digest. -/
+blocks and run salts (what `panzk_zkvm::witnessed_run` lays in the arena), the server's name and
+the HTTP response the local server answers (a chunked event stream whose `delta.text` concatenate
+to the answer, or the tool's chunked JSON document); and the run's identifier with a known answer
+of `Run.context`. pqtlsn's fixture generator (`workshop_fixtures run`) notarizes the sessions from
+these files, each session's context `Run.context` of the run, its position and the previous
+statement's digest. -/
 
 namespace PanZk.WitnessedCall.Run.Example
 
@@ -125,7 +132,61 @@ def privateRanges (k : Nat) : List (Nat × Nat) :=
     | .cred _ l => some (q.1, l)
     | .lit _ => none
 
-theorem pieces_ok : LayoutOk (pieces 0) ∧ LayoutOk (pieces 1) ∧ LayoutOk (pieces 2) := by decide +kernel
+/-! ## 3b. The tool call -/
+
+/-- The note's body: a fixed title and the text of hole 6, call 2's answer. -/
+def noteBody : TVal :=
+  .obj (.cons (ascii "title") (.str [.lit (ascii "release plan")]) (.cons (ascii "text") (.str [.hole 6]) .nil))
+
+def toolHost : Bytes := ascii "notes.workshop.test"
+
+def toolHeaders : List (Bytes × HeaderValue) :=
+  [(ascii "authorization", .credential 1), (ascii "content-type", .shown (ascii "application/json")),
+   (ascii "Connection", .shown (ascii "close"))]
+
+/-- The tool's placeholder credential (a bearer token of no account). -/
+def toolCred : Nat → Bytes
+  | 1 => ascii "Bearer notes-placeholder-0000000000000000"
+  | _ => []
+
+def toolCredLens (i : Nat) : Nat := (toolCred i).length
+
+def toolPieces : List RPiece :=
+  requestPieces (ascii "POST") (ascii "/v1/notes") toolHost toolHeaders noteBody.skel views bodyLens toolCredLens
+
+def toolRequest : Bytes :=
+  requestBytes (ascii "POST") (ascii "/v1/notes") toolHost toolHeaders toolCred (render σ noteBody.skel)
+
+def toolRunSalts : List Bytes :=
+  (offsets 0 toolPieces).filterMap fun q => match q.2 with
+    | .body i _ => some (match views i with | .committed _ => holeSalt i | _ => List.replicate 32 0)
+    | .cred _ _ => some (List.replicate 32 0)
+    | .lit _ => none
+
+def toolPrivate : List (Nat × Nat) :=
+  (offsets 0 toolPieces).filterMap fun q => match q.2 with
+    | .body _ l => some (q.1, l)
+    | .cred _ l => some (q.1, l)
+    | .lit _ => none
+
+/-- The tool's answer: one JSON document, pretty-printed, as one chunk. -/
+def toolDoc : Bytes := ascii "{\n  \"id\": \"note-7\",\n  \"saved\": true\n}\n"
+
+def toolResponse : Bytes :=
+  ascii "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n" ++
+    (Nat.toDigits 16 toolDoc.length).map (·.toNat) ++ [13, 10] ++ toolDoc ++ ascii "\r\n0\r\n\r\n"
+
+theorem pieces_ok : LayoutOk (pieces 0) ∧ LayoutOk (pieces 1) ∧ LayoutOk (pieces 2) ∧ LayoutOk toolPieces := by
+  decide +kernel
+
+-- The tool's request is its pieces filled; its one hole is call 2's answer, committed to its
+-- commitment; its response reads as one JSON document.
+#guard fillAll σ toolCred toolPieces == toolRequest && piecesLen toolPieces == toolRequest.length &&
+  toolRunSalts.length == (runPairs views toolPieces).length &&
+  (skelHoles noteBody.skel).all (fun i => decide (ViewOk views i)) && skelHoles noteBody.skel == [6] &&
+  σ 6 == answer 2
+#guard ((readResponse toolResponse).bind fun r => responseView .json r.body).map ser ==
+  some (ascii "{\"id\":\"note-7\",\"saved\":true}")
 
 -- Every request is its pieces filled, of its length, with a salt a run and 32-byte commitments.
 #guard (List.range 3).all fun k =>
@@ -185,9 +246,9 @@ def pairsOut (ps : List (Nat × Nat)) : ByteArray :=
 
 /-- Write the example run into `outDir/witnessed_run_example/`: `call<k>.request.bin`,
 `call<k>.private` (offset and length, 8 little-endian bytes each), `call<k>.layout`,
-`call<k>.salts`, `call<k>.response.bin`, `call<k>.answer_salt` (the salt of the answer's commitment,
-`saltAnswer k`) for `k = 0, 1, 2`; `run.id`; `context.kat` (the 32 bytes of
-`Run.context runId 1 katPrev zero32`). -/
+`call<k>.salts`, `call<k>.host` (the server's name), `call<k>.response.bin` for `k = 0 .. 3`,
+`call<k>.answer_salt` (the salt of the answer's commitment, `saltAnswer k`) for the model calls
+`k = 0, 1, 2`; `run.id`; `context.kat` (the 32 bytes of `Run.context runId 1 katPrev zero32`). -/
 def emitRunExample (outDir : String) : IO Unit := do
   let dir := s!"{outDir}/witnessed_run_example"
   IO.FS.createDirAll dir
@@ -198,7 +259,15 @@ def emitRunExample (outDir : String) : IO Unit := do
     IO.FS.writeBinFile s!"{dir}/call{k}.salts" (bytesOut (runSalts k).flatten)
     IO.FS.writeBinFile s!"{dir}/call{k}.response.bin" (bytesOut (response k))
     IO.FS.writeBinFile s!"{dir}/call{k}.answer_salt" (bytesOut (saltAnswer k))
+    IO.FS.writeBinFile s!"{dir}/call{k}.host" (bytesOut (ascii "api.anthropic.com"))
     IO.println s!"RUN EXAMPLE call {k}: request {(request k).length} B, {(privateRanges k).length} private runs, response {(response k).length} B, answer {(answer k).length} B"
+  IO.FS.writeBinFile s!"{dir}/call3.request.bin" (bytesOut toolRequest)
+  IO.FS.writeBinFile s!"{dir}/call3.private" (pairsOut toolPrivate)
+  IO.FS.writeBinFile s!"{dir}/call3.layout" (wordsLE (layoutBlocks views toolPieces).flatten)
+  IO.FS.writeBinFile s!"{dir}/call3.salts" (bytesOut toolRunSalts.flatten)
+  IO.FS.writeBinFile s!"{dir}/call3.host" (bytesOut toolHost)
+  IO.FS.writeBinFile s!"{dir}/call3.response.bin" (bytesOut toolResponse)
+  IO.println s!"RUN EXAMPLE call 3 (tool): request {toolRequest.length} B, {toolPrivate.length} private runs, response {toolResponse.length} B"
   IO.FS.writeBinFile s!"{dir}/run.id" (bytesOut runId)
   IO.FS.writeBinFile s!"{dir}/context.kat" (bytesOut (Run.context runId 1 katPrev zero32))
 

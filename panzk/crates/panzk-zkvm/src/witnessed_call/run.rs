@@ -13,8 +13,8 @@
 //!
 //! What a verifier holds and checks beside the proof ([`RunEnvelope::statement`], [`check_chain`]):
 //! each call's signed statement (under the seats it pins), its records and its template's layout,
-//! and each call's reveals (the shown model and stop reason, the answer's commitment), from which
-//! it recomputes each call's root ([`super::call_settled_root`]) and the fold; and the chain of the
+//! and each call's response shape with its reveals (a model API's shown model and stop reason and
+//! answer's commitment; nothing of a JSON document), from which it recomputes each call's root ([`super::call_settled_root`]) and the fold; and the chain of the
 //! statements' `context` fields (Lean `Run.Transcript.Chained`). Seat signatures, the chain and the
 //! recomputation of the roots are the verifier's, outside the proof; the record ciphertexts are
 //! public. `call_body` checks the response and its root pins the answer's commitment, so a later
@@ -50,7 +50,7 @@
 
 use panzk_zktls::pqtlsn_receipt::{PqtlsnKeccak, pqtlsn_wire::Keccak as _, statement_digest};
 
-use super::{Arena, CALL_ADVICE, CallReveals, CallSide, FUEL, append_call};
+use super::{Arena, CALL_ADVICE, CallSide, FUEL, RespShape, ResponseKind, append_call};
 use crate::sem_vm::{
     ArenaShape, CondSClkEnvelope, HashSpongeKind, SemExecution, SemHidingPolicy, SemOutcome, SemVmError, SemVmProgram,
     SemVmStatement,
@@ -61,7 +61,7 @@ use dsig_binfield::BinZkProfile;
 pub const WITNESSED_RUN_SEMBOOK: &[u8] = include_bytes!("../../artifacts/sem_vm/witnessed_run.sembook");
 
 /// The entry region `run_root` (Lean `runEntry callBook`, `runBook_ids`).
-pub const RUN_ROOT: u64 = 45;
+pub const RUN_ROOT: u64 = 49;
 
 const SPONGE: HashSpongeKind = HashSpongeKind::TurboShake12;
 
@@ -70,14 +70,14 @@ pub fn run_program() -> Result<SemVmProgram, SemVmError> {
     SemVmProgram::from_lean_book_bytes(WITNESSED_RUN_SEMBOOK)
 }
 
-/// One call of a run: its two directions, its request layout and the layout's run salts, and the
-/// salt of its answer's commitment.
+/// One call of a run: its two directions, its request layout and the layout's run salts, and how
+/// its response is read (a model API's event stream with its answer's salt, or one JSON document).
 pub struct RunCall<'a> {
     pub request: CallSide<'a>,
     pub response: CallSide<'a>,
     pub blocks: &'a [[u64; 4]],
     pub salts: &'a [[u8; 32]],
-    pub text_salt: [u8; 32],
+    pub kind: ResponseKind,
 }
 
 fn words4(b: &[u8; 32]) -> [u64; 4] {
@@ -111,8 +111,8 @@ pub struct RunParams {
     pub chunks: u64,
     /// Server-sent events of the body.
     pub events: u64,
-    /// JSON values in the events' data, all events together (each member's value and each array
-    /// element counts, and each event's top value).
+    /// JSON values in the events' data, all events together, or in a body that is one JSON
+    /// document (each member's value and each array element counts, and each top value).
     pub json_nodes: u64,
 }
 
@@ -135,6 +135,26 @@ impl RunParams {
         chunks: 128,
         events: 128,
         json_nodes: 1024,
+    };
+
+    /// A short tool-call turn: a request of up to 4 KiB (a short prompt or a tool's result, as a
+    /// template with up to 8 hidden runs, 4 of them committed) in up to 4 records, and a streamed
+    /// answer of up to 4 KiB in up to 16 records: a `tool_use` block whose input arrives in up to
+    /// 32 events (`message_start`, the block's start, `input_json_delta`s, the stops,
+    /// `message_delta`), one HTTP chunk an event, 256 JSON values, 24 header lines, one key update a
+    /// direction.
+    pub const SHORT_TOOL_TURN: RunParams = RunParams {
+        request_records: 4,
+        request_bytes: 4 << 10,
+        request_runs: 8,
+        committed_runs: 4,
+        response_records: 16,
+        response_bytes: 4 << 10,
+        key_updates: 1,
+        header_lines: 24,
+        chunks: 32,
+        events: 32,
+        json_nodes: 256,
     };
 
     fn fields(&self) -> [u64; 11] {
@@ -214,13 +234,15 @@ impl CallBounds {
 ///   the blank line; `http_chunk` once a chunk; `hex_run` once a size digit and once at the end,
 ///   a size having at most the digits of the response's length; `sse_ev` once an event and once at
 ///   the end; `json_val` and each kind's region once a value at most; `json_tail` and
-///   `json_members` once an element or member and once a container; `copy_run` once a byte and
-///   once at the end of each copy (the body from the chunks, the shown values, the answer's
-///   strings: each at most the response's bytes); `find_key` once a member it passes and once an
+///   `json_members` once an element or member and once a container; `copy_run` once a 16 bytes
+///   of each copy, at least once (`copyProg`: the body from the chunks, the shown values, the
+///   answer's strings: each at most the response's bytes; one copy a chunk but the last, one a
+///   shown value, one an event at most for the answer); `find_key` once a member it passes and once an
 ///   object's end, at most once an event for each object it searches; `first_at` once an event;
-///   `text_at` once an event and once at the end; `json_lex` once a byte of an event's data;
-///   `json_cp` once a `\u` escape (six bytes).
-/// * `call_body` once.
+///   `text_at` once an event and once at the end; `json_lex` once a byte of an event's data or of
+///   a JSON body; `json_cp` once a `\u` escape (six bytes).
+/// * `call_body` once, and one of its shapes once (`shape_model`; or `shape_json` with
+///   `resp_check_json` and `resp_body_json`).
 fn call_lanes(name: &str, p: &RunParams) -> Option<u64> {
     let b = CallBounds::of(p);
     let (n, e, c, rs) = (p.json_nodes, p.events, p.chunks, p.response_bytes);
@@ -230,7 +252,8 @@ fn call_lanes(name: &str, p: &RunParams) -> Option<u64> {
         "rec_start" => b.records + 1,
         "chunk" => b.ct_chunks,
         "rec_end" => b.records,
-        "req_check" | "resp_check" | "resp_body" | "call_body" => 1,
+        "req_check" | "resp_check" | "resp_body" | "call_body" | "shape_model" | "shape_json" | "resp_check_json"
+        | "resp_body_json" => 1,
         "req_lits" => b.lit_rows,
         "req_runs" => p.request_runs,
         "val_commit" => b.commits,
@@ -240,7 +263,7 @@ fn call_lanes(name: &str, p: &RunParams) -> Option<u64> {
         "json_val" | "json_null" | "json_true" | "json_false" | "json_num" | "json_str" | "json_arr" | "json_obj" => n,
         "json_tail" | "json_members" => 2 * n,
         "sse_ev" => e + 1,
-        "copy_run" => 2 * rs + c + e + 2,
+        "copy_run" => 2 * rs / 16 + c + e + 2,
         "find_key" => n + e,
         "first_at" => e,
         "text_at" => e + 1,
@@ -271,11 +294,12 @@ fn log2_ceil(n: u64) -> usize {
     n.max(1).next_power_of_two().trailing_zeros() as usize
 }
 
-/// Hash records a call allocates: each direction's root (`dir_root`), each value commitment's
-/// (`val_commit_block` on its last block), the call's root (`call_body`) and the run's accumulator
-/// after it (`run_step`).
-fn call_allocations(committed: u64) -> u64 {
-    2 + committed + 3 + 1 + 1
+/// Hash records a call allocates: each direction's root (`dir_root`), each committed run's
+/// commitment (`val_commit_block` on its last block), the response's `response` ([`RespShape::allocations`]:
+/// the shape's root and, of a model API, the shown values' and the answer's commitments), the
+/// call's root (`call_body`) and the run's accumulator after it (`run_step`).
+fn call_allocations(committed: u64, response: u64) -> u64 {
+    2 + committed + response + 1 + 1
 }
 
 /// The committed runs of a layout: the runs whose kind word is not zero (`RequestRegions`, "The
@@ -325,7 +349,7 @@ impl RunEnvelope {
             region_lane_vars.push(log2_ceil(lanes));
         }
         let b = CallBounds::of(params);
-        // A call's area (`append_call`): three advice cells; per direction (`append_direction`)
+        // A call's area (`append_call`): four advice cells; per direction (`append_direction`)
         // eleven root advice cells, two cells and four a chunk per record, a zero cell, six advice
         // cells a record, the stream (a cell a 16 bytes) and two zero cells; the layout
         // (`append_layout`): an alignment cell, six header cells, two a literal row, six a run; the
@@ -335,7 +359,9 @@ impl RunEnvelope {
         // two at the end, the trees (two a value, at most two more as a member and two for its
         // container), the shown values' and the answer's streams (at most the response's bytes,
         // two zero cells each), the salt (two cells and two zero cells) and the commitment (two);
-        // three cells of the shown values' salt.
+        // three cells of the shown values' salt. A JSON document's cells (`append_response_json`)
+        // are fewer: the same head, chunk, body and canonical cells and trees, no public cells,
+        // events or reveals.
         let dir = |records: u64, bytes: u64| 11 + 8 * records + 4 * (bytes + 63 * records).div_ceil(64) + 1 + bytes.div_ceil(16) + 2;
         let response_cells = 11
             + 2 * (params.header_lines + 1)
@@ -351,7 +377,7 @@ impl RunEnvelope {
             + 6
             + 4
             + 2;
-        let call_cells = 3
+        let call_cells = 4
             + dir(params.request_records, params.request_bytes)
             + dir(params.response_records, params.response_bytes)
             + 1
@@ -361,11 +387,12 @@ impl RunEnvelope {
             + response_cells
             + 3;
         let arena_cells = (CALL_ADVICE + 3 + calls + calls * call_cells).next_multiple_of(2);
-        let allocations = 1 + calls * call_allocations(params.committed_runs);
+        let allocations = 1 + calls * call_allocations(params.committed_runs, RespShape::MOST_ALLOCATIONS);
         let mut log_k = log2_ceil(2 * (arena_cells + 2 * allocations));
         log_k += log_k % 2;
         // One-block hashes: two a chunk (`chunkSrc`), one a record (`recEndSrc`), one a direction
-        // (`rootSrc`), five a call (`callBodySrc`), one for the layout's header, one a literal
+        // (`rootSrc`), three a call (`callBodySrc`) and two its shape (`shapeModelSrc`,
+        // `shapeJsonSrc`), one for the layout's header, one a literal
         // row, two a run (`checkProgR`, `litsProg`, `runsProg`), one a call's fold (`stepProg`).
         let hashes = calls * (2 * b.ct_chunks + b.records + 2 + 5 + 1 + b.lit_rows + 2 * params.request_runs + 1);
         let envelope = CondSClkEnvelope::new(region_lane_vars, Some(ArenaShape { log_k }), Some(log2_ceil(hashes).max(1)));
@@ -380,26 +407,28 @@ impl RunEnvelope {
 
     /// The cell of the run's root record: the last of the hash records the run allocates after
     /// its [`Self::arena_cells`] cells, two cells apart (`run_root`'s accumulator, then per call
-    /// [`call_allocations`] of its layout's committed runs).
-    pub fn root_cell(&self, committed: &[u64]) -> u64 {
-        let allocations: u64 = 1 + committed.iter().map(|&k| call_allocations(k)).sum::<u64>();
+    /// [`call_allocations`] of its layout's committed runs and its response's shape).
+    pub fn root_cell(&self, committed: &[u64], shapes: &[RespShape]) -> u64 {
+        let allocations: u64 =
+            1 + committed.iter().zip(shapes).map(|(&k, sh)| call_allocations(k, sh.allocations())).sum::<u64>();
         self.arena_cells + 2 * (allocations - 1)
     }
 
     /// The statement a verifier checks a run's proof against, from public data alone: the entry
     /// `run_root` on the run advice, the number of calls, the fuel ceiling of the envelope,
-    /// outcome `Ok`, the root record's cell ([`Self::root_cell`] of each call's layout), and the
-    /// settled root of the identifier and the calls' roots ([`run_settled_root`]), each recomputed
-    /// from that call's signed commitments, records, template layout and reveals
-    /// ([`super::call_settled_root`]).
+    /// outcome `Ok`, the root record's cell ([`Self::root_cell`] of each call's layout and
+    /// response shape), and the settled root of the identifier and the calls' roots
+    /// ([`run_settled_root`]), each recomputed from that call's signed commitments, records,
+    /// template layout and response shape with its reveals ([`super::call_settled_root`]).
     pub fn statement(
         &self,
         prog: &SemVmProgram,
         run_id: &[u8; 32],
         call_roots: &[[u64; 4]],
         layouts: &[&[[u64; 4]]],
+        shapes: &[RespShape],
     ) -> Result<SemVmStatement, SemVmError> {
-        if call_roots.len() as u64 != self.calls || layouts.len() as u64 != self.calls {
+        if call_roots.len() as u64 != self.calls || layouts.len() as u64 != self.calls || shapes.len() as u64 != self.calls {
             return Err(SemVmError::InvalidStatement(format!(
                 "a run of {} calls under an envelope of {}",
                 call_roots.len(),
@@ -413,7 +442,7 @@ impl RunEnvelope {
             arg1: self.calls,
             fuel_limit: FUEL,
             pre_root: [0; 4],
-            ret0: self.root_cell(&committed),
+            ret0: self.root_cell(&committed, shapes),
             fuel_out: FUEL.saturating_sub(self.envelope.resolved_fuel_bucket(prog).fuel_envelope),
             outcome: SemOutcome::Ok,
             settled_root: run_settled_root(run_id, call_roots),
@@ -438,14 +467,15 @@ impl RunEnvelope {
 }
 
 /// Lay out the run's arena to the envelope's cells and run the book natively on the run `run_id`
-/// of `calls`, in order; with the execution, what each call's response reveals (public: the
-/// verifier's input to [`super::call_settled_root`]). Refuses a run that does not fit `envelope`.
+/// of `calls`, in order; with the execution, each call's response shape with what it reveals
+/// (public: the verifier's input to [`super::call_settled_root`]). Refuses a run that does not
+/// fit `envelope`.
 pub fn execute_run(
     prog: &SemVmProgram,
     envelope: &RunEnvelope,
     run_id: &[u8; 32],
     calls: &[RunCall<'_>],
-) -> Result<(SemExecution, Vec<CallReveals>), SemVmError> {
+) -> Result<(SemExecution, Vec<RespShape>), SemVmError> {
     if calls.len() as u64 != envelope.calls {
         return Err(SemVmError::Execution(format!("a run of {} calls under an envelope of {}", calls.len(), envelope.calls)));
     }
@@ -463,7 +493,7 @@ pub fn execute_run(
     for (i, c) in calls.iter().enumerate() {
         let request = CallSide { secret: c.request.secret, records: c.request.records };
         let response = CallSide { secret: c.response.secret, records: c.response.records };
-        let (call, _, _, r) = append_call(&mut ar, prog, request, response, c.blocks, c.salts, c.text_salt)?;
+        let (call, _, _, r) = append_call(&mut ar, prog, request, response, c.blocks, c.salts, c.kind)?;
         ar.set(list + i as u64, call, 0);
         reveals.push(r);
     }

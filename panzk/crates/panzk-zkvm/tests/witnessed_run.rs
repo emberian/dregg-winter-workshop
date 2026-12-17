@@ -4,7 +4,7 @@
 //! `context` chains it to its run, its position and the call before it (fixtures `run-0..2`,
 //! pqtlsn-test-support's `workshop_fixtures -- <dir> run`). The three calls are proved by one
 //! hiding proof of `witnessed_run.sembook` under the run's public envelope
-//! ([`RunEnvelope::for_params`] of [`RunParams::AGENT_TURN`]) and checked as a verifier holding the
+//! ([`RunEnvelope::for_params`] of [`RunParams::SHORT_TOOL_TURN`]) and checked as a verifier holding the
 //! statements, the records and the templates' layouts does: no secret, no plaintext, and a
 //! statement it builds itself. A run of other calls, with other counts of header lines, events,
 //! JSON values and bytes, gives a proof of the same shape and a statement that differs only in
@@ -18,7 +18,7 @@ use panzk_zkvm::sem_vm::{SemHidingPolicy, SemOutcome, SemProveOptions, SemVmZkPr
 use panzk_zkvm::witnessed_call::run::{
     ChainLink, RunCall, RunEnvelope, RunParams, check_chain, committed_runs, execute_run, run_context, run_program,
 };
-use panzk_zkvm::witnessed_call::{CallSide, call_settled_root};
+use panzk_zkvm::witnessed_call::{CallSide, ResponseKind, call_settled_root};
 use panzk_zkvm::witnessed_text::{layout_blocks, run_salts};
 
 const PROFILE: BinZkProfile = BinZkProfile::Standard128;
@@ -98,11 +98,11 @@ fn three_chained_calls_fold_into_one_receipt_a_fresh_verifier_checks() {
         response: CallSide { secret: &witnesses[k].sats, records: &witnesses[k].response_records },
         blocks: &layouts[k].0,
         salts: &layouts[k].1,
-        text_salt: files[k].answer_salt.try_into().expect("a 32-byte salt"),
+        kind: ResponseKind::ModelApi { text_salt: files[k].answer_salt.try_into().expect("a 32-byte salt") },
     };
     let calls: Vec<RunCall<'_>> = (0..3).map(call).collect();
     let prog = run_program().unwrap();
-    let envelope = RunEnvelope::for_params(&prog, &RunParams::AGENT_TURN, 3).unwrap();
+    let envelope = RunEnvelope::for_params(&prog, &RunParams::SHORT_TOOL_TURN, 3).unwrap();
     let t = Instant::now();
     let (execution, reveals) = execute_run(&prog, &envelope, RUN_ID, &calls).unwrap();
     let exec_time = t.elapsed();
@@ -116,7 +116,7 @@ fn three_chained_calls_fold_into_one_receipt_a_fresh_verifier_checks() {
     // seats above), its records, its template's layout and its reveals. It computes the envelope
     // from the parameters and builds the statement itself.
     let t = Instant::now();
-    let envelope_v = RunEnvelope::for_params(&prog, &RunParams::AGENT_TURN, 3).unwrap();
+    let envelope_v = RunEnvelope::for_params(&prog, &RunParams::SHORT_TOOL_TURN, 3).unwrap();
     let chain = links(&verified);
     check_chain(RUN_ID, &chain).expect("the statements are chained in this order in this run");
     let roots: Vec<[u64; 4]> = verified
@@ -132,6 +132,7 @@ fn three_chained_calls_fold_into_one_receipt_a_fresh_verifier_checks() {
     // The carries (Lean `Run.CarryOk`, a check on public data): each answer's commitment, which the
     // proof binds in its call's root, is the commitment of a hole in every later request's layout.
     for (j, r) in reveals.iter().enumerate() {
+        let r = r.model_api().expect("a model API's response");
         let c: Vec<u64> = r.text_commitment.chunks_exact(8).map(|w| u64::from_le_bytes(w.try_into().unwrap())).collect();
         for (blocks, _) in &layouts[j + 1..] {
             let words: Vec<u64> = blocks.iter().flatten().copied().collect();
@@ -139,7 +140,7 @@ fn three_chained_calls_fold_into_one_receipt_a_fresh_verifier_checks() {
         }
     }
     let blocks: Vec<&[[u64; 4]]> = layouts.iter().map(|(b, _)| b.as_slice()).collect();
-    let statement = envelope_v.statement(&prog, RUN_ID, &roots, &blocks).unwrap();
+    let statement = envelope_v.statement(&prog, RUN_ID, &roots, &blocks, &reveals).unwrap();
     prog.verify(&statement, &proof, &envelope_v.policy(PROFILE)).unwrap();
     let verify_time = t.elapsed();
     assert_eq!(statement, envelope.envelope.quantize_statement(&prog, &execution.statement), "the verifier's statement is the proof's");
@@ -148,14 +149,14 @@ fn three_chained_calls_fold_into_one_receipt_a_fresh_verifier_checks() {
     // the proof is refused under it, under the envelope of other parameters and without one.
     let mut swapped = roots.clone();
     swapped.swap(0, 1);
-    let other = envelope_v.statement(&prog, RUN_ID, &swapped, &blocks).unwrap();
+    let other = envelope_v.statement(&prog, RUN_ID, &swapped, &blocks, &reveals).unwrap();
     assert!(prog.verify(&other, &proof, &envelope_v.policy(PROFILE)).is_err());
-    let other = envelope_v.statement(&prog, &[0; 32], &roots, &blocks).unwrap();
+    let other = envelope_v.statement(&prog, &[0; 32], &roots, &blocks, &reveals).unwrap();
     assert!(prog.verify(&other, &proof, &envelope_v.policy(PROFILE)).is_err());
-    assert!(envelope_v.statement(&prog, RUN_ID, &roots[..2], &blocks[..2]).is_err());
-    let wider = RunEnvelope::for_params(&prog, &RunParams { events: 4 * RunParams::AGENT_TURN.events, ..RunParams::AGENT_TURN }, 3).unwrap();
+    assert!(envelope_v.statement(&prog, RUN_ID, &roots[..2], &blocks[..2], &reveals[..2]).is_err());
+    let wider = RunEnvelope::for_params(&prog, &RunParams { events: 4 * RunParams::SHORT_TOOL_TURN.events, ..RunParams::SHORT_TOOL_TURN }, 3).unwrap();
     assert_ne!(wider.envelope, envelope_v.envelope);
-    let wider_statement = wider.statement(&prog, RUN_ID, &roots, &blocks).unwrap();
+    let wider_statement = wider.statement(&prog, RUN_ID, &roots, &blocks, &reveals).unwrap();
     assert!(prog.verify(&wider_statement, &proof, &wider.policy(PROFILE)).is_err());
     assert!(prog.verify(&statement, &proof, &SemHidingPolicy::new(PROFILE)).is_err());
     let mut reordered = links(&verified);
@@ -182,7 +183,8 @@ fn three_chained_calls_fold_into_one_receipt_a_fresh_verifier_checks() {
         &reveals_b[0],
     )
     .unwrap();
-    let statement_b = envelope_v.statement(&prog, RUN_ID, &[root_b; 3], &[blocks[2]; 3]).unwrap();
+    let shapes_b = vec![reveals_b[0].clone(); 3];
+    let statement_b = envelope_v.statement(&prog, RUN_ID, &[root_b; 3], &[blocks[2]; 3], &shapes_b).unwrap();
     prog.verify(&statement_b, &proof_b, &envelope_v.policy(PROFILE)).unwrap();
     assert_eq!(proof_b.trace_shape, proof.trace_shape);
     assert_eq!(silhouette(&proof_b), silhouette(&proof));
@@ -191,14 +193,43 @@ fn three_chained_calls_fold_into_one_receipt_a_fresh_verifier_checks() {
     };
     assert_eq!(same_fields(&statement_b), same_fields(&statement));
     let committed: Vec<u64> = blocks.iter().map(|b| committed_runs(b).unwrap()).collect();
-    assert_eq!(statement.ret0, envelope.root_cell(&committed));
-    assert_eq!(statement_b.ret0, envelope.root_cell(&[committed[2]; 3]));
+    assert_eq!(statement.ret0, envelope.root_cell(&committed, &reveals));
+    assert_eq!(statement_b.ret0, envelope.root_cell(&[committed[2]; 3], &shapes_b));
+
+    // The same run under the envelope of an agent turn, and without an envelope: what hiding costs.
+    let agent = RunEnvelope::for_params(&prog, &RunParams::AGENT_TURN, 3).unwrap();
+    let (exec_agent, _) = execute_run(&prog, &agent, RUN_ID, &calls).unwrap();
+    let t = Instant::now();
+    let proof_agent = prog.prove(&exec_agent, &SemProveOptions::with_fixed_seed_for_testing(agent.policy(PROFILE), [0x73; 32])).unwrap();
+    let prove_agent = t.elapsed();
+    let t = Instant::now();
+    prog.verify(&agent.statement(&prog, RUN_ID, &roots, &blocks, &reveals).unwrap(), &proof_agent, &agent.policy(PROFILE)).unwrap();
+    let verify_agent = t.elapsed();
+    let t = Instant::now();
+    let proof_plain = prog.prove(&execution, &SemProveOptions::with_fixed_seed_for_testing(SemHidingPolicy::new(PROFILE), [0x74; 32])).unwrap();
+    let prove_plain = t.elapsed();
+    let t = Instant::now();
+    prog.verify(&execution.statement, &proof_plain, &SemHidingPolicy::new(PROFILE)).unwrap();
+    let verify_plain = t.elapsed();
+    println!(
+        "agent turn: lanes per region (log2) {:?}, arena 2^{}, sponge table 2^{}; receipt {} B, prove {prove_agent:?}, verify {verify_agent:?}",
+        agent.envelope.region_lane_vars,
+        agent.envelope.arena.unwrap().log_k,
+        agent.envelope.hash_log_instances.unwrap(),
+        proof_agent.to_bytes().len()
+    );
+    println!(
+        "no envelope: trace shape {:?}; receipt {} B, prove {prove_plain:?}, verify {verify_plain:?}",
+        proof_plain.trace_shape,
+        proof_plain.to_bytes().len()
+    );
 
     let public: usize = verified
         .iter()
         .map(|v| v.statement_bytes.len() + v.receipt.request_records.iter().chain(&v.receipt.response_records).map(Vec::len).sum::<usize>())
         .sum();
     for r in &reveals {
+        let r = r.model_api().expect("a model API's response");
         assert_eq!((r.model.as_slice(), r.stop.as_slice()), (&b"\"claude-opus-4-5\""[..], &b"\"end_turn\""[..]));
     }
     println!(
