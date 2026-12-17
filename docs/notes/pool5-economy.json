@@ -1,0 +1,867 @@
+{
+  "kind": "Synthetic note simulation priced from archived local gas. No chain execution.",
+  "receiptSources": [
+    "pool5-next.json",
+    "p3-paired-exits.json"
+  ],
+  "prices": {
+    "firstDeposit": 154498,
+    "furtherDeposit": 88250,
+    "singleSend": 11259038,
+    "twoSend": 11261648,
+    "threeSend": 11259856,
+    "publish": 74842,
+    "singleExit": 11069044,
+    "pairExit": 11075310,
+    "direct8": 90316079,
+    "shared8": 64823529,
+    "certificate8": 8471332,
+    "memoBytes": 6386,
+    "weiPerGas": 758122594
+  },
+  "wallets": 10,
+  "depositUnitsEach": 60,
+  "seed": 151216,
+  "sweepCount": 256,
+  "paymentUnits": 267,
+  "arrivalCounts": [
+    14,
+    17,
+    16,
+    10,
+    14,
+    11,
+    18
+  ],
+  "intentSha256": "8f33861abdda295295da4df3f23a3776e88aefd30e17cd38f8d7ab767e55b1ac",
+  "modelLowerBoundGas": 618750592,
+  "trace": {
+    "single": {
+      "sends": 100,
+      "fanout": [
+        0,
+        100,
+        0,
+        0
+      ],
+      "feeOutputs": 0,
+      "changeOrSelf": 57,
+      "oneInputSends": 100,
+      "preExitNotes": [
+        7,
+        9,
+        9,
+        5,
+        7,
+        9,
+        12,
+        4,
+        2,
+        3
+      ],
+      "peakNotesPerHolder": 12,
+      "exitProofs": 37,
+      "singleExits": 7,
+      "payouts": [
+        49,
+        57,
+        72,
+        53,
+        63,
+        81,
+        72,
+        51,
+        46,
+        56
+      ],
+      "spendProofs": 137,
+      "directTx": 247,
+      "positiveOutputs": 157,
+      "memoBytesPerColdWallet": 638600,
+      "leafCount": 310,
+      "burnCount": 274,
+      "requiredWaves": 19,
+      "waveWidths": [
+        10,
+        3,
+        1,
+        9,
+        6,
+        2,
+        8,
+        5,
+        3,
+        7,
+        3,
+        9,
+        4,
+        1,
+        8,
+        3,
+        9,
+        6,
+        3
+      ],
+      "waitSlots": {
+        "0": 100
+      },
+      "depthWithinWindow": {
+        "1": 60,
+        "2": 30,
+        "3": 10
+      },
+      "readyGroups8": 6,
+      "matchedBookSaving": 152955300,
+      "abandonedBookCost": 50827992,
+      "gas": {
+        "funding": 948748,
+        "sends": 1125903800,
+        "publications": 7484200,
+        "exits": 409742608,
+        "allIn": 1544079356,
+        "singleOnlyExitPenalty": 331883340
+      },
+      "gasFeesWei": "1170601446712569464"
+    },
+    "two": {
+      "sends": 70,
+      "fanout": [
+        0,
+        40,
+        30,
+        0
+      ],
+      "feeOutputs": 0,
+      "changeOrSelf": 45,
+      "oneInputSends": 70,
+      "preExitNotes": [
+        7,
+        11,
+        13,
+        5,
+        9,
+        13,
+        13,
+        6,
+        3,
+        5
+      ],
+      "peakNotesPerHolder": 13,
+      "exitProofs": 47,
+      "singleExits": 9,
+      "payouts": [
+        49,
+        57,
+        72,
+        53,
+        63,
+        81,
+        72,
+        51,
+        46,
+        56
+      ],
+      "spendProofs": 117,
+      "directTx": 197,
+      "positiveOutputs": 145,
+      "memoBytesPerColdWallet": 447020,
+      "leafCount": 220,
+      "burnCount": 234,
+      "requiredWaves": 12,
+      "waveWidths": [
+        10,
+        1,
+        9,
+        2,
+        8,
+        3,
+        7,
+        9,
+        1,
+        8,
+        9,
+        3
+      ],
+      "waitSlots": {
+        "0": 100
+      },
+      "depthWithinWindow": {
+        "1": 90,
+        "2": 10
+      },
+      "readyGroups8": 6,
+      "matchedBookSaving": 152955300,
+      "abandonedBookCost": 50827992,
+      "gas": {
+        "funding": 948748,
+        "sends": 788210960,
+        "publications": 5238940,
+        "exits": 520483176,
+        "allIn": 1314881824,
+        "singleOnlyExitPenalty": 420385564
+      },
+      "gasFeesWei": "996841619214331456"
+    },
+    "browser": {
+      "sends": 68,
+      "fanout": [
+        0,
+        38,
+        28,
+        2
+      ],
+      "feeOutputs": 0,
+      "changeOrSelf": 45,
+      "oneInputSends": 66,
+      "preExitNotes": [
+        7,
+        11,
+        13,
+        5,
+        9,
+        13,
+        13,
+        6,
+        3,
+        5
+      ],
+      "peakNotesPerHolder": 13,
+      "exitProofs": 47,
+      "singleExits": 9,
+      "payouts": [
+        49,
+        57,
+        72,
+        53,
+        63,
+        81,
+        72,
+        51,
+        46,
+        56
+      ],
+      "spendProofs": 115,
+      "directTx": 193,
+      "positiveOutputs": 145,
+      "memoBytesPerColdWallet": 434248,
+      "leafCount": 214,
+      "burnCount": 230,
+      "requiredWaves": 12,
+      "waveWidths": [
+        10,
+        1,
+        9,
+        2,
+        8,
+        2,
+        7,
+        9,
+        1,
+        8,
+        9,
+        2
+      ],
+      "waitSlots": {
+        "0": 100
+      },
+      "depthWithinWindow": {
+        "1": 92,
+        "2": 8
+      },
+      "readyGroups8": 6,
+      "matchedBookSaving": 152955300,
+      "abandonedBookCost": 50827992,
+      "gas": {
+        "funding": 948748,
+        "sends": 765689300,
+        "publications": 5089256,
+        "exits": 520483176,
+        "allIn": 1292210480,
+        "singleOnlyExitPenalty": 420385564
+      },
+      "gasFeesWei": "979653961091585120"
+    },
+    "pairFirst": {
+      "sends": 69,
+      "fanout": [
+        0,
+        39,
+        29,
+        1
+      ],
+      "feeOutputs": 0,
+      "changeOrSelf": 58,
+      "oneInputSends": 13,
+      "preExitNotes": [
+        3,
+        5,
+        6,
+        2,
+        4,
+        8,
+        9,
+        4,
+        1,
+        1
+      ],
+      "peakNotesPerHolder": 9,
+      "exitProofs": 24,
+      "singleExits": 5,
+      "payouts": [
+        49,
+        57,
+        72,
+        53,
+        63,
+        81,
+        72,
+        51,
+        46,
+        56
+      ],
+      "spendProofs": 93,
+      "directTx": 172,
+      "positiveOutputs": 158,
+      "memoBytesPerColdWallet": 440634,
+      "leafCount": 217,
+      "burnCount": 186,
+      "requiredWaves": 12,
+      "waveWidths": [
+        10,
+        1,
+        9,
+        2,
+        8,
+        2,
+        7,
+        9,
+        1,
+        8,
+        9,
+        3
+      ],
+      "waitSlots": {
+        "0": 100
+      },
+      "depthWithinWindow": {
+        "1": 91,
+        "2": 9
+      },
+      "readyGroups8": 6,
+      "matchedBookSaving": 152955300,
+      "abandonedBookCost": 50827992,
+      "gas": {
+        "funding": 948748,
+        "sends": 776950130,
+        "publications": 5164098,
+        "exits": 265776110,
+        "allIn": 1048839086,
+        "singleOnlyExitPenalty": 210192782
+      },
+      "gasFeesWei": "795148608566909084"
+    },
+    "pairFirstWait": {
+      "sends": 61,
+      "fanout": [
+        0,
+        26,
+        31,
+        4
+      ],
+      "feeOutputs": 0,
+      "changeOrSelf": 44,
+      "oneInputSends": 14,
+      "preExitNotes": [
+        2,
+        6,
+        8,
+        3,
+        5,
+        8,
+        8,
+        3,
+        2,
+        1
+      ],
+      "peakNotesPerHolder": 8,
+      "exitProofs": 25,
+      "singleExits": 4,
+      "payouts": [
+        49,
+        57,
+        72,
+        53,
+        63,
+        81,
+        72,
+        51,
+        46,
+        56
+      ],
+      "spendProofs": 86,
+      "directTx": 157,
+      "positiveOutputs": 144,
+      "memoBytesPerColdWallet": 389546,
+      "leafCount": 193,
+      "burnCount": 172,
+      "requiredWaves": 11,
+      "waveWidths": [
+        10,
+        7,
+        3,
+        10,
+        4,
+        1,
+        10,
+        3,
+        1,
+        9,
+        3
+      ],
+      "waitSlots": {
+        "0": 56,
+        "1": 44
+      },
+      "depthWithinWindow": {
+        "1": 72,
+        "2": 22,
+        "3": 6
+      },
+      "readyGroups8": 4,
+      "matchedBookSaving": 101970200,
+      "abandonedBookCost": 33885328,
+      "gas": {
+        "funding": 948748,
+        "sends": 686885500,
+        "publications": 4565362,
+        "exits": 276857686,
+        "allIn": 969257296,
+        "singleOnlyExitPenalty": 232318338
+      },
+      "gasFeesWei": "734815855496945824"
+    },
+    "feeNote": {
+      "sends": 89,
+      "fanout": [
+        0,
+        78,
+        11,
+        0
+      ],
+      "feeOutputs": 89,
+      "changeOrSelf": 71,
+      "oneInputSends": 34,
+      "preExitNotes": [
+        1,
+        5,
+        6,
+        2,
+        5,
+        7,
+        6,
+        3,
+        1,
+        1,
+        89
+      ],
+      "peakNotesPerHolder": 89,
+      "exitProofs": 67,
+      "singleExits": 8,
+      "payouts": [
+        40,
+        47,
+        65,
+        45,
+        54,
+        73,
+        63,
+        41,
+        37,
+        46,
+        89
+      ],
+      "spendProofs": 156,
+      "directTx": 255,
+      "positiveOutputs": 260,
+      "memoBytesPerColdWallet": 568354,
+      "leafCount": 277,
+      "burnCount": 312,
+      "requiredWaves": 19,
+      "waveWidths": [
+        10,
+        3,
+        1,
+        9,
+        5,
+        2,
+        8,
+        5,
+        2,
+        7,
+        1,
+        9,
+        2,
+        1,
+        8,
+        2,
+        9,
+        3,
+        2
+      ],
+      "waitSlots": {
+        "0": 100
+      },
+      "depthWithinWindow": {
+        "1": 70,
+        "2": 22,
+        "3": 8
+      },
+      "readyGroups8": 6,
+      "matchedBookSaving": 152955300,
+      "abandonedBookCost": 50827992,
+      "gas": {
+        "funding": 948748,
+        "sends": 1002266960,
+        "publications": 6660938,
+        "exits": 741995642,
+        "allIn": 1751872288,
+        "singleOnlyExitPenalty": 652703902
+      },
+      "gasFeesWei": "1328133963335275072"
+    }
+  },
+  "recirculation": {
+    "depositUnitsEach": 6,
+    "paymentUnits": 300,
+    "trace": {
+      "single": {
+        "sends": 110,
+        "fanout": [
+          10,
+          100,
+          0,
+          0
+        ],
+        "feeOutputs": 0,
+        "changeOrSelf": 60,
+        "oneInputSends": 80,
+        "preExitNotes": [
+          3,
+          3,
+          3,
+          3,
+          3,
+          3,
+          3,
+          3,
+          3,
+          3
+        ],
+        "peakNotesPerHolder": 4,
+        "exitProofs": 20,
+        "singleExits": 10,
+        "payouts": [
+          6,
+          6,
+          6,
+          6,
+          6,
+          6,
+          6,
+          6,
+          6,
+          6
+        ],
+        "spendProofs": 130,
+        "directTx": 250,
+        "positiveOutputs": 160,
+        "memoBytesPerColdWallet": 702460,
+        "leafCount": 340,
+        "burnCount": 260,
+        "requiredWaves": 11,
+        "waveWidths": [
+          10,
+          10,
+          10,
+          10,
+          10,
+          10,
+          10,
+          10,
+          10,
+          10,
+          10
+        ],
+        "waitSlots": {
+          "0": 100
+        },
+        "depthWithinWindow": {
+          "1": 40,
+          "2": 40,
+          "3": 20
+        },
+        "readyGroups8": 11,
+        "matchedBookSaving": 280418050,
+        "abandonedBookCost": 93184652,
+        "gas": {
+          "funding": 948748,
+          "sends": 1238494180,
+          "publications": 8232620,
+          "exits": 221443540,
+          "allIn": 1469119088,
+          "singleOnlyExitPenalty": 110627780
+        },
+        "gasFeesWei": "1113772373889474272"
+      },
+      "browser": {
+        "sends": 60,
+        "fanout": [
+          10,
+          20,
+          10,
+          20
+        ],
+        "feeOutputs": 0,
+        "changeOrSelf": 10,
+        "oneInputSends": 30,
+        "preExitNotes": [
+          3,
+          3,
+          3,
+          3,
+          3,
+          3,
+          3,
+          3,
+          3,
+          3
+        ],
+        "peakNotesPerHolder": 3,
+        "exitProofs": 20,
+        "singleExits": 10,
+        "payouts": [
+          6,
+          6,
+          6,
+          6,
+          6,
+          6,
+          6,
+          6,
+          6,
+          6
+        ],
+        "spendProofs": 80,
+        "directTx": 150,
+        "positiveOutputs": 110,
+        "memoBytesPerColdWallet": 383160,
+        "leafCount": 190,
+        "burnCount": 160,
+        "requiredWaves": 6,
+        "waveWidths": [
+          10,
+          10,
+          10,
+          10,
+          10,
+          10
+        ],
+        "waitSlots": {
+          "0": 100
+        },
+        "depthWithinWindow": {
+          "1": 90,
+          "2": 10
+        },
+        "readyGroups8": 6,
+        "matchedBookSaving": 152955300,
+        "abandonedBookCost": 50827992,
+        "gas": {
+          "funding": 948748,
+          "sends": 675584740,
+          "publications": 4490520,
+          "exits": 221443540,
+          "allIn": 902467548,
+          "singleOnlyExitPenalty": 110627780
+        },
+        "gasFeesWei": "684181038490579512"
+      },
+      "pairFirst": {
+        "sends": 60,
+        "fanout": [
+          10,
+          20,
+          10,
+          20
+        ],
+        "feeOutputs": 0,
+        "changeOrSelf": 10,
+        "oneInputSends": 30,
+        "preExitNotes": [
+          3,
+          3,
+          3,
+          3,
+          3,
+          3,
+          3,
+          3,
+          3,
+          3
+        ],
+        "peakNotesPerHolder": 3,
+        "exitProofs": 20,
+        "singleExits": 10,
+        "payouts": [
+          6,
+          6,
+          6,
+          6,
+          6,
+          6,
+          6,
+          6,
+          6,
+          6
+        ],
+        "spendProofs": 80,
+        "directTx": 150,
+        "positiveOutputs": 110,
+        "memoBytesPerColdWallet": 383160,
+        "leafCount": 190,
+        "burnCount": 160,
+        "requiredWaves": 6,
+        "waveWidths": [
+          10,
+          10,
+          10,
+          10,
+          10,
+          10
+        ],
+        "waitSlots": {
+          "0": 100
+        },
+        "depthWithinWindow": {
+          "1": 90,
+          "2": 10
+        },
+        "readyGroups8": 6,
+        "matchedBookSaving": 152955300,
+        "abandonedBookCost": 50827992,
+        "gas": {
+          "funding": 948748,
+          "sends": 675584740,
+          "publications": 4490520,
+          "exits": 221443540,
+          "allIn": 902467548,
+          "singleOnlyExitPenalty": 110627780
+        },
+        "gasFeesWei": "684181038490579512"
+      }
+    }
+  },
+  "coarseSweep": {
+    "single": {
+      "lowerCostThanBrowser": 0,
+      "minGas": 1466577250,
+      "medianGas": 1544091888.0,
+      "maxGas": 1588393128,
+      "medianProofs": 137.0,
+      "medianTriples": 0.0,
+      "medianBooks": 6.0
+    },
+    "two": {
+      "lowerCostThanBrowser": 0,
+      "minGas": 1237392250,
+      "medianGas": 1303819046.0,
+      "maxGas": 1348120286,
+      "medianProofs": 116.0,
+      "medianTriples": 0.0,
+      "medianBooks": 6.0
+    },
+    "browser": {
+      "lowerCostThanBrowser": 0,
+      "minGas": 1180466060,
+      "medianGas": 1269951610.0,
+      "maxGas": 1325988464,
+      "medianProofs": 113.0,
+      "medianTriples": 2.0,
+      "medianBooks": 6.0
+    },
+    "pairFirst": {
+      "lowerCostThanBrowser": 256,
+      "minGas": 1004283750,
+      "medianGas": 1048851618.0,
+      "maxGas": 1115538776,
+      "medianProofs": 93.0,
+      "medianTriples": 2.0,
+      "medianBooks": 6.0
+    },
+    "pairFirstWait": {
+      "lowerCostThanBrowser": 256,
+      "minGas": 934486802,
+      "medianGas": 990625640.0,
+      "maxGas": 1047559286,
+      "medianProofs": 88.0,
+      "medianTriples": 3.0,
+      "medianBooks": 4.0
+    },
+    "feeNote": {
+      "lowerCostThanBrowser": 0,
+      "minGas": 1696245298,
+      "medianGas": 1786153239.0,
+      "maxGas": 1887142756,
+      "medianProofs": 159.0,
+      "medianTriples": 0.0,
+      "medianBooks": 6.0
+    }
+  },
+  "fineSweep": {
+    "single": {
+      "lowerCostThanBrowser": 0,
+      "minGas": 1754535310,
+      "medianGas": 1776667132.0,
+      "maxGas": 1798792688,
+      "medianProofs": 158.0,
+      "medianTriples": 0.0,
+      "medianBooks": 6.0
+    },
+    "two": {
+      "lowerCostThanBrowser": 0,
+      "minGas": 1403534432,
+      "medianGas": 1436729032.0,
+      "maxGas": 1458854588,
+      "medianProofs": 128.0,
+      "medianTriples": 0.0,
+      "medianBooks": 6.0
+    },
+    "browser": {
+      "lowerCostThanBrowser": 0,
+      "minGas": 1403534432,
+      "medianGas": 1436729032.0,
+      "maxGas": 1458854588,
+      "medianProofs": 128.0,
+      "medianTriples": 0.0,
+      "medianBooks": 6.0
+    },
+    "pairFirst": {
+      "lowerCostThanBrowser": 256,
+      "minGas": 1093406954,
+      "medianGas": 1126626618.0,
+      "maxGas": 1170902794,
+      "medianProofs": 100.0,
+      "medianTriples": 0.0,
+      "medianBooks": 6.0
+    },
+    "pairFirstWait": {
+      "lowerCostThanBrowser": 256,
+      "minGas": 1034965150,
+      "medianGas": 1069470880.0,
+      "maxGas": 1125583980,
+      "medianProofs": 95.0,
+      "medianTriples": 0.0,
+      "medianBooks": 4.0
+    }
+  }
+}
