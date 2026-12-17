@@ -8,8 +8,6 @@
 //! * zero checks `sum coeff * V_{j+1}[left] * V_{j+1}[right]`, each with a global index `k`, folded
 //!   into two accumulator wires `o1`, `o2` of `V_j` with weights `z1^k`, `z2^k` drawn after the
 //!   commitment (`(0, 1)` at layer 0, `(1, 2)` above it, relayed down by `one * acc` entries),
-//! * optionally (standalone proofs, last layer only) pinned public bits `bit - b` folded the same
-//!   way.
 //!
 //! The circuit holds iff `V_0 = 0` for random `z1, z2`, which except with probability
 //! `num_checks / |F|` per accumulator means every check vanishes. Wire 0 of every intermediate
@@ -23,10 +21,8 @@
 //! ([`copy_factor`]; `Dsig.Sidecar.Succinct.wiringMle_stack`, `prefixPair_eq`), so its work does not
 //! grow with `n`.
 //!
-//! Producers: the NIST P-256 ECDSA circuit ([`crate::ecdsa`]) is emitted by Rust code onto the
-//! builder; circuits authored and proved in Lean arrive as `QCR1` bytes ([`crate::qcir`]).
+//! Producers: circuits authored and proved in Lean arrive as `QCR1` bytes ([`crate::qcir`]).
 
-use std::collections::HashMap;
 
 use dsig_field::par;
 
@@ -99,17 +95,13 @@ pub(crate) struct LayerTemplate<B: PrimeField> {
     pub log_in: usize,
     pub o1: u32,
     pub o2: u32,
-    pub one_wire_in: u32,
     pub static_entries: Vec<StaticEntry<B>>,
     pub zero_checks: Vec<ZeroCheck>,
     pub zero_terms: Vec<ZeroTerm<B>>,
-    /// Last layer only: `(check_idx, bit_wire)` of the bits pinned to public values.
-    pub pub_bit_checks: Vec<(u32, u32)>,
 }
 
 /// A compiled circuit of depth `layers.len()`, run as `copies` copies.
 pub struct Template<B: PrimeField> {
-    pub(crate) one_wire: usize,
     pub(crate) num_checks: usize,
     /// Input bits of each GKR layer, the copy bits included.
     pub(crate) log_ins: Vec<usize>,
@@ -158,7 +150,6 @@ impl<B: PrimeField> Template<B> {
     /// `n` copies of this one-copy template, each in its own power-of-two block at every layer.
     pub fn stacked(mut self, n: usize) -> Self {
         assert!(n >= 1 && self.copies == 1, "stack a one-copy template");
-        assert!(self.layers.iter().all(|l| l.pub_bit_checks.is_empty()), "copies pin public values in the input");
         self.copies = n;
         self.log_copies = clog2(n);
         for l in &mut self.log_ins {
@@ -169,22 +160,17 @@ impl<B: PrimeField> Template<B> {
     pub fn num_checks(&self) -> usize {
         self.num_checks
     }
-    /// Number of public bits the standalone mode pins.
-    pub fn num_pub_bits(&self) -> usize {
-        self.layers.last().map_or(0, |l| l.pub_bit_checks.len())
-    }
     /// Static entries plus zero-check terms, per layer (a size measure).
     pub fn layer_sizes(&self) -> Vec<(usize, usize)> {
         self.layers.iter().map(|l| (l.static_entries.len(), l.zero_terms.len())).collect()
     }
 }
 
-/// One template layer bound to this proof's `z` powers and public bits.
+/// One template layer bound to this proof's `z` powers.
 pub(crate) struct LayerView<'a, B: PrimeField> {
     tmpl: &'a LayerTemplate<B>,
     z1_pows: &'a [B],
     z2_pows: &'a [B],
-    pub_bits: Option<&'a [bool]>,
     copies: usize,
     log_copies: usize,
 }
@@ -207,17 +193,13 @@ pub(crate) fn make_layer_views<'a, B: PrimeField>(
     tmpl: &'a Template<B>,
     z1_pows: &'a [B],
     z2_pows: &'a [B],
-    pub_bits: Option<&'a [bool]>,
 ) -> Vec<LayerView<'a, B>> {
-    let last = tmpl.layers.len() - 1;
     tmpl.layers
         .iter()
-        .enumerate()
-        .map(|(l, t)| LayerView {
+        .map(|t| LayerView {
             tmpl: t,
             z1_pows,
             z2_pows,
-            pub_bits: if l == last { pub_bits } else { None },
             copies: tmpl.copies,
             log_copies: tmpl.log_copies,
         })
@@ -298,17 +280,6 @@ impl<'a, B: PrimeField> LayerView<'a, B> {
                 out[o2] += self.z2_pows[k] * val;
             }
         }
-        if let Some(pbits) = self.pub_bits {
-            let v_one = v_in[tmpl.one_wire_in as usize];
-            for (i, &(k, bw)) in tmpl.pub_bit_checks.iter().enumerate() {
-                let diff = if pbits[i] { v_in[bw as usize] - v_one } else { v_in[bw as usize] };
-                if !diff.is_zero() && !v_one.is_zero() {
-                    let val = v_one * diff;
-                    out[o1] += self.z1_pows[k as usize] * val;
-                    out[o2] += self.z2_pows[k as usize] * val;
-                }
-            }
-        }
     }
 
     fn phase1_copy<S: Scalar<Base = B>>(&self, w_g: &[S], v_next_base: &[B], a_tbl: &mut [S]) {
@@ -374,27 +345,6 @@ impl<'a, B: PrimeField> LayerView<'a, B> {
             }
         }
 
-        if let Some(pbits) = self.pub_bits {
-            if !tmpl.pub_bit_checks.is_empty() {
-                let one_in = tmpl.one_wire_in as usize;
-                let v_one = v_next_base[one_in];
-                let mut sum_z1 = B::ZERO;
-                let mut sum_z2 = B::ZERO;
-                for (i, &(k, bw)) in tmpl.pub_bit_checks.iter().enumerate() {
-                    let diff = if pbits[i] { v_next_base[bw as usize] - v_one } else { v_next_base[bw as usize] };
-                    if !diff.is_zero() {
-                        sum_z1 += self.z1_pows[k as usize] * diff;
-                        sum_z2 += self.z2_pows[k as usize] * diff;
-                    }
-                }
-                if !sum_z1.is_zero() {
-                    a_tbl[one_in] += w1.mul_base(sum_z1);
-                }
-                if !sum_z2.is_zero() {
-                    a_tbl[one_in] += w2.mul_base(sum_z2);
-                }
-            }
-        }
     }
 
     fn phase2_copy<S: Scalar<Base = B>>(&self, w_g: &[S], eq_u: &[S], h_tbl: &mut [S]) {
@@ -434,26 +384,6 @@ impl<'a, B: PrimeField> LayerView<'a, B> {
             }
         }
 
-        if let Some(pbits) = self.pub_bits {
-            if !tmpl.pub_bit_checks.is_empty() {
-                let one_in = tmpl.one_wire_in as usize;
-                let eu_one = eq_u[one_in];
-                let w1_eu = w1 * eu_one;
-                let w2_eu = w2 * eu_one;
-                let mut sum_z1_bits = B::ZERO;
-                let mut sum_z2_bits = B::ZERO;
-                for (i, &(k, bw)) in tmpl.pub_bit_checks.iter().enumerate() {
-                    let z1k = self.z1_pows[k as usize];
-                    let z2k = self.z2_pows[k as usize];
-                    h_tbl[bw as usize] += w1_eu.mul_base(z1k) + w2_eu.mul_base(z2k);
-                    if pbits[i] {
-                        sum_z1_bits += z1k;
-                        sum_z2_bits += z2k;
-                    }
-                }
-                h_tbl[one_in] -= w1_eu.mul_base(sum_z1_bits) + w2_eu.mul_base(sum_z2_bits);
-            }
-        }
     }
 
     fn wiring_copy<S: Scalar<Base = B>>(&self, w_g: &[S], eq_u: &[S], eq_v: &[S]) -> S {
@@ -500,32 +430,6 @@ impl<'a, B: PrimeField> LayerView<'a, B> {
             S::wide_add_prod_base(&mut acc2, chk_val, self.z2_pows[k]);
         }
 
-        if let Some(pbits) = self.pub_bits {
-            if !tmpl.pub_bit_checks.is_empty() {
-                let one_in = tmpl.one_wire_in as usize;
-                let mut w1_ev = S::wide_zero();
-                let mut w2_ev = S::wide_zero();
-                let mut b1_sum = B::ZERO;
-                let mut b2_sum = B::ZERO;
-                for (i, &(k, bw)) in tmpl.pub_bit_checks.iter().enumerate() {
-                    let z1k = self.z1_pows[k as usize];
-                    let z2k = self.z2_pows[k as usize];
-                    let ev = eq_v[bw as usize];
-                    S::wide_add_prod_base(&mut w1_ev, ev, z1k);
-                    S::wide_add_prod_base(&mut w2_ev, ev, z2k);
-                    if pbits[i] {
-                        b1_sum += z1k;
-                        b2_sum += z2k;
-                    }
-                }
-                let ev_one = eq_v[one_in];
-                let eu_one = eq_u[one_in];
-                let p1 = S::wide_reduce(w1_ev) - ev_one.mul_base(b1_sum);
-                let p2 = S::wide_reduce(w2_ev) - ev_one.mul_base(b2_sum);
-                S::wide_add_prod(&mut total, w_g[tmpl.o1 as usize] * eu_one, p1);
-                S::wide_add_prod(&mut total, w_g[tmpl.o2 as usize] * eu_one, p2);
-            }
-        }
 
         if !tmpl.zero_checks.is_empty() {
             S::wide_add_prod(&mut total, w_g[tmpl.o1 as usize], S::wide_reduce(acc1));
@@ -572,51 +476,15 @@ impl<'a, B: PrimeField> QuadLayerOps<B> for LayerView<'a, B> {
 // Builder
 // ------------------------------------------------------------------------------------------------
 
-/// A linear combination `sum coeff * V[wire]` of wires at one level.
-#[derive(Clone, Debug)]
-pub(crate) struct LinRef<B: PrimeField> {
-    pub terms: Vec<(u32, B)>,
-}
 
-impl<B: PrimeField> LinRef<B> {
-    pub fn zero() -> Self {
-        Self { terms: Vec::new() }
-    }
-    pub fn wire(w: u32) -> Self {
-        Self { terms: vec![(w, B::ONE)] }
-    }
-    pub fn scaled(w: u32, c: B) -> Self {
-        if c.is_zero() { Self::zero() } else { Self { terms: vec![(w, c)] } }
-    }
-    pub fn add_term(&mut self, w: u32, c: B) {
-        if !c.is_zero() {
-            self.terms.push((w, c));
-        }
-    }
-    pub fn combine(items: &[(&LinRef<B>, B)]) -> Self {
-        let mut terms = Vec::new();
-        for &(lr, scale) in items {
-            if scale.is_zero() {
-                continue;
-            }
-            for &(w, c) in &lr.terms {
-                terms.push((w, c * scale));
-            }
-        }
-        Self { terms }
-    }
-}
 
 /// A depth-`depth` layered quadratic stage tape. Level `depth` is the input; level `0` the output.
 pub(crate) struct TemplateBuilder<B: PrimeField> {
     depth: usize,
-    one_wire_input: usize,
     log_input: usize,
     next_wire: Vec<u32>,
     static_entries: Vec<Vec<QuadEntry<B>>>,
     zero_checks: Vec<Vec<(u32, Vec<(u32, u32, B)>)>>,
-    pub_bit_checks: Vec<(u32, u32)>,
-    relays: Vec<HashMap<u32, u32>>,
     next_check_idx: u32,
 }
 
@@ -638,107 +506,21 @@ impl<B: PrimeField> TemplateBuilder<B> {
         static_entries[0].push(QuadEntry { out: 1, left: 0, right: 2, coeff: B::ONE });
         Self {
             depth,
-            one_wire_input,
             log_input,
             next_wire,
             static_entries,
             zero_checks: (0..depth).map(|_| Vec::new()).collect(),
-            pub_bit_checks: Vec::new(),
-            relays: (0..depth).map(|_| HashMap::new()).collect(),
             next_check_idx: 0,
         }
     }
 
-    /// The constant-one wire at `level` (the input's `one_wire`, else wire 0).
-    #[inline]
-    pub fn one_at(&self, level: usize) -> u32 {
-        if level == self.depth { self.one_wire_input as u32 } else { 0u32 }
-    }
 
-    #[inline]
-    pub fn alloc(&mut self, level: usize) -> u32 {
-        let w = self.next_wire[level];
-        self.next_wire[level] += 1;
-        w
-    }
 
-    /// Carry wire `w` of `src_level` down to `dst_level` through `one * w` entries (cached).
-    pub fn relay(&mut self, mut src_level: usize, mut w: u32, dst_level: usize) -> u32 {
-        debug_assert!(dst_level <= src_level);
-        while src_level > dst_level {
-            let target = src_level - 1;
-            if let Some(&cached) = self.relays[target].get(&w) {
-                w = cached;
-            } else {
-                let nw = self.alloc(target);
-                let one_b = self.one_at(src_level);
-                self.static_entries[target].push(QuadEntry { out: nw, left: one_b, right: w, coeff: B::ONE });
-                self.relays[target].insert(w, nw);
-                w = nw;
-            }
-            src_level = target;
-        }
-        w
-    }
 
-    /// A new wire at `level` equal to `a * b` over level `level + 1`.
-    pub fn mul_lin(&mut self, level: usize, a: &LinRef<B>, b: &LinRef<B>) -> u32 {
-        let out = self.alloc(level);
-        for &(u, cu) in &a.terms {
-            for &(v, cv) in &b.terms {
-                self.static_entries[level].push(QuadEntry { out, left: u, right: v, coeff: cu * cv });
-            }
-        }
-        out
-    }
 
-    /// A new wire at `level` equal to `sum sc * a * b`.
-    pub fn sum_mul_lin(&mut self, level: usize, pairs: &[(&LinRef<B>, &LinRef<B>, B)]) -> u32 {
-        let out = self.alloc(level);
-        for &(a, b, sc) in pairs {
-            if sc.is_zero() {
-                continue;
-            }
-            for &(u, cu) in &a.terms {
-                for &(v, cv) in &b.terms {
-                    self.static_entries[level].push(QuadEntry { out, left: u, right: v, coeff: sc * cu * cv });
-                }
-            }
-        }
-        out
-    }
 
-    /// A zero check at `level` over level `level + 1`: `sum sc * a * b = 0`.
-    pub fn record_zero_sum(&mut self, level: usize, pairs: &[(&LinRef<B>, &LinRef<B>, B)]) {
-        let idx = self.next_check_idx;
-        self.next_check_idx += 1;
-        let mut terms = Vec::new();
-        for &(a, b, sc) in pairs {
-            if sc.is_zero() {
-                continue;
-            }
-            for &(u, cu) in &a.terms {
-                for &(v, cv) in &b.terms {
-                    let (l, r) = if u <= v { (u, v) } else { (v, u) };
-                    terms.push((l, r, sc * cu * cv));
-                }
-            }
-        }
-        self.zero_checks[level].push((idx, terms));
-    }
 
-    /// A zero check at `level` of a linear form over level `level + 1`.
-    pub fn record_zero_lin(&mut self, level: usize, a: &LinRef<B>) {
-        let one_b = LinRef::wire(self.one_at(level + 1));
-        self.record_zero_sum(level, &[(a, &one_b, B::ONE)]);
-    }
 
-    /// Pin input wire `bit_wire` to a public bit (standalone mode).
-    pub fn record_pub_bit_check(&mut self, bit_wire: u32) {
-        let idx = self.next_check_idx;
-        self.next_check_idx += 1;
-        self.pub_bit_checks.push((idx, bit_wire));
-    }
 
     /// Add a raw entry `V_level[out] += coeff * V_{level+1}[left] * V_{level+1}[right]`, growing
     /// the level's wire count to cover `out`.
@@ -764,7 +546,6 @@ impl<B: PrimeField> TemplateBuilder<B> {
             log_sizes[l] = sz.trailing_zeros() as usize;
         }
         let log_ins: Vec<usize> = (0..depth).map(|l| log_sizes[l + 1]).collect();
-        let pub_bits_last = core::mem::take(&mut self.pub_bit_checks);
         let layers = (0..depth)
             .map(|l| {
                 let mut raw = core::mem::take(&mut self.static_entries[l]);
@@ -815,22 +596,18 @@ impl<B: PrimeField> TemplateBuilder<B> {
                 }
 
                 let (o1, o2) = if l == 0 { (0u32, 1u32) } else { (1u32, 2u32) };
-                let one_wire_in = if l + 1 == depth { self.one_wire_input as u32 } else { 0u32 };
                 LayerTemplate {
                     log_out: log_sizes[l],
                     log_in: log_sizes[l + 1],
                     o1,
                     o2,
-                    one_wire_in,
                     static_entries: merged,
                     zero_checks,
                     zero_terms,
-                    pub_bit_checks: if l + 1 == depth { pub_bits_last.clone() } else { Vec::new() },
                 }
             })
             .collect();
         Template {
-            one_wire: self.one_wire_input,
             num_checks: self.next_check_idx as usize,
             log_ins,
             layers,

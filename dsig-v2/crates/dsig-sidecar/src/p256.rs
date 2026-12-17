@@ -324,12 +324,20 @@ impl P256Proof {
         }
     }
 
-    pub fn byte_len(&self) -> usize {
+    /// The root, the GKR proof and the opening.
+    pub fn to_bytes(&self) -> Vec<u8> {
         let sc = single(self.profile());
-        match self {
-            Self::Everyday80(p) => p.byte_len(&sc.params),
-            Self::Standard128(p) => p.byte_len(&sc.params),
-        }
+        let (mut out, gkr, bf) = match self {
+            Self::Everyday80(p) => (p.commitment.root.clone(), p.gkr.to_bytes(), p.basefold.to_bytes(&sc.params)),
+            Self::Standard128(p) => (p.commitment.root.clone(), p.gkr.to_bytes(), p.basefold.to_bytes(&sc.params)),
+        };
+        out.extend(gkr);
+        out.extend(bf);
+        out
+    }
+
+    pub fn byte_len(&self) -> usize {
+        self.to_bytes().len()
     }
 }
 

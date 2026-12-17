@@ -9,7 +9,7 @@
 use std::time::Instant;
 
 use dsig_binfield::BinExt;
-use dsig_sidecar::CircleLinkedProof;
+use dsig_sidecar::p256::P256LinkedProof;
 use dsig_realcrypto::p256_ecdsa::{Modulus, N as P256_N, ProjectivePoint, U256, divrem_wide, inv_mod, verify_prehash};
 use dsig_realcrypto::sha256::sha256;
 use dsig_slab::zk::set_force_general_position_fails_for_test;
@@ -81,11 +81,8 @@ fn twins() -> (Statement, [Assertion; 2]) {
     (stmt, pair)
 }
 
-fn circle_root(p: &CircleLinkedProof) -> &[u8] {
-    match p {
-        CircleLinkedProof::Everyday80 { commitment, .. } => &commitment.root,
-        CircleLinkedProof::Standard128 { commitment, .. } => &commitment.root,
-    }
+fn circle_root(p: &P256LinkedProof) -> &[u8] {
+    p.commitment_root()
 }
 
 fn custom_origin_assertion(origin: &str, rp_id: &str) -> (Statement, Assertion) {
@@ -235,16 +232,16 @@ fn unified_spine_and_circle_p256_passkey_hides_twin_and_rejects_mutations() {
         // Tampered Circle-P256 PoW nonce rejected.
         let mut bad_pow = proofs[0].clone();
         match &mut bad_pow.p256 {
-            CircleLinkedProof::Everyday80 { basefold, .. } => basefold.pow_nonce ^= 1,
-            CircleLinkedProof::Standard128 { basefold, .. } => basefold.pow_nonce ^= 1,
+            P256LinkedProof::Everyday80(p) => p.basefold.pow_nonce ^= 1,
+            P256LinkedProof::Standard128(p) => p.basefold.pow_nonce ^= 1,
         }
         assert!(sys.verify_spine_with_profile(&stmt, profile, &bad_pow).is_err());
 
         // Tampered Quad-GKR message rejected.
         let mut bad_gkr = proofs[0].clone();
         match &mut bad_gkr.p256 {
-            CircleLinkedProof::Everyday80 { gkr, .. } => gkr.layers[0].y_u += dsig_sidecar::Fp256::ONE,
-            CircleLinkedProof::Standard128 { gkr, .. } => gkr.layers[0].y_u += dsig_sidecar::Fp256Ext2::ONE,
+            P256LinkedProof::Everyday80(p) => p.gkr.layers[0].y_u += dsig_sidecar::Fp256::ONE,
+            P256LinkedProof::Standard128(p) => p.gkr.layers[0].y_u += dsig_sidecar::Fp256Ext2::ONE,
         }
         assert!(sys.verify_spine_with_profile(&stmt, profile, &bad_gkr).is_err());
 

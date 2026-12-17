@@ -3,9 +3,8 @@
 //!
 //! One prover, generic over the base field ([`field::PrimeField`], [`field::Scalar`]):
 //! * a zero-knowledge layered quadratic GKR ([`quad_gkr`]) over circuits compiled to
-//!   [`template::Template`]s, either emitted by Rust (the NIST P-256 ECDSA circuit, [`ecdsa`]) or
-//!   authored and proved in Lean and loaded from `QCR1` bytes ([`qcir`], `n` copies per proof:
-//!   [`sidecar`]);
+//!   [`template::Template`]s, every one authored and proved in Lean and loaded from `QCR1` bytes
+//!   ([`qcir`], `n` copies per proof: [`sidecar`]);
 //! * a hiding BaseFold opening of the committed input ([`basefold`]), one round for a single
 //!   signature and multi-round for batches, over a folding domain ([`domain::FoldDomain`]):
 //!   the circle group for `p_256` (`2^96` divides `p_256 + 1`, [`circle`], Haböck–Levit–Papini
@@ -18,7 +17,7 @@
 //!   for any Lean circuit that declares a `linkRange`), or, when the shared
 //!   values are public, both verifiers reading the same bytes ([`ed25519::verify_batch`]).
 //!
-//! Instances: P-256 ECDSA standalone and passkey-linked ([`ecdsa`]); Ed25519 batches
+//! Instances: P-256 ECDSA standalone and passkey-linked ([`p256`], `Dsig.Sidecar.P256`); Ed25519 batches
 //! ([`ed25519`], `Dsig.Sidecar.Ed25519`, concluding the same `Core` predicate as the binary
 //! circuit); secp256k1 ECDSA and key recovery ([`secp256k1`], `Dsig.Sidecar.Secp256k1`);
 //! BLS12-381 aggregate verification, a chained key batch and one pairing check
@@ -33,7 +32,6 @@ pub mod basefold;
 pub mod bls12381;
 pub mod circle;
 pub mod domain;
-pub mod ecdsa;
 pub mod ed25519;
 pub mod ecfft;
 pub mod field;
@@ -53,11 +51,6 @@ pub mod template;
 pub use basefold::{
     BaseFoldError, CircleBaseFoldParams, CircleBaseFoldProof, CircleCommitment, CircleFoldRound,
     CircleP256Profile,
-};
-pub use ecdsa::{
-    CircleEcdsaError, CircleEcdsaLinked, CircleEcdsaProof, CircleLinkedCommitted,
-    CircleLinkedPhase2, CircleLinkedProof, prove_ecdsa, prove_ecdsa_with_profile, verify_ecdsa,
-    verify_ecdsa_with_profile,
 };
 pub use field::{PrimeField, Scalar};
 pub use fp256::{Fp256, Fp256Ext2};

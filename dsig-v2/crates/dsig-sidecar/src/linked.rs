@@ -193,7 +193,7 @@ impl<B: PrimeField> Sidecar<B> {
         let z1 = B::sample_transcript(&mut t);
         let z2 = B::sample_transcript(&mut t);
         let (z1p, z2p) = build_z_powers(self.template.num_checks(), z1, z2);
-        let layers = make_layer_views(&self.template, &z1p, &z2p, None);
+        let layers = make_layer_views(&self.template, &z1p, &z2p);
         let lin = quad_gkr::verify_layers(&self.input_map(pub_bits, &[]), &layers, self.gkr_mask_base, &proof.gkr, &mut t)?;
         let lin_ml = mac_link::verify_mac_link(&ml_slots, &challenges_a, macs, &proof.mac_link, &mut t)?;
         let gamma = S::sample_transcript(&mut t);
@@ -281,7 +281,7 @@ impl<B: PrimeField, S: Scalar<Base = B>> SidecarLinkedPhase2<'_, B, S> {
         let z1 = B::sample_transcript(t);
         let z2 = B::sample_transcript(t);
         let (z1p, z2p) = build_z_powers(sc.template.num_checks(), z1, z2);
-        let layers = make_layer_views(&sc.template, &z1p, &z2p, None);
+        let layers = make_layer_views(&sc.template, &z1p, &z2p);
         let vals = eval_all(&layers, c.v_in);
         if vals[0].iter().any(|v| !v.is_zero()) {
             return Err(SidecarError::Witness("the circuit does not hold on this witness"));

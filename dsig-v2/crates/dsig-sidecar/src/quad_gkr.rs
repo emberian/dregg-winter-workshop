@@ -629,7 +629,7 @@ pub(crate) trait InputMap<S: Scalar> {
     fn add_pins(&self, batch: &mut LinearBatch<S>, t: &mut Transcript);
 }
 
-/// The GKR's input layer is `V_D` itself, with the one at `one_wire` (the P-256 circuit).
+/// The GKR's input layer is `V_D` itself, with the one at `one_wire`.
 pub(crate) struct DirectInput {
     pub log_len: usize,
     pub one_wire: usize,
