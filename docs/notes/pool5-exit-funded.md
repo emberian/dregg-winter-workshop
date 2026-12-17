@@ -110,20 +110,27 @@ cryptographic soundness.
 
 ## Reproduce locally
 
-Use the [atomic S03 plan](pool5-atomic.md) for local chain 31337, nonce
-zero, the matching single-threaded Wasm library and warm native
-dependencies. Use absolute paths for the plan and Wasm directory.
+Plan the [atomic S03](pool5-atomic.md) deployment and the same deployment
+with ExitP for Anvil's first account on chain 31337 from nonce zero, with the
+matching single-threaded Wasm library and warm native dependencies.
 
 ```sh
 out=$(mktemp -d)
 export DSIG_THREADS=2 LEAN_NUM_THREADS=1 RAYON_NUM_THREADS=1
+anvil0=0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266
 scripts/build-pool5-private "$out/issuer"
-scripts/emit-pool5-private "$ATOMIC_PLAN" "$out/modules"
+scripts/emit-pool5 s03 31337 "$anvil0" 0 "$out/s03"
+scripts/emit-pool5 exitp 31337 "$anvil0" 0 "$out/exitp"
+cargo run --locked -p dreggference-p3 --bin pool5-plan -- "$out/s03" "$out/s03.json"
+cargo run --locked -p dreggference-p3 --bin pool5-plan -- "$out/exitp" "$out/exitp.json"
 cd dreggference/web
-node scripts/p3-exit-private-fund.mjs "$ATOMIC_PLAN" \
-  "$DREGGFI_WASM_OUT/dreggfi_vault.wasm" "$out/issuer" \
-  "$out/modules" "$out/results.json"
+node scripts/p3-exit-private-fund.mjs "$out/s03.json" "$out/exitp.json" \
+  "$DREGGFI_WASM_OUT/dreggfi_vault.wasm" "$out/issuer" "$out/results.json"
 ```
+
+The same deposit and ExitP withdrawal on chains 31337 and 11155111, natively:
+`POOL5_EXITP_MODULES=<exitp dir>:<exitp dir> cargo test -p dreggference-p3
+--test exitp_anvil -- --ignored`.
 
 The report contains public counters only. Fresh proofs and addresses
 cause small differences.

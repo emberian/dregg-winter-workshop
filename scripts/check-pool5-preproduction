@@ -61,18 +61,17 @@ case "$1" in
       export POOL5_CHROME=1
     fi
     cargo build --locked -j2 -p dreggference-p3 --bins
-    if [[ -z ${ATOMIC_PLAN:-} ]]; then
-      scripts/emit-pool5-s03 "$out/s03"
-      ATOMIC_PLAN="$out/plan.json"
-      "$CARGO_TARGET_DIR/debug/pool5-plan" "$out/s03" "$ATOMIC_PLAN"
-    fi
-    [[ "$ATOMIC_PLAN" == /* ]] || { echo "Use an absolute plan path" >&2; exit 2; }
-    scripts/emit-pool5-private "$ATOMIC_PLAN" "$out/modules"
+    # Anvil's first account from nonce 0 on chain 31337.
+    anvil0=0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266
+    scripts/emit-pool5 s03 31337 "$anvil0" 0 "$out/s03"
+    scripts/emit-pool5 exitp 31337 "$anvil0" 0 "$out/exitp"
+    "$CARGO_TARGET_DIR/debug/pool5-plan" "$out/s03" "$out/s03.json"
+    "$CARGO_TARGET_DIR/debug/pool5-plan" "$out/exitp" "$out/exitp.json"
     cd dreggference/web
     if [[ "$1" == fi-demo ]]; then
-      node scripts/ethereum-wallet-check.mjs --fi-demo "$ATOMIC_PLAN" "$(dirname "$wasm")" "$out/modules" "$CARGO_TARGET_DIR/debug/gateway"
+      node scripts/ethereum-wallet-check.mjs --fi-demo "$out/exitp.json" "$(dirname "$wasm")" "$CARGO_TARGET_DIR/debug/gateway"
     else
-      node scripts/p3-exit-private-fund.mjs "$ATOMIC_PLAN" "$wasm" "$CARGO_TARGET_DIR/debug/pool5-private" "$out/modules" "$out/results.json"
+      node scripts/p3-exit-private-fund.mjs "$out/s03.json" "$out/exitp.json" "$wasm" "$CARGO_TARGET_DIR/debug/pool5-private" "$out/results.json"
       cat "$out/results.json"
     fi
     ;;

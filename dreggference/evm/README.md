@@ -29,7 +29,7 @@ state at the deployment block. They send no public transactions.
 ```sh
 work=$(mktemp -d)
 scripts/emit-pool5 s03-sepolia "$work/modules"
-cargo run --locked -p dreggference-p3 --bin pool5-plan -- --sepolia "$work/modules" "$work/plan.json"
+cargo run --locked -p dreggference-p3 --bin pool5-plan -- "$work/modules" "$work/plan.json"
 cargo run --locked -p dreggference-p3 --bin pool5-plan -- verify "$work/plan.json" "$RPC_URL" \
   0x8658385f1a7202aef16640d0c0b84ebba4da17e72a0f7a210b8311ab2c9e7fdd "$work/ethereum-deployment.json"
 ```
@@ -59,10 +59,15 @@ See [the dreggference-p3 README](../crates/dreggference-p3/README.md#reproduce-t
 POOL5_CHROME=1 scripts/check-pool5-preproduction exit
 ```
 
-A deployment schedule is a deployer and first nonce. Each one is a line in
-[P3LocalLink](../lean/Dreggference/Evm/P3LocalLink.lean) (`linkAt`) and the
-matching `Schedule` in [pool5-plan](../crates/dreggference-p3/src/bin/pool5-plan.rs),
-which pins the linked router's runtime hash. The plan holds *unsigned*
+A deployment schedule is a chain id, a deployer and a first nonce.
+`scripts/emit-pool5 s03|exitp CHAIN DEPLOYER NONCE DIR` links the programs for it in
+Lean ([P3LocalLink](../lean/Dreggference/Evm/P3LocalLink.lean) `linkAtomic`,
+[ExitP](../lean/Dreggference/Evm/ExitP.lean) `linkAt`) and writes them with
+`schedule.json`; `pool5-plan DIR plan.json`
+([deployment.rs](../crates/dreggference-p3/src/deployment.rs)) plans from that
+directory. Every router requires `CHAINID` to equal its chain id; in Lean,
+`NativePayment.atomicWithExit_chain` and `configuredFor_chain` state that the
+compiled router reverts on any other. The plan holds *unsigned*
 transactions. Every transaction is a zero-value CREATE.
 Addresses depend on the sender and nonces. Submit in the listed order
 and verify the preceding receipt before advancing. If resuming, check
@@ -90,15 +95,17 @@ in the same transaction. The bootstrap then becomes a three-byte reverting
 contract in the unused bridge slot. No separately callable initialization
 step is needed.
 
-After deployment, rebuild the plan and check the final creation transaction,
-all thirteen runtime hashes and the vault configuration at the receipt block.
+After deployment, rebuild the plan and check the bootstrap transaction,
+every runtime hash and the vault configuration at the receipt block. An
+ExitP plan adds ten CREATEs after the bootstrap; give the last one's hash too,
+and its runtimes are read at that block.
 The reader rechecks that block's hash. Choose a sufficiently confirmed
 receipt for publication. The verification command itself does not wait for
 finality.
 
 ```sh
 cargo run --locked -p dreggference-p3 --bin pool5-plan -- verify "$work/plan.json" "$RPC_URL" \
-  "$BOOTSTRAP_TX" "$work/ethereum-deployment.json"
+  "$BOOTSTRAP_TX" [$LAST_EXITP_TX] "$work/ethereum-deployment.json"
 ```
 
 Serve the resulting `ethereum-deployment.json` under the site root and pin

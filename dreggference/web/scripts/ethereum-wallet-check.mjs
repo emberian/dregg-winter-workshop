@@ -1,7 +1,7 @@
 // Run from web/ with Playwright, Chrome and Foundry. scripts/check-pool5-preproduction
-// builds the inputs: a chain-31337 plan from cargo pool5-plan, the wallet Wasm,
-// the Lean S03/ExitP modules and the gateway executable.
-// node scripts/ethereum-wallet-check.mjs --fi-demo plan.json wasm-directory modules gateway
+// builds the inputs: a chain-31337 ExitP plan from cargo pool5-plan, the wallet Wasm
+// and the gateway executable.
+// node scripts/ethereum-wallet-check.mjs --fi-demo plan.json wasm-directory gateway
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -14,9 +14,9 @@ import { setTimeout as wait } from "node:timers/promises";
 import { keccak_256 } from "@noble/hashes/sha3.js";
 
 const { chromium } = createRequire(import.meta.url)("playwright");
-assert.equal(process.argv[2],"--fi-demo","usage: ethereum-wallet-check.mjs --fi-demo plan.json wasm-directory modules gateway");
-const [planFile, wasmDirectory = process.env.DREGGFI_WASM_OUT, third, gateway] = process.argv.slice(3);
-assert.ok(planFile && wasmDirectory && third && gateway,"Expected local plan, Wasm directory, ExitP modules and gateway executable");
+assert.equal(process.argv[2],"--fi-demo","usage: ethereum-wallet-check.mjs --fi-demo plan.json wasm-directory gateway");
+const [planFile, wasmDirectory = process.env.DREGGFI_WASM_OUT, gateway] = process.argv.slice(3);
+assert.ok(planFile && wasmDirectory && gateway,"Expected local ExitP plan, Wasm directory and gateway executable");
 const tmp = mkdtempSync(join(tmpdir(), "ethereum-wallet-"));
 const port = await new Promise((resolve, reject) => {
   const socket = listen().once("error", reject);
@@ -68,7 +68,7 @@ async function provision(file = planFile, name = "deployment") {
   assert.match(await rpc("web3_clientVersion"), /anvil/i);
   assert.equal(await rpc("eth_chainId"), "0x7a69");
   const {installDemo}=await import("./fi-local-demo.mjs");
-  return installDemo({plan:read(file),modules:third,rpc,mined,digest,bytes,dir:join(tmp,name)});
+  return installDemo({plan:read(file),rpc,mined,digest,bytes,dir:join(tmp,name)});
 }
 
 // Decode the transaction independently of the wallet.

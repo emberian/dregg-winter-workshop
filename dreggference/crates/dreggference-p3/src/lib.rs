@@ -12,6 +12,8 @@ pub use dreggference_wire::pool5_joinsplit_evm::{
     Pool5JoinSplitEvmWitness as Witness,
 };
 
+#[cfg(not(target_arch = "wasm32"))]
+pub mod deployment;
 mod p3_exit;
 mod p3_native;
 #[cfg(not(target_arch = "wasm32"))]

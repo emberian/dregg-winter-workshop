@@ -1,6 +1,7 @@
 -- SPDX-License-Identifier: Apache-2.0 OR MIT
 import Dreggference.Evm.DreggFiVault
 import Dreggference.Evm.CompileSound
+import Dreggference.Evm.ChainGuard
 import Dsig.Tactics.StdAxioms
 
 /-!
@@ -244,33 +245,33 @@ private def deliveryRoute (l : Links) (batch salted : Bool) (publish : Bool := f
   if salted then ifThenElse (eIsZero (cd 484)) (cashOut l batch) (delivered l batch true publish)
   else delivered l batch false
 
--- Distinct local deployment and selector. General S03 remains available
--- independently of the new proof profile, with the same consumption map.
-def atomicWithExit (l : Links) (air pcs : Nat) : EvmProg := {
+-- Atomic S03 with the ExitP selector on chain `chain`. General S03 remains
+-- available independently of the new proof profile, with the same consumption map.
+def atomicWithExit (chain : Nat) (l : Links) (air pcs : Nat) : EvmProg := {
   fns := #[]
   main := seqList [
-    need (eEq eChainId (c 31337)), need (eIsZero eCallvalue),
+    need (eEq eChainId (c chain)), need (eIsZero eCallvalue),
     selectorDispatch [
       ("verifyReceipt(bytes32,bytes32,bytes)", callback l),
       ("spendDelivered(bytes,bytes,bytes)", deliveryRoute l false true true),
       ("exitPrivate(bytes,bytes)", privateExit l air pcs)]
       (revertErr "InvalidPayment()")] }
 
-theorem atomicWithExit_refines (l : Links) (air pcs : Nat) (code : ByteArray)
-    (hc : (atomicWithExit l air pcs).compile = .ok code)
+theorem atomicWithExit_refines (chain : Nat) (l : Links) (air pcs : Nat) (code : ByteArray)
+    (hc : (atomicWithExit chain l air pcs).compile = .ok code)
     (ctx : Jaune.CallContext) (hCode : ctx.code = code) (frame : Jaune.Frame.State)
     (hEmpty : frame.machine.stack = []) :
-    ExitObsEq (Jaune.Frame.run ⟨0,ctx,frame⟩) ((atomicWithExit l air pcs).eval ctx frame) :=
+    ExitObsEq (Jaune.Frame.run ⟨0,ctx,frame⟩) ((atomicWithExit chain l air pcs).eval ctx frame) :=
   evmCompile_sound_jaune_exit _ code hc ctx hCode frame hEmpty
 
 #assert_std_axioms atomicWithExit_refines
 
 -- RFQ1 packets use the selected leg for both AIR and salted PCS. On this
--- isolated local pool the only independent spend is a full cash-out.
-def saltedQuote (l : Links) : EvmProg := {
+-- isolated pool the only independent spend is a full cash-out.
+def saltedQuote (chain : Nat) (l : Links) : EvmProg := {
   fns := #[]
   main := seqList [
-    need (eEq eChainId (c 31337)), need (eIsZero eCallvalue),
+    need (eEq eChainId (c chain)), need (eIsZero eCallvalue),
     selectorDispatch [
       ("verifyReceipt(bytes32,bytes32,bytes)", callback l),
       ("spendDelivered(bytes,bytes,bytes)", cashOut l false),
@@ -281,19 +282,19 @@ def saltedQuote (l : Links) : EvmProg := {
       ("clearExpired(uint256,bytes,bytes)", settle l true)]
       (revertErr "InvalidPayment()")] }
 
-theorem saltedQuote_refines (l : Links) (code : ByteArray)
-    (hc : (saltedQuote l).compile = .ok code)
+theorem saltedQuote_refines (chain : Nat) (l : Links) (code : ByteArray)
+    (hc : (saltedQuote chain l).compile = .ok code)
     (ctx : Jaune.CallContext) (hCode : ctx.code = code) (s : Jaune.Frame.State)
     (hEmpty : s.machine.stack = []) :
-    ExitObsEq (Jaune.Frame.run ⟨0, ctx, s⟩) ((saltedQuote l).eval ctx s) :=
+    ExitObsEq (Jaune.Frame.run ⟨0, ctx, s⟩) ((saltedQuote chain l).eval ctx s) :=
   evmCompile_sound_jaune_exit _ code hc ctx hCode s hEmpty
 
 #assert_std_axioms saltedQuote_refines
 
-private def configuredFor (l : Links) (batch delivery salted : Bool) (chainId : Nat := 31337) (publish : Bool := false) : EvmProg := {
+private def configuredFor (chain : Nat) (l : Links) (batch delivery salted : Bool) (publish : Bool := false) : EvmProg := {
   fns := #[]
   main := seqList [
-    need (eEq eChainId (c chainId)), need (eIsZero eCallvalue),
+    need (eEq eChainId (c chain)), need (eIsZero eCallvalue),
     selectorDispatch ([
       ("verifyReceipt(bytes32,bytes32,bytes)", callback l)] ++
       if delivery then
@@ -312,18 +313,18 @@ private def configuredFor (l : Links) (batch delivery salted : Bool) (chainId : 
       (if batch then [("spendViaBook(bytes,bytes)", viaBook l)] else []))
       (revertErr "InvalidPayment()")] }
 
-def configured (l : Links) (batch delivery : Bool) := configuredFor l batch delivery false
+def configured (chain : Nat) (l : Links) (batch delivery : Bool) := configuredFor chain l batch delivery false
 
 -- Both direct and shared S03 spends bind the same delivery statement to the PCS.
-def saltedDelivery (l : Links) (batch : Bool := false) := configuredFor l batch true true
+def saltedDelivery (chain : Nat) (l : Links) (batch : Bool := false) := configuredFor chain l batch true true
 
--- Local standalone payments publish every delivery. Keep the original
+-- Standalone payments that publish every delivery. Keep the original
 -- compact cash-out path and give no submitter a deferred selector here.
-def atomicDelivery (l : Links) := configuredFor l false true true 31337 true
+def atomicDelivery (chain : Nat) (l : Links) := configuredFor chain l false true true true
 
--- Only the single-proof, salted, delivered profile is compiled for Sepolia.
--- The local programs and the shared wiring book keep their Anvil guard.
-def sepoliaDelivery (l : Links) := configuredFor l false true true 11155111
+-- The single-proof, salted, delivered profile with deferred root publication.
+-- The published Sepolia router is `deferredDelivery 11155111`.
+def deferredDelivery (chain : Nat) (l : Links) := configuredFor chain l false true true
 
 /-- Standalone ETH payments. Reuse the vault's original handler bodies and
     internal call indices, but omit ERC20, escrow, refund and flash routes.
@@ -356,56 +357,136 @@ theorem paymentVault_refines (code : ByteArray) (hc : paymentVault.compile = .ok
   evmCompile_sound_jaune_exit _ code hc ctx hCode frame hEmpty
 #assert_std_axioms paymentVault_refines
 
-def linked (l : Links) (batch : Bool) := configured l batch false
+def linked (chain : Nat) (l : Links) (batch : Bool) := configured chain l batch false
 
-def prog (l : Links) := linked l false
+def prog (chain : Nat) (l : Links) := linked chain l false
 
-theorem prog_refines (l : Links) (code : ByteArray)
-    (hc : (prog l).compile = .ok code)
+theorem prog_refines (chain : Nat) (l : Links) (code : ByteArray)
+    (hc : (prog chain l).compile = .ok code)
     (ctx : Jaune.CallContext) (hCode : ctx.code = code) (s : Jaune.Frame.State)
     (hEmpty : s.machine.stack = []) :
-    ExitObsEq (Jaune.Frame.run ⟨0, ctx, s⟩) ((prog l).eval ctx s) :=
+    ExitObsEq (Jaune.Frame.run ⟨0, ctx, s⟩) ((prog chain l).eval ctx s) :=
   evmCompile_sound_jaune_exit _ code hc ctx hCode s hEmpty
 
 #assert_std_axioms prog_refines
 
-theorem linked_refines (l : Links) (b : Bool) (code : ByteArray)
-    (hc : (linked l b).compile = .ok code)
+theorem linked_refines (chain : Nat) (l : Links) (b : Bool) (code : ByteArray)
+    (hc : (linked chain l b).compile = .ok code)
     (ctx : Jaune.CallContext) (hCode : ctx.code = code) (s : Jaune.Frame.State)
     (hEmpty : s.machine.stack = []) :
-    ExitObsEq (Jaune.Frame.run ⟨0,ctx,s⟩) ((linked l b).eval ctx s) :=
+    ExitObsEq (Jaune.Frame.run ⟨0,ctx,s⟩) ((linked chain l b).eval ctx s) :=
   evmCompile_sound_jaune_exit _ code hc ctx hCode s hEmpty
 #assert_std_axioms linked_refines
 
-theorem configured_refines (l : Links) (b d : Bool) (code : ByteArray)
-    (hc : (configured l b d).compile = .ok code)
+theorem configured_refines (chain : Nat) (l : Links) (b d : Bool) (code : ByteArray)
+    (hc : (configured chain l b d).compile = .ok code)
     (ctx : Jaune.CallContext) (hCode : ctx.code = code) (s : Jaune.Frame.State)
     (hEmpty : s.machine.stack = []) :
-    ExitObsEq (Jaune.Frame.run ⟨0,ctx,s⟩) ((configured l b d).eval ctx s) :=
+    ExitObsEq (Jaune.Frame.run ⟨0,ctx,s⟩) ((configured chain l b d).eval ctx s) :=
   evmCompile_sound_jaune_exit _ code hc ctx hCode s hEmpty
 #assert_std_axioms configured_refines
 
-theorem saltedDelivery_refines (l : Links) (batch : Bool) (code : ByteArray)
-    (hc : (saltedDelivery l batch).compile = .ok code)
+theorem saltedDelivery_refines (chain : Nat) (l : Links) (batch : Bool) (code : ByteArray)
+    (hc : (saltedDelivery chain l batch).compile = .ok code)
     (ctx : Jaune.CallContext) (hCode : ctx.code = code) (frame : Jaune.Frame.State)
     (hEmpty : frame.machine.stack = []) :
-    ExitObsEq (Jaune.Frame.run ⟨0,ctx,frame⟩) ((saltedDelivery l batch).eval ctx frame) :=
+    ExitObsEq (Jaune.Frame.run ⟨0,ctx,frame⟩) ((saltedDelivery chain l batch).eval ctx frame) :=
   evmCompile_sound_jaune_exit _ code hc ctx hCode frame hEmpty
 #assert_std_axioms saltedDelivery_refines
 
-theorem atomicDelivery_refines (l : Links) (code : ByteArray)
-    (hc : (atomicDelivery l).compile = .ok code)
+theorem atomicDelivery_refines (chain : Nat) (l : Links) (code : ByteArray)
+    (hc : (atomicDelivery chain l).compile = .ok code)
     (ctx : Jaune.CallContext) (hCode : ctx.code = code) (frame : Jaune.Frame.State)
     (hEmpty : frame.machine.stack = []) :
-    ExitObsEq (Jaune.Frame.run ⟨0,ctx,frame⟩) ((atomicDelivery l).eval ctx frame) :=
+    ExitObsEq (Jaune.Frame.run ⟨0,ctx,frame⟩) ((atomicDelivery chain l).eval ctx frame) :=
   evmCompile_sound_jaune_exit _ code hc ctx hCode frame hEmpty
 #assert_std_axioms atomicDelivery_refines
 
-theorem sepoliaDelivery_refines (l : Links) (code : ByteArray)
-    (hc : (sepoliaDelivery l).compile = .ok code)
+theorem deferredDelivery_refines (chain : Nat) (l : Links) (code : ByteArray)
+    (hc : (deferredDelivery chain l).compile = .ok code)
     (ctx : Jaune.CallContext) (hCode : ctx.code = code) (frame : Jaune.Frame.State)
     (hEmpty : frame.machine.stack = []) :
-    ExitObsEq (Jaune.Frame.run ⟨0,ctx,frame⟩) ((sepoliaDelivery l).eval ctx frame) :=
+    ExitObsEq (Jaune.Frame.run ⟨0,ctx,frame⟩) ((deferredDelivery chain l).eval ctx frame) :=
   evmCompile_sound_jaune_exit _ code hc ctx hCode frame hEmpty
-#assert_std_axioms sepoliaDelivery_refines
+#assert_std_axioms deferredDelivery_refines
+
+/-! ## Chain binding of the compiled routers
+
+Every router begins with `require (CHAINID == chain)`. For the bytes the compiler emits, a call
+whose `CHAINID` word differs from `ChainGuard.chainWord chain` ends in a revert or an exceptional
+halt, never in a finished frame. The statement the router accepts names a pool scope, which must
+equal the vault's `poolScope()`; the vault computes that scope at `initialize` from its own
+`CHAINID`, address and pool id (`vaultInitialize`), and the deployment bootstrap and `pool5-plan
+verify` check it. Hypotheses: `hNz` (the chain id is not zero modulo 2^256) is discharged by
+`decide` at each instance; `hNe` is the case analysed. -/
+open ChainGuard Tactics in
+private theorem guarded_reverts (prog : EvmProg) (chain : Nat) (rest : EvmStmt)
+    (hMain : prog.main = .seq (need (eEq eChainId (c chain))) rest)
+    (hNz : (BitVec.ofNat 256 chain == 0#256) = false)
+    (code : ByteArray) (hc : prog.compile = .ok code) (ctx : Jaune.CallContext)
+    (hCode : ctx.code = code) (frame : Jaune.Frame.State) (hEmpty : frame.machine.stack = [])
+    (hNe : Jaune.UInt64.toU256 ctx.block.chainId ≠ chainWord chain) :
+    IsRevertOrHalt (Jaune.Frame.run ⟨0, ctx, frame⟩) :=
+  hoare_to_jaune_run (P := fun _ => True) (Q := fun _ => False) hc hCode
+    (fun _ _ h h2 => IsRevertOrHalt.of_obsEq h h2) (fun _ h => h.elim)
+    (by
+      rw [hMain]
+      exact haltsWhen_seq_left rest (requireChain_halts _ ctx _ 0 chain "InvalidPayment()" hNz hNe))
+    frame hEmpty trivial
+
+open ChainGuard Tactics in
+/-- The compiled ExitP router for `chain` finishes only when `CHAINID` is `chainWord chain`. -/
+theorem atomicWithExit_chain (chain : Nat) (l : Links) (air pcs : Nat)
+    (hNz : (BitVec.ofNat 256 chain == 0#256) = false) (code : ByteArray)
+    (hc : (atomicWithExit chain l air pcs).compile = .ok code) (ctx : Jaune.CallContext)
+    (hCode : ctx.code = code) (frame : Jaune.Frame.State) (hEmpty : frame.machine.stack = [])
+    (hNe : Jaune.UInt64.toU256 ctx.block.chainId ≠ chainWord chain) :
+    IsRevertOrHalt (Jaune.Frame.run ⟨0, ctx, frame⟩) :=
+  guarded_reverts _ chain _ rfl hNz code hc ctx hCode frame hEmpty hNe
+#assert_std_axioms atomicWithExit_chain
+
+open ChainGuard Tactics in
+/-- The same for every `configuredFor` router: `atomicDelivery`, `deferredDelivery`,
+    `saltedDelivery`, `configured`, `linked` and `prog`. -/
+theorem configuredFor_chain (chain : Nat) (l : Links) (batch delivery salted publish : Bool)
+    (hNz : (BitVec.ofNat 256 chain == 0#256) = false) (code : ByteArray)
+    (hc : (configuredFor chain l batch delivery salted publish).compile = .ok code)
+    (ctx : Jaune.CallContext) (hCode : ctx.code = code) (frame : Jaune.Frame.State)
+    (hEmpty : frame.machine.stack = [])
+    (hNe : Jaune.UInt64.toU256 ctx.block.chainId ≠ chainWord chain) :
+    IsRevertOrHalt (Jaune.Frame.run ⟨0, ctx, frame⟩) :=
+  guarded_reverts _ chain _ rfl hNz code hc ctx hCode frame hEmpty hNe
+#assert_std_axioms configuredFor_chain
+
+open ChainGuard Tactics in
+theorem saltedQuote_chain (chain : Nat) (l : Links)
+    (hNz : (BitVec.ofNat 256 chain == 0#256) = false) (code : ByteArray)
+    (hc : (saltedQuote chain l).compile = .ok code) (ctx : Jaune.CallContext)
+    (hCode : ctx.code = code) (frame : Jaune.Frame.State) (hEmpty : frame.machine.stack = [])
+    (hNe : Jaune.UInt64.toU256 ctx.block.chainId ≠ chainWord chain) :
+    IsRevertOrHalt (Jaune.Frame.run ⟨0, ctx, frame⟩) :=
+  guarded_reverts _ chain _ rfl hNz code hc ctx hCode frame hEmpty hNe
+#assert_std_axioms saltedQuote_chain
+
+open ChainGuard Tactics in
+/-- The ExitP routers the planner deploys: on Sepolia and on a local chain each finishes only
+    on its own chain id. -/
+theorem atomicWithExit_sepolia (l : Links) (air pcs : Nat) (code : ByteArray)
+    (hc : (atomicWithExit 11155111 l air pcs).compile = .ok code) (ctx : Jaune.CallContext)
+    (hCode : ctx.code = code) (frame : Jaune.Frame.State) (hEmpty : frame.machine.stack = [])
+    (hNe : ctx.block.chainId ≠ 11155111) :
+    IsRevertOrHalt (Jaune.Frame.run ⟨0, ctx, frame⟩) :=
+  atomicWithExit_chain _ l air pcs (by decide) code hc ctx hCode frame hEmpty
+    (by rw [chainWord_11155111]; exact fun h => hNe (toU256_inj h))
+#assert_std_axioms atomicWithExit_sepolia
+
+open ChainGuard Tactics in
+theorem atomicWithExit_local (l : Links) (air pcs : Nat) (code : ByteArray)
+    (hc : (atomicWithExit 31337 l air pcs).compile = .ok code) (ctx : Jaune.CallContext)
+    (hCode : ctx.code = code) (frame : Jaune.Frame.State) (hEmpty : frame.machine.stack = [])
+    (hNe : ctx.block.chainId ≠ 31337) :
+    IsRevertOrHalt (Jaune.Frame.run ⟨0, ctx, frame⟩) :=
+  atomicWithExit_chain _ l air pcs (by decide) code hc ctx hCode frame hEmpty
+    (by rw [chainWord_31337]; exact fun h => hNe (toU256_inj h))
+#assert_std_axioms atomicWithExit_local
 end Dreggference.Evm.NativePayment
