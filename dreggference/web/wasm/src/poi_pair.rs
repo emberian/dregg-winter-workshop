@@ -1,8 +1,8 @@
-//! Experimental pair under a separate, fixed association profile. The normal
-//! dw_prove_poi ABI and the daemon's two MicroVOLE proofs are unchanged.
+//! Experimental pair under a separate, fixed association profile, beside the wallet's
+//! `dw_prove_association_sbf` batch that opcode 121 checks on chain.
 use super::{
-    Fields, POOL5_POI_BUS_SCHEMA_V1, PoiMode, loaded_poi_circuit, pack, poi_witness,
-    pool5_joinsplit_poi::Pool5PoiPublic, request, respond,
+    Fields, POOL5_POI_BUS_SCHEMA_V1, PoiMode, pack, poi_witness,
+    pool5_joinsplit_poi::{Pool5PoiPublic, loaded_poi_circuit}, request, respond,
 };
 use dsig_binfield::BinZkProfile;
 use dsig_field::rng::XofRng;

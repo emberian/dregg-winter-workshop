@@ -70,7 +70,7 @@ fn signed_wallet() {
         let raw = receive(MAX_HTTP_BODY);
         let (body, spend, evidence) = joinsplit_wire::decode_pair(&raw, true).unwrap();
         let route = JoinSplitSettlement::DirectL1;
-        let (req, envelopes) = parse_relay_request(&body, route, Some(spend)).unwrap();
+        let (req, envelopes) = parse_relay_request(&body, route, Some((spend, None))).unwrap();
         let (mut st, input) =
             verify_before_settlement(&state, &req, &body, route, Some(evidence)).unwrap();
         let (root, mut signature) = bank.execute(&req, first);

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Offline D12 supplier transport. Synthetic post-claim history, real browser Wasm.
-// --request emits only a public JSON body. --binary emits only its DRGJSB01 form.
+// --request emits only a public JSON body. --binary emits only its DRGJSB02 form.
 "use strict";
 const assert = require("node:assert/strict");
 const {createHash, randomBytes} = require("node:crypto");
@@ -75,18 +75,20 @@ async function supplier(server,wasm,pairLab) {
     const policy = {depth:6,poolScope,cleanAssociationRoot:tree(clean,6,0).root,
       badGapRoot:gap.root,mode:"Both",witnesses,entropy:[randomBytes(32),randomBytes(32)]};
     const pins = Buffer.concat([tree(leaves,depth,0).root,tree(clean,6,0).root,gap.root]);
-    const proofs = await vault.provePoi(policy);
+    // One batch for the Solana verifier, which opcode 121 checks beside the JoinSplit.
+    const association = await vault.proveAssociation({depth:6,tier:1,poolScope,
+      cleanAssociationRoot:policy.cleanAssociationRoot,badGapRoot:policy.badGapRoot,witnesses,entropy:randomBytes(32)});
+    assert.equal(association.batchCount,2);
     const begin = performance.now();
     const pair = pairLab && await vault.provePoiPairLab({...policy,entropy:[randomBytes(32),randomBytes(32)]},proof);
     const pairMs = performance.now()-begin;
-    proofs.forEach((p,i)=>assert.equal(p.statement.poi_link_commit,proof.statement["poi_link_commit"+i]));
     const request = {
       joinsplit:spendProofToJson(proof,depth),memo_hash:hex(proof.memoHash),...relayFields,
-      association_proofs:proofs.map(associationProofToJson),poi_mode:"Both",settlement_mode:"direct_l1",
+      association:associationProofToJson(association),poi_mode:"Both",settlement_mode:"direct_l1",
       recipient:hex(relayer),target_chain_scope:hex(poolScope),relayer_fee:"0",public_withdraw_amount:"0",
       input_tree:"pool5_l1",
     };
-    return {request,proof,proofs,memos,pair,pairMs,pins};
+    return {request,proof,association,memos,pair,pairMs,pins};
   } finally {
     salts.forEach(s=>s.fill(0));
     await vault.clear();
@@ -119,25 +121,25 @@ async function decode(stream,accept) {
     await take(n,part=>{b.set(part,offset); offset+=part.length;});
     return b;
   }
-  const header=await block(32);
-  assert.equal(header.subarray(0,8).toString(),"DRGJSB01");
-  const sizes=Array.from({length:6},(_,i)=>header.readUInt32LE(8+4*i));
-  assert.ok(sizes.every(n=>n>0) && sizes[0]<=65536 && sizes[4]===2136 && sizes[5]===2136 && sizes.reduce((a,b)=>a+b,32)<=16*1024**2);
+  const header=await block(28);
+  assert.equal(header.subarray(0,8).toString(),"DRGJSB02");
+  const sizes=Array.from({length:5},(_,i)=>header.readUInt32LE(8+4*i));
+  assert.ok(sizes.every(n=>n>0) && sizes[0]<=65536 && sizes[3]===2136 && sizes[4]===2136 && sizes.reduce((a,b)=>a+b,28)<=16*1024**2);
   const metadata=JSON.parse(new TextDecoder("utf8",{fatal:true}).decode(await block(sizes[0])));
-  assert.ok(!Object.hasOwn(metadata,"drgdisc3_memos") && metadata.association_proofs.length===2);
-  for (const p of [metadata.joinsplit,...metadata.association_proofs]) {
+  assert.ok(!Object.hasOwn(metadata,"drgdisc3_memos") && !Object.hasOwn(metadata,"association_proofs"));
+  for (const p of [metadata.joinsplit,metadata.association]) {
     assert.ok(!Object.hasOwn(p,"proof_bytes") && p.proof_encoding==="binary");
   }
-  for (let i=0;i<5;i++) await take(sizes[i+1],part=>accept(i,part));
+  for (let i=0;i<4;i++) await take(sizes[i+1],part=>accept(i,part));
   assert.ok(!current.length && (await chunks.next()).done,"Trailing bytes");
   return metadata;
 }
 
 // The compatibility sink recreates the exact current main.ts JSON body.
 // Base64 strings remain live until serialization. The digest-only sink below
-// exercises the same decoder without accumulating any of the five blobs.
+// exercises the same decoder without accumulating any of the four blobs.
 async function restore(stream) {
-  const fields=Array(5).fill(""), tails=Array.from({length:5},()=>Buffer.alloc(0));
+  const fields=Array(4).fill(""), tails=Array.from({length:4},()=>Buffer.alloc(0));
   const body=await decode(stream,(i,part)=>{
     const b=Buffer.concat([tails[i],part]), end=b.length-b.length%3;
     fields[i]+=b.toString("base64",0,end);
@@ -145,35 +147,19 @@ async function restore(stream) {
   });
   tails.forEach((t,i)=>fields[i]+=t.toString("base64"));
   const proof=(p,i)=>{
-    const {proof_encoding,locally_verified,...rest}=p;
-    return {...rest,proof_bytes:fields[i],proof_encoding:"base64",locally_verified};
+    const {proof_encoding,...rest}=p;
+    return {...rest,proof_bytes:fields[i],proof_encoding:"base64"};
   };
-  const {joinsplit,memo_hash,output_tree,association_proofs,...rest}=body;
+  const {joinsplit,memo_hash,output_tree,association,...rest}=body;
   return JSON.stringify({joinsplit:proof(joinsplit,0),memo_hash,output_tree,
-    drgdisc3_memos:fields.slice(3),association_proofs:association_proofs.map((p,i)=>proof(p,i+1)),...rest});
-}
-
-// Offline fixed-shape control only. Remove the four predictable 64-bit
-// fields of this exact depth-6 Qrom128 MVH1 family and rebuild them.
-function inspectProof(raw) {
-  const b=Buffer.from(raw);
-  assert.equal(b.length,1336464);
-  const n=5157, m=n+25;
-  const d=8*n, corrections=31*m*8;
-  const compact=Buffer.concat([b.subarray(16,240),b.subarray(248,248+d),b.subarray(256+d)]);
-  const decoded=Buffer.concat([Buffer.from("MVH1\0\0\0\0"),u64(2),compact.subarray(0,224),
-    u64(n),compact.subarray(224,224+d),u64(m),compact.subarray(224+d)]);
-  assert.deepEqual(decoded,b);
-  return {raw:b.length,maskedTrace:d,corrections,other:b.length-d-corrections,compact:compact.length};
+    drgdisc3_memos:fields.slice(2),association:proof(association,1),...rest});
 }
 
 async function benchmark(result,frame,json,wasm) {
   const {spawnSync} = require("node:child_process");
   const {gzipSync,zstdCompressSync} = require("node:zlib");
-  const {proof,proofs,memos}=result;
-  const blobs=[proof.proofBytes,...proofs.map(p=>p.proofBytes),...memos];
-  const poi=Buffer.concat(blobs.slice(1,3));
-  const shape=proofs.map(p=>inspectProof(p.proofBytes));
+  const {proof,association,memos}=result;
+  const blobs=[proof.proofBytes,association.proofBytes,...memos];
   const child=spawnSync(process.execPath,[__filename,"--decode"],{input:frame,maxBuffer:16*1024**2});
   assert.equal(child.status,0,child.stderr.toString());
   assert.ok(json.equals(child.stdout),"JSON roundtrip");
@@ -192,16 +178,16 @@ async function benchmark(result,frame,json,wasm) {
     hashers[i].update(part);
   });
   assert.deepEqual(hashers.map(h=>h.digest("hex")),blobs.map(sha));
-  const invalid=Buffer.from(frame.subarray(0,32));
+  const invalid=Buffer.from(frame.subarray(0,28));
   invalid.writeUInt32LE(65537,8);
-  for (const bad of [invalid,frame.subarray(0,31),frame.subarray(0,-1),Buffer.concat([frame,Buffer.of(0)])]) {
+  for (const bad of [invalid,frame.subarray(0,27),frame.subarray(0,-1),Buffer.concat([frame,Buffer.of(0)])]) {
     await assert.rejects(decode(fragments(bad),()=>{}));
   }
   const sizes=b=>({raw:b.length,gzip:gzipSync(b).length,zstd:zstdCompressSync(b).length});
-  return {wasmSha256:sha(wasm),json:sizes(json),binary:sizes(frame),combinedAssociation:sizes(poi),
-    association:shape[0],join:blobs[0].length,memos:blobs[3].length+blobs[4].length,
+  return {wasmSha256:sha(wasm),json:sizes(json),binary:sizes(frame),association:sizes(blobs[1]),
+    join:blobs[0].length,memos:blobs[2].length+blobs[3].length,
     metadata:frame.readUInt32LE(8),saved:json.length-frame.length,largestSinkChunk:peak,
-    roundtrip:"byte-identical JSON via independent receiver; five hashes match"};
+    roundtrip:"byte-identical JSON via independent receiver; four hashes match"};
 }
 
 async function main() {
@@ -215,13 +201,13 @@ async function main() {
     const pairLab = process.argv.includes("--pair-lab");
     if (pairLab) assert.equal(mode,"--fixture");
     const result=await supplier(server,wasm,pairLab);
-    const {request,proof,proofs,memos}=result;
+    const {request,proof,association,memos}=result;
     const json=Buffer.from(JSON.stringify(request));
     if (mode==="--request") return process.stdout.write(json);
     const {joinSplitPayload}=await server.ssrLoadModule("/src/joinsplit-wire.ts");
-    const {drgdisc3_memos,joinsplit,association_proofs,...metadata}=request;
-    assert.deepEqual(joinSplitPayload(undefined,metadata,12,proof,proofs,memos),request);
-    const frame=Buffer.from(joinSplitPayload("DRGJSB01",metadata,12,proof,proofs,memos));
+    const {drgdisc3_memos,joinsplit,association:_,...metadata}=request;
+    assert.deepEqual(joinSplitPayload(undefined,metadata,12,proof,association,memos),request);
+    const frame=Buffer.from(joinSplitPayload("DRGJSB02",metadata,12,proof,association,memos));
     if (mode==="--binary") return process.stdout.write(frame);
     const summary=await benchmark(result,frame,json,wasm);
     if (mode==="--fixture") {

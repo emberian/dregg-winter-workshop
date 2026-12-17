@@ -2,24 +2,23 @@ import { associationProofHeader, associationProofToJson, spendProofHeader, spend
   type AssociationProof, type SpendProof } from "./vault";
 import { bytesToBase64, bytesToHex, textBytes, unpackFields } from "./encoding";
 
-export const JOIN_SPLIT_WIRE = "DRGJSB01";
+export const JOIN_SPLIT_WIRE = "DRGJSB02";
 export const PAIR_WIRE = "DRGJSP01";
 export const PAIR_PROFILE = "SLB1-D6-Both-Qrom148-Uniform-v1";
 
-// Six little-endian u32 lengths, then compact JSON metadata and five raw
-// fields. This transports exactly the same proofs and disclosure frames.
+// Five little-endian u32 lengths, then compact JSON metadata, the JoinSplit proof, the
+// association batch proof (opcode 121) and the two disclosure frames.
 export function encodeJoinSplitWire(metadata: Record<string, unknown>,
   proofs: readonly Uint8Array[], memos: readonly Uint8Array[]): Uint8Array<ArrayBuffer> {
   const json = JSON.stringify(metadata);
   const meta = textBytes(json);
-  if (meta.length > 65536 || proofs.length !== 3 || proofs.some(p => !p.length) ||
+  if (meta.length > 65536 || proofs.length !== 2 || proofs.some(p => !p.length) ||
       memos.length !== 2 || memos.some(m => m.length !== 2136))
     throw new Error("Invalid JoinSplit frame lengths.");
   const body = JSON.parse(json);
-  const pair = body?.association_proofs;
-  if (!Array.isArray(pair) || pair.length !== 2 || "drgdisc3_memos" in body ||
-      [body.joinsplit,...pair].some(p => p?.proof_encoding !== "binary" || "proof_bytes" in p))
-    throw new Error("Expected three binary proof headers and separate memos.");
+  if ("drgdisc3_memos" in body || "association_proofs" in body ||
+      [body.joinsplit,body.association].some(p => p?.proof_encoding !== "binary" || "proof_bytes" in p))
+    throw new Error("Expected two binary proof headers and separate memos.");
   return frame(JOIN_SPLIT_WIRE,[meta,...proofs,...memos]);
 }
 
@@ -66,13 +65,13 @@ export function pairedPayload(fields: Record<string,unknown>, proof: SpendProof,
 /** Select once using the freshly checked status. No retry in a second
  * encoding after releasing the proof. JSON remains the unadvertised default. */
 export function joinSplitPayload(advertised: unknown, fields: Record<string, unknown>, depth: number,
-  proof: SpendProof, associations: AssociationProof[], memos: readonly Uint8Array[]) {
+  proof: SpendProof, association: AssociationProof, memos: readonly Uint8Array[]) {
   if (advertised !== JOIN_SPLIT_WIRE) {
     return {...fields, joinsplit:spendProofToJson(proof,depth),
-      association_proofs:associations.map(associationProofToJson), drgdisc3_memos:memos.map(bytesToBase64)};
+      association:associationProofToJson(association), drgdisc3_memos:memos.map(bytesToBase64)};
   }
   const header = {...fields,
     joinsplit:{...spendProofHeader(proof,depth),proof_encoding:"binary"},
-    association_proofs:associations.map(p=>({...associationProofHeader(p),locally_verified:true,proof_encoding:"binary"}))};
-  return encodeJoinSplitWire(header,[proof.proofBytes,...associations.map(p=>p.proofBytes)],memos);
+    association:{...associationProofHeader(association),proof_encoding:"binary"}};
+  return encodeJoinSplitWire(header,[proof.proofBytes,association.proofBytes],memos);
 }

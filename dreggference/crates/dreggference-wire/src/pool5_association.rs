@@ -12,7 +12,9 @@
 //!   bad_gap_root)` to its own [`Pool5AssociationRoots`] account of a pool,
 //!   `[SEED_POOL5_ASSOCIATION, pool_id, publisher]`, created on first use. The account keeps the
 //!   last [`ASSOCIATION_ROOT_RING`] pairs, so proofs made against a recent pair stay valid. Only the
-//!   publisher whose key is in the address writes it.
+//!   publisher whose key is in the address writes it. With [`PUBLISH_REVOKE_EARLIER`] the account
+//!   keeps only the new pair, so receipts against earlier roots stop verifying: this is how a
+//!   publisher's sanction takes effect at once.
 //! * [`ix::VERIFY_POOL5_ASSOCIATION`] (`121`): consumes a verified stage of the pool's verifier
 //!   holding a batch of two association proofs, one per link, under the association key the pool
 //!   pinned at initialisation (`Pool5State::association_vk_digest`), for the pool's own scope and a
@@ -20,6 +22,11 @@
 //!   `EXECUTE_POOL5_JOINSPLIT` (`103`) of the same program and pool in the same transaction, so
 //!   the receipt answers for that transfer's inputs and no other. The program logs
 //!   [`ASSOCIATION_EVENT_TAG`] with the publisher, the roots and the links.
+//!
+//! The key a pool pins is [`pool5_association_sbf_vk`]: the Lean `WPRG`
+//! `PanZk.Pool.Pool5JoinSplitAndPoi.pool5AssociationProofWprg d`, the association circuit with
+//! its Keccak bank unrolled into flat rows (`pool5AssociationProofFlat_sound`), emitted by
+//! `lake exe pool5-emit` into `artifacts/pool5_association_d{2,6}.wprg.gz`.
 //!
 //! Which publisher a reader accepts is the reader's choice: the event names it, and its roots are
 //! public on chain. The circuit key is fixed by the pool; a publisher chooses sets, never the
@@ -39,6 +46,8 @@ pub const SEED_POOL5_ASSOCIATION: &[u8] = b"drgpool5_assoc";
 pub const POOL5_ASSOCIATION_DISC: [u8; 8] = *b"DRGP5AS1";
 /// Root pairs a publisher's account keeps.
 pub const ASSOCIATION_ROOT_RING: usize = 16;
+/// `PUBLISH_POOL5_ASSOCIATION_ROOTS` flag: forget every earlier pair.
+pub const PUBLISH_REVOKE_EARLIER: u8 = 1;
 /// `sol_log_data` tag of a verified association: `tag || publisher || clean_root || bad_gap_root
 /// || poi_link_commit0 || poi_link_commit1`.
 pub const ASSOCIATION_EVENT_TAG: &[u8] = b"DRGP5AS1/VERIFIED";
@@ -105,6 +114,18 @@ impl Pool5AssociationRoots {
         *clean_root != [0u8; 32] && self.ring.iter().any(|(c, b)| c == clean_root && b == bad_gap_root)
     }
 
+    /// Forget every pair published so far; `seq` keeps counting.
+    pub fn revoke_earlier(&mut self) {
+        self.ring = [([0u8; 32], [0u8; 32]); ASSOCIATION_ROOT_RING];
+    }
+
+    /// Whether the ring holds the latest pair and nothing else.
+    pub fn only_latest(&self) -> bool {
+        let Some(n) = self.seq.checked_sub(1) else { return false };
+        let latest = (n % ASSOCIATION_ROOT_RING as u64) as usize;
+        self.ring.iter().enumerate().all(|(i, pair)| i == latest || *pair == ([0u8; 32], [0u8; 32]))
+    }
+
     /// The most recent pair, if any was published.
     pub fn latest(&self) -> Option<([u8; 32], [u8; 32])> {
         let n = self.seq.checked_sub(1)?;
@@ -147,17 +168,23 @@ impl Pool5AssociationRoots {
     }
 }
 
-/// `PUBLISH_POOL5_ASSOCIATION_ROOTS` body: `clean_root || bad_gap_root`.
-pub fn encode_publish(clean_root: &[u8; 32], bad_gap_root: &[u8; 32]) -> [u8; 65] {
-    let mut o = [0u8; 65];
+/// `PUBLISH_POOL5_ASSOCIATION_ROOTS` body: `clean_root || bad_gap_root || flags`, flags `0` or
+/// [`PUBLISH_REVOKE_EARLIER`].
+pub fn encode_publish(clean_root: &[u8; 32], bad_gap_root: &[u8; 32], revoke_earlier: bool) -> [u8; 66] {
+    let mut o = [0u8; 66];
     o[0] = ix::PUBLISH_POOL5_ASSOCIATION_ROOTS;
     o[1..33].copy_from_slice(clean_root);
     o[33..65].copy_from_slice(bad_gap_root);
+    o[65] = if revoke_earlier { PUBLISH_REVOKE_EARLIER } else { 0 };
     o
 }
 
-pub fn decode_publish(body: &[u8]) -> Option<([u8; 32], [u8; 32])> {
-    (body.len() == 64).then(|| (rd32(body, 0), rd32(body, 32)))
+/// `(clean_root, bad_gap_root, revoke_earlier)`.
+pub fn decode_publish(body: &[u8]) -> Option<([u8; 32], [u8; 32], bool)> {
+    if body.len() != 65 || body[64] > PUBLISH_REVOKE_EARLIER {
+        return None;
+    }
+    Some((rd32(body, 0), rd32(body, 32), body[64] == PUBLISH_REVOKE_EARLIER))
 }
 
 /// `VERIFY_POOL5_ASSOCIATION` arguments. The circuit key is the pool's, so it is not an argument.
@@ -286,9 +313,30 @@ mod tests {
         assert!(!r.holds(&[4; 32], &[4 ^ 0x80; 32]));
         assert!(r.holds(&[5; 32], &[5 ^ 0x80; 32]));
         assert!(!r.holds(&[5; 32], &[6 ^ 0x80; 32]));
+        assert!(!r.only_latest());
         let mut buf = [0u8; Pool5AssociationRoots::LEN];
         r.pack(&mut buf).unwrap();
         assert_eq!(Pool5AssociationRoots::unpack(&buf), Some(r));
+    }
+
+    #[test]
+    fn a_revoking_publication_keeps_only_its_own_pair() {
+        let mut r = Pool5AssociationRoots::new([1; 32], [2; 32], 254);
+        for k in 1..=3u8 {
+            r.publish([k; 32], [k ^ 0x80; 32]).unwrap();
+        }
+        let (c, b, revoke) = decode_publish(&encode_publish(&[9; 32], &[8; 32], true)[1..]).unwrap();
+        assert!(revoke);
+        r.revoke_earlier();
+        r.publish(c, b).unwrap();
+        assert!(r.only_latest());
+        assert!(r.holds(&[9; 32], &[8; 32]));
+        assert!(!r.holds(&[3; 32], &[3 ^ 0x80; 32]));
+        assert_eq!(r.seq, 4);
+        let mut body = encode_publish(&[9; 32], &[8; 32], false);
+        assert_eq!(decode_publish(&body[1..]).map(|d| d.2), Some(false));
+        body[65] = 2;
+        assert!(decode_publish(&body[1..]).is_none());
     }
 
     #[test]

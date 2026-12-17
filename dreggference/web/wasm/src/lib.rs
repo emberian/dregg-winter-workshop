@@ -17,12 +17,11 @@ use dreggference_wire::pool5_joinsplit::{
     Pool5JoinSplitRelayerTerms, POOL5_POI_BUS_SCHEMA_V1, pool5_joinsplit_memo_hash,
 };
 use dreggference_wire::pool_spend::QuadStep;
-use dsig_field::rng::XofRng;
-use dsig_slab::micro_voleith::{MicroVoleithProfile, MicroVoleithProver};
 use dsig_solana_wire::pcs::SolanaSecurityTier;
 use panzk_passkey::prf_custody::ViewingKeyScope;
 use crate::pool5_joinsplit_poi::{
-    PoiMode, Pool5PoiWitness, loaded_poi_circuit, verify_poi_micro_voleith,
+    PoiMode, Pool5PoiWitness, pool5_association_sbf_vk, prove_pool5_association_sbf,
+    verify_pool5_association_sbf,
 };
 use zeroize::{Zeroize, Zeroizing};
 
@@ -593,40 +592,15 @@ fn poi_witness(
     })
 }
 
-fn prove_one_poi(
-    mut witness: Pool5PoiWitness, mut entropy: [u8; 32],
-) -> Result<Vec<u8>, String> {
-    let result = (|| {
-        let profile = MicroVoleithProfile::Qrom128;
-        let circuit = loaded_poi_circuit(witness.depth).map_err(|e| format!("{e:?}"))?;
-        let (statement, trace) = witness.build_statement_and_trace().map_err(|e| format!("{e:?}"))?;
-        let trace = Zeroizing::new(trace);
-        let mut rng = XofRng::from_seed(entropy);
-        let proof = MicroVoleithProver::prove_slab_circuit_with_rng(
-            profile, circuit, &statement.public_words(), &trace,
-            b"panzk-zkvm/pool5-poi/v1", &mut rng,
-        ).map_err(|e| format!("{e:?}"))?;
-        verify_poi_micro_voleith(witness.depth, &statement, profile, &proof)
-            .map_err(|e| format!("PoI self-verification failed: {e:?}"))?;
-        let mode = statement.mode.as_u64().to_le_bytes();
-        let schema = statement.bus_schema.to_le_bytes();
-        let proof_bytes = proof.to_bytes();
-        Ok(pack(&[
-            &statement.pool_scope, &schema, &statement.poi_link_commit,
-            &statement.clean_assoc_root, &statement.bad_gap_root, &mode, &proof_bytes,
-        ]))
-    })();
-    witness.bus_salt.fill(0);
-    entropy.fill(0);
-    result
-}
-
-/// Prove and locally verify both linked association statements with WebCrypto entropy.
+/// Prove both inputs' association statements as one batch for the Solana verifier, with
+/// WebCrypto entropy, and check it as opcode `121` will: under the association key of `depth`,
+/// for the pool scope, the two links and the root pair. Returns `vk_digest || statements_root ||
+/// batch_count (u16 LE) || tier || proof_bytes` as packed fields.
 ///
 /// # Safety
 /// `ptr..ptr+len` must be readable linear memory.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn dw_prove_poi(ptr: *const u8, len: usize) -> i32 {
+pub unsafe extern "C" fn dw_prove_association_sbf(ptr: *const u8, len: usize) -> i32 {
     let req = unsafe { request(ptr, len) };
     respond(req, |req| {
         let mut fields = Fields(req);
@@ -634,28 +608,37 @@ pub unsafe extern "C" fn dw_prove_poi(ptr: *const u8, len: usize) -> i32 {
             [2] => 2,
             [6] => 6,
             [12] => 12,
-            _ => return Err("PoI depth must be 2, 6, or 12".into()),
+            _ => return Err("Association depth must be 2, 6, or 12".into()),
         };
+        let tier = tier(fields.next()?)?;
         let pool_scope = fields.array::<32>("Pool scope")?;
         let clean_assoc_root = fields.array::<32>("Clean association root")?;
         let bad_gap_root = fields.array::<32>("Bad-gap root")?;
-        let mode = match fields.next()? {
-            [0] => PoiMode::CleanInclusion,
-            [1] => PoiMode::BadGapExclusion,
-            [2] => PoiMode::Both,
-            _ => return Err("PoI mode must be 0, 1, or 2".into()),
-        };
-        let first = poi_witness(&mut fields, depth, pool_scope, clean_assoc_root, bad_gap_root, mode)?;
-        let entropy0 = fields.array::<32>("First PoI entropy")?;
-        let second = poi_witness(&mut fields, depth, pool_scope, clean_assoc_root, bad_gap_root, mode)?;
-        let entropy1 = fields.array::<32>("Second PoI entropy")?;
+        let mut first = poi_witness(&mut fields, depth, pool_scope, clean_assoc_root, bad_gap_root, PoiMode::Both)?;
+        let mut second = poi_witness(&mut fields, depth, pool_scope, clean_assoc_root, bad_gap_root, PoiMode::Both)?;
+        let mut entropy = Zeroizing::new(fields.array::<32>("Association entropy")?);
         fields.finish()?;
-        // Independent statements: two pool threads in the threaded vault, in turn otherwise.
-        let (proof0, proof1) = dsig_field::par::join(
-            move || prove_one_poi(first, entropy0),
-            move || prove_one_poi(second, entropy1),
-        );
-        Ok(pack(&[&proof0?, &proof1?]))
+        let result = (|| {
+            let links = [
+                first.build_statement_and_trace().map_err(|e| format!("{e:?}"))?.0.poi_link_commit,
+                second.build_statement_and_trace().map_err(|e| format!("{e:?}"))?.0.poi_link_commit,
+            ];
+            let proved = prove_pool5_association_sbf([&first, &second], tier, &entropy)
+                .map_err(|e| format!("Association proof: {e:?}"))?;
+            let (_, key) = pool5_association_sbf_vk(depth).map_err(|e| format!("{e:?}"))?;
+            verify_pool5_association_sbf(
+                depth, &key, &pool_scope, &links, &clean_assoc_root, &bad_gap_root, tier, &proved,
+            )
+            .map_err(|e| format!("Association self-verification failed: {e:?}"))?;
+            Ok(pack(&[
+                &proved.vk_digest, &proved.statements_root, &proved.batch_count.to_le_bytes(),
+                &[proved.security_tier], &proved.proof_bytes,
+            ]))
+        })();
+        first.bus_salt.fill(0);
+        second.bus_salt.fill(0);
+        entropy.fill(0);
+        result
     })
 }
 

@@ -2,8 +2,9 @@
 //!
 //! `tests/fixtures/pool5-association` holds the output of
 //! `scripts/check-pool5-association-wire --fixture DIR`: the real `dreggfi_vault.wasm` proves a
-//! D12 JoinSplit with its two Qrom128 association proofs over a synthetic post-claim history and
-//! encodes the request as JSON (`request.json`) and as a DRGJSB01 frame (`request.bin`).
+//! D12 JoinSplit and the batch of its two association statements for the Solana verifier over a
+//! synthetic post-claim history and encodes the request as JSON (`request.json`) and as a
+//! DRGJSB02 frame (`request.bin`).
 //! `fixture-pins` holds the pool root, clean association root and bad-deposit gap root.
 //!
 //! `POOL5_ASSOCIATION_FIXTURE=DIR` points the tests at a fresh fixture instead, and
@@ -73,28 +74,26 @@ fn browser_joinsplit_request_verifies_on_the_native_receiver() {
     let json_bytes = fs::read(dir.join("request.json")).unwrap();
     let frame = fs::read(dir.join("request.bin")).unwrap();
     let body: Value = serde_json::from_slice(&json_bytes).unwrap();
-    let (meta, [js, p0, p1]) = joinsplit_wire::decode(&frame).unwrap();
-    for at in [0, 7, 8, 31, 32, frame.len() - 1] {
+    let (meta, [js, batch]) = joinsplit_wire::decode(&frame).unwrap();
+    for at in [0, 7, 8, 27, 28, frame.len() - 1] {
         assert!(joinsplit_wire::decode(&frame[..at]).is_err());
     }
     let mut malformed = frame.clone();
     malformed.push(0);
     assert!(joinsplit_wire::decode(&malformed).is_err());
     malformed.pop();
-    for start in (8..32).step_by(4) {
+    for start in (8..28).step_by(4) {
         for n in [0u32, u32::MAX] {
             malformed[start..start + 4].copy_from_slice(&n.to_le_bytes());
             assert!(joinsplit_wire::decode(&malformed).is_err());
         }
         malformed[start..start + 4].copy_from_slice(&frame[start..start + 4]);
     }
-    let req = parse_joinsplit_request(&body, None).unwrap();
-    let other = parse_joinsplit_request(&meta, Some(js)).unwrap();
+    let req = parse_joinsplit_request(&body, None, None).unwrap();
+    let other = parse_joinsplit_request(&meta, Some(js), Some(batch)).unwrap();
     assert_eq!(req.proved.proof_bytes, js);
-    for (i, proof) in [p0, p1].iter().enumerate() {
-        let encoded = body["association_proofs"][i]["proof_bytes"].as_str().unwrap();
-        assert_eq!(BASE64.decode(encoded).unwrap(), *proof);
-    }
+    let encoded = body["association"]["proof_bytes"].as_str().unwrap();
+    assert_eq!(BASE64.decode(encoded).unwrap(), batch);
     assert_eq!(body["drgdisc3_memos"], meta["drgdisc3_memos"]);
 
     let pins = read_pins(&dir);
@@ -109,10 +108,7 @@ fn browser_joinsplit_request_verifies_on_the_native_receiver() {
         roots: (pin(&pins, 32), pin(&pins, 64)),
         poi_depth: 6,
     };
-    for (r, b, parts) in [
-        (&req, &body, None),
-        (&other, &meta, Some(joinsplit_wire::Evidence::Independent([p0, p1]))),
-    ] {
+    for (r, b) in [(&req, &body), (&other, &meta)] {
         assert_eq!(r.depth, 12);
         assert_eq!(r.stmt.public_withdraw_amount, 0);
         assert_eq!(r.stmt.relayer_fee, fixture_fee(b));
@@ -124,39 +120,29 @@ fn browser_joinsplit_request_verifies_on_the_native_receiver() {
         assert_eq!(r.recipient, ctx.relayer);
         assert_eq!(b["settlement_mode"], "direct_l1");
         assert_eq!(b["output_tree"], "pool5_l1");
+        assert_eq!(r.association.as_ref().unwrap().proved.vk_digest, Registration::Association.key().1);
         checked_memos(b, r.memo_hash);
-        verify_joinsplit_request(&ctx, r, b, parts).unwrap();
+        verify_joinsplit_request(&ctx, r, b, None).unwrap();
     }
 
-    let refuses = |policy: &JoinSplitContext, proofs, expected: &str| {
-        let (code, message) = verify_joinsplit_request(
-            policy,
-            &other,
-            &meta,
-            Some(joinsplit_wire::Evidence::Independent(proofs)),
-        )
-        .unwrap_err();
-        assert_eq!(code, 400);
+    // The batch answers for its own links, scope and roots only.
+    let refuses = |policy: &JoinSplitContext, request: &JoinSplitRequest, code: u16, expected: &str| {
+        let (got, message) = verify_joinsplit_request(policy, request, &meta, None).unwrap_err();
+        assert_eq!(got, code, "{message}");
         assert!(message["error"].as_str().unwrap().contains(expected), "{message}");
     };
-    refuses(&ctx, [p1, p0], "PoI #0 verification failed");
-    refuses(&ctx, [p0, p0], "PoI #1 verification failed");
-    let mut changed = meta.clone();
-    changed["association_proofs"][1]["profile"] = json!("Fast128");
-    let (_, err) = verify_joinsplit_request(
-        &ctx,
-        &other,
-        &changed,
-        Some(joinsplit_wire::Evidence::Independent([p0, p1])),
-    )
-    .unwrap_err();
-    assert!(err["error"].as_str().unwrap().contains("Qrom128"));
+    let mut swapped = parse_joinsplit_request(&meta, Some(js), Some(batch)).unwrap();
+    std::mem::swap(&mut swapped.stmt.poi_link_commit0, &mut swapped.stmt.poi_link_commit1);
+    refuses(&ctx, &swapped, 400, "host verification failed");
     let mut fresh = ctx;
     fresh.roots.0[0] ^= 1;
-    refuses(&fresh, [p0, p1], "clean_assoc_root mismatch");
+    refuses(&fresh, &other, 409, "current roots");
     fresh.roots.0[0] ^= 1;
     fresh.roots.1[0] ^= 1;
-    refuses(&fresh, [p0, p1], "bad_gap_root mismatch");
+    refuses(&fresh, &other, 409, "current roots");
+    fresh.roots.1[0] ^= 1;
+    fresh.pool_scope[0] ^= 1;
+    assert!(verify_joinsplit_request(&fresh, &other, &meta, None).is_err());
 }
 
 /// The experimental D6 Uniform association pair (`joinsplit_pair`) on a fixture from
@@ -200,14 +186,14 @@ mod pair {
     fn sidecar(dir: &Path, ctx: &JoinSplitContext) -> (Value, Vec<u8>, Vec<u8>) {
         let mut body: Value = serde_json::from_slice(&fs::read(dir.join("request.json")).unwrap()).unwrap();
         let object = body.as_object_mut().unwrap();
-        object.remove("association_proofs");
+        object.remove("association");
         let memos = object.remove("drgdisc3_memos").unwrap();
         let join = object.get_mut("joinsplit").unwrap().as_object_mut().unwrap();
         let spend = BASE64.decode(join.remove("proof_bytes").unwrap().as_str().unwrap()).unwrap();
         join.insert("proof_encoding".into(), json!("binary"));
         body["association_profile"] = json!(joinsplit_pair::PROFILE_NAME);
         body["drgdisc3_memos"] = memos;
-        let req = parse_joinsplit_request(&body, Some(&spend)).unwrap();
+        let req = parse_joinsplit_request(&body, Some(&spend), None).unwrap();
         let expected = [ctx.pool_scope, ctx.roots.0, ctx.roots.1, req.stmt.poi_link_commit0, req.stmt.poi_link_commit1];
         let data = fs::read(dir.join("pair.bin")).unwrap();
         let raw = unpack(&data, &expected).unwrap();
@@ -243,7 +229,7 @@ mod pair {
             ("settlement_mode", json!("layerless_spine")),
             ("input_tree", json!("layerless_spine")),
             ("association_profile", json!("unknown")),
-            ("association_proofs", json!([])),
+            ("association", json!({})),
             ("drgdisc3_memos", json!([])),
         ] {
             let mut changed = metadata.clone();
@@ -289,7 +275,7 @@ mod pair {
         } else {
             sidecar(dir, &ctx)
         };
-        let mut req = parse_joinsplit_request(&body, Some(&spend)).unwrap();
+        let mut req = parse_joinsplit_request(&body, Some(&spend), None).unwrap();
         assert_eq!(req.stmt.pool_root, pin(&pins, 0));
         assert_eq!(req.stmt.pool_scope, ctx.pool_scope);
         assert_eq!(req.stmt.public_withdraw_amount, 0);

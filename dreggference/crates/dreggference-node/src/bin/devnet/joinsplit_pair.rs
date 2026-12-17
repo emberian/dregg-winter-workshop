@@ -91,7 +91,7 @@ mod rehearsal {
         assert!(joinsplit_wire::decode_pair(&frame, false).is_err());
         let (body, js, evidence) = joinsplit_wire::decode_pair(&frame, true).unwrap();
         let route = JoinSplitSettlement::DirectL1;
-        let (req, envelopes) = parse_relay_request(&body, route, Some(js)).unwrap();
+        let (req, envelopes) = parse_relay_request(&body, route, Some((js, None))).unwrap();
         let (tmp, state) = tests::test_daemon_state();
         let fixture = read("fixture-leaves");
         assert_eq!(fixture.len(), 32);

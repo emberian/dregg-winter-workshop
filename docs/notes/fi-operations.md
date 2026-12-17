@@ -446,6 +446,89 @@ Steps, after the bring-up created the program and pool:
 
 ### Spine settlement on chain
 
+What changed. The relay settles every JoinSplit of `DRGPOOL5` notes with
+opcode 103 (proof consumed on chain, both nullifier markers created, both
+outputs appended), the WIBE sweep included. It creates no `ZkSpineVault`
+and sends none of its instructions; that program is the operatorless
+agent's. A sweep request carries an SBF-form proof, its bound `recipient`
+and `output_tree: pool5_l1`. A JoinSplit asking for `layerless_spine` with
+`DRGPOOL5` inputs is refused. The relay's Dark CoW order book is retired:
+`/v1/intent/swap` accepts only `atomic_flash_swap`, and two wallets trading
+with each other prove both legs under RFQ (opcode 115). The relay holds no
+maker's fill secret.
+
+Association is decided on chain. The wallet proves both inputs'
+association statements as one batch for the Solana verifier
+(`dw_prove_association_sbf`) and sends it as the request's `association`
+(binary frame `DRGJSB02`). The relay stages that batch and sends opcode 121
+in the transaction of the JoinSplit's 103. The program accepts it only
+under the association key the pool pinned at `INIT_POOL5` (the Lean
+circuit at depth 6, fifth key digest of the pool, uploaded with the other
+four as `association` by `upload-vks`), for the pool's scope, the
+JoinSplit's two links, and a root pair the publisher's account
+`[drgpool5_assoc, pool_id, publisher]` holds; otherwise the whole
+transaction fails and nothing settles. The relay no longer checks a
+host-only association proof; it checks the batch the way the program will
+before paying to stage it.
+
+The publisher is one party: the key `association_publisher.key` in the
+relay's state directory (32 random bytes, `0600`), named in `config.json` as
+`association_publisher` and in `/v1/status`. Whoever holds that file decides
+which deposits are in the clean set and which are excluded; today that is
+the relay operator, and the sets are the relay's own trees (every pool
+deposit clean, minus the deposits sanctioned with `admin_token.key` on
+`POST /v1/admin/sanction`). The publisher writes its current roots with
+opcode 120 when a JoinSplit names roots its account does not hold yet, and
+after every sanction it publishes with the earlier roots revoked, so no
+proof made against pre-sanction roots verifies on chain afterwards. A
+reader of an association event (`DRGP5AS1/VERIFIED`) sees which publisher's
+roots the transfer was checked against and decides whether it accepts that
+publisher.
+
+What stays with one trusted party: `pqtlsn` fiat escrows. An escrow is a
+CoReceipt note that the relay releases against the notary committee's
+endorsement of a fiat payment; until a program arm checks that
+endorsement on chain, the escrow, its change, its proceeds and the
+`DRGPOOL5` nullifiers its funding spent live only in the relay's ledger
+(the spine tree), and are lost or respendable on `DRGPOOL5` if
+`ledger.json` is lost. Putting only the funding on chain would let the
+maker cancel the escrow on chain (opcode 101) after an off-chain release.
+
+On the fresh deployment (the redeploy above creates the pool with the
+association key pinned, the publisher key and its roots-account rent):
+
+1. Check the keys: `stat -c %a <state dir>/relayer_note.key
+   <state dir>/association_publisher.key` prints `600` twice;
+   `relayer_owner_root` and `association_publisher` in `/v1/status` match
+   the two files (the relay refuses to start when `config.json` names
+   another publisher). Add both files to the key backups: without the note
+   key the relay's own notes cannot be spent, and without the publisher key
+   no new roots can be published for this pool.
+2. Check the key pin: `/v1/status` `association_vk_digest` is set (the key
+   account was uploaded) and equals the pool account's last 32 bytes
+   (offset 10,096 of the 10,128-byte `DRGPOOL5` account).
+3. Check the routes: a `layerless_spine` request spending `DRGPOOL5` notes
+   answers 400, a request without `association` answers 400, and a
+   wallet send settles with one signature whose logs show opcode 103 and
+   `DRGP5AS1/VERIFIED`. The publisher's roots account exists afterwards:
+   `solana account <association_roots_account>` (from a sanction's response,
+   or `[drgpool5_assoc, pool_id, publisher]`).
+4. A sanction: `POST /v1/admin/sanction` with the admin token answers with
+   `association_roots_account` and no `publish_error`. Way back for a
+   sanction: none on chain; a later sanction-free set is published by the
+   next JoinSplit, and a wallet proof against the revoked roots must be made
+   again.
+5. Back up `ledger.json` with the keys: it is the only record of fiat
+   escrows (above).
+
+A second relay can settle `DRGPOOL5` JoinSplits on the same pool: it needs
+the pool's `config.json`, its own funded fee payer and its own note key;
+the verifier keys are on chain, and its `DRGPOOL5` mirror rebuilds from
+the pool's `DRGLEAF1`/`DRGMEMO1` logs. It names a publisher whose roots
+account holds the roots its wallets prove against: its own key, or the
+first relay's roots if it accepts that publisher. It cannot serve the
+first relay's fiat escrows: they exist only in that relay's ledger.
+
 ### Enrolling an operator
 
 An operator is whoever the program's registry lists: a verified node

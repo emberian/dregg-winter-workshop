@@ -199,20 +199,16 @@ function directJoin(call,inputs,outputs,delivery,packet,leaves) {
   const lo = le64(0), hi = le64((1n<<64n)-1n);
   const gap = path([tag("DRGPOI/GAP/v1",lo,hi)],0,6);
   const cleanRoot = path(clean,0,6).root;
-  const proofs = unpack(call("dw_prove_poi",byte(6),scope,cleanRoot,gap.root,byte(2),
+  // One batch for the Solana verifier over both inputs; the vault checks it as opcode 121 will.
+  const [, , count, , batch] = unpack(call("dw_prove_association_sbf",byte(6),byte(1),scope,cleanRoot,gap.root,
     ...inputs.flatMap(({opening,index},k)=>[
       byte(0),commitment(opening),index,salts[k],index,path(clean,Number(index.readBigUInt64LE()),6).bytes,
-      lo,hi,le64(0),gap.bytes,randomBytes(32)]))).map(unpack);
-  assert.equal(proofs.length,2);
-  proofs.forEach(([pool,schema,link,cleanHash,gapHash,mode],i)=>{
-    assert.deepEqual(schema,le64(0x504f493500000001n));
-    assert.deepEqual(mode,le64(2));
-    assert.deepEqual([pool,link,cleanHash,gapHash],[scope,fields[12+i],cleanRoot,gap.root]);
-  });
-  const association = {proofBytes:proofs.map(p=>p[6].length),
+      lo,hi,le64(0),gap.bytes]),randomBytes(32)));
+  assert.equal(count.readUInt16LE(),2);
+  const association = {proofBytes:batch.length,
     produceAndSelfCheckMs:Math.round(performance.now()-began)};
   salts.forEach(s=>s.fill(0));
-  const blobs = [fields[17],...proofs.map(p=>p[6]),...delivery.frames];
+  const blobs = [fields[17],batch,...delivery.frames];
   const relayBlobs = {
     rawBytes:blobs.reduce((n,b)=>n+b.length,0),
     base64Bytes:blobs.reduce((n,b)=>n+b.toString("base64").length,0),

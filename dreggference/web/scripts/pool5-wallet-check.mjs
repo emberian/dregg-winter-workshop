@@ -26,7 +26,7 @@ try {
     await server.listen();
     origin = new URL(server.resolvedUrls.local[0].replace("127.0.0.1","localhost")).origin;
     relay = await fixture(server);
-    relay.status.joinsplit_wire = "DRGJSB01";
+    relay.status.joinsplit_wire = "DRGJSB02";
     if (pairOnly) {
       bank = pairedBank();
       relay.status.joinsplit_pair_wire = "DRGJSP01";
@@ -196,21 +196,21 @@ try {
         const {VaultWasm} = await import("/src/vault.ts");
         const {bytesToBase64,randomBytes} = await import("/src/encoding.ts");
         const proto = VaultWasm.prototype;
-        const join = proto.proveJoinSplit, poi = proto.provePoi;
+        const join = proto.proveJoinSplit, poi = proto.proveAssociation;
         let payment;
         proto.proveJoinSplit = async function(input) {
           payment = await join.call(this,input);
           return payment;
         };
-        proto.provePoi = async function(input) {
+        proto.proveAssociation = async function(input) {
           const start = performance.now();
           const normal = await poi.call(this,input);
           const middle = performance.now();
-          const pair = await this.provePoiPairLab({...input,entropy:[randomBytes(32),randomBytes(32)]},payment);
+          const pair = await this.provePoiPairLab({...input,mode:"Both",entropy:[randomBytes(32),randomBytes(32)]},payment);
           const end = performance.now();
           await window.recordLabPair(bytesToBase64(pair));
           window.publicPair = {pairBytes:pair.length-184,dummy:input.witnesses[1].isDummy,
-            normalMs:middle-start, pairMs:end-middle,normalBytes:normal[0].proofBytes.length+normal[1].proofBytes.length};
+            normalMs:middle-start, pairMs:end-middle,normalBytes:normal.proofBytes.length};
           return normal;
         };
       });

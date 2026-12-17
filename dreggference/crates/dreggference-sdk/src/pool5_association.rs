@@ -24,6 +24,7 @@ pub fn pool5_association_pda(program: &Address, pool_id: &[u8; 32], publisher: &
 }
 
 /// `PUBLISH_POOL5_ASSOCIATION_ROOTS` (`120`): `[publisher (signer, w), pool5, roots (w), system]`.
+/// With `revoke_earlier` the account keeps only this pair.
 pub fn ix_publish_pool5_association_roots(
     program: &Address,
     publisher: &Address,
@@ -31,6 +32,7 @@ pub fn ix_publish_pool5_association_roots(
     pool_id: &[u8; 32],
     clean_root: &[u8; 32],
     bad_gap_root: &[u8; 32],
+    revoke_earlier: bool,
 ) -> Instruction {
     let roots = pool5_association_pda(program, pool_id, publisher).0;
     let mut accounts = vec![AccountMeta::new(Address::default(), false); acc::PUBLISH_LEN];
@@ -38,7 +40,11 @@ pub fn ix_publish_pool5_association_roots(
     accounts[acc::PUBLISH_POOL5] = AccountMeta::new_readonly(*pool5, false);
     accounts[acc::PUBLISH_ROOTS] = AccountMeta::new(roots, false);
     accounts[acc::PUBLISH_SYSTEM] = AccountMeta::new_readonly(system_program::ID, false);
-    Instruction { program_id: *program, accounts, data: encode_publish(clean_root, bad_gap_root).to_vec() }
+    Instruction {
+        program_id: *program,
+        accounts,
+        data: encode_publish(clean_root, bad_gap_root, revoke_earlier).to_vec(),
+    }
 }
 
 /// `VERIFY_POOL5_ASSOCIATION` (`121`): `[writer (signer, w), zk_stage (w), pool5, roots,

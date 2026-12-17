@@ -23,7 +23,7 @@ import {
   makeStandardNote, spendProofToJson, walletProofTier,
 } from "./vault";
 import type {
-  PoiProveInput, PoiWitnessInput, ProverInfo, QuadPathStep, VaultInput, WalletDescriptor,
+  PoiWitnessInput, ProverInfo, QuadPathStep, VaultInput, WalletDescriptor,
 } from "./vault";
 import { installCipherclerkBridge } from "./cipherclerk";
 import { chainPayout, chainPoolAccount, withdrawalRecipient } from "./solana-chain";
@@ -1077,17 +1077,22 @@ async function prepareJoinSplit(intent: JoinSplitIntent) {
       return associationWitness(inputTree.associationWitnesses, realNote, false, busSalts[index]!, poiDepth);
     })) as [PoiWitnessInput, PoiWitnessInput];
     const poiMode = "Both";
-    const policy: PoiProveInput = {
-      depth: poiDepth, poolScope: scope, cleanAssociationRoot,
-      badGapRoot, mode: poiMode, witnesses, entropy: [randomBytes(32), randomBytes(32)],
-    };
-    const evidence = paired ? await activeVault.provePoiPairLab(policy, proof) : await activeVault.provePoi(policy);
-    if (Array.isArray(evidence)) evidence.forEach((poi, index) => {
-      const expected = proof.statement[`poi_link_commit${index}`];
-      if (poi.statement.poi_link_commit !== expected) throw new Error(`PoI link ${index} does not match the JoinSplit statement.`);
-    });
+    // One batch for the Solana verifier: opcode 121 checks it in the JoinSplit's transaction
+    // against the pool's pinned association key, the links of this proof and roots the
+    // association publisher put on chain.
+    const evidence = paired
+      ? await activeVault.provePoiPairLab({
+          depth: poiDepth, poolScope: scope, cleanAssociationRoot, badGapRoot, mode: poiMode, witnesses,
+          entropy: [randomBytes(32), randomBytes(32)],
+        }, proof)
+      : await activeVault.proveAssociation({
+          depth: poiDepth, tier: spendTier(), poolScope: scope, cleanAssociationRoot, badGapRoot, witnesses,
+          entropy: randomBytes(32),
+        });
     const poiMs = performance.now() - poiStarted;
     const confirmed = await confirmRoute(settlement, scope, proof.vkDigest);
+    if (!(evidence instanceof Uint8Array) && confirmed.raw.association_vk_digest !== bytesToHex(evidence.vkDigest))
+      throw new Error("The pool's association key differs from the one this wallet proves under.");
     intent.stillCurrent();
     if (proof.tier !== spendTier()) throw new Error("Proof tier changed. Rebuild the request.");
     if (!network.poolScope || bytesToHex(scope) !== bytesToHex(network.poolScope)) throw new Error("Pool changed. Rescan before sending.");
@@ -1106,9 +1111,9 @@ async function prepareJoinSplit(intent: JoinSplitIntent) {
         bytesToHex(confirmed.cleanAssociationRoot) !== bytesToHex(cleanAssociationRoot) ||
         bytesToHex(confirmed.badGapRoot) !== bytesToHex(badGapRoot)))
       throw new Error("The relay or association roots changed. Scan again before approving a new send.");
-    const payload = Array.isArray(evidence)
-      ? joinSplitPayload(confirmed.raw.joinsplit_wire, request, depth, proof, evidence, memos)
-      : pairedPayload(request, proof, evidence, memos, cleanAssociationRoot, badGapRoot);
+    const payload = evidence instanceof Uint8Array
+      ? pairedPayload(request, proof, evidence, memos, cleanAssociationRoot, badGapRoot)
+      : joinSplitPayload(confirmed.raw.joinsplit_wire, request, depth, proof, evidence, memos);
     return { request, payload, relayFields, joinSplitMs, poiMs };
   } finally {
     busSalts.forEach((salt) => salt.fill(0));
