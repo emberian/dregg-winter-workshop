@@ -4,8 +4,9 @@ import PanZk.Layerless.ChainProg
 # `PanZk.Layerless.ChainClass` — the chain as the cycle registers it
 
 `cls` is the chain's program (`ChainProg.chainProg`) as a class of the kit (`Kit.Class`): fifty-six
-state words; each turn publishes the 112 words of its call and the refusal code, and no header
-words. Its four hash ports are `ChainProg.ports`. One registration at the constant start of
+state words; each turn publishes the 112 words of its call, seven header words (the 50-byte digest
+of the signed call, which no program reads, as for the other classes of the kit) and the refusal
+code. Its four hash ports are `ChainProg.ports`. One registration at the constant start of
 fifty-six zero words serves every chain: a cell is named by its `open`.
 
 The facts the kit needs of the program are checked here by evaluation: it passes the compiler's
@@ -40,7 +41,7 @@ theorem block_scoped : ChainWords.Scoped letBase blockP.lets = true := by decide
 def cls : Kit.Class Call St Res Why where
   K := shape
   k := Cell.count_
-  hdr := 0
+  hdr := 7
   parms := parms
   arms := arms
   words := Call.w
@@ -65,26 +66,6 @@ def cls : Kit.Class Call St Res Why where
 #assert_std_axioms chain_ok chain_ticks block_scoped
 
 /-! ## The hint recipes as bytes -/
-
-/-- `x` with every slot `i` replaced by `f i`. -/
-def substV (f : Nat → BExp) : BExp → BExp
-  | .const w => .const w
-  | .var i => f i
-  | .op o a b => .op o (substV f a) (substV f b)
-  | .mul a b => .mul (substV f a) (substV f b)
-  | .cmp c a b => .cmp c (substV f a) (substV f b)
-  | .shift s a n => .shift s (substV f a) n
-
-/-- The bound words from slot `base`, each with the bound words it reads replaced by their own
-expressions: expressions over the slots before `base` only. -/
-def inlineLets (base : Nat) (lets : List BExp) : Array BExp :=
-  lets.foldl (fun arr x =>
-    arr.push (substV (fun i => if base ≤ i then arr.getD (i - base) (.lit 0) else .var i) x)) #[]
-
-/-- An expression over the call, the state and the block's bound words, as one over the call and
-the state. -/
-def inlineBlock (arr : Array BExp) (x : BExp) : BExp :=
-  substV (fun i => if letBase ≤ i then arr.getD (i - letBase) (.lit 0) else .var i) x
 
 def pushU32 (b : ByteArray) (n : Nat) : ByteArray :=
   (List.range 4).foldl (fun b i => b.push (UInt8.ofNat (n / 2 ^ (8 * i) % 256))) b
@@ -114,17 +95,19 @@ def pushExp (b : ByteArray) : BExp → ByteArray
 def pushExps (b : ByteArray) (xs : List BExp) : ByteArray :=
   xs.foldl pushExp (pushU32 b xs.length)
 
-/-- `chain_step.hints`: `"CHNH"`, version `1`, the number of hints, then for each hint in the
-order the host fills them its operand slots (a count, then each slot), the words of its numerator
-(a count, then each word's expression, low word first) and those of its divisor (likewise). The
-expressions read only call and state slots; a later hint's may read an earlier hint's slots. -/
+/-- `chain_step.hints`: `"CHNH"`, version `2`, the slot of the first bound word (`letBase`), the
+block's bound words (a count, then each expression; bound word `j` is slot `letBase + j` and reads
+only slots before its own), the number of hints, then for each hint in the order the host fills
+them its operand slots (a count, then each slot), the words of its numerator (a count, then each
+word's expression, low word first) and those of its divisor (likewise). An expression reads call
+and state slots and bound words; the host evaluates the bound words in the call's words as they
+stand after the hints before. -/
 def hintBytes : ByteArray :=
-  let arr := inlineLets letBase blockP.lets
-  let head := pushU32 (pushU32 "CHNH".toUTF8 1) recipes.length
+  let head := pushU32 (pushU32 "CHNH".toUTF8 2) letBase
+  let head := pushExps head blockP.lets
   recipes.foldl (fun b r =>
     let b := r.slots.foldl pushU32 (pushU32 b r.slots.length)
-    let b := pushExps b (r.num.map (inlineBlock arr))
-    pushExps b (r.den.map (inlineBlock arr))) head
+    pushExps (pushExps b r.num) r.den) (pushU32 head recipes.length)
 
 /-- `chain_step.layout`: one line `name slot` per word. -/
 def layoutText : String := String.join (layout.map fun (n, k) => s!"{n} {k}\n")

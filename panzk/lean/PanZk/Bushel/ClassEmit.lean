@@ -20,15 +20,18 @@ class's, moved into the home), `home_join.*` the capability's Join at home
 files: `chain_step.layout`, one line `name slot` for every operand, state word, refusal code and
 domain constant (`ChainProg.layout`), so the host reads positions instead of mirroring them; and
 `chain_step.hints`, the recipes of the block's quotient hints (`ChainProg.hintBytes`): `"CHNH"`,
-`u32` version `1`, `u32` number of hints, then per hint in fill order `u32` number of operand
-slots and each slot, `u32` number of numerator words and each word's expression (low word first),
-`u32` number of divisor words and each word's expression. An expression is in prefix form: tag
-`u8` `0` constant (`u64`), `1` slot (`u32`), `2` operation (`u8` add, sub, and, or, xor = `0 .. 4`,
-then both operands), `3` product (both operands; not emitted), `4` comparison (`u8` `Pancake.Cmp`
-in declaration order, then both operands; the value is `1` or `0`), `5` shift (`u8` lsl, lsr,
-asr, ror = `0 .. 3`, `u32` amount, then the operand). Words wrap modulo `2 ^ 64`; all integers
-little-endian. The hint is the quotient of the numerator by the divisor, written low word first
-into its slots; the program accepts that value and no other (`ChainWords.quot_iff`). The
+`u32` version `2`, `u32` slot of the first bound word (`letBase`), `u32` number of the block's
+bound words and each one's expression (bound word `j` is slot `letBase + j` and reads only slots
+before its own), `u32` number of hints, then per hint in fill order `u32` number of operand slots
+and each slot, `u32` number of numerator words and each word's expression (low word first), `u32`
+number of divisor words and each word's expression. An expression is in prefix form: tag `u8` `0`
+constant (`u64`), `1` slot (`u32`; a call or state word below `letBase`, a bound word from it), `2`
+operation (`u8` add, sub, and, or, xor = `0 .. 4`, then both operands), `3` product (both
+operands; not emitted), `4` comparison (`u8` `Pancake.Cmp` in declaration order, then both
+operands; the value is `1` or `0`), `5` shift (`u8` lsl, lsr, asr, ror = `0 .. 3`, `u32` amount,
+then the operand). Words wrap modulo `2 ^ 64`; all integers little-endian. A hint's numerator and
+divisor are evaluated with the call's words as they stand after the hints before it. The hint
+is the quotient of the numerator by the divisor, written low word first into its slots; the program accepts that value and no other (`ChainWords.quot_iff`). The
 bytes are written only when they decode to a circuit of the same counters.
 Run from panzk/lean: `lake exe panzk-class-emit ../crates/panzk-zkvm/artifacts`
 (`scripts/emit-all`, job `panzk/class-steps`). `panzk-zkvm` registers each

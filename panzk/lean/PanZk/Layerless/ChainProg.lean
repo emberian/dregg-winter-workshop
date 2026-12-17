@@ -55,6 +55,9 @@ the word expressions of `N` and `D` over the call's and the state's words (`chai
 * `hintI` (2 words): `W · gammaNum / gammaDen`, the idle work before its floor of `1`.
 * `hintPB` (2 words): `idle · safetyBps · 2^16 / (burnRef · 10000)`, the governed rate.
 * `hintEM` (2 words): `(burnEma · (window - 1) + fee · 2^16) / window`, the next trailing burn.
+
+The recipes have a sixth entry, the leaf's `work` words: the governed work of the block, a quotient
+by `1`, so the host fills the work the program checks from the same recipe.
 -/
 
 namespace PanZk.Layerless.ChainProg
@@ -347,51 +350,23 @@ structure Recipe where
   num : List BExp
   den : List BExp
 
-/-- What the block's bound words give the guards and the body. -/
-structure BlockOut where
-  /-- The ASERT target and the anchor time of the next state, and the hint check. -/
+/-- The ASERT exponent's magnitude for the next state, from its hint, and its check. -/
+structure ExpOut where
+  /-- The next anchor time. -/
+  aT : BExp
+  /-- The bit `b ≤ t`: the drift `δ = t - b` of the next state is not negative. -/
   pos : BExp
-  satP : BExp
-  satN : BExp
-  ms : List BExp
-  fr : BExp
-  factor : BExp
-  sc : BExp × BExp
-  posRes : BExp
-  negRes : BExp
-  shifted : BExp
-  req : BExp
-  anchorTime : BExp
   okQ : BExp
-  /-- The work: `W`, the idle work, the reference burn, the rate's numerator and divisor, the
-  bonus, the work and the cumulative work after. -/
-  okW : BExp
-  ni : List BExp
-  okI : BExp
-  idle : BExp × BExp
-  ref : BExp × BExp
-  den : List BExp
-  num : List BExp
-  okPB : BExp
-  fp : List BExp
-  cap : List BExp
-  bonus : BExp × BExp
-  work : List BExp
-  cumWork : List BExp
-  /-- The trailing burn's numerator and the hint check. -/
-  feeU : BExp
-  ne : List BExp
-  okEM : BExp
-  /-- The times below the block's, of the recent ones, and how many are recent. -/
-  cnt : BExp
-  len : BExp
-  /-- The era after. -/
-  eraPos : BExp
-  era : BExp
+  /-- `m = Q + [δ < 0 and Q · halflife ≠ |δ| · 2^16]`, two words: `|e|` for the floored exponent
+  `e = δ · 2^16 / halflife`. -/
+  m0 : BExp
+  m1 : BExp
+  /-- `|δ| · 2^16`, two words: the hint's numerator. -/
+  nq : List BExp
 
-/-- The ASERT exponent's magnitude `m`, from the hint `Q` of `|δ| · 2^16 / halflife` and its
-check: `δ = t - (anchorTime' + spacing · count)` for the next state. -/
-def asertProg : M (BExp × BExp × BExp × List BExp × List BExp × BExp × BExp) := do
+/-- The ASERT exponent of the next state: `δ = t - (anchorTime' + spacing · count)`, its
+magnitude from the hint `Q` of `|δ| · 2^16 / halflife`, and the hint's check. -/
+def expProg : M ExpOut := do
   let t := o Op.time
   let n := c Cell.count
   let aT ← emit (sel (.cmp .Equal n (.lit 0)) t (c Cell.anchorTime))
@@ -406,16 +381,12 @@ def asertProg : M (BExp × BExp × BExp × List BExp × List BExp × BExp × BEx
   let okQ ← divBit pq [c Cell.halflife] [nl, nh]
   let inc ← emit (.and (.xor pos (.lit 1)) (.xor (eqL pq [nl, nh, .lit 0]) (.lit 1)))
   let m ← addL q [inc, .lit 0] (.lit 0)
-  pure (aT, pos, okQ, m.1, [nl, nh], inc, d)
+  pure ⟨aT, pos, okQ, wd m.1 0, wd m.1 1, [nl, nh]⟩
 
-/-- The block's bound words. -/
-def blockProg : M BlockOut := do
-  let t := o Op.time
-  let n := c Cell.count
-  -- ASERT for the next state
-  let (aT, pos, okQ, ms, _, _, _) ← asertProg
-  let m0 := wd ms 0
-  let m1 := wd ms 1
+/-- The next required target from the exponent's sign `pos` and magnitude `(m0, m1)`:
+`anchorTarget · (2^16 + asertPoly frac) / 2^16` shifted by the exponent's integer part,
+saturated and clamped. -/
+def targetProg (pos m0 m1 : BExp) : M BExp := do
   let satP ← emit (.or (.cmp .NotEqual m1 (.lit 0)) (.cmp .NotLower m0 (.lit (2 ^ 22))))
   let satN ← emit (.or (.cmp .NotEqual m1 (.lit 0)) (.cmp .Lower (.lit (127 * 65536)) m0))
   let fr ← emit (sel pos (.and m0 (.lit 65535)) (.and (.sub (.lit 0) m0) (.lit 65535)))
@@ -436,9 +407,28 @@ def blockProg : M BlockOut := do
   let (dn, _) ← shr2B sN 7 (scLo, scHi)
   let negRes ← emit (sel satN (.lit 0) dn)
   let shifted ← emit (sel pos posRes negRes)
-  let req ← emit (sel (.cmp .Lower shifted (c Cell.minTarget)) (c Cell.minTarget)
+  emit (sel (.cmp .Lower shifted (c Cell.minTarget)) (c Cell.minTarget)
     (sel (.cmp .Lower (c Cell.maxTarget) shifted) (c Cell.maxTarget) shifted))
-  -- the work of this block at the required target
+
+/-- The work of the block. -/
+structure WorkOut where
+  okW : BExp
+  ni : List BExp
+  okI : BExp
+  den : List BExp
+  num : List BExp
+  okPB : BExp
+  work : List BExp
+  cumWork : List BExp
+
+/-- The bit of a useful ticket. -/
+def usefulB : BExp := .cmp .NotEqual (o Op.useful) (.lit 0)
+
+/-- The block's work at the required target: `W = 2^96 / required` (hint `W`), the idle work
+`max(W · gammaNum / gammaDen, 1)` (hint `I`), the reference burn, the governed rate
+`idle · safetyBps · 2^16 / (burnRef · 10000)` (hint `PB`), the bonus
+`min(fee · rate, W - idle)` of a useful ticket, and the cumulative work after. -/
+def workProg : M WorkOut := do
   let rq := c Cell.required
   let wq := [o Op.hintW, o (Op.hintW + 1)]
   let pw ← rowW wq rq
@@ -463,30 +453,59 @@ def blockProg : M BlockOut := do
   let over ← emit (ltL (cap ++ [.lit 0]) fp)
   let b0 ← emit (sel over (wd cap 0) (wd fp 0))
   let b1 ← emit (sel over (wd cap 1) (wd fp 1))
-  let u := BExp.cmp .NotEqual (o Op.useful) (.lit 0)
-  let bz0 ← emit (sel u b0 (.lit 0))
-  let bz1 ← emit (sel u b1 (.lit 0))
+  let bz0 ← emit (sel usefulB b0 (.lit 0))
+  let bz1 ← emit (sel usefulB b1 (.lit 0))
   let (work, _) ← addL [id0, id1] [bz0, bz1] (.lit 0)
   let (cw, _) ← addL [c Cell.cumWork, c (Cell.cumWork + 1)] [o Op.work, o (Op.work + 1)] (.lit 0)
-  -- the trailing burn after
-  let feeU ← emit (sel u (o Op.fee) (.lit 0))
+  pure ⟨okW, ni, okI, den, num, okPB, work, cw⟩
+
+/-- The trailing burn after the block: hint `EM` of `(burnEma · (window - 1) + fee' · 2^16) /
+window`, `fee'` the fee of a useful ticket and `0` of an idle one; its numerator and check. -/
+def emaProg : M (List BExp × BExp) := do
+  let feeU ← emit (sel usefulB (o Op.fee) (.lit 0))
   let ne0 ← rowN 32 [c Cell.burnEma, c (Cell.burnEma + 1)] (.sub (c Cell.emaWindow) (.lit 1))
   let (ne, _) ← addL ne0 [.shl feeU 16, .shr feeU 48, .lit 0] (.lit 0)
-  let eq := [o Op.hintEM, o (Op.hintEM + 1)]
-  let pe ← rowN 32 eq (c Cell.emaWindow)
+  let pe ← rowN 32 [o Op.hintEM, o (Op.hintEM + 1)] (c Cell.emaWindow)
   let okEM ← divBit pe [c Cell.emaWindow] ne
-  -- the recent times below the block's
+  pure (ne, okEM)
+
+/-- How many of the recent times are below the block's, and how many are recent. -/
+def countProg : M (BExp × BExp) := do
   let cnt ← emit ((List.range 11).foldl (fun acc i => .add acc
-    (.and (.cmp .Lower (.lit i) n) (.cmp .Lower (c (Cell.recent + i)) t))) (.lit 0))
-  let len ← emit (sel (.cmp .Lower n (.lit 11)) n (.lit 11))
-  -- the era after
+    (.and (.cmp .Lower (.lit i) (c Cell.count)) (.cmp .Lower (c (Cell.recent + i)) (o Op.time))))
+    (.lit 0))
+  let len ← emit (sel (.cmp .Lower (c Cell.count) (.lit 11)) (c Cell.count) (.lit 11))
+  pure (cnt, len)
+
+/-- The next height's place in its era, and its era. -/
+def eraProg : M (BExp × BExp) := do
   let p1 ← emit (.add (c Cell.eraPos) (.lit 1))
   let wrap ← emit (.cmp .Equal p1 (c Cell.eraLength))
   let eraPos ← emit (sel wrap (.lit 0) p1)
   let era ← emit (.add (c Cell.era) wrap)
-  pure { pos, satP, satN, ms, fr, factor, sc := (scLo, scHi), posRes, negRes, shifted, req,
-         anchorTime := aT, okQ, okW, ni, okI, idle := (id0, id1), ref := (r0, r1), den, num, okPB,
-         fp, cap, bonus := (b0, b1), work, cumWork := cw, feeU, ne, okEM, cnt, len, eraPos, era }
+  pure (eraPos, era)
+
+/-- What the block's bound words give the guards and the body. -/
+structure BlockOut where
+  e : ExpOut
+  req : BExp
+  w : WorkOut
+  ne : List BExp
+  okEM : BExp
+  cnt : BExp
+  len : BExp
+  eraPos : BExp
+  era : BExp
+
+/-- The block's bound words. -/
+def blockProg : M BlockOut := do
+  let e ← expProg
+  let req ← targetProg e.pos e.m0 e.m1
+  let w ← workProg
+  let (ne, okEM) ← emaProg
+  let (cnt, len) ← countProg
+  let (eraPos, era) ← eraProg
+  pure ⟨e, req, w, ne, okEM, cnt, len, eraPos, era⟩
 
 /-! ## The operations -/
 
@@ -519,8 +538,8 @@ def blockGs (b : BlockOut) : List (G × Why) :=
    (G.any [G.eq useful (.lit 0), G.eq (o Op.eta) (.lit 0)], .secondPass),
    (G.any [G.all [G.eq useful (.lit 0), eqO 4 Op.txRoot Op.content],
       G.all [G.ne useful (.lit 0), eqO 4 Op.txRoot Op.bound]], .unbound),
-   (G.all [gbit b.okQ, gbit b.okW, gbit b.okI, gbit b.okPB, gbit b.okEM], .hint),
-   (G.eq (eqL b.work [o Op.work, o (Op.work + 1)]) (.lit 1), .otherWork)]
+   (G.all [gbit b.e.okQ, gbit b.w.okW, gbit b.w.okI, gbit b.w.okPB, gbit b.okEM], .hint),
+   (G.eq (eqL b.w.work [o Op.work, o (Op.work + 1)]) (.lit 1), .otherWork)]
 
 /-- Cell `j`'s slot. -/
 def cs (j : Nat) : Nat := nargs + j
@@ -532,9 +551,9 @@ def blockBody (b : BlockOut) : BBody :=
     [(cs Cell.recent, o Op.time)] ++
     load 4 Op.hash (cs Cell.tip) ++
     [(cs Cell.count, .add (c Cell.count) (.lit 1)), (cs Cell.tipTime, o Op.time),
-     (cs Cell.anchorTime, b.anchorTime),
+     (cs Cell.anchorTime, b.e.aT),
      (cs Cell.burnEma, o Op.hintEM), (cs (Cell.burnEma + 1), o (Op.hintEM + 1)),
-     (cs Cell.cumWork, wd b.cumWork 0), (cs (Cell.cumWork + 1), wd b.cumWork 1),
+     (cs Cell.cumWork, wd b.w.cumWork 0), (cs (Cell.cumWork + 1), wd b.w.cumWork 1),
      (cs Cell.era, b.era), (cs Cell.eraPos, b.eraPos), (cs Cell.required, b.req)] ++
     load 7 Op.ledgerPost (cs Cell.ledger) ++
     load 6 Op.spineTip (cs Cell.spineTip) ++
@@ -579,15 +598,16 @@ def openP : PArm Why where
   gs := openGs
   body := openBody
 
-/-- The hint recipes, in the order the host fills them. -/
+/-- The hint recipes, in the order the host fills them; the last is the body's work, which the
+ledger leaf states and `otherWork` compares with the governed work, as a quotient by `1`. -/
 def recipes : List Recipe :=
   let b := blockOut
-  let (_, _, _, _, nq, _, _) := asertProg.out (letBase)
-  [⟨[8 + Op.hintQ, 9 + Op.hintQ], nq, [c Cell.halflife]⟩,
+  [⟨[8 + Op.hintQ, 9 + Op.hintQ], b.e.nq, [c Cell.halflife]⟩,
    ⟨[8 + Op.hintW, 9 + Op.hintW], [.lit 0, .lit (2 ^ 32)], [c Cell.required]⟩,
-   ⟨[8 + Op.hintI, 9 + Op.hintI], b.ni, [c Cell.gammaDen]⟩,
-   ⟨[8 + Op.hintPB, 9 + Op.hintPB], b.num, [wd b.den 0, wd b.den 1]⟩,
-   ⟨[8 + Op.hintEM, 9 + Op.hintEM], b.ne, [c Cell.emaWindow]⟩]
+   ⟨[8 + Op.hintI, 9 + Op.hintI], b.w.ni, [c Cell.gammaDen]⟩,
+   ⟨[8 + Op.hintPB, 9 + Op.hintPB], b.w.num, [wd b.w.den 0, wd b.w.den 1]⟩,
+   ⟨[8 + Op.hintEM, 9 + Op.hintEM], b.ne, [c Cell.emaWindow]⟩,
+   ⟨[8 + Op.work, 9 + Op.work], b.w.work, [.lit 1]⟩]
 
 /-! ## The class's two sides -/
 
