@@ -609,6 +609,9 @@ structure CircleBaseFoldSchedule where
   /-- The base field's prime: `p_256` for the circle instance, the prime of an elliptic-curve FFT
   instance otherwise (`Dsig.Crypto.EcfftSchedules`). -/
   fieldP        : Nat := p256P
+  /-- An upper bound on the number of zero checks the circuit batches with the powers of the two
+  base-field challenges `z1, z2` (P-256: under 4,096; a batch: copies times checks per copy). -/
+  zeroChecks    : Nat := 4096
   /-- Sumcheck variables folded per committed round after the first phase (Rust
   `CircleBaseFoldParams::fold_step`); `0` is the one-round mode, which sends `g` in the clear. -/
   foldStep      : Nat := 0
@@ -646,9 +649,12 @@ def mcaTerm (s : CircleBaseFoldSchedule) : Frac :=
 def queryTerm (s : CircleBaseFoldSchedule) : Frac :=
   (s.johnsonTheta ^ s.queries) * Frac.twoNeg s.grindBits
 
-/-- Combined GKR + MacLink + batching Schwartz–Zippel RBR bound `1024 / |E|`. -/
+/-- GKR, MacLink and batching Schwartz–Zippel round-by-round bound: `1024 / |E|` for the sumcheck
+and batching rounds, and `(zeroChecks / p)^2` for the round that draws `z1, z2` in the base field
+(a nonzero check vector survives both accumulators only if both degree-`< zeroChecks` polynomials
+vanish at their independent challenges). -/
 def gkrTerm (s : CircleBaseFoldSchedule) : Frac :=
-  Frac.ofDiv 1024 s.fieldSize
+  Frac.max (Frac.ofDiv 1024 s.fieldSize) (Frac.ofDiv (s.zeroChecks ^ 2) (s.fieldP ^ 2))
 
 /-- Exact worst-case per-round RBR error bound across all protocol rounds, against a classical
 prover. -/

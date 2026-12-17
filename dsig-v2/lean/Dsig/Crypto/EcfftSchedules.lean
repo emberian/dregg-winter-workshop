@@ -50,11 +50,11 @@ def standard128 (p logDeg : Nat) (name : String) : CircleBaseFoldSchedule :=
 /-- Batches (`log_deg` up to 22): rate `1/16`, `m = 2`, 16-point fibers, 101 queries,
 multi-round with three variables a round down to eight coefficients. -/
 def everyday80Batch (p logDeg : Nat) (name : String) : CircleBaseFoldSchedule :=
-  { everyday80Standalone with name := name, fieldP := p, logDeg := logDeg, logInvRate := 4, fold0 := 4, queries := 101, listM := 2, kRounds := 80, sLoNum := 1, sLoDen := 4, sHiNum := 1, sHiDen := 4, foldStep := 3, finalLog := 3 }
+  { everyday80Standalone with name := name, fieldP := p, logDeg := logDeg, logInvRate := 4, fold0 := 4, queries := 101, listM := 2, kRounds := 480, zeroChecks := 2 ^ 26, sLoNum := 1, sLoDen := 4, sHiNum := 1, sHiDen := 4, foldStep := 3, finalLog := 3 }
 
 /-- Batches at `Standard128`: rate `1/16`, `m = 16`, 130 queries, multi-round as above. -/
 def standard128Batch (p logDeg : Nat) (name : String) : CircleBaseFoldSchedule :=
-  { standard128Standalone with name := name, fieldP := p, logDeg := logDeg, logInvRate := 4, fold0 := 4, queries := 130, listM := 16, kRounds := 80, sLoNum := 1, sLoDen := 4, sHiNum := 1, sHiDen := 4, foldStep := 3, finalLog := 3 }
+  { standard128Standalone with name := name, fieldP := p, logDeg := logDeg, logInvRate := 4, fold0 := 4, queries := 130, listM := 16, kRounds := 480, zeroChecks := 2 ^ 26, sLoNum := 1, sLoDen := 4, sHiNum := 1, sHiDen := 4, foldStep := 3, finalLog := 3 }
 
 def ed25519Single80 : CircleBaseFoldSchedule := everyday80 p25519 14 "ecfft25519-everyday80"
 def ed25519Single128 : CircleBaseFoldSchedule := standard128 p25519 14 "ecfft25519-standard128"
@@ -91,7 +91,10 @@ Rust's `validate` rejects it too, and the sidecar layout starts at 12. -/
 example : (standard128Batch p25519 11 "").check = false := by decide +kernel
 
 /-- At the largest batch the opening takes 21 challenge rounds (18 sumcheck rounds, `beta`, the
-queries) and five later trees, within `kRounds = 80`. -/
+queries) and five later trees. `kRounds = 480` leaves the rest to the circuit's GKR: two sumcheck
+phases of `log` width rounds per layer (about 340 rounds for a depth-8 circuit over `2^22` input
+slots) plus the challenges for `z1, z2` and the final batching. `zeroChecks = 2^26` bounds the
+batched checks of any batch that fits `2^22` slots. -/
 example : ed25519Batch80.basefoldRounds = 21 ∧ ed25519Batch80.laterRounds = 5 := by decide
 
 set_option exponentiation.threshold 4096 in
