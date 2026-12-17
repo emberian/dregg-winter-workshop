@@ -1,9 +1,10 @@
 import { PROGRAM } from "./pool5-deployment";
 import { base58ToBytes, base64ToBytes } from "./encoding";
+import { solanaDeployment } from "./site";
 
-// Reads the wallet makes from a public Devnet RPC itself, so that what it
+// Reads the wallet makes from the deployment's public RPC itself, so that what it
 // shows about the pool and its own payouts does not rest on the relay.
-const rpcEndpoint = "https://api.devnet.solana.com";
+const rpcEndpoint = solanaDeployment().rpc;
 const EXECUTE_POOL5_JOINSPLIT = 103;
 const JOINSPLIT_BODY = 305;
 const WITHDRAW_OFFSET = 1 + 192;
