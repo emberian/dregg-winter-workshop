@@ -2,17 +2,15 @@
 
 Each item retains its original review ID. Several items may share one underlying issue. Read the current caller before acting on a proposed check.
 
-The [second market cycle](market-cycle-dec15.md) left 98 checks. The [disruption cycle](market-disruption.md) exercised R096-3 across fresh controllers and R106-2 across the signed sponsor workflow and a scripted bank. The list now holds 96 checks. The proof lane closed R041-2 by separating theorem parents from resource transitions in [63ffc422](theorem-parents.md). F002-1 moved to interruption testing after automated deposit reconciliation landed.
+The [second market cycle](market-cycle-dec15.md) left 98 checks. The [disruption cycle](market-disruption.md) exercised R096-3 across fresh controllers and R106-2 across the signed sponsor workflow and a scripted bank. The list now holds 94 checks: R035-3 and R067-2 closed when the two-block permutation and counter parent-control proofs became ordinary cargo tests. The proof lane closed R041-2 by separating theorem parents from resource transitions in [63ffc422](theorem-parents.md). F002-1 moved to interruption testing after automated deposit reconciliation landed.
 
-## Test (24)
+## Test (22)
 
 | Lead | File | Remaining work |
 |---|---|---|
 | F002-1 · daemon | dreggference/crates/dreggference-node/src/bin/dreggfi-devnetd.rs | Confirm the new automatic recovery at each send, rename and sync cut across process death. The offline finalized-success, failure, expiry and stale-read controls pass. |
 | R035-1 · arith | dsig-v2/crates/dsig-sheetpan/src/step.rs | Run with matched slab and truncate each indexed vector. |
 | R035-2 · arith | dsig-v2/crates/dsig-sheetpan/src/step.rs | Compare witness and proof bytes on matched Sheetpan build. |
-| R035-3 · arith | dsig-v2/crates/dsig-sheetpan/tests/permutation.rs | Run with saved two-block fixture and matching library. |
-| R067-2 · arith | dsig-v2/crates/dsig-sheetpan/tests/counter_parent.rs | Run explicitly with DWW_COUNTER_PARENT in recursive test job. |
 | R068-1 · arith | dsig-v2/crates/dsig-sheetpan/src/vm.rs | Compare dirty reused arena to fresh canonical witness across all bank shapes. |
 | F024-1 · claims | docs/notes/fp-pcs.md | Add paired guest negative controls for each leaf alongside valid controls in the proof lane. |
 | R049-3 · engine | dreggference/crates/dreggference-node/src/bonsai_engine.rs | Assign an integration runner with a pinned C++ worker binary, execute the named ignored test explicitly and report missing prerequisites as job failures. |
