@@ -1,0 +1,69 @@
+#!/usr/bin/env python3
+"""Compile the current SDK effect and ordered ledger with warm native deps.
+This checks the state transition *after* proof verification. It does not
+substitute an accepting verifier or require rebuilding the node.
+"""
+from pathlib import Path
+import json
+import os
+import subprocess
+import tempfile
+
+repo = Path(__file__).resolve().parents[1]
+deps = Path(os.environ.get('DREGG_CLAIM_DEPS',repo/'target/debug/deps')).resolve()
+router = repo / 'dreggference/crates/dreggference-sdk/src/dreggfi_router'
+sdk = router.with_suffix('.rs').read_text()
+custody = (repo/'panzk/crates/panzk-passkey/src/prf_custody.rs').read_text()
+
+
+def segment(start, end, source=sdk):
+    i = source.index(start)
+    return source[i:source.index(end, i)]
+
+
+def lib(name):
+    matches = list(deps.glob('lib' + name + '-*.rlib'))
+    if name == 'dreggference_wire':
+        def alloc(p):
+            package = 'dreggference-wire-' + p.stem.split('-')[-1]
+            info = deps.parent/'.fingerprint'/package/'lib-dreggference_wire.json'
+            return info.is_file() and 'alloc' in json.loads(info.read_text())['features']
+        matches = list(filter(alloc, matches))
+    if not matches:
+        raise SystemExit(f'Need warm {name} rlib in {deps} (wire requires alloc)')
+    return f'{name}=' + str(max(matches, key=lambda p:p.stat().st_mtime_ns))
+
+
+# Narrow source projection. Keep the complete checkpoint codec, ordering
+# and historical search. Only the mutation tail of settle_payword belongs
+# in this differential. No proof bytes are taken by this layer.
+source = '\n'.join([
+    segment('fn ct_eq_32(', 'fn keccak256_hash'),
+    segment('/// Target settlement domain', '/// Canonical `32 B` committee digest'),
+    segment('impl ChainDomain {','    /// Canonical `32 B` chain-domain identifier'), '}',
+    segment('/// Live in-memory `DRGPOOL5`', '    fn payword_opening'),
+    segment('    pub fn spent_nullifier_count', '    /// Apply a verified gasless'),
+    segment('    pub fn apply_spend_transition','    /// Check an independent depth-12'),
+    '''fn sdk_claim_tail(&mut self, stmt:&Pool5PayWordSettlePublic,
+                      envelopes:Vec<Vec<u8>>)->Result<(u32,usize),DreggFiRouterError>{''',
+    segment('        let pay = stmt.payee_proceeds_cm;', '        use dreggference_wire::pool5_discovery'),
+    segment('        let first = self.tree.len();\n        if n == 1', '    /// Consume a single `ShieldedCoReceipt`'), '}',
+    *[line for line in custody.splitlines() if line.startswith(('pub const NOTE_DISCOVERY_MAGIC:', 'pub const NOTE_DISCOVERY_BUCKET_BYTES:', 'pub const MAX_NOTE_DISCOVERY_CIPHERTEXT:'))],
+    segment('pub struct NoteDiscoveryEnvelope {','/// Seal a note-discovery payload',custody),
+    f'#[path="{router}/ledger.rs"] mod ledger;',
+    'mod local_market;',
+])
+with tempfile.TemporaryDirectory(prefix='d12-retained-') as d:
+    out = Path(d)
+    (out/'sdk.rs').write_text(source)
+    # Isolated temporary snapshot filenames use hex to avoid linking Solana.
+    market = (router/'local_market.rs').read_text()
+    (out/'local_market.rs').write_text(market.replace(
+        "solana_address::Address::new_from_array(pin)",
+        'pin.iter().map(|b|format!("{b:02x}")).collect::<String>()'))
+    os.environ['CLAIM_SDK'] = str(out/'sdk.rs')
+    subprocess.run(['rustc','--edition=2021','-Ccodegen-units=2','-Copt-level=1',
+                    '-Ldependency='+str(deps),'--extern',lib('dreggference_wire'),
+                    '--extern',lib('ml_dsa'),repo/'dreggference/scripts/pool5_claim_only.rs',
+                    '-o',out/'check'],check=True,cwd=repo)
+    subprocess.run([out/'check',out/'market'],check=True)
