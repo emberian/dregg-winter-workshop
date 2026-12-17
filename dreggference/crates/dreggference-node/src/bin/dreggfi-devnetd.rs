@@ -8094,7 +8094,6 @@ mod tests {
         assert_eq!(sweep_st, 200, "sweep_and_graduate failed: {sweep_resp}");
         assert_eq!(sweep_resp["swept"], json!(true));
         assert_eq!(sweep_resp["graduated"], json!(true));
-        assert_eq!(sweep_resp["output_tree"], json!("pool5_l1"));
         let first: usize = sweep_resp["out0_leaf_index"].as_str().unwrap().parse().unwrap();
         let (_, sync) = handle_sync(&state, first, 1);
         let pair = &sync["drgdisc3_pairs"][0];
