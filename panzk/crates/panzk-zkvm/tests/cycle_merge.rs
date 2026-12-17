@@ -77,14 +77,6 @@ fn register(first: Book) -> Cycle {
     Cycle::register_tree(step.program().clone(), join, Start::Constant(first.to_vec())).unwrap()
 }
 
-/// The compiled Lean key weight (`Dsig.Sheetpan.KeyWeightC`) gives the four keys of a tree
-/// registration (leaf, Step, Join and the fourth) the correction and weight
-/// `Query::evaluate_at` gives.
-#[test]
-fn tree_compiled_key_weight() {
-    register(FIRST).compiled_key_weight_agrees(0x6b77_0002, 4).unwrap();
-}
-
 #[test]
 fn payment_shards_join_into_one_receipt() {
     let started = Instant::now();

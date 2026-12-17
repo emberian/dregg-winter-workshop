@@ -2,13 +2,6 @@
 //! the registered child layout, its public rows and the local request.
 //! No child proof, scalar verdict or claimed matrix evaluation is read.
 use super::{standard_fft as fft, standard_unified::Slots};
-use crate::{
-    bshout::BinExtShoutObligation,
-    fft_gkr::Radix4FftGkrObligation,
-    unified::{UnifiedStepCo, UnifiedStepSpec},
-};
-use dsig_binfield::BinExt as E;
-use dsig_slab::Layout;
 
 /// Slot order is fixed by the registration. Preserve repeated reads.
 #[derive(Clone, PartialEq, Eq)]
@@ -69,94 +62,4 @@ impl Query {
         self.slots.len()
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn evaluate_at(
-        &self,
-        layout: &Layout,
-        spec: &UnifiedStepSpec,
-        digest: [u8; 50],
-        pins: &[u64],
-        coords: &[E],
-        link: Option<E>,
-        lifted: Option<crate::unified::Powers>,
-    ) -> Result<[E; 2], String> {
-        if self.len() != coords.len()
-            || !matches!(layout.bit_vars(), 27..=29)
-            || if lifted.is_some() {
-                !pins.is_empty() || layout.bit_vars() == 29
-            } else {
-                pins.len() != spec.dynamic_positions.len()
-            }
-            || spec.ring_frob.is_some()
-            || spec.transcript.is_none()
-            || spec.squeeze.is_none()
-        {
-            return Err("unsupported projected key".into());
-        }
-        let compact = layout.bit_vars() != 29;
-        if compact == spec.bshout.is_some() {
-            return Err("wrong lookup schedule".into());
-        }
-        let fg = spec.fft_gkr.as_ref().ok_or("missing FFT")?;
-        if fg.final_vars != (if compact { 10 } else { 12 }) {
-            return Err("wrong child polynomial size".into());
-        }
-        let mut at = 0usize;
-        let mut overflow = false;
-        let mut draw = |n: usize| {
-            let old = at;
-            at += n;
-            match coords.get(old..at) {
-                Some(c) => c.to_vec(),
-                None => {
-                    overflow = true;
-                    vec![E::ZERO; n]
-                }
-            }
-        };
-        let outer = draw(spec.max_outer_vars());
-        let bs_ob = spec.bshout.as_ref().map(|bs| BinExtShoutObligation {
-            tau_i: draw(bs.log_n),
-            r_k: draw(bs.log_k),
-            r_i: draw(bs.log_n),
-            z_m: draw(bs.digit_vars()),
-            z_i: draw(bs.log_n),
-            gamma_ind: draw(1)[0],
-            read: E::ZERO,
-            t_val: E::ZERO,
-            ind_target: E::ZERO,
-        });
-        let fft_ob = Radix4FftGkrObligation {
-            r0: draw(fg.d_final()),
-            r_batch: draw(fg.batch_vars),
-            r_coeffs: draw(fg.final_vars),
-            cw_val: E::ZERO,
-            coeffs_val: E::ZERO,
-        };
-        let rho = draw(layout.bit_vars());
-        let co = UnifiedStepCo {
-            spec,
-            vk_digest: digest,
-            dynamic_values: pins,
-            prior_claims: &[],
-        };
-        let (correction, weight) = co
-            .linear_query(
-                layout,
-                None,
-                4,
-                outer,
-                bs_ob,
-                None,
-                Some(fft_ob),
-                link,
-                lifted,
-                &mut draw,
-            )
-            .map_err(|e| format!("{e:?}"))?;
-        if overflow || at != coords.len() {
-            return Err("inconsistent public query schedule".into());
-        }
-        Ok([correction, weight(&rho)])
-    }
 }

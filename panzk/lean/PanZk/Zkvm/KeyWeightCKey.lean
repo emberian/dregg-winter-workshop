@@ -9,7 +9,7 @@ of the word function `w` equal `KeyWeight.Key.weight` and
 `Key.correction` of the decoded key `decKey w` at `Key.point` of the same
 coordinates and ladders, for every key meeting `KeySmall` whose
 `Key.draws` is the number of query coordinates (what `sp_draws` checks
-before `key_weight::evaluate` reads either export).
+before `key_weight::Code::new` records either export).
 
 The model instance's operations are the field operations of `E`, the
 constants of a `KeyWeight.Consts` and table reads of `eqIdx` and `mono`;

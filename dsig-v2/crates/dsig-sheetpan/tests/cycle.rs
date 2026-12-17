@@ -86,17 +86,6 @@ fn mixer_cycle_registration_digests() {
     }
 }
 
-/// The compiled Lean key weight (`Dsig.Sheetpan.KeyWeightC`) gives every key of the compact
-/// and wide chain registrations the correction and weight `Query::evaluate_at` gives.
-#[test]
-fn mixer_cycle_compiled_key_weight() {
-    for size in [Size::Compact, Size::Wide] {
-        let cycle =
-            Cycle::register_sized(program(MIX), Start::Constant(INITIAL.to_vec()), size).unwrap();
-        cycle.compiled_key_weight_agrees(0x6b77_0001, 4).unwrap();
-    }
-}
-
 /// A leaf that verifies no child fixes the first state, and three steps
 /// follow. A receiver registers from the descriptor bytes and the first
 /// state alone.

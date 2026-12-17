@@ -20,10 +20,11 @@ weight and correction stay within their rows
 `PanZk.Zkvm.KeyWeight.Key.weight` and `Key.correction` of any key that
 `Key.Fits` the envelope, at any point whose coordinates are affine along
 lines). `CycleDegree.evaluated_degree` composes them into the
-`Bounded 81`/`Bounded 80` premises of `CycleSound.adaptive`. What is not
-yet a theorem is that the receiver's `Query::evaluate_at` computes
-`KeyWeight.Key.weight`: the Rust `linear_query` is still a separate
-implementation of the same definition.
+`Bounded 81`/`Bounded 80` premises of `CycleSound.adaptive`. The receiver
+computes `KeyWeight.Key.weight` itself: `Maps::at` replays the operations
+of `Dsig.Sheetpan.KeyWeightC` recorded at registration, which is
+`Key.weight` at every point by `PanZk.Zkvm.KeyWeightCMain.replayed_eq`,
+given that each recorded step replays to its operation.
 
 The implementation paths below are relative to
 [`dsig-sheetpan/src`](../../dsig-v2/crates/dsig-sheetpan/src).
@@ -32,8 +33,8 @@ The implementation paths below are relative to
 
 In `transition/prefix/cycle.rs`, `Maps::at` evaluates the registered
 polynomial of every key: two in a chain, four in a tree. For a key $k$,
-write $(a_k,w_k)$ for the static correction and weight returned by
-`Query::evaluate_at`. The scalar tested at the end is
+write $(a_k,w_k)$ for the static correction and weight `Maps::weigh`
+returns. The scalar tested at the end is
 
 $$
 H_k=w_k+b a_k,\qquad
