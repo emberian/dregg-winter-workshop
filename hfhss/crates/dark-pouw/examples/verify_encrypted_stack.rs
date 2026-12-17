@@ -199,7 +199,7 @@ fn gpu_check(
     Ok(())
 }
 
-// Optional arithmetic cross-check for tpu_channel_fold.py. These are synthetic
+// Optional export for an external channel-fold cross-check. These are synthetic
 // encrypted tensor digits, never keys, probes or user inputs. Keep local.
 fn export_digits(
     dir: &std::path::Path,
