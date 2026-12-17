@@ -49,6 +49,8 @@ fn usage() -> ! {
       fetch every data shred of slot N; writes <dir>/shreds-<N>.bin
   solcap block --shreds <dir/shreds-N.bin> [--leader <base58>]
       decode the slot's shreds: entries, transactions and footer
+  solcap leaf-after --leaf <transfer-checked-*.json> --bank <block-N.bank>
+      add each account's image after the block, from svm-test's bank change of the block
   solcap manifest --archive <snapshot .tar.zst>
       print the bank fields of a snapshot's manifest
   solcap capture --full <snapshot> --incremental <snapshot> --shreds <dir> --slot <N>
@@ -187,6 +189,7 @@ fn main() {
     let r = match argv[1].as_str() {
         "repair" => cmd_repair(&a),
         "block" => cmd_block(&a),
+        "leaf-after" => capture::cmd_leaf_after(Path::new(a.get("leaf")), Path::new(a.get("bank"))),
         "manifest" => capture::cmd_manifest(Path::new(a.get("archive"))),
         "capture" => capture::cmd_capture(&capture::CaptureArgs {
             full: Path::new(a.get("full")),
