@@ -258,4 +258,33 @@ def claimRun : List (Nat × Nat) := [(20, 12530000000), (24, 16250000000), (28, 
 
 #guard claimRun.all fun (n, ps) => within 7 (extraClaimPs n) ps
 
+/-! ## The GPU
+
+`gpuprover`'s measurements (hbox, RX 6750 XT, `dsig-vulkan`, kernel time from GPU timestamps, box
+load 10-41; every proof byte identical to the CPU's; logs `~/.dww-xbus/gpuprover/logs/`):
+
+* commitment (additive FFT and Merkle tree), Classical128 rate `1/16`: 6 ms plus 0.25 ns a data bit
+  (2^24 bits 11 ms, 2^27 39, 2^29 135, 2^30 272); a Qrom128 row at rate `1/8` and 2^27 bits took the
+  same 39 ms, so the rate's share is not resolved by these points and the line is per data bit;
+  host upload of the bit table adds about 10 ms per 2^27 bits;
+* opening after the `gpu-open` kernels (each stage encodes the folded polynomial, the first stage
+  from columns in VRAM, no weight tables): 2^27 37 ms, 2^28 46, 2^30 94; fitted 28.9 ms plus
+  0.061 ns a data bit.
+
+Against hbox's CPU at 16 threads the commitment is 2.4-7.7 times faster and the opening 2.5-6
+times. These are one card's prices under load, not the bench core's: they price a GPU prover,
+not a transfer of the one-core fit. Grinding runs on the GPU too; its try price was not measured,
+so `grindPs` over CPU threads stays the grinding price. -/
+
+def gpuCommitPs (n : Nat) : Nat := 6000000000 + 250 * 2 ^ n
+def gpuOpenPs (n : Nat) : Nat := 28900000000 + 61 * 2 ^ n
+
+/-- Measured GPU points `(bits, commit ps, open ps)`; an opening of `0` was not measured. -/
+def gpuRun : List (Nat × Nat × Nat) :=
+  [(24, 11000000000, 0), (27, 39000000000, 37000000000), (28, 0, 46000000000),
+   (29, 135000000000, 0), (30, 272000000000, 94000000000)]
+
+#guard gpuRun.all fun (n, c, o) =>
+  (c == 0 || within 10 (gpuCommitPs n) c) && (o == 0 || within 5 (gpuOpenPs n) o)
+
 end Dsig.Cost.Timing
