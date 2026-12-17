@@ -50,15 +50,15 @@ at `p` is `D p · Σ_l eq(low)[l] E l`. The rows have their values in `K`
 size of the certificate (`highOK`: 512 vectors times the rows times 512).
 `wiresOK` evaluates `s03W` on each of the `64 · pairs.length` generators from
 its definition, a sumcheck over the whole table each; at S03's 9,216
-generators that is a statement, not a computation to run. P3HidingWire.lean
-replaces it by sums over the generators' entries (`Cert.acceptsWith`, with
-`accepts_of_with`: it accepts only what `accepts` does) and lists what a run
-still needs: the weight tables as data, fewer entries, machine-word field
-arithmetic. P3HidingSpare.lean places the spare words the certificate may
-use. `high` and `low` have no proposer yet (elimination over `K`; the screen
-only tests that they exist, by its high-rank and low-rank tests). The opening
-model is the one of P3HidingOpening.lean: `openingH` reads the row groups the
-screen's `high` builds.
+generators that is a statement, not a computation to run. The checker that
+runs is `P3HidingPlan.acceptsPlan` (`accepts_of_plan`: it accepts only what
+`accepts` does): the weights as arrays (P3HidingWeights.lean), one lane's
+fields with merged entries (P3HidingFast.lean) and one kernel vector's raw lane
+columns shared among its pairs. P3HidingSpare.lean places the spare words the
+certificate may use. `high` and `low` have no proposer yet (elimination over
+`K`; the screen only tests that they exist, by its high-rank and low-rank
+tests). The opening model is the one of P3HidingOpening.lean: `openingH` reads
+the row groups the screen's `high` builds.
 -/
 namespace Dreggference.Evm.P3HidingCert
 set_option autoImplicit false

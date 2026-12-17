@@ -32,20 +32,12 @@ fields are `Cert.genWire` (`genWire_eq`). `Cert.acceptsWith` is
 tables equal to `tables` of the S03 weights; `accepts_of_fast` is the
 instance at `tables` itself.
 
-**What a run still needs.** The cost of `genWire` is two products per entry,
-round and lane, given the weight tables. Three things are not here:
-* the weight tables as data. `tables w ts` is the definition, and the S03
-  weight of one table bit is by definition a sum over all `2^22` gate bits.
-  A table accumulated from the gate sides' terms and the mask fields (what
-  `p3_native_hiding::wire_coefficients` builds), folded coin by coin, with
-  the theorem that it equals `tables w ts`, discharges `accepts_of_with`'s
-  two hypotheses;
-* fewer entries. A lane of a generator has up to 2 · 64 · 256 entries in
-  every round. Entries with the same index can be merged after each fold
-  (after the six bit rounds 256 indices are left), entries whose weights
-  vanish dropped, and the rounds of the 64 shifts `X^q` shared; each is an
-  equality of `sem`;
-* field arithmetic on machine words in place of `P3GateField.F`'s lists.
+**The run.** P3HidingWeights.lean gives the weights and their round tables
+as arrays and discharges `accepts_of_with`'s two hypotheses
+(`accepts_of_run`); P3HidingFast.lean evaluates one lane's fields with merged
+entries and per-word coefficients and splits a generator into raw lane columns
+(`fastLane_eq`, `genWire_raw`); P3HidingPlan.lean shares one kernel vector's
+raw columns among its pairs (`accepts_of_plan`).
 -/
 namespace Dreggference.Evm.P3HidingWire
 set_option autoImplicit false
