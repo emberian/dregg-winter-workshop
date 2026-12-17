@@ -112,6 +112,17 @@ theorem sliceFits64_iff (g : AuthGrant) :
   show g.cap.toNat ≤ 18446744073709551615 - g.offset.toNat ↔ _
   omega
 
+/-- **The linked spend admission is the kernel's.** `spendAdmits64` on the words of a grant and a
+target holds exactly when the grant is still good at `era`, its scope covers the target, it
+permits operation `bit`, and `amount` more units after `spent` stay inside its slice length. -/
+theorem spendAdmits64_iff (g : AuthGrant) (t : Target) (era : BitVec 64) (bit spent amount : UInt64) :
+    spendAdmits64 (w era) (w g.expiryEra) (scopeTag g.scope) (scopeB g.scope) (scopeI g.scope)
+        (w t.bushelId) (w t.instanceId) (w g.opsMask) bit (w g.cap) spent amount = true ↔
+      era.toNat ≤ g.expiryEra.toNat ∧ g.scope.covers t = true ∧ g.permits bit.toNat = true ∧
+        spent.toNat + amount.toNat ≤ g.cap.toNat := by
+  simp only [spendAdmits64, Bool.and_eq_true, live64_iff, covers64_eq, permits64_grant,
+    chargeFits64_iff, w_toNat, and_assoc]
+
 /-! ## Attenuation -/
 
 /-- The word part of `Attenuates child parent`, on the words of the two grants. -/
