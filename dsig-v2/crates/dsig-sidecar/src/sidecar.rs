@@ -54,6 +54,7 @@ pub enum SidecarError {
     PublicInput(&'static str),
     Gkr(GkrError),
     BaseFold(BaseFoldError),
+    MacLink(crate::mac_link::MacLinkError),
     Layout,
 }
 
@@ -151,7 +152,7 @@ pub struct ChainPin<B: PrimeField> {
 
 /// The input map of one proof: the layout, the public bits pinned in standalone mode, and the
 /// chain with its end values.
-struct SidecarInput<'a, B: PrimeField> {
+pub(crate) struct SidecarInput<'a, B: PrimeField> {
     layout: &'a InputLayout,
     copies: usize,
     pub_slots: &'a [usize],
@@ -315,8 +316,12 @@ pub struct Sidecar<B: PrimeField> {
     pub template: Template<B>,
     pub layout: InputLayout,
     pub gkr_mask_base: usize,
-    digest: [u8; 32],
+    /// The public-bit slots pinned to the verifier's bits: every `pubBits` slot, less the linked
+    /// range in linked mode.
+    pub pins: Vec<usize>,
+    pub(crate) digest: [u8; 32],
     chain: Option<ChainPin<B>>,
+    pub(crate) linked: Option<crate::linked::LinkedSlots>,
 }
 
 /// A standalone proof.
@@ -339,6 +344,17 @@ impl<B: PrimeField> Sidecar<B> {
     /// opening is the multi-round batch schedule ([`CircleBaseFoldParams::batch`], checked in Lean
     /// by `Dsig.Crypto.EcfftSchedules` for every admitted size).
     pub fn new<S: Scalar<Base = B>>(qcr1: &[u8], n: usize, profile: CircleP256Profile) -> Result<Self, SidecarError> {
+        Self::build::<S>(qcr1, n, profile, false)
+    }
+
+    /// [`Self::new`], with room below the copies' regions for the MAC link's mask bits and masks
+    /// when `linked`.
+    pub(crate) fn build<S: Scalar<Base = B>>(
+        qcr1: &[u8],
+        n: usize,
+        profile: CircleP256Profile,
+        linked: bool,
+    ) -> Result<Self, SidecarError> {
         if n == 0 {
             return Err(SidecarError::Layout);
         }
@@ -354,12 +370,21 @@ impl<B: PrimeField> Sidecar<B> {
             let params = CircleBaseFoldParams::batch(profile, log_deg);
             let gkr_mask_base = params.pad_slots();
             let masks = MaskLayout::compute_from_log_ins::<S>(template.log_ins(), gkr_mask_base);
-            if gkr_mask_base + masks.total_base_slots <= layout.lowest() {
+            let below = gkr_mask_base + masks.total_base_slots;
+            let linked = linked.then(|| crate::linked::LinkedSlots::after::<S>(below));
+            if linked.as_ref().map_or(below, |l| l.end) <= layout.lowest() {
                 params.validate()?;
                 if B::fold_depth(params.log_domain()) < log_deg {
                     return Err(SidecarError::Layout);
                 }
-                return Ok(Self { circuit, n, params, template, layout, gkr_mask_base, digest, chain: None });
+                let pins = match &linked {
+                    Some(_) => {
+                        let range = circuit.link_start..circuit.link_start + circuit.link_count;
+                        circuit.pub_bits.iter().copied().filter(|s| !range.contains(s)).collect()
+                    }
+                    None => circuit.pub_bits.clone(),
+                };
+                return Ok(Self { circuit, n, params, template, layout, gkr_mask_base, pins, digest, chain: None, linked });
             }
         }
         Err(SidecarError::Layout)
@@ -396,10 +421,11 @@ impl<B: PrimeField> Sidecar<B> {
         Ok(())
     }
 
-    fn transcript(&self, pub_bits: &[bool], fin: &[B]) -> Transcript {
+    pub(crate) fn transcript(&self, pub_bits: &[bool], fin: &[B]) -> Transcript {
         let mut t = Transcript::with_domain(b"dsig-sidecar/qcir/v2", self.params.profile.name().as_bytes());
         t.absorb(b"circuit", &self.digest);
         t.absorb(b"copies", &(self.n as u64).to_le_bytes());
+        t.absorb(b"linked", &[self.linked.is_some() as u8]);
         let mut packed = vec![0u8; pub_bits.len().div_ceil(8)];
         for (i, &b) in pub_bits.iter().enumerate() {
             packed[i / 8] |= (b as u8) << (i % 8);
@@ -421,11 +447,11 @@ impl<B: PrimeField> Sidecar<B> {
         t
     }
 
-    fn input_map<'a>(&'a self, pub_bits: &'a [bool], fin: &'a [B]) -> SidecarInput<'a, B> {
+    pub(crate) fn input_map<'a>(&'a self, pub_bits: &'a [bool], fin: &'a [B]) -> SidecarInput<'a, B> {
         SidecarInput {
             layout: &self.layout,
             copies: self.n,
-            pub_slots: &self.circuit.pub_bits,
+            pub_slots: &self.pins,
             pub_bits: Some(pub_bits),
             chain: self.chain.as_ref().map(|ch| (ch, fin)),
         }
@@ -483,11 +509,11 @@ impl<B: PrimeField> Sidecar<B> {
         Ok((v_d, v_in))
     }
 
-    /// The public bits of every copy, in the order the verifier pins them.
+    /// The public bits of every copy, in the order the verifier pins them ([`Self::pins`]).
     pub fn public_bits(&self, copies: &[Vec<B>]) -> Vec<bool> {
-        let mut out = Vec::with_capacity(self.n * self.circuit.pub_bits.len());
+        let mut out = Vec::with_capacity(self.n * self.pins.len());
         for slots in copies {
-            for &s in &self.circuit.pub_bits {
+            for &s in &self.pins {
                 out.push(slots[s - 1] == B::ONE);
             }
         }
@@ -511,6 +537,9 @@ impl<B: PrimeField> Sidecar<B> {
         fin: &[B],
         rng: &mut XofRng,
     ) -> Result<(Vec<bool>, SidecarProof<S>), SidecarError> {
+        if self.linked.is_some() {
+            return Err(SidecarError::Layout);
+        }
         let mut phase = Phases::new();
         let (mut v_d, v_in) = self.input(copies, fin, rng)?;
         let pub_bits = self.public_bits(copies);
@@ -554,8 +583,11 @@ impl<B: PrimeField> Sidecar<B> {
         fin: &[B],
         proof: &SidecarProof<S>,
     ) -> Result<(), SidecarError> {
-        if pub_bits.len() != self.n * self.circuit.pub_bits.len() {
+        if pub_bits.len() != self.n * self.pins.len() {
             return Err(SidecarError::PublicInput("public bit count"));
+        }
+        if self.linked.is_some() {
+            return Err(SidecarError::Layout);
         }
         self.check_fin(fin)?;
         let mut t = self.transcript(pub_bits, fin);

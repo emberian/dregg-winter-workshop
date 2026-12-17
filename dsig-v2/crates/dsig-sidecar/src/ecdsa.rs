@@ -1390,14 +1390,6 @@ pub struct LinkedPhase2Inner<S: Scalar<Base = Fp256>> {
     transcript: Transcript,
 }
 
-fn squeeze_link_challenge(t: &mut Transcript) -> [u8; 40] {
-    let mut out = [0u8; 40];
-    for chunk in out.chunks_exact_mut(8) {
-        chunk.copy_from_slice(&t.next_u64().to_le_bytes());
-    }
-    out
-}
-
 fn commit_linked_inner<S: Scalar<Base = Fp256>>(
     params: CircleBaseFoldParams,
     qx: &[u8; 32],
@@ -1416,7 +1408,7 @@ fn commit_linked_inner<S: Scalar<Base = Fp256>>(
     let ml_mask_base = slots.gkr_mask_base + gkr_masks.layout.total_base_slots;
     let ml_masks = MacLinkMasks::<S>::sample_and_write(ml_mask_base, &mut input, rng)?;
     let ml_slots = MacLinkWitnessSlots {
-        x_bits_start: slots.qx_bits,
+        x_slots: (slots.qx_bits..slots.qx_bits + SHARED_BITS).collect(),
         b_bits_start: slots.b_bits.unwrap(),
         one_wire: slots.one_wire,
         mask_base_slot: ml_mask_base,
@@ -1444,7 +1436,7 @@ fn draw_phase2_inner<S: Scalar<Base = Fp256>>(
     let mut t = Transcript::with_domain(b"dsig-circle-p256/ecdsa-linked/v1", committed.params.profile.name().as_bytes());
     t.absorb(b"root", &committed.com.root);
     t.absorb(b"external", external);
-    let link_challenge = squeeze_link_challenge(&mut t);
+    let link_challenge = mac_link::link_challenge(&mut t);
     let challenges_a = mac_link::mac_challenges(&link_challenge);
     let macs = mac_link::compute_macs(&challenges_a, &committed.shared, &committed.mac_masks);
     for m in &macs {
@@ -1467,7 +1459,7 @@ fn finish_linked_inner<S: Scalar<Base = Fp256>>(
     let (gkr_proof, lin_gkr) =
         quad_gkr::prove_layers(&direct, &layers, &vals, &p2.committed.gkr_masks, &mut p2.transcript)?;
     let (ml_proof, lin_ml) = mac_link::prove_mac_link(
-        p2.committed.ml_slots,
+        &p2.committed.ml_slots,
         &p2.committed.input,
         &p2.challenges_a,
         &p2.macs,
@@ -1500,7 +1492,7 @@ fn verify_linked_inner<S: Scalar<Base = Fp256>>(
     let gkr_layout = MaskLayout::compute_from_log_ins::<S>(&tmpl.log_ins, slots.gkr_mask_base);
     let ml_mask_base = slots.gkr_mask_base + gkr_layout.total_base_slots;
     let ml_slots = MacLinkWitnessSlots {
-        x_bits_start: slots.qx_bits,
+        x_slots: (slots.qx_bits..slots.qx_bits + SHARED_BITS).collect(),
         b_bits_start: slots.b_bits.unwrap(),
         one_wire: slots.one_wire,
         mask_base_slot: ml_mask_base,
@@ -1511,7 +1503,7 @@ fn verify_linked_inner<S: Scalar<Base = Fp256>>(
     let mut t = Transcript::with_domain(b"dsig-circle-p256/ecdsa-linked/v1", params.profile.name().as_bytes());
     t.absorb(b"root", &com.root);
     t.absorb(b"external", external);
-    let link_challenge = squeeze_link_challenge(&mut t);
+    let link_challenge = mac_link::link_challenge(&mut t);
     let challenges_a = mac_link::mac_challenges(&link_challenge);
     for m in macs {
         t.absorb(b"mac", &m.to_le_bytes());
@@ -1523,7 +1515,7 @@ fn verify_linked_inner<S: Scalar<Base = Fp256>>(
     let layers = make_layer_views(tmpl, &z1_pows, &z2_pows, None);
     let direct = DirectInput { log_len: params.log_deg, one_wire: tmpl.one_wire };
     let lin_gkr = quad_gkr::verify_layers(&direct, &layers, slots.gkr_mask_base, gkr_proof, &mut t)?;
-    let lin_ml = mac_link::verify_mac_link(ml_slots, &challenges_a, macs, ml_proof, &mut t)?;
+    let lin_ml = mac_link::verify_mac_link(&ml_slots, &challenges_a, macs, ml_proof, &mut t)?;
 
     let gamma = S::sample_transcript(&mut t);
     let mut form = lin_gkr.form;
