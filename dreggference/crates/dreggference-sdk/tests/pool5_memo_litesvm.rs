@@ -7,10 +7,12 @@
 //!    chunk is refused (the staged bytes do not hash to the `memo_hash` in the buffer's seeds).
 //!    Another signer cannot write into that buffer. After the last chunk, publishing logs exactly
 //!    the frames and their hash and returns the buffer's rent to the writer.
+//! 3. A reader with no ledger rebuilds the pool from these transactions' logs alone: the leaves
+//!    from index 0 reach the program's root, and the published frames come back.
 
 use std::path::PathBuf;
 
-use dreggference_node::pool5_events::pool5_events;
+use dreggference_node::pool5_events::{assemble, pool5_events, read_pool_tx, PoolIx, PoolTx};
 use dreggference_sdk::coreceipt_flash::{ix_deposit_pool5_note, ix_init_pool5};
 use dreggference_sdk::pool5_memo::{ix_publish_pool5_frames, pool5_memo_pda};
 use dreggference_sdk::pool_tab::build_zk_tx_v1;
@@ -137,14 +139,25 @@ fn appends_log_their_leaves_and_published_frames_hash_to_their_memo() {
     set_token22_mint(&mut svm, mint, 6);
     let depositor_tok = create_token22_account(&mut svm, mint, depositor.pubkey(), 1_000);
     let tok_prog = token_2022_program_address();
+    // Every successful transaction, as a reader of the pool's history receives it.
+    let mut history = Vec::new();
+    let record = |history: &mut Vec<PoolTx>, ixs: &[Instruction], meta: &TransactionMetadata| {
+        history.push(PoolTx {
+            signature: meta.signature.to_string(),
+            instructions: ixs.iter().map(|i| PoolIx {
+                program: i.program_id,
+                accounts: i.accounts.iter().map(|a| a.pubkey).collect(),
+                data: i.data.clone(),
+            }).collect(),
+            logs: meta.logs.clone(),
+        });
+    };
     for (index, salt) in [(0u32, [1u8; 24]), (1, [2; 24])] {
         let note = DrgPool5Note::standard(mint.to_bytes(), 10, [0x44; 32], salt);
-        let meta = send(
-            &mut svm,
-            &[ix_deposit_pool5_note(&program, &depositor.pubkey(), &pool_id,
-                &DepositPool5NoteArgs { note, decimals: 6 }, Some((&depositor_tok, &tok_prog)))],
-            &depositor,
-        );
+        let deposit = [ix_deposit_pool5_note(&program, &depositor.pubkey(), &pool_id,
+            &DepositPool5NoteArgs { note, decimals: 6 }, Some((&depositor_tok, &tok_prog)))];
+        let meta = send(&mut svm, &deposit, &depositor);
+        record(&mut history, &deposit, &meta);
         let events = pool5_events(&meta.logs, &program).unwrap();
         assert_eq!(events.leaves, vec![(index, note.commitment())]);
         assert!(events.memos.is_empty());
@@ -180,10 +193,26 @@ fn appends_log_their_leaves_and_published_frames_hash_to_their_memo() {
 
     send(&mut svm, std::slice::from_ref(last), &writer);
     let meta = send(&mut svm, std::slice::from_ref(&publish), &writer);
+    record(&mut history, std::slice::from_ref(&publish), &meta);
     let events = pool5_events(&meta.logs, &program).unwrap();
     assert_eq!(events.memos, vec![(memo_hash, vec![frame0.clone(), frame1.clone()])]);
     assert!(events.leaves.is_empty());
     assert!(svm.get_account(&buffer).is_none_or(|a| a.lamports == 0), "the buffer is closed");
     let after = svm.get_account(&writer.pubkey()).unwrap().lamports;
     assert!(before - after < 100_000, "the buffer's rent returns to the writer; only fees remain");
+
+    // 3. Rebuild from the logs alone, starting from an empty ledger.
+    let none = |_: &Address, _: &[u8; 32]| -> Result<Option<Vec<Vec<u8>>>, String> { Ok(None) };
+    let read: Vec<_> = history.iter().map(|t| read_pool_tx(t, &program).unwrap()).collect();
+    let rebuilt = assemble(&read, 0, &none).unwrap();
+    let mut tree = dreggference_wire::pool5::SparsePool5Tree::new(2).unwrap();
+    for cm in &rebuilt.leaves {
+        tree.insert(*cm).unwrap();
+    }
+    let (pool5, _) = dreggference_sdk::coreceipt_flash::pool5_pda(&program, &pool_id);
+    let account = svm.get_account(&pool5).unwrap();
+    let on_chain = dreggference_wire::pool5::Pool5State::load(account.data.as_slice()).unwrap();
+    assert_eq!(rebuilt.leaves.len(), on_chain.next_leaf_index() as usize);
+    assert_eq!(tree.root(), on_chain.current_root(), "the logs alone give the program's root");
+    assert!(rebuilt.pairs.is_empty() && rebuilt.deliveries.is_empty(), "no spend placed the pair");
 }

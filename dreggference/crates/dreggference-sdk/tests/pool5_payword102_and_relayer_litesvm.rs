@@ -1560,6 +1560,20 @@ fn exercise_joinsplit_case(
         meta.logs.iter().any(|l| l.starts_with("Program data: ")),
         "expected DRGDISC2 sol_log_data event in logs"
     );
+    // A reader of the pool's history finds both spent markers, both outputs at their
+    // indices and the pair's place in this transaction's logs alone.
+    {
+        use dreggference_node::pool5_events::{read_pool_tx, PoolIx, PoolTx};
+        let read = read_pool_tx(&PoolTx {
+            signature: meta.signature.to_string(),
+            instructions: vec![PoolIx { program: program_id, accounts: vec![relayer_kp.pubkey()], data: vec![103] }],
+            logs: meta.logs.clone(),
+        }, &program_id).unwrap();
+        let first = idx1 + 1;
+        assert_eq!(read.nullifiers, vec![stmt.nf0, stmt.nf1]);
+        assert_eq!(read.leaves, vec![(first, stmt.cm_out0), (first + 1, stmt.cm_out1)]);
+        assert_eq!(read.pairs.iter().map(|p| (p.first, p.memo_hash)).collect::<Vec<_>>(), vec![(first, memo_hash)]);
+    }
 
     // Negative 4: Replaying spent nullifiers fails (`NullifierAlreadySpent`)!
     let stage2 = stage_and_crank_proof(

@@ -15,9 +15,10 @@
 //! pool's own signature history beside the append it describes. Only the buffer's writer can
 //! write it: the writer key is a seed, so nobody can occupy another writer's buffer.
 //!
-//! Every `DRGPOOL5` append logs `[POOL5_LEAF_EVENT_TAG, leaf_index_le4, commitment]`, so a reader
-//! of the pool's transactions recovers each appended leaf at its index without decoding the
-//! instruction that appended it.
+//! Every `DRGPOOL5` append logs `[POOL5_LEAF_EVENT_TAG, leaf_index_le4, commitment]` and every
+//! spent nullifier marker `[POOL5_NULLIFIER_EVENT_TAG, nullifier]`, so a reader of the pool's
+//! transactions recovers each leaf at its index and the spent set without decoding the
+//! instruction that made them.
 
 /// Opcodes.
 pub mod ix {
@@ -46,6 +47,8 @@ pub const POOL5_MEMO_BUFFER_DISC: [u8; 8] = *b"DRGMEMB1";
 pub const POOL5_MEMO_EVENT_TAG: &[u8; 8] = b"DRGMEMO1";
 /// `sol_log_data` tag of one `DRGPOOL5` append: `[tag, leaf_index_le4, commitment]`.
 pub const POOL5_LEAF_EVENT_TAG: &[u8; 8] = b"DRGLEAF1";
+/// `sol_log_data` tag of one spent `DRGPOOL5` nullifier marker: `[tag, nullifier]`.
+pub const POOL5_NULLIFIER_EVENT_TAG: &[u8; 8] = b"DRGNULL1";
 
 /// Buffer layout: `disc (8) || content_len_le4 (4) || "DRGJS5/MEMO/v1" (14) || content`.
 pub const TAGGED_OFFSET: usize = 12;

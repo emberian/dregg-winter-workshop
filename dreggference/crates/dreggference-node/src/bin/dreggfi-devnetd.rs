@@ -1454,6 +1454,18 @@ impl DaemonState {
         key
     }
 
+    /// Publish one sealed delivery (a `DRGDISC2` envelope that carries its own leaf index) on
+    /// chain with opcodes 122 and 123, so a relay or wallet without this ledger finds it.
+    /// Offline daemons (no chain submission) publish nothing, as they submit nothing.
+    fn publish_delivery(&self, memo_b64: &str) -> Result<(), String> {
+        if !self.submit_deposits_onchain {
+            return Ok(());
+        }
+        let program = Address::from_str(&self.cfg.dreggfi_program_id).map_err(|e| e.to_string())?;
+        let pool_id = hex_decode_fixed::<32>(&self.cfg.pool_id_hex)?;
+        publish_memo_frames(&self.cfg.rpc_url, &self.relayer, &program, &pool_id, &[memo_b64.to_owned()]).map(|_| ())
+    }
+
     fn record_tx(&mut self, sig: &str, kind: &str) {
         self.ledger.recent_txs.push(RecentTx {
             tx_signature: sig.to_string(),
@@ -3427,6 +3439,9 @@ fn handle_faucet(state: &Arc<Mutex<DaemonState>>, body: &Value) -> (u16, Value) 
         Ok(env) => BASE64.encode(env),
         Err(e) => return (400, json!({"error": format!("cannot encrypt faucet opening: {e}")})),
     };
+    if let Err(e) = st.publish_delivery(&memo_b64) {
+        return (502, json!({"error": format!("publishing the deposit delivery failed: {e}")}));
+    }
     let snapshot = st.snapshot_mirror();
     st.ledger.drgdisc2_memos_b64.push(memo_b64.clone());
     let kind = format!("faucet_{}", asset_key.to_ascii_lowercase());
@@ -4344,6 +4359,11 @@ fn handle_intent_swap(state: &Arc<Mutex<DaemonState>>, body: &Value) -> (u16, Va
             return reject(409, json!({"error": e}));
         }
     };
+    // The proceeds delivery goes on chain before the swap that creates the note.
+    if let Err(e) = st.publish_delivery(&memo_b64) {
+        st.restore_mirror(snapshot);
+        return reject(502, json!({"error": format!("publishing the proceeds delivery failed: {e}")}));
+    }
     let kind = if sell_mint == wsol_mint { "flash_swap_wsol_to_usdc" } else { "flash_swap_usdc_to_wsol" };
     let sig = match commit_pool_transaction(&mut st, snapshot, kind, Some(prepared)) {
         Ok(Some(sig)) => sig,
