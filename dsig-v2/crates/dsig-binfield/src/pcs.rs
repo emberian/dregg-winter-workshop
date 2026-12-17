@@ -53,6 +53,7 @@ use crate::transcript::BinTranscript;
 #[path = "pcs_merkle.rs"]
 mod pcs_merkle;
 mod merged_budget;
+mod first_stage;
 pub use merged_budget::merged_sibling_max;
 use pcs_merkle::MerkleOpeningCheck;
 pub use pcs_merkle::{KeccakMerkleWitness, with_keccak_merkle_witness};
@@ -2681,10 +2682,19 @@ fn open_pre_and_post(
 
     // 1. Compute `s^(i)_u = m~(u, z^(i)_hi) = sum_c z^(i)_hi^c coeff_u(c)` for each claim `i`, from
     //    the novel-basis (= multilinear monomial) coefficients the commitment kept.
+    //    Without a word claim the first stage runs on per-block lanes ([`first_stage`]), whose sum
+    //    over the block positions is `s^(i)`; a word claim's weight is a table, and the dense
+    //    first round ([`first_round`]) writes it.
     let coeffs = &state.coeffs[..];
+    let k0 = params.fold_schedule[0];
+    let banks: Option<Vec<first_stage::ClaimBanks>> =
+        words.is_none().then(|| claims.iter().map(|(z, _)| first_stage::ClaimBanks::new(coeffs, z, k0)).collect());
     let mut lane_evals = Vec::with_capacity(claims.len());
-    for (z, _) in claims {
-        let s_vec = lane_evals_by(n_words, 1, |c| coeffs[c].0, &StreamingEq::new_monomial(&z[6..]))[0];
+    for (i, (z, _)) in claims.iter().enumerate() {
+        let s_vec = match &banks {
+            Some(banks) => banks[i].lanes(),
+            None => lane_evals_by(n_words, 1, |c| coeffs[c].0, &StreamingEq::new_monomial(&z[6..]))[0],
+        };
         t.absorb_ext(b"binpcs/lanes", &s_vec);
         lane_evals.push(s_vec);
     }
@@ -2721,8 +2731,6 @@ fn open_pre_and_post(
     // `sum_y P(y) W(y) = <p, W^>` for `p` the committed polynomial's novel-basis (= multilinear
     // monomial) coefficients. Each claim's factored monomial table (`<= 80 KiB`) streams into the
     // weight block by block, in the pass of the first round's message ([`first_round`]).
-    let monos: Vec<(StreamingEq, BinExt)> =
-        claims.iter().zip(&eta_pows).map(|((z, _), &power)| (StreamingEq::new_monomial(&z[6..]), power)).collect();
     trace.lap(format_args!("open: {} claims' lanes", claims.len()));
 
     // 2. One sum-check `<p, W^> = sigma` over the `word_vars` variables, lowest first, in coefficient
@@ -2741,9 +2749,17 @@ fn open_pre_and_post(
     // `Y` is the coordinate of the step the fold lands on, on `2^m` coefficients, `m = word_vars - step - 1`.
     let scales_at = |step: usize| subs.times_y_scales(step + 1, params.word_vars - step - 1);
     let mut scales = scales_at(0);
-    let (mut w_table, mut msg) = first_round(coeffs, &monos, &phi, &scales, word_dual.as_ref());
-    drop((monos, word_dual));
-    trace.lap(format_args!("open: the ring-switching weight and the first message"));
+    let (mut w_table, mut msg) = match &banks {
+        Some(_) => (Vec::new(), ([BinExt::ZERO; 2], [BinExt::ZERO; 2])),
+        None => {
+            let monos: Vec<(StreamingEq, BinExt)> =
+                claims.iter().zip(&eta_pows).map(|((z, _), &power)| (StreamingEq::new_monomial(&z[6..]), power)).collect();
+            let first = first_round(coeffs, &monos, &phi, &scales, word_dual.as_ref());
+            trace.lap(format_args!("open: the ring-switching weight and the first message"));
+            first
+        }
+    };
+    drop(word_dual);
     let mut claim = sigma;
     let mut sumcheck = Vec::with_capacity(params.word_vars);
     let mut fold_terms = Vec::with_capacity(total_folds);
@@ -2759,7 +2775,25 @@ fn open_pre_and_post(
     for (stage_idx, &k_fold) in params.fold_schedule.iter().enumerate() {
         let stage_first = step;
         let mut stage_coins = Vec::with_capacity(k_fold);
-        for _ in 0..k_fold {
+        let bank_stage = if stage_idx == 0 { banks.as_deref() } else { None };
+        if let Some(banks) = bank_stage {
+            let stage_scales: Vec<Vec<GF2_64>> = (0..k_fold).map(scales_at).collect();
+            let next_scales = (k_fold < total_folds).then(|| scales_at(k_fold));
+            let after = match &next_scales {
+                Some(next_scales) => first_stage::After::Fold(next_scales),
+                None if params.final_vars > 0 => first_stage::After::Tail,
+                None => first_stage::After::End,
+            };
+            let out = first_stage::run(
+                coeffs, banks, &eta_pows, &phi, &stage_scales, after, t, &mut claim, &mut sumcheck, &mut fold_terms, &mut coins,
+            );
+            (p_cur, w_table, msg, high, stage_coins) = (out.p, out.w, out.msg, out.high, out.coins);
+            if let Some(next_scales) = next_scales {
+                scales = next_scales;
+            }
+            step = k_fold;
+        }
+        for _ in 0..if bank_stage.is_some() { 0 } else { k_fold } {
             let m = params.word_vars - step - 1;
             let (c, e) = msg;
             sumcheck.push(c);
