@@ -1,4 +1,4 @@
-//! Offline checks against the local capture made by capture_history.py.
+//! Offline checks against the local capture made by the capture_history example.
 use checkpoint_relay::{
     query::{Plan, Request, TrustedTip},
     Outcome,

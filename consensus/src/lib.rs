@@ -7,6 +7,16 @@ use ed25519_dalek::{Signature, VerifyingKey};
 use sha2::{Digest, Sha256};
 use sha3::Keccak256;
 
+#[cfg(unix)]
+pub mod anvil;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod bank;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod delta;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod deployment;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod footer;
 pub mod query;
 
 type Hash = [u8; 32];
