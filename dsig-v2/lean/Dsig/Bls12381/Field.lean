@@ -1,10 +1,12 @@
-import Dsig.Bls12381.Prime
+import Dsig.Sidecar.Prime
 import Dsig.Bls12381.Tower
 
 /-!
 # `Dsig.Bls12381.Field` — the BLS12-381 parameters and the tower `Fp ⊂ Fp2 ⊂ Fp6 ⊂ Fp12`
 
-* `p` (`Dsig.Bls12381.Prime`), `r` the prime order of `G1` and `G2`, and the curve parameter
+* `p`, prime by a kernel-checked certificate in the sidecar's format (`p_prime`, every step a
+  Pocklington step with `p - 1` fully factored or trial division), `r` the prime order of `G1`
+  and `G2`, and the curve parameter
   `x = -xAbs` with `xAbs = 0xd201000000010000`; `p = (x - 1)² (x⁴ - x² + 1) / 3 + x` and
   `r = x⁴ - x² + 1` (`#guard`s below).
 * `Fp = Fin p`, `Fp2 = Fp[u]/(u² + 1)`, `Fp6 = Fp2[v]/(v³ - ξ)` with `ξ = u + 1`,
@@ -20,6 +22,86 @@ namespace Dsig.Bls12381
 open Lean.Grind
 
 set_option autoImplicit false
+
+/-- The BLS12-381 base-field modulus. -/
+def p : Nat :=
+  0x1a0111ea397fe69a4b1ba7b6434bacd764774b84f38512bf6730d2a0f6b0f6241eabfffeb153ffffb9feffffffffaaab
+
+open Dsig.Sidecar.Prime in
+/-- A primality certificate for `p`: the Lucas–Pratt chain (complete factorisations of `n - 1`)
+written as Pocklington steps, with trial division below `2^20`. -/
+def pCert : Cert where
+  n := p
+  chain := [
+    .trial 2,
+    .trial 3,
+    .trial 5,
+    .trial 11,
+    .trial 23,
+    .trial 47,
+    .trial 13,
+    .trial 53,
+    .trial 10177,
+    .trial 17,
+    .trial 47737,
+    .trial 859267,
+    .trial 7,
+    .trial 43,
+    .trial 97,
+    .trial 449,
+    .trial 609743,
+    .pock 52437899 2 [(2, 1), (43, 1), (609743, 1)],
+    .trial 89,
+    .trial 941,
+    .trial 947,
+    .trial 7577,
+    .trial 67,
+    .trial 181,
+    .trial 1087,
+    .trial 4349,
+    .trial 582767,
+    .pock 9272813673901 2 [(2, 2), (3, 1), (5, 2), (7, 1), (7577, 1), (582767, 1)],
+    .pock 1928745244171409 3 [(2, 4), (13, 1), (9272813673901, 1)],
+    .pock 7259797099061183477 2 [(2, 2), (941, 1), (1928745244171409, 1)],
+    .pock 2584487767265781317813 2 [(2, 2), (89, 1), (7259797099061183477, 1)],
+    .trial 19,
+    .trial 191,
+    .pock 1686913 10 [(2, 7), (3, 1), (23, 1), (191, 1)],
+    .pock 475709467 2 [(2, 1), (3, 1), (47, 1), (1686913, 1)],
+    .trial 31,
+    .trial 29,
+    .trial 233,
+    .trial 467,
+    .trial 137,
+    .trial 2741,
+    .trial 16447,
+    .trial 409,
+    .trial 1453,
+    .trial 43591,
+    .pock 927093389 3 [(2, 2), (13, 1), (409, 1), (43591, 1)],
+    .pock 64881703735777 5 [(2, 5), (3, 7), (927093389, 1)],
+    .pock 92691255082156974996979 3 [(2, 1), (3, 1), (31, 1), (467, 1), (16447, 1), (64881703735777, 1)],
+    .trial 281,
+    .trial 3373,
+    .trial 151,
+    .trial 8101,
+    .pock 51376543 3 [(2, 1), (3, 1), (7, 1), (151, 1), (8101, 1)],
+    .pock 43670061551 7 [(2, 1), (5, 2), (17, 1), (51376543, 1)],
+    .trial 113,
+    .trial 41,
+    .trial 1151,
+    .trial 755057,
+    .trial 1327,
+    .trial 421987,
+    .pock 13090036741 10 [(2, 2), (3, 1), (5, 1), (11, 1), (47, 1), (421987, 1)],
+    .pock 3819663927398918131021 6 [(2, 2), (3, 2), (5, 1), (19, 1), (113, 1), (755057, 1), (13090036741, 1)],
+    .pock 1125266252156850182658904441386709967 5 [(2, 1), (3373, 1), (43670061551, 1), (3819663927398918131021, 1)],
+    .pock 15778400344354997994418419698270088123916926905054652752758194827714659 2 [(2, 1), (3, 1), (53, 1), (475709467, 1), (92691255082156974996979, 1), (1125266252156850182658904441386709967, 1)],
+    .pock 4002409555221667393417789825735904156556882819939007885332058136124031650490837864442687629129015664037894272559787 2 [(2, 1), (3, 2), (11, 1), (23, 1), (47, 1), (10177, 1), (859267, 1), (52437899, 1), (2584487767265781317813, 1), (15778400344354997994418419698270088123916926905054652752758194827714659, 1)]]
+
+/-- `p` is prime. -/
+theorem p_prime : Dsig.Sidecar.Prime.IsPrime p :=
+  Dsig.Sidecar.Prime.check_sound (c := pCert) (by decide +kernel)
 
 /-- The prime order of `G1` and `G2`. -/
 def r : Nat := 0x73eda753299d7d483339d80809a1d80553bda402fffe5bfeffffffff00000001
