@@ -39,6 +39,12 @@ root = "SolanaBankMerge"
 name = "solana-lift-census"
 root = "SolanaLiftCensus"
 
+# Runs the symbolic executor on the mainnet TransferChecked path and lowers it
+# (SolanaLift.Path): `solana-lift-path ../programs/spl_token.so`.
+[[lean_exe]]
+name = "solana-lift-path"
+root = "SolanaLiftPath"
+
 [[require]]
 name = "panzk"
 path = "../../panzk/lean"
