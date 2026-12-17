@@ -48,18 +48,18 @@ fn deployment(
 
 // The short object ID routes the invocation. Both signers bind the full deployment.
 fn object(id: &[u8; 32]) -> Target {
-    (
+    Target::index(
         u64::from_le_bytes(*b"BUYER001"),
         u64::from_le_bytes(id[..8].try_into().unwrap()),
     )
 }
 
 fn grant(id: &[u8; 32], holder: u64, cap: u64) -> AuthGrant {
-    let (class, instance) = object(id);
+    let target = object(id);
     AuthGrant {
         root: OWNER,
         holder,
-        scope: GrantScope::Object(class, instance),
+        scope: GrantScope::Object(target.bushel, target.instance),
         ops_mask: 1 << RESERVE,
         offset: 0,
         cap,
