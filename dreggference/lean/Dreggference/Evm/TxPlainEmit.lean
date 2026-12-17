@@ -19,14 +19,14 @@ when Jaune left it empty), so the trie's root is the state root after every tran
 root after the last step is checked against header `N`'s state root.
 
 For every transaction it classifies whether it is a plain transfer in `plainTxCircuit`'s case
-(EIP-1559, no call data, no access list, a recipient without code, existing or new with a
+(EIP-1559 or legacy, no call data, no access list, a recipient without code, existing or new with a
 nonzero value and a key that ends at an empty child of a branch, not below `2 ^ 16`, the sender, recipient and coinbase distinct and existing, a gas limit below `2 ^ 24`)
 and, for each that is, computes the circuit's shape and its public and private input words from
 the trie before it: the three accounts' leaves and the child digests along their paths, the
 roots between the three updates. It checks the root after the three updates is the trie's root
 after Jaune's run of the transaction.
 
-The first `count` (default 3), and the first to a new account, are written as `<outDir>/plain_<index>.slcl`, `.run`
+The first `count` (default 3), the first to a new account and the first legacy one are written as `<outDir>/plain_<index>.slcl`, `.run`
 (`TrieCall.emitCalls`, the Keccak permutations as coprocessor calls), `.pub` (the 48 public
 words) and `.sec` (the private inputs), and every one's shape and size is printed.
 -/
@@ -157,12 +157,14 @@ def update (T : Node) (key : List Nat) (v' : Raw) : Except String Upd := do
 
 /-- Why a transaction is not in the circuit's case. -/
 def notPlain (block : BlockContext) (s : State) (tx : Jaune.Transaction) (snd : Address) : Option String :=
-  match tx.type with
-  | .eip1559 cid _ _ (some t) al =>
-    if cid != block.chainId then some "chain id"
-    else if (s.get t).code.size != 0 then some "a call to code"
+  let plainTo : Option Address := match tx.type with
+    | .eip1559 cid _ _ (some t) al => if cid == block.chainId && al.isEmpty then some t else none
+    | .legacy _ (some t) => some t
+    | _ => none
+  match plainTo with
+  | some t =>
+    if (s.get t).code.size != 0 then some "a call to code"
     else if !tx.data.isEmpty then some "plain, with call data"
-    else if !al.isEmpty then some "plain, with an access list"
     else if t.toNat < 65536 then some "plain, to an address below 2^16"
     else if t == snd || t == block.coinbase || snd == block.coinbase then some "plain, two of the three accounts the same"
     else if (s.get snd).code.size != 0 then some "plain, from a sender with a delegation designator"
@@ -170,12 +172,12 @@ def notPlain (block : BlockContext) (s : State) (tx : Jaune.Transaction) (snd : 
     else if decide (s.get block.coinbase).isEmpty then some "plain, coinbase absent"
     else if tx.gasLimit ≥ 2 ^ 24 then some "plain, gas limit at least 2^24"
     else none
-  | .eip1559 _ _ _ none _ => some "creation"
-  | .legacy _ (some t) => if (s.get t).code.size == 0 then some "plain, legacy" else some "a call to code (legacy)"
-  | .eip2930 _ _ (some t) _ => if (s.get t).code.size == 0 then some "plain, access-list type" else some "a call to code"
-  | .eip4844 .. => some "blob"
-  | .eip7702 .. => some "set-code"
-  | _ => some "creation"
+  | none => match tx.type with
+    | .eip1559 _ _ _ (some t) _ | .eip2930 _ _ (some t) _ =>
+      if (s.get t).code.size == 0 then some "plain, access-list type or list" else some "a call to code"
+    | .eip4844 .. => some "blob"
+    | .eip7702 .. => some "set-code"
+    | _ => some "creation"
 
 def leWs (bs : Raw) : List UInt64 := Weth9Trie.leWords bs
 def limbs (n : Nat) : List UInt64 := Weth9Trie.limbs n
@@ -183,7 +185,10 @@ def limbs (n : Nat) : List UInt64 := Weth9Trie.limbs n
 /-- The circuit, its input words and the trie after, for a plain transfer on the trie `T`. -/
 def plainWords (block : BlockContext) (tx : Jaune.Transaction) (snd : Address) (T : Node) :
     Except String (PlainShape × List UInt64 × List UInt64 × Node) := do
-  let .eip1559 _ prio maxFee (some t) _ := tx.type | throw "not an EIP-1559 call"
+  let (prio, maxFee, t) ← match tx.type with
+    | .eip1559 _ prio maxFee (some t) _ => pure (prio, maxFee, t)
+    | .legacy gp (some t) => pure (gp, gp, t)
+    | _ => throw "not an EIP-1559 or legacy call"
   let cb := block.coinbase
   let base := block.baseFeePerGas
   let eff := min prio (maxFee - base) + base
@@ -256,6 +261,7 @@ def run (dir out : String) (count : Nat) : IO UInt32 := do
   let mut accepted := 0
   let mut emitted := 0
   let mut emittedNew := 0
+  let mut emittedLegacy := 0
   let mut plainNew := 0
   let mut plain := 0
   let mut reasons : Std.HashMap String Nat := {}
@@ -287,7 +293,8 @@ def run (dir out : String) (count : Nat) : IO UInt32 := do
         let isNew := shape.rcp.isNew
         if isNew then plainNew := plainNew + 1
         IO.println s!"tx {i}: plain transfer, sender {repr shape.snd}, recipient {repr shape.rcp}, coinbase depth {shape.cb.shape.length}, {sec.length} private input words"
-        if emitted < count || (isNew && emittedNew == 0) then
+        let isLegacy := match tx.type with | .legacy .. => true | _ => false
+        if emitted < count || (isNew && emittedNew == 0) || (isLegacy && emittedLegacy == 0) then
           let c := plainTxCircuit shape
           let name := s!"plain_{i}"
           IO.FS.writeBinFile s!"{out}/{name}.pub" (bytesOf pub)
@@ -296,6 +303,7 @@ def run (dir out : String) (count : Nat) : IO UInt32 := do
           TrieCall.emitCalls out name c (48 + sec.length)
           emitted := emitted + 1
           if isNew then emittedNew := emittedNew + 1
+          if isLegacy then emittedLegacy := emittedLegacy + 1
       T := T'
       S := S'
   let before := p.state
