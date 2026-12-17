@@ -17,6 +17,7 @@ namespace Dreggference.Evm.TxCallStmt
 open Jaune
 open Dreggference.Evm.StateTrie Dreggference.Evm.BlockLog Dreggference.Evm.TxCall Dreggference.Evm.Sym
 open Dreggference.Evm.TxEnvelope Dreggference.Evm.TxTreeStmt
+open Dreggference.Evm.TxAuth (arunning_nil)
 set_option autoImplicit false
 
 /-- The target's storage writes as block entries. -/
@@ -109,6 +110,7 @@ theorem frameRuns_rootRuns {block : BlockContext} {tx : Jaune.Transaction} {snd 
       (.finished (tx.gasLimit - (Transaction.intrinsicGas block.rules tx 0).1 - R.gas) R.refund R.logs) := by
   intro st bout index a g hc hadm ⟨hsnd, hts⟩ hcode hs
   replace hs : Acc.steps (view (entryState block st a tx t).world.state) _ = some g := hs
+  rw [arunning_nil] at hcode
   subst hsnd
   have hig := (admitted_facts hsg hadm).2.2.2.2.1
   have hig' : (Transaction.intrinsicGas block.rules tx 0).1 = a.intrinsicGas := by rw [hig]
@@ -148,6 +150,7 @@ theorem frameRuns_rootRuns {block : BlockContext} {tx : Jaune.Transaction} {snd 
     simp only [Frame.State.recordTouch, Frame.State.withSubstate, hdec, Bool.and_false,
       Bool.false_eq_true, if_false, hwo.touched]
     exact emptyAddressSet_toList
+  rw [← arunning_nil] at hrun
   refine ⟨out, e, hrun, ?_, ?_, ?_, hlg, ?_, ?_⟩
   · rw [hg]
     funext key
