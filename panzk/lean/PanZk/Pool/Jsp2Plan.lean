@@ -10,8 +10,8 @@ the two register programs that `dsig-solana-wire/src/row_bank/word/jsp2.bin` and
 `jsp2_sbf.bin` hold. Each record is `dst ^= (xor of lhs registers) * (xor of rhs registers)`.
 Only the fixed program uses indices; no prover input selects a register.
 
-The first program (`plan`, at most 784 live registers) is the one whose Keccak
-`Dreggference.Evm.RowWord` pins. The second (`sbf`, at most 991 live registers) is included by
+The first program (`plan`) is the one whose length and Keccak `Dreggference.Evm.RowWord` pins.
+The second (`sbf`, at most `sbfRegisterLimit` live registers) is included by
 `dsig_solana_wire::row_bank::word`. Both are fixed by the descriptor bytes, the construction
 order of the products below and the offline register allocation in `serialize`.
 
@@ -233,7 +233,12 @@ def compilePlan (m : Matrices) : M Unit := do
       discard <| mul group lows (some total)
     discard <| mul [total] (ops.getD (tag, amount) []) (some wside[side]!)
   finish cside wside
-  if upper.size != 1026 then throw s!"expected 1026 upper pairs, got {upper.size}"
+  -- One upper product per distinct (high pair, middle coordinate) of the descriptor's incidences.
+  let coords : Std.TreeSet ((Nat × Nat) × Nat) compare := m.matrix.toList.foldl (init := {})
+    fun acc (_, es) => (entries es).foldl (init := acc) fun acc (i, w) =>
+      acc.insert ((i >>> 6, w >>> 6), (i &&& 56) + ((w >>> 3) &&& 7))
+  if upper.size != coords.size then
+    throw s!"{upper.size} upper products for {coords.size} (high, middle) coordinates"
   if (← get).nreg ≥ 3000 then throw "too many virtual registers"
 
 /-! ## Rank factorization -/
@@ -421,12 +426,17 @@ def serialize (plan : Array (Nat × List Nat × List Nat)) (limit : Nat) :
   if size > limit then throw s!"{size} live registers exceed {limit}"
   return (buf, size)
 
+/-- Registers the SBF program may use: `dsig_solana_wire::row_bank::word` sizes its scratch from
+the program (one 40-byte field element per register) and stores each register's byte offset
+`40 * r` in a `u16`. The EVM program's register file is memory from `RowWord.base` on. -/
+def sbfRegisterLimit : Nat := 65535 / 40 + 1
+
 /-- Both programs: `(jsp2.bin, jsp2_sbf.bin)`, each with its live register count. -/
 def programs (raw : ByteArray) : Except String ((ByteArray × Nat) × (ByteArray × Nat)) := do
   let m ← decode raw
   let ((), p) ← (compilePlan m).run {}
   let ((), s) ← (compileSbf m).run {}
   let (plan, sbf) := (p.plan, s.plan)
-  return (← serialize plan 784, ← serialize sbf 991)
+  return (← serialize plan (2 ^ 15), ← serialize sbf sbfRegisterLimit)
 
 end PanZk.Pool.Jsp2Plan
