@@ -25,7 +25,9 @@ is outside the circuit.
 
 It also writes `weth9_storage_deep.*`: the sender's write under six full branches
 (`Weth9Trie.updDeep`, mainnet depth) over deterministic stub digests, to measure state access at
-mainnet depth. And for each of the transfer's two storage writes in order (`Weth9Trie.updA`, then
+mainnet depth, and `weth9_account_deep.*`: the token's account under seven full branches of the
+state trie (`Weth9Trie.acctDeep`), its storage root moving from the deep write's root before to
+its root after. And for each of the transfer's two storage writes in order (`Weth9Trie.updA`, then
 `updB`), `weth9_storage_<a|b>.wprg` (`TrieCircuit.updateCircuit`; words `0 ..< 16` public,
 then 64 private stub-digest words), `.pub` (the storage root before and after the write, the
 balance before and after) and `.sec` (the stub digests). The words are computed from the trie
@@ -186,6 +188,15 @@ def run (fixture outDir : String) : ExceptT String IO Unit := do
   IO.FS.writeBinFile s!"{outDir}/weth9_storage_deep.pub" (bytesOf dp)
   IO.FS.writeBinFile s!"{outDir}/weth9_storage_deep.sec" (bytesOf ds)
   IO.println s!"storage write at depth 6: circuit words {cd.numWords}, rows {cd.andRows.length}"
+  -- The token's account at mainnet depth, its storage root moving as the deep write moves it.
+  let rootBytes (ws : List UInt64) : List UInt8 := ws.flatMap fun x => (List.range 8).map fun i => UInt8.ofNat (x.toNat / 256 ^ i)
+  let (ap, as) := Weth9Trie.acctWitness Weth9Trie.acctDeep (rootBytes (dp.take 4)) (rootBytes ((dp.drop 4).take 4))
+  let ca := TrieCircuit.acctCircuit Weth9Trie.acctDeep
+  IO.FS.writeBinFile s!"{outDir}/weth9_account_deep.wprg"
+    (PanZk.Pool.PoolSpend.encodeSlabCircuitWprg ca (16 + as.length) 0 0)
+  IO.FS.writeBinFile s!"{outDir}/weth9_account_deep.pub" (bytesOf ap)
+  IO.FS.writeBinFile s!"{outDir}/weth9_account_deep.sec" (bytesOf as)
+  IO.println s!"account update at depth 7: circuit words {ca.numWords}, rows {ca.andRows.length}"
 
 end Dreggference.Evm.Weth9Emit
 

@@ -208,7 +208,8 @@ fn weth9_transfer_storage_writes_prove_and_verify() {
     let mut total_prove = 0f64;
     let mut total_verify = 0f64;
     for ((name, wprg, _, sec), words) in parts.iter().zip(&pubs) {
-        let (bytes, prove_ms, verify_ms) = prove_update(name, wprg, words, &le_words(sec));
+        let (bytes, prove_ms, verify_ms) =
+            prove_update(&format!("storage_{name}"), wprg, words, &le_words(sec));
         total_bytes += bytes;
         total_prove += prove_ms;
         total_verify += verify_ms;
@@ -224,10 +225,11 @@ fn weth9_transfer_storage_writes_prove_and_verify() {
 }
 
 /// Prove and verify one update circuit (16 public words, then its private stub words), check
-/// that another post-state root is refused, print its cost, and return proof bytes and times.
+/// that another root after the write is refused, print its cost, and return proof bytes and
+/// times.
 fn prove_update(name: &str, wprg: &[u8], words: &[u64], sec: &[u64]) -> (usize, f64, f64) {
     let spec = WordBundleSpec {
-        name: format!("weth9_storage_{name}"),
+        name: format!("weth9_{name}"),
         pub_input_words: (0..16).collect(),
         sec_input_words: (16..16 + sec.len()).collect(),
         pub_output_words: vec![],
@@ -256,7 +258,7 @@ fn prove_update(name: &str, wprg: &[u8], words: &[u64], sec: &[u64]) -> (usize, 
     let (bytes, _) = proof.byte_len();
     let rss = dreggference_node::dsketch::peak_rss_bytes();
     eprintln!(
-        "EVM_WETH9_STORAGE_WRITE {name} | circuit {} words {} rows | proof {} B | prove {:.1} ms | verify {:.1} ms | peak RSS {:.0} MiB",
+        "EVM_WETH9_STATE_ACCESS {name} | circuit {} words {} rows | proof {} B | prove {:.1} ms | verify {:.1} ms | peak RSS {:.0} MiB",
         bundle.system.word_count,
         bundle.system.num_rows(),
         bytes,
@@ -267,15 +269,27 @@ fn prove_update(name: &str, wprg: &[u8], words: &[u64], sec: &[u64]) -> (usize, 
     (bytes, prove_time.as_secs_f64() * 1e3, verify_time.as_secs_f64() * 1e3)
 }
 
-/// The sender's write at mainnet depth: `Weth9Trie.updDeep`, under six full branches (fifteen
-/// hashed siblings each), over deterministic stub digests; 50 Keccak-f permutations.
+/// State access of one transfer at mainnet depth: the sender's storage write under six full
+/// branches (`Weth9Trie.updDeep`, 50 Keccak-f permutations) and the token's account under seven
+/// full branches of the state trie (`Weth9Trie.acctDeep`), its storage root moving from that
+/// write's root before to its root after. A transfer writes two balances, so its state access
+/// is two such writes and one account update; the sum is printed beside the execution circuit.
 #[test]
-fn weth9_transfer_storage_write_at_mainnet_depth() {
+fn weth9_transfer_state_access_at_mainnet_depth() {
     let words = le_words(include_bytes!("../artifacts/evm/weth9_storage_deep.pub"));
     let sec = le_words(include_bytes!("../artifacts/evm/weth9_storage_deep.sec"));
-    let (bytes, prove_ms, verify_ms) =
-        prove_update("deep", include_bytes!("../artifacts/evm/weth9_storage_deep.wprg"), &words, &sec);
+    let (sb, sp, sv) =
+        prove_update("storage_deep", include_bytes!("../artifacts/evm/weth9_storage_deep.wprg"), &words, &sec);
+    let acct = le_words(include_bytes!("../artifacts/evm/weth9_account_deep.pub"));
+    let acct_sec = le_words(include_bytes!("../artifacts/evm/weth9_account_deep.sec"));
+    // The account's storage root before and after is the write's root before and after.
+    assert_eq!(acct[8..16], words[0..8]);
+    let (ab, ap, av) =
+        prove_update("account_deep", include_bytes!("../artifacts/evm/weth9_account_deep.wprg"), &acct, &acct_sec);
     eprintln!(
-        "EVM_WETH9_STORAGE_WRITE_DEPTH6 | one write | proof {bytes} B | prove {prove_ms:.1} ms | verify {verify_ms:.1} ms | compare the execution circuit (EVM_WETH9_TRANSFER)"
+        "EVM_WETH9_STATE_ACCESS_MAINNET | one transfer = 2 storage writes + 1 account update | proofs {} B | prove {:.1} ms | verify {:.1} ms | compare EVM_WETH9_TRANSFER (execution)",
+        2 * sb + ab,
+        2.0 * sp + ap,
+        2.0 * sv + av,
     );
 }
