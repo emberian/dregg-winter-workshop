@@ -677,6 +677,15 @@ export class VaultWasm {
     return { funding: bytesToHex(funding!), spine: bytesToHex(spine!), direct: bytesToHex(direct!) };
   }
 
+  /** Require `root` to be a recent or checkpoint root of the `DRGPOOL5` account bytes read from chain. */
+  async checkPoolRoot(program: Uint8Array, scope: Uint8Array, account: Uint8Array, root: Uint8Array) {
+    const [count, current] = fieldsExactly(await this.call("dw_check_pool_root", [program, scope, account, root]), 2, "Pool root check");
+    return {
+      leafCount: new DataView(expectLength(count!, 4, "Leaf count").buffer, count!.byteOffset).getUint32(0, true),
+      currentRoot: expectLength(current!, 32, "Current root"),
+    };
+  }
+
   async openDeposit(scope: Uint8Array, root: Uint8Array, depth: number, index: bigint, note: Uint8Array, path: QuadPathStep[]) {
     const [opened] = this.decodeDiscovery(await this.call("dw_open_deposit", [
       scope, root, Uint8Array.of(depth), u64le(index), note, encodePath(path, depth),

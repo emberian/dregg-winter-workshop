@@ -1,6 +1,7 @@
 import { DreggFiApi, configuredApiBase, explorerTransactionUrl, type JsonObject } from "./api";
 import { PROGRAM, VERIFIER, deployment } from "./pool5-deployment";
 import { base58ToBytes } from "./encoding";
+import { joinSplitWithdrawal } from "./solana-chain";
 import pins from "./flows/service-pins.json";
 import { leaseTokens, orderLimit, tokenPrice, watchWorker } from "./inference-offer";
 import type { Tx } from "./coreceipt";
@@ -13,7 +14,7 @@ type RecordRow = { sig: string; label: string; slot?: number; stamp?: number; fa
 type ChainRecord = { signature:string; slot:number; blockTime:number; err:unknown };
 const names:Record<string,string> = {
   faucet_usdc:"Deposit · USDC", faucet_wsol:"Deposit · wSOL", faucet_dregg:"Deposit · DREGG",
-  joinsplit_direct_l1:"Private transfer", init_zk_spine_vault:"Spine vault",
+  joinsplit_direct_l1:"Private transfer", withdraw_direct_l1:"Withdrawal", init_zk_spine_vault:"Spine vault",
   flash_swap:"Atomic swap", coreceipt_flash_swap:"Atomic swap", joinsplit_spine:"Spine transfer",
   flash_swap_usdc_to_wsol:"Swap · USDC → wSOL", flash_swap_wsol_to_usdc:"Swap · wSOL → USDC",
 };
@@ -224,9 +225,10 @@ export function mountActivity(root:HTMLElement, network:boolean, target?:string)
         const msg=tx.transaction.message;
         const loaded=tx.meta.loadedAddresses;
         const keys=loaded ? [...msg.accountKeys, ...loaded.writable, ...loaded.readonly] : msg.accountKeys;
-        const codes=msg.instructions.filter(i=>keys[i.programIdIndex]===PROGRAM && i.data.length<=6000 &&
-          i.accounts.some(index=>keys[index]===pins.pool))
-          .map(i=>base58ToBytes(i.data)[0]!).filter(i=>operations.has(i));
+        const pool=msg.instructions.filter(i=>keys[i.programIdIndex]===PROGRAM && i.data.length<=6000 &&
+          i.accounts.some(index=>keys[index]===pins.pool)).map(i=>base58ToBytes(i.data));
+        const codes=pool.map(data=>data[0]!).filter(i=>operations.has(i));
+        const withdrawn=pool.some(data=>joinSplitWithdrawal(data)>0n);
         if((row.sig===target && !codes.length) || !keys.includes(pins.pool))throw Error("No matching pool instruction");
         const budget=usage(tx);
         txs.set(row.sig,tx);
@@ -242,7 +244,7 @@ export function mountActivity(root:HTMLElement, network:boolean, target?:string)
         }
         if(installation.has(row.sig)&&codes.includes(102))foot.prepend(link("Service terms","#buy"));
         if(codes.length && row.label==="Pool instruction"){
-          row.label=operations.get(codes[codes.length-1]!)!;
+          row.label=withdrawn ? "Withdrawal" : operations.get(codes[codes.length-1]!)!;
           detail.querySelector("h2")!.textContent=row.label;
           list.querySelector("button[aria-pressed=true] strong")!.textContent=row.label;
         }

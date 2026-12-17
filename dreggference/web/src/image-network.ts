@@ -22,7 +22,7 @@ export async function readPool():Promise<Inspectable>{
     const sig=row?.tx_signature;
     if(typeof sig!=="string"||!/^[1-9A-HJ-NP-Za-km-z]{86,88}$/.test(sig)||typeof row?.kind!=="string")continue;
     const id="observed/"+sig;
-    const supported=row.kind==="joinsplit_direct_l1"||row.kind.startsWith("flash_swap_");
+    const supported=row.kind==="joinsplit_direct_l1"||row.kind==="withdraw_direct_l1"||row.kind.startsWith("flash_swap_");
     const kind=row.kind.replaceAll("_"," ");
     refs["#"+(Object.keys(refs).length+1)+" "+kind]=id;
     offerObject({id,title:kind,kind:"Submission",source,

@@ -7,7 +7,7 @@ import { execFileSync } from "node:child_process";
 import { createRequire } from "node:module";
 import { createServer } from "vite";
 import { pairedBank } from "./paired-bank.mjs";
-import { fixture } from "./pool5-fixture.mjs";
+import { fixture, poolAccount } from "./pool5-fixture.mjs";
 const { chromium } = createRequire(import.meta.url)("playwright");
 const args = process.argv.slice(2);
 const pairOnly = args[0] === "--pair-wire-only";
@@ -55,6 +55,17 @@ try {
     await page.route("**/*",async route=>{
       const req = route.request();
       const target = new URL(req.url());
+      // The wallet reads the pool account from Devnet itself. Serve the
+      // account matching the snapshot this journey's relay returns.
+      if (target.origin === "https://api.devnet.solana.com" && req.method() === "POST") {
+        if (live) return route.continue();
+        const call = req.postDataJSON();
+        if (!relay || call.method !== "getAccountInfo" || call.params[0] !== relay.status.pool5_pda) return route.abort();
+        const view = bank?.snapshot ?? await relay.handle("/v1/sync");
+        const data = await poolAccount(server, view.pool_root, Number(view.leaf_count));
+        return route.fulfill({json:{jsonrpc:"2.0",id:call.id,result:{context:{slot:850},
+          value:{owner:relay.status.dreggfi_program_id,data:[data,"base64"],executable:false,lamports:1,rentEpoch:0}}}});
+      }
       if (target.origin !== origin) return route.abort();
       if ((pairOnly || pairLab) && /^\/dreggfi_vault(_mt)?\.wasm$/.test(target.pathname))
         return route.fulfill({path:resolve(process.env.DREGGFI_WASM_OUT,target.pathname.slice(1)),contentType:"application/wasm"});

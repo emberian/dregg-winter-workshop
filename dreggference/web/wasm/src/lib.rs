@@ -316,6 +316,36 @@ fn discovery_records(found: Vec<DiscoveredPool5Note>) -> Vec<u8> {
 
 /// A public faucet deposit made by an old wallet may have no discovery
 /// envelope. Check ownership, position and inclusion before deriving its NF.
+/// Check a relay snapshot root against the `DRGPOOL5` account bytes the browser
+/// read from a Solana RPC itself. Request: program ID, pool scope, account data,
+/// root. Accepts only a pool of this program and scope whose recent or
+/// checkpoint roots include `root`. Returns the account's leaf count (`u32` LE)
+/// and current root, so the wallet can say how far the snapshot trails the chain.
+/// # Safety
+/// `ptr..ptr+len` must be readable linear memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dw_check_pool_root(ptr: *const u8, len: usize) -> i32 {
+    respond(unsafe { request(ptr, len) }, check_pool_root)
+}
+
+fn check_pool_root(req: &[u8]) -> Result<Vec<u8>, String> {
+    let mut f = Fields(req);
+    let program = f.array::<32>("Program ID")?;
+    let scope = f.array::<32>("Pool scope")?;
+    let account = f.next()?;
+    let root = f.array::<32>("Pool root")?;
+    f.finish()?;
+    let pool = dreggference_wire::pool5::Pool5State::load(account)
+        .ok_or("The Solana account is not a DRGPOOL5 pool")?;
+    if pool.pool_scope(&program) != scope {
+        return Err("The on-chain pool has a different scope".into());
+    }
+    if !pool.is_known_root(&root) {
+        return Err("The relay's pool root is not a root of the on-chain pool".into());
+    }
+    Ok(pack(&[&pool.next_leaf_index().to_le_bytes(), &pool.current_root()]))
+}
+
 /// # Safety
 /// `ptr..ptr+len` must be readable linear memory.
 #[unsafe(no_mangle)]
@@ -655,6 +685,33 @@ mod tests {
         assert!(dw_result_len() > 0);
         dw_result_clear();
         assert_eq!(dw_result_len(), 0);
+    }
+
+    /// The wallet accepts a relay root only when the pool account it read from
+    /// the chain lists it, for this program and scope.
+    #[test]
+    fn relay_root_must_be_a_root_of_the_chain_pool() {
+        use dreggference_wire::pool5::{Pool5Params, Pool5State, pool5_scope};
+        let mut pool = Pool5State::new_boxed(&Pool5Params {
+            pool_id: [0x11; 32], cluster_genesis: [0x33; 32], verifier_program: [0x55; 32],
+            spend_vk_digest: [0x61; 32], coreceipt_fill_vk_digest: [0x62; 32],
+            payword_vk_digest: [0x63; 32], joinsplit_vk_digest: [0x64; 32],
+            depth: 12, bump: 255, min_security_tier: 2,
+        }).unwrap();
+        let program = [0x77; 32];
+        let scope = pool5_scope(&program, &[0x33; 32], &[0x11; 32]);
+        let (_, first) = pool.insert_leaf([1; 32]).unwrap();
+        let (_, second) = pool.insert_leaf([2; 32]).unwrap();
+        let ask = |scope: &[u8; 32], account: &[u8], root: &[u8; 32]| {
+            check_pool_root(&pack(&[&program, scope, account, root]))
+        };
+        let bytes = pool.as_bytes().to_vec();
+        let reply = ask(&scope, &bytes, &first).unwrap();
+        assert_eq!(reply, pack(&[&2u32.to_le_bytes(), &second]));
+        assert!(ask(&scope, &bytes, &second).is_ok());
+        assert!(ask(&scope, &bytes, &[9; 32]).is_err());
+        assert!(ask(&[0x22; 32], &bytes, &second).is_err());
+        assert!(ask(&scope, &bytes[1..], &second).is_err());
     }
 }
 

@@ -28,6 +28,7 @@ export const destinations:Destination[]=[
   wallet("wallet","Solana wallet","Open your Devnet portfolio and scan notes."),
   wallet("receive","Receive a payment","Copy your Solana receiving descriptor."),
   wallet("send","Send a payment","Send a private note on Solana Devnet."),
+  wallet("exit","Withdraw to a Solana wallet","Prove a withdrawal from Pool5 to a public Devnet address.","exit unshield payout"),
   wallet("swap","Swap tokens","Exchange test assets on Solana Devnet.","trade"),
   wallet("faucet","Devnet faucet","Fund a test balance."),
   wallet("recover","Recover a wallet payment","Check saved sends and orders on Solana.","pending lost"),

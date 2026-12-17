@@ -145,12 +145,13 @@ export class DreggFiApi {
     return this.request(`/v1/sync?${query.toString()}`, { timeoutMs: 60_000 });
   }
 
-  faucet(ownerRoot5: string, receive_descriptor: string, pool_scope: string, asset: string, amount: string): Promise<JsonObject> {
+  faucet(ownerRoot5: string, receive_descriptor: string, pool_scope: string, asset: string, amount: string,
+         note_salt: string): Promise<JsonObject> {
     return this.request("/v1/devnet/faucet", {
       method: "POST",
-      // Without the public descriptor, older relays accepted the deposit but
-      // had no ML-KEM key with which to publish a recoverable discovery memo.
-      body: { ownerRoot5, receive_descriptor, pool_scope, asset, amount },
+      // The descriptor lets the relay seal a discovery memo. The wallet draws
+      // the note salt, so it knows the deposit's opening before any reply.
+      body: { ownerRoot5, receive_descriptor, pool_scope, asset, amount, note_salt },
       timeoutMs: 120_000,
     });
   }
