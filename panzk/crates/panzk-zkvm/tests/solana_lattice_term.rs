@@ -27,16 +27,14 @@
 //! ```sh
 //! DSIG_THREADS=4 cargo test --locked -p panzk-zkvm --test solana_lattice_term -- --nocapture
 //! ```
-use dsig_binfield::pcs::BinPcsParams;
 use dsig_binfield::pcs_plan::Destination;
-use dsig_binfield::{BinTarget, BinTranscript, BinZkProfile};
+use dsig_binfield::{BinTarget, BinZkProfile};
 use dsig_field::rng::XofRng;
 use dsig_slab::deferred::{prove_deferred_block, table_instances, verify_deferred_block};
 use dsig_slab::slab_circuit::{
-    CallCo, LoadedSlabCircuit, SLAB_CIRCUIT_TRANSCRIPT_TAG, SlabBatchItem, SlabCircuitProof, prove_slab_circuit,
-    prove_slab_circuit_batch, verify_slab_circuit, verify_slab_circuit_batch,
+    LoadedSlabCircuit, SlabBatchItem, SlabCircuitProof, prove_slab_circuit, prove_slab_circuit_batch,
+    prove_slab_circuit_transparent, verify_slab_circuit, verify_slab_circuit_batch, verify_slab_circuit_transparent,
 };
-use dsig_slab::{SlabProver, SlabVerifier};
 use panzk_zkvm::simd_jit::CompiledWordWitness;
 use std::time::Instant;
 
@@ -555,55 +553,22 @@ fn bank_step_transparent_offchain_and_hiding() {
     }
 }
 
-/// One circuit proved inline and transparent ([`SlabProver`]: every coprocessor, its arx blocks'
-/// `ArxCo`s included, in the circuit's own proof), verified; prove ms, verify ms, bytes. The
-/// like-for-like baseline of the deferred block below (the hiding `prove_slab_circuit` adds the
-/// mask bank and its products).
+/// One circuit proved inline and transparent (`prove_slab_circuit_transparent`: every
+/// coprocessor, its arx programs' `ArxCo`s included, in the circuit's own proof, claims opened
+/// directly) at `target` with `dest`'s rows, verified, and a changed public word not accepted;
+/// prove ms, verify ms, bytes.
 fn inline_transparent(circuit: &LoadedSlabCircuit, io: &[u64], witness: &[u64], target: BinTarget, dest: Destination) -> (f64, f64, usize) {
     let mut rng = XofRng::from_seed([0xD1; 32]);
     let t0 = Instant::now();
-    let plan = circuit.build_plan(io).unwrap();
-    let statement = circuit.statement_bytes(io, CONTEXT);
-    let data = circuit.fill_table_words(&plan, witness, &statement, &mut rng);
-    let mut t = BinTranscript::new(SLAB_CIRCUIT_TRANSCRIPT_TAG);
-    let params = BinPcsParams::for_destination(plan.layout.committed_vars(), target, dest).unwrap();
-    let mut p = SlabProver::commit_with_params(plan.layout.clone(), data, params.clone(), &statement, &mut t).unwrap();
-    let word = p.run(&plan.word_co, &mut rng, &mut t).unwrap();
-    let muls: Vec<_> = plan.mul_cos.iter().map(|co| p.run(co, &mut rng, &mut t).unwrap()).collect();
-    let shouts: Vec<_> = plan.shout_cos.iter().map(|co| p.run(co, &mut rng, &mut t).unwrap()).collect();
-    let arx: Vec<_> = plan.arx_cos.iter().map(|co| p.run(co, &mut rng, &mut t).unwrap()).collect();
-    let calls: Vec<_> = plan
-        .call_cos
-        .iter()
-        .map(|co| match co {
-            CallCo::KeccakF(k) => p.run(k, &mut rng, &mut t).unwrap(),
-        })
-        .collect();
-    let wiring = p.run(&plan.wiring, &mut rng, &mut t).unwrap();
-    let opening = p.open(&mut t).unwrap();
+    let proof = prove_slab_circuit_transparent(circuit, io, witness, CONTEXT, target, dest, &mut rng).unwrap();
     let prove_ms = t0.elapsed().as_secs_f64() * 1e3;
-    let bytes = word.byte_len()
-        + muls.iter().map(|x| x.byte_len()).sum::<usize>()
-        + shouts.iter().map(|x| x.byte_len()).sum::<usize>()
-        + arx.iter().map(|x| x.to_bytes().len()).sum::<usize>()
-        + calls.iter().map(|x| x.byte_len()).sum::<usize>()
-        + wiring.byte_len()
-        + opening.byte_len();
-
     let t0 = Instant::now();
-    let plan = circuit.build_plan(io).unwrap();
-    let mut t = BinTranscript::new(SLAB_CIRCUIT_TRANSCRIPT_TAG);
-    let mut v = SlabVerifier::new_with_params(plan.layout.clone(), &opening.commitment, params, &statement, &mut t).unwrap();
-    v.run(&plan.word_co, &word, &mut t).unwrap();
-    plan.mul_cos.iter().zip(&muls).for_each(|(co, x)| v.run(co, x, &mut t).unwrap());
-    plan.shout_cos.iter().zip(&shouts).for_each(|(co, x)| v.run(co, x, &mut t).unwrap());
-    plan.arx_cos.iter().zip(&arx).for_each(|(co, x)| v.run(co, x, &mut t).unwrap());
-    plan.call_cos.iter().zip(&calls).for_each(|(co, x)| match co {
-        CallCo::KeccakF(k) => v.run(k, x, &mut t).unwrap(),
-    });
-    v.run(&plan.wiring, &wiring, &mut t).unwrap();
-    v.finish(&opening, &mut t).unwrap();
-    (prove_ms, t0.elapsed().as_secs_f64() * 1e3, bytes)
+    verify_slab_circuit_transparent(circuit, io, CONTEXT, target, dest, &proof).unwrap();
+    let verify_ms = t0.elapsed().as_secs_f64() * 1e3;
+    let mut other = io.to_vec();
+    other[0] ^= 1;
+    assert!(verify_slab_circuit_transparent(circuit, &other, CONTEXT, target, dest, &proof).is_err());
+    (prove_ms, verify_ms, proof.byte_len())
 }
 
 /// The bank step (6,041 BLAKE3 and 68 SHA-256 compressions) and the 174-byte lattice term (34
