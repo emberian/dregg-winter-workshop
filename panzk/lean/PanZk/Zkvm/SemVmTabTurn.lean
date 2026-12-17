@@ -191,23 +191,11 @@ def tabTurnContracts (sponge : SpongeRel) : BookContracts tabTurnBook
         ((List.range 3).map (spineWord mem (mem ret).2))
   | _, _, _, _, _, _ => True
 
-/-- A sponge reply to eight input words has four words, when every instance has twelve. -/
-theorem rep_eq4 {sponge : SpongeRel} (hlen : ∀ v, sponge v → v.length = 12) {ins rep : List (BitVec 64)}
-    (hins : ins.length = 8) (h : sponge (ins ++ rep)) :
-    rep = [rep.getD 0 0#64, rep.getD 1 0#64, rep.getD 2 0#64, rep.getD 3 0#64] := by
-  have h12 := hlen _ h
-  rw [List.length_append, hins] at h12
-  have h4 : rep.length = 4 := by omega
-  match rep, h4 with
-  | [a, b, c, d], _ => rfl
-
 set_option maxHeartbeats 16000000 in
 /-- **The compiled region computes the tab step on committed cells.** Every run of `tabTurnSrc`
 that ends with status `0`, with its reads and allocations answered by `mem` and its hashes by
-`sponge`, satisfies `tabTurnContracts`. `hlen` (every sponge instance is twelve words: eight in,
-four out) holds of the sponge table's records, which is what `book_sound`'s `hHash` is stated
-over. -/
-theorem tabTurn_region (sponge : SpongeRel) (hlen : ∀ v, sponge v → v.length = 12) :
+`sponge`, satisfies `tabTurnContracts`. -/
+theorem tabTurn_region (sponge : SpongeRel) :
     RegionSatisfiesContract tabTurnBook sponge (tabTurnContracts sponge) tabTurnSrc := by
   apply regionSatisfiesContract_of_bwp
   intro mem a0 a1 cs hcs V es₁ h0 h1 hvc
@@ -227,38 +215,32 @@ theorem tabTurn_region (sponge : SpongeRel) (hlen : ∀ v, sponge v → v.length
   clear hvc hcs
   dsimp only [tabTurnProg, W.toConsPtr, W.fromConsPtr, W.fromHashPtr]
   sem_bvcgen
-  obtain ⟨rep1, hs1, e10, e11, e12, e13⟩ :
-      ∃ rep, sponge ([(mem 0#64).1, (mem 0#64).2, (mem 1#64).1, (mem 1#64).2, (mem 2#64).1, (mem 2#64).2,
-        (mem 3#64).1, (mem 3#64).2] ++ rep) ∧
-        p0 = rep.getD 0 0#64 ∧ p1 = rep.getD 1 0#64 ∧ p2 = rep.getD 2 0#64 ∧ p3 = rep.getD 3 0#64 := by
+  have hs1 : sponge ([(mem 0#64).1, (mem 0#64).2, (mem 1#64).1, (mem 1#64).2, (mem 2#64).1, (mem 2#64).2,
+      (mem 3#64).1, (mem 3#64).2] ++ [p0, p1, p2, p3]) := by
     assumption
-  obtain ⟨rep2, hs2, hr2⟩ :
-      ∃ rep, sponge ([(mem 0#64).1, (mem 0#64).2, (mem 1#64).1, _, _, _, (mem 3#64).1, (mem 3#64).2] ++ rep) ∧ _ := by
+  obtain hs2 : sponge ([(mem 0#64).1, (mem 0#64).2, (mem 1#64).1, _, _, _, (mem 3#64).1, (mem 3#64).2] ++
+      [_, _, _, _]) := by
     assumption
-  have hq1 := rep_eq4 hlen rfl hs1
-  have hq2 := rep_eq4 hlen rfl hs2
   refine ⟨[(mem 0#64).1, (mem 0#64).2, (mem 1#64).1, (mem 1#64).2, (mem 2#64).1, (mem 2#64).2,
     (mem 3#64).1, (mem 3#64).2], rfl, ?_, ?_, ?_⟩
-  · rw [hq1, ← e10, ← e11, ← e12, ← e13] at hs1
-    exact hs1
-  · rw [hq2] at hs2
-    clear hq1 hq2 hs1 e10 e11 e12 e13
+  · exact hs1
+  · clear hs1
     simp_all only [tabStepW, hashRec, List.drop_succ_cons, List.drop_zero, List.getD_cons_zero, List.getD_cons_succ,
       BitVec.getLsbD_or, BitVec.getLsbD_and, maskOf_getLsbD_zero, Bool.or_eq_true, Bool.and_eq_true,
       decide_eq_true_eq]
-  · clear hq1 hq2 hs1 hs2 e10 e11 e12 e13 hr2
+  · clear hs1 hs2
     simp_all only [tabStepW, spineWord, spinePtr, List.range, List.range.loop, List.map_cons, List.map_nil,
       List.drop_succ_cons, List.drop_zero, List.getD_cons_zero, List.getD_cons_succ,
       BitVec.getLsbD_or, BitVec.getLsbD_and, maskOf_getLsbD_zero, Bool.or_eq_true, Bool.and_eq_true,
       decide_eq_true_eq]
 
 /-- Every region of the book meets its contract. -/
-theorem tabTurnBook_regions (sponge : SpongeRel) (hlen : ∀ v, sponge v → v.length = 12) :
+theorem tabTurnBook_regions (sponge : SpongeRel) :
     ∀ src ∈ tabTurnBook.srcs, RegionSatisfiesContract tabTurnBook sponge (tabTurnContracts sponge) src := by
   intro src hsrc
   simp only [tabTurnBook, List.mem_cons, List.not_mem_nil, or_false] at hsrc
   subst hsrc
-  exact tabTurn_region sponge hlen
+  exact tabTurn_region sponge
 
 end PanZk.Zkvm.SemVmTabTurn
 
