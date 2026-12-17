@@ -1,3 +1,4 @@
+import { balancesByTree } from "./pool5-balances";
 import { auctionSlot, freshAuctionSlot, SWAP_UNCERTAIN } from "./swap-review";
 import { deployment, fundingBinding, routeKey, swapDescriptorNonce, type PoolKeys, type Route } from "./pool5-deployment";
 import { OperationRecovery } from "./operation-recovery";
@@ -379,14 +380,20 @@ function renderSendAvailable(): void {
 }
 
 function renderBalances(): void {
+  const spineBalances: string[] = [];
   for (const key of ["wsol", "usdc", "dregg"] as const) {
     const asset = network?.assets[key];
     const owned = asset ? availableNotes(asset) : [];
-    const total = owned.reduce((sum, note) => sum + note.amount, 0n);
+    const {pool5_l1:direct,layerless_spine:spine} = balancesByTree(owned);
+    if (asset && syncState && spine.count) {
+      spineBalances.push(`${formatUnits(spine.amount, asset.decimals)} ${asset.symbol} · ${spine.count} ${spine.count === 1 ? "note" : "notes"}`);
+    }
     addressLink(`mint-${key}`, asset?.mint);
-    setText(`notes-${key}`, asset && syncState ? owned.length.toLocaleString() : "—");
-    setText(`balance-${key}`, asset && syncState ? formatUnits(total, asset.decimals) : "—");
+    setText(`notes-${key}`, asset && syncState ? direct.count.toLocaleString() : "—");
+    setText(`balance-${key}`, asset && syncState ? formatUnits(direct.amount, asset.decimals) : "—");
   }
+  byId("spine-holdings").hidden = !spineBalances.length;
+  setText("spine-amounts", spineBalances.join(" / "));
   renderSendAvailable();
   const sellKey = select("swap-sell-asset").value as AssetKey;
   const asset = network?.assets[sellKey];

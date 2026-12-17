@@ -37,7 +37,7 @@
   <div class="column">
     <section id="panel-wallet" class="panel" aria-labelledby="balances-heading">
       <div class="panel-heading">
-        <h2 id="balances-heading">Shielded balances</h2>
+        <h2 id="balances-heading">Pool5 balances</h2>
         <nav class="transfers" aria-label="Wallet actions">
           <a href="#send" id="tab-send"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M2 10 22 2 14 22l-3-9z" fill="currentColor" fill-opacity=".19"/><path d="M11 13 22 2"/></svg>Send</a>
           <a href="#receive" id="tab-receive"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2v12M7 9l5 5 5-5"/><path d="M3 14v7h18v-7" fill="currentColor" fill-opacity=".17"/></svg>Receive</a>
@@ -77,6 +77,11 @@
           </tr>
         </tbody>
       </table>
+      <div id="spine-holdings" class="panel-row" hidden>
+        <div><strong>Layerless Spine</strong><p id="spine-amounts"></p>
+          <small>These notes use the relay’s Spine ledger. You can send them on the Spine. You cannot withdraw them directly from the Solana pool.</small>
+        </div>
+      </div>
       <div id="balance-lock" class="panel-row">
         <svg class="icon" aria-hidden="true"><use href="#wallet-lock-icon"/></svg>
         Unlock to scan for your notes.

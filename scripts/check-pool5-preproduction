@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Exercise the actual receiver, the application host or the EVM locally.
-# No Devnet option. A prebuilt Rust test executable can replace cargo test.
+# No public Devnet option. The wallet exercises real SBF programs on LiteSVM.
+# Set DREGG_PAIR_AGAVE_RUNNER to the absolute private Agave script to also require finalization.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export DSIG_THREADS=2 RAYON_NUM_THREADS=1 CARGO_BUILD_JOBS=2 LEAN_NUM_THREADS=1

@@ -71,7 +71,7 @@ export async function fixture(server) {
   globalThis.document = {baseURI: server.resolvedUrls.local[0]};
   const vault = await VaultWasm.load({threads:1});
   globalThis.document = previous;
-  const commitments=[], pairs=[], spent=[], memos=[];
+  const commitments=[], pairs=[], spent=[], memos=[], deposits=[];
   const gap = tree([hash("DRGPOI/GAP/v1", word(0), word(2n**64n-1n))],6);
   const status = { ...deployment, assets: {usdc: "03".repeat(32), wsol: "01".repeat(32)},
     current_slot: "850", min_security_tier: "Everyday80", poi_depth: 6, bad_gap_root: gap.root };
@@ -88,13 +88,14 @@ export async function fixture(server) {
   async function deposit(desc,asset,amount) {
     const note = Buffer.concat([Buffer.from("DRGPN5\x01"),bytes(asset),word(amount),desc.ownerRoot,Buffer.alloc(32),randomBytes(24)]);
     const cm = await vault.noteCommitment(note);
+    deposits.push(note);
     const index = commitments.length;
     const env = await vault.call("pool5_seal_discovery_memo", [desc.ek1024,desc.dirId,note,word(index),Buffer.alloc(0),randomBytes(32)],"pz");
     commitments.push(cm);
     memos.push(Buffer.from(env).toString("base64"));
     return {leaf_index:String(index), pool_root:snapshot().pool_root, note_cm:hex(cm),drgdisc2_memo:memos.at(-1)};
   }
-  async function handle(path, body, checkedPair) {
+  async function handle(path, body) {
     if (path === "/v1/inference/status") return {ready:false};
     if (path === "/v1/status" || path === "/v1/sync") return snapshot();
     const tx_signature = "3".repeat(88);
@@ -147,12 +148,7 @@ export async function fixture(server) {
       assert.equal(stmt.pool_root,snapshot().pool_root);
       assert.equal(stmt.pool_scope,status.pool_scope);
       assert.equal(body.poi_mode,"Both");
-      if (checkedPair) {
-        assert.equal(body.association_profile,"SLB1-D6-Both-Qrom148-Uniform-v1");
-        assert.deepEqual(checkedPair.links,[stmt.poi_link_commit0,stmt.poi_link_commit1]);
-        assert.equal(checkedPair.clean,snapshot().clean_assoc_root);
-        assert.equal(checkedPair.gap,snapshot().bad_gap_root);
-      } else for (const index of [0,1]) {
+      for (const index of [0,1]) {
         const poi = body.association_proofs[index];
         assert.equal(poi.statement.poi_link_commit, stmt["poi_link_commit"+index]);
         assert.equal(poi.statement.clean_assoc_root,snapshot().clean_assoc_root);
@@ -170,8 +166,5 @@ export async function fixture(server) {
     }
     throw new Error("Unexpected request " + path);
   }
-  function previewJoinRoot(stmt) {
-    return tree([...commitments,bytes(stmt.cm_out0),bytes(stmt.cm_out1)],12).root;
-  }
-  return {status,handle,previewJoinRoot};
+  return {status,handle,deposits};
 }
