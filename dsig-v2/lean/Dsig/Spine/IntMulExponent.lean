@@ -30,10 +30,10 @@ squarings of the row-weighted sum of a leaf column equal the same sum with every
 that product's base tree, and the squarings fall on the verifier's public weights and on a
 public masked value, never on a hidden one (`masked_twist`).
 
-`HasOrder g M` is a hypothesis here. For the generator the Rust uses it is discharged by
-computation against the factorization of `2^320 - 1`
-(`dsig_slab::intmul::verify_generator_order`, run by the test
-`generator_has_order_2_320_minus_1`); it is not a Lean theorem.
+`HasOrder g M` is a hypothesis here. For the generator the Rust uses (`1 + X Y`) it is the
+theorem `Dsig.Spine.IntMulOrder.generator_hasOrder`, from the factorization of `2^320 - 1`
+with a primality certificate for each factor and the sixteen cofactor powers evaluated by the
+kernel; the Rust test `generator_has_order_2_320_minus_1` repeats the computation.
 
 The error of the reduction itself (root comparison, the trees' layer sum-checks, the column
 batching, the twisted sum-check, the gather onto the word segment) is the sum of the
