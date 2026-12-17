@@ -102,8 +102,9 @@ These are lower bounds for a particular input. They do not estimate
 average rejection under the example's random witness generator or the
 behavior of a concrete hash.
 
-Run [the integer check](../../scripts/check-norm-batch.py) from the root
-with `python3 -B scripts/check-norm-batch.py`. It also reproduces the
+[NormBatchBound.lean](../../dsig-v2/lean/Dsig/Crypto/NormBatchBound.lean)
+evaluates these bounds exactly with `#guard` (from `dsig-v2/lean` run
+`lake env lean Dsig/Crypto/NormBatchBound.lean`). It also reproduces the
 factor-30 counterexample above. The rejection calculation uses no samples.
 
 One projected coordinate equals 4X where X has law Binomial(2240, ½)

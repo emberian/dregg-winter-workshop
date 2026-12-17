@@ -7,13 +7,12 @@
 ## Cheap checks with the current checkout
 
 * The [QSAG inventory](../../qsag/aeneas/qsag-verified/extraction-coverage.json) lists 133 functions with production references. After adding [public release-gate tests](../../qsag/aeneas/qsag-verified/tests/cred_and_hd_guards.rs), 15 lack a linked verified-crate integration test, down from 18. Eleven of those have a caller **file** among the local inputs of the existing funded inference example. This is a candidate list for deeper inspection. Cargo depfiles include modules that never run and the inventory includes lexical matches. Neither count establishes a missing test or an invocation. For example, the in-place release test checks output clearing on failure. Establishing which signing paths reach that API still needs evidence at the threshold signing boundary.
-* At review time, the local `funded_inference.d` listed 1,235 checkout-local paths. The [demo freshness check](../../scripts/check-funded-inference.py#L173) listed 19 of them. Sixty-three other paths were newer than the executable. This does not show that the gate accepted this particular binary or that rebuilding every file is necessary. The probe reconstructs the original allowlist and accepts an alternative `--dep` file. The counts are checkout-specific.
 * The [construction lock](../../scripts/lean_spec_locks.json) originally marked the zero-custodian module pending. Its [crate root](../../hfhss/crates/dark-pouw/src/lib.rs) already declares it. The [lock checker](../../scripts/check_lean_spec_lock.py#L272) would excuse its future disappearance. Require every pending exception to retire when the declaration lands.
-* Substitute tagged terms for ring values in the [packing schedule](../../scripts/check_packing_bsgs.py#L70). Every input should appear exactly once with its original shift. Serial, direct and blocked agree on lengths 1 through 65. Binary originally preserved all seven powers of two and lost terms on the other 58 lengths. The published controls use powers of two.
+* Substitute tagged terms for ring values in the [packing schedule](../../hfhss/lean/Hfhss/PackingSchedule.lean). Every input should appear exactly once with its original shift. Serial, direct and blocked agree on lengths 1 through 65. Binary originally preserved all seven powers of two and lost terms on the other 58 lengths. The published controls use powers of two.
 
 ## Repairs exercised
 
-The binary reduction now carries the unmatched lane. All four schedules pass every width from 1 through 65. The pending exception has been removed. Both funded drivers use [one dependency check](../../scripts/funded_build.py) that reads Cargo's captured local inputs and rejects a changed timestamp or missing dependency. The pilot checks a path with spaces, a newer file and a removed file. A standalone executable without a depfile prints a warning and falls back to a short local list. Neither check establishes content identity.
+The binary reduction now carries the unmatched lane. All four schedules pass every width from 1 through 65. The pending exception has been removed.
 
 ## One automated gate to build
 

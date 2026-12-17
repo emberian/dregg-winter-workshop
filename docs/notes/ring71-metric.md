@@ -12,9 +12,10 @@ It needs no change to the short challenge sampler.
 | 30 signs, 11 doubled signs | 7958 | 7183 | 7058 | 85 |
 | 28 signs, 9 doubled signs | 6660 | 6079 | 5942 | 78 |
 
-Run `python3 scripts/ring71_metric.py` from the repository root. The
-[script](../../scripts/ring71_metric.py) checks the scalar inequalities
-with rationals and constructs integer witnesses for the lower bounds.
+[Ring71Metric.lean](../../dsig-v2/lean/Dsig/Crypto/Ring71Metric.lean)
+checks the scalar inequalities with exact rationals and constructs the
+integer witnesses for the lower bounds (`#guard`; from `dsig-v2/lean` run
+`lake env lean Dsig/Crypto/Ring71Metric.lean`).
 The squared upper bounds may have slack.
 
 ## Which lattice?
@@ -72,7 +73,7 @@ and take the m vertices with largest projection. They are consecutive
 (up to endpoint ties), so the geometric series gives the bound.
 Count all occupied positions once, then the doubled positions again.
 For counts t₁ and t₂ this gives aₖ ≤ (S(t₁+t₂) + S(t₂))² ≤ M.
-The script brackets π between 333/106 and 355/113 and uses alternating
+The Lean check brackets π between 333/106 and 355/113 and uses alternating
 Taylor bounds on increasing sine over [0,1].
 
 Conjugate pairs have equal energy. Parseval bounds the sum over one
@@ -87,7 +88,7 @@ then zeros. It suffices to check
 The triples (M,H,B) are (2163,2627,7183) and (1764,2272,6079).
 For the other direction, alternate signs on consecutive positions,
 double the middle t₂, and form the actual reduction matrix T. Start
-with the row that produces h₇₀ and apply TᵀT once. The script checks
+with the row that produces h₇₀ and apply TᵀT once. The Lean check evaluates
 ‖Tu‖²/‖u‖² for that vector exactly. Both examples exceed the square
 of the preceding integer.
 

@@ -122,7 +122,7 @@ The local notebook at `output/kimi-review-1215/blitz/index.html` includes the or
 | Host | 47 selected tests passed, including restart, staged payouts, occupancy and deferred encodings. Fuel spent 9 now fails a declared ceiling of 8. One sample measured 103,232 payload bytes plus 584 framing bytes. | Direct Rust checks with warm dependencies. Nine unrelated tests needed unavailable tamper helpers and were omitted from that isolated build. |
 | Proof producers | Twenty-two slab cases, 30 lattice and binary-field cases and 40 field and wire cases passed on hbox. Six out-of-range expression rows previously emitted by Lean are now refused. | Scoped host comparisons and Lean controls. No claim of global refinement or deployed SBF parity. |
 
-The [norm experiment](../foundations/norm-batch.md) also changed the decision. For an admissible all-4 witness and ideal independent ternary entries, the [integer checker](../../scripts/check-norm-batch.py) bounds honest rejection above 2⁻¹⁰⁷ at the original threshold and above 2⁻⁸⁴ at the tighter one. A uniform 128-bit completeness claim would be false under those assumptions. This is a statement about the rejection of honest witnesses, separate from soundness.
+The [norm experiment](../foundations/norm-batch.md) also changed the decision. For an admissible all-4 witness and ideal independent ternary entries, the [integer check](../../dsig-v2/lean/Dsig/Crypto/NormBatchBound.lean) bounds honest rejection above 2⁻¹⁰⁷ at the original threshold and above 2⁻⁸⁴ at the tighter one. A uniform 128-bit completeness claim would be false under those assumptions. This is a statement about the rejection of honest witnesses, separate from soundness.
 
 ## Backlog
 
