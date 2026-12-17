@@ -99,7 +99,7 @@ WASM_STEPS=(
   "wasm32-unknown-unknown dreggference/web/wasm/Cargo.toml"
   "wasm32-unknown-unknown dreggference/web/explorer/verify/Cargo.toml"
   "wasm32-unknown-unknown dreggference/web/explorer/notice/Cargo.toml"
-  "wasm32-unknown-unknown consensus/Cargo.toml --example history_web --example finality_web"
+  "wasm32-unknown-unknown consensus/Cargo.toml --features browser-finality --example history_web --example finality_web"
   "wasm32-wasip1-threads dreggference/web/wasm/Cargo.toml"
   "wasm32-wasip1 dreggference/web/buyer-wasm/Cargo.toml"
 )
