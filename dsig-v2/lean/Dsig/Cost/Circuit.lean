@@ -1,5 +1,6 @@
 import Dsig.Compiler.SlabCall
 import Dsig.ConcreteSecurity.HidingRows
+import Dsig.Cost.Timing
 
 /-!
 # What a circuit costs to prove and to check, and the table it lands in
@@ -69,40 +70,76 @@ def Shape.ofCircuit (c : Circuit) : Shape :=
   { words := c.cost.words, rows := c.cost.andRows, terms := flat + blockTerms,
     verifierTerms := flat + blockTemplate, mulRows := c.cost.mulRows }
 
-/-- Unit prices in picoseconds, with the run that calibrated them. -/
+/-- Unit prices in picoseconds, with the runs that calibrated them. The table's opening is not a
+price per stride word: it is `Dsig.Cost.Timing.openPs` of the whole committed table (measured at
+`2^24 .. 2^30` bits), plus `openPerLane` for each lane's claims; a link adds the link prover per
+lane and port and `linkOpenPercent` percent more table opening (its claims on the whole table). -/
 structure Prices where
   commitPerStrideWord : Nat
-  openPerStrideWord : Nat
+  /-- The rate the table's opening is priced at (`Timing.openPs`). -/
+  openRate : Nat
+  openPerLane : Nat
   perRow : Nat
   perTerm : Nat
-  perLink : Nat
+  perLinkLane : Nat
   perLinkPort : Nat
+  linkOpenPercent : Nat
   perMulRow : Nat
   verifierPerTerm : Nat
+  verifierPerLink : Nat
+  verifierPerLinkPort : Nat
   calibration : String
 
-/-- `circuit-ir`'s lane-form measurement and `intmul`'s, 2026-12-17, one persvati Zen 5 core at
-4.0 GHz, SIMD lanes of one template (slope from 4,096 to 65,536 lanes), `dsig-slab` at
-`56392896f` (`panzk-zkvm` tests `checked_lanes.rs`, `word_and_terms.rs`): commitment 0.133 µs
-and opening 0.28 µs per stride word per lane, the stride counting link words; 0.40 µs per
-word-AND row with its terms (0.32 µs a row and about 14 ns a linear term); a link about 0.3 µs
-plus 0.02 µs per linked word port; the verifier 37 ns per linear term it reads; a 64×64
-multiplier row 23 µs in the hiding mode (`intmul`, same core). -/
+/-- Calibration, one persvati Zen 5 core at 4.0 GHz:
+* commitment 0.133 µs per stride word per lane, the stride counting link words (`circuit-ir`,
+  `dsig-slab` `56392896f`; held on escrow at 4,096 lanes: 1,124 / 574 µs a lane measured against
+  1,090 / 545 for the slab and eliminated forms);
+* the table's opening by `Timing.openPs` at rate `1/8`, plus 3 µs a lane: against the measured
+  opening of TransferChecked's eliminated form (stride `2^7`, 4,096 lanes, 102.1 ms; model 97.6),
+  its lane form (stride `2^5`, 65,536 lanes, 508.8 ms; model 537.5) and escrow (`2^30` bits
+  2.86 s, model 2.74; `2^31` bits 4.91 s, model 5.46). The price per stride word that this
+  replaces fell with the stride (0.28 µs at `2^5`, 0.17 at `2^12`, 0.125 at `2^13`) because the
+  table's opening is mostly per data word (`Timing`: 389 cycles a data word);
+* 0.32 µs a word-AND row and 14 ns a linear term (`circuit-ir`; escrow measures 0.87x / 0.79x of
+  these);
+* a link (`circuit-ir`'s bench at fixed stride `2^7`, 4,096 lanes, 0 / 4 / 28 / 83 ports): 3.2 µs a
+  lane of link prover, 0.07 µs a port a lane, and the link's claims add 30% (stride `2^7`) to 51%
+  (escrow, stride `2^13`) to the table's opening, priced at 35%; the verifier 0.6 ms a link plus
+  4.3 µs a port; the link proof 11,640 bytes at any port count;
+* a 64×64 multiplier row 17.2 µs (`intmul`, protocol v3, `dfb9b4c09`);
+* the verifier 37 ns per linear term it reads. -/
 def circuitIr : Prices :=
-  { commitPerStrideWord := 133000, openPerStrideWord := 280000, perRow := 320000,
-    perTerm := 14000, perLink := 300000, perLinkPort := 20000, perMulRow := 23000000,
-    verifierPerTerm := 37000,
-    calibration := "persvati Zen 5 4.0 GHz, one core, dsig-slab 56392896f (circuit-ir, intmul, 2026-12-17)" }
+  { commitPerStrideWord := 133000, openRate := 3, openPerLane := 3000000, perRow := 320000,
+    perTerm := 14000, perLinkLane := 3200000, perLinkPort := 70000, linkOpenPercent := 35,
+    perMulRow := 17200000, verifierPerTerm := 37000, verifierPerLink := 600000000,
+    verifierPerLinkPort := 4300000,
+    calibration := "persvati Zen 5 4.0 GHz, one core: circuit-ir (dsig-slab 56392896f, link bench 2026-12-17), Timing.run20261217, intmul dfb9b4c09" }
 
-/-- The prover's time: per lane, the stride's commitment and opening, the rows, the terms, the
-links and the multiplier rows. -/
+/-- The link proof's bytes, at any port count (`circuit-ir`). -/
+def linkProofBytes : Nat := 11640
+
+/-- The table's `log2` size: the committed bits rounded up to a power of two. -/
+def Shape.tableVars (s : Shape) : Nat := Nat.log2 (stride s.committedBits)
+
+/-- The opening of the whole committed table, without links. -/
+def tableOpenPs (p : Prices) (s : Shape) : Nat :=
+  Timing.openPs s.tableVars p.openRate 0 + s.lanes * p.openPerLane
+
+/-- The prover's time: per lane, the stride's commitment, the rows, the terms and the multiplier
+rows; the table's opening; and, when the lanes are linked, the link prover and the link's share of
+the opening. -/
 def proverPs (p : Prices) (s : Shape) : Nat :=
-  s.lanes * (stride s.laneWords * (p.commitPerStrideWord + p.openPerStrideWord)
-    + s.rows * p.perRow + s.terms * p.perTerm + s.links * p.perLink + s.linkPorts * p.perLinkPort
-    + s.mulRows * p.perMulRow)
+  let opening := tableOpenPs p s
+  s.lanes * (stride s.laneWords * p.commitPerStrideWord + s.rows * p.perRow + s.terms * p.perTerm
+      + s.mulRows * p.perMulRow)
+    + opening
+    + (if s.links = 0 then 0
+       else opening * p.linkOpenPercent / 100
+         + s.lanes * (s.links * p.perLinkLane + s.linkPorts * p.perLinkPort))
 
-/-- The verifier's circuit-side time: the terms it reads. -/
-def verifierPs (p : Prices) (s : Shape) : Nat := s.verifierTerms * p.verifierPerTerm
+/-- The verifier's circuit-side time: the terms it reads and the links' checks. -/
+def verifierPs (p : Prices) (s : Shape) : Nat :=
+  s.verifierTerms * p.verifierPerTerm + s.links * p.verifierPerLink + s.linkPorts * p.verifierPerLinkPort
 
 /-- Words a value of `bits` bits needs alone, and packed `64 / bits` to a word. -/
 def packedWords (values bits : Nat) : Nat :=
@@ -175,20 +212,28 @@ def mulWord (n m : Nat) : MulInstance := ⟨n, m, [(64, 128)], [64]⟩
 -- `intmul`: 20 products of hidden values for 64×64 (`6 + 6 + 7 + 1`).
 #guard (mulWord 10 12).hiddenProducts = 20
 
-/-! ## Against a measured lane
+/-! ## Against measured lanes
 
 `svmexec` (2026-12-17, 293619c36): 65,536 lanes of one lifted sBPF path, 180 words and 131 rows a
-lane, one link of 83 word ports, 151 µs per lane on one core: commitment 32, rows 46, links 11,
-opening 62. `circuit-ir`'s prices, measured on other circuits, predict commitment 34.0, opening
-71.7, rows 41.9 plus the terms (not reported; at 14 ns each, 300 terms would be 4.2) and the link
-2.0: 149.6 µs before the terms. The links' 11 µs is the older link prover's (9 to 11 µs for 83
-ports, against 1.7 µs for 28 ports now). -/
+lane, one link of 83 word ports, 151 µs a lane on one core: commitment 32, rows 46, links 11,
+opening 62 (an older link prover and opening). The prices predict 34.0 commitment, 41.9 rows, 44.6
+opening and 24.7 link: 145.2 µs a lane before the terms (not reported).
+
+`circuit-ir`'s escrow, eliminated form, 4,096 lanes of 3,665 rows and stride `2^12` (no links): the
+commitment 2.32 s and the opening 2.86 s measured; 2.23 s and 2.74 s here (`tableOpenPs`). -/
 
 def svmexecLane : Shape :=
-  { words := 180, rows := 131, terms := 0, verifierTerms := 0, links := 1, linkPorts := 83 }
+  { lanes := 65536, words := 180, rows := 131, terms := 0, verifierTerms := 0, links := 1,
+    linkPorts := 83 }
 
 #guard stride 180 = 256
-#guard proverPs circuitIr svmexecLane = 149608000
+#guard svmexecLane.tableVars = 30
+#guard proverPs circuitIr svmexecLane / svmexecLane.lanes / 100000 = 1452
+
+def escrowElim : Shape := { lanes := 4096, words := 3752, rows := 0, terms := 0, verifierTerms := 0 }
+
+#guard escrowElim.tableVars = 30
+#guard tableOpenPs circuitIr escrowElim / 10 ^ 10 = 273
 
 -- Units: every price is picoseconds. `evmlift`'s block of 33.1M verifier terms reads in 1.22 s at
 -- 37 ns a term (the price once stood at 37 ps, a thousandfold slip `evmlift` found).
