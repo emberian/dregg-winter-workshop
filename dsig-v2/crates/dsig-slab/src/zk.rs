@@ -18,6 +18,7 @@
 //!   `BinPcs` opening under [`UniformPlan::open_bound`] / [`UniformPlan::verify_bound`].
 
 use dsig_binfield::pcs::uniform::{UniformError, UniformPlan};
+use dsig_binfield::pcs_plan::Destination;
 #[cfg(feature = "bilinear-probe")]
 #[path = "bilinear_probe.rs"]
 mod bilinear_probe;
@@ -227,7 +228,7 @@ pub fn resolve_uniform_plan(
     cop_slots: usize,
     target: BinTarget,
 ) -> Result<(UniformPlan, ReservedLayout), ZkSlabError<core::convert::Infallible>> {
-    select_uniform_plan(layout, cop_slots, target, None)
+    select_uniform_plan(layout, cop_slots, target, Destination::Chain, None)
 }
 
 // A custom schedule is local policy on both sides, never read from the proof.
@@ -237,6 +238,7 @@ fn select_uniform_plan(
     layout: &Layout,
     cop_slots: usize,
     target: BinTarget,
+    dest: Destination,
     pinned: Option<pcs::BinPcsParams>,
 ) -> Result<(UniformPlan, ReservedLayout), ZkSlabError<core::convert::Infallible>> {
     let min_bits = layout.committed_vars().max(16);
@@ -266,7 +268,7 @@ fn select_uniform_plan(
     // the hiding table holds no rows for (Qrom148) takes the transparent plan row of the size.
     (min_bits..=40)
         .find_map(|bv| {
-            let mut rows = dsig_binfield::pcs_plan::hiding_plans(bv, target).peekable();
+            let mut rows = dsig_binfield::pcs_plan::hiding_plans(bv, target, dest).peekable();
             if rows.peek().is_none() {
                 return UniformPlan::for_slab_128(bv, target).ok().and_then(place);
             }
@@ -423,7 +425,7 @@ impl UniformBackend {
                 return Err(ZkSlabError::TableSize);
             }
         }
-        let (plan, reserved) = select_uniform_plan(layout, cop_slots, uniform_target(profile), params)?;
+        let (plan, reserved) = select_uniform_plan(layout, cop_slots, uniform_target(profile), Destination::Chain, params)?;
         #[cfg(feature = "row-lab")]
         if let Self::RowLab = self {
             if plan.uniform_rows != 16 || plan.pad_bits != 6 {
