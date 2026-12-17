@@ -1,0 +1,57 @@
+[Python]
+Eligibility masks and demand cases 4096
+Fixed and deferred exit distributions agree in 12964 cases
+N=10, A=4, sold=5: {0: Fraction(1, 42), 1: Fraction(5, 21), 2: Fraction(10, 21), 3: Fraction(5, 21), 4: Fraction(1, 42)}
+(0, 5, 0) mass 3 P 1/4 S 3 Pr[both] 0
+(1, 2, 2) mass 3 P 1/4 S 3 Pr[both] 1/36
+12 adaptive joint payout laws matched. Permanent-key newcomer wins 2/3.
+1 x 6 edges, 16 trees, 720 adaptive laws matched
+6 x 11 edges, 192 trees, 8 adaptive laws matched
+1 x 16 edges, 2240 trees, 1 adaptive laws matched
+unit DAG 101559956668416 rank 40623982667367 taps 4096 wins 1643 splits 53666
+192 trees, 2048 portfolios, extra over child floors Counter({0: 1376, 1: 528, 2: 128, 3: 16})
+K4 triangle | mean 3/2 | floor 0
+K4 star | mean 3/2 | floor 1
+Depth 7 | one child (18662, 18663) | all six 111975 | gain 3
+Circle, revival, atomic bundle, rerouting and false certificate controls passed
+110592 certificates tried, 4944 accepted, all greatest
+n=1 jobs=21 worlds=4 pinned cases=52
+n=2 jobs=37 worlds=16 pinned cases=208
+n=3 jobs=53 worlds=64 pinned cases=832
+n=4 jobs=69 worlds=256 pinned cases=3328
+n=5 jobs=85 worlds=1024 pinned cases=13312
+65536 tables, 162 normalized row sets, all budgets matched direct search
+inner product n=1, alphabet sizes by transfer count [2, 1]
+inner product n=2, alphabet sizes by transfer count [4, 2, 1]
+inner product n=3, alphabet sizes by transfer count [8, 4, 2, 1]
+tetrahedron [4, 2, 2, 1], optional read [4, 2, 1] or one transfer without XOR recombination
+C3 | worst single-target probability in construction 2/3
+C5 | worst single-target probability in construction 3/5
+C7 | worst single-target probability in construction 4/7
+C9 | worst single-target probability in construction 5/9
+C11 | worst single-target probability in construction 6/11
+
+[SciPy]
+LP comparisons | 33 graph classes on 2 to 5 vertices without isolates
+path | fractional chromatic number 2 | single 1/2 | any 3/4
+pentagon | fractional chromatic number 5/2 | single 3/5 | any 4/5
+
+[Lean]
+Lean 4.37.0-rc2 | 17 modules | 90 axiom reports
+Activity | compile_correct compile_attempts_iff
+Hfhss.BonsaiContinuation | adequate_iff factors_iff coarsest observe_iff
+DarkLadder | prefix_optimal owner_prefix tap_conserves tap_out telescope funded_run cannot_exit_again adjacent_exits
+PrefixNet | join sound confluence exists_greatest
+CommonPlan | worst uniform Shared.covered Shared.reveals Shared.no_uniform Shared.mixed_stalls
+BranchRights | safe_iff single_iff all_iff lower upper extract preview_eq fork_law used_once Examples.triangle_bound Examples.path_endpoints
+ChoiceEffects | hoist_seed canSwap_iff Trace.hidden Trace.disclosed Twin.no_fixed_draw
+SlotPrivacy | two one_pin spare fair privacy_cost noise_bound
+OpenMarket | hide_early link_assoc Refines.link_both closed_tests certificate Lots.same_price_responses Lots.distinguishes Persistent.sim_connect Persistent.sim_trace
+DecisionInterface | market_label bounded_label menu_label all_boosts anchored
+JointObservation | adaptive_iff SharedMask.single SharedMask.relative_iff SharedMask.obstruction
+BoundedMenu | box_label
+IndependentCover | separated attainable quota_band reserve_band privacy_floor
+PositionCross | order_independent welfare budget rollover uncrossed no_lp_churn
+ChoiceResource | one_way exact_iff dot_lower dot_upper Wiring.forced
+SwitchChoice | forced classical_bound coordinated uniform_marginal
+PermissionCircuit | keeps falls stable greatest conservation
