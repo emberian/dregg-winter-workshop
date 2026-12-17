@@ -559,6 +559,23 @@ theorem swar60Leq_pack10x6_iff
   · rintro ⟨h0, h1, h2, h3, h4, h5, h6, h7, h8, h9⟩
     exact ⟨⟨h0, h2, h4, h6, h8⟩, ⟨h1, h3, h5, h7, h9⟩⟩
 
+private theorem termVal_mono {x k k' : Nat} (h : k ≤ k') : termVal x k ≤ termVal x k' := by
+  unfold termVal; split <;> split <;> omega
+
+private theorem termVal_zero (k : Nat) : termVal 0 k = k := by
+  unfold termVal; split <;> omega
+
+private theorem max_mono {a b c d : Nat} (h1 : a ≤ b) (h2 : c ≤ d) : max a c ≤ max b d :=
+  Nat.max_le.mpr ⟨Nat.le_trans h1 (Nat.le_max_left _ _), Nat.le_trans h2 (Nat.le_max_right _ _)⟩
+
+/-- At an assignment putting `M` above both constants on one parameter and `0` on the others, a
+well-formed tuple evaluates to its constant or that parameter's term. -/
+private theorem coord_le {M ca cb ka kb ra rb : Nat} (hM : ca < M ∧ cb < M) (hra : ra ≤ ca)
+    (hrb : rb ≤ cb)
+    (h : max ca (max (termVal M ka) ra) ≤ max cb (max (termVal M kb) rb)) : ka ≤ kb := by
+  unfold termVal at h
+  split at h <;> split at h <;> omega
+
 /-- Coordinate-wise `≤` characterization of well-formed `ZTuple` evaluation inequality. -/
 theorem zTuple_eval_le_iff {m : Nat} {a b : ZTuple} (hwa : a.WF m) (hwb : b.WF m) :
     (∀ τ, a.eval τ ≤ b.eval τ) ↔ a.cHat ≤ b.cHat ∧ a.k0 ≤ b.k0 ∧ a.k1 ≤ b.k1 ∧ a.k2 ≤ b.k2 := by
@@ -566,32 +583,30 @@ theorem zTuple_eval_le_iff {m : Nat} {a b : ZTuple} (hwa : a.WF m) (hwb : b.WF m
   obtain ⟨bk0, bk1, bk2, _, _, _⟩ := hwb
   constructor
   · intro hle
-    have eval0 : ∀ t : ZTuple, t.k0 ≤ t.cHat → t.k1 ≤ t.cHat → t.k2 ≤ t.cHat →
-        t.eval (fun _ => 0) = t.cHat := by
-      intro t h0 h1 h2; simp only [ZTuple.eval, termVal]; split <;> split <;> split <;> omega
+    have e0 : ∀ t : ZTuple, t.k0 ≤ t.cHat → t.k1 ≤ t.cHat → t.k2 ≤ t.cHat → t.eval (fun _ => 0) = t.cHat := by
+      intro t h0 h1 h2
+      simp only [ZTuple.eval, termVal_zero]; omega
     have hc : a.cHat ≤ b.cHat := by
       have h0 := hle (fun _ => 0)
-      rw [eval0 a ak0 ak1 ak2, eval0 b bk0 bk1 bk2] at h0; exact h0
-    let M := a.cHat + b.cHat + 1
-    have h_k0 : a.k0 ≤ b.k0 := by
-      have h := hle (fun p => if p = 0 then M else 0)
-      simp only [ZTuple.eval, termVal, ↓reduceIte,
-        show ¬(1 = 0) by decide, show ¬(2 = 0) by decide] at h
-      split at h <;> split at h <;> split at h <;> split at h <;> split at h <;> split at h <;> omega
-    have h_k1 : a.k1 ≤ b.k1 := by
-      have h := hle (fun p => if p = 1 then M else 0)
-      simp only [ZTuple.eval, termVal, ↓reduceIte,
-        show ¬(0 = 1) by decide, show ¬(2 = 1) by decide] at h
-      split at h <;> split at h <;> split at h <;> split at h <;> split at h <;> split at h <;> omega
-    have h_k2 : a.k2 ≤ b.k2 := by
-      have h := hle (fun p => if p = 2 then M else 0)
-      simp only [ZTuple.eval, termVal, ↓reduceIte,
-        show ¬(0 = 2) by decide, show ¬(1 = 2) by decide] at h
-      split at h <;> split at h <;> split at h <;> split at h <;> split at h <;> split at h <;> omega
-    exact ⟨hc, h_k0, h_k1, h_k2⟩
+      rwa [e0 a ak0 ak1 ak2, e0 b bk0 bk1 bk2] at h0
+    have hM : a.cHat < a.cHat + b.cHat + 1 ∧ b.cHat < a.cHat + b.cHat + 1 := by omega
+    refine ⟨hc, ?_, ?_, ?_⟩
+    · have h := hle (fun p => if p = 0 then a.cHat + b.cHat + 1 else 0)
+      simp only [ZTuple.eval, ↓reduceIte, show ¬(1 = 0) by decide, show ¬(2 = 0) by decide,
+        termVal_zero] at h
+      exact coord_le hM (Nat.max_le.mpr ⟨ak1, ak2⟩) (Nat.max_le.mpr ⟨bk1, bk2⟩) h
+    · have h := hle (fun p => if p = 1 then a.cHat + b.cHat + 1 else 0)
+      simp only [ZTuple.eval, ↓reduceIte, show ¬(0 = 1) by decide, show ¬(2 = 1) by decide,
+        termVal_zero] at h
+      refine coord_le hM (Nat.max_le.mpr ⟨ak0, ak2⟩) (Nat.max_le.mpr ⟨bk0, bk2⟩) ?_
+      omega
+    · have h := hle (fun p => if p = 2 then a.cHat + b.cHat + 1 else 0)
+      simp only [ZTuple.eval, ↓reduceIte, show ¬(0 = 2) by decide, show ¬(1 = 2) by decide,
+        termVal_zero] at h
+      refine coord_le hM (Nat.max_le.mpr ⟨ak0, ak1⟩) (Nat.max_le.mpr ⟨bk0, bk1⟩) ?_
+      omega
   · rintro ⟨hc, h0, h1, h2⟩ τ
-    simp only [ZTuple.eval, termVal]
-    split <;> split <;> split <;> split <;> split <;> split <;> omega
+    exact max_mono hc (max_mono (termVal_mono h0) (max_mono (termVal_mono h1) (termVal_mono h2)))
 
 /-- **2-Word 128-Bit SWAR Polymorphic Universe Inequality (`level_leq_iff_swar128Leq`):**
 For all universe levels `l₁, l₂` over `k ≤ 3` parameters (`paramsIn [0, 1, 2]`) with offset `< 64`,
