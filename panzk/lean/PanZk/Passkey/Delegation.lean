@@ -815,17 +815,6 @@ theorem tabVoucherBinding_not_solana_tx (v : TabVoucherBinding) :
 
 /-! ## 5. HKDF-SHA256 PRF Vault / Wrap / KV-Index / Snapshot-Latch Hierarchy (`chan.rs`) -/
 
-/-- Byte-wise XOR of a `64`-byte HMAC key block with `pad`. -/
-def xorBlock64 (k : List UInt8) (pad : UInt8) : List UInt8 :=
-  ((k.take 64) ++ List.replicate (64 - (k.take 64).length) 0).map (· ^^^ pad)
-
-/-- RFC 2104 `HMAC-SHA256`, matching `chan::hmac_sha256` byte-for-byte. -/
-def hmacSha256 (key msg : List UInt8) : List UInt8 :=
-  let k := if 64 < key.length then sha256 key else key
-  let inner := xorBlock64 k 0x36 ++ msg
-  let outer := xorBlock64 k 0x5C ++ sha256 inner
-  sha256 outer
-
 /-- RFC 5869 `HKDF-SHA256` single `32`-byte output block (`L = 32`), matching `chan::hkdf32`. -/
 def hkdf32 (salt ikm info : List UInt8) : List UInt8 :=
   let prk := hmacSha256 salt ikm

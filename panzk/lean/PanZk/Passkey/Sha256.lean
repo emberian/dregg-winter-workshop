@@ -57,6 +57,17 @@ def digestBytes (h : Vector UInt32 8) : List UInt8 :=
 /-- FIPS 180-4 SHA-256. -/
 def sha256 (m : List UInt8) : List UInt8 := digestBytes (sha256Iter shaH0 (sha256Pad m))
 
+/-- Byte-wise XOR of a `64`-byte HMAC key block with `pad`. -/
+def xorBlock64 (k : List UInt8) (pad : UInt8) : List UInt8 :=
+  ((k.take 64) ++ List.replicate (64 - (k.take 64).length) 0).map (· ^^^ pad)
+
+/-- RFC 2104 `HMAC-SHA256`. -/
+def hmacSha256 (key msg : List UInt8) : List UInt8 :=
+  let k := if 64 < key.length then sha256 key else key
+  let inner := xorBlock64 k 0x36 ++ msg
+  let outer := xorBlock64 k 0x5C ++ sha256 inner
+  sha256 outer
+
 /-! ## base64url -/
 
 /-- RFC 4648 Table 2, the URL- and filename-safe alphabet. -/
