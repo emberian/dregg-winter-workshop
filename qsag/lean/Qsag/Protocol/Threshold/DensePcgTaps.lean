@@ -144,18 +144,53 @@ strictly above the middle tap and at or below the largest. -/
 def threeTapWeight (a b c : Nat) : Nat :=
   (min a (min b c) + 1) + (max a (max b c) - (a + b + c - min a (min b c) - max a (max b c)))
 
+/-- The leaf weight of three sorted taps: below the smallest all three thresholds agree, between
+    the middle and the largest only one is set. -/
+private theorem threeTap_sorted (x y z : Nat) (hxy : x ≤ y) (hyz : y ≤ z) : ∀ n : Nat,
+    leafWeight n (fun p => Bool.xor (tapGe x p) (Bool.xor (tapGe y p) (tapGe z p))) =
+      min n (x + 1) + (min n (z + 1) - min n (y + 1))
+  | 0 => by unfold leafWeight; omega
+  | n + 1 => by
+    unfold leafWeight; rw [threeTap_sorted x y z hxy hyz n]
+    simp only [tapGe]
+    by_cases h1 : n ≤ x <;> by_cases h2 : n ≤ y <;> by_cases h3 : n ≤ z <;>
+      simp only [h1, h2, h3, decide_true, decide_false, Bool.xor_true, Bool.xor_false,
+        Bool.not_true, Bool.not_false, Bool.false_eq_true, ite_true, ite_false] <;> omega
+
 private theorem threeTap_prefix (a b c : Nat) : ∀ n : Nat,
     leafWeight n (tapFn [a, b, c]) =
       min n (min a (min b c) + 1) +
         (min n (max a (max b c) + 1) -
-          min n (a + b + c - min a (min b c) - max a (max b c) + 1))
-  | 0 => by unfold leafWeight; omega
-  | n + 1 => by
-    unfold leafWeight; rw [threeTap_prefix a b c n]
-    simp only [tapFn, tapGe, Bool.xor_false]
-    by_cases h1 : n ≤ a <;> by_cases h2 : n ≤ b <;> by_cases h3 : n ≤ c <;>
-      simp only [h1, h2, h3, decide_true, decide_false, Bool.xor_true, Bool.xor_false,
-        Bool.not_true, Bool.not_false, Bool.false_eq_true, ite_true, ite_false] <;> omega
+          min n (a + b + c - min a (min b c) - max a (max b c) + 1)) := by
+  intro n
+  have key : ∀ x y z, x ≤ y → y ≤ z →
+      (∀ p, tapFn [a, b, c] p = Bool.xor (tapGe x p) (Bool.xor (tapGe y p) (tapGe z p))) →
+      min a (min b c) = x → max a (max b c) = z → a + b + c - x - z = y →
+      leafWeight n (tapFn [a, b, c]) =
+        min n (min a (min b c) + 1) +
+          (min n (max a (max b c) + 1) -
+            min n (a + b + c - min a (min b c) - max a (max b c) + 1)) := by
+    intro x y z hxy hyz hf hx hz hy
+    rw [show tapFn [a, b, c] = _ from funext hf, threeTap_sorted x y z hxy hyz n, hx, hz, hy]
+  have perm : ∀ p, tapFn [a, b, c] p = Bool.xor (tapGe a p) (Bool.xor (tapGe b p) (tapGe c p)) ∧
+      tapFn [a, b, c] p = Bool.xor (tapGe a p) (Bool.xor (tapGe c p) (tapGe b p)) ∧
+      tapFn [a, b, c] p = Bool.xor (tapGe b p) (Bool.xor (tapGe a p) (tapGe c p)) ∧
+      tapFn [a, b, c] p = Bool.xor (tapGe b p) (Bool.xor (tapGe c p) (tapGe a p)) ∧
+      tapFn [a, b, c] p = Bool.xor (tapGe c p) (Bool.xor (tapGe a p) (tapGe b p)) ∧
+      tapFn [a, b, c] p = Bool.xor (tapGe c p) (Bool.xor (tapGe b p) (tapGe a p)) := by
+    intro p
+    simp only [tapFn, Bool.xor_false]
+    cases tapGe a p <;> cases tapGe b p <;> cases tapGe c p <;> decide
+  by_cases hab : a ≤ b <;> by_cases hbc : b ≤ c <;> by_cases hac : a ≤ c
+  · exact key a b c hab hbc (fun p => (perm p).1) (by omega) (by omega) (by omega)
+  · omega
+  · exact key a c b hac (by omega) (fun p => (perm p).2.1) (by omega) (by omega) (by omega)
+  · exact key c a b (by omega) hab (fun p => (perm p).2.2.2.2.1) (by omega) (by omega) (by omega)
+  · exact key b a c (by omega) hac (fun p => (perm p).2.2.1) (by omega) (by omega) (by omega)
+  · exact key b c a hbc (by omega) (fun p => (perm p).2.2.2.1) (by omega) (by omega) (by omega)
+  · omega
+  · exact key c b a (by omega) (by omega) (fun p => (perm p).2.2.2.2.2) (by omega) (by omega)
+      (by omega)
 
 theorem threeTap_weight (N a b c : Nat) (ha : a < N) (hb : b < N) (hc : c < N) :
     leafWeight N (tapFn [a, b, c]) = threeTapWeight a b c := by
@@ -572,13 +607,45 @@ theorem kernelPowSum_pow2 (k m : Nat) :
         (((2 ^ k : Nat) : Int) - 2 * ((d + 1 : Nat) : Int)) ^ m) := by
   rw [kernelPowSum_closed, dcSum_zero_eq]
 
+private theorem int_neg_pow (x : Int) : ∀ m : Nat, (-x) ^ m = (-1) ^ m * x ^ m
+  | 0 => by rw [Int.pow_zero, Int.pow_zero, Int.pow_zero, Int.mul_one]
+  | m + 1 => by
+    rw [Int.pow_succ, int_neg_pow x m, Int.pow_succ (-1), Int.pow_succ x]
+    simp only [Int.mul_neg, Int.neg_mul, Int.mul_one, Int.mul_assoc]
+
+/-- At `N = M + M` the distance sum splits at `M`: distances below `M` give nonnegative bases,
+    those from `M` on give negated ones, so both halves are sums of natural numbers. -/
+theorem kernelPowSum_even (M m : Nat) :
+    kernelPowSum (2 * M) m = ((2 * M : Nat) : Int) * ((2 * M : Nat) : Int) ^ m +
+      2 * (sumRange M (fun d => (((M + M - 1 - d) * (2 * (M - 1 - d)) ^ m : Nat) : Int)) +
+        (-1) ^ m * sumRange M (fun s => (((M - 1 - s) * (2 * (s + 1)) ^ m : Nat) : Int))) := by
+  rw [kernelPowSum_closed]
+  congr 2
+  rw [show 2 * M = M + M by omega, sumRange_append]
+  congr 1
+  · apply sumRange_congr; intro d hd
+    have h1 : ((M + M : Nat) : Int) - 1 - (d : Int) = ((M + M - 1 - d : Nat) : Int) := by omega
+    have h2 : ((M + M : Nat) : Int) - 2 * ((d + 1 : Nat) : Int) =
+        ((2 * (M - 1 - d) : Nat) : Int) := by omega
+    rw [h1, h2, ← Int.natCast_pow, ← Int.natCast_mul]
+  · rw [← sumRange_mul_left]; apply sumRange_congr; intro s hs
+    have h1 : ((M + M : Nat) : Int) - 1 - ((M + s : Nat) : Int) = ((M - 1 - s : Nat) : Int) := by
+      omega
+    have h2 : ((M + M : Nat) : Int) - 2 * ((M + s + 1 : Nat) : Int) =
+        -((2 * (s + 1) : Nat) : Int) := by omega
+    rw [h1, h2, int_neg_pow, ← Int.natCast_pow, Int.mul_left_comm, ← Int.natCast_mul]
+
 private theorem kernelPowSum_depth15_three_aux :
     kernelPowSum (2 ^ 15) 3 = 7555786419503928442880 := by
-  rw [kernelPowSum_pow2]; decide +kernel
+  rw [show (2 : Nat) ^ 15 = 2 * 2 ^ 14 from rfl, kernelPowSum_even, ← dcSum_zero_eq,
+    ← dcSum_zero_eq]
+  decide +kernel
 
 private theorem kernelPowSum_depth15_six_aux :
     kernelPowSum (2 ^ 15) 6 = 189889716159439485911132785856217088 := by
-  rw [kernelPowSum_pow2]; decide +kernel
+  rw [show (2 : Nat) ^ 15 = 2 * 2 ^ 14 from rfl, kernelPowSum_even, ← dcSum_zero_eq,
+    ← dcSum_zero_eq]
+  decide +kernel
 
 theorem kernelPowSum_depth15_three : kernelPowSum 32768 3 = 7555786419503928442880 :=
   kernelPowSum_depth15_three_aux
@@ -589,7 +656,9 @@ theorem kernelPowSum_depth15_six :
 
 private theorem kernelPowSum_depth15_eleven_aux :
     kernelPowSum (2 ^ 15) 11 = 3862832024233242616915361001962515669347244877348926914560 := by
-  rw [kernelPowSum_pow2]; decide +kernel
+  rw [show (2 : Nat) ^ 15 = 2 * 2 ^ 14 from rfl, kernelPowSum_even, ← dcSum_zero_eq,
+    ← dcSum_zero_eq]
+  decide +kernel
 
 theorem kernelPowSum_depth15_eleven :
     kernelPowSum 32768 11 = 3862832024233242616915361001962515669347244877348926914560 :=
@@ -669,7 +738,9 @@ private theorem int_pow_le_pow_left {a b : Int} (ha : 0 ≤ a) (hab : a ≤ b) :
 
 private theorem kernelPowSum_depth15_four_aux :
     kernelPowSum (2 ^ 15) 4 = 247588009394304727216291840 := by
-  rw [kernelPowSum_pow2]; decide +kernel
+  rw [show (2 : Nat) ^ 15 = 2 * 2 ^ 14 from rfl, kernelPowSum_even, ← dcSum_zero_eq,
+    ← dcSum_zero_eq]
+  decide +kernel
 
 theorem kernelPowSum_depth15_four : kernelPowSum 32768 4 = 247588009394304727216291840 :=
   kernelPowSum_depth15_four_aux
@@ -730,15 +801,21 @@ theorem witness_single_row_markov : ∃ k : Nat, k ≤ 960 := ⟨60, by decide�
 
 private theorem kernelPowSum_depth14_three_aux :
     kernelPowSum (2 ^ 14) 3 = 236118330007544266752 := by
-  rw [kernelPowSum_pow2]; decide +kernel
+  rw [show (2 : Nat) ^ 14 = 2 * 2 ^ 13 from rfl, kernelPowSum_even, ← dcSum_zero_eq,
+    ← dcSum_zero_eq]
+  decide +kernel
 
 private theorem kernelPowSum_depth14_four_aux :
     kernelPowSum (2 ^ 14) 4 = 3868562718843605266464768 := by
-  rw [kernelPowSum_pow2]; decide +kernel
+  rw [show (2 : Nat) ^ 14 = 2 * 2 ^ 13 from rfl, kernelPowSum_even, ← dcSum_zero_eq,
+    ← dcSum_zero_eq]
+  decide +kernel
 
 private theorem kernelPowSum_depth14_six_aux :
     kernelPowSum (2 ^ 14) 6 = 741756732762029982447477945532416 := by
-  rw [kernelPowSum_pow2]; decide +kernel
+  rw [show (2 : Nat) ^ 14 = 2 * 2 ^ 13 from rfl, kernelPowSum_even, ← dcSum_zero_eq,
+    ← dcSum_zero_eq]
+  decide +kernel
 
 theorem kernelPowSum_depth14_three : kernelPowSum 16384 3 = 236118330007544266752 :=
   kernelPowSum_depth14_three_aux
@@ -752,7 +829,9 @@ theorem kernelPowSum_depth14_six :
 
 private theorem kernelPowSum_depth14_eleven_aux :
     kernelPowSum (2 ^ 14) 11 = 471537180841046409580040361609385453432744360638676992 := by
-  rw [kernelPowSum_pow2]; decide +kernel
+  rw [show (2 : Nat) ^ 14 = 2 * 2 ^ 13 from rfl, kernelPowSum_even, ← dcSum_zero_eq,
+    ← dcSum_zero_eq]
+  decide +kernel
 
 theorem kernelPowSum_depth14_eleven :
     kernelPowSum 16384 11 = 471537180841046409580040361609385453432744360638676992 :=
@@ -959,9 +1038,24 @@ of the 32-byte session id. -/
     (sender receiver depth row : Nat) : List (Nat × Nat × Nat) :=
   (List.range 64).map (fun tree => lpnRowTaps session sender receiver tree depth row)
 
+/-- When a row's three taps fall in one 68-tap block, each tree's row needs one permutation:
+    the three taps read the same permuted state. -/
+private theorem lpnMatrixRow_shared (s : UInt64 × UInt64 × UInt64 × UInt64)
+    (sender receiver depth row : Nat)
+    (h1 : (3 * row + 1) / 68 = 3 * row / 68) (h2 : (3 * row + 2) / 68 = 3 * row / 68) :
+    lpnMatrixRow s sender receiver depth row = (List.range 64).map (fun tree =>
+      let out := keccakF1600 (lpnTapBlockState s sender receiver tree depth (3 * row / 68))
+      (((kstateLane out ((3 * row % 68) / 4)).toNat / 2 ^ (16 * (3 * row % 4))) % 65536 % 2 ^ depth,
+       ((kstateLane out (((3 * row + 1) % 68) / 4)).toNat / 2 ^ (16 * ((3 * row + 1) % 4))) %
+         65536 % 2 ^ depth,
+       ((kstateLane out (((3 * row + 2) % 68) / 4)).toNat / 2 ^ (16 * ((3 * row + 2) % 4))) %
+         65536 % 2 ^ depth)) := by
+  simp only [lpnMatrixRow, lpnRowTaps, lpnTap, h1, h2]
+
 /-- The tap list of `prodRow0_bias_bracket` is row 0 of the generator for the audit session. -/
 theorem prodRow0Taps_eq_generator : lpnMatrixRow auditSession 0 1 15 0 = prodRow0Taps := by
-  simp only [lpnMatrixRow, lpnRowTaps, lpnTap, lpnTapBlockState, auditSession, zeroKState_eq, keccakF1600_eq, keccakRoundConstants_eq]
+  rw [lpnMatrixRow_shared _ _ _ _ _ (by decide) (by decide)]
+  simp -zeta only [keccakF1600_eq_N, lpnTapBlockState, auditSession, zeroKState_eq]
   decide +kernel
 
 /-- Row 0 of the generated matrix: the exact regular-noise signed count of its one-row test has
@@ -995,7 +1089,8 @@ def prodRow543Taps : List (Nat × Nat × Nat) := [
   (5716, 24250, 2709), (4497, 11050, 31832), (23568, 22531, 29332), (12298, 22371, 20043)]
 
 theorem prodRow543Taps_eq_generator : lpnMatrixRow auditSession 0 1 15 543 = prodRow543Taps := by
-  simp only [lpnMatrixRow, lpnRowTaps, lpnTap, lpnTapBlockState, auditSession, zeroKState_eq, keccakF1600_eq, keccakRoundConstants_eq]
+  rw [lpnMatrixRow_shared _ _ _ _ _ (by decide) (by decide)]
+  simp -zeta only [keccakF1600_eq_N, lpnTapBlockState, auditSession, zeroKState_eq]
   decide +kernel
 
 private theorem prodRow543_below : tapsBelow 32768 prodRow543Taps = true := by decide +kernel
