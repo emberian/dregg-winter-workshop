@@ -69,16 +69,25 @@ fn solve(circuit: &LoadedSlabCircuit, index: &[usize], values: &[u64]) -> Vec<u6
     vals.resize(all.len(), 0);
     // The schedule is over flat rows; the circuits carry uniform row blocks (the terms'
     // accumulation, the bank's vector links), expanded here.
+    let t = Instant::now();
     let solver = CompiledWordWitness::compile(&circuit.word_system().unrolled(), &all).unwrap();
+    let mut laps = vec![t.elapsed().as_secs_f64() * 1e3];
     let mut witness = solver.eval_1_vec(&vals);
     witness.truncate(circuit.num_words());
+    laps.push(t.elapsed().as_secs_f64() * 1e3);
     for _ in 0..2 {
         circuit.fill_arx(&mut witness);
+        laps.push(t.elapsed().as_secs_f64() * 1e3);
         for (k, &i) in arx.iter().enumerate() {
             vals[index.len() + k] = witness[i];
         }
         witness = solver.eval_1_vec(&vals);
         witness.truncate(circuit.num_words());
+        laps.push(t.elapsed().as_secs_f64() * 1e3);
+    }
+    if std::env::var("DSIG_SLAB_TRACE").is_ok() {
+        let d: Vec<String> = laps.windows(2).map(|w| format!("{:.0}", w[1] - w[0])).collect();
+        eprintln!("[solve] compile {:.0} ms, then row pass, compressions, row pass, compressions, row pass: {d:?} ms", laps[0]);
     }
     witness
 }
