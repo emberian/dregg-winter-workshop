@@ -25,6 +25,11 @@ change to the worker’s external payment and the returning holder's read.
   Bushel evidence including its 303-byte independent head. Public deployment
   pins, transaction selection and access to the canonical bank are additional.
   The original custody, operator and buyer directories were gone.
+  After Market changed the parked-reply representation in `bc45b3002`,
+  both node charge tests and the full query-48 path passed again using
+  a buyer, checker and Bushel companion rebuilt together at `12c259185`.
+  The second archive plus head occupied 102,822 bytes. These are observed
+  sizes for individual orders, not a fixed wire size.
 * The [commands](conditional-projection.md#reproduce) run on a reserved
   workshop GPU. All 53 lease tests passed across the ordinary, local chain,
   private capture and GPU invocations. The [FAEST handoff](faest-applications.md)
