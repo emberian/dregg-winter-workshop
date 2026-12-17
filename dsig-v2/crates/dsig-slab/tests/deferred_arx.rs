@@ -3,7 +3,8 @@
 //! with their arx blocks deferred into one table proved once (`dsig_slab::deferred`, Lean
 //! `Dsig.Compiler.SlabCallDefer.sat_of_calls`). A fresh receiver accepts; a changed link value,
 //! table entry or port word is not accepted; the table holds exactly the blocks' capacities; the
-//! proof's bytes decode to the proof, and a truncated or extended byte string does not decode.
+//! proof's bytes decode to the proof, and a truncated or extended byte string does not decode. A
+//! step with a packed (`arx2`) block is refused.
 
 use dsig_binfield::{BinExt, BinTarget};
 use dsig_field::rng::XofRng;
@@ -252,4 +253,22 @@ fn deferred_arx_changed_port_word_is_not_accepted() {
     if let Ok((proof, _)) = proved {
         assert!(b.verify(&proof).is_err());
     }
+}
+
+/// An `arx2` block (two values a port word, `descriptors/sha256_one_block_packed.slcl`) is proved
+/// inline: the deferred link is stated for `arx` ports, so the prover refuses the step (the
+/// receiver refuses it at the same check).
+#[test]
+fn deferred_arx_takes_no_packed_block() {
+    let c = LoadedSlabCircuit::from_slcl_bytes(include_bytes!("../descriptors/sha256_one_block_packed.slcl")).unwrap();
+    let pack = |v: &[u64]| -> Vec<u64> { v.chunks(2).map(|p| p[0] | (p[1] << 32)).collect() };
+    let mut w = vec![0u64; c.num_words()];
+    w[..4].copy_from_slice(&pack(&IV));
+    w[4..12].copy_from_slice(&pack(&ABC));
+    c.fill_arx(&mut w);
+    let pub_io = pack(&DIGEST);
+    assert_eq!(w[12..16], pub_io);
+    let refused = |e: &DeferredError| matches!(e, DeferredError::Step(0, _));
+    let proved = prove_deferred_block(&[(&c, &pub_io, &w)], CONTEXT, TARGET, &mut XofRng::from_seed([5; 32]));
+    assert!(proved.is_err_and(|e| refused(&e)));
 }
