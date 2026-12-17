@@ -1,0 +1,423 @@
+//! Read/write memory over sparse keys on the words where its publishers hold them
+//! ([`MemTable`]): one multiset channel ([`ChannelCo`]) over the accesses' tokens, and per access
+//! two checker words that the publishers' own rows bound (`src < time`).
+//!
+//! Lean leads: `Dsig.Piop.MemCheck` states consistent memory (`Valid`: for every key, its
+//! accesses in increasing time each read what the previous one wrote, the first its initial
+//! value, and the final entries hold the last writes) and proves it from two checks
+//! (`valid_of_checks`), and their completeness (`complete`, whose `srcOf`/`lastOf` are
+//! [`MemTable::fill`]). `Dsig.Compiler.SlabMemory` puts it on words: `MemLayout` (the groups
+//! below), the multiset call (`MemLayout.call`, this channel), the order rows
+//! (`ltRows src gap time`, which the publisher's circuit includes for each access), and
+//! `MemLayout.holds_of_sat`.
+//!
+//! **Groups.** Every record sits in a lane: a segment of `rows` lanes of `2^word_vars` words, a
+//! record at fixed word offsets in each lane (`(lane << word_vars) + offset`), so a template with
+//! several accesses per instance is several groups on one segment. An initial entry is
+//! `(en, key, val)`, an access `(en, key, time, rd, wr, src, gap)`, a final entry
+//! `(en, key, val, time)`; `en` is bit 0 of its word, `key` is `kw` words, values are `vw` words,
+//! times are words. A read-only access names its read words as its written words.
+//!
+//! **Tokens** (`MemLayout.emitPorts`, `recvPorts`): emitted are every initial entry's
+//! `key ++ val` (its time is the absent zero word) and every access's `key ++ wr ++ [time]`;
+//! received are every access's `key ++ rd ++ [src]` and every final entry's
+//! `key ++ val ++ [time]`. Disabled rows are factor one in the grand product.
+//!
+//! **Checker words.** [`MemTable::fill`] writes `src` (the time of the latest earlier enabled
+//! access of the key, `0` for none), `gap = time - 1 - src`, and each final entry's `time` (the
+//! time of its key's last access, `0` for none). Access times must be odd (`2 * position + 1`);
+//! a disabled access gets `src = 0`, `gap = time - 1`, so the publisher's rows hold for it too.
+//! [`MemTable::check`] says, without a proof, whether the published words are consistent memory
+//! and which read is not.
+
+use std::collections::HashMap;
+
+use crate::channel::{ChannelCo, ChannelError, ChannelPort};
+use crate::layout::{Layout, SegId};
+
+/// Errors of [`MemTable`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MemTableError {
+    /// A group's key or value word count is not the table's, its row count is not a power of
+    /// two, or a final group has no time word.
+    Shape,
+    /// An access time is even (times are `2 * position + 1`).
+    EvenTime { group: usize, row: usize },
+    /// Two enabled accesses of one key at one time.
+    SameTime { group: usize, row: usize },
+    /// An enabled read is not the value the key holds at its time (`check`).
+    Read { group: usize, row: usize },
+    /// A final entry is not the last value of its key (`check`).
+    Final { group: usize, row: usize },
+    /// An enabled access of a key the initial entries lack (`check`).
+    NoInitial { group: usize, row: usize },
+    /// Two enabled initial entries of one key (`check`).
+    InitialTwice { group: usize, row: usize },
+    Channel(ChannelError),
+}
+
+/// A segment of `rows` lanes of `2^word_vars` words each.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Lanes {
+    pub seg: SegId,
+    pub rows: usize,
+    pub word_vars: usize,
+}
+
+impl Lanes {
+    /// Table index of word `j` of lane `r`.
+    pub fn word(&self, layout: &Layout, r: usize, j: usize) -> usize {
+        layout.word_range(self.seg).start + (r << self.word_vars) + j
+    }
+}
+
+/// Initial or final entries: `(en, key, val)` and, for a final entry, its `time` word.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EntryGroup {
+    pub lanes: Lanes,
+    pub en: usize,
+    pub key: Vec<usize>,
+    pub val: Vec<usize>,
+    pub time: Option<usize>,
+}
+
+/// Accesses: the publisher's `(en, key, time, rd, wr)` and the checker's `(src, gap)`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AccessGroup {
+    pub lanes: Lanes,
+    pub en: usize,
+    pub key: Vec<usize>,
+    pub time: usize,
+    pub rd: Vec<usize>,
+    pub wr: Vec<usize>,
+    pub src: usize,
+    pub gap: usize,
+}
+
+/// A read/write memory of `kw`-word keys and `vw`-word values (Lean `MemLayout`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MemTable {
+    pub kw: usize,
+    pub vw: usize,
+    pub init: Vec<EntryGroup>,
+    pub acc: Vec<AccessGroup>,
+    pub fin: Vec<EntryGroup>,
+}
+
+/// Where an enabled access sits: `(group, row)`.
+type Loc = (usize, usize);
+
+impl MemTable {
+    /// A table of the given groups; checks the widths (Lean `MemLayout.WF`).
+    pub fn new(
+        kw: usize,
+        vw: usize,
+        init: Vec<EntryGroup>,
+        acc: Vec<AccessGroup>,
+        fin: Vec<EntryGroup>,
+    ) -> Result<Self, MemTableError> {
+        let rows_ok = |l: &Lanes| l.rows == 0 || l.rows.is_power_of_two();
+        let entries_ok = |g: &EntryGroup| g.key.len() == kw && g.val.len() == vw && rows_ok(&g.lanes);
+        let ok = init.iter().all(|g| entries_ok(g) && g.time.is_none())
+            && fin.iter().all(|g| entries_ok(g) && g.time.is_some())
+            && acc.iter().all(|g| g.key.len() == kw && g.rd.len() == vw && g.wr.len() == vw && rows_ok(&g.lanes));
+        if !ok {
+            return Err(MemTableError::Shape);
+        }
+        Ok(Self { kw, vw, init, acc, fin })
+    }
+
+    /// The multiset channel (Lean `MemLayout.call`): emit ports `init` then `acc`, receive ports
+    /// `acc` then `fin`, in group order.
+    pub fn channel(&self) -> Result<ChannelCo, MemTableError> {
+        let port = |l: &Lanes, en: usize, words: Vec<usize>| {
+            ChannelPort::from_word_layout(l.seg, l.rows, l.word_vars, en, 0, &words).map_err(MemTableError::Channel)
+        };
+        let cat = |parts: &[&[usize]]| parts.concat();
+        let mut emit = Vec::new();
+        for g in &self.init {
+            emit.push(port(&g.lanes, g.en, cat(&[&g.key, &g.val]))?);
+        }
+        for g in &self.acc {
+            emit.push(port(&g.lanes, g.en, cat(&[&g.key, &g.wr, &[g.time]]))?);
+        }
+        let mut recv = Vec::new();
+        for g in &self.acc {
+            recv.push(port(&g.lanes, g.en, cat(&[&g.key, &g.rd, &[g.src]]))?);
+        }
+        for g in &self.fin {
+            let time = g.time.ok_or(MemTableError::Shape)?;
+            recv.push(port(&g.lanes, g.en, cat(&[&g.key, &g.val, &[time]]))?);
+        }
+        ChannelCo::new(emit, recv).map_err(MemTableError::Channel)
+    }
+
+    fn read(layout: &Layout, words: &[u64], l: &Lanes, r: usize, idx: &[usize]) -> Vec<u64> {
+        idx.iter().map(|&j| words[l.word(layout, r, j)]).collect()
+    }
+
+    /// Every enabled access by key, in increasing time; refuses an even time and two accesses of
+    /// one key at one time.
+    fn accesses_by_key(&self, layout: &Layout, words: &[u64]) -> Result<HashMap<Vec<u64>, Vec<(u64, Loc)>>, MemTableError> {
+        let mut by_key: HashMap<Vec<u64>, Vec<(u64, Loc)>> = HashMap::new();
+        for (g, grp) in self.acc.iter().enumerate() {
+            let l = &grp.lanes;
+            for r in 0..l.rows {
+                let time = words[l.word(layout, r, grp.time)];
+                if time & 1 == 0 {
+                    return Err(MemTableError::EvenTime { group: g, row: r });
+                }
+                if words[l.word(layout, r, grp.en)] & 1 == 1 {
+                    by_key.entry(Self::read(layout, words, l, r, &grp.key)).or_default().push((time, (g, r)));
+                }
+            }
+        }
+        for list in by_key.values_mut() {
+            list.sort_unstable();
+            if let Some(w) = list.windows(2).find(|w| w[0].0 == w[1].0) {
+                let (group, row) = w[1].1;
+                return Err(MemTableError::SameTime { group, row });
+            }
+        }
+        Ok(by_key)
+    }
+
+    /// Write the checker words (Lean `MemCheck.srcOf`, `lastOf`): each access's `src` and `gap`,
+    /// each final entry's `time`. Satisfies the channel exactly when the published words are
+    /// consistent memory ([`Self::check`]), and the order rows always.
+    pub fn fill(&self, layout: &Layout, words: &mut [u64]) -> Result<(), MemTableError> {
+        let by_key = self.accesses_by_key(layout, words)?;
+        for grp in &self.acc {
+            let l = &grp.lanes;
+            for r in 0..l.rows {
+                let time = words[l.word(layout, r, grp.time)];
+                words[l.word(layout, r, grp.src)] = 0;
+                words[l.word(layout, r, grp.gap)] = time - 1;
+            }
+        }
+        for list in by_key.values() {
+            let mut prev = 0u64;
+            for &(time, (g, r)) in list {
+                let grp = &self.acc[g];
+                words[grp.lanes.word(layout, r, grp.src)] = prev;
+                words[grp.lanes.word(layout, r, grp.gap)] = time - 1 - prev;
+                prev = time;
+            }
+        }
+        for grp in &self.fin {
+            let l = &grp.lanes;
+            let t = grp.time.ok_or(MemTableError::Shape)?;
+            for r in 0..l.rows {
+                let key = Self::read(layout, words, l, r, &grp.key);
+                let last = by_key.get(&key).and_then(|v| v.last()).map_or(0, |&(time, _)| time);
+                words[l.word(layout, r, t)] = last;
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether the published words are consistent memory (Lean `MemCheck.Valid` with distinct
+    /// initial keys and distinct final keys): no proof, the first read or final entry that is
+    /// not, for a witness generator to report.
+    pub fn check(&self, layout: &Layout, words: &[u64]) -> Result<(), MemTableError> {
+        let mut initial: HashMap<Vec<u64>, Vec<u64>> = HashMap::new();
+        for (g, grp) in self.init.iter().enumerate() {
+            let l = &grp.lanes;
+            for r in 0..l.rows {
+                if words[l.word(layout, r, grp.en)] & 1 == 1 {
+                    let key = Self::read(layout, words, l, r, &grp.key);
+                    if initial.insert(key, Self::read(layout, words, l, r, &grp.val)).is_some() {
+                        return Err(MemTableError::InitialTwice { group: g, row: r });
+                    }
+                }
+            }
+        }
+        let by_key = self.accesses_by_key(layout, words)?;
+        let mut last: HashMap<&Vec<u64>, Vec<u64>> = HashMap::new();
+        for (key, list) in &by_key {
+            let Some(mut cur) = initial.get(key).cloned() else {
+                let (group, row) = list[0].1;
+                return Err(MemTableError::NoInitial { group, row });
+            };
+            for &(_, (g, r)) in list {
+                let grp = &self.acc[g];
+                if Self::read(layout, words, &grp.lanes, r, &grp.rd) != cur {
+                    return Err(MemTableError::Read { group: g, row: r });
+                }
+                cur = Self::read(layout, words, &grp.lanes, r, &grp.wr);
+            }
+            last.insert(key, cur);
+        }
+        for (g, grp) in self.fin.iter().enumerate() {
+            let l = &grp.lanes;
+            for r in 0..l.rows {
+                if words[l.word(layout, r, grp.en)] & 1 == 1 {
+                    let key = Self::read(layout, words, l, r, &grp.key);
+                    let want = last.get(&key).or_else(|| initial.get(&key));
+                    if want != Some(&Self::read(layout, words, l, r, &grp.val)) {
+                        return Err(MemTableError::Final { group: g, row: r });
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::slab::{Bits, CoProver, CoVerifier, SlabProver, SlabVerifier};
+    use dsig_binfield::{BinTarget, BinTranscript};
+    use dsig_field::rng::XofRng;
+
+    /// A sparse memory of `keys` two-word keys and three-word values, `accesses` accesses in
+    /// lanes of 16 words (`en, key0, key1, time, rd0..2, wr0..2, src, gap`), every key initial and
+    /// final in lanes of 8 words (`en, key0, key1, val0..2, time`).
+    struct Fixture {
+        layout: Layout,
+        table: MemTable,
+        words: Vec<u64>,
+    }
+
+    fn fixture(log_keys: usize, log_acc: usize, seed: u64) -> Fixture {
+        let (nk, na) = (1usize << log_keys, 1usize << log_acc);
+        let layout = Layout::new(&[("init", 6 + 3 + log_keys), ("acc", 6 + 4 + log_acc), ("fin", 6 + 3 + log_keys)]).unwrap();
+        let lanes = |name: &str, rows: usize, word_vars: usize| Lanes { seg: layout.id(name).unwrap(), rows, word_vars };
+        let entry = |l: Lanes, time: Option<usize>| EntryGroup { lanes: l, en: 0, key: vec![1, 2], val: vec![3, 4, 5], time };
+        let acc = AccessGroup {
+            lanes: lanes("acc", na, 4),
+            en: 0,
+            key: vec![1, 2],
+            time: 3,
+            rd: vec![4, 5, 6],
+            wr: vec![7, 8, 9],
+            src: 10,
+            gap: 11,
+        };
+        let table = MemTable::new(
+            2,
+            3,
+            vec![entry(lanes("init", nk, 3), None)],
+            vec![acc.clone()],
+            vec![entry(lanes("fin", nk, 3), Some(6))],
+        )
+        .unwrap();
+        let mut rng = XofRng::from_seed([seed as u8; 32]);
+        let key_of = |i: usize| [0x9E37_79B9_7F4A_7C15u64.wrapping_mul(i as u64 + 1), seed ^ (i as u64)];
+        let mut mem: Vec<[u64; 3]> = (0..nk).map(|_| [rng.next_u64(), rng.next_u64(), rng.next_u64()]).collect();
+        let mut words = vec![0u64; layout.words()];
+        let init = &table.init[0].lanes;
+        for (i, v) in mem.iter().enumerate() {
+            let row = [1, key_of(i)[0], key_of(i)[1], v[0], v[1], v[2]];
+            for (j, x) in row.into_iter().enumerate() {
+                words[init.word(&layout, i, j)] = x;
+            }
+        }
+        // Access `a` is at position `a / 2` (two accesses per operation, distinct keys), time
+        // `2 * position + 1`; every fourth is disabled; every third writes.
+        let al = &acc.lanes;
+        let mut prev_k = usize::MAX;
+        for a in 0..na {
+            let k = (rng.next_u64() as usize) % nk;
+            let k = if a % 2 == 1 && k == prev_k { (k + 1) % nk } else { k };
+            prev_k = k;
+            let time = 2 * (a / 2) as u64 + 1;
+            let en = a % 4 != 3;
+            let rd = if en { mem[k] } else { [rng.next_u64(); 3] };
+            let wr = if en && a % 3 == 0 { [rng.next_u64(), rng.next_u64(), rng.next_u64()] } else { rd };
+            if en {
+                mem[k] = wr;
+            }
+            let row = [en as u64, key_of(k)[0], key_of(k)[1], time, rd[0], rd[1], rd[2], wr[0], wr[1], wr[2]];
+            for (j, x) in row.into_iter().enumerate() {
+                words[al.word(&layout, a, j)] = x;
+            }
+        }
+        let fin = &table.fin[0].lanes;
+        for (i, v) in mem.iter().enumerate() {
+            let row = [1, key_of(i)[0], key_of(i)[1], v[0], v[1], v[2]];
+            for (j, x) in row.into_iter().enumerate() {
+                words[fin.word(&layout, i, j)] = x;
+            }
+        }
+        table.fill(&layout, &mut words).unwrap();
+        Fixture { layout, table, words }
+    }
+
+    /// The channel's own proof and its claims (no commitment).
+    fn prove_channel(f: &Fixture) -> Result<(), ChannelError> {
+        let co = f.table.channel().unwrap();
+        let bits = Bits { layout: &f.layout, words: &f.words };
+        let mut t = BinTranscript::new(b"mem-table-test");
+        let (proof, claims) = co.prove(&bits, &mut XofRng::from_seed([7; 32]), &mut t)?;
+        let mut tv = BinTranscript::new(b"mem-table-test");
+        assert_eq!(claims, co.verify(&f.layout, &proof, &mut tv)?);
+        Ok(())
+    }
+
+    /// Committed, proved, opened and verified: the channel's claims hold of the committed words.
+    fn roundtrip(f: &Fixture) {
+        let co = f.table.channel().unwrap();
+        let mut t = BinTranscript::new(b"mem-table-roundtrip");
+        let mut sp = SlabProver::commit(f.layout.clone(), f.words.clone(), BinTarget::Classical128, b"mem", &mut t).unwrap();
+        let proof = sp.run(&co, &mut XofRng::from_seed([8; 32]), &mut t).unwrap();
+        let opening = sp.open(&mut t).unwrap();
+        let mut tv = BinTranscript::new(b"mem-table-roundtrip");
+        let mut sv = SlabVerifier::new(f.layout.clone(), &opening.commitment, BinTarget::Classical128, b"mem", &mut tv).unwrap();
+        sv.run(&co, &proof, &mut tv).unwrap();
+        sv.finish(&opening, &mut tv).unwrap();
+    }
+
+    #[test]
+    fn consistent_memory_fills_checker_words_and_proves() {
+        let f = fixture(6, 9, 3);
+        f.table.check(&f.layout, &f.words).unwrap();
+        let acc = &f.table.acc[0];
+        for r in 0..acc.lanes.rows {
+            let w = |j| f.words[acc.lanes.word(&f.layout, r, j)];
+            assert_eq!(w(acc.time) & 1, 1);
+            assert_eq!(w(acc.src) + w(acc.gap) + 1, w(acc.time), "src < time with gap = time - 1 - src");
+        }
+        roundtrip(&f);
+    }
+
+    #[test]
+    fn a_read_of_an_older_value_unbalances_the_channel() {
+        let mut f = fixture(6, 9, 5);
+        // The first enabled read of a key written before it: make it read what was there before.
+        let acc = f.table.acc[0].clone();
+        let r = (0..acc.lanes.rows)
+            .find(|&r| {
+                let w = |j| f.words[acc.lanes.word(&f.layout, r, j)];
+                w(acc.en) & 1 == 1 && w(acc.src) != 0
+            })
+            .unwrap();
+        let rd0 = acc.lanes.word(&f.layout, r, acc.rd[0]);
+        f.words[rd0] ^= 1;
+        assert!(matches!(f.table.check(&f.layout, &f.words), Err(MemTableError::Read { .. })));
+        f.table.fill(&f.layout, &mut f.words).unwrap();
+        assert_eq!(prove_channel(&f), Err(ChannelError::ProductMismatch));
+    }
+
+    #[test]
+    fn two_accesses_of_one_key_at_one_time_are_refused() {
+        let mut f = fixture(4, 6, 9);
+        let acc = f.table.acc[0].clone();
+        let w = |words: &Vec<u64>, r: usize, j: usize| words[acc.lanes.word(&f.layout, r, j)];
+        let (a, b) = (0, 1);
+        for j in [acc.en, acc.key[0], acc.key[1], acc.time] {
+            let v = w(&f.words, a, j);
+            f.words[acc.lanes.word(&f.layout, b, j)] = v;
+        }
+        assert!(matches!(f.table.fill(&f.layout, &mut f.words), Err(MemTableError::SameTime { .. })));
+    }
+
+    #[test]
+    fn mem_table_runs_in_the_hiding_mode() {
+        use crate::hidden::harness::{self, Variant};
+        let f = fixture(5, 7, 11);
+        let co = f.table.channel().unwrap();
+        harness::run(&f.layout, &f.words, &co, Variant::default()).expect("hiding roundtrip");
+    }
+}
