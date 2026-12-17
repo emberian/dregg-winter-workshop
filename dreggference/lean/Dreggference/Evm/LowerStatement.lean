@@ -7,9 +7,10 @@ import Dreggference.Evm.LowerPath
 `path_statement`: if a witness satisfies the circuit `lowerPath P` of a path of a lifted tree
 with public words `pubIo`, then for every environment whose atoms are the published atom
 words and whose storage holds the published read words at the published keys, the tree's run
-from any frame state either halts exceptionally or finishes, and when it finishes it returns
-the path's data and leaves the storage equal to the entry storage with the published write
-words written at the published write keys, in order.
+from any frame state either halts exceptionally or ends as the path's leaf does (returns or
+reverts, `Tree.leaf`) with the leaf's data, in a state whose storage is the entry storage with
+the published write words written at the published write keys, in order. For a path that
+reverts, that state is the frame's state at the `REVERT`, which settlement discards.
 
 Public words are read four at a time, least significant limb first (`pubNat`).
 
@@ -93,35 +94,6 @@ theorem mkLoads_get {pub : List WWord} : ∀ {ks vs : Nat} {ls : List Expr} {k :
     · obtain ⟨j, hj, hk, hv⟩ := mkLoads_get h
       exact ⟨j + 1, hj, by rw [hk]; congr 1; omega, by rw [hv]; congr 1; omega⟩
 
-/-- A branch-free tree that returns data either halts exceptionally or finishes. -/
-theorem linear_run_cases (env : Env) : ∀ (t : Tree), t.noBranch = true → t.retData.isSome = true →
-    ∀ e, t.run env e = .halted ∨ ∃ out e', t.run env e = .finished out e'
-  | .charge n k, hb, hr, e => by
-    simp only [Tree.run]
-    split
-    · exact linear_run_cases env k hb hr _
-    · exact Or.inl rfl
-  | .sload key k, hb, hr, e => by
-    simp only [Tree.run]
-    split
-    · exact linear_run_cases env k hb hr _
-    · exact Or.inl rfl
-  | .sstore key v k, hb, hr, e => by
-    simp only [Tree.run]
-    split
-    · exact linear_run_cases env k hb hr _
-    · exact Or.inl rfl
-  | .log ts d k, hb, hr, e => by
-    simp only [Tree.run]
-    split
-    · exact Or.inl rfl
-    · exact linear_run_cases env k hb hr _
-  | .ret d n, _, _, e => Or.inr ⟨_, _, rfl⟩
-  | .branch _ _ _, hb, _, _ => by cases hb
-  | .revert _ _, _, hr, _ => by cases hr
-  | .stop, _, hr, _ => by cases hr
-  | .invalid, _, hr, _ => by cases hr
-
 /-- Writes given by published words: pairs of (key, value) at consecutive public words. -/
 def pubWrites (vs : List (BitVec 64)) (off : Nat) : Nat → List (U256 × U256)
   | 0 => []
@@ -156,20 +128,22 @@ theorem flatMap_pair_length : ∀ ws : List (Expr × Expr),
       List.length_nil]
     omega
 
-/-- **An accepted path circuit pins the run.** -/
+/-- **An accepted path circuit pins the run.** `hw`, `hcs`, `houts`, `hleaf` and `hok` are facts
+about the lifted tree and the path's spec, which an instance proves by kernel evaluation
+(`Weth9Prove`); `hsat` is the proof's verification; `hatoms` and `hreads` are what the verifier
+checks of the published words against the call and against the pre-state storage openings. -/
 theorem path_statement {t : Tree} {ds : List Bool} {cs : List (Expr × Bool)} {t' : Tree}
     (hw : t.walk ds = some (cs, t')) (P : PathSpec) (hcs : P.conds = cs)
     (rd : List Expr) (houts : P.outs = (t'.writes.flatMap fun (k, v) => [k, v]) ++ rd)
-    (hret : t'.retData.isSome = true) (hok : P.Ok = true)
+    {o : Ending} {d : Data} {n : Nat} (hleaf : t'.leaf = some (o, d, n)) (hok : P.Ok = true)
     {pubIo : List (BitVec 64)} {w : Nat → BitVec 64}
     (hsat : (SlabM.build (lowerPath P)).Sat pubIo w) (env : Env)
     (hatoms : ∀ j e, P.plan.base[j]? = some e → pubNat pubIo j = (e.eval env).toNat)
     (hreads : ∀ j, j < P.nl →
       (env.store (Nat.toU256 (pubNat pubIo (P.nb + j)))).toNat = pubNat pubIo (P.nb + P.nl + j))
     (e : Frame.State) (hst : storeOf env.ctx e = env.store) :
-    t.run env e = .halted ∨ ∃ out e', t.run env e = .finished out e' ∧
-      storeOf env.ctx e' = applyPairs (pubWrites pubIo (P.nb + 2 * P.nl) t'.writes.length) env.store ∧
-      out = ((t'.retData).map fun (d, n) => (d.bytes env).take n).getD [] := by
+    t.run env e = .halted ∨ ∃ e', t.run env e = o.res ((d.bytes env).take n) e' ∧
+      storeOf env.ctx e' = applyPairs (pubWrites pubIo (P.nb + 2 * P.nl) t'.writes.length) env.store := by
   obtain ⟨hpub, hP⟩ := SlabM.run_sound (lowerPath_sound w P hok) hsat
   generalize hpubDef : ((lowerPath P).run SlabSt.empty).1 = pub at hpub hP
   have hvals : pubIo = pub.words.map (·.val w) := hpub
@@ -192,12 +166,10 @@ theorem path_statement {t : Tree} {ds : List Bool} {cs : List (Expr × Bool)} {t
   have hrun : ∀ e0, t.run env e0 = t'.run env e0 :=
     walk_run env t ds cs t' hw (hcs ▸ hc.conds)
   rw [hrun]
-  rcases linear_run_cases env t' (walk_noBranch t ds cs t' hw) hret e with h | ⟨out, e', h⟩
+  rcases run_linear env t' hleaf e with h | ⟨e', h, hs⟩
   · exact Or.inl h
   · right
-    refine ⟨out, e', h, ?_⟩
-    obtain ⟨hs, ho⟩ := finished_linear env t' (walk_noBranch t ds cs t' hw) e out e' h
-    refine ⟨?_, ho⟩
+    refine ⟨e', h, ?_⟩
     rw [hs, hst]
     apply applyWrites_pub
     intro j hj ex hex

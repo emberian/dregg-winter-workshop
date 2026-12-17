@@ -3,11 +3,30 @@ import Dreggference.Evm.Weth9Relation
 import Dreggference.Evm.LowerStatement
 
 /-!
-# The circuit of WETH9's successful `transfer`
+# The circuits of WETH9's `transfer`, `approve` and `transferFrom` paths
 
-`transferSpec` is the path of `transferRel` that passes both checks (no value sent; balance at
-least the amount): its conditions, its atoms, its two entry reads, its two writes and its
-return word, planned by `Expr.plan`. `transferCircuit` is that path built by `lowerPath`.
+`specOf` plans one path of a lifted relation: its conditions, its atoms, its entry reads, its
+writes and its leaf's data words, planned by `Expr.plan`; `lowerPath` builds it.
+
+* `transferCircuit` is the path of `transferRel` that passes both checks (no value sent;
+  balance at least the amount). `transfer_proved`: an accepted proof pins the deployed bytes'
+  run to returning `1` with the two balance writes.
+* `valueRevertCircuit` is the path on which a call sends value. It is the same circuit for
+  `transfer`, `approve` and `transferFrom` (`valueRevertSpec_transfer` and its two siblings).
+  `transferValueRevert_proved`, `approveValueRevert_proved`, `transferFromValueRevert_proved`:
+  an accepted proof pins the run to reverting with no data and no storage change.
+* `transferBalanceRevertCircuit`, `transferFromBalanceRevertCircuit`: no value sent, and the
+  sender's balance is below the amount. `transferFromAllowanceRevertCircuit`: no value, the
+  balance suffices, the sender is not the caller, and the caller's allowance is neither the
+  maximum word nor at least the amount. Each `*_proved` pins the run to reverting with no data
+  and no storage change.
+
+`transferFromRel` has one more reverting path, `[true, true, true, false, false]`: it takes
+`eq(src, caller)` both ways, so no call takes it and it has no circuit.
+
+A reverted frame's state is the one at its `REVERT`; Jaune's settlement keeps only the output,
+gas and trail of a reverted frame, so the caller continues from the world it had before the
+call. For these paths that state also holds the entry storage, because they write nothing.
 -/
 
 namespace Dreggference.Evm.Weth9
@@ -15,28 +34,41 @@ open Jaune Dreggference.Evm.Sym
 open Dsig.Compiler.SlabCircuit Dsig.Compiler.SlabDsl
 set_option autoImplicit false
 
-/-- The outputs of a branch-free path: each write's key and value, then the returned words. -/
+/-- The outputs of a branch-free path: each write's key and value, then the leaf's data words. -/
 def outsOf (t : Tree) : List Expr :=
-  (t.writes.flatMap fun (k, v) => [k, v]) ++ ((t.retData.map (·.1.toList)).getD [])
+  (t.writes.flatMap fun (k, v) => [k, v]) ++ ((t.leaf.map (·.2.1.toList)).getD [])
 
 def specOf (cs : List (Expr × Bool)) (t : Tree) : PathSpec :=
   let outs := outsOf t
   { plan := (cs.map Prod.fst ++ outs).foldl (fun p e => e.plan p) {}, conds := cs, outs := outs }
 
+/-- The path of `t` along the branch directions `ds`. -/
+def pathOf (t : Tree) (ds : List Bool) : List (Expr × Bool) × Tree := (t.walk ds).getD ([], .invalid)
+
+def specAt (t : Tree) (ds : List Bool) : PathSpec := specOf (pathOf t ds).1 (pathOf t ds).2
+
+theorem walk_pathOf {t : Tree} {ds : List Bool} (h : (t.walk ds).isSome = true) :
+    t.walk ds = some (pathOf t ds) := by
+  unfold pathOf
+  obtain ⟨p, hp⟩ := Option.isSome_iff_exists.mp h
+  rw [hp]; rfl
+
+deriving instance DecidableEq for Plan
+deriving instance DecidableEq for PathSpec
+
+/-! ## The successful transfer -/
+
 /-- The branch directions of the successful transfer. -/
 def transferDirs : List Bool := [true, true]
 
-def transferPath : List (Expr × Bool) × Tree := (transferRel.walk transferDirs).getD ([], .invalid)
+def transferPath : List (Expr × Bool) × Tree := pathOf transferRel transferDirs
 
-def transferSpec : PathSpec := specOf transferPath.1 transferPath.2
+def transferSpec : PathSpec := specAt transferRel transferDirs
 
 set_option maxRecDepth 100000 in
 theorem transferPath_some : (transferRel.walk transferDirs).isSome = true := by decide +kernel
 
-theorem transfer_walk : transferRel.walk transferDirs = some transferPath := by
-  unfold transferPath
-  obtain ⟨p, hp⟩ := Option.isSome_iff_exists.mp transferPath_some
-  rw [hp]; rfl
+theorem transfer_walk : transferRel.walk transferDirs = some transferPath := walk_pathOf transferPath_some
 
 set_option maxRecDepth 100000 in
 theorem transferSpec_ok : transferSpec.Ok = true := by decide +kernel
@@ -50,16 +82,9 @@ theorem transferSpec_base : transferSpec.plan.base = [.env .callvalue, .env .cal
 set_option maxRecDepth 100000 in
 theorem transferSpec_shape : transferSpec.plan.loads.length = 2 ∧ transferSpec.conds = transferPath.1 ∧
     transferSpec.outs = (transferPath.2.writes.flatMap fun (k, v) => [k, v]) ++ [.lit 1] ∧
-    transferPath.2.retData.isSome = true ∧ transferPath.2.writes.length = 2 ∧
-    transferPath.2.retData = some (.cons (.lit 1) .nil, 32) := by
+    transferPath.2.writes.length = 2 ∧
+    transferPath.2.leaf = some (.ret, .cons (.lit 1) .nil, 32) := by
   decide +kernel
-
-theorem retBytes (env : Env) :
-    ((transferPath.2.retData).map fun (d, n) => (d.bytes env).take n).getD [] =
-      (Nat.toU256 1).toBytes := by
-  have h : transferPath.2.retData = some (.cons (.lit 1) .nil, 32) := by decide +kernel
-  rw [h]
-  rfl
 
 set_option maxRecDepth 100000 in
 /-- **A proof of WETH9's transfer circuit pins the deployed contract's run.** If a witness
@@ -69,7 +94,13 @@ whose call value, caller and call data words are the published words 0-3 and who
 storage holds published words 6 and 7 at published keys 4 and 5, Jaune's run of the frame
 either halts exceptionally (gas, static call) or returns the word `1` and leaves the token's
 storage equal to its entry storage with published word 9 written at key 8 and then word 11 at
-key 10. -/
+key 10.
+
+`hsat` is the proof's verification. `hcode`, `hargs`, `hcd`, `hs` and `hm` say the frame is a
+call of the deployed code with this selector, at its first instruction. `hvalue`, `hcaller`,
+`hwad` and `hto` are the verifier's comparison of the published words with the transaction;
+`hreadA` and `hreadB` are its storage openings at the published keys under the pre-state
+storage root. -/
 theorem transfer_proved {pubIo : List (BitVec 64)} {w : Nat → BitVec 64}
     (hsat : transferCircuit.Sat pubIo w)
     (ctx : CallContext) (hcode : ctx.code = code) (args : Bytes) (hargs : args.length = 64)
@@ -88,19 +119,17 @@ theorem transfer_proved {pubIo : List (BitVec 64)} {w : Nat → BitVec 64}
            (Nat.toU256 (pubNat pubIo 10), Nat.toU256 (pubNat pubIo 11))] (storeOf ctx s) := by
   have hw := transfer_walk
   have hsh := transferSpec_shape
-  have hrb := retBytes
-  generalize transferPath = p at hw hsh hrb
+  generalize transferPath = p at hw hsh
   obtain ⟨cs, t'⟩ := p
-  obtain ⟨hnl, hcs, houts, hret, hwl, _⟩ := hsh
+  obtain ⟨hnl, hcs, houts, hwl, hleaf⟩ := hsh
   unfold transferCircuit at hsat
   rw [transfer_rel ctx hcode args hargs hcd s hs hm]
-  have := path_statement hw transferSpec hcs [.lit 1] houts hret transferSpec_ok hsat
+  have := path_statement hw transferSpec hcs [.lit 1] houts hleaf transferSpec_ok hsat
     ⟨ctx, storeOf ctx s⟩ ?_ ?_ (strip s) rfl
-  · rcases this with h | ⟨out, e', h, hst, hout⟩
+  · rcases this with h | ⟨e', h, hst⟩
     · exact Or.inl h
     · right
-      refine ⟨e', ?_, ?_⟩
-      · rw [h, hout, hrb]
+      refine ⟨e', h, ?_⟩
       · rw [hst, hwl]
         have hnb : transferSpec.nb = 4 := by unfold PathSpec.nb; rw [transferSpec_base]; rfl
         have hnl' : transferSpec.nl = 2 := hnl
@@ -123,5 +152,313 @@ theorem transfer_proved {pubIo : List (BitVec 64)} {w : Nat → BitVec 64}
     | 1, _ => exact hreadB
 
 #assert_std_axioms transfer_proved
+
+/-! ## Reverting paths -/
+
+/-- **An accepted circuit of a reverting path pins the frame's run to a revert.** For a path of
+`t` along `ds` that writes nothing and reverts with no data, and a frame whose run is `t`'s run
+(`hrel`), a witness satisfying the path's circuit gives: the run halts exceptionally or reverts
+with no data, in a state holding the entry storage.
+
+`hw`, `hwr`, `hleaf`, `hok` and `hP` are facts about the lifted tree that an instance proves by
+kernel evaluation; `hrel` is the lifting theorem of the entry point (`transfer_rel`, ...);
+`hsat` is the proof's verification; `hatoms` and `hreads` are the verifier's comparison of the
+published words with the transaction and its storage openings under the pre-state root. -/
+theorem revert_run {t : Tree} {ds : List Bool} {P : PathSpec} (hw : (t.walk ds).isSome = true)
+    (hwr : (pathOf t ds).2.writes = []) (hleaf : (pathOf t ds).2.leaf = some (.revert, .nil, 0))
+    (hP : specAt t ds = P) (hok : P.Ok = true)
+    {pubIo : List (BitVec 64)} {w : Nat → BitVec 64} (hsat : (SlabM.build (lowerPath P)).Sat pubIo w)
+    (ctx : CallContext) (s : Frame.State)
+    (hrel : Res.of (Frame.run ⟨0, ctx, s⟩) = t.run ⟨ctx, storeOf ctx s⟩ (strip s))
+    (hatoms : ∀ j e, P.plan.base[j]? = some e →
+      pubNat pubIo j = (e.eval ⟨ctx, storeOf ctx s⟩).toNat)
+    (hreads : ∀ j, j < P.nl →
+      (storeOf ctx s (Nat.toU256 (pubNat pubIo (P.nb + j)))).toNat = pubNat pubIo (P.nb + P.nl + j)) :
+    Res.of (Frame.run ⟨0, ctx, s⟩) = .halted ∨
+      ∃ e', Res.of (Frame.run ⟨0, ctx, s⟩) = .reverted [] e' ∧ storeOf ctx e' = storeOf ctx s := by
+  subst hP
+  have houts : (specAt t ds).outs = ((pathOf t ds).2.writes.flatMap fun (k, v) => [k, v]) ++ [] := by
+    show outsOf _ = _
+    unfold outsOf
+    rw [hleaf]
+    rfl
+  rw [hrel]
+  rcases path_statement (cs := (pathOf t ds).1) (t' := (pathOf t ds).2) (walk_pathOf hw)
+    (specAt t ds) rfl [] houts hleaf hok hsat ⟨ctx, storeOf ctx s⟩ hatoms hreads (strip s) rfl
+    with h | ⟨e', h, hst⟩
+  · exact Or.inl h
+  · rw [hwr] at hst
+    exact Or.inr ⟨e', h, hst⟩
+
+#assert_std_axioms revert_run
+
+/-- The path on which a call sends value: `iszero(callvalue)` is zero, then a revert. -/
+def valueRevertSpec : PathSpec :=
+  { plan := { base := [.env .callvalue] }, conds := [(.op1 .iszero (.env .callvalue), false)],
+    outs := [] }
+
+def valueRevertCircuit : SlabCircuit := SlabM.build (lowerPath valueRevertSpec)
+
+set_option maxRecDepth 100000 in
+theorem valueRevertSpec_ok : valueRevertSpec.Ok = true := by decide +kernel
+
+set_option maxRecDepth 100000 in
+theorem valueRevertSpec_transfer : (transferRel.walk [false]).isSome = true ∧
+    (pathOf transferRel [false]).2.writes = [] ∧
+    (pathOf transferRel [false]).2.leaf = some (.revert, .nil, 0) ∧
+    specAt transferRel [false] = valueRevertSpec := by
+  decide +kernel
+
+set_option maxRecDepth 100000 in
+theorem valueRevertSpec_approve : (approveRel.walk [false]).isSome = true ∧
+    (pathOf approveRel [false]).2.writes = [] ∧
+    (pathOf approveRel [false]).2.leaf = some (.revert, .nil, 0) ∧
+    specAt approveRel [false] = valueRevertSpec := by
+  decide +kernel
+
+set_option maxRecDepth 100000 in
+theorem valueRevertSpec_transferFrom : (transferFromRel.walk [false]).isSome = true ∧
+    (pathOf transferFromRel [false]).2.writes = [] ∧
+    (pathOf transferFromRel [false]).2.leaf = some (.revert, .nil, 0) ∧
+    specAt transferFromRel [false] = valueRevertSpec := by
+  decide +kernel
+
+theorem valueRevert_atoms {pubIo : List (BitVec 64)} (env : Env)
+    (hvalue : pubNat pubIo 0 = env.ctx.value.toNat) :
+    ∀ j e, valueRevertSpec.plan.base[j]? = some e → pubNat pubIo j = (e.eval env).toNat
+  | 0, _, he => by cases he; exact hvalue
+
+theorem valueRevert_reads {pubIo : List (BitVec 64)} (st : U256 → U256) :
+    ∀ j, j < valueRevertSpec.nl →
+      (st (Nat.toU256 (pubNat pubIo (valueRevertSpec.nb + j)))).toNat =
+        pubNat pubIo (valueRevertSpec.nb + valueRevertSpec.nl + j) :=
+  fun _ hj => absurd hj (Nat.not_lt_zero _)
+
+/-- **A proof of the value circuit pins WETH9's `transfer` to a revert.** If a witness satisfies
+`valueRevertCircuit` with public words `pubIo`, then for every call context running the
+deployed WETH9 bytes on `transfer` call data and every frame state at its first instruction
+whose call value is published word 0, Jaune's run of the frame halts exceptionally or reverts
+with no data, in a state whose token storage is its entry storage. `hsat` is the proof's
+verification; `hcode`, `hargs`, `hcd`, `hs`, `hm` say the frame is this call at its first
+instruction; `hvalue` is the verifier's comparison with the transaction's value. -/
+theorem transferValueRevert_proved {pubIo : List (BitVec 64)} {w : Nat → BitVec 64}
+    (hsat : valueRevertCircuit.Sat pubIo w)
+    (ctx : CallContext) (hcode : ctx.code = code) (args : Bytes) (hargs : args.length = 64)
+    (hcd : ctx.calldata = [0xa9, 0x05, 0x9c, 0xbb] ++ args)
+    (s : Frame.State) (hs : s.machine.stack = []) (hm : s.machine.memory = .empty)
+    (hvalue : pubNat pubIo 0 = ctx.value.toNat) :
+    Res.of (Frame.run ⟨0, ctx, s⟩) = .halted ∨
+      ∃ e', Res.of (Frame.run ⟨0, ctx, s⟩) = .reverted [] e' ∧ storeOf ctx e' = storeOf ctx s :=
+  have h := valueRevertSpec_transfer
+  revert_run h.1 h.2.1 h.2.2.1 h.2.2.2 valueRevertSpec_ok hsat ctx s
+    (transfer_rel ctx hcode args hargs hcd s hs hm) (valueRevert_atoms _ hvalue) (valueRevert_reads _)
+
+#assert_std_axioms transferValueRevert_proved
+
+/-- **A proof of the value circuit pins WETH9's `approve` to a revert**, as
+`transferValueRevert_proved` does for `transfer`. -/
+theorem approveValueRevert_proved {pubIo : List (BitVec 64)} {w : Nat → BitVec 64}
+    (hsat : valueRevertCircuit.Sat pubIo w)
+    (ctx : CallContext) (hcode : ctx.code = code) (args : Bytes) (hargs : args.length = 64)
+    (hcd : ctx.calldata = [0x09, 0x5e, 0xa7, 0xb3] ++ args)
+    (s : Frame.State) (hs : s.machine.stack = []) (hm : s.machine.memory = .empty)
+    (hvalue : pubNat pubIo 0 = ctx.value.toNat) :
+    Res.of (Frame.run ⟨0, ctx, s⟩) = .halted ∨
+      ∃ e', Res.of (Frame.run ⟨0, ctx, s⟩) = .reverted [] e' ∧ storeOf ctx e' = storeOf ctx s :=
+  have h := valueRevertSpec_approve
+  revert_run h.1 h.2.1 h.2.2.1 h.2.2.2 valueRevertSpec_ok hsat ctx s
+    (approve_rel ctx hcode args hargs hcd s hs hm) (valueRevert_atoms _ hvalue) (valueRevert_reads _)
+
+#assert_std_axioms approveValueRevert_proved
+
+/-- **A proof of the value circuit pins WETH9's `transferFrom` to a revert**, as
+`transferValueRevert_proved` does for `transfer`, on 96 argument bytes. -/
+theorem transferFromValueRevert_proved {pubIo : List (BitVec 64)} {w : Nat → BitVec 64}
+    (hsat : valueRevertCircuit.Sat pubIo w)
+    (ctx : CallContext) (hcode : ctx.code = code) (args : Bytes) (hargs : args.length = 96)
+    (hcd : ctx.calldata = [0x23, 0xb8, 0x72, 0xdd] ++ args)
+    (s : Frame.State) (hs : s.machine.stack = []) (hm : s.machine.memory = .empty)
+    (hvalue : pubNat pubIo 0 = ctx.value.toNat) :
+    Res.of (Frame.run ⟨0, ctx, s⟩) = .halted ∨
+      ∃ e', Res.of (Frame.run ⟨0, ctx, s⟩) = .reverted [] e' ∧ storeOf ctx e' = storeOf ctx s :=
+  have h := valueRevertSpec_transferFrom
+  revert_run h.1 h.2.1 h.2.2.1 h.2.2.2 valueRevertSpec_ok hsat ctx s
+    (transferFrom_rel ctx hcode args hargs hcd s hs hm) (valueRevert_atoms _ hvalue)
+    (valueRevert_reads _)
+
+#assert_std_axioms transferFromValueRevert_proved
+
+/-! ### `transfer` with too small a balance -/
+
+/-- No value sent, then the sender's balance is below the amount. -/
+def transferBalanceDirs : List Bool := [true, false]
+
+def transferBalanceRevertSpec : PathSpec := specAt transferRel transferBalanceDirs
+
+def transferBalanceRevertCircuit : SlabCircuit := SlabM.build (lowerPath transferBalanceRevertSpec)
+
+set_option maxRecDepth 100000 in
+theorem transferBalanceRevert_shape : (transferRel.walk transferBalanceDirs).isSome = true ∧
+    (pathOf transferRel transferBalanceDirs).2.writes = [] ∧
+    (pathOf transferRel transferBalanceDirs).2.leaf = some (.revert, .nil, 0) ∧
+    transferBalanceRevertSpec.Ok = true ∧
+    transferBalanceRevertSpec.plan.base = [.env .callvalue, .env .caller, .arg 36] ∧
+    transferBalanceRevertSpec.nb = 3 ∧ transferBalanceRevertSpec.nl = 1 := by
+  decide +kernel
+
+/-- **A proof of the balance circuit pins WETH9's `transfer` to a revert.** If a witness
+satisfies `transferBalanceRevertCircuit` with public words `pubIo`, then for every call context
+running the deployed WETH9 bytes on `transfer` call data and every frame state at its first
+instruction whose call value, caller and amount (call data word at 36) are published words
+0-2 and whose token storage holds published word 4 at published key 3, Jaune's run of the
+frame halts exceptionally or reverts with no data, in a state whose token storage is its entry
+storage. The circuit checks that key 3 is `keccak(caller ‖ 3)`, the caller's balance slot.
+`hsat` is the proof's verification; `hcode`, `hargs`, `hcd`, `hs`, `hm` say the frame is this
+call at its first instruction; `hvalue`, `hcaller`, `hwad` are the verifier's comparison with
+the transaction; `hread` is its storage opening at key 3 under the pre-state storage root. -/
+theorem transferBalanceRevert_proved {pubIo : List (BitVec 64)} {w : Nat → BitVec 64}
+    (hsat : transferBalanceRevertCircuit.Sat pubIo w)
+    (ctx : CallContext) (hcode : ctx.code = code) (args : Bytes) (hargs : args.length = 64)
+    (hcd : ctx.calldata = [0xa9, 0x05, 0x9c, 0xbb] ++ args)
+    (s : Frame.State) (hs : s.machine.stack = []) (hm : s.machine.memory = .empty)
+    (hvalue : pubNat pubIo 0 = ctx.value.toNat)
+    (hcaller : pubNat pubIo 1 = ctx.caller.toU256.toNat)
+    (hwad : pubNat pubIo 2 = (Bytes.toU256 (ctx.calldata.sliceD 36 32 0)).toNat)
+    (hread : (storeOf ctx s (Nat.toU256 (pubNat pubIo 3))).toNat = pubNat pubIo 4) :
+    Res.of (Frame.run ⟨0, ctx, s⟩) = .halted ∨
+      ∃ e', Res.of (Frame.run ⟨0, ctx, s⟩) = .reverted [] e' ∧ storeOf ctx e' = storeOf ctx s := by
+  obtain ⟨hw, hwr, hleaf, hok, hbase, hnb, hnl⟩ := transferBalanceRevert_shape
+  refine revert_run (P := transferBalanceRevertSpec) hw hwr hleaf rfl hok hsat ctx s
+    (transfer_rel ctx hcode args hargs hcd s hs hm) ?_ ?_
+  · intro j e he
+    rw [hbase] at he
+    match j, he with
+    | 0, he => cases he; exact hvalue
+    | 1, he => cases he; exact hcaller
+    | 2, he => cases he; exact hwad
+  · intro j hj
+    rw [hnb, hnl]
+    rw [hnl] at hj
+    match j, hj with
+    | 0, _ => exact hread
+
+#assert_std_axioms transferBalanceRevert_proved
+
+/-! ### `transferFrom` with too small a balance or allowance -/
+
+/-- No value sent, then the source's balance is below the amount. -/
+def transferFromBalanceDirs : List Bool := [true, false]
+
+def transferFromBalanceRevertSpec : PathSpec := specAt transferFromRel transferFromBalanceDirs
+
+def transferFromBalanceRevertCircuit : SlabCircuit :=
+  SlabM.build (lowerPath transferFromBalanceRevertSpec)
+
+set_option maxRecDepth 100000 in
+theorem transferFromBalanceRevert_shape :
+    (transferFromRel.walk transferFromBalanceDirs).isSome = true ∧
+    (pathOf transferFromRel transferFromBalanceDirs).2.writes = [] ∧
+    (pathOf transferFromRel transferFromBalanceDirs).2.leaf = some (.revert, .nil, 0) ∧
+    transferFromBalanceRevertSpec.Ok = true ∧
+    transferFromBalanceRevertSpec.plan.base = [.env .callvalue, .arg 4, .arg 68] ∧
+    transferFromBalanceRevertSpec.nb = 3 ∧ transferFromBalanceRevertSpec.nl = 1 := by
+  decide +kernel
+
+/-- **A proof of the balance circuit pins WETH9's `transferFrom` to a revert.** If a witness
+satisfies `transferFromBalanceRevertCircuit` with public words `pubIo`, then for every call
+context running the deployed WETH9 bytes on `transferFrom` call data and every frame state at
+its first instruction whose call value, source (call data word at 4) and amount (word at 68)
+are published words 0-2 and whose token storage holds published word 4 at published key 3,
+Jaune's run of the frame halts exceptionally or reverts with no data, in a state whose token
+storage is its entry storage. The circuit checks that key 3 is the source's balance slot
+`keccak(source ‖ 3)`. Hypotheses are discharged as in `transferBalanceRevert_proved`. -/
+theorem transferFromBalanceRevert_proved {pubIo : List (BitVec 64)} {w : Nat → BitVec 64}
+    (hsat : transferFromBalanceRevertCircuit.Sat pubIo w)
+    (ctx : CallContext) (hcode : ctx.code = code) (args : Bytes) (hargs : args.length = 96)
+    (hcd : ctx.calldata = [0x23, 0xb8, 0x72, 0xdd] ++ args)
+    (s : Frame.State) (hs : s.machine.stack = []) (hm : s.machine.memory = .empty)
+    (hvalue : pubNat pubIo 0 = ctx.value.toNat)
+    (hsrc : pubNat pubIo 1 = (Bytes.toU256 (ctx.calldata.sliceD 4 32 0)).toNat)
+    (hwad : pubNat pubIo 2 = (Bytes.toU256 (ctx.calldata.sliceD 68 32 0)).toNat)
+    (hread : (storeOf ctx s (Nat.toU256 (pubNat pubIo 3))).toNat = pubNat pubIo 4) :
+    Res.of (Frame.run ⟨0, ctx, s⟩) = .halted ∨
+      ∃ e', Res.of (Frame.run ⟨0, ctx, s⟩) = .reverted [] e' ∧ storeOf ctx e' = storeOf ctx s := by
+  obtain ⟨hw, hwr, hleaf, hok, hbase, hnb, hnl⟩ := transferFromBalanceRevert_shape
+  refine revert_run (P := transferFromBalanceRevertSpec) hw hwr hleaf rfl hok hsat ctx s
+    (transferFrom_rel ctx hcode args hargs hcd s hs hm) ?_ ?_
+  · intro j e he
+    rw [hbase] at he
+    match j, he with
+    | 0, he => cases he; exact hvalue
+    | 1, he => cases he; exact hsrc
+    | 2, he => cases he; exact hwad
+  · intro j hj
+    rw [hnb, hnl]
+    rw [hnl] at hj
+    match j, hj with
+    | 0, _ => exact hread
+
+#assert_std_axioms transferFromBalanceRevert_proved
+
+/-- No value sent, the balance suffices, the source is not the caller, the caller's allowance is
+not the maximum word, and it is below the amount. -/
+def transferFromAllowanceDirs : List Bool := [true, true, false, false, false]
+
+def transferFromAllowanceRevertSpec : PathSpec := specAt transferFromRel transferFromAllowanceDirs
+
+def transferFromAllowanceRevertCircuit : SlabCircuit :=
+  SlabM.build (lowerPath transferFromAllowanceRevertSpec)
+
+set_option maxRecDepth 100000 in
+theorem transferFromAllowanceRevert_shape :
+    (transferFromRel.walk transferFromAllowanceDirs).isSome = true ∧
+    (pathOf transferFromRel transferFromAllowanceDirs).2.writes = [] ∧
+    (pathOf transferFromRel transferFromAllowanceDirs).2.leaf = some (.revert, .nil, 0) ∧
+    transferFromAllowanceRevertSpec.Ok = true ∧
+    transferFromAllowanceRevertSpec.plan.base = [.env .callvalue, .arg 4, .arg 68, .env .caller] ∧
+    transferFromAllowanceRevertSpec.nb = 4 ∧ transferFromAllowanceRevertSpec.nl = 2 := by
+  decide +kernel
+
+/-- **A proof of the allowance circuit pins WETH9's `transferFrom` to a revert.** If a witness
+satisfies `transferFromAllowanceRevertCircuit` with public words `pubIo`, then for every call
+context running the deployed WETH9 bytes on `transferFrom` call data and every frame state at
+its first instruction whose call value, source (call data word at 4), amount (word at 68) and
+caller are published words 0-3 and whose token storage holds published words 6 and 7 at
+published keys 4 and 5, Jaune's run of the frame halts exceptionally or reverts with no data,
+in a state whose token storage is its entry storage. The circuit checks that key 4 is the
+source's balance slot `keccak(source ‖ 3)` and key 5 the caller's allowance slot
+`keccak(caller ‖ keccak(source ‖ 4))`. Hypotheses are discharged as in
+`transferBalanceRevert_proved`, with `hreadA` and `hreadB` the two storage openings. -/
+theorem transferFromAllowanceRevert_proved {pubIo : List (BitVec 64)} {w : Nat → BitVec 64}
+    (hsat : transferFromAllowanceRevertCircuit.Sat pubIo w)
+    (ctx : CallContext) (hcode : ctx.code = code) (args : Bytes) (hargs : args.length = 96)
+    (hcd : ctx.calldata = [0x23, 0xb8, 0x72, 0xdd] ++ args)
+    (s : Frame.State) (hs : s.machine.stack = []) (hm : s.machine.memory = .empty)
+    (hvalue : pubNat pubIo 0 = ctx.value.toNat)
+    (hsrc : pubNat pubIo 1 = (Bytes.toU256 (ctx.calldata.sliceD 4 32 0)).toNat)
+    (hwad : pubNat pubIo 2 = (Bytes.toU256 (ctx.calldata.sliceD 68 32 0)).toNat)
+    (hcaller : pubNat pubIo 3 = ctx.caller.toU256.toNat)
+    (hreadA : (storeOf ctx s (Nat.toU256 (pubNat pubIo 4))).toNat = pubNat pubIo 6)
+    (hreadB : (storeOf ctx s (Nat.toU256 (pubNat pubIo 5))).toNat = pubNat pubIo 7) :
+    Res.of (Frame.run ⟨0, ctx, s⟩) = .halted ∨
+      ∃ e', Res.of (Frame.run ⟨0, ctx, s⟩) = .reverted [] e' ∧ storeOf ctx e' = storeOf ctx s := by
+  obtain ⟨hw, hwr, hleaf, hok, hbase, hnb, hnl⟩ := transferFromAllowanceRevert_shape
+  refine revert_run (P := transferFromAllowanceRevertSpec) hw hwr hleaf rfl hok hsat ctx s
+    (transferFrom_rel ctx hcode args hargs hcd s hs hm) ?_ ?_
+  · intro j e he
+    rw [hbase] at he
+    match j, he with
+    | 0, he => cases he; exact hvalue
+    | 1, he => cases he; exact hsrc
+    | 2, he => cases he; exact hwad
+    | 3, he => cases he; exact hcaller
+  · intro j hj
+    rw [hnb, hnl]
+    rw [hnl] at hj
+    match j, hj with
+    | 0, _ => exact hreadA
+    | 1, _ => exact hreadB
+
+#assert_std_axioms transferFromAllowanceRevert_proved
 
 end Dreggference.Evm.Weth9
