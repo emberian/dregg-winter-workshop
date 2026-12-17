@@ -137,10 +137,10 @@ rjob() {
 cd ${JOB_DIR:-$R/wt}
 export CARGO_TARGET_DIR=${JOB_TARGET:-$R/target} CARGO_TERM_COLOR=never ${JOB_ENV:-}
 SWARM_MEM_MAX=$cap swarm-build bash -c 'cg=/sys/fs/cgroup\$(cut -d: -f3 /proc/self/cgroup); $q; rc=\$?; cat \$cg/memory.peak > $Lh/$id.peak 2>/dev/null; grep oom_kill \$cg/memory.events > $Lh/$id.oom 2>/dev/null; exit \$rc'"
-  printf '%s\n' "$cmd" | hssh "$h" "mkdir -p $Lh && cat > $Lh/$id.sh" || { RC=255; PEAK=0; return; }
+  printf '%s\n' "$cmd" | hssh "$h" "mkdir -p $Lh && cat > $Lh/$id.sh" || { local e=$?; RC=255; PEAK=0; log "rjob $h $id: writing the job script failed (exit $e)"; return; }
   # The PID file holds timeout's PID, which leads the job's process group: kill -- -<pid> stops it.
   hssh "$h" "cd $Lh && nohup setsid bash -c 'timeout $tl bash $id.sh > $id.log 2>&1 < /dev/null & echo \$! > $id.pid; wait \$!; echo \$? > $id.rc' > /dev/null 2>&1 < /dev/null &" < /dev/null \
-    || { RC=255; PEAK=0; return; }
+    || { local e=$?; RC=255; PEAK=0; log "rjob $h $id: launching failed (exit $e); the job may still run"; return; }
   deadline=$(( $(date +%s) + $(sed -E 's/h$/*3600/; s/m$/*60/' <<< "$tl" | bc) + 900 ))
   local fails=0 r
   while :; do
@@ -599,6 +599,7 @@ lean_loop() {
     # shellcheck disable=SC2086
     JOB_DIR=$P/src rjob persvati "$id" 2G 6h env -u SWARM_BUILD_INNER HBV_ROOT="$P" HBV_TARGET="$P/target" HBV_LEAN_MEM=20G \
       bash scripts/hbox_verdict.sh --on-hbox "$P/logs/$id" $sel
+    log "lean: $id returned rc ${RC:-?}"
     hssh persvati "cat $P/logs/$id/verdict.tsv" < /dev/null 2>/dev/null | grep '^lean:' > "$ST/lean-new.tsv"
     { [ -f "$ST/lean.tsv" ] && awk -F'\t' 'NR==FNR{n[$1]=1; next} !($1 in n)' "$ST/lean-new.tsv" "$ST/lean.tsv"; cat "$ST/lean-new.tsv"; } > "$ST/lean.tsv.new"
     mv "$ST/lean.tsv.new" "$ST/lean.tsv"
