@@ -1,0 +1,122 @@
+-- SPDX-License-Identifier: Apache-2.0 OR MIT
+import Dreggference.Evm.TxKeys
+
+/-!
+# `emit-evm-tx`: one recorded transaction whole, every frame a path template's circuit
+
+`emit-evm-tx <recording dir> <tx index> [<outDir>]` replays the recorded block with Jaune and, for
+every frame of the transaction that runs code, computes its shape from its own run, its key
+`pathKey` (`PathKey`), the public words and the witness, and checks that the witness satisfies
+every row and that the frame's words meet `KeyHyp` (`TxKeys.keyFrame`). For every call a frame's
+path makes it compares the call record words the parent computes with the child's
+(`TxKeys.recordChecks`). It then computes the transaction's root frame as `CallTree.res` does
+(`TxKeys.linkedRes`: each frame's path tree with its children's linked results in place of their
+runs) and compares it with Jaune's run of the frame. With `<outDir>`, each frame's circuit, public
+words and witness are written as `tx<N>_f<frame>.slbc`, `.pub`, `.wit`.
+-/
+
+namespace Dreggference.Evm.TxEmit
+open Jaune Recording Sym Census TxKeys
+open Dsig.Compiler.SlabCircuit Dsig.Compiler.SlabDsl
+
+def bytesOf (ws : List (BitVec 64)) : ByteArray := ws.foldl (fun b (x : BitVec 64) =>
+  (List.range 8).foldl (fun b i => b.push (UInt8.ofNat (x.toNat / 256 ^ i))) b) ByteArray.empty
+
+def run (dir : System.FilePath) (tx : Nat) (out : Option String) : IO UInt32 := do
+  let r ← load dir
+  let state ← liftE "pre-state" (preState r)
+  let feats := features r.fork
+  let found ← IO.mkRef (none : Option (Array FrameRec))
+  let _ ← replay r state (fun _ ev => modify (·.note ev)) (fun _ => ({} : Acc))
+    fun (t : TxRun) (acc : Acc) => do
+      if t.index == tx then found.set (some acc.frames)
+  let some frames ← found.get | do IO.eprintln s!"no transaction {tx}"; return 1
+  let mut keys : Std.HashMap Nat KeyRes := {}
+  let mut templates : Std.HashSet (Nat × UInt64) := {}
+  let mut tot : Sums := {}
+  let mut nCode := 0
+  let mut nPre := 0
+  let mut allOk := true
+  IO.println s!"block {r.number} tx {tx}: {frames.size} frames"
+  IO.println "frame | depth | code | instructions | gas | shape words | guarded | rds | words | AND | MUL | public | Keccak-f | ordered | KeyHyp | witness"
+  for fr in frames do
+    if !fr.ranCode then
+      let name := (precompileName fr.codeAddress).getD "no code"
+      IO.println s!"{fr.frame}\t{fr.depth}\t{addrHex fr.codeAddress} ({name}): settles at entry"
+      if (precompileName fr.codeAddress).isSome then nPre := nPre + 1
+      continue
+    nCode := nCode + 1
+    let t0 ← IO.monoMsNow
+    let k ← keyFrame feats fr true
+    keys := keys.insert fr.frame k
+    templates := templates.insert (k.codeHash, hash k.shape)
+    let guarded := match k.plan with
+      | some p => guardsOf p.tree 0
+      | none => 0
+    let ok := k.plan.isSome && k.ordered && k.hyp && k.sat == some true
+    allOk := allOk && ok
+    IO.println s!"{fr.frame}\t{fr.depth}\t{addrHex fr.codeAddress}\t{k.instrs}\t{k.gas}\t\
+      {k.shape.words.length}\t{guarded}\t{k.shape.rds.length}\t{k.numWords}\t{k.andRows}\t{k.mulRows}\t\
+      {k.pubWords}\t{k.perms}\t{k.ordered}\t{k.hyp}\t\
+      {match k.sat with | some true => "satisfies every row" | some false => "FAILS" | none => "-"}\t\
+      ({(← IO.monoMsNow) - t0} ms){if k.plan.isNone then " NO PLAN" else ""}{if k.missing.isEmpty then "" else s!" not lowered: {k.missing}"}{if k.failure.isEmpty then "" else " (first failing row: " ++ (k.failure.take 60).replace "\n" " " ++ ")"}"
+    tot := tot.add k
+    if let some o := out then
+      if let some p := k.plan then
+        let cc := SlabM.build (lowerPath p.spec)
+        let r := (lowerPathH p.spec).run SlabSt.empty
+        if let .ok wit := SlabSolve.solve cc r.1.2 (cc.pubIoWords.zip k.pubV) then
+          IO.FS.createDirAll o
+          let name := s!"{o}/tx{tx}_f{fr.frame}"
+          IO.FS.writeBinFile s!"{name}.slbc" (encodeSlabCircuitSlbc cc)
+          IO.FS.writeBinFile s!"{name}.pub" (bytesOf k.pubV)
+          IO.FS.writeBinFile s!"{name}.wit" (bytesOf wit.toList)
+  -- call records, parent to child
+  let mut nRec := 0
+  for fr in frames do
+    let some k := keys[fr.frame]? | continue
+    let (n, bad) := recordChecks frames fr k
+    nRec := nRec + n
+    for b in bad do
+      IO.println s!"record mismatch, frame {fr.frame}: {b}"
+      allOk := false
+  -- every frame linked through its children's records, at its own recorded entry, against Jaune's
+  let mut frameBad := 0
+  for fr in frames.reverse do
+    let some _ := keys[fr.frame]? | continue
+    let some c0 := fr.runs[0]? | continue
+    let lk := ((linkedRes frames keys feats fr c0).map resKey).getD "none"
+    let rk := resKey (realFrom fr c0)
+    if lk != rk then
+      frameBad := frameBad + 1
+      if frameBad ≤ 8 then
+        let alone := (keys[fr.frame]?.bind (·.plan)).map fun p =>
+          resKey (p.path.run (frameEnv p.spec c0 (keys[fr.frame]?.map (·.env.obs) |>.getD fun _ => 0)
+            (keys[fr.frame]?.map (·.env.rd) |>.getD fun _ => [])) (strip c0.state))
+        IO.println s!"frame {fr.frame} (depth {fr.depth}, {(kidsOf frames fr).size} children): linked {lk}; \
+          its path with Jaune's children {alone.getD "none"}; Jaune {rk}"
+  IO.println s!"frames whose linked result differs from Jaune's run: {frameBad}"
+  -- the root frame linked through every call record, against Jaune's run
+  let some top := frames[0]? | return 1
+  let some r0 := top.runs[0]? | return 1
+  let linked := linkedRes frames keys feats top r0
+  let real := realFrom top r0
+  let linkedKey := (linked.map resKey).getD "none"
+  let eq := linkedKey == resKey real && linkedKey != "off"
+  allOk := allOk && eq
+  IO.println s!"linked root: {linkedKey}; Jaune's run: {resKey real}; {if eq then "equal" else "DIFFERENT"}"
+  IO.println s!"total: {nCode} code frames, {templates.size} templates, {nPre} precompile calls, \
+    {nRec} call records equal parent to child; instructions {tot.instrs}, gas {tot.gas}; \
+    words {tot.numWords}, AND rows {tot.andRows}, multiplication rows {tot.mulRows}, \
+    public words {tot.pubWords}, Keccak-f {tot.perms}"
+  IO.println (if allOk then "every frame's witness satisfies its key, every record matches, the linked root equals Jaune's run"
+    else "NOT ALL CHECKS HOLD")
+  return if allOk then 0 else 1
+
+end Dreggference.Evm.TxEmit
+
+def main (args : List String) : IO UInt32 := do
+  match args with
+  | [dir, tx] => Dreggference.Evm.TxEmit.run dir tx.toNat! none
+  | [dir, tx, out] => Dreggference.Evm.TxEmit.run dir tx.toNat! (some out)
+  | _ => IO.eprintln "usage: emit-evm-tx <recording dir> <tx index> [<outDir>]"; return 2
