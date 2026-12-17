@@ -62,7 +62,7 @@ Of the latter, 184 are read payloads. A single template reserves 53 selectors
 and space for eight fact reads, four expression reads and two level reads.
 At rounded counts of 16/512/1024 and 32/16384/32768 this emitter declares
 333,360 and 10,650,720 words, computed from the actual declarations by
-`lake env lean -M 8000 --run tests/SpineBench.lean` in `panzk/lean`. These are different layouts and different
+`lake exe spine-bench` in `panzk/lean`. These are different layouts and different
 relations. Fitting the same counts into a shape does not establish an encoding
 of the SemVM witness or price its full authentication. In particular, 16
 words per fact is an ambitious target that requires eliminating most of the

@@ -25,8 +25,7 @@ certificate format and checker unchanged.
 
 ## Two exports in one environment
 
-Run `lake env lean -M 8000 tests/SpineReuse.lean` from `panzk/lean` once
-`PanZk` and the emitter's olean are built (see [Lean judgments](lean-judgments.md#replay)).
+Run `lake build PanZkTests` from `panzk/lean` (see [Lean judgments](lean-judgments.md#replay)).
 The [replay](../../panzk/lean/tests/SpineReuse.lean) imports
 the [upgrade emitter](../../panzk/lean/ZkLeanUpgradeEmit.lean), reuses its
 interface, private declarations and certificate generator, and checks both

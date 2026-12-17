@@ -28,7 +28,7 @@ With `--check` nothing is written: every `.zlwit`, `.zlpub` and `.zlface` file m
 in OUTDIR with exactly the bytes that would be written, otherwise the run fails. These are the
 files `panzk-zkvm` ships in `crates/panzk-zkvm/artifacts`:
 
-    lake env lean -M 8000 --run ZkLeanUpgradeEmit.lean --check ../crates/panzk-zkvm/artifacts -/
+    lake exe zklean-upgrade-emit --check ../crates/panzk-zkvm/artifacts -/
 
 open Lean
 open PanZk.ZkLean

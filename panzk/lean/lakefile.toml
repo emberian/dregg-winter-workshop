@@ -63,7 +63,11 @@ root = "PaymentBook"
 # Emitters at the package root that no executable target named before.
 [[lean_lib]]
 name = "PanZkTools"
-roots = ["Pool5EvmPortsEmit", "ZkLeanSlabEmit", "ZkLeanUpgradeEmit"]
+roots = ["Pool5EvmPortsEmit", "Pool5PayWordEmit", "ZkLeanSlabEmit", "ZkLeanUpgradeEmit"]
+
+[[lean_exe]]
+name = "pool5-payword-emit"
+root = "Pool5PayWordEmit"
 
 [[lean_exe]]
 name = "pool5-evm-ports-emit"
@@ -82,3 +86,8 @@ root = "ZkLeanUpgradeEmit"
 name = "PanZkTests"
 srcDir = "tests"
 roots = ["SharedCert", "SpineBench", "SpineCut", "SpineReuse"]
+
+[[lean_exe]]
+name = "spine-bench"
+srcDir = "tests"
+root = "SpineBench"
