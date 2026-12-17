@@ -99,7 +99,7 @@ def Placed.skel (p : Placed) (l : Nat) : Skel := p.change.skel l
 /-- The first word after a side placed at `b`. -/
 def sideEndAt (c : Change) (cvb : Nat) : Option Nat → Nat → Nat
   | none, b => b
-  | some l, b => sideEnd l (c.skel l) cvb b
+  | some l, b => sideEnd l (c.skel l) b
 
 def placeOne (c : Change) (more : Bool) (b : Nat) : Placed :=
   let bo := b + 8 * (match c.old with | some l => cvCount (c.skel l) | none => 0)
@@ -123,7 +123,7 @@ def placeEnd : List Change → Nat → Nat
 def termAt (p : Placed) (add : Bool) (acc : Fin 1024 → Nat) :
     Option (Nat × Nat) → List SlabAndRow × (Fin 1024 → Nat)
   | none => ([], acc)
-  | some (l, b) => (sideRows l (p.skel l) p.cvb add acc b, fun i => sideSum l (p.skel l) p.cvb b i.val)
+  | some (l, b) => (sideRows l (p.skel l) p.cvb add acc b, fun i => sideSum l (p.skel l) b i.val)
 
 def termInstsAt (p : Placed) : Option (Nat × Nat) → List (List Nat × List Nat)
   | none => []
@@ -252,13 +252,12 @@ theorem side_sound (w : Nat → BitVec 64) (p : Placed) (l b : Nat) (hl : 73 ≤
   have s := sideRows_sound l (p.skel l) p.cvb (by omega) (chunks_le l hl.2) (skel_fits _ l)
     (skel_root _ l hl.1) add acc b w h hb
   obtain ⟨fits, o, ho, _, lat⟩ := s
-  refine ⟨⟨fits, emit_spine w _ _ _ _ _ _ _ (skel_spine _ l hl.1), ⟨o, ho⟩, fun i hi => ?_, hl⟩, fun i => ?_⟩
-  · have m := chunkBase_mem (emit_has b l (p.change.isOpen l) (chunks l) 0 (b + constWords) p.cvb
-      ((l - 32 + i) / 1024) (Nat.zero_le _) (by unfold chunks; split <;> omega) (key_open _ l i hi))
-    have e := emit_byte w b l (p.skel l) (chunks l) (b + constWords) p.cvb (l - 32 + i) (skel_fits _ l)
-      (by omega) m
+  refine ⟨⟨fits, side_spine w _ _ _ _ (skel_spine _ l hl.1), ⟨o, ho⟩, fun i hi => ?_, hl⟩, fun i => ?_⟩
+  · have m := chunkBase_mem (side_has l (p.change.isOpen l) p.cvb b
+      ((l - 32 + i) / 1024) (by unfold chunks; split <;> omega) (key_open _ l i hi))
+    have e := side_byte w l (p.skel l) p.cvb b (l - 32 + i) (skel_fits _ l) (by omega) m
     have row := byteRow_sound (hk _ (List.mem_map.2 ⟨i, List.mem_range.2 hi, rfl⟩))
-    simp only [Placed.side, sideOf, Placed.skel, Change.skel] at e ⊢
+    simp only [Placed.side, Placed.skel, Change.skel] at e ⊢
     rw [e, keyWords, List.getElem?_map, List.getElem?_range hi, Option.map_some, row]
     rfl
   · have := lat i
@@ -373,7 +372,7 @@ theorem changeRows_sound (w : Nat → BitVec 64) (c : Change) (hc : c.WF) (more 
       obtain ⟨h1, rfl⟩ := eo
       obtain ⟨h2, rfl⟩ := en
       subst h2; subst h1
-      exact emit_pair w b1 b2 l1 l1 (p.skel l1) _ 0 _ _ p.cvb
+      exact side_pair w l1 (p.skel l1) p.cvb b1 b2
   · intro l t t' eo en
     change sideTree w p p.old = some (l, t) at eo
     change sideTree w p p.new = some (l, t') at en

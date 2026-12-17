@@ -275,9 +275,20 @@ def lanes (x : ByteArray) (out : ByteArray) : ByteArray := Id.run do
 def encodeCircuit (c : SlabArxCircuit) : ByteArray :=
   Dsig.Compiler.SlabCall.encode (Dsig.Compiler.SlabCall.ofSlabArx c)
 
+/-- One compression block as `SlabCall.group` writes it: instances, families, the families of at
+least 64 instances (the prover reads those as strided port runs) and the instances they hold, and
+the longest family. -/
+def blockStats (b : Dsig.Compiler.SlabArx.ArxBlock) : String :=
+  let fs := Dsig.Compiler.SlabCall.group b.instances
+  let long := fs.filter (64 ≤ ·.count)
+  s!"{b.instances.length} instances in {fs.length} families ({long.length} of 64 or more, holding " ++
+    s!"{(long.map (·.count)).sum}; longest {(fs.map (·.count)).foldl max 0})"
+
 def stats (c : SlabArxCircuit) : String :=
   s!"{c.base.numWords} words, {c.base.andRows.length} rows, " ++
-    s!"{c.arx.foldl (fun n b => n + b.instances.length) 0} compressions"
+    s!"{c.arx.foldl (fun n b => n + b.instances.length) 0} compressions; SLCL {(encodeCircuit c).size} bytes " ++
+    s!"(SLBC {(Dsig.Compiler.SlabCircuit.encodeSlabCircuitSlbc c.base).size}); " ++
+    String.intercalate "; " (c.arx.map blockStats)
 
 /-- `termCircuit` for an image of this length, and the image added to the bank's parent vector:
 the image words and the 1024 input coordinates, then the input and the output coordinates. -/
@@ -411,9 +422,12 @@ def closedOf : TreeSlab.Skel → Nat → Nat → List (Nat × Nat)
 def subtreeCv (img : ByteArray) (n a : Nat) : Vector UInt32 8 :=
   (Svm.Crypto.Blake3.subtree 64 img (1024 * a) (min (1024 * n) (img.size - 1024 * a)) a).chainingValue
 
-/-- A side's words: the bytes of every open chunk at the words `TreeSlab.emit` gave it. -/
+/-- A side's words: the bytes of every open chunk at the words `TreeSlab.emit` gave it. Open
+chunks are `256` words apart, so a chunk before the image's last one is its `256` words alone. -/
 def Vec.side (v : Vec) (img : ByteArray) (r : TreeSlab.Res) : Vec :=
-  r.chunks.foldl (fun v (c, ib) => v.imageAt (img.extract (1024 * c) (min img.size (1024 * c + 1024))) ib) v
+  r.chunks.foldl (fun v (c, ib) =>
+    let bytes := img.extract (1024 * c) (min img.size (1024 * c + 1024))
+    if 1024 * c + 1024 < img.size then v.fill 256 (ib + ·) (leWord bytes) else v.imageAt bytes ib) v
 
 /-- A pair's shared words: the chaining value of every closed subtree. -/
 def Vec.closed (v : Vec) (img : ByteArray) (S : TreeSlab.Skel) (n cvb : Nat) : Vec := Id.run do
