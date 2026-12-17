@@ -398,7 +398,7 @@ gate_cmd() { # gid -> the bash snippet that runs its executables on the box that
   [ "$filters" = - ] && filters=""; [ "$env" = - ] && env=""; [ "$args" = - ] && args=""
   # LiteSVM tests load the batch's own SBF images unless the row names others; a row naming the
   # integrator's directory on one box reads the same directory on the box that runs it.
-  local sbf="DREGG_PROGRAM_SO=$(hroot "$h")/sbf/current/dreggference_program.so DSIG_SOLANA_SBF_SO=$(hroot "$h")/sbf/current/dsig_solana_sbf.so"
+  local sbf="DREGG_PROGRAM_SO=$(hroot "$h")/sbf/current/dreggference_program.so DSIG_SOLANA_SBF_SO=$(hroot "$h")/sbf/current/dsig_solana_sbf.so DREGG_COL_DISPUTE_SO=$(hroot "$h")/sbf/current/dreggference_col_dispute.so QSAG_SOLANA_SBF_SO=$(hroot "$h")/sbf/current/qsag_solana_sbf.so"
   env=${env//\/home\/ember\/mdpool\/dww-integ\//$(hroot "$h")/}; env=${env//\/home\/hbox\/lanes\/dww-integ\//$(hroot "$h")/}
   script="cd $(hroot "$h")/wt/$dir; rc=0"
   for e in $(cat "$ST/exes.$kid"); do
@@ -470,14 +470,15 @@ big() { # heavy gates, one at a time, on hbox (32 GB)
   done
 }
 
-# The program and verifier images the LiteSVM gates load (DREGG_PROGRAM_SO, DSIG_SOLANA_SBF_SO):
+# The SBF images the LiteSVM gates load (DREGG_PROGRAM_SO, DSIG_SOLANA_SBF_SO, DREGG_COL_DISPUTE_SO,
+# QSAG_SOLANA_SBF_SO):
 # built on hbox from the batch's tree into sbf/current whenever a Rust source or manifest they could
 # depend on changed; a failed build keeps the last good images.
 sbf_build() { # cycle
   local P; P=$(hroot hbox)
   if ! grep -qE '^(dreggference/crates|dsig-v2/crates|identity/|qsag/crates)/|^Cargo\.lock$' "$ST/changed.used.$1" \
-    && hssh hbox "test -f $P/sbf/current/dreggference_program.so && test -f $P/sbf/current/dsig_solana_sbf.so" < /dev/null; then return 0; fi
-  JOB_TARGET=$P/target-sbf rjob hbox "sbf-$1" 16G 1h bash -c "S=\$HOME/.local/share/solana/install/active_release/bin/cargo-build-sbf; rm -rf $P/sbf/next && mkdir -p $P/sbf/next && \$S --manifest-path dreggference/crates/dreggference-program/Cargo.toml --sbf-out-dir $P/sbf/next && \$S --manifest-path dsig-v2/crates/dsig-solana-sbf/Cargo.toml --sbf-out-dir $P/sbf/next && rm -rf $P/sbf/current && mv $P/sbf/next $P/sbf/current"
+    && hssh hbox "test -f $P/sbf/current/dreggference_program.so && test -f $P/sbf/current/dsig_solana_sbf.so && test -f $P/sbf/current/dreggference_col_dispute.so && test -f $P/sbf/current/qsag_solana_sbf.so" < /dev/null; then return 0; fi
+  JOB_TARGET=$P/target-sbf rjob hbox "sbf-$1" 16G 1h bash -c "S=\$HOME/.local/share/solana/install/active_release/bin/cargo-build-sbf; rm -rf $P/sbf/next && mkdir -p $P/sbf/next && \$S --manifest-path dreggference/crates/dreggference-program/Cargo.toml --sbf-out-dir $P/sbf/next && \$S --manifest-path dsig-v2/crates/dsig-solana-sbf/Cargo.toml --sbf-out-dir $P/sbf/next && \$S --manifest-path dreggference/crates/dreggference-col-dispute/Cargo.toml --sbf-out-dir $P/sbf/next && \$S --manifest-path qsag/crates/qsag-solana-sbf/Cargo.toml --sbf-out-dir $P/sbf/next && rm -rf $P/sbf/current && mv $P/sbf/next $P/sbf/current"
   echo "$( [ "$RC" = 0 ] && echo green || echo red ) $1 $ST/logs/sbf-$1.log" > "$ST/sbf.txt"
 }
 
@@ -553,8 +554,11 @@ fast_loop() {
     if grep -q 'cannot update the lock file' "$ST/logs/$lid.log"; then lock_resolve persvati; continue; fi
     echo "fast pass $id: standalone workspaces since $(date '+%H:%M:%S')" > "$ST/fast-progress.txt"
     standalone_checks "$ST/fast-changed" "$id"
-    # A snapshot in which every library compiles is the tree the slow loop tests next.
-    if ! grep -qE "could not compile \`[^\`]+\` \(lib\)" "$ST/logs/$lid.log"; then
+    # A snapshot in which every library compiles is the tree the slow loop tests next: the check
+    # succeeded, or it compiled and only targets other than libraries failed (a failure before
+    # compiling, such as dependency resolution, never qualifies).
+    if grep -q ': green,' "$ST/latest-errors.txt" \
+      || { grep -q 'could not compile' "$ST/logs/$lid.log" && ! grep -qE "could not compile \`[^\`]+\` \(lib\)" "$ST/logs/$lid.log"; }; then
       until mkdir "$ST/snap.lock" 2>/dev/null; do sleep 1; done
       rsync -a --delete "$ST/snap/" "$ST/snap-good/"; echo "$id $lid" > "$ST/snap-good.info"
       rmdir "$ST/snap.lock"
@@ -605,7 +609,8 @@ converge() { # the slow loop, on hbox, over the newest snapshot in which every l
     cyc=$(date +%Y%m%d-%H%M%S); t0=$(date +%s)
     if [ ! -f "$ST/snap-good.info" ]; then progress "$cyc" "waiting for a snapshot in which every library compiles"; sleep 30; continue; fi
     read -r snap lid < "$ST/snap-good.info"
-    if [ "$snap" = "$(cat "$ST/slow-snap" 2>/dev/null)" ] && [ -f "$ST/cycle-done" ] && ! grep -qx 1 "$GS"/*/stale 2>/dev/null; then
+    # Gates due to rerun (blocked ones, or ones cut off) wait for the next snapshot.
+    if [ "$snap" = "$(cat "$ST/slow-snap" 2>/dev/null)" ] && [ -f "$ST/cycle-done" ]; then
       touch "$ST/cycle-idle"; progress "$cyc" "idle (snapshot $snap tested, no newer one compiles)"; sleep 20; continue
     fi
     progress "$cyc" "sync snapshot $snap"

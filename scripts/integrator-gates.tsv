@@ -74,7 +74,7 @@ pyret-g5b	dreggference-node	example:private_step	-	delivery::tests	light	-	-
 pyret-g5b	dreggference-sdk	example:private_purchase	-	tender::tests	light	-	-
 semvm	panzk-zkvm	test:sem_vm_state	-	-	light	-	--test-threads=1 --nocapture
 semvm-cert	panzk-zkvm	test:zkhol_library_theorem	-	-	heavy	-	--include-ignored --nocapture --test-threads=1
-semvm-words	panzk-zkvm	test:transparent_child	-	-	light	-	--nocapture
+semvm-emit	panzk-zkvm	test:transparent_child	-	-	light	-	--nocapture
 sp-cleanup	dsig-sheetpan	lib	-	transition::	light	-	-
 sp-cleanup	dsig-sheetpan	test:cycle	-	-	light	-	--nocapture
 sp-hiding	dsig-slab	lib	-	keccak::hidden_tests	light	-	-
@@ -190,10 +190,11 @@ wibe	dreggference-node	bin:dreggfi-devnetd	-	authmesh_gate_and_presentation_json
 mesh-market	path:dreggference/crates/dreggference-fiat	lib	-	linked_decisions_match_the_lean_evaluation	light	-	-
 certcall-records	panzk-zkvm	test:witnessed_call_records	-	one_direction_opens_in_a_hiding_proof_and_verifies a_statement_for_other_records_or_another_secret_is_not_this_proofs the_notarized_call_opens_in_both_directions_against_its_signed_commitments one_call_opens_both_directions_and_checks_the_request_in_one_hiding_proof	heavy	-	--nocapture
 hashco	panzk-zkvm	test:hash_cost	-	-	heavy	HASH_COST_DIR=/home/hbox/lanes/dww-integ/hash-cost DSIG_THREADS=16 RAYON_NUM_THREADS=16	--ignored --nocapture --test-threads=1
-sidecar	dsig-circle-p256	lib	-	roundtrip fft_matches low_degree eq_table mac_link gkr montgomery_fields qcr1 rfc6979 ed25519_sidecar secp256k1_sidecar ecfft_25519 multi_round batch_params pinned_ecfft	light	-	-
+sidecar	dsig-circle-p256	lib	-	roundtrip fft_matches low_degree eq_table mac_link gkr montgomery_fields qcr1 rfc6979 ed25519_sidecar secp256k1_sidecar ecfft_25519 multi_round batch_params pinned_ecfft linear_form copy_factor input_layout chain_pin	light	-	-
 sidecar	dsig-circle-p256	test:lean_concrete_security	-	deployed_params	light	-	-
 sidecar	dsig-circle-p256	test:measure	-	measure_circle_p256	heavy	-	--ignored --nocapture --test-threads=1
-sidecar	dsig-circle-p256	test:measure	-	measure_ed25519_batch	heavy	ED25519_N=1,16,64,256	--ignored --nocapture --test-threads=1
+sidecar	dsig-circle-p256	test:measure	op-count	measure_ed25519_batch	heavy	ED25519_N=1,64,1024 SIDECAR_TRACE=1	--ignored --nocapture --test-threads=1
+sidecar	dsig-circle-p256	test:measure	op-count	measure_secp256k1_batch	heavy	SECP256K1_N=1,64,256 SIDECAR_TRACE=1	--ignored --nocapture --test-threads=1
 hashco	dsig-slab	lib	-	arx::	light	-	--nocapture
 intmul	dsig-slab	lib	-	intmul::tests::	light	-	-
 intmul	dsig-slab	lib	-	slab_circuit::tests::	light	-	-
@@ -205,6 +206,7 @@ mesh-market	dreggference-sdk	example:service_network	-	grant	light	-	-
 certcall-receipt	panzk-zktls	test:witnessed_call_receipt	-	witnessed_call_receipt_verifies_and_its_records_reproduce_the_signed_commitments other_seat_pins_are_not_accepted	light	-	-
 certcall-receipt	panzk-zktls	test:witnessed_call_receipt	-	a_changed_response_record_byte_no_longer_matches_the_signed_commitment	light	-	-
 hashco	dsig-slab	test:slab_arx_circuit	-	-	light	-	-
+hashco	dsig-slab	test:deferred_arx	-	-	light	-	--nocapture
 certcall-receipt-dregg	dreggference-sdk	test:dreggfi_onion_and_pqtlsn_fiat_e2e	-	pqtlsn_fiat_refusals	light	-	-
 certcall-receipt-dregg	dreggference-sdk	test:dreggfi_onion_and_pqtlsn_fiat_e2e	-	e2e_pqtlsn_fiat_https_to_shielded_usdc_coreceipt	heavy	-	-
 certcall-receipt-dregg	dreggference-sdk	test:dreggfi_interchain_e2e	-	adversarial_tamper_rejections_relayer_darkfba_pqtlsn e2e_faceid_prf_gasless_cow60_residual40	heavy	-	-
@@ -221,7 +223,7 @@ provercore	dsig-binfield	lib	-	ext::tests::every_backend_kernel_matches_schoolbo
 provercore	dsig-binfield	test:kernel_bench	-	-	light	DSIG_THREADS=1	--ignored --nocapture
 solcons-join	panzk-zkvm	test:solana_fold_join	-	join_closes_a_captured_bank_at_agaves_frozen_bank_hash	light	-	--nocapture
 solcons-fold	panzk-zkvm	test:solana_fold	-	light_fold_of_two_captured_changes	light	-	--nocapture
-solcons-fold	panzk-zkvm	test:solana_fold	-	captured_banks_fold_into_one_receipt	heavy	SOLANA_FOLD_DIR=../../../work/solana-fold DSIG_THREADS=8 RAYON_NUM_THREADS=8	--ignored --nocapture
+solcons-fold	panzk-zkvm	test:solana_fold	-	captured_bank_folds_into_one_receipt	heavy	SOLANA_FOLD_DIR=/tank/lanes/solcons/fold:/home/ember/mdpool/solcons/fold DSIG_THREADS=8 RAYON_NUM_THREADS=8	--ignored --nocapture
 provercore	dsig-keccak-gkr	test:gkr	-	proof_bytes_of_fixed_inputs_are_pinned	light	-	-
 provercore	dsig-keccak-gkr	test:gkr	-	proof_bytes_of_fixed_inputs_are_pinned	light	DSIG_CLMUL=portable	-
 zkinfer	dreggference-node	lib	-	open_agent::tests::a_thought_is_kept_on_its_proof_with_no_worker open_agent::tests::mail_is_sealed_thought_about_paid_for_and_kept	light	-	--nocapture
@@ -238,4 +240,20 @@ sp-work	dsig-sheetpan	lib	-	work::tests::program_blocks	light	-	--nocapture
 authmesh	panzk-passkey	lib	-	delegation::tests::	light	-	-
 authmesh	keygate-solana-policy	lib	-	passkey::tests::the_owners_tap passkey::tests::challenge_matches channel::tests::rejects_fee_misaccounting channel::tests::an_expired_policy	light	-	-
 authmesh	keygate-broker	test:passkey_channel	-	enrollment_binds_channel_cap_and_expiry a_delegation_whose_expiry_epoch_has_passed one_tap_enrolls	light	-	-
+certcall-gates	dsig-dark-coord	lib	-	pqtlsn_gates_release_for_a_receipt_bound_to_the_claimants_eph_root	light	-	-
+authmesh	qsag-policy	lib	-	capability_binding_distinguishes_complete_intents	light	-	-
+authmesh	path:qsag/validation	test:cross_crate_custody_cred_policy_e2e	-	e2e_policy_authmesh_grant_to_threshold_mldsa_signing	heavy	-	-
+authmesh	dregg-authmesh	lib	-	record::	light	-	-
+runtime	panzk-zkvm	test:cell_tab	-	tab_cell_is_called_proved_forked_and_adopted	heavy	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--nocapture
 authmesh	qsag-cred	lib	-	tab::tests::tab_sibling_double_grant tab::tests::tab_delegation_tree_ceiling tab::tests::tab_rolling_lease tab::tests::tab_ten_worker_fanout tab::tests::tab_payword_caveats tab::tests::partitioned_counters_spend_locally	light	-	-
+toolcalls	dregg-toolcall	lib	-	tests::	light	-	-
+certcall-gates	panzk-zktls	test:witnessed_call_receipt	-	a_receipts_fact_names_its_server_under_the_verifiers_roots	light	-	-
+certcall-gates	panzk-zkvm	lib	-	a_pqtlsn_fact_discharges_a_pin_naming_its_server_under_its_roots expressive_semdsl_defeasible_zolean_and_pqtlsn_membranes_gate_co_receipts	light	-	-
+authmesh	dsig-calltree	lib	-	synth::	light	-	-
+rewriting-block	dreggference-sdk	test:evm_weth9_transfer	-	weth9_block_of_eight_transfers_as_one_statement	light	-	--nocapture
+certcall-transcript	panzk-zkvm	test:witnessed_run	-	three_chained_calls_fold_into_one_receipt_a_fresh_verifier_checks	heavy	-	--nocapture
+solcons-data	path:consensus/helius	bin:helius	-	wire::tests::	light	-	-
+certcall-response	panzk-zkvm	test:witnessed_response	-	the_fixture_response_body_is_checked_and_its_reveals_proved_in_one_hiding_proof public_cells_other_than_the_responses_trap	heavy	-	--nocapture
+certcall-response	panzk-zkvm	lib	-	witnessed_response::	light	-	-
+toolcalls	keygate-witness	test:tool_call	-	-	heavy	-	--nocapture
+mesh-market	dreggference-node	test:market_pool5	-	market_settles_on_pool5_deposit_retain_onward_and_withdraw	heavy	-	--ignored --nocapture --exact
