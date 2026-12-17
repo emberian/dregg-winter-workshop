@@ -572,7 +572,7 @@ theorem all_refine (ws : List World) :
   apply List.mem_map.mpr
   exact ⟨w, by cases w <;> simp, rfl⟩
 
-theorem by_leaves :
+example :
     preserves table approval before.plan leaves payNow := by
   apply (withdrawal table approval before.types _ _ (solved _).1 _ _).mpr
   · intro i u
@@ -581,7 +581,7 @@ theorem by_leaves :
     simp [leaves] at hs
     rcases hs with rfl | rfl | rfl <;> apply all_refine
 
-theorem with_intermediate :
+example :
     ¬ preserves table approval before.plan (committed :: leaves) payNow := by
   intro h
   have common := h.2 committed (by simp)

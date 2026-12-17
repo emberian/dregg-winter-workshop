@@ -559,7 +559,7 @@ def direct := noon []
 def assigned := noon [⟨1,6,3⟩]
 def extended := noon [⟨0,6,3⟩]
 
-theorem noon_service (ctx : Context) :
+example (ctx : Context) :
     let payable b cash extra :=
       Service b cash [0,1,2] (fun _ => 48178) (fun _ => 55000) extra ctx
     payable direct 10 0 ∧ payable extended 4 0 ∧
@@ -579,7 +579,7 @@ and B needs 12 at time 4. The twelve units of external credits are
 held fixed across both schedules. -/
 def firstIssuer : Book := noon [⟨3,6,4⟩]
 
-theorem cross_issuer :
+example :
     separate [firstIssuer,secondIssuer] = 16 ∧
     required (pool [firstIssuer,secondIssuer]) = 10 ∧
     release [firstIssuer,secondIssuer] = 6 := by decide
@@ -632,13 +632,14 @@ who would otherwise own the six-unit terminal residual. Its 4 and the
 other issuer's 6 supply the new pool. The two prepaid credits still
 count separately. The 55,000 limit uses the noon fixture as an input
 for all four holders, not a measurement of this hypothetical merger. -/
-theorem release_observation :
+example :
     let test := fun c => approve [firstIssuer,c] 6 (fun _ => 48178) (fun _ => 55000) 0
     required secondIssuer = required simultaneous ∧
+    required (pool [firstIssuer,simultaneous]) = 16 ∧
     test secondIssuer = true ∧ test simultaneous = false ∧
     ∀ other, other = secondIssuer ∨ other = simultaneous →
       (test other = true ↔ other = secondIssuer) := by
-  refine ⟨by decide, by decide, by decide, ?_⟩
+  refine ⟨by decide, by decide, by decide, by decide, ?_⟩
   rintro other (rfl | rfl) <;> decide
 
 end Coordination.Reserve
