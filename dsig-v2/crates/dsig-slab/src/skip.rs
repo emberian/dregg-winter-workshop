@@ -1,5 +1,6 @@
-//! The zerocheck of packed bit rows with a univariate skip over the bit variables and pinned row
-//! coordinates: the first step of a coprocessor that proves `A & B = C` on rows of 64 bits.
+//! The zerocheck of packed bit rows with a univariate skip over seven bit variables and pinned row
+//! coordinates: the first step of a coprocessor that proves `A & B = C` on rows of 128 bits (two
+//! consecutive words: in [`crate::arx`], constraints `2k'` and `2k' + 1` of one group).
 //!
 //! After Flock (Bünz, Rothblum, Wang, arXiv 2607.27491, sections 4.2 to 4.4) and Binius64
 //! (sections 4.3.1 to 4.3.3 of its blueprint), over this crate's challenge field
@@ -10,10 +11,10 @@
 //! `GF(2^8)` in its AES form `GF(2)[x] / (x^8 + x^4 + x^3 + x + 1)` sits in `GF(2^64)` through
 //! `iota(x) = theta`, `theta` a root of the AES polynomial ([`SkipDomain`]; the constants are
 //! Lean's, `Dsig.Compiler.ArxSkip`, read from `descriptors/arx_skip.params`). Bit `j` of a row is
-//! the value at the point `s_j = iota(j)` (the byte `j < 64`) of a polynomial of degree below 64:
-//! a row of 64 bits `p` is `P(Z) = sum_j p_j L_j(Z)`, `L_j` the Lagrange basis of
-//! `S = {s_0, .., s_63}`, a `GF(2)`-subspace. The coset `Lambda = {iota(64 + i)}` holds the 64
-//! further points the prover evaluates at.
+//! the value at the point `s_j = iota(j)` (the byte `j < 128`; bit `j % 64` of the row's word
+//! `j / 64`) of a polynomial of degree below 128: a row `p` is `P(Z) = sum_j p_j L_j(Z)`, `L_j`
+//! the Lagrange basis of `S = {s_0, .., s_127}`, a `GF(2)`-subspace. The coset
+//! `Lambda = {iota(128 + i)}` holds the 128 further points the prover evaluates at.
 //!
 //! # The reduction
 //!
@@ -24,15 +25,15 @@
 //! `prod_{q >= v_m} (1 + tau_q)`), let
 //!
 //! ```text
-//! P_ab(Z) = sum_m w_m sum_x eq(tau[..v_m], x) A_m[x](Z) B_m[x](Z)      (degree at most 126)
-//! P_c(Z)  = sum_m w_m sum_x eq(tau[..v_m], x) C_m[x](Z)                (degree at most 63)
+//! P_ab(Z) = sum_m w_m sum_x eq(tau[..v_m], x) A_m[x](Z) B_m[x](Z)      (degree at most 254)
+//! P_c(Z)  = sum_m w_m sum_x eq(tau[..v_m], x) C_m[x](Z)                (degree at most 127)
 //! ```
 //!
 //! The rows satisfy the claim exactly when `P_ab = P_c` on `S` for every `tau`; the pinned
 //! coordinates keep that true because the weights `eq(pin_point[..d], b)` are linearly
 //! independent over `GF(2)` (Lean `pinned_independent`), and they make 256 rows fold into one
 //! field element with byte operations. The prover sends `P_c` on `S` and `P_ab` on `Lambda`
-//! (128 elements); `P_ab` on `S` is `P_c` there, so both polynomials are determined. The
+//! (256 elements); `P_ab` on `S` is `P_c` there, so both polynomials are determined. The
 //! verifier draws `lambda`, and is left with
 //!
 //! * `P_ab(lambda)`, the claim of a degree-3 sum-check over the `V` row variables of
@@ -41,15 +42,18 @@
 //! * `P_c(lambda)`, a linear claim on `C` at the bit weights `L_j(lambda)` and the row point
 //!   `tau`: the caller's, which knows how `C` depends on what is committed.
 //!
-//! Round by round: `V - min(8, V)` for `tau`, `127` for `lambda` (two polynomials of degree at
-//! most 127 that differ agree at no more points), `3 V` for the row rounds, over `|E| = 2^320`.
+//! Round by round: `V - min(8, V)` for `tau`, `M - 1` for `alpha`, `255` for `lambda` (the
+//! receiver interpolates all 256 values, so two polynomials of degree at most 255 that differ
+//! agree at no more points), `3 V` for the row rounds, over `|E| = 2^320`: Lean
+//! `Dsig.Compiler.ArxSkipSound.skipZerocheck_count`, with the weights `lagW_bits`, `lagW_points`
+//! of [`SkipDomain::bit_weights`], [`SkipDomain::point_weights`].
 //!
 //! # The prover's kernel
 //!
-//! [`SkipDomain::products`] computes `sum_x eq(tau, x) A[x](Lambda_i) B[x](Lambda_i)` for the 64
-//! points. A row's values on `Lambda` are 64 bytes read from a 16 KiB table, one read per byte of
+//! [`SkipDomain::products`] computes `sum_x eq(tau, x) A[x](Lambda_i) B[x](Lambda_i)` for the 128
+//! points. A row's values on `Lambda` are 128 bytes read from a 32 KiB table, one read per byte of
 //! the row (the extension map is an XOR convolution, so one table serves every byte position);
-//! the product of two rows' values is 64 byte products in `GF(2^8)`. The weight of row
+//! the product of two rows' values is 128 byte products in `GF(2^8)`. The weight of row
 //! `b = i + 8 j + 64 k` of a block of 256 rows is `theta^i X^j Y^k` up to one constant, so eight
 //! rows add up inside `GF(2^8)`, eight such bytes are one word of `GF(2^64)` through a byte table,
 //! and four such words are the coefficients `0..4` of an element of `E`. Only the `2^(v - 8)`
@@ -68,7 +72,9 @@ use crate::word_ops::{ProductRegion, prove_product_rows};
 const PARAMS: &[u8] = include_bytes!("../descriptors/arx_skip.params");
 
 /// Bits of a row: the points of `S`.
-pub const BITS: usize = 64;
+pub const BITS: usize = 128;
+/// Words of a row.
+pub const WORDS: usize = BITS / 64;
 /// Row coordinates that are public constants, at most.
 pub const PINNED: usize = 8;
 
@@ -104,10 +110,10 @@ fn gf8_inv(a: u8) -> u8 {
     r
 }
 
-/// A table of 64 bytes at a 64-byte boundary.
+/// A table of 128 bytes at a 64-byte boundary.
 #[derive(Clone, Copy)]
 #[repr(C, align(64))]
-struct Line([u8; 64]);
+struct Line([u8; BITS]);
 
 /// The skip domain's constants and tables.
 pub struct SkipDomain {
@@ -119,13 +125,13 @@ pub struct SkipDomain {
     /// `iota(v)` for the bytes of the AES field.
     iota: [u64; 256],
     /// `lde[v].0[i]`: the value at `Lambda_i` of the row whose low byte is `v` and whose other
-    /// bits are zero. Byte `c` of a row contributes `lde[v].0[i ^ 8 c]`.
+    /// bits are zero. Byte `c` (of 16) of a row contributes `lde[v].0[i ^ 8 c]`.
     lde: Box<[Line; 256]>,
     /// `pack[j][v] = iota(v) X^j`.
     pack: Box<[[u64; 256]; 8]>,
     /// The byte products `mul[a][b]` of the AES field, for the kernel without GFNI.
     mul: Box<[[u8; 256]; 256]>,
-    /// The 128 points `iota(0 .. 128)`: `S` then `Lambda`.
+    /// The 256 points `iota(0 .. 256)`: `S` then `Lambda`.
     points: [BinExt; 2 * BITS],
     /// `1 / prod_{s in S, s != 0} s` and the same over `S + Lambda`: the derivative of the
     /// vanishing polynomial of a subspace is this constant at each of its points.
@@ -139,18 +145,22 @@ pub fn domain() -> &'static SkipDomain {
 }
 
 impl SkipDomain {
-    /// Read `"ARXS" | u32 1 | theta | pin_point` (Lean `Dsig.Compiler.ArxSkip.paramsBytes`) and
-    /// build the tables. `None` unless `theta` is a root of the AES polynomial and every pinned
+    /// Read `"ARXS" | u32 2 | u32 128 | theta | pin_point` (Lean `Dsig.Compiler.ArxSkip.paramsBytes`)
+    /// and build the tables. `None` unless `theta` is a root of the AES polynomial and every pinned
     /// coordinate is `g / (1 + g)` for its generator `g` of `theta, theta^2, theta^4, X, X^2,
     /// X^4, Y, Y^2`.
     pub fn from_params(bytes: &[u8]) -> Option<Self> {
-        if bytes.len() != 16 + 40 * PINNED || &bytes[..4] != b"ARXS" || bytes[4..8] != 1u32.to_le_bytes() {
+        if bytes.len() != 20 + 40 * PINNED
+            || &bytes[..4] != b"ARXS"
+            || bytes[4..8] != 2u32.to_le_bytes()
+            || bytes[8..12] != (BITS as u32).to_le_bytes()
+        {
             return None;
         }
         let word = |at: usize| u64::from_le_bytes(bytes[at..at + 8].try_into().expect("eight bytes"));
-        let theta = GF2_64::new(word(8));
+        let theta = GF2_64::new(word(12));
         let pin_point: [BinExt; PINNED] =
-            core::array::from_fn(|t| BinExt(core::array::from_fn(|l| GF2_64::new(word(16 + 40 * t + 8 * l)))));
+            core::array::from_fn(|t| BinExt(core::array::from_fn(|l| GF2_64::new(word(20 + 40 * t + 8 * l)))));
         let mut pow = [GF2_64::ONE; 9];
         for t in 1..9 {
             pow[t] = pow[t - 1] * theta;
@@ -177,38 +187,44 @@ impl SkipDomain {
             unit[t + 1] = unit[t] * (BinExt::ONE + pin_point[t]);
         }
         let iota: [u64; 256] = core::array::from_fn(|v| (0..8).filter(|t| (v >> t) & 1 == 1).fold(0u64, |acc, t| acc ^ pow[t].raw()));
-        // The extension map: M[i][k] = L_k(Lambda_i) with s_k the byte k and Lambda_i the byte 64 + i.
-        let mut m = [[0u8; 64]; 64];
-        for (k, col) in (0..64u8).zip(0..64usize) {
+        let mut mul = Box::new([[0u8; 256]; 256]);
+        for (a, row) in mul.iter_mut().enumerate() {
+            for (b, e) in row.iter_mut().enumerate() {
+                *e = gf8_mul(a as u8, b as u8);
+            }
+        }
+        // The extension map: m[i][k] = L_k(Lambda_i) with s_k the byte k and Lambda_i the byte 128 + i.
+        let mut m = vec![[0u8; BITS]; BITS];
+        for k in 0..BITS {
             let mut den = 1u8;
-            for j in 0..64u8 {
+            for j in 0..BITS {
                 if j != k {
-                    den = gf8_mul(den, k ^ j);
+                    den = mul[den as usize][k ^ j];
                 }
             }
             let den_inv = gf8_inv(den);
-            for i in 0..64u8 {
-                let z = 64 | i;
+            for (i, row) in m.iter_mut().enumerate() {
+                let z = BITS | i;
                 let mut num = 1u8;
-                for j in 0..64u8 {
+                for j in 0..BITS {
                     if j != k {
-                        num = gf8_mul(num, z ^ j);
+                        num = mul[num as usize][z ^ j];
                     }
                 }
-                m[i as usize][col] = gf8_mul(num, den_inv);
+                row[k] = mul[num as usize][den_inv as usize];
             }
         }
         // It depends on `i ^ k` alone.
-        for i in 0..64 {
-            for k in 0..64 {
+        for i in 0..BITS {
+            for k in 0..BITS {
                 if m[i][k] != m[i ^ k][0] {
                     return None;
                 }
             }
         }
-        let mut lde = Box::new([Line([0u8; 64]); 256]);
+        let mut lde = Box::new([Line([0u8; BITS]); 256]);
         for (v, line) in lde.iter_mut().enumerate() {
-            for i in 0..64 {
+            for i in 0..BITS {
                 line.0[i] = (0..8).filter(|k| (v >> k) & 1 == 1).fold(0u8, |acc, k| acc ^ m[i][k]);
             }
         }
@@ -217,12 +233,6 @@ impl SkipDomain {
             let xj = GF2_64::new(1 << j);
             for (v, e) in tab.iter_mut().enumerate() {
                 *e = (GF2_64::new(iota[v]) * xj).raw();
-            }
-        }
-        let mut mul = Box::new([[0u8; 256]; 256]);
-        for (a, row) in mul.iter_mut().enumerate() {
-            for (b, e) in row.iter_mut().enumerate() {
-                *e = gf8_mul(a as u8, b as u8);
             }
         }
         let points: [BinExt; 2 * BITS] = core::array::from_fn(|v| BinExt::from_gf64(GF2_64::new(iota[v])));
@@ -235,7 +245,7 @@ impl SkipDomain {
         GF2_64::new(self.iota[v as usize])
     }
 
-    /// The point `s_j` (`j < 64`) or `Lambda_{j - 64}` (`64 <= j < 128`).
+    /// The point `s_j` (`j < 128`) or `Lambda_{j - 128}` (`128 <= j < 256`).
     pub fn point(&self, j: usize) -> BinExt {
         self.points[j]
     }
@@ -248,7 +258,7 @@ impl SkipDomain {
         self.pin_point[..d].iter().chain(drawn).copied().collect()
     }
 
-    /// The Lagrange weights at `z` of the first `n` points (`n` 64 or 128): `out[j]` is the value
+    /// The Lagrange weights at `z` of the first `n` points (`n` 128 or 256): `out[j]` is the value
     /// at `z` of the polynomial of degree below `n` that is one at point `j` and zero at the
     /// others.
     fn lagrange_into(&self, n: usize, z: BinExt, out: &mut [BinExt]) {
@@ -271,27 +281,28 @@ impl SkipDomain {
         }
     }
 
-    /// The weights of a row's 64 bits at `z`: `P(z) = sum_j p_j L_j(z)`.
+    /// The weights of a row's 128 bits at `z`: `P(z) = sum_j p_j L_j(z)` (Lean `lagW_bits`).
     pub fn bit_weights(&self, z: BinExt) -> [BinExt; BITS] {
         let mut out = [BinExt::ZERO; BITS];
         self.lagrange_into(BITS, z, &mut out);
         out
     }
 
-    /// The weights at `z` of a polynomial of degree below 128 given on `S` then `Lambda`.
+    /// The weights at `z` of a polynomial of degree below 256 given on `S` then `Lambda` (Lean
+    /// `lagW_points`).
     pub fn point_weights(&self, z: BinExt) -> [BinExt; 2 * BITS] {
         let mut out = [BinExt::ZERO; 2 * BITS];
         self.lagrange_into(2 * BITS, z, &mut out);
         out
     }
 
-    /// The values on `Lambda` of the row `p`, as bytes of the AES field.
+    /// The values on `Lambda` of the row `p` (two words), as bytes of the AES field.
     #[inline]
-    fn extend(&self, p: u64) -> [u8; 64] {
-        let mut out = [0u8; 64];
-        for c in 0..8 {
-            let line = &self.lde[((p >> (8 * c)) & 0xff) as usize].0;
-            for q in 0..8 {
+    fn extend(&self, p: &[u64]) -> [u8; BITS] {
+        let mut out = [0u8; BITS];
+        for c in 0..BITS / 8 {
+            let line = &self.lde[((p[c / 8] >> (8 * (c % 8))) & 0xff) as usize].0;
+            for q in 0..BITS / 8 {
                 let src = 8 * (q ^ c);
                 for t in 0..8 {
                     out[8 * q + t] ^= line[src + t];
@@ -301,10 +312,10 @@ impl SkipDomain {
         out
     }
 
-    /// One block of at most 256 rows: `out[i]` gains the coefficients `0..4` of
-    /// `sum_b theta^i X^j Y^k (A[b] B[b])(Lambda_i)`, `b = i + 8 j + 64 k` the row in the block.
+    /// One block of at most 256 rows (`WORDS` words each): `out[i]` gains the coefficients `0..4`
+    /// of `sum_b theta^i X^j Y^k (A[b] B[b])(Lambda_i)`, `b = i + 8 j + 64 k` the row in the block.
     fn block(&self, a: &[u64], b: &[u64], out: &mut [BinExt; BITS]) {
-        debug_assert!(a.len() == b.len() && a.len() <= 256);
+        debug_assert!(a.len() == b.len() && a.len() <= 256 * WORDS);
         #[cfg(target_arch = "x86_64")]
         if x86::available() {
             // SAFETY: the features `x86::block` is compiled for were detected.
@@ -315,47 +326,47 @@ impl SkipDomain {
     }
 
     fn block_portable(&self, a: &[u64], b: &[u64], out: &mut [BinExt; BITS]) {
-        for (k, (a64, b64)) in a.chunks(64).zip(b.chunks(64)).enumerate() {
+        for (k, (a64, b64)) in a.chunks(64 * WORDS).zip(b.chunks(64 * WORDS)).enumerate() {
             let mut limb = [0u64; BITS];
-            for (j, (a8, b8)) in a64.chunks(8).zip(b64.chunks(8)).enumerate() {
-                let mut y = [0u8; 64];
+            for (j, (a8, b8)) in a64.chunks(8 * WORDS).zip(b64.chunks(8 * WORDS)).enumerate() {
+                let mut y = [0u8; BITS];
                 let mut any = false;
-                for (t, (&ar, &br)) in a8.iter().zip(b8).enumerate() {
-                    if ar == 0 || br == 0 {
+                for (t, (ar, br)) in a8.chunks_exact(WORDS).zip(b8.chunks_exact(WORDS)).enumerate() {
+                    if ar.iter().all(|&x| x == 0) || br.iter().all(|&x| x == 0) {
                         continue;
                     }
                     any = true;
                     let (ea, eb) = (self.extend(ar), self.extend(br));
                     let weight = &self.mul[1usize << t];
-                    for i in 0..64 {
+                    for i in 0..BITS {
                         y[i] ^= weight[self.mul[ea[i] as usize][eb[i] as usize] as usize];
                     }
                 }
                 if any {
                     let tab = &self.pack[j];
-                    for i in 0..64 {
+                    for i in 0..BITS {
                         limb[i] ^= tab[y[i] as usize];
                     }
                 }
             }
-            for i in 0..64 {
+            for i in 0..BITS {
                 out[i].0[k] = GF2_64::new(out[i].0[k].raw() ^ limb[i]);
             }
         }
     }
 
-    /// `sum_x eq(tau, x) (A[x] B[x])(Lambda_i)` for the 64 points, over the `2^v` rows
-    /// (`v = tau.len()`, whose first `min(8, v)` coordinates are the pinned ones).
+    /// `sum_x eq(tau, x) (A[x] B[x])(Lambda_i)` for the 128 points, over the `2^v` rows of
+    /// [`WORDS`] words (`v = tau.len()`, whose first `min(8, v)` coordinates are the pinned ones).
     pub fn products(&self, tau: &[BinExt], a: &[u64], b: &[u64]) -> [BinExt; BITS] {
         let v = tau.len();
-        assert!(a.len() == 1 << v && b.len() == a.len(), "2^v rows");
+        assert!(a.len() == WORDS << v && b.len() == a.len(), "2^v rows");
         let d = v.min(PINNED);
         debug_assert_eq!(&tau[..d], &self.pin_point[..d], "the pinned prefix");
         let block_rows = 1usize << d;
-        let blocks = a.len() / block_rows;
+        let blocks = (1usize << v) / block_rows;
         let eq_hi = eq_table(&tau[d..]);
         dsig_field::traffic::stream(2 * a.len() * 8, 0);
-        // Blocks in runs of `RUN`: each run's 64 sums are dot products with the blocks' weights.
+        // Blocks in runs of `RUN`: each run's 128 sums are dot products with the blocks' weights.
         const RUN: usize = 64;
         let acc = par::fold_range(
             blocks.div_ceil(RUN),
@@ -366,10 +377,10 @@ impl SkipDomain {
                 let n = RUN.min(blocks - first);
                 let mut live = false;
                 for q in 0..n {
-                    let at = (first + q) * block_rows;
+                    let at = (first + q) * block_rows * WORDS;
                     let mut m = [BinExt::ZERO; BITS];
                     if eq_hi[first + q] != BinExt::ZERO {
-                        self.block(&a[at..at + block_rows], &b[at..at + block_rows], &mut m);
+                        self.block(&a[at..at + block_rows * WORDS], &b[at..at + block_rows * WORDS], &mut m);
                     }
                     for i in 0..BITS {
                         by_point[i * RUN + q] = m[i];
@@ -399,11 +410,12 @@ impl SkipDomain {
     pub fn products_by_definition(&self, tau: &[BinExt], a: &[u64], b: &[u64]) -> [BinExt; BITS] {
         let eq = eq_table(tau);
         let weights: Vec<[BinExt; BITS]> = (0..BITS).map(|i| self.bit_weights(self.points[BITS + i])).collect();
-        let at = |w: &[BinExt; BITS], p: u64| (0..BITS).filter(|j| (p >> j) & 1 == 1).fold(BinExt::ZERO, |acc, j| acc ^ w[j]);
+        let at = |w: &[BinExt; BITS], p: &[u64]| (0..BITS).filter(|j| (p[j / 64] >> (j % 64)) & 1 == 1).fold(BinExt::ZERO, |acc, j| acc ^ w[j]);
         core::array::from_fn(|i| {
             let mut acc = BinExt::ZERO;
-            for x in 0..a.len() {
-                acc ^= eq[x] * at(&weights[i], a[x]) * at(&weights[i], b[x]);
+            for x in 0..eq.len() {
+                let r = WORDS * x..WORDS * x + WORDS;
+                acc ^= eq[x] * at(&weights[i], &a[r.clone()]) * at(&weights[i], &b[r]);
             }
             acc
         })
@@ -412,7 +424,7 @@ impl SkipDomain {
 
 #[cfg(target_arch = "x86_64")]
 mod x86 {
-    use super::{BITS, BinExt, GF2_64, SkipDomain};
+    use super::{BITS, BinExt, GF2_64, SkipDomain, WORDS};
     use core::arch::x86_64::*;
 
     pub(super) fn available() -> bool {
@@ -424,19 +436,27 @@ mod x86 {
         })
     }
 
-    /// The values on `Lambda` of a row: eight table lines, line `c` with its eight quadwords
-    /// permuted by `q -> q ^ c`.
+    /// The values on `Lambda` of a row of two words, as two halves of 64 bytes: sixteen table
+    /// lines, line `c` with its sixteen quadwords permuted by `q -> q ^ c` (within each half for
+    /// `c < 8`, across the halves for `c >= 8`).
     #[inline]
     #[target_feature(enable = "avx512f,avx512bw,gfni")]
-    unsafe fn extend(d: &SkipDomain, perm: &[__m512i; 8], p: u64) -> __m512i {
-        // SAFETY: every `Line` is 64 readable bytes at a 64-byte boundary.
+    unsafe fn extend(d: &SkipDomain, perm: &[__m512i; 8], p: &[u64]) -> [__m512i; 2] {
+        // SAFETY: every `Line` is 128 readable bytes at a 64-byte boundary.
         unsafe {
-            let line = |c: usize| _mm512_load_si512(d.lde[((p >> (8 * c)) & 0xff) as usize].0.as_ptr().cast());
-            let mut acc = line(0);
-            for c in 1..8 {
-                acc = _mm512_xor_si512(acc, _mm512_permutexvar_epi64(perm[c], line(c)));
+            let line = |c: usize| {
+                let at = d.lde[((p[c / 8] >> (8 * (c % 8))) & 0xff) as usize].0.as_ptr();
+                (_mm512_load_si512(at.cast()), _mm512_load_si512(at.add(64).cast()))
+            };
+            let (mut lo, mut hi) = line(0);
+            for c in 1..16 {
+                let (l, h) = line(c);
+                let pc = perm[c % 8];
+                let (to_lo, to_hi) = if c < 8 { (l, h) } else { (h, l) };
+                lo = _mm512_xor_si512(lo, _mm512_permutexvar_epi64(pc, to_lo));
+                hi = _mm512_xor_si512(hi, _mm512_permutexvar_epi64(pc, to_hi));
             }
-            acc
+            [lo, hi]
         }
     }
 
@@ -448,23 +468,27 @@ mod x86 {
                 let c = c as i64;
                 _mm512_setr_epi64(c, 1 ^ c, 2 ^ c, 3 ^ c, 4 ^ c, 5 ^ c, 6 ^ c, 7 ^ c)
             });
-            for (k, (a64, b64)) in a.chunks(64).zip(b.chunks(64)).enumerate() {
+            for (k, (a64, b64)) in a.chunks(64 * WORDS).zip(b.chunks(64 * WORDS)).enumerate() {
                 let mut limb = [0u64; BITS];
-                for (j, (a8, b8)) in a64.chunks(8).zip(b64.chunks(8)).enumerate() {
-                    let mut y = _mm512_setzero_si512();
+                for (j, (a8, b8)) in a64.chunks(8 * WORDS).zip(b64.chunks(8 * WORDS)).enumerate() {
+                    let mut y = [_mm512_setzero_si512(); 2];
                     let mut any = false;
-                    for (t, (&ar, &br)) in a8.iter().zip(b8).enumerate() {
-                        if ar == 0 || br == 0 {
+                    for (t, (ar, br)) in a8.chunks_exact(WORDS).zip(b8.chunks_exact(WORDS)).enumerate() {
+                        if ar.iter().all(|&x| x == 0) || br.iter().all(|&x| x == 0) {
                             continue;
                         }
                         any = true;
-                        let prod = _mm512_gf2p8mul_epi8(extend(d, &perm, ar), extend(d, &perm, br));
-                        let weighted = if t == 0 { prod } else { _mm512_gf2p8mul_epi8(prod, _mm512_set1_epi8(1i8 << t)) };
-                        y = _mm512_xor_si512(y, weighted);
+                        let (ea, eb) = (extend(d, &perm, ar), extend(d, &perm, br));
+                        for h in 0..2 {
+                            let prod = _mm512_gf2p8mul_epi8(ea[h], eb[h]);
+                            let weighted = if t == 0 { prod } else { _mm512_gf2p8mul_epi8(prod, _mm512_set1_epi8(1i8 << t)) };
+                            y[h] = _mm512_xor_si512(y[h], weighted);
+                        }
                     }
                     if any {
-                        let mut bytes = [0u8; 64];
-                        _mm512_storeu_si512(bytes.as_mut_ptr().cast(), y);
+                        let mut bytes = [0u8; BITS];
+                        _mm512_storeu_si512(bytes.as_mut_ptr().cast(), y[0]);
+                        _mm512_storeu_si512(bytes.as_mut_ptr().add(64).cast(), y[1]);
                         let tab = &d.pack[j];
                         for i in 0..BITS {
                             limb[i] ^= tab[bytes[i] as usize];
@@ -479,7 +503,8 @@ mod x86 {
     }
 }
 
-/// One region of a skip zerocheck, for the prover: `2^v` rows `a`, `b`, and its `C` side summed
+/// One region of a skip zerocheck, for the prover: `2^v` rows `a`, `b` of [`WORDS`] words each,
+/// and its `C` side summed
 /// by column, `c_s[j] = sum_x eq(tau[..v], x) C[x]_j` (which the caller derives from what is
 /// committed; for rows that satisfy `A & B = C` it is also `sum_x eq(tau[..v], x) (A & B)[x]_j`).
 pub struct SkipRegion {
@@ -531,7 +556,7 @@ pub fn prove(
     tx: &mut Tx<'_>,
 ) -> (SkipProof, SkipOutcome) {
     let d = domain();
-    let vars: Vec<usize> = regions.iter().map(|r| r.a.len().trailing_zeros() as usize).collect();
+    let vars: Vec<usize> = regions.iter().map(|r| (r.a.len() / WORDS).trailing_zeros() as usize).collect();
     assert!(vars.first() == Some(&tau.len()) && vars.windows(2).all(|w| w[0] >= w[1]), "regions largest first");
     let scalars = region_scalars(tau, alpha, &vars);
     let mut phase = crate::slab::PhaseTimer::start();
@@ -555,7 +580,7 @@ pub fn prove(
         .zip(&alpha_powers)
         .map(|((r, u), &weight)| ProductRegion { weight, claim: dot(&all[..BITS], &r.c_s) ^ dot(&all[BITS..], u), a: r.a, b: r.b })
         .collect();
-    let (rows, point, finals) = prove_product_rows(tau, &bitw, product_regions, label_rows, tx);
+    let (rows, point, finals) = prove_product_rows(tau, &bitw[..], product_regions, label_rows, tx);
     phase.lap("skip: row rounds");
     (SkipProof { skip, rows }, SkipOutcome { lambda, point, finals })
 }
