@@ -196,7 +196,8 @@ const CONSERVATION_K4_WPROG: &[u8] =
 const CONSERVATION_K4_SHA256: &str =
     "d80cb7cbe89e8875738aeab4cf136c5ea129495c235aab2e92f070d1ef650fef";
 
-/// `STEP_WPRG_WEIGHTS` row chunk keeping each crank over the 440-row kernel under `1.4M CU`.
+/// Rows per `STEP_WPRG_WEIGHTS` substep: a 224-row substep of this kernel's rows measured under
+/// `1.4M CU`. The 222-row kernel takes one; the packed schedule is profiled, not fixed.
 const CONSERVATION_K4_ROW_CHUNK: u16 = 224;
 
 /// Input words `7` (native asset id) and `8` (burned fee) of the kernel's 25-word environment.
@@ -1169,7 +1170,7 @@ fn litesvm_sbfv3_benchmark2_conservation_k4_b1_and_mmr() {
         &proved.proof_bytes,
     );
     h.freeze_stage(vk_pda, st_prof).unwrap();
-    let mut prof_total = 0u64;
+    let mut profile: Vec<(String, u64)> = Vec::new();
     println!("  [Substep CU profile]:");
     loop {
         let acc = h.svm.get_account(&st_prof).unwrap();
@@ -1178,10 +1179,17 @@ fn litesvm_sbfv3_benchmark2_conservation_k4_b1_and_mmr() {
         }
         let lbl = step_name(acc.data[STAGE_CRANK_STEP], acc.data[STAGE_TREE_CURSOR]);
         let cu = h.crank(vk_pda, st_prof, 1, CONSERVATION_K4_ROW_CHUNK).unwrap().compute_units_consumed;
-        prof_total += cu;
         println!("    - {lbl}: {cu} CU");
+        profile.push((lbl, cu));
     }
-    println!("  [Substep sum]: {prof_total} CU");
+    let costs: Vec<u64> = profile.iter().map(|&(_, cu)| cu).collect();
+    let weight_steps = profile.iter().filter(|(lbl, _)| lbl == "WprgWeights").count();
+    assert_eq!(
+        weight_steps,
+        vk_view.wprg.num_and_rows.div_ceil(CONSERVATION_K4_ROW_CHUNK as usize),
+        "one WprgWeights substep per row chunk"
+    );
+    println!("  [Substep sum]: {} CU over {} substeps", costs.iter().sum::<u64>(), costs.len());
     // A stage verified under `vk_digest` is foreign to an MMR pinned to `foreign_vk`.
     custom(h.finalize_append_mmr(st_prof, foreign_pinned_mmr).unwrap_err(), ERR_VK_MISMATCH);
     let rejected_mmr = h.svm.get_account(&foreign_pinned_mmr).unwrap();
@@ -1203,20 +1211,19 @@ fn litesvm_sbfv3_benchmark2_conservation_k4_b1_and_mmr() {
     let stage_rent = h.svm.get_balance(&st_pack).unwrap();
     let freeze_cu = h.freeze_stage(vk_pda, st_pack).unwrap().compute_units_consumed;
 
-    // 15 substeps (no ShoutRead; 440 rows in two 224-row WprgWeights chunks; 4 inner trees)
-    // packed into 10 cranks.
-    let schedule = [
-        (1u8, "Crank1:Outer"),
-        (1u8, "Crank2:PubInner"),
-        (1u8, "Crank3:WprgWeights(rows 0..224)"),
-        (2u8, "Crank4:WprgWeights(rows 224..440)+InnerFinal"),
-        (2u8, "Crank5:RingSwitch(d4)+BfSumcheck+Wf0"),
-        (1u8, "Crank6:BfWf1+Mask+PoW+Dom"),
-        (2u8, "Crank7:Tree0Leaves+Tree0Merkle"),
-        (1u8, "Crank7b:InnerTree1"),
-        (2u8, "Crank8:InnerTree2+InnerTree3"),
-        (2u8, "Crank9:InnerTree4+FinalPoly"),
-    ];
+    // The measured substeps (no ShoutRead; 4 inner trees) packed in order into cranks, so the
+    // schedule follows the kernel the Lean compiler emits instead of a fixed row count.
+    let mut next = 0;
+    let schedule: Vec<(u8, String)> = profiled_schedule(&costs)
+        .into_iter()
+        .enumerate()
+        .map(|(k, n)| {
+            let names: Vec<&str> = profile[next..next + n as usize].iter().map(|(l, _)| l.as_str()).collect();
+            next += n as usize;
+            (n, format!("Crank{}:{}", k + 1, names.join("+")))
+        })
+        .collect();
+    let schedule: Vec<(u8, &str)> = schedule.iter().map(|(n, l)| (*n, l.as_str())).collect();
     let crank_cus = h.run_packed_cranks(vk_pda, st_pack, &schedule, CONSERVATION_K4_ROW_CHUNK, true);
 
     let fin_meta = h.finalize_append_mmr(st_pack, mmr_pda).unwrap();
