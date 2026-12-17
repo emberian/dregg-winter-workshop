@@ -12,8 +12,9 @@ of `key` (`rowZ`). This file proves, from `Sat`:
 * `ec_gq`: every addition row reads the output of row `0` as its `G + Q` (`gq_pull`);
 * `fin_xc`: `fin` and `key` hold the same `xc` (`xc_bus`).
 
-`ECfg.Pre` collects the closed facts about preprocessed and public columns, checked for P-256 by
-evaluation in the kernel.
+`ECfg.Pre` collects the closed facts about preprocessed and public columns. The preprocessed
+columns of `ec` hold on every configuration (`pre_i` .. `pre_chl`, `pre_wa` from one lookup per
+accumulator limb); the rest are checked for P-256 by evaluation in the kernel.
 -/
 
 namespace Dsig.Emit.P256
@@ -40,6 +41,35 @@ structure Pre : Prop where
   pubEc : ∀ k ∈ c.ecPubCols, isPubCol c.ecTable k = true
   pubFin : ∀ k ∈ limbCols "e" c.L, isPubCol c.finTable k = true
   pubKey : ∀ k ∈ limbCols "qx" c.L ++ limbCols "qy" c.L, isPubCol c.keyTable k = true
+
+/-- A preprocessed column that `t` finds as `c.pre name f` reads `f r` on each row below `c.rows`. -/
+theorem preVal_of_find {t : EmitTable} {name : String} {f : Nat → Nat}
+    (h : t.columns.find? (fun k => k.name == name) = some (c.pre name f)) {r : Nat} (hr : r < c.rows) :
+    preVal t r name = some (f r) := by
+  simp only [preVal, h, ECfg.pre, List.getElem?_map, List.getElem?_range hr, Option.map_some,
+    Option.getD_some]
+
+/-! The first five columns of `ec` (`ecPreCols`) are `Pre`'s first five facts on every
+configuration; `pre_wa` reduces the accumulator weights to one column lookup per limb. -/
+
+theorem pre_i : ∀ r < c.rows, preVal c.ecTable r "i" = some r := fun _ _ => rfl
+
+theorem pre_kd : ∀ r < c.rows, preVal c.ecTable r "kd" = some (if 2 ≤ r ∧ r % 2 = 0 then 1 else 0) :=
+  fun _ hr => c.preVal_of_find (f := fun r => if 2 ≤ r ∧ r % 2 = 0 then 1 else 0) rfl hr
+
+theorem pre_ka : ∀ r < c.rows, preVal c.ecTable r "ka" = some (if r % 2 = 1 then 1 else 0) :=
+  fun _ hr => c.preVal_of_find (f := fun r => if r % 2 = 1 then 1 else 0) rfl hr
+
+theorem pre_kg : ∀ r < c.rows, preVal c.ecTable r "kg" = some (if r = 0 then 1 else 0) :=
+  fun _ hr => c.preVal_of_find (f := fun r => if r = 0 then 1 else 0) rfl hr
+
+theorem pre_chl : ∀ r < c.rows, preVal c.ecTable r "chl" = some (if 1 ≤ r then 1 else 0) :=
+  fun _ hr => c.preVal_of_find (f := fun r => if 1 ≤ r then 1 else 0) rfl hr
+
+theorem pre_wa (h : ∀ j < c.UL, c.ecTable.columns.find? (fun k => k.name == s!"wa{j}") =
+      some (c.pre s!"wa{j}" (c.waVal j))) :
+    ∀ j < c.UL, ∀ r < c.rows, preVal c.ecTable r s!"wa{j}" = some (c.waVal j r) :=
+  fun j hj _ hr => c.preVal_of_find (h j hj) hr
 
 theorem find_ec : (ecdsaDescriptor c).tables.find? (fun t => t.name == "ec") = some c.ecTable :=
   List.find?_cons_of_pos (by rfl)
