@@ -804,7 +804,393 @@ theorem vec_of_digest {h : Vector UInt32 8} {f : Nat → BitVec 64}
   have := congrArg (fun v : Vector UInt32 8 => v[i]!) v
   simpa [hi] using this
 
+theorem termAtBlocks_reads (add : Bool) (acc : Nat × Nat) (o : Option (Nat × Nat)) :
+    ∀ blk ∈ termAtBlocks add acc o, blk.templateShoutReads = [] := by
+  intro blk hb
+  match o with
+  | none => simp [termAtBlocks] at hb
+  | some (l, b) =>
+    simp only [termAtBlocks, List.mem_singleton] at hb
+    subst hb; rfl
+
+theorem stepBlocks_reads : ∀ (ps : List Placed) (acc : Nat × Nat),
+    ∀ blk ∈ stepBlocks ps acc, blk.templateShoutReads = []
+  | [], _ => by simp [stepBlocks]
+  | q :: ps, acc => by
+    intro blk hb
+    simp only [stepBlocks, changeBlocks, List.mem_append] at hb
+    rcases hb with (hb | hb) | hb
+    · exact termAtBlocks_reads _ _ _ blk hb
+    · exact termAtBlocks_reads _ _ _ blk hb
+    · exact stepBlocks_reads ps _ blk hb
+
+theorem serialize_getD (r : Raw) (q : Nat) (hq : q < 2048) :
+    (serialize r).getD q 0 =
+      UInt8.ofNat (if q % 2 = 0 then (r ⟨q / 2, by omega⟩).val % 256 else (r ⟨q / 2, by omega⟩).val / 256) := by
+  simp only [serialize, List.getD_eq_getElem?_getD, List.getElem?_ofFn, hq, ↓reduceDIte, Option.getD_some]
+
+theorem link_byte (v : BitVec 64) (q : Nat) :
+    beByte (u v) (3 - q % 2) =
+      UInt8.ofNat (if q % 2 = 0 then v.toNat % 65536 % 256 else v.toNat % 65536 / 256) := by
+  rcases Nat.mod_two_eq_zero_or_one q with e | e
+  · rw [e]; exact (PanZk.Solana.BankSlab.beByte_low v).1
+  · rw [e]; exact (PanZk.Solana.BankSlab.beByte_low v).2
+
+/-- The changes of a bank's table, grouped by address. -/
+def tableOf (cs : List PanZk.Solana.Change) : List G := group (Chain.delta cs).pre (Chain.delta cs).post
+
+/-- **Every bank step has a satisfying trace of the circuit at its shape.** For a parent state
+whose vector opens from its bank hash, a block and a child state making a `Chain.Step`, and any
+public words reading the parent and child bank hashes, the signature count and the last
+blockhash, the circuit of the block's shape (`shapeOf (tableOf b.changes)`) has a satisfying
+trace. The public words' high 32 bits are free: the circuit reads only their low halves and
+copies the parent hash words into the opening's outputs.
+
+Who discharges the hypotheses: `htree` is `TermComplete.TreeFill` (the BLAKE3 compressions of
+every image can be filled in), proved from the run order of `termInsts`; `st` and `op` are the
+bank and the parent opening the fold's statement provides (`fold_complete`); the public words
+are the claim's. -/
+theorem stepCircuit_complete (htree : TreeFill) {ph : Bytes} {pr : Raw} {b : Chain.Block}
+    {c : Chain.State} (st : Chain.Step ⟨ph, pr⟩ b c) (op : FoldChain.Opened ph pr)
+    (p : List (BitVec 64)) (hp : p.length = 26) (hph : parentHash p = ph) (hch : childHash p = c.hash)
+    (hsig : signatures p = b.signatures) (hlast : lastHash p = b.last) :
+    ∃ w, (stepCircuit (shapeOf (tableOf b.changes))).Sat p w := by
+  obtain ⟨fill, hfill⟩ := term_of_val htree
+  obtain ⟨hok, hinc, _, hold, hnew⟩ := group_of_shape st.shape
+  obtain ⟨x, xl, hx⟩ := op
+  generalize hgs : tableOf b.changes = gs at *
+  have hgs' : group (Chain.delta b.changes).pre (Chain.delta b.changes).post = gs := hgs
+  rw [hgs'] at hok hinc hold hnew
+  let innerW := padWord (inner p) 72 2
+  let outerW := padWord (sha256 (inner p) ++ serialize (rawOut fill pr gs)) 2080 33
+  let openW := padWord (x ++ serialize pr) 2080 33
+  let W := traceOf fill p pr x gs
+  have ob0 : changesBase ≤ openBase (shapeOf gs) := placeEnd_ge (shapeOf gs) changesBase
+  have cb : changesBase = 1864 := rfl
+  have Wb : ∀ k, k < 840 → W k = bankVal p innerW outerW k := fun k hk => by
+    show traceOf fill p pr x gs k = _
+    rw [traceOf, if_pos hk]
+  have Wpar : ∀ i (hi : i < 1024), W (840 + i) = BitVec.ofNat 64 (pr ⟨i, hi⟩).val := fun i hi => by
+    show traceOf fill p pr x gs _ = _
+    rw [traceOf, if_neg (by omega), if_pos (by omega), parentVal, dif_pos (by omega)]
+    simp only [Nat.add_sub_cancel_left]
+  have Wst : ∀ k, changesBase ≤ k → k < placeEnd (shapeOf gs) changesBase → W k = stepVal fill gs changesBase (av0 pr) k :=
+    fun k h1 h2 => by
+      show traceOf fill p pr x gs k = _
+      rw [traceOf, if_neg (by omega), if_neg (by omega)]
+      exact if_pos h2
+  have Wop : ∀ o, W (openBase (shapeOf gs) + o) = openVal p openW o := fun o => by
+    show traceOf fill p pr x gs _ = _
+    rw [traceOf, if_neg (by omega), if_neg (by omega), if_neg (by omega), Nat.add_sub_cancel_left]
+  have hA : ∀ i, W (accAt parentAccA i) = av0 pr i := fun i => by
+    rw [accAt_parentAccA, parentAcc, PanZk.Solana.BankSlab.bankWords, Wpar i.val i.isLt]; rfl
+  have steps := steps_complete fill hfill W gs changesBase parentAccA (av0 pr) hok hinc Wst hA
+  -- the child vector
+  have rows : ∀ r ∈ (stepRows (place (shapeOf gs) changesBase) parentAccA).1, r.Sat W := fun r hr =>
+    (stepRows_cov _ _ r hr).sat steps.1 steps.2.1
+  have wf : ∀ c ∈ shapeOf gs, c.WF := fun c hc => by
+    obtain ⟨g, hg, rfl⟩ := List.mem_map.1 hc
+    exact shapeOne_wf g (hok g hg)
+  have sound := stepRows_sound W (shapeOf gs) changesBase parentAccA wf rows steps.2.2.1
+  have raw : rawOut fill pr gs = c.raw := by
+    have adv : rawOut fill pr gs = Chain.advance pr (gs.map FoldChain.toChange) := by
+      funext i
+      apply Fin.ext
+      have a := sound.2.2 i
+      have imgs := congrArg (fun l => (l.map fun q => latOpt q.2 i - latOpt q.1 i).sum) steps.2.2.2.2.2
+      simp only [List.map_map, Function.comp_def] at imgs
+      rw [imgs, hA, steps.2.2.2.1 i] at a
+      have p0 : ((av0 pr i).toNat : Int) % 65536 = ((pr i).val : Int) := by
+        simp only [av0, BitVec.toNat_ofNat]; have := (pr i).isLt; omega
+      rw [p0] at a
+      have tot := FoldChain.total_eq gs i
+      unfold FoldChain.total at tot
+      show (stepOut fill gs changesBase (av0 pr) i).toNat % 65536 = _
+      simp only [Chain.advance, SignedDifference.advance, SignedDifference.net,
+        FoldChain.delta_changes gs hok, FoldChain.sum_side, Chain.rawInt]
+      omega
+    have dl : Chain.delta (gs.map FoldChain.toChange) = Chain.delta b.changes := by
+      rw [FoldChain.delta_changes gs hok, hold, hnew]
+    rw [adv, st.raw]
+    funext i
+    apply Fin.ext
+    simp only [Chain.advance, dl]
+  -- the three digests
+  have innerDig : sha256 (inner p) = digestBytes (iterW innerW 2 shaH0) :=
+    sha256_padWord _ 72 2 (inner_length p) rfl
+  have hdig : ∀ i, i < 8 → u (pw p (18 + i)) = (iterW outerW 33 shaH0)[i]! := by
+    refine vec_of_digest (f := fun i => pw p (18 + i)) ?_
+    show childHash p = _
+    rw [hch, st.hash, PanZk.Solana.BankSlab.bankHash, ← raw, ← hph, ← hsig, ← hlast, ← inner_eq]
+    exact sha256_padWord _ 2080 33 (by simp [Chain.sha256_length, PanZk.Solana.BankSlab.serialize_length]) rfl
+  have hpar : ∀ i, i < 8 → u (pw p i) = (iterW openW 33 shaH0)[i]! := by
+    refine vec_of_digest (f := fun i => pw p i) ?_
+    rw [← parentHash_digest, hph, hx]
+    exact sha256_padWord _ 2080 33 (by simp [xl, PanZk.Solana.BankSlab.serialize_length]) rfl
+  -- the bank hash
+  have hinner := chain_complete W (PanZk.Solana.BankSlab.ivWord 0) (PanZk.Solana.BankSlab.innerMsg 0)
+    (PanZk.Solana.BankSlab.innerOut 0) (inner p) 72 2
+    (fun i hi => by
+      simp only [PanZk.Solana.BankSlab.ivWord, Nat.zero_add]
+      rw [Wb i (by omega), bankVal, if_pos hi]; rfl)
+    (fun j hj => by
+      simp only [PanZk.Solana.BankSlab.innerMsg, Nat.zero_add]
+      rw [Wb _ (by omega), bankVal, if_neg (by omega)]
+      by_cases j18 : j < 18
+      · rw [if_pos (by omega), Nat.add_sub_cancel_left]; exact u_pw_inner p j j18
+      · rw [if_neg (by omega), if_pos (by omega), Nat.add_sub_cancel_left, u_ofU])
+    (fun k hk i hi => by
+      simp only [PanZk.Solana.BankSlab.innerOut, Nat.zero_add]
+      rw [Wb _ (by omega), bankVal, if_neg (by omega), if_neg (by omega), if_neg (by omega),
+        if_pos (by omega), outW, u_ofU,
+        show 40 + 8 * k + i - 40 = 8 * k + i by omega, show (8 * k + i) / 8 = k by omega,
+        show (8 * k + i) % 8 = i by omega])
+  have houter := chain_complete W (PanZk.Solana.BankSlab.ivWord 0) (PanZk.Solana.BankSlab.outerMsg 0)
+    (PanZk.Solana.BankSlab.outerOut 0) (sha256 (inner p) ++ serialize (rawOut fill pr gs)) 2080 33
+    (fun i hi => by
+      simp only [PanZk.Solana.BankSlab.ivWord, Nat.zero_add]
+      rw [Wb i (by omega), bankVal, if_pos hi]; rfl)
+    (fun j hj => by
+      simp only [PanZk.Solana.BankSlab.outerMsg, PanZk.Solana.BankSlab.innerOut, Nat.zero_add]
+      by_cases j8 : j < 8
+      · rw [if_pos j8, Wb _ (by omega), bankVal, if_neg (by omega), if_neg (by omega), if_neg (by omega),
+          if_pos (by omega), outW, u_ofU, show 40 + 8 + j - 40 = 8 + j by omega,
+          show (8 + j) / 8 = 1 by omega, show (8 + j) % 8 = j by omega]
+        show _ = padWord (sha256 (inner p) ++ serialize (rawOut fill pr gs)) 2080 33 j
+        rw [innerDig, padWord_digest _ _ _ _ _ j8 (by decide)]
+      · rw [if_neg j8, Wb _ (by omega), bankVal, if_neg (by omega), if_neg (by omega), if_neg (by omega),
+          if_neg (by omega), if_pos (by omega), u_ofU, show 56 + (j - 8) - 48 = j by omega])
+    (fun k hk i hi => by
+      simp only [PanZk.Solana.BankSlab.outerOut, Nat.zero_add]
+      by_cases k32 : k < 32
+      · rw [Wb _ (by omega), bankVal, if_neg (by omega), if_neg (by omega), if_neg (by omega),
+          if_neg (by omega), if_neg (by omega), if_pos (by omega), outW, u_ofU,
+          show 576 + 8 * k + i - 576 = 8 * k + i by omega, show (8 * k + i) / 8 = k by omega,
+          show (8 * k + i) % 8 = i by omega]
+      · have k32 : k = 32 := by omega
+        subst k32
+        rw [Wb _ (by omega), bankVal, if_neg (by omega), if_neg (by omega), if_neg (by omega),
+          if_neg (by omega), if_neg (by omega), if_neg (by omega),
+          show 576 + 8 * 32 + i - 814 = 18 + i by omega]
+        exact hdig i hi)
+  -- the parent opening
+  have hopen := chain_complete W (openIvAt (openBase (shapeOf gs))) (openMsgAt (openBase (shapeOf gs))) (openOutAt (openBase (shapeOf gs)))
+    (x ++ serialize pr) 2080 33
+    (fun i hi => by rw [openIvAt, Wop, openVal, if_pos hi]; rfl)
+    (fun j hj => by
+      rw [openMsgAt, Nat.add_assoc, Wop, openVal, if_neg (by omega), if_pos (by omega), u_ofU,
+        Nat.add_sub_cancel_left])
+    (fun k hk i hi => by
+      rw [openOutAt, Nat.add_assoc, Nat.add_assoc, Wop, openVal, if_neg (by omega), if_neg (by omega)]
+      by_cases k32 : k < 32
+      · rw [if_pos (by omega), outW, u_ofU, show 536 + (8 * k + i) - 536 = 8 * k + i by omega,
+          show (8 * k + i) / 8 = k by omega, show (8 * k + i) % 8 = i by omega]
+      · have k32 : k = 32 := by omega
+        subst k32
+        rw [if_neg (by omega), show 536 + (8 * 32 + i) - 792 = i by omega]
+        exact hpar i hi)
+  -- the byte links
+  have link1 := linkBlock_complete (stepRows (place (shapeOf gs) changesBase) parentAccA).2 56 W fun q hq => by
+    rw [steps.2.2.2.1, Wb _ (by omega), bankVal, if_neg (by omega), if_neg (by omega), if_neg (by omega),
+      if_neg (by omega), if_pos (by omega), u_ofU, show 56 + q / 4 - 48 = (32 + q) / 4 by omega,
+      show q % 4 = (32 + q) % 4 by omega, padWord_beByte, padded, if_pos (by omega),
+      PanZk.Zkvm.Sha256XorAnd.getD_append_right (by rw [Chain.sha256_length]; omega), Chain.sha256_length,
+      show 32 + q - 32 = q by omega, serialize_getD _ _ hq, link_byte]
+    rfl
+  have link2 := linkBlock_complete parentAccA (openBase (shapeOf gs) + 16) W fun q hq => by
+    rw [hA, show openBase (shapeOf gs) + 16 + q / 4 = openBase (shapeOf gs) + (8 + (32 + q) / 4) by omega, Wop, openVal,
+      if_neg (by omega), if_pos (by omega), u_ofU, Nat.add_sub_cancel_left,
+      show q % 4 = (32 + q) % 4 by omega, padWord_beByte, padded, if_pos (by omega),
+      PanZk.Zkvm.Sha256XorAnd.getD_append_right (by omega), xl, show 32 + q - 32 = q by omega,
+      serialize_getD _ _ hq, link_byte, av0, BitVec.toNat_ofNat]
+    have := (pr ⟨q / 2, by omega⟩).isLt
+    rw [Nat.mod_eq_of_lt (by omega : (pr ⟨q / 2, by omega⟩).val < 2 ^ 64), Nat.mod_eq_of_lt this]
+  refine ⟨W, ⟨?_, ?_, ?_, by simp [stepCircuit], ?_⟩, ?_⟩
+  · simp [stepCircuit, hp]
+  · intro k hk hkw
+    have pw' := BankKey.pub_words (PanZk.Solana.BankSlab.innerMsg 0) (PanZk.Solana.BankSlab.digestBase 0 + ·)
+    have k26 : k < 26 := by rw [← hp]; exact hk
+    have h : (stepCircuit (shapeOf gs)).base.pubIoWords[k]? =
+        some (if k < 18 then 8 + k else 832 + (k - 18)) := by
+      show ((List.range 18).map (PanZk.Solana.BankSlab.innerMsg 0) ++
+        (List.range 8).map (PanZk.Solana.BankSlab.digestBase 0 + ·))[k]? = _
+      by_cases k18 : k < 18
+      · rw [pw'.2.1 k k18, if_pos k18]; simp [PanZk.Solana.BankSlab.innerMsg]
+      · have := pw'.2.2 (k - 18) (by omega)
+        rw [show 18 + (k - 18) = k by omega] at this
+        rw [this, if_neg k18]
+        simp [PanZk.Solana.BankSlab.digestBase, PanZk.Solana.BankSlab.outerOut]
+    obtain ⟨_, get⟩ := List.getElem?_eq_some_iff.1 h
+    rw [get, ← pw_getElem p k hk]
+    split
+    · rw [Wb _ (by omega), bankVal, if_neg (by omega), if_pos (by omega),
+        show 8 + k - 8 = k by omega]
+    · rw [Wb _ (by omega), bankVal, if_neg (by omega), if_neg (by omega), if_neg (by omega),
+        if_neg (by omega), if_neg (by omega), if_neg (by omega), show 832 + (k - 18) - 814 = k by omega]
+  · intro r hr
+    simp only [SlabCircuit.allAndRows, stepCircuit, List.mem_append, List.mem_flatMap,
+      List.mem_cons, List.not_mem_nil, or_false] at hr
+    rcases hr with ⟨blk, (hb | rfl | rfl), hr⟩ | ((hr | hr) | hr)
+    · exact steps.2.1 blk hb r hr
+    · exact link1 r hr
+    · exact link2 r hr
+    · exact steps.1 r hr
+    · simp only [bankFixed, List.mem_append] at hr
+      rcases hr with hr | hr
+      · exact hinner.1 r hr
+      · exact houter.1 r hr
+    · simp only [openFixedAt, List.mem_append] at hr
+      rcases hr with hr | hr
+      · exact hopen.1 r hr
+      · obtain ⟨j, hj, rfl⟩ := List.mem_map.1 hr
+        have hj := List.mem_range.1 hj
+        rw [eqLin_sat_iff, eval_word, eval_word, openOutAt, PanZk.Solana.BankSlab.innerMsg,
+          show openBase (shapeOf gs) + 536 + 8 * 32 + j = openBase (shapeOf gs) + (792 + j) by omega, Wop, openVal,
+          if_neg (by omega), if_neg (by omega), if_neg (by omega), Nat.zero_add, Wb _ (by omega),
+          bankVal, if_neg (by omega), if_pos (by omega), show 792 + j - 792 = j by omega,
+          show 8 + j - 8 = j by omega]
+  · intro rd hrd
+    exfalso
+    simp only [SlabCircuit.allShoutReads, List.mem_append, List.mem_flatMap] at hrd
+    rcases hrd with ⟨blk, hb, hrd⟩ | hrd
+    · have e : blk.templateShoutReads = [] := by
+        simp only [stepCircuit, List.mem_append, List.mem_cons, List.not_mem_nil, or_false] at hb
+        rcases hb with hb | rfl | rfl
+        · exact stepBlocks_reads _ _ blk hb
+        · rfl
+        · rfl
+      simp [UniformRowBlock.unrollReads, e] at hrd
+    · simp [stepCircuit] at hrd
+  · intro blk hb
+    simp only [stepCircuit, List.mem_cons, List.not_mem_nil, or_false] at hb
+    rcases hb with rfl | rfl
+    · exact steps.2.2.1
+    · intro y hy
+      rcases List.mem_append.1 hy with hy | hy
+      · rcases List.mem_append.1 hy with hy | hy
+        · exact hinner.2 y hy
+        · exact houter.2 y hy
+      · exact hopen.2 y hy
+
 end Trace
+
+/-! ## The key of a bank's shape proves every bank the fold accepts -/
+
+section Key
+
+open Dsig Dsig.Compiler
+open Dsig.Compiler.SlabCall (ofSlabArx ofSlabArx_sat)
+open BankKey (Bank Shape bankKey bankCanon ArxRels shapeOk changeOk parentHash childHash words words_reads)
+
+theorem changeOk_of_wf {c : Change} (h : c.WF) : changeOk c = true := by
+  obtain ⟨o, n, d⟩ := c
+  obtain ⟨hp, ho, hn, hd⟩ := h
+  simp only at hp ho hn hd
+  cases o with
+  | none =>
+    cases n with
+    | none => simp at hp
+    | some l => have := hn l rfl; simp [changeOk, this.1, this.2]
+  | some l =>
+    have := ho l rfl
+    cases n with
+    | none => simp [changeOk, this.1, this.2]
+    | some l' =>
+      have := hn l' rfl
+      have h1 := ho l rfl
+      by_cases e : l = l'
+      · subst e; simp [changeOk, h1.1, h1.2, hd l rfl rfl]
+      · simp [changeOk, h1.1, h1.2, this.1, this.2, e]
+
+theorem agrees (R : SlabKey.Rels) (hR : ArxRels R) (s : Shape) :
+    SlabKey.Agrees R (ofSlabArx (stepCircuit s)) := by
+  intro b hb i o
+  simp only [ofSlabArx, stepCircuit, List.map_cons, List.map_nil, List.mem_cons, List.not_mem_nil,
+    or_false] at hb
+  rcases hb with rfl | rfl
+  · exact hR.blake3 i o
+  · exact hR.sha256 i o
+
+/-- **The key of a bank's table proves the bank.** Public words of length 26 for which `Bank n`
+holds are proved by the key of the shape of that bank's table. Who discharges the hypotheses:
+`htree` as in `stepCircuit_complete`; `hR` as in `bankCanon`. -/
+theorem bank_complete (htree : TreeFill) (R : SlabKey.Rels) (hR : ArxRels R) {n : Nat}
+    {p : List (BitVec 64)} (hp : p.length = 26) (h : Bank n p) :
+    ∃ (cs : List PanZk.Solana.Change) (k : SlabKey.Key), cs.length = n ∧
+      bankKey (shapeOf (tableOf cs)) = some k ∧ k.proves R p := by
+  obtain ⟨pr, cr, cs, len, st, op⟩ := h
+  obtain ⟨w, hw⟩ := stepCircuit_complete htree st op p hp rfl rfl rfl rfl
+  obtain ⟨hok, _, hlen, _, _⟩ := group_of_shape st.shape
+  have ok : shapeOk (shapeOf (tableOf cs)) = true := by
+    simp only [shapeOk, Bool.and_eq_true, List.all_eq_true, decide_eq_true_eq]
+    refine ⟨fun c hc => ?_, by simpa [shapeOf, tableOf] using hlen⟩
+    obtain ⟨g, hg, rfl⟩ := List.mem_map.1 hc
+    exact changeOk_of_wf (shapeOne_wf g (hok g hg))
+  refine ⟨cs, SlabKey.Circuit.key (ofSlabArx (stepCircuit (shapeOf (tableOf cs)))), len,
+    by simp [bankKey, ok], w, ?_⟩
+  exact (SlabKey.key_sat R _ (agrees R hR _) p w).2 ((ofSlabArx_sat _ p w).2 hw)
+
+/-- **On public words, the bank statement and the family of keys over shapes are one statement.**
+`p` holds 26 words and `Bank n p` for some `n` exactly when some shape's key `bankKey s` proves
+`p`. Who discharges the hypotheses: as in `bank_complete`. -/
+theorem bank_iff_key (htree : TreeFill) (R : SlabKey.Rels) (hR : ArxRels R) (p : List (BitVec 64)) :
+    ((∃ n, Bank n p) ∧ p.length = 26) ↔
+      ∃ (s : Shape) (k : SlabKey.Key), bankKey s = some k ∧ k.proves R p := by
+  constructor
+  · rintro ⟨⟨n, h⟩, hp⟩
+    obtain ⟨cs, k, _, hk, pr⟩ := bank_complete htree R hR hp h
+    exact ⟨_, k, hk, pr⟩
+  · rintro ⟨s, k, hk, ⟨w, hw⟩⟩
+    refine ⟨⟨s.length, (bankCanon R hR).sound s k hk p ⟨w, hw⟩⟩, ?_⟩
+    unfold bankKey at hk
+    split at hk
+    · cases hk
+      have := ((ofSlabArx_sat _ p w).1 ((SlabKey.key_sat R _ (agrees R hR _) p w).1 hw)).1.1
+      simpa [stepCircuit] using this
+    · cases hk
+
+/-- **The fold's statement of one bank is proved under the block's key.** `BankInv h0 h 1` gives a
+shape, the key of that shape and public words holding `h0` and `h` that the key proves. With
+`bankCanon.sound` and `BankKey.bank_fold`, the converse: the key family and the fold's one-bank
+statement are equivalent (`fold_iff_key`). Who discharges `htree`: as in `stepCircuit_complete`. -/
+theorem fold_complete (htree : TreeFill) (R : SlabKey.Rels) (hR : ArxRels R) {h0 h : Bytes}
+    (inv : FoldChain.BankInv h0 h 1) :
+    ∃ (s : Shape) (k : SlabKey.Key) (p : List (BitVec 64)), bankKey s = some k ∧ k.proves R p ∧
+      parentHash p = h0 ∧ childHash p = h := by
+  obtain ⟨s0, t, bs, len, e0, chain, eh, op⟩ := inv
+  cases chain with
+  | nil => simp at len
+  | snoc pre st =>
+    rename_i m bs' b
+    have nil : bs' = [] := by
+      rw [List.length_append, List.length_singleton] at len
+      exact List.eq_nil_of_length_eq_zero (by omega)
+    subst nil
+    have := Chain.chain_nil pre
+    subst this
+    obtain ⟨x, xl, hx⟩ := op (by decide)
+    have hph : s0.hash.length = 32 := by rw [e0, hx, Chain.sha256_length]
+    have hch : t.hash.length = 32 := by rw [st.hash]; exact Chain.sha256_length _
+    obtain ⟨rp, rc, rs, rl⟩ := words_reads s0.hash b.signatures b.last t.hash hph st.last hch
+    have hw : (words s0.hash b.signatures b.last t.hash).length = 26 := by simp [words]
+    have bank : Bank b.changes.length (words s0.hash b.signatures b.last t.hash) := by
+      refine ⟨s0.raw, t.raw, b.changes, rfl, ?_, x, xl, ?_⟩
+      · rw [rp, rc, rs, rl]; exact st
+      · rw [rp, e0]; exact hx
+    obtain ⟨_, k, _, hk, pr⟩ := bank_complete htree R hR hw bank
+    exact ⟨_, k, _, hk, pr, rp.trans e0, rc.trans eh⟩
+
+theorem fold_iff_key (htree : TreeFill) (R : SlabKey.Rels) (hR : ArxRels R) (h0 h : Bytes) :
+    FoldChain.BankInv h0 h 1 ↔
+      ∃ (s : Shape) (k : SlabKey.Key) (p : List (BitVec 64)), bankKey s = some k ∧ k.proves R p ∧
+        parentHash p = h0 ∧ childHash p = h :=
+  ⟨fold_complete htree R hR, fun ⟨s, k, p, hk, pr, e0, e1⟩ =>
+    e0 ▸ e1 ▸ BankKey.bank_fold ((bankCanon R hR).sound s k hk p pr)⟩
+
+end Key
+
+#assert_std_axioms stepCircuit_complete steps_complete change_complete group_of_shape bank_complete
+  bank_iff_key fold_complete fold_iff_key
 
 end Solana.BankComplete
 
