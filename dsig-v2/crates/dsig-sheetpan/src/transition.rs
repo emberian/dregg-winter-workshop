@@ -87,8 +87,10 @@ impl HashPort {
         out
     }
 
-    /// The words the sponge outputs.
-    pub(crate) fn digest(&self, lane: &[u64]) -> Vec<u64> {
+    /// The words the sponge outputs: the port's image of the words `lane`
+    /// holds at its input positions. A caller that must supply a port's
+    /// output words (a cell class's digest words) computes them with this.
+    pub fn digest(&self, lane: &[u64]) -> Vec<u64> {
         let (_, last) = *self.sponge(lane).last().expect("a sponge has a block");
         last[..self.output.len()].to_vec()
     }
