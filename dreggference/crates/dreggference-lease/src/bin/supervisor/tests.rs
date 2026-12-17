@@ -51,6 +51,7 @@ fn restart(root: &Path) -> Arc<Service> {
         })
         .collect();
     Arc::new(Service {
+        keep_final_reply: false,
         root: root.to_owned(),
         worker,
         files,
@@ -210,7 +211,7 @@ fn no_advance_for_setup_partial_or_unanswered_frames() -> Result<()> {
     let mut down = Frames::default();
     for op in [1, 14, 18].into_iter().chain([19; 24]) {
         for chunk in frame(op, vec![0; 42]).chunks(3) {
-            up.feed(chunk, |op| p.request(op))?;
+            up.feed(chunk, |frame| p.request(frame.opcode))?;
         }
     }
     let bytes = frame(100, vec![1; 125]).repeat(27);
@@ -226,7 +227,9 @@ fn no_advance_for_setup_partial_or_unanswered_frames() -> Result<()> {
     assert!(p.at_tick(2).is_err());
     assert!(p.replies(&mut down, &frame(100, vec![0])).is_err());
     assert!(p.request(15).is_err());
-    assert!(up.feed(&[0u8; 16], |op| p.request(op)).is_err());
+    assert!(up
+        .feed(&[0u8; 16], |frame| p.request(frame.opcode))
+        .is_err());
     for _ in 0..128 {
         p.request(19)?
     }
@@ -284,7 +287,7 @@ async fn refuse(addr: std::net::SocketAddr, path: &str, origins: &[&str], code: 
     assert_eq!(response.status(), code);
 }
 
-async fn socket_pair() -> Result<(Ws, Ws)> {
+pub(super) async fn socket_pair() -> Result<(Ws, Ws)> {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
     let addr = listener.local_addr()?;
     let accept = async {
