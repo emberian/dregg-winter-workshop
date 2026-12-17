@@ -285,4 +285,22 @@ theorem runFrameFueled_eq (msg : Message) (ok : Nat → Bool) (r : Frame.Running
       Jaune.Frame.runFueled r fuel :=
   (runFrameFueled (m := Id) (fun _ => pure ()) msg ok r hok fuel c n).erases
 
+/-- A frame run with the frame tables and no trace. The message only labels trace events, which
+there are none of, so any message will do; this one is the frame's own context. -/
+def Frame.runFast (r : Frame.Running) : Except Fault Frame.Exit :=
+  (runFrame (m := Id) (fun _ => pure ())
+    { context := r.context, kind := .call, codeAddress := none, target := none, gas := 0,
+      stateGasGrant := 0, transfersValue := false, disablePrecompiles := false }
+    r ⟨"", 0, 1⟩ 1).value
+
+/-- Jaune's `Frame.run` is the fast run, and the compiled-code substitution: code compiled with this
+in scope (any module importing this one) runs `Frame.runFast` wherever it calls `Frame.run`, as
+the lifter's `Tree.run` does for a call's child frame. -/
+@[csimp] theorem Frame.run_eq_runFast : @Jaune.Frame.run = @Frame.runFast := by
+  funext r
+  exact (runFrame (m := Id) (fun _ => pure ())
+    { context := r.context, kind := .call, codeAddress := none, target := none, gas := 0,
+      stateGasGrant := 0, transfersValue := false, disablePrecompiles := false }
+    r ⟨"", 0, 1⟩ 1).erases.symm
+
 end Dreggference.Evm.FastRun

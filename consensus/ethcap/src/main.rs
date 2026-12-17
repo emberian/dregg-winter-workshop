@@ -1,6 +1,6 @@
 //! `ethcap record [--block N] [--extra FILE] [--endpoint URL] [--trace-endpoint URL]` records a
 //! block under `mainnet/<N>/`, adding to the touched set the accounts and slots FILE names (the
-//! output of `evm-block-replay --missing`); `ethcap contracts --block N` records the named contracts under
+//! output of `evm-block-replay --missing`); `ethcap contracts --block N [--add name=0xaddress]...` records the named contracts (and any added) under
 //! `mainnet/contracts/`; `ethcap verify [DIR]` re-verifies recordings offline.
 
 use ethcap::{capture, recording};
@@ -44,7 +44,17 @@ fn run() -> Result<(), String> {
             let n = capture::record(&endpoint, &trace, &proofs, block, &extra, &root)?;
             report(&root.join(n.to_string()))
         }
-        Some("contracts") => capture::contracts(&endpoint, block.ok_or("contracts needs --block")?, &root.join("contracts")),
+        Some("contracts") => {
+            let adds: Vec<(String, String)> = args
+                .windows(2)
+                .filter(|w| w[0] == "--add")
+                .map(|w| match w[1].split_once('=') {
+                    Some((n, a)) => Ok((n.to_string(), a.to_lowercase())),
+                    None => Err(format!("--add takes name=0xaddress, not {}", w[1])),
+                })
+                .collect::<Result<_, _>>()?;
+            capture::contracts(&endpoint, block.ok_or("contracts needs --block")?, &adds, &root.join("contracts"))
+        }
         Some("verify") => match args.get(1) {
             Some(d) => report(Path::new(d)),
             None => {

@@ -17,5 +17,5 @@ fn committed_recordings_verify_offline() {
         }
     }
     assert!(blocks >= 1, "no recorded block under {}", root.display());
-    assert_eq!(ethcap::capture::verify_contracts(&root.join("contracts")).unwrap(), 6);
+    assert!(ethcap::capture::verify_contracts(&root.join("contracts")).unwrap() >= 6);
 }

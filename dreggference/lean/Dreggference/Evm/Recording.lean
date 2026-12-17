@@ -405,28 +405,30 @@ def stepOrThrow (block : BlockContext) (p : Body.Prefix) (op : BodyOperation) (w
   | .ok q => pure q
   | .error e => throw (IO.userError s!"{what}: {e.render}")
 
-/-- Run the recorded block on `state`, with `sink` observing every transaction's trace. -/
-def replay {σ : Type} (r : Loaded) (state : State) (sink : Nat → Trace.Event → StateM σ Unit)
-    (init : Nat → σ) : IO (Array (TxRun × σ) × Body.Prefix) := do
+/-- Run the recorded block on `state`, with `sink` observing every transaction's trace from
+`init`, and `done` taking each transaction's replay and observations as it finishes (so a caller
+can keep what it needs of a trace and drop the rest). -/
+def replay {σ τ : Type} (r : Loaded) (state : State) (sink : Nat → Trace.Event → StateM σ Unit)
+    (init : Nat → σ) (done : TxRun → σ → IO τ) : IO (Array τ × Body.Prefix) := do
   let block := r.block
   let mut p := Body.Prefix.init state
   for op in T8n.preExecutionOperations block do
     p ← stepOrThrow block p op "pre-execution system call"
-  let mut out : Array (TxRun × σ) := Array.mkEmpty r.transactions.size
+  let mut out : Array τ := Array.mkEmpty r.transactions.size
   let mut accepted := 0
   for raw in r.transactions, i in [0:r.transactions.size] do
     match decodeRaw raw with
-    | .error e => out := out.push (⟨i, some s!"decode: {e.render}", false, 0, []⟩, init i)
+    | .error e => out := out.push (← done ⟨i, some s!"decode: {e.render}", false, 0, []⟩ (init i))
     | .ok tx =>
       let (cert, obs) := (FastRun.runTransaction (m := StateM σ) (sink i) (fun _ => pure ()) block
         p.state p.toBlockOutput tx accepted s!"tx{i}").run (init i)
       match cert.value with
-      | .error e => out := out.push (⟨i, some e.render, false, 0, []⟩, obs)
+      | .error e => out := out.push (← done ⟨i, some e.render, false, 0, []⟩ obs)
       | .ok (res, bout) =>
         p := Body.Prefix.ofBlockOutput res.state bout
         accepted := accepted + 1
         let rc := res.receipt.2
-        out := out.push (⟨i, none, rc.status, rc.cumulativeGasUsed, rc.logs⟩, obs)
+        out := out.push (← done ⟨i, none, rc.status, rc.cumulativeGasUsed, rc.logs⟩ obs)
   for op in T8n.postExecutionOperations block accepted r.withdrawals none [] do
     p ← stepOrThrow block p op "withdrawals"
   if block.rules.header.requestsHash then
