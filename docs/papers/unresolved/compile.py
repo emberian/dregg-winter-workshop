@@ -7,9 +7,9 @@ import tempfile
 from pathlib import Path
 
 HERE=Path(__file__).resolve().parent
-VERSION='0.2.0'
+VERSION='0.3.0'
 TITLE='What Can a Dark Market Leave Undecided? Private policies, deferred allocation, and the cost of observation'
-DOI='10.5281/zenodo.25311238'
+DOI='10.5281/zenodo.25310948'
 STEM='dark-coordination-v'+VERSION
 TRAIL='research-trail-v'+VERSION
 ENV=dict(os.environ, SOURCE_DATE_EPOCH='1797465600', FORCE_SOURCE_DATE='1', TZ='UTC')

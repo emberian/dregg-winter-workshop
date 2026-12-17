@@ -36,8 +36,8 @@
 \vspace{10pt}
 {\large Ember Arlynx\par}
 \vspace{2pt}
-{\small Dregg Winter Workshop \quad $\cdot$ \quad Preprint v0.2.0 \quad $\cdot$ \quad December 2026\par}
-{\footnotesize\href{https://doi.org/10.5281/zenodo.25311238}{doi:10.5281/zenodo.25311238}\par}
+{\small Dregg Winter Workshop \quad $\cdot$ \quad Preprint v0.3.0 \quad $\cdot$ \quad December 2026\par}
+{\footnotesize\href{https://doi.org/10.5281/zenodo.25310948}{doi:10.5281/zenodo.25310948} (all versions)\par}
 \end{center}
 \vspace{4pt}
 \begin{minipage}{\textwidth}\small
@@ -143,7 +143,7 @@ If position \(i\) cannot afford its first \(k+1\) actions even counting all the 
 Each cut strictly reduces total height. At termination the remaining plan \(x^*\) is feasible and every type permits it. Complete the recorded types arbitrarily to a profile \(p^*\). Every plan permitted by \(p^*\) lies below \(x^*\). For each guaranteed goal, apply the left side of (\ref{eq:uniform}) to \(p^*\) and use upward closure. The reverse implication uses the same plan throughout.
 \end{proof}
 
-The product is an assumption about possible combinations, with no probabilistic independence requirement. It plays a role similar to rectangular uncertainty in robust decision processes~\cite{robust}. When checking a particular schedule, refusals at one round must be justified against the same preceding upper bound. Otherwise each of two mutually funding transfers could be dropped by assuming the other had already been removed. The proof supplies neither an efficient universal refusal test nor a duty to maximize execution under the actual profile.
+Lean checks both results with a type set for each action (\art{greatest\_allowed}, \art{uniform\_actions}). The product is an assumption about possible combinations, with no probabilistic independence requirement. It plays a role similar to rectangular uncertainty in robust decision processes~\cite{robust}. When checking a particular schedule, refusals at one round must be justified against the same preceding upper bound. Otherwise each of two mutually funding transfers could be dropped by assuming the other had already been removed. The proof supplies neither an efficient universal refusal test nor a duty to maximize execution under the actual profile.
 
 \subsection{One shared bit}
 
@@ -430,7 +430,7 @@ Even an aggregate balance can reveal private choices. For instance Bob knows \(s
 
 The packed evaluator and the arithmetic proof both derive dispositions of reserved units. Each goes to the recipient or back to the payer. A public verifier checks the program, epoch, ordered commitments, masked totals and salted output commitments. Each wallet uses its pads and salt, the approved roots, the program and the receipt to recover one claim. The test ledger sees its amount at redemption.
 
-In two runs on an Apple M2 Max, three local proving processes exited before posting. A parent process emulated the wallets and held every secret. Both runs matched the reference calculation. The harness rejected a change to one masked receipt field, a different epoch, a reordered roster, repeat posting and repeat collection. These are tests of redemption from a completed receipt in memory. They leave open what happens when a prover disappears before publication, the ledger is lost or another ledger accepts a competing claim. Lean checks the abstract descent and unit conservation. The link to the Rust lowering was tested, not formally verified.
+In two runs on an Apple M2 Max, three local proving processes exited before posting. A parent process emulated the wallets and held every secret. Both runs matched the reference calculation. The harness rejected a change to one masked receipt field, a different epoch, a reordered roster, repeat posting and repeat collection. These are tests of redemption from a completed receipt in memory. They leave open what happens when a prover disappears before publication, the ledger is lost or another ledger accepts a competing claim. Lean proves that the rounds reach the greatest closed set of legs, that settlement preserves each asset's total for every book, covered opening balance and outcome, and the reference calculation above for every pair of selector planes (\art{PermissionCircuit}: \art{conservation}, \art{reference}). The link to the Rust lowering was tested, not formally verified.
 
 \input{intervention.tex}
 \section{Limits of the reductions}
@@ -476,8 +476,11 @@ Carol's payment can be certain while its realization depends on a private choice
 
 A decisive test would let a funded owner authorize a policy, obtain a durable admission receipt and leave. An independent participant would then supply an input necessary for a particular joint transaction. After loss of the authorized reply, a replacement operator should recover it or execute the agreed fallback. A coalition missing the contribution should learn no alternative answer beyond the permitted view. Measuring these requirements on the same histories would connect two results that remain separate here, the right to limit what can be observed and the right to recover what has already been earned.
 
+\paragraph{Changes since v0.2.0.}
+\href{https://doi.org/10.5281/zenodo.25311238}{Version 0.2.0} credited Lean with unit conservation in settlement, but the cited theorem only counted executed and refused legs. Lean now proves that settlement preserves each asset's total and the three-wallet reference calculation. It derives the reserve band, previously a premise, and covers Proposition~\ref{pr:greatest}, Theorem~\ref{th:uniform} with a type set per action, and the shared-randomness bound in the trail. A Lean statement that restated its premise was removed. No experimental or numerical result changed.
+
 \paragraph{Reproducibility and disclosure.}
-The companion archive includes the source, 25 Lean modules, finite controls, measurement tables and a patch for the local settlement experiment. The research trail links 17 stages of the investigation to source revisions. This version revises the exposition of \href{https://doi.org/10.5281/zenodo.25310949}{v0.1.0}. The million-ticket results are archived observations. \mbox{Ember Arlynx} directed the research. OpenAI Codex and collaborating AI agents assisted with derivations, software, experiments, analysis and drafting. Suggestions from other language models informed the hypotheses. This preprint has not undergone external peer review or a production security audit.
+The companion archive includes the source, 25 Lean modules, finite controls, measurement tables and a patch for the local settlement experiment. The research trail links 17 stages of the investigation to source revisions. Version 0.2.0 revised the exposition of \href{https://doi.org/10.5281/zenodo.25310949}{v0.1.0}. The million-ticket results are archived observations. \mbox{Ember Arlynx} directed the research. OpenAI Codex and collaborating AI agents assisted with derivations, software, experiments, analysis and drafting. Suggestions from other language models informed the hypotheses. This preprint has not undergone external peer review or a production security audit.
 
 \begingroup
 \small

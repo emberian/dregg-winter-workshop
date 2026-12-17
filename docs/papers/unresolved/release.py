@@ -87,8 +87,11 @@ def release():
                 keywords=['private computation','market design','distributed systems',
                           'mechanism design','formal verification','Lean',
                           'multiparty computation','negative results'],
-                notes='Version '+VERSION+' rewrites the manuscript as a continuous article, '
-                'links the policy theorem to the wallet experiment and expands the negative results. '
+                notes='Version '+VERSION+' replaces a Lean statement cited for settlement conservation, '
+                'which only counted executed and refused legs, with conservation of each asset over all '
+                'parties and the three-wallet reference calculation. It derives the reserve band, extends '
+                'the common-settlement theorem to a separate type set for each action and adds Lean proofs '
+                'of the greatest permitted plan and the shared-randomness bound. No experimental result changed. '
                 'Ember Arlynx directed the research. AI assistance is described in the paper.')
     (out/'zenodo-metadata.json').write_text(json.dumps({'metadata': meta},ensure_ascii=False,indent=2)+chr(10))
     (out/'SHA256SUMS').write_text(''.join(digest((out/name).read_bytes())+'  '+name+chr(10)
