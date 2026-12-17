@@ -12,8 +12,10 @@
 //! **Batch.** With a challenge `gamma` drawn after every claim is absorbed, the claims become the
 //! single sum `sum_x m(x) K(x) = sum_i gamma^i v_i` for `K = sum_i gamma^i sum_k c_ik w_ik`. A
 //! degree-2 sum-check, variable `0` first, reduces it to `m~(r) = v` at a fresh point `r`; the
-//! verifier evaluates `K~(r)` itself, each term's weight being a product
-//! ([`Term::weight_at`]). Each round sends `(c0, c2)` of `g(X) = c0 + c1 X + c2 X^2`; in
+//! verifier evaluates `K~(r)` itself from the view's words (`ClaimView::shape_words`) with the
+//! compiled Lean `Dsig.Verifier.ClaimBatchC` (`crate::claim_batch_lean`), which
+//! `Dsig.Verifier.ClaimBatchCSound.batchWeight_eq_weightAt'` proves is `ClaimBatch.weightAt` of
+//! the claims' linear claims. Each round sends `(c0, c2)` of `g(X) = c0 + c1 X + c2 X^2`; in
 //! characteristic 2 the round claim `g(0) + g(1)` is `c1 + c2`, which fixes `c1`. The transcript
 //! absorbs the claims as made (`(z, v)`); their terms are a public function of `z` and the view,
 //! which the caller has bound (the slab absorbs its layout with the commitment).
@@ -43,13 +45,14 @@
 
 use dsig_binfield::ext::{fold_slice, mul_add_slice, pair_products_c02};
 use dsig_binfield::pcs::lane_evals;
-use dsig_binfield::poly::{StreamingEq, eq_eval};
+use dsig_binfield::poly::StreamingEq;
 use dsig_binfield::wire::{Reader, Writer};
 use dsig_binfield::zk_masks::SparseQuery;
 use dsig_binfield::{BIN_EXT_BYTES, BinExt, BinTranscript};
 use dsig_field::par;
 
 use crate::bit_stream::ByteLut;
+use crate::claim_batch_lean::TilingWeight;
 use crate::hidden::{Hid, Tx};
 
 /// `m~(point) = value` on a packed bit table (`point[i]` binds index bit `i`).
@@ -83,13 +86,6 @@ impl Term {
         Self { coef, lane: core::array::from_fn(|j| [BinExt::ONE ^ z[j], z[j]]), point: z[LANE_VARS..].to_vec() }
     }
 
-    /// The term's weight extended to the table point `r`:
-    /// `coef * prod_j ((1 + r_j) lane[j][0] + r_j lane[j][1]) * eq(point, r[6..])`.
-    pub fn weight_at(&self, r: &[BinExt]) -> BinExt {
-        assert_eq!(r.len(), LANE_VARS + self.point.len());
-        self.coef * lane_at(&self.lane, &r[..LANE_VARS]) * eq_eval(&self.point, &r[LANE_VARS..])
-    }
-
     /// The term's value `coef * <m, w>` on the packed table `words`.
     pub fn eval(&self, words: &[u64]) -> BinExt {
         assert_eq!(words.len(), 1 << self.point.len());
@@ -99,9 +95,16 @@ impl Term {
     }
 }
 
-/// `prod_j ((1 + r_j) a_j + r_j b_j)`: the extension of the product-form lane weight at `r`.
-fn lane_at(lane: &[[BinExt; 2]; LANE_VARS], r: &[BinExt]) -> BinExt {
-    lane.iter().zip(r).fold(BinExt::ONE, |acc, ([a, b], &rj)| acc * (*a ^ (rj * (*a ^ *b))))
+#[cfg(test)]
+impl Term {
+    /// The term's weight at the committed point `r`, written out:
+    /// `coef · Π_j ((1 + r_j) lane_j[0] + r_j lane_j[1]) · eq(point, r[6..])`. The verifier takes
+    /// this from the compiled Lean ([`tiling_weight`]); tests compare against this form.
+    pub(crate) fn weight_at(&self, r: &[BinExt]) -> BinExt {
+        assert_eq!(r.len(), LANE_VARS + self.point.len());
+        let lane = self.lane.iter().zip(r).fold(BinExt::ONE, |acc, ([a, b], &rj)| acc * (*a ^ (rj * (*a ^ *b))));
+        self.coef * lane * dsig_binfield::poly::eq_eval(&self.point, &r[LANE_VARS..])
+    }
 }
 
 /// The 64 lane weights `prod_j lane[j][u_j]`.
@@ -140,8 +143,13 @@ pub trait ClaimView {
     fn claim_vars(&self) -> usize;
     /// Variables of the committed table.
     fn committed_vars(&self) -> usize;
-    /// The terms of a claim at `z`; their points have `committed_vars() - 6` coordinates.
+    /// The terms of a claim at `z`; their points have `committed_vars() - 6` coordinates. The
+    /// prover's: the verifier weighs the claims by [`ClaimView::shape_words`].
     fn terms(&self, z: &[BinExt]) -> Vec<Term>;
+    /// The view as the words of the compiled tiling weight (`Dsig.Verifier.ClaimBatchC`, the
+    /// layout of `layout::shape_words_of`): what the verifier weighs the batch by. Its terms must be
+    /// those words' terms (`ClaimBatchSpec.Shape.terms`).
+    fn shape_words(&self) -> Vec<u64>;
 }
 
 /// The committed table itself, of `.0` variables: `terms(z) = [m~(z)]`.
@@ -159,12 +167,9 @@ impl ClaimView for Identity {
     fn terms(&self, z: &[BinExt]) -> Vec<Term> {
         vec![Term::eq(BinExt::ONE, z)]
     }
-}
 
-impl Identity {
-    /// The words of the compiled tiling weight (`layout::shape_words_of`): an untiled table of
-    /// `.0` variables with no segments.
-    pub fn shape_words(&self) -> Vec<u64> {
+    /// An untiled table of `.0` variables with no segments.
+    fn shape_words(&self) -> Vec<u64> {
         vec![0, self.0 as u64, self.0 as u64, 0, 0, 0]
     }
 }
@@ -243,27 +248,43 @@ impl BoundClaims {
     }
 }
 
-/// Absorb the claims (bare: `num_vars`, count, points and values) and draw `gamma^0, gamma^1, ...`.
-fn bind_claims(t: &mut BinTranscript, num_vars: usize, claims: &[BinClaim]) -> Vec<BinExt> {
+/// Absorb the claims (bare: `num_vars`, count, points and values) and draw `gamma`.
+fn bind_claims(t: &mut BinTranscript, num_vars: usize, claims: &[BinClaim]) -> BinExt {
     t.absorb_words(LABEL_HEAD, &[num_vars as u64, claims.len() as u64]);
     for (z, v) in claims {
         t.absorb_ext(LABEL_POINT, z);
         t.absorb_ext(LABEL_VALUE, &[*v]);
     }
-    let gamma = t.challenge_ext();
-    core::iter::successors(Some(BinExt::ONE), |p| Some(*p * gamma)).take(claims.len()).collect()
+    t.challenge_ext()
 }
 
 /// Absorb an inside-proof claim batch's count and values (points were either derived from earlier
 /// transcript challenges by a coprocessor or absorbed on entry by [`BoundClaims::bind_external`])
-/// and draw `gamma^0, gamma^1, ...`.
-fn bind_claims_bound(_bound: &BoundClaims, t: &mut BinTranscript, claims: &[BinClaim]) -> Vec<BinExt> {
+/// and draw `gamma`.
+fn bind_claims_bound(_bound: &BoundClaims, t: &mut BinTranscript, claims: &[BinClaim]) -> BinExt {
     t.absorb_count(LABEL_HEAD, claims.len());
     for (_, v) in claims {
         t.absorb_ext(LABEL_VALUE, &[*v]);
     }
-    let gamma = t.challenge_ext();
-    core::iter::successors(Some(BinExt::ONE), |p| Some(*p * gamma)).take(claims.len()).collect()
+    t.challenge_ext()
+}
+
+/// `gamma^0, ..., gamma^(k - 1)`.
+fn powers(gamma: BinExt, k: usize) -> Vec<BinExt> {
+    core::iter::successors(Some(BinExt::ONE), |p| Some(*p * gamma)).take(k).collect()
+}
+
+/// `sum_i gamma^i t_i` at the committed point `rho`, `t_i` the tiling weight of claim `i` on the
+/// view: the compiled Lean (`crate::claim_batch_lean`) over the view's words. Words the compiled
+/// code does not accept, or claims not on the view's table, are a shape refusal.
+fn tiling_weight<'a, V: ClaimView + ?Sized>(
+    view: &V,
+    rho: &[BinExt],
+    gamma: BinExt,
+    points: impl IntoIterator<Item = &'a [BinExt]>,
+) -> Result<BinExt, ClaimBatchError> {
+    let points: Vec<&[BinExt]> = points.into_iter().collect();
+    TilingWeight::new(view.shape_words()).and_then(|mut w| w.batch(rho, gamma, &points)).ok_or(ClaimBatchError::Shape)
 }
 
 fn shape(claims: &[BinClaim]) -> Result<usize, ClaimBatchError> {
@@ -272,23 +293,6 @@ fn shape(claims: &[BinClaim]) -> Result<usize, ClaimBatchError> {
         return Err(ClaimBatchError::Shape);
     }
     Ok(n)
-}
-
-/// Every claim's terms with `gamma^i` folded into the coefficient, checked against the view's
-/// table.
-fn expand<V: ClaimView + ?Sized>(view: &V, claims: &[BinClaim], gammas: &[BinExt]) -> Result<Vec<Term>, ClaimBatchError> {
-    let words_vars = view.committed_vars() - LANE_VARS;
-    let mut out = Vec::new();
-    for ((z, _), &g) in claims.iter().zip(gammas) {
-        for mut term in view.terms(z) {
-            if term.point.len() != words_vars {
-                return Err(ClaimBatchError::Shape);
-            }
-            term.coef *= g;
-            out.push(term);
-        }
-    }
-    Ok(out)
 }
 
 /// `g(r)` for the round polynomial with `g(0) = c0`, leading coefficient `c2` and
@@ -479,8 +483,8 @@ pub fn prove_claim_batch_in<V: ClaimView + ?Sized>(
     if n != view.claim_vars() || nc <= LANE_VARS || words.len() != 1usize << (nc - LANE_VARS) {
         return Err(ClaimBatchError::Shape);
     }
-    let gammas = bind_claims(t, n, claims);
-    prove_claim_batch_with_gammas(view, words, claims, &gammas, t)
+    let gamma = bind_claims(t, n, claims);
+    prove_claim_batch_with_gammas(view, words, claims, &powers(gamma, claims.len()), t)
 }
 
 /// Inside-proof [`prove_claim_batch`]: absorbs only the claim count and values (requiring
@@ -508,8 +512,8 @@ pub fn prove_claim_batch_bound_in<V: ClaimView + ?Sized>(
     if n != view.claim_vars() || nc <= LANE_VARS || words.len() != 1usize << (nc - LANE_VARS) {
         return Err(ClaimBatchError::Shape);
     }
-    let gammas = bind_claims_bound(bound, t, claims);
-    prove_claim_batch_with_gammas(view, words, claims, &gammas, t)
+    let gamma = bind_claims_bound(bound, t, claims);
+    prove_claim_batch_with_gammas(view, words, claims, &powers(gamma, claims.len()), t)
 }
 
 fn prove_claim_batch_with_gammas<V: ClaimView + ?Sized>(
@@ -560,7 +564,7 @@ pub fn prove_claim_batch_hidden<V: ClaimView + ?Sized>(
         t.absorb_ext(LABEL_VALUE, &[h.c]);
     }
     let gamma = t.challenge_ext();
-    let gammas: Vec<BinExt> = core::iter::successors(Some(BinExt::ONE), |p| Some(*p * gamma)).take(claims.len()).collect();
+    let gammas = powers(gamma, claims.len());
     let (rounds, point, value, w_at) = {
         let mut tx = Tx::padded(t, pads);
         let res = prove_claim_batch_core(view, words, claims.iter().map(|(z, _)| z.as_slice()), &gammas, |msg| {
@@ -634,8 +638,7 @@ pub fn verify_claim_batch_hidden_with_weights<V: ClaimView + ?Sized>(
         t.absorb_ext(LABEL_VALUE, &[h.c]);
     }
     let gamma = t.challenge_ext();
-    let gammas: Vec<BinExt> = core::iter::successors(Some(BinExt::ONE), |p| Some(*p * gamma)).take(claims.len()).collect();
-    let terms = expand_points(view, claims.iter().map(|(z, _)| z.as_slice()), &gammas)?;
+    let gammas = powers(gamma, claims.len());
     let mut hid_claim = claims
         .iter()
         .zip(&gammas)
@@ -650,7 +653,7 @@ pub fn verify_claim_batch_hidden_with_weights<V: ClaimView + ?Sized>(
         hid_claim = m0 + (hid_claim + m2.clone() + m2 * r) * r;
         point.push(r);
     }
-    let w_at = terms.iter().fold(BinExt::ZERO, |acc, term| acc ^ term.weight_at(&point));
+    let w_at = tiling_weight(view, &point, gamma, claims.iter().map(|(z, _)| z.as_slice()))?;
     t.absorb_ext(LABEL_FINAL, &[proof.value]);
     let diff = hid_claim + Hid::from(proof.value * w_at);
     let query = if diff.is_public() {
@@ -874,8 +877,8 @@ pub fn verify_claim_batch_in<V: ClaimView + ?Sized>(
     if n != view.claim_vars() || nc <= LANE_VARS || proof.rounds.len() != nc {
         return Err(ClaimBatchError::Shape);
     }
-    let gammas = bind_claims(t, n, claims);
-    verify_claim_batch_with_gammas(view, claims, &gammas, proof, t)
+    let gamma = bind_claims(t, n, claims);
+    verify_claim_batch_with_gamma(view, claims, gamma, proof, t)
 }
 
 /// Inside-proof [`verify_claim_batch`]: absorbs only the claim count and values (requiring
@@ -903,27 +906,26 @@ pub fn verify_claim_batch_bound_in<V: ClaimView + ?Sized>(
     if n != view.claim_vars() || nc <= LANE_VARS || proof.rounds.len() != nc {
         return Err(ClaimBatchError::Shape);
     }
-    let gammas = bind_claims_bound(bound, t, claims);
-    verify_claim_batch_with_gammas(view, claims, &gammas, proof, t)
+    let gamma = bind_claims_bound(bound, t, claims);
+    verify_claim_batch_with_gamma(view, claims, gamma, proof, t)
 }
 
-fn verify_claim_batch_with_gammas<V: ClaimView + ?Sized>(
+fn verify_claim_batch_with_gamma<V: ClaimView + ?Sized>(
     view: &V,
     claims: &[BinClaim],
-    gammas: &[BinExt],
+    gamma: BinExt,
     proof: &ClaimBatchProof,
     t: &mut BinTranscript,
 ) -> Result<BinClaim, ClaimBatchError> {
     let nc = view.committed_vars();
-    let terms = expand(view, claims, gammas)?;
-    let mut claim = claims.iter().zip(gammas).fold(BinExt::ZERO, |acc, ((_, v), c)| acc ^ (*c * *v));
+    let mut claim = claims.iter().zip(powers(gamma, claims.len())).fold(BinExt::ZERO, |acc, ((_, v), c)| acc ^ (c * *v));
     let mut point = Vec::with_capacity(nc);
     for msg in &proof.rounds {
         let r = send(t, *msg);
         claim = round_eval(claim, *msg, r);
         point.push(r);
     }
-    let w_at = terms.iter().fold(BinExt::ZERO, |acc, term| acc ^ term.weight_at(&point));
+    let w_at = tiling_weight(view, &point, gamma, claims.iter().map(|(z, _)| z.as_slice()))?;
     if claim != proof.value * w_at {
         return Err(ClaimBatchError::FinalCheck);
     }
@@ -931,8 +933,8 @@ fn verify_claim_batch_with_gammas<V: ClaimView + ?Sized>(
     Ok((point, proof.value))
 }
 
-/// Compute prover-side tiling-weight advice `t_i = sum_{term in view.terms(z_i)} term.weight_at(r)`
-/// for each claim `(z_i, _)` at the sumcheck endpoint `r`.
+/// Prover-side tiling-weight advice: each claim's tiling weight `t_i` at the sum-check endpoint
+/// `r` (the compiled Lean over the view's words, `crate::claim_batch_lean`).
 pub fn collect_tiling_advice<V: ClaimView + ?Sized>(
     view: &V,
     claims: &[BinClaim],
@@ -943,23 +945,12 @@ pub fn collect_tiling_advice<V: ClaimView + ?Sized>(
     if n != view.claim_vars() || r.len() != nc || nc <= LANE_VARS {
         return Err(ClaimBatchError::Shape);
     }
-    let words_vars = nc - LANE_VARS;
-    let mut out = Vec::with_capacity(claims.len());
-    for (z, _) in claims {
-        let mut acc = BinExt::ZERO;
-        for term in view.terms(z) {
-            if term.point.len() != words_vars {
-                return Err(ClaimBatchError::Shape);
-            }
-            acc ^= term.weight_at(r);
-        }
-        out.push(acc);
-    }
-    Ok(out)
+    let points: Vec<&[BinExt]> = claims.iter().map(|(z, _)| z.as_slice()).collect();
+    TilingWeight::new(view.shape_words()).and_then(|mut w| w.each(r, &points)).ok_or(ClaimBatchError::Shape)
 }
 
 /// Deferred/holographic [`verify_claim_batch_in`]: replays the exact same Fiat-Shamir transcript
-/// and degree-2 sumcheck WITHOUT calling `ClaimView::terms` or `Term::weight_at`. Instead it uses
+/// and degree-2 sumcheck without evaluating the view's tiling weight. Instead it uses
 /// prover-supplied `tiling_vals[i]` (one field element per claim), checks
 /// `final_claim == proof.value * sum_i gamma^i * tiling_vals[i]`, and emits `claims.len()` typed
 /// [`crate::carried_public::PublicMatrixClaim`] obligations targeting `matrix_id` into `acc`.
@@ -978,7 +969,7 @@ pub fn verify_claim_batch_deferred(
     if n != claim_vars || committed_vars <= LANE_VARS || proof.rounds.len() != committed_vars || tiling_vals.len() != claims.len() {
         return Err(ClaimBatchError::Shape);
     }
-    let gammas = bind_claims(t, n, claims);
+    let gammas = powers(bind_claims(t, n, claims), claims.len());
     verify_claim_batch_deferred_with_gammas(matrix_id, claim_vars, committed_vars, claims, &gammas, proof, tiling_vals, acc, t)
 }
 
@@ -1000,7 +991,7 @@ pub fn verify_claim_batch_bound_deferred(
     if n != claim_vars || committed_vars <= LANE_VARS || proof.rounds.len() != committed_vars || tiling_vals.len() != claims.len() {
         return Err(ClaimBatchError::Shape);
     }
-    let gammas = bind_claims_bound(bound, t, claims);
+    let gammas = powers(bind_claims_bound(bound, t, claims), claims.len());
     verify_claim_batch_deferred_with_gammas(matrix_id, claim_vars, committed_vars, claims, &gammas, proof, tiling_vals, acc, t)
 }
 

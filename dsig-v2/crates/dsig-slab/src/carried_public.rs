@@ -696,7 +696,7 @@ fn run_dense_quad_sumcheck(
 // ------------------------------------------------------------------------------------------------
 
 /// Public-matrix oracle for a [`Layout`]'s `ClaimBatch` tiling transfer matrix
-/// `T_layout~(z, r) = sum_{term in layout.terms(z)} term.weight_at(r)` over
+/// `T_layout~(z, r)`, the tiling weight of the logical point `z` at `r` (`ClaimBatchSpec.Shape.weight`), over
 /// `claim_vars + committed_vars` variables.
 ///
 /// Decomposes `T_layout` into pure product pieces (`PureTilingPiece`), so `prove_fold_sumcheck`
@@ -895,7 +895,9 @@ impl PublicMatrixOracle for ClaimBatchTilingOracle<'_> {
 
     fn eval(&self, point: &[BinExt]) -> BinExt {
         let (z, r) = point.split_at(self.layout.bit_vars());
-        self.layout.terms(z).iter().fold(BinExt::ZERO, |acc, term| acc ^ term.weight_at(r))
+        crate::claim_batch_lean::TilingWeight::new(crate::claim_batch::ClaimView::shape_words(self.layout))
+            .and_then(|mut w| w.each(r, &[z]))
+            .expect("a built layout's words are accepted and the point splits into its claim and committed variables")[0]
     }
 
     fn prove_fold_sumcheck(
