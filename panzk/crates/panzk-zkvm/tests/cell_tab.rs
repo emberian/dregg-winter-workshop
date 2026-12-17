@@ -14,7 +14,7 @@ use panzk_zkvm::cell::{Cell, CellError, Class, Turn};
 
 const PAYER: u64 = 501;
 const PAYEE: u64 = 502;
-const ESCROW: Target = (9, 1);
+const ESCROW: Target = Target::index(9, 1);
 
 fn opened() -> TabState {
     TabState {
@@ -89,7 +89,7 @@ fn tab_cell_is_called_proved_forked_and_adopted() {
     // operation, are no step: nothing is recorded.
     let live = cell.tip().clone();
     assert!(matches!(
-        cell.call(&class, &payee_on((9, 2)), TAB_SETTLE_BIT, &[1]),
+        cell.call(&class, &payee_on(Target::index(9, 2)), TAB_SETTLE_BIT, &[1]),
         Err(CellError::WrongTarget)
     ));
     assert!(matches!(cell.call(&class, &ctx, 3, &[1]), Err(CellError::NoTurn)));

@@ -1377,7 +1377,7 @@ mod tests {
     const AGENT: PrincipalId = 101;
     const TREASURY: PrincipalId = 202;
     const AGENT_BUSHEL: BushelId = 9;
-    const PAY_TARGET: Target = (7, 1);
+    const PAY_TARGET: Target = Target::index(7, 1);
     const SPEND_BIT: u32 = 0;
     const ASSET: BushelId = 0xA55E_0001;
     const GRANT_CAP: u64 = 500;
@@ -1403,7 +1403,7 @@ mod tests {
         AuthGrant {
             root: TREASURY,
             holder: AGENT,
-            scope: GrantScope::Object(PAY_TARGET.0, PAY_TARGET.1),
+            scope: GrantScope::on(PAY_TARGET),
             ops_mask: 1 << SPEND_BIT,
             offset: 0,
             cap: GRANT_CAP,
@@ -1939,7 +1939,7 @@ mod tests {
             Err(ContinuationError::Capability(CapRefusal::NotPermitted))
         );
         let other_target = at(ActionBounds {
-            target: (7, 2),
+            target: Target::index(7, 2),
             ..bounds(200)
         });
         assert_eq!(
@@ -2652,7 +2652,7 @@ mod tests {
         let open = tag(&k, &host, AGENT, &agent_open_message(AGENT, AGENT_BUSHEL, 2, &genesis));
         host.open_agent_instance(AGENT, AGENT_BUSHEL, 2, genesis.clone(), &open).unwrap();
         let twist_tag = |host: &Host, pre: &Digest50, turn: &TwistPageTurn| {
-            tag(&k, host, AGENT, &agent_twist_message(AGENT, (AGENT_BUSHEL, 2), pre, turn))
+            tag(&k, host, AGENT, &agent_twist_message(AGENT, Target::index(AGENT_BUSHEL, 2), pre, turn))
         };
         let what = |r: Result<crate::bushel_host::Submitted, HostError>| match r {
             Err(HostError::PeerDisagrees { what }) => what,
@@ -2664,7 +2664,7 @@ mod tests {
         assert_eq!(what(host.step_agent_twist(AGENT_BUSHEL, 2, &turn, &t0)), "twist turn names an unregistered page key");
         assert_eq!(host.register_twist_page_vk(vk.clone()), vk.digest());
         // Someone else's tag.
-        let stranger = tag(&k, &host, TREASURY, &agent_twist_message(AGENT, (AGENT_BUSHEL, 2), &genesis.root(), &turn));
+        let stranger = tag(&k, &host, TREASURY, &agent_twist_message(AGENT, Target::index(AGENT_BUSHEL, 2), &genesis.root(), &turn));
         assert_eq!(what(host.step_agent_twist(AGENT_BUSHEL, 2, &turn, &stranger)), "twist turn tag");
         // A chain whose last root was swapped does not verify.
         let mut forged = turn.clone();

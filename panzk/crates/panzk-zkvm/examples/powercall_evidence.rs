@@ -128,7 +128,7 @@ mod experiment {
     // output, proof bytes, host snapshot or approval tag enter this pin.
     #[derive(Clone, Copy)]
     struct Pin {
-        target: (u64, u64),
+        target: panzk_zkvm::bushel_host::Target,
         hole: Digest50,
         context: Id,
     }
@@ -143,7 +143,8 @@ mod experiment {
     }
 
     impl<'a> Request<'a> {
-        fn resolve(host: &'a Host, (class, instance): (u64, u64), hole: &Digest50) -> Option<Self> {
+        fn resolve(host: &'a Host, target: panzk_zkvm::bushel_host::Target, hole: &Digest50) -> Option<Self> {
+            let (class, instance) = panzk_zkvm::bushel_host::target_cell(target)?;
             Some(Self {
                 host: *host.host_id(),
                 form: host.agent_pending_hole(class, instance, hole)?,
@@ -239,10 +240,11 @@ mod experiment {
         tag: &[u8],
     ) -> std::result::Result<Digest48, Refusal> {
         let Pin {
-            target: (class, instance),
+            target,
             hole,
             context,
         } = pin;
+        let (class, instance) = panzk_zkvm::bushel_host::target_cell(target).expect("an agent slot is a host cell");
         let request = Request::resolve(host, pin.target, &hole).ok_or(Refusal::Reservation)?;
         let f = request.form;
         // Reconstruct the expected reply from the current actor, independently
@@ -304,7 +306,7 @@ mod experiment {
         println!("install restore {:?}", start.elapsed());
         let mut expired = installed.clone();
         let end = installed
-            .agent_pending_hole(pin.target.0, pin.target.1, &pin.hole)
+            .agent_pending_hole(pin.target.bushel, pin.target.instance.as_index().expect("a host cell"), &pin.hole)
             .unwrap()
             .expiry_era
             .unwrap();
@@ -327,7 +329,7 @@ mod experiment {
         let mut direct = installed.clone();
         let start = Instant::now();
         let submitted = direct
-            .resume_parked_agent(pin.target.0, pin.target.1, &pin.hole, None, &tag)
+            .resume_parked_agent(pin.target.bushel, pin.target.instance.as_index().expect("a host cell"), &pin.hole, None, &tag)
             .unwrap();
         assert!(submitted.accepted().is_some());
         println!("direct host delivery {:?}", start.elapsed());

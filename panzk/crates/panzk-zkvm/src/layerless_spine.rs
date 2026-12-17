@@ -4616,7 +4616,7 @@ mod tests {
         let allow_grant = AuthGrant {
             root: PAYER,
             holder: PAYEE,
-            scope: GrantScope::Object(TAB_BUSHEL, 1),
+            scope: GrantScope::Object(TAB_BUSHEL, dregg_authmesh::ObjectName::index(1)),
             ops_mask: 1 << TAB_SETTLE_BIT,
             offset: 0,
             cap: 500,

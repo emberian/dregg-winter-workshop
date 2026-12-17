@@ -2744,7 +2744,7 @@ mod tests {
         let grant = AuthGrant {
             root: 1,
             holder: 2,
-            scope: GrantScope::Object(7, 1),
+            scope: GrantScope::Object(7, dregg_authmesh::ObjectName::index(1)),
             ops_mask: 0b101,
             offset: 3,
             cap: 40,

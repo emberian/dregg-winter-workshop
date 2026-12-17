@@ -201,7 +201,7 @@ fn spend(
     let post = PrefixRadixUmem::branch(leaf(13), leaf(12));
     assert_eq!(ledger.cell_root(cell), Some(pre.root()));
     let spine =
-        BlindFrameSpine::of_step(cell, &BitPrefix::from_bits([false]), &pre, &post, None).unwrap();
+        BlindFrameSpine::of_step(Target::index(cell.0, cell.1), &BitPrefix::from_bits([false]), &pre, &post, None).unwrap();
     let turn = AuthorizedCellTurn::sign_mldsa44(
         &signer,
         cell,

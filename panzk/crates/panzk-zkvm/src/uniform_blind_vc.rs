@@ -1882,7 +1882,7 @@ mod tests {
 
         let mut fx = setup_fixture();
         let profile = BinZkProfile::Everyday80;
-        let scope = GrantScope::Object(7, 1);
+        let scope = GrantScope::Object(7, dregg_authmesh::ObjectName::index(1));
         let host = [0xA1; 32];
         let id_of = |vk: PqVerifierKey| {
             let PqVerifierKey::MlDsa44 { public_key } = vk else { unreachable!("an ML-DSA-44 key") };

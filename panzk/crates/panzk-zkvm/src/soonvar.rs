@@ -1639,7 +1639,7 @@ mod tests {
             )
             .unwrap();
         let (evs, diffs, visited) = stream
-            .emit_umem_diff(15, &t0, &t1, &RegionScope::Any, (1, 1))
+            .emit_umem_diff(15, &t0, &t1, &RegionScope::Any, Target::index(1, 1))
             .unwrap();
         assert_eq!(evs.len(), 1);
         assert_eq!(diffs.len(), 1);

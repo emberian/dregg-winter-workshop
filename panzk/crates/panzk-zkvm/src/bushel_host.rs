@@ -6211,8 +6211,8 @@ mod tests {
                 root: caller,
                 authority: CallAuthority::Chain(Vec::new()),
                 evidence: CallEvidence::default(),
-                bushel_id: target.0,
-                instance_id: target.1,
+                bushel_id: target.bushel,
+                instance_id: target.instance.as_index().expect("a host cell"),
                 seq,
                 op,
                 tag: Vec::new(),
@@ -6229,31 +6229,31 @@ mod tests {
         let register = HostOp::Register { genesis: meta.clone(), cert: vec![3u8; 50] };
 
         // Nothing is bound: the call is not taken.
-        let c = call(&host, admin, (META_BUSHEL_ID, bushel), 0, register.clone());
+        let c = call(&host, admin, Target::index(META_BUSHEL_ID, bushel), 0, register.clone());
         assert_eq!(refusal(host.submit(&c).unwrap()), Some(Refusal::Auth(AuthFailure::UnboundIdentity)));
         for g in [admin_g, payer_g, payee_g] {
             assert_eq!(host.bind_principal_identity(g), Ok(g.id()));
         }
         assert_eq!(host.bind_principal_identity(admin_g), Ok(admin));
         // The principal is bound, the bushel is not.
-        let c = call(&host, admin, (META_BUSHEL_ID, bushel), 0, register.clone());
+        let c = call(&host, admin, Target::index(META_BUSHEL_ID, bushel), 0, register.clone());
         assert_eq!(refusal(host.submit(&c).unwrap()), Some(Refusal::Auth(AuthFailure::UnboundIdentity)));
         assert_eq!(host.bind_bushel_identity(bushel_g), Ok(bushel));
 
         // A tag over the bare index message is refused: the tag must cover the commitments.
-        let mut bare = call(&host, admin, (META_BUSHEL_ID, bushel), 0, register.clone());
+        let mut bare = call(&host, admin, Target::index(META_BUSHEL_ID, bushel), 0, register.clone());
         bare.tag = k.tag(admin, &host.signing_message(&bare.message())).unwrap();
         assert_eq!(refusal(host.submit(&bare).unwrap()), Some(Refusal::Auth(AuthFailure::BadCallTag)));
 
         // Squatting the index with another class: the genesis commits to this class state.
         let mut other = meta.clone();
         other.layout = [2u8; 50];
-        let squat = call(&host, admin, (META_BUSHEL_ID, bushel), 0, HostOp::Register { genesis: other.clone(), cert: vec![3u8; 50] });
+        let squat = call(&host, admin, Target::index(META_BUSHEL_ID, bushel), 0, HostOp::Register { genesis: other.clone(), cert: vec![3u8; 50] });
         assert_eq!(refusal(host.submit(&squat).unwrap()), Some(Refusal::Auth(AuthFailure::GenesisMismatch)));
         // The other class has its own commitment, hence its own index.
         assert_ne!(BushelGenesis::of_class(&other, [7; 32]).id(), bushel);
         assert_ne!(BushelGenesis::of_class(&meta, [8; 32]).id(), bushel);
-        let c = call(&host, admin, (META_BUSHEL_ID, bushel), 0, register);
+        let c = call(&host, admin, Target::index(META_BUSHEL_ID, bushel), 0, register);
         assert!(host.submit(&c).unwrap().accepted().is_some());
 
         // An instance: bound to its bushel's commitment and its opening parameters.
@@ -6264,9 +6264,9 @@ mod tests {
         assert_eq!(host.bind_instance_identity(bushel, stranger), Err(IdRefusal::UnknownBushel));
         assert_eq!(host.bind_instance_identity(bushel, inst_g), Ok(inst));
         // Opening it with other parameters (a smaller budget) is not the committed instance.
-        let c = call(&host, payer, (bushel, inst), 0, HostOp::OpenTab(TabParams { budget: 1, ..params }));
+        let c = call(&host, payer, Target::index(bushel, inst), 0, HostOp::OpenTab(TabParams { budget: 1, ..params }));
         assert_eq!(refusal(host.submit(&c).unwrap()), Some(Refusal::Auth(AuthFailure::GenesisMismatch)));
-        let open = call(&host, payer, (bushel, inst), 0, HostOp::OpenTab(params));
+        let open = call(&host, payer, Target::index(bushel, inst), 0, HostOp::OpenTab(params));
         assert!(host.submit(&open).unwrap().accepted().is_some());
         assert_eq!(host.tab(bushel, inst).unwrap().budget, 1000);
 
@@ -6326,9 +6326,9 @@ mod tests {
         }
         // The merge never widens: narrower scope, intersected mask, earlier expiry, all caveats.
         let c = ThirdPartyCaveat { verifier: 5, caveat_id: 1 };
-        let narrow = AuthGrant { scope: GrantScope::Object(7, 3), ops_mask: 0b01, expiry_era: 40, caveats: vec![c], ..g(30, 50) };
+        let narrow = AuthGrant { scope: GrantScope::Object(7, dregg_authmesh::ObjectName::index(3)), ops_mask: 0b01, expiry_era: 40, caveats: vec![c], ..g(30, 50) };
         let m = g(0, 30).combine_adjacent(&narrow).unwrap();
-        assert_eq!((m.scope, m.ops_mask, m.expiry_era, m.caveats.clone()), (GrantScope::Object(7, 3), 0b01, 40, vec![c]));
+        assert_eq!((m.scope, m.ops_mask, m.expiry_era, m.caveats.clone()), (GrantScope::Object(7, dregg_authmesh::ObjectName::index(3)), 0b01, 40, vec![c]));
     }
 
     #[derive(Clone, Copy)]
@@ -6454,7 +6454,7 @@ mod tests {
 
     /// A grant from the payer to the payee on escrow `1`, with the slice `[offset, offset + cap)`.
     fn payee_grant(ops_mask: u64, offset: u64, cap: u64) -> AuthGrant {
-        AuthGrant { root: PAYER, holder: PAYEE, scope: GrantScope::Object(TAB_BUSHEL, 1), ops_mask, offset, cap, expiry_era: u64::MAX, caveats: Vec::new() }
+        AuthGrant { root: PAYER, holder: PAYEE, scope: GrantScope::Object(TAB_BUSHEL, dregg_authmesh::ObjectName::index(1)), ops_mask, offset, cap, expiry_era: u64::MAX, caveats: Vec::new() }
     }
 
     /// The payer's allowance to the payee on escrow `1`: `settle` only, the units `[0, cap)`.
@@ -6921,8 +6921,8 @@ mod tests {
     fn lean_emitted_tab_step_matches_the_retired_transcription_and_the_proving_circuit() {
         let proving = TabCircuit::default_pinned().unwrap();
         let ctx = |caller: PrincipalId, root: PrincipalId, ops_mask: u64, offset: u64, cap: u64, era: u64| {
-            let grant = AuthGrant { root, holder: caller, scope: GrantScope::Object(TAB_BUSHEL, 1), ops_mask, offset, cap, expiry_era: u64::MAX, caveats: Vec::new() };
-            AuthCtx::of_grant(grant, (TAB_BUSHEL, 1), era).unwrap()
+            let grant = AuthGrant { root, holder: caller, scope: GrantScope::Object(TAB_BUSHEL, dregg_authmesh::ObjectName::index(1)), ops_mask, offset, cap, expiry_era: u64::MAX, caveats: Vec::new() };
+            AuthCtx::of_grant(grant, Target::index(TAB_BUSHEL, 1), era).unwrap()
         };
         let ctxs = [
             ctx(PAYEE, PAYER, 1 << TAB_SETTLE_BIT, 0, 500, 0),
@@ -7056,7 +7056,7 @@ mod tests {
         assert_eq!(h.upgrade_bushel_vk(&c).unwrap().refusal(), Some(Refusal::Meta(MetaRefusal::UnauthorizedCaller)));
         assert!(h.class(TAB_BUSHEL).unwrap().method_table.is_empty());
         // The same bit on the class object itself is.
-        let on_class = AuthGrant { scope: GrantScope::Object(META_BUSHEL_ID, TAB_BUSHEL), ..on_instances };
+        let on_class = AuthGrant { scope: GrantScope::Object(META_BUSHEL_ID, dregg_authmesh::ObjectName::index(TAB_BUSHEL)), ..on_instances };
         let chain = vec![link(&k, &AuthGrant::own(ADMIN), on_class)];
         let c = signed(&k, STRANGER, ADMIN, chain, (META_BUSHEL_ID, TAB_BUSHEL), 1, upgrade);
         assert!(h.upgrade_bushel_vk(&c).unwrap().accepted().is_some());
@@ -7141,7 +7141,7 @@ mod tests {
                 verifier: ADMIN,
                 caveat_id: 77,
                 subject,
-                target_scope: GrantScope::Object(TAB_BUSHEL, 1),
+                target_scope: GrantScope::Object(TAB_BUSHEL, dregg_authmesh::ObjectName::index(1)),
                 discharge_nonce: nonce,
                 call_bind: None,
                 expiry_era,
@@ -7231,7 +7231,7 @@ mod tests {
             verifier: ADMIN,
             caveat_id: 91,
             subject: PAYEE,
-            target_scope: GrantScope::Object(TAB_BUSHEL, 1),
+            target_scope: GrantScope::Object(TAB_BUSHEL, dregg_authmesh::ObjectName::index(1)),
             discharge_nonce: nonce,
             call_bind: None,
             expiry_era: 9,
@@ -7389,7 +7389,7 @@ mod tests {
             verifier: ADMIN,
             caveat_id: 191,
             subject: PAYEE,
-            target_scope: GrantScope::Object(TAB_BUSHEL, 1),
+            target_scope: GrantScope::Object(TAB_BUSHEL, dregg_authmesh::ObjectName::index(1)),
             discharge_nonce: nonce,
             call_bind: None,
             expiry_era: 9,
@@ -7440,11 +7440,11 @@ mod tests {
         let mut via_slot = via_chain.clone().with_authority(CallAuthority::Slot(0));
         via_slot.tag = local_tag(&k, PAYEE, &via_slot.message()).unwrap();
         let condition = ThirdPartyCaveat { verifier: ADMIN, caveat_id: 191 };
-        h.require_delegated_oracle(PAYER, (TAB_BUSHEL, 2), condition, &caveat.digest()).unwrap();
+        h.require_delegated_oracle(PAYER, Target::index(TAB_BUSHEL, 2), condition, &caveat.digest()).unwrap();
         for call in [&via_chain, &via_slot] {
             assert_eq!(h.authenticate_call(call).unwrap().0.acts_for(TAB_SETTLE_BIT), PAYER);
         }
-        h.require_delegated_oracle(PAYER, target, condition, &caveat.digest()).unwrap();
+        h.require_delegated_oracle(PAYER, cell_target(target.0, target.1), condition, &caveat.digest()).unwrap();
         for call in [&via_chain, &via_slot] {
             assert_eq!(h.submit(call).unwrap().refusal(), bad_transcript);
         }
@@ -7501,7 +7501,7 @@ mod tests {
         };
 
         // 1. Cross-target refusal: a discharge scoped to escrow 1 CANNOT settle sibling escrow 2!
-        let d_obj1 = mk_discharge(GrantScope::Object(TAB_BUSHEL, 1), 1001, None);
+        let d_obj1 = mk_discharge(GrantScope::Object(TAB_BUSHEL, dregg_authmesh::ObjectName::index(1)), 1001, None);
         assert_eq!(
             h.submit(&settle_on(2, 1, 10, vec![d_obj1.clone()])).unwrap().refusal(),
             Some(Refusal::Tab(TabRefusal::UnauthorizedCaller))
@@ -7521,7 +7521,7 @@ mod tests {
         assert_eq!(h.tab(TAB_BUSHEL, 1).unwrap().settled, 10);
 
         // 3. Duplicate nonce within a single call is refused!
-        let d_dup = mk_discharge(GrantScope::Object(TAB_BUSHEL, 1), 1002, None);
+        let d_dup = mk_discharge(GrantScope::Object(TAB_BUSHEL, dregg_authmesh::ObjectName::index(1)), 1002, None);
         assert_eq!(
             h.submit(&settle_on(1, 2, 20, vec![d_dup.clone(), d_dup])).unwrap().refusal(),
             Some(Refusal::Auth(AuthFailure::DischargeReplayed))
@@ -7530,7 +7530,7 @@ mod tests {
         // 4. Call-bound discharge: bound to the exact action_digest of `(escrow 1, seq 2, tick 25)`.
         let draft_tick25 = settle_on(1, 2, 25, Vec::new());
         let bind_digest = draft_tick25.action_digest();
-        let d_call = mk_discharge(GrantScope::Object(TAB_BUSHEL, 1), 1003, Some(bind_digest));
+        let d_call = mk_discharge(GrantScope::Object(TAB_BUSHEL, dregg_authmesh::ObjectName::index(1)), 1003, Some(bind_digest));
         // Wrong tick (30 instead of 25) on the SAME escrow & seq is refused!
         assert_eq!(
             h.submit(&settle_on(1, 2, 30, vec![d_call.clone()])).unwrap().refusal(),
@@ -7547,14 +7547,14 @@ mod tests {
         // 5. Self-bound target check (Open Item #3): a context whose `target` names escrow 1
         //    is refused when dispatched directly onto sibling escrow 2 or onto the class object.
         let ctx_obj1 = payee_ctx(500);
-        assert_eq!(ctx_obj1.acts_for_self((TAB_BUSHEL, 1), TAB_SETTLE_BIT), PAYER);
-        assert_eq!(ctx_obj1.acts_for_self((TAB_BUSHEL, 2), TAB_SETTLE_BIT), PAYEE);
+        assert_eq!(ctx_obj1.acts_for_self(Target::index(TAB_BUSHEL, 1), TAB_SETTLE_BIT), PAYER);
+        assert_eq!(ctx_obj1.acts_for_self(Target::index(TAB_BUSHEL, 2), TAB_SETTLE_BIT), PAYEE);
         assert_eq!(
-            tab_step_on((TAB_BUSHEL, 2), &ctx_obj1, &open_tab_state(), &TabOp::Settle { tick: 10 }),
+            tab_step_on(Target::index(TAB_BUSHEL, 2), &ctx_obj1, &open_tab_state(), &TabOp::Settle { tick: 10 }),
             StepOutcome::Refused(TabRefusal::UnauthorizedCaller)
         );
         assert_eq!(
-            meta_step_on(&AnyFloor, (META_BUSHEL_ID, TAB_BUSHEL), &ctx_obj1, &class(Vec::new()), &MetaOp::SetDefaultDomain { to: Some(OrderingDomain::LocalPeer) }),
+            meta_step_on(&AnyFloor, Target::index(META_BUSHEL_ID, TAB_BUSHEL), &ctx_obj1, &class(Vec::new()), &MetaOp::SetDefaultDomain { to: Some(OrderingDomain::LocalPeer) }),
             StepOutcome::Refused(MetaRefusal::UnauthorizedCaller)
         );
         assert!(h.verify_log());
@@ -7901,7 +7901,7 @@ mod tests {
     }
 
     fn payee_ctx(cap: u64) -> AuthCtx {
-        AuthCtx::of_grant(payee_grant(1 << TAB_SETTLE_BIT, 0, cap), (TAB_BUSHEL, 1), 0).unwrap()
+        AuthCtx::of_grant(payee_grant(1 << TAB_SETTLE_BIT, 0, cap), Target::index(TAB_BUSHEL, 1), 0).unwrap()
     }
 
     fn open_tab_state() -> TabState {
@@ -8304,7 +8304,7 @@ mod tests {
     const DAVE: PrincipalId = 24;
 
     fn bob_tab_grant(holder: PrincipalId, cap: u64) -> AuthGrant {
-        AuthGrant { root: BOB, holder, scope: GrantScope::Object(TAB_BUSHEL, 1), ops_mask: 1 << TAB_SETTLE_BIT, offset: 0, cap, expiry_era: u64::MAX, caveats: Vec::new() }
+        AuthGrant { root: BOB, holder, scope: GrantScope::Object(TAB_BUSHEL, dregg_authmesh::ObjectName::index(1)), ops_mask: 1 << TAB_SETTLE_BIT, offset: 0, cap, expiry_era: u64::MAX, caveats: Vec::new() }
     }
 
     /// A capability that only points: no operation, no unit.
@@ -8369,9 +8369,9 @@ mod tests {
         assert_eq!(take(&mut h, &k, ALICE, introduce.clone()), Ok(()));
         assert!(h.caps().edge(CAROL, BOB) && !h.caps().edge(BOB, CAROL));
         assert_eq!(h.caps().node_root(BOB), bob_before);
-        assert_eq!(h.caps().invoke_via_slot(CAROL, 0, (TAB_BUSHEL, 1), TAB_SETTLE_BIT).map(|g| g.cap), Ok(100));
-        assert_eq!(h.caps().invoke_via_slot(CAROL, 0, (TAB_BUSHEL, 1), TAB_ROLL_BIT), Err(CapRefusal::NotPermitted));
-        assert_eq!(h.caps().invoke_via_slot(CAROL, 0, (TAB_BUSHEL, 2), TAB_SETTLE_BIT), Err(CapRefusal::OutOfScope));
+        assert_eq!(h.caps().invoke_via_slot(CAROL, 0, Target::index(TAB_BUSHEL, 1), TAB_SETTLE_BIT).map(|g| g.cap), Ok(100));
+        assert_eq!(h.caps().invoke_via_slot(CAROL, 0, Target::index(TAB_BUSHEL, 1), TAB_ROLL_BIT), Err(CapRefusal::NotPermitted));
+        assert_eq!(h.caps().invoke_via_slot(CAROL, 0, Target::index(TAB_BUSHEL, 2), TAB_SETTLE_BIT), Err(CapRefusal::OutOfScope));
 
         // Carol invokes Bob's escrow through her slot, within the slice.
         let settle = slot_settle(&h, &k, CAROL, 0, 60);
@@ -8844,7 +8844,7 @@ mod tests {
         let grant = AuthGrant {
             root: bob,
             holder: ADMIN,
-            scope: GrantScope::Object(TAB_BUSHEL, COHORT),
+            scope: GrantScope::Object(TAB_BUSHEL, dregg_authmesh::ObjectName::index(COHORT)),
             ops_mask: 1 << PEER_EXIT_BIT,
             offset: 0,
             cap: u64::MAX,
@@ -9529,7 +9529,7 @@ mod tests {
             verifier: ADMIN,
             caveat_id: 99,
             subject: PAYEE,
-            target_scope: GrantScope::Object(TAB_BUSHEL, 1),
+            target_scope: GrantScope::Object(TAB_BUSHEL, dregg_authmesh::ObjectName::index(1)),
             discharge_nonce: 7777,
             call_bind: None,
             expiry_era: 20,

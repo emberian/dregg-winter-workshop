@@ -412,7 +412,7 @@ mod tests {
             id
         };
         let ids = Ids { admin: enroll(signer(ADMIN)), payer: enroll(payer_s), mid: enroll(mid_s), payee: enroll(signer(PAYEE)) };
-        auth.pin_root(ids.payer, &root, GrantScope::Object(TAB_BUSHEL, 1)).unwrap();
+        auth.pin_root(ids.payer, &root, GrantScope::Object(TAB_BUSHEL, dregg_authmesh::ObjectName::index(1))).unwrap();
         let host = BushelHost::new(auth, AnyFloor, class_of(ids.admin), AnchorView { root_era: 0, now_era: 0 });
         let mut w = World { host, signers, ids, registry, root, chain: vec![mid, leaf], circuit: CapFoldCircuit::load().unwrap() };
         let register = HostOp::Register { genesis: class_of(ids.admin), cert: vec![3u8; 50] };
@@ -531,7 +531,7 @@ mod tests {
         for s in signers.values() {
             auth.enroll(s.verifier_key()).unwrap();
         }
-        auth.pin_root(payer, &root, GrantScope::Object(TAB_BUSHEL, 1)).unwrap();
+        auth.pin_root(payer, &root, GrantScope::Object(TAB_BUSHEL, dregg_authmesh::ObjectName::index(1))).unwrap();
         let mut host = BushelHost::new(auth, AnyFloor, class_of(admin), AnchorView { root_era: 0, now_era: 0 })
             .with_zk_profile(profile);
 
@@ -617,7 +617,7 @@ mod tests {
         let mut call = prove(&host, draft.clone(), 0x42);
         if require_quote {
             let condition = ThirdPartyCaveat { verifier: admin, caveat_id: 191 };
-            let target = (TAB_BUSHEL, 1);
+            let target = dregg_authmesh::Target::index(TAB_BUSHEL, 1);
             let (terms, transcript) = discharge_pqtlsn(admin, condition.caveat_id);
             let digest = terms.digest();
             assert!(terms.request_template.is_some());
@@ -642,7 +642,7 @@ mod tests {
             changed_terms.require_delegated_oracle(payer, target, condition, &alternate_digest).unwrap();
             host.register_pqtlsn_oracle_caveat(terms, &tag).unwrap();
             let mut wrong_object = host.clone();
-            wrong_object.require_delegated_oracle(payer, (TAB_BUSHEL, 2), condition, &digest).unwrap();
+            wrong_object.require_delegated_oracle(payer, dregg_authmesh::Target::index(TAB_BUSHEL, 2), condition, &digest).unwrap();
             let no_gate = host.clone();
             assert_eq!(host.require_delegated_oracle(payer, target, condition, &[0; 50]), Err(AuthFailure::BadOracleCaveat));
             host.require_delegated_oracle(payer, target, condition, &digest).unwrap();
@@ -651,7 +651,7 @@ mod tests {
             let mut authorize = |host: &BushelHost<ZkUniformBlindVcAuthenticator, AnyFloor>, mut d: SignedCall<()>, bind, seed| {
                 let token = DischargeToken {
                     verifier: admin, caveat_id: condition.caveat_id, subject: payee,
-                    target_scope: GrantScope::Object(TAB_BUSHEL, 1), discharge_nonce: 73,
+                    target_scope: GrantScope::Object(TAB_BUSHEL, dregg_authmesh::ObjectName::index(1)), discharge_nonce: 73,
                     call_bind: bind, expiry_era: 9,
                 };
                 let m = pqtlsn_discharge_message(&token, &transcript.wire_commitment());

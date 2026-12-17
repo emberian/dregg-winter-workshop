@@ -769,7 +769,7 @@ mod tests {
         let pre = PrefixRadixUmem::branch(leaf(1), leaf(2));
         let post = PrefixRadixUmem::branch(leaf(3), leaf(2));
         ledger.register_cell(cell_id, pre.root(), CellAuthorityPolicy::MlDsa44Key(signer.public_key()));
-        let spine = BlindFrameSpine::of_step(cell_id, &BitPrefix::from_bits([false]), &pre, &post, None).unwrap();
+        let spine = BlindFrameSpine::of_step(Target::index(cell_id.0, cell_id.1), &BitPrefix::from_bits([false]), &pre, &post, None).unwrap();
         let authorized_turn = AuthorizedCellTurn::sign_mldsa44(
             signer, cell_id, 1, vec![], VerifiedUmemTransition::PublicClimb(spine),
         ).unwrap();
@@ -951,7 +951,7 @@ mod tests {
                 &t0,
                 &t1,
                 &RegionScope::Any,
-                (9, 1),
+                Target::index(9, 1),
                 |_, _| true,
                 |op, ev| Ok((op, ev.seq)),
             )
@@ -966,7 +966,7 @@ mod tests {
                 &t1,
                 &t2,
                 &RegionScope::Any,
-                (9, 1),
+                Target::index(9, 1),
                 |_, _| true,
                 |op, ev| Ok((op, ev.seq)),
             )
