@@ -38,7 +38,10 @@ use crate::wire::{COUNT_BYTES, Reader, Writer};
 use dsig_field::par;
 
 use crate::accounting;
-use crate::ext::{BIN_EXT_BYTES, BinExt, dot, dot2_shared_lhs, dot_gf64, mul_add_slice, mul_gf64_add_slice, scale_slice};
+use crate::ext::{
+    BIN_EXT_BYTES, BinExt, FiberFold, dot, dot2_shared_lhs, dot_gf64, fold_fibers, fold_fibers_gf64, mul_add_slice,
+    mul_gf64_add_slice, scale_slice,
+};
 use crate::gf64::GF2_64;
 use crate::merkle::{
     BinMerkleTree, bin_canopy_root, bin_climb_path, hash_leaf_ext,
@@ -984,12 +987,6 @@ fn fft_pass(src: &[GF2_64], out: &mut [GF2_64], out_off: usize, d: usize, s: usi
     }
 }
 
-#[inline(always)]
-fn lut_eval(lut: &[[GF2_64; 256]; 4], j: usize) -> GF2_64 {
-    let jb = (j as u32).to_le_bytes();
-    lut[0][jb[0] as usize] ^ lut[1][jb[1] as usize] ^ lut[2][jb[2] as usize] ^ lut[3][jb[3] as usize]
-}
-
 /// Coefficient `x` of `low(Y p)`, `Y` the coordinate of the domain whose novel basis `p` is in and
 /// `scales = A_0..A_m` ([`Subspaces::times_y_scales`]): for `x = 2^r y` with `y` odd,
 /// `A_r (p[x - 1] + p[x + 2^r - 1])`, and `0` at `x = 0`. (From `Y X_c = sum_(i < t) A_i X_(c with
@@ -1051,45 +1048,38 @@ enum Code<'a> {
 /// ([`fold_pair`]; from a `GF2_64` code, the product with the `GF2_64` difference). Output symbol
 /// `o` depends only on the fiber of `2^k` input symbols at `o 2^k`, so each fiber is folded all the
 /// way in cache: the intermediate codewords are never written to memory.
+///
+/// The factor `x + alpha + beta Y_j` of a fold is affine over `GF(2)` in the bits of `j`, because
+/// [`Subspaces::twiddle`] and [`Subspaces::point`] are: it is its value at `j = 0` plus, for each
+/// set bit `i` of `j`, its change at `j = 2^i`. A [`FiberFold`] sums those per fiber, so the fold
+/// costs one product per pair and none per factor.
 fn fold_code(code: Code<'_>, first: usize, steps: &[(BinExt, BinExt)], subs: &Subspaces) -> Vec<BinExt> {
     let k = steps.len();
     let n = match code {
         Code::Base(c) => c.len(),
         Code::Ext(c) => c.len(),
     };
-    assert!(k >= 1 && n.is_multiple_of(1 << k), "whole fibers of 2^k symbols");
-    let luts: Vec<[[GF2_64; 256]; 4]> = (first..=first + k).map(|s| subs.byte_luts(s)).collect();
+    assert!(k >= 1 && n.is_power_of_two() && n >> k >= 1, "whole fibers of 2^k symbols of a power-of-two code");
     let in_bytes = match code {
         Code::Base(c) => core::mem::size_of_val(c),
         Code::Ext(c) => core::mem::size_of_val(c),
     };
     dsig_field::traffic::stream(in_bytes, (n >> k) * core::mem::size_of::<BinExt>());
-    // `(x, Y_j)` of pair `j` at fold `t`.
-    let xy = |t: usize, j: usize| (lut_eval(&luts[t], j), GF2_64((j & 1) as u64) ^ lut_eval(&luts[t + 1], j >> 1));
+    let factors: Vec<(BinExt, Vec<BinExt>)> = steps
+        .iter()
+        .enumerate()
+        .map(|(t, &(alpha, beta))| {
+            let factor = |j: usize| BinExt::from_gf64(subs.twiddle(first + t, j)) ^ alpha ^ beta.mul_gf64(subs.point(first + t + 1, j));
+            let at_zero = factor(0);
+            (at_zero, (0..n.trailing_zeros() as usize - 1 - t).map(|i| factor(1 << i) ^ at_zero).collect())
+        })
+        .collect();
+    let plan = FiberFold::new(&factors);
     par::fill_vec(n >> k, BinExt::ZERO, ((1 << 13) >> k).max(1), |off, out| {
-        let mut buf = vec![BinExt::ZERO; 1 << (k - 1)];
-        for (i, slot) in out.iter_mut().enumerate() {
-            let o = off + i;
-            let (alpha, beta) = steps[0];
-            for (q, b) in buf.iter_mut().enumerate() {
-                let j = (o << (k - 1)) | q;
-                let (x, y) = xy(0, j);
-                *b = match code {
-                    Code::Base(c) => {
-                        let (lo, hi) = (c[2 * j], c[2 * j + 1]);
-                        BinExt::from_gf64(lo) ^ (BinExt::from_gf64(x) ^ alpha ^ beta.mul_gf64(y)).mul_gf64(lo ^ hi)
-                    }
-                    Code::Ext(c) => fold_pair(c[2 * j], c[2 * j + 1], x, y, alpha, beta),
-                };
-            }
-            // After fold `t - 1`, `buf[..2^(k - t)]` is the fiber of `o` in the step-`first + t` code.
-            for (t, &(alpha, beta)) in steps.iter().enumerate().skip(1) {
-                for q in 0..1usize << (k - 1 - t) {
-                    let (x, y) = xy(t, (o << (k - 1 - t)) | q);
-                    buf[q] = fold_pair(buf[2 * q], buf[2 * q + 1], x, y, alpha, beta);
-                }
-            }
-            *slot = buf[0];
+        let fibers = off << k..(off + out.len()) << k;
+        match code {
+            Code::Base(c) => fold_fibers_gf64(&plan, off, &c[fibers], out),
+            Code::Ext(c) => fold_fibers(&plan, off, &c[fibers], out),
         }
     })
 }
@@ -3639,24 +3629,28 @@ mod tests {
         }
     }
 
-    /// Folding `k` steps at once, in each fiber, is folding one step at a time: from the base code
-    /// and from a folded code, at a later first step, with nonzero `beta`.
+    /// Folding `k` steps at once, in each fiber, is folding one pair at a time as the verifier
+    /// folds an opened fiber ([`fold_pair`] at the pair's twiddle and point): from the base code
+    /// and from a folded code, at a later first step, with nonzero `beta`, on a code long enough
+    /// that the folds run in several blocks.
     #[test]
     fn fiber_folds_are_the_stepwise_folds() {
         let mut rng = SplitMix64::new(0xF1BE);
-        let subs = Subspaces::coset(11, 10);
-        let code0: Vec<GF2_64> = (0..1usize << 11).map(|_| GF2_64(rng.next_u64())).collect();
-        let coins: Vec<(BinExt, BinExt)> = (0..8).map(|_| (rand_ext(&mut rng), rand_ext(&mut rng))).collect();
+        let subs = Subspaces::coset(17, 12);
+        let code0: Vec<GF2_64> = (0..1usize << 17).map(|_| GF2_64(rng.next_u64())).collect();
+        let coins: Vec<(BinExt, BinExt)> = (0..11).map(|_| (rand_ext(&mut rng), rand_ext(&mut rng))).collect();
         let stepwise = |from: usize, k: usize| -> Vec<BinExt> {
-            let mut cur = fold_code(Code::Base(&code0), 0, &coins[..1], &subs);
-            for t in 1..from + k {
-                cur = fold_code(Code::Ext(&cur), t, &coins[t..t + 1], &subs);
+            let mut cur: Vec<BinExt> = code0.iter().map(|x| BinExt::from_gf64(*x)).collect();
+            for (t, &(alpha, beta)) in coins.iter().enumerate().take(from + k) {
+                cur = (0..cur.len() / 2)
+                    .map(|j| fold_pair(cur[2 * j], cur[2 * j + 1], subs.twiddle(t, j), subs.point(t + 1, j), alpha, beta))
+                    .collect();
             }
             cur
         };
-        for k in 1..=4 {
+        let mid = stepwise(0, 3);
+        for k in 1..=7 {
             assert_eq!(fold_code(Code::Base(&code0), 0, &coins[..k], &subs), stepwise(0, k), "base, k {k}");
-            let mid = stepwise(0, 3);
             assert_eq!(fold_code(Code::Ext(&mid), 3, &coins[3..3 + k], &subs), stepwise(3, k), "ext from step 3, k {k}");
         }
     }

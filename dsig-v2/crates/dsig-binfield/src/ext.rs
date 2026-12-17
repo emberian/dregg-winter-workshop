@@ -417,6 +417,136 @@ unsafe fn mul_slice_with<K: Backend>(a: &[BinExt], b: &[BinExt], dst: &mut [BinE
     }
 }
 
+/// `k` consecutive pair folds of a codeword, taken fiber by fiber: a fiber is `2^k` consecutive
+/// symbols and folds to one. Fold `t` takes pair `j` of its codeword, `(lo, hi)`, to
+/// `lo + f_t(j) (lo + hi)`, where the factor is affine over `GF(2)` in the bits of the pair index:
+/// `f_t(j) = c_t + sum_(i in j) b_(t, i)`. Pair `j` of fold `t` in fiber `o` is `j = o 2^(k-1-t) + q`
+/// with `q < 2^(k-1-t)`, so its factor is the fiber's part plus an entry of a table of `2^(k-1-t)`
+/// elements: no field multiplication builds a factor.
+pub struct FiberFold {
+    k: usize,
+    /// Fibers are indexed below `2^fiber_bits`.
+    fiber_bits: usize,
+    /// `base[t] = c_t`.
+    base: Vec<BinExt>,
+    /// `lo[t][q] = sum_(i in q) b_(t, i)` for `q < 2^(k-1-t)`.
+    lo: Vec<Vec<BinExt>>,
+    /// `hi[t][i] = b_(t, k-1-t+i)`: bit `i` of the fiber index.
+    hi: Vec<Vec<BinExt>>,
+    /// `run[t][r] = hi[t][0] + .. + hi[t][r]`: the factor's change from fiber `o` to `o + 1`, `r` the
+    /// trailing ones of `o`.
+    run: Vec<Vec<BinExt>>,
+}
+
+impl FiberFold {
+    /// `factors[t] = (c_t, [b_(t, 0), b_(t, 1), ..])`, one entry per bit of fold `t`'s pair index:
+    /// fold 0 has `fiber_bits + k - 1` of them and each later fold one fewer.
+    pub fn new(factors: &[(BinExt, Vec<BinExt>)]) -> Self {
+        let k = factors.len();
+        assert!(k >= 1 && factors[0].1.len() + 1 >= k, "at least one whole fiber");
+        let fiber_bits = factors[0].1.len() + 1 - k;
+        let (mut lo, mut hi, mut run) = (Vec::with_capacity(k), Vec::with_capacity(k), Vec::with_capacity(k));
+        for (t, (_, bits)) in factors.iter().enumerate() {
+            let inner = k - 1 - t;
+            assert_eq!(bits.len(), fiber_bits + inner, "fold {t}: one factor term per bit of its pair index");
+            let mut table = vec![BinExt::ZERO; 1 << inner];
+            for q in 1..table.len() {
+                table[q] = table[q & (q - 1)] ^ bits[q.trailing_zeros() as usize];
+            }
+            lo.push(table);
+            let mut acc = BinExt::ZERO;
+            run.push(bits[inner..].iter().map(|b| { acc ^= *b; acc }).collect());
+            hi.push(bits[inner..].to_vec());
+        }
+        Self { k, fiber_bits, base: factors.iter().map(|f| f.0).collect(), lo, hi, run }
+    }
+
+    /// The number of folds `k`.
+    pub fn folds(&self) -> usize {
+        self.k
+    }
+
+    /// Fold `t`'s factor at the first pair of fiber `o`.
+    fn at_fiber(&self, t: usize, mut o: usize) -> BinExt {
+        assert!(o >> self.fiber_bits == 0, "fiber index in range");
+        let mut f = self.base[t];
+        while o != 0 {
+            f ^= self.hi[t][o.trailing_zeros() as usize];
+            o &= o - 1;
+        }
+        f
+    }
+
+    /// Which entry of `run` takes the factors of fiber `o` to those of fiber `o + 1`, if there is one.
+    #[inline(always)]
+    fn step(&self, o: usize) -> Option<usize> {
+        let r = o.trailing_ones() as usize;
+        (r < self.fiber_bits).then_some(r)
+    }
+}
+
+/// Folds `1..k` of one fiber after fold 0 left its `2^(k-1)` symbols in `buf`; `g[t]` is fold
+/// `t`'s factor at the fiber's first pair.
+#[inline(always)]
+unsafe fn fold_fiber_rest_with<K: Backend>(plan: &FiberFold, g: &[BinExt], buf: &mut [BinExt]) -> BinExt {
+    unsafe {
+        for t in 1..plan.k {
+            let lo = &plan.lo[t];
+            for q in 0..lo.len() {
+                let d = xor_limbs(&buf[2 * q], &buf[2 * q + 1]);
+                buf[q] = xor_limbs(&buf[2 * q], &K::reduce(K::mul(&xor_limbs(&g[t], &lo[q]), &d)));
+            }
+        }
+        buf[0]
+    }
+}
+
+#[inline(always)]
+unsafe fn fold_fibers_gf64_with<K: Backend>(plan: &FiberFold, first: usize, code: &[GF2_64], dst: &mut [BinExt]) {
+    unsafe {
+        let k = plan.k;
+        let mut g: Vec<BinExt> = (0..k).map(|t| plan.at_fiber(t, first)).collect();
+        let mut buf = vec![BinExt::ZERO; 1 << (k - 1)];
+        let lo0 = &plan.lo[0];
+        for (i, (out, fiber)) in dst.iter_mut().zip(code.chunks_exact(1 << k)).enumerate() {
+            for q in 0..lo0.len() {
+                let (lo, hi) = (fiber[2 * q].0, fiber[2 * q + 1].0);
+                let mut v = K::reduce(K::mul_gf64(&xor_limbs(&g[0], &lo0[q]), lo ^ hi));
+                v.0[0].0 ^= lo;
+                buf[q] = v;
+            }
+            *out = fold_fiber_rest_with::<K>(plan, &g, &mut buf);
+            if let Some(r) = plan.step(first + i) {
+                for t in 0..k {
+                    g[t] = xor_limbs(&g[t], &plan.run[t][r]);
+                }
+            }
+        }
+    }
+}
+
+#[inline(always)]
+unsafe fn fold_fibers_with<K: Backend>(plan: &FiberFold, first: usize, code: &[BinExt], dst: &mut [BinExt]) {
+    unsafe {
+        let k = plan.k;
+        let mut g: Vec<BinExt> = (0..k).map(|t| plan.at_fiber(t, first)).collect();
+        let mut buf = vec![BinExt::ZERO; 1 << (k - 1)];
+        let lo0 = &plan.lo[0];
+        for (i, (out, fiber)) in dst.iter_mut().zip(code.chunks_exact(1 << k)).enumerate() {
+            for q in 0..lo0.len() {
+                let d = xor_limbs(&fiber[2 * q], &fiber[2 * q + 1]);
+                buf[q] = xor_limbs(&fiber[2 * q], &K::reduce(K::mul(&xor_limbs(&g[0], &lo0[q]), &d)));
+            }
+            *out = fold_fiber_rest_with::<K>(plan, &g, &mut buf);
+            if let Some(r) = plan.step(first + i) {
+                for t in 0..k {
+                    g[t] = xor_limbs(&g[t], &plan.run[t][r]);
+                }
+            }
+        }
+    }
+}
+
 /// The entry points of one backend: every kernel instantiated under its `#[target_feature]`.
 macro_rules! kernels {
     ($m:ident, $backend:ty $(, $feature:literal)?) => {
@@ -543,6 +673,14 @@ macro_rules! kernels {
             $(#[target_feature(enable = $feature)])?
             pub(super) unsafe fn mul_slice(a: &[BinExt], b: &[BinExt], dst: &mut [BinExt]) {
                 unsafe { mul_slice_with::<$backend>(a, b, dst) }
+            }
+            $(#[target_feature(enable = $feature)])?
+            pub(super) unsafe fn fold_fibers_gf64(plan: &FiberFold, first: usize, code: &[GF2_64], dst: &mut [BinExt]) {
+                unsafe { fold_fibers_gf64_with::<$backend>(plan, first, code, dst) }
+            }
+            $(#[target_feature(enable = $feature)])?
+            pub(super) unsafe fn fold_fibers(plan: &FiberFold, first: usize, code: &[BinExt], dst: &mut [BinExt]) {
+                unsafe { fold_fibers_with::<$backend>(plan, first, code, dst) }
             }
         }
     };
@@ -1100,6 +1238,12 @@ mod wasm_simd128 {
     pub(super) unsafe fn mul_slice(a: &[BinExt], b: &[BinExt], dst: &mut [BinExt]) {
         unsafe { mul_slice_with::<WasmSimd128>(a, b, dst) }
     }
+    pub(super) unsafe fn fold_fibers_gf64(plan: &FiberFold, first: usize, code: &[GF2_64], dst: &mut [BinExt]) {
+        unsafe { fold_fibers_gf64_with::<WasmSimd128>(plan, first, code, dst) }
+    }
+    pub(super) unsafe fn fold_fibers(plan: &FiberFold, first: usize, code: &[BinExt], dst: &mut [BinExt]) {
+        unsafe { fold_fibers_with::<WasmSimd128>(plan, first, code, dst) }
+    }
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -1535,7 +1679,7 @@ kernels!(vpclmul, x86_simd::Vpclmul, "vpclmulqdq,avx2");
 mod avx512_vpclmul {
     use core::arch::x86_64::*;
 
-    use super::{BinExt, GF2_64};
+    use super::{BinExt, FiberFold, GF2_64};
 
     /// Four `BinExt` elements packed across 4 x 128-bit slots:
     /// - `.0`: `[e0.0, e0.1 | e1.0, e1.1 | e2.0, e2.1 | e3.0, e3.1]`
@@ -1592,8 +1736,8 @@ mod avx512_vpclmul {
         // SAFETY: `s` has 5 contiguous `u64` limbs.
         let (s01, s23, s44) = unsafe {
             (
-                _mm512_broadcast_i64x2(_mm_loadu_si128(p.cast())),
-                _mm512_broadcast_i64x2(_mm_loadu_si128(p.add(2).cast())),
+                _mm512_broadcast_i32x4(_mm_loadu_si128(p.cast())),
+                _mm512_broadcast_i32x4(_mm_loadu_si128(p.add(2).cast())),
                 _mm512_set1_epi64(*p.add(4) as i64),
             )
         };
@@ -2575,6 +2719,163 @@ mod avx512_vpclmul {
             i += 1;
         }
     }
+
+    /// One element as `(limbs 0 and 1, limbs 2 and 3, limb 4)`.
+    type Limbs3 = [__m128i; 3];
+
+    #[inline]
+    #[target_feature(enable = "avx512f,avx512vl,vpclmulqdq")]
+    fn load_limbs3(e: &BinExt) -> Limbs3 {
+        let p = e.0.as_ptr().cast::<u64>();
+        // SAFETY: `e` has 5 contiguous `u64` limbs.
+        unsafe { [_mm_loadu_si128(p.cast()), _mm_loadu_si128(p.add(2).cast()), _mm_loadl_epi64(p.add(4).cast())] }
+    }
+
+    /// One element in all four slots.
+    #[inline]
+    #[target_feature(enable = "avx512f,avx512vl,vpclmulqdq")]
+    fn broadcast_limbs3(e: Limbs3) -> Ext4 {
+        Ext4(_mm512_broadcast_i32x4(e[0]), _mm512_broadcast_i32x4(e[1]), _mm512_broadcastq_epi64(e[2]))
+    }
+
+    /// Of the eight elements `(a, b)`, those at the even places and those at the odd places.
+    #[inline]
+    #[target_feature(enable = "avx512f,avx512vl,vpclmulqdq")]
+    fn split_pairs(a: Ext4, b: Ext4) -> (Ext4, Ext4) {
+        (
+            Ext4(
+                _mm512_shuffle_i64x2::<0x88>(a.0, b.0),
+                _mm512_shuffle_i64x2::<0x88>(a.1, b.1),
+                _mm512_shuffle_i64x2::<0x88>(a.2, b.2),
+            ),
+            Ext4(
+                _mm512_shuffle_i64x2::<0xDD>(a.0, b.0),
+                _mm512_shuffle_i64x2::<0xDD>(a.1, b.1),
+                _mm512_shuffle_i64x2::<0xDD>(a.2, b.2),
+            ),
+        )
+    }
+
+    /// The tables of a [`FiberFold`] in register form (`lo` four entries to a group, zero-padded),
+    /// its factors at fiber `first`, and scratch for one fiber of `2^(k-1)` symbols.
+    struct FiberFold4 {
+        lo: Vec<Vec<Ext4>>,
+        run: Vec<Vec<Limbs3>>,
+        at: Vec<Limbs3>,
+        g: Vec<Ext4>,
+        s: Vec<Ext4>,
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx512f,avx512vl,vpclmulqdq")]
+    fn fiber_fold4(plan: &FiberFold, first: usize) -> FiberFold4 {
+        let zero = Ext4(_mm512_setzero_si512(), _mm512_setzero_si512(), _mm512_setzero_si512());
+        let mut lo = Vec::with_capacity(plan.k);
+        for table in &plan.lo {
+            let mut groups = Vec::with_capacity(table.len().div_ceil(4));
+            for c in table.chunks(4) {
+                let mut four = [BinExt::ZERO; 4];
+                four[..c.len()].copy_from_slice(c);
+                // SAFETY: `four` is four contiguous elements.
+                groups.push(unsafe { load4_contiguous(four.as_ptr()) });
+            }
+            lo.push(groups);
+        }
+        let mut run = Vec::with_capacity(plan.k);
+        for table in &plan.run {
+            let mut steps = Vec::with_capacity(table.len());
+            for e in table {
+                steps.push(load_limbs3(e));
+            }
+            run.push(steps);
+        }
+        let mut at = Vec::with_capacity(plan.k);
+        for t in 0..plan.k {
+            at.push(load_limbs3(&plan.at_fiber(t, first)));
+        }
+        FiberFold4 { lo, run, at, g: vec![zero; plan.k], s: vec![zero; (1usize << (plan.k - 1)).div_ceil(4)] }
+    }
+
+    /// Folds `1..k` of the fiber whose symbols after fold 0 are in `f.s` (four to a group, `k >= 3`),
+    /// its value written to `out`, and the factors moved from fiber `o` to fiber `o + 1`.
+    #[inline]
+    #[target_feature(enable = "avx512f,avx512vl,vpclmulqdq")]
+    unsafe fn finish_fiber4(plan: &FiberFold, f: &mut FiberFold4, o: usize, out: *mut BinExt) {
+        for t in 1..plan.k {
+            let pairs = 1usize << (plan.k - 1 - t);
+            for i in 0..pairs.div_ceil(4) {
+                // Fewer than eight symbols are in the first group alone.
+                let (a, b) = if pairs >= 4 { (f.s[2 * i], f.s[2 * i + 1]) } else { (f.s[0], f.s[0]) };
+                let (even, odd) = split_pairs(a, b);
+                let r = reduce4(unsafe { mul4(xor_ext4(even, odd), xor_ext4(f.g[t], f.lo[t][i])) });
+                f.s[i] = unsafe { xor_ext4(even, r) };
+            }
+        }
+        let p = out.cast::<u64>();
+        // SAFETY: the caller's `out` is one writable element, 5 `u64` limbs.
+        unsafe {
+            _mm_storeu_si128(p.cast(), _mm512_castsi512_si128(f.s[0].0));
+            _mm_storeu_si128(p.add(2).cast(), _mm512_castsi512_si128(f.s[0].1));
+            _mm_storel_epi64(p.add(4).cast(), _mm512_castsi512_si128(f.s[0].2));
+        }
+        if let Some(r) = plan.step(o) {
+            for t in 0..plan.k {
+                for c in 0..3 {
+                    f.at[t][c] = _mm_xor_si128(f.at[t][c], f.run[t][r][c]);
+                }
+            }
+        }
+    }
+
+    #[target_feature(enable = "avx512f,avx512vl,vpclmulqdq")]
+    pub(super) unsafe fn fold_fibers_gf64(plan: &FiberFold, first: usize, code: &[GF2_64], dst: &mut [BinExt]) {
+        let k = plan.k;
+        if k < 3 {
+            // A fiber of fewer than four pairs does not fill a group.
+            return unsafe { super::pclmul_avx2::fold_fibers_gf64(plan, first, code, dst) };
+        }
+        assert_eq!(code.len(), dst.len() << k);
+        let mut f = fiber_fold4(plan, first);
+        for i in 0..dst.len() {
+            for t in 0..k {
+                f.g[t] = broadcast_limbs3(f.at[t]);
+            }
+            for grp in 0..1usize << (k - 3) {
+                // SAFETY: symbols `8 grp .. 8 grp + 8` of fiber `i`, inside `code`.
+                let v = unsafe { _mm512_loadu_si512(code.as_ptr().add((i << k) + 8 * grp).cast()) };
+                // Each 128-bit slot holds a pair `(lo, hi)`: its difference in both halves.
+                let d = _mm512_xor_si512(v, _mm512_shuffle_epi32::<0x4E>(v));
+                let r = reduce4(unsafe { mul_gf64_4(xor_ext4(f.g[0], f.lo[0][grp]), d) });
+                f.s[grp] = Ext4(_mm512_xor_si512(r.0, _mm512_maskz_mov_epi64(0x55, v)), r.1, r.2);
+            }
+            // SAFETY: `i < dst.len()`.
+            unsafe { finish_fiber4(plan, &mut f, first + i, dst.as_mut_ptr().add(i)) };
+        }
+    }
+
+    #[target_feature(enable = "avx512f,avx512vl,vpclmulqdq")]
+    pub(super) unsafe fn fold_fibers(plan: &FiberFold, first: usize, code: &[BinExt], dst: &mut [BinExt]) {
+        let k = plan.k;
+        if k < 3 {
+            // A fiber of fewer than four pairs does not fill a group.
+            return unsafe { super::pclmul_avx2::fold_fibers(plan, first, code, dst) };
+        }
+        assert_eq!(code.len(), dst.len() << k);
+        let mut f = fiber_fold4(plan, first);
+        for i in 0..dst.len() {
+            for t in 0..k {
+                f.g[t] = broadcast_limbs3(f.at[t]);
+            }
+            for grp in 0..1usize << (k - 3) {
+                // SAFETY: symbols `8 grp .. 8 grp + 8` of fiber `i`, inside `code`.
+                let (even, odd) = unsafe { load4_pairs(code.as_ptr().add((i << k) + 8 * grp)) };
+                let r = reduce4(unsafe { mul4(xor_ext4(even, odd), xor_ext4(f.g[0], f.lo[0][grp])) });
+                f.s[grp] = unsafe { xor_ext4(even, r) };
+            }
+            // SAFETY: `i < dst.len()`.
+            unsafe { finish_fiber4(plan, &mut f, first + i, dst.as_mut_ptr().add(i)) };
+        }
+    }
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -2908,6 +3209,14 @@ mod pmull {
         if i < n {
             dst[i] = unsafe { Pmull::reduce(Pmull::mul(&a[i], &b[i])) };
         }
+    }
+    #[target_feature(enable = "aes")]
+    pub(super) unsafe fn fold_fibers_gf64(plan: &FiberFold, first: usize, code: &[GF2_64], dst: &mut [BinExt]) {
+        unsafe { fold_fibers_gf64_with::<Pmull>(plan, first, code, dst) }
+    }
+    #[target_feature(enable = "aes")]
+    pub(super) unsafe fn fold_fibers(plan: &FiberFold, first: usize, code: &[BinExt], dst: &mut [BinExt]) {
+        unsafe { fold_fibers_with::<Pmull>(plan, first, code, dst) }
     }
 }
 
@@ -3441,6 +3750,26 @@ pub fn mul_slice(a: &[BinExt], b: &[BinExt], dst: &mut [BinExt]) {
     dispatch!(mul_slice(a, b, dst))
 }
 
+/// The `k = plan.folds()` folds of the fibers `first ..` of a `GF(2^64)` codeword ([`FiberFold`]):
+/// `dst[i]` from the symbols `code[i 2^k .. (i + 1) 2^k]` of fiber `first + i`.
+pub fn fold_fibers_gf64(plan: &FiberFold, first: usize, code: &[GF2_64], dst: &mut [BinExt]) {
+    assert_eq!(code.len(), dst.len() << plan.k);
+    let pairs = (dst.len() << (plan.k - 1)) as u64;
+    dsig_field::opcount::count(dsig_field::opcount::Op::ExtScalarMul, pairs);
+    dsig_field::opcount::count(dsig_field::opcount::Op::ExtMul, pairs - dst.len() as u64);
+    dsig_field::opcount::count(dsig_field::opcount::Op::Clmul, 5 * pairs + 15 * (pairs - dst.len() as u64));
+    dispatch!(fold_fibers_gf64(plan, first, code, dst))
+}
+
+/// [`fold_fibers_gf64`] of a codeword over the field.
+pub fn fold_fibers(plan: &FiberFold, first: usize, code: &[BinExt], dst: &mut [BinExt]) {
+    assert_eq!(code.len(), dst.len() << plan.k);
+    let products = ((dst.len() << plan.k) - dst.len()) as u64;
+    dsig_field::opcount::count(dsig_field::opcount::Op::ExtMul, products);
+    dsig_field::opcount::count(dsig_field::opcount::Op::Clmul, 15 * products);
+    dispatch!(fold_fibers(plan, first, code, dst))
+}
+
 /// Elementwise `dst[i] = a[i] * b[i]` where the caller publicly guarantees `a[i].0[active_limbs..]`
 /// and `b[i].0[active_limbs..]` are identically zero (`active_limbs` is public, e.g., `2` for
 /// 128-bit VOLE or `4` for 256-bit QROM VOLE).
@@ -3764,6 +4093,41 @@ mod tests {
         let want_fold: Vec<BinExt> = (0..n / 2).map(|j| a[2 * j] + schoolbook_mul(s, a[2 * j] + a[2 * j + 1])).collect();
         let want_scale: Vec<BinExt> = b.iter().map(|x| schoolbook_mul(s, *x)).collect();
         let want_mul_add: Vec<BinExt> = a.iter().zip(&want_scale).map(|(x, y)| *x + *y).collect();
+        // Fiber folds of every arity up to 64 symbols, from the first fiber and across the carries
+        // of the fiber index, against one schoolbook product per pair with the factor summed bit by
+        // bit of the pair's index.
+        let mut fiber_cases = Vec::new();
+        for k in 1..=6usize {
+            let fiber_bits = 5usize;
+            let factors: Vec<(BinExt, Vec<BinExt>)> =
+                (0..k).map(|t| (rand_ext(&mut rng), (0..fiber_bits + k - 1 - t).map(|_| rand_ext(&mut rng)).collect())).collect();
+            let base: Vec<GF2_64> = (0..1usize << (fiber_bits + k)).map(|_| GF2_64(rng.next_u64())).collect();
+            let ext: Vec<BinExt> = (0..1usize << (fiber_bits + k)).map(|_| rand_ext(&mut rng)).collect();
+            let reference = |code: Vec<BinExt>| {
+                let mut cur = code;
+                for (c, bits) in &factors {
+                    cur = (0..cur.len() / 2)
+                        .map(|j| {
+                            let f = (0..bits.len()).filter(|i| j >> i & 1 == 1).fold(*c, |f, i| f ^ bits[i]);
+                            cur[2 * j] ^ schoolbook_mul(f, cur[2 * j] ^ cur[2 * j + 1])
+                        })
+                        .collect();
+                }
+                cur
+            };
+            let want_base = reference(base.iter().map(|x| BinExt::from_gf64(*x)).collect());
+            let want_ext = reference(ext.clone());
+            for (first, count) in [(0usize, 1usize << fiber_bits), (5, 22), (31, 1)] {
+                fiber_cases.push((
+                    FiberFold::new(&factors),
+                    first,
+                    base[first << k..(first + count) << k].to_vec(),
+                    ext[first << k..(first + count) << k].to_vec(),
+                    want_base[first..first + count].to_vec(),
+                    want_ext[first..first + count].to_vec(),
+                ));
+            }
+        }
         macro_rules! check {
             ($m:ident) => {{
                 let name = stringify!($m);
@@ -3897,6 +4261,13 @@ mod tests {
                     let mut out_ms = vec![BinExt::ZERO; n];
                     $m::mul_slice(&a, &b, &mut out_ms);
                     assert_eq!(out_ms, want_ms, "{name} mul_slice");
+                    for (plan, first, base, ext, want_base, want_ext) in &fiber_cases {
+                        let mut out = vec![BinExt::ZERO; want_base.len()];
+                        $m::fold_fibers_gf64(plan, *first, base, &mut out);
+                        assert_eq!(&out, want_base, "{name} fold_fibers_gf64, k {} from fiber {first}", plan.folds());
+                        $m::fold_fibers(plan, *first, ext, &mut out);
+                        assert_eq!(&out, want_ext, "{name} fold_fibers, k {} from fiber {first}", plan.folds());
+                    }
                 }
             }};
         }
@@ -3929,6 +4300,13 @@ mod tests {
         let mut out = a.clone();
         mul_add_slice(s, &b, &mut out);
         assert_eq!(out, want_mul_add);
+        for (plan, first, base, ext, want_base, want_ext) in &fiber_cases {
+            let mut out = vec![BinExt::ZERO; want_base.len()];
+            fold_fibers_gf64(plan, *first, base, &mut out);
+            assert_eq!(&out, want_base);
+            fold_fibers(plan, *first, ext, &mut out);
+            assert_eq!(&out, want_ext);
+        }
     }
 
     #[test]
