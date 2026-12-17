@@ -35,8 +35,8 @@ a party that keeps the run's head: the seat (it signs nothing about a run today)
 
 A reveal `committedText arr each c` of call `s` and a hole committed to the same `c` in call `d`
 (`CarryOk`). `carried_text`: for any witnesses of the two calls, the value in `d`'s hole is the
-text of `s`'s answer, or the two openings of `c` are two different escaped texts with one value
-commitment. The commitment is `valueCommit salt (esc text)` on both sides; a reveal of the form
+text of `s`'s answer, or the two openings of `c` (each a 32-byte salt and an escaped text) are two
+different byte strings with one value commitment. The commitment is `valueCommit salt (esc text)` on both sides; a reveal of the form
 `committed path c` commits a serialization (`ser v`, with the quotes of a string) and fills no
 hole.
 
@@ -89,6 +89,30 @@ theorem toU8_inj : ∀ {a b : Bytes}, ByteRange a → ByteRange b → toU8 a = t
       rwa [PqTlsn.Spec.Wire.toNat_ofNat_small x hx, PqTlsn.Spec.Wire.toNat_ofNat_small y hy] at e
     rw [hxy, toU8_inj (a := a) (b := b) (fun z hz => ha z (List.mem_cons_of_mem _ hz))
       (fun z hz => hb z (List.mem_cons_of_mem _ hz)) h.2]
+
+theorem toU8_append (a b : Bytes) : toU8 (a ++ b) = toU8 a ++ toU8 b := by simp [toU8]
+
+theorem toU8_length (a : Bytes) : (toU8 a).length = a.length := by simp [toU8]
+
+theorem byteRange_escByte (b : Nat) (hb : b < 256) : ByteRange (escByte b) := by
+  by_cases hs : b < 93
+  · have key : ∀ c < 93, ∀ y ∈ escByte c, y < 256 := by decide
+    exact key b hs
+  · have he : escByte b = [b] := by
+      unfold escByte
+      simp only [show b ≠ 34 by omega, show b ≠ 92 by omega, show b ≠ 8 by omega, show b ≠ 9 by omega,
+        show b ≠ 10 by omega, show b ≠ 12 by omega, show b ≠ 13 by omega, show ¬ b < 32 by omega, ite_false]
+    rw [he]
+    intro y hy
+    rw [List.mem_singleton.mp hy]
+    exact hb
+
+/-- Escaping keeps bytes bytes. -/
+theorem byteRange_esc (s : Bytes) (h : ByteRange s) : ByteRange (esc s) := by
+  intro y hy
+  simp only [esc, List.mem_flatMap] at hy
+  obtain ⟨b, hb, hy⟩ := hy
+  exact byteRange_escByte b (h b hb) y hy
 
 private theorem leBytes_len (k n : Nat) : (leBytes k n).length = k := by
   induction k generalizing n with
@@ -347,8 +371,9 @@ def CarryOk (cs : List CallRecord) (k : Carry) : Prop :=
 /-- **A committed answer is the value of the hole committed to it.** For witnesses of two calls,
 the first with a `committedText` reveal to `c` and the second with a hole committed to `c`: the
 text of the first call's answer (the strings `each` leads to in the elements of the array at
-`arr` of its response document, concatenated) is the second call's hole value, or the two are
-different texts whose escaped forms have one value commitment under the two salts. -/
+`arr` of its response document, concatenated) is the second call's hole value, or the two
+committed messages (each salt, 32 bytes, followed by the escaped text) are different byte strings
+with one value commitment. -/
 theorem carried_text (P : Primitives) (s d : CallInstance) (ws wd : CallWitness)
     (hs : Holds P s ws) (hd : Holds P d wd) (reveal hole : Nat) (arr each : List PathSeg) (c : Bytes)
     (hr : s.reveals[reveal]? = some (.committedText arr each c))
@@ -357,22 +382,26 @@ theorem carried_text (P : Primitives) (s d : CallInstance) (ws wd : CallWitness)
       appStream P true ws.sats 0 ws.responseRecords = some plain ∧ readResponse plain = some resp ∧
       responseView s.form resp.body = some doc ∧ doc.at? arr = some (.arr xs) ∧
       (wd.holeValues hole = xs.textAt each ∨
-        (P.valueCommit (ws.revealSalts reveal) (esc (xs.textAt each)) =
-            P.valueCommit (wd.holeSalts hole) (esc (wd.holeValues hole)) ∧
-          esc (xs.textAt each) ≠ esc (wd.holeValues hole))) := by
+        (toU8 (ws.revealSalts reveal ++ esc (xs.textAt each)) ≠
+            toU8 (wd.holeSalts hole ++ esc (wd.holeValues hole)) ∧
+          P.valueCommit (ws.revealSalts reveal) (esc (xs.textAt each)) =
+            P.valueCommit (wd.holeSalts hole) (esc (wd.holeValues hole)))) := by
   obtain ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, plain, resp, doc, hplain, hresp, _, hview, hrev⟩ := hs
   obtain ⟨_, _, _, _, _, _, _, _, _, _, _, hholes, _⟩ := hd
   obtain ⟨hlt, hget⟩ := List.getElem?_eq_some_iff.mp hr
   have hk := hrev reveal hlt
   rw [List.get_eq_getElem, hget] at hk
-  obtain ⟨xs, hxs, _, _, hc⟩ := hk
+  obtain ⟨xs, hxs, _, hbx, hsl, hc⟩ := hk
   have hd' := hholes hole hh
   rw [hv] at hd'
-  obtain ⟨_, _, hc'⟩ := hd'
+  obtain ⟨_, hby, hsl', hc'⟩ := hd'
   refine ⟨plain, resp, doc, xs, hplain, hresp, hview, hxs, ?_⟩
   by_cases he : wd.holeValues hole = xs.textAt each
   · exact Or.inl he
-  · exact Or.inr ⟨hc.trans hc'.symm, fun h => he (esc_injective h).symm⟩
+  · refine Or.inr ⟨fun h => he ?_, hc.trans hc'.symm⟩
+    rw [toU8_append, toU8_append] at h
+    obtain ⟨_, ht⟩ := List.append_inj h (by rw [toU8_length, toU8_length, hsl, hsl'])
+    exact (esc_injective (toU8_inj (byteRange_esc _ hbx) (byteRange_esc _ hby) ht)).symm
 
 /-! ## 6. The transcript -/
 
@@ -433,16 +462,18 @@ theorem head_pins (t t' : Transcript) (h : t.Chained) (h' : t'.Chained) (c c' : 
 
 /-- **Every carry of a sealed run carries the answer.** For a transcript sealed by `ws` and a
 carry of it: the witnesses of its two calls exist, and the destination's hole value is the text of
-the source's answer or the two are different texts with one value commitment (`carried_text`). -/
+the source's answer, or the two committed messages are different byte strings with one value
+commitment (`carried_text`). -/
 theorem sealed_carry (P : Primitives) (t : Transcript) (ws : List CallWitness) (h : t.SealedBy P ws)
     (k : Carry) (hk : k ∈ t.carries) :
     ∃ (s d : CallRecord) (w v : CallWitness) (arr each : List PathSeg) (xs : JList) (doc : JVal),
       t.calls[k.src]? = some s ∧ t.calls[k.dst]? = some d ∧ ws[k.src]? = some w ∧ ws[k.dst]? = some v ∧
       doc.at? arr = some (.arr xs) ∧
       (v.holeValues k.hole = xs.textAt each ∨
-        (P.valueCommit (w.revealSalts k.reveal) (esc (xs.textAt each)) =
-            P.valueCommit (v.holeSalts k.hole) (esc (v.holeValues k.hole)) ∧
-          esc (xs.textAt each) ≠ esc (v.holeValues k.hole))) := by
+        (toU8 (w.revealSalts k.reveal ++ esc (xs.textAt each)) ≠
+            toU8 (v.holeSalts k.hole ++ esc (v.holeValues k.hole)) ∧
+          P.valueCommit (w.revealSalts k.reveal) (esc (xs.textAt each)) =
+            P.valueCommit (v.holeSalts k.hole) (esc (v.holeValues k.hole)))) := by
   obtain ⟨_, hlen, hholds, hcar⟩ := h
   obtain ⟨_, s, d, arr, each, c, hs, hd, hr, hh, hv⟩ := hcar k hk
   have hsl := (List.getElem?_eq_some_iff.mp hs).1

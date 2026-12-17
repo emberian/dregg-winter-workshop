@@ -131,7 +131,8 @@ theorem reveals_of_entry (s : StreamIds) (mem : Heap) (ra pub ret : BitVec 64) (
   · have hcw' := hw3.symm.trans (show _ = leWords4 c from hcw)
     have heq := leWords4_inj _ c (valueCommitBytes_length _ _) hc (valueCommitBytes_range _ _) hcr hcw'
     have := committedText_holds xs (keyPath s.fkText)
-      (streamBytes mem (mem ((mem (ra + 2#64)).2 + BitVec.ofNat 64 (2 + (0 + 1 + 1)))).2 0 32) hu hb
+      (streamBytes mem (mem ((mem (ra + 2#64)).2 + BitVec.ofNat 64 (2 + (0 + 1 + 1)))).2 0 32)
+      (streamBytes_length _ _ _ _) hu hb
     rw [heq] at this
     exact this
 
