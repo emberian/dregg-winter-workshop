@@ -43,6 +43,8 @@ structure Ext (s s' : St) (c : Prop) : Prop where
   frame : ∀ i, i < s.nreg → (den S s').x i = (den S s).x i
   ok : (den S s').ok = true ↔ ((den S s).ok = true ∧ c)
 
+variable {S}
+
 theorem inv_init (cur : Cursor) (epos : Nat) : Inv S { cur, epos } := rfl
 
 theorem Ext.refl {s : St} (h : Inv S s) : Ext S s s True :=
@@ -67,7 +69,7 @@ theorem den_push (s : St) (op : VOp) (nreg : Nat) (cur : Cursor) (rcalls : List 
   simp [den, St.prog, run, List.foldl_append]
 
 /-- The value a value-producing step appends, from the registers before it. -/
-def stepVal (st : VSt) : VOp → Option BinExt320
+def stepVal (S : Streams) (st : VSt) : VOp → Option BinExt320
   | .input s off => some (extAt S s off)
   | .const c => some c
   | .lin c ts => some (ts.foldl (fun acc t => acc + t.2 * st.x t.1) c)
@@ -90,7 +92,7 @@ theorem value_ext {s : St} (h : Inv S s) {op : VOp} {v : BinExt320} (hv : stepVa
     ((value op).run s).2.cur = s.cur ∧ ((value op).run s).2.epos = s.epos ∧
     ((value op).run s).2.rcalls = s.rcalls := by
   have hd : den S ((value op).run s).2 = { den S s with regs := (den S s).regs ++ [v] } := by
-    rw [← vstep_val S hv]; exact den_push S s op _ _ _ _
+    rw [← vstep_val hv]; exact den_push s op _ _ _ _
   refine ⟨rfl, ⟨?_, Nat.le_succ _, ?_, ?_⟩, ?_, rfl, rfl, rfl, rfl⟩
   · show (den S ((value op).run s).2).regs.length = s.nreg + 1
     rw [hd]; simp only [List.length_append, List.length_singleton]
@@ -112,7 +114,7 @@ theorem check_zero_ext {s : St} (h : Inv S s) (a : V) :
     ((check (.zero a)).run s).2.nreg = s.nreg ∧
     ((check (.zero a)).run s).2.cur = s.cur ∧ ((check (.zero a)).run s).2.epos = s.epos ∧
     ((check (.zero a)).run s).2.rcalls = s.rcalls := by
-  have hd : den S ((check (.zero a)).run s).2 = vstep S (den S s) (.zero a) := den_push S s _ _ _ _ _
+  have hd : den S ((check (.zero a)).run s).2 = vstep S (den S s) (.zero a) := den_push s _ _ _ _ _
   refine ⟨⟨?_, Nat.le_refl _, ?_, ?_⟩, rfl, rfl, rfl, rfl⟩
   · show (den S ((check (.zero a)).run s).2).regs.length = s.nreg
     rw [hd]; exact h
@@ -127,7 +129,7 @@ theorem check_word_ext {s : St} (h : Inv S s) (st off : Nat) (w : BitVec 64) :
     ((check (.word st off w)).run s).2.cur = s.cur ∧ ((check (.word st off w)).run s).2.epos = s.epos ∧
     ((check (.word st off w)).run s).2.rcalls = s.rcalls := by
   have hd : den S ((check (.word st off w)).run s).2 = vstep S (den S s) (.word st off w) :=
-    den_push S s _ _ _ _ _
+    den_push s _ _ _ _ _
   refine ⟨⟨?_, Nat.le_refl _, ?_, ?_⟩, rfl, rfl, rfl, rfl⟩
   · show (den S ((check (.word st off w)).run s).2).regs.length = s.nreg
     rw [hd]; exact h
@@ -146,7 +148,7 @@ theorem tickAbsorb_ext {s : St} (h : Inv S s) :
     (tickAbsorb.run s).1 = s.cur.apos ∧ Ext S s (tickAbsorb.run s).2 True ∧
     (tickAbsorb.run s).2.cur = s.cur.absorb.1 ∧ (tickAbsorb.run s).2.nreg = s.nreg ∧
     (tickAbsorb.run s).2.epos = s.epos :=
-  ⟨rfl, ext_of_rops S h rfl rfl, rfl, rfl, rfl⟩
+  ⟨rfl, ext_of_rops h rfl rfl, rfl, rfl, rfl⟩
 
 /-- `tickDraw` returns the drawn word's offset in stream 1 and moves the cursor
 as `Cursor.draw`. -/
@@ -154,12 +156,12 @@ theorem tickDraw_ext {s : St} (h : Inv S s) :
     (tickDraw.run s).1 = s.cur.draw.1 ∧ Ext S s (tickDraw.run s).2 True ∧
     (tickDraw.run s).2.cur = s.cur.draw.2.1 ∧ (tickDraw.run s).2.nreg = s.nreg ∧
     (tickDraw.run s).2.epos = s.epos :=
-  ⟨rfl, ext_of_rops S h rfl rfl, rfl, rfl, rfl⟩
+  ⟨rfl, ext_of_rops h rfl rfl, rfl, rfl, rfl⟩
 
 theorem align_ext {s : St} (h : Inv S s) :
     Ext S s (align.run s).2 True ∧ (align.run s).2.cur = s.cur.align.1 ∧
     (align.run s).2.nreg = s.nreg ∧ (align.run s).2.epos = s.epos :=
-  ⟨ext_of_rops S h rfl rfl, rfl, rfl, rfl⟩
+  ⟨ext_of_rops h rfl rfl, rfl, rfl, rfl⟩
 
 /-- **A whole program's verdict.** Built from the empty state, a computation
 whose extension checks `c` yields a program that accepts exactly when `c`
@@ -169,6 +171,381 @@ theorem accepts_iff {α : Type} (m : VM α) (cur : Cursor) (epos : Nat) {c : Pro
     accepts (m.run { cur, epos }).2.prog S ↔ c := by
   have := h.ok
   simpa [den, accepts, St.prog, run] using this
+
+/-! ## Composition
+
+`Spec S s m c Q`: run from `s`, the computation `m` extends the program with
+exactly the checks `c`, and its result and end state satisfy `Q`. `Holds`
+states a register's value; it survives every extension, so a fact proved
+when a value is computed is still there when a later step uses it. -/
+
+/-- Register `v` of the program built so far holds `x`. -/
+def Holds (S : Streams) (s : St) (v : V) (x : BinExt320) : Prop := v < s.nreg ∧ (den S s).x v = x
+
+theorem Holds.mono {s s' : St} {c : Prop} {v : V} {x : BinExt320} (h : Ext S s s' c) (hv : Holds S s v x) :
+    Holds S s' v x :=
+  ⟨Nat.lt_of_lt_of_le hv.1 h.mono, (h.frame v hv.1).trans hv.2⟩
+
+def Spec {α : Type} (S : Streams) (s : St) (m : VM α) (c : Prop) (Q : α → St → Prop) : Prop :=
+  Ext S s (m.run s).2 c ∧ Q (m.run s).1 (m.run s).2
+
+theorem Spec.pure {α : Type} {s : St} (h : Inv S s) (a : α) {Q : α → St → Prop} (hQ : Q a s) :
+    Spec S s (pure a) True Q := ⟨Ext.refl h, hQ⟩
+
+theorem Spec.bind {α β : Type} {s : St} {m : VM α} {f : α → VM β} {c₁ c₂ : Prop} {Q₁ : α → St → Prop}
+    {Q : β → St → Prop} (h₁ : Spec S s m c₁ Q₁)
+    (h₂ : ∀ a s', Ext S s s' c₁ → Q₁ a s' → Spec S s' (f a) c₂ Q) : Spec S s (m >>= f) (c₁ ∧ c₂) Q :=
+  have h := h₂ _ _ h₁.1 h₁.2
+  ⟨h₁.1.trans h.1, h.2⟩
+
+/-- The checks may be restated and the postcondition weakened. -/
+theorem Spec.conseq {α : Type} {s : St} {m : VM α} {c c' : Prop} {Q Q' : α → St → Prop} (h : Spec S s m c Q)
+    (hc : c ↔ c') (hQ : ∀ a s', Ext S s s' c' → Q a s' → Q' a s') : Spec S s m c' Q' :=
+  ⟨h.1.congr hc, hQ _ _ (h.1.congr hc) h.2⟩
+
+/-- `bind` after a computation that checks nothing. -/
+theorem Spec.bindT {α β : Type} {s : St} {m : VM α} {f : α → VM β} {c : Prop} {Q₁ : α → St → Prop}
+    {Q : β → St → Prop} (h₁ : Spec S s m True Q₁)
+    (h₂ : ∀ a s', Ext S s s' True → Q₁ a s' → Spec S s' (f a) c Q) : Spec S s (m >>= f) c Q :=
+  (Spec.bind h₁ h₂).conseq (by simp) fun _ _ _ h => h
+
+/-- `bind` before a computation that checks nothing. -/
+theorem Spec.bind_T {α β : Type} {s : St} {m : VM α} {f : α → VM β} {c : Prop} {Q₁ : α → St → Prop}
+    {Q : β → St → Prop} (h₁ : Spec S s m c Q₁)
+    (h₂ : ∀ a s', Ext S s s' c → Q₁ a s' → Spec S s' (f a) True Q) : Spec S s (m >>= f) c Q :=
+  (Spec.bind h₁ h₂).conseq (by simp) fun _ _ _ h => h
+
+/-- A specification transfers along equal runs. -/
+theorem Spec.of_run {α : Type} {s : St} {m m' : VM α} {c : Prop} {Q : α → St → Prop} (h : m.run s = m'.run s)
+    (h' : Spec S s m' c Q) : Spec S s m c Q := by
+  unfold Spec at *; rw [h]; exact h'
+
+/-- **A `for` loop.** If every iteration from a state satisfying the invariant
+at its index checks `C i`, yields, and re-establishes the invariant, the loop
+checks every `C i` and ends in the invariant at the list's length. -/
+theorem Spec.forIn {β γ : Type} (body : β → γ → VM (ForInStep γ)) :
+    ∀ (l : List β) (I : Nat → γ → St → Prop) (C : Nat → Prop),
+      (∀ i (hi : i < l.length) g s, Inv S s → I i g s →
+        Spec S s (body l[i] g) (C i) (fun r s' => ∃ g', r = ForInStep.yield g' ∧ I (i + 1) g' s')) →
+      ∀ g s, Inv S s → I 0 g s →
+        Spec S s (forIn l g body) (∀ i, i < l.length → C i) (fun g' s' => I l.length g' s')
+  | [], I, C, _, g, s, hs, h0 => by
+    rw [List.forIn_nil]
+    exact (Spec.pure hs g (Q := fun g' s' => I 0 g' s') h0).conseq (by simp) fun _ _ _ h => h
+  | x :: l, I, C, hstep, g, s, hs, h0 => by
+    rw [List.forIn_cons]
+    have h1 := hstep 0 (Nat.succ_pos _) g s hs h0
+    refine (Spec.bind h1 (c₂ := ∀ i, i < l.length → C (i + 1))
+      (Q := fun g' s' => I (l.length + 1) g' s') ?_).conseq ?_ fun _ _ _ h => h
+    · rintro r s' hE ⟨g', rfl, hI⟩
+      exact Spec.forIn body l (fun i => I (i + 1)) (fun i => C (i + 1))
+        (fun i hi g s hs hI => hstep (i + 1) (Nat.succ_lt_succ hi) g s hs hI) g' s' hE.inv hI
+    · constructor
+      · rintro ⟨h0, hr⟩ i hi
+        cases i with
+        | zero => exact h0
+        | succ i => exact hr i (Nat.lt_of_succ_lt_succ hi)
+      · intro h
+        exact ⟨h 0 (Nat.succ_pos _), fun i hi => h (i + 1) (Nat.succ_lt_succ hi)⟩
+
+/-- **`mapM`.** `P i g` is what is known of the `i`-th result; it must survive
+extensions, as `Holds` does. -/
+theorem Spec.mapM {β γ : Type} (f : β → VM γ) :
+    ∀ (l : List β) (P : Nat → γ → St → Prop) (I : Nat → St → Prop) (C : Nat → Prop),
+      (∀ i g s s' c, Ext S s s' c → P i g s → P i g s') →
+      (∀ i (hi : i < l.length) s, Inv S s → I i s →
+        Spec S s (f l[i]) (C i) (fun g s' => P i g s' ∧ I (i + 1) s')) →
+      ∀ s, Inv S s → I 0 s →
+        Spec S s (l.mapM f) (∀ i, i < l.length → C i)
+          (fun gs s' => gs.length = l.length ∧ (∀ i (hi : i < gs.length), P i gs[i] s') ∧ I l.length s')
+  | [], P, I, C, _, _, s, hs, h0 => by
+    rw [List.mapM_nil]
+    exact (Spec.pure hs ([] : List γ) (Q := fun gs s' => gs.length = 0 ∧
+      (∀ i (hi : i < gs.length), P i gs[i] s') ∧ I 0 s') ⟨rfl, fun i hi => absurd hi (Nat.not_lt_zero _), h0⟩).conseq
+      (by simp) fun _ _ _ h => h
+  | x :: l, P, I, C, hP, hstep, s, hs, h0 => by
+    rw [List.mapM_cons]
+    have h1 := hstep 0 (Nat.succ_pos _) s hs h0
+    refine (Spec.bind h1 (c₂ := ∀ i, i < l.length → C (i + 1))
+      (Q := fun gs s' => gs.length = l.length + 1 ∧ (∀ i (hi : i < gs.length), P i gs[i] s') ∧
+        I (l.length + 1) s') ?_).conseq ?_ fun _ _ _ h => h
+    · rintro b s1 hE ⟨hb, hI⟩
+      have ih := Spec.mapM f l (fun i => P (i + 1)) (fun i => I (i + 1)) (fun i => C (i + 1))
+        (fun i g s s' c h => hP (i + 1) g s s' c h)
+        (fun i hi s hs hI => hstep (i + 1) (Nat.succ_lt_succ hi) s hs hI) s1 hE.inv hI
+      refine Spec.bind_T ih ?_
+      rintro bs s2 hE2 ⟨hlen, hbs, hI2⟩
+      refine Spec.pure hE2.inv (b :: bs) ⟨by simp [hlen], ?_, hI2⟩
+      intro i hi
+      cases i with
+      | zero => exact hP 0 b s1 s2 _ hE2 hb
+      | succ i => exact hbs i (Nat.lt_of_succ_lt_succ hi)
+    · constructor
+      · rintro ⟨h0, hr⟩ i hi
+        cases i with
+        | zero => exact h0
+        | succ i => exact hr i (Nat.lt_of_succ_lt_succ hi)
+      · intro h
+        exact ⟨h 0 (Nat.succ_pos _), fun i hi => h (i + 1) (Nat.succ_lt_succ hi)⟩
+
+/-- **`forM`.** -/
+theorem Spec.forM {β : Type} (f : β → VM PUnit) :
+    ∀ (l : List β) (I : Nat → St → Prop) (C : Nat → Prop),
+      (∀ i (hi : i < l.length) s, Inv S s → I i s → Spec S s (f l[i]) (C i) (fun _ s' => I (i + 1) s')) →
+      ∀ s, Inv S s → I 0 s →
+        Spec S s (l.forM f) (∀ i, i < l.length → C i) (fun _ s' => I l.length s')
+  | [], I, C, _, s, hs, h0 => by
+    show Spec S s (Pure.pure PUnit.unit) _ _
+    exact (Spec.pure hs PUnit.unit (Q := fun _ s' => I 0 s') h0).conseq (by simp) fun _ _ _ h => h
+  | x :: l, I, C, hstep, s, hs, h0 => by
+    show Spec S s (f x >>= fun _ => l.forM f) _ _
+    have h1 := hstep 0 (Nat.succ_pos _) s hs h0
+    refine (Spec.bind h1 (c₂ := ∀ i, i < l.length → C (i + 1)) (Q := fun _ s' => I (l.length + 1) s') ?_).conseq ?_
+      fun _ _ _ h => h
+    · rintro _ s1 hE hI
+      exact Spec.forM f l (fun i => I (i + 1)) (fun i => C (i + 1))
+        (fun i hi s hs hI => hstep (i + 1) (Nat.succ_lt_succ hi) s hs hI) s1 hE.inv hI
+    · constructor
+      · rintro ⟨h0, hr⟩ i hi
+        cases i with
+        | zero => exact h0
+        | succ i => exact hr i (Nat.lt_of_succ_lt_succ hi)
+      · intro h
+        exact ⟨h 0 (Nat.succ_pos _), fun i hi => h (i + 1) (Nat.succ_lt_succ hi)⟩
+
+#assert_std_axioms Spec.bind Spec.conseq Spec.forIn Spec.mapM Spec.forM
+
+/-! ## The operations of the monad
+
+Each operation's checks, the value its result register holds, and what it
+does to the duplex position and the exports position. -/
+
+/-- The postcondition of an arithmetic step: the result holds `x`, and the
+duplex and exports positions are those of `s`. -/
+def Val (S : Streams) (s : St) (x : BinExt320) (a : V) (s' : St) : Prop :=
+  Holds S s' a x ∧ s'.cur = s.cur ∧ s'.epos = s.epos
+
+/-- The postcondition of a check: the positions are those of `s`. -/
+def Same (s : St) (s' : St) : Prop := s'.cur = s.cur ∧ s'.epos = s.epos
+
+theorem value_spec {s : St} (h : Inv S s) {op : VOp} {v : BinExt320} (hv : stepVal S (den S s) op = some v) :
+    Spec S s (value op) True (Val S s v) := by
+  obtain ⟨h1, h2, h3, h4, h5, h6, -⟩ := value_ext h hv
+  exact ⟨h2, ⟨by rw [h1, h4]; exact Nat.lt_succ_self _, by rw [h1]; exact h3⟩, h5, h6⟩
+
+theorem const_spec {s : St} (h : Inv S s) (c : BinExt320) : Spec S s (TransparentVm.const c) True (Val S s c) :=
+  value_spec h rfl
+
+theorem mul_spec {s : St} (h : Inv S s) {a b : V} {x y : BinExt320} (ha : Holds S s a x) (hb : Holds S s b y) :
+    Spec S s (TransparentVm.mul a b) True (Val S s (x * y)) :=
+  value_spec h (by show some (_ * _) = some _; rw [ha.2, hb.2])
+
+theorem foldl_lin_congr (f g : V → BinExt320) :
+    ∀ (ts : List (V × BinExt320)) (c : BinExt320), (∀ t ∈ ts, f t.1 = g t.1) →
+      ts.foldl (fun acc t => acc + t.2 * f t.1) c = ts.foldl (fun acc t => acc + t.2 * g t.1) c
+  | [], _, _ => rfl
+  | t :: ts, c, h => by
+    simp only [List.foldl_cons]
+    rw [h t (List.mem_cons_self ..)]
+    exact foldl_lin_congr f g ts _ fun t' ht' => h t' (List.mem_cons_of_mem _ ht')
+
+/-- `lin c ts` holds `c + Σ κ · val v` when each named register `v` holds `val v`. -/
+theorem lin_spec {s : St} (h : Inv S s) (c : BinExt320) (ts : List (V × BinExt320)) (val : V → BinExt320)
+    (hx : ∀ t ∈ ts, Holds S s t.1 (val t.1)) :
+    Spec S s (TransparentVm.lin c ts) True (Val S s (ts.foldl (fun acc t => acc + t.2 * val t.1) c)) :=
+  value_spec h (by
+    show some (ts.foldl (fun acc t => acc + t.2 * (den S s).x t.1) c) = some _
+    rw [foldl_lin_congr _ val ts c fun t ht => (hx t ht).2])
+
+theorem add_spec {s : St} (h : Inv S s) {a b : V} {x y : BinExt320} (ha : Holds S s a x) (hb : Holds S s b y) :
+    Spec S s (TransparentVm.add a b) True (Val S s (x + y)) :=
+  value_spec h (by
+    show some (List.foldl (fun acc t => acc + t.2 * (den S s).x t.1) 0 [(a, 1), (b, 1)]) = some _
+    simp only [List.foldl_cons, List.foldl_nil]
+    rw [ha.2, hb.2]; congr 1; grind)
+
+theorem scale_spec {s : St} (h : Inv S s) (k : BinExt320) {a : V} {x : BinExt320} (ha : Holds S s a x) :
+    Spec S s (TransparentVm.scale k a) True (Val S s (k * x)) :=
+  value_spec h (by
+    show some (List.foldl (fun acc t => acc + t.2 * (den S s).x t.1) 0 [(a, k)]) = some _
+    simp only [List.foldl_cons, List.foldl_nil]
+    rw [ha.2]; congr 1; grind)
+
+theorem assertZero_spec {s : St} (h : Inv S s) {a : V} {x : BinExt320} (ha : Holds S s a x) :
+    Spec S s (assertZero a) (x = 0) (fun _ s' => Same s s') := by
+  obtain ⟨hE, -, hc, he, -⟩ := check_zero_ext h a
+  exact ⟨hE.congr (by rw [ha.2]), hc, he⟩
+
+/-- `assertEq a b` checks that the two registers hold the same value. -/
+theorem assertEq_spec {s : St} (h : Inv S s) {a b : V} {x y : BinExt320} (ha : Holds S s a x)
+    (hb : Holds S s b y) : Spec S s (assertEq a b) (x = y) (fun _ s' => Same s s') := by
+  show Spec S s (TransparentVm.add a b >>= fun v => assertZero v) _ _
+  refine Spec.bindT (add_spec h ha hb) fun v s' hE hV => ?_
+  refine (assertZero_spec hE.inv hV.1).conseq ⟨fun h0 => by grind, fun h0 => by subst h0; grind⟩ ?_
+  intro _ s'' _ hq
+  exact ⟨hq.1.trans hV.2.1, hq.2.trans hV.2.2⟩
+
+/-! ### The duplex position -/
+
+/-- The position after `n` absorbed words. -/
+def absorbN : Nat → Cursor → Cursor
+  | 0, c => c
+  | n + 1, c => (absorbN n c).absorb.1
+
+/-- The position after `n` drawn words. -/
+def drawN : Nat → Cursor → Cursor
+  | 0, c => c
+  | n + 1, c => (drawN n c).draw.2.1
+
+theorem absorb_apos (c : Cursor) : c.absorb.1.apos = c.apos + 1 := by
+  unfold Cursor.absorb; dsimp only; split <;> split <;> rfl
+
+theorem absorb_sblocks (c : Cursor) : c.absorb.1.sblocks = c.sblocks := by
+  unfold Cursor.absorb; dsimp only; split <;> split <;> rfl
+
+theorem absorb_squeezing (c : Cursor) : c.absorb.1.squeezing = false := by
+  unfold Cursor.absorb; dsimp only; split <;> split <;> simp_all
+
+theorem absorbN_apos : ∀ (n : Nat) (c : Cursor), (absorbN n c).apos = c.apos + n
+  | 0, _ => rfl
+  | n + 1, c => by rw [absorbN, absorb_apos, absorbN_apos n c]; rfl
+
+theorem absorbN_sblocks : ∀ (n : Nat) (c : Cursor), (absorbN n c).sblocks = c.sblocks
+  | 0, _ => rfl
+  | n + 1, c => by rw [absorbN, absorb_sblocks, absorbN_sblocks n c]
+
+theorem absorbN_squeezing (n : Nat) (c : Cursor) : (absorbN (n + 1) c).squeezing = false := absorb_squeezing _
+
+theorem absorbN_add : ∀ (m n : Nat) (c : Cursor), absorbN m (absorbN n c) = absorbN (n + m) c
+  | 0, _, _ => rfl
+  | m + 1, n, c => by show (absorbN m (absorbN n c)).absorb.1 = (absorbN (n + m) c).absorb.1; rw [absorbN_add m n c]
+
+/-- Five words drawn after an absorb are words `17 b .. 17 b + 4` of the drawn
+stream, `b` the number of drawn-from calls before them. -/
+theorem draw_five (c : Cursor) (h : c.squeezing = false) :
+    c.draw.1 = 17 * c.sblocks ∧ (drawN 4 c.draw.2.1).apos = c.apos ∧
+      (drawN 4 c.draw.2.1).sblocks = c.sblocks + 1 ∧ (drawN 4 c.draw.2.1).squeezing = true := by
+  simp [drawN, Cursor.draw, h]
+
+theorem tickAbsorb_spec {s : St} (h : Inv S s) :
+    Spec S s tickAbsorb True (fun a s' => a = s.cur.apos ∧ s'.cur = s.cur.absorb.1 ∧ s'.epos = s.epos) := by
+  obtain ⟨h1, h2, h3, -, h5⟩ := tickAbsorb_ext h
+  exact ⟨h2, h1, h3, h5⟩
+
+theorem tickDraw_spec {s : St} (h : Inv S s) :
+    Spec S s tickDraw True (fun a s' => a = s.cur.draw.1 ∧ s'.cur = s.cur.draw.2.1 ∧ s'.epos = s.epos) := by
+  obtain ⟨h1, h2, h3, -, h5⟩ := tickDraw_ext h
+  exact ⟨h2, h1, h3, h5⟩
+
+/-- `absorbFree n` checks nothing; it returns the first absorbed word's offset. -/
+theorem absorbFree_spec {s : St} (h : Inv S s) (n : Nat) :
+    Spec S s (absorbFree n) True (fun a s' => a = s.cur.apos ∧ s'.cur = absorbN n s.cur ∧ s'.epos = s.epos) := by
+  refine Spec.of_run (m' := forIn (List.range n) PUnit.unit (fun _ _ => do
+    let _ ← tickAbsorb
+    Pure.pure (ForInStep.yield PUnit.unit)) >>= fun _ => Pure.pure s.cur.apos) rfl ?_
+  refine Spec.bindT ((Spec.forIn _ (List.range n) (fun i _ s' => s'.cur = absorbN i s.cur ∧ s'.epos = s.epos)
+    (fun _ => True) ?_ PUnit.unit s h ⟨rfl, rfl⟩).conseq (by simp) fun _ _ _ hq => hq) ?_
+  · rintro i hi g s1 h1 ⟨hc, he⟩
+    refine Spec.bindT (tickAbsorb_spec h1) ?_
+    rintro _ s2 hE ⟨-, hc2, he2⟩
+    exact Spec.pure hE.inv _ ⟨PUnit.unit, rfl, by rw [hc2, hc]; rfl, he2.trans he⟩
+  · rintro _ s1 hE hI
+    rw [List.length_range] at hI
+    exact Spec.pure hE.inv _ ⟨rfl, hI⟩
+
+/-- `drawWords n` checks nothing; it returns the first drawn word's offset. -/
+theorem drawWords_spec {s : St} (h : Inv S s) (n : Nat) :
+    Spec S s (drawWords n) True
+      (fun a s' => a = s.cur.draw.1 ∧ s'.cur = drawN (n - 1) s.cur.draw.2.1 ∧ s'.epos = s.epos) := by
+  show Spec S s (tickDraw >>= fun off => forIn (List.range (n - 1)) PUnit.unit (fun _ _ => do
+    let _ ← tickDraw
+    Pure.pure (ForInStep.yield PUnit.unit)) >>= fun _ => Pure.pure off) _ _
+  refine Spec.bindT (tickDraw_spec h) ?_
+  rintro off s0 hE0 ⟨ho, hc0, he0⟩
+  refine Spec.bindT ((Spec.forIn _ (List.range (n - 1))
+    (fun i _ s' => s'.cur = drawN i s.cur.draw.2.1 ∧ s'.epos = s.epos)
+    (fun _ => True) ?_ PUnit.unit s0 hE0.inv ⟨hc0, he0⟩).conseq (by simp) fun _ _ _ hq => hq) ?_
+  · rintro i hi g s1 h1 ⟨hc, he⟩
+    refine Spec.bindT (tickDraw_spec h1) ?_
+    rintro _ s2 hE ⟨-, hc2, he2⟩
+    exact Spec.pure hE.inv _ ⟨PUnit.unit, rfl, by rw [hc2, hc]; rfl, he2.trans he⟩
+  · rintro _ s1 hE hI
+    rw [List.length_range] at hI
+    exact Spec.pure hE.inv _ ⟨ho, hI⟩
+
+/-- **A value the prover sent**: the field value at the next five absorbed words. -/
+theorem recv1_spec {s : St} (h : Inv S s) :
+    Spec S s recv1 True
+      (fun a s' => Holds S s' a (extAt S 0 s.cur.apos) ∧ s'.cur = absorbN 5 s.cur ∧ s'.epos = s.epos) := by
+  show Spec S s (absorbFree 5 >>= fun off => value (.input 0 off)) _ _
+  refine Spec.bindT (absorbFree_spec h 5) ?_
+  rintro off s1 hE ⟨ho, hc, he⟩
+  subst ho
+  exact (value_spec hE.inv (op := .input 0 s.cur.apos) rfl).conseq Iff.rfl
+    fun a s2 _ hv => ⟨hv.1, hv.2.1.trans hc, hv.2.2.trans he⟩
+
+/-- **A drawn value**: the field value at five words of the drawn stream from
+the next drawn word's offset. -/
+theorem challenge_spec {s : St} (h : Inv S s) :
+    Spec S s challenge True
+      (fun a s' => Holds S s' a (extAt S 1 s.cur.draw.1) ∧ s'.cur = drawN 4 s.cur.draw.2.1 ∧ s'.epos = s.epos) := by
+  show Spec S s (drawWords 5 >>= fun off => value (.input 1 off)) _ _
+  refine Spec.bindT (drawWords_spec h 5) ?_
+  rintro off s1 hE ⟨ho, hc, he⟩
+  subst ho
+  exact (value_spec hE.inv (op := .input 1 s.cur.draw.1) rfl).conseq Iff.rfl
+    fun a s2 _ hv => ⟨hv.1, hv.2.1.trans hc, hv.2.2.trans he⟩
+
+/-- **A value taken from the exports stream.** -/
+theorem given_spec {s : St} (h : Inv S s) :
+    Spec S s given True
+      (fun a s' => Holds S s' a (extAt S 2 s.epos) ∧ s'.cur = s.cur ∧ s'.epos = s.epos + 5) := by
+  have hm : Spec S s (modifyGet fun st => (st.epos, { st with epos := st.epos + 5 }) : VM Nat) True
+      (fun a s' => a = s.epos ∧ s'.cur = s.cur ∧ s'.epos = s.epos + 5) :=
+    ⟨ext_of_rops h rfl rfl, rfl, rfl, rfl⟩
+  show Spec S s ((modifyGet fun st => (st.epos, { st with epos := st.epos + 5 }) : VM Nat) >>=
+    fun off => value (.input 2 off)) _ _
+  refine Spec.bindT hm ?_
+  rintro off s1 hE ⟨ho, hc, he⟩
+  subst ho
+  exact (value_spec hE.inv (op := .input 2 s.epos) rfl).conseq Iff.rfl
+    fun a s2 _ hv => ⟨hv.1, hv.2.1.trans hc, hv.2.2.trans he⟩
+
+/-- **An export**: the check that the next field value of the exports stream is the register's. -/
+theorem export1_spec {s : St} (h : Inv S s) {v : V} {x : BinExt320} (hv : Holds S s v x) :
+    Spec S s (export1 v) (extAt S 2 s.epos = x) (fun _ s' => s'.cur = s.cur ∧ s'.epos = s.epos + 5) := by
+  show Spec S s (given >>= fun g => assertEq g v) _ _
+  refine Spec.bindT (given_spec h) ?_
+  rintro g s1 hE ⟨hg, hc, he⟩
+  exact (assertEq_spec hE.inv hg (hv.mono hE)).conseq Iff.rfl
+    fun _ s2 _ hq => ⟨hq.1.trans hc, hq.2.trans he⟩
+
+/-- **Exports**: value `i` of the list is checked against the exports stream at `epos + 5 i`. -/
+theorem export_spec {s : St} (h : Inv S s) (vs : List V) (xs : Nat → BinExt320)
+    (hv : ∀ i (hi : i < vs.length), Holds S s vs[i] (xs i)) :
+    Spec S s («export» vs) (∀ i, i < vs.length → extAt S 2 (s.epos + 5 * i) = xs i)
+      (fun _ s' => s'.cur = s.cur ∧ s'.epos = s.epos + 5 * vs.length) := by
+  refine (Spec.forM export1 vs
+    (fun i s' => s'.cur = s.cur ∧ s'.epos = s.epos + 5 * i ∧ ∀ j (hj : j < vs.length), Holds S s' vs[j] (xs j))
+    (fun i => extAt S 2 (s.epos + 5 * i) = xs i) ?_ s h ⟨rfl, rfl, hv⟩).conseq Iff.rfl
+    fun _ s' _ hq => ⟨hq.1, hq.2.1⟩
+  rintro i hi s1 h1 ⟨hc, he, hh⟩
+  refine (export1_spec h1 (hh i hi)).conseq (by rw [he]) ?_
+  intro _ s2 hE hq
+  exact ⟨hq.1.trans hc, by rw [hq.2, he]; omega, fun j hj => (hh j hj).mono hE⟩
+
+/-- **A header word**: the check that the next absorbed word is `w`. -/
+theorem absorbConst_spec {s : St} (h : Inv S s) (w : BitVec 64) :
+    Spec S s (absorbConst w) (S 0 s.cur.apos = w) (fun _ s' => s'.cur = s.cur.absorb.1 ∧ s'.epos = s.epos) := by
+  show Spec S s (tickAbsorb >>= fun off => check (.word 0 off w)) _ _
+  refine Spec.bindT (tickAbsorb_spec h) ?_
+  rintro off s1 hE ⟨ho, hc, he⟩
+  subst ho
+  obtain ⟨hE2, -, hc2, he2, -⟩ := check_word_ext hE.inv 0 s.cur.apos w
+  exact ⟨hE2, hc2.trans hc, he2.trans he⟩
+
+#assert_std_axioms value_spec lin_spec add_spec assertEq_spec recv1_spec challenge_spec given_spec export_spec
+  absorbConst_spec draw_five
 
 #assert_std_axioms Ext.refl Ext.trans Ext.congr value_ext check_zero_ext check_word_ext tickAbsorb_ext
   tickDraw_ext align_ext accepts_iff
