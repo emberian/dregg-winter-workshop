@@ -6,6 +6,8 @@
 #[allow(dead_code)]
 #[path = "private_step/delivery.rs"]
 mod delivery;
+#[path = "../src/paid_service/conditional_request.rs"]
+mod conditional_request;
 
 use dark_pouw::xof::SeedSource;
 use dregg_id::ed448::{Ed448SigningKey, Ed448VerifyingKey};
@@ -49,6 +51,7 @@ fn read_fixed<const N: usize>(r: &mut impl Read) -> io::Result<[u8; N]> {
 
 struct Lease {
     payer: ShieldedPayWordPayer,
+    conditional_payer: Option<ShieldedPayWordPayer>,
     leaf: [u8; 32],
     slot: u64,
     nonce: Zeroizing<[u8; 32]>,
@@ -77,6 +80,12 @@ impl Lease {
         {
             return Err("expected a fresh, funded four-tick buyer lease".into());
         }
+        let conditional_payer = if env::var_os("DWW_CONDITIONAL_AUTH_SOCK").is_some() {
+            Some(ShieldedPayWordPayer::new(*seed, scope, ticks, price, expiry, worker, buyer)
+                .map_err(|_| "invalid conditional PayWord terms")?)
+        } else {
+            None
+        };
         let payer = ShieldedPayWordPayer::new(*seed, scope, ticks, price, expiry, worker, buyer)
             .map_err(|_| "invalid funded terms")?;
         if payer.terms().pay_root != root {
@@ -84,6 +93,7 @@ impl Lease {
         }
         Ok(Self {
             payer,
+            conditional_payer,
             leaf,
             slot,
             nonce,
@@ -235,6 +245,7 @@ impl Sketch {
 struct Service<'a> {
     client: DpwPackedGpuClient,
     lease: Lease,
+    conditional_accepted: Option<conditional_request::Accepted>,
     outbox: &'a Path,
     verified: u64,
     session_keys: &'a mut std::collections::HashSet<[u8; 32]>,
@@ -244,7 +255,7 @@ impl<'a> Service<'a> {
     fn connect(
         model: &BonsaiGgufModel,
         sketch: &Sketch,
-        lease: Lease,
+        mut lease: Lease,
         session_keys: &'a mut std::collections::HashSet<[u8; 32]>,
         outbox: &'a Path,
     ) -> Result<Self> {
@@ -274,6 +285,22 @@ impl<'a> Service<'a> {
         stream.set_write_timeout(Some(timeout))?;
         stream.write_all(&lease.nonce[..])?;
         let mut client = DpwPackedGpuClient::from_stream_pinned(stream, ed, cfg)?;
+        let conditional_accepted = if let Some(payer) = lease.conditional_payer.take() {
+            let socket = PathBuf::from(
+                env::var_os("DWW_CONDITIONAL_AUTH_SOCK").ok_or("missing conditional socket")?);
+            let tick = env::var("DWW_CONDITIONAL_AUTH_TICK")
+                .map_err(|_| "missing conditional tick")?
+                .parse::<u32>()?;
+            let accepted = conditional_request::initial();
+            let mut authorizer = conditional_request::NativeConditionalRequest::new(
+                socket, payer, accepted.clone(), tick)?;
+            client.set_before_send(move |opcode, payload| {
+                authorizer.before_send(opcode, payload).map_err(InferenceError::Gguf)
+            })?;
+            Some(accepted)
+        } else {
+            None
+        };
         client.load_dsketch(&sketch.dir.join("packed"), &sketch.key)?;
         client.register_cached_ptq1_batch(&model.trunk_only_weights(), 0, &sketch.dir, 16)?;
         if client.stats().dsketch_hits != PROJECTIONS {
@@ -282,6 +309,7 @@ impl<'a> Service<'a> {
         Ok(Self {
             client,
             lease,
+            conditional_accepted,
             outbox,
             verified: 0,
             session_keys,
@@ -356,6 +384,12 @@ impl BonsaiProjectionBackend for Generation<'_> {
             return Err(InferenceError::Gguf(
                 "missing verified encrypted projection".into(),
             ));
+        }
+        if let Some(ref accepted) = s.conditional_accepted {
+            let receipt = s.client.last_stream_receipt.as_ref()
+                .ok_or_else(|| InferenceError::Gguf("missing conditional worker receipt".into()))?;
+            conditional_request::record(accepted, n, &receipt.digest())
+                .map_err(InferenceError::Gguf)?;
         }
         s.verified = n;
         if n % GROUP == 0 && n % PROJECTIONS != 0 {
