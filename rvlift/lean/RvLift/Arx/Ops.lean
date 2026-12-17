@@ -1,0 +1,563 @@
+import RvLift.Arx.Frame
+
+/-!
+# The lifter's operations compute the machine's values
+
+`Sym.val s0 vs y` is the value a `Sym` stands for, given the machine state `s0` at the region's
+entry and the program registers `vs`; `Sym.Ok vs y` says a register symbol names a register of
+`vs` whose bits outside its mask are zero. For each operation of `RvLift.Arx.Lift` on symbols
+(`B.add`, `B.or`, `B.shlSar`, …) the theorem `*_res` says: whatever ops it appends, the program
+registers after them extend those before (`Ext`), and the result symbol is `Ok` and stands for
+the machine operation applied to the operands' values (`Res`).
+-/
+
+namespace RvLift.Arx
+
+open RvLift.Isa
+open Dsig.Compiler.Arx
+
+variable (s0 : State)
+
+/-- The value a symbol stands for. -/
+def Sym.val (vs : List Word) : Sym → Word
+  | .const c => c
+  | .frame c => s0.reg 2 + c
+  | .reg r _ => vs.getD r 0
+  | .init r => s0.reg r
+
+/-- A register symbol names a register of `vs`, zero outside its mask. -/
+def Sym.Ok (vs : List Word) : Sym → Prop
+  | .reg r nz => r < vs.length ∧ vs.getD r 0 &&& ~~~nz = 0
+  | _ => True
+
+variable {s0}
+
+theorem Sym.ok_append {vs : List Word} (t : List Word) {y : Sym} (h : y.Ok vs) :
+    y.Ok (vs ++ t) ∧ y.val s0 (vs ++ t) = y.val s0 vs := by
+  cases y with
+  | reg r nz =>
+    obtain ⟨h1, h2⟩ := h
+    refine ⟨⟨?_, ?_⟩, ?_⟩
+    · simp only [List.length_append]; omega
+    · rw [getD_append_lt h1]; exact h2
+    · exact getD_append_lt h1
+  | _ => exact ⟨trivial, rfl⟩
+
+/-- The program registers after the builder's ops. -/
+def B.vals (inp : List Word) (b : B) : List Word := evalOps inp b.ops.toList
+
+/-- `b'` appends ops to `b`. -/
+def B.Ext (b b' : B) : Prop := b'.nin = b.nin ∧ ∃ new, b'.ops.toList = b.ops.toList ++ new
+
+theorem B.Ext.refl (b : B) : b.Ext b := ⟨rfl, [], by simp⟩
+
+theorem B.Ext.trans {a b c : B} (h1 : a.Ext b) (h2 : b.Ext c) : a.Ext c := by
+  obtain ⟨n1, t1, e1⟩ := h1
+  obtain ⟨n2, t2, e2⟩ := h2
+  exact ⟨by rw [n2, n1], t1 ++ t2, by rw [e2, e1, List.append_assoc]⟩
+
+theorem B.Ext.vals {inp : List Word} {b b' : B} (h : b.Ext b') : ∃ t, b'.vals inp = b.vals inp ++ t := by
+  obtain ⟨_, new, e⟩ := h
+  obtain ⟨t, ht, _⟩ := evalOps_prefix new (b.vals inp)
+  exact ⟨t, by rw [B.vals, e, evalOps_append]; exact ht⟩
+
+theorem B.vals_length {inp : List Word} {b : B} (hl : inp.length = b.nin) :
+    (b.vals inp).length = b.nin + b.ops.size := by
+  rw [B.vals, evalOps_length, hl, Array.length_toList]
+
+theorem B.push_vals (inp : List Word) (b : B) (op : AOp) :
+    (b.push op).1.vals inp = b.vals inp ++ [evalOp (b.vals inp) op] := by
+  simp [B.push, B.vals, Array.toList_push, evalOps_append, evalOps]
+
+theorem B.push_ext (b : B) (op : AOp) : b.Ext (b.push op).1 := ⟨rfl, [op], by simp [B.push]⟩
+
+theorem B.push_idx {inp : List Word} {b : B} (hl : inp.length = b.nin) (op : AOp) :
+    (b.push op).2 = (b.vals inp).length := by
+  rw [B.vals_length hl]; rfl
+
+theorem B.push_nin (b : B) (op : AOp) : (b.push op).1.nin = b.nin := rfl
+
+/-- An operation's result: the ops it appended, and a symbol for the value `v`. -/
+def Res (inp : List Word) (b : B) (p : B × Sym) (v : Word) : Prop :=
+  b.Ext p.1 ∧ p.2.Ok (p.1.vals inp) ∧ p.2.val s0 (p.1.vals inp) = v
+
+theorem Res.self {inp : List Word} {b : B} {y : Sym} {v : Word} (h1 : y.Ok (b.vals inp))
+    (h2 : y.val s0 (b.vals inp) = v) : Res (s0 := s0) inp b (b, y) v := ⟨B.Ext.refl b, h1, h2⟩
+
+/-- Appending one op whose value is `v`, zero outside `nz`. -/
+theorem Res.emit {inp : List Word} {b : B} (hl : inp.length = b.nin) (op : AOp) (nz v : Word)
+    (hv : evalOp (b.vals inp) op = v) (hm : v &&& ~~~nz = 0) :
+    Res (s0 := s0) inp b (b.emit op nz) v := by
+  refine ⟨B.push_ext b op, ?_, ?_⟩
+  · simp only [B.emit, B.push_vals, Sym.Ok, List.length_append, List.length_singleton]
+    rw [B.push_idx hl, getD_append_len' ]
+    exact ⟨by omega, by rw [hv]; exact hm⟩
+  · simp only [B.emit, B.push_vals, Sym.val]
+    rw [B.push_idx hl, getD_append_len']
+    exact hv
+where
+  getD_append_len' {vs : List Word} {x : Word} : (vs ++ [x]).getD vs.length 0 = x := by simp
+
+/-- A result reached in two stages. -/
+theorem Res.trans {inp : List Word} {b b1 : B} {p : B × Sym} {v : Word} (h1 : b.Ext b1)
+    (h2 : Res (s0 := s0) inp b1 p v) : Res (s0 := s0) inp b p v := ⟨h1.trans h2.1, h2.2⟩
+
+/-- A symbol keeps its meaning across appended ops. -/
+theorem Sym.ok_ext {inp : List Word} {b b' : B} (h : b.Ext b') {y : Sym} (hy : y.Ok (b.vals inp)) :
+    y.Ok (b'.vals inp) ∧ y.val s0 (b'.vals inp) = y.val s0 (b.vals inp) := by
+  obtain ⟨t, ht⟩ := h.vals (inp := inp)
+  rw [ht]; exact Sym.ok_append t hy
+
+/-! ## Bits -/
+
+theorem zero_bit (k : Nat) : (0 : Word).getLsbD k = false := by simp
+
+theorem bit_and_false {x y : Word} (h : x &&& y = 0) (k : Nat) : (x.getLsbD k && y.getLsbD k) = false := by
+  have := congrArg (fun v => BitVec.getLsbD v k) h
+  simpa only [BitVec.getLsbD_and, zero_bit] using this
+
+theorem mask_iff (x m : Word) : x &&& ~~~m = 0 ↔ ∀ k, x.getLsbD k = true → m.getLsbD k = true := by
+  constructor
+  · intro h k hk
+    have := bit_and_false h k
+    rw [BitVec.getLsbD_not, hk, Bool.true_and] at this
+    by_cases hk' : k < 64
+    · simpa [hk'] using this
+    · exact absurd hk (by simp [BitVec.getLsbD_of_ge x k (by omega)])
+  · intro h
+    apply BitVec.eq_of_getLsbD_eq
+    intro k hk
+    rw [BitVec.getLsbD_and, BitVec.getLsbD_not, zero_bit]
+    cases hx : x.getLsbD k
+    · rfl
+    · rw [h k hx]; simp
+
+theorem and_zero_of_masks {x y m n : Word} (hx : x &&& ~~~m = 0) (hy : y &&& ~~~n = 0) (h : m &&& n = 0) :
+    x &&& y = 0 := by
+  rw [mask_iff] at hx hy
+  apply BitVec.eq_of_getLsbD_eq
+  intro k _
+  have hmn := bit_and_false h k
+  rw [BitVec.getLsbD_and, zero_bit]
+  cases h1 : x.getLsbD k
+  · rfl
+  · cases h2 : y.getLsbD k
+    · rfl
+    · rw [hx k h1, hy k h2] at hmn; exact absurd hmn (by decide)
+
+theorem add_of_and_zero {x y : Word} (h : x &&& y = 0) : x + y = x ^^^ y := by
+  rw [BitVec.add_eq_or_of_and_eq_zero _ _ h]
+  apply BitVec.eq_of_getLsbD_eq
+  intro k _
+  have := bit_and_false h k
+  rw [BitVec.getLsbD_or, BitVec.getLsbD_xor]
+  revert this
+  cases x.getLsbD k <;> cases y.getLsbD k <;> decide
+
+theorem mask_xor {x y m n : Word} (hx : x &&& ~~~m = 0) (hy : y &&& ~~~n = 0) :
+    (x ^^^ y) &&& ~~~(m ||| n) = 0 := by
+  rw [mask_iff] at *
+  intro k hk
+  rw [BitVec.getLsbD_xor] at hk
+  rw [BitVec.getLsbD_or]
+  cases h1 : x.getLsbD k
+  · rw [h1, Bool.false_xor] at hk; rw [hy k hk, Bool.or_true]
+  · rw [hx k h1, Bool.true_or]
+
+theorem mask_ones (x : Word) : x &&& ~~~ones = 0 := by
+  simp [ones]
+
+@[simp] theorem zxor (x : Word) : (0 : Word) ^^^ x = x := by simp
+
+theorem mask_self (c : Word) : c &&& ~~~c = 0 := by simp
+
+theorem mask_shl {x m : Word} (k : Nat) (h : x &&& ~~~m = 0) : (x <<< k) &&& ~~~(m <<< k) = 0 := by
+  rw [mask_iff] at *
+  intro i hi
+  simp only [BitVec.getLsbD_shiftLeft, Bool.and_eq_true] at hi ⊢
+  exact ⟨hi.1, h _ hi.2⟩
+
+theorem mask_shr {x m : Word} (k : Nat) (h : x &&& ~~~m = 0) : (x >>> k) &&& ~~~(m >>> k) = 0 := by
+  rw [mask_iff] at *
+  intro i hi
+  simp only [BitVec.getLsbD_ushiftRight] at hi ⊢
+  exact h _ hi
+
+theorem mask_sar {x m : Word} (k : Nat) (h : x &&& ~~~m = 0) :
+    x.sshiftRight k &&& ~~~(m.sshiftRight k) = 0 := by
+  rw [mask_iff] at *
+  intro i hi
+  simp only [BitVec.getLsbD_sshiftRight, Bool.and_eq_true, BitVec.msb_eq_getLsbD_last] at hi ⊢
+  refine ⟨hi.1, ?_⟩
+  have h2 := hi.2
+  by_cases hki : k + i < 64
+  · simp only [hki, if_true] at h2 ⊢; exact h _ h2
+  · simp only [hki, if_false] at h2 ⊢; exact h _ h2
+
+theorem mask_and {x y m n : Word} (hx : x &&& ~~~m = 0) (hy : y &&& ~~~n = 0) :
+    (x &&& y) &&& ~~~(m &&& n) = 0 := by
+  rw [mask_iff] at *
+  intro i hi
+  simp only [BitVec.getLsbD_and, Bool.and_eq_true] at hi ⊢
+  exact ⟨hx _ hi.1, hy _ hi.2⟩
+
+theorem mask_or {x y m n : Word} (hx : x &&& ~~~m = 0) (hy : y &&& ~~~n = 0) :
+    (x ||| y) &&& ~~~(m ||| n) = 0 := by
+  rw [mask_iff] at *
+  intro i hi
+  simp only [BitVec.getLsbD_or, Bool.or_eq_true] at hi ⊢
+  rcases hi with hi | hi
+  · exact Or.inl (hx _ hi)
+  · exact Or.inr (hy _ hi)
+
+theorem or_of_and_zero {x y : Word} (h : x &&& y = 0) : x ||| y = x ^^^ y := by
+  rw [← add_of_and_zero h, BitVec.add_eq_or_of_and_eq_zero _ _ h]
+
+theorem orc_eq (x c : Word) : (x &&& ~~~c) ^^^ c = x ||| c := by
+  apply BitVec.eq_of_getLsbD_eq; intro k hk
+  simp only [BitVec.getLsbD_xor, BitVec.getLsbD_and, BitVec.getLsbD_not, BitVec.getLsbD_or]
+  cases x.getLsbD k <;> cases c.getLsbD k <;> simp [hk]
+
+theorem or_eq_andx (x y : Word) : ((x &&& y) ^^^ x) ^^^ y = x ||| y := by
+  apply BitVec.eq_of_getLsbD_eq; intro k _
+  simp only [BitVec.getLsbD_xor, BitVec.getLsbD_and, BitVec.getLsbD_or]
+  cases x.getLsbD k <;> cases y.getLsbD k <;> simp
+
+theorem and_of_inside {x m c : Word} (hx : x &&& ~~~m = 0) (h : m &&& ~~~c = 0) : x &&& c = x := by
+  rw [mask_iff] at hx h
+  apply BitVec.eq_of_getLsbD_eq; intro k _
+  rw [BitVec.getLsbD_and]
+  cases h1 : x.getLsbD k
+  · rfl
+  · rw [h _ (hx _ h1)]; rfl
+
+theorem ltWord_eq (x y : Word) : ltWord x y = bit (x.ult y) := rfl
+
+theorem mask_bit (c : Bool) : bit c &&& ~~~1 = 0 := by cases c <;> decide
+
+theorem bit_xor_one (c : Bool) : bit c ^^^ 1 = bit (!c) := by cases c <;> decide
+
+theorem zero_ult (z : Word) : (0 : Word).ult z = (z != 0) := by
+  by_cases h : z = 0
+  · subst h; decide
+  · have hp : 0 < z.toNat := Nat.pos_of_ne_zero (fun h' => h (BitVec.eq_of_toNat_eq (by simp [h'])))
+    have h1 : (0 : Word).ult z = true := by simp [BitVec.ult, hp]
+    have h2 : (z != 0) = true := by simpa using h
+    rw [h1, h2]
+
+theorem xor_ne_zero (x y : Word) : (x ^^^ y != 0) = (x != y) := by
+  by_cases h : x = y
+  · subst h; simp
+  · have : x ^^^ y ≠ 0 := by
+      intro h'
+      apply h
+      have := congrArg (· ^^^ y) h'
+      simpa [BitVec.xor_assoc] using this
+    have h1 : (x ^^^ y != 0) = true := by simpa using this
+    have h2 : (x != y) = true := by simpa using h
+    rw [h1, h2]
+
+/-! ## The operations -/
+
+section ops
+variable {inp : List Word} {b : B} (hl : inp.length = b.nin)
+include hl
+
+theorem addc_res {i : Nat} {m : Word} (c : Word) (hx : (Sym.reg i m).Ok (b.vals inp)) :
+    Res (s0 := s0) inp b (b.addc i m c) ((b.vals inp).getD i 0 + c) := by
+  unfold B.addc
+  split
+  · rename_i h1; subst h1; exact Res.self hx (by simp [Sym.val])
+  split
+  · rename_i h2
+    rw [add_of_and_zero (and_zero_of_masks hx.2 (mask_self c) h2)]
+    refine Res.emit hl _ _ _ ?_ (mask_xor hx.2 (mask_self c))
+    simp only [evalOp, linVal, List.foldl, Sh.eval]
+    rw [BitVec.xor_comm]
+  · exact Res.emit hl _ _ _ (by simp [evalOp]) (mask_ones _)
+
+theorem add_res {x y : Sym} {p : B × Sym} (h : b.add x y = some p) (hx : x.Ok (b.vals inp))
+    (hy : y.Ok (b.vals inp)) : Res (s0 := s0) inp b p (x.val s0 (b.vals inp) + y.val s0 (b.vals inp)) := by
+  cases x <;> cases y <;> simp only [B.add, Option.some.injEq, reduceCtorEq] at h <;> try subst h
+  · exact Res.self trivial rfl
+  · exact Res.self trivial (by simp only [Sym.val]; bv_omega)
+  · simp only [Sym.val]; rw [BitVec.add_comm]; exact addc_res hl _ hy
+  · exact Res.self trivial (by simp only [Sym.val]; bv_omega)
+  · exact addc_res hl _ hx
+  · rename_i i m j n
+    split at h
+    · rename_i hmn
+      simp only [Option.some.injEq] at h; subst h
+      simp only [Sym.val]
+      rw [add_of_and_zero (and_zero_of_masks hx.2 hy.2 hmn)]
+      refine Res.emit hl _ _ _ ?_ (mask_xor hx.2 hy.2)
+      simp only [evalOp, linVal, List.foldl, Sh.eval, zxor]
+    · simp only [Option.some.injEq] at h; subst h
+      exact Res.emit hl _ _ _ (by simp [evalOp, Sym.val]) (mask_ones _)
+
+theorem getD_push (op : AOp) :
+    (B.vals inp ⟨b.nin, b.ops.push op⟩).getD (b.nin + b.ops.size) 0 = evalOp (b.vals inp) op := by
+  have := B.push_vals inp b op
+  simp only [B.push] at this
+  rw [this, ← B.vals_length hl]; simp
+
+theorem getD_push_lt (op : AOp) {j : Nat} (h : j < (b.vals inp).length) :
+    (B.vals inp ⟨b.nin, b.ops.push op⟩).getD j 0 = (b.vals inp).getD j 0 := by
+  have := B.push_vals inp b op
+  simp only [B.push] at this
+  rw [this]; exact getD_append_lt h
+
+theorem push_get (op : AOp) :
+    ((b.push op).1.vals inp).getD (b.push op).2 0 = evalOp (b.vals inp) op := by
+  rw [B.push_vals, B.push_idx hl]; simp
+
+theorem push_get_lt (op : AOp) {j : Nat} (h : j < (b.vals inp).length) :
+    ((b.push op).1.vals inp).getD j 0 = (b.vals inp).getD j 0 := by
+  rw [B.push_vals]; exact getD_append_lt h
+
+theorem push_len (op : AOp) : ((b.push op).1.vals inp).length = (b.vals inp).length + 1 := by
+  rw [B.push_vals]; simp
+
+theorem asReg_res {x : Sym} {b' : B} {i : Nat} (h : b.asReg x = some (b', i)) (hx : x.Ok (b.vals inp)) :
+    b.Ext b' ∧ i < (b'.vals inp).length ∧ (b'.vals inp).getD i 0 = x.val s0 (b.vals inp) := by
+  cases x <;> simp only [B.asReg, reduceCtorEq] at h
+  · rename_i c
+    have h' := Option.some.inj h
+    rw [show b' = (b.push (.lin c [])).1 from (congrArg Prod.fst h').symm,
+      show i = (b.push (.lin c [])).2 from (congrArg Prod.snd h').symm]
+    refine ⟨B.push_ext _ _, ?_, ?_⟩
+    · rw [push_len hl, B.push_idx hl]; omega
+    · rw [push_get hl]; simp [evalOp, linVal, Sym.val]
+  · rename_i r nz
+    have h' := Option.some.inj h
+    rw [show b' = b from (congrArg Prod.fst h').symm, show i = r from (congrArg Prod.snd h').symm]
+    exact ⟨B.Ext.refl _, hx.1, rfl⟩
+
+omit hl in
+theorem op2_res {x y : Sym} {mk : Nat → Nat → AOp} {nz : Word} {p : B × Sym} (g : Word → Word → Word)
+    (hl : inp.length = b.nin) (h : b.op2 x y mk nz = some p) (hx : x.Ok (b.vals inp)) (hy : y.Ok (b.vals inp))
+    (hev : ∀ (V : List Word) i j, evalOp V (mk i j) = g (V.getD i 0) (V.getD j 0))
+    (hm : ∀ a c, g a c &&& ~~~nz = 0) :
+    Res (s0 := s0) inp b p (g (x.val s0 (b.vals inp)) (y.val s0 (b.vals inp))) := by
+  unfold B.op2 at h
+  cases h1 : b.asReg x with
+  | none => simp [h1] at h
+  | some r1 =>
+    obtain ⟨b1, i⟩ := r1
+    obtain ⟨e1, li, vi⟩ := asReg_res hl h1 hx
+    have hl1 : inp.length = b1.nin := by rw [e1.1]; exact hl
+    have hy1 := Sym.ok_ext (s0 := s0) e1 hy
+    cases h2 : b1.asReg y with
+    | none => simp [h1, h2] at h
+    | some r2 =>
+      obtain ⟨b2, j⟩ := r2
+      obtain ⟨e2, lj, vj⟩ := asReg_res hl1 h2 hy1.1
+      have hl2 : inp.length = b2.nin := by rw [e2.1]; exact hl1
+      obtain rfl : b2.emit (mk i j) nz = p := by simpa [h1, h2] using h
+      obtain ⟨t, ht⟩ := e2.vals (inp := inp)
+      have vi2 : (b2.vals inp).getD i 0 = x.val s0 (b.vals inp) := by
+        rw [ht, getD_append_lt li]; exact vi
+      refine Res.trans (e1.trans e2) (Res.emit hl2 _ _ _ ?_ (hm _ _))
+      rw [hev, vi2, vj, hy1.2]
+
+theorem sub_res {x y : Sym} {p : B × Sym} (h : b.sub x y = some p) (hx : x.Ok (b.vals inp))
+    (hy : y.Ok (b.vals inp)) : Res (s0 := s0) inp b p (x.val s0 (b.vals inp) - y.val s0 (b.vals inp)) := by
+  have gen : b.op2 x y .sub ones = some p → Res (s0 := s0) inp b p (x.val s0 (b.vals inp) - y.val s0 (b.vals inp)) :=
+    fun h => op2_res (fun a c => a - c) hl h hx hy (fun _ _ _ => rfl) (fun _ _ => mask_ones _)
+  cases x <;> cases y <;> simp only [B.sub, Option.some.injEq] at h
+  all_goals first
+    | exact gen h
+    | (subst h; exact Res.self trivial (by first | rfl | (simp only [Sym.val]; bv_omega)))
+    | (subst h; simp only [Sym.val]; rw [BitVec.sub_eq_add_neg]; exact addc_res hl _ hx)
+
+theorem xor_res {x y : Sym} {p : B × Sym} (h : b.xor x y = some p) (hx : x.Ok (b.vals inp))
+    (hy : y.Ok (b.vals inp)) : Res (s0 := s0) inp b p (x.val s0 (b.vals inp) ^^^ y.val s0 (b.vals inp)) := by
+  cases x <;> cases y <;> simp only [B.xor, Option.some.injEq, reduceCtorEq] at h
+  · subst h; exact Res.self trivial rfl
+  · rename_i c i m
+    split at h <;> simp only [Option.some.injEq] at h <;> subst h
+    · rename_i hc; subst hc; exact Res.self hy (by simp [Sym.val])
+    · refine Res.emit hl _ _ _ ?_ ?_
+      · simp [evalOp, linVal, Sh.eval, Sym.val]
+      · simp only [Sym.val]; rw [BitVec.xor_comm]; exact mask_xor hy.2 (mask_self c)
+  · rename_i i m c
+    split at h <;> simp only [Option.some.injEq] at h <;> subst h
+    · rename_i hc; subst hc; exact Res.self hx (by simp [Sym.val])
+    · refine Res.emit hl _ _ _ ?_ (mask_xor hx.2 (mask_self c))
+      simp [evalOp, linVal, Sh.eval, Sym.val, BitVec.xor_comm]
+  · subst h
+    refine Res.emit hl _ _ _ ?_ (mask_xor hx.2 hy.2)
+    simp [evalOp, linVal, Sh.eval, Sym.val]
+
+theorem orc_res {i : Nat} {m : Word} (c : Word) (hx : (Sym.reg i m).Ok (b.vals inp)) :
+    Res (s0 := s0) inp b (b.orc i m c) ((b.vals inp).getD i 0 ||| c) := by
+  unfold B.orc
+  split
+  · rename_i h1; subst h1; exact Res.self hx (by simp [Sym.val])
+  split
+  · rename_i h2
+    rw [or_of_and_zero (and_zero_of_masks hx.2 (mask_self c) h2)]
+    refine Res.emit hl _ _ _ ?_ (mask_xor hx.2 (mask_self c))
+    simp [evalOp, linVal, Sh.eval, BitVec.xor_comm]
+  · refine Res.trans (B.push_ext _ _) (Res.emit (by rw [B.push_nin]; exact hl) _ _ _ ?_ (mask_or hx.2 (mask_self c)))
+    simp only [B.push, evalOp, linVal, List.foldl, Sh.eval]
+    rw [getD_push hl]
+    simp only [evalOp]
+    rw [BitVec.xor_comm, orc_eq]
+
+theorem or_res {x y : Sym} {p : B × Sym} (h : b.or x y = some p) (hx : x.Ok (b.vals inp))
+    (hy : y.Ok (b.vals inp)) : Res (s0 := s0) inp b p (x.val s0 (b.vals inp) ||| y.val s0 (b.vals inp)) := by
+  cases x <;> cases y <;> simp only [B.or, Option.some.injEq, reduceCtorEq] at h
+  · subst h; exact Res.self trivial rfl
+  · subst h; simp only [Sym.val]; rw [BitVec.or_comm]; exact orc_res hl _ hy
+  · subst h; exact orc_res hl _ hx
+  · rename_i i m j n
+    split at h <;> simp only [Option.some.injEq] at h <;> subst h
+    · rename_i hmn
+      simp only [Sym.val]
+      rw [or_of_and_zero (and_zero_of_masks hx.2 hy.2 hmn)]
+      refine Res.emit hl _ _ _ ?_ (mask_xor hx.2 hy.2)
+      simp [evalOp, linVal, Sh.eval]
+    · refine Res.trans (B.push_ext _ _) (Res.emit (by rw [B.push_nin]; exact hl) _ _ _ ?_ (mask_or hx.2 hy.2))
+      simp only [B.push, evalOp, linVal, List.foldl, Sh.eval, zxor]
+      rw [getD_push hl, getD_push_lt hl _ hy.1]
+      simp only [evalOp, Sym.val]
+      exact or_eq_andx _ _
+
+theorem andc_res {i : Nat} {m : Word} (c : Word) (hx : (Sym.reg i m).Ok (b.vals inp)) :
+    Res (s0 := s0) inp b (b.andc i m c) ((b.vals inp).getD i 0 &&& c) := by
+  unfold B.andc
+  split
+  · rename_i h1
+    exact Res.self trivial (by simp only [Sym.val]; rw [and_zero_of_masks hx.2 (mask_self c) h1])
+  split
+  · rename_i h2
+    exact Res.self hx (by simp only [Sym.val]; rw [and_of_inside hx.2 h2])
+  · exact Res.emit hl _ _ _ (by simp [evalOp]) (mask_and hx.2 (mask_self c))
+
+theorem and_res {x y : Sym} {p : B × Sym} (h : b.and x y = some p) (hx : x.Ok (b.vals inp))
+    (hy : y.Ok (b.vals inp)) : Res (s0 := s0) inp b p (x.val s0 (b.vals inp) &&& y.val s0 (b.vals inp)) := by
+  cases x <;> cases y <;> simp only [B.and, Option.some.injEq, reduceCtorEq] at h
+  · subst h; exact Res.self trivial rfl
+  · subst h; simp only [Sym.val]; rw [BitVec.and_comm]; exact andc_res hl _ hy
+  · subst h; exact andc_res hl _ hx
+  · rename_i i m j n
+    split at h <;> simp only [Option.some.injEq] at h <;> subst h
+    · rename_i hmn
+      exact Res.self trivial (by simp only [Sym.val]; rw [and_zero_of_masks hx.2 hy.2 hmn])
+    · refine Res.trans (B.push_ext _ _) (Res.emit (by rw [B.push_nin]; exact hl) _ _ _ ?_ (mask_and hx.2 hy.2))
+      simp only [B.push, evalOp]
+      rw [getD_push hl, getD_push_lt hl _ hx.1, getD_push_lt hl _ hy.1]
+      simp [evalOp, linVal, Sym.val]
+
+theorem shl_res {x : Sym} {k : Nat} {p : B × Sym} (h : b.shl k x = some p) (hx : x.Ok (b.vals inp)) :
+    Res (s0 := s0) inp b p (x.val s0 (b.vals inp) <<< k) := by
+  cases x <;> simp only [B.shl, Option.some.injEq, reduceCtorEq] at h
+  · subst h; exact Res.self trivial rfl
+  · split at h <;> simp only [Option.some.injEq] at h <;> subst h
+    · rename_i hk; subst hk; exact Res.self hx (by simp [Sym.val])
+    · exact Res.emit hl _ _ _ (by simp [evalOp, linVal, Sh.eval, Sym.val]) (mask_shl k hx.2)
+
+theorem shr_res {x : Sym} {k : Nat} {p : B × Sym} (h : b.shr k x = some p) (hx : x.Ok (b.vals inp)) :
+    Res (s0 := s0) inp b p (x.val s0 (b.vals inp) >>> k) := by
+  cases x <;> simp only [B.shr, Option.some.injEq, reduceCtorEq] at h
+  · subst h; exact Res.self trivial rfl
+  · split at h <;> simp only [Option.some.injEq] at h <;> subst h
+    · rename_i hk; subst hk; exact Res.self hx (by simp [Sym.val])
+    · exact Res.emit hl _ _ _ (by simp [evalOp, linVal, Sh.eval, Sym.val]) (mask_shr k hx.2)
+
+theorem sar_res {x : Sym} {k : Nat} {p : B × Sym} (h : b.sar k x = some p) (hx : x.Ok (b.vals inp)) :
+    Res (s0 := s0) inp b p ((x.val s0 (b.vals inp)).sshiftRight k) := by
+  cases x <;> simp only [B.sar, Option.some.injEq, reduceCtorEq] at h
+  · subst h; exact Res.self trivial rfl
+  · split at h <;> simp only [Option.some.injEq] at h <;> subst h
+    · rename_i hk; subst hk; exact Res.self hx (by simp [Sym.val])
+    · exact Res.emit hl _ _ _ (by simp [evalOp, Sym.val]) (mask_sar k hx.2)
+
+theorem shlSar_res {x : Sym} {k j : Nat} {p : B × Sym} (h : b.shlSar k j x = some p) (hx : x.Ok (b.vals inp)) :
+    Res (s0 := s0) inp b p ((x.val s0 (b.vals inp) <<< (32 + k)).sshiftRight (32 + j)) := by
+  cases x <;> simp only [B.shlSar, Option.some.injEq, reduceCtorEq] at h
+  · subst h; exact Res.self trivial rfl
+  · subst h
+    refine Res.trans (B.push_ext _ _) (Res.emit (by rw [B.push_nin]; exact hl) _ _ _ ?_
+      (mask_sar _ (mask_shl _ hx.2)))
+    simp only [B.push, evalOp]
+    rw [getD_push hl]
+    simp [evalOp, linVal, Sh.eval, Sym.val]
+
+theorem shlShr_res {x : Sym} {k : Nat} {p : B × Sym} (h : b.shlShr k x = some p) (hx : x.Ok (b.vals inp)) :
+    Res (s0 := s0) inp b p ((x.val s0 (b.vals inp) <<< 32) >>> (32 + k)) := by
+  cases x <;> simp only [B.shlShr, Option.some.injEq, reduceCtorEq] at h
+  · subst h; exact Res.self trivial rfl
+  · subst h
+    refine Res.trans (B.push_ext _ _) (Res.emit (by rw [B.push_nin]; exact hl) _ _ _ ?_
+      (mask_shr _ (mask_shl _ hx.2)))
+    simp only [B.push, evalOp, linVal, List.foldl, Sh.eval, zxor]
+    rw [getD_push hl]
+    simp [evalOp, linVal, Sh.eval, Sym.val]
+
+theorem ltu_res {x y : Sym} {p : B × Sym} (h : b.ltu x y = some p) (hx : x.Ok (b.vals inp))
+    (hy : y.Ok (b.vals inp)) : Res (s0 := s0) inp b p (bit ((x.val s0 (b.vals inp)).ult (y.val s0 (b.vals inp)))) := by
+  have gen : b.op2 x y .ltu 1 = some p → Res (s0 := s0) inp b p (bit ((x.val s0 (b.vals inp)).ult (y.val s0 (b.vals inp)))) :=
+    fun h => op2_res (fun a c => bit (a.ult c)) hl h hx hy (fun _ _ _ => rfl) (fun _ _ => mask_bit _)
+  cases x <;> cases y <;> simp only [B.ltu, Option.some.injEq] at h <;> first
+    | exact gen h
+    | (subst h; exact Res.self trivial rfl)
+
+end ops
+
+/-- The ops a result appended keep every earlier symbol's meaning. -/
+theorem Res.keep {inp : List Word} {b : B} {p : B × Sym} {v : Word} (h : Res (s0 := s0) inp b p v) {y : Sym}
+    (hy : y.Ok (b.vals inp)) : y.Ok (p.1.vals inp) ∧ y.val s0 (p.1.vals inp) = y.val s0 (b.vals inp) :=
+  Sym.ok_ext h.1 hy
+
+theorem Res.nin {inp : List Word} {b : B} {p : B × Sym} {v : Word} (h : Res (s0 := s0) inp b p v)
+    (hl : inp.length = b.nin) : inp.length = p.1.nin := by rw [h.1.1]; exact hl
+
+/-- Two results in a row: the second's operand is the first's result. -/
+theorem Res.seq {inp : List Word} {b : B} {p q : B × Sym} {v w : Word} (h1 : Res (s0 := s0) inp b p v)
+    (h2 : Res (s0 := s0) inp p.1 q w) : Res (s0 := s0) inp b q w := Res.trans h1.1 h2
+
+section cond
+variable {inp : List Word} {b : B} (hl : inp.length = b.nin)
+include hl
+
+theorem ne_res {x y : Sym} {p : B × Sym} (h : b.ne x y = some p) (hx : x.Ok (b.vals inp))
+    (hy : y.Ok (b.vals inp)) : Res (s0 := s0) inp b p (bit (x.val s0 (b.vals inp) != y.val s0 (b.vals inp))) := by
+  unfold B.ne at h
+  cases h1 : b.xor x y with
+  | none => simp [h1] at h
+  | some r =>
+    have r1 := xor_res (s0 := s0) hl h1 hx hy
+    have r2 := ltu_res (s0 := s0) (r1.nin hl) (show r.1.ltu (.const 0) r.2 = some p by rw [h1] at h; exact h) trivial r1.2.1
+    rw [r1.2.2] at r2
+    rw [show Sym.val s0 (B.vals inp r.1) (Sym.const 0) = 0 from rfl, zero_ult, xor_ne_zero] at r2
+    exact Res.seq r1 r2
+
+theorem not1_res {x : Sym} {p : B × Sym} (h : b.not1 x = some p) (hx : x.Ok (b.vals inp)) :
+    Res (s0 := s0) inp b p (x.val s0 (b.vals inp) ^^^ 1) := xor_res hl h hx trivial
+
+theorem cond_res {op : BOp} {x y : Sym} {p : B × Sym} (h : b.cond op x y = some p) (hx : x.Ok (b.vals inp))
+    (hy : y.Ok (b.vals inp)) : Res (s0 := s0) inp b p (bit (op.cond (x.val s0 (b.vals inp)) (y.val s0 (b.vals inp)))) := by
+  cases op <;> simp only [B.cond, reduceCtorEq] at h
+  · cases h1 : b.ne x y with
+    | none => simp [h1] at h
+    | some r =>
+      have r1 := ne_res (s0 := s0) hl h1 hx hy
+      have r2 := not1_res (s0 := s0) (r1.nin hl) (show r.1.not1 r.2 = some p by rw [h1] at h; exact h) r1.2.1
+      rw [r1.2.2, bit_xor_one] at r2
+      have := Res.seq r1 r2
+      simpa [BOp.cond, bne] using this
+  · simpa [BOp.cond] using ne_res hl h hx hy
+  · simpa [BOp.cond] using ltu_res (s0 := s0) hl h hx hy
+  · cases h1 : b.ltu x y with
+    | none => simp [h1] at h
+    | some r =>
+      have r1 := ltu_res (s0 := s0) hl h1 hx hy
+      have r2 := not1_res (s0 := s0) (r1.nin hl) (show r.1.not1 r.2 = some p by rw [h1] at h; exact h) r1.2.1
+      rw [r1.2.2, bit_xor_one] at r2
+      simpa [BOp.cond] using Res.seq r1 r2
+
+end cond
+
+end RvLift.Arx

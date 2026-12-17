@@ -4,8 +4,8 @@ defaultTargets = ["RvLift", "rv-run"]
 
 # The RV64IM unprivileged machine (RvLift.Isa), the ELF loader (RvLift.Elf) and a
 # compiled runner of the machine proved equal to it (RvLift.Run). Later modules
-# lift a program's basic blocks into circuit templates proved against RvLift.Isa;
-# they will require ../../panzk/lean and ../../dsig-v2/lean by path.
+# lift a program's basic blocks into circuit templates proved against RvLift.Isa
+# (RvLift.Arx: straight-line regions as Dsig.Compiler.Arx programs, from ../../dsig-v2/lean).
 [[lean_lib]]
 name = "RvLift"
 globs = ["RvLift", "RvLift.+"]
@@ -15,3 +15,7 @@ globs = ["RvLift", "RvLift.+"]
 [[lean_exe]]
 name = "rv-run"
 root = "RvRunMain"
+
+[[require]]
+name = "dsig"
+path = "../../dsig-v2/lean"
