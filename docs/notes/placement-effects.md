@@ -8,7 +8,7 @@ publication. The reader still checks the storage proof.
 
 The Osaka experiment ran against a private Anvil node with the Lean vault
 artifacts and the observed mapping base 100 from
-[the lifter](../../dreggference/research/evm-read/Emit.lean). A Rust test
+[the lifter](../../dreggference/research/evm-read/EvmReadEmit.lean). A Rust test
 reads a frozen Agave bank offline.
 
 ```sh

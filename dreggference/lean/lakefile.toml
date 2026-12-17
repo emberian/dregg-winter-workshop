@@ -1,6 +1,6 @@
 name = "dreggference"
 version = "0.1.0"
-defaultTargets = ["Dreggference"]
+defaultTargets = ["Dreggference", "BankDifference", "BankGate", "BankResearch", "EvmWrite"]
 
 [[lean_lib]]
 name = "Dreggference"
@@ -30,3 +30,49 @@ root = "Dreggference.Evm.ProbeEmitMain"
 [[lean_exe]]
 name = "emit-oblivious-name"
 root = "Dreggference.ObliviousNamingEmitMain"
+
+# Research and gate modules outside Dreggference/, under their own module names.
+# consensus/research/difference: the bank difference relation the gate and bank research use.
+[[lean_lib]]
+name = "BankDifference"
+srcDir = "../../consensus/research/difference"
+roots = ["Difference"]
+
+# scripts/bank_gate: the bank footer, account XOF and code-path projection, and their axiom check.
+[[lean_lib]]
+name = "BankGate"
+srcDir = "../scripts/bank_gate"
+roots = ["AccountXof", "ImageBook", "BankMix", "BankFooter", "Projection", "BankGateAudit"]
+
+# panzk/research/bank: fragment, joint and sampling relations of the bank research.
+[[lean_lib]]
+name = "BankResearch"
+srcDir = "../../panzk/research/bank"
+roots = ["Fragment", "Joint", "Sampling"]
+
+# research/evm-write: the recovered fill relation (written by research/evm-write/render.py).
+[[lean_lib]]
+name = "EvmWrite"
+srcDir = "../research/evm-write"
+roots = ["Fill"]
+
+# research/evm-read: the read relation's differential, emitter and slab tools.
+[[lean_exe]]
+name = "evm-read-diff"
+srcDir = "../research/evm-read"
+root = "ReadDiff"
+
+[[lean_exe]]
+name = "evm-read-emit"
+srcDir = "../research/evm-read"
+root = "EvmReadEmit"
+
+[[lean_exe]]
+name = "evm-read-slab"
+srcDir = "../research/evm-read"
+root = "Slab"
+
+# The row-service vectors scripts/check-solana-service compares with the Rust.
+[[lean_exe]]
+name = "row-service-vectors"
+root = "RowServiceVectors"
