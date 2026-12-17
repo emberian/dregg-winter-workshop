@@ -30,6 +30,7 @@ import { chainPayout, chainPoolAccount, withdrawalRecipient } from "./solana-cha
 import {
   createDemoPasskey, createHardwarePasskey, demoPasskeyAvailable, unlockHardwarePasskey,
 } from "./webauthn_prf";
+import { solanaAddressUrl } from "./site";
 
 const account = document.getElementById("account-view")!;
 function byId<T extends HTMLElement>(id: string): T {
@@ -215,7 +216,7 @@ function addressLink(id: string, address?: string): void {
   link.title = address ?? "";
   link.removeAttribute("href");
   if (address && /^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(address)) {
-    link.href = `https://explorer.solana.com/address/${address}?cluster=devnet`;
+    link.href = solanaAddressUrl(address);
     link.target = "_blank";
     link.rel = "noopener noreferrer";
   }

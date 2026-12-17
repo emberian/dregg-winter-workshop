@@ -314,7 +314,7 @@ function ImageDesk(props:{initial:string;position:number}){
   const current=()=>{version();return labelFor(origin());};
   return <section class="im-view" aria-label="Computation image">
     <div class="im-bar">
-      <h1>Walkthroughs</h1>
+      <h1 title="Each walkthrough except Live pool replays a recorded run from an earlier deployment; Live pool reads the current one.">Walkthroughs</h1>
       <div class="im-selection">
         <select aria-label="Computation" value={origin()} onChange={e=>void load(e.currentTarget.value)}>
           <For each={entries}>{entry=><option value={entry[0]} selected={entry[0]===origin()}>{entry[1]}</option>}</For>
