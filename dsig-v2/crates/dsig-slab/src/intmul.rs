@@ -1115,13 +1115,15 @@ struct FixedCol<'a> {
 
 /// The stored leaves of a fixed-base tree over `rows` rows ([`build_tree`]): column `s` is
 /// `cols[s]`, and the columns above them, ones, are not stored.
-fn fixed_leaves(rows: usize, cols: &[FixedCol<'_>]) -> Vec<BinExt> {
-    par::fill_vec_aligned(rows * cols.len(), BinExt::ONE, rows, 1, |at, chunk| {
+fn fixed_leaves(rows: usize, cols: &[FixedCol<'_>], spare: &mut Spare) -> Vec<BinExt> {
+    let mut leaves = spare.take(rows * cols.len());
+    par::for_each_aligned_chunk_mut(&mut leaves, rows, 1, |at, chunk| {
         for (q, col) in chunk.chunks_mut(rows).enumerate() {
             let c = &cols[at / rows + q];
             select_column(col, c.word, c.bit, c.constant);
         }
-    })
+    });
+    leaves
 }
 
 /// `sum_{x < count} eq[x] bit[x, s]` for every bit `s` of the run's words `words`.
@@ -1458,6 +1460,32 @@ fn fold_par(src: &[BinExt], r: BinExt) -> Vec<BinExt> {
 // Product trees
 // ------------------------------------------------------------------------------------------------
 
+/// Buffers of field elements a proof has finished reading, kept for its later tables: a table
+/// written over one of them reuses pages already mapped, where a new table faults in each of its
+/// pages (an Ed25519 proof's trees are about 1.3 GB).
+#[derive(Default)]
+struct Spare(Vec<Vec<BinExt>>);
+
+impl Spare {
+    fn give(&mut self, bufs: impl IntoIterator<Item = Vec<BinExt>>) {
+        self.0.extend(bufs.into_iter().filter(|b| !b.is_empty()));
+    }
+
+    /// A buffer of `len` elements whose values the caller overwrites: the shortest spare one at
+    /// least that long, cut to it, else a new one, first touched by the workers.
+    fn take(&mut self, len: usize) -> Vec<BinExt> {
+        let best = self.0.iter().enumerate().filter(|(_, b)| b.len() >= len).min_by_key(|(_, b)| b.len()).map(|(i, _)| i);
+        match best {
+            Some(i) => {
+                let mut b = self.0.swap_remove(i);
+                b.truncate(len);
+                b
+            }
+            None => par::fill_vec(len, BinExt::ZERO, GRAIN, |_, _| ()),
+        }
+    }
+}
+
 /// The product tree with `k` levels over the leaves `leaves` of `rows` rows, and its roots.
 ///
 /// A level's nodes are stored with the row in the low index bits and the leaf slot above it
@@ -1471,14 +1499,15 @@ fn fold_par(src: &[BinExt], r: BinExt) -> Vec<BinExt> {
 /// of a level is one exactly when `s >= c`, so a level of `2^j` slots stores its first
 /// `min(c, 2^j)` columns, and a node whose partner in the level below is one copies its other
 /// child. `leaves` holds the `c` columns.
-fn build_tree(leaves: Vec<BinExt>, k: usize, rows: usize) -> (Vec<Vec<BinExt>>, Vec<BinExt>) {
+fn build_tree(leaves: Vec<BinExt>, k: usize, rows: usize, spare: &mut Spare) -> (Vec<Vec<BinExt>>, Vec<BinExt>) {
     let mut levels = Vec::with_capacity(k);
     let mut cur = leaves;
     for j in 0..k {
         let half = rows << (k - j - 1);
         // The nodes below `prod` have both children stored.
         let prod = cur.len().saturating_sub(half);
-        let next = par::fill_vec(cur.len().min(half), BinExt::ZERO, GRAIN, |off, chunk| {
+        let mut next = spare.take(cur.len().min(half));
+        par::for_each_chunk_mut(&mut next, GRAIN, |off, chunk| {
             let end = off + chunk.len();
             let m = prod.clamp(off, end);
             if m > off {
@@ -1853,6 +1882,7 @@ impl IntMulCo {
         eq_r1: &[Vec<BinExt>],
         eq_gamma: &[BinExt],
         abar: &[Vec<BinExt>],
+        spare: &mut Spare,
         tx: &mut Tx<'_>,
     ) -> (Vec<[BinExt; 3]>, Vec<BinExt>, Vec<BinExt>) {
         let cols = &self.cols;
@@ -1875,7 +1905,8 @@ impl IntMulCo {
             .collect();
 
         // `w[x lb + c] = W_c(x)`; its sum over `c` is the multilinear `u`.
-        let w = par::fill_vec_aligned(lb << n, BinExt::ZERO, lb * ROW_BLOCK, 1, |off, chunk| {
+        let mut w = spare.take(lb << n);
+        par::for_each_aligned_chunk_mut(&mut w, lb * ROW_BLOCK, 1, |off, chunk| {
             let mut e = [BinExt::ZERO; ROW_BLOCK];
             let mut tmp = [BinExt::ZERO; ROW_BLOCK];
             for (q, block) in chunk.chunks_mut(lb * ROW_BLOCK).enumerate() {
@@ -1898,7 +1929,6 @@ impl IntMulCo {
                 }
             }
         });
-        let mut w = w;
         let mut u = par::map_range(1usize << n, 64, |x| w[x * lb..(x + 1) * lb].iter().fold(BinExt::ZERO, |acc, &v| acc ^ v));
         let mut ab: Vec<Vec<BinExt>> = abar.to_vec();
         let mut rounds = Vec::with_capacity(n);
@@ -1914,9 +1944,7 @@ impl IntMulCo {
         // The rounds after the first write the folded weights and bit columns (`[x lb + c]`) as they
         // sum over them, alternating between two buffers each: the weights' first is `w`.
         let half = if n >= 1 { lb << (n - 1) } else { 0 };
-        let mut w_b = vec![BinExt::ZERO; half];
-        let mut b_a = vec![BinExt::ZERO; half];
-        let mut b_b = vec![BinExt::ZERO; half / 2];
+        let (mut w_b, mut b_a, mut b_b) = (spare.take(half), spare.take(half), spare.take(half / 2));
         struct TwistTask<'a> {
             p0: usize,
             w: &'a mut [BinExt],
@@ -2280,24 +2308,14 @@ impl Coprocessor for IntMulCo {
             opnd[self.groups[g].run0 + 2 * p + 1].as_slice()
         };
 
-        // The trees.
+        // The variable-base and linear trees; the base trees are built after their reduction, in
+        // the buffers it frees.
         let span = crate::slab::Span::now();
+        let mut spare = Spare::default();
         let mut roots_trees: Vec<Vec<Vec<BinExt>>> = Vec::with_capacity(2 * gg);
         let mut v_roots = Vec::with_capacity(gg);
-        let mut base_trees: Vec<Vec<Vec<BinExt>>> = Vec::with_capacity(kk);
-        let mut abar: Vec<Vec<BinExt>> = Vec::with_capacity(kk);
         for grp in &self.groups {
             let r0 = grp.run0;
-            let base_consts = grp.base_consts();
-            for (p, pp) in grp.plan.prods.iter().enumerate() {
-                let aw = &opnd[r0 + 2 * p];
-                let a_cols: Vec<FixedCol<'_>> = (0..pp.a.bits)
-                    .map(|s| FixedCol { word: &aw[s / 64], bit: s % 64, constant: base_consts[p][s] })
-                    .collect();
-                let (levels, root) = build_tree(fixed_leaves(rows, &a_cols), pp.ka, rows);
-                base_trees.push(levels);
-                abar.push(root);
-            }
             let lin_consts = grp.lin_consts();
             let kc = grp.plan.kc;
             let lin0 = r0 + 2 * grp.plan.prods.len();
@@ -2312,7 +2330,7 @@ impl Coprocessor for IntMulCo {
                     (0..l.run.bits).map(move |s| FixedCol { word: &cw[s / 64], bit: s % 64, constant: consts[s] })
                 })
                 .collect();
-            let (mut c_levels, c_root) = build_tree(fixed_leaves(rows, &c_cols), kc, rows);
+            let (mut c_levels, c_root) = build_tree(fixed_leaves(rows, &c_cols, &mut spare), kc, rows, &mut spare);
             c_levels.push(c_root);
             let bases: Vec<Vec<BinExt>> = grp
                 .plan
@@ -2323,7 +2341,7 @@ impl Coprocessor for IntMulCo {
                 .map(|(p, (pp, sh))| base_powers(&opnd[r0 + 2 * p], pp.a.bits, pow_weight(&sh.weight), rows))
                 .collect();
             let bw: Vec<&[Vec<u64>]> = (0..grp.plan.prods.len()).map(|p| opnd[r0 + 2 * p + 1].as_slice()).collect();
-            let (v_levels, v_root) = build_tree(grp.var_leaves(&bw, bases, n), grp.plan.kb, rows);
+            let (v_levels, v_root) = build_tree(grp.var_leaves(&bw, bases, n), grp.plan.kb, rows, &mut spare);
             roots_trees.push(v_levels);
             roots_trees.push(c_levels);
             v_roots.push(v_root);
@@ -2348,7 +2366,7 @@ impl Coprocessor for IntMulCo {
         let span = crate::slab::Span::now();
         let claims0: Vec<BinExt> = y0.iter().flat_map(|&y| [y, y]).collect();
         let (trees, leaves0) = prove_batch(&mut roots_trees, r0, &claims0, LABEL_TREES_ROUND, LABEL_TREES_CHILDREN, tx);
-        drop(roots_trees);
+        spare.give(roots_trees.into_iter().flatten());
         let eq_r1: Vec<Vec<BinExt>> = (0..gg).map(|g| eq_table(&leaves0[2 * g].point[..n])).collect();
         let mut q = Vec::with_capacity(lb);
         let mut s_hat = Vec::with_capacity(lb);
@@ -2364,6 +2382,24 @@ impl Coprocessor for IntMulCo {
         let columns = tx.send_public(LABEL_COLUMNS, &s_hat);
         crate::slab::trace("intmul trees from the root", span, format_args!(""));
 
+        // The base trees.
+        let span = crate::slab::Span::now();
+        let mut base_trees: Vec<Vec<Vec<BinExt>>> = Vec::with_capacity(kk);
+        let mut abar: Vec<Vec<BinExt>> = Vec::with_capacity(kk);
+        for grp in &self.groups {
+            let base_consts = grp.base_consts();
+            for (p, pp) in grp.plan.prods.iter().enumerate() {
+                let aw = &opnd[grp.run0 + 2 * p];
+                let a_cols: Vec<FixedCol<'_>> = (0..pp.a.bits)
+                    .map(|s| FixedCol { word: &aw[s / 64], bit: s % 64, constant: base_consts[p][s] })
+                    .collect();
+                let (levels, root) = build_tree(fixed_leaves(rows, &a_cols, &mut spare), pp.ka, rows, &mut spare);
+                base_trees.push(levels);
+                abar.push(root);
+            }
+        }
+        crate::slab::trace("intmul base trees built", span, format_args!(""));
+
         // 3. Frobenius step.
         let span = crate::slab::Span::now();
         let gamma = tx.draw_challenges(self.kb);
@@ -2372,7 +2408,7 @@ impl Coprocessor for IntMulCo {
             self.cols.iter().zip(&q).zip(&eq_gamma).fold(BinExt::ZERO, |acc, ((col, &q), &e)| acc ^ (e * frobenius(q, col.twist)));
         let twist_mask = tx.send(LABEL_TWIST_MASK, &[q_gamma])[0];
         let bw_all: Vec<&[Vec<u64>]> = (0..kk).map(b_of).collect();
-        let (twist, r2, abar_r2) = self.prove_twist(&bw_all, &eq_r1, &eq_gamma, &abar, tx);
+        let (twist, r2, abar_r2) = self.prove_twist(&bw_all, &eq_r1, &eq_gamma, &abar, &mut spare, tx);
         drop(eq_r1);
         for (tree, root) in base_trees.iter_mut().zip(abar) {
             tree.push(root);
