@@ -1,6 +1,6 @@
 name = "activities"
 version = "0.1.0"
-defaultTargets = ["ActivityAudit"]
+defaultTargets = ["ActivityAudit", "activity", "lease-decision"]
 
 [[require]]
 name = "dsig"
@@ -26,3 +26,8 @@ roots = ["Core", "Native", "Lease", "Delivery", "Handoff", "Safety", "Projection
 [[lean_exe]]
 name = "lease-decision"
 root = "LeaseDecision"
+
+# The activity compiler: emits dreggference-lease's program/generated.rs, its report and paths.
+[[lean_exe]]
+name = "activity"
+root = "Main"

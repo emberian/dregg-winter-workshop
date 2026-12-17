@@ -3,7 +3,7 @@ import PanZk.Zkvm.SemVmRegionsEmit
 /-!
 Generate the test fixture from the panzk/lean directory with
 
-    lake env lean --run ../crates/panzk-zkvm/tests/sem_payment/PaymentBook.lean
+    lake exe payment-book-emit
 
 A single fixed recipient in a single vault. Every successful transfer pays a
 unit fee. The fee counter doubles as a private sequence number. The initial
