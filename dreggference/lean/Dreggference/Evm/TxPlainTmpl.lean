@@ -733,7 +733,7 @@ def tmplStmt {pubIo : List (BitVec 64)} {w : Nat → BitVec 64} (hsat : plainTmp
         (fun h => ok.nonceMax (by rw [hN, h]; rfl)) (by rw [← hP, ← hF]; exact ok.prio)
         (by rw [← hB, ← hF]; exact ok.base)
         (by rw [show U256.max.toNat = 2 ^ 256 - 1 by decide, ← hG, ← hF]; have := ok.over; omega)
-        hn (by rw [← hF]; exact hb) hc, rfl, by rw [price, hP, hF, hB], rfl, rfl⟩)
+        hn (by rw [← hF]; exact hb) (.inl hc), rfl, by rw [price, hP, hF, hB], rfl, rfl⟩)
     hval hB hN hG hs ht hcb hBL hZ hNz hG0
 
 /-- **An accepted plain-transfer instance is the block's statement of a legacy transfer.** As
@@ -770,7 +770,7 @@ def tmplStmt_legacy {pubIo : List (BitVec 64)} {w : Nat → BitVec 64} (hsat : p
         (fun m hm => by have := maxGas_ge block.fork (callFork_ne hfork) m hm; have := ok.gasCap; omega)
         (fun h => ok.nonceMax (by rw [hN, h]; rfl)) hbg
         (by rw [show U256.max.toNat = 2 ^ 256 - 1 by decide, ← hG, ← hF]; have := ok.over; omega)
-        hn (by rw [← hF]; exact hb) hc, rfl, ?_, rfl, rfl⟩
+        hn (by rw [← hF]; exact hb) (.inl hc), rfl, ?_, rfl, rfl⟩
       show gasPrice = price pubIo
       rw [price, hP, hF, hB]; omega)
     hval hB hN hG hs ht hcb hBL hZ hNz hG0

@@ -8,11 +8,9 @@ import Dreggference.Evm.TxEnvelope
 from comparisons of a transaction's words with the block's and the sender's account's. This
 module gives the same for the two other call types a block holds: access-list transactions
 (EIP-2930) and blob transactions (EIP-4844), on every fork without state gas. Each is
-`admit_core` (admission is its checks in Jaune's order, each passing) at the type's checks.
-
-Both take the sender's code either empty or, on a fork that admits delegated senders (EIP-7702),
-a delegation designator (`sender_ok`), which is what Jaune's `checkTransactionSenderCodeFor`
-accepts.
+`TxEnvelope.admit_core` (admission is its checks in Jaune's order, each passing) at the type's
+checks. Both take the sender's code either empty or, on a fork that admits delegated senders
+(EIP-7702), a delegation designator (`TxEnvelope.sender_ok`).
 
 Who discharges the hypotheses of `admit_eip2930` and `admit_eip4844`: `hrec` is the signature
 circuit (`TxSig`); the block's gas and blob gas used are the chained words
@@ -21,97 +19,8 @@ circuit (`TxSig`); the block's gas and blob gas used are the chained words
 
 namespace Dreggference.Evm.TxAdmit
 open Jaune
+open Dreggference.Evm.TxEnvelope (admit_core validate_ok limits_ok sender_ok)
 set_option autoImplicit false
-
-/-- **Admission is its checks.** On a fork without state gas, `Transaction.admit` succeeds with the
-admitted words the checks compute when each check passes. -/
-theorem admit_core {block : BlockContext} {state : State} {bout : BlockOutput} {tx : Jaune.Transaction}
-    {index : Nat} {s : Address} {ig fl p mg mc bg : Nat} {bh : List Hash32}
-    (hsg : block.rules.stateGas = none)
-    (hval : validateTransaction block.rules tx 0 = .ok (ig, fl))
-    (hlim : checkTransactionGasLimits block
-      {bout with transactionsTrie := bout.transactionsTrie.insert (Rlp.Item.bytes index.toBytes).toBytes tx}
-      tx = .ok bg)
-    (hcid : checkTransactionChainId block tx = .ok ())
-    (hrec : recoverSender block.chainId tx = .ok s)
-    (hfee : checkTransactionGasFee block tx = .ok (p, mg))
-    (hblob : checkTransactionBlobData block tx mg = .ok (mc, bh))
-    (hrecv : checkTransactionReceiver tx = .ok ())
-    (hauth : checkTransactionAuthorizationList tx = .ok ())
-    (hsender : checkTransactionSenderAccountFor block.rules (state.get s) tx mc = .ok ()) :
-    Transaction.admit block state bout tx index =
-      .ok ⟨{bout with
-              transactionsTrie := bout.transactionsTrie.insert (Rlp.Item.bytes index.toBytes).toBytes tx},
-            s, p, bh, bg, ig, fl⟩ := by
-  unfold Transaction.admit
-  simp only [bind, Except.bind, pure, Except.pure, recoverValidationSender, hsg, Except.mapError, hval]
-  unfold checkTransaction
-  simp only [bind, Except.bind, Except.mapError, hlim, hcid, hrec, hfee, hblob, hrecv, hauth, hsender]
-
-/-- The intrinsic-gas and nonce checks of a call, on a fork without state gas. -/
-theorem validate_ok {rules : ForkRules} {tx : Jaune.Transaction} {t : Address}
-    (hsg : rules.stateGas = none) (hto : tx.type.to? = some t)
-    (hig : (Transaction.intrinsicGas rules tx 0).1 ≤ tx.gasLimit)
-    (hfl : (Transaction.intrinsicGas rules tx 0).2 ≤ tx.gasLimit)
-    (hcap : ∀ m, rules.tx.maxGas = some m → tx.gasLimit ≤ m) (hnmax : tx.nonce ≠ UInt64.max) :
-    validateTransaction rules tx 0 =
-      .ok ((Transaction.intrinsicGas rules tx 0).1, (Transaction.intrinsicGas rules tx 0).2) := by
-  unfold validateTransaction
-  simp only [hsg]
-  generalize Transaction.intrinsicGas rules tx 0 = q at hig hfl ⊢
-  obtain ⟨ig, fl⟩ := q
-  dsimp only at hig hfl ⊢
-  rw [ite_eq_right_of_eq_false _ _ (eq_false (by omega))]
-  have hinit : checkInitcodeLimit rules tx.type.to? tx.data.length = .ok () := by
-    unfold checkInitcodeLimit checkInitcodeSize
-    split
-    · rw [hto]; rfl
-    · rfl
-  split
-  · rw [ite_eq_right_of_eq_false _ _ (eq_false hnmax), hinit]; rfl
-  · rename_i m hm
-    have hgc : checkTransactionGasCap rules.tx tx.gasLimit = .ok () := by
-      unfold checkTransactionGasCap checkTransactionGasLimit
-      rw [hm]
-      dsimp only
-      rw [ite_eq_right_of_eq_false _ _ (eq_false (by have := hcap m hm; omega))]
-    rw [hinit]
-    simp only [bind, Except.bind, hgc]
-    rw [ite_eq_right_of_eq_false _ _ (eq_false hnmax)]
-
-/-- The block's gas and blob gas allowances, on a fork without state gas. -/
-theorem limits_ok {block : BlockContext} {bout : BlockOutput} {tx : Jaune.Transaction}
-    (hsg : block.rules.stateGas = none) (hblock : tx.gasLimit ≤ block.gasLimit - bout.blockGasUsed)
-    (hblobGas : getTotalBlobGas tx ≤ block.rules.blob.max - bout.blobGasUsed) :
-    checkTransactionGasLimits block bout tx = .ok (getTotalBlobGas tx) := by
-  unfold checkTransactionGasLimits
-  simp only [hsg]
-  rw [ite_eq_right_of_eq_false _ _ (eq_false (by omega)), ite_eq_right_of_eq_false _ _ (eq_false (by omega))]
-
-/-- **The sender's checks**: its nonce is the transaction's, its balance covers `mc` and the value,
-and its code is empty or, where the fork admits delegated senders, a delegation designator. -/
-theorem sender_ok {rules : ForkRules} {acct : Account} {tx : Jaune.Transaction} {mc : Nat}
-    (hnonce : acct.nonce = tx.nonce) (hbal : mc + tx.value ≤ acct.balance.toNat)
-    (hcode : acct.code.size = 0 ∨ (rules.delegationEnabled = true ∧ isValidDelegation acct.code)) :
-    checkTransactionSenderAccountFor rules acct tx mc = .ok () := by
-  unfold checkTransactionSenderAccountFor checkTransactionSenderAccount
-  rw [ite_eq_right_of_eq_false _ _ (eq_false (by rw [hnonce]; exact UInt64.lt_irrefl _)),
-    ite_eq_right_of_eq_false _ _ (eq_false (by rw [hnonce]; exact UInt64.lt_irrefl _)),
-    ite_eq_right_of_eq_false _ _ (eq_false (by omega))]
-  have hsc : checkTransactionSenderCode acct = .ok () := by
-    unfold checkTransactionSenderCode
-    rw [ite_eq_right_of_eq_false _ _ (eq_false ?_)]
-    rcases hcode with h | ⟨_, h⟩
-    · exact fun hn => hn (.inl (by simp [ByteArray.isEmpty, h]))
-    · exact fun hn => hn (.inr h)
-  simp only [bind, Except.bind, hsc, checkTransactionSenderCodeFor]
-  by_cases hdel : rules.delegationEnabled = true
-  · simp only [hdel, ite_true]
-  · rcases hcode with h | ⟨h, _⟩
-    · simp [hdel, ByteArray.isEmpty, h]
-    · exact absurd h hdel
-
-#assert_std_axioms admit_core validate_ok limits_ok sender_ok
 
 /-- **Admission of an access-list call (EIP-2930), from checks on words.** On a fork without state
 gas, an EIP-2930 transaction to `t` at the gas price `gasPrice`, whose sender `recoverSender`
