@@ -424,4 +424,40 @@ theorem advance_spec (hR : HaltOk R) (hE : ∀ e, R (.error e)) (hfn : fns[0]? =
 
 end Round
 
+/-! ## Packets in memory -/
+
+/-- Packet word `k` in memory at `pos0 + 32 k`. -/
+def InMem (pos0 K : Nat) (W : Nat → F) (G : Nat → UInt8) : Prop :=
+  ∀ k, k < K → val G (pos0 + 32 * k) = rep (W k)
+
+/-- `eMload` loads a packet held in memory. -/
+theorem mload_ok (hR : HaltOk R) (pos0 K : Nat) (W : Nat → F) :
+    LoadOk EvmDsl.eMload 32 pos0 K W (InMem pos0 K W) fns ctx rank hidden R w := by
+  intro sl hsl G st k hI hk hv
+  refine hq hR (P3ExitRoundsLoop.ld_ind ctx.calldata G sl (by rcases hsl with rfl | rfl <;> decide) st)
+    fun t ht => ⟨G, ?_, fun _ _ => rfl⟩
+  rw [hv, hI k hk] at ht; exact ht
+
+/-- A packet above the round's slots survives the round's stores. -/
+theorem mem_stays (pos0 K : Nat) (W : Nat → F) (h : 0x580 ≤ pos0) : Stays (InMem pos0 K W) :=
+  fun G G' hI hk k hk' => by
+    rw [val_congr fun r r1 r2 => hk r (by omega) ⟨by unfold Scr; omega, by omega, by omega⟩]
+    exact hI k hk'
+
+/-- **A mask round**: `advance 32 eMload` over a packet held in memory above the slots. -/
+theorem mask_round (hR : HaltOk R) (hE : ∀ e, R (.error e)) (hfn : fns[0]? = some P3Wide.productFn)
+    (hrank : 0 < rank) {pos0 K : Nat} {W : Nat → F} (hK : 2 ≤ K) (hp : 0x580 ≤ pos0)
+    (hb : pos0 + 32 * K < 2 ^ 64) {G0 : Nat → UInt8} (hW : InMem pos0 K W G0) {s tt : F}
+    (vpos : val G0 0x420 = pos0) (vbytes : val G0 0x440 = 32 * K)
+    (vsig : val G0 0x480 = rep s) (vt : val G0 0x460 = rep tt) :
+    EvmHoare fns ctx rank hidden (Line w G0 [])
+      (fun st => ∃ G, Line w G [] st ∧ val G 0x480 = rep ((expand ⟨W 0, ws W K 1⟩ s).eval tt) ∧
+        val G 0x420 = pos0 + 32 * K ∧ ∀ q, 96 ≤ q → AdvOut q → G q = G0 q) R
+      (P3AirCommon.advance 32 EvmDsl.eMload) :=
+  advance_spec hR hE hfn hrank (mload_ok hR pos0 K W) (mem_stays pos0 K W hp) hK (by decide) hb hW
+    vpos vbytes vsig vt
+
+#assert_std_axioms mload_ok mem_stays mask_round
+
+
 end Dreggference.Evm.P3AirAdvance
