@@ -79,15 +79,18 @@ def digestBase (b : Nat) : Nat := outerOut b + 8 * 32
 /-- Words `b .. b + bankWords - 1`. -/
 def bankWords : Nat := 840
 
-/-- Outer message byte `32 + q` is byte `q mod 2` (little-endian) of coordinate `q / 2`. -/
-def rawLinkRows (acc : Fin 1024 → Nat) (b : Nat) : List SlabAndRow :=
+/-- Message byte `32 + q` of the chain whose message word `j` is `mw j` is byte `q mod 2`
+(little-endian) of coordinate `q / 2`: the message is 32 bytes, then `serialize` of the vector the
+accumulator words hold (`rawLink_msg`). The bank hash's outer message is one; the Join program of
+the bank fold opens a parent's vector with another (`PanZk.Solana.FoldJoin`). -/
+def rawLinkRows (acc : Fin 1024 → Nat) (mw : Nat → Nat) : List SlabAndRow :=
   (List.range 2048).map fun q =>
-    linkByteRow (outerMsg b ((32 + q) / 4)) ((32 + q) % 4)
+    linkByteRow (mw ((32 + q) / 4)) ((32 + q) % 4)
       (acc ⟨q / 2 % 1024, Nat.mod_lt _ (by decide)⟩) (3 - q % 2)
 
 def bankRows (acc : Fin 1024 → Nat) (b : Nat) : List SlabAndRow :=
   hashRows (ivWord b) (innerMsg b) 72 2 ++ hashRows (ivWord b) (outerMsg b) 2080 33 ++
-    rawLinkRows acc b
+    rawLinkRows acc (outerMsg b)
 
 /-- The 35 SHA-256 compressions. -/
 def bankInsts (b : Nat) : List (List Nat × List Nat) :=
@@ -112,36 +115,24 @@ theorem beByte_low (x : BitVec 64) :
   simp only [beByte, u_toNat]
   constructor <;> congr 1 <;> omega
 
-/-- **The bank hash.** On every trace satisfying the rows and the compression instances, the
-output words are SHA-256 of the inner digest and the serialized lattice vector the accumulator
-words hold. The instances are discharged by `bankCircuit`'s add-rotate-xor block. -/
-theorem bankRows_sound (acc : Fin 1024 → Nat) (b : Nat) (w : Nat → BitVec 64)
-    (h : ∀ r ∈ bankRows acc b, r.Sat w) (hs : ∀ x ∈ bankInsts b, ShaSat w x) :
-    digestBytes (digestOf b w) = sha256 (sha256 (innerOf w b) ++ serialize (rawOf w acc)) := by
-  have h1 : ∀ r ∈ hashRows (ivWord b) (innerMsg b) 72 (1 + 1), r.Sat w := fun r hr =>
-    h r (List.mem_append_left _ (List.mem_append_left _ hr))
-  have h2 : ∀ r ∈ hashRows (ivWord b) (outerMsg b) 2080 (32 + 1), r.Sat w := fun r hr =>
-    h r (List.mem_append_left _ (List.mem_append_right _ hr))
-  have h4 : ∀ r ∈ rawLinkRows acc b, r.Sat w := fun r hr => h r (List.mem_append_right _ hr)
-  have inner := hash_sound w (ivWord b) (innerMsg b) (innerOut b) 72 1 (by decide) h1
-    (fun x hx => hs x (List.mem_append_left _ hx))
-  have outer := hash_sound w (ivWord b) (outerMsg b) (outerOut b) 2080 32 (by decide) h2
-    (fun x hx => hs x (List.mem_append_right _ hx))
-  rw [digestOf, ← outer, innerOf, inner]
-  refine congrArg sha256 ?_
+/-- **The raw link.** The 2080 message bytes of a 33-block chain whose words carry
+`rawLinkRows acc mw` are its first 32 bytes, then `serialize` of the vector `acc` holds. -/
+theorem rawLink_msg (acc : Fin 1024 → Nat) (mw : Nat → Nat) (w : Nat → BitVec 64)
+    (h : ∀ r ∈ rawLinkRows acc mw, r.Sat w) :
+    (msgBytes mw (32 + 1) w).take 2080 = (msgBytes mw (32 + 1) w).take 32 ++ serialize (rawOf w acc) := by
   apply list_ext_getD
-  · rw [List.length_take, length_msgBytes, List.length_append, length_digestBytes, serialize_length]
+  · rw [List.length_take, length_msgBytes, List.length_append, List.length_take, length_msgBytes,
+      serialize_length]
     decide
   · intro p hp
     rw [List.length_take, length_msgBytes] at hp
     rw [getD_take _ _ _ (by omega), msgBytes_getD _ _ _ _ (by omega)]
     by_cases lo : p < 32
-    · rw [PanZk.Zkvm.Sha256XorAnd.getD_append_left (by rw [length_digestBytes]; exact lo),
-        digestBytes_getD _ _ lo]
-      simp [outVec, vget, outerMsg, show p / 4 < 8 by omega]
-    · rw [PanZk.Zkvm.Sha256XorAnd.getD_append_right (by rw [length_digestBytes]; omega),
-        length_digestBytes]
-      have row := h4 _ (List.mem_map.2 ⟨p - 32, List.mem_range.2 (by omega), rfl⟩)
+    · rw [PanZk.Zkvm.Sha256XorAnd.getD_append_left (by rw [List.length_take, length_msgBytes]; omega),
+        getD_take _ _ _ lo, msgBytes_getD _ _ _ _ (by omega)]
+    · rw [PanZk.Zkvm.Sha256XorAnd.getD_append_right (by rw [List.length_take, length_msgBytes]; omega),
+        List.length_take, length_msgBytes, show min 32 (64 * (32 + 1)) = 32 from rfl]
+      have row := h _ (List.mem_map.2 ⟨p - 32, List.mem_range.2 (by omega), rfl⟩)
       have e := linkByteRow_sound (Nat.mod_lt _ (by decide)) (by omega) row
       rw [show 32 + (p - 32) = p by omega] at e
       rw [e]
@@ -152,6 +143,31 @@ theorem bankRows_sound (acc : Fin 1024 → Nat) (b : Nat) (w : Nat → BitVec 64
       by_cases ev : (p - 32) % 2 = 0
       · simp only [ev, ↓reduceIte, Nat.sub_zero, (beByte_low _).1]
       · simp only [ev, ↓reduceIte, show 3 - (p - 32) % 2 = 2 by omega, (beByte_low _).2]
+
+/-- **The bank hash.** On every trace satisfying the rows and the compression instances, the
+output words are SHA-256 of the inner digest and the serialized lattice vector the accumulator
+words hold. The instances are discharged by `bankCircuit`'s add-rotate-xor block. -/
+theorem bankRows_sound (acc : Fin 1024 → Nat) (b : Nat) (w : Nat → BitVec 64)
+    (h : ∀ r ∈ bankRows acc b, r.Sat w) (hs : ∀ x ∈ bankInsts b, ShaSat w x) :
+    digestBytes (digestOf b w) = sha256 (sha256 (innerOf w b) ++ serialize (rawOf w acc)) := by
+  have h1 : ∀ r ∈ hashRows (ivWord b) (innerMsg b) 72 (1 + 1), r.Sat w := fun r hr =>
+    h r (List.mem_append_left _ (List.mem_append_left _ hr))
+  have h2 : ∀ r ∈ hashRows (ivWord b) (outerMsg b) 2080 (32 + 1), r.Sat w := fun r hr =>
+    h r (List.mem_append_left _ (List.mem_append_right _ hr))
+  have h4 : ∀ r ∈ rawLinkRows acc (outerMsg b), r.Sat w := fun r hr => h r (List.mem_append_right _ hr)
+  have inner := hash_sound w (ivWord b) (innerMsg b) (innerOut b) 72 1 (by decide) h1
+    (fun x hx => hs x (List.mem_append_left _ hx))
+  have outer := hash_sound w (ivWord b) (outerMsg b) (outerOut b) 2080 32 (by decide) h2
+    (fun x hx => hs x (List.mem_append_right _ hx))
+  rw [digestOf, ← outer, rawLink_msg acc (outerMsg b) w h4, innerOf, inner]
+  refine congrArg sha256 (congrArg (· ++ serialize (rawOf w acc)) ?_)
+  apply list_ext_getD
+  · rw [List.length_take, length_msgBytes, length_digestBytes]
+    decide
+  · intro p hp
+    rw [List.length_take, length_msgBytes] at hp
+    rw [getD_take _ _ _ (by omega), msgBytes_getD _ _ _ _ (by omega), digestBytes_getD _ _ (by omega)]
+    simp [outVec, vget, outerMsg, show p / 4 < 8 by omega]
 
 /-- With the inner message words holding the parent hash, the signature count and the last
 blockhash, the output is Agave's bank hash of the accumulator's lattice vector. -/

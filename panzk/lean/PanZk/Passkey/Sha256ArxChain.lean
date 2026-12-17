@@ -13,6 +13,11 @@ of a hash reads the inner digest's output words directly.
 `hashRows hv mw L n` pins the initial hash value at `hv` and the padding of an `L`-byte message
 in the `n` blocks. `hash_sound`: on a trace satisfying them and the instances, the last outputs
 are `sha256` of the first `L` message bytes.
+
+A word circuit has no add-rotate-xor block, so it discharges its instances with rows:
+`instRows x n` is one `Sha256Slab.compressRows` region at fresh words `n .. n + 935` reading the
+instance's input words and naming its output words (`instRows_sound`), and `instsRows` one region
+per instance (`instsRows_sound`).
 -/
 
 namespace PanZk.Passkey.Sha256ArxChain
@@ -133,5 +138,103 @@ theorem length_msgBytes (mw : Nat → Nat) (n : Nat) (w : Nat → BitVec 64) :
 theorem msgBytes_getD (mw : Nat → Nat) (n : Nat) (w : Nat → BitVec 64) (p : Nat) (hp : p < 64 * n) :
     (msgBytes mw n w).getD p 0 = beByte (u (w (mw (p / 4)))) (p % 4) := by
   rw [msgBytes, stream_getD _ _ p (by omega)]
+
+/-! ## Instances discharged by rows -/
+
+open PanZk.Passkey.Sha256Slab (compressRows compressRows_sound sIdx wIdx oIdx) in
+/-- The rows computing the instance `x` (24 input words, 8 output words): a compression at fresh
+words `n .. n + 935` whose chaining value and block are the instance's input words, and rows naming
+its output words. -/
+def instRows (x : List Nat × List Nat) (n : Nat) : List SlabAndRow :=
+  compressRows n ++
+    (List.range 8).map (fun i => SlabAndRow.eqLin (wd (sIdx n 0 i)) (wd (x.1.getD i 0))) ++
+    (List.range 16).map (fun j => SlabAndRow.eqLin (wd (wIdx n j)) (wd (x.1.getD (8 + j) 0))) ++
+    (List.range 8).map fun i => SlabAndRow.eqLin (wd (x.2.getD i 0)) (wd (oIdx n i))
+
+theorem low_eq (w : Nat → BitVec 64) (i : Nat) : low 32 w i = (u (w i)).toBitVec := rfl
+
+open PanZk.Passkey.Sha256Slab (compressRows compressRows_sound sIdx wIdx oIdx) in
+/-- **Rows discharge an instance.** -/
+theorem instRows_sound (x : List Nat × List Nat) (n : Nat) (w : Nat → BitVec 64) (h1 : x.1.length = 24)
+    (h2 : x.2.length = 8) (h : ∀ r ∈ instRows x n, r.Sat w) : ShaSat w x := by
+  have row : ∀ r ∈ (List.range 8).map (fun i => SlabAndRow.eqLin (wd (sIdx n 0 i)) (wd (x.1.getD i 0))) ++
+      (List.range 16).map (fun j => SlabAndRow.eqLin (wd (wIdx n j)) (wd (x.1.getD (8 + j) 0))) ++
+      (List.range 8).map (fun i => SlabAndRow.eqLin (wd (x.2.getD i 0)) (wd (oIdx n i))), r.Sat w :=
+    fun r hr => h r (by
+      unfold instRows
+      simp only [List.mem_append] at hr ⊢
+      rcases hr with (hr | hr) | hr
+      · exact .inl (.inl (.inr hr))
+      · exact .inl (.inr hr)
+      · exact .inr hr)
+  have eq : ∀ {a b : Nat}, SlabAndRow.eqLin (wd a) (wd b) ∈
+      (List.range 8).map (fun i => SlabAndRow.eqLin (wd (sIdx n 0 i)) (wd (x.1.getD i 0))) ++
+      (List.range 16).map (fun j => SlabAndRow.eqLin (wd (wIdx n j)) (wd (x.1.getD (8 + j) 0))) ++
+      (List.range 8).map (fun i => SlabAndRow.eqLin (wd (x.2.getD i 0)) (wd (oIdx n i))) → w a = w b :=
+    fun hr => by
+      have e := (eqLin_sat_iff w _ _).1 (row _ hr)
+      rwa [eval_word, eval_word] at e
+  let H : Vector UInt32 8 := Vector.ofFn fun i => u (w (x.1.getD i.val 0))
+  let M : Vector UInt32 16 := Vector.ofFn fun j => u (w (x.1.getD (8 + j.val) 0))
+  have out := compressRows_sound n w H M (fun r hr => h r (by
+      unfold instRows; simp only [List.mem_append]; exact .inl (.inl (.inl hr))))
+    (fun i hi => by
+      rw [eq (List.mem_append_left _ (List.mem_append_left _
+        (List.mem_map.2 ⟨i, List.mem_range.2 hi, rfl⟩)))]
+      simp [H])
+    (fun j hj => by
+      rw [eq (List.mem_append_left _ (List.mem_append_right _
+        (List.mem_map.2 ⟨j, List.mem_range.2 hj, rfl⟩)))]
+      simp [M])
+  have hin : x.1.map (low 32 w) = H.toList.map UInt32.toBitVec ++ M.toList.map UInt32.toBitVec := by
+    apply List.ext_getElem (by simp [h1])
+    intro k k1 k2
+    have hk : k < 24 := by simpa [h1] using k1
+    have xk : x.1[k]'(by omega) = x.1.getD k 0 := by
+      rw [List.getD_eq_getElem?_getD, List.getElem?_eq_getElem (by omega), Option.getD_some]
+    rw [List.getElem_map, low_eq, xk]
+    by_cases k8 : k < 8
+    · rw [List.getElem_append_left (by simpa using k8), List.getElem_map, Vector.getElem_toList]
+      simp [H]
+    · rw [List.getElem_append_right (by simp; omega), List.getElem_map, Vector.getElem_toList]
+      simp only [List.length_map, Vector.length_toList, M, Vector.getElem_ofFn]
+      rw [show 8 + (k - 8) = k by omega]
+  unfold ShaSat
+  rw [hin, Dsig.Curves.Sha256Arx.prog_eval]
+  apply List.ext_getElem (by simp [h2])
+  intro i i1 i2
+  have hi : i < 8 := by simpa [h2] using i1
+  have xi : x.2[i]'(by omega) = x.2.getD i 0 := by
+    rw [List.getD_eq_getElem?_getD, List.getElem?_eq_getElem (by omega), Option.getD_some]
+  rw [List.getElem_map, List.getElem_map, low_eq, xi, Vector.getElem_toList,
+    eq (List.mem_append_right _ (List.mem_map.2 ⟨i, List.mem_range.2 hi, rfl⟩)), out i hi]
+
+/-- One compression region per instance, from `n`. -/
+def instsRows : List (List Nat × List Nat) → Nat → List SlabAndRow
+  | [], _ => []
+  | x :: xs, n => instRows x n ++ instsRows xs (n + 936)
+
+/-- **Rows discharge instances.** -/
+theorem instsRows_sound (w : Nat → BitVec 64) :
+    ∀ (xs : List (List Nat × List Nat)) (n : Nat), (∀ x ∈ xs, x.1.length = 24 ∧ x.2.length = 8) →
+      (∀ r ∈ instsRows xs n, r.Sat w) → ∀ x ∈ xs, ShaSat w x
+  | [], _, _, _ => fun _ hx => nomatch hx
+  | x :: xs, n, hs, h => by
+    intro y hy
+    rcases List.mem_cons.1 hy with rfl | hy
+    · exact instRows_sound y n w (hs y List.mem_cons_self).1 (hs y List.mem_cons_self).2
+        fun r hr => h r (List.mem_append_left _ hr)
+    · exact instsRows_sound w xs (n + 936) (fun z hz => hs z (List.mem_cons_of_mem _ hz))
+        (fun r hr => h r (List.mem_append_right _ hr)) y hy
+
+/-- Every instance of a chain reads 24 words and writes 8. -/
+theorem chainInsts_shape : ∀ (n : Nat) (hv mw : Nat → Nat) (ob : Nat),
+    ∀ x ∈ chainInsts hv mw ob n, x.1.length = 24 ∧ x.2.length = 8
+  | 0, _, _, _ => fun _ hx => nomatch hx
+  | n + 1, hv, mw, ob => by
+    intro x hx
+    rcases List.mem_cons.1 hx with rfl | hx
+    · simp [inst]
+    · exact chainInsts_shape n _ _ _ x hx
 
 end PanZk.Passkey.Sha256ArxChain
