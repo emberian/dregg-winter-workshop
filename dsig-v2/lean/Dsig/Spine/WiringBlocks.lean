@@ -12,7 +12,8 @@ are not sent: `W` vanishes on them.
   the sum of the block sums.
 * `wiring_blocks_sound`: if the constraints fail at `r` (`mle (defects m cs) r ≠ 0`), any
   partial sums that pass the total check include a false one, at a block `i`, and that block's
-  sum-check accepts on at most `2 v_i · |S|^(v_i - 1)` of its challenge tuples.
+  sum-check ends at the block's `W~_i(ρ) m~_i(ρ)` on at most `2 v_i · |S|^(v_i - 1)` of its
+  challenge tuples (the honest round polynomials of `Dsig.Spine.HonestRounds`).
 * `wiring_block_claim_sound`: the per-block statement alone: a false partial sum is caught by its
   block's sum-check whatever the other blocks claim. This is what catches a delta shifted between
   two blocks (`falsifier_shifted_delta`), which the total check cannot see.
@@ -116,24 +117,25 @@ def blockSum [LawfulCommRing R] (m : Nat → R) (cs : List (Constraint R)) (r : 
     (off v : Nat → Nat) (i : Nat) : R :=
   sumTo (fun y => mul (wiringWeight cs r (off i + y)) (m (off i + y))) (2 ^ v i)
 
-/-- **A false partial sum is caught by its block's sum-check**, whatever the other blocks claim. -/
+/-- The table `f` read from `off_i`: `y ↦ f(off_i + y)`, the block's own table of `v_i` variables. -/
+def blockTab (f : Nat → R) (off : Nat → Nat) (i : Nat) : Nat → R := fun y => f (off i + y)
+
+/-- **A false partial sum is caught by its block's sum-check**, whatever the other blocks claim:
+the block's `v_i`-round degree-2 sum-check run from `s` against any prover strategy `P` ends at
+`W~_i(ρ) m~_i(ρ)` (the extensions of the block's weight and table, `blockTab`) on at most
+`2 v_i · |S|^(v_i - 1)` of the `ρ ∈ S^{v_i}` (`HonestRounds.honest_sumcheck_sound`). -/
 theorem wiring_block_claim_sound (S : List R) (hS : S.Nodup) (m : Nat → R)
     (cs : List (Constraint R)) (r : List R) (off v : Nat → Nat) (i : Nat) (s : R)
-    (hfalse : s ≠ blockSum m cs r off v i)
-    (Tsum : List R → R) (G : List R → UniPoly R) (hinit : Tsum [] = blockSum m cs r off v i)
-    (hG : ∀ pref x, pref.length < v i → (G pref).eval x = Tsum (pref ++ [x]))
-    (hdeg : ∀ pref, pref.length < v i → (G pref).coeffs.length ≤ 3)
-    (hsum : ∀ pref, pref.length < v i → Tsum pref = add (Tsum (pref ++ [zero])) (Tsum (pref ++ [one])))
-    (P : List R → UniPoly R) :
-    ((tuples S (v i)).filter (fun ρ => decide (scRun P (fun _ => 2) [] s ρ = some (Tsum ρ)))).length
-        * S.length ≤ (2 * v i) * S.length ^ v i := by
-  have h := sumcheck_sound S hS (v i) (fun _ => 2) Tsum G hG hdeg hsum P s (hinit ▸ hfalse)
-  rw [degSum_const _ 2 (v i) 0 (fun _ _ => rfl), Nat.mul_comm (v i) 2] at h
-  exact h
+    (hfalse : s ≠ blockSum m cs r off v i) (P : List R → UniPoly R) :
+    ((tuples S (v i)).filter (fun ρ => decide (scRun P (fun _ => 2) [] s ρ
+        = some (mul (mle (blockTab (wiringWeight cs r) off i) ρ) (mle (blockTab m off i) ρ))))).length
+        * S.length ≤ (2 * v i) * S.length ^ v i :=
+  HonestRounds.honest_sumcheck_sound S hS (v i) _ _ P s hfalse
 
 /-- **Soundness of block-split wiring.** If the constraints fail at `r`, partial sums `s_i` that
 pass the verifier's total check `Σ_i s_i = target(r)` include a false one, and that block's
-sum-check accepts on at most `2 v_i · |S|^(v_i - 1)` of its challenge tuples. -/
+sum-check, against any prover strategy, ends at `W~_i(ρ) m~_i(ρ)` on at most
+`2 v_i · |S|^(v_i - 1)` of its challenge tuples. -/
 theorem wiring_blocks_sound (S : List R) (hS : S.Nodup) (m : Nat → R) (cs : List (Constraint R))
     (r : List R) (k nb : Nat) (off v : Nat → Nat) (s : Nat → R)
     (hlen : cs.length ≤ 2 ^ r.length) (hb : ∀ c ∈ cs, c.InBounds (2 ^ k))
@@ -145,15 +147,10 @@ theorem wiring_blocks_sound (S : List R) (hS : S.Nodup) (m : Nat → R) (cs : Li
       ∃ i, i < nb ∧ off i ≤ x ∧ x < off i + 2 ^ v i)
     (htotal : sumTo s nb = wiringTarget cs r) :
     ∃ i, i < nb ∧ s i ≠ blockSum m cs r off v i ∧
-      ∀ (Tsum : List R → R) (G : List R → UniPoly R), Tsum [] = blockSum m cs r off v i →
-        (∀ pref x, pref.length < v i → (G pref).eval x = Tsum (pref ++ [x])) →
-        (∀ pref, pref.length < v i → (G pref).coeffs.length ≤ 3) →
-        (∀ pref, pref.length < v i →
-          Tsum pref = add (Tsum (pref ++ [zero])) (Tsum (pref ++ [one]))) →
-        ∀ P : List R → UniPoly R,
-          ((tuples S (v i)).filter
-              (fun ρ => decide (scRun P (fun _ => 2) [] (s i) ρ = some (Tsum ρ)))).length * S.length
-            ≤ (2 * v i) * S.length ^ v i := by
+      ∀ P : List R → UniPoly R,
+        ((tuples S (v i)).filter (fun ρ => decide (scRun P (fun _ => 2) [] (s i) ρ
+            = some (mul (mle (blockTab (wiringWeight cs r) off i) ρ) (mle (blockTab m off i) ρ))))).length
+            * S.length ≤ (2 * v i) * S.length ^ v i := by
   have hex : ∃ i, i < nb ∧ s i ≠ blockSum m cs r off v i := by
     apply Classical.byContradiction
     intro hno
@@ -166,22 +163,17 @@ theorem wiring_blocks_sound (S : List R) (hS : S.Nodup) (m : Nat → R) (cs : Li
     show sub (sumTo (fun i => blockSum m cs r off v i) nb) _ = zero
     rw [← sumTo_congr nb hall, htotal, sub_self]
   obtain ⟨i, hi, hne⟩ := hex
-  exact ⟨i, hi, hne, fun Tsum G hinit hG hdeg hsum P =>
-    wiring_block_claim_sound S hS m cs r off v i (s i) hne Tsum G hinit hG hdeg hsum P⟩
+  exact ⟨i, hi, hne, fun P => wiring_block_claim_sound S hS m cs r off v i (s i) hne P⟩
 
 /-- **The whole-table sum-check is the one-block instance**: block `[0, 2^k)`, partial sum
 `target(r)`. This rederives `wiring_sumcheck_sound` from `wiring_blocks_sound`. -/
 theorem wiring_sumcheck_sound_one_block (S : List R) (hS : S.Nodup) (m : Nat → R)
     (cs : List (Constraint R)) (r : List R) (k : Nat) (hlen : cs.length ≤ 2 ^ r.length)
     (hb : ∀ c ∈ cs, c.InBounds (2 ^ k)) (hnonzero : mle (defects m cs) r ≠ zero)
-    (Tsum : List R → R) (G : List R → UniPoly R)
-    (hinit : Tsum [] = sumTo (fun x => mul (wiringWeight cs r x) (m x)) (2 ^ k))
-    (hG : ∀ pref x, pref.length < k → (G pref).eval x = Tsum (pref ++ [x]))
-    (hdeg : ∀ pref, pref.length < k → (G pref).coeffs.length ≤ 3)
-    (hsum : ∀ pref, pref.length < k → Tsum pref = add (Tsum (pref ++ [zero])) (Tsum (pref ++ [one])))
     (P : List R → UniPoly R) :
     ((tuples S k).filter
-        (fun ρ => decide (scRun P (fun _ => 2) [] (wiringTarget cs r) ρ = some (Tsum ρ)))).length * S.length
+        (fun ρ => decide (scRun P (fun _ => 2) [] (wiringTarget cs r) ρ
+          = some (mul (mle (wiringWeight cs r) ρ) (mle m ρ))))).length * S.length
       ≤ (2 * k) * S.length ^ k := by
   obtain ⟨i, hi, _, hsound⟩ := wiring_blocks_sound S hS m cs r k 1 (fun _ => 0) (fun _ => k)
     (fun _ => wiringTarget cs r) hlen hb hnonzero (fun _ _ => by omega)
@@ -189,8 +181,10 @@ theorem wiring_sumcheck_sound_one_block (S : List R) (hS : S.Nodup) (m : Nat →
     (by show add zero (wiringTarget cs r) = wiringTarget cs r; rw [zero_add])
   have hi0 : i = 0 := by omega
   subst hi0
-  exact hsound Tsum G (by rw [hinit]; exact sumTo_congr _ (fun y _ => by rw [Nat.zero_add])) hG hdeg
-    hsum P
+  have h := hsound P
+  have htab : ∀ f : Nat → R, blockTab f (fun _ => 0) 0 = f := fun f => by
+    funext y; simp [blockTab]
+  rwa [htab, htab] at h
 
 end Blocks
 
