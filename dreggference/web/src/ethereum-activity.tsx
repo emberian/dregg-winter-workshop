@@ -11,7 +11,7 @@ type Tx = {
 type Snapshot = {
   chain_id: number; first: number; head: number; safe: number | null; observed: number;
   contracts: Record<"vault" | "verifier" | "escrow", string>;
-  transactions: Tx[];
+  partial: boolean; transactions: Tx[];
 };
 
 const endpoint = "/v1/eth/activity";
@@ -48,7 +48,7 @@ function validate(d: Snapshot) {
       d.contracts.verifier !== contracts.verifier || d.contracts.escrow !== contracts.escrow ||
       !timestamp(d.observed) || !integer(d.first) || !integer(d.head) || d.first > d.head ||
       (d.safe !== null && (!integer(d.safe) || d.safe > d.head)) ||
-      !Array.isArray(d.transactions) || d.transactions.length > 100)
+      typeof d.partial !== "boolean" || !Array.isArray(d.transactions) || d.transactions.length > 100)
     throw Error("Wrong Sepolia snapshot");
   const seen = new Set<string>();
   let previous = d.head;
@@ -191,6 +191,7 @@ function Activity(props: { id: string }) {
     <p role="status" class="ea-status">
       <Show when={error()}>{feed() ? "Refresh failed. Showing the previous snapshot." :
         "Sepolia activity is unavailable. Refresh to try again."}</Show>
+      <Show when={!error() && feed()?.partial}>Some receipts are still being checked. Refresh shortly for more calls.</Show>
     </p>
     <Show when={feed()}>{d => <>
       <div class="ac-metrics">
@@ -220,7 +221,8 @@ function Activity(props: { id: string }) {
           </div>
           <div class="ac-row ac-caption"><span>Operation</span><span>Transaction</span><span>Block</span><span>Status</span></div>
           <div class="ac-rows ea-rows">
-            <For each={rows()} fallback={<p>{query() || scope() !== "All" || operation() ? "No match in these blocks." : "No calls in these blocks."}</p>}>
+            <For each={rows()} fallback={<p>{d().partial ? "No matching calls in the partial snapshot." :
+              query() || scope() !== "All" || operation() ? "No match in these blocks." : "No calls in these blocks."}</p>}>
               {t => <a class="ac-row" href={route(t)} onClick={e => choose(e, t)}
                 aria-current={selected() === t ? "true" : undefined}>
                 <strong>{t.name}<Show when={publicValue(t)}>{value =>

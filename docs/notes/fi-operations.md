@@ -74,15 +74,23 @@ service on workhorse. Caddy forwards only WebSocket upgrades on
 `/eth/bonsai/control` and `/eth/bonsai/compute` to port 47925. The public
 `/v1/eth/inference/offer` comes from that operator.
 
-For Activity, put `eth_activity.py` and both public deployment manifests
-above under `/opt/dreggfi-demo/sepolia` on workhorse. Install the two
-`dreggfi-eth-activity` units from [ops](../../dreggference/web/ops), run
+For Activity, run `cargo build --release --locked -p dreggference-lease --bin eth-activity`
+from the repository root.
+Install `target/release/eth-activity` and both public deployment manifests
+under `/opt/dreggfi-demo/sepolia` on workhorse. Create a dedicated system
+user with `useradd --system --no-create-home --shell /usr/sbin/nologin dreggfi-eth-activity`.
+The static account lets the gateway traverse the state directory and read
+`feed.json` (0644). Only the writer can read its `feed.ignored` cache (0600).
+Install both `dreggfi-eth-activity` units from [ops](../../dreggference/web/ops), run
 `systemctl daemon-reload` and enable the timer. The job reads a fixed RPC,
 checks the deployment blocks, reconciles a rolling 4,000-block window
 and atomically replaces its local snapshot. The gateway reads only that
 file at `/v1/eth/activity` and stops serving it after 180 seconds. The
-latest 100 successful direct calls are for browsing. Wallet recovery reads
-its own complete history through the connected provider.
+feed shows up to 100 successful direct calls for browsing. Each refresh
+fetches at most 24 uncached receipts. While more calls await a check,
+the feed marks the snapshot as `partial` and retains cached calls still on
+the same branch. Wallet recovery reads its own complete history through
+the connected provider.
 
 ## Checks before funding
 
