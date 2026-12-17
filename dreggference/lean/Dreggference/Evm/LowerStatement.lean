@@ -94,6 +94,39 @@ theorem mkLoads_get {pub : List WWord} : ∀ {ks vs : Nat} {ls : List Expr} {k :
     · obtain ⟨j, hj, hk, hv⟩ := mkLoads_get h
       exact ⟨j + 1, hj, by rw [hk]; congr 1; omega, by rw [hv]; congr 1; omega⟩
 
+theorem mkLoads_of_get {pub : List WWord} : ∀ {ks vs : Nat} {ls : List Expr} {j : Nat} {k : Expr},
+    ls[j]? = some k → (k, chunk pub (ks + j), chunk pub (vs + j)) ∈ mkLoads pub ks vs ls
+  | _, _, [], _, _, h => by cases h
+  | ks, vs, x :: ls, 0, k, h => by
+    simp only [List.getElem?_cons_zero, Option.some.injEq] at h
+    subst h
+    simp [mkLoads]
+  | ks, vs, x :: ls, j + 1, k, h => by
+    simp only [List.getElem?_cons_succ] at h
+    have := mkLoads_of_get (pub := pub) (ks := ks + 1) (vs := vs + 1) h
+    simp only [mkLoads, List.mem_cons]
+    right
+    rw [show ks + (j + 1) = ks + 1 + j by omega, show vs + (j + 1) = vs + 1 + j by omega]
+    exact this
+
+theorem natLE_lt : ∀ xs : List (BitVec 64), natLE xs < 2 ^ (64 * xs.length)
+  | [] => by simp [natLE]
+  | x :: xs => by
+    have ih := natLE_lt xs
+    have hx : x.toNat < 18446744073709551616 := x.isLt
+    show x.toNat + 2 ^ 64 * natLE xs < 2 ^ (64 * (xs.length + 1))
+    rw [Nat.mul_add, Nat.mul_one, Nat.pow_add]
+    generalize 2 ^ (64 * xs.length) = A at ih ⊢
+    rw [show (2 : Nat) ^ 64 = 18446744073709551616 from rfl]
+    omega
+
+/-- A public 256-bit word is below `2 ^ 256`. -/
+theorem pubNat_lt (vs : List (BitVec 64)) (i : Nat) : pubNat vs i < 2 ^ 256 := by
+  unfold pubNat
+  have h := natLE_lt ((vs.drop (4 * i)).take 4)
+  have hl : 64 * ((vs.drop (4 * i)).take 4).length ≤ 256 := by simp; omega
+  exact Nat.lt_of_lt_of_le h (Nat.pow_le_pow_right (by decide) hl)
+
 /-- Writes given by published words: pairs of (key, value) at consecutive public words. -/
 def pubWrites (vs : List (BitVec 64)) (off : Nat) : Nat → List (U256 × U256)
   | 0 => []
@@ -128,6 +161,35 @@ theorem flatMap_pair_length : ∀ ws : List (Expr × Expr),
       List.length_nil]
     omega
 
+/-- From a path circuit's conclusion on words `pub`: for an environment whose atoms and entry
+storage are those words, the tree runs as its path does, and the path's conclusion holds (its
+published keys are the keys read, its published outputs the writes and returned words). -/
+theorem path_run_concl {t : Tree} {ds : List Bool} {cs : List (Expr × Bool)} {t' : Tree}
+    (hw : t.walk ds = some (cs, t')) (P : PathSpec) (hcs : P.conds = cs)
+    {w : Nat → BitVec 64} (pub : List WWord) (hlen : pub.length = P.size)
+    (hP : ∀ env, PathHyp w env P pub → PathConcl w env P pub) (env : Env)
+    (hatoms : ∀ j e, P.plan.base[j]? = some e → pubNat (pub.map (·.val w)) j = (e.eval env).toNat)
+    (hreads : ∀ j, j < P.nl → (env.store (Nat.toU256 (pubNat (pub.map (·.val w)) (P.nb + j)))).toNat =
+      pubNat (pub.map (·.val w)) (P.nb + P.nl + j)) :
+    (∀ e0, t.run env e0 = t'.run env e0) ∧ PathConcl w env P pub := by
+  have hsize : P.size = 4 * (P.plan.base.length + 2 * P.plan.loads.length + P.outs.length) := rfl
+  have hch : ∀ i, linsVal w (chunk pub i) = pubNat (pub.map (·.val w)) i := linsVal_chunk w pub
+  have hyp : PathHyp w env P pub := by
+    refine ⟨fun e' c hm => ?_, fun k kc vc hm => ?_⟩
+    · obtain ⟨j, hj, rfl⟩ := mkIns_get hm
+      have hjl : j < P.plan.base.length := (List.getElem?_eq_some_iff.mp hj).1
+      refine ⟨chunk_length _ _ (by rw [hlen, hsize]; omega), ?_⟩
+      rw [hch, Nat.zero_add]
+      exact hatoms j e' hj
+    · obtain ⟨j, hj, rfl, rfl⟩ := mkLoads_get hm
+      have hjl : j < P.plan.loads.length := (List.getElem?_eq_some_iff.mp hj).1
+      rw [hch, hch]
+      exact hreads j hjl
+  have hc := hP env hyp
+  have hrun : ∀ e0, t.run env e0 = t'.run env e0 :=
+    walk_run env t ds cs t' hw (hcs ▸ hc.conds)
+  exact ⟨hrun, hc⟩
+
 /-- **What a path circuit's conclusion says about the run.** The words `pub` of a path circuit
 (`lowerPath`, or the same body inside a larger circuit), with values `vs`: if for every
 environment agreeing with them the path's conclusion holds (`hP`, which `lowerPath_body_sound`
@@ -148,22 +210,8 @@ theorem path_statement_of {t : Tree} {ds : List Bool} {cs : List (Expr × Bool)}
     t.run env e = .halted ∨ ∃ e', t.run env e = o.res ((d.bytes env).take n) e' ∧
       storeOf env.ctx e' = applyPairs (pubWrites (pub.map (·.val w)) (P.nb + 2 * P.nl) t'.writes.length)
         env.store := by
-  have hsize : P.size = 4 * (P.plan.base.length + 2 * P.plan.loads.length + P.outs.length) := rfl
+  obtain ⟨hrun, hc⟩ := path_run_concl hw P hcs pub hlen hP env hatoms hreads
   have hch : ∀ i, linsVal w (chunk pub i) = pubNat (pub.map (·.val w)) i := linsVal_chunk w pub
-  have hyp : PathHyp w env P pub := by
-    refine ⟨fun e' c hm => ?_, fun k kc vc hm => ?_⟩
-    · obtain ⟨j, hj, rfl⟩ := mkIns_get hm
-      have hjl : j < P.plan.base.length := (List.getElem?_eq_some_iff.mp hj).1
-      refine ⟨chunk_length _ _ (by rw [hlen, hsize]; omega), ?_⟩
-      rw [hch, Nat.zero_add]
-      exact hatoms j e' hj
-    · obtain ⟨j, hj, rfl, rfl⟩ := mkLoads_get hm
-      have hjl : j < P.plan.loads.length := (List.getElem?_eq_some_iff.mp hj).1
-      rw [hch, hch]
-      exact hreads j hjl
-  have hc := hP env hyp
-  have hrun : ∀ e0, t.run env e0 = t'.run env e0 :=
-    walk_run env t ds cs t' hw (hcs ▸ hc.conds)
   rw [hrun]
   rcases run_linear env t' hleaf e with h | ⟨e', h, hs⟩
   · exact Or.inl h
@@ -201,6 +249,6 @@ theorem path_statement {t : Tree} {ds : List Bool} {cs : List (Expr × Bool)} {t
   subst hvals
   exact path_statement_of hw P hcs rd houts hleaf pub.words pub.len_eq hP env hatoms hreads e hst
 
-#assert_std_axioms path_statement_of path_statement
+#assert_std_axioms path_run_concl path_statement_of path_statement
 
 end Dreggference.Evm.Sym

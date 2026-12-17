@@ -226,23 +226,6 @@ theorem seg_val (w : Nat → BitVec 64) (ws : List WWord) (i : Nat) :
     (seg ws (4 * i) 4).map (·.val w) = ((ws.map (·.val w)).drop (4 * i)).take 4 := by
   simp [seg, List.map_take, List.map_drop]
 
-theorem natLE_lt : ∀ xs : List (BitVec 64), natLE xs < 2 ^ (64 * xs.length)
-  | [] => by simp [natLE]
-  | x :: xs => by
-    have ih := natLE_lt xs
-    have hx : x.toNat < 18446744073709551616 := x.isLt
-    show x.toNat + 2 ^ 64 * natLE xs < 2 ^ (64 * (xs.length + 1))
-    rw [Nat.mul_add, Nat.mul_one, Nat.pow_add]
-    generalize 2 ^ (64 * xs.length) = A at ih ⊢
-    rw [show (2 : Nat) ^ 64 = 18446744073709551616 from rfl]
-    omega
-
-theorem pubNat_lt (vs : List (BitVec 64)) (i : Nat) : pubNat vs i < 2 ^ 256 := by
-  unfold pubNat
-  have h := natLE_lt ((vs.drop (4 * i)).take 4)
-  have hl : 64 * ((vs.drop (4 * i)).take 4).length ≤ 256 := by simp; omega
-  exact Nat.lt_of_lt_of_le h (Nat.pow_le_pow_right (by decide) hl)
-
 /-! ## The transaction circuit
 
 Each storage write is `TrieKey.updateBodyK` at the key the witness holds, which the circuit

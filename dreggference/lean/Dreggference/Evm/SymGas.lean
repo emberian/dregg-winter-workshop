@@ -390,4 +390,126 @@ theorem run_linear_metered (env : Env) (hp : Priced env.ctx.block.rules) (hst : 
 
 #assert_std_axioms run_linear_metered
 
+
+/-! ## The spine of a path, and the pattern of a token transfer -/
+
+/-- One gas-relevant node of a branch-free tree. -/
+inductive Step where
+  | charge (n : Nat)
+  | sload (key : Expr)
+  | sstore (key val : Expr)
+  | log
+  deriving DecidableEq
+
+/-- The gas-relevant nodes of a branch-free tree, in order. -/
+def Tree.spine : Tree → List Step
+  | .charge n k => .charge n :: k.spine
+  | .sload key k => .sload key :: k.spine
+  | .sstore key v k => .sstore key v :: k.spine
+  | .log _ _ k => .log :: k.spine
+  | _ => []
+
+/-- `Tree.meter` on a spine. -/
+def meterSpine (rules : ForkRules) (orig : U256 → U256) (env : Env) : List Step → Gauge → Option Gauge
+  | [], g => some g
+  | .charge n :: r, g => if n ≤ g.gas then meterSpine rules orig env r { g with gas := g.gas - n } else none
+  | .sload key :: r, g => (g.sload (key.eval env)).bind (meterSpine rules orig env r)
+  | .sstore key v :: r, g =>
+    (g.sstore rules orig (key.eval env) (v.eval env)).bind (meterSpine rules orig env r)
+  | .log :: r, g => meterSpine rules orig env r g
+
+theorem meter_spine (rules : ForkRules) (orig : U256 → U256) (env : Env) :
+    ∀ (t : Tree), t.leaf.isSome = true → ∀ g, t.meter rules orig env g = meterSpine rules orig env t.spine g
+  | .charge n k, h, g => by
+    simp only [Tree.meter, Tree.spine, meterSpine, meter_spine rules orig env k h]
+  | .sload key k, h, g => by
+    simp only [Tree.meter, Tree.spine, meterSpine]
+    congr 1; funext g'; exact meter_spine rules orig env k h g'
+  | .sstore key v k, h, g => by
+    simp only [Tree.meter, Tree.spine, meterSpine]
+    congr 1; funext g'; exact meter_spine rules orig env k h g'
+  | .log _ _ k, h, g => by
+    simp only [Tree.meter, Tree.spine, meterSpine, meter_spine rules orig env k h]
+  | .ret _ _, _, _ => rfl
+  | .revert _ _, _, _ => rfl
+  | .stop, _, _ => rfl
+  | .branch _ _ _, h, _ => by cases h
+  | .invalid, h, _ => by cases h
+
+theorem ms_charge (rules : ForkRules) (orig : U256 → U256) (env : Env) (n : Nat) (r : List Step) (g : Gauge)
+    (h : n ≤ g.gas) :
+    meterSpine rules orig env (.charge n :: r) g = meterSpine rules orig env r { g with gas := g.gas - n } := by
+  simp only [meterSpine, h, ite_true]
+
+theorem ms_sload (rules : ForkRules) (orig : U256 → U256) (env : Env) (key : Expr) (r : List Step) (g : Gauge)
+    (k : U256) (hk : key.eval env = k) (p : Nat) (hp : (if g.warm k then 100 else 2100) = p) (h : p ≤ g.gas) :
+    meterSpine rules orig env (.sload key :: r) g =
+      meterSpine rules orig env r { g with gas := g.gas - p, warm := fun x => decide (x = k) || g.warm x } := by
+  subst hp
+  have h' : (if g.warm k then Gas.warmStorageReadCost else Gas.coldSloadCost) ≤ g.gas := h
+  simp only [meterSpine, Gauge.sload, hk, h', ite_true, Option.bind]
+  rfl
+
+/-- An `SSTORE` that changes a warm, nonzero, so far unchanged slot to another nonzero value,
+under net metering with the stipend sentry: 2,900 gas, no refund. -/
+theorem ms_sstore_reset {rules : ForkRules} (hpr : Priced rules) (hnet : rules.sstore.netMetering = true)
+    (hsen : rules.sstore.stipendSentry = true) (orig : U256 → U256) (env : Env) (key val : Expr)
+    (r : List Step) (g : Gauge) (k v : U256) (hk : key.eval env = k) (hv : val.eval env = v)
+    (hw : g.warm k = true) (ho : orig k = g.cur k) (hc : g.cur k ≠ 0) (hn : v ≠ g.cur k) (hv0 : v ≠ 0)
+    (h : 2900 ≤ g.gas) :
+    meterSpine rules orig env (.sstore key val :: r) g =
+      meterSpine rules orig env r ⟨g.gas - 2900, fun x => decide (x = k) || g.warm x,
+        fun x => if x = k then v else g.cur x, g.refund⟩ := by
+  have hcost : (SstoreRow.ofRules rules).gasCost false v (orig k) (g.cur k) = 2900 := by
+    simp [SstoreRow.ofRules, hpr.stateGas, hpr.access, sstoreRegimeGasCost, hnet, ho, hc, Ne.symm hn,
+      Gas.sstoreResetGas, Gas.coldSloadCost]
+  have hsentry : (SstoreRow.ofRules rules).sentry false = 2301 := by
+    simp [SstoreRow.ofRules, hpr.stateGas, hsen, Gas.callStipend]
+  have href : (SstoreRow.ofRules rules).refundCounter v (orig k) (g.cur k) g.refund = g.refund := by
+    simp [SstoreRow.ofRules, hpr.stateGas, hpr.access, hnet, sstoreNewRefundCounter, ho, hc, Ne.symm hn, hv0]
+  simp only [meterSpine, Gauge.sstore, hk, hv, hw, Bool.not_true, hcost, hsentry, href]
+  rw [if_neg (by omega), if_pos h]
+  rfl
+
+/-- **The gas of a token transfer's path.** A path that charges, reads the sender's slot twice,
+writes it, reads the recipient's slot, writes it, logs and charges again, between two distinct
+keys whose slots are nonzero, unchanged since the transaction started, and written to other
+nonzero values: with at least the gas the charges, the two priced reads, the warm re-read and
+the two resets need, the meter ends with exactly that much less gas and the same refund. -/
+theorem meter_transfer_pattern {rules : ForkRules} (hpr : Priced rules)
+    (hnet : rules.sstore.netMetering = true) (hsen : rules.sstore.stipendSentry = true)
+    (orig : U256 → U256) (env : Env) (K1 K2 K3 V3 K4 K5 V5 : Expr) (c1 c2 c3 c4 c5 c6 : Nat) (g : Gauge)
+    (kA kB vA vB : U256) (h1 : K1.eval env = kA) (h2 : K2.eval env = kA) (h3 : K3.eval env = kA)
+    (hv3 : V3.eval env = vA) (h4 : K4.eval env = kB) (h5 : K5.eval env = kB) (hv5 : V5.eval env = vB)
+    (hne : kB ≠ kA) (hoA : orig kA = g.cur kA) (hoB : orig kB = g.cur kB)
+    (hcA : g.cur kA ≠ 0) (hcB : g.cur kB ≠ 0) (hnA : vA ≠ g.cur kA) (hnB : vB ≠ g.cur kB)
+    (hvA : vA ≠ 0) (hvB : vB ≠ 0) (pA pB : Nat)
+    (hpA : (if g.warm kA then 100 else 2100) = pA) (hpB : (if g.warm kB then 100 else 2100) = pB)
+    (hgas : c1 + pA + c2 + 100 + c3 + 2900 + c4 + pB + c5 + 2900 + c6 ≤ g.gas) :
+    ∃ g', meterSpine rules orig env [.charge c1, .sload K1, .charge c2, .sload K2, .charge c3,
+        .sstore K3 V3, .charge c4, .sload K4, .charge c5, .sstore K5 V5, .log, .charge c6] g = some g' ∧
+      g'.gas = g.gas - (c1 + pA + c2 + 100 + c3 + 2900 + c4 + pB + c5 + 2900 + c6) ∧
+      g'.refund = g.refund := by
+  rw [ms_charge _ _ _ _ _ _ (by omega),
+    ms_sload _ _ _ K1 _ _ kA h1 pA (by exact hpA) (by show pA ≤ g.gas - c1; omega),
+    ms_charge _ _ _ _ _ _ (by show c2 ≤ g.gas - c1 - pA; omega),
+    ms_sload _ _ _ K2 _ _ kA h2 100 (by simp) (by show 100 ≤ g.gas - c1 - pA - c2; omega),
+    ms_charge _ _ _ _ _ _ (by show c3 ≤ g.gas - c1 - pA - c2 - 100; omega),
+    ms_sstore_reset hpr hnet hsen _ _ K3 V3 _ _ kA vA h3 hv3 (by simp) (by exact hoA) (by exact hcA)
+      (by exact hnA) hvA
+      (by show 2900 ≤ g.gas - c1 - pA - c2 - 100 - c3; omega),
+    ms_charge _ _ _ _ _ _ (by show c4 ≤ g.gas - c1 - pA - c2 - 100 - c3 - 2900; omega),
+    ms_sload _ _ _ K4 _ _ kB h4 pB (by simp [hne, hpB]) (by show pB ≤ g.gas - c1 - pA - c2 - 100 - c3 - 2900 - c4; omega),
+    ms_charge _ _ _ _ _ _ (by show c5 ≤ g.gas - c1 - pA - c2 - 100 - c3 - 2900 - c4 - pB; omega),
+    ms_sstore_reset hpr hnet hsen _ _ K5 V5 _ _ kB vB h5 hv5 (by simp) (by simp [hne, hoB])
+      (by simp [hne, hcB]) (by simp [hne, hnB]) hvB
+      (by show 2900 ≤ g.gas - c1 - pA - c2 - 100 - c3 - 2900 - c4 - pB - c5; omega)]
+  simp only [meterSpine]
+  rw [if_pos (by show c6 ≤ g.gas - c1 - pA - c2 - 100 - c3 - 2900 - c4 - pB - c5 - 2900; omega)]
+  refine ⟨_, rfl, ?_, rfl⟩
+  show g.gas - c1 - pA - c2 - 100 - c3 - 2900 - c4 - pB - c5 - 2900 - c6 = _
+  omega
+
+#assert_std_axioms meter_transfer_pattern
+
 end Dreggference.Evm.Sym
