@@ -4,7 +4,7 @@
 
 **Keep one wallet, one receipt inspector and a separate place to experiment.** Give each participant a starting action and a way to reopen the result. Preserve the source of each result on screen. A wallet scan, a local proof check, a daemon response and a historical capture answer different questions.
 
-The [Vite build](../../dreggference/web/vite.config.ts) produces `/`, `/explorer/` and `/explorer/evm/`. [Lab](../../dreggference/web/src/main.ts#L1006) is a lazy overlay on the wallet. The [gateway](../../dreggference/web/ops/gateway.py#L96) expects separate static directories for `/flappy/` and `/map/`, proxies daemon routes, reads a separate inference status feed and returns 410 for inference and PayWord POSTs. Neither the SDK buyer nor the other projects’ studios have an entry in that build.
+The [Vite build](../../dreggference/web/vite.config.ts) produces `/`, `/explorer/` and `/explorer/evm/`. [Lab](../../dreggference/web/src/main.ts#L1006) is a lazy overlay on the wallet. The [gateway](../../dreggference/crates/dreggference-lease/src/bin/gateway.rs) expects separate static directories for `/flappy/` and `/map/`, proxies daemon routes, reads a separate inference status feed and returns 410 for inference and PayWord POSTs. Neither the SDK buyer nor the other projects’ studios have an entry in that build.
 
 ## Keep and connect
 
