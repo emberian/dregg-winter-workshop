@@ -1,5 +1,9 @@
 import Dsig.Tactics.StdAxioms
-import Main
+import Core
+import Native
+import Projection
+import Delivery
+import Resources
 import Safety
 import Recovery
 import Handoff
