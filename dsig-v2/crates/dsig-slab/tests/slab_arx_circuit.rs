@@ -1,4 +1,5 @@
-//! A Lean-emitted `SLAX` circuit (`Dsig.Compiler.SlabArx.sha256OneBlock`, written by `arx-emit`):
+//! A Lean-emitted circuit with an `arx` call (`Dsig.Compiler.SlabArx.sha256OneBlock` as `SLCL`
+//! bytes, written by `arx-emit`):
 //! one SHA-256 compression as an arx block whose inputs are witness words `0 .. 23` and whose
 //! outputs, words `24 .. 31`, are the public words. Lean `sha256OneBlock_sound` says a satisfying
 //! witness has public words equal to `sha256Compress` of its inputs.
@@ -11,7 +12,7 @@ use dsig_slab::slab_circuit::{
 };
 use dsig_slab::{ZkSlabError, ZkSlabProver};
 
-const SLAX: &[u8] = include_bytes!("../descriptors/sha256_one_block.slax");
+const SLCL: &[u8] = include_bytes!("../descriptors/sha256_one_block.slcl");
 
 const IV: [u64; 8] = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];
 const ABC: [u64; 16] = [0x61626380, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x18];
@@ -19,7 +20,7 @@ const ABC: [u64; 16] = [0x61626380, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x
 const DIGEST: [u64; 8] = [0xba7816bf, 0x8f01cfea, 0x414140de, 0x5dae2223, 0xb00361a3, 0x96177a9c, 0xb410ff61, 0xf20015ad];
 
 fn circuit() -> LoadedSlabCircuit {
-    LoadedSlabCircuit::from_slax_bytes(SLAX).expect("sha256_one_block.slax loads")
+    LoadedSlabCircuit::from_slcl_bytes(SLCL).expect("sha256_one_block.slcl loads")
 }
 
 /// The block's inputs, then `fill_arx` writes the compression.
