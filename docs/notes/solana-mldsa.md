@@ -70,15 +70,12 @@ uses the staged fallback.
 
 ## Compare measured routes offline
 
-Run `python3 -B scripts/check-evidence-costs.py --mldsa-receipts 2 --v1`
-from the workspace root for a single key used twice. The [sample
-calculator](../../scripts/check-evidence-costs.py) reports 2,512,232 CU
+For a single key used twice, the measured samples give 2,512,232 CU
 and 8,158 bytes over two first-use packets, or 1,714,406 CU and
-9,050 bytes over five packets with preparation and closure. Set
-`--packet-limit`, `--cu-limit` and `--extra-bytes` per packet. Omitting
-`--v1` excludes both routes. The staged job requires its own estimate.
+9,050 bytes over five packets with preparation and closure, with 4,096-byte
+v1 packets. The staged job requires its own estimate.
 
 The first-use sample left 143,884 CU. That margin describes this key.
-The tool checks each measured transaction, including the two preparation
-packets. It makes no RPC calls and cannot establish feature activation,
+These sums cover each measured transaction, including the two preparation
+packets. They establish no feature activation,
 landing or a worst-case CU limit across keys.

@@ -8,7 +8,7 @@ are sunk even when the intended payment later fails.
 
 ## The opening is most of the bytes
 
-Run `scripts/solana-opening-costs` for an occupancy model and the
+Run the
 [SDK exercise](../../dreggference/crates/dreggference-sdk/tests/pool5_payword102_and_relayer_litesvm.rs)
 for the measured proof census. With q uniform draws into 2^h leaves the
 expected number of unique positions is

@@ -74,7 +74,7 @@ Distinguish a single user's immediate transfer, an amortized batch and a unilate
 
 ## Solana cost companion
 
-The parallel Solana lane reports a local Everyday80 native spend using 54 signed packets and about 37.87M compute units. Its December 15 13:56 UTC quote used Coinbase SOL at $56.30 and RPC minimum fees. The resulting base-fee estimate is $0.0152, persistent state $0.0835, and temporary staging capital $37.91 that is returned when the stage closes. These are separate quantities. The local acceptance test and minimum-fee estimate establish no public-network landing time. Congestion priority, funding and rent capital, irreversible state growth and repeat recovery need their own budget. The full companion is docs/notes/solana-terminal.md, with the offline calculator scripts/solana-terminal-costs.
+The parallel Solana lane reports a local Everyday80 native spend using 54 signed packets and about 37.87M compute units. Its December 15 13:56 UTC quote used Coinbase SOL at $56.30 and RPC minimum fees. The resulting base-fee estimate is $0.0152, persistent state $0.0835, and temporary staging capital $37.91 that is returned when the stage closes. These are separate quantities. The local acceptance test and minimum-fee estimate establish no public-network landing time. Congestion priority, funding and rent capital, irreversible state growth and repeat recovery need their own budget. The full companion is docs/notes/solana-terminal.md.
 
 This comparison makes the host dependence concrete. The same binary proof can be practical on one execution environment while its direct EVM decision is expensive. Ethereum compression should therefore preserve the successful native path where possible and price the extra boundary independently.
 

@@ -1,6 +1,6 @@
 # Where the open replay bytes go
 
-**Historical DRGRPLY1 breakdown.** The [current funded path](funded-inference.md) uses DRGRPLY2, including packed outputs. Its byte shares must be measured separately. Run `python3 -B scripts/check-evidence-costs.py` for the arithmetic of this table.
+**Historical DRGRPLY1 breakdown.** The [current funded path](funded-inference.md) uses DRGRPLY2, including packed outputs. Its byte shares must be measured separately.
 
 The [two-step fixture](../../dreggference/crates/dreggference-node/src/bonsai_engine.rs#L16854)
 uses synthetic [Tiny-Test](../../hfhss/crates/bonsai-model/src/config.rs#L233)

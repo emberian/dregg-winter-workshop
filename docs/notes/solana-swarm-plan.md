@@ -88,23 +88,15 @@ under discussion. Keep each current baseline as a runnable control.
 
 ## First offline experiment
 
-[Run the budget check](../../scripts/solana-swarm-budget) from the root.
-It imports the existing [workshop catalog](verification-costs.md), runs
-its Solana packet counts through the SDK's actual ReadyQueue horizon and
-RiskAccount admissions, and checks them against the closed-form bound.
-No Cargo build or RPC. The scenarios mix standalone, cumulative, historical
+The Solana packet counts of the [workshop catalog](verification-costs.md)
+were run through the SDK's actual ReadyQueue horizon and RiskAccount
+admissions (`pool_tab/row/market.rs`) and checked against the closed-form
+bound. The scenarios mix standalone, cumulative, historical
 and component rows. They are not a workload distribution or a success rate.
 
-```sh
-scripts/solana-swarm-budget
-scripts/solana-swarm-budget 4 500 250000 5000 1
-scripts/solana-swarm-budget 4 500 1000000 5000 0
-scripts/solana-swarm-budget 1 500 1000000 5000 0
-```
-
-Arguments are queue capacity, exclusive deadline in slots from admission,
+The parameters were queue capacity, exclusive deadline in slots from admission,
 fee-only risk in lamports, fee per attempt, extra charged attempts, slots
-per queue turn and landing delay. Defaults are four jobs, 500 slots,
+per queue turn and landing delay: four jobs, 500 slots,
 250,000 lamports, 5,000 per packet, no retries, one slot per turn and
 two slots to land. These are deliberately hypothetical. The stress
 test charges every packet to one operator, assumes no advance and

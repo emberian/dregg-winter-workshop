@@ -71,8 +71,6 @@ retries. Stage balances can be recycled sequentially. Add overlapping
 stages if several users are in flight. Add the actual principal,
 applicable durable reserve and fees to budget cash on hand.
 
-The arithmetic is reproducible offline with
-[`scripts/solana-terminal-costs`](../../scripts/solana-terminal-costs).
 The [wallet estimator](../../scripts/dregg-budget) reads the same measured
 packet counts and largest stage sizes for both profiles, then queries
 testnet balances and rent. Earlier runs are labeled by revision. For a
@@ -83,8 +81,7 @@ reserves rent for `--buffer-bytes` unless `--buffer-scope shared` names
 one account shared across the batch. Fees and permanent records are
 budgeted for all planned runs. Extra retries are outside the estimate.
 
-The [offline calculator](../../scripts/solana-terminal-costs)
-also checks the alternate publication layout below. For new proof
+For new proof
 measurements run `scripts/check-solana-rows` and repeat with
 `--standard128` using the [local prerequisites](solana-rows.md).
 
@@ -94,17 +91,16 @@ measurements run `scripts/check-solana-rows` and repeat with
 * At 13:56:03 UTC the mainnet-beta
   [minimum balance RPC](https://solana.com/docs/rpc/http/getminimumbalanceforrentexemption)
   returned exactly `2575 × (data bytes + 128)` lamports at lengths
-  0, 8, 32, 112, 176, 1,600, 260,829, 261,357 and 271,293. The script
-  stores all nine observations and interpolates other sizes with this
-  rule. Re-query before budgeting. The simulator uses a different rent
+  0, 8, 32, 112, 176, 1,600, 260,829, 261,357 and 271,293. Other sizes
+  follow this rule. Re-query before budgeting. The simulator uses a different rent
   schedule. An earlier 260,829-byte control required 1,325,661,560
   lamports while RPC quoted 671,964,275.
 * Each packet here has one signature. [Solana's fee schedule](https://solana.com/docs/core/fees)
   gives 5,000 lamports per signature. In [v1](https://github.com/solana-foundation/solana-improvement-documents/blob/main/proposals/0385-transaction-v1.md)
   the optional priority fee is an absolute lamport amount per transaction.
   The [SDK config](../../dreggference/crates/dreggference-sdk/src/pool_tab.rs)
-  sets limits and leaves this field absent. Running the script with
-  `--bid 100000` gives $0.29558 for the transfer or $0.89855 for the
+  sets limits and leaves this field absent. A bid of 100,000 lamports
+  per packet gives $0.29558 for the transfer or $0.89855 for the
   full Everyday80 run if packet counts hold. The bid adds eight bytes
   when encoded. A full packet needs repacking and possibly another
   signature. This sensitivity calculation makes no inclusion promise.
@@ -181,7 +177,7 @@ either experimental profile meets a particular security claim.
 
 ## Experiment 1 · Keep every root and spend fewer accounts
 
-I tested a different layout in the offline script. The existing record
+I tested a different layout in an offline model. The existing record
 repeats an eight-byte tag, a 32-byte pool identifier and an eight-byte
 first index. Every account also carries 128 charged bytes. Those fields
 can be shared **without waiting for a second payment**.
@@ -205,10 +201,9 @@ in the existing shared nullifier namespace.
 
 The isolated case costs one byte more. At scale a spend's effective
 charged size falls from 576 bytes to about 409.25, including the markers.
-This is an occupancy result. The script round-trips opaque records,
-tests 65 starting positions with mixed appends, and rejects missing,
-truncated, misnumbered, empty and malformed pages. It does not implement
-an SBF vault or a cryptographic path verifier.
+This is an occupancy result from a model that round-tripped opaque records
+over 65 starting positions with mixed appends. No SBF vault or
+cryptographic path verifier implements this layout.
 
 The implementation test I would require is a spend against a known root
 on the **same page** that is about to grow. Validate the pool, owner,

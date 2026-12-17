@@ -135,8 +135,7 @@ active stage. In the compact run below the 108-packet collection
 needed a limit of at least 545,000 lamports. It charged 540,000 and
 released the remaining 5,000 on confirmation. The 109-packet timeout
 required 550,000 including cleanup. The older 159-packet run needed
-800,000. These are sample budgets. Recheck the arithmetic with
-`python3 -B scripts/check-evidence-costs.py`. A failed close spends its reservation. A retry
+800,000. These are sample budgets. A failed close spends its reservation. A retry
 may need an explicit limit increase. **This bounds modeled signature
 fees only.** Budget separately for temporary stage rent, permanent spend
 markers, other account costs and any changes to the local fee schedule.

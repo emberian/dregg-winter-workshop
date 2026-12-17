@@ -16,8 +16,7 @@ transaction calldata and earlier proof stages are outside the samples.
 At a per-transaction budget of 2²⁴ gas, preserving this execution cost
 would take at least nine transactions even with free framing. This
 arithmetic lower bound assumes arbitrary splits. No such split, authenticated
-continuation or maximum segment cost was demonstrated here. Check the
-bound with `python3 -B scripts/check-evidence-costs.py` from the root.
+continuation or maximum segment cost was demonstrated here.
 
 `QuarterTerminal.check(segment, tree)` takes the first 12,152 bytes of
 `binpcs/jsp2.bin` and the expanded `jsp2-tree.bin` opening. It returns the
