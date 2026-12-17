@@ -9,39 +9,40 @@ thirty-six state words; each turn publishes the thirty-eight words of its
 call, seven header words and four result words. One registration at the
 constant start of thirty-six zero words serves every capability.
 
-`JoinDerive` is the Join relation the registration is for: a state of a
-parent and a state of a child that it vouches for (`Cap.Derived`) leave the
-child vouched. A Join sees the two states and nothing else, so everything it
-compares is a state word: the child's parent, epoch, deriver and grant, the
-parent's name, epoch, holder and grant.
+`join` is the class's Join as the cycle registers it (`Kit.Join`): the Join
+program of `Cap.joinParms`, one argument word and the two states. A Join
+node is an accepted run of it (`Kit.Join.relation_join`): a state of a
+parent and a state of a child that it vouches for (`Cap.vouches`, so
+`Cap.Derived`) leave the child vouched. A Join sees the two states and
+nothing else, so everything it compares is a state word: the child's
+parent, epoch, deriver and grant, the parent's name, epoch, holder and
+grant.
 
-* `run_lineage`: along any history of Steps and such Joins from vacant
-  starts, the state reached is a capability state that satisfies `Sound` of
-  the turns the history published: the turn that made it is among them;
-  when it is entitled it has a lineage in them (`Cap.Lin`); its meter is
-  within its slice; and its slice ends within a word.
+* `run_lineage`: along any history of the registered Step and Join relations
+  from vacant starts, the state reached is a capability state that satisfies
+  `Sound` of the turns the history published: the turn that made it is among
+  them; when it is entitled it has a lineage in them (`Cap.Lin`); its meter
+  is within its slice; and its slice ends within a word.
 * `exercise_origin`: so an accepted exercise on such a state has a lineage
   in the history's turns, and publishes a root and a slice that an origin
   capability admits whose `mint` by that root is one of those turns.
-* `receipt_lineage`: the same of the state an accepted receipt publishes.
+* `receipt_lineage`: the same of the state an accepted receipt publishes,
+  under a tree registration of the two compiled circuits.
 
 A lineage names published calls, one for each link, each with the caller
 the link needs. A receiver that holds the turns of a history checks one
 signature per link; that the caller word of a published call is a verified
 signer is not established here, as for every class.
 
-Open. No Join program is compiled: `JoinDerive` is stated on words and the
-`join` field of `CycleSound.Residual` is where a registration would have to
-show its Join key's relation is this one. That the parent state a Join used
-is the parent's current one is a statement about an ordering of the parent's
-turns, which a receipt of the child does not make (`Cap.revoke_blocks` says
-what follows once it is).
+Open. That the parent state a Join used is the parent's current one is a
+statement about an ordering of the parent's turns, which a receipt of the
+child does not make (`Cap.revoke_blocks` says what follows once it is).
 -/
 
 namespace PanZk.Bushel.Cap
 
 open PanZk.Bushel
-open PanZk.Bushel.Kit (W Name pubs)
+open PanZk.Bushel.Kit (W Name pubs joinStep)
 open PanZk.Zkvm.WordCompile
 open PanZk.Zkvm.CycleSound
 
@@ -72,10 +73,13 @@ def cls : Kit.Class Call St Result Why where
   k_le := by decide
   hdr_le := by decide
 
-/-- The Join of a parent and a child: the parent's state vouches for the
-    child's, and the child continues vouched. -/
-def JoinDerive (l r _x t : List W) : Prop :=
-  ∃ p c : St, l = p.cells ∧ r = c.cells ∧ Derived p c ∧ t = (vouch c).cells
+/-- The capability's Join as the cycle registers it. -/
+def join : Kit.Join cls where
+  parms := joinParms
+  arms := joins
+  run := join_run
+  ok := join_ok
+  ticks := join_ticks
 
 /-- What every state of a history satisfies once open, of the turns `ps` the
     history published: the turn that made it is among them; entitled, it has
@@ -157,27 +161,22 @@ theorem sound_join {pl pr : List (List W)} {p c : St} (invp : Sound pl p) (invc 
 variable {start : List W → Prop}
 
 /-- **Every capability a history can use has a lineage in that history.**
-    Along any history of Steps of the class and Joins of parents with
-    children from vacant starts, the state reached is a capability state
-    that satisfies `Sound` of the turns the history published. -/
+    Along any history of the registered relations, Steps of the compiled
+    class and Joins of the compiled Join program, from vacant starts, the
+    state reached is a capability state that satisfies `Sound` of the turns
+    the history published. -/
 theorem run_lineage (zeros : ∀ s, start s → s = List.replicate 36 0#64) {log : Log}
-    {t : List W} (h : Run cls.Step JoinDerive start log t) :
-    ∃ st : St, t = st.cells ∧ Sound (pubs log) st := by
-  induction h with
-  | leaf hs =>
-    exact ⟨cls.vacant, (zeros _ hs).trans cls.cells_vacant.symm, fun open_ => absurd rfl open_⟩
-  | step _ rel ih =>
-    obtain ⟨st, rfl, inv⟩ := ih
-    obtain ⟨c, st', r, header, -, same, run, rfl, rfl⟩ := rel
-    obtain rfl := St.cells_inj same
-    exact ⟨r.st, rfl, sound_step header inv run⟩
-  | join _ _ rel ihl ihr =>
-    obtain ⟨pa, rfl, invp⟩ := ihl
-    obtain ⟨ch, rfl, invc⟩ := ihr
-    obtain ⟨p, c, ep, ec, d, rfl⟩ := rel
-    obtain rfl := St.cells_inj ep
-    obtain rfl := St.cells_inj ec
-    exact ⟨vouch ch, rfl, sound_join invp invc d⟩
+    {t : List W}
+    (h : Run (Relation cls.circuit cls.ports) (JoinRelation join.circuit join.ports) start log t) :
+    ∃ st : St, t = st.cells ∧ Sound (pubs log) st :=
+  join.tree_inv (fun log st => Sound (pubs log) st)
+    (fun s hs => ⟨cls.vacant, (zeros s hs).trans cls.cells_vacant.symm,
+      fun open_ => absurd rfl open_⟩)
+    (fun _ _ _ _ header _ inv run => sound_step header inv run)
+    (fun _ _ _ _ _ _ invp invc js => by
+      obtain ⟨d, rfl⟩ := joined js
+      exact sound_join invp invc d)
+    h
 
 /-- **What an accepted exercise rests on.** On a state that satisfies
     `Sound` of the turns `ps`, an accepted exercise is by the holder of a
@@ -209,26 +208,31 @@ variable {A ι : Type} {L : Leaf} {H : Compress} {G : Combine} {keys : Keys ι} 
   {e : Experiment A ι} {a : A} {f : Frame} {κ : Kind}
   {count : PanZk.Zkvm.CycleCounter.Counter} {coins : List PanZk.Zkvm.LineFold.E}
 
-/-- **What a receipt of a capability says.** Under a registration of the
-    capability's circuit whose Join relation is `JoinDerive`, at the
-    constant start of thirty-six zero words, outside the failure event: an
-    accepted receipt of size `n` has a history of `n` Steps and Joins whose
-    digest is the receipt's, and the state it publishes is a capability
-    state that satisfies `Sound` of the turns that history published.
+/-- **What a receipt of a capability says.** Under a tree registration of
+    the capability's circuit and its Join circuit, at the constant start of
+    thirty-six zero words, outside the failure event: an accepted receipt of
+    size `n` has a history of `n` Steps and Joins whose digest is the
+    receipt's, and the state it publishes is a capability state that
+    satisfies `Sound` of the turns that history published. So when that
+    state is entitled, by a `mint` or by a Join, it has a lineage in those
+    turns (`Sound`, `Cap.Lin`), and an exercise on it rests on
+    `exercise_origin`.
 
-    Undischarged premises: `Residual` (its `join` field at `JoinDerive`
-    needs a compiled Join program, which does not exist yet), and `zeros`,
-    which `CycleBase.base_constant` proves for a registration at
+    Undischarged premises: `Residual` at the two registered relations (its
+    docstring names who discharges each field; `CycleJoin`'s last example
+    fills `base`, `step`, `join` and `shared` for a tree registration), and
+    `zeros`, which `CycleBase.base_constant` proves for a registration at
     `Start::Constant` of thirty-six zero words. -/
 theorem receipt_lineage
-    (res : Residual (Relation cls.circuit cls.ports) JoinDerive L H G keys play e)
+    (res : Residual (Relation cls.circuit cls.ports) (JoinRelation join.circuit join.ports) L H G
+      keys play e)
     (accepted : Decision keys e a f κ count coins)
-    (clean : ¬ Failure A (Relation cls.circuit cls.ports) JoinDerive L H G keys play κ
-      count coins)
+    (clean : ¬ Failure A (Relation cls.circuit cls.ports) (JoinRelation join.circuit join.ports)
+      L H G keys play κ count coins)
     (zeros : ∀ s, e.start a s → s = List.replicate 36 0#64) :
     ∃ (log : Log) (st : St), log.size = PanZk.Zkvm.CycleCounter.value count ∧
       log.digest L H G = f.digest ∧ f.state = st.cells ∧ Sound (pubs log) st := by
-  obtain ⟨log, n, run, d⟩ := cls.history res accepted clean
+  obtain ⟨log, n, run, d⟩ := join.history res accepted clean
   obtain ⟨st, eq, inv⟩ := run_lineage zeros run
   exact ⟨log, st, n, d, eq, inv⟩
 

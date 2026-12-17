@@ -377,6 +377,64 @@ theorem history (sg : ProgSig) (p : BushelProg) (ok : p.ok sg = true) (hdr k : N
   exact ⟨log, n,
     run.mono (fun _ _ _ r => relation_turn sg p ok hdr k hk hh fuel ticks r) (fun _ _ _ _ j => j), d⟩
 
-#assert_std_axioms sound relation_turn history
+/-! ## Joins
+
+A Join program is a compiled operation over two states: its first `2 * k`
+cells are the left child's state followed by the right child's, and it
+leaves the joined state in the cells that held the right child's. It is
+registered as the cycle's join program (`CycleSound.JoinRelation`), so a
+Join node of a receipt tree is one accepted run of it on its two children's
+states. A program that rejects has no run: two states it does not join have
+no Join node. -/
+
+/-- The cycle ports of a Join program over two states of `k` words: the
+    ports of an operation whose first `2 * k` cells are the state in, except
+    that the state out is the `k` cells that held the right child's state,
+    after the call. -/
+def joinPorts (nargs hdr tmp ncells k : Nat) (fuel : BitVec 64) (out : Nat) : Ports :=
+  { ports nargs hdr tmp ncells (2 * k) fuel out with
+    stateOut := (List.range k).map fun j => out + (nargs + tmp + (k + j)) }
+
+/-- One Join of two states of `k` words, given as the left state followed by
+    the right: some argument words make the program accept on memory holding
+    both and zero result cells; the joined state is cells `k .. 2 * k` it
+    commits, and the Join publishes the argument words, the `hdr` header
+    words and the committed cells after the two states. -/
+def JoinTurn (sg : ProgSig) (p : BushelProg) (hdr k : Nat) (lr x t : List (BitVec 64)) : Prop :=
+  ∃ args header cells : List (BitVec 64), args.length = sg.nargs ∧ header.length = hdr ∧
+    (p.run sg (opEnv args (lr ++ List.replicate (sg.ncells - 2 * k) 0#64))).1 = some cells ∧
+    x = args ++ header ++ cells.drop (2 * k) ∧ t = (cells.drop k).take k
+
+/-- The ports of the Join program `p` over states of `k` words. -/
+def joinClassPorts (sg : ProgSig) (p : BushelProg) (hdr k : Nat) (fuel : BitVec 64) : Ports :=
+  joinPorts sg.nargs hdr (progTmp sg p) sg.ncells k fuel (progCircuit sg p).outputOffset
+
+/-- **The registered Join relation of a compiled program relates only its
+    Joins**, for every two child states, published words and joined state.
+    No assumption is made about how the trace was produced, nor about the
+    lengths of the two child states: the relation sees them concatenated. -/
+theorem relation_join (sg : ProgSig) (p : BushelProg) (ok : p.ok sg = true) (hdr k : Nat)
+    (hk : 2 * k ≤ sg.ncells) (hh : hdr ≤ progTmp sg p) (fuel : BitVec 64)
+    (ticks : ∀ env, 1 + (p.run sg env).2.2 ≤ fuel.toNat)
+    {l r x t : List (BitVec 64)}
+    (h : JoinRelation (progCircuit sg p) (joinClassPorts sg p hdr k fuel) l r x t) :
+    JoinTurn sg p hdr k (l ++ r) x t := by
+  obtain ⟨w, sat, fixed, sin, rfl, rfl⟩ := h
+  obtain ⟨cells, run, len, mem⟩ := sound sg p ok hdr (2 * k) hk hh fuel ticks w sat fixed
+  refine ⟨argsOf sg.nargs w, ((List.range hdr).map fun j => sg.nargs + j).map w, cells,
+    by simp [argsOf], by simp, ?_, ?_, ?_⟩
+  · rw [← sin]
+    exact run
+  · show (List.range sg.nargs ++ _ ++ _).map w = _
+    rw [List.map_append, List.map_append]
+    congr 1
+    rw [List.map_map, map_range_segment cells _ (2 * k) (sg.ncells - 2 * k) (by omega)
+      (fun j hj => by exact mem (2 * k + j) (by omega)),
+      List.take_of_length_le (by rw [List.length_drop]; omega)]
+  · show (List.map _ (List.range k)).map w = _
+    rw [List.map_map, map_range_segment cells _ k k (by omega)
+      (fun j hj => by exact mem (k + j) (by omega))]
+
+#assert_std_axioms sound relation_turn history relation_join
 
 end PanZk.Bushel.Cell

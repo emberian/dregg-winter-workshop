@@ -135,10 +135,12 @@ pub fn tab_steps(copies: usize) -> Result<StepProgram, WordIvcError> {
 /// compares the `tab_step.wprog` beside it with `tabStepWprg`.
 pub const TAB_STEP_PORTS: &[u8] = include_bytes!("../../artifacts/tab_step.ports");
 
-/// Decode the `WPRT` v1 bytes of `PanZk.Zkvm.CycleTab.encodePorts`: magic,
-/// version, the numbers of state, published and fixed words, the state-in,
-/// state-out and published indices, then each fixed word as an index and a
-/// little-endian `u64` value. Every word is a little-endian `u32`.
+/// Decode the `WPRT` v2 bytes of `PanZk.Zkvm.CycleTab.encodePorts`: magic,
+/// version, the numbers of state-in, state-out, published and fixed words,
+/// the state-in, state-out and published indices, then each fixed word as an
+/// index and a little-endian `u64` value. Every word is a little-endian
+/// `u32`. A Step program has as many state-out words as state-in; a Join
+/// program has half as many (`PanZk.Bushel.Cell.joinPorts`).
 pub fn ports_from_lean(bytes: &[u8]) -> Result<Ports, StepError> {
     if bytes.len() % 4 != 0 {
         return Err(StepError::Codec);
@@ -147,15 +149,16 @@ pub fn ports_from_lean(bytes: &[u8]) -> Result<Ports, StepError> {
         .chunks_exact(4)
         .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]));
     let mut next = || words.next().ok_or(StepError::Codec);
-    if next()? != u32::from_le_bytes(*b"WPRT") || next()? != 1 {
+    if next()? != u32::from_le_bytes(*b"WPRT") || next()? != 2 {
         return Err(StepError::Codec);
     }
-    let (state, public, fixed) = (next()? as usize, next()? as usize, next()? as usize);
+    let (state_in, state_out, public, fixed) =
+        (next()? as usize, next()? as usize, next()? as usize, next()? as usize);
     let mut list = |n: usize| -> Result<Vec<usize>, StepError> {
         (0..n).map(|_| next().map(|w| w as usize)).collect()
     };
-    let state_in = list(state)?;
-    let state_out = list(state)?;
+    let state_in = list(state_in)?;
+    let state_out = list(state_out)?;
     let public = list(public)?;
     let fixed = (0..fixed)
         .map(|_| -> Result<(usize, u64), StepError> {

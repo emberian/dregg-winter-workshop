@@ -223,6 +223,180 @@ theorem run_inv {start : List W → Prop} (P : Log → S → Prop)
 
 end Class
 
+/-! ## Joins of a class -/
+
+/-- The Joins of a class as the cycle registers them (`Cycle::register_tree`):
+    a table of kinds on the class's states and the program that computes it
+    (`joinProg`). The Join program has one argument word, the kind, and
+    `2 * k` cells: the left child's state then the right child's. It writes
+    the joined state over the right child's, and publishes its one word. -/
+structure Join {C S R Y : Type} (cl : Class C S R Y) where
+  parms : List JArm
+  arms : List (W × JoinArm S)
+  run : ∀ (tag : W) (l r : S),
+    ((joinProg parms).run ⟨1, 2 * cl.k, 8192#64⟩ (opEnv [tag] (cl.cells l ++ cl.cells r))).1 =
+      (joinStep arms tag l r).map fun t => cl.cells l ++ cl.cells t
+  ok : (joinProg parms).ok ⟨1, 2 * cl.k, 8192#64⟩ = true
+  ticks : (joinProg parms).maxTicks ≤ 3
+
+namespace Join
+
+variable {C S R Y : Type} {cl : Class C S R Y} (j : Join cl)
+
+/-- One argument word and `2 * k` cells. -/
+def sg (_ : Join cl) : ProgSig := ⟨1, 2 * cl.k, 8192#64⟩
+
+/-- The Join program padded to the small bucket: the form that is compiled. -/
+def padded : BushelProg := padProg .small (joinProg j.parms)
+
+/-- The compiled circuit of the class's Joins. -/
+def circuit : WordCircuit := progCircuit j.sg j.padded
+
+/-- The ports the cycle registers for it: state in, the two children's
+    states; state out, the cells of the right child's after the call. -/
+def ports : Ports := Cell.joinClassPorts j.sg j.padded 0 cl.k 4#64
+
+/-- One Join as a node records it: the two children's states together are a
+    left and a right state of the class that the kind `tag` joins; the node
+    publishes `tag` and continues with the state that kind leaves. -/
+def Rel (l r x t : List W) : Prop :=
+  ∃ (tag : W) (a b c : S), l ++ r = cl.cells a ++ cl.cells b ∧ joinStep j.arms tag a b = some c ∧
+    x = [tag] ∧ t = cl.cells c
+
+theorem padded_run (e : List W) :
+    j.padded.run j.sg e =
+      (((joinProg j.parms).run j.sg e).1, ((joinProg j.parms).run j.sg e).2.1, 3) :=
+  BushelProg.padTo_run j.sg (joinProg j.parms) 3 e j.ticks
+
+theorem padded_ok : j.padded.ok j.sg = true := padProg_ok _ _ _ j.ok
+
+theorem padded_ticks (e : List W) : 1 + (j.padded.run j.sg e).2.2 ≤ (4#64 : BitVec 64).toNat := by
+  rw [j.padded_run]
+  show 1 + 3 ≤ 4
+  decide
+
+/-- A list of `2 * k` words is its first `k` followed by its last `k`. -/
+private theorem list_halves (m : List W) (k : Nat) (h : m.length = 2 * k) :
+    m = ((List.range k).map fun i => m.getD i 0) ++ (List.range k).map fun i => m.getD (k + i) 0 := by
+  apply List.ext_getElem?
+  intro i
+  by_cases hi : i < k
+  · rw [List.getElem?_append_left (by simpa using hi)]
+    simp [hi, List.getD_eq_getElem?_getD, List.getElem?_eq_getElem (show i < m.length by omega)]
+  · by_cases hi2 : i < 2 * k
+    · rw [List.getElem?_append_right (by simp; omega)]
+      have small : i - k < k := by omega
+      simp [small, List.getD_eq_getElem?_getD, show k + (i - k) = i by omega,
+        List.getElem?_eq_getElem (show i < m.length by omega)]
+    · rw [List.getElem?_eq_none (by omega), List.getElem?_eq_none (by simp; omega)]
+
+/-- **The registered Join relation of a class's Join circuit relates only
+    Joins of the class** (`Rel`), for every two child states, published
+    words and joined state. No assumption is made about how the trace was
+    produced. -/
+theorem relation_join {l r x t : List W} (h : JoinRelation j.circuit j.ports l r x t) :
+    j.Rel l r x t := by
+  have len : (l ++ r).length = 2 * cl.k := by
+    obtain ⟨w, -, -, e, -, -⟩ := h
+    rw [← e]
+    simp [ports, Cell.joinClassPorts, Cell.joinPorts, Cell.ports]
+  obtain ⟨args, header, cells, alen, hlen, run, rfl, rfl⟩ :=
+    Cell.relation_join j.sg j.padded j.padded_ok 0 cl.k (Nat.le_refl _) (Nat.zero_le _) 4#64
+      j.padded_ticks h
+  obtain ⟨tag, rfl⟩ : ∃ tag, args = [tag] := by
+    match args, alen with
+    | [tag], _ => exact ⟨tag, rfl⟩
+  obtain rfl : header = [] := List.eq_nil_of_length_eq_zero hlen
+  have split : l ++ r = cl.cells (cl.ofCells fun i => (l ++ r).getD i 0) ++
+      cl.cells (cl.ofCells fun i => (l ++ r).getD (cl.k + i) 0) := by
+    rw [cl.cells_of, cl.cells_of]
+    exact list_halves (l ++ r) cl.k len
+  generalize cl.ofCells (fun i => (l ++ r).getD i 0) = a at split
+  generalize cl.ofCells (fun i => (l ++ r).getD (cl.k + i) 0) = b at split
+  rw [j.padded_run] at run
+  have run' : ((joinProg j.parms).run j.sg (opEnv [tag] (l ++ r ++
+      List.replicate (j.sg.ncells - 2 * cl.k) 0#64))).1 = some cells := run
+  have z : j.sg.ncells - 2 * cl.k = 0 := Nat.sub_self _
+  rw [z, List.replicate_zero, List.append_nil, split] at run'
+  have run'' := (j.run tag a b).symm.trans run'
+  cases hs : joinStep j.arms tag a b with
+  | none => rw [hs] at run''; cases run''
+  | some c =>
+    rw [hs] at run''
+    obtain rfl : cl.cells a ++ cl.cells c = cells := Option.some.inj run''
+    refine ⟨tag, a, b, c, split, hs, ?_, ?_⟩
+    · rw [List.drop_of_length_le (by simp [cl.cells_len]; omega)]
+      rfl
+    · rw [List.drop_left' (cl.cells_len _), List.take_of_length_le (by rw [cl.cells_len]; exact Nat.le_refl _)]
+
+/-- A Join whose left child's state is a state of the class joins that state
+    with a state of the class. -/
+theorem Rel.at {j : Join cl} {l r x t : List W} (h : j.Rel l r x t) {a : S} (hl : l = cl.cells a) :
+    ∃ (tag : W) (b c : S), r = cl.cells b ∧ joinStep j.arms tag a b = some c ∧ x = [tag] ∧
+      t = cl.cells c := by
+  obtain ⟨tag, a', b, c, e, js, rfl, rfl⟩ := h
+  subst hl
+  obtain ⟨ea, eb⟩ := List.append_inj e (by rw [cl.cells_len, cl.cells_len])
+  obtain rfl := cl.cells_inj _ _ ea
+  exact ⟨tag, b, c, eb, js, rfl, rfl⟩
+
+variable {A ι : Type} {L : Leaf} {H : Compress} {G : Combine} {keys : Keys ι} {play : Play ι}
+  {e : Experiment A ι} {a : A} {f : Frame} {κ : Kind}
+  {count : PanZk.Zkvm.CycleCounter.Counter} {coins : List PanZk.Zkvm.LineFold.E}
+
+/-- **A property every step and every Join keeps holds along a history.**
+    `P log st`: a property of a history's published words and the state it
+    reaches. If it holds of every leaf the registration admits, every step
+    of the class extends it, and every Join of the class combines it, then
+    it holds of the state any history of the registered relations reaches,
+    which is a state of the class. The history is one of the compiled
+    circuits' relations: nothing is assumed about its Steps and Joins. -/
+theorem tree_inv {start : List W → Prop} (P : Log → S → Prop)
+    (init : ∀ s, start s → ∃ st, s = cl.cells st ∧ P (.leaf s) st)
+    (keep : ∀ (p : Log) (c : C) (st : S) (r : R) (header : List W), header.length = cl.hdr →
+      P p st → cl.stepOf c st = some r →
+      P (.step p (cl.words c ++ header ++ cl.results r) (cl.cells (cl.after r))) (cl.after r))
+    (joined : ∀ (pl pr : Log) (tag : W) (l r t : S), P pl l → P pr r →
+      joinStep j.arms tag l r = some t → P (.join pl pr [tag] (cl.cells t)) t)
+    {log : Log} {t : List W}
+    (h : Run (Relation cl.circuit cl.ports) (JoinRelation j.circuit j.ports) start log t) :
+    ∃ st, t = cl.cells st ∧ P log st := by
+  induction h with
+  | leaf hs => exact init _ hs
+  | step _ rel ih =>
+    obtain ⟨st, rfl, p⟩ := ih
+    obtain ⟨c, st', r, header, hlen, same, run, rfl, rfl⟩ := cl.relation_step rel
+    obtain rfl := cl.cells_inj _ _ same
+    exact ⟨cl.after r, rfl, keep _ c st r header hlen p run⟩
+  | join _ _ rel ihl ihr =>
+    obtain ⟨a, rfl, pa⟩ := ihl
+    obtain ⟨b, rfl, pb⟩ := ihr
+    obtain ⟨tag, b', c, eb, js, rfl, rfl⟩ := (j.relation_join rel).at rfl
+    obtain rfl := cl.cells_inj _ _ eb
+    exact ⟨c, rfl, joined _ _ tag a b c pa pb js⟩
+
+/-- **The history of a cell of a class with Joins.** Outside the failure
+    event, an accepted receipt of size `n` under a registration of the
+    class's circuit and its Join circuit is the root of a tree with `n`
+    inner nodes over the registered relations, and `tree_inv` applies to it.
+
+    Undischarged premise: `Residual` (its docstring names who discharges
+    each field; `CycleJoin`'s last example fills `base`, `step`, `join` and
+    `shared` for a tree registration). -/
+theorem history
+    (res : Residual (Relation cl.circuit cl.ports) (JoinRelation j.circuit j.ports) L H G keys
+      play e)
+    (accepted : Decision keys e a f κ count coins)
+    (clean : ¬ Failure A (Relation cl.circuit cl.ports) (JoinRelation j.circuit j.ports) L H G
+      keys play κ count coins) :
+    ∃ log : Log, log.size = PanZk.Zkvm.CycleCounter.value count ∧
+      Run (Relation cl.circuit cl.ports) (JoinRelation j.circuit j.ports) (e.start a) log
+        f.state ∧ log.digest L H G = f.digest :=
+  reaches res accepted clean
+
+end Join
+
 #assert_std_axioms Class.turn_step Class.relation_step Class.history Class.run_inv
+#assert_std_axioms Join.relation_join Join.Rel.at Join.tree_inv Join.history
 
 end PanZk.Bushel.Kit

@@ -733,13 +733,16 @@ private def pushU32 (b : ByteArray) (v : Nat) : ByteArray :=
   b.push (UInt8.ofNat (v % 256)) |>.push (UInt8.ofNat (v / 256 % 256))
     |>.push (UInt8.ofNat (v / 65536 % 256)) |>.push (UInt8.ofNat (v / 16777216 % 256))
 
-/-- `WPRT` v1, little endian: the magic, the version, the numbers of state,
-    published and fixed words as `u32`, then the state-in, state-out and
-    published word indices as `u32`, then each fixed word as a `u32` index
-    and a `u64` value. `word_ivc::cycle` reads this format. -/
+/-- `WPRT` v2, little endian: the magic, the version, the numbers of
+    state-in, state-out, published and fixed words as `u32`, then the
+    state-in, state-out and published word indices as `u32`, then each fixed
+    word as a `u32` index and a `u64` value. A Step program has as many
+    state-out words as state-in; a Join program has half as many
+    (`PanZk.Bushel.Cell.joinPorts`). `word_ivc::cycle` reads this format. -/
 def encodePorts (p : Ports) : ByteArray :=
-  let b := pushU32 (ByteArray.mk #[0x57, 0x50, 0x52, 0x54]) 1
-  let b := pushU32 (pushU32 (pushU32 b p.stateIn.length) p.pub.length) p.fixed.length
+  let b := pushU32 (ByteArray.mk #[0x57, 0x50, 0x52, 0x54]) 2
+  let b := pushU32 (pushU32 (pushU32 (pushU32 b p.stateIn.length) p.stateOut.length) p.pub.length)
+    p.fixed.length
   let b := p.pub.foldl pushU32 (p.stateOut.foldl pushU32 (p.stateIn.foldl pushU32 b))
   p.fixed.foldl
     (fun b q => pushU32 (pushU32 (pushU32 b q.1) (q.2.toNat % 4294967296))

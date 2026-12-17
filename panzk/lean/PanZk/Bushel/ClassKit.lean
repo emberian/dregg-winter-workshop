@@ -444,11 +444,102 @@ theorem dispatch_run (pas : List (PArm Y)) (sas : List (W × Arm C S R Y)) (c : 
       rw [ite_eq_right o, run]
       rfl
 
+/-! ## Joins
+
+A Join of a class decides on two states of it, a left and a right, and
+leaves one: the right state as the Join continues it. A class may have
+several kinds of Join; the Join's one argument word names the kind. A Join
+that is not accepted is not a node of any history, so its program rejects
+where an operation's program would record a refusal. -/
+
+/-- One kind of Join on states `S`: whether it joins a left state with a
+    right one, and the state it leaves. -/
+structure JoinArm (S : Type) where
+  ok : S → S → Bool
+  out : S → S → S
+
+/-- The Join of the kind `tag` names, of a left and a right state: the state
+    it leaves, or `none` when the tag names no kind or the kind does not
+    join these two. -/
+def joinStep {S : Type} (arms : List (W × JoinArm S)) (tag : W) (l r : S) : Option S :=
+  (arms.find? fun a => tag == a.1).bind fun a => if a.2.ok l r then some (a.2.out l r) else none
+
+theorem joinStep_some {S : Type} {arms : List (W × JoinArm S)} {tag : W} {l r t : S}
+    (h : joinStep arms tag l r = some t) : ∃ a, (tag, a) ∈ arms ∧ a.ok l r = true ∧ t = a.out l r := by
+  unfold joinStep at h
+  cases hf : arms.find? fun a => tag == a.1 with
+  | none => rw [hf] at h; cases h
+  | some a =>
+    rw [hf] at h
+    have e : tag = a.1 := by simpa using List.find?_some hf
+    cases hk : a.2.ok l r with
+    | false => simp [hk] at h
+    | true =>
+      have : some (a.2.out l r) = some t := by simpa [hk] using h
+      refine ⟨a.2, ?_, hk, (Option.some.inj this).symm⟩
+      rw [e]
+      exact List.mem_of_find?_eq_some hf
+
+/-- One kind of Join of a class's Join program: its tag, the guard on the
+    two states and the body that writes the joined state. -/
+structure JArm where
+  tag : Nat
+  g : G
+  body : BBody
+
+/-- The Join program of a table of kinds: the kind the argument word names
+    is accepted when its guard holds, and everything else is rejected. -/
+def joinProg : List JArm → BushelProg
+  | [] => .reject
+  | a :: r => .ite (.eq (.var 0) (.lit a.tag)) (.ite a.g.exp (.block a.body .accept) .reject)
+      (joinProg r)
+
+/-- **A table of Join kinds computes `joinStep`.** In an environment whose
+    slot `0` is the tag, when the kinds carry the tags of the spec's in
+    order, each guard's value is its kind's decision on the two states and
+    each body writes the cells of the state its kind leaves, the program
+    accepts exactly when `joinStep` joins and commits those cells. -/
+theorem joinProg_run {S : Type} (sg : ProgSig) (cells : S → List W) (pas : List JArm)
+    (sas : List (W × JoinArm S)) (e : List W) (tag : W) (l r : S) (tag_env : e.getD 0 0 = tag)
+    (link : Linked (fun pa sa => BitVec.ofNat 64 pa.tag = sa.1 ∧ pa.g.val e = sa.2.ok l r ∧
+      cellsOf sg (pa.body.run e).1 = cells (sa.2.out l r)) pas sas) :
+    ((joinProg pas).run sg e).1 = (joinStep sas tag l r).map cells := by
+  unfold joinStep
+  induction link with
+  | nil => rfl
+  | @cons pa sa pas sas h _ ih =>
+    obtain ⟨tg, guard, body⟩ := h
+    show (if boolWord (e.getD 0 0 == BitVec.ofNat 64 pa.tag) = 0 then (joinProg pas).run sg e
+      else if pa.g.exp.eval e = 0 then (BushelProg.reject).run sg e
+        else (BushelProg.block pa.body .accept).run sg e).1 = _
+    rw [tag_env, tg, List.find?_cons]
+    cases hb : tag == sa.1 with
+    | false =>
+      have z : boolWord false = 0 := rfl
+      rw [z, ite_eq_left rfl, ih]
+    | true =>
+      have o : ¬ boolWord true = 0 := by decide
+      rw [ite_eq_right o, G.eval_exp, guard]
+      cases hk : sa.2.ok l r with
+      | false =>
+        have z : boolWord false = 0 := rfl
+        rw [z, ite_eq_left rfl]
+        simp [hk]
+        rfl
+      | true =>
+        rw [ite_eq_right o]
+        simp only [Option.bind_some, hk, ↓reduceIte, Option.map_some]
+        exact congrArg some body
+
+/-- Prove one row of a class's Join table: the guard and the body, each by
+    evaluation. -/
+macro "join_link" : tactic => `(tactic| exact ⟨rfl, by kernel_rfl, by kernel_rfl⟩)
+
 /-- Prove one row of a class's table: the guards and the body, each by
     evaluation. -/
 macro "arm_link" K:term : tactic =>
   `(tactic| exact arm_run $K _ _ _ _ (by kernel_rfl) (by kernel_rfl))
 
-#assert_std_axioms mulFitsW_iff guards_run arm_run dispatch_run
+#assert_std_axioms mulFitsW_iff guards_run arm_run dispatch_run joinStep_some joinProg_run
 
 end PanZk.Bushel.Kit
