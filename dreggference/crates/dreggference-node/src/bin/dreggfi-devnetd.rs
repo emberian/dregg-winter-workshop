@@ -121,7 +121,6 @@ use dreggference_wire::pool5_joinsplit::{
     ExecutePool5JoinSplitArgs, Pool5JoinSplitInput, Pool5JoinSplitPublic,
     Pool5JoinSplitRelayerTerms, Pool5JoinSplitWitness, POOL5_POI_BUS_SCHEMA_V1,
 };
-use dreggference_wire::pool5_payword::pool5_payword_d12_vk;
 use dreggference_wire::pool_spend::QuadStep;
 use dreggference_wire::protocol::{
     InitConfigArgs, DEFAULT_SLASH_BPS, DEFAULT_TREASURY_BPS, MIN_UNBOND_SLOTS,

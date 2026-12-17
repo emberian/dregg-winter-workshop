@@ -1,12 +1,10 @@
-//! D12 PayWord prover matching the Solana frozen-key transcript.
+//! D12 PayWord prover for the key a Solana pool registers (the banked PayWord circuit).
 use dreggference_wire::{pool5::POOL5_QUAD_DEPTH, pool5_payword::*};
 use dsig_solana_wire::{pcs::SolanaSecurityTier, prover::ProvedSlab};
-/// Pool and receipt pin for the actual OP_FREEZE_VK program. The D12
-/// payload is too large for the monolithic host transcript digest.
+
+/// Pool and receipt pin of the depth-12 PayWord key as `OP_FREEZE_VK` binds it.
 pub fn sbf_key_digest() -> [u8; 32] {
-    use dsig_solana_wire::keccak::{sbf_vk_digest, HostKeccak256};
-    static PIN: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
-    *PIN.get_or_init(|| sbf_vk_digest(&HostKeccak256, &pool5_payword_d12_vk().0))
+    pool5_payword_d12_vk().1
 }
 
 pub fn prove_sbf(
@@ -31,18 +29,17 @@ pub fn prove_sbf(
         .collect();
     let seed = crate::dreggfi_router::draw_os_bytes::<32>()
         .map_err(|_| Pool5PayWordError::VerificationFailed)?;
-    let (vk, _) = pool5_payword_d12_vk();
-    let proof = dsig_solana_wire::prover::prove_solana_slab_batch_for_sbf(
-        vk,
+    let proof = dreggference_wire::pool5_banked::prove_banked_sbf(
+        dreggference_wire::pool5_banked::BankedCircuit::PayWord,
+        POOL5_QUAD_DEPTH,
         &[&trace],
         &[&words],
         tier,
         &seed,
-    );
-    if proof.vk_digest != sbf_key_digest() || proof.statements_root != p.statements_root() {
+    )
+    .ok_or(Pool5PayWordError::VerificationFailed)?;
+    if proof.statements_root != p.statements_root() {
         return Err(Pool5PayWordError::VerificationFailed);
     }
-    dsig_solana_wire::prover::verify_solana_slab_host_min_tier(vk, &proof, tier)
-        .map_err(|_| Pool5PayWordError::VerificationFailed)?;
     Ok((p, proof))
 }

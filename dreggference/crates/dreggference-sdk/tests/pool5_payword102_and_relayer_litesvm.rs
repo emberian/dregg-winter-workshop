@@ -318,6 +318,8 @@ fn run_packets(
     let mut prefix = None;
     let mut active = [0usize; 8];
     let mut trees = 0;
+    // A counted crank can verify two trees; the frontier between them is then not observed.
+    let mut every_frontier = true;
     let mut cost = Cost::default();
     for ixs in &packets {
         cost.send(svm, writer, ixs);
@@ -367,6 +369,8 @@ fn run_packets(
                 || next.data[STAGE_TREE_CURSOR] as usize != tree
             {
                 trees += 1;
+                every_frontier &= next.data[STAGE_CRANK_STEP] != STEP_INNER_TREES
+                    || next.data[STAGE_TREE_CURSOR] as usize == tree + 1;
             }
         }
         match acc.data[STAGE_CRANK_STEP] {
@@ -376,7 +380,7 @@ fn run_packets(
         }
         assert!(cost.packets - packets.len() <= crank_budget.limit());
     }
-    if let Some(prefix) = prefix {
+    if let Some(prefix) = prefix.filter(|_| every_frontier) {
         let (ext, digest, salt) = if tier == ZK_RECEIPT_TIER {
             (24, 32, 16)
         } else {
@@ -494,9 +498,9 @@ fn exercise_payword(deep: bool) {
     };
     let fill_vk_digest = sbf_vk_digest(&HostKeccak256, fill_vk_payload);
     let (payword_vk_payload, payword_vk_digest) = if deep {
-        let (payload, old) = dreggference_wire::pool5_payword::pool5_payword_d12_vk();
-        assert_ne!(*old, sbf_key_digest());
-        (payload, sbf_key_digest())
+        let (payload, digest) = dreggference_wire::pool5_payword::pool5_payword_d12_vk();
+        assert_eq!(*digest, sbf_key_digest());
+        (payload, *digest)
     } else {
         let (payload, digest) = pool5_payword_d2_vk();
         (payload, *digest)
@@ -1084,13 +1088,15 @@ fn exercise_payword(deep: bool) {
     let (spend_stmt, spend_trace) = spend_wit.build_statement_and_trace().unwrap();
     let spend_pub_words: [(u16, u64); POOL5_SPEND_PUB_WORDS] =
         core::array::from_fn(|i| (i as u16, spend_trace[i]));
-    let spend_proved = dsig_solana_wire::prover::prove_solana_slab_with_tier(
-        spend_vk_payload,
-        &spend_trace,
-        &spend_pub_words,
+    let spend_proved = dreggference_wire::pool5_banked::prove_banked_sbf(
+        dreggference_wire::pool5_banked::BankedCircuit::Spend,
+        depth,
+        &[&spend_trace],
+        &[&spend_pub_words],
         SolanaSecurityTier::Everyday80,
         &[0xA7; 32],
-    );
+    )
+    .expect("banked spend proof");
     let mut spend_args = gasless_order.args;
     spend_args.nf1 = spend_stmt.nf1;
     spend_args.cm_out = spend_stmt.cm_out;

@@ -1787,28 +1787,18 @@ fn inflate_pool5_vk(gz: &[u8], capacity: usize) -> (Vec<u8>, [u8; 32]) {
     dsig_solana_wire::prover::encode_vk_payload(&wprg, &[], &[])
 }
 
-/// Host verifier key for the same Lean depth-2 spend circuit used by the wallet.
+/// The banked depth-2 spend key (`crate::pool5_banked`), the one the wallet proves under.
 #[cfg(feature = "std")]
 pub fn pool5_spend_d2_vk() -> &'static (Vec<u8>, [u8; 32]) {
-    static VK: std::sync::OnceLock<(Vec<u8>, [u8; 32])> = std::sync::OnceLock::new();
-    VK.get_or_init(|| {
-        inflate_pool5_vk(
-            include_bytes!("../artifacts/pool5_spend_d2.wprg.gz"),
-            1_107_000,
-        )
-    })
+    crate::pool5_banked::banked_vk(crate::pool5_banked::BankedCircuit::Spend, 2)
+        .expect("dreggference-wire ships the banked spend key at depth 2")
 }
 
-/// Host verifier key for the same Lean depth-12 spend circuit used by the wallet.
+/// The banked depth-12 spend key, the one a Solana pool registers for opcode `98`.
 #[cfg(feature = "std")]
 pub fn pool5_spend_d12_vk() -> &'static (Vec<u8>, [u8; 32]) {
-    static VK: std::sync::OnceLock<(Vec<u8>, [u8; 32])> = std::sync::OnceLock::new();
-    VK.get_or_init(|| {
-        inflate_pool5_vk(
-            include_bytes!("../artifacts/pool5_spend_d12.wprg.gz"),
-            2_600_000,
-        )
-    })
+    crate::pool5_banked::banked_vk(crate::pool5_banked::BankedCircuit::Spend, POOL5_QUAD_DEPTH)
+        .expect("dreggference-wire ships the banked spend key at depth 12")
 }
 
 /// Lazily decompress and return the cached `(vk_payload, vk_digest)` of `pool5ConsolidateCircuit 2`.
@@ -2181,25 +2171,17 @@ mod tests {
         rows
     }
 
+    /// Rows of the banked spend key at `depth` hold on the banked witness of `trace`; panics
+    /// otherwise.
+    #[cfg(feature = "std")]
+    fn check_spend_rows(depth: usize, trace: &[u64]) -> usize {
+        crate::pool5_banked::banked_rows_hold(crate::pool5_banked::BankedCircuit::Spend, depth, trace)
+            .expect("banked spend rows hold")
+    }
+
     #[cfg(feature = "std")]
     #[test]
-    fn lean_emitted_pool5_wprg_parity_when_artifact_provided() {
-        use std::io::Read;
-        let wprg = match std::env::var("POOL5_LEAN_WPRG_PATH") {
-            Ok(path) => std::fs::read(&path).expect("read POOL5_LEAN_WPRG_PATH"),
-            Err(_) => {
-                // Always verify against the embedded Lean-emitted depth-12 `pool5_spend_d12.wprg.gz`
-                // artifact by default so routine CI/test runs NEVER silently skip depth-12 parity.
-                let mut dec = flate2::read::GzDecoder::new(
-                    include_bytes!("../artifacts/pool5_spend_d12.wprg.gz").as_slice(),
-                );
-                let mut buf = Vec::new();
-                dec.read_to_end(&mut buf)
-                    .expect("decompress embedded pool5_spend_d12.wprg.gz");
-                buf
-            }
-        };
-
+    fn banked_lean_pool5_spend_d12_rows_hold() {
         let sk0 = [0x12u8; 32];
         let sk1 = [0x21u8; 32];
         let g0 = [0x34u8; 32];
@@ -2255,8 +2237,7 @@ mod tests {
         };
         let (stmt1, trace1) = wit_private.build_statement_and_trace().unwrap();
         assert_eq!(stmt1.pub_asset, [0u8; 32]);
-        let rows1 = check_wprg_v1_all_rows_sat(&wprg, &trace1);
-        assert_eq!(rows1, 12_080);
+        let rows1 = check_spend_rows(POOL5_QUAD_DEPTH, &trace1);
 
         // Case 2: 1 real + 1 dummy input (distinct asset, zero amount: a dummy carries no value), pub_out = 400.
         let dummy_path = alloc::vec![
@@ -2297,8 +2278,8 @@ mod tests {
         };
         let (stmt2, trace2) = wit_dummy_pub.build_statement_and_trace().unwrap();
         assert_eq!(stmt2.pub_asset, asset);
-        let rows2 = check_wprg_v1_all_rows_sat(&wprg, &trace2);
-        assert_eq!(rows2, 12_080);
+        let rows2 = check_spend_rows(POOL5_QUAD_DEPTH, &trace2);
+        assert_eq!(rows1, rows2);
 
         // Negative tooth: mutating `nf1 = nf0` in depth-12 trace MUST violate Lean WPRG rows!
         let mut forged_d12 = trace1.clone();
@@ -2306,8 +2287,8 @@ mod tests {
             forged_d12[12 + k] = forged_d12[8 + k];
         }
         assert!(
-            std::panic::catch_unwind(|| check_wprg_v1_all_rows_sat(&wprg, &forged_d12)).is_err(),
-            "depth-12 Lean Pool5Spend WPRG must reject nf0 == nf1"
+            std::panic::catch_unwind(|| check_spend_rows(POOL5_QUAD_DEPTH, &forged_d12)).is_err(),
+            "depth-12 banked Pool5Spend rows must reject nf0 == nf1"
         );
 
         // Negative tooth: standard Pool5Spend MUST reject non-zero app_tag (1-Note-1-Nullifier Law)!
@@ -2528,8 +2509,8 @@ mod tests {
             binding: [0xDD; 32],
         };
         assert_eq!(spend_dup.build_statement_and_trace(), Err(Pool5Error::DuplicateNullifier));
-        // Honest distinct inputs succeed and verify against Lean-emitted pool5_spend_d2.wprg.gz,
-        // while mutating nf1 = nf0 in the trace violates Lean WPRG rows!
+        // Honest distinct inputs satisfy the banked depth-2 spend rows, while mutating nf1 = nf0 in
+        // the trace violates them.
         spend_dup.in_notes[1] = Pool5InputWitness {
             note: notes[1],
             is_dummy: false,
@@ -2540,17 +2521,14 @@ mod tests {
         };
         spend_dup.out_notes[0].amount = 350;
         let (_, spend_trace) = spend_dup.build_statement_and_trace().unwrap();
-        let mut spend_dec = flate2::read::GzDecoder::new(include_bytes!("../artifacts/pool5_spend_d2.wprg.gz").as_slice());
-        let mut spend_wprg = Vec::new();
-        spend_dec.read_to_end(&mut spend_wprg).unwrap();
-        let _ = check_wprg_v1_all_rows_sat(&spend_wprg, &spend_trace);
+        let _ = check_spend_rows(2, &spend_trace);
         let mut forged_spend_trace = spend_trace.clone();
         for k in 0..4 {
             forged_spend_trace[12 + k] = forged_spend_trace[8 + k];
         }
         assert!(
-            std::panic::catch_unwind(|| check_wprg_v1_all_rows_sat(&spend_wprg, &forged_spend_trace)).is_err(),
-            "Lean Pool5Spend WPRG must reject nf0 == nf1"
+            std::panic::catch_unwind(|| check_spend_rows(2, &forged_spend_trace)).is_err(),
+            "banked Pool5Spend rows must reject nf0 == nf1"
         );
     }
 
@@ -2561,12 +2539,6 @@ mod tests {
     #[cfg(feature = "std")]
     #[test]
     fn pool5_spend_d2_dummy_publishes_no_live_nullifier() {
-        use std::io::Read;
-        let mut dec = flate2::read::GzDecoder::new(
-            include_bytes!("../artifacts/pool5_spend_d2.wprg.gz").as_slice(),
-        );
-        let mut wprg = Vec::new();
-        dec.read_to_end(&mut wprg).unwrap();
 
         let sk = [0x5Au8; 32];
         let guard = [0x6Bu8; 32];
@@ -2606,7 +2578,7 @@ mod tests {
             binding: [0x0B; 32],
         };
         let (stmt, trace) = wit.build_statement_and_trace().unwrap();
-        check_wprg_v1_all_rows_sat(&wprg, &trace);
+        check_spend_rows(2, &trace);
         let live_nf = pool5_nullifier(&sk, &empty.commitment(), u64::from(i1), &scope);
         assert_eq!(stmt.nf1, live_nf);
 
@@ -2616,7 +2588,7 @@ mod tests {
         let mut as_dummy = trace.clone();
         as_dummy[b1] = u64::MAX;
         assert!(
-            std::panic::catch_unwind(|| check_wprg_v1_all_rows_sat(&wprg, &as_dummy)).is_err(),
+            std::panic::catch_unwind(|| check_spend_rows(2, &as_dummy)).is_err(),
             "a dummy input at a tree index must violate the leaf-index row"
         );
 
@@ -2625,7 +2597,7 @@ mod tests {
         let mut dummy_wit = wit.clone();
         dummy_wit.in_notes[1] = input(empty, true, i1, p1);
         let (dummy_stmt, dummy_trace) = dummy_wit.build_statement_and_trace().unwrap();
-        check_wprg_v1_all_rows_sat(&wprg, &dummy_trace);
+        check_spend_rows(2, &dummy_trace);
         assert_eq!(dummy_trace[b1 + 21], u64::from(i1) | POOL5_DUMMY_INDEX_BIT);
         assert_ne!(dummy_stmt.nf1, live_nf);
 

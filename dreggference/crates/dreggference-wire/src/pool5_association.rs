@@ -56,38 +56,13 @@ pub const POI_MODE_BOTH: u64 = 2;
 /// Verifier public-I/O bytes of one association statement: `count_le16 || (idx_le16 || val_le64) * 18`.
 pub const POOL5_POI_PUB_IO_BYTES: usize = 2 + 10 * POOL5_POI_PUB_WORDS;
 
-/// Lean-emitted `pool5AssociationProofWprg 2` (`WPRG` v1, `18` public words), gzip-compressed.
-#[cfg(feature = "std")]
-pub static POOL5_ASSOCIATION_D2_WPRG_GZ: &[u8] = include_bytes!("../artifacts/pool5_association_d2.wprg.gz");
-
-/// Lean-emitted `pool5AssociationProofWprg 6`, gzip-compressed.
-#[cfg(feature = "std")]
-pub static POOL5_ASSOCIATION_D6_WPRG_GZ: &[u8] = include_bytes!("../artifacts/pool5_association_d6.wprg.gz");
-
-#[cfg(feature = "std")]
-static POOL5_ASSOCIATION_VK: [std::sync::OnceLock<(Vec<u8>, [u8; 32])>; 2] =
-    [std::sync::OnceLock::new(), std::sync::OnceLock::new()];
-
-/// The association circuit at `depth` (2 or 6) as a key of the `dsig_solana_sbf` verifier:
-/// `(vk_payload, native digest)`. A pool pins the digest at initialisation
+/// The association circuit at `depth` (2 or 6) as a key of the `dsig_solana_sbf` verifier: the
+/// banked form of `pool5AssociationProofFlat d` (Lean `PoolBanked.pool5AssociationBanked`,
+/// `crate::pool5_banked`), `(vk_payload, digest)`. A pool pins the digest at initialisation
 /// (`InitPool5Args::association_vk_digest`); the verifier account holds the payload.
 #[cfg(feature = "std")]
 pub fn pool5_association_sbf_vk(depth: usize) -> Option<(&'static [u8], [u8; 32])> {
-    use dsig_solana_wire::keccak::{sbf_vk_digest, HostKeccak256, SBF_VK_SINGLE_HASH_LIMIT};
-    let (slot, gz) = match depth {
-        2 => (0, POOL5_ASSOCIATION_D2_WPRG_GZ),
-        6 => (1, POOL5_ASSOCIATION_D6_WPRG_GZ),
-        _ => return None,
-    };
-    let (payload, pinned) = POOL5_ASSOCIATION_VK[slot].get_or_init(|| {
-        dsig_solana_wire::prover::encode_vk_payload(&crate::pool5_joinsplit::inflate_gz(gz, 2_000_000), &[], &[])
-    });
-    let digest = if payload.len() > SBF_VK_SINGLE_HASH_LIMIT {
-        sbf_vk_digest(&HostKeccak256, payload)
-    } else {
-        *pinned
-    };
-    Some((payload.as_slice(), digest))
+    crate::pool5_banked::banked_sbf_vk(crate::pool5_banked::BankedCircuit::Association, depth)
 }
 
 pub mod accounts {

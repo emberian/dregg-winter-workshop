@@ -75,6 +75,9 @@ pub enum Pool5PoiError {
     AssociationPairMismatch,
     /// The SBF verifier's host check refused the receipt with this code.
     SbfVerify(u32),
+    /// The banked prover made no receipt: a tier the Solana verifier does not take, or traces
+    /// that do not satisfy the circuit.
+    SbfProve,
 }
 
 impl From<Pool5Error> for Pool5PoiError {
@@ -753,10 +756,10 @@ pub fn verify_poi_uniform(
 }
 
 /// The association circuit at `depth` (2 or 6) as a key of the `dsig_solana_sbf` verifier:
-/// `(vk_payload, native key digest)` of the Lean `WPRG` with the Keccak bank unrolled
-/// (`dreggference_wire::pool5_association::pool5_association_sbf_vk`). Its words are the words of
-/// `pool5AssociationProofCircuit d`, so a trace from [`Pool5PoiWitness::build_statement_and_trace`]
-/// proves it as is. A pool pins the digest at initialisation
+/// `(vk_payload, native key digest)` of the banked form of the Lean circuit with its Keccak bank
+/// unrolled (`dreggference_wire::pool5_association::pool5_association_sbf_vk`). A trace from
+/// [`Pool5PoiWitness::build_statement_and_trace`] proves it after the bank map moves it
+/// (`dreggference_wire::pool5_banked`). A pool pins the digest at initialisation
 /// (`InitPool5Args::association_vk_digest`); `VERIFY_POOL5_ASSOCIATION` (`121`) accepts receipts
 /// under that key only.
 pub fn pool5_association_sbf_vk(depth: usize) -> Result<(&'static [u8], [u8; 32]), Pool5PoiError> {
@@ -788,7 +791,7 @@ pub fn prove_pool5_association_sbf(
     if *entropy == [0u8; 32] {
         return Err(Pool5PoiError::OsEntropy);
     }
-    let (vk, _) = pool5_association_sbf_vk(w0.depth)?;
+    pool5_association_sbf_vk(w0.depth)?;
     let mut traces = Vec::with_capacity(2);
     let mut words = Vec::with_capacity(2);
     for w in [w0, w1] {
@@ -798,7 +801,15 @@ pub fn prove_pool5_association_sbf(
     }
     let trace_refs: Vec<&[u64]> = traces.iter().map(Vec::as_slice).collect();
     let word_refs: Vec<&[(u16, u64)]> = words.iter().map(Vec::as_slice).collect();
-    Ok(dsig_solana_wire::prover::prove_solana_slab_batch_for_sbf(vk, &trace_refs, &word_refs, tier, entropy))
+    dreggference_wire::pool5_banked::prove_banked_sbf(
+        dreggference_wire::pool5_banked::BankedCircuit::Association,
+        w0.depth,
+        &trace_refs,
+        &word_refs,
+        tier,
+        entropy,
+    )
+    .ok_or(Pool5PoiError::SbfProve)
 }
 
 /// What opcode `121` checks of an association receipt, run on the host: the circuit at `depth` is

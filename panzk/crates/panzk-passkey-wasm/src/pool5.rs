@@ -63,19 +63,6 @@ pub const POOL5_DESCRIPTOR_LEN: usize = 32 * 5 + MLKEM1024_EK_BYTES;
 /// Exact encoded byte length of one [`QuadStep`] (`position(1) || siblings(3 * 32) = 97 B`).
 pub const QUAD_STEP_ENCODED_LEN: usize = 1 + 3 * 32;
 
-/// Single-source Lean-emitted (`PanZk.Pool.Pool5Spend.pool5SpendWprg`) depth-12 `WPRG` v1
-/// circuit (`11,982` words, `12,067` AND rows), gzip-compressed (`373 KiB`).
-static POOL5_SPEND_D12_WPRG_GZ: &[u8] =
-    include_bytes!("../../../../dreggference/crates/dreggference-wire/artifacts/pool5_spend_d12.wprg.gz");
-
-/// Single-source Lean-emitted (`PanZk.Pool.Pool5Spend.pool5SpendCircuit 2`) depth-2 fast-mode
-/// `WPRG` v1 circuit (`5,082` words, `5,047` AND rows), gzip-compressed (`160 KiB`).
-static POOL5_SPEND_D2_WPRG_GZ: &[u8] =
-    include_bytes!("../../../../dreggference/crates/dreggference-wire/artifacts/pool5_spend_d2.wprg.gz");
-
-static VK_CACHE_D12: OnceLock<(Vec<u8>, [u8; 32])> = OnceLock::new();
-static VK_CACHE_D2: OnceLock<(Vec<u8>, [u8; 32])> = OnceLock::new();
-
 /// Single-source Lean-emitted (`PanZk.Pool.Pool5JoinSplitAndPoi.pool5JoinSplitWprg 12`)
 /// depth-12 `2-in / 2-out` gasless JoinSplit `WPRG` v1 circuit (`12,992` words, `42` public words).
 static POOL5_JOINSPLIT_D12_WPRG_GZ: &[u8] =
@@ -135,19 +122,18 @@ fn inflate_vk_payload(gz_bytes: &[u8], expected_raw_len: usize) -> (Vec<u8>, [u8
     encode_vk_payload(&wprg, &[], &[])
 }
 
-/// Lazily decompress and return the cached `(vk_payload, vk_digest)` for `mode`.
+/// `(vk_payload, vk_digest)` of the banked spend circuit for `mode` (Lean
+/// `PoolBanked.pool5SpendBanked`, `dreggference_wire::pool5_banked`): the key a Solana pool
+/// registers for opcode `98` and the one wallet proofs are made under.
 pub fn pool5_spend_vk(mode: Pool5DepthMode) -> &'static (Vec<u8>, [u8; 32]) {
-    match mode {
-        Pool5DepthMode::ProductionD12 => {
-            VK_CACHE_D12.get_or_init(|| inflate_vk_payload(POOL5_SPEND_D12_WPRG_GZ, 2_600_000))
-        }
-        Pool5DepthMode::FastD2 => {
-            VK_CACHE_D2.get_or_init(|| inflate_vk_payload(POOL5_SPEND_D2_WPRG_GZ, 1_107_000))
-        }
-    }
+    dreggference_wire::pool5_banked::banked_vk(
+        dreggference_wire::pool5_banked::BankedCircuit::Spend,
+        mode.depth(),
+    )
+    .expect("dreggference-wire ships the banked spend key at depths 2 and 12")
 }
 
-/// Canonical `32 B` `dsig-solana-sbf` `vk_digest` of the Lean-emitted `pool5SpendWprg` for `mode`.
+/// Canonical `32 B` `dsig-solana-sbf` `vk_digest` of the banked spend key for `mode`.
 pub fn pool5_spend_vk_digest(mode: Pool5DepthMode) -> [u8; 32] {
     pool5_spend_vk(mode).1
 }
@@ -1092,27 +1078,26 @@ pub fn prove_pool5_witness(
         ));
     }
 
-    let (vk_payload, vk_digest) = pool5_spend_vk(mode);
     let pub_words_raw = statement.public_words();
     let mut pub_words: [(u16, u64); POOL5_SPEND_PUB_WORDS] = [(0, 0); POOL5_SPEND_PUB_WORDS];
     for (i, &w) in pub_words_raw.iter().enumerate() {
         pub_words[i] = (i as u16, w);
     }
 
-    let proved = prove_solana_slab_with_tier(vk_payload, &trace, &pub_words, tier, entropy);
+    // Proves and self-verifies under the banked key before submission.
+    let proved = dreggference_wire::pool5_banked::prove_banked_sbf(
+        dreggference_wire::pool5_banked::BankedCircuit::Spend,
+        mode.depth(),
+        &[&trace],
+        &[&pub_words],
+        tier,
+        entropy,
+    );
     trace.zeroize();
-
-    if proved.vk_digest != *vk_digest {
-        return Err("internal VK digest mismatch".into());
-    }
-    let expected_stmts_root = statement.statements_root();
-    if proved.statements_root != expected_stmts_root {
+    let proved = proved.ok_or("DRGPOOL5 spend proof under the banked key failed")?;
+    if proved.statements_root != statement.statements_root() {
         return Err("statement statements_root mismatch against Pool5SpendPublic".into());
     }
-
-    // Local self-verification before submission!
-    verify_solana_slab_host_min_tier(vk_payload, &proved, tier)
-        .map_err(|code| format!("local DRGPOOL5 proof self-verification failed (err={code})"))?;
 
     Ok(Pool5ProofBundle {
         mode,

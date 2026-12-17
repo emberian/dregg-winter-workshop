@@ -962,46 +962,25 @@ pub fn synthesize_pool5_payword_witness(
     wit.build_statement_and_trace()
 }
 
-/// Single-source Lean-emitted depth-2, 16-step `DRGPAYW/v1` `WPRG` v1 circuit.
-#[cfg(feature = "std")]
-pub static POOL5_PAYWORD_D2_WPRG_GZ: &[u8] =
-    include_bytes!("../artifacts/pool5_payword_d2_s16.wprg.gz");
-
-/// Single-source Lean-emitted depth-12, 16-step `DRGPAYW/v1` `WPRG` v1 circuit.
-#[cfg(feature = "std")]
-pub static POOL5_PAYWORD_D12_WPRG_GZ: &[u8] =
-    include_bytes!("../artifacts/pool5_payword_d12_s16.wprg.gz");
-
-#[cfg(feature = "std")]
-static POOL5_PAYWORD_D2_VK: std::sync::OnceLock<(Vec<u8>, [u8; 32])> = std::sync::OnceLock::new();
-#[cfg(feature = "std")]
-static POOL5_PAYWORD_D12_VK: std::sync::OnceLock<(Vec<u8>, [u8; 32])> = std::sync::OnceLock::new();
-
-#[cfg(feature = "std")]
-fn inflate_payword_vk(gz: &[u8], cap: usize) -> (Vec<u8>, [u8; 32]) {
-    use std::io::Read;
-    let mut dec = flate2::read::GzDecoder::new(gz);
-    let mut wprg = Vec::with_capacity(cap);
-    dec.read_to_end(&mut wprg)
-        .expect("embedded Lean pool5_payword WPRG gzip must decompress");
-    dsig_solana_wire::prover::encode_vk_payload(&wprg, &[], &[])
-}
-
-/// Lazily decompress and return the cached `(vk_payload, vk_digest)` of `pool5PayWordSettleCircuit 2 16`.
+/// `(vk_payload, vk_digest)` of the banked `pool5PayWordSettleCircuit 2 16` (Lean
+/// `PoolBanked.pool5PayWordBanked`, `crate::pool5_banked`), the key a depth-2 test pool registers.
 #[cfg(feature = "std")]
 pub fn pool5_payword_d2_vk() -> &'static (Vec<u8>, [u8; 32]) {
-    POOL5_PAYWORD_D2_VK.get_or_init(|| inflate_payword_vk(POOL5_PAYWORD_D2_WPRG_GZ, 2_100_000))
+    crate::pool5_banked::banked_vk(crate::pool5_banked::BankedCircuit::PayWord, 2)
+        .expect("dreggference-wire ships the banked PayWord key at depth 2")
 }
 
-/// Lazily decompress and return the cached `(vk_payload, vk_digest)` of `pool5PayWordSettleCircuit 12 16`.
+/// `(vk_payload, vk_digest)` of the banked `pool5PayWordSettleCircuit 12 16`, the key a Solana
+/// pool registers for PayWord settlement (opcode `102`).
 #[cfg(feature = "std")]
 pub fn pool5_payword_d12_vk() -> &'static (Vec<u8>, [u8; 32]) {
-    POOL5_PAYWORD_D12_VK.get_or_init(|| inflate_payword_vk(POOL5_PAYWORD_D12_WPRG_GZ, 2_900_000))
+    crate::pool5_banked::banked_vk(crate::pool5_banked::BankedCircuit::PayWord, POOL5_QUAD_DEPTH)
+        .expect("dreggference-wire ships the banked PayWord key at depth 12")
 }
 
 /// Synthesize a `Pool5PayWordSettleWitness`, mix operating-system `/dev/urandom` CSPRNG entropy
 /// into `entropy`, generate a `dsig-solana-wire` HVZK proof (`Everyday80` or `Standard128`)
-/// against the pinned Lean-emitted `pool5PayWordWprg`, and self-verify it locally.
+/// under the banked PayWord key a Solana pool registers, and self-verify it locally.
 #[cfg(feature = "std")]
 pub fn prove_pool5_payword_settle(
     wit: &Pool5PayWordSettleWitness,
@@ -1023,29 +1002,27 @@ pub fn prove_pool5_payword_settle(
         &[],
     )
     .fill(&mut mixed_seed);
-    let (vk_payload, vk_digest) = match wit.depth {
-        2 => pool5_payword_d2_vk(),
-        POOL5_QUAD_DEPTH => pool5_payword_d12_vk(),
-        _ => return Err(Pool5Error::InvalidDepth.into()),
-    };
+    if wit.depth != 2 && wit.depth != POOL5_QUAD_DEPTH {
+        return Err(Pool5Error::InvalidDepth.into());
+    }
     let (stmt, trace) = synthesize_pool5_payword_witness(wit)?;
     let pub_raw = stmt.public_words();
     let mut pub_words = [(0u16, 0u64); POOL5_PAYWORD_PUB_WORDS];
     for (i, &word) in pub_raw.iter().enumerate() {
         pub_words[i] = (i as u16, word);
     }
-    let proved = dsig_solana_wire::prover::prove_solana_slab_with_tier(
-        vk_payload,
-        &trace,
-        &pub_words,
+    let proved = crate::pool5_banked::prove_banked_sbf(
+        crate::pool5_banked::BankedCircuit::PayWord,
+        wit.depth,
+        &[&trace],
+        &[&pub_words],
         tier,
         &mixed_seed,
-    );
-    if proved.vk_digest != *vk_digest || proved.statements_root != stmt.statements_root() {
+    )
+    .ok_or(Pool5PayWordError::VerificationFailed)?;
+    if proved.statements_root != stmt.statements_root() {
         return Err(Pool5PayWordError::VerificationFailed);
     }
-    dsig_solana_wire::prover::verify_solana_slab_host_min_tier(vk_payload, &proved, tier)
-        .map_err(|_| Pool5PayWordError::VerificationFailed)?;
     Ok((stmt, proved))
 }
 
@@ -1319,7 +1296,7 @@ mod tests {
         assert_eq!(stmt_p128, stmt);
         assert!(vk_payload.len() > 1000);
         println!(
-            "pool5_payword d=12 s=16 (12,814 words, vk={} B): Ev80 prove+verify={d12_ev80_ms:.1}ms proof_bytes={} | S128 prove+verify={d12_s128_ms:.1}ms proof_bytes={}",
+            "pool5_payword d=12 s=16 banked (vk={} B): Ev80 prove+verify={d12_ev80_ms:.1}ms proof_bytes={} | S128 prove+verify={d12_s128_ms:.1}ms proof_bytes={}",
             vk_payload.len(),
             proof_d12.proof_bytes.len(),
             proof_d12_s128.proof_bytes.len(),
@@ -1384,19 +1361,20 @@ mod tests {
         for (i, &word) in pub_raw.iter().enumerate() {
             pub_words[i] = (i as u16, word);
         }
-        let (vk_payload, _) = pool5_payword_d2_vk();
         let tampered_prove = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            dsig_solana_wire::prover::prove_solana_slab_with_tier(
-                vk_payload,
-                &tampered_trace,
-                &pub_words,
+            crate::pool5_banked::prove_banked_sbf(
+                crate::pool5_banked::BankedCircuit::PayWord,
+                2,
+                &[&tampered_trace],
+                &[&pub_words],
                 SolanaSecurityTier::Everyday80,
                 &[0x7Au8; 32],
             )
+            .expect("banked PayWord proof")
         }));
         assert!(
             tampered_prove.is_err(),
-            "tampered k trace must violate Lean-emitted WPRG AND rows!"
+            "tampered k trace must violate the Lean-emitted rows"
         );
     }
 
@@ -1434,7 +1412,6 @@ mod tests {
     #[test]
     fn pool5_payword_settle_mode_and_settler_key_are_enforced_by_the_circuit() {
         let wit = build_fixture(2, 8, 4, 1_000, 8_000);
-        let (vk_payload, _) = pool5_payword_d2_vk();
         let prove_raw = |stmt: &Pool5PayWordSettlePublic, trace: &[u64]| {
             let pub_raw = stmt.public_words();
             let mut pub_words = [(0u16, 0u64); POOL5_PAYWORD_PUB_WORDS];
@@ -1442,13 +1419,15 @@ mod tests {
                 pub_words[i] = (i as u16, word);
             }
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                dsig_solana_wire::prover::prove_solana_slab_with_tier(
-                    vk_payload,
-                    trace,
-                    &pub_words,
+                crate::pool5_banked::prove_banked_sbf(
+                    crate::pool5_banked::BankedCircuit::PayWord,
+                    2,
+                    &[trace],
+                    &[&pub_words],
                     SolanaSecurityTier::Everyday80,
                     &[0x7Bu8; 32],
                 )
+                .expect("banked PayWord proof")
             }))
         };
 

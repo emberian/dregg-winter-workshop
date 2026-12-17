@@ -2351,45 +2351,24 @@ pub fn synthesize_coreceipt_fill_witness(
     wit.build_statement_and_trace()
 }
 
-/// Single-source Lean-emitted depth-2 unified `CoReceiptFill` `WPRG` v1 circuit (`4,379` words, `4,375` rows).
-#[cfg(feature = "std")]
-pub static CORECEIPT_FILL_D2_WPRG_GZ: &[u8] =
-    include_bytes!("../artifacts/coreceipt_fill_d2.wprg.gz");
-
-/// Single-source Lean-emitted depth-12 unified `CoReceiptFill` `WPRG` v1 circuit (`7,829` words, `7,885` rows).
-#[cfg(feature = "std")]
-pub static CORECEIPT_FILL_D12_WPRG_GZ: &[u8] =
-    include_bytes!("../artifacts/coreceipt_fill_d12.wprg.gz");
-
-#[cfg(feature = "std")]
-static CORECEIPT_FILL_D2_VK: std::sync::OnceLock<(Vec<u8>, [u8; 32])> = std::sync::OnceLock::new();
-#[cfg(feature = "std")]
-static CORECEIPT_FILL_D12_VK: std::sync::OnceLock<(Vec<u8>, [u8; 32])> = std::sync::OnceLock::new();
-
-#[cfg(feature = "std")]
-fn inflate_coreceipt_vk(gz: &[u8], cap: usize) -> (Vec<u8>, [u8; 32]) {
-    use std::io::Read;
-    let mut dec = flate2::read::GzDecoder::new(gz);
-    let mut wprg = Vec::with_capacity(cap);
-    dec.read_to_end(&mut wprg)
-        .expect("embedded Lean coreceipt_fill WPRG gzip must decompress");
-    dsig_solana_wire::prover::encode_vk_payload(&wprg, &[], &[])
-}
-
-/// Lazily decompress and return the cached `(vk_payload, vk_digest)` of `coReceiptFillCircuit 2`.
+/// `(vk_payload, vk_digest)` of the banked `coReceiptFillCircuit 2` (Lean
+/// `PoolBanked.coReceiptFillBanked`, `crate::pool5_banked`), the key a depth-2 test pool registers.
 #[cfg(feature = "std")]
 pub fn coreceipt_fill_d2_vk() -> &'static (Vec<u8>, [u8; 32]) {
-    CORECEIPT_FILL_D2_VK.get_or_init(|| inflate_coreceipt_vk(CORECEIPT_FILL_D2_WPRG_GZ, 1_000_000))
+    crate::pool5_banked::banked_vk(crate::pool5_banked::BankedCircuit::Fill, 2)
+        .expect("dreggference-wire ships the banked Fill key at depth 2")
 }
 
-/// Lazily decompress and return the cached `(vk_payload, vk_digest)` of `coReceiptFillCircuit 12`.
+/// `(vk_payload, vk_digest)` of the banked `coReceiptFillCircuit 12`, the key a Solana pool
+/// registers for Fill / Cancel / Reclaim (opcode `101`).
 #[cfg(feature = "std")]
 pub fn coreceipt_fill_d12_vk() -> &'static (Vec<u8>, [u8; 32]) {
-    CORECEIPT_FILL_D12_VK.get_or_init(|| inflate_coreceipt_vk(CORECEIPT_FILL_D12_WPRG_GZ, 1_800_000))
+    crate::pool5_banked::banked_vk(crate::pool5_banked::BankedCircuit::Fill, POOL5_QUAD_DEPTH)
+        .expect("dreggference-wire ships the banked Fill key at depth 12")
 }
 
 /// Synthesize a `CoReceiptFillWitness`, generate a `dsig-solana-wire` HVZK proof (`Everyday80` or
-/// `Standard128`) against the pinned Lean-emitted `coReceiptFillWprg`, and self-verify it locally.
+/// `Standard128`) under the banked Fill key a Solana pool registers, and self-verify it locally.
 #[cfg(feature = "std")]
 pub fn prove_coreceipt_fill(
     wit: &CoReceiptFillWitness,
@@ -2399,29 +2378,27 @@ pub fn prove_coreceipt_fill(
     if is_zero_32(entropy) {
         return Err(CoReceiptFlashError::InvalidTerms);
     }
-    let (vk_payload, vk_digest) = match wit.depth {
-        2 => coreceipt_fill_d2_vk(),
-        POOL5_QUAD_DEPTH => coreceipt_fill_d12_vk(),
-        _ => return Err(Pool5Error::InvalidDepth.into()),
-    };
+    if wit.depth != 2 && wit.depth != POOL5_QUAD_DEPTH {
+        return Err(Pool5Error::InvalidDepth.into());
+    }
     let (stmt, trace) = synthesize_coreceipt_fill_witness(wit)?;
     let pub_raw = stmt.public_words();
     let mut pub_words = [(0u16, 0u64); CORECEIPT_FILL_PUB_WORDS];
     for (i, &word) in pub_raw.iter().enumerate() {
         pub_words[i] = (i as u16, word);
     }
-    let proved = dsig_solana_wire::prover::prove_solana_slab_with_tier(
-        vk_payload,
-        &trace,
-        &pub_words,
+    let proved = crate::pool5_banked::prove_banked_sbf(
+        crate::pool5_banked::BankedCircuit::Fill,
+        wit.depth,
+        &[&trace],
+        &[&pub_words],
         tier,
         entropy,
-    );
-    if proved.vk_digest != *vk_digest || proved.statements_root != stmt.statements_root() {
+    )
+    .ok_or(CoReceiptFlashError::InvalidTerms)?;
+    if proved.statements_root != stmt.statements_root() {
         return Err(CoReceiptFlashError::InvalidTerms);
     }
-    dsig_solana_wire::prover::verify_solana_slab_host_min_tier(vk_payload, &proved, tier)
-        .map_err(|_| CoReceiptFlashError::InvalidTerms)?;
     Ok((stmt, proved))
 }
 
@@ -2643,56 +2620,18 @@ mod tests {
         assert!(CancelOrReclaimCoReceiptHead::parse(&c_wire[1..]).is_some());
     }
 
+    /// Every row of the banked Fill key at `depth` holds on the banked witness of the flat trace
+    /// `trace`; returns the row count, panics on the first failing row.
     #[cfg(feature = "std")]
-    fn check_wprg_v1_rows(wprg: &[u8], trace: &[u64]) -> usize {
-        assert_eq!(&wprg[0..4], b"WPRG");
-        let rd32 = |off: usize| u32::from_le_bytes(wprg[off..off + 4].try_into().unwrap()) as usize;
-        assert_eq!(rd32(4), 1);
-        let num_words = rd32(8);
-        let rows = rd32(24);
-        assert_eq!(num_words, trace.len());
-        let lins = 3 * rows;
-        let const_off = 36;
-        let offsets_off = const_off + 8 * lins;
-        let terms_off = offsets_off + 4 * (lins + 1);
-        let eval_shift = |val: u64, tag: u8, arg: u8| -> u64 {
-            match tag {
-                0 => val,
-                1 => if arg >= 64 { 0 } else { val << arg },
-                2 => if arg >= 64 { 0 } else { val >> arg },
-                3 => ((val as i64) >> arg.min(63)) as u64,
-                5 => val.rotate_right(u32::from(arg % 64)),
-                _ => panic!("unexpected WPRG shift op ({tag}, {arg})"),
-            }
-        };
-        let eval_lin = |l: usize| -> u64 {
-            let mut acc = u64::from_le_bytes(
-                wprg[const_off + 8 * l..const_off + 8 * (l + 1)]
-                    .try_into()
-                    .unwrap(),
-            );
-            let start = rd32(offsets_off + 4 * l);
-            let end = rd32(offsets_off + 4 * (l + 1));
-            for t in start..end {
-                let toff = terms_off + 6 * t;
-                let idx = rd32(toff);
-                let tag = wprg[toff + 4];
-                let arg = wprg[toff + 5];
-                acc ^= eval_shift(trace[idx], tag, arg);
-            }
-            acc
-        };
-        for r in 0..rows {
-            let a = eval_lin(3 * r);
-            let b = eval_lin(3 * r + 1);
-            let c = eval_lin(3 * r + 2);
-            assert_eq!(
-                (a & b) ^ c,
-                0,
-                "CoReceiptFill WPRG row {r} failed: a={a:#018x}, b={b:#018x}, c={c:#018x}"
-            );
-        }
-        rows
+    fn check_banked_rows(depth: usize, trace: &[u64]) -> usize {
+        use crate::pool5_banked::{banked_sbf_vk, banked_witness, BankedCircuit};
+        let (vk, _) = banked_sbf_vk(BankedCircuit::Fill, depth).unwrap();
+        let rows = dsig_solana_wire::prover::host_rows(
+            &dsig_solana_wire::wprg::VkView::parse(vk).unwrap(),
+        );
+        let w = banked_witness(BankedCircuit::Fill, depth, trace).expect("banked Fill witness");
+        assert!(dsig_solana_wire::prover::host_rows_hold(&rows, &w), "banked Fill rows hold");
+        rows.len()
     }
 
     #[test]
@@ -2806,18 +2745,10 @@ mod tests {
 
     #[cfg(feature = "std")]
     #[test]
-    fn embedded_lean_coreceipt_fill_d2_and_d12_wprg_parity_fill_and_cancel_and_statements_root() {
+    fn banked_lean_coreceipt_fill_d2_and_d12_rows_hold_for_fill_and_cancel_and_statements_root() {
         use crate::pool5::{pool5_scope, SparsePool5Tree};
-        use std::io::Read;
 
-        for (gz, depth, expected_rows) in [
-            (CORECEIPT_FILL_D2_WPRG_GZ, 2usize, 4_375usize),
-            (CORECEIPT_FILL_D12_WPRG_GZ, POOL5_QUAD_DEPTH, 7_885usize),
-        ] {
-            let mut dec = flate2::read::GzDecoder::new(gz);
-            let mut wprg = Vec::new();
-            dec.read_to_end(&mut wprg)
-                .expect("decompress embedded coreceipt_fill wprg");
+        for depth in [2usize, POOL5_QUAD_DEPTH] {
 
             let (sk, guard, maker_owner) = sample_maker_creds();
             let terms = sample_terms();
@@ -2903,7 +2834,7 @@ mod tests {
                 binding,
             };
             let (stmt_f, trace_f) = synthesize_coreceipt_fill_witness(&wit_fill).unwrap();
-            assert_eq!(check_wprg_v1_rows(&wprg, &trace_f), expected_rows);
+            assert!(check_banked_rows(depth, &trace_f) > 0);
             assert_eq!(
                 stmt_f.statements_root(),
                 coreceipt_fill_statements_root(
@@ -2960,7 +2891,7 @@ mod tests {
                         u64::from_le_bytes(forged_cm[8 * i..8 * i + 8].try_into().unwrap());
                 }
                 assert!(
-                    std::panic::catch_unwind(|| check_wprg_v1_rows(&wprg, &forged)).is_err(),
+                    std::panic::catch_unwind(|| check_banked_rows(depth, &forged)).is_err(),
                     "a proceeds commitment under a solver-chosen salt must violate the rows"
                 );
             }
@@ -3006,7 +2937,7 @@ mod tests {
                     binding: c_bind,
                 };
                 let (stmt_c, trace_c) = synthesize_coreceipt_fill_witness(&wit_c).unwrap();
-                assert_eq!(check_wprg_v1_rows(&wprg, &trace_c), expected_rows);
+                assert!(check_banked_rows(depth, &trace_c) > 0);
                 assert_eq!(stmt_c.nf, stmt_f.nf);
                 assert_eq!(
                     stmt_c.statements_root(),
@@ -3034,13 +2965,13 @@ mod tests {
             let mut forged_bus = trace_f.clone();
             forged_bus[32] = 0; // attempt witness substitution on min_buy_req
             assert!(
-                std::panic::catch_unwind(|| check_wprg_v1_rows(&wprg, &forged_bus)).is_err(),
+                std::panic::catch_unwind(|| check_banked_rows(depth, &forged_bus)).is_err(),
                 "Lean CoReceiptFill WPRG must reject forged public min_buy_req"
             );
             let mut forged_over = trace_f;
             forged_over[22] = 1_001; // out_amount > rem_sell_before
             assert!(
-                std::panic::catch_unwind(|| check_wprg_v1_rows(&wprg, &forged_over)).is_err(),
+                std::panic::catch_unwind(|| check_banked_rows(depth, &forged_over)).is_err(),
                 "Lean CoReceiptFill WPRG must reject forged overfill"
             );
         }
