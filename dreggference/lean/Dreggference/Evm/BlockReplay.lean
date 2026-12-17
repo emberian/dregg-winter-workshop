@@ -16,7 +16,9 @@ From the trace it collects what each transaction reached: the account of every f
 receipt, and the accounts and slots the execution reached that the recording's touched set
 lacks; after the block, every account of Jaune's final state that the touched set lacks, and,
 for each touched account and slot, Jaune's final value against the value the recorded nodes prove
-under header `N`'s state root.
+under header `N`'s state root. With `--missing <file>` it writes what the execution reached beyond
+the touched set, one account (`0x<address>`) or slot (`0x<address> 0x<slot>`) per line, the form
+`ethcap record --extra` reads.
 -/
 
 namespace Dreggference.Evm.BlockReplay
@@ -76,7 +78,7 @@ def touchedSets (r : Loaded) : Std.HashSet Address × Std.HashSet (Address × U2
   r.touched.foldl (init := ({}, {})) fun (as, ks) t =>
     (as.insert t.address, t.slots.foldl (fun ks k => ks.insert (t.address, k)) ks)
 
-def run (dir : System.FilePath) : IO UInt32 := do
+def run (dir : System.FilePath) (missingOut : Option System.FilePath) : IO UInt32 := do
   let r ← load dir
   let state ← liftE "pre-state" (preState r)
   IO.println s!"block {r.number} fork {repr r.fork}: {r.transactions.size} transactions, \
@@ -159,6 +161,12 @@ def run (dir : System.FilePath) : IO UInt32 := do
   IO.println s!"post-state: {accOk} of {r.touched.size} touched accounts and {slotOk} of {slotN} \
     touched slots equal what header N's state root proves; {extra.length} accounts of Jaune's \
     final state are outside the touched set {extra.map (addrHex ·.1)}"
+  -- What the execution reached beyond the recording, as `ethcap record --extra` reads it.
+  if let some out := missingOut then
+    let accs := (missingAcc.toList ++ extra.map (·.1)).map addrHex
+    let slots := missingSlot.toList.map fun (a, k) => s!"{addrHex a} {hex k.toBytes}"
+    IO.FS.writeFile out (String.intercalate "\n" (accs ++ slots) ++ "\n")
+    IO.println s!"wrote {accs.length} accounts and {slots.length} slots to {out}"
   let clean := agree == r.transactions.size && missingAcc.isEmpty && missingSlot.isEmpty &&
     accOk == r.touched.size && slotOk == slotN && extra.isEmpty
   return if clean then 0 else 1
@@ -167,5 +175,6 @@ end Dreggference.Evm.BlockReplay
 
 def main (args : List String) : IO UInt32 := do
   match args with
-  | [dir] => Dreggference.Evm.BlockReplay.run dir
-  | _ => IO.eprintln "usage: evm-block-replay <consensus/ethcap/mainnet/N>"; return 2
+  | [dir] => Dreggference.Evm.BlockReplay.run dir none
+  | [dir, "--missing", out] => Dreggference.Evm.BlockReplay.run dir (some out)
+  | _ => IO.eprintln "usage: evm-block-replay <consensus/ethcap/mainnet/N> [--missing <file>]"; return 2

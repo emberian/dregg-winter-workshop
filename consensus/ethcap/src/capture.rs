@@ -51,7 +51,14 @@ fn take_proof(nodes: &mut Nodes, proof: &Value) -> Result<(), String> {
     Ok(())
 }
 
-pub fn record(endpoint: &str, trace_endpoint: &str, proof_endpoints: &[String], block: Option<u64>, out: &Path) -> Result<u64, String> {
+pub fn record(
+    endpoint: &str,
+    trace_endpoint: &str,
+    proof_endpoints: &[String],
+    block: Option<u64>,
+    extra: &[([u8; 20], Option<H256>)],
+    out: &Path,
+) -> Result<u64, String> {
     let mut rpc = Rpc::new(endpoint);
     let mut tracer = Rpc::new(trace_endpoint);
     let head = u64::from_str_radix(rpc.call("eth_blockNumber", json!([]))?.as_str().ok_or("blockNumber")?.trim_start_matches("0x"), 16)
@@ -131,6 +138,14 @@ pub fn record(endpoint: &str, trace_endpoint: &str, proof_endpoints: &[String], 
     touched.entry(miner).or_default();
     for w in &withdrawals {
         touched.entry(w.address.as_slice().try_into().unwrap()).or_default();
+    }
+    // What a replay of this block reached beyond an earlier recording of it (`evm-block-replay
+    // --missing`): Jaune's execution names these, so they belong to the touched set.
+    for (a, s) in extra {
+        let e = touched.entry(*a).or_default();
+        if let Some(s) = s {
+            e.insert(*s);
+        }
     }
     let touched: Vec<Touched> = touched.into_iter().map(|(address, slots)| Touched { address, slots }).collect();
     let nslots: usize = touched.iter().map(|t| t.slots.len()).sum();
@@ -212,10 +227,11 @@ pub fn record(endpoint: &str, trace_endpoint: &str, proof_endpoints: &[String], 
     let dir = out.join(n.to_string());
     fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let provenance = format!(
-        "Ethereum mainnet block {n}, recorded at head {head}: headers, raw transactions, receipts, headers, transactions, receipts and code at {} from {endpoint} (eth_getBlockByNumber, eth_getRawTransactionByBlockNumberAndIndex, eth_getBlockReceipts, eth_getCode); proofs at {} and {n} (eth_getProof) from {}; touched set from {trace_endpoint} debug_traceBlockByNumber prestateTracer plus the block's system accounts",
+        "Ethereum mainnet block {n}, recorded at head {head}: headers, raw transactions, receipts and withdrawals, and code at {}, from {endpoint} (eth_getBlockByNumber, eth_getRawTransactionByBlockNumberAndIndex, eth_getBlockReceipts, eth_getCode); proofs at {} and {n} (eth_getProof) from {}; touched set from {trace_endpoint} debug_traceBlockByNumber prestateTracer plus the block's system accounts{}",
         n - 1,
         n - 1,
-        proof_endpoints.join(", ")
+        proof_endpoints.join(", "),
+        if extra.is_empty() { String::new() } else { format!(" and the {} accounts and slots Jaune's replay of the block reached beyond them (evm-block-replay --missing)", extra.len()) }
     );
     let bj = recording::block_json(n, &hash, fork, &provenance, &headers, &txs, &withdrawals, &receipts, &touched);
     let text = serde_json::to_string_pretty(&bj).map_err(|e| e.to_string())? + "\n";
@@ -286,4 +302,19 @@ pub fn verify_contracts(dir: &Path) -> Result<usize, String> {
         n += 1;
     }
     Ok(n)
+}
+
+/// Read the accounts (`0x<address>`) and slots (`0x<address> 0x<slot>`) of `evm-block-replay
+/// --missing`, one per line.
+pub fn read_extra(path: &Path) -> Result<Vec<([u8; 20], Option<H256>)>, String> {
+    let text = fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    text.lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| {
+            let mut w = l.split_whitespace();
+            let a = addr(w.next().unwrap_or(""))?;
+            let s = w.next().map(h256).transpose()?;
+            Ok((a, s))
+        })
+        .collect()
 }

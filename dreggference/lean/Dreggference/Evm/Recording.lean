@@ -1,6 +1,6 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import Jaune.T8n
-import Jaune.MessageCall.Trace
+import Dreggference.Evm.FastRun
 import Lean.Data.Json
 import Std.Data.HashMap
 import Std.Data.HashSet
@@ -29,10 +29,10 @@ Jaune's blockchain-mode driver `T8n.runBlockchainWith`: the pre-execution system
 (`T8n.preExecutionOperations`), each transaction, the withdrawals
 (`T8n.postExecutionOperations`), the request calls (`T8n.requestOperations`), then the
 access-list steps, every one through `Body.step` except the transactions. Each transaction runs
-through Jaune's traced runner `Trace.runTransaction`, whose result carries
-`erases : value = Transaction.run block state bout tx index`, so the prefix that follows is
-`Body.step`'s for that transaction; the trace's events go to a caller's sink, which only
-observes.
+through `FastRun.runTransaction` (Jaune's traced runner with one jump-destination table per
+frame), whose result carries `erases : value = Transaction.run block state bout tx index`, so the
+prefix that follows is `Body.step`'s for that transaction; the trace's events go to a caller's
+sink, which only observes.
 -/
 
 namespace Dreggference.Evm.Recording
@@ -377,6 +377,19 @@ def preState (r : Loaded) : Except String State := do
 
 /-! ## Running the block -/
 
+/-- A signed transaction as `eth_getRawTransaction*` gives it: a legacy transaction is its RLP
+list, a typed one its EIP-2718 envelope. Each goes through Jaune's strict decoder for that
+slot form (`Rlp.Item.toExceptTransaction`). -/
+def decodeRaw (raw : Bytes) : Except TransitionError Jaune.Transaction :=
+  match raw with
+  | b :: _ =>
+    if b ≥ 0xc0 then
+      match Bytes.toRlpItem? raw with
+      | some it => it.toExceptTransaction
+      | none => .error (.decode (DecodeError.structure "legacy transaction" "not one RLP item"))
+    else Bytes.toExceptTransaction raw
+  | [] => Bytes.toExceptTransaction raw
+
 /-- One transaction's replay. -/
 structure TxRun where
   index : Nat
@@ -402,10 +415,10 @@ def replay {σ : Type} (r : Loaded) (state : State) (sink : Nat → Trace.Event 
   let mut out : Array (TxRun × σ) := Array.mkEmpty r.transactions.size
   let mut accepted := 0
   for raw in r.transactions, i in [0:r.transactions.size] do
-    match Bytes.toExceptTransaction raw with
+    match decodeRaw raw with
     | .error e => out := out.push (⟨i, some s!"decode: {e.render}", false, 0, []⟩, init i)
     | .ok tx =>
-      let (cert, obs) := (Trace.runTransaction (m := StateM σ) (sink i) (fun _ => pure ()) block
+      let (cert, obs) := (FastRun.runTransaction (m := StateM σ) (sink i) (fun _ => pure ()) block
         p.state p.toBlockOutput tx accepted s!"tx{i}").run (init i)
       match cert.value with
       | .error e => out := out.push (⟨i, some e.render, false, 0, []⟩, obs)
