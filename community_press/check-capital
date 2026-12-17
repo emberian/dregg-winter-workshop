@@ -1,0 +1,28 @@
+#!/usr/bin/env python3
+"""Run the D12 capital experiment with the existing isolated SDK projection."""
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+here = Path(__file__).resolve().parent
+repo = here.parent
+env = os.environ.copy()
+env['DREGG_CLAIM_DEPS'] = str(Path(env.get('DREGG_CLAIM_DEPS',repo/'target/debug/deps')).resolve())
+with tempfile.TemporaryDirectory(prefix='press-capital-') as tmp:
+    # Reuse the exact warm-dependency selection, source projection and
+    # receipt checks. Replace only the example driver in a private tree.
+    root = Path(tmp)
+    runner = root/'scripts/check-pool5-claim-only'
+    fixture = root/'dreggference/scripts/pool5_claim_only.rs'
+    runner.parent.mkdir()
+    fixture.parent.mkdir(parents=True)
+    for path in ('panzk', 'dreggference/crates'):
+        (root/path).symlink_to(repo/path, target_is_directory=True)
+    runner.write_bytes((repo/runner.relative_to(root)).read_bytes())
+    helpers = (repo/fixture.relative_to(root)).read_text()
+    assert helpers.count('fn run(dir: &Path, k: u32)') == 1
+    fixture.write_text(helpers.split('fn run(dir: &Path, k: u32)')[0] +
+                       (here/'capital.rs').read_text())
+    subprocess.run([sys.executable, runner], env=env, check=True)
