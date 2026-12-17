@@ -13,6 +13,8 @@
 //! ARX_FLOOR_MODE=transparent|hiding         SlabProver, or ZkSlabProver at Everyday80
 //! ARX_FLOOR_TARGET=classical128|conventional128   transparent mode's opening target
 //! ARX_FLOOR_RATE=1..4                       transparent mode: code rate 2^-r instead of the plan's
+//! ARX_FLOOR_OPEN=direct|batch               transparent mode: the claims go straight to the opening
+//!                                           (SlabProver::open_direct, the default) or through the claim batch
 //! ARX_FLOOR_TRIALS=3
 //! DSIG_THREADS=1 DSIG_SLAB_TRACE=1 DSIG_PCS_TRACE=1
 //! cargo test -p dsig-slab --features comparison-params --test arx_floor_bench -- --ignored --nocapture
@@ -66,6 +68,8 @@ struct Config {
     mode: Mode,
     target: BinTarget,
     rate: Option<usize>,
+    /// The claims go to the opening without the claim batch.
+    direct: bool,
     trials: usize,
 }
 
@@ -87,7 +91,12 @@ fn config() -> Config {
     };
     let rate = env("ARX_FLOOR_RATE").map(|v| v.parse().expect("ARX_FLOOR_RATE"));
     let trials = env("ARX_FLOOR_TRIALS").map_or(3, |v| v.parse().expect("ARX_FLOOR_TRIALS"));
-    Config { mode, target, rate, trials }
+    let direct = match env("ARX_FLOOR_OPEN").as_deref() {
+        None | Some("direct") => true,
+        Some("batch") => false,
+        Some(other) => panic!("ARX_FLOOR_OPEN={other}"),
+    };
+    Config { mode, target, rate, direct, trials }
 }
 
 /// The opening parameters of a `2^bit_vars`-bit table: the target's plan row, or at
@@ -124,7 +133,7 @@ where
             let proof = sp.run(co, &mut rng, &mut tp).expect("proves");
             out.run = t0.elapsed().as_secs_f64();
             let t0 = Instant::now();
-            let opening = sp.open(&mut tp).expect("opens");
+            let opening = if cfg.direct { sp.open_direct(&mut tp) } else { sp.open(&mut tp) }.expect("opens");
             out.open = t0.elapsed().as_secs_f64();
             out.bytes = opening.to_bytes().len();
             if cfg.target.is_deployable() {
@@ -132,7 +141,7 @@ where
                 let mut tv = BinTranscript::new(b"arx-floor");
                 let mut sv = SlabVerifier::new_with_params(layout.clone(), &opening.commitment, params, b"s", &mut tv).expect("binds");
                 sv.run(co, &proof, &mut tv).expect("the run verifies");
-                sv.finish(&opening, &mut tv).expect("the opening verifies");
+                if cfg.direct { sv.finish_direct(&opening, &mut tv) } else { sv.finish(&opening, &mut tv) }.expect("the opening verifies");
                 out.verify = t0.elapsed().as_secs_f64();
             }
         }
@@ -195,7 +204,8 @@ fn report(cfg: &Config, name: &str, log_n: usize, ands: usize, layout: &Layout, 
     let shape = match cfg.mode {
         Mode::Transparent => {
             let p = pcs_params(cfg, bit_vars);
-            format!("{:?} rate 1/{} {} queries {} pow bits", cfg.target, 1usize << p.log_inv_rate, p.queries, p.pow_bits)
+            let open = if cfg.direct { "direct" } else { "claim batch" };
+            format!("{:?} rate 1/{} {} queries {} pow bits, {open}", cfg.target, 1usize << p.log_inv_rate, p.queries, p.pow_bits)
         }
         Mode::Hiding => "hiding Everyday80".to_string(),
     };
