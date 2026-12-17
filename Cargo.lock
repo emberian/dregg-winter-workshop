@@ -5965,7 +5965,7 @@ dependencies = [
 [[package]]
 name = "pqtlsn-wire"
 version = "0.1.0"
-source = "git+https://github.com/emberian/pqtlsn.git?rev=41850937e0cad44559ff0f99f8e067a69e1c7dbf#41850937e0cad44559ff0f99f8e067a69e1c7dbf"
+source = "git+https://github.com/emberian/pqtlsn.git?rev=296709103ac728834a562b2f72ebd53415d8da29#296709103ac728834a562b2f72ebd53415d8da29"
 
 [[package]]
 name = "primefield"

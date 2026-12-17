@@ -680,6 +680,28 @@ fn dns_name_matches(pattern: &str, sni_hostname: &[u8]) -> bool {
     !pattern.contains(&b'*') && pattern.eq_ignore_ascii_case(sni_hostname)
 }
 
+/// The leaf is an end-entity signing certificate (no CA, `digitalSignature` permitted if it
+/// says) with a `subjectAltName` `dNSName` matching `server_name` (no common-name fallback).
+pub(crate) fn check_leaf_for_server_name(
+    leaf: &x509_parser::certificate::X509Certificate<'_>,
+    server_name: &[u8],
+) -> Result<(), ZkTlsError> {
+    tee_verify_core::x509_chain::check_end_entity_signing_leaf(leaf).map_err(ZkTlsError::Handshake)?;
+    let names = match leaf.subject_alternative_name() {
+        Ok(Some(san)) => san.value.general_names.clone(),
+        Ok(None) => return certificate("the leaf names no subjectAltName"),
+        Err(e) => return certificate(format!("a malformed leaf subjectAltName: {e}")),
+    };
+    let named = names.iter().any(|name| match name {
+        x509_parser::extensions::GeneralName::DNSName(dns) => dns_name_matches(dns, server_name),
+        _ => false,
+    });
+    if !named {
+        return certificate("no subjectAltName of the leaf matches the server name");
+    }
+    Ok(())
+}
+
 /// Check the server's chain and `CertificateVerify` natively, as a notary does before it signs
 /// anything about the session:
 ///
@@ -752,21 +774,9 @@ fn verify_leaf_for_server(
     leaf: &x509_parser::certificate::X509Certificate<'_>,
     evidence: &ServerCertificateEvidence,
 ) -> Result<(), ZkTlsError> {
-    use tee_verify_core::x509_chain::{PssHash, check_end_entity_signing_leaf, verify_rsa_pss};
+    use tee_verify_core::x509_chain::{PssHash, verify_rsa_pss};
 
-    check_end_entity_signing_leaf(leaf).map_err(ZkTlsError::Handshake)?;
-    let names = match leaf.subject_alternative_name() {
-        Ok(Some(san)) => san.value.general_names.clone(),
-        Ok(None) => return certificate("the leaf names no subjectAltName"),
-        Err(e) => return certificate(format!("a malformed leaf subjectAltName: {e}")),
-    };
-    let named = names.iter().any(|name| match name {
-        x509_parser::extensions::GeneralName::DNSName(dns) => dns_name_matches(dns, &evidence.sni_hostname),
-        _ => false,
-    });
-    if !named {
-        return certificate("no subjectAltName of the leaf matches the server name");
-    }
+    check_leaf_for_server_name(leaf, &evidence.sni_hostname)?;
 
     let spki = leaf.public_key();
     let algorithm = spki.algorithm.algorithm.to_id_string();

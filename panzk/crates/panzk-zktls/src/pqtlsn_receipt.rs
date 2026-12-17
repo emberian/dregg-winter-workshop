@@ -26,8 +26,8 @@
 //!   disclosed `CATS_0` recomputes `cats_commit` and opens the request records to the attested
 //!   templates (every public byte as the seats checked it).
 //!
-//! The WebPKI chain is checked separately ([`verify_chain`]), under roots the verifier chooses;
-//! the seats' roots are not in the statement.
+//! The WebPKI chain is checked separately ([`verify_chain`], this crate's path validation), under
+//! roots the verifier chooses: the seats' roots are not in the statement.
 //!
 //! Consumers that read a response today read it from the disclosed `SATS_0`
 //! ([`VerifiedReceipt::response`]); the witnessed-call proof (`PanZk.WitnessedCall.Statement`,
@@ -36,7 +36,11 @@
 
 pub use pqtlsn_wire;
 use pqtlsn_wire::Keccak;
-use pqtlsn_wire::statement::{Shared, Statement};
+use pqtlsn_wire::receipt::Receipt;
+use pqtlsn_wire::signed::Signed;
+use pqtlsn_wire::statement::{Release, Shared, Statement};
+use pqtlsn_wire::template::Template;
+use sha2::Digest as _;
 
 use crate::ZkTlsError;
 use crate::aead::{chacha20_poly1305_encrypt, chacha20_xor};
@@ -217,4 +221,174 @@ pub fn open_stream(secret: &[u8; 32], records: &[Vec<u8>]) -> Result<OpenedStrea
         }
     }
     Ok(out)
+}
+
+/// A receipt that verified (see the module documentation for what was checked).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VerifiedReceipt {
+    /// The receipt as pqtlsn parsed it.
+    pub receipt: Receipt,
+    /// The statement the seats signed.
+    pub statement: Shared,
+    /// Its bytes, as signed.
+    pub statement_bytes: Vec<u8>,
+    /// The DNS name the seats checked the certificate and the SNI against.
+    pub server_name: Vec<u8>,
+    /// SHA-256 of the leaf certificate's SubjectPublicKeyInfo.
+    pub server_key: [u8; 32],
+    /// The seats whose signature verified.
+    pub signers: Vec<usize>,
+    /// The requests as every seat checked them: the plaintext with every private byte zero, and
+    /// the private ranges.
+    pub requests: Vec<Template>,
+    /// The response, opened under the disclosed `SATS_0`.
+    pub response: Option<OpenedStream>,
+    /// The request, opened under the disclosed `CATS_0`, private bytes included.
+    pub request: Option<OpenedStream>,
+}
+
+/// Read `bytes` as a `pqtlsn-receipt/6` and check it under `pins` (SHA3-256 of each seat's
+/// ML-DSA-87 key, seat by seat). The statement must be a shared handshake with a relayed release
+/// (kind 1: the seats signed the response commitment) over `TLS_CHACHA20_POLY1305_SHA256`.
+pub fn verify_receipt(bytes: &[u8], pins: &[[u8; 32]]) -> Result<VerifiedReceipt, ZkTlsError> {
+    let h = PqtlsnKeccak;
+    let receipt = Receipt::from_bytes(bytes).or_else(|e| refused(format!("not a pqtlsn receipt: {e}")))?;
+    let signed = Signed::parse(&h, &receipt.signed_message).or_else(|e| refused(format!("the signed message does not parse: {e:?}")))?;
+    let Statement::Shared(st) = signed.statement else { return refused("a resumed statement has no shared handshake") };
+    if st.core.suite != SUITE_CHACHA20_POLY1305_SHA256 {
+        return refused("the session's suite is not TLS_CHACHA20_POLY1305_SHA256");
+    }
+    // Seats: the carried keys are the pinned ones, seat by seat, and at least t signed.
+    if receipt.seat_keys.len() != pins.len() || receipt.seat_keys.iter().zip(pins).any(|(k, p)| seat_key_digest(k) != *p) {
+        return refused("the receipt's seat keys are not the pinned ones, seat by seat");
+    }
+    let signatures: Vec<SeatSignature> = receipt
+        .signatures
+        .iter()
+        .filter_map(|s| receipt.seat_keys.get(s.seat).map(|k| SeatSignature { seat: s.seat, public_key: k.clone(), signature: s.signature.clone() }))
+        .collect();
+    let (_, signers) = verify_signed_statement(signed.signed, pins, &signatures)?;
+    // The server: the carried leaf is the key the seats verified.
+    let Some(leaf) = receipt.certificate_chain.first() else { return refused("the receipt carries no certificate") };
+    let (_, cert) = x509_parser::parse_x509_certificate(leaf).or_else(|_| refused("the leaf certificate does not parse"))?;
+    if crate::key_schedule::spki_sha256(cert.public_key().raw) != signed.server_key {
+        return refused("the leaf certificate's key is not the one the seats verified");
+    }
+    // The hellos the seats hashed.
+    let (Some(hellos), Some(t)) = (&receipt.hellos, &signed.transcript) else { return refused("a shared-handshake receipt carries its hellos") };
+    let hello_hash: [u8; 32] = sha2::Sha256::new().chain_update(&hellos.client_hello).chain_update(&hellos.server_hello).finalize().into();
+    if t.hello_hash != hello_hash {
+        return refused("the hellos are not the ones the seats hashed");
+    }
+    // What was asked.
+    if pqtlsn_wire::template::list_digest(&h, &receipt.request_template) != Some(st.core.template) {
+        return refused("the request templates are not the ones the seats signed");
+    }
+    let requests = pqtlsn_wire::template::decode_list(&receipt.request_template).or_else(|e| refused(format!("the request templates do not decode: {e:?}")))?;
+    // The records.
+    if request_commitment(&st.core.sid, &receipt.request_records)? != st.core.req_commit {
+        return refused("the request records are not the ones the seats committed to");
+    }
+    let Release::Relayed { resp_commit } = st.release else { return refused("the statement does not sign the response commitment (not a relayed release)") };
+    if response_commitment(&st.core.sid, &receipt.response_records)? != resp_commit {
+        return refused("the response records are not the ones the seats committed to");
+    }
+    // The disclosed secrets, each against its commitment before it opens anything.
+    let response = match &receipt.disclosed_sats {
+        Some(sats) => {
+            if pqtlsn_wire::digest::sats_commitment(&h, sats) != st.core.sats_commit {
+                return refused("the disclosed SATS_0 is not the one the seats committed to");
+            }
+            let sats: [u8; 32] = sats.as_slice().try_into().or_else(|_| refused("SATS_0 is not 32 bytes"))?;
+            Some(open_stream(&sats, &receipt.response_records)?)
+        }
+        None => None,
+    };
+    let request = match &receipt.disclosed_cats {
+        Some(cats) => {
+            if pqtlsn_wire::digest::cats_commitment(&h, cats) != st.core.cats_commit {
+                return refused("the disclosed CATS_0 is not the one the seats committed to");
+            }
+            let cats: [u8; 32] = cats.as_slice().try_into().or_else(|_| refused("CATS_0 is not 32 bytes"))?;
+            let opened = open_stream(&cats, &receipt.request_records)?;
+            let attested: Vec<u8> = requests.iter().flat_map(|r| r.text.iter().copied()).collect();
+            let private: Vec<bool> =
+                requests.iter().flat_map(|r| (0..r.text.len()).map(move |j| r.private.iter().any(|p| p.contains(&j)))).collect();
+            if opened.plaintext.len() != attested.len()
+                || opened.plaintext.iter().zip(&attested).zip(&private).any(|((got, want), hidden)| !hidden && got != want)
+            {
+                return refused("the request records do not open to the attested templates");
+            }
+            Some(opened)
+        }
+        None => None,
+    };
+    Ok(VerifiedReceipt {
+        statement_bytes: signed.signed.to_vec(),
+        server_name: signed.server_name.to_vec(),
+        server_key: signed.server_key,
+        statement: st,
+        signers,
+        requests,
+        response,
+        request,
+        receipt,
+    })
+}
+
+/// Re-validate the receipt's certificate chain for its server name at the statement's time under
+/// `anchors`, the verifier's own DER trust anchors (the seats' roots are not in the statement):
+/// a WebPKI server-authentication path to an anchor
+/// (`tee_verify_core::x509_chain::verify_server_auth_chain`) and a leaf naming the server.
+pub fn verify_chain(v: &VerifiedReceipt, anchors: &[Vec<u8>]) -> Result<(), ZkTlsError> {
+    let chain: Vec<&[u8]> = v.receipt.certificate_chain.iter().map(Vec::as_slice).collect();
+    let Some(leaf) = chain.first() else { return refused("the receipt carries no certificate") };
+    let at = i64::try_from(v.statement.core.time_unix).or_else(|_| refused("the statement's time is out of range"))?;
+    tee_verify_core::x509_chain::verify_server_auth_chain(&chain, anchors, at)
+        .map_err(|e| ZkTlsError::Handshake(format!("the chain does not verify to an anchor at the statement's time: {e}")))?;
+    let leaf = tee_verify_core::x509_chain::parse_cert(leaf).map_err(ZkTlsError::Handshake)?;
+    crate::key_schedule::check_leaf_for_server_name(&leaf, &v.server_name)
+}
+
+/// The public instance of a witnessed call that the receipt fixes
+/// (`PanZk.WitnessedCall.Statement.CallInstance`'s `serverName` and `statement`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WitnessedCallInstance {
+    pub server_name: Vec<u8>,
+    /// The signed statement's bytes; its `sid`, `context`, `cats_commit`, `sats_commit`,
+    /// `req_commit` and `resp_commit` are what the proof binds to.
+    pub statement: Vec<u8>,
+}
+
+/// The part of a witnessed call's witness that comes from the notarization
+/// (`PanZk.WitnessedCall.Statement.CallWitness`'s `spkiSha256`, `requestRecords`,
+/// `responseRecords`, `cats`, `sats`). Hole values, salts and credentials come from the call's
+/// template side.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WitnessedCallRecords {
+    pub spki_sha256: [u8; 32],
+    pub request_records: Vec<Vec<u8>>,
+    pub response_records: Vec<Vec<u8>>,
+    /// `CATS_0`, which the statement commits to (`cats_commit`).
+    pub cats: [u8; 32],
+    /// `SATS_0`, which the statement commits to (`sats_commit`).
+    pub sats: [u8; 32],
+}
+
+/// The instance and the notarization's part of the witness, from a receipt that verified with
+/// both secrets disclosed.
+pub fn witness(v: &VerifiedReceipt) -> Result<(WitnessedCallInstance, WitnessedCallRecords), ZkTlsError> {
+    let secret = |s: &Option<Vec<u8>>, name: &str| -> Result<[u8; 32], ZkTlsError> {
+        s.as_deref().and_then(|b| b.try_into().ok()).ok_or_else(|| ZkTlsError::Witness(format!("the receipt does not disclose {name}")))
+    };
+    Ok((
+        WitnessedCallInstance { server_name: v.server_name.clone(), statement: v.statement_bytes.clone() },
+        WitnessedCallRecords {
+            spki_sha256: v.server_key,
+            request_records: v.receipt.request_records.clone(),
+            response_records: v.receipt.response_records.clone(),
+            cats: secret(&v.receipt.disclosed_cats, "CATS_0")?,
+            sats: secret(&v.receipt.disclosed_sats, "SATS_0")?,
+        },
+    ))
 }
