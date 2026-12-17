@@ -96,7 +96,7 @@ def register(pin, packet):
     return points
 
 
-def features(raw):
+def features(raw, prompt=None):
     """Buyer supplies independent replay of the answer, never provider input."""
     if len(raw) != 64 * 644:
         raise ValueError("feature file length")
@@ -106,7 +106,11 @@ def features(raw):
         if len(set(ids)) != 128 or row[-1] not in ids:
             raise ValueError("candidate list")
         rows.append([row[-1], ids.index(row[-1]), *row[:128]])
-    return digest(b"full", raw), rows
+    if prompt is None:
+        return digest(b"full", raw), rows
+    if not (1 <= len(prompt) <= 64 and all(type(t) is int and 0 <= t < 248320 for t in prompt)):
+        raise ValueError("invalid public prompt")
+    return digest(b"full", raw), rows, struct.pack(f"<{len(prompt)}I", *prompt)
 
 
 def covers(row, prefix, refine):
@@ -150,7 +154,7 @@ def extensions(rows, prefix, depth, refine):
 def statement(points, job, public, refine=False, depth=0, cap=0):
     if depth not in (0, 1, 2):
         raise ValueError("public subdivision budget")
-    tag, table = public
+    tag, table, prompt = (*public, PROMPT) if len(public) == 2 else public
     if len(job) != 32 or len(tag) != 32 or len(table) != 64:
         raise ValueError("block dimensions")
     rows = [obs.Decision(i, r, tuple(u)) for i, r, *u in table]
@@ -178,7 +182,7 @@ def statement(points, job, public, refine=False, depth=0, cap=0):
     if not cases:
         return None
     if cap:
-        if cap != 2:
+        if cap not in (1, 2):
             raise ValueError("public case cap")
         # Prefix sets are disjoint. A length-k prefix covers 2^(128-k)
         # assignments. Select using only public length and traversal order.
@@ -187,7 +191,7 @@ def statement(points, job, public, refine=False, depth=0, cap=0):
     policy = bytes([refine, depth]) if depth else bytes([refine])
     if cap:
         policy = bytes([refine, depth, cap])
-    ctx = digest(b"claim", policy, MODEL, PROMPT, digest(b"release", *points), job, tag, public_rows,
+    ctx = digest(b"claim", policy, MODEL, prompt, digest(b"release", *points), job, tag, public_rows,
                  *(bytes(int(v > 0) for v in p) for p in cases))
     # Multiplicities are powers of two, not random projections. For any
     # enrolled bit vector the first k digits encode an integer < 2^k < Q.
