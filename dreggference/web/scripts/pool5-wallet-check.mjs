@@ -113,8 +113,11 @@ try {
             save("request.json",json);
             // In lab mode both the ordinary evidence and a fresh pair-only
             // receiver must accept before the fixture credits the outputs.
-            execFileSync("../../scripts/check-pool5-association-reader",
-              [args[1],"--chrome-wallet","--pair-lab"],{stdio:"inherit"});
+            execFileSync("cargo",["test","--locked","-p","dreggference-node","--features","pool5-pair-lab",
+              "--bin","dreggfi-devnetd","association_fixture","--","--include-ignored",
+              "browser_joinsplit_request","pair_sidecar"],
+              {stdio:"inherit",cwd:"../..",env:{...process.env,POOL5_ASSOCIATION_FIXTURE:resolve(args[1]),
+                POOL5_ASSOCIATION_PAIR:resolve(args[1]),POOL5_ASSOCIATION_CHROME:"1"}});
           }
           console.log("Chrome sent",data.length,"binary bytes. Same fields use",json.length,"JSON bytes.");
         } else {
@@ -167,7 +170,7 @@ try {
       assert.equal(await page.isChecked("#settlement-direct"),true);
       await action("send");
       assert.match(await page.textContent("#send-placement"),/Found both outputs.*Pool5/);
-      assert.equal(await page.textContent("#poi-status"),"VERIFIED");
+      assert.equal(await page.textContent("#poi-status"),"RELAY CHECKED");
     }
     return {page,open,cold,balance,action,send};
   }

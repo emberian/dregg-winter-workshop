@@ -10,8 +10,9 @@ export function mountEthService(root: HTMLElement, weights: string, plan: OrderP
   const network = service ? ethNetwork(service) : "Ethereum";
   root.innerHTML = `
     <div class="cp-head">
-      <div><h1>Confidential inference</h1>
-        <p>Ternary Bonsai 2B · ${network} · <a href="#buy">Use Solana Devnet</a></p>
+      <div><h1>Inference on encrypted data</h1>
+        <p>Ternary Bonsai 2B · ${network}. Your device runs the model and sends each large matrix product, encrypted,
+          to a paid worker; the payment is public.</p>
       </div>
       <div class="cp-market">
         <div role="status"><strong data-state>Checking worker</strong><span data-time></span></div>

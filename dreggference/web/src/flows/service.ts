@@ -179,8 +179,9 @@ export function mountService(root: HTMLElement, network: "solana" | "ethereum" =
   root.classList.add("compute");
   root.innerHTML = `
     <div class="cp-head">
-      <div><h1>Confidential inference</h1>
-        <p>Ternary Bonsai 2B · Solana Devnet · ${online("#buy/ethereum", "Use Ethereum")} · <a href="#buy/native">Native R1</a></p>
+      <div><h1>Inference on encrypted data</h1>
+        <p>Ternary Bonsai 2B · Solana Devnet. Your device runs the model and sends each large matrix product, encrypted,
+          to a paid worker; the deposit and payer are public.</p>
       </div>
       <div class="cp-market">
         <div role="status"><strong data-state>Checking worker</strong><span data-time></span></div>

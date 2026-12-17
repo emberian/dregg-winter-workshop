@@ -72,7 +72,6 @@
   :is(.transfers a[aria-current],button.primary:not(:disabled)):hover { background: var(--action-hover); border-color: var(--action-hover); }
   :is(#locked-actions,#unlocked-identity) button { min-height: 39px; padding-inline: 16px; font-size: 14px; }
   #demo-passkey { color: var(--muted); border: none; font-size: 12px; background: transparent; padding: 4px; margin-top: 12px; }
-  #ai-phase.available { color: var(--positive); }
   .transfers { gap: 0; }
   .transfers a {
     padding: 7px 12px; border-radius: 0; position: relative;
@@ -229,8 +228,8 @@
   details[open] > summary::after { transform: rotate(225deg) translate(-2px,-2px); }
   summary:hover { color: var(--blue); }
   .drawer { border-top: 1px solid var(--rule); }
-  :is(.drawer,#panel-ai) > summary { padding: 15px var(--inset); }
-  :is(.drawer,#panel-ai) > .stack { padding: 0 var(--inset) 18px; }
+  .drawer > summary { padding: 15px var(--inset); }
+  .drawer > .stack { padding: 0 var(--inset) 18px; }
   #send-lookup summary { flex-wrap: wrap; }
   #send-lookup summary span { max-width: 45%; }
   #recovery-summary:empty { display: none; }

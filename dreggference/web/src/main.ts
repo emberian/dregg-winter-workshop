@@ -7,7 +7,6 @@ import { OperationRecovery } from "./operation-recovery";
 import { normalizeContactName, SessionContacts } from "./contacts";
 import { swapOutcome, describeSend, relayFailure } from "./settlement";
 import { recoveredSends, type RecoveredSend } from "./recovered-sends";
-import { serviceSite, tokenPrice, leaseTokens, orderLimit, watchWorker } from "./inference-offer";
 import {
   DreggFiApi, configuredApiBase, explorerTransactionUrl, objectBoolean,
   objectString, objectValue, responseSignature,
@@ -207,7 +206,7 @@ function spendTier() {
 }
 
 function renderTier(): void {
-  const label = network ? (spendTier() === 1 ? "Everyday80" : "Standard128") : "Waiting for relay";
+  const label = network ? (spendTier() === 1 ? "Everyday80 · about 80-bit estimate" : "Standard128 · about 128-bit estimate") : "Waiting for relay";
   setText("spend-tier", label);
 }
 
@@ -1211,7 +1210,7 @@ async function send(event: SubmitEvent): Promise<void> {
     if (descriptor !== session) return;
     const { signature, verified, consistent, response } = await relayPrepared(prepared, "send-result", () => { submitted = true; });
     if (descriptor !== session) return;
-    setText("poi-status", verified ? "VERIFIED" : "NOT VERIFIED");
+    setText("poi-status", verified ? "RELAY CHECKED" : "NOT CHECKED");
     byId("poi-status").className = `badge ${verified ? "success" : "failure"}`;
     showResult("send-result", {
       title: consistent
@@ -1220,9 +1219,9 @@ async function send(event: SubmitEvent): Promise<void> {
         ["Recipient", `${contact || "Manual"} · ${shortHash(recipient.ownerRoot)}`],
         ["Amount", `${formatUnits(amount, asset.decimals)} ${asset.symbol}`],
         ["JoinSplit wall time", `${prepared.joinSplitMs.toFixed(1)} ms`],
-        ["Association proof", paired ? "Paired Qrom148 Uniform · local test" : "Two Qrom128 proofs"],
-        ["PoI wall time", `${prepared.poiMs.toFixed(1)} ms · CleanInclusion / BadGapExclusion`],
-        ["Proof of Innocence", verified ? "Relay verified" : "Unverified"],
+        ["Association proof type", paired ? "Paired Qrom148 Uniform · local test" : "Two Qrom128 proofs"],
+        ["Association proving time", `${prepared.poiMs.toFixed(1)} ms · in the approved set, outside the flagged one`],
+        ["Association check", verified ? "The relay reports it checked both proofs. The chain does not check them." : "Not checked"],
         ["Settlement", objectString(response, "settlement_mode") ?? "Unknown"],
         ["Output tree", objectString(response, "output_tree") ?? "Unknown"],
         ["Output leaves", ["out0_leaf_index", "out1_leaf_index"].map(key => objectString(response, key) ?? "?").join(", ")],
@@ -1234,7 +1233,7 @@ async function send(event: SubmitEvent): Promise<void> {
   } catch (error) {
     if (descriptor !== session) return;
     if (submitted) setText("send-placement", "Output placement unknown. Save the reference and check it before sending again.");
-    setText("poi-status", submitted ? "UNKNOWN" : "NOT VERIFIED");
+    setText("poi-status", submitted ? "UNKNOWN" : "NOT CHECKED");
     byId("poi-status").className = "badge failure";
     showResult("send-result", relayFailure(error, submitted ? "Send outcome unknown · sync before retrying" : "Send was not submitted"));
   } finally {
@@ -1325,28 +1324,6 @@ async function exit(event: SubmitEvent): Promise<void> {
   }
 }
 
-// Keep wallet balances and public service capacity independent. This view
-// survives navigation, so the watcher resumes when the wallet reopens.
-const workerRefresh = button("ai-refresh");
-const liveService = location.origin === serviceSite && !("DREGG_FILES" in window);
-const workerWatch = liveService ? watchWorker(new DreggFiApi(serviceSite), account, (reading) => {
-  const { title, detail, offer } = reading;
-  setText("ai-phase", title);
-  setText("ai-tick-state", detail);
-  byId("ai-phase").classList.toggle("available", !!offer);
-  byId("ai-terms").hidden = !offer;
-  if (offer) {
-    setText("ai-model", offer.model);
-    setText("ai-channel-state", tokenPrice + " lamports per token");
-    setText("ai-lease", "1–" + orderLimit + " tokens · " + leaseTokens + " per lease");
-  }
-}, workerRefresh) : undefined;
-if (!liveService) {
-  workerRefresh.hidden = true;
-  setText("ai-phase", "Service details");
-  setText("ai-tick-state", "Live offers are available on fi-demo.dregg.pro.");
-}
-
 const actions = new Map([
   ["faucet", "Devnet faucet"], ["send", "Private send"], ["exit", "Withdraw to Solana"],
   ["receive", "Receive"], ["swap", "Atomic swap"],
@@ -1356,15 +1333,14 @@ let walletRoute = "wallet";
 // The shell retains this view across navigation. A route selects UI only,
 // never payment fields, credentials or operations.
 export function showWallet(name: string): void {
-  workerWatch?.resume();
-  walletRoute = actions.has(name) || name === "recover" || name === "ai" ? name : "wallet";
+  walletRoute = actions.has(name) || name === "recover" ? name : "wallet";
   const unlocked = !!descriptor;
   const active = walletRoute === "wallet" && unlocked ? "faucet" : walletRoute;
   const title = actions.get(active);
   byId("transaction-panel").hidden = !title;
   byId("close-operation").hidden = walletRoute === "wallet";
   setText("transaction-heading", title ?? "");
-  setText("wallet-route", walletRoute === "wallet" ? "" : title ?? (walletRoute === "recover" ? "Recovery" : "Inference"));
+  setText("wallet-route", walletRoute === "wallet" ? "" : title ?? "Recovery");
   for (const key of actions.keys()) {
     byId(`panel-${key}`).hidden = key !== active;
     const tab = byId(`tab-${key}`);
@@ -1378,9 +1354,8 @@ export function showWallet(name: string): void {
   byId("transaction-fields").hidden = !unlocked && active === "receive";
   setText("passkey-help", walletRoute === "recover"
     ? "Unlock with the original passkey to check sends and saved orders."
-    : "Each wallet uses a separate passkey with PRF support.");
+    : "Your wallet's keys come from a passkey on this device. Your browser makes each proof; a relay submits it and pays the fee.");
   if (walletRoute === "recover" && unlocked) byId<HTMLDetailsElement>("send-lookup").open = true;
-  if (walletRoute === "ai") byId<HTMLDetailsElement>("panel-ai").open = true;
 }
 
 function renderIdentity(): void {

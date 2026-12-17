@@ -33,7 +33,7 @@ export const swap: Flow = {
           from: 0,
           to: 1,
           label: "Minimum return",
-          body: "The trader authorizes the order with a shielded note. The minimum is public. The proof hides which input note was used.",
+          body: "The trader authorizes the order with a shielded note. The minimum is public. The public statement does not name the input note.",
           facts: [
             ["Sell", "15 USDC"],
             ["Minimum", "0.08 wSOL"],
