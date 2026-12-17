@@ -97,8 +97,7 @@ Clearing site storage removes local orders even if you keep the passkey.
 
 ## Install the Solana terminal buyer
 
-Use a Unix machine with Git, curl, a C compiler and linker, rustup and
-Python 3.11+ with venv and pip. The workspace pins Rust 1.99.1. The CPU
+Use a Unix machine with Git, curl, a C compiler and linker, and rustup. The workspace pins Rust 1.99.1. The CPU
 buyer works without a graphics card or operator account. Keep the same
 terminal open and run the following from a new checkout.
 
@@ -106,15 +105,14 @@ terminal open and run the following from a new checkout.
 git clone https://github.com/emberian/dregg-winter-workshop.git
 cd dregg-winter-workshop
 cargo build --locked -j2 -p dreggference-node \
-  --bin inference-tab --bin payword-settlement --example confidential_buyer
+  --bin buy-confidential --bin inference-tab --bin payword-settlement \
+  --example confidential_buyer
 
 umask 077
 export JOB="$HOME/.dregg-bonsai"
 export PRIVATE_SKETCH_DIR="$JOB/sketches"
 mkdir -p -m 700 "$PRIVATE_SKETCH_DIR"
-python3 -m venv "$JOB/venv"
-"$JOB/venv/bin/python" -m pip install 'websockets>=15'
-export PATH="$JOB/venv/bin:$PWD/target/debug:$PWD/target/debug/examples:$PATH"
+export PATH="$PWD/target/debug:$PWD/target/debug/examples:$PATH"
 export DREGG_BONSAI_2B_GGUF="$JOB/Ternary-Bonsai-2-2B-PTQ1_0.gguf"
 curl -fL --proto '=https' --proto-redir '=https' \
   -o "$DREGG_BONSAI_2B_GGUF" \
@@ -123,8 +121,8 @@ curl -fL --proto '=https' --proto-redir '=https' \
 
 The buyer checks the 429,183,456-byte GGUF against SHA-256
 `36061ad406df8a4903a6db005be350c50fabfaf717f9ef0acf4b76adcd9929fa`.
-Keep the checkout's [worker and pool pins](../../dreggference/web/src/flows/service-pins.json)
-with the [launcher](../../scripts/buy-confidential).
+The [buyer](../../dreggference/crates/dreggference-node/src/bin/buy-confidential.rs)
+compiles in the checkout's [worker and pool pins](../../dreggference/web/src/flows/service-pins.json).
 
 ## Prepare privately
 
@@ -135,7 +133,7 @@ token IDs instead and add `--ids` to every command that takes a prompt.
 For example, the IDs for “The capital of France is” are `[760,6511,314,9338,369]`.
 
 ```sh
-scripts/buy-confidential prepare "$JOB/prompt.txt"
+buy-confidential prepare "$JOB/prompt.txt"
 ```
 
 This checks the model and prompt offline and builds private verification
@@ -148,7 +146,7 @@ your own trusted machine. If a failed check retires a sketch, set
 Use a funded **Devnet-only** Solana keypair, a local JSON file with mode
 0600. Set `DEVNET_PAYER` to its actual path. Give the
 [Devnet faucet](https://faucet.solana.com/) only your public address.
-The launcher checks a fresh [offer](https://fi-demo.dregg.pro/v1/inference/offer)
+The buyer checks a fresh [offer](https://fi-demo.dregg.pro/v1/inference/offer)
 against the installed pins before each deposit. The worker can become
 busy before admission. Use a new purchase directory for each new order.
 
@@ -156,7 +154,7 @@ For two paid tokens and one local token, set an eight-lamport service cap.
 
 ```sh
 export DEVNET_PAYER="$HOME/.config/solana/devnet.json"
-scripts/buy-confidential buy "$JOB/prompt.txt" "$JOB/purchase" \
+buy-confidential buy "$JOB/prompt.txt" "$JOB/purchase" \
   --devnet-payer "$DEVNET_PAYER" --tokens 2 --max-lamports 8 \
   --worker-owner 1ee8420d7fa211d27f34b1403ae5e3e355976299f26b0b9b06393089eab69191
 ```
@@ -174,7 +172,7 @@ are separate. To replay the saved text offline, keep the prompt and all
 `outbox/step-*` directories and run
 
 ```sh
-scripts/buy-confidential verify "$JOB/prompt.txt" "$JOB/purchase"
+buy-confidential verify "$JOB/prompt.txt" "$JOB/purchase"
 ```
 
 ## If the connection drops
@@ -188,12 +186,12 @@ earned payment. Each lease has its own wallet. Check the first under
 the commands below.
 
 ```sh
-scripts/buy-confidential status "$JOB/purchase"
+buy-confidential status "$JOB/purchase"
 ```
 
 * **Live.** If the worker never admitted this lease, there is no outbox
   and at least 8,000 of the original 12,000 slots remain, use
-  `scripts/buy-confidential use-funded "$JOB/prompt.txt" "$JOB/purchase" --tokens 2`.
+  `buy-confidential use-funded "$JOB/prompt.txt" "$JOB/purchase" --tokens 2`.
   Supply the exact paid count for this lease (1–4). This starts one
   session on the existing deposit. An admitted lease cannot restart.
   Reusing a later unused deposit starts from the supplied prompt and
@@ -202,7 +200,7 @@ scripts/buy-confidential status "$JOB/purchase"
   `inference-tab refresh "$JOB/purchase"` and check status again.
   An RPC failure or `spent_unknown` leaves the payout unclear.
   Retain the deposit signature and all records.
-* **Expired and unspent.** Run `scripts/buy-confidential refund "$JOB/purchase"`.
+* **Expired and unspent.** Run `buy-confidential refund "$JOB/purchase"`.
   This prepares `$JOB/purchase/settlement.json`. A
   [separate fee sponsor](solana-payword-rpc.md#driver) must submit it.
   Sponsorship may cost more than the reserved amount. A worker claim can

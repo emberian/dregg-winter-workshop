@@ -24,7 +24,8 @@ const workspace = `umask 077
 export JOB="$HOME/.dregg-bonsai"
 export PRIVATE_SKETCH_DIR="$JOB/sketches"
 export DREGG_BONSAI_2B_GGUF="$JOB/${gguf}"`;
-const activate = `export PATH="$JOB/venv/bin:$PWD/target/debug:$PWD/target/debug/examples:$PATH" &&
+const activate = `export PATH="$PWD/target/debug:$PWD/target/debug/examples:$PATH" &&
+command -v buy-confidential &&
 command -v inference-tab &&
 command -v payword-settlement &&
 command -v confidential_buyer`;
@@ -32,10 +33,8 @@ const environment = `${workspace}
 ${activate}`;
 // Match the two PATH entries even when Cargo has a custom target directory.
 const install = `${workspace}
-cargo build --locked -j2 --target-dir "$PWD/target" -p dreggference-node --bin inference-tab --bin payword-settlement --example confidential_buyer &&
+cargo build --locked -j2 --target-dir "$PWD/target" -p dreggference-node --bin buy-confidential --bin inference-tab --bin payword-settlement --example confidential_buyer &&
 mkdir -p -m 700 "$PRIVATE_SKETCH_DIR" &&
-python3 -m venv "$JOB/venv" &&
-"$JOB/venv/bin/python" -m pip install 'websockets>=15' &&
 curl -fL --proto '=https' --proto-redir '=https' -o "$DREGG_BONSAI_2B_GGUF" '${weights}' &&
 ${activate}`;
 
@@ -93,8 +92,8 @@ function recovery() {
 function setup() {
   return `<div data-view="setup" hidden>
     ${snippet("checkout", "Source checkout", `Use an existing ${link(repository, "workshop checkout")} or clone the repository.
-      The build requires a Unix shell, rustup, a C compiler, curl and Python 3.11+ with venv and pip.`)}
-    ${snippet("install", "Build buyer and fetch model", `Run from the repository root. This configures the current shell and prints the three executable paths.
+      The build requires a Unix shell, rustup, a C compiler and curl.`)}
+    ${snippet("install", "Build buyer and fetch model", `Run from the repository root. This configures the current shell and prints the four executable paths.
       The buyer verifies the 429 MB GGUF during local preparation.`)}
     ${snippet("environment", "Reuse an installation", "In a new shell, restore the buyer environment from the same repository root.")}
     <p>Set <code>DEVNET_PAYER</code> locally to a dedicated Solana keypair path.
@@ -229,7 +228,7 @@ export function mountService(root: HTMLElement, network: "solana" | "ethereum" =
           ${purchase()}
           ${recovery()}
           ${setup()}
-          <div class="cp-links">${link(guide, "Native buyer guide")}${link(repository + "/blob/main/scripts/buy-confidential", "Launcher source")}</div>
+          <div class="cp-links">${link(guide, "Native buyer guide")}${link(repository + "/blob/main/dreggference/crates/dreggference-node/src/bin/buy-confidential.rs", "Buyer source")}</div>
           ${live ? '<div data-view="browser"><p role="status">Opening buyer…</p></div>' : ""}
         </div>
       </section>
@@ -286,10 +285,10 @@ export function mountService(root: HTMLElement, network: "solana" | "ethereum" =
     get("[data-public-cap]").textContent = validCount ? total + " Devnet lamports" : "";
     buyer?.update(validCount ? count : 0, offer, get("[data-wait]").textContent ?? "");
     // Only a single, validated leaf under $JOB can enter the command.
-    const valid = /^[A-Za-z0-9][A-Za-z0-9_-]{0,39}$/.test(dir.value) && !/^(venv|sketches)$/i.test(dir.value);
+    const valid = /^[A-Za-z0-9][A-Za-z0-9_-]{0,39}$/.test(dir.value) && !/^sketches$/i.test(dir.value);
     dir.setAttribute("aria-invalid", String(!valid));
     get("#cp-error").textContent = valid ? "" :
-      "Use 1–40 letters, digits, underscores or hyphens. Start with a letter or digit. The names venv and sketches are reserved.";
+      "Use 1–40 letters, digits, underscores or hyphens. Start with a letter or digit. The name sketches is reserved.";
     const ids = format.value === "ids";
     const file = ids ? "prompt.json" : "prompt.txt";
     const prompt = '"${JOB:?}/' + file + '"' + (ids ? " --ids" : "");
@@ -303,7 +302,7 @@ export function mountService(root: HTMLElement, network: "solana" | "ethereum" =
     const route = rpc.value === "helius" ? " --helius" : "";
     const continued = " \\\n  ";
     const owner = offer ? "--worker-owner " + offer.worker_owner : "";
-    const cli = "scripts/buy-confidential ";
+    const cli = "buy-confidential ";
     const commands: Record<string, string> = {
       checkout,
       environment,
