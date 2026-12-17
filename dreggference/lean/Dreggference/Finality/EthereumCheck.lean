@@ -177,13 +177,6 @@ def chainCheck (n : Network) : State → List (Update × Committee) → Option S
     | some m => if signedBy n s u c then chainCheck n m rest else none
     | none => none
 
-theorem chain_cons {agg : Aggregate} {n : Network} {s m t : State} {u : Update}
-    {us : List Update} (st : Step agg n s u m) (h : Chain agg n m us t) :
-    Chain agg n s (u :: us) t := by
-  induction h with
-  | nil => exact Chain.snoc (Chain.nil s) st
-  | snoc _ st' ih => exact Chain.snoc ih st'
-
 theorem chainCheck_sound {n : Network} {ps : List (Update × Committee)} :
     ∀ {s t : State}, chainCheck n s ps = some t → Chain bls n s (ps.map Prod.fst) t := by
   induction ps with
@@ -199,7 +192,7 @@ theorem chainCheck_sound {n : Network} {ps : List (Update × Committee)} :
     split at h
     · next m hm =>
       split at h
-      · next sig => exact chain_cons (step_bls hm sig) (ih h)
+      · next sig => exact Chain.cons (step_bls hm sig) (ih h)
       · cases h
     · cases h
 
