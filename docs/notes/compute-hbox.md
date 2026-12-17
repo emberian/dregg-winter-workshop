@@ -49,28 +49,24 @@ ledgers and identities. The fixed benchmark prompt is public.
 Build the examples and set PRIVATE_BUYER, PRIVATE_SKETCH_DIR,
 DPW_LIVE_WORKER_BIN and DREGG_BONSAI_2B_GGUF as in the
 [compute instructions](compute-log.md#reproduction). Use the current
-worker, not a binary predating stage telemetry. Use fresh private
-output directories. The harness retains private records. The following
-runs are separate purchases so a claim has only one settlement path.
+worker, not a binary predating stage telemetry. Also set PRIVATE_PURCHASE
+and EARNED_EXIT. The managed R1 tests run each purchase through
+`market-node buy-encrypted`, reopen the ordered ledger with the SDK and
+withdraw each worker's terminal with a separate `earned_exit --withdraw`.
 
 ```sh
 export SWARM_MEM_MAX=10G RAYON_NUM_THREADS=2 DPW_FHAT_CACHE_MB=10240
 export DPW_STREAM_CPU_SCAN=1
-swarm-build cargo build --locked -j2 -p dreggference-sdk --example earned_exit
-examples="${CARGO_TARGET_DIR:-target}/debug/examples"
-swarm-build taskset -c 6,7 scripts/check-purchase-journey \
-  "$examples/private_purchase" my-full --expect hybrid
-swarm-build taskset -c 6,7 scripts/check-purchase-journey \
-  "$examples/private_purchase" my-exit --expect hybrid --withdraw "$examples/earned_exit"
+swarm-build cargo test --locked -j2 -p dreggference-node --test native_r1 -- \
+  --ignored --exact native_r1_terminal native_r1
 ```
 
-Use Node 22.18+ for the first command's receipt exporter. For all three
-stages on the GPU, unset DPW_STREAM_CPU_SCAN and pass --expect gpu.
-For timing repeat buyers use `AUDIT_PROJECTIONS=1 DPW_STREAM_PROFILE=1
-DPW_RESIDENT_LEASES=3` with `private_purchase resident`. Check its
-stderr with `scripts/check-compute-backends --leases 3 --expect hybrid
---negative-controls LOG`. Hbox passed 288 stage records and nine
-tamper controls in each backend configuration.
+For all three stages on the GPU, unset DPW_STREAM_CPU_SCAN. For timing
+repeat buyers use `AUDIT_PROJECTIONS=1 DPW_STREAM_PROFILE=1
+DPW_RESIDENT_LEASES=3` with `private_purchase resident` and read the
+`[dpw-exec]` stage records in its stderr, as in
+[compute backends](compute-backends.md). Hbox passed 288 stage records
+in each backend configuration.
 
 * **Buyer.** A fresh process independently replayed the 144-byte answer
   against the model and a separate 32-byte pin with no worker or wallet.
@@ -80,21 +76,20 @@ tamper controls in each backend configuration.
 * **Browser.** Import only [the actual aggregate](compute-hbox.json)
   or my-full/summary.json into the paid inference workbench. Offline
   Chromium accepted this run and rejected retry overpayment and altered
-  earnings. With Playwright and Chromium installed, run
-  `node scripts/check-purchase-browser.mjs docs/notes/compute-hbox.json`.
-  This exercises the actual receipt component in isolation. It checks
+  earnings. With Playwright and Chromium installed,
+  `node scripts/check-purchase-browser.mjs docs/notes/compute-hbox.json`
+  exercises the actual receipt component in isolation. It checks
   accounting, not proof validity or a live balance.
 * **Worker.** A separate purchase stopped before collection. The new
   host received only ledger.bin and claim.bin with independent authority
-  and fixture worker custody. The harness checked the answer's leaf
-  against the operator grant and funding output (channel, change, fee).
+  and fixture worker custody. The answer's leaf matched the operator
+  grant and funding output (channel, change, fee).
   The Rust receiver verified the 261450 B claim and produced a 265848 B
   withdrawal proof. Termination before terminal publication and loss of
   the success reply both converged to the same spend bytes and end pin.
   The accounting audit independently checked 250 → 250 → 242 quote.
   These files need authenticated storage and one authoritative host.
 
-The [wiring inventory](compute-wiring.md) separates source markers
-from process tests. The [native CLI](compute-cli.md) still uses a
+The [native CLI](compute-cli.md) still uses a
 different tab contract. The visible-prompt whole-model verifier also
 has its own payment path. This check makes no claim about deployment.

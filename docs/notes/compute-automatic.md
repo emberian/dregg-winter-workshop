@@ -79,7 +79,7 @@ export EARNED_EXIT="$debug/examples/earned_exit"
 
 ## Evidence
 
-The test harness [kills the actual C++ worker](../../scripts/compute-break-worker)
+The test harness kills the actual C++ worker
 through a Linux PID descriptor immediately before the next projection.
 Only that harness knows the injection position. No test script chooses
 a lease, calls a wallet, supplies a payment checkpoint or drives recovery.
@@ -102,15 +102,11 @@ claims also survived two evictions each on isolated forks. The final
 first wallet reply and a second submission via an alternate spelling
 of the path. Peak process RSS was 2,330,988 KiB, excluding GPU residency.
 The completion bytes and market head were unchanged on replay.
-Nine launcher tests passed.
+Nine launcher tests passed. These cuts ran through the worker launcher
+of that revision. The managed R1 order runs its cuts as
+`cargo test -p dreggference-node --test native_r1 -- --ignored`.
 
-```sh
-for case in full 29 53 83 restart early invalid; do
-  swarm-build taskset -c 4,5 scripts/check-automatic-order "test-$case" "$case"
-done
-```
-
-The restart case stops the first prover after both parties saved
+The restart case stopped the first prover after both parties saved
 progress. Reissuing the customer command completes without a second
 worker launch. At 11 projections there is no voucher. The node refuses
 a second debit even on retry. A corrupt answer at 54 produced

@@ -69,10 +69,11 @@ export PRIVATE_BUYER="$PWD/target/debug/examples/private_step"
 export DPW_LIVE_WORKER_BIN="$BUILD/bin/llama-dark-pouw-worker"
 helper="$BUILD/bin/llama-dark-pouw-local-adjoint"
 export SWARM_MEM_MAX=16G RAYON_NUM_THREADS=2 DPW_STREAM_CPU_SCAN=1
-swarm-build taskset -c 4,5 scripts/check-purchase-journey \
-  target/debug/examples/private_purchase new-run --expect hybrid \
-  --prepare-vulkan "$helper" --withdraw target/debug/examples/earned_exit
-swarm-build taskset -c 4,5 scripts/check-buyer-adjoint "$helper"
+swarm-build taskset -c 4,5 "$PRIVATE_BUYER" prepare-vulkan "$helper"
+export PRIVATE_PURCHASE="$PWD/target/debug/examples/private_purchase"
+export EARNED_EXIT="$PWD/target/debug/examples/earned_exit"
+swarm-build taskset -c 4,5 cargo test --locked -j2 -p dreggference-node \
+  --test native_r1 -- --ignored --exact native_r1_terminal
 ```
 
 For preparation alone run `private_step prepare-vulkan HELPER` with

@@ -37,9 +37,9 @@ and check each pin against its independent original before use.
 Use a buyer-owned, mode 0700 directory. In external mode the node pins
 the roster for each lease. Its worker launcher receives DREGG_OPERATOR_ID,
 no key-file argument and no buyer prompt setting. The trusted operator
-supervisor must provide the worker key itself. The [split test](../../scripts/check-split-order)
-illustrates the local launcher. The [host test](../../scripts/check-host-order)
-places the successor key and mailbox on a second machine.
+supervisor must provide the worker key itself. `native_r1_peer` in
+dreggference-node launches the provider as a separate process with only
+a pinned iroh peer and a private loopback socket to its worker.
 
 The directory variable selects external signing. Missing pins or peer
 failures in this mode cannot produce a fixture signature. Unset selects
