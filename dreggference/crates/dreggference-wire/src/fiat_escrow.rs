@@ -45,7 +45,7 @@ use crate::anon_pool::keccak256_parts;
 use crate::coreceipt_flash::{coreceipt_note_owner_root, ShieldedCoReceiptTerms};
 use crate::pool5::{pool5_nullifier, DrgPool5Note};
 pub use pqtlsn_sol_wire::release::{Endorsement, ENDORSEMENT_BYTES};
-pub use pqtlsn_wire::statement::{Shared, Statement};
+pub use pqtlsn_wire::statement::{Core, Release, Shared, Statement, ENGINE_AUTHENTICATED};
 
 /// Opcode of every fiat escrow instruction; the sub-operation is the next byte.
 pub const OP: u8 = 124;
@@ -521,7 +521,6 @@ pub fn decode_endorse(body: &[u8]) -> Option<(u8, Endorsement, &[u8])> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pqtlsn_wire::statement::{Core, Release};
 
     fn spec() -> FiatEscrowSpec {
         let pin = |k: u8| SeatPin { seat: [k; 32], jorts: [k + 1; JORTS_PK_LEN], height: 10 };

@@ -1168,6 +1168,9 @@ mod rfq;
 #[path = "support/association.rs"]
 mod association;
 
+#[path = "support/fiat_escrow.rs"]
+mod fiat_escrow;
+
 #[test]
 #[ignore = "four independent D12 revisions, a competing exit and four cold D12 withdrawals"]
 fn independent_rfq_d12() {
@@ -1188,7 +1191,15 @@ fn litesvm_opcode121_association_checked_with_its_joinsplit() {
     exercise_joinsplit_case(Pool5DepthMode::FastD2, Pool5JoinSplitForm::Flat, 51, Case::Associated)
 }
 
-enum Case { Single, Pair, Rfq, Short, Associated }
+/// Fiat escrows decided on chain (opcode `124`): funded by the maker's JoinSplits and bound in
+/// their transactions, released by a majority of the notary committee's endorsements, and
+/// reclaimed after expiry only when no seat endorsed.
+#[test]
+fn litesvm_opcode124_fiat_escrow_released_by_its_committee() {
+    exercise_joinsplit_case(Pool5DepthMode::FastD2, Pool5JoinSplitForm::Flat, 51, Case::Fiat)
+}
+
+enum Case { Single, Pair, Rfq, Short, Associated, Fiat }
 
 fn exercise_joinsplit(mode: Pool5DepthMode, form: Pool5JoinSplitForm, budget: usize) {
     exercise_joinsplit_case(mode, form, budget, Case::Single)
@@ -1337,6 +1348,25 @@ fn exercise_joinsplit_case(
             return fixture.exercise_short(&mut svm);
         }
         return fixture.exercise(&mut svm);
+    }
+    if matches!(case, Case::Fiat) {
+        return fiat_escrow::Fixture {
+            program: program_id,
+            verifier: verifier_id,
+            vk: js_vk_pda,
+            payload: js_vk_payload,
+            pool_id,
+            scope: pool_scope,
+            pool5: pool5_addr,
+            depositor: &depositor,
+            depositor_tok,
+            relayer: &relayer_kp,
+            mint: usdc_mint,
+            depth,
+            form,
+            budget,
+        }
+        .exercise(&mut svm);
     }
 
     let sk = [0x41u8; 32];
