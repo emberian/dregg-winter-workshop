@@ -8,7 +8,8 @@ The circuit `stateCircuit B` for a block whose touched keys and trie shapes are 
 `BlockS`, emitted for one block): eight public words, the state root before and after; its
 input words hold each touched account's address, nonce, balance and code hash before and after
 (and the storage root of an account whose storage is not opened), each touched slot's word and
-its words before and after, and the hole words of every opened trie.
+its words before and after. A hole of an opened trie has no input words: its digest is the child
+port of its parent's lane in the trie before, the words its label names (`TrieOpen.holeV`).
 
 * Every node is an instance of a node template (`NodeTmpl.Tmpl`), the same circuit for every
   block: the block's templates with their counts (`BlockS.lib`) are uniform row blocks of their

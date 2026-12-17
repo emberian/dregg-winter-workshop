@@ -22,7 +22,8 @@ the block with Jaune to its state after. From these it computes the block's stat
   whatever shape the writes give;
 * the same for each touched account's storage trie, with its touched slots;
 * every input word: addresses, nonces, balances, code hashes and storage roots before and after,
-  slot words and their words before and after, the hole digests.
+  slot words and their words before and after; each hole's digest goes into the witness at its
+  label, the port of its parent's lane (`BlockStateKey.labelHoles`).
 
 It evaluates `BlockS.ok` (the hypothesis of `BlockState.state_proved` and `block_state`), checks
 the trie after the block is header `N`'s, and prints the shape's census (what the block needs:
