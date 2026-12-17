@@ -19,9 +19,21 @@ public words and its run order stand as they are.
 `lo ≤ i < lo + size` are the instance's slot and move by `stride` per instance; any other word
 the rows read is shared by all instances. `formBlock` decides whether the proposal is right.
 
-A block is a word region over lanes (`SlabPiece.blockRegion`) when its stride is a power of two;
-`Circuit.rename` (`SlabCall.rename_sound`, `rename_complete`) moves a circuit's words to such a
-layout before the block is formed.
+Two passes make the copies of a gadget into instances of one template, each with a soundness
+theorem (a witness of the output gives one of the input) and a completeness theorem (a witness of
+the input gives one of the output), so a front end's theorem carries over and the prover still
+has a witness:
+
+* `rewire subs pairs n c`: each `(old, new)` of `subs` replaces rows `old` of `c` by rows `new`
+  that read fresh port words where `old` reads its caller's words, and each pair `(y, x)` adds the
+  row `y = x`. It checks that `new` with every port word read as its source is `old`
+  (`rewireOk`), so each copy may read its inputs at the same place in its own slot, whichever
+  caller words they are, even when one caller word feeds two inputs.
+* `relayout ρ ρ' n c`: `Circuit.rename` by `ρ`, checked to be undone by `ρ'` on every word the
+  circuit reads, so each copy's words can be moved to its slot of a power-of-two stride.
+
+A block is then a word region over lanes (`SlabPiece.blockRegion`) and a block of a cycle
+program (`SlabCall.ofUniform`).
 -/
 
 namespace Dsig.Compiler.SlabCall
@@ -91,74 +103,7 @@ theorem formBlock_carries (b : UniformRowBlock) (c c' : Circuit) (h : formBlock 
     (w : Nat → BitVec 64) (hs : c'.Sat pubIo w) : Spec :=
   hspec w ((formBlock_sat b c c' h pubIo w).1 hs)
 
-/-! ## Giving an instance its own port words
-
-The copies of a gadget are instances of one template only if each reads its inputs at the same
-place in its slot. A front end that hands every copy the words of its caller does not lay them
-out so. `reroute ρ sel pairs c` makes the rows selected by `sel` (by index) read word `ρ i` in
-place of word `i`, and adds for each `(y, x)` of `pairs` the row `y = x`; it checks that every
-word a selected row reads is fixed by `ρ` or sent to its pair (`rerouteOk`). With `y` a fresh
-word of the instance's slot, the selected rows then read only slot words. The result has
-`max numWords n` words, so `n` makes room for the fresh words. -/
-
-/-- What `reroute` checks: each word `i` a selected row reads has `ρ i = i` or `(ρ i, i)` a pair. -/
-def rerouteOk (ρ : Nat → Nat) (sel : Nat → Bool) (pairs : List (Nat × Nat)) (c : Circuit) : Bool :=
-  let ps : Std.HashSet (Nat × Nat) := Std.HashSet.ofList pairs
-  (c.base.andRows.mapIdx fun i r =>
-    !sel i || (rowWords r).all fun j => ρ j == j || ps.contains (ρ j, j)).all id
-
-def reroute (ρ : Nat → Nat) (sel : Nat → Bool) (pairs : List (Nat × Nat)) (n : Nat) (c : Circuit) :
-    Option Circuit :=
-  if rerouteOk ρ sel pairs c then
-    some { c with base := { c.base with
-      numWords := Nat.max c.base.numWords n
-      andRows := (c.base.andRows.mapIdx fun i r => if sel i then renRow ρ r else r) ++
-        pairs.map fun p => SlabAndRow.eqLin (SlabLin.word p.1) (SlabLin.word p.2) } }
-  else none
-
-/-- **Rerouting is a backward simulation on the same words**: a satisfying witness of the
-rerouted circuit satisfies the original. Who discharges `h`: the emitter, which writes the
-circuit `reroute` returns. -/
-theorem reroute_sound (ρ : Nat → Nat) (sel : Nat → Bool) (pairs : List (Nat × Nat))
-    (n : Nat) (c c' : Circuit) (h : reroute ρ sel pairs n c = some c') (pubIo : List (BitVec 64))
-    (w : Nat → BitVec 64) (hs : c'.Sat pubIo w) : c.Sat pubIo w := by
-  unfold reroute at h
-  by_cases hok : rerouteOk ρ sel pairs c = true
-  · simp only [hok, ↓reduceIte, Option.some.injEq] at h
-    subst h
-    unfold rerouteOk at hok
-    simp only [List.all_eq_true, id] at hok
-    obtain ⟨⟨hl, hp, hrows, hmul, hreads⟩, hcalls⟩ := hs
-    refine ⟨⟨hl, hp, fun r hr => ?_, hmul, hreads⟩, hcalls⟩
-    simp only [SlabCircuit.allAndRows, List.mem_append] at hr hrows
-    rcases hr with hr | hr
-    · exact hrows r (.inl hr)
-    · obtain ⟨i, hi, rfl⟩ := List.getElem_of_mem hr
-      have hrow := hrows _ (.inr (.inl (List.mem_mapIdx.2 ⟨i, hi, rfl⟩)))
-      have hchk := hok _ (List.mem_mapIdx.2 ⟨i, hi, rfl⟩)
-      by_cases hsel : sel i = true
-      · simp only [hsel, ↓reduceIte] at hrow
-        simp only [hsel, Bool.not_true, Bool.false_or, List.all_eq_true, Bool.or_eq_true,
-          beq_iff_eq, Std.HashSet.contains_ofList, List.contains_iff_mem] at hchk
-        rw [renRow_sat] at hrow
-        refine (row_sat_congr fun j hj => ?_).1 hrow
-        rcases hchk j hj with e | e
-        · rw [e]
-        · have := hrows _ (.inr (.inr (List.mem_map.2 ⟨_, e, rfl⟩)))
-          rw [Dsig.Compiler.SlabGadgets.eqLin_sat_iff, Dsig.Compiler.SlabGadgets.eval_word,
-            Dsig.Compiler.SlabGadgets.eval_word] at this
-          exact this
-      · simp only [hsel, Bool.false_eq_true, ↓reduceIte] at hrow
-        exact hrow
-  · simp [hok] at h
-
-/-! ### The witness of a rerouted circuit
-
-`reroute_sound` is the direction a front end's theorem needs. The other direction: a witness of
-the original circuit, with each fresh word `y` holding the value of its source `x`
-(`rerouteW`), satisfies the rerouted circuit, when the pairs are fresh (`rerouteFresh`: `y` is
-no word of the original circuit, `x` is one, and `y` has one source) and the original circuit
-reads only its own words (`Circuit.WF`, decidable). -/
+/-! ## Giving each copy its own port words -/
 
 instance (n : Nat) (l : SlabLin) : Decidable (l.Bounded n) := by
   unfold SlabLin.Bounded; infer_instance
@@ -225,39 +170,100 @@ theorem read_sat_below {n : Nat} {tables : List ShoutTableDecl} {rd : ShoutReadR
     rw [Nat.add_mul, Nat.one_mul] at h1
     omega
 
-/-- The witness of a rerouted circuit: the fresh word of each pair holds its source's value. -/
-def rerouteW (pairs : List (Nat × Nat)) (w : Nat → BitVec 64) (i : Nat) : BitVec 64 :=
+/-- The caller word a port word stands for: the source of the first pair at it, or itself. -/
+def portSrc (pairs : List (Nat × Nat)) (i : Nat) : Nat :=
   match pairs.find? fun p => p.1 == i with
-  | some p => w p.2
-  | none => w i
+  | some p => p.2
+  | none => i
 
-/-- Each pair `(y, x)` has `y` no word of the circuit, `x` one of its words, and is the first
-pair at `y`. -/
-def rerouteFresh (pairs : List (Nat × Nat)) (c : Circuit) : Bool :=
-  pairs.all fun p => decide (c.base.numWords ≤ p.1) && decide (p.2 < c.base.numWords) &&
-    (pairs.find? fun q => q.1 == p.1) == some p
+/-- What `rewire` checks: each `new` with its port words read as their sources is `old`, every
+`old` row is a row of the circuit, every pair's port is above the circuit's words and its source
+is one of them, each port has one pair, and the circuit reads only its own words. -/
+def rewireOk (subs : List (List SlabAndRow × List SlabAndRow)) (pairs : List (Nat × Nat))
+    (c : Circuit) : Bool :=
+  let rows : Std.HashSet SlabAndRow := Std.HashSet.ofList c.base.andRows
+  subs.all (fun s => s.2.map (renRow (portSrc pairs)) == s.1 && s.1.all rows.contains) &&
+  pairs.all (fun p => decide (c.base.numWords ≤ p.1) && decide (p.2 < c.base.numWords) &&
+    (pairs.find? fun q => q.1 == p.1) == some p) &&
+  decide c.WF
 
-/-- **Rerouting is complete.** A satisfying witness of the original circuit, with each fresh
-word holding its source's value, satisfies the rerouted circuit on the same public words. Who
-discharges each hypothesis: `h` and `hf`, the emitter, which writes the rerouted circuit only
-when both checks pass; `hwf`, the emitter by `decide`, or the front end's own theorem. -/
-theorem reroute_complete (ρ : Nat → Nat) (sel : Nat → Bool) (pairs : List (Nat × Nat))
-    (n : Nat) (c c' : Circuit) (h : reroute ρ sel pairs n c = some c')
-    (hf : rerouteFresh pairs c = true) (hwf : c.WF) (pubIo : List (BitVec 64))
-    (w : Nat → BitVec 64) (hs : c.Sat pubIo w) : c'.Sat pubIo (rerouteW pairs w) := by
-  unfold reroute at h
-  by_cases hok : rerouteOk ρ sel pairs c = true
+/-- Replace the rows `old` of each `(old, new)` by `new`, and add `y = x` for each pair `(y, x)`.
+The result has `max numWords n` words, so `n` makes room for the ports. -/
+def rewire (subs : List (List SlabAndRow × List SlabAndRow)) (pairs : List (Nat × Nat)) (n : Nat)
+    (c : Circuit) : Option Circuit :=
+  if rewireOk subs pairs c then
+    let old : Std.HashSet SlabAndRow := Std.HashSet.ofList (subs.flatMap (·.1))
+    some { c with base := { c.base with
+      numWords := Nat.max c.base.numWords n
+      andRows := c.base.andRows.filter (fun r => !old.contains r) ++ subs.flatMap (·.2) ++
+        pairs.map fun p => SlabAndRow.eqLin (SlabLin.word p.1) (SlabLin.word p.2) } }
+  else none
+
+theorem portSrc_eq {pairs : List (Nat × Nat)} {w : Nat → BitVec 64}
+    (h : ∀ p ∈ pairs, w p.1 = w p.2) (i : Nat) : w (portSrc pairs i) = w i := by
+  unfold portSrc
+  cases hf : pairs.find? fun p => p.1 == i with
+  | none => rfl
+  | some p =>
+    have he : p.1 = i := by simpa using List.find?_some hf
+    simp only
+    rw [← h p (List.mem_of_find?_eq_some hf), he]
+
+/-- **Rewiring is a backward simulation on the same words**: a satisfying witness of the rewired
+circuit satisfies the original. Who discharges `h`: the emitter, which writes the circuit `rewire`
+returns. -/
+theorem rewire_sound (subs : List (List SlabAndRow × List SlabAndRow)) (pairs : List (Nat × Nat))
+    (n : Nat) (c c' : Circuit) (h : rewire subs pairs n c = some c') (pubIo : List (BitVec 64))
+    (w : Nat → BitVec 64) (hs : c'.Sat pubIo w) : c.Sat pubIo w := by
+  unfold rewire at h
+  by_cases hok : rewireOk subs pairs c = true
   · simp only [hok, ↓reduceIte, Option.some.injEq] at h
     subst h
-    unfold rerouteOk at hok
-    simp only [List.all_eq_true, id] at hok
-    unfold rerouteFresh at hf
-    simp only [List.all_eq_true, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at hf
+    unfold rewireOk at hok
+    simp only [Bool.and_eq_true, List.all_eq_true, beq_iff_eq] at hok
+    obtain ⟨⟨hsubs, _⟩, _⟩ := hok
+    obtain ⟨⟨hl, hp, hrows, hmul, hreads⟩, hcalls⟩ := hs
+    simp only [SlabCircuit.allAndRows, List.mem_append] at hrows
+    have hpair : ∀ p ∈ pairs, w p.1 = w p.2 := by
+      intro p hp'
+      have := hrows _ (.inr (.inr (List.mem_map.2 ⟨p, hp', rfl⟩)))
+      rw [Dsig.Compiler.SlabGadgets.eqLin_sat_iff, Dsig.Compiler.SlabGadgets.eval_word,
+        Dsig.Compiler.SlabGadgets.eval_word] at this
+      exact this
+    have hσ : (fun i => w (portSrc pairs i)) = w := funext (portSrc_eq hpair)
+    refine ⟨⟨hl, hp, fun r hr => ?_, hmul, hreads⟩, hcalls⟩
+    simp only [SlabCircuit.allAndRows, List.mem_append] at hr
+    rcases hr with hr | hr
+    · exact hrows r (.inl hr)
+    · by_cases hin : r ∈ subs.flatMap (·.1)
+      · obtain ⟨s, hs, hrs⟩ := List.mem_flatMap.1 hin
+        rw [← (hsubs s hs).1] at hrs
+        obtain ⟨r', hr', rfl⟩ := List.mem_map.1 hrs
+        rw [renRow_sat, hσ]
+        exact hrows r' (.inr (.inl (.inr (List.mem_flatMap.2 ⟨s, hs, hr'⟩))))
+      · refine hrows r (.inr (.inl (.inl (List.mem_filter.2 ⟨hr, ?_⟩))))
+        simpa [Std.HashSet.contains_ofList] using hin
+  · simp [hok] at h
+
+/-- **Rewiring is complete**: a satisfying witness of the original circuit, each port word given
+its source's value, satisfies the rewired circuit on the same public words. Who discharges `h`:
+the emitter, which writes the circuit `rewire` returns. -/
+theorem rewire_complete (subs : List (List SlabAndRow × List SlabAndRow)) (pairs : List (Nat × Nat))
+    (n : Nat) (c c' : Circuit) (h : rewire subs pairs n c = some c') (pubIo : List (BitVec 64))
+    (w : Nat → BitVec 64) (hs : c.Sat pubIo w) : c'.Sat pubIo fun i => w (portSrc pairs i) := by
+  unfold rewire at h
+  by_cases hok : rewireOk subs pairs c = true
+  · simp only [hok, ↓reduceIte, Option.some.injEq] at h
+    subst h
+    unfold rewireOk at hok
+    simp only [Bool.and_eq_true, List.all_eq_true, beq_iff_eq, decide_eq_true_eq,
+      Std.HashSet.contains_ofList, List.contains_iff_mem] at hok
+    obtain ⟨⟨hsubs, hf⟩, hwf⟩ := hok
     obtain ⟨⟨hpubB, hrowB, hmulB, htabB, hrdB⟩, hcallB⟩ := hwf
     obtain ⟨⟨hl, hp, hrows, hmul, hreads⟩, hcalls⟩ := hs
-    have F1 : ∀ i, i < c.base.numWords → rerouteW pairs w i = w i := by
+    have F1 : ∀ i, i < c.base.numWords → portSrc pairs i = i := by
       intro i hi
-      unfold rerouteW
+      unfold portSrc
       cases hfind : pairs.find? fun p => p.1 == i with
       | none => rfl
       | some q =>
@@ -265,58 +271,86 @@ theorem reroute_complete (ρ : Nat → Nat) (sel : Nat → Bool) (pairs : List (
         have he : q.1 = i := by simpa using List.find?_some hfind
         have := (hf q hq).1.1
         omega
-    have F2 : ∀ q ∈ pairs, rerouteW pairs w q.1 = w q.2 := by
-      intro q hq
-      unfold rerouteW
-      rw [(hf q hq).2]
-    have hrowW : ∀ r : SlabAndRow, r.Bounded c.base.numWords → r.Sat w → r.Sat (rerouteW pairs w) :=
-      fun r hb hsat => (row_sat_congr fun i hi => (F1 i (row_bounded_words hb i hi)).symm).1 hsat
+    have F1' : ∀ i, i < c.base.numWords → w (portSrc pairs i) = w i := fun i hi => by rw [F1 i hi]
+    have hrowW : ∀ r : SlabAndRow, r.Bounded c.base.numWords → r.Sat w →
+        r.Sat fun i => w (portSrc pairs i) :=
+      fun r hb hsat => (row_sat_congr fun i hi => (F1' i (row_bounded_words hb i hi)).symm).1 hsat
     refine ⟨⟨hl, ?_, ?_, ?_, ?_⟩, ?_⟩
     · intro k hk hkw
-      rw [F1 _ (hpubB _ (List.getElem_mem hkw))]
+      show w (portSrc pairs (c.base.pubIoWords[k]'hkw)) = _
+      rw [F1' _ (hpubB _ (List.getElem_mem hkw))]
       exact hp k hk hkw
     · intro r hr
       simp only [SlabCircuit.allAndRows, List.mem_append] at hr hrows hrowB
-      rcases hr with hr | hr | hr
+      rcases hr with hr | (hr | hr) | hr
       · exact hrowW r (hrowB r (.inl hr)) (hrows r (.inl hr))
-      · obtain ⟨i, hi, rfl⟩ := List.mem_mapIdx.1 hr
-        have hmem : c.base.andRows[i] ∈ c.base.andRows := List.getElem_mem hi
-        have hb := hrowB _ (.inr hmem)
-        have hsat := hrows _ (.inr hmem)
-        have hchk := hok _ (List.mem_mapIdx.2 ⟨i, hi, rfl⟩)
-        by_cases hsel : sel i = true
-        · simp only [hsel, ↓reduceIte]
-          simp only [hsel, Bool.not_true, Bool.false_or, List.all_eq_true, Bool.or_eq_true,
-            beq_iff_eq, Std.HashSet.contains_ofList, List.contains_iff_mem] at hchk
-          rw [renRow_sat]
-          refine (row_sat_congr fun j hj => ?_).1 hsat
-          rcases hchk j hj with e | e
-          · rw [e, F1 j (row_bounded_words hb j hj)]
-          · exact (F2 _ e).symm
-        · simp only [hsel, Bool.false_eq_true, ↓reduceIte]
-          exact hrowW _ hb hsat
+      · exact hrowW r (hrowB r (.inr (List.mem_filter.1 hr).1)) (hrows r (.inr (List.mem_filter.1 hr).1))
+      · obtain ⟨s, hs, hr⟩ := List.mem_flatMap.1 hr
+        have := hrows _ (.inr ((hsubs s hs).2 _ (by rw [← (hsubs s hs).1]; exact List.mem_map.2 ⟨r, hr, rfl⟩)))
+        exact (renRow_sat _ r w).1 this
       · obtain ⟨q, hq, rfl⟩ := List.mem_map.1 hr
         rw [Dsig.Compiler.SlabGadgets.eqLin_sat_iff, Dsig.Compiler.SlabGadgets.eval_word,
-          Dsig.Compiler.SlabGadgets.eval_word, F2 q hq, F1 _ (hf q hq).1.2]
+          Dsig.Compiler.SlabGadgets.eval_word, F1 _ (hf q hq).1.2]
+        unfold portSrc
+        rw [(hf q hq).2]
     · intro r hr
       have hb := hmulB r hr
       refine (mul_sat_congr fun i hi => ?_).1 (hmul r hr)
       simp only [List.mem_append] at hi
       rcases hi with ((hi | hi) | hi) | hi
-      · exact (F1 i (bounded_words hb.1 i hi)).symm
-      · exact (F1 i (bounded_words hb.2.1 i hi)).symm
-      · exact (F1 i (bounded_words hb.2.2.1 i hi)).symm
-      · exact (F1 i (bounded_words hb.2.2.2 i hi)).symm
+      · exact (F1' i (bounded_words hb.1 i hi)).symm
+      · exact (F1' i (bounded_words hb.2.1 i hi)).symm
+      · exact (F1' i (bounded_words hb.2.2.1 i hi)).symm
+      · exact (F1' i (bounded_words hb.2.2.2 i hi)).symm
     · intro rd hrd
-      exact read_sat_below F1 (hrdB rd hrd) htabB (hreads rd hrd)
+      exact read_sat_below F1' (hrdB rd hrd) htabB (hreads rd hrd)
     · intro b hb f hf' r hr
       obtain ⟨_, _, hbd⟩ := hcallB b hb f hf'
-      have e1 : (f.inWords r).map (rerouteW pairs w) = (f.inWords r).map w :=
-        List.map_congr_left fun i hi => F1 i (hbd r hr i (List.mem_append.2 (.inl hi)))
-      have e2 : (f.outWords r).map (rerouteW pairs w) = (f.outWords r).map w :=
-        List.map_congr_left fun i hi => F1 i (hbd r hr i (List.mem_append.2 (.inr hi)))
+      have e1 : (f.inWords r).map (fun i => w (portSrc pairs i)) = (f.inWords r).map w :=
+        List.map_congr_left fun i hi => F1' i (hbd r hr i (List.mem_append.2 (.inl hi)))
+      have e2 : (f.outWords r).map (fun i => w (portSrc pairs i)) = (f.outWords r).map w :=
+        List.map_congr_left fun i hi => F1' i (hbd r hr i (List.mem_append.2 (.inr hi)))
       rw [e1, e2]
       exact hcalls b hb f hf' r hr
+  · simp [hok] at h
+
+/-! ## Moving words to slots -/
+
+/-- What `relayout` checks: the circuit can be renamed, and `ρ'` undoes `ρ` on every word it
+reads. -/
+def relayoutOk (ρ ρ' : Nat → Nat) (c : Circuit) : Bool :=
+  renameOk c && c.readWords.all fun i => ρ' (ρ i) == i
+
+/-- `Circuit.rename ρ n`, when `ρ'` undoes it on the words the circuit reads. -/
+def relayout (ρ ρ' : Nat → Nat) (n : Nat) (c : Circuit) : Option Circuit :=
+  if relayoutOk ρ ρ' c then some (c.rename ρ n) else none
+
+/-- **A relayout is a backward simulation**: a satisfying witness `w` of the result gives the
+satisfying witness `w ∘ ρ` of the circuit. Who discharges `h`: the emitter. -/
+theorem relayout_sound (ρ ρ' : Nat → Nat) (n : Nat) (c c' : Circuit) (h : relayout ρ ρ' n c = some c')
+    (pubIo : List (BitVec 64)) (w : Nat → BitVec 64) (hs : c'.Sat pubIo w) :
+    c.Sat pubIo fun i => w (ρ i) := by
+  unfold relayout at h
+  by_cases hok : relayoutOk ρ ρ' c = true
+  · simp only [hok, ↓reduceIte, Option.some.injEq] at h
+    subst h
+    unfold relayoutOk at hok
+    simp only [Bool.and_eq_true] at hok
+    exact rename_sound ρ n c hok.1 pubIo w hs
+  · simp [hok] at h
+
+/-- **A relayout is complete**: a satisfying witness `w` of the circuit gives the satisfying
+witness `w ∘ ρ'` of the result. Who discharges `h`: the emitter. -/
+theorem relayout_complete (ρ ρ' : Nat → Nat) (n : Nat) (c c' : Circuit) (h : relayout ρ ρ' n c = some c')
+    (pubIo : List (BitVec 64)) (w : Nat → BitVec 64) (hs : c.Sat pubIo w) :
+    c'.Sat pubIo fun k => w (ρ' k) := by
+  unfold relayout at h
+  by_cases hok : relayoutOk ρ ρ' c = true
+  · simp only [hok, ↓reduceIte, Option.some.injEq] at h
+    subst h
+    unfold relayoutOk at hok
+    simp only [Bool.and_eq_true, List.all_eq_true, beq_iff_eq] at hok
+    exact rename_complete ρ n c hok.1 pubIo w _ (fun i hi => congrArg w (hok.2 i hi)) hs
   · simp [hok] at h
 
 /-- The block whose instance 0 is `rows`: slot words `lo ≤ i < lo + size` move by `stride` per
@@ -348,14 +382,19 @@ private def demo : Circuit :=
 
 #guard (formBlock (templateOf (demoRows 4) 4 4 4 4) demo).isNone
 
--- The first copy reads the shared word 0 through a fresh word 16: the checks of
--- `reroute_complete` pass, and a pair at a word the circuit already has is refused.
-#guard decide demo.WF && rerouteFresh [(16, 0)] demo &&
-  (reroute (fun i => if i = 0 then 16 else i) (fun i => i == 1) [(16, 0)] 17 demo).isSome
+-- Copies whose second row reads the shared word 0 get a port word each (16, 17, 18) read in its
+-- place, with `16 = 0`, `17 = 0`, `18 = 0`; a pair whose port is a word of the circuit is refused.
+private def demoPorts : List (Nat × Nat) := [(16, 0), (17, 0), (18, 0)]
 
-#guard !rerouteFresh [(3, 0)] demo
+private def demoSubs : List (List SlabAndRow × List SlabAndRow) :=
+  [4, 8, 12].zipWith (fun b p => (demoRows b,
+    (demoRows b).map (renRow fun i => if i = 0 then p else i))) [16, 17, 18]
+
+#guard (rewire demoSubs demoPorts 19 demo).isSome
+#guard (rewire demoSubs [(3, 0), (17, 0), (18, 0)] 19 demo).isNone
 
 end Dsig.Compiler.SlabCall
 
-#assert_std_axioms Dsig.Compiler.SlabCall.formBlock_sat Dsig.Compiler.SlabCall.reroute_sound
-  Dsig.Compiler.SlabCall.reroute_complete
+#assert_std_axioms Dsig.Compiler.SlabCall.formBlock_sat Dsig.Compiler.SlabCall.rewire_sound
+  Dsig.Compiler.SlabCall.rewire_complete Dsig.Compiler.SlabCall.relayout_sound
+  Dsig.Compiler.SlabCall.relayout_complete
