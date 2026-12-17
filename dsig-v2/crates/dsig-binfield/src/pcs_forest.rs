@@ -326,7 +326,7 @@ pub fn open(
     let mut sumcheck = Vec::with_capacity(params.word_vars);
     let mut fold_terms = Vec::with_capacity(total_folds);
     let mut coins = OpeningCoins { eta, ring_alpha: alpha, folds: Vec::with_capacity(total_folds), queries: Vec::new() };
-    let out = first_stage::run(cols, &stage_claims, &phi, None, &stage_scales, after, t, &mut claim, &mut sumcheck, &mut fold_terms, &mut coins);
+    let out = first_stage::run(cols, &stage_claims, &pows, None, &stage_scales, after, t, &mut claim, &mut sumcheck, &mut fold_terms, &mut coins);
     let ((mut p_cur, mut w_table), mut msg, mut high) = (out.tables, out.msg, out.high);
     let mut scales = next_scales.unwrap_or_default();
     let mut step = k0;

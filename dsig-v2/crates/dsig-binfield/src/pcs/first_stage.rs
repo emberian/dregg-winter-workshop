@@ -321,6 +321,12 @@ pub trait StageColumns {
     /// `sum_c psi_c(hi_c(h))` (`psis[c]` the images of the basis, `hi_c` its block weights) plus
     /// `adds`, and the message of the round `after`.
     fn finish(self, fk: &[BinExt], psis: &[([BinExt; 320], &StreamingEq)], adds: &[(usize, BinExt)], after: After<'_>) -> (RoundMessage, Self::Tables);
+    /// `out[a |es| + b] = contract(lanes[a], es[b])` ([`contract`]), `phi` the ring-switching map
+    /// with the images `pows`: Gamma and each round's `Y` are these.
+    fn contracts(&self, lanes: &[[BinExt; 64]], es: &[BinExt], phi: &PhiLut, _pows: &[BinExt; 320]) -> Vec<BinExt> {
+        let nb = es.len();
+        par::map_range(lanes.len() * nb, 1, |ab| contract(&lanes[ab / nb], es[ab % nb], phi))
+    }
 }
 
 /// [`StageColumns`] on the host, the tables' passes through their [`StageCoeffs`].
@@ -431,7 +437,7 @@ fn scaled(s: BinExt, x: BinExt) -> BinExt {
 pub fn run<S: StageColumns>(
     mut cols: S,
     claims: &[StageClaim<'_>],
-    phi: &PhiLut,
+    pows: &[BinExt; 320],
     words: Option<&WordStage>,
     scales: &[Vec<GF2_64>],
     after: After<'_>,
@@ -450,15 +456,19 @@ pub fn run<S: StageColumns>(
     let n = k + his.first().map_or_else(|| 0, |hi| hi.total_len().trailing_zeros() as usize);
 
     let mut trace = super::PhaseTrace::start();
+    let phi = &PhiLut::new(pows);
+    // A claim's `e[b'] = ep z_lo^b'`, the scalars its weight puts on the block positions.
+    let es: Vec<Vec<BinExt>> = claims.iter().map(|c| c.banks[0].lo.iter().map(|&l| c.ep * l).collect()).collect();
     // Gamma[b][b'] = sum_h p(h, b) W(h, b').
-    let mut gamma: Vec<BinExt> = par::map_range(kk * kk, 1, |bb| {
-        let (b, b2) = (bb / kk, bb % kk);
-        claims.iter().fold(BinExt::ZERO, |acc, c| {
-            let e = c.ep * c.banks[0].lo[b2];
-            let part = c.banks.iter().zip(&factors).fold(BinExt::ZERO, |a, (cb, &f)| a ^ scaled(f, contract(&cb.lanes[b], e, phi)));
-            acc ^ scaled(c.outside, part)
-        })
-    });
+    let mut gamma = vec![BinExt::ZERO; kk * kk];
+    for (c, e) in claims.iter().zip(&es) {
+        for (cb, &f) in c.banks.iter().zip(&factors) {
+            let part = cols.contracts(&cb.lanes, e, phi, pows);
+            for (g, &x) in gamma.iter_mut().zip(&part) {
+                *g ^= scaled(c.outside, scaled(f, x));
+            }
+        }
+    }
     if let Some(ws) = words {
         gamma.iter_mut().zip(&ws.gamma).for_each(|(x, &y)| *x ^= y);
     }
@@ -483,18 +493,17 @@ pub fn run<S: StageColumns>(
         let lg_pairs = pairs.trailing_zeros() as usize;
         let column = cols.column(last, from, sc, lg_pairs, &his, &word_blocks);
         // Y_j[b'] from the lanes of tau's five limbs over z_hi.
-        let mut y_j: Vec<BinExt> = par::map_range(kk, 1, |b2| {
-            let mut acc = BinExt::ZERO;
-            for (c, tl) in claims.iter().zip(&column.lanes) {
-                let e = c.ep * c.banks[0].lo[b2];
+        let mut y_j = vec![BinExt::ZERO; kk];
+        for ((c, tl), e) in claims.iter().zip(&column.lanes).zip(&es) {
+            let limbs = cols.contracts(tl, e, phi, pows);
+            for (b2, y) in y_j.iter_mut().enumerate() {
                 let mut part = BinExt::ZERO;
                 for l in (0..5).rev() {
-                    part = part.mul_y() ^ contract(&tl[l], e, phi);
+                    part = part.mul_y() ^ limbs[l * kk + b2];
                 }
-                acc ^= scaled(c.outside, part);
+                *y ^= scaled(c.outside, part);
             }
-            acc
-        });
+        }
         if let Some(ws) = words {
             y_j.iter_mut().zip(ws.column(column.at)).for_each(|(x, y)| *x ^= y);
         }
@@ -718,7 +727,7 @@ mod tests {
                 .collect();
             let cols = HostColumns::new(vec![&coeffs[..]], vec![BinExt::ONE], k);
             let out = run(
-                cols, &claims, &phi, word_stage.as_ref(), &stage_scales, after2, &mut t2, &mut claim2, &mut sc2, &mut ft2, &mut coins,
+                cols, &claims, &pows, word_stage.as_ref(), &stage_scales, after2, &mut t2, &mut claim2, &mut sc2, &mut ft2, &mut coins,
             );
             let (p2, w2) = out.tables;
 

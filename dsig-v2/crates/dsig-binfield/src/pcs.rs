@@ -2767,7 +2767,6 @@ fn open_pre_and_post(
     let alpha = t.challenge_ext();
     let mut coins = OpeningCoins { eta, ring_alpha: alpha, folds: Vec::with_capacity(params.total_folds()), queries: Vec::new() };
     let pows = powers_alpha(alpha);
-    let phi = PhiLut::new(&pows);
 
     // Combine claims by powers of `eta`: `combined_s[u] = sum_i eta^i s^(i)_u`.
     let mut eta_pows = Vec::with_capacity(claims.len());
@@ -2847,7 +2846,7 @@ fn open_pre_and_post(
                 .collect();
             let cols = first_stage::HostColumns::new(vec![coeffs], vec![BinExt::ONE], k_fold);
             let out = first_stage::run(
-                cols, &stage_claims, &phi, word_stage.as_ref(), &stage_scales, after, t, &mut claim, &mut sumcheck, &mut fold_terms, &mut coins,
+                cols, &stage_claims, &pows, word_stage.as_ref(), &stage_scales, after, t, &mut claim, &mut sumcheck, &mut fold_terms, &mut coins,
             );
             ((p_cur, w_table), msg, high, stage_coins) = (out.tables, out.msg, out.high, out.coins);
             if let Some(next_scales) = next_scales {

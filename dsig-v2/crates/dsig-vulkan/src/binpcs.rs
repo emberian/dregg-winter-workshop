@@ -1182,7 +1182,6 @@ impl GpuBinProverState {
 
         // 2. The first stage: its 2^k-sized algebra on the host, its 2^(n - k)-entry columns and
         //    folded tables in VRAM ([`GpuColumns`]).
-        let phi = PhiLut::new(&pows);
         let stage_scales: Vec<Vec<GF2_64>> = (0..k0).map(scales_at).collect();
         let next_scales = (k0 < total_folds).then(|| scales_at(k0));
         let after = match &next_scales {
@@ -1198,7 +1197,7 @@ impl GpuBinProverState {
         let out = first_stage::run(
             GpuColumns::new(self, k0)?,
             &stage_claims,
-            &phi,
+            &pows,
             word_stage.as_ref(),
             &stage_scales,
             after,
@@ -1572,12 +1571,15 @@ struct GpuColumns<'a> {
     tau: Buffer,
     delta: Buffer,
     pending: Option<BinExt>,
+    /// phi's 4-bit table, uploaded at the first contraction.
+    phi_lut: std::cell::RefCell<Option<Buffer>>,
 }
 
 const MODE_FS_BANKS: u32 = 0;
 const MODE_FS_BLOCK_DOT: u32 = 1;
 const MODE_FS_TAU: u32 = 2;
 const MODE_FS_DELTA: u32 = 3;
+const MODE_FS_CONTRACT: u32 = 4;
 
 /// A block-weight table ([`StreamingEq`]) packed for the BANKS and BUILD_W kernels: its low table,
 /// its block scales, `lo_len` and `lo_vars`.
@@ -1593,7 +1595,7 @@ impl<'a> GpuColumns<'a> {
         let bytes = (h_len * BIN_EXT_BYTES) as u64;
         let (l, tau, delta) = (st.dev.buffer(bytes)?, st.dev.buffer(bytes)?, st.dev.buffer(bytes)?);
         st.dev.run_with(&[Step::Zero(&delta, bytes)], |_| ())?;
-        Ok(Self { st, k, h_len, factors: [BinExt::ONE], l, tau, delta, pending: None })
+        Ok(Self { st, k, h_len, factors: [BinExt::ONE], l, tau, delta, pending: None, phi_lut: std::cell::RefCell::new(None) })
     }
 
     fn fail(e: Error) -> ! {
@@ -1674,6 +1676,40 @@ impl<'a> GpuColumns<'a> {
         })?;
         self.st.record_kernel_ms();
         Ok(col)
+    }
+
+    fn contracts_on_device(&self, lanes: &[[BinExt; 64]], es: &[BinExt], pows: &[BinExt; 320]) -> Result<Vec<BinExt>, Error> {
+        let dev = &self.st.dev;
+        let mut lut_slot = self.phi_lut.borrow_mut();
+        if lut_slot.is_none() {
+            let lut = pack_phi_nibble_lut(pows);
+            let buf = dev.buffer((lut.len() * 4) as u64)?;
+            dev.run_with(&[Step::Upload(&buf, u32s_as_bytes(&lut))], |_| ())?;
+            *lut_slot = Some(buf);
+        }
+        let lut = lut_slot.as_ref().expect("phi table uploaded");
+        let flat: Vec<BinExt> = lanes.iter().flatten().copied().collect();
+        let (l_words, e_words) = (pack_exts_u32(&flat), pack_exts_u32(es));
+        let (n_a, n_b) = (lanes.len(), es.len());
+        let out_bytes = (n_a * n_b * BIN_EXT_BYTES) as u64;
+        let (l_buf, e_buf, out) = (dev.buffer((l_words.len() * 4) as u64)?, dev.buffer((e_words.len() * 4) as u64)?, dev.buffer(out_bytes)?);
+        let threads = n_a * n_b.div_ceil(32) * 32;
+        let steps = [
+            Step::Upload(&l_buf, u32s_as_bytes(&l_words)),
+            Step::Upload(&e_buf, u32s_as_bytes(&e_words)),
+            Step::TimerStart,
+            Step::Dispatch8(
+                Kernel::BinPcsFirstStage,
+                vec![lut, &l_buf, &e_buf, &out],
+                [MODE_FS_CONTRACT, to_u32(n_a, "lanes")?, to_u32(n_b, "scalars")?, 0, 0, 0, 0, 0],
+                to_u32(threads.div_ceil(256), "groups")?,
+            ),
+            Step::TimerStop,
+            Step::Download(&out, 0, out_bytes),
+        ];
+        let v = dev.run_with(&steps, |slices| unpack_exts_bytes(slices[0]))?;
+        self.st.record_kernel_ms();
+        Ok(v)
     }
 
     #[allow(clippy::type_complexity)]
@@ -1801,6 +1837,10 @@ impl StageColumns for GpuColumns<'_> {
 
     fn finish(self, fk: &[BinExt], psis: &[([BinExt; 320], &StreamingEq)], adds: &[(usize, BinExt)], after: After<'_>) -> (([BinExt; 2], [BinExt; 2]), Self::Tables) {
         self.finish_on_device(fk, psis, adds, after).unwrap_or_else(|e| Self::fail(e))
+    }
+
+    fn contracts(&self, lanes: &[[BinExt; 64]], es: &[BinExt], _phi: &PhiLut, pows: &[BinExt; 320]) -> Vec<BinExt> {
+        self.contracts_on_device(lanes, es, pows).unwrap_or_else(|e| Self::fail(e))
     }
 }
 
