@@ -381,9 +381,10 @@ impl Role<'_> {
         let output = self.run(args, stdin);
         assert!(
             output.status.success(),
-            "market-node {} failed: {}",
+            "market-node {} failed: {}\noperator log:\n{}",
             args.join(" "),
-            output.stderr
+            output.stderr,
+            fs::read_to_string(self.run.join("logs/operator.log")).unwrap_or_default()
         );
         output
     }
