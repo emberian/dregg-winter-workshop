@@ -63,6 +63,31 @@ See `scripts/build-code-index.mjs --check` and `scripts/evidence-check.mjs`.
 
 ## Local Ethereum wallet exercise
 
+From the workshop root run `scripts/check-pool5-preproduction fi-demo` with
+the [local settlement prerequisites](../crates/dreggference-p3/README.md),
+Forge, the web dependencies, Playwright, Chrome and both Wasm targets.
+The script builds private copies of the wallet and release manifest. A
+warm pair of modules can be supplied with `DREGGFI_WASM_OUT`.
+
+The [rehearsal](scripts/ethereum-wallet-check.mjs) drives the installed
+frontend through two virtual passkeys and separate local Ethereum accounts.
+The Rust gateway serves the production Vite build on loopback. It does not
+proxy API requests in this mode. A fresh Osaka Anvil provides all balances,
+chain reads and gas. A 0.001 ETH deposit funds a 0.0006 ETH transfer. After
+the sender closes and the receiver clears site storage, the receiver opens
+the same passkey, discovers the encrypted note and chooses ExitP.
+
+Wallet and Compute have separate payment approvals. The buyer pays a new
+public lease from the account credited by the withdrawal. Both transactions
+identify that account. No notes, passkeys or private balance move between
+these apps. The [buyer exercise](scripts/fi-local-lease.mjs) invokes the
+browser payment and refund functions using encrypted IndexedDB with a
+temporary test secret. It supplies test availability instead of a signed
+live offer. No model or worker runs and no work earns a voucher. The script
+advances the disposable chain to expiry, recovers the unused principal
+and checks all five receipts with the Rust activity reader. The public
+Sepolia feed is untouched.
+
 The [Pool5 wallet experiment](../../docs/notes/pool5-wallet.md) exercises
 the current S03 prover and the ordinary delivery router on loopback Osaka.
 It adds a second note selector, partial withdrawals with encrypted change,
