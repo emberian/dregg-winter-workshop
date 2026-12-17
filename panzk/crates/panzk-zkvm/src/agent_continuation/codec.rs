@@ -11,12 +11,14 @@ use super::*;
 use crate::prefix_umem::digest50_of_umem_root;
 use crate::wire::{MAX_WIRE_BYTES, WireError, WireReader, WireWriter};
 use dsig_twist::UmemRoot;
-use panzk_zktls::{PqGroupPolicy, PqSeatPin, PqSeatScheme, PqTlsnCommittee};
+use panzk_zktls::pqtlsn_receipt::{pqtlsn_wire::statement::MAX_SEATS as MAX_SEATS_U8, seat_pins_digest};
 
 const MAX_DEPTH: usize = 512;
 const MAX_NODES: usize = 65_535;
 const MAX_COHORT: usize = 4096;
 const MAX_JSON_SEGMENTS: usize = 4096;
+const MAX_SEATS: usize = MAX_SEATS_U8 as usize;
+const MAX_GROUPS: usize = 16;
 
 fn finish(w: WireWriter) -> Result<Vec<u8>, String> {
     if w.bytes.len() > MAX_WIRE_BYTES {
@@ -249,6 +251,12 @@ fn put_spec(w: &mut WireWriter, spec: &ToolCallSpec) -> Result<(), String> {
             if https.json_path.len() > MAX_JSON_SEGMENTS {
                 return Err("JSON path exceeds wire limit".into());
             }
+            if https.seat_pins.is_empty() || https.seat_pins.len() > MAX_SEATS {
+                return Err("seat pin count outside 1..=MAX_SEATS".into());
+            }
+            if https.allowed_groups.len() > MAX_GROUPS {
+                return Err("too many allowed groups".into());
+            }
             // Distinct framing keeps an absent template from consuming the
             // first field of the continuation following the tool spec.
             if let Some(t) = &https.request_template {
@@ -259,11 +267,9 @@ fn put_spec(w: &mut WireWriter, spec: &ToolCallSpec) -> Result<(), String> {
             } else {
                 w.u8(3);
             }
-            w.u8(https.committee.threshold() as u8);
-            w.u8(https.committee.size() as u8);
-            for seat in https.committee.seats() {
-                w.raw(&seat.scheme.tag_bytes());
-                w.raw(&seat.key_hash);
+            w.u8(https.seat_pins.len() as u8);
+            for pin in &https.seat_pins {
+                w.raw(pin);
             }
             w.raw(&https.bytes());
         }
@@ -310,18 +316,19 @@ fn get_spec(r: &mut WireReader<'_>) -> Result<ToolCallSpec, WireError> {
             profile: get_profile(r)?,
         }),
         kind @ (3 | 5) => {
-            let threshold = usize::from(r.u8()?);
             let n = usize::from(r.u8()?);
-            let mut seats = Vec::with_capacity(n);
-            for _ in 0..n {
-                let scheme = PqSeatScheme::from_tag_bytes(r.arr()?).ok_or(WireError::Invalid("notary scheme"))?;
-                seats.push(PqSeatPin { scheme, key_hash: r.arr()? });
+            if n == 0 || n > MAX_SEATS {
+                return Err(WireError::Invalid("seat pin count"));
             }
-            let committee = PqTlsnCommittee::new(threshold, seats).map_err(WireError::nested)?;
-            if r.arr::<50>()? != committee.digest() {
-                return Err(WireError::Invalid("notary committee digest"));
+            let seat_pins: Vec<[u8; 32]> = (0..n).map(|_| r.arr()).collect::<Result<_, _>>()?;
+            if r.arr::<32>()? != seat_pins_digest(&seat_pins) {
+                return Err(WireError::Invalid("seat pins digest"));
             }
-            let group_policy = PqGroupPolicy::from_tag_bytes(r.arr()?).ok_or(WireError::Invalid("group policy"))?;
+            let g = r.usize()?;
+            if g > MAX_GROUPS {
+                return Err(WireError::Limit("allowed groups"));
+            }
+            let allowed_groups = (0..g).map(|_| r.u16()).collect::<Result<_, _>>()?;
             let sni_hostname = bytes64(r)?;
             let min_timestamp = r.u64()?;
             let max_timestamp = r.u64()?;
@@ -340,9 +347,9 @@ fn get_spec(r: &mut WireReader<'_>) -> Result<ToolCallSpec, WireError> {
                 });
             }
             ToolCallSpec::PqTlsnHttps(PqTlsnHttpsToolSpec {
-                committee, group_policy, sni_hostname, min_timestamp, max_timestamp,
+                seat_pins, allowed_groups, sni_hostname, min_timestamp, max_timestamp,
                 request_commitment, json_path, require_peek_resistant: r.flag()?,
-                max_result_len: r.u32()?, profile: get_profile(r)?,
+                max_result_len: r.u32()?,
                 request_template: if kind == 5 {
                     let body = bytes64(r)?;
                     let n = r.usize()?;

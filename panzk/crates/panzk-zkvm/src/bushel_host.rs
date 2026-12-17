@@ -2173,10 +2173,10 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
         self.zktls_caveats.get(&(notary, caveat_id))
     }
 
-    /// Register a post-quantum `pqtlsn` `(t, N)` oracle caveat (`MLKEM1024` / `X25519MLKEM768`),
-    /// tagged by its notary over [`crate::zktls_oracle::PqTlsnOracleCaveat::digest`]. From then
-    /// on, `(notary, caveat_id)` can only be discharged by a
-    /// [`crate::zktls_oracle::ZkTlsDischargeTranscript::PqTlsn`] transcript verified by
+    /// Register a pqtlsn oracle caveat (its seats pinned by their ML-DSA-87 key digests), tagged
+    /// by its notary over [`crate::zktls_oracle::PqTlsnOracleCaveat::digest`]. From then on,
+    /// `(notary, caveat_id)` can only be discharged by a
+    /// [`crate::zktls_oracle::ZkTlsDischargeTranscript::PqTlsn`] receipt verified by
     /// [`crate::zktls_oracle::verify_pqtlsn_discharge`].
     pub fn register_pqtlsn_oracle_caveat(
         &mut self,
@@ -7355,17 +7355,15 @@ mod tests {
     }
 
     #[test]
-    fn a_pqtlsn_oracle_caveat_executes_only_for_a_verified_pq_quorum_exchange() {
-        use crate::zktls_oracle::tests::pqtlsn::discharge_pqtlsn;
+    fn a_pqtlsn_oracle_caveat_executes_only_for_a_receipt_its_pinned_seats_signed() {
+        use crate::zktls_oracle::tests::pqtlsn::{changed, discharge_pqtlsn};
         use crate::zktls_oracle::{
             PqTlsnOracleCaveat, PqTlsnOracleTranscript, ZkTlsDischargeTranscript,
             pqtlsn_discharge_message,
         };
-        use panzk_zktls::{GROUP_MLKEM1024, GROUP_SECP256R1};
 
         let (mut h, k) = host_with_tab(5);
-        let (caveat, honest) = discharge_pqtlsn(ADMIN, 191, GROUP_MLKEM1024, false);
-        assert_eq!(honest.receipt.attestation.endorsements.len(), 2);
+        let (caveat, honest) = discharge_pqtlsn(ADMIN, 191);
 
         // Only the notary registers terms, and registered terms are immutable.
         let forged = local_tag(&k, PAYEE, &caveat.digest()).unwrap();
@@ -7415,26 +7413,16 @@ mod tests {
         };
         let bad_transcript = Some(Refusal::Auth(AuthFailure::BadOracleTranscript));
 
-        // Check group policy independently. The notaries themselves require PQ,
-        // so changing the group below also invalidates their endorsements.
-        assert!(caveat.group_policy.admits(GROUP_MLKEM1024).is_ok());
-        assert!(caveat.group_policy.admits(GROUP_SECP256R1).is_err());
-        // A changed transcript with a fresh outer notary tag is still refused.
-        let mut downgraded = honest.clone();
-        downgraded.receipt.attestation.transcript.named_group = GROUP_SECP256R1;
-        assert_eq!(h.submit(&settle(vec![notarised(1, &downgraded)])).unwrap().refusal(), bad_transcript);
-
-        // < t endorsements refused.
-        let mut short = honest.clone();
-        short.receipt.attestation.endorsements.pop();
+        // A changed receipt under a fresh notary tag is still refused: a response record that is
+        // not the committed one, every seat signature but one gone, no disclosed response.
+        let bent = changed(&honest, |r| r.response_records[0][8] ^= 1);
+        assert_eq!(h.submit(&settle(vec![notarised(1, &bent)])).unwrap().refusal(), bad_transcript);
+        let short = changed(&honest, |r| r.signatures.truncate(1));
         assert_eq!(h.submit(&settle(vec![notarised(2, &short)])).unwrap().refusal(), bad_transcript);
+        let undisclosed = changed(&honest, |r| r.disclosed_sats = None);
+        assert_eq!(h.submit(&settle(vec![notarised(3, &undisclosed)])).unwrap().refusal(), bad_transcript);
 
-        // Duplicate-seat endorsements refused.
-        let mut dup = honest.clone();
-        dup.receipt.attestation.endorsements[1] = dup.receipt.attestation.endorsements[0].clone();
-        assert_eq!(h.submit(&settle(vec![notarised(3, &dup)])).unwrap().refusal(), bad_transcript);
-
-        // Valid MLKEM1024 2-of-4 ML-DSA-87 word-spine discharge executes the guarded Bushel call.
+        // The receipt the pinned seats signed executes the guarded Bushel call.
         assert!(h.submit(&settle(vec![notarised(4, &honest)])).unwrap().accepted().is_some());
         assert_eq!(h.tab(TAB_BUSHEL, 1).unwrap().settled, 5);
         assert!(h.discharge_consumed(ADMIN, 4));

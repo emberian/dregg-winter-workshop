@@ -890,202 +890,23 @@ impl ZkTlsSessionTranscript {
 }
 
 impl PqTlsnOracleTranscript {
+    /// `ZTP2`: the `pqtlsn-receipt/6` bytes, length-prefixed and opaque. pqtlsn's own decoder
+    /// reads them when the discharge is checked.
     pub fn to_wire_bytes(&self) -> Vec<u8> {
         let mut out = WireWriter::new();
-        out.raw(b"ZTP1");
-        out.u64(self.wire.request_seq);
-        out.blob(&self.wire.request.ciphertext);
-        out.raw(&self.wire.request.tag);
-        out.u64(self.wire.response_seq);
-        out.blob(&self.wire.response.ciphertext);
-        out.raw(&self.wire.response.tag);
-
-        let attestation = &self.receipt.attestation;
-        let t = &attestation.transcript;
-        out.usize(t.threshold);
-        out.usize(t.committee_size);
-        out.raw(&t.committee_digest);
-        put_digests(&mut out, &t.share_commitments);
-        out.raw(&t.session_id);
-        out.raw(&t.context);
-        out.u8(t.engine);
-        out.blob(&t.sni_hostname);
-        out.u64(t.timestamp_unix_s);
-        out.u16(t.named_group);
-        out.u16(t.cipher_suite);
-        out.raw(&t.hello_hash);
-        out.raw(&t.handshake_hash);
-        out.raw(&t.opened_shts);
-        out.u64(t.request_seq);
-        out.raw(&t.req_record_digest);
-        out.u64(t.response_seq);
-        out.raw(&t.resp_record_digest);
-        match t.release_binding {
-            panzk_zktls::PqTlsnReleaseBinding::Relayed { sats_commit, resp_merkle_commit } => {
-                out.u8(1);
-                out.raw(&sats_commit);
-                out.raw(&resp_merkle_commit);
-            }
-            panzk_zktls::PqTlsnReleaseBinding::Deferred { sats_commit, pad_commit, release_lock } => {
-                out.u8(2);
-                out.raw(&sats_commit);
-                out.raw(&pad_commit);
-                out.raw(&release_lock);
-            }
-            panzk_zktls::PqTlsnReleaseBinding::Sealed { sats_commit, masked_commit, release_lock } => {
-                out.u8(4);
-                out.raw(&sats_commit);
-                out.raw(&masked_commit);
-                out.raw(&release_lock);
-            }
-        }
-        out.u32(
-            u32::try_from(attestation.endorsements.len())
-                .expect("pqtlsn endorsement vector fits u32"),
-        );
-        for e in &attestation.endorsements {
-            out.usize(e.seat);
-            out.raw(&e.scheme.tag_bytes());
-            out.blob(&e.public_key);
-            out.blob(&e.signature);
-        }
-
-        out.blob(&self.receipt.request_header_template);
-        put_zktls_ranges(&mut out, &self.receipt.request_hidden_values);
-        out.flag(self.receipt.request_body_reveal.is_some());
-        if let Some((offset, bytes)) = &self.receipt.request_body_reveal {
-            out.usize(*offset);
-            out.blob(bytes);
-        }
-        out.blob(&self.receipt.response_template);
-        put_zktls_ranges(&mut out, &self.receipt.response_hidden_header_values);
-        put_zktls_ranges(&mut out, &self.receipt.response_hidden_json_strings);
-        out.blob(&self.receipt.request_receipt.to_bytes());
-        out.blob(&self.receipt.response_receipt.to_bytes());
+        out.raw(b"ZTP2");
+        out.blob(&self.receipt);
         out.finish()
     }
 
     pub fn from_wire_bytes(bytes: &[u8]) -> Result<Self, WireError> {
         let mut r = WireReader::new(bytes)?;
-        if r.take(4)? != b"ZTP1" {
-            return invalid("pqtlsn zkTLS transcript magic");
+        if r.take(4)? != b"ZTP2" {
+            return invalid("pqtlsn receipt transcript magic");
         }
-        let request_seq = r.u64()?;
-        let request = panzk_zktls::WireRecord {
-            ciphertext: r.blob(MAX_WIRE_BYTES)?.to_vec(),
-            tag: r.arr()?,
-        };
-        let response_seq = r.u64()?;
-        let response = panzk_zktls::WireRecord {
-            ciphertext: r.blob(MAX_WIRE_BYTES)?.to_vec(),
-            tag: r.arr()?,
-        };
-        let wire = panzk_zktls::ExchangeWire { request_seq, request, response_seq, response };
-
-        let threshold = r.usize()?;
-        let committee_size = r.usize()?;
-        let committee_digest = r.arr()?;
-        let share_commitments = get_digests(&mut r, 255)?;
-        let session_id = r.arr()?;
-        let context = r.arr()?;
-        let engine = r.u8()?;
-        let sni_hostname = r.blob(panzk_zktls::provenance::MAX_SNI_LEN)?.to_vec();
-        let timestamp_unix_s = r.u64()?;
-        let named_group = r.u16()?;
-        let cipher_suite = r.u16()?;
-        let hello_hash = r.arr()?;
-        let handshake_hash = r.arr()?;
-        let opened_shts = r.arr()?;
-        let t_req_seq = r.u64()?;
-        let req_record_digest = r.arr()?;
-        let t_resp_seq = r.u64()?;
-        let resp_record_digest = r.arr()?;
-        let release_binding = match r.u8()? {
-            1 => panzk_zktls::PqTlsnReleaseBinding::Relayed {
-                sats_commit: r.arr()?,
-                resp_merkle_commit: r.arr()?,
-            },
-            2 => panzk_zktls::PqTlsnReleaseBinding::Deferred {
-                sats_commit: r.arr()?,
-                pad_commit: r.arr()?,
-                release_lock: r.arr()?,
-            },
-            4 => panzk_zktls::PqTlsnReleaseBinding::Sealed {
-                sats_commit: r.arr()?,
-                masked_commit: r.arr()?,
-                release_lock: r.arr()?,
-            },
-            _ => return invalid("pqtlsn release binding tag"),
-        };
-        let transcript = panzk_zktls::PqTlsnDeferredTranscript {
-            threshold,
-            committee_size,
-            committee_digest,
-            share_commitments,
-            session_id,
-            context,
-            engine,
-            sni_hostname,
-            timestamp_unix_s,
-            named_group,
-            cipher_suite,
-            hello_hash,
-            handshake_hash,
-            opened_shts,
-            request_seq: t_req_seq,
-            req_record_digest,
-            response_seq: t_resp_seq,
-            resp_record_digest,
-            release_binding,
-        };
-        let n_endorsements = r.count(1, 255)?;
-        let mut endorsements = Vec::with_capacity(n_endorsements);
-        for _ in 0..n_endorsements {
-            let seat = r.usize()?;
-            let tag_bytes: [u8; 2] = r.arr()?;
-            let scheme = panzk_zktls::PqSeatScheme::from_tag_bytes(tag_bytes)
-                .ok_or_else(|| WireError::Invalid("pqtlsn seat scheme tag"))?;
-            let public_key = r.blob(scheme.public_key_len())?.to_vec();
-            let signature = r.blob(scheme.signature_len())?.to_vec();
-            endorsements.push(panzk_zktls::PqTlsnSeatEndorsement {
-                seat,
-                scheme,
-                public_key,
-                signature,
-            });
-        }
-        let attestation = panzk_zktls::PqTlsnQuorumAttestation { transcript, endorsements };
-        let request_header_template = r.blob(MAX_WIRE_BYTES)?.to_vec();
-        let request_hidden_values = get_zktls_ranges(&mut r)?;
-        let request_body_reveal = if r.flag()? {
-            Some((r.usize()?, r.blob(MAX_WIRE_BYTES)?.to_vec()))
-        } else {
-            None
-        };
-        let response_template = r.blob(MAX_WIRE_BYTES)?.to_vec();
-        let response_hidden_header_values = get_zktls_ranges(&mut r)?;
-        let response_hidden_json_strings = get_zktls_ranges(&mut r)?;
-        let request_receipt = panzk_zktls::WordChaChaPolyReceipt::from_bytes(r.blob(MAX_WIRE_BYTES)?)
-            .map_err(WireError::nested)?;
-        let response_receipt = panzk_zktls::WordChaChaPolyReceipt::from_bytes(r.blob(MAX_WIRE_BYTES)?)
-            .map_err(WireError::nested)?;
+        let receipt = r.blob(MAX_WIRE_BYTES)?.to_vec();
         r.end()?;
-        let receipt = panzk_zktls::PqTlsnSessionExchangeReceipt {
-            attestation,
-            request_header_template,
-            request_hidden_values,
-            request_body_reveal,
-            response_template,
-            response_hidden_header_values,
-            response_hidden_json_strings,
-            request_receipt,
-            response_receipt,
-        };
-        let decoded = Self { wire, receipt };
-        if decoded.to_wire_bytes() != bytes {
-            return invalid("non-canonical pqtlsn zkTLS transcript");
-        }
-        Ok(decoded)
+        Ok(Self { receipt })
     }
 }
 
@@ -1103,7 +924,7 @@ impl ZkTlsDischargeTranscript {
             ZkTlsTranscript::from_wire_bytes(bytes).map(Self::Legacy)
         } else if bytes.starts_with(b"ZTS1") {
             ZkTlsSessionTranscript::from_wire_bytes(bytes).map(Self::Session)
-        } else if bytes.starts_with(b"ZTP1") {
+        } else if bytes.starts_with(b"ZTP2") {
             PqTlsnOracleTranscript::from_wire_bytes(bytes).map(Self::PqTlsn)
         } else {
             invalid("zkTLS discharge transcript magic")

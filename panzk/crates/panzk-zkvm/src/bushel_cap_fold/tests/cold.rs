@@ -14,7 +14,6 @@ use crate::{
     zktls_oracle::tests::pqtlsn::{quote_template, quote_terms},
 };
 use dsig_binfield::BinZkProfile;
-use panzk_zktls::{PqSeatPin, PqSeatScheme, PqTlsnCommittee};
 use std::io::{Read, Write};
 use std::process::{Command, Stdio};
 
@@ -64,7 +63,6 @@ pub(super) fn check(
 }
 
 fn deployment(bytes: &[u8], initial: Digest50) -> Deployment {
-    let profile = BinZkProfile::Everyday80;
     let mut r = WireReader::new(bytes).unwrap();
     let [issuer, admin, payer, payee]: [[u8; 1312]; 4] =
         std::array::from_fn(|_| r.blob(1312).unwrap().try_into().unwrap());
@@ -76,24 +74,13 @@ fn deployment(bytes: &[u8], initial: Digest50) -> Deployment {
     let root = UniformCapRecord::root(holder, 0, 1000, 1000, u64::MAX, [1, 2]);
     let registry = r.arr().unwrap();
     let credentials = r.arr().unwrap();
-    let pins = (0..4)
-        .map(|_| PqSeatPin {
-            scheme: PqSeatScheme::MlDsa87,
-            key_hash: r.arr().unwrap(),
-        })
-        .collect();
-    let committee = PqTlsnCommittee::new(2, pins).unwrap();
+    let seats = r.u8().unwrap();
+    let seat_pins = (0..seats).map(|_| r.arr().unwrap()).collect();
     let condition = ThirdPartyCaveat {
         verifier: ADMIN,
         caveat_id: 191,
     };
-    let terms = quote_terms(
-        ADMIN,
-        condition.caveat_id,
-        committee,
-        Some(quote_template()),
-        profile,
-    );
+    let terms = quote_terms(ADMIN, condition.caveat_id, seat_pins, Some(quote_template()));
     let registration = r.blob(4096).unwrap().to_vec();
     r.end().unwrap();
     Deployment {
@@ -105,6 +92,7 @@ fn deployment(bytes: &[u8], initial: Digest50) -> Deployment {
         owner: PAYER,
         root,
         object: (TAB_BUSHEL, 1),
+        profile: BinZkProfile::Everyday80,
         terms,
         registration,
         initial,
@@ -113,7 +101,7 @@ fn deployment(bytes: &[u8], initial: Digest50) -> Deployment {
 
 fn base(bytes: &[u8]) -> BushelHost<ZkUniformBlindVcAuthenticator, AnyFloor> {
     let d = deployment(bytes, [0; 50]);
-    let profile = d.terms.profile;
+    let profile = d.profile;
     let issuer = PqVerifierKey::mldsa44(d.issuer.to_vec()).unwrap();
     let mut auth = ZkUniformBlindVcAuthenticator::new(issuer, d.registry, profile).unwrap();
     auth.pin_issuer_snapshot(d.credentials, d.min_epoch);
