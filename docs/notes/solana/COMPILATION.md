@@ -111,7 +111,7 @@ or a new proof system to test recovery.
    create a new observation tied to the original right. It must never
    create another reservation or make a local refund spendable.
 
-**Run** `scripts/check-solana-intents --both` with a directory rotation,
+**Run** `scripts/check-solana-intents` with a directory rotation,
 two recovered controllers, lost funding reply, lost terminal reply,
 expired local watch and replacement solver. Restore from an independent
 guard and refetch state. Require one debit, one authoritative outcome,

@@ -75,8 +75,8 @@ as part of the test.
 
 ## Separate tests with additional dependencies
 
-* [Browser intents](../../../scripts/check-solana-intents) runs both
-  directions with local browser and vault artifacts. [Browser rows](../../../scripts/check-solana-rows)
+* [Browser intents](../../../scripts/check-solana-intents) runs the
+  EVM-to-Solana reverse order with local browser and vault artifacts. [Browser rows](../../../scripts/check-solana-rows)
   exercises real Chrome proof production.
 * [Agave wallet](../solana-agave-wallet.md) starts a local validator.
   The [direct bank gate](../solana-bank-gate.md) recorded actual local EVM
