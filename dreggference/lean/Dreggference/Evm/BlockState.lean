@@ -11,8 +11,9 @@ input words hold each touched account's address, nonce, balance and code hash be
 its words before and after, and the hole words of every opened trie.
 
 * Every node is an instance of a node template (`NodeTmpl.Tmpl`), the same circuit for every
-  block: the block's templates with their counts (`BlockS.lib`) are uniform row blocks after the
-  input words (`NodeTmpl.layout`), and the circuit's own rows tie the instances to each other and
+  block: the block's templates with their counts (`BlockS.lib`) are uniform row blocks of their
+  glue rows after the input words (`NodeTmpl.layout`), each template's Keccak-f permutations one
+  call family over its instances, and the circuit's own rows tie the instances to each other and
   to the input words. Each extension, branch, leaf and key names its instance (its lane).
 * Each touched account's key is Keccak-256 of its address, computed in the circuit
   (`NodeTmpl.akeyUse`), and is the key the shape names; each touched slot's likewise

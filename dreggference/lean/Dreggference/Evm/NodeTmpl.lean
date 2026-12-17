@@ -26,10 +26,15 @@ slot words.
   words `d`; `Tmpl.circ_fact`: every witness of `t.circ` gives `t.Fact` at `t.out`. For a branch it
   is `OT`'s one-level step: for any children whose references the ports hold, `d` is the digest of
   the branch over them.
+* `Tmpl.lifted`: the template with its Keccak-f permutations as calls of `keccakFCo` and the
+  words nothing reads dropped (`KeccakCall.liftKeccak` with the renaming kept);
+  `Tmpl.lifted_fact`: every witness of it gives `t.Fact` (through `Tmpl.fact_congr`: a `Fact`
+  reads only the template's input words and its digest words).
 * `layout s lib`: the templates of `lib` with their counts, instance `r` of an entry at words
-  `base + r * n`; `lanesHold_of_blocks`: when every entry's block holds (and `Entry.ok`: the
-  template's shape checks and its rows read its own words), every instance's `Fact` holds of the
-  words at its offset (`LanesHold`).
+  `base + r * n`, its glue rows one uniform row block (`Entry.block`) and each of its calls one
+  family over all instances (`Entry.fams`); `lanesHold_of_blocks`: when every entry's block and
+  families hold (and `Entry.ok`: the template is lifted, its shape checks and its rows read its
+  own words), every instance's `Fact` holds of the words at its offset (`LanesHold`).
 * `brUse`, `extUse`, `aleafUse`, `sleafUse`, `akeyUse`, `skeyUse`: the rows that take one
   instance, with the same statement as the gadget the instance runs (`TrieOpen.KidsRel` to
   `Hashed`, `BlockLeaf.acctLeafW_sound`, ...). A lane the layout does not hold is one row no
