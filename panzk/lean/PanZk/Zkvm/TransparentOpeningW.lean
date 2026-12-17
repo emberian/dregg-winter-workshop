@@ -969,4 +969,165 @@ theorem wSum_eq (α : BinExt320) (wv : Nat) (rp zs : Nat → BinExt320) (w : Bin
 
 #assert_std_axioms gSum_succ wP_sq wSum_eq
 
+/-! ## Along the chain -/
+
+/-- The field value of the words `o .. o + 4` of a list. -/
+def cExt (cs : List (BitVec 64)) (o : Nat) : BinExt320 := ofW ((List.range 5).map fun j => cs.getD (o + j) 0#64)
+
+theorem carriedExt_cExt (E : Env) (o : Nat) (cs : List (BitVec 64))
+    (h : ∀ k < 5, E.w (2 + (o + k)) = cs.getD (o + k) 0#64) : carriedExt E o = cExt cs o := by
+  unfold carriedExt cExt
+  rw [List.map_congr_left fun k hk => h k (List.mem_range.mp hk)]
+
+theorem map_range5_limbs (x : BinExt320) : (List.range 5).map (fun j => (limbs x).getD j 0#64) = limbs x := by
+  apply List.ext_getElem (by simp [PanZk.Zkvm.TransparentOpeningFe.limbs_length])
+  intro k h1 h2
+  simp [List.getD_eq_getElem?_getD, List.getElem?_eq_getElem h2]
+
+/-- Words `o .. o + 4` that are a field value's limbs make the field value. -/
+theorem cExt_of (cs : List (BitVec 64)) (o : Nat) (x : BinExt320)
+    (h : ∀ j < 5, cs.getD (o + j) 0#64 = (limbs x).getD j 0#64) : cExt cs o = x := by
+  unfold cExt
+  rw [List.map_congr_left fun j hj => h j (List.mem_range.mp hj), map_range5_limbs]
+  simpa using PanZk.Zkvm.TransparentOpeningFe.ofW_limbs x []
+
+theorem cExt_congr (cs cs' : List (BitVec 64)) (o : Nat)
+    (h : ∀ j < 5, cs.getD (o + j) 0#64 = cs'.getD (o + j) 0#64) : cExt cs o = cExt cs' o := by
+  unfold cExt
+  rw [List.map_congr_left fun j hj => h j (List.mem_range.mp hj)]
+
+theorem cExt_flatMap (Y : Nat → BinExt320) (n t : Nat) (ht : t < n) :
+    cExt ((List.range n).flatMap fun t => limbs (Y t)) (5 * t) = Y t :=
+  cExt_of _ _ _ fun j hj => TransparentOpeningField.getD_flatMap_range _ 5
+    (fun _ => PanZk.Zkvm.TransparentOpeningFe.limbs_length _) _ n t j ht hj
+
+/-- The words a lane passes the next one: the carried values from word `n`, the sum, the term
+counter and the codeword cell. -/
+theorem wCarry_getD (A : List (BitVec 64)) (x y : BinExt320) (bn p : BitVec 64) (n : Nat) (hA : A.length = n) :
+    (A ++ limbs x ++ limbs y ++ [bn, p]).getD (n + 10) 0#64 = bn ∧
+    (A ++ limbs x ++ limbs y ++ [bn, p]).getD (n + 11) 0#64 = p ∧
+    cExt (A ++ limbs x ++ limbs y ++ [bn, p]) n = x ∧ cExt (A ++ limbs x ++ limbs y ++ [bn, p]) (n + 5) = y ∧
+    ∀ o, o + 5 ≤ n → cExt (A ++ limbs x ++ limbs y ++ [bn, p]) o = cExt A o := by
+  have l5 := PanZk.Zkvm.TransparentOpeningFe.limbs_length
+  have h1 : (A ++ limbs x).length = n + 5 := by simp [hA, l5]
+  have h2 : (A ++ limbs x ++ limbs y).length = n + 10 := by simp [hA, l5]
+  refine ⟨?_, ?_, cExt_of _ _ _ fun j hj => ?_, cExt_of _ _ _ fun j hj => ?_,
+    fun o ho => cExt_congr _ _ _ fun j hj => ?_⟩
+  · rw [getD_append_ge _ _ _ _ (by omega), h2, Nat.sub_self]; rfl
+  · rw [getD_append_ge _ _ _ _ (by omega), h2, show n + 11 - (n + 10) = 1 by omega]; rfl
+  · rw [getD_append_lt _ _ _ _ (by omega), getD_append_lt _ _ _ _ (by omega), getD_append_ge _ _ _ _ (by omega), hA,
+      Nat.add_sub_cancel_left]
+  · rw [getD_append_lt _ _ _ _ (by omega), getD_append_ge _ _ _ _ (by omega), h1,
+      show n + 5 + j - (n + 5) = j by omega]
+  · rw [getD_append_lt _ _ _ _ (by omega), getD_append_lt _ _ _ _ (by omega), getD_append_lt _ _ _ _ (by omega)]
+
+theorem bNext_toNat (b : BitVec 64) (ip : Nat) (hb : b.toNat = ip % 5) : (bNext b).toNat = (ip + 8) % 5 := by
+  have hb5 : b.toNat < 5 := by omega
+  have h3 : (b + 3#64).toNat = b.toNat + 3 := by
+    rw [BitVec.toNat_add, BitVec.toNat_ofNat]; omega
+  unfold bNext
+  split
+  · rw [h3]; omega
+  · rename_i h
+    rw [BitVec.toNat_sub, h3, BitVec.toNat_ofNat]
+    rw [h3] at h
+    omega
+
+theorem wP_congr (wv : Nat) (rp zf zf' : Nat → BinExt320) (k : Nat) (wf : BinExt320)
+    (h : ∀ t < wv, zf t = zf' t) : wP wv rp zf k wf = wP wv rp zf' k wf := by
+  induction wv with
+  | zero => rfl
+  | succ n ih => rw [wP_succ, wP_succ, ih fun t ht => h t (by omega), h n (by omega)]
+
+theorem wSum_congr (α : BinExt320) (wv : Nat) (rp zf zf' : Nat → BinExt320) (wf acc : BinExt320) (ip : Nat)
+    (h : ∀ t < wv, zf t = zf' t) (m : Nat) : wSum α wv rp zf wf acc ip m = wSum α wv rp zf' wf acc ip m := by
+  induction m with
+  | zero => unfold wSum; rw [List.range_zero, List.foldl_nil, List.foldl_nil]
+  | succ m ih => rw [wSum_succ, wSum_succ, ih, wP_congr wv rp zf zf' m wf h]
+
+/-- `x^(2^ip)` raised to the `2^8` is `x^(2^(ip + 8))`. -/
+theorem frob8_sq (x : BinExt320) (ip : Nat) : frob 8 (Dsig.BinField.sqIter x ip) = Dsig.BinField.sqIter x (ip + 8) :=
+  Dsig.BinField.BinExt320.sqIter_add x ip 8
+
+#assert_std_axioms carriedExt_cExt map_range5_limbs cExt_of cExt_congr cExt_flatMap wCarry_getD bNext_toNat wP_congr
+  wSum_congr frob8_sq
+
+attribute [local irreducible] SP.regionC
+
+set_option maxHeartbeats 2000000 in
+/-- **The weight chain.** In a book whose sources with the id `rid` are the weight region, with the
+Frobenius tables at the codeword cell `p0` (`FrobAt`): a status-`0` record of it whose first term
+`ip` is a multiple of `8` below `320`, whose term counter is `ip mod 5`, whose codeword cell is `p0`
+and whose carried values are, for some coordinates `zs` and weight `w`, the coordinates and the
+weight raised to the `2^ip` and the sum of the first `ip` terms (`gSum`), has the advice value at
+`p0 + la.w + 3 ci` (`ci` its claim) equal to the sum of all `320` terms. -/
+theorem w_chain (b : SemBook) (heap : BitVec 64 → BitVec 64 × BitVec 64) (sponge : List (BitVec 64) → Prop)
+    (rid : Nat) (fd : FdShape) (la : AdvLay)
+    (hsrc : ∀ src ∈ b.srcs, BitVec.ofNat 64 src.regionId = BitVec.ofNat 64 rid → src = wSrc rid fd la {})
+    (p0 : BitVec 64) (hfrob : FrobAt heap p0 la (extW (heapStream heap 0#64) fd.alpha))
+    (zs : Nat → BinExt320) (w : BinExt320) :
+    ∀ r : SRec, BookSem b heap sponge r → r.region = BitVec.ofNat 64 rid → r.status = 0#64 →
+      r.arg0.toNat % 8 = 0 → r.arg0.toNat < 320 →
+      (r.carry.getD (5 * fd.wv + 10) 0#64).toNat = r.arg0.toNat % 5 → r.carry.getD (5 * fd.wv + 11) 0#64 = p0 →
+      (∀ t < fd.wv, cExt r.carry (5 * t) = Dsig.BinField.sqIter (zs t) r.arg0.toNat) →
+      cExt r.carry (5 * fd.wv) = Dsig.BinField.sqIter w r.arg0.toNat →
+      cExt r.carry (5 * fd.wv + 5) = gSum (extW (heapStream heap 0#64) fd.alpha) fd.wv
+        (fun t => extW (heapStream heap 0#64) (fd.rp t)) zs w r.arg0.toNat →
+      advVal heap (p0 + BitVec.ofNat 64 la.w + BitVec.ofNat 64 (3 * r.arg1.toNat)) =
+        gSum (extW (heapStream heap 0#64) fd.alpha) fd.wv (fun t => extW (heapStream heap 0#64) (fd.rp t)) zs w 320 := by
+  refine region_ind b heap sponge rid "binpcs_wsum" 1 (5 * fd.wv + 12) (wProg rid fd la {})
+    (fun src hs hid => (hsrc src hs hid).trans (wSrc_eq _ _ _ _)) _ ?_
+  intro r hreg hst hcl E hE1 hE2 hlog hder hIH htri h8 h320 hb hp hz hwf hacc
+  let Hin : Prop := ∀ i < 2 + (5 * fd.wv + 12), E.w i = ([r.arg0, r.arg1] ++ r.carry).getD i 0#64
+  have hcin : Hin → ∀ k < 5 * fd.wv + 12, E.w (2 + k) = r.carry.getD k 0#64 := fun hin k hk => by
+    rw [hin (2 + k) (by omega), getD_append_ge _ _ _ _ (by simp)]
+    simp
+  obtain ⟨_, _, _, ⟨hlane, hin⟩, -⟩ := htri (fun n _ => (14 + 5 * fd.wv ≤ n ∧ E.w 0 = r.arg0 ∧
+      E.w (2 + (5 * fd.wv + 10)) = r.carry.getD (5 * fd.wv + 10) 0#64 ∧ E.w (2 + (5 * fd.wv + 11)) = p0) ∧ Hin)
+    (fun _ _ _ => WLane E rid fd la ∧ Hin)
+    (tri_frame E (tri_wProg E rid fd la r.arg0 (r.carry.getD (5 * fd.wv + 10) 0#64) p0 h8 h320 hb
+      (by rw [hE1]; exact hfrob)) (fun _ _ => Hin) fun _ _ _ _ _ _ h => h)
+    fun hin => ⟨⟨by omega, hin 0 (by omega), hcin hin _ (by omega), by rw [hcin hin _ (by omega)]; exact hp⟩, hin⟩
+  have hc := hcin hin
+  have h0 : E.w 0 = r.arg0 := hin 0 (by omega)
+  have h1 : E.w 1 = r.arg1 := hin 1 (by omega)
+  have hce : ∀ o, o + 5 ≤ 5 * fd.wv + 12 → carriedExt E o = cExt r.carry o := fun o ho =>
+    carriedExt_cExt E o _ fun k hk => hc (o + k) (by omega)
+  have hzf : ∀ t < fd.wv, carriedExt E (5 * t) = Dsig.BinField.sqIter (zs t) r.arg0.toNat := fun t ht => by
+    rw [hce _ (by omega), hz t ht]
+  have hwf' : carriedExt E (5 * fd.wv) = Dsig.BinField.sqIter w r.arg0.toNat := by rw [hce _ (by omega), hwf]
+  have hacc' : carriedExt E (5 * fd.wv + 5) = gSum (extW (heapStream heap 0#64) fd.alpha) fd.wv
+      (fun t => extW (heapStream heap 0#64) (fd.rp t)) zs w r.arg0.toNat := by rw [hce _ (by omega), hacc]
+  have hV : wV E fd = gSum (extW (heapStream heap 0#64) fd.alpha) fd.wv
+      (fun t => extW (heapStream heap 0#64) (fd.rp t)) zs w (r.arg0.toNat + 8) := by
+    unfold wV
+    rw [h0, hE1, hwf', hacc', wSum_congr _ _ _ (fun t => carriedExt E (5 * t))
+      (fun t => Dsig.BinField.sqIter (zs t) r.arg0.toNat) _ _ _ hzf, wSum_eq]
+  have h8n : (r.arg0 + BitVec.ofNat 64 8).toNat = r.arg0.toNat + 8 := by
+    rw [BitVec.toNat_add, BitVec.toNat_ofNat]; omega
+  obtain ⟨hnext, hlast⟩ := hlane
+  rw [h0] at hnext hlast
+  rw [← h1]
+  by_cases hlt : r.arg0.toNat + 8 < 320
+  · obtain ⟨f, rep, hmem, hst0⟩ := hnext (by rw [h8n]; exact hlt)
+    have hres := hIH _ _ _ _ _ _ hmem rfl hst0
+    dsimp only at hres
+    have hA : ((List.range fd.wv).flatMap fun t => limbs (frob 8 (carriedExt E (5 * t)))).length = 5 * fd.wv :=
+      TransparentOpeningField.length_flatMap_range _ 5 (fun _ => PanZk.Zkvm.TransparentOpeningFe.limbs_length _) _
+    obtain ⟨g10, g11, gw, gacc, gz⟩ := wCarry_getD _ (frob 8 (carriedExt E (5 * fd.wv))) (wV E fd)
+      (bNext (E.w (2 + (5 * fd.wv + 10)))) (E.w (2 + (5 * fd.wv + 11))) _ hA
+    rw [h8n] at hres
+    refine hres (by omega) hlt ?_ ?_ (fun t ht => ?_) ?_ ?_
+    · rw [g10, hc _ (by omega)]
+      exact bNext_toNat _ _ hb
+    · rw [g11, hc _ (by omega), hp]
+    · rw [gz _ (by omega), cExt_flatMap _ _ _ ht, hzf t ht, frob8_sq]
+    · rw [gw, hwf', frob8_sq]
+    · rw [gacc, hV]
+  · have := hlast (by rw [h8n]; exact hlt)
+    rw [hc _ (by omega), hp, hE1, hV, show r.arg0.toNat + 8 = 320 by omega] at this
+    exact this
+
+#assert_std_axioms w_chain
+
 end PanZk.Zkvm.TransparentOpeningW
