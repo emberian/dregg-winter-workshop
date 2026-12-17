@@ -20,7 +20,10 @@
 //! proof verifies and that the itemized bytes add up to the proof.
 
 use dsig_binfield::pcs::OpenedCounts;
-use dsig_binfield::{BIN_DIGEST_BYTES, BIN_EXT_BYTES, BinZkProfile};
+use dsig_binfield::pcs::uniform::{MIN_UNIFORM_ROWS_128, UniformPlan};
+use dsig_binfield::poly::mle_eval_bits;
+use dsig_binfield::{BIN_DIGEST_BYTES, BIN_EXT_BYTES, BinExt, BinPcsParams, BinTranscript, BinZkProfile, GF2_64};
+use dsig_field::rng::XofRng;
 use dsig_slab::zk::{ZkSlabOpening, resolve_uniform_plan, uniform_target};
 use panzk_zkvm::sem_vm::{HashSpongeKind, SemExecution, SemHidingPolicy, SemProveOptions, SemVmProgram, SemVmZkProof};
 use std::time::Instant;
@@ -157,6 +160,78 @@ fn workload(name: &str, book: &SemVmProgram, exec: &SemExecution) {
     table_report(book, exec);
     proof_report(book, exec, SemHidingPolicy::new(PROFILE), "default");
     proof_report(book, exec, SemHidingPolicy::Compact20, "compact20");
+}
+
+/// One hiding opening of one claim on a `2^bit_vars`-bit table of random words under `params`
+/// with 16 uniform rows: `(queries, caller words, proof bytes with reduced fibers, commit ms,
+/// open ms, verify ms)`, or `None` when the rows cannot hold the plan's pad block.
+fn open_once(params: BinPcsParams) -> Option<(usize, usize, usize, f64, f64, f64)> {
+    let single = params.fold_schedule.len() == 1;
+    let plan = UniformPlan::from_params(params, MIN_UNIFORM_ROWS_128).ok()?;
+    let n = 1usize << plan.params.word_vars;
+    let mut rng = XofRng::from_seed([0x71; 32]);
+    for _ in 0..8 {
+        let table: Vec<u64> = (0..n).map(|_| rng.next_u64()).collect();
+        let mut uniform = (0..n).filter(|&i| plan.is_uniform(i)).map(|i| table[i]);
+        let started = Instant::now();
+        let (commitment, state) = plan.commit(&table, || uniform.next().expect("one draw a uniform word"));
+        let commit = started.elapsed().as_secs_f64() * 1e3;
+        let z: Vec<BinExt> = (0..plan.params.bit_vars).map(|_| BinExt(core::array::from_fn(|_| GF2_64(rng.next_u64())))).collect();
+        let claim = [(z.clone(), mle_eval_bits(&table, &z))];
+        let mut t = BinTranscript::new(b"sem-vm-turn-cost/plan-sweep");
+        let started = Instant::now();
+        let proof = match plan.open(&state, &claim, None, &mut t) {
+            Ok(p) => p,
+            // The coins were not in general position for these uniform words: draw another table.
+            Err(_) => continue,
+        };
+        let open = started.elapsed().as_secs_f64() * 1e3;
+        let mut t = BinTranscript::new(b"sem-vm-turn-cost/plan-sweep");
+        let started = Instant::now();
+        plan.verify(&commitment, &claim, None, &proof, &mut t).expect("the opening verifies");
+        let verify = started.elapsed().as_secs_f64() * 1e3;
+        let fibers = OpenedCounts::of(&plan.params, &proof)[0].fibers;
+        let bytes = proof.to_bytes().len() - if single { 40 * fibers } else { 0 };
+        return Some((plan.params.queries, plan.data_words(), bytes, commit, open, verify));
+    }
+    None
+}
+
+/// The opening of a small table at `Qrom128`, by rate, fold, final size and grinding: what each
+/// costs in bytes and in the prover's and verifier's time. One row per shape that fits a plan.
+#[test]
+fn opening_shapes_for_small_tables() {
+    let target = uniform_target(PROFILE);
+    println!("bits rate folds final pow | queries caller-words | bytes | commit ms  open ms  verify ms");
+    for bit_vars in 19..=22usize {
+        let word_vars = bit_vars - 6;
+        let mut shapes: Vec<(usize, Vec<usize>, usize, u32)> = Vec::new();
+        for rate in [3usize, 5, 6, 7, 8, 9] {
+            for f0 in 5..=7usize {
+                for pow in [0u32, 16] {
+                    shapes.push((rate, vec![f0], word_vars - f0, pow));
+                }
+                if word_vars - f0 > 8 {
+                    shapes.push((rate, vec![f0, 2], word_vars - f0 - 2, 0));
+                }
+            }
+        }
+        for (rate, folds, final_vars, pow) in shapes {
+            // A code domain past 2^25 symbols is out of a small turn's budget.
+            if word_vars + rate > 25 {
+                continue;
+            }
+            let Ok(params) = BinPcsParams::new_with_schedule(bit_vars, rate, folds.clone(), final_vars, target, pow) else {
+                continue;
+            };
+            let Some((queries, caller, bytes, commit, open, verify)) = open_once(params) else {
+                continue;
+            };
+            println!(
+                "{bit_vars:>4} 2^-{rate} {folds:?} 2^{final_vars:<2} {pow:>2} | {queries:>4} {caller:>6} | {bytes:>7} | {commit:>8.2} {open:>8.2} {verify:>8.2}"
+            );
+        }
+    }
 }
 
 #[test]
