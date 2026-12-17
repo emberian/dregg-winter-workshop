@@ -21,10 +21,14 @@ A native child verdict has no authority in the recursive relation.
 
 Use the existing HOL diamond and zkLean export linker as acceptance
 workloads. The diamond supplies a shared theorem, two dependent
-certificates, and a useful joined result. Its present verifier uses a
-local cache of checked imports. A fresh receiver needs either those
-certificates or a separately authenticated result covering their
-verification. Before pricing a new backend, exercise a parent above that
+certificates, and a useful joined result. Its present verifier checks
+all four receipts. The existing SemVM HOL pair separately proves two
+opening checks against independently issued, closed sequents. Its cold
+parent receipt was 1,869,032 bytes, and its result is an ordered pair
+digest. Use that book as the control for child verification. The
+diamond additionally requires discharge of conditional imports in
+the original library and reuse of the same proved export. Before
+pricing a new backend, exercise a parent above that
 join with the producer gone and the original proof bodies absent from the
 receiver. Change the shared import or use a valid certificate for another
 goal and require refusal. Record the complete wire size, registration and

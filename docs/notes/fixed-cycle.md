@@ -137,3 +137,8 @@ and the current frame read took 297 ms. Building the order is measured
 separately because it is proportional to the operations as they arrive.
 The receipt verifier needs no old receipt or per-operation transcript.
 This uses a local fixture ledger and the 32-bit journal count.
+
+With the full-feature Rust example and the saved projected journal run,
+`scripts/check-cycle-work "$binary" "$run" --steps 2 --negative --journal`
+replays the chain, the false children and the local Anchorcall. The
+shell launcher only moves fixture files and starts separate processes.
