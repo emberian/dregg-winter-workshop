@@ -102,3 +102,21 @@ The Rust circuit to Lean model correspondence and cryptographic
 Fiat–Shamir reduction remain proof obligations. SCW1 does not prove
 joint hiding, and its graph-specific frame is not a universal size
 bound for every application.
+
+## Why the count remains
+
+The count is a well-founded rank for recursive soundness. A proposal
+to retain only a Base/Step phase bit and a rolling digest has a
+circular-witness problem at the abstract relation level. A Step proof
+could nominate a Step proof as its child indefinitely without reaching
+Base. A hash cycle need not be a hash collision, and an extractor that
+returns another proof does not by itself terminate. The payment
+workload has an additional rank because every block decreases the
+payer balance, but that is specific to this book and also finite.
+
+A wider nonwrapping count can extend the supported horizon while
+preserving the induction argument and fixed per-step geometry. Its
+claim must remain precise. Finite-width proofs cannot attest an exact
+natural-number length without a bound. At very large depths, the
+union bound on polynomial checks also ceases to give a useful
+security estimate even when the counter has not overflowed.
