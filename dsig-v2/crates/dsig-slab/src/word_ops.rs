@@ -1659,13 +1659,6 @@ impl IntMul64Row {
         (lhs as u128).wrapping_mul(rhs as u128) == (lo as u128) | ((hi as u128) << 64)
     }
 
-    /// Build the corresponding [`crate::intmul::IntMulInstance`] preserving the exact witness
-    /// `(lhs, rhs, lo, hi)` values (so forged `lo`/`hi` are faithfully exposed to `IntMulCo`/`IntMulZkCo`).
-    pub fn to_intmul_instance(&self, words: &[u64]) -> crate::intmul::IntMulInstance {
-        let (lhs, rhs, lo, hi) = self.eval(words);
-        let prod = (lo as u128) | ((hi as u128) << 64);
-        crate::intmul::IntMulInstance::from_u64_parts(lhs, rhs, prod)
-    }
 }
 
 /// Full Lean-emitted `WPRG` v1 word circuit matching `PanZk.Zkvm.WordCompile.WordCircuit`.
@@ -1684,8 +1677,8 @@ pub struct WordCircuitBundle {
 }
 
 /// Lowered representation of a [`WordCircuitBundle`] ready to run on [`crate::slab::SlabProver`]
-/// or [`crate::zk::ZkSlabProver`] by combining [`WordAndCo`]/[`WordAndZkCo`],
-/// [`crate::intmul::IntMulCo`]/[`crate::intmul::IntMulZkCo`], and [`crate::wiring::Wiring`]/[`crate::wiring::WiringZk`].
+/// or [`crate::zk::ZkSlabProver`] by combining [`WordAndCo`] with one [`crate::intmul::IntMulCo`]
+/// that reads the multiplication rows' words in place.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LoweredWordMulCircuit {
     pub base_word_count: usize,
@@ -1710,58 +1703,10 @@ impl LoweredWordMulCircuit {
         out
     }
 
-    /// Build `batch_count` (power-of-two `>= mul_word_slots.len()`) [`crate::intmul::IntMulInstance`]
-    /// entries from `ext_words` (padding unused slots with `0 * 0 = 0`).
-    pub fn mul_instances(&self, ext_words: &[u64], batch_count: usize) -> Vec<crate::intmul::IntMulInstance> {
-        assert!(batch_count >= self.mul_word_slots.len() && batch_count.is_power_of_two());
-        let mut out = Vec::with_capacity(batch_count);
-        for &[w_lhs, w_rhs, w_lo, w_hi] in &self.mul_word_slots {
-            let prod = (ext_words[w_lo] as u128) | ((ext_words[w_hi] as u128) << 64);
-            out.push(crate::intmul::IntMulInstance::from_u64_parts(ext_words[w_lhs], ext_words[w_rhs], prod));
-        }
-        while out.len() < batch_count {
-            out.push(crate::intmul::IntMulInstance::from_u64(0, 0));
-        }
-        out
-    }
-
-    /// Build the [`crate::wiring::Wiring`] gluing every `IntMul64Row`'s 4 materialized 64-bit words
-    /// in `word_seg` to the corresponding 64×64 → 128 slot in `mul_seg`, AND pinning all unused
-    /// upper bits (`a[64..130]`, `b[64..130]`, `c[128..260]`) to `0` so 130×130 → 260 multiplication
-    /// soundly enforces exact 64×64 → 128 multiplication.
-    pub fn build_mul_wiring(&self, layout: &Layout, word_seg: SegId, mul_seg: SegId) -> crate::wiring::Wiring {
-        const INTMUL_SLOT_VARS: usize = 10;
-        const INTMUL_OFF_A: usize = 0;
-        const INTMUL_OFF_B: usize = 130;
-        const INTMUL_OFF_C: usize = 260;
-        const INTMUL_A_BITS: usize = 130;
-        const INTMUL_B_BITS: usize = 130;
-        const INTMUL_C_BITS: usize = 260;
-
-        let mut w = crate::wiring::Wiring::default();
-        for (k, &[w_lhs, w_rhs, w_lo, w_hi]) in self.mul_word_slots.iter().enumerate() {
-            let slot_base = k << INTMUL_SLOT_VARS;
-            let mul_a = layout.position(mul_seg, slot_base + INTMUL_OFF_A);
-            let mul_b = layout.position(mul_seg, slot_base + INTMUL_OFF_B);
-            let mul_c_lo = layout.position(mul_seg, slot_base + INTMUL_OFF_C);
-            let mul_c_hi = layout.position(mul_seg, slot_base + INTMUL_OFF_C + 64);
-
-            w.equal_run(layout.position(word_seg, w_lhs << BIT_VARS), mul_a, 64);
-            w.equal_run(layout.position(word_seg, w_rhs << BIT_VARS), mul_b, 64);
-            w.equal_run(layout.position(word_seg, w_lo << BIT_VARS), mul_c_lo, 64);
-            w.equal_run(layout.position(word_seg, w_hi << BIT_VARS), mul_c_hi, 64);
-
-            for bit in 64..INTMUL_A_BITS {
-                w.fix(mul_a + bit, false);
-            }
-            for bit in 64..INTMUL_B_BITS {
-                w.fix(mul_b + bit, false);
-            }
-            for bit in 128..INTMUL_C_BITS {
-                w.fix(mul_c_lo + bit, false);
-            }
-        }
-        w
+    /// The rows of the circuit's [`crate::intmul::IntMulCo`] of shape
+    /// [`crate::intmul::MulShape::WORD`] over the word segment: `[lhs, rhs, lo, hi]` per row.
+    pub fn mul_rows(&self) -> Vec<u32> {
+        self.mul_word_slots.iter().flatten().map(|&w| w as u32).collect()
     }
 }
 

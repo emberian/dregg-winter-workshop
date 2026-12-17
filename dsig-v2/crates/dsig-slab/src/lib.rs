@@ -16,7 +16,8 @@
 //!   lane (a shift check), and entry `u` of a companion table in lane `u` (two evaluation claims).
 //! * [`word_ops`]: contiguous CSR [`WordSystem`] (`WPRG` binary codec), [`WordAndCo`],
 //!   rank-1 lane-collapsed [`SimdWordAndCo`], and ragged multi-region [`RaggedSimdWordAndCo`].
-//! * [`intmul`]: 130x130->260 (and 64x64->128) Frobenius integer multiplication ([`IntMulCo`]).
+//! * [`intmul`]: integer multiplication rows over committed words, in place, argued in the
+//!   exponent of `GF(2^320)^*` ([`IntMulCo`]).
 //! * [`self_shout`]: read-only lookups into a committed write-once arena segment, no Twist
 //!   ([`SelfShoutCo`]).
 //! * [`channel`]: zero-extra-column char-2 UFD multiplicative multiset channels ([`ChannelCo`]).
@@ -54,8 +55,6 @@ pub mod ext5;
 #[cfg(feature = "vulkan")]
 pub mod gpu;
 pub mod hidden;
-#[cfg(test)]
-mod hiding_attacks_c;
 pub mod intmul;
 pub mod keccak;
 pub mod keccak_in_place;
@@ -93,7 +92,7 @@ pub use channel::{
     ChannelCo, ChannelError, ChannelPort, ChannelProof, RaggedChannelCo, RaggedGpLayer,
     RaggedGrandProductProof, prove_ragged_grand_product, verify_ragged_grand_product,
 };
-pub use intmul::{IntMulCo, IntMulProof, mul_u64_to_u128};
+pub use intmul::{IntMulCo, IntMulProof, MulShape, mul_u64_to_u128};
 pub use keccak::{KeccakCo, KeccakSponge1BlockCo, SpongeError, SpongeProof};
 pub use layout::{Axis, Layout, LayoutError, Pad, PaddingError, SegId, Segment};
 pub use micro_voleith::{
