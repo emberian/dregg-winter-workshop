@@ -1134,7 +1134,7 @@ pub struct AnonymousQuorumProof {
 
 impl AnonymousQuorumProof {
     pub fn byte_len(&self) -> usize {
-        if self.proof.mul_proof.is_some() || !self.proof.shout_proofs.is_empty() {
+        if !self.proof.mul_proofs.is_empty() || !self.proof.shout_proofs.is_empty() {
             return self.to_bytes().len();
         }
         const W: usize = 8;
@@ -1671,7 +1671,7 @@ mod tests {
             )
         };
         assert_eq!(hidden_len(&proof_a), hidden_len(&proof_b), "hidden proof lengths must not depend on the signer subset");
-        assert!(proof_a.proof.mul_proof.is_none() && proof_a.proof.shout_proofs.is_empty());
+        assert!(proof_a.proof.mul_proofs.is_empty() && proof_a.proof.shout_proofs.is_empty());
         assert_eq!(proof_a.proof.opening.profile(), BinZkProfile::Standard128);
         assert_eq!(proof_b.proof.opening.profile(), BinZkProfile::Standard128);
         assert_eq!(AnonymousQuorumProof::from_bytes(&proof_a.to_bytes()).unwrap(), proof_a);

@@ -50,8 +50,8 @@ fn block_bytes(count: u32, idx_base: u32, refs: &[Vec<u8>], ands: &[Vec<u8>], re
 
 const PUBLIC_TABLE: [[u64; 2]; 4] = [[10, 11], [20, 21], [30, 31], [40, 41]];
 
-/// `SLBC` v1 circuit exercising ALL four coprocessors: `WordAndZkCo`, `IntMulZkCo`,
-/// shared-address tuple-batched `SelfShoutZkCo` (both public and witness-slice tables), and `WiringZk`.
+/// `SLBC` v1 circuit exercising all four coprocessors: `WordAndCo`, one 64-bit `IntMulCo` row,
+/// shared-address tuple-batched `SelfShoutCo` (both public and witness-slice tables), and `Wiring`.
 fn slbc_v1_all_coprocessors() -> (LoadedSlabCircuit, Vec<u64>, Vec<u64>) {
     let mut b = b"SLBC".to_vec();
     for v in [1u32, 13, 2, 1, 1, 2, 2] {
@@ -82,7 +82,7 @@ fn slbc_v1_all_coprocessors() -> (LoadedSlabCircuit, Vec<u64>, Vec<u64>) {
 }
 
 /// `SLBC` v2 circuit with a compact `UniformRowBlock` (sublinear verifier weights) + witness-slice
-/// tuple-batched `SelfShoutZkCo` + flat AND row + public IO wiring.
+/// tuple-batched `SelfShoutCo` + flat AND row + public IO wiring.
 fn slbc_v2_uniform_blocks() -> (LoadedSlabCircuit, Vec<u64>, Vec<u64>) {
     let refs = vec![affine(0, 2), affine(1, 2), index_ref(), affine(8, 1)];
     let tmpl_and = [word(0), lin(0, &[(2, 2, 1)]), word(1)].concat();
@@ -121,7 +121,7 @@ fn slbz_v2_proves_verifies_and_rejects_tamper_for_slbc_v1_all_coprocessors() {
         let params = slab_circuit_slbz_params(&c, &pub_io, tier).unwrap();
         let mut rng = XofRng::from_seed([0xA5 ^ tier as u8; 32]);
         let proof = prove_slab_circuit_slbz_v2(&c, &pub_io, &witness, b"slbc-v1-ctx", tier, &mut rng).unwrap();
-        assert!(proof.mul_proof.is_some());
+        assert_eq!(proof.mul_proofs.len(), 1);
         assert_eq!(proof.shout_proofs.len(), 2);
         assert!(proof.opening.u_cop_commit.is_some());
 
@@ -153,7 +153,7 @@ fn slbz_v2_proves_verifies_and_rejects_tamper_for_slbc_v1_all_coprocessors() {
         assert!(verify_slab_circuit_slbz_v2(&c, &pub_io, b"wrong-ctx", tier, &proof).is_err());
 
         let mut no_mul = proof.clone();
-        no_mul.mul_proof = None;
+        no_mul.mul_proofs.clear();
         assert_eq!(
             verify_slab_circuit_slbz_v2(&c, &pub_io, b"slbc-v1-ctx", tier, &no_mul),
             Err(SlabCircuitSlbzError::ProofShape)
