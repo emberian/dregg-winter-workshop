@@ -12,6 +12,9 @@ as a composition of reductions.
 * `layer_spec`: the compiled layer at the model, from a token whose last entries are a batch's
   state at layer `l`, draws `β`, the rounds and `λ`, conjoins the children's check to its
   verdict, and ends its scratch list in the next state (point, claims, leaf points).
+* `encBT`: a batch's state at layer `l` as the tail of the scratch list; `layer_sim`: the
+  compiled layer runs `Trees.layer` from `encBT l` to `encBT (l + 1)` (`Sim`), `layer_mono`: it
+  never turns a failed evaluation into one that holds.
 * `sumW_ofNat`, `active_eq`, `rank_eq`: the compiled word sums, the active test and a tree's rank
   among the active ones are the numbers `Trees.rank` counts, given the depths (`rankN`).
 -/
@@ -446,5 +449,209 @@ theorem layer_spec (t : Tok env) (second : Bool) (dep : Nat → Nat) (n nt D l :
   rw [hfin, hmid]
   simp [List.append_assoc]
 end Layer
+
+/-! ## The layer as a phase -/
+
+section LayerSim
+
+variable {env : Env F}
+
+theorem layer_mono (second : Bool) (n nt D l : UInt64) :
+    Mono env (fun t => IntMulC.layer (H := Model env) t second n nt D l) := by
+  intro t h
+  change (IntMulC.layer (H := Model env) t second n nt D l).ok = true at h
+  revert h
+  delta IntMulC.layer
+  extract_lets s0 yB lpB t1 bH pwB t2 y rB t3 nA cB t4 ysB t5 e s t6 t7 lH npB t8 t9
+  intro h
+  rw [loop_ok_eq _ _ St.ok (fun a i => pushAll_ok _ _ _) 0 t9] at h
+  simp only [t9, t8, t7, t6, t5, t4, t3, t2, t1, pushAll_ok, draw_def, assertZero_ok, pointOf_ok, recv_def,
+    cubicRounds_ok, Bool.and_eq_true] at h
+  exact h.1
+
+theorem take_split (l : List F) (d N : Nat) (h : d + N + 2 ≤ l.length) :
+    (l.drop d).take (N + 2) = l.getD d zero :: ((l.drop (d + 1)).take N ++ [l.getD (d + 1 + N) zero]) := by
+  apply List.ext_getElem
+  · simp; omega
+  · intro i h1 h2
+    simp only [List.length_take, List.length_drop] at h1
+    rcases i with _ | i
+    · simp [List.getD_eq_getElem?_getD, List.getElem?_eq_getElem (show d < l.length by omega)]
+    · simp only [List.getElem_take, List.getElem_drop, List.getElem_cons_succ]
+      by_cases hi : i < N
+      · rw [List.getElem_append_left (by simp; omega)]
+        simp only [List.getElem_take, List.getElem_drop]; congr 1; omega
+      · rw [List.getElem_append_right (by simp; omega)]
+        simp [List.getD_eq_getElem?_getD, List.getElem?_eq_getElem (show d + 1 + N < l.length by omega)]
+        congr 1; simp at hi ⊢; omega
+
+theorem ext_getD (A B : List F) (hl : A.length = B.length)
+    (h : ∀ i, i < A.length → A.getD i zero = B.getD i zero) : A = B := by
+  apply List.ext_getElem hl
+  intro i h1 h2
+  have := h i h1
+  simp only [List.getD_eq_getElem?_getD, List.getElem?_eq_getElem h1, List.getElem?_eq_getElem h2,
+    Option.getD_some] at this
+  exact this
+
+theorem vec_self (A : List F) : vec A 0 A.length = A := by
+  have := vec_range_map (fun j => A.getD j zero) A.length
+  rwa [map_getD_range] at this
+
+/-- What one layer can add to the scratch list. -/
+def growth (n nt D : Nat) : Nat := 4 + 4 * nt + 7 * (n + D) + nt * (n + D)
+
+/-- **A batch's state at layer `l` in the scratch list**: its last `stateSize` entries are the
+point (`n + l` entries), the claims of the trees still running (by index) and the leaf claims of
+the trees done (the claim in the claims block, the point in the tree's block), and the list has
+room for the remaining layers. -/
+def encBT (dep : Nat → Nat) (n nt D l : Nat) (t : Tok env) (x : BT F) : Prop :=
+  (n + l) + nt + nt * (n + D) ≤ t.s.length ∧ t.s.length + (D - l) * growth n nt D < 2 ^ 40 ∧
+  x.1 = vec t.s (t.s.length - ((n + l) + nt + nt * (n + D))) (n + l) ∧
+  (∀ k, k < nt → l < dep k →
+    x.2.1 k = t.s.getD (t.s.length - ((n + l) + nt + nt * (n + D)) + n + l + k) zero) ∧
+  (∀ k, k < nt → dep k ≤ l →
+    (x.2.2 k).2 = t.s.getD (t.s.length - ((n + l) + nt + nt * (n + D)) + n + l + k) zero ∧
+    (x.2.2 k).1 = vec t.s (t.s.length - ((n + l) + nt + nt * (n + D)) + n + l + nt + k * (n + D)) (n + dep k))
+
+theorem stratAt_cons (d : Nat) (β : F) (p : List F) (h : d < env.ch.length) (hβ : env.ch.getD d zero = β) :
+    stratAt env d (β :: p) = stratAt env (d + 1) p := by
+  unfold stratAt
+  rw [List.take_add_one, List.getElem?_eq_getElem h]
+  simp [List.getD_eq_getElem?_getD, List.getElem?_eq_getElem h] at hβ
+  rw [hβ]; simp
+
+theorem layer_N (Tr : Trees F) (tagR tagC l : Nat) : (Tr.layer tagR tagC l).N = Tr.n + l + 2 := by
+  simp only [Trees.layer, Red.comp_N]; show 1 + 0 + (Tr.n + l) + 0 + (1 + 0) = _; omega
+
+/-- **The compiled layer runs `Trees.layer`** from the batch state at layer `l` to the one at
+layer `l + 1`. -/
+theorem layer_sim (Tr : Trees F) (second : Bool) (n nt D l tagR tagC : Nat) (hTn : Tr.n = n) (hTT : Tr.T = nt)
+    (hd : ∀ k, k < nt → (IntMulC.depthOf (Model env) second (UInt64.ofNat k)).toNat = Tr.d k)
+    (hnD : n + D < 2 ^ 12) (hlD : l < D) (hnt : nt < 2 ^ 20)
+    (htR : ((if second = true then 12 else 10 : UInt64)).toNat = tagR)
+    (htC : ((if second = true then 13 else 11 : UInt64)).toNat = tagC) :
+    Sim env (Tr.layer tagR tagC l) (encBT Tr.d n nt D l) (encBT Tr.d n nt D (l + 1))
+      (fun t => IntMulC.layer (H := Model env) t second (UInt64.ofNat n) (UInt64.ofNat nt) (UInt64.ofNat D)
+        (UInt64.ofNat l)) := by
+  refine ⟨layer_mono _ _ _ _ _, ?_⟩
+  intro t x hx hN
+  obtain ⟨hSS, hfit, hx1, hx2, hx3⟩ := hx
+  rw [layer_N, hTn] at hN ⊢
+  have hG : growth n nt D ≤ (D - l) * growth n nt D := Nat.le_mul_of_pos_left _ (by omega)
+  generalize hsb : t.s.length - ((n + l) + nt + nt * (n + D)) = sb at hx1 hx2 hx3
+  generalize hβ : env.ch.getD t.d zero = β
+  generalize hrs : (env.ch.drop (t.d + 1)).take (n + l) = rs
+  generalize hlam : env.ch.getD (t.d + 1 + (n + l)) zero = lam
+  generalize hmsg : env.P (env.ch.take (t.d + 1 + (n + l))) tagC = msg
+  have hrsl : rs.length = n + l := by rw [← hrs]; simp only [List.length_take, List.length_drop]; omega
+  obtain ⟨hd', hok, mid, hmidl, hs⟩ := layer_spec t second Tr.d n nt D l hd hSS (by omega) hnD hlD hnt (by omega) sb hsb
+    β hβ _ rfl rs hrs tagR htR tagC htC msg hmsg _ rfl lam hlam
+  rw [take_split _ _ _ (by omega), hβ, hrs, hlam]
+  have hQ : (fun p => stratAt env t.d (β :: p) tagR) = fun p => stratAt env (t.d + 1) p tagR := by
+    funext p; rw [stratAt_cons t.d β p (by omega) hβ]
+  have hM : stratAt env t.d (β :: rs) tagC = msg := by
+    rw [stratAt_cons t.d β rs (by omega) hβ, ← hmsg, ← hrs]; unfold stratAt; rw [← List.take_add]
+  have htarget : Tr.target l x β = sumTo (fun k => if l < Tr.d k then mul (npow β k)
+      (t.s.getD (sb + n + l + k) zero) else zero) nt := by
+    unfold Trees.target; rw [hTT]
+    apply sumTo_congr; intro k hk
+    by_cases h : l < Tr.d k
+    · simp only [h, ite_true, hx2 k hk h]
+    · simp only [h, ite_false]
+  rw [← List.cons_append, layer_run Tr tagR tagC l _ x β lam rs (by rw [hrsl, hTn]), hQ, hM, htarget]
+  generalize hc' : scRunC (fun p => stratAt env (t.d + 1) p tagR) 3 []
+    (sumTo (fun k => if l < Tr.d k then mul (npow β k) (t.s.getD (sb + n + l + k) zero) else zero) nt) rs = c' at hok
+  have hx1l : x.1.length = n + l := by rw [hx1, vec_length]
+  rw [← hx1] at hok
+  have hrk : ∀ k, Tr.rank l k = rankN Tr.d l k := fun _ => rfl
+  simp only [Trees.check, Trees.next, hrsl, hTn, hTT, true_and, hrk, hx1l] at ⊢
+  by_cases hc : c' = mul (eqPoints x.1 rs) (sumTo (fun t => if l < Tr.d t then mul (npow β t)
+      (mul (msg.getD (2 * rankN Tr.d l t) zero) (msg.getD (2 * rankN Tr.d l t + 1) zero)) else zero) nt)
+  · rw [if_pos hc]
+    simp only [Option.bind_some]
+    rw [if_pos hx1l]
+    simp only [Option.isSome_some, Bool.and_true]
+    refine ⟨by rw [hok, decide_eq_true hc, Bool.and_true], ?_⟩
+    intro b hb
+    cases hb
+    refine ⟨by rw [hd']; omega, ?_⟩
+    have hrk : rankN Tr.d l nt ≤ nt := by
+      unfold rankN; exact Nat.le_trans (List.length_filter_le _ _) (Nat.le_of_eq List.length_range)
+    generalize hB : (fun k => (List.range (n + D)).map (fun q =>
+        if Tr.d k = l + 1 then (if q < n + l + 1 then (rs ++ [lam]).getD q zero else zero)
+        else t.s.getD (sb + n + l + nt + k * (n + D) + q) zero)) = B at hs
+    have hBl : ∀ k, (B k).length = n + D := by intro k; rw [← hB]; simp
+    generalize hC : (List.range nt).map (fun k =>
+      if l < Tr.d k then add (msg.getD (2 * rankN Tr.d l k) zero)
+        (mul lam (sub (msg.getD (2 * rankN Tr.d l k + 1) zero) (msg.getD (2 * rankN Tr.d l k) zero)))
+      else t.s.getD (sb + n + l + k) zero) = C at hs
+    have hCl : C.length = nt := by rw [← hC]; simp
+    generalize hT : IntMulC.layer (H := Model env) t second (UInt64.ofNat n) (UInt64.ofNat nt) (UInt64.ofNat D)
+      (UInt64.ofNat l) = T at hs hd'
+    have hTL : (rs ++ [lam] ++ C ++ (List.range nt).flatMap B).length = (n + (l + 1)) + nt + nt * (n + D) := by
+      simp only [List.length_append, List.length_singleton, hrsl, hCl, flatMap_length B (n + D) hBl]; omega
+    have hlenT : T.s.length = t.s.length + mid.length + ((n + (l + 1)) + nt + nt * (n + D)) := by
+      rw [hs, List.length_append, List.length_append, hTL]
+    have hsb' : T.s.length - ((n + (l + 1)) + nt + nt * (n + D)) = (t.s ++ mid).length := by
+      rw [hlenT, List.length_append]; omega
+    have hTs : T.s = (t.s ++ mid) ++ (rs ++ [lam] ++ C ++ (List.range nt).flatMap B) := by
+      rw [hs]; try simp only [List.append_assoc]
+    unfold encBT
+    rw [hsb']
+    have hgrow : mid.length + ((n + (l + 1)) + nt + nt * (n + D)) ≤ growth n nt D := by
+      unfold growth; rw [hmidl]; omega
+    have hDl : D - l = (D - (l + 1)) + 1 := by omega
+    rw [hDl, Nat.succ_mul] at hfit
+    refine ⟨by rw [hlenT]; omega, by rw [hlenT]; omega, ?_, ?_, ?_⟩
+    · have hrl1 : (rs ++ [lam]).length = n + (l + 1) := by simp [hrsl]; omega
+      rw [hTs, show (t.s ++ mid).length = (t.s ++ mid).length + 0 from rfl, vec_mid, ← hrl1, List.append_assoc,
+        vec_left _ _ _ _ (by omega), vec_self]
+    · intro k hk hlk
+      rw [hTs, show (t.s ++ mid).length + n + (l + 1) + k = (t.s ++ mid).length + ((rs ++ [lam]).length + k) by
+        simp [hrsl]; omega, getD_mid, List.append_assoc, getD_mid, getD_left _ _ _ (by omega), ← hC,
+        getD_range_map _ _ _ hk, if_pos (by omega)]
+      rfl
+    · intro k hk hlk
+      have hpos : (t.s ++ mid).length + n + (l + 1) + nt + k * (n + D)
+          = (t.s ++ mid).length + ((rs ++ [lam] ++ C).length + (k * (n + D) + 0)) := by
+        simp [hrsl, hCl]; omega
+      by_cases hk1 : Tr.d k = l + 1
+      · simp only [hk1, ite_true]
+        refine ⟨?_, ?_⟩
+        · rw [hTs, show (t.s ++ mid).length + n + (l + 1) + k = (t.s ++ mid).length + ((rs ++ [lam]).length + k) by
+            simp [hrsl]; omega, getD_mid, List.append_assoc, getD_mid, getD_left _ _ _ (by omega), ← hC,
+            getD_range_map _ _ _ hk, if_pos (by omega)]
+          rfl
+        · apply ext_getD _ _ (by simp [vec_length, hrsl]; omega)
+          intro q h1
+          simp only [List.length_append, List.length_singleton, hrsl] at h1
+          rw [vec_getD _ _ _ _ (by omega),
+            hTs, hpos, Nat.add_assoc, getD_mid, show (rs ++ [lam] ++ C).length + (k * (n + D) + 0) + q
+              = (rs ++ [lam] ++ C).length + (k * (n + D) + q) by omega, getD_mid,
+            flatMap_getD B (n + D) hBl nt k q hk (by omega), ← hB]
+          simp only [List.getD_eq_getElem?_getD, List.getElem?_map, List.getElem?_range (show q < n + D by omega),
+            Option.map_some, Option.getD_some, hk1, ite_true, if_pos (show q < n + l + 1 by omega)]
+      · simp only [hk1, ite_false]
+        have hle : Tr.d k ≤ l := by omega
+        obtain ⟨hc1, hc2⟩ := hx3 k hk hle
+        refine ⟨?_, ?_⟩
+        · rw [hc1, hTs, show (t.s ++ mid).length + n + (l + 1) + k = (t.s ++ mid).length + ((rs ++ [lam]).length + k) by
+            simp [hrsl]; omega, getD_mid, List.append_assoc, getD_mid, getD_left _ _ _ (by omega), ← hC,
+            getD_range_map _ _ _ hk, if_neg (by omega)]
+        · rw [hc2]
+          apply ext_getD _ _ (by simp [vec_length])
+          intro q h1
+          simp only [vec_length] at h1
+          rw [vec_getD _ _ _ _ h1, vec_getD _ _ _ _ h1, hTs, show (t.s ++ mid).length + n + (l + 1) + nt + k * (n + D) + q
+              = (t.s ++ mid).length + ((rs ++ [lam] ++ C).length + (k * (n + D) + q)) by simp [hrsl, hCl]; omega,
+            getD_mid, getD_mid,
+            flatMap_getD B (n + D) hBl nt k q hk (by omega), ← hB]
+          simp only [List.getD_eq_getElem?_getD, List.getElem?_map, List.getElem?_range (show q < n + D by omega),
+            Option.map_some, Option.getD_some, hk1, ite_false]
+  · rw [if_neg hc]
+    simp only [Option.bind_none, Option.isSome_none, Bool.and_false]
+    refine ⟨by rw [hok, decide_eq_false hc, Bool.and_false], fun b hb => by cases hb⟩
+end LayerSim
 
 end Dsig.Verifier.IntMulCTreeRun
