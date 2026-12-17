@@ -6534,7 +6534,8 @@ mod tests {
 
     #[test]
     fn lean_wprg_word_and_mul_end_to_end_slab_and_zk_slab_prove_verify() {
-        use crate::intmul::{IntMulCo, IntMulMode};
+        use crate::intmul::{IntMulCo, IntMulError, MulShape};
+        use crate::wiring::Wiring;
 
         // Build a non-trivial word + 64x64->128 mul circuit in exact 36-byte Lean WPRG format:
         // Words: 0=x, 1=y, 2=sum(x+y), 3=mix((sum & rotr64(x,13)) ^ C), 4=p0_lo, 5=p0_hi,
@@ -6579,6 +6580,9 @@ mod tests {
         // Decode from raw 36-byte Lean WPRG bytes and lower for unified slab proving.
         let bundle = WordCircuitBundle::from_lean_wprg_bytes(&encoded).unwrap();
         let lowered = bundle.lower_for_slab().unwrap();
+        // The second row's operands are linear forms, materialized as two projection words.
+        assert_eq!(lowered.and_system.word_count, 11);
+        assert_eq!(lowered.mul_rows(), vec![0, 1, 4, 5, 9, 10, 6, 7]);
 
         // Full 64-bit inputs that trigger 128-bit multiplication overflow into non-zero hi words.
         let x: u64 = 0xFEDC_BA98_7654_3211;
@@ -6600,148 +6604,102 @@ mod tests {
         let ext_witness = lowered.extend_witness(&base_witness);
         assert!(lowered.and_system.eval_check(&ext_witness));
 
-        // 1. Transparent SlabProver / SlabVerifier end-to-end (WordAndCo + IntMulCo + Wiring).
-        let mul_mode_plain = IntMulMode::General { log_n: 1 };
-        let layout_plain = Layout::new(&[
+        // A witness whose and rows hold and whose first product is false: `p0_hi` changed, with
+        // `final_out` updated so the and rows still hold.
+        let mut false_base = base_witness.clone();
+        false_base[5] ^= 1;
+        false_base[8] = false_base[5].wrapping_add(p1_lo);
+        assert!(bundle.and_system.eval_check(&false_base));
+        assert!(!bundle.eval_check(&false_base));
+        let false_ext = lowered.extend_witness(&false_base);
+
+        // The multiplier reads its rows' words in place from the word segment; its own segment is
+        // the mask.
+        let layout = Layout::new(&[
             ("word", WordAndCo::segment_vars(&lowered.and_system)),
-            ("mul", IntMulCo::segment_vars(mul_mode_plain)),
+            ("mulmask", MulShape::WORD.mask_segment_vars()),
         ])
         .unwrap();
-        let word_co = WordAndCo::new(&layout_plain, "word", &lowered.and_system).unwrap();
-        let mul_co = IntMulCo::new(&layout_plain, "mul", mul_mode_plain).unwrap();
-        let mut wiring_plain = lowered.build_mul_wiring(&layout_plain, word_co.seg, mul_co.seg);
-        wiring_plain.fix_word(word_co.bit_position(&layout_plain, 8, 0), final_out, 64);
-
-        let mul_insts_plain = lowered.mul_instances(&ext_witness, mul_mode_plain.count());
-        let mut words_plain = vec![0u64; layout_plain.words()];
-        word_co.fill(&layout_plain, &ext_witness, &mut words_plain);
-        mul_co.fill(&layout_plain, &mul_insts_plain, &mut words_plain);
-        assert!(wiring_plain.holds(&Bits { layout: &layout_plain, words: &words_plain }));
+        let word_co = WordAndCo::new(&layout, "word", &lowered.and_system).unwrap();
+        let mul_co = IntMulCo::new(&layout, "word", "mulmask", MulShape::WORD, lowered.mul_rows()).unwrap();
+        assert_eq!(mul_co.rows(), 2);
+        let mut wiring = Wiring::default();
+        wiring.fix_word(word_co.bit_position(&layout, 8, 0), final_out, 64);
 
         let mut rng = XofRng::from_seed([0x41; 32]);
+        let fill = |ext: &[u64], rng: &mut XofRng| {
+            let mut words = vec![0u64; layout.words()];
+            word_co.fill(&layout, ext, &mut words);
+            mul_co.fill_mask(&layout, &mut words, rng);
+            words
+        };
+        let words = fill(&ext_witness, &mut rng);
+        assert!(wiring.holds(&Bits { layout: &layout, words: &words }));
+
+        // 1. Transparent SlabProver / SlabVerifier end-to-end (WordAndCo + IntMulCo + Wiring).
         let mut tp = BinTranscript::new(b"test-lean-wprg-plain");
-        let mut sp = SlabProver::commit(layout_plain.clone(), words_plain.clone(), BinTarget::Classical128, b"wprg", &mut tp).unwrap();
+        let mut sp = SlabProver::commit(layout.clone(), words.clone(), BinTarget::Classical128, b"wprg", &mut tp).unwrap();
         let wp = sp.run(&word_co, &mut rng, &mut tp).unwrap();
         let mp = sp.run(&mul_co, &mut rng, &mut tp).unwrap();
-        let wire_p = sp.run(&wiring_plain, &mut rng, &mut tp).unwrap();
+        let wire_p = sp.run(&wiring, &mut rng, &mut tp).unwrap();
         let opening = sp.open(&mut tp).unwrap();
 
         let mut tv = BinTranscript::new(b"test-lean-wprg-plain");
-        let mut sv = SlabVerifier::new(layout_plain.clone(), &opening.commitment, BinTarget::Classical128, b"wprg", &mut tv).unwrap();
+        let mut sv = SlabVerifier::new(layout.clone(), &opening.commitment, BinTarget::Classical128, b"wprg", &mut tv).unwrap();
         sv.run(&word_co, &wp, &mut tv).unwrap();
         sv.run(&mul_co, &mp, &mut tv).unwrap();
-        sv.run(&wiring_plain, &wire_p, &mut tv).unwrap();
+        sv.run(&wiring, &wire_p, &mut tv).unwrap();
         sv.finish(&opening, &mut tv).unwrap();
 
-        // Negative transparent test 1: forging `p0_hi` (while updating `final_out` so WordAnd rows hold!)
-        // MUST be caught by IntMulCo (rejected at prove time under `debug_assertions` and by the
-        // verifier in release builds where `IntMulCo::prove` skips the redundant replay).
-        let mut forged_base = base_witness.clone();
-        forged_base[5] ^= 1;
-        forged_base[8] = forged_base[5].wrapping_add(p1_lo);
-        assert!(bundle.and_system.eval_check(&forged_base));
-        assert!(!bundle.eval_check(&forged_base));
-        let forged_ext = lowered.extend_witness(&forged_base);
-        let forged_insts = lowered.mul_instances(&forged_ext, mul_mode_plain.count());
-        let mut bad_words = vec![0u64; layout_plain.words()];
-        word_co.fill(&layout_plain, &forged_ext, &mut bad_words);
-        mul_co.fill(&layout_plain, &forged_insts, &mut bad_words);
+        // The false product is refused by the multiplier: by the prover's replay under debug
+        // assertions, otherwise by the verifier, at the product tree.
+        let bad_words = fill(&false_ext, &mut rng);
         let mut tp_bad = BinTranscript::new(b"test-lean-wprg-plain-bad");
-        let mut sp_bad = SlabProver::commit(layout_plain.clone(), bad_words, BinTarget::Classical128, b"wprg", &mut tp_bad).unwrap();
+        let mut sp_bad = SlabProver::commit(layout.clone(), bad_words, BinTarget::Classical128, b"wprg", &mut tp_bad).unwrap();
         let wp_bad = sp_bad.run(&word_co, &mut rng, &mut tp_bad).unwrap();
-        let rejected = match sp_bad.run(&mul_co, &mut rng, &mut tp_bad) {
-            Err(_) => true,
-            Ok(mp_bad) => {
-                let wire_bad = sp_bad.run(&wiring_plain, &mut rng, &mut tp_bad).unwrap();
-                let open_bad = sp_bad.open(&mut tp_bad).unwrap();
-                let mut tv_bad = BinTranscript::new(b"test-lean-wprg-plain-bad");
-                let mut sv_bad = SlabVerifier::new(
-                    layout_plain.clone(),
-                    &open_bad.commitment,
-                    BinTarget::Classical128,
-                    b"wprg",
-                    &mut tv_bad,
-                )
-                .unwrap();
-                sv_bad.run(&word_co, &wp_bad, &mut tv_bad).unwrap();
-                sv_bad.run(&mul_co, &mp_bad, &mut tv_bad).is_err()
-                    || sv_bad.run(&wiring_plain, &wire_bad, &mut tv_bad).is_err()
-                    || sv_bad.finish(&open_bad, &mut tv_bad).is_err()
+        match sp_bad.run(&mul_co, &mut rng, &mut tp_bad) {
+            Err(e) => {
+                assert!(cfg!(debug_assertions), "only the debug replay refuses in the prover");
+                assert_eq!(e, SlabError::Coprocessor(IntMulError::ProdGkr));
             }
-        };
-        assert!(rejected, "forged IntMul64Row hi word must fail IntMulCo MulGkr");
+            Ok(mp_bad) => {
+                assert!(!cfg!(debug_assertions), "the debug replay refuses a false product");
+                let mut tv_bad = BinTranscript::new(b"test-lean-wprg-plain-bad");
+                let mut sv_bad =
+                    SlabVerifier::new(layout.clone(), sp_bad.commitment(), BinTarget::Classical128, b"wprg", &mut tv_bad).unwrap();
+                sv_bad.run(&word_co, &wp_bad, &mut tv_bad).unwrap();
+                assert_eq!(sv_bad.run(&mul_co, &mp_bad, &mut tv_bad), Err(SlabError::Coprocessor(IntMulError::ProdGkr)));
+            }
+        }
 
-        // Negative transparent test 2: keeping honest mul_seg while forging word_seg `p0_hi`
-        // passes both WordAndCo and IntMulCo individually, and MUST be caught by Wiring on verifier!
-        let mut split_words = vec![0u64; layout_plain.words()];
-        word_co.fill(&layout_plain, &forged_ext, &mut split_words);
-        mul_co.fill(&layout_plain, &mul_insts_plain, &mut split_words);
-        let mut tp_w = BinTranscript::new(b"test-lean-wprg-plain-wire-bad");
-        let mut sp_w = SlabProver::commit(layout_plain.clone(), split_words, BinTarget::Classical128, b"wprg", &mut tp_w).unwrap();
-        let wp_w = sp_w.run(&word_co, &mut rng, &mut tp_w).unwrap();
-        let mp_w = sp_w.run(&mul_co, &mut rng, &mut tp_w).unwrap();
-        let wire_w = sp_w.run(&wiring_plain, &mut rng, &mut tp_w).unwrap();
-        let open_w = sp_w.open(&mut tp_w).unwrap();
-        let mut tv_w = BinTranscript::new(b"test-lean-wprg-plain-wire-bad");
-        let mut sv_w = SlabVerifier::new(layout_plain, &open_w.commitment, BinTarget::Classical128, b"wprg", &mut tv_w).unwrap();
-        sv_w.run(&word_co, &wp_w, &mut tv_w).unwrap();
-        sv_w.run(&mul_co, &mp_w, &mut tv_w).unwrap();
-        assert!(sv_w.run(&wiring_plain, &wire_w, &mut tv_w).is_err(), "word<->mul mismatch must fail Wiring verifier");
-
-        // 2. Zero-knowledge ZkSlabProver / ZkSlabVerifier end-to-end (`WordAndCo` + `IntMulCo` + `Wiring` via `run_hidden` + `Uniform`).
-        let mul_mode_zk = IntMulMode::General { log_n: 2 };
-        let layout_zk = Layout::new(&[
-            ("word", WordAndCo::segment_vars(&lowered.and_system)),
-            ("mul", IntMulCo::segment_vars(mul_mode_zk)),
-        ])
-        .unwrap();
-        let word_zk = WordAndCo::new(&layout_zk, "word", &lowered.and_system).unwrap();
-        let mul_zk = IntMulCo::new(&layout_zk, "mul", mul_mode_zk).unwrap();
-        let mut wiring_zk = lowered.build_mul_wiring(&layout_zk, word_zk.seg, mul_zk.seg);
-        wiring_zk.fix_word(layout_zk.position(word_zk.seg, 8 << BIT_VARS), final_out, 64);
-
-        let mul_insts_zk = lowered.mul_instances(&ext_witness, mul_mode_zk.count());
-        let mut data_zk = vec![0u64; layout_zk.words()];
-        word_zk.fill(&layout_zk, &ext_witness, &mut data_zk);
-        mul_zk.fill(&layout_zk, &mul_insts_zk, &mut data_zk);
-
+        // 2. Zero-knowledge ZkSlabProver / ZkSlabVerifier end-to-end (`WordAndCo` + `IntMulCo` +
+        // `Wiring` via `run_hidden` + `Uniform`).
+        let data_zk = fill(&ext_witness, &mut rng);
         let shapes = vec![
-            word_zk.hidden_shape(&layout_zk).mask_shape(),
-            mul_zk.hidden_shape(&layout_zk).mask_shape(),
-            wiring_zk.hidden_shape(&layout_zk).mask_shape(),
+            word_co.hidden_shape(&layout).mask_shape(),
+            mul_co.hidden_shape(&layout).mask_shape(),
+            wiring.hidden_shape(&layout).mask_shape(),
         ];
         let mut tp_zk = BinTranscript::new(b"test-lean-wprg-zk");
-        let mut sp_zk = ZkSlabProver::commit(layout_zk.clone(), &data_zk, &shapes, b"wprg-zk", &mut rng, &mut tp_zk).unwrap();
-        let wp_zk = sp_zk.run_hidden(&word_zk, &mut rng, &mut tp_zk).unwrap();
-        let mp_zk = sp_zk.run_hidden(&mul_zk, &mut rng, &mut tp_zk).unwrap();
-        let wire_zk_p = sp_zk.run_hidden(&wiring_zk, &mut rng, &mut tp_zk).unwrap();
+        let mut sp_zk = ZkSlabProver::commit(layout.clone(), &data_zk, &shapes, b"wprg-zk", &mut rng, &mut tp_zk).unwrap();
+        let wp_zk = sp_zk.run_hidden(&word_co, &mut rng, &mut tp_zk).unwrap();
+        let mp_zk = sp_zk.run_hidden(&mul_co, &mut rng, &mut tp_zk).unwrap();
+        let wire_zk_p = sp_zk.run_hidden(&wiring, &mut rng, &mut tp_zk).unwrap();
         let open_zk = sp_zk.open_uniform(&mut tp_zk).unwrap();
 
         let mut tv_zk = BinTranscript::new(b"test-lean-wprg-zk");
-        let mut sv_zk = ZkSlabVerifier::new(layout_zk.clone(), &shapes, &open_zk, b"wprg-zk", &mut tv_zk).unwrap();
-        sv_zk.run_hidden(&word_zk, &wp_zk, &mut tv_zk).unwrap();
-        sv_zk.run_hidden(&mul_zk, &mp_zk, &mut tv_zk).unwrap();
-        sv_zk.run_hidden(&wiring_zk, &wire_zk_p, &mut tv_zk).unwrap();
+        let mut sv_zk = ZkSlabVerifier::new(layout.clone(), &shapes, &open_zk, b"wprg-zk", &mut tv_zk).unwrap();
+        sv_zk.run_hidden(&word_co, &wp_zk, &mut tv_zk).unwrap();
+        sv_zk.run_hidden(&mul_co, &mp_zk, &mut tv_zk).unwrap();
+        sv_zk.run_hidden(&wiring, &wire_zk_p, &mut tv_zk).unwrap();
         sv_zk.finish_uniform(&open_zk, &mut tv_zk).unwrap();
 
-        // Negative ZK test: injecting a nonzero bit at a[64] in mul segment MUST be rejected!
-        let mut bad_high_bit = data_zk;
-        let bit64 = mul_zk.bit_position(&layout_zk, 0, 0, 64);
-        bad_high_bit[bit64 / 64] ^= 1u64 << (bit64 % 64);
+        // The hiding prover refuses the false product.
+        let bad_zk = fill(&false_ext, &mut rng);
         let mut tp_zk_bad = BinTranscript::new(b"test-lean-wprg-zk-bad");
-        let mut sp_zk_bad = ZkSlabProver::commit(layout_zk.clone(), &bad_high_bit, &shapes, b"wprg-zk", &mut rng, &mut tp_zk_bad).unwrap();
-        let _ = sp_zk_bad.run_hidden(&word_zk, &mut rng, &mut tp_zk_bad).unwrap();
-        assert!(sp_zk_bad.run_hidden(&mul_zk, &mut rng, &mut tp_zk_bad).is_err(), "injected high bit a[64]=1 must be rejected");
-
-        // Also test ZK rejection when word_seg has forged p0_hi while mul_seg is honest!
-        let mut split_zk_data = vec![0u64; layout_zk.words()];
-        word_zk.fill(&layout_zk, &forged_ext, &mut split_zk_data);
-        mul_zk.fill(&layout_zk, &mul_insts_zk, &mut split_zk_data);
-        let mut tp_zk_w = BinTranscript::new(b"test-lean-wprg-zk-wire-bad");
-        let mut sp_zk_w = ZkSlabProver::commit(layout_zk.clone(), &split_zk_data, &shapes, b"wprg-zk", &mut rng, &mut tp_zk_w).unwrap();
-        let _ = sp_zk_w.run_hidden(&word_zk, &mut rng, &mut tp_zk_w).unwrap();
-        let _ = sp_zk_w.run_hidden(&mul_zk, &mut rng, &mut tp_zk_w).unwrap();
-        assert!(sp_zk_w.run_hidden(&wiring_zk, &mut rng, &mut tp_zk_w).is_err(), "ZK word<->mul mismatch must fail hiding Wiring");
+        let mut sp_zk_bad = ZkSlabProver::commit(layout.clone(), &bad_zk, &shapes, b"wprg-zk", &mut rng, &mut tp_zk_bad).unwrap();
+        let _ = sp_zk_bad.run_hidden(&word_co, &mut rng, &mut tp_zk_bad).unwrap();
+        assert!(sp_zk_bad.run_hidden(&mul_co, &mut rng, &mut tp_zk_bad).is_err(), "a false product is refused in the hiding mode");
     }
 
     #[test]
