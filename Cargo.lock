@@ -2025,6 +2025,7 @@ version = "0.1.0"
 dependencies = [
  "dregg-authmesh",
  "dsig-field",
+ "lean-c-link",
  "zeroize",
 ]
 

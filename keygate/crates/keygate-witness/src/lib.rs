@@ -246,7 +246,7 @@ fn check_witnessed(record: &CallRecord, capability: &Capability, receipt: &[u8],
     let [t] = v.requests.as_slice() else {
         return Err(Rejected::Request("a call is one request".into()));
     };
-    check_template(capability, &a.args, &t.text, &t.private).map_err(|m| Rejected::Request(format!("{m:?}")))
+    check_template(capability, &a.args, &t.text, &t.private).map(|_| ()).map_err(|m| Rejected::Request(format!("{m:?}")))
 }
 
 /// What a receiver pins for an operatorless agent's episodes: its tool plan (beside its spec), the

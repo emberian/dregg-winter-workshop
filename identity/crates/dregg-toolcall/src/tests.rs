@@ -90,6 +90,44 @@ fn request_is_leans_request_bytes() {
     assert_eq!(private, [&b"Bearer sk-test"[..], &b"line\\nnext\\u0001"[..]]);
 }
 
+/// The layout blocks of the request above are Lean's `layoutBlocks` of `requestPieces` of
+/// `notesAppend.template` with these views and run lengths (`#eval` in Lean), and a receiver
+/// reads the run lengths back from the notarized form of the request (the private bytes zero).
+#[test]
+fn layout_blocks_are_leans_and_a_receiver_reads_the_lengths_back() {
+    let cap = notes();
+    let slots = [
+        SlotFill { name: b"title".to_vec(), value: b"a\"b".to_vec(), view: HoleView::Shown(b"a\"b".to_vec()) },
+        SlotFill { name: b"text".to_vec(), value: b"line\nnext\x01".to_vec(), view: HoleView::Hidden },
+    ];
+    let args: Vec<(Vec<u8>, HoleView)> = slots.iter().map(|s| (s.name.clone(), s.view.clone())).collect();
+    let filled = render(&cap, &slots, &|_| None, &|_| Some(Zeroizing::new(b"Bearer sk-test".to_vec()))).unwrap();
+    let text_hole = cap.slot_hole(b"text").unwrap();
+    assert_eq!(filled.lengths.holes.iter().collect::<Vec<_>>(), [(&text_hole, &16)]);
+    assert_eq!(filled.lengths.credentials.iter().collect::<Vec<_>>(), [(&0, &14)]);
+    let words: String = layout_blocks(&cap, &args, &filled.lengths).iter().flatten().map(|w| format!("{w:016x}")).collect();
+    assert_eq!(
+        words,
+        "312f7165722f637700000000000000c5000000000000000d0000000000000002000000000000000031762f2054534f5048207365746f6e2f000000000000ffff00000000000000010d312e312f5054546e203a74736f480a000000000000ffff00000000000000026178652e7365746f7365742e656c706d000000000000ffff00000000000000036f687475610a0d746e6f6974617a6972000000000000ffff0000000000000004000000000000203a0000000000000000000000000000000300000000000000056e65746e6f630a0d203a657079742d74000000000000ffff0000000000000006746163696c7070616e6f736a2f6e6f69000000000000ffff000000000000000763656e6e6f630a0d6c63203a6e6f6974000000000000ffff00000000000000086e6f430a0d65736f6e654c2d746e6574000000000000ffff00000000000000090d3234203a687467746974227b0a0d0a000000000000ffff000000000000000a225c61223a22656c74786574222c2262000000000000ffff000000000000000b0000000000223a2200000000000000000000000000000007000000000000000c0000007d22000000000000000000000000000000000000180000000000000042000000000000000e000000000000000e0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000b30000000000000010000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+    );
+    let mut redacted = filled.text.to_vec();
+    for r in &filled.private {
+        redacted[r.clone()].fill(0);
+    }
+    assert_eq!(check_template(&cap, &args, &redacted, &filled.private), Ok(filled.lengths.clone()));
+    let mut other = redacted.clone();
+    other[0] ^= 1;
+    assert_eq!(check_template(&cap, &args, &other, &filled.private), Err(TemplateMismatch::Public(0)));
+    let mut shown = redacted.clone();
+    let at = filled.private[0].start;
+    shown[at] = b'x';
+    assert_eq!(check_template(&cap, &args, &shown, &filled.private), Err(TemplateMismatch::NotRedacted(at)));
+    let mut more = vec![0..4];
+    more.extend(filled.private.iter().cloned());
+    assert_eq!(check_template(&cap, &args, &redacted, &more), Err(TemplateMismatch::Range(0)));
+    assert!(check_template(&cap, &args, &redacted, &filled.private[..1]).is_err());
+}
+
 #[test]
 fn each_clause_is_named() {
     let cap = notes();

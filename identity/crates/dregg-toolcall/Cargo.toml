@@ -11,5 +11,8 @@ dregg-authmesh.workspace = true
 dsig-field = { workspace = true, features = ["std"] }
 zeroize.workspace = true
 
+[build-dependencies]
+lean-c-link = { path = "../../../dsig-v2/crates/lean-c-link" }
+
 [lints]
 workspace = true

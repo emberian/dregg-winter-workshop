@@ -20,7 +20,9 @@
 //!   ([`dregg_authmesh::word::spend_clause`]); the slot fills are walked as `argsClause` states.
 //! * [`render`] assembles the request a broker sends: Lean's `requestBytes` of the capability with
 //!   the body's skeleton rendered (`render`, escaping as `esc`), and the byte ranges pqtlsn's seats
-//!   must not see (the credential, the hidden and committed slot values).
+//!   must not see (the credential, the hidden and committed slot values). The request's pieces, its
+//!   escaping and its [`layout_blocks`] are the Lean definitions compiled to C (`layout`, from
+//!   `PanZk.WitnessedCall.LayoutC`); [`check_template`] compares a notarized request with them.
 //!
 //! * [`episode`]: an operatorless agent's calls in one episode, a function of its thought under
 //!   its plan (`PanZk.ToolCall.Episode`).
@@ -30,6 +32,7 @@
 
 mod capability;
 pub mod episode;
+mod layout;
 mod record;
 mod request;
 pub mod shapes;
@@ -38,7 +41,7 @@ mod wire;
 pub use episode::{Episode, Intent, PlannedCall, Source, ToolPlan, token_text};
 pub use capability::{Capability, HeaderValue, HoleView, Piece, ResponseForm, methods, method_bit};
 pub use record::{CallAuth, CallRecord, Clause, Outcome, call_clause, presentation_action, witnessed_context};
-pub use request::{Filled, RenderError, SlotFill, TemplateMismatch, check_template, esc, render};
+pub use request::{Filled, RenderError, RunLengths, SlotFill, TemplateMismatch, check_template, esc, layout_blocks, render};
 pub use wire::WireError;
 
 /// Keccak-256 of `label ++ msg` (`PanZk.ToolCall.keccak`, pqtlsn's padding).
