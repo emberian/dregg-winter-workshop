@@ -9,8 +9,8 @@ the BLS12-381 batch encoding at 6.7 s of a 10.5 s proof at that rate; the code l
 encoding, scales with the inverse rate, while a higher rate needs more queries. This module prices
 the trade:
 
-* `atRate s r m`: the schedule `s` at rate `2^-r` (`r ∈ {2, 3, 4}`, with exact or bracketed
-  `sqrt(rho)`) and Johnson list parameter `m`;
+* `atRate s r m` (`Dsig.Crypto.EcfftSchedules`): the schedule `s` at rate `2^-r` (`r ∈ {2, 3, 4}`,
+  with exact or bracketed `sqrt(rho)`) and Johnson list parameter `m`;
 * `leastQueries s`: the least query count at which `CircleBaseFoldSchedule.check` holds (the
   schedule's own accounting: the `[CDHZ25]` QROM bound and the classical ROM bound);
 * `expectedBytes s`: the opening's bytes (`CircleBaseFoldProof`, `crates/dsig-sidecar/src/basefold.rs`)
@@ -21,14 +21,6 @@ the trade:
 namespace Dsig.Cost.Ecfft
 
 open Dsig.Crypto.EcfftSchedules Dsig.Crypto.CircleP256
-
-/-- The schedule at rate `2^-r` and list parameter `m`, with its `sqrt(rho)` brackets. -/
-def atRate (s : CircleBaseFoldSchedule) (r m : Nat) : CircleBaseFoldSchedule :=
-  match r with
-  | 2 => { s with logInvRate := 2, listM := m, sLoNum := 1, sLoDen := 2, sHiNum := 1, sHiDen := 2 }
-  | 3 => { s with logInvRate := 3, listM := m, sLoNum := 353553, sLoDen := 1000000,
-                  sHiNum := 353554, sHiDen := 1000000 }
-  | _ => { s with listM := m }
 
 /-- The least query count in `1..1024` the schedule's check admits. -/
 def leastQueries (s : CircleBaseFoldSchedule) : Option Nat :=
@@ -60,5 +52,8 @@ def proveSeconds (enc other : Float) (r0 r : Nat) : Float :=
 -- The pinned batch schedules' query counts are the least their check admits.
 #guard leastQueries bls381Batch80 = some 101
 #guard leastQueries bls381Batch128 = some 130
+-- So are the other rates' (`batchAt80`, `batchAt128`).
+#guard [2, 3].all fun r => leastQueries (batchAt80 pBls381 22 r) == some (batchAt80 pBls381 22 r).queries &&
+  leastQueries (batchAt128 pBls381 22 r) == some (batchAt128 pBls381 22 r).queries
 
 end Dsig.Cost.Ecfft

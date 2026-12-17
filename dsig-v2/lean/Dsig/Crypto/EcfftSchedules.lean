@@ -164,6 +164,79 @@ theorem p256Batch128_qrom_sound (U : CircleUnmodelled)
 def batchSchedules : List CircleBaseFoldSchedule :=
   [ed25519Batch80, ed25519Batch128, bls381Batch80, bls381Batch128, p256Batch80, p256Batch128]
 
+/-! ### Other rates
+
+The batch schedules open at rate `1/16`. `batchAt80 p logDeg r` and `batchAt128 p logDeg r` are the
+same schedules at rate `2^-r` for `r ∈ {2, 3, 4}` (Rust `CircleBaseFoldParams::batch_at`); at
+`r = 4` they are `everyday80Batch` and `standard128Batch`. Each query count is the least the check
+admits (`rate_queries_tight`), and `m` is the largest that holds over all four primes at every size:
+at `Everyday80`, `m = 3` with 132 queries at `1/8` and `m = 4` with 203 at `1/4` (over the 255- and
+256-bit primes a larger `m` misses the classical bound at large `log_deg`, as at `1/16`; over
+BLS12-381's 381-bit field `m = 16` would hold with 116 and 176); at `Standard128`, `m = 16` with
+175 and 266. The count does not depend on `log_deg`; the smallest admitted `log_deg` does, through
+the pads (`queries · 16 + 32 < 2^log_deg`). -/
+
+/-- The schedule `s` at rate `2^-r` (`r ∈ {2, 3}`; any other `r` leaves the rate) with list
+parameter `m`: `log_inv_rate := r` and the `sqrt(rho)` bracket, exact at `1/4` (`1/2`) and
+`[0.353553, 0.353554]` at `1/8` (`sqrt(1/8) = 0.35355339…`). -/
+def atRate (s : CircleBaseFoldSchedule) (r m : Nat) : CircleBaseFoldSchedule :=
+  match r with
+  | 2 => { s with logInvRate := 2, listM := m, sLoNum := 1, sLoDen := 2, sHiNum := 1, sHiDen := 2 }
+  | 3 => { s with logInvRate := 3, listM := m, sLoNum := 353553, sLoDen := 1000000,
+                  sHiNum := 353554, sHiDen := 1000000 }
+  | _ => { s with listM := m }
+
+/-- The `Everyday80` batch schedule at rate `2^-r`: `everyday80Batch` at `r = 4`, `m = 3` with 132
+queries at `r = 3`, `m = 4` with 203 at `r = 2`. -/
+def batchAt80 (p logDeg r : Nat) : CircleBaseFoldSchedule :=
+  match r with
+  | 3 => { atRate (everyday80Batch p logDeg "") 3 3 with queries := 132 }
+  | 2 => { atRate (everyday80Batch p logDeg "") 2 4 with queries := 203 }
+  | _ => everyday80Batch p logDeg ""
+
+/-- The `Standard128` batch schedule at rate `2^-r`: `standard128Batch` at `r = 4`, `m = 16` with 175
+queries at `r = 3` and 266 at `r = 2`. -/
+def batchAt128 (p logDeg r : Nat) : CircleBaseFoldSchedule :=
+  match r with
+  | 3 => { atRate (standard128Batch p logDeg "") 3 16 with queries := 175 }
+  | 2 => { atRate (standard128Batch p logDeg "") 2 16 with queries := 266 }
+  | _ => standard128Batch p logDeg ""
+
+set_option exponentiation.threshold 4096 in
+/-- The rate-`1/8` and rate-`1/4` batch schedules hold over each of the four primes at every size
+from the first whose pads fit to 22: `log_deg` 12 at `Everyday80` (both rates) and at
+`Standard128` `1/8`, 13 at `Standard128` `1/4`. -/
+theorem rate_schedules_checked_every_size :
+    (List.range 11).all (fun i => [p25519, pSecp256k1, pBls381, Dsig.Emit.P256.p256P].all fun p =>
+      (batchAt80 p (12 + i) 3).check && (batchAt80 p (12 + i) 2).check &&
+        (batchAt128 p (12 + i) 3).check) = true ∧
+    (List.range 10).all (fun i => [p25519, pSecp256k1, pBls381, Dsig.Emit.P256.p256P].all fun p =>
+      (batchAt128 p (13 + i) 2).check) = true := by
+  decide +kernel
+
+set_option exponentiation.threshold 4096 in
+/-- Below those sizes the pads do not fit. -/
+theorem rate_schedules_smallest_size :
+    (batchAt80 pBls381 11 3).check = false ∧ (batchAt80 pBls381 11 2).check = false ∧
+    (batchAt128 pBls381 11 3).check = false ∧
+    (batchAt128 pBls381 12 2).check = false := by
+  decide +kernel
+
+set_option exponentiation.threshold 4096 in
+/-- The rate query counts are the least the targets admit: one query fewer fails. -/
+theorem rate_queries_tight :
+    ({ batchAt80 pBls381 22 3 with queries := 131 } : CircleBaseFoldSchedule).check = false ∧
+    ({ batchAt80 pBls381 22 2 with queries := 202 } : CircleBaseFoldSchedule).check = false ∧
+    ({ batchAt128 pBls381 22 3 with queries := 174 } : CircleBaseFoldSchedule).check = false ∧
+    ({ batchAt128 pBls381 22 2 with queries := 265 } : CircleBaseFoldSchedule).check = false := by
+  decide +kernel
+
+/-- BLS12-381 batches at `log_deg = 22` and every rate, pinned with the others below. -/
+def rateSchedules : List CircleBaseFoldSchedule :=
+  [2, 3, 4].flatMap fun r =>
+    [{ batchAt80 pBls381 22 r with name := s!"ecfft-bls381-batch-everyday80-rate{r}" },
+     { batchAt128 pBls381 22 r with name := s!"ecfft-bls381-batch-standard128-rate{r}" }]
+
 /-! ### Pinned descriptors (checked byte-for-byte by Rust `tests/lean_concrete_security.rs`) -/
 
 /--
@@ -176,5 +249,16 @@ circle-p256 name=circle-p256-batch-standard128 profile=1 log_deg=13 log_inv_rate
 -/
 #guard_msgs in
 #eval IO.println (String.intercalate "\n" (batchSchedules.map CircleBaseFoldSchedule.descriptor))
+
+/--
+info: circle-p256 name=ecfft-bls381-batch-everyday80-rate2 profile=0 log_deg=22 log_inv_rate=2 fold0=4 queries=203 grind=20 digest_bytes=32 salt_bytes=16 ext_deg=1 list_m=4 qrom_log_t=40 target_bits=80 fold_step=3 final_log=3 later_rounds=5
+circle-p256 name=ecfft-bls381-batch-standard128-rate2 profile=1 log_deg=22 log_inv_rate=2 fold0=4 queries=266 grind=22 digest_bytes=50 salt_bytes=32 ext_deg=2 list_m=16 qrom_log_t=64 target_bits=128 fold_step=3 final_log=3 later_rounds=5
+circle-p256 name=ecfft-bls381-batch-everyday80-rate3 profile=0 log_deg=22 log_inv_rate=3 fold0=4 queries=132 grind=20 digest_bytes=32 salt_bytes=16 ext_deg=1 list_m=3 qrom_log_t=40 target_bits=80 fold_step=3 final_log=3 later_rounds=5
+circle-p256 name=ecfft-bls381-batch-standard128-rate3 profile=1 log_deg=22 log_inv_rate=3 fold0=4 queries=175 grind=22 digest_bytes=50 salt_bytes=32 ext_deg=2 list_m=16 qrom_log_t=64 target_bits=128 fold_step=3 final_log=3 later_rounds=5
+circle-p256 name=ecfft-bls381-batch-everyday80-rate4 profile=0 log_deg=22 log_inv_rate=4 fold0=4 queries=101 grind=20 digest_bytes=32 salt_bytes=16 ext_deg=1 list_m=2 qrom_log_t=40 target_bits=80 fold_step=3 final_log=3 later_rounds=5
+circle-p256 name=ecfft-bls381-batch-standard128-rate4 profile=1 log_deg=22 log_inv_rate=4 fold0=4 queries=130 grind=22 digest_bytes=50 salt_bytes=32 ext_deg=2 list_m=16 qrom_log_t=64 target_bits=128 fold_step=3 final_log=3 later_rounds=5
+-/
+#guard_msgs in
+#eval IO.println (String.intercalate "\n" (rateSchedules.map CircleBaseFoldSchedule.descriptor))
 
 end Dsig.Crypto.EcfftSchedules
