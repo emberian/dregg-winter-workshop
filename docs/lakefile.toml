@@ -1,6 +1,7 @@
 name = "workshopProofs"
 version = "0.1.0"
-defaultTargets = ["Noon", "Coordination", "Permissions", "WorkshopNotes", "Retention", "MarketSessions"]
+defaultTargets = ["Noon", "Coordination", "Permissions", "WorkshopNotes", "Retention", "MarketSessions",
+  "AuctionLocks"]
 
 [[lean_lib]]
 name = "MarketSessions"
@@ -40,6 +41,12 @@ roots = [
 name = "Permissions"
 srcDir = "papers/unresolved/artifacts/protocol"
 roots = ["PermissionCircuit"]
+
+# The worked settlement in the auction-locks paper.
+[[lean_lib]]
+name = "AuctionLocks"
+srcDir = "papers/auction-locks"
+roots = ["Example"]
 
 # These four modules are independent of the EVM compiler and its Git package.
 [[lean_lib]]
