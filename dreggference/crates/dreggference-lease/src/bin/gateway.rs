@@ -73,6 +73,7 @@ fn proxy(agent: &ureq::Agent, req: &Request, host: &str, timeout: Duration) -> R
         .request(&req.method, &format!("{host}{}", req.target))
         .set("Content-Type", &req.content_type)
         .set("Accept", http::JSON)
+        .set("Accept-Encoding", "identity")
         .timeout(timeout);
     let result = if req.body.is_empty() {
         request.call()
@@ -83,6 +84,15 @@ fn proxy(agent: &ureq::Agent, req: &Request, host: &str, timeout: Duration) -> R
         Ok(reply) | Err(ureq::Error::Status(_, reply)) => reply,
         Err(_) => return Response::bytes(502, br#"{"error":"upstream_unreachable"}"#.to_vec()),
     };
+    // We stream exactly the declared byte count and do not propagate an
+    // upstream encoding. Refuse a representation we cannot faithfully relay.
+    if reply
+        .all("Content-Encoding")
+        .iter()
+        .any(|e| !e.eq_ignore_ascii_case("identity"))
+    {
+        return Response::bytes(502, br#"{"error":"unexpected_encoding"}"#.to_vec());
+    }
     let length = match (
         reply.header("Transfer-Encoding"),
         reply.all("Content-Length").as_slice(),
@@ -449,8 +459,24 @@ mod tests {
             let (headers, sent) = server.join().unwrap();
             assert!(headers.starts_with("POST /v1/submit?a=1 HTTP"));
             assert!(headers.contains("Content-Type: text/plain"));
+            assert!(headers.contains("Accept-Encoding: identity"));
             assert_eq!(sent, b"{}");
         }
+    }
+
+    #[test]
+    fn refuses_unnegotiated_encoding() {
+        let (url, server) = once(
+            b"HTTP/1.1 200 OK\r\nContent-Encoding: br\r\nContent-Length: 2\r\n\r\nxx".to_vec(),
+        );
+        let mut req = &b"GET /v1/status HTTP/1.1\r\n\r\n"[..];
+        let mut out = Vec::new();
+        http::exchange(&mut req, &mut out, allow, &|r| {
+            proxy(&agent(), r, &url, Duration::from_secs(5))
+        })
+        .unwrap();
+        assert!(out.starts_with(b"HTTP/1.1 502 "));
+        server.join().unwrap();
     }
 
     #[test]

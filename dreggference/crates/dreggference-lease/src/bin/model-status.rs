@@ -42,7 +42,7 @@ impl From<Metadata> for Identity {
 struct Model {
     path: PathBuf,
     expected: String,
-    cached: Cell<Option<Identity>>,
+    cached: Cell<Option<(Identity, bool)>>,
 }
 
 impl Model {
@@ -52,8 +52,8 @@ impl Model {
             return Ok(false);
         }
         let key = Identity::from(meta);
-        if self.cached.get() == Some(key) {
-            return Ok(true);
+        if let Some((_, verdict)) = self.cached.get().filter(|(seen, _)| *seen == key) {
+            return Ok(verdict);
         }
         self.cached.set(None);
         let mut gguf = File::open(&self.path)?;
@@ -62,14 +62,14 @@ impl Model {
         }
         let mut hash = Sha256::new();
         io::copy(&mut gguf, &mut hash)?;
-        if hex::encode(hash.finalize()) != self.expected
-            || Identity::from(gguf.metadata()?) != key
+        if Identity::from(gguf.metadata()?) != key
             || Identity::from(fs::metadata(&self.path)?) != key
         {
             return Ok(false);
         }
-        self.cached.set(Some(key));
-        Ok(true)
+        let verdict = hex::encode(hash.finalize()) == self.expected;
+        self.cached.set(Some((key, verdict)));
+        Ok(verdict)
     }
 
     fn status(&self, session: &Path) -> Value {
@@ -163,6 +163,8 @@ mod tests {
         fs::write(&new, b"oops").unwrap();
         fs::rename(new, &model.path).unwrap();
         assert_eq!(model.status(&session)["ready"], false);
+        assert!(matches!(model.cached.get(), Some((_, false))));
+        assert!(!model.present().unwrap());
         fs::write(&model.path, b"gguf").unwrap();
         report["updated_unix_s"] = json!(0);
         fs::write(&session, report.to_string()).unwrap();
