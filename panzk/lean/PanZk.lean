@@ -152,6 +152,7 @@ import PanZk.Layerless.ChainBlock
 import PanZk.Layerless.ChainWords
 import PanZk.Layerless.ChainProg
 import PanZk.Layerless.ChainClass
+import PanZk.Layerless.ChainMath
 import PanZk.Bushel.Authmesh
 import PanZk.Bushel.DelegatedOracle
 import PanZk.Bushel.CapGraph
