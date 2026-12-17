@@ -5911,10 +5911,10 @@ impl SemVmProgram {
         }
         let cop_slots: usize = shapes.iter().flatten().flatten().map(|d| d + 1).sum();
         let SemOpeningPlan { plan: uplan, reserved, wire, .. } = SemZkSchedule::standard(profile, false).opening_plan(layout, cop_slots)?;
-        if wire != FiberWire::Full {
-            // The recorder replays full fibers: a recursive child is a table past the
-            // small-table rows.
-            return Err(SemVmError::Opening("a small-table opening is not recorded for a parent".into()));
+        if wire != FiberWire::Full && inline.is_some() {
+            // A book that consumes the opening reads full fibers: a child it verifies is a
+            // table past the small-table rows.
+            return Err(SemVmError::Opening("a small-table opening has no in-book verifier".into()));
         }
         let num_masks = cop_slots + 2 * uplan.params.bit_vars;
         let stmt_bytes = self.statement_bytes(stmt, shape);
@@ -6080,8 +6080,8 @@ impl SemVmProgram {
         // suffix immediately on this transcript without copying the proof.
         let observe_pcs_tape = observer.is_some();
         let check_opening = || {
-            let run = || uplan.verify_bound(&bound, &opening.commitment, &[(rho, batch_final_val)],
-                word_claim.as_ref(), &opening.pcs, &mut t);
+            let run = || uplan.verify_bound_encoded(&bound, &opening.commitment, &[(rho, batch_final_val)],
+                word_claim.as_ref(), &opening.pcs, wire, &mut t);
             let checked = if observe_pcs_tape { run() }
                 else { dsig_field::duplex::without_duplex_tap(run) };
             checked.map_err(|e| SemVmError::Opening(format!("child PCS: {e:?}")))
