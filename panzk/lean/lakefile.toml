@@ -44,6 +44,12 @@ root = "PasskeyEmit"
 name = "panzk-passkey-dfa-emit"
 root = "PasskeyDfaEmit"
 
+# The Solana lattice-term circuit and its test vector from a captured Agave bank
+# (panzk-zkvm/tests/solana_lattice_term.rs): `lake exe panzk-solana-emit OUT_DIR CHANGES_JSON`.
+[[lean_exe]]
+name = "panzk-solana-emit"
+root = "SolanaEmit"
+
 [[require]]
 name = "dsig"
 path = "../../dsig-v2/lean"
@@ -91,9 +97,3 @@ roots = ["SharedCert", "SpineBench", "SpineCut", "SpineReuse"]
 name = "spine-bench"
 srcDir = "tests"
 root = "SpineBench"
-# The Solana lattice-term circuit and its test vector from a captured Agave bank
-# (panzk-zkvm/tests/solana_lattice_term.rs): `lake exe panzk-solana-emit OUT_DIR CHANGES_JSON`.
-[[lean_exe]]
-name = "panzk-solana-emit"
-root = "SolanaEmit"
-
