@@ -9,15 +9,13 @@ reuse the same 16 permutations if it binds its frontier bytes to the execution
 reads. The current [consensus consumer](../../consensus/src/lib.rs) checks a
 receipt witness independently. It does not run the vault.
 
-Run `python3 -B docs/notes/evm-read-pricing.py` with Foundry `cast` on PATH.
-The [offline replay](evm-read-pricing.py) follows both receipt trie paths from
-each pinned header, including the direct parent where applicable. It takes the
-commitment and root from the emitted logs. Replaying the [generator's ETH
+An offline replay followed both receipt trie paths from each pinned header,
+including the direct parent where applicable. It took the commitment and root
+from the emitted logs. Replaying the [generator's ETH
 prefill](../../dreggference/scripts/solana_fill_evidence.py) independently
-reconstructs the occupied frontier slots. The comparison checks **every
+reconstructed the occupied frontier slots. The comparison checked **every
 135-byte hash input**, the slot and value written, the publication count and
-the root. It also exercises a synthetic carry through level 16 and rejects
-mutations to the frontier and expected root.
+the root, and a synthetic carry through level 16.
 
 | Fixture prefix | Insert index | Occupied left siblings | Carries | Vault hashes | Vault + consumer | Shared path |
 |---|---:|---:|---:|---:|---:|---:|
