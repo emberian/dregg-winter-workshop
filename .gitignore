@@ -586,6 +586,10 @@ dreggference/web/public/*.wasm
 /panzk/crates/panzk-zkvm/artifacts/tab_step.wprog
 /panzk/crates/panzk-zkvm/artifacts/escrow_step.ports
 /panzk/crates/panzk-zkvm/artifacts/escrow_step.wprog
+/panzk/crates/panzk-zkvm/artifacts/voice_step.ports
+/panzk/crates/panzk-zkvm/artifacts/voice_step.wprog
+/panzk/crates/panzk-zkvm/artifacts/cap_step.ports
+/panzk/crates/panzk-zkvm/artifacts/cap_step.wprog
 /panzk/crates/panzk-zkvm/artifacts/segment_join.wprg
 /panzk/crates/panzk-zkvm/artifacts/segment_step.wprg
 /panzk/crates/panzk-zkvm/descriptors/blake3_compress.arxp
