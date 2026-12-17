@@ -228,6 +228,19 @@ def coinsChecked (r : Row) (p : TxPlan) : Bool :=
       qs.contains (d % 17, i) && qBaseOf p.arena qs + d % 17 == p.arena.qW + i) &&
     decide (p.bits < 64) && decide (p.powBits < 64) && p.bits == Dsig.Spine.BinPcsVerify.d0 r - r.folds.headD 0
 
+/-- **What the emitter decides of the opening's proof shape**: one claim's lanes, as many
+sum-check messages as the row's word variables, an inner root per stage but the last, a fold
+round's terms per fold. -/
+def shapeChecked (r : Row) (p : TxPlan) : Bool :=
+  p.offsets.lanes.length == 1 && p.offsets.sumcheck.length == Dsig.Spine.BinPcsVerify.wordVars r &&
+    p.offsets.innerRoots.length == r.folds.length - 1 && p.offsets.terms.length == Dsig.Spine.BinPcsVerify.totalFolds r
+
+/-- **Everything the emitter decides of the opening**: its plan (`planChecked`), its coins
+(`coinsChecked`) and proof shape (`shapeChecked`) on the row, and its regions numbered
+`base, base + 1, ..` in order. -/
+def openingChecked (r : Row) (p : TxPlan) (srcs : List SemSrc) (base : Nat) : Bool :=
+  planChecked p && coinsChecked r p && shapeChecked r p && srcs.zipIdx.all fun (s, i) => s.regionId == base + i
+
 /-- Word offsets in the opening's arena of its start state, its root and its
 claim. -/
 def stateWord (r : Row) : Nat := 2 * spCell (openingPlan r).arena r.folds.length
