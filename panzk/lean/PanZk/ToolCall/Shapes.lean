@@ -146,20 +146,39 @@ def grant : AuthGrant :=
   ⟨7#64, 9#64, .bushel (Capability.hostBushel notesAppend.server), 4#64, 100#64, 50#64, 1000#64, []⟩
 
 def auth : CallAuth :=
-  ⟨9#64, 7#64, grant, notesAppend.digest,
+  ⟨9#64, 7#64, grant, [], notesAppend.digest,
     [(ascii "title", .shown (ascii "groceries")), (ascii "text", .committed (List.replicate 32 1))], 5, 999#64⟩
 
 def refused : CallRecord := ⟨auth, .refused (.missingSlot (ascii "text"))⟩
+
+/-- The grant waiting on verifier 11's caveat 12, and the token verifier 11 issued agent 9 for the
+notes host, good until era 1000. -/
+def caveated : AuthGrant := { grant with caveats := [⟨11#64, 12#64⟩] }
+def token : DischargeToken := ⟨11#64, 12#64, 9#64, .bushel (Capability.hostBushel notesAppend.server), 13#64, 1000#64, none⟩
+def discharged : CallAuth := { auth with grant := caveated, discharges := [token] }
 
 def σ : Nat → Bytes := fun i => if i = 0 then ascii "a\"b" else ascii "line\nnext\u0001"
 
 #guard hex notesAppend.digest == "2814bced0de50fe02cadf836777a951e9e224c8a16cdcb3d3f013e933b6bbb55"
 #guard notesAppend.objectOf.bushelId.toNat == 18392347506161314862
 #guard notesAppend.name.toNat == leNat notesAppend.digest
-#guard hex auth.digest == "b0591e4cb310bedc9016ee761677e73bd66f8ba79c76a3f859a8d37e8e55a7c5"
-#guard hex refused.digest == "3f10dfac551b7fbefab3242474e4add338c0472320cb423883bd2a54b95a78c0"
+#guard hex auth.digest == "75a849f0dffbd3501d3236c7698d6b2738621bad43c010f103f3c4e96a596f43"
+#guard hex refused.digest == "f6ceeb2d84fc97d1d1dbe5737519ebc79dfd0e01491e62a8ea9b2ee1a51e6b03"
 #guard hex (Run.context (List.replicate 32 3) 2 (List.replicate 32 4) auth.digest) ==
-  "c32959e72f70f8708a4d0d93953ddf75460fbe7bd6162cf5adb2a63ee3e20507"
+  "2d50c6420c152327b600621384835e41c54cb06d7ea832b4d9f4c90fac3e872d"
+-- A discharged caveat: the token's bytes (`DischargeToken::bytes`), the authorization's digest, and
+-- the third-party clause without the token, with it twice, expired, or issued to another agent.
+#guard hex (dischargeBytes token) ==
+  "0b000000000000000c0000000000000009000000000000000d00000000000000e803000000000000012e6c492a9cbe3eff" ++
+  "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+#guard hex discharged.digest == "03db0c1832ee9b5bc80dbfd26d7959bb3d10c658637928c815fe78037af45077"
+#guard (callClause notesAppend discharged).isNone
+#guard (callClause notesAppend { discharged with discharges := [] }).map Clause.code == some 5
+#guard (callClause notesAppend { discharged with discharges := [token, token] }).map Clause.code == some 5
+#guard (callClause notesAppend { discharged with discharges := [{ token with expiryEra := 998#64 }] }).map Clause.code ==
+  some 5
+#guard (callClause notesAppend { discharged with discharges := [{ token with subject := 8#64 }] }).map Clause.code ==
+  some 5
 #guard hex (requestBytes notesAppend.method notesAppend.target notesAppend.server notesAppend.headers
     (fun _ => ascii "Bearer sk-test") (render σ notesAppend.body.skel)) ==
   "504f5354202f76312f6e6f74657320485454502f312e310d0a486f73743a206e6f7465732e6578616d706c652e746573740d0a617574686f72697a6174696f6e3a2042656172657220736b2d746573740d0a636f6e74656e742d747970653a206170706c69636174696f6e2f6a736f6e0d0a636f6e6e656374696f6e3a20636c6f73650d0a436f6e74656e742d4c656e6774683a2034320d0a0d0a7b227469746c65223a22615c2262222c2274657874223a226c696e655c6e6e6578745c7530303031227d"

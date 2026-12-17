@@ -40,7 +40,7 @@ use std::net::TcpStream;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
-use dregg_authmesh::{GrantRecord, HostId, PrincipalGenesis, PrincipalPin};
+use dregg_authmesh::{ConsumedDischarges, GrantRecord, HostId, PrincipalGenesis, PrincipalPin, SignedDischarge};
 use dregg_mldsa44::MLDSA44_PK_LEN;
 use dregg_toolcall::{CallRecord, Capability, Episode, Filled, Outcome, ToolPlan, call_clause, check_template, presentation_action, witnessed_context};
 use keygate_broker::toolcall::{Witness, Witnessed};
@@ -174,6 +174,10 @@ pub struct Evidence<'a> {
     pub grant: &'a GrantRecord,
     pub agent_key: &'a [u8; MLDSA44_PK_LEN],
     pub tag: &'a [u8],
+    /// The discharges the agent presented for the grant's third-party caveats, and their
+    /// verifiers' ML-DSA-44 keys.
+    pub discharges: &'a [SignedDischarge],
+    pub verifier_keys: &'a [[u8; MLDSA44_PK_LEN]],
     /// The notary's receipt, for a witnessed record.
     pub receipt: Option<&'a [u8]>,
 }
@@ -210,12 +214,25 @@ pub fn verify_call(e: &Evidence<'_>, p: &Pins<'_>) -> Result<(), Rejected> {
     }
     let bit = e.capability.op().ok_or_else(|| Rejected::Clause("the capability has no method bit".into()))?;
     let action = presentation_action(&a.capability, &a.args, &run, index, &prev);
+    let verifier_keys: Vec<&[u8; MLDSA44_PK_LEN]> = e.verifier_keys.iter().collect();
     let ctx = e
         .grant
-        .authorize_ops(p.host, p.owner, e.agent_key, e.capability.object(), 1 << bit, action, e.tag, a.era)
+        .authorize_ops_discharged(
+            p.host,
+            p.owner,
+            e.agent_key,
+            e.capability.object(),
+            1 << bit,
+            action,
+            e.tag,
+            a.era,
+            e.discharges,
+            &verifier_keys,
+            &ConsumedDischarges::default(),
+        )
         .map_err(|r| Rejected::Presentation(format!("{r:?}")))?;
-    if *ctx.grant() != a.grant || ctx.grant().root != a.root {
-        return Err(Rejected::Presentation("the verified grant is not the record's".into()));
+    if *ctx.grant() != a.grant || ctx.grant().root != a.root || ctx.discharges() != a.discharges.as_slice() {
+        return Err(Rejected::Presentation("the verified grant or discharges are not the record's".into()));
     }
     call_clause(e.capability, a).map_err(|c| Rejected::Clause(c.to_string()))?;
     let receipt = e.receipt.ok_or_else(|| Rejected::Receipt("a witnessed record comes with its receipt".into()))?;

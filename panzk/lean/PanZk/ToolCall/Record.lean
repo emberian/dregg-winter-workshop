@@ -21,8 +21,9 @@ record establishes.
   (`methodBit`, keygate's order). Scope, operations, budget slice and expiry of a tool grant are
   Authmesh's own.
 * `CallAuth` is what authorizes one call: the agent, the root it acts for, the presented grant's
-  public statement, the capability's digest, the arguments as the verifier sees them, the meter
-  before the call and the era. `CallAuth.digest` (32 bytes) is the `auth` input of the witnessed
+  public statement, the discharge tokens it presents for the grant's third-party caveats, the
+  capability's digest, the arguments as the verifier sees them, the meter before the call and the
+  era. `CallAuth.digest` (32 bytes) is the `auth` input of the witnessed
   call's context (`PanZk.WitnessedCall.Run`), so the notary's signed statement commits to the
   authorization before the session's keys exist.
 * `CallRecord` is a `CallAuth` and its outcome: a witnessed call (the `CallInstance` a
@@ -33,8 +34,9 @@ record establishes.
   calls included, as the four words of `CallRecord.digest` an entry of its cell publishes.
 
 Bytes are `PanZk.WitnessedCall.Bytes` (`List Nat`), digests Keccak-256 (`keccak256Sponge` of
-pqtlsn's specification) under a domain label. The encodings of `AuthGrant` and of a scope are
-`dregg-authmesh`'s (`AuthGrant::bytes`, `GrantScope::bytes`). -/
+pqtlsn's specification) under a domain label. The encodings of `AuthGrant`, of a scope and of a
+discharge token are `dregg-authmesh`'s (`AuthGrant::bytes`, `GrantScope::bytes`,
+`DischargeToken::bytes`). -/
 
 namespace PanZk.ToolCall
 
@@ -74,6 +76,15 @@ def grantBytes (g : AuthGrant) : Bytes :=
   le8 g.root.toNat ++ le8 g.holder.toNat ++ le8 g.opsMask.toNat ++ le8 g.offset.toNat ++
     le8 g.cap.toNat ++ le8 g.expiryEra.toNat ++ scopeBytes g.scope ++ le8 g.caveats.length ++
     g.caveats.flatMap fun c => le8 c.verifier.toNat ++ le8 c.caveatId.toNat
+
+/-- `DischargeToken::bytes`: verifier, caveat, subject, nonce and expiry, the target scope, then
+`1` and the 50 bytes of the call binding, or `0`. -/
+def dischargeBytes (d : DischargeToken) : Bytes :=
+  le8 d.verifier.toNat ++ le8 d.caveatId.toNat ++ le8 d.subject.toNat ++ le8 d.dischargeNonce.toNat ++
+    le8 d.expiryEra.toNat ++ scopeBytes d.targetScope ++
+    match d.callBind with
+    | some b => [1] ++ leBytes 50 b.toNat
+    | none => [0]
 
 /-- A hole view as bytes: `0` and the shown value, `1` hidden, `2` and the commitment. -/
 def viewBytes : HoleView → Bytes
@@ -190,6 +201,9 @@ structure CallAuth where
   root : PrincipalId
   /-- The public statement of the presented grant. -/
   grant : AuthGrant
+  /-- The discharge tokens presented for the grant's third-party caveats. Their issuers' tags are
+  checked natively (Authmesh's verifier); the broker consumes each one-shot key once. -/
+  discharges : List DischargeToken
   /-- `Capability.digest` of the capability called. -/
   capability : Bytes
   /-- The caller's slot fills, as the verifier sees them, in the order the caller gave them. -/
@@ -202,7 +216,8 @@ structure CallAuth where
 namespace CallAuth
 
 def bytes (a : CallAuth) : Bytes :=
-  le8 a.agent.toNat ++ le8 a.root.toNat ++ framed (grantBytes a.grant) ++ framed a.capability ++
+  le8 a.agent.toNat ++ le8 a.root.toNat ++ framed (grantBytes a.grant) ++
+    le8 a.discharges.length ++ a.discharges.flatMap (fun d => framed (dischargeBytes d)) ++ framed a.capability ++
     le8 a.args.length ++ a.args.flatMap (fun (n, v) => framed n ++ viewBytes v) ++
     le8 a.spent.toNat ++ le8 a.era.toNat
 

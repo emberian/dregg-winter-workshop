@@ -15,7 +15,9 @@ and certified (`PanZk.WitnessedCall`).
    narrowing (`chainValid`, `chainLast`), and it is the agent's.
 2. **Coverage.** At the call's era the grant was live, its scope covered the capability (its host
    and call shape), it permitted the capability's method, the price fitted what was left of its
-   slice after `spent`, and it waited on no third party (`callClause_eq_none_iff`). The meter then
+   slice after `spent`, and every third-party caveat of the grant was discharged for the agent on
+   the capability by a presented token, each token live and its one-shot key presented once
+   (`callClause_eq_none_iff`, `dischargesOk_iff`). The meter then
    advances by the price (`established_debit`).
 3. **The arguments.** The caller filled exactly the capability's slots, each once.
 4. **The request and the response.** The witnessed-call relation holds of the capability's
@@ -83,9 +85,31 @@ def argsClause (cap : Capability) (args : List (Bytes × HoleView)) : Option Cla
       | some s => some (.missingSlot s.1)
       | none => none
 
+/-- **The third-party clause.** Every caveat of the grant is discharged for the agent on `t` by a
+presented token (`AuthGrant.discharged`, with no call digest: a token bound to one Authmesh call
+answers no tool call), every presented token is live at the call's era, and no two presented tokens
+share a one-shot key (`dischargesFresh` from none consumed). That the tokens were issued by their
+verifiers is the Authmesh verifier's native check of their tags; that no earlier call consumed a
+key is the broker's, which keeps the consumed keys as it keeps the meter. -/
+def dischargesOk (a : CallAuth) (t : Target) : Bool :=
+  a.grant.discharged a.agent t a.discharges &&
+    a.discharges.all (fun d => decide (a.era.toNat ≤ d.expiryEra.toNat)) && dischargesFresh [] a.discharges
+
+theorem dischargesOk_iff (a : CallAuth) (t : Target) :
+    dischargesOk a t = true ↔
+      (∀ cav ∈ a.grant.caveats, ∃ d ∈ a.discharges, d.discharges cav a.agent t = true) ∧
+      (∀ d ∈ a.discharges, a.era.toNat ≤ d.expiryEra.toNat) ∧ dischargesFresh [] a.discharges = true := by
+  simp [dischargesOk, AuthGrant.discharged, List.all_eq_true, List.any_eq_true, and_assoc]
+
+/-- A grant without caveats and a call presenting no token pass the third-party clause. -/
+theorem dischargesOk_nil (a : CallAuth) (t : Target) (hc : a.grant.caveats = []) (hd : a.discharges = []) :
+    dischargesOk a t = true := by
+  simp [dischargesOk, AuthGrant.discharged, hc, hd, dischargesFresh]
+
 /-- **The admission of a tool call.** `none` admits the call; otherwise the first clause, in this
 order, that does not hold: the capability is the one the record names; the grant is the caller's
-and the root's; the capability has a method; the spend clauses; no third party; the slot fills. -/
+and the root's; the capability has a method; the spend clauses; the third-party clause
+(`dischargesOk`); the slot fills. -/
 def callClause (cap : Capability) (a : CallAuth) : Option Clause :=
   if a.capability ≠ cap.digest then some .capability
   else if a.grant.holder ≠ a.agent ∨ a.grant.root ≠ a.root then some .presentation
@@ -94,7 +118,7 @@ def callClause (cap : Capability) (a : CallAuth) : Option Clause :=
     | some bit =>
       match spendClause a.grant cap.objectOf a.era bit a.spent cap.price with
       | some c => some c
-      | none => if a.grant.caveats ≠ [] then some .caveat else argsClause cap a.args
+      | none => if dischargesOk a cap.objectOf then argsClause cap a.args else some .caveat
 
 /-! ### What each part decides -/
 
@@ -219,7 +243,7 @@ theorem callClause_eq_none_iff (cap : Capability) (a : CallAuth) :
       ∃ bit, cap.op = some bit ∧
         a.era.toNat ≤ a.grant.expiryEra.toNat ∧ a.grant.scope.covers cap.objectOf = true ∧
         a.grant.permits bit = true ∧ a.spent.toNat + cap.price.toNat ≤ a.grant.cap.toNat ∧
-        a.grant.caveats = [] ∧
+        dischargesOk a cap.objectOf = true ∧
         (∀ x ∈ a.args, cap.slotHole x.1 ≠ none) ∧ (a.args.map Prod.fst).Nodup ∧
         ∀ s ∈ cap.slots, a.args.lookup s.1 ≠ none := by
   unfold callClause
@@ -272,19 +296,18 @@ theorem callClause_eq_none_iff (cap : Capability) (a : CallAuth) :
                 omega
               · rw [if_neg h4]
                 simp only [Bool.not_eq_false] at h2 h3
-                by_cases h5 : a.grant.caveats ≠ []
+                by_cases h5 : dischargesOk a cap.objectOf = true
                 · rw [if_pos h5]
-                  simp only [reduceCtorEq, false_iff]
-                  rintro ⟨_, _, _, b, hb, _, _, _, _, hcav, _⟩
-                  exact h5 hcav
-                · rw [if_neg h5]
-                  have h5' : a.grant.caveats = [] := Classical.not_not.mp h5
                   rw [argsClause_eq_none_iff]
                   constructor
                   · rintro ⟨hs, hn, hm⟩
-                    exact ⟨hc', hh, hr, bit, rfl, by omega, h2, h3, by omega, h5', hs, hn, hm⟩
+                    exact ⟨hc', hh, hr, bit, rfl, by omega, h2, h3, by omega, h5, hs, hn, hm⟩
                   · rintro ⟨_, _, _, b, hb, _, _, _, _, _, hs, hn, hm⟩
                     exact ⟨hs, hn, hm⟩
+                · rw [if_neg h5]
+                  simp only [reduceCtorEq, false_iff]
+                  rintro ⟨_, _, _, b, hb, _, _, _, _, hcav, _⟩
+                  exact h5 hcav
 
 /-! ### A refusal names a clause that is true of the call -/
 
@@ -296,7 +319,7 @@ def Clause.Fails (cap : Capability) (a : CallAuth) : Clause → Prop
   | .scope => a.grant.scope.covers cap.objectOf = false
   | .operation => ∀ bit, cap.op = some bit → a.grant.permits bit = false
   | .budget => a.grant.cap.toNat < a.spent.toNat + cap.price.toNat
-  | .caveat => a.grant.caveats ≠ []
+  | .caveat => dischargesOk a cap.objectOf = false
   | .unknownSlot n => (∃ v, (n, v) ∈ a.args) ∧ cap.slotHole n = none
   | .duplicateSlot n => 2 ≤ (a.args.map Prod.fst).count n
   | .missingSlot n => (∃ i, (n, i) ∈ cap.slots) ∧ a.args.lookup n = none
@@ -352,10 +375,10 @@ theorem callClause_some_fails (cap : Capability) (a : CallAuth) (c : Clause)
               by_cases h4 : a.grant.cap.toNat < a.spent.toNat + cap.price.toNat
               · rw [if_pos h4] at h; cases h; exact h4
               · rw [if_neg h4] at h
-                by_cases h5 : a.grant.caveats ≠ []
-                · rw [if_pos h5] at h; cases h; exact h5
-                · rw [if_neg h5] at h
+                by_cases h5 : dischargesOk a cap.objectOf = true
+                · rw [if_pos h5] at h
                   exact argsClause_fails h
+                · rw [if_neg h5] at h; cases h; show dischargesOk a cap.objectOf = false; simpa using h5
 
 /-! ### Narrowing to a host or a call shape -/
 

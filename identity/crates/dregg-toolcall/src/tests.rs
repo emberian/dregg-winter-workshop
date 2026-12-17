@@ -1,7 +1,7 @@
 //! Known answers computed by the Lean definitions (`PanZk.ToolCall.Shapes.Kat`, whose `#guard`s
 //! pin the same values), and the clauses of `callClause` on one capability.
 
-use dregg_authmesh::{AuthGrant, GrantScope, ThirdPartyCaveat};
+use dregg_authmesh::{AuthGrant, DischargeToken, GrantScope, ThirdPartyCaveat};
 use zeroize::Zeroizing;
 
 use crate::*;
@@ -35,6 +35,7 @@ fn auth(cap: &Capability) -> CallAuth {
             expiry_era: 1000,
             caveats: vec![],
         },
+        discharges: vec![],
         capability: cap.digest(),
         args: vec![(b"title".to_vec(), HoleView::Shown(b"groceries".to_vec())), (b"text".to_vec(), HoleView::Committed(vec![1; 32]))],
         spent: 5,
@@ -62,14 +63,14 @@ fn capability_bytes_digest_and_object_are_leans() {
 fn record_digests_and_context_are_leans() {
     let cap = notes();
     let a = auth(&cap);
-    assert_eq!(hex(&a.digest()), "b0591e4cb310bedc9016ee761677e73bd66f8ba79c76a3f859a8d37e8e55a7c5");
+    assert_eq!(hex(&a.digest()), "75a849f0dffbd3501d3236c7698d6b2738621bad43c010f103f3c4e96a596f43");
     let refused = CallRecord { auth: a.clone(), outcome: Outcome::Refused(Clause::MissingSlot(b"text".to_vec())) };
-    assert_eq!(hex(&refused.digest()), "3f10dfac551b7fbefab3242474e4add338c0472320cb423883bd2a54b95a78c0");
+    assert_eq!(hex(&refused.digest()), "f6ceeb2d84fc97d1d1dbe5737519ebc79dfd0e01491e62a8ea9b2ee1a51e6b03");
     let w = refused.words();
     assert_eq!(w[0].to_le_bytes(), refused.digest()[..8]);
     assert_eq!(
         hex(&witnessed_context(&[3; 32], 2, &[4; 32], &a.digest())),
-        "c32959e72f70f8708a4d0d93953ddf75460fbe7bd6162cf5adb2a63ee3e20507"
+        "2d50c6420c152327b600621384835e41c54cb06d7ea832b4d9f4c90fac3e872d"
     );
 }
 
@@ -126,6 +127,42 @@ fn layout_blocks_are_leans_and_a_receiver_reads_the_lengths_back() {
     more.extend(filled.private.iter().cloned());
     assert_eq!(check_template(&cap, &args, &redacted, &more), Err(TemplateMismatch::Range(0)));
     assert!(check_template(&cap, &args, &redacted, &filled.private[..1]).is_err());
+}
+
+/// `Kat.token`, `Kat.discharged` (`PanZk.ToolCall.Shapes`): a grant waiting on verifier 11's caveat
+/// 12 and the token verifier 11 issued agent 9 for the notes host. The token's bytes and the
+/// authorization's digest are Lean's; the third-party clause admits the call with the token and
+/// refuses it without it, with it twice, expired, or issued to another agent.
+#[test]
+fn a_discharged_caveat_is_leans() {
+    let cap = notes();
+    let token = DischargeToken {
+        verifier: 11,
+        caveat_id: 12,
+        subject: 9,
+        target_scope: GrantScope::Bushel(Capability::host_bushel(&cap.server)),
+        discharge_nonce: 13,
+        call_bind: None,
+        expiry_era: 1000,
+    };
+    assert_eq!(
+        hex(&token.bytes()),
+        "0b000000000000000c0000000000000009000000000000000d00000000000000e803000000000000012e6c492a9cbe3eff000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+    );
+    let mut a = auth(&cap);
+    a.grant.caveats = vec![ThirdPartyCaveat { verifier: 11, caveat_id: 12 }];
+    a.discharges = vec![token];
+    assert_eq!(hex(&a.digest()), "03db0c1832ee9b5bc80dbfd26d7959bb3d10c658637928c815fe78037af45077");
+    assert_eq!(call_clause(&cap, &a), Ok(()));
+    let with = |ds: Vec<DischargeToken>| {
+        let mut b = a.clone();
+        b.discharges = ds;
+        call_clause(&cap, &b)
+    };
+    assert_eq!(with(vec![]), Err(Clause::Caveat));
+    assert_eq!(with(vec![token, token]), Err(Clause::Caveat));
+    assert_eq!(with(vec![DischargeToken { expiry_era: 998, ..token }]), Err(Clause::Caveat));
+    assert_eq!(with(vec![DischargeToken { subject: 8, ..token }]), Err(Clause::Caveat));
 }
 
 #[test]
@@ -206,10 +243,10 @@ fn episode_plan_run_and_calls_are_leans() {
     assert_eq!(
         digests,
         [
-            "1ab5356683d0cfd338c97eccde2924890e54dd0ada56d71d7e562c20bd264694",
-            "3f347ea2f47a11350f50f2ae18dec47fa435644a72b201140e73516f842cc444",
-            "7d74e3c087e2cb69765601c11188aa78f6afbcddf8dd5d200f97fff8dca56b4f",
-            "6826e1707d5b96f57c55569e49b4a77081b0c41cda522daa020a52afc0b6cd4d",
+            "e33cbae78c8d1337a25a18243814b996f11e058cf0b35d13a9f5379943eaebe2",
+            "89720709396c3d65b6bd9bd3bd0f71a2d48266ede0db52d9722f84e5c517ddc2",
+            "41b619e6f1655ef366bd34c2ce0e13f8e5106b87c1cbb2e1a80c1ee2e1267d01",
+            "fe870b86352f23d9b438e2775de76fbcbe47bd76bf0d08813304942d4346f878",
         ]
     );
 }
