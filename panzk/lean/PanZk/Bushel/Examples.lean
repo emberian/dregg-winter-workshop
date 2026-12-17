@@ -253,11 +253,10 @@ theorem revCert : OpCert revSrc revBody where
         bushel_clock
       | n + 4, h => exact absurd h (by omega)
 
-/-- The emitted `WPRG` bytes decode to the compiled circuit. -/
-theorem rev_fits : (opCircuit revSrc revBody).FitsU32 := by
-  refine ⟨by decide +kernel, by decide +kernel, by decide +kernel, by decide +kernel,
-    by decide +kernel, by decide +kernel, by decide +kernel, ?_⟩
-  decide +kernel
+/-- The emitted `WPRG` bytes decode to the compiled circuit: its counters are bounded by one
+number read off the region's syntax (`compileWordRegion_fitsU32_of_cost`). -/
+theorem rev_fits : (opCircuit revSrc revBody).FitsU32 :=
+  compileWordRegion_fitsU32_of_cost _ revCert.wordIsWord (by decide +kernel)
 
 /-! ## 2. `TabEscrowBushel` -/
 

@@ -6,7 +6,7 @@
 //!    - `conservation_k4.wprog` (`PanZk.Layerless.WprgEmit.conservationKernelWprg`, `28,246 B`);
 //!    - `permuted_conservation_k4.slbc` (`PanZk.Layerless.PermutedConservation.permutedConservationSlbc`,
 //!      `32,339 B`, unsorted 8-leg `SelfShout` bijection + strict-run 128-bit conservation);
-//!    - `tab_escrow.wprog` (`PanZk.Bushel.Examples.tabWprg`, `95,092 B`) via [`BushelHost`] and
+//!    - `tab_escrow.wprog` (`PanZk.Bushel.Examples.tabWprg`, `39,784 B`) via [`BushelHost`] and
 //!      [`TabCircuit::default_pinned`].
 //! 2. **ERA-pinned burned `fake_exp` scalar bucket fee & exact signed `fee_excess` telescoping**
 //!    matching `PanZk/Layerless/SpineTransition.lean §4`.
@@ -84,7 +84,7 @@ pub const CONSERVATION_K4_WPROG_BYTES: &[u8] =
 
 /// Pinned SHA-256 hex digest of [`CONSERVATION_K4_WPROG_BYTES`].
 pub const CONSERVATION_K4_WPROG_SHA256: &str =
-    "295bc340fe68b922b39a4df79a48f4fe00994728b1ec18f1e5881ee74c6d2d73";
+    "d80cb7cbe89e8875738aeab4cf136c5ea129495c235aab2e92f070d1ef650fef";
 
 /// Exact Lean-emitted `SLBC` v1 bytes for `PanZk.Layerless.PermutedConservation.permutedConservationSlbc`.
 pub const PERMUTED_CONSERVATION_K4_SLBC_BYTES: &[u8] =

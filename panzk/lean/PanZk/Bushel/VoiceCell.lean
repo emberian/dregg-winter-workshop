@@ -203,4 +203,13 @@ theorem digest_said {u v : Log} (eq : u.digest L H G = v.digest L H G) :
 
 #assert_std_axioms said_step latch_step run_latch said_once receipt_latch digest_said
 
+
+/-- The counters of the class's circuit fit 32 bits: one number read off its entry statement. -/
+theorem circuit_cost : progWordCost cls.K.sg cls.padded < 2 ^ 32 := by decide +kernel
+
+/-- The class's circuit fits the `WPRG` format, so its emitted bytes decode to it. -/
+theorem circuit_fits : cls.circuit.FitsU32 := cls.circuit_fits circuit_cost
+
+#assert_std_axioms circuit_fits
+
 end PanZk.Bushel.Voice

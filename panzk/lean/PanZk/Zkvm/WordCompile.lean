@@ -17,8 +17,8 @@ into a 64-bit word constraint system over 64-bit word `AND` rows and
 Every bitwise operation (`and`, `or`, `xor`), constant shift (`shl`, `lsr`, `asr`), and 64-bit
 wrapping addition/subtraction (`add`, `sub`) lowers to **1** `WordAndRow` (zero bit-blasting);
 unsigned comparisons and equality (`ltu`, `notLower`, `eq`, `ne`) lower to **2** `WordAndRow`s
-using a single full-word borrow/OR-prefix scan; `gamma` lowers to `1 + m` `WordAndRow`s via
-`sar 63` mask expansion; and 64-bit multiplication (`mul`) lowers to **1** `IntMul64Row`.
+using a single full-word borrow/OR-prefix scan; `gamma` lowers to `1` `WordAndRow` plus one
+per port whose branches leave different words, via `sar 63` mask expansion; and 64-bit multiplication (`mul`) lowers to **1** `IntMul64Row`.
 
 Main verified theorems:
 * `word_region_eval`: soundness of `compileWordRegion r` for every `r.IsWord`.
@@ -1213,10 +1213,15 @@ def emitPrim (op : BOp) (x y : Nat) (st : WBuild) : Nat × WBuild :=
     (out, emitAnd row2 (emitAnd row1 st1))
   | .div | .rem => emitConst 0#64 st
 
-/-- Emit `m` mux rows selecting `outT[j]` vs `outE[j]` using `sar(63, scanWord)`. -/
+/-- Emit a mux row selecting `outT[j]` vs `outE[j]` using `sar(63, scanWord)` for each pair whose
+two words differ; a pair of one word is that word, with no row. -/
 def emitMuxList (scanWord : Nat) : List (Nat × Nat) → WBuild → List Nat × WBuild
   | [], st => ([], st)
   | (tW, eW) :: rest, st =>
+    if tW = eW then
+      let (outs, st1) := emitMuxList scanWord rest st
+      (tW :: outs, st1)
+    else
     let out := st.nextWord
     let st1 := { st with nextWord := out + 1 }
     let row : WordAndRow :=
@@ -1227,7 +1232,9 @@ def emitMuxList (scanWord : Nat) : List (Nat × Nat) → WBuild → List Nat × 
     (out :: outs, st2)
 
 /-- Emit a `gamma` branch multiplexer on condition word `cond` and branch output arrays
-`outT`, `outE` of size `m`: 1 OR-scan row + `m` mux rows. -/
+`outT`, `outE` of size `m`: 1 OR-scan row + one mux row for each port whose two branches leave
+different words. A port both branches leave as the same word (one neither branch assigns) is
+that word. -/
 def emitGamma (m : Nat) (cond : Nat) (outT outE : Array Nat) (st : WBuild) : Array Nat × WBuild :=
   let scan := st.nextWord
   let st1 := { st with nextWord := scan + 1 }
@@ -1290,16 +1297,15 @@ def emitCopyOutputs (outs : Array Nat) : List Nat → WBuild → WBuild
     let row := WordAndRow.eqLin (WordLin.word dst) (WordLin.word (outs.getD j 0))
     emitCopyOutputs outs js (emitAnd row st1)
 
-/-- Compile any `Region a b` directly into a 64-bit `WordCircuit`. -/
+/-- Compile any `Region a b` directly into a 64-bit `WordCircuit`. The fields read the lowering
+through projections, so the circuit is a structure before anything is lowered: a proof that
+compares two descriptions of one circuit's field never makes the kernel lower the region. -/
 def compileWordRegion {a b : Nat} (r : Region a b) : WordCircuit :=
-  let initSt : WBuild := ⟨a, [], []⟩
-  let ins : Array Nat := Array.ofFn (fun i : Fin a => i.val)
-  let (outs, st1) := lowerWordRegionAux r ins initSt
-  let outOff := st1.nextWord
-  let st2 := emitCopyOutputs outs (List.range b) st1
+  let low := lowerWordRegionAux r (Array.ofFn (fun i : Fin a => i.val)) ⟨a, [], []⟩
+  let st2 := emitCopyOutputs low.1 (List.range b) low.2
   { numWords := st2.nextWord
     inputWords := a
-    outputOffset := outOff
+    outputOffset := low.2.nextWord
     outputWords := b
     andRows := st2.revAndRows.reverse
     mulRows := st2.revMulRows.reverse }
@@ -1966,6 +1972,24 @@ private theorem emitMuxList_spec (scan : Nat) :
   | (tW, eW) :: rest, st, hscan, hpairs, hb => by
     have ht : tW < st.nextWord := (hpairs (tW, eW) List.mem_cons_self).1
     have he : eW < st.nextWord := (hpairs (tW, eW) List.mem_cons_self).2
+    by_cases hte : tW = eW
+    · subst hte
+      obtain ⟨hstep2, hlen, houts, hb2, heval2, hcomp2⟩ :=
+        emitMuxList_spec scan rest st hscan
+          (fun p hp => hpairs p (List.mem_cons_of_mem _ hp)) hb
+      simp only [emitMuxList, ↓reduceIte]
+      refine ⟨hstep2, by simp [hlen], ?_, hb2, ?_, hcomp2⟩
+      · intro o ho
+        rcases List.mem_cons.mp ho with rfl | ho
+        · exact Nat.lt_of_lt_of_le ht hstep2.le_next
+        · exact houts o ho
+      · intro w hsat j hj
+        cases j with
+        | zero => simp
+        | succ j' =>
+          have := heval2 w hsat j' (by simpa using hj)
+          simpa using this
+    simp only [emitMuxList, hte, ↓reduceIte]
     let out := st.nextWord
     let st1 := emitAnd ⟨WordLin.shift scan (.sar 63),
       (WordLin.word tW).xor (WordLin.word eW),
@@ -2963,6 +2987,255 @@ the counters as the one proposition `CountersFit`: the kernel then compiles the 
 theorem compileWordRegion_fitsU32 {a b : Nat} (r : Region a b) (hr : r.IsWord)
     (h : (compileWordRegion r).CountersFit) : (compileWordRegion r).FitsU32 :=
   (compileWordRegion r).fitsU32_of_counters h (compileWordRegion_bounded r hr)
+
+/-! ### The counters of a compiled region, bounded by its syntax
+
+Every row the lowering emits is built from a fixed handful of words and shifts (`WordLin.xor`
+joins two fixed term lists; no row reads another row's terms), so each construct adds a bounded
+number of words, rows and terms: a primitive at most 13 (`eq`: two words, two rows, nine
+terms), a constant 3, a `gamma` of width `m` at most `7 * (m + 1)` (the scan row and one mux row
+per port), a `theta` its body's weight per copy, and each output copy 4. `Region.wordCost` adds
+these up over the region's syntax; `compileWordRegion_countersFit` bounds every counter of the
+compiled circuit by `a + r.wordCost + 4 * b`, so `CountersFit` follows from one comparison of a
+number read off the region, without compiling it. -/
+
+/-- The terms of a list of `AND` rows. -/
+def andTerms : List WordAndRow → Nat
+  | [] => 0
+  | r :: rs => r.a.terms.length + r.b.terms.length + r.c.terms.length + andTerms rs
+
+/-- The terms of a list of multiplication rows. -/
+def mulTerms : List IntMul64Row → Nat
+  | [] => 0
+  | r :: rs =>
+    r.lhs.terms.length + r.rhs.terms.length + r.lo.terms.length + r.hi.terms.length + mulTerms rs
+
+/-- Words, rows and terms of a builder state; every counter of the circuit it finishes is at
+most this. -/
+def WBuild.weight (st : WBuild) : Nat :=
+  st.nextWord + st.revAndRows.length + st.revMulRows.length + andTerms st.revAndRows +
+    mulTerms st.revMulRows
+
+/-- Weight bound of a region's lowering, read off its syntax. -/
+def _root_.Dsig.Compiler.PanCatenaWeld.Region.wordCost : {a b : Nat} → Region a b → Nat
+  | _, _, .prim _ => 13
+  | _, _, .const _ => 3
+  | _, _, .wire _ => 0
+  | _, _, .seq f g => f.wordCost + g.wordCost
+  | _, _, .par f g => f.wordCost + g.wordCost
+  | _, _, .gamma (m := m) t e => t.wordCost + e.wordCost + 7 * (m + 1)
+  | _, _, .theta n body => n * body.wordCost
+  | _, _, .matVec _ _ _ => 0
+  | _, _, .hadamard _ => 0
+  | _, _, .lut _ => 0
+  | _, _, .optic _ _ => 0
+
+private theorem weight_emitAnd (row : WordAndRow) (st : WBuild) :
+    (emitAnd row st).weight =
+      st.weight + 1 + row.a.terms.length + row.b.terms.length + row.c.terms.length := by
+  simp only [WBuild.weight, emitAnd, List.length_cons, andTerms]
+  omega
+
+private theorem weight_emitMul (row : IntMul64Row) (st : WBuild) :
+    (emitMul row st).weight = st.weight + 1 + row.lhs.terms.length + row.rhs.terms.length +
+      row.lo.terms.length + row.hi.terms.length := by
+  simp only [WBuild.weight, emitMul, List.length_cons, mulTerms]
+  omega
+
+private theorem weight_next (st : WBuild) (k : Nat) :
+    ({ st with nextWord := st.nextWord + k } : WBuild).weight = st.weight + k := by
+  simp only [WBuild.weight]
+  omega
+
+private theorem emitConst_weight (c : BitVec 64) (st : WBuild) :
+    (emitConst c st).2.weight ≤ st.weight + 3 := by
+  simp only [emitConst, weight_emitAnd, weight_next, WordAndRow.eqLin, WordLin.xor,
+    WordLin.zero, WordLin.word, WordLin.const, List.length_nil, List.length_append,
+    List.length_cons]
+  omega
+
+/-- The `.2` weight of an emitted row group, its term lengths computed. -/
+macro "weight_rows" : tactic =>
+  `(tactic| (simp only [weight_emitAnd, weight_emitMul, weight_next, WordAndRow.eqLin, WordLin.xor,
+      WordLin.zero, WordLin.word, WordLin.shift, WordLin.const, List.length_nil, List.length_append,
+      List.length_cons]; omega))
+
+private theorem emitPrim_weight (op : BOp) (x y : Nat) (st : WBuild) :
+    (emitPrim op x y st).2.weight ≤ st.weight + 13 := by
+  cases op with
+  | shl k | lsr k =>
+    simp only [emitPrim]
+    split
+    · exact Nat.le_add_right _ _
+    · split
+      · exact Nat.le_trans (emitConst_weight _ _) (by omega)
+      · weight_rows
+  | asr k =>
+    simp only [emitPrim]
+    split
+    · exact Nat.le_add_right _ _
+    · weight_rows
+  | div | rem => exact Nat.le_trans (emitConst_weight _ _) (by omega)
+  | add | sub | mul | and | or | xor | ltu | notLower | eq | ne =>
+    simp only [emitPrim]
+    weight_rows
+
+private theorem emitMuxList_weight (scan : Nat) :
+    ∀ (pairs : List (Nat × Nat)) (st : WBuild),
+      (emitMuxList scan pairs st).2.weight ≤ st.weight + 7 * pairs.length
+  | [], st => by simp [emitMuxList]
+  | (tW, eW) :: rest, st => by
+    by_cases hte : tW = eW
+    · simp only [emitMuxList, hte, ↓reduceIte, List.length_cons]
+      have := emitMuxList_weight scan rest st
+      omega
+    · simp only [emitMuxList, hte, ↓reduceIte, List.length_cons]
+      refine Nat.le_trans (emitMuxList_weight scan rest _) ?_
+      simp only [weight_emitAnd, weight_next, WordLin.xor, WordLin.word, WordLin.shift,
+        List.length_append, List.length_cons, List.length_nil]
+      omega
+
+private theorem emitGamma_weight (m cond : Nat) (outT outE : Array Nat) (st : WBuild) :
+    (emitGamma m cond outT outE st).2.weight ≤ st.weight + 7 * (m + 1) := by
+  simp only [emitGamma]
+  refine Nat.le_trans (emitMuxList_weight _ _ _) ?_
+  simp only [weight_emitAnd, weight_next, WordLin.xor, WordLin.word, WordLin.shift,
+    List.length_append, List.length_cons, List.length_nil, List.length_map, List.length_range]
+  omega
+
+private theorem lowerThetaAux_weight (step : Array Nat → WBuild → Array Nat × WBuild) (c : Nat)
+    (hstep : ∀ ins st, (step ins st).2.weight ≤ st.weight + c) :
+    ∀ (n : Nat) (ins : Array Nat) (st : WBuild),
+      (lowerThetaAux step n ins st).2.weight ≤ st.weight + n * c
+  | 0, _, _ => by simp [lowerThetaAux]
+  | n + 1, ins, st => by
+    simp only [lowerThetaAux]
+    have h1 := hstep ins st
+    have h2 := lowerThetaAux_weight step c hstep n (step ins st).1 (step ins st).2
+    rw [Nat.succ_mul]
+    omega
+
+/-- **The lowering of a region adds at most `r.wordCost` words, rows and terms**, from any
+inputs and builder state. -/
+theorem lowerWordRegionAux_weight :
+    ∀ {a b : Nat} (r : Region a b) (ins : Array Nat) (st : WBuild),
+      (lowerWordRegionAux r ins st).2.weight ≤ st.weight + r.wordCost
+  | _, _, .prim op, ins, st => by
+    simp only [lowerWordRegionAux, Region.wordCost]
+    exact emitPrim_weight op _ _ st
+  | _, _, .const c, _, st => by
+    simp only [lowerWordRegionAux, Region.wordCost]
+    exact emitConst_weight _ st
+  | _, _, .wire _, _, st => by simp [lowerWordRegionAux, Region.wordCost]
+  | _, _, .seq f g, ins, st => by
+    simp only [lowerWordRegionAux, Region.wordCost]
+    refine Nat.le_trans (lowerWordRegionAux_weight g _ _) ?_
+    refine Nat.le_trans (Nat.add_le_add_right (lowerWordRegionAux_weight f _ _) _) ?_
+    omega
+  | _, _, .par f g, ins, st => by
+    simp only [lowerWordRegionAux, Region.wordCost]
+    refine Nat.le_trans (lowerWordRegionAux_weight g _ _) ?_
+    refine Nat.le_trans (Nat.add_le_add_right (lowerWordRegionAux_weight f _ _) _) ?_
+    omega
+  | _, _, .gamma t e, ins, st => by
+    simp only [lowerWordRegionAux, Region.wordCost]
+    refine Nat.le_trans (emitGamma_weight _ _ _ _ _) ?_
+    refine Nat.le_trans (Nat.add_le_add_right (lowerWordRegionAux_weight e _ _) _) ?_
+    refine Nat.le_trans
+      (Nat.add_le_add_right (Nat.add_le_add_right (lowerWordRegionAux_weight t _ _) _) _) ?_
+    omega
+  | _, _, .theta n body, ins, st => by
+    simp only [lowerWordRegionAux, Region.wordCost]
+    exact lowerThetaAux_weight _ _ (fun ins st => lowerWordRegionAux_weight body ins st) n ins st
+  | _, _, .matVec _ _ _, _, st => by simp [lowerWordRegionAux, Region.wordCost]
+  | _, _, .hadamard _, _, st => by simp [lowerWordRegionAux, Region.wordCost]
+  | _, _, .lut _, _, st => by simp [lowerWordRegionAux, Region.wordCost]
+  | _, _, .optic _ _, _, st => by simp [lowerWordRegionAux, Region.wordCost]
+
+private theorem emitCopyOutputs_weight (outs : Array Nat) :
+    ∀ (js : List Nat) (st : WBuild), (emitCopyOutputs outs js st).weight = st.weight + 4 * js.length
+  | [], st => by simp [emitCopyOutputs]
+  | j :: js, st => by
+    simp only [emitCopyOutputs, List.length_cons]
+    rw [emitCopyOutputs_weight outs js, weight_emitAnd, weight_next]
+    simp only [WordAndRow.eqLin, WordLin.xor, WordLin.zero, WordLin.word, List.length_append,
+      List.length_cons, List.length_nil]
+    omega
+
+private theorem andTerms_append : ∀ (l₁ l₂ : List WordAndRow),
+    andTerms (l₁ ++ l₂) = andTerms l₁ + andTerms l₂
+  | [], _ => by simp [andTerms]
+  | r :: rs, l₂ => by simp only [List.cons_append, andTerms, andTerms_append rs l₂]; omega
+
+private theorem mulTerms_append : ∀ (l₁ l₂ : List IntMul64Row),
+    mulTerms (l₁ ++ l₂) = mulTerms l₁ + mulTerms l₂
+  | [], _ => by simp [mulTerms]
+  | r :: rs, l₂ => by simp only [List.cons_append, mulTerms, mulTerms_append rs l₂]; omega
+
+private theorem andTerms_reverse : ∀ l : List WordAndRow, andTerms l.reverse = andTerms l
+  | [] => rfl
+  | r :: rs => by
+    rw [List.reverse_cons, andTerms_append, andTerms_reverse rs]
+    simp only [andTerms]
+    omega
+
+private theorem mulTerms_reverse : ∀ l : List IntMul64Row, mulTerms l.reverse = mulTerms l
+  | [] => rfl
+  | r :: rs => by
+    rw [List.reverse_cons, mulTerms_append, mulTerms_reverse rs]
+    simp only [mulTerms]
+    omega
+
+private theorem totalTermCount_append : ∀ (l₁ l₂ : List WordLin),
+    totalTermCount (l₁ ++ l₂) = totalTermCount l₁ + totalTermCount l₂
+  | [], _ => by simp [totalTermCount]
+  | x :: xs, l₂ => by
+    simp only [List.cons_append, totalTermCount, totalTermCount_append xs l₂]
+    omega
+
+private theorem totalTermCount_and : ∀ rows : List WordAndRow,
+    totalTermCount (rows.flatMap fun r => [r.a, r.b, r.c]) = andTerms rows
+  | [] => rfl
+  | r :: rs => by
+    rw [List.flatMap_cons, totalTermCount_append, totalTermCount_and rs]
+    simp only [totalTermCount, andTerms]
+    omega
+
+private theorem totalTermCount_mul : ∀ rows : List IntMul64Row,
+    totalTermCount (rows.flatMap fun r => [r.lhs, r.rhs, r.lo, r.hi]) = mulTerms rows
+  | [] => rfl
+  | r :: rs => by
+    rw [List.flatMap_cons, totalTermCount_append, totalTermCount_mul rs]
+    simp only [totalTermCount, mulTerms]
+    omega
+
+/-- **Every counter of a compiled region is at most `a + r.wordCost + 4 * b`**, so the circuit's
+counters fit 32 bits once that number does. -/
+theorem compileWordRegion_countersFit {a b : Nat} (r : Region a b)
+    (h : a + r.wordCost + 4 * b < 2 ^ 32) : (compileWordRegion r).CountersFit := by
+  have h1 := lowerWordRegionAux_weight r (Array.ofFn fun i : Fin a => i.val) ⟨a, [], []⟩
+  have hw0 : (⟨a, [], []⟩ : WBuild).weight = a := by simp [WBuild.weight, andTerms, mulTerms]
+  rw [hw0] at h1
+  simp only [compileWordRegion]
+  generalize lowerWordRegionAux r (Array.ofFn fun i : Fin a => i.val) ⟨a, [], []⟩ = p at h1 ⊢
+  have h2 := emitCopyOutputs_weight p.1 (List.range b) p.2
+  rw [List.length_range] at h2
+  generalize emitCopyOutputs p.1 (List.range b) p.2 = st2 at h2 ⊢
+  generalize p.2 = st1 at h1 h2 ⊢
+  unfold WordCircuit.CountersFit WordCircuit.allLins
+  simp only [List.length_reverse, totalTermCount_append, totalTermCount_and, totalTermCount_mul,
+    andTerms_reverse, mulTerms_reverse]
+  unfold WBuild.weight at h1 h2
+  refine ⟨by omega, by omega, by omega, by omega, by omega, by omega, by omega⟩
+
+/-- **A word region's circuit fits the `WPRG` format once `a + r.wordCost + 4 * b` fits 32
+bits**: one number computed from the region's syntax, without compiling it. -/
+theorem compileWordRegion_fitsU32_of_cost {a b : Nat} (r : Region a b) (hr : r.IsWord)
+    (h : a + r.wordCost + 4 * b < 2 ^ 32) : (compileWordRegion r).FitsU32 :=
+  compileWordRegion_fitsU32 r hr (compileWordRegion_countersFit r h)
+
+#assert_std_axioms compileWordRegion_countersFit
+#assert_std_axioms compileWordRegion_fitsU32_of_cost
 
 /-! ### Exact Binary Roundtrip Proof (`decodeWordCircuitWprg_encode`) -/
 

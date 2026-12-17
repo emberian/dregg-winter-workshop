@@ -662,22 +662,21 @@ theorem conservationWprg_sound_iff (ins : Fin 25 → BitVec 64) :
     apply BitVec.eq_of_toNat_eq
     exact h4
 
-set_option maxRecDepth 100000 in
-/-- All `WPRG` header counts and word indices of the compiled kernel fit in 32 bits. -/
+/-- All `WPRG` header counts and word indices of the compiled kernel fit in 32 bits: the counters
+are bounded by one number read off the region's syntax (`compileWordRegion_fitsU32_of_cost`). -/
 theorem conservationCircuit_fitsU32 : conservationCircuit.FitsU32 :=
-  compileWordRegion_fitsU32 kernelRegion kernelRegion_isWord (by decide +kernel)
+  compileWordRegion_fitsU32_of_cost kernelRegion kernelRegion_isWord (by decide +kernel)
 
 /-- **The shipped bytes decode to exactly the verified circuit (`conservationKernelWprg_decode`).** -/
 theorem conservationKernelWprg_decode :
     decodeWordCircuitWprg conservationKernelWprg = .ok conservationCircuit :=
   decodeWordCircuitWprg_encode _ conservationCircuit_fitsU32
 
-set_option maxRecDepth 100000 in
-/-- Shape of the compiled kernel: 465 words, 440 word `AND` rows, no multiplication rows. -/
-theorem conservationCircuit_shape :
-    conservationCircuit.numWords = 465 ∧ conservationCircuit.inputWords = 25 ∧
-      conservationCircuit.andRows.length = 440 ∧ conservationCircuit.mulRows.length = 0 := by
-  refine ⟨by decide +kernel, by decide +kernel, by decide +kernel, by decide +kernel⟩
+/- Shape of the compiled kernel: 247 words, 222 word `AND` rows, no multiplication rows. A port
+both branches of a `gamma` leave as the same word gets no mux row, so the counts depend on word
+indices, which the kernel evaluates slowly; this is checked by evaluation. -/
+#guard conservationCircuit.numWords == 247 && conservationCircuit.inputWords == 25 &&
+  conservationCircuit.andRows.length == 222 && conservationCircuit.mulRows.length == 0
 
 /-! ## 7. Concrete teeth -/
 

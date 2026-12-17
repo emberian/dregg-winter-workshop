@@ -279,8 +279,8 @@ mod tests {
         let step = tab_step().unwrap();
         let p = step.program();
         let c = p.capacity();
-        assert_eq!((c.words, c.rows, c.state_words, c.public_words), (1_681, 1_641, 8, 11));
-        assert_eq!((c.digest_blocks, c.segment_vars), (2, 17));
+        assert_eq!((c.words, c.rows, c.state_words, c.public_words), (752, 712, 8, 11));
+        assert_eq!((c.digest_blocks, c.segment_vars), (2, 16));
         let state = [77, 1000, 10, 100, 0, 0, 501, 502];
         // tag, operand, caller, actor, first unit and end of the slice, era.
         for args in [
@@ -318,9 +318,9 @@ mod tests {
         let one = tab_step().unwrap();
         let three = tab_steps(3).unwrap();
         let c = three.program().capacity();
-        assert_eq!((c.words, c.rows, c.copies), (1_681, 1_641, 3));
+        assert_eq!((c.words, c.rows, c.copies), (752, 712, 3));
         assert_eq!((c.state_words, c.public_words), (8, 11));
-        assert_eq!((c.digest_blocks, c.segment_vars), (6, 19));
+        assert_eq!((c.digest_blocks, c.segment_vars), (6, 18));
         let state = [77, 1000, 10, 100, 0, 0, 501, 502];
         let calls = [
             [0, 250, 502, 501, 0, 1000, 3],

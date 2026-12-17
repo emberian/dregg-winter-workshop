@@ -238,4 +238,19 @@ theorem receipt_lineage
 
 #assert_std_axioms sound_step sound_join run_lineage exercise_origin receipt_lineage
 
+
+/-- The counters of the class's circuit fit 32 bits: one number read off its entry statement. -/
+theorem circuit_cost : progWordCost cls.K.sg cls.padded < 2 ^ 32 := by decide +kernel
+
+/-- The class's circuit fits the `WPRG` format, so its emitted bytes decode to it. -/
+theorem circuit_fits : cls.circuit.FitsU32 := cls.circuit_fits circuit_cost
+
+/-- The counters of the Join circuit fit 32 bits. -/
+theorem join_cost : progWordCost join.sg join.padded < 2 ^ 32 := by decide +kernel
+
+/-- The Join circuit fits the `WPRG` format. -/
+theorem join_fits : join.circuit.FitsU32 := join.circuit_fits join_cost
+
+#assert_std_axioms circuit_fits join_fits
+
 end PanZk.Bushel.Cap
