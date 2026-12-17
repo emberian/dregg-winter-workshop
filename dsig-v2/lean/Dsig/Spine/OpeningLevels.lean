@@ -283,10 +283,12 @@ every segment, as `OpeningFs.verifierCalls` counts for one. -/
 def rounds (lr : LevelRow) (N : Nat → Nat → Nat) : Nat := (lr.errs N).length
 def verifierCalls (lr : LevelRow) : Nat := 2 ^ 20 * (1 + (lr.segs.map Row.queries).sum)
 
-/-- The per-level Fiat–Shamir bound, `OpeningFs.fsBound`'s form over `errs`. -/
+/-- The per-level Fiat–Shamir bound, `OpeningFs.fsBound`'s form over `errs`, at the digest width
+of the first segment's target. -/
 def levelFsBound (lr : LevelRow) (Q : Nat) (N : Nat → Nat → Nat) : Frac :=
   ⟨Q + rounds lr N, 1, Nat.one_pos⟩ * listMax (lr.errs N) +
-    ⟨4 * (Q + verifierCalls lr) ^ 2, 2 ^ 384, Nat.pow_pos (by decide)⟩
+    ⟨4 * (Q + verifierCalls lr) ^ 2, 2 ^ (8 * (lr.segs.headD noRow).target.digestBytes),
+      Nat.two_pow_pos _⟩
 
 /-- **A one-segment row's per-level bound is the single-rate bound.** -/
 theorem fsBound_single (r : Row) (Q : Nat) (N : Nat → Nat) (hf : r.finalVars ≤ r.shape.wordVars) :
