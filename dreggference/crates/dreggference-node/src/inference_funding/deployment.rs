@@ -1,0 +1,101 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! The Solana deployment a role takes from its network description
+//! (`DREGG_NETWORK`, section `solana`): RPC endpoint, cluster genesis, core
+//! program, verifier, Pool5 pool id and the account holding the frozen
+//! PayWord verification key. The buyer and worker wallet (`inference-tab`)
+//! and the fee sponsor (`payword-settlement sponsor`) both read it here, so a
+//! fresh deployment changes one file and no source.
+use super::FundingPool;
+use crate::{chain::payword::sbf_key_digest, network::Description};
+use dreggference_wire::{pool5::pool5_scope, protocol::NATIVE_SOL_MINT};
+use serde::Deserialize;
+use solana_address::Address;
+
+/// Native SOL in one Pool5 pool, verified under the compiled PayWord key.
+#[derive(Clone)]
+pub struct Deployment {
+    pub rpc: String,
+    pub genesis: Address,
+    pub pool: FundingPool,
+    /// Account holding the frozen D12 PayWord verification key.
+    pub vk: Address,
+}
+
+/// The fields of `solana` this module reads; the section may carry more
+/// (deployed slot, image digests) for other readers.
+#[derive(Deserialize)]
+struct Section {
+    rpc: String,
+    genesis: String,
+    program: String,
+    verifier: String,
+    pool_id: String,
+    payword_vk: String,
+}
+
+fn address(field: &str, text: &str) -> Result<Address, String> {
+    text.parse()
+        .map_err(|_| format!("solana.{field}: not a base58 address"))
+}
+
+impl Deployment {
+    /// The `solana` section of `description`.
+    pub fn from_description(description: &Description) -> Result<Self, String> {
+        let section = description
+            .section("solana")?
+            .ok_or_else(|| format!("{}: no solana section", description.path().display()))?;
+        let s: Section = serde_json::from_value(section)
+            .map_err(|e| format!("{}: solana: {e}", description.path().display()))?;
+        let pool_id = hex::decode(&s.pool_id)
+            .ok()
+            .and_then(|b| <[u8; 32]>::try_from(b).ok())
+            .ok_or("solana.pool_id: expected 32 bytes of hex")?;
+        let program = address("program", &s.program)?;
+        let genesis = address("genesis", &s.genesis)?;
+        Ok(Self {
+            rpc: s.rpc,
+            genesis,
+            pool: FundingPool {
+                scope: pool5_scope(program.as_array(), genesis.as_array(), &pool_id),
+                program,
+                pool_id,
+                asset: NATIVE_SOL_MINT,
+                verifier: address("verifier", &s.verifier)?,
+                payword_vk: sbf_key_digest(),
+            },
+            vk: address("payword_vk", &s.payword_vk)?,
+        })
+    }
+
+    /// The deployment of the description named by `DREGG_NETWORK`.
+    pub fn from_env() -> Result<Self, String> {
+        let description = Description::from_env()?
+            .ok_or_else(|| format!("{} names no network description", crate::network::ENV))?;
+        Self::from_description(&description)
+    }
+}
+
+#[test]
+fn every_committed_description_with_a_solana_section_names_a_deployment() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../web/ops/network");
+    let mut read = 0;
+    for entry in std::fs::read_dir(&dir).unwrap() {
+        let path = entry.unwrap().path();
+        let description = Description::read(&path, Some(std::path::Path::new("/run"))).unwrap();
+        if description.section("solana").unwrap().is_none() {
+            continue;
+        }
+        let deployment = Deployment::from_description(&description)
+            .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        deployment
+            .pool
+            .check_genesis(deployment.genesis.as_array())
+            .unwrap();
+        read += 1;
+    }
+    assert!(
+        read > 0,
+        "no description in {} has a solana section",
+        dir.display()
+    );
+}

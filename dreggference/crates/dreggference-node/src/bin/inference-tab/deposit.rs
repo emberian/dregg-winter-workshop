@@ -75,10 +75,8 @@ pub(super) fn state(pool: &FundingPool, rpc: &mut RpcChainClient) -> Result<Pool
     Ok(state)
 }
 
-pub(super) fn check(pool: &FundingPool, rpc: &mut RpcChainClient) -> Result<()> {
-    if rpc.verify_not_mainnet()? != GENESIS {
-        return Err("wrong Devnet genesis".into());
-    }
+pub(super) fn check(pool: &FundingPool, vk: Address, rpc: &mut RpcChainClient) -> Result<()> {
+    check_cluster(pool, rpc)?;
     state(pool, rpc)?;
     for addr in [pool.program, pool.verifier] {
         if !rpc.get_account_info(&addr)?.is_some_and(|a| a.executable) {
@@ -86,7 +84,7 @@ pub(super) fn check(pool: &FundingPool, rpc: &mut RpcChainClient) -> Result<()> 
         }
     }
     let vk = rpc
-        .get_account_info(&VK.parse()?)?
+        .get_account_info(&vk)?
         .ok_or("missing PayWord registration")?;
     if vk.owner != pool.verifier
         || vk.executable
@@ -131,6 +129,7 @@ fn opening(state: &Pool5State<Vec<u8>>, index: u32, leaf: Word) -> Result<Openin
 pub(super) fn fund(
     dir: &Path,
     pool: &FundingPool,
+    vk: Address,
     rpc: &mut RpcChainClient,
     worker: [u8; 32],
     buyer: &WalletPublicDescriptor,
@@ -143,7 +142,7 @@ pub(super) fn fund(
     if dir.join("seed").try_exists()? || dir.join("grant.json").try_exists()? {
         return Err("reservation already exists, refusing another deposit".into());
     }
-    check(pool, rpc)?;
+    check(pool, vk, rpc)?;
     let raw: Zeroizing<Vec<u8>> = Zeroizing::new(private_json(payer_path)?);
     let payer =
         solana_keypair::Keypair::try_from(raw.as_slice()).map_err(|_| "invalid local fee payer")?;

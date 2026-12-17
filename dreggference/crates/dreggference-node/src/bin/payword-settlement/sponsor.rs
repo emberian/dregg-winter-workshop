@@ -10,7 +10,7 @@
 //! dreggference-lease for the routes and what each side checks).
 //!
 //! Before any key signs a transaction the package must be a worker
-//! collection in the workshop deployment ([`workshop::pool`]) paying the
+//! collection in the deployment of its network description ([`Deployment`]) paying the
 //! pinned worker owner, never a timeout refund, with the deliveries such a
 //! collection carries. The submitter then verifies the proof and the job
 //! driver checks memo binding, deployment, genesis, live root and nullifier
@@ -36,7 +36,7 @@ use dreggference_node::{
         payword::{Action, Progress, SponsorBook},
         RpcChainClient,
     },
-    inference_funding::workshop,
+    inference_funding::Deployment,
     paid_service::SettlementPackage,
 };
 use serde_json::{json, Value};
@@ -58,7 +58,8 @@ pub const RESERVE: u64 = 800_000;
 const PAUSE: Duration = Duration::from_secs(20);
 
 pub const USAGE: &str = "payword-settlement sponsor --worker URL --state DIR --max-tabs N --fee-limit LAMPORTS \
---worker-owner HEX --devnet-payer KEYPAIR [--helius | --rpc-url URL] [--check]";
+--worker-owner HEX --devnet-payer KEYPAIR [--helius | --rpc-url URL] [--check]
+The Solana deployment comes from the network description named by DREGG_NETWORK.";
 
 /// Why a step stopped. `Retry` keeps the same durable attempt for the next
 /// pass: the worker host or the chain did not answer. `Stop` ends the process.
@@ -88,13 +89,17 @@ pub trait Submit {
     fn settle(&self, package: &Path, book: &Path, prefix: Option<&Path>) -> Step<(String, u64)>;
 }
 
-/// Refuse every package but a worker collection for `owner` in the
-/// workshop deployment, before any key is opened.
-pub fn validate(data: &[u8], owner: &[u8; 32]) -> Result<SettlementPackage, String> {
+/// Refuse every package but a worker collection for `owner` in
+/// `deployment`, before any key is opened.
+pub fn validate(
+    data: &[u8],
+    deployment: &Deployment,
+    owner: &[u8; 32],
+) -> Result<SettlementPackage, String> {
     let package = SettlementPackage::parse(data)?;
     package
         .job
-        .worker_collection(&workshop::pool(), &workshop::vk(), owner, &package.envelopes)
+        .worker_collection(&deployment.pool, &deployment.vk, owner, &package.envelopes)
         .map_err(|e| e.to_string())?;
     Ok(package)
 }
@@ -171,6 +176,7 @@ pub fn inventory(state: &Path) -> Step<BTreeMap<String, Retained>> {
 }
 
 pub struct Options {
+    pub deployment: Deployment,
     pub state: PathBuf,
     pub owner: [u8; 32],
     pub max_tabs: usize,
@@ -243,10 +249,10 @@ pub fn step(o: &Options, worker: &impl Worker, chain: &impl Submit) -> Step<bool
         if claim_id(&data) != id {
             return Err(stop("worker served a package under another name"));
         }
-        validate(&data, &o.owner).map_err(stop)?;
+        validate(&data, &o.deployment, &o.owner).map_err(stop)?;
         persist(&package, &data)?;
     } else {
-        validate(&fs::read(&package).map_err(stop)?, &o.owner).map_err(stop)?;
+        validate(&fs::read(&package).map_err(stop)?, &o.deployment, &o.owner).map_err(stop)?;
     }
     // Keep one package and book for every retry, including an interrupted
     // consume. A fresh public prefix can rescue a root evicted during upload.
@@ -440,10 +446,11 @@ pub fn main(args: &[String]) -> Result<(), String> {
         .open(state.join("sponsor.lock"))
         .map_err(|e| e.to_string())?;
     lock.try_lock().map_err(|_| "sponsor already running")?;
+    let deployment = Deployment::from_env()?;
     let url = if helius {
         super::helius::helius_endpoint()?
     } else {
-        rpc.unwrap_or_else(|| workshop::RPC.into())
+        rpc.unwrap_or_else(|| deployment.rpc.clone())
     };
     let chain = Rpc {
         client: RpcChainClient::new(url).map_err(|_| "invalid RPC endpoint")?,
@@ -451,6 +458,7 @@ pub fn main(args: &[String]) -> Result<(), String> {
     };
     let worker = Http::new(&worker, key, owner)?;
     let options = Options {
+        deployment,
         state,
         owner,
         max_tabs,

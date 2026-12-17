@@ -644,7 +644,10 @@ units below have not been installed.
    `ALLOW=`). Install the new `dreggfi-bonsai.service`,
    `dreggfi-bonsai-eth.service` (no tailnet listener; `--origin
    https://fi-demo.dregg.pro`) and `dreggfi-model.service` with the new
-   `model-status`, then
+   `model-status`, copy the deployment's network description to
+   `~/.local/lib/dreggfi-bonsai/network.json` (the supervisor's
+   `inference-tab` reads the Solana deployment from it through
+   `DREGG_NETWORK`), then
    `systemctl --user enable --now dreggfi-worker-reach@{bonsai,bonsai-eth,status,sponsor}`.
    Check: `ss -ltn` lists 47922, 47924, 47925 and 47926 on 127.0.0.1
    only, and `~/.local/state/dreggfi-reach/<service>.route` holds
@@ -667,7 +670,9 @@ units below have not been installed.
    `/v1/eth/inference/offer` and `/v1/inference/status` answer from the
    worker. Way back: disable the three units.
 6. On hbox write `~/.config/dreggfi-reach/sponsor.env` with
-   `ROUTE=iroh://<persvati sponsor ID>`, install the new
+   `ROUTE=iroh://<persvati sponsor ID>`, copy the same network description to
+   `~/.local/lib/dreggfi-inference/network.json` (the sponsor validates
+   collections against its `solana` section), install the new
    `dreggfi-sponsor.service` (`--worker http://127.0.0.1:47926`) and
    `systemctl --user enable --now dreggfi-sponsor-reach dreggfi-sponsor`.
    Check: the sponsor's capacity report is accepted (the Solana offer

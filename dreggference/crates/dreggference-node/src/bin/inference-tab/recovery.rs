@@ -70,9 +70,7 @@ fn locate(
     from: u32,
     candidates: &[DrgPool5Note],
 ) -> Result<(DrgPool5Note, Opening)> {
-    if rpc.verify_not_mainnet()? != GENESIS {
-        return Err("wrong genesis".into());
-    }
+    check_cluster(pool, rpc)?;
     let state = deposit::state(pool, rpc)?;
     let agent = ureq::AgentBuilder::new()
         .redirects(0)
@@ -153,6 +151,7 @@ pub(super) fn salt(dir: &Path) -> Result<[u8; 24]> {
 pub(super) fn worker_delivery(
     dir: &Path,
     pool: &FundingPool,
+    vk: Address,
     key: &FaceIdPrfCustody,
     terms: Terms,
     input_nf: [u8; 32],
@@ -171,7 +170,7 @@ pub(super) fn worker_delivery(
     if route.program != pool.program.to_bytes()
         || route.pool_id != pool.pool_id
         || route.verifier != pool.verifier.to_bytes()
-        || route.vk != VK.parse::<Address>()?.to_bytes()
+        || route.vk != vk.to_bytes()
         || route.recipient != terms.payee_owner_root
         || route.recipient_token.is_some()
         || stmt.pool_scope != pool.scope
@@ -230,9 +229,7 @@ pub(super) fn marker(
         grant.opening.index,
         &pool.scope,
     );
-    if rpc.verify_not_mainnet()? != GENESIS {
-        return Err("wrong genesis".into());
-    }
+    check_cluster(pool, rpc)?;
     let (marker, bump) = pool5_nullifier_pda(&pool.program, &pool.pool_id, &input_nf);
     let Some(account) = rpc.get_account_info(&marker)? else {
         return Ok(None);
@@ -256,6 +253,7 @@ pub(super) fn marker(
 pub(super) fn proceeds(
     dir: &Path,
     pool: &FundingPool,
+    vk: Address,
     rpc: &mut RpcChainClient,
     grant: &Grant,
     terms: Terms,
@@ -276,7 +274,7 @@ pub(super) fn proceeds(
                 s.as_slice().try_into()?,
             )]
         } else {
-            vec![worker_delivery(dir, pool, &key, terms, input_nf, k)?]
+            vec![worker_delivery(dir, pool, vk, &key, terms, input_nf, k)?]
         }
     } else {
         (1..=terms.max_ticks)
