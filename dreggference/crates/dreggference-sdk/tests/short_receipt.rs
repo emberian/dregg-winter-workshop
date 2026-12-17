@@ -13,7 +13,7 @@ use dreggference_wire::{
 use solana_address::Address;
 
 #[test]
-#[ignore = "run docs/notes/check-short-receipt.sh to produce the Lean cases"]
+#[ignore = "run docs/notes/check-recovery.sh to produce the Lean cases"]
 fn short_receipt_agrees_with_lean() {
     let cases =
         std::fs::read_to_string(std::env::var_os("SHORT_RECEIPT_VECTORS").unwrap()).unwrap();

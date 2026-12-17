@@ -11,3 +11,7 @@ done
 lake env lean -j2 --run ../../docs/notes/EscrowVectors.lean >"$work/escrow.csv"
 LC_ALL=C sort "$work/escrow.csv" >"$work/sorted.csv"
 diff -u ../../dreggference/crates/dreggference-wire/tests/fixtures/escrow-window.csv "$work/sorted.csv"
+lake env lean -j2 --run ../../docs/notes/ShortReceipt.lean >"$work/short-receipt.txt"
+cd ../..
+SHORT_RECEIPT_VECTORS="$work/short-receipt.txt" cargo test --locked -j2 -p dreggference-sdk \
+  --test short_receipt -- --ignored --nocapture
