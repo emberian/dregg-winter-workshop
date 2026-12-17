@@ -289,7 +289,8 @@ def StorFacts (w : Nat → BitVec 64) (T : StorS) (ins : List WWord) (rB rA : WV
   Wf true (T.SB w ins) ∧ (T.SB w ins).isStub = false ∧ rootOf (T.SB w ins) = wordBytes w rB.indices ∧
     rootOf (T.SA w ins) = wordBytes w rA.indices ∧ (T.tB = none → T.SB w ins = .empty) ∧
     (∀ e ∈ slotsLog w T ins, (T.SB w ins).get (slotKey e.1.toNat) = some (cell e.2.1)) ∧
-    setAll (T.SB w ins) ((slotsLog w T ins).map fun e => (slotKey e.1.toNat, cell e.2.2)) = some (T.SA w ins)
+    setAll (T.SB w ins) ((slotsLog w T ins).map fun e => (slotKey e.1.toNat, cell e.2.2)) = some (T.SA w ins) ∧
+    ((slotsLog w T ins).map (·.1)).Nodup
 
 theorem treeOk_some {t : OT} {ok : Nat → Bool} (h : treeOk (some t) ok = true) :
     t.NibsOk ∧ t.isHole = false ∧ ∀ i ∈ t.bots, ok i = true := by
@@ -342,7 +343,7 @@ theorem storW_sound (w : Nat → BitVec 64) (L : List Entry) (hL : LanesHold w L
     (ins : List WWord) (er : WVec 4) (her : wordBytes w er.indices = kec [0x80]) :
     SlabSound w (storW L T ins er) (fun r => StorFacts w T ins r.1 r.2) := by
   simp only [StorS.ok, Bool.and_eq_true, List.all_eq_true, List.mem_range] at hT
-  obtain ⟨⟨⟨⟨hslots, htB⟩, htA⟩, hsym⟩, _⟩ := hT
+  obtain ⟨⟨⟨⟨hslots, htB⟩, htA⟩, hsym⟩, hnd⟩ := hT
   unfold storW
   apply (slotsW_sound w L hL T ins er 0 T.slots (fun k S h => by
     have hk : k < T.slots.length := (List.getElem?_eq_some_iff.mp h).1
@@ -404,7 +405,7 @@ theorem storW_sound (w : Nat → BitVec 64) (L : List Entry) (hL : LanesHold w L
     obtain ⟨d, _, hf⟩ := hfact i hlt
     obtain ⟨h1, h2, _, h4, _⟩ := hf.2 hx
     exact ⟨h1.symm, h2, h4⟩
-  refine ⟨?_, ?_, hrB, hrA, ?_, ?_, ?_⟩
+  refine ⟨?_, ?_, hrB, hrA, ?_, ?_, ?_, ?_⟩
   · show Wf true (optBuild (holeRef w sb) lfB T.tB)
     cases htb : T.tB with
     | none => exact .empty true
@@ -459,6 +460,15 @@ theorem storW_sound (w : Nat → BitVec 64) (L : List Entry) (hL : LanesHold w L
     · next h0 =>
       simp only [Option.map_some, f, valOfSym_A]
       exact cell_of _ _ ha ▸ by rw [if_neg h0]
+  · have he : (T.touched.map fun i => keyNibsOf (T.slot i).key) =
+        (T.touched.map fun i => slotOf w (in4 ins (T.slot i).o)).map fun x => slotKey x.toNat :=
+      by rw [List.map_map]; exact List.map_congr_left fun i hi => (hkey i hi).1
+    have hnd' : (T.touched.map fun i => keyNibsOf (T.slot i).key).Nodup := by simpa using hnd
+    rw [he] at hnd'
+    have h2 : (T.touched.map fun i => slotOf w (in4 ins (T.slot i).o)).Nodup :=
+      List.Pairwise.of_map (S := fun x y : List Nat => x ≠ y) (fun x : Jaune.U256 => slotKey x.toNat)
+        (fun a b (h : slotKey a.toNat ≠ slotKey b.toNat) (e : a = b) => h (by rw [e])) hnd'
+    simpa only [slotsLog, List.map_map, Function.comp_def] using h2
 
 #assert_std_axioms storW_sound
 

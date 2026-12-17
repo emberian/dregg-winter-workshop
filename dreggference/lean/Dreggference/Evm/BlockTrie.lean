@@ -357,6 +357,7 @@ structure Opened (r0 : Raw) (P : Node) (L : List AcctLog) : Prop where
   stor : ∀ A ∈ L, StorOpened A
   words : ∀ A ∈ L, ∀ e ∈ A.slots, e.2.1 < 2 ^ 256
   addrs : (L.map (·.addr)).Nodup
+  slots : ∀ A ∈ L, (A.slots.map (·.1)).Nodup
 
 /-- **The writes after the block.** Each opened storage trie after is its slot writes on the
 opened one; an account left empty has the empty storage root after; `P'` is `P` with every
@@ -367,6 +368,31 @@ structure Closed (P P' : Node) (L : List AcctLog) : Prop where
   root : setAll P (writesOf L) = some P'
 
 /-! ## Reading the log -/
+
+theorem before_addr {A : AcctLog} {k : Key} (h : k ∈ A.before.map (·.1)) : k.addr = A.addr := by
+  simp only [AcctLog.before, List.map_cons, List.map_map, List.mem_cons, List.mem_map] at h
+  rcases h with rfl | ⟨e, _, rfl⟩ <;> rfl
+
+/-- **Distinct accounts with distinct slots each name distinct keys.** -/
+theorem before_keys_nodup : ∀ {L : List AcctLog}, (L.map (·.addr)).Nodup →
+    (∀ A ∈ L, (A.slots.map (·.1)).Nodup) → ((before L).map (·.1)).Nodup
+  | [], _, _ => List.nodup_nil
+  | A :: L, ha, hs => by
+    have hsplit : before (A :: L) = A.before ++ before L := List.flatMap_cons
+    rw [List.map_cons, List.nodup_cons] at ha
+    rw [hsplit, List.map_append, List.nodup_append]
+    refine ⟨?_, before_keys_nodup ha.2 (fun B hB => hs B (List.mem_cons_of_mem _ hB)), ?_⟩
+    · simp only [AcctLog.before, List.map_cons, List.map_map, List.nodup_cons, List.mem_map]
+      refine ⟨fun ⟨_, _, h⟩ => Key.noConfusion h, ?_⟩
+      have h1 : ((A.slots.map (·.1)).map (Key.slot A.addr)).Nodup :=
+        List.Pairwise.map _ (fun x y (h : x ≠ y) e => h (by cases e; rfl)) (hs A (List.mem_cons_self ..))
+      simpa only [List.map_map, Function.comp_def] using h1
+    · intro k hk k' hk' e
+      subst e
+      obtain ⟨B, hB, hkB⟩ : ∃ B ∈ L, k ∈ B.before.map (·.1) := by
+        simp only [before, List.map_flatMap, List.mem_flatMap] at hk'
+        exact hk'
+      exact ha.1 (List.mem_map.2 ⟨B, hB, by rw [← before_addr hkB, before_addr hk]⟩)
 
 theorem look_other {A : AcctLog} {k : Key} (h : k.addr ≠ A.addr) : look A.after k = none := by
   refine look_none_of fun e he => ?_
