@@ -1,7 +1,7 @@
 //! The Accounts Lattice Hash of one account image, proved on the slab prover.
 //!
 //! The circuit is `PanZk.Solana.LatticeSlab.termCircuit 174`, emitted by
-//! `solana-consensus-emit` (`solana-lift/lean/SolanaLift/Consensus/Emit.lean`) as `descriptors/solana_lattice_term_174.slax`:
+//! `solana-consensus-emit` (`solana-lift/lean/SolanaLift/Consensus/Emit.lean`) as `descriptors/solana_lattice_term_174.slcl`:
 //! AND rows for the constants, the image mask and the accumulation, and one add-rotate-xor block
 //! running its 34 BLAKE3 compressions as instances of `Blake3Arx.prog`. `termCircuit_sound` says
 //! that every satisfying trace adds the BLAKE3-XOF lattice hash of the 174-byte image its image
@@ -33,9 +33,9 @@ use dsig_slab::slab_circuit::{LoadedSlabCircuit, prove_slab_circuit, verify_slab
 use panzk_zkvm::simd_jit::CompiledWordWitness;
 use std::time::Instant;
 
-const SLAX: &[u8] = include_bytes!("../descriptors/solana_lattice_term_174.slax");
+const SLCL: &[u8] = include_bytes!("../descriptors/solana_lattice_term_174.slcl");
 const VEC: &[u8] = include_bytes!("../descriptors/solana_lattice_term_174.vec");
-const BANK_SLAX: &[u8] = include_bytes!("../descriptors/solana_bank_hash.slax");
+const BANK_SLCL: &[u8] = include_bytes!("../descriptors/solana_bank_hash.slcl");
 const BANK_VEC: &[u8] = include_bytes!("../descriptors/solana_bank_hash.vec");
 const CONTEXT: &[u8] = b"panzk-zkvm/tests/solana_lattice_term";
 
@@ -83,8 +83,8 @@ fn solve(circuit: &LoadedSlabCircuit, index: &[usize], values: &[u64]) -> Vec<u6
 }
 
 /// Solve, check, prove and verify one lattice-term circuit on its vector; print the costs.
-fn prove_term(name: &str, slax: &[u8], vec: &[u8], seed: u8) {
-    let circuit = LoadedSlabCircuit::from_slax_bytes(slax).unwrap();
+fn prove_term(name: &str, slcl: &[u8], vec: &[u8], seed: u8) {
+    let circuit = LoadedSlabCircuit::from_slcl_bytes(slcl).unwrap();
     let (index, values, coordinates) = placed(vec);
     let coordinates: Vec<u64> =
         coordinates.chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect();
@@ -135,24 +135,24 @@ fn prove_term(name: &str, slax: &[u8], vec: &[u8], seed: u8) {
 
 #[test]
 fn marker_image_lattice_term_proves_on_a_captured_bank() {
-    prove_term("174-byte image (34 BLAKE3 compressions)", SLAX, VEC, 0x5A);
+    prove_term("174-byte image (34 BLAKE3 compressions)", SLCL, VEC, 0x5A);
 }
 
 /// The bank's SlotHistory image, 131,170 bytes: 129 chunks, 2,209 compressions. Its circuit is not
 /// committed: `solana-consensus-emit DIR CHANGES_JSON bank` (solana-lift/lean) writes
-/// `DIR/solana_lattice_term_131170.{slax,vec}`.
+/// `DIR/solana_lattice_term_131170.{slcl,vec}`.
 #[test]
 #[ignore = "needs SOLANA_TERM_DIR holding the emitted 131,170-byte term circuit"]
 fn slot_history_image_lattice_term_proves() {
     let dir = std::env::var("SOLANA_TERM_DIR").expect("SOLANA_TERM_DIR");
-    let slax = std::fs::read(format!("{dir}/solana_lattice_term_131170.slax")).unwrap();
+    let slcl = std::fs::read(format!("{dir}/solana_lattice_term_131170.slcl")).unwrap();
     let vec = std::fs::read(format!("{dir}/solana_lattice_term_131170.vec")).unwrap();
-    prove_term("131,170-byte SlotHistory image (2,209 BLAKE3 compressions)", &slax, &vec, 0x5B);
+    prove_term("131,170-byte SlotHistory image (2,209 BLAKE3 compressions)", &slcl, &vec, 0x5B);
 }
 
 #[test]
 fn bank_hash_proves_agaves_frozen_bank_hash() {
-    let circuit = LoadedSlabCircuit::from_slax_bytes(BANK_SLAX).unwrap();
+    let circuit = LoadedSlabCircuit::from_slcl_bytes(BANK_SLCL).unwrap();
     let (index, values, frozen) = placed(BANK_VEC);
     let frozen: [u8; 32] = frozen.try_into().unwrap();
 
@@ -191,15 +191,15 @@ fn bank_hash_proves_agaves_frozen_bank_hash() {
 /// `SolanaChain.Step`. The vector holds the image words, the parent coordinates and the bank-hash
 /// message words; the circuit's output must be the bank hash Agave froze. The circuit is not
 /// committed: `solana-consensus-emit DIR CHANGES_JSON bank` (solana-lift/lean) writes
-/// `DIR/solana_bank_step.{slax,vec}`.
+/// `DIR/solana_bank_step.{slcl,vec}`.
 #[test]
 #[ignore = "needs SOLANA_STEP_DIR holding the emitted bank step circuit"]
 fn bank_step_proves_agaves_frozen_bank() {
     let dir = std::env::var("SOLANA_STEP_DIR").expect("SOLANA_STEP_DIR");
     let t = Instant::now();
-    let slax = std::fs::read(format!("{dir}/solana_bank_step.slax")).unwrap();
+    let slcl = std::fs::read(format!("{dir}/solana_bank_step.slcl")).unwrap();
     let vec = std::fs::read(format!("{dir}/solana_bank_step.vec")).unwrap();
-    let circuit = LoadedSlabCircuit::from_slax_bytes(&slax).unwrap();
+    let circuit = LoadedSlabCircuit::from_slcl_bytes(&slcl).unwrap();
     let load_ms = t.elapsed().as_secs_f64() * 1e3;
     let (index, values, frozen) = placed(&vec);
     let frozen: [u8; 32] = frozen.try_into().unwrap();
