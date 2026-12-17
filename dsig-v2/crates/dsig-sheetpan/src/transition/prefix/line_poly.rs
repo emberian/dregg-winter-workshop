@@ -35,25 +35,14 @@ pub(super) fn prove(
         return Ok(vec![E::ZERO; degree - 1]);
     }
 
-    // Reuse one line buffer per half. The two tasks share the existing
-    // worker pool. Only the caller evaluates the final verifier query.
-    let mut samples = vec![E::ZERO; count];
-    let sample = |start: usize, out: &mut [E]| -> Result<(), String> {
-        let mut point = vec![E::ZERO; x.len()];
-        for (j, y) in out.iter_mut().enumerate() {
-            let t = GF2_64((start + j) as u64);
-            for ((p, &base), &d) in point.iter_mut().zip(x).zip(&delta) {
-                *p = base ^ d.mul_gf64(t);
-            }
-            *y = eval(&point)?;
-        }
-        Ok(())
-    };
-    let half = count / 2;
-    let (lo, hi) = samples.split_at_mut(half);
-    let (left, right) = par::join(|| sample(0, lo), || sample(half, hi));
-    left?;
-    right?;
+    // Every node is one evaluation of the registered query, each
+    // independent of the others: they are the tasks of the worker pool.
+    let sampled = par::map_range(count, 1, |j| {
+        let t = GF2_64(j as u64);
+        let point: Vec<_> = x.iter().zip(&delta).map(|(&base, &d)| base ^ d.mul_gf64(t)).collect();
+        eval(&point)
+    });
+    let mut samples = sampled.into_iter().collect::<Result<Vec<_>, _>>()?;
 
     // Divided differences on nodes 0..=degree. The denominator is the
     // XOR of node indices, so only width - 1 subfield inverses are needed.
