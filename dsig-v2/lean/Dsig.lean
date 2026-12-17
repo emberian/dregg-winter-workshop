@@ -334,6 +334,7 @@ import Dsig.Curves.Sha512Arx
 import Dsig.Compiler.SlabArx
 import Dsig.Compiler.SlabCall
 import Dsig.Compiler.SlabCallArx
+import Dsig.Compiler.ArxRows
 import Dsig.Compiler.SlabCallDefer
 import Dsig.Compiler.SlabCallChain
 import Dsig.Compiler.SlabBlock

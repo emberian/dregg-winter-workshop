@@ -98,6 +98,7 @@ import PanZk.Passkey.ZkPasskeySound
 import PanZk.Passkey.Delegation
 import PanZk.Passkey.Sha256Slab
 import PanZk.Solana.Blake3Arx
+import PanZk.Solana.Blake3ArxRows
 import PanZk.Passkey.Sha256Words
 import PanZk.Passkey.Sha256ArxChain
 import PanZk.Passkey.WebAuthnSlab
