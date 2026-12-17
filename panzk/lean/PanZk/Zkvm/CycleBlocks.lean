@@ -358,6 +358,13 @@ def flatOf (c : SlabCircuit) : WordCircuit :=
   { numWords := c.numWords, inputWords := 0, outputOffset := 0, outputWords := 0,
     andRows := c.andRows.map slabRowToWord, mulRows := [] }
 
+/-- `Program::from_lean_slbc` (`sin = sout`) and `Program::join_from_lean_slbc`
+    (`sin = 2 sout`): the public words of the circuit are the state-in words,
+    the published words, then the state-out words. -/
+def slbcPorts (c : SlabCircuit) (sin sout : Nat) : Ports :=
+  ⟨c.pubIoWords.take sin, c.pubIoWords.drop (c.pubIoWords.length - sout),
+    (c.pubIoWords.drop sin).take (c.pubIoWords.length - sin - sout), []⟩
+
 /-- **The program read from a slab circuit with blocks enforces every row
     the slab circuit constrains.** `Ps` holds a program block for each
     uniform block of `c`. Who discharges `hPs`: the loader, which registers
