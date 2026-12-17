@@ -1160,15 +1160,9 @@ pub struct Report {
     pub parts: usize,
 }
 
-/// The screen at one tape: `forms` are the relation's gate sides and `used`
-/// marks the logical words they read.
-pub(crate) fn rank(
-    shape: &Shape,
-    forms: Forms,
-    mut used: Vec<bool>,
-    tape: &Tape,
-) -> Result<Report, Error> {
-    let block = shape.block();
+/// Marks the masks' words in `used` and lists the blocks none of whose words
+/// is used, the free blocks of the screen.
+fn free_blocks(shape: &Shape, used: &mut [bool]) -> Result<Vec<usize>, Error> {
     for i in 0..shape.masks {
         for j in 0..3 {
             let h = shape.mask_at + 4 * i + j;
@@ -1178,6 +1172,23 @@ pub(crate) fn rank(
             used[h] = true;
         }
     }
+    Ok(used
+        .chunks_exact(shape.block())
+        .enumerate()
+        .filter_map(|(i, b)| (!b.contains(&true)).then_some(i))
+        .collect())
+}
+
+/// The screen at one tape: `forms` are the relation's gate sides and `used`
+/// marks the logical words they read.
+pub(crate) fn rank(
+    shape: &Shape,
+    forms: Forms,
+    mut used: Vec<bool>,
+    tape: &Tape,
+) -> Result<Report, Error> {
+    let block = shape.block();
+    let free = free_blocks(shape, &mut used)?;
     let m = &tape.meta;
     let v = &m[shape.gates + 2..];
     if m[0] == Z || m[0] == I {
@@ -1185,11 +1196,6 @@ pub(crate) fn rank(
     }
     let high = high(shape, tape);
     crate::clock::mark("screen: high rows");
-    let free: Vec<_> = used
-        .chunks_exact(block)
-        .enumerate()
-        .filter_map(|(i, b)| (!b.contains(&true)).then_some(i))
-        .collect();
     // For the low recovery, the projection must be onto in *every*
     // X block on the free words alone. Equivalently we can preserve the
     // complete folded polynomial after the low side.
@@ -2355,8 +2361,10 @@ mod tests {
     /// one value per line, a field element as its three Poly64 coefficients
     /// in hex. `u` (22), `gamma`, `eta`, `v` (23, the share coin last as the
     /// screen orders it), each out-of-domain point with its squarings, the
-    /// opened high positions, the 8 low fold coins, the domain depth and the
-    /// 44 statement words. Written to `$S03_TAPE` when it is set.
+    /// opened high positions, the 8 low fold coins, the domain depth, the
+    /// 44 statement words and the screen's kernel vectors (`kernel`, 512 K
+    /// words each: block g of share 0 at g, of share 1 at g + 256). Written to
+    /// `$S03_TAPE` when it is set.
     #[test]
     fn s03_tape_at_a_fixed_seed() {
         let s = sample([97; 32]);
@@ -2390,6 +2398,15 @@ mod tests {
         out += &format!("depth {}\n", tape.depth);
         for w in s.public.chunks_exact(8) {
             out += &format!("pub {:016x}\n", u64::from_le_bytes(w.try_into().unwrap()));
+        }
+        let mut used = Plan::parse(PLAN).unwrap().used_words();
+        let free = free_blocks(&S03, &mut used).unwrap();
+        for d in &kernel(&S03, &high(&S03, &tape), &free).unwrap().vectors {
+            out += "kernel";
+            for x in d {
+                out += &format!(" {:016x}", x.to_bits());
+            }
+            out += "\n";
         }
         assert_eq!(
             (tape.meta.len(), tape.ood.len(), tape.low.len(), s.public.len()),
