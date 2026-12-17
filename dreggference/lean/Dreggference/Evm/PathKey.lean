@@ -1,0 +1,427 @@
+-- SPDX-License-Identifier: Apache-2.0 OR MIT
+import Std.Data.HashMap
+import Dreggference.Evm.LowerStatement
+
+/-!
+# A path template's circuit as a function of the code and the path's shape
+
+`pathKey feats code sh` is the circuit of one path of the frame that runs `code`: `trace` lifts
+the code from its first instruction on the code's own instruction table (`codeTable`) along the
+words the shape gives (`Shape.steps`), the path of the lifted tree along the shape's branch
+directions is planned (`specOf`) and lowered (`lowerPath`). Where the lift, the walk or the path's
+ending does not go through, the key is `noKey`, a circuit no witness satisfies.
+
+`pathKey_sound` holds for every code and every shape. Its proof takes the lift, the walk and the
+plan apart as values of the computed `pathPlan`; the kernel evaluates no code and no lifter, so
+no per-contract proof term exists: a receiver that knows the code (by its hash) and the shape
+recomputes `pathKey` with the compiled function and checks the proof against it.
+
+## The shape
+
+What `trace` reads of an execution (`Steps`) is, per instruction `n` of the frame: the stack
+words at the positions where the lifter needs a literal (`litPositions`: the offsets and lengths
+of memory instructions, jump targets, a `JUMPI`'s condition, an `EXP`'s exponent, a call's four
+memory operands, a creation's init-code range, the two operands of `RETURN` and `REVERT`), and
+after a call the length of its return data. A shape is those words as a sparse table, the
+lifter's fuel, and the directions of the branches the traced tree still has (a
+`RETURNDATACOPY`'s bounds check). Where an operand is a literal of the code, its word is the
+code's and is ignored; where it is an expression, the tree carries the guard that the expression
+has the word. Only whether a `JUMPI`'s condition is zero and how many bytes an `EXP`'s exponent
+has are read of those two words, so `Shape.ofRuns` keeps only that, and two runs along the same
+path of the same code have the same shape however their amounts and addresses differ.
+-/
+
+namespace Dreggference.Evm.Sym
+open Jaune
+open Dsig.Compiler.SlabCircuit Dsig.Compiler.SlabGadgets Dsig.Compiler.SlabDsl
+open PanZk.Zkvm.Word256
+set_option autoImplicit false
+
+/-! ## The code's instruction table -/
+
+/-- The instruction table of a code: its decoded instructions, instruction starts and bytes. -/
+def codeTable (code : ByteArray) : Code := Code.ofBytes (Nat.log2 code.size + 1) code.data.toList
+
+theorem codeTable_len (code : ByteArray) :
+    code.data.toList.length ≤ 2 ^ (Nat.log2 code.size + 1) := by
+  rw [Array.length_toList]
+  exact Nat.le_of_lt Nat.lt_log2_self
+
+/-- **The table reads the code**, for every code. -/
+theorem codeTable_reads (code : ByteArray) :
+    Reads code (codeTable code).getOp (codeTable code).jumpOk :=
+  ⟨fun pc => Code.getOp_eq _ _ (codeTable_len code) pc,
+   fun d h => Code.jumpable _ _ (codeTable_len code) d h⟩
+
+theorem codeTable_bytes (code : ByteArray) : (codeTable code).Bytes code :=
+  Code.bytes_ofBytes _ _ (codeTable_len code)
+
+/-- What the lifter assumes of a frame that runs `code` at a fork with the extensions `feats`. -/
+def keyCfg (feats : List Feature) (code : ByteArray) : Cfg :=
+  { features := feats, code := some (codeTable code) }
+
+theorem keyCfg_holds {feats : List Feature} {ctx : CallContext}
+    (hf : ∀ f ∈ feats, f.get ctx.block.rules.opcodes = true) :
+    (keyCfg feats ctx.code).Holds ctx := by
+  refine ⟨hf, ?_, ?_, ?_⟩
+  · intro _ h; simp [keyCfg] at h
+  · intro _ h; simp [keyCfg] at h
+  · intro c h
+    simp only [keyCfg, Option.some.injEq] at h
+    subst h
+    exact codeTable_bytes ctx.code
+
+/-! ## The shape -/
+
+/-- The words `trace` reads of one execution, the fuel, and the directions of the traced tree's
+branches. -/
+structure Shape where
+  fuel : Nat
+  /-- `((n, p), v)`: before instruction `n`, the stack word at position `p` is `v`. -/
+  words : List ((Nat × Nat) × Nat)
+  /-- `(n, l)`: after instruction `n` (a call), the return data has `l` bytes. -/
+  rds : List (Nat × Nat)
+  dirs : List Bool
+  deriving DecidableEq, Repr, Hashable
+
+/-- The shape's words as `trace` reads them; zero where the shape has none. -/
+def Shape.steps (sh : Shape) : Steps :=
+  let m : Std.HashMap (Nat × Nat) Nat := Std.HashMap.ofList sh.words
+  let r : Std.HashMap Nat Nat := Std.HashMap.ofList sh.rds
+  { word := fun n p => m.getD (n, p) 0, rdsize := fun n => r.getD n 0 }
+
+/-- The stack positions an instruction needs as literals in `trace` (`conc`, `litOf`, `taken`,
+the `EXP` size). -/
+def litPositions : Jaune.Op → List Nat
+  | .halt h => haltLits h
+  | .jump .jump => [0]
+  | .jump .jumpi => [0, 1]
+  | .jump .jumpdest => []
+  | .next (.plain .exp) => [1]
+  | .next (.plain op) => plainLits op
+  | .next (.message x) =>
+    match callArity x with
+    | some m => [m - 4, m - 3, m - 2, m - 1]
+    | none => match createArity x with
+      | some _ => [1, 2]
+      | none => []
+  | .next _ => []
+
+/-- The word a shape keeps for an operand: of a `JUMPI`'s condition whether it is zero, of an
+`EXP`'s exponent its byte length (the least word with that many bytes), of anything else the word. -/
+def keptWord (op : Jaune.Op) (p v : Nat) : Nat :=
+  match op, p with
+  | .jump .jumpi, 1 => if v % W = 0 then 0 else 1
+  | .next (.plain .exp), 1 => let n := byteLen (v % W); if n = 0 then 0 else 256 ^ (n - 1)
+  | _, _ => v
+
+/-- The shape of the run given by the running frame before each instruction (`frameSteps`):
+every operand word `trace` reads, the return data length after every call, fuel for every
+instruction, and the branch directions `dirs`. -/
+def Shape.ofRuns (rs : Array Frame.Running) (dirs : List Bool) : Shape := Id.run do
+  let mut words : Array ((Nat × Nat) × Nat) := #[]
+  let mut rds : Array (Nat × Nat) := #[]
+  for i in [0:rs.size] do
+    let some r := rs[i]? | continue
+    let some op := r.getOp | continue
+    for p in litPositions op do
+      let v := ((r.state.machine.stack[p]?).map (·.toNat)).getD 0
+      words := words.push ((i, p), keptWord op p v)
+    if let .next (.message _) := op then
+      let l := ((rs[i + 1]?).map (·.state.machine.returnData.length)).getD 0
+      rds := rds.push (i, l)
+  return { fuel := rs.size + 1, words := words.toList, rds := rds.toList, dirs }
+
+/-! ## The plan and the key -/
+
+/-- What the key is built from: the traced tree, the path's conditions, the path, its circuit spec
+and its ending. -/
+structure PathPlan where
+  tree : Tree
+  conds : List (Expr × Bool)
+  path : Tree
+  spec : PathSpec
+  ending : Ending
+  data : Data
+  len : Nat
+
+/-- Lift `code` from its first instruction along the shape, walk the shape's directions and plan
+the path; `none` where one of them does not go through. -/
+def pathPlan (feats : List Feature) (code : ByteArray) (sh : Shape) : Option PathPlan :=
+  match trace (keyCfg feats code) (codeTable code).getOp (codeTable code).jumpOk sh.steps sh.fuel
+      .entry with
+  | .error _ => none
+  | .ok t =>
+    match t.walk sh.dirs with
+    | none => none
+    | some (cs, t') =>
+      match t'.ends with
+      | none => none
+      | some (o, d, n) => some ⟨t, cs, t', specOf cs t', o, d, n⟩
+
+theorem pathPlan_spec {feats : List Feature} {code : ByteArray} {sh : Shape} {p : PathPlan}
+    (h : pathPlan feats code sh = some p) :
+    trace (keyCfg feats code) (codeTable code).getOp (codeTable code).jumpOk sh.steps sh.fuel .entry =
+        .ok p.tree ∧ p.tree.walk sh.dirs = some (p.conds, p.path) ∧
+      p.path.ends = some (p.ending, p.data, p.len) ∧ p.spec = specOf p.conds p.path := by
+  unfold pathPlan at h
+  split at h
+  · cases h
+  · rename_i t ht
+    split at h
+    · cases h
+    · rename_i cs t' hw
+      split at h
+      · cases h
+      · rename_i o d n he
+        cases h
+        exact ⟨ht, hw, he, rfl⟩
+
+/-- A circuit no witness satisfies: one row that says `0 = 1`. -/
+def noKey : SlabCircuit :=
+  SlabM.build (emitRow (SlabAndRow.eqLin (SlabLin.const 0#64) (SlabLin.const 1#64)))
+
+theorem noKey_unsat (pubIo : List (BitVec 64)) (w : Nat → BitVec 64) : ¬ noKey.Sat pubIo w := by
+  intro hs
+  have hspec : SlabSoundPub w (emitRow (SlabAndRow.eqLin (SlabLin.const 0#64) (SlabLin.const 1#64)))
+      (fun _ => []) (fun _ => (SlabAndRow.eqLin (SlabLin.const 0#64) (SlabLin.const 1#64)).Sat w) :=
+    ⟨fun s => by simp only [emitRow_pubIoRev, List.append_nil], emitRow_sound w _⟩
+  have h := (SlabM.run_sound hspec hs).2
+  rw [eqLin_sat_iff, eval_const, eval_const] at h
+  exact absurd h (by decide)
+
+/-- **The circuit of a path template**: the path circuit of the plan, or `noKey`. -/
+def pathKey (feats : List Feature) (code : ByteArray) (sh : Shape) : SlabCircuit :=
+  match pathPlan feats code sh with
+  | some p => SlabM.build (lowerPath p.spec)
+  | none => noKey
+
+/-! ## The statement -/
+
+/-- What a path template's published words claim about an environment: its atoms are the
+published atom words, its storage at entry holds the published words at the published keys, and
+each observation a guard defines is its definition's value. -/
+structure KeyHyp (P : PathSpec) (pubIo : List (BitVec 64)) (env : Env) : Prop where
+  defs : DefsHold env P.defs
+  atoms : ∀ j e, P.plan.base[j]? = some e → pubNat pubIo j = (e.eval env).toNat
+  reads : ∀ j, j < P.nl →
+    (env.store (Nat.toU256 (pubNat pubIo (P.nb + j)))).toNat = pubNat pubIo (P.nb + P.nl + j)
+
+/-- **A path template's circuit, against Jaune's run, for every code and every shape.** If a
+witness satisfies `pathKey feats code sh` with public words `pubIo`, the key was built from a
+plan `p` (which the receiver recomputes with `pathPlan`), and for every environment whose call
+runs `code` at a fork with the extensions `feats` and whose words are `pubIo` (`KeyHyp`): the
+published outputs are the path's storage writes and returned words, in order, read in that
+environment; and every frame state at the code's first instruction (empty stack and memory) with
+that entry storage runs as the path's branch-free, guard-free tree `p.path` wherever that tree
+describes the run (`Res.Agrees`: the tree is `off` only where an observing instruction or a call
+did not return the environment's word). `p.path` ends as `p.ending` with `p.data`.
+
+Who discharges the hypotheses: `hsat` is the proof's verification; `hcode` and `hf` that the
+frame runs the code the receiver keyed and the block's fork has the extensions; `KeyHyp` is what
+the receiver checks of the published words against the call (the atoms: call data, context words,
+the words observing instructions and calls returned) and against the pre-state openings (the
+reads); its `defs` holds for the environment `Env.withDefs` builds (`defsHold_withDefs`). The
+state frame facts `hs`, `hm` and `hst` hold of every frame at entry (`enter_run`). -/
+theorem pathKey_sound {feats : List Feature} {code : ByteArray} {sh : Shape}
+    {pubIo : List (BitVec 64)} {w : Nat → BitVec 64} (hsat : (pathKey feats code sh).Sat pubIo w) :
+    ∃ p, pathPlan feats code sh = some p ∧
+      ∀ env : Env, env.ctx.code = code → (∀ f ∈ feats, f.get env.ctx.block.rules.opcodes = true) →
+        KeyHyp p.spec pubIo env →
+        (∀ j e, p.spec.outs[j]? = some e →
+          pubNat pubIo (p.spec.nb + 2 * p.spec.nl + j) = (e.eval env).toNat) ∧
+        ∀ s : Frame.State, s.machine.stack = [] → s.machine.memory = .empty →
+          env.store = storeOf env.ctx s →
+          (Res.of (Frame.run ⟨0, env.ctx, s⟩)).Agrees (p.path.run env (strip s)) := by
+  unfold pathKey at hsat
+  cases hp : pathPlan feats code sh with
+  | none => rw [hp] at hsat; exact absurd hsat (noKey_unsat pubIo w)
+  | some p =>
+    rw [hp] at hsat
+    refine ⟨p, rfl, ?_⟩
+    intro env hcode hf hyp
+    obtain ⟨ht, hw, _, hspec⟩ := pathPlan_spec hp
+    have hcs : CondsCover p.spec p.conds := hspec ▸ specOf_cover p.conds p.path
+    obtain ⟨hpub, hP⟩ := SlabM.run_sound (lowerPath_sound w p.spec) hsat
+    generalize ((lowerPath p.spec).run SlabSt.empty).1 = pub at hpub hP
+    have hvals : pubIo = pub.words.map (·.val w) := hpub
+    subst hvals
+    obtain ⟨hrun, hconc⟩ := path_run_concl hw p.spec hcs pub.words pub.len_eq hP env hyp.defs
+      hyp.atoms hyp.reads
+    refine ⟨fun j e hj => ?_, fun s hs hm hst => ?_⟩
+    · rw [← linsVal_chunk w pub.words]
+      exact hconc.outs e _ (mkIns_of_get hj)
+    · have hc : Reads env.ctx.code (codeTable code).getOp (codeTable code).jumpOk :=
+        hcode ▸ codeTable_reads env.ctx.code
+      have hcfg : (keyCfg feats code).Holds env.ctx := hcode ▸ keyCfg_holds hf
+      have hag := trace_cont hcfg hc sh.steps sh.fuel .entry p.tree ht s (match_entry env s hs hm hst)
+      rw [hrun] at hag
+      exact hag
+
+/-! ## Definitions in order -/
+
+mutual
+/-- The expression reads none of the observations `ns`. -/
+def Expr.avoids (ns : List Nat) : Expr → Bool
+  | .lit _ | .arg _ | .env _ | .rdsize _ => true
+  | .obs i => decide (i ∉ ns)
+  | .op1 _ a => a.avoids ns
+  | .op2 _ a b => a.avoids ns && b.avoids ns
+  | .op3 _ a b c => a.avoids ns && b.avoids ns && c.avoids ns
+  | .keccak ws => ws.avoids ns
+  | .load h k => h.avoids ns && k.avoids ns
+  | .word d => d.avoids ns
+def Data.avoids (ns : List Nat) : Data → Bool
+  | .nil => true
+  | .cons w ws => w.avoids ns && ws.avoids ns
+  | .part e _ _ ws => e.avoids ns && ws.avoids ns
+  | .cd _ _ ws | .lit _ ws | .rd _ _ _ ws | .zeros _ ws => ws.avoids ns
+def Store.avoids (ns : List Nat) : Store → Bool
+  | .init => true
+  | .write h k v => h.avoids ns && k.avoids ns && v.avoids ns
+end
+
+mutual
+/-- An expression that reads none of `ns` has the same value in two environments that differ
+only in the observations `ns`. -/
+theorem Expr.eval_avoids {F : Env} {ob : Nat → U256} {ns : List Nat}
+    (h : ∀ j, j ∉ ns → ob j = F.obs j) :
+    ∀ e : Expr, e.avoids ns = true → e.eval { F with obs := ob } = e.eval F
+  | .lit _, _ => rfl
+  | .arg _, _ => rfl
+  | .env _, _ => rfl
+  | .rdsize _, _ => rfl
+  | .obs i, hb => by
+    simp only [Expr.avoids] at hb
+    exact h i (of_decide_eq_true hb)
+  | .op1 _ a, hb => by
+    simp only [Expr.avoids] at hb
+    simp only [Expr.eval]
+    rw [Expr.eval_avoids h a hb]
+  | .op2 _ a b, hb => by
+    simp only [Expr.avoids, Bool.and_eq_true] at hb
+    simp only [Expr.eval]
+    rw [Expr.eval_avoids h a hb.1, Expr.eval_avoids h b hb.2]
+  | .op3 _ a b c, hb => by
+    simp only [Expr.avoids, Bool.and_eq_true] at hb
+    simp only [Expr.eval]
+    rw [Expr.eval_avoids h a hb.1.1, Expr.eval_avoids h b hb.1.2, Expr.eval_avoids h c hb.2]
+  | .keccak ws, hb => by
+    simp only [Expr.avoids] at hb
+    simp only [Expr.eval]
+    rw [Data.bytes_avoids h ws hb]
+  | .load hs k, hb => by
+    simp only [Expr.avoids, Bool.and_eq_true] at hb
+    simp only [Expr.eval]
+    rw [Store.eval_avoids h hs hb.1, Expr.eval_avoids h k hb.2]
+  | .word d, hb => by
+    simp only [Expr.avoids] at hb
+    simp only [Expr.eval]
+    rw [Data.bytes_avoids h d hb]
+theorem Data.bytes_avoids {F : Env} {ob : Nat → U256} {ns : List Nat}
+    (h : ∀ j, j ∉ ns → ob j = F.obs j) :
+    ∀ d : Data, d.avoids ns = true → d.bytes { F with obs := ob } = d.bytes F
+  | .nil, _ => rfl
+  | .cons w ws, hb => by
+    simp only [Data.avoids, Bool.and_eq_true] at hb
+    simp only [Data.bytes]
+    rw [Expr.eval_avoids h w hb.1, Data.bytes_avoids h ws hb.2]
+  | .part e _ _ ws, hb => by
+    simp only [Data.avoids, Bool.and_eq_true] at hb
+    simp only [Data.bytes]
+    rw [Expr.eval_avoids h e hb.1, Data.bytes_avoids h ws hb.2]
+  | .cd _ _ ws, hb => by
+    simp only [Data.avoids] at hb
+    simp only [Data.bytes]
+    rw [Data.bytes_avoids h ws hb]
+  | .lit _ ws, hb => by
+    simp only [Data.avoids] at hb
+    simp only [Data.bytes]
+    rw [Data.bytes_avoids h ws hb]
+  | .rd _ _ _ ws, hb => by
+    simp only [Data.avoids] at hb
+    simp only [Data.bytes]
+    rw [Data.bytes_avoids h ws hb]
+  | .zeros _ ws, hb => by
+    simp only [Data.avoids] at hb
+    simp only [Data.bytes]
+    rw [Data.bytes_avoids h ws hb]
+theorem Store.eval_avoids {F : Env} {ob : Nat → U256} {ns : List Nat}
+    (h : ∀ j, j ∉ ns → ob j = F.obs j) :
+    ∀ s : Store, s.avoids ns = true → s.eval { F with obs := ob } = s.eval F
+  | .init, _ => rfl
+  | .write hs k v, hb => by
+    simp only [Store.avoids, Bool.and_eq_true] at hb
+    funext x
+    simp only [Store.eval]
+    rw [Expr.eval_avoids h k hb.1.2, Expr.eval_avoids h v hb.2, Store.eval_avoids h hs hb.1.1]
+end
+
+/-- Each definition's observation is defined once, and its expression reads neither its own
+observation nor a later definition's. -/
+def defsOrdered : List (Nat × Expr) → Bool
+  | [] => true
+  | (i, e) :: rest =>
+    decide (i ∉ rest.map Prod.fst) && e.avoids (i :: rest.map Prod.fst) && defsOrdered rest
+
+/-- `env` with each definition, in order, setting its observation to its expression's value. -/
+def Env.withDefs (env : Env) : List (Nat × Expr) → Env
+  | [] => env
+  | (i, e) :: rest =>
+    Env.withDefs { env with obs := fun j => if j = i then e.eval env else env.obs j } rest
+
+theorem Env.withDefs_eq : ∀ (env : Env) (defs : List (Nat × Expr)),
+    env.withDefs defs = { env with obs := (env.withDefs defs).obs }
+  | _, [] => rfl
+  | env, (i, e) :: rest => by
+    simp only [Env.withDefs]
+    rw [Env.withDefs_eq _ rest]
+
+theorem Env.withDefs_obs_out : ∀ (env : Env) (defs : List (Nat × Expr)) (j : Nat),
+    j ∉ defs.map Prod.fst → (env.withDefs defs).obs j = env.obs j
+  | _, [], _, _ => rfl
+  | env, (i, e) :: rest, j, hj => by
+    simp only [List.map_cons, List.mem_cons, not_or] at hj
+    simp only [Env.withDefs]
+    rw [Env.withDefs_obs_out _ rest j hj.2]
+    show (if j = i then e.eval env else env.obs j) = env.obs j
+    rw [if_neg hj.1]
+
+/-- **Ordered definitions hold where `withDefs` sets them.** So the `defs` field of `KeyHyp`
+is satisfiable for every environment whose plan's definitions are ordered (`defsOrdered`, which
+the receiver evaluates on the plan), with every observation they do not define kept. -/
+theorem defsHold_withDefs : ∀ (env : Env) (defs : List (Nat × Expr)), defsOrdered defs = true →
+    DefsHold (env.withDefs defs) defs
+  | _, [], _ => fun _ _ h => by cases h
+  | env, (i, e) :: rest, hord => by
+    simp only [defsOrdered, Bool.and_eq_true] at hord
+    obtain ⟨⟨hni, hav⟩, hrest⟩ := hord
+    have hni : i ∉ rest.map Prod.fst := of_decide_eq_true hni
+    let env1 : Env := { env with obs := fun j => if j = i then e.eval env else env.obs j }
+    intro i' e' hm
+    rcases List.mem_cons.mp hm with h | h
+    · simp only [Prod.mk.injEq] at h
+      obtain ⟨rfl, rfl⟩ := h
+      have hnot : i' ∉ rest.map Prod.fst := hni
+      show (env1.withDefs rest).obs i' = e'.eval (env1.withDefs rest)
+      rw [Env.withDefs_obs_out env1 rest i' hnot]
+      rw [Env.withDefs_eq env1 rest]
+      have h1 : e'.eval { env1 with obs := (env1.withDefs rest).obs } = e'.eval env1 := by
+        apply Expr.eval_avoids (ns := i' :: rest.map Prod.fst) _ e' hav
+        intro j hj
+        simp only [List.mem_cons, not_or] at hj
+        exact Env.withDefs_obs_out env1 rest j hj.2
+      have h2 : e'.eval env1 = e'.eval env := by
+        apply Expr.eval_avoids (F := env) (ns := i' :: rest.map Prod.fst) _ e' hav
+        intro j hj
+        simp only [List.mem_cons, not_or] at hj
+        show (if j = i' then e'.eval env else env.obs j) = env.obs j
+        rw [if_neg hj.1]
+      rw [h1, h2]
+      show (if i' = i' then e'.eval env else env.obs i') = e'.eval env
+      rw [if_pos rfl]
+    · exact defsHold_withDefs env1 rest hrest i' e' h
+
+#assert_std_axioms codeTable_reads keyCfg_holds noKey_unsat pathKey_sound defsHold_withDefs
+
+end Dreggference.Evm.Sym
