@@ -9,7 +9,7 @@ use super::*;
 use crate::structured::{RowBinExtTerm as Term, StructWordLin as W, StructWordRegion};
 use crate::transcript_tape::SqueezeDstSpan;
 use crate::unified::Powers;
-use dsig_binfield::{BinExt as E, GF2_64};
+use dsig_binfield::{BinExt as E, GF2_64, pcs::forest};
 
 const WIDTH: usize = 224;
 const B: usize = WIDTH - 2;
@@ -751,6 +751,47 @@ pub struct Accepted {
     pub digest: Digest,
 }
 
+/// A node proved without its opening ([`Cycle::leaf_held`],
+/// [`Cycle::advance_held`], [`Cycle::join_held`]): its frame, and its
+/// committed table with the claims an opening of it must prove. Its
+/// statement is established by nothing yet. [`Cycle::close`] opens it alone
+/// into an ordinary receipt; [`Cycle::bundle`] opens several held nodes with
+/// one opening. It is not `Clone`: a root is opened once, with all its
+/// claims, so either consumes it.
+pub struct Held {
+    kind: u64,
+    count: Count,
+    /// The digest of the key that proved it.
+    id: [u8; 50],
+    /// The frame up to the proof, as a receipt writes it.
+    head: Vec<u8>,
+    proof: opening::Held,
+}
+
+impl Held {
+    /// The size of the node's statement, which a receiver names.
+    pub fn count(&self) -> Count {
+        self.count
+    }
+
+    /// The kind of the key that proved it (0 a leaf, 1 a Step, 2 a Join).
+    pub fn kind(&self) -> u64 {
+        self.kind
+    }
+}
+
+/// A node compiled for its statement and not yet proved.
+struct Node {
+    outputs: Vec<State>,
+    kind: u64,
+    count: Count,
+    anchor: Vec<E>,
+    assembly: successor::Assembly,
+    public: Vec<u64>,
+}
+
+const BUNDLE: &[u8; 4] = b"SCYB";
+
 impl<'a> Graph<'a> {
     /// Register the Base and Step keys of `program` over this graph.
     pub fn register_cycle(
@@ -1339,6 +1380,19 @@ impl Cycle<'_, '_> {
 
     fn decide(&self, count: Count, bytes: &[u8], ending: Ending) -> Result<Accepted, StepError> {
         let frame = self.read(count, bytes)?;
+        let (key, pins) = self.pins(&frame, count)?;
+        match ending {
+            Ending::Open => key.verify_values(&pins, frame.proof),
+            Ending::Lattice => terminal::verify(key, &pins, frame.proof),
+            Ending::Sealed => terminal::verify_sealed(key, &pins, frame.proof),
+        }
+        .map_err(StepError::Verifier)?;
+        self.accept(frame)
+    }
+
+    // The key of a frame's kind and the statement the receiver rebuilds
+    // from the frame and its own size `count`.
+    fn pins(&self, frame: &Frame<'_>, count: Count) -> Result<(&Key, Vec<u64>), StepError> {
         let pins = self.public(
             &frame.outputs,
             &frame.anchor,
@@ -1348,12 +1402,12 @@ impl Cycle<'_, '_> {
             &frame.work,
         )?;
         let (key, _) = self.maps.key(frame.kind).ok_or(StepError::Codec)?;
-        match ending {
-            Ending::Open => key.verify_values(&pins, frame.proof),
-            Ending::Lattice => terminal::verify(key, &pins, frame.proof),
-            Ending::Sealed => terminal::verify_sealed(key, &pins, frame.proof),
-        }
-        .map_err(StepError::Verifier)?;
+        Ok((key, pins))
+    }
+
+    // The terminal check of a frame whose proof was accepted, and the
+    // statement it proves.
+    fn accept(&self, frame: Frame<'_>) -> Result<Accepted, StepError> {
         if self
             .maps
             .at(&frame.carry[..S])
@@ -1378,31 +1432,36 @@ impl Cycle<'_, '_> {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn issue(
+    // Check a compiled node against the registration and its statement,
+    // salt its table and write its frame up to the proof. Returns the key,
+    // its digest, the frame head, the statement and the table.
+    #[allow(clippy::type_complexity)]
+    fn frame(
         &self,
-        outputs: &[State],
-        kind: u64,
-        count: Count,
-        anchor: &[E],
-        mut a: successor::Assembly,
-        public: Vec<u64>,
+        node: Node,
         seed: [u8; 32],
-        ending: Ending,
-    ) -> Result<Vec<u8>, StepError> {
+    ) -> Result<(&Key, [u8; 50], Vec<u8>, Vec<u64>, Vec<u64>), StepError> {
+        let Node {
+            outputs,
+            kind,
+            count,
+            anchor,
+            assembly: mut a,
+            public,
+        } = node;
         let k = &mut a.key;
         self.maps
             .shape
             .apply(&k.layout, &mut k.spec)
             .map_err(StepError::Prover)?;
-        let (key, _) = self.maps.key(kind).ok_or(StepError::Codec)?;
+        let (key, id) = self.maps.key(kind).ok_or(StepError::Codec)?;
         if !key.same_registration(&a.key) {
             return Err(StepError::BadStatement("cycle registration drift"));
         }
         let carry = decode(&public[public.len() - WIDTH * 5..]);
         let end = public.len() - self.maps.form.extra();
         let work = public[end - self.program.statement_words()..end].to_vec();
-        if self.public(outputs, anchor, kind, count, &carry, &work)? != public {
+        if self.public(&outputs, &anchor, kind, count, &carry, &work)? != public {
             return Err(StepError::BadStatement("cycle statement drift"));
         }
         // Four words of the line segment that no row reads. With them the
@@ -1416,12 +1475,6 @@ impl Cycle<'_, '_> {
         for word in &mut a.words[at..at + 4] {
             *word = salt.next_u64();
         }
-        let proof = match ending {
-            Ending::Open => key.prove_values(&public, a.words, seed),
-            Ending::Lattice => terminal::prove(key, &public, a.words, seed),
-            Ending::Sealed => terminal::prove_sealed(key, &public, a.words, seed),
-        }
-        .map_err(StepError::Prover)?;
         let mut w = Writer::new();
         w.tag(WIRE);
         for value in count {
@@ -1436,10 +1489,121 @@ impl Cycle<'_, '_> {
         for x in work {
             w.word(x);
         }
-        w.exts(anchor);
+        w.exts(&anchor);
         w.exts(&carry);
-        w.part(&proof);
+        Ok((key, id, w.finish(), public, a.words))
+    }
+
+    /// Prove a compiled node and end it as `ending` says. An open node is
+    /// held, then closed.
+    fn issue(&self, node: Node, seed: [u8; 32], ending: Ending) -> Result<Vec<u8>, StepError> {
+        if ending == Ending::Open {
+            return self.close(self.hold(node, seed)?);
+        }
+        let (key, _, mut bytes, public, words) = self.frame(node, seed)?;
+        let proof = match ending {
+            Ending::Sealed => terminal::prove_sealed(key, &public, words, seed),
+            _ => terminal::prove(key, &public, words, seed),
+        }
+        .map_err(StepError::Prover)?;
+        bytes.extend(proof);
+        Ok(bytes)
+    }
+
+    fn hold(&self, node: Node, seed: [u8; 32]) -> Result<Held, StepError> {
+        let (kind, count) = (node.kind, node.count);
+        let (key, id, head, public, words) = self.frame(node, seed)?;
+        let proof = key
+            .prove_held(&public, words, seed)
+            .map_err(StepError::Prover)?;
+        Ok(Held {
+            kind,
+            count,
+            id,
+            head,
+            proof,
+        })
+    }
+
+    // The key of this registration that proved a held node.
+    fn held_key(&self, node: &Held) -> Result<&Key, StepError> {
+        match self.maps.key(node.kind) {
+            Some((key, id)) if id == node.id => Ok(key),
+            _ => Err(StepError::BadStatement("held node of another registration")),
+        }
+    }
+
+    /// Open a held node alone: the ordinary receipt that [`Self::verify`]
+    /// decides and a later node takes as a child.
+    pub fn close(&self, node: Held) -> Result<Vec<u8>, StepError> {
+        let key = self.held_key(&node)?;
+        let Held {
+            mut head, proof, ..
+        } = node;
+        head.extend(key.close(proof).map_err(StepError::Prover)?);
+        Ok(head)
+    }
+
+    /// Open `2^k` held nodes (`k >= 1`) of this registration with one
+    /// opening. The bundle is each node's frame with its root and claim
+    /// batch in place of its own opening, in the given order, then one
+    /// opening of every node's table ([`dsig_binfield::pcs::forest`]),
+    /// whose transcript continues from every node's own. A receiver
+    /// decides it with [`Self::verify_bundle`] for the nodes' sizes in this
+    /// order. Bundled nodes are not receipts a later node takes as children.
+    pub fn bundle(&self, nodes: Vec<Held>) -> Result<Vec<u8>, StepError> {
+        let n = nodes.len();
+        if n < 2 || !n.is_power_of_two() || n > forest::MAX_TABLES {
+            return Err(StepError::BadStatement("a bundle holds 2^k nodes, k >= 1"));
+        }
+        let mut w = Writer::new();
+        w.tag(BUNDLE);
+        w.count(n);
+        for node in &nodes {
+            let key = self.held_key(node)?;
+            let packet = key.held_packet(&node.proof);
+            w.count(node.head.len() + packet.len());
+            w.part(&node.head);
+            w.part(&packet);
+        }
+        let proofs: Vec<_> = nodes.into_iter().map(|n| n.proof).collect();
+        let opening =
+            opening::open_bundle(&self.maps.step.pcs, &proofs).map_err(StepError::Prover)?;
+        w.part(&opening.to_bytes());
         Ok(w.finish())
+    }
+
+    /// Decide a bundle ([`Self::bundle`]) for the receiver's own sizes
+    /// `counts`, in order, and return the statement of each node. Each node
+    /// is decided as [`Self::verify`] decides a receipt: its statement
+    /// rebuilt from its frame and size, its proof replayed and its carry's
+    /// terminal check; the one opening of the bundle stands in for each
+    /// node's own.
+    pub fn verify_bundle(&self, counts: &[Count], bytes: &[u8]) -> Result<Vec<Accepted>, StepError> {
+        let mut r = Reader::new(bytes);
+        r.tag(BUNDLE).ok_or(StepError::Codec)?;
+        if r.count() != Some(counts.len()) {
+            return Err(StepError::BadStatement("wrong bundle size"));
+        }
+        let pcs = &self.maps.step.pcs;
+        let mut replayed = Vec::with_capacity(counts.len());
+        let mut accepted = Vec::with_capacity(counts.len());
+        for &count in counts {
+            let len = r.count().ok_or(StepError::Codec)?;
+            let frame = self.read(count, r.part(len).ok_or(StepError::Codec)?)?;
+            let (key, pins) = self.pins(&frame, count)?;
+            if key.pcs != *pcs {
+                return Err(StepError::Codec);
+            }
+            replayed.push(
+                key.replay_held(&pins, frame.proof)
+                    .map_err(StepError::Verifier)?,
+            );
+            accepted.push(self.accept(frame)?);
+        }
+        let proof = forest::ForestProof::from_bytes(r.rest()).ok_or(StepError::Codec)?;
+        opening::verify_bundle(pcs, &replayed, &proof).map_err(StepError::Verifier)?;
+        Ok(accepted)
     }
 
     /// Consume an unverified SFQ1 with tip `tip` as the witness of the
@@ -1472,16 +1636,15 @@ impl Cycle<'_, '_> {
         )
         .map_err(StepError::Prover)?;
         anchor.extend_from_slice(&c.coords);
-        self.issue(
-            &outputs,
-            ck::LEAF,
-            [0; 5],
-            &anchor,
-            c.assembly,
-            c.public,
-            seed,
-            Ending::Open,
-        )
+        let node = Node {
+            outputs,
+            kind: ck::LEAF,
+            count: [0; 5],
+            anchor,
+            assembly: c.assembly,
+            public: c.public,
+        };
+        self.issue(node, seed, Ending::Open)
     }
 
     fn programs(&self) -> Programs<'_> {
@@ -1494,6 +1657,11 @@ impl Cycle<'_, '_> {
     /// Prove the leaf of a cycle registered with [`Cycle::register`] or
     /// [`Cycle::register_tree`].
     pub fn leaf(&self, seed: [u8; 32]) -> Result<Vec<u8>, StepError> {
+        self.close(self.leaf_held(seed)?)
+    }
+
+    /// [`Self::leaf`] without its opening.
+    pub fn leaf_held(&self, seed: [u8; 32]) -> Result<Held, StepError> {
         let Start::Constant(initial) = &self.start else {
             return Err(StepError::BadStatement("cycle starts at an anchor"));
         };
@@ -1502,9 +1670,17 @@ impl Cycle<'_, '_> {
         }
         let vars = self.maps.step.layout.bit_vars();
         let join = self.maps.join.as_ref().map(|_| &self.maps.join_id);
-        let (a, public) = leaf(self.programs(), initial, &self.maps.step_id, join, vars)
+        let (assembly, public) = leaf(self.programs(), initial, &self.maps.step_id, join, vars)
             .map_err(StepError::Prover)?;
-        self.issue(&[], ck::LEAF, [0; 5], &[], a, public, seed, Ending::Open)
+        let node = Node {
+            outputs: vec![],
+            kind: ck::LEAF,
+            count: [0; 5],
+            anchor: vec![],
+            assembly,
+            public,
+        };
+        self.hold(node, seed)
     }
 
     /// The line restriction's quotient by T(T+1), as an honest issuer
@@ -1526,17 +1702,25 @@ impl Cycle<'_, '_> {
         witness: &[u64],
         seed: [u8; 32],
     ) -> Result<Vec<u8>, StepError> {
+        self.close(self.advance_held(count, bytes, witness, seed)?)
+    }
+
+    /// [`Self::advance`] without the new node's opening. The predecessor
+    /// is a closed receipt.
+    pub fn advance_held(
+        &self,
+        count: Count,
+        bytes: &[u8],
+        witness: &[u64],
+        seed: [u8; 32],
+    ) -> Result<Held, StepError> {
         let frame = self.read(count, bytes)?;
         self.program
             .check(&frame.work[..self.program.state_words()], witness)?;
-        self.advance_frame(
-            frame,
-            count,
-            witness,
-            seed,
-            |old, fresh, out| self.quotient(old, fresh, out),
-            Ending::Open,
-        )
+        let node = self.step_node(frame, count, witness, |old, fresh, out| {
+            self.quotient(old, fresh, out)
+        })?;
+        self.hold(node, seed)
     }
 
     /// Prove a candidate assignment without evaluating the program first,
@@ -1566,6 +1750,18 @@ impl Cycle<'_, '_> {
         fill: impl Fn(&[E], &[E], &mut [E]) -> Result<(), String>,
         ending: Ending,
     ) -> Result<Vec<u8>, StepError> {
+        let node = self.step_node(frame, count, witness, fill)?;
+        self.issue(node, seed, ending)
+    }
+
+    // Compile a Step over the receipt `frame` of size `count`.
+    fn step_node(
+        &self,
+        frame: Frame<'_>,
+        count: Count,
+        witness: &[u64],
+        fill: impl Fn(&[E], &[E], &mut [E]) -> Result<(), String>,
+    ) -> Result<Node, StepError> {
         if witness.len() != self.program.witness_words() {
             return Err(StepError::BadStatement("cycle witness length"));
         }
@@ -1602,16 +1798,14 @@ impl Cycle<'_, '_> {
             Phase::Node(job),
         )
         .map_err(StepError::Prover)?;
-        self.issue(
-            &frame.outputs,
-            ck::STEP,
-            next,
-            &frame.anchor,
-            c.assembly,
-            c.public,
-            seed,
-            ending,
-        )
+        Ok(Node {
+            outputs: frame.outputs,
+            kind: ck::STEP,
+            count: next,
+            anchor: frame.anchor,
+            assembly: c.assembly,
+            public: c.public,
+        })
     }
 
     /// Join two receipts of a tree registration into one of size
@@ -1627,6 +1821,18 @@ impl Cycle<'_, '_> {
         witness: &[u64],
         seed: [u8; 32],
     ) -> Result<Vec<u8>, StepError> {
+        self.close(self.join_held(left, right, witness, seed)?)
+    }
+
+    /// [`Self::join`] without the new node's opening. The two children are
+    /// closed receipts.
+    pub fn join_held(
+        &self,
+        left: (Count, &[u8]),
+        right: (Count, &[u8]),
+        witness: &[u64],
+        seed: [u8; 32],
+    ) -> Result<Held, StepError> {
         let program = self
             .join
             .as_ref()
@@ -1668,7 +1874,15 @@ impl Cycle<'_, '_> {
             });
         }
         let c = compile_mode(&children, false, Phase::Node(job)).map_err(StepError::Prover)?;
-        self.issue(&[], ck::JOIN, count, &[], c.assembly, c.public, seed, Ending::Open)
+        let node = Node {
+            outputs: vec![],
+            kind: ck::JOIN,
+            count,
+            anchor: vec![],
+            assembly: c.assembly,
+            public: c.public,
+        };
+        self.hold(node, seed)
     }
 }
 
