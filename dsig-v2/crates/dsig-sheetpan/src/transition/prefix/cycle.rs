@@ -1153,6 +1153,16 @@ impl Cycle {
         self.maps.shared.as_ref().map(|_| self.maps.shared_id)
     }
 
+    /// How many held nodes [`Self::join_shared`] takes, in a tree
+    /// registration: the arity of the fourth key's gate. Callers size
+    /// their batches by it; it is two today and is data of the gate.
+    pub fn shared_arity(&self) -> Option<usize> {
+        self.maps
+            .shared
+            .as_ref()
+            .map(|_| ck::Gate::Shared.slots().len())
+    }
+
     /// Table variables, public words, local query fields, transcript
     /// calls and structured regions of the Step key.
     pub fn dimensions(&self) -> (usize, usize, usize, usize, usize) {
@@ -1820,7 +1830,8 @@ impl Cycle {
         self.hold(node, seed)
     }
 
-    /// Join two nodes this prover still holds ([`Self::leaf_held`],
+    /// Join the nodes this prover still holds, [`Self::shared_arity`] of
+    /// them (two today) ([`Self::leaf_held`],
     /// [`Self::advance_held`], [`Self::join_held`],
     /// [`Self::join_shared_held`]) into one receipt of size
     /// `left + right + 1`, under the fourth key of a tree registration
@@ -1858,9 +1869,9 @@ impl Cycle {
         if witness.len() != program.witness_words() {
             return Err(StepError::BadStatement("cycle witness length"));
         }
-        if children.len() != ck::Gate::Shared.slots().len() {
+        if Some(children.len()) != self.shared_arity() {
             return Err(StepError::BadStatement(
-                "the shared-opening Join takes two held nodes",
+                "the shared-opening Join takes as many held nodes as its gate has children",
             ));
         }
         let m = &self.maps;
