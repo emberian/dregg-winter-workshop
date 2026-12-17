@@ -834,7 +834,13 @@ write_verdict() { # from the loops' state files; called by each loop when it fin
       grep -E '^FAIL' "$ST/fastgate.txt" 2>/dev/null | sed 's/^/fast gate: /'
       grep -q '^red' "$ST/sbf.txt" 2>/dev/null && echo "sbf: $(cat "$ST/sbf.txt")"
       grep -q '^red' "$ST/web.txt" 2>/dev/null && echo "web wasm: $(cat "$ST/web.txt")"
-      awk -F'\t' '$5 != "" && $5 != "green" && $5 != "blocked" && $5 != "heavy-queued" {printf "%d\t%s: %s%s@%s %s %s %s\n", $6, $1, $5, ($6 == 1 ? "(due)" : ""), substr($7, 10, 4), $2, $3, $4}' "$ST/gates-now.tsv" | sed 's/ - / /g; s/ -$//' | sort | cut -f2-   # current results first, those due to rerun after
+      # Lanes parked by the root ($ST/parked.txt, one name per line; a lane "x-y" is parked with "x")
+      # sort last and say so: their reds wait for them.
+      awk -F'\t' 'NR == FNR { if ($1 != "") pk[$1] = 1; next }
+        $5 != "" && $5 != "green" && $5 != "blocked" && $5 != "heavy-queued" {
+          p = 0; for (k in pk) if ($1 == k || index($1, k "-") == 1) p = 1
+          printf "%d%d\t%s: %s%s@%s %s %s %s%s\n", p, $6, $1, $5, ($6 == 1 ? "(due)" : ""), substr($7, 10, 4), $2, $3, $4, (p ? " (parked lane)" : "")
+        }' "$ST/parked.txt" "$ST/gates-now.tsv" 2>/dev/null | sed 's/ - / /g; s/ - (parked/ (parked/; s/ -$//' | sort | cut -f2-   # current results first, due ones next, parked lanes last
     } > "$ST/reds.txt"
     if [ -s "$ST/reds.txt" ]; then
       echo "Not green ($(wc -l < "$ST/reds.txt" | tr -d ' '); gate lines read lane: status@HHMM crate target filters):"
