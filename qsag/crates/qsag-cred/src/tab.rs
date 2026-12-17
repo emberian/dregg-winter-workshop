@@ -1144,6 +1144,12 @@ impl MlDsaAuthorityKey {
         ml_dsa_sign_deterministic(&self.signing_key, msg_digest, domain)
             .ok_or(TabError::MlDsaSignFailed)
     }
+
+    /// The `ML-DSA-44` signature of `message` itself, of any length, under the context string
+    /// `ctx`: the form an Authmesh principal's tag takes.
+    pub fn sign_message(&self, ctx: &[u8], message: &[u8]) -> Result<Vec<u8>, TabError> {
+        ml_dsa_sign_deterministic(&self.signing_key, message, ctx).ok_or(TabError::MlDsaSignFailed)
+    }
 }
 
 /// Unified post-quantum signer.
