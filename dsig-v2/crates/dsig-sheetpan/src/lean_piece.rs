@@ -59,6 +59,10 @@ pub const CHAIN2: &[u8] = include_bytes!("../descriptors/chain2.spg");
 pub const CHAIN3: &[u8] = include_bytes!("../descriptors/chain3.spg");
 /// `Dsig.Sheetpan.Leaf.template`: what a cycle's leaf key fixes besides its work.
 pub const LEAF: &[u8] = include_bytes!("../descriptors/leaf.spg");
+/// `Dsig.Sheetpan.Forest.head`: the claim, index rounds and weights of one opening of several tables.
+pub const FOREST_HEAD: &[u8] = include_bytes!("../descriptors/forest_head.spg");
+/// `Dsig.Sheetpan.Forest.fibers`: the tables' folded stage-0 fibers combined by the index weights.
+pub const FOREST_FIBERS: &[u8] = include_bytes!("../descriptors/forest_fibers.spg");
 
 const MAGIC: u64 = 0x3147_5053;
 const DEPTH: usize = 64;
