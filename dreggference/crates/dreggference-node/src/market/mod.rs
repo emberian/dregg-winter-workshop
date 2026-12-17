@@ -1,6 +1,8 @@
 //! Registered-model purchase funded by a local D12 auction.
 //! No live transactions. Independent replay, signatures and meter are real.
 mod access;
+mod audit;
+mod audit_rpc;
 mod funding;
 mod rpc;
 mod rpc_bids;
@@ -173,6 +175,13 @@ authority or pin bytes. Feed the terminal pin to --balance on stdin.
 See docs/notes/market-resident.md for restart and settlement commands."#;
 
 pub(crate) fn run_args(mut args: Vec<String>) -> Result<()> {
+    match args.first().map(String::as_str) {
+        Some("--audit-prove" | "--audit-verify") => return audit::run(&args),
+        Some("--audit-identity" | "--audit-serve" | "--audit-fetch") => {
+            return audit_rpc::run(&args)
+        }
+        _ => (),
+    }
     match std::env::var("DREGG_AUCTION_TIER").as_deref() {
         Ok("Everyday80" | "Standard128") | Err(std::env::VarError::NotPresent) => (),
         _ => return Err("unknown settlement tier".into()),

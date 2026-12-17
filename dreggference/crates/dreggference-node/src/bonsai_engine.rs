@@ -11474,6 +11474,15 @@ fn forward_trunk<B: BonsaiProjectionBackend>(
     Ok((x, layer_traces))
 }
 
+fn activation_transcript(token_ids: &[u32]) -> blake3::Hasher {
+    let mut h = blake3::Hasher::new_derive_key("dreggference/verifiable-token/activations/v1");
+    h.update(&(token_ids.len() as u64).to_le_bytes());
+    for &id in token_ids {
+        h.update(&id.to_le_bytes());
+    }
+    h
+}
+
 /// Single-source trunk forward engine shared by sequential, verifiable whole-token, and
 /// speculative MTP multi-token execution.
 #[allow(clippy::too_many_arguments)]
@@ -11491,14 +11500,7 @@ fn forward_tokens_impl<B: BonsaiProjectionBackend>(
     let d = model.config.hidden_size;
     let pos0 = state.pos;
     let mut transcript = match math {
-        TokenMathMode::Portable => {
-            let mut h = blake3::Hasher::new_derive_key("dreggference/verifiable-token/activations/v1");
-            h.update(&(token_ids.len() as u64).to_le_bytes());
-            for &id in token_ids {
-                h.update(&id.to_le_bytes());
-            }
-            Some(h)
-        }
+        TokenMathMode::Portable => Some(activation_transcript(token_ids)),
         TokenMathMode::Platform => None,
     };
 

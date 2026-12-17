@@ -249,6 +249,72 @@ Paid iroh sessions request a two-second transport heartbeat and ten-second silen
 
 The exposed commands still assume the local auction fixture, independent key provisioning, one active paid job per provider, and the original static slot model. External funding, a genuinely independent payout wallet, multi-host authority and an authenticated advancing clock are open. The local Unix harness still uses its own framing. There is no automatic retry onto an unrelated operator after a funded request.
 
+## Verify a private open-weight prefill
+
+The operator and an independent reader can now check a whole Bonsai prefill using the same portable model implementation. Both supply the pinned GGUF and an ordered file of token IDs. The proof archive contains activations. **Only authorize auditors who may read every request in the group.** The service is private and direct. It has no public discovery or relay.
+
+```sh
+umask 077
+mkdir audit
+cd audit
+printf '%s\n' '[[760],[314,760],[760,279,314,279]]' > requests.json
+market-node audit-prove "$MODEL" requests.json group.owp > producer.json
+market-node audit-verify "$MODEL" requests.json group.owp > reader.json
+cmp producer.json reader.json
+```
+
+Use one through four nonempty requests, at most eight token IDs in total. Sequence lengths can differ. Each JSON result contains the registered execution plan digest, whole-file SHA-256, transfer pin, byte count and one activation digest, logit digest and greedy vocabulary index per request. Digests and pins are base58. The result is for a fresh prefill. It supplies no stochastic draw, continuing decoder state, service signature, credit or settlement authority. Keep the existing paid protocol for that contract.
+
+The verifier checks 97 length-prefixed OWP1 frames against the local model. Its transcript binds the independently supplied request order, boundaries, token IDs, model, step, projection ordinal and weight name. At each projection the reader derives the input activations from each sequence, applies the registered ten-bit quantization and checks exact equality with the proved rows. The verified outputs are lifted to integers and rescaled with locally derived scales. Attention, recurrence and nonlinear transitions remain separate for each sequence. The final head uses one last row per request. The command releases no result until every sequence reaches the end and the archive ends exactly there.
+
+### Deliver to a private auditor
+
+Each reader creates its own identity once. Give the archive holder only the printed public ID. Build the allowlist independently, one ID per line. The holder starts a server for a single archive. Provision the public `provider` file separately to the reader. Replace loopback with a reachable private address for separate hosts.
+
+```sh
+# Reader
+market-node audit-identity reader-state > reader.id
+
+# Archive holder, after agreeing the authorized IDs
+market-node audit-serve 127.0.0.1:0 server-state group.owp allowed.ids
+
+# Reader, with a trusted copy of server-state/provider and the producer's pin
+market-node audit-fetch reader-state provider "$PIN" received.owp
+market-node audit-verify "$MODEL" requests.json received.owp
+```
+
+Use the `pin` in the independently retained producer result. The server prints this same pin when ready. It authenticates the length and ordered SHA-256 hashes of 128 KiB blocks. It differs from the whole-file digest. Each connection must authenticate an allowlisted iroh identity before receiving the manifest. The server reads the list at startup. Restart it to change the list. Revocation cannot recover an already disclosed archive.
+
+After an interrupted fetch, repeat the same command with the same pin and destination. Keep the private `.part` file. The reader checks its full-block prefix and compares any torn tail with the corresponding part of the next block. It requires a matching end record, EOF and the complete manifest before publishing. A complete local copy can be checked against the pin even when the server is gone. This transfer check says nothing about inference until the separate model replay succeeds.
+
+Run `scripts/check-market-audit MODEL NEW_PRIVATE_DIR` with `MARKET_NODE` set as above. It generates a fresh four-request proof, serves two auditors, interrupts both and checks both final files after the server stops. It refuses an unlisted auditor, a different peer, a different manifest, a changed prefix, altered projection order, changed weight binding, trailing data, changed request order and changed sequence boundaries with identical flattened tokens.
+
+### What the reader can reproduce
+
+The [audit path](../../dreggference/crates/dreggference-node/src/bonsai_engine/meter/open_weight.rs) stacks rows only while evaluating a shared linear projection. It packs one weight once, then discards it. Each request releases its layer state as soon as its last row advances. This relies on the fresh-prefill restriction. A decoder that continues sampling needs its KV and recurrent state.
+
+On hbox, the two-CPU comparison used fresh processes, the registered 2B file and the optimized dev build. Each row below is one observation under shared workshop load. Timings include loading the model and writing or reading a private archive.
+
+| Request lengths | Initial prove | Layer replay prove | Initial verify | Layer replay verify |
+| --- | ---: | ---: | ---: | ---: |
+| 2 | 6.53 s | 6.91 s | 5.68 s | 5.70 s |
+| 1, 2, 4 | 13.50 s | 9.81 s | 5.91 s | 6.55 s |
+| 2, 2, 2, 2 | 16.29 s | 10.01 s | 6.02 s | 6.78 s |
+
+All three archives and result files matched the initial request-at-a-time implementation byte for byte. Proving four requests peaked at 992,784 KiB initially, 1,144,644 KiB with four full sequence states and 959,076 KiB with layer replay. The multi-request producer benefits most. A single reader can still run local inference more cheaply than verifying a proof.
+
+Two authorized readers fetched the same 22,207,380-byte file on loopback. One resumed from 393,216 bytes and fetched the remaining 21,814,164. After the first interruption the server was killed and restarted with that reader removed. Its saved prefix stayed unchanged while the second reader received 131,072 bytes. Restoring the roster and restarting again allowed both readers to resume concurrently. Both verified with the server offline. A separate model-backed check compared the three unequal prompts to the paid path's local forward. Another generated a correct zero matrix product under the requested transcript and confirmed that the reader rejected it at the first derived input.
+
+For a source checkout, run the model-backed checks alongside the transfer gate. These tests need the registered weights and are skipped by the ordinary model-free suite. The transfer gate also forces a file-size error after the first complete frame and checks that the CLI leaves no output or temporary file. Rust callers of the streaming prover must stage their own output until it succeeds.
+
+```sh
+export DSIG_THREADS=2 RAYON_NUM_THREADS=2 DREGG_BONSAI_2B_GGUF="$MODEL"
+cargo test --profile dev --locked -j2 -p dreggference-node --lib -- \
+  --ignored open_weight_matches_local_paid_prefill open_weight_valid_product_wrong_input \
+  --test-threads=1
+scripts/check-market-audit "$MODEL" "$NEW_PRIVATE_DIR"
+```
+
 ## Comparing local weights with registered openings
 
 The [projection probe](../../dreggference/crates/dreggference-node/src/bonsai_engine/meter/open_weight_probe.rs) checks a real two-token forward on the pinned Bonsai PTQ1 GGUF. It uses the existing integer projection path and activation quantization for both methods. It does not issue tokens, sample, fund a lease or change the model accepted by the service.
@@ -296,7 +362,9 @@ DREGG_BONSAI_2B_GGUF="$MODEL" DREGG_OPEN_CACHE="$PAID_RUN/operator/state/rows" \
   -p dreggference-node --lib registered_shared_auditor_cohort -- --ignored --nocapture --test-threads=1
 ```
 
-### Framed proof transfer
+### Framed proof transfer in the earlier experiment
+
+The experiment below uses the original projection-only transcript. To check sequence transitions against independently supplied prompts, use [the prefill commands](#verify-a-private-open-weight-prefill) above. The two transcripts share the OWP1 encoding and are not interchangeable.
 
 The [OWP1 codec](../../dreggference/crates/dreggference-node/src/bonsai_engine/meter/open_weight_wire.rs) carries complete OpenWeight projection proofs, including the weight binding, canonical extension-field elements, rounds and opened rows. It reuses the meter’s lossless signed block packing. The receiving auditor supplies dimensions independently and checks the activation domain and framing. Changing the order or shape changes the verification context. Each frame is bounded before allocating its activation vectors.
 
@@ -304,6 +372,6 @@ On a subsequent four-request stacked run, 63,456,008 bytes of raw opened rows (i
 
 ## Cross-protocol follow-ups
 
-* **Host retention.** Compact payout still requires ordered host history. The host uses complete snapshots and keeps up to 8,193 pins for the 8,192-leaf workshop checkpoint. An incremental store must reproduce the predecessor and the first accepted spend before reclaiming anything.
+* **Host retention.** To find the first accepted PayWord spend the SDK now probes pinned, structurally checked snapshots for the sorted spend marker. It avoids rebuilding the D12 tree at every midpoint. The head and selected transition still require full checks. Compact payout still requires ordered host history. The host uses complete snapshots and keeps up to 8,193 pins for the 8,192-leaf workshop checkpoint. An incremental store must reproduce the predecessor and the first accepted spend before reclaiming anything.
 * **Time and payment authority.** The funding observer signs a fresh challenge but uses a fixed slot. An independent advancing slot must travel with the accepted head and be checked again after a long computation. Exercise two orders, advance one to timeout while the other has pending work, and distinguish a new release from an already acknowledged payment. The SDK's delegated watch can schedule collection. It cannot sign a wallet spend.
 * **Other roles.** Keygate’s existing anonymous tab uses DRGPOOL2 and DRGTAB01, with a caller-supplied audit result. Pool5 would need a separate authority adapter binding a verified Powercall to the exact lease. Onion's relay gate meters cells separately. Require a proof retry to count actual relay traffic without advancing the inference meter twice. Neither integration is active here.
