@@ -9,7 +9,9 @@ if command -v swarm-build >/dev/null; then runner=(swarm-build); fi
 run() { "${runner[@]}" "$@"; }
 out=$(mktemp -d)
 echo "Consensus records in $out"
-export DEPARTURE_COMPILER="$out" POLICY_LEAN="$out/policy" RETENTION_SELECT="$out/select"
+# The consensus compiler's native tools, built by `lake build` in consensus/.
+lean_bin=$PWD/consensus/.lake/build/bin
+export DEPARTURE_COMPILER="$lean_bin" POLICY_LEAN="$lean_bin/policy" RETENTION_SELECT="$lean_bin/select"
 epoch=consensus/research/epoch
 bin=${CARGO_TARGET_DIR:-$PWD/consensus/target}/debug
 votor=${CARGO_TARGET_DIR:-$PWD/consensus/research/votor/target}/debug
@@ -65,18 +67,18 @@ if [[ $# == 0 ]]; then set -- core; fi
 for mode in "$@"; do
     case "$mode" in
         core|history|wallet|routes)
-            if [[ ! -x "$out/dispatch" ]]; then run consensus/compiler/build-wave.sh "$out"; fi ;;
+            (cd consensus && run lake build) ;;
     esac
     case "$mode" in
         linked) linked_finality ;;
         core)
-            run "$out/regression" "$out/recovery" "$out/dispatch"
-            run "$out/departure" check consensus/recovery/paired.json
+            run "$lean_bin/regression" "$lean_bin/recovery" "$lean_bin/dispatch"
+            run "$lean_bin/departure" check consensus/recovery/paired.json
             check --tests -- --test-threads=1
             check --bin policy-history -- --ignored --test-threads=1
             build --bin policy-history
             run "$bin/policy-history" tree
-            run "$bin/policy-history" consensus/policy/fixture consensus/policy/receiver.json --compiler "$out"
+            run "$bin/policy-history" consensus/policy/fixture consensus/policy/receiver.json --compiler "$lean_bin"
             require_tests book -p dreggference-sdk --lib -- pool_tab::row::rescue::
             require_tests rescue -p dreggference-node --lib -- chain::payword::rescue::
             require_tests cut -p dreggference-node --lib -- --ignored defense_journal::cut:: ;;
@@ -90,7 +92,7 @@ for mode in "$@"; do
                 "$out/sbf/dreggference_program.so" "$out/sbf/dreggference_col_dispute.so" "$out/capture"
             build --bin policy-history
             run "$bin/policy-history" "$out/capture" "$out/receiver.json" --enroll-local
-            HISTORY_WATERMARKS=$(run "$bin/policy-history" "$out/capture" "$out/receiver.json" --compiler "$out")
+            HISTORY_WATERMARKS=$(run "$bin/policy-history" "$out/capture" "$out/receiver.json" --compiler "$lean_bin")
             export HISTORY_WATERMARKS
             require_tests meter -p dreggference-node --lib -- \
                 --ignored --exact stream_dispute::tests::meter::signed_opening_after_policy_change ;;
@@ -105,7 +107,7 @@ for mode in "$@"; do
             build --bin route-compare
             pin=$("$bin/route-compare" pin)
             run "$bin/route-compare" "$RUN10_NATIVE" "$PUBLIC_AGENT_FIXTURES" "$RUN10_APPROVED" \
-                "$out/select" --save "$out/selected" > "$out/routes.json"
+                "$lean_bin/select" --save "$out/selected" > "$out/routes.json"
             run env -i PATH=/nonexistent FROZEN_CERT="$FROZEN_CERT" BANK_XOF="$BANK_XOF" \
                 "$bin/route-compare" resume "$out/selected" "$pin" --limit 20364 ;;
         join|joined)

@@ -5,8 +5,8 @@ cd "$(dirname "$0")/.."
 export CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 DSIG_THREADS=2 SWARM_MEM_MAX=8G
 runner=()
 if command -v swarm-build >/dev/null; then runner=(swarm-build); fi
-"${runner[@]}" bash consensus/compiler/build.sh
-export PERSONAL_COVERAGE_LEAN="$PWD/consensus/compiler/build/recovery"
+(cd consensus && "${runner[@]}" lake build recovery)
+export PERSONAL_COVERAGE_LEAN="$PWD/consensus/.lake/build/bin/recovery"
 "$PERSONAL_COVERAGE_LEAN" live
 "${runner[@]}" cargo test --locked --offline -j2 -p dreggference-sdk --lib personal::coverage
 "${runner[@]}" scripts/check-personal-continuation

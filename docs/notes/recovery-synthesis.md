@@ -15,9 +15,9 @@ Use a private Linux checkout with Lean 4.37.0-rc2. From the workshop root
 on hbox, run
 
 ```sh
-out=$(mktemp -d)
 export SWARM_MEM_MAX=4G
-swarm-build consensus/compiler/build-wave.sh "$out"
+(cd consensus && swarm-build lake build)
+out=consensus/.lake/build/bin
 "$out/recovery" pay 1 10 85 36 2 2078120
 "$out/recovery" ideas
 "$out/departure" check consensus/recovery/paired.json

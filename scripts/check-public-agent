@@ -33,8 +33,7 @@ export PUBLIC_AGENT_FIXTURES="$dest/evidence"
 "${runner[@]}" python3 -B "$bank/fragment_demo.py" build "$PUBLIC_AGENT_FIXTURES/public" --public
 "${runner[@]}" python3 -B "$bank/fragment_demo.py" build "$PUBLIC_AGENT_FIXTURES/proof"
 "${runner[@]}" python3 -B -m unittest discover -s "$src" -v
-"${runner[@]}" lean +leanprover/lean4:v4.37.0-rc2 -j2 "$src/Agent.lean"
-"${runner[@]}" lean +leanprover/lean4:v4.37.0-rc2 -j2 "$src/Reservations.lean"
+(cd consensus && "${runner[@]}" lake build PublicAgent)
 "${runner[@]}" python3 -B "$src/experiment.py" "$PUBLIC_AGENT_FIXTURES" --cert "$PUBLIC_AGENT_CERT" --save "$dest/run"
 "${runner[@]}" python3 -B "$src/late.py" "$PUBLIC_AGENT_FIXTURES" --cert "$PUBLIC_AGENT_CERT" --save "$dest/delayed"
 "${runner[@]}" python3 -B "$src/handoff.py" "$PUBLIC_AGENT_FIXTURES" --cert "$PUBLIC_AGENT_CERT" --save "$dest/bounded"

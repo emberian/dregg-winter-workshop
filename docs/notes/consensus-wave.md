@@ -108,8 +108,8 @@ At 24 extra slots and one competing lamport it reports both shortfalls.
 Raising latency to three slots leaves a 16-slot deficit.
 
 ```sh
-out=$(mktemp -d)
-SWARM_MEM_MAX=4G swarm-build consensus/compiler/build-wave.sh "$out"
+(cd consensus && SWARM_MEM_MAX=4G swarm-build lake build departure)
+out=consensus/.lake/build/bin
 "$out/departure" paired consensus/recovery/paired.json --delay 23
 # Expected refusal (exit 1), reporting one extra slot and one extra lamport.
 "$out/departure" paired consensus/recovery/paired.json --delay 24 --other 1

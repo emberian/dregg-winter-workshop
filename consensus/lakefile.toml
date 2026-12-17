@@ -1,0 +1,74 @@
+name = "consensus"
+version = "0.1.0"
+defaultTargets = ["ConsensusCompiler", "RetentionCheck", "PublicAgent", "recovery", "message", "dispatch", "policy",
+  "departure", "regression", "select", "receipt-activity"]
+
+# The consensus compiler: the decisions behind the native recovery, message, dispatch, policy,
+# departure and regression tools (`lake build` puts them in .lake/build/bin), and their proofs.
+[[lean_lib]]
+name = "ConsensusCompiler"
+srcDir = "compiler"
+roots = ["Audit", "Coordination", "Coverage", "Disclosure", "Dispatch", "Exit", "Explain", "Finish",
+  "Journal", "Live", "Message", "Portfolio", "Remedy", "RetainActivity", "Retention"]
+
+# Retention selection's proofs together with the activity it retains.
+[[lean_lib]]
+name = "RetentionCheck"
+srcDir = "retention"
+roots = ["RetentionAudit"]
+
+# Inputs from other parts of the workshop, under their own module names.
+[[lean_lib]]
+name = "RecoveryInputs"
+srcDir = "../docs/notes"
+roots = ["ExitLiquidity", "RecoveryRights"]
+
+[[lean_lib]]
+name = "ActivityInputs"
+srcDir = "../activities"
+roots = ["Core", "Lease", "Projection"]
+
+[[lean_lib]]
+name = "PublicAgent"
+srcDir = "../panzk/research/public_agent"
+roots = ["ReceiptActivity", "Agent", "Reservations"]
+
+[[lean_exe]]
+name = "recovery"
+srcDir = "compiler"
+root = "Main"
+
+[[lean_exe]]
+name = "message"
+srcDir = "compiler"
+root = "MessageCLI"
+
+[[lean_exe]]
+name = "dispatch"
+srcDir = "compiler"
+root = "DispatchCLI"
+
+[[lean_exe]]
+name = "policy"
+srcDir = "compiler"
+root = "PolicyHistory"
+
+[[lean_exe]]
+name = "departure"
+srcDir = "compiler"
+root = "Departure"
+
+[[lean_exe]]
+name = "regression"
+srcDir = "compiler"
+root = "Regression"
+
+[[lean_exe]]
+name = "select"
+srcDir = "retention"
+root = "Select"
+
+[[lean_exe]]
+name = "receipt-activity"
+srcDir = "../panzk/research/public_agent"
+root = "ReceiptActivity"
