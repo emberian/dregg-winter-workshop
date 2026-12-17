@@ -2,15 +2,18 @@
 //! (`dsig-v2/lean/Dsig/Verifier/WiringC.lean`, linked by `build.rs`).
 //!
 //! The compiled code works on `u64` handles and on tokens of a scratch list. This module supplies
-//! the operations it calls (`sw_mul`, `sw_add`, `sw_zero`, `sw_one`, `sw_coord`, `sw_eq`,
-//! `sw_word`, `sw_push`, `sw_get`) over an [`Arena`] whose address every call carries as its
+//! the operations it calls (`sw_mul`, `sw_add`, `sw_zero`, `sw_one`, `sw_is_zero`, `sw_coord`,
+//! `sw_eq`, `sw_word`, `sw_push`, `sw_get`) over an [`Arena`] whose address every call carries as its
 //! first argument, so the code keeps no global or thread-local state.
 //! `Dsig.Verifier.WiringCSound` relates the compiled kernels to the sums of
 //! `Dsig.Verifier.WiringSums` at the instance whose operations are the field's own and whose
 //! scratch list is a list; what this module must do for that to describe a run is:
 //!
-//! * `sw_mul`, `sw_add`: the product and the sum in `GF(2^320)`; `sw_zero`, `sw_one`: its
-//!   constants; `sw_coord(i)`: coordinate `i` of the point, zero past it; `sw_word(i)`: word `i`
+//! * `sw_mul`, `sw_add`: the product and the sum in `GF(2^320)` (a handle of an equal value
+//!   when an operand is zero: values never change, so any handle of the value will do);
+//!   `sw_zero`, `sw_one`: its constants; `sw_is_zero(h)`: true only when `h`'s value is zero (the
+//!   compiled code skips a product or a term then, which the model's `isZero_sound` covers);
+//!   `sw_coord(i)`: coordinate `i` of the point, zero past it; `sw_word(i)`: word `i`
 //!   of the statement ([`words`]), zero past it;
 //! * `sw_eq(b, n, i)`: `prod_{u < n} (bit u of i ? x_{b+u} : 1 + x_{b+u})`, coordinates past the
 //!   point reading zero (served from a table of the run once it has been read a few times);
@@ -54,6 +57,25 @@ pub(crate) struct Arena {
     eq: Vec<u32>,
     /// How often that run has been read without a table.
     eq_reads: Vec<u8>,
+    /// The operations the compiled code called since the counts were last cleared.
+    #[cfg(test)]
+    pub(crate) counts: Counts,
+}
+
+/// Calls of each operation (tests).
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Counts {
+    pub mul: u64,
+    pub add: u64,
+    /// `sw_eq` calls, then those that built a table and those that multiplied coordinates.
+    pub eq: u64,
+    pub eq_tables: u64,
+    pub eq_products: u64,
+    pub push: u64,
+    pub get: u64,
+    pub word: u64,
+    pub is_zero: u64,
 }
 
 impl Arena {
@@ -78,9 +100,15 @@ impl Arena {
             return self.zero();
         }
         if n > EQ_BITS {
-            let lo = self.eq(b, EQ_BITS, i);
+            // The high coordinates first: at a block's point they hold its selector bits, so for
+            // a position outside the block the factor is exactly zero and so is the product.
             let hi = self.eq(b.wrapping_add(EQ_BITS), n - EQ_BITS, i >> EQ_BITS);
-            let v = self.get(lo) * self.get(hi);
+            let hv = self.get(hi);
+            if hv == BinExt::ZERO {
+                return self.zero();
+            }
+            let lo = self.eq(b, EQ_BITS, i);
+            let v = self.get(lo) * hv;
             return self.push(v);
         }
         let i = i & ((1u64 << n) - 1);
@@ -91,12 +119,20 @@ impl Arena {
             }
             self.eq_reads[s] = self.eq_reads[s].saturating_add(1);
             if self.eq_reads[s] >= EQ_TABLE_AFTER && self.vals.len() + (1usize << n) < NONE as usize {
+                #[cfg(test)]
+                {
+                    self.counts.eq_tables += 1;
+                }
                 let start = self.vals.len();
                 let table = eq_table(&self.vals[b as usize..(b + n) as usize]);
                 self.vals.extend(table);
                 self.eq[s] = start as u32;
                 return start as u64 + i;
             }
+        }
+        #[cfg(test)]
+        {
+            self.counts.eq_products += 1;
         }
         let mut v = BinExt::ONE;
         for u in 0..n {
@@ -149,15 +185,53 @@ unsafe fn arena<'a>(cx: u64) -> &'a mut Arena {
 #[unsafe(no_mangle)]
 unsafe extern "C" fn sw_mul(cx: u64, a: u64, b: u64) -> u64 {
     let ar = unsafe { arena(cx) };
-    let v = ar.get(a) * ar.get(b);
-    ar.push(v)
+    #[cfg(test)]
+    {
+        ar.counts.mul += 1;
+    }
+    let (x, y) = (ar.get(a), ar.get(b));
+    if x == BinExt::ZERO || y == BinExt::ZERO {
+        return ar.zero();
+    }
+    ar.push(x * y)
 }
 
 #[unsafe(no_mangle)]
 unsafe extern "C" fn sw_add(cx: u64, a: u64, b: u64) -> u64 {
     let ar = unsafe { arena(cx) };
-    let v = ar.get(a) ^ ar.get(b);
-    ar.push(v)
+    #[cfg(test)]
+    {
+        ar.counts.add += 1;
+    }
+    let (x, y) = (ar.get(a), ar.get(b));
+    if x == BinExt::ZERO {
+        return b;
+    }
+    if y == BinExt::ZERO {
+        return a;
+    }
+    ar.push(x ^ y)
+}
+
+/// Whether `h` is zero: the operation `isZero` of `WiringC.Ops`, true only for a zero value. A
+/// handle that names no value fails the evaluation and reads as nonzero.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn sw_is_zero(cx: u64, h: u64) -> u8 {
+    let ar = unsafe { arena(cx) };
+    #[cfg(test)]
+    {
+        ar.counts.is_zero += 1;
+    }
+    if h == ar.zero() {
+        return 1;
+    }
+    match ar.vals.get(h as usize) {
+        Some(&v) => u8::from(v == BinExt::ZERO),
+        None => {
+            ar.failed = true;
+            0
+        }
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -178,17 +252,31 @@ unsafe extern "C" fn sw_coord(cx: u64, i: u64) -> u64 {
 
 #[unsafe(no_mangle)]
 unsafe extern "C" fn sw_eq(cx: u64, b: u64, n: u64, i: u64) -> u64 {
-    unsafe { arena(cx) }.eq(b, n, i)
+    let ar = unsafe { arena(cx) };
+    #[cfg(test)]
+    {
+        ar.counts.eq += 1;
+    }
+    ar.eq(b, n, i)
 }
 
 #[unsafe(no_mangle)]
 unsafe extern "C" fn sw_word(cx: u64, i: u64) -> u64 {
-    unsafe { arena(cx) }.words.get(i as usize).copied().unwrap_or(0)
+    let ar = unsafe { arena(cx) };
+    #[cfg(test)]
+    {
+        ar.counts.word += 1;
+    }
+    ar.words.get(i as usize).copied().unwrap_or(0)
 }
 
 #[unsafe(no_mangle)]
 unsafe extern "C" fn sw_push(cx: u64, t: u64, h: u64) -> u64 {
     let ar = unsafe { arena(cx) };
+    #[cfg(test)]
+    {
+        ar.counts.push += 1;
+    }
     if t != ar.scratch.len() as u64 || (h as usize) >= ar.vals.len() {
         ar.failed = true;
         return ar.scratch.len() as u64;
@@ -200,6 +288,10 @@ unsafe extern "C" fn sw_push(cx: u64, t: u64, h: u64) -> u64 {
 #[unsafe(no_mangle)]
 unsafe extern "C" fn sw_get(cx: u64, t: u64, i: u64) -> u64 {
     let ar = unsafe { arena(cx) };
+    #[cfg(test)]
+    {
+        ar.counts.get += 1;
+    }
     if i >= t || t > ar.scratch.len() as u64 {
         ar.failed = true;
         return ar.zero();

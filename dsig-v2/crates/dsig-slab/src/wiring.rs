@@ -2821,6 +2821,183 @@ mod compact_wiring_tests {
         }
     }
 
+    /// The Solana bank step's wiring (`SOLANA_STEP_DIR/solana_bank_step.slcl`; its public words a
+    /// fixed pattern, which moves only the values of the constants) evaluated as the receiver does:
+    /// `W~` at a point of every touched block (its own variables random, its selector bits above)
+    /// and the target, by this module and by the compiled Lean evaluator, which must agree. Prints
+    /// the fastest of five passes of each (run with `DSIG_THREADS=1`) and the compiled code's
+    /// operation counts.
+    #[cfg(feature = "lean-wiring")]
+    #[test]
+    #[ignore = "needs SOLANA_STEP_DIR holding the emitted bank step circuit"]
+    fn bank_step_weight_evaluators_timed() {
+        use crate::slab_circuit::LoadedSlabCircuit;
+        use crate::wiring_lean::{Arena, words};
+        use std::time::Instant;
+        let dirs = std::env::var("SOLANA_STEP_DIR").expect("SOLANA_STEP_DIR");
+        let path = dirs
+            .split(':')
+            .map(|d| std::path::Path::new(d).join("solana_bank_step.slcl"))
+            .find(|p| p.is_file())
+            .expect("a directory of SOLANA_STEP_DIR holds solana_bank_step.slcl");
+        let circuit = LoadedSlabCircuit::from_slcl_bytes(&std::fs::read(path).unwrap()).unwrap();
+        let io: Vec<u64> = (0..circuit.pub_io_words().len() as u64)
+            .map(|i| (i + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 32)
+            .collect();
+        let plan = circuit.build_plan(&io).unwrap();
+        let (layout, w) = (&plan.layout, &plan.wiring);
+        let n = layout.bit_vars();
+        let columns = |count: usize, width: usize, stride: usize| {
+            count >= 2 && width == 1 && stride.is_power_of_two() && (3..=n.min(20)).contains(&(stride.trailing_zeros() as usize))
+        };
+        let sides: Vec<(usize, usize, usize, usize)> = w
+            .strided_copies
+            .iter()
+            .flat_map(|s| [(s.count, s.bit_width, s.src_bit, s.src_stride), (s.count, s.bit_width, s.dst_bit, s.dst_stride)])
+            .chain(w.strided_zeros.iter().map(|s| (s.count, s.bit_width, s.start_bit, s.stride)))
+            .collect();
+        let column_sides: Vec<_> = sides.iter().filter(|s| columns(s.0, s.1, s.3)).collect();
+        let mut keys: Vec<_> = column_sides.iter().map(|s| (s.3.trailing_zeros(), s.0, s.2 >> s.3.trailing_zeros())).collect();
+        keys.sort_unstable();
+        keys.dedup();
+        println!(
+            "bank step wiring: table 2^{n}; lists equal {} fixed {} word_copies {} fixed_words {} subword_copies {} \
+             subword_fixed {} strided_copies {} strided_zeros {} slices {}; strided sides {}, of them column sides {} \
+             with {} distinct (bits, count, base); threads {}",
+            w.equal.len(),
+            w.fixed.len(),
+            w.word_copies.len(),
+            w.fixed_words.len(),
+            w.subword_copies.len(),
+            w.subword_fixed.len(),
+            w.strided_copies.len(),
+            w.strided_zeros.len(),
+            w.fixed_word_slices.len(),
+            sides.len(),
+            column_sides.len(),
+            keys.len(),
+            par::threads(),
+        );
+        let mut t = BinTranscript::new(b"bank-step-wiring");
+        let ch = w.weights(layout, &mut t).unwrap();
+        let blocks = cover(layout);
+        let touched = w.touched_blocks(&blocks);
+        let points: Vec<Vec<BinExt>> = (0..blocks.len())
+            .filter(|&i| touched[i])
+            .map(|i| {
+                let (off, vars) = blocks[i];
+                block_table_point(&t.challenge_exts(vars), off, vars, n)
+            })
+            .collect();
+        println!("touched blocks {}, mu {}", points.len(), ch.r.len());
+        let fastest = |f: &mut dyn FnMut()| {
+            (0..5)
+                .map(|_| {
+                    let t0 = Instant::now();
+                    f();
+                    t0.elapsed().as_secs_f64() * 1e3
+                })
+                .fold(f64::INFINITY, f64::min)
+        };
+        let want: Vec<BinExt> = points.iter().map(|p| w.eval_weight_at_rho(&ch, p)).collect();
+        let mut arena = Arena::for_statement(words(w, n));
+        let mut mu = 0;
+        let mu_ms = fastest(&mut || mu = arena.mu().expect("the blocks are placed"));
+        assert_eq!(mu, ch.r.len());
+        let got: Vec<BinExt> = points.iter().map(|p| arena.weight(mu, &ch.r, p).expect("evaluated")).collect();
+        assert_eq!(got, want);
+        assert_eq!(arena.target(mu, &ch.r), Some(w.target(&ch)));
+        let rust_w = fastest(&mut || {
+            for p in &points {
+                std::hint::black_box(w.eval_weight_at_rho(&ch, p));
+            }
+        });
+        let lean_w = fastest(&mut || {
+            for p in &points {
+                std::hint::black_box(arena.weight(mu, &ch.r, p));
+            }
+        });
+        let rust_t = fastest(&mut || {
+            std::hint::black_box(w.target(&ch));
+        });
+        let lean_t = fastest(&mut || {
+            std::hint::black_box(arena.target(mu, &ch.r));
+        });
+        println!(
+            "W~ at {} block points: Rust {rust_w:.2} ms, compiled {lean_w:.2} ms; target: Rust {rust_t:.3} ms, \
+             compiled {lean_t:.3} ms; mu: compiled {mu_ms:.3} ms",
+            points.len()
+        );
+        for (k, p) in points.iter().enumerate() {
+            arena.counts = Default::default();
+            let t0 = Instant::now();
+            arena.weight(mu, &ch.r, p);
+            let lean = t0.elapsed().as_secs_f64() * 1e3;
+            let t0 = Instant::now();
+            std::hint::black_box(w.eval_weight_at_rho(&ch, p));
+            let rust = t0.elapsed().as_secs_f64() * 1e3;
+            println!("block {k}: Rust {rust:.3} ms, compiled {lean:.3} ms, {:?}", arena.counts);
+        }
+        arena.counts = Default::default();
+        arena.target(mu, &ch.r);
+        println!("target: {:?}", arena.counts);
+
+        // The strided sides alone at the first block's point, and how many sides meet each block.
+        let p0 = &points[0];
+        let parts = |&(count, width, _, _): &(usize, usize, usize, usize)| {
+            let bv = ceil_log2(width);
+            (bv, ceil_log2(count))
+        };
+        let rust_s = fastest(&mut || {
+            for s in &sides {
+                let (bv, kv) = parts(s);
+                std::hint::black_box(eval_strided_side(&ch.r[bv..bv + kv], s.0, &ch.r[..bv], s.1, p0, s.2, s.3));
+            }
+        });
+        let mut side_arena = Arena::default();
+        let lean_s = fastest(&mut || {
+            for s in &sides {
+                let (bv, kv) = parts(s);
+                std::hint::black_box(crate::wiring_lean::strided_side(
+                    &mut side_arena,
+                    &ch.r[bv..bv + kv],
+                    s.0,
+                    &ch.r[..bv],
+                    s.1,
+                    p0,
+                    s.2,
+                    s.3,
+                ));
+            }
+        });
+        let mut odd = std::collections::BTreeMap::new();
+        for s in &sides {
+            let (bv, _) = parts(s);
+            let st = s.3 >> bv;
+            *odd.entry((s.1, bv, if st == 0 { 0 } else { st >> st.trailing_zeros() }, s.0)).or_insert(0usize) += 1;
+        }
+        println!("strided sides at block 0: Rust {rust_s:.2} ms, compiled {lean_s:.2} ms; (width, B, odd stride, count) -> sides: {odd:?}");
+        for i in (0..blocks.len()).filter(|&i| touched[i]) {
+            let meet = sides
+                .iter()
+                .filter(|s| {
+                    let mut hit = vec![false; blocks.len()];
+                    mark_progression(&blocks, &mut hit, s.2, s.3, s.0, s.1);
+                    hit[i]
+                })
+                .count();
+            let (off, vars) = blocks[i];
+            let inside = |p: usize| p >= off && p < off + (1 << vars);
+            let copies = w.subword_copies.iter().filter(|&&(p, q, _)| inside(p) || inside(q)).count();
+            println!(
+                "block {:?}: {meet} of {} strided sides and {copies} of {} subword copies meet it",
+                blocks[i],
+                sides.len(),
+                w.subword_copies.len()
+            );
+        }
+    }
+
     #[test]
     fn compact_sublinear_weight_eval_matches_scattered_mle_exact() {
         let (layout, w, _words, _) = rich_fixture();

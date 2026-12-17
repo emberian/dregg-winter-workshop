@@ -16,6 +16,10 @@ its own). Operations are a type class specialised at each use and are
 ## The operations
 
 * `mul`, `add`, `zero`, `one`: the field.
+* `isZero h`: true only if `h` is zero (it may answer false for a zero). A
+  kernel skips a product whose first factor it says is zero (`mulz`): at a
+  block's point the selector coordinates are 0 or 1, so the factors of most
+  positions outside the block are exactly zero.
 * `coord i`: coordinate `i` of the point. The caller lays the point out (for
   wiring: the constraint point `r`, then the table point `ρ`); a kernel is
   given the first coordinate of each vector it reads.
@@ -63,6 +67,7 @@ set_option autoImplicit false
 @[extern "sw_word", never_extract] opaque cWord : UInt64 → UInt64 → UInt64
 @[extern "sw_push", never_extract] opaque cPush : UInt64 → UInt64 → UInt64 → UInt64
 @[extern "sw_get", never_extract] opaque cGet : UInt64 → UInt64 → UInt64 → UInt64
+@[extern "sw_is_zero", never_extract] opaque cIsZero : UInt64 → UInt64 → Bool
 
 /-- The operations the kernels are written over: handles `H`, scratch tokens `T`. -/
 class Ops (H : Type) (T : outParam Type) where
@@ -76,6 +81,7 @@ class Ops (H : Type) (T : outParam Type) where
   push : T → H → T
   get : T → UInt64 → H
   len : T → UInt64
+  isZero : H → Bool
 
 /-- A handle of the evaluation whose state the caller passes as `cx`. -/
 def Hd (_ : UInt64) : Type := UInt64
@@ -84,7 +90,8 @@ def Hd (_ : UInt64) : Type := UInt64
 def Tk (_ : UInt64) : Type := UInt64
 
 instance instHd (cx : UInt64) : Ops (Hd cx) (Tk cx) :=
-  ⟨cMul cx, cAdd cx, cZero cx, cOne cx, cCoord cx, cEq cx, cWord cx, cPush cx, cGet cx, fun t => t⟩
+  ⟨cMul cx, cAdd cx, cZero cx, cOne cx, cCoord cx, cEq cx, cWord cx, cPush cx, cGet cx, fun t => t,
+    cIsZero cx⟩
 
 theorem sub_succ_lt {i n : UInt64} (h : i < n) : (n - (i + 1)).toNat < (n - i).toNat := by
   have h' : i.toNat < n.toNat := UInt64.lt_iff_toNat_lt.1 h
@@ -122,6 +129,9 @@ local infixl:70 " ⊠ " => Ops.mul
 @[inline] def zero : H := Ops.zero
 @[inline] def one : H := Ops.one
 
+/-- `a ⊠ b`, skipping the product, and `b`, when `a` is zero. -/
+@[inline] def mulz (a b : H) : H := if Ops.isZero a then zero else a ⊠ b
+
 /-- The last entry of the scratch list: a kernel's result. -/
 @[inline] def top (t : T) : H := Ops.get t (Ops.len (H := H) t - 1)
 
@@ -151,7 +161,7 @@ of the row. -/
 @[inline] def term (t : T) (row L s : UInt64) (bb cb ncmp : Bool) (nc : UInt64) (u e : Bool) (p : H) : H :=
   let tt := 2 * nc + b2u e
   let m := b2u bb + (if u then s else 0)
-  if m ≤ tt && tt - m < L then p ⊠ src t row L cb u ncmp (tt - m) else zero
+  if m ≤ tt && tt - m < L then mulz p (src t row L cb u ncmp (tt - m)) else zero
 
 /-- Cell `nc` of class `ncmp` in the next row; `p u e` is the weight of
 instance bit `u` and position bit `e`. -/
@@ -189,7 +199,7 @@ the `K` coordinates from `zb`, `w` the `n` from `wb`, for `K ≤ n`, `K < 64`,
   let L := s + 2
   let t1 := run (H := H) t zb wb K L s base (if full then 0 else count) full
   let row := Ops.len (H := H) t1 - 2 * L
-  Ops.push t1 (sum L fun c => cell t1 row L full c ⊠ (Ops.eq (wb + K) (n - K) ((base >>> K) + c) : H))
+  Ops.push t1 (sum L fun c => mulz (cell t1 row L full c) (Ops.eq (wb + K) (n - K) ((base >>> K) + c) : H))
 
 /-- The first set bit of `x` from bit `k` on, at most 63. -/
 def tzFrom (x k : UInt64) : UInt64 :=
@@ -213,7 +223,7 @@ the count small, the sum is taken term by term. -/
     let t1 := affine (H := H) t zb K (wb + tz) (n - tz) (base >>> tz) s count
     Ops.push t1 ((Ops.eq wb tz base : H) ⊠ top t1)
   else
-    Ops.push t (sum count fun k => (Ops.eq zb K k : H) ⊠ Ops.eq wb n (base + k * stride))
+    Ops.push t (sum count fun k => mulz (Ops.eq wb n (base + k * stride) : H) (Ops.eq zb K k))
 
 /-- The rows of a run of `width` bits from bit `lo` of a block of `2^B` positions
 (`WiringSums.bitRun`), for `lo < 2^B`, `1 ≤ width ≤ 2^B`, `B < 64`: bit weights the
@@ -230,7 +240,7 @@ pushed (`WiringSums.stridedSide`): `rk` the `K` coordinates from `rkb`, `rb` the
 the run splits into its part in the block of `start` and its part in the next
 (`bitRun`), each times a `strideSum` over the instances (the second is skipped
 when the run stays in its block); otherwise the sum is taken term by term. -/
-@[specialize] def stridedSide (t : T) (rkb K rbb B wb n start stride count width : UInt64) : T :=
+@[specialize] def stridedSideCore (t : T) (rkb K rbb B wb n start stride count width : UInt64) : T :=
   if B < 64 && B ≤ n && n ≤ 64 && low stride B == 0 && 1 ≤ width && width ≤ pow2 B
       && start < pow2 62 then
     let lo := low start B
@@ -245,7 +255,23 @@ when the run stays in its block); otherwise the sum is taken term by term. -/
     Ops.push t3 (d0 ⊠ top t2 ⊞ d1 ⊠ top t3)
   else
     Ops.push t (sum count fun k => sum width fun b =>
-      (Ops.eq rkb K k : H) ⊠ Ops.eq rbb B b ⊠ Ops.eq wb n (start + k * stride + b))
+      mulz (Ops.eq wb n (start + k * stride + b) : H) ((Ops.eq rkb K k : H) ⊠ Ops.eq rbb B b))
+
+/-- The number of significant bits of `x`, zero for zero. -/
+@[inline] def bitLen (x : UInt64) : UInt64 := if x == 0 then 0 else UInt64.log2 x + 1
+
+/-- `stridedSideCore`, or zero without it when every position `start + k · stride + b` has the
+same bits from bit `h` on as `start` and `eq(w_{≥ h}, start / 2^h)` is zero: then each term has
+that factor (`WiringSumsSplit.eqVec_split`). At a block's point the coordinates from `h` on are
+mostly selector bits, so a side away from the block costs one test. -/
+@[specialize] def stridedSide (t : T) (rkb K rbb B wb n start stride count width : UInt64) : T :=
+  let last := start + (count - 1) * stride + (width - 1)
+  let h := bitLen (start ^^^ last)
+  if count != 0 && width != 0 && start < pow2 62 && stride < pow2 30 && count ≤ pow2 30
+      && width ≤ pow2 30 && h < 64 && h ≤ n && start >>> h == last >>> h
+      && Ops.isZero (Ops.eq (wb + h) (n - h) (start >>> h) : H) then
+    Ops.push t (zero : H)
+  else stridedSideCore (H := H) t rkb K rbb B wb n start stride count width
 
 /-! ## A key's wiring: the statement's words
 
@@ -327,7 +353,9 @@ theorem pred_lt {v lo : UInt64} (h : lo < v) : (v - 1).toNat < v.toNat := by
 
 /-- The variables of item `j`; 255 when it is not a block. -/
 @[inline] def itemVars (H : Type) {T : Type} [Ops H T] (j : UInt64) : UInt64 :=
-  if itemOn H j then itemB H j + itemK H j else 255
+  let c := itemCount H j
+  let w := itemWidth H j
+  if c != 0 && w != 0 then clog w + clog c else 255
 
 /-- The index space the blocks take from item `j` on, added to `acc`; `2^64 - 1` when a block has
 more than 62 variables or the sum passes `2^63` (`place_compact_blocks` refuses those). -/
@@ -407,25 +435,30 @@ variables. -/
   let w (x : UInt64) : H := Ops.eq (wb + 6) (n - 6) x
   if j == 0 then
     if tgt then zero
-    else sum (cnt H 0) fun k => e k ⊠ (Ops.eq wb n (rd H (10 + 2 * k)) ⊞ Ops.eq wb n (rd H (10 + 2 * k + 1)))
+    else sum (cnt H 0) fun k => mulz (Ops.eq wb n (rd H (10 + 2 * k)) ⊞ Ops.eq wb n (rd H (10 + 2 * k + 1))) (e k)
   else if j == 1 then
-    if tgt then sumIf (cnt H 1) (fun k => rd H (oFx H + 2 * k + 1) != 0) e
-    else sum (cnt H 1) fun k => e k ⊠ Ops.eq wb n (rd H (oFx H + 2 * k))
+    let o := oFx H
+    if tgt then sumIf (cnt H 1) (fun k => rd H (o + 2 * k + 1) != 0) e
+    else sum (cnt H 1) fun k => mulz (Ops.eq wb n (rd H (o + 2 * k))) (e k)
   else if j == 2 then
+    let o := oWc H
     if tgt then zero
     else Ops.get t (tb + 2 * 63) ⊠
-      sum (cnt H 2) fun k => e k ⊠ (w (rd H (oWc H + 2 * k)) ⊞ w (rd H (oWc H + 2 * k + 1)))
+      sum (cnt H 2) fun k => mulz (w (rd H (o + 2 * k)) ⊞ w (rd H (o + 2 * k + 1))) (e k)
   else if j == 3 then
-    if tgt then sum (cnt H 3) fun k => e k ⊠ bitsAt (rd H (oFw H + 2 * k + 1)) 64
-    else Ops.get t (tb + 2 * 63) ⊠ sum (cnt H 3) fun k => e k ⊠ w (rd H (oFw H + 2 * k))
+    let o := oFw H
+    if tgt then sum (cnt H 3) fun k => e k ⊠ bitsAt (rd H (o + 2 * k + 1)) 64
+    else Ops.get t (tb + 2 * 63) ⊠ sum (cnt H 3) fun k => mulz (w (rd H (o + 2 * k))) (e k)
   else if j == 4 then
+    let o := oSc H
     if tgt then zero
     else sum (cnt H 4) fun k =>
-      e k ⊠ (runAt t tb wb n (rd H (oSc H + 3 * k)) (rd H (oSc H + 3 * k + 2))
-        ⊞ runAt t tb wb n (rd H (oSc H + 3 * k + 1)) (rd H (oSc H + 3 * k + 2)))
+      let len := rd H (o + 3 * k + 2)
+      mulz (runAt t tb wb n (rd H (o + 3 * k)) len ⊞ runAt t tb wb n (rd H (o + 3 * k + 1)) len) (e k)
   else
-    if tgt then sum (cnt H 5) fun k => e k ⊠ bitsAt (rd H (oSf H + 3 * k + 1)) (rd H (oSf H + 3 * k + 2))
-    else sum (cnt H 5) fun k => e k ⊠ runAt t tb wb n (rd H (oSf H + 3 * k)) (rd H (oSf H + 3 * k + 2))
+    let o := oSf H
+    if tgt then sum (cnt H 5) fun k => e k ⊠ bitsAt (rd H (o + 3 * k + 1)) (rd H (o + 3 * k + 2))
+    else sum (cnt H 5) fun k => mulz (runAt t tb wb n (rd H (o + 3 * k)) (rd H (o + 3 * k + 2))) (e k)
 
 /-- Push `hiScale ·` the sum (or target share) of item `j` placed at `base`. -/
 @[specialize] def blockAt (tgt : Bool) (t : T) (mu n tb j base : UInt64) : T :=
