@@ -256,10 +256,10 @@ theorem Expr.constOf?_eval (env : Env) : ∀ (d : Nat) (e : Expr) (n : Nat),
       rw [Expr.constOf?_eval env d a x hx, Expr.constOf?_eval env d b y hy, toU256_toNat]
     · cases h
   | 0, .op2 _ _ _, _, h => by simp [Expr.constOf?] at h
-  | 0, .arg _, _, h | 0, .env _, _, h | 0, .obs _, _, h | 0, .op1 _ _, _, h | 0, .op3 _ _ _ _, _, h
+  | 0, .arg _ _, _, h | 0, .env _, _, h | 0, .obs _, _, h | 0, .op1 _ _, _, h | 0, .op3 _ _ _ _, _, h
   | 0, .keccak _, _, h | 0, .load _ _, _, h | 0, .word _, _, h | 0, .rdsize _, _, h => by
     simp [Expr.constOf?] at h
-  | _ + 1, .arg _, _, h | _ + 1, .env _, _, h | _ + 1, .obs _, _, h | _ + 1, .op1 _ _, _, h
+  | _ + 1, .arg _ _, _, h | _ + 1, .env _, _, h | _ + 1, .obs _, _, h | _ + 1, .op1 _ _, _, h
   | _ + 1, .op3 _ _ _ _, _, h | _ + 1, .keccak _, _, h | _ + 1, .load _ _, _, h | _ + 1, .word _, _, h
   | _ + 1, .rdsize _, _, h => by simp [Expr.constOf?] at h
 

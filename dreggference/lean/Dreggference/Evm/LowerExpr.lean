@@ -29,7 +29,8 @@ computed, newest first, so a subterm that occurs again (the lifter's expressions
 exponential as trees) is found by `Inputs.find` and lowered once. `Inputs.find` compares through
 `Expr.decEqP`, which answers at once for two pointers to the same node.
 
-What the lowering does not take (an atom missing from `ins`, a storage key missing from `L`,
+What the lowering does not take (an atom missing from `ins`, which is where a call data word at a
+computed offset lands: the path's plan holds atoms only for call data at literal offsets, a storage key missing from `L`,
 `EXP` by an operand, `BLOCKHASH`, `BLOBHASH`, `MLOAD` of more than 32 composed bytes, the return
 data size) emits `failRow`, a row no witness satisfies.
 So the decision "everything on the path is lowered" is made during the one memoised lowering
@@ -74,7 +75,8 @@ def Expr.decEqP (a b : Expr) : Decidable (a = b) :=
   withPtrEqDecEq withPtrEq (fun _ _ _ _ => rfl) a b fun _ =>
     match a, b with
     | .lit n, .lit m => decOf (Expr.lit.injEq n m) inferInstance
-    | .arg n, .arg m => decOf (Expr.arg.injEq n m) inferInstance
+    | .arg b n, .arg b' m =>
+      decAndThen (Expr.arg.injEq b n b' m) (Expr.decEqP b b') fun _ => inferInstance
     | .env n, .env m => decOf (Expr.env.injEq n m) inferInstance
     | .obs n, .obs m => decOf (Expr.obs.injEq n m) inferInstance
     | .rdsize n, .rdsize m => decOf (Expr.rdsize.injEq n m) inferInstance
@@ -103,9 +105,10 @@ def Data.decEqP (a b : Data) : Decidable (a = b) :=
       decAndThen (Data.part.injEq e s l xs e' s' l' xs') (Expr.decEqP e e') fun _ =>
         decAndThen rfl inferInstance fun _ => decAndThen rfl inferInstance fun _ =>
           Data.decEqP xs xs'
-    | .cd o l xs, .cd o' l' xs' =>
-      decAndThen (Data.cd.injEq o l xs o' l' xs') inferInstance fun _ =>
-        decAndThen rfl inferInstance fun _ => Data.decEqP xs xs'
+    | .cd b o l xs, .cd b' o' l' xs' =>
+      decAndThen (Data.cd.injEq b o l xs b' o' l' xs') (Expr.decEqP b b') fun _ =>
+        decAndThen rfl inferInstance fun _ => decAndThen rfl inferInstance fun _ =>
+          Data.decEqP xs xs'
     | .lit bs xs, .lit bs' xs' =>
       decAndThen (Data.lit.injEq bs xs bs' xs') inferInstance fun _ => Data.decEqP xs xs'
     | .rd j o l xs, .rd j' o' l' xs' =>
@@ -480,8 +483,8 @@ def compileData (L : Loads) (m : Memo) (o : Nat) (d : Data) : SlabM (List (Nat �
     let p ← placePieceW o r.1 s (min l 32)
     let rs ← compileData L r.2 (o + l) xs
     return (p ++ rs.1, rs.2)
-  | .cd c l xs => do
-    let p ← chunksW (fun c' => m.ins.find (.arg c')) o c l
+  | .cd b c l xs => do
+    let p ← chunksW (fun c' => m.ins.find (.arg b c')) o c l
     let rs ← compileData L m (o + l) xs
     return (p ++ rs.1, rs.2)
   | .rd j c l xs => do
@@ -514,7 +517,7 @@ def compileWord (L : Loads) (m : Memo) (d : Data) : SlabM (List SlabLin × Memo)
     let r ← addW (litLins (Bytes.toNat bs * 256 ^ xs.size)) rs.1
     return (r, rs.2)
   | .zeros _ xs => compileWord L m xs
-  | .cd o l xs => match m.ins.find (.arg o) with
+  | .cd b o l xs => match m.ins.find (.arg b o) with
     | some ls => do
       let v ← pieceW ls 0 l xs.size
       let rs ← compileWord L m xs
@@ -967,7 +970,7 @@ theorem compileE_sound (w : Nat → BitVec 64) (env : Env) (L : Loads) (hL : Loa
       rw [Bytes.toU256_eq _ (by rw [Data.length_bytes]; exact hd)]
       exact hr
     · exact (failW_sound w).step fun _ h => h.elim
-  | .arg _ | .env _ | .obs _ | .rdsize _ =>
+  | .arg _ _ | .env _ | .obs _ | .rdsize _ =>
     rw [compileE.eq_def, hf]
     exact (failW_sound w).step fun _ h => h.elim
 termination_by sizeOf e
@@ -1013,21 +1016,22 @@ theorem compileData_sound (w : Nat → BitVec 64) (env : Env) (L : Loads) (hL : 
         rw [Nat.min_eq_right (by omega), e, atB_append, atB_replicate, UInt8.xor_zero]
     rw [placed_append, hpw p, hpiece, atB_append, atB_append, atB_replicate, List.length_replicate,
       length_sliceD, UInt8.zero_xor, UInt8.xor_assoc, hrs p]
-  | .cd c l xs =>
+  | .cd b c l xs =>
     rw [compileData.eq_def]
-    have hget : ∀ c' ls, m.ins.find (.arg c') = some ls →
-        Holds w ls (Bytes.toU256 (Jaune.List.sliceD env.ctx.calldata c' 32 0)) :=
+    have hget : ∀ c' ls, m.ins.find (.arg b c') = some ls →
+        Holds w ls (Bytes.toU256 (Jaune.List.sliceD (env.ctx.calldata.drop (b.eval env).toNat) c' 32 0)) :=
       fun c' ls h => by
-        have ha : Holds w ls ((Expr.arg c').eval env) := hm _ ls (Inputs.find_mem h)
-        rwa [show (Expr.arg c').eval env =
-          Bytes.toU256 (Jaune.List.sliceD env.ctx.calldata c' 32 0) from rfl] at ha
-    apply (chunksW_sound w _ env.ctx.calldata hget o c l).step; intro pw hpw
+        have ha : Holds w ls ((Expr.arg b c').eval env) := hm _ ls (Inputs.find_mem h)
+        rwa [show (Expr.arg b c').eval env =
+          Bytes.toU256 (Jaune.List.sliceD env.ctx.calldata ((b.eval env).toNat + c') 32 0) from rfl,
+          ← sliceD_drop_base] at ha
+    apply (chunksW_sound w _ _ hget o c l).step; intro pw hpw
     apply (compileData_sound w env L hL m hm (o + l) xs).step; intro rs ⟨hrs, hmemo, hkeys⟩
     apply SlabSound.pure
     refine ⟨fun p => ?_, hmemo, hkeys⟩
     show TrieKeccak.placed w (pw ++ rs.1) p ^^^ atB o (List.replicate l 0 ++ xs.cbytes) p =
-      atB o (Jaune.List.sliceD env.ctx.calldata c l 0 ++ xs.bytes env) p
-    rw [placed_append, hpw p, atB_append, atB_append, atB_replicate, List.length_replicate,
+      atB o (Jaune.List.sliceD env.ctx.calldata ((b.eval env).toNat + c) l 0 ++ xs.bytes env) p
+    rw [← sliceD_drop_base, placed_append, hpw p, atB_append, atB_append, atB_replicate, List.length_replicate,
       length_sliceD, UInt8.zero_xor, UInt8.xor_assoc, hrs p]
   | .rd j c l xs =>
     rw [compileData.eq_def]
@@ -1123,23 +1127,24 @@ theorem compileWord_sound (w : Nat → BitVec 64) (env : Env) (L : Loads) (hL : 
       show Bytes.toNat (List.replicate l 0 ++ xs.bytes env) = _
       rw [toNat_app, toNat_rep0, Nat.zero_mul, Nat.zero_add]
     rw [hb]; exact hr
-  | .cd o l xs =>
-    have hs : Data.size (.cd o l xs) = l + xs.size := rfl
+  | .cd b o l xs =>
+    have hs : Data.size (.cd b o l xs) = l + xs.size := rfl
     rw [compileWord.eq_def]
     dsimp only
-    rcases hf : m.ins.find (.arg o) with _ | ls
+    rcases hf : m.ins.find (.arg b o) with _ | ls
     · exact (failW_sound w).step fun _ h => h.elim
-    · have ha : Holds w ls ((Expr.arg o).eval env) := hm _ ls (Inputs.find_mem hf)
+    · have ha : Holds w ls ((Expr.arg b o).eval env) := hm _ ls (Inputs.find_mem hf)
       apply (pieceW_sound w ha 0 l xs.size (by omega)).step; intro v hv
-      rw [show (Expr.arg o).eval env = Bytes.toU256 (Jaune.List.sliceD env.ctx.calldata o 32 0) from rfl,
+      rw [show (Expr.arg b o).eval env = Bytes.toU256
+          (Jaune.List.sliceD env.ctx.calldata ((b.eval env).toNat + o) 32 0) from rfl,
         toNat_sliceD_word _ _ _ (by omega)] at hv
       apply (compileWord_sound w env L hL m hm xs (by omega)).step; intro rs ⟨hrs, hmr, hk⟩
       have hR := Bytes.toNat_lt (xs.bytes env)
       rw [Data.length_bytes] at hR
-      have hb : Bytes.toNat ((Data.cd o l xs).bytes env) =
-          Bytes.toNat (Jaune.List.sliceD env.ctx.calldata o l 0) * 256 ^ xs.size +
+      have hb : Bytes.toNat ((Data.cd b o l xs).bytes env) =
+          Bytes.toNat (Jaune.List.sliceD env.ctx.calldata ((b.eval env).toNat + o) l 0) * 256 ^ xs.size +
             Bytes.toNat (xs.bytes env) := by
-        show Bytes.toNat (Jaune.List.sliceD env.ctx.calldata o l 0 ++ xs.bytes env) = _
+        show Bytes.toNat (Jaune.List.sliceD env.ctx.calldata ((b.eval env).toNat + o) l 0 ++ xs.bytes env) = _
         rw [toNat_app, Data.length_bytes]
       apply (word_add hv hrs hR (hb ▸ bytes_lt env _ hd)).step; intro r hr
       exact SlabSound.pure w _ ⟨hb ▸ hr, hmr, hk⟩

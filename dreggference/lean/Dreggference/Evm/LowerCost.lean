@@ -95,7 +95,8 @@ def Data.exprs : Data → List Expr
   | .nil => []
   | .cons w ws => w :: ws.exprs
   | .part e _ _ ws => e :: ws.exprs
-  | .cd _ _ ws | .lit _ ws | .rd _ _ _ ws | .zeros _ ws => ws.exprs
+  | .cd b _ _ ws => b :: ws.exprs
+  | .lit _ ws | .rd _ _ _ ws | .zeros _ ws => ws.exprs
 
 /-- The keys and values written in a store, newest first. -/
 def Store.kvs : Store → List Expr
@@ -364,7 +365,7 @@ that plus the path's own checks: the condition's zero test and direction row, an
 rows per output; `b` and `c` are found in the memo. -/
 
 def toyShared : Expr :=
-  let a := Expr.op2 .add (.arg 4) (.arg 36)
+  let a := Expr.op2 .add (.arg (.lit 0) 4) (.arg (.lit 0) 36)
   let b := Expr.op2 .mul a a
   let c := Expr.op2 .add b a
   let d := Expr.op2 .and c b
@@ -375,7 +376,7 @@ def toySharedLowered : Cost :=
   let m : SlabM (List SlabLin × Memo) := do
     let x ← freshLimbs 4
     let y ← freshLimbs 4
-    compileE [] { ins := [(.arg 4, x), (.arg 36, y)] } toyShared
+    compileE [] { ins := [(.arg (.lit 0) 4, x), (.arg (.lit 0) 36, y)] } toyShared
   Cost.delta { nextWord := 8 } (m.run SlabSt.empty).2
 
 #guard (sharedCost [toyShared]).occurrences = 15
@@ -384,11 +385,11 @@ def toySharedLowered : Cost :=
 #guard toySharedLowered = (sharedCost [toyShared]).shared
 
 def toyPath : PathSpec :=
-  let a := Expr.op2 .add (.arg 4) (.arg 36)
+  let a := Expr.op2 .add (.arg (.lit 0) 4) (.arg (.lit 0) 36)
   let b := Expr.op2 .mul a a
   let c := Expr.op2 .add b a
   let d := Expr.op2 .and c b
-  { plan := { base := [.arg 4, .arg 36] }, defs := [], conds := [(.op2 .lt d c, true)], outs := [b, c] }
+  { plan := { base := [.arg (.lit 0) 4, .arg (.lit 0) 36] }, defs := [], conds := [(.op2 .lt d c, true)], outs := [b, c] }
 
 /-- A condition's own check: the zero test of its limbs and the direction row. -/
 def condCheckCost : Cost :=

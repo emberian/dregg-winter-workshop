@@ -49,6 +49,13 @@ theorem sliceD_add {α : Type} (xs : List α) (s l l' : Nat) (d : α) :
   intro k _
   simp only [Function.comp, Nat.add_assoc]
 
+theorem sliceD_drop_base {α : Type} (xs : List α) (b c n : Nat) (d : α) :
+    Jaune.List.sliceD (xs.drop b) c n d = Jaune.List.sliceD xs (b + c) n d := by
+  rw [sliceD_eq_map, sliceD_eq_map]
+  apply List.map_congr_left
+  intro k _
+  simp only [List.getD_eq_getElem?_getD, List.getElem?_drop, Nat.add_assoc]
+
 theorem map_getD_range (l : List UInt8) :
     (List.range l.length).map (fun k => l.getD k 0) = l := by
   apply List.ext_getElem
@@ -99,8 +106,8 @@ theorem Data.length_bytes (env : Env) : (d : Data) → (d.bytes env).length = d.
   | .part e s l ws => by
     show (Jaune.List.sliceD _ s l 0 ++ ws.bytes env).length = l + ws.size
     rw [List.length_append, Jaune.List.sliceD, List.length_takeD, Data.length_bytes env ws]
-  | .cd o l ws => by
-    show (Jaune.List.sliceD _ o l 0 ++ ws.bytes env).length = l + ws.size
+  | .cd b o l ws => by
+    show (Jaune.List.sliceD _ _ l 0 ++ ws.bytes env).length = l + ws.size
     rw [List.length_append, Jaune.List.sliceD, List.length_takeD, Data.length_bytes env ws]
   | .lit bs ws => by
     show (bs ++ ws.bytes env).length = bs.length + ws.size
@@ -140,8 +147,9 @@ theorem Data.mkPart_bytes (env : Env) (e : Expr) (s l : Nat) (ws : Data) :
       · exact Data.wordPart_bytes env e s l _
     · exact Data.wordPart_bytes env e s l _
 
-theorem Data.mkCd_bytes (env : Env) (o l : Nat) (ws : Data) :
-    (Data.mkCd o l ws).bytes env = env.ctx.calldata.sliceD o l 0 ++ ws.bytes env := by
+theorem Data.mkCd_bytes (env : Env) (b : Expr) (o l : Nat) (ws : Data) :
+    (Data.mkCd b o l ws).bytes env =
+      env.ctx.calldata.sliceD ((b.eval env).toNat + o) l 0 ++ ws.bytes env := by
   unfold Data.mkCd
   split
   · rename_i h
@@ -149,12 +157,12 @@ theorem Data.mkCd_bytes (env : Env) (o l : Nat) (ws : Data) :
     rw [sliceD_eq_map]
     rfl
   · split
-    · rename_i o' l' ws'
+    · rename_i b' o' l' ws'
       split
       · rename_i h
-        subst h
-        show Jaune.List.sliceD _ o (l + l') 0 ++ _ = _ ++ (Jaune.List.sliceD _ (o + l) l' 0 ++ _)
-        rw [← sliceD_add, List.append_assoc]
+        obtain ⟨rfl, rfl⟩ := h
+        show Jaune.List.sliceD _ _ (l + l') 0 ++ _ = _ ++ (Jaune.List.sliceD _ (_ + (o + l)) l' 0 ++ _)
+        rw [← Nat.add_assoc, ← sliceD_add, List.append_assoc]
       · rfl
     · rfl
 
@@ -206,8 +214,8 @@ theorem Data.cat_bytes (env : Env) : (a b : Data) → (a.cat b).bytes env = a.by
   | .part e s l ws, b => by
     show (Data.mkPart e s l (ws.cat b)).bytes env = (_ ++ ws.bytes env) ++ _
     rw [Data.mkPart_bytes, Data.cat_bytes env ws b, List.append_assoc]
-  | .cd o l ws, b => by
-    show (Data.mkCd o l (ws.cat b)).bytes env = (_ ++ ws.bytes env) ++ _
+  | .cd c o l ws, b => by
+    show (Data.mkCd c o l (ws.cat b)).bytes env = (_ ++ ws.bytes env) ++ _
     rw [Data.mkCd_bytes, Data.cat_bytes env ws b, List.append_assoc]
   | .lit bs ws, b => by
     show (Data.mkLit bs (ws.cat b)).bytes env = (_ ++ ws.bytes env) ++ _
@@ -257,18 +265,19 @@ theorem Data.slice_bytes (env : Env) : (d : Data) → (a l : Nat) →
       · simp only [h, ↓reduceIte]
         rw [Data.mkPart_bytes, Data.slice_bytes env ws, List.drop_zero,
           sliceD_drop_take _ _ (by omega)]
-  | .cd o n ws, a, l => by
+  | .cd c o n ws, a, l => by
     by_cases hl : l = 0
     · subst hl; simp [Data.slice, Data.bytes]
     · unfold Data.slice
       rw [if_neg hl]
       dsimp only
-      show _ = ((Jaune.List.sliceD env.ctx.calldata o n 0 ++ ws.bytes env).drop a).take l
+      show _ = ((Jaune.List.sliceD env.ctx.calldata ((c.eval env).toNat + o) n 0 ++ ws.bytes env).drop a).take l
       rw [piece_drop_take (by rw [Jaune.List.sliceD, List.length_takeD])]
       by_cases h : n ≤ a
       · simp only [h, ↓reduceIte]; rw [Data.slice_bytes env ws]
       · simp only [h, ↓reduceIte]
-        rw [Data.mkCd_bytes, Data.slice_bytes env ws, List.drop_zero, sliceD_drop_take _ _ (by omega)]
+        rw [Data.mkCd_bytes, Data.slice_bytes env ws, List.drop_zero, sliceD_drop_take _ _ (by omega),
+          Nat.add_assoc]
   | .lit bs ws, a, l => by
     by_cases hl : l = 0
     · subst hl; simp [Data.slice, Data.bytes]

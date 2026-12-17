@@ -66,7 +66,7 @@ def Data.simp : Data → Data
   | .nil => .nil
   | .cons w ws => .cons w.simp ws.simp
   | .part e s l ws => .part e.simp s l ws.simp
-  | .cd o l ws => .cd o l ws.simp
+  | .cd b o l ws => .cd b o l ws.simp
   | .lit bs ws => .lit bs ws.simp
   | .rd j o l ws => .rd j o l ws.simp
   | .zeros l ws => .zeros l ws.simp
@@ -173,7 +173,7 @@ theorem Expr.eval_step (env : Env) (e : Expr) : (Expr.step e).eval env = e.eval 
 mutual
 theorem Expr.eval_simp (env : Env) : (e : Expr) → e.simp.eval env = e.eval env
   | .lit _ => rfl
-  | .arg _ => rfl
+  | .arg _ _ => rfl
   | .env _ => rfl
   | .obs _ => rfl
   | .op1 o a => by
@@ -209,7 +209,7 @@ theorem Data.bytes_simp (env : Env) : (ws : Data) → ws.simp.bytes env = ws.byt
     show Jaune.List.sliceD (e.simp.eval env).toBytes s l 0 ++ ws.simp.bytes env =
       Jaune.List.sliceD (e.eval env).toBytes s l 0 ++ ws.bytes env
     rw [Expr.eval_simp env e, Data.bytes_simp env ws]
-  | .cd o l ws => by
+  | .cd b o l ws => by
     show _ ++ ws.simp.bytes env = _ ++ ws.bytes env
     rw [Data.bytes_simp env ws]
   | .lit bs ws => by

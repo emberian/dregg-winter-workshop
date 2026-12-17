@@ -128,7 +128,8 @@ instance (env : Env) (t : Tree) : Decidable (t.Described env) :=
 mutual
 /-- The expression reads only observations below `n`. -/
 def Expr.obsBelow (n : Nat) : Expr → Bool
-  | .lit _ | .arg _ | .env _ | .rdsize _ => true
+  | .lit _ | .env _ | .rdsize _ => true
+  | .arg b _ => b.obsBelow n
   | .obs i => decide (i < n)
   | .op1 _ a => a.obsBelow n
   | .op2 _ a b => a.obsBelow n && b.obsBelow n
@@ -140,7 +141,8 @@ def Data.obsBelow (n : Nat) : Data → Bool
   | .nil => true
   | .cons w ws => w.obsBelow n && ws.obsBelow n
   | .part e _ _ ws => e.obsBelow n && ws.obsBelow n
-  | .cd _ _ ws | .lit _ ws | .rd _ _ _ ws | .zeros _ ws => ws.obsBelow n
+  | .cd b _ _ ws => b.obsBelow n && ws.obsBelow n
+  | .lit _ ws | .rd _ _ _ ws | .zeros _ ws => ws.obsBelow n
 def Store.obsBelow (n : Nat) : Store → Bool
   | .init => true
   | .write h k v => h.obsBelow n && k.obsBelow n && v.obsBelow n
@@ -152,7 +154,10 @@ that differ only in observations from `n` on. -/
 theorem Expr.eval_obs {F : Env} {ob : Nat → U256} {n : Nat} (h : ∀ j, j < n → ob j = F.obs j) :
     ∀ e : Expr, e.obsBelow n = true → e.eval { F with obs := ob } = e.eval F
   | .lit _, _ => rfl
-  | .arg _, _ => rfl
+  | .arg b _, hb => by
+    simp only [Expr.obsBelow] at hb
+    simp only [Expr.eval]
+    rw [Expr.eval_obs h b hb]
   | .env _, _ => rfl
   | .rdsize _, _ => rfl
   | .obs i, hb => h i (of_decide_eq_true hb)
@@ -191,10 +196,10 @@ theorem Data.bytes_obs {F : Env} {ob : Nat → U256} {n : Nat} (h : ∀ j, j < n
     simp only [Data.obsBelow, Bool.and_eq_true] at hb
     simp only [Data.bytes]
     rw [Expr.eval_obs h e hb.1, Data.bytes_obs h ws hb.2]
-  | .cd _ _ ws, hb => by
-    simp only [Data.obsBelow] at hb
+  | .cd b _ _ ws, hb => by
+    simp only [Data.obsBelow, Bool.and_eq_true] at hb
     simp only [Data.bytes]
-    rw [Data.bytes_obs h ws hb]
+    rw [Expr.eval_obs h b hb.1, Data.bytes_obs h ws hb.2]
   | .lit _ ws, hb => by
     simp only [Data.obsBelow] at hb
     simp only [Data.bytes]

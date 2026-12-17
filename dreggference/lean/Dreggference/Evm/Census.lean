@@ -303,7 +303,7 @@ mutual
 /-- A hash of an expression; with `erase`, every literal hashes alike. -/
 def exprKey (erase : Bool) : Sym.Expr → UInt64
   | .lit n => if erase then 11 else mixHash 11 (hash n)
-  | .arg o => mixHash 12 (hash o)
+  | .arg b o => if b == .lit 0 then mixHash 12 (hash o) else mixHash (mixHash 22 (exprKey erase b)) (hash o)
   | .env e => mixHash 13 (hash e.ctorIdx)
   | .obs i => mixHash 14 (hash i)
   | .op1 o a => mixHash (mixHash 15 (hash o.ctorIdx)) (exprKey erase a)
@@ -320,7 +320,8 @@ def dataKey (erase : Bool) : Sym.Data → UInt64
   | .nil => 31
   | .cons w ws => mixHash (mixHash 32 (exprKey erase w)) (dataKey erase ws)
   | .part e s l ws => mixHash (mixHash (mixHash 33 (exprKey erase e)) (hash (s, l))) (dataKey erase ws)
-  | .cd o l ws => mixHash (mixHash 34 (hash (o, l))) (dataKey erase ws)
+  | .cd b o l ws =>
+    mixHash (mixHash (if b == .lit 0 then 34 else mixHash 38 (exprKey erase b)) (hash (o, l))) (dataKey erase ws)
   | .lit bs ws => mixHash (mixHash 35 (if erase then hash bs.length else hash bs)) (dataKey erase ws)
   | .rd j o l ws => mixHash (mixHash 36 (hash (j, o, l))) (dataKey erase ws)
   | .zeros l ws => mixHash (mixHash 37 (hash l)) (dataKey erase ws)

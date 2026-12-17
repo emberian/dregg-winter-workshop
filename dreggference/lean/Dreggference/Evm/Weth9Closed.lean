@@ -62,17 +62,17 @@ def transferStore (ctx : CallContext) (S : U256 → U256) : U256 → U256 :=
 def kSender : Expr := .keccak (.cons (.env .caller) (.cons (.lit 3) .nil))
 
 /-- The key of the recipient's balance slot. -/
-def kRecipient : Expr := .keccak (.cons (.op2 .and (.lit mask160) (.arg 4)) (.cons (.lit 3) .nil))
+def kRecipient : Expr := .keccak (.cons (.op2 .and (.lit mask160) (.arg (.lit 0) 4)) (.cons (.lit 3) .nil))
 
-def vDebit : Expr := .op2 .sub (.load .init kSender) (.arg 36)
+def vDebit : Expr := .op2 .sub (.load .init kSender) (.arg (.lit 0) 36)
 
-def vCredit : Expr := .op2 .add (.load (.write .init kSender vDebit) kRecipient) (.arg 36)
+def vCredit : Expr := .op2 .add (.load (.write .init kSender vDebit) kRecipient) (.arg (.lit 0) 36)
 
 /-- The first branch: no value sent. -/
 def cValue : Expr := .op1 .iszero (.env .callvalue)
 
 /-- The second branch: the caller's balance is not below `wad`. -/
-def cFunds : Expr := .op1 .iszero (.op2 .lt (.load .init kSender) (.arg 36))
+def cFunds : Expr := .op1 .iszero (.op2 .lt (.load .init kSender) (.arg (.lit 0) 36))
 
 set_option maxRecDepth 100000 in
 /-- The three paths of `transferRel` and the success path's writes and loads, by kernel
@@ -92,7 +92,7 @@ theorem kSender_eval : kSender.eval { ctx, store := S } = balanceSlot ctx.caller
   simp [kSender, balanceSlot, Expr.eval, Data.bytes, EnvOp.read]
 
 theorem kRecipient_eval : kRecipient.eval { ctx, store := S } = balanceSlot (dstOf ctx) := by
-  simp [kRecipient, balanceSlot, dstOf, Expr.eval, Data.bytes, Op2.fn]
+  simp [kRecipient, balanceSlot, dstOf, Expr.eval, Data.bytes, Op2.fn, toU256_zero_toNat]
 
 theorem cValue_eval : decide (cValue.eval { ctx, store := S } ≠ 0) = decide (ctx.value = 0) := by
   simp only [cValue, Expr.eval, Op1.fn, EnvOp.read]
@@ -101,7 +101,7 @@ theorem cValue_eval : decide (cValue.eval { ctx, store := S } ≠ 0) = decide (c
 theorem cFunds_eval : decide (cFunds.eval { ctx, store := S } ≠ 0) =
     decide ((wadOf ctx).toNat ≤ (S (balanceSlot ctx.caller.toU256)).toNat) := by
   have hk := kSender_eval ctx S
-  simp only [cFunds, Expr.eval, Op1.fn, Op2.fn, Store.eval] at hk ⊢
+  simp only [cFunds, Expr.eval, Op1.fn, Op2.fn, Store.eval, toU256_zero_toNat, Nat.zero_add] at hk ⊢
   rw [hk]
   apply decide_eq_decide.mpr
   rw [U256.eqCheck_ne_zero_iff, U256.ltCheck_eq_zero_iff, U256.lt_iff_toNat_lt_toNat]

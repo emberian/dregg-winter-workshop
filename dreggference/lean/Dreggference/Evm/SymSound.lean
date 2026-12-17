@@ -193,6 +193,7 @@ theorem plainStep_cont {env : Env} {cfg : Cfg} (hcfg : cfg.Holds env.ctx) {ev : 
       cases h
       exact (calldatacopy_lifts hat heq hlen).cont hk
     · cases h
+    · cases h
   · split at h
     · rename_i d o n rest heq
       split at h
