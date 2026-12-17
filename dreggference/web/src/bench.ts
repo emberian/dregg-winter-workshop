@@ -144,6 +144,33 @@ export function key(label: string, kind?: "primary" | "quiet", attrs: Attrs = {}
   return h("button", { type: "button", class: "bn-key", "data-kind": kind, ...attrs }, label);
 }
 
+/** One choice among a few, as joined keys. `multi` lets several be on at once. */
+export type Segmented<T> = { el: HTMLElement; get(): T; all(): T[]; set(...values: T[]): void };
+export function segmented<T extends string | number>(label: string, options: [T, string, string?][], initial: T[], onChange?: () => void, multi = false): Segmented<T> {
+  const el = h("div", { class: "bn-seg", role: multi ? "group" : "radiogroup", "aria-label": label });
+  const on = new Set<T>(initial);
+  const keys = new Map<T, HTMLButtonElement>();
+  const paint = () => { for (const [value, k] of keys) k.setAttribute(multi ? "aria-pressed" : "aria-checked", String(on.has(value))); };
+  for (const [value, text, title] of options) {
+    const k = h("button", { type: "button", role: multi ? undefined : "radio", title }, text);
+    k.addEventListener("click", () => {
+      if (multi) { if (on.has(value)) on.delete(value); else on.add(value); }
+      else { on.clear(); on.add(value); }
+      paint();
+      onChange?.();
+    });
+    keys.set(value, k);
+    el.append(k);
+  }
+  paint();
+  return {
+    el,
+    get: () => [...on][0]!,
+    all: () => options.map(o => o[0]).filter(v => on.has(v)),
+    set(...values) { on.clear(); for (const v of values) on.add(v); paint(); },
+  };
+}
+
 /** The lab service: `/v1/lab/*` on the relay this page talks to. */
 export type LabReply = { ok: boolean; status: number; data: JsonObject; ms: number };
 let lab: DreggFiApi | undefined;
