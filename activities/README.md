@@ -39,6 +39,26 @@ to the shipped file byte for byte and audits the proof dependencies.
 
 ## What the proofs say
 
+* [ChargedProjection.purchase](ChargedProjection.lean) composes the
+  [authorized Bushel charge](charged-bushel.md), the compiled delivery
+  program, the bank's authenticated statement and the detached reader.
+  [ChargedLease](ChargedLease.lean) keeps an ordered history of the local
+  debit and the external transfer. A successful external collection is
+  observed at the bank. Publishing a local receipt file is a separate
+  step. The two effects may be separated by a crash.
+* [LeaseArguments](LeaseArguments.lean) proves that encoding all nine
+  Bushel fields and the lease, times, choice and optional answer executes
+  exactly the typed decision at the later of the two clocks. It assumes
+  digest strings disjoint from the absence markers. Rust constructs these
+  fields and authenticates the underlying records. The emitted decision
+  executable is built and pinned by Cargo. To relocate it, keep that exact
+  build's `OUT_DIR/decision` and set `DWW_LEASE_DECISION` to its absolute
+  path. The independent `lake build lease-decision` target exercises the
+  same source and may produce different executable bytes.
+* [Statement](Statement.lean) shows why a retained transaction does not
+  settle the question of how much of the deposit is still refundable.
+  `reconcile` connects a confirmed transaction in an ordered history to
+  the exact local debit, including the zero new debit upon lapse.
 * [Conditional](Conditional.lean) is the executable decision for an armed
   request. The Rust [host](../dreggference/crates/dreggference-lease/src/host.rs)
   authenticates the payer's offer, observer and reply, and rereads live

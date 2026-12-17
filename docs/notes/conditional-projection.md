@@ -6,8 +6,9 @@
 
 Pay for an exact, verifiable encrypted answer under a mandate made before
 dispatch. Keep the ordinary buyer’s final plaintext check separate.
-[Conditional.next](../../activities/Conditional.lean) decides which claim
-may proceed. The [Rust host](../../dreggference/crates/dreggference-lease/src/host.rs)
+[ChargedLease.next](../../activities/ChargedLease.lean) gates
+[Conditional.next](../../activities/Conditional.lean) on the corresponding
+owner-approved Bushel form and its current checkpoint. The [Rust host](../../dreggference/crates/dreggference-lease/src/host.rs)
 runs that compiled Lean function against freshly authenticated evidence
 and executes its effects. [Activity](../../activities/README.md) compiles
 the delivery, worker and relay programs to direct Rust calls. The workspace
@@ -22,7 +23,9 @@ Cargo test rebuilds their observed trees and checks them in Lean.
    [controller](../../dreggference/crates/dreggference-lease/src/authority.rs)
    checks current funding, price, terms, tick and previous credit. It signs
    the mandate, persists custody and a worker-side pending record, and
-   acknowledges precisely those bytes. This local controller holds the
+   suspends the [actual Bushel charge](../../activities/charged-bushel.md)
+   in a new owner process. The controller rereads the pinned head and
+   obtains a Lean ACK before releasing the request. It holds the
    disposable payer key. The ordinary zero-fee query signature alone grants
    no payment right.
 2. **Deputy.** An observer selected by the payer signs the observation.
@@ -60,19 +63,40 @@ Cargo test rebuilds their observed trees and checks them in Lean.
    The optional [FAEST exercise](faest-applications.md) recovers those
    exact bytes after public verification.
 
-The [Bushel charge](../../activities/charged-bushel.md) is a separate
-consumer of the R1 verifier. Three fresh processes suspend, park and
-consume the authorized result. A valid three-unit alternative to the
-approved two-unit charge and a second spend both fail. That test changes
-Bushel state. The external transfer below is performed by the ETH lease.
+## What survives a process boundary
+
+`decide ROOT CUSTODY CAPTURE GGUF VERIFIER` checks the last answer and
+stops at the durable decision. `advance ROOT CUSTODY` runs one more effect.
+On the high path that first parks the receipt. The next invocation consumes
+the allowance and writes the result in Bushel. At that point no voucher has
+been published and the public balance can still show zero paid.
+`inspect ROOT CUSTODY` reads the private checkpoint and current channel.
+`recover ROOT CUSTODY` continues to the receipt, including after a missing
+acknowledgement. `select ROOT CHANNEL` lets the worker pursue its previous
+voucher without custody after a lapse.
+
+A reader with only the public pins can run
+`statement PUBLIC_ROOT CHANNEL HASH TICK PRICE_WEI`. Channel and hash
+are 0x-prefixed. A returning holder uses
+`reconcile PUBLIC_ROOT ARCHIVE TRUST PERSONAL_CHARGE HASH` with the
+[exported checkpoint](../../activities/charged-bushel.md#detached-read).
+The first command cannot establish that an owner approved a Bushel action.
+The second authenticates the charge and compares it to the payment. The
+two commands let the user keep the private record off the public route.
 
 ## What ran
 
 The workspace [acceptance test](../../dreggference/crates/dreggference-lease/tests/native_r1.rs)
 launches the [native driver](../../dreggference/crates/dreggference-lease/src/driver.rs)
 with a new local contract and disposable identities per case. On persvati
-the eight cases with FAEST took 72.96 seconds together. The 365,621 bytes
-below count just the three retained records for query 48.
+the full path charged two Bushel units, paid 2,000,000,000,000 test wei
+and returned the same amount to the payer. The three query-48 records in
+custody occupied 365,621 bytes. A different, detached reader recovered the
+result identifier and checked the exact payment with 102,813 bytes of Bushel
+evidence including a separately pinned 303-byte head. It also needed the
+selected transaction hash, public deployment and a canonical bank read.
+The operator, buyer outbox, original capture and deputy directories had
+been removed from the disposable fixture.
 
 | Cut or substitution | Observed consequence |
 | --- | --- |
@@ -80,7 +104,9 @@ below count just the three retained records for query 48.
 | All three correct records staged before commitment | Model-free recovery refused |
 | Buyer gone, two decision-only calls, original capture removed, funding time past cutoff | 365,621 bytes in custody, no lower claim, no premature publication |
 | Changed checker policy or damaged retained receipt | Refused before release. Restoring the verified records allowed recovery |
-| Fresh recovery followed by refund, expiry and replay | Two ticks, one signer nonce, identical transaction hash |
+| Fresh park, deletion of the checker seed, fresh charge | Same form and signed receipt. Meter 2, public payment 0 |
+| Two fresh collectors followed by refund, expiry and replay | Two ticks, one signer nonce, identical transaction hash |
+| Reopen the external receipt after a refund rollback and reconfirmation | Payment stayed fixed. Only the refund balance changed |
 | Worker signs corrupted arithmetic or a different valid opening replaces the original lease | No claim |
 | Missing or incorrect custody ACK | Query 48 never sent. With the deputy offline the first tick became collectible only at cutoff |
 | Disconnect on either side of reply 96 | Three ticks collected and one refunded in each order. Only one buyer had a recoverable result |
@@ -103,20 +129,27 @@ export VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/radeon_icd.json
 export DPW_STREAM_CPU_SCAN=1 DPW_FHAT_CACHE_MB=3072 DPW_WINDOW_BLOCKS=8
 (cd activities && swarm-build taskset -c 12,13 lake build)
 swarm-build taskset -c 12,13 cargo build --locked -j2 -p dreggference-node \
-    --example confidential_buyer --example conditional_replay
+    --example confidential_buyer --example conditional_replay --example personal_charge
 export DWW_BUYER="${CARGO_TARGET_DIR:-$PWD/target}/debug/examples/confidential_buyer"
 private_bin="$(mktemp -d)"
 export DWW_R1_VERIFIER="$private_bin/conditional_replay"
 install -m 0700 "${CARGO_TARGET_DIR:-$PWD/target}/debug/examples/conditional_replay" "$DWW_R1_VERIFIER"
+export DWW_PERSONAL_CHARGE="$private_bin/personal_charge"
+install -m 0700 "${CARGO_TARGET_DIR:-$PWD/target}/debug/examples/personal_charge" "$DWW_PERSONAL_CHARGE"
 swarm-build taskset -c 12,13 cargo test --locked -j2 -p dreggference-lease
+swarm-build taskset -c 12,13 cargo test --locked -j2 -p dreggference-lease \
+    --test statement --test eth_recover -- --ignored --nocapture
 swarm-build taskset -c 12,13 cargo test --locked -j2 -p dreggference-lease \
     --test native_r1 -- --ignored --exact buyer_departure --nocapture
 ```
 
 ## Trust and limits
 
-One private ordered operator directory must survive without rollback or
-forks. Its locks, host clock, designated Ed25519 observer, model register,
+The owner and checker use separate local ML-DSA-44 keys. The Bushel
+bootstrap uses the fixture's fixed era, four-unit grant and trusted class.
+The conditional host supplies fresh wall and bank clocks. It must keep
+a single ordered operator journal and a trusted Bushel head without
+forks or rollback. Its locks, host clock, designated Ed25519 observer, model register,
 native checker, local RPC view and filesystem durability are assumptions.
 The payer signs with the Ethereum account. Worker identity combines Ed448
 and ML-DSA. Everyday80 labels the encrypted R1 calculation. No deployment
