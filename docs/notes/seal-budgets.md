@@ -114,8 +114,6 @@ prefixes at depth i is A(i). Missing siblings have expectation
 bound on a code does not force every verifier to take those independent
 draws or to use those paths.
 
-Run `cd dreggference/scripts && python3 -B -m unittest test_opening_budget test_quarter_distribution`.
-
 ## What the measurements settle
 
 SEAL Table 2 reports 79,264–79,456 B in flat EVM proof encoding.

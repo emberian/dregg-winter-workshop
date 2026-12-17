@@ -68,7 +68,7 @@ must use the new code for sample recovery and bind the new profile.
 
 [QuarterRowBound](../../dsig-v2/lean/Dsig/ConcreteSecurity/QuarterRowBound.lean)
 supplies the model. These are exact rational screens with rounded bits
-and [draw-count medians](../../dreggference/scripts/quarter_distribution.py)
+and draw-count medians
 for complete proof sizes **before** the two proposed omissions.
 
 | Degree | Threshold | Draws | Multiplicity | List bound | Conditional bits | Median B | Max B |

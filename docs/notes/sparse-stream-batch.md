@@ -26,7 +26,7 @@ Give distinct layers distinct labels z_l. For each token form
 
 If a token misses at most h layers, put its h+1 coefficients in U and the powers of the layer labels in V. The cost is at most h+1 terminal dots. The transposed construction may give a smaller bound. For an n × n rectangle missing its diagonal, C_tl = z_l − z_t has rank two for n ≥ 2. The raw indicator has rank n for 2 ≤ n ≤ q. No rank-one matrix can have precisely this support. In contrast, any triangular support with its diagonal present forces rank n by its determinant.
 
-[Executable synthetic controls](../../dreggference/scripts/sparse_stream_batch.py) use q = 288230373735792641 and D = 32,768 coordinates. They evaluate the direct sum and the factored check separately. Scalar output layers are sufficient for this identity. No encryption, openings, model proof or payment is exercised.
+Executable synthetic controls used q = 288230373735792641 and D = 32,768 coordinates. They evaluate the direct sum and the factored check separately. Scalar output layers are sufficient for this identity. No encryption, openings, model proof or payment is exercised.
 
 | 8 tokens × 8 layers | Jobs | Terminal dots | Aggregation terms per key coordinate¹ |
 |---|---:|---:|---:|
@@ -65,7 +65,6 @@ At D = 32,768, four u64 vectors take 1 MiB per trial plus two scalar moments per
 Run from the repository root without exporting fixtures.
 
 ```sh
-python3 -B dreggference/scripts/sparse_stream_batch.py
 DSIG_THREADS=2 cargo run --locked --offline --profile test -j2 -p dark-pouw --example encrypted_projection_settlement -- --batch
 (cd hfhss/lean && lake env lean -j2 -DwarningAsError=true Hfhss/SparseStreamBatch.lean)
 ```

@@ -73,8 +73,8 @@ width exceeds the saved output width.
 
 ## Change which products the code must carry
 
-The [Cartesian screen](../../dreggference/scripts/hyperbolic_screen.py)
-compares downward closed monomial sets of dimension 16,384 evaluated on
+The Cartesian screen
+compared downward closed monomial sets of dimension 16,384 evaluated on
 2,048 × 4,096 distinct grid coordinates at rate 1/512. Choose the 16,384
 largest footprints (2048−i)(4096−j) for a hyperbolic set. For each
 shape, take the Minkowski sum of its exponents to model the linear span
@@ -103,5 +103,4 @@ a replacement for the payment PCS.
 ```sh
 (cd dsig-v2/lean && lake env lean -j2 -DwarningAsError=true Dsig/Spine/PrivateDisbursement.lean)
 DSIG_THREADS=2 cargo run --offline --locked -j2 --profile test -p dreggference-node --example quadratic_projection
-python3 -B dreggference/scripts/hyperbolic_screen.py
 ```
