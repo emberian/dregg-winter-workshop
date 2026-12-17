@@ -52,13 +52,14 @@ dependencies = [
 
 [[package]]
 name = "aes"
-version = "0.9.2"
+version = "0.9.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f8eb277bec05f56a0e0591f155a484cbd0f4f07ff2905051a48c72f004f7ed58"
+checksum = "fc0fc36d7440d015b45468ba08a21e80e056ebbd014c611c6298bb7503e04bd1"
 dependencies = [
  "cipher 0.5.2",
  "cpubits",
- "cpufeatures 0.3.1",
+ "cpufeatures 0.3.2",
+ "zeroize",
 ]
 
 [[package]]
@@ -82,11 +83,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7f2b8006a0c83f52b62ba44a97b58bf76fe2f70a329e588f67f89691d93d498f"
 dependencies = [
  "aead 0.6.1",
- "aes 0.9.2",
+ "aes 0.9.4",
  "cipher 0.5.2",
  "ctr 0.10.1",
  "ctutils",
  "ghash 0.6.0",
+ "zeroize",
 ]
 
 [[package]]
@@ -155,6 +157,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "df3ca8d1551af9c10613a1d38022524dc2ea76206f87b36e9d273bbe8e3e8d05"
 dependencies = [
  "cfg-if",
+ "getrandom 0.3.4",
  "getrandom 0.4.3",
  "once_cell",
  "serde",
@@ -729,7 +732,7 @@ dependencies = [
  "cc",
  "cfg-if",
  "constant_time_eq",
- "cpufeatures 0.3.1",
+ "cpufeatures 0.3.2",
  "digest 0.11.3",
 ]
 
@@ -758,6 +761,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d2f6c7dbe95a6ed67ad9f18e57daf93a2f034c524b99fd2b76d18fdfeb6660aa"
 dependencies = [
  "hybrid-array",
+ "zeroize",
 ]
 
 [[package]]
@@ -995,8 +999,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "65c35e4b699c7e15ccbe7ee35c005e4fc0a278d22238a2857e6ce2dadeda1b06"
 dependencies = [
  "cfg-if",
- "cpufeatures 0.3.1",
+ "cipher 0.5.2",
+ "cpufeatures 0.3.2",
  "rand_core 0.10.1",
+ "zeroize",
 ]
 
 [[package]]
@@ -1008,7 +1014,20 @@ dependencies = [
  "aead 0.5.2",
  "chacha20 0.9.1",
  "cipher 0.4.4",
- "poly1305",
+ "poly1305 0.8.0",
+ "zeroize",
+]
+
+[[package]]
+name = "chacha20poly1305"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9b89e1c441e926b9c82a8d023f6e1b7ae0adcfaa7d621814e4d60789bac751cb"
+dependencies = [
+ "aead 0.6.1",
+ "chacha20 0.10.2",
+ "cipher 0.5.2",
+ "poly1305 0.9.1",
  "zeroize",
 ]
 
@@ -1287,9 +1306,9 @@ dependencies = [
 
 [[package]]
 name = "cpufeatures"
-version = "0.3.1"
+version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5ca28b0ae3115b884660db4118d803791fd6756b6e88f39c0f3f7859060d7566"
+checksum = "792875f53bfca91efff5671af88fdc4e2522c9f2252002f23045316c3aaaba4f"
 dependencies = [
  "libc",
 ]
@@ -1385,6 +1404,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "cshake"
+version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e6250a2d96a09edbe8e75ed29c87d05512ee2cbb24c7e8c684657f7930ffd3c6"
+dependencies = [
+ "digest 0.11.3",
+ "keccak 0.2.3",
+ "sponge-cursor",
+]
+
+[[package]]
 name = "ctr"
 version = "0.9.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1437,7 +1467,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "94c1aa5a9b7626ed65ac0cf5ea9d4f1547af89017fbac20bd4de40022fff516f"
 dependencies = [
  "cfg-if",
- "cpufeatures 0.3.1",
+ "cpufeatures 0.3.2",
  "curve25519-dalek-derive",
  "digest 0.11.3",
  "fiat-crypto 0.3.0",
@@ -1463,7 +1493,7 @@ dependencies = [
 name = "dark-3pc-core"
 version = "0.1.0"
 dependencies = [
- "chacha20poly1305",
+ "chacha20poly1305 0.10.1",
  "dark-nonlin",
  "dregg-id",
  "dsig-realcrypto",
@@ -1847,6 +1877,7 @@ dependencies = [
  "const-oid 0.10.3",
  "crypto-common 0.2.2",
  "ctutils",
+ "zeroize",
 ]
 
 [[package]]
@@ -1889,7 +1920,7 @@ version = "0.1.0"
 dependencies = [
  "aes 0.8.4",
  "blake3",
- "chacha20poly1305",
+ "chacha20poly1305 0.10.1",
  "dark-3pc-core",
  "dark-pouw",
  "dragons-breath-core",
@@ -1910,7 +1941,7 @@ name = "dragons-breath-core"
 version = "0.1.0"
 dependencies = [
  "blake3",
- "cpufeatures 0.3.1",
+ "cpufeatures 0.3.2",
  "dregg-id",
  "dreggference-wire",
  "getrandom 0.2.17",
@@ -1941,7 +1972,7 @@ name = "dregg-id"
 version = "0.1.0"
 dependencies = [
  "blake3",
- "chacha20poly1305",
+ "chacha20poly1305 0.10.1",
  "dsig-field",
  "dsig-realcrypto",
  "ed448-goldilocks-plus",
@@ -1965,7 +1996,7 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "chacha20 0.9.1",
- "chacha20poly1305",
+ "chacha20poly1305 0.10.1",
  "dregg-authmesh",
  "dregg-id",
  "dregg-tab",
@@ -2571,7 +2602,7 @@ dependencies = [
  "ed25519 3.0.0",
  "rand_core 0.10.1",
  "serde",
- "sha2 0.11.0",
+ "sha2 0.11.3",
  "signature 3.0.0",
  "subtle",
  "zeroize",
@@ -2628,7 +2659,7 @@ dependencies = [
  "ff 0.13.1",
  "generic-array",
  "group 0.13.0",
- "hkdf",
+ "hkdf 0.12.4",
  "pem-rfc7468 0.7.0",
  "pkcs8 0.10.2",
  "rand_core 0.6.4",
@@ -2805,6 +2836,18 @@ name = "find-msvc-tools"
 version = "0.1.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f35b0b9b788e7109a8eb0607f5c8a13495edee3ef8e246f60f0664a7cd25b277"
+
+[[package]]
+name = "fips204"
+version = "0.4.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c9fb5a367b9846933e271a3c2a992930743f82ae5e8cb7faa780715a80fa0b15"
+dependencies = [
+ "rand_core 0.6.4",
+ "sha2 0.10.9",
+ "sha3 0.10.9",
+ "zeroize",
+]
 
 [[package]]
 name = "five8"
@@ -3083,6 +3126,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2eecf2d5dc9b66b732b97707a0210906b1d30523eb773193ab777c0c84b3e8d5"
 dependencies = [
  "polyval 0.7.3",
+ "zeroize",
 ]
 
 [[package]]
@@ -3273,6 +3317,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "hkdf"
+version = "0.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4aaa26c720c68b866f2c96ef5c1264b3e6f473fe5d4ce61cd44bbe913e553018"
+dependencies = [
+ "hmac 0.13.0",
+]
+
+[[package]]
 name = "hmac"
 version = "0.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3288,6 +3341,24 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6303bc9732ae41b04cb554b844a762b4115a61bfaa81e3e83050991eeb56863f"
 dependencies = [
  "digest 0.11.3",
+]
+
+[[package]]
+name = "hpke"
+version = "0.15.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "34d620bb85b79e01a3447fa82ac496a7b8e1c4e63d961c18593f0a80f2f4741b"
+dependencies = [
+ "aead 0.6.1",
+ "chacha20poly1305 0.11.0",
+ "curve25519-dalek 5.1.0",
+ "hkdf 0.13.0",
+ "hybrid-array",
+ "rand_core 0.10.1",
+ "sha2 0.11.3",
+ "subtle",
+ "x25519-dalek",
+ "zeroize",
 ]
 
 [[package]]
@@ -3960,7 +4031,7 @@ dependencies = [
  "ecdsa 0.17.0",
  "elliptic-curve 0.14.1",
  "primeorder 0.14.0",
- "sha2 0.11.0",
+ "sha2 0.11.3",
  "signature 3.0.0",
  "wnaf",
 ]
@@ -3976,12 +4047,12 @@ dependencies = [
 
 [[package]]
 name = "keccak"
-version = "0.2.2"
+version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d8f198d1db720e4940b5a493201d199d9f24f568f8f746bd13706243a2f71598"
+checksum = "6e02f1e37c90b7e3bbc99980de74d43c7e4c926069ab6265c66237d9b1e90fa8"
 dependencies = [
  "cfg-if",
- "cpufeatures 0.3.1",
+ "cpufeatures 0.3.2",
 ]
 
 [[package]]
@@ -4020,8 +4091,11 @@ dependencies = [
  "base64 0.22.1",
  "blake3",
  "bytes",
+ "dregg-authmesh",
  "dregg-id",
+ "dregg-mldsa44",
  "dregg-tab",
+ "dregg-toolcall",
  "dreggference-wire",
  "dsig-agg",
  "dsig-certs",
@@ -4053,7 +4127,7 @@ version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "blake3",
- "chacha20poly1305",
+ "chacha20poly1305 0.10.1",
  "dregg-authmesh",
  "dregg-id",
  "getrandom 0.2.17",
@@ -4085,6 +4159,25 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.21",
  "zeroize",
+]
+
+[[package]]
+name = "keygate-witness"
+version = "0.1.0"
+dependencies = [
+ "dregg-authmesh",
+ "dregg-mldsa44",
+ "dregg-toolcall",
+ "keygate-broker",
+ "keygate-core",
+ "panzk-zktls",
+ "pqtlsn-crypto",
+ "pqtlsn-mpc",
+ "pqtlsn-test-support",
+ "pqtlsn-tls",
+ "pqtlsn-wire",
+ "qsag-cred",
+ "tempfile",
 ]
 
 [[package]]
@@ -5077,7 +5170,7 @@ dependencies = [
  "elliptic-curve 0.14.1",
  "primefield",
  "primeorder 0.14.0",
- "sha2 0.11.0",
+ "sha2 0.11.3",
 ]
 
 [[package]]
@@ -5214,7 +5307,7 @@ name = "p3-keccak"
 version = "0.8.0"
 source = "git+https://github.com/Plonky3/Plonky3.git?rev=0d803737b681774186cd283b1fd2d8e493655c82#0d803737b681774186cd283b1fd2d8e493655c82"
 dependencies = [
- "cpufeatures 0.3.1",
+ "cpufeatures 0.3.2",
  "p3-symmetric",
  "p3-util",
  "tiny-keccak",
@@ -5418,7 +5511,7 @@ dependencies = [
  "passkey",
  "serde",
  "serde_json",
- "sha2 0.11.0",
+ "sha2 0.11.3",
  "tokio",
  "url",
 ]
@@ -5442,7 +5535,7 @@ dependencies = [
  "panzk-passkey",
  "panzk-xorand",
  "qsag-core",
- "sha2 0.11.0",
+ "sha2 0.11.3",
  "wasm-bindgen",
  "zeroize",
 ]
@@ -5646,7 +5739,7 @@ dependencies = [
  "ml-dsa",
  "p256 0.14.0",
  "rand 0.10.4",
- "sha2 0.11.0",
+ "sha2 0.11.3",
  "signature 3.0.0",
  "zeroize",
 ]
@@ -5911,6 +6004,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "poly1305"
+version = "0.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6e2d0073b297041425c7c3df6eb4792d598a15323fe63346852b092eca02904c"
+dependencies = [
+ "cpufeatures 0.3.2",
+ "universal-hash 0.6.1",
+]
+
+[[package]]
 name = "polyval"
 version = "0.6.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5929,8 +6032,9 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f0fa31d631f2b2cb2a544d0aa321ce847a94764d701ca2becc411138b93d49cd"
 dependencies = [
  "cpubits",
- "cpufeatures 0.3.1",
+ "cpufeatures 0.3.2",
  "universal-hash 0.6.1",
+ "zeroize",
 ]
 
 [[package]]
@@ -5991,6 +6095,53 @@ dependencies = [
 ]
 
 [[package]]
+name = "pqtlsn-crypto"
+version = "0.1.0"
+source = "git+https://github.com/emberian/pqtlsn.git?rev=296709103ac728834a562b2f72ebd53415d8da29#296709103ac728834a562b2f72ebd53415d8da29"
+dependencies = [
+ "aes 0.9.4",
+ "aes-gcm 0.11.1",
+ "chacha20 0.10.2",
+ "cshake",
+ "curve25519-dalek 5.1.0",
+ "fips204",
+ "getrandom 0.2.17",
+ "ghash 0.6.0",
+ "hkdf 0.13.0",
+ "hmac 0.13.0",
+ "hpke",
+ "keccak 0.2.3",
+ "polyval 0.7.3",
+ "pqtlsn-host",
+ "pqtlsn-wire",
+ "sha2 0.11.3",
+ "sha3 0.12.0",
+ "shake",
+ "subtle",
+ "zeroize",
+]
+
+[[package]]
+name = "pqtlsn-host"
+version = "0.1.0"
+source = "git+https://github.com/emberian/pqtlsn.git?rev=296709103ac728834a562b2f72ebd53415d8da29#296709103ac728834a562b2f72ebd53415d8da29"
+dependencies = [
+ "getrandom 0.2.17",
+]
+
+[[package]]
+name = "pqtlsn-mpc"
+version = "0.1.0"
+source = "git+https://github.com/emberian/pqtlsn.git?rev=296709103ac728834a562b2f72ebd53415d8da29#296709103ac728834a562b2f72ebd53415d8da29"
+dependencies = [
+ "pqtlsn-crypto",
+ "pqtlsn-tls",
+ "pqtlsn-wire",
+ "rustix",
+ "zeroize",
+]
+
+[[package]]
 name = "pqtlsn-sbf-crypto"
 version = "0.1.0"
 source = "git+https://github.com/emberian/pqtlsn.git?rev=296709103ac728834a562b2f72ebd53415d8da29#296709103ac728834a562b2f72ebd53415d8da29"
@@ -6002,6 +6153,36 @@ source = "git+https://github.com/emberian/pqtlsn.git?rev=296709103ac728834a562b2
 dependencies = [
  "pqtlsn-sbf-crypto",
  "pqtlsn-wire",
+]
+
+[[package]]
+name = "pqtlsn-test-support"
+version = "0.1.0"
+source = "git+https://github.com/emberian/pqtlsn.git?rev=296709103ac728834a562b2f72ebd53415d8da29#296709103ac728834a562b2f72ebd53415d8da29"
+dependencies = [
+ "pqtlsn-crypto",
+ "pqtlsn-mpc",
+ "pqtlsn-tls",
+ "rcgen",
+]
+
+[[package]]
+name = "pqtlsn-tls"
+version = "0.1.0"
+source = "git+https://github.com/emberian/pqtlsn.git?rev=296709103ac728834a562b2f72ebd53415d8da29#296709103ac728834a562b2f72ebd53415d8da29"
+dependencies = [
+ "ed25519-dalek 2.2.0",
+ "p256 0.13.2",
+ "p384",
+ "pqtlsn-crypto",
+ "pqtlsn-wire",
+ "rsa",
+ "rustls-pki-types",
+ "rustls-webpki",
+ "sha2 0.10.9",
+ "webpki-roots 1.0.12",
+ "x509-parser 0.18.1",
+ "zeroize",
 ]
 
 [[package]]
@@ -7074,12 +7255,12 @@ dependencies = [
 
 [[package]]
 name = "sha2"
-version = "0.11.0"
+version = "0.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "446ba717509524cb3f22f17ecc096f10f4822d76ab5c0b9822c5f9c284e825f4"
+checksum = "820083d430c52864bf834423fc988cbcf61685d6f9d22a765a64e3f6cfe3521c"
 dependencies = [
  "cfg-if",
- "cpufeatures 0.3.1",
+ "cpufeatures 0.3.2",
  "digest 0.11.3",
 ]
 
@@ -7106,7 +7287,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "bc9bad02c26382724b2d2692c6f179285e4b54eeecd7968f52a50059c3c11759"
 dependencies = [
  "digest 0.11.3",
- "keccak 0.2.2",
+ "keccak 0.2.3",
  "sponge-cursor",
 ]
 
@@ -7117,7 +7298,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "09057cb2149ad4cbd2da1e26b351f9a4c354219421229c69c3063e6f61947c4a"
 dependencies = [
  "digest 0.11.3",
- "keccak 0.2.2",
+ "keccak 0.2.3",
  "sponge-cursor",
 ]
 
@@ -7634,7 +7815,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ff4c7caf3fe3d70815869a5838ee45b4d2b009eaacea1790ef3cd9b3c89edbbd"
 dependencies = [
  "cfg-if",
- "cpufeatures 0.3.1",
+ "cpufeatures 0.3.2",
  "curve25519-dalek-derive",
  "digest 0.11.3",
  "ed25519 2.2.3",
@@ -7642,7 +7823,7 @@ dependencies = [
  "rand 0.10.4",
  "rand_core 0.10.1",
  "rustc_version",
- "sha2 0.11.0",
+ "sha2 0.11.3",
  "subtle",
  "zeroize",
 ]
@@ -8781,7 +8962,7 @@ dependencies = [
  "bincode",
  "bytemuck",
  "curve25519-dalek 4.1.3",
- "hkdf",
+ "hkdf 0.12.4",
  "itertools 0.14.0",
  "merlin",
  "rand 0.8.8",
@@ -9107,6 +9288,9 @@ name = "sponge-cursor"
 version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3a0219bd7d979d58245a4f41f695e1ac9f8befdffadd7f61f1bae9e39abc6620"
+dependencies = [
+ "zeroize",
+]
 
 [[package]]
 name = "stable_deref_trait"
@@ -9304,7 +9488,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.3",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",
@@ -10489,6 +10673,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "05f360fc0b24296329c78fda852a1e9ae82de9cf7b27dae4b7f62f118f77b9ed"
 dependencies = [
  "tap",
+]
+
+[[package]]
+name = "x25519-dalek"
+version = "3.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e7e8131a03190127fb2263afc72b322ecadae46b6ff8c6f399ff5d02f5559af6"
+dependencies = [
+ "curve25519-dalek 5.1.0",
+ "rand_core 0.10.1",
+ "zeroize",
 ]
 
 [[package]]

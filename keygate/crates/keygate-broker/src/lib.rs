@@ -14,6 +14,7 @@ pub mod guardrail;
 pub mod harden;
 mod provider;
 pub mod solana_vault;
+pub mod toolcall;
 pub mod unix;
 pub mod vault;
 pub mod wire;
