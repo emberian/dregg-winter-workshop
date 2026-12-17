@@ -418,7 +418,9 @@ impl Program {
 
     /// `Dsig.Sheetpan.Work.Reg.params` of this program in a Step key, or
     /// with `join` a Join key, whose children's work words start at
-    /// statement word `at`.
+    /// statement word `at`. The test `params_are_lean_reg_params` checks
+    /// it against the words a Lean `#guard` computes for the same
+    /// registration (`PanZk.Zkvm.CycleWork.journalParams`).
     fn params(&self, join: bool, at: usize, rows: Rows, tree_vars: usize) -> Vec<u64> {
         let sys = &self.system;
         let p = &self.ports;
@@ -773,6 +775,41 @@ mod tests {
             words,
             public,
         }
+    }
+
+    // `PanZk.Zkvm.CycleWork.journalParams`: `Dsig.Sheetpan.Work.Reg.params`
+    // of `reg journalStep journalPorts [journalPort, wideJournalPort] false
+    // journalLayout`, which a `#guard` there checks.
+    const JOURNAL_PARAMS: [u64; 172] = [
+        2, 6, 1, 0, 5, 100, 128, 3, 1024, 15, 0, 2, 3, 3, 74, 5, 79, 5, 84, 4, 88, 0, 88, 0, 88, 9, 97,
+        8, 105, 4, 109, 1, 110, 20, 130, 5, 135, 1, 136, 0, 136, 0, 136, 0, 136, 0, 136, 1, 137, 1,
+        138, 2, 140, 2, 142, 2, 144, 2, 146, 6, 152, 6, 158, 2, 160, 2, 162, 2, 164, 2, 166, 3, 169, 3,
+        0, 1, 2, 3, 4, 10, 11, 12, 13, 14, 5, 6, 7, 8, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 2, 3, 5, 6, 7,
+        8, 10, 11, 12, 13, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 0, 1, 2, 3, 4, 10, 11,
+        12, 13, 0, 1, 9, 0, 9, 14, 257, 257, 4, 14, 257, 257, 4, 9, 14, 4, 9, 14, 257, 257, 257, 0, 0,
+        0, 4, 14, 16130, 16130, 9, 14, 16130, 16130, 4, 9, 14, 16130, 16130, 16130,
+    ];
+
+    // `Program::params` is the Lean template's parameter layout: the
+    // journal program with its port, a second two-block port and two
+    // copies (`CycleWork.journalLayout`).
+    #[test]
+    fn params_are_lean_reg_params() {
+        let one = Program::from_lean_wprg_hashed(JOURNAL, JOURNAL_PORTS).unwrap();
+        let wide = HashPort {
+            input: (0..20).map(|i| i % 15).collect(),
+            output: vec![10, 11, 12, 13, 0],
+        };
+        let hashes = [one.hashes[0].clone(), wide];
+        let program = Program::new(one.system.clone(), one.ports.clone(), &hashes)
+            .unwrap()
+            .repeated(2)
+            .unwrap();
+        let rows = Rows {
+            base: 100,
+            instances: 128,
+        };
+        assert_eq!(program.params(false, 5, rows, 14), JOURNAL_PARAMS);
     }
 
     // PanZk.Zkvm.CycleJournal: the head is the port's hash of the head and
