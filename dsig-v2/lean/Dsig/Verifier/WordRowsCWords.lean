@@ -791,4 +791,122 @@ theorem walkAll_eq (t0 : List F) (item : List F → UInt64 → UInt64 → List F
 
 end walkAll
 
+/-! ## The compiled check decides `WordsOk` -/
+
+section check
+
+variable {F : Type} [LawfulCommRing F] {env : Env F}
+
+theorem allBelow_true (n : UInt64) (p : UInt64 → Bool) (h : allBelow n p = true) :
+    ∀ k < n.toNat, p (UInt64.ofNat k) = true := by
+  unfold allBelow at h
+  rw [loop_eq] at h
+  have key : ∀ (l : List Nat) (acc : Bool), l.foldl (fun a k => a && p (UInt64.ofNat k)) acc = true →
+      acc = true ∧ ∀ k ∈ l, p (UInt64.ofNat k) = true := by
+    intro l
+    induction l with
+    | nil => intro acc h; exact ⟨h, by simp⟩
+    | cons x l ih =>
+      intro acc h
+      simp only [List.foldl_cons] at h
+      obtain ⟨h1, h2⟩ := ih _ h
+      simp only [Bool.and_eq_true] at h1
+      exact ⟨h1.1, by simp only [List.mem_cons, forall_eq_or_imp]; exact ⟨h1.2, h2⟩⟩
+  intro k hk
+  exact (key _ _ h).2 k (List.mem_range.mpr hk)
+
+theorem big_toNat : big.toNat = 2 ^ 40 := rfl
+
+theorem rdw (i : UInt64) : (rd (Model env) i).toNat = wd env.w i.toNat := rd_toNat i _ rfl
+
+theorem bigw (i : UInt64) (h : decide (rd (Model env) i < big) = true) : wd env.w i.toNat < 2 ^ 40 := by
+  rw [decide_eq_true_eq, UInt64.lt_iff_toNat_lt, big_toNat, rdw] at h; exact h
+
+/-- **The compiled `tableOk` decides `TableOk`.** -/
+theorem tableOk_sound (nOps a n : UInt64) (h : tableOk (Model env) nOps a n = true) :
+    TableOk env.w nOps.toNat a.toNat n.toNat := by
+  unfold tableOk at h
+  simp only [Bool.and_eq_true] at h
+  obtain ⟨⟨⟨⟨⟨ha, hn⟩, h1⟩, h2⟩, h3⟩, hall⟩ := h
+  rw [decide_eq_true_eq, UInt64.lt_iff_toNat_lt, big_toNat] at ha hn
+  have e1 : (a + 1).toNat = a.toNat + 1 := by simp only [UInt64.toNat_add, UInt64.reduceToNat]; omega
+  have e2 : (a + 2).toNat = a.toNat + 2 := by simp only [UInt64.toNat_add, UInt64.reduceToNat]; omega
+  have e3 : (a + 3).toNat = a.toNat + 3 := by simp only [UInt64.toNat_add, UInt64.reduceToNat]; omega
+  have b1 := bigw _ h1; have b2 := bigw _ h2; have b3 := bigw _ h3
+  rw [e1] at b1; rw [e2] at b2; rw [e3] at b3
+  refine ⟨ha, hn, b1, b2, b3, fun i hi s hs => ?_⟩
+  have hside := allBelow_true _ _ (allBelow_true _ _ hall i hi) s hs
+  unfold sideOk at hside
+  simp only [Bool.and_eq_true, decide_eq_true_eq] at hside
+  obtain ⟨⟨hle, hhi⟩, hks⟩ := hside
+  have xi : (UInt64.ofNat i).toNat = i := u_ofNat (by omega)
+  have xs : (UInt64.ofNat s).toNat = s := u_ofNat (by omega)
+  have eo : (rd (Model env) (a + 2) + 3 * UInt64.ofNat i + UInt64.ofNat s).toNat =
+      wd env.w (a.toNat + 2) + 3 * i + s := by
+    have := rdw (env := env) (a + 2); rw [e2] at this
+    simp only [UInt64.toNat_add, UInt64.toNat_mul, UInt64.reduceToNat, this, xi, xs]; omega
+  have eo1 : (rd (Model env) (a + 2) + 3 * UInt64.ofNat i + UInt64.ofNat s + 1).toNat =
+      wd env.w (a.toNat + 2) + 3 * i + s + 1 := by
+    rw [UInt64.toNat_add, eo]; simp only [UInt64.reduceToNat]; omega
+  rw [UInt64.le_iff_toNat_le, rdw, rdw, eo, eo1] at hle
+  rw [UInt64.lt_iff_toNat_lt, big_toNat, rdw, eo1] at hhi
+  refine ⟨hle, hhi, fun k hk => ?_⟩
+  have hsub : (rd (Model env) (rd (Model env) (a + 2) + 3 * UInt64.ofNat i + UInt64.ofNat s + 1) -
+      rd (Model env) (rd (Model env) (a + 2) + 3 * UInt64.ofNat i + UInt64.ofNat s)).toNat =
+      wd env.w (wd env.w (a.toNat + 2) + 3 * i + s + 1) - wd env.w (wd env.w (a.toNat + 2) + 3 * i + s) := by
+    rw [u_sub (by rw [rdw, rdw, eo, eo1]; exact hle), rdw, rdw, eo, eo1]
+  have hk' := allBelow_true _ _ hks k (by rw [hsub]; exact hk)
+  rw [decide_eq_true_eq, UInt64.lt_iff_toNat_lt, rdw] at hk'
+  have xk : (UInt64.ofNat k).toNat = k := u_ofNat (by omega)
+  have et : (rd (Model env) (a + 3) + 2 * (rd (Model env) (rd (Model env) (a + 2) + 3 * UInt64.ofNat i + UInt64.ofNat s) +
+      UInt64.ofNat k) + 1).toNat =
+      wd env.w (a.toNat + 3) + 2 * (wd env.w (wd env.w (a.toNat + 2) + 3 * i + s) + k) + 1 := by
+    have h3' := rdw (env := env) (a + 3); rw [e3] at h3'
+    have hl := rdw (env := env) (rd (Model env) (a + 2) + 3 * UInt64.ofNat i + UInt64.ofNat s); rw [eo] at hl
+    simp only [UInt64.toNat_add, UInt64.toNat_mul, UInt64.reduceToNat, h3', hl, xk]; omega
+  rw [et] at hk'
+  exact hk'
+
+/-- **The compiled `wordsOk` decides `WordsOk`**: the Rust evaluator's refusal of words it rejects
+discharges `WordsOk` in `WordRowsCEval`'s theorems. -/
+theorem wordsOk_sound (h : wordsOk (Model env) = true) : WordsOk env.w := by
+  unfold wordsOk at h
+  simp only [Bool.and_eq_true] at h
+  obtain ⟨⟨⟨⟨⟨h1, h3⟩, h4⟩, h6⟩, ht⟩, hb⟩ := h
+  have b1 := bigw _ h1; have b3 := bigw _ h3; have b4 := bigw _ h4; have b6 := bigw _ h6
+  simp only [UInt64.reduceToNat] at b1 b3 b4 b6
+  have ht' := tableOk_sound _ _ _ ht
+  rw [rdw, rdw, rdw] at ht'
+  simp only [UInt64.reduceToNat] at ht'
+  refine ⟨b1, b3, b4, b6, ht', fun b hb' => ?_⟩
+  have hB := allBelow_true _ _ hb b (by rw [rdw]; exact hb')
+  simp only [Bool.and_eq_true] at hB
+  obtain ⟨⟨⟨⟨⟨c0, c2⟩, c3⟩, c4⟩, ctab⟩, crefs⟩ := hB
+  have xb : (UInt64.ofNat b).toNat = b := u_ofNat (by omega)
+  have h6' := rdw (env := env) 6; simp only [UInt64.reduceToNat] at h6'
+  have er : ∀ m : UInt64, m.toNat < 5 →
+      (rd (Model env) 6 + 5 * UInt64.ofNat b + m).toNat = wd env.w 6 + 5 * b + m.toNat :=
+    fun m hm => by simp only [UInt64.toNat_add, UInt64.toNat_mul, UInt64.reduceToNat, h6', xb]; omega
+  have er0 : (rd (Model env) 6 + 5 * UInt64.ofNat b).toNat = wd env.w 6 + 5 * b := by
+    simp only [UInt64.toNat_add, UInt64.toNat_mul, UInt64.reduceToNat, h6', xb]; omega
+  have b0 := bigw _ c0; rw [er0] at b0
+  have b2 := bigw _ c2; rw [er 2 (by decide)] at b2; simp only [UInt64.reduceToNat] at b2
+  have b3' := bigw _ c3; rw [er 3 (by decide)] at b3'; simp only [UInt64.reduceToNat] at b3'
+  have b4' := bigw _ c4; rw [er 4 (by decide)] at b4'; simp only [UInt64.reduceToNat] at b4'
+  have ctab' := tableOk_sound _ _ _ ctab
+  rw [rdw, rdw, rdw, rdw, er 4 (by decide)] at ctab'
+  simp only [UInt64.reduceToNat] at ctab'
+  refine ⟨b0, b2, b3', b4', ctab', fun c hc => ?_⟩
+  have hc' := allBelow_true _ _ crefs c (by rw [rdw, er 2 (by decide)]; exact hc)
+  rw [decide_eq_true_eq, UInt64.le_iff_toNat_le, rdw] at hc'
+  have xc : (UInt64.ofNat c).toNat = c := u_ofNat (by omega)
+  have h3'' := rdw (env := env) (rd (Model env) 6 + 5 * UInt64.ofNat b + 3); rw [er 3 (by decide)] at h3''; simp only [UInt64.reduceToNat] at h3''
+  have ec : (rd (Model env) (rd (Model env) 6 + 5 * UInt64.ofNat b + 3) + 3 * UInt64.ofNat c).toNat =
+      wd env.w (wd env.w 6 + 5 * b + 3) + 3 * c := by
+    simp only [UInt64.toNat_add, UInt64.toNat_mul, UInt64.reduceToNat, h3'', xc]; omega
+  rw [ec] at hc'
+  simpa using hc'
+
+end check
+
 end Dsig.Verifier.WordRowsCWords

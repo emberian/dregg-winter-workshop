@@ -91,6 +91,7 @@ fn main() {
         &std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap()).join("../../lean"),
         "Dsig/Verifier/WordRowsC.lean",
         &[
+            ("wr_words_ok", "uint8_t %(uint64_t)"),
             ("wr_row_vars", "uint64_t %(uint64_t)"),
             ("wr_weight", "uint64_t %(uint64_t,uint64_t,uint64_t,uint64_t)"),
             ("wr_const", "uint64_t %(uint64_t,uint64_t,uint64_t)"),
