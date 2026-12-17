@@ -14,8 +14,8 @@ the inputs `inputs u v g pub` that `P3NativeOrdinary.progLayout` places, for
 every gate point `u`, table point `v`, `gamma` and statement, in every ring of
 characteristic two:
 
-* `matrixVal_spec`: `matrixVal (inputs u v g pub) = ordMatrix pub u g (v.take 22)`.
-* `constantVal_spec`: `constantVal (inputs u v g pub) = ordConst pub u g`.
+* `matrixVal_spec`: `matrixVal s03 (inputs u v g pub) = ordMatrix pub u g (v.take 22)`.
+* `constantVal_spec`: `constantVal s03 (inputs u v g pub) (fixedVal (inputs u v g pub)) = ordConst pub u g`.
 
 The proofs never evaluate `words`, `copies` or `entries`: they split the 2^14
 ordinary rows by kind (`rows_split`) with the one fact about the graph that is
@@ -201,6 +201,12 @@ theorem mle_ordinary (F : Nat → Nat → R) (U T : List R) (a b : R) (hU : U.le
 
 /-! ## The inputs -/
 
+/-- S03's top coordinates are inputs 22 and 23. -/
+theorem topVal_s03 (inp : Nat → R) (x : R) : topVal s03 inp x = mul (mul x (inp 22)) (inp 23) := rfl
+
+theorem s03_entries : s03.entries = entries := by simp only [s03]
+theorem s03_constEntries : s03.constEntries = constEntries := by simp only [s03]
+
 section Inputs
 variable (u v : List R) (g : R) (pub : List (BitVec 64))
 
@@ -214,19 +220,19 @@ theorem table_split (hv : v.length = 23) : v.take 22 = v.take 6 ++ (v.drop 6).ta
   match v, hv with
   | [_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _], _ => rfl
 
-theorem uLoV_inputs (hu : u.length = 22) : uLoV (inputs u v g pub) = u.take 6 := by
+theorem uLoV_inputs (hu : u.length = 22) : uLoV s03 (inputs u v g pub) = u.take 6 := by
   match u, hu with
   | [_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _], _ => rfl
 
-theorem rV_inputs (hu : u.length = 22) : rV (inputs u v g pub) = (u.drop 6).take 14 := by
+theorem rV_inputs (hu : u.length = 22) : rV s03 (inputs u v g pub) = (u.drop 6).take 14 := by
   match u, hu with
   | [_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _], _ => rfl
 
-theorem vLoV_inputs (hv : v.length = 23) : vLoV (inputs u v g pub) = v.take 6 := by
+theorem vLoV_inputs (hv : v.length = 23) : vLoV s03 (inputs u v g pub) = v.take 6 := by
   match v, hv with
   | [_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _], _ => rfl
 
-theorem sV_inputs (hv : v.length = 23) : sV (inputs u v g pub) = (v.drop 6).take 16 := by
+theorem sV_inputs (hv : v.length = 23) : sV s03 (inputs u v g pub) = (v.drop 6).take 16 := by
   match v, hv with
   | [_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _], _ => rfl
 
@@ -236,7 +242,7 @@ theorem top_inputs : inputs u v g pub 22 = u.getD 20 zero ∧ inputs u v g pub 2
 
 /-- Input `48 + i` is statement word `i` on the bit weights of `u[0:6]`. -/
 theorem pub_inputs (hu : u.length = 22) (i : Nat) :
-    inputs u v g pub (48 + i) = wordVal (inputs u v g pub) (pub.getD i 0#64) := by
+    inputs u v g pub (48 + i) = wordVal s03 (inputs u v g pub) (pub.getD i 0#64) := by
   rw [wordVal, uLoV_inputs u v g pub hu]
   unfold inputs
   rw [ite_eq_right (by omega), ite_eq_right (by omega), ite_eq_right (by omega),
@@ -268,12 +274,12 @@ theorem total_opMap (op : SlabShiftOp) (H : Nat → Nat → R) :
 /-- Summed over the gate bits, a term's table weights are its shift's
 selector times the weight of its word. -/
 theorem mle_termW (two : ∀ x : R, add x x = zero) (inp : Nat → R) (x : Nat × SlabShiftOp) :
-    mle (fun b => termW (vLoV inp) (sV inp) x b) (uLoV inp) =
-      mul (shiftVal inp x.2) (tab (sV inp) x.1) := by
-  rw [← sum_eq_mul_eq_mle, uLoV_length inp]
+    mle (fun b => termW (vLoV s03 inp) (sV s03 inp) x b) (uLoV s03 inp) =
+      mul (shiftVal s03 inp x.2) (tab (sV s03 inp) x.1) := by
+  rw [← sum_eq_mul_eq_mle, uLoV_length s03_ok inp]
   unfold shiftVal
   rw [← total_map_mul_right, total_opMap x.2
-    (fun b s => mul (mul (tab (uLoV inp) b) (tab (vLoV inp) s)) (tab (sV inp) x.1))]
+    (fun b s => mul (mul (tab (uLoV s03 inp) b) (tab (vLoV s03 inp) s)) (tab (sV s03 inp) x.1))]
   apply sumTo_congr
   intro b _
   unfold termW
@@ -281,7 +287,7 @@ theorem mle_termW (two : ∀ x : R, add x x = zero) (inp : Nat → R) (x : Nat �
   | none => exact mul_zero _
   | some s =>
     show mul (eqTab _ b) (mul (tab _ s) (tab _ x.1)) = mul (mul (tab _ b) (tab _ s)) (tab _ x.1)
-    rw [tab_eq two (uLoV inp) b, mul_assoc]
+    rw [tab_eq two (uLoV s03 inp) b, mul_assoc]
 
 /-- The weights of row `r` on gate bit `b`, over the table bits. -/
 def Kw (g : R) (V S : List R) (r : SlabAndRow) (b : Nat) : R :=
@@ -302,11 +308,11 @@ theorem horner_spread (t A B C g : R) :
 /-- **Row `k` of the matrix**: its row weight times its extension over the
 gate bits is the sum of `entryVal` over its entries. -/
 theorem row_matrix (two : ∀ x : R, add x x = zero) (inp : Nat → R) (r : SlabAndRow) (k : Nat) :
-    mul (tab (rV inp) k) (mle (Kw (inp gammaNode) (vLoV inp) (sV inp) r) (uLoV inp)) =
-      total ((rowEntries r k).map (entryVal inp)) := by
+    mul (tab (rV s03 inp) k) (mle (Kw (inp gammaNode) (vLoV s03 inp) (sV s03 inp) r) (uLoV s03 inp)) =
+      total ((rowEntries r k).map (entryVal s03 inp)) := by
   have side : ∀ l : SlabLin,
-      mle (fun b => total (l.terms.map fun x => termW (vLoV inp) (sV inp) x b)) (uLoV inp) =
-        total (l.terms.map fun x => mul (shiftVal inp x.2) (tab (sV inp) x.1)) := by
+      mle (fun b => total (l.terms.map fun x => termW (vLoV s03 inp) (sV s03 inp) x b)) (uLoV s03 inp) =
+        total (l.terms.map fun x => mul (shiftVal s03 inp x.2) (tab (sV s03 inp) x.1)) := by
     intro l
     rw [mle_total]
     congr 1
@@ -314,15 +320,15 @@ theorem row_matrix (two : ∀ x : R, add x x = zero) (inp : Nat → R) (r : Slab
     intro x _
     exact mle_termW two inp x
   have ent : ∀ (l : SlabLin) (s : Nat),
-      total ((l.terms.map fun (w, op) => (s, op, k, w)).map (entryVal inp)) =
-        mul (gPow inp s) (mul (tab (rV inp) k)
-          (total (l.terms.map fun x => mul (shiftVal inp x.2) (tab (sV inp) x.1)))) := by
+      total ((l.terms.map fun (w, op) => (s, op, k, w)).map (entryVal s03 inp)) =
+        mul (gPow s03 inp s) (mul (tab (rV s03 inp) k)
+          (total (l.terms.map fun x => mul (shiftVal s03 inp x.2) (tab (sV s03 inp) x.1)))) := by
     intro l s
     rw [List.map_map, ← total_map_mul_left, ← total_map_mul_left]
     congr 1
     apply List.map_congr_left
     intro ⟨w, op⟩ _
-    show mul (gPow inp s) (mul (shiftVal inp op) (mul (tab (rV inp) k) (tab (sV inp) w))) = _
+    show mul (gPow s03 inp s) (mul (shiftVal s03 inp op) (mul (tab (rV s03 inp) k) (tab (sV s03 inp) w))) = _
     ac_rfl
   have e : rowEntries r k = (r.a.terms.map fun (w, op) => (0, op, k, w)) ++
       ((r.b.terms.map fun (w, op) => (1, op, k, w)) ++
@@ -338,12 +344,12 @@ def KC (g : R) (r : SlabAndRow) (b : Nat) : R :=
 
 /-- Row `k`'s three side constants, each as `constVal` weights it. -/
 def rowConst (inp : Nat → R) (k : Nat) (r : SlabAndRow) : R :=
-  add (constVal inp (0, r.a.constWord, k))
-    (add (constVal inp (1, r.b.constWord, k)) (constVal inp (2, r.c.constWord, k)))
+  add (constVal s03 inp (0, r.a.constWord, k))
+    (add (constVal s03 inp (1, r.b.constWord, k)) (constVal s03 inp (2, r.c.constWord, k)))
 
 theorem mle_constBit (two : ∀ x : R, add x x = zero) (inp : Nat → R) (l : SlabLin) :
-    mle (constBit l) (uLoV inp) = wordVal inp l.constWord := by
-  rw [← sum_eq_mul_eq_mle, uLoV_length inp, wordVal, total_range]
+    mle (constBit l) (uLoV s03 inp) = wordVal s03 inp l.constWord := by
+  rw [← sum_eq_mul_eq_mle, uLoV_length s03_ok inp, wordVal, total_range]
   apply sumTo_congr
   intro b _
   rw [tab_eq two, mul_comm]
@@ -352,54 +358,54 @@ theorem mle_constBit (two : ∀ x : R, add x x = zero) (inp : Nat → R) (l : Sl
 /-- **Row `k` of the constant**: its row weight times its extension over the
 gate bits is `rowConst`. -/
 theorem row_const (two : ∀ x : R, add x x = zero) (inp : Nat → R) (r : SlabAndRow) (k : Nat) :
-    mul (tab (rV inp) k) (mle (KC (inp gammaNode) r) (uLoV inp)) = rowConst inp k r := by
+    mul (tab (rV s03 inp) k) (mle (KC (inp gammaNode) r) (uLoV s03 inp)) = rowConst inp k r := by
   unfold KC
   rw [mle_horner, mle_constBit two, mle_constBit two, mle_constBit two, horner_spread]
   rfl
 
-theorem wordVal_zero (inp : Nat → R) : wordVal inp 0#64 = zero := by
+theorem wordVal_zero (inp : Nat → R) : wordVal s03 inp 0#64 = zero := by
   rw [wordVal, total_range]
   exact sumTo_eq_zero _ fun b _ => by
     rw [BitVec.getLsbD_zero]
     exact LawfulCommRing.zero_mul _
 
 theorem wordVal_ones (two : ∀ x : R, add x x = zero) (inp : Nat → R) :
-    wordVal inp (BitVec.allOnes 64) = one := by
-  rw [wordVal, List.map_congr_left (g := tab (uLoV inp)) fun b hb => by
+    wordVal s03 inp (BitVec.allOnes 64) = one := by
+  rw [wordVal, List.map_congr_left (g := tab (uLoV s03 inp)) fun b hb => by
     rw [BitVec.getLsbD_allOnes, decide_eq_true (List.mem_range.1 hb)]
     exact LawfulCommRing.one_mul _]
-  have h := sum_tab two (uLoV inp)
-  rw [uLoV_length] at h
+  have h := sum_tab two (uLoV s03 inp)
+  rw [uLoV_length s03_ok] at h
   exact h
 
-theorem constVal_zero (inp : Nat → R) (s k : Nat) : constVal inp (s, 0#64, k) = zero := by
+theorem constVal_zero (inp : Nat → R) (s k : Nat) : constVal s03 inp (s, 0#64, k) = zero := by
   rw [constVal]
-  show mul _ (mul _ (wordVal inp 0#64)) = zero
+  show mul _ (mul _ (wordVal s03 inp 0#64)) = zero
   rw [wordVal_zero, mul_zero, mul_zero]
 
 theorem rowConst_zero (inp : Nat → R) (k : Nat) : rowConst inp k zeroRow = zero := by
   rw [rowConst]
-  show add (constVal inp (0, 0#64, k)) (add (constVal inp (1, 0#64, k)) (constVal inp (2, 0#64, k))) = _
+  show add (constVal s03 inp (0, 0#64, k)) (add (constVal s03 inp (1, 0#64, k)) (constVal s03 inp (2, 0#64, k))) = _
   rw [constVal_zero, constVal_zero, constVal_zero, add_zero, add_zero]
 
 theorem rowConst_fix (two : ∀ x : R, add x x = zero) (inp : Nat → R) (k x : Nat) (w : BitVec 64) :
     rowConst inp k (fixRow x w) =
-      add (tab (rV inp) k) (mul (gPow inp 2) (mul (tab (rV inp) k) (wordVal inp w))) := by
+      add (tab (rV s03 inp) k) (mul (gPow s03 inp 2) (mul (tab (rV s03 inp) k) (wordVal s03 inp w))) := by
   rw [rowConst]
-  show add (constVal inp (0, BitVec.allOnes 64, k)) (add (constVal inp (1, 0#64, k))
-    (constVal inp (2, w, k))) = _
+  show add (constVal s03 inp (0, BitVec.allOnes 64, k)) (add (constVal s03 inp (1, 0#64, k))
+    (constVal s03 inp (2, w, k))) = _
   rw [constVal_zero, zero_add]
-  show add (mul one (mul _ (wordVal inp (BitVec.allOnes 64)))) _ = _
+  show add (mul one (mul _ (wordVal s03 inp (BitVec.allOnes 64)))) _ = _
   rw [wordVal_ones two, LawfulCommRing.one_mul, LawfulCommRing.mul_one]
   rfl
 
 theorem rowConst_same (two : ∀ x : R, add x x = zero) (inp : Nat → R) (k x y : Nat) :
-    rowConst inp k (sameRow x y) = tab (rV inp) k := by
+    rowConst inp k (sameRow x y) = tab (rV s03 inp) k := by
   rw [rowConst]
-  show add (constVal inp (0, BitVec.allOnes 64, k)) (add (constVal inp (1, 0#64, k))
-    (constVal inp (2, 0#64, k))) = _
+  show add (constVal s03 inp (0, BitVec.allOnes 64, k)) (add (constVal s03 inp (1, 0#64, k))
+    (constVal s03 inp (2, 0#64, k))) = _
   rw [constVal_zero, constVal_zero, add_zero, add_zero]
-  show mul one (mul _ (wordVal inp (BitVec.allOnes 64))) = _
+  show mul one (mul _ (wordVal s03 inp (BitVec.allOnes 64))) = _
   rw [wordVal_ones two, LawfulCommRing.one_mul, LawfulCommRing.mul_one]
 
 /-! ## The ordinary rows by kind -/
@@ -518,8 +524,8 @@ theorem entries_rows (lay : Layout) (pub : List (BitVec 64)) (E : Nat × SlabShi
 same as all three. -/
 theorem total_constFilter (inp : Nat → R) (k : Nat) : ∀ xs : List (SlabLin × Nat),
     total ((xs.filterMap fun (l, side) =>
-        if l.constWord = 0#64 then none else some (side, l.constWord, k)).map (constVal inp)) =
-      total (xs.map fun x => constVal inp (x.2, x.1.constWord, k))
+        if l.constWord = 0#64 then none else some (side, l.constWord, k)).map (constVal s03 inp)) =
+      total (xs.map fun x => constVal s03 inp (x.2, x.1.constWord, k))
   | [] => rfl
   | (l, s) :: xs => by
     rw [List.filterMap_cons, List.map_cons, total_cons, ← total_constFilter inp k xs]
@@ -530,7 +536,7 @@ theorem total_constFilter (inp : Nat → R) (k : Nat) : ∀ xs : List (SlabLin �
       rfl
 
 theorem constEntries_rows (inp : Nat → R) :
-    total (constEntries.map (constVal inp)) =
+    total (constEntries.map (constVal s03 inp)) =
       sumTo (fun i => rowConst inp i (words.getD i zeroRow)) words.length := by
   unfold constEntries
   rw [total_zipIdx zeroRow]
@@ -539,7 +545,7 @@ theorem constEntries_rows (inp : Nat → R) :
   rw [Nat.zero_add]
   generalize words.getD i zeroRow = r
   show total (([(r.a, 0), (r.b, 1), (r.c, 2)].filterMap fun (l, side) =>
-      if l.constWord = 0#64 then none else some (side, l.constWord, i)).map (constVal inp)) = _
+      if l.constWord = 0#64 then none else some (side, l.constWord, i)).map (constVal s03 inp)) = _
   rw [total_constFilter]
   show add _ (add _ (add _ zero)) = _
   rw [add_zero]
@@ -563,7 +569,7 @@ gates' weights in `P3S03Program.system` at the table point without its share
 coordinate. `lay` is evaluated by `P3S03Graph.fits` on every build. -/
 theorem matrixVal_spec (two : ∀ x : R, add x x = zero) (lay : Layout) (u v : List R) (g : R)
     (pub : List (BitVec 64)) (hu : u.length = 22) (hv : v.length = 23) :
-    matrixVal (inputs u v g pub) = ordMatrix pub u g (v.take 22) := by
+    matrixVal s03 (inputs u v g pub) = ordMatrix pub u g (v.take 22) := by
   have e1 : ordMatrix pub u g (v.take 22) = mle (fun j => mle (fun i => ordW pub g i j) u) (v.take 22) :=
     rfl
   have step : ∀ i, mle (fun j => ordW pub g i j) (v.take 22) =
@@ -589,13 +595,12 @@ theorem matrixVal_spec (two : ∀ x : R, add x x = zero) (lay : Layout) (u v : L
     (by simp [hu]) (by simp [hu])]
   have rowk : ∀ k, mul (eqTab ((u.drop 6).take 14) k)
       (mle (Kw g (v.take 6) ((v.drop 6).take 16) (rowAt pub (start + k))) (u.take 6)) =
-        total ((rowEntries (rowAt pub (start + k)) k).map (entryVal (inputs u v g pub))) := by
+        total ((rowEntries (rowAt pub (start + k)) k).map (entryVal s03 (inputs u v g pub))) := by
     intro k
     rw [← row_matrix two (inputs u v g pub), rV_inputs u v g pub hu, uLoV_inputs u v g pub hu,
       gamma_inputs, vLoV_inputs u v g pub hv, sV_inputs u v g pub hv, tab_eq two]
   rw [sumTo_congr _ (fun k _ => rowk k)]
-  unfold matrixVal
-  rw [entries_rows lay pub, (top_inputs u v g pub).1, (top_inputs u v g pub).2]
+  rw [matrixVal, topVal_s03, s03_entries, entries_rows lay pub, (top_inputs u v g pub).1, (top_inputs u v g pub).2]
   ac_rfl
 
 /-- **The constant sum over `constEntries` and the fixed rows is the ordinary
@@ -606,7 +611,7 @@ gates' side constants in `P3S03Program.system`. `lay` is evaluated by
 `P3S03Graph.fits` on every build. -/
 theorem constantVal_spec (two : ∀ x : R, add x x = zero) (lay : Layout) (u v : List R) (g : R)
     (pub : List (BitVec 64)) (hu : u.length = 22) :
-    constantVal (inputs u v g pub) = ordConst pub u g := by
+    constantVal s03 (inputs u v g pub) (fixedVal (inputs u v g pub)) = ordConst pub u g := by
   have e1 : ordConst pub u g =
       mle (fun i => if ordinaryBit i then KC g (rowAt pub (i / 64)) (i % 64) else zero) u := rfl
   rw [e1]
@@ -619,27 +624,26 @@ theorem constantVal_spec (two : ∀ x : R, add x x = zero) (lay : Layout) (u v :
       gamma_inputs, tab_eq two]
   rw [sumTo_congr _ (fun k _ => rowk k), rows_split lay pub (rowConst (inputs u v g pub))
     (rowConst_zero _)]
-  unfold constantVal fixedVal
-  rw [constEntries_rows, total_range, total_range, total_range, (top_inputs u v g pub).1,
+  rw [constantVal, topVal_s03, s03_constEntries, fixedVal, constEntries_rows, total_range, total_range, total_range, (top_inputs u v g pub).1,
     (top_inputs u v g pub).2]
   have copy : sumTo (fun i => rowConst (inputs u v g pub) (copyRow + i)
       (sameRow (copies.getD i (0, 0)).1 (copies.getD i (0, 0)).2)) copies.length =
-        sumTo (fun i => tab (rV (inputs u v g pub)) (copyRow + i)) copies.length :=
+        sumTo (fun i => tab (rV s03 (inputs u v g pub)) (copyRow + i)) copies.length :=
     sumTo_congr _ fun i _ => rowConst_same two _ _ _ _
   have stmt : sumTo (fun i => rowConst (inputs u v g pub) (publicRow + i)
       (fixRow (start + i) (pub.getD i 0#64))) 44 =
-        add (sumTo (fun i => tab (rV (inputs u v g pub)) (publicRow + i)) 44)
-          (mul (gPow (inputs u v g pub) 2) (sumTo (fun i =>
-            mul (tab (rV (inputs u v g pub)) (publicRow + i)) (inputs u v g pub (48 + i))) 44)) := by
+        add (sumTo (fun i => tab (rV s03 (inputs u v g pub)) (publicRow + i)) 44)
+          (mul (gPow s03 (inputs u v g pub) 2) (sumTo (fun i =>
+            mul (tab (rV s03 (inputs u v g pub)) (publicRow + i)) (inputs u v g pub (48 + i))) 44)) := by
     rw [← sumTo_mul_left, ← sumTo_add]
     apply sumTo_congr
     intro i _
     rw [rowConst_fix two _ _ _ _, pub_inputs u v g pub hu]
   have zero45 : rowConst (inputs u v g pub) (publicRow + 44) zeroGate.2 =
-      tab (rV (inputs u v g pub)) (publicRow + 44) := by
+      tab (rV s03 (inputs u v g pub)) (publicRow + 44) := by
     rw [zeroGate, rowConst_fix two _ _ _ _, wordVal_zero, mul_zero, mul_zero, add_zero]
   rw [copy, stmt, zero45]
-  show mul (mul (add _ (add (add _ (add (sumTo _ 44) (tab (rV (inputs u v g pub)) (publicRow + 44))))
+  show mul (mul (add _ (add (add _ (add (sumTo _ 44) (tab (rV s03 (inputs u v g pub)) (publicRow + 44))))
     _)) _) _ = _
   ac_rfl
 

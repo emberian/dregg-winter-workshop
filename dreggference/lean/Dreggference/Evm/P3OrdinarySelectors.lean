@@ -134,96 +134,98 @@ theorem decrement_val (xs ys : List R) (h : xs.length = ys.length) :
 /-! ## The five branches -/
 
 section Branches
-variable (inp : Nat → R)
+variable {S : Shape} (hS : S.Ok) (inp : Nat → R)
+include hS
 
 /-- The summand of `shiftVal`. -/
-def pairVal (p : Nat × Nat) : R := mul (tab (uLoV inp) p.1) (tab (vLoV inp) p.2)
+def pairVal (S : Shape) (inp : Nat → R) (p : Nat × Nat) : R :=
+  mul (tab (uLoV S inp) p.1) (tab (vLoV S inp) p.2)
 
-omit two in
-theorem shiftVal_eq (op : SlabShiftOp) : shiftVal inp op = total ((opMap op).map (pairVal inp)) := rfl
+omit two hS in
+theorem shiftVal_eq (op : SlabShiftOp) : shiftVal S inp op = total ((opMap op).map (pairVal S inp)) := rfl
 
 theorem eval_identity :
-    (agree uLo vLo).eval (tableVal inp) =
-      total (((List.range 64).map fun b => (b, b)).map (pairVal inp)) := by
-  rw [eval_agree, uLo_eval, vLo_eval, ← sum_tab_tab two _ _ (by rw [uLoV_length, vLoV_length]),
-    uLoV_length, List.map_map]
+    (agree (uLo S) (vLo S)).eval (tableVal S inp) =
+      total (((List.range 64).map fun b => (b, b)).map (pairVal S inp)) := by
+  rw [eval_agree, uLo_eval hS, vLo_eval hS, ← sum_tab_tab two _ _ (by rw [uLoV_length hS, vLoV_length hS]),
+    uLoV_length hS, List.map_map]
   rfl
 
 theorem eval_decrement_shape :
-    (decrement uLo vLo).eval (tableVal inp) =
-      total (((List.range 63).map fun b => (b + 1, b)).map (pairVal inp)) := by
-  rw [eval_decrement, uLo_eval, vLo_eval,
-    decrement_val two _ _ (by rw [uLoV_length, vLoV_length]), decSum, uLoV_length, List.map_map]
+    (decrement (uLo S) (vLo S)).eval (tableVal S inp) =
+      total (((List.range 63).map fun b => (b + 1, b)).map (pairVal S inp)) := by
+  rw [eval_decrement, uLo_eval hS, vLo_eval hS,
+    decrement_val two _ _ (by rw [uLoV_length hS, vLoV_length hS]), decSum, uLoV_length hS, List.map_map]
   rfl
 
 theorem eval_column (s : Nat) :
-    (point vLo s).eval (tableVal inp) =
-      total (((List.range 64).map fun b => (b, s)).map (pairVal inp)) := by
-  rw [eval_point, vLo_eval, List.map_map]
-  show _ = total ((List.range 64).map fun b => mul (tab (uLoV inp) b) (tab (vLoV inp) s))
-  rw [total_map_mul_right, show (64 : Nat) = 2 ^ (uLoV inp).length by rw [uLoV_length],
+    (point (vLo S) s).eval (tableVal S inp) =
+      total (((List.range 64).map fun b => (b, s)).map (pairVal S inp)) := by
+  rw [eval_point, vLo_eval hS, List.map_map]
+  show _ = total ((List.range 64).map fun b => mul (tab (uLoV S inp) b) (tab (vLoV S inp) s))
+  rw [total_map_mul_right, show (64 : Nat) = 2 ^ (uLoV S inp).length by rw [uLoV_length hS],
     sum_tab two, LawfulCommRing.one_mul]
 
 theorem eval_byte (q : List (Nat × Nat)) (hq : ∀ xy ∈ q, xy.1 < 8 ∧ xy.2 < 8) :
-    (Form.mul (agree (uLo.take 3) (vLo.take 3))
-        (Form.sum (q.map fun (x, y) => .mul (.atom tUhi x) (.atom tVhi y)))).eval (tableVal inp) =
-      total ((byteMap q).map (pairVal inp)) := by
-  have lu : ((uLoV inp).take 3).length = 3 := by rw [List.length_take, uLoV_length]; decide
-  have lv : ((vLoV inp).take 3).length = 3 := by rw [List.length_take, vLoV_length]; decide
-  rw [Form.eval, eval_agree, List.map_take, List.map_take, uLo_eval, vLo_eval,
+    (Form.mul (agree ((uLo S).take 3) ((vLo S).take 3))
+        (Form.sum (q.map fun (x, y) => .mul (.atom tUhi x) (.atom tVhi y)))).eval (tableVal S inp) =
+      total ((byteMap q).map (pairVal S inp)) := by
+  have lu : ((uLoV S inp).take 3).length = 3 := by rw [List.length_take, uLoV_length hS]; decide
+  have lv : ((vLoV S inp).take 3).length = 3 := by rw [List.length_take, vLoV_length hS]; decide
+  rw [Form.eval, eval_agree, List.map_take, List.map_take, uLo_eval hS, vLo_eval hS,
     ← sum_tab_tab two _ _ (lu.trans lv.symm), lu, eval_sum, List.map_map, byteMap, total_flatMap,
     ← total_map_mul_left]
   apply total_map_congr
   intro ⟨x, y⟩ hxy
   have hxy := hq _ hxy
-  show mul _ (mul (tableVal inp tUhi x) (tableVal inp tVhi y)) = _
-  rw [tableVal_tUhi inp hxy.1, tableVal_tVhi inp hxy.2, List.map_map, ← total_map_mul_right]
+  show mul _ (mul (tableVal S inp tUhi x) (tableVal S inp tVhi y)) = _
+  rw [tableVal_tUhi hS inp hxy.1, tableVal_tVhi hS inp hxy.2, List.map_map, ← total_map_mul_right]
   apply total_map_congr
   intro l hl
   have hl := List.mem_range.1 hl
-  show _ = mul (tab (uLoV inp) (8 * x + l)) (tab (vLoV inp) (8 * y + l))
-  rw [tab_split (uLoV inp) 3 (by rw [uLoV_length]; decide),
-    tab_split (vLoV inp) 3 (by rw [vLoV_length]; decide),
+  show _ = mul (tab (uLoV S inp) (8 * x + l)) (tab (vLoV S inp) (8 * y + l))
+  rw [tab_split (uLoV S inp) 3 (by rw [uLoV_length hS]; decide),
+    tab_split (vLoV S inp) 3 (by rw [vLoV_length hS]; decide),
     show (8 * x + l) % 2 ^ 3 = l by omega, show (8 * x + l) / 2 ^ 3 = x by omega,
     show (8 * y + l) % 2 ^ 3 = l by omega, show (8 * y + l) / 2 ^ 3 = y by omega]
   ac_rfl
 
 omit two in
 theorem eval_plain (p : List (Nat × Nat)) (hp : ∀ x ∈ p, x.1 < 64 ∧ x.2 < 64) :
-    (Form.sum (p.map fun (b, s) => .mul (.atom tU b) (point vLo s))).eval (tableVal inp) =
-      total (p.map (pairVal inp)) := by
+    (Form.sum (p.map fun (b, s) => .mul (.atom tU b) (point (vLo S) s))).eval (tableVal S inp) =
+      total (p.map (pairVal S inp)) := by
   rw [eval_sum, List.map_map]
   apply total_map_congr
   intro ⟨b, s⟩ hbs
-  show mul (tableVal inp tU b) ((point vLo s).eval (tableVal inp)) = _
-  rw [tableVal_tU inp (hp _ hbs).1, eval_point, vLo_eval]
+  show mul (tableVal S inp tU b) ((point (vLo S) s).eval (tableVal S inp)) = _
+  rw [tableVal_tU hS inp (hp _ hbs).1, eval_point, vLo_eval hS]
   rfl
 
 /-- **A shift selector has the value `shiftVal`**, whichever branch it takes. -/
-theorem selector_eval (op : SlabShiftOp) : (selector op).eval (tableVal inp) = shiftVal inp op := by
+theorem selector_eval (op : SlabShiftOp) : (selector S op).eval (tableVal S inp) = shiftVal S inp op := by
   have hp := opMap_bounds op
   rw [shiftVal_eq]
   unfold selector
   dsimp only
   generalize opMap op = p at hp ⊢
   split
-  · next h => rw [h]; exact eval_identity two inp
+  · next h => rw [h]; exact eval_identity two hS inp
   · split
-    · next h => rw [h]; exact eval_decrement_shape two inp
+    · next h => rw [h]; exact eval_decrement_shape two hS inp
     · split
       · next h =>
         conv => rhs; rw [h]
-        exact eval_column two inp _
+        exact eval_column two hS inp _
       · split
         · next h =>
           conv => rhs; rw [h]
-          refine eval_byte two inp _ ?_
+          refine eval_byte two hS inp _ ?_
           intro xy hxy
           obtain ⟨⟨b, s⟩, hbs, rfl⟩ := List.mem_map.1 hxy
           have := hp _ (List.mem_filter.1 hbs).1
           show b / 8 < 8 ∧ s / 8 < 8
           exact ⟨by omega, by omega⟩
-        · exact eval_plain inp p hp
+        · exact eval_plain hS inp p hp
 
 end Branches
 

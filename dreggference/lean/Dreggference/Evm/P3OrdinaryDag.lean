@@ -6,12 +6,14 @@ import Dreggference.Evm.P3OrdinaryMeaning
 
 `P3OrdinaryTape` writes its forms into a `Dag` with `node`, `xorNode` and
 `mulNode` in the state monad, schedules the result into a `Program`, and
-gives every register a value over any ring, `den ops inp n`. This file
-proves, over every commutative ring of characteristic two whose inputs 0
-and 1 are zero and one, that `program` holds the values of the two forms
-and of the bit weights (`program_den`), and that each of its operations
-reads registers below its own (`program_reads`). No fact about the S03
-graph is used: the forms `constantForm` and `matrixForm` stay opaque.
+gives every register a value over any ring, `den n0 ops inp n` for `n0`
+inputs. This file proves, over every commutative ring of characteristic two
+whose inputs 0 and 1 are zero and one, and for every shape meeting
+`Shape.Ok` (`s03_ok` for S03), that `program S` holds the values of the two
+forms and of the bit weights (`program_den`), and that each of its
+operations reads registers below its own (`program_reads`). No fact about a
+relation's gates is used: the forms `constantForm S` and `matrixForm S` stay
+opaque.
 
 * Nodes. A node keeps its value when later operations are appended
   (`den_ext`). For a well-formed `Dag` (`Wf`: every operation reads earlier
@@ -39,13 +41,14 @@ namespace Dreggference.Evm.P3OrdinaryTape
 set_option autoImplicit false
 open Dsig.Piop CommRingOps LawfulCommRing
 
-variable {R : Type} [LawfulCommRing R]
+variable {R : Type} [LawfulCommRing R] {n0 : Nat}
 
-/-- Operations only read earlier nodes, and the sharing table only names
-recorded operations. -/
-structure Wf (d : Dag) : Prop where
-  reads : ∀ k o, d.ops[k]? = some o → o.2.1 < inputCount + k ∧ o.2.2 < inputCount + k
-  memo : ∀ key n, d.memo[key]? = some n → inputCount ≤ n ∧ d.ops[n - inputCount]? = some key
+/-- Registers 0 and 1 are inputs, operations only read earlier nodes, and
+the sharing table only names recorded operations. -/
+structure Wf (n0 : Nat) (d : Dag) : Prop where
+  base : 2 ≤ n0
+  reads : ∀ k o, d.ops[k]? = some o → o.2.1 < n0 + k ∧ o.2.2 < n0 + k
+  memo : ∀ key n, d.memo[key]? = some n → n0 ≤ n ∧ d.ops[n - n0]? = some key
 
 /-- `d'` keeps every operation of `d`. -/
 def Ext (d d' : Dag) : Prop :=
@@ -56,17 +59,17 @@ theorem Ext.refl (d : Dag) : Ext d d := ⟨Nat.le_refl _, fun _ _ => rfl⟩
 theorem Ext.trans {d₁ d₂ d₃ : Dag} (h₁ : Ext d₁ d₂) (h₂ : Ext d₂ d₃) : Ext d₁ d₃ :=
   ⟨Nat.le_trans h₁.1 h₂.1, fun k hk => (h₂.2 k (Nat.lt_of_lt_of_le hk h₁.1)).trans (h₁.2 k hk)⟩
 
-/-- A node of `d` has the same value in any extension of `d`. -/
+/-- A node n0 of `d` has the same value in any extension of `d`. -/
 theorem den_ext {d d' : Dag} (h : Ext d d') (inp : Nat → R) :
-    ∀ n, n < inputCount + d.ops.size → den d'.ops inp n = den d.ops inp n := by
+    ∀ n, n < n0 + d.ops.size → den n0 d'.ops inp n = den n0 d.ops inp n := by
   intro n
   induction n using Nat.strong_induction_on with
   | _ n ih =>
     intro hn
     rw [den, den]
-    by_cases hi : n < inputCount
+    by_cases hi : n < n0
     · rw [ite_eq_left hi, ite_eq_left hi]
-    · rw [ite_eq_right hi, ite_eq_right hi, h.2 (n - inputCount) (by omega)]
+    · rw [ite_eq_right hi, ite_eq_right hi, h.2 (n - n0) (by omega)]
       split
       · next k a b _ =>
         by_cases hab : a < n ∧ b < n
@@ -76,9 +79,9 @@ theorem den_ext {d d' : Dag} (h : Ext d d') (inp : Nat → R) :
 
 /-- The value of a recorded operation whose operands come before it. -/
 theorem den_op {ops : Array (Bool × Nat × Nat)} (inp : Nat → R) {j : Nat} {k : Bool} {a b : Nat}
-    (hj : ops[j]? = some (k, a, b)) (ha : a < inputCount + j) (hb : b < inputCount + j) :
-    den ops inp (inputCount + j) = opVal k (den ops inp a) (den ops inp b) := by
-  rw [den, ite_eq_right (by omega), show inputCount + j - inputCount = j by omega, hj]
+    (hj : ops[j]? = some (k, a, b)) (ha : a < n0 + j) (hb : b < n0 + j) :
+    den n0 ops inp (n0 + j) = opVal k (den n0 ops inp a) (den n0 ops inp b) := by
+  rw [den, ite_eq_right (by omega), show n0 + j - n0 = j by omega, hj]
   simp only
   rw [ite_eq_left ⟨ha, hb⟩]
 
@@ -87,18 +90,18 @@ theorem opVal_comm (k : Bool) (x y : R) : opVal k x y = opVal k y x := by
   · exact LawfulCommRing.add_comm x y
   · exact LawfulCommRing.mul_comm x y
 
-theorem node_run (k : Bool) (a b : Nat) (d : Dag) : (node k a b).run d =
+theorem node_run (k : Bool) (a b : Nat) (d : Dag) : (node n0 k a b).run d =
     match d.memo[key k a b]? with
     | some n => (n, d)
-    | none => (inputCount + d.ops.size,
-        { ops := d.ops.push (key k a b), memo := d.memo.insert (key k a b) (inputCount + d.ops.size) }) := by
+    | none => (n0 + d.ops.size,
+        { ops := d.ops.push (key k a b), memo := d.memo.insert (key k a b) (n0 + d.ops.size) }) := by
   unfold node key
   simp only [StateT.run, bind, StateT.bind, get, getThe, MonadStateOf.get, StateT.get, pure, set]
   split <;> (generalize (d.memo[(_ : Bool × Nat × Nat)]? : Option Nat) = o; cases o <;> rfl)
 
 theorem key_val (k : Bool) (a b : Nat) {ops : Array (Bool × Nat × Nat)} (inp : Nat → R) :
-    opVal k (den ops inp (key k a b).2.1) (den ops inp (key k a b).2.2) =
-      opVal k (den ops inp a) (den ops inp b) := by
+    opVal k (den n0 ops inp (key k a b).2.1) (den n0 ops inp (key k a b).2.2) =
+      opVal k (den n0 ops inp a) (den n0 ops inp b) := by
   unfold key
   split
   · rfl
@@ -110,32 +113,32 @@ theorem key_lt (k : Bool) (a b m : Nat) (ha : a < m) (hb : b < m) :
     (key k a b).2.1 < m ∧ (key k a b).2.2 < m := by
   unfold key; split <;> exact ⟨by assumption, by assumption⟩
 
-/-- **`node` returns a node that denotes its operation**, shared or new, and
+/-- **`node` returns a node n0 that denotes its operation**, shared or new, and
 keeps the `Dag` well formed. -/
-theorem node_spec (k : Bool) (a b : Nat) (d : Dag) (hw : Wf d)
-    (ha : a < inputCount + d.ops.size) (hb : b < inputCount + d.ops.size) (inp : Nat → R)
-    (r : Nat) (d' : Dag) (hr : (node k a b).run d = (r, d')) :
-    Wf d' ∧ Ext d d' ∧ r < inputCount + d'.ops.size ∧
-      den d'.ops inp r = opVal k (den d.ops inp a) (den d.ops inp b) := by
+theorem node_spec (k : Bool) (a b : Nat) (d : Dag) (hw : Wf n0 d)
+    (ha : a < n0 + d.ops.size) (hb : b < n0 + d.ops.size) (inp : Nat → R)
+    (r : Nat) (d' : Dag) (hr : (node n0 k a b).run d = (r, d')) :
+    Wf n0 d' ∧ Ext d d' ∧ r < n0 + d'.ops.size ∧
+      den n0 d'.ops inp r = opVal k (den n0 d.ops inp a) (den n0 d.ops inp b) := by
   have hkey : key k a b = ((key k a b).1, (key k a b).2.1, (key k a b).2.2) := rfl
   rw [node_run] at hr
   split at hr
   · next n hn =>
     obtain ⟨rfl, rfl⟩ := Prod.mk.inj hr
     obtain ⟨hn0, hop⟩ := hw.memo _ _ hn
-    have hj : n - inputCount < d.ops.size := (Array.getElem?_eq_some_iff.1 hop).1
+    have hj : n - n0 < d.ops.size := (Array.getElem?_eq_some_iff.1 hop).1
     have hrd := hw.reads _ _ hop
     rw [hkey, key_fst] at hop
     refine ⟨hw, Ext.refl d, by omega, ?_⟩
-    rw [show n = inputCount + (n - inputCount) by omega, den_op inp hop hrd.1 hrd.2, key_val]
+    rw [show n = n0 + (n - n0) by omega, den_op inp hop hrd.1 hrd.2, key_val]
   · next hn =>
     obtain ⟨rfl, rfl⟩ := Prod.mk.inj hr
     have hlt := key_lt k a b _ ha hb
-    have ext : Ext d ⟨d.ops.push (key k a b), d.memo.insert (key k a b) (inputCount + d.ops.size)⟩ := by
+    have ext : Ext d ⟨d.ops.push (key k a b), d.memo.insert (key k a b) (n0 + d.ops.size)⟩ := by
       refine ⟨by simp, fun j hj => ?_⟩
       simp only [Array.getElem?_push]
       rw [ite_eq_right (by omega)]
-    refine ⟨⟨fun j o ho => ?_, fun key' n hn' => ?_⟩, ext, by simp, ?_⟩
+    refine ⟨⟨hw.base, fun j o ho => ?_, fun key' n hn' => ?_⟩, ext, by simp, ?_⟩
     · simp only [Array.getElem?_push] at ho
       split at ho
       · next he =>
@@ -156,28 +159,28 @@ theorem node_spec (k : Bool) (a b : Nat) (d : Dag) (hw : Wf d)
         rw [ext.2 _ (Array.getElem?_eq_some_iff.1 hop).1, hop]
     · have hop : (d.ops.push (key k a b))[d.ops.size]? =
           some ((key k a b).1, (key k a b).2.1, (key k a b).2.2) := by simp
-      show den (d.ops.push (key k a b)) inp (inputCount + d.ops.size) = _
+      show den n0 (d.ops.push (key k a b)) inp (n0 + d.ops.size) = _
       rw [den_op inp hop hlt.1 hlt.2, key_fst, den_ext ext inp _ hlt.1, den_ext ext inp _ hlt.2, key_val]
 
-theorem den_lt {ops : Array (Bool × Nat × Nat)} (inp : Nat → R) {n : Nat} (h : n < inputCount) :
-    den ops inp n = inp n := by
+theorem den_lt {ops : Array (Bool × Nat × Nat)} (inp : Nat → R) {n : Nat} (h : n < n0) :
+    den n0 ops inp n = inp n := by
   rw [den, ite_eq_left h]
 
-/-- What `xorNode` and `mulNode` promise: a node of value `v` in a well-formed extension. -/
-def Yields (d : Dag) (inp : Nat → R) (m : B Nat) (v : R) : Prop :=
-  ∀ r d', m.run d = (r, d') → Wf d' ∧ Ext d d' ∧ r < inputCount + d'.ops.size ∧ den d'.ops inp r = v
+/-- What `xorNode` and `mulNode` promise: a node n0 of value `v` in a well-formed extension. -/
+def Yields (n0 : Nat) (d : Dag) (inp : Nat → R) (m : B Nat) (v : R) : Prop :=
+  ∀ r d', m.run d = (r, d') → Wf n0 d' ∧ Ext d d' ∧ r < n0 + d'.ops.size ∧ den n0 d'.ops inp r = v
 
-theorem Yields.pure {d : Dag} (hw : Wf d) {inp : Nat → R} {n : Nat} (hn : n < inputCount + d.ops.size) :
-    Yields d inp (Pure.pure n) (den d.ops inp n) := by
+theorem Yields.pure {d : Dag} (hw : Wf n0 d) {inp : Nat → R} {n : Nat} (hn : n < n0 + d.ops.size) :
+    Yields n0 d inp (Pure.pure n) (den n0 d.ops inp n) := by
   intro r d' h
   obtain ⟨rfl, rfl⟩ := Prod.mk.inj h
   exact ⟨hw, Ext.refl d, hn, rfl⟩
 
 theorem xor_spec (two : ∀ x : R, CommRingOps.add x x = zero) {inp : Nat → R} (hi : Inputs inp)
-    {d : Dag} (hw : Wf d) {a b : Nat} (ha : a < inputCount + d.ops.size)
-    (hb : b < inputCount + d.ops.size) :
-    Yields d inp (xorNode a b) (CommRingOps.add (den d.ops inp a) (den d.ops inp b)) := by
-  have h0 : den d.ops inp 0 = zero := by rw [den_lt inp (by decide), hi.zero]
+    {d : Dag} (hw : Wf n0 d) {a b : Nat} (ha : a < n0 + d.ops.size)
+    (hb : b < n0 + d.ops.size) :
+    Yields n0 d inp (xorNode n0 a b) (CommRingOps.add (den n0 d.ops inp a) (den n0 d.ops inp b)) := by
+  have h0 : den n0 d.ops inp 0 = zero := by rw [den_lt inp (by have := hw.base; omega), hi.zero]
   unfold xorNode
   split
   · next h => subst h; rw [h0, zero_add]; exact Yields.pure hw hb
@@ -187,22 +190,22 @@ theorem xor_spec (two : ∀ x : R, CommRingOps.add x x = zero) {inp : Nat → R}
       · next _ _ h =>
         subst h
         rw [two, ← h0]
-        exact Yields.pure hw (Nat.lt_of_lt_of_le (by decide) (Nat.le_add_right _ _))
+        exact Yields.pure hw (Nat.lt_of_lt_of_le (by have := hw.base; omega) (Nat.le_add_right _ _))
       · intro r d' h
         exact node_spec false a b d hw ha hb inp r d' h
 
 theorem mul_spec {inp : Nat → R} (hi : Inputs inp)
-    {d : Dag} (hw : Wf d) {a b : Nat} (ha : a < inputCount + d.ops.size)
-    (hb : b < inputCount + d.ops.size) :
-    Yields d inp (mulNode a b) (CommRingOps.mul (den d.ops inp a) (den d.ops inp b)) := by
-  have h0 : den d.ops inp 0 = zero := by rw [den_lt inp (by decide), hi.zero]
-  have h1 : den d.ops inp 1 = one := by rw [den_lt inp (by decide), hi.one]
+    {d : Dag} (hw : Wf n0 d) {a b : Nat} (ha : a < n0 + d.ops.size)
+    (hb : b < n0 + d.ops.size) :
+    Yields n0 d inp (mulNode n0 a b) (CommRingOps.mul (den n0 d.ops inp a) (den n0 d.ops inp b)) := by
+  have h0 : den n0 d.ops inp 0 = zero := by rw [den_lt inp (by have := hw.base; omega), hi.zero]
+  have h1 : den n0 d.ops inp 1 = one := by rw [den_lt inp (by have := hw.base; omega), hi.one]
   unfold mulNode
   split
   · next h =>
     rcases h with h | h <;> subst h
-    · rw [h0, zero_mul, ← h0]; exact Yields.pure hw (Nat.lt_of_lt_of_le (by decide) (Nat.le_add_right _ _))
-    · rw [h0, mul_zero, ← h0]; exact Yields.pure hw (Nat.lt_of_lt_of_le (by decide) (Nat.le_add_right _ _))
+    · rw [h0, zero_mul, ← h0]; exact Yields.pure hw (Nat.lt_of_lt_of_le (by have := hw.base; omega) (Nat.le_add_right _ _))
+    · rw [h0, mul_zero, ← h0]; exact Yields.pure hw (Nat.lt_of_lt_of_le (by have := hw.base; omega) (Nat.le_add_right _ _))
   · split
     · next _ h => subst h; rw [h1, LawfulCommRing.one_mul]; exact Yields.pure hw hb
     · split
@@ -210,18 +213,18 @@ theorem mul_spec {inp : Nat → R} (hi : Inputs inp)
       · intro r d' h
         exact node_spec true a b d hw ha hb inp r d' h
 
-theorem Yields.mono {d : Dag} {inp : Nat → R} {m : B Nat} {v : R} (h : Yields d inp m v) :
+theorem Yields.mono {d : Dag} {inp : Nat → R} {m : B Nat} {v : R} (h : Yields n0 d inp m v) :
     ∀ r d', m.run d = (r, d') → Ext d d' := fun r d' e => (h r d' e).2.1
 
 theorem run_bind {α β : Type} (m : B α) (k : α → B β) (d : Dag) :
     (m >>= k).run d = (k (m.run d).1).run (m.run d).2 := rfl
 
-/-- Sequencing: the continuation may use any node of value `v`. -/
+/-- Sequencing: the continuation may use any node n0 of value `v`. -/
 theorem Yields.bind {d : Dag} {inp : Nat → R} {m : B Nat} {k : Nat → B Nat} {v w : R}
-    (hm : Yields d inp m v)
-    (hk : ∀ r d₁, Wf d₁ → Ext d d₁ → r < inputCount + d₁.ops.size → den d₁.ops inp r = v →
-      Yields d₁ inp (k r) w) :
-    Yields d inp (m >>= k) w := by
+    (hm : Yields n0 d inp m v)
+    (hk : ∀ r d₁, Wf n0 d₁ → Ext d d₁ → r < n0 + d₁.ops.size → den n0 d₁.ops inp r = v →
+      Yields n0 d₁ inp (k r) w) :
+    Yields n0 d inp (m >>= k) w := by
   intro r' d' h
   rw [run_bind] at h
   obtain ⟨w₁, e₁, l₁, v₁⟩ := hm _ _ rfl
@@ -229,22 +232,22 @@ theorem Yields.bind {d : Dag} {inp : Nat → R} {m : B Nat} {k : Nat → B Nat} 
   exact ⟨w₂, e₁.trans e₂, l₂, v₂⟩
 
 /-- `f x` yields `g x` from every well-formed extension of `d₀`. -/
-def YieldsFrom (d₀ : Dag) (inp : Nat → R) (m : B Nat) (v : R) : Prop :=
-  ∀ d, Wf d → Ext d₀ d → Yields d inp m v
+def YieldsFrom (n0 : Nat) (d₀ : Dag) (inp : Nat → R) (m : B Nat) (v : R) : Prop :=
+  ∀ d, Wf n0 d → Ext d₀ d → Yields n0 d inp m v
 
 theorem YieldsFrom.ext {d₀ d₁ : Dag} {inp : Nat → R} {m : B Nat} {v : R}
-    (h : YieldsFrom d₀ inp m v) (e : Ext d₀ d₁) : YieldsFrom d₁ inp m v :=
+    (h : YieldsFrom n0 d₀ inp m v) (e : Ext d₀ d₁) : YieldsFrom n0 d₁ inp m v :=
   fun d hw hd => h d hw (e.trans hd)
 
 /-- A list of nodes with the values `vs`, in a well-formed extension. -/
-def YieldsL (d : Dag) (inp : Nat → R) (m : B (List Nat)) (vs : List R) : Prop :=
-  ∀ rs d', m.run d = (rs, d') → Wf d' ∧ Ext d d' ∧ (∀ r ∈ rs, r < inputCount + d'.ops.size) ∧
-    rs.map (den d'.ops inp) = vs
+def YieldsL (n0 : Nat) (d : Dag) (inp : Nat → R) (m : B (List Nat)) (vs : List R) : Prop :=
+  ∀ rs d', m.run d = (rs, d') → Wf n0 d' ∧ Ext d d' ∧ (∀ r ∈ rs, r < n0 + d'.ops.size) ∧
+    rs.map (den n0 d'.ops inp) = vs
 
-/-- `mapM` builds each node in turn; earlier ones keep their values. -/
+/-- `mapM` builds each node n0 in turn; earlier ones keep their values. -/
 theorem mapM_from {inp : Nat → R} {α : Type} (f : α → B Nat) (g : α → R) (d₀ : Dag) :
-    ∀ xs : List α, (∀ x ∈ xs, YieldsFrom d₀ inp (f x) (g x)) →
-      ∀ d, Wf d → Ext d₀ d → YieldsL d inp (xs.mapM f) (xs.map g) := by
+    ∀ xs : List α, (∀ x ∈ xs, YieldsFrom n0 d₀ inp (f x) (g x)) →
+      ∀ d, Wf n0 d → Ext d₀ d → YieldsL n0 d inp (xs.mapM f) (xs.map g) := by
   intro xs
   induction xs with
   | nil =>
@@ -268,7 +271,7 @@ theorem mapM_from {inp : Nat → R} {α : Type} (f : α → B Nat) (g : α → R
     · simp only [List.map_cons]
       exact List.cons_eq_cons.2 ⟨(den_ext e₂ inp _ l₁).trans v₁, v₂⟩
 
-/-- The weights `eqStep` adds for one more coordinate `x`. -/
+/-- The weights `eqStep n0` adds for one more coordinate `x`. -/
 def stepVals (vs : List R) (x : R) : List R :=
   vs.map (fun a => CommRingOps.add a (CommRingOps.mul a x)) ++ vs.map (fun a => CommRingOps.mul a x)
 
@@ -287,34 +290,34 @@ private theorem zip_map {F F' H G : Nat → R} :
 /-- **One step of an equality table**: the low half is each weight times
 `1 + x`, the high half each weight times `x`. -/
 theorem eqStep_spec (two : ∀ x : R, CommRingOps.add x x = zero) {inp : Nat → R} (hi : Inputs inp)
-    {d : Dag} (hw : Wf d) (v : List Nat) (hv : ∀ n ∈ v, n < inputCount + d.ops.size)
-    {x : Nat} (hx : x < inputCount + d.ops.size) :
-    YieldsL d inp (eqStep v x) (stepVals (v.map (den d.ops inp)) (den d.ops inp x)) := by
+    {d : Dag} (hw : Wf n0 d) (v : List Nat) (hv : ∀ n ∈ v, n < n0 + d.ops.size)
+    {x : Nat} (hx : x < n0 + d.ops.size) :
+    YieldsL n0 d inp (eqStep n0 v x) (stepVals (v.map (den n0 d.ops inp)) (den n0 d.ops inp x)) := by
   intro rs d' h
   unfold eqStep at h
   rw [run_bind] at h
-  have hyp : ∀ n ∈ v, YieldsFrom d inp (mulNode n x)
-      (CommRingOps.mul (den d.ops inp n) (den d.ops inp x)) := by
+  have hyp : ∀ n ∈ v, YieldsFrom n0 d inp (mulNode n0 n x)
+      (CommRingOps.mul (den n0 d.ops inp n) (den n0 d.ops inp x)) := by
     intro n hn d₂ w₂ e₂
     rw [← den_ext e₂ inp n (hv n hn), ← den_ext e₂ inp x hx]
     exact mul_spec hi w₂ (Nat.lt_of_lt_of_le (hv n hn) (Nat.add_le_add_left e₂.1 _))
       (Nat.lt_of_lt_of_le hx (Nat.add_le_add_left e₂.1 _))
-  rcases hH : (v.mapM fun n => mulNode n x).run d with ⟨hs, d₁⟩
-  obtain ⟨w₁, e₁, l₁, v₁⟩ := mapM_from (fun n => mulNode n x)
-    (fun n => CommRingOps.mul (den d.ops inp n) (den d.ops inp x)) d v hyp d hw (Ext.refl d) hs d₁ hH
+  rcases hH : (v.mapM fun n => mulNode n0 n x).run d with ⟨hs, d₁⟩
+  obtain ⟨w₁, e₁, l₁, v₁⟩ := mapM_from (fun n => mulNode n0 n x)
+    (fun n => CommRingOps.mul (den n0 d.ops inp n) (den n0 d.ops inp x)) d v hyp d hw (Ext.refl d) hs d₁ hH
   rw [hH, run_bind] at h
-  have hyp2 : ∀ p ∈ v.zip hs, YieldsFrom d₁ inp (xorNode p.1 p.2)
-      (CommRingOps.add (den d₁.ops inp p.1) (den d₁.ops inp p.2)) := by
+  have hyp2 : ∀ p ∈ v.zip hs, YieldsFrom n0 d₁ inp (xorNode n0 p.1 p.2)
+      (CommRingOps.add (den n0 d₁.ops inp p.1) (den n0 d₁.ops inp p.2)) := by
     intro p hp d₂ w₂ e₂
-    have h1 : p.1 < inputCount + d₁.ops.size :=
+    have h1 : p.1 < n0 + d₁.ops.size :=
       Nat.lt_of_lt_of_le (hv _ (List.of_mem_zip hp).1) (Nat.add_le_add_left e₁.1 _)
     have h2 := l₁ _ (List.of_mem_zip hp).2
     rw [← den_ext e₂ inp _ h1, ← den_ext e₂ inp _ h2]
     exact xor_spec two hi w₂ (Nat.lt_of_lt_of_le h1 (Nat.add_le_add_left e₂.1 _))
       (Nat.lt_of_lt_of_le h2 (Nat.add_le_add_left e₂.1 _))
-  rcases hL : ((v.zip hs).mapM fun p => xorNode p.1 p.2).run d₁ with ⟨ls, d₂⟩
-  obtain ⟨w₂, e₂, l₂, v₂⟩ := mapM_from (fun p : Nat × Nat => xorNode p.1 p.2)
-    (fun p => CommRingOps.add (den d₁.ops inp p.1) (den d₁.ops inp p.2)) d₁ (v.zip hs) hyp2
+  rcases hL : ((v.zip hs).mapM fun p => xorNode n0 p.1 p.2).run d₁ with ⟨ls, d₂⟩
+  obtain ⟨w₂, e₂, l₂, v₂⟩ := mapM_from (fun p : Nat × Nat => xorNode n0 p.1 p.2)
+    (fun p => CommRingOps.add (den n0 d₁.ops inp p.1) (den n0 d₁.ops inp p.2)) d₁ (v.zip hs) hyp2
     d₁ w₁ (Ext.refl d₁) ls d₂ hL
   rw [hL] at h
   simp only [StateT.run, pure, StateT.pure] at h
@@ -324,7 +327,7 @@ theorem eqStep_spec (two : ∀ x : R, CommRingOps.add x x = zero) {inp : Nat →
     · exact l₂ r hr
     · exact Nat.lt_of_lt_of_le (l₁ r hr) (Nat.add_le_add_left e₂.1 _)
   · rw [List.map_append, v₂, stepVals, List.map_map, List.map_map]
-    have hhs : hs.map (den d₂.ops inp) = v.map (fun n => CommRingOps.mul (den d.ops inp n) (den d.ops inp x)) := by
+    have hhs : hs.map (den n0 d₂.ops inp) = v.map (fun n => CommRingOps.mul (den n0 d.ops inp n) (den n0 d.ops inp x)) := by
       rw [← v₁]
       exact List.map_congr_left fun n hn => den_ext e₂ inp n (l₁ n hn)
     rw [hhs]
@@ -379,10 +382,10 @@ theorem foldl_stepVals : ∀ (ps qs : List R),
 
 /-- The folded steps over a point, from a list of nodes. -/
 theorem eqFold_from (two : ∀ x : R, CommRingOps.add x x = zero) {inp : Nat → R} (hi : Inputs inp)
-    (d₀ : Dag) : ∀ point : List Nat, (∀ x ∈ point, x < inputCount + d₀.ops.size) →
-      ∀ d, Wf d → Ext d₀ d → ∀ v : List Nat, (∀ n ∈ v, n < inputCount + d.ops.size) →
-        YieldsL d inp (point.foldlM eqStep v)
-          ((point.map (den d₀.ops inp)).foldl stepVals (v.map (den d.ops inp))) := by
+    (d₀ : Dag) : ∀ point : List Nat, (∀ x ∈ point, x < n0 + d₀.ops.size) →
+      ∀ d, Wf n0 d → Ext d₀ d → ∀ v : List Nat, (∀ n ∈ v, n < n0 + d.ops.size) →
+        YieldsL n0 d inp (point.foldlM (eqStep n0) v)
+          ((point.map (den n0 d₀.ops inp)).foldl stepVals (v.map (den n0 d.ops inp))) := by
   intro point
   induction point with
   | nil =>
@@ -392,9 +395,9 @@ theorem eqFold_from (two : ∀ x : R, CommRingOps.add x x = zero) {inp : Nat →
   | cons x point ih =>
     intro hp d hw hd v hv rs d' h
     rw [List.foldlM_cons, run_bind] at h
-    have hx : x < inputCount + d.ops.size :=
+    have hx : x < n0 + d.ops.size :=
       Nat.lt_of_lt_of_le (hp x List.mem_cons_self) (Nat.add_le_add_left hd.1 _)
-    rcases hS : (eqStep v x).run d with ⟨w, d₁⟩
+    rcases hS : (eqStep n0 v x).run d with ⟨w, d₁⟩
     obtain ⟨w₁, e₁, l₁, v₁⟩ := eqStep_spec two hi hw v hv hx w d₁ hS
     rw [hS] at h
     obtain ⟨w₂, e₂, l₂, v₂⟩ := ih (fun y hy => hp y (List.mem_cons_of_mem _ hy)) d₁ w₁ (hd.trans e₁)
@@ -405,48 +408,48 @@ theorem eqFold_from (two : ∀ x : R, CommRingOps.add x x = zero) {inp : Nat →
 /-- **The equality table of a point**: entry `i` of `eqT point` denotes
 `tab` of the point's values at `i`, for every `i < 2 ^ point.length`. -/
 theorem eqT_spec (two : ∀ x : R, CommRingOps.add x x = zero) {inp : Nat → R} (hi : Inputs inp)
-    {d : Dag} (hw : Wf d) (point : List Nat) (hp : ∀ x ∈ point, x < inputCount + d.ops.size)
-    (rs : Array Nat) (d' : Dag) (h : (eqT point).run d = (rs, d')) :
-    Wf d' ∧ Ext d d' ∧ (∀ r ∈ rs.toList, r < inputCount + d'.ops.size) ∧
-      rs.toList.map (den d'.ops inp) =
-        (List.range (2 ^ point.length)).map (tab (point.map (den d.ops inp))) := by
+    {d : Dag} (hw : Wf n0 d) (point : List Nat) (hp : ∀ x ∈ point, x < n0 + d.ops.size)
+    (rs : Array Nat) (d' : Dag) (h : (eqT n0 point).run d = (rs, d')) :
+    Wf n0 d' ∧ Ext d d' ∧ (∀ r ∈ rs.toList, r < n0 + d'.ops.size) ∧
+      rs.toList.map (den n0 d'.ops inp) =
+        (List.range (2 ^ point.length)).map (tab (point.map (den n0 d.ops inp))) := by
   unfold eqT at h
   rw [run_bind] at h
-  rcases hF : (point.foldlM eqStep [1]).run d with ⟨v, d₁⟩
+  rcases hF : (point.foldlM (eqStep n0) [1]).run d with ⟨v, d₁⟩
   obtain ⟨w₁, e₁, l₁, v₁⟩ := eqFold_from two hi d point hp d hw (Ext.refl d) [1]
-    (by simp; exact Nat.lt_of_lt_of_le (by decide) (Nat.le_add_right _ _)) v d₁ hF
+    (by simp; exact Nat.lt_of_lt_of_le (by have := hw.base; omega) (Nat.le_add_right _ _)) v d₁ hF
   rw [hF] at h
   simp only [StateT.run, pure, StateT.pure] at h
   obtain ⟨rfl, rfl⟩ := Prod.mk.inj h
   refine ⟨w₁, e₁, by simpa using l₁, ?_⟩
-  have h1 : [1].map (den d.ops inp) = (List.range (2 ^ ([] : List R).length)).map (tab []) := by
-    simp [den_lt inp (show 1 < inputCount by decide), hi.one, tab]
-  simpa [v₁, h1] using foldl_stepVals (point.map (den d.ops inp)) []
+  have h1 : [1].map (den n0 d.ops inp) = (List.range (2 ^ ([] : List R).length)).map (tab []) := by
+    simp [den_lt inp (show 1 < n0 by have := hw.base; omega), hi.one, tab]
+  simpa [v₁, h1] using foldl_stepVals (point.map (den n0 d.ops inp)) []
 
 /-! ## Forms -/
 
-theorem Yields.of_eq {d : Dag} {inp : Nat → R} {m : B Nat} {v w : R} (h : Yields d inp m v)
-    (e : v = w) : Yields d inp m w := e ▸ h
+theorem Yields.of_eq {d : Dag} {inp : Nat → R} {m : B Nat} {v w : R} (h : Yields n0 d inp m v)
+    (e : v = w) : Yields n0 d inp m w := e ▸ h
 
-theorem lt_input_of_lt {d : Dag} {n : Nat} (h : n < inputCount) : n < inputCount + d.ops.size :=
+theorem lt_input_of_lt {d : Dag} {n : Nat} (h : n < n0) : n < n0 + d.ops.size :=
   Nat.lt_of_lt_of_le h (Nat.le_add_right _ _)
 
-theorem lt_ext {d d' : Dag} (e : Ext d d') {n : Nat} (h : n < inputCount + d.ops.size) :
-    n < inputCount + d'.ops.size :=
+theorem lt_ext {d d' : Dag} (e : Ext d d') {n : Nat} (h : n < n0 + d.ops.size) :
+    n < n0 + d'.ops.size :=
   Nat.lt_of_lt_of_le h (Nat.add_le_add_left e.1 _)
 
 /-- **`Form.run` writes the value of a form**: from any well-formed extension
 of `d₀`, running `f` with entry `(t, i)` read from node `ρ t i` of `d₀`
-returns a node whose value is `f` evaluated at the values of those nodes. -/
+returns a node n0 whose value is `f` evaluated at the values of those nodes. -/
 theorem run_spec (two : ∀ x : R, CommRingOps.add x x = zero) {inp : Nat → R} (hi : Inputs inp)
-    (d₀ : Dag) (ρ : Nat → Nat → Nat) (hρ : ∀ t i, ρ t i < inputCount + d₀.ops.size) :
-    ∀ f : Form, YieldsFrom d₀ inp (f.run ρ) (f.eval fun t i => den d₀.ops inp (ρ t i))
+    (d₀ : Dag) (ρ : Nat → Nat → Nat) (hρ : ∀ t i, ρ t i < n0 + d₀.ops.size) :
+    ∀ f : Form, YieldsFrom n0 d₀ inp (f.run n0 ρ) (f.eval fun t i => den n0 d₀.ops inp (ρ t i))
   | .zero => fun d hw _ => by
     rw [Form.run, Form.eval]
-    exact (Yields.pure hw (lt_input_of_lt (by decide))).of_eq (by rw [den_lt inp (by decide), hi.zero])
+    exact (Yields.pure hw (lt_input_of_lt (by have := hw.base; omega))).of_eq (by rw [den_lt inp (by have := hw.base; omega), hi.zero])
   | .one => fun d hw _ => by
     rw [Form.run, Form.eval]
-    exact (Yields.pure hw (lt_input_of_lt (by decide))).of_eq (by rw [den_lt inp (by decide), hi.one])
+    exact (Yields.pure hw (lt_input_of_lt (by have := hw.base; omega))).of_eq (by rw [den_lt inp (by have := hw.base; omega), hi.one])
   | .atom t i => fun d hw hd => by
     rw [Form.run, Form.eval]
     exact (Yields.pure hw (lt_ext hd (hρ t i))).of_eq (den_ext hd inp _ (hρ t i))
@@ -465,38 +468,38 @@ theorem run_spec (two : ∀ x : R, CommRingOps.add x x = zero) {inp : Nat → R}
 
 /-! ## Tables -/
 
-theorem wf_empty : Wf ({} : Dag) :=
-  ⟨fun k o h => by simp at h, fun key n h => by simp at h⟩
+theorem wf_empty (h2 : 2 ≤ n0) : Wf n0 ({} : Dag) :=
+  ⟨h2, fun k o h => by simp at h, fun key n h => by simp at h⟩
 
 /-- What `eqT` leaves for one table: its size and the value of each entry. -/
-def TableHolds (d : Dag) (inp : Nat → R) (pt : List Nat) (tb : Array Nat) : Prop :=
+def TableHolds (n0 : Nat) (d : Dag) (inp : Nat → R) (pt : List Nat) (tb : Array Nat) : Prop :=
   tb.size = 2 ^ pt.length ∧
-    ∀ i n, tb[i]? = some n → n < inputCount + d.ops.size ∧ den d.ops inp n = tab (pt.map inp) i
+    ∀ i n, tb[i]? = some n → n < n0 + d.ops.size ∧ den n0 d.ops inp n = tab (pt.map inp) i
 
 theorem TableHolds.ext {d d' : Dag} (e : Ext d d') {inp : Nat → R} {pt : List Nat} {tb : Array Nat}
-    (h : TableHolds d inp pt tb) : TableHolds d' inp pt tb :=
+    (h : TableHolds n0 d inp pt tb) : TableHolds n0 d' inp pt tb :=
   ⟨h.1, fun i n hn => ⟨lt_ext e (h.2 i n hn).1, (den_ext e inp n (h.2 i n hn).1).trans (h.2 i n hn).2⟩⟩
 
 /-- **The tables**: `mapM eqT` over points of input nodes builds one table per
 point, and entry `i` of each denotes the equality weight `tab` of the
 point's input values at `i`. -/
 theorem tables_spec (two : ∀ x : R, CommRingOps.add x x = zero) {inp : Nat → R} (hi : Inputs inp) :
-    ∀ (pts : List (List Nat)), (∀ pt ∈ pts, ∀ x ∈ pt, x < inputCount) →
-      ∀ (d : Dag) (tables : List (Array Nat)) (d' : Dag), Wf d →
-        (pts.mapM eqT).run d = (tables, d') →
-        Wf d' ∧ Ext d d' ∧ tables.length = pts.length ∧
+    ∀ (pts : List (List Nat)), (∀ pt ∈ pts, ∀ x ∈ pt, x < n0) →
+      ∀ (d : Dag) (tables : List (Array Nat)) (d' : Dag), Wf n0 d →
+        (pts.mapM (eqT n0)).run d = (tables, d') →
+        Wf n0 d' ∧ Ext d d' ∧ tables.length = pts.length ∧
           ∀ (j : Nat) (pt : List Nat) (tb : Array Nat), pts[j]? = some pt → tables[j]? = some tb →
-            TableHolds d' inp pt tb
+            TableHolds n0 d' inp pt tb
   | [], _, d, tables, d', hw, h => by
     obtain ⟨rfl, rfl⟩ := Prod.mk.inj h
     exact ⟨hw, Ext.refl d, rfl, fun j pt tb hp => by simp at hp⟩
   | pt :: pts, hp, d, tables, d', hw, h => by
     rw [List.mapM_cons, run_bind] at h
-    rcases hT : (eqT pt).run d with ⟨tb, d₁⟩
-    have hpt : ∀ x ∈ pt, x < inputCount := hp pt List.mem_cons_self
+    rcases hT : (eqT n0 pt).run d with ⟨tb, d₁⟩
+    have hpt : ∀ x ∈ pt, x < n0 := hp pt List.mem_cons_self
     obtain ⟨w₁, e₁, l₁, v₁⟩ := eqT_spec two hi hw pt (fun x hx => lt_input_of_lt (hpt x hx)) tb d₁ hT
     rw [hT, run_bind] at h
-    rcases hR : (pts.mapM eqT).run d₁ with ⟨tbs, d₂⟩
+    rcases hR : (pts.mapM (eqT n0)).run d₁ with ⟨tbs, d₂⟩
     obtain ⟨w₂, e₂, len, hold⟩ :=
       tables_spec two hi pts (fun q hq => hp q (List.mem_cons_of_mem _ hq)) d₁ tbs d₂ w₁ hR
     rw [hR] at h
@@ -508,7 +511,7 @@ theorem tables_spec (two : ∀ x : R, CommRingOps.add x x = zero) {inp : Nat →
     | zero =>
       simp only [List.getElem?_cons_zero, Option.some.injEq] at hq ht
       subst hq ht
-      have hmap : pt.map (den d.ops inp) = pt.map inp :=
+      have hmap : pt.map (den n0 d.ops inp) = pt.map inp :=
         List.map_congr_left fun x hx => den_lt inp (hpt x hx)
       rw [hmap] at v₁
       have hsize : tb.size = 2 ^ pt.length := by
@@ -520,29 +523,44 @@ theorem tables_spec (two : ∀ x : R, CommRingOps.add x x = zero) {inp : Nat →
         Option.map_some, Option.some.injEq] at this
       exact this
 
-theorem tablePoints_inputs : ∀ pt ∈ tablePoints, ∀ x ∈ pt, x < inputCount := by decide
+/-- The facts about a shape the proofs read: registers 0 and 1 are inputs,
+every table point and coordinate is an input, `u` and `v` have their six bit
+coordinates, and there are at least seven row and ten word coordinates, so
+the tables `mono` reads are the ones `tablePoints` builds. `decide` proves
+them for an instance. -/
+structure Shape.Ok (S : Shape) : Prop where
+  two : 2 ≤ S.inputCount
+  points : ∀ pt ∈ S.tablePoints, ∀ x ∈ pt, x < S.inputCount
+  bits : (S.uNodes.take 6).length = 6
+  vbits : (S.vNodes.take 6).length = 6
+  rows : S.rNodes.length = S.rowBits
+  words : S.sNodes.length = S.wordBits
+  rowBits : 7 ≤ S.rowBits
+  wordBits : 10 ≤ S.wordBits
+  nodes : ∀ n ∈ S.uNodes ++ S.vNodes ++ [S.gammaNode], n < S.inputCount
 
 /-- **`lookup` reads `tableVal`**: given the tables `eqT` built for
 `tablePoints`, the node `lookup` names for any entry `(t, i)` denotes
 `tableVal inp t i`, inside the tables and outside them. -/
-theorem lookup_spec {d : Dag} {inp : Nat → R} (hi : Inputs inp) {tables : List (Array Nat)}
-    (len : tables.length = tablePoints.length)
-    (hold : ∀ (j : Nat) (pt : List Nat) (tb : Array Nat), tablePoints[j]? = some pt →
-      tables[j]? = some tb → TableHolds d inp pt tb)
+theorem lookup_spec {S : Shape} {d : Dag} {inp : Nat → R} (hi : Inputs inp) (h2 : 2 ≤ S.inputCount)
+    {tables : List (Array Nat)} (len : tables.length = S.tablePoints.length)
+    (hold : ∀ (j : Nat) (pt : List Nat) (tb : Array Nat), S.tablePoints[j]? = some pt →
+      tables[j]? = some tb → TableHolds S.inputCount d inp pt tb)
     (t i : Nat) :
-    lookup tables t i < inputCount + d.ops.size ∧ den d.ops inp (lookup tables t i) = tableVal inp t i := by
-  have h0 : den d.ops inp 0 = zero := by rw [den_lt inp (by decide), hi.zero]
-  have l0 : 0 < inputCount + d.ops.size := lt_input_of_lt (by decide)
+    lookup S.inputCount tables t i < S.inputCount + d.ops.size ∧
+      den S.inputCount d.ops inp (lookup S.inputCount tables t i) = tableVal S inp t i := by
+  have h0 : den S.inputCount d.ops inp 0 = zero := by rw [den_lt inp (by omega), hi.zero]
+  have l0 : 0 < S.inputCount + d.ops.size := lt_input_of_lt (by omega)
   unfold lookup tableVal
   by_cases ht : t = 0
   · rw [ite_eq_left ht, ite_eq_left ht]
-    by_cases hi' : i < inputCount
+    by_cases hi' : i < S.inputCount
     · rw [ite_eq_left hi', ite_eq_left hi']
       exact ⟨lt_input_of_lt hi', den_lt inp hi'⟩
     · rw [ite_eq_right hi', ite_eq_right hi']
       exact ⟨l0, h0⟩
   · rw [ite_eq_right ht, ite_eq_right ht]
-    rcases hp : tablePoints[t - 1]? with _ | pt
+    rcases hp : S.tablePoints[t - 1]? with _ | pt
     · have hn : tables[t - 1]? = none := by
         rw [List.getElem?_eq_none_iff, len]
         exact List.getElem?_eq_none_iff.1 hp
@@ -566,36 +584,37 @@ theorem lookup_spec {d : Dag} {inp : Nat → R} (hi : Inputs inp) {tables : List
 /-- What `compile` leaves: a well-formed `Dag` whose nodes `c` and `m` hold
 the constant and matrix forms over the tables, and the 64 bit weights of
 `u[0:6]` in `bits`. -/
-structure Compiled (inp : Nat → R) (dag : Dag) (bits : Array Nat) (c m : Nat) : Prop where
-  wf : Wf dag
+structure Compiled (S : Shape) (inp : Nat → R) (dag : Dag) (bits : Array Nat) (c m : Nat) : Prop where
+  wf : Wf S.inputCount dag
   size : bits.size = 64
-  c_lt : c < inputCount + dag.ops.size
-  m_lt : m < inputCount + dag.ops.size
-  bits_lt : ∀ j n : Nat, bits[j]? = some n → n < inputCount + dag.ops.size
-  c_val : den dag.ops inp c = constantForm.eval (tableVal inp)
-  m_val : den dag.ops inp m = matrixForm.eval (tableVal inp)
-  bits_val : ∀ j n : Nat, bits[j]? = some n → den dag.ops inp n = tab ((uNodes.take 6).map inp) j
+  c_lt : c < S.inputCount + dag.ops.size
+  m_lt : m < S.inputCount + dag.ops.size
+  bits_lt : ∀ j n : Nat, bits[j]? = some n → n < S.inputCount + dag.ops.size
+  c_val : den S.inputCount dag.ops inp c = (constantForm S).eval (tableVal S inp)
+  m_val : den S.inputCount dag.ops inp m = (matrixForm S).eval (tableVal S inp)
+  bits_val : ∀ j n : Nat, bits[j]? = some n →
+    den S.inputCount dag.ops inp n = tab ((S.uNodes.take 6).map inp) j
 
 /-- **`compile` computes the two forms and the bit weights**, from any
 well-formed `Dag`, in every commutative ring of characteristic two. -/
-theorem compile_spec (two : ∀ x : R, CommRingOps.add x x = zero) {inp : Nat → R} (hi : Inputs inp)
-    {d : Dag} (hw : Wf d) {bits : Array Nat} {c m : Nat} {dag : Dag}
-    (h : compile.run d = ((bits, c, m), dag)) : Compiled inp dag bits c m := by
+theorem compile_spec {S : Shape} (hS : S.Ok) (two : ∀ x : R, CommRingOps.add x x = zero)
+    {inp : Nat → R} (hi : Inputs inp) {d : Dag} (hw : Wf S.inputCount d) {bits : Array Nat} {c m : Nat}
+    {dag : Dag} (h : (compile S).run d = ((bits, c, m), dag)) : Compiled S inp dag bits c m := by
   unfold compile at h
   rw [run_bind] at h
-  rcases hT : (tablePoints.mapM eqT).run d with ⟨tables, d₁⟩
-  obtain ⟨w₁, e₁, len, hold⟩ := tables_spec two hi tablePoints tablePoints_inputs d tables d₁ hw hT
+  rcases hT : (S.tablePoints.mapM (eqT S.inputCount)).run d with ⟨tables, d₁⟩
+  obtain ⟨w₁, e₁, len, hold⟩ := tables_spec two hi S.tablePoints hS.points d tables d₁ hw hT
   rw [hT, run_bind] at h
-  have hl := fun t i => lookup_spec (d := d₁) hi len hold t i
-  have hf : (fun t i => den d₁.ops inp (lookup tables t i)) = tableVal inp :=
+  have hl := fun t i => lookup_spec (d := d₁) hi hS.two len hold t i
+  have hf : (fun t i => den S.inputCount d₁.ops inp (lookup S.inputCount tables t i)) = tableVal S inp :=
     funext fun t => funext fun i => (hl t i).2
-  rcases hC : (constantForm.run (lookup tables)).run d₁ with ⟨c', d₂⟩
-  obtain ⟨w₂, e₂, l₂, v₂⟩ := run_spec two hi d₁ (lookup tables) (fun t i => (hl t i).1) constantForm
-    d₁ w₁ (Ext.refl _) c' d₂ hC
+  rcases hC : ((constantForm S).run S.inputCount (lookup S.inputCount tables)).run d₁ with ⟨c', d₂⟩
+  obtain ⟨w₂, e₂, l₂, v₂⟩ := run_spec two hi d₁ (lookup S.inputCount tables) (fun t i => (hl t i).1)
+    (constantForm S) d₁ w₁ (Ext.refl _) c' d₂ hC
   rw [hC, run_bind] at h
-  rcases hM : (matrixForm.run (lookup tables)).run d₂ with ⟨m', d₃⟩
-  obtain ⟨w₃, e₃, l₃, v₃⟩ := run_spec two hi d₁ (lookup tables) (fun t i => (hl t i).1) matrixForm
-    d₂ w₂ e₂ m' d₃ hM
+  rcases hM : ((matrixForm S).run S.inputCount (lookup S.inputCount tables)).run d₂ with ⟨m', d₃⟩
+  obtain ⟨w₃, e₃, l₃, v₃⟩ := run_spec two hi d₁ (lookup S.inputCount tables) (fun t i => (hl t i).1)
+    (matrixForm S) d₂ w₂ e₂ m' d₃ hM
   rw [hM] at h
   simp only [StateT.run, pure, StateT.pure] at h
   obtain ⟨h₁, rfl⟩ := Prod.mk.inj h
@@ -604,11 +623,11 @@ theorem compile_spec (two : ∀ x : R, CommRingOps.add x x = zero) {inp : Nat �
   rw [hf] at v₂ v₃
   obtain ⟨tb, rest, rfl⟩ : ∃ tb rest, tables = tb :: rest := by
     cases tables with
-    | nil => exact absurd len (by decide)
+    | nil => exact absurd len (by rw [show S.tablePoints.length = 9 from rfl]; decide)
     | cons tb rest => exact ⟨tb, rest, rfl⟩
-  have h₀ : TableHolds d₃ inp (uNodes.take 6) tb :=
+  have h₀ : TableHolds S.inputCount d₃ inp (S.uNodes.take 6) tb :=
     (hold 0 _ tb rfl rfl).ext (e₂.trans e₃)
-  have h64 : 2 ^ (uNodes.take 6).length = 64 := by decide
+  have h64 : 2 ^ (S.uNodes.take 6).length = 64 := by rw [hS.bits]
   exact {
     wf := w₃
     size := h₀.1.trans h64
@@ -622,31 +641,31 @@ theorem compile_spec (two : ∀ x : R, CommRingOps.add x x = zero) {inp : Nat �
 /-! ## Replaying a program -/
 
 /-- Every operation of `ops` reads registers below its own. -/
-def Reads (ops : Array (Bool × Nat × Nat)) : Prop :=
-  ∀ k o, ops[k]? = some o → o.2.1 < inputCount + k ∧ o.2.2 < inputCount + k
+def Reads (n0 : Nat) (ops : Array (Bool × Nat × Nat)) : Prop :=
+  ∀ k o, ops[k]? = some o → o.2.1 < n0 + k ∧ o.2.2 < n0 + k
 
 /-- Register `r` of `ops` has the value of node `σ[r]` of `dag`. -/
-structure Replays (inp : Nat → R) (dag : Dag) (ops : Array (Bool × Nat × Nat)) (σ : Array Nat) :
+structure Replays (n0 : Nat) (inp : Nat → R) (dag : Dag) (ops : Array (Bool × Nat × Nat)) (σ : Array Nat) :
     Prop where
-  size : σ.size = inputCount + ops.size
-  reads : Reads ops
-  node : ∀ r n, σ[r]? = some n → n < inputCount + dag.ops.size ∧ den ops inp r = den dag.ops inp n
+  size : σ.size = n0 + ops.size
+  reads : Reads n0 ops
+  node : ∀ r n, σ[r]? = some n → n < n0 + dag.ops.size ∧ den n0 ops inp r = den n0 dag.ops inp n
 
 theorem den_push (ops : Array (Bool × Nat × Nat)) (o : Bool × Nat × Nat) (inp : Nat → R) (n : Nat)
-    (h : n < inputCount + ops.size) : den (ops.push o) inp n = den ops inp n :=
+    (h : n < n0 + ops.size) : den n0 (ops.push o) inp n = den n0 ops inp n :=
   den_ext (d := ⟨ops, {}⟩) (d' := ⟨ops.push o, {}⟩)
     ⟨by simp, fun k hk => by simp [Array.getElem?_push, Nat.ne_of_lt hk]⟩ inp n h
 
 theorem den_append (ops xs : Array (Bool × Nat × Nat)) (inp : Nat → R) (n : Nat)
-    (h : n < inputCount + ops.size) : den (ops ++ xs) inp n = den ops inp n :=
+    (h : n < n0 + ops.size) : den n0 (ops ++ xs) inp n = den n0 ops inp n :=
   den_ext (d := ⟨ops, {}⟩) (d' := ⟨ops ++ xs, {}⟩)
     ⟨by simp, fun _ hk => Array.getElem?_append_left hk⟩ inp n h
 
 theorem Replays.push {inp : Nat → R} {dag : Dag} {ops : Array (Bool × Nat × Nat)} {σ : Array Nat}
-    (h : Replays inp dag ops σ) {k : Bool} {a b n : Nat} (ha : a < σ.size) (hb : b < σ.size)
-    (hn : n < inputCount + dag.ops.size)
-    (hv : opVal k (den ops inp a) (den ops inp b) = den dag.ops inp n) :
-    Replays inp dag (ops.push (k, a, b)) (σ.push n) := by
+    (h : Replays n0 inp dag ops σ) {k : Bool} {a b n : Nat} (ha : a < σ.size) (hb : b < σ.size)
+    (hn : n < n0 + dag.ops.size)
+    (hv : opVal k (den n0 ops inp a) (den n0 ops inp b) = den n0 dag.ops inp n) :
+    Replays n0 inp dag (ops.push (k, a, b)) (σ.push n) := by
   have hs := h.size
   refine ⟨by rw [Array.size_push, Array.size_push, hs, Nat.add_assoc], fun j o ho => ?_,
     fun r n' hr => ?_⟩
@@ -672,12 +691,12 @@ theorem Replays.push {inp : Nat → R} {dag : Dag} {ops : Array (Bool × Nat × 
       exact ⟨hl, (den_push _ _ _ _ (by omega)).trans hv'⟩
 
 /-- **`simulate` is sound**: when it accepts a list of operations, each
-register it records holds the value of the `dag` node it names. A copy (an
+register it records holds the value of the `dag` node n0 it names. A copy (an
 XOR with register zero) holds its operand's node, and any other operation
 the node `dag` shares for it. -/
-theorem simulate_spec {inp : Nat → R} (hi : Inputs inp) {dag : Dag} (hw : Wf dag) :
+theorem simulate_spec {inp : Nat → R} (hi : Inputs inp) {dag : Dag} (hw : Wf n0 dag) :
     ∀ (l : List (Bool × Nat × Nat)) (ops : Array (Bool × Nat × Nat)) (σ σ' : Array Nat),
-      Replays inp dag ops σ → simulate dag l σ = some σ' → Replays inp dag (ops ++ l.toArray) σ'
+      Replays n0 inp dag ops σ → simulate dag l σ = some σ' → Replays n0 inp dag (ops ++ l.toArray) σ'
   | [], ops, σ, σ', h, hs => by
     rw [simulate] at hs
     cases hs
@@ -698,22 +717,22 @@ theorem simulate_spec {inp : Nat → R} (hi : Inputs inp) {dag : Dag} (hw : Wf d
         have hk : k = false := by simpa using hk
         subst hk hb0
         refine simulate_spec hi hw rest _ _ σ' (h.push ha hb xl ?_) hs
-        rw [opVal, ite_eq_right Bool.false_ne_true, xv, den_lt inp (by decide : 0 < inputCount), hi.zero,
+        rw [opVal, ite_eq_right Bool.false_ne_true, xv, den_lt inp (by have := hw.base; omega : 0 < n0), hi.zero,
           add_zero]
       · split at hs
         · next n hn =>
           obtain ⟨hn0, hop⟩ := hw.memo _ _ hn
-          have hj : n - inputCount < dag.ops.size := (Array.getElem?_eq_some_iff.1 hop).1
+          have hj : n - n0 < dag.ops.size := (Array.getElem?_eq_some_iff.1 hop).1
           have hrd := hw.reads _ _ hop
           have hkey : key k x y = ((key k x y).1, (key k x y).2.1, (key k x y).2.2) := rfl
           rw [hkey, key_fst] at hop
           refine simulate_spec hi hw rest _ _ σ' (h.push ha hb (by omega) ?_) hs
-          rw [show n = inputCount + (n - inputCount) by omega, den_op inp hop hrd.1 hrd.2, key_val,
+          rw [show n = n0 + (n - n0) by omega, den_op inp hop hrd.1 hrd.2, key_val,
             xv, yv]
         · cases hs
     · cases hs
 
-theorem replays_start (inp : Nat → R) (dag : Dag) : Replays inp dag #[] (Array.range inputCount) :=
+theorem replays_start (inp : Nat → R) (dag : Dag) : Replays n0 inp dag #[] (Array.range n0) :=
   ⟨by simp, fun k o h => by simp at h, fun r n h => by
     rw [Array.getElem?_range] at h
     split at h
@@ -725,9 +744,9 @@ theorem replays_start (inp : Nat → R) (dag : Dag) : Replays inp dag #[] (Array
 /-- **What `agrees` establishes**: the program replays against `dag`, and
 its constant, matrix and bit-weight registers name the nodes `c`, `m` and
 `bits`. -/
-theorem agrees_spec {inp : Nat → R} (hi : Inputs inp) {dag : Dag} (hw : Wf dag) {bits : Array Nat}
-    {c m : Nat} {p : Program} (h : agrees dag bits c m p = true) :
-    ∃ σ, Replays inp dag p.ops σ ∧ σ[p.constant]? = some c ∧ σ[p.matrix]? = some m ∧
+theorem agrees_spec {inp : Nat → R} (hi : Inputs inp) {dag : Dag} (hw : Wf n0 dag) {bits : Array Nat}
+    {c m : Nat} {p : Program} (h : agrees n0 dag bits c m p = true) :
+    ∃ σ, Replays n0 inp dag p.ops σ ∧ σ[p.constant]? = some c ∧ σ[p.matrix]? = some m ∧
       (∀ j, j < 32 → σ[p.bits0 + j]? = bits[j]? ∧ σ[p.bits1 + j]? = bits[32 + j]?) ∧
       bits.size = 64 := by
   unfold agrees at h
@@ -743,20 +762,20 @@ theorem agrees_spec {inp : Nat → R} (hi : Inputs inp) {dag : Dag} (hw : Wf dag
 /-- What a program of the tape must hold: every operation reads earlier
 registers, and the constant, matrix and bit-weight registers hold the two
 forms over the tables and the 64 bit weights of `u[0:6]`. -/
-structure Holds (inp : Nat → R) (p : Program) : Prop where
-  reads : Reads p.ops
-  constant : den p.ops inp p.constant = constantForm.eval (tableVal inp)
-  matrix : den p.ops inp p.matrix = matrixForm.eval (tableVal inp)
+structure Holds (S : Shape) (inp : Nat → R) (p : Program) : Prop where
+  reads : Reads S.inputCount p.ops
+  constant : den S.inputCount p.ops inp p.constant = (constantForm S).eval (tableVal S inp)
+  matrix : den S.inputCount p.ops inp p.matrix = (matrixForm S).eval (tableVal S inp)
   bits : ∀ j, j < 32 →
-    den p.ops inp (p.bits0 + j) = tab ((uNodes.take 6).map inp) j ∧
-      den p.ops inp (p.bits1 + j) = tab ((uNodes.take 6).map inp) (32 + j)
+    den S.inputCount p.ops inp (p.bits0 + j) = tab ((S.uNodes.take 6).map inp) j ∧
+      den S.inputCount p.ops inp (p.bits1 + j) = tab ((S.uNodes.take 6).map inp) (32 + j)
 
 /-- A program `agrees` accepts holds the compiled results. -/
-theorem agrees_holds {inp : Nat → R} (hi : Inputs inp) {dag : Dag} {bits : Array Nat} {c m : Nat}
-    (hc : Compiled inp dag bits c m) {p : Program} (h : agrees dag bits c m p = true) :
-    Holds inp p := by
+theorem agrees_holds {S : Shape} {inp : Nat → R} (hi : Inputs inp) {dag : Dag} {bits : Array Nat} {c m : Nat}
+    (hc : Compiled S inp dag bits c m) {p : Program} (h : agrees S.inputCount dag bits c m p = true) :
+    Holds S inp p := by
   obtain ⟨σ, hr, hcon, hmat, hb, hsz⟩ := agrees_spec hi hc.wf h
-  have bit : ∀ j r, j < 64 → σ[r]? = bits[j]? → den p.ops inp r = tab ((uNodes.take 6).map inp) j := by
+  have bit : ∀ j r, j < 64 → σ[r]? = bits[j]? → den S.inputCount p.ops inp r = tab ((S.uNodes.take 6).map inp) j := by
     intro j r hj he
     rw [Array.getElem?_eq_getElem (xs := bits) (i := j) (by omega)] at he
     rw [(hr.node r _ he).2, hc.bits_val j _ (Array.getElem?_eq_getElem (by omega))]
@@ -765,8 +784,8 @@ theorem agrees_holds {inp : Nat → R} (hi : Inputs inp) {dag : Dag} {bits : Arr
   · rw [(hr.node _ _ hmat).2, hc.m_val]
 
 /-- The unscheduled program holds the compiled results. -/
-theorem plain_holds {inp : Nat → R} (hi : Inputs inp) {dag : Dag} {bits : Array Nat} {c m : Nat}
-    (hc : Compiled inp dag bits c m) : Holds inp (plain dag bits c m) := by
+theorem plain_holds {S : Shape} {inp : Nat → R} (hi : Inputs inp) {dag : Dag} {bits : Array Nat} {c m : Nat}
+    (hc : Compiled S inp dag bits c m) : Holds S inp (plain S.inputCount dag bits c m) := by
   have copy : ∀ j, j < 64 → ∃ n, bits[j]? = some n ∧
       (dag.ops ++ bits.map fun b => (false, b, 0))[dag.ops.size + j]? = some (false, n, 0) := by
     intro j hj
@@ -774,33 +793,33 @@ theorem plain_holds {inp : Nat → R} (hi : Inputs inp) {dag : Dag} {bits : Arra
     rw [Array.getElem?_append_right (by omega), Array.getElem?_map, Nat.add_sub_cancel_left,
       Array.getElem?_eq_getElem (by rw [hc.size]; exact hj)]
     rfl
-  have val : ∀ j, j < 64 → den (dag.ops ++ bits.map fun b => (false, b, 0)) inp
-      (inputCount + dag.ops.size + j) = tab ((uNodes.take 6).map inp) j := by
+  have val : ∀ j, j < 64 → den S.inputCount (dag.ops ++ bits.map fun b => (false, b, 0)) inp
+      (S.inputCount + dag.ops.size + j) = tab ((S.uNodes.take 6).map inp) j := by
     intro j hj
     obtain ⟨n, hn, hop⟩ := copy j hj
     have hl := hc.bits_lt j n hn
     rw [Nat.add_assoc, den_op inp hop (by omega) (by omega), den_append _ _ _ _ hl,
-      den_lt inp (show 0 < inputCount by decide), hi.zero, hc.bits_val j n hn]
+      den_lt inp (show 0 < S.inputCount by have := hc.wf.base; omega), hi.zero, hc.bits_val j n hn]
     rw [opVal, ite_eq_right Bool.false_ne_true, add_zero]
   refine ⟨fun k o ho => ?_, ?_, ?_, fun j hj => ⟨val j (by omega), ?_⟩⟩
   · by_cases hk : k < dag.ops.size
-    · rw [show (plain dag bits c m).ops = dag.ops ++ _ from rfl, Array.getElem?_append_left hk] at ho
+    · rw [show (plain S.inputCount dag bits c m).ops = dag.ops ++ _ from rfl, Array.getElem?_append_left hk] at ho
       exact hc.wf.reads k o ho
-    · rw [show (plain dag bits c m).ops = dag.ops ++ _ from rfl, Array.getElem?_append_right (by omega),
+    · rw [show (plain S.inputCount dag bits c m).ops = dag.ops ++ _ from rfl, Array.getElem?_append_right (by omega),
         Array.getElem?_map, Option.map_eq_some_iff] at ho
       obtain ⟨n, hn, rfl⟩ := ho
       show n < _ ∧ 0 < _
-      exact ⟨Nat.lt_of_lt_of_le (hc.bits_lt _ n hn) (by omega), by unfold inputCount; omega⟩
+      exact ⟨Nat.lt_of_lt_of_le (hc.bits_lt _ n hn) (by omega), by have := hc.wf.base; omega⟩
   · exact (den_append _ _ _ _ hc.c_lt).trans hc.c_val
   · exact (den_append _ _ _ _ hc.m_lt).trans hc.m_val
-  · show den (dag.ops ++ _) inp (inputCount + dag.ops.size + 32 + j) = _
+  · show den S.inputCount (dag.ops ++ _) inp (S.inputCount + dag.ops.size + 32 + j) = _
     rw [Nat.add_assoc _ 32 j]
     exact val (32 + j) (by omega)
 
 /-- The program `programOf` chooses from compiled results holds them,
 scheduled or not. -/
-theorem programOf_holds {inp : Nat → R} (hi : Inputs inp) (r : (Array Nat × Nat × Nat) × Dag)
-    (hc : Compiled inp r.2 r.1.1 r.1.2.1 r.1.2.2) : Holds inp (programOf r) := by
+theorem programOf_holds {S : Shape} {inp : Nat → R} (hi : Inputs inp) (r : (Array Nat × Nat × Nat) × Dag)
+    (hc : Compiled S inp r.2 r.1.1 r.1.2.1 r.1.2.2) : Holds S inp (programOf S.inputCount r) := by
   obtain ⟨⟨bits, c, m⟩, dag⟩ := r
   simp only [programOf]
   split
@@ -808,30 +827,33 @@ theorem programOf_holds {inp : Nat → R} (hi : Inputs inp) (r : (Array Nat × N
   · exact plain_holds hi hc
 
 /-- `compile_spec` for the run's own results. -/
-theorem compile_run_spec (two : ∀ x : R, CommRingOps.add x x = zero) {inp : Nat → R}
-    (hi : Inputs inp) {d : Dag} (hw : Wf d) :
-    Compiled inp (compile.run d).2 (compile.run d).1.1 (compile.run d).1.2.1 (compile.run d).1.2.2 := by
-  generalize hr : compile.run d = r
+theorem compile_run_spec {S : Shape} (hS : S.Ok) (two : ∀ x : R, CommRingOps.add x x = zero)
+    {inp : Nat → R} (hi : Inputs inp) {d : Dag} (hw : Wf S.inputCount d) :
+    Compiled S inp ((compile S).run d).2 ((compile S).run d).1.1 ((compile S).run d).1.2.1
+      ((compile S).run d).1.2.2 := by
+  generalize hr : (compile S).run d = r
   obtain ⟨⟨bits, c, m⟩, dag⟩ := r
-  exact compile_spec two hi hw hr
+  exact compile_spec hS two hi hw hr
 
 /-- **The tape's program holds the compiled results.** -/
-theorem program_holds (two : ∀ x : R, CommRingOps.add x x = zero) {inp : Nat → R} (hi : Inputs inp) :
-    Holds inp program :=
-  programOf_holds hi (compile.run {}) (compile_run_spec two hi wf_empty)
+theorem program_holds {S : Shape} (hS : S.Ok) (two : ∀ x : R, CommRingOps.add x x = zero)
+    {inp : Nat → R} (hi : Inputs inp) : Holds S inp (program S) :=
+  programOf_holds hi ((compile S).run {}) (compile_run_spec hS two hi (wf_empty hS.two))
 
-/-- **What the ordinary tape computes**: over every commutative ring of
-characteristic two, with inputs 0 and 1 zero and one, the program the tape
-encodes holds in its constant and matrix registers the values of
-`constantForm` and `matrixForm` over the tables, and in its two bit-weight
-blocks the 64 equality weights of `u[0:6]`. -/
-theorem program_den (two : ∀ x : R, CommRingOps.add x x = zero) (inp : Nat → R) (hi : Inputs inp) :
-    den program.ops inp program.constant = constantForm.eval (tableVal inp) ∧
-    den program.ops inp program.matrix = matrixForm.eval (tableVal inp) ∧
+/-- **What an ordinary tape computes**: over every commutative ring of
+characteristic two, with inputs 0 and 1 zero and one, the program of a shape
+holds in its constant and matrix registers the values of `constantForm` and
+`matrixForm` over the tables, and in its two bit-weight blocks the 64
+equality weights of `u[0:6]`. -/
+theorem program_den {S : Shape} (hS : S.Ok) (two : ∀ x : R, CommRingOps.add x x = zero)
+    (inp : Nat → R) (hi : Inputs inp) :
+    den S.inputCount (program S).ops inp (program S).constant = (constantForm S).eval (tableVal S inp) ∧
+    den S.inputCount (program S).ops inp (program S).matrix = (matrixForm S).eval (tableVal S inp) ∧
     ∀ j, j < 32 →
-      den program.ops inp (program.bits0 + j) = tab ((uNodes.take 6).map inp) j ∧
-      den program.ops inp (program.bits1 + j) = tab ((uNodes.take 6).map inp) (32 + j) :=
-  let h := program_holds two hi
+      den S.inputCount (program S).ops inp ((program S).bits0 + j) = tab ((S.uNodes.take 6).map inp) j ∧
+      den S.inputCount (program S).ops inp ((program S).bits1 + j) =
+        tab ((S.uNodes.take 6).map inp) (32 + j) :=
+  let h := program_holds hS two hi
   ⟨h.constant, h.matrix, h.bits⟩
 
 /-- The zero ring. The structural facts about the compiler hold in every
@@ -856,11 +878,15 @@ abbrev zeroRing : LawfulCommRing Unit where
   left_distrib _ _ _ := rfl
   right_distrib _ _ _ := rfl
 
-/-- **Every operation of the tape's program reads registers below its own.** -/
-theorem program_reads :
-    ∀ k o, program.ops[k]? = some o → o.2.1 < inputCount + k ∧ o.2.2 < inputCount + k :=
+/-- **Every operation of a tape's program reads registers below its own.** -/
+theorem program_reads {S : Shape} (hS : S.Ok) :
+    ∀ k o, (program S).ops[k]? = some o → o.2.1 < S.inputCount + k ∧ o.2.2 < S.inputCount + k :=
   letI : LawfulCommRing Unit := zeroRing
-  (program_holds (R := Unit) (fun _ => rfl) (inp := fun _ => ()) ⟨rfl, rfl⟩).reads
+  (program_holds (R := Unit) hS (fun _ => rfl) (inp := fun _ => ()) ⟨rfl, rfl⟩).reads
+
+/-- The S03 shape meets the facts the compiler's proof reads. -/
+theorem s03_ok : s03.Ok :=
+  ⟨by decide, by decide, by decide, by decide, by decide, by decide, by decide, by decide, by decide⟩
 
 #assert_std_axioms node_spec
 #assert_std_axioms xor_spec
@@ -877,5 +903,6 @@ theorem program_reads :
 #assert_std_axioms plain_holds
 #assert_std_axioms program_den
 #assert_std_axioms program_reads
+#assert_std_axioms s03_ok
 
 end Dreggference.Evm.P3OrdinaryTape

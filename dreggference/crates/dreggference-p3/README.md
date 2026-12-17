@@ -46,8 +46,10 @@ The [ExitP graph](../../lean/Dreggference/Evm/ExitP.json) is authored in Lean as
 [P3ExitGraph.lean](../../lean/Dreggference/Evm/P3ExitGraph.lean) lists its 528 Keccak rounds
 and 724 ordinary rows as a function of the withdrawal relation, and the Lake build compares
 its `json` with the file this crate pins. The EVM wiring schedule inside it (`ordinaryTape`,
-`ordinaryFields`, `extraKernel`) is still carried verbatim from
-[ExitPOrdinary.json](../../lean/Dreggference/Evm/ExitPOrdinary.json).
+`ordinaryFields`, `extraKernel`) is compiled from the same graph in
+[P3ExitTape.lean](../../lean/Dreggference/Evm/P3ExitTape.lean), by the compiler that writes
+the S03 tape, and `exit_tape_matches_the_ordinary_terms` and
+`exit_kernel_matches_the_dummy_rounds` run both against the Rust wiring terms.
 [P3ExitProgram.lean](../../lean/Dreggference/Evm/P3ExitProgram.lean) states the gates as a
 twenty-variable program with both laws, and
 [P3ExitValid.lean](../../lean/Dreggference/Evm/P3ExitValid.lean) proves `valid`: a table

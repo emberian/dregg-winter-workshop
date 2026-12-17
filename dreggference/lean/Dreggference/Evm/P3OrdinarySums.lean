@@ -5,22 +5,25 @@ import Dreggference.Evm.P3OrdinaryForm
 /-!
 # The two forms of the ordinary tape are the sums over the graph
 
-`P3OrdinaryTape` writes the matrix and the constant reading of the ordinary
-S03 gates as polynomial forms over the inputs and nine equality tables.
-This file proves, in every commutative ring of characteristic two, that
-evaluating them on the table values `tableVal inp` gives the plain sums over
-the compiler's lists of `P3OrdinaryMeaning`:
+`P3OrdinaryTape` writes the matrix and the constant reading of a shape's
+ordinary gates as polynomial forms over the inputs and nine equality
+tables. This file proves, in every commutative ring of characteristic two
+and for every shape meeting `Shape.Ok` whose sides and rows fit its tables
+(`Shape.Bounded`), that evaluating them on the table values `tableVal S inp`
+gives the plain sums over the shape's lists of `P3OrdinaryMeaning`:
 
-* `matrixForm_eval`: `matrixForm` is `matrixVal`, the sum of `entryVal` over
-  `entries`, at rows whose two top bits are set;
-* `constantForm_eval`: `constantForm` is `constantVal`, the sum of
-  `constVal` over `constEntries` plus `fixedVal`, at the same rows.
+* `matrixForm_eval`: `matrixForm S` is `matrixVal S`, the sum of `entryVal`
+  over `entries`, at rows whose top bits are set;
+* `constantForm_eval`: `constantForm S` is `constantVal S`, the sum of
+  `constVal` over `constEntries` plus the value of the shape's `fixed` form,
+  at the same rows.
 
-The optimizer's proposals enter only through `Form.checked`
-(`Form.checked_eval`), the shift selectors through their shape tests
-(`selector_eval`), and the graph only through `P3S03Program.Layout` and the
-bounds it implies (`entries_bounds`, `constEntries_bounds`); `words`,
-`copies` and `proposal` are never evaluated.
+For S03, `fixedForm_eval` evaluates its `fixed` form to `fixedVal`, and
+`s03_bounded` gives the bounds from `P3S03Program.Layout`
+(`entries_bounds`, `constEntries_bounds`). The optimizer's proposals enter
+only through `Form.checked` (`Form.checked_eval`), the shift selectors
+through their shape tests (`selector_eval`); the graph's lists and
+`proposal` are never evaluated.
 -/
 namespace Dreggference.Evm.P3OrdinaryTape
 set_option autoImplicit false
@@ -41,7 +44,7 @@ theorem eval_mul_form (ρ : Nat → Nat → R) (a b : Form) :
 /-! ## Joining the three sides by powers of `gamma` -/
 
 section Horner
-variable (inp : Nat → R)
+variable {S : Shape} (inp : Nat → R)
 
 /-- The terms of one side, grouped by their keys in order of first
 appearance. -/
@@ -50,21 +53,21 @@ def sideSum {α β : Type} [BEq (Nat × β)] [DecidableEq β] (l : List α) (key
   total ((((l.map key).eraseDups).filter (·.1 = side)).map fun k =>
     total ((l.filter fun a => key a = k).map g))
 
-theorem gPow_zero : gPow inp 0 = one := rfl
-theorem gPow_one : gPow inp 1 = inp gammaNode := rfl
-theorem gPow_two : gPow inp 2 = mul (inp gammaNode) (inp gammaNode) := rfl
+theorem gPow_zero : gPow S inp 0 = one := rfl
+theorem gPow_one : gPow S inp 1 = inp S.gammaNode := rfl
+theorem gPow_two : gPow S inp 2 = mul (inp S.gammaNode) (inp S.gammaNode) := rfl
 
 /-- A sum of terms weighted by the power of `gamma` of their side is the
 Horner combination of the three side sums, each grouped by key. -/
 theorem horner_regroup {α β : Type} [BEq (Nat × β)] [LawfulBEq (Nat × β)] [DecidableEq β]
     (l : List α) (key : α → Nat × β) (g : α → R) (hk : ∀ a ∈ l, (key a).1 < 3) :
-    total (l.map fun a => mul (gPow inp (key a).1) (g a)) =
+    total (l.map fun a => mul (gPow S inp (key a).1) (g a)) =
       add (sideSum l key g 0)
-        (mul (inp gammaNode) (add (sideSum l key g 1) (mul (inp gammaNode) (sideSum l key g 2)))) := by
+        (mul (inp S.gammaNode) (add (sideSum l key g 1) (mul (inp S.gammaNode) (sideSum l key g 2)))) := by
   rw [total_by_eraseDups key]
   have h1 : ∀ k ∈ (l.map key).eraseDups,
-      total ((l.filter fun a => key a = k).map fun a => mul (gPow inp (key a).1) (g a)) =
-        mul (gPow inp k.1) (total ((l.filter fun a => key a = k).map g)) := by
+      total ((l.filter fun a => key a = k).map fun a => mul (gPow S inp (key a).1) (g a)) =
+        mul (gPow S inp k.1) (total ((l.filter fun a => key a = k).map g)) := by
     intro k _
     rw [← total_map_mul_left]
     apply total_map_congr
@@ -80,8 +83,8 @@ theorem horner_regroup {α β : Type} [BEq (Nat × β)] [LawfulBEq (Nat × β)] 
   rw [total_by_keys Prod.fst _ [0, 1, 2] (by decide) _ hK]
   have h2 : ∀ s ∈ [0, 1, 2],
       total ((((l.map key).eraseDups).filter fun k => k.1 = s).map fun k =>
-        mul (gPow inp k.1) (total ((l.filter fun a => key a = k).map g))) =
-        mul (gPow inp s) (sideSum l key g s) := by
+        mul (gPow S inp k.1) (total ((l.filter fun a => key a = k).map g))) =
+        mul (gPow S inp s) (sideSum l key g s) := by
     intro s _
     rw [sideSum, ← total_map_mul_left]
     apply total_map_congr
@@ -91,9 +94,26 @@ theorem horner_regroup {α β : Type} [BEq (Nat × β)] [LawfulBEq (Nat × β)] 
   simp only [List.map_cons, List.map_nil, total_cons, total_nil, gPow_zero, gPow_one, gPow_two, add_zero,
     LawfulCommRing.one_mul, left_distrib, mul_assoc]
 
-theorem eval_gamma : gamma.eval (tableVal inp) = inp gammaNode := tableVal_input inp (by decide)
-
 end Horner
+
+/-- Every side of a shape is below three, and every row and word it reads
+fits the row and word coordinates. -/
+structure Shape.Bounded (S : Shape) : Prop where
+  entries : ∀ e ∈ S.entries, e.1 < 3 ∧ e.2.2.1 < 2 ^ S.rowBits ∧ e.2.2.2 < 2 ^ S.wordBits
+  consts : ∀ e ∈ S.constEntries, e.1 < 3 ∧ e.2.2 < 2 ^ S.rowBits
+
+/-- `top` multiplies by the top coordinates' values. -/
+theorem eval_top {S : Shape} (hS : S.Ok) (inp : Nat → R) (f : Form) :
+    (top S f).eval (tableVal S inp) = topVal S inp (f.eval (tableVal S inp)) := by
+  have hn : ∀ n ∈ S.topNodes, n ∈ S.uNodes ++ S.vNodes ++ [S.gammaNode] :=
+    fun n hn => List.mem_append_left _ (List.mem_append_left _ (List.mem_of_mem_drop hn))
+  unfold top topVal
+  generalize S.topNodes = l at hn
+  induction l generalizing f with
+  | nil => rfl
+  | cons n l ih =>
+    rw [List.foldl_cons, List.foldl_cons, ih _ fun k hk => hn k (List.mem_cons_of_mem _ hk),
+      eval_mul_form, eval_inp hS inp (hn n List.mem_cons_self)]
 
 section Two
 variable (two : ∀ x : R, add x x = zero)
@@ -102,14 +122,14 @@ include two
 /-! ## The matrix -/
 
 section Matrix
-variable (inp : Nat → R) (lay : P3S03Program.Layout)
-include lay
+variable {S : Shape} (hS : S.Ok) (hB : S.Bounded) (inp : Nat → R)
+include hS hB
 
-omit lay in
+omit hS hB in
 /-- A key's matrix has the value of its plain sum, whether or not the
 proposal for it was accepted. -/
 theorem keyFormOf_eval (props : List ((Nat × Nat × Nat) × Form)) (ρ : Nat → Nat → R)
-    (key : Nat × SlabShiftOp) : (keyFormOf props key).eval ρ = (keyNaive key).eval ρ := by
+    (key : Nat × SlabShiftOp) : (keyFormOf S props key).eval ρ = (keyNaive S key).eval ρ := by
   unfold keyFormOf
   split
   · exact Form.checked_eval two _ _ _
@@ -117,82 +137,85 @@ theorem keyFormOf_eval (props : List ((Nat × Nat × Nat) × Form)) (ρ : Nat �
 
 omit two in
 theorem keyNaive_eval (key : Nat × SlabShiftOp) :
-    (keyNaive key).eval (tableVal inp) =
-      total ((entries.filter fun e => (e.1, e.2.1) = key).map fun e =>
-        mul (tab (rV inp) e.2.2.1) (tab (sV inp) e.2.2.2)) := by
+    (keyNaive S key).eval (tableVal S inp) =
+      total ((S.entries.filter fun e => (e.1, e.2.1) = key).map fun e =>
+        mul (tab (rV S inp) e.2.2.1) (tab (sV S inp) e.2.2.2)) := by
   rw [keyNaive, eval_sum, List.map_map]
   apply total_map_congr
   intro e he
-  have hb := entries_bounds lay e (List.mem_filter.1 he).1
-  exact mono_eval inp hb.2.1 hb.2.2
+  have hb := hB.entries e (List.mem_filter.1 he).1
+  exact mono_eval hS inp hb.2.1 hb.2.2
 
 /-- **One key of the matrix**: `Σ R[row] S[word]` over the entries with
 that (side, shift). -/
-theorem keyForm_eval (key : Nat × SlabShiftOp) :
-    (keyForm key).eval (tableVal inp) =
-      total ((entries.filter fun e => (e.1, e.2.1) = key).map fun e =>
-        mul (tab (rV inp) e.2.2.1) (tab (sV inp) e.2.2.2)) := by
-  rw [keyForm, keyFormOf_eval two, keyNaive_eval inp lay]
+theorem keyForm_eval (props : List ((Nat × Nat × Nat) × Form)) (key : Nat × SlabShiftOp) :
+    (keyFormOf S props key).eval (tableVal S inp) =
+      total ((S.entries.filter fun e => (e.1, e.2.1) = key).map fun e =>
+        mul (tab (rV S inp) e.2.2.1) (tab (sV S inp) e.2.2.2)) := by
+  rw [keyFormOf_eval two, keyNaive_eval hS hB inp]
 
 /-- **The matrix reading of the ordinary gates**: `matrixForm` evaluates to
 the sum of `entryVal` over every (side, shift, row, word) an ordinary gate
 side reads, times the two top row coordinates. -/
-theorem matrixForm_eval : matrixForm.eval (tableVal inp) = matrixVal inp := by
+theorem matrixForm_eval : (matrixForm S).eval (tableVal S inp) = matrixVal S inp := by
   have hside : ∀ side : Nat,
-      (Form.sum ((keys.filter (·.1 = side)).map fun k => Form.mul (selector k.2) (keyForm k))).eval
-          (tableVal inp) =
-        sideSum entries (fun e => (e.1, e.2.1))
-          (fun e => mul (shiftVal inp e.2.1) (mul (tab (rV inp) e.2.2.1) (tab (sV inp) e.2.2.2))) side := by
+      (Form.sum (((keys S).filter (·.1 = side)).map fun k =>
+        Form.mul (selector S k.2) (keyFormOf S (proposal S) k))).eval (tableVal S inp) =
+        sideSum S.entries (fun e => (e.1, e.2.1))
+          (fun e => mul (shiftVal S inp e.2.1) (mul (tab (rV S inp) e.2.2.1) (tab (sV S inp) e.2.2.2)))
+          side := by
     intro side
     rw [eval_sum, List.map_map, sideSum, keys]
     apply total_map_congr
     intro k _
-    rw [Function.comp_apply, eval_mul_form, selector_eval two, keyForm_eval two inp lay,
+    rw [Function.comp_apply, eval_mul_form, selector_eval two hS, keyForm_eval two hS hB inp,
       ← total_map_mul_left]
     apply total_map_congr
     intro e he
     rw [← of_decide_eq_true (List.mem_filter.1 he).2]
-  have hr := horner_regroup inp entries (fun e => (e.1, e.2.1))
-    (fun e => mul (shiftVal inp e.2.1) (mul (tab (rV inp) e.2.2.1) (tab (sV inp) e.2.2.2)))
-    (fun e he => (entries_bounds lay e he).1)
-  simp only [matrixForm, top, horner, eval_add_form, eval_mul_form]
-  rw [hside 0, hside 1, hside 2, eval_gamma, eval_inp inp (n := 22) (by decide),
-    eval_inp inp (n := 23) (by decide), matrixVal,
-    show total (entries.map (entryVal inp)) = _ from hr]
+  have hr := horner_regroup (S := S) inp S.entries (fun e => (e.1, e.2.1))
+    (fun e => mul (shiftVal S inp e.2.1) (mul (tab (rV S inp) e.2.2.1) (tab (sV S inp) e.2.2.2)))
+    (fun e he => (hB.entries e he).1)
+  rw [matrixForm, eval_top hS]
+  simp only [horner, eval_add_form, eval_mul_form]
+  rw [hside 0, hside 1, hside 2, eval_gamma hS, matrixVal,
+    show total (S.entries.map (entryVal S inp)) = _ from hr]
 
 end Matrix
 
 /-! ## The constant -/
 
 section Constant
-variable (inp : Nat → R)
+variable {S : Shape} (hS : S.Ok) (inp : Nat → R)
+include hS
 
 /-- The rows of one side constant: `Σ R[row]`, whether the proposal was
 accepted or not. -/
-theorem rowsForm_eval (rows : List Nat) (h : ∀ i ∈ rows, i < 16384) :
-    (rowsForm rows).eval (tableVal inp) = total (rows.map (tab (rV inp))) := by
+theorem rowsForm_eval (rows : List Nat) (h : ∀ i ∈ rows, i < 2 ^ S.rowBits) :
+    (rowsForm rows).eval (tableVal S inp) = total (rows.map (tab (rV S inp))) := by
   rw [rowsForm, Form.checked_eval two, eval_sum, List.map_map]
   apply total_map_congr
   intro i hi
-  have := h i hi
-  show mul (tableVal inp tHiR (i >>> 7)) (tableVal inp tLow7 (i % 128)) = _
+  have hi' := h i hi
+  have := hS.rowBits
+  show mul (tableVal S inp tHiR (i >>> 7)) (tableVal S inp tLow7 (i % 128)) = _
   have e : (2 : Nat) ^ 7 = 128 := rfl
-  rw [Nat.shiftRight_eq_div_pow, e, tableVal_tHiR inp (by omega), tableVal_tLow7 inp (by omega),
-    tab_split (rV inp) 7 (by rw [rV_length]; decide), e]
+  rw [Nat.shiftRight_eq_div_pow, tableVal_tHiR hS inp (div_pow_lt hi' hS.rowBits), e,
+    tableVal_tLow7 hS inp (by omega), tab_split (rV S inp) 7 (by rw [rV_length hS]; omega), e]
   exact mul_comm _ _
 
 /-- The weight of a constant word: its set bits on the bit weights of `u[0:6]`. -/
-theorem constSel_eval (c : BitVec 64) : (constSel c).eval (tableVal inp) = wordVal inp c := by
+theorem constSel_eval (c : BitVec 64) : (constSel c).eval (tableVal S inp) = wordVal S inp c := by
   unfold constSel wordVal
   split
   · next h =>
     subst h
     have hb : ∀ b ∈ List.range 64,
-        mul (bitVal ((BitVec.allOnes 64).getLsbD b)) (tab (uLoV inp) b) = tab (uLoV inp) b := by
+        mul (bitVal ((BitVec.allOnes 64).getLsbD b)) (tab (uLoV S inp) b) = tab (uLoV S inp) b := by
       intro b hb
       rw [BitVec.getLsbD_allOnes, decide_eq_true (List.mem_range.1 hb)]
       exact LawfulCommRing.one_mul _
-    rw [total_map_congr hb, show (64 : Nat) = 2 ^ (uLoV inp).length by rw [uLoV_length], sum_tab two]
+    rw [total_map_congr hb, show (64 : Nat) = 2 ^ (uLoV S inp).length by rw [uLoV_length hS], sum_tab two]
     rfl
   · rw [eval_sum, List.map_map, total_filter]
     apply total_map_congr
@@ -200,10 +223,11 @@ theorem constSel_eval (c : BitVec 64) : (constSel c).eval (tableVal inp) = wordV
     have hb := List.mem_range.1 hb
     cases hc : c.getLsbD b
     · exact (LawfulCommRing.zero_mul _).symm
-    · show tableVal inp tU b = _
-      rw [tableVal_tU inp hb]
+    · show tableVal S inp tU b = _
+      rw [tableVal_tU hS inp hb]
       exact (LawfulCommRing.one_mul _).symm
 
+omit hS in
 theorem belowRev_eval (ρ : Nat → Nat → R) : ∀ (ys : List Form) (n : Nat), n ≤ 2 ^ ys.length →
     (belowRev ys n).eval ρ = total ((List.range n).map (tab (ys.map (Form.eval ρ)).reverse))
   | [], n, h => by
@@ -255,13 +279,14 @@ theorem belowRev_eval (ρ : Nat → Nat → R) : ∀ (ys : List Form) (n : Nat),
         exact tab_snoc_lo _ _ (by rw [hl]; have := List.mem_range.1 hi; omega)
       rw [total_map_congr lo, total_map_mul_right, mul_comm]
 
+omit hS in
 /-- `below pt n` is the sum of the weights of the indices below `n`. -/
 theorem below_eval (ρ : Nat → Nat → R) (pt : List Form) (n : Nat) (h : n ≤ 2 ^ pt.length) :
     (below pt n).eval ρ = total ((List.range n).map (tab (pt.map (Form.eval ρ)))) := by
   rw [below, belowRev_eval two ρ _ n (by rwa [List.length_reverse]), List.map_reverse,
     List.reverse_reverse]
 
-omit two in
+omit two hS in
 theorem length_pairUp : ∀ vs : List Form, (pairUp vs).length = (vs.length + 1) / 2
   | _ :: _ :: rest => by
     rw [pairUp, List.length_cons, length_pairUp rest, List.length_cons, List.length_cons]
@@ -269,7 +294,7 @@ theorem length_pairUp : ∀ vs : List Form, (pairUp vs).length = (vs.length + 1)
   | [_] => by simp [pairUp]
   | [] => by simp [pairUp]
 
-omit two in
+omit two hS in
 /-- Entry `k` of a folded level: `a + t (a + b)` of entries `2k` and `2k + 1`,
 zero past the end. -/
 theorem getD_pairUp (ρ : Nat → Nat → R) (t : Form) (g : Form × Form → Form)
@@ -295,7 +320,7 @@ theorem getD_pairUp (ρ : Nat → Nat → R) (t : Form) (g : Form × Form → Fo
     show zero = add zero (mul _ (add zero zero))
     rw [add_zero, mul_zero, add_zero]
 
-omit two in
+omit two hS in
 /-- `foldForm ts vs` is the multilinear extension of `vs` at `ts`:
 `Σ_i T[i] vs[i]`, the missing entries zero. -/
 theorem foldForm_eval (ρ : Nat → Nat → R) : ∀ (ts vs : List Form), vs.length ≤ 2 ^ ts.length →
@@ -318,65 +343,84 @@ theorem foldForm_eval (ρ : Nat → Nat → R) : ∀ (ts vs : List Form), vs.len
     ac_rfl
 
 omit two in
-theorem rForms_drop (n : Nat) : (rForms.drop n).map (Form.eval (tableVal inp)) = (rV inp).drop n := by
-  rw [List.map_drop, rForms_eval]
+theorem rForms_drop (n : Nat) :
+    ((rForms S).drop n).map (Form.eval (tableVal S inp)) = (rV S inp).drop n := by
+  rw [List.map_drop, rForms_eval hS]
 
 omit two in
-theorem rForms_take (n : Nat) : (rForms.take n).map (Form.eval (tableVal inp)) = (rV inp).take n := by
-  rw [List.map_take, rForms_eval]
+theorem rForms_take (n : Nat) :
+    ((rForms S).take n).map (Form.eval (tableVal S inp)) = (rV S inp).take n := by
+  rw [List.map_take, rForms_eval hS]
+
+end Constant
+
+section S03
+variable (inp : Nat → R)
+
+omit two in
+theorem rowForms_drop (n : Nat) :
+    (rowForms.drop n).map (Form.eval (tableVal s03 inp)) = (rV s03 inp).drop n :=
+  rForms_drop s03_ok inp n
+
+omit two in
+theorem rowForms_take (n : Nat) :
+    (rowForms.take n).map (Form.eval (tableVal s03 inp)) = (rV s03 inp).take n :=
+  rForms_take s03_ok inp n
 
 /-- **The fixed gates**: the all-ones left sides of the copies and of the
 statement and zero gates, and the projected statement words on the right
 sides of the statement gates. -/
-theorem fixedForm_eval (lay : P3S03Program.Layout) : fixedForm.eval (tableVal inp) = fixedVal inp := by
+theorem fixedForm_eval (lay : P3S03Program.Layout) : fixedForm.eval (tableVal s03 inp) = fixedVal inp := by
+  have hg : (P3OrdinaryTape.inp gammaNode).eval (tableVal s03 inp) = inp s03.gammaNode :=
+    eval_gamma s03_ok inp
   have lay' : copies.length ≤ 512 := lay
   have hc : copyRow = 4096 := rfl
   have hp : publicRow = 4608 := rfl
   have e9 : (2 : Nat) ^ 9 = 512 := rfl
   have e6 : (2 : Nat) ^ 6 = 64 := rfl
-  have l9 : (rForms.take 9).length = 9 := by decide
-  have l6 : (rForms.take 6).length = 6 := by decide
+  have l9 : (rowForms.take 9).length = 9 := by decide
+  have l6 : (rowForms.take 6).length = 6 := by decide
   -- the copies
-  have hcp : mul ((rowSel copyRow 9).eval (tableVal inp))
-      ((below (rForms.take 9) copies.length).eval (tableVal inp)) =
-      total ((List.range copies.length).map fun i => tab (rV inp) (copyRow + i)) := by
-    rw [eval_rowSel, below_eval two _ _ _ (by rw [l9, e9]; exact lay'), rForms_drop, rForms_take,
+  have hcp : mul ((rowSel rowForms copyRow 9).eval (tableVal s03 inp))
+      ((below (rowForms.take 9) copies.length).eval (tableVal s03 inp)) =
+      total ((List.range copies.length).map fun i => tab (rV s03 inp) (copyRow + i)) := by
+    rw [eval_rowSel, below_eval two _ _ _ (by rw [l9, e9]; exact lay'), rowForms_drop, rowForms_take,
       ← total_map_mul_left]
     apply total_map_congr
     intro i hi
     have hi := List.mem_range.1 hi
-    rw [tab_split (rV inp) 9 (by rw [rV_length]; decide) (copyRow + i), e9, hc,
+    rw [tab_split (rV s03 inp) 9 (by rw [rV_length s03_ok]; decide) (copyRow + i), e9, hc,
       show (4096 + i) % 512 = i by omega, show (4096 + i) / 512 = 4096 / 512 by omega]
     exact mul_comm _ _
   -- the statement and zero gates
-  have hpub : ∀ i, i < 64 → tab (rV inp) (publicRow + i) =
-      mul (tab ((rV inp).drop 6) (publicRow / 2 ^ 6)) (tab ((rV inp).take 6) i) := by
+  have hpub : ∀ i, i < 64 → tab (rV s03 inp) (publicRow + i) =
+      mul (tab ((rV s03 inp).drop 6) (publicRow / 2 ^ 6)) (tab ((rV s03 inp).take 6) i) := by
     intro i hi
-    rw [tab_split (rV inp) 6 (by rw [rV_length]; decide) (publicRow + i), e6, hp,
+    rw [tab_split (rV s03 inp) 6 (by rw [rV_length s03_ok]; decide) (publicRow + i), e6, hp,
       show (4608 + i) % 64 = i by omega, show (4608 + i) / 64 = 4608 / 64 by omega]
     exact mul_comm _ _
-  have hfix : mul ((rowSel publicRow 6).eval (tableVal inp))
-      ((below (rForms.take 6) 45).eval (tableVal inp)) =
-      total ((List.range 45).map fun i => tab (rV inp) (publicRow + i)) := by
-    rw [eval_rowSel, below_eval two _ _ _ (by rw [l6]; decide), rForms_drop, rForms_take,
+  have hfix : mul ((rowSel rowForms publicRow 6).eval (tableVal s03 inp))
+      ((below (rowForms.take 6) 45).eval (tableVal s03 inp)) =
+      total ((List.range 45).map fun i => tab (rV s03 inp) (publicRow + i)) := by
+    rw [eval_rowSel, below_eval two _ _ _ (by rw [l6]; decide), rowForms_drop, rowForms_take,
       ← total_map_mul_left]
     apply total_map_congr
     intro i hi
     exact (hpub i (by have := List.mem_range.1 hi; omega)).symm
   -- the statement words
-  have hw : ∀ i, i < 64 → ((pubNodes.map P3OrdinaryTape.inp).getD i .zero).eval (tableVal inp) =
+  have hw : ∀ i, i < 64 → ((pubNodes.map P3OrdinaryTape.inp).getD i .zero).eval (tableVal s03 inp) =
       if i < 44 then inp (48 + i) else zero := by
     intro i hi
     by_cases h : i < 44
     · rw [ite_eq_left h, pubNodes, List.map_map, List.getD_eq_getElem?_getD, List.getElem?_map,
         List.getElem?_range h]
-      exact (tableVal_input inp (show i + 48 < 92 by omega)).trans (congrArg inp (Nat.add_comm i 48))
+      exact (tableVal_input s03_ok inp (show i + 48 < 92 by omega)).trans (congrArg inp (Nat.add_comm i 48))
     · rw [ite_eq_right h, pubNodes, List.map_map, List.getD_eq_getElem?_getD, List.getElem?_map,
         List.getElem?_eq_none (by rw [List.length_range]; omega)]
       rfl
-  have hfold : (foldForm (rForms.take 6) (pubNodes.map P3OrdinaryTape.inp)).eval (tableVal inp) =
-      total ((List.range 44).map fun i => mul (tab ((rV inp).take 6) i) (inp (48 + i))) := by
-    rw [foldForm_eval _ _ _ (by rw [l6]; decide), l6, rForms_take, e6,
+  have hfold : (foldForm (rowForms.take 6) (pubNodes.map P3OrdinaryTape.inp)).eval (tableVal s03 inp) =
+      total ((List.range 44).map fun i => mul (tab ((rV s03 inp).take 6) i) (inp (48 + i))) := by
+    rw [foldForm_eval _ _ _ (by rw [l6]; decide), l6, rowForms_take, e6,
       show (64 : Nat) = 44 + 20 from rfl, total_range_add]
     rw [total_map_zero (List.range 20) _ fun i hi => by
         have := List.mem_range.1 hi
@@ -386,53 +430,73 @@ theorem fixedForm_eval (lay : P3S03Program.Layout) : fixedForm.eval (tableVal in
     intro i hi
     have := List.mem_range.1 hi
     rw [hw i (by omega), ite_eq_left this]
-  have hstat : total ((List.range 44).map fun i => mul (tab (rV inp) (publicRow + i)) (inp (48 + i))) =
-      mul (tab ((rV inp).drop 6) (publicRow / 2 ^ 6))
-        (total ((List.range 44).map fun i => mul (tab ((rV inp).take 6) i) (inp (48 + i)))) := by
+  have hstat : total ((List.range 44).map fun i => mul (tab (rV s03 inp) (publicRow + i)) (inp (48 + i))) =
+      mul (tab ((rV s03 inp).drop 6) (publicRow / 2 ^ 6))
+        (total ((List.range 44).map fun i => mul (tab ((rV s03 inp).take 6) i) (inp (48 + i)))) := by
     rw [← total_map_mul_left]
     apply total_map_congr
     intro i hi
     rw [hpub i (by have := List.mem_range.1 hi; omega), mul_assoc]
   simp only [fixedForm, eval_add_form, eval_mul_form]
-  rw [hcp, hfix, hfold, eval_gamma, fixedVal, hstat, gPow_two, eval_rowSel, rForms_drop]
+  rw [hcp, hfix, hfold, hg, fixedVal, hstat, gPow_two, eval_rowSel, rowForms_drop]
   ac_rfl
 
-end Constant
+end S03
 
-/-- **The constant reading of the ordinary gates**: `constantForm` evaluates
-to the sum of `constVal` over every nonzero side constant plus the fixed
-gates `fixedVal`, times the two top row coordinates. -/
-theorem constantForm_eval (inp : Nat → R) (lay : P3S03Program.Layout) :
-    constantForm.eval (tableVal inp) = constantVal inp := by
+/-- **The constant reading of the ordinary gates**: `constantForm S`
+evaluates to the sum of `constVal` over every nonzero literal side constant
+plus the value of the shape's `fixed` form, times the top coordinates. -/
+theorem constantForm_eval {S : Shape} (hS : S.Ok) (hB : S.Bounded) (inp : Nat → R) :
+    (constantForm S).eval (tableVal S inp) = constantVal S inp (S.fixed.eval (tableVal S inp)) := by
   have hside : ∀ side : Nat,
-      (Form.sum ((constKeys.filter (·.1 = side)).map fun k =>
-        Form.mul (rowsForm ((constEntries.filter fun e => (e.1, e.2.1) = k).map (·.2.2)))
-          (constSel k.2))).eval (tableVal inp) =
-        sideSum constEntries (fun e => (e.1, e.2.1))
-          (fun e => mul (tab (rV inp) e.2.2) (wordVal inp e.2.1)) side := by
+      (Form.sum (((constKeys S).filter (·.1 = side)).map fun k =>
+        Form.mul (rowsForm ((S.constEntries.filter fun e => (e.1, e.2.1) = k).map (·.2.2)))
+          (constSel k.2))).eval (tableVal S inp) =
+        sideSum S.constEntries (fun e => (e.1, e.2.1))
+          (fun e => mul (tab (rV S inp) e.2.2) (wordVal S inp e.2.1)) side := by
     intro side
     rw [eval_sum, List.map_map, sideSum, constKeys]
     apply total_map_congr
     intro k _
-    rw [Function.comp_apply, eval_mul_form, rowsForm_eval two inp _ (fun i hi => by
+    rw [Function.comp_apply, eval_mul_form, rowsForm_eval two hS inp _ (fun i hi => by
         obtain ⟨e, he, rfl⟩ := List.mem_map.1 hi
-        have := (constEntries_bounds e (List.mem_filter.1 he).1).2
-        omega),
-      constSel_eval two inp, List.map_map, ← total_map_mul_right]
+        exact (hB.consts e (List.mem_filter.1 he).1).2),
+      constSel_eval two hS inp, List.map_map, ← total_map_mul_right]
     apply total_map_congr
     intro e he
     rw [← of_decide_eq_true (List.mem_filter.1 he).2]
     rfl
-  have hr := horner_regroup inp constEntries (fun e => (e.1, e.2.1))
-    (fun e => mul (tab (rV inp) e.2.2) (wordVal inp e.2.1))
-    (fun e he => (constEntries_bounds e he).1)
-  simp only [constantForm, top, horner, eval_add_form, eval_mul_form]
-  rw [hside 0, hside 1, hside 2, eval_gamma, eval_inp inp (n := 22) (by decide),
-    eval_inp inp (n := 23) (by decide), fixedForm_eval two inp lay, constantVal,
-    show total (constEntries.map (constVal inp)) = _ from hr]
+  have hr := horner_regroup (S := S) inp S.constEntries (fun e => (e.1, e.2.1))
+    (fun e => mul (tab (rV S inp) e.2.2) (wordVal S inp e.2.1))
+    (fun e he => (hB.consts e he).1)
+  rw [constantForm, eval_top hS]
+  simp only [horner, eval_add_form, eval_mul_form]
+  rw [hside 0, hside 1, hside 2, eval_gamma hS, constantVal,
+    show total (S.constEntries.map (constVal S inp)) = _ from hr]
+
+omit two in
+/-- The S03 sides are below three and its rows and words fit the tables, by
+`P3S03Program.Layout`. -/
+theorem s03_bounded (lay : P3S03Program.Layout) : s03.Bounded := by
+  have h14 : 2 ^ s03.rowBits = 16384 := by decide
+  have h16 : 2 ^ s03.wordBits = 65536 := by decide
+  refine ⟨fun e he => ?_, fun e he => ?_⟩
+  · rw [h14, h16]
+    exact entries_bounds lay e he
+  · rw [h14]
+    have hc : s03.constEntries = constEntries := by simp only [s03]
+    rw [hc] at he
+    have := constEntries_bounds e he
+    exact ⟨this.1, Nat.lt_trans this.2 (by decide)⟩
+
+/-- `constantForm_eval` for S03, its `fixed` form evaluated to `fixedVal`. -/
+theorem constantForm_s03 (inp : Nat → R) (lay : P3S03Program.Layout) :
+    (constantForm s03).eval (tableVal s03 inp) = constantVal s03 inp (fixedVal inp) := by
+  rw [constantForm_eval two s03_ok (s03_bounded lay) inp]
+  exact congrArg (constantVal s03 inp) (fixedForm_eval two inp lay)
 
 end Two
 
-#assert_std_axioms matrixForm_eval constantForm_eval
+#assert_std_axioms matrixForm_eval constantForm_eval constantForm_s03 s03_bounded
 
 end Dreggference.Evm.P3OrdinaryTape

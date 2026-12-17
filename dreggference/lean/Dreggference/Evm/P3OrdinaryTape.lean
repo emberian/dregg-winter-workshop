@@ -5,23 +5,26 @@ import Std.Data.HashMap
 import Std.Data.TreeMap
 
 /-!
-# The S03 ordinary wiring tape
+# The ordinary wiring tapes
 
-`P3NativeOrdinary.progLayout` returns two field elements for the S03 gates at
-word 49152 and above (the relocated glue rows, the copies and the statement
-gates of `P3S03Graph`): the constant and the matrix reading of the wiring
-sumcheck, at the transcript's gate point `u` (22 coordinates), table point
-`v` (23 coordinates, the share selector unused) and side challenge `gamma`.
-It reads those values from a tape of XOR and product instructions that a
-second contract stores. This file compiles that tape from `P3S03Graph`.
+`P3NativeOrdinary.progLayout` returns two field elements for the ordinary
+gates of a relation: the constant and the matrix reading of the wiring
+sumcheck, at the transcript's gate point `u`, table point `v` and side
+challenge `gamma`. It reads those values from a tape of XOR and product
+instructions that a second contract stores. This file compiles that tape
+from a `Shape`, the relation's ordinary gates as sparse lists with the
+places of the tape's inputs. `s03` is the S03 instance: the gates at word
+49152 and above of `P3S03Graph` (the relocated glue rows, the copies and the
+statement gates), `u` of 22 coordinates, `v` of 23 (the share selector
+unused). `P3ExitTape` gives the ExitP instance.
 
 The two values are written once, as polynomial expressions (`Form`) over
 the inputs and over nine equality tables of input coordinates:
 
-* `constantForm` and `matrixForm` are sums over the graph's own rows.
-  `entries` lists every (side, shift, row, word) a gate side reads and
-  `constEntries` every nonzero side constant. A shift's 64 by 64 bit map is
-  `opMap`, taken from `P3S03Program.opBit`.
+* `constantForm` and `matrixForm` are sums over the relation's own rows.
+  `Shape.entries` lists every (side, shift, row, word) a gate side reads and
+  `Shape.constEntries` every nonzero literal side constant. A shift's 64 by
+  64 bit map is `opMap`, taken from `P3S03Program.opBit`.
 * Where a cheaper expression of the same polynomial is known, `checked`
   uses it only after expanding both to the same normal form (`Form.norm`);
   otherwise it keeps the plain sum. `factor`, `rankPairs`, `reduceAxis` and
@@ -36,7 +39,7 @@ weights of `u[0:6]` into two runs of registers and regroups the rest into
 alternating runs of XORs and products; `simulate` replays the result against
 the `Dag` and `program` keeps it only if every register matches.
 
-`tape` and `plan` are what `P3LocalLink` deploys.
+`tape s03` and `plan s03` are what `P3LocalLink` deploys.
 -/
 namespace Dreggference.Evm.P3OrdinaryTape
 set_option autoImplicit false
@@ -221,25 +224,46 @@ def linearForms (values : Array Form) (requests : List (List Nat)) : List Form :
     vals := vals.push (.add vals[a]! vals[b]!)
   return forms.toList.map fun f => Form.sum (f.map (vals[·]!))
 
-/-! ## The tables -/
+/-! ## The shape of a relation's ordinary gates -/
 
-def inputCount := 92
+/-- What the compiler reads from a relation. Registers below `inputCount`
+are the tape's inputs; registers 0 and 1 hold zero and one. `uNodes` and
+`vNodes` hold the coordinates of `u` and `v`, the six bit coordinates
+first. After its bit coordinates `u` has `rowBits` row coordinates and then
+the top coordinates, all one exactly on the ordinary gates; after its bit
+coordinates `v` has `wordBits` word coordinates. `entries` lists every
+(side, shift, row, word) a gate side reads, rows counted from the first
+ordinary gate, `constEntries` every nonzero literal side constant (side,
+constant, row), and `fixed` is the rest of the constant reading, below the
+top coordinates, as a form over the inputs and tables. -/
+structure Shape where
+  inputCount : Nat
+  uNodes : List Nat
+  vNodes : List Nat
+  gammaNode : Nat
+  rowBits : Nat
+  wordBits : Nat
+  entries : List (Nat × SlabShiftOp × Nat × Nat)
+  constEntries : List (Nat × BitVec 64 × Nat)
+  fixed : Form
 
-/-- Input nodes: zero, one, `u`, `v`, `gamma` and the 44 statement words
-projected onto the bit weights of `u`. -/
-def uNodes : List Nat := (List.range 22).map (· + 2)
-def vNodes : List Nat := (List.range 23).map (· + 24)
-def gammaNode := 47
-def pubNodes : List Nat := (List.range 44).map (· + 48)
-/-- Row coordinates below the two top ones, and word coordinates. -/
-def rNodes : List Nat := (uNodes.drop 6).take 14
-def sNodes : List Nat := (vNodes.drop 6).take 16
+namespace Shape
+variable (S : Shape)
 
-/-- Table `t + 1` is the equality table of these input coordinates. -/
+/-- Row coordinates, top coordinates and word coordinates. -/
+def rNodes : List Nat := (S.uNodes.drop 6).take S.rowBits
+def topNodes : List Nat := S.uNodes.drop (6 + S.rowBits)
+def sNodes : List Nat := (S.vNodes.drop 6).take S.wordBits
+
+/-- Table `t + 1` is the equality table of these input coordinates: the bit
+weights of `u[0:6]`, the high halves of both bit points, and the row and word
+coordinates in five groups (`mono`), with the low seven row coordinates. -/
 def tablePoints : List (List Nat) :=
-  [uNodes.take 6, (uNodes.take 6).drop 3, (vNodes.take 6).drop 3,
-    sNodes.take 3 ++ rNodes.take 3, (sNodes.drop 3).take 2 ++ (rNodes.drop 3).take 4,
-    rNodes.drop 7, (sNodes.drop 5).take 5, sNodes.drop 10, rNodes.take 7]
+  [S.uNodes.take 6, (S.uNodes.take 6).drop 3, (S.vNodes.take 6).drop 3,
+    S.sNodes.take 3 ++ S.rNodes.take 3, (S.sNodes.drop 3).take 2 ++ (S.rNodes.drop 3).take 4,
+    S.rNodes.drop 7, (S.sNodes.drop 5).take 5, S.sNodes.drop 10, S.rNodes.take 7]
+
+end Shape
 
 def tU := 1
 def tUhi := 2
@@ -260,17 +284,21 @@ def tab {R : Type} [Dsig.Piop.CommRingOps R] : List R → Nat → R
 /-- What entry `i` of table `t` holds when the inputs take the values
 `inp`: an input, or an equality weight of the table's point, and zero
 outside them. `Form.eval (tableVal inp)` is the value of a form. -/
-def tableVal {R : Type} [Dsig.Piop.CommRingOps R] (inp : Nat → R) (t i : Nat) : R :=
-  if t = 0 then (if i < inputCount then inp i else Dsig.Piop.CommRingOps.zero)
-  else match tablePoints[t - 1]? with
+def tableVal {R : Type} [Dsig.Piop.CommRingOps R] (S : Shape) (inp : Nat → R) (t i : Nat) : R :=
+  if t = 0 then (if i < S.inputCount then inp i else Dsig.Piop.CommRingOps.zero)
+  else match S.tablePoints[t - 1]? with
     | some pt => if i < 2 ^ pt.length then tab (pt.map inp) i else Dsig.Piop.CommRingOps.zero
     | none => Dsig.Piop.CommRingOps.zero
 
 def inp (n : Nat) : Form := .atom 0 n
-def gamma : Form := inp gammaNode
-def uLo : List Form := (uNodes.take 6).map inp
-def vLo : List Form := (vNodes.take 6).map inp
-def rForms : List Form := rNodes.map inp
+
+section Forms
+variable (S : Shape)
+
+def gamma : Form := inp S.gammaNode
+def uLo : List Form := (S.uNodes.take 6).map inp
+def vLo : List Form := (S.vNodes.take 6).map inp
+def rForms : List Form := S.rNodes.map inp
 
 /-! ## Selectors -/
 
@@ -326,38 +354,18 @@ the equality tables of `u[0:6]` and `v[0:6]`. -/
 def selector (op : SlabShiftOp) : Form :=
   let p := opMap op
   let q := (p.filter fun (b, s) => b % 8 = 0 ∧ s % 8 = 0).map fun (b, s) => (b / 8, s / 8)
-  if p = (List.range 64).map (fun b => (b, b)) then agree uLo vLo
-  else if p = (List.range 63).map (fun b => (b + 1, b)) then decrement uLo vLo
+  if p = (List.range 64).map (fun b => (b, b)) then agree (uLo S) (vLo S)
+  else if p = (List.range 63).map (fun b => (b + 1, b)) then decrement (uLo S) (vLo S)
   else if p = (List.range 64).map (fun b => (b, (p.headD (0, 0)).2)) then
-    point vLo (p.headD (0, 0)).2
+    point (vLo S) (p.headD (0, 0)).2
   else if p = byteMap q then
-    .mul (agree (uLo.take 3) (vLo.take 3))
+    .mul (agree ((uLo S).take 3) ((vLo S).take 3))
       (Form.sum (q.map fun (x, y) => .mul (.atom tUhi x) (.atom tVhi y)))
-  else Form.sum (p.map fun (b, s) => .mul (.atom tU b) (point vLo s))
+  else Form.sum (p.map fun (b, s) => .mul (.atom tU b) (point (vLo S) s))
 
 /-! ## The ordinary gates as sparse matrices -/
 
-def copyRow := copyAt - start
-def publicRow := publicAt - start
-
 def sides (r : SlabAndRow) : List SlabLin := [r.a, r.b, r.c]
-
-/-- Every (side, shift, row, word) an ordinary gate side reads, rows counted
-from `start`: the relocated rows, the two words of each copy and the
-statement and zero words. -/
-def entries : List (Nat × SlabShiftOp × Nat × Nat) :=
-  (words.zipIdx.flatMap fun (row, i) =>
-    (sides row).zipIdx.flatMap fun (l, side) => l.terms.map fun (w, op) => (side, op, i, w)) ++
-  (copies.zipIdx.flatMap fun ((dst, src), i) =>
-    [(1, SlabShiftOp.id, copyRow + i, dst), (2, SlabShiftOp.id, copyRow + i, src)]) ++
-  (List.range 45).map fun i =>
-    (1, SlabShiftOp.id, publicRow + i, start + if i < 44 then i else zeroWord)
-
-/-- Every nonzero side constant of a relocated row: side, constant and row. -/
-def constEntries : List (Nat × BitVec 64 × Nat) :=
-  words.zipIdx.flatMap fun (row, i) =>
-    (sides row).zipIdx.filterMap fun (l, side) =>
-      if l.constWord = 0#64 then none else some (side, l.constWord, i)
 
 /-- One entry of the matrix: the equality weights of its row and word, each
 split across the tables that hold its bits. -/
@@ -391,7 +399,7 @@ def factor (matrix : List ((Nat × Nat × Nat) × List (Nat × Nat))) :
 sums of low entries and of upper factors. -/
 def proposal : List ((Nat × Nat × Nat) × Form) :=
   let matrix : Std.TreeMap (Nat × Nat × Nat) (Array (Nat × Nat)) (cmpPair cmpNat cmpNat2) :=
-    entries.foldl (fun m (side, op, i, w) =>
+    S.entries.foldl (fun m (side, op, i, w) =>
       let key := (side, shiftKey op)
       m.insert key ((m.getD key #[]).push (i, w))) {}
   let (pairs, rank) := factor (matrix.toList.map fun (k, v) => (k, v.toList))
@@ -409,11 +417,11 @@ def proposal : List ((Nat × Nat × Nat) × Form) :=
     else groups ++ [(r.1, p)]) []
 
 /-- The distinct (side, shift) pairs of the matrix. -/
-def keys : List (Nat × SlabShiftOp) := (entries.map fun e => (e.1, e.2.1)).eraseDups
+def keys : List (Nat × SlabShiftOp) := (S.entries.map fun e => (e.1, e.2.1)).eraseDups
 
 /-- The matrix of one key as the plain sum `Σ R[row] S[word]` over its entries. -/
 def keyNaive (key : Nat × SlabShiftOp) : Form :=
-  Form.sum ((entries.filter fun e => (e.1, e.2.1) = key).map fun e => mono e.2.2.1 e.2.2.2)
+  Form.sum ((S.entries.filter fun e => (e.1, e.2.1) = key).map fun e => mono e.2.2.1 e.2.2.2)
 
 /-- The matrix of one key, written as the expression `props` proposes for the
 key when `Form.checked` accepts it. The proposals and the plain sum stay
@@ -421,20 +429,22 @@ behind their own names so that a proof about the value never has to reduce
 `proposal` or `entries`. -/
 def keyFormOf (props : List ((Nat × Nat × Nat) × Form)) (key : Nat × SlabShiftOp) : Form :=
   match props.find? (·.1 == (key.1, shiftKey key.2)) with
-  | some p => Form.checked p.2 (keyNaive key)
-  | none => keyNaive key
+  | some p => Form.checked p.2 (keyNaive S key)
+  | none => keyNaive S key
 
-def keyForm (key : Nat × SlabShiftOp) : Form := keyFormOf proposal key
+def keyForm (key : Nat × SlabShiftOp) : Form := keyFormOf S (proposal S) key
 
-def horner (f : Nat → Form) : Form := .add (f 0) (.mul gamma (.add (f 1) (.mul gamma (f 2))))
+def horner (f : Nat → Form) : Form := .add (f 0) (.mul (gamma S) (.add (f 1) (.mul (gamma S) (f 2))))
 
-def top (f : Form) : Form := .mul (.mul f (inp 22)) (inp 23)
+/-- `f` times every top coordinate. -/
+def top (f : Form) : Form := S.topNodes.foldl (fun f n => .mul f (inp n)) f
 
 /-- The matrix reading: the entries of all three sides, weighted by their
-shift selectors and powers of `gamma`, at rows whose two top bits are set. -/
+shift selectors and powers of `gamma`, at rows whose top bits are set. -/
 def matrixForm : Form :=
-  top (horner fun side =>
-    Form.sum ((keys.filter (·.1 = side)).map fun k => .mul (selector k.2) (keyForm k)))
+  let props := proposal S
+  top S (horner S fun side =>
+    Form.sum (((keys S).filter (·.1 = side)).map fun k => .mul (selector S k.2) (keyFormOf S props k)))
 
 /-- The rows that carry one side constant: `Σ R[row]`. -/
 def rowsForm (rows : List Nat) : Form :=
@@ -448,33 +458,89 @@ def constSel (c : BitVec 64) : Form :=
   if c = BitVec.allOnes 64 then .one
   else Form.sum (((List.range 64).filter (c.getLsbD ·)).map (.atom tU ·))
 
-def constKeys : List (Nat × BitVec 64) := (constEntries.map fun e => (e.1, e.2.1)).eraseDups
+def constKeys : List (Nat × BitVec 64) := (S.constEntries.map fun e => (e.1, e.2.1)).eraseDups
 
-/-- The literals of the row coordinates from `n` up at row `pos`. -/
-def rowSel (pos n : Nat) : Form :=
-  Form.prod ((rForms.zipIdx.drop n).map fun (y, j) => lit y (pos.testBit j))
+/-- The constant reading. -/
+def constantForm : Form :=
+  top S (.add (horner S fun side =>
+    Form.sum (((constKeys S).filter (·.1 = side)).map fun k =>
+      .mul (rowsForm ((S.constEntries.filter fun e => (e.1, e.2.1) = k).map (·.2.2))) (constSel k.2)))
+    S.fixed)
+
+end Forms
+
+/-- The literals of the row coordinates `rs` from `n` up at row `pos`. -/
+def rowSel (rs : List Form) (pos n : Nat) : Form :=
+  Form.prod ((rs.zipIdx.drop n).map fun (y, j) => lit y (pos.testBit j))
+
+/-! ## The S03 instance -/
+
+def inputCount := 92
+
+/-- Input nodes: zero, one, `u`, `v`, `gamma` and the 44 statement words
+projected onto the bit weights of `u`. -/
+def uNodes : List Nat := (List.range 22).map (· + 2)
+def vNodes : List Nat := (List.range 23).map (· + 24)
+def gammaNode := 47
+def pubNodes : List Nat := (List.range 44).map (· + 48)
+/-- The 14 row coordinates `u[6:20]` below the two top ones. -/
+def rowForms : List Form := ((uNodes.drop 6).take 14).map inp
+
+def copyRow := copyAt - start
+def publicRow := publicAt - start
+
+/-- Every (side, shift, row, word) an ordinary gate side reads, rows counted
+from `start`: the relocated rows, the two words of each copy and the
+statement and zero words. -/
+def entries : List (Nat × SlabShiftOp × Nat × Nat) :=
+  (words.zipIdx.flatMap fun (row, i) =>
+    (sides row).zipIdx.flatMap fun (l, side) => l.terms.map fun (w, op) => (side, op, i, w)) ++
+  (copies.zipIdx.flatMap fun ((dst, src), i) =>
+    [(1, SlabShiftOp.id, copyRow + i, dst), (2, SlabShiftOp.id, copyRow + i, src)]) ++
+  (List.range 45).map fun i =>
+    (1, SlabShiftOp.id, publicRow + i, start + if i < 44 then i else zeroWord)
+
+/-- Every nonzero side constant of a relocated row: side, constant and row. -/
+def constEntries : List (Nat × BitVec 64 × Nat) :=
+  words.zipIdx.flatMap fun (row, i) =>
+    (sides row).zipIdx.filterMap fun (l, side) =>
+      if l.constWord = 0#64 then none else some (side, l.constWord, i)
 
 /-- The all-ones left sides of the copies and of the 45 statement and zero
 gates, and the statement words on their right sides. -/
 def fixedForm : Form :=
-  .add (.add (.mul (rowSel copyRow 9) (below (rForms.take 9) copies.length))
-      (.mul (rowSel publicRow 6) (below (rForms.take 6) 45)))
-    (.mul (.mul (.mul (rowSel publicRow 6) gamma) gamma) (foldForm (rForms.take 6) (pubNodes.map inp)))
+  .add (.add (.mul (rowSel rowForms copyRow 9) (below (rowForms.take 9) copies.length))
+      (.mul (rowSel rowForms publicRow 6) (below (rowForms.take 6) 45)))
+    (.mul (.mul (.mul (rowSel rowForms publicRow 6) (inp gammaNode)) (inp gammaNode))
+      (foldForm (rowForms.take 6) (pubNodes.map inp)))
 
-/-- The constant reading. -/
-def constantForm : Form :=
-  top (.add (horner fun side =>
-    Form.sum ((constKeys.filter (·.1 = side)).map fun k =>
-      .mul (rowsForm ((constEntries.filter fun e => (e.1, e.2.1) = k).map (·.2.2))) (constSel k.2)))
-    fixedForm)
+/-- The S03 ordinary gates: `u` at inputs 2 to 23 (14 row coordinates, then
+the two top ones), `v` at 24 to 46 (16 word coordinates, then the share
+selector), `gamma` at 47 and the statement words at 48 to 91. -/
+def s03 : Shape where
+  inputCount := inputCount
+  uNodes := uNodes
+  vNodes := vNodes
+  gammaNode := gammaNode
+  rowBits := 14
+  wordBits := 16
+  entries := entries
+  constEntries := constEntries
+  fixed := fixedForm
 
-/-! ## Shared straight-line programs -/
+/-! ## Shared straight-line programs
+
+Nodes below the input count `n0` are the inputs; operation `k` of a `Dag`
+is node `n0 + k`. -/
 
 structure Dag where
   ops : Array (Bool × Nat × Nat) := #[]
   memo : Std.HashMap (Bool × Nat × Nat) Nat := {}
 
 abbrev B := StateM Dag
+
+section Build
+variable (n0 : Nat)
 
 /-- Operation `k` (product when true) of nodes `a` and `b`, shared. -/
 def node (k : Bool) (a b : Nat) : B Nat := do
@@ -483,52 +549,54 @@ def node (k : Bool) (a b : Nat) : B Nat := do
   match s.memo[key]? with
   | some n => pure n
   | none =>
-    let n := inputCount + s.ops.size
+    let n := n0 + s.ops.size
     set ({ ops := s.ops.push key, memo := s.memo.insert key n } : Dag)
     pure n
 
 def xorNode (a b : Nat) : B Nat :=
-  if a = 0 then pure b else if b = 0 then pure a else if a = b then pure 0 else node false a b
+  if a = 0 then pure b else if b = 0 then pure a else if a = b then pure 0 else node n0 false a b
 
 def mulNode (a b : Nat) : B Nat :=
-  if a = 0 ∨ b = 0 then pure 0 else if a = 1 then pure b else if b = 1 then pure a else node true a b
+  if a = 0 ∨ b = 0 then pure 0 else if a = 1 then pure b else if b = 1 then pure a else node n0 true a b
 
 /-- One more coordinate of an equality table: every weight times `1 + x`,
 then every weight times `x`. -/
 def eqStep (v : List Nat) (x : Nat) : B (List Nat) := do
-  let hi ← v.mapM (mulNode · x)
-  let lo ← (v.zip hi).mapM fun p => xorNode p.1 p.2
+  let hi ← v.mapM (mulNode n0 · x)
+  let lo ← (v.zip hi).mapM fun p => xorNode n0 p.1 p.2
   pure (lo ++ hi)
 
 /-- The equality weights of a point, coordinate zero lowest. -/
 def eqT (point : List Nat) : B (Array Nat) := do
-  pure (← point.foldlM eqStep [1]).toArray
+  pure (← point.foldlM (eqStep n0) [1]).toArray
 
 /-- Write a form, reading entry `i` of table `t` from node `ρ t i`. -/
 def Form.run (ρ : Nat → Nat → Nat) : Form → B Nat
   | .zero => pure 0
   | .one => pure 1
   | .atom t i => pure (ρ t i)
-  | .add a b => do xorNode (← a.run ρ) (← b.run ρ)
-  | .mul a b => do mulNode (← a.run ρ) (← b.run ρ)
+  | .add a b => do xorNode n0 (← a.run ρ) (← b.run ρ)
+  | .mul a b => do mulNode n0 (← a.run ρ) (← b.run ρ)
 
 /-- The node of entry `i` of table `t`: an input, or an entry of a built
 table, and the zero node outside them. -/
 def lookup (tables : List (Array Nat)) (t i : Nat) : Nat :=
-  if t = 0 then (if i < inputCount then i else 0)
+  if t = 0 then (if i < n0 then i else 0)
   else ((tables[t - 1]?).bind (·[i]?)).getD 0
 
+end Build
+
 /-- The 64 bit weights of `u[0:6]`, the constant and the matrix. -/
-def compile : B (Array Nat × Nat × Nat) := do
-  let tables ← tablePoints.mapM eqT
-  let c ← constantForm.run (lookup tables)
-  let m ← matrixForm.run (lookup tables)
+def compile (S : Shape) : B (Array Nat × Nat × Nat) := do
+  let tables ← S.tablePoints.mapM (eqT S.inputCount)
+  let c ← (constantForm S).run S.inputCount (lookup S.inputCount tables)
+  let m ← (matrixForm S).run S.inputCount (lookup S.inputCount tables)
   pure (tables.headD #[], c, m)
 
 /-! ## The instruction streams -/
 
-/-- Operation `k` writes register `inputCount + k`. The first `cut`
-operations are the prefix; registers `bits0 ..< bits0 + 32` and
+/-- Operation `k` writes register `n0 + k` for the input count `n0`. The
+first `cut` operations are the prefix; registers `bits0 ..< bits0 + 32` and
 `bits1 ..< bits1 + 32` hold the bit weights. -/
 structure Program where
   ops : Array (Bool × Nat × Nat)
@@ -541,25 +609,29 @@ structure Program where
 def opVal {R : Type} [Dsig.Piop.CommRingOps R] (k : Bool) (x y : R) : R :=
   if k then Dsig.Piop.CommRingOps.mul x y else Dsig.Piop.CommRingOps.add x y
 
-/-- The value of register `n` of a list of operations when the inputs take
-the values `inp`: input `n` below `inputCount`, and otherwise operation
-`n - inputCount` applied to the values of its operands. This is the meaning
-of a `Dag` and of a `Program`. -/
-def den {R : Type} [Dsig.Piop.CommRingOps R] (ops : Array (Bool × Nat × Nat)) (inp : Nat → R)
-    (n : Nat) : R :=
-  if n < inputCount then inp n
-  else match ops[n - inputCount]? with
+/-- The value of register `n` of a list of operations when the `n0` inputs
+take the values `inp`: input `n` below `n0`, and otherwise operation
+`n - n0` applied to the values of its operands. This is the meaning of a
+`Dag` and of a `Program`. -/
+def den {R : Type} [Dsig.Piop.CommRingOps R] (n0 : Nat) (ops : Array (Bool × Nat × Nat))
+    (inp : Nat → R) (n : Nat) : R :=
+  if n < n0 then inp n
+  else match ops[n - n0]? with
     | some (k, a, b) =>
-      if a < n ∧ b < n then opVal k (den ops inp a) (den ops inp b) else Dsig.Piop.CommRingOps.zero
+      if a < n ∧ b < n then opVal k (den n0 ops inp a) (den n0 ops inp b)
+      else Dsig.Piop.CommRingOps.zero
     | none => Dsig.Piop.CommRingOps.zero
 termination_by n
 
+section Schedule
+variable (n0 : Nat)
+
 /-- The registers the results need, as flags over the nodes. -/
 def reach (dag : Dag) (roots : Array Nat) : Array Bool := Id.run do
-  let mut needed : Array Bool := Array.replicate (inputCount + dag.ops.size) false
+  let mut needed : Array Bool := Array.replicate (n0 + dag.ops.size) false
   for i in roots do needed := needed.set! i true
   for k in (List.range dag.ops.size).reverse do
-    if needed[inputCount + k]! then
+    if needed[n0 + k]! then
       let (_, a, b) := dag.ops[k]!
       needed := (needed.set! a true).set! b true
   return needed
@@ -569,34 +641,36 @@ bit weights into fresh registers. Put every other needed operation at the
 first level of its kind (XOR even, product odd) at or after both operands,
 in program order within a level. -/
 def schedule (dag : Dag) (bits : Array Nat) (c m : Nat) : Program := Id.run do
-  let early := reach dag bits
-  let needed := reach dag (bits ++ #[c, m])
-  let mut rename := Array.range (inputCount + dag.ops.size)
+  let early := reach n0 dag bits
+  let needed := reach n0 dag (bits ++ #[c, m])
+  let mut rename := Array.range (n0 + dag.ops.size)
   let mut ops : Array (Bool × Nat × Nat) := #[]
   for k in [0:dag.ops.size] do
-    if early[inputCount + k]! then
+    if early[n0 + k]! then
       let (op, a, b) := dag.ops[k]!
-      rename := rename.set! (inputCount + k) (inputCount + ops.size)
+      rename := rename.set! (n0 + k) (n0 + ops.size)
       ops := ops.push (op, rename[a]!, rename[b]!)
-  let bits0 := inputCount + ops.size
+  let bits0 := n0 + ops.size
   for b in bits do ops := ops.push (false, rename[b]!, 0)
   let cut := ops.size
-  let mut depth : Array Nat := Array.replicate (inputCount + dag.ops.size) 0
+  let mut depth : Array Nat := Array.replicate (n0 + dag.ops.size) 0
   let mut levels : Array (Array Nat) := #[]
   for k in [0:dag.ops.size] do
-    if needed[inputCount + k]! ∧ !early[inputCount + k]! then
+    if needed[n0 + k]! ∧ !early[n0 + k]! then
       let (op, a, b) := dag.ops[k]!
       let mut d := max depth[a]! depth[b]!
       if d % 2 ≠ (if op then 1 else 0) then d := d + 1
-      depth := depth.set! (inputCount + k) d
+      depth := depth.set! (n0 + k) d
       while levels.size ≤ d do levels := levels.push #[]
       levels := levels.modify d (·.push k)
   for level in levels do
     for k in level do
       let (op, a, b) := dag.ops[k]!
-      rename := rename.set! (inputCount + k) (inputCount + ops.size)
+      rename := rename.set! (n0 + k) (n0 + ops.size)
       ops := ops.push (op, rename[a]!, rename[b]!)
   return { ops, cut, bits0, bits1 := bits0 + 32, constant := rename[c]!, matrix := rename[m]! }
+
+end Schedule
 
 /-- The key `node` records: its operands in increasing order. -/
 def key (k : Bool) (a b : Nat) : Bool × Nat × Nat := if a ≤ b then (k, a, b) else (k, b, a)
@@ -615,9 +689,12 @@ def simulate (dag : Dag) : List (Bool × Nat × Nat) → Array Nat → Option (A
         | none => none
     | _, _ => none
 
+section Schedule
+variable (n0 : Nat)
+
 /-- A program holds the results of `dag` where it says it does. -/
 def agrees (dag : Dag) (bits : Array Nat) (c m : Nat) (p : Program) : Bool :=
-  match simulate dag p.ops.toList (Array.range inputCount) with
+  match simulate dag p.ops.toList (Array.range n0) with
   | some σ =>
     σ[p.constant]? == some c && σ[p.matrix]? == some m &&
     (List.range 32).all (fun j => σ[p.bits0 + j]? == bits[j]? && σ[p.bits1 + j]? == bits[32 + j]?) &&
@@ -628,8 +705,8 @@ def agrees (dag : Dag) (bits : Array Nat) (c m : Nat) (p : Program) : Bool :=
 def plain (dag : Dag) (bits : Array Nat) (c m : Nat) : Program :=
   { ops := dag.ops ++ bits.map fun b => (false, b, 0)
     cut := dag.ops.size + bits.size
-    bits0 := inputCount + dag.ops.size
-    bits1 := inputCount + dag.ops.size + 32
+    bits0 := n0 + dag.ops.size
+    bits1 := n0 + dag.ops.size + 32
     constant := c
     matrix := m }
 
@@ -637,13 +714,15 @@ def plain (dag : Dag) (bits : Array Nat) (c m : Nat) : Program :=
 them, and the unscheduled one otherwise. -/
 def programOf : (Array Nat × Nat × Nat) × Dag → Program
   | ((bits, c, m), dag) =>
-    let p := schedule dag bits c m
-    if agrees dag bits c m p then p else plain dag bits c m
+    let p := schedule n0 dag bits c m
+    if agrees n0 dag bits c m p then p else plain n0 dag bits c m
+
+end Schedule
 
 /-- The program of the compiled forms. Written through `programOf` so that a
-proof about `program` unfolds it to `programOf (compile.run {})` and never
-reduces the compiler's run. -/
-def program : Program := programOf (compile.run {})
+proof about `program` unfolds it to `programOf _ ((compile S).run {})` and
+never reduces the compiler's run. -/
+def program (S : Shape) : Program := programOf S.inputCount ((compile S).run {})
 
 def pushU16BE (buf : ByteArray) (v : Nat) : ByteArray :=
   (buf.push (UInt8.ofNat (v / 256 % 256))).push (UInt8.ofNat (v % 256))
@@ -670,24 +749,21 @@ def encode (p : Program) : ByteArray :=
     pushU16BE (pushU16BE buf ((if op then 32768 else 0) + a)) b) ByteArray.empty
   runs (p.ops.extract p.cut p.ops.size).toList false ByteArray.empty pre
 
-def tape : ByteArray := encode program
+section Emit
 
 /-- The interpreter's memory: the prefix stays below the nibble tables at
 register 379, every register below the tape at 5,883, and each run length in
 16 bits. -/
-def fits : Bool :=
-  let p := program
-  inputCount + p.cut ≤ 379 && inputCount + p.ops.size ≤ 5883 && p.cut ≤ p.ops.size &&
-    p.ops.size ≤ 16383
+def fitsOf (n0 : Nat) (p : Program) : Bool :=
+  n0 + p.cut ≤ 379 && n0 + p.ops.size ≤ 5883 && p.cut ≤ p.ops.size && p.ops.size ≤ 16383
 
-def plan : P3NativeOrdinary.Plan :=
-  let p := program
+def planOf (n0 : Nat) (p : Program) : P3NativeOrdinary.Plan :=
   let tape := encode p
   { size := tape.size
     digest := (Dreggference.Evm.keccak256Word tape.data.toList).toNat
-    n := inputCount
+    n := n0
     first := 4 * p.cut
-    slots := inputCount + p.ops.size
+    slots := n0 + p.ops.size
     bits0 := p.bits0
     bits1 := p.bits1
     constantAt := p.constant
@@ -697,33 +773,49 @@ def hex (b : ByteArray) : String :=
   let d := "0123456789abcdef".toList
   String.ofList (b.data.toList.flatMap fun x => [d[x.toNat / 16]!, d[x.toNat % 16]!])
 
-/-- The tape and the fields a reader needs to run it, in the shape of the
-`ordinaryTape` and `ordinaryFields` entries of `ExitP.json`: input count,
-prefix bytes, registers, the two bit-weight blocks, constant and matrix. -/
-def json : String :=
-  let p := plan
+variable (S : Shape)
+
+def tape : ByteArray := encode (program S)
+def fits : Bool := fitsOf S.inputCount (program S)
+def plan : P3NativeOrdinary.Plan := planOf S.inputCount (program S)
+
+/-- The `ordinaryTape` and `ordinaryFields` entries a reader needs to run the
+tape: input count, prefix bytes, registers, the two bit-weight blocks,
+constant and matrix. -/
+def entriesJson : String :=
+  let prog := program S
+  let p := planOf S.inputCount prog
   let fields := [p.n, p.first, p.slots, p.bits0, p.bits1, p.constantAt, p.matrixAt]
-  "{\"ordinaryTape\":\"" ++ hex tape ++ "\",\"ordinaryFields\":[" ++
-    ",".intercalate (fields.map toString) ++ "]}\n"
+  "\"ordinaryTape\":\"" ++ hex (encode prog) ++ "\",\"ordinaryFields\":[" ++
+    ",".intercalate (fields.map toString) ++ "]"
+
+/-- The tape as the JSON object `dreggference-p3` reads. -/
+def json : String := "{" ++ entriesJson S ++ "}\n"
 
 /-- Every cheaper expression was accepted: each key has a proposal with the
 normal form of its plain sum, the scheduled program replays to the compiled
 results, and the tape fits the interpreter's memory. -/
 def tight : Bool :=
-  let ((bits, c, m), dag) := compile.run {}
-  fits && agrees dag bits c m (schedule dag bits c m) &&
-  keys.all fun key => (proposal.find? (·.1 == (key.1, shiftKey key.2))).any fun p =>
-    p.2.norm = (keyNaive key).norm
+  let r := (compile S).run {}
+  let ((bits, c, m), dag) := r
+  let props := proposal S
+  fitsOf S.inputCount (programOf S.inputCount r) &&
+  agrees S.inputCount dag bits c m (schedule S.inputCount dag bits c m) &&
+  (keys S).all fun key => (props.find? (·.1 == (key.1, shiftKey key.2))).any fun p =>
+    p.2.norm = (keyNaive S key).norm
+
+end Emit
 
 open Lean Elab Command in
-/-- Compare `json` with the file `dreggference-p3` reads, and require
-`tight`. -/
-elab "#assert_pinned_tape " path:str : command => do
+/-- Compare `json` of a shape with the file `dreggference-p3` reads, and
+require `tight`. -/
+elab "#assert_pinned_tape " shape:ident path:str : command => do
   let dir := (System.FilePath.mk (← getFileName)).parent.getD "."
   let pinned ← IO.FS.readFile (dir / path.getString)
+  let s ← liftCoreM <| realizeGlobalConstNoOverload shape
   let (got, ok) ← liftTermElabM <| unsafe do
-    let got ← Meta.evalExpr String (mkConst ``String) (mkConst ``json)
-    let ok ← Meta.evalExpr Bool (mkConst ``Bool) (mkConst ``tight)
+    let got ← Meta.evalExpr String (mkConst ``String) (mkApp (mkConst ``json) (mkConst s))
+    let ok ← Meta.evalExpr Bool (mkConst ``Bool) (mkApp (mkConst ``tight) (mkConst s))
     pure (got, ok)
   unless ok do
     throwError "the ordinary tape fell back to an unoptimized expression or does not fit"

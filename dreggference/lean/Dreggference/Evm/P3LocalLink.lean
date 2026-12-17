@@ -18,7 +18,7 @@ bootstrap at the next nonce deploys the vault at its own nonce 1. Its
 initialization arguments come from the deployment planner, so emit the bare
 vault program here. `linkAtomic chain deployer first` is the atomic schedule
 for any chain, deployer and first nonce. The ordinary wiring book and its plan are
-`P3OrdinaryTape.tape` and `P3OrdinaryTape.plan`, compiled from the S03 graph.
+`P3OrdinaryTape.tape s03` and `P3OrdinaryTape.plan s03`, compiled from the S03 graph.
 -/
 namespace Dreggference.Evm.P3LocalLink
 set_option autoImplicit false
@@ -35,7 +35,7 @@ def linkAt (deployer first : Nat) (router : NativePayment.Links → EvmProg) :
     Except String (List (String × EvmProg)) := do
   if first + 21 ≥ 128 then throw "the schedule needs nonces below 128"
   let addr := fun i => create deployer (first + i)
-  let tape := P3OrdinaryTape.tape
+  let tape := P3OrdinaryTape.tape P3OrdinaryTape.s03
   let mut words := #[]
   for i in [0:(tape.size+31)/32] do
     let chunk := tape.extract (32*i) (32*i+32)
@@ -52,7 +52,7 @@ def linkAt (deployer first : Nat) (router : NativePayment.Links → EvmProg) :
     ("pcs", P3NativePCS.profile true pcs false),
     ("regular", P3NativeRegular.prog),
     ("book", P3NativeOrdinary.book tape.size words.toList),
-    ("ordinary", P3NativeOrdinary.prog (addr 7) P3OrdinaryTape.plan),
+    ("ordinary", P3NativeOrdinary.prog (addr 7) (P3OrdinaryTape.plan P3OrdinaryTape.s03)),
     ("air", P3NativeAir.profile true vk (addr 6) (addr 8) 0),
     ("router", router ⟨pool, addr 9, addr 5, vk⟩),
     ("vault", NativePayment.paymentVault)]

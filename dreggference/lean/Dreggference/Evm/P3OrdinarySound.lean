@@ -6,13 +6,13 @@ import Dreggference.Evm.P3OrdinarySpec
 /-!
 # The ordinary tape computes the ordinary gates' share of the S03 program
 
-`P3OrdinaryTape.program` is the list of operations whose bytes
-`P3OrdinaryTape.tape` the S03 deployment stores. This file joins what the
+`P3OrdinaryTape.program s03` is the list of operations whose bytes
+`P3OrdinaryTape.tape s03` the S03 deployment stores. This file joins what the
 neighbouring files prove about it:
 
 * `program_den` (`P3OrdinaryDag`): its two result registers hold the values
   of `constantForm` and `matrixForm`;
-* `constantForm_eval`, `matrixForm_eval` (`P3OrdinarySums`): those forms are
+* `constantForm_s03`, `matrixForm_eval` (`P3OrdinarySums`): those forms are
   the sums `constantVal`, `matrixVal` over the graph's gate sides;
 * `constantVal_spec`, `matrixVal_spec` (`P3OrdinarySpec`): at the inputs of
   a transcript point and statement, the sums are `ordConst` and `ordMatrix`,
@@ -26,9 +26,9 @@ fourth. Both hold in every integral domain of characteristic two, for every
 statement and every point, under `P3S03Program.Layout` (the copies fit
 before the statement gates; `P3S03Graph.fits` evaluates it on every build).
 
-What these theorems are about is `den program.ops`, the value of a register
-of the operation list. That the EVM interpreter
-`P3NativeOrdinary.progLayout` run on `encode program` returns those two
+What these theorems are about is `den s03.inputCount (program s03).ops`, the
+value of a register of the operation list. That the EVM interpreter
+`P3NativeOrdinary.progLayout` run on `encode (program s03)` returns those two
 registers, with its inputs placed as `inputs` says, is not proved here, and
 neither is how the round gates' and the masks' parts (`roundConst`,
 `roundMatrix`, `maskMatrix`) are evaluated.
@@ -50,11 +50,13 @@ point `u`, the table point `v` (share selector last), `g` and the statement
 `P3S03Graph.fits`. -/
 theorem program_ordinary (two : ∀ x : R, add x x = zero) (lay : Layout) (u v : List R) (g : R)
     (pub : List (BitVec 64)) (hu : u.length = 22) (hv : v.length = 23) :
-    den program.ops (inputs u v g pub) program.constant = ordConst pub u g ∧
-    den program.ops (inputs u v g pub) program.matrix = ordMatrix pub u g (v.take 22) := by
-  have h := program_den two (inputs u v g pub) (inputs_lawful u v g pub)
-  exact ⟨by rw [h.1, constantForm_eval two _ lay, constantVal_spec two lay u v g pub hu],
-    by rw [h.2.1, matrixForm_eval two _ lay, matrixVal_spec two lay u v g pub hu hv]⟩
+    den s03.inputCount (program s03).ops (inputs u v g pub) (program s03).constant =
+        ordConst pub u g ∧
+      den s03.inputCount (program s03).ops (inputs u v g pub) (program s03).matrix =
+        ordMatrix pub u g (v.take 22) := by
+  have h := program_den s03_ok two (inputs u v g pub) (inputs_lawful u v g pub)
+  exact ⟨by rw [h.1, constantForm_s03 two _ lay, constantVal_spec two lay u v g pub hu],
+    by rw [h.2.1, matrixForm_eval two s03_ok (s03_bounded lay), matrixVal_spec two lay u v g pub hu hv]⟩
 
 /-- **The two values the verifier's last check uses, with the tape's
 registers in them.** For the S03 program of a statement, the constant is the
@@ -64,10 +66,11 @@ gates' matrix, plus the tape's matrix register, plus the masks' matrix. -/
 theorem close_values (two : ∀ x : R, add x x = zero) (lay : Layout) (basis : Nat → R)
     (u v : List R) (g e : R) (pub : List (BitVec 64)) (hu : u.length = 22) (hv : v.length = 23) :
     (system basis pub).program.constant u g e =
-        add (roundConst pub u g) (den program.ops (inputs u v g pub) program.constant) ∧
+        add (roundConst pub u g) (den s03.inputCount (program s03).ops (inputs u v g pub)
+          (program s03).constant) ∧
       mle (dup ((system basis pub).program.weight u g e)).tab (v.getD 22 zero :: v.take 22) =
         add (add (roundMatrix pub u g (v.take 22))
-          (den program.ops (inputs u v g pub) program.matrix))
+          (den s03.inputCount (program s03).ops (inputs u v g pub) (program s03).matrix))
           (maskMatrix basis u g e (v.take 22)) := by
   obtain ⟨hc, hm⟩ := program_ordinary two lay u v g pub hu hv
   rw [hc, hm]
