@@ -14,8 +14,8 @@ the shape region's check read, and the returned record holds the hash of the two
 roots, the layout's digest and the shape's root. The shape is `shape_model` (`ModelFacts`:
 `Resp.entryC`, one HTTP/1.1 response with status 200, its event view and the three reveals against
 the public cells; the root of the shown values' commitments and the committed text's words) or
-`shape_json` (`JsonFacts`: one HTTP/1.1 response with status 200 whose body reads as one JSON
-document; the root `jsonShapeWords`).
+`shape_json` or `shape_json_cl` (`JsonFacts`: one HTTP/1.1 response with status 200, framed by
+chunks or by `Content-Length`, whose body reads as one JSON document; the root `jsonShapeWords`).
 
 The book's sponge relation is the one `SemVmLinkChecks.trace_sound_real` exports for a
 `turboShake12` book (`realSponge`: a one-block `Keccak-p[1600, 12]` sponge instance or a
@@ -184,7 +184,9 @@ def callContracts : BookContracts callBook
   | 37 => Resp.bodyC callStreamIds.revs | 38 => Resp.hexC | 39 => Resp.hdrC | 40 => Resp.chunkC
   | 41 => Resp.lexC | 42 => Resp.cpC
   | 43 => bodyC
-  | 44 => modelC | 45 => jsonShapeC | 46 => Resp.entryFormC Resp.jsonP | 47 => Resp.bodyFormC Resp.jsonP
+  | 44 => modelC | 45 => jsonShapeC | 46 => jsonShapeC
+  | 47 => Resp.entryFormC Resp.jsonP | 48 => Resp.bodyFormC Resp.jsonP | 49 => Resp.entryFormC Resp.jsonP
+  | 50 => Resp.hdrClC | 51 => Resp.decC
   | _ => fun _ _ _ _ _ => True
 
 theorem callStreamIds_small : callStreamIds.Small := ⟨⟨by decide, by decide, by decide⟩, by decide, by decide⟩
@@ -304,6 +306,25 @@ theorem shape_json_satisfies : RegionSatisfiesContract callBook realSponge callC
   show Hr (zeroW4 ++ [v15, v16, v17, v18]) = _
   rw [k]
 
+theorem shape_json_cl_satisfies : RegionSatisfiesContract callBook realSponge callContracts shapeJsonClSrc := by
+  apply regionSatisfiesContract_of_opsBWP0 callBook realSponge callContracts _ (by decide +kernel)
+    (by decide +kernel)
+  intro mem a0 a1 fuelIn
+  sop_bvcgen (kernel)
+  rw [show shapeJsonClSrc.regionId = 46 by decide +kernel]
+  show JsonFacts mem a0 _
+  have hent : Resp.entryFormC Resp.jsonP mem v7 v10 [] v13 := hcall9 rfl
+  have e1 := real_hash _ _ rfl rfl hhash11
+  have e2 := real_hash _ _ rfl rfl hhash12
+  refine ⟨hent, ?_⟩
+  show [(mem v23).1, (mem v23).2, (mem (v23 ^^^ 1#64)).1, (mem (v23 ^^^ 1#64)).2] = jsonShapeWords
+  rw [halloc13.1, halloc13.2]
+  show [v19, v20, v21, v22] = Hr (zeroW4 ++ Hr ([1#64, 0#64, 0#64, 0#64] ++ zeroW4))
+  rw [e2]
+  have k : [v15, v16, v17, v18] = Hr ([1#64, 0#64, 0#64, 0#64] ++ zeroW4) := e1
+  show Hr (zeroW4 ++ [v15, v16, v17, v18]) = _
+  rw [k]
+
 theorem call_body_satisfies : RegionSatisfiesContract callBook realSponge callContracts callBodySrc := by
   apply regionSatisfiesContract_of_opsBWP0 callBook realSponge callContracts _ (by decide +kernel)
     (by decide +kernel)
@@ -321,7 +342,7 @@ theorem call_body_satisfies : RegionSatisfiesContract callBook realSponge callCo
   have hpt : v36 = v31 := neZero_false _ _ htrap31
   have hpl : v37 = v34 := neZero_false _ _ htrap34
   -- the shape
-  have hf : v44.toNat < 2 := by
+  have hf : v44.toNat < 3 := by
     have h := htrap42
     change (BitVec.allOnes 64 &&& ~~~ltuMask64 v44 v46).getLsbD 0 = false at h
     rw [and_ones_bit] at h
@@ -330,7 +351,7 @@ theorem call_body_satisfies : RegionSatisfiesContract callBook realSponge callCo
     have hc := hcall45 rfl
     have hid : (44#64 + v44).toNat = 44 + v44.toNat := by
       rw [BitVec.toNat_add]; simp only [BitVec.toNat_ofNat]; omega
-    rcases (by omega : v44.toNat = 0 ∨ v44.toNat = 1) with h | h
+    rcases (by omega : v44.toNat = 0 ∨ v44.toNat = 1 ∨ v44.toNat = 2) with h | h | h
     · exact Or.inl (by
         have hc' : callContracts 44 mem a0 0#64 [] v52 := by
           rw [show (44 : Nat) = 44 + v44.toNat by omega, ← hid]; exact hc
@@ -338,6 +359,10 @@ theorem call_body_satisfies : RegionSatisfiesContract callBook realSponge callCo
     · exact Or.inr (by
         have hc' : callContracts 45 mem a0 0#64 [] v52 := by
           rw [show (45 : Nat) = 44 + v44.toNat by omega, ← hid]; exact hc
+        exact hc')
+    · exact Or.inr (by
+        have hc' : callContracts 46 mem a0 0#64 [] v52 := by
+          rw [show (46 : Nat) = 44 + v44.toNat by omega, ← hid]; exact hc
         exact hc')
   -- the sponge steps
   have e66 := real_hash _ _ rfl rfl hhash66
@@ -389,13 +414,19 @@ theorem callBook_regions : ∀ src ∈ callBook.srcs, RegionSatisfiesContract ca
   case inr =>
     clear hsrc
     simp only [callBookTail, List.mem_cons, List.not_mem_nil, or_false] at h
-    rcases h with h | h | h | h <;> rw [h]
+    rcases h with h | h | h | h | h | h | h | h <;> rw [h]
     · exact shape_model_satisfies
     · exact shape_json_satisfies
+    · exact shape_json_cl_satisfies
     · exact Resp.jsonEntry_satisfies callBook callStreamIds callStreamIds_small callContracts callStreamIds_agrees
         ridJsonEntry ridJsonBody (by decide) rfl rfl realSponge
     · exact Resp.jsonBody_satisfies callBook ridJsonBody _ _ (by decide) (by decide) callContracts rfl rfl rfl
         realSponge
+    · exact Resp.jsonEntryCl_satisfies callBook callStreamIds callStreamIds_small callContracts
+        callStreamIds_agrees ridHdrCl (by decide) rfl ridJsonClEntry ridJsonBody (by decide) rfl rfl realSponge
+    · exact Resp.hdrCl_satisfies callBook callTextIds (by decide) ridDec ridHdrCl (by decide) (by decide)
+        callContracts rfl rfl rfl realSponge
+    · exact Resp.dec_satisfies callBook ridDec (by decide) callContracts rfl realSponge
   rcases List.mem_append.mp h with h | h
   case inr =>
     clear hsrc
@@ -452,4 +483,5 @@ end PanZk.WitnessedCall.Call
 
 #assert_std_axioms PanZk.WitnessedCall.Call.call_root_satisfies PanZk.WitnessedCall.Call.callBook_regions
   PanZk.WitnessedCall.Call.shape_model_satisfies PanZk.WitnessedCall.Call.shape_json_satisfies
+  PanZk.WitnessedCall.Call.shape_json_cl_satisfies
   PanZk.WitnessedCall.Call.callBook_sound PanZk.WitnessedCall.Call.rsc_transfer

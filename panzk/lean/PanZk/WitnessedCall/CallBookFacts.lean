@@ -3,7 +3,7 @@ import PanZk.Zkvm.SemBookFactsCache
 
 /-! # `PanZk.WitnessedCall.CallBookFacts` — the call book's region facts and its anchor gate
 
-`callFacts`: the facts of the call book's 44 regions, each checked by the kernel over its own
+`callFacts`: the facts of the call book's 52 regions, each checked by the kernel over its own
 region (`book_facts`), and `callFacts_eq : callBook.srcs.map factsOf = callFacts`.
 `callBook_anchors` decides the anchor gate over them; the run book (`RunSound.runBook_anchors`),
 whose regions are the call book's and two more, reuses `callFacts_eq` and evaluates only its own

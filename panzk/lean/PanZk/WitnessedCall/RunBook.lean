@@ -127,7 +127,7 @@ book's `call_body`. -/
 def runBook : SemBook := runBookOver callBook ridBody runAnchors
 
 /-- Region ids are positions, and the entry is the last region. -/
-theorem runBook_ids : runBook.srcs.map SemSrc.regionId = List.range 50 ∧ runEntry callBook = 49 := by
+theorem runBook_ids : runBook.srcs.map SemSrc.regionId = List.range 54 ∧ runEntry callBook = 53 := by
   decide +kernel
 
 /-! ## 2. Contracts -/
@@ -447,7 +447,7 @@ theorem callsAt_length (Call : RegionContract) (mem : Heap) : ∀ (p : BitVec 64
 
 /-! ## 5. The book -/
 
-theorem callBook_length : callBook.srcs.length = 48 := by decide +kernel
+theorem callBook_length : callBook.srcs.length = 52 := by decide +kernel
 
 /-- Write `witnessed_run.sembook` into `outDir` once the whole book passes `checkBookAnchors` and
 `row0Once` at its entry, and print each region's size. -/
