@@ -1551,3 +1551,253 @@ def exampleFlat : Wiring :=
 #guard exampleFlat.place.2 == 3
 
 end Dsig.Verifier.WiringSpec
+
+namespace Dsig.Verifier.WiringSpec
+
+open Dsig.Piop Dsig.Piop.Twist CommRingOps LawfulCommRing
+open Dsig.Compiler.UniformRowBlockSound (eqVec eqVec_append eqVec_add_pow sumTo_comm_local
+  sumTo_mul_right_local sumTo_ite_lt)
+
+/-! ## The factored forms the Rust evaluates
+
+These are what the compiled `W~` and target are proved against: a word run factors into
+`eq(r_<6, ρ_<6)`-style low part times `eq(ρ_≥6, w)` (`eval_weight_at_rho`'s
+`eq_r6_rho6 · at_word(w)`), and the constants' targets sum bit-major (`target_words_xor`). -/
+
+section Factored
+
+variable {F : Type} [LawfulCommRing F]
+
+/-- **A word run factors at bit 6.** `Σ_{b<64} eq(rb, b) eq(ρ, 64 w + b) =
+(Σ_{b<64} eq(rb, b) eq(ρ_<6, b)) · eq(ρ_≥6, w)` for `ρ` of at least 6 coordinates (the verifier's
+point has `bitVars ≥ 6`, `Wiring.ok`). With `rb = r_<6` the first factor is Rust's
+`eq_r6_rho6`. -/
+theorem runSum_word (rb ρ : List F) (w : Nat) (hρ : 6 ≤ ρ.length) :
+    runSum rb ρ (w * 64) 64 =
+      mul (sumTo (fun b => mul (eqVec rb b) (eqVec (ρ.take 6) b)) 64) (eqVec (ρ.drop 6) w) := by
+  unfold runSum
+  rw [← sumTo_mul_right_local]
+  apply sumTo_congr
+  intro b hb
+  have hl : (ρ.take 6).length = 6 := by simp only [List.length_take]; omega
+  conv => lhs; rw [← List.take_append_drop 6 ρ]
+  rw [eqVec_append, hl]
+  have h1 : eqVec (ρ.take 6) (w * 64 + b) = eqVec (ρ.take 6) b := by
+    have := eqVec_add_pow (ρ.take 6) b w
+    rw [hl] at this
+    rw [show w * 64 + b = b + 2 ^ 6 * w by rw [show (2 : Nat) ^ 6 = 64 from rfl]; omega]
+    exact this
+  have h2 : (w * 64 + b) / 2 ^ 6 = w := by rw [show (2 : Nat) ^ 6 = 64 from rfl]; omega
+  rw [h1, h2, mul_assoc]
+
+/-- `target_words_xor` over a list of 64-bit constants: `Σ_{b<64} eq(rb, b) · Σ_{k : bit b of
+vs[k]} eq(rk, k)`. -/
+def wordsXor (rk rb : List F) (vs : List Nat) : F :=
+  sumTo (fun b => mul (eqVec rb b) (sumIdx vs fun k v => if v.testBit b then eqVec rk k else zero)) 64
+
+/-- Instance-major and bit-major sums of a list of constants agree. -/
+theorem bitMajor (rk rb : List F) (vs : List Nat) (w : Nat) :
+    sumIdx vs (fun k v => mul (eqVec rk k) (bitsSum rb v w)) =
+      sumTo (fun b => mul (eqVec rb b)
+        (sumIdx vs fun k v => if v.testBit b then eqVec rk k else zero)) w := by
+  simp only [sumIdx_getD vs 0]
+  unfold bitsSum
+  simp only [← sumTo_mul_left]
+  rw [sumTo_comm_local]
+  apply sumTo_congr; intro b _
+  apply sumTo_congr; intro k _
+  cases (vs.getD k 0).testBit b <;> simp only [Bool.false_eq_true, ↓reduceIte, mul_zero]
+  exact mul_comm _ _
+
+/-- `mask_u64_bits`. -/
+def mask (len : Nat) : Nat := if 64 ≤ len then 2 ^ 64 - 1 else 2 ^ len - 1
+
+theorem targetContrib_fixedWords (W : Wiring) (rk rb : List F) :
+    W.targetContrib .fixedWords rk rb = wordsXor rk rb (W.fixedWords.map (·.2)) := by
+  unfold wordsXor
+  rw [← bitMajor, sumIdx_map]
+  rfl
+
+theorem targetContrib_slice (W : Wiring) (i : Nat) (rk rb : List F) :
+    W.targetContrib (.slice i) rk rb =
+      match W.slices[i]? with
+      | some s => wordsXor rk rb s.values
+      | none => zero := by
+  simp only [Wiring.targetContrib]
+  cases W.slices[i]? with
+  | none => rfl
+  | some s => exact bitMajor rk rb s.values 64
+
+/-- The subword constants, masked to their lengths as the Rust masks them, read over all 64 bits:
+the same target (`hok`: every length is at most 64). -/
+theorem targetContrib_subwordFixed (W : Wiring) (hok : W.ok) (rk rb : List F) :
+    W.targetContrib .subwordFixed rk rb =
+      wordsXor rk rb (W.subwordFixed.map fun e => e.2.1 &&& mask e.2.2) := by
+  unfold wordsXor
+  rw [← bitMajor, sumIdx_map]
+  simp only [Wiring.targetContrib]
+  apply sumIdx_congr
+  intro k e he
+  have hlen := (hok.2.2.2.2.2.2.1 e (List.mem_of_getElem? he)).2.1
+  have hm : mask e.2.2 = 2 ^ e.2.2 - 1 := by
+    unfold mask
+    split
+    · have : e.2.2 = 64 := by omega
+      rw [this]
+    · rfl
+  congr 1
+  unfold bitsSum
+  rw [← sumTo_ite_lt _ e.2.2 64 hlen]
+  apply sumTo_congr
+  intro b _
+  rw [hm, Nat.testBit_and, Nat.testBit_two_pow_sub_one]
+  by_cases h1 : b < e.2.2 <;> by_cases h2 : e.2.1.testBit b <;> simp [h1, h2]
+
+end Factored
+
+end Dsig.Verifier.WiringSpec
+
+namespace Dsig.Verifier.WiringSpec
+
+/-! ## The placement order is the Rust's
+
+`place_compact_blocks` sorts its items with
+`sort_by(|a, b| b.vars.cmp(&a.vars).then_with(|| a.kind.cmp(&b.kind)))`: variables descending,
+ties in `BlockKind` order (its derived `Ord`: variant order, then the index of a strided
+descriptor or slice). `Wiring.plan` sorts by variables only, with the stable `List.mergeSort`, over
+items listed in `BlockKind` order; `plan_order` shows the result is ordered the Rust's way, and
+since no two items share a kind, that order is the Rust's. -/
+
+/-- `BlockKind`'s variant order (`flat`, the legacy mode's only block, first). -/
+def Kind.tag : Kind → Nat
+  | .flat => 0
+  | .legacyEqual => 1
+  | .legacyFixed => 2
+  | .wordCopies => 3
+  | .fixedWords => 4
+  | .subwordCopies => 5
+  | .subwordFixed => 6
+  | .stridedCopy _ => 7
+  | .stridedZero _ => 8
+  | .slice _ => 9
+
+def Kind.idx : Kind → Nat
+  | .stridedCopy i | .stridedZero i | .slice i => i
+  | _ => 0
+
+/-- `BlockKind`'s derived `<`. -/
+def Kind.Lt (a b : Kind) : Prop := a.tag < b.tag ∨ (a.tag = b.tag ∧ a.idx < b.idx)
+
+/-- Two orders of the same two entries cannot both be sublists of a list without repeats. -/
+theorem not_both_pairs {α : Type} : ∀ {M : List α} {a b : α}, M.Nodup → List.Sublist [a, b] M →
+    List.Sublist [b, a] M → False
+  | [], _, _, _, h1, _ => by simp at h1
+  | x :: M, a, b, hM, h1, h2 => by
+    rw [List.nodup_cons] at hM
+    rw [List.sublist_cons_iff] at h1 h2
+    rcases h1 with h1 | ⟨r, hr, h1⟩ <;> rcases h2 with h2 | ⟨r', hr', h2⟩
+    · exact not_both_pairs hM.2 h1 h2
+    · simp only [List.cons.injEq] at hr'
+      obtain ⟨rfl, rfl⟩ := hr'
+      exact hM.1 (h1.subset (by simp))
+    · simp only [List.cons.injEq] at hr
+      obtain ⟨rfl, rfl⟩ := hr
+      exact hM.1 (h2.subset (by simp))
+    · simp only [List.cons.injEq] at hr hr'
+      obtain ⟨rfl, rfl⟩ := hr
+      obtain ⟨hb, rfl⟩ := hr'
+      exact hM.1 (h1.subset (by simp [hb]))
+
+/-- **Stable sort by one key keeps a list's order among ties.** If `l` is ordered by a strict
+relation `Lt`, sorting it by `key` descending with `List.mergeSort` orders it by `key` descending
+and then by `Lt`. -/
+theorem mergeSort_tiebreak {α : Type} (l : List α) (key : α → Nat) (Lt : α → α → Prop)
+    (hl : l.Pairwise Lt) (hirr : ∀ a, ¬ Lt a a) :
+    (l.mergeSort fun a b => decide (key b ≤ key a)).Pairwise
+      (fun a b => key b < key a ∨ (key b = key a ∧ Lt a b)) := by
+  have trans : ∀ a b c : α, decide (key b ≤ key a) = true → decide (key c ≤ key b) = true →
+      decide (key c ≤ key a) = true := by
+    intro a b c h1 h2; simp only [decide_eq_true_eq] at *; omega
+  have total : ∀ a b : α, (decide (key b ≤ key a) || decide (key a ≤ key b)) = true := by
+    intro a b; simp only [Bool.or_eq_true, decide_eq_true_eq]; omega
+  have hsorted := List.pairwise_mergeSort trans total l
+  have hnodup : l.Nodup := hl.imp fun {a b} (h : Lt a b) (hab : a = b) => hirr a (by
+    subst hab; exact h)
+  have hMnodup := (List.mergeSort_perm l (fun a b => decide (key b ≤ key a))).nodup_iff.mpr hnodup
+  have hpairs : l.Pairwise (fun x y => List.Sublist [x, y] l ∧ Lt x y) :=
+    (List.pairwise_of_forall_sublist (fun h => h)).and hl
+  apply List.pairwise_of_forall_sublist
+  intro a b hab
+  have hle : key b ≤ key a := of_decide_eq_true (List.pairwise_iff_forall_sublist.mp hsorted hab)
+  rcases Nat.lt_or_eq_of_le hle with h | h
+  · exact Or.inl h
+  · refine Or.inr ⟨h, ?_⟩
+    have ha : a ∈ l := List.mem_mergeSort.mp (hab.subset (by simp))
+    have hb : b ∈ l := List.mem_mergeSort.mp (hab.subset (by simp))
+    have hne : a ≠ b := by
+      have := hMnodup.sublist hab
+      simp at this
+      exact this
+    obtain ⟨i, hi, rfl⟩ := List.getElem_of_mem ha
+    obtain ⟨j, hj, rfl⟩ := List.getElem_of_mem hb
+    rcases Nat.lt_trichotomy i j with hij | rfl | hij
+    · exact (List.pairwise_iff_getElem.mp hpairs i j hi hj hij).2
+    · exact absurd rfl hne
+    · have hp := (List.pairwise_iff_getElem.mp hpairs j i hj hi hij).1
+      have hM := List.pair_sublist_mergeSort trans total (by simp only [decide_eq_true_eq]; omega) hp
+      exact (not_both_pairs hMnodup hab hM).elim
+
+theorem opt_pairwise (b : Bool) (x : Item) (R : Item → Item → Prop) : (opt b x).Pairwise R := by
+  unfold opt; split <;> simp
+
+theorem pick_pairwise {α : Type} (l : List α) (c : Nat → α → Prop) [∀ i a, Decidable (c i a)]
+    (x : Nat → α → Item) (R : Item → Item → Prop) (h : ∀ i j a b, i < j → R (x i a) (x j b)) :
+    (pick l (fun i a => if c i a then some (x i a) else none)).Pairwise R := by
+  unfold pick
+  rw [List.pairwise_filterMap]
+  refine List.Pairwise.imp ?_ (List.pairwise_lt_range (n := l.length))
+  intro i j hij y hy y' hy'
+  cases hi : l[i]? with
+  | none => simp [hi] at hy
+  | some a =>
+    cases hj : l[j]? with
+    | none => simp [hj] at hy'
+    | some b =>
+      by_cases hca : c i a
+      · by_cases hcb : c j b
+        · simp only [hi, hca, ↓reduceIte, Option.some.injEq] at hy
+          simp only [hj, hcb, ↓reduceIte, Option.some.injEq] at hy'
+          subst hy; subst hy'
+          exact h i j a b hij
+        · simp [hj, hcb] at hy'
+      · simp [hi, hca] at hy
+
+/-- The compact items are listed in `BlockKind` order. -/
+theorem items_pairwise (W : Wiring) : W.items.Pairwise (fun a b => Kind.Lt a.kind b.kind) := by
+  have p1 : (pick W.stridedCopies (fun i s => if 0 < s.count ∧ 0 < s.width then
+      some (⟨.stridedCopy i, ceilLog2 s.width, ceilLog2 s.count⟩ : Item) else none)).Pairwise
+      (fun a b => Kind.Lt a.kind b.kind) :=
+    pick_pairwise _ _ _ _ (fun _ _ _ _ h => Or.inr ⟨rfl, h⟩)
+  have p2 : (pick W.stridedZeros (fun i s => if 0 < s.count ∧ 0 < s.width then
+      some (⟨.stridedZero i, ceilLog2 s.width, ceilLog2 s.count⟩ : Item) else none)).Pairwise
+      (fun a b => Kind.Lt a.kind b.kind) :=
+    pick_pairwise _ _ _ _ (fun _ _ _ _ h => Or.inr ⟨rfl, h⟩)
+  have p3 : (pick W.slices (fun i s => if s.values ≠ [] then
+      some (⟨.slice i, 6, ceilLog2 s.values.length⟩ : Item) else none)).Pairwise
+      (fun a b => Kind.Lt a.kind b.kind) :=
+    pick_pairwise _ _ _ _ (fun _ _ _ _ h => Or.inr ⟨rfl, h⟩)
+  unfold Wiring.items
+  simp only [List.pairwise_append, opt_pairwise, p1, p2, p3, List.forall_mem_append,
+    forall_mem_opt, forall_mem_pick, true_and]
+  simp [Kind.Lt, Kind.tag, Kind.idx]
+
+/-- **The plan is in the Rust's order**: variables descending, ties in `BlockKind` order. -/
+theorem plan_order (W : Wiring) :
+    W.plan.Pairwise (fun a b => b.vars < a.vars ∨ (b.vars = a.vars ∧ Kind.Lt a.kind b.kind)) := by
+  unfold Wiring.plan
+  split
+  · exact List.pairwise_singleton _ _
+  · exact mergeSort_tiebreak W.items Item.vars (fun a b => Kind.Lt a.kind b.kind)
+      (items_pairwise W) (fun a h => by rcases h with h | ⟨_, h⟩ <;> omega)
+
+end Dsig.Verifier.WiringSpec
