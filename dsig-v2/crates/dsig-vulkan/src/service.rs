@@ -4,11 +4,12 @@
 //! its own: two GPU provers meant two Vulkan devices, two pipeline sets and two VRAM pools on one
 //! card. [`GpuService::start`] opens ONE device on a thread of its own. Prover threads hold a
 //! [`GpuClient`] (`Send + Sync + Clone`) and attach it with [`with_service`], which installs
-//! thread-local proxies for [`BinPcsAccelerator`], [`PrefixBinPcsAccelerator`] and
-//! [`PowGrindAccelerator`]: each request is a job sent to the service thread, and the prover
-//! blocks for its reply. Device-resident prover states ([`GpuBinProverState`], the prefix states,
-//! the dense and row sum-check sessions) live on the service thread, keyed by id; the prover
-//! keeps a handle that releases them on drop.
+//! thread-local proxies for [`BinPcsAccelerator`], [`PrefixBinPcsAccelerator`],
+//! [`PowGrindAccelerator`] and [`KeccakGkrAccelerator`]: each request is a job sent to the service
+//! thread, and the prover blocks for its reply. Device-resident prover states
+//! ([`GpuBinProverState`], the prefix states, the dense and row sum-check sessions, the Keccak GKR
+//! traces) live on the service thread, keyed by id; the prover keeps a handle that releases them
+//! on drop.
 //!
 //! An opening runs on the service thread with the prover's transcript moved there and back
 //! (and its [`DuplexTap`](dsig_field::duplex::DuplexTap) recorder with it). When the opening
@@ -43,8 +44,13 @@ use dsig_binfield::pcs::{
 use dsig_binfield::merkle::BinDigest;
 use dsig_binfield::{BinExt, BinTranscript, GF2_64};
 use dsig_field::duplex::{DuplexTap, PowGrindAccelerator, swap_duplex_tap};
+use dsig_field::keccak::State;
+use dsig_field::keccak::bitsliced::Block;
+use dsig_keccak_gkr::rmfe::PRODUCT_BITS;
+use dsig_keccak_gkr::{DeviceTrace, KeccakGkrAccelerator, Variant};
 
 use crate::binpcs::{BinPcsGpuStats, GpuBinPcsAccelerator};
+use crate::keccak_gkr::{GpuKeccakGkrAccelerator, GpuKeccakTrace, KeccakGkrGpuStats};
 use crate::pointer_link::{GpuPointerLinkRowSumcheck, PointerLinkRowStats, RowRoundEval, RowTailTables};
 use crate::sumcheck::{GpuDenseSumcheck, SumcheckStats};
 use crate::{Device, DeviceInfo, Error, TransferStats};
@@ -93,6 +99,9 @@ pub struct Server {
     prefix: HashMap<u64, (u64, Box<dyn AcceleratedPrefixProverState>)>,
     dense: HashMap<u64, GpuDenseSumcheck<Rc<Device>>>,
     rows: HashMap<u64, GpuPointerLinkRowSumcheck<Rc<Device>>>,
+    /// The Keccak GKR kernels' accelerator, made on first use, and the traces it holds.
+    keccak_gkr: Option<GpuKeccakGkrAccelerator>,
+    keccak_traces: HashMap<u64, GpuKeccakTrace>,
 }
 
 impl Server {
@@ -195,6 +204,8 @@ impl GpuService {
                     prefix: HashMap::new(),
                     dense: HashMap::new(),
                     rows: HashMap::new(),
+                    keccak_gkr: None,
+                    keccak_traces: HashMap::new(),
                 };
                 while let Some(job) = server.next_job() {
                     job(&mut server);
@@ -320,10 +331,93 @@ impl Drop for ServiceAccelerator {
 /// what the scope ran on the device.
 pub fn with_service<R>(client: &GpuClient, f: impl FnOnce() -> R) -> Result<(R, BinPcsGpuStats), Error> {
     let a = Rc::new(ServiceAccelerator::open(client)?);
-    let out = dsig_field::duplex::with_pow_accelerator(a.clone(), || {
-        dsig_binfield::pcs::with_binpcs_accelerator(a.clone(), || dsig_binfield::pcs::prefix::with_prefix_accelerator(a.clone(), f))
+    let k = Rc::new(ServiceKeccakGkr { client: client.clone() });
+    let out = dsig_keccak_gkr::with_keccak_gkr_accelerator(k, || {
+        dsig_field::duplex::with_pow_accelerator(a.clone(), || {
+            dsig_binfield::pcs::with_binpcs_accelerator(a.clone(), || dsig_binfield::pcs::prefix::with_prefix_accelerator(a.clone(), f))
+        })
     });
     Ok((out, a.stats()))
+}
+
+// ------------------------------------------------------------------------------------------------
+// Keccak GKR
+// ------------------------------------------------------------------------------------------------
+
+impl Server {
+    fn keccak_gkr(&mut self) -> Result<GpuKeccakGkrAccelerator, Error> {
+        if self.keccak_gkr.is_none() {
+            self.keccak_gkr = Some(GpuKeccakGkrAccelerator::new(self.dev.clone())?);
+        }
+        Ok(self.keccak_gkr.clone().expect("just made"))
+    }
+
+    fn keccak_trace(&self, id: u64) -> &GpuKeccakTrace {
+        self.keccak_traces.get(&id).expect("Keccak trace live on the GPU service")
+    }
+}
+
+impl GpuClient {
+    /// What the Keccak GKR kernels ran on the service's device so far (every client's).
+    pub fn keccak_gkr_stats(&self) -> KeccakGkrGpuStats {
+        self.call(true, |s| s.keccak_gkr.as_ref().map(|a| a.stats()).unwrap_or_default())
+    }
+}
+
+/// The [`KeccakGkrAccelerator`] proxy of a prover thread: the trace lives on the service thread
+/// (in VRAM), and each layer's grid sums and table are jobs there. [`with_service`] attaches it.
+pub struct ServiceKeccakGkr {
+    client: GpuClient,
+}
+
+impl KeccakGkrAccelerator for ServiceKeccakGkr {
+    fn trace(&self, variant: Variant, inputs: &[State]) -> Box<dyn DeviceTrace> {
+        let inputs = Lent::new(inputs);
+        let id = self.client.call(false, move |s| {
+            let accel = s.keccak_gkr().unwrap_or_else(|e| panic!("Vulkan Keccak GKR kernels unavailable inside the GPU service scope: {e}"));
+            // SAFETY: the lender blocks in `call` until this job has finished.
+            let trace = accel
+                .trace_checked(variant, unsafe { inputs.get() })
+                .unwrap_or_else(|e| panic!("Vulkan Keccak trace failed inside the GPU service scope: {e}"));
+            let id = s.id();
+            s.keccak_traces.insert(id, trace);
+            id
+        });
+        Box::new(ServiceKeccakTrace { client: self.client.clone(), id })
+    }
+}
+
+struct ServiceKeccakTrace {
+    client: GpuClient,
+    id: u64,
+}
+
+impl Drop for ServiceKeccakTrace {
+    fn drop(&mut self) {
+        let id = self.id;
+        self.client.post(true, move |s| {
+            s.keccak_traces.remove(&id);
+        });
+    }
+}
+
+impl DeviceTrace for ServiceKeccakTrace {
+    fn layer(&self, layer: usize) -> Vec<Block> {
+        let id = self.id;
+        self.client.call(false, move |s| s.keccak_trace(id).layer(layer))
+    }
+
+    fn grid_sums(&self, layer: usize, weights: &[BinExt], eq_hi: &[BinExt]) -> Vec<[BinExt; PRODUCT_BITS]> {
+        let (id, weights, eq_hi) = (self.id, Lent::new(weights), Lent::new(eq_hi));
+        // SAFETY: the lender blocks in `call` until this job has finished.
+        self.client.call(false, move |s| s.keccak_trace(id).grid_sums(layer, unsafe { weights.get() }, unsafe { eq_hi.get() }))
+    }
+
+    fn table(&self, layer: usize, coef: &[BinExt]) -> Vec<BinExt> {
+        let (id, coef) = (self.id, Lent::new(coef));
+        // SAFETY: the lender blocks in `call` until this job has finished.
+        self.client.call(false, move |s| s.keccak_trace(id).table(layer, unsafe { coef.get() }))
+    }
 }
 
 impl PowGrindAccelerator for ServiceAccelerator {

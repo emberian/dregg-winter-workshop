@@ -99,6 +99,34 @@ fn keccak_gkr_on_the_gpu_has_the_cpu_proof_bytes() {
     assert!(matches!(accel.trace_checked(Variant::Keccak24Checkpointed, &states(256, 1)), Err(Error::Unsupported(_))));
 }
 
+/// The same through the GPU service ([`dsig_vulkan::service::with_service`]): the trace and the
+/// layer passes run on the service thread, the proof has the CPU's bytes.
+#[test]
+fn keccak_gkr_through_the_gpu_service_has_the_cpu_proof_bytes() {
+    use dsig_binfield::BinTarget;
+    use dsig_keccak_gkr::{prove, prove_committed};
+    use dsig_vulkan::service::{GpuService, with_service};
+
+    if gpu("keccak_gkr_service").is_none() {
+        return;
+    }
+    let service = GpuService::start().unwrap();
+    let client = service.client();
+    let inp = states(1 << 9, 77);
+    let t = || BinTranscript::new(b"dsig-vulkan/keccak-gkr-service");
+    let cpu = prove(Variant::Keccak24, b"stmt", &inp, &mut t());
+    let (gpu, _) = with_service(&client, || prove(Variant::Keccak24, b"stmt", &inp, &mut t())).unwrap();
+    assert_eq!(gpu.0, cpu.0);
+    assert_eq!(gpu.1.to_bytes(), cpu.1.to_bytes());
+    assert_eq!(client.keccak_gkr_stats().grid_calls, 24);
+    let (cpu_o, cpu_p) = prove_committed(Variant::TurboShake12, &inp, BinTarget::Classical128, &mut t()).unwrap();
+    let ((gpu_o, gpu_p), _) =
+        with_service(&client, || prove_committed(Variant::TurboShake12, &inp, BinTarget::Classical128, &mut t()).unwrap()).unwrap();
+    assert_eq!(gpu_o, cpu_o);
+    assert_eq!(gpu_p.to_bytes(), cpu_p.to_bytes());
+    assert_eq!(client.keccak_gkr_stats().traces, 2);
+}
+
 #[test]
 fn merkle_tree_matches_cpu_and_openings_verify() {
     let Some(dev) = gpu("merkle") else { return };
