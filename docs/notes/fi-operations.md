@@ -346,7 +346,9 @@ whose writer was replaced by a local key; the close returned the key's
 4.392 SOL, and the same image refused a stranger
 (`IncorrectAuthority`). The earlier verifier `2wdZX…` (5.019 SOL) and
 court `CRAo…` (0.148 SOL) have upgrade authority `4zrxtw5c…`, not a key
-in `/tank/dreggfi/devnet/keys`; whoever holds it can close them too.
+in `/tank/dreggfi/devnet/keys`: it is the owner's Solana deployer key
+(`sol` in `~/.config/dreggfi/wallets.json`), so they return to the owner
+(step 5 below).
 
 In this order, after step 2 and before step 3; nothing here can be
 undone, and the old pool stops accepting proofs at the first close
@@ -364,6 +366,13 @@ undone, and the old pool stops accepting proofs at the first close
    and the same for `BjY7RhDXchJM1QKXgnzjV3WWU14EgBDBf9j9ubmTZ1PS`. Check: about 47.6.
 4. If `authority.json` is a new key, transfer 10.6 SOL to it from the
    relayer. Never more than the relayer holds; step 3 then deploys.
+5. Optional, any time after step 1 (no deploy step needs it): the owner
+   closes the earlier verifier `2wdZXyWXYKQuZvhKeUNtx2V1Lxg2qcN6FNQsvU9nGK14`
+   (5.019 SOL) and court `CRAoVPesiaS7TdLJFNLLfaUFXh4mgnhfcyLiNzYFRuP4`
+   (0.148 SOL) with the deployer key `4zrxtw5c4oPLpuTQbLYjRCXFUudvFCNNjzR9LqVQvEwP`:
+   `solana -ud -k <deployer key> program close <ID> --bypass-warning`.
+   Close `2wdZX…` only after its key `8JSY…m47X` (step 2): the old core
+   names this court, so the old pool's disputes end with it.
 
 The demo is down from step 1 of the Solana steps until step 5 (publish):
 the key closes, the deploy (program uploads, five keys, the journeys)
