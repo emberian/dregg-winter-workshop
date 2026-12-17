@@ -70,9 +70,9 @@
     </article>
     <article class="card">
       <div class="eyebrow">02 · Sub-500 KB Privacy-Preserving WebAuthn</div>
-      <h2>Prove hardware-bound login in 444–492 KB.</h2>
+      <h2>Prove hardware-bound login with the credential hidden.</h2>
       <p>
-        <code>panzk-passkey</code> hides the P-256 credential public key, signature, blinding bytes, authenticator data, and client data JSON behind a 128-bit MAC-linked hybrid proof: wire-deduplicated VOLE-in-the-head (<code>tau = 14</code> on <code>qrom-s</code>) paired with a unified linked P-256 sumcheck, 400-bit Merkle WHIR Round-0, and a <code>Ring71</code>/OuterLab tail (<code>dsig-v2 @ 7c0e27b</code>).
+        <code>panzk-passkey</code> hides the P-256 credential public key, signature, blinding bytes, authenticator data, and client data JSON behind a 128-bit MAC-linked proof: the binary half (Pancake glue, SHA-256, the <code>clientDataJSON</code> automaton) on <code>dsig-spine</code>'s <code>GF(2^64)</code> ZK-Ligero, and the P-256 half in <code>dsig-sidecar</code>'s linked mode over the Lean-emitted circuit <code>Dsig.Sidecar.P256.circuit</code> (83,319 B at <code>Everyday80</code>, 160,217 B at <code>Standard128</code>). Sizes and costs: <a href="PASSKEY.md">PASSKEY.md</a>. The size breakdown below records the earlier VOLE + <code>Fp61</code> WHIR-R0 + <code>Ring71</code> construction, since retired.
       </p>
     </article>
     <article class="card">
@@ -434,7 +434,7 @@
         <h3>Verified &amp; Enforced (<code>0 sorry</code>, <code>0 native_decide</code>)</h3>
         <ul class="plain-list">
           <li><strong><code>pan_sound_strong</code> &amp; <code>CompilerBridge</code> (<code>hol_panSem_*</code>):</strong> Connects any standard HOL model <code>(M, R)</code> satisfying <code>PanEvaluateEquations M R</code> to compiled entries, <code>&theta;</code>-loops, call inlining, <code>O(1)</code> Twist RAM, subword loads/stores, and angelic <code>@witness</code> + typed FFI.</li>
-          <li><strong><code>zk_passkey_ring71_tail_rbr_sound</code>:</strong> Kernel-checks <code>p256LinkedRing71TailSchedule_ok</code> (400-bit Merkle WHIR-R0 + <code>Ring71</code> tail, <code>&le; 2^-128</code> QROM at <code>2^64</code> queries) composed with binary VOLE (<code>qromS</code>) and 3&times;128-bit MAC link.</li>
+          <li><strong><code>p256Sidecar_sound</code>:</strong> The passkey's P-256 half is the circuit authored and proved in Lean (<code>Dsig.Sidecar.P256.circuit</code>) that <code>dsig-sidecar</code> loads: when it holds, the committed <code>Q</code>, <code>e</code> and private <code>r</code>, <code>s</code> satisfy <code>e G + r Q - s R = O</code> with canonical coordinates (FIPS 186-5 verification under the named group-law hypothesis), and its 768 public bits are the MAC-linked interface.</li>
           <li><strong><code>passkey_channel_delegation_sound</code>:</strong> Binds <code>DRGTAB01</code> (<code>DVCH0001</code> PayWord) <code>184 B</code> tab voucher bindings to the committed P-256 credential behind per-channel salted <code>pk_commit</code> over <code>SHA-256(&quot;DRGCHN/PASSKEY-DELEGATE/v2&quot; || pk_chan || epoch || channel_id || spend_cap || expiry_epoch)</code> while proving <code>base64url</code>/<code>clientDataOk</code> challenge uniqueness (cross-context assertion reuse needs a 114-byte SHA-256 collision), Solana tx header non-confusion, and non-vacuous salted-commitment witness-indistinguishability + cross-channel unlinkability.</li>
           <li><strong><code>AngelicCert</code> &amp; <code>sha256_xorand_sound</code>:</strong> End-to-end soundness for <code>U256</code> arithmetic, overflow-guarded <code>@farkas_cert</code>, <code>@merkle_verify</code>, and 23,296-row <code>GF(2)</code> SHA-256.</li>
         </ul>

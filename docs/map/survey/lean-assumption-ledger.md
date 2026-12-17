@@ -169,7 +169,6 @@ One entry per layer. Hypotheses are named as they appear in the binder list. The
 | L6 | `SlabPiopCompilation c plan d pub Chat pubIo wTable` (Prop structure, one field `decode_sound : SatEval d pub Chat → SlabClaimsHold …`) | `dsig-v2/lean/Dsig/Piop/SlabExtractorBridge.lean:37` | A satisfying Fp61 PIOP assignment decodes to a binary slab table satisfying the four coprocessor relations. | `slab_circuit_knowledge_soundness_bridge` (`:58`), `_exists` (`:76`), panzk `zk_prefix_spine_extracts_framed_transition` (`PanZk/Bushel/RefinementContract.lean:618`) | **Never constructed** (grep for `decode_sound :=` or a value of the type: none) [R] | Not shown. It bridges two proof-system families (Fp61 PIOP to the `GF(2^64)` slab table) with no model of the decode [I]. |
 | L7 | `Unmodelled` + `BCIKS20_Thm1_4_UniqueDecoding`, `BCIKS20_Thm1_5_Johnson`, `DKT26_Thm5_12_JohnsonLinear_Preprint`, `ACFY24_Thm5_2_RbrTerms`, `ProofOfWork_RbrTerms_AsAnalysed`, `CDHZ25_QromEnvelope`, `RomEnvelope_AsStated`, `Pair*` | `ConcreteSecurity/Whir.lean:463-576`, `:1046-1080` | Proximity and list size of RS codes over `GF(p^5)`; the WHIR round-by-round error; the QROM/ROM compilation | every `shipped*` WHIR theorem; `SecurityTier.lean` | Proximity: DKT26 for ArkLib's codes in `lean-arklib` (`arkModel_DKT26`); UD from `BCIKS20_Thm4_1` in `lean-real`. Neither is importable by dsig, neither is gated, and lean-arklib is likely unbuildable on the current toolchain (Appendix D E6). `ACFY24`/PoW/`CDHZ25`/ROM: **never**. | `Unmodelled.consistencyWitness` (`Whir.lean:613`), a toy witness showing joint consistency only. The rbr-type premises are upper bounds on free variables, so they are trivially satisfiable [R]. |
 | L8 | `CircleJohnsonHypothesis`, `CircleRbrHypothesis`, `CircleQromHypothesis`, `CircleRomHypothesis` | `Crypto/CircleP256.lean:690-716` | The Circle-FFT code is isometric to RS (HLP24), Johnson MCA, RBR, QROM | Circle P256 schedule theorems | No | consistency witness at `:718` |
-| L9 | `StaggeredProofOfWork_RbrTerms_AsAnalysed`, `StaggeredQromEnvelope`, `StaggeredRomEnvelope` | `Crypto/JointP256Opening.lean:2070-2097` | The 3-commitment staggered WHIR opening's RBR and FS envelopes (this repo's own analysis) | joint P256 opening theorems | No | not checked |
 | L10 | HashSig: quantum Avg-Search (`HashSig.lean:93`) and the reduction loss `forge q` (`:235`) | `ConcreteSecurity/HashSig.lean` | HRS16 Theorem 1; the SPHINCS+/WOTS+C reduction constants | leanXMSS / SPHINCS parameter theorems | No ("no instance constructed") [R] | not shown |
 | L11 | `RightInverse S Ainv` ([Dia25] Lemma 4.4) | `Crypto/ZkBaseFold.lean:161` | The pads map has a right inverse at the queried points | `basefold_simulator_bijection`, `zk_bitpcs_simulator`, `spine_simulator` | **Yes**, for the novel basis on the affine domain: `novelBaseFold_right_inverse` (`Crypto/PadsInterpolation.lean`), consumed by `spine_simulator_of_checked_novel` (`ZkSpine.lean:1066`) [R]. theorem-chain #14/#15 are stale on this. | yes |
 | L12 | `hring` (ring-switch identity of honest packing) | `Crypto/ZkBitPcs.lean:28` | `σ` of the lanes is the packed table's linear query | `zk_bitpcs_simulator` | **Yes**: `ring_switch_identity` → `zk_bitpcs_simulator_packed` (`ZkSpine.lean:287`) [R] | yes |
@@ -309,7 +308,7 @@ The other trees' ledger rows, with their discharge status and satisfiability, ar
 
 ### 4.4 Other gates in the trees
 
-- `#concrete_security_audit` (`Dsig/ConcreteSecurity/Audit.lean`) lists each theorem's named hypotheses by the docstring convention `**Named hypothesis`. Only 9 files in the whole repo use that convention (Whir 10, CircleP256 4, JointP256 3, HashSig 3, lean-real 3, Batch 1, qsag EllipticCurves 1). **Most of the hypotheses in §2 and the appendices are not marked** (`contract`, `SlabPiopCompilation`, `hExec`, `hRoots`, `hUnforgeable`, `merkleCollision`), so the audit does not list them [R grep].
+- `#concrete_security_audit` (`Dsig/ConcreteSecurity/Audit.lean`) lists each theorem's named hypotheses by the docstring convention `**Named hypothesis`. Only 9 files in the whole repo used that convention (Whir 10, CircleP256 4, JointP256 3 (deleted with the linked `F_p` P-256 descriptor, 1a51e1381), HashSig 3, lean-real 3, Batch 1, qsag EllipticCurves 1). **Most of the hypotheses in §2 and the appendices are not marked** (`contract`, `SlabPiopCompilation`, `hExec`, `hRoots`, `hUnforgeable`, `merkleCollision`), so the audit does not list them [R grep].
 - `dsig-emit --check` compares emitted descriptor bytes (Appendix A §C1).
 - The qsag comparator manifests replay the challenge statements (Appendix C §D).
 
@@ -429,7 +428,6 @@ Other facts about `Sat` **[R]**:
 | `mlDsa65Residue_sound_witness` | Emit/MlDsa65ResidueSound.lean:316 | **`SatEval`** of `mldsa65_residue` + public A, aHat, t1, mu ⇒ same `verifyDecoded 2 … = true`. | `PublicAResidue`, `PublicT1Residue`, `PublicMu`. |
 | `p256Ecdsa_sound` | Emit/P256EcdsaSound.lean:340 | Sat + public limbs of (qx,qy,e) ⇒ `ecdsaP256Verify (qx,qy) e (sigR pub w) (sigS pub w) = true`. The named signature is the witness's (r = xc mod n, s = committed s mod n). | `hqx`, `hqy`, `he` `< 2^256`; `hpec`, `hpkey`, `hpfin`: limb cells (`PubNum`, P256/ModMul.lean:279). `ECfg.WF`/`Pre` discharged by `decide +kernel` (:300-335). |
 | `p256EcdsaA_sound`, `p256EcdsaAShared_sound` | Emit/P256EcdsaASound.lean:68, :129 | Same conclusion; byte limbs, key only on `key` row 0. | `hpkey`, `hpfin`. |
-| `p256EcdsaALinked_sound` | Emit/P256/EcdsaLinkedSound.lean:1032 | **`SatEval`** + phase-2 public MAC challenges A and revealed MACs M ⇒ the *committed* (private) key/digest `linkedQx/Qy/E w` are < 2^256, the witness signature verifies for them, and each `M r = Link.mac (A r) (limbBlock w) (maskOf w r)`. | `hA`, `hM`: bit encodings. The key is **private**. Its content is the MAC link; MAC binding probability is "the protocol's", stated in `panzk` `mac_change_one` (P256/Link.lean:36-39) **[R]**. |
 | `aes128GcmDescriptor_sound_key` | Emit/Aes128GcmSound.lean:368 | Sat + public iv, GHASH input of (aad,ct), tag ⇒ `aes128GcmTag (keyOf m pub w) iv aad ct = tag` (FIPS 197 + SP 800-38D, 96-bit IV, tag only). `_open_key` (:379) gives decryption to `gctr key iv ct`. | `IvEncoded`, `XbEncoded`, `TagEncoded`; length/byte bounds; 1 ≤ m ≤ 2^20. Plain `_sound` (:388) is the `∃ key` corollary. |
 | `aes128GcmPtDescriptor_sound_key` | Emit/Aes128GcmPtGctr.lean:204 | Adds: committed plaintext `ptOf … = gctr key iv ct`, and disclosed bytes match. | Adds `CtrIvEncoded`, `CtEncoded`, `DiscEncoded`. |
 | `compileNfaAbsenceDescriptor_sound` | Emit/CertDescriptorsSound.lean:2538 | Sat ⇒ `nfaWordCommit logRows (nfaWord w) (nfaSalt w) = nfaPubCommit pub` ∧ `¬ A.Lang (nfaWord w)`. Instances `nfaKthFromEnd_sound` :2585, `nfaAkia_sound` :2590. | `hRows`, `hσ`, `hSize` (field-size side conditions). Binding of the Poseidon2 commitment is **not** a hypothesis: it is an unstated computational assumption (B). |
@@ -481,7 +479,6 @@ are 272 `decide +kernel`. **[R]**
 | `TreeEmbeddedIn`/`SubtreeValidOn` | Emit/Relations.lean:3096 | The public node tables embed a tree. | `compileHedgeTreeAutDescriptor_tree_sound`. | theorem-chain: no Rust verifier checks it; the consumer is test-only. Not re-checked. | Yes (Relations.lean `treeaut embedded true tree accepts`). |
 | `PermInfoHolds tin tout (infos p)` | WotsMerkleWiringStmt.lean:688 | The boundary table satisfies the equations Rust proves by its own GF(2) sumcheck. | `wiringStmt_sound`. | The sumcheck soundness for those equations is not in this tree. The derivation is tied to Rust by a differential KAT (`crates/dsig-agg/tests/kat/wiring_derive.txt`, WotsMerkleWiringDerive.lean:13-16). **[R]** | — |
 | Keccak relation for `wots_merkle_wiring` | WotsMerkleWiring.lean:10-11 ("discharged by the emitted keccak24 GKR obligation") | kout = Keccak-f(kin). | Wiring meaning. | **No Lean statement**: the only Lean files mentioning `keccakCalls` outside Emit are Ir/* and Piop/*, and Piop/PiopSoundSat.lean:15 calls them "the caller's obligations". Rust: `verify_zk_closed` errors on any leftover obligation (crates/dsig-piop/src/zk.rs:216-222). **[R]** | — |
-| MAC binding of the P-256 link | Emit/P256/Link.lean:36-39 | A different key passes with small probability. | `p256EcdsaALinked_sound`'s meaning. | Delegated to `panzk` `mac_change_one` (not read). **[R doc]** | — |
 
 #### C. Composition
 
@@ -504,8 +501,8 @@ are 272 `decide +kernel`. **[R]**
    | calltree.txt | 10 | calltree |
 
    theorem-chain's "11 sat lines, piop only" is stale. The eval-check and phase-2 descriptors (`mldsa65_residue`,
-   `p256_link_r1/r3`, `p256_ecdsa_a_linked`, `eval_product`, `phase2_parity`) are covered only by Rust protocol
-   tests (`protocol-tests.tsv`, 6 rows), with no Lean `SatEval` verdicts. **[R]** This is still testing, not a
+   `eval_product`, `phase2_parity`) are covered only by Rust protocol tests (`protocol-tests.tsv`, 3 rows since
+   the linked `F_p` P-256 rows were retired in 1a51e1381), with no Lean `SatEval` verdicts. **[R]** This is still testing, not a
    refinement theorem (GROUNDING.md "A general refinement theorem remains open").
 3. **Verifier accepts ⇒ `Sat`: no descriptor theorem composes with it.** `Dsig.Piop.Verifier.piop_sound`
    (Piop/PiopSoundSat.lean:1306, surveyor's tree) bounds accepting runs when `¬ Sat d pub C` over ideal oracles, and
@@ -837,7 +834,7 @@ The `emitted_*` theorems compose with `pan_sound_strong`, **not** with the HOL4 
 `emitted_pan_sound` variant concluding about `panSem$evaluate` [I from grep of CompilerBridge].
 Verifier → `Sat d pub wit` (theorem-chain row 7A): panzk has no theorem using dsig's
 `PiopZkSoundMain`/`SlabExtractorBridge` on `panDescriptor` (grep: only `Passkey/JointWhirP256.lean`
-and `RefinementContract` touch those bridges).
+and `RefinementContract` touch those bridges; JointWhirP256's linked P-256 schedule pins were deleted in 1a51e1381).
 
 **Mirrors / hand models.** `PanZk.Pancake.Pan.evaluate` is a hand port; it is now related to HOL4
 `panSem$evaluate` by `pan_evaluate_port` under B-19..22 (previously only 79 vector replays). ZkLean's

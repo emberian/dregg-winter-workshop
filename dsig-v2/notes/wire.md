@@ -580,8 +580,8 @@ What the Lean pins become:
   generated `BinZkShipped.lean`: 400 to 384, rows unchanged.
 * `Dsig/Spine/SheetpanIvcBridge.lean:157-171` states its union bound with `4 Q^2 / 2^400`; it
   follows the opening it verifies.
-* The systems that stay at 400 bits keep their statements: `Crypto/JointP256Opening.lean`,
-  `Crypto/CircleP256.lean` (`digestBits := 400`), `ConcreteSecurity/Whir*.lean`.
+* The systems that stay at 400 bits keep their statements: `Crypto/CircleP256.lean`
+  (`digestBits := 400`), `ConcreteSecurity/Whir*.lean`.
 * `Dsig/Digest50.lean` (`BitVec 400`) is the application digest and does not change.
 
 ## 5. One evaluation domain for both modes (an option, costed)

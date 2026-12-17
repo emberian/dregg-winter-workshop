@@ -401,10 +401,11 @@ public I/O); panzk emits these statements in it:
   `src/schedule.rs`. 7,413 lines.
 - **Layer**: host protocol composing two proofs. **Proof systems**: binary half on the dsig ZK
   slab (`XorAndZkCo` + a batched linear co, "the only engine"); P-256 ECDSA by
-  `dsig-circle-p256` (`CircleEcdsaLinked`, Circle-BaseFold + ZK Quad-GKR over `F_{p256}`); linked by
-  a 3-repetition `GF(2^128)` Frigo-shelat MAC over the 768 interface bits `(qx, qy, e)`
-  (`mac.rs:1-25`; `const _: () = assert!(dsig_circle_p256::mac_link::REPS == mac::REPS)`
-  `zk_passkey.rs:43`) [R].
+  `dsig-sidecar`'s linked mode (`P256Linked`, the Lean-emitted circuit `Dsig.Sidecar.P256.circuit`
+  under Circle-BaseFold + ZK Quad-GKR over `F_{p256}`; 83,319 B at `Everyday80`, 160,217 B at
+  `Standard128`, d5928e92f); linked by a 3-repetition `GF(2^128)` Frigo-shelat MAC over the 768
+  interface bits `(qx, qy, e)` (`mac.rs:1-25`;
+  `const _: () = assert!(dsig_sidecar::mac_link::REPS == mac::REPS)` `zk_passkey.rs:48`).
 - **Formats**: XOR-AND text; `cdj_dfa.dsig.cbor` (a `PiopDescriptor`); `.schedule`. Rust
   `glue_gen` regenerates the glue circuit for any shape "mirroring" `PanZk.Passkey.Program`; the
   Lean-emitted `glue_{132,241}_131.xorand.gz` are used only by a test that compares inputs count
@@ -414,9 +415,10 @@ public I/O); panzk emits these statements in it:
   in `ZkPasskeySound.zk_passkey_sound` / `zk_passkey_rbr_sound_qromS`. **Drift [R]**: the
   composed RBR theorem is about a *VOLE-in-the-head* binary half (`ZkPasskeyParams.vole :
   VoleQsRbr.Params`, `deployedQromS := ⟨VoleQsRbr.qromS, MacLink.REPS, 128⟩`,
-  `PZ/Passkey/ZkPasskeySound.lean:205-219`) and a WHIR P-256 opening (`JointWhirP256`, imported
-  `:4`), while the Rust has no VOLE dependency (`panzk-passkey/Cargo.toml`) and uses ZK-Ligero on
-  the slab and Circle-P256 (`PASSKEY.md:28-43`). The Lean composition no longer describes the
+  `PZ/Passkey/ZkPasskeySound.lean:205-219`; its composition with a WHIR P-256 opening through
+  `JointWhirP256` was deleted with the linked `F_p` descriptor in 1a51e1381), while the Rust has no
+  VOLE dependency (`panzk-passkey/Cargo.toml`) and uses ZK-Ligero on the slab and the sidecar's
+  linked P-256 proof. The Lean composition no longer describes the
   deployed system. Also `lib.rs:1` calls the crate "on the semantic zkVM", meaning the
   `SEMANTIC_ZKVM.md` design (M1 lineage), not `sem_vm`.
 - **Used by**: **production**: `dreggference-node` (`src/channel.rs:47-51`, `http_node.rs:6402`),

@@ -145,8 +145,8 @@ Local names used throughout (defined once here):
 - **Security**: `PairParams::staggered_for_tier` computes a schedule at run time and caches it in a
   `Mutex<HashMap>` keyed by `(n_a, n_b, n_rem, grind, tier)` (`pair.rs:139-169`) [R].
 - **Lean**: `WhirShipped.shippedPairs` covers the table `PAIR_PLANS` (equal sizes, `n` = 8..30);
-  the staggered three-commitment schedules have Lean lines only for the two linked P-256 shapes
-  (`dsig-whir/tests/lean_concrete_security.rs:258-271` reads them from `lean/Dsig/Crypto/JointP256Opening.lean`) [R].
+  the staggered three-commitment schedules have no Lean lines: the only two were the linked `F_p`
+  P-256 shapes in `lean/Dsig/Crypto/JointP256Opening.lean`, deleted with that descriptor (1a51e1381).
 - **Used by**: `dsig-piop` `WhirPlan::Pair` "whenever `psi` exists" (`zk.rs:411-418`) [R]; that is every
   hiding-mode descriptor with a bus.
 - **State**: see observation O3 (runtime-computed schedules outside the Lean pin).
@@ -321,11 +321,10 @@ Local names used throughout (defined once here):
   `CollapseProof`, `Ring71TailProof`, `LINKED_PSI_GROUP = 13`, grinding 24/16 bits [R].
 - **Layer**: claim reduction + commitment. **Proof system**: `Fp61` WHIR; `ZKU2` mixes in `Ring71` lattice.
 - **Lean**: none for the unified path: no file under `lean/Dsig/Piop/` mentions `unified`,
-  `EvalCollapse` or `ZKU1` [R grep]; the two P-256 staggered schedules are pinned in
-  `Crypto/JointP256Opening.lean` [R].
-- **Used by**: `dsig-realcrypto/src/p256_link.rs` linked ECDSA (`tests/p256_link.rs:264-296` exercises
-  both targets) [R]. Its own loader test plants a synthetic non-P-256 descriptor that qualifies
-  (`ir/loader/tests.rs:386`) [R].
+  `EvalCollapse` or `ZKU1` [R grep].
+- **Used by**: no pinned descriptor since the linked `F_p` P-256 descriptor (`p256_ecdsa_a_linked`,
+  `dsig-realcrypto/src/p256_link.rs`) was retired (1a51e1381). Its own loader test plants a
+  synthetic non-P-256 descriptor that qualifies (`ir/loader/tests.rs:386`) [R].
 - **State**: see O4.
 
 ### 1.11 Keccak obligations (the PIOP's external seam)
@@ -525,10 +524,9 @@ Local names used throughout (defined once here):
 - **What**: HVZK proofs of standard relations as pinned descriptors, Rust fills columns by name:
   SHA-256 compression (`compileSha256CompressDescriptor 7`, 128 rows); AES-128-GCM tag (`aes128GcmDescriptor m`)
   and GCTR with selective disclosure (`aes128GcmPtDescriptor m n`); P-256 ECDSA (`p256EcdsaDescriptor`,
-  `p256ModmulDescriptor`, layouts `LAYOUT`, `LAYOUT_A`, `LAYOUT_A_SHARED`); P-256 MAC link
-  (`p256_link_r1`, `p256_link_r3`, `Dsig.Emit.P256.Link.linkDescriptor`); ML-DSA-65 verify
+  `p256ModmulDescriptor`, layouts `LAYOUT`, `LAYOUT_A`, `LAYOUT_A_SHARED`); ML-DSA-65 verify
   (`mlDsa65DescriptorK`, with in-descriptor Keccak-f) and its residue variant [R module headers].
-- **Where**: `dsig-realcrypto/src/{sha256_circuit.rs, aes128_gcm_circuit.rs (985), p256_ecdsa_circuit.rs (1082), p256_link.rs (828), mldsa65_circuit.rs (1021), mldsa65_residue_circuit.rs, pinned.rs, proof_size.rs}`;
+- **Where**: `dsig-realcrypto/src/{sha256_circuit.rs, aes128_gcm_circuit.rs (985), p256_ecdsa_circuit.rs (1082), mldsa65_circuit.rs (1021), mldsa65_residue_circuit.rs, pinned.rs, proof_size.rs}`;
   Lean `lean/Dsig/Emit/{Sha256Compress*, Aes128Gcm*, P256*, P256/*, MlDsa*, MlDsa/*, RealCryptoDescriptors}.lean` [R names].
 - **Layer**: program/statement. **Proof system**: `Fp61` hiding PIOP (1.9/1.10).
 - **Lean**: `sha256Compress_sound_block`, `aes128GcmPtDescriptor_sound_key`, `mlDsa65K_sound_witness`,
@@ -538,8 +536,9 @@ Local names used throughout (defined once here):
   i.e. proved on the binary slab) [R grep]; the others only by `dsig-realcrypto` tests/examples and
   `dsig-satkat` (O8) [R grep]. Native primitives (`sha256`, `p256_ecdsa`, `mldsa65`, `mlkem*`) are used
   widely (panzk, aikwua, identity, hfhss) [R].
-- **Overlaps**: P-256 ECDSA is proved three ways: this `Fp61` descriptor, native Circle-P256 (1.25),
-  and VOLE-in-the-head in `panzk-passkey`'s binary half [R `p256_link.rs:4-8`, `circle-p256` headers].
+- **Overlaps**: P-256 ECDSA is proved two ways: this `Fp61` descriptor (standalone) and the
+  sidecar's Lean-emitted circuit over `F_{p256}` (1.25), which is the passkey's P-256 half; the
+  passkey's binary half (VOLE-in-the-head) is tied to it by the MAC link [R `dsig-sidecar` headers].
   SHA-256: this descriptor over WHIR, the same descriptor over the binary slab, and `XorAnd`
   (`panzk-zkvm/src/lib.rs:242-246`) [R].
 
@@ -581,31 +580,32 @@ Local names used throughout (defined once here):
 - **State**: `exfil.rs` and `calltree_exfil.dsig.cbor` removed since 12-05 [R diff]. `net.rs` is
   plaintext loopback framing, not TLS (header) [R].
 
-### 1.25 Circle-P256 (a third proof system)
+### 1.25 `dsig-sidecar` (native-field prover; a third proof system)
 
 - **What**: native proof over `C(F_{p256})` (the circle group of the P-256 base field, 2-adicity 96):
   hiding one-round interleaved Circle-BaseFold PCS, ZK layered "Quad-GKR", a 3-repetition `GF(2^128)`
   MAC link by multiplicative sign encoding, and P-256 ECDSA (`e G + r Q - s R = O`) standalone and
-  passkey-linked [R `lib.rs`, module headers].
-- **Where**: `crates/dsig-circle-p256` (~9.5k): `basefold.rs` (`CircleBaseFoldParams`,
+  passkey-linked, over the Lean-emitted circuit `Dsig.Sidecar.P256.circuit`
+  (`circuits/p256_ecdsa.qcir`). Linked proof of one signature (d5928e92f): 83,319 B at
+  `Everyday80`, 160,217 B at `Standard128`.
+- **Where**: `crates/dsig-sidecar` (was `dsig-circle-p256`, ~13.6k): `basefold.rs` (`CircleBaseFoldParams`,
   `CircleP256Profile::{Everyday80, Standard128}`, `commit/open/verify`), `quad_gkr.rs` (`QuadProgram`,
-  `prove/verify`), `mac_link.rs`, `ecdsa.rs` (`prove_ecdsa`, `verify_ecdsa`, `CircleEcdsaLinked`), `fp256.rs` [R].
+  `prove/verify`), `mac_link.rs`, `linked.rs`, `p256.rs` (`P256Linked`, `P256LinkedProof`), `fp256.rs`.
+  The hand-written `ecdsa.rs` (`CircleEcdsaLinked`) was deleted in cfdb6dafe.
 - **Layer**: commitment+opening, claim reduction, relation, program. **Proof system**: Circle-BaseFold over
   `F_{p256}` (challenges `Fp256` or `Fp256Ext2`); not `Fp61` at all.
 - **Security**: Everyday80: >= 80-bit QROM at `2^40`, BCIKS20 Johnson, `rho = 1/32`, grind 20, 73 queries;
   Standard128: 128-bit QROM, `Fp256Ext2` challenges, grind 22, 100 queries (`basefold.rs` header) [R].
   `basefold.rs` doc says `PAD_SLOTS = 1024` while the constant is `832` (`basefold.rs:35`) [R inconsistent].
-- **Lean**: `lean/Dsig/Crypto/CircleP256.lean` (circle group law, `g96` order, sign encoding,
-  `circleP256_3msm_sound`, `circleP256_ecdsa_sound` with explicit extractors, deployed schedules);
-  `tests/lean_concrete_security.rs` pins parameters against its `#guard_msgs` [R]. The ECDSA theorem is
-  about a Lean statement, not the Rust `QuadProgram`, which `build_ecdsa_template` assembles in Rust
-  (`ecdsa.rs:1220`, `QuadEntry` pushes at `:816-885`) [R]. See O9.
-- **Used by**: `panzk-passkey/src/zk_passkey.rs:23, 866, 919` (`CircleEcdsaLinked::commit_linked`,
-  `verify_linked`) [R]: this, not the `Fp61` P-256 descriptor, is the passkey's prime-field half.
-- **Overlaps**: 1.22's P-256 descriptor and its MAC link. The MAC challenge derivation
-  (`panzk-passkey/mac/v2`) is implemented three times: `circle-p256/src/mac_link.rs:43`,
-  `dsig-realcrypto/src/p256_link.rs:84`, `panzk-passkey`'s `mac`; `dsig-circle-p256` does not depend on
-  `dsig-realcrypto`, and no cross-test of `mac_challenges` was found in either crate (grep) [R/I].
+- **Lean**: `lean/Dsig/Sidecar/P256.lean` (`p256Sidecar_sound`: the emitted circuit holding gives
+  `Rel Q e r s`; FIPS 186-5 verification under the named group-law hypothesis) and
+  `lean/Dsig/Crypto/CircleP256.lean` (circle group law, `g96` order, sign encoding, deployed
+  schedules); `tests/lean_concrete_security.rs` pins parameters against its `#guard_msgs`.
+- **Used by**: `panzk-passkey/src/zk_passkey.rs` (`P256Linked::commit` / `verify`, `P256LinkedProof`,
+  wire magic `PL02`): this is the passkey's P-256 half.
+- **Overlaps**: 1.22's P-256 descriptor. The MAC challenge derivation (`panzk-passkey/mac/v2`) is
+  implemented twice: `dsig-sidecar/src/mac_link.rs` and `panzk-passkey`'s `mac`; the `F_p` copy in
+  `dsig-realcrypto/src/p256_link.rs` was deleted with the linked descriptor (1a51e1381).
   It uses `dsig_binfield::clmul::clmul_u64` (`mac_link.rs:9`) [R].
 
 ### 1.26 `dsig-satkat`: Lean/Rust satisfaction KATs
@@ -712,8 +712,10 @@ Edges, each with its seam.
    `draw_phase2` -> `finish`; verifier `verify_zk2_closed` with a `Phase2Values` callback computing
    second-phase public columns from the challenge [R `zk.rs:44-57, 226-280`]. Lean: `piop_sound_phase2`
    (first-phase columns fixed before `c`) [R]. Used by the P-256 MAC link: the binary half
-   (VOLE-in-the-head) and the `Fp61` half commit the same 768 bits and check MACs under challenges derived
-   by TurboSHAKE from a link string (`p256_link.rs:4-35`) [R].
+   (VOLE-in-the-head) and the `Fp61` half committed the same 768 bits and checked MACs under challenges
+   derived by TurboSHAKE from a link string. That `Fp61` half (`p256_link.rs`) was retired in 1a51e1381;
+   the passkey's P-256 half is the sidecar's linked proof (1.25). `dsig-piop`'s `phase2_parity` KAT
+   still exercises the two-phase path.
 9. **Region IR -> three back ends** (1.15): `compileRegionW` (`Fp61` descriptor), `lowerChecked`
    (`Fp61` hypergraph), `WRegion`/`FutamuraSlabEmit` (SLBC). Rust reaches the second and third only
    through `dsigc serve` or pinned bundles (`dsig-catena/src/bridge.rs` header) [R]. The weld back end
@@ -726,10 +728,10 @@ Edges, each with its seam.
     instantiates this composition in code is unclear [I].
 11. **Hypergraph prover <- `dsig-piop`?** None. `dsig-hypergraph` depends on `dsig-field` and `dsig-whir`
     only (manifest) [R]: its claims go straight to WHIR, not through `Claims`/`Oracle`.
-12. **Pinned P-256 schedules shared across crates.** `lean/Dsig/Crypto/JointP256Opening.lean` pins two
-    staggered schedules that `dsig-whir/tests/lean_concrete_security.rs:258-271` recomputes [R].
+12. **Pinned P-256 schedules shared across crates.** None remain for `Fp61`: the two staggered schedules
+    `JointP256Opening.lean` pinned were deleted with the linked descriptor (1a51e1381).
 13. **Constants that must agree with no shared code**: MAC challenge derivation `panzk-passkey/mac/v2`
-    (three copies, 1.25); Poseidon2 round constants (two Rust copies; dark-coord's checked against Lean
+    (two copies, 1.25); Poseidon2 round constants (two Rust copies; dark-coord's checked against Lean
     `Dsig.Emit.Guardrail.permute`, `dsig-field`'s presumably too) [R/I]; `BinExt = GF(2^64)[Y]/(Y^5+Y^2+1)`
     appears in ring-switch (`lib.rs:6`) and as the `GR(2^128,5)` modulus in `gr128_flow_fba.rs` (header) [R];
     the `n + 2` vs `max(n+2,5)` blinding shape between Lean and Rust (1.9) [R].
@@ -807,16 +809,14 @@ library plus the WHIR-based ring switch, which only `dsig-agg` symphony tick use
 routes exist in opposite directions (WHIR-committed bits -> binary claim; BinPcs-committed bits ->
 `Ext5` claim), with different ZK status [R].
 
-O8. **Most realcrypto descriptor circuits have no production caller.** AES-GCM, P-256 ECDSA (and its
-linked unified form), ML-DSA-65 and residue circuits are called only by `dsig-realcrypto`
-tests/examples and `dsig-satkat` [R grep]; the deployed passkey uses Circle-P256 instead (1.25), and
+O8. **Most realcrypto descriptor circuits have no production caller.** AES-GCM, P-256 ECDSA,
+ML-DSA-65 and residue circuits are called only by `dsig-realcrypto` tests/examples and
+`dsig-satkat` [R grep]; the deployed passkey uses the sidecar (1.25) instead, and
 `aikwua` uses native `mldsa65` verification, not the circuit [R]. They are still the main load on the
 unified/staggered WHIR code paths (O3, O4) [I].
 
-O9. **Law #1 has two visible holes in my area.** Circle-P256's ECDSA circuit is assembled in Rust
-(`ecdsa.rs:1220 build_ecdsa_template`, `QuadEntry` pushes) and appears in no exemption table of
-`law1_ast_gate.rs` [R grep]; the Lean `circleP256_ecdsa_sound` is about a Lean statement, not that
-template [R header]. `veiled_region.rs` says its one-hot-selector lowering "is written in Rust, not
+O9. **Law #1 has one visible hole in my area** (the other, the Rust-assembled Circle-P256 ECDSA
+template, closed in cfdb6dafe: the sidecar loads the Lean-emitted circuit). `veiled_region.rs` says its one-hot-selector lowering "is written in Rust, not
 emitted by the Lean compiler", via `OpenHypergraph::lower_for_veil` (`open_hypergraph.rs:1035-1063`),
 which is not among the `SCOPED_HOMES` items for that file (`law1_ast_gate.rs:141-170`) [R]. Both fit
 the gate's documented blind spot ("specialized prover arithmetic") [R], so the gate passing is not

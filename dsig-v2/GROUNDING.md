@@ -16,7 +16,7 @@ A constraint system is written in Lean, proved sound in Lean, and emitted by `la
 as a canonical RFC 8949 §4.2 dCBOR descriptor. Rust constructs the IR from these bytes through
 `PiopDescriptor::from_canonical_dcbor`, which checks the caller's pinned digest under domain
 `0x21` and validates the descriptor schema. The pins distinguish circuit variants such as GCM
-block counts and linked P-256 relations.
+block counts and P-256 layouts.
 `lake exe dsig-emit --check` compares emitter outputs to the checked-in artifacts.
 For registered satisfaction fixtures, Rust recomputes Lean's expected results with its own field,
 hash, codec and interpreter. The `every_pinned_descriptor_is_registered` test checks coverage of every canonical descriptor.

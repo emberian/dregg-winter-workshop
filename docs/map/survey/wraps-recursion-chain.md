@@ -27,7 +27,7 @@
   `pikkufold.rs`, `circuit.rs`/`gadgets.rs`/`circuit_vm.rs` (the in-circuit verifier), `slab.rs`
   (Solana cursor verifier) beyond its constants; `qsag-agg`'s `zk_hem/v2/*` bodies, `hem_quintic`
   internals and its Lean (`qsag/aeneas/lean-whir`); the `Dsig/Crypto` files outside the lattice
-  and wrap theme (`Bitz*`, `CircleP256`, `JointP256Opening`, `CosetZkBaseFold`, `ZkBaseFold`,
+  and wrap theme (`Bitz*`, `CircleP256`, `CosetZkBaseFold`, `ZkBaseFold`,
   `ZkBitPcs`, `ZkSpine`, `ZkSumcheckChar2`, `PadsInterpolation`, `GaloisRingRlweFba`,
   `HalfDimRingSwitch`, `RingSwitchSubfield`, `Gf162Field`, `Phi71LnpLiteZk` beyond one theorem);
   `Ring71Crt*` (35 kernel-checked CRT chunks, by name only).
