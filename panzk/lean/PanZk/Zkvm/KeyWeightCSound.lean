@@ -16,7 +16,9 @@ the proof, as the field operations are.
 Each loop of `KeyWeightC` is the list fold of `KeyWeight` it was written
 from (`loop_eq`, `sum_eq`, `sumIf_eq`, `prod_eq`), and each state of the
 shifted-range recurrence is the entry of `KeyWeight.shiftedStep`
-(`shState_eq`).
+(`shState_eq`), so the compiled `shifted` is `KeyWeight.shifted` of the
+padded vectors it reads (`shifted_eq`, for lengths below 64 and bases
+whose sums stay below `2^64`).
 -/
 
 namespace PanZk.Zkvm.KeyWeightCSound
@@ -200,6 +202,221 @@ theorem shState_eq (t : Nat) (ht : t < 8) (p00 p01 p10 p11 : Model env) (d lo hi
   obtain ⟨h3, h4⟩ := k_parts s hs xb
   rw [ofNat_beq _ _ (by omega), h1, h3, h4, h2, sel8_eq s hs]; rfl
 
+/-- `n` entries, the first `l` of them the coordinates from `b`, the rest zero. -/
+def pv (x : List E) (b l n : UInt64) : List E :=
+  (List.range n.toNat).map fun u => if u < l.toNat then x.getD (b + UInt64.ofNat u).toNat 0 else 0
+
+@[simp] theorem pv_length (x : List E) (b l n : UInt64) : (pv x b l n).length = n.toNat := by
+  simp [pv]
+
+theorem vat_eq (b l u : UInt64) :
+    (vat (H := Model env) b l u : E) = if u.toNat < l.toNat then env.x.getD (b + u).toNat 0 else 0 := by
+  unfold vat
+  simp only [UInt64.lt_iff_toNat_lt]
+  split
+  · rfl
+  · exact env.gf0
+
+theorem pv_drop (b l n u : UInt64) (hu : u.toNat < n.toNat) :
+    (pv env.x b l n).drop u.toNat = (vat (H := Model env) b l u : E) :: (pv env.x b l n).drop (u.toNat + 1) := by
+  rw [List.drop_eq_getElem_cons (by simp; exact hu)]
+  congr 1
+  simp [pv, vat_eq]
+
+theorem testBit_eq (m n : Nat) : m.testBit n = (m >>> n % 2 == 1) := by
+  rw [Nat.testBit, Nat.one_and_eq_mod_two]; cases Nat.mod_two_eq_zero_or_one (m >>> n) <;> simp_all
+
+theorem bit_eq (x u : UInt64) : bit x u = x.toNat.testBit u.toNat := by
+  unfold bit
+  by_cases h : u < 64
+  · have hu : u.toNat < 64 := by have := UInt64.lt_iff_toNat_lt.1 h; exact this
+    have e1 : (x >>> u &&& 1).toNat = x.toNat >>> u.toNat % 2 := by
+      simp [UInt64.toNat_shiftRight, UInt64.toNat_and, Nat.and_one_is_mod, Nat.mod_eq_of_lt hu]
+    rw [testBit_eq]
+    simp only [h, decide_true, Bool.true_and]
+    rw [← e1]
+    exact ofNat_beq (x >>> u &&& 1) 1 (by decide)
+  · have hu : 64 ≤ u.toNat := by
+      have := mt UInt64.lt_iff_toNat_lt.2 h; have e : (64 : UInt64).toNat = 64 := rfl; omega
+    simp only [h, decide_false, Bool.false_and]
+    exact (Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le x.toNat_lt (Nat.pow_le_pow_right (by omega) hu))).symm
+
+theorem eqBit_eq (y : Model env) (b : Bool) :
+    (eqBit (H := Model env) y b : E) = KeyWeight.eqBit (y : E) b := by
+  cases b <;> simp [eqBit, KeyWeight.eqBit]
+
+theorem list8 (L : List E) (h : L.length = 8) :
+    L = [L.getD 0 0, L.getD 1 0, L.getD 2 0, L.getD 3 0, L.getD 4 0, L.getD 5 0, L.getD 6 0, L.getD 7 0] := by
+  match L, h with
+  | [a0, a1, a2, a3, a4, a5, a6, a7], _ => rfl
+
+theorem shiftedStep_length (dp : List E) (p : Bool → Bool → E) (d lo hi full : Bool) :
+    (KeyWeight.shiftedStep dp p d lo hi full).length = 8 := by
+  simp [KeyWeight.shiftedStep]
+
+theorem shStep_list (p00 p01 p10 p11 : Model env) (d lo hi full : Bool) (d0 d1 d2 d3 d4 d5 d6 d7 : Model env) :
+    KeyWeight.shiftedStep [d0, d1, d2, d3, d4, d5, d6, d7] (fun xb yb => pick xb yb p00 p01 p10 p11) d lo hi full =
+      [(shState (H := Model env) 0 p00 p01 p10 p11 d lo hi full d0 d1 d2 d3 d4 d5 d6 d7 : E),
+        shState (H := Model env) 1 p00 p01 p10 p11 d lo hi full d0 d1 d2 d3 d4 d5 d6 d7,
+        shState (H := Model env) 2 p00 p01 p10 p11 d lo hi full d0 d1 d2 d3 d4 d5 d6 d7,
+        shState (H := Model env) 3 p00 p01 p10 p11 d lo hi full d0 d1 d2 d3 d4 d5 d6 d7,
+        shState (H := Model env) 4 p00 p01 p10 p11 d lo hi full d0 d1 d2 d3 d4 d5 d6 d7,
+        shState (H := Model env) 5 p00 p01 p10 p11 d lo hi full d0 d1 d2 d3 d4 d5 d6 d7,
+        shState (H := Model env) 6 p00 p01 p10 p11 d lo hi full d0 d1 d2 d3 d4 d5 d6 d7,
+        shState (H := Model env) 7 p00 p01 p10 p11 d lo hi full d0 d1 d2 d3 d4 d5 d6 d7] := by
+  rw [list8 _ (shiftedStep_length _ _ _ _ _ _)]
+  simp only [← shState_eq _ (by decide : (0 : Nat) < 8), ← shState_eq _ (by decide : (1 : Nat) < 8),
+    ← shState_eq _ (by decide : (2 : Nat) < 8), ← shState_eq _ (by decide : (3 : Nat) < 8),
+    ← shState_eq _ (by decide : (4 : Nat) < 8), ← shState_eq _ (by decide : (5 : Nat) < 8),
+    ← shState_eq _ (by decide : (6 : Nat) < 8), ← shState_eq _ (by decide : (7 : Nat) < 8)]
+  rfl
+
+theorem pick_eq (ru hu : Model env) :
+    (fun xb yb => pick xb yb (Ops.mul (eqBit ru false) (eqBit hu false)) (Ops.mul (eqBit ru false) (eqBit hu true))
+        (Ops.mul (eqBit ru true) (eqBit hu false)) (Ops.mul (eqBit ru true) (eqBit hu true)) : Bool → Bool → Model env) =
+      fun xb yb => KeyWeight.eqBit (ru : E) xb * KeyWeight.eqBit (hu : E) yb := by
+  funext xb yb
+  cases xb <;> cases yb <;> simp only [pick, mul_def, eqBit_eq] <;> rfl
+
+theorem toNat_succ {u n : UInt64} (h : u < n) : (u + 1).toNat = u.toNat + 1 := by
+  have h' : u.toNat < n.toNat := UInt64.lt_iff_toNat_lt.1 h
+  have hn : n.toNat < 2 ^ 64 := n.toNat_lt
+  rw [UInt64.toNat_add]; simp; omega
+
+/-- `shRun` from bit `u` is `KeyWeight.shiftedRun` on the rest of the two vectors. -/
+theorem shRun_eq (rb rl rn hb hl hn steps delta lo hi : UInt64) (full : Bool)
+    (hst : steps.toNat = min rn.toNat hn.toNat) (u : UInt64) (d0 d1 d2 d3 d4 d5 d6 d7 : Model env) :
+    (shRun (H := Model env) rb rl hb hl steps delta lo hi full u d0 d1 d2 d3 d4 d5 d6 d7 : E) =
+      KeyWeight.at8 (KeyWeight.shiftedRun delta.toNat lo.toNat hi.toNat full u.toNat
+          ((pv env.x rb rl rn).drop u.toNat) ((pv env.x hb hl hn).drop u.toNat)
+          [d0, d1, d2, d3, d4, d5, d6, d7]) 3 +
+        KeyWeight.at8 (KeyWeight.shiftedRun delta.toNat lo.toNat hi.toNat full u.toNat
+          ((pv env.x rb rl rn).drop u.toNat) ((pv env.x hb hl hn).drop u.toNat)
+          [d0, d1, d2, d3, d4, d5, d6, d7]) 7 := by
+  induction u, d0, d1, d2, d3, d4, d5, d6, d7 using @shRun.induct (Model env) (instModel env) rb rl hb hl steps delta lo hi full with
+  | case1 u d0 d1 d2 d3 d4 d5 d6 d7 h ru hu p00 p01 p10 p11 db lb hb' ih =>
+    rw [shRun, dite_eq_left_of_eq_true (eq_true h)]
+    have hu' : u.toNat < steps.toNat := UInt64.lt_iff_toNat_lt.1 h
+    dsimp only
+    simp only [ru, hu, p00, p01, p10, p11, db, lb, hb'] at ih
+    refine Eq.trans ih ?_
+    rw [toNat_succ h, pv_drop rb rl rn u (by omega), pv_drop hb hl hn u (by omega)]
+    simp only [KeyWeight.shiftedRun]
+    rw [← pick_eq, shStep_list, bit_eq, bit_eq, bit_eq]
+  | case2 u d0 d1 d2 d3 d4 d5 d6 d7 h =>
+    rw [shRun, dite_eq_right_of_eq_false (eq_false h)]
+    have hu' : steps.toNat ≤ u.toNat := by have := mt UInt64.lt_iff_toNat_lt.2 h; omega
+    have : (pv env.x rb rl rn).drop u.toNat = [] ∨ (pv env.x hb hl hn).drop u.toNat = [] := by
+      rcases Nat.le_total rn.toNat hn.toNat with e | e
+      · left; apply List.drop_eq_nil_of_le; simp; omega
+      · right; apply List.drop_eq_nil_of_le; simp; omega
+    rcases this with e | e <;> rw [e] <;> simp [KeyWeight.shiftedRun, KeyWeight.at8] <;> rfl
+
+theorem pow2_toNat (l : UInt64) (hl : l.toNat < 64) : (pow2 l).toNat = 2 ^ l.toNat := by
+  unfold pow2
+  simp [UInt64.toNat_shiftLeft, Nat.shiftLeft_eq, Nat.mod_eq_of_lt hl]
+  exact Nat.pow_lt_pow_right (by decide : 1 < 2) hl
+
+theorem beq_toNat (a b : UInt64) : (a == b) = (a.toNat == b.toNat) := by
+  by_cases h : a = b
+  · subst h; simp
+  · have : a.toNat ≠ b.toNat := fun e => h (UInt64.toNat_inj.1 e)
+    rw [beq_eq_false_iff_ne.2 h, beq_eq_false_iff_ne.2 this]
+
+theorem prodMap_congr {α : Type} (xs : List α) (f g : α → E) (h : ∀ a ∈ xs, f a = g a) :
+    KeyWeight.prodMap xs f = KeyWeight.prodMap xs g := by
+  induction xs with
+  | nil => rfl
+  | cons a xs ih =>
+    simp only [KeyWeight.prodMap, List.foldr_cons] at *
+    rw [h a (List.mem_cons_self ..), ih fun b hb => h b (List.mem_cons_of_mem _ hb)]
+
+theorem eqPair_eq (xs ys : List E) :
+    KeyWeight.eqPair xs ys =
+      KeyWeight.prodMap (List.range (min xs.length ys.length)) fun u => 1 + xs.getD u 0 + ys.getD u 0 := by
+  induction xs generalizing ys with
+  | nil => simp [KeyWeight.eqPair, KeyWeight.prodMap]
+  | cons x xs ih =>
+    cases ys with
+    | nil => simp [KeyWeight.eqPair, KeyWeight.prodMap]
+    | cons y ys =>
+      rw [KeyWeight.eqPair, ih, show min (x :: xs).length (y :: ys).length = min xs.length ys.length + 1 by
+        simp [Nat.min_def]; split <;> omega, List.range_succ_eq_map]
+      simp [KeyWeight.prodMap, List.foldr_map]
+
+theorem pv_getD (b l n : UInt64) (k : Nat) (hk : k < n.toNat) :
+    (pv env.x b l n).getD k 0 = (vat (H := Model env) b l (UInt64.ofNat k) : E) := by
+  have hk' : k < 2 ^ 64 := Nat.lt_trans hk n.toNat_lt
+  simp [pv, hk, vat_eq, UInt64.toNat_ofNat_of_lt' hk']
+
+theorem min_toNat (a b : UInt64) : (min a b).toNat = min a.toNat b.toNat := by
+  rw [UInt64.min_def]
+  by_cases h : a ≤ b
+  · simp only [h, ite_true, Nat.min_eq_left (UInt64.le_iff_toNat_le.1 h)]
+  · have h' := mt UInt64.le_iff_toNat_le.2 h
+    simp only [h, ite_false, Nat.min_eq_right (Nat.le_of_lt (Nat.lt_of_not_le h'))]
+
+theorem eqPair_eq' (rb rl rn hb hl hn : UInt64) :
+    (eqPair (H := Model env) rb rl rn hb hl hn : E) = KeyWeight.eqPair (pv env.x rb rl rn) (pv env.x hb hl hn) := by
+  unfold eqPair
+  rw [prod_eq, eqPair_eq]
+  simp only [pv_length, min_toNat]
+  apply prodMap_congr
+  intro k hk
+  have hk := List.mem_range.1 hk
+  rw [pv_getD rb rl rn k (by omega), pv_getD hb hl hn k (by omega)]
+  simp only [add_def, one_def]
+
+theorem ini_list (c : Prop) [Decidable c] :
+    [(ini (H := Model env) (if c then 3 else 2) 0 : E), ini (if c then 3 else 2) 1,
+      ini (if c then 3 else 2) 2, ini (if c then 3 else 2) 3, ini (if c then 3 else 2) 4,
+      ini (if c then 3 else 2) 5, ini (if c then 3 else 2) 6, ini (if c then 3 else 2) 7] =
+      (List.range 8).map fun s => if s == 2 + (decide c).toNat then (1 : E) else 0 := by
+  by_cases h : c <;> simp [h, ini, List.range, List.range.loop]
+
+theorem add_toNat {a b : UInt64} (h : a.toNat + b.toNat < 2 ^ 64) : (a + b).toNat = a.toNat + b.toNat := by
+  rw [UInt64.toNat_add, Nat.mod_eq_of_lt h]
+
+theorem sub_toNat {a b : UInt64} (h : b.toNat ≤ a.toNat) : (a - b).toNat = a.toNat - b.toNat :=
+  UInt64.toNat_sub_of_le _ _ (UInt64.le_iff_toNat_le.2 h)
+
+theorem shifted_eq (rb rl rn hb hl hn baseR baseRho count : UInt64)
+    (hrn : rn.toNat < 64) (hR : baseR.toNat + count.toNat < 2 ^ 64)
+    (hRho : baseRho.toNat + 2 ^ rn.toNat < 2 ^ 64) :
+    (shifted (H := Model env) rb rl rn hb hl hn baseR baseRho count : E) =
+      KeyWeight.shifted (pv env.x rb rl rn) (pv env.x hb hl hn) baseR.toNat baseRho.toNat count.toNat := by
+  have hp := pow2_toNat rn hrn
+  unfold shifted KeyWeight.shifted
+  simp only [pv_length, beq_toNat, hp, UInt64.toNat_zero, Bool.and_eq_true, beq_iff_eq]
+  by_cases h0 : count.toNat = 0
+  · simp [h0]
+  by_cases h1 : rn.toNat = 0
+  · simp [h0, h1]
+  by_cases h2 : baseR.toNat = 0 ∧ baseRho.toNat = 0 ∧ count.toNat = 2 ^ rn.toNat
+  · have hz : (2 : Nat) ^ rn.toNat ≠ 0 := Nat.ne_of_gt (Nat.two_pow_pos _)
+    simp only [h1, h2, hz, ite_false, ite_true, and_self]
+    exact eqPair_eq' rb rl rn hb hl hn
+  · simp only [h0, h1, h2, ite_false]
+    have hmod : (baseR % pow2 rn).toNat = baseR.toNat % 2 ^ rn.toNat := by
+      rw [UInt64.toNat_mod, hp]
+    have hpos : 0 < 2 ^ rn.toNat := Nat.two_pow_pos _
+    have hlt : baseR.toNat % 2 ^ rn.toNat < 2 ^ rn.toNat := Nat.mod_lt _ hpos
+    have hd : ((baseRho + pow2 rn - baseR % pow2 rn) % pow2 rn).toNat =
+        (baseRho.toNat + 2 ^ rn.toNat - baseR.toNat % 2 ^ rn.toNat) % 2 ^ rn.toNat := by
+      have ha : (baseRho + pow2 rn).toNat = baseRho.toNat + 2 ^ rn.toNat := by rw [add_toNat] <;> omega
+      rw [UInt64.toNat_mod, sub_toNat, ha, hp, hmod] <;> omega
+    have he : (baseR + count).toNat = baseR.toNat + count.toNat := add_toNat hR
+    rw [shRun_eq rb rl rn hb hl hn _ _ _ _ _ (min_toNat rn hn), ini_list]
+    simp only [hd, he, UInt64.toNat_zero, List.drop_zero]
+    have h2' : ¬((baseR.toNat = 0 ∧ baseRho.toNat = 0) ∧ count.toNat = 2 ^ rn.toNat) :=
+      fun ⟨⟨a, b⟩, c⟩ => h2 ⟨a, b, c⟩
+    simp only [h2', ite_false]
+    have hb : (baseR.toNat + count.toNat == 2 ^ rn.toNat) = decide (baseR.toNat + count.toNat = 2 ^ rn.toNat) := by
+      by_cases e : baseR.toNat + count.toNat = 2 ^ rn.toNat <;> simp [e]
+    simp only [hb, beq_iff_eq]
+
 end model
+
+#assert_std_axioms shifted_eq
 
 end PanZk.Zkvm.KeyWeightCSound
