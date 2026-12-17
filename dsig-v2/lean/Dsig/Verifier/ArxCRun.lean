@@ -294,7 +294,61 @@ theorem onePlus_eq (t : Tok env) (xb lo hi : UInt64) (hl : lo ≤ hi)
   show add one (t.s.getD (xb + lo + UInt64.ofNat q).toNat zero) = _
   rw [u_add (by rw [u_add (by omega), u_ofNat (by omega)]; omega), u_add (by omega), u_ofNat (by omega)]
 
-#assert_std_axioms top_eq getD_flatMap pins_eq draws_eq recvs_eq loop_inv cubicRounds_eq pointOf_eq
+/-! ## `eq` -/
+
+open Dsig.Piop.Twist (eqBit eqPoints) in
+/-- The compiled `eqTerm`'s `1 - x - y + x y + x y` is `eqBit x y`. -/
+theorem eqTerm_eq (x y : F) : add (add (sub (sub one x) y) (mul x y)) (mul x y) = eqBit x y := by
+  unfold eqBit
+  simp only [sub_eq_add_neg, left_distrib, right_distrib, one_mul, mul_one, neg_mul, mul_neg, neg_add, neg_neg]
+  rw [← add_assoc (add one (neg x)) (neg y) (mul x y), add_comm (mul x y)]
+
+open Dsig.Piop.Twist (eqBit eqPoints) in
+theorem eqPoints_snoc : ∀ (l l' : List F) (a b : F), l.length = l'.length →
+    eqPoints (l ++ [a]) (l' ++ [b]) = mul (eqPoints l l') (eqBit a b)
+  | [], [], a, b, _ => by
+    show mul (eqBit a b) one = mul one (eqBit a b)
+    rw [mul_one, one_mul]
+  | x :: l, y :: l', a, b, h => by
+    show mul (eqBit x y) (eqPoints (l ++ [a]) (l' ++ [b])) = mul (mul (eqBit x y) (eqPoints l l')) (eqBit a b)
+    rw [eqPoints_snoc l l' a b (by simpa using h), mul_assoc]
+  | [], _ :: _, _, _, h => absurd h (by simp)
+  | _ :: _, [], _, _, h => absurd h (by simp)
+
+open Dsig.Piop.Twist (eqBit eqPoints) in
+/-- `eqFrom` multiplies `acc` by `eq` of the first `k` entries from `xb` and from `yb`. -/
+theorem eqFrom_eq (t : Tok env) (xb yb : UInt64) (hb : xb.toNat + 2 ^ 32 < 2 ^ 64 ∧ yb.toNat + 2 ^ 32 < 2 ^ 64) :
+    ∀ (n : Nat) (k : UInt64) (acc : Model env), k.toNat = n → n < 2 ^ 32 →
+      (ArxC.eqFrom (H := Model env) t xb yb k acc : F)
+        = mul (eqPoints (vec t.s xb.toNat n) (vec t.s yb.toNat n)) (acc : F)
+  | 0, k, acc, hk, _ => by
+    rw [ArxC.eqFrom, dite_eq_right_of_eq_false (eq_false (by
+      intro h; have := UInt64.lt_iff_toNat_lt.1 h; simp at this; omega))]
+    show (acc : F) = mul one acc
+    rw [one_mul]
+  | n + 1, k, acc, hk, hn => by
+    have hpos : 0 < k := UInt64.lt_iff_toNat_lt.2 (by simp; omega)
+    have hk1 : (k - 1).toNat = n := by
+      rw [UInt64.toNat_sub_of_le _ _ (UInt64.le_iff_toNat_le.2 (by simp; omega))]; simp; omega
+    rw [ArxC.eqFrom, dite_eq_left_of_eq_true (eq_true hpos), eqFrom_eq t xb yb hb n (k - 1) _ hk1 (by omega)]
+    unfold ArxC.eqTerm
+    simp only [mul_def, add_def, sub_def, one_def, get_def]
+    rw [eqTerm_eq, u_add (by rw [hk1]; omega), u_add (by rw [hk1]; omega), hk1]
+    unfold vec
+    rw [List.range_succ, List.map_append, List.map_append, List.map_singleton, List.map_singleton,
+      eqPoints_snoc _ _ _ _ (by simp), mul_assoc]
+
+open Dsig.Piop.Twist (eqBit eqPoints) in
+/-- **`eqVec` is `eq_eval`** of the `n` entries from `xb` and from `yb`. -/
+theorem eqVec_eq (t : Tok env) (xb yb n : UInt64) (hn : n.toNat < 2 ^ 32)
+    (hb : xb.toNat + 2 ^ 32 < 2 ^ 64 ∧ yb.toNat + 2 ^ 32 < 2 ^ 64) :
+    (ArxC.eqVec (H := Model env) t xb yb n : F) = eqPoints (vec t.s xb.toNat n.toNat) (vec t.s yb.toNat n.toNat) := by
+  unfold ArxC.eqVec
+  rw [eqFrom_eq t xb yb hb n.toNat n _ rfl hn]
+  exact mul_one _
+
+
+#assert_std_axioms eqTerm_eq eqPoints_snoc eqFrom_eq eqVec_eq top_eq getD_flatMap pins_eq draws_eq recvs_eq loop_inv cubicRounds_eq pointOf_eq
   pow_eq onePlus_eq
 
 end Dsig.Verifier.ArxCRun
