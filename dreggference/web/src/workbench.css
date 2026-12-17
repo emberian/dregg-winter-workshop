@@ -101,7 +101,7 @@
 .df-source span {color:#8affa5;font-size:15px}
 .df-footer a:hover {color:#0b6aaa;transform:translateY(-1px)}
 .df-footer .df-source:hover {color:#fff}
-@media(max-width:1360px) {
+@media(max-width:1560px) {
   #find-page kbd,#find-page span {display:none}
   #find-page {padding:5px}
   .df-top .df-end {gap:9px}
