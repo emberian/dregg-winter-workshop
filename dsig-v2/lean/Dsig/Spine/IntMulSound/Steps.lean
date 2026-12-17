@@ -16,8 +16,9 @@ come in `G` row groups over the same `2^n` rows; group `g` has a variable-base t
   (`Q = Σ_c eq(γ, c) q_c^(2^j_c)`), the sent product bases `Âbar_k = Abar_k~(r2)` and the sent
   `B_k = Σ_{c ∈ k} W_c(r2) b_c~(r2)` (`bSum`), through the batching `γ` of the Frobenius images
   of all columns (`kb` flips) and one cubic sum-check over the rows of
-  `Σ_x Σ_c W_c(x) (1 + b_c(x) (Abar(x) + 1))`, `W_c(x) = eq(γ, c) eq(r1_(g(c)), x)^(2^j_c)`
-  (`3 n` flips), whose final check is `frobCheck`.
+  `Σ_x Σ_c W_c(x) (1 + b_c(x) (Abar(x) + 1))`, `W_c(x) = eq(γ, c) eq(r1_(g(c)), x)^(2^j_c)`,
+  each round received as `[c0, c2, c3]` with `c1` from the claim (`scRedC`, `3 n` flips), whose
+  final check is `frobCheck`.
 * `selLeaf_mle`: the leaves `sel(bit, G)` of the base and linear trees, with public constants
   `G`, have the extension `1 + Σ_col eq(ρ, col) (G_col + 1) bit_col~(r)`; the receiver does not
   check the leaves: `L = s + 1` goes to the bit batching as a claim.
@@ -608,7 +609,7 @@ def colRed (C : Cols R) (q : Nat → R) (n kb : Nat) (kbg : Nat → Nat) (carry 
     (zeroRed kb (dTab C q n) (ok3 C q n kbg carry))).comp
     (Red.step 4 (twistStep C) (fun o => ok3 C q n kbg carry o.1 && decide (o.2.length = kb)
       && decide (mle (dTab C q n o.1) o.2 = zero)))).comp
-    (scRed 6 n (fun _ => 3) (fun x : Ctx4 R => frobTerms C (colPt C n x.1.1) x.1.2 C.LB)
+    (scRedC 6 n 3 (fun x : Ctx4 R => frobTerms C (colPt C n x.1.1) x.1.2 C.LB)
       (ok4 C q n kb kbg carry))).comp
     (Red.step 5 (frobFinal C n) (scOut n (fun x : Ctx4 R => frobTerms C (colPt C n x.1.1) x.1.2 C.LB)
       (ok4 C q n kb kbg carry)))
@@ -694,7 +695,7 @@ theorem colRed_sound (h2 : Char2 R) (C : Cols R) (hC : C.OK) (q : Nat → R) (n 
         simp only [dTab, ite_eq_left hc]
         rw [sub_char2 h2, sqIter_add_char2 h2, left_distrib, left_distrib]
       rw [sumTo_congr _ e, sumTo_add, sumTo_add, ← hQ, ← hT, add_self_char2 h2])
-  have sc := scRed_sound (R := R) 6 n (fun _ => 3)
+  have sc := scRedC_sound (R := R) 6 n 3 (by decide)
     (fun x : Ctx4 R => frobTerms C (colPt C n x.1.1) x.1.2 C.LB)
     (ok4 C q n kb kbg carry) (fun x => frobTerms_valid C _ _ _)
     (fun x t ht i => frobTerms_deg C _ _ _ t ht i)

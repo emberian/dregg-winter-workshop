@@ -11,7 +11,8 @@ variables: `e_R(s)` is the bit itself.
 
 Step 6 batches the `NG` claims by the powers of one challenge `η` into
 `T = Σ_g η^g vals_g = Σ_R η^grp(R) Σ_s coef_R(s) e_R(s)` and runs a quadratic sum-check over the
-six variables `j` of the bit within a word: `Σ_j Σ_(R,u) w_(R,u)(j) S_(R,u)(j)` with
+six variables `j` of the bit within a word (like the two below, its rounds are received as
+`[c0, c2]` with `c1` from the claim, `scRedC`): `Σ_j Σ_(R,u) w_(R,u)(j) S_(R,u)(j)` with
 `w_(R,u)(j) = η^grp(R) coef_R(j + 64 u)` and `S_(R,u)(j) = e_R(j + 64 u)`, over the segment's
 runs and the mask's runs. Its last claim `f` is the segment part plus the mask part; each part
 is, with no message from the prover, a sum over its segment's words `Σ_w Ω[w] bits~(θ, w)`
@@ -388,7 +389,7 @@ def bitOut (G H : Words) (A Bm : Runs X R) (ok : X → Bool)
     && decide (o.2.2 = mle (H.bitsAt o.1.1.1.2) o.2.1)
 
 /-- Steps 6 and 7: `η`, the target `T`, the quadratic sum-check over the six bit variables
-(rounds of step `16`), the split (step `19`), the quadratic sum-check over the `m` segment word
+(rounds of step `16`, each `[c0, c2]`), the split (step `19`), the quadratic sum-check over the `m` segment word
 variables (rounds of step `17`), the segment value (step `18`), the quadratic sum-check over the
 `mm` mask word variables (rounds of step `20`), the mask value (step `21`). -/
 def bitRed (G H : Words) (A Bm : Runs X R) (B : Batch X R) (ok : X → Bool) :
@@ -396,16 +397,16 @@ def bitRed (G H : Words) (A Bm : Runs X R) (B : Batch X R) (ok : X → Bool) :
   ((((((powRed B.NG (B.defects G H A Bm) (okP G H A Bm ok)).comp
     (Red.step 0 (fun c (_ : List R) => some (c, B.target c.1 c.2))
       (fun c => okP G H A Bm ok c.1 && decide (UniPoly.eval ⟨B.defects G H A Bm c.1⟩ c.2 = zero)))).comp
-    (scRed 16 6 (fun _ => 2) (fun c : X × R => bitAll G H A Bm c.1 c.2)
+    (scRedC 16 6 2 (fun c : X × R => bitAll G H A Bm c.1 c.2)
       (fun c => okP G H A Bm ok c.1))).comp
     (Red.step 19 splitStep (scOut 6 (fun c : X × R => bitAll G H A Bm c.1 c.2)
       (fun c => okP G H A Bm ok c.1)))).comp
-    ((scRed 17 G.m (fun _ => 2) (fun c : ((X × R) × List R) × R => A.gatherTerms G c.1.1.1 c.1.1.2 c.1.2)
+    ((scRedC 17 G.m 2 (fun c : ((X × R) × List R) × R => A.gatherTerms G c.1.1.1 c.1.1.2 c.1.2)
       (okS G H A Bm ok)).comp
     (Red.step 18 (segFinal G A) (scOut G.m
       (fun c : ((X × R) × List R) × R => A.gatherTerms G c.1.1.1 c.1.1.2 c.1.2) (okS G H A Bm ok))))).comp
     (Red.step 0 (fun o (_ : List R) => some (o, o.1.2)) (segOut G H A Bm ok))).comp
-    ((scRed 20 H.m (fun _ => 2)
+    ((scRedC 20 H.m 2
       (fun o : (((X × R) × List R) × R) × List R × R => Bm.gatherTerms H o.1.1.1.1 o.1.1.1.2 o.1.1.2)
       (okM G H A Bm ok)).comp
     (Red.step 21 (maskFinal H Bm) (scOut H.m
@@ -451,7 +452,8 @@ theorem bitRed_sound (G H : Words) (hG : G.OK) (hH : H.OK) (A Bm : Runs X R) (B 
     rcases ht with ht | ht
     · exact A.bitTerms_shape G c.1 c.2 G.M t ht
     · exact Bm.bitTerms_shape H c.1 c.2 H.M t ht
-  have sc1 := scRed_sound (R := R) 16 6 (fun _ => 2) (fun c : X × R => bitAll G H A Bm c.1 c.2)
+  have sc1 := scRedC_sound (R := R) 16 6 2 (by decide)
+    (fun c : X × R => bitAll G H A Bm c.1 c.2)
     (fun c => okP G H A Bm ok c.1)
     (fun c => terms2_valid _ (bitShape c)) (fun c => terms2_deg _ (bitShape c))
   have sp := Red.step_sound (R := R) 19 splitStep
@@ -472,7 +474,7 @@ theorem bitRed_sound (G H : Words) (hG : G.OK) (hH : H.OK) (A Bm : Runs X R) (B 
       show o.2.2 = add (cubeSum (A.gatherTerms G o.1.1 o.1.2 o.2.1) G.m)
         (cubeSum (Bm.gatherTerms H o.1.1 o.1.2 o.2.1) H.m)
       rw [← hseg, ← hmask, sub_add_cancel])
-  have sc2 := scRed_sound (R := R) 17 G.m (fun _ => 2)
+  have sc2 := scRedC_sound (R := R) 17 G.m 2 (by decide)
     (fun c : ((X × R) × List R) × R => A.gatherTerms G c.1.1.1 c.1.1.2 c.1.2) (okS G H A Bm ok)
     (fun c => gather_valid G A _ _ _) (fun c => gather_deg G A _ _ _)
   have f1 := Red.step_sound (R := R) 18 (segFinal G A)
@@ -496,7 +498,7 @@ theorem bitRed_sound (G H : Words) (hG : G.OK) (hH : H.OK) (A Bm : Runs X R) (B 
       simp only [scIn, okM, Bool.and_eq_true, decide_eq_true_eq] at hout
       simp only [segOut, okS, Bool.and_eq_true, decide_eq_true_eq]
       exact ⟨⟨⟨hout.1.1.1, hout.2⟩, hout.1.1.2⟩, hout.1.2⟩)
-  have sc3 := scRed_sound (R := R) 20 H.m (fun _ => 2)
+  have sc3 := scRedC_sound (R := R) 20 H.m 2 (by decide)
     (fun o : (((X × R) × List R) × R) × List R × R => Bm.gatherTerms H o.1.1.1.1 o.1.1.1.2 o.1.1.2)
     (okM G H A Bm ok) (fun c => gather_valid H Bm _ _ _) (fun c => gather_deg H Bm _ _ _)
   have f2 := Red.step_sound (R := R) 21 (maskFinal H Bm)

@@ -32,6 +32,9 @@ second claim alongside, `Red.step_sound` is a check on a message with no challen
 * `scRed_sound`: the sum-check of a sum of products of tables
   (`Dsig.Piop.Twist.sumcheck_flip_bound` with the round polynomials of
   `Dsig.Piop.Twist.TwistMultilinear`).
+* `scRedC_sound`: the same sum-check with each round received as the multiplier sends it,
+  `[c0, c2, …, cD]` with `c1 = claim - c0 - c0 - c2 - … - cD` (`roundCoeffs`), through the
+  full-form strategy `scStratC` and `scRed_sound`; `Plan.chain` runs every sum-check this way.
 * `affine_agree_le`: two affine functions that differ at `0` or `1` agree at most once (the
   line step of a tree layer, `vlineRed_sound` in `Dsig.Spine.IntMulSound.Tree`).
 * `powRed_sound`: values claimed zero, batched by the powers of one challenge (degree flips).
