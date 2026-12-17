@@ -215,10 +215,9 @@ fn transparent_leaf_trace_replays() {
     let claims: usize = trace.claims.iter().map(Vec::len).sum();
     assert_eq!(trace.closing_export_start(), claims * 5 * (bit_vars + 1));
     let committed_vars = child.layout().unwrap().committed_vars();
-    assert_eq!(trace.tiling.len(), claims, "one tiling weight per table claim");
     assert_eq!(trace.opening_claims.len(), 1, "the q22 layout batches its claims");
     assert_eq!(trace.opening_claims[0].0.len(), committed_vars);
-    assert_eq!(exports.len(), trace.closing_export_start() + 5 * (claims + committed_vars + 1));
+    assert_eq!(exports.len(), trace.closing_export_start() + 5 * (committed_vars + 1));
     assert_eq!(starts.len(), trace.runs.len());
 }
 
@@ -280,9 +279,7 @@ fn transparent_fixture_files_match() {
         let [run, family, words @ ..] = &tokens[..] else { continue };
         if [*run, *family] == ["end", "closing"] {
             let words: Vec<u64> = words.iter().map(|w| number(w)).collect();
-            let bit_vars = child.layout().unwrap().bit_vars() as u64;
-            let batch_vars = trace.opening_claims.first().map_or(0, |(point, _)| point.len()) as u64;
-            assert_eq!(words, [bit_vars, batch_vars, trace.tiling.len() as u64], "runs.txt line {line:?}");
+            assert_eq!(words, trace.closing_parameters(), "runs.txt line {line:?}");
             continue;
         }
         if run.starts_with('#') || !trace.run_shapes.iter().any(|s| s.1 == *family) {

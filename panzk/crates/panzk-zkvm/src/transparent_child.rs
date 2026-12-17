@@ -87,10 +87,9 @@ pub struct TransparentChildTrace {
     /// `SimdBinExtMulCo::transparent_shape` (a field run whose system is bound by its segment;
     /// one bound by its digest has no parameters and no entry).
     pub run_shapes: Vec<(usize, String, Vec<u64>)>,
-    /// The claim batch's inputs a parent reads from the exports stream: per table claim, in
-    /// claim order, its tiling weight at the batch's point (`SlabVerifier::collect_tiling_advice`;
-    /// empty when the layout batches nothing).
-    pub tiling: Vec<BinExt>,
+    /// What the claim batch reads of the layout to weigh each table claim at the batch's point
+    /// (`dsig_slab::Layout::tiling_shape`): the tiling part of [`Self::closing_parameters`].
+    pub tiling: Vec<u64>,
     /// The claims the opening is checked against (`SlabVerifier::opening_claims`): under a
     /// batched layout one, the batch's point (`committed_vars` coordinates) and value.
     pub opening_claims: Vec<Claim>,
@@ -104,7 +103,7 @@ struct RunLog {
     end: Option<RunCursor>,
     opening_start: Option<RunCursor>,
     run_shapes: Vec<(usize, String, Vec<u64>)>,
-    tiling: Option<Vec<BinExt>>,
+    tiling: Option<Vec<u64>>,
     opening_claims: Vec<Claim>,
 }
 
@@ -158,13 +157,12 @@ pub(crate) fn run_shape(family: &str, shape: impl FnOnce() -> Option<Vec<u64>>) 
     });
 }
 
-/// Every coprocessor run was accepted; the claim batch follows on `t`. `tiling` gives each
-/// table claim's tiling weight at the batch's point (computed on a copy of the transcript, off
-/// the tap); evaluated only while a recording is active.
-pub(crate) fn runs_end(t: &BinTranscript, tiling: impl FnOnce() -> Option<Vec<BinExt>>) {
+/// Every coprocessor run was accepted; the claim batch follows on `t`. `tiling` gives the
+/// layout's `tiling_shape`; evaluated only while a recording is active.
+pub(crate) fn runs_end(t: &BinTranscript, tiling: impl FnOnce() -> Vec<u64>) {
     log(|l| {
         l.end = Some(RunCursor::at("end", t));
-        l.tiling = tiling();
+        l.tiling = Some(tiling());
     });
 }
 
@@ -214,7 +212,7 @@ impl SemVmProgram {
             end: log.end.expect("an accepted verification passed the end of its runs"),
             opening_start: log.opening_start.expect("an accepted verification reached its opening"),
             run_shapes: log.run_shapes,
-            tiling: log.tiling.expect("an accepted claim batch has its tiling weights"),
+            tiling: log.tiling.expect("an accepted verification passed the end of its runs"),
             opening_claims: log.opening_claims,
         })
     }
@@ -264,8 +262,8 @@ impl TransparentChildTrace {
     /// `c0` first. A run's part is, for each of its table claims in order, the point's
     /// coordinates and then the value; whatever else a run exports later follows its table
     /// claims, before the next run's first word. After the last run's part comes the claim
-    /// batch's part ([`Self::closing_export_start`]): the tiling weights ([`Self::tiling`]), then
-    /// each opening claim's point and value ([`Self::opening_claims`]).
+    /// batch's part ([`Self::closing_export_start`]): each opening claim's point and value
+    /// ([`Self::opening_claims`]).
     pub fn exports(&self) -> (Vec<u64>, Vec<usize>) {
         let mut words = Vec::new();
         let push = |words: &mut Vec<u64>, x: &BinExt| words.extend(x.0.iter().map(|limb| limb.0));
@@ -276,7 +274,6 @@ impl TransparentChildTrace {
                 point.iter().chain([value]).for_each(|x| push(&mut words, x));
             }
         }
-        self.tiling.iter().for_each(|x| push(&mut words, x));
         for (point, value) in &self.opening_claims {
             point.iter().chain([value]).for_each(|x| push(&mut words, x));
         }
@@ -286,6 +283,25 @@ impl TransparentChildTrace {
     /// The first word of the claim batch's part of the exports stream: past every run's part.
     pub fn closing_export_start(&self) -> usize {
         5 * self.claims.iter().flatten().map(|(point, _)| point.len() + 1).sum::<usize>()
+    }
+
+    /// The parameters of the Lean closing step (`PanZk.Zkvm.TransparentClosing`, the `closing`
+    /// line of `shape.txt`): the claims' variables, the batch point's variables, the number of
+    /// table claims, [`Self::tiling`], then per table claim in claim order two words: the set of
+    /// coordinates of its point that are the constants zero or one (bit `i` for coordinate `i`),
+    /// and those constants' bits. The step checks each such coordinate against its constant.
+    pub fn closing_parameters(&self) -> Vec<u64> {
+        let claims: Vec<&Claim> = self.claims.iter().flatten().collect();
+        let claim_vars = claims.first().map_or(0, |(point, _)| point.len());
+        let batch_vars = self.opening_claims.first().map_or(0, |(point, _)| point.len());
+        let mut out = vec![claim_vars as u64, batch_vars as u64, claims.len() as u64];
+        out.extend(&self.tiling);
+        for (point, _) in claims {
+            let bits = |c: BinExt| point.iter().enumerate().filter(|&(_, &x)| x == c).fold(0u64, |acc, (i, _)| acc | 1 << i);
+            let ones = bits(BinExt::ONE);
+            out.extend([bits(BinExt::ZERO) | ones, ones]);
+        }
+        out
     }
 
     /// The heap a book reads this trace from, as arena words (cell `c` is words `2c, 2c + 1`),
@@ -431,8 +447,8 @@ impl TransparentChild<'_> {
         writeln!(shape, "squeeze_blocks {}", trace.squeezed.len()).unwrap();
         writeln!(shape, "calls {}", trace.calls.len()).unwrap();
         writeln!(shape, "export_words {}", exports.len()).unwrap();
-        let batch_vars = trace.opening_claims.first().map_or(0, |(point, _)| point.len());
-        writeln!(shape, "closing {} {batch_vars} {}", layout.bit_vars(), trace.tiling.len()).unwrap();
+        let closing: Vec<String> = trace.closing_parameters().iter().map(u64::to_string).collect();
+        writeln!(shape, "closing {}", closing.join(" ")).unwrap();
         let mut at = 0;
         for (name, words) in self.header_parts()? {
             writeln!(shape, "header {name} {at} {words}").unwrap();
