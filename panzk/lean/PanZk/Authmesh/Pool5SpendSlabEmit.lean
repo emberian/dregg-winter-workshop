@@ -178,6 +178,87 @@ theorem SlotResolved.occupied {d : Nat} {leaves : Pool} {cm : List (BitVec 64)} 
   · exact absurd he hne
   · exact hs
 
+/-! ## Soundness from a fixed entry state
+
+`SlabSound w m P` holds from every builder state, so its postcondition can only speak of the
+returned handles. The spend-family circuits allocate each input's opening as the first words of
+the input's gadget; to say that a decoded opening is the trace's own words, a postcondition must
+name those words, which needs the state the gadget starts from. `SlabSoundAt w s m P` fixes it.
+-/
+
+namespace SlabAt
+open Dsig.Compiler.SlabDsl
+
+/-- Words `b, b + 1, ..., b + n - 1` of the trace `w`. -/
+def wordsAt (w : Nat → BitVec 64) (b : Nat) : Nat → List (BitVec 64)
+  | 0 => []
+  | n + 1 => w b :: wordsAt w (b + 1) n
+
+@[simp] theorem wordsAt_length (w : Nat → BitVec 64) (b n : Nat) : (wordsAt w b n).length = n := by
+  induction n generalizing b with
+  | zero => rfl
+  | succ n ih => simp [wordsAt, ih]
+
+theorem wordsAt_congr {f g : Nat → BitVec 64} :
+    ∀ {b n : Nat}, (∀ i, b ≤ i → i < b + n → f i = g i) → wordsAt f b n = wordsAt g b n
+  | _, 0, _ => rfl
+  | b, n + 1, h => by
+    simp only [wordsAt]
+    rw [h b (Nat.le_refl _) (by omega),
+      wordsAt_congr (fun i h1 h2 => h i (by omega) (by omega))]
+
+theorem allocRangeWords_vals (w : Nat → BitVec 64) :
+    ∀ (b n : Nat), (allocRangeWords b n).map (fun x => x.val w) = wordsAt w b n
+  | _, 0 => rfl
+  | b, n + 1 => by
+    simp only [allocRangeWords, List.map_cons, wordsAt, allocRangeWords_vals w (b + 1) n]
+    rfl
+
+/-- `m` run from the builder state `s`, with every row of the resulting state satisfied by `w`,
+returns a value satisfying `P`. -/
+def SlabSoundAt (w : Nat → BitVec 64) {α : Type} (s : SlabSt) (m : SlabM α) (P : α → Prop) :
+    Prop :=
+  (m.run s).2.RowsSat w → P (m.run s).1
+
+theorem SlabSound.at {w : Nat → BitVec 64} {α : Type} {m : SlabM α} {P : α → Prop}
+    (h : SlabSound w m P) (s : SlabSt) : SlabSoundAt w s m P :=
+  h.hold s
+
+/-- Sequencing from a fixed state: the continuation runs from the state `m` leaves, and sees the
+handle `m` returned together with that state. -/
+theorem SlabSoundAt.bind {w : Nat → BitVec 64} {α β : Type} {s : SlabSt} {m : SlabM α}
+    {k : α → SlabM β} {P : α → Prop} {Goal : β → Prop} (hm : SlabSoundAt w s m P)
+    (hk : ∀ a s', (a, s') = m.run s → P a → SlabSoundAt w s' (k a) Goal) :
+    SlabSoundAt w s (m >>= k) Goal := by
+  intro hsat
+  simp only [SlabM.run_bind] at hsat ⊢
+  have hrows : (m.run s).2.RowsSat w := fun r hr =>
+    hsat r (((k (m.run s).1).lawful (m.run s).2).rows_sub r hr)
+  exact hk _ _ rfl (hm hrows) hsat
+
+/-- A satisfying trace of `SlabM.build m` satisfies every postcondition `m` has from the empty
+state. -/
+theorem SlabM.run_soundAt {w : Nat → BitVec 64} {α : Type} {m : SlabM α} {P : α → Prop}
+    (hspec : SlabSoundAt w SlabSt.empty m P) {pubIo : List (BitVec 64)}
+    (hsat : (SlabM.build m).Sat pubIo w) : P (m.run SlabSt.empty).1 := by
+  obtain ⟨_, hand, _, _⟩ := (sat_iff_pubIo (SlabM.build m) pubIo w).1 hsat
+  exact hspec ((toCircuit_rows_iff w _).1 hand)
+
+theorem allocPrivWord_run {s s' : SlabSt} {x : WWord} (e : (x, s') = allocPrivWord.run s) :
+    x = ⟨s.nextWord⟩ ∧ s'.nextWord = s.nextWord + 1 :=
+  ⟨congrArg Prod.fst e, congrArg (fun p => p.2.nextWord) e⟩
+
+theorem allocPrivVec_run (w : Nat → BitVec 64) {n : Nat} {s s' : SlabSt} {x : WVec n}
+    (e : (x, s') = (allocPrivVec n).run s) :
+    x.vals w = wordsAt w s.nextWord n ∧ s'.nextWord = s.nextWord + n := by
+  refine ⟨?_, congrArg (fun p => p.2.nextWord) e⟩
+  have hx : x = ⟨allocRangeWords s.nextWord n, allocRangeWords_length s.nextWord n⟩ :=
+    congrArg Prod.fst e
+  rw [hx]
+  exact allocRangeWords_vals w s.nextWord n
+
+end SlabAt
+
 /-! ## Word Layout (Bit-Identical to `dreggference_wire::pool5::Pool5SpendWitness`) -/
 
 def range4 (base : Nat) : List Nat := [base, base + 1, base + 2, base + 3]

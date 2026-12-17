@@ -17,6 +17,7 @@ open PanZk.Authmesh.PoolSpend (poolDomain)
 open PanZk.Authmesh.UniformBlindVc (absorbIntoSlotW)
 open PanZk.Authmesh.Pool5JoinSplitAndPoi (JsHash)
 open PanZk.Authmesh.Keccak256Slab
+open PanZk.Authmesh.Pool5Spend.SlabAt
 
 set_option autoImplicit false
 
@@ -156,10 +157,42 @@ theorem tPorts_sound (w : Nat → BitVec 64) (h : Boundaries w) :
   rw [e0, hout 1 (by decide), hout 2 (by decide), hout 3 (by decide)]
   rfl
 
+/-- Input `1`'s gadget starts at word `400` of the logical circuit. -/
+theorem in1Base_eq : evmJsIn1Base kPorts tPorts depth evmJsPub evmJsBodyEntry = 400 := by
+  set_option maxRecDepth 100000 in rfl
+
+/-- Below `kBase 0 = 1024` the relocation is the identity. -/
+theorem physical_of_lt {i : Nat} (h : i < 1024) : physical i = i := by
+  unfold physical kBase
+  rw [ite_eq_left (by omega)]
+
+/-- An input opening at a logical base below the port region sits at the same table words. -/
+theorem evmJsInputAt_physical (table : Nat → BitVec 64) {b : Nat} (hb : b + 24 ≤ 1024) {d : Nat}
+    {poolRoot poolScope txAsset nf : List (BitVec 64)} {inVal : Nat}
+    {v : ValidEvmJsInput d poolRoot poolScope txAsset nf inVal}
+    (h : EvmJsInputAt (table ∘ physical) b v) : EvmJsInputAt table b v := by
+  have e : ∀ i, b ≤ i → i < b + 24 → (table ∘ physical) i = table i := fun i _ hi => by
+    simp only [Function.comp_apply, physical_of_lt (show i < 1024 by omega)]
+  have ew : ∀ k n, k + n ≤ 24 → wordsAt (table ∘ physical) (b + k) n = wordsAt table (b + k) n :=
+    fun k n hkn => wordsAt_congr fun i h1 h2 => e i (by omega) (by omega)
+  obtain ⟨a1, a2, a3, a4, a5, a6, a7, a8, a9⟩ := h
+  refine ⟨fun hd => ?_, fun hd => ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  · rw [← e b (Nat.le_refl _) (by omega)]; exact a1 hd
+  · rw [← e b (Nat.le_refl _) (by omega)]; exact a2 hd
+  · rw [← ew 2 4 (by omega)]; exact a3
+  · rw [← ew 6 4 (by omega)]; exact a4
+  · rw [← ew 10 4 (by omega)]; exact a5
+  · rw [← e (b + 14) (by omega) (by omega), ← e (b + 15) (by omega) (by omega)]; exact a6
+  · rw [← ew 16 4 (by omega)]; exact a7
+  · rw [← ew 20 3 (by omega)]; exact a8
+  · rw [← e (b + 23) (by omega) (by omega)]; exact a9
+
 /-- Soundness of the JSP1 glue rows for every statement and table, given
 `Checkpoints` on the port words. That hypothesis is the Keccak relation the
 Rust in-place coprocessor proves on the same table; no Lean theorem
-discharges it. -/
+discharges it. The spend's two input openings (dummy flag, `skSpend`,
+`guardRoot`, `asset`, amount, `appTag`, `salt`, `leafIdx`) are the table's own
+words from `48` and from `400` (`EvmJsInputAt`). -/
 theorem compact_sat_implies_valid
     (poolScope poolRoot nf0 nf1 cmOut0 cmOut1 cmOut2 pubAsset pubOut recipient memoHash :
       List (BitVec 64))
@@ -171,29 +204,24 @@ theorem compact_sat_implies_valid
     (hsat : (compact logical).Sat
       (mkEvmJsPubIo poolScope poolRoot nf0 nf1 cmOut0 cmOut1 cmOut2 pubAsset pubOut recipient
         memoHash) table) :
-    Nonempty (ValidPool5JoinSplitEvm depth poolScope poolRoot nf0 nf1 cmOut0 cmOut1 cmOut2 pubAsset
-      pubOut recipient memoHash) := by
+    ∃ V : ValidPool5JoinSplitEvm depth poolScope poolRoot nf0 nf1 cmOut0 cmOut1 cmOut2 pubAsset
+      pubOut recipient memoHash,
+      EvmJsInputAt table 48 V.in0 ∧ EvmJsInputAt table 400 V.in1 := by
   have ports := checkpoints.boundaries
   let w := table ∘ physical
   have hl : logical.Sat (mkEvmJsPubIo poolScope poolRoot nf0 nf1 cmOut0 cmOut1 cmOut2 pubAsset
       pubOut recipient memoHash) w := lift_rows _ _ _ hsat
-  have hSpec : SlabSoundPub w (pool5JoinSplitEvmM kPorts tPorts depth)
-      (fun out => out.toPubIo w)
-      (fun out => Nonempty (ValidPool5JoinSplitEvm depth (out.poolScope.vals w) (out.poolRoot.vals w)
-        (out.nf0.vals w) (out.nf1.vals w) (out.cmOut0.vals w) (out.cmOut1.vals w)
-        (out.cmOut2.vals w) (out.pubAsset.vals w) (out.pubOut.vals w) (out.recipient.vals w)
-        (out.memoHash.vals w))) := by
-    unfold pool5JoinSplitEvmM
-    refine (allocEvmJsPub_pubSound w).then_priv
-      (fun pub s => pool5JoinSplitEvmBody_pubIoRev kPorts tPorts depth pub s)
-      (fun pub s => by rw [pool5JoinSplitEvmBody_fst])
-      (fun pub _ => ?_)
-    refine (pool5JoinSplitEvmBody_sound w kPorts tPorts depth (by decide)
-      (kPorts_sound w ports) (tPorts_sound w ports) pub).weaken fun out ⟨hEq, hValid⟩ => ?_
-    rwa [hEq]
-  obtain ⟨hio, hValid⟩ := SlabM.run_sound hSpec hl
-  exact evmJsValid_of_pubIo depth w poolScope poolRoot nf0 nf1 cmOut0 cmOut1 cmOut2 pubAsset pubOut
-    recipient memoHash h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 _ hio hValid
+  obtain ⟨hio, -⟩ := SlabM.run_sound (pool5JoinSplitEvmM_pubSound w kPorts tPorts depth) hl
+  have hpos := SlabM.run_soundAt (pool5JoinSplitEvmM_soundAt w kPorts tPorts depth (by decide)
+    (kPorts_sound w ports) (tPorts_sound w ports)) hl
+  obtain ⟨e1, e2, e3, e4, e5, e6, e7, e8, e9, e10, e11⟩ :=
+    evmJsPubIo_eq w poolScope poolRoot nf0 nf1 cmOut0 cmOut1 cmOut2 pubAsset pubOut recipient
+      memoHash h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 _ hio
+  subst e1 e2 e3 e4 e5 e6 e7 e8 e9 e10 e11
+  obtain ⟨V, hv0, hv1⟩ := hpos
+  rw [in1Base_eq] at hv1
+  exact ⟨V, evmJsInputAt_physical table (by decide) hv0,
+    evmJsInputAt_physical table (by decide) hv1⟩
 
 def portIndex (s off j : Nat) : Nat :=
   physical ((if s < kCount then kBase s else tBase (s - kCount)) + off + j)
