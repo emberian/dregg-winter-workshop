@@ -277,4 +277,359 @@ theorem fresh_eq (p : UInt64) : fresh (Model env) p = (decTranscript env.w).fres
 
 end widths
 
+/-! ## The public target and the weights -/
+
+section weights
+
+variable {env : Env}
+
+theorem trTarget_eq (z : UInt64) (eta : Model env) (hs : TrSmall env.w) :
+    (trTarget (H := Model env) z eta : E) =
+      KeyWeight.trTarget env.c (decTranscript env.w) (pv env.x z 16 16) eta := by
+  unfold trTarget KeyWeight.trTarget
+  simp only [rd_eq, mono_eq, trLiftWidth_eq hs, add_def, mul_def, gf_def]
+  congr 2
+  · rw [sum_eq]
+    simp only [decTranscript]
+    rw [sumMap_recs']
+    apply sumMap_congr
+    intro k hk
+    have hk := List.mem_range.1 hk
+    obtain ⟨hb, hl⟩ := hs.consts _ (by simp only [decTranscript]; exact mem_recs.2 ⟨k, hk, rfl⟩)
+    simp only [recs_length] at hb hl
+    rw [sumIf_eq, sumMap_recs]
+    apply sumMap_congr
+    intro i hi
+    have hi := List.mem_range.1 hi
+    have hi' : (UInt64.ofNat i).toNat = i := ofNat_toNat_lt' hi
+    simp only [one_mul_u, ite_ne0, mul_def, gf_def]
+    by_cases h0 : (env.w (env.w (env.w 28 + 3 * UInt64.ofNat k + 2) + UInt64.ofNat i)).toNat = 0
+    · have : env.w (env.w (env.w 28 + 3 * UInt64.ofNat k + 2) + UInt64.ofNat i) = 0 := UInt64.toNat_inj.1 h0
+      simp [this]
+    · have : env.w (env.w (env.w 28 + 3 * UInt64.ofNat k + 2) + UInt64.ofNat i) ≠ 0 := fun e => h0 (by rw [e]; rfl)
+      simp only [h0, this, ite_false]
+      rw [add_toNat (by rw [hi']; omega), hi']
+  · congr 2
+    rw [sum_eq]
+    apply sumMap_congr
+    intro p hp
+    have hp := List.mem_range.1 hp
+    have := hs.tCalls
+    have e : (UInt64.ofNat p * 16).toNat = p * 16 := by
+      rw [mul_toNat (by rw [ofNat_toNat_lt' hp]; show _ * 16 < _; omega), ofNat_toNat_lt' hp]; rfl
+    rw [e]
+  · rw [sum_eq]
+    simp only [decTranscript]
+    rw [sumMap_recs']
+    apply sumMap_congr
+    intro k hk
+    have hk := List.mem_range.1 hk
+    obtain ⟨h1, h2, h3, h4⟩ := hs.pads _ (by simp only [decTranscript]; exact mem_recs.2 ⟨k, hk, rfl⟩)
+    simp only [decPadRun] at h1 h2 h3 h4 ⊢
+    rw [sum_eq]
+    apply sumMap_congr
+    intro i hi
+    have hi := List.mem_range.1 hi
+    have hi' : (UInt64.ofNat i).toNat = i := ofNat_toNat_lt' hi
+    have m := lt28_mul (a := i) (by omega) h2
+    have e1 : (UInt64.ofNat i * env.w (env.w 26 + 4 * UInt64.ofNat k + 1)).toNat =
+        i * (env.w (env.w 26 + 4 * UInt64.ofNat k + 1)).toNat := by
+      rw [mul_toNat (by rw [hi']; omega), hi']
+    have e2 : (env.w (env.w 26 + 4 * UInt64.ofNat k) + UInt64.ofNat i * env.w (env.w 26 + 4 * UInt64.ofNat k + 1)).toNat =
+        (env.w (env.w 26 + 4 * UInt64.ofNat k)).toNat + i * (env.w (env.w 26 + 4 * UInt64.ofNat k + 1)).toNat := by
+      rw [add_toNat (by rw [e1]; omega), e1]
+    have eb : ((env.w (env.w 26 + 4 * UInt64.ofNat k) + UInt64.ofNat i * env.w (env.w 26 + 4 * UInt64.ofNat k + 1)) *
+        16).toNat = ((env.w (env.w 26 + 4 * UInt64.ofNat k)).toNat + i * (env.w (env.w 26 + 4 * UInt64.ofNat k + 1)).toNat) * 16 := by
+      rw [mul_toNat (by rw [e2]; show _ * 16 < _; omega), e2]; rfl
+    by_cases h16 : (env.w (env.w 26 + 4 * UInt64.ofNat k + 3)).toNat = 16
+    · have : env.w (env.w 26 + 4 * UInt64.ofNat k + 3) = 16 := UInt64.toNat_inj.1 h16
+      simp only [this, h16, beq_self_eq_true, ↓reduceIte, mul_def]
+      rw [eb]
+      simp only [show (16 : UInt64).toNat = 16 from rfl, ↓reduceIte]
+    · have : (env.w (env.w 26 + 4 * UInt64.ofNat k + 3) == 16) = false := by
+        rw [beq_toNat]; simpa using h16
+      simp only [this, h16, Bool.false_eq_true, ↓reduceIte]
+      rw [add_toNat (by rw [eb]; omega), eb]
+
+theorem lin2 (a i c : UInt64) (ha : a.toNat < 2 ^ 62) (hi : i.toNat < 2 ^ 28) (hc : c.toNat < 2 ^ 28) :
+    (a + i * c).toNat = a.toNat + i.toNat * c.toNat := by
+  have m := lt28_mul hi hc
+  rw [add_toNat (by rw [mul_toNat (by omega)]; omega), mul_toNat (by omega)]
+
+theorem vat_getD' (b n u : UInt64) (k : Nat) (h : u.toNat = k) :
+    (vat (H := Model env) b n u : E) = (pv env.x b n n).getD k 0 := by
+  subst h; exact (pv_getD_full b n u).symm
+
+theorem segOffset_lt (hl : LinkSmall env.w) (s : UInt64) : (segOffset (Model env) s).toNat < 2 ^ 28 := by
+  unfold segOffset
+  simp only [rd_eq]
+  by_cases h : s < env.w 1
+  · simp only [h, ite_true]; exact (hl.segs s h).2
+  · simp only [h, ite_false]; simp
+
+theorem segVars_lt (hl : LinkSmall env.w) (s : UInt64) : (segVars (Model env) s).toNat < 64 := by
+  unfold segVars
+  simp only [rd_eq]
+  by_cases h : s < env.w 1
+  · simp only [h, ite_true]; exact (hl.segs s h).1
+  · simp only [h, ite_false]; simp
+
+theorem trWeight_eq (z : UInt64) (eta : Model env) (hb hn : UInt64) (hh : hn.toNat < 32) (h11 : 11 ≤ hn.toNat)
+    (hs : TrSmall env.w) (hl : LinkSmall env.w) :
+    (trWeight (H := Model env) z eta hb hn : E) =
+      KeyWeight.trWeight env.c (decLayout env.w) (decTranscript env.w) (pv env.x z 16 16) eta (pv env.x hb hn hn) := by
+  have hseg := hl.segs
+  unfold trWeight KeyWeight.trWeight
+  simp only [rd_eq, mono_eq, trLiftWidth_eq hs, add_def, mul_def, fresh_eq, zero_def, one_def, eqIdx_def]
+  rw [tildeGf_eq _ _ _ (by omega)]
+  have h6 : (pv env.x hb hn hn).drop 6 = pv env.x (hb + 6) (sub0 hn 6) (sub0 hn 6) :=
+    pv_drop_k (k := 6) _ _ (by omega) (by decide)
+  have h11' : (pv env.x hb hn hn).drop 11 = pv env.x (hb + 11) (sub0 hn 11) (sub0 hn 11) :=
+    pv_drop_k (k := 11) _ _ (by omega) (by decide)
+  have e5 : (pv env.x (hb + 6) (sub0 hn 6) (sub0 hn 6)).take 5 =
+      pv env.x (hb + 6) (min 5 (sub0 hn 6)) (min 5 (sub0 hn 6)) := pv_take_min (k := 5) _ _
+  rw [h6, h11', e5]
+  congr 2
+  congr 1
+  · -- the chain
+    by_cases h24 : (env.w 24).toNat = 0
+    · have : env.w 24 = 0 := UInt64.toNat_inj.1 h24
+      simp [this, decTranscript]
+    have h24' : (env.w 24 == 0) = false := by simp [beq_toNat, h24]
+    have h24'' : ¬ (decTranscript env.w).tCalls = 0 := h24
+    simp only [h24', h24'', Bool.false_eq_true, ↓reduceIte]
+    congr 1
+    · rw [vat_getD' hb hn 10 10 rfl, prod_eq]
+      congr 2
+      · apply prodMap_congr
+        intro i hi
+        have hi := List.mem_range.1 hi
+        have h4 : (4 : UInt64).toNat = 4 := rfl
+        have hi' : (UInt64.ofNat i).toNat = i := ofNat_toNat (by omega)
+        rw [vat_getD' hb hn (6 + UInt64.ofNat i) (6 + i) (by rw [add_toNat (by rw [hi']; show 6 + _ < _; omega), hi']; rfl),
+          vat_getD' z 16 (UInt64.ofNat i) i hi']
+    · rw [sum_eq]
+      apply sumMap_congr
+      intro p hp
+      have hp := List.mem_range.1 hp
+      have hp' : (UInt64.ofNat p).toNat = p := ofNat_toNat_lt' hp
+      have ht := hs.tCalls
+      have hoff := segOffset_lt hl (env.w 23)
+      have hvar := segVars_lt hl (env.w 23)
+      have e16 : (16 * UInt64.ofNat p).toNat = 16 * p := by
+        rw [mul_toNat (by rw [hp']; show 16 * _ < _; omega), hp']; rfl
+      have hfirst : (segOffset (Model env) (env.w 23) / pow2 11).toNat =
+          ((decLayout env.w).seg (decTranscript env.w).keccakSeg).offset / 2 ^ 11 := by
+        rw [UInt64.toNat_div, pow2_toNat _ (by decide), segOffset_toNat]; rfl
+      have hhalf : (pow2 (sub0 (segVars (Model env) (env.w 23)) 12)).toNat =
+          2 ^ (((decLayout env.w).seg (decTranscript env.w).keccakSeg).vars - 12) := by
+        rw [pow2_toNat _ (by rw [sub0_toNat]; omega), sub0_toNat, segVars_toNat]; rfl
+      have hfl : ((decLayout env.w).seg (decTranscript env.w).keccakSeg).offset / 2 ^ 11 < 2 ^ 17 := by
+        rw [← hfirst, UInt64.toNat_div, pow2_toNat _ (by decide)]; show _ / 2048 < _; omega
+      have hhl : 2 ^ (((decLayout env.w).seg (decTranscript env.w).keccakSeg).vars - 12) ≤ 2 ^ 63 := by
+        rw [← hhalf]; rw [pow2_toNat _ (by rw [sub0_toNat]; omega)]
+        exact Nat.pow_le_pow_right (by decide) (by rw [sub0_toNat]; omega)
+      have ea : (segOffset (Model env) (env.w 23) / pow2 11 + UInt64.ofNat p).toNat =
+          ((decLayout env.w).seg (decTranscript env.w).keccakSeg).offset / 2 ^ 11 + p := by
+        rw [add_toNat (by rw [hfirst, hp']; omega), hfirst, hp']
+      rw [e16, ea, hp']
+      congr 1
+      by_cases hf : (decTranscript env.w).fresh p = true
+      · simp only [hf, ↓reduceIte]
+        grind
+      · have hp0 : p ≠ 0 := fun e => hf (by simp [Transcript.fresh, e])
+        simp only [hf, Bool.false_eq_true, ↓reduceIte]
+        have e3 : (segOffset (Model env) (env.w 23) / pow2 11 + pow2 (sub0 (segVars (Model env) (env.w 23)) 12) +
+            UInt64.ofNat p).toNat = ((decLayout env.w).seg (decTranscript env.w).keccakSeg).offset / 2 ^ 11 +
+              2 ^ (((decLayout env.w).seg (decTranscript env.w).keccakSeg).vars - 12) + p := by
+          rw [add_toNat (by rw [add_toNat (by rw [hfirst, hhalf]; omega), hfirst, hhalf, hp']; omega),
+            add_toNat (by rw [hfirst, hhalf]; omega), hfirst, hhalf, hp']
+        rw [sub_toNat (by rw [e3]; show 1 ≤ _; omega), e3]
+        rfl
+  · -- the witness spans
+    rw [sum_eq]
+    simp only [decTranscript]
+    rw [sumMap_recs']
+    apply sumMap_congr
+    intro j hj
+    have hj := List.mem_range.1 hj
+    obtain ⟨h1, h2, h3, h4, h5, h7⟩ := hs.spans _ (by simp only [decTranscript]; exact mem_recs.2 ⟨j, hj, rfl⟩)
+    simp only [decSpan] at h1 h2 h3 h4 h5 h7 ⊢
+    rw [sum_eq]
+    apply sumMap_congr
+    intro i hi
+    have hi := List.mem_range.1 hi
+    have hi' : (UInt64.ofNat i).toNat = i := ofNat_toNat_lt' hi
+    have hws := wordStart_lt (env := env) (env.w (env.w 35 + 8 * UInt64.ofNat j + 1)) (fun s h => (hseg s h).2)
+    have eo : (env.w (env.w 35 + 8 * UInt64.ofNat j) + UInt64.ofNat i * env.w (env.w 35 + 8 * UInt64.ofNat j + 5)).toNat =
+        (env.w (env.w 35 + 8 * UInt64.ofNat j)).toNat + i * (env.w (env.w 35 + 8 * UInt64.ofNat j + 5)).toNat := by
+      rw [lin2 _ _ _ (by omega) (by rw [hi']; omega) h5, hi']
+    have ew : (wordStart (Model env) (env.w (env.w 35 + 8 * UInt64.ofNat j + 1)) + env.w (env.w 35 + 8 * UInt64.ofNat j + 2) + UInt64.ofNat i * env.w (env.w 35 + 8 * UInt64.ofNat j + 3)).toNat =
+        (decLayout env.w).wordStart (env.w (env.w 35 + 8 * UInt64.ofNat j + 1)).toNat + (env.w (env.w 35 + 8 * UInt64.ofNat j + 2)).toNat + i * (env.w (env.w 35 + 8 * UInt64.ofNat j + 3)).toNat := by
+      rw [lin2 _ _ _ (by rw [add_toNat (by rw [wordStart_toNat]; omega), wordStart_toNat]; omega)
+        (by rw [hi']; omega) h3, add_toNat (by rw [wordStart_toNat]; omega), wordStart_toNat, hi']
+    have m1 := lt28_mul (a := i) (by omega) h5
+    have m2 := lt28_mul (a := i) (by omega) h3
+    by_cases hz : env.w (env.w 35 + 8 * UInt64.ofNat j + 6) = 0
+    · have hz' : (env.w (env.w 35 + 8 * UInt64.ofNat j + 6) != 0) = false := by simp [hz]
+      simp only [hz', Bool.false_eq_true, ↓reduceIte, KeyWeight.WitnessSpan.words]
+      rw [sum_eq]
+      apply sumMap_congr
+      intro k hk
+      have hk := List.mem_range.1 hk
+      have hk' : (UInt64.ofNat k).toNat = k := ofNat_toNat_lt' hk
+      rw [add_toNat (by rw [eo, hk']; omega), eo, hk', add_toNat (by rw [ew, hk']; omega), ew, hk']
+    · have hz' : (env.w (env.w 35 + 8 * UInt64.ofNat j + 6) != 0) = true := by simp [hz]
+      simp only [hz', ↓reduceIte, KeyWeight.WitnessSpan.words]
+      have e5 : (5 * env.w (env.w 35 + 8 * UInt64.ofNat j + 7)).toNat = 5 * (env.w (env.w 35 + 8 * UInt64.ofNat j + 7)).toNat :=
+        mul_toNat (by show 5 * _ < _; omega)
+      rw [sum_eq, e5]
+      apply sumMap_congr
+      intro k hk
+      have hk := List.mem_range.1 hk
+      have hk' : (UInt64.ofNat k).toNat = k := ofNat_toNat (by omega)
+      have ek : (UInt64.ofNat k / 5 * 8).toNat = k / 5 * 8 := by
+        rw [mul_toNat (by rw [UInt64.toNat_div, hk']; show _ / 5 * 8 < _; omega), UInt64.toNat_div, hk']; rfl
+      have ek2 : (UInt64.ofNat k % 5).toNat = k % 5 := by rw [UInt64.toNat_mod, hk']; rfl
+      have ea1 : ((wordStart (Model env) (env.w (env.w 35 + 8 * UInt64.ofNat j + 1)) + env.w (env.w 35 + 8 * UInt64.ofNat j + 2) + UInt64.ofNat i * env.w (env.w 35 + 8 * UInt64.ofNat j + 3)) + UInt64.ofNat k / 5 * 8).toNat = (wordStart (Model env) (env.w (env.w 35 + 8 * UInt64.ofNat j + 1)) + env.w (env.w 35 + 8 * UInt64.ofNat j + 2) + UInt64.ofNat i * env.w (env.w 35 + 8 * UInt64.ofNat j + 3)).toNat + k / 5 * 8 := by
+        rw [add_toNat (by rw [ew, ek]; omega), ek]
+      have hm5 := Nat.mod_lt k (by decide : 5 > 0)
+      have ea2 : ((wordStart (Model env) (env.w (env.w 35 + 8 * UInt64.ofNat j + 1)) + env.w (env.w 35 + 8 * UInt64.ofNat j + 2) + UInt64.ofNat i * env.w (env.w 35 + 8 * UInt64.ofNat j + 3)) + UInt64.ofNat k / 5 * 8 + UInt64.ofNat k % 5).toNat = (wordStart (Model env) (env.w (env.w 35 + 8 * UInt64.ofNat j + 1)) + env.w (env.w 35 + 8 * UInt64.ofNat j + 2) + UInt64.ofNat i * env.w (env.w 35 + 8 * UInt64.ofNat j + 3)).toNat + k / 5 * 8 + k % 5 := by
+        rw [add_toNat (by rw [ea1, ek2, ew]; omega), ea1, ek2]
+      rw [add_toNat (by rw [eo, hk']; omega), eo, hk', ea2, ew]
+  · -- the constant table
+    by_cases h29 : env.w 29 = 0
+    · simp [h29, decTranscript]
+    have h29' : (env.w 29 == 0) = false := by simp [h29]
+    simp only [h29', Bool.false_eq_true, ↓reduceIte, decTranscript]
+    have hws := wordStart_lt (env := env) (env.w 30) (fun s h => (hseg s h).2)
+    have htb := hs.tableBase
+    rw [sum_eq, sumMap_recs']
+    apply sumMap_congr
+    intro j hj
+    have hj := List.mem_range.1 hj
+    obtain ⟨h1, h2, ho⟩ := hs.entries ⟨(env.w 30).toNat, (env.w 31).toNat, recs env.w 32 33 4 (decEntry env.w)⟩
+      (by simp [decTranscript, h29']) _ (mem_recs.2 ⟨j, hj, rfl⟩)
+    simp only [decEntry] at h1 h2 ho ⊢
+    rw [sum_eq]
+    apply sumMap_congr
+    intro k hk
+    have hk := List.mem_range.1 hk
+    have hk' : (UInt64.ofNat k).toNat = k := ofNat_toNat_lt' hk
+    congr 1
+    · rw [sum_eq, sumMap_recs']
+      apply sumMap_congr
+      intro o hoo
+      have hoo := List.mem_range.1 hoo
+      obtain ⟨o1, o2, o3⟩ := ho _ (mem_recs.2 ⟨o, hoo, rfl⟩)
+      simp only at o1 o2 o3 ⊢
+      rw [sum_eq]
+      apply sumMap_congr
+      intro i hi
+      have hi := List.mem_range.1 hi
+      have hi' : (UInt64.ofNat i).toNat = i := ofNat_toNat_lt' hi
+      have m := lt28_mul (a := i) (by omega) o2
+      have e1 : (env.w (env.w (env.w 33 + 4 * UInt64.ofNat j + 3) + 3 * UInt64.ofNat o) + UInt64.ofNat i * env.w (env.w (env.w 33 + 4 * UInt64.ofNat j + 3) + 3 * UInt64.ofNat o + 1)).toNat =
+          (env.w (env.w (env.w 33 + 4 * UInt64.ofNat j + 3) + 3 * UInt64.ofNat o)).toNat + i * (env.w (env.w (env.w 33 + 4 * UInt64.ofNat j + 3) + 3 * UInt64.ofNat o + 1)).toNat := by
+        rw [lin2 _ _ _ (by omega) (by rw [hi']; omega) o2, hi']
+      rw [add_toNat (by rw [e1, hk']; omega), e1, hk']
+    · have e1 : (wordStart (Model env) (env.w 30) + env.w 31).toNat =
+          (decLayout env.w).wordStart (env.w 30).toNat + (env.w 31).toNat := by
+        rw [add_toNat (by rw [wordStart_toNat]; omega), wordStart_toNat]
+      have e2 : (wordStart (Model env) (env.w 30) + env.w 31 + env.w (env.w 33 + 4 * UInt64.ofNat j)).toNat =
+          (decLayout env.w).wordStart (env.w 30).toNat + (env.w 31).toNat + (env.w (env.w 33 + 4 * UInt64.ofNat j)).toNat := by
+        rw [add_toNat (by rw [e1]; omega), e1]
+      rw [add_toNat (by rw [e2, hk']; omega), e2, hk']
+
+theorem sqWeight_eq (q hb hn : UInt64) (hh : hn.toNat < 32) (h11 : 11 ≤ hn.toNat)
+    (hs : TrSmall env.w) (hl : LinkSmall env.w) :
+    (sqWeight (H := Model env) q hb hn : E) =
+      KeyWeight.sqWeight env.c (decLayout env.w) (decSqueeze env.w) (pv env.x q 16 16) (pv env.x hb hn hn) := by
+  have hseg := hl.segs
+  unfold sqWeight KeyWeight.sqWeight
+  simp only [rd_eq, mono_eq, sqLiftWidth_eq hs, add_def, mul_def, eqIdx_def]
+  rw [tildeGf_eq _ _ _ (by omega)]
+  have h6 : (pv env.x hb hn hn).drop 6 = pv env.x (hb + 6) (sub0 hn 6) (sub0 hn 6) :=
+    pv_drop_k (k := 6) _ _ (by omega) (by decide)
+  rw [h6]
+  have hoff := segOffset_lt hl (env.w 38)
+  have hvar := segVars_lt hl (env.w 38)
+  have eout : (segOffset (Model env) (env.w 38) / 64 + pow2 (segVars (Model env) (env.w 38)) / 64 / 2).toNat = ((decLayout env.w).seg (decSqueeze env.w).keccakSeg).offset / 64 +
+      2 ^ ((decLayout env.w).seg (decSqueeze env.w).keccakSeg).vars / 64 / 2 := by
+    have hp := pow2_toNat _ hvar
+    have : 2 ^ (segVars (Model env) (env.w 38)).toNat ≤ 2 ^ 63 := Nat.pow_le_pow_right (by decide) (by omega)
+    rw [add_toNat (by rw [UInt64.toNat_div, UInt64.toNat_div, UInt64.toNat_div, hp]; show _ / 64 + _ / 64 / 2 < _; omega),
+      UInt64.toNat_div, UInt64.toNat_div, UInt64.toNat_div, hp, segOffset_toNat, segVars_toNat]; rfl
+  have hol : (segOffset (Model env) (env.w 38) / 64 + pow2 (segVars (Model env) (env.w 38)) / 64 / 2).toNat < 2 ^ 58 := by
+    have hp := pow2_toNat _ hvar
+    have : 2 ^ (segVars (Model env) (env.w 38)).toNat ≤ 2 ^ 63 := Nat.pow_le_pow_right (by decide) (by omega)
+    rw [add_toNat (by rw [UInt64.toNat_div, UInt64.toNat_div, UInt64.toNat_div, hp]; show _ / 64 + _ / 64 / 2 < _; omega),
+      UInt64.toNat_div, UInt64.toNat_div, UInt64.toNat_div, hp]; show _ / 64 + _ / 64 / 2 < _; omega
+  congr 2
+  · rw [sum_eq]
+    simp only [decSqueeze]
+    rw [sumMap_recs']
+    apply sumMap_congr
+    intro j hj
+    have hj := List.mem_range.1 hj
+    obtain ⟨h1, h2, h3, h4, h5⟩ := hs.runs _ (by simp only [decSqueeze]; exact mem_recs.2 ⟨j, hj, rfl⟩)
+    simp only [decCallRun] at h1 h2 h3 h4 h5 ⊢
+    rw [sum_eq]
+    apply sumMap_congr
+    intro i hi
+    have hi := List.mem_range.1 hi
+    have hi' : (UInt64.ofNat i).toNat = i := ofNat_toNat_lt' hi
+    have m1 := lt28_mul (a := i) (by omega) h2
+    have m2 := lt28_mul (a := i) (by omega) h4
+    have ep : (env.w (env.w 40 + 5 * UInt64.ofNat j) + UInt64.ofNat i * env.w (env.w 40 + 5 * UInt64.ofNat j + 1)).toNat =
+        (env.w (env.w 40 + 5 * UInt64.ofNat j)).toNat + i * (env.w (env.w 40 + 5 * UInt64.ofNat j + 1)).toNat := by
+      rw [lin2 _ _ _ (by omega) (by rw [hi']; omega) h2, hi']
+    have e32 : (32 * (env.w (env.w 40 + 5 * UInt64.ofNat j) + UInt64.ofNat i * env.w (env.w 40 + 5 * UInt64.ofNat j + 1))).toNat =
+        32 * ((env.w (env.w 40 + 5 * UInt64.ofNat j)).toNat + i * (env.w (env.w 40 + 5 * UInt64.ofNat j + 1)).toNat) := by
+      rw [mul_toNat (by rw [ep]; show 32 * _ < _; omega), ep]; rfl
+    have ew : ((segOffset (Model env) (env.w 38) / 64 + pow2 (segVars (Model env) (env.w 38)) / 64 / 2) + 32 * (env.w (env.w 40 + 5 * UInt64.ofNat j) + UInt64.ofNat i * env.w (env.w 40 + 5 * UInt64.ofNat j + 1))).toNat =
+        (segOffset (Model env) (env.w 38) / 64 + pow2 (segVars (Model env) (env.w 38)) / 64 / 2).toNat + 32 * ((env.w (env.w 40 + 5 * UInt64.ofNat j)).toNat + i * (env.w (env.w 40 + 5 * UInt64.ofNat j + 1)).toNat) := by
+      rw [add_toNat (by rw [e32]; omega), e32]
+    have eo : (env.w (env.w 40 + 5 * UInt64.ofNat j + 4) + UInt64.ofNat i * env.w (env.w 40 + 5 * UInt64.ofNat j + 3)).toNat =
+        (env.w (env.w 40 + 5 * UInt64.ofNat j + 4)).toNat + i * (env.w (env.w 40 + 5 * UInt64.ofNat j + 3)).toNat := by
+      rw [lin2 _ _ _ (by omega) (by rw [hi']; omega) h4, hi']
+    rw [sum_eq]
+    apply sumMap_congr
+    intro k hk
+    have hk := List.mem_range.1 hk
+    have hk' : (UInt64.ofNat k).toNat = k := ofNat_toNat_lt' hk
+    rw [add_toNat (by rw [ew, hk']; omega), ew, hk', eout, add_toNat (by rw [eo, hk']; omega), eo, hk']
+    rfl
+  · rw [sum_eq]
+    simp only [decSqueeze]
+    rw [sumMap_recs']
+    apply sumMap_congr
+    intro j hj
+    have hj := List.mem_range.1 hj
+    obtain ⟨h1, h2, h3, h4, h5, h6'⟩ := hs.dsts _ (by simp only [decSqueeze]; exact mem_recs.2 ⟨j, hj, rfl⟩)
+    simp only [decDstSpan] at h1 h2 h3 h4 h5 h6' ⊢
+    rw [sum_eq]
+    apply sumMap_congr
+    intro i hi
+    have hi := List.mem_range.1 hi
+    have hi' : (UInt64.ofNat i).toNat = i := ofNat_toNat_lt' hi
+    have hws := wordStart_lt (env := env) (env.w (env.w 42 + 7 * UInt64.ofNat j + 2)) (fun s h => (hseg s h).2)
+    have m1 := lt28_mul (a := i) (by omega) h4
+    have m2 := lt28_mul (a := i) (by omega) h2
+    have ew : (wordStart (Model env) (env.w (env.w 42 + 7 * UInt64.ofNat j + 2)) + env.w (env.w 42 + 7 * UInt64.ofNat j + 3) + UInt64.ofNat i * env.w (env.w 42 + 7 * UInt64.ofNat j + 4)).toNat =
+        (decLayout env.w).wordStart (env.w (env.w 42 + 7 * UInt64.ofNat j + 2)).toNat + (env.w (env.w 42 + 7 * UInt64.ofNat j + 3)).toNat + i * (env.w (env.w 42 + 7 * UInt64.ofNat j + 4)).toNat := by
+      rw [lin2 _ _ _ (by rw [add_toNat (by rw [wordStart_toNat]; omega), wordStart_toNat]; omega)
+        (by rw [hi']; omega) h4, add_toNat (by rw [wordStart_toNat]; omega), wordStart_toNat, hi']
+    have eo : (env.w (env.w 42 + 7 * UInt64.ofNat j) + UInt64.ofNat i * env.w (env.w 42 + 7 * UInt64.ofNat j + 1)).toNat =
+        (env.w (env.w 42 + 7 * UInt64.ofNat j)).toNat + i * (env.w (env.w 42 + 7 * UInt64.ofNat j + 1)).toNat := by
+      rw [lin2 _ _ _ (by omega) (by rw [hi']; omega) h2, hi']
+    rw [sum_eq]
+    apply sumMap_congr
+    intro k hk
+    have hk := List.mem_range.1 hk
+    have hk' : (UInt64.ofNat k).toNat = k := ofNat_toNat_lt' hk
+    rw [add_toNat (by rw [ew, hk']; omega), ew, hk', add_toNat (by rw [eo, hk']; omega), eo, hk']
+
+end weights
+
 end PanZk.Zkvm.KeyWeightCSound
