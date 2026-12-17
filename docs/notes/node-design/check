@@ -1,0 +1,11 @@
+#!/bin/sh
+# Python 3.10+, standard library only. Run from a workshop checkout.
+set -eu
+cd "$(dirname "$0")"
+unset PYTHONOPTIMIZE
+for probe in absence decision collective futures memory; do
+    echo "== $probe =="
+    python3 -B "$probe.py"
+done
+echo "== prediction reveal =="
+python3 -B predict.py reveal
