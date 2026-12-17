@@ -456,6 +456,147 @@ theorem chargeMem_rename (n : Nat) (sz : Size) (rs : List (Expr × Nat)) (k : Tr
   rw [litRanges_rename]
   cases sz <;> cases litRanges rs <;> simp [Tree.rename, Size.rename]
 
+theorem Code.copy_rename (c : Code) (o n : Nat) : (c.copy o n).rename (b + ·) = c.copy o n := by
+  simp [Code.copy, Data.mkLit_rename, Data.mkZeros_rename, Data.rename]
+
+theorem rdCopy_rename (j o n g : Nat) (sz : Size) (rs : List (Expr × Nat)) (k : Tree) :
+    (rdCopy j o n (chargeMem g sz rs) k).rename (b + ·) =
+      rdCopy (b + j) o n (chargeMem g (sz.rename (b + ·)) (rs.map fun r => (r.1.rename (b + ·), r.2)))
+        (k.rename (b + ·)) := by
+  unfold rdCopy
+  split <;> simp [Tree.rename, Expr.rename, chargeMem_rename]
+
+theorem range'_shift (s m : Nat) : List.range' (b + s) m = (List.range' s m).map (b + ·) := by
+  induction m generalizing s with
+  | zero => rfl
+  | succ m ih => simp [List.range'_succ, ih (s + 1), Nat.add_assoc]
+
+theorem takeN_rename (f : Nat → Nat) : ∀ (n : Nat) (s args rest : List Expr),
+    takeN n s = some (args, rest) →
+      takeN n (s.map (·.rename f)) = some (args.map (·.rename f), rest.map (·.rename f))
+  | 0, s, args, rest, h => by
+    simp only [takeN, Option.some.injEq, Prod.mk.injEq] at h
+    obtain ⟨rfl, rfl⟩ := h
+    rfl
+  | n + 1, [], _, _, h => by simp [takeN] at h
+  | n + 1, x :: s, args, rest, h => by
+    simp only [takeN] at h
+    cases hs : takeN n s with
+    | none => rw [hs] at h; cases h
+    | some p =>
+      obtain ⟨a, r⟩ := p
+      rw [hs] at h
+      simp only [Option.some.injEq, Prod.mk.injEq] at h
+      obtain ⟨rfl, rfl⟩ := h
+      simp only [List.map_cons, takeN, takeN_rename f n s a r hs, List.map]
+
+theorem swap_rename (f : Nat → Nat) {l l' : List Expr} {n : Nat} (h : List.swap l n = some l') :
+    List.swap (l.map (·.rename f)) n = some (l'.map (·.rename f)) := by
+  cases l with
+  | nil => cases h
+  | cons x xs =>
+    simp only [List.swap] at h
+    cases hy : xs[n]? with
+    | none => rw [hy] at h; cases h
+    | some y =>
+      rw [hy] at h
+      cases h
+      simp [List.swap, List.getElem?_map, hy, List.map_set]
+
+/-- **One plain instruction from a renamed state**: the renamed next state, and a node that maps
+renamed continuations to the renamed tree. -/
+theorem plainStep_rename {cfg : Cfg} {σ σ' : SymState} {op : PlainOp} {node : Tree → Tree}
+    (h : plainStep cfg none σ op = .ok (node, σ')) :
+    ∃ node', plainStep cfg none (σ.rename (b + ·)) op = .ok (node', σ'.rename (b + ·)) ∧
+      ∀ k, node' (k.rename (b + ·)) = (node k).rename (b + ·) := by
+  obtain ⟨pc, stk, mem, msize, store, obs, rd, called⟩ := σ
+  unfold plainStep at h ⊢
+  simp only [SymState.rename] at h ⊢
+  split at h <;> (repeat' split at h) <;> (try cases h) <;> (try contradiction)
+  all_goals
+    first
+    | (simp [Expr.rename, Data.rename, Tree.rename, ← mk_rename, ← wordOf_rename, ← offBase_rename,
+        offDisp_rename, readAt_rename, Mem.put_rename, Size.grow_rename, Size.grows_rename, chargeMem_rename,
+        Data.mkCd_rename, Data.mkPart_rename, Data.mkRd_rename, Data.mkZeros_rename, Data.mkLit_rename,
+        Mem.rename, Size.rename, Code.copy_rename, Nat.add_assoc, rdCopy_rename, Store.rename, range'_shift]; done)
+    | (simp [List.getElem?_map, *]; simp [Expr.rename, Data.rename, Tree.rename, ← mk_rename, ← wordOf_rename, ← offBase_rename,
+        offDisp_rename, readAt_rename, Mem.put_rename, Size.grow_rename, Size.grows_rename, chargeMem_rename,
+        Data.mkCd_rename, Data.mkPart_rename, Data.mkRd_rename, Data.mkZeros_rename, Data.mkLit_rename,
+        Mem.rename, Size.rename, Code.copy_rename, Nat.add_assoc, rdCopy_rename, Store.rename, range'_shift]; done)
+    | (rw [swap_rename _ ‹List.swap _ _ = some _›]; simp [Expr.rename, Data.rename, Tree.rename, ← mk_rename, ← wordOf_rename, ← offBase_rename,
+        offDisp_rename, readAt_rename, Mem.put_rename, Size.grow_rename, Size.grows_rename, chargeMem_rename,
+        Data.mkCd_rename, Data.mkPart_rename, Data.mkRd_rename, Data.mkZeros_rename, Data.mkLit_rename,
+        Mem.rename, Size.rename, Code.copy_rename, Nat.add_assoc, rdCopy_rename, Store.rename, range'_shift]; done)
+    | (simp only [List.map_cons, ‹effSpec _ = some (_, _)›]
+       rw [takeN_rename _ _ _ _ _ ‹takeN _ _ = some _›]
+       simp [Expr.rename, Data.rename, Tree.rename, ← mk_rename, ← wordOf_rename, ← offBase_rename,
+        offDisp_rename, readAt_rename, Mem.put_rename, Size.grow_rename, Size.grows_rename, chargeMem_rename,
+        Data.mkCd_rename, Data.mkPart_rename, Data.mkRd_rename, Data.mkZeros_rename, Data.mkLit_rename,
+        Mem.rename, Size.rename, Code.copy_rename, Nat.add_assoc, rdCopy_rename, Store.rename, range'_shift, List.map_append, List.map_map, Function.comp_def, List.length_map, *])
+    | (simp only [List.map_cons, Expr.rename]
+       rw [takeN_rename _ _ _ _ _ ‹takeN _ _ = some _›]
+       simp [Expr.rename, Data.rename, Tree.rename, ← mk_rename, ← wordOf_rename, ← offBase_rename,
+        offDisp_rename, readAt_rename, Mem.put_rename, Size.grow_rename, Size.grows_rename, chargeMem_rename,
+        Data.mkCd_rename, Data.mkPart_rename, Data.mkRd_rename, Data.mkZeros_rename, Data.mkLit_rename,
+        Mem.rename, Size.rename, Code.copy_rename, Nat.add_assoc, rdCopy_rename, Store.rename, range'_shift, List.map_map, Function.comp_def])
+    | (simp [Expr.rename, Data.rename, Tree.rename, ← mk_rename, ← wordOf_rename, ← offBase_rename,
+        offDisp_rename, readAt_rename, Mem.put_rename, Size.grow_rename, Size.grows_rename, chargeMem_rename,
+        Data.mkCd_rename, Data.mkPart_rename, Data.mkRd_rename, Data.mkZeros_rename, Data.mkLit_rename,
+        Mem.rename, Size.rename, Code.copy_rename, Nat.add_assoc, rdCopy_rename, Store.rename, range'_shift])
+
+/-- **A halt from a renamed state** ends with the renamed tree. -/
+theorem haltStep_rename {σ : SymState} {l : HaltOp} {t : Tree} (h : haltStep σ l = .ok t) :
+    haltStep (σ.rename (b + ·)) l = .ok (t.rename (b + ·)) := by
+  obtain ⟨pc, stk, mem, msize, store, obs, rd, called⟩ := σ
+  unfold haltStep at h ⊢
+  simp only [SymState.rename] at h ⊢
+  split at h <;> (repeat' split at h) <;> (try cases h) <;> (try contradiction)
+  all_goals simp [Expr.rename, Data.rename, Tree.rename, ← mk_rename, ← wordOf_rename, ← offBase_rename,
+        offDisp_rename, readAt_rename, Mem.put_rename, Size.grow_rename, Size.grows_rename, chargeMem_rename,
+        Data.mkCd_rename, Data.mkPart_rename, Data.mkRd_rename, Mem.rename, Size.rename, Code.copy_rename,
+        Nat.add_assoc, rdCopy_rename, Store.rename, range'_shift]
+
+/-- **A message call from a renamed state.** -/
+theorem callStep_rename {σ σ' : SymState} {op : MessageOp} {m : Nat} {node : Tree → Tree}
+    (h : callStep none σ op m = .ok (node, σ')) :
+    ∃ node', callStep none (σ.rename (b + ·)) op m = .ok (node', σ'.rename (b + ·)) ∧
+      ∀ k, node' (k.rename (b + ·)) = (node k).rename (b + ·) := by
+  obtain ⟨pc, stk, mem, msize, store, obs, rd, called⟩ := σ
+  unfold callStep at h ⊢
+  simp only [SymState.rename] at h ⊢
+  split at h
+  · cases h
+  · rename_i args rest ht
+    rw [takeN_rename _ _ _ _ _ ht]
+    split at h <;> (try cases h)
+    simp only [← List.map_drop, ‹List.drop _ args = _›, List.map_cons, List.map_nil, Expr.rename]
+    simp [Expr.rename, Data.rename, Tree.rename, ← mk_rename, ← wordOf_rename, ← offBase_rename,
+        offDisp_rename, readAt_rename, Mem.put_rename, Size.grow_rename, Size.grows_rename, chargeMem_rename,
+        Data.mkCd_rename, Data.mkPart_rename, Data.mkRd_rename, Mem.rename, Size.rename, Code.copy_rename,
+        Nat.add_assoc, rdCopy_rename, Store.rename, range'_shift]
+    split <;> simp [Expr.rename, Data.rename, Tree.rename, ← mk_rename, ← wordOf_rename, ← offBase_rename,
+        offDisp_rename, readAt_rename, Mem.put_rename, Size.grow_rename, Size.grows_rename, chargeMem_rename,
+        Data.mkCd_rename, Data.mkPart_rename, Data.mkRd_rename, Mem.rename, Size.rename, Code.copy_rename,
+        Nat.add_assoc, rdCopy_rename, Store.rename, range'_shift]
+
+/-- **A creation from a renamed state.** -/
+theorem createStep_rename {σ σ' : SymState} {op : MessageOp} {m : Nat} {node : Tree → Tree}
+    (h : createStep σ op m = .ok (node, σ')) :
+    ∃ node', createStep (σ.rename (b + ·)) op m = .ok (node', σ'.rename (b + ·)) ∧
+      ∀ k, node' (k.rename (b + ·)) = (node k).rename (b + ·) := by
+  obtain ⟨pc, stk, mem, msize, store, obs, rd, called⟩ := σ
+  unfold createStep at h ⊢
+  simp only [SymState.rename] at h ⊢
+  split at h
+  · cases h
+  · rename_i args rest ht
+    rw [takeN_rename _ _ _ _ _ ht]
+    split at h <;> (try cases h)
+    simp [Expr.rename, Data.rename, Tree.rename, ← mk_rename, ← wordOf_rename, ← offBase_rename,
+        offDisp_rename, readAt_rename, Mem.put_rename, Size.grow_rename, Size.grows_rename, chargeMem_rename,
+        Data.mkCd_rename, Data.mkPart_rename, Data.mkRd_rename, Mem.rename, Size.rename, Code.copy_rename,
+        Nat.add_assoc, rdCopy_rename, Store.rename, range'_shift]
+
 end Shift
 
 end Dreggference.Evm.Sym
