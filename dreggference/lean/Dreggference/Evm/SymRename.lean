@@ -597,6 +597,183 @@ theorem createStep_rename {σ σ' : SymState} {op : MessageOp} {m : Nat} {node :
         Data.mkCd_rename, Data.mkPart_rename, Data.mkRd_rename, Mem.rename, Size.rename, Code.copy_rename,
         Nat.add_assoc, rdCopy_rename, Store.rename, range'_shift]
 
+/-- The lift from the renamed state against the lift from `σ`: the renamed tree, and at a fuel
+stop a fuel stop at the renamed state whose tree before it maps renamed continuations to the
+renamed tree. -/
+def RnR : Except Stuck Tree → Except Stuck Tree → Prop
+  | .ok t, r => r = .ok (t.rename (b + ·))
+  | .error st, r => st.why = .fuel → ∃ st', r = .error st' ∧ st'.why = .fuel ∧ st'.pc = st.pc ∧
+      st'.state = st.state.rename (b + ·) ∧ ∀ k, st'.pre (k.rename (b + ·)) = (st.pre k).rename (b + ·)
+
+theorem RnR.wrap {r r' : Except Stuck Tree} {f f' : Tree → Tree}
+    (hf : ∀ k, f' (k.rename (b + ·)) = (f k).rename (b + ·)) (h : RnR b r r') :
+    RnR b (Sym.wrap f r) (Sym.wrap f' r') := by
+  cases r with
+  | ok t => simp only [RnR] at h; subst h; simp only [Sym.wrap, RnR, hf]
+  | error st =>
+    intro hfu
+    obtain ⟨st', rfl, h1, h2, h3, h4⟩ := h hfu
+    exact ⟨_, rfl, h1, h2, h3, fun k => by simp only [Function.comp, h4, hf]⟩
+
+theorem RnR.of_why {e : Stuck} (h : e.why ≠ .fuel) (f : Tree → Tree) (r : Except Stuck Tree) :
+    RnR b (Sym.wrap f (.error e)) r := fun hf => absurd hf h
+
+theorem RnR.andThen {K : SymState → Except Stuck Tree} {n n' : Nat} {f f' : Tree → Tree}
+    {σ' σ'' : SymState} (hσ : σ'' = σ'.rename (b + ·))
+    (hf : ∀ k, f' (k.rename (b + ·)) = (f k).rename (b + ·))
+    (h : RnR b (K σ') (K (σ'.rename (b + ·)))) :
+    RnR b (Sym.andThen none n σ' K f) (Sym.andThen none n' σ'' K f') := by
+  subst hσ
+  exact RnR.wrap b hf h
+
+/-- **The renaming lemma.** In `exec`, the lift from a state whose observation and snapshot
+indices are shifted by `b` is the lift from the state with its tree shifted, and where the lift
+from the state runs out of fuel, the lift from the shifted state runs out of fuel at the shifted
+state with the shifted tree before it. Universal in the code (any `getOp`, `jumpOk`), the
+configuration and the state. -/
+theorem lift_rename (cfg : Cfg) (getOp : Nat → Option Op) (jumpOk : Nat → Bool) :
+    ∀ (fuel : Nat) (σ : SymState),
+      RnR b (lift cfg getOp jumpOk none fuel σ) (lift cfg getOp jumpOk none fuel (σ.rename (b + ·))) := by
+  intro fuel
+  induction fuel with
+  | zero => intro σ hf; exact ⟨_, rfl, rfl, rfl, rfl, fun _ => rfl⟩
+  | succ fuel ih =>
+    intro σ
+    have hpc : (σ.rename (b + ·)).pc = σ.pc := rfl
+    simp only [lift, hpc]
+    cases hop : getOp σ.pc with
+    | none => rfl
+    | some o =>
+      rcases o with l | n | j
+      · simp only [conc_none]
+        cases hh : haltStep σ l with
+        | ok t => rw [haltStep_rename b hh]; rfl
+        | error e => exact RnR.of_why b (haltStep_why hh) _ _
+      · cases n with
+        | plain op =>
+          simp only [conc_none]
+          cases hp : plainStep cfg none σ op with
+          | ok r =>
+            obtain ⟨node, σ'⟩ := r
+            obtain ⟨node', hd, hn⟩ := plainStep_rename b hp
+            simp only [hd]
+            exact RnR.andThen b rfl (fun k => by simp [hn]) (ih _)
+          | error e => exact RnR.of_why b (plainStep_why hp) _ _
+        | push bs le =>
+          simp only
+          split
+          · intro hf; simp [SymState.stuck] at hf
+          · have hl : (σ.rename (b + ·)).stack.length = σ.stack.length := by simp [SymState.rename]
+            split
+            · rw [if_pos (by rw [hl]; assumption)]
+              exact RnR.andThen b rfl (fun k => by simp [Tree.rename]) (ih _)
+            · intro hf; simp [SymState.stuck] at hf
+        | message x =>
+          simp only
+          cases hx : callArity x with
+          | some m =>
+            simp only [conc_none]
+            cases hp : callStep none σ x m with
+            | ok r =>
+              obtain ⟨node, σ'⟩ := r
+              obtain ⟨node', hd, hn⟩ := callStep_rename b hp
+              simp only [hd]
+              exact RnR.andThen b rfl (fun k => by simp [hn]) (ih _)
+            | error e => exact RnR.of_why b (callStep_why hp) _ _
+          | none =>
+            simp only
+            cases hy : createArity x with
+            | none => intro hf; simp [SymState.stuck] at hf
+            | some m =>
+              simp only [conc_none]
+              cases hp : createStep σ x m with
+              | ok r =>
+                obtain ⟨node, σ'⟩ := r
+                obtain ⟨node', hd, hn⟩ := createStep_rename b hp
+                simp only [hd]
+                exact RnR.andThen b rfl (fun k => by simp [hn]) (ih _)
+              | error e => exact RnR.of_why b (createStep_why hp) _ _
+        | dupn _ => intro hf; simp [SymState.stuck] at hf
+        | swapn _ => intro hf; simp [SymState.stuck] at hf
+        | exchange _ => intro hf; simp [SymState.stuck] at hf
+      · cases j with
+        | jumpdest =>
+          exact RnR.andThen b rfl (fun k => by simp [Tree.rename]) (ih _)
+        | jump =>
+          obtain ⟨pc, stk, mem, msize, store, obs, rd, called⟩ := σ
+          simp only [SymState.rename] at hop ⊢
+          rcases stk with _ | ⟨dx, rest⟩
+          · intro hf; simp [SymState.stuck] at hf
+          simp only [List.map_cons, wordAt, Option.map_none]
+          cases dx with
+          | lit d =>
+            simp only [Expr.rename, litOf]
+            split
+            · exact RnR.andThen b rfl (fun k => by simp [Tree.rename]) (ih _)
+            · intro hf; simp [SymState.stuck] at hf
+          | _ => intro hf; simp [SymState.stuck, litOf] at hf
+        | jumpi =>
+          obtain ⟨pc, stk, mem, msize, store, obs, rd, called⟩ := σ
+          simp only [SymState.rename] at hop ⊢
+          rcases stk with _ | ⟨dx, _ | ⟨c, rest⟩⟩
+          · intro hf; simp [SymState.stuck] at hf
+          · intro hf; simp [SymState.stuck] at hf
+          simp only [List.map_cons, wordAt, Option.map_none]
+          cases c with
+          | lit cv =>
+            simp only [Expr.rename, taken]
+            cases hb : (cv % W != 0) with
+            | false =>
+              simp only
+              exact RnR.andThen b rfl (fun k => by simp [Tree.rename, guardCond]) (ih _)
+            | true =>
+              simp only
+              cases dx with
+                | lit d =>
+                  simp only [Expr.rename, litOf]
+                  split
+                  · exact RnR.andThen b rfl (fun k => by simp [Tree.rename, guardCond]) (ih _)
+                  · intro hf; simp [SymState.stuck] at hf
+                | _ => intro hf; simp [SymState.stuck, litOf] at hf
+          | _ =>
+            simp only [Expr.rename, taken, Option.map_none]
+            cases dx with
+            | lit d =>
+              simp only [Expr.rename]
+              split
+              · rename_i hj
+                have hA := RnR.andThen b (n := obs) (n' := b + obs) (f := id) (f' := id)
+                  (K := lift cfg getOp jumpOk none fuel)
+                  (σ' := ⟨d % W, rest, mem, msize, store, obs, rd, called⟩) rfl (fun _ => rfl) (ih _)
+                have hB := RnR.andThen b (n := obs) (n' := b + obs) (f := id) (f' := id)
+                  (K := lift cfg getOp jumpOk none fuel)
+                  (σ' := ⟨pc + 1, rest, mem, msize, store, obs, rd, called⟩) rfl (fun _ => rfl) (ih _)
+                simp only [SymState.rename] at hA hB
+                generalize andThen none obs ⟨d % W, rest, mem, msize, store, obs, rd, called⟩
+                  (lift cfg getOp jumpOk none fuel) id = A at hA ⊢
+                generalize andThen none obs ⟨pc + 1, rest, mem, msize, store, obs, rd, called⟩
+                  (lift cfg getOp jumpOk none fuel) id = B at hB ⊢
+                generalize andThen none (b + obs) ⟨d % W, rest.map (·.rename (b + ·)), _, _, _, b + obs, _, called⟩
+                  (lift cfg getOp jumpOk none fuel) id = A' at hA ⊢
+                generalize andThen none (b + obs) ⟨pc + 1, rest.map (·.rename (b + ·)), _, _, _, b + obs, _, called⟩
+                  (lift cfg getOp jumpOk none fuel) id = B' at hB ⊢
+                cases A with
+                | error e =>
+                  intro hf
+                  obtain ⟨e', rfl, h1, h2, h3, h4⟩ := hA (by simpa [Sym.wrap] using hf)
+                  exact ⟨_, rfl, h1, h2, h3, fun k => by simp [h4, Tree.rename, Expr.rename]⟩
+                | ok nz =>
+                  simp only [RnR] at hA
+                  subst hA
+                  cases B with
+                  | ok z => simp only [RnR] at hB; subst hB; simp [RnR, Tree.rename, Expr.rename]
+                  | error e =>
+                    intro hf
+                    obtain ⟨e', rfl, h1, h2, h3, h4⟩ := hB (by simpa [Sym.wrap] using hf)
+                    exact ⟨_, rfl, h1, h2, h3, fun k => by simp [h4, Tree.rename, Expr.rename]⟩
+              · intro hf; simp [SymState.stuck] at hf
+            | _ => intro hf; simp [SymState.stuck] at hf
+
 end Shift
 
 end Dreggference.Evm.Sym
