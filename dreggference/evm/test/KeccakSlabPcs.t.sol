@@ -328,8 +328,14 @@ contract KeccakSlabPcsTest {
         if (tampers("smoke_and_row", "everyday80") != 6) revert("expected six commitment-phase tampers");
     }
 
+    function test_tampers_joinsplit_d2_everyday80() public view {
+        if (tampers("pool5_joinsplit_d2", "everyday80") != 6) revert("expected six commitment-phase tampers");
+    }
+
+    /// The depth-2 JoinSplit proof under EvmJohnson106 has no TREE0_MERKLE byte range (the
+    /// fixture's rejections list one tamper per non-empty range), so five phases carry a tamper.
     function test_tampers_joinsplit_d2_evmjohnson106() public view {
-        if (tampers("pool5_joinsplit_d2", "evmjohnson106") != 6) revert("expected six commitment-phase tampers");
+        if (tampers("pool5_joinsplit_d2", "evmjohnson106") != 5) revert("expected five commitment-phase tampers");
     }
 
     function test_state_and_proof_negatives_smoke_evmjohnson128() public view {
