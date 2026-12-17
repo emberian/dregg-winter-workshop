@@ -386,6 +386,179 @@ theorem omegaMask_hom (t : T₁) (sb0 thB epB gB rmB : UInt64) :
   refine loop_map ψ _ _ _ (fun a g => ?_) 0 _ _ (basisTab_hom hφ _ _ _)
   exact loop_map ψ _ _ _ (fun a' k => maskCols_hom hφ _ _ _ _ _ _ _ _ _ _ _) 0 _ _ rfl
 
+/-! ## The receiver -/
+
+/-- One `let` of the receiver: unfold it at both instances, push the map inward through the
+    operations and the hom lemmas, rewrite with the equations of the `let`s before it. -/
+macro "rstep " hφ:term:max x:ident x':ident : tactic => `(tactic| (
+  simp only [$x:ident, $x':ident, *, ($hφ).draw, ($hφ).recv, ($hφ).push, ($hφ).assertZero, ($hφ).get,
+    ($hφ).add, ($hφ).sub, ($hφ).mul, ← ($hφ).len, top_hom $hφ, one_hom $hφ, zero_hom $hφ, sum_hom $hφ,
+    batch_hom $hφ, cubicRounds_hom $hφ, quadRounds_hom $hφ, pointOf_hom $hφ, wAll_hom $hφ,
+    twistPublic_hom $hφ, omegaAt_hom $hφ, omegaMask_hom $hφ]
+  all_goals words_hom $hφ))
+
+/-- **The receiver is straight-line in the operations.** One equation per `let` of `receive`
+    (`extract_lets`), each closed by the hom lemma of its operation and the equations before it. -/
+theorem receive_hom (t : T₁) : ψ (receive (H := H₁) t) = receive (H := H₂) (ψ t) := by
+  unfold receive
+  rw [planOk_hom hφ]
+  split
+  · rw [hφ.assertZero, one_hom hφ]
+  extract_lets n m gN kN lb kb mm r0B t1 y0B t2 t3 d0 sb0 csB t4 vaB t5 gB t6 qB t7 t8 frB t9 r2B t10 fiB t11
+    tb0 t12 wcB wSum abSum t13 t14 d1 sb1 ng etaH t15 epB t16 target bitB t17 thB t18 fH fmB t19 grB t20 rwB
+    t21 svB t22 t23 t24 mrB t25 rmB t26 mvB t27 t28 t29 t30 t31 t32
+    n' m' gN' kN' lb' kb' mm' r0B' t1' y0B' t2' t3' d0' sb0' csB' t4' vaB' t5' gB' t6' qB' t7' t8' frB' t9'
+    r2B' t10' fiB' t11' tb0' t12' wcB' wSum' abSum' t13' t14' d1' sb1' ng' etaH' t15' epB' t16' target' bitB'
+    t17' thB' t18' fH' fmB' t19' grB' t20' rwB' t21' svB' t22' t23' t24' mrB' t25' rmB' t26' mvB' t27' t28'
+    t29' t30' t31' t32'
+  have h_n : n = n' := by
+    rstep hφ n n'
+  have h_m : m = m' := by
+    rstep hφ m m'
+  have h_gN : gN = gN' := by
+    rstep hφ gN gN'
+  have h_kN : kN = kN' := by
+    rstep hφ kN kN'
+  have h_lb : lb = lb' := by
+    rstep hφ lb lb'
+  have h_kb : kb = kb' := by
+    rstep hφ kb kb'
+  have h_mm : mm = mm' := by
+    rstep hφ mm mm'
+  have h_r0B : r0B = r0B' := by
+    rstep hφ r0B r0B'
+  have h_t1 : ψ t1 = t1' := by
+    simp only [t1, t1', *]; exact loop_map ψ _ _ _ (fun a _ => hφ.draw a) 0 _ _ rfl
+  have h_y0B : y0B = y0B' := by
+    rstep hφ y0B y0B'
+  have h_t2 : ψ t2 = t2' := by
+    rstep hφ t2 t2'
+  have h_t3 : ψ t3 = t3' := by
+    rstep hφ t3 t3'
+  have h_d0 : d0 = d0' := by
+    rstep hφ d0 d0'
+  have h_sb0 : sb0 = sb0' := by
+    rstep hφ sb0 sb0'
+  have h_csB : csB = csB' := by
+    rstep hφ csB csB'
+  have h_t4 : ψ t4 = t4' := by
+    rstep hφ t4 t4'
+  have h_vaB : vaB = vaB' := by
+    rstep hφ vaB vaB'
+  have h_t5 : ψ t5 = t5' := by
+    simp only [t5, t5', *]; rw [← h_t4]
+    refine loop_map ψ _ _ _ (fun a g => ?_) 0 _ _ rfl
+    simp only [hφ.push, hφ.add, hφ.get, top_hom hφ, one_hom hφ, colFold_hom hφ, *]
+    all_goals words_hom hφ
+  have h_gB : gB = gB' := by
+    rstep hφ gB gB'
+  have h_t6 : ψ t6 = t6' := by
+    simp only [t6, t6', *]; rw [← h_t5]; exact loop_map ψ _ _ _ (fun a _ => hφ.draw a) 0 _ _ rfl
+  have h_qB : qB = qB' := by
+    rstep hφ qB qB'
+  have h_t7 : ψ t7 = t7' := by
+    rstep hφ t7 t7'
+  have h_t8 : ψ t8 = t8' := by
+    rstep hφ t8 t8'
+  have h_frB : frB = frB' := by
+    rstep hφ frB frB'
+  have h_t9 : ψ t9 = t9' := by
+    rstep hφ t9 t9'
+  have h_r2B : r2B = r2B' := by
+    rstep hφ r2B r2B'
+  have h_t10 : ψ t10 = t10' := by
+    rstep hφ t10 t10'
+  have h_fiB : fiB = fiB' := by
+    rstep hφ fiB fiB'
+  have h_t11 : ψ t11 = t11' := by
+    rstep hφ t11 t11'
+  have h_tb0 : tb0 = tb0' := by
+    rstep hφ tb0 tb0'
+  have h_t12 : ψ t12 = t12' := by
+    rstep hφ t12 t12'
+  have h_wcB : wcB = wcB' := by
+    rstep hφ wcB wcB'
+  have h_wSum : φ wSum = wSum' := by
+    simp only [wSum, wSum', *, sum_hom hφ, apply_ite φ, hφ.get, hφ.add, hφ.mul, one_hom hφ]
+  have h_abSum : φ abSum = abSum' := by
+    simp only [abSum, abSum', *, sum_hom hφ, apply_ite φ, hφ.get, hφ.add, hφ.mul, one_hom hφ]
+  have h_t13 : ψ t13 = t13' := by
+    rstep hφ t13 t13'
+  have h_t14 : ψ t14 = t14' := by
+    rstep hφ t14 t14'
+  have h_d1 : d1 = d1' := by
+    rstep hφ d1 d1'
+  have h_sb1 : sb1 = sb1' := by
+    rstep hφ sb1 sb1'
+  have h_ng : ng = ng' := by
+    rstep hφ ng ng'
+  have h_etaH : etaH = etaH' := by
+    rstep hφ etaH etaH'
+  have h_t15 : ψ t15 = t15' := by
+    rstep hφ t15 t15'
+  have h_epB : epB = epB' := by
+    rstep hφ epB epB'
+  have h_t16 : ψ t16 = t16' := by
+    simp only [t16, t16', *]; rw [← h_t15]
+    exact pushAll_hom hφ _ _ _ _ (fun t q => by simp only [apply_ite φ, one_hom hφ, hφ.mul, hφ.get, *])
+  have h_target : φ target = target' := by
+    simp only [target, target', *, sum_hom hφ, apply_ite φ, hφ.get, hφ.add, hφ.mul, one_hom hφ]
+  have h_bitB : bitB = bitB' := by
+    rstep hφ bitB bitB'
+  have h_t17 : ψ t17 = t17' := by
+    rstep hφ t17 t17'
+  have h_thB : thB = thB' := by
+    rstep hφ thB thB'
+  have h_t18 : ψ t18 = t18' := by
+    rstep hφ t18 t18'
+  have h_fH : fH = fH' := by
+    rstep hφ fH fH'
+  have h_fmB : fmB = fmB' := by
+    rstep hφ fmB fmB'
+  have h_t19 : ψ t19 = t19' := by
+    rstep hφ t19 t19'
+  have h_grB : grB = grB' := by
+    rstep hφ grB grB'
+  have h_t20 : ψ t20 = t20' := by
+    rstep hφ t20 t20'
+  have h_rwB : rwB = rwB' := by
+    rstep hφ rwB rwB'
+  have h_t21 : ψ t21 = t21' := by
+    rstep hφ t21 t21'
+  have h_svB : svB = svB' := by
+    rstep hφ svB svB'
+  have h_t22 : ψ t22 = t22' := by
+    rstep hφ t22 t22'
+  have h_t23 : ψ t23 = t23' := by
+    rstep hφ t23 t23'
+  have h_t24 : ψ t24 = t24' := by
+    rstep hφ t24 t24'
+  have h_mrB : mrB = mrB' := by
+    rstep hφ mrB mrB'
+  have h_t25 : ψ t25 = t25' := by
+    rstep hφ t25 t25'
+  have h_rmB : rmB = rmB' := by
+    rstep hφ rmB rmB'
+  have h_t26 : ψ t26 = t26' := by
+    rstep hφ t26 t26'
+  have h_mvB : mvB = mvB' := by
+    rstep hφ mvB mvB'
+  have h_t27 : ψ t27 = t27' := by
+    rstep hφ t27 t27'
+  have h_t28 : ψ t28 = t28' := by
+    rstep hφ t28 t28'
+  have h_t29 : ψ t29 = t29' := by
+    rstep hφ t29 t29'
+  have h_t30 : ψ t30 = t30' := by
+    rstep hφ t30 t30'
+  have h_t31 : ψ t31 = t31' := by
+    rstep hφ t31 t31'
+  have h_t32 : ψ t32 = t32' := by
+    simp only [t32, t32', *]; rw [← h_t31]
+    exact pushAll_hom hφ _ _ _ _ (fun t q => by simp only [apply_ite φ, hφ.get, *])
+  simp only [*]; rw [← h_t32]
+  exact pushAll_hom hφ _ _ _ _ (fun t q => by simp only [apply_ite φ, hφ.get, *])
+
 end hom
 
 end Dsig.Verifier.IntMulCRecord
