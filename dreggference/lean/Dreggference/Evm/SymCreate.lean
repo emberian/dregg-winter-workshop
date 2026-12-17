@@ -23,6 +23,8 @@ instruction on the real frame, as `SymCall.lean` does for the four calls.
   world, substate, trail, gas and return data; the real caller's stack is the status word (the
   new address, or zero) on its rest, and its memory is its own.
 * `create_cont` (with `createStep_cont` for the lifter's `createStep`): the instruction is its node.
+* `settle_create_deposit`: the record of a creation whose settlement succeeds has the init code's
+  output as the new account's code in the settled world.
 -/
 
 namespace Dreggference.Evm.Sym
@@ -525,5 +527,43 @@ theorem createStep_cont {env : Env} {σ σ' : SymState} {op : MessageOp} {m : Na
       cases h
       exact create_cont hop hat hσ hn rfl hk
     · cases h
+
+/-! ## The record of a creation -/
+
+/-- Setting an account's code sets it, whether or not the account is left empty. -/
+theorem State.setCode_get_code (w : Jaune.State) (a : Address) (cd : ByteArray) :
+    ((w.setCode a cd).get a).code = cd := by
+  rw [Jaune.State.setCode, Jaune.State.writeAccount_erase_eq_clear, Jaune.State.get_set_self]
+  unfold Account.clearIfEmpty
+  split
+  · rename_i h
+    obtain ⟨hz, _, _⟩ := h
+    obtain ⟨⟨l⟩⟩ := cd
+    simp only [ByteArray.size] at hz
+    simp only [Account.nil]
+    congr
+    simp at hz
+    exact (List.eq_nil_of_length_eq_zero (by simpa using hz)).symm ▸ rfl
+  · rfl
+
+/-- **A creation's settled success has the code it returned deposited at the new address.** For a
+creation child whose init code finishes with output `out`, if the settlement succeeds (the
+deposit is paid and the code is admissible), the settled result's output is `out` and its world
+has `out` as the code of the new account. -/
+theorem settle_create_deposit {f : Frame} (hk : f.message.kind = .create) {out : Bytes}
+    {s : Frame.State} {out' : Bytes} {g : Nat} {sg : StateGasMeter} {w : World} {sub : Substate}
+    {tr : Trail} (h : settle f (.finished out s) = .ok (.success out' g sg w sub tr)) :
+    out' = out ∧ (Jaune.State.get w.state f.message.context.recipient).code = ⟨⟨out⟩⟩ := by
+  unfold settle at h
+  simp only [hk] at h
+  unfold depositCode at h
+  cases hd : chargeDeposit f.message.context.block.rules out
+      (Frame.State.recordTouch f.message.context.block.rules true f.message.context.recipient s) with
+  | error e => rw [hd] at h; obtain ⟨_, _⟩ := e; simp [Except.map] at h
+  | ok t =>
+    rw [hd] at h
+    simp only [Except.map, Frame.Result.ofSuccess, Except.ok.injEq, Frame.Result.success.injEq] at h
+    obtain ⟨rfl, _, _, rfl, _, _⟩ := h
+    exact ⟨rfl, State.setCode_get_code _ _ _⟩
 
 end Dreggference.Evm.Sym
