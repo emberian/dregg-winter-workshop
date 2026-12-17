@@ -1,5 +1,6 @@
 import { flows } from "./flows/records";
 import { cases, funding } from "./flows/recovery";
+import { mountFinality } from "./flows/finality";
 import { mountCheck } from "./flows/checks";
 import { mountHandoff } from "./flows/relay-handoff";
 import { mountEvmRelay } from "./flows/evm-relay";
@@ -263,7 +264,7 @@ function recordControls(root: HTMLElement, record: RecordEntry) {
 }
 
 type Method = [string, (host: HTMLElement) => void];
-function methods(flow: Flow, run: Run): Method[] {
+function methods(flow: Flow, run: Run, signal?: AbortSignal, capture?: string): Method[] {
   const name = run.id === "eth-sol-paid" ? "Delivery quote" : run.id === "eth-sol-refund"
     ? "Refund" : flow.method;
   const list: Method[] = [[name, (host) => mountCheck(host, flow.id, run.id)]];
@@ -271,6 +272,7 @@ function methods(flow: Flow, run: Run): Method[] {
     ["Batch relay", (host) => mountEvmRelay(host, run.id)],
     ["New proof", mountFreshPayment],
   );
+  if (flow.id === "interchain") list.push(["Finality", host => mountFinality(host, run.id, signal, capture)]);
   if (flow.id === "interchain" && run.id.startsWith("sol-")) {
     list.push(["Relay recovery", (host) => mountHandoff(host, run.id)]);
     if (run.id === "sol-eth-paid") list.push(["Deposit recovery", mountRecipient]);
@@ -279,8 +281,8 @@ function methods(flow: Flow, run: Run): Method[] {
   return list;
 }
 
-function tools(container: HTMLElement, flow: Flow, run: Run) {
-  const list = methods(flow, run);
+function tools(container: HTMLElement, flow: Flow, run: Run, signal: AbortSignal, route: string[]) {
+  const list = methods(flow, run, signal, route[4]);
   const menu = container.querySelector("div")!;
   const panels = list.map(([label, mount]) => {
     const panel = document.createElement("div");
@@ -307,10 +309,11 @@ function tools(container: HTMLElement, flow: Flow, run: Run) {
     return { control, panel };
   });
   menu.hidden = panels.length < 2;
-  panels[0]!.control.click();
+  const initial = flow.id === "interchain" && route[3] === "finality" ? 1 : 0;
+  panels[initial]!.control.click();
 }
 
-function detail(root: HTMLElement, record: RecordEntry) {
+function detail(root: HTMLElement, record: RecordEntry, signal: AbortSignal, route: string[]) {
   const { flow, run } = record;
   const links = [...flow.links];
   if (flow.id === "swap") links.push(["Browser prover", "lab/prover"]);
@@ -356,7 +359,7 @@ function detail(root: HTMLElement, record: RecordEntry) {
     const open = !allOpen();
     events.forEach((event) => event.open = open);
   };
-  tools(root.querySelector(".pr-tools")!, flow, run);
+  tools(root.querySelector(".pr-tools")!, flow, run, signal, route);
 }
 
 export function mountProtocol(root: HTMLElement, route: string): () => void {
@@ -365,7 +368,8 @@ export function mountProtocol(root: HTMLElement, route: string): () => void {
   root.replaceChildren(view);
   const [, flow, run] = route.split("/");
   const record = records.find((entry) => entry.flow.id === flow && (!run || entry.run.id === run));
-  if (record) detail(view, record);
+  const life = new AbortController();
+  if (record) detail(view, record, life.signal, route.split("/"));
   else archive(view, flow === "recover", route.split("/").slice(2).join("/"));
-  return () => view.remove();
+  return () => { life.abort(); view.remove(); };
 }

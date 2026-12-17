@@ -7,3 +7,12 @@ mkdir -p public
 cp "$CARGO_TARGET_DIR/wasm32-unknown-unknown/release/dregg_explorer.wasm" public/dregg_explorer.wasm
 cargo build --release --locked -j2 --target wasm32-unknown-unknown --manifest-path ../../consensus/Cargo.toml --example history_web
 cp "$CARGO_TARGET_DIR/wasm32-unknown-unknown/release/examples/history_web.wasm" public/dregg_history.wasm
+
+# Consensus captures and verifier are separate so the browser can show and
+# export the exact inputs. Never read from a wallet or a live validator.
+cargo build --release --locked -j2 --target wasm32-unknown-unknown --manifest-path ../../consensus/Cargo.toml \
+    --features browser-finality --example finality_web
+cp "$CARGO_TARGET_DIR/wasm32-unknown-unknown/release/examples/finality_web.wasm" public/dregg_finality.wasm
+mkdir -p public/finality
+cp ../../consensus/research/eth/{mainnet.json,paid.bin} public/finality/
+cp ../../consensus/agave/code-opening.json.gz public/finality/run10.bin
