@@ -3,6 +3,7 @@ import Dreggference.Evm.BlockAccess
 import Dreggference.Evm.BlockState
 import Dreggference.Evm.Weth9Trie
 import Dsig.Cost.Circuit
+import Dsig.Emit.MlDsa.Spec
 
 /-!
 # `emit-evm-block-state`: a recorded block's state circuit
@@ -317,15 +318,15 @@ def laneStor (s : LaneSt) (T : StorS) : LaneSt × StorS := Id.run do
   for S in T.slots, i in [0:T.slots.length] do
     let mut S := S
     if S.extra then
-      let (s1, b) := s.next (.sleaf (leafLen (T.pB i)) S.len); s := s1; S := { S with lB := b }
+      let (s1, b) := s.next (sleafT (leafLen (T.pB i)) S.len S.sm); s := s1; S := { S with lB := b }
       if T.pA i != T.pB i then
-        let (s1, a) := s.next (.sleaf (leafLen (T.pA i)) S.len); s := s1; S := { S with lA := a }
+        let (s1, a) := s.next (sleafT (leafLen (T.pA i)) S.len S.sm); s := s1; S := { S with lA := a }
     else
       let (s1, k) := s.next .skey; s := s1; S := { S with lk := k }
       if S.len != 0 then
-        let (s1, b) := s.next (.sleaf (leafLen (T.pB i)) S.len); s := s1; S := { S with lB := b }
+        let (s1, b) := s.next (sleafT (leafLen (T.pB i)) S.len S.sm); s := s1; S := { S with lB := b }
       if S.len' != 0 then
-        let (s1, a) := s.next (.sleaf (leafLen (T.pA i)) S.len'); s := s1; S := { S with lA := a }
+        let (s1, a) := s.next (sleafT (leafLen (T.pA i)) S.len' S.sm'); s := s1; S := { S with lA := a }
     ss := ss.push S
   return (s, { T with tB, tA, slots := ss.toList })
 
@@ -399,12 +400,12 @@ def storShape (S0 : Node) (slots : Array (U256 × Nat × Nat)) (I : Ins) : Excep
   for (k, v, v') in slots do
     let (I', o) := I.put (limbs k.toNat ++ limbs v ++ limbs v' ++ List.replicate 4 0)
     I := I'
-    ss := ss.push { key := kwOf (kec k.toBytes), o, len := lenOf v, len' := lenOf v', extra := false }
+    ss := ss.push { key := kwOf (kec k.toBytes), o, len := lenOf v, len' := lenOf v', extra := false, sm := decide (0 < v) && decide (v < 128), sm' := decide (0 < v') && decide (v' < 128) }
   for (path, value) in st.extras do
     let v ← decodeSlot value
     let (I', o) := I.put (List.replicate 4 0 ++ limbs v ++ List.replicate 8 0)
     I := I'
-    ss := ss.push { key := kwOf (nibsBytes path), o, len := lenOf v, len' := lenOf v, extra := true }
+    ss := ss.push { key := kwOf (nibsBytes path), o, len := lenOf v, len' := lenOf v, extra := true, sm := decide (0 < v) && decide (v < 128), sm' := decide (0 < v) && decide (v < 128) }
   let (I', ho) := I.put (st.holes.toList.flatMap leW)
   I := I'
   let T0 : StorS := { tB, tA := none, ho, slots := ss.toList }
@@ -566,6 +567,131 @@ def unfolded (post all : Nodes) : Nodes := Id.run do
       | _ => pure ()
   return out
 
+/-! ## The witness, lane by lane
+
+The state circuit's witness is solved without unrolling its blocks: each template's definitions
+are found once (`SlabCall.Circuit.schedule` from its input words), and each instance runs them on
+its own lane when its input words are known; the block's own rows define the rest (links,
+constants, the two digests of the empty string and of `0x80`). Every row is then checked: the own
+rows, every instance's template rows on its lane, every Keccak-f call. -/
+
+instance : Inhabited Entry := ⟨⟨.akey, 0, 0, ⟨default, []⟩, wv4 0, false⟩⟩
+
+def rd (W : Array UInt64) : Nat → BitVec 64 := fun i => (W.getD i 0).toBitVec
+
+def rowOk (r : SlabAndRow) (w : Nat → BitVec 64) : Bool :=
+  ((r.a.eval w &&& r.b.eval w) ^^^ r.c.eval w) == 0#64
+
+/-- The word a row gives `dst`: as its defining row, or as its carry row. -/
+def defVal (dst : Nat) (r : SlabAndRow) (w : Nat → BitVec 64) : Option (BitVec 64) :=
+  if Dsig.Compiler.SlabCall.rowDefines dst r then some (Dsig.Compiler.SlabCall.rowVal dst r w)
+  else
+    let s := Dsig.Compiler.SlabCall.carryStep dst r
+    if s.wf then some (s.exec w dst) else none
+
+/-- Keccak-f[1600] on 25 lanes. -/
+def kf (ins : List UInt64) : List UInt64 := (Dsig.Emit.MlDsa.keccakF ins.toArray).toList
+
+/-- A template's definitions run on one lane's words. -/
+def runLane (c : Dsig.Compiler.SlabCall.Circuit) (ds : List Dsig.Compiler.SlabCall.Def) (L : Array UInt64) :
+    Array UInt64 := Id.run do
+  let mut L := L
+  for d in ds do
+    match d with
+    | .row dst idx | .carry dst idx =>
+      if let some r := c.base.andRows[idx]? then
+        if let some v := defVal dst r (rd L) then L := L.set! dst (UInt64.ofBitVec v)
+    | .call k f i =>
+      if let some b := c.calls[k]? then
+        if let some fam := b.families[f]? then
+          let outs := kf ((fam.inWords i).map fun j => L.getD j 0)
+          for (o, v) in (fam.outWords i).zip outs do L := L.set! o v
+    | _ => pure ()
+  return L
+
+structure Solved where
+  W : Array UInt64
+  undefined : Nat
+  badRows : Nat
+  badLaneRows : Nat
+  badCalls : Nat
+  badTmpls : Array String
+
+def solve (circ : Dsig.Compiler.SlabCall.Circuit) (L : List Entry) (ins : Array UInt64) : Solved := Id.run do
+  let n := circ.base.numWords
+  let mut W : Array UInt64 := Array.replicate n 0
+  let mut known : Array Bool := Array.replicate n false
+  for i in [0:ins.size] do
+    W := W.set! (8 + i) ins[i]!
+    known := known.set! (8 + i) true
+  let es := L.toArray
+  let scheds := es.map fun e => e.c.schedule (List.range e.t.nIn)
+  let mut pendL : Array (Nat × Nat) := #[]
+  for k in [0:es.size] do
+    for r in [0:es[k]!.count] do
+      pendL := pendL.push (k, r)
+  let rows := circ.base.andRows.toArray
+  let mut pend : Array Nat := Array.range rows.size
+  let mut progress := true
+  while progress do
+    progress := false
+    let mut keep : Array Nat := #[]
+    for idx in pend do
+      let r := rows[idx]!
+      match (Dsig.Compiler.SlabCall.rowWords r).filter (fun i => !known.getD i false) with
+      | [] => pure ()
+      | dst :: rest =>
+        if rest.all (· == dst) then
+          match defVal dst r (rd W) with
+          | some v =>
+            W := W.set! dst (UInt64.ofBitVec v)
+            known := known.set! dst true
+            progress := true
+          | none => keep := keep.push idx
+        else keep := keep.push idx
+    pend := keep
+    let mut keepL : Array (Nat × Nat) := #[]
+    for (k, r) in pendL do
+      let e := es[k]!
+      let o := e.base + r * e.n
+      if (List.range e.t.nIn).all fun j => known.getD (o + j) false then
+        let L1 := runLane e.c scheds[k]! ((Array.range e.n).map fun j => W.getD (o + j) 0)
+        for j in [0:e.n] do
+          W := W.set! (o + j) (L1.getD j 0)
+          known := known.set! (o + j) true
+        progress := true
+      else keepL := keepL.push (k, r)
+    pendL := keepL
+  let undefined := (known.filter (!·)).size
+  let badRows := (rows.filter fun r => !rowOk r (rd W)).size
+  let mut badLaneRows := 0
+  let mut badTmpls : Array String := #[]
+  for k in [0:es.size] do
+    let e := es[k]!
+    let mut bad := 0
+    for r in [0:e.count] do
+      let o := e.base + r * e.n
+      let v : Nat → BitVec 64 := fun j => (W.getD (o + j) 0).toBitVec
+      bad := bad + (e.c.base.andRows.filter fun row => !rowOk row v).length
+    if bad > 0 then
+      let cover := e.c.runOk PanZk.Keccak.KeccakCall.fns (List.range e.t.nIn) scheds[k]!
+      badTmpls := badTmpls.push s!"{repr e.t}: {bad} rows over {e.count} instances; its definitions reach every word: {cover}"
+    badLaneRows := badLaneRows + bad
+  let mut badCalls := 0
+  for b in circ.calls do
+    for fam in b.families do
+      for i in [0:fam.count] do
+        if kf ((fam.inWords i).map fun j => W.getD j 0) != (fam.outWords i).map fun j => W.getD j 0 then
+          badCalls := badCalls + 1
+  return ⟨W, undefined, badRows, badLaneRows, badCalls, badTmpls⟩
+
+def wordsBytes (ws : Array UInt64) : ByteArray := Id.run do
+  let mut b := ByteArray.emptyWithCapacity (8 * ws.size)
+  for x in ws do
+    for i in [0:8] do
+      b := b.push (x >>> (8 * i).toUInt64).toUInt8
+  return b
+
 /-! ## The replay -/
 
 def replay (r : Loaded) : IO (State × State) := do
@@ -642,7 +768,7 @@ def run (dir : String) (out : Option String) (count : Option Nat) : IO UInt32 :=
   -- the node templates
   let kind : Tmpl → String
     | .br _ => "branch" | .ext _ => "extension" | .aleaf .. => "account leaf"
-    | .sleaf .. => "storage leaf" | .akey => "address key" | .skey => "slot key"
+    | .sleaf .. | .sleafS _ => "storage leaf" | .akey => "address key" | .skey => "slot key"
   let L := B.lanes
   let calls (e : Entry) : Nat := (e.c.calls.map fun b => b.instances).sum
   let terms (e : Entry) : Nat := (e.c.base.andRows.map Dsig.Cost.Circuit.rowTerms).sum
@@ -659,11 +785,7 @@ def run (dir : String) (out : Option String) (count : Option Nat) : IO UInt32 :=
   let tmplTerms := (L.map terms).sum
   let laneCalls := (L.map fun e => e.count * calls e).sum
   IO.println s!"template glue rows over all instances {proverRows}; lane words {laneWords L}; Keccak-f calls {laneCalls}; template terms, each template once {tmplTerms}"
-  if let some o := out then
-    IO.FS.createDirAll o
-    IO.FS.writeFile s!"{o}/block_state_templates.tsv" <| String.join <| L.map fun e =>
-      s!"{repr e.t}\t{e.count}\t{e.n}\t{e.c.base.andRows.length}\t{calls e}\t{terms e}\n"
-  let circ := stateCircuit B
+  let circ := stateOf B L
   let flatTerms := (circ.base.andRows.map Dsig.Cost.Circuit.rowTerms).sum
   IO.println s!"the block's own rows (links, constants, small checks) {circ.base.andRows.length}, {flatTerms} terms; words {circ.base.numWords}"
   -- topology: links now, reads of the topology-free form, shape bytes
@@ -689,7 +811,27 @@ def run (dir : String) (out : Option String) (count : Option Nat) : IO UInt32 :=
   let p := Dsig.Cost.Circuit.circuitIr
   IO.println s!"whole circuit: words {sh.words}, rows {sh.rows}, prover terms {sh.terms}, verifier terms {sh.verifierTerms}; Keccak-f calls {(circ.calls.map (·.instances)).sum}"
   IO.println s!"cost model ({p.calibration}): prover {Dsig.Cost.Circuit.proverPs p sh / 1000000000} ms without Keccak, verifier {Dsig.Cost.Circuit.verifierPs p sh / 1000000000} ms"
-  return if ok && (count.isSome || b.rootAfter = word32 r.postRoot) then 0 else 1
+  let mut solvedOk := true
+  if let some o := out then
+    IO.FS.createDirAll o
+    IO.FS.writeFile s!"{o}/block_state_templates.tsv" <| String.join <| L.map fun e =>
+      s!"{repr e.t}\t{e.count}\t{e.n}\t{e.c.base.andRows.length}\t{calls e}\t{terms e}\n"
+    let t1 ← IO.monoMsNow
+    let sv := solve circ L b.ins.words
+    IO.println s!"witness: {sv.W.size} words solved in {(← IO.monoMsNow) - t1} ms; undefined {sv.undefined}, own rows failing {sv.badRows}, lane rows failing {sv.badLaneRows}, calls failing {sv.badCalls}"
+    for m in sv.badTmpls.extract 0 12 do IO.println s!"  {m}"
+    let pubW := sv.W.extract 0 8
+    let rootsOk := wordsBytes (pubW.extract 0 4) == ByteArray.mk b.rootBefore.toArray &&
+      wordsBytes (pubW.extract 4 8) == ByteArray.mk b.rootAfter.toArray
+    IO.println s!"public words: the roots before and after {if rootsOk then "are" else "are NOT"} the tries' roots"
+    solvedOk := sv.undefined == 0 && sv.badRows == 0 && sv.badLaneRows == 0 && sv.badCalls == 0 && rootsOk
+    if solvedOk then
+      let slcl := Dsig.Compiler.SlabCall.encode circ
+      IO.FS.writeBinFile s!"{o}/block_state.slcl" slcl
+      IO.FS.writeBinFile s!"{o}/block_state.pub" (wordsBytes pubW)
+      IO.FS.writeBinFile s!"{o}/block_state.wit" (wordsBytes sv.W)
+      IO.println s!"wrote {o}/block_state.slcl ({slcl.size} bytes), .pub (8 words), .wit ({sv.W.size} words)"
+  return if ok && solvedOk && (count.isSome || b.rootAfter = word32 r.postRoot) then 0 else 1
 
 end Dreggference.Evm.BlockStateEmit
 

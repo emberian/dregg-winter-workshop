@@ -19,7 +19,8 @@ slot words.
 
 * `Tmpl`: `br js` (a branch whose present children are `js`), `ext l` (an extension whose path has
   `l` hex-prefix bytes), `aleaf l cn cb` (an account leaf; `cn`, `cb` its nonce's and balance's
-  RLP shapes), `sleaf l L` (a storage leaf of an `L`-byte word), `akey` and `skey` (an address's
+  RLP shapes), `sleaf l L` (a storage leaf of an `L`-byte word at least 128), `sleafS l` (a storage
+  leaf of a word below 128, whose value item is its one byte), `akey` and `skey` (an address's
   and a slot's key).
 * `Tmpl.Fact t v d`: what the template's rows say of its ports under the words `v`, its digest
   words `d`; `Tmpl.circ_fact`: every witness of `t.circ` gives `t.Fact` at `t.out`. For a branch it
@@ -84,6 +85,7 @@ inductive Tmpl where
   | ext (l : Nat)
   | aleaf (l : Nat) (cn cb : Cls)
   | sleaf (l L : Nat)
+  | sleafS (l : Nat)
   | akey
   | skey
   deriving DecidableEq, Repr, Inhabited
@@ -94,6 +96,7 @@ def Tmpl.nIn : Tmpl → Nat
   | .ext l => pwN l + 4
   | .aleaf l _ _ => pwN l + 16
   | .sleaf l _ => pwN l + 4
+  | .sleafS l => pwN l + 4
   | .akey => 4
   | .skey => 4
 
@@ -108,6 +111,7 @@ def Tmpl.body : Tmpl → SlabM (WVec 4)
   | .aleaf l cn cb => acctLeafW (List.range (pwN l)) l cn cb (ww4 (pwN l)) (ww4 (pwN l + 4))
       (wv4 (pwN l + 8)).indices (wv4 (pwN l + 12)).indices
   | .sleaf l L => slotLeafW (List.range (pwN l)) l L (ww4 (pwN l))
+  | .sleafS l => slotLeafSW (List.range (pwN l)) l (ww4 (pwN l))
   | .akey => addrKeyT (ww4 0)
   | .skey => slotKeyT (ww4 0)
 
@@ -127,6 +131,7 @@ def Tmpl.ok : Tmpl → Bool
   | .ext l => decide (1 ≤ l) && decide (l < 56) && decide (32 ≤ segsLen (extSegsW [] l z4))
   | .aleaf l cn cb => acctLeafOk l cn cb
   | .sleaf l L => slotLeafOk l L
+  | .sleafS l => slotLeafSOk l
   | .akey => true
   | .skey => true
 
@@ -140,7 +145,7 @@ def Tmpl.Fact (t : Tmpl) (w : Nat → BitVec 64) (d : WVec 4) : Prop :=
   | .aleaf l _ _ => ∀ p, Nibs p → PathOk w (List.range (pwN l)) l (hp p true) →
       Hashed w d (.leaf p (acctVal (valOf w (ww4 (pwN l))) (valOf w (ww4 (pwN l + 4)))
         (wordBytes w (wv4 (pwN l + 8)).indices) (wordBytes w (wv4 (pwN l + 12)).indices)))
-  | .sleaf l _ => valOf w (ww4 (pwN l)) ≠ 0 ∧ ∀ p, Nibs p → PathOk w (List.range (pwN l)) l (hp p true) →
+  | .sleaf l _ | .sleafS l => valOf w (ww4 (pwN l)) ≠ 0 ∧ ∀ p, Nibs p → PathOk w (List.range (pwN l)) l (hp p true) →
       Hashed w d (.leaf p (rlpBytes (beBytes (valOf w (ww4 (pwN l))))))
   | .akey => valOf w (ww4 0) < 2 ^ 160 ∧ (addrOf w (ww4 0)).toNat = valOf w (ww4 0) ∧
       addrKey (addrOf w (ww4 0)) = keyNibs (wordBytes w d.indices)
@@ -211,6 +216,7 @@ theorem Tmpl.body_sound (w : Nat → BitVec 64) (t : Tmpl) (ht : t.ok = true) : 
     exact ext_sound w l ht.1.1 ht.1.2 ht.2
   | aleaf l cn cb => exact acctLeafW_sound w _ l cn cb _ _ _ _ rfl rfl rfl rfl ht
   | sleaf l L => exact slotLeafW_sound w _ l L _ rfl ht
+  | sleafS l => exact slotLeafSW_sound w _ l _ rfl ht
   | akey => exact addrKeyT_sound w _ rfl
   | skey => exact slotKeyT_sound w _ rfl
 
@@ -220,6 +226,7 @@ theorem Tmpl.body_noPub (t : Tmpl) : Sym.NoPub t.body := by
   | ext _ => exact Sym.NoPub.of (keccakLayW_pubIoRev _ _)
   | aleaf _ _ _ => exact acctLeafW_noPub _ _ _ _ _ _ _ _
   | sleaf _ _ => exact slotLeafW_noPub _ _ _ _
+  | sleafS _ => exact slotLeafSW_noPub _ _ _
   | akey => exact addrKeyT_noPub _
   | skey => exact slotKeyT_noPub _
 
@@ -306,6 +313,12 @@ theorem Tmpl.fact_congr (t : Tmpl) {w w' : Nat → BitVec 64} {d d' : WVec 4}
     rwa [← hV _ (by simp only [Tmpl.nIn]; omega), ← hV _ (by simp only [Tmpl.nIn]; omega),
       ← hW _ (h4 _ (by simp only [Tmpl.nIn]; omega)), ← hW _ (h4 _ (by simp only [Tmpl.nIn]; omega))] at h
   | sleaf l L =>
+    intro ⟨hz, hf⟩
+    have hv := hV (pwN l) (by simp only [Tmpl.nIn]; omega)
+    refine ⟨hv ▸ hz, fun p hn hpo => ?_⟩
+    rw [hv]
+    exact hashed_congr hd (hf p hn (hR _ (hr _ (by simp only [Tmpl.nIn]; omega)) _ _ hpo))
+  | sleafS l =>
     intro ⟨hz, hf⟩
     have hv := hV (pwN l) (by simp only [Tmpl.nIn]; omega)
     refine ⟨hv ▸ hz, fun p hn hpo => ?_⟩
@@ -787,10 +800,19 @@ theorem aleafUse_sound (w : Nat → BitVec 64) (L : List Entry) (hL : LanesHold 
     rw [idx_map_mk] at hS hC
     simpa only [WVec.indices, wv4, hS, hC] using h
 
+/-- The storage-leaf template of a path of `l` hex-prefix bytes: a word of `len` bytes, or a word
+below 128 (`sm`). -/
+def sleafT (l len : Nat) (sm : Bool) : Tmpl := if sm then .sleafS l else .sleaf l len
+
+theorem sleafT_fact {w : Nat → BitVec 64} {d : WVec 4} (l len : Nat) (sm : Bool) :
+    (sleafT l len sm).Fact w d → valOf w (ww4 (pwN l)) ≠ 0 ∧ ∀ p, Nibs p →
+      PathOk w (List.range (pwN l)) l (hp p true) → Hashed w d (.leaf p (rlpBytes (beBytes (valOf w (ww4 (pwN l)))))) := by
+  cases sm <;> exact id
+
 /-- **A storage leaf, by its template.** -/
-def sleafUse (L : List Entry) (r : Nat) (p : List Nat) (len : Nat) (v : List WWord) : SlabM (WVec 4) :=
+def sleafUse (L : List Entry) (r : Nat) (p : List Nat) (len : Nat) (sm : Bool) (v : List WWord) : SlabM (WVec 4) :=
   let l := (hp p true).length
-  match lane L (.sleaf l len) r with
+  match lane L (sleafT l len sm) r with
   | none => do noLane; pure (wv4 0)
   | some (o, d) => do
     emitRows (eqConstRows (laneWs o 0 (pwN l)) (packW (hp p true)))
@@ -798,15 +820,15 @@ def sleafUse (L : List Entry) (r : Nat) (p : List Nat) (len : Nat) (v : List WWo
     pure (shV o d)
 
 theorem sleafUse_sound (w : Nat → BitVec 64) (L : List Entry) (hL : LanesHold w L) (r : Nat) (p : List Nat)
-    (len : Nat) (v : List WWord) (hv : v.length = 4) (hnp : Nibs p) :
-    SlabSound w (sleafUse L r p len v) (fun d =>
+    (len : Nat) (sm : Bool) (v : List WWord) (hv : v.length = 4) (hnp : Nibs p) :
+    SlabSound w (sleafUse L r p len sm v) (fun d =>
       valOf w v ≠ 0 ∧ Hashed w d (.leaf p (rlpBytes (beBytes (valOf w v))))) := by
   unfold sleafUse
   dsimp only
   split
   · exact (noLane_sound w).step fun _ h => h.elim
   · next o d he =>
-    have hf := lane_fact hL he
+    have hf := sleafT_fact _ _ _ (lane_fact hL he)
     apply (emitRows_sound w _).step; intro _ h1
     refine (emitRows_sound w _).step fun _ h2 => SlabSound.pure w _ ?_
     have hp1 := eqConstRows_vals w _ _ (by simp [laneWs, (packW_bytes _).2, pwN]) h1
@@ -893,8 +915,8 @@ theorem aleafUse_noPub (L : List Entry) (r : Nat) (p : List Nat) (cn cb : Cls) (
       Sym.NoPub.bind (Sym.NoPub.of fun _ => rfl) fun _ => Sym.NoPub.bind (Sym.NoPub.of fun _ => rfl) fun _ =>
       Sym.NoPub.bind (Sym.NoPub.of fun _ => rfl) fun _ => Sym.NoPub.pure _
 
-theorem sleafUse_noPub (L : List Entry) (r : Nat) (p : List Nat) (len : Nat) (v : List WWord) :
-    Sym.NoPub (sleafUse L r p len v) := by
+theorem sleafUse_noPub (L : List Entry) (r : Nat) (p : List Nat) (len : Nat) (sm : Bool) (v : List WWord) :
+    Sym.NoPub (sleafUse L r p len sm v) := by
   unfold sleafUse; dsimp only; split
   · exact Sym.NoPub.bind (Sym.NoPub.of fun _ => rfl) fun _ => Sym.NoPub.pure _
   · exact Sym.NoPub.bind (Sym.NoPub.of fun _ => rfl) fun _ =>

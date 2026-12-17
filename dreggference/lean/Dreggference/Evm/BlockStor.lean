@@ -57,6 +57,10 @@ structure SlotS where
   len : Nat
   len' : Nat
   extra : Bool
+  /-- Whether the word before (after) is below 128: its leaf's value item is its one byte
+  (`NodeTmpl.Tmpl.sleafS`). -/
+  sm : Bool := false
+  sm' : Bool := false
   lk : Nat := 0
   lB : Nat := 0
   lA : Nat := 0
@@ -104,12 +108,12 @@ def StorS.ok (T : StorS) : Bool :=
 
 /-- A slot's word as a leaf: a leaf of `len` bytes at `p` (lane `r` of its template), or zero when
 `len = 0` (no leaf; the digest returned is `dflt`, unused). -/
-def cellLeafW (L : List Entry) (r : Nat) (p : List Nat) (len : Nat) (v : List WWord) (dflt : WVec 4) :
+def cellLeafW (L : List Entry) (r : Nat) (p : List Nat) (len : Nat) (sm : Bool) (v : List WWord) (dflt : WVec 4) :
     SlabM (WVec 4) :=
   if len = 0 then do
     TxWords.eqW (linsOf v) zeros4
     pure dflt
-  else sleafUse L r p len v
+  else sleafUse L r p len sm v
 
 /-- The digest already computed, when the leaf is the same node again. -/
 def againW (same : Bool) (d : WVec 4) (m : SlabM (WVec 4)) : SlabM (WVec 4) := if same then pure d else m
@@ -117,13 +121,13 @@ def againW (same : Bool) (d : WVec 4) (m : SlabM (WVec 4)) : SlabM (WVec 4) := i
 def slotW (L : List Entry) (T : StorS) (ins : List WWord) (dflt : WVec 4) (i : Nat) (S : SlotS) :
     SlabM (WVec 4 × WVec 4) :=
   if S.extra then do
-    let dB ← sleafUse L S.lB (T.pB i) S.len (in4 ins (S.o + 4))
-    let dA ← againW (T.pA i == T.pB i) dB (sleafUse L S.lA (T.pA i) S.len (in4 ins (S.o + 4)))
+    let dB ← sleafUse L S.lB (T.pB i) S.len S.sm (in4 ins (S.o + 4))
+    let dA ← againW (T.pA i == T.pB i) dB (sleafUse L S.lA (T.pA i) S.len S.sm (in4 ins (S.o + 4)))
     pure (dB, dA)
   else do
     skeyUse L S.lk (in4 ins S.o) S.key
-    let dB ← cellLeafW L S.lB (T.pB i) S.len (in4 ins (S.o + 4)) dflt
-    let dA ← cellLeafW L S.lA (T.pA i) S.len' (in4 ins (S.o + 8)) dflt
+    let dB ← cellLeafW L S.lB (T.pB i) S.len S.sm (in4 ins (S.o + 4)) dflt
+    let dA ← cellLeafW L S.lA (T.pA i) S.len' S.sm' (in4 ins (S.o + 8)) dflt
     pure (dB, dA)
 
 def slotsW (L : List Entry) (T : StorS) (ins : List WWord) (dflt : WVec 4) :
@@ -150,21 +154,21 @@ def storW (L : List Entry) (T : StorS) (ins : List WWord) (er : WVec 4) : SlabM 
   let rA ← optDigW L T.tA (baseOf ins T.ho) (fun i => ((r[i]?).map (·.2)).getD er) er
   pure (rB, rA)
 
-theorem cellLeafW_noPub (L : List Entry) (r : Nat) (p : List Nat) (len : Nat) (v : List WWord) (dflt : WVec 4) :
-    Sym.NoPub (cellLeafW L r p len v dflt) := by
+theorem cellLeafW_noPub (L : List Entry) (r : Nat) (p : List Nat) (len : Nat) (sm : Bool) (v : List WWord)
+    (dflt : WVec 4) : Sym.NoPub (cellLeafW L r p len sm v dflt) := by
   unfold cellLeafW; split
   · exact Sym.NoPub.bind (TxWords.eqW_noPub _ _) fun _ => Sym.NoPub.pure _
-  · exact sleafUse_noPub _ _ _ _ _
+  · exact sleafUse_noPub _ _ _ _ _ _
 
 theorem slotW_noPub (L : List Entry) (T : StorS) (ins : List WWord) (dflt : WVec 4) (i : Nat) (S : SlotS) :
     Sym.NoPub (slotW L T ins dflt i S) := by
   unfold slotW; split
-  · refine Sym.NoPub.bind (sleafUse_noPub _ _ _ _ _) fun _ => Sym.NoPub.bind ?_ fun _ => Sym.NoPub.pure _
+  · refine Sym.NoPub.bind (sleafUse_noPub _ _ _ _ _ _) fun _ => Sym.NoPub.bind ?_ fun _ => Sym.NoPub.pure _
     unfold againW; split
     · exact Sym.NoPub.pure _
-    · exact sleafUse_noPub _ _ _ _ _
-  · exact Sym.NoPub.bind (skeyUse_noPub _ _ _ _) fun _ => Sym.NoPub.bind (cellLeafW_noPub _ _ _ _ _ _) fun _ =>
-      Sym.NoPub.bind (cellLeafW_noPub _ _ _ _ _ _) fun _ => Sym.NoPub.pure _
+    · exact sleafUse_noPub _ _ _ _ _ _
+  · exact Sym.NoPub.bind (skeyUse_noPub _ _ _ _) fun _ => Sym.NoPub.bind (cellLeafW_noPub _ _ _ _ _ _ _) fun _ =>
+      Sym.NoPub.bind (cellLeafW_noPub _ _ _ _ _ _ _) fun _ => Sym.NoPub.pure _
 
 theorem slotsW_noPub (L : List Entry) (T : StorS) (ins : List WWord) (dflt : WVec 4) : ∀ (i : Nat) (Ss : List SlotS),
     Sym.NoPub (slotsW L T ins dflt i Ss)
@@ -193,8 +197,8 @@ theorem pathIn_nibs (t : Option OT) (key : List (BitVec 64)) (i : Nat) : Nibs (p
   fun a ha => keyNibs_nibs _ a (List.mem_of_mem_drop ha)
 
 theorem cellLeafW_sound (w : Nat → BitVec 64) (L : List Entry) (hL : LanesHold w L) (r : Nat) (p : List Nat)
-    (len : Nat) (v : List WWord) (dflt : WVec 4) (hv : v.length = 4) (hp : Nibs p) :
-    SlabSound w (cellLeafW L r p len v dflt) (fun d => (len = 0 ↔ valOf w v = 0) ∧
+    (len : Nat) (sm : Bool) (v : List WWord) (dflt : WVec 4) (hv : v.length = 4) (hp : Nibs p) :
+    SlabSound w (cellLeafW L r p len sm v dflt) (fun d => (len = 0 ↔ valOf w v = 0) ∧
       (len ≠ 0 → Hashed w d (.leaf p (rlpBytes (beBytes (valOf w v)))))) := by
   unfold cellLeafW
   split
@@ -203,7 +207,7 @@ theorem cellLeafW_sound (w : Nat → BitVec 64) (L : List Entry) (hL : LanesHold
     rw [linsVal_zeros4] at h
     exact SlabSound.pure w _ ⟨⟨fun _ => h, fun _ => hL0⟩, fun h' => absurd hL0 h'⟩
   · next hL0 =>
-    exact (sleafUse_sound w L hL r p len v hv hp).weaken fun d h =>
+    exact (sleafUse_sound w L hL r p len sm v hv hp).weaken fun d h =>
       ⟨⟨fun h0 => absurd h0 hL0, fun h0 => absurd h0 h.1⟩, fun _ => h.2⟩
 
 /-- What one slot's piece says. -/
@@ -224,13 +228,13 @@ theorem slotW_sound (w : Nat → BitVec 64) (L : List Entry) (hL : LanesHold w L
   cases hx : S.extra
   · simp only [Bool.false_eq_true, ite_false]
     apply (skeyUse_sound w L hL _ _ _ (in4_length _ _) hS).step; intro _ hkey
-    apply (cellLeafW_sound w L hL _ _ _ _ dflt (in4_length _ _) hpB).step; intro dB hB
-    apply (cellLeafW_sound w L hL _ _ _ _ dflt (in4_length _ _) hpA).step; intro dA hA
+    apply (cellLeafW_sound w L hL _ _ _ _ _ dflt (in4_length _ _) hpB).step; intro dB hB
+    apply (cellLeafW_sound w L hL _ _ _ _ _ dflt (in4_length _ _) hpA).step; intro dA hA
     refine SlabSound.pure w _ ⟨(fun h => by rw [hx] at h; cases h), fun _ => ?_⟩
     simp only [SlotS.vB, SlotS.vA, hx, Bool.false_eq_true, ite_false]
     exact ⟨hkey, hB.1, hB.2, hA.1, hA.2⟩
   · simp only [ite_true]
-    apply (sleafUse_sound w L hL _ _ _ _ (in4_length _ _) hpB).step; intro dB hB
+    apply (sleafUse_sound w L hL _ _ _ _ _ (in4_length _ _) hpB).step; intro dB hB
     have hvA : S.vA w ins = S.vB w ins := by simp [SlotS.vA, hx]
     unfold againW
     split
@@ -240,7 +244,7 @@ theorem slotW_sound (w : Nat → BitVec 64) (L : List Entry) (hL : LanesHold w L
       refine SlabSound.pure w _ ⟨fun _ => ⟨hB.2, ?_⟩, (fun h => by rw [hx] at h; cases h)⟩
       show Hashed w dA _
       rw [hvA, he]; exact hB.2
-    · apply (sleafUse_sound w L hL _ _ _ _ (in4_length _ _) hpA).step; intro dA hA
+    · apply (sleafUse_sound w L hL _ _ _ _ _ (in4_length _ _) hpA).step; intro dA hA
       refine SlabSound.pure w _ ⟨fun _ => ⟨hB.2, ?_⟩, (fun h => by rw [hx] at h; cases h)⟩
       show Hashed w dA _
       rw [hvA]; exact hA.2

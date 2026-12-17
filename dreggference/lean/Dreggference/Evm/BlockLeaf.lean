@@ -197,6 +197,103 @@ theorem slotLeafW_sound (w : Nat → BitVec 64) (pw : List Nat) (l L : Nat) (v :
 
 #assert_std_axioms slotLeafW_sound
 
+/-! ## A storage leaf of a word below 128
+
+A word `v` with `0 < v < 128` is the one byte `v` as an RLP string, and that byte is again its own
+RLP string, so the leaf's value item is the byte alone (where `slotLeafW` writes two headers). -/
+
+/-- The segments of a storage leaf whose value item is the last of the 32 bytes in `vw`. -/
+def leafSegsS (ps : List Seg) (vw : List Nat) : List Seg := listSegs (ps ++ fieldSegs vw .small)
+
+/-- A storage leaf holding a word below 128, not zero; its path's `l` hex-prefix bytes in `pw`. -/
+def slotLeafSW (pw : List Nat) (l : Nat) (v : List WWord) : SlabM (WVec 4) := do
+  let vm ← Sym.wordMsgW (linsOf v)
+  fieldCheckW vm .small
+  keccakLayW (segsLen (leafSegsS (pathSegsW pw l) (vm.map (·.idx))))
+    (segLay 0 (leafSegsS (pathSegsW pw l) (vm.map (·.idx))))
+
+/-- Its shape facts: the value byte is at byte 31 of the encoding or later, and the encoding has at
+least 32 bytes. -/
+def slotLeafSOk (l : Nat) : Bool :=
+  decide (1 ≤ l) && decide (l < 56) &&
+    decide (31 ≤ (rlpHeader 192 (pathStrLen l + 1)).length + pathStrLen l) &&
+    decide (32 ≤ (rlpHeader 192 (pathStrLen l + 1)).length + (pathStrLen l + 1))
+
+theorem beBytes_small (x : Jaune.U256) (hz : ∀ i, i < 31 → x.toBytes.getD i 0 = 0)
+    (hnz : x.toBytes.getD 31 0 ≠ 0) : beBytes x.toNat = x.toBytes.drop 31 :=
+  beBytes_toBytes x 1 (by decide) (by decide) hz hnz
+
+theorem slotLeafSW_noPub (pw : List Nat) (l : Nat) (v : List WWord) : Sym.NoPub (slotLeafSW pw l v) :=
+  Sym.NoPub.bind (Sym.wordMsgW_noPub _) fun _ =>
+    Sym.NoPub.bind (fieldCheckW_noPub _ _) fun _ => Sym.NoPub.of (keccakLayW_pubIoRev _ _)
+
+/-- The word is not zero, and the digest words name the leaf holding it at every nibble path
+whose hex-prefix bytes `pw` holds: `slotLeafW_sound`'s statement for a word below 128. -/
+theorem slotLeafSW_sound (w : Nat → BitVec 64) (pw : List Nat) (l : Nat) (v : List WWord) (hv : v.length = 4)
+    (hok : slotLeafSOk l = true) :
+    SlabSound w (slotLeafSW pw l v) (fun d => valOf w v ≠ 0 ∧
+      ∀ p, Nibs p → PathOk w pw l (hp p true) → Hashed w d (.leaf p (rlpBytes (beBytes (valOf w v))))) := by
+  simp only [slotLeafSOk, Bool.and_eq_true, decide_eq_true_eq] at hok
+  obtain ⟨⟨⟨hl1, hl56⟩, hpos⟩, h32⟩ := hok
+  unfold slotLeafSW
+  apply (wordMsg_bytes w _ (by simp [linsOf, hv])).step; intro vm ⟨hvm, hvmx⟩
+  apply (fieldCheckW_sound w vm hvm .small rfl).step; intro _ hc
+  have hvl : (vm.map (·.idx)).length = 4 := by simp [hvm]
+  have hx : valOf w v = (u256Of ((linsOf v).map (·.eval w))).toNat :=
+    (holds_u256Of w (linsOf v) (by simp [linsOf, hv])).2
+  have hc' : ClsOk (u256Of ((linsOf v).map (·.eval w))).toBytes .small := by rw [← hvmx]; exact hc
+  have hfe := fieldSegs_eval w (vm.map (·.idx)) _ hvmx .small rfl hc'
+  obtain ⟨hz0, hnz, hlt⟩ : (∀ i, i < 31 → (u256Of ((linsOf v).map (·.eval w))).toBytes.getD i 0 = 0) ∧
+      (u256Of ((linsOf v).map (·.eval w))).toBytes.getD 31 0 ≠ 0 ∧
+      ((u256Of ((linsOf v).map (·.eval w))).toBytes.getD 31 0).toNat < 128 := hc'
+  have hbe := beBytes_small _ hz0 hnz
+  have hne : valOf w v ≠ 0 := by
+    rw [hx]
+    intro h0
+    rw [h0] at hbe
+    have hl := congrArg List.length hbe
+    simp [beBytes, Jaune.U256.length_toBytes] at hl
+  have hone : rlpBytes (rlpBytes (beBytes (valOf w v))) = rlpBytes (beBytes (valOf w v)) := by
+    rw [← hx] at hfe
+    rw [← hfe]
+    simp only [fieldSegs, List.flatMap_cons, List.flatMap_nil, Seg.eval, List.append_nil, hvmx]
+    have hd : (u256Of ((linsOf v).map (·.eval w))).toBytes.drop 31 =
+        [(u256Of ((linsOf v).map (·.eval w))).toBytes.getD 31 0] := by
+      apply List.ext_getElem (by simp [Jaune.U256.length_toBytes])
+      intro i h1 _
+      have : i = 0 := by simp [Jaune.U256.length_toBytes] at h1; omega
+      subst this
+      simp [List.getD_eq_getElem?_getD, List.getElem?_eq_getElem
+        (show 31 < (u256Of ((linsOf v).map (·.eval w))).toBytes.length by simp [Jaune.U256.length_toBytes])]
+    rw [hd]
+    unfold rlpBytes; rw [if_pos ⟨rfl, by simpa using hlt⟩]
+  by_cases hz : l ≤ 8 * pw.length ∧ ∀ j, l ≤ j → (wordBytes w pw).getD j 0 = 0
+  · have hps := pathSegsW_ok w pw l hz.1 hz.2
+    have hok : segsOk w 0 (leafSegsS (pathSegsW pw l) (vm.map (·.idx))) := by
+      refine listSegs_ok w _ _ ?_
+      rw [segsOk_append]
+      refine ⟨hps _, fieldSegs_ok w _ hvl .small rfl hc _ ?_⟩
+      simp only [segsLen_append, pathSegsW_len, fieldSegs_len, Cls.len]
+      omega
+    refine (keccakLayW_bytes w _ hok).weaken fun d hd => ⟨hne, fun p hnp hpo => ?_⟩
+    have he : (leafSegsS (pathSegsW pw l) (vm.map (·.idx))).flatMap (Seg.eval w) =
+        (Node.leaf p (rlpBytes (beBytes (valOf w v)))).enc := by
+      simp only [Node.enc]
+      refine listSegs_eval w _ _ hok.2 _ ?_
+      rw [List.flatMap_append, pathSegsW_eval w pw l _ hpo hl1 hl56 (fun _ => hp_head_lt p hnp true), hfe,
+        ← hx, hone]
+      simp
+    refine ⟨?_, rfl, ?_⟩
+    · show wordBytes w d.indices = kec (Node.leaf p (rlpBytes (beBytes (valOf w v)))).enc
+      rw [hd, he]
+    · show 32 ≤ (Node.leaf p (rlpBytes (beBytes (valOf w v)))).enc.length
+      rw [← he, eval_length w _ 0 hok]
+      simp only [leafSegsS, listSegs, segsLen, Seg.len, segsLen_append, pathSegsW_len, fieldSegs_len, Cls.len]
+      omega
+  · exact ⟨fun _ _ => ⟨hne, fun p _ hpo => absurd ⟨hpo.2.1, hpo.2.2⟩ hz⟩⟩
+
+#assert_std_axioms slotLeafSW_sound
+
 /-! ## An account leaf -/
 
 /-- An account leaf holding `acctVal` of the nonce and balance limbs `n`, `b` (their RLP strings
