@@ -81,26 +81,29 @@ theorem fft_emb (x : GF2_64) : FftSound.emb reading x = BinExt320.ofWords x.val 
   have hx : x.val.toUInt64.toNat = x.val := by simp [Nat.mod_eq_of_lt x.isLt]
   rw [hx]; rfl
 
-/-- **The FFT-GKR finals of a registered key finish `Radix4FftGkrSpec::verify`,
-    over `BinExt320`.** Any table that satisfies `Fft.template` at parameter
-    words naming a profile of `Fft.profiles`, with a proof's transcript
-    recorded where the parameter words point (`FftSound.Recorded`), makes
-    the transparent verifier `Radix4FftGkr.verify` (at the twiddle embedding
-    `fft_emb`) accept and return the obligation the output slots hold. The
-    recording hypotheses are the recorder's (`FftSound.verifies` names who
-    discharges each). -/
+/-- **The FFT-GKR finals and round chains of a registered key accept as
+    `Radix4FftGkrSpec::verify`, over `BinExt320`.** Any table that satisfies
+    `Fft.template` at parameter words naming a profile of `Fft.profiles`,
+    with each layer's round chain registered as `Chain.deg4` where the
+    parameter words point (`FftSound.Placed`) and a proof's transcript
+    recorded there (`FftSound.Recorded`), makes the transparent verifier
+    `Radix4FftGkr.verify` (at the twiddle embedding `fft_emb`) accept and
+    return the obligation the output slots hold. `FftSound.verifies_rows`
+    names who discharges each hypothesis. -/
 theorem fft_verifies (p : Fft.Profile) (hp : p ∈ Fft.profiles) (ps : List Nat) (seg : Nat → Seg)
     (hps : ps.take 5 = p.header) (h : (Fft.template.piece ps).Holds reading seg)
     (bv : Nat) (pf : Dsig.Spine.Radix4FftGkr.Proof E) (ch : Nat → E) (hlen : pf.layers.length = p.layers)
     (hcw : GatesSound.pv reading (seg 0) ps 5 = pf.cwVal)
     (hr0 : ∀ i, i < p.d → GatesSound.pv reading (seg 0) ps (7 + i) = ch i)
-    (hrec : FftSound.Recorded reading (seg 0) ps p ch 0 (p.d + bv) pf.layers) :
+    (hrec : FftSound.Recorded reading (seg 0) ps p ch 0 (p.d + bv) pf.layers)
+    (lv : Nat) (start t3 : Nat → Nat)
+    (hpl : ∀ i (hi : i < pf.layers.length), FftSound.Placed reading (seg 0) ps p lv start t3 i pf.layers[i]) :
     Dsig.Spine.Radix4FftGkr.verify (FftSound.emb reading) (FftSound.specOf p bv) ch pf = some
       { r0 := (List.range p.d).map fun i => GatesSound.X reading (seg 0) (Fft.r0Out + i),
         rBatch := (List.range bv).map fun k => ch (p.d + k),
         rCoeffs := (List.range p.finalVars).map fun i => GatesSound.X reading (seg 0) (Fft.rCoeffsOut + i),
         cwVal := GatesSound.X reading (seg 0) Fft.cwOut, coeffsVal := GatesSound.X reading (seg 0) Fft.coeffsOut } :=
-  FftSound.verifies reading_lawful gates_one p hp seg rfl hps h bv pf ch hlen hcw hr0 hrec
+  FftSound.verifies_rows reading_lawful gates_one p hp seg rfl hps h bv pf ch hlen hcw hr0 hrec lv start t3 hpl
 
 /-- **The BinExtShout finals of a registered SFR2 key, over `BinExt320`.**
     Any table that satisfies `Bs.template` at parameter words `ps` has

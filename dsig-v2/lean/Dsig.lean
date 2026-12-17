@@ -241,6 +241,8 @@ import Dsig.Sheetpan.Fft
 import Dsig.Sheetpan.FftSound
 import Dsig.Sheetpan.Bs
 import Dsig.Sheetpan.BsSound
+import Dsig.Sheetpan.Chain
+import Dsig.Sheetpan.ChainSound
 import Dsig.Spine.Wiring
 import Dsig.Spine.WiringBlocks
 import Dsig.Spine.Circuit

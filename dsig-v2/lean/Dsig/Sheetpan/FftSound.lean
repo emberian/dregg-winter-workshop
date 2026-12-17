@@ -1,6 +1,7 @@
 import Dsig.Sheetpan.Fft
 import Dsig.Sheetpan.GatesSound
 import Dsig.Spine.Radix4FftGkr
+import Dsig.Sheetpan.ChainSound
 
 /-!
 # `Dsig.Sheetpan.FftSound`: what the FFT-GKR finals compute
@@ -17,8 +18,8 @@ the twiddles are those `Fft` computes with `BinPcsVerify.twBases`.
 (`Dsig.Spine.Radix4FftGkr.verify`, the model of `verify_in` shared with
 the transparent children). For every proof and challenge stream recorded
 where the parameter words point (`Recorded`: the round challenges, betas
-and finals, and each layer's final claim as its rounds' reduction of its
-initial claim), the verifier accepts and returns the obligation the output
+and finals), with each layer's final claim its rounds' reduction of its
+initial claim (`Chains`), the verifier accepts and returns the obligation the output
 slots hold. `layerRhs_eq` and `foldFinals_eq` are the step: the verifier's
 check and fold are `layerClaim` and `fold4` in characteristic two.
 -/
@@ -350,8 +351,7 @@ variable (d w ps) in
 /-- The transcript of layers `l, l + 1, …` of a proof, recorded where the
     parameter words point: the layer has its `q` rounds, its round
     challenges are the draws from `pos` on and its betas the two after
-    them, its finals are the four values, and its final claim is its
-    rounds' reduction of its initial claim. -/
+    them, and its finals are the four values. -/
 def Recorded (p : Profile) (ch : Nat → F) : Nat → Nat → List (Spine.Radix4FftGkr.Layer F) → Prop
   | _, _, [] => True
   | l, pos, lp :: rest =>
@@ -360,24 +360,34 @@ def Recorded (p : Profile) (ch : Nat → F) : Nat → Nat → List (Spine.Radix4
     (∀ j, j < p.q l → pv d w ps (b + 8 + j) = ch (pos + j)) ∧
     pv d w ps (b + 6) = ch (pos + p.q l) ∧ pv d w ps (b + 7) = ch (pos + p.q l + 1) ∧
     lp.finals = (pv d w ps (b + 2), pv d w ps (b + 3), pv d w ps (b + 4), pv d w ps (b + 5)) ∧
-    pv d w ps (b + 1) = Spine.Radix4FftGkr.chain (pv d w ps b) lp.rounds
-      ((List.range (p.q l)).map fun j => ch (pos + j)) ∧
     Recorded p ch (l + 1) (pos + p.q l + 2) rest
+
+variable (d w ps) in
+/-- Each layer's final claim is its rounds' reduction of its initial claim,
+    at its round challenges (the draws from `pos` on). -/
+def Chains (p : Profile) (ch : Nat → F) : Nat → Nat → List (Spine.Radix4FftGkr.Layer F) → Prop
+  | _, _, [] => True
+  | l, pos, lp :: rest =>
+    pv d w ps (layerBase p l + 1) = Spine.Radix4FftGkr.chain (pv d w ps (layerBase p l)) lp.rounds
+      ((List.range (p.q l)).map fun j => ch (pos + j)) ∧
+    Chains p ch (l + 1) (pos + p.q l + 2) rest
 
 variable [DecidableEq F]
 
 theorem verifyLayers_of_walk (hd : d.Lawful) (ho : T d one = 1) (p : Profile) (bv : Nat) (ch : Nat → F) :
     ∀ (layers : List (Spine.Radix4FftGkr.Layer F)) (l pos : Nat) (r : List F) (carried : F),
     (∀ l', l ≤ l' → l' < l + layers.length → 1 ≤ p.q l') → r.length = p.d →
-    Recorded d w ps p ch l pos layers → Walk d w ps p l layers.length r carried →
+    Recorded d w ps p ch l pos layers → Chains d w ps p ch l pos layers → Walk d w ps p l layers.length r carried →
     ∃ r' v', Spine.Radix4FftGkr.verifyLayers (emb d) (specOf p bv) ch l pos r carried layers = some (r', v') ∧
       r'.length = p.d ∧ Walk d w ps p (l + layers.length) 0 r' v'
-  | [], l, _, r, carried, _, hr, _, hw => ⟨r, carried, rfl, hr, by simpa [Walk] using hw⟩
-  | lp :: rest, l, pos, r, carried, hq, hr, hrec, hw => by
+  | [], l, _, r, carried, _, hr, _, _, hw => ⟨r, carried, rfl, hr, by simpa [Walk] using hw⟩
+  | lp :: rest, l, pos, r, carried, hq, hr, hrec, hchs, hw => by
     have hql := hq l (Nat.le_refl l) (by simp)
     have hqd : p.q l + 2 ≤ p.d := by simp only [Profile.q] at hql ⊢; omega
     simp only [Recorded] at hrec
-    obtain ⟨hn, hrho, hb0, hb1, hfin, hch, hrest⟩ := hrec
+    obtain ⟨hn, hrho, hb0, hb1, hfin, hrest⟩ := hrec
+    simp only [Chains] at hchs
+    obtain ⟨hch, hchs⟩ := hchs
     simp only [List.length_cons, Walk] at hw
     obtain ⟨w0, w1, w2⟩ := hw
     have erho : ((List.range (p.q l)).map fun j => pv d w ps (layerBase p l + 8 + j)) =
@@ -408,7 +418,7 @@ theorem verifyLayers_of_walk (hd : d.Lawful) (ho : T d one = 1) (p : Profile) (b
     obtain ⟨r', v', e1, e2, e3⟩ := verifyLayers_of_walk hd ho p bv ch rest (l + 1) (pos + p.q l + 2)
       (((List.range (p.q l)).map fun j => ch (pos + j)) ++ [ch (pos + p.q l), ch (pos + p.q l + 1)] ++
         r.drop (2 + p.q l)) (Spine.Radix4FftGkr.foldFinals (ch (pos + p.q l)) (ch (pos + p.q l + 1)) lp.finals)
-      (fun l' h1 h2 => hq l' (by omega) (by simp at h2 ⊢; omega)) hlen' hrest
+      (fun l' h1 h2 => hq l' (by omega) (by simp at h2 ⊢; omega)) hlen' hrest hchs
       (by rw [hnext, hfold]; exact w2)
     refine ⟨r', v', ?_, e2, by simpa [Nat.add_assoc, Nat.add_comm 1] using e3⟩
     simp only [Spine.Radix4FftGkr.verifyLayers]
@@ -432,14 +442,13 @@ theorem verifyLayers_of_walk (hd : d.Lawful) (ho : T d one = 1) (p : Profile) (b
     `BinExt320`); `hp`, `hps` and `hlen` by `standard_fft.rs`, which passes
     the registered profile and rejects others; `hcw`, `hr0` and `hrec` by
     the recorder of `standard_unified.rs` (`Writer::draws`, `message`,
-    `rounds`, `scalar`, bound to the duplex by the transcript tape), except
-    the round-chain conjunct of `hrec`, which the rows of
-    `emit_sumcheck_deg4_monomial_rows` state. -/
+    `rounds`, `scalar`, bound to the duplex by the transcript tape); `hchs`
+    by the rows of the layers' round chains (`ChainSound.deg4_chain`). -/
 theorem verifies (hd : d.Lawful) (ho : T d one = 1) (p : Profile) (hp : p ∈ profiles) (seg : Nat → Seg)
     (hw : seg 0 = w) (hps : ps.take 5 = p.header) (h : (Fft.template.piece ps).Holds d seg)
     (bv : Nat) (pf : Spine.Radix4FftGkr.Proof F) (ch : Nat → F) (hlen : pf.layers.length = p.layers)
     (hcw : pv d w ps 5 = pf.cwVal) (hr0 : ∀ i, i < p.d → pv d w ps (7 + i) = ch i)
-    (hrec : Recorded d w ps p ch 0 (p.d + bv) pf.layers) :
+    (hrec : Recorded d w ps p ch 0 (p.d + bv) pf.layers) (hchs : Chains d w ps p ch 0 (p.d + bv) pf.layers) :
     Spine.Radix4FftGkr.verify (emb d) (specOf p bv) ch pf = some
       { r0 := (List.range p.d).map fun i => X d w (r0Out + i),
         rBatch := (List.range bv).map fun k => ch (p.d + k),
@@ -456,7 +465,7 @@ theorem verifies (hd : d.Lawful) (ho : T d one = 1) (p : Profile) (hp : p ∈ pr
     rcases hp with rfl | rfl | rfl | rfl <;>
       simp only [Profile.layers, Profile.q, Profile.d] at hl ⊢ <;> omega
   obtain ⟨r', v', e1, e2, e3⟩ := verifyLayers_of_walk hd ho p bv ch pf.layers 0 (p.d + bv) _ _ hq
-    (by simp) hrec hwalk
+    (by simp) hrec hchs hwalk
   simp only [Walk] at e3
   obtain ⟨o0, o1, o2, o3, o4⟩ := e3
   have hl : (specOf p bv).layers = p.layers := rfl
@@ -475,5 +484,86 @@ theorem verifies (hd : d.Lawful) (ho : T d one = 1) (p : Profile) (hp : p ∈ pr
     have hid : i < p.d := by simp only [Profile.d]; omega
     rw [o4 i hi, List.getD_eq_getElem?_getD, List.getD_eq_getElem?_getD, List.getElem?_reverse (by omega)]
     rw [e2]
+
+/-! ## The round chains: `Chain.deg4` -/
+
+omit [CommRing F] [DecidableEq F] in
+/-- Slot `i` of `main` is slot `i % 8` of lane `i / 8` when lanes have eight slots. -/
+theorem X_eq_C (lane slot : Nat) : X d w (lane * 8 + slot) = ChainSound.C d w lane slot := by
+  simp only [X, ChainSound.C, cell]
+  have e : ((lane * 8 + slot) / 512 * 2 ^ 9 + (lane * 8 + slot) % 512) = lane * 2 ^ 3 + slot := by omega
+  rw [e]
+
+variable (d w ps) in
+/-- Where the round chain of layer `l` sits: its rows are `Chain.deg4` at
+    `[lv, start l, q l, t3 l]`, the parameter words of the layer's initial
+    and final claims point at slot 0 of lanes `start l` and
+    `start l + q l`, those of its round challenges at slot 5 of lanes
+    `start l + j`, and slots 1–4 of lane `start l + j` hold round `j`'s
+    message of `lp`. -/
+def Placed (p : Profile) (lv : Nat) (start t3 : Nat → Nat) (l : Nat) (lp : Spine.Radix4FftGkr.Layer F) : Prop :=
+  (∀ r ∈ Chain.deg4Rows, (r.inst [lv, start l, p.q l, t3 l] []).Holds d 3 w) ∧
+  ps.getD (layerBase p l) 0 = start l * 8 ∧ ps.getD (layerBase p l + 1) 0 = (start l + p.q l) * 8 ∧
+  (∀ j, j < p.q l → ps.getD (layerBase p l + 8 + j) 0 = (start l + j) * 8 + 5) ∧
+  ChainSound.msgs d w (start l) (p.q l) = lp.rounds
+
+omit [DecidableEq F] in
+/-- The rows of the layers' round chains make `Chains`. -/
+theorem chains_of_rows (hd : d.Lawful) (p : Profile) (ch : Nat → F) (lv : Nat) (start t3 : Nat → Nat) :
+    ∀ (layers : List (Spine.Radix4FftGkr.Layer F)) (l pos : Nat),
+    Recorded d w ps p ch l pos layers →
+    (∀ i (hi : i < layers.length), Placed d w ps p lv start t3 (l + i) layers[i]) →
+    Chains d w ps p ch l pos layers
+  | [], _, _, _, _ => trivial
+  | lp :: rest, l, pos, hrec, hpl => by
+    simp only [Recorded] at hrec
+    obtain ⟨_, hrho, _, _, _, hrest⟩ := hrec
+    obtain ⟨rows, h0, h1, hj, hm⟩ := hpl 0 (by simp)
+    simp only [Nat.add_zero, List.getElem_cons_zero] at rows h0 h1 hj hm
+    have hc := ChainSound.deg4_chain hd [lv, start l, p.q l, t3 l] rows
+    simp only [List.getD_cons_succ, List.getD_cons_zero] at hc
+    refine ⟨?_, chains_of_rows hd p ch lv start t3 rest (l + 1) (pos + p.q l + 2) hrest
+      (fun i hi => by
+        have := hpl (i + 1) (by simp; omega)
+        simp only [List.getElem_cons_succ] at this
+        rwa [show l + (i + 1) = l + 1 + i by omega] at this)⟩
+    have e0 : pv d w ps (layerBase p l) = ChainSound.C d w (start l) 0 := by
+      rw [pv, h0, ← X_eq_C (start l) 0, Nat.add_zero]
+    have e1 : pv d w ps (layerBase p l + 1) = ChainSound.C d w (start l + p.q l) 0 := by
+      rw [pv, h1, ← X_eq_C _ 0, Nat.add_zero]
+    have er : ChainSound.rhos d w (start l) (p.q l) = (List.range (p.q l)).map fun j => ch (pos + j) := by
+      refine List.map_congr_left fun j hjm => ?_
+      have hjl := List.mem_range.1 hjm
+      rw [← hrho j hjl, pv, hj j hjl, X_eq_C _ 5]
+    rw [e0, e1, hc, hm, er]
+
+/-- **The FFT-GKR finals and round chains accept as `Radix4FftGkrSpec::verify`.**
+    `verifies` with its round chains given by rows: on every table
+    satisfying `Fft.template` at a profile of `Fft.profiles`, with layer
+    `l`'s round chain registered as `Chain.deg4` and placed where the
+    parameter words point (`Placed`), and a proof's transcript recorded
+    there, the transparent verifier accepts and returns the obligation the
+    output slots hold.
+
+    Who discharges the hypotheses: as for `verifies`, and `hpl` by
+    `standard_unified.rs`, which appends each layer's chain rows to the
+    unified region (`lean_piece::deg4_chain`), points the layer's initial
+    and final claims at slot 0 of its first and past-last lane and its
+    challenges at slot 5 (`Writer::rounds`), and records the round messages
+    in slots 1–4. -/
+theorem verifies_rows (hd : d.Lawful) (ho : T d one = 1) (p : Profile) (hp : p ∈ profiles) (seg : Nat → Seg)
+    (hw : seg 0 = w) (hps : ps.take 5 = p.header) (h : (Fft.template.piece ps).Holds d seg)
+    (bv : Nat) (pf : Spine.Radix4FftGkr.Proof F) (ch : Nat → F) (hlen : pf.layers.length = p.layers)
+    (hcw : pv d w ps 5 = pf.cwVal) (hr0 : ∀ i, i < p.d → pv d w ps (7 + i) = ch i)
+    (hrec : Recorded d w ps p ch 0 (p.d + bv) pf.layers)
+    (lv : Nat) (start t3 : Nat → Nat)
+    (hpl : ∀ i (hi : i < pf.layers.length), Placed d w ps p lv start t3 i pf.layers[i]) :
+    Spine.Radix4FftGkr.verify (emb d) (specOf p bv) ch pf = some
+      { r0 := (List.range p.d).map fun i => X d w (r0Out + i),
+        rBatch := (List.range bv).map fun k => ch (p.d + k),
+        rCoeffs := (List.range p.finalVars).map fun i => X d w (rCoeffsOut + i),
+        cwVal := X d w cwOut, coeffsVal := X d w coeffsOut } :=
+  verifies hd ho p hp seg hw hps h bv pf ch hlen hcw hr0 hrec
+    (chains_of_rows hd p ch lv start t3 pf.layers 0 (p.d + bv) hrec (fun i hi => by simpa using hpl i hi))
 
 end Dsig.Sheetpan.FftSound
