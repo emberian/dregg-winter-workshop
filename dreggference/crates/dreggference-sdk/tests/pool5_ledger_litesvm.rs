@@ -471,7 +471,11 @@ fn retained_ticket_reserves_room_and_releases_with_its_spend() {
     };
     let (stmt, trace) = witness.build_statement_and_trace().unwrap();
     let words: [(u16, u64); POOL5_SPEND_PUB_WORDS] = core::array::from_fn(|i| (i as u16, trace[i]));
-    let proved = dsig_solana_wire::prover::prove_solana_slab_with_tier(spend_vk, &trace, &words, SolanaSecurityTier::Everyday80, &[0xA7; 32]);
+    let proved = dreggference_wire::pool5_banked::prove_banked_sbf(
+        dreggference_wire::pool5_banked::BankedCircuit::Spend, depth, &[&trace], &[&words],
+        SolanaSecurityTier::Everyday80, &[0xA7; 32],
+    )
+    .expect("banked spend proof");
     let spend_stage = stage(&mut svm, &verifier, &relayer, &spend_vk_pda, &[0xC4; 32], &proved.statements_root, &proved.proof_bytes, tail(spend_vk));
     let args = SpendPool5PrivateArgs {
         pool_root: stmt.pool_root,

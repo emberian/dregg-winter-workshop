@@ -225,8 +225,19 @@ pub fn banked_witness(
     dsig_solana_wire::prover::extend_slbc_witness(slbc, &banked).ok().map(Zeroizing::new)
 }
 
+/// Every row of the banked key of `circuit` at `depth` holds on the banked witness of the flat
+/// trace `flat`: the Rust trace builder against the Lean-emitted circuit, without proving.
+/// Returns the number of rows checked, or `None` when a row fails or the trace does not fit.
+pub fn banked_rows_hold(circuit: BankedCircuit, depth: usize, flat: &[u64]) -> Option<usize> {
+    let (vk, _) = banked_sbf_vk(circuit, depth)?;
+    let rows = dsig_solana_wire::prover::host_rows(&dsig_solana_wire::wprg::VkView::parse(vk)?);
+    let w = banked_witness(circuit, depth, flat)?;
+    dsig_solana_wire::prover::host_rows_hold(&rows, &w).then_some(rows.len())
+}
+
 /// Prove flat traces (one per statement, a batch when more than one) under the banked key for a
-/// Solana pool and check the proof on the host. `pub_words` index the flat trace's public words,
+/// Solana pool at a tier the Solana verifier takes (`Everyday80`, `Standard128`) and check the
+/// proof on the host. `pub_words` index the flat trace's public words,
 /// which the bank map leaves in place.
 pub fn prove_banked_sbf(
     circuit: BankedCircuit,
@@ -236,6 +247,9 @@ pub fn prove_banked_sbf(
     tier: SolanaSecurityTier,
     entropy: &[u8; 32],
 ) -> Option<ProvedSlab> {
+    if !matches!(tier, SolanaSecurityTier::Everyday80 | SolanaSecurityTier::Standard128) {
+        return None;
+    }
     let map = bank_map(circuit, depth)?;
     for words in pub_words {
         if words.iter().any(|&(i, _)| map.pos(i as usize) != i as usize) {
@@ -297,8 +311,9 @@ mod tests {
                 let map = bank_map(c, d).unwrap();
                 let pub_end = map.bases.first().copied().unwrap_or(map.flat_words);
                 assert!(pub_end > 18, "{c:?} d={d}: the public words precede every call");
-                eprintln!("{c:?} d={d}: key {} B, calls {}, words {} -> {}, digest {:02x?}",
-                    vk.len(), map.bases.len(), map.flat_words, map.banked_words(), &digest[..4]);
+                let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+                eprintln!("{c:?} d={d}: key {} B, calls {}, words {} -> {}, digest {hex}",
+                    vk.len(), map.bases.len(), map.flat_words, map.banked_words());
             }
         }
     }

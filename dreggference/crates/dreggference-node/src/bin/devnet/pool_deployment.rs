@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 //! Public deployment metadata only. Never copy an old pool's ledger, signers or operating keys.
 use super::*;
+use dreggference_wire::pool5_banked::{banked_sbf_vk, BankedCircuit};
 use dsig_solana_wire::wire::{VK_DIGEST, VK_HEADER_BYTES, VK_MAGIC, VK_TOTAL_LEN, VK_WRITTEN};
 
 #[derive(Clone, Copy)]
@@ -36,27 +37,17 @@ impl Registration {
         }; 32]
     }
 
-    // The direct routes all use the verifier's frozen-account transcript.
+    // The direct routes all use the verifier's frozen-account transcript. Every key is a banked
+    // SLBC form: the Keccak calls in a chunked uniform-row bank the SLIR verifier lowers.
     pub fn key(self) -> (&'static [u8], [u8; 32]) {
         match self {
-            Self::Fill => {
-                let (payload, pin) = coreceipt_fill_d12_vk();
-                (payload, *pin)
-            }
+            Self::Fill => banked_sbf_vk(BankedCircuit::Fill, POOL_DEPTH).unwrap(),
             Self::JoinSplit => {
                 pool5_joinsplit_sbf_vk(POOL_DEPTH, dreggference_wire::pool5_joinsplit::POOL5_JOINSPLIT_SOLANA_FORM).unwrap()
             }
-            Self::Spend => {
-                let (payload, pin) = pool5_spend_vk(Pool5DepthMode::ProductionD12);
-                (payload, *pin)
-            }
-            Self::PayWord => (
-                &pool5_payword_d12_vk().0,
-                dreggference_sdk::pool_tab::payword::sbf_key_digest(),
-            ),
-            Self::Association => {
-                panzk_zkvm::pool5_joinsplit_poi::pool5_association_sbf_vk(POI_DEPTH).unwrap()
-            }
+            Self::Spend => banked_sbf_vk(BankedCircuit::Spend, POOL_DEPTH).unwrap(),
+            Self::PayWord => banked_sbf_vk(BankedCircuit::PayWord, POOL_DEPTH).unwrap(),
+            Self::Association => banked_sbf_vk(BankedCircuit::Association, POI_DEPTH).unwrap(),
         }
     }
 
@@ -380,7 +371,7 @@ mod tests {
     use dsig_solana_wire::wire::VK_PHASE;
 
     #[test]
-    fn fresh_pool_checks_all_five_frozen_pins_and_rejects_host_joinsplit() {
+    fn fresh_pool_checks_all_five_frozen_banked_pins_and_rejects_host_joinsplit() {
         for key in Registration::ALL {
             let mut header = [0; VK_HEADER_BYTES];
             let (payload, digest) = key.key();
@@ -398,6 +389,9 @@ mod tests {
             assert!(key.check_frozen(&header).is_err());
         }
         assert_ne!(Registration::JoinSplit.key().1, dreggference_wire::pool5_joinsplit::pool5_joinsplit_vk(POOL_DEPTH).unwrap().1);
-        assert_ne!(Registration::PayWord.key().1, pool5_payword_d12_vk().1);
+        for key in Registration::ALL {
+            let (payload, _) = key.key();
+            assert_eq!(&payload[4..8], b"SLBC", "{} registers a banked SLBC key", key.name());
+        }
     }
 }
