@@ -1,5 +1,6 @@
 import Dsig.Spine.BinPcsVerify
 import Dsig.BinField.GF64Spread
+import Dsig.Spine.IntMulOrder
 
 /-!
 # `Dsig.Spine.BinPcsVerifyEval` — the verifier's two evaluations are the true ones
@@ -908,10 +909,82 @@ theorem dualBasisGJ_eq : dualBasisGJ = dualBasis := by
 
 theorem dualBasis_eq : dualBasis = dualLit.map GF2_64.ofNat := rfl
 
+/-! ### `dual_ok` as parities
+
+The sum in `dual_ok` is the parity of the bits that `d_j` shares with `tauMask >>> i`
+(`rsum_tauG`). `par n x` is the parity of bits `0 .. n-1` of `x`, and `fold64` computes it for
+`n = 64` with six shifts and `xor`s (`par_fold64`), so the kernel checks the `4096` entries with
+integer operations. -/
+
+/-- The parity of bits `0 .. n-1` of `x`. -/
+def par : Nat → Nat → Bool
+  | 0, _ => false
+  | n + 1, x => par n x ^^ x.testBit n
+
+theorem par_xor (x y : Nat) : ∀ n, par n (x ^^^ y) = (par n x ^^ par n y)
+  | 0 => rfl
+  | n + 1 => by
+    simp only [par, par_xor x y n, Nat.testBit_xor]
+    cases par n x <;> cases par n y <;> cases x.testBit n <;> cases y.testBit n <;> rfl
+
+theorem par_shiftRight (x k : Nat) : ∀ n, par n (x >>> k) = (par (k + n) x ^^ par k x)
+  | 0 => by simp [par]
+  | n + 1 => by
+    rw [par, par_shiftRight x k n, Nat.testBit_shiftRight, show k + (n + 1) = (k + n) + 1 by omega, par]
+    cases par (k + n) x <;> cases par k x <;> cases x.testBit (k + n) <;> rfl
+
+theorem par_fold (x k : Nat) : par k (x ^^^ (x >>> k)) = par (2 * k) x := by
+  rw [par_xor, par_shiftRight, show k + k = 2 * k by omega]
+  cases par k x <;> cases par (2 * k) x <;> rfl
+
+/-- `par 64` by folding halves: bit `0` of the result. -/
+def fold64 (x : Nat) : Nat :=
+  let x := x ^^^ (x >>> 32)
+  let x := x ^^^ (x >>> 16)
+  let x := x ^^^ (x >>> 8)
+  let x := x ^^^ (x >>> 4)
+  let x := x ^^^ (x >>> 2)
+  x ^^^ (x >>> 1)
+
+theorem par_fold64 (x : Nat) : par 64 x = (fold64 x).testBit 0 := by
+  have h1 : (fold64 x).testBit 0 = par 1 (fold64 x) := by simp [par]
+  rw [h1]
+  unfold fold64
+  simp only []
+  rw [par_fold, par_fold, par_fold, par_fold, par_fold, par_fold]
+
+theorem tauG_eq (i l : Nat) : tauG (i + l) = if (tauMask >>> i).testBit l then one else zero := by
+  unfold tauG
+  rw [Nat.testBit_shiftRight, Nat.testBit_eq_decide_div_mod_eq, ← Nat.shiftRight_eq_div_pow]
+  by_cases h : (tauMask >>> (i + l)) % 2 = 1 <;> simp [h]
+
+theorem add_ite_one (a b : Bool) :
+    add (if a then (one : G) else zero) (if b then one else zero) = if (a ^^ b) then one else zero := by
+  cases a <;> cases b <;> decide
+
+theorem rsum_tauG (d i : Nat) : ∀ n,
+    rsum n (fun l => if d.testBit l then tauG (i + l) else zero) =
+      if par n (d &&& (tauMask >>> i)) then one else zero
+  | 0 => rfl
+  | n + 1 => by
+    rw [rsum, rsum_tauG d i n, par, Nat.testBit_and, tauG_eq]
+    have e : (if d.testBit n = true then (if (tauMask >>> i).testBit n = true then (one : G) else zero)
+        else zero) = if (d.testBit n && (tauMask >>> i).testBit n) then one else zero := by
+      cases d.testBit n <;> cases (tauMask >>> i).testBit n <;> rfl
+    rw [e, add_ite_one]
+
+theorem dual_okN : ((List.range 64).all fun j => (List.range 64).all fun i =>
+    (fold64 ((GF2_64.ofNat (dualLit.getD j 0)).val &&& (tauMask >>> i))).testBit 0 == decide (i = j)) =
+    true := by
+  decide +kernel
+
 theorem dual_ok : ((List.range 64).all fun j => (List.range 64).all fun i =>
     rsum 64 (fun l => if (GF2_64.ofNat (dualLit.getD j 0)).val.testBit l then tauG (i + l) else zero) ==
       if i = j then one else zero) = true := by
-  decide +kernel
+  refine List.all_eq_true.mpr fun j hj => List.all_eq_true.mpr fun i hi => ?_
+  have h := beq_iff_eq.mp (List.all_eq_true.mp (List.all_eq_true.mp dual_okN j hj) i hi)
+  rw [rsum_tauG, par_fold64, h]
+  by_cases hij : i = j <;> simp [hij]
 
 /-- **The trace-dual basis.** `Tr(d_j X^i) = δ_ij` for the verifier's `dualBasis`. -/
 theorem trace_dual_xPow (j i : Nat) (hj : j < 64) (hi : i < 64) :
@@ -1010,10 +1083,146 @@ def F32e (m : Nat) : E := rsum 5 fun d => if m.testBit d then Yp d else zero
 /-- The trace-dual basis of `{1, Y, …, Y^4}` that `dualY0` names. -/
 def dY (v : Nat) : E := F32e (dualY0.getD v 0)
 
+/-! ### `E` on spread words
+
+`dY_ok` and `dYFrob_ok` are products and squares in `E`, each `25` (or `15`) `GF2_64` products
+that the kernel evaluates one bit at a time. On the spread coefficient words of
+`Dsig.Spine.IntMulOrder` (`enc`, `mulN`, `sqN`) a coefficient product is one integer product.
+`enc` is injective and carries `mul`, `sqIter`, `add` and `rsum` to `mulN`, `sqIterN`, `xorL`
+and `rsumN`; `enc (F32e m)` is `encF32 m`, the bits of `m`. -/
+
+section ESpread
+
+open Dsig.BinField.GF64 (spread)
+open Dsig.Spine.IntMulOrder (enc mulN sqN mulN_enc sqN_enc mul_eq_mulK mul_self_eq_sqK
+  spread_add_val nat_xor)
+
+/-- Coefficientwise `xor` of spread words. -/
+def xorL (a b : List Nat) : List Nat := List.zipWith Nat.xor a b
+
+/-- `sqIter` on spread words. -/
+def sqIterN (l : List Nat) : Nat → List Nat
+  | 0 => l
+  | k + 1 => sqIterN (sqN l) k
+
+/-- `rsum` on spread words. -/
+def rsumN (g : Nat → List Nat) : Nat → List Nat
+  | 0 => [0, 0, 0, 0, 0]
+  | n + 1 => xorL (rsumN g n) (g n)
+
+/-- `1` if bit `d` of `m` is set. -/
+def bitN (m d : Nat) : Nat := if m.testBit d then 1 else 0
+
+/-- The spread words of `F32e m`. -/
+def encF32 (m : Nat) : List Nat := [bitN m 0, bitN m 1, bitN m 2, bitN m 3, bitN m 4]
+
+/-- The spread words of `Yp u`. -/
+def encYp (u : Nat) : List Nat := encF32 (2 ^ u)
+
+/-- The spread words of `dY v`. -/
+abbrev encDY (v : Nat) : List Nat := encF32 (dualY0.getD v 0)
+
+theorem map_inj_of_inj {α β : Type} {f : α → β} (hf : Function.Injective f) :
+    ∀ {l l' : List α}, l.map f = l'.map f → l = l'
+  | [], [], _ => rfl
+  | [], _ :: _, h => by simp at h
+  | _ :: _, [], h => by simp at h
+  | _ :: _, _ :: _, h => by
+    simp only [List.map_cons, List.cons.injEq] at h
+    rw [hf h.1, map_inj_of_inj hf h.2]
+
+theorem enc_inj {a b : E} (h : enc a = enc b) : a = b := by
+  apply K.ext
+  have hinj : Function.Injective fun c : GF2_64 => spread c.val := fun x y hxy =>
+    GF2_64.ext (spread_inj (Nat.lt_trans x.isLt (by decide)) (Nat.lt_trans y.isLt (by decide)) hxy)
+  exact map_inj_of_inj hinj h
+
+theorem enc_mul (a b : E) : enc (mul a b) = mulN (enc a) (enc b) := by
+  rw [mul_eq_mulK, mulN_enc]
+
+theorem enc_sqIter (a : E) : ∀ k, enc (sqIter a k) = sqIterN (enc a) k
+  | 0 => rfl
+  | k + 1 => by
+    show enc (sqIter (mul a a) k) = sqIterN (sqN (enc a)) k
+    rw [enc_sqIter (mul a a) k, mul_self_eq_sqK, sqN_enc]
+
+theorem enc_add (a b : E) : enc (add a b) = xorL (enc a) (enc b) := by
+  obtain ⟨l, hl⟩ := a
+  obtain ⟨l', hl'⟩ := b
+  show (padd l l').map (fun c => spread c.val) =
+    xorL (l.map fun c => spread c.val) (l'.map fun c => spread c.val)
+  match l, hl, l', hl' with
+  | [a0, a1, a2, a3, a4], _, [b0, b1, b2, b3, b4], _ =>
+    simp only [padd, List.map, xorL, List.zipWith, spread_add_val, nat_xor]
+
+theorem enc_zero : enc (zero : E) = [0, 0, 0, 0, 0] := by decide +kernel
+
+theorem enc_one : enc (one : E) = [1, 0, 0, 0, 0] := by decide +kernel
+
+theorem enc_rsum (f : Nat → E) : ∀ n, enc (rsum n f) = rsumN (fun i => enc (f i)) n
+  | 0 => enc_zero
+  | n + 1 => by
+    show enc (add (rsum n f) (f n)) = xorL (rsumN (fun i => enc (f i)) n) (enc (f n))
+    rw [enc_add, enc_rsum f n]
+
+theorem enc_Yp : ∀ u, u < 5 → enc (Yp u) = encYp u := by
+  obtain ⟨h0, h1, h2, h3, h4⟩ := Yp_val
+  intro u hu
+  have e : ∀ x : E, ∀ l, x.1 = l → enc x = l.map fun c => spread c.val := fun x l hx => by
+    rw [← hx]; rfl
+  match u, hu with
+  | 0, _ => rw [e _ _ h0]; decide +kernel
+  | 1, _ => rw [e _ _ h1]; decide +kernel
+  | 2, _ => rw [e _ _ h2]; decide +kernel
+  | 3, _ => rw [e _ _ h3]; decide +kernel
+  | 4, _ => rw [e _ _ h4]; decide +kernel
+  | _ + 5, h => exact absurd h (by omega)
+
+theorem enc_F32e (m : Nat) : enc (F32e m) = encF32 m := by
+  have e : ∀ d, d < 5 → enc (if m.testBit d then Yp d else zero) =
+      if m.testBit d then encYp d else [0, 0, 0, 0, 0] := fun d hd => by
+    split
+    · exact enc_Yp d hd
+    · exact enc_zero
+  unfold F32e
+  rw [enc_rsum]
+  simp only [rsumN]
+  rw [e 0 (by decide), e 1 (by decide), e 2 (by decide), e 3 (by decide), e 4 (by decide)]
+  unfold encF32 bitN
+  cases m.testBit 0 <;> cases m.testBit 1 <;> cases m.testBit 2 <;> cases m.testBit 3 <;>
+    cases m.testBit 4 <;> rfl
+
+theorem dY_okN : ((List.range 5).all fun v => (List.range 5).all fun u =>
+    (sqIterN (mulN (encDY v) (encYp u)) 5 == mulN (encDY v) (encYp u)) &&
+    (rsumN (fun b => sqIterN (mulN (encDY v) (encYp u)) ((64 * b) % 5)) 5 ==
+      if u = v then [1, 0, 0, 0, 0] else [0, 0, 0, 0, 0])) = true := by
+  decide +kernel
+
+theorem dYFrob_okN : ((List.range 5).all fun v => (sqIterN (encDY v) 5 == encDY v) &&
+    (List.range 5).all fun b => sqIterN (encDY v) b == encF32 ((dualYFrob b).getD v 0)) = true := by
+  decide +kernel
+
+end ESpread
+
 theorem dY_ok : ((List.range 5).all fun v => (List.range 5).all fun u =>
     (sqIter (mul (dY v) (Yp u)) 5 == mul (dY v) (Yp u)) &&
     ((rsum 5 fun b => sqIter (mul (dY v) (Yp u)) ((64 * b) % 5)) == if u = v then one else zero)) = true := by
-  decide +kernel
+  refine List.all_eq_true.mpr fun v hv => List.all_eq_true.mpr fun u hu => ?_
+  have h := List.all_eq_true.mp (List.all_eq_true.mp dY_okN v hv) u hu
+  simp only [Bool.and_eq_true, beq_iff_eq] at h ⊢
+  have eM : Dsig.Spine.IntMulOrder.enc (mul (dY v) (Yp u)) = Dsig.Spine.IntMulOrder.mulN (encDY v) (encYp u) := by
+    rw [enc_mul, show dY v = F32e (dualY0.getD v 0) from rfl, enc_F32e,
+      enc_Yp u (List.mem_range.mp hu)]
+  refine ⟨enc_inj ?_, enc_inj ?_⟩
+  · rw [enc_sqIter, eM, h.1]
+  · rw [enc_rsum]
+    have hf : (fun b => Dsig.Spine.IntMulOrder.enc (sqIter (mul (dY v) (Yp u)) ((64 * b) % 5))) =
+        fun b => sqIterN (Dsig.Spine.IntMulOrder.mulN (encDY v) (encYp u)) ((64 * b) % 5) :=
+      funext fun b => by rw [enc_sqIter, eM]
+    rw [hf, h.2]
+    by_cases huv : u = v
+    · simp only [huv, ↓reduceIte, enc_one]
+    · simp only [huv, ↓reduceIte, enc_zero]
 
 theorem Trel_dY_Yp (v u : Nat) (hv : v < 5) (hu : u < 5) :
     Trel (mul (dY v) (Yp u)) = if u = v then one else zero := by
@@ -1089,7 +1298,14 @@ def tT (α : E) (b : Nat) : E := rsum 5 fun v => mul (F32e ((dualYFrob b).getD v
 
 theorem dYFrob_ok : ((List.range 5).all fun v => (sqIter (dY v) 5 == dY v) &&
     (List.range 5).all fun b => sqIter (dY v) b == F32e ((dualYFrob b).getD v 0)) = true := by
-  decide +kernel
+  refine List.all_eq_true.mpr fun v hv => ?_
+  have h := List.all_eq_true.mp dYFrob_okN v hv
+  simp only [Bool.and_eq_true, beq_iff_eq, List.all_eq_true] at h ⊢
+  have eD : Dsig.Spine.IntMulOrder.enc (dY v) = encDY v := enc_F32e _
+  refine ⟨enc_inj ?_, fun b hb => enc_inj ?_⟩
+  · rw [enc_sqIter, eD, h.1]
+  · rw [enc_sqIter, eD, enc_F32e]
+    exact h.2 b hb
 
 theorem frob_dvec (k i : Nat) (hk : k < 320) :
     sqIter (dvec k) i = mul (ofLimb0 (sqIter (dualBasis.getD (k % 64) zero) (i % 64)))
