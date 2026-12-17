@@ -87,8 +87,18 @@ missing whole-protocol round-by-round bound and minimizing the challenge penalty
 with k = 0 gives only 41.72 / 17.37 for S03 and 41.38 / 17.04 for ExitP at the
 Everyday80 budgets. These are hypothetical calculator outputs. There is no proved
 conversion from the opening report to that input. The outer gate and wiring checks,
-list size, transcript and hash reductions still need accounting. Gas at a certified
-workshop profile is unknown.
+list size, transcript and hash reductions still need accounting.
+
+[OpeningFormula](../../lean/Dreggference/Evm/Cost/OpeningFormula.lean) reads the pinned
+Plonky3 terms as round-by-round terms under the Everyday80 envelopes. That reading is an
+assumption, not a theorem. Each term must then reach 168.35 bits. The query terms reach it
+at 42 + 28 queries for the (5, 4) ExitP opening with 15 and 13 grinding bits, where
+`exit_pcs` costs 5,533,358 gas under Jaune and its calldata is 61,384 bytes, and at
+43 + 32 + 25 queries for S03. No query count moves the fold proximity terms, 141.4 and
+138.4 bits for ExitP and 139.4 for S03, or the one out-of-domain sample, 148.4 bits. The
+unique-decoding gap is about 162 bits. Under this reading Everyday80 needs about 30 more
+field bits than Poly192 has, or a second out-of-domain sample and about 30 grinding bits
+on each fold challenge, or a sharper proximity statement.
 
 ## What Lean establishes
 
