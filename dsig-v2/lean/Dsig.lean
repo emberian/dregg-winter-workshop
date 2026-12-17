@@ -332,6 +332,7 @@ import Dsig.Curves.Sha512Arx
 import Dsig.Compiler.SlabArx
 import Dsig.Compiler.SlabCall
 import Dsig.Compiler.SlabCallArx
+import Dsig.Compiler.SlabBlock
 import Dsig.Compiler.SlabPiece
 import Dsig.Compiler.SlabRun
 import Dsig.Compiler.FutamuraSlabEmit
