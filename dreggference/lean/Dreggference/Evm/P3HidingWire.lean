@@ -76,6 +76,23 @@ theorem sem_linear (Φ : (Nat → R) → R) (h0 : Φ (fun _ => zero) = zero)
     rw [hadd, sem_linear Φ h0 hadd sp]
 
 omit [DecidableEq R] in
+theorem sem_append (x y : List (Nat × R)) (j : Nat) : sem (x ++ y) j = add (sem x j) (sem y j) := by
+  induction x with
+  | nil => exact (LawfulCommRing.zero_add _).symm
+  | cons e x ih =>
+    show add (single e j) (sem (x ++ y) j) = add (add (single e j) (sem x j)) (sem y j)
+    rw [ih, LawfulCommRing.add_assoc]
+
+omit [DecidableEq R] in
+theorem sem_flatMap (f : Nat → List (Nat × R)) (j : Nat) : ∀ n,
+    sem ((List.range n).flatMap f) j = sumTo (fun g => sem (f g) j) n
+  | 0 => rfl
+  | n + 1 => by
+    rw [List.range_succ, List.flatMap_append, sem_append, sem_flatMap f j n]
+    simp only [List.flatMap_cons, List.flatMap_nil, List.append_nil]
+    rfl
+
+omit [DecidableEq R] in
 private theorem foldr_congr {f g : Nat × R → R} : ∀ (sp : List (Nat × R)),
     (∀ e ∈ sp, f e = g e) → (sp.map f).foldr add zero = (sp.map g).foldr add zero
   | [], _ => rfl
@@ -282,21 +299,6 @@ def laneSp (s : F) (V : Nat → GF2_64) (l : Nat) : List (Nat × F) :=
   (List.range 256).flatMap fun g => (List.range 64).flatMap fun b =>
     (if (V g).val.testBit b then [(b + 64 * (l + 256 * g), add one s)] else []) ++
       (if (V (g + 256)).val.testBit b then [(b + 64 * (l + 256 * g), s)] else [])
-
-theorem sem_append (x y : List (Nat × F)) (j : Nat) : sem (x ++ y) j = add (sem x j) (sem y j) := by
-  induction x with
-  | nil => exact (LawfulCommRing.zero_add _).symm
-  | cons e x ih =>
-    show add (single e j) (sem (x ++ y) j) = add (add (single e j) (sem x j)) (sem y j)
-    rw [ih, LawfulCommRing.add_assoc]
-
-theorem sem_flatMap (f : Nat → List (Nat × F)) (j : Nat) : ∀ n,
-    sem ((List.range n).flatMap f) j = sumTo (fun g => sem (f g) j) n
-  | 0 => rfl
-  | n + 1 => by
-    rw [List.range_succ, List.flatMap_append, sem_append, sem_flatMap f j n]
-    simp only [List.flatMap_cons, List.flatMap_nil, List.append_nil]
-    rfl
 
 private theorem sem_bit (t : Bool) (i : Nat) (c : F) (j : Nat) :
     sem (if t then [(i, c)] else []) j = if i = j then mul c (bitF t) else zero := by
