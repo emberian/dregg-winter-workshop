@@ -157,19 +157,45 @@ fn honest_slots_carry_the_run() {
 
 #[test]
 fn honest_batches_verify() {
-    for (width, n) in [(32, 2), (32, 8), (32, 128), (64, 1), (64, 4), (64, 64)] {
+    // Counts with one part, then with two, three and four parts.
+    for (width, n) in [(32, 2), (32, 8), (32, 128), (64, 1), (64, 4), (64, 64), (32, 6), (32, 44), (64, 5), (64, 13), (64, 15)] {
         let p = mini(width);
         let (layout, co, words) = setup(&p, n);
+        assert_eq!(co.parts.len(), n.count_ones() as usize);
         let bytes = run(&co, &layout, &words).unwrap_or_else(|e| panic!("w {width} n {n}: {e:?}"));
         eprintln!("arx mini w {width} x{n}: proof {bytes} B");
     }
+}
+
+/// A count is rounded up to at most four parts and at most an eighth more, and a count that is
+/// not a multiple of the instances per operand word has no coprocessor.
+#[test]
+fn capacity_is_at_most_four_parts() {
+    let (p32, p64) = (mini(32), mini(64));
+    for (count, cap) in [(1, 2), (2, 2), (3, 4), (35, 36), (4097, 4608), (6076, 6144), (8192, 8192)] {
+        assert_eq!(ArxCo::capacity(&p32, count), cap);
+    }
+    for (count, cap) in [(1, 1), (3, 3), (5, 5), (17, 18), (6076, 6144)] {
+        assert_eq!(ArxCo::capacity(&p64, count), cap);
+    }
+    for count in 1..5000 {
+        for p in [&p32, &p64] {
+            let cap = ArxCo::capacity(p, count);
+            assert!(cap >= count && cap.count_ones() <= 4 && (cap - count) * 8 <= count.max(8) && cap.is_multiple_of(64 / p.width));
+        }
+    }
+    let layout = layout_for(&p32, 6, &[]);
+    assert_eq!(layout.segments().len(), 2);
+    assert!(ArxCo::in_layout(&p32, &layout, "arx", 6).is_ok());
+    assert!(matches!(ArxCo::in_layout(&p32, &layout, "arx", 7), Err(ArxError::InstanceCount)));
 }
 
 /// One committed word changed in one instance (an output, a carry word, an AND value, an input
 /// with the rest kept): the run is not accepted.
 #[test]
 fn a_changed_committed_bit_is_not_accepted() {
-    for (width, n) in [(32, 8), (64, 4)] {
+    // One part, then parts of 8 + 4 and of 4 + 1: the last instance is in the last part.
+    for (width, n) in [(32, 8), (64, 4), (32, 12), (64, 5)] {
         let p = mini(width);
         let (layout, co, words) = setup(&p, n);
         let base: Vec<Vec<u64>> = inputs(p.width, n, 7 + n as u64).iter().map(|i| p.slot(i)).collect();
@@ -210,13 +236,17 @@ fn hidden(p: &ArxProgram, n: usize, words: &[u64], layout: &Layout, co: &ArxCo<'
 
 #[test]
 fn hidden_mode_proves_the_relation() {
-    for (width, n) in [(32, 4), (64, 2)] {
+    for (width, n) in [(32, 4), (64, 2), (32, 6), (64, 7)] {
         let p = mini(width);
-        let (layout, co, mut words) = setup(&p, n);
+        let (layout, co, words) = setup(&p, n);
         hidden(&p, n, &words, &layout, &co).unwrap();
-        let at = co.word_position(&layout, 1, co.output_word(0), 3);
-        words[at / 64] ^= 1 << (at % 64);
-        assert!(hidden(&p, n, &words, &layout, &co).is_err());
+        // An instance of the first part, then the last instance (of the last part).
+        for i in [1, n - 1] {
+            let mut words = words.clone();
+            let at = co.word_position(&layout, i, co.output_word(0), 3);
+            words[at / 64] ^= 1 << (at % 64);
+            assert!(hidden(&p, n, &words, &layout, &co).is_err());
+        }
     }
 }
 
@@ -290,7 +320,7 @@ fn sha_batch(bytes: &[u8], n: usize, seed: u64) -> (ArxProgram, Layout, Vec<u64>
 /// sub-slot A) in one of them is not accepted.
 #[test]
 fn sha2_compression_batches_prove() {
-    for (bytes, n) in [(SHA256, 2), (SHA256, 64), (SHA512, 1), (SHA512, 16)] {
+    for (bytes, n) in [(SHA256, 2), (SHA256, 64), (SHA512, 1), (SHA512, 16), (SHA256, 6), (SHA512, 3)] {
         let (p, layout, words) = sha_batch(bytes, n, 11);
         let co = ArxCo::in_layout(&p, &layout, "arx", n).unwrap();
         let t = std::time::Instant::now();
@@ -378,7 +408,8 @@ fn run_products(p: &ArxProgram, n: usize, change: Option<(usize, usize)>) -> Res
     assert_eq!(p.sub_slots().1, None);
     let layout = layout_for(p, n, &[("mask", MulShape::WORD.mask_segment_vars())]);
     let co = ArxCo::in_layout(p, &layout, "arx", n).unwrap();
-    let (template, stride, count) = co.mul_template().expect("a product program");
+    let (seg, template, stride, count) = co.mul_templates().pop().expect("a product program");
+    assert_eq!((seg, count), (co.parts[0].seg, n));
     let mul = IntMulCo::strided(&layout, "arx", "mask", MulShape::WORD.into(), template, 0, stride, count)
         .map_err(|e| format!("{e:?}"))?;
     let mut rng = dsig_field::rng::SplitMix64::new(91);
@@ -386,7 +417,7 @@ fn run_products(p: &ArxProgram, n: usize, change: Option<(usize, usize)>) -> Res
     let mut words = vec![0u64; layout.words()];
     co.fill(&layout, &ins, &mut words);
     if let Some((i, word)) = change {
-        let base = layout.word_range(co.seg).start + i * (1 << (p.sub_slots().0 - 6));
+        let base = layout.word_range(co.parts[0].seg).start + i * (1 << (p.sub_slots().0 - 6));
         words[base + word] ^= 1 << 17;
     }
     let mut xr = XofRng::from_seed([6; 32]);
@@ -422,7 +453,7 @@ fn sub_slots_place_every_slot_bit_once() {
         assert_eq!(p.sub_slots(), split);
         let layout = layout_for(&p, n, &[]);
         let co = ArxCo::in_layout(&p, &layout, "arx", n).unwrap();
-        let segs: Vec<std::ops::Range<usize>> = [Some(co.seg), co.seg_b]
+        let segs: Vec<std::ops::Range<usize>> = [Some(co.parts[0].seg), co.parts[0].seg_b]
             .into_iter()
             .flatten()
             .map(|s| layout.position(s, 0)..layout.position(s, 0) + (1 << layout.segment(s).vars))
