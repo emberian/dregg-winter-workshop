@@ -7,6 +7,7 @@ import Dsig.Sheetpan.Work
 import Dsig.Sheetpan.Blocks
 import Dsig.Sheetpan.Leaf
 import Dsig.Sheetpan.Forest
+import Dsig.Sheetpan.Opening
 import Dsig.Sheetpan.Line
 import Dsig.Sheetpan.Header
 
@@ -41,6 +42,7 @@ def outputs : List (String × ByteArray) :=
    ("work.spg", Work.template.bytes), ("work_base.spg", Work.Base.template.bytes),
    ("blocks.spg", Blocks.template.bytes), ("leaf.spg", Leaf.template.bytes),
    ("forest_head.spg", Forest.head.bytes), ("forest_fibers.spg", Forest.fibers.bytes),
+   ("opening_rounds.spg", Opening.rounds.bytes),
    ("line.spg", Line.template.bytes), ("line_bind.spg", Line.Bind.template.bytes),
    ("line_answers.spg", Line.Answers.template.bytes), ("line_publish.spg", Line.Publish.template.bytes),
    ("line_merge.spg", Line.Merge.template.bytes), ("line_fixed.spg", Line.Fixed.template.bytes),

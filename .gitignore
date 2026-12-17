@@ -312,6 +312,7 @@ dreggference/web/public/*.wasm
 /dsig-v2/crates/dsig-sheetpan/descriptors/forest_head.spg
 /dsig-v2/crates/dsig-sheetpan/descriptors/header.spg
 /dsig-v2/crates/dsig-sheetpan/descriptors/leaf.spg
+/dsig-v2/crates/dsig-sheetpan/descriptors/opening_rounds.spg
 /dsig-v2/crates/dsig-sheetpan/descriptors/pin_gate.spg
 /dsig-v2/crates/dsig-sheetpan/descriptors/sheetpan_pieces.rs
 /dsig-v2/crates/dsig-sheetpan/descriptors/target.spg
@@ -718,6 +719,7 @@ dreggference/web/public/*.wasm
 /dsig-v2/crates/dsig-sheetpan/descriptors/line_merge.spg
 /dsig-v2/crates/dsig-sheetpan/descriptors/line_publish.spg
 /dsig-v2/crates/dsig-sheetpan/descriptors/line.spg
+/dsig-v2/crates/dsig-sheetpan/descriptors/opening_rounds.spg
 /dsig-v2/crates/dsig-sheetpan/descriptors/pin_gate.spg
 /dsig-v2/crates/dsig-sheetpan/descriptors/target.spg
 /dsig-v2/crates/dsig-sheetpan/descriptors/work_base.spg
