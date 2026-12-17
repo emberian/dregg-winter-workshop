@@ -1,5 +1,5 @@
 import Dsig.Sidecar.Bls.Steps
-import Dsig.Sidecar.Bits
+import Dsig.Sidecar.Bls.Sig
 
 /-!
 # `Dsig.Sidecar.Bls.PairingCircuit` — the pairing check of BLS verification as one circuit over `F_p`
@@ -10,7 +10,7 @@ residue witness for `millerLoop apk H * millerLoop (-g1) S` (`core_sound`), i.e.
 exponentiation of the Miller-loop product is `1` (`Dsig.Bls12381.residue_sound`).
 
 Every check is a quadratic residual over committed slots (`Dsig.Sidecar.Expr.zeroGadget`, one
-gadget per residual), so the compiled circuit is one layer of zero checks over the input.
+gadget per residual), so the compiled circuit is one layer of zero checks over the input (12,562 checks over 12,553 slots).
 
 ## Input slots
 
@@ -153,11 +153,16 @@ def pstepAt (t : Nat) : PStep := ⟨cX, dAt t, X12.slot (pb t), bitAt t, X12.slo
 
 theorem pstepAt_out (t : Nat) : (pstepAt t).out = dAt (t + 1) := rfl
 
+/-- The signature's decoding and subgroup check (`Dsig.Sidecar.Bls.Sig`): the 768 public
+signature bits, `S` at `sF`, and its private slots from `pb 63`. -/
+def sigL : Sig.Layout := ⟨sigBits, sF, pb 63⟩
+
 /-- One past the last slot. -/
-def inSize : Nat := pb 63
+def inSize : Nat := pb 63 + Sig.size
 
 #guard blk 63 == 7085
-#guard inSize == 7931
+#guard pb 63 == 7931
+#guard inSize == 12553
 
 /-! ## Gadgets -/
 
@@ -175,7 +180,7 @@ def packs : List G :=
   (List.range 4).map (fun j => pack (hBits j) (hF + j)) ++ [pack (apkBits 0) apkX, pack (apkBits 1) apkY]
 
 def gadgets : List G :=
-  pubSlots.map Gadget.bool ++ packs ++ residuals.map (fun e => zeroGadget [e])
+  pubSlots.map Gadget.bool ++ packs ++ residuals.map (fun e => zeroGadget [e]) ++ sigL.gadgets
 
 /-- **The pairing circuit.** -/
 def circuit : QCircuit p := compile (fun _ _ => 0) gadgets inSize (0, 0) pubSlots
@@ -201,40 +206,43 @@ theorem vanish_residuals (h : circuit.Holds input) : Vanish input residuals := b
   intro e he
   have := gadgets_sem h (zeroGadget [e]) (by
     simp only [gadgets, List.mem_append, List.mem_map]
-    exact Or.inr ⟨e, he, rfl⟩)
+    exact Or.inl (Or.inr ⟨e, he, rfl⟩))
   exact zeroGadget_sound this e (List.mem_singleton_self _)
 
 theorem vanish_sub {es : List Ex} (h : Vanish input residuals) (hs : ∀ e ∈ es, e ∈ residuals) :
     Vanish input es := fun e he => h e (hs e he)
+
+/-- The inverse law of `Fp2`. -/
+theorem fp2Inv : ∀ a : Fp2, a ≠ 0 → a * Fp2.inv a = 1 := fun _ h => Fp2.mul_inv h
 
 theorem vanish_step (h : circuit.Holds input) {t : Nat} (ht : t < 63) : Vanish input (stepAt t).res :=
   vanish_sub (vanish_residuals h) fun e he => by
     simp only [residuals, List.mem_append, List.mem_flatMap, List.mem_range]
     exact Or.inl (Or.inl (Or.inl ⟨t, ht, he⟩))
 
-theorem stepA (hinv : ∀ a : Fp2, a ≠ 0 → a * Fp2.inv a = 1) (h : circuit.Holds input) {t : Nat}
+theorem stepA (h : circuit.Holds input) {t : Nat}
     (ht : t < 63) (f : Fp12) :
     mstep (hOf input) (input apkX) (input apkY) (bitAt t) ((taAt t).ev input, f) =
       ((taAt (t + 1)).ev input, f * f * (stepAt t).LA input) :=
-  (MStep.sound hinv (vanish_step h ht)).1 f
+  (MStep.sound fp2Inv (vanish_step h ht)).1 f
 
 theorem stepAt_F (t : Nat) : (stepAt t).F = fAt t := rfl
 
-theorem stepB (hinv : ∀ a : Fp2, a ≠ 0 → a * Fp2.inv a = 1) (h : circuit.Holds input) {t : Nat}
+theorem stepB (h : circuit.Holds input) {t : Nat}
     (ht : t < 63) (f : Fp12) :
     mstep (sOf input) g1x (-g1y) (bitAt t) ((tbAt t).ev input, f) =
       ((tbAt (t + 1)).ev input, f * f * (stepAt t).LB input) := by
-  have := (MStep.sound hinv (vanish_step h ht)).2.1 f
+  have := (MStep.sound fp2Inv (vanish_step h ht)).2.1 f
   have e1 : Ex.ev input (stepAt t).xB = g1x := ev_lit input g1x
   have e2 : Ex.ev input (stepAt t).yB = -g1y := ev_lit input (-g1y)
   rw [e1, e2] at this
   exact this
 
-theorem stepF (hinv : ∀ a : Fp2, a ≠ 0 → a * Fp2.inv a = 1) (h : circuit.Holds input) {t : Nat}
+theorem stepF (h : circuit.Holds input) {t : Nat}
     (ht : t < 63) :
     X12.ev input (fAt (t + 1)) =
       X12.ev input (fAt t) * X12.ev input (fAt t) * (stepAt t).LA input * (stepAt t).LB input := by
-  have e := (MStep.sound hinv (vanish_step h ht)).2.2
+  have e := (MStep.sound fp2Inv (vanish_step h ht)).2.2
   rw [stepAt_outF, stepAt_F] at e
   exact e
 
@@ -262,7 +270,7 @@ theorem chain_d (h : circuit.Holds input) : X12.ev input (dAt 63) = X12.ev input
 /-- **The two Miller loops.** On every input on which the circuit holds, the product of the
 specification's Miller loops at `(apk, H)` and `(-g1, S)` is the conjugate of the committed
 accumulator after the last step. -/
-theorem miller_sound (hinv : ∀ a : Fp2, a ≠ 0 → a * Fp2.inv a = 1) (h : circuit.Holds input) :
+theorem miller_sound (h : circuit.Holds input) :
     millerLoop (apkOf input) (hOf input) * millerLoop (Pt.neg g1) (sOf input) =
       Quad.conj (X12.ev input (fAt 63)) := by
   have hlen := sched_length
@@ -270,9 +278,9 @@ theorem miller_sound (hinv : ∀ a : Fp2, a ≠ 0 → a * Fp2.inv a = 1) (h : ci
     (xB := g1x) (yB := -g1y) (fun t => (taAt t).ev input) (fun t => (tbAt t).ev input)
     (fun t => X12.ev input (fAt t)) (fun t => (stepAt t).LA input) (fun t => (stepAt t).LB input)
     sched 0 1 1
-    (fun i hi f => by rw [hlen] at hi; rw [Nat.zero_add]; exact stepA hinv h hi f)
-    (fun i hi f => by rw [hlen] at hi; rw [Nat.zero_add]; exact stepB hinv h hi f)
-    (fun i hi => by rw [hlen] at hi; rw [Nat.zero_add]; exact stepF hinv h hi)
+    (fun i hi f => by rw [hlen] at hi; rw [Nat.zero_add]; exact stepA h hi f)
+    (fun i hi f => by rw [hlen] at hi; rw [Nat.zero_add]; exact stepB h hi f)
+    (fun i hi => by rw [hlen] at hi; rw [Nat.zero_add]; exact stepF h hi)
     (by show X12.ev input X12.one = 1 * 1; rw [X12.ev_one]; grind)
   simp only [Nat.zero_add, hlen] at key
   obtain ⟨_, _, hF⟩ := key
@@ -292,12 +300,11 @@ theorem vanish_fin (h : circuit.Holds input) :
 
 /-- **The pairing core.** On every input on which the circuit holds, the Miller-loop product of
 the committed `apk`, `H` and `S` has a residue witness (the committed `c`, `c'`, `W`): its final
-exponentiation is `1` (`Dsig.Bls12381.residue_sound`). `hinv` is the inverse law of `Fp2`
-(discharged by `Dsig.Bls12381.Fp2.mul_inv`). -/
-theorem core_sound (hinv : ∀ a : Fp2, a ≠ 0 → a * Fp2.inv a = 1) (h : circuit.Holds input) :
+exponentiation is `1` (`Dsig.Bls12381.residue_sound`). -/
+theorem core_sound (h : circuit.Holds input) :
     ResidueWitness (millerLoop (apkOf input) (hOf input) * millerLoop (Pt.neg g1) (sOf input))
       (X12.ev input cX) (X12.ev input cX') (X6.ev input wX) := by
-  rw [miller_sound hinv h]
+  rw [miller_sound h]
   have ec := eq12_sound (vanish_c h)
   simp only [X12.ev_mul, X12.ev_one] at ec
   have ef := eq12_sound (vanish_fin h)
@@ -310,7 +317,7 @@ theorem packs_sound (h : circuit.Holds input) :
       input apkX = Fin.ofNat p (bitsVal input (apkBits 0)) ∧
       input apkY = Fin.ofNat p (bitsVal input (apkBits 1)) := by
   have hp : ∀ g ∈ packs, g.Sem (fun _ _ => 0) input := fun g hg =>
-    gadgets_sem h g (by simp only [gadgets, List.mem_append]; exact Or.inl (Or.inr hg))
+    gadgets_sem h g (by simp only [gadgets, List.mem_append]; exact Or.inl (Or.inl (Or.inr hg)))
   refine ⟨fun j hj => pack_sound (hp _ (List.mem_append.2 (Or.inl (List.mem_map.2 ⟨j, List.mem_range.2 hj, rfl⟩)))),
     pack_sound (hp _ (by simp [packs])), pack_sound (hp _ (by simp [packs]))⟩
 
@@ -320,11 +327,48 @@ theorem pubBits_bits (h : circuit.Holds input) : Bits input circuit.pubBits := b
   have hp : circuit.pubBits = pubSlots := by unfold circuit; exact compile_pubBits ..
   rw [hp] at hs
   have := gadgets_sem h (Gadget.bool s) (by
-    simp only [gadgets, List.mem_append, List.mem_map]; exact Or.inl (Or.inl ⟨s, hs, rfl⟩))
+    simp only [gadgets, List.mem_append, List.mem_map]; exact Or.inl (Or.inl (Or.inl ⟨s, hs, rfl⟩)))
   have hb := Dsig.Sidecar.Prime.fin_idem p_prime this
   rcases hb with e | e <;> rw [e]
   · simp
   · decide
+
+theorem mem_sig {g : G} (hg : g ∈ sigL.gadgets) : g ∈ gadgets := by
+  unfold gadgets; exact List.mem_append_right _ hg
+
+/-- The signature's bytes, as the public bits hold them. -/
+def sigBytes (input : Nat → Fp) : List UInt8 := Dsig.Sha256.beBytes 96 (bitsVal input sigBits)
+
+theorem sigBits_sub : ∀ s ∈ sigBits, s ∈ pubSlots := by
+  intro s hs
+  simp only [sigBits, pubSlots, slots, nPub, List.mem_map, List.mem_range] at hs ⊢
+  obtain ⟨t, ht, rfl⟩ := hs
+  exact ⟨t, by omega, rfl⟩
+
+/-- **The signature part.** On every input on which the circuit holds, the signature bytes meet
+every hypothesis of `Dsig.Bls12381.decodeG2_eq` with the committed `S`, and `S ∈ G2`. -/
+theorem sig_sound (h : circuit.Holds input) :
+    (sigBytes input).length = 96 ∧
+      (Dsig.Sha256.beNat (sigBytes input)).testBit 767 = true ∧
+      (Dsig.Sha256.beNat (sigBytes input)).testBit 766 = false ∧
+      Dsig.Sha256.beNat (sigBytes input) / 2 ^ 384 % 2 ^ 381 = (X2.ev input sPt.x).c1.val ∧
+      Dsig.Sha256.beNat (sigBytes input) % 2 ^ 384 = (X2.ev input sPt.x).c0.val ∧
+      X2.ev input sPt.y * X2.ev input sPt.y = X2.ev input sPt.x * X2.ev input sPt.x * X2.ev input sPt.x + b2 ∧
+      Fp2.lexLarge (X2.ev input sPt.y) = (Dsig.Sha256.beNat (sigBytes input)).testBit 765 ∧
+      InG2 (sOf input) := by
+  have hb : Bits input sigBits := fun s hs => by
+    have := pubBits_bits h s (by
+      have hp : circuit.pubBits = pubSlots := by unfold circuit; exact compile_pubBits ..
+      rw [hp]; exact sigBits_sub s hs)
+    exact this
+  have eb : sigL.sigBits = sigBits := by simp only [sigL]
+  have ep : sigL.sPt = sPt := by simp only [sigL, Sig.Layout.sPt, sPt]
+  have es : Sig.sOf sigL input = sOf input := by simp only [Sig.sOf, ep, sOf]
+  have hl : sigL.sigBits.length = 768 := by rw [eb]; simp only [sigBits, slots, List.length_map, List.length_range]
+  have f := Sig.sig_facts (L := sigL) hl (fun g hg => gadgets_sem h g (mem_sig hg)) h.1 (by rw [eb]; exact hb)
+  rw [eb, ep, es] at f
+  obtain ⟨a1, a2, a3, a4, a5, a6, a7, a8⟩ := f
+  exact ⟨a1, a2, a3, a4, a5, a6, a7, a6, a8⟩
 
 end Sound
 
@@ -333,10 +377,10 @@ end Sound
 /-- The bytes the prover loads (`dsig-v2/crates/dsig-circle-p256/circuits/bls_pairing.qcir`). -/
 def artifact : ByteArray := encode circuit
 
-#guard circuit.layers.map (fun l => (l.wires.length, l.checks.length)) == [(1, 7920)]
-#guard circuit.lgStride 0 == 13
+#guard circuit.layers.map (fun l => (l.wires.length, l.checks.length)) == [(1, 12562)]
+#guard circuit.lgStride 0 == 14
 #guard decide circuit.WF
-#guard artifact.size == 3675868
-#guard fnv1a64 artifact == 7068768779047923521
+#guard artifact.size == 5104516
+#guard fnv1a64 artifact == 10368908373564192796
 
 end Dsig.Sidecar.Bls.PairingCircuit

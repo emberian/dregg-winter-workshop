@@ -5,7 +5,7 @@ import Dsig.Bls12381.Vectors
 /-!
 # `Dsig.Sidecar.Bls.PairingWitness` — the input vector of the pairing circuit
 
-`witness sig apk H S` fills the input slots of `PairingCircuit.circuit` following its layout:
+`witness sig apk H` fills the input slots of `PairingCircuit.circuit` following its layout:
 the public bits (signature, `H`, `apk`), the packed field slots, every Miller step (slopes,
 inverse witnesses, doubled and added points, line products, the accumulator's intermediate
 products) and the residue part (`c, c', W` from `Dsig.Bls12381.residueWitness` of the Miller-loop
@@ -81,7 +81,7 @@ def millerStep (a : Array Fp) (t : Nat) (QA QB : Fp2 × Fp2) (xA yA : Fp)
 
 /-- **The input vector** for signature bytes `sig`, aggregate key `(ax, ay)`, hash point
 `H = (hx, hy)` and signature point `S = (sx, sy)`. -/
-def witness (sig : List UInt8) (ax ay : Fp) (hx hy sx sy : Fp2) : Array Fp :=
+def core (sig : List UInt8) (ax ay : Fp) (hx hy sx sy : Fp2) : Array Fp :=
   let a := (Array.replicate inSize (0 : Fp)).set! 0 1
   let a := putBits a 1 768 (Dsig.Sha256.beNat sig)
   let a := putBits (putBits (putBits (putBits a 769 381 hx.c0.val) (769 + 381) 381 hx.c1.val)
@@ -101,6 +101,14 @@ def witness (sig : List UInt8) (ax ay : Fp) (hx hy sx sy : Fp2) : Array Fp :=
     if bitAt t then (put12 a (pb t + 12) (sq * c), sq * c) else (a, sq)) (a, c)
   a
 
+/-- **The input vector**: the core, then the signature's decoding and subgroup check
+(`Sig.fill`, which also writes `S` from the signature bytes); `none` when `sig` does not decode
+to an affine point. -/
+def witness (sig : List UInt8) (ax ay : Fp) (hx hy : Fp2) : Option (Array Fp) :=
+  match decodeG2 sig with
+  | some (.aff sx sy) => Sig.fill sigL sig (core sig ax ay hx hy sx sy)
+  | _ => none
+
 /-! ## The Sepolia aggregate -/
 
 open Dsig.Bls12381.Vectors in
@@ -108,9 +116,9 @@ open Dsig.Bls12381.Vectors in
 signing root, and the decoded signature. -/
 def sepolia : Option (Array Fp) :=
   match participants.mapM decodeG1, decodeG2 (unhex sepoliaSignature), hashToG2 signingRoot dstPop with
-  | some pks, some (.aff sx sy), .aff hx hy =>
+  | some pks, some (.aff _ _), .aff hx hy =>
     match aggregate pks with
-    | .aff ax ay => some (witness (unhex sepoliaSignature) ax ay hx hy sx sy)
+    | .aff ax ay => witness (unhex sepoliaSignature) ax ay hx hy
     | .inf => none
   | _, _, _ => none
 
@@ -119,15 +127,15 @@ open Dsig.Bls12381.Vectors in
 def sepoliaOtherMsg : Option (Array Fp) :=
   match participants.mapM decodeG1, decodeG2 (unhex sepoliaSignature),
       hashToG2 (flip signingRoot 0 0) dstPop with
-  | some pks, some (.aff sx sy), .aff hx hy =>
+  | some pks, some (.aff _ _), .aff hx hy =>
     match aggregate pks with
-    | .aff ax ay => some (witness (unhex sepoliaSignature) ax ay hx hy sx sy)
+    | .aff ax ay => witness (unhex sepoliaSignature) ax ay hx hy
     | .inf => none
   | _, _, _ => none
 
 #guard (sepolia.map (checksVanish circuit)) == some true
 #guard (sepoliaOtherMsg.map (checksVanish circuit)) == some false
 #guard (sepolia.map fun a => (encodeWitness a).size) == some (inSize * 48)
-#guard (sepolia.map fun a => fnv1a64 (encodeWitness a)) == some 6832850627666698397
+#guard (sepolia.map fun a => fnv1a64 (encodeWitness a)) == some 9194008125950691387
 
 end Dsig.Sidecar.Bls.PairingWitness
