@@ -1,4 +1,3 @@
-import "./receipt-r1.css";
 import { settlementSummary, verifyReceipt, type Envelope, type Receipt } from "./native-r1-receipt";
 import { exampleKey } from "./native-r1-pin";
 import example from "./native-r1-example.json";
@@ -22,15 +21,15 @@ export function mountR1Receipt(
   root: HTMLElement, handoff?: R1Handoff, dropped?: File, onNotice?: (file: File) => void,
 ): () => void {
   root.innerHTML = `
-    <section class="ac-data" data-r1-receipt data-state="idle" aria-label="Native R1 receipt">
+    <section class="rc-data" data-r1-receipt data-state="idle" aria-label="Native R1 receipt">
       <div class="rr-main">
-        <section class="ac-sheet rr-report" id="receipt-r1-result" hidden>
-          <div class="ac-title"><h2 id="receipt-r1-outcome"></h2><span id="receipt-r1-source"></span></div>
+        <section class="rc-sheet rr-report" id="receipt-r1-result" hidden>
+          <div class="rc-title"><h2 id="receipt-r1-outcome"></h2><span id="receipt-r1-source"></span></div>
           <p id="receipt-r1-origin"></p>
-          <div class="ac-metrics">
-            <div><span>Workers paid</span><strong id="receipt-r1-paid"></strong></div>
-            <div><span>Returned</span><strong id="receipt-r1-refund"></strong></div>
-            <div><span>Buyer at close</span><strong id="receipt-r1-remaining"></strong></div>
+          <div class="bn-plates">
+            <div class="bn-plate"><span>Workers paid</span><strong id="receipt-r1-paid"></strong></div>
+            <div class="bn-plate"><span>Returned</span><strong id="receipt-r1-refund"></strong></div>
+            <div class="bn-plate"><span>Buyer at close</span><strong id="receipt-r1-remaining"></strong></div>
           </div>
           <table>
             <caption id="receipt-r1-channel"></caption>
@@ -40,9 +39,9 @@ export function mountR1Receipt(
           </table>
           <p id="receipt-r1-summary"></p>
         </section>
-        <form class="ac-sheet" autocomplete="off" novalidate>
-          <div class="ac-title"><h2>Native R1</h2>
-            <button id="receipt-r1-example" type="button">Check example</button></div>
+        <form class="rc-sheet" autocomplete="off" novalidate>
+          <div class="rc-title"><h2>Check a Native R1 receipt</h2>
+            <button id="receipt-r1-example" class="bn-key" type="button">Check example</button></div>
           <p>Open the signed JSON from <a href="#buy/native">Compute → Native R1</a>.
              Use only the receipt. Keep private order files and logs off this page.</p>
           <label for="receipt-r1-file">R1 receipt file</label>
@@ -52,20 +51,17 @@ export function mountR1Receipt(
           <input type="text" id="receipt-r1-pin" autocomplete="off" autocapitalize="none"
             spellcheck="false" aria-describedby="receipt-r1-help" placeholder="64 hexadecimal characters">
           <small id="receipt-r1-help">Get this key separately from the issuer. Without it, anyone can sign their own report.</small>
-          <div class="ac-actions">
-            <button id="receipt-r1-check" type="submit">Check file</button>
-            <button id="receipt-r1-clear" type="button">Clear</button>
+          <div class="rc-actions">
+            <button id="receipt-r1-check" class="bn-key" data-kind="primary" type="submit">Check file</button>
+            <button id="receipt-r1-clear" class="bn-key" data-kind="quiet" type="button">Clear</button>
           </div>
           <p role="status" id="receipt-r1-status" aria-atomic="true"></p>
         </form>
       </div>
-      <aside class="ac-sheet">
+      <aside class="rc-sheet">
         <h2>Issuer and evidence</h2>
         <p id="receipt-r1-trust" hidden></p>
-        <p>The Ed25519 signature covers the model, delivery commitment and accounting.
-          The check compares the reported vouchers with the Lean-generated R1 schedule.</p>
-        <p>No prompt or answer travels with this receipt. It cannot prove the computation,
-          confirm delivery or establish ledger finality. All checks run on this device.</p>
+        <p>No prompt or answer travels with this receipt; it is the issuer’s signed report.</p>
         <dl id="receipt-r1-details" hidden>
           <dt>Issuer public key</dt><dd id="receipt-r1-key"></dd>
           <dt>Model SHA-256</dt><dd id="receipt-r1-model"></dd>
