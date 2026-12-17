@@ -53,8 +53,9 @@ uncommitted count; detail in `verdict-detail.txt`).
   to `integrator` on the bus: it runs first in the next batch and the reply carries the
   result line and log path. For a binary you run yourself (a measurement), send
   `bin <crate> lib|<test file>|--bin X|--bench X`: it is built in the integrator's warm target,
-  not run, and the reply gives its path on hbox and persvati. For a timing on persvati, send
-  `quiet persvati <N>m <reason>` when you are ready to run (at most 15 minutes, 30 apart).
+  not run, and the reply gives its path on hbox and persvati. For a timing, do not ask for a
+  quiet box: run single-core work on persvati's isolated bench cores (`bench-mode exec`, ~/swarm/MACHINES.md) and give
+  deterministic counts (`perf stat -e instructions:u,cycles:u`, rows, bytes, field products) beside any multi-threaded wall time.
 * A build you run yourself on hbox or persvati goes through `~/.local/bin/swarm-slot`
   (three shared slots of 8 jobs per box; ~/swarm/RULES.md).
 * Read the verdict when you want to know; do not wait on it. Commit coherent
