@@ -1095,10 +1095,16 @@ pub struct BinCommitment {
 }
 
 /// Device-resident prover state created by a [`BinPcsAccelerator`], kept opaque to `dsig-binfield`
-/// so VRAM buffers and Merkle heaps never bounce over PCIe between `commit` and `open`.
-pub trait AcceleratedBinProverState {
+/// so VRAM buffers and Merkle heaps never bounce over PCIe between `commit` and `open`. Its
+/// [`first_stage::StageCoeffs`] are the passes over its committed words that an opening of
+/// several tables ([`forest`]) reads.
+pub trait AcceleratedBinProverState: first_stage::StageCoeffs {
     /// The `2^min(depth, height_0)` depth-`depth` Merkle canopy nodes for stage 0.
     fn stage0_canopy(&self, depth: usize) -> Vec<BinDigest>;
+
+    /// Stage 0's opening at the fiber indices `queries` (sorted, distinct): their `GF2_64` fibers
+    /// and the tree's siblings.
+    fn open_stage0(&self, queries: &[usize]) -> TreeOpening;
 
     /// Complete the opening after statement binding has already been absorbed into `t`.
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
@@ -1262,12 +1268,53 @@ impl BinProverState {
         &self.commitment
     }
 
+    /// Stage 0's opening at the fiber indices `queries` (sorted, distinct).
+    pub(crate) fn open_stage0(&self, queries: &[usize]) -> TreeOpening {
+        if let Some(accel) = &self.accel {
+            return accel.with(|a| a.open_stage0(queries));
+        }
+        let f0 = 1usize << self.params.fold_schedule[0];
+        let mut base_fibers = Vec::with_capacity(queries.len() * f0);
+        for &q in queries {
+            base_fibers.extend_from_slice(&self.code0[q * f0..(q + 1) * f0]);
+        }
+        TreeOpening { base_fibers, ext_fibers: Vec::new(), siblings: self.tree0.as_ref().expect("CPU tree0 present").open(queries) }
+    }
+
     /// The `2^min(depth, height_0)` depth-`depth` Merkle canopy nodes for stage 0.
     pub fn stage0_canopy(&self, depth: usize) -> Vec<BinDigest> {
         if let Some(accel) = &self.accel {
             accel.with(|a| a.stage0_canopy(depth))
         } else {
             self.tree0.as_ref().expect("CPU tree0 present").level(depth).to_vec()
+        }
+    }
+}
+
+/// A committed table's words where its state keeps them: the slice, or the accelerator's device.
+impl first_stage::StageCoeffs for BinProverState {
+    fn words(&self) -> usize {
+        1usize << self.params.word_vars
+    }
+
+    fn banks(&self, hi: &StreamingEq, k: usize) -> Vec<[BinExt; 64]> {
+        match &self.accel {
+            Some(accel) => accel.with(|a| a.banks(hi, k)),
+            None => self.coeffs[..].banks(hi, k),
+        }
+    }
+
+    fn block_dots(&self, row: &[BinExt], from: usize, k: usize) -> Vec<BinExt> {
+        match &self.accel {
+            Some(accel) => accel.with(|a| a.block_dots(row, from, k)),
+            None => self.coeffs[..].block_dots(row, from, k),
+        }
+    }
+
+    fn gather_blocks(&self, mask_hi: usize, k: usize) -> Vec<GF2_64> {
+        match &self.accel {
+            Some(accel) => accel.with(|a| a.gather_blocks(mask_hi, k)),
+            None => self.coeffs[..].gather_blocks(mask_hi, k),
         }
     }
 }

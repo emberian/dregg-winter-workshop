@@ -516,11 +516,13 @@ fn prefix_binpcs_l36_l45_l64_transparent_hiding_and_split_bit_exact_parity() {
 }
 
 /// A forest opening ([`pcs::forest`]) of two and four tables with one to three claims each: the
-/// receiver accepts it, and the digest of its bytes is printed (`forest digest`) so a change of
-/// the prover can be held to the bytes before it.
+/// receiver accepts it, the digest of its bytes is printed (`forest digest`) so a change of the
+/// prover can be held to the bytes before it, and with a GPU the same tables committed on the GPU
+/// (all of them, and every other one) open to the same bytes.
 #[test]
 fn forest_opening_bytes() {
     use dsig_binfield::pcs::forest;
+    let accel = gpu("forest_opening").map(|dev| Rc::new(GpuBinPcsAccelerator::new(dev).expect("sg32")));
     let mut rng = SplitMix64::new(0xF0_4E57_6D);
     for (params, counts) in [
         (BinPcsParams::new_with_schedule(19, 2, vec![4, 2], 7, BinTarget::Classical128, 0).unwrap(), vec![1usize, 2]),
@@ -552,5 +554,19 @@ fn forest_opening_bytes() {
         let bytes = proof.to_bytes();
         let digest = bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
         eprintln!("forest digest {} tables 2^{} bits: {} B {digest:016x}", counts.len(), params.bit_vars, bytes.len());
+        if let Some(accel) = &accel {
+            for every in [1usize, 2] {
+                let gpu_committed: Vec<_> = words
+                    .iter()
+                    .enumerate()
+                    .map(|(i, w)| if i % every == 0 { accel.commit_binpcs(&params, w).unwrap() } else { pcs::commit(&params, w) })
+                    .collect();
+                assert_eq!(gpu_committed.iter().map(|(c, _)| c.clone()).collect::<Vec<_>>(), roots, "GPU roots");
+                let gpu_states: Vec<_> = gpu_committed.iter().map(|(_, s)| s).collect();
+                let gpu_proof =
+                    forest::open(&params, &gpu_states, &claim_refs, false, &mut BinTranscript::new(b"forest-diff")).unwrap();
+                assert_eq!(gpu_proof.to_bytes(), bytes, "forest of {} tables, every {every} on the GPU: the CPU bytes", counts.len());
+            }
+        }
     }
 }

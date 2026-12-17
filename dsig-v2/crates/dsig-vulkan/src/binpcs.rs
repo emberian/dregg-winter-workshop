@@ -1842,6 +1842,18 @@ impl AcceleratedBinProverState for GpuBinProverState {
         self.tree0.level(&self.dev, depth).expect("Vulkan stage0_canopy failed")
     }
 
+    fn open_stage0(&self, queries: &[usize]) -> TreeOpening {
+        let open = || -> Result<TreeOpening, Error> {
+            let fiber_bytes = (8usize << self.params.fold_schedule[0]) as u64;
+            let offsets: Vec<u64> = queries.iter().map(|&q| q as u64 * fiber_bytes).collect();
+            let base_fibers = self.dev.run_with(&[Step::DownloadGather(&self.code0_buf, &offsets, fiber_bytes)], |slices| {
+                copy_bytes_to_words(slices[0]).into_iter().map(GF2_64).collect()
+            })?;
+            Ok(TreeOpening { base_fibers, ext_fibers: Vec::new(), siblings: self.tree0.open(&self.dev, queries)? })
+        };
+        open().unwrap_or_else(|e| panic!("Vulkan stage-0 opening failed inside explicit GPU accelerator (no silent CPU fallback): {e}"))
+    }
+
     fn open_after_bind(
         &self,
         params: &BinPcsParams,

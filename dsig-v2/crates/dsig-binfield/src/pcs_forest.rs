@@ -227,7 +227,7 @@ pub fn open(
     t: &mut BinTranscript,
 ) -> Result<ForestProof, BinPcsError> {
     let k = shape(params, tables.len(), claims)?;
-    if tables.iter().any(|s| s.params != *params || s.accel.is_some())
+    if tables.iter().any(|s| s.params != *params)
         || t.is_evm()
         || params.encoding != OpeningEncoding::Merged
     {
@@ -243,7 +243,7 @@ pub fn open(
     let points: Vec<(usize, &[BinExt])> =
         claims.iter().enumerate().flat_map(|(i, table)| table.iter().map(move |(z, _)| (i, &z[..]))).collect();
     let banks: Vec<Vec<first_stage::ClaimBanks>> =
-        points.iter().map(|&(_, z)| tables.iter().map(|s| first_stage::ClaimBanks::new(&s.coeffs[..], z, k0)).collect()).collect();
+        points.iter().map(|&(_, z)| tables.iter().map(|&s| first_stage::ClaimBanks::new(s, z, k0)).collect()).collect();
     let lanes_on: Vec<Vec<[BinExt; 64]>> = banks.iter().map(|b| b.iter().map(first_stage::ClaimBanks::lanes).collect()).collect();
     let mut lane_evals: Vec<Vec<[BinExt; 64]>> = vec![Vec::new(); tables.len()];
     for (&(own, _), lanes) in points.iter().zip(&lanes_on) {
@@ -322,7 +322,7 @@ pub fn open(
         .zip(&eps)
         .map(|((&(own, _), b), &ep)| first_stage::StageClaim { banks: b, ep, outside: e[own] * gammas[own] })
         .collect();
-    let cols = first_stage::HostColumns::new(tables.iter().map(|s| &s.coeffs[..]).collect(), e.clone(), k0);
+    let cols = first_stage::HostColumns::new(tables.to_vec(), e.clone(), k0);
     let mut sumcheck = Vec::with_capacity(params.word_vars);
     let mut fold_terms = Vec::with_capacity(total_folds);
     let mut coins = OpeningCoins { eta, ring_alpha: alpha, folds: Vec::with_capacity(total_folds), queries: Vec::new() };
@@ -396,21 +396,7 @@ pub fn open(
     let mut queries = draw_queries(params.queries, d0 - params.fold_schedule[0], t);
     queries.sort_unstable();
     queries.dedup();
-    let f0 = 1usize << params.fold_schedule[0];
-    let stage0 = tables
-        .iter()
-        .map(|state| {
-            let mut base_fibers = Vec::with_capacity(queries.len() * f0);
-            for &q in &queries {
-                base_fibers.extend_from_slice(&state.code0[q * f0..(q + 1) * f0]);
-            }
-            TreeOpening {
-                base_fibers,
-                ext_fibers: Vec::new(),
-                siblings: state.tree0.as_ref().expect("CPU tree0 present").open(&queries),
-            }
-        })
-        .collect();
+    let stage0 = tables.iter().map(|state| state.open_stage0(&queries)).collect();
     let mut openings = vec![TreeOpening { base_fibers: Vec::new(), ext_fibers: Vec::new(), siblings: Vec::new() }];
     let mut stage_queries = queries;
     for (fibers_code, tree, k_fold) in &inner_trees {
