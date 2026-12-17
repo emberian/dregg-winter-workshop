@@ -330,6 +330,10 @@ mod tests {
     use std::fs;
     use std::time::{SystemTime, UNIX_EPOCH};
 
+    /// Submission, idempotent retry, restart and export of the two mixer
+    /// receipts from [`crate::word_ivc::tests::mixer_history`]:
+    /// `cargo test --locked -j4 -p panzk-zkvm --lib -- spined::transition --nocapture`
+    /// with `DSIG_THREADS=4 RAYON_NUM_THREADS=4`.
     #[test]
     fn transition_tip_replays_across_snapshot_and_retry() {
         let dir = std::env::temp_dir().join(format!(
@@ -370,50 +374,46 @@ mod tests {
         }
         assert_eq!(node.handle(&request).unwrap()[0], STATUS_ERR);
         assert_eq!(node.journal_head(), before);
-        // An externally produced fixture exercises the expensive verified
-        // publication path without duplicating the full recursive prover.
-        if let Some(root) = std::env::var_os("DWW_SPINED_MIXER_DIR") {
-            let root = Path::new(&root);
-            request.extend_from_slice(&fs::read(root.join("3-0.ssp")).unwrap());
-            let mut wrong = request.clone();
-            wrong[41] ^= 1;
-            assert_eq!(node.handle(&wrong).unwrap()[0], STATUS_ERR);
-            assert_eq!(node.journal_head(), before);
-            assert_eq!(node.handle(&request).unwrap(), [STATUS_OK]);
-            let accepted = node.journal_head();
-            assert_eq!(accepted.1, before.1 + 1);
-            assert_eq!(node.handle(&request).unwrap(), [STATUS_OK]);
-            assert_eq!(node.journal_head(), accepted);
-            node.checkpoint().unwrap();
-            drop(node);
+        let [first, second] = crate::word_ivc::tests::mixer_history();
+        request.extend_from_slice(first);
+        let mut wrong = request.clone();
+        wrong[41] ^= 1;
+        assert_eq!(node.handle(&wrong).unwrap()[0], STATUS_ERR);
+        assert_eq!(node.journal_head(), before);
+        assert_eq!(node.handle(&request).unwrap(), [STATUS_OK]);
+        let accepted = node.journal_head();
+        assert_eq!(accepted.1, before.1 + 1);
+        assert_eq!(node.handle(&request).unwrap(), [STATUS_OK]);
+        assert_eq!(node.journal_head(), accepted);
+        node.checkpoint().unwrap();
+        drop(node);
 
-            // Simulate a crash after installing the inactive file but
-            // before the next journal append. Last committed tip must win.
-            fs::write(proof_path(&path, 2), b"uncommitted").unwrap();
-            let node = Spined::open(&path).unwrap();
-            assert_eq!(node.journal_head(), accepted);
-            assert_eq!(node.handle(&request).unwrap(), [STATUS_OK]);
-            let mut next = vec![OP_SUBMIT_TRANSITION];
-            put_u64(&mut next, 6);
-            write_state(&mut next, [21, 61, 4, 1]);
-            for n in 4..=6 {
-                put_u64(&mut next, n);
-            }
-            let proof = fs::read(root.join("3-1.ssp")).unwrap();
-            next.extend_from_slice(&proof);
-            assert_eq!(node.handle(&next).unwrap(), [STATUS_OK]);
-            assert_eq!(node.handle(&request).unwrap()[0], STATUS_ERR);
-            let head = node.journal_head();
-            drop(node);
-            let restored = Spined::open(&path).unwrap();
-            assert_eq!(restored.journal_head(), head);
-            let exported = restored.handle(&[OP_EXPORT_TRANSITION]).unwrap();
-            assert_eq!(exported[0], STATUS_OK);
-            assert_eq!(&exported[41..], proof);
-            drop(restored);
-            fs::write(proof_path(&path, 2), b"damaged").unwrap();
-            assert!(Spined::open(&path).is_err());
+        // Simulate a crash after installing the inactive file but
+        // before the next journal append. Last committed tip must win.
+        fs::write(proof_path(&path, 2), b"uncommitted").unwrap();
+        let node = Spined::open(&path).unwrap();
+        assert_eq!(node.journal_head(), accepted);
+        assert_eq!(node.handle(&request).unwrap(), [STATUS_OK]);
+        let mut next = vec![OP_SUBMIT_TRANSITION];
+        put_u64(&mut next, 6);
+        write_state(&mut next, [21, 61, 4, 1]);
+        for n in 4..=6 {
+            put_u64(&mut next, n);
         }
+        let proof = second;
+        next.extend_from_slice(proof);
+        assert_eq!(node.handle(&next).unwrap(), [STATUS_OK]);
+        assert_eq!(node.handle(&request).unwrap()[0], STATUS_ERR);
+        let head = node.journal_head();
+        drop(node);
+        let restored = Spined::open(&path).unwrap();
+        assert_eq!(restored.journal_head(), head);
+        let exported = restored.handle(&[OP_EXPORT_TRANSITION]).unwrap();
+        assert_eq!(exported[0], STATUS_OK);
+        assert_eq!(&exported[41..], proof);
+        drop(restored);
+        fs::write(proof_path(&path, 2), b"damaged").unwrap();
+        assert!(Spined::open(&path).is_err());
         fs::remove_dir_all(dir).unwrap();
     }
 }

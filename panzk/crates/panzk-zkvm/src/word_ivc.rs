@@ -111,7 +111,7 @@ impl WordIvc {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     const MIX: &[u8] = include_bytes!(
         "../../../../dsig-v2/crates/dsig-sheetpan/descriptors/transition_mixer.wprg"
@@ -145,24 +145,39 @@ mod tests {
         );
     }
 
+    /// Two three-lane mixer blocks generated from public advice 1..=3 and
+    /// 4..=6, the second extending the first. Each receipt is accepted by a
+    /// verifier built separately from the Lean program before it is returned.
+    /// Proved once per test process.
+    pub(crate) fn mixer_history() -> &'static [Vec<u8>; 2] {
+        static HISTORY: std::sync::OnceLock<[Vec<u8>; 2]> = std::sync::OnceLock::new();
+        HISTORY.get_or_init(|| {
+            let program = WordIvc::register(MIX, 3, &[8]).unwrap();
+            let verifier = Transition::from_lean_wprg(MIX, 3).unwrap();
+            let (end, first) = program
+                .append(INIT, None, &[[1], [2], [3]], [13; 32])
+                .unwrap();
+            assert_eq!(end, [41, 17, 18, 21]);
+            let predecessor = verifier.verify(&first, INIT, 3, end).unwrap();
+            let (end, second) = program
+                .append(INIT, Some(&predecessor), &[[4], [5], [6]], [14; 32])
+                .unwrap();
+            let accepted = verifier.verify(&second, INIT, 6, [21, 61, 4, 1]).unwrap();
+            assert_eq!(end, accepted.state());
+            assert_eq!(accepted.steps(), 6);
+            eprintln!("generated history receipts={} B, {} B", first.len(), second.len());
+            [first, second]
+        })
+    }
+
+    /// Two recursive mixer blocks from advice, each accepted by a separate
+    /// verifier: `cargo test --locked -j4 -p panzk-zkvm --lib -- word_ivc::tests --nocapture`
+    /// with `DSIG_THREADS=4 RAYON_NUM_THREADS=4`.
     #[test]
-    #[ignore = "two full recursive proofs"]
     fn independently_verify_generated_history() {
-        let program = WordIvc::register(MIX, 3, &[8]).unwrap();
-        let (end, bytes) = program
-            .append(INIT, None, &[[1], [2], [3]], [13; 32])
-            .unwrap();
-        assert_eq!(end, [41, 17, 18, 21]);
-        let predecessor = program.relation().verify(&bytes, INIT, 3, end).unwrap();
-        let (end, bytes) = program
-            .append(INIT, Some(&predecessor), &[[4], [5], [6]], [14; 32])
-            .unwrap();
-        drop(predecessor);
-        drop(program);
+        let [first, second] = mixer_history();
         let verifier = Transition::from_lean_wprg(MIX, 3).unwrap();
-        let accepted = verifier.verify(&bytes, INIT, 6, [21, 61, 4, 1]).unwrap();
-        assert_eq!(end, accepted.state());
-        assert_eq!(accepted.steps(), 6);
-        eprintln!("generated history receipt={} B", bytes.len());
+        assert!(verifier.verify(second, INIT, 3, [21, 61, 4, 1]).is_err());
+        assert!(verifier.verify(first, INIT, 6, [21, 61, 4, 1]).is_err());
     }
 }
