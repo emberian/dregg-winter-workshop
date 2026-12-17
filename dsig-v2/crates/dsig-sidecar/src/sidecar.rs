@@ -283,17 +283,17 @@ impl<B: PrimeField, S: Scalar<Base = B>> InputMap<S> for SidecarInput<'_, B> {
 }
 
 /// The prover's phase times, printed to stderr when `SIDECAR_TRACE` is set.
-struct Phases {
+pub(crate) struct Phases {
     on: bool,
     last: std::time::Instant,
     times: Vec<(&'static str, f64)>,
 }
 
 impl Phases {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self { on: std::env::var_os("SIDECAR_TRACE").is_some(), last: std::time::Instant::now(), times: Vec::new() }
     }
-    fn mark(&mut self, name: &'static str) {
+    pub(crate) fn mark(&mut self, name: &'static str) {
         if self.on {
             let now = std::time::Instant::now();
             self.times.push((name, (now - self.last).as_secs_f64() * 1e3));
@@ -301,9 +301,12 @@ impl Phases {
         }
     }
     fn print(&self, n: usize, log_deg: usize) {
+        self.print_as(|| format!("sidecar prove n={n} log_deg={log_deg}"));
+    }
+    pub(crate) fn print_as(&self, head: impl FnOnce() -> String) {
         if self.on {
             let parts: Vec<String> = self.times.iter().map(|(k, v)| format!("{k} {v:.1} ms")).collect();
-            eprintln!("sidecar prove n={n} log_deg={log_deg}: {}", parts.join(" | "));
+            eprintln!("{}: {}", head(), parts.join(" | "));
         }
     }
 }
