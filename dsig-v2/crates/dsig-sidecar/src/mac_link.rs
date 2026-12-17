@@ -8,7 +8,7 @@
 //!
 //! Challenge derivation (`panzk-passkey/mac/v2`, 400-bit TurboSHAKE256 seed) and bit ordering
 //! (768 bits = `qx || qy || e`, 256 bits LSB-first per 32-byte BE integer, 6 × 128-bit blocks)
-//! are bit-exact with `dsig_realcrypto::p256_link` and `panzk_passkey::mac`.
+//! are bit-exact with `panzk_passkey::mac`.
 
 use dsig_binfield::clmul::clmul_u64;
 use dsig_field::keccak::{DOMAIN_IDEAL_ORACLE, turboshake256};
@@ -44,7 +44,7 @@ pub fn gf128_mul(a: u128, b: u128) -> u128 {
 }
 
 /// Derive 3×6 `GF(2^128)` MAC challenges from `link` bytes (`panzk-passkey/mac/v2`, bit-exact
-/// with `dsig_realcrypto::p256_link::challenges` and `panzk_passkey::mac::challenges`).
+/// with `panzk_passkey::mac::challenges`).
 pub fn mac_challenges(link: &[u8]) -> [[u128; BLOCKS]; REPS] {
     let mut seed_in = Vec::with_capacity(20 + 8 + link.len());
     seed_in.extend_from_slice(b"panzk-passkey/mac/v2");

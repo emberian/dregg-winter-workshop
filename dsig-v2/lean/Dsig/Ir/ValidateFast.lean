@@ -4,7 +4,7 @@ import Dsig.Ir.UnifiedSatAndDcbor
 # `Dsig.Ir.ValidateFast` — Verified `ByteTrie` Reflection for Kernel `validateDescriptor` Proofs
 
 Proving `validateDescriptor d = .ok ()` directly in the Lean kernel on large emitted descriptors
-(such as `p256EcdsaDescriptorALinked` with `7,095` columns across `6` tables and `6,641` polynomial
+(thousands of columns across several tables and thousands of polynomial
 gates) hits quadratic `O(N^2)` blowups in `allUniqueStrings` (`22M+` string comparisons) and linear
 `findColumn` lookups inside `exprValidOn` (`30M+` string comparisons).
 

@@ -2,7 +2,7 @@
 //! Regenerate with `lake exe dsig-emit` (`Dsig.Emit.RealCrypto.realCryptoEmittedDescriptors`,
 //! `Dsig.Emit.Aes128Gcm.aes128GcmEmittedDescriptors`,
 //! `Dsig.Emit.Aes128Gcm.aes128GcmPtEmittedDescriptors`, `Dsig.Emit.P256.p256EmittedDescriptors`,
-//! `Dsig.Emit.MlDsa.mlDsaEmittedDescriptors`, `Dsig.Emit.P256.Link.linkEmittedDescriptors`).
+//! `Dsig.Emit.MlDsa.mlDsaEmittedDescriptors`).
 
 use dsig_piop::PiopDescriptor;
 
@@ -30,21 +30,14 @@ pub enum Pinned {
     P256EcdsaA,
     /// `p256EcdsaDescriptorAShared`: `P256EcdsaA` with one shared range pull.
     P256EcdsaAShared,
-    /// `p256EcdsaDescriptorALinked`: `P256EcdsaAShared` with committed `(qx, qy, e)` composed
-    /// with the 3-repetition `GF(2^128)` MAC link in one hiding WHIR commitment.
-    P256EcdsaALinked,
     /// `mlDsa65DescriptorK` (Keccak-f inside, `Dsig.Emit.MlDsa.KeccakF`).
     MlDsa65Verify,
     /// `mlDsa65ResidueDescriptor` (`w'_approx` by one eval check instead of the row machine).
     MlDsa65Residue,
-    /// `Dsig.Emit.P256.Link.linkDescriptor 1`: the passkey's MAC link, one repetition.
-    P256Link1,
-    /// `Dsig.Emit.P256.Link.linkDescriptor 3`: the passkey's MAC link, three repetitions.
-    P256Link3,
 }
 
 impl Pinned {
-    pub const ALL: [Pinned; 16] = [
+    pub const ALL: [Pinned; 13] = [
         Pinned::Sha256Compress,
         Pinned::Aes128GcmM2,
         Pinned::Aes128GcmM4,
@@ -56,11 +49,8 @@ impl Pinned {
         Pinned::P256Ecdsa,
         Pinned::P256EcdsaA,
         Pinned::P256EcdsaAShared,
-        Pinned::P256EcdsaALinked,
         Pinned::MlDsa65Verify,
         Pinned::MlDsa65Residue,
-        Pinned::P256Link1,
-        Pinned::P256Link3,
     ];
 
     pub fn name(self) -> &'static str {
@@ -76,11 +66,8 @@ impl Pinned {
             Pinned::P256Ecdsa => "p256_ecdsa",
             Pinned::P256EcdsaA => "p256_ecdsa_a",
             Pinned::P256EcdsaAShared => "p256_ecdsa_a_shared",
-            Pinned::P256EcdsaALinked => "p256_ecdsa_a_linked",
             Pinned::MlDsa65Verify => "mldsa65_verify",
             Pinned::MlDsa65Residue => "mldsa65_residue",
-            Pinned::P256Link1 => "p256_link_r1",
-            Pinned::P256Link3 => "p256_link_r3",
         }
     }
 
@@ -131,10 +118,6 @@ impl Pinned {
                 include_bytes!("../descriptors/p256_ecdsa_a_shared.dsig.cbor"),
                 "e2fac2914e48a619e2228366aeb4249e1bb997d89bc93dc9e99f9254ee1b52b0",
             ),
-            Pinned::P256EcdsaALinked => (
-                include_bytes!("../descriptors/p256_ecdsa_a_linked.dsig.cbor"),
-                "91bc87e8b1a536ed7539f1501791c0136db2eb30355ef821b916a6f0684a37a8",
-            ),
             Pinned::MlDsa65Verify => (
                 include_bytes!("../descriptors/mldsa65_verify.dsig.cbor"),
                 "115ade03a2396916e6b151a71e2f010affa32b1fbf7d6beb46526adc0875091a",
@@ -142,14 +125,6 @@ impl Pinned {
             Pinned::MlDsa65Residue => (
                 include_bytes!("../descriptors/mldsa65_residue.dsig.cbor"),
                 "246957bf75b3e9ac32d47435e45fc9d1a784c756be853fc83fa0562914a3bb22",
-            ),
-            Pinned::P256Link1 => (
-                include_bytes!("../descriptors/p256_link_r1.dsig.cbor"),
-                "c553ac787d6651e565f64038fbbf0082aa8cf4b26b4f97f4439661e764df3bd3",
-            ),
-            Pinned::P256Link3 => (
-                include_bytes!("../descriptors/p256_link_r3.dsig.cbor"),
-                "d423362566fdf276e705712211e04e99960ee173da533b47e07ee847b15b1a63",
             ),
         }
     }

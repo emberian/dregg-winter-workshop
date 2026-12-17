@@ -228,8 +228,6 @@ fn joint_openings_hide_every_original_cell_in_pinned_descriptors() {
     use dsig_piop::zk::blinded_column_vars;
     let mut rng = XofRng::from_seed([74; 32]);
     let descriptors: &[(&[u8], &str, &str)] = &[
-        (include_bytes!("../../dsig-realcrypto/descriptors/p256_ecdsa_a_linked.dsig.cbor"),
-         "91bc87e8b1a536ed7539f1501791c0136db2eb30355ef821b916a6f0684a37a8", "key"),
         (include_bytes!("../../dsig-certs/descriptors/nfa_absence_akia.dsig.cbor"),
          "4c96e225acbe0b416d53b2f46426a7731a638a13f300c50ad213febe99441c89", "bnd"),
         (include_bytes!("../../dsig-agg/descriptors/guardrail_turn.dsig.cbor"),

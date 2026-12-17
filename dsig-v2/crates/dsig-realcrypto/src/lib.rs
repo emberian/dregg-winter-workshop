@@ -44,8 +44,6 @@ pub mod p256_ecdsa;
 #[cfg(feature = "std")]
 pub mod p256_ecdsa_circuit;
 #[cfg(feature = "std")]
-pub mod p256_link;
-#[cfg(feature = "std")]
 pub mod pinned;
 #[cfg(feature = "std")]
 pub mod proof_size;

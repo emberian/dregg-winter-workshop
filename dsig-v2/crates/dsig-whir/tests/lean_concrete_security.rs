@@ -20,7 +20,6 @@ use dsig_whir::schedule::{
 use dsig_whir::{Config, Regime, Schedule};
 
 const LEAN: &str = include_str!("../../../lean/Dsig/ConcreteSecurity/WhirShipped.lean");
-const LEAN_JOINT_P256: &str = include_str!("../../../lean/Dsig/Crypto/JointP256Opening.lean");
 
 /// Extract lines starting with `prefix` strictly from `/-- ... -/` docblocks immediately followed
 /// by `#guard_msgs in`, ensuring only Lean kernel-verified `#eval` output is accepted.
@@ -92,47 +91,6 @@ fn line(plan: &str, s: &Schedule) -> String {
 /// ` grind=<bits>` when the schedule grinds, else nothing (Lean's `line` and `pairLine`).
 fn grind_suffix(bits: usize) -> String {
     if bits == 0 { String::new() } else { format!(" grind={bits}") }
-}
-
-fn round(r: &dsig_whir::schedule::RoundSpec) -> String {
-    format!("{}:{}:{}:{}:{}:{}", r.fold_vars, r.log_domain, r.dim, r.queries, r.ood_next, eta_index(r.eta, r.rate))
-}
-
-fn round0_str(r: &dsig_whir::schedule::RoundSpec) -> String {
-    format!("{}:{}:{}:{}:{}", r.fold_vars, r.log_domain, r.dim, r.queries, eta_index(r.eta, r.rate))
-}
-
-/// The descriptor line of a staggered 3-commitment opening (`PairParams::staggered`, commit `3752663`).
-fn staggered_line(name: &str, p: &PairSchedule) -> String {
-    let a = &p.single;
-    let b = &p.b_single;
-    let a0 = &a.rounds[0];
-    let b0 = &b.rounds[0];
-    let rm = p.rem.as_ref().expect("three-commitment staggered schedule");
-    let r0 = &rm.single.rounds[0];
-    let g: Vec<String> = p.g_rounds.iter().map(round).collect();
-    format!(
-        "whir-staggered name={} regime={} na={} nb={} nrem={} zk={} ooda={} oodb={} oodr={} g_ood={} mr={} final={}/{} k={} rbr_sixteenths={} a0={} b0={} rem0={} rounds={}",
-        name,
-        regime_name(p.config.regime),
-        a.config.num_vars,
-        b.config.num_vars,
-        rm.single.config.num_vars,
-        p.config.zk as usize,
-        a.ood0,
-        b.ood0,
-        rm.single.ood0,
-        p.g_ood,
-        rm.merge_g_round,
-        p.final_vars,
-        p.final_dim,
-        p.challenge_rounds,
-        (16.0 * p.rbr_bits).floor() as usize,
-        round0_str(a0),
-        round0_str(b0),
-        round0_str(r0),
-        g.join(",")
-    ) + &grind_suffix(a0.grind_bits)
 }
 
 /// The descriptor line of a pair opening: round 0 of the shared single schedule (without its
@@ -255,31 +213,11 @@ fn lean_pair_lines_match_the_calculator() {
     assert_eq!(pinned, table, "the pinned pairs are exactly the pair table");
 }
 
-/// Both deployed `3752663` staggered 3-commitment linked P-256 schedules (`PairParams::staggered`)
-/// match the exact parameters proved `≥ 128b` QROM-sound in `Dsig/Crypto/JointP256Opening.lean`.
+/// Programmatic security-envelope verification: all shipped single and pair schedules use 400-bit
+/// (`50 B`) Merkle digests and meet `>= 128b` QROM (with `[CDHZ25]` BHT Merkle collision charged),
+/// `>= 128b` QIPM sponge-collision CPO, and `>= 200b` classical ROM.
 #[test]
-fn lean_staggered_p256_lines_match_the_calculator() {
-    let lines = guard_msgs_lines(LEAN_JOINT_P256, "whir-staggered ");
-    assert_eq!(lines.len(), 2, "expected both linked P-256 staggered schedules pinned in Lean");
-    for l in &lines {
-        let name = field(l, "name");
-        let na: usize = field(l, "na").parse().unwrap();
-        let nb: usize = field(l, "nb").parse().unwrap();
-        let nrem: usize = field(l, "nrem").parse().unwrap();
-        let p = PairParams::staggered(na, nb, Some(nrem))
-            .unwrap_or_else(|e| panic!("no staggered schedule for {l}: {e:?}"));
-        assert_matches(l, &staggered_line(name, &p.schedule));
-    }
-    let mut names: Vec<&str> = lines.iter().map(|l| field(l, "name")).collect();
-    names.sort_unstable();
-    assert_eq!(names, vec!["p256_linked_joint", "p256_linked_legacy"]);
-}
-
-/// Programmatic security-envelope verification: all shipped single, pair, and staggered P-256
-/// schedules use 400-bit (`50 B`) Merkle digests and meet `>= 128b` QROM (with `[CDHZ25]` BHT
-/// Merkle collision charged), `>= 128b` QIPM sponge-collision CPO, and `>= 200b` classical ROM.
-#[test]
-fn shipped_and_staggered_schedules_meet_400bit_merkle_qrom_and_rom_bounds() {
+fn shipped_schedules_meet_400bit_merkle_qrom_and_rom_bounds() {
     assert_eq!(merkle::DIGEST_BYTES, 50);
     assert_eq!(DIGEST_BYTES, 50);
     assert_eq!(DIGEST_BITS, 400.0);
@@ -317,20 +255,6 @@ fn shipped_and_staggered_schedules_meet_400bit_merkle_qrom_and_rom_bounds() {
         assert!(cb >= 200.0, "pair n={} rom={cb}", p.num_vars);
         assert!(cpo >= 128.0, "pair n={} cpo={cpo}", p.num_vars);
     }
-    for (name, na, nb, nrem) in [
-        ("p256_linked_joint", 21, 19, Some(14)),
-        ("p256_linked_legacy", 20, 20, Some(18)),
-    ] {
-        let pair = PairParams::staggered(na, nb, nrem).expect("staggered plan builds");
-        let s = &pair.schedule;
-        let qb = qrom_bits(s.rbr_bits, s.challenge_rounds, LOG_QUERY_BUDGET);
-        let cb = classical_bits(s.rbr_bits, LOG_QUERY_BUDGET);
-        let cpo = qrom_cpo_bits(s.rbr_bits, s.challenge_rounds, LOG_QUERY_BUDGET, 100_000);
-        assert!(s.rbr_bits >= 264.0, "{name} rbr={}", s.rbr_bits);
-        assert!(qb >= 128.0, "{name} qrom={qb}");
-        assert!(cb >= 200.0, "{name} rom={cb}");
-        assert!(cpo >= 128.0, "{name} cpo={cpo}");
-    }
 }
 
 /// The `Schedule::optimized` search takes minutes without optimisation.
@@ -355,13 +279,6 @@ fn print_candidate_lines() {
     }
     for p in PAIR_PLANS.iter().filter(|p| ns.contains(&p.num_vars)) {
         println!("{}", pair_line(&PairParams::shipped(p.num_vars).expect("pair row builds").schedule));
-    }
-    for (name, na, nb, nrem) in [
-        ("p256_linked_joint", 21, 19, Some(14)),
-        ("p256_linked_legacy", 20, 20, Some(18)),
-    ] {
-        let p = PairParams::staggered(na, nb, nrem).expect("staggered linked P-256 schedule builds");
-        println!("{}", staggered_line(name, &p.schedule));
     }
     for &n in &ns {
         if let Some(s) = compute("regime", Regime::JohnsonLinear, n, true) {

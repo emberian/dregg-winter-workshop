@@ -173,11 +173,9 @@ import Dsig.Emit.Aes128GcmFalsifiersLinks
 import Dsig.Emit.Aes128GcmFalsifiersGates
 import Dsig.Emit.Aes128GcmFalsifiersGhBool
 import Dsig.Emit.P256EcdsaDescriptor
-import Dsig.Emit.P256.EcdsaLinked
 import Dsig.Emit.P256EcdsaSound
 import Dsig.Emit.P256EcdsaASound
 import Dsig.Emit.P256.EcdsaKeyFalsifiers
-import Dsig.Emit.P256.Link
 import Dsig.Emit.MlDsa65Descriptor
 import Dsig.Emit.MlDsa65Sound
 import Dsig.Emit.MlDsa.KeccakBits
@@ -307,8 +305,6 @@ import Dsig.DarkCoord.DarkFbaSound
 import Dsig.DarkCoord.DirectPayout
 import Dsig.DarkCoord.OrderLock
 import Dsig.Tactics
-import Dsig.Crypto.JointP256Opening
-import Dsig.Emit.P256.EcdsaLinkedSound
 import Dsig.Compiler.WRegion
 import Dsig.Compiler.CatenaLower
 import Dsig.Compiler.ZeroCopyParser

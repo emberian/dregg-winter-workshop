@@ -24,7 +24,6 @@ import Dsig.Emit.SharedPullRange
 import Dsig.Ir.EvalCheck
 import Dsig.Ir.SecondPhase
 import Dsig.Emit.MlDsa65ResidueDescriptor
-import Dsig.Emit.P256.Link
 import Dsig.Category.BlindedPortSlabEmit
 import Dsig.Coalgebra.SymbolicBisimSlabEmit
 import Dsig.Spine.SheetpanReceiptSlabEmit
@@ -71,9 +70,8 @@ Writes every Lean-emitted artifact under `WORKSPACE_ROOT/crates` (default: the r
 * `dsig-realcrypto/descriptors/<name>.dsig.cbor` for each of
   `Dsig.Emit.RealCrypto.realCryptoEmittedDescriptors`,
   `Dsig.Emit.Aes128Gcm.aes128GcmEmittedDescriptors`, `Dsig.Emit.P256.p256EmittedDescriptors` and
-  `Dsig.Emit.MlDsa.mlDsaEmittedDescriptors`, `mldsa65_residue`
-  (`Dsig.Emit.MlDsa.mlDsa65ResidueDescriptor`) and `p256_link_r1`, `p256_link_r3`
-  (`Dsig.Emit.P256.Link.linkEmittedDescriptors`);
+  `Dsig.Emit.MlDsa.mlDsaEmittedDescriptors`, and `mldsa65_residue`
+  (`Dsig.Emit.MlDsa.mlDsa65ResidueDescriptor`);
 * the `SLBC` slab circuits: `dsig-slab/descriptors` and `dsig-slab/tests/descriptors`
   (`Dsig.Category.BlindedPortSlab`, `Dsig.Compiler.SlabCircuit.slbcKatArtifacts`, and
   `wfs_dual_rank_demo.slbc`, `Dsig.Logic.WfsDualRank.emitWfsDualRankCircuit` of
@@ -231,7 +229,7 @@ private def allArtifacts (root : System.FilePath) :
   let realcrypto := root / "crates" / "dsig-realcrypto"
   for (name, desc) in Dsig.Emit.RealCrypto.realCryptoEmittedDescriptors ++
       Dsig.Emit.Aes128Gcm.aes128GcmEmittedDescriptors ++ Dsig.Emit.Aes128Gcm.aes128GcmPtEmittedDescriptors ++
-      Dsig.Emit.P256.p256EmittedDescriptors ++ Dsig.Emit.P256.Link.linkEmittedDescriptors ++
+      Dsig.Emit.P256.p256EmittedDescriptors ++
       Dsig.Emit.MlDsa.mlDsaEmittedDescriptors ++
       [("mldsa65_residue", Dsig.Emit.MlDsa.mlDsa65ResidueDescriptor)] do
     let (bytes, pin) ← descriptorArtifact name desc

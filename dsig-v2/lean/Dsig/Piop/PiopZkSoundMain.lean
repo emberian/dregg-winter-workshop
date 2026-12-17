@@ -3477,8 +3477,8 @@ theorem zk_bus_le_zkErr (hι : FpHom ι) (ha : Admissible d) (heva : EvalAdmissi
 
 /-- **Soundness of the hiding-mode PIOP verifier (`verifyZk`) against `Dsig.Ir.SatEval`.**
 For ANY validated descriptor (`validateDescriptor d = .ok ()`, `validateEvalChecks d = .ok ()`,
-without a second phase — including flagship descriptors with `evalChecks` such as `mldsa65_residue`,
-`p256_link_r3`, and `p256_ecdsa_a_linked`), any ring embedding `ι`, any inverse group size `K` with
+without a second phase — including descriptors with `evalChecks` such as `mldsa65_residue`),
+any ring embedding `ι`, any inverse group size `K` with
 `dzkOf (3 + max K 1) + 1 ≤ p61`, and any committed oracles `(Chat, Gc, Psi)`: if the `z = 0` slice
 of `Chat` does not satisfy `SatEval d pub Chat`, then for any prover `P` the runs of `verifyZk` on
 `numChallengesZk d` challenges from `S` that accept with every WHIR claim holding on `(Chat, Gc, Psi)`
@@ -4002,8 +4002,7 @@ private theorem satEval_with_phase2 (pub' C' : TableAssignment) :
   · rintro ⟨hs, hev⟩; exact ⟨(sat_with_phase2 d pub' C').mpr hs, hev⟩
 
 /-- **Soundness of a two-phase hiding-mode run against `SatEvalAt`.** For ANY validated descriptor
-with a second phase (`d.secondPhase = some sp`, `validateEvalChecks d = .ok ()` — including
-`p256_ecdsa_a_linked` and `p256_link_r3`), fixed first-phase committed columns `C1`, second-phase
+with a second phase (`d.secondPhase = some sp`, `validateEvalChecks d = .ok ()`), fixed first-phase committed columns `C1`, second-phase
 columns `C2 c`, masks `Gc c`, and inverse limbs `Psi c` depending arbitrarily on the challenge `c`:
 the runs of `verifyZk` on `1 + numChallengesZk d` challenges from `S` that accept with every claim
 holding on `(phaseMerge d C1 (C2 c), Gc c, Psi c)` number at most
