@@ -59,9 +59,12 @@ def ofW (ws : List (BitVec 64)) : BinExt320 :=
   BinExt320.ofWords (ws.getD 0 0#64).toNat (ws.getD 1 0#64).toNat (ws.getD 2 0#64).toNat (ws.getD 3 0#64).toNat
     (ws.getD 4 0#64).toNat
 
-/-- The equation an operation at word id `nw` and field id `ne` puts on `E`: `OpSat`'s, and for
-word subtraction and the field operations their outputs from their operands. -/
+/-- The equation an operation at word id `nw` and field id `ne` puts on `E`: `OpSat`'s, for a
+read switched off also its two zero words, and for word subtraction and the field operations their
+outputs from their operands. -/
 def OpSatX (E : Env) (nw ne : Nat) : SOp → Prop
+  | .consRead c p => OpSat E.heap E.sponge E.log E.w nw (.consRead c p) ∧
+      (c < nw → (E.w c).getLsbD 0 = false → E.w nw = 0#64 ∧ E.w (nw + 1) = 0#64)
   | .sub a b => a < nw → b < nw → E.w nw = E.w a - E.w b
   | .extLin c ts => (∀ t ∈ ts, t.1 < ne) → E.x ne = linVal E.x c ts
   | .extMul a b => a < ne → b < ne → E.x ne = E.x a * E.x b
@@ -166,7 +169,26 @@ theorem run_satX (heap : BitVec 64 → BitVec 64 × BitVec 64) (sponge : List (B
         · obtain ⟨h1, h3, h4⟩ := hcond hst hlog
           refine ⟨h1, h3, fun L w x hL hw _ => ?_⟩
           have := h4 L hL w hw
-          cases op <;> simp_all [simple, OpSatX]
+          by_cases hcr : ∃ c p, op = .consRead c p
+          · obtain ⟨c, p, rfl⟩ := hcr
+            refine ⟨this, fun hc hbit => ?_⟩
+            have hwc : w c = es.v c := by rw [hw c (by rw [hlen]; omega), hold c hc]
+            have hrun : es.runs (es.v c) = false := by
+              simp only [ESt.runs, ← hwc, hbit, Bool.and_false]
+            have he1 : (estepX (es, xs) (.consRead c p)).1 = es.pushAll [0#64, 0#64] := by
+              show readOp (es.runs (es.v c)) (es.v p) es = _
+              rw [hrun]; rfl
+            have hl2 : (estepX (es, xs) (.consRead c p)).1.vals.length = es.vals.length + 2 := hlen
+            refine ⟨?_, ?_⟩
+            · show w es.vals.length = 0#64
+              rw [hw _ (by omega), he1]
+              have := PanZk.Zkvm.TransparentRun.v_pushAll_new es [0#64, 0#64] 0
+              simpa using this
+            · show w (es.vals.length + 1) = 0#64
+              rw [hw _ (by omega), he1]
+              have := PanZk.Zkvm.TransparentRun.v_pushAll_new es [0#64, 0#64] 1
+              simpa using this
+          · cases op <;> simp_all [simple, OpSatX]
       · rcases simple_of_simpleX op hall.1 (by simpa using hs) with ⟨a, b, rfl⟩ | ⟨c, ts, rfl⟩ | ⟨a, b, rfl⟩ |
           ⟨ws, rfl⟩ | ⟨a, rfl⟩
         · refine ⟨es.push (es.v a - es.v b), xs, rfl, List.prefix_refl _, rfl, ?_, fun i hi => ?_,
@@ -381,7 +403,14 @@ theorem tri_consRead (c p : Nat) :
     Tri E P (SP.consRead c p) (fun r n e => P r.1 e ∧ r.2 = r.1 + 1 ∧ n = r.1 + 2 ∧
       (c < r.1 → p < r.1 → (E.w c).getLsbD 0 = true → E.w r.1 = (E.heap (E.w p)).1 ∧ E.w r.2 = (E.heap (E.w p)).2)) :=
   tri_bind E (tri_emit E (.consRead c p) rfl rfl P) fun a =>
-    tri_ret E (a, a + 1) fun _ _ ⟨h1, h2, h3⟩ => ⟨h1, rfl, h2, h3⟩
+    tri_ret E (a, a + 1) fun _ _ ⟨h1, h2, h3⟩ => ⟨h1, rfl, h2, h3.1⟩
+
+/-- **A read switched off** gives two zero words. -/
+theorem tri_consReadOff (c p : Nat) :
+    Tri E P (SP.consRead c p) (fun r n e => P r.1 e ∧ r.2 = r.1 + 1 ∧ n = r.1 + 2 ∧
+      (c < r.1 → (E.w c).getLsbD 0 = false → E.w r.1 = 0#64 ∧ E.w r.2 = 0#64)) :=
+  tri_bind E (tri_emit E (.consRead c p) rfl rfl P) fun a =>
+    tri_ret E (a, a + 1) fun _ _ ⟨h1, h2, h3⟩ => ⟨h1, rfl, h2, h3.2⟩
 
 theorem tri_trapIf (c : Nat) :
     Tri E P (SP.trapIf c) (fun _ n e => P n e ∧ (c < n → (E.w c).getLsbD 0 = false)) :=
@@ -1024,7 +1053,7 @@ theorem tri_calledNext (E : Env) (R : Nat → Nat → Prop) (hR : Mono R) (c k a
       exact ⟨f, rep, hmem, hst⟩⟩
 
 #assert_std_axioms runs_sat region_ind tri_calledNext run_satX tri_pure tri_ret tri_bind tri_conseq tri_frame tri_grows tri_assume tri_seq tri_ite
-  tri_emit tri_emitE tri_forIn tri_consRead tri_trapIf tri_addK tri_extLinC tri_extMul tri_extFromWords
+  tri_emit tri_emitE tri_forIn tri_consRead tri_consReadOff tri_trapIf tri_addK tri_extLinC tri_extMul tri_extFromWords
   tri_extToWords tri_readCells tri_arenaWordsAt tri_xorMap tri_orFold_lt tri_orFold tri_neqWords_lt tri_neqWords
   tri_orAll tri_constMap tri_called tri_calledK known_ids tri_runFieldHalf FieldCallsP.mono src_sat region_tri
   tri_muxMap srl1_ofNat tri_arenaWordsDyn
