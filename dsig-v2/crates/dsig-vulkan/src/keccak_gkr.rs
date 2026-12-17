@@ -32,8 +32,10 @@ use crate::{Buffer, Device, Error, Kernel, Step, binexts_as_bytes, copy_bytes_to
 const CONST_WORDS: usize = 1536 + STATE_BITS;
 /// `u32` words of the grid sums: 81 points, 47 coefficients, 10 words each.
 const GRID_WORDS: usize = GRID_POINTS * PRODUCT_BITS * 10;
-/// Largest number of group ranges the grid kernel splits a layer into (one workgroup each).
-const MAX_RANGES: usize = 80;
+/// Largest number of group ranges the grid kernel splits a layer into (one workgroup each): one
+/// per compute unit of the RX 6750 XT. Measured at 2^17 (AMDVLK, wave32): 40 ranges 8.65 ms a
+/// layer, 80 9.26, 120 9.86, 160 10.42.
+const MAX_RANGES: usize = 40;
 /// Fold challenges one job can take (the variables of a contraction past its first eight).
 const MAX_FOLDS: usize = 32;
 

@@ -172,7 +172,7 @@ const KERNELS: [(&[u8], usize, Option<u32>, bool, bool); 36] = [
     (include_bytes!("../shaders/keccak_trace.spv"), 3, None, false, false),
     (include_bytes!("../shaders/merkle_leaf.spv"), 2, None, false, false),
     (include_bytes!("../shaders/merkle_node.spv"), 1, None, false, false),
-    (include_bytes!("../shaders/keccak_gkr_grid.spv"), 4, None, false, false),
+    (include_bytes!("../shaders/keccak_gkr_grid.spv"), 4, Some(32), true, false),
     (include_bytes!("../shaders/ring_ntt.spv"), 4, None, false, false),
     (include_bytes!("../shaders/outerlab_decompose_ntt.spv"), 4, None, false, false),
     (include_bytes!("../shaders/outerlab_ajtai.spv"), 3, None, false, false),
