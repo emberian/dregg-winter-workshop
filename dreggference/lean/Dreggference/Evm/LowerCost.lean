@@ -129,7 +129,7 @@ def nodeCost (e : Expr) : Cost :=
     let ins ← holes.mapM fun h => do
       let v ← allocPrivVec 4
       pure (h, v.words.map WWord.lin)
-    compileE [] { ins := ins } e'
+    compileE {} { ins := ins } e'
   Cost.delta { nextWord := 4 * holes.length } (m.run SlabSt.empty).2
 
 /-- A node of the measured graph: its own cost, its kind and its operands' node indices. -/
@@ -376,7 +376,7 @@ def toySharedLowered : Cost :=
   let m : SlabM (List SlabLin × Memo) := do
     let x ← freshLimbs 4
     let y ← freshLimbs 4
-    compileE [] { ins := [(.arg (.lit 0) 4, x), (.arg (.lit 0) 36, y)] } toyShared
+    compileE {} { ins := [(.arg (.lit 0) 4, x), (.arg (.lit 0) 36, y)] } toyShared
   Cost.delta { nextWord := 8 } (m.run SlabSt.empty).2
 
 #guard (sharedCost [toyShared]).occurrences = 15

@@ -199,13 +199,15 @@ def pathKey (feats : List Feature) (code : ByteArray) (sh : Shape) : SlabCircuit
 /-! ## The statement -/
 
 /-- What a path template's published words claim about an environment: its atoms are the
-published atom words, its storage at entry holds the published words at the published keys, and
-each observation a guard defines is its definition's value. -/
+published atom words, its storage at entry holds the published words at the published keys, its
+call data holds each published call data record word at the record's published base plus offset,
+and each observation a guard defines is its definition's value. -/
 structure KeyHyp (P : PathSpec) (pubIo : List (BitVec 64)) (env : Env) : Prop where
   defs : DefsHold env P.defs
   atoms : ∀ j e, P.plan.base[j]? = some e → pubNat pubIo j = (e.eval env).toNat
   reads : ∀ j, j < P.nl →
     (env.store (Nat.toU256 (pubNat pubIo (P.nb + j)))).toNat = pubNat pubIo (P.nb + P.nl + j)
+  cds : CdsHold P pubIo env
 
 /-- **A path template's circuit, against Jaune's run, for every code and every shape.** If a
 witness satisfies `pathKey feats code sh` with public words `pubIo`, the key was built from a
@@ -220,8 +222,8 @@ did not return the environment's word). `p.path` ends as `p.ending` with `p.data
 Who discharges the hypotheses: `hsat` is the proof's verification; `hcode` and `hf` that the
 frame runs the code the receiver keyed and the block's fork has the extensions; `KeyHyp` is what
 the receiver checks of the published words against the call (the atoms: call data, context words,
-the words observing instructions and calls returned) and against the pre-state openings (the
-reads); its `defs` holds for the environment `Env.withDefs` builds (`defsHold_withDefs`). The
+the words observing instructions and calls returned; the call data records, against the frame's
+call data) and against the pre-state openings (the reads); its `defs` holds for the environment `Env.withDefs` builds (`defsHold_withDefs`). The
 state frame facts `hs`, `hm` and `hst` hold of every frame at entry (`enter_run`). -/
 theorem pathKey_sound {feats : List Feature} {code : ByteArray} {sh : Shape}
     {pubIo : List (BitVec 64)} {w : Nat → BitVec 64} (hsat : (pathKey feats code sh).Sat pubIo w) :
@@ -247,7 +249,7 @@ theorem pathKey_sound {feats : List Feature} {code : ByteArray} {sh : Shape}
     have hvals : pubIo = pub.words.map (·.val w) := hpub
     subst hvals
     obtain ⟨hrun, hconc⟩ := path_run_concl hw p.spec hcs pub.words pub.len_eq hP env hyp.defs
-      hyp.atoms hyp.reads
+      hyp.atoms hyp.reads hyp.cds
     refine ⟨fun j e hj => ?_, fun s hs hm hst => ?_⟩
     · rw [← linsVal_chunk w pub.words]
       exact hconc.outs e _ (mkIns_of_get hj)
@@ -293,7 +295,7 @@ theorem pathKey_records {feats : List Feature} {code : ByteArray} {sh : Shape}
     have hvals : pubIo = pub.words.map (·.val w) := hpub
     subst hvals
     obtain ⟨_, hconc⟩ := path_run_concl hw p.spec hcs pub.words pub.len_eq hP env hyp.defs
-      hyp.atoms hyp.reads
+      hyp.atoms hyp.reads hyp.cds
     refine ⟨fun j k hj => ?_, fun j k hj => ?_⟩
     · rw [← linsVal_chunk w pub.words]
       exact hconc.keys k _ _ (mkLoads_of_get (vs := p.spec.nb + p.spec.nl) hj)
