@@ -1,5 +1,6 @@
 import PanZk.Zkvm.TransparentDuplex
 import PanZk.Zkvm.SemVmTranscriptSound
+import PanZk.WitnessedCall.ValueCommit
 import Dsig.Tactics.StdAxioms
 
 /-! # The transparent child's opening: what its transcript chain reads
@@ -111,6 +112,61 @@ theorem txCalls_real (rounds : Nat) (dom : UInt8) (heap : BitVec 64 → BitVec 6
         exact R4 s h3 h4 q hq hq17
 
 #assert_std_axioms txCalls_real
+
+/-! ## A lane's permutation is a call of the word duplex
+
+`Dsig.Emit.Duplex.call ks sigma` is the transcript model's duplex call
+(`BinPcsVerify.Transcript` runs it on every block): xor the words, the pad byte
+and `0x80` into the rate, then `keccakP12`. A lane of the transcript chain
+permutes `padBlock st blk len` with `perm 12`. They are the same call on the
+lanes: `call_lanes`, from `SemVmTranscript.call_eq_xorWords` and
+`PanZk.WitnessedCall.Text.perm_lane` (Keccak-p[1600, 12] on words is
+`keccakP12`, through `SlabKeccak.keccakRound_bridge`). -/
+
+open PanZk.WitnessedCall.Text (lanesOf perm_lane)
+
+theorem padBlock_getD (st : List (BitVec 64)) (blk : Nat → BitVec 64) (len j : Nat) (hj : j < 25) :
+    (padBlock st blk len).getD j 0#64 = st.getD j 0#64 ^^^ ((if j < len then blk j else 0#64) ^^^
+      (if j = len then 0x30#64 else 0#64) ^^^ (if j = 16 then 0x8000000000000000#64 else 0#64)) := by
+  simp [padBlock, List.getD_eq_getElem?_getD, hj]
+
+/-- **One duplex call of the transcript model is one permutation step of the chain.** For a
+sponge state `ks` whose lanes are the words `st` and `len ≤ 16` message words `blk`, the lanes of
+`Dsig.Emit.Duplex.call ks sigma`, `sigma` the words as `UInt64`, are
+`perm 12 (padBlock st blk len)`. -/
+theorem call_lanes (ks : Dsig.Emit.KeccakState) (st : List (BitVec 64))
+    (hst : ∀ j < 25, lanesOf ks j = st.getD j 0#64) (blk : Nat → BitVec 64) (len : Nat) (hlen : len ≤ 16) :
+    ∀ i < 25, lanesOf (Dsig.Emit.Duplex.call ks ((List.range len).map fun k => UInt64.ofBitVec (blk k))) i =
+      (perm 12 (padBlock st blk len)).getD i 0#64 := by
+  intro i hi
+  have hl : ((List.range len).map fun k => UInt64.ofBitVec (blk k)).length = len := by simp
+  rw [call_eq_xorWords _ _ (by rw [hl]; exact hlen)]
+  have hperm : (perm 12 (padBlock st blk len)).getD i 0#64 =
+      keccakPRounds 12 12 (fun j => (padBlock st blk len).getD j 0#64) i := by
+    simp [perm, List.getD_eq_getElem?_getD, hi]
+  rw [hperm, perm_lane _ _ (fun j hj => ?_) i hi]
+  rw [padBlock_getD _ _ _ _ hj, ← hst j hj]
+  unfold lanesOf
+  rw [lane_xorWords _ _ _ hj, UInt64.toBitVec_xor]
+  congr 1
+  unfold callWord
+  simp only [hl]
+  by_cases h1 : j < len
+  · have h16 : j ≠ 16 := by omega
+    have hne : j ≠ len := by omega
+    simp [h1, h16, hne, show j < 17 by omega, List.getD_eq_getElem?_getD]
+  · by_cases h2 : j = 16
+    · subst h2
+      by_cases h3 : len = 16
+      · subst h3; simp
+      · simp [h1, h3, Ne.symm h3]
+    · by_cases h3 : j = len
+      · subst h3; simp [h2, show j < 17 by omega]
+      · by_cases h4 : j < 17
+        · simp [h1, h2, h3, h4]
+        · simp [h1, h2, h3, h4]
+
+#assert_std_axioms padBlock_getD call_lanes
 
 /-! ## The whole statement: the bound verifier accepts the proof the arena holds
 
