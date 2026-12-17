@@ -48,6 +48,8 @@
 
 use dsig_field::rng::XofRng;
 
+pub mod alpenglow;
+
 use crate::basefold::{BatchRate, CircleP256Profile};
 use crate::field::{PrimeField, Scalar};
 use crate::fields::FpBls381;
@@ -833,87 +835,6 @@ mod tests {
         ));
     }
 
-    /// The bytes of a base58 string, `len` of them, big-endian.
-    fn base58(s: &str, len: usize) -> Vec<u8> {
-        const ALPHABET: &[u8] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
-        let mut out = vec![0u8; len];
-        for c in s.bytes() {
-            let mut carry = ALPHABET.iter().position(|&a| a == c).unwrap() as u32;
-            for b in out.iter_mut().rev() {
-                carry += 58 * *b as u32;
-                *b = carry as u8;
-                carry >>= 8;
-            }
-            assert_eq!(carry, 0, "{s}: more than {len} bytes");
-        }
-        out
-    }
-
-    /// The first quoted string after `key` in `text`.
-    fn quoted_after<'a>(text: &'a str, key: &str) -> &'a str {
-        let body = &text[text.find(key).unwrap() + key.len()..];
-        let start = body.find('"').unwrap() + 1;
-        &body[start..start + body[start..].find('"').unwrap()]
-    }
-
-    /// The number after `key` in `text`.
-    fn number_after(text: &str, key: &str) -> u64 {
-        let body = text[text.find(key).unwrap() + key.len()..].trim_start_matches([':', ' ']);
-        body[..body.find(|c: char| !c.is_ascii_digit()).unwrap()].parse().unwrap()
-    }
-
-    /// A row of an epoch's stakes in a `SOLCAP01` sidecar.
-    struct StakeRow {
-        node: [u8; 32],
-        stake: u64,
-        key: [u8; 48],
-        key_ok: bool,
-    }
-
-    /// The carrier slot and the epoch-stakes rows of a `SOLCAP01` sidecar
-    /// (`consensus/solcap/src/blockctx.rs` `sidecar`).
-    fn solcap_rows(b: &[u8]) -> (u64, Vec<StakeRow>) {
-        assert_eq!(&b[..8], b"SOLCAP01");
-        let le = |o: usize, n: usize| (0..n).fold(0u64, |a, i| a | (b[o + i] as u64) << (8 * i));
-        let mut o = 8 + 8 + 32 + 1;
-        o += if b[o] == 1 { 2049 } else { 1 };
-        o += if b[o] == 1 { 9 } else { 1 };
-        assert_eq!(b[o], 1, "a footer");
-        o += 1 + 8;
-        for _ in 0..2 {
-            o += if b[o] == 1 { 13 + 2 * le(o + 9, 4) as usize } else { 1 };
-        }
-        let n = le(o, 4) as usize;
-        o += 4;
-        assert_eq!(b.len(), o + 121 * n);
-        let rows = (0..n)
-            .map(|i| {
-                let r = o + 121 * i;
-                StakeRow {
-                    node: b[r + 32..r + 64].try_into().unwrap(),
-                    stake: le(r + 64, 8),
-                    key: b[r + 72..r + 120].try_into().unwrap(),
-                    key_ok: b[r + 120] == 1,
-                }
-            })
-            .collect();
-        (le(8, 8), rows)
-    }
-
-    /// Agave's rank map of an epoch's stakes (`BLSPubkeyToRankMap::new`, Agave 4.5
-    /// `runtime/src/epoch_stakes.rs`): staked rows with a key that decompresses, none sharing a key
-    /// or node with another, by stake descending and then compressed key ascending.
-    fn rank_map(rows: &[StakeRow]) -> Vec<([u8; 48], u64)> {
-        let ok: Vec<&StakeRow> = rows.iter().filter(|r| r.stake > 0 && r.key_ok && r.key != [0; 48]).collect();
-        let mut t: Vec<([u8; 48], u64)> = ok
-            .iter()
-            .filter(|r| ok.iter().filter(|s| s.key == r.key).count() == 1 && ok.iter().filter(|s| s.node == r.node).count() == 1)
-            .map(|r| (r.key, r.stake))
-            .collect();
-        t.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
-        t
-    }
-
     /// Reset this process's peak resident set (Linux `clear_refs`) and read it back (`VmHWM`, kB).
     fn reset_peak() {
         let _ = std::fs::write("/proc/self/clear_refs", "5");
@@ -927,36 +848,21 @@ mod tests {
     }
 
     /// A fast certificate of a captured footer over the rank map `table`: the certified slot, the
-    /// bitmap's bits (one per rank; a rank past the bitmap's count did not sign), the signature and
-    /// the notarize payload it signs (`01 || LE64 slot || BlockId || LE16 shred version`), after
-    /// checking that the stake of the included keys reaches the fast threshold and that blst
-    /// accepts the aggregate.
+    /// bitmap's bits, the signature and the notarize payload it signs
+    /// ([`alpenglow::FastCertificate`]), after checking that the stake of the included keys
+    /// reaches the fast threshold and that blst accepts the aggregate.
     fn fast_certificate(footer: &str, table: &[([u8; 48], u64)]) -> (u64, Vec<bool>, [u8; 96], Vec<u8>) {
         use blst::min_pk::{AggregatePublicKey, PublicKey, Signature};
-        let n = table.len();
-        let cert_text = &footer[footer.find("\"final_cert\"").unwrap()..];
-        let slot = number_after(cert_text, "\"slot\"");
-        let version = u16::try_from(number_after(footer, "\"shred_version\"")).unwrap();
-        let block = base58(quoted_after(cert_text, "\"block_id\""), 32);
-        let notar = &cert_text[cert_text.find("\"notarize\"").unwrap() + "\"notarize\"".len()..];
-        assert!(notar.trim_start_matches([':', ' ']).starts_with("null"), "a fast certificate");
-        let bitmap = unhex(quoted_after(cert_text, "\"bitmap\""));
-        let sig: [u8; 96] = unhex(quoted_after(cert_text, "\"signature\"")).try_into().unwrap();
-        // Base2: `00 || LE16(count) || ceil(count / 8)` bytes, least significant bit first.
-        let count = usize::from(u16::from_le_bytes([bitmap[1], bitmap[2]]));
-        assert!(bitmap[0] == 0 && count <= n && bitmap.len() == 3 + count.div_ceil(8));
-        let bits: Vec<bool> = (0..n).map(|i| i < count && (bitmap[3 + i / 8] >> (i % 8)) & 1 == 1).collect();
-        let msg = [&[1u8][..], &slot.to_le_bytes(), &block, &version.to_le_bytes()].concat();
+        let c = alpenglow::FastCertificate::from_footer(footer, table.len()).expect("a fast certificate");
+        let msg = c.payload();
         assert_eq!(msg.len(), 43);
-        let signed: u128 = table.iter().zip(&bits).filter(|&(_, &b)| b).map(|(r, _)| u128::from(r.1)).sum();
-        let total: u128 = table.iter().map(|r| u128::from(r.1)).sum();
-        assert!(5 * signed >= 4 * total, "the fast threshold");
+        assert!(c.reaches_fast_threshold(table), "the fast threshold");
         let pks: Vec<PublicKey> =
-            table.iter().zip(&bits).filter(|&(_, &b)| b).map(|(r, _)| PublicKey::key_validate(&r.0).unwrap()).collect();
+            table.iter().zip(&c.bits).filter(|&(_, &b)| b).map(|(r, _)| PublicKey::key_validate(&r.0).unwrap()).collect();
         let agg = AggregatePublicKey::aggregate(&pks.iter().collect::<Vec<_>>(), false).unwrap().to_public_key();
-        let s = Signature::sig_validate(&sig, true).unwrap();
+        let s = Signature::sig_validate(&c.sig, true).unwrap();
         assert_eq!(s.verify(true, &msg, DST_POP, &[], &agg, false), blst::BLST_ERROR::BLST_SUCCESS);
-        (slot, bits, sig, msg)
+        (c.slot, c.bits, c.sig, msg)
     }
 
     /// Two mainnet Alpenglow certificates received on one epoch proof, as Lean
@@ -991,9 +897,9 @@ mod tests {
         let tables: Vec<Vec<([u8; 48], u64)>> = carriers
             .iter()
             .map(|&(carrier, _)| {
-                let (slot, rows) = solcap_rows(&capture(&format!("block-{carrier}.footer.solcap")));
+                let (slot, rows) = alpenglow::solcap_rows(&capture(&format!("block-{carrier}.footer.solcap"))).unwrap();
                 assert_eq!(slot, carrier);
-                rank_map(&rows)
+                alpenglow::rank_map(&rows)
             })
             .collect();
         let table = &tables[0];
