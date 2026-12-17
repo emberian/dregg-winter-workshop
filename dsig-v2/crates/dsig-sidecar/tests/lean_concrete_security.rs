@@ -3,7 +3,7 @@
 //! `lean/Dsig/Crypto/EcfftSchedules.lean` (the multi-round batch schedules), so the Rust parameters
 //! are the inputs of the Lean `[BCIKS20]` / `[CDHZ25]` soundness theorems.
 
-use dsig_sidecar::{CircleBaseFoldParams, CircleP256Profile, ecdsa::linked_log_deg};
+use dsig_sidecar::{CircleBaseFoldParams, CircleP256Profile};
 
 const LEAN_SRC: &str = include_str!("../../../lean/Dsig/Crypto/CircleP256.lean");
 const LEAN_ECFFT_SRC: &str = include_str!("../../../lean/Dsig/Crypto/EcfftSchedules.lean");
@@ -61,10 +61,7 @@ fn deployed_params_match_lean_guard_msgs_verbatim() {
         ),
         expected_line(
             "everyday80-linked",
-            CircleBaseFoldParams::for_profile(
-                CircleP256Profile::Everyday80,
-                linked_log_deg(CircleP256Profile::Everyday80),
-            ),
+            CircleBaseFoldParams::for_profile(CircleP256Profile::Everyday80, 12),
         ),
         expected_line(
             "standard128-standalone",
@@ -72,10 +69,7 @@ fn deployed_params_match_lean_guard_msgs_verbatim() {
         ),
         expected_line(
             "standard128-linked",
-            CircleBaseFoldParams::for_profile(
-                CircleP256Profile::Standard128,
-                linked_log_deg(CircleP256Profile::Standard128),
-            ),
+            CircleBaseFoldParams::for_profile(CircleP256Profile::Standard128, 13),
         ),
     ];
 

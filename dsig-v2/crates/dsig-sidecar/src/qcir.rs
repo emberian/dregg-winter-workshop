@@ -277,7 +277,7 @@ pub(crate) mod tests {
         let tmpl = c.compile().stacked(n);
         assert_eq!(tmpl.log_copies(), 2);
         let (z1, z2) = build_z_powers(tmpl.num_checks(), Fp25519::from_u64(7), Fp25519::from_u64(11));
-        let views = make_layer_views(&tmpl, &z1, &z2, None);
+        let views = make_layer_views(&tmpl, &z1, &z2);
         let mut input = vec![Fp25519::ZERO; 16];
         for i in 0..n {
             input[4 * i] = Fp25519::ONE;

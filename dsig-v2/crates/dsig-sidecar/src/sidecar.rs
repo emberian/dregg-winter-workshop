@@ -553,7 +553,7 @@ impl<B: PrimeField> Sidecar<B> {
         let z1 = B::sample_transcript(&mut t);
         let z2 = B::sample_transcript(&mut t);
         let (z1p, z2p) = build_z_powers(self.template.num_checks(), z1, z2);
-        let layers = make_layer_views(&self.template, &z1p, &z2p, None);
+        let layers = make_layer_views(&self.template, &z1p, &z2p);
         let vals = eval_all(&layers, v_in);
         if vals[0].iter().any(|v| !v.is_zero()) {
             return Err(SidecarError::Witness("the circuit does not hold on this witness"));
@@ -595,7 +595,7 @@ impl<B: PrimeField> Sidecar<B> {
         let z1 = B::sample_transcript(&mut t);
         let z2 = B::sample_transcript(&mut t);
         let (z1p, z2p) = build_z_powers(self.template.num_checks(), z1, z2);
-        let layers = make_layer_views(&self.template, &z1p, &z2p, None);
+        let layers = make_layer_views(&self.template, &z1p, &z2p);
         let lin = quad_gkr::verify_layers(&self.input_map(pub_bits, fin), &layers, self.gkr_mask_base, &proof.gkr, &mut t)?;
         basefold::verify(&self.params, &proof.commitment, &lin.form, lin.claim, &proof.basefold, &mut t)?;
         Ok(())

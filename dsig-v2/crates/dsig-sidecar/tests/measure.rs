@@ -23,7 +23,8 @@ use std::time::Instant;
 use dsig_sidecar::ecfft::{Found, ecfft_domain, try_lambda};
 use dsig_sidecar::field::{MontFp, MontParams};
 use dsig_sidecar::fields::{P25519, PBls381, PSecp256k1};
-use dsig_sidecar::{CircleEcdsaLinked, CircleP256Profile, prove_ecdsa_with_profile, verify_ecdsa_with_profile};
+use dsig_sidecar::CircleP256Profile;
+use dsig_sidecar::p256::{self, P256Linked};
 use dsig_field::keccak::keccak256;
 use dsig_field::rng::XofRng;
 
@@ -63,8 +64,8 @@ fn measure_circle_p256() {
 
     for profile in [CircleP256Profile::Everyday80, CircleP256Profile::Standard128] {
         let mut rng = XofRng::from_seed(seed);
-        let _ = prove_ecdsa_with_profile(&qx, &qy, &e, &r, &s, profile, &mut rng).unwrap();
-        let _ = CircleEcdsaLinked::prove_linked(&qx, &qy, &e, &r, &s, &masks, ext, profile, &mut rng).unwrap();
+        let _ = p256::prove(&qx, &qy, &e, &r, &s, profile, &mut rng).unwrap();
+        let _ = P256Linked::prove(&qx, &qy, &e, &r, &s, &masks, ext, profile, &mut rng).unwrap();
     }
 
     for profile in [CircleP256Profile::Everyday80, CircleP256Profile::Standard128] {
@@ -73,10 +74,10 @@ fn measure_circle_p256() {
         for it in 0..iters {
             let mut rng = XofRng::from_seed(seed);
             let t0 = Instant::now();
-            let proof = prove_ecdsa_with_profile(&qx, &qy, &e, &r, &s, profile, &mut rng).unwrap();
+            let proof = p256::prove(&qx, &qy, &e, &r, &s, profile, &mut rng).unwrap();
             pt.push(t0.elapsed().as_secs_f64() * 1e3);
             let t1 = Instant::now();
-            verify_ecdsa_with_profile(&qx, &qy, &e, profile, &proof).unwrap();
+            p256::verify(&qx, &qy, &e, profile, &proof).unwrap();
             vt.push(t1.elapsed().as_secs_f64() * 1e3);
             let bytes = proof.to_bytes();
             let d = short_digest(&bytes);
@@ -86,10 +87,10 @@ fn measure_circle_p256() {
             let mut rng = XofRng::from_seed(seed);
             let t0 = Instant::now();
             let (lproof, macs, ch) =
-                CircleEcdsaLinked::prove_linked(&qx, &qy, &e, &r, &s, &masks, ext, profile, &mut rng).unwrap();
+                P256Linked::prove(&qx, &qy, &e, &r, &s, &masks, ext, profile, &mut rng).unwrap();
             lpt.push(t0.elapsed().as_secs_f64() * 1e3);
             let t1 = Instant::now();
-            let ch_v = CircleEcdsaLinked::verify_linked(ext, &macs, profile, &lproof).unwrap();
+            let ch_v = P256Linked::verify(ext, &macs, profile, &lproof).unwrap();
             lvt.push(t1.elapsed().as_secs_f64() * 1e3);
             assert_eq!(ch_v, ch);
             let lbytes = lproof.to_bytes();

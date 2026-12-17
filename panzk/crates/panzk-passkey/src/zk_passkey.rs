@@ -1,9 +1,9 @@
 //! Zero-knowledge WebAuthn passkey proof system composing:
 //!
-//! 1. **Native `Circle-P256` half ([`CircleEcdsaLinked`]):** Native Circle-BaseFold + depth-9
-//!    Zero-Knowledge Quad-GKR + multiplicative `GF(2^128)` `MacLink` directly over `C(F_{p_256})`
-//!    (`v_2(p_256 + 1) = 96`, zero `Fp61` limb emulation, zero heuristic-FS `Ring71Tail`, `< 8 MB`
-//!    RSS).
+//! 1. **P-256 half ([`P256Linked`]):** the Lean-proved P-256 ECDSA circuit
+//!    (`Dsig.Sidecar.P256`, `p256Sidecar_sound`) in the prime-field sidecar's linked mode over
+//!    `F_{p_256}` on the circle domain: a zero-knowledge GKR and BaseFold opening, with the
+//!    multiplicative `GF(2^128)` `MacLink` tying its committed `Q_x | Q_y | e` to the binary half.
 //! 2. **Binary half ([`ZkSpinePasskeyProof`]):** `GF(2^64)` `ZkSlab` spine under
 //!    `ZKU1` (`UniformPlan J = 16` single coset `BinPcs` opening + folded bank
 //!    `WordClaim`, zero `b = 1` blinding rows) running [`XorAndCo`] (lowered Pancake glue, the
@@ -22,7 +22,8 @@ use std::collections::BTreeMap;
 
 use dsig_binfield::poly::eq_table;
 use dsig_binfield::{BinExt, BinTranscript, BinZkProfile};
-use dsig_sidecar::{CircleEcdsaLinked, CircleLinkedProof, CircleP256Profile};
+use dsig_sidecar::CircleP256Profile;
+use dsig_sidecar::p256::{P256Linked, P256LinkedProof};
 use dsig_field::rng::XofRng;
 use dsig_realcrypto::sha256::sha256;
 use dsig_slab::hidden::{
@@ -463,19 +464,19 @@ fn passkey_pool_statement_bytes(stmt: &Statement, pool: &PoolStatement) -> Vec<u
 }
 
 // ------------------------------------------------------------------------------------------------
-// Default Composed Proof: `run_hidden` + `Uniform` GF(2^64) Binary Spine + Native Circle-P256
+// Default Composed Proof: `run_hidden` + `Uniform` GF(2^64) Binary Spine + the P-256 sidecar
 // ------------------------------------------------------------------------------------------------
 
 /// Default zero-knowledge WebAuthn passkey proof composing the `GF(2^64)` `Uniform` binary spine
-/// (`run_hidden` + single coset `BinPcs` opening) with native `Circle-P256` ECDSA + 3-rep
-/// `GF(2^128)` `MacLink`.
+/// (`run_hidden` + single coset `BinPcs` opening) with the P-256 sidecar's linked ECDSA proof +
+/// 3-rep `GF(2^128)` `MacLink`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ZkSpinePasskeyProof {
     pub profile: PasskeyProfile,
     pub bin_rows: XorAndHiddenProof,
     pub bin_linear: PasskeyLinearProof,
     pub bin_opening: ZkUniformOpening,
-    pub p256: CircleLinkedProof,
+    pub p256: P256LinkedProof,
     pub macs: [u128; mac::REPS],
 }
 
@@ -564,7 +565,7 @@ impl ZkSpinePasskeyProof {
         if rest.len() != p256_len {
             return Err(err("invalid p256 length or trailing bytes"));
         }
-        let p256 = CircleLinkedProof::from_bytes(rest).ok_or_else(|| err("invalid CircleLinkedProof"))?;
+        let p256 = P256LinkedProof::from_bytes(rest).ok_or_else(|| err("invalid P256LinkedProof"))?;
         Ok(Self { profile, bin_rows, bin_linear, bin_opening, p256, macs })
     }
 }
@@ -807,7 +808,7 @@ impl ZkPasskeySystem {
                     )
                 },
                 || {
-                    CircleEcdsaLinked::commit_linked(
+                    P256Linked::commit(
                         &qx,
                         &qy,
                         &e,
@@ -846,7 +847,7 @@ impl ZkPasskeySystem {
                         Err(err) => Err(PasskeyError::Prove(format!("{err:?}"))),
                     }
                 },
-                || p256_p2.finish_linked(),
+                || p256_p2.finish(),
             );
             let Some((bin_rows, bin_linear, bin_opening)) = bin_fin? else {
                 continue;
@@ -873,7 +874,7 @@ impl ZkPasskeySystem {
         }
         // 1. Verify native Circle-P256 against the binary spine's Merkle root, recovering `link_challenge`.
         let bin_root = proof.bin_opening.commitment_root();
-        let link_challenge = CircleEcdsaLinked::verify_linked(
+        let link_challenge = P256Linked::verify(
             bin_root,
             &proof.macs,
             profile.circle_profile(),

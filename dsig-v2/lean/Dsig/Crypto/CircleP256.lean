@@ -2,7 +2,7 @@ import Dsig.ConcreteSecurity.Frac
 import Dsig.Emit.P256.Spec
 
 /-!
-# Native `Circle-P256`: Circle Group Law, Explicit Witness Extraction, and Concrete Soundness
+# Native `Circle-P256`: Circle Group Law and Concrete Soundness
 
 Formalization backing `crates/dsig-sidecar`:
 
@@ -15,11 +15,9 @@ Formalization backing `crates/dsig-sidecar`:
      order `2^96` (`g96^(2^95) = (-1, 0)` and `g96^(2^96) = (1, 0)`).
 2. **Multiplicative sign encoding `σ(b) = 1 - 2b`** for 3-rep `GF(2^128)` `MacLink`:
    * `σ(a ^^ b) = σ(a) * σ(b) mod p_256`, `∏ σ(b_i) = σ(XOR b_i)`, and injectivity of `σ`.
-3. **Explicit witness extraction for NIST P-256 ECDSA (`e*G + r*Q - s*R = O`):**
-   * Explicit extractors `extractR w`, `extractS w` defined directly from the committed bit witness
-     (never a bare existential), `circleP256_3msm_sound`, `circleP256_ecdsa_sound` concluding
-     `ecdsaP256Verify Q e (extractR w) (extractS w) = true`, and an inhabited honest-witness check
-     on the RFC 6979 A.2.5 known-answer vector.
+3. The P-256 ECDSA circuit itself is authored and proved in Lean, `Dsig.Sidecar.P256`
+   (`p256Sidecar_sound` about the emitted circuit the prover loads); its opening schedule is
+   `Dsig.Crypto.EcfftSchedules.p256Batch80` / `p256Batch128`.
 4. **Deployed `Everyday80` & `Standard128` `[BCIKS20]` / `[CDHZ25]` schedule soundness:**
    * Pinned Rust parameter structs (`everyday80Standalone`, `everyday80Linked`,
      `standard128Standalone`, `standard128Linked`) flow directly as theorem inputs into the
@@ -386,201 +384,6 @@ theorem mac_bit_of_sigma_prod (bs : List Bool) (m : Bool)
     (h : listProdP (bs.map sigmaP) = sigmaP m) : m = listXor bs := by
   rw [sigmaP_listProd] at h
   exact (sigmaP_injective h).symm
-
-/-! ## 3. Explicit Witness Extraction for Circle-P256 ECDSA (`e*G + r*Q - s*R = O`) -/
-
-/-- Little-endian bit vector to natural number (`bit 0` is LSB). -/
-def bitsToNat : List Bool → Nat
-  | [] => 0
-  | b :: bs => (if b then 1 else 0) + 2 * bitsToNat bs
-
-theorem bitsToNat_lt_pow (bs : List Bool) : bitsToNat bs < 2 ^ bs.length := by
-  induction bs with
-  | nil => simp [bitsToNat]
-  | cons b rest ih =>
-    cases b <;> simp [bitsToNat, Nat.pow_succ] <;> omega
-
-/-- 3-MSM Straus table selection for `(e_bit, r_bit, s_bit)`. -/
-def straus3Sel (g q gq nr gnr qnr gqnr : Point) (eb rb sb : Bool) : Point :=
-  match eb, rb, sb with
-  | false, false, false => none
-  | true,  false, false => g
-  | false, true,  false => q
-  | true,  true,  false => gq
-  | false, false, true  => nr
-  | true,  false, true  => gnr
-  | false, true,  true  => qnr
-  | true,  true,  true  => gqnr
-
-/-- 256-step MSB-first 3-MSM Straus ladder computing `e*G + r*Q + s*(-R)`. -/
-def straus3Msm (C : Curve) (K : Nat) (g q nr : Point) (eb rb sb : Nat → Bool) : Nat → Point :=
-  let gq := C.pointAdd g q
-  let gnr := C.pointAdd g nr
-  let qnr := C.pointAdd q nr
-  let gqnr := C.pointAdd gq nr
-  let rec go : Nat → Point
-    | 0 => none
-    | k + 1 =>
-      let acc := go k
-      C.pointAdd (C.pointAdd acc acc)
-        (straus3Sel g q gq nr gnr qnr gqnr (eb (K - 1 - k)) (rb (K - 1 - k)) (sb (K - 1 - k)))
-  go
-
-/-- Direct 3-MSM P-256 ECDSA predicate (`e*G + r*Q - s*R = O` with `R = (r, yR)` on curve). -/
-def ecdsa3MsmVerify (Q : Nat × Nat) (e r s yR : Nat) : Bool :=
-  p256.onCurve Q.1 Q.2 && p256.onCurve r yR &&
-  decide (1 ≤ r ∧ r < p256N ∧ 1 ≤ s ∧ s < p256N) &&
-  let g : Point := some (p256.gx, p256.gy)
-  let nr : Point := some (r, (p256P - yR % p256P) % p256P)
-  match straus3Msm p256 256 g (some Q) nr e.testBit r.testBit s.testBit 256 with
-  | none => true
-  | some _ => false
-
-/-- Committed bit-level witness extracted from `Circle-P256`'s `V_9` input layer. -/
-structure CircleEcdsaWitness where
-  qxBits : List Bool
-  qyBits : List Bool
-  eBits  : List Bool
-  rBits  : List Bool
-  sBits  : List Bool
-  yR     : Nat
-  rInv   : Nat
-  sInv   : Nat
-
-/-- Explicit witness extractors directly from committed `V_9` witness bits. -/
-def extractQx (w : CircleEcdsaWitness) : Nat := bitsToNat w.qxBits
-def extractQy (w : CircleEcdsaWitness) : Nat := bitsToNat w.qyBits
-def extractE  (w : CircleEcdsaWitness) : Nat := bitsToNat w.eBits
-def extractR  (w : CircleEcdsaWitness) : Nat := bitsToNat w.rBits
-def extractS  (w : CircleEcdsaWitness) : Nat := bitsToNat w.sBits
-
-/-- The exact algebraic constraints enforced by `dsig-sidecar/src/ecdsa.rs` on `V_9`. -/
-structure CircleEcdsaSat (Q : Nat × Nat) (e : Nat) (w : CircleEcdsaWitness) : Prop where
-  len_qx   : w.qxBits.length = 256
-  len_qy   : w.qyBits.length = 256
-  len_e    : w.eBits.length = 256
-  len_r    : w.rBits.length = 256
-  len_s    : w.sBits.length = 256
-  pub_qx   : extractQx w = Q.1
-  pub_qy   : extractQy w = Q.2
-  pub_e    : extractE w = e
-  r_lt_n   : extractR w < p256N
-  s_lt_n   : extractS w < p256N
-  r_inv_ok : mulP (extractR w) w.rInv = 1
-  s_inv_ok : mulP (extractS w) w.sInv = 1
-  q_on     : p256.onCurve Q.1 Q.2 = true
-  r_on     : p256.onCurve (extractR w) w.yR = true
-  msm_zero : straus3Msm p256 256 (some (p256.gx, p256.gy)) (some Q)
-               (some (extractR w, (p256P - w.yR % p256P) % p256P))
-               (extractE w).testBit (extractR w).testBit (extractS w).testBit 256 = none
-
-private theorem pos_of_mulP_eq_one {a inv : Nat} (h : mulP a inv = 1) : 1 ≤ a := by
-  cases a with
-  | zero => simp [mulP] at h
-  | succ k => omega
-
-/-- **Direct 3-MSM soundness with explicit witness extractors (`0` unproved hypotheses).** -/
-theorem circleP256_3msm_sound (Q : Nat × Nat) (e : Nat) (w : CircleEcdsaWitness)
-    (h : CircleEcdsaSat Q e w) :
-    ecdsa3MsmVerify Q e (extractR w) (extractS w) w.yR = true := by
-  have hr1 : 1 ≤ extractR w := pos_of_mulP_eq_one h.r_inv_ok
-  have hs1 : 1 ≤ extractS w := pos_of_mulP_eq_one h.s_inv_ok
-  have hmsm := h.msm_zero
-  rw [h.pub_e] at hmsm
-  unfold ecdsa3MsmVerify
-  rw [h.q_on, h.r_on]
-  dsimp only
-  rw [hmsm]
-  simp [hr1, h.r_lt_n, hs1, h.s_lt_n]
-
-/-- Named algebraic group-law hypothesis on `E(F_{p_256})` (prime order `p256N`, cofactor 1):
-if `Q, R = (r, yR) ∈ E(F_{p_256})`, `1 ≤ r, s < n`, and the 3-MSM `e*G + r*Q - s*R = O`, then
-multiplying by `w = s⁻¹ mod n` yields `(e*w mod n)*G + (r*w mod n)*Q = R = some (r, yR)`. -/
-def P256GroupLaw_OrderN : Prop :=
-  ∀ (Q : Nat × Nat) (e r s yR : Nat),
-    p256.onCurve Q.1 Q.2 = true →
-    p256.onCurve r yR = true →
-    1 ≤ r → r < p256N → 1 ≤ s → s < p256N →
-    straus3Msm p256 256 (some (p256.gx, p256.gy)) (some Q)
-      (some (r, (p256P - yR % p256P) % p256P)) e.testBit r.testBit s.testBit 256 = none →
-    let inv := invMod s p256N
-    let u1 := e * inv % p256N
-    let u2 := r * inv % p256N
-    let g : Point := some (p256.gx, p256.gy)
-    p256.shamir 256 g (some Q) (p256.pointAdd g (some Q)) u1.testBit u2.testBit 256 = some (r, yR)
-
-/-- **FIPS 186-5 ECDSA soundness with explicit witness extractors (`extractR w`, `extractS w`).** -/
-theorem circleP256_ecdsa_sound
-    (hGrp : P256GroupLaw_OrderN)
-    (Q : Nat × Nat) (e : Nat) (w : CircleEcdsaWitness)
-    (h : CircleEcdsaSat Q e w) :
-    ecdsaP256Verify Q e (extractR w) (extractS w) = true := by
-  have hr1 : 1 ≤ extractR w := pos_of_mulP_eq_one h.r_inv_ok
-  have hs1 : 1 ≤ extractS w := pos_of_mulP_eq_one h.s_inv_ok
-  have hmsm := h.msm_zero
-  rw [h.pub_e] at hmsm
-  have hshamir := hGrp Q e (extractR w) (extractS w) w.yR h.q_on h.r_on hr1 h.r_lt_n hs1 h.s_lt_n hmsm
-  dsimp only at hshamir
-  unfold ecdsaP256Verify Curve.ecdsaVerify
-  rw [h.q_on]
-  dsimp only
-  have hn : p256.n = p256N := rfl
-  rw [hn, hshamir]
-  have hmod : extractR w % p256N = extractR w := Nat.mod_eq_of_lt h.r_lt_n
-  simp [hr1, h.r_lt_n, hs1, h.s_lt_n, hmod]
-
-/-! ### Inhabited honest-witness check (RFC 6979 A.2.5) -/
-
-def natToBits (len n : Nat) : List Bool :=
-  (List.range len).map fun i => n.testBit i
-
-theorem natToBits_length (len n : Nat) : (natToBits len n).length = len := by
-  simp [natToBits]
-
-def rfc6979E : Nat := 0xaf2bdbe1aa9b6ec1e2ade1d694f41fc71a831d0268e9891562113d8a62add1bf
-def rfc6979R : Nat := 0xefd48b2aacb6a8fd1140dd9cd45e81d69d2c877b56aaf991c34d0ea84eaf3716
-def rfc6979S : Nat := 0xf7cb1c942d657c41d436c7a1b6e29f65f3e900dbb9aff4064dc4ab2f843acda8
-def rfc6979YR : Nat := 0x34a7e72c423213443152c82df94fe0f6851bf894fd91c64b19555346093ff492
-def rfc6979RInv : Nat := 0x7267c13e44a54a0e62816f3f443d5923751341f2d7f81e801814e4912c04c9c7
-def rfc6979SInv : Nat := 0xdb5345ed55d41b6824bbefea2a3f8434b3f5379caeaf11987f75a728c4312a19
-
-def rfc6979HonestWitness : CircleEcdsaWitness :=
-  { qxBits := natToBits 256 rfc6979Q.1
-    qyBits := natToBits 256 rfc6979Q.2
-    eBits  := natToBits 256 rfc6979E
-    rBits  := natToBits 256 rfc6979R
-    sBits  := natToBits 256 rfc6979S
-    yR     := rfc6979YR
-    rInv   := rfc6979RInv
-    sInv   := rfc6979SInv }
-
-theorem rfc6979_extractR : extractR rfc6979HonestWitness = rfc6979R := by decide +kernel
-theorem rfc6979_extractS : extractS rfc6979HonestWitness = rfc6979S := by decide +kernel
-
-theorem rfc6979_honest_sat : CircleEcdsaSat rfc6979Q rfc6979E rfc6979HonestWitness :=
-  { len_qx := natToBits_length 256 rfc6979Q.1
-    len_qy := natToBits_length 256 rfc6979Q.2
-    len_e  := natToBits_length 256 rfc6979E
-    len_r  := natToBits_length 256 rfc6979R
-    len_s  := natToBits_length 256 rfc6979S
-    pub_qx := by decide +kernel
-    pub_qy := by decide +kernel
-    pub_e  := by decide +kernel
-    r_lt_n := by decide +kernel
-    s_lt_n := by decide +kernel
-    r_inv_ok := by decide +kernel
-    s_inv_ok := by decide +kernel
-    q_on := by decide +kernel
-    r_on := by decide +kernel
-    msm_zero := by decide +kernel }
-
-theorem rfc6979_ecdsaP256Verify_extracted :
-    ecdsaP256Verify rfc6979Q rfc6979E (extractR rfc6979HonestWitness) (extractS rfc6979HonestWitness) = true := by
-  decide +kernel
-
-theorem rfc6979_3msmVerify_extracted :
-    ecdsa3MsmVerify rfc6979Q rfc6979E (extractR rfc6979HonestWitness) (extractS rfc6979HonestWitness) rfc6979HonestWitness.yR = true :=
-  circleP256_3msm_sound rfc6979Q rfc6979E rfc6979HonestWitness rfc6979_honest_sat
 
 /-! ## 4. Deployed `Everyday80` & `Standard128` `[BCIKS20]` / `[CDHZ25]` Concrete Soundness -/
 
