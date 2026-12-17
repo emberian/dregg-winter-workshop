@@ -384,8 +384,17 @@ def once (k : Nat) : Nat :=
 def red (k : Nat) : Nat :=
   if k < 64 then 2 ^ k else (once (k-60) ^^^ once (k-61)) ^^^ (once (k-63) ^^^ once (k-64))
 
-theorem rmul_basis : ∀ i j : Fin 64, rmul (2 ^ i.val) (2 ^ j.val) = red (i.val + j.val) := by
+/-- `reduce128` on each monomial `X^k`, `k < 127`: the kernel's only evaluation for `rmul_basis`. -/
+theorem reduce128_pow : ∀ k : Fin 127, Dsig.BinField.GF64.reduce128 (2 ^ k.val) = red k.val := by
   decide +kernel
+
+/-- Products of basis monomials, from `clmul a (2^j) = a <<< j`: the product of `X^i` and `X^j` is
+`reduce128 (2^(i+j))`, so the kernel checks 127 monomials instead of 4,096 products. -/
+theorem rmul_basis : ∀ i j : Fin 64, rmul (2 ^ i.val) (2 ^ j.val) = red (i.val + j.val) := by
+  intro i j
+  rw [Dsig.BinField.GF64.rmul, Dsig.BinField.GF64.clmul_two_pow _ j.isLt, Nat.shiftLeft_eq,
+    ← Nat.pow_add]
+  exact reduce128_pow ⟨i.val + j.val, by omega⟩
 
 theorem encode_once {k : Nat} (hk : k ≤ 66) : encode 64 (once k) = wireOnce k := by
   unfold once wireOnce
@@ -717,9 +726,72 @@ theorem product_rep (x y : F) : productNat (rep x) (rep y) = rep (mul x y) := by
 
 /-! ## The words `P3Wide.readPacked` writes -/
 
-set_option maxRecDepth 10000 in
-theorem columns_eq : ∀ i : Fin 64, P3Wide.columns[i.val]! = J (wirePow i.val) := by
+theorem spread_wire : P3Wide.spread 0xad3bdf55 = wire.1 ∧ P3Wide.spread 0x3bfecd82 = wire.2 := by
   decide +kernel
+
+theorem coeff_eq : P3Wide.coeff = B ^ 25 := by decide
+
+/-- A packed word and a packed word moved up one bit share no set bit, so `OR` is `XOR`. -/
+theorem or_shift_one {x y : Nat} (hx : Sparse x) (hy : Sparse y) : x ||| (y <<< 1) = x ^^^ (y <<< 1) := by
+  apply Nat.eq_of_testBit_eq
+  intro j
+  rw [Nat.testBit_or, Nat.testBit_xor]
+  cases hxj : x.testBit j <;> cases hyj : (y <<< 1).testBit j
+  · rfl
+  · rfl
+  · rfl
+  · exfalso
+    rw [Nat.testBit_shiftLeft] at hyj
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at hyj
+    have a := hx j hxj
+    have b := hy (j - 1) hyj.2
+    omega
+
+/-- **`P3Wide.nextPower` multiplies by the wire generator** on the word of a tower coefficient. -/
+theorem nextPower_J {u : Tower} (hu : Valid u) : P3Wide.nextPower (J u) = J (towerMul u wire) := by
+  obtain ⟨w1, w2⟩ := spread_wire
+  have ha : J u &&& P3Wide.mask = u.1 := by
+    have := plane_eq hu valid_zero valid_zero 0 (by decide)
+    rw [Nat.shiftRight_zero] at this
+    rw [mask_eq, Nat.and_comm]; simpa [J] using this
+  have hb : (J u >>> 1) &&& P3Wide.mask = u.2 := by
+    have := plane_eq hu valid_zero valid_zero 1 (by decide)
+    rw [mask_eq, Nat.and_comm]; simpa [J] using this
+  have f (k j : Nat) : (k * j % P3Wide.modulus) &&& P3Wide.mask = mul32 k j := by
+    rw [modulus_eq, mask_eq]; rfl
+  have hw : Valid wire := ⟨packed_spread _, packed_spread _⟩
+  have comm : mul32 (B ^ 25) (mul32 u.2 wire.2) = mul32 (mul32 u.2 wire.2) (B ^ 25) := by
+    unfold mul32; rw [Nat.mul_comm]
+  simp only [P3Wide.nextPower, ha, hb, f, w1, w2, coeff_eq, comm]
+  rw [or_shift_one (Packed.sparse ((hu.1.mul hw.1).xor ((hu.2.mul hw.2).mul packed_coeff)))
+    (Packed.sparse ((hu.1.mul hw.1).xor ((hu.1.xor hu.2).mul (hw.1.xor hw.2))))]
+  simp only [J, wordT, towerMul, Nat.zero_shiftLeft, Nat.xor_zero]
+
+/-- The array `P3Wide.columns` after `n` of its steps: `J (wirePow k)` at every index `k ≤ n`. -/
+theorem columns_steps : ∀ n : Nat,
+    let xs := (List.range n).foldl (fun xs _ => xs.push (P3Wide.nextPower xs.back!)) #[1]
+    xs.size = n + 1 ∧ xs.back! = J (wirePow n) ∧ ∀ k, k < n + 1 → xs[k]! = J (wirePow k)
+  | 0 => by
+    refine ⟨rfl, by decide, fun k hk => ?_⟩
+    rw [show k = 0 by omega]; decide
+  | n + 1 => by
+    obtain ⟨hs, hb, hk⟩ := columns_steps n
+    simp only [List.range_succ, List.foldl_append, List.foldl_cons, List.foldl_nil] at hs hb hk ⊢
+    generalize (List.range n).foldl (fun xs _ => xs.push (P3Wide.nextPower xs.back!)) #[1] = xs at hs hb hk ⊢
+    have hnext : P3Wide.nextPower xs.back! = J (wirePow (n + 1)) := by
+      rw [hb, nextPower_J (wire_valid n)]; rfl
+    refine ⟨by rw [Array.size_push, hs], by rw [Array.back!_push, hnext], fun k hk' => ?_⟩
+    rw [getElem!_pos (xs.push _) k (by rw [Array.size_push, hs]; omega)]
+    by_cases e : k < n + 1
+    · rw [Array.getElem_push_lt (by omega), ← getElem!_pos xs k (by omega), hk k e]
+    · have : k = xs.size := by omega
+      subst this
+      rw [Array.getElem_push_eq, hnext, hs]
+
+/-- The words `P3Wide.readPacked`'s tables are built from: `columns[i]` is `X^i` in the tower, as a
+word. `nextPower_J` gives each step, so nothing is evaluated. -/
+theorem columns_eq : ∀ i : Fin 64, P3Wide.columns[i.val]! = J (wirePow i.val) :=
+  fun i => (columns_steps 63).2.2 i.val i.isLt
 
 theorem pack64_prefix (x : Nat) : ∀ n, n ≤ 64 →
     (List.range n).foldl (fun a i => if x.testBit i then a ^^^ P3Wide.columns[i]! else a) 0 =
