@@ -488,3 +488,40 @@ fn sub_slots_place_every_slot_bit_once() {
     }
     assert_eq!(products().sub_slots(), (products().slot_vars(), None));
 }
+
+/// A run opened without the claim batch ([`SlabProver::open_direct`]).
+fn run_direct(co: &ArxCo<'_>, layout: &Layout, words: &[u64]) -> Result<(), String> {
+    let mut rng = XofRng::from_seed([5; 32]);
+    let mut tp = BinTranscript::new(b"arx-direct");
+    let mut sp = SlabProver::commit(layout.clone(), words.to_vec(), BinTarget::Classical128, b"s", &mut tp).unwrap();
+    let proof = sp.run(co, &mut rng, &mut tp).map_err(|e| format!("{e:?}"))?;
+    let opening = sp.open_direct(&mut tp).map_err(|e| format!("{e:?}"))?;
+    assert!(opening.batch.is_none());
+    let mut tv = BinTranscript::new(b"arx-direct");
+    let mut sv = SlabVerifier::new(layout.clone(), &opening.commitment, BinTarget::Classical128, b"s", &mut tv).unwrap();
+    sv.run(co, &proof, &mut tv).map_err(|e| format!("{e:?}"))?;
+    // The batched check does not accept a direct opening of two claims or more.
+    let mut tb = BinTranscript::new(b"arx-direct");
+    let mut sb = SlabVerifier::new(layout.clone(), &opening.commitment, BinTarget::Classical128, b"s", &mut tb).unwrap();
+    sb.run(co, &proof, &mut tb).map_err(|e| format!("{e:?}"))?;
+    assert!(sb.finish(&opening, &mut tb).is_err());
+    sv.finish_direct(&opening, &mut tv).map_err(|e| format!("{e:?}"))
+}
+
+/// The opening without the claim batch accepts honest batches (one part and several, split and
+/// unsplit slots) and not a batch with a changed committed bit.
+#[test]
+fn the_direct_opening_proves_the_batch() {
+    for (width, n) in [(32, 8), (64, 4), (32, 12), (64, 5)] {
+        let p = mini(width);
+        let (layout, co, words) = setup(&p, n);
+        run_direct(&co, &layout, &words).unwrap_or_else(|e| panic!("w {width} n {n}: {e}"));
+        let at = co.word_position(&layout, n - 1, co.output_word(1), 2);
+        let mut changed = words.clone();
+        changed[at / 64] ^= 1 << (at % 64);
+        assert!(run_direct(&co, &layout, &changed).is_err(), "w {width} n {n}");
+    }
+    let (p, layout, words) = sha_batch(SHA256, 8, 3);
+    let co = ArxCo::in_layout(&p, &layout, "arx", 8).unwrap();
+    run_direct(&co, &layout, &words).unwrap();
+}

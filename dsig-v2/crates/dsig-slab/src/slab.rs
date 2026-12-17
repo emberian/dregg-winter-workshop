@@ -393,6 +393,26 @@ impl SlabProver {
         self.defer(t)?.open(t)
     }
 
+    /// Open the collected claims without the claim batch: the `BinPcs` opening takes them as they
+    /// are (its ring-switching step batches up to [`pcs::MAX_CLAIMS`] claims by powers of one
+    /// challenge), so the table is summed over once, by the opening, and not a second time by the
+    /// batch. For a proof whose table is one coprocessor's (a batch of hashes proved alone): the
+    /// proof carries 64 field elements more per claim, and the verifier evaluates the opening's
+    /// weight at each claim's point. Not for a tiled layout, whose claims are linear claims on
+    /// the committed table ([`BinPcsError::Claims`]). Checked by [`SlabVerifier::finish_direct`].
+    pub fn open_direct(self, t: &mut BinTranscript) -> Result<SlabOpening, BinPcsError> {
+        if self.layout.is_tiled() || self.claims.is_empty() || self.claims.len() > pcs::MAX_CLAIMS {
+            return Err(BinPcsError::Claims);
+        }
+        t.align();
+        let start = Span::now();
+        let pcs = pcs::open_bound(&self.bound, &self.state, &self.claims, t)?;
+        if trace_enabled() {
+            trace("open", start, format_args!("{} claims, no claim batch", self.claims.len()));
+        }
+        Ok(SlabOpening { commitment: self.state.commitment().clone(), batch: None, pcs })
+    }
+
     /// Batch the collected claims and hand the table over unopened: the claim batch, the claims
     /// an opening must prove and the committed table. `t` is left aligned, where [`Self::open`]
     /// starts its opening. Nothing a coprocessor accepted is established until an opening of
@@ -557,6 +577,19 @@ impl SlabVerifier {
     pub fn finish(self, opening: &SlabOpening, t: &mut BinTranscript) -> Result<(), OpeningError> {
         let claims = self.opening_claims(opening, t)?;
         Ok(pcs::verify_bound(&self.bound, &self.commitment, &claims, &opening.pcs, t)?)
+    }
+
+    /// Check an opening made by [`SlabProver::open_direct`]: the one `BinPcs` opening of every
+    /// collected claim, with no claim batch.
+    pub fn finish_direct(self, opening: &SlabOpening, t: &mut BinTranscript) -> Result<(), OpeningError> {
+        if opening.commitment != self.commitment {
+            return Err(OpeningError::Commitment);
+        }
+        if self.layout.is_tiled() || opening.batch.is_some() || self.claims.is_empty() || self.claims.len() > pcs::MAX_CLAIMS {
+            return Err(OpeningError::Batch(ClaimBatchError::Shape));
+        }
+        t.align();
+        Ok(pcs::verify_bound(&self.bound, &self.commitment, &self.claims, &opening.pcs, t)?)
     }
 
     /// Collect prover-side tiling-weight advice for `opening`'s claim batch (empty when the opening
