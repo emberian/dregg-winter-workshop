@@ -396,9 +396,13 @@ theorem Sat.circuit (h : Sat pub table) : glue.Sat pub (table ∘ address) := by
 /-- **A table that satisfies every S03 gate for a statement carries a valid
 depth-16 JoinSplit for it, whose two input openings are words of that table.**
 The statement words are the eleven public values in order. Glue word `i` is
-table word `address i`, and the inputs start at glue words 48 and 400. The
-proof uses the glue soundness theorem of the JoinSplit circuit and the
-six-round checks that the `rounds` gates give for each port. -/
+table word `address i`, and the inputs start at glue words 48 and 400. Each
+input of `V` is a `ValidEvmJsInput`: a real one opens a leaf below `4 ^ depth`
+of the pool root, and a dummy one has value zero and an index word with bit
+63 set (`hdummyZero`, `hdummyIdx`), so the nullifier it publishes is that of
+no tree slot. The proof uses the glue soundness theorem of the JoinSplit
+circuit and the six-round checks that the `rounds` gates give for each
+port. -/
 theorem valid
     (poolScope poolRoot nf0 nf1 cmOut0 cmOut1 cmOut2 pubAsset pubOut recipient memoHash :
       List (BitVec 64))
