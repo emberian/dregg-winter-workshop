@@ -1,5 +1,6 @@
 import PanZk.Zkvm.TransparentVm
 import PanZk.Zkvm.TransparentReplay
+import PanZk.Zkvm.TransparentLinks
 
 /-! # Emitting the transparent child verifier's run regions
 
@@ -67,7 +68,8 @@ def parseCursor (r : List String) : Option RunStart := do
 abbrev Family := List Nat → Option (VM Unit)
 
 /-- The families a book can be emitted with. -/
-def families : List (String × Family) := []
+def families : List (String × Family) :=
+  [("pointer_link", TransparentLinks.family)]
 
 /-- The header's program: every word is the receiver's. -/
 def headerProg (words : List Nat) : VM Unit :=
