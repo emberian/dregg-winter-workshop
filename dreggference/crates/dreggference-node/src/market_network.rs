@@ -300,6 +300,13 @@ impl MarketClock {
         Ok(self.raise(slot))
     }
 
+    /// Record that this process read the cluster's own state at bank `slot` (an account read,
+    /// a confirmed transaction): later readings are no earlier, even when the clock's last
+    /// slot read is older than that bank.
+    pub fn witness(&self, slot: u64) -> u64 {
+        self.raise(slot)
+    }
+
     /// Tell a manual clock that the network has reached `slot`. A chain clock
     /// is never told: it accepts `slot` only when the cluster has reached it.
     pub fn tell(&self, slot: u64) -> Result<u64, String> {
