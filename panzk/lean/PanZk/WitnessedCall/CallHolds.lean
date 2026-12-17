@@ -357,35 +357,56 @@ inductive RespShape where
   that has `message.model` and the `stop_reason` of the first that has `delta.stop_reason` shown as
   `vm` and `vs`, the concatenated `delta.text` committed to `c` (`shape_model`). -/
   | modelApi (vm vs : JVal) (c : Bytes)
-  /-- A response whose body is one JSON document, as a tool answers, nothing of it revealed
-  (`shape_json`). -/
-  | json
+  /-- A response whose body is one JSON document, as a tool answers, with the reveals the template
+  declares: each `.shown path v` or `.committed path c` (`shape_json`, `shape_json_cl`). -/
+  | json (revs : List Reveal)
 
 /-- The form the shape reads the body in. -/
 def RespShape.form : RespShape → ResponseForm
   | .modelApi .. => .eventStream
-  | .json => .json
+  | .json _ => .json
 
 /-- The reveals the shape checks, in the relation's terms. -/
 def RespShape.reveals : RespShape → List Reveal
   | .modelApi vm vs c => [.shownFirst [] pathModel vm, .shownFirst [] pathStop vs, .committedText [] pathText c]
-  | .json => []
+  | .json revs => revs
+
+/-- What the verifier checks of a reveal of a JSON document: a shown or committed value at a path
+whose keys are bytes and whose indices fit a word; a shown value with RFC 8259 numbers and a byte
+serialization, a commitment of 32 bytes. -/
+def JsonRevealOk : Reveal → Prop
+  | .shown p v => Resp.PathOk p ∧ v.NumsOk ∧ ByteRange (ser v)
+  | .committed p c => Resp.PathOk p ∧ c.length = 32 ∧ ByteRange c
+  | _ => False
 
 /-- What the verifier checks of the shape's revealed values: RFC 8259 numbers, byte
 serializations, a 32-byte commitment. -/
 def RespShape.Ok : RespShape → Prop
   | .modelApi vm vs c => vm.NumsOk ∧ vs.NumsOk ∧ ByteRange (ser vm) ∧ ByteRange (ser vs) ∧ c.length = 32 ∧
       ByteRange c
-  | .json => True
+  | .json revs => ∀ r ∈ revs, JsonRevealOk r
+
+/-- A reveal's part of a JSON document's chain, as the verifier recomputes it: the path's digest
+and the value's commitment (a shown value's under the zero salt). -/
+def jsonRevDigest : Reveal → List W
+  | .shown p v => Hr (Resp.pathDigest Hr zeroSalt p ++ leWords4 (valueCommitBytes zeroSalt (ser v)))
+  | .committed p c => Hr (Resp.pathDigest Hr zeroSalt p ++ leWords4 c)
+  | _ => zero4
+
+/-- The chain of a JSON document's reveals (`Resp.revChain` of what the book reveals). -/
+def jsonRevChain : List Reveal → List W
+  | [] => zero4
+  | r :: rest => Hr (jsonRevDigest r ++ jsonRevChain rest)
 
 /-- **The shape's part of the settled root**: for a model API the hash of the shown values'
 commitments under the zero salt and the answer's commitment, `H(H(vModel ‖ vStop) ‖ c)`; for a
-JSON document `H(0⁴ ‖ H([1, 0, 0, 0] ‖ 0⁴))` (`jsonShapeWords`). -/
+JSON document `H(0⁴ ‖ H([1, 0, 0, 0] ‖ R))`, `R` the chain of its reveals (`jsonRootOf`; with
+nothing revealed `jsonShapeWords`, `H(0⁴ ‖ H([1, 0, 0, 0] ‖ 0⁴))`). -/
 def RespShape.root : RespShape → List W
   | .modelApi vm vs c =>
     Hr (Hr (leWords4 (valueCommitBytes zeroSalt (ser vm)) ++ leWords4 (valueCommitBytes zeroSalt (ser vs))) ++
       leWords4 c)
-  | .json => jsonShapeWords
+  | .json revs => jsonRootOf (jsonRevChain revs)
 
 /-- **The settled root of a witnessed call**, as a verifier recomputes it from the statement's
 `sats_commit` and `cats_commit`, the response and request records, the layout blocks of the call
@@ -468,9 +489,137 @@ theorem digestAt_length (mem : Heap) (p : BitVec 64) : (digestAt mem p).length =
 
 theorem shape_root_length : ∀ shape : RespShape, shape.root.length = 4
   | .modelApi .. => Hr_length _
-  | .json => Hr_length _
+  | .json _ => Hr_length _
 
-/-! ## 7. The theorem -/
+/-! ## 7. The reveals of a JSON document -/
+
+theorem pathDigest_length (z : Bytes) : ∀ p : List PathSeg, (Resp.pathDigest Hr z p).length = 4
+  | [] => rfl
+  | _ :: _ => Hr_length _
+
+theorem segWords_length (z : Bytes) : ∀ s : PathSeg, (Resp.segWords z s).length = 8
+  | .key _ => by simp [Resp.segWords, leWords4_length]
+  | .idx _ => rfl
+
+/-- One step's words under a salt `z` and under the zero salt pin the step, unless TurboSHAKE256
+collides. -/
+theorem segWords_pins (hvc : ¬ VcCollision) (z : Bytes) (hzl : z.length = 32) (hzb : ByteRange z)
+    (s s' : PathSeg) (hs : Resp.PathOk [s]) (hs' : Resp.PathOk [s'])
+    (h : Resp.segWords z s = Resp.segWords zeroSalt s') : s = s' := by
+  cases s with
+  | key k =>
+    cases s' with
+    | key k' =>
+      have h4 : leWords4 (valueCommitBytes z (esc k)) = leWords4 (valueCommitBytes zeroSalt (esc k')) :=
+        List.append_cancel_left h
+      obtain ⟨_, he⟩ := shown_pins hvc z _ _ hzl hzb hs.1 hs'.1 h4
+      rw [esc_injective he]
+    | idx i =>
+      have e := congrArg List.head? h
+      exact absurd e (by show (some 1#64 : Option (BitVec 64)) ≠ some 2#64; decide)
+  | idx i =>
+    cases s' with
+    | key k' =>
+      have e := congrArg List.head? h
+      exact absurd e (by show (some 2#64 : Option (BitVec 64)) ≠ some 1#64; decide)
+    | idx i' =>
+      have e : BitVec.ofNat 64 i = BitVec.ofNat 64 i' := by
+        have e1 := congrArg (fun l => l[1]?) h
+        exact Option.some.inj e1
+      have e2 := congrArg BitVec.toNat e
+      rw [BitVec.toNat_ofNat, BitVec.toNat_ofNat, Nat.mod_eq_of_lt hs.1, Nat.mod_eq_of_lt hs'.1] at e2
+      rw [e2]
+
+/-- **A path's digest pins the path**, unless the sponge breaks or TurboSHAKE256 collides. -/
+theorem pathDigest_pins (hno : ¬ SpongeBreak) (hvc : ¬ VcCollision) (z : Bytes) (hzl : z.length = 32)
+    (hzb : ByteRange z) :
+    ∀ (p p' : List PathSeg), Resp.PathOk p → Resp.PathOk p' →
+      Resp.pathDigest Hr z p = Resp.pathDigest Hr zeroSalt p' → p = p'
+  | [], [], _, _, _ => rfl
+  | [], _ :: _, _, _, h => absurd h.symm (hr_nz hno (by simp [Hr_length, pathDigest_length]))
+  | _ :: _, [], _, _, h => absurd h (hr_nz hno (by simp [Hr_length, pathDigest_length]))
+  | s :: r, s' :: r', hp, hp', h => by
+    simp only [Resp.pathDigest] at h
+    obtain ⟨h1, h2⟩ := hr_pair hno (Hr_length _) (pathDigest_length _ _) (Hr_length _) (pathDigest_length _ _) h
+    have hseg := hr_inj hno (segWords_length _ _) (segWords_length _ _) h1
+    have hok : ∀ (s : PathSeg) (r : List PathSeg), Resp.PathOk (s :: r) → Resp.PathOk [s] ∧ Resp.PathOk r := by
+      intro s r h
+      cases s with
+      | key k => exact ⟨⟨h.1, trivial⟩, h.2⟩
+      | idx i => exact ⟨⟨h.1, trivial⟩, h.2⟩
+    obtain ⟨hs, hr⟩ := hok s r hp
+    obtain ⟨hs', hr'⟩ := hok s' r' hp'
+    rw [segWords_pins hvc z hzl hzb s s' hs hs' hseg, pathDigest_pins hno hvc z hzl hzb r r' hr hr' h2]
+
+theorem jsonRevDigest_length : ∀ r : Reveal, (jsonRevDigest r).length = 4
+  | .shown _ _ => Hr_length _
+  | .committed _ _ => Hr_length _
+  | .shownFirst _ _ _ => rfl
+  | .committedText _ _ _ => rfl
+
+theorem revChain_length (z : Bytes) : ∀ items : List (List PathSeg × JVal × Bytes),
+    (Resp.revChain Hr z items).length = 4
+  | [] => rfl
+  | _ :: _ => Hr_length _
+
+theorem jsonRevChain_length : ∀ revs : List Reveal, (jsonRevChain revs).length = 4
+  | [] => rfl
+  | _ :: _ => Hr_length _
+
+/-- A salt for each reveal that has one, as a function of the reveal's position. -/
+theorem salts_of {revs : List Reveal} (doc : JVal)
+    (h : ∀ k (hk : k < revs.length), ∃ salt, RevealHolds realPrimitives doc salt (revs.get ⟨k, hk⟩)) :
+    ∃ salts : Nat → Bytes, ∀ k (hk : k < revs.length), RevealHolds realPrimitives doc (salts k) (revs.get ⟨k, hk⟩) :=
+  ⟨fun k => if hk : k < revs.length then Classical.choose (h k hk) else [], fun k hk => by
+    simp only [hk, ↓reduceDIte]
+    exact Classical.choose_spec (h k hk)⟩
+
+/-- **The chain of a JSON document's reveals pins them**: when the book's chain of the items it
+revealed of the document `doc` equals the verifier's chain of the public reveals, each public
+reveal holds of `doc` with the salt of the item at its position, unless the sponge breaks or
+TurboSHAKE256 collides. -/
+theorem jsonReveals_hold (hno : ¬ SpongeBreak) (hvc : ¬ VcCollision) (doc : JVal) (hdoc : doc.NumsOk)
+    (z : Bytes) (hzl : z.length = 32) (hzb : ByteRange z) :
+    ∀ (revs : List Reveal) (items : List (List PathSeg × JVal × Bytes)), (∀ r ∈ revs, JsonRevealOk r) →
+      (∀ it ∈ items, Resp.ItemOk doc it) → Resp.revChain Hr z items = jsonRevChain revs →
+      ∀ k (hk : k < revs.length), ∃ salt, RevealHolds realPrimitives doc salt (revs.get ⟨k, hk⟩)
+  | [], _, _, _, _, k, hk => absurd hk (Nat.not_lt_zero _)
+  | _ :: _, [], _, _, h, _, _ => absurd h (hr_nz hno (by simp [jsonRevDigest_length, jsonRevChain_length])).symm
+  | r :: revs, (p, w, salt) :: items, hrevs, hitems, h, k, hk => by
+    simp only [Resp.revChain, jsonRevChain] at h
+    obtain ⟨h1, h2⟩ := hr_pair hno (Hr_length _) (revChain_length _ _) (jsonRevDigest_length _)
+      (jsonRevChain_length _) h
+    match k, hk with
+    | k + 1, hk =>
+      exact jsonReveals_hold hno hvc doc hdoc z hzl hzb revs items (fun r' hr' => hrevs r' (by simp [hr']))
+        (fun it hit => hitems it (by simp [hit])) h2 k (by simpa using hk)
+    | 0, _ =>
+      obtain ⟨hat, hsl, hsb, hwb, hpok⟩ := hitems (p, w, salt) (by simp)
+      have hw : w.NumsOk := Resp.at_numsOk p doc w hdoc hat
+      have hr := hrevs r (by simp)
+      show ∃ salt, RevealHolds realPrimitives doc salt r
+      cases r with
+      | shown p' v =>
+        obtain ⟨hpok', hv, hvb⟩ := hr
+        obtain ⟨hpd, hvw⟩ := hr_pair hno (pathDigest_length _ _) (leWords4_length _) (pathDigest_length _ _)
+          (leWords4_length _) h1
+        have hpp := pathDigest_pins hno hvc z hzl hzb p p' hpok hpok' hpd
+        obtain ⟨_, hser⟩ := shown_pins hvc salt _ _ hsl hsb hwb hvb hvw
+        have hwv := Resp.ser_injective hw hv hser
+        refine ⟨salt, ?_⟩
+        show doc.at? p' = some v
+        rw [← hpp, hat, hwv]
+      | committed p' c =>
+        obtain ⟨hpok', hcl, hcb⟩ := hr
+        obtain ⟨hpd, hvw⟩ := hr_pair hno (pathDigest_length _ _) (leWords4_length _) (pathDigest_length _ _)
+          (leWords4_length _) h1
+        have hpp := pathDigest_pins hno hvc z hzl hzb p p' hpok hpok' hpd
+        have hc := leWords4_inj _ _ (valueCommitBytes_length _ _) hcl (valueCommitBytes_range _ _) hcb hvw
+        exact ⟨salt, w, by rw [← hpp]; exact hat, hsl, hc⟩
+      | shownFirst _ _ _ => exact hr.elim
+      | committedText _ _ _ => exact hr.elim
+
+/-! ## 8. The theorem -/
 
 /-- **What a verifier holds of one witnessed call** beside the proof: the response's shape with its
 revealed values, the public lengths of the template's hidden holes and credentials, the parsed
@@ -498,7 +647,8 @@ def CallCheck.root (inst : CallInstance) (d : CallCheck) : List W :=
 /-- **What the verifier checks on public data**, beside the settled root.
 * The template and the reveals: the response's form and reveals are the shape's (`RespShape.form`,
   `RespShape.reveals`: for a model API an event stream with `model` shown as `vm`, `stop_reason`
-  shown as `vs` and the answer committed to `c`; for a JSON document none); the shape's values
+  shown as `vs` and the answer committed to `c`; for a JSON document its declared reveals, each
+  shown or committed at a path); the shape's values
   pass `RespShape.Ok`; the template's layout with the public lengths passes
   `RequestRegions.LayoutOk` and `ViewOk`; the body template's numbers and keys are canonical.
 * The statement, with pqtlsn's functions: `PqTlsn.Spec.Wire.parse` of the signed bytes (whose
@@ -591,10 +741,10 @@ theorem holds_of_facts (inst : CallInstance) (d : CallCheck) (hd : d.Ok inst) (m
     · obtain ⟨hent, _, _, hsw⟩ := hm
       rw [hsw] at hRW
       cases shape with
-      | json =>
+      | json revs =>
         exfalso
         simp only [RespShape.root] at hRW
-        unfold jsonShapeWords revealWords at hRW
+        unfold jsonRootOf revealWords at hRW
         obtain ⟨h0, _⟩ := hr_pair hno (Hr_length _) rfl rfl (Hr_length _) hRW
         exact hr_nz hno (by simp [shownWords, leWords4_length]) h0
       | modelApi vm vs c =>
@@ -623,21 +773,29 @@ theorem holds_of_facts (inst : CallInstance) (d : CallCheck) (hd : d.Ok inst) (m
         | 0, _ => exact hM
         | 1, _ => exact hS
         | 2, _ => exact hT
-    · obtain ⟨hent, hsw⟩ := hj
+    · obtain ⟨hent, hrevF⟩ := hj
+      obtain ⟨resp, hread, hst200, doc, hnum, hview, htree⟩ := hent htab htab2
+      obtain ⟨items, hitems, hsw⟩ := hrevF doc htree
       rw [hsw] at hRW
       cases shape with
       | modelApi vm vs c =>
         exfalso
         simp only [RespShape.root] at hRW
-        unfold jsonShapeWords at hRW
+        unfold jsonRootOf at hRW
         obtain ⟨h0, _⟩ := hr_pair hno rfl (Hr_length _) (Hr_length _) (leWords4_length _) hRW
         exact hr_nz hno (by simp [leWords4_length]) h0.symm
-      | json =>
-        obtain ⟨resp, hread, hst200, doc, _, hview⟩ := hent htab htab2
-        refine ⟨fun _ => [], resp, doc, hread, hst200, by rw [hform]; exact hview, ?_⟩
-        intro k hk
-        rw [hrev] at hk
-        exact absurd hk (Nat.not_lt_zero _)
+      | json revs =>
+        simp only [RespShape.root] at hRW
+        unfold jsonRootOf at hRW
+        obtain ⟨_, hR1⟩ := hr_pair hno rfl (Hr_length _) rfl (Hr_length _) hRW
+        obtain ⟨_, hR2⟩ := hr_pair hno rfl (revChain_length _ _) rfl (jsonRevChain_length _) hR1
+        have hholds := jsonReveals_hold hno hvc doc hnum _ (streamBytes_length _ _ _ _)
+          (streamBytes_byteRange _ _ _ _) revs items hshOk hitems hR2
+        obtain ⟨salts, hsalts⟩ := salts_of doc hholds
+        refine ⟨salts, resp, doc, hread, hst200, by rw [hform]; exact hview, ?_⟩
+        simp only [RespShape.reveals] at hrev
+        rw [hrev]
+        exact hsalts
   obtain ⟨salts, resp, doc, hread, hst200, hview, hreveals⟩ := hresp
   rw [hra] at hread
   -- the witness
@@ -676,3 +834,4 @@ end PanZk.WitnessedCall.Call
 #assert_std_axioms PanZk.WitnessedCall.Call.call_holds PanZk.WitnessedCall.Call.holds_of_facts PanZk.WitnessedCall.Call.chainDigest_pins
   PanZk.WitnessedCall.Call.callRootWords_modelApi
   PanZk.WitnessedCall.Call.layout_pins PanZk.WitnessedCall.Call.fold_pins
+  PanZk.WitnessedCall.Call.pathDigest_pins PanZk.WitnessedCall.Call.jsonReveals_hold

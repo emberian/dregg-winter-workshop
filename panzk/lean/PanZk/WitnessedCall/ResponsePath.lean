@@ -41,6 +41,19 @@ def PathAt (mem : Heap) (ps : BitVec 64) : BitVec 64 → List PathSeg → Prop
       streamBytes mem ps (mem (p + 1#64)).1.toNat (mem (p + 1#64)).2.toNat = esc k ∧ PathAt mem ps (mem p).2 rest
   | p, .idx i :: rest => (mem p).1 = 2#64 ∧ (mem (p + 1#64)).1.toNat = i ∧ PathAt mem ps (mem p).2 rest
 
+/-- A path whose keys' escaped forms are bytes and whose indices fit a word: what a path the arena
+holds is, and what a verifier checks of a public one. -/
+def PathOk : List PathSeg → Prop
+  | [] => True
+  | .key k :: rest => ByteRange (esc k) ∧ PathOk rest
+  | .idx i :: rest => i < 2 ^ 64 ∧ PathOk rest
+
+theorem pathOk_of_pathAt (mem : Heap) (ps : BitVec 64) : ∀ (path : List PathSeg) (p : BitVec 64),
+    PathAt mem ps p path → PathOk path
+  | [], _, _ => trivial
+  | .key k :: rest, p, ⟨_, hk, hr⟩ => ⟨hk ▸ streamBytes_byteRange _ _ _ _, pathOk_of_pathAt mem ps rest _ hr⟩
+  | .idx i :: rest, p, ⟨_, hi, hr⟩ => ⟨hi ▸ BitVec.isLt _, pathOk_of_pathAt mem ps rest _ hr⟩
+
 theorem ofNat_kind_ne (v : JVal) (k : Nat) (hk : k < 7) (h : kindOf v ≠ k) :
     BitVec.ofNat 64 (kindOf v) ≠ BitVec.ofNat 64 k := by
   intro e

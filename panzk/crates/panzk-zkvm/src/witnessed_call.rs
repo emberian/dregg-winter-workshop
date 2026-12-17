@@ -29,7 +29,7 @@ use panzk_zktls::pqtlsn_receipt::PqtlsnKeccak;
 use panzk_zktls::pqtlsn_receipt::pqtlsn_wire::digest::{cats_commitment, sats_commitment};
 
 use crate::sem_vm::{HashSpongeKind, SemExecution, SemOutcome, SemVmError, SemVmProgram, SemVmStatement};
-use crate::witnessed_response::{ResponseReveal, Revealed};
+use crate::witnessed_response::{JsonReveal, JsonRevealSpec, PathSeg, ResponseReveal, Revealed, json_escape, value_commitment};
 
 pub mod run;
 
@@ -331,31 +331,69 @@ impl CallReveals {
 
 /// How the prover reads a call's response: the shape region `call_body` runs (Lean `shape_model`;
 /// `shape_json` or `shape_json_cl`, as the response frames its body).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ResponseKind {
     /// A model API's streamed messages response, its answer's text committed under `text_salt`.
     ModelApi { text_salt: [u8; 32] },
-    /// A response whose body is one JSON document (a tool's answer), nothing of it revealed.
-    Json,
+    /// A response whose body is one JSON document (a tool's answer), with the reveals its template
+    /// declares, in order.
+    Json(Vec<JsonRevealSpec>),
 }
 
 /// **What a verifier holds of a call's response** (Lean `CallHolds.RespShape`): its shape and what
 /// the shape reveals. The verifier gets the reveals from the prover and checks them against the
-/// proof through the call's root ([`call_settled_root`]); a JSON-document response reveals
-/// nothing, so its shape alone is public.
+/// proof through the call's root ([`call_settled_root`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RespShape {
     /// A model API's event stream: the shown model and stop reason, the answer's commitment.
     ModelApi(CallReveals),
-    /// One JSON document.
-    Json,
+    /// One JSON document and its reveals, each at a declared path, shown or committed.
+    Json(Vec<JsonReveal>),
+}
+
+fn hash_pair(a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
+    SPONGE.hash64([a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]])
+}
+
+/// The digest of a path (Lean `Resp.pathDigest Hr zeroSalt`): four zero words for the empty path,
+/// `H(H(step) ‖ rest)` for a step and the rest, the step's eight words `[1, 0, 0, 0]` and the value
+/// commitment of a key's escaped bytes under 32 zero bytes, or `[2, i, 0, 0, 0, 0, 0, 0]` for an
+/// index.
+pub fn path_digest(path: &[PathSeg]) -> [u64; 4] {
+    match path.split_first() {
+        None => [0; 4],
+        Some((s, rest)) => {
+            let step = match s {
+                PathSeg::Key(k) => {
+                    let w = words4(&value_commitment(&[0; 32], &json_escape(k)));
+                    SPONGE.hash64([1, 0, 0, 0, w[0], w[1], w[2], w[3]])
+                }
+                PathSeg::Idx(i) => SPONGE.hash64([2, *i, 0, 0, 0, 0, 0, 0]),
+            };
+            hash_pair(step, path_digest(rest))
+        }
+    }
+}
+
+/// The chain of a JSON document's reveals (Lean `CallHolds.jsonRevChain`): four zero words for
+/// none, `H(H(pathDigest ‖ c) ‖ rest)` for a reveal and the rest, `c` the commitment of the shown
+/// value under 32 zero bytes or the committed value's commitment.
+pub fn json_reveal_chain(reveals: &[JsonReveal]) -> [u64; 4] {
+    reveals.iter().rev().fold([0; 4], |rest, r| {
+        let (path, c) = match r {
+            JsonReveal::Shown { path, value } => (path, value_commitment(&[0; 32], value)),
+            JsonReveal::Committed { path, commitment } => (path, *commitment),
+        };
+        hash_pair(hash_pair(path_digest(path), words4(&c)), rest)
+    })
 }
 
 impl RespShape {
     /// The shape's part of the call's root (Lean `RespShape.root`): for a model API
     /// `H(H(vModel ‖ vStop) ‖ c)`, `vModel` and `vStop` the value commitments of the shown model and
     /// stop reason under 32 zero bytes, `c` the answer's commitment; for a JSON document
-    /// `H(0⁴ ‖ H([1, 0, 0, 0] ‖ 0⁴))` (Lean `jsonShapeWords`).
+    /// `H(0⁴ ‖ H([1, 0, 0, 0] ‖ R))`, `R` the chain of its reveals (Lean `jsonRootOf`,
+    /// [`json_reveal_chain`]; four zero words for none).
     pub fn root(&self) -> [u64; 4] {
         let h = |a: [u64; 4], b: [u64; 4]| SPONGE.hash64([a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]]);
         match self {
@@ -364,16 +402,29 @@ impl RespShape {
                 let vs = words4(&crate::witnessed_response::value_commitment(&[0; 32], &r.stop));
                 h(h(vm, vs), words4(&r.text_commitment))
             }
-            RespShape::Json => h([0; 4], h([1, 0, 0, 0], [0; 4])),
+            RespShape::Json(revs) => h([0; 4], h([1, 0, 0, 0], json_reveal_chain(revs))),
         }
     }
 
-    /// The hash records the call's response part allocates: the shape's root record, and for a
-    /// model API the commitments of the two shown values and of the answer's text.
+    /// The hash records the call's response part allocates: the shape's root record; for a model
+    /// API the commitments of the two shown values and of the answer's text; for a JSON document
+    /// `json_reveals`' record once a reveal and once at the end, and for each reveal
+    /// `path_digest`'s once a step and once at the end, one commitment a key and one of the value.
     pub fn allocations(&self) -> u64 {
         match self {
             RespShape::ModelApi(_) => 4,
-            RespShape::Json => 1,
+            RespShape::Json(revs) => {
+                2 + revs
+                    .iter()
+                    .map(|r| {
+                        let path = match r {
+                            JsonReveal::Shown { path, .. } | JsonReveal::Committed { path, .. } => path,
+                        };
+                        let keys = path.iter().filter(|s| matches!(s, PathSeg::Key(_))).count() as u64;
+                        1 + path.len() as u64 + 1 + keys + 1
+                    })
+                    .sum::<u64>()
+            }
         }
     }
 
@@ -381,7 +432,7 @@ impl RespShape {
     pub fn model_api(&self) -> Option<&CallReveals> {
         match self {
             RespShape::ModelApi(r) => Some(r),
-            RespShape::Json => None,
+            RespShape::Json(_) => None,
         }
     }
 }
@@ -455,10 +506,10 @@ pub(crate) fn append_call(
             let reveals = CallReveals::of(&part.revealed)?;
             (part, RespShape::ModelApi(reveals), 0)
         }
-        ResponseKind::Json => {
-            let part = crate::witnessed_response::append_response_json(&mut ar.0, resp_base, &resp_stream)?;
+        ResponseKind::Json(reveals) => {
+            let (part, told) = crate::witnessed_response::append_response_json(&mut ar.0, resp_base, &resp_stream, &reveals)?;
             let form = if part.length_framed { 2 } else { 1 };
-            (part, RespShape::Json, form)
+            (part, RespShape::Json(told), form)
         }
     };
     let zs = ar.cell(0, 0);

@@ -354,13 +354,17 @@ def revealsProg (pathId digestId commitId id : Nat) : SemM (W .u64) := do
 def revealsSrc (pathId digestId commitId id : Nat) : SemSrc :=
   SemM.regionC id "json_reveals" 1 2 (revealsProg pathId digestId commitId id)
 
+/-- A reveal as `json_reveals` establishes it of the value `v`: the path leads to the value, the
+salt is 32 bytes, and the salt, the value's serialization and the path are bytes. -/
+def ItemOk (v : JVal) (it : List PathSeg × JVal × Bytes) : Prop :=
+  v.at? it.1 = some it.2.1 ∧ it.2.2.length = 32 ∧ ByteRange it.2.2 ∧ ByteRange (ser it.2.1) ∧ PathOk it.1
+
 /-- `json_reveals` on `(r, node)`, carried `[bb, zs]`: for the value `v` the node holds, the reveal
 list at `r` names values of `v` at paths, each under 32 salt bytes, and the returned record holds
 their chain under the 32 bytes at `zs`. -/
 def revealsC (H : Hash8) : RegionContract
   | mem, _r, node, [bb, zs], ret => ∀ v, Tree mem bb v node →
-      ∃ items : List (List PathSeg × JVal × Bytes),
-        (∀ it ∈ items, v.at? it.1 = some it.2.1 ∧ it.2.2.length = 32) ∧
+      ∃ items : List (List PathSeg × JVal × Bytes), (∀ it ∈ items, ItemOk v it) ∧
         digestAt mem ret = revChain H (streamBytes mem zs 0 32) items
   | _, _, _, _, _ => True
 
@@ -521,7 +525,8 @@ theorem reveals_satisfies (book : SemBook) (H : Hash8) (pathId digestId commitId
   · intro it hit
     simp only [List.mem_cons] at hit
     rcases hit with rfl | hit
-    · exact ⟨hat, streamBytes_length _ _ _ _⟩
+    · exact ⟨hat, streamBytes_length _ _ _ _, streamBytes_byteRange _ _ _ _,
+        hbytes ▸ streamBytes_byteRange _ _ _ _, pathOk_of_pathAt mem _ path _ hpa⟩
     · exact hitems it hit
   · rw [hs2', hs1', hpw, hvw, hrw]
     show H (H (digestAt mem dret ++ digestAt mem cret) ++ digestAt mem rret) = _

@@ -20,7 +20,7 @@ use panzk_zkvm::witnessed_call::{
     CallReveals, CallSide, Direction, RespShape, ResponseKind, call_program, check_call_statement, check_statement, execute_call,
     execute_direction, records_program, secret_commitment,
 };
-use panzk_zkvm::witnessed_response::value_commitment;
+use panzk_zkvm::witnessed_response::{JsonReveal, JsonRevealSpec, PathSeg, value_commitment};
 use panzk_zkvm::witnessed_text::{REQUEST_EXAMPLE_BYTES, REQUEST_EXAMPLE_LAYOUT, REQUEST_EXAMPLE_SALTS, layout_blocks, run_salts};
 
 /// The witnessed-call fixture: a real `pqtlsn-receipt/6` (`panzk_zktls::pqtlsn_receipt`).
@@ -267,7 +267,7 @@ fn one_call_opens_both_directions_and_checks_the_request_in_one_hiding_proof() {
     assert!(check(&blocks, &cats, &sats, &RespShape::ModelApi(stop)).is_err());
     let salted = CallReveals { text_commitment: value_commitment(&[0; 32], "été, \\\"later\\\"".as_bytes()), ..reveals.clone() };
     assert!(check(&blocks, &cats, &sats, &RespShape::ModelApi(salted)).is_err());
-    assert!(check(&blocks, &cats, &sats, &RespShape::Json).is_err());
+    assert!(check(&blocks, &cats, &sats, &RespShape::Json(vec![])).is_err());
 
     let t = Instant::now();
     let proof = prog
@@ -293,6 +293,9 @@ fn one_call_opens_both_directions_and_checks_the_request_in_one_hiding_proof() {
 /// A tool's answer: one JSON document, pretty-printed with the line feeds, carriage returns and
 /// tabs RFC 8259 allows between tokens and an escape the lexer rewrites.
 const TOOL_DOC: &str = "{\r\n\t\"id\": \"note-7\",\n  \"saved\": true,\n  \"tags\": [ \"a\", \"\\u00e9\" ],\n  \"size\": 1024\n}\n";
+
+/// The salt the JSON-body call's committed reveal is committed under.
+const SIZE_SALT: [u8; 32] = [0x3c; 32];
 
 /// The response direction carrying `http` in uneven records, then `close_notify`.
 fn sealed_response(http: &[u8]) -> ([u8; 32], Vec<Vec<u8>>) {
@@ -324,6 +327,7 @@ fn json_length_session(length: &str) -> ([u8; 32], Vec<Vec<u8>>, Vec<u8>) {
 
 #[test]
 fn a_json_body_call_is_checked_in_one_hiding_proof_under_its_shape() {
+    // Its reveals: the note's id and the second tag shown, its size committed.
     let prog = call_program().unwrap();
     let (req_secret, req_records) = request_side();
     let (resp_secret, resp_records, http) = json_session();
@@ -335,19 +339,37 @@ fn a_json_body_call_is_checked_in_one_hiding_proof_under_its_shape() {
         CallSide { secret: &resp_secret, records: &resp_records },
         &blocks,
         &run_salts(REQUEST_EXAMPLE_SALTS).unwrap(),
-        ResponseKind::Json,
+        ResponseKind::Json(vec![
+            JsonRevealSpec::Shown(vec![PathSeg::Key(b"id".to_vec())]),
+            JsonRevealSpec::Shown(vec![PathSeg::Key(b"tags".to_vec()), PathSeg::Idx(1)]),
+            JsonRevealSpec::Committed(vec![PathSeg::Key(b"size".to_vec())], SIZE_SALT),
+        ]),
     )
     .unwrap();
     let exec_time = t.elapsed();
     assert_eq!(run.execution.statement.outcome, SemOutcome::Ok);
     assert_eq!(run.response, http);
-    assert_eq!(run.shape, RespShape::Json);
+    let shown = |path: Vec<PathSeg>, value: &[u8]| JsonReveal::Shown { path, value: value.to_vec() };
+    let told = vec![
+        shown(vec![PathSeg::Key(b"id".to_vec())], b"\"note-7\""),
+        shown(vec![PathSeg::Key(b"tags".to_vec()), PathSeg::Idx(1)], "\"\u{e9}\"".as_bytes()),
+        JsonReveal::Committed { path: vec![PathSeg::Key(b"size".to_vec())], commitment: value_commitment(&SIZE_SALT, b"1024") },
+    ];
+    assert_eq!(run.shape, RespShape::Json(told.clone()), "the reveals are the document's values at their paths");
     let cats = secret_commitment(Direction::Request, &req_secret);
     let sats = secret_commitment(Direction::Response, &resp_secret);
     let check = |shape: &RespShape| {
         check_call_statement(&prog, &run.execution.statement, (&cats, &req_records), (&sats, &resp_records), &blocks, shape)
     };
-    check(&RespShape::Json).unwrap();
+    check(&RespShape::Json(told.clone())).unwrap();
+    // Another value at a path, another path, or fewer reveals is not this call's statement.
+    let mut other = told.clone();
+    other[0] = shown(vec![PathSeg::Key(b"id".to_vec())], b"\"note-8\"");
+    assert!(check(&RespShape::Json(other)).is_err());
+    let mut other = told.clone();
+    other[1] = shown(vec![PathSeg::Key(b"tags".to_vec()), PathSeg::Idx(0)], "\"\u{e9}\"".as_bytes());
+    assert!(check(&RespShape::Json(other)).is_err());
+    assert!(check(&RespShape::Json(told[..2].to_vec())).is_err());
     // A model API's shape, whatever it reveals, is not this call's statement.
     let model = CallReveals { model: b"\"m\"".to_vec(), stop: b"\"end_turn\"".to_vec(), text_commitment: [0; 32] };
     assert!(check(&RespShape::ModelApi(model)).is_err());
@@ -388,7 +410,7 @@ fn a_content_length_body_call_is_checked_under_the_json_shape() {
             CallSide { secret: &resp_secret, records: &resp_records },
             &blocks,
             &salts,
-            ResponseKind::Json,
+            ResponseKind::Json(vec![]),
         );
         (resp_secret, resp_records, http, run)
     };
@@ -403,10 +425,10 @@ fn a_content_length_body_call_is_checked_under_the_json_shape() {
     let run = run.unwrap();
     assert_eq!(run.execution.statement.outcome, SemOutcome::Ok);
     assert_eq!(run.response, http);
-    assert_eq!(run.shape, RespShape::Json);
+    assert_eq!(run.shape, RespShape::Json(vec![]));
     let cats = secret_commitment(Direction::Request, &req_secret);
     let sats = secret_commitment(Direction::Response, &resp_secret);
-    check_call_statement(&prog, &run.execution.statement, (&cats, &req_records), (&sats, &resp_records), &blocks, &RespShape::Json)
+    check_call_statement(&prog, &run.execution.statement, (&cats, &req_records), (&sats, &resp_records), &blocks, &RespShape::Json(vec![]))
         .unwrap();
     let proof = prog
         .prove(&run.execution, &SemProveOptions::with_fixed_seed_for_testing(SemHidingPolicy::new(PROFILE), [0x64; 32]))

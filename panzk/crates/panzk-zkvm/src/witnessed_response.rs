@@ -76,6 +76,50 @@ pub enum ResponseReveal<'a> {
     Text(Vec<Key<'a>>, [u8; 32]),
 }
 
+/// One step of a path into a JSON document (Lean `PathSeg`): a member's key (its raw bytes; the
+/// book compares the canonical escaped form, [`json_escape`]) or an element's index.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PathSeg {
+    Key(Vec<u8>),
+    Idx(u64),
+}
+
+/// A reveal a JSON-document call's template declares (Lean `Reveal.shown` / `Reveal.committed`):
+/// the value at the path, shown, or committed under the 32-byte salt.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum JsonRevealSpec {
+    Shown(Vec<PathSeg>),
+    Committed(Vec<PathSeg>, [u8; 32]),
+}
+
+/// What a verifier is told of a reveal of a JSON document (Lean `Reveal`): the path and the shown
+/// value's canonical serialization, or the path and the commitment of the value's canonical
+/// serialization.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum JsonReveal {
+    Shown { path: Vec<PathSeg>, value: Vec<u8> },
+    Committed { path: Vec<PathSeg>, commitment: [u8; 32] },
+}
+
+/// A string's bytes as a canonical JSON string writes them inside its quotes (Lean `Json.esc`).
+pub fn json_escape(s: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(s.len());
+    for &b in s {
+        match b {
+            0x22 => out.extend_from_slice(b"\\\""),
+            0x5C => out.extend_from_slice(b"\\\\"),
+            0x08 => out.extend_from_slice(b"\\b"),
+            0x09 => out.extend_from_slice(b"\\t"),
+            0x0A => out.extend_from_slice(b"\\n"),
+            0x0C => out.extend_from_slice(b"\\f"),
+            0x0D => out.extend_from_slice(b"\\r"),
+            c if c < 0x20 => out.extend_from_slice(format!("\\u00{c:02x}").as_bytes()),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 /// What a reveal shows or commits, as laid out.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Revealed {
@@ -485,6 +529,95 @@ fn head(cells: &mut Cells<'_>, fr: &Framing, ra: u64, adv: u64, pt: u64, len: us
     cells.set(adv, bb, fr.body.len() as u64);
 }
 
+/// The reveals of a JSON document at declared paths (Lean `ResponsePath`, `ResponseJsonReveal`),
+/// laid out over the document `v` and its canonical text `canon`: a path stream holding every key's
+/// escaped bytes; per reveal a path (three cells a step and three at its end: `(tag, next)`,
+/// `(a, b)`, `(advice list, 0)`; tag `1` a key, the `b` bytes of the path stream from `a`; tag `2`
+/// the element `a`; tag `0` the end), for a key the advice list `json_key` reads (one cell
+/// `(d, next)` a member it passes: `0` at the member whose key is the path's, else one more than a
+/// position where the two keys' bytes differ, or `1` when their lengths differ), the salt's 32
+/// bytes, and the reveal cells `(path, next)`, `(salt, path stream)`. Returns the first reveal
+/// cell (`0` for none) and what each reveal tells a verifier.
+fn json_reveals(cells: &mut Cells<'_>, v: &Val, canon: &[u8], reveals: &[JsonRevealSpec]) -> Result<(u64, Vec<JsonReveal>), SemVmError> {
+    let mut pstream = vec![];
+    let mut keys = vec![];
+    for r in reveals {
+        let path = match r {
+            JsonRevealSpec::Shown(p) | JsonRevealSpec::Committed(p, _) => p,
+        };
+        for s in path {
+            if let PathSeg::Key(k) = s {
+                let e = json_escape(k);
+                keys.push((pstream.len(), e.len()));
+                pstream.extend_from_slice(&e);
+            }
+        }
+    }
+    let ps = cells.stream(&pstream);
+    let rcells: Vec<u64> = reveals.iter().map(|_| cells.alloc(2)).collect();
+    let mut told = Vec::with_capacity(reveals.len());
+    let mut key_at = keys.into_iter();
+    for (i, r) in reveals.iter().enumerate() {
+        let (path, salt) = match r {
+            JsonRevealSpec::Shown(p) => (p, [0u8; 32]),
+            JsonRevealSpec::Committed(p, s) => (p, *s),
+        };
+        let pcells: Vec<u64> = (0..=path.len()).map(|_| cells.alloc(3)).collect();
+        let mut at = v;
+        for (j, s) in path.iter().enumerate() {
+            cells.set(pcells[j], 0, pcells[j + 1]);
+            match s {
+                PathSeg::Key(_) => {
+                    let (a, b) = key_at.next().expect("a key's bytes");
+                    let ek = &pstream[a..a + b];
+                    if at.kind != 6 {
+                        return bad(format!("reveal {i}: step {j} is a key of a value that is no object"));
+                    }
+                    let m = at
+                        .items
+                        .iter()
+                        .position(|(key, _)| key.is_some_and(|(s, l)| &canon[s..s + l] == ek))
+                        .ok_or_else(|| SemVmError::InvalidProgram(format!("reveal {i}: no member at step {j}")))?;
+                    let adv: Vec<u64> = (0..=m).map(|_| cells.alloc(1)).collect();
+                    for (n, (key, _)) in at.items[..=m].iter().enumerate() {
+                        let (ks, kl) = key.expect("a member has a key");
+                        let d = if n == m {
+                            0
+                        } else if kl != b {
+                            1
+                        } else {
+                            1 + (0..kl).find(|&q| canon[ks + q] != ek[q]).expect("two different keys of one length") as u64
+                        };
+                        cells.set(adv[n], d, adv.get(n + 1).copied().unwrap_or(0));
+                    }
+                    cells.set(pcells[j], 1, pcells[j + 1]);
+                    cells.set(pcells[j] + 1, a as u64, b as u64);
+                    cells.set(pcells[j] + 2, adv[0], 0);
+                    at = &at.items[m].1;
+                }
+                PathSeg::Idx(k) => {
+                    if at.kind != 5 {
+                        return bad(format!("reveal {i}: step {j} is an index of a value that is no array"));
+                    }
+                    let x = at.items.get(*k as usize).ok_or_else(|| SemVmError::InvalidProgram(format!("reveal {i}: no element {k}")))?;
+                    cells.set(pcells[j], 2, pcells[j + 1]);
+                    cells.set(pcells[j] + 1, *k, 0);
+                    at = &x.1;
+                }
+            }
+        }
+        let value = canon[at.start..at.end].to_vec();
+        let sc = cells.stream(&salt);
+        cells.set(rcells[i], pcells[0], rcells.get(i + 1).copied().unwrap_or(0));
+        cells.set(rcells[i] + 1, sc, ps);
+        told.push(match r {
+            JsonRevealSpec::Shown(p) => JsonReveal::Shown { path: p.clone(), value },
+            JsonRevealSpec::Committed(p, s) => JsonReveal::Committed { path: p.clone(), commitment: value_commitment(s, &value) },
+        });
+    }
+    Ok((rcells.first().copied().unwrap_or(0), told))
+}
+
 /// Append to the call arena `arena` the cells of `resp_check_json` (Lean
 /// `ResponseJsonBody`) for the response direction's plaintext `http`, laid out as a stream at cell
 /// `pt`: an HTTP/1.1 response whose body, framed by chunks or by `Content-Length`
@@ -492,8 +625,14 @@ fn head(cells: &mut Cells<'_>, fr: &Framing, ra: u64, adv: u64, pt: u64, len: us
 /// are [`append_response`]'s; the body advice `adv` is `(body stream, length)` and
 /// `adv + 1` `(node, canonical stream)`: the body rewritten by the lexer ([`json_lex`], body mode:
 /// line feeds and carriage returns between tokens are whitespace) and the document's tree over it
-/// from position `0`. Nothing is revealed and the public cell is `0`.
-pub fn append_response_json(arena: &mut Vec<u64>, pt: u64, http: &[u8]) -> Result<ResponsePart, SemVmError> {
+/// from position `0`; the public cell is the first reveal cell ([`json_reveals`], `0` for none) and
+/// the second return what each reveal tells a verifier.
+pub fn append_response_json(
+    arena: &mut Vec<u64>,
+    pt: u64,
+    http: &[u8],
+    reveals: &[JsonRevealSpec],
+) -> Result<(ResponsePart, Vec<JsonReveal>), SemVmError> {
     let mut cells = Cells(arena);
     let fr = framing(http)?;
     let ra = cells.alloc(3);
@@ -507,7 +646,8 @@ pub fn append_response_json(arena: &mut Vec<u64>, pt: u64, http: &[u8]) -> Resul
     let cb = cells.stream(&canon);
     let node = cells.tree(&v);
     cells.set(adv + 1, node, cb);
-    Ok(ResponsePart { ra, adv, body: fr.body, length_framed: fr.length_framed, pub_cell: 0, revealed: vec![] })
+    let (pub_cell, told) = json_reveals(&mut cells, &v, &canon, reveals)?;
+    Ok((ResponsePart { ra, adv, body: fr.body, length_framed: fr.length_framed, pub_cell, revealed: vec![] }, told))
 }
 
 /// Append to the call arena `arena` (two words a cell) the response check's cells for the
