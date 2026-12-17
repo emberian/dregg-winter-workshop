@@ -174,7 +174,7 @@ reasons in prose and is kept in sync with them.
 | dsig-certs/src/atl_tropical.rs:27-85 | `StrictBelow`, `check_before_bound` | a native mirror of `Dsig.Piop.checkBeforeBound`, not a proved relation. Its doc says it was "renamed for the workspace Law #1 lexical gate"; the shape gate does not look at names, and the type is not constraint-shaped |
 | dsig-certs/src/regex.rs, nfa_absence.rs:220-250 | regex to Glushkov NFA | builds the automaton parameter, which Lean compiles (`dsig-emit nfa`) |
 | dsig-calltree/src/descriptors.rs:8-13 | pinned loads of `calltree_{json,policy}.dsig.cbor` | emitted by `Dsig/CallTree/CallTree.lean` |
-| dsig-calltree/src/datalog.rs:229-263 | `authorization_program` | a Datalog policy evaluated in the clear, never proved; not a constraint system |
+| dsig-calltree/src/calltree.rs (`authorize`) | the public clauses of `Dsig.CallTree.Authorization.Authorized` | three comparisons named after the Lean fields; not a constraint system |
 | dsig-realcrypto/src/{sha256,aes128_gcm,p256_ecdsa}_circuit.rs | witness fill | descriptors loaded in `dsig-realcrypto/src/pinned.rs` |
 | dsig-agg/src/guardrail_envelope.rs | witness fill for `guardrail_{turn,genesis}.dsig.cbor` | emitted by `GuardrailDescriptor.lean` |
 | dsig-spine, dsig-twist, dsig-compress, dsig-whir, dsig-lattice-pcs, dsig-binfield/src/pcs.rs | generic protocol / PCS machinery | — |

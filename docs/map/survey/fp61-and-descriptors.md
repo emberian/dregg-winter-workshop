@@ -575,8 +575,8 @@ Local names used throughout (defined once here):
   descriptors `calltree_json` (pin `5c5f9b93...`), `calltree_policy` (pin `737e5dd7...`) [R].
 - **Layer**: host protocol. **Proof system**: `Fp61` hiding PIOP + XMSS from `dsig-agg` [R `calltree.rs:23`].
 - **Lean**: `Dsig.CallTree.CallTree` (`callTreeJson_sound`, `callTreeJson_commit_sound`,
-  `callTreePolicy_sat_iff`, `zkPackSegmentLimbs_inj`) [R names]. The Datalog evaluator in
-  `src/datalog.rs` is a Rust evaluator with no Lean counterpart named in its header [R].
+  `callTreePolicy_sat_iff`, `zkPackSegmentLimbs_inj`) and `Dsig.CallTree.Authorization`
+  (`authorized_sound`); `calltree::authorize` checks the public clauses of `Authorized` by name.
 - **Used by**: `dsig-satkat` only; demo `examples/agentic_calltree_demo.rs` [R].
 - **State**: `exfil.rs` and `calltree_exfil.dsig.cbor` removed since 12-05 [R diff]. `net.rs` is
   plaintext loopback framing, not TLS (header) [R].

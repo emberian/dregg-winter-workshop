@@ -151,7 +151,7 @@ fn assert_not_synthesized(signer: &mut TranscriptSigner, witness: &CallTreeWitne
     let action = scenario::expected_action(REFUND);
     assert_eq!(verify(signer, &action, &forged).unwrap_err(), ReceiptError::BadSignature);
     signer.sign_receipt(&mut forged).unwrap();
-    assert_eq!(verify(signer, &action, &forged).unwrap_err(), ReceiptError::NotAuthorized(vec!["synthesized"]));
+    assert_eq!(verify(signer, &action, &forged).unwrap_err(), ReceiptError::NotAuthorized(vec!["request"]));
     let e = prove_calltree_receipt(
         &desc(),
         &pins(),
@@ -164,7 +164,7 @@ fn assert_not_synthesized(signer: &mut TranscriptSigner, witness: &CallTreeWitne
         &mut XofRng::from_seed([9; 32]),
     )
     .unwrap_err();
-    assert_eq!(e, ReceiptError::NotAuthorized(vec!["synthesized"]));
+    assert_eq!(e, ReceiptError::NotAuthorized(vec!["request"]));
 }
 
 /// Prove `w` against the descriptor and verify it against the honest public inputs `pi`.
@@ -433,7 +433,7 @@ fn t04_cross_call_mix_and_match_rejected() {
     let mut replayed = b.clone();
     replayed.hops[2] = a.hops[2].clone();
     signer.sign_receipt(&mut replayed).unwrap();
-    assert_eq!(verify(&signer, &action, &replayed).unwrap_err(), ReceiptError::NotAuthorized(vec!["synthesized"]));
+    assert_eq!(verify(&signer, &action, &replayed).unwrap_err(), ReceiptError::NotAuthorized(vec!["request"]));
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -474,7 +474,7 @@ fn t06_refund_is_capped_and_a_restated_amount_is_refused() {
     for over in [b"6000", b"9000"] {
         let mut restated = rewrite_outbound(&r, |t| with_body(t, &replaced(body_of(t), b"5000", over)));
         signer.sign_receipt(&mut restated).unwrap();
-        assert_eq!(verify(&signer, &action, &restated).unwrap_err(), ReceiptError::NotAuthorized(vec!["synthesized"]));
+        assert_eq!(verify(&signer, &action, &restated).unwrap_err(), ReceiptError::NotAuthorized(vec!["request"]));
         let claimed: u64 = core::str::from_utf8(over).unwrap().parse().unwrap();
         assert_eq!(verify(&signer, &scenario::expected_action(claimed), &restated).unwrap_err(), ReceiptError::ActionMismatch);
     }
@@ -536,7 +536,7 @@ fn t07_any_changed_outbound_byte_is_refused() {
         });
         let e = verify_statement(&d, &p, &forged, &action).unwrap_err();
         assert!(
-            matches!(e, ReceiptError::NotAuthorized(ref m) if m.as_slice() == ["synthesized"])
+            matches!(e, ReceiptError::NotAuthorized(ref m) if m.as_slice() == ["request"])
                 || matches!(e, ReceiptError::Shape { hop: HOP_ACTION, .. }),
             "byte {i}: {e:?}"
         );
@@ -557,7 +557,7 @@ fn t07_any_changed_outbound_byte_is_refused() {
         let forged = rewrite_outbound(&r, edit);
         assert_eq!(
             verify_statement(&d, &p, &forged, &action).unwrap_err(),
-            ReceiptError::NotAuthorized(vec!["synthesized"])
+            ReceiptError::NotAuthorized(vec!["request"])
         );
     }
 }
@@ -810,7 +810,7 @@ fn t14_action_kind_is_bound_by_template_and_policy() {
     // The same receipt is not a refund.
     assert_eq!(
         verify(&signer, &scenario::expected_action(REFUND), &r).unwrap_err(),
-        ReceiptError::NotAuthorized(vec!["synthesized"])
+        ReceiptError::NotAuthorized(vec!["request"])
     );
     // Under a manifest that allows refunds only, a webhook is refused before anything is sent.
     let manifest = policy::encode_manifest(5000, &[ActionKind::Refund]);
@@ -841,10 +841,10 @@ fn t15_record_fields_outside_the_charset_have_no_request() {
         let e = session(&mut signer, CALL, replaced(&base, old, new), ActionKind::Refund).unwrap_err();
         assert_eq!(refused(e), ReceiptError::Hop3(SynthError::FieldRejected(field)));
     }
-    // A record whose dispute is closed is refused by the authorization program.
+    // A record whose dispute is closed is refused: `Authorized.openDispute` fails.
     let closed = replaced(&base, b"needs_response", b"won");
     let e = session(&mut signer, CALL, closed, ActionKind::Refund).unwrap_err();
-    assert_eq!(refused(e), ReceiptError::NotAuthorized(vec!["dispute_open"]));
+    assert_eq!(refused(e), ReceiptError::NotAuthorized(vec!["openDispute"]));
 }
 
 // ---------------------------------------------------------------------------------------------
