@@ -5448,14 +5448,14 @@ impl SemVmProgram {
         // Each hidden check contributes a linear query discharged at finish.
         macro_rules! verify {
             ($tag:expr, $co:expr, $message:expr, $label:expr) => {{
-                sv.run_hidden($co, $message, &mut t).map_err(|e| SemVmError::Rejected {
+                verify_traced($label, || sv.run_hidden($co, $message, &mut t)).map_err(|e| SemVmError::Rejected {
                     coprocessor: $label.into(),
                     reason: format!("{e:?}"),
                 })?;
             }};
         }
         visit_hidden!(cos, proof, verify);
-        sv.finish_uniform_encoded(opening, schedule.wire, &mut t)
+        verify_traced("opening", || sv.finish_uniform_encoded(opening, schedule.wire, &mut t))
             .map_err(|e| SemVmError::Opening(format!("{e:?}")))
     }
 
