@@ -460,7 +460,7 @@ fn sixteen_path(circuit: Circuit) {
 /// `lanes` / `lanes-ragged` for the lane form, `path` / `path-ragged` / `path-elim` /
 /// `path-elim-ragged` for the compiled path circuit),
 /// `CHECKED_LANES_REPS` (default 3; the best of them), `CHECKED_LANES_CHAIN` (link only that
-/// many chained state words). One size per process gives that size's peak RSS.
+/// many chained state words), `CHECKED_LANES_LINKS=0` (no links). One size per process gives that size's peak RSS.
 #[test]
 #[ignore = "measurement"]
 fn lanes_cost() {
@@ -487,6 +487,13 @@ fn lanes_cost() {
             format!("{circuit:?}/chain{k}")
         }
         None => format!("{circuit:?}"),
+    };
+    // `CHECKED_LANES_LINKS=0`: the lanes' rows only, no links (the link's zero-port point).
+    let label = if std::env::var("CHECKED_LANES_LINKS").as_deref() == Ok("0") {
+        tpl.one = None;
+        format!("{label}/no-links")
+    } else {
+        label
     };
     lane_kit::lanes_cost(&tpl, &label, form, &sizes("CHECKED_LANES"), reps(), |n| lanes(&tpl, path.as_ref(), n), |_| None);
 }
