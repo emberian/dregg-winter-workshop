@@ -6,7 +6,8 @@ cd "$(dirname "$0")/.."
 export DSIG_THREADS=2 RAYON_NUM_THREADS=2
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-lean +"$(cat panzk/lean/lean-toolchain)" -j2 --run docs/notes/AtomicPayouts.lean >"$work/expected"
+(cd docs && lake build atomic-payouts)
+docs/.lake/build/bin/atomic-payouts >"$work/expected"
 cp panzk/crates/panzk-zkvm/src/anchor_powercall.rs docs/notes/payout-oracle.rs "$work/"
 rustc +1.99.1 --edition 2024 -Ccodegen-units=1 -Copt-level=1 \
   -L "dependency=$(dirname "$PANZK")" --extern "original=$PANZK" \

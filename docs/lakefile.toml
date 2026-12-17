@@ -86,3 +86,9 @@ roots = ["PolicyHistory"]
 name = "Retention"
 srcDir = "notes/proof-retention"
 roots = ["RetentionTree", "Run"]
+
+# The payout table scripts/check-payouts compares with the Rust oracle.
+[[lean_exe]]
+name = "atomic-payouts"
+srcDir = "notes"
+root = "AtomicPayouts"
