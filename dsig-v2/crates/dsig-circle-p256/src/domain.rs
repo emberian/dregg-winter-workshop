@@ -32,37 +32,22 @@ pub struct FoldDomain<B: PrimeField> {
     pub tw0: Vec<Vec<B>>,
     /// `tw1[s]`: the second members' coordinates; `None` for symmetric domains (`tw1 = -tw0`).
     pub tw1: Option<Vec<Vec<B>>>,
-    /// `inv_diff[s][b] = (tw0[s][b] - tw1[s][b])^-1`.
-    pub inv_diff: Vec<Vec<B>>,
 }
 
 impl<B: PrimeField + Scalar<Base = B>> FoldDomain<B> {
     /// A symmetric domain from its first-member twiddles.
     pub fn symmetric(log_size: usize, tw0: Vec<Vec<B>>) -> Self {
-        let inv_diff = tw0
-            .iter()
-            .map(|tw| {
-                let mut inv: Vec<B> = tw.iter().map(|&w| PrimeField::double(w)).collect();
-                <B as PrimeField>::batch_inverse(&mut inv);
-                inv
-            })
-            .collect();
-        Self { log_size, tw0, tw1: None, inv_diff }
+        assert!(tw0.iter().flatten().all(|w| !PrimeField::is_zero(*w)), "pair members must differ");
+        Self { log_size, tw0, tw1: None }
     }
 
     /// A general domain from both members' twiddles (every pair's members distinct).
     pub fn general(log_size: usize, tw0: Vec<Vec<B>>, tw1: Vec<Vec<B>>) -> Self {
-        let inv_diff = tw0
-            .iter()
-            .zip(&tw1)
-            .map(|(a, b)| {
-                let mut inv: Vec<B> = a.iter().zip(b).map(|(&x, &y)| x - y).collect();
-                assert!(inv.iter().all(|d| !PrimeField::is_zero(*d)), "pair members must differ");
-                <B as PrimeField>::batch_inverse(&mut inv);
-                inv
-            })
-            .collect();
-        Self { log_size, tw0, tw1: Some(tw1), inv_diff }
+        assert!(
+            tw0.iter().zip(&tw1).all(|(a, b)| a.iter().zip(b).all(|(x, y)| x != y)),
+            "pair members must differ"
+        );
+        Self { log_size, tw0, tw1: Some(tw1) }
     }
 
     #[inline]
@@ -377,14 +362,16 @@ impl<B: PrimeField + Scalar<Base = B>> PairTwiddles<B> for FoldDomain<B> {
     fn log_size(&self) -> usize {
         self.log_size
     }
-    #[inline(always)]
+    /// The members and the inverse of their difference (computed here: the prover's encoder never
+    /// needs it, and a verifier reads few pairs).
+    #[inline]
     fn pair(&self, s: usize, b: usize) -> (B, B, B) {
         let t0 = self.tw0[s][b];
         let t1 = match &self.tw1 {
             None => -t0,
             Some(tw1) => tw1[s][b],
         };
-        (t0, t1, self.inv_diff[s][b])
+        (t0, t1, PrimeField::inverse(t0 - t1))
     }
 }
 
