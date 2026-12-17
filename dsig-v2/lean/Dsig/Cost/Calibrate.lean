@@ -5,7 +5,7 @@ import Dsig.Cost.Plan
 
 The model's prover-time prices are calibrated, and its predictions tested, by building the opening
 at rows it emits and timing it. `calibrationRows` are the fewest-bytes Classical128 schedules
-(`Dsig.Cost.bestTransparent`, no grinding) at `2^20`, `2^24` and `2^26` bits and every rate from
+(`Dsig.Cost.PlanTable.bestScheduleWith` with the exact objective, no grinding) at `2^20`, `2^24` and `2^26` bits and every rate from
 `1/2` to `1/64`; each is the sizer's row for its shape (`#guard`). The lines pinned at the end
 are read by `crates/dsig-binfield/tests/opening_timing.rs` (`#[ignore]`, run by the integrator
 on one isolated persvati core), which commits a random table, opens one claim and verifies it at

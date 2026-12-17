@@ -197,7 +197,7 @@ def bestCmd (lo hi : Nat) (t : Target) (rate : Nat) (pows : List Nat) : IO UInt3
   IO.println "n\tpow\texp_bytes\trow"
   for n in [lo:hi+1] do
     for pow in pows do
-      match bestTransparent n t rate pow with
+      match PlanTable.bestScheduleWith (PlanTable.witnesses n rate) n t rate pow (exact := true) with
       | some (r, b) => IO.println s!"{n}\t{pow}\t{b.round.toUInt64}\t{r.line}"
       | none => IO.println s!"{n}\t{pow}\tnone"
   return 0
