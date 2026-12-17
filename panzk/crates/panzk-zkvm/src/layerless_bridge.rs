@@ -1160,10 +1160,8 @@ mod tests {
     use dreggference_wire::pool5::pool5_scope;
     use dsig_dark_coord::dark_fba::{self, Custodian, Order, Outcome};
     use dsig_slab::blinded_port::sample_port_salt;
-    use panzk_zktls::pqtlsn_bridge::{
-        JortsEv80SigningKey, PqSeatPin, PqSeatScheme, PqTlsnCommittee, PqTlsnSeatEndorsement,
-        PqTlsnWireRelease, PqTlsnWireStatement,
-    };
+    use panzk_zktls::pqtlsn_receipt::pqtlsn_wire::statement::{Core, Release, Shared, Statement};
+    use panzk_zktls::pqtlsn_receipt::{seat_key_digest, seat_key_pair, seat_pins_digest, seat_sign};
 
     use super::*;
     use crate::bushel_host::{
@@ -1332,65 +1330,45 @@ mod tests {
             payload: SemBusDischargePayload::ZoleanTheorem(Box::new(zcert)),
         };
 
-        // 4. Post-quantum `(2, 3)` `PqTlsnCommittee` (`pqtlsn/statement` v1 attested web fact):
-        let kp0 = JortsEv80SigningKey::generate([0x11; 32], [0x21; 20], 2);
-        let kp1 = JortsEv80SigningKey::generate([0x12; 32], [0x22; 20], 2);
-        let kp2 = JortsEv80SigningKey::generate([0x13; 32], [0x23; 20], 2);
-        let scheme = PqSeatScheme::JortsEv80 { height: 2 };
-        let committee = PqTlsnCommittee::new(
-            2,
-            vec![
-                PqSeatPin::from_public_key(scheme, &kp0.public_key()).unwrap(),
-                PqSeatPin::from_public_key(scheme, &kp1.public_key()).unwrap(),
-                PqSeatPin::from_public_key(scheme, &kp2.public_key()).unwrap(),
-            ],
-        )
-        .unwrap();
+        // 4. A `pqtlsn/statement` v1 signed by two of three pinned ML-DSA-87 seats.
+        let seats: Vec<_> = [[0x11u8; 32], [0x12; 32], [0x13; 32]].iter().map(seat_key_pair).collect();
+        let seat_pins: Vec<[u8; 32]> = seats.iter().map(|(pk, _)| seat_key_digest(pk)).collect();
         let server_id = [0x7E; 32];
         let template = [0x8F; 32];
-        let wire_stmt = PqTlsnWireStatement {
-            sid: [0x01; 32],
-            context: [0x02; 32],
-            time_unix: 1_797_200_000,
-            group: 0x11EC,
-            suite: 0x1303,
-            server_id,
-            template,
-            req_commit: [0x03; 32],
-            sats_commit: [0x04; 32],
-            seat_keys: [0x05; 32],
-            share_root: [0x06; 32],
+        let statement = Statement::Shared(Shared {
+            core: Core {
+                sid: [0x01; 32],
+                context: [0x02; 32],
+                time_unix: 1_797_200_000,
+                group: 0x11EC,
+                suite: 0x1303,
+                server_id,
+                template,
+                req_commit: [0x03; 32],
+                sats_commit: [0x04; 32],
+                seat_keys: seat_pins_digest(&seat_pins),
+                share_root: [0x06; 32],
+            },
             engine: 1,
             binding: 2,
             split: 1,
             seats: 3,
             threshold: 2,
             transcript_id: [0x07; 32],
-            release: PqTlsnWireRelease::Relayed {
-                resp_commit: [0x08; 32],
-            },
-        };
-        let d_stmt = wire_stmt.digest();
-        let endorsements = vec![
-            PqTlsnSeatEndorsement {
-                seat: 0,
-                scheme,
-                public_key: kp0.public_key().to_vec(),
-                signature: kp0.sign(0, &d_stmt, &[0x31; 20]).unwrap(),
-            },
-            PqTlsnSeatEndorsement {
-                seat: 2,
-                scheme,
-                public_key: kp2.public_key().to_vec(),
-                signature: kp2.sign(0, &d_stmt, &[0x32; 20]).unwrap(),
-            },
+            release: Release::Relayed { resp_commit: [0x08; 32] },
+        })
+        .to_bytes()
+        .to_vec();
+        let signatures = vec![
+            seat_sign(0, &seats[0].0, &seats[0].1, &statement).unwrap(),
+            seat_sign(2, &seats[2].0, &seats[2].1, &statement).unwrap(),
         ];
-        let pq_commit48 = pqtlsn_statement_commit48(0x5051_544C_534E, &wire_stmt);
+        let pq_commit48 = pqtlsn_statement_commit48(0x5051_544C_534E, &statement);
         let pin_pq = SemBusPredicatePin {
             bus_schema: 0x5051_544C_534E,
             required_commit48: Some(pq_commit48),
             kind: SemBusPredicateKind::PqTlsnFact {
-                committee,
+                seat_pins,
                 expected_server_id: server_id,
                 expected_template: Some(template),
                 min_timestamp: 1_797_100_000,
@@ -1399,10 +1377,7 @@ mod tests {
         };
         let dis_pq = SemBusPredicateDischarge {
             commit48: pq_commit48,
-            payload: SemBusDischargePayload::PqTlsnFact {
-                wire_statement: wire_stmt,
-                endorsements,
-            },
+            payload: SemBusDischargePayload::PqTlsnFact { statement, signatures },
         };
 
         let mut host = make_host(profile);

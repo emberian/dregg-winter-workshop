@@ -44,7 +44,6 @@
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
-use dreggference_wire::mldsa44::mldsa44_verify;
 use dsig_binfield::{BIN_DIGEST_BYTES, BinDigest, BinTarget, BinZkProfile};
 use dsig_field::keccak::turboshake256;
 use dsig_field::rng::XofRng;
@@ -55,11 +54,7 @@ use dsig_slab::blinded_port::{
     verify_blinded_port_composition,
 };
 use dsig_slab::slab_circuit::LoadedSlabCircuit;
-use panzk_zktls::pqtlsn_bridge::{
-    JORTS_EV80_PK_LEN, PQTLSN_STATEMENT_MLDSA_CONTEXT, PQTLSN_STATEMENT_SHARED_LEN, PqSeatPin,
-    PqSeatScheme, PqTlsnCommittee, PqTlsnSeatEndorsement, PqTlsnWireStatement, jorts_ev80_verify,
-    pq_seat_key_hash,
-};
+use panzk_zktls::pqtlsn_receipt::{SeatSignature, pqtlsn_wire, read_shared_statement, statement_digest, verify_signed_statement};
 
 use crate::bushel_host::{
     AssetDelta, AuthGrant, BushelId, CapTurn, Digest50, InstanceId, PrincipalId, digest50,
@@ -387,10 +382,10 @@ pub fn derive_bound_port_salt(
     }
 }
 
-/// Canonical 48-byte `DRGLINK/BUS/v1` commitment derived from a `(t, N)` quorum-attested
-/// `pqtlsn/statement` v1 [`PqTlsnWireStatement`].
-pub fn pqtlsn_statement_commit48(bus_schema: u64, stmt: &PqTlsnWireStatement) -> BinDigest {
-    let d = stmt.digest();
+/// Canonical 48-byte `DRGLINK/BUS/v1` commitment of a signed `pqtlsn/statement` v1, from its
+/// Keccak-256 digest (`pqtlsn_mpc::quorum::statement_digest`).
+pub fn pqtlsn_statement_commit48(bus_schema: u64, statement: &[u8]) -> BinDigest {
+    let d = statement_digest(statement);
     let words: [u64; 4] =
         core::array::from_fn(|i| u64::from_le_bytes(d[8 * i..8 * (i + 1)].try_into().unwrap()));
     crate::bus_commit256_to_digest48(bus_schema, words)
@@ -416,9 +411,12 @@ pub enum SemBusPredicateKind {
         env_root: BinDigest,
         goal_expr_hash: BinDigest,
     },
-    /// Post-quantum `(t, N)` notary-committee `pqtlsn/statement` v1 attested web fact.
+    /// A fact a pqtlsn notary signed: a `pqtlsn/statement` v1 signed by at least its threshold of
+    /// the pinned seats (ML-DSA-87 under `pqtlsn/statement/v1`).
     PqTlsnFact {
-        committee: PqTlsnCommittee,
+        /// SHA3-256 of each seat's ML-DSA-87 key, seat by seat; their
+        /// `pqtlsn_wire::digest::seat_keys` must be the statement's `seat_keys`.
+        seat_pins: Vec<[u8; 32]>,
         expected_server_id: [u8; 32],
         expected_template: Option<[u8; 32]>,
         min_timestamp: u64,
@@ -479,18 +477,16 @@ impl SemBusPredicatePin {
                 out.raw(goal_expr_hash);
             }
             SemBusPredicateKind::PqTlsnFact {
-                committee,
+                seat_pins,
                 expected_server_id,
                 expected_template,
                 min_timestamp,
                 max_timestamp,
             } => {
                 out.u8(3);
-                out.usize(committee.threshold());
-                out.u32(u32::try_from(committee.size()).expect("committee size fits u32"));
-                for seat in committee.seats() {
-                    out.raw(&seat.scheme.tag_bytes());
-                    out.raw(&seat.key_hash);
+                out.u32(u32::try_from(seat_pins.len()).expect("seat count fits u32"));
+                for pin in seat_pins {
+                    out.raw(pin);
                 }
                 out.raw(expected_server_id);
                 match expected_template {
@@ -542,18 +538,12 @@ impl SemBusPredicatePin {
                 SemBusPredicateKind::ZoleanTheorem { domain, env_root, goal_expr_hash }
             }
             3 => {
-                let threshold = r.usize()?;
-                let n = r.count(52, 255)?;
-                let mut seats = Vec::with_capacity(n);
+                let n = r.count(32, usize::from(pqtlsn_wire::statement::MAX_SEATS))?;
+                let mut seat_pins = Vec::with_capacity(n);
                 for _ in 0..n {
-                    let tag: [u8; 2] = r.arr()?;
-                    let scheme = PqSeatScheme::from_tag_bytes(tag)
-                        .ok_or(WireError::Invalid("PqSeatScheme tag"))?;
-                    let key_hash: Digest50 = r.arr()?;
-                    seats.push(PqSeatPin { scheme, key_hash });
+                    let pin: [u8; 32] = r.arr()?;
+                    seat_pins.push(pin);
                 }
-                let committee = PqTlsnCommittee::new(threshold, seats)
-                    .map_err(|_| WireError::Invalid("PqTlsnCommittee"))?;
                 let expected_server_id: [u8; 32] = r.arr()?;
                 let expected_template = if r.flag()? {
                     let t: [u8; 32] = r.arr()?;
@@ -564,7 +554,7 @@ impl SemBusPredicatePin {
                 let min_timestamp = r.u64()?;
                 let max_timestamp = r.u64()?;
                 SemBusPredicateKind::PqTlsnFact {
-                    committee,
+                    seat_pins,
                     expected_server_id,
                     expected_template,
                     min_timestamp,
@@ -587,9 +577,10 @@ pub enum SemBusDischargePayload {
     },
     DefeasiblePolicy(Box<DefeasiblePolicyCert>),
     ZoleanTheorem(Box<ZoleanCert>),
+    /// The signed statement's bytes (355 for a shared handshake) and the seats' signatures.
     PqTlsnFact {
-        wire_statement: PqTlsnWireStatement,
-        endorsements: Vec<PqTlsnSeatEndorsement>,
+        statement: Vec<u8>,
+        signatures: Vec<SeatSignature>,
     },
 }
 
@@ -642,15 +633,14 @@ impl SemBusPredicateDischarge {
                 out.u8(2);
                 out.blob(&cert.to_bytes());
             }
-            SemBusDischargePayload::PqTlsnFact { wire_statement, endorsements } => {
+            SemBusDischargePayload::PqTlsnFact { statement, signatures } => {
                 out.u8(3);
-                out.raw(&wire_statement.to_bytes());
-                out.u32(u32::try_from(endorsements.len()).expect("endorsements fit u32"));
-                for e in endorsements {
-                    out.usize(e.seat);
-                    out.raw(&e.scheme.tag_bytes());
-                    out.blob(&e.public_key);
-                    out.blob(&e.signature);
+                out.blob(statement);
+                out.u32(u32::try_from(signatures.len()).expect("signatures fit u32"));
+                for s in signatures {
+                    out.usize(s.seat);
+                    out.blob(&s.public_key);
+                    out.blob(&s.signature);
                 }
             }
         }
@@ -718,26 +708,17 @@ impl SemBusPredicateDischarge {
                 SemBusDischargePayload::ZoleanTheorem(Box::new(cert))
             }
             3 => {
-                let raw_stmt = r.take(PQTLSN_STATEMENT_SHARED_LEN)?;
-                let wire_statement = PqTlsnWireStatement::from_bytes(raw_stmt)
-                    .map_err(|_| WireError::Invalid("PqTlsnWireStatement"))?;
-                let n = r.count(16, 255)?;
-                let mut endorsements = Vec::with_capacity(n);
+                let statement = r.blob(pqtlsn_wire::statement::MAX_LEN)?.to_vec();
+                read_shared_statement(&statement).map_err(|_| WireError::Invalid("pqtlsn/statement"))?;
+                let n = r.count(16, usize::from(pqtlsn_wire::statement::MAX_SEATS))?;
+                let mut signatures = Vec::with_capacity(n);
                 for _ in 0..n {
                     let seat = r.usize()?;
-                    let tag: [u8; 2] = r.arr()?;
-                    let scheme = PqSeatScheme::from_tag_bytes(tag)
-                        .ok_or(WireError::Invalid("PqSeatScheme tag"))?;
                     let public_key = r.blob(16_384)?.to_vec();
                     let signature = r.blob(32_768)?.to_vec();
-                    endorsements.push(PqTlsnSeatEndorsement {
-                        seat,
-                        scheme,
-                        public_key,
-                        signature,
-                    });
+                    signatures.push(SeatSignature { seat, public_key, signature });
                 }
-                SemBusDischargePayload::PqTlsnFact { wire_statement, endorsements }
+                SemBusDischargePayload::PqTlsnFact { statement, signatures }
             }
             _ => return Err(WireError::Invalid("SemBusDischargePayload tag")),
         };
@@ -871,86 +852,34 @@ impl SemBusPredicateDischarge {
             }
             (
                 SemBusPredicateKind::PqTlsnFact {
-                    committee,
+                    seat_pins,
                     expected_server_id,
                     expected_template,
                     min_timestamp,
                     max_timestamp,
                 },
-                SemBusDischargePayload::PqTlsnFact { wire_statement, endorsements },
+                SemBusDischargePayload::PqTlsnFact { statement, signatures },
             ) => {
-                if &wire_statement.server_id != expected_server_id {
+                let (st, _signers) = verify_signed_statement(statement, seat_pins, signatures)
+                    .map_err(|e| CoReceiptError::SemBusPredicateRejected(format!("PqTlsnFact: {e:?}")))?;
+                if &st.core.server_id != expected_server_id {
                     return Err(CoReceiptError::SemBusPredicateRejected(
                         "PqTlsnFact server_id mismatch".into(),
                     ));
                 }
                 if let Some(req_tmpl) = expected_template {
-                    if &wire_statement.template != req_tmpl {
+                    if &st.core.template != req_tmpl {
                         return Err(CoReceiptError::SemBusPredicateRejected(
                             "PqTlsnFact template mismatch".into(),
                         ));
                     }
                 }
-                if wire_statement.time_unix < *min_timestamp || wire_statement.time_unix > *max_timestamp {
+                if st.core.time_unix < *min_timestamp || st.core.time_unix > *max_timestamp {
                     return Err(CoReceiptError::SemBusPredicateRejected(
                         "PqTlsnFact timestamp outside window".into(),
                     ));
                 }
-                if endorsements.len() < committee.threshold() {
-                    return Err(CoReceiptError::SemBusPredicateRejected(
-                        "PqTlsnFact endorsements below committee threshold".into(),
-                    ));
-                }
-                let encoded = wire_statement.to_bytes();
-                let stmt_digest = wire_statement.digest();
-                let seats = committee.seats();
-                let mut prev_seat = None;
-                for e in endorsements {
-                    if prev_seat.is_some_and(|p| e.seat <= p) {
-                        return Err(CoReceiptError::SemBusPredicateRejected(
-                            "PqTlsnFact endorsements not strictly ascending".into(),
-                        ));
-                    }
-                    prev_seat = Some(e.seat);
-                    let Some(pin_seat) = seats.get(e.seat) else {
-                        return Err(CoReceiptError::SemBusPredicateRejected(
-                            "PqTlsnFact seat index out of range".into(),
-                        ));
-                    };
-                    if pin_seat.scheme != e.scheme
-                        || e.public_key.len() != e.scheme.public_key_len()
-                        || e.signature.len() != e.scheme.signature_len()
-                        || pq_seat_key_hash(e.scheme, &e.public_key) != pin_seat.key_hash
-                    {
-                        return Err(CoReceiptError::SemBusPredicateRejected(
-                            "PqTlsnFact seat key or scheme does not match committee pin".into(),
-                        ));
-                    }
-                    let sig_ok = match e.scheme {
-                        PqSeatScheme::MlDsa87 => {
-                            wire_statement.verify_mldsa87(&e.public_key, &e.signature)
-                        }
-                        PqSeatScheme::MlDsa44 => mldsa44_verify(
-                            &e.public_key,
-                            &encoded,
-                            PQTLSN_STATEMENT_MLDSA_CONTEXT,
-                            &e.signature,
-                        ),
-                        PqSeatScheme::JortsEv80 { height } => {
-                            let pk: &[u8; JORTS_EV80_PK_LEN] =
-                                e.public_key.as_slice().try_into().unwrap();
-                            jorts_ev80_verify(pk, usize::from(height), &stmt_digest, &e.signature)
-                                .is_some()
-                        }
-                    };
-                    if !sig_ok {
-                        return Err(CoReceiptError::SemBusPredicateRejected(format!(
-                            "PqTlsnFact seat {} signature invalid",
-                            e.seat
-                        )));
-                    }
-                }
-                if pqtlsn_statement_commit48(pin.bus_schema, wire_statement) != self.commit48 {
+                if pqtlsn_statement_commit48(pin.bus_schema, statement) != self.commit48 {
                     return Err(CoReceiptError::SemBusPredicateRejected(
                         "PqTlsnFact commit48 does not match attested statement".into(),
                     ));

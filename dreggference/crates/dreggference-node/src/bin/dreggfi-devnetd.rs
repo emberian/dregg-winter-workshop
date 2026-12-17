@@ -5291,7 +5291,7 @@ fn handle_pqtlsn_fiat_coreceipt(state: &Arc<Mutex<DaemonState>>, body: &Value) -
             return (400, json!({"error": format!("pqtlsn seat {} PQ signature invalid", e.seat)}));
         }
     }
-    let commit48 = pqtlsn_statement_commit48(SCHEMA_PQTLSN_ORACLE_V1, &wire_stmt);
+    let commit48 = pqtlsn_statement_commit48(SCHEMA_PQTLSN_ORACLE_V1, &wire_stmt.to_bytes());
 
     let mut st = state.lock().unwrap();
     if st.fiat_escrow_pos(&escrow_id).map_or(true, |p| st.ledger.fiat_escrows[p].claimed) {
