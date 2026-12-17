@@ -1,6 +1,6 @@
 //! Time the committed Twist argument on a random trace and print one JSON object.
 //!
-//!     cargo run --release -p dsig-twist --example twist_bench -- <log_t> <log_k> <d> [classical|qrom]
+//!     cargo run --release -p dsig-twist --example twist_bench -- <log_t> <log_k> <d> [e80|classical|qrom]
 //!
 //! Phases: `commit` (pack and commit every column), `prove` (the Twist sum-checks), `open` (the
 //! batched opening of the claims they leave), `verify` (Twist verifier, then the opening).
@@ -21,10 +21,11 @@ use dsig_twist::{Cycle, Init, TwistParams, TwistWitness, prove, verify};
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let num = |i: usize| -> usize { args.get(i).and_then(|s| s.parse().ok()).expect("usage: <log_t> <log_k> <d> [classical|qrom]") };
+    let num = |i: usize| -> usize { args.get(i).and_then(|s| s.parse().ok()).expect("usage: <log_t> <log_k> <d> [e80|classical|qrom]") };
     let (log_t, log_k, d) = (num(0), num(1), num(2));
     let target = match args.get(3).map(String::as_str).filter(|a| !a.starts_with("--")) {
-        None | Some("classical") => BinTarget::Classical128,
+        None | Some("e80") => BinTarget::Everyday80,
+        Some("classical") => BinTarget::Classical128,
         Some("qrom") => BinTarget::Qrom128,
         Some(other) => panic!("unknown target {other}"),
     };
@@ -83,7 +84,11 @@ fn main() {
          \"twist_proof_bytes\":{},\"opening_bytes\":{},\"proof_bytes\":{},\
          \"opcount\":{},\"prove_ext_mul_per_cycle\":{ext_mul:.1},\"prove_ext_scalar_mul_per_cycle\":{ext_scalar_mul:.1}}}",
         params.digits,
-        if target == BinTarget::Qrom128 { "qrom" } else { "classical" },
+        match target {
+            BinTarget::Qrom128 => "qrom",
+            BinTarget::Classical128 => "classical",
+            _ => "e80",
+        },
         dsig_field::par::threads(),
         params.bits_per_cycle(),
         committed.layout.bit_vars,
