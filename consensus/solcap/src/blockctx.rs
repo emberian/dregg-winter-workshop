@@ -132,8 +132,15 @@ pub fn vote_row(vote: Key, stake: u64, a: &Account) -> Option<VoteRow> {
     }
 }
 
+/// The staked vote accounts of an epoch's stakes, as Firedancer loads them from a snapshot
+/// (`fd_ssload.c`: the T-1 set refuses an entry without stake).
 pub fn vote_rows(es: &EpochStakes) -> Vec<VoteRow> {
-    let mut rows: Vec<VoteRow> = es.vote_accounts.iter().filter_map(|(k, stake, a)| vote_row(*k, *stake, a)).collect();
+    let mut rows: Vec<VoteRow> = es
+        .vote_accounts
+        .iter()
+        .filter(|(_, stake, _)| *stake > 0)
+        .filter_map(|(k, stake, a)| vote_row(*k, *stake, a))
+        .collect();
     rows.sort_by(|a, b| a.vote.cmp(&b.vote));
     rows
 }
