@@ -273,8 +273,11 @@ fn main() -> std::io::Result<()> {
     // At most 32 simultaneous 8 MiB request bodies behind Caddy.
     let slots = Arc::new(Semaphore::new(32));
     for connection in server.incoming() {
-        if let Err(error) = dispatch(connection?, agent.clone(), slots.clone()) {
+        if let Err(error) =
+            connection.and_then(|socket| dispatch(socket, agent.clone(), slots.clone()))
+        {
             eprintln!("Gateway unable to accept connection: {error}");
+            std::thread::sleep(Duration::from_millis(50));
         }
     }
     Ok(())
