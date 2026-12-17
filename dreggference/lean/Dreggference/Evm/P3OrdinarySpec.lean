@@ -18,8 +18,9 @@ characteristic two:
 * `constantVal_spec`: `constantVal s03 (inputs u v g pub) (fixedVal (inputs u v g pub)) = ordConst pub u g`.
 
 The proofs never evaluate `words`, `copies` or `entries`: they split the 2^14
-ordinary rows by kind (`rows_split`) with the one fact about the graph that is
-a hypothesis, `P3S03Program.Layout`, and `words_length`.
+ordinary rows by kind (`rows_split`) with two facts about the graph proved
+from its structure: `P3S03Program.layout` (the copies fit before the statement
+rows) and `words_length`.
 -/
 namespace Dreggference.Evm.P3OrdinaryTape
 set_option autoImplicit false
@@ -452,7 +453,7 @@ theorem rowAt_tail (pub : List (BitVec 64)) {g : Nat} (h : publicAt + 44 < g) :
 
 /-- **The 2^14 ordinary rows by kind**: the relocated rows, the copies, the
 44 statement rows and the zero row. Every other ordinary row is `zeroRow`. -/
-theorem rows_split (lay : Layout) (pub : List (BitVec 64)) (F : Nat → SlabAndRow → R)
+theorem rows_split (pub : List (BitVec 64)) (F : Nat → SlabAndRow → R)
     (hz : ∀ k, F k zeroRow = zero) :
     sumTo (fun k => F k (rowAt pub (start + k))) (2 ^ 14) =
       add (add (add (sumTo (fun i => F i (words.getD i zeroRow)) words.length)
@@ -467,7 +468,7 @@ theorem rows_split (lay : Layout) (pub : List (BitVec 64)) (F : Nat → SlabAndR
   have hpr : publicRow = 4608 := rfl
   have h14 : (2 : Nat) ^ 14 = 16384 := rfl
   have hW := words_length
-  have hC : copies.length ≤ 512 := lay
+  have hC : copies.length ≤ 512 := layout
   have point : ∀ k, F k (rowAt pub (start + k)) =
       add (add (add (window 0 words.length (fun i => F i (words.getD i zeroRow)) k)
           (window 4096 copies.length (fun i => F (copyRow + i)
@@ -524,10 +525,10 @@ private theorem add_congr {a b c d : R} (h1 : a = b) (h2 : c = d) : add a c = ad
   rw [h1, h2]
 
 /-- **`entries` is the rows' entries, row by row**, for any value of an entry. -/
-theorem entries_rows (lay : Layout) (pub : List (BitVec 64)) (E : Nat × SlabShiftOp × Nat × Nat → R) :
+theorem entries_rows (pub : List (BitVec 64)) (E : Nat × SlabShiftOp × Nat × Nat → R) :
     total (entries.map E) =
       sumTo (fun k => total ((rowEntries (rowAt pub (start + k)) k).map E)) (2 ^ 14) := by
-  rw [rows_split lay pub (fun k r => total ((rowEntries r k).map E)) (fun k => rfl)]
+  rw [rows_split pub (fun k r => total ((rowEntries r k).map E)) (fun k => rfl)]
   unfold entries
   rw [List.map_append, List.map_append, total_append, total_append, total_zipIdx zeroRow,
     total_zipIdx (0, 0), List.map_map, total_range, add_assoc _ (sumTo _ 44)]
@@ -597,8 +598,8 @@ For every gate point `u`, table point `v`, `gamma` and statement, in every
 ring of characteristic two, the sum the tape's matrix form is built from,
 on the inputs the EVM interpreter places, is the extension of the ordinary
 gates' weights in `P3S03Program.system` at the table point without its share
-coordinate. `lay` is evaluated by `P3S03Graph.fits` on every build. -/
-theorem matrixVal_spec (two : ∀ x : R, add x x = zero) (lay : Layout) (u v : List R) (g : R)
+coordinate. -/
+theorem matrixVal_spec (two : ∀ x : R, add x x = zero) (u v : List R) (g : R)
     (pub : List (BitVec 64)) (hu : u.length = 22) (hv : v.length = 23) :
     matrixVal s03 (inputs u v g pub) = ordMatrix pub u g (v.take 22) := by
   have e1 : ordMatrix pub u g (v.take 22) = mle (fun j => mle (fun i => ordW pub g i j) u) (v.take 22) :=
@@ -631,16 +632,15 @@ theorem matrixVal_spec (two : ∀ x : R, add x x = zero) (lay : Layout) (u v : L
     rw [← row_matrix two s03_ok (inputs u v g pub), rV_inputs u v g pub hu, uLoV_inputs u v g pub hu,
       gamma_inputs, vLoV_inputs u v g pub hv, sV_inputs u v g pub hv, tab_eq two]
   rw [sumTo_congr _ (fun k _ => rowk k)]
-  rw [matrixVal, topVal_s03, s03_entries, entries_rows lay pub, (top_inputs u v g pub).1, (top_inputs u v g pub).2]
+  rw [matrixVal, topVal_s03, s03_entries, entries_rows pub, (top_inputs u v g pub).1, (top_inputs u v g pub).2]
   ac_rfl
 
 /-- **The constant sum over `constEntries` and the fixed rows is the ordinary
 gates' constant.** For every gate point `u`, `gamma` and statement, in every
 ring of characteristic two, the sum the tape's constant form is built from,
 on the inputs the EVM interpreter places, is the extension of the ordinary
-gates' side constants in `P3S03Program.system`. `lay` is evaluated by
-`P3S03Graph.fits` on every build. -/
-theorem constantVal_spec (two : ∀ x : R, add x x = zero) (lay : Layout) (u v : List R) (g : R)
+gates' side constants in `P3S03Program.system`. -/
+theorem constantVal_spec (two : ∀ x : R, add x x = zero) (u v : List R) (g : R)
     (pub : List (BitVec 64)) (hu : u.length = 22) :
     constantVal s03 (inputs u v g pub) (fixedVal (inputs u v g pub)) = ordConst pub u g := by
   have e1 : ordConst pub u g =
@@ -653,7 +653,7 @@ theorem constantVal_spec (two : ∀ x : R, add x x = zero) (lay : Layout) (u v :
     intro k
     rw [← row_const two s03_ok (inputs u v g pub), rV_inputs u v g pub hu, uLoV_inputs u v g pub hu,
       gamma_inputs, tab_eq two]
-  rw [sumTo_congr _ (fun k _ => rowk k), rows_split lay pub (rowConst s03 (inputs u v g pub))
+  rw [sumTo_congr _ (fun k _ => rowk k), rows_split pub (rowConst s03 (inputs u v g pub))
     (rowConst_zero _)]
   rw [constantVal, topVal_s03, s03_constEntries, fixedVal, constEntries_rows, total_range, total_range, total_range, (top_inputs u v g pub).1,
     (top_inputs u v g pub).2]

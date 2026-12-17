@@ -38,9 +38,11 @@ onward, as the prover does. `laws` proves both of `NativePaymentSound.Laws` for 
 at every table, and `sound_joinsplit` gives the interactive bound for it: unless the
 committed table carries a valid JoinSplit for the statement, at most 137 |S|^68 of the
 |S|^69 challenge tuples pass with an authenticated opening, plus those where the opening is
-false. Still assumed there: the copy count fits its gate range (evaluated on every build,
-not proved), the committed table is a table of bits, the opening error, and that the Rust
-and EVM wiring evaluators compute the multilinear extension of the program's weights.
+false. Nothing about the concrete graph is assumed: `layout` proves from the checkpoint
+structure that the 384 copies fit their 512-row gate range. Still assumed there: the
+committed table is a table of bits, the opening error, and that the Rust and EVM wiring
+evaluators compute the multilinear extension of the program's weights. `P3S03Rounds.close_closed`
+puts that extension in closed form (round gates, ordinary tape registers, masks).
 
 The [ExitP graph](../../lean/Dreggference/Evm/ExitP.json) is authored in Lean as well:
 [P3ExitGraph.lean](../../lean/Dreggference/Evm/P3ExitGraph.lean) lists its 528 Keccak rounds

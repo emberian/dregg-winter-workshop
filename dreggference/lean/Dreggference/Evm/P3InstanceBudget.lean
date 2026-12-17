@@ -28,8 +28,7 @@ is proved today about the two concrete programs, `P3S03Program.system` and
 What the budget still asks and nothing proves: a bound at every prefix of
 the transcript (the state function behind `Covered`; `s03_bits` counts
 complete challenge tuples), the opening's own error, and the reductions from
-the hashed transcript to the interactive experiment. `Layout` in the S03
-theorem is evaluated on every build by `P3S03Graph.fits`.
+the hashed transcript to the interactive experiment.
 -/
 namespace Dreggference.Evm.P3InstanceBudget
 set_option autoImplicit false
@@ -61,18 +60,17 @@ theorem bits_of_count {a f c d bits k : Nat} (hc : c ≤ 2 ^ k) (hk : k ≤ bits
 variable {R : Type} [LawfulIntegralDomain R] [DecidableEq R]
 
 /-- **S03 at a field of `2^bits` elements.** The hypotheses are those of
-`P3S03Program.sound`: `lay` is evaluated by `P3S03Graph.fits`, `hz` is a
-property of the binary commitment, and the opening's error is the last
+`P3S03Program.sound`: `hz` is a property of the binary commitment, and the opening's error is the last
 term. -/
 theorem s03_bits (two : ∀ x : R, add x x = zero) {S : List R} (hS : S.Nodup) {bits : Nat}
     (size : S.length = 2 ^ bits) (hb : 8 ≤ bits) (basis : Nat → R) {pub : List (BitVec 64)}
-    (hp : pub.length = 44) (lay : P3S03Program.Layout) (w : Nat → BitVec 64) (z : Nat → R)
+    (hp : pub.length = 44) (w : Nat → BitVec 64) (z : Nat → R)
     (hz : logical z = P3S03Program.bits w) (A : Strategy R) (O : Opening R)
     (bad : ¬ P3S03Graph.Sat pub w) :
     ((tuples S 69).filter (authenticated (P3S03Program.system basis pub).program A O)).length *
         2 ^ (bits - 8) ≤
       (2 ^ bits) ^ 69 + ((tuples S 69).filter (falseOpening z O)).length * 2 ^ (bits - 8) := by
-  have h := P3S03Program.sound two hS basis hp lay w z hz A O bad
+  have h := P3S03Program.sound two hS basis hp w z hz A O bad
   rw [size] at h
   exact bits_of_count (c := 137) (d := 68) (k := 8) (by decide) hb h
 
