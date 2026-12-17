@@ -52,7 +52,7 @@ log() { printf '%s %s\n' "$(date '+%H:%M:%S')" "$*" >> "$ST/serve.log"; }
 # ---------------------------------------------------------------------------------------------
 hdest() { case $1 in hbox) echo hbox ;; persvati) echo persvati-lan ;; esac; }
 hroot() { case $1 in hbox) echo /home/hbox/lanes/dww-integ ;; persvati) echo /home/ember/mdpool/dww-integ ;; esac; }
-hfloor() { case $1 in hbox) echo 30 ;; persvati) echo 60 ;; esac; }
+hfloor() { case $1 in hbox) echo 60 ;; persvati) echo 60 ;; esac; }   # GB free on / below which no job starts
 SSHO=(-o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=4
   -o ControlMaster=auto -o "ControlPath=$ST/cm-%h" -o ControlPersist=10m)
 # Every call is bounded: a wedged connection (the Mac's session crashed at 12:11 and the shared
@@ -708,6 +708,8 @@ stall_watch() { # the fast loop silent 15 min, or the slow loop 90 min: the root
     # shellcheck disable=SC2086
     last=$(stat -f %m $f "$ST/serve-started" 2>/dev/null | sort -n | tail -1)
     [ $(( now - ${last:-$now} )) -ge "$limit" ] || continue
+    # A lane's quiet window on persvati holds the fast loop by design; it is not a stall.
+    [ "$which" = fast ] && hssh persvati "read -r u _ < ~/.swarm-slots/quiet 2>/dev/null && [ \"\$u\" -gt \$(date +%s) ]" < /dev/null 2>/dev/null && continue
     a=$(stat -f %m "$ST/stall-alarm.$which" 2>/dev/null || echo 0)
     [ "$a" -gt "${last:-0}" ] && [ $(( now - a )) -lt 1800 ] && continue
     touch "$ST/stall-alarm.$which"
@@ -800,6 +802,7 @@ write_verdict() { # from the loops' state files; called by each loop when it fin
   {
     echo "Written $(date '+%H:%M:%S'). HEAD $(cd "$REPO" && git log -1 --format='%h %s' | cut -c1-100)"
     echo "Boxes ($(date -r "$ST/boxes.txt" '+%H:%M' 2>/dev/null)): $(paste -sd ';' "$ST/boxes.txt" 2>/dev/null | sed 's/;/; /')"
+    local hb; for hb in hbox persvati; do [ -d "$ST/disk-low.$hb" ] && echo "DISK: $hb is under its $(hfloor "$hb") GB floor; no job of mine starts there until it is above it (since $(date -r "$ST/disk-low.$hb" '+%H:%M'))"; done
     n=$(grep -cE '^[^ ]+:[0-9]+:[0-9]+: error' "$ST/latest-errors.txt")
     if grep -q ': green,' "$ST/latest-errors.txt"; then
       echo "Compile: GREEN (fast pass ${fid:-?} of the working tree, ${fsecs:-?} s)"
