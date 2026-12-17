@@ -51,6 +51,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use dark_3pc_core::par::par_map;
 pub use dark_nonlin::turboshake::turboshake256;
+use dsig_field::keccak::TurboShake256;
 use dsig_field::poly::{eq_eval as dsig_eq_eval, eq_table as dsig_eq_table};
 use dsig_field::transcript::Transcript as DsigTranscript;
 use dsig_lattice_pcs::commit::AkitaCommitment;
@@ -1332,19 +1333,26 @@ pub fn eval_w_mle_point(w: &PackedFourRussiansTernary, r2: &[B61Ext5], r3: &[B61
 // Thaler MatMul Sumcheck + `Standard128` `Akita` Weight PCS Opening (`F1.1a`)
 // =================================================================================================
 
+// Keep the canonical little-endian representation independent of host
+// layout. Eight rate blocks amortize absorption without staging a full matrix.
+fn absorb_le_words<T>(hash: &mut TurboShake256, values: &[T], encode: impl Fn(&T) -> [u8; 8]) {
+    let mut buf = [0u8; 8 * dsig_field::keccak::RATE];
+    for chunk in values.chunks(buf.len() / 8) {
+        let bytes = &mut buf[..chunk.len() * 8];
+        for (dst, value) in bytes.chunks_exact_mut(8).zip(chunk) {
+            dst.copy_from_slice(&encode(value));
+        }
+        hash.absorb(bytes);
+    }
+}
+
 /// Commit to an `Fp61` matrix/vector slice (`rows x cols`) using `TurboSHAKE256`.
 pub fn commit_fp_matrix(tag: &[u8], rows: usize, cols: usize, data: &[Fp]) -> [u8; 32] {
     assert_eq!(data.len(), rows * cols);
-    let mut inp = Vec::with_capacity(tag.len() + 16 + 8 * data.len());
-    inp.extend_from_slice(tag);
-    inp.extend_from_slice(&(rows as u64).to_le_bytes());
-    inp.extend_from_slice(&(cols as u64).to_le_bytes());
-    for &x in data {
-        inp.extend_from_slice(&x.value().to_le_bytes());
-    }
-    let mut h = [0u8; 32];
-    turboshake256(&inp, 0x1F, &mut h);
-    h
+    let mut hash = TurboShake256::new(0x1F);
+    hash.absorb(tag).absorb_u64(rows as u64).absorb_u64(cols as u64);
+    absorb_le_words(&mut hash, data, |x| x.value().to_le_bytes());
+    hash.digest32()
 }
 
 /// Degree-3 `(r, g)` scale-product sumcheck reducing `W~(r_2, r_3) = sum_{r, g} eq(r_2, r)

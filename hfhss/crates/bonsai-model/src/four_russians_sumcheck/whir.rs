@@ -217,30 +217,98 @@ impl std::fmt::Debug for WhirModelCheckpoint {
 /// Hash of every matrix's shape, packed trit codes and group scales: what an open-weight
 /// proof binds, recomputable by an auditor holding the weights without any commitment.
 fn open_weight_digest(matrices: &[PackedFourRussiansTernary]) -> [u8; 32] {
-    let mut inp = Vec::with_capacity(OPEN_WEIGHT_DOMAIN.len() + 8 + 32 * matrices.len());
-    inp.extend_from_slice(OPEN_WEIGHT_DOMAIN);
-    inp.extend_from_slice(&(matrices.len() as u64).to_le_bytes());
+    // Preserve the two-level transcript: the outer hash sees one 32-byte
+    // digest per matrix. The inner hash reads the packed trits in place.
+    let mut model = super::TurboShake256::new(0x1F);
+    model.absorb(OPEN_WEIGHT_DOMAIN).absorb_u64(matrices.len() as u64);
     for m in matrices {
-        let mut buf = Vec::with_capacity(17 + m.packed.len() + 8 * m.group_scales_i64.as_ref().map_or(0, |s| s.len()));
-        buf.extend_from_slice(&(m.rows as u64).to_le_bytes());
-        buf.extend_from_slice(&(m.cols as u64).to_le_bytes());
-        buf.extend_from_slice(&m.packed);
-        match &m.group_scales_i64 {
-            Some(sc) => {
-                buf.push(1);
-                for v in sc {
-                    buf.extend_from_slice(&v.to_le_bytes());
+        let mut matrix = super::TurboShake256::new(0x1F);
+        matrix.absorb_u64(m.rows as u64).absorb_u64(m.cols as u64).absorb(&m.packed);
+        matrix.absorb(&[u8::from(m.group_scales_i64.is_some())]);
+        if let Some(scales) = &m.group_scales_i64 {
+            super::absorb_le_words(&mut matrix, scales, |v| v.to_le_bytes());
+        }
+        model.absorb(&matrix.digest32());
+    }
+    model.digest32()
+}
+
+#[cfg(test)]
+mod streaming_tests {
+    use super::*;
+    use crate::four_russians_sumcheck::fp_from_i64;
+
+    // Independent reference for the original, contiguous transcript.
+    fn one_shot(bytes: &[u8]) -> [u8; 32] {
+        let mut digest = [0; 32];
+        turboshake256(bytes, 0x1F, &mut digest);
+        digest
+    }
+
+    #[test]
+    fn streaming_digest_field_matrix_matches_contiguous_bytes() {
+        // 7/8/9 tag bytes + two shape words + 14 field elements give
+        // 135/136/137 bytes. Repeat at subsequent rate and scratch boundaries.
+        for tag in [b"matrix0".as_slice(), b"matrix01", b"matrix012", ACTIVATION_COMMIT_DOMAIN] {
+            for len in [0, 1, 14, 31, 48, 116, 133, 135, 136, 137, 269, 271, 272, 273, 2048] {
+                let data: Vec<_> = (0..len).map(|i| fp_from_i64(i as i64 * 137 - 511)).collect();
+                for (rows, cols) in [(1, len), (len, 1)] {
+                    let mut reference = tag.to_vec();
+                    reference.extend((rows as u64).to_le_bytes());
+                    reference.extend((cols as u64).to_le_bytes());
+                    for value in &data {
+                        reference.extend(value.value().to_le_bytes());
+                    }
+                    assert_eq!(commit_fp_matrix(tag, rows, cols, &data), one_shot(&reference));
                 }
             }
-            None => buf.push(0),
         }
-        let mut h = [0u8; 32];
-        turboshake256(&buf, 0x1F, &mut h);
-        inp.extend_from_slice(&h);
     }
-    let mut out = [0u8; 32];
-    turboshake256(&inp, 0x1F, &mut out);
-    out
+
+    fn contiguous_weights(weights: &[PackedFourRussiansTernary]) -> [u8; 32] {
+        let mut outer = OPEN_WEIGHT_DOMAIN.to_vec();
+        outer.extend((weights.len() as u64).to_le_bytes());
+        for m in weights {
+            let mut bytes = (m.rows as u64).to_le_bytes().to_vec();
+            bytes.extend((m.cols as u64).to_le_bytes());
+            bytes.extend_from_slice(&m.packed);
+            match &m.group_scales_i64 {
+                None => bytes.push(0),
+                Some(scales) => {
+                    bytes.push(1);
+                    for v in scales {
+                        bytes.extend(v.to_le_bytes());
+                    }
+                }
+            }
+            outer.extend(one_shot(&bytes));
+        }
+        one_shot(&outer)
+    }
+
+    #[test]
+    fn streaming_digest_open_weights_match_contiguous_bytes() {
+        let mut matrices = Vec::new();
+        // Four rows pack to one byte per column. With shape and flag,
+        // these unscaled encodings straddle one and two full rate blocks.
+        for cols in [118, 119, 120, 254, 255, 256] {
+            let trits: Vec<_> = (0..4 * cols).map(|i| (i % 3) as i8 - 1).collect();
+            matrices.push(PackedFourRussiansTernary::from_trits(4, cols, &trits).unwrap());
+        }
+        // Partial last strips, signed scales, exact 136-word chunks and tails.
+        for (rows, cols) in [(3, 128), (17, 2048), (33, 2048), (65, 512)] {
+            let trits: Vec<_> = (0..rows * cols).map(|i| ((i / 7) % 3) as i8 - 1).collect();
+            let scales = (0..rows * (cols / 128)).map(|i| (i as i64 - 42) * 65536).collect();
+            matrices.push(PackedFourRussiansTernary::from_trits_with_group128_scales(
+                rows, cols, &trits, scales,
+            ).unwrap());
+        }
+        for count in 0..=matrices.len() {
+            assert_eq!(open_weight_digest(&matrices[..count]), contiguous_weights(&matrices[..count]));
+        }
+        matrices.reverse();
+        assert_eq!(open_weight_digest(&matrices), contiguous_weights(&matrices));
+    }
 }
 
 /// Write matrix `w`'s effective weights into its slot, one 4-row strip per task.
