@@ -29,24 +29,6 @@ theorem number_injective {n : Nat} {x y : Vector UInt8 n}
 
 abbrev Signature := Vector UInt8 96
 
-/-- DOMAIN_SYNC_COMMITTEE (little-endian 7) and the first 28 bytes of the
-fork-data root. `version` is the signing fork version read as a little-endian
-word: mainnet Fulu 06 00 00 00 is `6`, Sepolia Gloas 90 00 00 76 is
-`0x76000090`. -/
-def domain (H : Hash) (version : UInt64) (genesis : Word) : Word :=
-  (chunk 7).extract 0 4 ++ (H (chunk version) genesis).extract 0 28
-
-def message (H : Hash) (version : UInt64) (genesis attested : Word) :=
-  H attested (domain H version genesis)
-
-structure LightHeader where
-  beacon : Header
-  execution : Payload
-  path : List Word
-
-def LightHeader.checked (h : LightHeader) (H : Hash) :=
-  branch H (h.execution.root H) h.path Ssz.execution h.beacon.body = true
-
 structure Update where
   attested : LightHeader
   finalized : LightHeader
@@ -352,16 +334,6 @@ theorem Reference.identifies {H : Hash} {anchor x y : Word}
   · exact eq
   · rw [no] at hit
     contradiction
-
-theorem chunk_injective {x y : UInt64} (eq : chunk x = chunk y) : x = y := by
-  apply Dreggference.Tactics.leBytes_u64_injective
-  apply List.ext_getElem (by simp [Dreggference.Tactics.leBytes_length])
-  intro i hx hy
-  have hi : i < 32 := by
-    rw [Dreggference.Tactics.leBytes_length] at hx
-    omega
-  have h := congrArg (fun b : Word => b[i]'hi) eq
-  simpa [chunk, Dreggference.Tactics.leBytes] using h
 
 def slotPath (H : Hash) (h : Header) := siblings H h.fields 3 0
 

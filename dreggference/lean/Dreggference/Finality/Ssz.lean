@@ -1,19 +1,50 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import Dreggference.Tactics
+import Dsig.Emit.Sha256Bytes
 
 /-! SSZ branches in the Fulu profile of consensus/src/bin/eth_replay/mod.rs.
-The host supplies H = SHA256(left || right) over two 32-byte chunks.
-A conflicting accepted opening produces a collision among the actual pair
-inputs of the two walks. There is no global injectivity axiom for a finite hash.
-Committee selection, signature checks, freshness and canonical decoding remain
-separate obligations. -/
+Definitions take the pair hash as a parameter `H`; SSZ's is `sha`, SHA-256
+of the 64 bytes of two chunks. A conflicting accepted opening produces a
+collision among the actual pair inputs of the two walks. There is no global
+injectivity axiom for a finite hash. Committee selection, signature checks,
+freshness and canonical decoding remain separate obligations. -/
 namespace Dreggference.Finality.Ssz
 
 open Dreggference.Tactics (Digest32 merkleFold)
+open Dsig.Sha256 (sha256)
 set_option autoImplicit false
 
 abbrev Word := Digest32
 abbrev Hash := Word → Word → Word
+
+theorem sha256_length (m : List UInt8) : (sha256 m).length = 32 := by
+  simp only [sha256, Dsig.Sha256.digestBytes, List.length_flatMap]
+  have h (n : Nat) : (Dsig.Sha256.beBytes 4 n).length = 4 := rfl
+  simp only [h]
+  decide
+
+/-- SSZ's pair hash: SHA-256 of the 64 bytes `a ‖ b`. -/
+def sha (a b : Word) : Word :=
+  ⟨(sha256 (a.toList ++ b.toList)).toArray, by simp [sha256_length]⟩
+
+/-- An explicit SHA-256 collision. -/
+def Collision : Prop := ∃ x y : List UInt8, x ≠ y ∧ sha256 x = sha256 y
+
+/-- Equal pair hashes: equal chunks, or a collision of their 64-byte preimages. -/
+theorem sha_binds {a b c d : Word} (h : sha a b = sha c d) : (a = c ∧ b = d) ∨ Collision := by
+  have eq : sha256 (a.toList ++ b.toList) = sha256 (c.toList ++ d.toList) := by
+    have := congrArg (fun v : Word => v.toArray.toList) h
+    simpa [sha] using this
+  by_cases same : a.toList ++ b.toList = c.toList ++ d.toList
+  · obtain ⟨x, y⟩ := List.append_inj same (by simp)
+    exact .inl ⟨Vector.toList_inj.1 x, Vector.toList_inj.1 y⟩
+  · exact .inr ⟨_, _, same, eq⟩
+
+theorem pair_collision {a b c d : Word} (ne : (a, b) ≠ (c, d)) (h : sha a b = sha c d) :
+    Collision := by
+  rcases sha_binds h with ⟨rfl, rfl⟩ | c
+  · exact absurd rfl ne
+  · exact c
 
 /-- Leaf first. A true bit puts the accumulator on the right. -/
 def bits (i : Nat) : Nat → List Bool
@@ -187,6 +218,16 @@ theorem binding {H : Hash} {i : Nat} {x y root : Word} {p q : List Word}
   cases h : findCollision H i x y p q with
   | none => exact .inl (unique (lx.trans ly.symm) (ex.trans ey.symm) h)
   | some v => exact .inr ⟨v, rfl⟩
+
+/-- Two accepted SHA-256 branches to one root at one index open the same leaf, or a
+collision is exhibited. -/
+theorem sha_branch_binds {i : Nat} {x y root : Word} {p q : List Word}
+    (hx : branch sha x p i root = true) (hy : branch sha y q i root = true) :
+    x = y ∨ Collision := by
+  rcases binding hx hy with ⟨e, _⟩ | ⟨v, hv⟩
+  · exact .inl e
+  · obtain ⟨_, ne, eq⟩ := found hv
+    exact .inr (pair_collision (fun e => ne (Prod.ext (congrArg Prod.fst e) (congrArg Prod.snd e))) eq)
 
 /- Fulu field positions. A five-field beacon header has height three.
 The 17-field execution payload header has height five, block_hash at
@@ -617,5 +658,107 @@ theorem handoff_same_state (rotates : checkNext H a s c sp cp = true)
     (s = p.state ∧ sp = p.statePath) ∨
     ∃ v, findCollision H beaconState s p.state sp p.statePath = some v :=
   binding (next_discrete rotates).1 (execution_discrete settles).1
+
+/-! ## Light-client containers and their binding under SHA-256 -/
+
+theorem chunk_injective {x y : UInt64} (eq : chunk x = chunk y) : x = y := by
+  apply Dreggference.Tactics.leBytes_u64_injective
+  apply List.ext_getElem (by simp [Dreggference.Tactics.leBytes_length])
+  intro i hx hy
+  have hi : i < 32 := by
+    rw [Dreggference.Tactics.leBytes_length] at hx
+    omega
+  have h := congrArg (fun b : Word => b[i]'hi) eq
+  simpa [chunk, Dreggference.Tactics.leBytes] using h
+
+/-- Two trees of one depth with the same root have the same leaf at every position, or a
+collision is exhibited. -/
+theorem tree_binds {f g : Nat → Word} {d : Nat} (hd : d < 64) (eq : tree sha f d = tree sha g d)
+    {i : Nat} (hi : i < 2 ^ d) : f i = g i ∨ Collision := by
+  have l := tree_branch sha f d i hd hi
+  have r := tree_branch sha g d i hd hi
+  rw [eq] at l
+  exact sha_branch_binds l r
+
+/-- A beacon block header's root binds all five fields. -/
+theorem header_binds {h g : Header} (eq : h.root sha = g.root sha) : h = g ∨ Collision := by
+  by_cases col : Collision
+  · exact .inr col
+  have field (i : Nat) (hi : i < 8) : h.fields i = g.fields i :=
+    (tree_binds (by decide) eq (by simpa using hi)).resolve_right col
+  have f0 := field 0 (by decide)
+  have f1 := field 1 (by decide)
+  have f2 := field 2 (by decide)
+  have f3 := field 3 (by decide)
+  have f4 := field 4 (by decide)
+  obtain ⟨_, _, _, _, _⟩ := h
+  obtain ⟨_, _, _, _, _⟩ := g
+  simp only [Header.fields] at f0 f1 f2 f3 f4
+  rw [chunk_injective f0, chunk_injective f1, f2, f3, f4]
+  exact .inl rfl
+
+theorem keyRoot_binds {x y : Key} (eq : keyRoot sha x = keyRoot sha y) : x = y ∨ Collision := by
+  unfold keyRoot digest at eq
+  rcases sha_binds eq with ⟨a, b⟩ | c
+  · exact .inl (keyChunks_injective (Prod.ext a b))
+  · exact .inr c
+
+/-- A sync committee's root binds its 512 keys and its aggregate key. -/
+theorem committee_binds {c d : Committee} (eq : c.root sha = d.root sha) : c = d ∨ Collision := by
+  unfold Committee.root at eq
+  rcases sha_binds eq with ⟨vec, agg⟩ | col
+  · by_cases col : Collision
+    · exact .inr col
+    have agg := (keyRoot_binds agg).resolve_right col
+    by_cases all : ∀ i : Fin 512, c.keys i = d.keys i
+    · obtain ⟨_, _⟩ := c
+      obtain ⟨_, _⟩ := d
+      simp only at agg all
+      rw [funext all, agg]
+      exact .inl rfl
+    · obtain ⟨i, ne⟩ := Classical.not_forall.mp all
+      rcases tree_binds (by decide) vec (i := i.val) (by have := i.isLt; simp)
+        with same | col
+      · simp only [Committee.fields, dite_eq_left i.isLt] at same
+        rcases keyRoot_binds same with e | col
+        · exact absurd e ne
+        · exact .inr col
+      · exact .inr col
+  · exact .inr col
+
+/-- The Capella-and-later `LightClientHeader`: a beacon header, the execution payload header of
+its block, and the payload's branch in the block body (`execution_branch`). -/
+structure LightHeader where
+  beacon : Header
+  execution : Payload
+  path : List Word
+
+/-- `is_valid_light_client_header` after Capella: the payload header opens at generalized index
+`25` (`EXECUTION_PAYLOAD_GINDEX`) of the body root. -/
+def LightHeader.checked (h : LightHeader) (H : Hash) :=
+  branch H (h.execution.root H) h.path Ssz.execution h.beacon.body = true
+
+/-- Two checked light-client headers over the same block body carry the same execution state
+root, or a collision is exhibited. -/
+theorem stateRoot_binds {h g : LightHeader} (hc : h.checked sha) (gc : g.checked sha)
+    (body : h.beacon.body = g.beacon.body) :
+    h.execution.stateRoot = g.execution.stateRoot ∨ Collision := by
+  unfold LightHeader.checked at hc gc
+  rw [body] at hc
+  rcases sha_branch_binds hc gc with eq | col
+  · exact tree_binds (f := h.execution.fields) (g := g.execution.fields) (by decide) eq
+      (i := 2) (by decide)
+  · exact .inr col
+
+/-- `compute_domain(DOMAIN_SYNC_COMMITTEE, version, genesis)`: the four bytes `07 00 00 00`, then
+the first 28 bytes of the fork-data root. `version` is the four-byte fork version read as a
+little-endian word: mainnet Fulu `06 00 00 00` is `6`, Sepolia Gloas `90 00 00 76` is
+`0x76000090`. -/
+def domain (H : Hash) (version : UInt64) (genesis : Word) : Word :=
+  (chunk 7).extract 0 4 ++ (H (chunk version) genesis).extract 0 28
+
+/-- `compute_signing_root(attested, domain)`: the root of the two-field `SigningData`. -/
+def message (H : Hash) (version : UInt64) (genesis attested : Word) :=
+  H attested (domain H version genesis)
 
 end Dreggference.Finality.Ssz
