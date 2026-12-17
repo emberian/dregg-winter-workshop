@@ -1130,4 +1130,117 @@ theorem w_chain (b : SemBook) (heap : BitVec 64 → BitVec 64 × BitVec 64) (spo
 
 #assert_std_axioms w_chain
 
+/-! ## The chain's first lane -/
+
+/-- The `Grows` goals of the claims region's steps. -/
+local macro "grows_cols" : tactic => `(tactic| (grows; all_goals first
+  | with_reducible exact PanZk.Zkvm.TransparentOpeningField.addC_grows ..
+  | with_reducible exact PanZk.Zkvm.TransparentOpeningField.readVal_grows ..
+  | with_reducible exact PanZk.Zkvm.TransparentOpeningField.valBad_grows ..
+  | with_reducible exact PanZk.Zkvm.TransparentOpeningField.arenaWordsDyn_grows ..
+  | with_reducible exact PanZk.Zkvm.TransparentOpeningField.mleSP_grows ..
+  | with_reducible exact PanZk.Zkvm.TransparentOpeningField.extNonZero_grows ..
+  | with_reducible exact PanZk.Zkvm.TransparentOpeningField.idx3_grows ..
+  | with_reducible exact PanZk.Zkvm.TransparentOpeningField.streamExt_grows ..
+  | with_reducible exact PanZk.Zkvm.SpGrows.orAll_grows ..
+  | with_reducible exact PanZk.Zkvm.TransparentOpeningField.grows_callNext ..))
+
+set_option maxHeartbeats 4000000 in
+/-- **The claims region starts the weight chain.** A run of `colsProg` on the point at word `tP`
+(carried word `0`), the field shape's first point there, calls the weight region `wId` on term `0`
+and its claim `E.w 0`, carrying the point's coordinates after the sixth (words `tP + 30 ..`), its
+weight (carried words `2 .. 6`), the zero sum, term counter `0` and the codeword cell (carried word
+`7`). -/
+theorem tri_colsW (E : Env) (rid wId : Nat) (fd : FdShape) (la : AdvLay) (tP : Nat)
+    (hP : tP < 2 ^ 64) (hpp : fd.points.headD 0 = tP) :
+    Tri E (fun n _ => E.w 2 = BitVec.ofNat 64 tP ∧ 10 ≤ n) (colsProg rid wId fd la {})
+      (fun _ _ _ => Called E (BitVec.ofNat 64 wId) 0#64 (E.w 0)
+        (((List.range (5 * fd.bitVars - 30)).map fun j => heapStream E.heap 0#64 (tP + 30 + j)) ++
+          [E.w 4, E.w 5, E.w 6, E.w 7, E.w 8, 0#64, 0#64, 0#64, 0#64, 0#64, 0#64, E.w 9])) := by
+  unfold colsProg
+  refine tri_bind E (tri_const E _ 1#64) fun one => ?_
+  refine tri_bind E (tri_const E _ 0#64) fun z => ?_
+  let B : Nat → Nat → Prop := fun n _ => 10 ≤ n ∧ one < n ∧ E.w one = 1#64 ∧ z < n ∧ E.w z = 0#64 ∧
+    E.w 2 = BitVec.ofNat 64 tP ∧ one < z
+  have hB : Mono B := fun _ _ _ _ h _ ⟨h1, h2, h3, h4, h5, h6, h7⟩ => ⟨by omega, by omega, h3, by omega, h5, h6, h7⟩
+  refine tri_conseq E (P := B) ?_ (fun n e ⟨⟨⟨h2, h10⟩, h1, hw1⟩, h2', hw2⟩ =>
+    ⟨by omega, by omega, hw1, by omega, hw2, h2, by omega⟩) fun _ _ _ h => h
+  refine tri_seq E (SpGrows.grows_const _) hB fun selfId => ?_
+  refine tri_pure_bind E ?_
+  refine tri_pure_bind E ?_
+  refine tri_pure_bind E ?_
+  refine tri_pure_bind E ?_
+  refine tri_bind E (tri_carryOff E B 2 (List.range 5)) fun epw => ?_
+  let B2 : Nat → Nat → Prop := fun n e => B n e ∧ epw = (List.range 5).map fun k => 2 + (2 + k)
+  have hB2 : Mono B2 := fun n e n' e' hn he ⟨h1, h2⟩ => ⟨hB n e n' e' hn he h1, h2⟩
+  refine tri_pure_bind E ?_
+  refine tri_seq E (SpGrows.grows_extFromWords _) hB2 fun ep => ?_
+  refine tri_seq E (TransparentOpeningField.streamExt_grows ..) hB2 fun eta => ?_
+  dsimp only
+  -- the point's words
+  refine tri_bind E (tri_conseq E (tri_frame E (tri_assume E ((E.w one).getLsbD 0 = true ∧ E.w 2 = BitVec.ofNat 64 tP)
+    (TransparentOpeningField.arenaWordsDyn_grows ..) fun ⟨hen, h2⟩ =>
+      tri_arenaWordsDyn E one (2 + 0) (5 * fd.bitVars) tP _ hen h2 hP
+      (by split <;> simp only [hpp, or_true, true_or])) _ hB2)
+    (fun n e h => ⟨⟨⟨by rw [h.1.2.2.1]; rfl, h.1.2.2.2.2.2.1⟩, h.1.2.1, by have := h.1.1; omega⟩, h⟩)
+    fun _ _ _ h => h) fun zw => ?_
+  let F : Nat → Nat → Prop := fun n e => (zw.length = 5 * fd.bitVars ∧ (∀ x ∈ zw, x < n) ∧
+      ∀ j < 5 * fd.bitVars, E.w (zw.getD j 0) = heapStream E.heap 0#64 (tP + j)) ∧ B2 n e
+  have hF : Mono F := fun n e n' e' hn he ⟨⟨h1, h2, h3⟩, h4⟩ =>
+    ⟨⟨h1, fun x hx => by have := h2 x hx; omega, h3⟩, hB2 n e n' e' hn he h4⟩
+  -- the column check and the comb table
+  refine tri_seq E (by grows_cols) hF fun zs => ?_
+  refine tri_seq E (by grows_cols) hF fun pV => ?_
+  refine tri_seq E (by grows_cols) hF fun vw => ?_
+  refine tri_seq E (by grows_cols) hF fun v => ?_
+  refine tri_seq E (by grows_cols) hF fun lw => ?_
+  refine tri_seq E (by grows_cols) hF fun le => ?_
+  refine tri_seq E (by grows_cols) hF fun d => ?_
+  refine tri_seq E (by grows_cols) hF fun dv => ?_
+  refine tri_seq E (by grows_cols) hF fun badC => ?_
+  refine tri_seq E (by grows_cols) hF fun cb => ?_
+  refine tri_seq E (by grows_cols) hF fun i64 => ?_
+  refine tri_seq E (by grows_cols) hF fun cur => ?_
+  refine tri_seq E (by grows_cols) hF fun notFirst => ?_
+  refine tri_seq E (by grows_cols) hF fun prev => ?_
+  refine tri_seq E (by grows_cols) hF fun badP => ?_
+  -- the call
+  refine tri_bind E (tri_const E F _) fun wId' => ?_
+  let G : Nat → Nat → Prop := fun n e => F n e ∧ wId' < n ∧ E.w wId' = BitVec.ofNat 64 wId
+  have hG : Mono G := fun n e n' e' hn he ⟨h1, h2, h3⟩ => ⟨hF n e n' e' hn he h1, by omega, h3⟩
+  refine tri_bind E (tri_conseq E (tri_called E G hG _ _ _ _ _) (fun n e ⟨hFn, hn, hw⟩ => ?_)
+    fun _ _ _ h => h) fun _ => ?_
+  · have hF' := hF wId' e n e (by omega) (Nat.le_refl _) hFn
+    obtain ⟨⟨_, hzn, _⟩, ⟨h10, h1n, h1w, hz, _, _, _⟩, hepw⟩ := id hF'
+    refine ⟨⟨hF', by omega, hw⟩, h1n, by omega, hz, by omega, fun i hi => ?_, by rw [h1w]; rfl⟩
+    simp only [List.mem_append, List.mem_cons, List.not_mem_nil, or_false] at hi
+    rcases hi with (hi | hi) | hi
+    · exact hzn i (List.mem_of_mem_drop hi)
+    · rw [hepw] at hi
+      simp only [List.mem_map, List.mem_range] at hi
+      obtain ⟨k, hk, rfl⟩ := hi
+      omega
+    · rcases hi with rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> omega
+  refine tri_conseq E (tri_grows E (by grows_cols)
+    (fun _ _ => Called E (BitVec.ofNat 64 wId) 0#64 (E.w 0)
+      (((List.range (5 * fd.bitVars - 30)).map fun j => heapStream E.heap 0#64 (tP + 30 + j)) ++
+        [E.w 4, E.w 5, E.w 6, E.w 7, E.w 8, 0#64, 0#64, 0#64, 0#64, 0#64, 0#64, E.w 9]))
+    fun _ _ _ _ _ _ h => h) (fun n e h => ?_) fun _ _ _ h => h
+  obtain ⟨⟨⟨⟨hzl, _, hzw⟩, ⟨_, _, _, _, hzv, _, _⟩, hepw⟩, _, hw'⟩, hcall⟩ := h
+  have hd : (zw.drop 30).map E.w =
+      (List.range (5 * fd.bitVars - 30)).map fun j => heapStream E.heap 0#64 (tP + 30 + j) := by
+    apply List.ext_getElem (by simp [hzl])
+    intro k h1 h2
+    simp only [List.length_map, List.length_range] at h2
+    simp only [List.getElem_map, List.getElem_range, List.getElem_drop]
+    have := hzw (30 + k) (by omega)
+    rw [List.getD_eq_getElem?_getD, List.getElem?_eq_getElem (by omega), Option.getD_some] at this
+    rw [this, Nat.add_assoc]
+  rw [List.map_append, List.map_append, hd, hepw] at hcall
+  simp only [List.map_cons, List.map_nil, hzv, hw'] at hcall
+  rw [List.append_assoc] at hcall
+  exact hcall
+
+#assert_std_axioms tri_colsW
+
 end PanZk.Zkvm.TransparentOpeningW
