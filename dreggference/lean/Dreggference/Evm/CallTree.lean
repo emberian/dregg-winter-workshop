@@ -1,6 +1,7 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import Dreggference.Evm.PathKey
 import Dreggference.Evm.SymCallLink
+import Dreggference.Evm.TxAccess
 
 /-!
 # A transaction's call tree: frame statements linked through their call records
@@ -200,7 +201,8 @@ theorem keyStmt_sound {feats : List Feature} {code : ByteArray} {sh : Shape} {pu
   · cases h
 
 /-- A frame's path template, the words it publishes and the environment's observations and return
-data, with its children's. -/
+data, with its children's, and the words the block's table gives its accesses
+(`CallTreeAcc.Tree.acc`). -/
 structure KeyFrame where
   feats : List Feature
   code : ByteArray
@@ -208,6 +210,7 @@ structure KeyFrame where
   pubIo : List (BitVec 64)
   obs : Nat → U256
   rd : Nat → Bytes
+  words : BlockLog.Words := {}
 
 /-- The key's circuit accepts the published words. -/
 def KeyFrame.Accepted (k : KeyFrame) : Prop := ∃ w, (pathKey k.feats k.code k.shape).Sat k.pubIo w
