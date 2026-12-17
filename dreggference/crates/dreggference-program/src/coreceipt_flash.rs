@@ -115,7 +115,24 @@ fn insert_pool5_leaf(pool_acc: &mut AccountView, cm: [u8; 32]) -> Result<u32, Pr
     let mut data = writable_data(pool_acc)?;
     let mut pool = Pool5State::load(&mut *data).ok_or(err(DreggError::Pool5Invalid))?;
     let (idx, _) = pool.insert_leaf(cm).map_err(perr)?;
+    emit_leaf(idx, &cm);
     Ok(idx)
+}
+
+/// Log `[DRGLEAF1, leaf_index_le4, commitment]` for every append, so the pool's history alone
+/// gives each leaf at its index (`dreggference_wire::pool5_memo`).
+#[inline(never)]
+fn emit_leaf(idx: u32, cm: &[u8; 32]) {
+    let idx = idx.to_le_bytes();
+    let fields: [&[u8]; 3] = [dreggference_wire::pool5_memo::POOL5_LEAF_EVENT_TAG, &idx, cm];
+    #[cfg(target_os = "solana")]
+    // SAFETY: `fields` is a live array of `&[u8]` fat pointers, the `(addr, len)` layout the
+    // `sol_log_data` syscall reads; it is only read for the duration of the call.
+    unsafe {
+        pinocchio::syscalls::sol_log_data(fields.as_ptr() as *const u8, fields.len() as u64);
+    }
+    #[cfg(not(target_os = "solana"))]
+    let _ = fields;
 }
 
 #[inline(never)]

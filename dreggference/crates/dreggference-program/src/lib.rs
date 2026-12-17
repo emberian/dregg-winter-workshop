@@ -18,6 +18,7 @@ pub mod cpi;
 pub mod ed448_slash;
 mod origin;
 pub mod pay_channel;
+pub mod pool5_memo;
 pub mod pq_receipt;
 pub mod pq_tab;
 pub mod processor;
