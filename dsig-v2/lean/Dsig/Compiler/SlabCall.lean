@@ -29,10 +29,12 @@ end or its proof (`lift_carries`, `rename_carries`).
   inputs, its outputs, and interior words only its own rows read), with the proof that the rows
   enforce `Rel` and that every pair in `Rel` extends to interior words satisfying them. `lift`
   removes the rows of the slots at `bases` from `c` and calls the coprocessor on their ports
-  instead. It checks what its theorem needs (`liftOk`): the slots are disjoint, no public word
-  is interior, and every row that reads an interior word is one of that slot's rows. `bases`
-  may come from any search: a wrong list fails the check.
-* `Circuit.rename ρ n`: every word index sent through `ρ`. With `ρ` the rank of a word among
+  instead. It checks what its theorem needs (`liftOk`): the slots are disjoint, no public word,
+  multiplication row, lookup read or witness-slice table names an interior word (they stay as
+  they are), and every row that reads an interior word is one of that slot's rows. `bases` may
+  come from any search: a wrong list fails the check.
+* `Circuit.rename ρ n`: every word index sent through `ρ`, lookup reads and tables included; a
+  witness-slice table must move as one piece (`tableMoves`). With `ρ` the rank of a word among
   the words still read (`compact`), the interior words a lift left behind are no longer in the
   witness, so they are no longer committed.
 
@@ -124,6 +126,10 @@ theorem Circuit.sat_base (c : SlabCircuit) (pubIo : List (BitVec 64)) (w : Nat �
 
 def linWords (l : SlabLin) : List Nat := l.terms.map (·.1)
 
+theorem memL {a b : List Nat} {i : Nat} (h : i ∈ a) : i ∈ a ++ b := List.mem_append.2 (.inl h)
+
+theorem memR {a b : List Nat} {i : Nat} (h : i ∈ b) : i ∈ a ++ b := List.mem_append.2 (.inr h)
+
 def rowWords (r : SlabAndRow) : List Nat := linWords r.a ++ linWords r.b ++ linWords r.c
 
 theorem foldl_xor_congr (w w' : Nat → BitVec 64) :
@@ -152,6 +158,58 @@ theorem row_sat_congr {r : SlabAndRow} {w w' : Nat → BitVec 64}
     eval_congr fun i hi => h i (List.mem_append.2 (.inr hi))
   unfold SlabAndRow.Sat
   rw [ha, hb, hc]
+
+def mulWords (r : SlabMul64Row) : List Nat :=
+  linWords r.lhs ++ linWords r.rhs ++ linWords r.lo ++ linWords r.hi
+
+theorem mul_sat_congr {r : SlabMul64Row} {w w' : Nat → BitVec 64}
+    (h : ∀ i ∈ mulWords r, w i = w' i) :
+    r.Sat w ↔ r.Sat w' := by
+  have e1 : r.lhs.eval w = r.lhs.eval w' := eval_congr fun i hi => h i (by simp [mulWords, hi])
+  have e2 : r.rhs.eval w = r.rhs.eval w' := eval_congr fun i hi => h i (by simp [mulWords, hi])
+  have e3 : r.lo.eval w = r.lo.eval w' := eval_congr fun i hi => h i (by simp [mulWords, hi])
+  have e4 : r.hi.eval w = r.hi.eval w' := eval_congr fun i hi => h i (by simp [mulWords, hi])
+  unfold SlabMul64Row.Sat
+  rw [e1, e2, e3, e4]
+
+/-- The words a lookup read names: its address and its values. -/
+def readWordsOf (rd : ShoutReadRow) : List Nat := linWords rd.addr ++ rd.vals.flatMap linWords
+
+/-- The witness words a table holds: none for a public table, its slice for a witness slice. -/
+def tableWords (t : ShoutTableDecl) : List Nat :=
+  match t.source with
+  | .publicTable _ => []
+  | .witnessSlice off => (List.range (2 ^ t.addrBits * t.tupleWords)).map (off + ·)
+
+theorem entry_lt {a ab j tw : Nat} (ha : a < 2 ^ ab) (hj : j < tw) : a * tw + j < 2 ^ ab * tw := by
+  have h1 : (a + 1) * tw ≤ 2 ^ ab * tw := Nat.mul_le_mul_right _ ha
+  rw [Nat.add_mul, Nat.one_mul] at h1
+  omega
+
+/-- A lookup read has the same truth under two witnesses that agree on the words it names and on
+the words of every table. -/
+theorem read_sat_agree {tables : List ShoutTableDecl} {rd : ShoutReadRow} {v v' : Nat → BitVec 64}
+    (h1 : ∀ i ∈ readWordsOf rd, v' i = v i) (h2 : ∀ t ∈ tables, ∀ i ∈ tableWords t, v' i = v i)
+    (h : rd.Sat tables v) : rd.Sat tables v' := by
+  obtain ⟨decl, hd, hlen, haddr, hvals⟩ := h
+  have ea : rd.addr.eval v' = rd.addr.eval v :=
+    eval_congr fun i hi => h1 i (List.mem_append.2 (.inl hi))
+  refine ⟨decl, hd, hlen, by rw [ea]; exact haddr, fun j hj => ?_⟩
+  have ev : (rd.vals[j]).eval v' = (rd.vals[j]).eval v :=
+    eval_congr fun i hi =>
+      h1 i (List.mem_append.2 (.inr (List.mem_flatMap.2 ⟨_, List.getElem_mem hj, hi⟩)))
+  rw [ev, ea, hvals j hj]
+  have hmem := List.mem_of_getElem? hd
+  obtain ⟨ab, tw, src⟩ := decl
+  cases src with
+  | publicTable rows => rfl
+  | witnessSlice off =>
+    simp only [ShoutTableDecl.entryWord]
+    symm
+    apply h2 _ hmem
+    have hj' : j < tw := by simpa [hlen] using hj
+    simp only [tableWords, List.mem_map, List.mem_range]
+    exact ⟨_, entry_lt haddr hj', by omega⟩
 
 /-! ## Gadgets: a coprocessor written as rows -/
 
@@ -220,11 +278,17 @@ theorem rowsOk_present {s : Slot} {bases : List Nat} {rows : List SlabAndRow}
   obtain ⟨r', hr', rfl⟩ := List.mem_map.1 (List.mem_filter.1 ht).1
   exact hr'
 
-/-- What `lift` checks. -/
+/-- The words of `c` other than its AND rows': public words, multiplication rows, lookup reads
+and witness-slice tables. A lift leaves them where they are, so none may be interior. -/
+def otherWords (c : SlabCircuit) : List Nat :=
+  c.pubIoWords ++ c.mulRows.flatMap mulWords ++ c.shoutReads.flatMap readWordsOf ++
+    c.shoutTables.flatMap tableWords
+
+/-- What `lift` checks. Multiplication rows, lookup reads and tables stay as they are and may
+name no interior word. -/
 def liftOk (s : Slot) (bases : List Nat) (c : SlabCircuit) : Bool :=
-  c.mulRows.isEmpty && c.shoutTables.isEmpty && c.shoutReads.isEmpty && c.blocks.isEmpty &&
-  slotsDisjoint s.size bases &&
-  c.pubIoWords.all (fun i => (slotOf s bases i).isNone) &&
+  c.blocks.isEmpty && slotsDisjoint s.size bases &&
+  (otherWords c).all (fun i => (slotOf s bases i).isNone) &&
   rowsOk s bases c.andRows
 
 /-- Replace the rows of the slots at `bases` by calls on their ports. -/
@@ -322,9 +386,10 @@ theorem lift_sound {co : Coprocessor} (g : Gadget co) (bases : List Nat) (c : Sl
     subst h
     unfold liftOk at hok
     simp only [Bool.and_eq_true, List.isEmpty_iff] at hok
-    obtain ⟨⟨⟨⟨⟨⟨hmul, htab⟩, hrd⟩, hblk⟩, hd⟩, hpub⟩, hrows⟩ := hok
-    have hpub := List.all_eq_true.1 hpub
-    obtain ⟨⟨hlen, hpubw, hand, _, _⟩, hcalls⟩ := hs
+    obtain ⟨⟨⟨hblk, hd⟩, hout⟩, hrows⟩ := hok
+    have hout : ∀ i ∈ otherWords c, fillW g.toSlot bases w i = w i := fun i hi =>
+      fillW_outside _ _ _ (by simpa using List.all_eq_true.1 hout i hi)
+    obtain ⟨⟨hlen, hpubw, hand, hmulw, hreadw⟩, hcalls⟩ := hs
     have hblock := hcalls _ (List.mem_singleton_self _)
     have hrel : ∀ b ∈ bases, co.Rel (g.ins.map fun j => w (b + j)) (g.outs.map fun j => w (b + j)) := by
       intro b hb
@@ -334,10 +399,7 @@ theorem lift_sound {co : Coprocessor} (g : Gadget co) (bases : List Nat) (c : Sl
       exact this
     refine ⟨hlen, ?_, ?_, ?_, ?_⟩
     · intro k hk hkw
-      have hnone : slotOf g.toSlot bases (c.pubIoWords[k]'hkw) = none := by
-        have := hpub _ (List.getElem_mem hkw)
-        simpa using this
-      rw [fillW_outside _ _ _ hnone]
+      rw [hout _ (memL (memL (memL (List.getElem_mem hkw))))]
       exact hpubw k hk hkw
     · intro r hr
       have hr' : r ∈ c.andRows := by
@@ -362,13 +424,14 @@ theorem lift_sound {co : Coprocessor} (g : Gadget co) (bases : List Nat) (c : Sl
         exact g.complete b w (fillW g.toSlot bases w) (hrel b hb)
           (fun j hj => fillW_slot g.toSlot g.interior_lt hd w hb j hj) r hmem
     · intro r hr
-      rw [hmul] at hr
-      cases hr
+      refine (mul_sat_congr fun i hi => ?_).1 (hmulw r hr)
+      exact (hout i (memL (memL (memR (List.mem_flatMap.2 ⟨r, hr, hi⟩))))).symm
     · intro rd hrd'
-      have : rd ∈ c.shoutReads := by
+      have hrd : rd ∈ c.shoutReads := by
         simpa [SlabCircuit.allShoutReads, hblk] using hrd'
-      rw [hrd] at this
-      cases this
+      refine read_sat_agree (fun i hi => hout i (memL (memR (List.mem_flatMap.2 ⟨rd, hrd, hi⟩))))
+        (fun t ht i hi => hout i (memR (List.mem_flatMap.2 ⟨t, ht, hi⟩))) (hreadw rd ?_)
+      simpa [SlabCircuit.allShoutReads, hblk] using hrd
   · simp [hok] at h
 
 /-- A front end's theorem about `c` holds of the lifted circuit. -/
@@ -388,7 +451,7 @@ theorem lift_complete {co : Coprocessor} (g : Gadget co) (bases : List Nat) (c :
     subst h
     unfold liftOk at hok
     simp only [Bool.and_eq_true, List.isEmpty_iff] at hok
-    obtain ⟨⟨⟨⟨⟨⟨hmul, htab⟩, hrd⟩, hblk⟩, hd⟩, hpub⟩, hrows⟩ := hok
+    obtain ⟨⟨⟨hblk, _⟩, _⟩, hrows⟩ := hok
     obtain ⟨hlen, hpubw, hand, hmulr, hreads⟩ := hs
     have handr : ∀ r ∈ c.andRows, r.Sat w := fun r hr =>
       hand r (by simpa [SlabCircuit.allAndRows, hblk] using hr)
@@ -424,20 +487,6 @@ def renFamily (ρ : Nat → Nat) (f : Family) : List Family :=
 
 def renBlock (ρ : Nat → Nat) (b : CallBlock) : CallBlock := ⟨b.co, b.families.flatMap (renFamily ρ)⟩
 
-/-- Whether `rename` applies: no lookup tables and no uniform blocks (their words are not
-renamed). -/
-def renameOk (c : Circuit) : Bool :=
-  c.base.shoutTables.isEmpty && c.base.shoutReads.isEmpty && c.base.blocks.isEmpty
-
-/-- Every word index sent through `ρ`, in a witness of `n` words. -/
-def Circuit.rename (ρ : Nat → Nat) (n : Nat) (c : Circuit) : Circuit where
-  base :=
-    { numWords := n
-      pubIoWords := c.base.pubIoWords.map ρ
-      andRows := c.base.andRows.map (renRow ρ)
-      mulRows := c.base.mulRows.map (renMul ρ) }
-  calls := c.calls.map (renBlock ρ)
-
 theorem renLin_eval (ρ : Nat → Nat) (l : SlabLin) (w : Nat → BitVec 64) :
     (renLin ρ l).eval w = l.eval fun i => w (ρ i) := by
   simp only [renLin, SlabLin.eval, List.foldl_map]
@@ -470,15 +519,92 @@ theorem renBlock_sat (ρ : Nat → Nat) (b : CallBlock) (w : Nat → BitVec 64) 
     rw [Family.one_inWords, Family.one_outWords, List.map_map, List.map_map]
     exact h f hf r (List.mem_range.1 hr)
 
-/-- **Renaming is a backward simulation**, for any `ρ`: a satisfying witness `w` of the renamed
-circuit gives the satisfying witness `w ∘ ρ` of the original. -/
-theorem rename_sound (ρ : Nat → Nat) (n : Nat) (c : Circuit) (hok : renameOk c = true)
+def renRead (ρ : Nat → Nat) (rd : ShoutReadRow) : ShoutReadRow :=
+  ⟨rd.tableId, renLin ρ rd.addr, rd.vals.map (renLin ρ)⟩
+
+/-- A witness-slice table starts at its renamed first word; a public table stays. -/
+def renTable (ρ : Nat → Nat) (t : ShoutTableDecl) : ShoutTableDecl :=
+  { t with source := match t.source with
+      | .publicTable rows => .publicTable rows
+      | .witnessSlice off => .witnessSlice (ρ off) }
+
+@[simp] theorem renTable_addrBits (ρ : Nat → Nat) (t : ShoutTableDecl) :
+    (renTable ρ t).addrBits = t.addrBits := rfl
+
+@[simp] theorem renTable_tupleWords (ρ : Nat → Nat) (t : ShoutTableDecl) :
+    (renTable ρ t).tupleWords = t.tupleWords := rfl
+
+/-- `ρ` moves the words of a witness-slice table as one piece: word `off + k` of the slice goes
+to `ρ off + k`. -/
+def tableMoves (ρ : Nat → Nat) (t : ShoutTableDecl) : Bool :=
+  match t.source with
+  | .publicTable _ => true
+  | .witnessSlice off =>
+    (List.range (2 ^ t.addrBits * t.tupleWords)).all fun k => ρ (off + k) == ρ off + k
+
+theorem renTable_entry {ρ : Nat → Nat} {t : ShoutTableDecl} (h : tableMoves ρ t = true)
+    (w : Nat → BitVec 64) (a j : Nat) (hk : a * t.tupleWords + j < 2 ^ t.addrBits * t.tupleWords) :
+    (renTable ρ t).entryWord w a j = t.entryWord (fun i => w (ρ i)) a j := by
+  obtain ⟨ab, tw, src⟩ := t
+  cases src with
+  | publicTable rows => rfl
+  | witnessSlice off =>
+    simp only [tableMoves, List.all_eq_true, List.mem_range, beq_iff_eq] at h
+    show w (ρ off + a * tw + j) = w (ρ (off + a * tw + j))
+    rw [Nat.add_assoc, Nat.add_assoc, h _ hk]
+
+/-- A renamed read over the renamed tables holds of `w` exactly when the read holds of `w ∘ ρ`,
+for tables `ρ` moves as one piece. -/
+theorem renRead_sat (ρ : Nat → Nat) {tables : List ShoutTableDecl}
+    (hmv : ∀ t ∈ tables, tableMoves ρ t = true) (rd : ShoutReadRow) (w : Nat → BitVec 64) :
+    (renRead ρ rd).Sat (tables.map (renTable ρ)) w ↔ rd.Sat tables fun i => w (ρ i) := by
+  unfold ShoutReadRow.Sat
+  simp only [renRead, List.getElem?_map, Option.map_eq_some_iff, List.length_map, renLin_eval,
+    List.getElem_map]
+  constructor
+  · rintro ⟨_, ⟨d, hd, rfl⟩, hlen, ha, hv⟩
+    refine ⟨d, hd, by simpa using hlen, by simpa using ha, fun j hj => ?_⟩
+    have hj' : j < d.tupleWords := by simpa [hlen] using hj
+    rw [hv j hj, renTable_entry (hmv d (List.mem_of_getElem? hd)) w _ j
+      (entry_lt (by simpa using ha) hj')]
+  · rintro ⟨d, hd, hlen, ha, hv⟩
+    refine ⟨_, ⟨d, hd, rfl⟩, by simpa using hlen, by simpa using ha, fun j hj => ?_⟩
+    have hj' : j < d.tupleWords := by simpa [hlen] using hj
+    rw [hv j hj, renTable_entry (hmv d (List.mem_of_getElem? hd)) w _ j (entry_lt ha hj')]
+
+/-- Whether `rename ρ` applies: no uniform blocks (their words are not renamed), and every
+witness-slice table moves as one piece. -/
+def renameOk (ρ : Nat → Nat) (c : Circuit) : Bool :=
+  c.base.blocks.isEmpty && c.base.shoutTables.all (tableMoves ρ)
+
+/-- Every word index sent through `ρ`, in a witness of `n` words. -/
+def Circuit.rename (ρ : Nat → Nat) (n : Nat) (c : Circuit) : Circuit where
+  base :=
+    { numWords := n
+      pubIoWords := c.base.pubIoWords.map ρ
+      andRows := c.base.andRows.map (renRow ρ)
+      mulRows := c.base.mulRows.map (renMul ρ)
+      shoutTables := c.base.shoutTables.map (renTable ρ)
+      shoutReads := c.base.shoutReads.map (renRead ρ) }
+  calls := c.calls.map (renBlock ρ)
+
+theorem renameOk_spec {ρ : Nat → Nat} {c : Circuit} (hok : renameOk ρ c = true) :
+    c.base.blocks = [] ∧ ∀ t ∈ c.base.shoutTables, tableMoves ρ t = true := by
+  unfold renameOk at hok
+  simp only [Bool.and_eq_true, List.isEmpty_iff, List.all_eq_true] at hok
+  exact hok
+
+theorem rename_reads (ρ : Nat → Nat) (n : Nat) (c : Circuit) :
+    (c.rename ρ n).base.allShoutReads = c.base.shoutReads.map (renRead ρ) := by
+  simp [Circuit.rename, SlabCircuit.allShoutReads]
+
+/-- **Renaming is a backward simulation**, for any `ρ` that `renameOk` accepts: a satisfying
+witness `w` of the renamed circuit gives the satisfying witness `w ∘ ρ` of the original. -/
+theorem rename_sound (ρ : Nat → Nat) (n : Nat) (c : Circuit) (hok : renameOk ρ c = true)
     (pubIo : List (BitVec 64)) (w : Nat → BitVec 64) (hs : (c.rename ρ n).Sat pubIo w) :
     c.Sat pubIo fun i => w (ρ i) := by
-  unfold renameOk at hok
-  simp only [Bool.and_eq_true, List.isEmpty_iff] at hok
-  obtain ⟨⟨htab, hrd⟩, hblk⟩ := hok
-  obtain ⟨⟨hlen, hpub, hand, hmul, _⟩, hcalls⟩ := hs
+  obtain ⟨hblk, hmv⟩ := renameOk_spec hok
+  obtain ⟨⟨hlen, hpub, hand, hmul, hreads⟩, hcalls⟩ := hs
   refine ⟨⟨?_, ?_, ?_, ?_, ?_⟩, ?_⟩
   · simpa [Circuit.rename] using hlen
   · intro k hk hkw
@@ -494,51 +620,40 @@ theorem rename_sound (ρ : Nat → Nat) (n : Nat) (c : Circuit) (hok : renameOk 
     have := hmul (renMul ρ r) (List.mem_map.2 ⟨r, hr, rfl⟩)
     exact (renMul_sat ρ r w).1 this
   · intro rd hrd'
-    have : rd ∈ c.base.shoutReads := by simpa [SlabCircuit.allShoutReads, hblk] using hrd'
-    rw [hrd] at this
-    cases this
+    have hrd : rd ∈ c.base.shoutReads := by simpa [SlabCircuit.allShoutReads, hblk] using hrd'
+    exact (renRead_sat ρ hmv rd w).1
+      (hreads _ (by rw [rename_reads]; exact List.mem_map.2 ⟨rd, hrd, rfl⟩))
   · intro b hb
     exact (renBlock_sat ρ b w).1 (hcalls _ (List.mem_map.2 ⟨b, hb, rfl⟩))
 
-theorem rename_carries (ρ : Nat → Nat) (n : Nat) (c : Circuit) (hok : renameOk c = true)
+theorem rename_carries (ρ : Nat → Nat) (n : Nat) (c : Circuit) (hok : renameOk ρ c = true)
     (pubIo : List (BitVec 64)) (Spec : Prop) (hspec : ∀ w, c.Sat pubIo w → Spec)
     (w : Nat → BitVec 64) (hs : (c.rename ρ n).Sat pubIo w) : Spec :=
   hspec _ (rename_sound ρ n c hok pubIo w hs)
 
-/-- The words a circuit reads: its public words, its rows' words and its calls' ports. -/
+/-- The words a circuit reads: its public words, its rows' words, its calls' ports, its lookup
+reads' words and the words of its witness-slice tables. -/
 def Circuit.readWords (c : Circuit) : List Nat :=
-  c.base.pubIoWords ++ c.base.andRows.flatMap rowWords ++
-    c.base.mulRows.flatMap (fun r => linWords r.lhs ++ linWords r.rhs ++ linWords r.lo ++ linWords r.hi) ++
-    c.calls.flatMap fun b => b.families.flatMap fun f =>
-      (List.range f.count).flatMap fun r => f.inWords r ++ f.outWords r
-
-theorem mul_sat_congr {r : SlabMul64Row} {w w' : Nat → BitVec 64}
-    (h : ∀ i ∈ linWords r.lhs ++ linWords r.rhs ++ linWords r.lo ++ linWords r.hi, w i = w' i) :
-    r.Sat w ↔ r.Sat w' := by
-  have e1 : r.lhs.eval w = r.lhs.eval w' := eval_congr fun i hi => h i (by simp [hi])
-  have e2 : r.rhs.eval w = r.rhs.eval w' := eval_congr fun i hi => h i (by simp [hi])
-  have e3 : r.lo.eval w = r.lo.eval w' := eval_congr fun i hi => h i (by simp [hi])
-  have e4 : r.hi.eval w = r.hi.eval w' := eval_congr fun i hi => h i (by simp [hi])
-  unfold SlabMul64Row.Sat
-  rw [e1, e2, e3, e4]
+  c.base.pubIoWords ++ c.base.andRows.flatMap rowWords ++ c.base.mulRows.flatMap mulWords ++
+    c.calls.flatMap (fun b => b.families.flatMap fun f =>
+      (List.range f.count).flatMap fun r => f.inWords r ++ f.outWords r) ++
+    c.base.shoutReads.flatMap readWordsOf ++ c.base.shoutTables.flatMap tableWords
 
 /-- **Renaming is complete** for a witness that follows the words: if `w'` holds at `ρ i` what
 `w` holds at `i`, for every word `i` the circuit reads, then `w'` satisfies the renamed circuit
 whenever `w` satisfies the original. -/
-theorem rename_complete (ρ : Nat → Nat) (n : Nat) (c : Circuit) (hok : renameOk c = true)
+theorem rename_complete (ρ : Nat → Nat) (n : Nat) (c : Circuit) (hok : renameOk ρ c = true)
     (pubIo : List (BitVec 64)) (w w' : Nat → BitVec 64)
     (hw : ∀ i ∈ c.readWords, w' (ρ i) = w i) (hs : c.Sat pubIo w) :
     (c.rename ρ n).Sat pubIo w' := by
-  unfold renameOk at hok
-  simp only [Bool.and_eq_true, List.isEmpty_iff] at hok
-  obtain ⟨⟨htab, hrd⟩, hblk⟩ := hok
-  obtain ⟨⟨hlen, hpub, hand, hmul, _⟩, hcalls⟩ := hs
+  obtain ⟨hblk, hmv⟩ := renameOk_spec hok
+  obtain ⟨⟨hlen, hpub, hand, hmul, hreads⟩, hcalls⟩ := hs
   refine ⟨⟨?_, ?_, ?_, ?_, ?_⟩, ?_⟩
   · simpa [Circuit.rename] using hlen
   · intro k hk hkw
     have hkw' : k < c.base.pubIoWords.length := by simpa [Circuit.rename] using hkw
     have hm : c.base.pubIoWords[k] ∈ c.readWords :=
-      List.mem_append.2 (.inl (List.mem_append.2 (.inl (List.mem_append.2 (.inl (List.getElem_mem hkw'))))))
+      memL (memL (memL (memL (memL (List.getElem_mem hkw')))))
     simp only [Circuit.rename, List.getElem_map]
     rw [hw _ hm]
     exact hpub k hk hkw'
@@ -549,22 +664,26 @@ theorem rename_complete (ρ : Nat → Nat) (n : Nat) (c : Circuit) (hok : rename
     rw [renRow_sat]
     have hs0 : r0.Sat w := hand r0 (by simpa [SlabCircuit.allAndRows, hblk] using hr0)
     refine (row_sat_congr fun i hi => ?_).2 hs0
-    exact hw i (List.mem_append.2 (.inl (List.mem_append.2 (.inl (List.mem_append.2
-      (.inr (List.mem_flatMap.2 ⟨r0, hr0, hi⟩)))))))
+    exact hw i (memL (memL (memL (memL (memR (List.mem_flatMap.2 ⟨r0, hr0, hi⟩))))))
   · intro r hr
     obtain ⟨r0, hr0, rfl⟩ := List.mem_map.1 (show r ∈ c.base.mulRows.map (renMul ρ) from hr)
     rw [renMul_sat]
     refine (mul_sat_congr fun i hi => ?_).2 (hmul r0 hr0)
-    exact hw i (List.mem_append.2 (.inl (List.mem_append.2 (.inr (List.mem_flatMap.2 ⟨r0, hr0, hi⟩)))))
+    exact hw i (memL (memL (memL (memR (List.mem_flatMap.2 ⟨r0, hr0, hi⟩)))))
   · intro rd hrd'
-    simp [Circuit.rename, SlabCircuit.allShoutReads] at hrd'
+    rw [rename_reads] at hrd'
+    obtain ⟨rd0, hrd0, rfl⟩ := List.mem_map.1 hrd'
+    refine (renRead_sat ρ hmv rd0 w').2 (read_sat_agree (v := w) (fun i hi => ?_) (fun t ht i hi => ?_)
+      (hreads rd0 (by simpa [SlabCircuit.allShoutReads, hblk] using hrd0)))
+    · exact hw i (memL (memR (List.mem_flatMap.2 ⟨rd0, hrd0, hi⟩)))
+    · exact hw i (memR (List.mem_flatMap.2 ⟨t, ht, hi⟩))
   · intro b hb
     obtain ⟨b0, hb0, rfl⟩ := List.mem_map.1 (show b ∈ c.calls.map (renBlock ρ) from hb)
     rw [renBlock_sat]
     intro f hf r hr
     have hmem : ∀ i ∈ f.inWords r ++ f.outWords r, i ∈ c.readWords := fun i hi =>
-      List.mem_append.2 (.inr (List.mem_flatMap.2 ⟨b0, hb0, List.mem_flatMap.2 ⟨f, hf,
-        List.mem_flatMap.2 ⟨r, List.mem_range.2 hr, hi⟩⟩⟩))
+      memL (memL (memR (List.mem_flatMap.2 ⟨b0, hb0, List.mem_flatMap.2 ⟨f, hf,
+        List.mem_flatMap.2 ⟨r, List.mem_range.2 hr, hi⟩⟩⟩)))
     have e1 : (f.inWords r).map (fun i => w' (ρ i)) = (f.inWords r).map w :=
       List.map_congr_left fun i hi => hw i (hmem i (List.mem_append.2 (.inl hi)))
     have e2 : (f.outWords r).map (fun i => w' (ρ i)) = (f.outWords r).map w :=
@@ -590,7 +709,7 @@ at its own rank. -/
 def Circuit.compactOk (c : Circuit) : Bool :=
   let keep := c.keep
   let rank := c.rank
-  renameOk c && c.readWords.all fun i => keep.getD (rank.getD i 0) 0 == i
+  renameOk (fun i => rank.getD i 0) c && c.readWords.all fun i => keep.getD (rank.getD i 0) 0 == i
 
 /-- Drop the words nothing reads: new word `k` is old word `c.keep[k]`. `compact_carries` is the
 direction a front end's theorem needs; `compact_complete` says a satisfying witness of `c`
