@@ -7,10 +7,11 @@
 //! rehearsed on a private Anvil with the same chain id (local gas per CREATE). Needs `anvil` and
 //! offline solc 0.8.30. Nothing is signed.
 //! `eth-deploy payment MODULES FRESH_PLAN.json`: the payment CREATEs alone (local harnesses).
-//! `eth-deploy verify PLAN.json RPC BOOTSTRAP_TX LAST_EXITP_TX LAST_ESCROW_TX OUT_DIR [NETWORK.json [PUBLIC_RPC]]`:
+//! `eth-deploy verify PLAN.json RPC BOOTSTRAP_TX LAST_EXITP_TX LAST_ESCROW_TX OUT_DIR [NETWORK.json [PUBLIC_RPC [ETH_SERVICE_PINS.json]]]`:
 //! read the chain with read-only methods, check every CREATE, runtime and configuration, write
 //! `OUT_DIR/ethereum-deployment.json` and `OUT_DIR/inference-deployment.json`, and rewrite the
-//! `ethereum` section of a `dreggfi-network/1` description in place.
+//! `ethereum` section of a `dreggfi-network/1` description in place, and the browser buyer's
+//! `eth-service-pins.json` (the first operator's escrow, worker, kernel, price and code hash).
 use dreggference_p3::deployment::{Operator, Result, plan, plan_ethereum, unhex, verify_ethereum};
 use serde_json::{Value, json};
 use std::{env, fs, io::Write, path::Path};
@@ -55,7 +56,7 @@ fn main() -> Result<()> {
             }
             write(Path::new(output), &plan_ethereum(Path::new(dir), &parsed)?)
         }
-        ["verify", plan, url, bootstrap, exit, escrow, out, rest @ ..] if rest.len() <= 2 => {
+        ["verify", plan, url, bootstrap, exit, escrow, out, rest @ ..] if rest.len() <= 3 => {
             let plan: Value = serde_json::from_slice(&fs::read(plan)?)?;
             let (payment, inference, mut section) = verify_ethereum(
                 &plan, url, &transaction(bootstrap)?, &transaction(exit)?, &transaction(escrow)?)?;
@@ -80,11 +81,26 @@ fn main() -> Result<()> {
                 bytes.push(b'\n');
                 fs::write(network, bytes)?;
             }
+            // The browser buyer's installed escrow: the first operator's.
+            if let Some(pins) = rest.get(2) {
+                let mut file: Value = serde_json::from_slice(&fs::read(pins)?)?;
+                let first = &inference["operators"][0];
+                let service = file["service"].as_object_mut().ok_or("service pins")?;
+                service.insert("chain_id".into(), inference["chainId"].clone());
+                service.insert("pool".into(), first["escrow"].clone());
+                service.insert("worker".into(), first["worker"].clone());
+                service.insert("p12".into(), inference["p12"].clone());
+                service.insert("unit_price".into(), first["weiPerTick"].clone());
+                file["code_hash"] = first["runtimeHash"].clone();
+                let mut bytes = serde_json::to_vec_pretty(&file)?;
+                bytes.push(b'\n');
+                fs::write(pins, bytes)?;
+            }
             Ok(())
         }
         _ => Err("usage: eth-deploy plan MODULES OPERATORS.json FRESH_PLAN.json\n       \
                   eth-deploy payment MODULES FRESH_PLAN.json\n       \
-                  eth-deploy verify PLAN.json RPC BOOTSTRAP_TX LAST_EXITP_TX LAST_ESCROW_TX OUT_DIR [NETWORK.json [PUBLIC_RPC]]"
+                  eth-deploy verify PLAN.json RPC BOOTSTRAP_TX LAST_EXITP_TX LAST_ESCROW_TX OUT_DIR [NETWORK.json [PUBLIC_RPC [ETH_SERVICE_PINS.json]]]"
             .into()),
     }
 }

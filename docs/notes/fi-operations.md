@@ -557,10 +557,11 @@ lists each operator's escrow terms: `[{"worker": signer address,
    failure. Way back: a failed CREATE spends its nonce and moves every later
    address; start again at step 1.
 6. **Records.** After the last escrow receipt is safe:
-   `cargo run --locked --release -p dreggference-p3 --bin eth-deploy -- verify "$work/plan.json" "$RPC" "$BOOTSTRAP_TX" "$EXITP_TX" "$LAST_ESCROW_TX" "$work/records" dreggference/web/ops/network/devnet.json https://ethereum-sepolia-rpc.publicnode.com`.
+   `cargo run --locked --release -p dreggference-p3 --bin eth-deploy -- verify "$work/plan.json" "$RPC" "$BOOTSTRAP_TX" "$EXITP_TX" "$LAST_ESCROW_TX" "$work/records" dreggference/web/ops/network/devnet.json https://ethereum-sepolia-rpc.publicnode.com dreggference/web/src/flows/eth-service-pins.json`.
    It writes `ethereum-deployment.json` and `inference-deployment.json` and
-   rewrites the description's `ethereum` section and
-   `deployment.ethereum_created`. Check: it exits 0.
+   rewrites the description's `ethereum` section,
+   `deployment.ethereum_created` and the buyer's `eth-service-pins.json`
+   (first operator's escrow, worker, kernel, price, code hash). Check: it exits 0.
 7. **Site and services.** Copy both records over
    `dreggference/web/public/`, rebuild the site (fidemo's build reads the
    records and the description), install both records under

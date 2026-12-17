@@ -87,7 +87,7 @@ export async function siteModule(path: string, publicDir: string, pinsDir: strin
       const pins = pinsDir + "/eth-service-pins.json", { value: buyer } = await json(pins);
       const service = buyer.service as Json, contracts = escrow.contracts as Json[];
       if (service.chain_id === eth.chain_id && (service.pool !== escrow.escrow || service.worker !== escrow.worker ||
-          service.p12 !== escrow.p12 || buyer.code_hash !== contracts.find(c => c.name === "escrow")?.runtimeHash))
+          service.p12 !== escrow.p12 || buyer.code_hash !== contracts.find(c => c.address === escrow.escrow)?.runtimeHash))
         fail(pins, "escrow, worker, kernel or code hash differs from " + inference);
     }
     site.ethereum = { ...eth, record_sha256: bytesToHex(sha256(bytes)) };
