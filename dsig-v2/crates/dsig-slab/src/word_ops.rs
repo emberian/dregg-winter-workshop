@@ -5248,6 +5248,38 @@ impl<'a> RaggedSimdWordAndCo<'a> {
         self.max_outer_vars
     }
 
+    /// The shape a transparent verifier of this coprocessor reads, as the natural numbers
+    /// `PanZk.Zkvm.TransparentWords.parseRagged` takes; `None` when `bind` absorbs the regions'
+    /// digest (not [`Self::bound`]) or a region's system has uniform blocks (only flat rows are
+    /// written). Each region's rows are as in [`WordAndCo::transparent_shape`]:
+    ///
+    /// ```text
+    /// bit_vars max_outer_vars regions
+    ///   per region: seg_vars seg_sel lane_vars word_count rows
+    ///     per row, per side A B C: terms (word_idx packed_op)..
+    ///     per row: const_a const_b const_c
+    /// ```
+    pub fn transparent_shape(&self, layout: &Layout) -> Option<Vec<u64>> {
+        if self.digest.is_some() || self.regions.iter().any(|r| !r.system.blocks.is_empty()) {
+            return None;
+        }
+        let mut out = vec![layout.bit_vars() as u64, self.max_outer_vars as u64, self.regions.len() as u64];
+        for r in &self.regions {
+            let (sys, s) = (r.system, &layout.segments()[r.seg.0]);
+            out.extend([s.vars as u64, (s.offset >> s.vars) as u64, r.lane_vars as u64]);
+            out.extend([sys.word_count as u64, sys.consts.len() as u64]);
+            for (i, consts) in sys.consts.iter().enumerate() {
+                for side in 0..3 {
+                    let terms = sys.row_terms(i, side);
+                    out.push(terms.len() as u64);
+                    out.extend(terms.iter().flat_map(|t| [u64::from(t.word_idx), u64::from(t.op)]));
+                }
+                out.extend(consts);
+            }
+        }
+        Some(out)
+    }
+
     /// Fill region `region_idx`'s segment inside `table_words` with `2^lane_vars` witness slices.
     pub fn fill_region<W: AsRef<[u64]>>(
         &self,
