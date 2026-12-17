@@ -94,6 +94,16 @@ an opening of the key's digest; `Registry.Admits` is the registry invariant they
 (`admit_admits`), and `direct` is the reading in which the node holds the key. `planned_child` is
 the case with no digest at all: the claim names the code and the node computes the value from it.
 
+## A block of members, and a registry known by its root
+
+One proof may cover many circuits (a block's templates), each run in lanes. `Canon.sum` and
+`Canon.lanes` build the block's rewriting from its templates', `lanes_weight` gives a member's
+wiring value from its template's, and `planned_block` is what a node establishes of every member
+when it computes each value from the member's code. A receiver that keeps no registry keeps its
+root (`Registry.root`): the root moves only by an entry being added, `follow_reaches` is what
+following a list of proved moves establishes, and `root_accepts` what a claim shown under the
+root then means.
+
 ## What stays outside
 
 `Hk` (the digest of a key) and `R` (what each coprocessor name enforces) are parameters. That a
@@ -686,6 +696,305 @@ theorem direct_binding {Pt Val : Type} (Hk : Key → Digest50) (wiring : Key →
   by_cases e : o = k
   · exact .inr (e ▸ hv)
   · exact .inl ⟨⟨o, k, e, hd⟩⟩
+
+/-! ## A block: many keys under one proof
+
+One proof may cover several circuits at once (`dsig_slab::slab_circuit::verify_slab_circuit_batch`:
+the members share one commitment and one opening, and each member's key enters its own word-row
+check as one value). A member that runs one template many times is the template written once
+with a count (`Dreggference.Evm.TmplBlock.tmplCircuit`), so what the receiver must know of a
+block's key is one value per distinct template and, per member, the count.
+
+* `Canon.sum` puts two rewritings side by side: a block's codes are of several kinds (a fixed
+  library of templates, a contract's code segments, whole execution paths), each with its own
+  `Canon`.
+* `Canon.lanes rep inst hrep` is the rewriting whose code is a template's code and a count: its
+  key is `rep` of the template's key, and its specification says every lane's public words
+  (`inst`) satisfy the template's specification. `lanes_weight`: a node computes such a key's
+  value from the template's value, when `rep`'s value is a function `lift` of the template's value
+  at the point `low`.
+* `planned_block` is `planned_child` for a list of members under one proof: every member's
+  specification holds of its public words.
+
+Who discharges `Canon.lanes`'s `hrep`: the theorem of the repetition used
+(`Dreggference.Evm.TmplBlock.tmpl_sat` for `tmplCircuit` of a flat template). Who discharges
+`lanes_weight`'s `hlane`: the verifier's evaluator for uniform blocks (the strided sum of
+`Dsig.Verifier.WiringSums.strideSum`: its cost does not depend on the count). -/
+
+/-- Two rewritings side by side. -/
+def Canon.sum {R : Rels} {A B : Type} (CA : Canon R A) (CB : Canon R B) : Canon R (A ⊕ B) where
+  spec := fun c => match c with
+    | .inl a => CA.spec a
+    | .inr b => CB.spec b
+  key := fun c => match c with
+    | .inl a => CA.key a
+    | .inr b => CB.key b
+  sound := by
+    intro c k h
+    cases c with
+    | inl a => exact CA.sound a k h
+    | inr b => exact CB.sound b k h
+
+/-- A template run in lanes: the code is the template's code and the number of lanes, the key is
+the repetition `rep` of the template's key, and every lane's public words (`inst k r` of the
+member's public words) satisfy the template's specification. -/
+def Canon.lanes {R : Rels} {Code : Type} (C : Canon R Code) (rep : Key → Nat → Key)
+    (inst : Key → Nat → List Word → List Word)
+    (hrep : ∀ k n pub, (rep k n).proves R pub → ∀ r, r < n → k.proves R (inst k r pub)) :
+    Canon R (Code × Nat) where
+  spec := fun cn pub => ∀ k, C.key cn.1 = some k → ∀ r, r < cn.2 → C.spec cn.1 (inst k r pub)
+  key := fun cn => (C.key cn.1).map (rep · cn.2)
+  sound := by
+    intro cn k' h pub hp k hk r hr
+    rw [hk] at h
+    cases h
+    exact C.sound cn.1 k hk _ (hrep k cn.2 pub hp r hr)
+
+/-- **A member's value from its template's value.** If the node's `weight` gives the wiring value
+of a template's key, then `lift n x` of the template's value at `low n x` is the wiring value of
+the key of `n` lanes of it. Who discharges `hw`: as in `planned_child`, for the template. -/
+theorem lanes_weight {R : Rels} {Code Pt Val : Type} {C : Canon R Code} {rep : Key → Nat → Key}
+    {inst : Key → Nat → List Word → List Word}
+    {hrep : ∀ k n pub, (rep k n).proves R pub → ∀ r, r < n → k.proves R (inst k r pub)}
+    {wiring : Key → Pt → Val} {weight : Code → Pt → Option Val}
+    (hw : ∀ c x v, weight c x = some v → ∃ k, C.key c = some k ∧ wiring k x = v)
+    (lift : Nat → Pt → Val → Val) (low : Nat → Pt → Pt)
+    (hlane : ∀ k n x, wiring (rep k n) x = lift n x (wiring k (low n x))) :
+    ∀ (cn : Code × Nat) x v, (weight cn.1 (low cn.2 x)).map (lift cn.2 x) = some v →
+      ∃ k, (C.lanes rep inst hrep).key cn = some k ∧ wiring k x = v := by
+  intro cn x v h
+  cases hv : weight cn.1 (low cn.2 x) with
+  | none => simp [hv] at h
+  | some v₀ =>
+    obtain ⟨k, hk, e⟩ := hw cn.1 _ v₀ hv
+    refine ⟨rep k cn.2, by simp [Canon.lanes, hk], ?_⟩
+    rw [hlane, e]
+    simpa [hv] using h
+
+/-- The keys of a list of planned members: one per member, with its wiring value at the member's
+point. -/
+theorem plan_items {R : Rels} {Code Pt Val : Type} (C : Canon R Code) (wiring : Key → Pt → Val)
+    (weight : Code → Pt → Option Val)
+    (hw : ∀ c x v, weight c x = some v → ∃ k, C.key c = some k ∧ wiring k x = v) :
+    ∀ (cls : List (Code × List Word)) (xs : List Pt) (vs : List Val), xs.length = cls.length →
+      List.zipWith (fun cl x => weight cl.1 x) cls xs = vs.map some →
+      ∃ items : List (Key × List Word), items.map (·.2) = cls.map (·.2) ∧
+        List.zipWith (fun it x => wiring it.1 x) items xs = vs ∧
+        ∀ cl ∈ cls, ∃ it ∈ items, it.2 = cl.2 ∧ C.key cl.1 = some it.1
+  | [], xs, vs, hl, h => by
+    cases vs with
+    | nil => exact ⟨[], rfl, by simp, fun _ hc => by cases hc⟩
+    | cons v vs => simp at h
+  | cl :: cls, [], _, hl, _ => by simp at hl
+  | cl :: cls, x :: xs, vs, hl, h => by
+    cases vs with
+    | nil => simp at h
+    | cons v vs =>
+      simp only [List.zipWith_cons_cons, List.map_cons, List.cons.injEq] at h
+      obtain ⟨k, hk, e⟩ := hw cl.1 x v h.1
+      obtain ⟨items, hpub, hval, hall⟩ := plan_items C wiring weight hw cls xs vs (by simpa using hl) h.2
+      refine ⟨(k, cl.2) :: items, by simp [hpub], by simp [hval, e], ?_⟩
+      intro c hc
+      rcases List.mem_cons.1 hc with rfl | hc
+      · exact ⟨(k, c.2), List.mem_cons_self, rfl, hk⟩
+      · obtain ⟨it, hit, h1, h2⟩ := hall c hc
+        exact ⟨it, List.mem_cons_of_mem _ hit, h1, h2⟩
+
+/-- **What a node establishes of a block whose members are named by their codes.** The claim is a
+list of members, each a code and its public words. The node computes each member's wiring value
+at that member's point from its code, runs the rest of the batch verification with the values,
+and every member's specification then holds of its public words. Who discharges the hypotheses:
+`sound` is the batch proof system's soundness with each member's key entering as one value (the
+verifier of `dsig_slab::slab_circuit::verify_slab_circuit_batch`); `hw` as in `planned_child`
+(`lanes_weight` for a member in lanes); `hlen`, `hval` and `hcheck` are the node's computation
+and check. -/
+theorem planned_block {R : Rels} {Code : Type} {C : Canon R Code} {Proof Pt Val : Type} {Bad : Prop}
+    {wiring : Key → Pt → Val} {points : List (List Word) → Proof → List Pt}
+    {check : List (List Word) → Proof → List Val → Prop}
+    (sound : ∀ (items : List (Key × List Word)) π,
+      check (items.map (·.2)) π
+        (List.zipWith (fun it x => wiring it.1 x) items (points (items.map (·.2)) π)) →
+      Bad ∨ ∀ it ∈ items, it.1.proves R it.2)
+    {weight : Code → Pt → Option Val}
+    (hw : ∀ c x v, weight c x = some v → ∃ k, C.key c = some k ∧ wiring k x = v)
+    {cls : List (Code × List Word)} {π : Proof} {vs : List Val}
+    (hlen : (points (cls.map (·.2)) π).length = cls.length)
+    (hval : List.zipWith (fun cl x => weight cl.1 x) cls (points (cls.map (·.2)) π) = vs.map some)
+    (hcheck : check (cls.map (·.2)) π vs) : Bad ∨ ∀ cl ∈ cls, C.spec cl.1 cl.2 := by
+  obtain ⟨items, hpub, hvals, hall⟩ := plan_items C wiring weight hw cls _ vs hlen hval
+  have := sound items π (by rw [hpub, hvals]; exact hcheck)
+  refine this.imp (fun b => b) fun h cl hcl => ?_
+  obtain ⟨it, hit, h1, h2⟩ := hall cl hcl
+  exact C.sound cl.1 it.1 h2 cl.2 (h1 ▸ h it hit)
+
+/-! ## A registry known by its root
+
+A receiver that keeps no registry keeps one digest, the registry's *root*: `Registry.root Hr g`
+hashes each entry onto the root before it, from the genesis root `g`, so the only way the root
+moves is by an entry being added. `Reaches`: the roots reachable from genesis by additions whose
+entries are `Admitted`. `reaches_registry`: such a root is the root of a registry every entry of
+which is admitted. `follow` is the receiver's check of a list of moves, each with a proof, and
+`follow_reaches` what it establishes; `recheck` is the move proof of a node that holds the
+entry and its evidence (`recheck_sound`), and a succinct proof of a move has the same statement
+as the conclusion of its soundness (`sound` of `follow_reaches`): the entry's digest is the
+digest of a key that refines the specification of the entry's code, which a proof of the
+recomputation, or of the check of a certificate against the recomputed key, gives
+(`recomputed_admitted`, `admits_admitted`).
+
+`shown` is how one entry is shown under a root: the root before it and the entries added after
+it. `shown_mem`: an entry shown under the root of a registry is an entry of that registry, or the
+chain hash collides (`ChainCollision`). `root_accepts` puts the pieces together for a receiver
+that holds a root, is shown the claim's entry under it, and verifies the claim's proof with an
+opening of the key's digest. -/
+
+/-- The root of a registry: each entry hashed onto the root of the entries before it. -/
+def Registry.root {Code : Type} (Hr : Digest50 → Entry Code → Digest50) (g : Digest50) :
+    Registry Code → Digest50
+  | [] => g
+  | e :: reg => Hr (Registry.root Hr g reg) e
+
+/-- Two different (root, entry) pairs with one hash, or a pair whose hash is the genesis root. -/
+def ChainCollision {Code : Type} (Hr : Digest50 → Entry Code → Digest50) (g : Digest50) : Prop :=
+  (∃ a e a' e', (a, e) ≠ (a', e') ∧ Hr a e = Hr a' e') ∨ ∃ a e, Hr a e = g
+
+theorem chain_inj {Code : Type} {Hr : Digest50 → Entry Code → Digest50} {g : Digest50}
+    {a a' : Digest50} {e e' : Entry Code} (h : Hr a e = Hr a' e') :
+    ChainCollision Hr g ∨ (a = a' ∧ e = e') := by
+  by_cases hne : (a, e) = (a', e')
+  · exact .inr (by cases hne; exact ⟨rfl, rfl⟩)
+  · exact .inl (.inl ⟨a, e, a', e', hne, h⟩)
+
+/-- **A root names one registry**, or the chain hash collides. -/
+theorem root_inj {Code : Type} {Hr : Digest50 → Entry Code → Digest50} {g : Digest50} :
+    ∀ (reg reg' : Registry Code), Registry.root Hr g reg = Registry.root Hr g reg' →
+      ChainCollision Hr g ∨ reg = reg'
+  | [], [], _ => .inr rfl
+  | [], e :: reg', h => .inl (.inr ⟨_, e, h.symm⟩)
+  | e :: reg, [], h => .inl (.inr ⟨_, e, h⟩)
+  | e :: reg, e' :: reg', h => by
+    rcases chain_inj (g := g) h with c | ⟨ha, he⟩
+    · exact .inl c
+    · rcases root_inj reg reg' ha with c | hr
+      · exact .inl c
+      · exact .inr (by rw [he, hr])
+
+/-- The roots reachable from genesis by adding admitted entries. -/
+inductive Reaches {R : Rels} {Code : Type} (C : Canon R Code) (Hk : Key → Digest50)
+    (Hr : Digest50 → Entry Code → Digest50) (g : Digest50) : Digest50 → Prop
+  | genesis : Reaches C Hk Hr g g
+  | add {r : Digest50} (e : Entry Code) : Reaches C Hk Hr g r → Admitted R Hk (C.spec e.code) e.id →
+      Reaches C Hk Hr g (Hr r e)
+
+/-- **A reachable root is the root of a registry whose every entry is admitted.** -/
+theorem reaches_registry {R : Rels} {Code : Type} {C : Canon R Code} {Hk : Key → Digest50}
+    {Hr : Digest50 → Entry Code → Digest50} {g r : Digest50} (h : Reaches C Hk Hr g r) :
+    ∃ reg, Registry.Admits C Hk reg ∧ Registry.root Hr g reg = r := by
+  induction h with
+  | genesis => exact ⟨[], fun _ he => (by cases he), rfl⟩
+  | add e _ hadm ih =>
+    obtain ⟨reg, hreg, hroot⟩ := ih
+    refine ⟨e :: reg, fun e' he' => ?_, by simp [Registry.root, hroot]⟩
+    rcases List.mem_cons.1 he' with rfl | he'
+    · exact hadm
+    · exact hreg e' he'
+
+theorem recomputed_admitted {R : Rels} {Code : Type} {C : Canon R Code} {Hk : Key → Digest50}
+    {c : Code} {id : Digest50} (h : Recomputed C Hk c id) : Admitted R Hk (C.spec c) id := by
+  obtain ⟨k, hk, hid⟩ := h
+  exact ⟨k, hid, C.sound c k hk⟩
+
+/-- A key that is admitted stands, or the key digest collides. -/
+theorem admitted_stands {R : Rels} {Hk : Key → Digest50} {S : Statement} {id : Digest50}
+    (h : Admitted R Hk S id) : Stands R Hk S id := by
+  obtain ⟨k, hk, href⟩ := h
+  exact hk ▸ stands_of_key href
+
+/-- The receiver's check of a list of moves of the root, each the next root and a proof of the
+move: the root it ends at. -/
+def follow {Proof : Type} (verify : Digest50 → Digest50 → Proof → Bool) :
+    Digest50 → List (Digest50 × Proof) → Option Digest50
+  | r, [] => some r
+  | r, (r', π) :: rest => if verify r r' π then follow verify r' rest else none
+
+/-- **A root a receiver followed to is reachable.** Who discharges `sound`: the soundness of
+the proof of a move (its statement: the new root is the old root with one entry hashed on, and
+the entry's digest is the digest of a key that refines the specification of the entry's code);
+`recheck_sound` for a node that holds the entries. -/
+theorem follow_reaches {R : Rels} {Code Proof : Type} {C : Canon R Code} {Hk : Key → Digest50}
+    {Hr : Digest50 → Entry Code → Digest50} {g : Digest50} {Bad : Prop}
+    {verify : Digest50 → Digest50 → Proof → Bool}
+    (sound : ∀ r r' π, verify r r' π = true →
+      Bad ∨ ∃ e : Entry Code, r' = Hr r e ∧ Admitted R Hk (C.spec e.code) e.id) :
+    ∀ (moves : List (Digest50 × Proof)) (r r' : Digest50), Reaches C Hk Hr g r →
+      follow verify r moves = some r' → Bad ∨ Reaches C Hk Hr g r'
+  | [], r, r', hr, h => by
+    simp only [follow, Option.some.injEq] at h
+    exact .inr (h ▸ hr)
+  | (r₁, π) :: rest, r, r', hr, h => by
+    simp only [follow] at h
+    split at h
+    · next hv =>
+      rcases sound r r₁ π hv with bad | ⟨e, he, hadm⟩
+      · exact .inl bad
+      · exact follow_reaches sound rest r₁ r' (he ▸ Reaches.add e hr hadm) h
+    · cases h
+
+/-- The move proof of a node that holds the entry and its evidence: the entry, and the evidence
+`admits` checks. -/
+def recheck {R : Rels} {Code : Type} (C : Canon R Code) (Hk : Key → Digest50)
+    (Hr : Digest50 → Entry Code → Digest50) (r r' : Digest50) (π : Entry Code × Evidence) : Bool :=
+  r' == Hr r π.1 && admits C Hk π.1.code π.1.id π.2
+
+theorem recheck_sound {R : Rels} {Code : Type} (C : Canon R Code) (Hk : Key → Digest50)
+    (Hr : Digest50 → Entry Code → Digest50) (r r' : Digest50) (π : Entry Code × Evidence)
+    (h : recheck C Hk Hr r r' π = true) :
+    False ∨ ∃ e : Entry Code, r' = Hr r e ∧ Admitted R Hk (C.spec e.code) e.id := by
+  unfold recheck at h
+  obtain ⟨h1, h2⟩ := Bool.and_eq_true_iff.1 h
+  exact .inr ⟨π.1, by simpa using h1, admits_admitted h2⟩
+
+/-- The root after `later` (newest first) is added to a registry whose root is `r`. -/
+def shown {Code : Type} (Hr : Digest50 → Entry Code → Digest50) (r : Digest50) :
+    List (Entry Code) → Digest50
+  | [] => r
+  | e :: later => Hr (shown Hr r later) e
+
+/-- **An entry shown under a registry's root is an entry of the registry**, or the chain hash
+collides. The showing is the root before the entry (`prev`) and the entries added after it. -/
+theorem shown_mem {Code : Type} {Hr : Digest50 → Entry Code → Digest50} {g prev : Digest50}
+    {e : Entry Code} : ∀ (later : List (Entry Code)) (reg : Registry Code),
+      shown Hr (Hr prev e) later = Registry.root Hr g reg → ChainCollision Hr g ∨ e ∈ reg
+  | [], [], h => .inl (.inr ⟨prev, e, h⟩)
+  | [], e' :: reg, h => by
+    rcases chain_inj (g := g) h with c | ⟨_, he⟩
+    · exact .inl c
+    · exact .inr (he ▸ List.mem_cons_self)
+  | l :: later, [], h => .inl (.inr ⟨_, l, h⟩)
+  | l :: later, e' :: reg, h => by
+    rcases chain_inj (g := g) h with c | ⟨ha, _⟩
+    · exact .inl c
+    · exact (shown_mem later reg ha).imp (fun c => c) (List.mem_cons_of_mem _)
+
+/-- **A claim accepted by a receiver that holds only the registry's root.** The receiver followed
+the root from genesis (`hreach`, from `follow_reaches`), is shown the claim's entry under it
+(`hshown`), and verifies the claim's proof with the key's one wiring value opened from the
+claim's digest. Who discharges `sound` and `binding`: as in `committed_child`. -/
+theorem root_accepts {R : Rels} {Code : Type} {C : Canon R Code} {Hk : Key → Digest50}
+    {Hr : Digest50 → Entry Code → Digest50} {g r prev : Digest50}
+    {Proof Pt Val Opening : Type} {Bad : Prop}
+    {wiring : Key → Pt → Val} {point : List Word → Proof → Pt}
+    {check : List Word → Proof → Val → Prop} {opened : Digest50 → Pt → Val → Opening → Prop}
+    (sound : ∀ k pub π, check pub π (wiring k (point pub π)) → Bad ∨ k.proves R pub)
+    (binding : ∀ k x v o, opened (Hk k) x v o → Bad ∨ wiring k x = v)
+    (hreach : Reaches C Hk Hr g r) {cl : Claim Code} {later : List (Entry Code)}
+    (hshown : shown Hr (Hr prev ⟨cl.code, cl.key⟩) later = r)
+    {π : Proof} {v : Val} {o : Opening}
+    (hcheck : check cl.pubIo π v) (hopen : opened cl.key (point cl.pubIo π) v o) :
+    ChainCollision Hr g ∨ Bad ∨ C.spec cl.code cl.pubIo := by
+  obtain ⟨reg, hreg, hroot⟩ := reaches_registry hreach
+  rcases shown_mem later reg (hshown.trans hroot.symm) with c | hmem
+  · exact .inl c
+  · exact .inr (committed_child sound binding (hreg _ hmem) hcheck hopen)
 
 /-! ## A small case
 
