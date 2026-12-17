@@ -41,7 +41,12 @@ def summary(path):
     result["max_rss_kib"] = int(match(r"Maximum resident set size \(kbytes\): (\d+)", text)[1])
     solo = path.name in ("buyer.log","mixer.log")
     passes = re.findall(r"^pass t=(\d+) (.*)$", text, re.M)
-    if not solo:
+    window = path.name == "window.log"
+    if window:
+        ticks = re.findall(r"^cursor=(\d+) (.*)$", text, re.M)
+        require([int(t) for t, _ in ticks] == [5,6,7,8,9], "bad window traversal")
+        passes = [(t, line.replace("control_s=", "control=")) for t, line in ticks]
+    elif not solo:
         require([int(t) for t, _ in passes] == [0, 5, 6, 7, 8], "wrong prefill or decode positions")
     driver = re.findall(r"^driver projections=(\d+) rows=(\d+) rpc=([.0-9]+) audit=([.0-9]+)", text, re.M)
     require([(int(n), int(r)) for n, r, _, _ in driver] ==
@@ -62,6 +67,33 @@ def summary(path):
         step_s_net=inc, projection_pipe_s_net=rpc, median_decode_s_net=median(inc[1:]),
         generation_s_net=round(float(run[1]) - float(run[2]) - control[-1], 5),
     )
+    if window:
+        require("worker namespace denied 258 private paths" in text, "missing separation check")
+        require("PASS calls=1537 tx=173160452 rx=311992320 no_online_phase_reads=true retired=true" in text,
+                "failed window controls")
+        ready = match(r"^ready_s=([.0-9]+) .* live=(\d+) incl_controls=(\d+)", text)
+        payloads = [int(match(r"payload=(\d+)", line)[1]) for _, line in ticks]
+        compact = "phase32=true" in text
+        k,n = 2162688,3899392
+        def packed(d):
+            return (58*d + 7)//8
+        reusable = 3*packed(k)+256*32 if compact else 24*(k+n)
+        row = packed(k)+4*n+256*packed(3) if compact else 8*(k+n+3*256)
+        extra = packed(17408)+4*5120+packed(3) if compact else 8*(17408+5120+3)
+        live = [reusable + (9-t)*row for t in [0,5,6,7,8,9]]
+        expected = [v + extra + (row if j < 5 else 0) for j,v in enumerate(live)]
+        require(int(ready[2])==live[0] and [int(ready[3])]+payloads==expected, "wrong window payload")
+        require([int(match(r"checked=(\d+)",line)[1]) for _,line in ticks] == [0,0,0,0,256],
+                "missing alternate key checks")
+        if compact:
+            require([int(match(r"primary_live=(\d+)",line)[1]) for _,line in ticks] == live[1:],
+                    "wrong primary window bytes")
+        result.update(helper_highwater_kib=max(int(v) for v in re.findall(r"VmHWM:\s+(\d+)",text)),
+                      helper_after_prefill_rss_kib=int(match(r"VmRSS:\s+(\d+)",ticks[0][1])[1]),
+                      phase32=compact, ready_s=float(ready[1]), primary_bytes=live,
+                      with_controls_bytes=expected, control_s=control[-1],
+                      query_worker_verify_s=json.loads(match(r"query_scan_verify=(\[.*?\])",ticks[-1][1])[1]))
+        return result
     if solo:
         setup = match(r"buyer prep=(\[.*?\]) ready=([.0-9]+)", text)
         count, sent, received, local = match(
@@ -166,7 +198,7 @@ def collect(dirs):
         else:
             results["reference"] = ref
         found = False
-        for arm in ["epoch", "r1", "stock","buyer","mixer"]:
+        for arm in ["epoch", "r1", "stock","buyer","mixer","window"]:
             path = d / f"{arm}.log"
             if not path.exists():
                 continue
@@ -178,6 +210,16 @@ def collect(dirs):
             res = summary(path)
             require(res["transcript"] == ref["transcript"] and res["tokens"] == ref["tokens"],
                     f"{arm} diverged from the reference")
+            if arm == "window":
+                prep = (d / "prepare.log").read_text()
+                if "batch " in prep or "matrix " in prep:
+                    res["preparation"] = preparation(prep)
+                else:
+                    rows = re.findall(r"^(\d+) ([.0-9]+) (\[.*?\])$", prep, re.M)
+                    require([int(i) for i,_,_ in rows] == list(range(256)), "incomplete window refresh")
+                    require("Exit status: 0" in prep, "refresh failed")
+                    res["preparation"] = dict(total_wall_s=float(rows[-1][1]),
+                                               overlapping_stage_s=json.loads(rows[-1][2]))
             if arm == "epoch":
                 res["preparation"] = preparation((d / "prepare.log").read_text())
                 if "batch" in res["preparation"]["stage_s"]:

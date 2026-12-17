@@ -2,6 +2,16 @@
 
 Research on inference with private linear operators, local nonlinear computation and independently verifiable answers. We kept the experiments in the winter workshop so they use the same Bonsai engine, arithmetic, proof libraries and Lean statements. [Shared assumptions](brief.md)
 
+## Experiments since the report
+
+The [published survey](https://doi.org/10.5281/zenodo.25310651) freezes the earlier evidence. The following results belong to the next round.
+
+* **What can a block buy?** A [public compiler](observable-budget.md) reasons over 64 decisions together. A [128-byte OR proof](prefix-receipt.md) checks that one registered set of signs suffices for the entire answer on both archived reranker fixtures. It can decline valid releases. A 192-byte variant admits more. The stock trunk remains public and requires replay.
+* **How much does the encrypted buyer retain?** [Compact window](phase32.md) · [Machine-word recovery theorem](phase32-lean.md). The encrypted-input experiment uses stock public projections. It does not rely on a secret adapter.
+* **Can unknown future rows be prepared together?** [Future basis](future-basis.md) contrasts a positive 64-layer construction with a near-full-rank bound on the recorded stock trace.
+* **Can frequency measurements be checked without fetching the signal?** [Moment openings](moment-opening.md) assume a separately pinned signal. They do not verify the replay that generated it.
+* **Can a smaller proof verify faster?** [Accelerated folded readout](fold-fast.md) compares both locally accelerated verifiers on the identical synthetic 64-step problem.
+
 ## Paper and experiment register
 
 The [conference-style survey](../../papers/syndropil/main.tex) includes five construction appendices and an [evidence register](../../papers/syndropil/experiments.csv). [Reproduction guide](../../papers/syndropil/README.md).

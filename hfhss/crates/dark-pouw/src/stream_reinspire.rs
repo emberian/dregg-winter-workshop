@@ -83,6 +83,7 @@ mod epoch_check;
 pub use epoch_check::{BsgsCheckKey, BsgsCheckTable};
 mod epoch_client;
 pub use epoch_client::BsgsEpochClient;
+mod phase32;
 mod window_client;
 pub use window_client::{BsgsWindowClient, BsgsWindowPlan};
 pub mod sketch_io;
@@ -7632,6 +7633,8 @@ const STREAM_TAG_BSGS_PROBE: &[u8] = b"dark-pouw/stream-reinspire/bsgs-probe/v1"
 
 /// Magic of an encoded [`BsgsSketchRecord`].
 pub const BSGS_SKETCH_RECORD_MAGIC: &[u8; 8] = b"HFBSG\x01\0\0";
+// V2 replaces the explicit probes with a private 32-byte generator seed.
+const BSGS_SEEDED_MAGIC: &[u8; 8] = b"HFBSG\x02\0\0";
 const BSGS_RECORD_INTEGRITY_DOMAIN: &[u8] = b"dark-pouw/stream-reinspire/bsgs-record-integrity/v1";
 
 /// Constant-time bitwise-OR check across three `(lhs, rhs)` probe pairs:
@@ -8070,6 +8073,21 @@ pub struct BsgsSubringLayerParams {
 }
 
 impl BsgsSubringLayerParams {
+    fn expand_probe(&self, seed: &Digest, pt: usize) -> Vec<u64> {
+        let mut h = Ts::new(ds::FREIVALDS);
+        h.absorb(seed)
+            .absorb(STREAM_TAG_BSGS_PROBE)
+            .absorb_u64(self.layer)
+            .absorb_u64(pt as u64);
+        self.config.absorb(&mut h);
+        let mut st = h.reader();
+        (0..self.n_cols).map(|_| st.next_below(Q_STREAM)).collect()
+    }
+
+    fn expand_probes(&self, seed: &Digest, tau: usize) -> Vec<Vec<u64>> {
+        (0..tau).map(|pt| self.expand_probe(seed, pt)).collect()
+    }
+
     pub fn derive(
         config: &BsgsSubringConfig,
         seed: &Digest,
@@ -9374,21 +9392,27 @@ impl BsgsSubringServerLayer {
         {
             return Err(StreamError::Weight);
         }
-        let rho_seed = Zeroizing::new(entropy.draw(b"dark-pouw/stream-reinspire/bsgs-sketch"));
-        let rho: Vec<Vec<u64>> = (0..tau_probes)
-            .map(|pt| {
-                let mut h = Ts::new(ds::FREIVALDS);
-                h.absorb(&*rho_seed)
-                    .absorb(STREAM_TAG_BSGS_PROBE)
-                    .absorb_u64(self.public.layer)
-                    .absorb_u64(pt as u64);
-                self.public.config.absorb(&mut h);
-                let mut st = h.reader();
-                (0..self.public.n_cols).map(|_| st.next_below(Q_STREAM)).collect()
-            })
-            .collect();
-        // The explicit-probe entry point authenticates W before construction.
-        self.build_sketch_with_probes(w, rho)
+        let seed = Zeroizing::new(entropy.draw(b"dark-pouw/stream-reinspire/bsgs-sketch"));
+        self.build_sketch_with_probes(w, self.public.expand_probes(&seed, tau_probes))
+    }
+
+    /// Opt in to a v2 buyer record. The seed is private and belongs to
+    /// this probe group for its entire lifetime. Never distribute it.
+    pub fn build_seeded_sketch(
+        &self,
+        w: &IntWeight,
+        entropy: &SeedSource,
+        tau_probes: usize,
+    ) -> Result<BsgsSubringSketch, StreamError> {
+        if self.public.digest() != self.setup_digest
+            || !(BSGS_MIN_SKETCH_TAU..=64).contains(&tau_probes)
+        {
+            return Err(StreamError::Weight);
+        }
+        let seed = Zeroizing::new(entropy.draw(b"dark-pouw/stream-reinspire/bsgs-sketch"));
+        let mut sketch = self.build_sketch_with_probes(w, self.public.expand_probes(&seed, tau_probes))?;
+        sketch.probes_inner.get_mut().unwrap_or_else(|e| e.into_inner()).seed = Some(seed);
+        Ok(sketch)
     }
 
     /// Build a shift-equivariant [`BsgsSubringSketch`] from explicit probes `rho[pt]` (length `n_cols`).
@@ -9465,6 +9489,7 @@ impl BsgsSubringServerLayer {
 /// adjoints!) and checks every active row `t` individually using constant-time bitwise-OR
 /// accumulation `((lhs0 ^ rhs0) | (lhs1 ^ rhs1) | (lhs2 ^ rhs2)) == 0`.
 pub(crate) struct BsgsSubringProbes {
+    seed: Option<Zeroizing<Digest>>,
     /// `rho[probe][j]` (`tau` probes of length `n_cols` — single row!).
     pub(crate) rho: Vec<Vec<u64>>,
     /// `u[probe][i]` (`W * rho[probe]`, length `k` — single row!).
@@ -9475,6 +9500,7 @@ pub(crate) struct BsgsSubringProbes {
 
 impl Zeroize for BsgsSubringProbes {
     fn zeroize(&mut self) {
+        self.seed = None;
         for r in &mut self.rho {
             crate::c127_ctct_lora::zeroize_slice(r, 0u64);
         }
@@ -9534,7 +9560,7 @@ impl BsgsSubringSketch {
         retired: bool,
     ) -> Self {
         let tau_count = rho.len();
-        let mut inner = BsgsSubringProbes { rho, u, c0 };
+        let mut inner = BsgsSubringProbes { seed: None, rho, u, c0 };
         if retired {
             inner.zeroize();
         }
@@ -9728,10 +9754,10 @@ impl BsgsSketchRecord {
             || self.mask.is_zero()
     }
 
-    fn residue_count(layer: &BsgsSubringLayerParams, tau: usize) -> Option<usize> {
+    fn residue_count(layer: &BsgsSubringLayerParams, tau: usize, seeded: bool) -> Option<usize> {
         let cfg = &layer.config;
         let mask = layer.out_blocks.checked_mul(cfg.n)?;
-        let rho = tau.checked_mul(layer.n_cols)?;
+        let rho = if seeded { 0 } else { tau.checked_mul(layer.n_cols)? };
         let u = tau.checked_mul(layer.k)?;
         let c0 = tau.checked_mul(cfg.num_ksk_polys())?.checked_mul(cfg.n)?;
         mask.checked_add(rho)?.checked_add(u)?.checked_add(c0)
@@ -9743,19 +9769,21 @@ impl BsgsSketchRecord {
         }
         let tau = self.sketch.probes();
         let g = self.sketch.probes_inner.read().unwrap_or_else(|e| e.into_inner());
-        let count = Self::residue_count(&self.layer, tau).ok_or(BundleError::Invalid)?;
-        let mut flat = Vec::with_capacity(count);
+        let count = Self::residue_count(&self.layer, tau, g.seed.is_some()).ok_or(BundleError::Invalid)?;
+        let mut flat = Zeroizing::new(Vec::<u64>::with_capacity(count));
         for a in &self.mask.a_pub {
             flat.extend_from_slice(a);
         }
-        flat.extend(g.rho.iter().flatten());
+        if g.seed.is_none() {
+            flat.extend(g.rho.iter().flatten());
+        }
         flat.extend(g.u.iter().flatten());
         flat.extend(g.c0.iter().flatten().flatten());
         debug_assert_eq!(flat.len(), count);
 
         let cfg = &self.layer.config;
         let mut o = Vec::new();
-        o.extend_from_slice(BSGS_SKETCH_RECORD_MAGIC);
+        o.extend_from_slice(if g.seed.is_some() { BSGS_SEEDED_MAGIC } else { BSGS_SKETCH_RECORD_MAGIC });
         o.push(self.sketch.is_retired() as u8);
         for v in [
             cfg.n as u32,
@@ -9791,7 +9819,10 @@ impl BsgsSketchRecord {
         o.extend_from_slice(&self.layer.mask_digest);
         o.extend_from_slice(&self.layer.digest());
         o.extend_from_slice(&(tau as u32).to_le_bytes());
-        o.extend_from_slice(&pack_bits(&flat, STREAM_Q_BITS));
+        if let Some(seed) = &g.seed {
+            o.extend_from_slice(&**seed);
+        }
+        o.extend_from_slice(&Zeroizing::new(pack_bits(&flat, STREAM_Q_BITS)));
         let tag = sketch_body_digest(BSGS_RECORD_INTEGRITY_DOMAIN, &o);
         o.extend_from_slice(&tag);
         Ok(o)
@@ -9799,7 +9830,9 @@ impl BsgsSketchRecord {
 
     pub fn decode(bytes: &[u8]) -> Result<Self, BundleError> {
         let mut r = Reader(bytes);
-        if r.take(8)? != BSGS_SKETCH_RECORD_MAGIC {
+        let magic = r.take(8)?;
+        let seeded = magic == BSGS_SEEDED_MAGIC;
+        if !seeded && magic != BSGS_SKETCH_RECORD_MAGIC {
             return Err(BundleError::Magic);
         }
         let retired = match r.take(1)?[0] {
@@ -9855,7 +9888,15 @@ impl BsgsSketchRecord {
             mask_digest,
         };
         layer.check_ranges().map_err(|_| BundleError::Invalid)?;
-        let count = Self::residue_count(&layer, tau).ok_or(BundleError::Invalid)?;
+        let private_seed = if seeded {
+            if retired {
+                return Err(BundleError::Invalid);
+            }
+            Some(Zeroizing::new(r.digest()?))
+        } else {
+            None
+        };
+        let count = Self::residue_count(&layer, tau, seeded).ok_or(BundleError::Invalid)?;
         let body_len = count
             .checked_mul(STREAM_Q_BITS as usize)
             .ok_or(BundleError::Invalid)?
@@ -9874,7 +9915,7 @@ impl BsgsSketchRecord {
             return Err(BundleError::Invalid);
         }
 
-        let flat = unpack_bits(r.take(body_len)?, STREAM_Q_BITS, count).ok_or(BundleError::Invalid)?;
+        let flat = Zeroizing::new(unpack_bits(r.take(body_len)?, STREAM_Q_BITS, count).ok_or(BundleError::Invalid)?);
         if flat.iter().any(|&v| v >= Q_STREAM) {
             return Err(BundleError::Invalid);
         }
@@ -9892,10 +9933,11 @@ impl BsgsSketchRecord {
         if mask.is_zero() || mask.digest(&config, &seed, layer_id, &w_digest) != mask_digest {
             return Err(BundleError::Invalid);
         }
-        let mut rho = Vec::with_capacity(tau);
-        for _ in 0..tau {
-            rho.push(take_slice(n_cols)?);
-        }
+        let rho = if let Some(seed) = &private_seed {
+            layer.expand_probes(seed, tau)
+        } else {
+            (0..tau).map(|_| take_slice(n_cols)).collect::<Result<Vec<_>, _>>()?
+        };
         let mut u = Vec::with_capacity(tau);
         for _ in 0..tau {
             u.push(take_slice(k)?);
@@ -9910,7 +9952,8 @@ impl BsgsSketchRecord {
             c0.push(polys);
         }
         debug_assert!(cursor.is_empty());
-        let sketch = BsgsSubringSketch::new_internal(&layer, rho, u, c0, retired);
+        let mut sketch = BsgsSubringSketch::new_internal(&layer, rho, u, c0, retired);
+        sketch.probes_inner.get_mut().unwrap_or_else(|e| e.into_inner()).seed = private_seed;
         if !retired && sketch.is_degenerate() {
             return Err(BundleError::Invalid);
         }

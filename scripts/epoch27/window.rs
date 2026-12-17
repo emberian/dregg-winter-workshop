@@ -33,6 +33,7 @@ fn main() {
         assert_eq!(args.len(), 3);
         return run_worker(&args[1]);
     }
+    let compact = std::env::var("EPOCH_PHASE32").as_deref() == Ok("1");
     let mut child = sandbox::isolated_worker(&args[1], "worker");
     let mut remote = Remote {
         tx: BufWriter::new(child.stdin.take().unwrap()),
@@ -119,7 +120,14 @@ fn main() {
                 correction: scheduled.rows(1 - primary, 63, 1).unwrap(),
             },
         ];
-        let (client, dt) = timed(|| BsgsWindowClient::prepare(rec, &plans).unwrap());
+        let (client, dt) = timed(|| {
+            if compact {
+                BsgsWindowClient::prepare_compact(rec, &plans, 511)
+            } else {
+                BsgsWindowClient::prepare(rec, &plans)
+            }
+            .unwrap_or_else(|err| panic!("layer {i} failed window preparation: {err:?}"))
+        });
         stages[1] += dt;
         clients.push(client);
         let (_, dt) = timed(|| remote.tx.write_all(&packed).unwrap());
@@ -136,9 +144,29 @@ fn main() {
     let reads = sessions.each_ref().map(|s| s.sk_reads());
     assert_eq!(reads, [256, 256]);
     let usage = total(&clients);
-    let extra = clients[255].layer().k + clients[255].layer().n_cols + 3;
-    let live = 8 * (3 * (sum_k + sum_n) + EPOCH_ROWS * (sum_k + sum_n + 3 * 256));
-    assert_eq!(usage, live + 8 * (sum_k + sum_n + 3 * 256 + extra));
+    // Reconstruct the byte inventory independently of the runtime counters.
+    let packed_bytes = |n: usize| (n * STREAM_Q_BITS as usize).div_ceil(8);
+    let row_bytes = |k: usize, n: usize| {
+        if compact {
+            packed_bytes(k) + 4 * n + packed_bytes(3)
+        } else {
+            8 * (k + n + 3)
+        }
+    };
+    let last = clients[255].layer();
+    let extra = row_bytes(last.k, last.n_cols);
+    let reusable = if compact {
+        256 * 32 + 3 * packed_bytes(sum_k)
+    } else {
+        8 * 3 * (sum_k + sum_n)
+    };
+    let per_row = clients
+        .iter()
+        .map(|c| row_bytes(c.layer().k, c.layer().n_cols))
+        .sum::<usize>();
+    let live = reusable + EPOCH_ROWS * per_row;
+    assert_eq!(usage, live + per_row + extra);
+    eprintln!("phase32={compact} reusable={reusable} per_row={per_row} extra={extra}");
     eprintln!("ready_s={:.6} scales_s={scale_seconds:.6} load_prepare_send={stages:?} live={live} incl_controls={usage} samples={per_key:?} {}",start.elapsed().as_secs_f64(),memory());
     let mut times = [0.; 3];
     let mut control = 0.;
@@ -172,12 +200,18 @@ fn main() {
             y
         });
         if i == 255 {
-            eprintln!("cursor={cursor} query_scan_verify={times:?} control_s={control:.6} checked={checked} payload={} {}",total(&clients),memory());
+            let primary_live = reusable + (EPOCH_ROWS - cursor) * per_row;
+            let payload = total(&clients);
+            assert_eq!(
+                payload,
+                primary_live + extra + if checked == 0 { per_row } else { 0 }
+            );
+            eprintln!("cursor={cursor} query_scan_verify={times:?} control_s={control:.6} checked={checked} payload={payload} primary_live={primary_live} {}",memory());
         }
         out
     });
     assert_eq!((cursor, checked), (9, 256));
-    assert_eq!(total(&clients), 8 * (3 * (sum_k + sum_n) + extra));
+    assert_eq!(total(&clients), reusable + extra);
     let c = &mut clients[255];
     let (k, n) = (c.layer().k, c.layer().n_cols);
     let row = vec![511; k];

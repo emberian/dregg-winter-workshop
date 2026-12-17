@@ -80,7 +80,10 @@ fn main() {
         let (srv, mask) = BsgsSubringServerLayer::from_trusted_blocks(lp, &w, blocks).unwrap();
         assert!(r.mask == mask);
         drop(r);
-        let (sketch, sk) = timed(|| srv.build_sketch(&w, &SeedSource::OsEntropy, 3).unwrap());
+        let (sketch, sk) = timed(|| {
+            srv.build_seeded_sketch(&w, &SeedSource::OsEntropy, 3)
+                .unwrap()
+        });
         let (personal, apply) = timed(|| batch.prestage(&srv).unwrap());
         let mut record = BsgsSketchRecord::new(srv.public, mask, sketch)
             .unwrap()

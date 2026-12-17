@@ -48,17 +48,18 @@ def prove(root, raw, weights, blinds):
     return fold._prove_affine(pin, weights, blinds, encode_trits(weights), query(root, n, d))
 
 
-def verify(root, raw, d, proof):
+def verify(root, raw, d, proof, *, backend=None):
     n = len(raw)
     if (not n or type(d) is not int or not 0 < d < 2**64
             or not isinstance(root, bytes) or len(root) != 64
             or not all(map(g.valid, raw)) or not isinstance(proof, bytes)
             or len(proof) != 32*(13 + 2*(d-1).bit_length() + 2*(2*n*d-1).bit_length())):
         return False
-    return fold._verify_affine(g.release_id(raw,d), raw, d, proof, query(root, n, d))
+    return fold._verify_affine(g.release_id(raw,d), raw, d, proof, query(root, n, d),
+                               backend=backend)
 
 
-def enrolled(root, width, raw, scales, effective, link, trits):
+def enrolled(root, width, raw, scales, effective, link, trits, *, backend=None):
     """Public enrollment. The application selects the expected release root."""
     if (type(width) is not int or not 0 < width < 2**64 or not raw
             or len(raw) != len(scales) or len(raw) != len(effective)
@@ -66,7 +67,7 @@ def enrolled(root, width, raw, scales, effective, link, trits):
             or not isinstance(link, bytes)):
         return False
     return (root == scale.statement(width, raw, scales, effective)
-            and verify(root, raw, width, trits)
+            and verify(root, raw, width, trits, backend=backend)
             and scale.valid_link(width, raw, scales, effective, link))
 
 
