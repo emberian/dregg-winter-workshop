@@ -9,7 +9,7 @@ use super::WordIvcError;
 use crate::simd_jit::CompiledWordWitness;
 use dsig_sheetpan::StepError;
 use dsig_sheetpan::transition::join::prefix::{Ports, Program};
-use dsig_slab::word_ops::WordCircuitBundle;
+use dsig_slab::word_ops::{WordCircuitBundle, WordSystemComposer};
 
 /// `PanZk.Zkvm.CyclePayment.paymentStep`: state `[payer, recipient, fees]`,
 /// eight public amounts as four `[first, second]` pairs. A zero second
@@ -47,14 +47,74 @@ impl StepProgram {
     /// [`Self::witness`], in order. Fixed words are supplied automatically.
     /// The remaining words must be solvable from the rows.
     pub fn new(bundle: WordCircuitBundle, ports: Ports, given: &[usize]) -> Result<Self, WordIvcError> {
-        let mut known = given.to_vec();
-        known.extend(ports.fixed.iter().map(|&(i, _)| i));
+        Self::chained(&bundle, &ports, given, 1)
+    }
+
+    /// `copies` applications of one program in a single step. Copy `i + 1`
+    /// takes the state-out words of copy `i` as its state-in words, so the
+    /// chain is expressed by word indices alone and every row is still an
+    /// index-remapped copy of a loaded row. Each copy publishes its own
+    /// words, and [`Self::witness`] takes the state followed by each copy's
+    /// remaining given words.
+    pub fn chained(
+        bundle: &WordCircuitBundle,
+        ports: &Ports,
+        given: &[usize],
+        copies: usize,
+    ) -> Result<Self, WordIvcError> {
+        bundle.validate().map_err(|_| StepError::Codec)?;
+        let n = bundle.and_system.word_count;
+        if copies == 0
+            || !bundle.mul_rows.is_empty()
+            || ports.state_in.len() != ports.state_out.len()
+            || ports.state_in.iter().any(|&w| w >= n)
+        {
+            return Err(StepError::BadStatement("invalid chained cycle program").into());
+        }
+        let mut composer = WordSystemComposer::empty();
+        let mut all = Ports::default();
+        let mut known = vec![];
+        let mut previous: Vec<usize> = vec![];
+        for i in 0..copies {
+            let mut map = vec![usize::MAX; n];
+            if i > 0 {
+                for (&w, &from) in ports.state_in.iter().zip(&previous) {
+                    map[w] = from;
+                }
+            }
+            for slot in map.iter_mut().filter(|slot| **slot == usize::MAX) {
+                *slot = composer.alloc_word();
+            }
+            composer
+                .embed(&bundle.and_system, &map)
+                .map_err(|_| StepError::Codec)?;
+            let at = |w: &usize| map.get(*w).copied().ok_or(StepError::Codec);
+            if i == 0 {
+                all.state_in = ports.state_in.iter().map(at).collect::<Result<_, _>>()?;
+            }
+            previous = ports.state_out.iter().map(at).collect::<Result<_, _>>()?;
+            for w in &ports.public {
+                all.public.push(at(w)?);
+            }
+            for (w, v) in &ports.fixed {
+                all.fixed.push((at(w)?, *v));
+            }
+            for w in given {
+                if i == 0 || !ports.state_in.contains(w) {
+                    known.push(at(w)?);
+                }
+            }
+        }
+        all.state_out = previous;
+        let system = composer.finish().map_err(|_| StepError::Codec)?;
+        let mut inputs = known.clone();
+        inputs.extend(all.fixed.iter().map(|&(i, _)| i));
         let evaluator =
-            CompiledWordWitness::compile(&bundle.and_system, &known).map_err(WordIvcError::Witness)?;
+            CompiledWordWitness::compile(&system, &inputs).map_err(WordIvcError::Witness)?;
         Ok(Self {
-            program: Program::from_bundle(bundle, ports, &[])?,
+            program: Program::new(system, all, &[])?,
             evaluator,
-            given: given.to_vec(),
+            given: known,
         })
     }
 
@@ -76,6 +136,48 @@ impl StepProgram {
         row.truncate(self.program.witness_words());
         Ok(row)
     }
+}
+
+/// The total tab escrow step `PanZk.Bushel.Examples.tabStepProg` as a cycle
+/// program, from the pinned bytes the Bushel host itself evaluates.
+///
+/// State is the eight escrow cells. Each step publishes the seven argument
+/// words of the call (`tabArgs`) and the four result cells: delta asset,
+/// delta amount, refusal code and delta count. A refused call is a step that
+/// leaves the state unchanged and publishes its reason. The temporaries, the
+/// incoming result cells and the control ports are fixed to the values of
+/// `TabStepCircuit::run`. `tab_step_circuit_refines` relates every satisfying
+/// trace with an encoded call on these ports to `tabStep`.
+pub fn tab_step() -> Result<StepProgram, WordIvcError> {
+    tab_steps(1)
+}
+
+/// [`tab_step`] applied `copies` times in one cycle step, each call with its
+/// own published arguments and results.
+pub fn tab_steps(copies: usize) -> Result<StepProgram, WordIvcError> {
+    use crate::bushel_host::{
+        TAB_FUEL, TAB_NARGS, TAB_STEP_NCELLS, TAB_STEP_NVARS, TAB_STEP_WPROG_BYTES,
+    };
+    let bundle = WordCircuitBundle::from_lean_wprg_bytes(TAB_STEP_WPROG_BYTES)
+        .map_err(|_| StepError::Codec)?;
+    let ports_in = TAB_STEP_NVARS + TAB_STEP_NCELLS + 6;
+    if bundle.input_words != ports_in || bundle.output_words != ports_in {
+        return Err(StepError::BadStatement("not the total tab step layout").into());
+    }
+    let (cells, out) = (TAB_STEP_NVARS, bundle.output_offset + TAB_STEP_NVARS);
+    let mut fixed: Vec<(usize, u64)> = (TAB_NARGS..cells).map(|i| (i, 0)).collect();
+    fixed.extend((cells + 8..cells + TAB_STEP_NCELLS).map(|i| (i, 0)));
+    let control = cells + TAB_STEP_NCELLS;
+    fixed.extend([(control, TAB_FUEL), (control + 1, 1)]);
+    fixed.extend((control + 2..control + 6).map(|i| (i, 0)));
+    let ports = Ports {
+        state_in: (cells..cells + 8).collect(),
+        state_out: (out..out + 8).collect(),
+        public: (0..TAB_NARGS).chain(out + 8..out + TAB_STEP_NCELLS).collect(),
+        fixed,
+    };
+    let given: Vec<usize> = (cells..cells + 8).chain(0..TAB_NARGS).collect();
+    StepProgram::chained(&bundle, &ports, &given, copies)
 }
 
 #[cfg(test)]
@@ -141,5 +243,68 @@ mod tests {
             execute([1_000_000, 0, 0], [17, 0, 20, 23, 23, 0, 26, 0]),
             Some([999_886, 109, 5])
         );
+    }
+
+    #[test]
+    fn tab_step_program_matches_the_host_evaluation() {
+        use crate::bushel_host::{TAB_STEP_NCELLS, TabStepCircuit};
+        let step = tab_step().unwrap();
+        let p = step.program();
+        let c = p.capacity();
+        assert_eq!((c.words, c.rows, c.state_words, c.public_words), (15_836, 15_796, 8, 11));
+        assert_eq!((c.digest_blocks, c.segment_vars), (2, 20));
+        let state = [77, 1000, 10, 100, 0, 0, 501, 502];
+        // tag, operand, caller, actor, first unit and end of the slice, era.
+        for args in [
+            [0, 250, 502, 501, 0, 1000, 3],
+            [0, 2000, 502, 501, 0, 1000, 3],
+            [0, 250, 999, 501, 0, 1000, 3],
+            [1, 150, 501, 501, 0, 1000, 3],
+            [2, 0, 502, 501, 0, 1000, 3],
+        ] {
+            let given: Vec<u64> = state.into_iter().chain(args).collect();
+            let w = step.witness(&given).unwrap();
+            p.check(&state, &w).unwrap();
+            let mut cells = [0u64; TAB_STEP_NCELLS];
+            cells[..8].copy_from_slice(&state);
+            let out = TabStepCircuit::pinned().run(&args, &cells).unwrap();
+            assert_eq!(p.state_of(&w), out[..8]);
+            let public = p.public_of(&w);
+            assert_eq!(public[..7], args);
+            assert_eq!(public[7..], out[8..]);
+            let mut bad = w.clone();
+            bad[p.ports().state_out[4]] ^= 1;
+            assert!(p.check(&state, &bad).is_err());
+        }
+    }
+
+    #[test]
+    fn chained_tab_steps_carry_the_state() {
+        let one = tab_step().unwrap();
+        let three = tab_steps(3).unwrap();
+        let c = three.program().capacity();
+        assert_eq!((c.words, c.rows), (3 * 15_836 - 2 * 8, 3 * 15_796));
+        assert_eq!((c.state_words, c.public_words), (8, 33));
+        let state = [77, 1000, 10, 100, 0, 0, 501, 502];
+        let calls = [
+            [0, 250, 502, 501, 0, 1000, 3],
+            [0, 2000, 502, 501, 0, 1000, 3],
+            [0, 600, 502, 501, 0, 1000, 3],
+        ];
+        let mut given = state.to_vec();
+        let mut cursor = state.to_vec();
+        let mut public = vec![];
+        for args in calls {
+            given.extend(args);
+            let single: Vec<u64> = cursor.iter().copied().chain(args).collect();
+            let w = one.witness(&single).unwrap();
+            public.extend(one.program().public_of(&w));
+            cursor = one.program().state_of(&w);
+        }
+        let w = three.witness(&given).unwrap();
+        three.program().check(&state, &w).unwrap();
+        assert_eq!(three.program().state_of(&w), cursor);
+        assert_eq!(three.program().public_of(&w), public);
+        assert_eq!(cursor[4], 600);
     }
 }
