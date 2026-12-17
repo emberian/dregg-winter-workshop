@@ -26,6 +26,13 @@ root = "SolanaLiftReplay"
 name = "solana-consensus-emit"
 root = "SolanaConsensusEmit"
 
+# Which transactions of Firedancer txn/block fixtures or block dumps have the
+# shape of the Transfer leaf (or TransferChecked), and what each other SPL
+# Token instruction lacks: `solana-lift-census txn DIR ../programs/spl_token.so OUT.tsv`.
+[[lean_exe]]
+name = "solana-lift-census"
+root = "SolanaLiftCensus"
+
 [[require]]
 name = "panzk"
 path = "../../panzk/lean"
