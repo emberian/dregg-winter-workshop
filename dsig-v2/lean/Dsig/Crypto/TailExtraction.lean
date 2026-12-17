@@ -2,8 +2,8 @@ import Dsig.Tactics.StdAxioms
 /-!
 # `Dsig.Crypto.TailExtraction` — the extraction loss of a JL-bounded fold in the exact-l2 tail
 
-The tail of `crates/dsig-lattice-pcs/src/tail.rs` folds `z = sum_b x^(k_b) u_b` without
-decomposing, and bounds the committed input `u` by a JL projection. Given accepting transcripts,
+The tail of the retired `crates/dsig-lattice-pcs/src/tail.rs` (deleted; `outer_lab.rs` replaced
+it) folds `z = sum_b x^(k_b) u_b` without decomposing, and bounds the committed input `u` by a JL projection. Given accepting transcripts,
 the extractor has the committed blocks `u_b` (with `||u_b||_2 <= U_b` from the modular JL lemma) and
 the accepted output `z` (with `||z||_2 <= Z`, checked by the verifier or by the next projection).
 Both `z` and `sum_b x^(k_b) u_b` open the folded commitment, so their difference `w` is in the kernel
