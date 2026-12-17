@@ -248,7 +248,7 @@ theorem read_ofF (a : Array F) : (fun i => toF (readArr (a.map ofF) i)) = readAr
 
 /-- The raw lane columns computed on words, from the weights `W` in `F`. -/
 def rawW (pl : Plan) (W : Array F) (v : List F) : Array (Array (Array (BitVec (192 * 43)))) :=
-  pl.rawAll toF (readArr (W.map ofF)) ((arrTables W v.tail).map fun a => readArr (a.map ofF))
+  pl.rawAll toF (readArr (W.map ofF)) (((arrTables W v.tail).map fun a => a.map ofF).map readArr)
     (v.map ofF)
 
 /-- **The wire check with its raw columns computed on words.** -/
@@ -257,11 +257,11 @@ def wiresW (pl : Plan) (W : Array F) (v : List F) : Bool := pl.wiresFrom (rawW p
 theorem wiresW_eq (pl : Plan) (W : Array F) (v : List F) :
     wiresW pl W v = pl.wires (readArr W) ((arrTables W v.tail).map readArr) v := by
   unfold wiresW rawW Plan.wires
-  rw [rawAll_hom toF_hom, read_ofF, List.map_map, List.map_map]
+  rw [rawAll_hom toF_hom, read_ofF, List.map_map, List.map_map, List.map_map]
   have hv : v.map (toF ∘ ofF) = v := by
     conv => rhs; rw [← List.map_id v]
     exact List.map_congr_left fun x _ => toF_ofF x
-  have ht : ((arrTables W v.tail).map ((fun a i => toF (a i)) ∘ fun a => readArr (a.map ofF))) =
+  have ht : ((arrTables W v.tail).map (((fun a i => toF (a i)) ∘ readArr) ∘ fun a => a.map ofF)) =
       (arrTables W v.tail).map readArr :=
     List.map_congr_left fun a _ => read_ofF a
   rw [hv, ht]
