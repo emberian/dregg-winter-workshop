@@ -732,3 +732,72 @@ theorem step_rel {ctx : CallContext} {op : MessageOp} {n : Nat} (hop : callArity
   · exact delegatecallA_rel ctx state hsg _ _ _ _ _ _ h hb hroom hin
   · exact staticcall_rel ctx hsg _ _ _ _ _ _ h hb hroom hin
   · exact staticcallA_rel ctx state hsg _ _ _ _ _ _ h hb hroom hin
+
+/-! ## The child's entry -/
+
+/-- A child that runs code starts at its first instruction, in its message's context, with an
+empty stack, an empty memory and no return data. This is what the callee's own statement
+(`run_entry`, `trace_entry`) needs of the state it starts in. -/
+theorem enter_run {child : Frame} {cr : Frame.Running} (h : enter child = .run cr) :
+    cr.pc = 0 ∧ cr.context = child.message.context ∧ cr.state.machine.stack = [] ∧
+      cr.state.machine.memory = .empty ∧ cr.state.machine.returnData = [] ∧
+      cr.state.machine.gasLeft = child.message.gas := by
+  unfold enter enterWith at h
+  dsimp only at h
+  split at h
+  · cases h
+  · split at h
+    · split at h
+      · cases h
+      · cases h; exact ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩
+    · cases h; exact ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩
+
+/-! ## Precompiles -/
+
+/-- What a precompile is given: the call data, the gas and the fork of its message. -/
+def precompileInput (m : Message) : PrecompileInput :=
+  { calldata := m.context.calldata, gasLeft := m.gas, fork := m.context.block.fork }
+
+/-- **A call to a precompile settles at entry, as the precompile's own function.** For a call
+whose code address is a precompile at the fork (and precompiles are not disabled for it) and
+whose value transfer succeeds, the settled result is `Precompile.run` on the call data and the
+gas, then settled as Jaune settles any frame. Who discharges the hypotheses: `hk` and `ha` by
+`MessageOp.step_spawn_cases` for a child a call instruction spawned; `hp` and `ht` are the facts
+of the call (the target and the caller's balance). -/
+theorem settled_precompile {child : Frame} {a : Address} {w : World}
+    (ha : child.message.codeAddress = some a)
+    (hp : (!child.message.disablePrecompiles && child.message.context.block.rules.isPrecompile a) = true)
+    (ht : child.message.transfer child.enteredWorld = .ok w) :
+    settled child =
+      Frame.Exit.ofPrecompileResult (Frame.entered child child.startState w).state
+        (Precompile.run (precompileInput child.message) a) >>= settle child := by
+  unfold settled enter enterWith
+  simp only [ht, ha, hp, ite_true]
+  rfl
+
+/-- **The record of a precompile call in closed form.** Whether it failed, the bytes it returns
+and the gas it hands back are functions of `Precompile.run` on the call data and the gas alone:
+the record a coprocessor or a native-field circuit supplies per precompile. A fault of the
+precompile is a fault of the run. -/
+theorem precompile_record {child : Frame} {a : Address} {w : World}
+    (hk : child.message.kind = .call) (ha : child.message.codeAddress = some a)
+    (hp : (!child.message.disablePrecompiles && child.message.context.block.rules.isPrecompile a) = true)
+    (ht : child.message.transfer child.enteredWorld = .ok w) :
+    (settled child).map (fun r => (r.failed, r.output, r.gasLeft)) =
+      match Precompile.run (precompileInput child.message) a with
+      | .ok cost out => .ok (false, out, child.message.gas - cost)
+      | .error (.halt _) _ => .ok (true, [], 0)
+      | .error .revert cost => .ok (true, [], child.message.gas - cost)
+      | .error (.crypto r) _ => .error (.crypto r)
+      | .error (.internal r) _ => .error (.internal r) := by
+  rw [settled_precompile ha hp ht]
+  cases Precompile.run (precompileInput child.message) a with
+  | ok cost out =>
+    simp [Frame.Exit.ofPrecompileResult, settle, hk, bind, Except.bind, Except.map,
+      Frame.Result.ofSuccess, Frame.Result.failed, Frame.Result.output, Frame.Result.gasLeft,
+      Frame.entered, Frame.startState]
+  | error reason cost =>
+    cases reason <;>
+    simp [Frame.Exit.ofPrecompileResult, settle, bind, Except.bind, Except.map,
+      Frame.Result.failed, Frame.Result.output, Frame.Result.gasLeft, Frame.entered, Frame.startState] <;>
+    split <;> simp [Machine.restoreStateGas]
