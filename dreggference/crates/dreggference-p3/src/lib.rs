@@ -121,6 +121,13 @@ pub fn exit_evm_body(statement: &Statement, packet: &[u8]) -> Result<Vec<u8>, St
     p3_exit::evm_body(&encode(statement), packet)
 }
 
+/// The ExitP verifier's challenger hash calls on a packet (u32-LE length,
+/// message, digest each). Public data only; the Lean EVM transcript kernel
+/// carries the protocol labels these messages begin with.
+pub fn exit_transcript(statement: &Statement, packet: &[u8]) -> Result<Vec<u8>, String> {
+    p3_exit::transcript(&encode(statement), packet)
+}
+
 /// Public, fixed-tape linear algebra only. This neither checks a proof nor
 /// establishes the distribution of the Fiat–Shamir tape or private coins.
 pub use p3_native::p3_native_hiding::Report as TapeRanks;
