@@ -160,6 +160,10 @@ def qrom148Words (r : Row) : List (BitVec 64) :=
   (Dsig.Spine.BinPcsVerify.chunks 8 digest).map fun c =>
     BitVec.ofNat 64 (Dsig.Spine.BinPcsVerify.leNat c)
 
+/-- The first word the bank digest absorbs, before the statement and the bank header (Rust
+`fp_pcs.rs` absorbs the same word). -/
+def bankTag : BitVec 64 := FixedPointSemVmVerifier.tagWord "DFPBANK2"
+
 def openingBook (r : Row) (p : TxPlan) (pad : Nat) : SemBook :=
   let old := vpBook "uniform_child_opening" r p
   let sts := qpStages r p
@@ -181,7 +185,7 @@ def openingBook (r : Row) (p : TxPlan) (pad : Nat) : SemBook :=
       let header ← readCells one bank 3
       let count := header.getD 5 z
       SP.trapIf (← SP.or (← SP.isZero count) (← SP.ltu (← SP.const (BitVec.ofNat 64 capacity)) count))
-      let tag ← SP.const 0x324b4e4142504644#64
+      let tag ← SP.const bankTag
       let initial := (← spongeState ([tag] ++ stmt ++ header) stmtDomain).take 4
       let _ ← SP.callC one (← SP.const (BitVec.ofNat 64 bankId)) z
         (← SP.const (BitVec.ofNat 64 (chunkSize fd))) [bank]
@@ -401,7 +405,8 @@ def grammar (s : String) : Option Grammar := do
   let [bits, queries] :: xs := rows | none
   let runs ← xs.mapM fun row => do
     let [tag, sends, products, claims, checks, header] := row | none
-    guard (tag ≤ 11 && tag != 10 && header > 0 && row.all (· < 2^32))
+    guard (tag < FixedPointSemVmVerifier.CoprocessorFamily.count &&
+      tag != FixedPointSemVmVerifier.CoprocessorFamily.twist.tag && header > 0 && row.all (· < 2^32))
     return (⟨tag,sends,products,claims,checks,header⟩ : FpBank.Run)
   let some first := runs.head? | none
   guard (first.family == 0 && runs.length ≥ 2 && runs[1]?.map (·.family) == some 1)

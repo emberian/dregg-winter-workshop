@@ -243,7 +243,8 @@ theorem tooth_insufficient_qrom_headroom_rejected (u : UniformPlanConfig)
 
 /-! ## 2. Multi-Coprocessor Transcript Chaining & Disjoint Mask-Bank Conservation -/
 
-/-- All 12 `SemVmZkProof` / `ZkSlab` `run_hidden` coprocessor families chained in-circuit. -/
+/-- The `SemVmZkProof` / `ZkSlab` `run_hidden` coprocessor families chained in-circuit, by the tag
+Rust's `visit_hidden!` (`sem_vm.rs`) gives each run. -/
 inductive CoprocessorFamily where
   | entryWordAnd      -- 0: `WordAndCo` ("entry")
   | raggedSimdWordAnd -- 1: `RaggedSimdWordAndCo` ("regions")
@@ -259,20 +260,38 @@ inductive CoprocessorFamily where
   | intMul            -- 11: `IntMulCo` (64×64 → 128-bit integer multiplications)
   deriving DecidableEq, Repr
 
-def CoprocessorFamily.ofTag? : Nat → Option CoprocessorFamily
-  | 0 => some .entryWordAnd
-  | 1 => some .raggedSimdWordAnd
-  | 2 => some .simdBinExtMul
-  | 3 => some .pointerLink
-  | 4 => some .adjacentLink
-  | 5 => some .keccakInPlace
-  | 6 => some .companionWordAnd
-  | 7 => some .alignedLink
-  | 8 => some .wiring
-  | 9 => some .channel
-  | 10 => some .twist
-  | 11 => some .intMul
-  | _ => none
+/-- Every family, in tag order: the list's index is the tag. -/
+def CoprocessorFamily.all : List CoprocessorFamily :=
+  [.entryWordAnd, .raggedSimdWordAnd, .simdBinExtMul, .pointerLink, .adjacentLink, .keccakInPlace,
+    .companionWordAnd, .alignedLink, .wiring, .channel, .twist, .intMul]
+
+theorem CoprocessorFamily.mem_all (f : CoprocessorFamily) : f ∈ all := by
+  cases f <;> simp [all]
+
+/-- The number of families. A chain descriptor's tag is admitted exactly when it is below this. -/
+def CoprocessorFamily.count : Nat := all.length
+
+def CoprocessorFamily.ofTag? (n : Nat) : Option CoprocessorFamily := all[n]?
+
+def CoprocessorFamily.tag : CoprocessorFamily → Nat
+  | .entryWordAnd => 0
+  | .raggedSimdWordAnd => 1
+  | .simdBinExtMul => 2
+  | .pointerLink => 3
+  | .adjacentLink => 4
+  | .keccakInPlace => 5
+  | .companionWordAnd => 6
+  | .alignedLink => 7
+  | .wiring => 8
+  | .channel => 9
+  | .twist => 10
+  | .intMul => 11
+
+theorem CoprocessorFamily.ofTag?_tag (f : CoprocessorFamily) : ofTag? f.tag = some f := by
+  cases f <;> rfl
+
+theorem CoprocessorFamily.ofTag?_isSome_iff (n : Nat) : (ofTag? n).isSome ↔ n < count := by
+  simp [ofTag?, count]
 
 /-- Descriptor of one active `run_hidden` coprocessor step in a child's `0x30` word-duplex stream. -/
 structure CoprocessorStep where
@@ -289,7 +308,7 @@ def CoprocessorStep.slots (s : CoprocessorStep) : Nat :=
 private def checkCopStepsAux : Nat → Nat → List CoprocessorStep → Option Nat
   | _, curBase, [] => some curBase
   | expectedIdx, curBase, s :: rest =>
-    if s.runIdx == expectedIdx && s.familyTag ≤ 11 && s.maskBase == curBase then
+    if s.runIdx == expectedIdx && s.familyTag < CoprocessorFamily.count && s.maskBase == curBase then
       checkCopStepsAux (expectedIdx + 1) (curBase + s.slots) rest
     else
       none
@@ -321,7 +340,7 @@ private theorem checkCopStepsAux_sound :
     ∀ (steps : List CoprocessorStep) (idx base total : Nat),
       checkCopStepsAux idx base steps = some total →
       steps.map CoprocessorStep.runIdx = (List.range steps.length).map (idx + ·) ∧
-      (∀ s ∈ steps, s.familyTag ≤ 11 ∧ (CoprocessorFamily.ofTag? s.familyTag).isSome) ∧
+      (∀ s ∈ steps, s.familyTag < CoprocessorFamily.count ∧ (CoprocessorFamily.ofTag? s.familyTag).isSome) ∧
       total = base + (steps.map CoprocessorStep.slots).sum ∧
       (∀ i (hi : i < steps.length) j (hj : j < steps.length), i < j →
         (steps[i]).maskBase + (steps[i]).slots ≤ (steps[j]).maskBase) ∧
@@ -344,12 +363,8 @@ private theorem checkCopStepsAux_sound :
         checkCopStepsAux_base_le rest (idx + 1) (base + s.slots) total h
       obtain ⟨hmap, htags, htot, hdisj, hleTot⟩ :=
         checkCopStepsAux_sound rest (idx + 1) (base + s.slots) total h
-      have htagSome : (CoprocessorFamily.ofTag? s.familyTag).isSome := by
-        have : s.familyTag = 0 ∨ s.familyTag = 1 ∨ s.familyTag = 2 ∨ s.familyTag = 3 ∨
-            s.familyTag = 4 ∨ s.familyTag = 5 ∨ s.familyTag = 6 ∨ s.familyTag = 7 ∨
-            s.familyTag = 8 ∨ s.familyTag = 9 ∨ s.familyTag = 10 ∨ s.familyTag = 11 := by omega
-        rcases this with h0 | h1 | h2 | h3 | h4 | h5 | h6 | h7 | h8 | h9 | h10 | h11 <;>
-          simp [CoprocessorFamily.ofTag?, *]
+      have htagSome : (CoprocessorFamily.ofTag? s.familyTag).isSome :=
+        (CoprocessorFamily.ofTag?_isSome_iff _).mpr hfam
       have hrange : (List.range (rest.length + 1)).map (idx + ·) =
           idx :: (List.range rest.length).map (idx + 1 + ·) := by
         rw [List.range_succ_eq_map, List.map_cons, List.map_map]

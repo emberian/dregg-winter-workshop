@@ -38,9 +38,30 @@ def zkUniformLabel : String := "dsig-spine/zk/pcs/uniform/v1"
 #guard leWords zkUniformLabel ==
   [0x6970732d67697364#64, 0x63702f6b7a2f656e#64, 0x726f66696e752f73#64, 0x31762f6d#64]
 
-def domFpVk : BitVec 64 := 0x314B5650464D4553#64       -- "SEMFP_VK" / "SEMFPVK1"
-def domFpSettled : BitVec 64 := 0x31545350464D4553#64  -- "SEMFPST1"
-def schemaFpVpBus : BitVec 64 := 0x3153554250565046#64 -- "FPVPBUS1"
+/-- The sub-transcript a fold group of several claims opens (Rust `dag_pcd.rs`). -/
+def foldGroupLabel : String := "panzk-zkvm/fold-group/v1"
+
+/-- How `BinTranscript::new(label)` absorbs a label: its byte length, then its little-endian words. -/
+def labelWords (s : String) : List (BitVec 64) := BitVec.ofNat 64 s.utf8ByteSize :: leWords s
+
+/-- An eight-byte tag read as one little-endian word (`u64::from_le_bytes(*b"…")`). -/
+def tagWord (s : String) : BitVec 64 := (leWords s).headD 0#64
+
+/-- The first segment of every ordinary SemVM layout (Rust `sem_vm.rs`, `("entry", …)`). -/
+def entrySegment : String := "entry"
+
+/-- The entry segment's variables, `6 + 5` word variables of the plain entry circuits
+(`WordAndCo::segment_vars`); the layout header carries it after the segment's name. -/
+def entrySegmentVars : Nat := FpBank.entryRun.innerRounds
+
+/- `fp_child_plan_row` writes the entry run's family tag and product count in its expected entry
+descriptor as the row's shared constants zero and one. -/
+example : CoprocessorFamily.entryWordAnd.tag = 0 := rfl
+example : FpBank.entryRun.products = 1 := rfl
+
+def domFpVk : BitVec 64 := tagWord "SEMFPVK1"
+def domFpSettled : BitVec 64 := tagWord "SEMFPST1"
+def schemaFpVpBus : BitVec 64 := tagWord "FPVPBUS1"
 
 /-- Aligned 64-byte 1-block `TurboSHAKE12` sponge (`SP.hashAl` -> `AlignedLinkCo` + companion!). -/
 def ts12Al (w0 w1 w2 w3 w4 w5 w6 w7 : Nat) : SP (List Nat) := do
@@ -114,7 +135,8 @@ aligned 25-word child `DuplexState` handoff snapshots whenever `snapshotCell != 
 def fpDuplexRowSrc : SemSrc := SP.regionC 1 "fp_duplex_row" 1 32 do
   let one ← SP.const 1#64; let z ← SP.const 0#64
   let two ← SP.const 2#64; let seventeen ← SP.const 17#64
-  let dom30 ← SP.const 0x30#64; let hi80 ← SP.const 0x8000000000000000#64
+  let dom30 ← SP.const (BitVec.ofNat 64 Dsig.Emit.Duplex.domain.toNat)
+  let hi80 ← SP.const 0x8000000000000000#64
   let fmtW ← SP.const (BitVec.ofNat 64 Dsig.Spine.BinPcsVerify.Transcript.formatWord)
   let selfId ← SP.const 1#64
   let idx ← SP.arg0; let nDuplex ← SP.arg1
@@ -379,7 +401,8 @@ def fpChildPlanRowWith (opening : Option OpeningCheck) (leafMode : LeafMode := .
     ← SP.neZero childArg1, ← neqWords childSettled wantRecSettled])
 
   let stWord0 ← SP.add pAbsorbed (← SP.addK aStmtHdrOff 1#64)
-  let cStmtPtr ← SP.callC one spId stWord0 stmtTotalWords (List.replicate 25 z ++ [← SP.const 0x2E#64])
+  let cStmtPtr ← SP.callC one spId stWord0 stmtTotalWords
+    (List.replicate 25 z ++ [← SP.const (BitVec.ofNat 64 stmtDomain.toNat)])
   let (cs0, cs1, cs2, cs3) ← SP.hashRead one cStmtPtr
 
   -- 2. `UniformPlan` shape, `pad_null >= 5`, and `Qrom148` headroom guards directly on `pAbsorbed`.
@@ -403,7 +426,7 @@ def fpChildPlanRowWith (opening : Option OpeningCheck) (leafMode : LeafMode := .
   let reqRbr ← SP.addK reqQrom 136#64
   let lirQPow ← SP.add (← mulLir6SP lir queries) powBits
   let wantCoset ← pow2Lt32SP (← SP.add wordVars lir)
-  let binpcsV4 ← SP.const 0x342F7363706E6962#64 -- "binpcs/4" (`DESCRIPTOR_VERSION`)
+  let binpcsV4 ← SP.const (BitVec.ofNat 64 Dsig.Spine.BinPcsVerify.descriptorVersion)
 
   let badPlan ← orAll [
     ← neqWords [ver, descZ, unifRows, targetTag, profId] [binpcsV4, wantCoset, ← SP.const 16#64, reqTag, reqProf],
@@ -424,7 +447,7 @@ def fpChildPlanRowWith (opening : Option OpeningCheck) (leafMode : LeafMode := .
   -- 3. `params_digest` (`0x2D`) & `binpcs_opening_stmt_digest` (`0x2E`) reconstruction in-circuit!
   let descLen ← SP.addK nFolds 10#64
   let pDigPtr ← SP.callC one spId (← SP.add pAbsorbed aParamsOff) descLen
-    (List.replicate 25 z ++ [← SP.const 0x2D#64])
+    (List.replicate 25 z ++ [← SP.const (BitVec.ofNat 64 paramsDomain.toNat)])
   let (pd0, pd1, pd2, pd3) ← SP.hashRead one pDigPtr
   let snap ← readCells one snapCell 13
   let snapSt := snap.take 25
@@ -469,7 +492,8 @@ def fpChildPlanRowWith (opening : Option OpeningCheck) (leafMode : LeafMode := .
   SP.trapIf (← orAll [← SP.ltu aBatchValOff msgWords, ← extNonZeroMask diff,
     ← if opening.isSome then pure z else SP.neZero (batch.getD 11 z)])
   let openLen ← SP.addK fiveBv 40#64
-  let openPtr ← SP.callC one spId openMsgBase openLen (List.replicate 25 z ++ [← SP.const 0x2E#64])
+  let openPtr ← SP.callC one spId openMsgBase openLen
+    (List.replicate 25 z ++ [← SP.const (BitVec.ofNat 64 stmtDomain.toNat)])
   let (od0, od1, od2, od3) ← SP.hashRead one openPtr
   let _ ← SP.call one sinkId idx od0
 
@@ -498,10 +522,8 @@ def fpChildPlanRowWith (opening : Option OpeningCheck) (leafMode : LeafMode := .
   let expectedBounds ← SP.or streamStart (← SP.shl firstDrawEnd 32)
   let fmt ← SP.const (BitVec.ofNat 64 Dsig.Spine.BinPcsVerify.Transcript.formatWord)
   -- `BinTranscript::new(PROTOCOL_ZK)` and uniform mode: each label's length, then its words.
-  let label (s : String) : SP (List Nat) := do
-    return (← SP.const (BitVec.ofNat 64 s.utf8ByteSize)) :: (← (leWords s).mapM SP.const)
   let badPrefix ← neqWords streamHeader
-    (fmt :: (← label semVmZkProtocol) ++ (← label zkUniformLabel))
+    (fmt :: (← (labelWords semVmZkProtocol).mapM SP.const) ++ (← (labelWords zkUniformLabel).mapM SP.const))
   let large ← orAll (← [streamStart, childCops, aStmtHdrOff, stmtTotalWords, firstDrawEnd].mapM
     fun w => do SP.neZero (← SP.shr w 31))
   SP.trapIf (← SP.and sequential (← orAll [
@@ -523,22 +545,25 @@ def fpChildPlanRowWith (opening : Option OpeningCheck) (leafMode : LeafMode := .
       [pGroups, nGroups, pAbsorbed, pSqueezed, pCops, cumCops, uw.getD 2 z, nClaims]
   let entry ← readCells sequential (← SP.add pCops (← mul5NoMulSP cumCops)) 5
   let run ← SP.addK aRootOff 6#64
-  let segValOff ← SP.addK run 277#64
+  let segValOff ← SP.addK run (BitVec.ofNat 64 FpBank.entryRun.segValOff)
   let segVal ← arenaWordsDyn sequential (← SP.add pAbsorbed segValOff) 5
   let firstClaim ← arenaWordsDyn sequential (← SP.addK (← SP.add pAbsorbed start) 1#64) 5
   let entryShape ← neqWords ((entry.take 7) ++ entry.drop 8)
-    [one, z, z, ← SP.const 56#64, one, run, ← SP.addK run 287#64,
+    [one, z, z, ← SP.const (BitVec.ofNat 64 FpBank.entryRun.sends), one, run,
+      ← SP.addK run (BitVec.ofNat 64 FpBank.entryRun.crossOff),
       ← SP.addK aUnifOff 2#64, ← SP.addK aParamsOff 1#64]
   let layoutHdr ← arenaWordsDyn sequential (← SP.add pAbsorbed shapeEnd) 5
   -- The first segment of every ordinary SemVM layout is `entry`.
   let layoutVars := layoutHdr.getD 0 z
   SP.trapIf (← SP.and sequential (← orAll [
     entryShape, ← neqWords firstClaim segVal,
-    ← SP.ltu start (← SP.addK run 297#64),
+    ← SP.ltu start (← SP.addK run (BitVec.ofNat 64 FpBank.entryRun.words)),
     ← SP.ltu aStmtHdrOff (← SP.addK shapeEnd 7#64),
-    ← SP.ltu layoutVars (← SP.const 11#64), ← SP.ltu (← SP.const 40#64) layoutVars,
+    ← SP.ltu layoutVars (← SP.const (BitVec.ofNat 64 entrySegmentVars)),
+    ← SP.ltu (← SP.const 40#64) layoutVars,
     ← SP.isZero (layoutHdr.getD 1 z),
-    ← neqWords (layoutHdr.drop 2) [← SP.const 5#64, ← SP.const 0x7972746e65#64, ← SP.const 11#64]]))
+    ← neqWords (layoutHdr.drop 2)
+      ((← (labelWords entrySegment).mapM SP.const) ++ [← SP.const (BitVec.ofNat 64 entrySegmentVars)])]))
   let isStep ← SP.ltu one steps
   let pair := leafMode == .holPair
   let journal := leafMode == .journal
@@ -641,7 +666,7 @@ def fpCoprocessorChainRowSrc : SemSrc := SP.regionC 5 "fp_coprocessor_chain_row"
 
   let okF ← SP.ltu isFirst two; let okL ← SP.ltu isLast two
   let badBoundary ← neqWords [isFirst] [prevWasLast]
-  let okFam ← SP.ltu famTag (← SP.const 12#64)
+  let okFam ← SP.ltu famTag (← SP.const (BitVec.ofNat 64 CoprocessorFamily.count))
   let fMask ← SP.bit0 isFirst
   let effRun ← SP.mux fMask z curRunIdx
   let effBase ← SP.mux fMask z curMaskBase
@@ -825,9 +850,7 @@ def fpGroupLoopSrc : SemSrc := SP.regionC 9 "fp_group_loop" 1 7 do
   let ctxPtr ← SP.add pAbsorbed (← SP.sub aHeadOff five)
   let ctx ← arenaWordsDyn isMulti ctxPtr 5
   let fmt ← SP.const (BitVec.ofNat 64 Dsig.Spine.BinPcsVerify.Transcript.formatWord)
-  -- Little-endian words of "panzk-zkvm/fold-group/v1".
-  let badCtx ← neqWords ctx [fmt, ← SP.const 24#64, ← SP.const 0x6b7a2d6b7a6e6170#64,
-    ← SP.const 0x2d646c6f662f6d76#64, ← SP.const 0x31762f70756f7267#64]
+  let badCtx ← neqWords ctx (fmt :: (← (labelWords foldGroupLabel).mapM SP.const))
   SP.trapIf (← orAll [← SP.neZero (← SP.shr aHeadOff 32), ← SP.neZero (← SP.shr aFvalOff 32),
     ← SP.neZero (← SP.shr (gw.getD 1 z) 32), ← SP.ltu aHeadOff five,
     ← SP.and isMulti (← SP.or badCtx (← SP.ltu aFvalOff (← SP.add msgWords aClaimsOff)))])
