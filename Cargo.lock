@@ -2031,6 +2031,7 @@ dependencies = [
  "bs58",
  "dark-3pc-core",
  "dark-pouw",
+ "dregg-authmesh",
  "dregg-id",
  "dregg-onion",
  "dreggference-node",

@@ -9,6 +9,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use dregg_id::ed448::Ed448SigningKey;
 use dreggference_node::chain::{ChainClient, RpcChainClient};
+use dreggference_node::market_authority::{pin, serve_grant};
+use dreggference_node::receipt_pq::ReceiptPqKey;
 use dreggference_node::operator_enrolment::{enrol, Enrolment};
 use dreggference_node::service_offer::{OfferRefusal, Registry};
 use dreggference_node::worker_discovery::registered_operators;
@@ -16,7 +18,7 @@ use dreggference_sdk::ed448_slash::register_node_id_args;
 use dreggference_sdk::operator_endpoint::{ix_publish_operator_endpoint, operator_endpoint_pda};
 use dreggference_sdk::{dregg_mint_address, ix_request_unbond, token_2022_program_address};
 use dreggference_wire::operator_endpoint::{kind, push_entry, OperatorEndpoint};
-use dreggference_wire::service_offer::{OfferSigner, ServiceOffer, Settlement};
+use dreggference_wire::service_offer::{OfferSigner, ServiceOffer, Settlement, SignedServiceOffer};
 use solana_address::Address;
 use solana_keypair::Keypair;
 use solana_signer::Signer;
@@ -44,10 +46,25 @@ fn refused(why: &str) -> OfferRefusal {
     OfferRefusal::Refused(format!("offer refused by the registry: {why}"))
 }
 
-/// The report a ready worker serves at its offer URL.
+/// The deployment's serving root (the model registrar's principal).
+fn serve_root() -> ReceiptPqKey {
+    ReceiptPqKey::from_xi(&[0x52; 32])
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The report a ready worker serves at its offer URL: the offer, and the serving root's grant to
+/// the offer's signer for the offer's model.
 fn report(wire: &[u8]) -> Vec<u8> {
-    let hex: String = wire.iter().map(|b| format!("{b:02x}")).collect();
-    serde_json::json!({"version": 2, "status": "ready", "available": true, "observed_unix_s": now(), "offer": hex})
+    let signed = SignedServiceOffer::from_bytes(wire).unwrap();
+    let host = signed.offer.authority_host();
+    let grant = serve_grant(&serve_root(), &host, &signed.mldsa44_pk, signed.offer.model_id, now() + 3600).unwrap();
+    serde_json::json!({
+        "version": 2, "status": "ready", "available": true, "observed_unix_s": now(),
+        "offer": hex(wire), "serve_grant": hex(&grant.to_bytes()),
+    })
         .to_string()
         .into_bytes()
 }
@@ -57,7 +74,7 @@ fn an_operator_enrols_from_nothing_and_its_signed_offer_checks_against_the_regis
     let d = Deployment::boot();
     let mut rpc = RpcChainClient::new(d.rpc.url()).unwrap();
     let genesis: Address = rpc.verify_not_mainnet().unwrap().parse().unwrap();
-    let registry = Registry { program: d.program_id, genesis: genesis.to_bytes() };
+    let registry = Registry { program: d.program_id, genesis: genesis.to_bytes(), serve_root: pin(serve_root().pk()) };
     let operator = Keypair::new();
     let op = operator.pubkey();
     let signer = OfferSigner::from_ed448_seed(&SEED);

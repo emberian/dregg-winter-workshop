@@ -67,11 +67,12 @@ struct Request {
 }
 impl Request {
     // The agent's own reading of its invoice. It never learns the balance,
-    // so the split is the owner's to decide in Order::domain.
+    // so the split is the owner's to decide in Order::domain. The amount is one
+    // positive debit of the cap (`debit64`, the meter starts empty: the grant is
+    // single-use).
     fn domain(&self, owner: &[u8; MLDSA44_PK_LEN]) -> Result<Word> {
         if [self.source, self.recipient, self.asset].contains(&[0; 32])
-            || self.amount == 0
-            || self.amount > self.cap
+            || !dregg_authmesh::Meter::at(0).debit_within(self.cap, self.amount)
             || self.cap >= 1 << 24
         {
             return Err("invalid agent invoice".into());
