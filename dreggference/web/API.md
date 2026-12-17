@@ -468,14 +468,22 @@ When `mode` is `"worker_sealed"` (exit-hop relay delivery), also supply `"tick_i
 
 ## Protocol lab
 
-Open **Lab** in the app, use `#lab` or `?lab=1`, or press Ctrl+Shift+L.
-Opening a tool does not send a request. Switching between tools keeps inputs
+The lab's tools are tabs of the sections they are about: Wallet ›
+Experiments (`#lab/exchange`, `#lab/vault`, `#lab/requests`, `#lab/bounty`),
+Names › Sealed messages (`#lab/ble`), Grants › Blind frames (`#lab/lair`),
+Inference › Under the hood (`#lab/roles/<role>`, `#lab/zkml`) and Proofs ›
+Prove something (`#lab/zolean`, `#lab/prover`). The lab lists only the tools
+of the section it opens under. The naming directory is the Names page
+(`#names`) and the operatorless agent the Agent page (`#agent`); `#lab/naming`
+and `#lab/poa` redirect there, and `#lab` and Ctrl+Shift+L open Proofs.
+Opening a lab tool does not send a request; the Names, Grants and Agent pages
+read their lab state when they open. Switching between tools keeps inputs
 and results in the current page. Reloading clears those inputs and results.
 Changes on the daemon remain in place.
 
 | View | Execution and state |
 | --- | --- |
-| `#lab/naming`, `#lab/ble`, `#lab/lair`, `#lab/poa`, `#lab/zolean` | The daemon runs the lab operations below. Directory, Lair and agent state are shared on that process, separate from its ledger. Use test data. The daemon sees names, scope secrets and plaintext messages. |
+| `#names`, `#lab/ble`, `#lab/lair`, `#agent`, `#lab/zolean` | The daemon runs the lab operations below. Directory, Lair and agent state are shared on that process, separate from its ledger. Use test data. The daemon sees names, scope secrets and plaintext messages. |
 | `#lab/roles/market`, `#lab/roles/projection`, `#lab/roles/tab` | Each [role trace](../docs/OFFCHAIN.md) runs independently on public sample inputs without a wallet or funds. `#lab/roles` opens operator selection. |
 | `#lab/prover` | The browser benchmarks WebAssembly proofs on synthetic or dummy inputs. No daemon or wallet is needed. |
 | `#lab/vault` | The browser reads Ethereum logs and vault state through the selected wallet provider. The leaf index stays in the browser. |
@@ -489,7 +497,7 @@ does not establish relay availability.
 
 To run the lab without Devnet RPC, start
 `cargo run -p dreggference-node --example protocol_lab_serve -- 127.0.0.1:47921`
-and open `?api=http://127.0.0.1:47921#lab`. This server handles only
+and open a lab address such as `?api=http://127.0.0.1:47921#lab/roles/market`. This server handles only
 `/v1/lab/*`. Inference reports and live requests need separate services.
 With Playwright, Chrome and the web server running, use
 `node scripts/roles-check.mjs 'http://127.0.0.1:5173/?api=http://127.0.0.1:47921'`
