@@ -98,7 +98,7 @@ export function directRun(id: string, record: DirectRecord, source: typeof jaune
   }
   const mode = "rank_check" in record && record.rank_check ? "Rank check" : folded ? "Folded" : "Unfolded";
   return {
-    id, name: mode + " · rate " + rate, profile: r.tier, calls, proofs: r.proofBytes,
+    id, name: mode + ", rate " + rate, profile: r.tier, calls, proofs: r.proofBytes,
     times: [r.transfer.proofMs, r.withdrawal.proofMs],
     ...(setup && {setup: setup.gas}), data: source,
     capture: source === jaune ? "direct-p3-jaune.json" : "direct-p3-payment.json",
@@ -117,7 +117,7 @@ export function exitRun(exit: Exit, index: number): Run {
   const {vault, ...programs} = setup;
   return {
     id: profile.toLowerCase() + "-" + (index % 2 + 1),
-    name: profile + " · run " + (index % 2 + 1), profile, exit,
+    name: profile + ", run " + (index % 2 + 1), profile, exit,
     calls: [{phase:"Withdrawal", action:"Withdraw full note", gas, bytes, zeros, floor}],
     proofs: [browser.proofBytes], times: [browser.browserMs],
     setup: Object.values(programs).reduce((a,b) => a+b, 0),
@@ -130,7 +130,7 @@ export const fast = directRun("browser", direct.runs.browser);
 const historical = [fast, directRun("higher-redundancy", direct.runs["higher-redundancy"]),
   directRun("unfolded", direct.runs.unfolded), baseline];
 export const collections = [
-  {name: "Payment + exit", scope: "150 wei · Lean EvmDsl → Jaune", runs: current},
-  {name: "Single exit", scope: "739 wei · Standalone withdrawal", runs: exits.runs.map(exitRun)},
-  {name: "Archive", scope: "150 wei · Earlier builds", runs: historical},
+  {name: "Payment + exit", scope: "150 wei payment, verifier compiled from Lean EvmDsl by Jaune", runs: current},
+  {name: "Single exit", scope: "739 wei standalone withdrawal", runs: exits.runs.map(exitRun)},
+  {name: "Archive", scope: "150 wei payment", runs: historical},
 ];

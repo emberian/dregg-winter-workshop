@@ -32,7 +32,7 @@ export function mountRecovery(view: HTMLElement) {
   const root = reads.find(r => r.method === "eth_call" &&
     (r.params[0] as {data: string}).data === "0xfdab463d")?.result;
   const block = reads.find(r => r.method === "eth_blockNumber")!.result;
-  el("block").textContent = "Local replay · Block " + BigInt(String(block));
+  el("block").textContent = "Local replay at block " + BigInt(String(block));
   el("root").textContent = String(root);
   function clear() {
     computed.hidden = true;
@@ -71,7 +71,7 @@ export function mountRecovery(view: HTMLElement) {
         rebuilt.textContent = "0x" + bytesToHex(state.root);
         computed.hidden = false;
         output.dataset.state = "verified";
-        output.textContent = "Root matches · Leaf #" + state.indices[0] + " in " + state.count + " commitments.";
+        output.textContent = "Root matches: leaf #" + state.indices[0] + " of " + state.count + " commitments.";
       } finally {
         vault.dispose();
       }

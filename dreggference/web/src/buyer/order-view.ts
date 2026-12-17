@@ -17,13 +17,13 @@ const phase = {
   stopped: "Stopped",
 };
 const observations = {
-  unsigned: "No signature saved",
-  unsent: "Stopped before broadcast",
+  unsigned: "No signature saved.",
+  unsent: "Stopped before broadcast.",
   unconfirmed: "Confirmation unknown. Check the original transaction.",
-  failed: "Deposit failed on Devnet",
-  funded: "Funded · unspent",
-  spent: "Spent",
-  expired: "Expired · unspent. No browser refund is available.",
+  failed: "Deposit failed on Devnet.",
+  funded: "Funded, unspent.",
+  spent: "Spent.",
+  expired: "Expired, unspent. No browser refund is available.",
 };
 
 function action(name: string, run: () => void) {
@@ -60,7 +60,7 @@ function paymentLinks(hash: string, chain: number) {
     const activity = document.createElement("a");
     activity.href = "#activity/ethereum/" + encodeURIComponent(hash);
     activity.textContent = "View receipt";
-    links.append(activity, " · Etherscan ");
+    links.append(activity, ", Etherscan ");
   }
   links.append(ethLink(hash, chain));
   return links;
@@ -69,11 +69,11 @@ function paymentLinks(hash: string, chain: number) {
 function confirmationText(status: EthConfirmation) {
   const { included, head, elapsed, retrying } = status;
   const stage = included
-    ? "Included in block " + included + (head ? " · " + head.kind + " block " + head.height : "")
-    : "Submitted · waiting for inclusion";
+    ? "Included in block " + included + (head ? " (" + head.kind + " block " + head.height + ")" : "")
+    : "Submitted, waiting for inclusion";
   const time = Math.floor(elapsed / 60) + "m " + (elapsed % 60) + "s";
-  return stage + " · " + time + " elapsed" + (retrying ? " · Retrying the chain check" :
-    status.waitingForWorker ? " · Waiting for worker availability" : "");
+  return stage + ", " + time + " elapsed" + (retrying ? ", retrying the chain check" :
+    status.waitingForWorker ? ", waiting for worker availability" : "");
 }
 
 export function downloadFile(file: string, data: Blob) {
@@ -119,12 +119,12 @@ function openProjection(summary: ReturnType<typeof publicReceipt>, index: number
   if (!lease?.signature) throw new Error("No deposit for this projection.");
   const value = BigInt(summary.unit_price) * BigInt(summary.ticks_per_token * lease.count);
   const terms: Inspectable = {
-    id: "model/" + summary.model_sha256, kind: "Model", title: summary.model + " · PTQ1_0",
+    id: "model/" + summary.model_sha256, kind: "Model", title: summary.model + " PTQ1_0",
     source: "Local order", fields: { model: summary.model, sha256: summary.model_sha256 },
   };
   const deposit: Inspectable = {
-    id: "lease/" + lease.signature, kind: "Deposit", title: "Lease · " + depositAmount(summary, lease.count),
-    source: "Local deposit record · " + summary.network, fields: {
+    id: "lease/" + lease.signature, kind: "Deposit", title: "Deposit of " + depositAmount(summary, lease.count),
+    source: "Local deposit record, " + summary.network, fields: {
       ...("chain_id" in summary
         ? { escrow: summary.pool, transaction: lease.signature, wei: String(value) }
         : { pool: summary.pool, signature: lease.signature, lamports: Number(value) }),
@@ -133,7 +133,7 @@ function openProjection(summary: ReturnType<typeof publicReceipt>, index: number
   };
   const group = Math.floor(index / 24) - lease.offset * summary.ticks_per_token + 1;
   const batch: Inspectable = {
-    id: deposit.id + "/group/" + group, kind: "Authorization", title: "Group " + group + " · 24 projections",
+    id: deposit.id + "/group/" + group, kind: "Authorization", title: "Group " + group + " of 24 projections",
     source: "Local payment journal", fields: {
       group, authorized: group <= lease.authorized, acknowledged: group <= lease.acknowledged,
       ...("chain_id" in summary ? { wei: summary.unit_price } : { lamports: Number(summary.unit_price) }),
@@ -157,28 +157,28 @@ export function displayOrder(root: HTMLElement, order: BuyerOrder,
   const pending = !live && order.pending;
   const status = order.recovered ? "Answer recovered" : pending ? "Interrupted order" :
     live || order.phase === "complete" || order.phase === "stopped"
-    ? phase[order.phase] : "Last saved · " + phase[order.phase];
+    ? phase[order.phase] : "Last saved: " + phase[order.phase].toLowerCase();
   root.innerHTML = `
     <div role="status" class="cp-line">
       <b>${status}</b><span>${order.recovered ? "Signed final reply verified" : pending ? "Final projection pending" :
-        summary.verifiedTokens + " / " + order.tokens + " paid tokens verified"}</span>
+        summary.verifiedTokens + " of " + order.tokens + " paid tokens verified"}</span>
     </div>
-    <progress value="${verified}" max="${total}" aria-label="Authorized ticks"></progress>
-    <p>${verified} / ${total} ticks authorized · ${groupAmount(summary, verified)} in vouchers</p>
+    <progress value="${verified}" max="${total}" aria-label="Authorized groups"></progress>
+    <p>${verified} of ${total} groups authorized, ${groupAmount(summary, verified)} in vouchers</p>
     <div class="cp-answer" data-answer hidden>
-      <b>Bonsai output · 1 local token + ${summary.verifiedTokens} paid</b>
+      <b>Bonsai output, 1 local token and ${summary.verifiedTokens} paid</b>
       <pre translate="no" dir="auto"></pre>
       <code></code>
     </div>
     <div data-leases></div>`;
   if (order.archived) {
     const note = document.createElement("p");
-    note.className = "cp-hold cp-recovery";
-    note.textContent = "Imported answer recovery · read only. Original deposit cap " +
-      groupAmount(summary, total) + ". Settlement hasn’t been checked on this device.";
+    note.className = "cp-recovery";
+    note.textContent = "Imported for answer recovery, read only. Original deposit cap " +
+      groupAmount(summary, total) + "; settlement has not been checked on this device.";
     root.append(note);
   } else if (!live && order.leases.length) {
-    root.insertAdjacentHTML("beforeend", `<p class="cp-hold cp-recovery">The journal shows the vouchers you authorized.
+    root.insertAdjacentHTML("beforeend", `<p class="cp-recovery">The journal shows the vouchers you authorized.
       Use <b>Check deposit</b> for settlement on the ledger. Check each lease before ordering again.
       <a href="#protocol/inference/resume">See a recorded recovery →</a></p>`);
   }
@@ -189,16 +189,16 @@ export function displayOrder(root: HTMLElement, order: BuyerOrder,
     answer.querySelector("pre")!.textContent = result.text;
     const ids = answer.querySelector("code")!;
     const [first, ...paid] = result.tokens;
-    ids.textContent = "Token IDs · " + first + " local · " + paid.join(" ") +
+    ids.textContent = "Token IDs: " + first + " local, then " + paid.join(" ") +
       (order.recovered ? " recovered" : " paid");
-    ids.title = "Token sequence · " + result.tokens.join(" ");
+    ids.title = "Token sequence: " + result.tokens.join(" ");
     if (order.recovered) {
-      answer.querySelector("b")!.textContent = "Bonsai output · recovered locally";
+      answer.querySelector("b")!.textContent = "Bonsai output, recovered locally";
       const details = document.createElement("details");
       const title = document.createElement("summary");
-      title.textContent = "Verified projection 96 · no new voucher";
+      title.textContent = "Verified projection 96, no new voucher";
       const digest = document.createElement("code");
-      digest.textContent = "Receipt SHA-256 · " + order.recovered.receipt_digest;
+      digest.textContent = "Receipt SHA-256 " + order.recovered.receipt_digest;
       const note = document.createElement("p");
       note.textContent = "The signed file links this encrypted reply to the payment. It contains no recovery key.";
       const save = action("Save signed reply", () => {
@@ -267,8 +267,8 @@ export function displayOrder(root: HTMLElement, order: BuyerOrder,
     const item = document.createElement("div");
     item.className = "cp-deposit";
     const details = document.createElement("p");
-    details.textContent = "Lease " + (index + 1) + " · " + depositAmount(summary, lease.count) + " · " +
-      lease.authorized + " authorized · " + lease.acknowledged + " acknowledged";
+    details.textContent = "Deposit " + (index + 1) + ": " + depositAmount(summary, lease.count) + ", " +
+      lease.authorized + " groups authorized, " + lease.acknowledged + " acknowledged";
     item.append(details);
     if (lease.authorized > lease.acknowledged) {
       const note = document.createElement("p");
@@ -301,7 +301,7 @@ export function displayOrder(root: HTMLElement, order: BuyerOrder,
     }
     if (order.archived) {
       const reference = document.createElement("code");
-      reference.textContent = "Deposit reference · " + lease.signature;
+      reference.textContent = "Deposit reference " + lease.signature;
       item.append(reference);
     } else if (!live) {
       const link = document.createElement("span");
@@ -329,18 +329,18 @@ export function displayOrder(root: HTMLElement, order: BuyerOrder,
               feedback.textContent = "No deposit found at the latest block. Check the wallet for a pending transaction.";
               return;
             }
-            feedback.textContent = saved.paidTicks + (saved.paidTicks === 1 ? " group" : " groups") + " collected · " +
+            feedback.textContent = saved.paidTicks + (saved.paidTicks === 1 ? " group" : " groups") + " collected, " +
               (saved.refunded ? ethAmount(status.remainder!) + " refunded" :
-                saved.closed ? "Closed" : "Expiry " + new Date(saved.expiry * 1000).toLocaleString());
-            if (status.refundTx) feedback.append(" · Refund ", paymentLinks(status.refundTx, chain));
+                saved.closed ? "closed" : "expires " + new Date(saved.expiry * 1000).toLocaleString());
+            if (status.refundTx) feedback.append(". Refund ", paymentLinks(status.refundTx, chain));
             const refund = status.refund;
             if (refund) {
-              if (status.refundTx) feedback.append(" · Check the previous refund before retrying. Both attempts may cost gas.");
-              feedback.append(" · Original payer " + status.payer + " ",
-                action((status.refundTx ? "Retry refund " : "Refund ") + ethAmount(status.remainder!) + " · gas required", () =>
+              if (status.refundTx) feedback.append(". Check the previous refund before retrying; both attempts may cost gas");
+              feedback.append(". Original payer " + status.payer + " ",
+                action((status.refundTx ? "Retry refund of " : "Refund ") + ethAmount(status.remainder!) + " (costs gas)", () =>
                   void task("Requesting refund…", "Check this deposit and the original payer account before retrying.", async () => {
                     const hash = await refund();
-                    feedback.replaceChildren("Refund confirmed · ", paymentLinks(hash, chain));
+                    feedback.replaceChildren("Refund confirmed: ", paymentLinks(hash, chain));
                   })));
             }
             return;
@@ -349,12 +349,12 @@ export function displayOrder(root: HTMLElement, order: BuyerOrder,
           const result = await paymentStatus(vault, storage, order.orderId, lease.offset, signal);
           if (result?.signature && ["funded", "spent", "expired", "failed"].includes(result.status))
             link.replaceChildren(receiptLink(result.signature));
-          feedback.textContent = result ? observations[result.status] + " · expiry slot " + result.expirySlot :
+          feedback.textContent = result ? "Expiry slot " + result.expirySlot + ": " + observations[result.status] :
             "No saved reservation for this lease.";
           if (result?.settlement && result.signature) {
             const { paidTicks, refundLamports, signature } = result.settlement;
-            feedback.append(" · " + paidTicks + " paid groups · " + refundLamports +
-              " lamports refunded · settlement ", receiptLink(signature, true),
+            feedback.append(" " + paidTicks + " paid groups, " + refundLamports +
+              " lamports refunded, settlement ", receiptLink(signature, true),
               references(result.signature, signature));
           }
         });

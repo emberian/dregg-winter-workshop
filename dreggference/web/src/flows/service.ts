@@ -14,9 +14,10 @@ const weights =
   gguf;
 const link = (url: string, title: string) =>
   `<a href="${url}" target="_blank" rel="noopener noreferrer">${title}</a>`;
-// The portable router only has Compute (Solana), Network and recorded runs.
-const online = (hash: string, title: string) => "DREGG_FILES" in window
-  ? link(site + "/" + hash, title + " ↗") : `<a href="${hash}">${title}</a>`;
+/** Who sees what in a purchase; `ledger` says what the paying chain shows. */
+export const whoSees = (ledger: string) => "Your device runs Ternary Bonsai 2B and keeps the prompt and output; " +
+  "a paid worker computes each large matrix product on encrypted inputs and sees their size, timing and payment; " +
+  ledger + ".";
 const utc = (ms: number) => new Date(ms).toISOString().slice(11, 19) + " UTC";
 
 const checkout = `git clone ${repository}.git && cd dregg-winter-workshop`;
@@ -68,13 +69,13 @@ function purchase() {
       <p>The buyer rechecks the worker and price before signing. Another order can take the slot before funding completes.
         Keep the purchase directory for recovery.</p>
     </div>
-    <p class="cp-hold" data-wait></p>
+    <p data-wait></p>
   </div>`;
 }
 
 function recovery() {
   return `<div data-view="recovery" hidden>
-    <p class="cp-hold">Use the original token count, directory and prompt. Keep <code>owner.prf</code> and all purchase files.
+    <p>Use the original token count, directory and prompt. Keep <code>owner.prf</code> and all purchase files.
       A missing reply can leave funds reserved. Check the existing deposit before making another.</p>
     <label class="cp-lease">Lease to inspect<select data-lease></select></label>
     ${snippet("status", "Reservation status", "Check the selected deposit on Devnet. An RPC error leaves the outcome unknown.")}
@@ -84,8 +85,8 @@ function recovery() {
     ${snippet("refund", "Prepare a refund", `For an expired, unspent lease. This writes <code>settlement.json</code>.
       A ${link(repository + "/blob/main/docs/notes/solana-payword-rpc.md#driver", "fee sponsor")} must submit it.
       A worker claim may settle first.`)}
-    <p>Recorded examples · <a href="#protocol/inference/resume">Lost reply</a> ·
-      <a href="#protocol/inference/stranded">Buyer disconnect</a></p>
+    <p>Recorded recoveries: <a href="#protocol/inference/resume">a lost reply</a>,
+      <a href="#protocol/inference/stranded">a buyer disconnect</a>.</p>
   </div>`;
 }
 
@@ -101,59 +102,16 @@ function setup() {
   </div>`;
 }
 
-// Both buyers supply their validated quantity and the selected network's
-// pinned group and lease sizes. These are estimates, independent of history.
-function orderPlan(root: HTMLElement, network: "solana" | "ethereum") {
-  const eth = network === "ethereum";
-  const html = `<section class="cp-panel cp-plan" aria-label="Order preview and data visibility">
-    <div>
-      <h2>${icon("M3 4h18v13H3z M7 21h10 M12 17v4 M8 10l3 3 5-6")}Your device</h2>
-      <strong data-output></strong>
-      <p>Your prompt, output and private checks stay on this device.</p>
-      <div class="cp-row">${online("#image/inference/simd", "CPU · SIMD")}${online("#image/inference/gpu", "WebGPU checks")}</div>
-    </div>
-    <div>
-      <h2>${icon("M5 5h14v14H5z M9 9h6v6H9z M9 2v3m6-3v3m-6 14v3m6-3v3M2 9h3m-3 6h3m14-6h3m-3 6h3")}Worker &amp; gateway</h2>
-      <strong><span data-projections></span> · <span data-groups></span></strong>
-      <p>They see encrypted inputs, traffic size, timing and payment details.</p>
-      <div class="cp-row">${online("#lab/roles/projection", "Try one projection")}</div>
-    </div>
-    <div>
-      <h2>${icon("M3 8l9-5 9 5H3z M5 11v6m5-6v6m4-6v6m5-6v6M3 20h18")}Public ledger</h2>
-      <strong><span data-deposits></span><span data-deposit-label></span></strong>
-      <p>${eth ? "Ethereum exposes the payer, worker, deposit, claim and refund. Payments are unshielded." :
-        "Devnet shows the payer address and deposit amount. The payer key stays local."}</p>
-      <div class="cp-row"><a href="#protocol/inference/full">Recorded purchase</a>
-        ${online(eth ? "#activity/ethereum" : "#activity", "Activity")}</div>
-    </div>
-  </section>`;
-  const show = (name: string, value: string) => { root.querySelector(`[data-${name}]`)!.textContent = value; };
-  return {
-    html,
-    update(count: number, groups: number, leases: number) {
-      show("output", count ? "Tokens · 1 local + " + count + " paid" : "—");
-      show("projections", count ? (groups * 24).toLocaleString("en-US") + " projections" : "—");
-      show("groups", count ? groups + " groups" : "—");
-      show("deposits", count ? String(leases) : "—");
-      show("deposit-label", leases === 1 ? " deposit planned" : " deposits planned");
-    },
-  };
-}
-export type OrderPlan = ReturnType<typeof orderPlan>;
-
 function terms() {
   return `<section class="cp-panel cp-terms" aria-label="Service terms">
     <div class="cp-line"><h2>Ternary Bonsai 2B</h2><code>PTQ1_0</code></div>
-    <p>The buyer selects the first token locally. Each paid token requires 96 encrypted projections from the worker.</p>
     <dl>
-      <div><dt>Network</dt><dd>Solana Devnet</dd></div>
-      <div><dt>Worker</dt><dd>Any operator the Devnet registry lists, by its signed offer</dd></div>
-      <div><dt>Lease capacity</dt><dd>${leaseTokens} paid tokens</dd></div>
-      <div><dt>Billing unit</dt><dd>${pins.unit_price} lamport / 24 projections</dd></div>
-      <div class="cp-total"><dt data-price>Deposit cap</dt><dd data-limit></dd></div>
+      <div><dt>Worker</dt><dd>Any operator in the Devnet registry</dd></div>
+      <div><dt>Price</dt><dd>${pins.unit_price} lamport per 24 projections</dd></div>
+      <div><dt>Deposit</dt><dd>${leaseTokens} paid tokens at most</dd></div>
     </dl>
-    <p>The buyer authorizes each verified group separately. The worker can collect earned groups after a disconnect.
-      Fees and any vault rent are additional.</p>
+    <p>Each paid token takes 96 encrypted projections, paid for in groups of 24 as each is verified; a worker can
+      still collect the groups it earned if you disconnect. The first token is chosen on your device.</p>
     <details>
       <summary>Pool and model pins</summary>
       <dl>
@@ -173,23 +131,21 @@ function terms() {
 }
 
 export function mountService(root: HTMLElement, network: "solana" | "ethereum" = "solana") {
-  const plan = orderPlan(root, network);
-  if (network === "ethereum") return mountEthService(root, weights, plan);
+  if (network === "ethereum") return mountEthService(root, weights);
   const live = !("DREGG_FILES" in window) && location.origin === site;
   root.classList.add("compute");
   root.innerHTML = `
     <div class="cp-head">
       <div><h1>Inference on encrypted data</h1>
-        <p>Ternary Bonsai 2B · Solana Devnet. Your device runs the model and sends each large matrix product, encrypted,
-          to a paid worker; the deposit and payer are public.</p>
+        <p>${whoSees("Solana Devnet shows the payer and the deposit")}</p>
+        ${live ? "" : `<p>Buying runs only on ${link(site + "/#buy", "fi-demo.dregg.pro")}; this copy shows the terms and the command-line buyer.</p>`}
       </div>
-      <div class="cp-market">
+      ${live ? `<div class="cp-market">
         <div role="status"><strong data-state>Checking worker</strong><span data-time></span></div>
         <button type="button" data-refresh>${refreshIcon}Refresh offer</button>
-      </div>
+      </div>` : ""}
     </div>
     <div class="cp-grid">
-      ${plan.html}
       <section class="cp-panel cp-buyer" aria-label="Buyer">
         <div class="cp-tabs" role="group" aria-label="Buyer options">
           ${live ? '<button type="button" data-tab="browser" aria-pressed="true">Browser</button>' : ""}
@@ -208,8 +164,8 @@ export function mountService(root: HTMLElement, network: "solana" | "ethereum" =
               <div>Deposit cap<strong data-cap aria-live="polite"></strong></div>
             </div>
             <p class="cp-schedule" data-schedule>
-              <b data-lease-count></b> · <span data-split></span>
-              <span data-multiple>Each deposit incurs a fee. The buyer keeps model state and waits up to 10 minutes for settlement and a fresh offer between leases.</span>
+              <b data-lease-count></b>: <span data-split></span>.
+              Each deposit pays its own fee, and the buyer waits up to 10 minutes for settlement and a fresh offer between them.
             </p>
             <span role="alert" id="cp-quantity-error"></span>
             <div class="cp-controls">
@@ -242,8 +198,8 @@ export function mountService(root: HTMLElement, network: "solana" | "ethereum" =
   const lease = get<HTMLSelectElement>("[data-lease]");
   const rpc = get<HTMLSelectElement>("[data-rpc]");
   const dir = get<HTMLInputElement>("[data-dir]");
-  const refresh = get<HTMLButtonElement>("[data-refresh]");
-  const state = get("[data-state]");
+  const refresh = root.querySelector<HTMLButtonElement>("[data-refresh]");
+  const state = root.querySelector<HTMLElement>("[data-state]");
   const sections = Array.from(root.querySelectorAll<HTMLElement>("[data-action]"));
   let offer: WorkerReport["offer"];
   let watcher: ReturnType<typeof watchWorker> | undefined;
@@ -255,7 +211,7 @@ export function mountService(root: HTMLElement, network: "solana" | "ethereum" =
     const count = tokens.valueAsNumber;
     const validCount = /^[1-9][0-9]*$/.test(tokens.value) && Number.isSafeInteger(count) && count <= orderLimit;
     const total = count * tokenPrice;
-    const cap = validCount ? total + " lamports" : "—";
+    const cap = validCount ? total + " lamports" : "";
     const leases = validCount ? Math.ceil(count / leaseTokens) : 0;
     const size = (n: number) => Math.min(leaseTokens, count - (n - 1) * leaseTokens);
     const full = Math.floor(count / leaseTokens);
@@ -263,11 +219,9 @@ export function mountService(root: HTMLElement, network: "solana" | "ethereum" =
     const splits = [];
     if (full > 0) splits.push(full + " × " + leaseTokens * tokenPrice);
     if (tail > 0) splits.push("1 × " + tail * tokenPrice);
-    get("[data-schedule]").hidden = !validCount;
-    get("[data-lease-count]").textContent = leases + (leases === 1 ? " lease" : " leases");
+    get("[data-schedule]").hidden = leases <= 1;
+    get("[data-lease-count]").textContent = leases + " deposits";
     get("[data-split]").textContent = splits.join(" + ") + " lamports";
-    plan.update(validCount ? count : 0, count * pins.ticks_per_token, leases);
-    get("[data-multiple]").hidden = leases <= 1;
     if (lease.dataset.count !== tokens.value) {
       const selected = Number(lease.value) || 1;
       lease.replaceChildren();
@@ -282,7 +236,7 @@ export function mountService(root: HTMLElement, network: "solana" | "ethereum" =
     const selected = Number(lease.value) || 1;
     tokens.setAttribute("aria-invalid", String(!validCount));
     get("#cp-quantity-error").textContent = validCount ? "" : "Enter a whole number from 1 to " + orderLimit + ".";
-    get("[data-cap]").textContent = get("[data-limit]").textContent = cap;
+    get("[data-cap]").textContent = cap;
     get("[data-public-cap]").textContent = validCount ? total + " Devnet lamports" : "";
     buyer?.update(validCount ? count : 0, offer, get("[data-wait]").textContent ?? "");
     // Only a single, validated leaf under $JOB can enter the command.
@@ -319,7 +273,7 @@ export function mountService(root: HTMLElement, network: "solana" | "ethereum" =
     };
     get("[data-prompt]").textContent = "$JOB/" + file;
     get("[data-purchase]").hidden = !offer || !valid || !validCount;
-    get("[data-wait]").hidden = !!offer;
+    get("[data-wait]").hidden = !!offer || !get("[data-wait]").textContent;
     for (const section of sections) {
       const value = commands[section.dataset.action!]!;
       section.hidden = !value;
@@ -333,14 +287,13 @@ export function mountService(root: HTMLElement, network: "solana" | "ethereum" =
 
   function render(reading: WorkerReport) {
     offer = reading.offer;
-    state.textContent = reading.title;
-    state.dataset.state = reading.state;
+    state!.textContent = reading.title;
+    state!.dataset.state = reading.state;
     get("[data-time]").textContent = reading.observed ? "Checked " + utc(reading.observed) : "";
     get("[data-export]").hidden = !offer;
     get("[data-export-note]").hidden = true;
     get("[data-until]").textContent = offer && reading.expires ? "Expires " + utc(reading.expires) : "";
-    get("[data-price]").textContent = offer ? "Deposit cap" : "Pinned cap";
-    const polling = !offer && reading.state !== "checking" && reading.state !== "reference";
+    const polling = !offer && reading.state !== "checking";
     get("[data-wait]").textContent = reading.detail + (polling ? " Checking again within 15 seconds." : "");
     update();
   }
@@ -396,13 +349,10 @@ export function mountService(root: HTMLElement, network: "solana" | "ethereum" =
     get("[data-export-note]").hidden = false;
     window.setTimeout(() => URL.revokeObjectURL(a.href), 1000);
   };
-  if (!live) {
-    render({ state: "reference", title: "Reference terms",
-      detail: "Buying runs in the page on fi-demo.dregg.pro: this copy of the site is not that origin, so it shows the terms and the command-line buyer and reserves nothing." });
-    refresh.outerHTML = link(site + "/#buy", "Open live service");
-  } else {
+  if (!live) update();
+  else {
     get<HTMLButtonElement>('[data-tab="browser"]').click();
-    watcher = watchWorker(new DreggFiApi(site), root, render, refresh);
+    watcher = watchWorker(new DreggFiApi(site), root, render, refresh!);
     root.addEventListener("resume", watcher.resume);
     const panel = get('[data-view="browser"]');
     if (!isSecureContext || !crossOriginIsolated || typeof WebAssembly.Memory === "undefined") {

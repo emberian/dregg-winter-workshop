@@ -31,11 +31,11 @@ function layout(weights: string, eth?: EthPins) {
         </div>
       </div>
       <div class="cp-row cp-model-buttons">
-        <button type="button" data-load-model aria-describedby="cp-cache">Load model · 429 MB</button>
+        <button type="button" data-load-model aria-describedby="cp-cache">Load model (429 MB)</button>
         <button type="button" data-delete-model>Delete cached model</button>
         <button type="button" data-cancel-model hidden>Cancel</button>
       </div>
-      <p id="cp-cache">Uses a verified copy or downloads and caches the model in this browser. The browser may evict it.</p>
+      <p id="cp-cache">Downloads once and keeps a checked copy in this browser, which may evict it.</p>
       <div class="cp-line">
         <label for="cp-file">Or use a local GGUF</label>
         <a href="${weights}" target="_blank" rel="noopener noreferrer">Download manually ↗</a>
@@ -49,7 +49,7 @@ function layout(weights: string, eth?: EthPins) {
       </label>
       <p id="cp-gpu-note" data-gpu-note hidden>Only use a trusted GPU and driver. They process private verification data.
         On an M2 Max in Chrome, first preparation took about 84 seconds with WebGPU and 9½ minutes on CPU.
-        Times vary. If WebGPU is unavailable, preparation starts on the CPU.</p>
+        If WebGPU is unavailable, preparation starts on the CPU.</p>
     </div>
     <div class="cp-prompt">
       <div class="cp-line"><h2><label for="cp-prompt">Prompt</label></h2><span data-length></span></div>
@@ -57,7 +57,7 @@ function layout(weights: string, eth?: EthPins) {
         spellcheck="false" translate="no" maxlength="16384" placeholder="Enter text to continue"></textarea>
       <div class="cp-line">
         <button type="button" data-prepare disabled>Prepare locally</button>
-        <p data-preparation role="status">1–256 tokens · No payment</p>
+        <p data-preparation role="status">1–256 tokens, no payment</p>
       </div>
     </div>
     <section class="cp-account">
@@ -69,8 +69,7 @@ function layout(weights: string, eth?: EthPins) {
         </div>
         <button type="button" data-lock hidden>Lock buyer</button>
       </div>
-      <p data-identity>Unlock with your DreggFi passkey to reopen orders and check deposits in this browser.
-        You can check a saved order without loading the model.</p>
+      <p data-identity>Your passkey opens the orders saved in this browser; checking one needs no model.</p>
       <div data-account hidden>
         <div class="cp-line">
           <h2><label for="cp-wallet">${eth ? ethNetwork(eth) : "Devnet"} payer</label></h2>
@@ -212,7 +211,7 @@ export function mountBuyer(panel: HTMLElement, quantity: HTMLInputElement, weigh
     model.disabled = button("load-model").disabled = button("delete-model").disabled =
       busy || !!preparing || !!loading;
     if (fromCache) button("load-model").disabled = true;
-    button("load-model").textContent = fromCache ? "Model loaded" : "Load model · 429 MB";
+    button("load-model").textContent = fromCache ? "Model loaded" : "Load model (429 MB)";
     button("delete-model").hidden = !!loading || !navigator.storage?.getDirectory;
     button("cancel-model").hidden = !loading;
     button("cancel-model").disabled = !!loading?.signal.aborted;
@@ -233,7 +232,7 @@ export function mountBuyer(panel: HTMLElement, quantity: HTMLInputElement, weigh
     button("prepare").disabled = busy || !!preparing || !checked || !usable || ready;
     button("fund").disabled = busy || !!preparing || !ready || !count || !account || !payer || !funds ||
       short || !offer || !offerCurrent(offer);
-    show("next", buying ? "Order running · keep this tab open" :
+    show("next", buying ? "Order running: keep this tab open" :
       !count ? "Choose a valid token count" :
       loading ? "Checking model…" : !checked ? "Load the model or choose a local GGUF" :
       !usable ? "Enter a prompt of up to 16,384 bytes" :
@@ -241,25 +240,25 @@ export function mountBuyer(panel: HTMLElement, quantity: HTMLInputElement, weigh
       !account ? "Open the buyer with a passkey" : !payer ? "Connect a payer" :
       !funds ? "Check the payer balance" : short ? "Check the required balance below" :
       busy ? "Buyer busy" : button("fund").disabled ? "Waiting for a fresh offer" :
-      "Ready · review the deposit and fees below");
+      "Ready: review the deposit and fees below");
     button("history-jump").disabled = busy && !buying;
     button("history-jump").textContent = buying ? "View order ↓" : "Saved orders ↓";
     button("stop").hidden = !operation && !preparing;
     button("stop").disabled = !!(operation ?? preparing)?.signal.aborted;
     button("stop").textContent = preparing ? "Stop preparation" : buying ? "Stop order" : "Stop recovery";
     get("recovery-note").hidden = count !== 1;
-    button("fund").textContent = count ? "Fund and run · " +
+    button("fund").textContent = count ? "Fund and run, " +
       (eth ? ethAmount(required) + " + gas" : "up to " + price(cap + fee)) : "Fund and run";
     show("length", bytes.toLocaleString("en-US") + " / 16,384 bytes");
     prompt.setAttribute("aria-invalid", String(bytes > 16384));
     show("cost", count && eth ? ethAmount(required) + " in public deposits. Review gas in your wallet for each lease." :
-      count ? price(cap) + " in deposits + up to " + price(fee) + " in network fees. Keep Compute open during the run." : "");
+      count ? price(cap) + " in deposits and up to " + price(fee) + " in network fees. Keep this tab open during the run." : "");
     show("need", short ? "Payer needs " + (eth ? ethAmount(required) + " plus gas." :
       price(Number(required)) + " including its rent reserve.") : "");
     if (payer) {
       show("address", payer.address);
       show("balance", !funds ? "Balance unknown" : eth ? ethAmount(funds.balance) + " balance" :
-        price(Number(funds.balance)) + " balance · " + price(Number(funds.reserve)) + " reserve");
+        price(Number(funds.balance)) + " balance, " + price(Number(funds.reserve)) + " reserve");
     }
     get("orders").hidden = !account;
     history.hidden = orders.length === 0;
@@ -316,7 +315,7 @@ export function mountBuyer(panel: HTMLElement, quantity: HTMLInputElement, weigh
   }
   function resetPrompt() {
     prepared = undefined;
-    show("preparation", "1–256 tokens · No payment");
+    show("preparation", "1–256 tokens, no payment");
     draw();
   }
   prompt.oninput = resetPrompt;
@@ -333,7 +332,7 @@ export function mountBuyer(panel: HTMLElement, quantity: HTMLInputElement, weigh
   function progress(label: string, bytes: number) {
     meter.hidden = false;
     meter.value = bytes;
-    show("hash", label + " · " + Math.floor(bytes * 100 / modelSize) + "%");
+    show("hash", label + " " + Math.floor(bytes * 100 / modelSize) + "%");
   }
   async function selectFile(file?: File) {
     if (model.disabled || signal.aborted) return;
@@ -347,16 +346,16 @@ export function mountBuyer(panel: HTMLElement, quantity: HTMLInputElement, weigh
         if (!await checkFile(file, cancel, progress))
           throw new ModelError("Wrong model. Choose the 429,183,456-byte PTQ1_0 GGUF.");
         checked = file;
-        show("hash", "SHA-256 matched · Ternary Bonsai 2B");
+        show("hash", "SHA-256 matched: Ternary Bonsai 2B");
       } else {
         model.value = "";
         const loaded = await loadModel(cancel, progress);
         cancel.throwIfAborted();
         fromCache = loaded.source !== "temporary";
         checked = loaded.file;
-        const location = loaded.source === "temporary" ? "Tab only · cache unavailable" :
-          loaded.source === "cached" ? "Loaded from browser cache" : "Saved in browser cache";
-        show("hash", "SHA-256 matched · " + location);
+        const location = loaded.source === "temporary" ? "kept in this tab only, the cache is unavailable" :
+          loaded.source === "cached" ? "loaded from the browser cache" : "saved in the browser cache";
+        show("hash", "SHA-256 matched, " + location);
       }
     } catch (error) {
       show("hash", cancel.aborted ? "Model loading cancelled." : error instanceof ModelError ? error.message :
@@ -408,18 +407,18 @@ export function mountBuyer(panel: HTMLElement, quantity: HTMLInputElement, weigh
         cancel.throwIfAborted();
         runtime = new BuyerRuntime(wasm, file);
       }
-      let device = "CPU";
+      let device = "the CPU";
       runtime.onProgress = ({ phase, bytes, backend }) => {
-        if (backend) device = backend === "webgpu" ? "WebGPU" : "CPU";
+        if (backend) device = backend === "webgpu" ? "WebGPU" : "the CPU";
         const size = Math.floor(bytes / 1e6) + " MB";
-        show("preparation", phase === "model" ? "Reading model · " + size : device + " · Building private checks · " + size);
+        show("preparation", phase === "model" ? "Reading model, " + size : "Building private checks on " + device + ", " + size);
       };
       show("preparation", "Preparing private checks. The first run can take several minutes.");
       await runtime.prepare(text, { webgpu: gpu.checked });
       cancel.throwIfAborted();
       delete runtime.onProgress;
       prepared = text;
-      show("preparation", "Ready · local checks prepared · " + device);
+      show("preparation", "Ready: private checks prepared on " + device);
     } catch {
       forgetModel();
       show("preparation", cancel.aborted ? "Preparation stopped." : gpu.checked ?
@@ -516,8 +515,8 @@ export function mountBuyer(panel: HTMLElement, quantity: HTMLInputElement, weigh
   }
   function orderOption(order: BuyerOrder) {
     const quantity = order.tokens === 1 ? "1 token" : order.tokens + " tokens";
-    const origin = order.archived ? " · imported" : "";
-    return new Option(new Date(order.created).toLocaleString() + " · " + quantity + origin, order.orderId);
+    const origin = order.archived ? ", imported" : "";
+    return new Option(new Date(order.created).toLocaleString() + ", " + quantity + origin, order.orderId);
   }
   function record(order: BuyerOrder) {
     const index = orders.findIndex(o => o.orderId === order.orderId);
@@ -540,7 +539,7 @@ export function mountBuyer(panel: HTMLElement, quantity: HTMLInputElement, weigh
         orders = saved;
         for (const order of orders) history.add(orderOption(order));
         select(orders[0]);
-        show("identity", "Buyer unlocked · Outputs and receipts stay encrypted in this browser between visits.");
+        show("identity", "Outputs and receipts stay encrypted in this browser between visits.");
       } catch (error) {
         if (account === opened) forgetAccount();
         else await clearVault(opened.vault);

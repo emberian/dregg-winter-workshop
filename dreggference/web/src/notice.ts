@@ -4,7 +4,6 @@ import { startCheck, type VerifiedNotice } from "./notice-check";
 import { mountR1Receipt } from "./flows/receipt-r1";
 import { takeR1Handoff, type R1Handoff } from "./flows/receipt-handoff";
 
-const empty = "Choose a receipt and enter its SHA-256.";
 const maxSize = (8 << 20) + 130;
 
 type Kind = "signed" | "r1";
@@ -16,24 +15,18 @@ export function mountNotice(root: HTMLElement): () => void {
     h("button", { type: "button", id, class: "bn-key", "aria-controls": "receipt-reader" }, h("strong", {}, name), h("span", {}, note));
   root.replaceChildren(h("div", { class: "bn" }, h("section", { class: "receipt-hub" },
     h("header", { class: "bn-head" },
-      h("div", {},
-        h("h1", {}, "Check a receipt", badge("browser")),
-        h("p", {}, "A receipt is a signed file describing a purchase. The check shows which of its statements the file proves and which rest on its signer's word.")),
+      h("h1", {}, "Check a receipt", badge("browser")),
       h("div", { class: "receipt-kinds", role: "group", "aria-label": "Receipt type" },
-        kind("receipt-signed", "Market charge", "Signed replay · .notice"),
-        kind("receipt-r1", "Native R1", "Encrypted inference · .json"))),
+        kind("receipt-signed", "Market charge", "a .notice file"),
+        kind("receipt-r1", "Native R1", "a .json file"))),
     h("div", { class: "receipt-drop", role: "status" }),
     h("div", { id: "receipt-reader" }),
     claims(
-      ["Market charge: each redacted JSON field matches its signed commitment. The file carries a proof of this; the DSIG verifier checks it here."],
+      ["Market charge: each redacted JSON field matches its signed commitment, by a proof the file carries and the DSIG verifier checks here."],
       ["Market charge: the file's SHA-256, the issuer's signature on the three-step transcript, the public policy, and the exact webhook request bound to the suspended Bushel form.",
         "Native R1: the Ed25519 signature over model, delivery commitment and accounting, and the vouchers against the Lean-generated R1 schedule."],
       ["The issuer's word for payment and amounts. Get the buyer's SHA-256 or the issuer key from a separate channel.",
-        "Neither check establishes webhook delivery, the model's computation, chain finality or permission to spend."]),
-    h("nav", { class: "bn-deeper" },
-      h("a", { href: "#protocol/inference/full" }, "A recorded purchase", h("small", {}, "Where a receipt comes from")),
-      h("a", { href: "#buy/native" }, "Compute on your machine", h("small", {}, "Make a Native R1 receipt")),
-      h("a", { href: "#proofs" }, "Every proof artifact", h("small", {}, "The Proofs gallery"))))));
+        "Neither check establishes webhook delivery, the model's computation, chain finality or permission to spend."]))));
   const hub = root.querySelector<HTMLElement>(".receipt-hub")!;
   const reader = hub.querySelector<HTMLElement>("#receipt-reader")!;
   const drop = hub.querySelector<HTMLElement>(".receipt-drop")!;
@@ -93,16 +86,19 @@ function mountSigned(root: HTMLElement, dropped: File | undefined, onR1: (file: 
         <div class="notice-main">
           <form class="rc-sheet" novalidate autocomplete="off">
             <div id="notice-included" ${attached && !dropped ? "" : "hidden"}>
-              <div class="receipt-caption">PRIVATE COPY · MARKET RECEIPT</div>
               <h2>Check the included purchase</h2>
               <p>Verify the signed transcript on this device. The receipt and fingerprint came together, so the sender’s identity is unconfirmed.</p>
             </div>
             <div id="notice-own" ${attached && !dropped ? "hidden" : ""}>
-              <h2>Check a market charge</h2>
-              <p>Choose the .notice file or drop it on the page, then paste the buyer’s SHA-256.</p>
               <label for="notice-file">Receipt file</label>
               <input id="notice-file" type="file" accept=".notice,.json" required aria-describedby="notice-kind">
-              <small id="notice-kind">Exported by market-node after a local D12 withdrawal.</small>
+              <small id="notice-kind">Exported by market-node after a local D12 withdrawal, or dropped on this page.</small>
+              <details>
+                <summary>Export one from market-node</summary>
+                <p>After withdrawal, use the buyer’s original DREGG_BUYER_HEAD and DREGG_MARKET_ROOT, the confirmed tick count and the funding pin saved at purchase.</p>
+                <code class="notice-command">DREGG_INFERENCE_PROFILE=signed-replay market-node export-notice ORDER CAPACITY PRICE TICKS FUNDED_PIN NEW_FILE.notice</code>
+                <p>The file discloses the reported amount and identifiers: share it privately, and send the SHA-256 the command prints separately.</p>
+              </details>
               <label for="notice-pin">Expected SHA-256</label>
               <input id="notice-pin" type="text" required spellcheck="false" autocapitalize="none" autocomplete="off"
                 placeholder="Paste the fingerprint or export record" aria-describedby="notice-trust">
@@ -122,32 +118,17 @@ function mountSigned(root: HTMLElement, dropped: File | undefined, onR1: (file: 
             <h2 id="notice-verified">Transcript verified</h2>
             <div class="bn-plates">
               <div class="bn-plate"><span>Reported payment</span><strong id="notice-amount"></strong></div>
-              <div class="bn-plate"><span>Action</span><strong>Webhook</strong></div>
               <div class="bn-plate"><span>Receipt size</span><strong id="notice-bytes"></strong></div>
             </div>
-            <p>The issuer signed a request to report this charge. No webhook was sent by this check.</p>
+            <p>The issuer signed a request to report this charge by webhook; this check sent none.</p>
             <section class="proof-steps" aria-label="Verified transcript">
-              <div><b>1</b><span>Private record</span><strong id="notice-redactions"></strong></div>
-              <div><b>2</b><span>Policy ceiling</span><strong id="notice-ceiling"></strong></div>
-              <div><b>3</b><span>Webhook request</span><strong>Exact match</strong></div>
+              <div><span>Private record</span><strong id="notice-redactions"></strong></div>
+              <div><span>Policy ceiling</span><strong id="notice-ceiling"></strong></div>
+              <div><span>Webhook request</span><strong>Exact match</strong></div>
             </section>
             <details><summary>Proof and identifiers</summary><dl id="notice-detail"></dl></details>
           </section>
         </div>
-        <aside class="rc-sheet">
-          <h2>What runs</h2>
-          <ol>
-            <li><strong>File and issuer</strong>SHA-256 and the issuer’s signature on the transcript.</li>
-            <li><strong>Private fields</strong>The proof linking redacted fields to their commitments.</li>
-            <li><strong>Policy and request</strong>The policy, and the webhook request bound to the Bushel form.</li>
-          </ol>
-          <details>
-            <summary>Export from market-node</summary>
-            <p>After withdrawal, use the buyer’s original DREGG_BUYER_HEAD and DREGG_MARKET_ROOT. Enter the confirmed tick count and the funding pin you saved at purchase.</p>
-            <code class="notice-command">DREGG_INFERENCE_PROFILE=signed-replay market-node export-notice ORDER CAPACITY PRICE TICKS FUNDED_PIN NEW_FILE.notice</code>
-            <p>The file discloses the reported amount and identifiers. Share it privately. Send the SHA-256 printed by the command separately.</p>
-          </details>
-        </aside>
       </div>
     </section>`;
 
@@ -187,8 +168,7 @@ function mountSigned(root: HTMLElement, dropped: File | undefined, onR1: (file: 
     amount.textContent = bytes.textContent = "";
     file.removeAttribute("aria-invalid");
     pin.removeAttribute("aria-invalid");
-    state("idle", !file.files?.length ? empty :
-      !pin.value.trim() ? "Enter the buyer’s SHA-256." : "Ready to check.");
+    state("idle", file.files?.length && !pin.value.trim() ? "Enter the buyer’s SHA-256." : "");
   }
 
   function display(check: VerifiedNotice, elapsed: number) {
@@ -211,7 +191,7 @@ function mountSigned(root: HTMLElement, dropped: File | undefined, onR1: (file: 
       entry.textContent = value;
       detail.append(term, entry);
     }
-    state("verified", "Transcript verified in " + (elapsed / 1000).toFixed(2) + " s for " + amount.textContent + ". Payment and delivery are not confirmed by this check." +
+    state("verified", "Checked in " + (elapsed / 1000).toFixed(2) + " s. Payment and delivery are not confirmed by this check." +
       (included.hidden ? "" : " The receipt and fingerprint were bundled together. Sender identity is unconfirmed."));
   }
 
