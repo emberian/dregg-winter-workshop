@@ -1,5 +1,6 @@
 -- SPDX-License-Identifier: Apache-2.0 OR MIT
 import Dreggference.Finality.Trie
+import Dreggference.Evm.KeccakBridge
 import Dsig.Tactics.StdAxioms
 
 /-!
@@ -82,10 +83,19 @@ def hp (p : List Nat) (leaf : Bool) : Raw :=
   if p.length % 2 = 1 then UInt8.ofNat (16 * (f + 1) + p.headD 0) :: packNibs p.tail
   else UInt8.ofNat (16 * f) :: packNibs p
 
+/-- Keccak-256 as Jaune's EVM evaluates `KECCAK256`, as 32 bytes. The circuit's Keccak gadget
+computes the same bytes (`KeccakBridge.keccak256Words_eq_jaune`). -/
+def kec (e : Raw) : Raw := (Jaune.Bytes.keccak e).toBytes
+
+theorem kec_length (e : Raw) : (kec e).length = 32 := by
+  unfold kec
+  rw [← KeccakBridge.keccak256Words_eq_jaune, Dsig.Compiler.SlabKeccak.flatMap_le8_length]
+  rfl
+
 /-- The reference to a child with encoding `e`: the encoding itself when shorter than 32 bytes,
 else the RLP string of its Keccak-256. -/
 def refOf (e : Raw) : Raw :=
-  if e.length < 32 then e else rlpBytes (Trie.word (Osaka.keccak e))
+  if e.length < 32 then e else rlpBytes (kec e)
 
 /-! ## Nodes -/
 
@@ -119,7 +129,7 @@ def Node.encKids : List Node → List Raw
 end
 
 /-- The root hash: Keccak-256 of the root node's encoding, however short. -/
-def rootOf (t : Node) : Nat := Osaka.keccak t.enc
+def rootOf (t : Node) : Raw := kec t.enc
 
 /-! ## Reading -/
 
@@ -234,7 +244,7 @@ def Node.store (t : Node) (k : List Nat) (v : Nat) : Option Node :=
 
 /-- The trie key of a storage slot: the nibbles of Keccak-256 of its 32 big-endian bytes. -/
 def slotKey (slot : Nat) : List Nat :=
-  (Trie.nibbles (Trie.word (Osaka.keccak (Trie.word slot)))).map (·.toNat)
+  (Trie.nibbles (kec (Trie.word slot))).map (·.toNat)
 
 /-! ## Reading after a write
 
@@ -2002,7 +2012,7 @@ inductive Wf : Bool → Node → Prop
       Wf s (.branch cs)
 
 /-- Two distinct byte strings with the same Keccak-256 digest. -/
-def Collision : Prop := ∃ a b : Raw, a ≠ b ∧ Trie.hash a = Trie.hash b
+def Collision : Prop := ∃ a b : Raw, a ≠ b ∧ kec a = kec b
 
 /-- A leaf, extension or branch: a node encoded as an RLP list. -/
 def Node.inner : Node → Bool
@@ -2022,12 +2032,10 @@ theorem enc_inner {t : Node} (h : t.inner = true) : t.enc = rlpList (encItems t)
 theorem childRef_inner {t : Node} (h : t.inner = true) (e : Raw) : childRef t e = refOf e := by
   cases t <;> simp_all [Node.inner, childRef]
 
-theorem word_length (n : Nat) : (Trie.word n).length = 32 := by simp [Trie.word]
-
 theorem refOf_length (e : Raw) : (refOf e).length < 32 ∨ (refOf e).length = 33 := by
   unfold refOf; split
   · exact .inl ‹_›
-  · exact .inr (rlpBytes_32 (word_length _))
+  · exact .inr (rlpBytes_32 (kec_length _))
 
 theorem flatten_length_le {k : Nat} : ∀ xs : List Raw, (∀ x ∈ xs, x.length ≤ k) →
     xs.flatten.length ≤ k * xs.length
@@ -2055,7 +2063,7 @@ theorem wf_items {s : Bool} {t : Node} (h : Wf s t) :
     rw [childRef_inner ht]
     unfold refOf; split
     · next hs => exact ⟨by rw [enc_inner ht]; exact rlpList_item _ hl, by omega⟩
-    · exact ⟨rlpBytes_item _ (by rw [word_length]; decide), Nat.le_of_eq (rlpBytes_32 (word_length _))⟩
+    · exact ⟨rlpBytes_item _ (by rw [kec_length]; decide), Nat.le_of_eq (rlpBytes_32 (kec_length _))⟩
   induction h with
   | empty s => exact ⟨by simp [encItems], by simp [encItems], by simpa [childRef] using empty_80,
       by simp [childRef]⟩
@@ -2109,7 +2117,7 @@ theorem wf_inner_ref_ne {s : Bool} {t : Node} (h : Wf s t) (ht : t.inner = true)
   rw [childRef_inner ht]
   unfold refOf; split
   · exact wf_inner_enc_ne h ht
-  · intro e; have := congrArg List.length e; rw [rlpBytes_32 (word_length _)] at this; simp at this
+  · intro e; have := congrArg List.length e; rw [rlpBytes_32 (kec_length _)] at this; simp at this
 
 theorem wf_false_cases {t : Node} (h : Wf false t) : t = .empty ∨ t.inner = true := by
   cases h <;> simp [Node.inner]
@@ -2125,10 +2133,10 @@ theorem refOf_eq {a b : Raw} (h : refOf a = refOf b) : a = b ∨ Collision := by
   split at h <;> split at h
   · exact .inl h
   · next ha _ =>
-    have := congrArg List.length h; rw [rlpBytes_32 (word_length _)] at this; omega
+    have := congrArg List.length h; rw [rlpBytes_32 (kec_length _)] at this; omega
   · next _ hb =>
-    have := congrArg List.length h; rw [rlpBytes_32 (word_length _)] at this; omega
-  · have hw := rlpBytes_inj (by rw [word_length]; decide) (by rw [word_length]; decide) h
+    have := congrArg List.length h; rw [rlpBytes_32 (kec_length _)] at this; omega
+  · have hw := rlpBytes_inj (by rw [kec_length]; decide) (by rw [kec_length]; decide) h
     by_cases hab : a = b
     · exact .inl hab
     · exact .inr ⟨a, b, hab, hw⟩
@@ -2270,7 +2278,7 @@ theorem refines_of_root {P T : Node} (hP : Wf true P) (hT : Wf false T) (hPs : P
     (h : rootOf P = rootOf T) : Refines P T ∨ Collision := by
   by_cases he : P.enc = T.enc
   · exact (bind_aux hP hT).1 hPs he
-  · exact .inr ⟨P.enc, T.enc, he, by unfold rootOf at h; simp only [Trie.hash, h]⟩
+  · exact .inr ⟨P.enc, T.enc, he, h⟩
 
 #assert_std_axioms refines_of_root
 
@@ -2333,10 +2341,10 @@ def fixturePre : Option Node :=
     (·.store (slotKey slotB) 0xde0b6b3a7640000)
 
 #guard (fixturePre.map rootOf) =
-  some 0x0caea5866d12f6ce7a22d76853223e9da4823da772f54a2c11c43eb10a07f0cb
+  some (Trie.word 0x0caea5866d12f6ce7a22d76853223e9da4823da772f54a2c11c43eb10a07f0cb)
 
 #guard ((fixturePre.bind (·.store (slotKey slotA) 0x30927f74c9de0000)).bind
     (·.store (slotKey slotB) 0x22b1c8c1227a0000)).map rootOf =
-  some 0xee7e0b34d45b072db565f867a3244cdfcbdeba98a4a44ab7d74d5452e78a5d2a
+  some (Trie.word 0xee7e0b34d45b072db565f867a3244cdfcbdeba98a4a44ab7d74d5452e78a5d2a)
 
 end Dreggference.Evm.StateTrie
