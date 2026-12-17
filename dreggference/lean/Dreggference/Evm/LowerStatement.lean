@@ -42,12 +42,6 @@ def Data.toList : Data → List Expr
   | .cons w ws => w :: ws.toList
   | _ => []
 
-/-- The byte string is whole words. -/
-def Data.whole : Data → Bool
-  | .nil => true
-  | .cons _ ws => ws.whole
-  | _ => false
-
 /-- How a branch-free path through state reads and calls ends: its leaf, past `eff`, `extcopy`
 and `call` nodes (`Tree.leaf` stops at them). -/
 def Tree.ends : Tree → Option (Ending × Data × Nat)
