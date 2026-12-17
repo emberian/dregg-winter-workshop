@@ -7,10 +7,21 @@ use dreggference_sdk::provider_market::Plan;
 use dreggference_wire::receipt::sha256;
 use panzk_zkvm::bushel_host::{
     cap_digest, cap_turn_message, AuthGrant, BushelHost, CallAuthenticator, CapTable, CapTurn,
-    Digest50, GrantScope, MacKeyring, Target,
+    Digest50, GrantScope, Target,
 };
+use panzk_zkvm::spined::{Mldsa44Keyring, MLDSA44_AUTH_CONTEXT};
+use qsag_cred::{ml_dsa_keygen_from_seed, ml_dsa_sign_deterministic, MlDsaLevel, MlDsaSigningKey};
 
-type Host = BushelHost<MacKeyring, observer::Fixed>;
+type Host = BushelHost<Mldsa44Keyring, observer::Fixed>;
+
+/// One principal's ML-DSA-44 signing key; the host enrolls only its verifying key.
+struct Signer(u64, MlDsaSigningKey);
+
+impl Signer {
+    fn tag(&self, id: u64, message: &[u8]) -> Option<Vec<u8>> {
+        (id == self.0).then(|| ml_dsa_sign_deterministic(&self.1, message, MLDSA44_AUTH_CONTEXT)).flatten()
+    }
+}
 const BUYER: u64 = 1; // observer::observer's controller principal
 const AGENT: u64 = 7;
 const ROOT_SLOT: u32 = 0;
@@ -147,7 +158,7 @@ impl Purchase {
     }
 }
 
-fn owner_turn(host: &mut Host, owner: &MacKeyring, turn: CapTurn) -> Result<(), String> {
+fn owner_turn(host: &mut Host, owner: &Signer, turn: CapTurn) -> Result<(), String> {
     let seq = host.cap_turn_seq(BUYER);
     let tag = owner
         .tag(
@@ -159,12 +170,11 @@ fn owner_turn(host: &mut Host, owner: &MacKeyring, turn: CapTurn) -> Result<(), 
         .map_err(|e| format!("purchase capability: {e:?}"))
 }
 
-fn enroll(host: &mut Host, id: u64, purpose: &[u8]) -> MacKeyring {
-    let key = SeedSource::OsEntropy.draw(purpose);
-    host.authenticator_mut().enroll(id, key);
-    let mut signer = MacKeyring::new();
-    signer.enroll(id, key);
-    signer
+fn enroll(host: &mut Host, id: u64, purpose: &[u8]) -> Signer {
+    let seed: [u8; 32] = SeedSource::OsEntropy.draw(purpose);
+    let (pk, sk) = ml_dsa_keygen_from_seed(MlDsaLevel::MlDsa44, &seed);
+    host.authenticator_mut().enroll(id, pk.try_into().expect("ML-DSA-44 public key"));
+    Signer(id, sk)
 }
 
 /// For the isolated example only. A fresh host starts with no capabilities
@@ -183,7 +193,7 @@ pub(super) fn purchase<T>(
     let order = Purchase::checked(host, plan, terms, scope, ceiling, era, tier)?;
     if [BUYER, AGENT]
         .iter()
-        .any(|&id| host.authenticator_mut().tag(id, METHOD).is_some())
+        .any(|&id| host.authenticator_mut().key(id).is_some())
     {
         return Err("purchase requires a fresh local controller".into());
     }
