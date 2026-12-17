@@ -2,6 +2,7 @@ import Std.Data.HashSet
 import Dsig.Tooth
 import PanZk.Bushel.PrefixUmem
 import PanZk.Bushel.CommonsMindDecide
+import PanZk.Authmesh.Decision
 
 /-! # `PanZk.Bushel.CommonsMindModel` — Dual-Substrate `CommonsMind` Model Checker & Proofs
 
@@ -369,6 +370,27 @@ theorem checkSpendAndGas_mail_eq_mail64 (P : CMParams) (s : CMState) (esc g p : 
     · have code : CommonsMindDecide.mail64 esc g p = 0 := by rw [spec]; simp [zero, c2]
       have after := CommonsMindDecide.mail64_after code
       simp [code, zero, c2, after.1]
+
+/-- The agent's spending authority is an Authmesh grant: in each epoch, the slice
+`[0, maxEpochSpend)` of itself (`commons_mind.rs` `CommonsMindSpec::epoch_grant`). A positive
+self-scheduled spend the linked treasury decision accepts is one the linked Authmesh meter admits
+on that grant with `epochSpent` units used, and the meter moves to the treasury's next epoch
+total. The Rust hands the keeper the slice the meter debited (`KeeperStepCheck::spend_grant`). -/
+theorem spend64_debits_epoch_grant (e p m f r : UInt64) (pos : 0 < p.toNat)
+    (ok : CommonsMindDecide.spend64 e p m f r = 0) :
+    PanZk.Authmesh.Decision.debit64 m e p ≠ 0 ∧
+      PanZk.Authmesh.Decision.debit64 m e p = CommonsMindDecide.spentAfter64 e p := by
+  have h := (CommonsMindDecide.spend64_iff e p m f r).mp ok
+  unfold CommonsMindDecide.SpendOk at h
+  have ne := (PanZk.Authmesh.Decision.debit64_ne_zero_iff m e p).mpr ⟨pos, h.1⟩
+  refine ⟨ne, UInt64.toNat_inj.mp ?_⟩
+  rw [PanZk.Authmesh.Decision.debit64_toNat ne, (CommonsMindDecide.spend64_after ok).1]
+
+/-- So a positive spend the meter refuses on the epoch grant, the treasury decision refuses. -/
+theorem spend64_refused_of_debit_refused (e p m f r : UInt64) (pos : 0 < p.toNat)
+    (refused : PanZk.Authmesh.Decision.debit64 m e p = 0) :
+    CommonsMindDecide.spend64 e p m f r ≠ 0 :=
+  fun ok => (spend64_debits_epoch_grant e p m f r pos ok).1 refused
 
 /-- One step of the dual-substrate `CommonsMind` transition system. -/
 def cmStep (P : CMParams) (s : CMState) : CMAction → StepOutcome CMRefusal CMState
