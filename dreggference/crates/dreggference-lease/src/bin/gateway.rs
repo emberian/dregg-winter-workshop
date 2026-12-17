@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Public demo gateway. Only the four catalog and exercise endpoints use
 //! the lab. The paid clients speak directly to their respective supervisors.
+//! `gateway --local-wallet /absolute/path/to/web/dist` serves just the built
+//! frontend on an ephemeral loopback port and prints its origin to stdout.
 #[path = "ops/http.rs"]
 mod http;
 use http::{Request, Response};
 use std::{
     fs::File,
-    io::Read,
+    io::{self, Read, Write},
     net::{TcpListener, TcpStream},
     path::Path,
     sync::Arc,
@@ -105,6 +107,7 @@ fn proxy(agent: &ureq::Agent, req: &Request, host: &str, timeout: Duration) -> R
         content_type: reply.header("Content-Type").unwrap_or(http::JSON).into(),
         cache: None,
         location: None,
+        extra_headers: &[],
         length,
         body: reply.into_reader(),
     }
@@ -174,6 +177,10 @@ fn asset(root: &Path, p: &str) -> Result<Response, u16> {
         ("web", p.trim_start_matches('/'))
     };
     let base = root.join(base).canonicalize().map_err(|_| 404u16)?;
+    static_file(&base, sub, p)
+}
+
+fn static_file(base: &Path, sub: &str, p: &str) -> Result<Response, u16> {
     if sub.starts_with('/') || sub.split('/').any(|s| s == "..") {
         return Err(403);
     }
@@ -211,6 +218,7 @@ fn asset(root: &Path, p: &str) -> Result<Response, u16> {
         content_type: mime.into(),
         cache: Some(cache),
         location: None,
+        extra_headers: &[],
         length,
         body: Box::new(file),
     })
@@ -244,11 +252,42 @@ fn monitor(target: &str) -> Option<(&'static str, bool)> {
     }
 }
 
-fn dispatch(
-    mut socket: TcpStream,
-    agent: ureq::Agent,
-    slots: Arc<Semaphore>,
-) -> std::io::Result<()> {
+// No upstream client or service directories in local mode. The browser
+// talks directly to a local node. Restrict workers as well as the page.
+#[derive(Clone)]
+enum Gateway {
+    Public(ureq::Agent),
+    LocalWallet(Arc<Path>),
+}
+
+fn allow_local(method: &str, target: &str) -> Result<bool, u16> {
+    if !matches!(method, "GET" | "HEAD") {
+        return Err(405);
+    }
+    let mut segments = path(target).split('/').filter(|s| !matches!(*s, "" | "."));
+    if segments.next() == Some("v1") {
+        return Err(404);
+    }
+    Ok(true)
+}
+
+fn local_wallet(dist: &Path, req: &Request) -> Response {
+    let p = path(&req.target);
+    let mut reply = static_file(dist, p.trim_start_matches('/'), p).unwrap_or_else(Response::error);
+    reply.extra_headers = &[
+        ("Cross-Origin-Opener-Policy", "same-origin"),
+        ("Cross-Origin-Embedder-Policy", "require-corp"),
+        (
+            "Content-Security-Policy",
+            "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; \
+            worker-src 'self' blob:; connect-src 'self' http://127.0.0.1:*; img-src 'self' data:; \
+            object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+        ),
+    ];
+    reply
+}
+
+fn dispatch(mut socket: TcpStream, gateway: Gateway, slots: Arc<Semaphore>) -> io::Result<()> {
     let Ok(slot) = slots.try_acquire_owned() else {
         socket.set_write_timeout(Some(Duration::from_secs(1)))?;
         Response::bytes(503, br#"{"error":"gateway_busy"}"#.to_vec()).write(
@@ -260,21 +299,49 @@ fn dispatch(
     };
     std::thread::Builder::new().spawn(move || {
         let _slot = slot;
-        let _ = http::serve(socket, Duration::from_secs(30), allow, |req| {
-            route(&agent, req)
-        });
+        let timeout = Duration::from_secs(30);
+        let _ = match gateway {
+            Gateway::Public(agent) => http::serve(socket, timeout, allow, |req| route(&agent, req)),
+            Gateway::LocalWallet(dist) => {
+                http::serve(socket, timeout, allow_local, |req| local_wallet(&dist, req))
+            }
+        };
     })?;
     Ok(())
 }
 
-fn main() -> std::io::Result<()> {
-    let agent = ureq::AgentBuilder::new().redirects(0).build();
-    let server = TcpListener::bind(BIND)?;
+fn main() -> io::Result<()> {
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    let (server, gateway) = match args.as_slice() {
+        [] => (
+            TcpListener::bind(BIND)?,
+            Gateway::Public(ureq::AgentBuilder::new().redirects(0).build()),
+        ),
+        [flag, dist] if flag == "--local-wallet" && Path::new(dist).is_absolute() => {
+            let dist = Path::new(dist).canonicalize()?;
+            if !dist.is_dir() || static_file(&dist, "", "/").is_err() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Expected a web dist directory containing index.html",
+                ));
+            }
+            let server = TcpListener::bind("127.0.0.1:0")?;
+            println!("http://{}", server.local_addr()?);
+            io::stdout().flush()?;
+            (server, Gateway::LocalWallet(dist.into()))
+        }
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Usage: gateway [--local-wallet /absolute/path/to/web/dist]",
+            ))
+        }
+    };
     // At most 32 simultaneous 8 MiB request bodies behind Caddy.
     let slots = Arc::new(Semaphore::new(32));
     for connection in server.incoming() {
         if let Err(error) =
-            connection.and_then(|socket| dispatch(socket, agent.clone(), slots.clone()))
+            connection.and_then(|socket| dispatch(socket, gateway.clone(), slots.clone()))
         {
             eprintln!("Gateway unable to accept connection: {error}");
             std::thread::sleep(Duration::from_millis(50));
@@ -298,12 +365,54 @@ mod tests {
     }
 
     #[test]
+    fn local_wallet_serves_isolated_dist_without_api_routes() {
+        let root = tempfile::tempdir().unwrap();
+        let dist = root.path().canonicalize().unwrap();
+        fs::create_dir(dist.join("assets")).unwrap();
+        fs::write(dist.join("index.html"), "wallet").unwrap();
+        fs::write(dist.join("assets/vault-123.wasm"), "module").unwrap();
+        // Even a file in dist cannot make the API namespace available.
+        fs::create_dir(dist.join("v1")).unwrap();
+        fs::write(dist.join("v1/status"), "private").unwrap();
+        let gateway = Gateway::LocalWallet(dist.into());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let request = |line: &str| {
+            let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            client
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            dispatch(
+                listener.accept().unwrap().0,
+                gateway.clone(),
+                Arc::new(Semaphore::new(1)),
+            )
+            .unwrap();
+            write!(client, "{line} HTTP/1.1\r\nConnection: close\r\n\r\n").unwrap();
+            let mut reply = String::new();
+            client.read_to_string(&mut reply).unwrap();
+            reply
+        };
+        let page = request("GET /");
+        assert!(page.starts_with("HTTP/1.1 200 "));
+        assert!(page.ends_with("\r\n\r\nwallet"));
+        assert!(page.contains("Cross-Origin-Opener-Policy: same-origin\r\n"));
+        assert!(page.contains("Cross-Origin-Embedder-Policy: require-corp\r\n"));
+        assert!(page.contains("connect-src 'self' http://127.0.0.1:*;"));
+        let module = request("GET /assets/vault-123.wasm?v=2");
+        assert!(module.contains("Content-Type: application/wasm\r\n"));
+        assert!(module.ends_with("\r\n\r\nmodule"));
+        assert!(request("HEAD /").contains("Content-Length: 6\r\n"));
+        assert!(request("GET /v1/status?x").starts_with("HTTP/1.1 404 "));
+        assert!(request("POST /v1/intent/swap").starts_with("HTTP/1.1 405 "));
+    }
+
+    #[test]
     fn refuses_additional_connections_when_busy() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         dispatch(
             listener.accept().unwrap().0,
-            agent(),
+            Gateway::Public(agent()),
             Arc::new(Semaphore::new(0)),
         )
         .unwrap();
