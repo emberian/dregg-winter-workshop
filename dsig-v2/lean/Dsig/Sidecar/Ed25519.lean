@@ -32,8 +32,9 @@ one.
 | `2065 ..` | the less-than witnesses: for `y_A, y_R, x_A, x_R < p` and `S < L`, the bits of `c - 1 - v` and a carry |
 
 `linkRange = (1, 768)`: the bits of `A_enc`, `R_enc` and `k`, which a MAC ties to the binary
-prover (which proves `k = SHA-512(R || A || M) mod L`). `pubBits` are the same 768 slots: proved
-on its own, the verifier pins `A`, `R` and `k`, and `S` stays hidden.
+prover (which proves `k = SHA-512(R || A || M) mod L`). `pubBits` are slots `1 .. 1024`: proved
+on its own, the verifier pins `A`, `R`, `k` and `S`, the whole signature, so the conclusion is
+`verify_strict` of the exact signature bytes (`Link.public_verifyStrict`).
 
 ## Checks
 
@@ -100,7 +101,7 @@ abbrev G := Gadget p
 /-- Every committed bit. -/
 def bitSlots : List Nat :=
   aSlots ++ rSlots ++ kSlots ++ sSlots ++ xaExtra ++ xrExtra ++
-    [ltYA, ltYR, ltXA, ltXR, ltS].flatMap fun z => z.zs ++ [z.carry]
+    [ltYA, ltYR, ltXA, ltXR, ltS].flatMap fun z => z.zs ++ z.carries
 
 /-- `(x, y)` on the curve: register 10 is `(y² - x²) - (1 + x² y² d)`. -/
 def onCurveProg : List FOp :=
@@ -164,7 +165,7 @@ def gadgets : List G :=
   bitSlots.map Gadget.bool ++ packs ++ lts ++ points ++ q0 ++ (List.range 128).map seg ++ tail
 
 /-- **The per-signature Ed25519 circuit.** -/
-def circuit : QCircuit p := compile bit gadgets inSize (1, 768) ((List.range 768).map (· + 1))
+def circuit : QCircuit p := compile bit gadgets inSize (1, 768) ((List.range 1024).map (· + 1))
 
 
 /-! ## Soundness -/
@@ -364,7 +365,7 @@ theorem decode_sound (hsel : ∀ s k, k < 64 → input (bit s k) = 0 ∨ input (
     (hsplit : encS = encS.take 255 ++ [sign]) (hlen : encS.length = 256) (hext : extra.length = 254)
     (h0 : input 0 = 1)
     (hb : Bits input (encS ++ extra)) (hzy : Bits input zy.zs) (hzx : Bits input zx.zs)
-    (hcy : (input zy.carry).val ≤ 1) (hcx : (input zx.carry).val ≤ 1) (wy : zy.width = 255) (wx : zx.width = 255)
+    (hcy : Bits input zy.carries) (hcx : Bits input zx.carries) (wy : zy.width = 255) (wx : zx.width = 255)
     (hpy : (pack (q := p) (encS.take 255) ys).Sem bit input) (hpx : (pack (q := p) (sign :: extra) xs).Sem bit input)
     (hly : ∀ g ∈ ltGadgets (q := p) (encS.take 255) zy p, g.Sem bit input)
     (hlx : ∀ g ∈ ltGadgets (q := p) (sign :: extra) zx p, g.Sem bit input)
@@ -380,9 +381,10 @@ theorem decode_sound (hsel : ∀ s k, k < 64 → input (bit s k) = 0 ∨ input (
     · subst e; exact hsg
     · exact hb x (List.mem_append_right _ e)
   have ltake : (encS.take 255).length = 255 := by simp [hlen]
-  have ly := lt_sound hq h0 hbt hzy hcy (by omega) (by omega) (by omega) (by omega) (by decide) (by decide) hly
-  have lx := lt_sound hq h0 hbx hzx hcx (by simp [hext]) (by simp [hext]) (by omega) (by omega) (by decide)
-    (by decide) hlx
+  have ly := lt_sound hq h0 hbt hzy hcy (by rw [ltake, LtWit.nch, wy]; decide) (by decide)
+    (by rw [LtWit.nch, wy]; decide) hly
+  have lx := lt_sound hq h0 hbx hzx hcx (by simp [hext, LtWit.nch, wx]) (by decide)
+    (by rw [LtWit.nch, wx]; decide) hlx
   have py := pack_sound hpy
   have px := pack_sound hpx
   have vy : (input ys).val = bitsVal input (encS.take 255) := by
@@ -444,13 +446,13 @@ theorem sound_of_idem (hidem : ∀ b : Fin p, b * b = b → b = 0 ∨ b = 1) (h 
   have hsel : ∀ s k, k < 64 → input (bit s k) = 0 ∨ input (bit s k) = 1 := fun s k hk =>
     hbF _ (by rcases bit_mem s k hk with m | m <;> simp [bitSlots, m])
   have hselb : ∀ ops, SelBool bit input ops := selBool_of hsel
-  have hz : ∀ z ∈ [ltYA, ltYR, ltXA, ltXR, ltS], Bits input z.zs ∧ (input z.carry).val ≤ 1 := by
+  have hz : ∀ z ∈ [ltYA, ltYR, ltXA, ltXR, ltS], Bits input z.zs ∧ Bits input z.carries := by
     intro z hz
-    refine ⟨hbits.mono fun x hx => ?_, hbits _ ?_⟩
-    · simp only [bitSlots, List.mem_append, List.mem_flatMap, List.mem_singleton]
+    refine ⟨hbits.mono fun x hx => ?_, hbits.mono fun x hx => ?_⟩
+    · simp only [bitSlots, List.mem_append, List.mem_flatMap]
       exact Or.inr ⟨z, hz, Or.inl hx⟩
-    · simp only [bitSlots, List.mem_append, List.mem_flatMap, List.mem_singleton]
-      exact Or.inr ⟨z, hz, Or.inr rfl⟩
+    · simp only [bitSlots, List.mem_append, List.mem_flatMap]
+      exact Or.inr ⟨z, hz, Or.inr hx⟩
   have zYA := hz ltYA (by simp)
   have zYR := hz ltYR (by simp)
   have zXA := hz ltXA (by simp)
@@ -474,7 +476,7 @@ theorem sound_of_idem (hidem : ∀ b : Fin p, b * b = b → b = 0 ∨ b = 1) (h 
   -- S < L
   have hS := lt_sound (bits := sSlots) (z := ltS) (c := ellNat) (by decide) h0
     (hbits.mono fun x hx => by simp [bitSlots, hx]) zS.1 zS.2
-    (by simp [sSlots, slots]) (by simp [sSlots, slots]) (by decide) (by decide) (by decide) (by decide)
+    (by simp [sSlots, slots, LtWit.nch, ltS]) (by decide) (by decide)
     (fun g hg => mem g (mem_lts (by unfold lts; simp only [List.mem_append, xaBits, xrBits, hg, true_or, or_true])))
   -- the table points
   have hE2 : slotPt input e2s = negAff (input xA) (input yA) := by
@@ -559,6 +561,9 @@ theorem ed25519Sidecar_sound (h : circuit.Holds input) :
     Core (bitsVal input aSlots) (bitsVal input rSlots) (bitsVal input kSlots) (bitsVal input sSlots) :=
   sound_of_idem (fun _ hb => Prime.fin_idem Prime.p25519_prime hb) h
 
+theorem pubBits_eq : circuit.pubBits = (List.range 1024).map (· + 1) := by
+  unfold circuit; exact compile_pubBits ..
+
 /-- **The public slots are bits** whenever the circuit holds, so the prover's linear claim,
 which pins each chunk of 128 public slots by its packed value, pins every public bit
 (`bitsVal_of_packField`). -/
@@ -566,17 +571,18 @@ theorem pubBits_bits (h : circuit.Holds input) : Bits input circuit.pubBits := b
   have mem : ∀ g, g ∈ gadgets → g.Sem bit input := compile_sound bit gadgets inSize _ _ input h
   intro s hs
   have hs' : s ∈ bitSlots := by
-    have hp : circuit.pubBits = (List.range 768).map (· + 1) := by unfold circuit; exact compile_pubBits ..
-    rw [hp, List.mem_map] at hs
+    rw [pubBits_eq, List.mem_map] at hs
     obtain ⟨t, ht, rfl⟩ := hs
     rw [List.mem_range] at ht
-    have hx : t + 1 ∈ aSlots ∨ t + 1 ∈ rSlots ∨ t + 1 ∈ kSlots := by
-      simp only [aSlots, rSlots, kSlots, slots, List.mem_map, List.mem_range]
+    have hx : t + 1 ∈ aSlots ∨ t + 1 ∈ rSlots ∨ t + 1 ∈ kSlots ∨ t + 1 ∈ sSlots := by
+      simp only [aSlots, rSlots, kSlots, sSlots, slots, List.mem_map, List.mem_range]
       by_cases h1 : t < 256
       · exact Or.inl ⟨t, h1, by omega⟩
       · by_cases h2 : t < 512
         · exact Or.inr (Or.inl ⟨t - 256, by omega, by omega⟩)
-        · exact Or.inr (Or.inr ⟨t - 512, by omega, by omega⟩)
+        · by_cases h3 : t < 768
+          · exact Or.inr (Or.inr (Or.inl ⟨t - 512, by omega, by omega⟩))
+          · exact Or.inr (Or.inr (Or.inr ⟨t - 768, by omega, by omega⟩))
     unfold bitSlots
     simp only [List.mem_append]
     grind

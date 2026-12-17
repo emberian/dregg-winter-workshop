@@ -7,9 +7,10 @@ Gadgets that tie field elements to integers:
 
 * `pack bits v`: `v = Σ 2^t bits_t` (one linear check over the input);
 * `ltGadgets bits z c`: the integer `Σ 2^t bits_t` is below the constant `c`. The prover commits
-  the bits of `c - 1 - v` (`z`) and a carry; the two 128-bit halves of `v + z = c - 1` are linear
-  checks whose sides stay below `2^130`, so over a field of more than `2^130` elements equality in
-  the field is equality of integers (`lt_sound`).
+  the bits of `c - 1 - v` (`z`) and one carry per chunk boundary; each 128-bit chunk of
+  `v + z = c - 1` is a linear check whose sides stay below `2^130`, so over a field of more than
+  `2^130` elements equality in the field is equality of integers, and the chunks chain to the
+  whole sum (`lt_chain`, `lt_sound`). `putLt` fills the witness in an input array.
 
 `bitsVal input l` is the integer a list of bit slots holds, least significant first.
 -/
@@ -89,6 +90,19 @@ theorem bitsVal_of_packField {input : Nat → Fin q} {l : List Nat} (hb : Bits i
   rw [packField_val, Nat.mod_eq_of_lt (Nat.lt_of_lt_of_le (bitsVal_lt hb) hq)] at h
   exact h
 
+/-- **Two packed halves pin a 256-slot integer**: the low 128 slots pinned to `v mod 2^128` and
+the high 128 to `v / 2^128` make the integer the slots hold `v`. -/
+theorem bitsVal_of_halves {input : Nat → Fin q} {l : List Nat} (hb : Bits input l) (hl : l.length = 256)
+    (hq : 2 ^ 128 ≤ q) {v : Nat}
+    (h1 : (packField input (l.take 128)).val = v % 2 ^ 128)
+    (h2 : (packField input (l.drop 128)).val = v / 2 ^ 128) : bitsVal input l = v := by
+  have hb1 : Bits input (l.take 128) := hb.mono fun x hx => List.mem_of_mem_take hx
+  have hb2 : Bits input (l.drop 128) := hb.mono fun x hx => List.mem_of_mem_drop hx
+  have e1 := bitsVal_of_packField hb1 (by simp [hl]; exact hq) h1
+  have e2 := bitsVal_of_packField hb2 (by simp [hl]; exact hq) h2
+  rw [← List.take_append_drop 128 l, bitsVal_append, e1, e2, List.length_take, hl,
+    show min 128 256 = 128 from rfl, Nat.mod_add_div]
+
 /-! ## Linear sums of bit slots -/
 
 theorem ofNat_add' (a b : Nat) : Fin.ofNat q (a + b) = Fin.ofNat q a + Fin.ofNat q b := by
@@ -137,79 +151,161 @@ theorem pack_sound {bit : Nat → Nat → Nat} {input : Nat → Fin q} {bits : L
 
 /-! ## Less than a constant -/
 
-/-- A less-than witness: `width` bit slots from `base`, then the carry slot. -/
+/-- A less-than witness: `width` bit slots from `base` (the bits of `c - 1 - v`), then one carry
+slot at each boundary between consecutive 128-bit chunks. -/
 structure LtWit where
   base : Nat
   width : Nat
 
+/-- The number of 128-bit chunks. -/
+def LtWit.nch (z : LtWit) : Nat := (z.width + 127) / 128
 def LtWit.zs (z : LtWit) : List Nat := (List.range z.width).map (z.base + ·)
-def LtWit.carry (z : LtWit) : Nat := z.base + z.width
+/-- The carry out of chunk `j`. -/
+def LtWit.carryAt (z : LtWit) (j : Nat) : Nat := z.base + z.width + j
+/-- The carry slots, one per chunk boundary. -/
+def LtWit.carries (z : LtWit) : List Nat := (List.range (z.nch - 1)).map z.carryAt
 
-/-- `bitsVal bits < c`, with witness `z` (the bits of `c - 1 - v` and a carry): the low and high
-128-bit halves of `bits + z = c - 1`. -/
+/-- Chunk `j` of a list of bit slots: the (up to) 128 slots from position `128 j`. -/
+def chunk (l : List Nat) (j : Nat) : List Nat := (l.drop (128 * j)).take 128
+
+/-- Chunk `j` of `v + z = c - 1`: `v_j + z_j + carry_{j-1} = (c - 1)_j + 2^128 carry_j`, with no
+carry into the first chunk and none out of the last. -/
+def ltChunk (bits : List Nat) (z : LtWit) (c j : Nat) : Gadget q :=
+  .lin (wbits (chunk bits j) 0 ++ wbits (chunk z.zs j) 0 ++
+    ((if j = 0 then [] else [(z.carryAt (j - 1), 1)]) ++
+      (0, -Fin.ofNat q ((c - 1) / 2 ^ (128 * j) % 2 ^ 128)) ::
+        (if j + 1 = z.nch then [] else [(z.carryAt j, -Fin.ofNat q (2 ^ 128))])))
+
+/-- `bitsVal bits < c`, with witness `z` (the bits of `c - 1 - v` and the chunk carries): one
+linear check per 128-bit chunk of `bits + z = c - 1`, each with sides below `2^130`. -/
 def ltGadgets (bits : List Nat) (z : LtWit) (c : Nat) : List (Gadget q) :=
-  [ .lin (wbits (bits.take 128) 0 ++ wbits (z.zs.take 128) 0 ++
-      [(0, -Fin.ofNat q ((c - 1) % 2 ^ 128)), (z.carry, -Fin.ofNat q (2 ^ 128))]),
-    .lin (wbits (bits.drop 128) 0 ++ wbits (z.zs.drop 128) 0 ++
-      [(z.carry, 1), (0, -Fin.ofNat q ((c - 1) / 2 ^ 128))]) ]
+  (List.range z.nch).map (ltChunk bits z c)
 
-theorem bitsVal_split {input : Nat → Fin q} {l : List Nat} (hl : 128 ≤ l.length) :
-    bitsVal input l = bitsVal input (l.take 128) + 2 ^ 128 * bitsVal input (l.drop 128) := by
-  conv => lhs; rw [← List.take_append_drop 128 l]
-  rw [bitsVal_append, List.length_take, Nat.min_eq_left hl]
+/-- The witness of `v < c` in an input array: the bits of `c - 1 - v` and each chunk's carry. -/
+def putLt (a : Array (Fin q)) (z : LtWit) (v c : Nat) : Array (Fin q) :=
+  let zv := c - 1 - v
+  let a := (List.range z.width).foldl (fun a t => a.set! (z.base + t) (if zv.testBit t then 1 else 0)) a
+  ((List.range (z.nch - 1)).foldl (fun (st : Array (Fin q) × Nat) j =>
+      let cy := (v / 2 ^ (128 * j) % 2 ^ 128 + zv / 2 ^ (128 * j) % 2 ^ 128 + st.2) / 2 ^ 128
+      (st.1.set! (z.carryAt j) (Fin.ofNat q cy), cy)) (a, 0)).1
 
-/-- **Less-than soundness.** If the bits, the witness bits and the carry are bits, the field has
-more than `2^130` elements, and both checks hold, the integer of `bits` is below `c`. -/
+theorem bitsVal_take_drop (input : Nat → Fin q) (l : List Nat) (k : Nat) :
+    bitsVal input l = bitsVal input (l.take k) + 2 ^ k * bitsVal input (l.drop k) := by
+  conv => lhs; rw [← List.take_append_drop k l]
+  rw [bitsVal_append]
+  by_cases h : k ≤ l.length
+  · rw [List.length_take, Nat.min_eq_left h]
+  · rw [List.drop_eq_nil_of_le (by omega)]; simp [bitsVal]
+
+theorem bitsVal_drop_chunk (input : Nat → Fin q) (l : List Nat) (j : Nat) :
+    bitsVal input (l.drop (128 * j)) =
+      bitsVal input (chunk l j) + 2 ^ 128 * bitsVal input (l.drop (128 * (j + 1))) := by
+  rw [bitsVal_take_drop input (l.drop (128 * j)) 128, List.drop_drop, chunk,
+    show 128 * j + 128 = 128 * (j + 1) by omega]
+
+theorem chunk_lt {input : Nat → Fin q} {l : List Nat} (hb : Bits input l) (j : Nat) :
+    bitsVal input (chunk l j) < 2 ^ 128 := by
+  have hc : Bits input (chunk l j) :=
+    hb.mono fun x hx => List.mem_of_mem_drop (List.mem_of_mem_take hx)
+  have := bitsVal_lt hc
+  have hl : (chunk l j).length ≤ 128 := by simp only [chunk, List.length_take]; exact Nat.min_le_left _ _
+  exact Nat.lt_of_lt_of_le this (Nat.pow_le_pow_right (by decide) hl)
+
+/-- The integer content of the chunk checks: if chunk `j` of `bits + z` plus the carry in is
+chunk `j` of `c - 1` plus `2^128` times the carry out, for every chunk, then
+`bits + z = c - 1` from every chunk boundary `m` on. -/
+theorem lt_chain {input : Nat → Fin q} {bits : List Nat} {z : LtWit} {c : Nat} (cy : Nat → Nat)
+    (hlb : bits.length ≤ 128 * z.nch) (hc2 : c ≤ 2 ^ (128 * z.nch)) (hlast : cy (z.nch - 1) = 0)
+    (hj : ∀ j, j < z.nch → bitsVal input (chunk bits j) + bitsVal input (chunk z.zs j) +
+      (if j = 0 then 0 else cy (j - 1)) = (c - 1) / 2 ^ (128 * j) % 2 ^ 128 + 2 ^ 128 * cy j) :
+    ∀ k m, m + k = z.nch → bitsVal input (bits.drop (128 * m)) + bitsVal input (z.zs.drop (128 * m)) +
+      (if m = 0 then 0 else cy (m - 1)) = (c - 1) / 2 ^ (128 * m)
+  | 0, m, hm => by
+    have hzl : z.zs.length ≤ 128 * z.nch := by simp only [LtWit.zs, LtWit.nch, List.length_map, List.length_range]; omega
+    rw [List.drop_eq_nil_of_le (by omega), List.drop_eq_nil_of_le (by omega)]
+    have hpos := Nat.two_pow_pos (128 * z.nch)
+    have hd : (c - 1) / 2 ^ (128 * m) = 0 := Nat.div_eq_of_lt (by rw [show m = z.nch by omega]; omega)
+    rw [hd]
+    simp only [bitsVal]
+    split
+    · rfl
+    · rw [show m - 1 = z.nch - 1 by omega, hlast]
+  | k + 1, m, hm => by
+    have ih := lt_chain cy hlb hc2 hlast hj k (m + 1) (by omega)
+    have e := hj m (by omega)
+    rw [bitsVal_drop_chunk input bits m, bitsVal_drop_chunk input z.zs m]
+    simp only [show m + 1 - 1 = m by omega, show (m + 1 = 0) = False by simp, ite_false] at ih
+    have hdiv : (c - 1) / 2 ^ (128 * (m + 1)) = (c - 1) / 2 ^ (128 * m) / 2 ^ 128 := by
+      rw [Nat.div_div_eq_div_mul, ← Nat.pow_add, show 128 * m + 128 = 128 * (m + 1) by omega]
+    have hma := Nat.mod_add_div ((c - 1) / 2 ^ (128 * m)) (2 ^ 128)
+    rw [hdiv] at ih
+    generalize (c - 1) / 2 ^ (128 * m) = C at e ih hma ⊢
+    generalize (if m = 0 then 0 else cy (m - 1)) = ci at e ⊢
+    rw [← hma]
+    -- `ih` and `e` in a common shape
+    have : bitsVal input (chunk bits m) + 2 ^ 128 * bitsVal input (bits.drop (128 * (m + 1))) +
+        (bitsVal input (chunk z.zs m) + 2 ^ 128 * bitsVal input (z.zs.drop (128 * (m + 1)))) + ci =
+        (bitsVal input (chunk bits m) + bitsVal input (chunk z.zs m) + ci) +
+          2 ^ 128 * (bitsVal input (bits.drop (128 * (m + 1))) +
+            bitsVal input (z.zs.drop (128 * (m + 1)))) := by grind
+    rw [this, e, ← ih]
+    grind
+
+theorem linSum_cin (input : Nat → Fin q) (z : LtWit) (j : Nat) :
+    linSum input (if j = 0 then [] else [(z.carryAt (j - 1), 1)]) =
+      Fin.ofNat q (if j = 0 then 0 else (input (z.carryAt (j - 1))).val) := by
+  split
+  · simp [linSum, Fin.ofNat]
+  · simp only [linSum, ofNat_val']; grind
+
+theorem linSum_cout (input : Nat → Fin q) (z : LtWit) (j : Nat) :
+    linSum input (if j + 1 = z.nch then [] else [(z.carryAt j, -Fin.ofNat q (2 ^ 128))]) =
+      -Fin.ofNat q (2 ^ 128 * if j + 1 = z.nch then 0 else (input (z.carryAt j)).val) := by
+  split
+  · simp only [linSum, Nat.mul_zero]; rw [show Fin.ofNat q 0 = 0 from Fin.ext (by simp)]; grind
+  · simp only [linSum, ofNat_mul', ofNat_val']; grind
+
+/-- **Less-than soundness.** If the bits, the witness bits and the carries are bits, the field
+has more than `2^130` elements, `bits` fits the chunks and `1 ≤ c ≤ 2^(128 · chunks)`, and every
+chunk check holds, the integer of `bits` is below `c`. -/
 theorem lt_sound {bit : Nat → Nat → Nat} {input : Nat → Fin q} {bits : List Nat} {z : LtWit} {c : Nat}
     (hq : 2 ^ 130 < q) (h0 : input 0 = 1) (hb : Bits input bits) (hz : Bits input z.zs)
-    (hcy : (input z.carry).val ≤ 1) (lb1 : 128 ≤ bits.length) (lb2 : bits.length ≤ 256)
-    (lz1 : 128 ≤ z.width) (lz2 : z.width ≤ 256) (hc1 : 1 ≤ c) (hc2 : c ≤ 2 ^ 256)
+    (hcy : Bits input z.carries) (hlb : bits.length ≤ 128 * z.nch) (hc1 : 1 ≤ c)
+    (hc2 : c ≤ 2 ^ (128 * z.nch))
     (h : ∀ g ∈ ltGadgets bits z c, g.Sem bit input) : bitsVal input bits < c := by
-  have hlo := h _ (List.mem_cons_self ..)
-  have hhi := h _ (List.mem_cons_of_mem _ (List.mem_cons_self ..))
-  simp only [Gadget.Sem, linSum_append, linSum_wbits, linSum, Nat.pow_zero, Nat.one_mul, h0] at hlo hhi
-  have hzl : z.zs.length = z.width := by simp [LtWit.zs]
-  -- integers
-  generalize hXl : bitsVal input (bits.take 128) = Xl at hlo
-  generalize hXh : bitsVal input (bits.drop 128) = Xh at hhi
-  generalize hZl : bitsVal input (z.zs.take 128) = Zl at hlo
-  generalize hZh : bitsVal input (z.zs.drop 128) = Zh at hhi
-  have bXl : Xl < 2 ^ 128 := by
-    have := bitsVal_lt (input := input) (l := bits.take 128) (hb.mono fun x hx => List.mem_of_mem_take hx)
-    rw [List.length_take, Nat.min_eq_left lb1] at this; omega
-  have bZl : Zl < 2 ^ 128 := by
-    have := bitsVal_lt (input := input) (l := z.zs.take 128) (hz.mono fun x hx => List.mem_of_mem_take hx)
-    rw [List.length_take, hzl, Nat.min_eq_left lz1] at this; omega
-  have bXh : Xh < 2 ^ 128 := by
-    have := bitsVal_lt (input := input) (l := bits.drop 128) (hb.mono fun x hx => List.mem_of_mem_drop hx)
-    rw [List.length_drop] at this
-    have : 2 ^ (bits.length - 128) ≤ 2 ^ 128 := Nat.pow_le_pow_right (by decide) (by omega)
-    omega
-  have bZh : Zh < 2 ^ 128 := by
-    have := bitsVal_lt (input := input) (l := z.zs.drop 128) (hz.mono fun x hx => List.mem_of_mem_drop hx)
-    rw [List.length_drop, hzl] at this
-    have : 2 ^ (z.width - 128) ≤ 2 ^ 128 := Nat.pow_le_pow_right (by decide) (by omega)
-    omega
-  generalize hcyv : (input z.carry).val = cy at hcy
-  have hcyF : input z.carry = Fin.ofNat q cy := by rw [← hcyv, ofNat_val']
-  rw [hcyF] at hlo hhi
-  -- the low half
-  have elo : Fin.ofNat q (Xl + Zl) = Fin.ofNat q ((c - 1) % 2 ^ 128 + 2 ^ 128 * cy) := by
-    rw [ofNat_add', ofNat_add', ofNat_mul']; grind
-  have ehi : Fin.ofNat q (Xh + Zh + cy) = Fin.ofNat q ((c - 1) / 2 ^ 128) := by
-    rw [ofNat_add', ofNat_add']; grind
-  have hCh : (c - 1) / 2 ^ 128 < 2 ^ 128 := by
-    rw [Nat.div_lt_iff_lt_mul (by decide)]
-    have : (2 : Nat) ^ 128 * 2 ^ 128 = 2 ^ 256 := by rw [← Nat.pow_add]
-    omega
-  have hCl : (c - 1) % 2 ^ 128 < 2 ^ 128 := Nat.mod_lt _ (by decide)
-  have i1 := ofNat_inj (q := q) (by omega) (by omega) elo
-  have i2 := ofNat_inj (q := q) (by omega) (by omega) ehi
-  have hX := bitsVal_split (input := input) lb1
-  rw [hXl, hXh] at hX
-  have hdiv := Nat.div_add_mod (c - 1) (2 ^ 128)
-  -- bits + z = c - 1
-  have hsum : bitsVal input bits + (Zl + 2 ^ 128 * Zh) = c - 1 := by omega
+  let cy : Nat → Nat := fun j => if j + 1 < z.nch then (input (z.carryAt j)).val else 0
+  have cy_le : ∀ j, cy j ≤ 1 := by
+    intro j
+    simp only [cy]
+    split
+    · exact hcy _ (List.mem_map.2 ⟨j, List.mem_range.2 (by omega), rfl⟩)
+    · omega
+  have hj : ∀ j, j < z.nch → bitsVal input (chunk bits j) + bitsVal input (chunk z.zs j) +
+      (if j = 0 then 0 else cy (j - 1)) = (c - 1) / 2 ^ (128 * j) % 2 ^ 128 + 2 ^ 128 * cy j := by
+    intro j hjn
+    have g := h _ (List.mem_map.2 ⟨j, List.mem_range.2 hjn, rfl⟩)
+    simp only [ltChunk, Gadget.Sem, linSum_append, linSum_wbits, Nat.pow_zero, Nat.one_mul,
+      linSum, linSum_cin, linSum_cout, h0] at g
+    have ecin : (if j = 0 then 0 else (input (z.carryAt (j - 1))).val) = (if j = 0 then 0 else cy (j - 1)) := by
+      split
+      · rfl
+      · simp only [cy, show j - 1 + 1 < z.nch by omega, ite_true]
+    have ecout : (if j + 1 = z.nch then 0 else (input (z.carryAt j)).val) = cy j := by
+      simp only [cy]
+      split <;> split <;> first | rfl | omega
+    rw [ecin, ecout] at g
+    have bX := chunk_lt hb j
+    have bZ := chunk_lt hz j
+    have bin : (if j = 0 then 0 else cy (j - 1)) ≤ 1 := by split; omega; exact cy_le _
+    have bC : (c - 1) / 2 ^ (128 * j) % 2 ^ 128 < 2 ^ 128 := Nat.mod_lt _ (by decide)
+    have bout := cy_le j
+    apply ofNat_inj (q := q) (by omega) (by omega)
+    rw [ofNat_add', ofNat_add', ofNat_add', ofNat_mul' (2 ^ 128)]
+    rw [ofNat_mul'] at g
+    grind
+  have hlast : cy (z.nch - 1) = 0 := by simp only [cy]; split <;> first | rfl | omega
+  have := lt_chain cy hlb hc2 hlast hj z.nch 0 (by omega)
+  simp only [Nat.mul_zero, List.drop_zero, Nat.pow_zero, Nat.div_one, ite_true] at this
   omega
 
 end Dsig.Sidecar

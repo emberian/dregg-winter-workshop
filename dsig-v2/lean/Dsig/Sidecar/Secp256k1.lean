@@ -104,7 +104,7 @@ def lws : List LtWit := [ltQx, ltQy, ltY, ltR, ltS]
 
 /-- Every committed bit. -/
 def bitSlots : List Nat :=
-  qxSlots ++ qySlots ++ eSlots ++ [vSlot] ++ rSlots ++ sSlots ++ yExtra ++ lws.flatMap fun z => z.zs ++ [z.carry]
+  qxSlots ++ qySlots ++ eSlots ++ [vSlot] ++ rSlots ++ sSlots ++ yExtra ++ lws.flatMap fun z => z.zs ++ z.carries
 
 /-- `(x, y)` on the curve: register 7 is `(y² - x³) - 7`. -/
 def onCurveProg : List FOp := [.mul 1 1, .mul 0 0, .mul 3 0, .const 7, .sub 2 4, .sub 6 5]
@@ -348,16 +348,14 @@ theorem sound_of_idem (hidem : ∀ b : K, b * b = b → b = 0 ∨ b = 1) (h : ci
     hbF _ (by rcases bit_mem s k hk with m | m | m <;> simp [bitSlots, m])
   have hselb : ∀ ops, SelBool bit input ops := selBool_of hsel
   have hsub : ∀ l : List Nat, (∀ x ∈ l, x ∈ bitSlots) → Bits input l := fun l hl => hbits.mono hl
-  have hz : ∀ z ∈ lws, Bits input z.zs ∧ (input z.carry).val ≤ 1 := by
+  have hz : ∀ z ∈ lws, Bits input z.zs ∧ Bits input z.carries := by
     intro z hz
-    refine ⟨hbits.mono fun x hx => ?_, hbits _ ?_⟩
-    · simp only [bitSlots, List.mem_append, List.mem_flatMap, List.mem_singleton]
+    refine ⟨hbits.mono fun x hx => ?_, hbits.mono fun x hx => ?_⟩
+    · simp only [bitSlots, List.mem_append, List.mem_flatMap]
       exact Or.inr ⟨z, hz, Or.inl hx⟩
-    · simp only [bitSlots, List.mem_append, List.mem_flatMap, List.mem_singleton]
-      exact Or.inr ⟨z, hz, Or.inr rfl⟩
+    · simp only [bitSlots, List.mem_append, List.mem_flatMap]
+      exact Or.inr ⟨z, hz, Or.inr hx⟩
   have hq : 2 ^ 130 < p := by decide
-  have hpn : p ≤ 2 ^ 256 := by decide
-  have hnn : n ≤ 2 ^ 256 := by decide
   have hltm : ∀ g, g ∈ lts → g.Sem bit input := fun g hg => mem g (mem_lts hg)
   -- the integers below `p` and `n`
   have bQx : Bits input qxSlots := hsub _ fun x hx => by simp [bitSlots, hx]
@@ -376,19 +374,19 @@ theorem sound_of_idem (hidem : ∀ b : K, b * b = b → b = 0 ∨ b = 1) (h : ci
   have zR := hz ltR (by simp [lws])
   have zS := hz ltS (by simp [lws])
   have lQx := lt_sound (bits := qxSlots) (z := ltQx) (c := p) hq h0 bQx zQx.1 zQx.2
-    (by simp [qxSlots, slots]) (by simp [qxSlots, slots]) (by decide) (by decide) (by decide) hpn
+    (by simp [qxSlots, slots, LtWit.nch, ltQx]) (by decide) (by decide)
     (fun g hg => hltm g (by unfold lts; simp only [List.mem_append, hg, true_or, or_true]))
   have lQy := lt_sound (bits := qySlots) (z := ltQy) (c := p) hq h0 bQy zQy.1 zQy.2
-    (by simp [qySlots, slots]) (by simp [qySlots, slots]) (by decide) (by decide) (by decide) hpn
+    (by simp [qySlots, slots, LtWit.nch, ltQy]) (by decide) (by decide)
     (fun g hg => hltm g (by unfold lts; simp only [List.mem_append, hg, true_or, or_true]))
   have lY := lt_sound (bits := yBits) (z := ltY) (c := p) hq h0 bY zY.1 zY.2
-    (by simp [yBits, yExtra, slots]) (by simp [yBits, yExtra, slots]) (by decide) (by decide) (by decide) hpn
+    (by simp [yBits, yExtra, slots, LtWit.nch, ltY]) (by decide) (by decide)
     (fun g hg => hltm g (by unfold lts; simp only [List.mem_append, hg, true_or, or_true]))
   have lR := lt_sound (bits := rSlots) (z := ltR) (c := n) hq h0 bR zR.1 zR.2
-    (by simp [rSlots, slots]) (by simp [rSlots, slots]) (by decide) (by decide) (by decide) hnn
+    (by simp [rSlots, slots, LtWit.nch, ltR]) (by decide) (by decide)
     (fun g hg => hltm g (by unfold lts; simp only [List.mem_append, hg, true_or, or_true]))
   have lS := lt_sound (bits := sSlots) (z := ltS) (c := n) hq h0 bS zS.1 zS.2
-    (by simp [sSlots, slots]) (by simp [sSlots, slots]) (by decide) (by decide) (by decide) hnn
+    (by simp [sSlots, slots, LtWit.nch, ltS]) (by decide) (by decide)
     (fun g hg => hltm g (by unfold lts; simp only [List.mem_append, hg, true_or, or_true]))
   -- the packed field elements
   have hpk : ∀ g, g ∈ packs → g.Sem bit input := fun g hg => mem g (mem_packs hg)
