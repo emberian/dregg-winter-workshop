@@ -68,7 +68,8 @@ def vlineRed {X : Type} (T : Nat) (act : X → Nat → Bool) (ok : X → Bool) (
 
 /-- **The batched line.** If some active pair is not the affine function's values at `0` and
 `1`, at most one value of `λ` makes every active value right. Hypothesis `haff`: each `f x t` is
-affine, true of a multilinear extension in its last coordinate. -/
+affine, true of a multilinear extension in its last coordinate (`Trees.childLine_affine` for the
+tree layers). -/
 theorem vlineRed_sound {X : Type} (T : Nat) (act : X → Nat → Bool) (ok : X → Bool)
     (f : X → Nat → R → R)
     (haff : ∀ x t r, f x t r = add (f x t zero) (mul r (sub (f x t one) (f x t zero)))) :
