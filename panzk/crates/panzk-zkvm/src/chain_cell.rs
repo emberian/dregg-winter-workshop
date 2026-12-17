@@ -24,6 +24,9 @@
 
 use std::collections::HashMap;
 
+use dark_pouw::chain::{BlockTemplate, DpwtTicketStatement};
+use dsig_field::keccak::{digest50_to_words, words_to_digest50};
+
 use crate::word_ivc::WordIvcError;
 use crate::word_ivc::cycle::{StepProgram, class_step};
 
@@ -203,20 +206,130 @@ impl ChainLayout {
         self.slots.get(name).copied().ok_or_else(|| ChainCellError::NoSlot(name.to_string()))
     }
 
-    fn max_slot(&self) -> Option<usize> {
-        self.slots.values().copied().max()
+    /// The slots of the `n` words named `{prefix}0 .. {prefix}{n-1}`, or `prefix` when `n = 1`.
+    pub fn many(&self, prefix: &str, n: usize) -> Result<Vec<usize>, ChainCellError> {
+        if n == 1 {
+            return Ok(vec![self.slot(prefix)?]);
+        }
+        (0..n).map(|i| self.slot(&format!("{prefix}{i}"))).collect()
     }
 }
 
-/// One evaluated call: what the program published and the state it left.
+/// The chain's rules a cell is opened with (`ChainBlock.Params` without the ledger's own):
+/// ASERT spacing and halflife in milliseconds and the target bounds, the idle weight
+/// `γ = gamma_num / gamma_den`, and the burn governor's trailing window, reference floor and
+/// safety share in basis points. The ranges `open` accepts are the class's (`why.badParams`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChainRules {
+    pub target_spacing_ms: u64,
+    pub halflife_ms: u64,
+    pub min_target: u64,
+    pub max_target: u64,
+    pub gamma_num: u64,
+    pub gamma_den: u64,
+    pub ema_window: u64,
+    pub min_burn_ref: u64,
+    pub safety_bps: u64,
+}
+
+impl ChainRules {
+    /// ASERT at `target_spacing_ms` and `halflife_ms` within `[min_target, max_target]`, with an
+    /// idle ticket worth half a useful one and a governor of a 16-block window, a reference floor
+    /// of one fee unit and a safety share of one half.
+    pub const fn new(target_spacing_ms: u64, halflife_ms: u64, min_target: u64, max_target: u64) -> Self {
+        Self {
+            target_spacing_ms,
+            halflife_ms,
+            min_target,
+            max_target,
+            gamma_num: 1,
+            gamma_den: 2,
+            ema_window: 16,
+            min_burn_ref: 1,
+            safety_bps: 5_000,
+        }
+    }
+
+    pub const fn with_idle_gamma(mut self, num: u64, den: u64) -> Self {
+        self.gamma_num = num;
+        self.gamma_den = den;
+        self
+    }
+
+    pub const fn with_burn_governor(mut self, ema_window: u64, min_burn_ref: u64, safety_bps: u64) -> Self {
+        self.ema_window = ema_window;
+        self.min_burn_ref = min_burn_ref;
+        self.safety_bps = safety_bps;
+        self
+    }
+}
+
+/// Everything `open` writes: the chain, its rules, its eras, and the genesis values (the
+/// ledger's digest and cumulative work, the parent hash of block `0`, the genesis time and the
+/// initial target).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChainGenesis {
+    pub chain_id: [u8; 32],
+    pub rules: ChainRules,
+    pub genesis_era: u64,
+    pub era_length: u64,
+    pub ledger: [u8; 50],
+    pub cum_work: u128,
+    pub tip: [u8; 32],
+    pub time_ms: u64,
+    pub initial_target: u64,
+}
+
+/// What a block's ledger leaf states (`ChainProg` operands `ledgerPre .. postNftRoot`): the
+/// ledger digests before and after the block, the era and the decoded weight-registry root of
+/// the ledger before, the fee the body burns, the turns root and the post nullifier root. The
+/// body's work is the governed work, which the host writes from the class's recipe
+/// ([`ChainClass::block_call`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LedgerClaim {
+    pub pre: [u8; 50],
+    pub post: [u8; 50],
+    pub pre_era: u64,
+    pub registry: [u8; 32],
+    pub fee: u64,
+    pub turns_root: [u8; 50],
+    pub post_nft_root: [u8; 50],
+}
+
+/// One evaluated call: the completed call words, what the program published, the state it left
+/// and its refusal code (`0` when accepted).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Applied {
-    /// The given words with every hint and port output written: the call a cell turn records.
-    pub given: Vec<u64>,
+    pub args: Vec<u64>,
     pub public: Vec<u64>,
     pub after: Vec<u64>,
-    /// Every word of the program's trace.
-    pub trace: Vec<u64>,
+    pub why: u64,
+}
+
+impl Applied {
+    /// The call's operands, as [`crate::cell::Cell::turn`] takes them: the words after the tag
+    /// and the seven context words, up to the header.
+    pub fn operands(&self, class: &ChainClass) -> Vec<u64> {
+        self.args[8..class.nargs].to_vec()
+    }
+}
+
+fn words32(bytes: &[u8; 32]) -> [u64; 4] {
+    core::array::from_fn(|k| u64::from_le_bytes(bytes[8 * k..8 * k + 8].try_into().expect("8 bytes")))
+}
+
+fn bytes32(words: &[u64]) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    for (k, w) in words.iter().take(4).enumerate() {
+        out[8 * k..8 * k + 8].copy_from_slice(&w.to_le_bytes());
+    }
+    out
+}
+
+fn bytes50(words: &[u64]) -> [u8; 50] {
+    let mut w = [0u64; 7];
+    w.copy_from_slice(&words[..7]);
+    words_to_digest50(&w)
 }
 
 /// The chain's class: its step program, its layout and its hint recipe.
@@ -224,18 +337,26 @@ pub struct ChainClass {
     step: StepProgram,
     layout: ChainLayout,
     hints: Vec<Hint>,
+    /// Call words: the tag, seven context words and the operands.
+    nargs: usize,
+    /// State words.
+    k: usize,
 }
 
 impl ChainClass {
     /// Register the emitted step `wprog` under its `ports`, with its layout and hint recipe.
     pub fn new(wprog: &[u8], ports: &[u8], hints: Vec<Hint>, layout: ChainLayout) -> Result<Self, ChainCellError> {
         let step = class_step(wprog, ports).map_err(ChainCellError::Program)?;
-        let given = step.given_words();
-        let past = |slot: Option<usize>| slot.is_some_and(|s| s >= given);
-        if past(layout.max_slot()) || hints.iter().any(|h| past(h.max_slot())) {
-            return Err(ChainCellError::Artifact("a slot past the given words".into()));
+        let k = step.program().state_words();
+        let nargs = layout.slot("nargs")?;
+        if layout.slot("k")? != k || step.given_words() < k + nargs {
+            return Err(ChainCellError::Artifact("chain_step.layout disagrees with the program's words".into()));
         }
-        Ok(Self { step, layout, hints })
+        let env = nargs + k;
+        if hints.iter().any(|h| h.max_slot().is_some_and(|s| s >= env) || h.slots.iter().any(|&s| s >= nargs)) {
+            return Err(ChainCellError::Artifact("a hint reads past the state or writes past the call".into()));
+        }
+        Ok(Self { step, layout, hints, nargs, k })
     }
 
     pub fn layout(&self) -> &ChainLayout {
@@ -243,37 +364,274 @@ impl ChainClass {
     }
 
     pub fn state_words(&self) -> usize {
-        self.step.program().state_words()
+        self.k
     }
 
-    /// Words of one call.
+    /// Words of one call: the tag, the context, the operands and the header.
     pub fn args(&self) -> usize {
-        self.step.given_words() - self.state_words()
+        self.step.given_words() - self.k
     }
 
-    /// The given words of a call `args` on `state`, with the quotient hints written in recipe
-    /// order and then the hash ports' outputs.
+    /// The state of a cell no call has been made on: all zero (`Class::kit`).
+    pub fn vacant(&self) -> Vec<u64> {
+        vec![0; self.k]
+    }
+
+    /// A call of operation `tag` with every other word zero.
+    fn blank(&self, tag: &str) -> Result<Vec<u64>, ChainCellError> {
+        let mut args = vec![0; self.args()];
+        args[self.layout.slot("tag")?] = self.layout.slot(tag)? as u64;
+        Ok(args)
+    }
+
+    fn put(&self, args: &mut [u64], name: &str, words: &[u64]) -> Result<(), ChainCellError> {
+        for (slot, w) in self.layout.many(name, words.len())?.into_iter().zip(words) {
+            *args.get_mut(slot).ok_or(ChainCellError::Shape)? = *w;
+        }
+        Ok(())
+    }
+
+    fn get(&self, words: &[u64], name: &str, n: usize, base: usize) -> Result<Vec<u64>, ChainCellError> {
+        self.layout
+            .many(name, n)?
+            .into_iter()
+            .map(|slot| slot.checked_sub(base).and_then(|i| words.get(i).copied()).ok_or(ChainCellError::Shape))
+            .collect()
+    }
+
+    /// `n` call words named `name`.
+    fn arg(&self, args: &[u64], name: &str, n: usize) -> Result<Vec<u64>, ChainCellError> {
+        self.get(args, name, n, 0)
+    }
+
+    /// `n` state words named `state.{name}`.
+    fn cell(&self, state: &[u64], name: &str, n: usize) -> Result<Vec<u64>, ChainCellError> {
+        self.get(state, &format!("state.{name}"), n, self.nargs)
+    }
+
+    /// The call `args` on `state` with the quotient hints written in recipe order and then the
+    /// hash ports' outputs.
     pub fn complete(&self, state: &[u64], args: &[u64]) -> Result<Vec<u64>, ChainCellError> {
-        if state.len() != self.state_words() || args.len() != self.args() {
+        if state.len() != self.k || args.len() != self.args() {
             return Err(ChainCellError::Shape);
         }
-        let mut given: Vec<u64> = state.iter().chain(args).copied().collect();
+        // The recipe's slots are the program's: the call words, then the state words.
+        let mut env: Vec<u64> = args[..self.nargs].iter().chain(state).copied().collect();
         for hint in &self.hints {
-            hint.fill(&mut given);
+            hint.fill(&mut env);
         }
+        let mut given: Vec<u64> = state.iter().chain(&env[..self.nargs]).chain(&args[self.nargs..]).copied().collect();
         self.step.fill_hashes(&mut given).map_err(ChainCellError::Program)?;
-        Ok(given)
+        Ok(given.split_off(self.k))
     }
 
-    /// Evaluate one call `args` on `state`: the program's trace from the completed given words,
-    /// checked against its rows and ports.
+    /// Evaluate the call `args` on `state`: complete it, solve the program's trace with the
+    /// registration's witness compiler and check the trace against the program's rows and ports.
     pub fn apply(&self, state: &[u64], args: &[u64]) -> Result<Applied, ChainCellError> {
-        let given = self.complete(state, args)?;
+        let args = self.complete(state, args)?;
+        let given: Vec<u64> = state.iter().chain(&args).copied().collect();
         let p = self.step.program();
         let trace = self.step.witness(&given).map_err(ChainCellError::Program)?;
         if p.check(state, &trace).is_err() {
             return Err(ChainCellError::NoTurn);
         }
-        Ok(Applied { public: p.public_of(&trace), after: p.state_of(&trace), given, trace })
+        let public = p.public_of(&trace);
+        let why = *public.get(self.args()).ok_or(ChainCellError::Shape)?;
+        Ok(Applied { args, public, after: p.state_of(&trace), why })
+    }
+
+    /// The image of the tip port on block hash `hash` and ledger digest `ledger`: the spine tip
+    /// a chain whose last block is `hash` and whose ledger is `ledger` holds.
+    pub fn spine_tip(&self, hash: &[u8; 32], ledger: &[u8; 50]) -> Result<[u8; 50], ChainCellError> {
+        let mut args = self.blank("tag.block")?;
+        self.put(&mut args, "block.domTip", &[self.layout.slot("const.domTip")? as u64])?;
+        self.put(&mut args, "block.hash", &words32(hash))?;
+        self.put(&mut args, "block.ledgerPost", &digest50_to_words(ledger))?;
+        let args = self.complete(&self.vacant(), &args)?;
+        Ok(bytes50(&self.arg(&args, "block.spineTip", 7)?))
+    }
+
+    /// The `open` call of `genesis`. Its spine tip is the tip port's image on the genesis parent
+    /// and the genesis ledger.
+    pub fn open_call(&self, g: &ChainGenesis) -> Result<Vec<u64>, ChainCellError> {
+        let mut args = self.blank("tag.open")?;
+        let r = &g.rules;
+        let one = |args: &mut Vec<u64>, name: &str, v: u64| self.put(args, &format!("open.{name}"), &[v]);
+        self.put(&mut args, "open.chainId", &words32(&g.chain_id))?;
+        one(&mut args, "spacing", r.target_spacing_ms)?;
+        one(&mut args, "halflife", r.halflife_ms)?;
+        one(&mut args, "minTarget", r.min_target)?;
+        one(&mut args, "maxTarget", r.max_target)?;
+        one(&mut args, "gammaNum", r.gamma_num)?;
+        one(&mut args, "gammaDen", r.gamma_den)?;
+        one(&mut args, "emaWindow", r.ema_window)?;
+        one(&mut args, "minBurnRef", r.min_burn_ref)?;
+        one(&mut args, "safetyBps", r.safety_bps)?;
+        one(&mut args, "genesisEra", g.genesis_era)?;
+        one(&mut args, "eraLength", g.era_length)?;
+        self.put(&mut args, "open.ledger", &digest50_to_words(&g.ledger))?;
+        self.put(&mut args, "open.tip", &words32(&g.tip))?;
+        one(&mut args, "time", g.time_ms)?;
+        one(&mut args, "target", g.initial_target)?;
+        self.put(&mut args, "open.cumWork", &[g.cum_work as u64, (g.cum_work >> 64) as u64])?;
+        let tip = self.spine_tip(&g.tip, &g.ledger)?;
+        self.put(&mut args, "open.spineTip", &digest50_to_words(&tip))?;
+        Ok(args)
+    }
+
+    /// Open a vacant cell at `genesis`: the state after, or the refusal code.
+    pub fn open(&self, g: &ChainGenesis) -> Result<(Applied, ChainWords), ChainCellError> {
+        let applied = self.apply(&self.vacant(), &self.open_call(g)?)?;
+        let words = ChainWords(applied.after.clone());
+        Ok((applied, words))
+    }
+
+    /// The block call of a ticket and its ledger leaf, with the governed work written from the
+    /// class's recipe and every port's domain word.
+    pub fn block_call(
+        &self,
+        state: &ChainWords,
+        ticket: &DpwtTicketStatement,
+        ledger: &LedgerClaim,
+    ) -> Result<Vec<u64>, ChainCellError> {
+        let mut args = self.blank("tag.block")?;
+        let t = &ticket.template;
+        self.put(&mut args, "block.chainId", &words32(&ticket.chain_id))?;
+        self.put(&mut args, "block.prev", &words32(&t.prev_hash))?;
+        self.put(&mut args, "block.height", &[t.height])?;
+        self.put(&mut args, "block.target", &[t.target])?;
+        self.put(&mut args, "block.coinbase", &words32(&t.coinbase))?;
+        self.put(&mut args, "block.txRoot", &words32(&t.tx_root))?;
+        self.put(&mut args, "block.eta", &[ticket.eta])?;
+        self.put(&mut args, "block.time", &[ticket.timestamp_ms])?;
+        if let Some((job_id, payload)) = &ticket.job {
+            self.put(&mut args, "block.useful", &[1])?;
+            self.put(&mut args, "block.jobId", &[*job_id])?;
+            self.put(&mut args, "block.payload", &words32(payload))?;
+        }
+        self.put(&mut args, "block.hash", &words32(&ticket.block_hash))?;
+        self.put(&mut args, "block.registry", &words32(&ticket.registry))?;
+        self.put(&mut args, "block.era", &[ticket.era])?;
+        self.put_ledger(&mut args, ledger)?;
+        let work = self.block_work(state, &args)?;
+        self.put(&mut args, "block.work", &[work as u64, (work >> 64) as u64])?;
+        Ok(args)
+    }
+
+    fn put_ledger(&self, args: &mut [u64], ledger: &LedgerClaim) -> Result<(), ChainCellError> {
+        self.put(args, "block.ledgerPre", &digest50_to_words(&ledger.pre))?;
+        self.put(args, "block.ledgerPost", &digest50_to_words(&ledger.post))?;
+        self.put(args, "block.preEra", &[ledger.pre_era])?;
+        self.put(args, "block.regRoot", &words32(&ledger.registry))?;
+        self.put(args, "block.fee", &[ledger.fee])?;
+        self.put(args, "block.turnsRoot", &digest50_to_words(&ledger.turns_root))?;
+        self.put(args, "block.postNftRoot", &digest50_to_words(&ledger.post_nft_root))?;
+        for port in ["Content", "Sigma", "Bound", "Tip"] {
+            let dom = self.layout.slot(&format!("const.dom{port}"))? as u64;
+            self.put(args, &format!("block.dom{port}"), &[dom])?;
+        }
+        Ok(())
+    }
+
+    /// The governed work of the block call `args` on `state` (`ChainBlock.work`), as the class's
+    /// recipe writes it.
+    pub fn block_work(&self, state: &ChainWords, args: &[u64]) -> Result<u128, ChainCellError> {
+        let args = self.complete(&state.0, args)?;
+        let w = self.arg(&args, "block.work", 2)?;
+        Ok(u128::from(w[0]) | (u128::from(w[1]) << 64))
+    }
+
+    /// The template a ticket for the next block of `state` must be mined at: the chain's tip,
+    /// count and required target, `coinbase`, and the transaction root that binds the block's
+    /// content (turns root, post nullifier root, burned fee) directly for an idle ticket and
+    /// through the job's sigma for a useful one (`ChainBlock.boundTx`), as the class's ports
+    /// compute them.
+    pub fn template(
+        &self,
+        state: &ChainWords,
+        coinbase: &[u8; 32],
+        job: Option<(u64, [u8; 32])>,
+        turns_root: &[u8; 50],
+        post_nft_root: &[u8; 50],
+        fee: u64,
+    ) -> Result<BlockTemplate, ChainCellError> {
+        let prev = self.tip(state)?;
+        let (height, target) = (self.count(state)?, self.required(state)?);
+        let mut args = self.blank("tag.block")?;
+        self.put(&mut args, "block.prev", &words32(&prev))?;
+        self.put(&mut args, "block.height", &[height])?;
+        self.put(&mut args, "block.target", &[target])?;
+        self.put(&mut args, "block.coinbase", &words32(coinbase))?;
+        if let Some((job_id, payload)) = &job {
+            self.put(&mut args, "block.jobId", &[*job_id])?;
+            self.put(&mut args, "block.payload", &words32(payload))?;
+        }
+        let claim = LedgerClaim {
+            pre: [0; 50],
+            post: [0; 50],
+            pre_era: 0,
+            registry: [0; 32],
+            fee,
+            turns_root: *turns_root,
+            post_nft_root: *post_nft_root,
+        };
+        self.put_ledger(&mut args, &claim)?;
+        let args = self.complete(&state.0, &args)?;
+        let tx_root = bytes32(&self.arg(&args, if job.is_some() { "block.bound" } else { "block.content" }, 4)?);
+        Ok(BlockTemplate { prev_hash: prev, height, target, coinbase: *coinbase, tx_root })
+    }
+
+    pub fn tip(&self, s: &ChainWords) -> Result<[u8; 32], ChainCellError> {
+        Ok(bytes32(&self.cell(&s.0, "tip", 4)?))
+    }
+
+    /// Blocks applied: the next block's height.
+    pub fn count(&self, s: &ChainWords) -> Result<u64, ChainCellError> {
+        Ok(self.cell(&s.0, "count", 1)?[0])
+    }
+
+    pub fn tip_time(&self, s: &ChainWords) -> Result<u64, ChainCellError> {
+        Ok(self.cell(&s.0, "tipTime", 1)?[0])
+    }
+
+    /// The target the next block must carry.
+    pub fn required(&self, s: &ChainWords) -> Result<u64, ChainCellError> {
+        Ok(self.cell(&s.0, "required", 1)?[0])
+    }
+
+    /// The era of the next block.
+    pub fn era(&self, s: &ChainWords) -> Result<u64, ChainCellError> {
+        Ok(self.cell(&s.0, "era", 1)?[0])
+    }
+
+    pub fn spacing(&self, s: &ChainWords) -> Result<u64, ChainCellError> {
+        Ok(self.cell(&s.0, "spacing", 1)?[0])
+    }
+
+    pub fn cum_work(&self, s: &ChainWords) -> Result<u128, ChainCellError> {
+        let w = self.cell(&s.0, "cumWork", 2)?;
+        Ok(u128::from(w[0]) | (u128::from(w[1]) << 64))
+    }
+
+    pub fn ledger(&self, s: &ChainWords) -> Result<[u8; 50], ChainCellError> {
+        Ok(bytes50(&self.cell(&s.0, "ledger", 7)?))
+    }
+
+    /// The spine tip the fork choice compares.
+    pub fn spine_tip_of(&self, s: &ChainWords) -> Result<[u8; 50], ChainCellError> {
+        Ok(bytes50(&self.cell(&s.0, "spineTip", 7)?))
+    }
+
+    /// The name of refusal code `why`.
+    pub fn why_name(&self, why: u64) -> &str {
+        self.layout
+            .slots
+            .iter()
+            .find(|(name, code)| name.starts_with("why.") && **code as u64 == why)
+            .map_or("unknown", |(name, _)| &name[4..])
     }
 }
+
+/// The state words of a chain cell.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChainWords(pub Vec<u64>);
