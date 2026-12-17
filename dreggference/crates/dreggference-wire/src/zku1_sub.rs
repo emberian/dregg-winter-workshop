@@ -342,7 +342,13 @@ mod tests {
             std::fs::write(&jp, &json).unwrap();
             std::fs::write(&lp, &lean).unwrap();
         }
-        assert_eq!(std::fs::read_to_string(&jp).unwrap(), json, "zku1_sub.json is stale");
+        // `ZKU1_SUB_KAT_JSON=PATH` writes the Foundry file to PATH instead of comparing it
+        // (scripts/emit-all, which compares the file itself).
+        if let Some(out) = std::env::var_os("ZKU1_SUB_KAT_JSON") {
+            std::fs::write(out, &json).unwrap();
+        } else {
+            assert_eq!(std::fs::read_to_string(&jp).unwrap(), json, "zku1_sub.json is stale");
+        }
         assert_eq!(std::fs::read_to_string(&lp).unwrap(), lean, "Zku1SemVmVerifierKatData.lean is stale");
     }
 
