@@ -6,11 +6,12 @@ import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
 
 const path = process.argv[2];
-if (!path || (process.argv[3] && !["--finality", "--receipts"].includes(process.argv[3])))
-  throw Error("Usage: node scripts/pack-workbench.mjs OUTPUT.html [--finality|--receipts]");
+if (!path || (process.argv[3] && !["--finality", "--receipts", "--native"].includes(process.argv[3])))
+  throw Error("Usage: node scripts/pack-workbench.mjs OUTPUT.html [--finality|--receipts|--native]");
 const entry = process.argv[3] === "--finality"
   ? 'if (!location.hash) location.replace("#protocol/interchain/sol-eth-paid/finality/mainnet");'
-  : process.argv[3] === "--receipts" ? 'if (!location.hash) location.replace("#activity/receipts");' : "";
+  : process.argv[3] === "--receipts" ? 'if (!location.hash) location.replace("#activity/receipts");'
+  : process.argv[3] === "--native" ? 'if (!location.hash) location.replace("#buy/native");' : "";
 const file = resolve(path);
 process.chdir(fileURLToPath(new URL("../", import.meta.url)));
 const read = (name) => readFileSync(name, "utf8");
@@ -67,7 +68,7 @@ const { outputFiles } = await build({
   ],
 });
 const icon = "data:image/svg+xml;base64," + encode("public/dreggfi.svg");
-const styles = ["desk", "protocol", "compute", "flows/network", "activity", "notice"].map(name => read("src/" + name + ".css")).join("\n");
+const styles = ["desk", "protocol", "compute", "native-r1", "flows/network", "activity", "notice"].map(name => read("src/" + name + ".css")).join("\n");
 const appearance = read("index.html").match(/<label class="df-theme"[^>]*>[\s\S]*?<\/label>/)?.[0];
 if (!appearance?.includes('id="appearance"')) throw Error("Missing appearance selector");
 const content = `<!doctype html>

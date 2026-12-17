@@ -98,7 +98,7 @@ function view(local: boolean) {
       <p>Ternary Bonsai 2B · Everyday80 · R1 local pilot</p>
       ${local ? "<p><b>Keep this URL private.</b> It grants access to your order.</p>" : ""}
     </div>
-    <div class="cp-row"><a href="#buy">Solana buyer</a><a href="#buy/ethereum">Ethereum buyer</a></div>
+    <div class="cp-row"><a href="#buy">Solana buyer</a>${"DREGG_FILES" in window ? "" : '<a href="#buy/ethereum">Ethereum buyer</a>'}</div>
   </header>
   <div class="cp-grid">
     <section class="cp-panel" aria-label="Order and receipt">
@@ -149,7 +149,7 @@ function view(local: boolean) {
       <dl></dl>
       <p data-r1-basis></p>
       <div class="cp-links">
-        <a href="#lab/roles/projection">Try one projection</a>
+        ${"DREGG_FILES" in window ? "" : '<a href="#lab/roles/projection">Try one projection</a>'}
         <a href="#protocol/inference/full">Follow a purchase</a>
         <a href="#activity/receipts">Check a signed replay notice</a>
       </div>
