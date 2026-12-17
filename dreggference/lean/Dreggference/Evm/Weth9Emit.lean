@@ -2,6 +2,7 @@
 import Dreggference.Evm.Weth9Prove
 import Dreggference.Evm.Weth9Trie
 import Dreggference.Evm.TrieCall
+import Dreggference.Evm.Weth9Tx
 import Dreggference.Finality.Trie
 import PanZk.Pool.PoolSpendSlabEmit
 import Lean.Data.Json
@@ -29,9 +30,10 @@ It also writes `weth9_storage_deep.*`: the sender's write under six full branche
 mainnet depth, and `weth9_account_deep.*`: the token's account under seven full branches of the
 state trie (`Weth9Trie.acctDeep`), its storage root moving from the deep write's root before to
 its root after; `weth9_storage_deep.slcl` and `weth9_account_deep.slcl` are those two circuits with
-every Keccak permutation a coprocessor call (`TrieCall.emitCalls`), each with a `.keep` map from
-its witness words to the row circuit's. `weth9_transfer.slcl` and `weth9_storage_<a|b>.slcl` (with
-their `.keep` maps) are the transfer circuit and the two fixture writes in the same form
+every Keccak permutation a coprocessor call (`TrieCall.emitCalls`), each with a `.run` file: its
+inputs (the public and private input words above) and its definitions in order, from which a
+prover computes the witness. `weth9_transfer.slcl` and `weth9_storage_<a|b>.slcl` (with their
+`.run` files) are the transfer circuit and the two fixture writes in the same form
 (`Weth9.transferCalls`, `transfer_proved_calls`). And for each of the transfer's two storage writes in order (`Weth9Trie.updA`, then
 `updB`), `weth9_storage_<a|b>.wprg` (`TrieCircuit.updateCircuit`; words `0 ..< 16` public,
 then 64 private stub-digest words), `.pub` (the storage root before and after the write, the
@@ -39,6 +41,13 @@ balance before and after) and `.sec` (the stub digests). The words are computed 
 holding the token's whole storage, built with `Node.store` from the pre-state balances; the
 emitter checks that trie's root is the fixture's pre-state storage root and that the root after
 both writes is its post-state storage root.
+
+Last, the whole transfer as one circuit (`Weth9Tx.fixTx`, statement `Weth9Tx.fixTx_root`):
+`weth9_tx.slcl` and `.run`, with `.pub` (state root before and after, then the four call words)
+and `.sec` (the execution's other 36 words, the storage roots before, between and after the two
+writes, and the stub digests of write A, write B and the account), the account under two full
+branches over deterministic stub digests (the fixture has no account proof). The same circuit at
+mainnet depth (`Weth9Tx.deepTx`) is only measured.
 -/
 
 namespace Dreggference.Evm.Weth9Emit
@@ -152,7 +161,7 @@ def run (fixture outDir : String) : ExceptT String IO Unit := do
     (List.range 8).foldl (fun b i => b.push (UInt8.ofNat (x.toNat / 256 ^ i))) b) ByteArray.empty
   IO.FS.writeBinFile s!"{outDir}/weth9_transfer.pub" pubBytes
   IO.println s!"public words {words.length * 4}, circuit words {transferCircuit.numWords}, rows {transferCircuit.andRows.length}"
-  TrieCall.emitCalls outDir "weth9_transfer" transferCircuit
+  TrieCall.emitCalls outDir "weth9_transfer" transferCircuit P.size
   IO.println s!"pre-state root {preRoot} opens {preVals}; post-state root {postRoot} opens the writes {writes}"
   -- The storage writes as update circuits, from the trie holding the whole storage.
   let some t0 := preVals.foldlM (fun t (k, v) => t.store (StateTrie.slotKey k) v) StateTrie.Node.empty
@@ -181,7 +190,7 @@ def run (fixture outDir : String) : ExceptT String IO Unit := do
     IO.FS.writeBinFile s!"{outDir}/weth9_storage_{name}.pub" (bytesOf pw)
     IO.FS.writeBinFile s!"{outDir}/weth9_storage_{name}.sec" (bytesOf sw)
     IO.println s!"storage write {name}: slot {k} {v} -> {v'}; circuit words {c.numWords}, rows {c.andRows.length}"
-    TrieCall.emitCalls outDir s!"weth9_storage_{name}" c
+    TrieCall.emitCalls outDir s!"weth9_storage_{name}" c (16 + sw.length)
     t := t'
   unless StateTrie.rootOf t = Trie.word postRoot do
     throw "the root after both writes is not the fixture's post-state storage root"
@@ -206,8 +215,37 @@ def run (fixture outDir : String) : ExceptT String IO Unit := do
   IO.println s!"account update at depth 7: circuit words {ca.numWords}, rows {ca.andRows.length}"
   -- The two deep circuits with every Keccak permutation a coprocessor call (`TrieCall`), and
   -- for each word of their witnesses the word of the row circuit's witness it is.
-  TrieCall.emitCalls outDir "weth9_storage_deep" cd
-  TrieCall.emitCalls outDir "weth9_account_deep" ca
+  TrieCall.emitCalls outDir "weth9_storage_deep" cd (16 + ds.length)
+  TrieCall.emitCalls outDir "weth9_account_deep" ca (16 + as.length)
+  -- The whole transfer as one circuit (`Weth9Tx.fixTx`): public words are the state roots
+  -- before and after and the four call words; the private inputs follow in `txBody`'s order.
+  let vA' ← match writes.find? (·.1 = StateTrie.slotA) with
+    | some (_, v) => pure v
+    | none => throw "the path does not write the sender's slot"
+  let vB' ← match writes.find? (·.1 = StateTrie.slotB) with
+    | some (_, v) => pure v
+    | none => throw "the path does not write the recipient's slot"
+  let some t1 := t0.store (StateTrie.slotKey StateTrie.slotA) vA' | throw "write A does not apply"
+  let some t2 := t1.store (StateTrie.slotKey StateTrie.slotB) vB' | throw "write B does not apply"
+  unless StateTrie.rootOf t2 = Trie.word postRoot do throw "the transaction's storage root after is not the fixture's"
+  let execLimbs := words.flatMap limbs
+  let (tp, ts) := Weth9Trie.acctWitness Weth9Tx.acctShallow (StateTrie.rootOf t0) (StateTrie.rootOf t2)
+  let txPub := tp.take 8 ++ execLimbs.take 16
+  let txSec := execLimbs.drop 16 ++ Weth9Trie.leWords (StateTrie.rootOf t0) ++
+    Weth9Trie.leWords (StateTrie.rootOf t1) ++ Weth9Trie.leWords (StateTrie.rootOf t2) ++
+    Weth9Trie.stubWords t0 Weth9Trie.updA.levels ++ Weth9Trie.stubWords t1 Weth9Trie.updB.levels ++ ts
+  let ct := Weth9Tx.fixTx
+  IO.FS.writeBinFile s!"{outDir}/weth9_tx.pub" (bytesOf txPub)
+  IO.FS.writeBinFile s!"{outDir}/weth9_tx.sec" (bytesOf txSec)
+  IO.println s!"transfer as one circuit: circuit words {ct.numWords}, rows {ct.andRows.length}, private inputs {txSec.length}"
+  TrieCall.emitCalls outDir "weth9_tx" ct (24 + txSec.length)
+  -- The same at mainnet depth: its size only (no witness is emitted).
+  let cdt := Weth9Tx.deepTx
+  match PanZk.Keccak.KeccakCall.liftKeccak cdt with
+  | none => throw "the Keccak lift refused the mainnet-depth transaction"
+  | some c' =>
+    let a := c'.cost
+    IO.println s!"transfer as one circuit at mainnet depth: words {cdt.numWords} -> {a.words}, rows {cdt.andRows.length} -> {a.andRows}, calls {repr a.calls}, {(Dsig.Compiler.SlabCall.encode c').size} bytes"
 
 end Dreggference.Evm.Weth9Emit
 

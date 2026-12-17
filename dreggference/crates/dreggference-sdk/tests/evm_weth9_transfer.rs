@@ -21,6 +21,14 @@
 //! storage trie in Ethereum's shape whose root is public digest 0, either Keccak-256 has a
 //! collision, or the trie holds public value 2 at the slot's key and public digest 1 is the
 //! storage root after writing public value 3 there.
+//!
+//! `weth9_transfer_as_one_statement` proves the transfer as one circuit
+//! (`Dreggference.Evm.Weth9Tx.fixTx`: execution, both storage writes and the token's account
+//! update over one witness), whose public words are the state root before and after and the call
+//! words; `Weth9Tx.fixTx_root` states what its accepted proof means. It and
+//! `weth9_transfer_state_access_with_keccak_calls` load the `SLCL` form, in which each Keccak
+//! permutation is a call of the Keccak coprocessor, and compute the witness by running the
+//! emitted definitions (`.run`).
 
 use std::time::Instant;
 
@@ -294,32 +302,22 @@ fn weth9_transfer_state_access_at_mainnet_depth() {
     );
 }
 
-/// One deep circuit proved from its `SLCL` form (`Dreggference.Evm.TrieCall`: the same circuit
-/// with every Keccak-f slot a call of the Keccak coprocessor on its 25 input and 25 output words,
-/// the 575 words between them no longer in the witness). The witness is the row circuit's,
-/// restricted by the emitted `.keep` map; the public words are the row circuit's.
-fn prove_update_calls(name: &str, wprg: &[u8], slcl: &[u8], keep: &[u8], words: &[u64], sec: &[u64]) -> (usize, f64, f64) {
+/// One circuit proved from its `SLCL` form (`Dreggference.Evm.TrieCall.emitCalls`: the row
+/// circuit with every Keccak-f slot a call of the Keccak coprocessor on its 25 input and 25 output
+/// words, the 575 words between them no longer in the witness). The witness is computed by running
+/// the emitted definitions (`.run`, Lean `Dsig.Compiler.SlabRun`) from the input words: the `npub`
+/// public words, then the private inputs `sec`. Returns proof bytes and prove and verify times.
+fn prove_calls(name: &str, slcl: &[u8], run: &[u8], words: &[u64], sec: &[u64], npub: usize) -> (usize, f64, f64) {
     use dsig_field::rng::XofRng;
     use dsig_slab::slab_circuit::{prove_slab_circuit, verify_slab_circuit, LoadedSlabCircuit};
 
-    let spec = WordBundleSpec {
-        name: format!("weth9_{name}"),
-        pub_input_words: (0..16).collect(),
-        sec_input_words: (16..16 + sec.len()).collect(),
-        pub_output_words: vec![],
-        muls: vec![],
-    };
-    let rows = WordBundle::from_wprg_bytes(spec, wprg).expect("Lean-emitted WPRG loads");
-    let (full, _) = rows.evaluate(words, sec).expect("the write satisfies the row circuit");
-
     let circuit = LoadedSlabCircuit::from_slcl_bytes(slcl).expect("Lean-emitted SLCL loads");
-    let keep: Vec<usize> =
-        keep.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().expect("4 bytes")) as usize).collect();
-    assert_eq!(keep.len(), circuit.num_words());
-    let witness: Vec<u64> = keep.iter().map(|&i| full.words[i]).collect();
-    let pub_io = &words[..16];
-    assert_eq!(circuit.pub_io_len(), 16);
-    circuit.check_witness(pub_io, &witness).expect("the restricted witness satisfies the circuit with calls");
+    let pub_io = &words[..npub];
+    assert_eq!(circuit.pub_io_len(), npub);
+    let t = Instant::now();
+    let witness = circuit.run(run, &[pub_io, sec].concat()).expect("the definitions run");
+    let witness_time = t.elapsed();
+    circuit.check_witness(pub_io, &witness).expect("the computed witness satisfies the circuit with calls");
 
     let t = Instant::now();
     let proof = prove_slab_circuit(&circuit, pub_io, &witness, b"weth9", BinZkProfile::Everyday80, &mut XofRng::from_seed([0x59; 32]))
@@ -329,7 +327,8 @@ fn prove_update_calls(name: &str, wprg: &[u8], slcl: &[u8], keep: &[u8], words: 
     verify_slab_circuit(&circuit, pub_io, b"weth9", BinZkProfile::Everyday80, &proof).expect("verify");
     let verify_time = t.elapsed();
 
-    // Another post-state root is refused by the verifier for this proof and by the circuit.
+    // Another root after (public words 4-7) is refused by the verifier for this proof and by
+    // the circuit for this witness.
     let mut other = pub_io.to_vec();
     other[4] ^= 1;
     assert!(verify_slab_circuit(&circuit, &other, b"weth9", BinZkProfile::Everyday80, &proof).is_err());
@@ -342,14 +341,12 @@ fn prove_update_calls(name: &str, wprg: &[u8], slcl: &[u8], keep: &[u8], words: 
     let bytes = proof.byte_len();
     let rss = dreggference_node::dsketch::peak_rss_bytes();
     eprintln!(
-        "EVM_WETH9_STATE_ACCESS_CALLS {name} | rows form {} words {} rows {} B | calls form {} words {} rows {} Keccak calls {} B | proof {} B | prove {:.1} ms | verify {:.1} ms | peak RSS {:.0} MiB",
-        rows.system.word_count,
-        rows.system.num_rows(),
-        wprg.len(),
+        "EVM_WETH9_CALLS {name} | {} words {} rows {} Keccak calls, SLCL {} B | witness {:.1} ms | proof {} B | prove {:.1} ms | verify {:.1} ms | peak RSS {:.0} MiB",
         circuit.num_words(),
         circuit.word_system().num_rows(),
         circuit.call_instances(),
         slcl.len(),
+        witness_time.as_secs_f64() * 1e3,
         bytes,
         prove_time.as_secs_f64() * 1e3,
         verify_time.as_secs_f64() * 1e3,
@@ -365,22 +362,54 @@ fn prove_update_calls(name: &str, wprg: &[u8], slcl: &[u8], keep: &[u8], words: 
 fn weth9_transfer_state_access_with_keccak_calls() {
     let words = le_words(include_bytes!("../artifacts/evm/weth9_storage_deep.pub"));
     let sec = le_words(include_bytes!("../artifacts/evm/weth9_storage_deep.sec"));
-    prove_update_calls(
+    prove_calls(
         "storage_deep",
-        include_bytes!("../artifacts/evm/weth9_storage_deep.wprg"),
         include_bytes!("../artifacts/evm/weth9_storage_deep.slcl"),
-        include_bytes!("../artifacts/evm/weth9_storage_deep.keep"),
+        include_bytes!("../artifacts/evm/weth9_storage_deep.run"),
         &words,
         &sec,
+        16,
     );
     let acct = le_words(include_bytes!("../artifacts/evm/weth9_account_deep.pub"));
     let acct_sec = le_words(include_bytes!("../artifacts/evm/weth9_account_deep.sec"));
-    prove_update_calls(
+    prove_calls(
         "account_deep",
-        include_bytes!("../artifacts/evm/weth9_account_deep.wprg"),
         include_bytes!("../artifacts/evm/weth9_account_deep.slcl"),
-        include_bytes!("../artifacts/evm/weth9_account_deep.keep"),
+        include_bytes!("../artifacts/evm/weth9_account_deep.run"),
         &acct,
         &acct_sec,
+        16,
+    );
+}
+
+/// The recorded transfer as one statement (`Dreggference.Evm.Weth9Tx.fixTx`, `fixTx_root`): one
+/// circuit holding the execution path, both storage writes on the recorded storage trie and the
+/// token's account update, whose public words are the state root before and after and the four
+/// call words. The test checks the call words against the recorded transaction, that the
+/// storage roots the witness chains through start at the fixture's pre-state storage root and end
+/// at its post-state storage root, and proves and verifies the circuit with its Keccak
+/// permutations as calls.
+#[test]
+fn weth9_transfer_as_one_statement() {
+    let words = le_words(include_bytes!("../artifacts/evm/weth9_tx.pub"));
+    let sec = le_words(include_bytes!("../artifacts/evm/weth9_tx.sec"));
+    assert_eq!(words.len(), 24);
+    let fx: serde_json::Value = serde_json::from_str(FIXTURE).expect("fixture json");
+    // Public words 8-23 are the call value, caller, amount and recipient words.
+    let exec = pub_words();
+    assert_eq!(words[8..24], exec[0..16]);
+    assert_eq!(word_be(&words, 2), hex32(fx["tx"]["value"].as_str().unwrap()));
+    assert_eq!(word_be(&words, 3), hex32(fx["tx"]["from"].as_str().unwrap()));
+    // Private inputs: the execution's other 36 words, then the storage roots S0, S1, S2.
+    assert_eq!(sec[0..36], exec[16..52]);
+    assert_eq!(digest_bytes(&sec, 9), hex32(fx["pre"]["storageHash"].as_str().unwrap()));
+    assert_eq!(digest_bytes(&sec, 11), hex32(fx["post"]["storageHash"].as_str().unwrap()));
+    prove_calls(
+        "transfer_as_one_statement",
+        include_bytes!("../artifacts/evm/weth9_tx.slcl"),
+        include_bytes!("../artifacts/evm/weth9_tx.run"),
+        &words,
+        &sec,
+        24,
     );
 }
