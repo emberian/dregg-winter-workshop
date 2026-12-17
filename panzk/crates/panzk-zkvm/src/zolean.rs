@@ -4075,6 +4075,11 @@ pub fn execute_hol_semvm_with_bus(
     Ok((exec, image.goal))
 }
 
+/// The most rows `zkhol_semvm` reads from any one of a DAG's tables (arena, memo, steps, and the
+/// sorted environment entries with their two sentinels): `zhRootSrc` and the regions it calls
+/// take each length from a 16-bit field of the bundle's `countsWord`.
+pub const HOL_TABLE_ROWS_MAX: usize = 0xFFFF;
+
 /// Immutable input to the HOL book, before any execution. An environment
 /// observation is relative to this image and is not a proof of the theorem.
 pub struct HolInputImage {
@@ -4170,6 +4175,20 @@ pub fn hol_input_image(
         all_env_rows.push((k, v as u64));
     }
     all_env_rows.push((u64::MAX, 0));
+
+    // The book reads the four table lengths from 16-bit fields of one word (`countsWord`).
+    for (table, len) in [
+        ("arena", dag.w.ar.len()),
+        ("memo", dag.w.memo.len()),
+        ("step", dag.steps.len()),
+        ("environment", all_env_rows.len()),
+    ] {
+        if len > HOL_TABLE_ROWS_MAX {
+            return Err(ZoleanError::InvalidWitness(format!(
+                "HOL {table} table has {len} rows; zkhol_semvm takes at most {HOL_TABLE_ROWS_MAX} per table"
+            )));
+        }
+    }
 
     let mut ar = ArenaBuilder::new();
     // Pre-allocate `hdrPtr` at fixed cell `2` so `entry_arg0` never leaks initial-arena size!
