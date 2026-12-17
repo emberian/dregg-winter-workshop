@@ -44,12 +44,6 @@ root = "PasskeyEmit"
 name = "panzk-passkey-dfa-emit"
 root = "PasskeyDfaEmit"
 
-# The Solana lattice-term circuit and its test vector from a captured Agave bank
-# (panzk-zkvm/tests/solana_lattice_term.rs): `lake exe panzk-solana-emit OUT_DIR CHANGES_JSON`.
-[[lean_exe]]
-name = "panzk-solana-emit"
-root = "SolanaEmit"
-
 # Circuits of N independent BLAKE3, SHA-256 and SHA-512 compressions (PanZk.HashCost) for
 # panzk-zkvm/tests/hash_cost.rs: `lake exe panzk-hash-cost-emit OUT_DIR [N ...]`.
 [[lean_exe]]

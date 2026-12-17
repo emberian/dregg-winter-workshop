@@ -1,7 +1,7 @@
 //! The Accounts Lattice Hash of one account image, proved on the slab prover.
 //!
-//! The circuit is `PanZk.Solana.LatticeSlab.termCircuit 174`, emitted by `lake exe
-//! panzk-solana-emit` (`panzk/lean/SolanaEmit.lean`) as `descriptors/solana_lattice_term_174.slax`:
+//! The circuit is `PanZk.Solana.LatticeSlab.termCircuit 174`, emitted by
+//! `solana-consensus-emit` (`solana-lift/lean/SolanaLift/Consensus/Emit.lean`) as `descriptors/solana_lattice_term_174.slax`:
 //! AND rows for the constants, the image mask and the accumulation, and one add-rotate-xor block
 //! running its 34 BLAKE3 compressions as instances of `Blake3Arx.prog`. `termCircuit_sound` says
 //! that every satisfying trace adds the BLAKE3-XOF lattice hash of the 174-byte image its image
@@ -11,8 +11,8 @@
 //! The vector `descriptors/solana_lattice_term_174.vec` comes from a captured bank of a private
 //! Agave 4.5.0 chain (`consensus/agave/changes.json.gz`, `fill.json`): the image is the funded
 //! order's outcome marker created in that bank (101 data bytes), the input coordinates are the
-//! bank's parent lattice vector, and the expected output coordinates were computed by the Lean
-//! specification (`Blake3.lattice`). The witness is solved from the vector (`solve`: the rows by
+//! bank's parent lattice vector, and the expected output coordinates were computed by the runtime
+//! specification's BLAKE3 (`Svm.Crypto.Blake3.hashXof`). The witness is solved from the vector (`solve`: the rows by
 //! `CompiledWordWitness`, the compressions by running their programs), so this test checks that
 //! the circuit is satisfiable on real data, that the trace it determines carries the
 //! specification's result, and how much the proof costs.
@@ -21,7 +21,7 @@
 //! SHA-256 of the inner hash and the lattice vector, 35 compressions as instances of
 //! `Sha256Arx.prog`) of the same bank. Its vector holds the
 //! bank's child lattice vector, which the emitter computed from all 20 changed images with the
-//! Lean specification and accepted only because the specification's `bankHash` of it equals the
+//! runtime specification's BLAKE3 and accepted only because the bank hash of it equals the
 //! bank hash Agave froze; the test checks the circuit's output against that frozen hash.
 //!
 //! ```sh
@@ -39,19 +39,24 @@ const BANK_SLAX: &[u8] = include_bytes!("../descriptors/solana_bank_hash.slax");
 const BANK_VEC: &[u8] = include_bytes!("../descriptors/solana_bank_hash.vec");
 const CONTEXT: &[u8] = b"panzk-zkvm/tests/solana_lattice_term";
 
-struct Vector {
-    inputs: Vec<(usize, u64)>,
-    before: Vec<u64>,
-    after: Vec<u64>,
-}
-
-fn vector(bytes: &[u8]) -> Vector {
-    let words: Vec<u64> = bytes.chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect();
-    let n = words[0] as usize;
-    let inputs = (0..n).map(|k| (words[1 + 2 * k] as usize, words[2 + 2 * k])).collect();
-    let rest = &words[1 + 2 * n..];
-    assert_eq!(rest.len(), 2048);
-    Vector { inputs, before: rest[..1024].to_vec(), after: rest[1024..].to_vec() }
+/// The words a vector places and its trailer (`SolanaLift.Consensus.Emit`, "Vector format"):
+/// little-endian `u64`s, runs of `count, first word, count values` until a zero count.
+fn placed(bytes: &[u8]) -> (Vec<usize>, Vec<u64>, &[u8]) {
+    let word = |at: usize| u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap());
+    let (mut index, mut values, mut at) = (Vec::new(), Vec::new(), 0);
+    loop {
+        let count = word(at) as usize;
+        at += 8;
+        if count == 0 {
+            return (index, values, &bytes[at..]);
+        }
+        let first = word(at) as usize;
+        for k in 0..count {
+            index.push(first + k);
+            values.push(word(at + 8 + 8 * k));
+        }
+        at += 8 + 8 * count;
+    }
 }
 
 /// The witness of `circuit` from the words `index` holding `values`. No AND row defines a
@@ -80,9 +85,11 @@ fn solve(circuit: &LoadedSlabCircuit, index: &[usize], values: &[u64]) -> Vec<u6
 /// Solve, check, prove and verify one lattice-term circuit on its vector; print the costs.
 fn prove_term(name: &str, slax: &[u8], vec: &[u8], seed: u8) {
     let circuit = LoadedSlabCircuit::from_slax_bytes(slax).unwrap();
-    let v = vector(vec);
-    let index: Vec<usize> = v.inputs.iter().map(|&(i, _)| i).collect();
-    let values: Vec<u64> = v.inputs.iter().map(|&(_, x)| x).collect();
+    let (index, values, coordinates) = placed(vec);
+    let coordinates: Vec<u64> =
+        coordinates.chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect();
+    assert_eq!(coordinates.len(), 2048);
+    let (before, after) = coordinates.split_at(1024);
 
     let t = Instant::now();
     let witness = solve(&circuit, &index, &values);
@@ -91,8 +98,8 @@ fn prove_term(name: &str, slax: &[u8], vec: &[u8], seed: u8) {
     let io: Vec<u64> = circuit.pub_io_words().iter().map(|&i| witness[i]).collect();
     assert_eq!(io.len(), 2048);
     for i in 0..1024 {
-        assert_eq!(io[i] & 0xffff, v.before[i], "input coordinate {i}");
-        assert_eq!(io[1024 + i] & 0xffff, v.after[i], "output coordinate {i}");
+        assert_eq!(io[i] & 0xffff, before[i], "input coordinate {i}");
+        assert_eq!(io[1024 + i] & 0xffff, after[i], "output coordinate {i}");
     }
     circuit.check_witness(&io, &witness).unwrap();
 
@@ -132,7 +139,7 @@ fn marker_image_lattice_term_proves_on_a_captured_bank() {
 }
 
 /// The bank's SlotHistory image, 131,170 bytes: 129 chunks, 2,209 compressions. Its circuit is not
-/// committed: `lake exe panzk-solana-emit DIR CHANGES_JSON data 131097` in `panzk/lean` writes
+/// committed: `solana-consensus-emit DIR CHANGES_JSON bank` (solana-lift/lean) writes
 /// `DIR/solana_lattice_term_131170.{slax,vec}`.
 #[test]
 #[ignore = "needs SOLANA_TERM_DIR holding the emitted 131,170-byte term circuit"]
@@ -146,15 +153,8 @@ fn slot_history_image_lattice_term_proves() {
 #[test]
 fn bank_hash_proves_agaves_frozen_bank_hash() {
     let circuit = LoadedSlabCircuit::from_slax_bytes(BANK_SLAX).unwrap();
-    let words: Vec<u64> = BANK_VEC[..BANK_VEC.len() - 32]
-        .chunks_exact(8)
-        .map(|c| u64::from_le_bytes(c.try_into().unwrap()))
-        .collect();
-    let frozen: [u8; 32] = BANK_VEC[BANK_VEC.len() - 32..].try_into().unwrap();
-    let n = words[0] as usize;
-    assert_eq!(words.len(), 1 + 2 * n);
-    let index: Vec<usize> = (0..n).map(|k| words[1 + 2 * k] as usize).collect();
-    let values: Vec<u64> = (0..n).map(|k| words[2 + 2 * k]).collect();
+    let (index, values, frozen) = placed(BANK_VEC);
+    let frozen: [u8; 32] = frozen.try_into().unwrap();
 
     let witness = solve(&circuit, &index, &values);
     let io: Vec<u64> = circuit.pub_io_words().iter().map(|&i| witness[i]).collect();
@@ -190,7 +190,7 @@ fn bank_hash_proves_agaves_frozen_bank_hash() {
 /// `Dreggference.Finality.SolanaStep.stepCircuit_step` says every satisfying trace is a
 /// `SolanaChain.Step`. The vector holds the image words, the parent coordinates and the bank-hash
 /// message words; the circuit's output must be the bank hash Agave froze. The circuit is not
-/// committed: `lake exe panzk-solana-emit DIR CHANGES_JSON step` in `panzk/lean` writes
+/// committed: `solana-consensus-emit DIR CHANGES_JSON bank` (solana-lift/lean) writes
 /// `DIR/solana_bank_step.{slax,vec}`.
 #[test]
 #[ignore = "needs SOLANA_STEP_DIR holding the emitted bank step circuit"]
@@ -201,15 +201,8 @@ fn bank_step_proves_agaves_frozen_bank() {
     let vec = std::fs::read(format!("{dir}/solana_bank_step.vec")).unwrap();
     let circuit = LoadedSlabCircuit::from_slax_bytes(&slax).unwrap();
     let load_ms = t.elapsed().as_secs_f64() * 1e3;
-    let words: Vec<u64> = vec[..vec.len() - 32]
-        .chunks_exact(8)
-        .map(|c| u64::from_le_bytes(c.try_into().unwrap()))
-        .collect();
-    let frozen: [u8; 32] = vec[vec.len() - 32..].try_into().unwrap();
-    let n = words[0] as usize;
-    assert_eq!(words.len(), 1 + 2 * n);
-    let index: Vec<usize> = (0..n).map(|k| words[1 + 2 * k] as usize).collect();
-    let values: Vec<u64> = (0..n).map(|k| words[2 + 2 * k]).collect();
+    let (index, values, frozen) = placed(&vec);
+    let frozen: [u8; 32] = frozen.try_into().unwrap();
 
     let t = Instant::now();
     let witness = solve(&circuit, &index, &values);

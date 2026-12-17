@@ -1,4 +1,5 @@
 import PanZk.Solana.FoldJoinWords
+import PanZk.Zkvm.CycleSound
 
 /-!
 # The Join program of the Solana bank fold performs `Fold.JAct`
@@ -26,6 +27,10 @@ open PanZk.Solana.BankSlab (Raw serialize rawOf le64 bankHash bankInsts innerMsg
 open PanZk.Solana.Fold (stateWords tagAt h0At hAt kAt nAt firstAt lastAt activeAt accAt Word dec JAct)
 
 set_option autoImplicit false
+
+/-- The Join program's ports, as `Program::join_from_lean_wprg` reads them from the header. -/
+def joinPorts : PanZk.Zkvm.CycleSound.Ports :=
+  ⟨List.range (2 * stateWords), (List.range stateWords).map (· + 2 * stateWords), [], []⟩
 
 /-! ## The parts of a satisfying trace -/
 

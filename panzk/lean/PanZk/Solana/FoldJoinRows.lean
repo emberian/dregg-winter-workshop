@@ -1,6 +1,6 @@
 import PanZk.Solana.Fold
 import PanZk.Solana.BankStep
-import PanZk.Zkvm.CycleSound
+import PanZk.Zkvm.WordCompile
 
 /-!
 # The Join program of the Solana bank fold: words and rows
@@ -179,10 +179,6 @@ def joinRows : List SlabAndRow :=
 def joinCircuit : WordCircuit :=
   { numWords := joinWords, inputWords := 2 * stateWords, outputOffset := 2 * stateWords,
     outputWords := stateWords, andRows := joinRows.map slabRowToWord, mulRows := [] }
-
-/-- Its ports, as `Program::join_from_lean_wprg` reads them from the header. -/
-def joinPorts : PanZk.Zkvm.CycleSound.Ports :=
-  ⟨List.range (2 * stateWords), (List.range stateWords).map (· + 2 * stateWords), [], []⟩
 
 theorem joinWords_eq : joinWords = 72365 := rfl
 

@@ -1,6 +1,6 @@
 name = "solanaLift"
 version = "0.1.0"
-defaultTargets = ["SolanaLift", "solana-lift-emit", "solana-lift-replay"]
+defaultTargets = ["SolanaLift", "solana-lift-emit", "solana-lift-replay", "solana-consensus-emit"]
 
 # Proofs of lifted Solana program logic. trjitt (the verified sBPF JIT and its
 # decompiler) owns the lifting and the sBPF semantics; this project consumes
@@ -18,6 +18,13 @@ root = "SolanaLiftEmit"
 [[lean_exe]]
 name = "solana-lift-replay"
 root = "SolanaLiftReplay"
+
+# The consensus half's circuits and their vectors from a captured bank
+# (SolanaLift.Consensus.Emit), for panzk-zkvm/tests/solana_lattice_term.rs and
+# solana_fold_join.rs: `solana-consensus-emit OUT_DIR CHANGES_JSON [bank]`.
+[[lean_exe]]
+name = "solana-consensus-emit"
+root = "SolanaConsensusEmit"
 
 [[require]]
 name = "panzk"
