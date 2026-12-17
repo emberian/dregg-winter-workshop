@@ -13,7 +13,7 @@
 //! partner. [`TupleLookup::record`] returns an error for any other shape,
 //! and [`TupleLookup::regions`] and [`segment_vars`] panic on one.
 use super::lookup::{Gates, Tape, at, execute, one, put, read};
-use crate::gadgets::{emit_sumcheck_deg2_lagrange_rows, fill_sumcheck_deg2_lagrange};
+use crate::gadgets::fill_sumcheck_deg2_lagrange;
 use crate::structured::{RowBinExtLin as L, RowBinExtRegion as Region, RowBinExtTerm as T};
 use crate::transcript_tape::{SqueezeDstSpan, TranscriptRecorder};
 use dsig_binfield::BinExt as E;
@@ -156,8 +156,9 @@ impl TupleLookup {
         let s = self.shape();
         let vars = s.vars();
         let mut chains = Region::new(self.seg, vars - 12, 3);
-        emit_sumcheck_deg2_lagrange_rows(&mut chains, ADDRESS, s.k);
-        emit_sumcheck_deg2_lagrange_rows(&mut chains, s.linear(), s.q());
+        crate::lean_piece::deg2l_chain(&mut chains, ADDRESS, s.k).expect("Dsig.Sheetpan.Chain.deg2l at the address rounds");
+        crate::lean_piece::deg2l_chain(&mut chains, s.linear(), s.q())
+            .expect("Dsig.Sheetpan.Chain.deg2l at the linear rounds");
         let mut core = Region::new(self.seg, vars - 15, 6);
         core.tail_lane_end = 0; // chains already covers the whole segment
         product_chain(&mut core, s);

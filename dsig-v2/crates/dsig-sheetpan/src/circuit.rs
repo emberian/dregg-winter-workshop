@@ -42,7 +42,7 @@ use crate::circuit_vm::try_compile_parent_verifier_vm;
 use crate::{circuit_layout::build_fixed_coprocessors, circuit_vm::compile_parent_verifier_vm};
 use crate::fft_gkr::{eval_additive_fft_layers, write_planar_cw};
 use crate::gadgets::{
-    emit_sumcheck_deg2_lagrange_rows, emit_sumcheck_deg3_monomial_rows, emit_sumcheck_gruen_rows, extract_ring_frob_factors,
+    extract_ring_frob_factors,
     fill_sumcheck_deg2, fill_sumcheck_deg2_boundary, fill_sumcheck_deg2_lagrange,
     fill_sumcheck_deg2_lagrange_boundary, fill_sumcheck_deg3, fill_sumcheck_deg3_boundary,
     fill_sumcheck_deg3_monomial, fill_sumcheck_deg3_monomial_boundary, fill_sumcheck_deg4_monomial,
@@ -1403,9 +1403,9 @@ fn build_binext_regions(
 
     // Collapse ALL 46 parent sumcheck chains into 5 contiguous single-block emissions (`17` rows total)!
     lean_piece::deg2_chain(&mut r_main, sc.deg2_start, sc.deg2_end - 1 - sc.deg2_start)?;
-    emit_sumcheck_deg2_lagrange_rows(&mut r_main, sc.deg2_lag_start, sc.deg2_lag_end - 1 - sc.deg2_lag_start);
-    emit_sumcheck_gruen_rows(&mut r_main, sc.gruen_start, sc.gruen_end - 1 - sc.gruen_start);
-    emit_sumcheck_deg3_monomial_rows(&mut r_main, sc.deg3m_start, sc.deg3m_end - 1 - sc.deg3m_start);
+    lean_piece::deg2l_chain(&mut r_main, sc.deg2_lag_start, sc.deg2_lag_end - 1 - sc.deg2_lag_start)?;
+    lean_piece::gruen_chain(&mut r_main, sc.gruen_start, sc.gruen_end - 1 - sc.gruen_start)?;
+    lean_piece::deg3m_chain(&mut r_main, sc.deg3m_start, sc.deg3m_end - 1 - sc.deg3m_start)?;
     lean_piece::deg3_chain(&mut r_main, sc.deg3_start, sc.deg3_end - 1 - sc.deg3_start)?;
     lean_piece::deg4_chain(
         &mut r_main,
@@ -1438,8 +1438,9 @@ fn build_binext_regions(
     let mut r_aux = RowBinExtRegion::new(segs.alg_aux, 12, 3);
     r_aux.min_row_vars = 8;
     gadgets.final_mle.emit_rows(&mut r_aux);
-    gadgets.bshout_prod.emit_rows(&mut r_aux);
-    gadgets.canopy_prod.emit_rows(&mut r_aux);
+    for hd in [gadgets.bshout_prod, gadgets.canopy_prod] {
+        lean_piece::high_deg_chain(&mut r_aux, hd.deg, hd.base_lane, hd.count)?;
+    }
     gadgets.ring_frob.emit_rows(&mut r_aux);
     gadgets.sigma.emit_rows(&mut r_aux);
     geom.emit_rows_for_region(&mut r_aux);
