@@ -95,6 +95,7 @@ import PanZk.Zkvm.CodecGlue
 import PanZk.Passkey.MacLink
 import PanZk.Passkey.DfaXorAndSound
 import PanZk.Passkey.ZkPasskeySound
+import PanZk.Passkey.SidecarPasskeySound
 import PanZk.Passkey.Delegation
 import PanZk.Passkey.Sha256Slab
 import PanZk.Solana.Blake3Arx
