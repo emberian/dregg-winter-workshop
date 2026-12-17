@@ -12,7 +12,7 @@ trie before and the one after two separate tree shapes over the same unopened su
 checks that the writes take one to the other once, on symbols, for every witness.
 
 * `OT`: an opened trie: leaves (numbered bottom nodes, whose encodings the caller's leaf pieces
-  hash), holes (unopened subtrees, standing for four witness words each: `holeV sb h`),
+  hash), holes (unopened subtrees, standing for four witness words each: `holeV h`),
   extensions and branches (their opened children by index, the rest empty), each extension and
   branch with the number of the lane of its node template that hashes it (`NodeTmpl`).
 * `OT.build st lf`: the node it spells, holes as `.stub (st h)` and leaves as `lf i`.
@@ -384,11 +384,11 @@ end
 
 /-! ## The circuit -/
 
-/-- The four witness words of hole `h`. -/
-def holeV (sb h : Nat) : WVec 4 := ⟨[⟨sb + 4 * h⟩, ⟨sb + 4 * h + 1⟩, ⟨sb + 4 * h + 2⟩, ⟨sb + 4 * h + 3⟩], rfl⟩
+/-- The four witness words of hole `h`: a hole is labelled by its first word, `h ..< h + 4`. -/
+def holeV (h : Nat) : WVec 4 := ⟨[⟨h⟩, ⟨h + 1⟩, ⟨h + 2⟩, ⟨h + 3⟩], rfl⟩
 
 /-- A hole's reference: the RLP string of its four words' 32 bytes. -/
-def holeRef (w : Nat → BitVec 64) (sb h : Nat) : Raw := rlpBytes (wordBytes w (holeV sb h).indices)
+def holeRef (w : Nat → BitVec 64) (h : Nat) : Raw := rlpBytes (wordBytes w (holeV h).indices)
 
 def z4 : List Nat := [0, 0, 0, 0]
 
@@ -546,7 +546,7 @@ theorem OKids.wf_lookup (st : Nat → Raw) (lf : Nat → Node) (hst : ∀ h, ∃
       exact OKids.wf_lookup st lf hst rest hn.2 (fun i hi => hl i (by simp [OKids.bots, hi])) m
 end
 
-theorem holeRef_wf (w : Nat → BitVec 64) (sb : Nat) : ∀ h, ∃ d : Raw, d.length = 32 ∧ holeRef w sb h = rlpBytes d :=
+theorem holeRef_wf (w : Nat → BitVec 64) : ∀ h, ∃ d : Raw, d.length = 32 ∧ holeRef w h = rlpBytes d :=
   fun h => ⟨_, by rw [wordBytes_length]; rfl, rfl⟩
 
 theorem OT.build_not_stub (st : Nat → Raw) (lf : Nat → Node) (hlf : ∀ i, (lf i).isStub = false) :
@@ -575,9 +575,9 @@ theorem relabel_optBuild (f g : Raw → Raw) (st : Nat → Raw) (lf : Nat → No
 def symHole (h : Nat) : Raw := beBytes h
 
 /-- Relabel the symbol of hole `h` to its reference under `w`. -/
-def holeOf (w : Nat → BitVec 64) (sb : Nat) (r : Raw) : Raw := holeRef w sb (Osaka.big r)
+def holeOf (w : Nat → BitVec 64) (r : Raw) : Raw := holeRef w (Osaka.big r)
 
-theorem holeOf_sym (w : Nat → BitVec 64) (sb h : Nat) : holeOf w sb (symHole h) = holeRef w sb h := by
+theorem holeOf_sym (w : Nat → BitVec 64) (h : Nat) : holeOf w (symHole h) = holeRef w h := by
   simp [holeOf, symHole, big_beBytes]
 
 mutual
