@@ -1,6 +1,6 @@
-import PanZk.CertifiedCall.Statement
+import PanZk.WitnessedCall.Statement
 
-/-! # `PanZk.CertifiedCall.Example` — a messages-API body template, filled with hostile text
+/-! # `PanZk.WitnessedCall.Example` — a messages-API body template, filled with hostile text
 
 The template is the body of a streaming chat call: model and parameters are literals, the
 system prompt is hole 0 (hidden and committed in a certificate), the user's message is hole 1.
@@ -9,9 +9,9 @@ string that would close the system prompt and add a member if it were pasted une
 checks run the definitions of `Json.lean`: the body parses, its serialization is the body, it
 has the template's six members, and the system prompt reads back exactly. -/
 
-namespace PanZk.CertifiedCall.Example
+namespace PanZk.WitnessedCall.Example
 
-open PanZk.CertifiedCall
+open PanZk.WitnessedCall
 
 /-- `{"model":"claude-opus-4-5","max_tokens":1024,"temperature":0,"system":⟨0⟩,
 "messages":[{"role":"user","content":⟨1⟩}],"stream":true}` -/
@@ -59,4 +59,4 @@ where go : JObj → List Bytes
 example : parse body = some (chatTemplate.fill σ) :=
   parse_render σ chatTemplate (by simp only [chatTemplate, TVal.NumsOk, TList.NumsOk, TObj.NumsOk]; decide)
 
-end PanZk.CertifiedCall.Example
+end PanZk.WitnessedCall.Example

@@ -1,4 +1,4 @@
-/-! # `PanZk.CertifiedCall.Json` — a request body assembled from a template, and nothing else
+/-! # `PanZk.WitnessedCall.Json` — a request body assembled from a template, and nothing else
 
 The body of a model call is a JSON document. A *template* is that document with some string
 values (or parts of string values) left as numbered holes: the system prompt, the user's
@@ -33,7 +33,7 @@ canonical escaping only. On a canonical body every RFC 8259 parser returns the s
 keys to the implementation; that agreement is by reading the RFC, not a theorem.
 -/
 
-namespace PanZk.CertifiedCall
+namespace PanZk.WitnessedCall
 
 set_option autoImplicit false
 
@@ -984,4 +984,4 @@ def TObj.keys : TObj → List Bytes
   | .cons k _ rest => k :: rest.keys
 end
 
-end PanZk.CertifiedCall
+end PanZk.WitnessedCall

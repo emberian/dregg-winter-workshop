@@ -1,8 +1,8 @@
-import PanZk.CertifiedCall.Json
+import PanZk.WitnessedCall.Json
 
-/-! # `PanZk.CertifiedCall.Statement` — what a certificate for one model call establishes
+/-! # `PanZk.WitnessedCall.Statement` — what a witnessed call establishes
 
-A *certified call* is one HTTPS exchange with a hosted model API, notarized by pqtlsn and
+A *witnessed call* is one HTTPS exchange with a hosted model API, notarized by pqtlsn and
 then proved about in zero knowledge, so that someone who sees neither the prompt nor the
 credential can check three things:
 
@@ -76,7 +76,7 @@ definition; the Lean specifications they are to be instantiated with are
 behind `PanZk.ZkTls.ChaChaPolyEmit`. No theorem below depends on them.
 -/
 
-namespace PanZk.CertifiedCall
+namespace PanZk.WitnessedCall
 
 set_option autoImplicit false
 
@@ -399,7 +399,7 @@ structure CallTemplate where
   /-- What the verifier is told about each hole of `body`. -/
   holes : Nat → HoleView
 
-/-- The public instance of one certified call. -/
+/-- The public instance of one witnessed call. -/
 structure CallInstance where
   /-- The server name the statement and the certificate chain are for. -/
   serverName : Bytes
@@ -442,7 +442,7 @@ def RevealHolds (P : Primitives) (doc : JVal) (salt : Bytes) : Reveal → Prop
   | .shown path v => doc.at? path = some v
   | .committed path c => ∃ v, doc.at? path = some v ∧ P.valueCommit salt (ser v) = c
 
-/-- **The certified-call relation.** -/
+/-- **The witnessed-call relation.** -/
 def Holds (P : Primitives) (inst : CallInstance) (w : CallWitness) : Prop :=
   ∃ st : PqStatement, PqStatement.parse inst.statement = some st ∧
     -- the session: a relayed release (the statement signs the response commitment) over
@@ -470,15 +470,15 @@ def Holds (P : Primitives) (inst : CallInstance) (w : CallWitness) : Prop :=
       ∀ k (h : k < inst.reveals.length),
         RevealHolds P doc (w.revealSalts k) (inst.reveals.get ⟨k, h⟩)
 
-/-- A certificate for `inst` exists when some witness satisfies the relation. -/
-def Certified (P : Primitives) (inst : CallInstance) : Prop := ∃ w, Holds P inst w
+/-- A witnessed call `inst` has a witness when some witness satisfies the relation. -/
+def Witnessed (P : Primitives) (inst : CallInstance) : Prop := ∃ w, Holds P inst w
 
 /-! ## 8. What the relation pins about the request -/
 
-/-- **The body a certificate attests is the template's document, filled.** Whatever the hidden
+/-- **The body a witnessed call attests is the template's document, filled.** Whatever the hidden
 values are, any witness's request body parses to the template with those strings in its holes:
 no extra member, no changed key, no changed number or literal (`parse_render`). -/
-theorem certified_body_reads_as_template (P : Primitives) (inst : CallInstance) (w : CallWitness)
+theorem witnessed_body_reads_as_template (P : Primitives) (inst : CallInstance) (w : CallWitness)
     (h : Holds P inst w) :
     parse (render w.holeValues inst.template.body.skel) = some (inst.template.body.fill w.holeValues) := by
   obtain ⟨_, _, _, _, _, _, _, _, _, hnums, _⟩ := h
@@ -486,7 +486,7 @@ theorem certified_body_reads_as_template (P : Primitives) (inst : CallInstance) 
 
 /-- Shown holes hold the shown values, and committed holes hold values whose escaped form opens
 the commitment: the verifier's view of the body pins every shown string exactly. -/
-theorem certified_shown_hole (P : Primitives) (inst : CallInstance) (w : CallWitness)
+theorem witnessed_shown_hole (P : Primitives) (inst : CallInstance) (w : CallWitness)
     (h : Holds P inst w) (i : Nat) (v : Bytes) (hv : inst.template.holes i = .shown v) :
     w.holeValues i = v := by
   obtain ⟨_, _, _, _, _, _, _, hholes, _⟩ := h
@@ -496,9 +496,9 @@ theorem certified_shown_hole (P : Primitives) (inst : CallInstance) (w : CallWit
 
 /-- Every filled value is valid UTF-8, so the body is (escaping keeps the UTF-8 automaton's
 state, `utf8Run_esc`). -/
-theorem certified_hole_utf8 (P : Primitives) (inst : CallInstance) (w : CallWitness)
+theorem witnessed_hole_utf8 (P : Primitives) (inst : CallInstance) (w : CallWitness)
     (h : Holds P inst w) (i : Nat) : Utf8 (esc (w.holeValues i)) := by
   obtain ⟨_, _, _, _, _, _, _, hholes, _⟩ := h
   exact (utf8_esc_iff _).mpr (hholes i).1
 
-end PanZk.CertifiedCall
+end PanZk.WitnessedCall
