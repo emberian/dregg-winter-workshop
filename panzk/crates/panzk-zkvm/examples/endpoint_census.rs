@@ -1,6 +1,6 @@
 //! Static shapes of the checked-in books, including actual endpoint
 //! registrations. Pass paths from git ls-files '*.sembook'. No proof runs.
-use dsig_sheetpan::transition::{Transition, TransitionPorts};
+use dsig_sheetpan::transition::join::prefix::{Ports, Program};
 use panzk_zkvm::sem_vm::{HashSpongeKind, SemEffect, SemVmProgram};
 use panzk_zkvm::word_ivc::sem::EndpointIvc;
 use std::{env, fs};
@@ -41,25 +41,24 @@ fn main() {
                 };
                 counts[index] += 1;
             }
-            let fits = r.system.blocks.is_empty()
-                && r.system.word_count <= 4096
-                && (1..=2048).contains(&r.system.num_rows());
-            // Price only the emitted word equations and their IO. Neither
-            // the effect replies nor the call graph are constrained here.
-            let word_key = if fits {
-                let ports = TransitionPorts {
-                    input: [r.en_word, r.arg0_word, r.arg1_word, r.fuel_in_word],
-                    output: [
+            // Price only the emitted word equations and their IO as a cycle
+            // Step program. Neither the effect replies nor the call graph
+            // are constrained here.
+            let word_key = if r.system.blocks.is_empty() {
+                let ports = Ports {
+                    state_in: vec![r.en_word, r.arg0_word, r.arg1_word, r.fuel_in_word],
+                    state_out: vec![
                         r.region_id_word,
                         r.ret0_word,
                         r.fuel_out_word,
                         r.status_word,
                     ],
-                    lanes: 1,
+                    public: vec![],
+                    fixed: vec![],
                 };
-                match Transition::new(r.system.clone(), ports) {
+                match Program::new(r.system.clone(), ports, &[]) {
                     Ok(_) => "fit",
-                    Err(dsig_sheetpan::StepError::Capacity(e)) => e.resource,
+                    Err(dsig_sheetpan::StepError::BadStatement(reason)) => reason,
                     Err(_) => "invalid",
                 }
             } else {
@@ -79,7 +78,7 @@ fn main() {
                 p.root_mode(),
                 r.system.word_count,
                 r.system.num_rows(),
-                fits as u8
+                u8::from(word_key == "fit")
             );
             for c in counts {
                 print!("\t{c}");
