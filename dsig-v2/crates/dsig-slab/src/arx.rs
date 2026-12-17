@@ -1,0 +1,911 @@
+//! Batched add-rotate-xor programs as a coprocessor ([`ArxCo`]): BLAKE3, SHA-256 and SHA-512
+//! compressions, many instances in one proof.
+//!
+//! # The program and the relation
+//!
+//! An [`ArxProgram`] is the bytes Lean emits for a `Dsig.Compiler.Arx.Prog w`
+//! (`/dsig-v2/lean/Dsig/Compiler/Arx.lean`, `encode`): a straight-line program over `w`-bit
+//! registers (`w` 32 or 64) of additions modulo `2^w` (`add`, `addc`), affine maps (`lin`: a
+//! constant XOR rotated and shifted registers) and `(r_i AND r_j) XOR r_k` (`andx`). Lean's
+//! `rel_sound` says what [`ArxCo`] proves: for every instance, the committed words are in
+//! `Rel p`, so the output words are `p.eval` of the input words.
+//!
+//! Per instance the segment holds a **slot** of `w`-bit words: the inputs, then one advice word
+//! per advised op (the carries of an addition, bit `b` the carry out of bit `b`; the value
+//! `r_i AND r_j` of an `andx`), then the outputs, zero padded to `2^slot_vars` bits. No other
+//! register is committed: given the advice every register is an affine function of the slot
+//! (Lean `linOps`), a sum being `x ^ y ^ (c << 1)`.
+//!
+//! # The checks
+//!
+//! Constraint `k` (one per advised op in op order, then one per output) is a bitwise relation
+//! `A_k & B_k = C_k` on `w` bits with `A_k`, `B_k`, `C_k` affine in the slot:
+//!
+//! * addition `x + y` with carries `c`, `L = c << 1`: `A = x ^ L`, `B = y ^ L`, `C = c ^ L`;
+//! * `andx i j k` with value `z`: `A = r_i`, `B = r_j`, `C = z`;
+//! * output `m` holding register `o`: `A = B = 0`, `C = out_m ^ r_o`.
+//!
+//! The prover evaluates the registers from the committed slot (never from a fresh run), packs
+//! the operand words into rows `k + K g` (`K = 2^k_vars` constraints per group; a group is one
+//! instance for `w = 64` and two instances side by side, in the low and high halves, for
+//! `w = 32`), and runs the shared Binius64-style zerocheck ([`crate::word_ops::prove_mixed_zerocheck_in`])
+//! over `(bit, row)`. It ends at a point `(r_j, r_k, r_g)` with claimed `A~, B~, C~`; the instance
+//! point `r_i` is `r_g` (with the half bit `r_j[5]` below it when `w = 32`) and the bit point
+//! `r_b` the low `log2 w` coordinates of `r_j`.
+//!
+//! **The transpose.** With `gamma`, `A~ + gamma B~ + gamma^2 C~` is
+//! `sum_pos W[pos] X~(r_i, pos) + const`, `X` the segment and `W` the weights
+//! `eq(r_k, k) eq(r_b, b)` of every operand bit carried back through the program to the slot: a
+//! register's weight passes to the registers and advice words it is affine in, in reverse op order
+//! (an addition hands its weight to both operands and, shifted down one bit, to its carries; a
+//! rotation hands it back rotated). Prover and verifier both run it, in `O(ops * w)` field
+//! additions and `O(K w)` multiplications, independent of the number of instances. This is the
+//! Keccak coprocessor's linear-map transpose ([`dsig_keccak_gkr::wiring_vector_sides`]) for a
+//! program, and Flock's (Succinct, arXiv 2607.27491, section 4.5) walk of an AND-only circuit.
+//!
+//! **The positions.** One degree-2 sumcheck over the slot's `slot_vars` variables of
+//! `W(pos) X~(r_i, pos)` reduces that to `X~(r_i, rho)`, the coprocessor's one claim on the table;
+//! the verifier evaluates `W~(rho)` from its own `W`.
+//!
+//! Soundness: the zerocheck's (`3 (6 + k_vars + g_vars)` over `|E| = 2^320`), the batching
+//! (`2`), the positions sumcheck's (`2 slot_vars`). Hiding: one product of hidden values
+//! (`A~ B~`), everything else linear ([`crate::hidden`]).
+//!
+//! # Running it as a separate hash-only proof
+//!
+//! [`ArxCo`] is an ordinary coprocessor of a [`crate::layout::Layout`]: it runs inside a slab
+//! proof beside the circuit that uses the hashes, or alone in a slab whose only segment is its own
+//! (then the slab's one opening is the hash proof's commitment opening, and a main proof links to
+//! it by the committed input and output words). Positions of an instance's words:
+//! [`ArxCo::word_position`].
+
+use dsig_binfield::ext::dot;
+use dsig_binfield::poly::{WordBitMap, eq_eval, eq_table, transpose64};
+use dsig_binfield::wire::{Reader, Writer};
+use dsig_binfield::{BinExt, BinTranscript};
+use dsig_field::par;
+use dsig_field::rng::XofRng;
+
+use crate::hidden::{self, Algebra, Coprocessor, HiddenShape, Plain, PublicHeader, Tx};
+use crate::layout::{Layout, SegId};
+use crate::slab::{Bits, Claim, CoProver, CoVerifier};
+use crate::word_ops::prove_mixed_zerocheck_in;
+
+const LABEL_PROGRAM: &[u8] = b"dsig-spine/arx/program";
+const LABEL_PARAMS: &[u8] = b"dsig-spine/arx/params";
+const LABEL_OUTER: &[u8] = b"dsig-spine/arx/outer";
+const LABEL_FINALS: &[u8] = b"dsig-spine/arx/finals";
+const LABEL_POSITIONS: &[u8] = b"dsig-spine/arx/positions";
+const LABEL_VALUE: &[u8] = b"dsig-spine/arx/value";
+
+const MAGIC: &[u8; 4] = b"ARXP";
+const VERSION: u32 = 1;
+const BIT_VARS: usize = 6;
+
+/// A term's shift (Lean `Sh`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sh {
+    Id,
+    Rotr(u32),
+    Shr(u32),
+    Shl(u32),
+}
+
+/// One op (Lean `Op w`); registers are indices, constants are `w`-bit values in a `u64`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ArxOp {
+    Add(usize, usize),
+    AddC(usize, u64),
+    Lin(u64, Vec<(usize, Sh)>),
+    AndX(usize, usize, usize),
+}
+
+impl ArxOp {
+    fn advised(&self) -> bool {
+        !matches!(self, ArxOp::Lin(..))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ArxError {
+    /// The bytes are not a well-formed `ARXP` v1 program (Lean `Prog.WF` included).
+    Malformed(&'static str),
+    /// Instances not a power of two (at least two when `w = 32`), or a segment of the wrong size.
+    InstanceCount,
+    ProofShape,
+    /// The zerocheck does not end at `eq * (A B + C)`: some AND relation fails.
+    OuterFinal,
+    /// The positions sumcheck does not end at `W~(rho) X~(r_i, rho)`.
+    PositionsFinal,
+}
+
+/// A Lean-emitted program with its slot layout.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ArxProgram {
+    pub width: usize,
+    pub inputs: usize,
+    pub ops: Vec<ArxOp>,
+    pub outputs: Vec<usize>,
+    /// Advice index of each op (`usize::MAX` for `lin`).
+    advice_of: Vec<usize>,
+    advice: usize,
+    bytes: Vec<u8>,
+}
+
+fn mask(w: usize) -> u64 {
+    if w == 64 { u64::MAX } else { (1u64 << w) - 1 }
+}
+
+impl Sh {
+    #[inline]
+    fn apply(self, x: u64, w: usize) -> u64 {
+        let m = mask(w);
+        match self {
+            Sh::Id => x,
+            Sh::Rotr(k) => {
+                let k = k as usize % w;
+                if k == 0 { x } else { ((x >> k) | (x << (w - k))) & m }
+            }
+            Sh::Shr(k) => if k as usize >= w { 0 } else { x >> k },
+            Sh::Shl(k) => if k as usize >= w { 0 } else { (x << k) & m },
+        }
+    }
+
+    /// Add the transpose of the shift applied to `wr` (weights of the shifted word) into `out`.
+    #[inline]
+    fn transpose_add(self, wr: &[BinExt], out: &mut [BinExt]) {
+        let w = wr.len();
+        match self {
+            Sh::Id => out.iter_mut().zip(wr).for_each(|(o, &v)| *o ^= v),
+            // y[b] = x[(b + k) % w]
+            Sh::Rotr(k) => {
+                let k = k as usize % w;
+                for b in 0..w {
+                    out[(b + k) % w] ^= wr[b];
+                }
+            }
+            // y[b] = x[b + k] for b + k < w
+            Sh::Shr(k) => {
+                let k = k as usize;
+                for b in 0..w.saturating_sub(k) {
+                    out[b + k] ^= wr[b];
+                }
+            }
+            // y[b] = x[b - k] for b >= k
+            Sh::Shl(k) => {
+                let k = k as usize;
+                for b in k.min(w)..w {
+                    out[b - k] ^= wr[b];
+                }
+            }
+        }
+    }
+}
+
+/// `out[b] ^= v[b + 1]`: the transpose of `c -> c << 1` on `w` bits.
+#[inline]
+fn add_shl1_transpose(v: &[BinExt], out: &mut [BinExt]) {
+    for b in 0..v.len() - 1 {
+        out[b] ^= v[b + 1];
+    }
+}
+
+#[inline]
+fn add_scaled(v: &[BinExt], s: BinExt, out: &mut [BinExt]) {
+    for (o, &x) in out.iter_mut().zip(v) {
+        *o ^= s * x;
+    }
+}
+
+/// `sum_b v[b] c_b`.
+#[inline]
+fn const_dot(v: &[BinExt], c: u64) -> BinExt {
+    let mut acc = BinExt::ZERO;
+    let mut c = c;
+    while c != 0 {
+        let b = c.trailing_zeros() as usize;
+        if b < v.len() {
+            acc ^= v[b];
+        }
+        c &= c - 1;
+    }
+    acc
+}
+
+impl ArxProgram {
+    /// Parse and validate `ARXP` v1 bytes (Lean `Dsig.Compiler.Arx.encode`).
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, ArxError> {
+        struct Cur<'b>(&'b [u8], usize);
+        impl<'b> Cur<'b> {
+            fn take(&mut self, n: usize) -> Result<&'b [u8], ArxError> {
+                let s = self.0.get(self.1..self.1 + n).ok_or(ArxError::Malformed("truncated"))?;
+                self.1 += n;
+                Ok(s)
+            }
+            fn u32(&mut self) -> Result<usize, ArxError> {
+                Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()) as usize)
+            }
+            fn u64(&mut self) -> Result<u64, ArxError> {
+                Ok(u64::from_le_bytes(self.take(8)?.try_into().unwrap()))
+            }
+        }
+        let mut cur = Cur(bytes, 0);
+        if cur.take(4)? != MAGIC {
+            return Err(ArxError::Malformed("magic"));
+        }
+        if cur.u32()? != VERSION as usize {
+            return Err(ArxError::Malformed("version"));
+        }
+        let width = cur.u32()?;
+        if width != 32 && width != 64 {
+            return Err(ArxError::Malformed("width"));
+        }
+        let inputs = cur.u32()?;
+        let n_ops = cur.u32()?;
+        let n_out = cur.u32()?;
+        let m = mask(width);
+        let mut ops = Vec::with_capacity(n_ops.min(1 << 20));
+        for n in 0..n_ops {
+            let regs = inputs + n;
+            let reg = |r: usize| if r < regs { Ok(r) } else { Err(ArxError::Malformed("register out of range")) };
+            let tag = cur.take(1)?[0];
+            let op = match tag {
+                0 => {
+                    let i = cur.u32()?;
+                    let j = cur.u32()?;
+                    ArxOp::Add(reg(i)?, reg(j)?)
+                }
+                1 => {
+                    let i = cur.u32()?;
+                    let c = cur.u64()?;
+                    if c & !m != 0 {
+                        return Err(ArxError::Malformed("constant wider than the registers"));
+                    }
+                    ArxOp::AddC(reg(i)?, c)
+                }
+                2 => {
+                    let c = cur.u64()?;
+                    if c & !m != 0 {
+                        return Err(ArxError::Malformed("constant wider than the registers"));
+                    }
+                    let terms = cur.u32()?;
+                    let mut ts = Vec::with_capacity(terms.min(1024));
+                    for _ in 0..terms {
+                        let r = cur.u32()?;
+                        let sh = cur.take(2)?;
+                        let k = sh[1] as u32;
+                        if sh[0] != 0 && k as usize >= width {
+                            return Err(ArxError::Malformed("shift amount"));
+                        }
+                        let s = match sh[0] {
+                            0 if k == 0 => Sh::Id,
+                            1 => Sh::Rotr(k),
+                            2 => Sh::Shr(k),
+                            3 => Sh::Shl(k),
+                            _ => return Err(ArxError::Malformed("shift tag")),
+                        };
+                        ts.push((reg(r)?, s));
+                    }
+                    ArxOp::Lin(c, ts)
+                }
+                3 => {
+                    let i = cur.u32()?;
+                    let j = cur.u32()?;
+                    let k = cur.u32()?;
+                    ArxOp::AndX(reg(i)?, reg(j)?, reg(k)?)
+                }
+                _ => return Err(ArxError::Malformed("op tag")),
+            };
+            ops.push(op);
+        }
+        let mut outputs = Vec::with_capacity(n_out.min(1 << 16));
+        for _ in 0..n_out {
+            let o = cur.u32()?;
+            if o >= inputs + n_ops {
+                return Err(ArxError::Malformed("output register out of range"));
+            }
+            outputs.push(o);
+        }
+        if cur.1 != bytes.len() {
+            return Err(ArxError::Malformed("trailing bytes"));
+        }
+        let mut advice = 0;
+        let advice_of = ops
+            .iter()
+            .map(|op| {
+                if op.advised() {
+                    advice += 1;
+                    advice - 1
+                } else {
+                    usize::MAX
+                }
+            })
+            .collect();
+        Ok(Self { width, inputs, ops, outputs, advice_of, advice, bytes: bytes.to_vec() })
+    }
+
+    /// The bytes this program was read from.
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    /// Advice words per instance.
+    pub fn advice_words(&self) -> usize {
+        self.advice
+    }
+
+    /// Committed words per instance: inputs, advice, outputs.
+    pub fn slot_words(&self) -> usize {
+        self.inputs + self.advice + self.outputs.len()
+    }
+
+    /// Bits of an instance's slot, a power of two.
+    pub fn slot_vars(&self) -> usize {
+        (self.slot_words() * self.width).next_power_of_two().trailing_zeros() as usize
+    }
+
+    /// AND relations per instance: one per advised op, one per output.
+    pub fn constraints(&self) -> usize {
+        self.advice + self.outputs.len()
+    }
+
+    fn k_vars(&self) -> usize {
+        self.constraints().next_power_of_two().trailing_zeros() as usize
+    }
+
+    /// Instances per 64-bit operand word.
+    fn per_word(&self) -> usize {
+        64 / self.width
+    }
+
+    /// Every register, run from the inputs (Lean `evalOps`).
+    pub fn eval(&self, inputs: &[u64]) -> Vec<u64> {
+        assert_eq!(inputs.len(), self.inputs);
+        let (w, m) = (self.width, mask(self.width));
+        let mut regs = inputs.to_vec();
+        regs.reserve(self.ops.len());
+        for op in &self.ops {
+            let v = match op {
+                ArxOp::Add(i, j) => regs[*i].wrapping_add(regs[*j]) & m,
+                ArxOp::AddC(i, c) => regs[*i].wrapping_add(*c) & m,
+                ArxOp::Lin(c, ts) => ts.iter().fold(*c, |acc, &(r, s)| acc ^ s.apply(regs[r], w)),
+                ArxOp::AndX(i, j, k) => (regs[*i] & regs[*j]) ^ regs[*k],
+            };
+            regs.push(v);
+        }
+        regs
+    }
+
+    /// The outputs of a run (Lean `Prog.eval`).
+    pub fn outputs_of(&self, inputs: &[u64]) -> Vec<u64> {
+        let regs = self.eval(inputs);
+        self.outputs.iter().map(|&o| regs[o]).collect()
+    }
+
+    /// The honest slot words of an instance: inputs, advice (Lean `Prog.advice`), outputs.
+    pub fn slot(&self, inputs: &[u64]) -> Vec<u64> {
+        let regs = self.eval(inputs);
+        let m = mask(self.width);
+        let carries = |x: u64, y: u64| -> u64 {
+            let s = x.wrapping_add(y) & m;
+            // Carry into bit b is bit b of s ^ x ^ y; carry out of bit b is carry into b + 1, and
+            // the carry out of the top bit is the overflow.
+            let into = (s ^ x ^ y) & m;
+            let over = if self.width == 64 { (s < x) as u64 } else { ((x + y) >> 32) & 1 };
+            (into >> 1) | (over << (self.width - 1))
+        };
+        let mut out = inputs.to_vec();
+        for op in &self.ops {
+            match op {
+                ArxOp::Add(i, j) => out.push(carries(regs[*i], regs[*j])),
+                ArxOp::AddC(i, c) => out.push(carries(regs[*i], *c)),
+                ArxOp::Lin(..) => {}
+                ArxOp::AndX(i, j, _) => out.push(regs[*i] & regs[*j]),
+            }
+        }
+        out.extend(self.outputs.iter().map(|&o| regs[o]));
+        out
+    }
+
+    /// Registers from a committed slot (Lean `linOps`): sums from the committed carries.
+    fn lin_registers(&self, slot: &[u64]) -> Vec<u64> {
+        let (w, m) = (self.width, mask(self.width));
+        let adv = &slot[self.inputs..self.inputs + self.advice];
+        let mut regs = slot[..self.inputs].to_vec();
+        regs.reserve(self.ops.len());
+        for (n, op) in self.ops.iter().enumerate() {
+            let a = self.advice_of[n];
+            let v = match op {
+                ArxOp::Add(i, j) => regs[*i] ^ regs[*j] ^ ((adv[a] << 1) & m),
+                ArxOp::AddC(i, c) => regs[*i] ^ c ^ ((adv[a] << 1) & m),
+                ArxOp::Lin(c, ts) => ts.iter().fold(*c, |acc, &(r, s)| acc ^ s.apply(regs[r], w)),
+                ArxOp::AndX(_, _, k) => adv[a] ^ regs[*k],
+            };
+            regs.push(v);
+        }
+        regs
+    }
+
+    /// The operand words `(A, B, C)` of every constraint of one committed slot.
+    fn operands(&self, slot: &[u64], out: &mut [[u64; 3]]) {
+        let m = mask(self.width);
+        let regs = self.lin_registers(slot);
+        let adv = &slot[self.inputs..self.inputs + self.advice];
+        for (n, op) in self.ops.iter().enumerate() {
+            let a = self.advice_of[n];
+            if a == usize::MAX {
+                continue;
+            }
+            out[a] = match op {
+                ArxOp::Add(i, j) => {
+                    let l = (adv[a] << 1) & m;
+                    [regs[*i] ^ l, regs[*j] ^ l, adv[a] ^ l]
+                }
+                ArxOp::AddC(i, c) => {
+                    let l = (adv[a] << 1) & m;
+                    [regs[*i] ^ l, c ^ l, adv[a] ^ l]
+                }
+                ArxOp::AndX(i, j, _) => [regs[*i], regs[*j], adv[a]],
+                ArxOp::Lin(..) => unreachable!(),
+            };
+        }
+        let outs = &slot[self.inputs + self.advice..];
+        for (q, &o) in self.outputs.iter().enumerate() {
+            out[self.advice + q] = [0, 0, outs[q] ^ regs[o]];
+        }
+    }
+
+    /// The slot weights `W` and the constant of `A~ + gamma B~ + gamma^2 C~` at `(r_b, r_k)`:
+    /// `A~ + gamma B~ + gamma^2 C~ = sum_pos W[pos] X~(r_i, pos) + const`.
+    fn slot_weights(&self, eq_b: &[BinExt], eq_k: &[BinExt], gamma: BinExt) -> (Vec<BinExt>, BinExt) {
+        let w = self.width;
+        debug_assert_eq!(eq_b.len(), w);
+        let (sa, sb, sc) = (BinExt::ONE, gamma, gamma * gamma);
+        let regs = self.inputs + self.ops.len();
+        let mut wr = vec![BinExt::ZERO; regs * w];
+        let mut ws = vec![BinExt::ZERO; 1 << self.slot_vars()];
+        let mut cst = BinExt::ZERO;
+        let adv_at = |a: usize| (self.inputs + a) * w;
+        let mut e = vec![BinExt::ZERO; w];
+        let mut tmp = vec![BinExt::ZERO; w];
+        // Constraint contributions.
+        for (n, op) in self.ops.iter().enumerate() {
+            let a = self.advice_of[n];
+            if a == usize::MAX {
+                continue;
+            }
+            let ek = eq_k[a];
+            if ek == BinExt::ZERO {
+                continue;
+            }
+            for b in 0..w {
+                e[b] = ek * eq_b[b];
+            }
+            let pa = adv_at(a);
+            match op {
+                ArxOp::Add(..) | ArxOp::AddC(..) => {
+                    let i = match op {
+                        ArxOp::Add(i, j) => {
+                            add_scaled(&e, sb, &mut wr[j * w..(j + 1) * w]);
+                            *i
+                        }
+                        ArxOp::AddC(i, c) => {
+                            cst ^= sb * const_dot(&e, *c);
+                            *i
+                        }
+                        _ => unreachable!(),
+                    };
+                    add_scaled(&e, sa, &mut wr[i * w..(i + 1) * w]);
+                    // C = c ^ L, and L = c << 1 enters all three sides.
+                    add_scaled(&e, sc, &mut ws[pa..pa + w]);
+                    let s = sa ^ sb ^ sc;
+                    for b in 0..w {
+                        tmp[b] = s * e[b];
+                    }
+                    add_shl1_transpose(&tmp, &mut ws[pa..pa + w]);
+                }
+                ArxOp::AndX(i, j, _) => {
+                    add_scaled(&e, sa, &mut wr[i * w..(i + 1) * w]);
+                    add_scaled(&e, sb, &mut wr[j * w..(j + 1) * w]);
+                    add_scaled(&e, sc, &mut ws[pa..pa + w]);
+                }
+                ArxOp::Lin(..) => unreachable!(),
+            }
+        }
+        let out_at = (self.inputs + self.advice) * w;
+        for (q, &o) in self.outputs.iter().enumerate() {
+            let ek = eq_k[self.advice + q];
+            if ek == BinExt::ZERO {
+                continue;
+            }
+            for b in 0..w {
+                e[b] = sc * ek * eq_b[b];
+            }
+            let p = out_at + q * w;
+            ws[p..p + w].iter_mut().zip(&e).for_each(|(x, &v)| *x ^= v);
+            wr[o * w..(o + 1) * w].iter_mut().zip(&e).for_each(|(x, &v)| *x ^= v);
+        }
+        // The reverse pass.
+        for n in (0..self.ops.len()).rev() {
+            let r = self.inputs + n;
+            let (lo, hi) = wr.split_at_mut(r * w);
+            let v = &hi[..w];
+            if v.iter().all(|x| *x == BinExt::ZERO) {
+                continue;
+            }
+            let a = self.advice_of[n];
+            match &self.ops[n] {
+                ArxOp::Add(i, j) => {
+                    lo[i * w..(i + 1) * w].iter_mut().zip(v).for_each(|(x, &y)| *x ^= y);
+                    lo[j * w..(j + 1) * w].iter_mut().zip(v).for_each(|(x, &y)| *x ^= y);
+                    let pa = adv_at(a);
+                    add_shl1_transpose(v, &mut ws[pa..pa + w]);
+                }
+                ArxOp::AddC(i, c) => {
+                    lo[i * w..(i + 1) * w].iter_mut().zip(v).for_each(|(x, &y)| *x ^= y);
+                    cst ^= const_dot(v, *c);
+                    let pa = adv_at(a);
+                    add_shl1_transpose(v, &mut ws[pa..pa + w]);
+                }
+                ArxOp::Lin(c, ts) => {
+                    cst ^= const_dot(v, *c);
+                    for &(src, s) in ts {
+                        s.transpose_add(v, &mut lo[src * w..(src + 1) * w]);
+                    }
+                }
+                ArxOp::AndX(_, _, k) => {
+                    let pa = adv_at(a);
+                    ws[pa..pa + w].iter_mut().zip(v).for_each(|(x, &y)| *x ^= y);
+                    lo[k * w..(k + 1) * w].iter_mut().zip(v).for_each(|(x, &y)| *x ^= y);
+                }
+            }
+        }
+        ws[..self.inputs * w].iter_mut().zip(&wr[..self.inputs * w]).for_each(|(x, &y)| *x ^= y);
+        (ws, cst)
+    }
+}
+
+/// `instances` (a power of two, at least two when `w = 32`) runs of one program.
+#[derive(Clone, Copy, Debug)]
+pub struct ArxCo<'a> {
+    pub program: &'a ArxProgram,
+    pub seg: SegId,
+    pub instances: usize,
+}
+
+/// The messages of one run.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ArxProof {
+    pub outer: Vec<Vec<BinExt>>,
+    pub finals: [BinExt; 3],
+    pub positions: Vec<Vec<BinExt>>,
+    pub value: BinExt,
+}
+
+impl ArxProof {
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut w = Writer::new();
+        w.rounds(&self.outer);
+        w.exts(&self.finals);
+        w.rounds(&self.positions);
+        w.ext(self.value);
+        w.finish()
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        let mut r = Reader::new(bytes);
+        let outer = r.rounds()?;
+        let f = r.exts(3)?;
+        let positions = r.rounds()?;
+        let value = r.ext()?;
+        r.finish()?;
+        Some(Self { outer, finals: [f[0], f[1], f[2]], positions, value })
+    }
+
+    /// Field elements carried.
+    pub(crate) fn field_count(&self) -> Option<usize> {
+        if !self.outer.iter().all(|m| m.len() == 3) || !self.positions.iter().all(|m| m.len() == 2) {
+            return None;
+        }
+        Some(3 * self.outer.len() + 3 + 2 * self.positions.len() + 1)
+    }
+}
+
+impl<'a> ArxCo<'a> {
+    pub fn new(program: &'a ArxProgram, seg: SegId, instances: usize) -> Result<Self, ArxError> {
+        let co = Self { program, seg, instances };
+        co.shape()?;
+        Ok(co)
+    }
+
+    /// Variables of the segment for `instances` runs.
+    pub fn vars(program: &ArxProgram, instances: usize) -> usize {
+        program.slot_vars() + instances.trailing_zeros() as usize
+    }
+
+    fn shape(&self) -> Result<(), ArxError> {
+        let min = self.program.per_word();
+        if !self.instances.is_power_of_two() || self.instances < min {
+            return Err(ArxError::InstanceCount);
+        }
+        Ok(())
+    }
+
+    fn check_layout(&self, layout: &Layout) -> Result<(), ArxError> {
+        self.shape()?;
+        match layout.segments().get(self.seg.0) {
+            Some(s) if s.vars == Self::vars(self.program, self.instances) => Ok(()),
+            _ => Err(ArxError::InstanceCount),
+        }
+    }
+
+    fn log_instances(&self) -> usize {
+        self.instances.trailing_zeros() as usize
+    }
+
+    /// Row variables of the zerocheck: constraints, then groups.
+    fn row_vars(&self) -> usize {
+        self.program.k_vars() + self.log_instances() - (self.program.per_word() - 1)
+    }
+
+    /// Bit position of bit `b` of slot word `word` of instance `i`, within the segment.
+    pub fn slot_bit(&self, i: usize, word: usize, b: usize) -> usize {
+        (i << self.program.slot_vars()) | (word * self.program.width + b)
+    }
+
+    /// Table position of bit `b` of slot word `word` (inputs, then advice, then outputs) of
+    /// instance `i`.
+    pub fn word_position(&self, layout: &Layout, i: usize, word: usize, b: usize) -> usize {
+        layout.position(self.seg, self.slot_bit(i, word, b))
+    }
+
+    /// Slot word index of output `q`.
+    pub fn output_word(&self, q: usize) -> usize {
+        self.program.inputs + self.program.advice + q
+    }
+
+    /// The committed words of instance `i` from the segment's bits.
+    fn read_slot(&self, seg: &[u64], i: usize) -> Vec<u64> {
+        let w = self.program.width;
+        let base = i << self.program.slot_vars();
+        (0..self.program.slot_words())
+            .map(|k| {
+                let bit = base + k * w;
+                let word = seg[bit / 64] >> (bit % 64);
+                word & mask(w)
+            })
+            .collect()
+    }
+
+    /// Write the honest slots of `inputs` (one input list per instance) into the segment.
+    pub fn fill(&self, layout: &Layout, inputs: &[Vec<u64>], words: &mut [u64]) {
+        assert_eq!(inputs.len(), self.instances);
+        let range = layout.word_range(self.seg);
+        let seg = &mut words[range];
+        let slots: Vec<Vec<u64>> = par::map_range(self.instances, 16, |i| self.program.slot(&inputs[i]));
+        self.write_slots(seg, &slots);
+    }
+
+    /// Write arbitrary slot words (inputs, advice, outputs per instance) into the segment.
+    pub fn write_slots(&self, seg: &mut [u64], slots: &[Vec<u64>]) {
+        let w = self.program.width;
+        for (i, slot) in slots.iter().enumerate() {
+            assert_eq!(slot.len(), self.program.slot_words());
+            let base = i << self.program.slot_vars();
+            for (k, &v) in slot.iter().enumerate() {
+                let bit = base + k * w;
+                let m = mask(w);
+                seg[bit / 64] = (seg[bit / 64] & !(m << (bit % 64))) | ((v & m) << (bit % 64));
+            }
+        }
+    }
+
+    fn bind(&self, layout: &Layout, h: &mut PublicHeader<'_>) -> Result<Vec<BinExt>, ArxError> {
+        self.check_layout(layout)?;
+        h.absorb_header(LABEL_PROGRAM, self.program.bytes());
+        h.absorb_small(LABEL_PARAMS, &[self.program.width as u8, self.log_instances() as u8]);
+        h.absorb_word(LABEL_PARAMS, self.seg.0 as u64);
+        Ok(h.draw_challenges(BIT_VARS + self.row_vars()))
+    }
+
+    /// `(r_b, r_k, r_i)` from the zerocheck point.
+    fn split_point(&self, r: &[BinExt]) -> (Vec<BinExt>, Vec<BinExt>, Vec<BinExt>) {
+        let kv = self.program.k_vars();
+        let r_j = &r[..BIT_VARS];
+        let r_k = r[BIT_VARS..BIT_VARS + kv].to_vec();
+        let r_g = &r[BIT_VARS + kv..];
+        if self.program.width == 64 {
+            (r_j.to_vec(), r_k, r_g.to_vec())
+        } else {
+            let mut r_i = vec![r_j[5]];
+            r_i.extend_from_slice(r_g);
+            (r_j[..5].to_vec(), r_k, r_i)
+        }
+    }
+
+    /// The operand words, rows `k + K g`.
+    fn operand_tables(&self, seg: &[u64]) -> [Vec<u64>; 3] {
+        let p = self.program;
+        let kp = 1usize << p.k_vars();
+        let groups = self.instances / p.per_word();
+        let rows = kp * groups;
+        let mut a = vec![0u64; rows];
+        let mut b = vec![0u64; rows];
+        let mut c = vec![0u64; rows];
+        let per = p.per_word();
+        let parts: Vec<Vec<[u64; 3]>> = par::map_range(groups, 4, |g| {
+            let mut words = vec![[0u64; 3]; kp];
+            let mut ops = vec![[0u64; 3]; p.constraints()];
+            for h in 0..per {
+                p.operands(&self.read_slot(seg, g * per + h), &mut ops);
+                for (k, o) in ops.iter().enumerate() {
+                    for s in 0..3 {
+                        words[k][s] |= o[s] << (h * p.width);
+                    }
+                }
+            }
+            words
+        });
+        for (g, words) in parts.into_iter().enumerate() {
+            for (k, wd) in words.into_iter().enumerate() {
+                a[g * kp + k] = wd[0];
+                b[g * kp + k] = wd[1];
+                c[g * kp + k] = wd[2];
+            }
+        }
+        [a, b, c]
+    }
+
+    /// `X~(r_i, pos)` for every slot position: the segment folded at the instance point.
+    fn fold_instances(&self, seg: &[u64], r_i: &[BinExt]) -> Vec<BinExt> {
+        let sv = self.program.slot_vars();
+        let slot_bits = 1usize << sv;
+        let eq_i = eq_table(r_i);
+        let n = self.instances;
+        if sv < 6 {
+            // A slot smaller than a word: never for the hash programs; plain loop.
+            let mut out = vec![BinExt::ZERO; slot_bits];
+            for (i, &e) in eq_i.iter().enumerate() {
+                for (pos, o) in out.iter_mut().enumerate() {
+                    let bit = (i << sv) | pos;
+                    if seg[bit / 64] >> (bit % 64) & 1 == 1 {
+                        *o ^= e;
+                    }
+                }
+            }
+            return out;
+        }
+        let slot_words = slot_bits / 64;
+        let blocks = n.div_ceil(64);
+        let maps: Vec<WordBitMap> = (0..blocks)
+            .map(|blk| {
+                let mut wts = [BinExt::ZERO; 64];
+                for (t, x) in wts.iter_mut().enumerate() {
+                    if blk * 64 + t < n {
+                        *x = eq_i[blk * 64 + t];
+                    }
+                }
+                WordBitMap::new(&wts)
+            })
+            .collect();
+        let mut out = vec![BinExt::ZERO; slot_bits];
+        par::for_each_aligned_chunk_mut(&mut out, 64, 1, |off, chunk| {
+            for (qi, part) in chunk.chunks_exact_mut(64).enumerate() {
+                let q = off / 64 + qi;
+                for (blk, map) in maps.iter().enumerate() {
+                    let mut m = [0u64; 64];
+                    for (t, x) in m.iter_mut().enumerate() {
+                        let i = blk * 64 + t;
+                        if i < n {
+                            *x = seg[i * slot_words + q];
+                        }
+                    }
+                    if m.iter().all(|&x| x == 0) {
+                        continue;
+                    }
+                    // After the transpose word `b` holds bit `b` of the 64 instances.
+                    transpose64(&mut m);
+                    for (oct, out8) in part.chunks_exact_mut(8).enumerate() {
+                        let words: [u64; 8] = m[8 * oct..8 * oct + 8].try_into().unwrap();
+                        let vals = map.eval8(&words);
+                        for (o, v) in out8.iter_mut().zip(vals) {
+                            *o ^= v;
+                        }
+                    }
+                }
+            }
+        });
+        out
+    }
+
+    fn eq_b(&self, r_b: &[BinExt]) -> Vec<BinExt> {
+        eq_table(r_b)
+    }
+
+    fn claim(&self, layout: &Layout, rho: &[BinExt], r_i: &[BinExt], value: BinExt) -> Claim {
+        let point: Vec<BinExt> = rho.iter().chain(r_i).copied().collect();
+        (layout.lift(self.seg, &point), value)
+    }
+}
+
+impl CoProver for ArxCo<'_> {
+    type Proof = ArxProof;
+    type Error = ArxError;
+
+    fn prove(&self, table: &Bits<'_>, rng: &mut XofRng, t: &mut BinTranscript) -> Result<(ArxProof, Vec<Claim>), ArxError> {
+        self.prove_in(table, rng, &mut Tx::plain(t))
+    }
+}
+
+impl CoVerifier for ArxCo<'_> {
+    type Proof = ArxProof;
+    type Error = ArxError;
+
+    fn verify(&self, layout: &Layout, proof: &ArxProof, t: &mut BinTranscript) -> Result<Vec<Claim>, ArxError> {
+        self.verify_in(layout, proof, &mut Plain, t)
+    }
+}
+
+/// One implementation for both modes ([`crate::hidden`]): in the hiding mode the round messages,
+/// the finals and the value are padded, and `A~ B~` is the one product of hidden values.
+impl Coprocessor for ArxCo<'_> {
+    type Proof = ArxProof;
+    type Error = ArxError;
+
+    fn hidden_shape(&self, _layout: &Layout) -> HiddenShape {
+        HiddenShape { sends: 3 * (BIT_VARS + self.row_vars()) + 3 + 2 * self.program.slot_vars() + 1, products: 1 }
+    }
+
+    fn prove_in(&self, table: &Bits<'_>, _rng: &mut XofRng, tx: &mut Tx<'_>) -> Result<(ArxProof, Vec<Claim>), ArxError> {
+        let tau = tx.bind_public_header(|h| self.bind(table.layout, h))?;
+        let seg = table.segment(self.seg);
+        let [a, b, c] = self.operand_tables(seg);
+        let (outer, r, finals) = prove_mixed_zerocheck_in(&tau, BinExt::ONE, vec![[a, b, c]], Vec::new(), LABEL_OUTER, tx);
+        let sent = tx.send(LABEL_FINALS, &finals[0]);
+        let gamma = tx.draw_challenge();
+        let (r_b, r_k, r_i) = self.split_point(&r);
+        let (ws, _) = self.program.slot_weights(&self.eq_b(&r_b), &eq_table(&r_k), gamma);
+        let xf = self.fold_instances(seg, &r_i);
+        let mut positions = Vec::with_capacity(self.program.slot_vars());
+        let (rho, ends) = dsig_field::sumcheck::prove_product_with(vec![ws, xf], tx.rounds(LABEL_POSITIONS, &mut positions));
+        let value = ends[1];
+        let sent_value = tx.send(LABEL_VALUE, &[value])[0];
+        let proof = ArxProof { outer, finals: [sent[0], sent[1], sent[2]], positions, value: sent_value };
+        Ok((proof, vec![self.claim(table.layout, &rho, &r_i, value)]))
+    }
+
+    fn verify_in<A: Algebra>(
+        &self,
+        layout: &Layout,
+        proof: &ArxProof,
+        a: &mut A,
+        t: &mut BinTranscript,
+    ) -> Result<Vec<(Vec<BinExt>, A::V)>, ArxError> {
+        let tau = self.bind(layout, &mut PublicHeader::new(t))?;
+        let vars = BIT_VARS + self.row_vars();
+        let (r, f_outer) = hidden::verify_rounds(a, t, LABEL_OUTER, A::V::from(BinExt::ZERO), &proof.outer, vars, 3)
+            .ok_or(ArxError::ProofShape)?;
+        let fin = a.recv(t, LABEL_FINALS, &proof.finals);
+        let gate = a.mul(fin[0].clone(), fin[1].clone()) + fin[2].clone();
+        if !a.zero(f_outer + gate * eq_eval(&tau, &r)) {
+            return Err(ArxError::OuterFinal);
+        }
+        let gamma = t.challenge_ext();
+        let (r_b, r_k, r_i) = self.split_point(&r);
+        let (ws, cst) = self.program.slot_weights(&self.eq_b(&r_b), &eq_table(&r_k), gamma);
+        let target = fin[0].clone() + fin[1].clone() * gamma + fin[2].clone() * (gamma * gamma) + A::V::from(cst);
+        let sv = self.program.slot_vars();
+        let (rho, reduced) =
+            hidden::verify_rounds(a, t, LABEL_POSITIONS, target, &proof.positions, sv, 2).ok_or(ArxError::ProofShape)?;
+        let value = a.recv(t, LABEL_VALUE, &[proof.value]).remove(0);
+        let w_rho = dot(&ws, &eq_table(&rho));
+        if !a.zero(reduced + value.clone() * w_rho) {
+            return Err(ArxError::PositionsFinal);
+        }
+        let point: Vec<BinExt> = rho.iter().chain(&r_i).copied().collect();
+        Ok(vec![(layout.lift(self.seg, &point), value)])
+    }
+}
+
+#[cfg(test)]
+mod tests;

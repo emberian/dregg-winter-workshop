@@ -1,0 +1,217 @@
+use super::*;
+use crate::slab::{SlabError, SlabProver, SlabVerifier};
+use crate::zk::{ZkSlabError, ZkSlabProver, ZkSlabVerifier};
+use dsig_binfield::{BinTarget, BinZkProfile};
+
+/// `ARXP` bytes of a small test program, written the way Lean's `encode` writes them.
+struct Enc(Vec<u8>, usize);
+
+impl Enc {
+    fn new(width: u32, inputs: u32) -> Self {
+        let mut v = b"ARXP".to_vec();
+        for x in [1, width, inputs, 0, 0] {
+            v.extend_from_slice(&x.to_le_bytes());
+        }
+        Self(v, 0)
+    }
+    fn u32(&mut self, x: usize) {
+        self.0.extend_from_slice(&(x as u32).to_le_bytes());
+    }
+    fn add(&mut self, i: usize, j: usize) {
+        self.0.push(0);
+        self.u32(i);
+        self.u32(j);
+        self.1 += 1;
+    }
+    fn addc(&mut self, i: usize, c: u64) {
+        self.0.push(1);
+        self.u32(i);
+        self.0.extend_from_slice(&c.to_le_bytes());
+        self.1 += 1;
+    }
+    fn lin(&mut self, c: u64, ts: &[(usize, u8, u8)]) {
+        self.0.push(2);
+        self.0.extend_from_slice(&c.to_le_bytes());
+        self.u32(ts.len());
+        for &(r, s, k) in ts {
+            self.u32(r);
+            self.0.extend_from_slice(&[s, k]);
+        }
+        self.1 += 1;
+    }
+    fn andx(&mut self, i: usize, j: usize, k: usize) {
+        self.0.push(3);
+        self.u32(i);
+        self.u32(j);
+        self.u32(k);
+        self.1 += 1;
+    }
+    fn finish(mut self, outputs: &[usize]) -> Vec<u8> {
+        self.0[16..20].copy_from_slice(&(self.1 as u32).to_le_bytes());
+        self.0[20..24].copy_from_slice(&(outputs.len() as u32).to_le_bytes());
+        for &o in outputs {
+            self.u32(o);
+        }
+        self.0
+    }
+}
+
+/// A quarter of a BLAKE3 `G` with an AND and a constant addition: inputs `a b c d x` (0..5).
+fn mini(width: u32) -> ArxProgram {
+    let mut e = Enc::new(width, 5);
+    e.add(0, 1); // 5: a + b
+    e.add(5, 4); // 6: + x
+    e.lin(0, &[(3, 0, 0), (6, 0, 0)]); // 7: d ^ a1
+    e.lin(0x5a, &[(7, 1, 16)]); // 8: rotr 16, xor a constant
+    e.add(2, 8); // 9: c + d1
+    e.lin(0, &[(1, 0, 0), (9, 1, 12), (9, 2, 3), (6, 3, 5)]); // 10: b ^ rotr(c1,12) ^ c1>>3 ^ a1<<5
+    e.andx(6, 10, 9); // 11: (a1 & b1) ^ c1
+    e.addc(11, 0x9e37_79b9); // 12
+    ArxProgram::from_bytes(&e.finish(&[6, 10, 9, 8, 12])).expect("a well-formed program")
+}
+
+fn inputs(width: usize, n: usize, seed: u64) -> Vec<Vec<u64>> {
+    let mut rng = dsig_field::rng::SplitMix64::new(seed);
+    (0..n).map(|_| (0..5).map(|_| rng.next_u64() & mask(width)).collect()).collect()
+}
+
+fn setup(p: &ArxProgram, n: usize) -> (Layout, ArxCo<'_>, Vec<u64>) {
+    let layout = Layout::new(&[("arx", ArxCo::vars(p, n))]).unwrap();
+    let co = ArxCo::new(p, layout.id("arx").unwrap(), n).unwrap();
+    let mut words = vec![0u64; layout.words()];
+    co.fill(&layout, &inputs(p.width, n, 7 + n as u64), &mut words);
+    (layout, co, words)
+}
+
+fn run(co: &ArxCo<'_>, layout: &Layout, words: &[u64]) -> Result<usize, SlabError<ArxError>> {
+    let mut rng = XofRng::from_seed([5; 32]);
+    let mut tp = BinTranscript::new(b"arx-test");
+    let mut sp = SlabProver::commit(layout.clone(), words.to_vec(), BinTarget::Classical128, b"s", &mut tp).unwrap();
+    let proof = sp.run(co, &mut rng, &mut tp)?;
+    let opening = sp.open(&mut tp).unwrap();
+    let bytes = proof.to_bytes();
+    let decoded = ArxProof::from_bytes(&bytes).expect("decodes");
+    assert_eq!(decoded, proof);
+    let mut tv = BinTranscript::new(b"arx-test");
+    let mut sv = SlabVerifier::new(layout.clone(), &opening.commitment, BinTarget::Classical128, b"s", &mut tv).unwrap();
+    sv.run(co, &decoded, &mut tv)?;
+    sv.finish(&opening, &mut tv).map_err(SlabError::from)?;
+    Ok(bytes.len())
+}
+
+#[test]
+fn program_bytes_round_trip_and_reject_bad_shapes() {
+    let p = mini(32);
+    assert_eq!(p.advice_words(), 5);
+    assert_eq!(p.constraints(), 10);
+    assert_eq!(ArxProgram::from_bytes(p.bytes()).unwrap(), p);
+    let mut long = p.bytes().to_vec();
+    long.push(0);
+    assert_eq!(ArxProgram::from_bytes(&long), Err(ArxError::Malformed("trailing bytes")));
+    let mut e = Enc::new(32, 2);
+    e.add(0, 2);
+    assert_eq!(ArxProgram::from_bytes(&e.finish(&[0])), Err(ArxError::Malformed("register out of range")));
+    let mut e = Enc::new(32, 1);
+    e.lin(0, &[(0, 1, 32)]);
+    assert_eq!(ArxProgram::from_bytes(&e.finish(&[1])), Err(ArxError::Malformed("shift amount")));
+}
+
+/// The honest slot is what the registers say: the outputs are the program's, and the
+/// registers recomputed from the committed carries are the run's.
+#[test]
+fn honest_slots_carry_the_run() {
+    for width in [32, 64] {
+        let p = mini(width as u32);
+        for inp in inputs(width, 32, 3) {
+            let slot = p.slot(&inp);
+            assert_eq!(p.lin_registers(&slot), p.eval(&inp));
+            assert_eq!(&slot[p.inputs + p.advice..], p.outputs_of(&inp).as_slice());
+            let mut ops = vec![[0u64; 3]; p.constraints()];
+            p.operands(&slot, &mut ops);
+            assert!(ops.iter().all(|[a, b, c]| a & b == *c));
+        }
+    }
+}
+
+#[test]
+fn honest_batches_verify() {
+    for (width, n) in [(32, 2), (32, 8), (32, 128), (64, 1), (64, 4), (64, 64)] {
+        let p = mini(width);
+        let (layout, co, words) = setup(&p, n);
+        let bytes = run(&co, &layout, &words).unwrap_or_else(|e| panic!("w {width} n {n}: {e:?}"));
+        eprintln!("arx mini w {width} x{n}: proof {bytes} B");
+    }
+}
+
+/// One committed word changed in one instance (an output, a carry word, an AND value, an input
+/// with the rest kept): the run is not accepted.
+#[test]
+fn a_changed_committed_bit_is_not_accepted() {
+    for (width, n) in [(32, 8), (64, 4)] {
+        let p = mini(width);
+        let (layout, co, words) = setup(&p, n);
+        let range = layout.word_range(co.seg);
+        let base: Vec<Vec<u64>> = inputs(p.width, n, 7 + n as u64).iter().map(|i| p.slot(i)).collect();
+        // (instance, slot word, bit): an output, the first carry word, the AND's value, an input.
+        let and_word = p.inputs + 3;
+        for (inst, word, bit) in [(n - 1, co.output_word(2), 7), (1, p.inputs, 30), (2, and_word, 0), (0, 3, 12)] {
+            let mut slots = base.clone();
+            slots[inst][word] ^= 1 << bit;
+            let mut changed = words.clone();
+            co.write_slots(&mut changed[range.clone()], &slots);
+            assert!(run(&co, &layout, &changed).is_err(), "w {width}: instance {inst} word {word} bit {bit}");
+        }
+    }
+}
+
+fn hidden(p: &ArxProgram, n: usize, words: &[u64], layout: &Layout, co: &ArxCo<'_>) -> Result<(), String> {
+    let shapes = vec![co.hidden_shape(layout).mask_shape()];
+    let mut rng = XofRng::from_seed([9; 32]);
+    let _ = (p, n);
+    for _ in 0..16 {
+        let mut t = BinTranscript::new(b"arx-hidden");
+        let mut zp = ZkSlabProver::commit_uniform(layout.clone(), words, &shapes, b"stmt", BinZkProfile::Everyday80, &mut rng, &mut t)
+            .map_err(|e| format!("{e:?}"))?;
+        let proof = zp.run_hidden(co, &mut rng, &mut t).map_err(|e| format!("{e:?}"))?;
+        let opening = match zp.open_uniform(&mut t) {
+            Ok(o) => o,
+            Err(ZkSlabError::GeneralPosition) => continue,
+            Err(e) => return Err(format!("{e:?}")),
+        };
+        let mut t = BinTranscript::new(b"arx-hidden");
+        let mut zv = ZkSlabVerifier::new_uniform(layout.clone(), &shapes, &opening, b"stmt", BinZkProfile::Everyday80, &mut t)
+            .map_err(|e| format!("{e:?}"))?;
+        zv.run_hidden(co, &proof, &mut t).map_err(|e| format!("{e:?}"))?;
+        return zv.finish_uniform(&opening, &mut t).map_err(|e| format!("{e:?}"));
+    }
+    Err("general position retries exhausted".into())
+}
+
+#[test]
+fn hidden_mode_proves_the_relation() {
+    for (width, n) in [(32, 4), (64, 2)] {
+        let p = mini(width);
+        let (layout, co, mut words) = setup(&p, n);
+        hidden(&p, n, &words, &layout, &co).unwrap();
+        let at = co.slot_bit(1, co.output_word(0), 3);
+        let range = layout.word_range(co.seg);
+        words[range.start + at / 64] ^= 1 << (at % 64);
+        assert!(hidden(&p, n, &words, &layout, &co).is_err());
+    }
+}
+
+/// The transparent mode of the shared implementation sends what the transparent prover sends.
+#[test]
+fn plain_mode_matches_the_transparent_prover() {
+    let p = mini(32);
+    let (layout, co, words) = setup(&p, 8);
+    let bits = Bits { layout: &layout, words: &words };
+    let mut rng = XofRng::from_seed([1; 32]);
+    let mut a = BinTranscript::new(b"arx-modes");
+    let mut b = a.clone();
+    let (pa, ca) = CoProver::prove(&co, &bits, &mut rng, &mut a).unwrap();
+    let (pb, cb) = co.prove_in(&bits, &mut rng, &mut Tx::plain(&mut b)).unwrap();
+    assert_eq!(pa, pb);
+    assert_eq!(ca, cb);
+    assert_eq!(pa.field_count(), Some(co.hidden_shape(&layout).sends));
+}

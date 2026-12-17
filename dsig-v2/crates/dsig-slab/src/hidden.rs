@@ -540,6 +540,17 @@ pub trait ApprovedHidingPayload: payload_seal::Sealed {
     }
 }
 
+impl payload_seal::Sealed for crate::arx::ArxProof {}
+impl ApprovedHidingPayload for crate::arx::ArxProof {
+    fn payload_field_count(&self) -> Option<usize> {
+        self.field_count()
+    }
+
+    fn matches_hidden_shape(&self, shape: HiddenShape) -> bool {
+        shape.products == 1 && self.payload_field_count() == Some(shape.sends)
+    }
+}
+
 impl payload_seal::Sealed for crate::word_ops::WordAndProof {}
 impl ApprovedHidingPayload for crate::word_ops::WordAndProof {
     fn payload_field_count(&self) -> Option<usize> {
