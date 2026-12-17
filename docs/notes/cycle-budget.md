@@ -118,8 +118,30 @@ free; a 27-variable chain has 43,442,176 of 2^27 free.
 
 Nodes proved without their own opening and opened together
 (`Cycle::bundle`, `panzk-zkvm` test `cycle_bundle`): two Steps of the
-payment tree are 536,624 bytes with one opening of 358,592 bytes, against
-697,648 bytes as two receipts; a receiver decides the bundle in 0.34 s.
+payment tree are 542,384 bytes with one opening of 364,352 bytes, against
+695,392 bytes as two receipts; a receiver decides the bundle in 0.10 s
+(run of 2026-12-17 11:58, after the bundle's opening stopped absorbing a
+statement of its own).
+
+The fourth key of a tree (kind 3) verifies one opening of both its
+children's tables in circuit (`Cycle::join_shared`, `panzk-zkvm` test
+`cycle_shared`). Its transcript is 2,292 Keccak rows against the Join
+key's 2,490, on the same 10,614 rows reserved for paths (it uses 7,395 of
+them). Measured on hbox on 2026-12-17 12:10, four threads, load average
+about 50 on 24 threads, so the times are indicative; the whole test
+process peaked at 2.62 GB:
+
+| | Shared Join (kind 3) | Verifier Join of the same two children |
+|---|---:|---:|
+| Children | held in 4.09 s + 4.92 s | closed in 5.60 s + 5.47 s |
+| Join | 9.28 s | 6.84 s |
+| Total prove | 18.29 s | 17.91 s |
+| Receipt bytes | 351,560 | 349,976 |
+| Verify | 63 ms | 65 ms |
+
+At two children the shared Join saves the children's openings and pays one
+opening of two tables, so the totals are about equal; its purpose is a
+node of four children, which an opening per child does not fit.
 
 ## Reproduce
 
