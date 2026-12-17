@@ -169,16 +169,38 @@ fn batch_sizes(var: &str) -> Vec<usize> {
         .unwrap_or_else(|| vec![1, 16, 64, 256])
 }
 
+/// Ed25519 batches (`ED25519_N`, both profiles, or `ED25519_PROFILE` = `everyday80` |
+/// `standard128` for one profile per process, so the peak resident set is that profile's). The
+/// witnesses are `ed25519_vectors.wit` repeated, or with `ED25519_SLOT=<slot>` the signatures of a
+/// captured mainnet slot (`circuits/ed25519_<slot>.wit`, `scripts/emit-all dsig/ed25519-slots`),
+/// `ED25519_N` defaulting to all of them.
 #[test]
 #[ignore = "measurement"]
 fn measure_ed25519_batch() {
     use dsig_sidecar::ed25519::{batch, parse_witnesses};
     use dsig_sidecar::fields::{Fp25519, Fp25519Ext2};
 
-    let real = parse_witnesses(include_bytes!("../circuits/ed25519_vectors.wit")).unwrap();
-    for n in batch_sizes("ED25519_N") {
-        run_batch::<Fp25519, Fp25519>("ed25519", |n, p| batch::<Fp25519>(n, p).unwrap(), &real, n, CircleP256Profile::Everyday80);
-        run_batch::<Fp25519, Fp25519Ext2>("ed25519", |n, p| batch::<Fp25519Ext2>(n, p).unwrap(), &real, n, CircleP256Profile::Standard128);
+    let (label, real) = match std::env::var("ED25519_SLOT") {
+        Ok(slot) => {
+            let path = format!("{}/circuits/ed25519_{slot}.wit", env!("CARGO_MANIFEST_DIR"));
+            let w = std::fs::read(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
+            (format!("ed25519 slot {slot}"), parse_witnesses(&w).unwrap())
+        }
+        Err(_) => ("ed25519".to_string(), parse_witnesses(include_bytes!("../circuits/ed25519_vectors.wit")).unwrap()),
+    };
+    let sizes = if std::env::var("ED25519_SLOT").is_ok() && std::env::var("ED25519_N").is_err() {
+        vec![real.len()]
+    } else {
+        batch_sizes("ED25519_N")
+    };
+    let only = std::env::var("ED25519_PROFILE").ok();
+    for n in sizes {
+        if only.as_deref() != Some("standard128") {
+            run_batch::<Fp25519, Fp25519>(&label, |n, p| batch::<Fp25519>(n, p).unwrap(), &real, n, CircleP256Profile::Everyday80);
+        }
+        if only.as_deref() != Some("everyday80") {
+            run_batch::<Fp25519, Fp25519Ext2>(&label, |n, p| batch::<Fp25519Ext2>(n, p).unwrap(), &real, n, CircleP256Profile::Standard128);
+        }
     }
 }
 
