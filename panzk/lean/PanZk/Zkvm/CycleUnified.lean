@@ -165,6 +165,35 @@ theorem chain_reaches {G : Combine} (perm : List UInt64 → List UInt64) (V : Pa
   PanZk.Zkvm.CycleResolve.chain_reaches perm V.verifier k p St b sk hst hs hwidth hne hsel hmul hk1 hs0 hlen hports
     (split k V hreg) ext ok clean
 
-#assert_std_axioms split chain_reaches
+/-- **`Residual` for a tree registration with the unified split discharged.**
+    `CycleResolve.tree_residual` for the child verifier of `V`: `resolve2`
+    (the shared opening's split) remains a hypothesis, `Split` is `split`.
+    Hypotheses: `hreg`, `ext` as in `chain_reaches`; `r2` and the key facts
+    as in `CycleResolve.tree_residual`. -/
+theorem tree_residual (perm : List UInt64 → List UInt64) (e : Experiment A ι) (V : Parts A ι Q)
+    (k : KeyList ι) (play : Play ι) (St : List Word → Prop) (b : CycleBase.BaseKey) (sk : StepKey)
+    (t : CycleJoin.Tree) (hd : CycleJoin.Distinct k) (hst : ∀ s, b.Allows perm s → St s)
+    (hs : 0 < b.p.stateOut.length) (hwidth : 224 ≤ b.leaf.getD 4 0) (hsel : k.sel = CycleStep.treeSel)
+    (hmul : sk.c.mulRows = []) (hk1 : sk.y.copies = 1) (hs0 : 0 < sk.p.stateOut.length)
+    (hlen : sk.p.stateIn.length = sk.p.stateOut.length) (hports : ∀ q ∈ sk.hs, q.output.length ≤ 17)
+    (jmul : t.j2.c.mulRows = []) (js0 : 0 < t.j2.p.stateOut.length)
+    (jlen : t.j2.p.stateIn.length = 2 * t.j2.p.stateOut.length) (jports : ∀ q ∈ t.j2.hs, q.output.length ≤ 17)
+    (hk2 : 0 < t.j2.y.copies) (hk4 : 0 < t.j4.y.copies) (h2 : k.fan .closed = t.j2.fan)
+    (h4 : k.fan .shared = t.j4.fan) (hreg : Registered k V)
+    (ext : Extraction k V.verifier (CycleJoin.treeExp perm (e.verifying V.verifier) k play St b sk t))
+    (r2 : ∀ a (cs : List (Child ι)),
+      (∀ c ∈ cs, k.Has c.kind ∧ c.w = (k.of c.kind).weight c.x ∧ c.c = (k.of c.kind).correction c.x) →
+      (CycleJoin.treeExp perm (e.verifying V.verifier) k play St b sk t).pooled
+        ((placed [] cs).map (Child.pending k)) a →
+      ∀ q ∈ placed [] cs,
+        (CycleJoin.treeExp perm (e.verifying V.verifier) k play St b sk t).shell q.1 (k.digest q.2.kind) a
+          q.2.frame q.2.count q.2.carry) :
+    Residual (Hashed.Relation (portHash perm) sk.c sk.p sk.hs) (t.j2.J perm) (leafDigest perm)
+      (stepDigest perm) (joinDigest perm) k play
+      (CycleJoin.treeExp perm (e.verifying V.verifier) k play St b sk t) :=
+  PanZk.Zkvm.CycleResolve.tree_residual perm e V.verifier k play St b sk t hd hst hs hwidth hsel hmul hk1 hs0
+    hlen hports jmul js0 jlen jports hk2 hk4 h2 h4 (split k V hreg) ext r2
+
+#assert_std_axioms split chain_reaches tree_residual
 
 end PanZk.Zkvm.CycleUnified
