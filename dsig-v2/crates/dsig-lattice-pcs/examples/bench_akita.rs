@@ -13,6 +13,10 @@ use dsig_lattice_pcs::prover::prove_open;
 use dsig_lattice_pcs::verifier::verify_open;
 
 fn main() {
+    if std::env::args().any(|s| s == "--sweep") {
+        sweep();
+        return;
+    }
     println!(
         "=== dsig-lattice-pcs 2-Tier Ring71 + OuterLab + Exact-l2 Tail Benchmark ===",
     );
@@ -116,6 +120,85 @@ fn main() {
                 "2^{:<8} {:<18} {:>9.2} {:>11.2} {:>11.3} {:>11.2} {:>11.2}",
                 log_n, "General Fp61(6L)", pf_f.wire_bytes() as f64 / 1024.0, setup_ms, com_fp_ms, prv_fp_ms, vfy_fp_ms
             );
+        }
+    }
+}
+
+fn env_list(name: &str, default: &str) -> Vec<String> {
+    std::env::var(name)
+        .unwrap_or_else(|_| default.into())
+        .split(',')
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+fn ms_since(t: Instant) -> f64 {
+    t.elapsed().as_secs_f64() * 1000.0
+}
+
+/// `--sweep`: one tab-separated row per tier, size and column kind: separate root bytes, proof
+/// bytes, and setup / commit / prove / verify milliseconds of one MLE opening at a random `Ext5`
+/// point. `BENCH_TIERS` (`e80,s128`), `BENCH_VARS` (`20,24`) and `BENCH_KINDS` (`bits,ternary,fp`)
+/// choose the grid; threads follow `DSIG_THREADS`.
+fn sweep() {
+    use dsig_lattice_pcs::ring71::SecurityTier;
+    use dsig_lattice_pcs::ternary_bonsai::{PackedTernaryTile, commit_ternary_packed};
+
+    println!("tier\tlog_n\tkind\troot_B\tproof_B\tsetup_ms\tcommit_ms\tprove_ms\tverify_ms");
+    for tier_name in env_list("BENCH_TIERS", "e80,s128") {
+        let tier = match tier_name.as_str() {
+            "e80" => SecurityTier::Everyday80,
+            "s128" => SecurityTier::Standard128,
+            other => panic!("unknown tier {other}"),
+        };
+        for log_n in env_list("BENCH_VARS", "20,24").iter().map(|v| v.parse::<usize>().unwrap()) {
+            for kind in env_list("BENCH_KINDS", "bits,ternary,fp") {
+                let t_setup = Instant::now();
+                let params = if kind == "fp" {
+                    AkitaParams::setup_for_tier(log_n, tier, [0x42; 32])
+                } else {
+                    AkitaParams::setup_norm1_for_tier(log_n, tier, [0x42; 32])
+                };
+                let Some(params) = params else {
+                    println!("{tier_name}\t{log_n}\t{kind}\tno shape");
+                    continue;
+                };
+                let setup_ms = ms_since(t_setup);
+                let mut rng = SplitMix64::new(7000 + log_n as u64);
+                let point: Vec<Ext5> = (0..log_n).map(|_| rng.ext5()).collect();
+                let t_commit = Instant::now();
+                let (state, column) = match kind.as_str() {
+                    "bits" => {
+                        let words: Vec<u64> = (0..params.shape.num_rings()).map(|_| rng.next_u64()).collect();
+                        (commit_bits_packed(&params, &words, [0x22; 32]), ColumnKind::Bit)
+                    }
+                    "ternary" => {
+                        let rows = 1usize << (log_n / 2);
+                        let cols = (1usize << log_n) / rows;
+                        let tile = PackedTernaryTile::sample_bonsai_tile(rows, cols, log_n, 0x7E24_0000 + log_n as u64);
+                        (commit_ternary_packed(&params, &tile, [0x22; 32]).0, ColumnKind::Ternary)
+                    }
+                    "fp" => {
+                        let evals: Vec<Fp> = (0..params.shape.num_scalars()).map(|_| rng.fp()).collect();
+                        (commit_fp(&params, &evals, [0x33; 32]), ColumnKind::GeneralFp)
+                    }
+                    other => panic!("unknown kind {other}"),
+                };
+                let commit_ms = ms_since(t_commit);
+                let t_prove = Instant::now();
+                let (value, proof) = prove_open(&params, &state, &point, &mut Transcript::new(b"bench-sweep")).unwrap();
+                let prove_ms = ms_since(t_prove);
+                let t_verify = Instant::now();
+                verify_open(&params, &state.root, &point, value, column, None, &proof, &mut Transcript::new(b"bench-sweep"))
+                    .unwrap();
+                let verify_ms = ms_since(t_verify);
+                println!(
+                    "{tier_name}\t{log_n}\t{kind}\t{}\t{}\t{setup_ms:.1}\t{commit_ms:.1}\t{prove_ms:.1}\t{verify_ms:.2}",
+                    params.commit_wire_bytes(),
+                    proof.wire_bytes(),
+                );
+            }
         }
     }
 }
