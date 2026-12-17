@@ -3,11 +3,12 @@
 This derivation follows [the two-sign Horner chain](stream-equations.md#3-the-workers-exact-map)
 in [stream_reinspire.rs](../../hfhss/crates/dark-pouw/src/stream_reinspire.rs),
 specifically `chain_with_team`, `adjoint_hat` and `extract_h_prime_block_from_chains`.
-Run `python3 scripts/packing_adjoint.py` from the repository root. The scalar
-oracle uses the production modulus and root convention at toy degree 64,
-starts at arbitrary mask polynomials $F_i$, and independently multiplies
-polynomials in coefficient space. It checks a dense probe and row 17.
-The latter gives squared norm 150724391. It does not build a proof or call Rust.
+A scalar oracle at toy degree 64, with the production modulus and root
+convention and arbitrary mask polynomials $F_i$, checked a dense probe
+and row 17; the latter gives squared norm 150724391. On the implementation,
+the dark-pouw test `ntt_h_prime_extractor_matches_respond_at_n32_n256_n2048`
+checks `public_packing_adjoint` against the extracted rows and the
+server's responses.
 
 ## Linear constraints
 
@@ -96,4 +97,4 @@ $Z^1_{pr}=T_{pr}(W)$ and
 $Z^2_p=σ^{8p}(∑_{r,l}a^1_{rl}D^1_{prl})$, with final mask
 $∑_{p,l}a^2_{pl}D^2_{pl}$. The adjoint scatters stage one by that giant
 permutation, stage two by identity. Use its own radix 128, nine digits
-and key layout. The scalar oracle above covers the full-ring chain only.
+and key layout. The toy oracle covered the full-ring chain only.

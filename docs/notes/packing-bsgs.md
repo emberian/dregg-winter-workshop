@@ -95,8 +95,8 @@ two's-complement field cannot hold the positive endpoint. Truncating
 the carry changes the residue. The current eight base-256 digits are
 unchanged.
 
-Run `python3 scripts/check_packing_bsgs.py` from the repository root.
-It checks both signs in the degree-32 negacyclic ring at the actual
-modulus with synthetic keys and explicit error propagation, compares
-against $([sF_i]_0)_i$, and counts the same schedules at degree 4096.
-It also checks the two digit endpoints and the shared-error example.
+[PackingSchedule.lean](../../hfhss/lean/Hfhss/PackingSchedule.lean)
+checks with `#guard` that all four schedules sum every leaf exactly once
+at its own rotation for every length 1 to 65, counts work, depth and keys
+at degree 4096, and checks the two digit endpoints and the shared-error
+example. From `hfhss/lean` run `lake env lean Hfhss/PackingSchedule.lean`.
