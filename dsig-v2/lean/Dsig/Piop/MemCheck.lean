@@ -26,9 +26,11 @@ With the keys of the initial memory distinct, they imply (`sound`) that, for eve
 accesses in increasing time are one chain from its initial value (`TChain`): each reads the
 token the previous one wrote, times strictly increase (so no key is accessed twice at one time),
 a key outside the initial memory is never accessed, and the final memory holds exactly the last
-token of every key. `Valid` is that conclusion on values (`valid_of_tchain`), and `readsLatest`
-the same thing read access by access: a read returns the write of the latest earlier access of
-its key, or the initial value.
+token of every key. `Valid` is that conclusion on values (`valid_of_checks`).
+
+**Completeness** (`complete`): every consistent trace passes both checks with the honest words,
+`src` the time of the latest earlier access of its key (`srcOf`) and a final entry's time that of
+its key's last access (`lastOf`). That is what a witness generator computes.
 
 **Times.** Only their order per key matters. Distinct keys may share a time (one operation of a
 block touches several keys at its position); one key at one time twice is excluded by the checks
@@ -191,8 +193,8 @@ def accOf (acc : List (Access K V)) (k : K) : List (Access K V) := acc.filter (�
 def finOf (fin : List (K × V × Nat)) (k : K) : List (V × Nat) :=
   (fin.filter (·.1 = k)).map (·.2)
 
-theorem filter_init_of_nodup (k : K) : ∀ (init : List (K × V)), (init.map (·.1)).Nodup →
-    ((init.filter (·.1 = k)).map (fun e => (e.2, 0))) = ((lookup init k).map (·, 0)).toList
+theorem filter_init_of_nodup (k : K) (t : Nat) : ∀ (init : List (K × V)), (init.map (·.1)).Nodup →
+    ((init.filter (·.1 = k)).map (fun e => (e.2, t))) = ((lookup init k).map (·, t)).toList
   | [], _ => rfl
   | e :: es, h => by
     simp only [List.map_cons, List.nodup_cons, List.mem_map] at h
@@ -201,7 +203,7 @@ theorem filter_init_of_nodup (k : K) : ∀ (init : List (K × V)), (init.map (·
         refine List.filter_eq_nil_iff.2 fun x hx hxk => h.1 ⟨x, hx, ?_⟩
         rw [he]; simpa using hxk
       simp [he, hnone, lookup]
-    · have ih := filter_init_of_nodup k es h.2
+    · have ih := filter_init_of_nodup k t es h.2
       simp only [List.filter_cons, he, decide_false, Bool.false_eq_true, ↓reduceIte, ih]
       simp [lookup, he]
 
@@ -212,7 +214,7 @@ theorem key_balance {init : List (K × V)} {acc : List (Access K V)} {fin : List
     List.Perm (((lookup init k).map (·, 0)).toList ++ (accOf acc k).map Access.wtok)
       ((accOf acc k).map Access.rtok ++ finOf fin k) := by
   have h := (hbal.filter (fun t => decide (t.1 = k))).map (·.2)
-  rw [← filter_init_of_nodup k init hinit]
+  rw [← filter_init_of_nodup k 0 init hinit]
   simp only [List.filter_append, List.map_append, List.filter_map, List.map_map,
     Function.comp_def] at h
   exact h
@@ -305,5 +307,243 @@ theorem valid_of_checks {init : List (K × V)} {acc : List (Access K V)} {fin : 
     exact ⟨L, hL, this⟩
   exact ⟨fun k => (hv k).elim fun L h => ⟨L, h.1, h.2.1⟩,
     nodup_of_filter_le_one fin fun k => (hv k).elim fun _ h => h.2.2⟩
+
+/-! ## Completeness: every consistent trace passes the checks -/
+
+/-- The largest of a list of times, `0` for none. -/
+def maxT (l : List Nat) : Nat := l.foldr max 0
+
+theorem le_maxT : ∀ {l : List Nat} {x : Nat}, x ∈ l → x ≤ maxT l
+  | y :: l, x, h => by
+    simp only [maxT, List.foldr_cons]
+    rcases List.mem_cons.1 h with rfl | h
+    · exact Nat.le_max_left _ _
+    · exact Nat.le_trans (le_maxT h) (Nat.le_max_right _ _)
+
+theorem maxT_mem_or_zero : ∀ (l : List Nat), maxT l ∈ l ∨ maxT l = 0
+  | [] => .inr rfl
+  | y :: l => by
+    simp only [maxT, List.foldr_cons]
+    rcases Nat.le_total y (l.foldr max 0) with h | h
+    · rw [Nat.max_eq_right h]
+      rcases maxT_mem_or_zero l with h' | h'
+      · exact .inl (List.mem_cons_of_mem _ h')
+      · exact .inr h'
+    · rw [Nat.max_eq_left h]; exact .inl (List.mem_cons_self ..)
+
+theorem maxT_le {l : List Nat} {m : Nat} (h : ∀ x ∈ l, x ≤ m) : maxT l ≤ m := by
+  rcases maxT_mem_or_zero l with h1 | h1
+  · exact h _ h1
+  · rw [h1]; exact Nat.zero_le _
+
+theorem maxT_congr {l₁ l₂ : List Nat} (h : ∀ x, x ∈ l₁ ↔ x ∈ l₂) : maxT l₁ = maxT l₂ :=
+  Nat.le_antisymm (maxT_le fun x hx => le_maxT ((h x).1 hx)) (maxT_le fun x hx => le_maxT ((h x).2 hx))
+
+/-- The time of the latest access of `a`'s key before `a` (`0`: none): the honest `src`. -/
+def srcOf (acc : List (Access K V)) (a : Access K V) : Nat :=
+  maxT ((acc.filter fun b => b.key = a.key ∧ b.time < a.time).map (·.time))
+
+/-- The time of the last access of `k` (`0`: none): the honest time of a final entry. -/
+def lastOf (acc : List (Access K V)) (k : K) : Nat := maxT ((accOf acc k).map (·.time))
+
+def withSrc (s : Access K V → Nat) (a : Access K V) : Access K V := { a with src := s a }
+
+/-- The accesses with the honest `src` words. -/
+def fillSrc (acc : List (Access K V)) : List (Access K V) := acc.map (withSrc (srcOf acc))
+
+/-- The final entries with the honest time words. -/
+def fillFin (acc : List (Access K V)) (fin : List (K × V)) : List (K × V × Nat) :=
+  fin.map fun e => (e.1, e.2, lastOf acc e.1)
+
+/-- `s` gives each access of a chain from time `t0` the time of the one before it. -/
+def SrcFits (s : Access K V → Nat) : Nat → List (Access K V) → Prop
+  | _, [] => True
+  | t0, a :: t => s a = t0 ∧ SrcFits s a.time t
+
+/-- The time of the last access of a chain from time `t0` (`t0` for none). -/
+def lastT : Nat → List (Access K V) → Nat
+  | t0, [] => t0
+  | _, a :: t => lastT a.time t
+
+theorem vchain_gt : ∀ {c : Option V} {t0 : Nat} {L : List (Access K V)} {f : Option V},
+    VChain c t0 L f → ∀ b ∈ L, t0 < b.time
+  | _, _, [], _, _, b, hb => by cases hb
+  | _, _, a :: L, _, h, b, hb => by
+    obtain ⟨_, h2, h3⟩ := h
+    rcases List.mem_cons.1 hb with rfl | hb
+    · exact h2
+    · exact Nat.lt_trans h2 (vchain_gt h3 b hb)
+
+theorem lastT_ge : ∀ {c : Option V} {t0 : Nat} {L : List (Access K V)} {f : Option V},
+    VChain c t0 L f → t0 ≤ lastT t0 L
+  | _, _, [], _, _ => Nat.le_refl _
+  | _, _, _ :: _, _, h => Nat.le_trans (Nat.le_of_lt h.2.1) (lastT_ge h.2.2)
+
+theorem maxT_chain : ∀ {c : Option V} {t0 : Nat} {L : List (Access K V)} {f : Option V},
+    VChain c t0 L f → maxT (t0 :: L.map (·.time)) = lastT t0 L
+  | _, t0, [], _, _ => by simp [maxT, lastT]
+  | _, t0, a :: L, _, h => by
+    have ih := maxT_chain h.2.2
+    have hge := lastT_ge h.2.2
+    simp only [maxT, List.map_cons, List.foldr_cons] at ih ⊢
+    rw [ih, lastT, Nat.max_eq_right (Nat.le_trans (Nat.le_of_lt h.2.1) hge)]
+
+theorem tchain_of_vchain (s : Access K V → Nat) : ∀ (c : Option V) (t0 : Nat) (L : List (Access K V))
+    (f : Option V), VChain c t0 L f → SrcFits s t0 L →
+    TChain (c.map (·, t0)) (L.map (withSrc s)) (f.map (·, lastT t0 L)).toList
+  | c, t0, [], f, h, _ => by simp only [VChain] at h; subst h; simp [TChain, lastT]
+  | c, t0, a :: L, f, h, hs => by
+    obtain ⟨h1, h2, h3⟩ := h
+    subst h1
+    exact ⟨by simp [Access.rtok, withSrc, hs.1], by simpa [withSrc, hs.1] using h2,
+      tchain_of_vchain s _ _ L f h3 hs.2⟩
+
+theorem tchain_balance : ∀ (c : Option (V × Nat)) (L : List (Access K V)) (F : List (V × Nat)),
+    TChain c L F → List.Perm (c.toList ++ L.map Access.wtok) (L.map Access.rtok ++ F)
+  | c, [], F, h => by simp only [TChain] at h; subst h; simp
+  | c, a :: L, F, h => by
+    obtain ⟨h1, _, h3⟩ := h
+    subst h1
+    have ih := tchain_balance _ L F h3
+    simp only [Option.toList_some, List.map_cons, List.cons_append, List.nil_append] at ih ⊢
+    exact List.Perm.cons _ ih
+
+theorem src_lt : ∀ {s : Access K V → Nat} {c : Option V} {t0 : Nat} {L : List (Access K V)} {f : Option V},
+    VChain c t0 L f → SrcFits s t0 L → ∀ a ∈ L, s a < a.time
+  | _, _, _, [], _, _, _, a, ha => by cases ha
+  | _, _, _, b :: L, _, h, hs, a, ha => by
+    rcases List.mem_cons.1 ha with rfl | ha
+    · rw [hs.1]; exact h.2.1
+    · exact src_lt h.2.2 hs.2 a ha
+
+/-- In a chain sorted by time, each access's `src` is the largest time before it in the chain. -/
+theorem srcFits_sorted (s : Access K V → Nat) : ∀ (P L : List (Access K V)) (c : Option V) (t0 : Nat)
+    (f : Option V), VChain c t0 L f → maxT (P.map (·.time)) = t0 → (∀ p ∈ P, p.time ≤ t0) →
+    (∀ a ∈ L, s a = maxT (((P ++ L).filter (·.time < a.time)).map (·.time))) → SrcFits s t0 L
+  | _, [], _, _, _, _, _, _, _ => trivial
+  | P, a :: L, c, t0, f, h, hmax, hP, hs => by
+    have hgt := vchain_gt h.2.2
+    refine ⟨?_, srcFits_sorted s (P ++ [a]) L _ a.time f h.2.2 ?_ ?_ ?_⟩
+    · rw [hs a (List.mem_cons_self ..), ← hmax]
+      congr 2
+      rw [List.filter_append, List.filter_cons]
+      have h1 : P.filter (fun x => decide (x.time < a.time)) = P :=
+        List.filter_eq_self.2 fun p hp => by simpa using Nat.lt_of_le_of_lt (hP p hp) h.2.1
+      have h2 : L.filter (fun x => decide (x.time < a.time)) = [] :=
+        List.filter_eq_nil_iff.2 fun b hb => by simpa using Nat.le_of_lt (hgt b hb)
+      simp [h1, h2]
+    · apply Nat.le_antisymm
+      · exact maxT_le fun x hx => by
+          simp only [List.map_append, List.map_cons, List.map_nil, List.mem_append,
+            List.mem_singleton, List.mem_map] at hx
+          rcases hx with ⟨p, hp, rfl⟩ | rfl
+          · exact Nat.le_of_lt (Nat.lt_of_le_of_lt (hP p hp) h.2.1)
+          · exact Nat.le_refl _
+      · exact le_maxT (by simp)
+    · intro p hp
+      rcases List.mem_append.1 hp with hp | hp
+      · exact Nat.le_of_lt (Nat.lt_of_le_of_lt (hP p hp) h.2.1)
+      · rw [List.mem_singleton.1 hp]; exact Nat.le_refl _
+    · intro b hb
+      rw [hs b (List.mem_cons_of_mem _ hb), List.append_assoc]
+      rfl
+
+/-- A list of keyed tuples is the list of its tuples of key `k` with the key put back. -/
+theorem filter_key_eq {β : Type} (k : K) (l : List (K × β)) :
+    l.filter (·.1 = k) = ((l.filter (·.1 = k)).map (·.2)).map (k, ·) := by
+  rw [List.map_map]
+  conv => lhs; rw [← List.map_id (l.filter (·.1 = k))]
+  refine List.map_congr_left fun x hx => ?_
+  have := (List.mem_filter.1 hx).2
+  obtain ⟨a, b⟩ := x
+  simp only [decide_eq_true_eq] at this
+  subst this
+  rfl
+
+/-- Two lists of keyed tuples are permutations of each other when their tuples of every key are. -/
+theorem perm_of_keys {β : Type} [DecidableEq β] {l₁ l₂ : List (K × β)}
+    (h : ∀ k, List.Perm (l₁.filter (·.1 = k)) (l₂.filter (·.1 = k))) : List.Perm l₁ l₂ := by
+  rw [List.perm_iff_count]
+  intro x
+  have e : ∀ l : List (K × β), l.count x = (l.filter (·.1 = x.1)).count x := fun l =>
+    (List.count_filter (by simp)).symm
+  rw [e l₁, e l₂, (h x.1).count_eq]
+
+theorem proj_lhs (init : List (K × V)) (acc : List (Access K V)) (k : K) :
+    ((init.map (fun (e : K × V) => (e.1, e.2, (0 : Nat))) ++
+      acc.map (fun (a : Access K V) => (a.key, a.wr, a.time))).filter (·.1 = k)).map (·.2) =
+      (init.filter (·.1 = k)).map (fun e => (e.2, 0)) ++ (accOf acc k).map Access.wtok := by
+  simp [List.filter_append, List.filter_map, List.map_map, Function.comp_def, accOf, Access.wtok]
+
+theorem proj_rhs (acc : List (Access K V)) (fin : List (K × V × Nat)) (k : K) :
+    ((acc.map (fun (a : Access K V) => (a.key, a.rd, a.src)) ++ fin).filter (·.1 = k)).map (·.2) =
+      (accOf acc k).map Access.rtok ++ finOf fin k := by
+  simp [List.filter_append, List.filter_map, List.map_map, Function.comp_def, accOf, finOf,
+    Access.rtok]
+
+/-- **Balance is balance per key**, for distinct initial keys. -/
+theorem balanced_of_keys {init : List (K × V)} {acc : List (Access K V)} {fin : List (K × V × Nat)}
+    (hinit : (init.map (·.1)).Nodup)
+    (h : ∀ k, List.Perm (((lookup init k).map (·, 0)).toList ++ (accOf acc k).map Access.wtok)
+      ((accOf acc k).map Access.rtok ++ finOf fin k)) : Balanced init acc fin := by
+  refine perm_of_keys fun k => ?_
+  rw [filter_key_eq k (_ ++ _), filter_key_eq k (acc.map _ ++ fin), proj_lhs, proj_rhs,
+    filter_init_of_nodup k 0 init hinit]
+  exact (h k).map _
+
+theorem accOf_fillSrc (acc : List (Access K V)) (k : K) :
+    accOf (fillSrc acc) k = (accOf acc k).map (withSrc (srcOf acc)) := by
+  simp only [accOf, fillSrc, List.filter_map]
+  rfl
+
+/-- **Completeness.** For distinct initial keys and distinct final keys, a consistent trace with
+the honest checker words (`src` the time of the latest earlier access of its key, a final entry's
+time that of its key's last access) passes both checks. -/
+theorem complete {init : List (K × V)} {acc : List (Access K V)} {fin : List (K × V)}
+    (hinit : (init.map (·.1)).Nodup) (hfin : (fin.map (·.1)).Nodup) (hv : Valid init acc fin) :
+    Balanced init (fillSrc acc) (fillFin acc fin) ∧ Ordered (fillSrc acc) := by
+  have key : ∀ k, ∃ L, List.Perm L (accOf acc k) ∧ VChain (lookup init k) 0 L (lookup fin k) ∧
+      SrcFits (srcOf acc) 0 L := by
+    intro k
+    obtain ⟨L, hL, hch⟩ := hv k
+    refine ⟨L, hL, hch, srcFits_sorted _ [] L _ 0 _ hch rfl (by simp) fun a ha => ?_⟩
+    have hak : a.key = k := by
+      have := (List.mem_filter.1 (hL.mem_iff.1 ha)).2
+      simpa using this
+    unfold srcOf
+    refine maxT_congr fun x => ?_
+    simp only [List.nil_append, List.mem_map, List.mem_filter, decide_eq_true_eq, hak]
+    constructor
+    · rintro ⟨b, ⟨hb, hbk, hbt⟩, rfl⟩
+      exact ⟨b, ⟨hL.mem_iff.2 (List.mem_filter.2 ⟨hb, by simpa using hbk⟩), hbt⟩, rfl⟩
+    · rintro ⟨b, ⟨hb, hbt⟩, rfl⟩
+      have := List.mem_filter.1 (hL.mem_iff.1 hb)
+      exact ⟨b, ⟨this.1, by simpa using this.2, hbt⟩, rfl⟩
+  refine ⟨balanced_of_keys hinit fun k => ?_, ?_⟩
+  · obtain ⟨L, hL, hch, hs⟩ := key k
+    have hb := tchain_balance _ _ _ (tchain_of_vchain _ _ _ L _ hch hs)
+    have hfk : finOf (fillFin acc fin) k = ((lookup fin k).map (·, lastT 0 L)).toList := by
+      have hlast : lastOf acc k = lastT 0 L := by
+        rw [← maxT_chain hch]
+        have h0 : maxT (0 :: L.map (·.time)) = maxT (L.map (·.time)) := by
+          simp [maxT]
+        rw [h0, lastOf]
+        refine maxT_congr fun x => ?_
+        simp only [List.mem_map]
+        constructor
+        · rintro ⟨b, hb, rfl⟩; exact ⟨b, hL.mem_iff.2 hb, rfl⟩
+        · rintro ⟨b, hb, rfl⟩; exact ⟨b, hL.mem_iff.1 hb, rfl⟩
+      rw [← filter_init_of_nodup k _ fin hfin, ← hlast]
+      simp [finOf, fillFin, List.filter_map, List.map_map, Function.comp_def]
+      intro a b _ h
+      rw [h]
+    rw [hfk, accOf_fillSrc]
+    have hLm := hL.map (withSrc (srcOf acc))
+    exact (List.Perm.append_left _ (hLm.map Access.wtok)).symm.trans
+      (hb.trans (List.Perm.append_right _ (hLm.map Access.rtok)))
+  · intro a ha
+    obtain ⟨a0, ha0, rfl⟩ := List.mem_map.1 ha
+    obtain ⟨L, hL, hch, hs⟩ := key a0.key
+    exact src_lt hch hs a0 (hL.mem_iff.2 (List.mem_filter.2 ⟨ha0, by simp⟩))
 
 end Dsig.Piop.MemCheck
