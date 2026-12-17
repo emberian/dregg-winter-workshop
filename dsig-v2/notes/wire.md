@@ -446,7 +446,7 @@ checked five of its findings by reading]:
 * **F, other proof systems**: 25 files, 251 sites. `dsig-whir` re-exports `DIGEST_BYTES`,
   `Digest`, `MerkleTree` and `root_from_opening` (`dsig-whir/src/merkle.rs:8-9`) and its
   accounting is fixed at 400 bits (`schedule.rs:55`, `:79`); `dsig-piop`, `dsig-vulkan` (the GPU
-  twin of the tree), `dsig-dark-coord`'s proofs. `dsig-circle-p256` and `panzk-voleith` have
+  twin of the tree), `dsig-dark-coord`'s proofs. `dsig-sidecar` and `panzk-voleith` have
   their own trees.
 * **A, application digests**: 74 files, 1,627 sites. `Digest50` in `dsig-sheetpan` is an alias
   of `Digest` (`sorted_gap_nft.rs:53`); in `panzk-zkvm`, `panzk-zktls` and `dreggference-wire` it

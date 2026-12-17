@@ -9,7 +9,7 @@
 use std::time::Instant;
 
 use dsig_binfield::BinExt;
-use dsig_circle_p256::CircleLinkedProof;
+use dsig_sidecar::CircleLinkedProof;
 use dsig_realcrypto::p256_ecdsa::{Modulus, N as P256_N, ProjectivePoint, U256, divrem_wide, inv_mod, verify_prehash};
 use dsig_realcrypto::sha256::sha256;
 use dsig_slab::zk::set_force_general_position_fails_for_test;
@@ -243,8 +243,8 @@ fn unified_spine_and_circle_p256_passkey_hides_twin_and_rejects_mutations() {
         // Tampered Quad-GKR message rejected.
         let mut bad_gkr = proofs[0].clone();
         match &mut bad_gkr.p256 {
-            CircleLinkedProof::Everyday80 { gkr, .. } => gkr.layers[0].y_u += dsig_circle_p256::Fp256::ONE,
-            CircleLinkedProof::Standard128 { gkr, .. } => gkr.layers[0].y_u += dsig_circle_p256::Fp256Ext2::ONE,
+            CircleLinkedProof::Everyday80 { gkr, .. } => gkr.layers[0].y_u += dsig_sidecar::Fp256::ONE,
+            CircleLinkedProof::Standard128 { gkr, .. } => gkr.layers[0].y_u += dsig_sidecar::Fp256Ext2::ONE,
         }
         assert!(sys.verify_spine_with_profile(&stmt, profile, &bad_gkr).is_err());
 

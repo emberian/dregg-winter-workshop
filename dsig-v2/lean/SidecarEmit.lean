@@ -4,8 +4,8 @@ import Dsig.Sidecar.Bls.PairingWitness
 import Dsig.Sidecar.Bls.KeyWitness
 
 /-! `lake exe sidecar-emit [dir]`: writes the prime-field sidecar circuits (`.qcir`, format in
-`Dsig.Sidecar.QuadCircuit`) that `dsig-v2/crates/dsig-circle-p256` loads, by default into
-`../crates/dsig-circle-p256/circuits`. Each circuit's length and FNV-1a digest are pinned by
+`Dsig.Sidecar.QuadCircuit`) that `dsig-v2/crates/dsig-sidecar` loads, by default into
+`../crates/dsig-sidecar/circuits`. Each circuit's length and FNV-1a digest are pinned by
 `#guard`s next to its definition. `ed25519_tv1.wit` is the input vector of RFC 8032's first test
 vector (3343 field elements, 32 little-endian bytes each), on which the circuit holds;
 `ed25519_vectors.wit` the input vectors of that test, a Solana mainnet transaction signature and
@@ -53,7 +53,7 @@ def blsKeys (_ : Unit) : IO (List (String × ByteArray)) := do
     ("bls_keys_sepolia.wit", Bls.Key.Witness.encodeAll vs), ("bls_keys_1000.wit", Bls.Key.Witness.encodeAll ws)]
 
 def main (args : List String) : IO UInt32 := do
-  let dir := args.headD "../crates/dsig-circle-p256/circuits"
+  let dir := args.headD "../crates/dsig-sidecar/circuits"
   IO.FS.createDirAll dir
   for (name, bytes) in artifacts ++ (← blsKeys ()) do
     IO.FS.writeBinFile (dir ++ "/" ++ name) bytes

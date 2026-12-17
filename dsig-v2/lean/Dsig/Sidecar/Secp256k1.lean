@@ -565,7 +565,7 @@ theorem secp256k1Sidecar_ecrecover (hG : GroupLaw) (h : circuit.Holds input) :
 /-- **Batches.** `n ≥ 1` signatures in power-of-two blocks (`stack n circuit circuit.lgStride`):
 on every input on which the batch holds and every copy's slot `0` is one, each copy's block
 satisfies `Rel`. `h` is discharged by a sidecar proof of the batch, `hones` by the sidecar's
-linear claim pinning slot `0` of every input block to `1` (`dsig-circle-p256/src/sidecar.rs`),
+linear claim pinning slot `0` of every input block to `1` (`dsig-sidecar/src/sidecar.rs`),
 each up to that proof system's soundness error. -/
 theorem secp256k1Sidecar_batch_sound (n : Nat) (hn : 0 < n)
     (h : (stack n circuit circuit.lgStride).Holds input)
@@ -584,7 +584,7 @@ end Main
 
 /-! ## The artifact -/
 
-/-- The bytes the prover loads (`dsig-v2/crates/dsig-circle-p256/circuits/secp256k1_ecdsa.qcir`). -/
+/-- The bytes the prover loads (`dsig-v2/crates/dsig-sidecar/circuits/secp256k1_ecdsa.qcir`). -/
 def artifact : ByteArray := encode circuit
 
 #guard circuit.layers.length == 9

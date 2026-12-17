@@ -1,7 +1,7 @@
 /-!
 # `Dsig.Sidecar.QuadCircuit` — layered quadratic circuits over a prime field
 
-The circuits the prime-field sidecar prover (`dsig-v2/crates/dsig-circle-p256`, a layered
+The circuits the prime-field sidecar prover (`dsig-v2/crates/dsig-sidecar`, a layered
 quadratic GKR over a committed input vector) runs. The field is `Fin q`; `q` is a parameter.
 
 ## Shape
@@ -46,7 +46,7 @@ Entries of a layer come wire by wire (`out` ascending) and, within a wire, in te
 loader may sort and merge them. Every coefficient is the canonical residue below `q`. Input
 indices (`left`, `right` of GKR layer `D - 1`) are slot numbers, with slot `0` the one; the prover
 lays each copy's input block (slot `0` its one) in the committed vector as described in
-`dsig-circle-p256/src/sidecar.rs`.
+`dsig-sidecar/src/sidecar.rs`.
 
 `fnv1a64` (FNV-1a, 64-bit) is the digest the emitter pins.
 -/

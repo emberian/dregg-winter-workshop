@@ -12,7 +12,7 @@ dregg-tab = { workspace = true, features = ["alloc"] }
 dsig-binfield = { workspace = true }
 dsig-field = { workspace = true, features = ["std"] }
 dsig-piop = { workspace = true }
-dsig-circle-p256 = { workspace = true }
+dsig-sidecar = { workspace = true }
 dsig-realcrypto = { workspace = true }
 dsig-slab = { workspace = true }
 panzk-xorand = { path = "../panzk-xorand" }

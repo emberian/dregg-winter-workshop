@@ -71,7 +71,7 @@ root = "SheetpanPieces"
 name = "arx-emit"
 root = "ArxEmit"
 
-# Prime-field sidecar circuits (.qcir) for dsig-v2/crates/dsig-circle-p256/circuits.
+# Prime-field sidecar circuits (.qcir) for dsig-v2/crates/dsig-sidecar/circuits.
 [[lean_exe]]
 name = "sidecar-emit"
 root = "SidecarEmit"

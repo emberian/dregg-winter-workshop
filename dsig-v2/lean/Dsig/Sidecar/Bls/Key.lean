@@ -590,7 +590,7 @@ theorem aggregate_snoc (pks : List (Pt Fp)) (P : Pt Fp) :
 (`stack n circuit circuit.lgStride`), on an input on which the batch holds and
 
 * every copy's slot `0` is one (`hones`: discharged by the sidecar's linear claim pinning slot `0`
-  of every input block, `dsig-circle-p256/src/sidecar.rs`),
+  of every input block, `dsig-sidecar/src/sidecar.rs`),
 * copy 0's running sum in is `(1, 0, 0)`, the identity (`hstart`), and copy `c`'s sum in equals
   copy `c - 1`'s sum out for `1 ≤ c < n` (`hlink`): both discharged by the sidecar's chain pin
   (`Dsig.Sidecar.Succinct`, chained copies),
@@ -657,7 +657,7 @@ end Sound
 
 /-! ## The artifact -/
 
-/-- The bytes the prover loads (`dsig-v2/crates/dsig-circle-p256/circuits/bls_key.qcir`). -/
+/-- The bytes the prover loads (`dsig-v2/crates/dsig-sidecar/circuits/bls_key.qcir`). -/
 def artifact : ByteArray := encode circuit
 
 #guard circuit.layers.length == 1

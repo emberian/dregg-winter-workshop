@@ -4,7 +4,7 @@ import Dsig.Emit.P256.Spec
 /-!
 # Native `Circle-P256`: Circle Group Law, Explicit Witness Extraction, and Concrete Soundness
 
-Formalization backing `crates/dsig-circle-p256`:
+Formalization backing `crates/dsig-sidecar`:
 
 1. **Circle group `C(F_{p_256})`** (`x² + y² = 1` over `p_256 = 2^256 - 2^224 + 2^192 + 2^96 - 1`):
    * `p_256 + 1 = 2^96 * (2^160 - 2^128 + 2^96 + 1)` (`v_2(p_256 + 1) = 96`) and `p_256 % 4 = 3`.
@@ -454,7 +454,7 @@ def extractE  (w : CircleEcdsaWitness) : Nat := bitsToNat w.eBits
 def extractR  (w : CircleEcdsaWitness) : Nat := bitsToNat w.rBits
 def extractS  (w : CircleEcdsaWitness) : Nat := bitsToNat w.sBits
 
-/-- The exact algebraic constraints enforced by `dsig-circle-p256/src/ecdsa.rs` on `V_9`. -/
+/-- The exact algebraic constraints enforced by `dsig-sidecar/src/ecdsa.rs` on `V_9`. -/
 structure CircleEcdsaSat (Q : Nat × Nat) (e : Nat) (w : CircleEcdsaWitness) : Prop where
   len_qx   : w.qxBits.length = 256
   len_qy   : w.qyBits.length = 256
@@ -855,7 +855,7 @@ theorem circleBaseFold_classical_sound
   have hrbr := (hR s hmca).1
   exact Frac.le_trans (hC s s.rbrBound hrbr) hrom
 
-/-! ### Deployed Schedules (Mirrored Verbatim from `crates/dsig-circle-p256/src/basefold.rs`) -/
+/-! ### Deployed Schedules (Mirrored Verbatim from `crates/dsig-sidecar/src/basefold.rs`) -/
 
 def everyday80Standalone : CircleBaseFoldSchedule :=
   { name := "everyday80-standalone", profileTag := 0, logDeg := 12, logInvRate := 5, fold0 := 3,
@@ -971,7 +971,7 @@ theorem everyday80_fails_as_qrom128 :
     ({ everyday80Standalone with qromLogT := 64, targetBits := 128 } : CircleBaseFoldSchedule).check = false := by
   decide +kernel
 
-/-! ### Pinned Descriptors (Checked Byte-for-Byte by Rust `dsig-circle-p256`) -/
+/-! ### Pinned Descriptors (Checked Byte-for-Byte by Rust `dsig-sidecar`) -/
 
 /--
 info: circle-p256 name=everyday80-standalone profile=0 log_deg=12 log_inv_rate=5 fold0=3 queries=73 grind=20 digest_bytes=32 salt_bytes=16 ext_deg=1 list_m=8 qrom_log_t=40 target_bits=80

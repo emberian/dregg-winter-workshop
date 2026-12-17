@@ -1,5 +1,5 @@
 [package]
-name = "dsig-circle-p256"
+name = "dsig-sidecar"
 description = "Prime-field sidecar prover: layered quadratic GKR and hiding BaseFold over circle (P-256) and elliptic-curve FFT domains (2^255-19, secp256k1, BLS12-381), Lean-emitted circuits, GF(2^128) MAC link to the binary prover"
 version.workspace = true
 edition.workspace = true

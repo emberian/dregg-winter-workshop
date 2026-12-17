@@ -9,13 +9,13 @@ The linked route proves `n` signatures with two provers:
 * the binary prover (`dsig_slab::slab_circuit`) proves `HashCircuit.hashCircuit`: for each
   signature, `k = SHA-512(R ‖ A ‖ msg) mod L` and the words of `A_enc` and `R_enc`, with the
   padded `R ‖ A ‖ msg` as public words (`HashCircuit.sat_bytes`);
-* the sidecar prover (`dsig-v2/crates/dsig-circle-p256`) proves
+* the sidecar prover (`dsig-v2/crates/dsig-sidecar`) proves
   `stack n Ed25519.circuit Ed25519.circuit.lgStride` over `GF(2^255 - 19)`, `n` copies in
   power-of-two blocks with every block's slot `0` pinned to one: for each copy, `Core` of its
   committed bits of `A_enc`, `R_enc`, `k` and `S` (`Ed25519.ed25519Sidecar_batch_sound`);
 * a MAC over `GF(2^128)` ties the two: both provers commit the 768 bits `A_enc | R_enc | k` of
   every signature, and after both commitments the MAC `m = Σ a_j X_j + b` is revealed with
-  challenges drawn after both roots (`dsig-circle-p256/src/mac_link.rs`, binary side
+  challenges drawn after both roots (`dsig-sidecar/src/mac_link.rs`, binary side
   `panzk/crates/panzk-passkey/src/mac.rs`).
 
 `linked_verifyStrict` composes them: each signature satisfies `Spec.VerifyStrict` with its own
@@ -132,10 +132,10 @@ Who discharges each hypothesis:
 * `hlen`: the receiver, from the public statement's bytes;
 * `hbin`: a proof of `hashCircuit (counts sigs)` for `statement sigs` (`dsig_slab::slab_circuit`),
   up to that proof system's soundness error;
-* `hside`: a proof of `stack n Ed25519.circuit Ed25519.circuit.lgStride` (`dsig-circle-p256`),
+* `hside`: a proof of `stack n Ed25519.circuit Ed25519.circuit.lgStride` (`dsig-sidecar`),
   up to that proof system's soundness error;
 * `hones`: the sidecar's linear claim pinning slot `0` of every input block to `1`
-  (`dsig-circle-p256/src/sidecar.rs`), up to that proof system's soundness error;
+  (`dsig-sidecar/src/sidecar.rs`), up to that proof system's soundness error;
 * `hmac`: the MAC check. Both commitments are fixed before the challenges are drawn, and
   `PanZk.Passkey.mac_passkey_reps_sound` (`panzk/lean/PanZk/Passkey/MacLink.lean`) bounds the
   challenge draws on which different 768-bit strings give equal MACs over three repetitions:
@@ -170,7 +170,7 @@ theorem linked_verifyStrict {sigs : List Signed} {w : Nat → BitVec 64} {input 
 /-! ## The public-inputs form
 
 A standalone proof pins every copy's public slots `1 .. 1024` (`A_enc`, `R_enc`, `k`, `S`) to
-values the verifier supplies, each 256-bit value as two 128-bit chunks (`dsig-circle-p256`
+values the verifier supplies, each 256-bit value as two 128-bit chunks (`dsig-sidecar`
 `sidecar.rs`). With `k` computed by the verifier from the signature's bytes, that is a statement
 about the exact signature: no binary proof and no MAC are needed. -/
 
@@ -199,7 +199,7 @@ its exact bytes.
 Who discharges each hypothesis:
 
 * `hlen`, `hn`: the receiver, from the signatures' bytes;
-* `hside`, `hones`, `hpin`: a standalone proof of `stack n Ed25519.circuit` (`dsig-circle-p256`
+* `hside`, `hones`, `hpin`: a standalone proof of `stack n Ed25519.circuit` (`dsig-sidecar`
   `sidecar.rs`, `ed25519::verify_batch` with each signature's key, `R`, `k` and `S`), up to that
   proof system's soundness error: `hones` and `hpin` are its linear claim's pins (one claim per
   copy and chunk, combined with random weights, so they hold except with the probability that a

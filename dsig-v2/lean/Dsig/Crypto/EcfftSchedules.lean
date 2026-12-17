@@ -3,7 +3,7 @@ import Dsig.Crypto.CircleP256
 /-!
 # BaseFold schedules over elliptic-curve FFT domains
 
-The sidecar prover (`crates/dsig-circle-p256`, modules `ecfft` and `fields`) commits over primes
+The sidecar prover (`crates/dsig-sidecar`, modules `ecfft` and `fields`) commits over primes
 with no large power of two in `p ± 1` (`2^255 - 19`, secp256k1's prime, BLS12-381's base field)
 by folding over an elliptic-curve FFT tree (Ben-Sasson, Carmon, Kopparty, Levit, ECFFT part II,
 Appendix B). Each layer's code is a (generalized) Reed–Solomon code on the layer's `x`-coordinates,
