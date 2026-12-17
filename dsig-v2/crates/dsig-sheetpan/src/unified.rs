@@ -967,7 +967,8 @@ impl<'a> UnifiedStepCo<'a> {
         }, &mut cross);
         let (rounds, point) = cross.rounds(LABEL_UNI_INNER, tx);
         phase.lap("uni/weights projected, six rounds");
-        let mut weights = vec![BinExt::ZERO; table.words.len()];
+        // One weight per word of the table (80 MiB at 2^27 bits), zeroed and first touched by the pool.
+        let mut weights = par::fill_vec(table.words.len(), BinExt::ZERO, 1 << 14, |_, _| {});
         let mut bound = crate::weight_sink::Bound::new(&point, &mut weights);
         let mut drawn = draws.iter().copied();
         self.add_weights(table.layout, &sent, &mut |n| drawn.by_ref().take(n).collect(), &mut bound);
@@ -1248,8 +1249,17 @@ impl<'a> UnifiedStepCo<'a> {
             let tau_tail_bit = draw(SLOT_BIT_VARS);
             let tau_tail_slot_all = draw(max_sv);
             let tau_tail_lane_all = draw(max_lv);
-            let tail_bits = eq_table(&tau_tail_bit[..BIT_VARS]);
+            let tail_bits: [BinExt; 64] = eq_table(&tau_tail_bit[..BIT_VARS]).try_into().expect("six variables");
             let tail_words = eq_table(&tau_tail_bit[BIT_VARS..]);
+            let tail_grid: Vec<(usize, BinExt)> = ((BINEXT_BITS >> BIT_VARS)..tail_words.len()).map(|b| (b, tail_words[b])).collect();
+            let mut x_basis = [BinExt::ZERO; 64];
+            expand_gf64_frob_weights(&mut x_basis, 0, BinExt::ONE);
+            let mut y = BinExt::ONE;
+            let y_powers: Vec<(usize, BinExt)> = (0..BINEXT_BITS >> BIT_VARS).map(|k| {
+                let v = (k, y);
+                y = y.mul_y();
+                v
+            }).collect();
             // `(word, f, coeff)`: `coeff * (X^j)^{2^f}` at bit `j` of `word`, over all regions.
             let mut frob_words: Vec<(usize, u16, BinExt)> = Vec::new();
 
@@ -1309,13 +1319,10 @@ impl<'a> UnifiedStepCo<'a> {
                         }
                     }
                 }
-                w_table.add_extension_product(1, |add| {
-                    for (dst, &coeff) in slot_id.iter().enumerate() {
-                        if coeff != BinExt::ZERO {
-                            add((seg_bit_start + (dst << SLOT_BIT_VARS)) >> BIT_VARS, coeff);
-                        }
-                    }
-                });
+                // A slot's own value weighs bit `64 k + j` by `Y^k X^j`: five words of the X basis.
+                let seg_word_start = seg_bit_start >> BIT_VARS;
+                let slot_words = 1usize << (SLOT_BIT_VARS - BIT_VARS);
+                w_table.add_word_grid(&x_basis, seg_word_start, slot_words, &slot_id, &y_powers);
                 // A Frobenius image weighs bit `64 k + j` of its slot by
                 // `(Y^{2^f})^k (X^{2^f})^j`: five word terms of the X basis of `f mod 64`.
                 frob_acc.sort_unstable_by_key(|&(d, f, _)| (f, d));
@@ -1362,26 +1369,20 @@ impl<'a> UnifiedStepCo<'a> {
                 let eq_ts = eq_table(tau_tail_slot);
                 let eq_tl = eq_table(tau_tail_lane);
                 let (t_start, t_end) = reg.tail_lane_range();
-                // Canonical extension tails consist of three complete
-                // words. The low six equality coordinates are shared.
-                w_table.add_word_product(&tail_bits, |add| {
-                    for l in t_start..t_end {
-                        let gl = sc * g3 * eq_tl[l];
-                        for s in 0..n_slots {
-                            if reg.is_packed_gf64_slot(s) {
-                                continue;
-                            }
-                            let es = gl * eq_ts[s];
-                            if es == BinExt::ZERO {
-                                continue;
-                            }
-                            let base = (seg_bit_start + (((l << reg.slot_vars) | s) << SLOT_BIT_VARS)) >> BIT_VARS;
-                            for b in (BINEXT_BITS >> BIT_VARS)..tail_words.len() {
-                                add(&[base + b], es * tail_words[b]);
-                            }
+                // Canonical extension tails consist of three complete words, each slot's weighed
+                // by its lane's and its own equality factor. The low six coordinates are shared.
+                let lane_factors: Vec<BinExt> = (0..n_lanes).map(|l| {
+                    if (t_start..t_end).contains(&l) { sc * g3 * eq_tl[l] } else { BinExt::ZERO }
+                }).collect();
+                let tail_rows = par::fill_vec(n_lanes * n_slots, BinExt::ZERO, 1 << 12, |off, part| {
+                    for (i, row) in part.iter_mut().enumerate() {
+                        let (l, s) = ((off + i) >> reg.slot_vars, (off + i) & (n_slots - 1));
+                        if !reg.is_packed_gf64_slot(s) {
+                            *row = lane_factors[l] * eq_ts[s];
                         }
                     }
                 });
+                w_table.add_word_grid(&tail_bits, seg_bit_start >> BIT_VARS, 1 << (SLOT_BIT_VARS - BIT_VARS), &tail_rows, &tail_grid);
             }
             add_frob_words(w_table, frob_words);
         }
