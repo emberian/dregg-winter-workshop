@@ -10,10 +10,12 @@
 //! registry slots or the number of hops.
 //!
 //! **Principals.** Each principal is an `ML-DSA-44` verifying key, enrolled as the index its
-//! bytes name ([`ZkCapFoldAuthenticator::enroll`], [`PrincipalGenesis::of_key`]); the
+//! bytes name ([`ZkCapFoldAuthenticator::enroll`], [`dregg_authmesh::PrincipalGenesis::of_key`]); the
 //! authenticator answers for the key's commitment at that index
-//! ([`CallAuthenticator::key_commit`]), so a consumer can pin a principal by its key. A call tag
-//! is that key's signature over the call message ([`ZkCapFoldAuthenticator::tag`]).
+//! ([`CallAuthenticator::key_commit`]), so a consumer can pin a principal by its key. The keys
+//! and their tags are an [`Mldsa44Keyring`]'s: a call tag is the key's `ML-DSA-44` signature,
+//! under [`MLDSA44_AUTH_CONTEXT`], over the host-bound call message
+//! ([`ZkCapFoldAuthenticator::tag`]), the tag every Authmesh verifier checks.
 //!
 //! **Roots.** A principal's root capability is pinned by its digest, together with the objects
 //! its grants are about ([`ZkCapFoldAuthenticator::pin_root`]); its holder must be the
@@ -32,15 +34,13 @@
 
 use std::collections::BTreeMap;
 
-use dsig_field::keccak::turboshake256;
+use dreggference_wire::mldsa44::MLDSA44_PK_LEN;
 use qsag_cred::cap_fold::{CapFoldCircuit, CapFoldError, CapPresentation, CapRecord, RegDigest};
-use qsag_cred::tab::{PqSignature, PqVerifierKey, TabSigner};
+use qsag_cred::tab::{PqVerifierKey, TabSigner};
 
-use dregg_authmesh::{IdCommit, PrincipalGenesis};
+use dregg_authmesh::{IdCommit, MLDSA44_AUTH_CONTEXT, Mldsa44Keyring};
 
 use crate::bushel_host::{AuthGrant, CallAuthenticator, Digest50, GrantScope, PrincipalId};
-
-const DOM_CALL_TAG: &[u8] = b"bushel.authmesh.pq-call/v1";
 
 /// Why the authenticator refused to enroll, pin or tag.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -60,16 +60,25 @@ fn party_words(id: &[u8; 32]) -> [u64; 4] {
     core::array::from_fn(|j| u64::from_le_bytes(id[8 * j..8 * j + 8].try_into().unwrap()))
 }
 
-fn call_digest(message: &[u8]) -> [u8; 32] {
-    let mut out = [0u8; 32];
-    turboshake256(message, 0x1F, &mut out);
-    out
+/// Enroll the `ML-DSA-44` key of `vk` in `keys` as the principal its bytes name
+/// ([`Mldsa44Keyring::enroll_key`]), and say which that is.
+fn enroll_vk(keys: &mut Mldsa44Keyring, vk: &PqVerifierKey) -> Result<PrincipalId, ZkAuthError> {
+    let PqVerifierKey::MlDsa44 { public_key } = vk else {
+        return Err(ZkAuthError::NotMlDsa44);
+    };
+    let key = <[u8; MLDSA44_PK_LEN]>::try_from(public_key.as_slice()).map_err(|_| ZkAuthError::NotMlDsa44)?;
+    keys.enroll_key(key).ok_or(ZkAuthError::IndexHeld)
+}
+
+/// The verifying key enrolled as `principal`, in the form a presentation names its holder by.
+fn enrolled_vk(keys: &Mldsa44Keyring, principal: PrincipalId) -> Option<PqVerifierKey> {
+    keys.key(principal).map(|key| PqVerifierKey::MlDsa44 { public_key: key.to_vec() })
 }
 
 /// Post-quantum call tags and zero-knowledge folded capability presentations.
 pub struct ZkCapFoldAuthenticator {
     circuit: CapFoldCircuit,
-    principals: BTreeMap<PrincipalId, PqVerifierKey>,
+    keys: Mldsa44Keyring,
     roots: BTreeMap<PrincipalId, ([u8; 50], GrantScope)>,
     registry_root: RegDigest,
 }
@@ -78,29 +87,19 @@ impl ZkCapFoldAuthenticator {
     /// Load the pinned circuit; presentations are checked against `registry_root`.
     pub fn new(registry_root: RegDigest) -> Result<Self, ZkAuthError> {
         let circuit = CapFoldCircuit::load().map_err(ZkAuthError::Circuit)?;
-        Ok(Self { circuit, principals: BTreeMap::new(), roots: BTreeMap::new(), registry_root })
+        Ok(Self { circuit, keys: Mldsa44Keyring::new(), roots: BTreeMap::new(), registry_root })
     }
 
-    /// Enroll `vk` as the principal its bytes name ([`PrincipalGenesis::of_key`] of the encoded
-    /// public key), and say which that is. Enrolling a key again is a no-op; a key whose index
-    /// another key holds is refused.
+    /// Enroll `vk` as the principal its bytes name ([`Mldsa44Keyring::enroll_key`]), and say
+    /// which that is. Enrolling a key again is a no-op; a key whose index another key holds is
+    /// refused.
     pub fn enroll(&mut self, vk: PqVerifierKey) -> Result<PrincipalId, ZkAuthError> {
-        let PqVerifierKey::MlDsa44 { public_key } = &vk else {
-            return Err(ZkAuthError::NotMlDsa44);
-        };
-        let principal = PrincipalGenesis::of_key(public_key).id();
-        match self.principals.get(&principal) {
-            Some(held) if *held != vk => Err(ZkAuthError::IndexHeld),
-            _ => {
-                self.principals.insert(principal, vk);
-                Ok(principal)
-            }
-        }
+        enroll_vk(&mut self.keys, &vk)
     }
 
     /// Pin `root` as the capability `principal` grants from, about the objects of `scope`.
     pub fn pin_root(&mut self, principal: PrincipalId, root: &CapRecord, scope: GrantScope) -> Result<(), ZkAuthError> {
-        let vk = self.principals.get(&principal).ok_or(ZkAuthError::UnknownPrincipal)?;
+        let vk = enrolled_vk(&self.keys, principal).ok_or(ZkAuthError::UnknownPrincipal)?;
         if party_words(&vk.party_id()) != root.holder {
             return Err(ZkAuthError::RootHolderMismatch);
         }
@@ -113,12 +112,13 @@ impl ZkCapFoldAuthenticator {
         self.registry_root = registry_root;
     }
 
-    /// The tag `signer` puts on a call message.
-    pub fn tag(signer: &mut TabSigner, message: &Digest50) -> Result<Vec<u8>, ZkAuthError> {
-        match signer.sign(DOM_CALL_TAG, &call_digest(message)) {
-            Ok(PqSignature::MlDsa44(sig)) => Ok(sig),
-            Ok(PqSignature::WotsFanout64(_)) => Err(ZkAuthError::NotMlDsa44),
-            Err(_) => Err(ZkAuthError::SigningFailed),
+    /// The tag `signer` puts on `message`, a host-bound message
+    /// ([`host_bound_message`](crate::bushel_host::host_bound_message)): its `ML-DSA-44`
+    /// signature under [`MLDSA44_AUTH_CONTEXT`], which [`Mldsa44Keyring`] checks.
+    pub fn tag(signer: &TabSigner, message: &Digest50) -> Result<Vec<u8>, ZkAuthError> {
+        match signer {
+            TabSigner::MlDsa44(key) => key.sign_message(MLDSA44_AUTH_CONTEXT, message).map_err(|_| ZkAuthError::SigningFailed),
+            TabSigner::WotsFanout64(_) => Err(ZkAuthError::NotMlDsa44),
         }
     }
 }
@@ -127,16 +127,13 @@ impl CallAuthenticator for ZkCapFoldAuthenticator {
     type Folded = CapPresentation;
 
     fn verify(&self, principal: PrincipalId, message: &[u8], tag: &[u8]) -> bool {
-        self.principals
-            .get(&principal)
-            .is_some_and(|vk| vk.verify(DOM_CALL_TAG, &call_digest(message), &PqSignature::MlDsa44(tag.to_vec())))
+        self.keys.verify(principal, message, tag)
     }
 
     fn verify_folded(&self, root: PrincipalId, caller: PrincipalId, message: &Digest50, proof: &CapPresentation)
     -> Option<AuthGrant> {
         let (root_digest, scope) = self.roots.get(&root)?;
-        let vk = self.principals.get(&caller)?;
-        if proof.holder_vk != *vk {
+        if Some(&proof.holder_vk) != enrolled_vk(&self.keys, caller).as_ref() {
             return None;
         }
         let (offset, cap, expiry_era, ops_mask) =
@@ -145,10 +142,7 @@ impl CallAuthenticator for ZkCapFoldAuthenticator {
     }
 
     fn key_commit(&self, principal: PrincipalId) -> Option<IdCommit> {
-        match self.principals.get(&principal)? {
-            PqVerifierKey::MlDsa44 { public_key } => Some(PrincipalGenesis::of_key(public_key).commit()),
-            PqVerifierKey::WotsFanout64 { .. } => None,
-        }
+        self.keys.key_commit(principal)
     }
 }
 
@@ -162,7 +156,7 @@ pub struct ZkUniformBlindVcAuthenticator {
     issuer_freshness: Option<crate::uniform_blind_vc::IssuerFreshnessPolicy>,
     current_slot: u64,
     profile: dsig_binfield::BinZkProfile,
-    principals: BTreeMap<PrincipalId, PqVerifierKey>,
+    keys: Mldsa44Keyring,
     roots: BTreeMap<PrincipalId, ([u8; 32], GrantScope)>,
     registry_root: [u8; 32],
 }
@@ -180,7 +174,7 @@ impl ZkUniformBlindVcAuthenticator {
             issuer_freshness: None,
             current_slot: 0,
             profile,
-            principals: BTreeMap::new(),
+            keys: Mldsa44Keyring::new(),
             roots: BTreeMap::new(),
             registry_root,
         })
@@ -199,12 +193,11 @@ impl ZkUniformBlindVcAuthenticator {
         self.current_slot = current_slot;
     }
 
-    pub fn enroll(&mut self, principal: PrincipalId, vk: PqVerifierKey) -> Result<(), ZkAuthError> {
-        if !matches!(vk, PqVerifierKey::MlDsa44 { .. }) {
-            return Err(ZkAuthError::NotMlDsa44);
-        }
-        self.principals.insert(principal, vk);
-        Ok(())
+    /// Enroll `vk` as the principal its bytes name ([`Mldsa44Keyring::enroll_key`]), and say
+    /// which that is. Enrolling a key again is a no-op; a key whose index another key holds is
+    /// refused.
+    pub fn enroll(&mut self, vk: PqVerifierKey) -> Result<PrincipalId, ZkAuthError> {
+        enroll_vk(&mut self.keys, &vk)
     }
 
     pub fn pin_root(
@@ -213,7 +206,7 @@ impl ZkUniformBlindVcAuthenticator {
         root: &crate::uniform_blind_vc::UniformCapRecord,
         scope: GrantScope,
     ) -> Result<(), ZkAuthError> {
-        let vk = self.principals.get(&principal).ok_or(ZkAuthError::UnknownPrincipal)?;
+        let vk = enrolled_vk(&self.keys, principal).ok_or(ZkAuthError::UnknownPrincipal)?;
         if vk.party_id() != root.holder {
             return Err(ZkAuthError::RootHolderMismatch);
         }
@@ -230,9 +223,11 @@ impl CallAuthenticator for ZkUniformBlindVcAuthenticator {
     type Folded = crate::uniform_blind_vc::UniformBlindVcPresentation;
 
     fn verify(&self, principal: PrincipalId, message: &[u8], tag: &[u8]) -> bool {
-        self.principals
-            .get(&principal)
-            .is_some_and(|vk| vk.verify(DOM_CALL_TAG, &call_digest(message), &PqSignature::MlDsa44(tag.to_vec())))
+        self.keys.verify(principal, message, tag)
+    }
+
+    fn key_commit(&self, principal: PrincipalId) -> Option<IdCommit> {
+        self.keys.key_commit(principal)
     }
 
     fn verify_folded(
@@ -243,8 +238,7 @@ impl CallAuthenticator for ZkUniformBlindVcAuthenticator {
         proof: &Self::Folded,
     ) -> Option<AuthGrant> {
         let (root_digest, scope) = self.roots.get(&root)?;
-        let vk = self.principals.get(&caller)?;
-        if proof.holder_vk != *vk {
+        if Some(&proof.holder_vk) != enrolled_vk(&self.keys, caller).as_ref() {
             return None;
         }
         let freshness = self.issuer_freshness?;
@@ -279,6 +273,7 @@ impl CallAuthenticator for ZkUniformBlindVcAuthenticator {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dregg_authmesh::PrincipalGenesis;
     use crate::bushel_host::{
         AnchorView, AuthFailure, BushelHost, BushelId, CallAuthority, CallEvidence, FloorChecker, HostOp, InstanceId,
         META_BUSHEL_ID, MetaState, OrderingDomain, Refusal, SignedCall, TAB_SETTLE_BIT, TabOp, TabParams, TabRefusal,
@@ -322,8 +317,22 @@ mod tests {
         circuit: CapFoldCircuit,
     }
 
-    fn class() -> MetaState {
-        class_of(ADMIN)
+    /// The signer the uniform-credential tests give the party labelled `label`.
+    fn uniform_signer(label: PrincipalId) -> TabSigner {
+        TabSigner::mldsa44([label as u8 + 10; 32])
+    }
+
+    /// The principal a signer's key names.
+    fn key_id(signer: &TabSigner) -> PrincipalId {
+        let PqVerifierKey::MlDsa44 { public_key } = signer.verifier_key() else {
+            unreachable!("an ML-DSA-44 signer")
+        };
+        PrincipalGenesis::of_key(&public_key).id()
+    }
+
+    /// The principal of `uniform_signer(label)`.
+    fn uid(label: PrincipalId) -> PrincipalId {
+        key_id(&uniform_signer(label))
     }
 
     fn class_of(controller: PrincipalId) -> MetaState {
@@ -495,7 +504,8 @@ mod tests {
             UniformCapRegistry, issuer_pk_digest, vc_attr_leaf,
         };
         let mut signers: BTreeMap<PrincipalId, TabSigner> =
-            [ADMIN, PAYER, MID, PAYEE].into_iter().map(|p| (p, TabSigner::mldsa44([p as u8 + 10; 32]))).collect();
+            [ADMIN, PAYER, MID, PAYEE].into_iter().map(|p| (uid(p), uniform_signer(p))).collect();
+        let (admin, payer, mid_p, payee) = (uid(ADMIN), uid(PAYER), uid(MID), uid(PAYEE));
         let mut issuer = TabSigner::mldsa44([0x77; 32]);
         let attrs = [25u64, 9001, 100, 777, 1337, 99];
         let holder_blind = [11u64, 22, 33];
@@ -505,12 +515,12 @@ mod tests {
         cred_tree.set_leaf(5, attr_leaf).unwrap();
         let att = IssuerRootAttestation::sign(&mut issuer, 7, cred_tree.root()).unwrap();
 
-        let root = UniformCapRecord::root(signers[&PAYER].party_id(), 0, 1_000, 1_000, u64::MAX, [1, 2]);
+        let root = UniformCapRecord::root(signers[&payer].party_id(), 0, 1_000, 1_000, u64::MAX, [1, 2]);
         let mut registry = UniformCapRegistry::new();
         registry.add_root(root);
-        let mid = UniformCapRecord::child_of(&root, signers[&MID].party_id(), 0, 800, 900, SETTLE | 0b110, [3, 4]);
-        let leaf = UniformCapRecord::child_of(&mid, signers[&PAYEE].party_id(), 0, 500, 900, SETTLE, [5, 6]);
-        for (grantor, parent, child) in [(PAYER, root, mid), (MID, mid, leaf)] {
+        let mid = UniformCapRecord::child_of(&root, signers[&mid_p].party_id(), 0, 800, 900, SETTLE | 0b110, [3, 4]);
+        let leaf = UniformCapRecord::child_of(&mid, signers[&payee].party_id(), 0, 500, 900, SETTLE, [5, 6]);
+        for (grantor, parent, child) in [(payer, root, mid), (mid_p, mid, leaf)] {
             let s = signers.get_mut(&grantor).unwrap();
             let sig = UniformCapRegistry::sign_grant(s, &child).unwrap();
             registry.admit(&parent, &child, &s.verifier_key(), &sig).unwrap();
@@ -518,19 +528,19 @@ mod tests {
 
         let mut auth = ZkUniformBlindVcAuthenticator::new(issuer.verifier_key(), registry.root(), profile).unwrap();
         auth.pin_issuer_snapshot(cred_tree.root(), 7);
-        for (p, s) in &signers {
-            auth.enroll(*p, s.verifier_key()).unwrap();
+        for s in signers.values() {
+            auth.enroll(s.verifier_key()).unwrap();
         }
-        auth.pin_root(PAYER, &root, GrantScope::Object(TAB_BUSHEL, 1)).unwrap();
-        let mut host = BushelHost::new(auth, AnyFloor, class(), AnchorView { root_era: 0, now_era: 0 })
+        auth.pin_root(payer, &root, GrantScope::Object(TAB_BUSHEL, 1)).unwrap();
+        let mut host = BushelHost::new(auth, AnyFloor, class_of(admin), AnchorView { root_era: 0, now_era: 0 })
             .with_zk_profile(profile);
 
         let mut deployment = crate::wire::WireWriter::new();
         if require_quote {
             assert!(host.bind_pay_vaults(*host.host_id()));
             // Only deployment pins. In particular, the hidden intermediate never enrolls on the new host.
-            for key in [issuer.verifier_key(), signers[&ADMIN].verifier_key(),
-                        signers[&PAYER].verifier_key(), signers[&PAYEE].verifier_key()] {
+            for key in [issuer.verifier_key(), signers[&admin].verifier_key(),
+                        signers[&payer].verifier_key(), signers[&payee].verifier_key()] {
                 let PqVerifierKey::MlDsa44 { public_key } = key else { unreachable!() };
                 deployment.blob(&public_key);
             }
@@ -560,15 +570,15 @@ mod tests {
             c
         };
 
-        let reg = make_own(&host, &mut signers, ADMIN, (META_BUSHEL_ID, TAB_BUSHEL), 0, HostOp::Register { genesis: class(), cert: vec![3u8; 50] });
+        let reg = make_own(&host, &mut signers, admin, (META_BUSHEL_ID, TAB_BUSHEL), 0, HostOp::Register { genesis: class_of(admin), cert: vec![3u8; 50] });
         assert!(host.register_bushel(&reg).unwrap().accepted().is_some());
-        let params = TabParams { asset: TAB_BUSHEL, budget: 1000, grace: 10, expiry: 100, payer: PAYER, payee: PAYEE };
-        let open = make_own(&host, &mut signers, PAYER, (TAB_BUSHEL, 1), 0, HostOp::OpenTab(params));
+        let params = TabParams { asset: TAB_BUSHEL, budget: 1000, grace: 10, expiry: 100, payer, payee };
+        let open = make_own(&host, &mut signers, payer, (TAB_BUSHEL, 1), 0, HostOp::OpenTab(params));
         assert!(host.submit(&open).unwrap().accepted().is_some());
 
         let draft = SignedCall {
-            caller: PAYEE,
-            root: PAYER,
+            caller: payee,
+            root: payer,
             authority: CallAuthority::<()>::Folded(()),
             evidence: CallEvidence::default(),
             bushel_id: TAB_BUSHEL,
@@ -597,7 +607,7 @@ mod tests {
         let circuit = UniformBlindVcCircuit::load().unwrap();
         let mut prove = |host: &BushelHost<ZkUniformBlindVcAuthenticator, AnyFloor>, draft: SignedCall<()>, seed| {
             let msg = host.signing_message(&draft.message());
-            let holder = signers.get_mut(&PAYEE).unwrap();
+            let holder = signers.get_mut(&payee).unwrap();
             let pres = circuit.present(&wit, &registry, att.clone(), holder, &msg, profile, [seed; 32]).unwrap();
             assert!(pres.zk_proof_bytes() < 280 * 1024);
             let mut call = draft.with_authority(CallAuthority::Folded(pres));
@@ -606,13 +616,13 @@ mod tests {
         };
         let mut call = prove(&host, draft.clone(), 0x42);
         if require_quote {
-            let condition = ThirdPartyCaveat { verifier: ADMIN, caveat_id: 191 };
+            let condition = ThirdPartyCaveat { verifier: admin, caveat_id: 191 };
             let target = (TAB_BUSHEL, 1);
-            let (terms, transcript) = discharge_pqtlsn(ADMIN, condition.caveat_id);
+            let (terms, transcript) = discharge_pqtlsn(admin, condition.caveat_id);
             let digest = terms.digest();
             assert!(terms.request_template.is_some());
-            assert_eq!(host.require_delegated_oracle(PAYER, target, condition, &digest), Err(AuthFailure::BadOracleCaveat));
-            let mut notary = TabSigner::mldsa44([ADMIN as u8 + 10; 32]);
+            assert_eq!(host.require_delegated_oracle(payer, target, condition, &digest), Err(AuthFailure::BadOracleCaveat));
+            let mut notary = uniform_signer(ADMIN);
             let tag = ZkCapFoldAuthenticator::tag(&mut notary, &host.signing_message(&digest)).unwrap();
             deployment.u8(terms.seat_pins.len() as u8);
             for pin in &terms.seat_pins {
@@ -629,18 +639,18 @@ mod tests {
             let alternate_digest = alternative.digest();
             let alternate_tag = ZkCapFoldAuthenticator::tag(&mut notary, &host.signing_message(&alternate_digest)).unwrap();
             changed_terms.register_pqtlsn_oracle_caveat(alternative, &alternate_tag).unwrap();
-            changed_terms.require_delegated_oracle(PAYER, target, condition, &alternate_digest).unwrap();
+            changed_terms.require_delegated_oracle(payer, target, condition, &alternate_digest).unwrap();
             host.register_pqtlsn_oracle_caveat(terms, &tag).unwrap();
             let mut wrong_object = host.clone();
-            wrong_object.require_delegated_oracle(PAYER, (TAB_BUSHEL, 2), condition, &digest).unwrap();
+            wrong_object.require_delegated_oracle(payer, (TAB_BUSHEL, 2), condition, &digest).unwrap();
             let no_gate = host.clone();
-            assert_eq!(host.require_delegated_oracle(PAYER, target, condition, &[0; 50]), Err(AuthFailure::BadOracleCaveat));
-            host.require_delegated_oracle(PAYER, target, condition, &digest).unwrap();
+            assert_eq!(host.require_delegated_oracle(payer, target, condition, &[0; 50]), Err(AuthFailure::BadOracleCaveat));
+            host.require_delegated_oracle(payer, target, condition, &digest).unwrap();
             let refused = Some(Refusal::Auth(AuthFailure::BadOracleTranscript));
             assert_eq!(host.submit(&call).unwrap().refusal(), refused);
             let mut authorize = |host: &BushelHost<ZkUniformBlindVcAuthenticator, AnyFloor>, mut d: SignedCall<()>, bind, seed| {
                 let token = DischargeToken {
-                    verifier: ADMIN, caveat_id: condition.caveat_id, subject: PAYEE,
+                    verifier: admin, caveat_id: condition.caveat_id, subject: payee,
                     target_scope: GrantScope::Object(TAB_BUSHEL, 1), discharge_nonce: 73,
                     call_bind: bind, expiry_era: 9,
                 };
@@ -658,7 +668,7 @@ mod tests {
             let changed = authorize(&host, other, bind, 0x44);
             assert_eq!(host.submit(&changed).unwrap().refusal(), refused);
             assert_eq!(host.tab(TAB_BUSHEL, 1).unwrap().settled, 0);
-            assert!(!host.discharge_consumed(ADMIN, 73));
+            assert!(!host.discharge_consumed(admin, 73));
             call = authorize(&host, draft.clone(), bind, 0x45);
             if let CallAuthority::Folded(p) = &call.authority {
                 eprintln!("Everyday80 proof payloads in bytes, delegation + credential {}, pqtlsn receipt {}",
@@ -672,7 +682,7 @@ mod tests {
             assert!(BushelHost::restore_checkpoint(&changed_terms, &before.0, &before.1).is_err());
             assert!(BushelHost::from_snapshot_bytes(&host, &unconfigured.snapshot_bytes().unwrap()).is_err());
             assert!(host.submit(&call).unwrap().accepted().is_some());
-            assert!(host.discharge_consumed(ADMIN, 73));
+            assert!(host.discharge_consumed(admin, 73));
             let after = host.export_checkpoint().unwrap();
             assert!(BushelHost::restore_checkpoint(&host, &before.0, &after.1).is_err());
             cold::check(&deployment, &before, &call, &after, false);

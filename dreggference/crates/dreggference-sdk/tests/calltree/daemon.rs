@@ -1,7 +1,7 @@
 //! Exercise AgentContinuation.resume_no_action_moves_nothing through the
 //! ordinary Spined RPC. A valid refund proposal can fill an observation
 //! hole. The resumed owner has not requested a debit or sent a refund.
-use super::{calltree_spec, key, producer, roles::Roles, AGENT, ERA, PROFILE};
+use super::{calltree_spec, key, producer, roles::Roles, ERA, PROFILE};
 use dreggference_sdk::dreggfi_router::draw_os_bytes;
 use dreggference_wire::receipt::sha256;
 use dsig_calltree::TranscriptSigner;
@@ -195,12 +195,14 @@ fn complete_notice(settled: Option<(String, u64)>) {
     let dir = Scratch(scratch);
     let journal = dir.0.join("journal");
     let domain = draw_os_bytes().unwrap();
-    let mut genesis = SpinedGenesis::new(domain, AGENT);
+    let mut genesis = SpinedGenesis::new(domain, 0);
     genesis.nft_depth = 6;
     genesis.tct_log2_capacity = 8;
     let (pk, sk) = key();
     let roles = Roles::new(sha256(&[&pk]));
-    genesis.principals.push((AGENT, pk));
+    // The agent is the principal its key names, and controls the meta class.
+    let agent = genesis.enroll(pk);
+    genesis.controller = agent;
     Spined::create(&journal, &genesis).unwrap();
     let sign = |msg: &Digest50| {
         ml_dsa_sign_deterministic(&sk, &host_bound_message(&domain, msg), MLDSA44_AUTH_CONTEXT)
@@ -228,7 +230,7 @@ fn complete_notice(settled: Option<(String, u64)>) {
     };
     let pre = UmemBoundary::genesis(draw_os_bytes().unwrap());
     let form = AgentPendingForm {
-        owner: AGENT,
+        owner: agent,
         bushel_id: META_BUSHEL_ID,
         instance_id: INSTANCE,
         pre_boundary: pre.clone(),
@@ -245,9 +247,9 @@ fn complete_notice(settled: Option<(String, u64)>) {
     let hole = form.digest();
     let bushel = form.bushel_id;
     let (server, mut client) = connect(&dir.0);
-    let opening = agent_open_message(AGENT, bushel, INSTANCE, &pre);
+    let opening = agent_open_message(agent, bushel, INSTANCE, &pre);
     client
-        .open_agent_instance(AGENT, bushel, INSTANCE, &pre, &sign(&opening))
+        .open_agent_instance(agent, bushel, INSTANCE, &pre, &sign(&opening))
         .unwrap();
     assert_eq!(
         client.suspend_agent_turn(&form, &sign(&hole)).unwrap(),

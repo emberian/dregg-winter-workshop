@@ -8,9 +8,11 @@ use qsag_cred::{MlDsaLevel, MlDsaSigningKey, ml_dsa_keygen_from_seed, ml_dsa_sig
 use std::fs;
 
 const CHAIN: [u8; 32] = [0x51; 32];
-const OWNER: u64 = 1;
-const HOLDER: u64 = 2;
-const APPROVER: u64 = 3;
+/// The principal the key of `seed` names: a principal's index is its key's.
+fn id(seed: u8) -> u64 {
+    let (pk, _) = ml_dsa_keygen_from_seed(MlDsaLevel::MlDsa44, &[seed; 32]);
+    dregg_authmesh::PrincipalGenesis::of_key(&pk).id()
+}
 
 fn sign(key: &MlDsaSigningKey, message: &Digest50) -> Vec<u8> {
     ml_dsa_sign_deterministic(
@@ -24,24 +26,24 @@ fn sign(key: &MlDsaSigningKey, message: &Digest50) -> Vec<u8> {
 fn request(keys: &[MlDsaSigningKey; 3], seq: u64, caveat_id: u64, nonce: u64) -> Vec<u8> {
     let [owner, holder, approver] = keys;
     let condition = ThirdPartyCaveat {
-        verifier: APPROVER,
+        verifier: id(3),
         caveat_id,
     };
     let grant = AuthGrant {
-        holder: HOLDER,
+        holder: id(2),
         scope: GrantScope::Object(0, 0),
         ops_mask: 1 << META_MIGRATE_BIT,
         caveats: vec![condition],
         expiry_era: 9,
-        ..AuthGrant::own(OWNER)
+        ..AuthGrant::own(id(1))
     };
     let link = DelegationLink {
-        tag: sign(owner, &link_message(&AuthGrant::own(OWNER), &grant)),
+        tag: sign(owner, &link_message(&AuthGrant::own(id(1)), &grant)),
         grant,
     };
     let mut call = SignedCall {
-        caller: HOLDER,
-        root: OWNER,
+        caller: id(2),
+        root: id(1),
         authority: CallAuthority::Chain(vec![link]),
         evidence: CallEvidence::default(),
         bushel_id: 0,
@@ -53,9 +55,9 @@ fn request(keys: &[MlDsaSigningKey; 3], seq: u64, caveat_id: u64, nonce: u64) ->
         tag: Vec::new(),
     };
     let token = DischargeToken {
-        verifier: APPROVER,
+        verifier: id(3),
         caveat_id: condition.caveat_id,
-        subject: HOLDER,
+        subject: id(2),
         target_scope: GrantScope::Object(0, 0),
         discharge_nonce: nonce,
         call_bind: Some(call.action_digest()),
@@ -77,12 +79,12 @@ fn main() {
     fs::create_dir(&dir).unwrap();
     let path = dir.join("state");
     let snapshot = dir.join("state.snap");
-    let mut genesis = SpinedGenesis::new(CHAIN, OWNER);
+    let mut genesis = SpinedGenesis::new(CHAIN, id(1));
     genesis.nft_depth = 6;
     genesis.tct_log2_capacity = 8;
-    let keys = [OWNER, HOLDER, APPROVER].map(|id| {
-        let (pk, sk) = ml_dsa_keygen_from_seed(MlDsaLevel::MlDsa44, &[id as u8; 32]);
-        genesis.principals.push((id, pk.try_into().unwrap()));
+    let keys = [1u8, 2, 3].map(|seed| {
+        let (pk, sk) = ml_dsa_keygen_from_seed(MlDsaLevel::MlDsa44, &[seed; 32]);
+        genesis.enroll(pk.try_into().unwrap());
         sk
     });
     Spined::create(&path, &genesis).unwrap();
@@ -102,7 +104,7 @@ fn main() {
     drop(daemon);
 
     let daemon = open();
-    assert!(daemon.host().bushel_host().discharge_consumed(APPROVER, 7));
+    assert!(daemon.host().bushel_host().discharge_consumed(id(3), 7));
     daemon.handle(&spent).unwrap();
     assert!(matches!(
         daemon.host().bushel_host().log().last(),
@@ -128,9 +130,9 @@ fn main() {
         let guard = daemon.host();
         let bushel = guard.bushel_host();
         assert_eq!(bushel.log(), expected);
-        assert!(bushel.discharge_consumed(APPROVER, 7));
-        assert!(bushel.discharge_consumed(APPROVER, 8));
-        assert!(!bushel.discharge_consumed(APPROVER, 9));
+        assert!(bushel.discharge_consumed(id(3), 7));
+        assert!(bushel.discharge_consumed(id(3), 8));
+        assert!(!bushel.discharge_consumed(id(3), 9));
         println!("{mode} agrees on both spent keys, log and journal head");
     }
     println!(

@@ -1884,9 +1884,14 @@ mod tests {
         let profile = BinZkProfile::Everyday80;
         let scope = GrantScope::Object(7, 1);
         let host = [0xA1; 32];
+        let id_of = |vk: PqVerifierKey| {
+            let PqVerifierKey::MlDsa44 { public_key } = vk else { unreachable!("an ML-DSA-44 key") };
+            dregg_authmesh::PrincipalGenesis::of_key(&public_key).id()
+        };
+        let (root_id, leaf_id) = (id_of(fx.root_signer.verifier_key()), id_of(fx.leaf_signer.verifier_key()));
         let mut draft = SignedCall {
-            caller: 2,
-            root: 1,
+            caller: leaf_id,
+            root: root_id,
             authority: CallAuthority::Folded(()),
             evidence: CallEvidence::default(),
             bushel_id: 7,
@@ -1933,9 +1938,9 @@ mod tests {
         // Enroll and pin exclusively from local state. A valid holder signature
         // for the target host cannot authorize the same bytes on a second host.
         let mut auth = ZkUniformBlindVcAuthenticator::new(fx.issuer.verifier_key(), fx.registry.root(), profile).unwrap();
-        auth.enroll(1, fx.root_signer.verifier_key()).unwrap();
-        auth.enroll(2, fx.leaf_signer.verifier_key()).unwrap();
-        auth.pin_root(1, &fx.root_cap, scope).unwrap();
+        assert_eq!(auth.enroll(fx.root_signer.verifier_key()), Ok(root_id));
+        assert_eq!(auth.enroll(fx.leaf_signer.verifier_key()), Ok(leaf_id));
+        auth.pin_root(root_id, &fx.root_cap, scope).unwrap();
         auth.set_current_slot(500);
         let CallAuthority::Folded(proof) = &received.authority else { panic!("lost folded authority") };
         let check = |auth: &ZkUniformBlindVcAuthenticator, id| {

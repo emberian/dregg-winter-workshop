@@ -121,7 +121,7 @@ fn invalid(e: impl std::fmt::Debug) -> SpinedError {
 
 impl Deployment {
     // Distinct genesis grammar. A missing deployment cannot silently open
-    // this history in the ordinary daemon's signature domain.
+    // this history as an ordinary daemon, which takes no folded call.
     fn frame(&self) -> Vec<u8> {
         let mut frame = b"DRGDELG1".to_vec();
         frame.extend(digest50_framed(
@@ -166,8 +166,8 @@ impl Deployment {
         auth.pin_issuer_snapshot(self.credentials, self.min_epoch);
         let era = host.state().era_ring.era;
         auth.set_current_slot(era);
-        for (id, pk) in &self.genesis.principals {
-            auth.enroll(*id, PqVerifierKey::mldsa44(pk.to_vec()).map_err(invalid)?)
+        for pk in &self.genesis.principals {
+            auth.enroll(PqVerifierKey::mldsa44(pk.to_vec()).map_err(invalid)?)
                 .map_err(invalid)?;
         }
         auth.pin_root(

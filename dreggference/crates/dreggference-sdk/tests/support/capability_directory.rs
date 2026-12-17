@@ -27,11 +27,19 @@ use panzk_zkvm::{
 };
 use qsag_cred::{ml_dsa_keygen_from_seed, ml_dsa_sign_deterministic, MlDsaLevel, MlDsaSigningKey};
 
-pub const SERVICE: SolverService = SolverService {
-    host_id: [95; 32],
-    issuer: 1,
-    target: (51, 17),
-};
+/// The issuer's ML-DSA-44 key pair.
+fn issuer_keys() -> (Vec<u8>, MlDsaSigningKey) {
+    ml_dsa_keygen_from_seed(MlDsaLevel::MlDsa44, &[1; 32])
+}
+
+/// The service: its issuer is the principal the issuer's key names.
+pub fn service() -> SolverService {
+    SolverService {
+        host_id: [95; 32],
+        issuer: pinned_principal(&principal_pin(&issuer_keys().0)),
+        target: (51, 17),
+    }
+}
 const LABELS: [&str; 2] = ["spruce", "willow"];
 const SCOPE: [u8; 32] = [61; 32];
 
@@ -79,13 +87,13 @@ pub fn contact(i: usize) -> ContactPin<'static> {
 
 impl Fixture {
     pub fn new(payouts: [[u8; 20]; 2]) -> Self {
-        let mut genesis = SpinedGenesis::new(SERVICE.host_id, SERVICE.issuer);
+        let svc = service();
+        let issuer = svc.issuer;
+        let mut genesis = SpinedGenesis::new(svc.host_id, issuer);
         genesis.nft_depth = 6;
         genesis.tct_log2_capacity = 8;
-        let (issuer_pk, issuer_sk) = ml_dsa_keygen_from_seed(MlDsaLevel::MlDsa44, &[1; 32]);
-        genesis
-            .principals
-            .push((SERVICE.issuer, issuer_pk.try_into().unwrap()));
+        let (issuer_pk, issuer_sk) = issuer_keys();
+        assert_eq!(genesis.enroll(issuer_pk.try_into().unwrap()), issuer);
         let solver_keys: [[u8; MLDSA44_PK_LEN]; 2] = [2u8, 3].map(|seed| {
             let (pk, _) = ml_dsa_keygen_from_seed(MlDsaLevel::MlDsa44, &[seed; 32]);
             pk.try_into().unwrap()
@@ -93,21 +101,21 @@ impl Fixture {
         // A solver is the principal its key names; its name pins the same key.
         let holders = solver_keys.map(|pk| pinned_principal(&principal_pin(&pk)));
         for (pk, id) in solver_keys.iter().zip(holders) {
-            genesis.principals.push((id, *pk));
+            assert_eq!(genesis.enroll(*pk), id);
         }
         let keys = [issuer_sk, solver_sk(0), solver_sk(1)];
         let mut host = genesis.build_host().unwrap();
         let edge = |root| AuthGrant {
-            holder: 1,
+            holder: issuer,
             ops_mask: 0,
             cap: 0,
             ..AuthGrant::own(root)
         };
         assert!(host.bushel_host_mut().install_cap_genesis(
             CapTable::genesis(&[
-                (1, 0, AuthGrant::own(1)),
-                (1, 1, edge(holders[0])),
-                (1, 2, edge(holders[1]))
+                (issuer, 0, AuthGrant::own(issuer)),
+                (issuer, 1, edge(holders[0])),
+                (issuer, 2, edge(holders[1]))
             ])
             .unwrap()
         ));
@@ -119,7 +127,7 @@ impl Fixture {
         let profiles = [0, 1].map(|i| {
             let circuit = ClientCircuit::setup(&relays, 199, 1, 0, 100).unwrap();
             let profile = SolverProfile {
-                service: SERVICE,
+                service: service(),
                 slot: 3,
                 payout: payouts[i],
                 intro_tick: 7 + i as u64,
@@ -198,14 +206,15 @@ impl Fixture {
     }
     pub fn turn(&mut self, action: CapTurn) {
         let host = self.host.bushel_host_mut();
-        let seq = host.cap_turn_seq(1);
+        let issuer = service().issuer;
+        let seq = host.cap_turn_seq(issuer);
         let tag = ml_dsa_sign_deterministic(
             &self.keys[0],
-            &host.signing_message(&cap_turn_message(1, seq, &action)),
+            &host.signing_message(&cap_turn_message(issuer, seq, &action)),
             MLDSA44_AUTH_CONTEXT,
         )
         .unwrap();
-        host.cap_turn(1, seq, &action, &tag).unwrap();
+        host.cap_turn(issuer, seq, &action, &tag).unwrap();
     }
     pub fn delegate(&mut self, i: usize) {
         let p = self.profiles[i];
@@ -215,11 +224,11 @@ impl Fixture {
             dst_slot: p.slot,
             child: AuthGrant {
                 holder: self.holders[i],
-                scope: GrantScope::Object(SERVICE.target.0, SERVICE.target.1),
+                scope: GrantScope::Object(service().target.0, service().target.1),
                 ops_mask: 1 << ENDORSE_ORDER,
                 cap: 0,
                 expiry_era: 80,
-                ..AuthGrant::own(1)
+                ..AuthGrant::own(service().issuer)
             },
         });
     }
@@ -309,7 +318,7 @@ fn exercise<T>(
     fixture.delegate(0);
     fixture.delegate(1);
     let policy = RoutePolicy {
-        service: SERVICE,
+        service: service(),
         terms,
         principal: terms.sell_amount.checked_sub(u128::from(fee)).unwrap(),
         timestamp: now,

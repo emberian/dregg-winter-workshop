@@ -7,7 +7,7 @@ use dreggference_wire::{interchain::CrossChainCoReceiptTerms, mldsa44::MLDSA44_P
 use panzk_passkey::prf_custody::{FaceIdPrfCustody, NoteDiscoveryEnvelope};
 use panzk_zkvm::{bushel_host::CapTurn, spined::MLDSA44_AUTH_CONTEXT};
 use qsag_cred::{ml_dsa_keygen_from_seed, ml_dsa_sign_deterministic, MlDsaLevel};
-use routes::{contact, Fixture, SERVICE};
+use routes::{contact, service, Fixture};
 
 fn reply<'a>(keys: &'a [[u8; MLDSA44_PK_LEN]; 2], i: usize, signature: &'a [u8]) -> Reply<'a> {
     Reply {
@@ -35,7 +35,7 @@ fn only_a_current_named_solver_can_endorse_an_order() {
     };
     let mut f = Fixture::new([[61; 20], [62; 20]]);
     let policy = RoutePolicy {
-        service: SERVICE,
+        service: service(),
         terms: &terms,
         principal: 100,
         timestamp: 400,
@@ -160,11 +160,11 @@ fn only_a_current_named_solver_can_endorse_an_order() {
     };
     let other = SolverService {
         target: (51, 18),
-        ..SERVICE
+        ..service()
     };
     let foreign = SolverService {
         host_id: [27; 32],
-        ..SERVICE
+        ..service()
     };
     for denied in [
         RoutePolicy {
