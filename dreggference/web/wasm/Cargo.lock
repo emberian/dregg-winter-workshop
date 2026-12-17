@@ -452,7 +452,6 @@ name = "dsig-realcrypto"
 version = "0.1.0"
 dependencies = [
  "blake3",
- "dsig-binfield",
  "dsig-field",
  "dsig-piop",
  "dsig-whir",
@@ -477,6 +476,7 @@ version = "0.1.0"
 dependencies = [
  "dsig-binfield",
  "dsig-field",
+ "sha2 0.10.9",
 ]
 
 [[package]]
