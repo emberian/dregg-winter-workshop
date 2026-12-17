@@ -2,13 +2,18 @@
 # Verify the Lean policy and compare the buyer's exact table to its output.
 set -euo pipefail
 cd "$(dirname "$0")/../dreggference/lean"
-file=../crates/dreggference-node/src/paid_service/r1_group/schedule.rs
 generated=$(mktemp "${TMPDIR:-/tmp}/r1-schedule.XXXXXXXX")
 trap 'rm -f "$generated"' EXIT
 lake build Dreggference.R1Schedule
-lake env lean -j1 -DwarningAsError=true --run R1ScheduleRust.lean >"$generated"
+emit() {
+    lake env lean -j1 -DwarningAsError=true --run "$1" >"$generated"
+    if [[ "$mode" == --write ]]; then cat "$generated" >"$2"
+    else diff -u "$2" "$generated"; fi
+}
+mode="$*"
 case "$*" in
-    "") diff -u "$file" "$generated" ;;
-    --write) cat "$generated" >"$file" ;;
+    ""|--write) ;;
     *) echo "usage: scripts/check-r1-schedule [--write]" >&2; exit 2 ;;
 esac
+emit R1ScheduleRust.lean ../crates/dreggference-node/src/paid_service/r1_group/schedule.rs
+emit R1ScheduleWeb.lean ../web/src/flows/native-r1-plan.ts

@@ -184,7 +184,7 @@ export function mountService(root: HTMLElement, network: "solana" | "ethereum" =
   root.innerHTML = `
     <div class="cp-head">
       <div><h1>Confidential inference</h1>
-        <p>Ternary Bonsai 2B · Solana Devnet · ${online("#buy/ethereum", "Use Ethereum")}</p>
+        <p>Ternary Bonsai 2B · Solana Devnet · ${online("#buy/ethereum", "Use Ethereum")} · <a href="#buy/native">Native R1</a></p>
       </div>
       <div class="cp-market">
         <div role="status"><strong data-state>Checking worker</strong><span data-time></span></div>

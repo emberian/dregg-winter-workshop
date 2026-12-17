@@ -33,6 +33,7 @@ export const destinations:Destination[]=[
   wallet("recover","Recover a wallet payment","Check saved sends and orders on Solana.","pending lost"),
   wallet("sepolia","Ethereum wallet · Sepolia (experimental)","Send test ETH as encrypted notes. Gas payments are public.","shielded deposit receive withdraw publish root"),
   compute("buy","Bonsai · Solana Devnet","Buy confidential inference with test SOL.","AI browser"),
+  compute("buy/native","Bonsai · Native R1","Open a local encrypted order or verify a signed receipt.","D12 worker payment refund GPU voucher 96 projections"),
   compute("buy/ethereum","Bonsai · Ethereum Sepolia","Buy confidential inference. Your test ETH payment is public.","AI browser unshielded billing"),
   log("activity","Solana transactions","Browse recent Devnet operations and fees."),
   log("activity/receipts","Check a receipt","Verify a signed market notice on this device.","calltree payment evidence offline"),

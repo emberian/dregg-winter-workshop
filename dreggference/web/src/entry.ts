@@ -78,6 +78,7 @@ function setup(view: string, fn: () => Promise<unknown>) {
   return once.get(view)!;
 }
 const selector = el("settlement-chain") as HTMLSelectElement;
+const native = new Option("Native R1 · Local", "native");
 const nav = (label: string) => document.querySelector<HTMLAnchorElement>(label)!;
 function chooseNetwork(eth: boolean) {
   selector.value = eth ? "ethereum" : "solana";
@@ -97,7 +98,7 @@ document.addEventListener("dregg-image-network", e => {
 selector.onchange = () => {
   const eth = selector.value === "ethereum";
   if (selected === "lab" || selected === "protocol") chooseNetwork(eth);
-  else if (selected === "compute") location.hash = eth ? "buy/ethereum" : "buy";
+  else if (selected === "compute") location.hash = selector.value === "native" ? "buy/native" : eth ? "buy/ethereum" : "buy";
   else if (selected === "pool") location.hash = eth ? "activity/ethereum" : "activity";
   else if (selected === "explorer" || selected === "ethereum") location.hash = eth ? "ethereum" : "explorer";
   else if (selected === "image") location.hash = eth ? "image/sepolia" : "image/transfer";
@@ -140,6 +141,10 @@ async function route() {
     (view === "image" && /^sepolia(?:$|%2f)/i.test(id ?? "")) ||
     (["lab", "protocol"].includes(view) && selector.value === "ethereum");
   chooseNetwork(eth);
+  if (view === "compute") {
+    selector.add(native);
+    if (id === "native") selector.value = "native";
+  } else native.remove();
   const root = el(view + "-view");
   const [title, css] = groups[view];
   const workshop = view === "lab" || view === "protocol";
@@ -202,9 +207,19 @@ async function route() {
       case "compute": {
         // Wallet, browser buyer and outbox are session owners. A route
         // change must never abort a funded lease or discard private setup.
-        const network = eth ? "ethereum" : "solana";
+        const network = id === "native" ? "native" : eth ? "ethereum" : "solana";
         for (const panel of root.querySelectorAll<HTMLElement>(":scope > [data-chain]")) {
           panel.hidden = panel.dataset.chain !== network;
+        }
+        if (network === "native") {
+          const { mountNativeR1 } = await import("./flows/native-r1");
+          if (token !== generation) return;
+          const panel = document.createElement("div");
+          panel.dataset.chain = network;
+          root.append(panel);
+          const dispose = mountNativeR1(panel);
+          release = () => { dispose(); panel.remove(); };
+          break;
         }
         await setup(view + network, async () => {
           const { mountService } = await import("./flows/service");
