@@ -143,15 +143,52 @@ does not show that the axioms hold or that the definitions are
 conservative. The derivation stays hidden apart from its size class and
 which regions ran.
 
-| Theorem | Steps | Arena / memo rows | Activations | SemVM arena words | Proof | Prove | Verify | Peak RSS |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `boolTheory.IMP_ANTISYM_AX` | 565 | 1,205 / 2,119 | TBD | TBD | TBD | TBD | TBD | TBD |
-| `optionTheory.OPTREL_eq` | 3,593 | 6,587 / 15,348 | TBD | TBD | TBD | TBD | TBD | TBD |
-| `pairTheory.transitive_LEX` | 6,452 | 11,985 / 38,695 | TBD | TBD | TBD | TBD | TBD | TBD |
-| `sumTheory.SUM_EQUIV` | 8,411 | 18,556 / 53,814 | TBD | TBD | TBD | TBD | TBD | TBD |
+| Theorem | Primitive steps | Arena / memo rows |
+| --- | ---: | ---: |
+| `boolTheory.IMP_ANTISYM_AX` | 565 | 1,205 / 2,119 |
+| `optionTheory.OPTREL_eq` | 3,593 | 6,587 / 15,348 |
+| `pairTheory.transitive_LEX` | 6,452 | 11,985 / 38,695 |
+| `sumTheory.SUM_EQUIV` | 8,411 | 18,556 / 53,814 |
+
+These derivations replay and pass `check_dag`. Proving them is pending: the
+test's integrator gate on hbox has not run yet. Its prover and verifier
+numbers, activations and peak memory will go here with the pinned theory roots.
 
 `pairTheory.WF_LEX` (9,986 steps, 74,692 memo rows) checks natively. The book
 cannot take it: `countsWord` packs the four table lengths into 16-bit fields.
+
+## Checking a Lean kernel proof term
+
+[Regime 1 of the zkLean benchmark](../crates/panzk-zkvm/examples/zklean_reproducible_bench.rs)
+checks the proof term Lean's kernel exported for each theorem in the universal
+`zklean_semvm` book. The verifier calls `verify_closed` with two values from
+its own copy of the `.export`:
+
+* the goal hash of the theorem's type as the file states it, every bound
+  variable universal (for `u64_roundtrip`, the `∀ x : UInt64` statement);
+* the environment root of the 2,116 `Init` declarations before the benchmark
+  theorems: 7,682 Merkle leaves, root `d55962e0…`.
+
+Every declaration under that root is taken by its stated type: definitions,
+inductive types, recursors and the `Init` lemmas the proof cites are not
+checked again. The theorem itself is not an entry of its own environment.
+
+| Lean theorem | Facts (after ProofCompiler) | Activations | Arena cells | Sponge blocks | Proof | Prove | Verify |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `ZkLeanBench.one_add_one` | 715 (708) | 5,906 | 18,036 | 1,284 | 763,760 B | 3.14 s | 46.1 ms |
+| `ZkLeanBench.u64_roundtrip` | 25,085 (24,342) | 165,215 | 457,072 | 23,629 | 1,055,472 B | 46.2 s | 29.4 ms |
+
+Standard128 hiding proofs under the Qrom128 target, fixed benchmark seeds.
+Measured on hbox (i9-12900, 24 threads, all cores) on December 17, 2026:
+
+```sh
+cargo run --locked --profile test -p panzk-zkvm --example zklean_reproducible_bench -- --regime 1 --no-e80
+```
+
+The process peaked at 24,007 MiB. That run also proves `one_add_one` and the
+reflective LRAT path for the same `u64_roundtrip` statement, so the peak is not
+`u64_roundtrip` alone. On a 6 GB cap the process was stopped once
+`u64_roundtrip` proving began. Executing the book natively took 1.3 s.
 
 ## Optimizing exported Lean derivations
 
