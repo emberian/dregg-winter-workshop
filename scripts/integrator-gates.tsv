@@ -260,6 +260,7 @@ runtime	panzk-zkvm	test:cell_tab	-	tab_cell_is_called_proved_forked_and_adopted	
 runtime	panzk-zkvm	test:cell_kit	-	a_voice_cell_is_opened_speaks_in_order_and_is_proved a_capability_is_minted_derived_and_exercised_only_when_vouched	heavy	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--nocapture
 runtime	panzk-zkvm	test:cell_kit	-	a_voice_turn_costs a_capability_turn_costs an_escrow_turn_costs	heavy	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--nocapture
 runtime	panzk-zkvm	test:cell_kit	-	a_derived_capability_is_exercised_once_after_a_join_with_its_parent	heavy	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--nocapture
+runtime-hash	panzk-zkvm	test:cell_kit	-	an_escrow_pins_the_chain_id_its_class_computes	heavy	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--nocapture
 authmesh	qsag-cred	lib	-	tab::tests::tab_sibling_double_grant tab::tests::tab_delegation_tree_ceiling tab::tests::tab_rolling_lease tab::tests::tab_ten_worker_fanout tab::tests::tab_payword_caveats tab::tests::partitioned_counters_spend_locally	light	-	-
 toolcalls	dregg-toolcall	lib	-	tests::	light	-	-
 certcall-gates	panzk-zktls	test:witnessed_call_receipt	-	a_receipts_fact_names_its_server_under_the_verifiers_roots	light	-	-
@@ -306,3 +307,4 @@ svmexec-real	panzk-zkvm	test:checked_lanes	-	sixteen_path_elim_lanes	light	DSIG_
 evmlift	dreggference-sdk	test:evm_uniswap_v3_swap	-	uniswap_v3_swap	light	-	--nocapture
 costmodel	dsig-binfield	test:opening_timing	-	-	heavy	DSIG_THREADS=1 RAYON_NUM_THREADS=1 CALIB_REPS=3	--ignored --nocapture
 ethlc	panzk-zkvm	test:eth_light_bls	-	recorded_mainnet_updates_verify_with_their_aggregates_proved	heavy	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--ignored --nocapture
+intmul-leanc	dsig-slab	lib	-	intmul_lean::tests::	light	-	-

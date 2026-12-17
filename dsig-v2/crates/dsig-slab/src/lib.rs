@@ -59,6 +59,8 @@ pub mod ext5;
 pub mod gpu;
 pub mod hidden;
 pub mod intmul;
+#[cfg(test)]
+mod intmul_lean;
 pub mod keccak;
 pub mod keccak_in_place;
 pub mod layout;

@@ -1,0 +1,737 @@
+//! The multiplier's receiver compiled from Lean: `dsig-v2/lean/Dsig/Verifier/IntMulC.lean`,
+//! linked by `build.rs` as `slab_intmul`. This module supplies the operations the compiled code
+//! calls (`im_mul`, ..., `im_assert_zero`) over an [`Arena`] in the mode of an [`Algebra`], so
+//! that one compiled receiver serves the transparent and the hiding mode.
+//! `Dsig.Verifier.IntMulCSound` proves each compiled kernel equal to its sum at the model
+//! instance, whose operations are those of a commutative ring and whose scratch list is a list;
+//! what this module must do for that to describe a run is (the kernel contract):
+//!
+//! * `im_mul`, `im_add`, `im_sub`: the product, sum and difference in `GF(2^320)`; `im_zero`,
+//!   `im_one`: its constants. A value is public (a field element) or as the mode carries it
+//!   (`A::V`): a sum or difference with a carried value is carried, a product of a public value
+//!   and a carried one is the carried value scaled, a product of two carried values is
+//!   [`Algebra::mul`]. In characteristic two `a - b = a + b`.
+//! * `im_is_zero(h)`: whether `h` is a public zero; false for a carried value.
+//! * `im_frob(h, j)`: `h^(2^j)`, `j` squarings, of a public `h`; a carried `h` fails the
+//!   evaluation (the receiver squares only public values).
+//! * `im_gpow(o)`: `g^u` for the generator of order `2^320 - 1` and the weight `u` whose five
+//!   little-endian limbs are the statement's words `o .. o + 4` ([`pow_weight`]).
+//! * `im_basis(t, j)`: `basis(t)^(2^j)` for `t, j < 320` (`BinExt::basis`); zero past.
+//! * `im_eq_idx(tk, b, n, i)`: `prod_{u < n} (bit u of i ? x_{b+u} : 1 + x_{b+u})`, `x` the
+//!   public scratch entries `b .. b + n` below the token `tk`, `n <= 64` (from a table of the run
+//!   once it has been read a few times); a carried coordinate or a read at or past the token
+//!   fails the evaluation.
+//! * `im_word(i)`: word `i` of the statement, zero past it.
+//! * the scratch list only grows: `im_push(tk, h)` appends `h` when `tk` is the list's length and
+//!   returns the new length; `im_get(tk, i)` is entry `i` when `i < tk <= length`. A push
+//!   through a stale token, a read at or past its token, or a handle that names no value fails
+//!   the evaluation, and a failed evaluation has no result.
+//! * `im_recv(tk, tag, k)`: the next `k` values of the proof, absorbed under the transcript label
+//!   of `tag` ([`Algebra::recv`]) and pushed; `im_draw(tk)`: the transcript's next challenge,
+//!   pushed; `im_assert_zero(tk, h)`: [`Algebra::zero`] of `h`, the evaluation failed unless it
+//!   holds.
+use std::collections::HashMap;
+use std::sync::OnceLock;
+
+use dsig_binfield::poly::eq_table;
+use dsig_binfield::{BinExt, BinTranscript};
+use dsig_ring_switch::bitz_bridge::GENERATOR;
+
+use crate::hidden::Algebra;
+
+#[cfg(test)]
+unsafe extern "C" {
+    fn im_eq_pts(cx: u64, t: u64, xb: u64, yb: u64, n: u64) -> u64;
+    fn im_col_fold(cx: u64, t: u64, rb: u64, kv: u64, cb: u64, len: u64) -> u64;
+    fn im_frob_sum(cx: u64, t: u64, gb: u64, kb: u64, c0: u64, cb: u64, lb: u64) -> u64;
+    fn im_twist_tab(cx: u64, t: u64, r1b: u64, r2b: u64, n: u64, j: u64) -> u64;
+    fn im_w_cols(cx: u64, t: u64, gb: u64, kb: u64, c0: u64, lb: u64, tb: u64, n: u64) -> u64;
+    fn im_run_a(cx: u64, t: u64, th: u64, eb: u64, rb: u64, ka: u64, wo: u64, la: u64, lb: u64, w: u64) -> u64;
+    fn im_run_b(cx: u64, t: u64, th: u64, eb: u64, wb: u64, lb: u64, w: u64) -> u64;
+    fn im_run_c(cx: u64, t: u64, th: u64, eb: u64, rb: u64, kc: u64, wo: u64, leaf: u64, lc: u64, w: u64) -> u64;
+    fn im_basis_tab(cx: u64, t: u64, th: u64, j: u64) -> u64;
+    fn im_mask_cols(
+        cx: u64, t: u64, bt: u64, ea: u64, ec: u64, rb: u64, kv: u64, i0: u64, gb: u64, kb: u64, c0: u64, lb: u64,
+    ) -> u64;
+    fn im_gather_listed(
+        cx: u64, t: u64, rw: u64, m: u64, xb: u64, nr: u64, count: u64, at: u64, stride: u64, off: u64, w: u64, wb: u64,
+    ) -> u64;
+    fn im_gather_strided(
+        cx: u64, t: u64, rw: u64, m: u64, s: u64, i: u64, hi: u64, xb: u64, nr: u64, p: u64, tat: u64, row_w: u64, off: u64,
+        w: u64, wb: u64,
+    ) -> u64;
+    fn im_mask_gather(cx: u64, t: u64, rm: u64, mm: u64, wm: u64, cnt: u64) -> u64;
+}
+
+/// Bits of a field element, and the order of the exponent group is `2^320 - 1`.
+const ORDER_BITS: usize = 320;
+/// `im_eq_idx` reads of up to this many coordinates are served from one table; longer reads
+/// multiply tables of this many.
+const EQ_BITS: u64 = 12;
+/// A run of coordinates gets its table when it has been read this many times.
+const EQ_TABLE_AFTER: u8 = 3;
+
+/// `g^(2^s)` for `s < 320`.
+fn g_pow2() -> &'static [BinExt; ORDER_BITS] {
+    static TAB: OnceLock<[BinExt; ORDER_BITS]> = OnceLock::new();
+    TAB.get_or_init(|| {
+        let mut out = [BinExt::ONE; ORDER_BITS];
+        let mut cur = GENERATOR;
+        for slot in &mut out {
+            *slot = cur;
+            cur = cur.square();
+        }
+        out
+    })
+}
+
+/// `g^u` for the weight `u` of five little-endian limbs.
+fn pow_weight(w: &[u64; 5]) -> BinExt {
+    g_pow2()
+        .iter()
+        .enumerate()
+        .filter(|(s, _)| (w[s / 64] >> (s % 64)) & 1 == 1)
+        .fold(BinExt::ONE, |acc, (_, &g)| acc * g)
+}
+
+/// `x^(2^j)`.
+fn frobenius(mut x: BinExt, j: u64) -> BinExt {
+    for _ in 0..j {
+        x = x.square();
+    }
+    x
+}
+
+/// A value of an evaluation: public, or as the mode carries it.
+#[derive(Clone)]
+enum Slot<V> {
+    Pub(BinExt),
+    Hid(V),
+}
+
+/// A transcript label per message tag, and whether the message is public (absorbed and used in
+/// the clear, as the columns `sHat`) or carried by the mode.
+pub(crate) type Labels = &'static [(&'static [u8], bool)];
+
+/// The state of one evaluation of compiled code in the mode of `A`: its values (zero and one
+/// first, then every value the code makes), its scratch list of handles, the statement's words,
+/// the proof's values in the order the code receives them, the transcript and the mode.
+pub(crate) struct Arena<'a, A: Algebra> {
+    alg: &'a mut A,
+    tx: &'a mut BinTranscript,
+    labels: Labels,
+    sent: &'a [BinExt],
+    at: usize,
+    words: &'a [u64],
+    vals: Vec<Slot<A::V>>,
+    scratch: Vec<u64>,
+    failed: bool,
+    /// The first handle of the table of `eq(x[b .. b + n], .)`, keyed by `(b, n)`, and how often
+    /// that run was read before it had one.
+    eq: HashMap<(u64, u64), u32>,
+    eq_reads: HashMap<(u64, u64), u8>,
+}
+
+const ZERO_H: u64 = 0;
+const ONE_H: u64 = 1;
+
+impl<'a, A: Algebra> Arena<'a, A> {
+    pub(crate) fn new(alg: &'a mut A, tx: &'a mut BinTranscript, labels: Labels, sent: &'a [BinExt], words: &'a [u64]) -> Self {
+        Self {
+            alg,
+            tx,
+            labels,
+            sent,
+            at: 0,
+            words,
+            vals: vec![Slot::Pub(BinExt::ZERO), Slot::Pub(BinExt::ONE)],
+            scratch: Vec::new(),
+            failed: false,
+            eq: HashMap::new(),
+            eq_reads: HashMap::new(),
+        }
+    }
+
+    fn push_val(&mut self, v: Slot<A::V>) -> u64 {
+        self.vals.push(v);
+        (self.vals.len() - 1) as u64
+    }
+
+    fn pubv(&mut self, x: BinExt) -> u64 {
+        if x == BinExt::ZERO {
+            return ZERO_H;
+        }
+        self.push_val(Slot::Pub(x))
+    }
+
+    fn val(&mut self, h: u64) -> Slot<A::V> {
+        match self.vals.get(h as usize) {
+            Some(v) => v.clone(),
+            None => {
+                self.failed = true;
+                Slot::Pub(BinExt::ZERO)
+            }
+        }
+    }
+
+    /// The public value of handle `h`; a carried value fails the evaluation.
+    fn public(&mut self, h: u64) -> BinExt {
+        match self.val(h) {
+            Slot::Pub(x) => x,
+            Slot::Hid(_) => {
+                self.failed = true;
+                BinExt::ZERO
+            }
+        }
+    }
+
+    fn add(&mut self, a: u64, b: u64) -> u64 {
+        match (self.val(a), self.val(b)) {
+            (Slot::Pub(x), _) if x == BinExt::ZERO => b,
+            (_, Slot::Pub(y)) if y == BinExt::ZERO => a,
+            (Slot::Pub(x), Slot::Pub(y)) => self.pubv(x ^ y),
+            (Slot::Pub(x), Slot::Hid(v)) | (Slot::Hid(v), Slot::Pub(x)) => self.push_val(Slot::Hid(v + A::V::from(x))),
+            (Slot::Hid(u), Slot::Hid(v)) => self.push_val(Slot::Hid(u + v)),
+        }
+    }
+
+    fn mul(&mut self, a: u64, b: u64) -> u64 {
+        match (self.val(a), self.val(b)) {
+            (Slot::Pub(x), _) if x == BinExt::ZERO => ZERO_H,
+            (_, Slot::Pub(y)) if y == BinExt::ZERO => ZERO_H,
+            (Slot::Pub(x), Slot::Pub(y)) => self.pubv(x * y),
+            (Slot::Pub(x), Slot::Hid(v)) | (Slot::Hid(v), Slot::Pub(x)) => self.push_val(Slot::Hid(v * x)),
+            (Slot::Hid(u), Slot::Hid(v)) => {
+                let p = self.alg.mul(u, v);
+                self.push_val(Slot::Hid(p))
+            }
+        }
+    }
+
+    /// The scratch entry `i` read through the token `tk`.
+    fn entry(&mut self, tk: u64, i: u64) -> u64 {
+        if i >= tk || tk > self.scratch.len() as u64 {
+            self.failed = true;
+            return ZERO_H;
+        }
+        self.scratch[i as usize]
+    }
+
+    /// `eq(x[b .. b + n], i)` over the public scratch entries below `tk`, as a handle.
+    fn eq_idx(&mut self, tk: u64, b: u64, n: u64, i: u64) -> u64 {
+        if n > 64 || b.checked_add(n).is_none_or(|e| e > tk) || tk > self.scratch.len() as u64 {
+            self.failed = true;
+            return ZERO_H;
+        }
+        if n > EQ_BITS {
+            let lo = self.eq_idx(tk, b, EQ_BITS, i);
+            let lo = self.public(lo);
+            if lo == BinExt::ZERO {
+                return ZERO_H;
+            }
+            let hi = self.eq_idx(tk, b + EQ_BITS, n - EQ_BITS, i >> EQ_BITS);
+            let hi = self.public(hi);
+            return self.pubv(lo * hi);
+        }
+        let i = if n == 0 { 0 } else { i & ((1u64 << n) - 1) };
+        if let Some(&start) = self.eq.get(&(b, n)) {
+            return u64::from(start) + i;
+        }
+        let reads = self.eq_reads.entry((b, n)).or_insert(0);
+        *reads = reads.saturating_add(1);
+        if *reads >= EQ_TABLE_AFTER && self.vals.len() + (1usize << n) < u32::MAX as usize {
+            let mut point = Vec::with_capacity(n as usize);
+            for k in b..b + n {
+                let h = self.scratch[k as usize];
+                point.push(self.public(h));
+            }
+            let start = self.vals.len();
+            self.vals.extend(eq_table(&point).into_iter().map(Slot::Pub));
+            self.eq.insert((b, n), start as u32);
+            return start as u64 + i;
+        }
+        let mut v = BinExt::ONE;
+        for u in 0..n {
+            let h = self.scratch[(b + u) as usize];
+            let x = self.public(h);
+            v *= if (i >> u) & 1 == 1 { x } else { BinExt::ONE ^ x };
+        }
+        self.pubv(v)
+    }
+
+    fn push(&mut self, tk: u64, h: u64) -> u64 {
+        if tk != self.scratch.len() as u64 || (h as usize) >= self.vals.len() {
+            self.failed = true;
+            return self.scratch.len() as u64;
+        }
+        self.scratch.push(h);
+        self.scratch.len() as u64
+    }
+
+    fn recv(&mut self, tk: u64, tag: u64, k: u64) -> u64 {
+        let k = k as usize;
+        let label = self.labels.get(tag as usize).copied();
+        if tk != self.scratch.len() as u64 || self.at + k > self.sent.len() || label.is_none() {
+            self.failed = true;
+            return self.scratch.len() as u64;
+        }
+        let (label, public) = label.expect("checked");
+        let msg = &self.sent[self.at..self.at + k];
+        self.at += k;
+        if public {
+            self.tx.absorb_ext(label, msg);
+            for &x in msg {
+                let h = self.pubv(x);
+                self.scratch.push(h);
+            }
+        } else {
+            for v in self.alg.recv(self.tx, label, msg) {
+                let h = self.push_val(Slot::Hid(v));
+                self.scratch.push(h);
+            }
+        }
+        self.scratch.len() as u64
+    }
+
+    fn draw(&mut self, tk: u64) -> u64 {
+        if tk != self.scratch.len() as u64 {
+            self.failed = true;
+            return self.scratch.len() as u64;
+        }
+        let r = self.tx.challenge_ext();
+        let h = self.push_val(Slot::Pub(r));
+        self.scratch.push(h);
+        self.scratch.len() as u64
+    }
+
+    fn assert_zero(&mut self, tk: u64, h: u64) -> u64 {
+        let ok = match self.val(h) {
+            Slot::Pub(x) => x == BinExt::ZERO,
+            Slot::Hid(v) => self.alg.zero(v),
+        };
+        if !ok {
+            self.failed = true;
+        }
+        tk
+    }
+
+    /// Run `f` on this arena's address; the value of the scratch list's last entry after the
+    /// token it returned, `None` when the evaluation failed.
+    #[cfg(test)]
+    fn run_public(&mut self, f: impl FnOnce(u64) -> u64) -> Option<BinExt> {
+        let t = self.call(f);
+        if self.failed || t == 0 || t != self.scratch.len() as u64 {
+            return None;
+        }
+        let top = self.scratch[t as usize - 1];
+        let v = self.public(top);
+        (!self.failed).then_some(v)
+    }
+
+    /// Run `f` with the address the operations below take as `cx`.
+    fn call(&mut self, f: impl FnOnce(u64) -> u64) -> u64 {
+        let mut ops: &mut dyn ImOps = self;
+        let cx = &mut ops as *mut &mut dyn ImOps as usize as u64;
+        f(cx)
+    }
+}
+
+/// The operations of one evaluation, behind the address the compiled code carries.
+trait ImOps {
+    fn op_mul(&mut self, a: u64, b: u64) -> u64;
+    fn op_add(&mut self, a: u64, b: u64) -> u64;
+    fn op_is_zero(&mut self, h: u64) -> u8;
+    fn op_frob(&mut self, h: u64, j: u64) -> u64;
+    fn op_gpow(&mut self, o: u64) -> u64;
+    fn op_basis(&mut self, t: u64, j: u64) -> u64;
+    fn op_eq_idx(&mut self, tk: u64, b: u64, n: u64, i: u64) -> u64;
+    fn op_word(&mut self, i: u64) -> u64;
+    fn op_push(&mut self, tk: u64, h: u64) -> u64;
+    fn op_get(&mut self, tk: u64, i: u64) -> u64;
+    fn op_recv(&mut self, tk: u64, tag: u64, k: u64) -> u64;
+    fn op_draw(&mut self, tk: u64) -> u64;
+    fn op_assert_zero(&mut self, tk: u64, h: u64) -> u64;
+}
+
+impl<A: Algebra> ImOps for Arena<'_, A> {
+    fn op_mul(&mut self, a: u64, b: u64) -> u64 {
+        self.mul(a, b)
+    }
+    fn op_add(&mut self, a: u64, b: u64) -> u64 {
+        self.add(a, b)
+    }
+    fn op_is_zero(&mut self, h: u64) -> u8 {
+        if h == ZERO_H {
+            return 1;
+        }
+        match self.val(h) {
+            Slot::Pub(x) => u8::from(x == BinExt::ZERO),
+            Slot::Hid(_) => 0,
+        }
+    }
+    fn op_frob(&mut self, h: u64, j: u64) -> u64 {
+        let x = self.public(h);
+        self.pubv(frobenius(x, j))
+    }
+    fn op_gpow(&mut self, o: u64) -> u64 {
+        let w: [u64; 5] = core::array::from_fn(|i| o.checked_add(i as u64).and_then(|k| self.words.get(k as usize)).copied().unwrap_or(0));
+        self.pubv(pow_weight(&w))
+    }
+    fn op_basis(&mut self, t: u64, j: u64) -> u64 {
+        if t >= ORDER_BITS as u64 || j >= ORDER_BITS as u64 {
+            return ZERO_H;
+        }
+        self.pubv(frobenius(BinExt::basis(t as usize), j))
+    }
+    fn op_eq_idx(&mut self, tk: u64, b: u64, n: u64, i: u64) -> u64 {
+        self.eq_idx(tk, b, n, i)
+    }
+    fn op_word(&mut self, i: u64) -> u64 {
+        self.words.get(i as usize).copied().unwrap_or(0)
+    }
+    fn op_push(&mut self, tk: u64, h: u64) -> u64 {
+        self.push(tk, h)
+    }
+    fn op_get(&mut self, tk: u64, i: u64) -> u64 {
+        self.entry(tk, i)
+    }
+    fn op_recv(&mut self, tk: u64, tag: u64, k: u64) -> u64 {
+        self.recv(tk, tag, k)
+    }
+    fn op_draw(&mut self, tk: u64) -> u64 {
+        self.draw(tk)
+    }
+    fn op_assert_zero(&mut self, tk: u64, h: u64) -> u64 {
+        self.assert_zero(tk, h)
+    }
+}
+
+/// The operations an evaluation's compiled code was given.
+///
+/// # Safety
+/// `cx` is the address [`Arena::call`] passed for the duration of its call into the compiled
+/// code, and nothing else borrows the arena meanwhile.
+unsafe fn ops<'b>(cx: u64) -> &'b mut dyn ImOps {
+    unsafe { &mut **(cx as usize as *mut &mut dyn ImOps) }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn im_mul(cx: u64, a: u64, b: u64) -> u64 {
+    unsafe { ops(cx) }.op_mul(a, b)
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn im_add(cx: u64, a: u64, b: u64) -> u64 {
+    unsafe { ops(cx) }.op_add(a, b)
+}
+
+/// `a - b`, which is `a + b` in characteristic two.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn im_sub(cx: u64, a: u64, b: u64) -> u64 {
+    unsafe { ops(cx) }.op_add(a, b)
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn im_zero(_cx: u64) -> u64 {
+    ZERO_H
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn im_one(_cx: u64) -> u64 {
+    ONE_H
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn im_is_zero(cx: u64, h: u64) -> u8 {
+    unsafe { ops(cx) }.op_is_zero(h)
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn im_frob(cx: u64, h: u64, j: u64) -> u64 {
+    unsafe { ops(cx) }.op_frob(h, j)
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn im_gpow(cx: u64, o: u64) -> u64 {
+    unsafe { ops(cx) }.op_gpow(o)
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn im_basis(cx: u64, t: u64, j: u64) -> u64 {
+    unsafe { ops(cx) }.op_basis(t, j)
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn im_eq_idx(cx: u64, tk: u64, b: u64, n: u64, i: u64) -> u64 {
+    unsafe { ops(cx) }.op_eq_idx(tk, b, n, i)
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn im_word(cx: u64, i: u64) -> u64 {
+    unsafe { ops(cx) }.op_word(i)
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn im_push(cx: u64, tk: u64, h: u64) -> u64 {
+    unsafe { ops(cx) }.op_push(tk, h)
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn im_get(cx: u64, tk: u64, i: u64) -> u64 {
+    unsafe { ops(cx) }.op_get(tk, i)
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn im_recv(cx: u64, tk: u64, tag: u64, k: u64) -> u64 {
+    unsafe { ops(cx) }.op_recv(tk, tag, k)
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn im_draw(cx: u64, tk: u64) -> u64 {
+    unsafe { ops(cx) }.op_draw(tk)
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn im_assert_zero(cx: u64, tk: u64, h: u64) -> u64 {
+    unsafe { ops(cx) }.op_assert_zero(tk, h)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hidden::Plain;
+    use dsig_binfield::GF2_64;
+    use dsig_binfield::poly::{eq_at_index, eq_eval};
+    use dsig_field::rng::XofRng;
+
+    fn rand_ext(rng: &mut XofRng) -> BinExt {
+        BinExt(core::array::from_fn(|_| GF2_64(rng.next_u64())))
+    }
+
+    /// A public evaluation over `scratch` (pushed first, in order) and `words`; `f` gets `cx`
+    /// and the token after the pushes.
+    fn eval(scratch: &[BinExt], words: &[u64], f: impl FnOnce(u64, u64) -> u64) -> Option<BinExt> {
+        let mut alg = Plain;
+        let mut tx = BinTranscript::new(b"intmul-lean test");
+        let mut arena = Arena::new(&mut alg, &mut tx, &[], &[], words);
+        for &x in scratch {
+            let h = arena.pubv(x);
+            arena.scratch.push(h);
+        }
+        let t0 = arena.scratch.len() as u64;
+        arena.run_public(|cx| f(cx, t0))
+    }
+
+    /// Every pushed value of an evaluation, from the scratch list's entry `from` on.
+    fn eval_all(scratch: &[BinExt], words: &[u64], f: impl FnOnce(u64, u64) -> u64) -> Option<Vec<BinExt>> {
+        let mut alg = Plain;
+        let mut tx = BinTranscript::new(b"intmul-lean test");
+        let mut arena = Arena::new(&mut alg, &mut tx, &[], &[], words);
+        for &x in scratch {
+            let h = arena.pubv(x);
+            arena.scratch.push(h);
+        }
+        let t0 = arena.scratch.len() as u64;
+        let t = arena.call(|cx| f(cx, t0));
+        if arena.failed || t != arena.scratch.len() as u64 {
+            return None;
+        }
+        let hs: Vec<u64> = arena.scratch[t0 as usize..].to_vec();
+        let out: Vec<BinExt> = hs.into_iter().map(|h| arena.public(h)).collect();
+        (!arena.failed).then_some(out)
+    }
+
+    fn rho(rng: &mut XofRng, n: usize) -> Vec<BinExt> {
+        (0..n).map(|_| rand_ext(rng)).collect()
+    }
+
+    /// The compiled eq kernels and the columns' folds against `eq_eval`, `eq_table` and the
+    /// formulas of `verify_in` (`interp`, `twist_public`, `twist_weights`).
+    #[test]
+    fn compiled_column_kernels_are_the_receivers_sums() {
+        let mut rng = XofRng::from_seed([0x71; 32]);
+        for n in [0usize, 1, 3, 5, 13] {
+            let (x, y) = (rho(&mut rng, n), rho(&mut rng, n));
+            let s: Vec<BinExt> = x.iter().chain(&y).copied().collect();
+            let got = eval(&s, &[], |cx, t| unsafe {
+                let h = im_eq_pts(cx, t, 0, n as u64, n as u64);
+                im_push(cx, t, h)
+            });
+            assert_eq!(got, Some(eq_eval(&x, &y)), "eq_points over {n}");
+        }
+        for (kv, len) in [(1usize, 2usize), (4, 13), (10, 528)] {
+            let (r, cols) = (rho(&mut rng, kv), rho(&mut rng, len));
+            let s: Vec<BinExt> = r.iter().chain(&cols).copied().collect();
+            let eq = eq_table(&r);
+            let want = (0..len).fold(BinExt::ZERO, |acc, i| acc ^ (eq[i] * (cols[i] ^ BinExt::ONE)));
+            assert_eq!(eval(&s, &[], |cx, t| unsafe { im_col_fold(cx, t, 0, kv as u64, kv as u64, len as u64) }), Some(want));
+        }
+        // A product's part of the Frobenius step's public claim and its twist weights.
+        let (kb, n) = (6usize, 5usize);
+        let (gamma, cols, r1, r2) = (rho(&mut rng, kb), rho(&mut rng, 40), rho(&mut rng, n), rho(&mut rng, n));
+        let (c0, lb) = (7usize, 30usize);
+        let eq_g = eq_table(&gamma);
+        let want: BinExt = (0..lb).fold(BinExt::ZERO, |acc, i| acc ^ (eq_g[c0 + i] * frobenius(cols[c0 + i], (lb - 1 - i) as u64)));
+        let s: Vec<BinExt> = gamma.iter().chain(&cols).copied().collect();
+        assert_eq!(eval(&s, &[], |cx, t| unsafe { im_frob_sum(cx, t, 0, kb as u64, c0 as u64, kb as u64, lb as u64) }), Some(want));
+        let s: Vec<BinExt> = gamma.iter().chain(&r1).chain(&r2).copied().collect();
+        let (g0, r1b, r2b) = (0u64, kb as u64, (kb + n) as u64);
+        let got = eval_all(&s, &[], |cx, t| unsafe {
+            let t1 = im_twist_tab(cx, t, r1b, r2b, n as u64, lb as u64);
+            im_w_cols(cx, t1, g0, kb as u64, c0 as u64, lb as u64, t, n as u64)
+        })
+        .expect("an evaluation");
+        let w = &got[got.len() - lb..];
+        for i in 0..lb {
+            let j = (lb - 1 - i) as u64;
+            let twisted: Vec<BinExt> = r1.iter().map(|&c| frobenius(c, j)).collect();
+            assert_eq!(w[i], eq_g[c0 + i] * eq_eval(&twisted, &r2), "W of column {i}");
+        }
+    }
+
+    /// The bit batching's word weights of an `a`, a `b` and a linear run against `run_coefs`
+    /// folded at `theta`, and the mask word weights against `mask_word_weights`.
+    #[test]
+    fn compiled_word_weights_are_the_receivers_folds() {
+        let mut rng = XofRng::from_seed([0x72; 32]);
+        let theta = rho(&mut rng, 6);
+        let eq_t = eq_table(&theta);
+        let eta = rand_ext(&mut rng);
+        let weight = [rng.next_u64(), rng.next_u64(), 3, 0, 1];
+        let fold = |coef: &[BinExt], words: usize| -> Vec<BinExt> {
+            (0..words).map(|u| (0..64).fold(BinExt::ZERO, |acc, j| acc ^ (eq_t[j] * coef[64 * u + j]))).collect()
+        };
+        // `a_k`: bit `s` has `eta eq(rho_a, s) (G_s + 1)`, `G_s = g^(u 2^(s + lb - 1))`.
+        let (la, lb, ka) = (130usize, 66usize, 8usize);
+        let rho_a = rho(&mut rng, ka);
+        let eq_a = eq_table(&rho_a);
+        let g0 = frobenius(pow_weight(&weight), (lb - 1) as u64);
+        let words_a = la.div_ceil(64);
+        let mut coef = vec![BinExt::ZERO; 64 * words_a];
+        for s in 0..la {
+            coef[s] = eta * eq_a[s] * (frobenius(g0, s as u64) ^ BinExt::ONE);
+        }
+        let s: Vec<BinExt> = theta.iter().chain([&eta]).chain(&rho_a).copied().collect();
+        let got = eval_all(&s, &weight, |cx, t| unsafe {
+            im_run_a(cx, t, 0, 6, 7, ka as u64, 0, la as u64, lb as u64, words_a as u64)
+        })
+        .expect("an evaluation");
+        assert_eq!(&got[got.len() - words_a..], fold(&coef, words_a).as_slice(), "a run");
+        // `b_k`: bit `s` has `eta W_s`.
+        let wc = rho(&mut rng, lb);
+        let words_b = lb.div_ceil(64);
+        let mut coef = vec![BinExt::ZERO; 64 * words_b];
+        for s in 0..lb {
+            coef[s] = eta * wc[s];
+        }
+        let s: Vec<BinExt> = theta.iter().chain([&eta]).chain(&wc).copied().collect();
+        let got = eval_all(&s, &[], |cx, t| unsafe { im_run_b(cx, t, 0, 6, 7, lb as u64, words_b as u64) }).expect("an evaluation");
+        assert_eq!(got, fold(&coef, words_b), "b run");
+        // A linear run of `lc` bits from leaf `leaf`: `eta eq(rho_c, leaf + s) (H_s + 1)`.
+        let (lc, leaf, kc) = (127usize, 64usize, 8usize);
+        let rho_c = rho(&mut rng, kc);
+        let eq_c = eq_table(&rho_c);
+        let h0 = pow_weight(&weight);
+        let words_c = lc.div_ceil(64);
+        let mut coef = vec![BinExt::ZERO; 64 * words_c];
+        for s in 0..lc {
+            coef[s] = eta * eq_c[leaf + s] * (frobenius(h0, s as u64) ^ BinExt::ONE);
+        }
+        let s: Vec<BinExt> = theta.iter().chain([&eta]).chain(&rho_c).copied().collect();
+        let got = eval_all(&s, &weight, |cx, t| unsafe {
+            im_run_c(cx, t, 0, 6, 7, kc as u64, 0, leaf as u64, lc as u64, words_c as u64)
+        })
+        .expect("an evaluation");
+        assert_eq!(&got[got.len() - words_c..], fold(&coef, words_c).as_slice(), "linear run");
+        // Mask words of the columns `c0 + i` of one product: `a basis(t) + c basis(t)^(2^j)`.
+        let (kv, kb, c0, i0, lbm) = (5usize, 7usize, 9usize, 3usize, 20usize);
+        let (rho_v, gamma, ea, ec) = (rho(&mut rng, kv), rho(&mut rng, kb), rand_ext(&mut rng), rand_ext(&mut rng));
+        let (eq_v, eq_g) = (eq_table(&rho_v), eq_table(&gamma));
+        let s: Vec<BinExt> = theta.iter().chain([&ea, &ec]).chain(&rho_v).chain(&gamma).copied().collect();
+        let got = eval_all(&s, &[], |cx, t| unsafe {
+            let tb = t;
+            let t1 = im_basis_tab(cx, t, 0, lbm as u64);
+            im_mask_cols(cx, t1, tb, 6, 7, 8, kv as u64, i0 as u64, (8 + kv) as u64, kb as u64, c0 as u64, lbm as u64)
+        })
+        .expect("an evaluation");
+        let got = &got[got.len() - 5 * lbm..];
+        for i in 0..lbm {
+            let (a, c, j) = (ea * eq_v[i0 + i], ec * eq_g[c0 + i], (lbm - 1 - i) as u64);
+            for u in 0..5 {
+                let want = (0..64).fold(BinExt::ZERO, |acc, jj| {
+                    let b = BinExt::basis(64 * u + jj);
+                    acc ^ (eq_t[jj] * ((a * b) ^ (c * frobenius(b, j))))
+                });
+                assert_eq!(got[5 * i + u], want, "mask word {u} of column {i}");
+            }
+        }
+    }
+
+    /// The gathers against `Omega~(rho)` summed row by row: listed rows, strided rows (the
+    /// closed form of `gather_weight_at`) and the mask.
+    #[test]
+    fn compiled_gathers_are_the_row_sums() {
+        let mut rng = XofRng::from_seed([0x73; 32]);
+        let (m, nr) = (14usize, 5usize);
+        let (rho_w, r) = (rho(&mut rng, m), rho(&mut rng, nr));
+        // Listed: `count` rows of `stride` words, the run at offset `off`, `w` words.
+        let (count, stride, off, w, at) = (21usize, 7usize, 2usize, 3usize, 4usize);
+        let mut words = vec![0u64; at + count * stride];
+        for v in &mut words[at..] {
+            *v = rng.next_u64() % (1 << m);
+        }
+        let wb = rho(&mut rng, w);
+        let eq_r = eq_table(&r);
+        let mut want = BinExt::ZERO;
+        for u in 0..w {
+            for x in 0..count {
+                want ^= wb[u] * eq_r[x] * eq_at_index(&rho_w, words[at + x * stride + off + u] as usize);
+            }
+        }
+        let s: Vec<BinExt> = rho_w.iter().chain(&r).chain(&wb).copied().collect();
+        let got = eval(&s, &words, |cx, t| unsafe {
+            im_gather_listed(cx, t, 0, m as u64, m as u64, nr as u64, count as u64, at as u64, stride as u64, off as u64, w as u64, (m + nr) as u64)
+        });
+        assert_eq!(got, Some(want), "listed");
+        // Strided: `p_rows` template rows of `row_w` offsets below `2^s`, `2^i` instances.
+        let (s_vars, i_vars, p_rows, row_w, hi) = (4usize, 3usize, 3usize, 5usize, 5u64);
+        let tat = 2usize;
+        let mut words = vec![0u64; tat + p_rows * row_w];
+        for v in &mut words[tat..] {
+            *v = rng.next_u64() % (1 << s_vars);
+        }
+        let mut want = BinExt::ZERO;
+        for p in 0..p_rows {
+            for x in 0..(1usize << i_vars) {
+                for u in 0..w {
+                    let word = (hi << (s_vars + i_vars)) as usize + (x << s_vars) + words[tat + p * row_w + off + u] as usize;
+                    want ^= wb[u] * eq_r[(p << i_vars) + x] * eq_at_index(&rho_w, word);
+                }
+            }
+        }
+        let s: Vec<BinExt> = rho_w.iter().chain(&r).chain(&wb).copied().collect();
+        let got = eval(&s, &words, |cx, t| unsafe {
+            im_gather_strided(
+                cx, t, 0, m as u64, s_vars as u64, i_vars as u64, hi, m as u64, nr as u64, p_rows as u64, tat as u64, row_w as u64,
+                off as u64, w as u64, (m + nr) as u64,
+            )
+        });
+        assert_eq!(got, Some(want), "strided");
+        // The mask gather.
+        let (mm, cnt) = (9usize, 300usize);
+        let (rho_m, wm) = (rho(&mut rng, mm), rho(&mut rng, cnt));
+        let eq_m = eq_table(&rho_m);
+        let want = (0..cnt).fold(BinExt::ZERO, |acc, k| acc ^ (wm[k] * eq_m[k]));
+        let s: Vec<BinExt> = rho_m.iter().chain(&wm).copied().collect();
+        assert_eq!(eval(&s, &[], |cx, t| unsafe { im_mask_gather(cx, t, 0, mm as u64, mm as u64, cnt as u64) }), Some(want), "mask");
+    }
+
+    /// A read of a coordinate at or past the token, or a push through a stale token, fails the
+    /// evaluation.
+    #[test]
+    fn a_read_past_the_token_or_a_stale_push_fails_the_evaluation() {
+        let x = [BinExt::ONE, BinExt::ONE];
+        assert_eq!(eval(&x, &[], |cx, t| unsafe { im_col_fold(cx, t, 0, 2, 1, 4) }), None);
+        assert_eq!(eval(&x, &[], |cx, t| unsafe { im_push(cx, t - 1, 1) }), None);
+    }
+}

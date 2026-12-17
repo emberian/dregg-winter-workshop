@@ -1,7 +1,9 @@
 //! Link the wiring evaluator compiled from dsig-v2/lean/Dsig/Verifier/WiringC.lean (proved equal
 //! to `Dsig.Verifier.WiringSpec`'s weight and target by `Dsig.Verifier.WiringCEval`), which the
-//! wiring verifier runs. `src/wiring_lean.rs` supplies the operations the compiled code calls. A
-//! host without the pinned Lean toolchain cannot build the crate.
+//! wiring verifier runs, and the multiplier's receiver compiled from
+//! dsig-v2/lean/Dsig/Verifier/IntMulC.lean. `src/wiring_lean.rs` and `src/intmul_lean.rs` supply
+//! the operations the compiled code calls. A host without the pinned Lean toolchain cannot build
+//! the crate.
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
@@ -22,5 +24,37 @@ fn main() {
             ("sw_wiring_target", "uint64_t %(uint64_t,uint64_t,uint64_t)"),
         ],
         "slab_wiring",
+    );
+    // The multiplier's receiver (dsig-v2/lean/Dsig/Verifier/IntMulC.lean, its kernels proved
+    // equal to their sums by `Dsig.Verifier.IntMulCSound`); `src/intmul_lean.rs` supplies its
+    // operations.
+    lean_c_link::link(
+        &std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap()).join("../../lean"),
+        "Dsig/Verifier/IntMulC.lean",
+        &[
+            ("im_eq_pts", "uint64_t %(uint64_t,uint64_t,uint64_t,uint64_t,uint64_t)"),
+            ("im_col_fold", "uint64_t %(uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t)"),
+            ("im_frob_sum", "uint64_t %(uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t)"),
+            ("im_twist_tab", "uint64_t %(uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t)"),
+            ("im_w_cols", "uint64_t %(uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t)"),
+            ("im_run_a", "uint64_t %(uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t)"),
+            ("im_run_b", "uint64_t %(uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t)"),
+            ("im_run_c", "uint64_t %(uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t)"),
+            ("im_basis_tab", "uint64_t %(uint64_t,uint64_t,uint64_t,uint64_t)"),
+            (
+                "im_mask_cols",
+                "uint64_t %(uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t)",
+            ),
+            (
+                "im_gather_listed",
+                "uint64_t %(uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t)",
+            ),
+            (
+                "im_gather_strided",
+                "uint64_t %(uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t)",
+            ),
+            ("im_mask_gather", "uint64_t %(uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t)"),
+        ],
+        "slab_intmul",
     );
 }
