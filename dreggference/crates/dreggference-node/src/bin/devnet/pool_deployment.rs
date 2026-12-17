@@ -2,7 +2,6 @@
 //! Public deployment metadata only. Never copy an old pool's ledger, signers or operating keys.
 use super::*;
 use dsig_solana_wire::wire::{VK_DIGEST, VK_HEADER_BYTES, VK_MAGIC, VK_TOTAL_LEN, VK_WRITTEN};
-use sha2::{Digest, Sha256};
 
 #[derive(Clone, Copy)]
 pub(super) enum Registration {
@@ -170,49 +169,17 @@ pub(super) fn check_configured_keys<D: AsRef<[u8]>>(
     Ok(())
 }
 
-pub(super) fn spine_rules(
-    pool_id: [u8; 32],
-    spine_id: [u8; 32],
-    verifier: Address,
-) -> SpineVaultRules {
-    // Spine is an assertion of the host proof. Its admission list is deliberately
-    // distinct from opcode 103's segmented verifier receipt.
-    let joinsplit = pool5_joinsplit_vk(POOL_DEPTH).unwrap().1;
-    let admitted = AdmittedLaneVks::new(&[
-        joinsplit,
-        Registration::Fill.key().1,
-        Registration::Spend.key().1,
-    ])
-    .unwrap();
-    SpineVaultRules {
-        spine_id,
-        agent_bushel_id: 1,
-        agent_instance_id: 1,
-        verifier_program: verifier.to_bytes(),
-        outbox_vk_digest: joinsplit,
-        challenge_window_slots: MIN_SPINE_WINDOW_SLOTS,
-        asserter_bond_lamports: MIN_ASSERTER_BOND_LAMPORTS,
-        challenger_bond_lamports: MIN_CHALLENGER_RESPONSE_BOND,
-        genesis_tip_root: keccak256_parts(&[b"DREGGFI/SPINE-GENESIS-TIP/v1", &spine_id]),
-        admitted_lane_vk_root: admitted.root(),
-        genesis_agent_state_root: keccak256_parts(&[b"DREGGFI/SPINE-GENESIS-STATE/v1", &pool_id]),
-        outbox_rail: outbox_rail::POOL_QUAD,
-    }
-}
-
 fn rebind(
     cfg: &mut DevnetConfig,
     pool_id: [u8; 32],
     program: Address,
     verifier: Address,
-) -> Result<SpineVaultRules, String> {
+) -> Result<(), String> {
     let genesis = Address::from_str(DEVNET_GENESIS_HASH).map_err(|e| e.to_string())?;
     let pool = pool5_pda(&program, &pool_id).0;
     if pool.to_string() == cfg.pool5_pda {
         return Err("cannot import the source pool into an empty ledger".into());
     }
-    let spine_id = Sha256::digest(b"DreggFi/Devnet/workshop/2026-12-15/Spine/v1").into();
-    let rules = spine_rules(pool_id, spine_id, verifier);
     cfg.dreggfi_program_id = program.to_string();
     cfg.dsig_verifier_program_id = verifier.to_string();
     cfg.pool_id_hex = hex_encode(&pool_id);
@@ -222,19 +189,15 @@ fn rebind(
         genesis.as_array(),
         &pool_id,
     ));
-    cfg.spine_id_hex = hex_encode(&spine_id);
-    cfg.spine_vault_pda = zk_spine_vault_pda(&program, &rules).0.to_string();
-    cfg.spine_rules_verifier = verifier.to_string();
     cfg.alt_address = "pending".into();
     let writer = Address::from_str(&cfg.relayer_pubkey).map_err(|e| e.to_string())?;
     for key in Registration::ALL {
         *key.configured(cfg) = Some(zk_vk_pda(&verifier, &writer, &key.salt()).to_string());
     }
-    Ok(rules)
+    Ok(())
 }
 
 pub(super) fn import_pool(args: &[String]) -> Result<(), String> {
-    const BACKING: u64 = 50_000_000;
     let required = |name: &str| flag_val(args, name).ok_or_else(|| format!("missing {name}"));
     let src = PathBuf::from(required("--from-dir")?);
     let dest = PathBuf::from(required("--state-dir")?);
@@ -254,7 +217,7 @@ pub(super) fn import_pool(args: &[String]) -> Result<(), String> {
             .unwrap_or_else(|| cfg.dsig_verifier_program_id.clone()),
     )
     .map_err(|e| e.to_string())?;
-    let rules = rebind(&mut cfg, pool_id, program, verifier)?;
+    rebind(&mut cfg, pool_id, program, verifier)?;
     let endpoint = if args.iter().any(|arg| arg == "--helius") {
         helius_endpoint()?
     } else {
@@ -272,34 +235,10 @@ pub(super) fn import_pool(args: &[String]) -> Result<(), String> {
     let (tree, _, _) = replay_leaf_entries(&cfg, &ledger.leaves, LeafTree::Pool5L1)?;
     check_pool5_mirror_parity(&pool, &tree)?;
     check_configured_keys(&mut cfg, &pool, &endpoint)?;
-    let (vault, bump) = zk_spine_vault_pda(&program, &rules);
-    let existing = rpc.get_account_info(&vault).map_err(|e| e.to_string())?;
-    let rent = rpc
-        .minimum_balance_for_rent_exemption(ZkSpineVault::LEN)
-        .map_err(|e| e.to_string())?;
-    if rent > 10_000_000 {
-        return Err("Spine rent exceeds Devnet ceiling".into());
-    }
-    let validate = |info: &dreggference_node::chain::AccountInfoSummary| {
-        if info.owner != program
-            || info.executable
-            || info.lamports < rent + BACKING
-            || ZkSpineVault::unpack(&info.data) != ZkSpineVault::genesis(rules, bump)
-        {
-            return Err("Spine is not an unused, backed vault with the expected rules");
-        }
-        Ok(())
-    };
-    if let Some(ref info) = existing {
-        validate(info)?;
-    }
     println!(
         "{}",
         json!({
             "apply": apply, "pool5_pda": cfg.pool5_pda, "pool_scope": cfg.pool_scope_hex,
-            "spine_vault_pda": vault.to_string(), "spine_exists": existing.is_some(),
-            "spine_rent_lamports": rent, "spine_backing_lamports": BACKING,
-            "new_lamports_excluding_network_fee": if existing.is_none() { rent + BACKING } else { 0 },
             "relayer": cfg.relayer_pubkey, "min_security_tier": pool.min_security_tier()
         })
     );
@@ -310,31 +249,6 @@ pub(super) fn import_pool(args: &[String]) -> Result<(), String> {
     if relayer.pubkey().to_string() != cfg.relayer_pubkey {
         return Err("wrong deployment relayer".into());
     }
-    if existing.is_none() {
-        let init = ix_init_zk_spine_vault(
-            &program,
-            &relayer.pubkey(),
-            &InitSpineVaultArgs {
-                rules,
-                initial_deposit: BACKING,
-            },
-        );
-        let tx = rpc
-            .send_and_confirm(&[init], &relayer, &[&relayer])
-            .map_err(|e| format!("create Spine: {e}"))?;
-        eprintln!("Created {vault} {}", explorer_url(&tx.signature));
-        let info = rpc
-            .get_account_info(&vault)
-            .map_err(|e| e.to_string())?
-            .ok_or("created Spine not visible yet")?;
-        validate(&info)?;
-        ledger.recent_txs.push(RecentTx {
-            explorer_url: explorer_url(&tx.signature),
-            tx_signature: tx.signature,
-            kind: "init_zk_spine_vault".into(),
-        });
-    }
-    // A crash after the transaction can resume by verifying the same deterministic vault.
     let parent = dest
         .parent()
         .filter(|p| !p.as_os_str().is_empty())

@@ -20,7 +20,6 @@ The daemon must remain on Solana Devnet, enable CORS for the app origin, and ret
   "coreceipt_funding_vk_digest": "64 hex digits",
   "atomic_swap_available": true,
   "atomic_swap_change": "DRGJSM03",
-  "spine_vault_pda": "base58",
   "assets": {
     "wsol": { "mint": "base58", "asset_id": "64 hex digits", "decimals": 9 },
     "usdc": { "mint": "base58", "asset_id": "64 hex digits", "decimals": 6 },
@@ -30,7 +29,6 @@ The daemon must remain on Solana Devnet, enable CORS for the app origin, and ret
   "pool_scope": "64 hex digits",
   "pool_depth": 12,
   "leaf_count": 0,
-  "spine_tip_height": 0,
   "spine_tree": { "pool_root": "64 hex digits", "leaf_count": 0 },
   "current_slot": "0",
   "clean_assoc_root": "64 hex digits",
@@ -77,7 +75,6 @@ Returns bounded public pool state pages (`limit` clamped to `1..=2048`, plus `pa
   "pool_scope": "64 hex digits",
   "pool_depth": 12,
   "leaf_count": 0,
-  "spine_tip_height": 0,
   "clean_assoc_root": "64 hex digits",
   "bad_gap_root": "64 hex digits",
   "poi_depth": 6,
@@ -256,7 +253,7 @@ The wallet saves only the order commitment before submitting. It checks
 the returned `order_id` against `cm_out0`, then looks for the proceeds and
 both encrypted outputs in the relay snapshot before clearing that reference.
 A lost reply leaves the order pending review. There is no plaintext retry.
-The current browser route is `Spend → FlashBegin → Swap → FlashSettle`. Response fields are `tx_signature`, `sold_amount`, `buy_delivered`, `buy_proceeds_cm`, and `drgdisc2_memo`. Atomic flash-swap proceeds are inserted by `FlashSettle` into `DRGPOOL5`. Dark CoW netting settles inside the daemon with no on-chain insert, so netted proceeds (`proceeds_leaf_index`, `peer_proceeds_leaf_index`, `output_tree: "layerless_spine"`) and their memos live in the `spine_tree` section of `/v1/sync`.
+The current browser route is `Spend → FlashBegin → Swap → FlashSettle`. Response fields are `tx_signature`, `sold_amount`, `buy_delivered`, `buy_proceeds_cm`, and `drgdisc2_memo`. Atomic flash-swap proceeds are inserted by `FlashSettle` into `DRGPOOL5`. The relay keeps no order book and holds no maker's fill secret: `settlement_mode` must be `atomic_flash_swap`. Two wallets trading with each other prove both legs themselves under RFQ (opcode 115).
 
 ## `POST /v1/relay/joinsplit`
 
@@ -297,19 +294,20 @@ are still required.
     "proof_encoding": "base64"
   },
   "memo_hash": "64 hex digits",
-  "output_tree": "layerless_spine",
+  "output_tree": "pool5_l1",
   "drgdisc3_memos": ["base64 output-0 frame", "base64 output-1 frame"],
   "association_proofs": [],
   "poi_mode": "Both",
-  "settlement_mode": "layerless_spine",
+  "settlement_mode": "direct_l1",
+  "recipient": "64 hex digits",
   "input_tree": "pool5_l1",
   "relayer_fee": "100",
   "public_withdraw_amount": "0"
 }
 ```
 
-For a direct browser send, set `settlement_mode` to `direct_l1` and
-`output_tree` to `pool5_l1`. Set `target_chain_scope` to the pool scope.
+A JoinSplit of `DRGPOOL5` notes settles only as `direct_l1` (opcode 103),
+which is the default `settlement_mode`: set `output_tree` to `pool5_l1`. Set `target_chain_scope` to the pool scope.
 Bind the public `recipient` to the relayer public key even for a zero
 withdrawal and include it in hexadecimal. The private recipient is the
 owner of the first output. Use the direct key and transcript to generate
@@ -325,7 +323,7 @@ fails the receipt check on chain. The relay creates either token account
 if it is missing. The browser seals both outputs to itself (a zero note
 and the change) and reads the payout back from a public Devnet RPC.
 `layerless_spine` refuses a nonzero `public_withdraw_amount` with HTTP
-400: a Spine block has no payout. The settled transaction is listed in
+400: the relay ledger has no payout. The settled transaction is listed in
 `recent_txs` as `withdraw_direct_l1`.
 
 Before a `direct_l1` settlement, a swap funding spend, a swap's proceeds and a
@@ -338,14 +336,15 @@ whole ledger from these logs before it serves, and the wallet can find its
 notes from them with no relay.
 
 The WIBE `sweep_and_graduate` action uses this same ordered pair and
-memo hash in the claim body, with `output_tree` set to `layerless_spine`.
-Its recipient directory and escrow checks also apply.
+memo hash in the claim body, an SBF-form proof, the bound `recipient`
+and `output_tree` set to `pool5_l1`: it settles with opcode 103 like a
+`direct_l1` send. Its recipient directory and escrow checks also apply.
 
 Each association proof has `depth`, `profile: "Qrom128"`, `statement`, `proof_bytes`, `proof_encoding: "base64"`, and `locally_verified: true`. Its statement includes `pool_scope`, `bus_schema`, `poi_link_commit`, `clean_assoc_root`, `bad_gap_root`, and `mode`.
 
-The daemon must verify both proofs and their two JoinSplit bus links, the memo hash, relayer binding, roots, nullifiers, and tier. The sender specifies the destination tree and binds the two ordered outputs. The relay assigns the real positions after inclusion. `settlement_mode` selects the destination. `direct_l1` appends to `pool5_l1` and `layerless_spine` appends to `layerless_spine`. `layerless_spine` may spend inputs proven against either a `DRGPOOL5` root or a spine root; `direct_l1` only against a `DRGPOOL5` root. The optional `input_tree` (`pool5_l1` or `layerless_spine`) declares which; it must hold `pool_root`, and it is required when both trees share `pool_root` (two empty trees).
+The daemon must verify both proofs and their two JoinSplit bus links, the memo hash, relayer binding, roots, nullifiers, and tier. The sender specifies the destination tree and binds the two ordered outputs. The relay assigns the real positions after inclusion. `settlement_mode` selects the destination. `direct_l1` appends to `pool5_l1` on chain; `layerless_spine` appends to the relay ledger's `layerless_spine` tree with no transaction (the response has `tx_signature: null` and `settled_on_chain: false`). `layerless_spine` spends only spine-tree notes and refuses `DRGPOOL5` inputs with HTTP 400; `direct_l1` spends only `DRGPOOL5` notes. The optional `input_tree` (`pool5_l1` or `layerless_spine`) declares which; it must hold `pool_root`, and it is required when both trees share `pool_root` (two empty trees).
 
-Nullifiers are exclusive across layers. A `layerless_spine` block carries both `nf0` and `nf1` as two `ZkSpineVault` object lanes, so the vault's nullifier tree refuses either input again. When it spends `DRGPOOL5` notes, both nullifiers are recorded as cross-layer spends, and any later request reusing them, including `direct_l1`, gets `409`. Before such a spend the daemon also checks that `DRGPOOL5` holds no nullifier PDA for either input. `DRGPOOL5` itself cannot see spine spends: a spend submitted to it directly, bypassing the daemon, is not refused on chain.
+Nullifiers are exclusive across layers. `DRGPOOL5` records the nullifiers of every `direct_l1` spend as on-chain markers. The relay ledger records spine-tree spends, and the `DRGPOOL5` nullifiers that a fiat escrow funding spent there (cross-layer spends, refused on every route with `409`); `DRGPOOL5` cannot see those, so they exist only in `ledger.json`. The relay sends no `ZkSpineVault` instruction.
 
 Response:
 
