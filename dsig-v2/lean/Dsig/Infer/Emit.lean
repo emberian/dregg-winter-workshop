@@ -19,7 +19,7 @@ and a circuit is the map
 | key | value |
 |---|---|
 | `"in"` | `[name, count, lo, hi]` per public input segment, in input order |
-| `"net"` | `encodeHg` of the compiled net |
+| `"net"` | `encodeHg` of the compiled net (`encodeHgIter_eq`) |
 | `"out"` | `[name, count]` per output segment; the outputs after them must be zero |
 | `"hints"` | one array per advice input: `[tag, fields..]`, tags `0..6` in the order of `Hint` |
 
@@ -50,6 +50,28 @@ def encodeHint : Hint → Dcbor.Cbor
   | .sqrtLimb src sh m => .array [.uint 5, .uint src, .uint sh, .uint m]
   | .divLimb a b sh m => .array [.uint 6, .uint a, .uint b, .uint sh, .uint m]
 
+theorem encodeNatList_eq_map : ∀ xs : List Nat, Dsig.Ir.encodeNatList xs = xs.map Dcbor.Cbor.uint
+  | [] => rfl
+  | x :: xs => by simp [Dsig.Ir.encodeNatList, encodeNatList_eq_map xs]
+
+/-- `encodeHg` with its integer lists mapped in one pass: the list form recurses once per wire
+id, which a circuit of a few million sources exceeds (`encodeHgIter_eq`). -/
+def encodeHgIter (g : Hg) : Dcbor.Cbor :=
+  .map [(txt "ops", .array (g.ops.map encodeOp)),
+        (txt "wires", .array (g.wires.map encodeSort)),
+        (txt "inputs", .array (g.inputs.map .uint)),
+        (txt "params", .array (g.params.map encodeFp)),
+        (txt "outputs", .array (g.outputs.map .uint)),
+        (txt "s_wires", .array (g.sWires.map .uint)),
+        (txt "t_wires", .array (g.tWires.map .uint)),
+        (txt "version", .uint 1),
+        (txt "s_offsets", .array (g.sOffsets.map .uint)),
+        (txt "t_offsets", .array (g.tOffsets.map .uint))]
+
+theorem encodeHgIter_eq (g : Hg) : encodeHgIter g = encodeHg g := by
+  simp only [encodeHgIter, encodeHg, encodeNatList_eq_map]
+  rfl
+
 /-- The declared interval of each input segment: the interval of its first input. -/
 def segBounds (s : Step) : List (String × Nat × Int × Int) :=
   let bs := s.prog.inputBounds
@@ -60,7 +82,7 @@ def segBounds (s : Step) : List (String × Nat × Int × Int) :=
 def encodeCircuit (s : Step) (c : Compiled) (g : Hg) : Dcbor.Cbor :=
   Dcbor.mkCanonicalMap
     [(txt "in", .array ((segBounds s).map fun (n, k, lo, hi) => .array [txt n, .uint k, encodeInt lo, encodeInt hi])),
-     (txt "net", encodeHg g),
+     (txt "net", encodeHgIter g),
      (txt "out", .array (s.outs.map fun (n, k) => .array [txt n, .uint k])),
      (txt "hints", .array (c.hints.map encodeHint))]
 
