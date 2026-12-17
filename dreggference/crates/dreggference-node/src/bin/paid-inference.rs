@@ -26,12 +26,13 @@ use dreggference_wire::{
 use panzk_zkvm::{
     anchor_powercall::AnchorPortalHost,
     bushel_host::{
-        table_digest, AnchorView, BushelHost, CertGrade, Digest50, FloorChecker, MacKeyring,
-        MetaState, OrderingDomain,
+        table_digest, AnchorView, BushelHost, CertGrade, Digest50, FloorChecker, MetaState,
+        OrderingDomain,
     },
     captp_vat::MembraneRegistry,
     clock_wheel::CLOCK_WHEEL_SPAN,
     lair::Lair,
+    spined::Mldsa44Keyring,
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -182,7 +183,7 @@ impl FloorChecker for FixedPolicy {
     }
 }
 
-fn lair(p: &Purchase, slot: u64) -> Lair<MacKeyring, FixedPolicy> {
+fn lair(p: &Purchase, slot: u64) -> Lair<Mldsa44Keyring, FixedPolicy> {
     // Local observer only. An empty keyring admits no external Bushel calls.
     let meta = MetaState {
         vk: table_digest(&[]),
@@ -198,7 +199,7 @@ fn lair(p: &Purchase, slot: u64) -> Lair<MacKeyring, FixedPolicy> {
         current_measure: 0,
     };
     let host = BushelHost::new(
-        MacKeyring::new(),
+        Mldsa44Keyring::new(),
         FixedPolicy,
         meta,
         AnchorView {

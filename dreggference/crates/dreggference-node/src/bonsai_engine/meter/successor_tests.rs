@@ -12,7 +12,7 @@ use super::{
 use crate::bonsai_engine::{fixtures::synth_bonsai_model, BonsaiRunConfig, StapledReplayModel};
 use dreggference_wire::{pool5_payword::Pool5PayWordChannelTerms as Terms, receipt::sha256};
 use panzk_zkvm::{
-    anchor_powercall::AnchorPortalHost, bushel_host::MacKeyring, captp_vat::MembraneRegistry,
+    anchor_powercall::AnchorPortalHost, spined::Mldsa44Keyring, captp_vat::MembraneRegistry,
 };
 use std::{collections::BTreeMap, fs, io::Write, path::Path};
 
@@ -317,7 +317,7 @@ fn interrupted_successor_requires_paid_prefix() {
     let copies = [fresh_a.as_path(), fresh_b.as_path()];
     let copy_snapshot = || copies.map(|path| fs::read(path).unwrap());
     let before = copy_snapshot();
-    let retry = |p: &InferencePolicy<'_, MacKeyring, observer::Fixed>,
+    let retry = |p: &InferencePolicy<'_, Mldsa44Keyring, observer::Fixed>,
                  winner: &mut Decision<'_>| {
         p.recover_handoff(
             &last, SCOPE, terms, copies, keys, plan, PROMPT, TEMP, &record, winner,
@@ -393,7 +393,7 @@ fn interrupted_successor_requires_paid_prefix() {
     drop(next);
 
     // Every refused recovery must leave the two authoritative files alone.
-    let recover = |p: &InferencePolicy<'_, MacKeyring, observer::Fixed>,
+    let recover = |p: &InferencePolicy<'_, Mldsa44Keyring, observer::Fixed>,
                    call: &InferenceCall,
                    paths: [&Path; 2],
                    keys: [&[u8; 32]; 2],

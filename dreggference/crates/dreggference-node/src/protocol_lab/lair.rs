@@ -24,11 +24,13 @@ use dsig_field::keccak::turboshake256;
 use dsig_twist::{UmemBoundary, UmemRoot};
 use panzk_zkvm::bushel_host::{
     AnchorView, AuthGrant, BushelHost, CallAuthority, CallEvidence, CertGrade, Digest50, FloorChecker,
-    HostOp, MacKeyring, MetaOp, MetaState, MethodEntry, OrderingDomain, PrincipalId, SignedCall,
+    HostOp, MetaOp, MetaState, MethodEntry, OrderingDomain, PrincipalId, SignedCall,
     Target, META_BUSHEL_ID, table_digest,
 };
 use panzk_zkvm::captp_vat::{CapTpVat, MembraneRegistry, MlDsa44VatSigner, VatOp, WormholeSigner};
 use panzk_zkvm::lair::Lair;
+use crate::receipt_pq::ReceiptPqKey;
+use panzk_zkvm::spined::{Mldsa44Keyring, MLDSA44_AUTH_CONTEXT};
 use panzk_zkvm::prefix_umem::{
     BitPrefix, BlindFrameSpine, BlindFrameVerifier, CanonicalBlindFrameVerifier, PrefixRadixUmem,
     RegionScope, UmemRegionSlot,
@@ -127,15 +129,30 @@ struct UmemLab {
 }
 
 struct LairLab {
-    lair: Lair<MacKeyring, LabFeatureFloor>,
+    lair: Lair<Mldsa44Keyring, LabFeatureFloor>,
     signer: MlDsa44VatSigner,
-    keyring: MacKeyring,
+    /// The ML-DSA-44 keys the lab signs for its two principals with; the host holds only the
+    /// verifying keys.
+    keys: LabKeys,
     floor: LabFeatureFloor,
     trials: u64,
     umem: Option<UmemLab>,
 }
 
 static LAB: Mutex<Option<LairLab>> = Mutex::new(None);
+
+/// The lab's signing keys, by principal.
+struct LabKeys(BTreeMap<PrincipalId, ReceiptPqKey>);
+
+impl LabKeys {
+    fn sign(&self, principal: PrincipalId, message: &[u8]) -> Result<Vec<u8>, String> {
+        self.0
+            .get(&principal)
+            .and_then(|k| k.sign_message(message, MLDSA44_AUTH_CONTEXT))
+            .map(|s| s.to_vec())
+            .ok_or_else(|| format!("principal {principal} is not enrolled"))
+    }
+}
 
 fn ts32(tag: &[u8], parts: &[&[u8]]) -> [u8; 32] {
     let mut buf = tag.to_vec();
@@ -174,8 +191,8 @@ fn class_of(table: Vec<MethodEntry>, min_drop: Option<u64>, measure: u64) -> Met
 }
 
 fn signed_meta(
-    host: &BushelHost<MacKeyring, LabFeatureFloor>,
-    k: &MacKeyring,
+    host: &BushelHost<Mldsa44Keyring, LabFeatureFloor>,
+    k: &LabKeys,
     caller: PrincipalId,
     seq: u64,
     op: HostOp,
@@ -191,9 +208,7 @@ fn signed_meta(
         op,
         tag: Vec::new(),
     };
-    c.tag = k
-        .tag(caller, &host.signing_message(&c.message()))
-        .ok_or_else(|| format!("principal {caller} is not enrolled"))?;
+    c.tag = k.sign(caller, &host.signing_message(&c.message()))?;
     Ok(c)
 }
 
@@ -204,17 +219,20 @@ impl LairLab {
         let mut seed = [0u8; 32];
         OsRng.fill_bytes(&mut seed);
         let signer = MlDsa44VatSigner::from_seed(seed);
-        let mut keyring = MacKeyring::new();
+        let mut keys = LabKeys(BTreeMap::new());
+        let mut keyring = Mldsa44Keyring::new();
         for p in [ADMIN, STRANGER] {
-            let mut key = [0u8; 32];
-            OsRng.fill_bytes(&mut key);
-            keyring.enroll(p, key);
+            let mut xi = [0u8; 32];
+            OsRng.fill_bytes(&mut xi);
+            let key = ReceiptPqKey::from_xi(&xi);
+            keyring.enroll(p, *key.pk());
+            keys.0.insert(p, key);
         }
         let floor = LabFeatureFloor::default();
         let genesis_table = lab_table(0);
         lock(&floor.codes).insert(table_digest(&genesis_table), (F_EXIT | F_SPEND_PARTIAL, 1000));
         let host = BushelHost::new(
-            keyring.clone(),
+            keyring,
             floor.clone(),
             class_of(Vec::new(), None, 0),
             AnchorView { root_era: 0, now_era: 0 },
@@ -222,7 +240,7 @@ impl LairLab {
         let mut lair = Lair::new(9, ADMIN, signer.public_key(), host);
         let reg = signed_meta(
             &lair.bushel,
-            &keyring,
+            &keys,
             ADMIN,
             0,
             HostOp::Register { genesis: class_of(genesis_table, Some(100), 1000), cert: FLOOR.to_vec() },
@@ -231,7 +249,7 @@ impl LairLab {
         if let Some(refusal) = r.refusal() {
             return Err(format!("lab class registration refused: {refusal:?}"));
         }
-        Ok(Self { lair, signer, keyring, floor, trials: 0, umem: None })
+        Ok(Self { lair, signer, keys, floor, trials: 0, umem: None })
     }
 }
 
@@ -814,7 +832,7 @@ fn ratchet(lab: &mut LairLab, body: &Value) -> (u16, Value) {
         return (500, json!({"error": "lab class sequence missing"}));
     };
     let op = HostOp::Meta(MetaOp::RatchetOptimize { new_table: table, new_layout: LAYOUT, cert: FLOOR.to_vec() });
-    let call = match signed_meta(&lab.lair.bushel, &lab.keyring, STRANGER, seq, op) {
+    let call = match signed_meta(&lab.lair.bushel, &lab.keys, STRANGER, seq, op) {
         Ok(c) => c,
         Err(e) => return (500, json!({"error": e})),
     };

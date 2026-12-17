@@ -23,7 +23,7 @@ use dreggference_wire::pool5_payword::Pool5PayWordChannelTerms as Terms;
 use dsig_solana_wire::pcs::SolanaSecurityTier;
 use panzk_passkey_wasm::pool5::WasmPool5Vault;
 use panzk_zkvm::{
-    anchor_powercall::AnchorPortalHost, bushel_host::MacKeyring, captp_vat::MembraneRegistry,
+    anchor_powercall::AnchorPortalHost, spined::Mldsa44Keyring, captp_vat::MembraneRegistry,
     lair::Lair,
 };
 use std::{path::PathBuf, time::Instant};
@@ -96,7 +96,7 @@ struct Lease<'a> {
     terms: Terms,
     custody: Zeroizing<[u8; 32]>,
     portal: AnchorPortalHost,
-    lair: Lair<MacKeyring, observer::Fixed>,
+    lair: Lair<Mldsa44Keyring, observer::Fixed>,
     registry: MembraneRegistry,
     // Keep the last paid receipt while a different call is outstanding.
     // The worker may exit after its offer or after journaling its proof.
@@ -170,7 +170,7 @@ impl<'a> Lease<'a> {
         })
     }
 
-    fn policy(&mut self) -> InferencePolicy<'_, MacKeyring, observer::Fixed> {
+    fn policy(&mut self) -> InferencePolicy<'_, Mldsa44Keyring, observer::Fixed> {
         InferencePolicy {
             publication: None,
             portal: &mut self.portal,
