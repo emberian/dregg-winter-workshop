@@ -144,6 +144,9 @@ def slackW : Nat := 715
 def newNextG : Grp := at_ 716
 def bitW : Nat := 724
 def accW : Nat := 1236
+/-- Low-half masks of `hasM` and `mHKnA`, for the selected group equalities. -/
+def hasL : Nat := 1749
+def hknaL : Nat := 1750
 
 /-- Pair-hash outputs. -/
 def obAH : Nat := 1752
@@ -155,7 +158,9 @@ def obFX : Nat := obAX + branchWords 4
 def obFin : Nat := obFX + branchWords 4
 def obN : Nat := obFin + branchWords 7
 def obS : Nat := obN + branchWords 6
-def stepWords : Nat := obS + 16
+/-- The finalized header's root, its low halves only: what the next store holds. -/
+def finCleanG : Grp := at_ (obS + 16)
+def stepWords : Nat := obS + 24
 
 def attRootG : Grp := treeRoot 3 (hdrLeaf attH) obAH
 def finRootG : Grp := treeRoot 3 (hdrLeaf finH) obFH
@@ -175,8 +180,9 @@ def pinRows (g : Grp) (v : Word) : List SlabAndRow :=
 
 def pinWord (x n : Nat) : SlabAndRow := SlabAndRow.eqLin (wd x) (SlabLin.const (BitVec.ofNat 64 n))
 
+/-- The two groups hold the same chunk: their words agree in their low halves. -/
 def eqGroup (g h : Grp) : List SlabAndRow :=
-  (List.range 8).map fun i => SlabAndRow.eqLin (wd (g i)) (wd (h i))
+  (List.range 8).map fun i => lowRow (g i) (h i)
 
 def condGroup (m : SlabLin) (g h : Grp) : List SlabAndRow :=
   (List.range 8).map fun i => condRow m (g i) (h i)
@@ -205,7 +211,7 @@ def branchesAll : List SlabAndRow :=
   eqGroup (branchRoot attPayG 25 (pathOf attX 4) obAX) (at_ (attH + 34)) ++
   eqGroup (branchRoot finPayG 25 (pathOf finX 4) obFX) (at_ (finH + 34)) ++
   eqGroup (branchRoot finRootG 169 (pathOf finalityB 7) obFin) (at_ (attH + 26)) ++
-  condGroup (mask hasM) (branchRoot nextRootG 87 (pathOf nextB 6) obN) (at_ (attH + 26)) ++
+  condGroup (wd hasL) (branchRoot nextRootG 87 (pathOf nextB 6) obN) (at_ (attH + 26)) ++
   eqGroup msgG (at_ (obS + 8))
 
 def bitsAll : List SlabAndRow :=
@@ -213,7 +219,9 @@ def bitsAll : List SlabAndRow :=
   bitRows advB advM ++ bitRows relB relM ++ bitRows (knownW sIn) knownM ++
   [andMaskRow (mask hasM) (mask knownM) mHK, andMaskRow (wd mHK) (nmask attNM) mHKnA,
    andMaskRow (mask knownM) (mask attNM) mKA, andMaskRow (mask knownM) (nmask attNM) mKnA,
-   andMaskRow (mask knownM) (mask rotM) mKR, andMaskRow (mask knownM) (nmask rotM) mKnR]
+   andMaskRow (mask knownM) (mask rotM) mKR, andMaskRow (mask knownM) (nmask rotM) mKnR,
+   andMaskRow (mask hasM) (SlabLin.const lowMask) hasL,
+   andMaskRow (wd mHKnA) (SlabLin.const lowMask) hknaL]
 
 def arithAll : List SlabAndRow :=
   [periodRow pS (slotW sIn), periodRow pA attH, periodRow pF finH, periodRow pG sigW] ++
@@ -237,11 +245,12 @@ def arithAll : List SlabAndRow :=
    condRow (wd mKnA) pA pS, condRow (wd mKA) pA pS1,
    condRow (wd mKnR) pF pS, condRow (wd mKR) pF pS1] ++
   -- the next committee agrees with the known one in the store's period
-  condGroup (wd mHKnA) nextRootG (nxtG sIn)
+  condGroup (wd hknaL) nextRootG (nxtG sIn)
 
 def outAll : List SlabAndRow :=
   muxGroup (mask sameM) (curG sIn) (nxtG sIn) signerG ++
-  muxGroup (mask advM) finRootG (finG sIn) (finG sOut) ++
+  (List.range 8).map (fun i => cleanRow (finRootG i) (finCleanG i)) ++
+  muxGroup (mask advM) finCleanG (finG sIn) (finG sOut) ++
   [muxRow (mask advM) finH (slotW sIn) (slotW sOut)] ++
   muxGroup (mask advM) (at_ (finP + 16)) (srootG sIn) (srootG sOut) ++
   muxGroup (wd mKR) (nxtG sIn) (curG sIn) (curG sOut) ++
@@ -346,13 +355,11 @@ theorem pinWord_sound {x n : Nat} (hn : n < 2 ^ 64) (h : (pinWord x n).Sat w) : 
   omega
 
 theorem eqGroup_sound {g h : Grp} (r : ∀ x ∈ eqGroup g h, x.Sat w) : wordOf w g = wordOf w h :=
-  wordOf_congr fun i hi => by
-    have e := (eqLin_sat_iff w _ _).1 (r _ (List.mem_map.2 ⟨i, List.mem_range.2 hi, rfl⟩))
-    rwa [eval_word, eval_word] at e
+  wordOf_congr_u fun i hi => lowRow_sound (r _ (List.mem_map.2 ⟨i, List.mem_range.2 hi, rfl⟩))
 
 theorem condGroup_sound {m : SlabLin} {g h : Grp} (r : ∀ x ∈ condGroup m g h, x.Sat w)
-    (hm : m.eval w = maskOf true) : wordOf w g = wordOf w h :=
-  wordOf_congr fun i hi => condRow_sound (r _ (List.mem_map.2 ⟨i, List.mem_range.2 hi, rfl⟩)) hm
+    (hm : m.eval w = lowMask) : wordOf w g = wordOf w h :=
+  wordOf_congr_u fun i hi => condRow_low (r _ (List.mem_map.2 ⟨i, List.mem_range.2 hi, rfl⟩)) hm
 
 theorem muxGroup_sound {m : SlabLin} {a c out : Grp} (r : ∀ x ∈ muxGroup m a c out, x.Sat w)
     (t : Bool) (hm : m.eval w = maskOf t) :
@@ -573,6 +580,17 @@ theorem step_sound (agg : Aggregate) (n : Network) (dom : Word) (e0 : Nat)
     simp only [bitsAll, List.mem_append, List.mem_cons, true_or, or_true])
   have kKnR := prod _ _ mKnR tKn (!tRot) (mask_eval mKn) (nmask_eval mRot) (by
     simp only [bitsAll, List.mem_append, List.mem_cons, true_or, or_true])
+  have lowOf (m o : SlabLin) (out : Nat) (t : Bool) (hm : m.eval w = maskOf t)
+      (mem : andMaskRow m o out ∈ bitsAll) (ho : o = SlabLin.const lowMask) :
+      w out = if t then lowMask else 0#64 := by
+    have e := PanZk.Passkey.Sha256Slab.andRow_eq (rS _ mem)
+    rw [eval_word, hm, ho, eval_const] at e
+    rw [e]
+    cases t <;> simp only [maskOf, ↓reduceIte, Bool.false_eq_true, BitVec.allOnes_and, BitVec.zero_and]
+  have kHasL := lowOf (mask hasM) _ hasL tHas (mask_eval mHas) (by
+    simp only [bitsAll, List.mem_append, List.mem_cons, true_or, or_true]) rfl
+  have kHknaL := lowOf (wd mHKnA) _ hknaL _ (by rw [eval_word, kHKnA]) (by
+    simp only [bitsAll, List.mem_append, List.mem_cons, true_or, or_true]) rfl
   -- arithmetic
   have rowA (r : SlabAndRow) (h : r ∈ arithAll) : r.Sat w := rA r h
   have add (a b s : Nat) (mem : ∀ r ∈ addNoOverflowRows a b s, r ∈ arithAll) :
@@ -630,8 +648,8 @@ theorem step_sound (agg : Aggregate) (n : Network) (dom : Word) (e0 : Nat)
   have kFinN := mcond mKR pF pS1 _ kKR (by
     simp only [arithAll, List.mem_append, List.mem_cons, true_or, or_true])
   have nextEq : (tHas && tKn && !tAttN) = true → wordOf w nextRootG = wordOf w (nxtG sIn) :=
-    fun h => condGroup_sound (m := wd mHKnA) (g := nextRootG) (h := nxtG sIn)
-      (fun r hr => rA r (List.mem_append_right _ hr)) (by rw [eval_word, kHKnA, h])
+    fun h => condGroup_sound (m := wd hknaL) (g := nextRootG) (h := nxtG sIn)
+      (fun r hr => rA r (List.mem_append_right _ hr)) (by rw [eval_word, kHknaL, h]; rfl)
   -- branches
   have rBi (l : List SlabAndRow) (sub : ∀ r ∈ l, r ∈ branchesAll) : ∀ r ∈ l, r.Sat w :=
     fun r h => rB r (sub r h)
@@ -653,9 +671,9 @@ theorem step_sound (agg : Aggregate) (n : Network) (dom : Word) (e0 : Nat)
   have bNext : tHas = true → branch sha (wordOf w nextRootG) ((pathOf nextB 6).map (wordOf w)) 87
       (wordOf w (at_ (attH + 26))) = true := fun t =>
     branch_ok hcr (iS _ fun x h => by simp only [stepInsts, List.mem_append, h, true_or, or_true])
-      (condGroup_sound (m := mask hasM) (g := branchRoot nextRootG 87 (pathOf nextB 6) obN)
+      (condGroup_sound (m := wd hasL) (g := branchRoot nextRootG 87 (pathOf nextB 6) obN)
         (h := at_ (attH + 26)) (rBi _ fun r h => by simp only [branchesAll, List.mem_append, h, true_or, or_true])
-        (by rw [mask_eval mHas, t])) (by decide) (by simp [pathOf])
+        (by rw [eval_word, kHasL, t]; rfl)) (by decide) (by simp [pathOf])
   have hMsg : wordOf w msgG = sha ((headerOf w attH).root sha) dom := by
     rw [eqGroup_sound (g := msgG) (h := at_ (obS + 8))
         (rBi _ fun r h => by simp only [branchesAll, List.mem_append, h, or_true]),
@@ -666,7 +684,11 @@ theorem step_sound (agg : Aggregate) (n : Network) (dom : Word) (e0 : Nat)
     fun r h => rO r (sub r h)
   have oSigner := muxGroup_sound (m := mask sameM) (a := curG sIn) (c := nxtG sIn) (out := signerG) (rOi _ fun r h => by simp only [outAll, List.mem_append, h, true_or])
     tSame (mask_eval mSame)
-  have oFin := muxGroup_sound (m := mask advM) (a := finRootG) (c := finG sIn) (out := finG sOut) (rOi _ fun r h => by simp only [outAll, List.mem_append, h, true_or, or_true])
+  have hClean : wordOf w finCleanG = wordOf w finRootG := wordOf_congr_u fun i hi =>
+    cleanRow_sound (rOi ((List.range 8).map fun i => cleanRow (finRootG i) (finCleanG i))
+      (fun r h => by simp only [outAll, List.mem_append, h, true_or, or_true]) _
+      (List.mem_map.2 ⟨i, List.mem_range.2 hi, rfl⟩))
+  have oFin := muxGroup_sound (m := mask advM) (a := finCleanG) (c := finG sIn) (out := finG sOut) (rOi _ fun r h => by simp only [outAll, List.mem_append, h, true_or, or_true])
     tAdv (mask_eval mAdv)
   have oSlot := muxRow_sound (m := mask advM) (a := finH) (c := slotW sIn) (out := slotW sOut) (rO _ (by
     simp only [outAll, List.mem_append, List.mem_cons, true_or, or_true])) tAdv (mask_eval mAdv)
@@ -871,7 +893,7 @@ theorem step_sound (agg : Aggregate) (n : Network) (dom : Word) (e0 : Nat)
     · next lt =>
       have ta : tAdv = true := by rw [advIff]; exact lt
       have e1 : wordOf w (finG sOut) = (updateOf w σ).finalized.beacon.root sha := by
-        rw [oFin, ta, ite_eq_left rfl]; exact hFH
+        rw [oFin, ta, ite_eq_left rfl, hClean]; exact hFH
       have e2 : (w (slotW sOut)).toNat = (updateOf w σ).finSlot := by
         rw [oSlot, ta, ite_eq_left rfl, uF]
       have e3 : wordOf w (srootG sOut) = (updateOf w σ).finalized.execution.stateRoot := by
@@ -980,5 +1002,136 @@ theorem stepBlocked_sound (agg : Aggregate) (n : Network) (dom : Word) (e0 : Nat
 theorem place_low (j : Nat) (hj : j < shaBase) : place j = j := by
   unfold place; rw [ite_eq_right (by omega)]
 
+
+/-! ## The bootstrap
+
+`bootRows` and `bootInsts` open the store `initialize_light_client_store` builds from a trusted
+block root: the header (at `attH`) whose root is the public root (words `0 .. 7`), its execution
+payload header (at `attP`) by its branch at 25 to the body root, and the current committee's root
+(at `curG sIn`) by its branch at 86 (siblings at `finalityB`) to the state root. The store it
+opens is the public words `58 .. 91`, as a Step's output. The words are the Step layout's, so the
+same gadget facts apply. -/
+
+def rootG : Grp := at_ 0
+
+def bootRows : List SlabAndRow :=
+  constRows ivW padW ++ pinRows zeroG Ssz.zero ++
+  chunkRows attH (at_ (attH + 1)) ++ chunkRows (attH + 9) (at_ (attH + 10)) ++
+  (List.range 6).flatMap (fun j => chunkRows (attP + 136 + j) (at_ (attP + 8 * intField j))) ++
+  eqGroup attRootG rootG ++
+  eqGroup (branchRoot attPayG 25 (pathOf attX 4) obAX) (at_ (attH + 34)) ++
+  eqGroup (branchRoot (curG sIn) 86 (pathOf finalityB 6) obFin) (at_ (attH + 26)) ++
+  eqGroup (finG sOut) rootG ++ [SlabAndRow.eqLin (wd (slotW sOut)) (wd attH)] ++
+  eqGroup (srootG sOut) (at_ (attP + 16)) ++ eqGroup (curG sOut) (curG sIn) ++
+  eqGroup (nxtG sOut) zeroG ++ [pinWord (knownW sOut) 0]
+
+def bootInsts : List (List Nat × List Nat) :=
+  treeInsts ivW padW 3 (hdrLeaf attH) obAH ++ treeInsts ivW padW 5 (payLeaf attP) obAP ++
+  branchInsts ivW padW attPayG 25 (pathOf attX 4) obAX ++
+  branchInsts ivW padW (curG sIn) 86 (pathOf finalityB 6) obFin
+
+def bootstrapOf (w : Nat → BitVec 64) : Bootstrap :=
+  ⟨⟨headerOf w attH, payloadOf w attP, wordsOf w attX 4⟩, wordOf w (curG sIn), wordsOf w finalityB 6⟩
+
+/-- **The bootstrap circuit opens the light client's store from the public root.** -/
+theorem boot_sound (w : Nat → BitVec 64) (hr : ∀ r ∈ bootRows, r.Sat w)
+    (hs : ∀ x ∈ bootInsts, ShaSat w x) :
+    Boot (wordOf w rootG) (bootstrapOf w) (stateOf w sOut) := by
+  have row (l : List SlabAndRow) (sub : ∀ r ∈ l, r ∈ bootRows) : ∀ r ∈ l, r.Sat w :=
+    fun r h => hr r (sub r h)
+  have ins (l : List (List Nat × List Nat)) (sub : ∀ x ∈ l, x ∈ bootInsts) : ∀ x ∈ l, ShaSat w x :=
+    fun x h => hs x (sub x h)
+  have hcr := row (constRows ivW padW) fun r h => by simp only [bootRows, List.mem_append, h, true_or]
+  have hz : wordOf w zeroG = Ssz.zero := pin_sound (g := zeroG) (v := Ssz.zero) (row _ fun r h => by
+    simp only [bootRows, List.mem_append, h, true_or, or_true])
+  have hAH : wordOf w attRootG = (headerOf w attH).root sha :=
+    header_root attH obAH hcr hz (row _ fun r h => by simp only [bootRows, List.mem_append, h, true_or, or_true])
+      (row _ fun r h => by simp only [bootRows, List.mem_append, h, true_or, or_true])
+      (ins _ fun x h => by simp only [bootInsts, List.mem_append, h, true_or])
+  have hAP : wordOf w attPayG = (payloadOf w attP).root sha :=
+    payload_root attP obAP hcr hz
+      (fun j hj r h => hr r (by
+        simp only [bootRows, List.mem_append]
+        exact .inl (.inl (.inl (.inl (.inl (.inl (.inl (.inl (.inl (.inr
+          (List.mem_flatMap.2 ⟨j, List.mem_range.2 hj, h⟩))))))))))))
+      (ins _ fun x h => by simp only [bootInsts, List.mem_append, h, true_or, or_true])
+  have root : wordOf w attRootG = wordOf w rootG := eqGroup_sound (g := attRootG) (h := rootG)
+    (row _ fun r h => by simp only [bootRows, List.mem_append, h, true_or, or_true])
+  have bX := branch_ok (leaf := attPayG) (i := 25) (path := pathOf attX 4) (ob := obAX) hcr
+    (ins _ fun x h => by simp only [bootInsts, List.mem_append, h, true_or, or_true])
+    (eqGroup_sound (g := branchRoot attPayG 25 (pathOf attX 4) obAX) (h := at_ (attH + 34))
+      (row _ fun r h => by simp only [bootRows, List.mem_append, h, true_or, or_true]))
+    (by decide) (by simp [pathOf])
+  have bC := branch_ok (leaf := curG sIn) (i := 86) (path := pathOf finalityB 6) (ob := obFin) hcr
+    (ins _ fun x h => by simp only [bootInsts, List.mem_append, h, or_true])
+    (eqGroup_sound (g := branchRoot (curG sIn) 86 (pathOf finalityB 6) obFin) (h := at_ (attH + 26))
+      (row _ fun r h => by simp only [bootRows, List.mem_append, h, true_or, or_true]))
+    (by decide) (by simp [pathOf])
+  have oFin := eqGroup_sound (g := finG sOut) (h := rootG)
+    (row _ fun r h => by simp only [bootRows, List.mem_append, h, true_or, or_true])
+  have oSlot := (eqLin_sat_iff w _ _).1 (row [SlabAndRow.eqLin (wd (slotW sOut)) (wd attH)]
+    (fun r h => by simp only [bootRows, List.mem_append, h, true_or, or_true]) _ List.mem_cons_self)
+  rw [eval_word, eval_word] at oSlot
+  have oRoot := eqGroup_sound (g := srootG sOut) (h := at_ (attP + 16))
+    (row _ fun r h => by simp only [bootRows, List.mem_append, h, true_or, or_true])
+  have oCur := eqGroup_sound (g := curG sOut) (h := curG sIn)
+    (row _ fun r h => by simp only [bootRows, List.mem_append, h, true_or, or_true])
+  have oKn := pinWord_sound (x := knownW sOut) (n := 0) (by decide)
+    (hr _ (by simp only [bootRows, List.mem_append, List.mem_cons, true_or, or_true]))
+  refine ⟨?_, ?_, ?_, ?_⟩
+  · show branch sha ((payloadOf w attP).root sha) (wordsOf w attX 4) 25 (wordOf w (at_ (attH + 34))) = true
+    rw [← hAP]; exact bX
+  · show (headerOf w attH).root sha = wordOf w rootG
+    rw [← hAH, root]
+  · exact bC
+  · have kn : ¬ w (knownW sOut) = 1#64 := by
+      intro e; rw [e] at oKn; simp at oKn
+    show (⟨wordOf w (finG sOut), (w (slotW sOut)).toNat, wordOf w (srootG sOut), wordOf w (curG sOut),
+      if w (knownW sOut) = 1#64 then some (wordOf w (nxtG sOut)) else none⟩ : State) = _
+    rw [oFin, oSlot, oRoot, oCur, ite_eq_right kn]
+    simp [bootstrapOf, headerOf]
+    rfl
+
+def bootCircuit : SlabArxCircuit where
+  base := { numWords := stepWords, pubIoWords := List.range 8 ++ (List.range 34).map (sOut + ·),
+            andRows := bootRows }
+  arx := [⟨32, Dsig.Curves.Sha256Arx.prog, bootInsts⟩]
+
+/-! ## A receipt from traces -/
+
+/-- Update traces from the store `s` to the store `t`: each satisfies the circuit's rows and
+compressions with its claim, starts from the store the previous one ended in, and the first
+starts from `s`. -/
+inductive Traces (agg : Aggregate) (dom : Word) (e0 : Nat) :
+    State → List ((Nat → BitVec 64) × Bytes) → State → Prop
+  | nil (s : State) : Traces agg dom e0 s [] s
+  | cons {s t : State} {w : Nat → BitVec 64} {σ : Bytes} {rest : List ((Nat → BitVec 64) × Bytes)}
+      (start : stateOf w sIn = s) (rows : ∀ r ∈ stepRows dom e0, r.Sat w)
+      (insts : ∀ x ∈ stepInsts, ShaSat w x)
+      (claim : ∃ c : Committee, c.root sha = wordOf w signerG ∧
+        agg (wordOf w msgG).toList (participants c (bitsOf w)) σ)
+      (tail : Traces agg dom e0 (stateOf w sOut) rest t) : Traces agg dom e0 s ((w, σ) :: rest) t
+
+/-- **Traces are a chain of steps.** -/
+theorem chain_of_traces {agg : Aggregate} {n : Network} {dom : Word} {e0 : Nat}
+    (hdom : ∀ e, e0 ≤ e → n.domainAt e = dom) (he0 : 32 * e0 + 1 < 2 ^ 64)
+    {s t : State} {ts : List ((Nat → BitVec 64) × Bytes)} (h : Traces agg dom e0 s ts t) :
+    Chain agg n s (ts.map fun p => updateOf p.1 p.2) t := by
+  induction h with
+  | nil s => exact Chain.nil s
+  | cons start rows insts claim _ ih =>
+    obtain ⟨c, hc, ha⟩ := claim
+    have st := step_sound _ n dom e0 hdom he0 rows insts hc ha
+    rw [start] at st
+    exact Chain.cons st ih
+
+/-- **A bootstrap trace and update traces are a receipt** from the bootstrap's public root. -/
+theorem receipt_of_traces {agg : Aggregate} {n : Network} {dom : Word} {e0 : Nat}
+    (hdom : ∀ e, e0 ≤ e → n.domainAt e = dom) (he0 : 32 * e0 + 1 < 2 ^ 64)
+    {wb : Nat → BitVec 64} (br : ∀ r ∈ bootRows, r.Sat wb) (bi : ∀ x ∈ bootInsts, ShaSat wb x)
+    {t : State} {ts : List ((Nat → BitVec 64) × Bytes)}
+    (h : Traces agg dom e0 (stateOf wb sOut) ts t) :
+    Receipt agg n (wordOf wb rootG) (ts.map fun p => updateOf p.1 p.2) t :=
+  ⟨bootstrapOf wb, stateOf wb sOut, boot_sound wb br bi, chain_of_traces hdom he0 h⟩
 
 end Dreggference.Finality.EthStep
