@@ -1,12 +1,12 @@
 -- SPDX-License-Identifier: Apache-2.0 OR MIT
-import Dreggference.Finality.Votor
+import Solana.Votor
 import Lean.Data.Json
 
 /-! Read the actual public inputs consumed by check-epoch. These checks
 recompute rank, bitmap and threshold decisions. Cryptographic evidence
 continues to be checked by Agave and the separate lean-Solana-client
 implementation. No IO verdict from this fixture is a trust anchor. -/
-namespace Dreggference.Finality.Votor
+namespace Solana.Votor
 open Lean (Json)
 set_option autoImplicit false
 namespace Replay
@@ -159,4 +159,4 @@ def fixture (dir : System.FilePath) : IO Unit := do
   IO.println s!"Captured weights at 31,32,63,64: {stakes}. Each sole voter also passes at weight one."
   IO.println "Scope: rank, bitmap and quorum only. BLS, registration, footer and schedule provenance external."
 
-end Dreggference.Finality.Votor
+end Solana.Votor

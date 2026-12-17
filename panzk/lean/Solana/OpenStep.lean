@@ -1,32 +1,32 @@
 -- SPDX-License-Identifier: Apache-2.0 OR MIT
-import Dreggference.Finality.SolanaRoot
-import Dreggference.Finality.SolanaStep
+import Solana.Root
+import Solana.Step
 import PanZk.Solana.BankOpen
 
 /-!
-# The emitted circuit of one bank with tree openings proves `SolanaRoot.Step`
+# The emitted circuit of one bank with tree openings proves `Root.Step`
 
 `PanZk.Solana.BankOpen.stepCircuit s` hashes each changed image by a BLAKE3 tree opening.
-`stepCircuit_step`: every satisfying trace is a `SolanaRoot.Step` from the parent state its public
+`stepCircuit_step`: every satisfying trace is a `Root.Step` from the parent state its public
 words hold to the child state, for the block whose signature count and last blockhash are its
 public inner message words and whose table is the root records of the openings it holds
 (`recOf`: the change's address, the image length, the opening's output), each record bound by its
-opening (`SolanaRoot.Bound`).
+opening (`Root.Bound`).
 
-So `SolanaRoot.chain_binds_images` applies to a chain of these steps against the chain of the
+So `Root.chain_binds_images` applies to a chain of these steps against the chain of the
 images: up to a SHA-256 collision, a lattice relation between distinct root outputs or a BLAKE3
 compression collision, every bank's records are the root records of that bank's images, and
-(`SolanaRoot.bound_opens`) every opening the circuit holds opens the image it stands for.
+(`Root.bound_opens`) every opening the circuit holds opens the image it stands for.
 -/
 
-namespace Dreggference.Finality.SolanaOpenStep
+namespace Solana.OpenStep
 
 open PanZk.Solana.BankOpen
 open PanZk.Solana.BankStep (parentAcc changesBase lamportsOf Increasing)
 open PanZk.Solana.BankSlab (Raw serialize le64 bankHash rawOf innerOf)
 open PanZk.Solana.Blake3 (Tree chunks Output)
 open SignedDifference (DeltaOn)
-open SolanaRoot (Root Bound)
+open Root (Root Bound)
 
 set_option autoImplicit false
 
@@ -42,10 +42,10 @@ def deltaOf (w : Nat → BitVec 64) (s : List Change) : DeltaOn Root :=
   ⟨(place s changesBase).filterMap fun p => recOf w p (p.newSide w),
    (place s changesBase).filterMap fun p => recOf w p (p.oldSide w)⟩
 
-def blockOf (w : Nat → BitVec 64) (s : List Change) : SolanaRoot.Block :=
+def blockOf (w : Nat → BitVec 64) (s : List Change) : Root.Block :=
   ⟨UInt64.ofNat (lamportsOf ((innerOf w 0).drop 32)), (innerOf w 0).drop 40, deltaOf w s⟩
 
-def childState (w : Nat → BitVec 64) (s : List Change) : SolanaChain.State :=
+def childState (w : Nat → BitVec 64) (s : List Change) : Chain.State :=
   ⟨PanZk.Passkey.digestBytes (PanZk.Solana.BankSlab.digestOf 0 w), rawOf w (stepCircuitRows s).2⟩
 
 /-- Elements of a list strictly increasing under `f` are determined by `f`. -/
@@ -106,7 +106,7 @@ theorem sum_sub {α : Type} (ps : List α) (f g : α → Int) :
 
 theorem sum_filterMap (w : Nat → BitVec 64) (ps : List Placed) (f : Placed → Option (Nat × Tree))
     (i : Fin 1024) :
-    SignedDifference.sum (ps.filterMap fun p => recOf w p (f p)) (SignedDifference.value SolanaRoot.L i) =
+    SignedDifference.sum (ps.filterMap fun p => recOf w p (f p)) (SignedDifference.value Root.L i) =
       (ps.map fun p => latOpt (f p) i).sum := by
   rw [SignedDifference.sum, sum_filterMap_map]
   congr 1
@@ -118,17 +118,17 @@ theorem sum_filterMap (w : Nat → BitVec 64) (ps : List Placed) (f : Placed →
     obtain ⟨l, t⟩ := x
     cases eo : t.out (chunks l) 0 with
     | none => simp [recOf, latOpt, eo]
-    | some o => simp [recOf, latOpt, eo, SignedDifference.value, SolanaRoot.L]
+    | some o => simp [recOf, latOpt, eo, SignedDifference.value, Root.L]
 
 /-- **One bank.** Every trace satisfying the emitted circuit of a well-formed shape is a
-`SolanaRoot.Step` from its parent state to its child state, for the block of its signature count,
+`Root.Step` from its parent state to its child state, for the block of its signature count,
 last blockhash and the root records of the openings it holds. -/
 theorem stepCircuit_step (s : List Change) (hs : ∀ c ∈ s, c.WF) (pubIo : List (BitVec 64))
     (w : Nat → BitVec 64) (h : (stepCircuit s).Sat pubIo w) :
-    SolanaRoot.Step (SolanaStep.parentState w) (blockOf w s) (childState w s) := by
+    Root.Step (Step.parentState w) (blockOf w s) (childState w s) := by
   obtain ⟨ok, inc, acc, digest⟩ := stepCircuit_sound s hs pubIo w h
   let ps := place s changesBase
-  have pw : (ps.map (keyWords w)).Pairwise (· < ·) := SolanaStep.pairwise_of_increasing _ inc
+  have pw : (ps.map (keyWords w)).Pairwise (· < ·) := Step.pairwise_of_increasing _ inc
   rw [List.pairwise_map] at pw
   have ordered (f : Placed → Option (Nat × Tree)) :
       (ps.filterMap fun p => recOf w p (f p)).Pairwise (fun a b => a.key < b.key) := by
@@ -159,12 +159,12 @@ theorem stepCircuit_step (s : List Change) (hs : ∀ c ∈ s, c.WF) (pubIo : Lis
       rw [sx] at e
       exact ⟨t, bound_of ((ok p hp).new l t sx) e⟩
   · show ((innerOf w 0).drop 40).length = 32
-    rw [List.length_drop, SolanaStep.innerOf_length]
+    rw [List.length_drop, Step.innerOf_length]
   · funext i
     apply Fin.ext
     show (w ((stepCircuitRows s).2 i)).toNat % 65536 = _
-    simp only [SolanaRoot.advance, blockOf, deltaOf, SignedDifference.advance, SignedDifference.net,
-      sum_filterMap, SolanaChain.rawInt, SolanaStep.parentState, rawOf]
+    simp only [Root.advance, blockOf, deltaOf, SignedDifference.advance, SignedDifference.net,
+      sum_filterMap, Chain.rawInt, Step.parentState, rawOf]
     have a := acc i
     rw [sum_sub] at a
     omega
@@ -173,6 +173,6 @@ theorem stepCircuit_step (s : List Change) (hs : ∀ c ∈ s, c.WF) (pubIo : Lis
     show _ = PanZk.Passkey.sha256 (PanZk.Passkey.sha256 ((innerOf w 0).take 32 ++
       le64 (UInt64.ofNat (lamportsOf ((innerOf w 0).drop 32))) ++ (innerOf w 0).drop 40) ++
       serialize (rawOf w (stepCircuitRows s).2))
-    rw [← SolanaStep.inner_split _ (SolanaStep.innerOf_length w)]
+    rw [← Step.inner_split _ (Step.innerOf_length w)]
 
-end Dreggference.Finality.SolanaOpenStep
+end Solana.OpenStep

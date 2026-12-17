@@ -1,5 +1,5 @@
 -- SPDX-License-Identifier: Apache-2.0 OR MIT
-import Dreggference.Finality.Bank
+import Solana.Bank
 import Dreggference.Finality.Address
 import Dreggference.Finality.Streaming
 import Dreggference.Finality.DeltaReplay
@@ -16,7 +16,8 @@ commitments, time and exact record from the account images. Authority still
 comes from the receiver. Never enroll the producer's own policy.
 -/
 namespace Dreggference.Finality.BankReplay
-open Bank
+open Solana
+open Solana.Bank
 open Lean (Json)
 set_option autoImplicit false
 

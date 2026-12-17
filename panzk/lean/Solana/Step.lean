@@ -1,14 +1,14 @@
 -- SPDX-License-Identifier: Apache-2.0 OR MIT
-import Dreggference.Finality.SolanaChain
+import Solana.Chain
 import PanZk.Solana.BankStep
 import PanZk.Solana.Table
 
 /-!
-# The emitted circuit of one bank proves `SolanaChain.Step`
+# The emitted circuit of one bank proves `Chain.Step`
 
 `PanZk.Solana.BankStep.stepCircuit s` is the circuit of one bank whose change table has shape `s`
 (per change: the image length on each side, and a word where two equal-length images differ).
-`stepCircuit_step`: every satisfying trace is a `SolanaChain.Step` from the parent state its public
+`stepCircuit_step`: every satisfying trace is a `Chain.Step` from the parent state its public
 words hold (the parent bank hash, the parent lattice vector) to the child state (the bank hash it
 outputs, the child lattice vector), for the block whose signature count and last blockhash are
 its public inner message words and whose change table is the one the trace holds, decoded into
@@ -19,7 +19,7 @@ Nothing is assumed beyond the circuit: the hash functions are the Lean specifica
 (`Blake3.lattice`, `sha256`), and the shape conditions are the rows' own checks.
 -/
 
-namespace Dreggference.Finality.SolanaStep
+namespace Solana.Step
 
 open PanZk.Solana (Account image leBytes)
 open PanZk.Solana.BankStep
@@ -303,16 +303,16 @@ theorem shape_of (w : Nat → BitVec 64) (ps : List Placed) (ok : ∀ p ∈ ps, 
 
 /-- The parent bank as the trace's public words hold it: the first 32 bytes of the inner message
 and the parent coordinates. -/
-def parentState (w : Nat → BitVec 64) : SolanaChain.State :=
+def parentState (w : Nat → BitVec 64) : Chain.State :=
   ⟨(innerOf w 0).take 32, rawOf w parentAcc⟩
 
 /-- The child bank: the hash the circuit outputs and the child coordinates. -/
-def childState (w : Nat → BitVec 64) (s : List Change) : SolanaChain.State :=
+def childState (w : Nat → BitVec 64) (s : List Change) : Chain.State :=
   ⟨PanZk.Passkey.digestBytes (PanZk.Solana.BankSlab.digestOf 0 w),
    rawOf w (stepCircuitRows s).2⟩
 
 /-- The block: the signature count and last blockhash of the inner message, and the table. -/
-def blockOf (w : Nat → BitVec 64) (s : List Change) : SolanaChain.Block :=
+def blockOf (w : Nat → BitVec 64) (s : List Change) : Chain.Block :=
   ⟨UInt64.ofNat (lamportsOf ((innerOf w 0).drop 32)), (innerOf w 0).drop 40, changesOf w s⟩
 
 theorem innerOf_length (w : Nat → BitVec 64) : (innerOf w 0).length = 72 := by
@@ -331,7 +331,7 @@ theorem place_length : ∀ (s : List Change) (b : Nat), (place s b).length = s.l
   | _ :: s, _ => by simp [place, place_length s]
 
 theorem sum_filterMap (ps : List Placed) (f : Placed → Option Bytes) (i : Fin 1024) :
-    SignedDifference.sum (ps.filterMap f) (SignedDifference.value SolanaChain.L i) =
+    SignedDifference.sum (ps.filterMap f) (SignedDifference.value Chain.L i) =
       (ps.map fun p => latOpt (f p) i).sum := by
   induction ps with
   | nil => rfl
@@ -340,7 +340,7 @@ theorem sum_filterMap (ps : List Placed) (f : Placed → Option Bytes) (i : Fin 
     rw [List.filterMap_cons]
     cases e : f p with
     | none => simp [latOpt, e, ih]
-    | some x => simp [latOpt, e, ih, SignedDifference.value, SolanaChain.L]
+    | some x => simp [latOpt, e, ih, SignedDifference.value, Chain.L]
 
 theorem sum_sub (ps : List Placed) (f g : Placed → Int) :
     (ps.map fun p => f p - g p).sum = (ps.map f).sum - (ps.map g).sum := by
@@ -349,19 +349,19 @@ theorem sum_sub (ps : List Placed) (f g : Placed → Int) :
   | cons p ps ih => simp only [List.map_cons, List.sum_cons, ih]; omega
 
 /-- **One bank.** Every trace satisfying the emitted circuit of a well-formed shape with at most
-65,536 changes is a `SolanaChain.Step` from its parent state to its child state, for the block of
+65,536 changes is a `Chain.Step` from its parent state to its child state, for the block of
 its signature count, last blockhash and decoded change table. -/
 theorem stepCircuit_step (s : List Change) (hs : ∀ c ∈ s, c.WF) (hn : s.length ≤ 65536)
     (pubIo : List (BitVec 64)) (w : Nat → BitVec 64) (h : (stepCircuit s).Sat pubIo w) :
-    SolanaChain.Step (parentState w) (blockOf w s) (childState w s) := by
+    Chain.Step (parentState w) (blockOf w s) (childState w s) := by
   obtain ⟨ok, inc, acc, digest⟩ := stepCircuit_sound s hs pubIo w h
   have hlen : (place s changesBase).length ≤ 65536 := by rw [place_length]; exact hn
-  have dlt : SolanaChain.delta (changesOf w s) =
+  have dlt : Chain.delta (changesOf w s) =
       ⟨(place s changesBase).filterMap (Placed.newImage w),
         (place s changesBase).filterMap (Placed.oldImage w)⟩ := by
-    simp only [SolanaChain.delta, changesOf, pre_changesOf w _ ok, post_changesOf w _ ok]
+    simp only [Chain.delta, changesOf, pre_changesOf w _ ok, post_changesOf w _ ok]
   refine ⟨?_, ?_, ?_, ?_⟩
-  · show Bank.shape (SolanaChain.delta (changesOf w s)) = true
+  · show Bank.shape (Chain.delta (changesOf w s)) = true
     rw [dlt]
     exact shape_of w _ ok inc hlen
   · show ((innerOf w 0).drop 40).length = 32
@@ -369,8 +369,8 @@ theorem stepCircuit_step (s : List Change) (hs : ∀ c ∈ s, c.WF) (hn : s.leng
   · funext i
     apply Fin.ext
     show (w ((stepCircuitRows s).2 i)).toNat % 65536 = _
-    simp only [SolanaChain.advance, blockOf, dlt, SignedDifference.advance, SignedDifference.net,
-      sum_filterMap, SolanaChain.rawInt, parentState, rawOf]
+    simp only [Chain.advance, blockOf, dlt, SignedDifference.advance, SignedDifference.net,
+      sum_filterMap, Chain.rawInt, parentState, rawOf]
     have a := acc i
     rw [sum_sub] at a
     omega
@@ -385,8 +385,9 @@ theorem stepCircuit_step (s : List Change) (hs : ∀ c ∈ s, c.WF) (hn : s.leng
 
 `PanZk.Solana.Table.Step` states one bank over its accounts: a well-formed table (`Table.Ok`), the
 child vector by `Table.advance`, the hash by `bankHash`. It is what the runtime side proves of
-Svm's block execution (`SolanaLift.Consensus.Step`, which cannot import this project), and
-`step_of_table` makes it a `SolanaChain.Step`, deriving Agave's table shape from `Table.Ok`. -/
+Svm's block execution (`SolanaLift.Consensus.Step.executeBlock_step`), and `step_of_table` makes it a
+`Chain.Step`, deriving Agave's table shape from `Table.Ok`; `SolanaLift.Consensus.Finality` uses
+both to make Svm's run of a chain of blocks a finalized receipt. -/
 
 section Table
 open PanZk.Solana.Table (image_live image_key)
@@ -416,7 +417,7 @@ theorem eq_of_key' : ∀ {cs : List PanZk.Solana.Change},
 
 theorem sum_side' (cs : List PanZk.Solana.Change) (f : PanZk.Solana.Change → Option Bytes)
     (i : Fin 1024) :
-    SignedDifference.sum (cs.filterMap f) (SignedDifference.value SolanaChain.L i) =
+    SignedDifference.sum (cs.filterMap f) (SignedDifference.value Chain.L i) =
       (cs.map fun c => latOpt (f c) i).sum := by
   induction cs with
   | nil => rfl
@@ -425,11 +426,11 @@ theorem sum_side' (cs : List PanZk.Solana.Change) (f : PanZk.Solana.Change → O
     rw [List.filterMap_cons]
     cases e : f c with
     | none => simp [latOpt, e, ih]
-    | some x => simp [latOpt, e, ih, SignedDifference.value, SolanaChain.L]
+    | some x => simp [latOpt, e, ih, SignedDifference.value, Chain.L]
 
 /-- **Agave's shape from a well-formed table.** -/
 theorem shape_of_table {cs : List PanZk.Solana.Change} (ok : PanZk.Solana.Table.Ok cs) :
-    Bank.shape (SolanaChain.delta cs) = true := by
+    Bank.shape (Chain.delta cs) = true := by
   have pw := pairwise_of_increasing _ ok.increasing
   have post_side : ∀ c ∈ cs, ∀ x, c.post = some x → Live x ∧ keyOf x = c.key :=
     fun c hc x h => side_live (ok.wf c hc) (.inr rfl) x h
@@ -482,7 +483,7 @@ theorem shape_of_table {cs : List PanZk.Solana.Change} (ok : PanZk.Solana.Table.
     have := List.Nodup.length_le_of_subset (nodup_eraseDups _) sub
     simpa using this
   have n := ok.size
-  unfold Bank.shape SolanaChain.delta PanZk.Solana.pre PanZk.Solana.post
+  unfold Bank.shape Chain.delta PanZk.Solana.pre PanZk.Solana.post
   simp only [Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true, Bool.not_eq_true',
     decide_eq_true_eq]
   refine ⟨⟨⟨⟨⟨ord _ (fun c hc x e => (pre_side c hc x e).2),
@@ -493,14 +494,14 @@ theorem shape_of_table {cs : List PanZk.Solana.Change} (ok : PanZk.Solana.Table.
   · rfl
   · exact absurd (List.contains_iff_mem.1 h) (notin x hx)
 
-/-- `SolanaChain.advance` is `Table.advance`. -/
+/-- `Chain.advance` is `Table.advance`. -/
 theorem advance_table (r : Raw) (cs : List PanZk.Solana.Change) :
-    SolanaChain.advance r cs = PanZk.Solana.Table.advance r cs := by
+    Chain.advance r cs = PanZk.Solana.Table.advance r cs := by
   funext i
   apply Fin.ext
-  simp only [SolanaChain.advance, PanZk.Solana.Table.advance, SignedDifference.advance,
-    SignedDifference.net, SolanaChain.delta, PanZk.Solana.pre, PanZk.Solana.post, sum_side',
-    SolanaChain.rawInt, PanZk.Solana.Table.net]
+  simp only [Chain.advance, PanZk.Solana.Table.advance, SignedDifference.advance,
+    SignedDifference.net, Chain.delta, PanZk.Solana.pre, PanZk.Solana.post, sum_side',
+    Chain.rawInt, PanZk.Solana.Table.net]
   have : ((cs.map fun c => latOpt c.post i - latOpt c.pre i).sum) =
       (cs.map fun c => latOpt c.post i).sum - (cs.map fun c => latOpt c.pre i).sum := by
     induction cs with
@@ -509,11 +510,11 @@ theorem advance_table (r : Raw) (cs : List PanZk.Solana.Change) :
   rw [this]
 
 /-- **A step in the circuits' vocabulary is a step of the chain.** -/
-theorem step_of_table {p c : SolanaChain.State} {b : SolanaChain.Block}
+theorem step_of_table {p c : Chain.State} {b : Chain.Block}
     (h : PanZk.Solana.Table.Step p.hash p.raw b.signatures b.last b.changes c.hash c.raw) :
-    SolanaChain.Step p b c :=
+    Chain.Step p b c :=
   ⟨shape_of_table h.table, h.lastLength, by rw [h.child, advance_table], h.bank⟩
 
 end Table
 
-end Dreggference.Finality.SolanaStep
+end Solana.Step

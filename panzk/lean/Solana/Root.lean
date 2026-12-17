@@ -1,5 +1,5 @@
 -- SPDX-License-Identifier: Apache-2.0 OR MIT
-import Dreggference.Finality.SolanaChain
+import Solana.Chain
 import PanZk.Solana.Blake3Tree
 
 /-!
@@ -11,7 +11,7 @@ hold the image. What it establishes about each live image is a `Root`: the accou
 the image's length and its BLAKE3 root output, of which the lattice hash is a function
 (`L`, `L_rootOf`), together with an opening that binds the record (`Bound`: the opening has the
 image's shape, its last chunk is open, its output is the record's and its open chunks hold the
-key). This module is `SolanaChain` with root records in place of images.
+key). This module is `Chain` with root records in place of images.
 
 * `out_inj`, `distinct_outs`: records bound by openings are determined by their root output, up to
   a BLAKE3 compression collision, across lengths too. So a lattice relation between the records
@@ -32,11 +32,11 @@ key). This module is `SolanaChain` with root records in place of images.
   subtrees', its chunks the image's chunks), or a BLAKE3 compression collision is exhibited.
 -/
 
-namespace Dreggference.Finality.SolanaRoot
+namespace Solana.Root
 
 open SignedDifference (LatticeOn DeltaOn Canonical)
 open PanZk.Solana.BankSlab (Raw bankHash)
-open SolanaChain (Bytes State Checkpoint Opens Collision rawInt open_binds inner_binds sha256_length)
+open Chain (Bytes State Checkpoint Opens Collision rawInt open_binds inner_binds sha256_length)
 open PanZk.Solana.Blake3 (Output rootOutput Tree chunks pieces)
 
 set_option autoImplicit false
@@ -55,7 +55,7 @@ def rootOf (img : Bytes) : Root := ⟨Bank.key img, img.length, rootOutput img�
 /-- The Accounts Lattice Hash of a root record (SIMD-0215). -/
 def L : LatticeOn Root := fun r i => r.out.lat i
 
-theorem L_rootOf (img : Bytes) : L (rootOf img) = SolanaChain.L img := rfl
+theorem L_rootOf (img : Bytes) : L (rootOf img) = Chain.L img := rfl
 
 /-! ## Records bound by openings -/
 
@@ -285,23 +285,23 @@ theorem chain_binds {cp : Checkpoint} {s0 s0' s s' : State} {bs bs' : List Block
 /-- The root records of a table of images. -/
 def rdelta (d : SignedDifference.Delta) : DeltaOn Root := ⟨d.post.map rootOf, d.pre.map rootOf⟩
 
-def block (b : SolanaChain.Block) : Block := ⟨b.signatures, b.last, rdelta (SolanaChain.delta b.changes)⟩
+def block (b : Chain.Block) : Block := ⟨b.signatures, b.last, rdelta (Chain.delta b.changes)⟩
 
 theorem advance_rdelta (r : Raw) (d : SignedDifference.Delta) :
-    SignedDifference.advance (rawInt r) (rdelta d) L = SignedDifference.advance (rawInt r) d SolanaChain.L := by
+    SignedDifference.advance (rawInt r) (rdelta d) L = SignedDifference.advance (rawInt r) d Chain.L := by
   funext i
   simp only [SignedDifference.advance, SignedDifference.net, SignedDifference.sum, rdelta, List.map_map]
   rfl
 
 /-- **A bank over images is a bank over their root records**, unless two distinct images of one
 length with one root output give a BLAKE3 compression collision. -/
-theorem step_of_step {p c : State} {b : SolanaChain.Block} (h : SolanaChain.Step p b c) :
+theorem step_of_step {p c : State} {b : Chain.Block} (h : Chain.Step p b c) :
     Step p (block b) c ∨ PanZk.Solana.Blake3.Collision := by
   by_cases col : PanZk.Solana.Blake3.Collision
   · exact .inr col
   · obtain ⟨_, pre, post⟩ := Bank.canonical h.shape
     have cw := (Bank.canonical h.shape).1
-    have valid : ∀ x ∈ (SolanaChain.delta b.changes).pre ++ (SolanaChain.delta b.changes).post,
+    have valid : ∀ x ∈ (Chain.delta b.changes).pre ++ (Chain.delta b.changes).post,
         32 ≤ x.length ∧ x.length < 2 ^ 64 := by
       intro x hx
       have ok := h.shape
@@ -329,11 +329,11 @@ theorem step_of_step {p c : State} {b : SolanaChain.Block} (h : SolanaChain.Step
     · funext i
       rw [h.raw]
       apply Fin.ext
-      simp only [SolanaChain.advance, advance, block, advance_rdelta]
+      simp only [Chain.advance, advance, block, advance_rdelta]
 
 /-- A chain over images is a chain over their root records, or a BLAKE3 compression collision
 is exhibited. -/
-theorem chain_of_chain {s t : State} {bs : List SolanaChain.Block} (h : SolanaChain.Chain s bs t) :
+theorem chain_of_chain {s t : State} {bs : List Chain.Block} (h : Chain.Chain s bs t) :
     Chain s (bs.map block) t ∨ PanZk.Solana.Blake3.Collision := by
   induction h with
   | nil => exact .inl (.nil _)
@@ -350,12 +350,12 @@ added are the root records of the images the chain over images removes and adds,
 signature count and last blockhash, or a SHA-256 collision, a lattice relation between root
 records at some bank, or a BLAKE3 compression collision is exhibited. -/
 theorem chain_binds_images {cp : Checkpoint} {s0 s0' s s' : State} {bs : List Block}
-    {bs' : List SolanaChain.Block} (o : Opens cp s0) (o' : Opens cp s0') (hc : Chain s0 bs s)
-    (hc' : SolanaChain.Chain s0' bs' s') (len : bs.length = bs'.length) (eq : s.hash = s'.hash) :
-    (∀ (k : Nat) (b : Block) (b' : SolanaChain.Block), bs[k]? = some b → bs'[k]? = some b' →
+    {bs' : List Chain.Block} (o : Opens cp s0) (o' : Opens cp s0') (hc : Chain s0 bs s)
+    (hc' : Chain.Chain s0' bs' s') (len : bs.length = bs'.length) (eq : s.hash = s'.hash) :
+    (∀ (k : Nat) (b : Block) (b' : Chain.Block), bs[k]? = some b → bs'[k]? = some b' →
         Same b (block b')) ∨
       Collision ∨
-      (∃ k : Nat, ∃ b : Block, ∃ b' : SolanaChain.Block, bs[k]? = some b ∧ bs'[k]? = some b' ∧
+      (∃ k : Nat, ∃ b : Block, ∃ b' : Chain.Block, bs[k]? = some b ∧ bs'[k]? = some b' ∧
         Relation b.delta (block b').delta) ∨
       PanZk.Solana.Blake3.Collision := by
   rcases chain_of_chain hc' with ch | c
@@ -367,4 +367,4 @@ theorem chain_binds_images {cp : Checkpoint} {s0 s0' s s' : State} {bs : List Bl
       exact .inr (.inr (.inl ⟨k, x, y', hx, hy', rel⟩))
   · exact .inr (.inr (.inr c))
 
-end Dreggference.Finality.SolanaRoot
+end Solana.Root

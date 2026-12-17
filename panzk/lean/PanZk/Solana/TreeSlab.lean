@@ -20,7 +20,7 @@ and the root on each side.
 `sideRows_sound`: on every trace satisfying the rows and the compression instances, the opening
 the trace holds (`Res.tree`: the open chunks' bytes, the closed values) has the image's shape
 (`Tree.Fits`) and an output whose lattice hash the accumulator moved by. What that output binds is
-`Blake3.Tree.root_binds` and `Dreggference.Finality.SolanaRoot`.
+`Blake3.Tree.root_binds` and `Solana.Root`.
 -/
 
 namespace PanZk.Solana.TreeSlab

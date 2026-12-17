@@ -67,7 +67,7 @@ A bank (`solana-lift/lean/SolanaLift/Consensus/Emit.lean`, `structure Bank`):
   accounts included) — unavailable to this key; with the historical API it would be one
   `getHistoricalAccountInfo {slot: S-1}` per account, about 1,500 to 2,000 per mainnet block.
 
-Consensus (`dreggference/lean/Dreggference/Finality/SolanaChain.lean`):
+Consensus (`panzk/lean/Solana/Chain.lean`):
 
 * tower votes with their exact signed bytes — observed for TowerBFT slots (`votes`): variant,
   root, lockouts, bank hash, block id, timestamp, vote account, authority, signature and message

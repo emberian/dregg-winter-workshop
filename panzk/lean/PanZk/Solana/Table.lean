@@ -17,7 +17,7 @@ the definitions the circuits compute (`Blake3.lattice` through `BankStep.latOpt`
   hard-fork suffix (`bankHash`).
 
 `solana-lift` proves the runtime specification's block execution gives a `Step`
-(`SolanaLift.Consensus.Step`); `Dreggference.Finality.SolanaChain.Step.ofTable` turns one into the
+(`SolanaLift.Consensus.Step`); `Solana.Step.step_of_table` turns one into the
 chain statement's step, whose binding theorems need Agave's table shape (`Bank.shape`), derived
 here from `Ok` (`image_live`, `image_key`).
 -/

@@ -12,9 +12,9 @@ leaf and a parent compression the join), the bank hash
 bank with the change table's shape checks
 ([BankStep](../../panzk/lean/PanZk/Solana/BankStep.lean)) are proved
 against a Lean specification ([Blake3](../../panzk/lean/PanZk/Solana/Blake3.lean)).
-[SolanaStep](../../dreggference/lean/Dreggference/Finality/SolanaStep.lean)
+[Solana.Step](../../panzk/lean/Solana/Step.lean)
 `stepCircuit_step`: every satisfying trace of a bank's circuit is a
-`SolanaChain.Step`. Measured on the slot 5 fill bank below (Mac,
+`Solana.Chain.Step`. Measured on the slot 5 fill bank below (Mac,
 four threads, `panzk-zkvm/tests/solana_lattice_term.rs`): a 174-byte
 image is 29,337 rows (prove 91 ms); the 131,170-byte SlotHistory image
 1,769,386 rows (prove 5.4 s, verify 0.79 s, 317,200 B); the whole bank,

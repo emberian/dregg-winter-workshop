@@ -1,15 +1,15 @@
 -- SPDX-License-Identifier: Apache-2.0 OR MIT
-import Dreggference.Finality.SolanaStep
+import Solana.Step
 import PanZk.Solana.Fold
 import PanZk.Zkvm.CycleSound
 
 /-!
-# A folded chain of Solana banks is a `SolanaChain.Chain`
+# A folded chain of Solana banks is a `Chain.Chain`
 
 `PanZk.Solana.Fold` is the machine the fixed Step and Join programs of the bank fold run. This
 module proves what a tree of its actions means: started from a run of no changes, every state it
 reaches satisfies `Inv`, unless a SHA-256 collision is exhibited (`fold_sound`). For a chain of
-banks `Inv` says there is a `SolanaChain.Chain` of exactly `k` steps from a bank whose hash is
+banks `Inv` says there is a `Chain.Chain` of exactly `k` steps from a bank whose hash is
 `h0` and whose lattice vector hashes to it, to a bank whose hash is `h` (`receipt_of`). For a
 run of changes it says there are account changes, addresses strictly increasing, each with live
 images of that address that differ, whose lattice contributions sum to `acc`; for an image in
@@ -33,14 +33,14 @@ those two hypotheses (`stepCircuit_acts`, `joinCircuit_jact`); `PanZk.Zkvm.Cycle
 supplies the `Run` for an accepted receipt.
 -/
 
-namespace Dreggference.Finality.SolanaFold
+namespace Solana.FoldChain
 
 open PanZk.Solana.Fold
 open PanZk.Solana.Blake3 (Output node chunkOutput parentOutput pieces rootOutput splitAt)
 open PanZk.Solana.BankStep (Live keyOf lamportsOf Increasing latOpt)
 open PanZk.Solana.BankSlab (Raw serialize bankHash)
 open PanZk.Passkey (sha256)
-open SolanaChain (State Block Chain Step Collision)
+open Chain (State Block Chain Step Collision chain_nil chain_append)
 
 set_option autoImplicit false
 
@@ -349,31 +349,31 @@ theorem eq_of_key : ∀ {cs : List G}, (cs.map G.key).Pairwise (· < ·) → ∀
 
 /-- The account change of `g`, its images decoded into accounts. -/
 def toChange (g : G) : PanZk.Solana.Change :=
-  ⟨g.key, g.old.map SolanaStep.decode, g.new.map SolanaStep.decode⟩
+  ⟨g.key, g.old.map Step.decode, g.new.map Step.decode⟩
 
 theorem image_side {g : G} {f : G → Option Bytes} (side : ∀ x, f g = some x → Live x ∧ keyOf x = g.key) :
-    (f g).map (fun x => PanZk.Solana.image g.key (SolanaStep.decode x)) = f g := by
+    (f g).map (fun x => PanZk.Solana.image g.key (Step.decode x)) = f g := by
   cases e : f g with
   | none => rfl
   | some x =>
     obtain ⟨live, key⟩ := side x e
-    simp only [Option.map_some, ← key, SolanaStep.image_decode x live]
+    simp only [Option.map_some, ← key, Step.image_decode x live]
 
 theorem delta_changes (cs : List G) (ok : ∀ g ∈ cs, g.Ok) :
-    SolanaChain.delta (cs.map toChange) = ⟨cs.filterMap G.new, cs.filterMap G.old⟩ := by
-  simp only [SolanaChain.delta, PanZk.Solana.pre, PanZk.Solana.post, List.filterMap_map]
+    Chain.delta (cs.map toChange) = ⟨cs.filterMap G.new, cs.filterMap G.old⟩ := by
+  simp only [Chain.delta, PanZk.Solana.pre, PanZk.Solana.post, List.filterMap_map]
   congr 1
-  · exact SolanaStep.filterMap_congr' _ (fun g hg => by
+  · exact Step.filterMap_congr' _ (fun g hg => by
       simp only [Function.comp_apply, toChange, PanZk.Solana.Change.post, Option.map_map]
       exact image_side (f := G.new) (ok g hg).new)
-  · exact SolanaStep.filterMap_congr' _ (fun g hg => by
+  · exact Step.filterMap_congr' _ (fun g hg => by
       simp only [Function.comp_apply, toChange, PanZk.Solana.Change.pre, Option.map_map]
       exact image_side (f := G.old) (ok g hg).old)
 
 theorem shape_changes (cs : List G) (ok : ∀ g ∈ cs, g.Ok) (inc : Increasing (cs.map G.key))
-    (n : cs.length ≤ 65536) : Bank.shape (SolanaChain.delta (cs.map toChange)) = true := by
+    (n : cs.length ≤ 65536) : Bank.shape (Chain.delta (cs.map toChange)) = true := by
   rw [delta_changes cs ok]
-  have pw := SolanaStep.pairwise_of_increasing _ inc
+  have pw := Step.pairwise_of_increasing _ inc
   have ord : ∀ f : G → Option Bytes, (∀ g ∈ cs, ∀ x, f g = some x → keyOf x = g.key) →
       Bank.ordered (cs.filterMap f) := by
     intro f side
@@ -389,7 +389,7 @@ theorem shape_changes (cs : List G) (ok : ∀ g ∈ cs, g.Ok) (inc : Increasing 
       ∀ x ∈ cs.filterMap f, Bank.valid x = true := by
     intro f hf x hx
     obtain ⟨g, hg, e⟩ := List.mem_filterMap.1 hx
-    exact SolanaStep.valid_of x (hf g hg x e)
+    exact Step.valid_of x (hf g hg x e)
   have notin : ∀ x ∈ cs.filterMap G.new, x ∉ cs.filterMap G.old := by
     intro x hx hy
     obtain ⟨g, hg, e⟩ := List.mem_filterMap.1 hx
@@ -411,7 +411,7 @@ theorem shape_changes (cs : List G) (ok : ∀ g ∈ cs, g.Ok) (inc : Increasing 
       · obtain ⟨x, hx, rfl⟩ := List.mem_map.1 hk
         obtain ⟨g, hg, e⟩ := List.mem_filterMap.1 hx
         exact List.mem_map.2 ⟨g, hg, ((ok g hg).new x e).2.symm⟩
-    have := List.Nodup.length_le_of_subset (SolanaStep.nodup_eraseDups _) sub
+    have := List.Nodup.length_le_of_subset (Step.nodup_eraseDups _) sub
     simpa using this
   unfold Bank.shape
   simp only [Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true, Bool.not_eq_true',
@@ -425,7 +425,7 @@ theorem shape_changes (cs : List G) (ok : ∀ g ∈ cs, g.Ok) (inc : Increasing 
   · exact absurd (List.contains_iff_mem.1 h) (notin x hx)
 
 theorem sum_side (cs : List G) (f : G → Option Bytes) (i : Fin 1024) :
-    SignedDifference.sum (cs.filterMap f) (SignedDifference.value SolanaChain.L i) =
+    SignedDifference.sum (cs.filterMap f) (SignedDifference.value Chain.L i) =
       (cs.map fun g => latOpt (f g) i).sum := by
   induction cs with
   | nil => rfl
@@ -434,7 +434,7 @@ theorem sum_side (cs : List G) (f : G → Option Bytes) (i : Fin 1024) :
     rw [List.filterMap_cons]
     cases e : f g with
     | none => simp [latOpt, e, ih]
-    | some x => simp [latOpt, e, ih, SignedDifference.value, SolanaChain.L]
+    | some x => simp [latOpt, e, ih, SignedDifference.value, Chain.L]
 
 theorem total_eq (cs : List G) (i : Fin 1024) :
     total cs i = (cs.map fun g => latOpt g.new i).sum - (cs.map fun g => latOpt g.old i).sum := by
@@ -443,15 +443,15 @@ theorem total_eq (cs : List G) (i : Fin 1024) :
   | nil => rfl
   | cons g cs ih => simp only [List.map_cons, List.sum_cons, ih]; omega
 
-/-- Adding a run's `acc` to a vector is `SolanaChain.advance` by its changes. -/
+/-- Adding a run's `acc` to a vector is `Chain.advance` by its changes. -/
 theorem advance_plus (raw acc : Raw) (cs : List G) (ok : ∀ g ∈ cs, g.Ok)
     (h : ∀ i, ((acc i).val : Int) = total cs i % 65536) :
-    plus raw acc = SolanaChain.advance raw (cs.map toChange) := by
+    plus raw acc = Chain.advance raw (cs.map toChange) := by
   funext i
   apply Fin.ext
   have hi := h i
-  simp only [plus, Fin.val_add, SolanaChain.advance, SignedDifference.advance, SignedDifference.net,
-    delta_changes cs ok, sum_side, SolanaChain.rawInt]
+  simp only [plus, Fin.val_add, Chain.advance, SignedDifference.advance, SignedDifference.net,
+    delta_changes cs ok, sum_side, Chain.rawInt]
   rw [total_eq] at hi
   omega
 
@@ -509,21 +509,8 @@ def BankInv (h0 h : Bytes) (k : Nat) : Prop :=
   ∃ (s0 s : State) (bs : List Block), bs.length = k ∧ s0.hash = h0 ∧ Chain s0 bs s ∧ s.hash = h ∧
     (k ≠ 0 → Opened h0 s0.raw)
 
-theorem chain_nil {s t : State} (h : Chain s [] t) : s = t := by
-  generalize e : ([] : List Block) = l at h
-  cases h with
-  | nil => rfl
-  | snoc _ _ => simp at e
-
-theorem chain_append {s m : State} {bs : List Block} (h1 : Chain s bs m) :
-    ∀ {bs' : List Block} {t : State}, Chain m bs' t → Chain s (bs ++ bs') t := by
-  intro bs' t h2
-  induction h2 with
-  | nil => simpa using h1
-  | snoc _ st ih => rw [← List.append_assoc]; exact Chain.snoc ih st
-
 theorem step_opened {p c : State} {b : Block} (st : Step p b c) : Opened c.hash c.raw :=
-  ⟨sha256 (p.hash ++ PanZk.Solana.BankSlab.le64 b.signatures ++ b.last), SolanaChain.sha256_length _,
+  ⟨sha256 (p.hash ++ PanZk.Solana.BankSlab.le64 b.signatures ++ b.last), Chain.sha256_length _,
     st.hash⟩
 
 theorem last_opened {s0 s : State} {bs : List Block} (h : Chain s0 bs s) (ne : bs ≠ []) :
@@ -754,7 +741,7 @@ theorem jact_inv {a b c : St} (ia : Inv a) (ib : Inv b) (j : JAct a b c) : Inv c
       refine ⟨inner, hinner, ?_⟩
       rw [ch0, ← h0, hs]; exact hopen.symm
     · obtain ⟨x, xl, hx⟩ := last_opened chain (by intro e; rw [e] at len; exact k0 len.symm)
-      rcases SolanaChain.open_binds (hinner.trans xl.symm) (hopen.trans (hs.symm.trans hx)) with
+      rcases Chain.open_binds (hinner.trans xl.symm) (hopen.trans (hs.symm.trans hx)) with
         ⟨_, r⟩ | col
       · refine .inl (.inl ⟨cb, s0, _, bs ++ [⟨sig, last, csb.map toChange⟩], by simp [len, ck],
           h0.trans ch0.symm, Chain.snoc chain (step s hs r.symm), ch.symm, fun _ => ch0 ▸ op k0⟩)
@@ -779,7 +766,7 @@ theorem jact_inv {a b c : St} (ia : Inv a) (ib : Inv b) (j : JAct a b c) : Inv c
           fun _ => by rw [ch0, ← h0, hs, hab]; exact opB kb⟩)
       · obtain ⟨x, xl, hx⟩ := last_opened chainA (by intro e; rw [e] at len; exact ka len.symm)
         obtain ⟨y, yl, hy⟩ := opB kb
-        rcases SolanaChain.open_binds (xl.trans yl.symm) (hx.symm.trans (hs.trans (hab.trans hy))) with
+        rcases Chain.open_binds (xl.trans yl.symm) (hx.symm.trans (hs.trans (hab.trans hy))) with
           ⟨_, r⟩ | col
         · have e : s = t0 := state_eq (hs.trans (hab.trans h0'.symm)) r
           subst e
@@ -833,15 +820,15 @@ theorem inv_zero (w : List Word) (hz : ∀ i, w.getD i 0 = 0) : Inv (dec w) := b
   · rw [act] at h; cases h
 
 /-- **What a folded chain of banks proves.** A reached state that is a chain of `k ≥ 1` banks
-from `h0` to `h` is a `SolanaChain.Receipt` from any checkpoint holding `h0` to `h`, of exactly
+from `h0` to `h` is a `Chain.Receipt` from any checkpoint holding `h0` to `h`, of exactly
 `k` blocks. -/
 theorem receipt_of {s : St} (inv : Inv s) (hb : s.banks = true) (hk : s.k ≠ 0)
-    (cp : SolanaChain.Checkpoint) (hcp : cp.bank = s.h0) :
-    ∃ bs : List Block, bs.length = s.k ∧ SolanaChain.Receipt cp bs s.h := by
+    (cp : Chain.Checkpoint) (hcp : cp.bank = s.h0) :
+    ∃ bs : List Block, bs.length = s.k ∧ Chain.Receipt cp bs s.h := by
   obtain ⟨s0, t, bs, len, h0, chain, ht, op⟩ := bank_of inv hb
   obtain ⟨x, xl, hx⟩ := op hk
   exact ⟨bs, len, s0, t, ⟨h0.trans hcp.symm, x, xl, hcp.trans hx⟩, chain, ht⟩
 
 #assert_std_axioms fold_sound receipt_of inv_zero
 
-end Dreggference.Finality.SolanaFold
+end Solana.FoldChain

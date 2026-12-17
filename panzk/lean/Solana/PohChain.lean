@@ -1,11 +1,11 @@
 -- SPDX-License-Identifier: Apache-2.0 OR MIT
-import Dreggference.Finality.SolanaChain
+import Solana.Chain
 import PanZk.Solana.Poh
 
 /-!
 # Proof of history in the chain statement
 
-A bank step (`SolanaChain.Step`) takes the block's last blockhash and signature count as given.
+A bank step (`Chain.Step`) takes the block's last blockhash and signature count as given.
 Here they are what the slot's entries give (`PanZk.Solana.Poh.Gives`: the entries replay from the
 previous bank's last blockhash under the slot's regime, tower ticks or Alpenglow's single closing
 tick, the last blockhash is the hash they end at, the signature count is theirs), and the first
@@ -14,7 +14,7 @@ slot's entries start from the checkpoint's own last blockhash, opened from its b
 
 `entries_bind`: two such receipts from one checkpoint, of equal length and the same final bank
 hash, whose slots have entries of the same structure, agree at every bank on every entry's hash
-and transaction mixin, besides what `SolanaChain.chain_binds` gives; or a SHA-256 collision or a
+and transaction mixin, besides what `Chain.chain_binds` gives; or a SHA-256 collision or a
 lattice relation is exhibited. A mixin is the Merkle root of the entry's transaction signatures
 (`Poh.hashTransactions`); `Poh.slot_binds_signatures` turns equal mixins into equal signatures
 given the per-entry signature counts.
@@ -23,9 +23,9 @@ What a receiver still takes from outside: the entries' structure (which entries 
 hash counts) and the regime of each slot, which the receipt's public statement names.
 -/
 
-namespace Dreggference.Finality.SolanaPoh
+namespace Solana.PohChain
 
-open SolanaChain (Bytes State Block Checkpoint Chain Opens Collision Relation Same chain_binds
+open Chain (Bytes State Block Checkpoint Chain Opens Collision Relation Same chain_binds
   open_binds inner_binds sha256_length step_hash_length)
 open PanZk.Passkey (sha256)
 open PanZk.Solana.BankSlab (serialize le64)
@@ -62,7 +62,7 @@ def Receipt (cp : Checkpoint) (regime : Nat → PanZk.Solana.Poh.Regime) (entrie
 
 theorem Receipt.chain {cp : Checkpoint} {regime : Nat → PanZk.Solana.Poh.Regime} {entries : Nat → List PanZk.Solana.Poh.Entry}
     {blocks : List Block} {target : Bytes} (h : Receipt cp regime entries blocks target) :
-    SolanaChain.Receipt cp blocks target := by
+    Chain.Receipt cp blocks target := by
   obtain ⟨s0, s, _, o, c, t, _⟩ := h
   exact ⟨s0, s, o.opens, c, t⟩
 
@@ -144,4 +144,4 @@ theorem entries_bind {cp : Checkpoint} {regime regime' : Nat → PanZk.Solana.Po
   · exact .inr (.inl c)
   · exact .inr (.inr rel)
 
-end Dreggference.Finality.SolanaPoh
+end Solana.PohChain

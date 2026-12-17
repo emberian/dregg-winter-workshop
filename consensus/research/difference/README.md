@@ -1,6 +1,6 @@
 # What an incorrect positive would imply
 
-[Difference.lean](../../../dreggference/lean/Dreggference/Finality/Difference.lean) checks the algebraic implication in
+[Difference.lean](../../../panzk/lean/Solana/Difference.lean) checks the algebraic implication in
 [bank binding](../../../docs/notes/solana-bank-binding.md). Run on hbox
 from this directory. The local symlink preserves standalone imports from BankGate and PanZK.
 
@@ -59,7 +59,7 @@ An unchanged live account can be absent from both lists.
 
 ## From a bound bank to a settlement read
 
-[Bank.lean](../../../dreggference/lean/Dreggference/Finality/Bank.lean)
+[Bank.lean](../../../panzk/lean/Solana/Bank.lean)
 uses the stronger `extraction` theorem. The relation uses exactly the two
 input lists, in either orientation, with sides reversed for preimages.
 Membership in both directions plus key ordering recovers both *entire*

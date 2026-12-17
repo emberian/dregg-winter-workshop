@@ -8,7 +8,7 @@
 //! at most 2000 ranks. Its genesis hash, shred version and epoch schedule
 //! name the cluster. A snapshot fetched over RPC is a trusted pin: nothing
 //! here authenticates it, and a new epoch needs a new one (or a proof of
-//! the epoch transition, `Dreggference.Finality.SolanaChain.Succession`).
+//! the epoch transition, `Solana.Consensus.Succession`).
 //!
 //! A certificate finalizes (slot, BlockId) on the fast path with one
 //! FinalizeFast aggregate over the notarize payload and at least 80% of

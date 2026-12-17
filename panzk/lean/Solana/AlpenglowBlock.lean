@@ -1,6 +1,6 @@
 -- SPDX-License-Identifier: Apache-2.0 OR MIT
 import PanZk.Solana.Poh
-import Dreggference.Finality.SolanaConsensus
+import Solana.Consensus
 
 /-!
 # Opening an Alpenglow block at its BlockId
@@ -69,13 +69,13 @@ BlockId trees: every inner node and the comparison of FEC roots reads 20 bytes, 
 on 160-bit collision resistance (2^80 work generically). A full SHA-256 collision is one of these.
 
 `opensTarget` reads a `Votor.Target` through `opens`, and `binding` proves
-`Votor.Binding (SolanaConsensus.checks opensTarget transition)` from `¬ Collision20`, the
-hypothesis `SolanaConsensus.alpenglow_safe` takes. `footer_last` ties the opened last blockhash to
+`Votor.Binding (Consensus.checks opensTarget transition)` from `¬ Collision20`, the
+hypothesis `Consensus.alpenglow_safe` takes. `footer_last` ties the opened last blockhash to
 proof of history: when the decoded final tick is the slot's last entry, it is the last blockhash
 `PanZk.Solana.Poh.Gives` gives the bank.
 -/
 
-namespace Dreggference.Finality.AlpenglowBlock
+namespace Solana.AlpenglowBlock
 
 open PanZk.Passkey (sha256)
 open PanZk.Solana (leBytes leBytes_length leBytes_injective)
@@ -595,12 +595,12 @@ def opensTarget (t : Votor.Target) : Prop :=
 
 /-- **The footer opening binds its target**, unless an explicit collision of SHA-256 truncated to
 20 bytes exists. The hypothesis is the 160-bit collision resistance the shred trees rest on;
-this is the `Votor.Binding` that `SolanaConsensus.alpenglow_safe` takes. -/
+this is the `Votor.Binding` that `Consensus.alpenglow_safe` takes. -/
 theorem binding (transition : Votor.Schedule → Votor.Schedule → Prop) (safe : ¬ Collision20) :
-    Votor.Binding (SolanaConsensus.checks opensTarget transition) := by
+    Votor.Binding (Consensus.checks opensTarget transition) := by
   intro a b pa pb ha hb hn hv hs hk
-  have oa : opensTarget a := by simpa [SolanaConsensus.checks] using ha
-  have ob : opensTarget b := by simpa [SolanaConsensus.checks] using hb
+  have oa : opensTarget a := by simpa [Consensus.checks] using ha
+  have ob : opensTarget b := by simpa [Consensus.checks] using hb
   obtain ⟨w, o, hw, b1, l1, n1⟩ := oa
   obtain ⟨w', o', hw', b2, l2, n2⟩ := ob
   rw [← hv, ← hs, ← hk] at hw'
@@ -705,18 +705,18 @@ private def mainnetId : Bytes := hex "3edf18b21d8b10d336483fd39b8150434fb8b4e1a3
 #guard (opens 473100911 50094 mainnetId mainnet).isNone
 #guard (opens 473100911 50093 (mainnetId.set 31 0) mainnet).isNone
 
-/-- **Alpenglow with the opening is safe.** `SolanaConsensus.alpenglow` with this module's opening
+/-- **Alpenglow with the opening is safe.** `Consensus.alpenglow` with this module's opening
 is a safe regime when succession is functional, every table reached has less than a fifth of its
 stake faulty with honest voters notarizing one block per slot, and no 20-byte-truncated SHA-256
 collision exists (the opening's binding, `binding`). -/
 theorem alpenglow_safe {transition : Votor.Schedule → Votor.Schedule → Prop}
     {held : Votor.Schedule × List Votor.Schedule}
-    (canonical : Votor.Canonical (SolanaConsensus.checks opensTarget transition))
+    (canonical : Votor.Canonical (Consensus.checks opensTarget transition))
     (safe : ¬ Collision20)
-    (discipline : ∀ b, Votor.Chain (SolanaConsensus.checks opensTarget transition) held.1 held.2 b →
+    (discipline : ∀ b, Votor.Chain (Consensus.checks opensTarget transition) held.1 held.2 b →
       ∃ bad : Votor.Voter → Bool, 5 * Votor.weight ((Votor.ranks b).filter bad) < Votor.weight (Votor.ranks b) ∧
-        Votor.HonestVotes (SolanaConsensus.checks opensTarget transition) b bad) :
-    (SolanaConsensus.alpenglow opensTarget transition).Safe held :=
-  SolanaConsensus.alpenglow_safe canonical (binding transition safe) discipline
+        Votor.HonestVotes (Consensus.checks opensTarget transition) b bad) :
+    (Consensus.alpenglow opensTarget transition).Safe held :=
+  Consensus.alpenglow_safe canonical (binding transition safe) discipline
 
-end Dreggference.Finality.AlpenglowBlock
+end Solana.AlpenglowBlock

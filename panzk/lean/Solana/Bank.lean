@@ -1,13 +1,13 @@
 -- SPDX-License-Identifier: Apache-2.0 OR MIT
-import Dreggference.Finality.Difference
-import Dreggference.Finality.Votor
+import Solana.Difference
+import Solana.Votor
 
 /-! Ordinary Agave bank without a hard-fork suffix. Interpret each row as
 its old and new live *encoded images*, dropping absent sides. Each list
 retains key order. This represents the same interleaving as Rust because
 the last 32 bytes identify the key and absent sides have weight zero.
 The local receiver profile requires consecutive slots. -/
-namespace Dreggference.Finality.Bank
+namespace Solana.Bank
 open SignedDifference
 set_option autoImplicit false
 
@@ -489,4 +489,4 @@ theorem creation_ne_credit {p : Policy} {now : Nat} {old : Option Image} {x : Im
   rw [← same, create.2] at len
   contradiction
 
-end Dreggference.Finality.Bank
+end Solana.Bank

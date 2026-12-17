@@ -1,12 +1,12 @@
 -- SPDX-License-Identifier: Apache-2.0 OR MIT
-import Dreggference.Finality.SolanaChain
+import Solana.Chain
 import Dsig.Curves.Ed25519
 import Dsig.Bls12381.Pairing
 
 /-!
 # Which bank hash consensus finalizes, under each of Solana's regimes
 
-A chain receipt (`SolanaChain.Receipt`) ends at a bank hash. What makes that hash the chain's is
+A chain receipt (`Chain.Receipt`) ends at a bank hash. What makes that hash the chain's is
 consensus, and Solana has changed how it reaches it:
 
 * **Tower votes**, up to slot 459,652,998 on mainnet: each validator signs (Ed25519) a vote
@@ -26,7 +26,7 @@ So the statement is over a **regime** (`Regime`): what the receiver holds, the e
 given, and when that evidence finalizes a bank hash at a slot. `Regime.Safe` is the regime's safety
 property: two pieces of evidence for one slot finalize one hash. `finalized_binds`: under any safe
 regime, two receipts finalized at one slot from one checkpoint bind the same account changes at
-every bank, or exhibit a SHA-256 collision or a lattice relation (`SolanaChain.chain_binds`).
+every bank, or exhibit a SHA-256 collision or a lattice relation (`Chain.chain_binds`).
 
 The regimes:
 
@@ -55,12 +55,14 @@ What each hypothesis stands for, and who discharges it:
   that slot and hash; the Helius capture tool decodes it in Rust (`consensus/helius`), a Lean
   decoder is not yet written.
 * `transition`: the next epoch's voter table from the stake and vote accounts the chain's changes
-  determine (`Succession`, `succession_binds`); `rule` is Agave's epoch-stake computation.
+  determine (`Succession`, `succession_binds`); `rule` is Agave's epoch-stake computation, whose
+  ranking is Svm's `Alpenglow.ranked`: `SolanaLift.Consensus.Ranked.ranks_schedule` proves Votor ranks
+  its schedule in that order and `wellFormed_schedule` that the schedule passes Votor's checks.
 -/
 
-namespace Dreggference.Finality.SolanaConsensus
+namespace Solana.Consensus
 
-open SolanaChain (Bytes Block Checkpoint Receipt Collision Relation delta chain_binds)
+open Chain (Bytes Block Checkpoint Receipt Collision Relation delta chain_binds)
 open Votor (Voter Schedule weight select ranks)
 
 set_option autoImplicit false
@@ -297,4 +299,4 @@ theorem succession_binds (programs : List Bytes) (rule : StakeAccounts → Nat �
       ← List.foldl_map (f := Block.changes) (g := track programs), t]
   rw [hb.2, hb'.2, epoch, fold]
 
-end Dreggference.Finality.SolanaConsensus
+end Solana.Consensus

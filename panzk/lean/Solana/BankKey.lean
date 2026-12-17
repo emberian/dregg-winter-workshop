@@ -1,5 +1,5 @@
 -- SPDX-License-Identifier: Apache-2.0 OR MIT
-import Dreggference.Finality.SolanaFold
+import Solana.FoldChain
 import Dsig.Compiler.SlabKey
 import Dsig.Compiler.SlabCallArx
 
@@ -8,13 +8,13 @@ import Dsig.Compiler.SlabCallArx
 
 A bank transition is proved two ways in this repository.
 
-* **The fold** (`PanZk.Solana.Fold`, `SolanaFold.fold_sound`). One Step program and one Join
+* **The fold** (`PanZk.Solana.Fold`, `FoldChain.fold_sound`). One Step program and one Join
   program, both independent of any bank's shape, applied in a tree by the recursive cycle. Every
   node is checked under a key registered in advance. A reached chain state of `k` banks from `h0`
-  to `h` means `SolanaFold.BankInv h0 h k`, or a SHA-256 collision is exhibited.
+  to `h` means `FoldChain.BankInv h0 h k`, or a SHA-256 collision is exhibited.
 * **The flat circuit** (`PanZk.Solana.BankStep.stepCircuit s`). One circuit for the whole bank,
   whose rows depend on the bank's change table: the number of changes and the byte length of each
-  image (`Shape`). `SolanaStep.stepCircuit_step`: every satisfying trace is a `SolanaChain.Step`;
+  image (`Shape`). `Step.stepCircuit_step`: every satisfying trace is a `Chain.Step`;
   `BankStep.stepCircuit_opens`: its parent vector opens from its parent bank hash.
 
 The flat circuit's key is a function of the block, so it cannot be registered before the block
@@ -29,7 +29,7 @@ exists. This module says what a node may conclude from a proof under it, in the 
 `Bank s.length` is its statement: a predicate on the 26 public words alone. `parentHash`,
 `childHash`, `signatures` and `lastHash` read the two bank hashes and the block's header out of
 the public words, and `Bank n p` says there are a parent vector that opens from the parent hash,
-a child vector, and a change table of `n` changes that make a `SolanaChain.Step` between the two
+a child vector, and a change table of `n` changes that make a `Chain.Step` between the two
 bank states under that header. Nothing in the statement names a witness word or a row.
 
 ## Beside the fold
@@ -41,7 +41,7 @@ bank states under that header. Nothing in the statement names a witness word or 
 * `banks_fold`: a sequence of flat claims whose bank hashes meet (`Seams`: each child hash is the
   next parent hash, 32 bytes compared per seam) is `BankInv h0 h k` for the whole sequence, or a
   SHA-256 collision. The next parent's vector is the previous child's because both open from one
-  hash (`SolanaChain.open_binds`).
+  hash (`Chain.open_binds`).
 * `accepted_bank`: the same from a registry over shapes, an accepted claim and the proof
   system's statement for the claim's proof.
 * `planned_bank`, `planned_banks`: the same with no registry and no key digest. A claim names its
@@ -57,7 +57,7 @@ satisfying trace of `stepCircuit` at its shape is the circuit's completeness, wh
 `PanZk.Solana` states yet.
 -/
 
-namespace Dreggference.Finality.SolanaBankKey
+namespace Solana.BankKey
 
 open Dsig Dsig.Compiler Dsig.Compiler.SlabCall Dsig.Compiler.SlabArx
 open PanZk.Solana.BankStep
@@ -65,8 +65,8 @@ open PanZk.Solana.BankSlab (Raw serialize bankHash rawOf innerOf digestOf innerM
 open PanZk.Passkey (sha256 digestBytes)
 open PanZk.Passkey.Sha256Slab (u)
 open PanZk.Passkey.Sha256Words (stream stream_add stream_congr length_stream)
-open SolanaChain (State Block Chain Step Collision)
-open SolanaFold (Opened BankInv)
+open Chain (State Block Chain Step Collision)
+open FoldChain (Opened BankInv)
 
 set_option autoImplicit false
 
@@ -146,16 +146,16 @@ theorem childHash_eq : digestBytes (digestOf 0 w) = childHash p := by
 /-- **One bank, on its public words.** A satisfying trace of the circuit of a well-formed shape
 makes `Bank` of its public words, with the trace's vectors and change table. -/
 theorem step_pub (hs : ∀ c ∈ s, c.WF) (hn : s.length ≤ 65536) : Bank s.length p := by
-  have st := SolanaStep.stepCircuit_step s hs hn p w h
+  have st := Step.stepCircuit_step s hs hn p w h
   obtain ⟨x, xl, hx⟩ := stepCircuit_opens s p w h
-  refine ⟨rawOf w parentAcc, rawOf w (stepCircuitRows s).2, SolanaStep.changesOf w s,
-    by simp [SolanaStep.changesOf, SolanaStep.place_length], ?_, x, xl, ?_⟩
-  · have e1 : SolanaStep.parentState w = ⟨parentHash p, rawOf w parentAcc⟩ := by
-      simp only [SolanaStep.parentState, parentHash, inner_eq h]
-    have e2 : SolanaStep.childState w s = ⟨childHash p, rawOf w (stepCircuitRows s).2⟩ := by
-      simp only [SolanaStep.childState, childHash_eq h]
-    have e3 : SolanaStep.blockOf w s = ⟨signatures p, lastHash p, SolanaStep.changesOf w s⟩ := by
-      simp only [SolanaStep.blockOf, signatures, lastHash, inner_eq h]
+  refine ⟨rawOf w parentAcc, rawOf w (stepCircuitRows s).2, Step.changesOf w s,
+    by simp [Step.changesOf, Step.place_length], ?_, x, xl, ?_⟩
+  · have e1 : Step.parentState w = ⟨parentHash p, rawOf w parentAcc⟩ := by
+      simp only [Step.parentState, parentHash, inner_eq h]
+    have e2 : Step.childState w s = ⟨childHash p, rawOf w (stepCircuitRows s).2⟩ := by
+      simp only [Step.childState, childHash_eq h]
+    have e3 : Step.blockOf w s = ⟨signatures p, lastHash p, Step.changesOf w s⟩ := by
+      simp only [Step.blockOf, signatures, lastHash, inner_eq h]
     rw [e1, e2, e3] at st
     exact st
   · rw [inner_eq h] at hx
@@ -278,14 +278,14 @@ theorem banks_chain : ∀ (p : List Word) (rest : List (List Word)),
       have eq : sha256 (sha256 (parentHash p ++ PanZk.Solana.BankSlab.le64 (signatures p) ++
           lastHash p) ++ serialize cr) = sha256 (x ++ serialize s1.raw) := by
         rw [← hc, ← hx]; exact seam
-      rcases SolanaChain.open_binds (by rw [SolanaChain.sha256_length, xl]) eq with ⟨_, raw⟩ | col
+      rcases Chain.open_binds (by rw [Chain.sha256_length, xl]) eq with ⟨_, raw⟩ | col
       · have meet : (⟨childHash p, cr⟩ : State) = s1 := by
           cases s1
           simp only at h1 raw
           rw [seam, raw, h1]
         refine .inl ⟨⟨parentHash p, pr⟩, t, [⟨signatures p, lastHash p, cs⟩] ++ bs, by simp [len],
           rfl, op, ?_, ht⟩
-        exact SolanaFold.chain_append (Chain.snoc (Chain.nil _) st) (meet ▸ ch)
+        exact Chain.chain_append (Chain.snoc (Chain.nil _) st) (meet ▸ ch)
       · exact .inr col
     · exact .inr col
 
@@ -436,7 +436,7 @@ theorem words_reads (ph : Bytes) (sig : UInt64) (last ch : Bytes)
   have hsig : signatures (words ph sig last ch) = sig := by
     unfold signatures
     rw [hin]
-    have split := SolanaStep.inner_split (ph ++ PanZk.Solana.BankSlab.le64 sig ++ last) mlen
+    have split := Step.inner_split (ph ++ PanZk.Solana.BankSlab.le64 sig ++ last) mlen
     rw [take, drop40] at split
     have e := List.append_cancel_left (List.append_cancel_right split)
     apply UInt64.toNat_inj.1
@@ -455,11 +455,11 @@ theorem fold_bank {h0 h : Bytes} (inv : BankInv h0 h 1) :
       rw [List.length_append, List.length_singleton] at len
       exact List.eq_nil_of_length_eq_zero (by omega)
     subst nil
-    have := SolanaFold.chain_nil pre
+    have := Chain.chain_nil pre
     subst this
     obtain ⟨x, xl, hx⟩ := op (by decide)
-    have hph : s0.hash.length = 32 := by rw [e0, hx, SolanaChain.sha256_length]
-    have hch : s.hash.length = 32 := by rw [st.hash]; exact SolanaChain.sha256_length _
+    have hph : s0.hash.length = 32 := by rw [e0, hx, Chain.sha256_length]
+    have hch : s.hash.length = 32 := by rw [st.hash]; exact Chain.sha256_length _
     obtain ⟨rp, rc, rs, rl⟩ := words_reads s0.hash b.signatures b.last s.hash hph st.last hch
     refine ⟨b.changes.length, words s0.hash b.signatures b.last s.hash,
       ⟨s0.raw, s.raw, b.changes, rfl, ?_, x, xl, ?_⟩, rp.trans e0, rc.trans eh⟩
@@ -474,4 +474,4 @@ theorem bank_iff_fold (h0 h : Bytes) :
 #assert_std_axioms bankCanon bank_fold banks_fold accepted_bank planned_bank planned_banks fold_bank
   bank_iff_fold
 
-end Dreggference.Finality.SolanaBankKey
+end Solana.BankKey

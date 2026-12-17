@@ -1,5 +1,5 @@
 -- SPDX-License-Identifier: Apache-2.0 OR MIT
-import Dreggference.Finality.Bank
+import Solana.Bank
 import Dreggference.Finality.LightJson
 import PanZk.Passkey.Sha256
 
@@ -14,7 +14,8 @@ the native XOF agrees with the lattice on these images.
 namespace Dreggference.Finality.DeltaReplay
 
 open SignedDifference
-open Bank (Bytes)
+open Solana
+open Solana.Bank (Bytes)
 open Lean (Json)
 open PanZk.Passkey (beBytes sha256)
 open Dreggference.Tactics (leBytes)
