@@ -43,8 +43,7 @@ theorem wordSide_eq (o start count jb jn lb ln hjb hjn hwb hwn hlb hln : UInt64)
   have hk := List.mem_range.1 hk
   have hm := hT _ (mem_recs.2 ⟨k, hk, rfl⟩)
   simp only [rd_def, mul_def, decWTerm] at hm ⊢
-  rw [laneWeight_eq _ _ _ _ _ _ _ hl hh (by omega) (by omega) (by omega), eqIdx_def, keptShift_def,
-    shiftBilinear_eq]
+  rw [laneWeight_eq _ _ _ _ _ _ _ hl hh (by omega) (by omega) (by omega), eqIdx_def, shiftBilinear_eq]
 
 /-- `rho.take 6`, `rho[6 ..][.. wv]` and `rho[6 + wv ..]` of a vector. -/
 theorem pv_take6 (b n : UInt64) : (pv env.x b n n).take 6 = pv env.x b (min 6 n) (min 6 n) :=
@@ -114,7 +113,7 @@ theorem wordConst_eq (g jb jn ib iN lb ln : UInt64) (gamma : Model env) (hl : ln
   · simp only [h0, ite_true]
   · simp only [h0, ite_false]
     rw [mul_def, mul_def, add_def, add_def, mul_def, mul_def, eqIdx_def, ofNat_toNat_lt' hk,
-      keptRangeSum_def, rangeSum_eq _ _ _ _ (by omega) (by omega), constBits_eq, constBits_eq, constBits_eq]
+      rangeSum_eq _ _ _ _ (by omega) (by omega), constBits_eq, constBits_eq, constBits_eq]
     simp only [decWLin, add_add_lit _ 2 2 4 rfl, add_add_lit _ 5 2 7 rfl, add_add_lit _ 8 2 10 rfl]
 
 theorem wordCross_eq (g jb jn ib iN lb ln hb hn : UInt64) (gamma : Model env)
@@ -153,7 +152,7 @@ theorem wordCross_eq (g jb jn ib iN lb ln hb hn : UInt64) (gamma : Model env)
     have hn' : (max ln (min (env.w (env.w (g + 5) + 18 * UInt64.ofNat k + 15)) (sub0 hn (6 + env.w (env.w (g + 5) + 18 * UInt64.ofNat k + 14))))).toNat < 32 := by
       rw [max_toNat, hln]; omega
     rw [mul_def, mul_def, mul_def, mul_def, mul_def, eqIdx_def, ofNat_toNat_lt' hk,
-      segSel_eq _ _ _ (by omega) hseg, keptShift_def, shiftBilinear_eq, eqIdx_def,
+      segSel_eq _ _ _ (by omega) hseg, shiftBilinear_eq, eqIdx_def,
       shifted_eq' _ _ _ _ _ _ _ _ _ hn' (by omega) (by omega) (by omega),
       pv_drop6v _ _ _ (by omega) (by omega), pv_take_min,
       pv_length, pv_length, ← max_toNat, pv_padTo _ _ _ (by rw [max_toNat]; omega),

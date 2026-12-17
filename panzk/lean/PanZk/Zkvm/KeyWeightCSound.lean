@@ -93,9 +93,6 @@ instance instModel (env : Env) : Ops (Model env) where
   eq b n i := KeyWeight.eqIdx (vec env.x b n) i.toNat
   mono b n i := KeyWeight.mono (vec env.x b n) n.toNat i.toNat
   word := env.w
-  found _ _ _ _ _ _ _ _ := false
-  cached _ _ _ _ _ _ _ _ := 0
-  keep _ _ _ _ _ _ _ _ v := v
 
 section model
 
@@ -108,21 +105,6 @@ variable {env : Env}
 @[simp] theorem coord_def (i : UInt64) : (Ops.coord i : Model env) = env.x.getD i.toNat 0 := rfl
 @[simp] theorem eq_def (b n i : UInt64) :
     (Ops.eq b n i : Model env) = KeyWeight.eqIdx (vec env.x b n) i.toNat := rfl
-
-/-- At the model nothing is kept (`found` is false), so a kept value is the computed one.
-    That `key_weight.rs`'s table returns, under a key, the value kept under it in the same
-    evaluation is outside the proof, as the field operations are; each key is its kernel's
-    number and every argument the kernel reads (`KeyWeightC.memo`). -/
-@[simp] theorem memo_def (k0 k1 k2 k3 k4 k5 k6 k7 : UInt64) (v : Unit → Model env) :
-    memo (H := Model env) k0 k1 k2 k3 k4 k5 k6 k7 v = v () := rfl
-theorem keptRangeSum_def (rb rn base count : UInt64) :
-    keptRangeSum (H := Model env) rb rn base count = rangeSum rb rn base count := rfl
-theorem keptShift_def (op jb jn hb hn : UInt64) :
-    keptShift (H := Model env) op jb jn hb hn = shiftBilinear op jb jn hb hn := rfl
-theorem keptBeta_def (frob hb hn : UInt64) :
-    keptBeta (H := Model env) frob hb hn = tildeBeta frob hb hn := rfl
-theorem keptGf_def (frob hb hn : UInt64) :
-    keptGf (H := Model env) frob hb hn = tildeGf frob hb hn := rfl
 
 theorem foldl_add {α : Type} (g : α → E) (xs : List α) (z : E) :
     xs.foldl (fun a k => a + g k) z = z + KeyWeight.sumMap xs g := by
@@ -802,10 +784,10 @@ theorem mul_small (k a : UInt64) (hk : k.toNat ≤ 4) (ha : a.toNat < 2 ^ 30) : 
 
 /-- The compiled lane weight is `KeyWeight.laneWeight` of the lane reference
     at word `o`. -/
-theorem laneWeightRaw_eq (o rb rn hb hn start count : UInt64) (hrn : rn.toNat < 32)
+theorem laneWeight_eq (o rb rn hb hn start count : UInt64) (hrn : rn.toNat < 32)
     (hhn : hn.toNat < 2 ^ 32) (hS : start.toNat < 2 ^ 29) (hC : count.toNat < 2 ^ 31)
     (hM' : laneMag (decLane env.w o) < 2 ^ 29) :
-    (laneWeightRaw (H := Model env) o rb rn hb hn start count : E) =
+    (laneWeight (H := Model env) o rb rn hb hn start count : E) =
       KeyWeight.laneWeight (decLane env.w o) (pv env.x rb rn rn) (pv env.x hb hn hn)
         start.toNat count.toNat := by
   have hMd : env.w o = 0 ∨ 4 ≤ (env.w o).toNat ∨ (env.w (o + 2)).toNat < 2 ^ 29 := by
@@ -817,7 +799,7 @@ theorem laneWeightRaw_eq (o rb rn hb hn start count : UInt64) (hrn : rn.toNat < 
     rw [← laneMag_decLane env.w o (by
       simp only [Bool.or_eq_true, beq_iff_eq, ← UInt64.toNat_inj, UInt64.reduceToNat] at h0 ⊢; omega)]
     exact hM'
-  unfold laneWeightRaw decLane
+  unfold laneWeight decLane
   have h2 : ((2 : UInt64) * start).toNat = 2 * start.toNat := mul_small 2 start (by decide) (by omega)
   have h4 : ((4 : UInt64) * start).toNat = 4 * start.toNat := mul_small 4 start (by decide) (by omega)
   have hrd : ∀ i, rd (Model env) i = env.w i := fun _ => rfl
@@ -851,19 +833,6 @@ theorem laneWeightRaw_eq (o rb rn hb hn start count : UInt64) (hrn : rn.toNat < 
   split
   · rw [stride4_eq _ _ _ _ _ _ _ hrn hhn (by omega) (by omega) (by rw [o4]; omega), o4]; rfl
   · rw [mul_def, rangeSum_eq _ _ _ _ (by omega) (by omega), eqIdx_def]; rfl
-
-/-- The compiled lane weight is `KeyWeight.laneWeight` of the lane reference
-    at word `o`. At the model nothing is kept (`found` is false), so the kept
-    value is the computed one; that `key_weight.rs`'s table returns, under a
-    key, the value kept under it in the same evaluation is outside the proof,
-    as the field operations are. -/
-theorem laneWeight_eq (o rb rn hb hn start count : UInt64) (hrn : rn.toNat < 32)
-    (hhn : hn.toNat < 2 ^ 32) (hS : start.toNat < 2 ^ 29) (hC : count.toNat < 2 ^ 31)
-    (hM' : laneMag (decLane env.w o) < 2 ^ 29) :
-    (laneWeight (H := Model env) o rb rn hb hn start count : E) =
-      KeyWeight.laneWeight (decLane env.w o) (pv env.x rb rn rn) (pv env.x hb hn hn)
-        start.toNat count.toNat :=
-  laneWeightRaw_eq o rb rn hb hn start count hrn hhn hS hC hM'
 
 end model
 

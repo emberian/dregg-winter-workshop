@@ -63,11 +63,12 @@ pub(crate) struct Arena {
     xfrob: Vec<u32>,
     /// The handle of `(Y^(2^f))^k` at `5 f + k`, once made in this evaluation.
     ypow: Vec<u32>,
-    /// Values the compiled code kept (`Ops.keep`) under their eight key words.
-    kept: Memo,
-    /// The last key looked up and what the lookup gave: `Ops.found` and `Ops.cached` ask
-    /// for the same key one after the other.
-    last: Option<([u64; 8], u64)>,
+    /// The handle each product and sum already made has, by operation and operands: the
+    /// compiled code recomputes shared subterms (a lane weight per term that reads it), and a
+    /// step with the same operation and operands is the same value.
+    made_by: Shared,
+    /// The handle each constant already made has, by value.
+    consts_by: std::collections::HashMap<[u64; 5], u64, std::hash::BuildHasherDefault<Mix>>,
 }
 
 /// An evaluation in progress: the arena and the encoded key it reads. The compiled code is
@@ -77,9 +78,9 @@ struct Cx<'a> {
     words: &'a [u64],
 }
 
-type Memo = std::collections::HashMap<[u64; 8], u64, std::hash::BuildHasherDefault<Mix>>;
+type Shared = std::collections::HashMap<(bool, u64, u64), u64, std::hash::BuildHasherDefault<Mix>>;
 
-/// A multiply-rotate hash of the memo's keys: they are made in this process from a
+/// A multiply-rotate hash of handles and constants: they are made in this process from a
 /// registered key, so a keyed hash buys nothing.
 #[derive(Default)]
 struct Mix(u64);
@@ -145,8 +146,8 @@ impl Arena {
         self.xfrob.resize(64, NONE);
         self.ypow.clear();
         self.ypow.resize(5 * 320, NONE);
-        self.kept.clear();
-        self.last = None;
+        self.made_by.clear();
+        self.consts_by.clear();
     }
     /// The next handle: a value, or in recording the step `ins` reserving `size` handles.
     fn emit(&mut self, ins: Ins, size: usize) -> u64 {
@@ -158,6 +159,16 @@ impl Arena {
         h as u64
     }
     fn push(&mut self, e: E) -> u64 {
+        let key = e.0.map(|g| g.0);
+        if let Some(&h) = self.consts_by.get(&key) {
+            return h;
+        }
+        let h = self.make(e);
+        self.consts_by.insert(key, h);
+        h
+    }
+    /// A new handle for the value `e`.
+    fn make(&mut self, e: E) -> u64 {
         match &mut self.rec {
             Some((_, consts)) => {
                 consts.push(e);
@@ -252,11 +263,19 @@ impl Arena {
             b
         } else if b == z + 1 {
             a
-        } else if self.rec.is_some() {
-            self.emit(Ins::Mul(a as u32, b as u32), 1)
         } else {
-            let v = self.get(a) * self.get(b);
-            self.push(v)
+            let key = (true, a.min(b), a.max(b));
+            if let Some(&h) = self.made_by.get(&key) {
+                return h;
+            }
+            let h = if self.rec.is_some() {
+                self.emit(Ins::Mul(a as u32, b as u32), 1)
+            } else {
+                let v = self.get(a) * self.get(b);
+                self.make(v)
+            };
+            self.made_by.insert(key, h);
+            h
         }
     }
     /// The sum; a term that is the handle of zero gives the other.
@@ -266,11 +285,19 @@ impl Arena {
             b
         } else if b == z {
             a
-        } else if self.rec.is_some() {
-            self.emit(Ins::Add(a as u32, b as u32), 1)
         } else {
-            let v = self.get(a) ^ self.get(b);
-            self.push(v)
+            let key = (false, a.min(b), a.max(b));
+            if let Some(&h) = self.made_by.get(&key) {
+                return h;
+            }
+            let h = if self.rec.is_some() {
+                self.emit(Ins::Add(a as u32, b as u32), 1)
+            } else {
+                let v = self.get(a) ^ self.get(b);
+                self.make(v)
+            };
+            self.made_by.insert(key, h);
+            h
         }
     }
     /// The handle at `slot` of `cache`, made from `value` on first use in this evaluation.
@@ -374,29 +401,6 @@ unsafe extern "C" fn sp_eq(cx: u64, b: u64, n: u64, i: u64) -> u64 {
 #[unsafe(no_mangle)]
 unsafe extern "C" fn sp_mono(cx: u64, b: u64, n: u64, i: u64) -> u64 {
     unsafe { arena(cx) }.mono(b, n, i)
-}
-#[unsafe(no_mangle)]
-#[allow(clippy::too_many_arguments)]
-unsafe extern "C" fn sp_look(cx: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64, h: u64) -> u64 {
-    let r = unsafe { arena(cx) };
-    let key = [a, b, c, d, e, f, g, h];
-    if let Some((k, v)) = r.last {
-        if k == key {
-            return v;
-        }
-    }
-    let v = r.kept.get(&key).copied().unwrap_or(u64::MAX);
-    r.last = Some((key, v));
-    v
-}
-#[unsafe(no_mangle)]
-#[allow(clippy::too_many_arguments)]
-unsafe extern "C" fn sp_keep(cx: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64, h: u64, v: u64) -> u64 {
-    let r = unsafe { arena(cx) };
-    let key = [a, b, c, d, e, f, g, h];
-    r.kept.insert(key, v);
-    r.last = Some((key, v));
-    v
 }
 #[unsafe(no_mangle)]
 unsafe extern "C" fn sp_word(cx: u64, i: u64) -> u64 {

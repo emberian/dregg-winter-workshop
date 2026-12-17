@@ -70,7 +70,6 @@ theorem strided_eq (lb ln hb hn base stride count : UInt64) (hl : ln.toNat < 32)
     (strided (H := Model env) lb ln hb hn base stride count : E) =
       KeyWeight.strided (pv env.x lb ln ln) (pv env.x hb hn hn) base.toNat stride.toNat count.toNat := by
   unfold strided KeyWeight.strided
-  simp only [memo_def]
   rw [beq_toNat]
   by_cases h0 : count.toNat = 0
   · simp [h0]
