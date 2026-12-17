@@ -108,24 +108,72 @@ theorem split_exact {x Y S P c T : Nat} (hx : x < 2 ^ 64) (hc : c ≤ 1)
 
 /-! ## One multiplication row -/
 
-/-- `a * b = lo + 2^64 hi`: one multiplication row, two fresh words. -/
-def mulLimbW (a b : SlabLin) : SlabM (SlabLin × SlabLin) := do
-  let lo ← allocPrivWord
-  let hi ← allocPrivWord
-  emitMulRow ⟨a, b, lo.lin, hi.lin⟩
-  return (lo.lin, hi.lin)
+/-- `a * b = lo + 2^64 hi`: one multiplication row, two fresh words; none when a factor is the
+constant zero. -/
+def mulLimbW (a b : SlabLin) : SlabM (SlabLin × SlabLin) :=
+  if a = SlabLin.zero ∨ b = SlabLin.zero then pure (SlabLin.zero, SlabLin.zero)
+  else do
+    let lo ← allocPrivWord
+    let hi ← allocPrivWord
+    emitMulRow ⟨a, b, lo.lin, hi.lin⟩
+    return (lo.lin, hi.lin)
 
 @[simp] theorem mulLimbW_pubIoRev (a b : SlabLin) (s : SlabSt) :
-    ((mulLimbW a b).run s).2.pubIoRev = s.pubIoRev := rfl
+    ((mulLimbW a b).run s).2.pubIoRev = s.pubIoRev := by
+  unfold mulLimbW; split <;> rfl
 
 theorem mulLimbW_sound (w : Nat → BitVec 64) (a b : SlabLin) :
     SlabSound w (mulLimbW a b) (fun r => (a.eval w).toNat * (b.eval w).toNat =
       (r.1.eval w).toNat + 2 ^ 64 * (r.2.eval w).toNat) := by
   unfold mulLimbW
-  apply (allocPrivWord_sound w).step; intro lo _
-  apply (allocPrivWord_sound w).step; intro hi _
-  apply (emitMulRow_sound w _).step; intro _ h
-  exact SlabSound.pure w _ h
+  split
+  · next h =>
+    apply SlabSound.pure
+    rcases h with rfl | rfl <;> simp [eval_zero]
+  · apply (allocPrivWord_sound w).step; intro lo _
+    apply (allocPrivWord_sound w).step; intro hi _
+    apply (emitMulRow_sound w _).step; intro _ h
+    exact SlabSound.pure w _ h
+
+/-- `addChainW`, without rows when one side is constant zero limbs and there is no carry in. -/
+def addChainZ (as bs : List SlabLin) (cin : SlabLin) : SlabM (List SlabLin × SlabLin) :=
+  if cin = SlabLin.zero ∧ bs.all (· = SlabLin.zero) then pure (as, SlabLin.zero)
+  else if cin = SlabLin.zero ∧ as.all (· = SlabLin.zero) then pure (bs, SlabLin.zero)
+  else addChainW as bs cin
+
+@[simp] theorem addChainZ_pubIoRev (as bs : List SlabLin) (cin : SlabLin) (s : SlabSt) :
+    ((addChainZ as bs cin).run s).2.pubIoRev = s.pubIoRev := by
+  unfold addChainZ; split
+  · rfl
+  · split
+    · rfl
+    · exact addChainW_pubIoRev as bs cin s
+
+theorem linsVal_of_all_zero (w : Nat → BitVec 64) {xs : List SlabLin}
+    (h : xs.all (· = SlabLin.zero) = true) : linsVal w xs = 0 := by
+  rw [linsVal_eq_zero]
+  intro a ha
+  have := List.all_eq_true.mp h a ha
+  simp only [decide_eq_true_eq] at this
+  rw [this, eval_zero]
+
+theorem addChainZ_sound (w : Nat → BitVec 64) (as bs : List SlabLin) (cin : SlabLin)
+    (hl : as.length = bs.length) (hc : CarryBit w cin) :
+    SlabSound w (addChainZ as bs cin) (fun r => r.1.length = as.length ∧ CarryBit w r.2 ∧
+        linsVal w r.1 + 2 ^ (64 * as.length) * bit0 w r.2 =
+          linsVal w as + linsVal w bs + bit0 w cin) := by
+  unfold addChainZ
+  split
+  · next h =>
+    obtain ⟨rfl, hb⟩ := h
+    exact SlabSound.pure w _ ⟨rfl, carryBit_zero w, by
+      rw [bit0_zero, linsVal_of_all_zero w hb]; simp⟩
+  · split
+    · next h =>
+      obtain ⟨rfl, ha⟩ := h
+      exact SlabSound.pure w _ ⟨hl.symm, carryBit_zero w, by
+        rw [bit0_zero, linsVal_of_all_zero w ha, hl]; simp⟩
+    · exact addChainW_sound w as bs cin hl hc
 
 /-- `a * b` for every limb `a` of `as`: the low and high words of each product. -/
 def mulRowsW (b : SlabLin) : List SlabLin → SlabM (List (SlabLin × SlabLin))
@@ -140,7 +188,7 @@ def mulRowsW (b : SlabLin) : List SlabLin → SlabM (List (SlabLin × SlabLin))
   | [], _ => rfl
   | a :: as, s => by
     simp only [mulRowsW, SlabM.run_bind, SlabM.run_pure]
-    rw [mulRowsW_pubIoRev b as]; rfl
+    rw [mulRowsW_pubIoRev b as, mulLimbW_pubIoRev]
 
 theorem mulRowsW_sound (w : Nat → BitVec 64) (b : SlabLin) : ∀ as : List SlabLin,
     SlabSound w (mulRowsW b as) (fun r => r.length = as.length ∧
@@ -167,7 +215,7 @@ def mulScalarW (as : List SlabLin) (b : SlabLin) : SlabM (List SlabLin) := do
   match ps with
   | [] => return [SlabLin.zero]
   | p :: rest =>
-    let r ← addChainW (rest.map Prod.fst ++ [SlabLin.zero]) (p.2 :: rest.map Prod.snd) SlabLin.zero
+    let r ← addChainZ (rest.map Prod.fst ++ [SlabLin.zero]) (p.2 :: rest.map Prod.snd) SlabLin.zero
     return p.1 :: r.1
 
 @[simp] theorem mulScalarW_pubIoRev (as : List SlabLin) (b : SlabLin) (s : SlabSt) :
@@ -176,7 +224,7 @@ def mulScalarW (as : List SlabLin) (b : SlabLin) : SlabM (List SlabLin) := do
   rw [← mulRowsW_pubIoRev b as s]
   split
   · rfl
-  · simp only [SlabM.run_bind, SlabM.run_pure, addChainW_pubIoRev]
+  · simp only [SlabM.run_bind, SlabM.run_pure, addChainZ_pubIoRev]
 
 theorem mulScalarW_sound (w : Nat → BitVec 64) (as : List SlabLin) (b : SlabLin) :
     SlabSound w (mulScalarW as b) (fun r => r.length = as.length + 1 ∧
@@ -193,7 +241,7 @@ theorem mulScalarW_sound (w : Nat → BitVec 64) (as : List SlabLin) (b : SlabLi
     rw [eval_zero]; simp
   | cons p rest =>
     simp only [List.length_cons] at hl
-    apply (addChainW_sound w _ _ SlabLin.zero (by simp) (carryBit_zero w)).step
+    apply (addChainZ_sound w _ _ SlabLin.zero (by simp) (carryBit_zero w)).step
     intro r ⟨_, _, hsum⟩
     apply SlabSound.pure
     refine ⟨by simp_all, ?_⟩
@@ -223,7 +271,7 @@ def mulW (as : List SlabLin) : List SlabLin → SlabM (List SlabLin)
   | b :: b' :: bs => do
     let p ← mulScalarW as b
     let r ← mulW as (b' :: bs)
-    let s ← addChainW r (p.tail ++ zeros (bs.length + 1)) SlabLin.zero
+    let s ← addChainZ r (p.tail ++ zeros (bs.length + 1)) SlabLin.zero
     return p.headD SlabLin.zero :: s.1
 
 @[simp] theorem mulW_pubIoRev (as : List SlabLin) : ∀ (bs : List SlabLin) (s : SlabSt),
@@ -231,7 +279,7 @@ def mulW (as : List SlabLin) : List SlabLin → SlabM (List SlabLin)
   | [], _ => rfl
   | [b], s => mulScalarW_pubIoRev as b s
   | b :: b' :: bs, s => by
-    simp only [mulW, SlabM.run_bind, SlabM.run_pure, addChainW_pubIoRev]
+    simp only [mulW, SlabM.run_bind, SlabM.run_pure, addChainZ_pubIoRev]
     rw [mulW_pubIoRev as (b' :: bs), mulScalarW_pubIoRev]
 
 theorem mulW_sound (w : Nat → BitVec 64) (as : List SlabLin) : ∀ bs : List SlabLin,
@@ -246,7 +294,7 @@ theorem mulW_sound (w : Nat → BitVec 64) (as : List SlabLin) : ∀ bs : List S
     apply (mulW_sound w as (b' :: bs)).step; intro r ⟨hrl, hrv⟩
     have hlen : r.length = (p.tail ++ zeros (bs.length + 1)).length := by
       simp [hrl, hpl]
-    apply (addChainW_sound w r _ SlabLin.zero hlen (carryBit_zero w)).step
+    apply (addChainZ_sound w r _ SlabLin.zero hlen (carryBit_zero w)).step
     intro s ⟨hsl, _, hsum⟩
     apply SlabSound.pure
     rw [bit0_zero, Nat.add_zero, linsVal_append_zeros] at hsum
@@ -278,15 +326,67 @@ theorem mulW_sound (w : Nat → BitVec 64) (as : List SlabLin) : ∀ bs : List S
 
 /-! ## Products modulo a power of two -/
 
+/-- `A * b mod 2^(64 n)` for `n = as.length`: the products and one carry chain over `n - 1`
+limbs. -/
+def mulScalarLoW (as : List SlabLin) (b : SlabLin) : SlabM (List SlabLin) := do
+  let ps ← mulRowsW b as
+  match ps with
+  | [] => return []
+  | p :: rest =>
+    let r ← addChainZ (rest.map Prod.fst) ((p.2 :: rest.map Prod.snd).take rest.length) SlabLin.zero
+    return p.1 :: r.1
+
+@[simp] theorem mulScalarLoW_pubIoRev (as : List SlabLin) (b : SlabLin) (s : SlabSt) :
+    ((mulScalarLoW as b).run s).2.pubIoRev = s.pubIoRev := by
+  simp only [mulScalarLoW, SlabM.run_bind]
+  rw [← mulRowsW_pubIoRev b as s]
+  split
+  · rfl
+  · simp only [SlabM.run_bind, SlabM.run_pure, addChainZ_pubIoRev]
+
+theorem mulScalarLoW_sound (w : Nat → BitVec 64) (as : List SlabLin) (b : SlabLin) :
+    SlabSound w (mulScalarLoW as b) (fun r => r.length = as.length ∧
+      linsVal w r = linsVal w as * (b.eval w).toNat % 2 ^ (64 * as.length)) := by
+  unfold mulScalarLoW
+  apply (mulRowsW_sound w b as).step; intro ps ⟨hl, hv⟩
+  cases ps with
+  | nil =>
+    apply SlabSound.pure
+    have : as = [] := List.eq_nil_of_length_eq_zero (by simpa using hl.symm)
+    subst this
+    exact ⟨rfl, by simp [linsVal]⟩
+  | cons p rest =>
+    simp only [List.length_cons] at hl
+    apply (addChainZ_sound w _ _ SlabLin.zero (by simp) (carryBit_zero w)).step
+    intro r ⟨hrl, _, hsum⟩
+    apply SlabSound.pure
+    refine ⟨by simp [hrl, ← hl], ?_⟩
+    simp only [List.length_map] at hsum hrl
+    rw [bit0_zero, Nat.add_zero, linsVal_take] at hsum
+    have hlt := linsVal_lt w r.1
+    rw [hrl] at hlt
+    have hS := mod_of_carry hlt (bit0_le w _) hsum
+    have hv' : (p.1.eval w).toNat + 2 ^ 64 * (linsVal w (rest.map Prod.fst) +
+        linsVal w (p.2 :: rest.map Prod.snd)) = linsVal w as * (b.eval w).toNat := by
+      rw [← hv]
+      show _ = (p.1.eval w).toNat + 2 ^ 64 * linsVal w (rest.map Prod.fst) +
+        2 ^ 64 * ((p.2.eval w).toNat + 2 ^ 64 * linsVal w (rest.map Prod.snd))
+      show (p.1.eval w).toNat + 2 ^ 64 * (linsVal w (rest.map Prod.fst) + ((p.2.eval w).toNat +
+        2 ^ 64 * linsVal w (rest.map Prod.snd))) = _
+      rw [Nat.mul_add]; omega
+    show (p.1.eval w).toNat + 2 ^ 64 * linsVal w r.1 = _
+    rw [hS, ← hl, pow64_succ, ← hv', mod_split (p.1.eval w).isLt (Nat.two_pow_pos _),
+      Nat.add_mod (linsVal w (rest.map Prod.fst)), Nat.mod_mod, ← Nat.add_mod]
+
 /-- `A * B mod 2^(64 k)`, as `k` limbs. Only the products of limbs below the cut get a
 multiplication row. -/
 def mulLoW (as : List SlabLin) : Nat → List SlabLin → SlabM (List SlabLin)
   | k, [] => pure (zeros k)
   | 0, _ :: _ => pure []
   | k + 1, b :: bs => do
-    let p ← mulScalarW (as.take (k + 1)) b
+    let p ← mulScalarLoW ((as ++ zeros (k + 1)).take (k + 1)) b
     let r ← mulLoW as k bs
-    let s ← addChainW r ((p.tail ++ zeros k).take k) SlabLin.zero
+    let s ← addChainZ r ((p.tail ++ zeros k).take k) SlabLin.zero
     return p.headD SlabLin.zero :: s.1
 
 @[simp] theorem mulLoW_pubIoRev (as : List SlabLin) : ∀ (k : Nat) (bs : List SlabLin) (s : SlabSt),
@@ -295,8 +395,8 @@ def mulLoW (as : List SlabLin) : Nat → List SlabLin → SlabM (List SlabLin)
   | _ + 1, [], _ => rfl
   | 0, _ :: _, _ => rfl
   | k + 1, b :: bs, s => by
-    simp only [mulLoW, SlabM.run_bind, SlabM.run_pure, addChainW_pubIoRev]
-    rw [mulLoW_pubIoRev as k bs, mulScalarW_pubIoRev]
+    simp only [mulLoW, SlabM.run_bind, SlabM.run_pure, addChainZ_pubIoRev]
+    rw [mulLoW_pubIoRev as k bs, mulScalarLoW_pubIoRev]
 
 theorem linsVal_take_pad (w : Nat → BitVec 64) (xs : List SlabLin) (k : Nat) :
     linsVal w ((xs ++ zeros k).take k) = linsVal w xs % 2 ^ (64 * k) := by
@@ -310,11 +410,11 @@ theorem mulLoW_sound (w : Nat → BitVec 64) (as : List SlabLin) : ∀ (k : Nat)
   | 0, _ :: _ => SlabSound.pure w _ ⟨rfl, by simp [linsVal, Nat.mod_one]⟩
   | k + 1, b :: bs => by
     unfold mulLoW
-    apply (mulScalarW_sound w (as.take (k + 1)) b).step; intro p ⟨hpl, hpv⟩
+    apply (mulScalarLoW_sound w ((as ++ zeros (k + 1)).take (k + 1)) b).step; intro p ⟨hpl, hpv⟩
     apply (mulLoW_sound w as k bs).step; intro r ⟨hrl, hrv⟩
     have hlen : r.length = ((p.tail ++ zeros k).take k).length := by
       simp [hrl]
-    apply (addChainW_sound w r _ SlabLin.zero hlen (carryBit_zero w)).step
+    apply (addChainZ_sound w r _ SlabLin.zero hlen (carryBit_zero w)).step
     intro s ⟨hsl, hcb, hsum⟩
     apply SlabSound.pure
     rw [bit0_zero, Nat.add_zero, linsVal_take_pad] at hsum
@@ -325,8 +425,9 @@ theorem mulLoW_sound (w : Nat → BitVec 64) (as : List SlabLin) : ∀ (k : Nat)
       | cons p0 pt => exact ⟨p0, pt, rfl⟩
     simp only [List.tail_cons, List.headD_cons] at hsum ⊢
     have hpv' : (p0.eval w).toNat + 2 ^ 64 * linsVal w pt =
-        linsVal w as % 2 ^ (64 * (k + 1)) * (b.eval w).toNat := by
-      rw [← linsVal_take]; exact hpv
+        linsVal w as % 2 ^ (64 * (k + 1)) * (b.eval w).toNat % 2 ^ (64 * (k + 1)) := by
+      have h1 : ((as ++ zeros (k + 1)).take (k + 1)).length = k + 1 := by simp
+      rw [← linsVal_take_pad]; rw [h1] at hpv; exact hpv
     have hsl' : linsVal w s.1 = (linsVal w r + linsVal w pt % 2 ^ (64 * k)) % 2 ^ (64 * k) := by
       rw [hrl] at hsum
       have hlt := linsVal_lt w s.1
@@ -345,11 +446,11 @@ theorem mulLoW_sound (w : Nat → BitVec 64) (as : List SlabLin) : ∀ (k : Nat)
     generalize linsVal w bs = B at hpv' ⊢
     generalize linsVal w pt = T at hpv' ⊢
     generalize (p0.eval w).toNat = x at hpv' ⊢
-    have e1 : x + 2 ^ 64 * (A * B + T) = A % (2 ^ 64 * M) * b + 2 ^ 64 * (A * B) := by
+    have e1 : x + 2 ^ 64 * (A * B + T) = A % (2 ^ 64 * M) * b % (2 ^ 64 * M) + 2 ^ 64 * (A * B) := by
       rw [← hpv', Nat.mul_add]; omega
     have e2 : A * (b + 2 ^ 64 * B) = A * b + 2 ^ 64 * (A * B) := by
       rw [Nat.mul_add, Nat.mul_left_comm]
-    rw [e1, e2, Nat.add_mod, Nat.mod_mul_mod, ← Nat.add_mod]
+    rw [e1, e2, Nat.add_mod, Nat.mod_mod, Nat.mod_mul_mod, ← Nat.add_mod]
 
 /-! ## Division with remainder -/
 

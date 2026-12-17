@@ -139,26 +139,29 @@ theorem mulmodL_sound (w : Nat → BitVec 64) {xs ys ns : List SlabLin} {x y n :
 
 /-! ## `EXP` with a literal exponent -/
 
-/-- `x ^ e mod 2^256` by square and multiply over the bits of `e`. -/
+/-- `x ^ e mod 2^256` by square and multiply over the bits of `e`: one `MUL` per bit below the
+top one, and one more per set bit. -/
 def expK (xs : List SlabLin) : Nat → SlabM (List SlabLin)
   | 0 => pure (litLins 1)
-  | e + 1 => do
-    let h ← expK xs ((e + 1) / 2)
+  | 1 => pure xs
+  | e + 2 => do
+    let h ← expK xs ((e + 2) / 2)
     let sq ← mulL h h
-    if (e + 1) % 2 = 1 then mulL sq xs else pure sq
+    if (e + 2) % 2 = 1 then mulL sq xs else pure sq
 termination_by e => e
 decreasing_by omega
 
 @[simp] theorem expK_pubIoRev (xs : List SlabLin) : ∀ (e : Nat) (s : SlabSt),
     ((expK xs e).run s).2.pubIoRev = s.pubIoRev
   | 0, _ => by rw [expK]; rfl
-  | e + 1, s => by
+  | 1, _ => by rw [expK]; rfl
+  | e + 2, s => by
     rw [expK]
     simp only [SlabM.run_bind]
     split
-    · rw [mulL_pubIoRev, mulL_pubIoRev, expK_pubIoRev xs ((e + 1) / 2)]
+    · rw [mulL_pubIoRev, mulL_pubIoRev, expK_pubIoRev xs ((e + 2) / 2)]
     · simp only [SlabM.run_pure]
-      rw [mulL_pubIoRev, expK_pubIoRev xs ((e + 1) / 2)]
+      rw [mulL_pubIoRev, expK_pubIoRev xs ((e + 2) / 2)]
 termination_by e => e
 decreasing_by all_goals omega
 
@@ -171,11 +174,15 @@ theorem expK_sound (w : Nat → BitVec 64) {xs : List SlabLin} {x : U256} (hx : 
   | 0 => by
     rw [expK]
     exact SlabSound.pure w _ ⟨rfl, by rw [linsVal_litLins]; rfl⟩
-  | e + 1 => by
+  | 1 => by
     rw [expK]
-    apply (expK_sound w hx ((e + 1) / 2)).step; intro h hh
+    refine SlabSound.pure w _ ⟨hx.1, ?_⟩
+    rw [toNat_pow_mod, Nat.pow_one, Nat.mod_eq_of_lt (U256.toNat_lt x), hx.2]
+  | e + 2 => by
+    rw [expK]
+    apply (expK_sound w hx ((e + 2) / 2)).step; intro h hh
     apply (mulL_sound w hh hh).step; intro sq hsq
-    have hsq' : linsVal w sq = x.toNat ^ (2 * ((e + 1) / 2)) % 2 ^ 256 := by
+    have hsq' : linsVal w sq = x.toNat ^ (2 * ((e + 2) / 2)) % 2 ^ 256 := by
       rw [hsq.2, U256.toNat_mul_mod, toNat_pow_mod, ← Nat.mul_mod, ← Nat.pow_add, Nat.two_mul]
     split
     · next hodd =>
