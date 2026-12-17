@@ -107,6 +107,7 @@ async function checkRuntime(entry) {
   const runtime = new BuyerRuntime(await compileBuyer(),
     new File([new Uint8Array(8_500_000).fill(4)], "probe-model"));
   let written = 0, selected;
+  const saved = [];
   runtime.onProgress = ({ phase, bytes, backend }) => {
     if (phase === "sketch") written = bytes;
     selected = backend;
@@ -141,6 +142,15 @@ async function checkRuntime(entry) {
       if (n === 2) { step("sent", "first"); return Uint8Array.of(12); }
       step("first", "ready");
       return Uint8Array.of(4);
+    },
+    async checkpoint(part, bytes) {
+      step("ready", "storing");
+      check(ticks === 3 && paid === 0, "Wrong checkpoint boundary");
+      check(bytes.length === (part === "query" ? 532 : 17000), "Wrong checkpoint size");
+      check(bytes.every(v => v === (part === "query" ? 63 : 27)), "Guest memory crossed the checkpoint");
+      await new Promise(resolve => setTimeout(resolve, 2));
+      saved.push(part);
+      step("storing", "ready");
     },
     async tick(voucher, result, receipts) {
       step("ready", "saving");
@@ -183,6 +193,11 @@ async function checkRuntime(entry) {
     const result = await buy("two-leases", 5);
     check(result.tokens.length === 6 && state === "idle", "Missing final handoff");
     const report = { ticks, paid, leases };
+    check(!saved.length, "Unexpected checkpoint for a multi-token order");
+    ticks = paid = leases = 0;
+    await buy("private-cut");
+    check(saved.join(",") === "query,reply" && ticks === 4 && paid === 1 && leases === 1,
+      "The buyer did not complete its private writes before publishing the voucher");
 
     for (const [name, expected, count, overrides] of [
       ["reopen", /funded lease/, 0],

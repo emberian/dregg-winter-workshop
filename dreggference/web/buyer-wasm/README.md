@@ -7,7 +7,7 @@ arithmetic, sketch construction, receipt verification and PayWord implementation
 
 ## Build and check
 
-Use the repository Rust toolchain, Python 3 and the web app's Node dependencies.
+Use the repository Rust toolchain, `shasum` and the web app's Node dependencies.
 From `dreggference/web` run
 
 ```sh
@@ -50,9 +50,12 @@ cell is rejected before any secret-key read.
 
 ## Browser boundary
 
-* `build.rs` runs `buyer.py` and `engine.py` against the local node sources.
-  Generated modules live only in Cargo's OUT_DIR. The selectors check for
-  missing or ambiguous boundaries. Revisit them when moving native code.
+* [The Rust adapter](build.rs) selects native items by name with `syn`.
+  [Model loading and arithmetic](builder/engine.rs) and the
+  [packed client](builder/client.rs) share their source with the node.
+  Changes within a function for WASI I/O and wallet handling must each
+  match exactly one source site. Missing or ambiguous sites fail the build.
+  Generated modules live in Cargo's `OUT_DIR`.
   The browser build omits server, local Unix transport, node RPC and
   in-band tab payment code.
 * The dedicated Worker supplies a private, symlink-free WASI volume.
@@ -103,3 +106,60 @@ Any move to live slot refresh needs a measured test on the paid route.
 Hold one reply for 65 slots while the host advances, then compare acceptance
 against a promptly returned reply on a fresh query. Also check that all four
 tokens in a full lease can complete within the observed timing limits.
+
+## Reopen the last encrypted projection
+
+For a single paid token the browser opts into `DWW_SAVE_PRIVATE=1`.
+The guest calls `dpw.save_query` before dispatching projection 96 and
+`dpw.save_reply` after verifying the signed response, before decryption.
+Each import accepts a pointer and byte count and must block until the
+corresponding private record and its pin have committed. Zero indicates
+success. Ordinary stream writes and the worker's settlement path never
+receive the private query capsule.
+
+The 532-byte query record is an owner secret. Its session seed covers
+the encrypted step. Keep the entire record in the encrypted buyer store,
+separate from any signed receipt made public. The second record holds
+the signed encrypted answer. Neither record carries the payer seed.
+An interrupted browser missing the second record can use a copy retained
+by an operator that opted into this service. Losing the first record
+prevents reopening the private answer.
+
+The [same Rust reader as the native buyer](../../crates/dreggference-node/examples/conditional/private_resume.rs)
+runs in a fresh guest using `resume /prompt /resume`. Its inputs are the
+pinned model, original prompt, two records, worker keys, lease channel,
+sequence and record digests. `/resume/query` and `/resume/reply` are
+read-only. The browser supplies `DWW_RESUME_CHANNEL`, `DWW_RESUME_SEQ`,
+`DWW_RESUME_PIN` and `DWW_RESUME_REPLY_PIN` alongside the two worker pins.
+The guest reconstructs the first 95
+projections locally to reproduce the input to projection 96, re-creates
+the encrypted query, verifies its identity and the signed response,
+checks the rolling commitment to the private trace, decrypts and checks
+the transcript against the local model. No wallet,
+network or voucher callbacks are available during this read. Recovery
+leaves the existing payment authorization and acknowledgement counts
+unchanged.
+
+To check native-to-WASI parity, use the private fixture produced by
+the native interrupted-purchase test. Keep `query`, `reply`, `prompt`
+and `pins.json` on the private host. From `dreggference/web` with
+`DREGG_BONSAI_2B_GGUF` set, run
+
+```sh
+DWW_PRIVATE_FIXTURE=/path/to/private-fixture node buyer-wasm/engine-smoke.mjs
+```
+
+The [browser integration test](../../crates/dreggference-lease/tests/browser_departure.rs)
+uses a fresh disposable Anvil contract, Rust supervisor, Vulkan worker,
+Chrome and the built browser guest. One run interrupts the guest after
+both writes. The other interrupts it before the signed reply enters the
+guest and retrieves the operator's opt-in copy. Both leave the fourth
+tick unspent. From the repository root with a
+reserved GPU, Foundry and cached compiler, the Lean-emitted contract
+kernel, `DWW_TEST_GPU_WORKER`, the pinned model and local Playwright
+available, run
+
+```sh
+swarm-build taskset -c 12,13 cargo test --locked -j2 -p dreggference-lease \
+  --test browser_departure -- --ignored --nocapture --test-threads=1
+```

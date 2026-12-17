@@ -7,7 +7,7 @@ import { createHash, X509Certificate } from "node:crypto";
 export function buyerTestOrigin() {
   const pem = execFileSync("openssl", [
     "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-subj", "/CN=fi-demo.dregg.pro",
-    "-keyout", "/dev/stdout",
+    "-keyout", "-",
   ], { stdio: ["ignore", "pipe", "ignore"] }).toString();
   const cert = pem.slice(pem.indexOf("-----BEGIN CERTIFICATE"));
   const key = pem.slice(0, pem.indexOf("-----BEGIN CERTIFICATE"));

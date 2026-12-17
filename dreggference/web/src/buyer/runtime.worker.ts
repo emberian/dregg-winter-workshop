@@ -1,4 +1,4 @@
-import type { BuyerCommand, BuyerMessage, BuyerRequest, BuyerResult } from "./runtime";
+import type { BuyerCommand, BuyerMessage, BuyerRequest, BuyerResult, RecoveredAnswer } from "./runtime";
 import { BuyerFiles, runBuyer } from "./runtime.wasi";
 import { localAdjoint, type LocalAdjoint } from "../../buyer-wasm/gpu/bridge.js";
 
@@ -15,7 +15,8 @@ let prepared = false;
 
 function exchange(request: BuyerRequest): Uint8Array {
   Atomics.store(status, 0, 0);
-  scope.postMessage(request, request.type === "write" ? [request.data.buffer] : []);
+  scope.postMessage(request, request.type === "write" ? [request.data.buffer] :
+    request.type === "checkpoint" ? [request.bytes.buffer] : []);
   while (Atomics.load(status, 0) === 0) Atomics.wait(status, 0, 0);
   const size = Atomics.load(status, 0) - 1;
   if (size < 0 || size > payload.length) throw new Error("Buyer session interrupted.");
@@ -24,9 +25,42 @@ function exchange(request: BuyerRequest): Uint8Array {
   return data;
 }
 
+// No stdin, network or payment callbacks are installed for a recovery.
+// Rust authenticates the original encrypted answer and emits one JSON verdict.
+function resume({ prompt, pins, input }: Extract<BuyerCommand, { type: "resume" }>): RecoveredAnswer {
+  function offline(): never { throw new Error("Unexpected transport request during recovery."); }
+  const output = new Uint8Array(65_536);
+  let offset = 0;
+  prepared = false;
+  try {
+    files.setResume(input.query, input.reply);
+    files.setPrompt(prompt);
+    runBuyer(wasm, {
+      files, args: ["confidential-buyer", "resume", "/prompt", "/resume"],
+      env: {
+        DREGG_BONSAI_2B_GGUF: "/model", DPW_WORKER_ED448_PK: pins.ed448,
+        DPW_WORKER_MLDSA44_HASH: pins.mldsa44, DWW_RESUME_CHANNEL: input.channel,
+        DWW_RESUME_PIN: input.pin, DWW_RESUME_REPLY_PIN: input.replyPin, DWW_RESUME_SEQ: "96",
+      },
+      open: offline, close: offline, read: offline, write: offline, stdin: offline,
+      progress: progress => scope.postMessage({ type: "progress", progress }),
+      stdout(chunk) {
+        if (offset + chunk.length > output.length) throw new Error("Oversized buyer output.");
+        output.set(chunk, offset);
+        offset += chunk.length;
+      },
+    });
+    return JSON.parse(decoder.decode(output.subarray(0, offset)));
+  } finally {
+    files.clear(false);
+    output.fill(0);
+  }
+}
+
 // Rust stdio is a byte stream. A newline anywhere in a binary voucher can
 // split one frame across several writes. Never forward an incomplete frame.
 function execute(command: Exclude<BuyerCommand, { type: "init" }>, helper?: LocalAdjoint): BuyerResult | undefined {
+  if (command.type === "resume") return resume(command);
   const buying = command.type === "buy";
   if (buying && !prepared) throw new Error("Prepare the model before buying.");
   const target = buying ? command.tokens : 0;
@@ -37,6 +71,7 @@ function execute(command: Exclude<BuyerCommand, { type: "init" }>, helper?: Loca
     args.push("/outbox", "--tokens", String(target));
     env.DPW_WORKER_ED448_PK = command.pins.ed448;
     env.DPW_WORKER_MLDSA44_HASH = command.pins.mldsa44;
+    if (target === 1) env.DWW_SAVE_PRIVATE = "1";
   }
   let result: BuyerResult | undefined;
   let lease = 0, maxTick = 0, tick = 0, paid = 0;
@@ -105,6 +140,13 @@ function execute(command: Exclude<BuyerCommand, { type: "init" }>, helper?: Loca
     files.setPrompt(command.prompt);
     runBuyer(wasm, {
       files, args, env, stdin, stdout,
+      checkpoint(part, bytes) {
+        if (!connected || lease !== 1 || tick !== 3 || target !== 1) {
+          bytes.fill(0);
+          throw new Error("Unexpected recovery checkpoint.");
+        }
+        exchange({ type: "checkpoint", part, bytes });
+      },
       ...(helper ? { gpu: helper.gpu } : {}),
       progress: progress => scope.postMessage({
         type: "progress", progress: { ...progress, backend: helper ? "webgpu" : "cpu" },

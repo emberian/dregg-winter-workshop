@@ -11,6 +11,10 @@ name = "gpu-parity"
 path = "gpu/probe.rs"
 test = false
 
+[build-dependencies]
+proc-macro2 = { version = "1", features = ["span-locations"] }
+syn = { version = "2", features = ["full"] }
+
 [dependencies]
 dark-3pc-core = { path = "../../../hfhss/crates/dark-3pc-core" }
 bonsai-model = { path = "../../../hfhss/crates/bonsai-model" }

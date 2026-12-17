@@ -5,9 +5,12 @@ import { MAX_FEE, sessionWallet, walletReserve, wallets, type FundingWallet } fr
 import { payment, paymentStorage, type PaymentStorage } from "./payment";
 import { BuyerRuntime, compileBuyer } from "./runtime";
 import { buy, listOrders, type BuyerOrder } from "./session";
+import { forgetAnswer, recoverAnswer } from "./private-recovery";
+import { exportPending, importPending } from "./portable";
+import pins from "../flows/service-pins.json";
 import { ethAmount, ethNetwork, type EthPins } from "./eth-pins";
 import { connectEth, ethBalance, type EthPayer } from "./eth-payment";
-import { displayOrder } from "./order-view";
+import { displayOrder, downloadFile } from "./order-view";
 import { checkFile, deleteModel, loadModel, ModelError, modelSize } from "./model-loader";
 
 const price = (value: number) => value.toLocaleString("en-US") + " lamports";
@@ -91,6 +94,8 @@ function layout(weights: string, eth?: EthPins) {
     </section>
     <div class="cp-pay">
       <p data-cost></p>
+      <p data-recovery-note hidden>Keep the original prompt for recovery. This browser does not save it.
+        It keeps the encrypted recovery key until it saves the answer or you delete the key.</p>
       <p data-availability></p>
       <p data-need></p>
       <div class="cp-line">
@@ -105,6 +110,12 @@ function layout(weights: string, eth?: EthPins) {
         <h2><label for="cp-history">Local orders</label></h2>
         <select id="cp-history" data-history></select>
       </div>
+      <details>
+        <summary>Recover from another device</summary>
+        <p>Use a recovery file created under this passkey. You’ll also need the original prompt.
+          You can restore one pending answer without connecting a payer.</p>
+        <label>Import encrypted recovery <input type="file" data-import-query autocomplete="off"></label>
+      </details>
       <div data-result></div>
     </section>`;
 }
@@ -213,6 +224,7 @@ export function mountBuyer(panel: HTMLElement, quantity: HTMLInputElement, weigh
     button("create").disabled = button("unlock").disabled = busy;
     button("lock").disabled = busy || !!preparing;
     choices.disabled = history.disabled = busy;
+    get<HTMLInputElement>("import-query").disabled = busy || !!preparing;
     get("temporary").hidden = choices.value !== "temporary";
     get("availability").hidden = buying;
     get("payer").hidden = !payer;
@@ -234,7 +246,8 @@ export function mountBuyer(panel: HTMLElement, quantity: HTMLInputElement, weigh
     button("history-jump").textContent = buying ? "View order ↓" : "Saved orders ↓";
     button("stop").hidden = !operation && !preparing;
     button("stop").disabled = !!(operation ?? preparing)?.signal.aborted;
-    button("stop").textContent = preparing ? "Stop preparation" : "Stop order";
+    button("stop").textContent = preparing ? "Stop preparation" : buying ? "Stop order" : "Stop recovery";
+    get("recovery-note").hidden = count !== 1;
     button("fund").textContent = count ? "Fund and run · " +
       (eth ? ethAmount(required) + " + gas" : "up to " + price(cap + fee)) : "Fund and run";
     show("length", bytes.toLocaleString("en-US") + " / 16,384 bytes");
@@ -423,18 +436,94 @@ export function mountBuyer(panel: HTMLElement, quantity: HTMLInputElement, weigh
       show("result", "No saved orders for this passkey in this browser.");
       return;
     }
-    displayOrder(get("result"), selected, account, signal, buying, task);
+    displayOrder(get("result"), selected, account, signal, buying, task, recover, forget, transfer);
+  }
+  const archive = get<HTMLInputElement>("import-query");
+  archive.onchange = () => {
+    const file = archive.files?.[0];
+    archive.value = "";
+    if (!account || !file || archive.disabled || signal.aborted) return;
+    const { storage } = account;
+    void task("Opening encrypted recovery…", "Could not import. Check the passkey, file, network and whether this order is already saved here.", async () => {
+      const order = await importPending(storage, file, eth ?? pins, signal);
+      if (!signal.aborted) record(order);
+    });
+  };
+  function transfer() {
+    const order = selected;
+    if (!order?.pending || !account || busy || preparing || signal.aborted) return;
+    const { storage } = account;
+    void task("Preparing encrypted recovery…", "Could not export the private query.", async () => {
+      const bundle = await exportPending(storage, order, signal);
+      signal.throwIfAborted();
+      downloadFile("bonsai-recovery.bin", bundle);
+    });
+  }
+  function forget() {
+    const order = selected;
+    if (!order?.pending || !account || busy || preparing || signal.aborted) return;
+    if (!window.confirm("Permanently delete this browser’s recovery key and saved reply for the order? Previously exported copies can still be used on another device. Payments and receipts will remain unchanged.")) return;
+    const { storage } = account;
+    void task("Deleting the private query…", "Could not delete the private query. Check whether another tab is using the buyer.", async () => {
+      const result = await forgetAnswer(storage, order, signal);
+      if (!signal.aborted) record(result);
+    });
+  }
+  function recover(reply?: File) {
+    const order = selected;
+    if (!order?.pending || !account || busy || preparing || signal.aborted) return;
+    if (!checked || loading) {
+      show("failure", "Load the pinned model or choose a local GGUF to recover your answer.");
+      button("load-model").focus();
+      return;
+    }
+    if (!prompt.value) {
+      show("failure", "Enter the original prompt to unlock the saved reply.");
+      prompt.focus();
+      return;
+    }
+    if (!order.pending.replyPin && !reply) {
+      show("failure", "This device saved the query only. Attach its signed reply to continue.");
+      get("result").querySelector<HTMLInputElement>("input[type=file]")?.focus();
+      return;
+    }
+    const { storage } = account;
+    const file = checked;
+    const text = prompt.value;
+    void task("Verifying the saved reply…", "Could not recover the answer. Check the original prompt, signed reply and model.", async () => {
+      operation = new AbortController();
+      const stop = AbortSignal.any([operation.signal, signal]);
+      forgetModel();
+      resetPrompt();
+      const wasm = await compileBuyer();
+      stop.throwIfAborted();
+      const reader = new BuyerRuntime(wasm, file);
+      const cancel = () => reader.dispose();
+      stop.addEventListener("abort", cancel, { once: true });
+      try {
+        const result = await recoverAnswer(storage, order, reader, text, stop, reply);
+        if (!signal.aborted) record(result);
+      } finally {
+        stop.removeEventListener("abort", cancel);
+        reader.dispose();
+      }
+    });
   }
   function select(order: BuyerOrder | undefined) {
     selected = order;
     if (order) history.value = order.orderId;
     renderResult();
   }
+  function orderOption(order: BuyerOrder) {
+    const quantity = order.tokens === 1 ? "1 token" : order.tokens + " tokens";
+    const origin = order.archived ? " · imported" : "";
+    return new Option(new Date(order.created).toLocaleString() + " · " + quantity + origin, order.orderId);
+  }
   function record(order: BuyerOrder) {
     const index = orders.findIndex(o => o.orderId === order.orderId);
     if (index === -1) {
       orders.unshift(order);
-      history.add(new Option(new Date(order.created).toLocaleString() + " · " + order.tokens + " paid", order.orderId), 0);
+      history.add(orderOption(order), 0);
     } else orders[index] = order;
     history.hidden = false;
     select(order);
@@ -449,8 +538,7 @@ export function mountBuyer(panel: HTMLElement, quantity: HTMLInputElement, weigh
         account = opened;
         announceBuyer(true);
         orders = saved;
-        for (const order of orders)
-          history.add(new Option(new Date(order.created).toLocaleString() + " · " + order.tokens + " paid", order.orderId));
+        for (const order of orders) history.add(orderOption(order));
         select(orders[0]);
         show("identity", "Buyer unlocked · Outputs and receipts stay encrypted in this browser between visits.");
       } catch (error) {

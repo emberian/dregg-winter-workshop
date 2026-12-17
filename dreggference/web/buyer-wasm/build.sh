@@ -4,12 +4,10 @@ set -eu
 cd "$(dirname "$0")"
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}"
 cargo build --locked --release --target wasm32-wasip1 -j2
-python3 - "$CARGO_TARGET_DIR/wasm32-wasip1/release/confidential-buyer.wasm" <<'PY'
-import hashlib, json, pathlib, sys
-data = pathlib.Path(sys.argv[1]).read_bytes()
-out = pathlib.Path("../public/confidential-buyer.wasm")
-out.write_bytes(data)
-manifest = {"sha256": hashlib.sha256(data).hexdigest()}
-out.with_suffix(".json").write_text(json.dumps(manifest) + "\n")
-print(f"{out}  {len(data)} bytes  {manifest['sha256']}")
-PY
+out=../public/confidential-buyer
+mkdir -p ../public
+cp "$CARGO_TARGET_DIR/wasm32-wasip1/release/confidential-buyer.wasm" "$out.wasm"
+digest=$(shasum -a 256 "$out.wasm")
+digest=${digest%% *}
+printf '{"sha256": "%s"}\n' "$digest" > "$out.json"
+printf '%s.wasm  %s bytes  %s\n' "$out" "$(wc -c < "$out.wasm")" "$digest"

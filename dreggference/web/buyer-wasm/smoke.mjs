@@ -12,7 +12,9 @@ assert.equal(createHash("sha256").update(bytes).digest("hex"), manifest.sha256);
 const wasm = await WebAssembly.compile(bytes);
 const imports = WebAssembly.Module.imports(wasm);
 assert.deepEqual(imports.filter(i => i.module !== "wasi_snapshot_preview1")
-  .map(i => i.module + "." + i.name).sort(), ["dpw.close", "dpw.open", "dpw.read", "dpw.write", "gpu.contract"]);
+  .map(i => i.module + "." + i.name).sort(), [
+    "dpw.close", "dpw.open", "dpw.read", "dpw.save_query", "dpw.save_reply", "dpw.write", "gpu.contract",
+  ]);
 assert(imports.some(i => i.name === "random_get"));
 const src = await transform(await load("src/buyer/runtime.wasi.ts"), { loader: "ts", format: "esm" });
 const { BuyerFiles, runBuyer } = await import("data:text/javascript;base64," + Buffer.from(src.code).toString("base64"));
