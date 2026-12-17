@@ -459,8 +459,8 @@ fn sixteen_path(circuit: Circuit) {
 /// `CHECKED_LANES_FORM` (`simd`, `ragged`, `elim` / `elim-ragged` for the reduced circuit,
 /// `lanes` / `lanes-ragged` for the lane form, `path` / `path-ragged` / `path-elim` /
 /// `path-elim-ragged` for the compiled path circuit),
-/// `CHECKED_LANES_REPS` (default 3; the best of them). One size per process gives that size's
-/// peak RSS.
+/// `CHECKED_LANES_REPS` (default 3; the best of them), `CHECKED_LANES_CHAIN` (link only that
+/// many chained state words). One size per process gives that size's peak RSS.
 #[test]
 #[ignore = "measurement"]
 fn lanes_cost() {
@@ -476,8 +476,19 @@ fn lanes_cost() {
         Ok("path-elim-ragged") => (Circuit::PathElim, Form::Ragged),
         _ => (Circuit::Trace, Form::Simd),
     };
-    let (tpl, path) = template(circuit);
-    lane_kit::lanes_cost(&tpl, &format!("{circuit:?}"), form, &sizes("CHECKED_LANES"), reps(), |n| lanes(&tpl, path.as_ref(), n), |_| None);
+    let (mut tpl, path) = template(circuit);
+    // `CHECKED_LANES_CHAIN=k`: link only the first `k` chained state words (a cost measurement of
+    // the link against its ports; such a proof binds less of the state).
+    let label = match std::env::var("CHECKED_LANES_CHAIN").ok().and_then(|k| k.parse::<usize>().ok()) {
+        Some(k) => {
+            tpl.chained.truncate(k);
+            tpl.state_in.truncate(k);
+            tpl.state_out.truncate(k);
+            format!("{circuit:?}/chain{k}")
+        }
+        None => format!("{circuit:?}"),
+    };
+    lane_kit::lanes_cost(&tpl, &label, form, &sizes("CHECKED_LANES"), reps(), |n| lanes(&tpl, path.as_ref(), n), |_| None);
 }
 
 /// SLBC term code of a shift (Lean `encodeSlabCircuitSlbc`).

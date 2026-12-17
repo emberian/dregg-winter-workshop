@@ -460,6 +460,8 @@ pub struct Cost {
     pub wiring: Duration,
     pub open: Duration,
     pub verify: Duration,
+    /// Of `verify`, the links' share.
+    pub verify_links: Duration,
     pub lanes_bytes: usize,
     pub links_bytes: usize,
     pub wiring_bytes: usize,
@@ -525,7 +527,9 @@ where
     let mut sv = SlabVerifier::new(layout.clone(), &opening.commitment, target, STATEMENT, &mut tv).map_err(|e| format!("verify {e:?}"))?;
     sv.run(co, &lanes, &mut tv).map_err(|e| format!("verify lanes {e:?}"))?;
     if let (Some((_, verifier_link)), Some(links)) = (link, &links) {
+        let l = Instant::now();
         sv.run(verifier_link, links, &mut tv).map_err(|e| format!("verify links {e:?}"))?;
+        cost.verify_links = l.elapsed();
     }
     if let (Some(w), Some(proof)) = (wiring, &wired) {
         sv.run(w, proof, &mut tv).map_err(|e| format!("verify wiring {e:?}"))?;
@@ -678,7 +682,9 @@ where
     let mut zv = ZkSlabVerifier::new(layout.clone(), &shapes, &opening, STATEMENT, &mut tv).map_err(|e| format!("verify {e:?}"))?;
     zv.run_hidden(co, &lanes, &mut tv).map_err(|e| format!("verify lanes {e:?}"))?;
     if let (Some((_, verifier_link)), Some(links)) = (link, &links) {
+        let l = Instant::now();
         zv.run_hidden(verifier_link, links, &mut tv).map_err(|e| format!("verify links {e:?}"))?;
+        cost.verify_links = l.elapsed();
     }
     if let (Some(w), Some(proof)) = (wiring, &wired) {
         zv.run_hidden(w, proof, &mut tv).map_err(|e| format!("verify wiring {e:?}"))?;
@@ -757,7 +763,7 @@ pub fn lanes_cost(
         let ms = |d: Duration| d.as_secs_f64() * 1e3;
         let peak = peak_rss_kib().map_or("n/a".into(), |k| format!("{:.1} MiB", k as f64 / 1024.0));
         eprintln!(
-            "LANES template={label} form={form:?} mode={mode:?} threads={threads} n={n} committed_bits=2^{} prove_ms={:.3} commit_ms={:.3} lanes_ms={:.3} links_ms={:.3} wiring_ms={:.3} open_ms={:.3} verify_ms={:.3} bytes={} (lanes {} links {} wiring {} opening {}) solve_ms={:.3} fill_ms={:.3} peak_rss={peak} reps_ms={all:.3?} us_per_lane={:.3}",
+            "LANES template={label} form={form:?} mode={mode:?} threads={threads} n={n} committed_bits=2^{} prove_ms={:.3} commit_ms={:.3} lanes_ms={:.3} links_ms={:.3} wiring_ms={:.3} open_ms={:.3} verify_ms={:.3} verify_links_ms={:.3} bytes={} (lanes {} links {} wiring {} opening {}) solve_ms={:.3} fill_ms={:.3} peak_rss={peak} reps_ms={all:.3?} us_per_lane={:.3}",
             layout.bit_vars(),
             ms(b.prove()),
             ms(b.commit),
@@ -766,6 +772,7 @@ pub fn lanes_cost(
             ms(b.wiring),
             ms(b.open),
             ms(b.verify),
+            ms(b.verify_links),
             b.bytes(),
             b.lanes_bytes,
             b.links_bytes,
