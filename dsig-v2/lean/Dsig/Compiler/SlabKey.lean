@@ -1,0 +1,514 @@
+import Dsig.Compiler.SlabCall
+import Dsig.Digest50
+
+/-!
+# `Dsig.Compiler.SlabKey` — which keys a node accepts for a statement
+
+A proof system that fixes one circuit for every instance proves the worst case every time. Here
+the circuit a proof is checked under (its *key*) may be the shortest one for the instance at
+hand, and this module says when a node may take a proof under such a key as a proof of the
+statement the protocol relies on.
+
+* A `Key` is a circuit as data: the rows, and for each call the coprocessor's name, parameter
+  bytes and ports. It is what `SlabCall.encode` writes and what a key's digest covers; what a
+  coprocessor name enforces is the node's (`Rels`). `Circuit.key` forgets the relations a
+  `SlabCall.Circuit` carries, and `key_sat` says nothing is lost when the node's relations are
+  the circuit's.
+* A `Statement` is a predicate on public words. `Key.proves R k` is the statement a proof under
+  `k` establishes: some witness satisfies `k` with those public words. `Refines S' S` is "a proof
+  of `S'` may be taken as a proof of `S`"; `Equivalent` is refinement both ways, so nothing `S`
+  proves is lost either.
+
+## The two ways a key comes to stand for a statement
+
+**Recomputed** (`Canon`). The key is a function of public code: `key : Code → Option Key`, with
+one theorem `sound` for every code. `Code` holds whatever the key may depend on, the shape of the
+instance included (a block's call plan and the shapes of its storage paths, not only a
+contract's bytes). The conditions a node needs before it runs such a function on data it did not
+choose are properties of the function, not of a run:
+
+* *total*: `key` is a Lean function, so it returns on every code, and returns `none` where it
+  has no key to give;
+* *canonical*: its one argument is the code; it takes no advice, no budget of time and no
+  search state, so two nodes compute the same key;
+* *bounded*: `Canon.Bounded limit` — every key it returns weighs at most `limit`
+  (`Key.weight`: words, rows and their terms, call instances; this is what hashing the key, and
+  a receiver evaluating its wiring, cost). `Canon.capped limit` makes any `Canon` bounded by
+  returning `none` past the limit.
+
+**Certified** (`Sim`, `simCheck`). A key from anywhere, a search included, with a certificate
+that it refines the recomputed key. The certificate here is a simulation: for each word of the
+recomputed key `K` the word of the offered key `K'` that holds it, and for each row and call
+instance of `K` the place in `K'` where its image is. `simCheck_sound`: a checked certificate
+turns every satisfying witness of `K'` into one of `K` for the same public words. The check is
+one pass over `K`. It certifies merging words that are equal by construction (two computations
+of one value from the same words), dropping words nothing reads, reordering, and adding rows.
+
+## What a node records, and what a receipt says
+
+`Stands R Hk S id`: every key whose digest is `id` refines `S`, or the key digest `Hk` has a
+collision. A registry is a list of `Entry` (a code and a key digest), and `Registry.Sound` is
+`Stands` of every entry at its code's specification.
+
+`Evidence` is why a node adds an entry: it recomputed the key, or it checked a certificate
+against the recomputed key. `admits_stands`: either makes the entry `Stand`. `Recomputed C Hk c
+id` is the proposition recomputation decides (`admits_recomputed_iff`): `id` is the digest of
+`C.key c`. A proof that the recomputation was done, checked by any verifier, has `Recomputed` as
+the conclusion of its soundness statement, and `recomputed_stands` is then all a registry needs:
+no definition here changes.
+
+A `Claim` is what a receipt says: a code, a key digest and public words. It has no field for
+how the key came to stand for the code. `accepts_means`: if the registry is sound and holds the
+claim's pair, and the proof system has established that some key with the claim's digest proves
+the claim's public words, then the code's specification holds of those words (or `Hk` collides).
+Adding an entry changes no other entry and no key's digest (`admit_keeps`): a key's identity is
+its own digest, never a digest of the registry.
+
+## Changing the code over time
+
+A *floor* for a code is a statement `F` that every key standing for it must refine, whatever
+version of the code is current. `Stands.weaken`: a key that stands for a specification refining
+`F` stands for `F`. So a new version is admitted by exactly the evidence above, against a `Canon`
+whose specification for the new code refines the floor (`upgrade_stands`), and the entries of
+the old version stay as they are. `PanZk.Bushel.Meta` is the class object that holds a bushel's
+floor digest and gates the change by authority; this module is what its certificate check is of
+when the code is a slab circuit.
+
+## What stays outside
+
+`Hk` (the digest of a key) and `R` (what each coprocessor name enforces) are parameters. That a
+verified proof gives a satisfying witness of *some* key with the receipt's digest is the proof
+system's statement, taken as the hypothesis `proved` of `accepts_means`.
+-/
+
+namespace Dsig.Compiler.SlabKey
+
+open Dsig Dsig.Compiler.SlabCircuit Dsig.Compiler.SlabCall
+
+set_option autoImplicit false
+
+abbrev Word := BitVec 64
+
+/-- What each coprocessor name enforces on the input and output words of one instance. Who
+supplies it: the node, as the soundness statements of the provers it runs under those names. -/
+abbrev Rels := String → List UInt8 → List Word → List Word → Prop
+
+/-! ## Keys -/
+
+/-- A call block as the encoding carries it. -/
+structure CallForm where
+  tag : String
+  params : List UInt8
+  ins : Nat
+  outs : Nat
+  families : List Family
+  deriving DecidableEq, Repr, Inhabited
+
+/-- A circuit as data. -/
+structure Key where
+  base : SlabCircuit
+  calls : List CallForm := []
+  deriving DecidableEq, Repr, Inhabited
+
+def CallForm.Sat (R : Rels) (b : CallForm) (w : Nat → Word) : Prop :=
+  ∀ f ∈ b.families, ∀ r, r < f.count → R b.tag b.params ((f.inWords r).map w) ((f.outWords r).map w)
+
+def Key.Sat (R : Rels) (k : Key) (pubIo : List Word) (w : Nat → Word) : Prop :=
+  k.base.Sat pubIo w ∧ ∀ b ∈ k.calls, b.Sat R w
+
+def CallBlock.form (b : CallBlock) : CallForm :=
+  ⟨b.co.tag, b.co.params, b.co.ins, b.co.outs, b.families⟩
+
+/-- The key of a circuit: its rows and the names of what it calls. -/
+def Circuit.key (c : Circuit) : Key := ⟨c.base, c.calls.map CallBlock.form⟩
+
+/-- The node's relations are the ones the circuit was written against. -/
+def Agrees (R : Rels) (c : Circuit) : Prop :=
+  ∀ b ∈ c.calls, ∀ i o, R b.co.tag b.co.params i o ↔ b.co.Rel i o
+
+theorem key_sat (R : Rels) (c : Circuit) (hR : Agrees R c) (pubIo : List Word) (w : Nat → Word) :
+    (Circuit.key c).Sat R pubIo w ↔ c.Sat pubIo w := by
+  unfold Key.Sat Circuit.Sat Circuit.key
+  refine and_congr Iff.rfl ⟨fun h b hb f hf r hr => ?_, fun h b' hb' f hf r hr => ?_⟩
+  · exact (hR b hb _ _).1 (h _ (List.mem_map_of_mem hb) f hf r hr)
+  · obtain ⟨b, hb, rfl⟩ := List.mem_map.1 hb'
+    exact (hR b hb _ _).2 (h b hb f hf r hr)
+
+/-- What a key costs to hash and to evaluate: its words, its rows with their terms, and its call
+instances. -/
+def Key.weight (k : Key) : Nat :=
+  k.base.numWords +
+    (k.base.allAndRows.map fun r => 1 + r.a.terms.length + r.b.terms.length + r.c.terms.length).sum +
+    (k.base.mulRows.map fun r =>
+      1 + r.lhs.terms.length + r.rhs.terms.length + r.lo.terms.length + r.hi.terms.length).sum +
+    k.base.allShoutReads.length +
+    (k.calls.map fun b => (b.families.map fun f => f.count * (b.ins + b.outs)).sum).sum
+
+/-! ## Statements -/
+
+/-- What public words are claimed to satisfy. -/
+abbrev Statement := List Word → Prop
+
+/-- The statement a proof under `k` establishes. -/
+def Key.proves (R : Rels) (k : Key) : Statement := fun pubIo => ∃ w, k.Sat R pubIo w
+
+/-- A proof of `S'` may be taken as a proof of `S`. -/
+def Refines (S' S : Statement) : Prop := ∀ pubIo, S' pubIo → S pubIo
+
+/-- Refinement both ways: the two statements hold of the same public words. -/
+def Equivalent (S' S : Statement) : Prop := ∀ pubIo, S' pubIo ↔ S pubIo
+
+theorem Refines.rfl (S : Statement) : Refines S S := fun _ h => h
+
+theorem Refines.trans {S₁ S₂ S₃ : Statement} (h₁ : Refines S₁ S₂) (h₂ : Refines S₂ S₃) :
+    Refines S₁ S₃ := fun p h => h₂ p (h₁ p h)
+
+theorem equivalent_iff (S' S : Statement) : Equivalent S' S ↔ Refines S' S ∧ Refines S S' :=
+  ⟨fun h => ⟨fun p => (h p).1, fun p => (h p).2⟩, fun h p => ⟨h.1 p, h.2 p⟩⟩
+
+/-- A circuit's front-end theorem is a refinement by its key. -/
+theorem refines_of_circuit (R : Rels) (c : Circuit) (hR : Agrees R c) (S : Statement)
+    (h : ∀ pubIo w, c.Sat pubIo w → S pubIo) : Refines ((Circuit.key c).proves R) S :=
+  fun p ⟨w, hw⟩ => h p w ((key_sat R c hR p w).1 hw)
+
+/-! ## Recomputed keys -/
+
+/-- A rewriting every node recomputes: for each code the statement the protocol relies on, the
+key that proves it, and the theorem that it does. Who discharges `sound`: the front end that
+defines `key`, once, for every code. -/
+structure Canon (R : Rels) (Code : Type) where
+  spec : Code → Statement
+  key : Code → Option Key
+  sound : ∀ c k, key c = some k → Refines (k.proves R) (spec c)
+
+/-- Every key the rewriting returns weighs at most `limit`. -/
+def Canon.Bounded {R : Rels} {Code : Type} (C : Canon R Code) (limit : Nat) : Prop :=
+  ∀ c k, C.key c = some k → k.weight ≤ limit
+
+/-- The rewriting that gives no key past `limit`. -/
+def Canon.capped {R : Rels} {Code : Type} (C : Canon R Code) (limit : Nat) : Canon R Code where
+  spec := C.spec
+  key := fun c => (C.key c).filter fun k => decide (k.weight ≤ limit)
+  sound := by
+    intro c k h
+    obtain ⟨hk, _⟩ := Option.filter_eq_some_iff.1 h
+    exact C.sound c k hk
+
+theorem Canon.capped_bounded {R : Rels} {Code : Type} (C : Canon R Code) (limit : Nat) :
+    (C.capped limit).Bounded limit := by
+  intro c k h
+  obtain ⟨_, hw⟩ := Option.filter_eq_some_iff.1 h
+  exact of_decide_eq_true hw
+
+/-! ## Certified keys: a simulation -/
+
+/-- One call instance: name, parameter bytes, input words, output words. -/
+abbrev Inst := String × List UInt8 × List Nat × List Nat
+
+/-- The call instances of a key, in order. -/
+def Key.instances (k : Key) : List Inst :=
+  k.calls.flatMap fun b => b.families.flatMap fun f =>
+    (List.range f.count).map fun r => (b.tag, b.params, f.inWords r, f.outWords r)
+
+theorem calls_sat_iff (R : Rels) (k : Key) (w : Nat → Word) :
+    (∀ b ∈ k.calls, b.Sat R w) ↔ ∀ t ∈ k.instances, R t.1 t.2.1 (t.2.2.1.map w) (t.2.2.2.map w) := by
+  unfold Key.instances CallForm.Sat
+  constructor
+  · intro h t ht
+    obtain ⟨b, hb, ht⟩ := List.mem_flatMap.1 ht
+    obtain ⟨f, hf, ht⟩ := List.mem_flatMap.1 ht
+    obtain ⟨r, hr, rfl⟩ := List.mem_map.1 ht
+    exact h b hb f hf r (List.mem_range.1 hr)
+  · intro h b hb f hf r hr
+    exact h (b.tag, b.params, f.inWords r, f.outWords r)
+      (List.mem_flatMap.2 ⟨b, hb, List.mem_flatMap.2 ⟨f, hf,
+        List.mem_map.2 ⟨r, List.mem_range.2 hr, rfl⟩⟩⟩)
+
+/-- A simulation certificate from a key `K'` to a key `K`. -/
+structure Sim where
+  /-- For each word of `K`, the word of `K'` that holds it. -/
+  word : Array Nat
+  /-- For each AND row of `K`, the index in `K'` of that row on `K'`'s words. -/
+  row : Array Nat
+  /-- The same for multiplication rows. -/
+  mul : Array Nat
+  /-- For each call instance of `K` in order: block, family and instance of `K'`. -/
+  call : Array (Nat × Nat × Nat)
+
+/-- The instance of `K'` at a certificate's `(block, family, instance)`. -/
+def instAt (k : Key) (t : Nat × Nat × Nat) : Option Inst :=
+  match k.calls[t.1]? with
+  | none => none
+  | some b =>
+    match b.families[t.2.1]? with
+    | none => none
+    | some f => if t.2.2 < f.count then some (b.tag, b.params, f.inWords t.2.2, f.outWords t.2.2) else none
+
+theorem instAt_mem {k : Key} {t : Nat × Nat × Nat} {i : Inst} (h : instAt k t = some i) :
+    i ∈ k.instances := by
+  unfold instAt at h
+  split at h
+  · cases h
+  · next b hb =>
+    split at h
+    · cases h
+    · next f hf =>
+      split at h
+      · next hr =>
+        cases h
+        exact List.mem_flatMap.2 ⟨b, List.mem_of_getElem? hb, List.mem_flatMap.2 ⟨f,
+          List.mem_of_getElem? hf, List.mem_map.2 ⟨_, List.mem_range.2 hr, rfl⟩⟩⟩
+      · cases h
+
+def renInst (σ : Nat → Nat) (t : Inst) : Inst := (t.1, t.2.1, t.2.2.1.map σ, t.2.2.2.map σ)
+
+/-- Each `x` paired with its place `y`, checked by `p`. -/
+def placed {α β : Type} (p : α → β → Bool) (xs : List α) (ys : Array β) : Bool :=
+  ys.size == xs.length && (xs.zip ys.toList).all fun t => p t.1 t.2
+
+theorem all_zip {α β : Type} (p : α → β → Bool) : ∀ (xs : List α) (ys : List β),
+    ys.length = xs.length → (xs.zip ys).all (fun t => p t.1 t.2) = true → ∀ x ∈ xs, ∃ y, p x y = true
+  | [], _, _, _ => fun _ hx => by cases hx
+  | _ :: _, [], hl, _ => by simp at hl
+  | x :: xs, y :: ys, hl, h => by
+    simp only [List.zip_cons_cons, List.all_cons, Bool.and_eq_true] at h
+    intro a ha
+    rcases List.mem_cons.1 ha with rfl | ha
+    · exact ⟨y, h.1⟩
+    · exact all_zip p xs ys (by simpa using hl) h.2 a ha
+
+theorem placed_spec {α β : Type} {p : α → β → Bool} {xs : List α} {ys : Array β}
+    (h : placed p xs ys = true) : ∀ x ∈ xs, ∃ y, p x y = true := by
+  unfold placed at h
+  obtain ⟨hl, ha⟩ := Bool.and_eq_true_iff.1 h
+  exact all_zip p xs ys.toList (by simpa using hl) ha
+
+/-- The check of a simulation certificate `s` from `K'` to `K`: `K` is rows and calls only; its
+public words are `K'`'s under the word map; each of its rows and call instances, on `K'`'s
+words, is where the certificate says it is. -/
+def simCheck (K' K : Key) (s : Sim) : Bool :=
+  let σ : Nat → Nat := fun i => s.word.getD i 0
+  let rows' := K'.base.andRows.toArray
+  let muls' := K'.base.mulRows.toArray
+  K.base.shoutTables.isEmpty && K.base.shoutReads.isEmpty && K.base.blocks.isEmpty &&
+    K'.base.pubIoWords == K.base.pubIoWords.map σ &&
+    placed (fun r i => rows'[i]? == some (renRow σ r)) K.base.andRows s.row &&
+    placed (fun r i => muls'[i]? == some (renMul σ r)) K.base.mulRows s.mul &&
+    placed (fun t i => instAt K' i == some (renInst σ t)) K.instances s.call
+
+theorem pub_ren (pub' pub : List Nat) (σ : Nat → Nat) (h : pub' = pub.map σ) (p : List Word)
+    (w : Nat → Word)
+    (hp : ∀ (k : Nat) (hk : k < p.length) (hkw : k < pub'.length), w (pub'[k]'hkw) = p[k]'hk) :
+    ∀ (k : Nat) (hk : k < p.length) (hkw : k < pub.length), w (σ (pub[k]'hkw)) = p[k]'hk := by
+  subst h
+  intro k hk hkw
+  have := hp k hk (by simpa using hkw)
+  simpa using this
+
+/-- **A checked simulation is a refinement.** Every satisfying witness `w` of `K'` gives the
+satisfying witness `fun i => w (σ i)` of `K` for the same public words, whatever the node's
+coprocessor relations are. -/
+theorem simCheck_sound (R : Rels) (K' K : Key) (s : Sim) (h : simCheck K' K s = true) :
+    Refines (K'.proves R) (K.proves R) := by
+  unfold simCheck at h
+  simp only [Bool.and_eq_true, List.isEmpty_iff, beq_iff_eq] at h
+  obtain ⟨⟨⟨⟨⟨⟨htab, hrd⟩, hblk⟩, hpub⟩, hrow⟩, hmul⟩, hcall⟩ := h
+  intro p ⟨w, ⟨hlen, hpubw, hand, hmulw, _⟩, hcalls⟩
+  refine ⟨fun i => w (s.word.getD i 0), ⟨?_, ?_, ?_, ?_, ?_⟩, ?_⟩
+  · rw [hlen, hpub, List.length_map]
+  · exact pub_ren _ _ _ hpub p w hpubw
+  · intro r hr
+    have hr' : r ∈ K.base.andRows := by simpa [SlabCircuit.allAndRows, hblk] using hr
+    obtain ⟨i, hi⟩ := placed_spec hrow r hr'
+    have hmem : renRow (fun i => s.word.getD i 0) r ∈ K'.base.andRows :=
+      List.mem_of_getElem? (by simpa using hi)
+    exact (renRow_sat _ r w).1 (hand _ (List.mem_append_right _ hmem))
+  · intro r hr
+    obtain ⟨i, hi⟩ := placed_spec hmul r hr
+    have hmem : renMul (fun i => s.word.getD i 0) r ∈ K'.base.mulRows :=
+      List.mem_of_getElem? (by simpa using hi)
+    exact (renMul_sat _ r w).1 (hmulw _ hmem)
+  · intro rd hrd'
+    have : rd ∈ K.base.shoutReads := by simpa [SlabCircuit.allShoutReads, hblk] using hrd'
+    rw [hrd] at this
+    cases this
+  · refine (calls_sat_iff R K _).2 fun t ht => ?_
+    obtain ⟨i, hi⟩ := placed_spec hcall t ht
+    have := (calls_sat_iff R K' w).1 hcalls _ (instAt_mem (by simpa using hi))
+    simpa [renInst, List.map_map, Function.comp_def] using this
+
+/-! ## What a node records -/
+
+/-- Every key with digest `id` refines `S`, or the key digest collides. -/
+def Stands (R : Rels) (Hk : Key → Digest50) (S : Statement) (id : Digest50) : Prop :=
+  Nonempty (Digest50.Collision Hk) ∨ ∀ k, Hk k = id → Refines (k.proves R) S
+
+theorem stands_of_key {R : Rels} {Hk : Key → Digest50} {S : Statement} {k : Key}
+    (h : Refines (k.proves R) S) : Stands R Hk S (Hk k) := by
+  by_cases hc : Nonempty (Digest50.Collision Hk)
+  · exact .inl hc
+  · refine .inr fun k' hk' => ?_
+    by_cases he : k' = k
+    · exact he ▸ h
+    · exact absurd ⟨⟨k', k, he, hk'⟩⟩ hc
+
+/-- A key that stands for a statement stands for every statement it refines. -/
+theorem Stands.weaken {R : Rels} {Hk : Key → Digest50} {S F : Statement} {id : Digest50}
+    (h : Stands R Hk S id) (hF : Refines S F) : Stands R Hk F id :=
+  h.imp (fun hc => hc) fun h k hk => (h k hk).trans hF
+
+/-- `id` is the digest of the key the rewriting gives `c`. Recomputation decides this; a proof of
+the recomputation has it as the conclusion of its soundness statement. -/
+def Recomputed {R : Rels} {Code : Type} (C : Canon R Code) (Hk : Key → Digest50) (c : Code)
+    (id : Digest50) : Prop :=
+  ∃ k, C.key c = some k ∧ Hk k = id
+
+theorem recomputed_stands {R : Rels} {Code : Type} {C : Canon R Code} {Hk : Key → Digest50}
+    {c : Code} {id : Digest50} (h : Recomputed C Hk c id) : Stands R Hk (C.spec c) id := by
+  obtain ⟨k, hk, rfl⟩ := h
+  exact stands_of_key (C.sound c k hk)
+
+/-- Why a node adds an entry. -/
+inductive Evidence where
+  /-- The node ran the rewriting on the code and hashed the key. -/
+  | recomputed
+  /-- The node was given a key and a simulation to the key it recomputed. -/
+  | certified (key : Key) (sim : Sim)
+
+/-- The node's check of an entry `(c, id)` on its evidence. -/
+def admits {R : Rels} {Code : Type} (C : Canon R Code) (Hk : Key → Digest50) (c : Code)
+    (id : Digest50) : Evidence → Bool
+  | .recomputed =>
+    match C.key c with
+    | some k => Hk k == id
+    | none => false
+  | .certified k' s =>
+    match C.key c with
+    | some k => Hk k' == id && simCheck k' k s
+    | none => false
+
+theorem admits_recomputed_iff {R : Rels} {Code : Type} (C : Canon R Code) (Hk : Key → Digest50)
+    (c : Code) (id : Digest50) : admits C Hk c id .recomputed = true ↔ Recomputed C Hk c id := by
+  unfold admits Recomputed
+  cases C.key c <;> simp
+
+/-- **Either evidence makes the entry stand.** -/
+theorem admits_stands {R : Rels} {Code : Type} {C : Canon R Code} {Hk : Key → Digest50} {c : Code}
+    {id : Digest50} {ev : Evidence} (h : admits C Hk c id ev = true) : Stands R Hk (C.spec c) id := by
+  cases ev with
+  | recomputed => exact recomputed_stands ((admits_recomputed_iff C Hk c id).1 h)
+  | certified k' s =>
+    simp only [admits] at h
+    cases hk : C.key c with
+    | none => simp [hk] at h
+    | some k =>
+      simp only [hk, Bool.and_eq_true, beq_iff_eq] at h
+      exact h.1 ▸ stands_of_key ((simCheck_sound R k' k s h.2).trans (C.sound c k hk))
+
+/-- A code and the digest of a key accepted for it. -/
+structure Entry (Code : Type) where
+  code : Code
+  id : Digest50
+
+abbrev Registry (Code : Type) := List (Entry Code)
+
+def Registry.Sound {R : Rels} {Code : Type} (C : Canon R Code) (Hk : Key → Digest50)
+    (reg : Registry Code) : Prop :=
+  ∀ e ∈ reg, Stands R Hk (C.spec e.code) e.id
+
+/-- Add `(c, id)` when its evidence checks. -/
+def Registry.admit {R : Rels} {Code : Type} (C : Canon R Code) (Hk : Key → Digest50)
+    (reg : Registry Code) (c : Code) (id : Digest50) (ev : Evidence) : Option (Registry Code) :=
+  if admits C Hk c id ev then some (⟨c, id⟩ :: reg) else none
+
+theorem admit_sound {R : Rels} {Code : Type} {C : Canon R Code} {Hk : Key → Digest50}
+    {reg reg' : Registry Code} {c : Code} {id : Digest50} {ev : Evidence}
+    (hreg : Registry.Sound C Hk reg) (h : Registry.admit C Hk reg c id ev = some reg') :
+    Registry.Sound C Hk reg' := by
+  unfold Registry.admit at h
+  split at h
+  · next ha =>
+    cases h
+    intro e he
+    rcases List.mem_cons.1 he with rfl | he
+    · exact admits_stands ha
+    · exact hreg e he
+  · cases h
+
+/-- Admission adds one entry and changes none. -/
+theorem admit_keeps {R : Rels} {Code : Type} {C : Canon R Code} {Hk : Key → Digest50}
+    {reg reg' : Registry Code} {c : Code} {id : Digest50} {ev : Evidence}
+    (h : Registry.admit C Hk reg c id ev = some reg') : reg' = ⟨c, id⟩ :: reg := by
+  unfold Registry.admit at h
+  split at h
+  · cases h; rfl
+  · cases h
+
+/-- What a receipt says: the code, the digest of the key its proof is under, the public words. -/
+structure Claim (Code : Type) where
+  code : Code
+  key : Digest50
+  pubIo : List Word
+
+/-- The registry holds the claim's code with the claim's key. -/
+def Registry.accepts {Code : Type} [DecidableEq Code] (reg : Registry Code) (cl : Claim Code) : Bool :=
+  reg.any fun e => decide (e.code = cl.code) && e.id == cl.key
+
+/-- **An accepted claim means the code's specification.** Who discharges the hypotheses:
+`hreg` is the invariant `admit_sound` keeps from the empty registry; `hacc` is the node's
+lookup; `proved` is the proof system's soundness for the receipt's proof (a verified proof under
+the key digest `cl.key` gives a satisfying witness of a key with that digest). -/
+theorem accepts_means {R : Rels} {Code : Type} [DecidableEq Code] {C : Canon R Code}
+    {Hk : Key → Digest50} {reg : Registry Code} {cl : Claim Code}
+    (hreg : Registry.Sound C Hk reg) (hacc : reg.accepts cl = true)
+    (proved : ∃ k, Hk k = cl.key ∧ k.proves R cl.pubIo) :
+    Nonempty (Digest50.Collision Hk) ∨ C.spec cl.code cl.pubIo := by
+  unfold Registry.accepts at hacc
+  obtain ⟨e, he, hm⟩ := List.any_eq_true.1 hacc
+  obtain ⟨hc, hid⟩ := Bool.and_eq_true_iff.1 hm
+  have hc : e.code = cl.code := of_decide_eq_true hc
+  have hid : e.id = cl.key := by simpa using hid
+  obtain ⟨k, hk, hp⟩ := proved
+  rcases hreg e he with hcol | hst
+  · exact .inl hcol
+  · exact .inr (hc ▸ hst k (hk.trans hid.symm) cl.pubIo hp)
+
+/-! ## A floor -/
+
+/-- **A new version of the code is admitted by the same evidence.** `F` is the floor: a
+statement every key standing for the code must refine. If the rewriting `C'` of the new version
+keeps its specification within the floor (`hF`, a theorem about `C'`, proved once), an entry its
+evidence admits stands for the floor. -/
+theorem upgrade_stands {R : Rels} {Code : Type} {C' : Canon R Code} {Hk : Key → Digest50}
+    {F : Statement} {c : Code} {id : Digest50} {ev : Evidence}
+    (hF : Refines (C'.spec c) F) (h : admits C' Hk c id ev = true) : Stands R Hk F id :=
+  (admits_stands h).weaken hF
+
+
+/-! ## A small case
+
+`twice` computes `w0 & w1` into two words and checks them equal; `once` computes it into one. The
+certificate sends both of `twice`'s product words to `once`'s. A map that sends them elsewhere
+fails the check. -/
+
+namespace Small
+
+def andRow (a b c : Nat) : SlabAndRow := ⟨SlabLin.word a, SlabLin.word b, SlabLin.word c⟩
+
+def twice : Key :=
+  ⟨{ numWords := 4, pubIoWords := [0, 1],
+     andRows := [andRow 0 1 2, andRow 0 1 3, SlabAndRow.eqLin (SlabLin.word 2) (SlabLin.word 3)] }, []⟩
+
+def once : Key :=
+  ⟨{ numWords := 3, pubIoWords := [0, 1],
+     andRows := [andRow 0 1 2, SlabAndRow.eqLin (SlabLin.word 2) (SlabLin.word 2)] }, []⟩
+
+def merge : Sim := ⟨#[0, 1, 2, 2], #[0, 0, 1], #[], #[]⟩
+
+example : simCheck once twice merge = true := by decide
+example : simCheck once twice ⟨#[0, 1, 2, 0], #[0, 0, 1], #[], #[]⟩ = false := by decide
+example : once.weight < twice.weight := by decide
+
+end Small
+
+end Dsig.Compiler.SlabKey
