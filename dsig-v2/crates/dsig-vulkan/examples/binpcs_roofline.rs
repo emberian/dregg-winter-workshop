@@ -61,7 +61,7 @@ fn main() {
         let passes = 1.0 + ((d0.saturating_sub(10)).min(m) as f64 / 3.0).ceil();
         line("commit: LCH transform", ms, passes * 2.0 * 8.0 * n_code as f64, m as f64 * (n_code / 2) as f64);
         let code: Vec<GF2_64> = (0..n_code).map(|_| GF2_64(rng.next_u64())).collect();
-        let ms = least(&dev, reps, || drop(dev.bin_merkle_tree_gf64(0, &code, 1 << k0).unwrap()));
+        let ms = least(&dev, reps, || drop(dev.bin_merkle_tree_gf64(0, &code, 1 << k0, dsig_binfield::merkle::DigestWidth::W32).unwrap()));
         let leaves = n_code >> k0;
         line("commit: stage-0 tree (TurboSHAKE256)", ms, 8.0 * n_code as f64 + 2.0 * 48.0 * leaves as f64, 0.0);
         let perms = leaves as f64 * ((8.0 * (1u64 << k0) as f64 + 9.0) / 136.0).ceil() + leaves as f64;
