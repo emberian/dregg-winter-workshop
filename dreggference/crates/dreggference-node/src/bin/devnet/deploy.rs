@@ -6,7 +6,7 @@
 //!     --authority KEYPAIR --relayer KEYPAIR --operator KEYPAIR
 //!     --core-so FILE --verifier-so FILE --court-so FILE [--fill-so FILE]
 //!     [--description NETWORK.json] [--public-rpc URL] --offer-url URL --session-url URL [--model-id N]
-//!     [--enrol-arg ARG]...
+//!     [--model-arg ARG]... [--enrol-arg ARG]...
 //! ```
 //!
 //! The cluster is Solana Devnet or a validator on a loopback address (the same rule as every other
@@ -20,7 +20,9 @@
 //! 2. `init-devnet` into `NEW_DIR/relay` (the relay's state directory): protocol config, test
 //!    mints, the swap pool, the Pool5 pool and the four verifier keys built into this binary.
 //! 3. The operator's `$DREGG` bond and rent: 0.2 SOL and `min_operator_bond` atoms from the relay.
-//! 4. `dreggference-node enrol` of `--operator` (bond, ML-DSA identity, endpoint), its output in
+//! 4. `dreggference-node register-model` of model `--model-id` under `--authority` with the
+//!    `--model-arg`s, when given (the record is the protocol authority's), then
+//!    `dreggference-node enrol` of `--operator` (bond, ML-DSA identity, endpoint), its output in
 //!    `NEW_DIR/logs/enrol.log` and the offer it prints in `NEW_DIR/operator/offer.json`.
 //! 5. `NEW_DIR/network.json`: `--description` with its `deployment` and `solana` sections
 //!    rewritten from what was deployed. It and the relay's config.json record `--public-rpc`
@@ -157,11 +159,11 @@ pub(super) fn deploy(args: &[String]) -> Result<(), String> {
     let offer_url = required(args, "--offer-url")?;
     let session_url = required(args, "--session-url")?;
     let model_id = flag_val(args, "--model-id").unwrap_or_else(|| "1".into());
-    let enrol_extra: Vec<String> = args
-        .windows(2)
-        .filter(|w| w[0] == "--enrol-arg")
-        .map(|w| w[1].clone())
-        .collect();
+    let repeated = |flag: &str| -> Vec<String> {
+        args.windows(2).filter(|w| w[0] == flag).map(|w| w[1].clone()).collect()
+    };
+    let enrol_extra = repeated("--enrol-arg");
+    let model_args = repeated("--model-arg");
     let mut description: Value = serde_json::from_slice(
         &fs::read(&description_path).map_err(|e| format!("{}: {e}", description_path.display()))?,
     )
@@ -249,6 +251,18 @@ pub(super) fn deploy(args: &[String]) -> Result<(), String> {
     pool_deployment::check_configured_keys(&mut cfg_for_keys, &pool, &rpc_url)?;
 
     // 3-4. Operator.
+    // The model record is the protocol authority's to write; enrol then finds it present.
+    if !model_args.is_empty() {
+        let mut register: Vec<String> = [
+            "--rpc-url", &rpc_url, "--program-id", &core.id.to_string(), "register-model",
+            "--keypair", &authority_path.display().to_string(), "--model-id", &model_id,
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        register.extend(model_args);
+        run_logged(&node, &register, &run.join("logs").join("register-model.log"))?;
+    }
     fund_operator(&mut rpc, &relayer, &cfg, &core.id, &operator.pubkey())?;
     let enrol_log = run.join("logs").join("enrol.log");
     let mut enrol_args: Vec<String> = [
