@@ -27,8 +27,9 @@ namespace Solana.BankComplete
 
 open Dsig.Compiler.SlabCircuit Dsig.Compiler.SlabGadgets Dsig.Compiler.SlabDsl
 open PanZk.Solana.BankStep
-open PanZk.Solana.LatticeSlab (accAt sumAcc termWords termFixed termBlock termInsts imageBase
-  imageOf imageOf_length)
+open PanZk.Solana.LatticeSlab (sumAcc termWords termFixed termBlock termInsts termRootInsts imageBase
+  imageOf imageOf_length constWords constCount constRows)
+open PanZk.Solana.LatticePack (accWord laneOf coordOf PInstSat)
 open PanZk.Solana.Blake3Arx (InstSat)
 open PanZk.Solana.ShaComplete (ofU u_ofU)
 open PanZk.Solana.TermComplete (TreeFill leWord)
@@ -74,21 +75,21 @@ theorem shapeOne_wf (g : G) (ok : g.Ok) : (shapeOne g).WF := by
 /-! ## The values of one change -/
 
 /-- One side's term, or nothing. -/
-def sideVal (fill : Nat → Nat → Bytes → Nat → BitVec 64) (b : Nat) (o : Option Bytes) (add : Bool)
-    (av : Fin 1024 → BitVec 64) (k : Nat) : BitVec 64 :=
+def sideVal (fill : Nat → Nat → Nat → Bytes → Nat → BitVec 64) (b : Nat) (o : Option Bytes) (add : Bool)
+    (av : Nat → BitVec 64) (k : Nat) : BitVec 64 :=
   match o with
-  | some x => termVal fill b x add av k
+  | some x => termVal fill cbase b x add av k
   | none => 0
 
-def sideOut (fill : Nat → Nat → Bytes → Nat → BitVec 64) (b : Nat) (o : Option Bytes) (add : Bool)
-    (av : Fin 1024 → BitVec 64) : Fin 1024 → BitVec 64 :=
+def sideOut (fill : Nat → Nat → Nat → Bytes → Nat → BitVec 64) (b : Nat) (o : Option Bytes) (add : Bool)
+    (av : Nat → BitVec 64) : Nat → BitVec 64 :=
   match o with
-  | some x => termOut fill b x add av
+  | some x => termAfter fill cbase b x add av
   | none => av
 
 /-- The accumulator values after one change. -/
-def changeOut (fill : Nat → Nat → Bytes → Nat → BitVec 64) (g : G) (b : Nat)
-    (av : Fin 1024 → BitVec 64) : Fin 1024 → BitVec 64 :=
+def changeOut (fill : Nat → Nat → Nat → Bytes → Nat → BitVec 64) (g : G) (b : Nat)
+    (av : Nat → BitVec 64) : Nat → BitVec 64 :=
   sideOut fill (b + sideWords (g.old.map List.length)) g.new true (sideOut fill b g.old false av)
 
 def liveOpt (o : Option Bytes) (j : Nat) : BitVec 64 :=
@@ -103,8 +104,8 @@ def diffOpt (g : G) : BitVec 64 :=
 
 /-- **The words of one change**, from `b`: its terms, its address bytes, its checks, and the
 borrow chain to the next address `nk`. -/
-def changeVal (fill : Nat → Nat → Bytes → Nat → BitVec 64) (g : G) (more : Bool) (nk : Bytes)
-    (b : Nat) (av : Fin 1024 → BitVec 64) (k : Nat) : BitVec 64 :=
+def changeVal (fill : Nat → Nat → Nat → Bytes → Nat → BitVec 64) (g : G) (more : Bool) (nk : Bytes)
+    (b : Nat) (av : Nat → BitVec 64) (k : Nat) : BitVec 64 :=
   let p := placeOne (shapeOne g) more b
   let nb := b + sideWords (g.old.map List.length)
   if k < nb then sideVal fill b g.old false av k
@@ -120,7 +121,7 @@ def nextKey : List G → Bytes
   | g :: _ => g.key
 
 /-- **The words of all changes**, from `b`, entering with the accumulator values `av`. -/
-def stepVal (fill : Nat → Nat → Bytes → Nat → BitVec 64) : List G → Nat → (Fin 1024 → BitVec 64) →
+def stepVal (fill : Nat → Nat → Nat → Bytes → Nat → BitVec 64) : List G → Nat → (Nat → BitVec 64) →
     Nat → BitVec 64
   | [], _, _, _ => 0
   | g :: gs, b, av, k =>
@@ -129,22 +130,24 @@ def stepVal (fill : Nat → Nat → Bytes → Nat → BitVec 64) : List G → Na
     else stepVal fill gs (placeOne (shapeOne g) (!gs.isEmpty) b).next (changeOut fill g b av) k
 
 /-- The accumulator values after all changes. -/
-def stepOut (fill : Nat → Nat → Bytes → Nat → BitVec 64) : List G → Nat → (Fin 1024 → BitVec 64) →
-    Fin 1024 → BitVec 64
+def stepOut (fill : Nat → Nat → Nat → Bytes → Nat → BitVec 64) : List G → Nat → (Nat → BitVec 64) →
+    Nat → BitVec 64
   | [], _, av => av
   | g :: gs, b, av => stepOut fill gs (placeOne (shapeOne g) (!gs.isEmpty) b).next (changeOut fill g b av)
 
 /-- The terms of images whose length and base satisfy `Ok` are satisfied by their values with
 the compression values `fill`. -/
-def TermFill (fill : Nat → Nat → Bytes → Nat → BitVec 64) (Ok : Nat → Nat → Prop) : Prop :=
-  ∀ (b : Nat) (img : Bytes) (add : Bool) (A : Nat × Nat) (av : Fin 1024 → BitVec 64)
+def TermFill (fill : Nat → Nat → Nat → Bytes → Nat → BitVec 64) (Ok : Nat → Nat → Prop) : Prop :=
+  ∀ (b : Nat) (img : Bytes) (add : Bool) (A : Nat × Nat) (av : Nat → BitVec 64)
     (w : Nat → BitVec 64), Ok img.length b → 0 < img.length → img.length ≤ 2 ^ 32 →
-    (∀ k, b ≤ k → k < b + termWords img.length → w k = termVal fill b img add av k) →
-    (∀ i, w (accAt A i) = av i) →
-    (∀ r ∈ termFixed img.length b, r.Sat w) ∧
+    cbase + constWords ≤ b → ConstVals w cbase →
+    (∀ k, b ≤ k → k < b + termWords img.length → w k = termVal fill cbase b img add av k) →
+    (∀ r, r < 256 → w (accWord A r) = av r) →
+    (∀ r ∈ termFixed img.length cbase b, r.Sat w) ∧
     (∀ r ∈ (termBlock img.length add A b).unrollAnd, r.Sat w) ∧
-    (∀ x ∈ termInsts img.length b, InstSat w x) ∧
-    (∀ i : Fin 1024, w (accAt (sumAcc img.length b) i) = termOut fill b img add av i) ∧
+    (∀ x ∈ termInsts img.length cbase b, InstSat w x) ∧
+    (∀ x ∈ termRootInsts img.length cbase b, PInstSat w x) ∧
+    (∀ r, r < 256 → w (accWord (sumAcc img.length b) r) = termAfter fill cbase b img add av r) ∧
     imageOf w (imageBase b) img.length = img ∧
     ∀ j, j ≤ img.length / 4 → w (imageBase b + j) = ofU (leWord img j)
 
@@ -154,30 +157,32 @@ theorem sideWords_map (o : Option Bytes) (b : Nat) :
     sideWords ((o.map List.length).map (·, b) |>.map Prod.fst) = sideWords (o.map List.length) := by
   cases o <;> rfl
 
-theorem side_complete (fill : Nat → Nat → Bytes → Nat → BitVec 64)
-    (Ok : Nat → Nat → Prop) (hfill : TermFill fill Ok)
-    (o : Option Bytes) (ho : ∀ x, o = some x → Live x) (b : Nat)
+theorem side_complete (fill : Nat → Nat → Nat → Bytes → Nat → BitVec 64)
+    (Ok : Nat → Nat → Prop) (hfill : TermFill fill Ok) (w : Nat → BitVec 64)
+    (o : Option Bytes) (ho : ∀ x, o = some x → Live x) (b : Nat) (hb : cbase + constWords ≤ b)
+    (hc : ConstVals w cbase)
     (hok : ∀ x, o = some x → Ok x.length b) (add : Bool) (A : Nat × Nat)
-    (av : Fin 1024 → BitVec 64) (w : Nat → BitVec 64)
+    (av : Nat → BitVec 64)
     (hv : ∀ k, b ≤ k → k < b + sideWords (o.map List.length) → w k = sideVal fill b o add av k)
-    (hA : ∀ i, w (accAt A i) = av i) :
+    (hA : ∀ r, r < 256 → w (accWord A r) = av r) :
     (∀ r ∈ termAtFixed ((o.map List.length).map (·, b)), r.Sat w) ∧
     (∀ blk ∈ termAtBlocks add A ((o.map List.length).map (·, b)), ∀ r ∈ blk.unrollAnd, r.Sat w) ∧
     (∀ x ∈ termInstsAt ((o.map List.length).map (·, b)), InstSat w x) ∧
-    (∀ i, w (accAt (termAt add A ((o.map List.length).map (·, b))).2 i) = sideOut fill b o add av i) ∧
+    (∀ x ∈ termRootAt ((o.map List.length).map (·, b)), PInstSat w x) ∧
+    (∀ r, r < 256 → w (accWord (termAt add A ((o.map List.length).map (·, b))).2 r) = sideOut fill b o add av r) ∧
     sideImage w ((o.map List.length).map (·, b)) = o ∧
     (∀ x, o = some x → ∀ j, j ≤ x.length / 4 → w (imageBase b + j) = ofU (leWord x j)) := by
   cases o with
   | none =>
-    refine ⟨by simp [termAtFixed], by simp [termAtBlocks], by simp [termInstsAt], fun i => ?_, rfl,
-      fun _ e => nomatch e⟩
+    refine ⟨by simp [termAtFixed], by simp [termAtBlocks], by simp [termInstsAt], by simp [termRootAt],
+      fun r hr => ?_, rfl, fun _ e => nomatch e⟩
     simp only [Option.map_none, termAt, sideOut]
-    exact hA i
+    exact hA r hr
   | some x =>
     have live := ho x rfl
-    obtain ⟨hF, hB, hI, hO, hIm, hW⟩ := hfill b x add A av w (hok x rfl) (by have := live.len.1; omega)
-      (by have := live.len.2; unfold maxImage at this; omega) (fun k h1 h2 => hv k h1 h2) hA
-    refine ⟨hF, ?_, hI, hO, ?_, fun y e => ?_⟩
+    obtain ⟨hF, hB, hI, hP, hO, hIm, hW⟩ := hfill b x add A av w (hok x rfl) (by have := live.len.1; omega)
+      (by have := live.len.2; unfold maxImage at this; omega) hb hc (fun k h1 h2 => hv k h1 h2) hA
+    refine ⟨hF, ?_, hI, hP, hO, ?_, fun y e => ?_⟩
     · intro blk hb
       simp only [Option.map_some, termAtBlocks, List.mem_singleton] at hb
       subst hb
@@ -205,17 +210,20 @@ theorem sideWords_some (x : Bytes) : sideWords ((some x).map List.length) = term
 
 /-- **One change is satisfied.** A trace holding a change's words satisfies its fixed rows, its
 blocks and its compressions; its accumulator words after the change hold `changeOut`. -/
-theorem change_complete (fill : Nat → Nat → Bytes → Nat → BitVec 64)
+theorem change_complete (fill : Nat → Nat → Nat → Bytes → Nat → BitVec 64)
     (Ok : Nat → Nat → Prop) (hfill : TermFill fill Ok)
-    (g : G) (ok : g.Ok) (more : Bool) (nk : Bytes) (b : Nat) (A : Nat × Nat) (av : Fin 1024 → BitVec 64)
-    (w : Nat → BitVec 64) (hok : ∀ q ∈ (placeOne (shapeOne g) more b).sides, Ok q.2.1 q.2.2)
+    (g : G) (ok : g.Ok) (more : Bool) (nk : Bytes) (b : Nat) (hb : cbase + constWords ≤ b)
+    (A : Nat × Nat) (av : Nat → BitVec 64)
+    (w : Nat → BitVec 64) (hc : ConstVals w cbase) (hok : ∀ q ∈ (placeOne (shapeOne g) more b).sides, Ok q.2.1 q.2.2)
     (hv : ∀ k, b ≤ k → k < (placeOne (shapeOne g) more b).next → w k = changeVal fill g more nk b av k)
-    (hA : ∀ i, w (accAt A i) = av i) :
+    (hA : ∀ r, r < 256 → w (accWord A r) = av r) :
     (∀ r ∈ changeFixed (placeOne (shapeOne g) more b), r.Sat w) ∧
     (∀ blk ∈ changeBlocks A (placeOne (shapeOne g) more b), ∀ r ∈ blk.unrollAnd, r.Sat w) ∧
     (∀ x ∈ termInstsAt (placeOne (shapeOne g) more b).old ++
       termInstsAt (placeOne (shapeOne g) more b).new, InstSat w x) ∧
-    (∀ i, w (accAt (changeRows A (placeOne (shapeOne g) more b)).2 i) = changeOut fill g b av i) ∧
+    (∀ x ∈ termRootAt (placeOne (shapeOne g) more b).old ++
+      termRootAt (placeOne (shapeOne g) more b).new, PInstSat w x) ∧
+    (∀ r, r < 256 → w (accWord (changeRows A (placeOne (shapeOne g) more b)).2 r) = changeOut fill g b av r) ∧
     (∀ i, i < 32 → w ((placeOne (shapeOne g) more b).sb + i) = keyVal g.key i) ∧
     (more = true → ∀ k, k < 32 →
       w ((placeOne (shapeOne g) more b).ob + k) = bor (keyVal g.key) (keyVal nk) 32 k) ∧
@@ -256,14 +264,14 @@ theorem change_complete (fill : Nat → Nat → Bytes → Nat → BitVec 64)
     rw [if_neg (by omega), if_neg (by omega), if_neg (by omega), if_neg (by omega), if_pos (by omega),
       Nat.add_sub_cancel_left, hy]
     rfl
-  have so := side_complete fill Ok hfill g.old (fun x hx => (ok.old x hx).1) b
-    (fun x hx => hok (P.fo, x.length, b) (by simp [Placed.sides, hold, hx])) false A av w r1 hA
-  have sn := side_complete fill Ok hfill g.new (fun y hy => (ok.new y hy).1)
-    (b + sideWords (g.old.map List.length))
+  have so := side_complete fill Ok hfill w g.old (fun x hx => (ok.old x hx).1) b hb hc
+    (fun x hx => hok (P.fo, x.length, b) (by simp [Placed.sides, hold, hx])) false A av r1 hA
+  have sn := side_complete fill Ok hfill w g.new (fun y hy => (ok.new y hy).1)
+    (b + sideWords (g.old.map List.length)) (by omega) hc
     (fun y hy => hok (P.fn, y.length, b + sideWords (g.old.map List.length))
       (by simp [Placed.sides, hnew, hy])) true (termAt false A ((g.old.map List.length).map (·, b))).2
-    _ w r2 so.2.2.2.1
-  refine ⟨?_, ?_, ?_, ?_, rk, fun hm k hk => ?_, ?_, ?_⟩
+    _ r2 so.2.2.2.2.1
+  refine ⟨?_, ?_, ?_, ?_, ?_, rk, fun hm k hk => ?_, ?_, ?_⟩
   · intro r hr
     simp only [changeFixed, List.mem_append] at hr
     rcases hr with (((hr | hr) | hr) | hr) | hr
@@ -276,15 +284,15 @@ theorem change_complete (fill : Nat → Nat → Bytes → Nat → BitVec 64)
         Option.map_eq_some_iff, Function.comp_apply, Prod.mk.injEq] at hs
       rcases hs with ⟨x, hx, rfl, rfl, rfl⟩ | ⟨y, hy, rfl, rfl, rfl⟩
       · exact key_complete w P.sb b x g.key (by have := (ok.old x hx).1.len.1; omega) (ok.old x hx).2
-          (so.2.2.2.2.2 x hx) rk i hi
+          (so.2.2.2.2.2.2 x hx) rk i hi
       · exact key_complete w P.sb _ y g.key (by have := (ok.new y hy).1.len.1; omega) (ok.new y hy).2
-          (sn.2.2.2.2.2 y hy) rk i hi
+          (sn.2.2.2.2.2.2 y hy) rk i hi
     · obtain ⟨⟨f, l, bb⟩, hs, hr⟩ := List.mem_flatMap.1 hr
       simp only [Placed.sides, hold, hnew, List.mem_append, Option.mem_toList, Option.map_map,
         Option.map_eq_some_iff, Function.comp_apply, Prod.mk.injEq] at hs
       rcases hs with ⟨x, hx, rfl, rfl, rfl⟩ | ⟨y, hy, rfl, rfl, rfl⟩
-      · exact live_complete w P.fo b x (ok.old x hx).1 (so.2.2.2.2.2 x hx) (liveOld x hx) r hr
-      · exact live_complete w P.fn _ y (ok.new y hy).1 (sn.2.2.2.2.2 y hy) (liveNew y hy) r hr
+      · exact live_complete w P.fo b x (ok.old x hx).1 (so.2.2.2.2.2.2 x hx) (liveOld x hx) r hr
+      · exact live_complete w P.fn _ y (ok.new y hy).1 (sn.2.2.2.2.2.2 y hy) (liveNew y hy) r hr
     · unfold diffRows at hr
       rw [hold, hnew] at hr
       cases hx : g.old with
@@ -307,8 +315,8 @@ theorem change_complete (fill : Nat → Nat → Bytes → Nat → BitVec 64)
             simp only [↓reduceIte] at hob
             rw [hdiff] at hr
             refine diff_complete w _ _ (diffOf g) P.db x y ?_ ?_ ?_ ?_ r hr
-            · exact so.2.2.2.2.2 x hx _ (by omega)
-            · have e := sn.2.2.2.2.2 y hy (diffOf g) (by rw [← hl]; omega)
+            · exact so.2.2.2.2.2.2 x hx _ (by omega)
+            · have e := sn.2.2.2.2.2.2 y hy (diffOf g) (by rw [← hl]; omega)
               simp only [hx, Option.map_some] at e
               exact e
             · rw [dv]; exact leWord_ne x y _ ds.2
@@ -328,18 +336,22 @@ theorem change_complete (fill : Nat → Nat → Bytes → Nat → BitVec 64)
     rcases List.mem_append.1 hx with hx | hx
     · rw [hold] at hx; exact so.2.2.1 x hx
     · rw [hnew] at hx; exact sn.2.2.1 x hx
-  · intro i
+  · intro x hx
+    rcases List.mem_append.1 hx with hx | hx
+    · rw [hold] at hx; exact so.2.2.2.1 x hx
+    · rw [hnew] at hx; exact sn.2.2.2.1 x hx
+  · intro r hr
     simp only [changeRows]
     rw [hnew, hold]
-    exact sn.2.2.2.1 i
+    exact sn.2.2.2.2.1 r hr
   · subst hm
     simp only [↓reduceIte] at hnext
     rw [hv _ (by omega) (by omega), changeVal, hP]
     simp only []
     rw [if_neg (by omega), if_neg (by omega), if_neg (by omega), if_neg (by omega), if_neg (by omega),
       if_neg (by omega), Nat.add_sub_cancel_left]
-  · rw [Placed.oldImage, hold]; exact so.2.2.2.2.1
-  · rw [Placed.newImage, hnew]; exact sn.2.2.2.2.1
+  · rw [Placed.oldImage, hold]; exact so.2.2.2.2.2.1
+  · rw [Placed.newImage, hnew]; exact sn.2.2.2.2.2.1
 
 /-! ## All changes -/
 
@@ -357,26 +369,29 @@ theorem isEmpty_shapeOf (gs : List G) : (shapeOf gs).isEmpty = gs.isEmpty := by
 /-- **All changes are satisfied.** A trace holding `stepVal` on the changes' words, entering
 with accumulator words holding `av`, satisfies every fixed row, every block and every BLAKE3
 compression of the changes; its final accumulator words hold `stepOut`. -/
-theorem steps_complete (fill : Nat → Nat → Bytes → Nat → BitVec 64)
+theorem steps_complete (fill : Nat → Nat → Nat → Bytes → Nat → BitVec 64)
     (Ok : Nat → Nat → Prop) (hfill : TermFill fill Ok)
-    (w : Nat → BitVec 64) : ∀ (gs : List G) (b : Nat) (A : Nat × Nat) (av : Fin 1024 → BitVec 64),
+    (w : Nat → BitVec 64) (hc : ConstVals w cbase) : ∀ (gs : List G) (b : Nat) (A : Nat × Nat)
+    (av : Nat → BitVec 64), cbase + constWords ≤ b →
     (∀ g ∈ gs, g.Ok) → Increasing (gs.map G.key) →
     (∀ p ∈ place (shapeOf gs) b, ∀ q ∈ p.sides, Ok q.2.1 q.2.2) →
     (∀ k, b ≤ k → k < placeEnd (shapeOf gs) b → w k = stepVal fill gs b av k) →
-    (∀ i, w (accAt A i) = av i) →
+    (∀ r, r < 256 → w (accWord A r) = av r) →
     (∀ r ∈ stepFixed (place (shapeOf gs) b) A, r.Sat w) ∧
     (∀ blk ∈ stepBlocks (place (shapeOf gs) b) A, ∀ r ∈ blk.unrollAnd, r.Sat w) ∧
     (∀ x ∈ stepInsts (place (shapeOf gs) b), InstSat w x) ∧
-    (∀ i, w (accAt (stepRows (place (shapeOf gs) b) A).2 i) = stepOut fill gs b av i) ∧
+    (∀ x ∈ stepRootInsts (place (shapeOf gs) b), PInstSat w x) ∧
+    (∀ r, r < 256 → w (accWord (stepRows (place (shapeOf gs) b) A).2 r) = stepOut fill gs b av r) ∧
     (∀ g' gs', gs = g' :: gs' → ∀ i, i < 32 →
       w ((placeOne (shapeOne g') (!gs'.isEmpty) b).sb + i) = keyVal g'.key i) ∧
     (place (shapeOf gs) b).map (fun p => (p.oldImage w, p.newImage w)) = gs.map fun g => (g.old, g.new)
-  | [], b, A, av, _, _, _, _, hA => by
+  | [], b, A, av, _, _, _, _, _, hA => by
     refine ⟨by simp [shapeOf, place, stepFixed], by simp [shapeOf, place, stepBlocks],
-      by simp [shapeOf, place, stepInsts], fun i => ?_, (fun _ _ e => by cases e), rfl⟩
+      by simp [shapeOf, place, stepInsts], by simp [shapeOf, place, stepRootInsts], fun r hr => ?_,
+      (fun _ _ e => by cases e), rfl⟩
     simp only [shapeOf, List.map_nil, place, stepRows, stepOut]
-    exact hA i
-  | g :: gs, b, A, av, ok, inc, hokp, hv, hA => by
+    exact hA r hr
+  | g :: gs, b, A, av, hb0, ok, inc, hokp, hv, hA => by
     have okg := ok g List.mem_cons_self
     have okr : ∀ g' ∈ gs, g'.Ok := fun g' h => ok g' (List.mem_cons_of_mem _ h)
     let P := placeOne (shapeOne g) (!gs.isEmpty) b
@@ -391,7 +406,7 @@ theorem steps_complete (fill : Nat → Nat → Bytes → Nat → BitVec 64)
       fun k k1 k2 => by
         rw [hv k k1 (by rw [endP]; omega), stepVal]
         exact if_pos k2
-    have one := change_complete fill Ok hfill g okg (!gs.isEmpty) (nextKey gs) b A av w
+    have one := change_complete fill Ok hfill g okg (!gs.isEmpty) (nextKey gs) b hb0 A av w hc
       (fun q hq => hokp P (by rw [hplace]; exact List.mem_cons_self) q hq) h1 hA
     have h2 : ∀ k, P.next ≤ k → k < placeEnd (shapeOf gs) P.next →
         w k = stepVal fill gs P.next (changeOut fill g b av) k := fun k k1 k2 => by
@@ -401,10 +416,10 @@ theorem steps_complete (fill : Nat → Nat → Bytes → Nat → BitVec 64)
       cases gs with
       | nil => trivial
       | cons _ _ => exact inc.2
-    have rest := steps_complete fill Ok hfill w gs P.next _ _ okr inc'
-      (fun p hp => hokp p (by rw [hplace]; exact List.mem_cons_of_mem _ hp)) h2 one.2.2.2.1
+    have rest := steps_complete fill Ok hfill w hc gs P.next _ _ (by omega) okr inc'
+      (fun p hp => hokp p (by rw [hplace]; exact List.mem_cons_of_mem _ hp)) h2 one.2.2.2.2.1
     rw [hplace]
-    refine ⟨?_, ?_, ?_, rest.2.2.2.1, fun g' gs' e i hi => ?_, ?_⟩
+    refine ⟨?_, ?_, ?_, ?_, rest.2.2.2.2.1, fun g' gs' e i hi => ?_, ?_⟩
     · intro r hr
       simp only [stepFixed, List.mem_append] at hr
       rcases hr with (hr | hr) | hr
@@ -415,8 +430,8 @@ theorem steps_complete (fill : Nat → Nat → Bytes → Nat → BitVec 64)
           have hs' : shapeOf (g' :: gs') = shapeOne g' :: shapeOf gs' := rfl
           rw [hs', place, isEmpty_shapeOf] at hr
           have ok' := okr g' List.mem_cons_self
-          refine order_complete w P _ g.key g'.key okg.key ok'.key inc.1 one.2.2.2.2.1
-            (rest.2.2.2.2.1 g' gs' rfl) (one.2.2.2.2.2.1 rfl) r ?_
+          refine order_complete w P _ g.key g'.key okg.key ok'.key inc.1 one.2.2.2.2.2.1
+            (rest.2.2.2.2.2.1 g' gs' rfl) (one.2.2.2.2.2.2.1 rfl) r ?_
           exact hr
       · exact rest.1 r hr
     · intro blk hb
@@ -429,11 +444,16 @@ theorem steps_complete (fill : Nat → Nat → Bytes → Nat → BitVec 64)
       rcases hx with hx | hx
       · exact one.2.2.1 x (List.mem_append.2 hx)
       · exact rest.2.2.1 x hx
+    · intro x hx
+      simp only [stepRootInsts, List.flatMap_cons, List.mem_append] at hx
+      rcases hx with hx | hx
+      · exact one.2.2.2.1 x (List.mem_append.2 hx)
+      · exact rest.2.2.2.1 x hx
     · cases e
-      exact one.2.2.2.2.1 i hi
-    · simp only [List.map_cons, rest.2.2.2.2.2]
-      rw [show Placed.oldImage w P = g.old from one.2.2.2.2.2.2.1,
-        show Placed.newImage w P = g.new from one.2.2.2.2.2.2.2]
+      exact one.2.2.2.2.2.1 i hi
+    · simp only [List.map_cons, rest.2.2.2.2.2.2]
+      rw [show Placed.oldImage w P = g.old from one.2.2.2.2.2.2.2.1,
+        show Placed.newImage w P = g.new from one.2.2.2.2.2.2.2.2]
 
 /-! ## A bank's table grouped by address -/
 
@@ -744,24 +764,58 @@ def openVal (p : List (BitVec 64)) (openW : Nat → UInt32) (o : Nat) : BitVec 6
   else if o < 792 then outW openW (o - 536)
   else pw p (o - 792)
 
-def parentVal (pr : Raw) (j : Nat) : BitVec 64 :=
-  if h : j < 1024 then BitVec.ofNat 64 (pr ⟨j, h⟩).val else 0
+/-- Coordinate `i` of a vector, zero past its end. -/
+def rawAt (pr : Raw) (i : Nat) : Nat := if h : i < 1024 then (pr ⟨i, h⟩).val else 0
 
-/-- The parent vector as accumulator values. -/
-def av0 (pr : Raw) : Fin 1024 → BitVec 64 := fun i => BitVec.ofNat 64 (pr i).val
+/-- Word `j` of the parent vector: coordinates `4 j .. 4 j + 3` in its four lanes. -/
+def parentVal (pr : Raw) (j : Nat) : BitVec 64 :=
+  BitVec.ofNat 64 (rawAt pr (4 * j) + 2 ^ 16 * (rawAt pr (4 * j + 1) + 2 ^ 16 * (rawAt pr (4 * j + 2) +
+    2 ^ 16 * rawAt pr (4 * j + 3))))
+
+theorem laneOf_parentVal (pr : Raw) (i : Fin 1024) : laneOf (parentVal pr (i.val / 4)) (i.val % 4) = (pr i).val := by
+  have b : ∀ k, rawAt pr k < 65536 := fun k => by
+    unfold rawAt; split
+    · exact (pr _).isLt
+    · decide
+  have e : rawAt pr i.val = (pr i).val := by simp [rawAt, i.isLt]
+  have b0 := b (4 * (i.val / 4)); have b1 := b (4 * (i.val / 4) + 1)
+  have b2 := b (4 * (i.val / 4) + 2); have b3 := b (4 * (i.val / 4) + 3)
+  rw [← e]
+  unfold laneOf parentVal
+  rw [BitVec.toNat_ofNat]
+  generalize hq : i.val / 4 = q at *
+  have hi : i.val = 4 * q + i.val % 4 := by omega
+  rcases (by omega : i.val % 4 = 0 ∨ i.val % 4 = 1 ∨ i.val % 4 = 2 ∨ i.val % 4 = 3) with h | h | h | h <;>
+  · rw [h] at hi ⊢
+    rw [hi]
+    (try simp only [Nat.add_zero] at b0 ⊢)
+    generalize rawAt pr (4 * q) = x0 at *
+    generalize rawAt pr (4 * q + 1) = x1 at *
+    generalize rawAt pr (4 * q + 2) = x2 at *
+    generalize rawAt pr (4 * q + 3) = x3 at *
+    (try simp only [Nat.reducePow, Nat.reduceMul, Nat.mul_zero, Nat.pow_zero, Nat.div_one])
+    omega
+
+/-- The parent vector as accumulator words. -/
+def av0 (pr : Raw) : Nat → BitVec 64 := parentVal pr
 
 /-- The child vector the changes' accumulator words end on. -/
-def rawOut (fill : Nat → Nat → Bytes → Nat → BitVec 64) (pr : Raw) (gs : List G) : Raw := fun i =>
-  ⟨(stepOut fill gs changesBase (av0 pr) i).toNat % 65536, Nat.mod_lt _ (by decide)⟩
+def rawOut (fill : Nat → Nat → Nat → Bytes → Nat → BitVec 64) (pr : Raw) (gs : List G) : Raw := fun i =>
+  ⟨laneOf (stepOut fill gs changesBase (av0 pr) (i.val / 4)) (i.val % 4), PanZk.Solana.LatticePack.laneOf_lt _ _⟩
+
+/-- The constants the terms share, at `cbase`. -/
+def constVal (o : Nat) : BitVec 64 :=
+  if o < constCount then BitVec.ofNat 64 o else BitVec.ofNat 64 (PanZk.Solana.Blake3.iv[o - constCount]!).toNat
 
 /-- **The trace of one bank**: public words `p`, parent vector `pr` opened by the 32 bytes `x`,
 changes `gs`. -/
-def traceOf (fill : Nat → Nat → Bytes → Nat → BitVec 64) (p : List (BitVec 64)) (pr : Raw)
+def traceOf (fill : Nat → Nat → Nat → Bytes → Nat → BitVec 64) (p : List (BitVec 64)) (pr : Raw)
     (x : Bytes) (gs : List G) (k : Nat) : BitVec 64 :=
   if k < 840 then
     bankVal p (padWord (inner p) 72 2)
       (padWord (sha256 (inner p) ++ serialize (rawOut fill pr gs)) 2080 33) k
-  else if k < 1864 then parentVal pr (k - 840)
+  else if k < 1096 then parentVal pr (k - 840)
+  else if k < 1184 then constVal (k - 1096)
   else if k < openBase (shapeOf gs) then stepVal fill gs changesBase (av0 pr) k
   else openVal p (padWord (x ++ serialize pr) 2080 33) (k - openBase (shapeOf gs))
 
@@ -824,12 +878,6 @@ theorem serialize_getD (r : Raw) (q : Nat) (hq : q < 2048) :
       UInt8.ofNat (if q % 2 = 0 then (r ⟨q / 2, by omega⟩).val % 256 else (r ⟨q / 2, by omega⟩).val / 256) := by
   simp only [serialize, List.getD_eq_getElem?_getD, List.getElem?_ofFn, hq, ↓reduceDIte, Option.getD_some]
 
-theorem link_byte (v : BitVec 64) (q : Nat) :
-    beByte (u v) (3 - q % 2) =
-      UInt8.ofNat (if q % 2 = 0 then v.toNat % 65536 % 256 else v.toNat % 65536 / 256) := by
-  rcases Nat.mod_two_eq_zero_or_one q with e | e
-  · rw [e]; exact (PanZk.Solana.BankSlab.beByte_low v).1
-  · rw [e]; exact (PanZk.Solana.BankSlab.beByte_low v).2
 
 /-- The changes of a bank's table, grouped by address. -/
 def tableOf (cs : List PanZk.Solana.Change) : List G := group (Chain.delta cs).pre (Chain.delta cs).post
@@ -839,7 +887,7 @@ def tableOf (cs : List PanZk.Solana.Change) : List G := group (Chain.delta cs).p
 base satisfy `Ok` is satisfied (`TermFill`), and a shape whose every image's length and base
 satisfy `Ok`. Who discharges `hfill` and `hok`: `stepCircuit_complete` (from `TreeFill`, every
 length) and `stepCircuit_complete_checked` (from `PanZk.Solana.ArxFill.treeOrderB` on the shape's images). -/
-theorem stepCircuit_complete_of (fill : Nat → Nat → Bytes → Nat → BitVec 64) (Ok : Nat → Nat → Prop)
+theorem stepCircuit_complete_of (fill : Nat → Nat → Nat → Bytes → Nat → BitVec 64) (Ok : Nat → Nat → Prop)
     (hfill : TermFill fill Ok) {ph : Bytes} {pr : Raw} {b : Chain.Block}
     {c : Chain.State} (st : Chain.Step ⟨ph, pr⟩ b c) (op : FoldChain.Opened ph pr)
     (hokS : ∀ q ∈ place (shapeOf (tableOf b.changes)) changesBase, ∀ x ∈ q.sides, Ok x.2.1 x.2.2)
@@ -856,48 +904,63 @@ theorem stepCircuit_complete_of (fill : Nat → Nat → Bytes → Nat → BitVec
   let openW := padWord (x ++ serialize pr) 2080 33
   let W := traceOf fill p pr x gs
   have ob0 : changesBase ≤ openBase (shapeOf gs) := placeEnd_ge (shapeOf gs) changesBase
-  have cb : changesBase = 1864 := rfl
+  have cb : changesBase = 1184 := rfl
+  have cbb : cbase = 1096 := rfl
   have Wb : ∀ k, k < 840 → W k = bankVal p innerW outerW k := fun k hk => by
     show traceOf fill p pr x gs k = _
     rw [traceOf, if_pos hk]
-  have Wpar : ∀ i (hi : i < 1024), W (840 + i) = BitVec.ofNat 64 (pr ⟨i, hi⟩).val := fun i hi => by
+  have Wpar : ∀ j, j < 256 → W (840 + j) = parentVal pr j := fun j hj => by
     show traceOf fill p pr x gs _ = _
-    rw [traceOf, if_neg (by omega), if_pos (by omega), parentVal, dif_pos (by omega)]
-    simp only [Nat.add_sub_cancel_left]
+    rw [traceOf, if_neg (by omega), if_pos (by omega), Nat.add_sub_cancel_left]
+  have Wc : ConstVals W cbase := by
+    refine ⟨fun v hv => ?_, fun k hk => ?_⟩
+    · show traceOf fill p pr x gs _ = _
+      have : constCount = 80 := rfl
+      rw [traceOf, if_neg (by omega), if_neg (by omega), if_pos (by omega), cbb, Nat.add_sub_cancel_left,
+        constVal, if_pos hv]
+    · show traceOf fill p pr x gs _ = _
+      have : constCount = 80 := rfl
+      rw [traceOf, if_neg (by omega), if_neg (by omega), if_pos (by omega), cbb, constVal, if_neg (by omega),
+        show 1096 + constCount + k - 1096 - constCount = k by omega]
   have Wst : ∀ k, changesBase ≤ k → k < placeEnd (shapeOf gs) changesBase → W k = stepVal fill gs changesBase (av0 pr) k :=
     fun k h1 h2 => by
       show traceOf fill p pr x gs k = _
-      rw [traceOf, if_neg (by omega), if_neg (by omega)]
+      rw [traceOf, if_neg (by omega), if_neg (by omega), if_neg (by omega)]
       exact if_pos h2
   have Wop : ∀ o, W (openBase (shapeOf gs) + o) = openVal p openW o := fun o => by
     show traceOf fill p pr x gs _ = _
-    rw [traceOf, if_neg (by omega), if_neg (by omega), if_neg (by omega), Nat.add_sub_cancel_left]
-  have hA : ∀ i, W (accAt parentAccA i) = av0 pr i := fun i => by
-    rw [accAt_parentAccA, parentAcc, PanZk.Solana.BankSlab.bankWords, Wpar i.val i.isLt]; rfl
-  have steps := steps_complete fill Ok hfill W gs changesBase parentAccA (av0 pr) hok hinc hokS Wst hA
+    rw [traceOf, if_neg (by omega), if_neg (by omega), if_neg (by omega), if_neg (by omega),
+      Nat.add_sub_cancel_left]
+  have hA : ∀ r, r < 256 → W (accWord parentAccA r) = av0 pr r := fun r hr => by
+    rw [accWord, parentAccA, PanZk.Solana.BankSlab.bankWords, Nat.one_mul, Wpar r hr]; rfl
+  have hcb : ∀ r ∈ constRows cbase, r.Sat W :=
+    PanZk.Solana.TermComplete.constRows_complete cbase W Wc.small Wc.ivw
+  have steps := steps_complete fill Ok hfill W Wc gs changesBase parentAccA (av0 pr) (by rw [cb, cbb]; decide)
+    hok hinc hokS Wst hA
   -- the child vector
   have rows : ∀ r ∈ (stepRows (place (shapeOf gs) changesBase) parentAccA).1, r.Sat W := fun r hr =>
     (stepRows_cov _ _ r hr).sat steps.1 steps.2.1
   have wf : ∀ c ∈ shapeOf gs, c.WF := fun c hc => by
     obtain ⟨g, hg, rfl⟩ := List.mem_map.1 hc
     exact shapeOne_wf g (hok g hg)
-  have sound := stepRows_sound W (shapeOf gs) changesBase parentAccA wf rows steps.2.2.1
+  have sound := stepRows_sound W hcb (shapeOf gs) changesBase parentAccA wf rows steps.2.2.1 steps.2.2.2.1
   have raw : rawOut fill pr gs = c.raw := by
     have adv : rawOut fill pr gs = Chain.advance pr (gs.map FoldChain.toChange) := by
       funext i
       apply Fin.ext
       have a := sound.2.2 i
-      have imgs := congrArg (fun l => (l.map fun q => latOpt q.2 i - latOpt q.1 i).sum) steps.2.2.2.2.2
+      have imgs := congrArg (fun l => (l.map fun q => latOpt q.2 i - latOpt q.1 i).sum) steps.2.2.2.2.2.2
       simp only [List.map_map, Function.comp_def] at imgs
-      rw [imgs, hA, steps.2.2.2.1 i] at a
-      have p0 : ((av0 pr i).toNat : Int) % 65536 = ((pr i).val : Int) := by
-        simp only [av0, BitVec.toNat_ofNat]; have := (pr i).isLt; omega
-      rw [p0] at a
+      rw [imgs] at a
+      simp only [coordOf] at a
+      rw [hA _ (by omega), steps.2.2.2.2.1 _ (by omega), av0, laneOf_parentVal] at a
       have tot := FoldChain.total_eq gs i
       unfold FoldChain.total at tot
-      show (stepOut fill gs changesBase (av0 pr) i).toNat % 65536 = _
+      show laneOf (stepOut fill gs changesBase (av0 pr) (i.val / 4)) (i.val % 4) = _
       simp only [Chain.advance, SignedDifference.advance, SignedDifference.net,
         FoldChain.delta_changes gs hok, FoldChain.sum_side, Chain.rawInt]
+      have := (pr i).isLt
+      simp only [av0]
       omega
     have dl : Chain.delta (gs.map FoldChain.toChange) = Chain.delta b.changes := by
       rw [FoldChain.delta_changes gs hok, hold, hnew]
@@ -981,20 +1044,20 @@ theorem stepCircuit_complete_of (fill : Nat → Nat → Bytes → Nat → BitVec
         exact hpar i hi)
   -- the byte links
   have link1 := linkBlock_complete (stepRows (place (shapeOf gs) changesBase) parentAccA).2 56 W fun q hq => by
-    rw [steps.2.2.2.1, Wb _ (by omega), bankVal, if_neg (by omega), if_neg (by omega), if_neg (by omega),
-      if_neg (by omega), if_pos (by omega), u_ofU, show 56 + q / 4 - 48 = (32 + q) / 4 by omega,
+    rw [steps.2.2.2.2.1 _ (by omega), Wb _ (by omega), bankVal, if_neg (by omega), if_neg (by omega),
+      if_neg (by omega), if_neg (by omega), if_pos (by omega), u_ofU, show 56 + q / 4 - 48 = (32 + q) / 4 by omega,
       show q % 4 = (32 + q) % 4 by omega, padWord_beByte, padded, if_pos (by omega),
       PanZk.Zkvm.Sha256XorAnd.getD_append_right (by rw [Chain.sha256_length]; omega), Chain.sha256_length,
-      show 32 + q - 32 = q by omega, serialize_getD _ _ hq, link_byte]
-    rfl
+      show 32 + q - 32 = q by omega, serialize_getD _ _ hq, leByte_lane]
+    simp only [rawOut, show q / 2 / 4 = q / 8 by omega]
   have link2 := linkBlock_complete parentAccA (openBase (shapeOf gs) + 16) W fun q hq => by
-    rw [hA, show openBase (shapeOf gs) + 16 + q / 4 = openBase (shapeOf gs) + (8 + (32 + q) / 4) by omega, Wop, openVal,
-      if_neg (by omega), if_pos (by omega), u_ofU, Nat.add_sub_cancel_left,
+    rw [hA _ (by omega), show openBase (shapeOf gs) + 16 + q / 4 = openBase (shapeOf gs) + (8 + (32 + q) / 4) by omega,
+      Wop, openVal, if_neg (by omega), if_pos (by omega), u_ofU, Nat.add_sub_cancel_left,
       show q % 4 = (32 + q) % 4 by omega, padWord_beByte, padded, if_pos (by omega),
       PanZk.Zkvm.Sha256XorAnd.getD_append_right (by omega), xl, show 32 + q - 32 = q by omega,
-      serialize_getD _ _ hq, link_byte, av0, BitVec.toNat_ofNat]
-    have := (pr ⟨q / 2, by omega⟩).isLt
-    rw [Nat.mod_eq_of_lt (by omega : (pr ⟨q / 2, by omega⟩).val < 2 ^ 64), Nat.mod_eq_of_lt this]
+      serialize_getD _ _ hq, av0, leByte_lane,
+      show q / 8 = (⟨q / 2, by omega⟩ : Fin 1024).val / 4 by simp; omega,
+      show q / 2 % 4 = (⟨q / 2, by omega⟩ : Fin 1024).val % 4 by simp, laneOf_parentVal]
   refine ⟨W, ⟨?_, ?_, ?_, by simp [stepCircuit], ?_⟩, ?_⟩
   · simp [stepCircuit, hp]
   · intro k hk hkw
@@ -1020,10 +1083,11 @@ theorem stepCircuit_complete_of (fill : Nat → Nat → Bytes → Nat → BitVec
   · intro r hr
     simp only [SlabCircuit.allAndRows, stepCircuit, List.mem_append, List.mem_flatMap,
       List.mem_cons, List.not_mem_nil, or_false] at hr
-    rcases hr with ⟨blk, (hb | rfl | rfl), hr⟩ | ((hr | hr) | hr)
+    rcases hr with ⟨blk, (hb | rfl | rfl), hr⟩ | (((hr | hr) | hr) | hr)
     · exact steps.2.1 blk hb r hr
     · exact link1 r hr
     · exact link2 r hr
+    · exact hcb r hr
     · exact steps.1 r hr
     · simp only [bankFixed, List.mem_append] at hr
       rcases hr with hr | hr
@@ -1053,14 +1117,15 @@ theorem stepCircuit_complete_of (fill : Nat → Nat → Bytes → Nat → BitVec
     · simp [stepCircuit] at hrd
   · intro blk hb
     simp only [stepCircuit, List.mem_cons, List.not_mem_nil, or_false] at hb
-    rcases hb with rfl | rfl
-    · exact steps.2.2.1
-    · intro y hy
+    rcases hb with rfl | rfl | rfl
+    · exact (Dsig.Compiler.SlabCall.ofArxBlock_sat _ W).2 steps.2.2.1
+    · refine (Dsig.Compiler.SlabCall.ofArxBlock_sat _ W).2 fun y hy => ?_
       rcases List.mem_append.1 hy with hy | hy
       · rcases List.mem_append.1 hy with hy | hy
         · exact hinner.2 y hy
         · exact houter.2 y hy
       · exact hopen.2 y hy
+    · exact (Dsig.Compiler.SlabCall.ofPackedBlock_sat _ (by decide) _ W).2 steps.2.2.2.1
 
 /-- **Every bank step has a satisfying trace of the circuit at its shape.** For a parent state
 whose vector opens from its bank hash, a block and a child state making a `Chain.Step`, and any
@@ -1079,12 +1144,13 @@ theorem stepCircuit_complete (htree : TreeFill) {ph : Bytes} {pr : Raw} {b : Cha
     (hsig : signatures p = b.signatures) (hlast : lastHash p = b.last) :
     ∃ w, (stepCircuit (shapeOf (tableOf b.changes))).Sat p w := by
   obtain ⟨fill, hfill⟩ := term_of_val htree
-  exact stepCircuit_complete_of fill (fun _ _ => True) (fun b img add A av w _ => hfill b img add A av w)
+  exact stepCircuit_complete_of fill (fun _ _ => True)
+    (fun b img add A av w _ hl hl' hb hc hv hA => hfill cbase b img add A av w hl hl' hb hc hv hA)
     st op (fun _ _ _ _ => trivial) p hp hph hch hsig hlast
 
 /-- Every image of a shape passes the check of its compressions' run order at its base. -/
 def shapeTreeOk (s : List Change) : Bool :=
-  (place s changesBase).all fun q => q.sides.all fun x => PanZk.Solana.ArxFill.treeOrderB x.2.1 x.2.2
+  (place s changesBase).all fun q => q.sides.all fun x => PanZk.Solana.ArxFill.treeOrderB x.2.1 cbase x.2.2
 
 /-- **A bank whose images pass the computable check has a satisfying trace, unconditionally.** As
 `stepCircuit_complete`, with `TreeFill` replaced by `shapeTreeOk` of the bank's shape: the run
@@ -1096,10 +1162,13 @@ theorem stepCircuit_complete_checked {ph : Bytes} {pr : Raw} {b : Chain.Block} {
     (p : List (BitVec 64)) (hp : p.length = 26) (hph : parentHash p = ph) (hch : childHash p = c.hash)
     (hsig : signatures p = b.signatures) (hlast : lastHash p = b.last) :
     ∃ w, (stepCircuit (shapeOf (tableOf b.changes))).Sat p w := by
-  refine stepCircuit_complete_of PanZk.Solana.ArxFill.fill0 (fun l b => PanZk.Solana.ArxFill.treeOrderB l b = true)
-    (fun b img add A av w hok _ _ hv hA => term_of_val_at PanZk.Solana.ArxFill.fill0 b img add A av w
-      (fun w base agree => PanZk.Solana.ArxFill.insts_of_order img.length b img
-        (PanZk.Solana.ArxFill.treeOrder_of_check _ _ hok) w base agree) hv hA)
+  refine stepCircuit_complete_of PanZk.Solana.ArxFill.fill0
+    (fun l b => PanZk.Solana.ArxFill.treeOrderB l cbase b = true)
+    (fun b img add A av w hok _ _ hb hc hv hA =>
+      have chk := PanZk.Solana.ArxFill.treeOrder_of_check _ _ _ hok
+      term_of_val_at PanZk.Solana.ArxFill.fill0 cbase b img add A av w hb
+        (fun w base agree => PanZk.Solana.ArxFill.insts_of_order img.length cbase b img hb chk.2.1 w base agree)
+        chk.2.2 hc hv hA)
     st op ?_ p hp hph hch hsig hlast
   intro q hq x hx
   simp only [shapeTreeOk, List.all_eq_true] at hchk
@@ -1113,7 +1182,6 @@ end Trace
 section Key
 
 open Dsig Dsig.Compiler
-open Dsig.Compiler.SlabCall (ofSlabArx ofSlabArx_sat)
 open BankKey (Bank Shape bankKey bankCanon ArxRels shapeOk changeOk parentHash childHash words words_reads)
 
 theorem changeOk_of_wf {c : Change} (h : c.WF) : changeOk c = true := by
@@ -1137,13 +1205,13 @@ theorem changeOk_of_wf {c : Change} (h : c.WF) : changeOk c = true := by
       · simp [changeOk, h1.1, h1.2, this.1, this.2, e]
 
 theorem agrees (R : SlabKey.Rels) (hR : ArxRels R) (s : Shape) :
-    SlabKey.Agrees R (ofSlabArx (stepCircuit s)) := by
+    SlabKey.Agrees R (stepCircuit s) := by
   intro b hb i o
-  simp only [ofSlabArx, stepCircuit, List.map_cons, List.map_nil, List.mem_cons, List.not_mem_nil,
-    or_false] at hb
-  rcases hb with rfl | rfl
+  simp only [stepCircuit, List.mem_cons, List.not_mem_nil, or_false] at hb
+  rcases hb with rfl | rfl | rfl
   · exact hR.blake3 i o
   · exact hR.sha256 i o
+  · exact hR.blake3Packed i o
 
 /-- **The key of a bank's table proves the bank.** Public words of length 26 for which `Bank n`
 holds are proved by the key of the shape of that bank's table. Who discharges the hypotheses:
@@ -1160,9 +1228,9 @@ theorem bank_complete (htree : TreeFill) (R : SlabKey.Rels) (hR : ArxRels R) {n 
     refine ⟨fun c hc => ?_, by simpa [shapeOf, tableOf] using hlen⟩
     obtain ⟨g, hg, rfl⟩ := List.mem_map.1 hc
     exact changeOk_of_wf (shapeOne_wf g (hok g hg))
-  refine ⟨cs, SlabKey.Circuit.key (ofSlabArx (stepCircuit (shapeOf (tableOf cs)))), len,
+  refine ⟨cs, SlabKey.Circuit.key (stepCircuit (shapeOf (tableOf cs))), len,
     by simp [bankKey, ok], w, ?_⟩
-  exact (SlabKey.key_sat R _ (agrees R hR _) p w).2 ((ofSlabArx_sat _ p w).2 hw)
+  exact (SlabKey.key_sat R _ (agrees R hR _) p w).2 hw
 
 /-- **On public words, the bank statement and the family of keys over shapes are one statement.**
 `p` holds 26 words and `Bank n p` for some `n` exactly when some shape's key `bankKey s` proves
@@ -1179,7 +1247,7 @@ theorem bank_iff_key (htree : TreeFill) (R : SlabKey.Rels) (hR : ArxRels R) (p :
     unfold bankKey at hk
     split at hk
     · cases hk
-      have := ((ofSlabArx_sat _ p w).1 ((SlabKey.key_sat R _ (agrees R hR _) p w).1 hw)).1.1
+      have := ((SlabKey.key_sat R _ (agrees R hR _) p w).1 hw).1.1
       simpa [stepCircuit] using this
     · cases hk
 

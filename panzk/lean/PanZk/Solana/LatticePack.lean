@@ -177,31 +177,78 @@ theorem laneRows_sound (add : Bool) (a : Nat) (x : SlabLin) (c m s : Nat) (w : N
 /-- The lane-wise operand: `x`, or its complement. -/
 def laneXv (add : Bool) (x : BitVec 64) : BitVec 64 := if add then x else ~~~x
 
-/-- The carry word of `a + X + cin` lane by lane (`X = laneXv add x`): bit `i` is the carry out of
-bit `i` within its lane. -/
-def laneCarry (add : Bool) (a x : BitVec 64) : BitVec 64 :=
-  BitVec.ofNat 64 ((List.range 4).foldl (fun acc k =>
-    let av := laneOf a k
-    let xv := laneOf (laneXv add x) k
-    let cv := if add then 0 else 1
-    let sv := (av + xv + cv) % 65536
-    let carries := ((av ^^^ xv ^^^ sv) >>> 1) ||| (((av + xv + cv) / 65536) <<< 15)
-    acc + carries * 2 ^ (16 * k)) 0)
+/-- The carry into bit `i` of `X + a` lane by lane: `cin`'s bit at a lane's first bit, else the
+carry out of the bit below. -/
+def laneIn (X a cin : BitVec 64) : Nat → Bool
+  | 0 => cin.getLsbD 0
+  | i + 1 => if (i + 1) % 16 = 0 then cin.getLsbD (i + 1)
+    else Bool.atLeastTwo (X.getLsbD i) (a.getLsbD i) (laneIn X a cin i)
 
-/-- The sum word of `a + X + cin` lane by lane. -/
+/-- The carry word of `X + a + cin` lane by lane: bit `i` is the carry out of bit `i`. -/
+def laneCarryOf (X a cin : BitVec 64) : BitVec 64 :=
+  (BitVec.ofBoolListLE ((List.range 64).map fun i =>
+    Bool.atLeastTwo (X.getLsbD i) (a.getLsbD i) (laneIn X a cin i))).setWidth 64
+
+/-- The carry word of `a + x` (`add`) or `a + ~x + 1`, lane by lane. -/
+def laneCarry (add : Bool) (a x : BitVec 64) : BitVec 64 := laneCarryOf (laneXv add x) a (laneCin add)
+
+/-- The sum word the rows write: `a + x` or `a - x` lane by lane (`laneRows_sound`). -/
 def laneSum (add : Bool) (a x : BitVec 64) : BitVec 64 :=
-  BitVec.ofNat 64 ((List.range 4).foldl (fun acc k =>
-    acc + (laneOf a k + laneOf (laneXv add x) k + (if add then 0 else 1)) % 65536 * 2 ^ (16 * k)) 0)
+  laneXv add x ^^^ a ^^^ (((laneCarry add a x &&& laneMask) <<< 1) ^^^ laneCin add)
 
--- The three rows hold on the values (a check of the value functions; the general statement is a
--- completeness lemma).
-#guard [(true, 0x1234FFFF0001FFFF#64, 0xFFFF00018000FFFF#64), (false, 0x0#64, 0x1#64),
-    (false, 0xFFFF0000ABCD1234#64, 0x00010001FFFF4321#64)].all fun (add, a, x) =>
-  let c := laneCarry add a x
-  let m := c &&& laneMask
-  let L := (m <<< 1) ^^^ laneCin add
-  let X := laneXv add x
-  ((X ^^^ L) &&& (a ^^^ L)) ^^^ (c ^^^ L) == 0#64 && laneSum add a x == X ^^^ a ^^^ L
+theorem laneCarryOf_bit (X a cin : BitVec 64) (i : Nat) (hi : i < 64) :
+    (laneCarryOf X a cin).getLsbD i = Bool.atLeastTwo (X.getLsbD i) (a.getLsbD i) (laneIn X a cin i) := by
+  unfold laneCarryOf
+  rw [BitVec.getLsbD_setWidth, BitVec.getLsbD_ofBoolListLE]
+  simp [hi, List.getD_eq_getElem?_getD]
+
+theorem laneCin_bit (add : Bool) (i : Nat) (hi : i < 64) :
+    (laneCin add).getLsbD i = (!add && decide (i % 16 = 0)) := by
+  cases add <;> simp [laneCin, laneOnes_bit i hi]
+
+theorem maj_row (x y l : Bool) :
+    (((x ^^ l) && (y ^^ l)) ^^ (Bool.atLeastTwo x y l ^^ l)) = false := by
+  cases x <;> cases y <;> cases l <;> decide
+
+/-- **The lane adder's rows hold** on the carry word `laneCarry`, its lane-local part and the sum
+word `laneSum`. -/
+theorem laneRows_complete (add : Bool) (a : Nat) (x : SlabLin) (c m s : Nat) (w : Nat → BitVec 64)
+    (hc : w c = laneCarry add (w a) (x.eval w)) (hm : w m = w c &&& laneMask)
+    (hs : w s = laneSum add (w a) (x.eval w)) : ∀ r ∈ laneRows add a x c m s, r.Sat w := by
+  have hX : (laneX add x).eval w = laneXv add (x.eval w) := by
+    cases add <;> simp [laneX, laneXv, eval_not]
+  have hL : (laneL add m).eval w = ((w c &&& laneMask) <<< 1) ^^^ laneCin add := by
+    simp only [laneL, eval_xor, eval_shift, eval_const, eval_sll _ _ (by decide : (1 : UInt8).toNat < 64), hm]
+    rfl
+  simp only [laneRows, List.mem_cons, List.mem_nil_iff, or_false]
+  rintro r (rfl | rfl | rfl)
+  · simp only [SlabAndRow.Sat, PanZk.Passkey.Sha256Slab.wd, eval_word, eval_const, hm, BitVec.xor_self]
+  · show (((laneX add x).xor (laneL add m)).eval w &&& ((wd a).xor (laneL add m)).eval w) ^^^
+      ((wd c).xor (laneL add m)).eval w = 0#64
+    simp only [eval_xor, PanZk.Passkey.Sha256Slab.wd, eval_word, hX, hL]
+    apply BitVec.eq_of_getLsbD_eq
+    intro i hi
+    have bitL : (((w c &&& laneMask) <<< 1) ^^^ laneCin add).getLsbD i =
+        laneIn (laneXv add (x.eval w)) (w a) (laneCin add) i := by
+      cases i with
+      | zero =>
+        rw [BitVec.getLsbD_xor, BitVec.getLsbD_shiftLeft, laneIn]
+        simp
+      | succ j =>
+        rw [BitVec.getLsbD_xor, BitVec.getLsbD_shiftLeft, laneCin_bit add (j + 1) hi]
+        simp only [Nat.add_sub_cancel, decide_eq_true hi, decide_eq_false (show ¬ (j + 1 < 1) by omega),
+          Bool.not_false, Bool.true_and]
+        rw [BitVec.getLsbD_and, laneMask_bit j (by omega), hc, laneCarry, laneCarryOf_bit _ _ _ j (by omega)]
+        by_cases e : (j + 1) % 16 = 0
+        · rw [laneIn, ite_cond_eq_true _ _ (eq_true e), laneCin_bit add (j + 1) hi]
+          simp [e, show j % 16 = 15 by omega]
+        · rw [laneIn, ite_cond_eq_false _ _ (eq_false e)]
+          simp [e, show j % 16 ≠ 15 by omega]
+    simp only [BitVec.getLsbD_xor, BitVec.getLsbD_and, BitVec.getLsbD_zero, bitL]
+    rw [hc, laneCarry, laneCarryOf_bit _ _ _ i hi]
+    exact maj_row _ _ _
+  · rw [eqLin_sat_iff]
+    simp only [eval_xor, PanZk.Passkey.Sha256Slab.wd, eval_word, hX, hL, hs, laneSum, hc]
 
 /-! ## The accumulation as one uniform row block -/
 
@@ -240,6 +287,34 @@ theorem laneBlock_sound (add : Bool) (A : Nat × Nat) (n c : Nat) (w : Nat → B
   simp only [coordOf, accWord, laneSumAcc, Nat.one_mul]
   rw [show A.1 + A.2 * (i / 4) = A.1 + r * A.2 by simp only [r]; rw [Nat.mul_comm]]
   exact s
+
+/-- **The accumulation block holds** when word `r` of the carries, lane-local carries and sums
+holds `laneCarry`, its lane-local part and `laneSum` of accumulator word `r` and term word `r`. -/
+theorem laneBlock_complete (add : Bool) (A : Nat × Nat) (n c : Nat) (w : Nat → BitVec 64)
+    (h : ∀ r, r < 256 → w (c + r) = laneCarry add (w (accWord A r)) (w (n + r)) ∧
+      w (c + 256 + r) = w (c + r) &&& laneMask ∧
+      w (c + 512 + r) = laneSum add (w (accWord A r)) (w (n + r))) :
+    ∀ row ∈ (laneBlock add A n c).unrollAnd, row.Sat w := by
+  intro row hrow
+  obtain ⟨r, hr, hrow⟩ := List.mem_flatMap.1 hrow
+  obtain ⟨t, ht, rfl⟩ := List.mem_map.1 hrow
+  have hr : r < 256 := by simpa [laneBlock] using List.mem_range.1 hr
+  rw [UniformRowBlock.instAnd_sat]
+  have v : ∀ k off st, (laneBlock add A n c).refs[k]? = some (.affine off st) →
+      (laneBlock add A n c).view r w k = w (off + r * st) := by
+    intro k off st e
+    simp [UniformRowBlock.view, e, BlockRef.value]
+  obtain ⟨h1, h2, h3⟩ := h r hr
+  refine laneRows_complete add 0 (wd 1) 2 3 4 _ ?_ ?_ ?_ t ht
+  · rw [v 2 c 1 rfl, v 0 A.1 A.2 rfl, PanZk.Passkey.Sha256Slab.wd, eval_word, v 1 n 1 rfl]
+    simp only [Nat.mul_one]
+    rw [h1, accWord, Nat.mul_comm]
+  · rw [v 3 (c + 256) 1 rfl, v 2 c 1 rfl]
+    simp only [Nat.mul_one]
+    exact h2
+  · rw [v 4 (c + 512) 1 rfl, v 0 A.1 A.2 rfl, PanZk.Passkey.Sha256Slab.wd, eval_word, v 1 n 1 rfl]
+    simp only [Nat.mul_one]
+    rw [h3, accWord, Nat.mul_comm]
 
 /-! ## Root compressions as packed calls -/
 
@@ -409,5 +484,30 @@ theorem packRow_sound {lo hi p : Nat} {w : Nat → BitVec 64} (h : (packRow lo h
       BitVec.getLsbD_ushiftRight, m' i hi, s32, decide_eq_true hi, decide_eq_true (show 32 + i < 64 by omega),
       decide_eq_false (show ¬ 32 + i < 32 by omega), Nat.add_sub_cancel_left, Bool.not_false,
       Bool.true_and, Bool.and_true, Bool.and_false, Bool.false_and, Bool.false_xor]
+
+/-- The word packing two values: the low half of `lo`, the low half of `hi`. -/
+def packW (lo hi : BitVec 64) : BitVec 64 := (lo &&& 0xFFFFFFFF#64) ^^^ (hi <<< 32)
+
+theorem packRow_complete {lo hi p : Nat} {w : Nat → BitVec 64} (h : w p = packW (w lo) (w hi)) :
+    (packRow lo hi p).Sat w := by
+  show ((wd lo).eval w &&& (SlabLin.const 0xFFFFFFFF#64).eval w) ^^^
+    ((wd p).xor (SlabLin.shift hi (.sll 32))).eval w = 0#64
+  simp only [PanZk.Passkey.Sha256Slab.wd, eval_word, eval_const, eval_xor, eval_shift,
+    eval_sll _ _ (by decide : (32 : UInt8).toNat < 64), h, packW]
+  rw [show (32 : UInt8).toNat = 32 from rfl]
+  simp only [← BitVec.xor_assoc, BitVec.xor_self, BitVec.zero_xor]
+
+theorem hv_packW (lo hi : BitVec 64) : hv (packW lo hi) 0 = lo.setWidth 32 ∧ hv (packW lo hi) 1 = hi.setWidth 32 := by
+  have hr : (packRow 0 1 2).Sat (fun k => if k = 0 then lo else if k = 1 then hi else packW lo hi) :=
+    packRow_complete (by simp)
+  simpa using packRow_sound hr
+
+/-- **A packed instance holds** on output words packing the program's values at its input words'. -/
+theorem pinstSat_of (w : Nat → BitVec 64) (x : List Nat × List Nat)
+    (h : x.2.map w = Dsig.Compiler.SlabCall.packList (PanZk.Solana.Blake3Arx.prog.eval (unpackList (x.1.map w)))) :
+    PInstSat w x := by
+  unfold PInstSat
+  rw [h, Dsig.Compiler.SlabCall.unpack_packList]
+  simp [Dsig.Compiler.Arx.Prog.eval, PanZk.Solana.Blake3Arx.prog]
 
 end PanZk.Solana.LatticePack

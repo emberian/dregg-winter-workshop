@@ -15,8 +15,8 @@ accumulator words.
 * `chain_complete`: one hashed message: the pins and the instances, for any message, any
   initial value words and any outputs carrying `iterW` of its padded words.
 * `sha256_padWord`: the digest of the message is the digest of the last outputs.
-* `linkBlock_complete`: the byte-link block holds when message byte `32 + q` is byte `q mod 2`
-  of coordinate `q / 2`.
+* `linkBlock_complete`: the byte-link block holds when message byte `32 + q` is little-endian byte
+  `q mod 8` of the vector's word `q / 8` (four coordinates a word).
 * `digestBytes_inj`, `word_of_beBytes`: a digest is determined by its bytes, a word by its four.
 -/
 
@@ -29,8 +29,8 @@ open PanZk.Passkey.Sha256Slab (u wd u_ofNat)
 open PanZk.Passkey.Sha256Words
 open PanZk.Passkey.Sha256ArxChain
 open PanZk.Solana.ShaComplete
-open PanZk.Solana.BankStep (linkBlock linkTemplate)
-open PanZk.Solana.LatticeSlab (accAt)
+open PanZk.Solana.BankStep (linkBlock linkTemplate laneByteRow leByte leByte_bit)
+open PanZk.Solana.LatticePack (accWord)
 
 set_option autoImplicit false
 
@@ -102,36 +102,52 @@ theorem padWord_digest (h : Vector UInt32 8) (rest : List UInt8) (L n j : Nat) (
 
 /-! ## The byte links of a vector -/
 
+/-- **A lane byte link holds on its byte.** -/
+theorem laneByteRow_complete {ia ka ib kb : Nat} {w : Nat → BitVec 64} (hka : ka < 4) (hkb : kb < 8)
+    (h : beByte (u (w ia)) ka = leByte (w ib) kb) : (laneByteRow ia ka ib kb).Sat w := by
+  have s8 : (UInt8.ofNat (8 * kb)).toNat = 8 * kb := by rw [UInt8.toNat_ofNat']; omega
+  show (((PanZk.Passkey.Sha256Slab.shr ia (8 * (3 - ka))).xor
+      (SlabLin.shift ib (.srl (UInt8.ofNat (8 * kb))))).eval w &&&
+    (SlabLin.const (BitVec.ofNat 64 255)).eval w) ^^^ SlabLin.zero.eval w = 0#64
+  rw [eval_const, eval_zero, eval_xor, eval_shift, eval_srl _ _ (by omega), s8]
+  apply BitVec.eq_of_getLsbD_eq
+  intro i hi
+  simp only [BitVec.getLsbD_xor, BitVec.getLsbD_and, BitVec.getLsbD_ofNat, BitVec.getLsbD_zero,
+    decide_eq_true hi, Bool.true_and, Bool.xor_false]
+  by_cases h8 : i < 8
+  · rw [shr_byte_bit w ia ka i hka h8, BitVec.getLsbD_ushiftRight, ← leByte_bit _ kb i h8, h]
+    simp
+  · rw [testBit_lt_256 255 i (by decide) (by omega)]
+    simp
+
 /-- **The byte-link block holds** when message byte `32 + q` (byte `q mod 4` of message word
-`m0 + q / 4`) is byte `3 - q mod 2` of coordinate `q / 2` of the accumulator `A`. -/
+`m0 + q / 4`) is little-endian byte `q mod 8` of word `q / 8` of the accumulator `A`. -/
 theorem linkBlock_complete (A : Nat × Nat) (m0 : Nat) (w : Nat → BitVec 64)
-    (h : ∀ q (hq : q < 2048), beByte (u (w (m0 + q / 4))) (q % 4) =
-      beByte (u (w (accAt A ⟨q / 2, by omega⟩))) (3 - q % 2)) :
+    (h : ∀ q, q < 2048 → beByte (u (w (m0 + q / 4))) (q % 4) = leByte (w (accWord A (q / 8))) (q % 8)) :
     ∀ r ∈ (linkBlock A m0).unrollAnd, r.Sat w := by
   intro row hrow
   obtain ⟨ρ, hρ, hrow⟩ := List.mem_flatMap.1 hrow
   obtain ⟨t, ht, rfl⟩ := List.mem_map.1 hrow
-  have hρ : ρ < 512 := by simpa [linkBlock] using List.mem_range.1 hρ
+  have hρ : ρ < 256 := by simpa [linkBlock] using List.mem_range.1 hρ
   rw [Dsig.Compiler.SlabGadgets.UniformRowBlock.instAnd_sat]
   obtain ⟨e, he, rfl⟩ := List.mem_map.1 (show t ∈ linkTemplate from ht)
   have he := List.mem_range.1 he
-  refine linkByteRow_complete he (by omega) ?_
-  have hq := h (4 * ρ + e) (by omega)
-  rw [show (4 * ρ + e) / 4 = ρ by omega, show (4 * ρ + e) % 4 = e by omega,
-    show (4 * ρ + e) % 2 = e % 2 by omega] at hq
-  have v0 : (linkBlock A m0).view ρ w 0 = w (m0 + ρ) := by
-    simp [UniformRowBlock.view, linkBlock, BlockRef.value]
-  have v1 : (linkBlock A m0).view ρ w (1 + e / 2) = w (accAt A ⟨(4 * ρ + e) / 2, by omega⟩) := by
-    rcases (by omega : e / 2 = 0 ∨ e / 2 = 1) with e2 | e2
-    · rw [e2]
+  refine laneByteRow_complete (Nat.mod_lt _ (by decide)) he ?_
+  have hq := h (8 * ρ + e) (by omega)
+  rw [show (8 * ρ + e) / 8 = ρ by omega, show (8 * ρ + e) % 8 = e by omega,
+    show (8 * ρ + e) % 4 = e % 4 by omega] at hq
+  have v2 : (linkBlock A m0).view ρ w 2 = w (accWord A ρ) := by
+    simp [UniformRowBlock.view, linkBlock, BlockRef.value, accWord, Nat.mul_comm]
+  have v0 : (linkBlock A m0).view ρ w (e / 4) = w (m0 + (8 * ρ + e) / 4) := by
+    rcases (by omega : e / 4 = 0 ∨ e / 4 = 1) with e4 | e4
+    · rw [e4]
+      simp only [UniformRowBlock.view, linkBlock, List.getElem?_cons_zero, BlockRef.value]
+      congr 1; omega
+    · rw [e4]
       simp only [UniformRowBlock.view, linkBlock, List.getElem?_cons_succ, List.getElem?_cons_zero,
-        BlockRef.value, accAt]
-      congr 1; rw [show (4 * ρ + e) / 2 = 2 * ρ by omega]; ac_rfl
-    · rw [e2]
-      simp only [UniformRowBlock.view, linkBlock, List.getElem?_cons_succ, List.getElem?_cons_zero,
-        BlockRef.value, accAt]
-      congr 1; rw [show (4 * ρ + e) / 2 = 2 * ρ + 1 by omega, Nat.mul_add, Nat.mul_one]; ac_rfl
-  rw [v0, v1]
+        BlockRef.value]
+      congr 1; omega
+  rw [v0, v2]
   exact hq
 
 #assert_std_axioms digestBytes_inj chain_complete sha256_padWord padWord_digest linkBlock_complete

@@ -10,9 +10,10 @@ written twice, and inside the region an instance reads only words an earlier ins
 `fill_sat`: then every instance holds on every trace that agrees with the run inside the region
 and with the starting trace, in the low 32 bits, on the words read outside it.
 
-`treeFill_of_order` applies this to one image's BLAKE3 compressions: `TermComplete.TreeFill`
-holds once `termInsts` closes in that sense for every length (`TreeOrder`), a statement about the
-instance list alone that `decide` checks for any one length.
+`treeFill_of_order` applies this to one image's BLAKE3 compressions below the root:
+`TermComplete.TreeFill` holds once `termInsts` closes in that sense for every length and the root
+output names only words in the base or the region (`TreeOrder`), a statement about the layout
+alone that `treeOrderB` checks for any one length and base.
 -/
 
 namespace PanZk.Solana.ArxFill
@@ -107,69 +108,57 @@ theorem fill_sat (F : List (BitVec 32) → List (BitVec 32)) (m : Nat) (hF : ∀
 
 /-! ## One image's compressions -/
 
-/-- The words one image's compressions read outside the words they write: a constant, an image
-word, a chunk counter. -/
-def InBase (len b r : Nat) : Prop :=
-  (b ≤ r ∧ r < b + constCount + 8) ∨ (imageBase b ≤ r ∧ 4 * (r - imageBase b) < len) ∨
-    (xconstBase len b ≤ r ∧ r < xconstBase len b + chunkCount len)
-
-/-- **The run order of every image's compressions closes**: they write from `rootBase` to
+/-- **The run order of every image's compressions closes**: they write from `levelBase` to
 `accBase`, each word once, each reading there only what an earlier one wrote, and elsewhere only
-constants, image words and chunk counters. A statement about `termInsts` alone. -/
+constants (at a base `cb` before the term), image words and chunk counters; and the root output
+names only such words. A statement about `termInsts` and `termOut` alone. -/
 def TreeOrder : Prop :=
-  ∀ len b : Nat, 0 < len → len ≤ 2 ^ 32 →
-    Order (rootBase len b) (accBase len b) [] (termInsts len b) ∧
-      ∀ x ∈ termInsts len b, ∀ r ∈ x.1, (r < rootBase len b ∨ accBase len b ≤ r) → InBase len b r
-
-/-- The words an image's compressions start from: constants, image words, counters. -/
-def baseVal (len b : Nat) (img : List UInt8) (k : Nat) : BitVec 64 :=
-  if b ≤ k ∧ k < b + constCount then BitVec.ofNat 64 (k - b)
-  else if b + constCount ≤ k ∧ k < b + constCount + 8 then
-    BitVec.ofNat 64 (PanZk.Solana.Blake3.iv[k - (b + constCount)]!).toNat
-  else if imageBase b ≤ k ∧ 4 * (k - imageBase b) < len then ofU (leWord img (k - imageBase b))
-  else BitVec.ofNat 64 (k - xconstBase len b)
+  ∀ len cb b : Nat, 0 < len → len ≤ 2 ^ 32 → cb + constWords ≤ b →
+    (Order (levelBase len b) (accBase len b) [] (termInsts len cb b) ∧
+      ∀ x ∈ termInsts len cb b, ∀ r ∈ x.1, (r < levelBase len b ∨ accBase len b ≤ r) → InBase len cb b r) ∧
+    ∀ k ∈ outLocs (termOut len cb b), InBase len cb b k ∨ (levelBase len b ≤ k ∧ k < accBase len b)
 
 theorem prog_length (v : List (BitVec 32)) : (PanZk.Solana.Blake3Arx.prog.eval v).length = 16 := by
   simp [Dsig.Compiler.Arx.Prog.eval, PanZk.Solana.Blake3Arx.prog]
 
 /-- The run's values: every compression of the image run in order from its base words. -/
-def fill0 (len b : Nat) (img : List UInt8) : Nat → BitVec 64 :=
-  fillRun PanZk.Solana.Blake3Arx.prog.eval (termInsts len b) (baseVal len b img)
+def fill0 (len cb b : Nat) (img : List UInt8) : Nat → BitVec 64 :=
+  fillRun PanZk.Solana.Blake3Arx.prog.eval (termInsts len cb b) (baseVal len cb b img)
 
 /-- **One image's compressions hold on the run** when their order closes at that length and base. -/
-theorem insts_of_order (len b : Nat) (img : List UInt8)
-    (h : Order (rootBase len b) (accBase len b) [] (termInsts len b) ∧
-      ∀ x ∈ termInsts len b, ∀ r ∈ x.1, (r < rootBase len b ∨ accBase len b ≤ r) → InBase len b r)
-    (w : Nat → BitVec 64) (base : TermBase len w b img)
-    (agree : ∀ k, rootBase len b ≤ k → k < accBase len b → w k = fill0 len b img k) :
-    ∀ x ∈ termInsts len b, InstSat w x := by
+theorem insts_of_order (len cb b : Nat) (img : List UInt8) (hcb : cb + constWords ≤ b)
+    (h : Order (levelBase len b) (accBase len b) [] (termInsts len cb b) ∧
+      ∀ x ∈ termInsts len cb b, ∀ r ∈ x.1, (r < levelBase len b ∨ accBase len b ≤ r) → InBase len cb b r)
+    (w : Nat → BitVec 64) (base : TermBase len w cb b img)
+    (agree : ∀ k, levelBase len b ≤ k → k < accBase len b → w k = fill0 len cb b img k) :
+    ∀ x ∈ termInsts len cb b, InstSat w x := by
   obtain ⟨ord, inb⟩ := h
-  have lay : imageBase b = b + constCount + 8 ∧
-      imageBase b + len / 4 + 2 = rootBase len b ∧ rootBase len b ≤ accBase len b ∧
-      accBase len b + 2048 = xconstBase len b := by
-    refine ⟨?_, ?_, ?_, ?_⟩ <;>
-      simp only [imageBase, rootBase, levelBase, chunkBase, accBase, xconstBase, constWords, imageWords,
+  have lay : imageBase b = b ∧ imageBase b + len / 4 + 2 ≤ levelBase len b ∧
+      levelBase len b ≤ accBase len b ∧ accBase len b + 768 = xconstBase len b := by
+    refine ⟨rfl, ?_, ?_, ?_⟩ <;>
+      simp only [imageBase, packBase, rootBase, levelBase, chunkBase, accBase, xconstBase, imageWords,
         compWords] <;> omega
   have cc : constCount = 80 := rfl
+  have cw : constWords = 88 := rfl
   intro x hx
-  refine fill_sat _ 16 prog_length _ _ (termInsts len b) [] (baseVal len b img) w ord
-    (fun y hy => (termInsts_isInst len b y hy).shape.2) agree ?_ x hx
+  refine fill_sat _ 16 prog_length _ _ (termInsts len cb b) [] (baseVal len cb b img) w ord
+    (fun y hy => (termInsts_isInst len cb b y hy).shape.2) agree ?_ x hx
   intro y hy r hry out
   rw [low, low]
   apply BitVec.eq_of_toNat_eq
   rw [BitVec.toNat_setWidth, BitVec.toNat_setWidth]
-  show (u (w r)).toNat = (u (baseVal len b img r)).toNat
+  show (u (w r)).toNat = (u (baseVal len cb b img r)).toNat
   congr 1
   rcases inb y hy r hry out with c | c | c
   · rw [baseVal]
-    by_cases s : r < b + constCount
-    · have e := base.consts.small (r - b) (by omega)
-      rw [show b + (r - b) = r by omega] at e
+    by_cases s : r < cb + constCount
+    · have e := base.consts.small (r - cb) (by omega)
+      rw [show cb + (r - cb) = r by omega] at e
       rw [if_pos ⟨c.1, s⟩, u_ofNat, e]
-    · rw [if_neg (by omega), if_pos ⟨by omega, c.2⟩, u_ofNat, UInt32.ofNat_toNat]
-      have := base.consts.ivFull ⟨r - (b + constCount), by omega⟩
-      rw [show b + constCount + (r - (b + constCount)) = r by omega] at this
-      rw [this, getElem!_pos PanZk.Solana.Blake3.iv (r - (b + constCount)) (by omega)]
+    · rw [if_neg (by omega), if_pos ⟨by omega, by omega⟩, u_ofNat, UInt32.ofNat_toNat]
+      have := base.consts.ivFull ⟨r - (cb + constCount), by omega⟩
+      rw [show cb + constCount + (r - (cb + constCount)) = r by omega] at this
+      rw [this, getElem!_pos PanZk.Solana.Blake3.iv (r - (cb + constCount)) (by omega)]
       rfl
   · rw [baseVal, if_neg (by omega), if_neg (by omega), if_pos c, u_ofU]
     have := base.image (r - imageBase b) c.2
@@ -180,8 +169,9 @@ theorem insts_of_order (len b : Nat) (img : List UInt8)
 
 /-- **`TreeFill` from the run order.** -/
 theorem treeFill_of_order (h : TreeOrder) : TreeFill :=
-  ⟨fun len b img => fill0 len b img, fun len b img hl hl' _ w base agree =>
-    insts_of_order len b img (h len b hl hl') w base agree⟩
+  ⟨fun len cb b img => fill0 len cb b img, fun len cb b img hl hl' _ hcb =>
+    ⟨fun w base agree => insts_of_order len cb b img hcb (h len cb b hl hl' hcb).1 w base agree,
+     (h len cb b hl hl' hcb).2⟩⟩
 
 /-! ## The order as a check -/
 
@@ -206,34 +196,48 @@ theorem order_of_orderB (lo hi : Nat) : ∀ (done : List Nat) (xs : List Inst),
       · simp_all
       · simpa using e
 
-def inBaseB (len b r : Nat) : Bool :=
-  (b ≤ r && r < b + constCount + 8) || (imageBase b ≤ r && 4 * (r - imageBase b) < len) ||
+def inBaseB (len cb b r : Nat) : Bool :=
+  (cb ≤ r && r < cb + constWords) || (imageBase b ≤ r && 4 * (r - imageBase b) < len) ||
     (xconstBase len b ≤ r && r < xconstBase len b + chunkCount len)
 
-/-- `TreeOrder` at one length and base, as a check. -/
-def treeOrderB (len b : Nat) : Bool :=
-  orderB (rootBase len b) (accBase len b) [] (termInsts len b) &&
-    (termInsts len b).all fun x => x.1.all fun r => !(r < rootBase len b || accBase len b ≤ r) || inBaseB len b r
+theorem inBase_of (len cb b r : Nat) (h : inBaseB len cb b r = true) : InBase len cb b r := by
+  simp only [inBaseB, Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq] at h
+  rcases h with (e | e) | e
+  · exact .inl e
+  · exact .inr (.inl e)
+  · exact .inr (.inr e)
 
-theorem treeOrder_of_check (len b : Nat) (h : treeOrderB len b = true) :
-    Order (rootBase len b) (accBase len b) [] (termInsts len b) ∧
-      ∀ x ∈ termInsts len b, ∀ r ∈ x.1, (r < rootBase len b ∨ accBase len b ≤ r) → InBase len b r := by
-  simp only [treeOrderB, Bool.and_eq_true, List.all_eq_true] at h
-  refine ⟨order_of_orderB _ _ _ _ h.1, fun x hx r hr out => ?_⟩
-  have := h.2 x hx r hr
-  simp only [inBaseB, Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq, Bool.not_eq_true',
-    Bool.or_eq_false_iff, decide_eq_false_iff_not, Nat.not_lt] at this
-  unfold InBase
-  rcases this with ⟨a, b'⟩ | e
-  · omega
-  · rcases e with (e | e) | e
-    · exact .inl e
-    · exact .inr (.inl e)
-    · exact .inr (.inr e)
+/-- `TreeOrder` at one length, constant base and term base, as a check. -/
+def treeOrderB (len cb b : Nat) : Bool :=
+  decide (cb + constWords ≤ b) &&
+  orderB (levelBase len b) (accBase len b) [] (termInsts len cb b) &&
+    (termInsts len cb b).all (fun x => x.1.all fun r =>
+      !(r < levelBase len b || accBase len b ≤ r) || inBaseB len cb b r) &&
+    (outLocs (termOut len cb b)).all fun k => inBaseB len cb b k || (levelBase len b ≤ k && k < accBase len b)
 
--- The order closes on these lengths, at two bases.
+theorem treeOrder_of_check (len cb b : Nat) (h : treeOrderB len cb b = true) :
+    cb + constWords ≤ b ∧
+    (Order (levelBase len b) (accBase len b) [] (termInsts len cb b) ∧
+      ∀ x ∈ termInsts len cb b, ∀ r ∈ x.1, (r < levelBase len b ∨ accBase len b ≤ r) → InBase len cb b r) ∧
+    ∀ k ∈ outLocs (termOut len cb b), InBase len cb b k ∨ (levelBase len b ≤ k ∧ k < accBase len b) := by
+  simp only [treeOrderB, Bool.and_eq_true, List.all_eq_true, decide_eq_true_eq] at h
+  obtain ⟨⟨⟨hcb, ho⟩, hr⟩, hl⟩ := h
+  refine ⟨hcb, ⟨order_of_orderB _ _ _ _ ho, fun x hx r hr' out => ?_⟩, fun k hk => ?_⟩
+  · have := hr x hx r hr'
+    simp only [Bool.or_eq_true, Bool.not_eq_true', Bool.or_eq_false_iff, decide_eq_false_iff_not,
+      Nat.not_lt] at this
+    rcases this with ⟨a, b'⟩ | e
+    · omega
+    · exact inBase_of _ _ _ _ e
+  · have := hl k hk
+    simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq] at this
+    rcases this with e | e
+    · exact .inl (inBase_of _ _ _ _ e)
+    · exact .inr e
+
+-- The order closes on these lengths, at two term bases after the constants.
 #guard [73, 74, 76, 174, 1023, 1024, 1025, 2048, 2049, 3000, 3073, 4097, 9000].all fun len =>
-  treeOrderB len 0 && treeOrderB len 7
+  treeOrderB len 0 constWords && treeOrderB len 7 1000
 
 #assert_std_axioms fill_sat treeFill_of_order order_of_orderB treeOrder_of_check
 
