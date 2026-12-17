@@ -30,6 +30,22 @@ def eqProd (o : F) : List F → List F → F
   | x :: xs, y :: ys => (o + x + y) * eqProd o xs ys
   | _, _ => 1
 
+/-- `Π xs`. -/
+def listProd (xs : List F) : F := xs.foldr (· * ·) 1
+
+/-- `Σ_k g^k x_k`, by Horner's rule. -/
+def hornerEval (g : F) : List F → F
+  | [] => 0
+  | x :: xs => x + g * hornerEval g xs
+
+/-- A Horner fold over a reversed list, from a last element `y`. -/
+theorem hornerEval_append (g y : F) : ∀ xs : List F,
+    hornerEval g (xs ++ [y]) = (xs.reverse).foldl (fun a x => g * a + x) y
+  | [] => by simp [hornerEval]; grind
+  | x :: xs => by
+    simp only [List.cons_append, hornerEval, List.reverse_cons, List.foldl_append, List.foldl_cons,
+      List.foldl_nil, hornerEval_append g y xs]; grind
+
 end spec
 
 /-! ## Cells of `main` -/
@@ -149,5 +165,56 @@ theorem ofList_eval {α β : Type} (inst : List Nat → List Nat → α → β) 
     ∀ xs : List α, (ofList xs).eval inst ps env = xs.map (inst ps env)
   | [] => rfl
   | x :: xs => by simp only [ofList, Many.eval, List.map_cons, ofList_eval inst env xs]; rfl
+
+
+theorem allHold_append (a b : List TRow) :
+    AllHold (d := d) (w := w) (ps := ps) (a ++ b) ↔
+      AllHold (d := d) (w := w) (ps := ps) a ∧ AllHold (d := d) (w := w) (ps := ps) b := by
+  simp only [AllHold, List.mem_append]
+  exact ⟨fun h => ⟨fun r hr => h r (Or.inl hr), fun r hr => h r (Or.inr hr)⟩,
+    fun h r hr => hr.elim (h.1 r) (h.2 r)⟩
+
+theorem allHold_cons (r : TRow) (rs : List TRow) :
+    AllHold (d := d) (w := w) (ps := ps) (r :: rs) ↔
+      (r.inst ps []).Holds d 9 w ∧ AllHold (d := d) (w := w) (ps := ps) rs := by
+  simp [AllHold]
+
+/-- The rows of `eqRows` make its result the equality product. -/
+theorem eqRows_spec (hd : d.Lawful) (xs ys : List Ex) (n : Nat) (hl : 0 < min xs.length ys.length)
+    (h : AllHold (d := d) (w := w) (ps := ps) (eqRows xs ys n).1) :
+    val d w ps (eqRows xs ys n).2 = eqProd (T d one) (xs.map (V d w ps)) (ys.map (V d w ps)) := by
+  simp only [eqRows] at h ⊢
+  rw [prod_spec hd _ _ _ h, foldl_mul, ← factors_prod]
+  cases hc : eqFactors xs ys with
+  | nil =>
+    have := congrArg List.length hc
+    simp only [eqFactors, List.length_map, List.length_zip, List.length_nil] at this; omega
+  | cons f0 rest => simp only [List.headD_cons, List.tail_cons, List.foldr_cons]
+
+/-- The rows of `prodRows` make its result the product of its slots. -/
+theorem prodRows_spec (hd : d.Lawful) (x : Ex) (xs : List Ex) (n : Nat)
+    (h : AllHold (d := d) (w := w) (ps := ps) (prodRows (x :: xs) n).1) :
+    val d w ps (prodRows (x :: xs) n).2 = listProd ((x :: xs).map (V d w ps)) := by
+  simp only [prodRows, List.headD_cons, List.tail_cons] at h ⊢
+  rw [prod_spec hd _ _ _ h, foldl_mul, val_one hd]
+  simp only [List.map_cons, listProd, List.foldr_cons, List.foldr_map]
+  congr 1
+  induction xs with
+  | nil => rfl
+  | cons y ys => simp only [List.foldr_cons, val_one hd]
+
+/-- The rows of `horner` fold `acc := gamma * acc + x` over the list. -/
+theorem horner_spec (hd : d.Lawful) (g : Ex) : ∀ (xs : List Ex) (acc : SL) (n : Nat),
+    AllHold (d := d) (w := w) (ps := ps) (horner g xs acc n).1 →
+    val d w ps (horner g xs acc n).2 =
+      xs.foldl (fun a x => V d w ps g * a + V d w ps x) (val d w ps acc)
+  | [], _, _, _ => rfl
+  | x :: xs, acc, n, h => by
+    have h0 := gate_spec hd (sl [g]) acc (sl [x]) n (h _ (by simp [horner]))
+    have ih := horner_spec hd g xs (sl [.lit n]) (n + 1) (fun r hr => h r (by simp [horner, hr]))
+    simp only [horner, List.foldl_cons]
+    rw [ih, val_one hd]
+    have e : V d w ps (.lit n) = X d w n := rfl
+    rw [e, h0, val_one hd, val_one hd]
 
 end Dsig.Sheetpan.GatesSound

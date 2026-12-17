@@ -1,34 +1,50 @@
 //! Complete the three BinExtShout reductions in the SFR2 prefix.
 //! The recorder wires their starting claims and all transcript cells.
 //! The same t_val/read cells and IND_TARGET_WORD feed the mixed target.
+//!
+//! The rows are `Dsig.Sheetpan.Bs.template`, loaded from
+//! `descriptors/bs.spg`. `Dsig.Sheetpan.BsSound.finals` states that on
+//! every satisfying table `k_final = t_val * e_val`,
+//! `prod_final = eq(tau_i, r_i) * Π prod_finals`,
+//! `oh_final = (eq(tau_m, z_m) + Π tau_m Π z_m) * eq(tau_i2, z_i) * hot`, and
+//! the indicator target is `Σ_k gamma^k x_k` over the seven product and six
+//! one-hot finals.
 use super::standard_unified::{SEGMENT_VARS, Slots};
-use crate::structured::{RowBinExtLin as L, RowBinExtRegion as Region, RowBinExtTerm as T};
+use crate::lean_piece::{BS, Template, consts};
 use crate::unified::UnifiedStepSpec;
-use dsig_binfield::BinExt as E;
 use dsig_slab::{Layout, SegId};
+use std::sync::OnceLock;
+#[cfg(test)]
+use crate::structured::{RowBinExtLin as L, RowBinExtRegion as Region, RowBinExtTerm as T};
+#[cfg(test)]
+use dsig_binfield::BinExt as E;
 
+#[cfg(test)]
 const BASE: usize = 6000;
-pub const IND_TARGET_WORD: usize = 8 * (BASE + 99);
+pub const IND_TARGET_WORD: usize = 8 * consts::BS_IND_TARGET_SLOT;
+#[cfg(test)]
 const SLOT_VARS: usize = 9;
 
+/// Slot `slot` of `main` as a form, the way the hand-written rows address it.
+#[cfg(test)]
 pub(super) fn at(slot: usize) -> L {
-    frob(slot, 0)
-}
-
-pub(super) fn frob(slot: usize, exponent: u16) -> L {
     L::zero().with_term(T::fixed(
         (slot % (1 << SLOT_VARS)) as u32,
-        exponent,
+        0,
         (slot >> SLOT_VARS) as u32,
     ))
 }
 
+/// The hand-written row builder the Lean templates replaced, kept only for
+/// the comparison tests of the pieces that used it.
+#[cfg(test)]
 pub(super) struct Gates<'a> {
     pub(super) row: Region,
     words: &'a mut [u64],
     pub(super) next: usize,
 }
 
+#[cfg(test)]
 impl<'a> Gates<'a> {
     pub(super) fn new(main: SegId, words: &'a mut [u64], next: usize) -> Self {
         // The recorder checks canonical tails throughout this segment.
@@ -71,6 +87,25 @@ impl<'a> Gates<'a> {
     }
 }
 
+/// The parameter words of `Dsig.Sheetpan.Bs.template`.
+fn params(s: &Slots) -> Vec<u64> {
+    let mut ps = vec![
+        s.bs_t_val,
+        s.bs_e_val,
+        s.bs_k_final,
+        s.bs_prod_final,
+        s.bs_oh_final,
+        s.bs_beta,
+        s.bs_gamma_ind,
+    ];
+    ps.extend(s.bs_prod_finals);
+    ps.extend(s.bs_oh_finals);
+    for cells in [&s.bs_tau_i, &s.bs_r_i, &s.bs_tau_m, &s.bs_tau_i2, &s.bs_zp] {
+        ps.extend(cells.iter().copied());
+    }
+    ps.into_iter().map(|x| x as u64).collect()
+}
+
 pub fn finish(
     layout: &Layout,
     main: SegId,
@@ -93,6 +128,28 @@ pub fn finish(
     {
         return Err("SFR2 BinExtShout shape".into());
     }
+    static TEMPLATE: OnceLock<Result<Template, String>> = OnceLock::new();
+    TEMPLATE
+        .get_or_init(|| Template::decode(BS))
+        .as_ref()
+        .map_err(Clone::clone)?
+        .piece(&params(s))?
+        .install(layout, &[main], words, spec)
+}
+
+/// The rows as this file wrote them by hand before they came from Lean,
+/// kept only to compare the two registrations. Removed once compared.
+#[cfg(test)]
+mod hand {
+    use super::*;
+
+    pub(super) fn finish(
+        layout: &Layout,
+        main: SegId,
+        s: &Slots,
+        words: &mut [u64],
+        spec: &mut UnifiedStepSpec,
+    ) -> Result<(), String> {
     let mut g = Gates::new(main, &mut words[layout.word_range(main)], BASE);
     g.row
         .push_mul(0, 1, at(s.bs_t_val), at(s.bs_e_val), at(s.bs_k_final));
@@ -109,7 +166,7 @@ pub fn finish(
     let rows = g.eq(&s.bs_tau_i2, z_i);
     let mask = g.mul(all.xor_with(&absent), rows);
     let hot =
-        super::lookup::one_hot_poly(s.bs_oh_finals.map(at), at(s.bs_beta), |a, b| g.mul(a, b));
+        super::super::lookup::one_hot_poly(s.bs_oh_finals.map(at), at(s.bs_beta), |a, b| g.mul(a, b));
     g.row.push_mul(0, 1, mask, hot, at(s.bs_oh_final));
 
     // Gamma starts at power zero on the first product and continues
@@ -128,9 +185,57 @@ pub fn finish(
         acc,
         at(s.bs_prod_finals[0]),
     );
-    assert!(g.next <= IND_TARGET_WORD / 8);
     spec.binext_regions.push(g.row);
     Ok(())
+    }
+}
+
+/// The Lean template registers the hand rows: same spec digest, same
+/// filled table, for two slot assignments.
+#[test]
+fn lean_bs_rows_equal_the_hand_rows() {
+    use crate::transition::join::wrap::opening::empty;
+    use dsig_binfield::BinTranscript;
+    let layout = Layout::new(&[("main", SEGMENT_VARS)]).unwrap();
+    let main = layout.id("main").unwrap();
+    let mut tx = BinTranscript::new(b"bs-lean-hand");
+    for spread in [1, 41] {
+        let mut next = 0;
+        let mut fresh = || {
+            next += spread;
+            next % 5900
+        };
+        let mut many = |n: usize| (0..n).map(|_| fresh()).collect::<Vec<_>>();
+        let s = Slots {
+            bs_tau_i: many(10),
+            bs_r_i: many(10),
+            bs_r_k: many(14),
+            bs_tau_m: many(3),
+            bs_tau_i2: many(10),
+            bs_zp: many(13),
+            bs_e_val: many(1)[0],
+            bs_t_val: many(1)[0],
+            bs_beta: many(1)[0],
+            bs_gamma_ind: many(1)[0],
+            bs_prod_finals: many(7).try_into().unwrap(),
+            bs_oh_finals: many(6).try_into().unwrap(),
+            bs_k_final: many(1)[0],
+            bs_prod_final: many(1)[0],
+            bs_oh_final: many(1)[0],
+            ..Slots::default()
+        };
+        let mut words = vec![0; layout.words()];
+        let w = &mut words[layout.word_range(main)];
+        for i in 0..5900 {
+            Region::write_slot(w, 0, i, 0, tx.challenge_ext());
+        }
+        let mut other = words.clone();
+        let (mut a, mut b) = (empty(), empty());
+        finish(&layout, main, &s, &mut words, &mut a).unwrap();
+        hand::finish(&layout, main, &s, &mut other, &mut b).unwrap();
+        assert_eq!(a.spec_digest(), b.spec_digest(), "spread={spread}");
+        assert!(words == other, "spread={spread}");
+    }
 }
 
 #[test]
