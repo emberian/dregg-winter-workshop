@@ -162,9 +162,10 @@ set_option maxHeartbeats 1600000 in
     of the ELF (the loader and verifier accept it, the entry is 225 and the
     76 relocated words are those trjitt lifted) and any serialized input
     holding the circuit's pre-state images, the reference machine halts
-    with success after 76 instructions, returns zero, and leaves an input
-    buffer that serializes the circuit's post-state images. Every byte
-    outside the two balance words is unchanged.
+    with success after 76 instructions, returns zero, and leaves the input
+    buffer with the two balance words replaced by the circuit's: it
+    serializes the circuit's post-state images, and every byte outside the
+    two balance words is unchanged.
 
     `c` is discharged by `Trjitt.Decompile.SplToken.certify` on the program
     bytes, an executable check. `ser` is the runtime's serialization. -/
@@ -174,6 +175,8 @@ theorem executes {elf : ByteArray} (c : Certificate elf) (tok : Token w)
     ∃ out, runFuel c.prog sys (fuel + 76) (MainnetBench.scenarioVm c.image c.prog b cu r2) =
         .halt .ok out ∧
       out.getReg 0 = 0 ∧ out.cu = cu - 76 ∧
+      out.mem.input.data =
+        write64 (write64 b 160 (U (w (srcOutW + 9)))) 10664 (U (w (dstOutW + 9))) ∧
       Serialized n out.mem.input.data w srcOutW dstOutW ∧
       ∀ j, ¬within64 160 j → ¬within64 10664 j → out.mem.input.data.get! j = b.get! j := by
   have input := ownerInput tok ser
@@ -198,7 +201,7 @@ theorem executes {elf : ByteArray} (c : Certificate elf) (tok : Token w)
     rw [ser.dst.data 8 (by decide), U_add]
     exact congrArg U tok.credit.symm
   rw [debit, credit] at stores
-  refine ⟨_, run, rfl, rfl, ?_, ?_⟩
+  refine ⟨_, run, rfl, rfl, stores, ?_, ?_⟩
   · change Serialized n (transfer b 0x200001000).data w srcOutW dstOutW
     rw [stores]
     have sf := tok.srcFrame
@@ -363,8 +366,8 @@ private theorem view_out (w : Nat → Word) (i : Nat) (hi : i < 68) :
     of the emitted circuit, every certificate of the program bytes and every
     serialized input holding `s` and `x`: the reference machine run from the
     ELF entry halts with success after 76 instructions, returns zero, and
-    its input buffer holds `t` and `x`. Bytes outside the two balance words
-    are unchanged. -/
+    its input buffer is the one it received with the two balance words of
+    `t` stored at offsets 160 and 10664, which holds `t` and `x`. -/
 theorem relation_executes {s x t : List Word} (rel : Relation transferStep ports s x t)
     {elf : ByteArray} (c : Certificate elf) {n : UInt64} {b : ByteArray} (ser : Input n b s x)
     (sys : SyscallHandler) (cu : Int64) (fuel : Nat) (budget : 76 ≤ cu.toInt)
@@ -372,6 +375,7 @@ theorem relation_executes {s x t : List Word} (rel : Relation transferStep ports
     ∃ out, runFuel c.prog sys (fuel + 76) (MainnetBench.scenarioVm c.image c.prog b cu r2) =
         .halt .ok out ∧
       out.getReg 0 = 0 ∧ out.cu = cu - 76 ∧
+      out.mem.input.data = write64 (write64 b 160 (U (view t x 9))) 10664 (U (view t x 40)) ∧
       Input n out.mem.input.data t x ∧
       ∀ j, ¬within64 160 j → ¬within64 10664 j → out.mem.input.data.get! j = b.get! j := by
   obtain ⟨w, sat, _, rfl, rfl, rfl⟩ := rel
@@ -380,8 +384,10 @@ theorem relation_executes {s x t : List Word} (rel : Relation transferStep ports
     Serialized.congr (fun j hj => (view_in w (0 + j) (by omega)).symm)
       (fun j hj => (view_in w (31 + j) (by omega)).symm)
       (fun j hj => (view_in w (62 + j) (by omega)).symm) ser
-  obtain ⟨out, run, r0, left, post, frame⟩ := executes c tok pre sys cu fuel budget r2
-  refine ⟨out, run, r0, left, ?_, frame⟩
+  obtain ⟨out, run, r0, left, stores, post, frame⟩ := executes c tok pre sys cu fuel budget r2
+  refine ⟨out, run, r0, left, ?_, ?_, frame⟩
+  · rw [stores, view_out w 9 (by decide), view_out w 40 (by decide)]
+    rfl
   exact Serialized.congr
     (fun j hj => by rw [view_out w (0 + j) (by omega), ite_eq_left (by omega), Nat.zero_add])
     (fun j hj => by
@@ -398,6 +404,7 @@ def Ran (elf : ByteArray) (s x t : List Word) : Prop :=
       ∃ out, runFuel c.prog sys (fuel + 76) (MainnetBench.scenarioVm c.image c.prog b cu) =
           .halt .ok out ∧
         out.getReg 0 = 0 ∧ out.cu = cu - 76 ∧
+        out.mem.input.data = write64 (write64 b 160 (U (view t x 9))) 10664 (U (view t x 40)) ∧
         Input n out.mem.input.data t x ∧
         ∀ j, ¬within64 160 j → ¬within64 10664 j → out.mem.input.data.get! j = b.get! j
 
