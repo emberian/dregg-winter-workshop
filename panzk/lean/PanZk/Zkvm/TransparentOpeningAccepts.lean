@@ -34,7 +34,8 @@ open PanZk.Zkvm.TransparentDuplex (perm stateOf)
 (`bookChecked`), whose binding step is `bindProg (bindPairs ..)` on the opening's state, root and
 claim words of row `r` and whose opening is `openingBook r desc (4 + nRegions steps)` with its plan
 and row, in an accepted run over the real sponge, with `A` and `E` the absorbed and exports
-streams: when the open lemma holds of the arena (`Obligations`: the query phase's stages), the
+streams: when the open lemma holds of the arena (`Obligations`: the query phase's stages after
+`0` and the final codeword), the
 bound verifier accepts the proof the arena holds, against the six words of `A` from `rootPos` as
 the commitment root and the claim the closing step exported (`r.bitVars` coordinates and the value,
 six words apart from `claimOff`), resuming from any sponge state whose lanes are the state of the
@@ -44,8 +45,8 @@ coin and the nonce come from the derivation (`obligations_shape`, `obligations_c
 (`TransparentOpeningQuery.obligations_queries`), the column check
 (`TransparentOpeningField.obligations_cols`), the advice final evaluation
 (`TransparentOpeningFe.obligations_fe`), the advice `sigma` (`TransparentOpeningSig.obligations_sig`),
-the advice ring-switching weight (`TransparentOpeningW.obligations_w`), stage `0`'s opening to the
-root (`TransparentOpeningStage0.opening_root0`) and, from the advice values, the sum-check's end
+the advice ring-switching weight (`TransparentOpeningW.obligations_w`), stage `0`'s folds and its
+opening to the root (`TransparentOpeningStage0.opening_stage0`) and, from the advice values, the sum-check's end
 (`TransparentOpeningField.obligations_sumcheck`). Who discharges the hypotheses: `hop` and `hchk` are how
 `TransparentEmit.emit` builds and checks the book; `hder`, `hreg`, `hsel`, `hstatus` as in
 `TransparentDuplex.driver_sound_real`; `hobl` the open lemma, from the opening's entry
@@ -82,6 +83,8 @@ theorem opening_accepts (steps : List TransparentEmit.Step) (calls : List (Nat �
   obtain ⟨hplan, hco, hsh, hcalls⟩ := opening_chain steps calls op r desc rootPos claimOff hop hchk heap r0 hder hreg hsel
     hstatus
   obtain ⟨hne, hsum, -⟩ := queryChecked_facts _ _ (opening_queryChecked steps calls op r desc rootPos claimOff hop hchk)
+  have hst0 := TransparentOpeningStage0.opening_stage0 steps calls op r desc rootPos claimOff hop hchk heap r0 hder hreg
+    hsel hstatus ks fun j hj => by rw [hks j hj, hS j hj]
   exact verifyBound_of_obligations r heap (resumed ks) hne hsum
     (obligations_queries steps calls op r desc rootPos claimOff hop hchk heap r0 hder hreg hsel hstatus)
     (TransparentOpeningCoins.obligations_shape r heap hsh)
@@ -96,8 +99,7 @@ theorem opening_accepts (steps : List TransparentEmit.Step) (calls : List (Nat �
         hsel hstatus) (TransparentOpeningFe.obligations_fe steps calls op r desc rootPos claimOff hop hchk heap r0 hder
         hreg hsel hstatus) (TransparentOpeningW.obligations_w steps calls op r desc rootPos claimOff hop hchk heap r0 hder
         hreg hsel hstatus))
-    (TransparentOpeningStage0.opening_root0 steps calls op r desc rootPos claimOff hop hchk heap r0 hder hreg hsel
-      hstatus ks fun j hj => by rw [hks j hj, hS j hj]) hobl
+    hst0.1 hst0.2 hobl
 
 #assert_std_axioms opening_accepts
 

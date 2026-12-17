@@ -1,16 +1,19 @@
 import PanZk.Zkvm.TransparentOpeningLeaf0
 import PanZk.Zkvm.TransparentOpeningClimb
 
-/-! # Stage `0` reaches the root, from the derivation
+/-! # Stage `0` from the derivation: its folds and its opening to the root
 
-`opening_root0`: for the book the emitter writes, in an accepted run over the real sponge, the
-opening's stage `0` opens the leaves `(q, hashLeafGf 0 q f)` of its queries `q` (the query list's
+`opening_stage0`: for the book the emitter writes, in an accepted run over the real sponge, the
+opening's stage `0` opens the leaves `(q, hashLeafGf 48 0 q f)` of its queries `q` (the query list's
 cells) and base fibers `f` (`arenaProof`'s base symbols in chunks of `2 ^ f0`) to the root
-(`StagesOk`'s second conjunct). Stage `0`'s leaf chain (`leaf0_chain`) puts each query's leaf in
-the queue; its queries are increasing and nonempty (`obligations_queries`: the sorted,
-deduplicated sampled indices) and below `2 ^ h` (the coins draw them below `2 ^ (d0 - f0)`,
-`obligations_coins`), so the climb chain makes `rootFromOpening` of them the root
-(`TransparentOpeningClimb.opening_roots`). -/
+(`StagesOk`'s second conjunct), and its fold table (`fold0Tab`: the stage's table, or the final
+codeword's cells at the queries when it is the only stage) holds `foldFiber` of each base fiber on
+the arena's fold coins (`StagesOk`'s first conjunct). Stage `0`'s leaf chain (`leaf0_chain`) puts
+each query's leaf in the queue and checks each fiber's fold against the table; its queries are
+increasing and nonempty (`obligations_queries`: the sorted, deduplicated sampled indices) and below
+`2 ^ h` (the coins draw them below `2 ^ (d0 - f0)`, `obligations_coins`), so the climb chain makes
+`rootFromOpening` of them the root (`TransparentOpeningClimb.opening_roots`), and the challenges the
+leaf lanes read are the arena's fold coins (`foldCoins_getD`). -/
 
 namespace PanZk.Zkvm.TransparentOpeningStage0
 
@@ -24,8 +27,11 @@ open PanZk.Zkvm.TransparentOpeningQuery (StageCall hv)
 open PanZk.Zkvm.TransparentOpeningClimb (dig6 dig6_congr itemAt climbQ shl2_ofNat le64_wordBytes wordsBytes_flatMap)
 open PanZk.Zkvm.TransparentOpeningLeaf0 (ItemOk fibWords leaf0_chain)
 open PanZk.Zkvm.TransparentOpeningSponge (stAfter sponge_words)
-open PanZk.Zkvm.TransparentOpeningSound (queryList arenaProof stageOpening digestW hdrWord coinsAt)
-open Dsig.Spine.BinPcsVerify (increasing rootFromOpening hashLeafGf chunks d0 gfBytes leafAddr le64 Bytes)
+open PanZk.Zkvm.TransparentOpeningSound (queryList arenaProof stageOpening digestW hdrWord coinsAt fold0Tab tabVal
+  advVal pfcOf)
+open Dsig.Spine.BinPcsVerify (increasing rootFromOpening hashLeafGf chunks d0 gfBytes leafAddr le64 Bytes foldFiber
+  twBases wordVars totalFolds)
+open Dsig.Crypto.RingSwitchSubfield (ofLimb0)
 open Dsig.ConcreteSecurity.BinPcsPlan (Row)
 
 set_option autoImplicit false
@@ -170,12 +176,50 @@ theorem openingBook_leaf0 (r : Row) (desc : List Nat) (o : Nat) (hs : 0 < r.fold
 
 theorem openingPlan_isBound (r : Row) : (openingPlan r).isBound = true := rfl
 
-/-- **Stage `0` reaches the root, from the derivation.** For the book the emitter writes, in an
-accepted run over the real sponge, from any sponge state whose lanes are the arena's state words
-(as `TransparentOpeningEntry.obligations_coins` takes it): stage `0` opens the leaves of its queries
-(the query list) and base fibers (`arenaProof`'s) to the root at `rootWord r`. This is `StagesOk`'s
-second conjunct with `L 0 = queryList r heap`. Hypotheses as `TransparentOpeningEntry.opening_chain`'s. -/
-theorem opening_root0 (steps : List Step) (calls : List (Nat × Bool)) (op : Opening) (r : Row) (desc : List Nat)
+theorem shl1_add (x : BitVec 64) : (x <<< 1) + x = BitVec.ofNat 64 (3 * x.toNat) := by
+  apply BitVec.eq_of_toNat_eq
+  simp only [BitVec.toNat_add, BitVec.toNat_shiftLeft, BitVec.toNat_ofNat, Nat.shiftLeft_eq, Nat.pow_one]
+  omega
+
+/-- The fold rounds the arena holds (`coinsAt`'s first `totalFolds` pairs) are the field values at
+the fold challenges' positions. -/
+theorem foldCoins_getD (r : Row) (W : Nat → BitVec 64) (hsum : r.folds.sum = Dsig.Spine.BinPcsVerify.totalFolds r)
+    (j : Nat) (hj : j < r.folds.sum) :
+    (((coinsAt r W).rs.take (Dsig.Spine.BinPcsVerify.totalFolds r)).toArray).getD j
+        (Dsig.Piop.CommRingOps.zero, Dsig.Piop.CommRingOps.zero) =
+      (TransparentOpeningSound.extW W ((chalWordPos (openingPlan r) "alpha_j").getD j 0),
+        TransparentOpeningSound.extW W ((chalWordPos (openingPlan r) "beta_j").getD j 0)) := by
+  have hrs : (coinsAt r W).rs = (List.range r.folds.sum).map (fun j =>
+        (TransparentOpening.extN (fun k => (W ((TransparentOpening.coinPos r (openingPlan r)).getD k 0)).toNat)
+          (10 + 10 * j),
+        TransparentOpening.extN (fun k => (W ((TransparentOpening.coinPos r (openingPlan r)).getD k 0)).toNat)
+          (15 + 10 * j))) ++
+      (List.range r.finalVars).map (fun j =>
+        (TransparentOpening.extN (fun k => (W ((TransparentOpening.coinPos r (openingPlan r)).getD k 0)).toNat)
+          (10 + 10 * r.folds.sum + 5 * j), Dsig.Piop.CommRingOps.zero)) := rfl
+  have e : (((coinsAt r W).rs.take (Dsig.Spine.BinPcsVerify.totalFolds r)).toArray).getD j
+      (Dsig.Piop.CommRingOps.zero, Dsig.Piop.CommRingOps.zero) =
+      (coinsAt r W).rs.getD j (Dsig.Piop.CommRingOps.zero, Dsig.Piop.CommRingOps.zero) := by
+    rw [Array.getD_eq_getD_getElem?, List.getElem?_toArray, List.getElem?_take, ite_eq_left (by omega),
+      ← List.getD_eq_getElem?_getD]
+  rw [e, hrs, SpTri.getD_append_lt _ _ _ _ (by simpa using hj),
+    PanZk.Zkvm.TransparentReplay.getD_map_range _ _ _ _ hj]
+  exact Prod.ext (TransparentOpeningField.extN_of _ _ _ _ fun m hm => (TransparentOpeningField.coinPos_fold r (openingPlan r) j m hj hm).1)
+    (TransparentOpeningField.extN_of _ _ _ _ fun m hm => by
+      have := (TransparentOpeningField.coinPos_fold r (openingPlan r) j m hj hm).2
+      rw [show 10 + 10 * j + (5 + m) = 15 + 10 * j + m by omega] at this
+      exact this)
+
+#assert_std_axioms shl1_add foldCoins_getD
+
+/-- **Stage `0` from the derivation.** For the book the emitter writes, in an accepted run over the
+real sponge, from any sponge state whose lanes are the arena's state words (as
+`TransparentOpeningEntry.obligations_coins` takes it): stage `0`'s fold table (`fold0Tab`) holds the
+folds of the base fibers (`arenaProof`'s, in chunks of `2 ^ f0`) at its queries (the query list) on
+the arena's fold coins, and stage `0` opens the leaves of the queries and base fibers to the root at
+`rootWord r`. These are `StagesOk`'s first two conjuncts with `L 0 = queryList r heap` and
+`V 0 = fold0Tab r heap`. Hypotheses as `TransparentOpeningEntry.opening_chain`'s. -/
+theorem opening_stage0 (steps : List Step) (calls : List (Nat × Bool)) (op : Opening) (r : Row) (desc : List Nat)
     (rootPos claimOff : Nat)
     (hop : op = ⟨bindProg (bindPairs (TransparentEmit.drawnWords calls) rootPos claimOff r.bitVars
       (stateWord r) (rootWord r) (claimWord r)), openingBook r desc (4 + nRegions steps), openingPlan r, r⟩)
@@ -185,10 +229,14 @@ theorem opening_root0 (steps : List Step) (calls : List (Nat × Bool)) (op : Ope
     (hreg : r0.region = 0#64) (hsel : r0.arg1 = 0#64) (hstatus : r0.status = 0#64)
     (ks : Dsig.Emit.KeccakState)
     (hks : ∀ j < 25, (Dsig.Emit.getLaneKs ks j).toBitVec = heapStream heap 0#64 (stateWord r + j)) :
+    fold0Tab r heap = ((queryList r heap).zip (chunks (2 ^ r.folds.headD 0)
+      ((arenaProof r heap).openings.headD default).base)).map (fun (q, f) =>
+        foldFiber (twBases (d0 r) (wordVars r + 1)) (((coinsAt r (heapStream heap 0#64)).rs.take (totalFolds r)).toArray)
+          q (r.folds.headD 0) 0 (f.map ofLimb0)) ∧
     rootFromOpening 48 0 (d0 r - r.folds.headD 0) (((queryList r heap).zip (chunks (2 ^ r.folds.headD 0)
       ((arenaProof r heap).openings.headD default).base)).map fun (q, f) => (q, hashLeafGf 48 0 q f))
       ((arenaProof r heap).openings.headD default).sibs = some (digestW (heapStream heap 0#64) (rootWord r)) := by
-  obtain ⟨hne, -, hk, hh, hnq, hnqq, -, -, hsC⟩ := TransparentOpeningQuery.queryChecked_facts _ _
+  obtain ⟨hne, hsum, hk, hh, hnq, hnqq, -, -, hsC⟩ := TransparentOpeningQuery.queryChecked_facts _ _
     (TransparentOpeningQuery.opening_queryChecked steps calls op r desc rootPos claimOff hop hchk)
   obtain ⟨k0, ks', hks'⟩ := List.exists_cons_of_ne_nil hne
   have hlen : 0 < r.folds.length := by rw [hks']; simp
@@ -227,7 +275,8 @@ theorem opening_root0 (steps : List Step) (calls : List (Nat × Bool)) (op : Ope
     rw [hb 3 (by rw [hop]; exact hlt3) src hs' hid]
     simp only [hop]
     rw [e]
-  have hchain := leaf0_chain _ heap _ _ _ _ _ hsrc _ hrec rfl rfl
+  have hchain := leaf0_chain _ heap _ _ _ _ _ (by rw [hst0]; simp) (by rw [hst0]; dsimp only; omega)
+    (by rw [hst0]; exact hk0.1) hsrc _ hrec rfl rfl
   simp only [BitVec.toNat_ofNat, Nat.zero_mod, Nat.zero_le, true_implies] at hchain
   generalize hK : (heap (BitVec.ofNat 64 (openingPlan r).arena.kCell)).1.toNat = K
   have hKs : (Ks 0).toNat = K := by rw [hK0, hK]
@@ -259,13 +308,79 @@ theorem opening_root0 (steps : List Step) (calls : List (Nat × Bool)) (op : Ope
   -- stage 0's opening
   have hop0 : (arenaProof r heap).openings.headD default = stageOpening r (heapStream heap 0#64) K k0 0 := by
     simp [arenaProof, qpStages, hks', List.range_succ_eq_map, hK]
+  have hbase : (stageOpening r (heapStream heap 0#64) K k0 0).base = (List.range (K * 2 ^ k0)).map fun i =>
+      Dsig.BinField.GF2_64.ofNat (heapStream heap 0#64 (2 * (hv heap (openingPlan r).arena 0 4).toNat + i)).toNat := by
+    simp [stageOpening, hdrWord, hv]
   rw [hop0, hf0]
   clear hcall hb hsrc e hids hoc hsize hrec hcoins ht' hq
   rw [hst0] at hroot hchain
   simp only at hroot hchain
-  have hbase : (stageOpening r (heapStream heap 0#64) K k0 0).base = (List.range (K * 2 ^ k0)).map fun i =>
-      Dsig.BinField.GF2_64.ofNat (heapStream heap 0#64 (2 * (hv heap (openingPlan r).arena 0 4).toNat + i)).toNat := by
-    simp [stageOpening, hdrWord, hv]
+  refine ⟨?_, ?_⟩
+  -- stage 0's folds
+  · rw [hbase, chunks_range' _ _ (Nat.two_pow_pos _), hql, List.zip_map', List.map_map]
+    have hfc : ∀ j < K, (heap (BitVec.ofNat 64 ((openingPlan r).arena.sCell + j))).1.toNat < 2 ^ (d0 r - k0) →
+        advVal heap ((if 0 + 1 = (qpStages r (openingPlan r)).length then pfcOf r heap
+          else hv heap (openingPlan r).arena 0 7) +
+          BitVec.ofNat 64 (3 * (if decide ((qpStages r (openingPlan r)).length = 1) = true then
+            (heap (BitVec.ofNat 64 ((openingPlan r).arena.sCell + j))).1.toNat else j))) =
+        foldFiber (twBases (d0 r) (wordVars r + 1)) (((coinsAt r (heapStream heap 0#64)).rs.take (totalFolds r)).toArray)
+          (heap (BitVec.ofNat 64 ((openingPlan r).arena.sCell + j))).1.toNat k0 0
+          (((List.range (2 ^ k0)).map fun i => Dsig.BinField.GF2_64.ofNat
+            (heapStream heap 0#64 (2 * (hv heap (openingPlan r).arena 0 4).toNat + (j * 2 ^ k0 + i))).toNat).map
+            ofLimb0) := by
+      intro j hjK hqj
+      have hI := hchain j (Or.inr hjK)
+      unfold ItemOk at hI
+      simp only [List.getD_cons_zero, List.getD_cons_succ] at hI
+      obtain ⟨-, -, hF⟩ := hI
+      have hj64 : j < 2 ^ 64 := by omega
+      have hsa : BitVec.ofNat 64 j + BitVec.ofNat 64 (openingPlan r).arena.sCell =
+          BitVec.ofNat 64 ((openingPlan r).arena.sCell + j) := by
+        rw [Nat.add_comm, BitVec.ofNat_add]
+      rw [hsa, fibWords_eq heap _ j k0 hj64 hk0.1 hk0.2] at hF
+      have hF' := hF hqj
+      rw [shl1_add] at hF'
+      have hidx : (if decide ((qpStages r (openingPlan r)).length = 1) = true then
+          (heap (BitVec.ofNat 64 ((openingPlan r).arena.sCell + j))).1 else BitVec.ofNat 64 j).toNat =
+          if decide ((qpStages r (openingPlan r)).length = 1) = true then
+            (heap (BitVec.ofNat 64 ((openingPlan r).arena.sCell + j))).1.toNat else j := by
+        split
+        · rfl
+        · rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt hj64]
+      rw [hidx] at hF'
+      unfold pfcOf
+      rw [hF', List.map_map]
+      refine (TransparentOpeningFold.foldFiber_congr _ _
+        (((coinsAt r (heapStream heap 0#64)).rs.take (totalFolds r)).toArray) _ _ _ _ fun l hl => ?_).trans ?_
+      · rw [TransparentOpeningFold.chalArr_getD _ _ l (by simpa using hl), Nat.zero_add,
+          foldCoins_getD r _ hsum l (by rw [hks']; simp; omega)]
+        simp [show l < k0 by simpa using hl]
+      · rw [List.map_map]
+        rfl
+    have hlen1 : (qpStages r (openingPlan r)).length = r.folds.length := TransparentOpeningEntry.qpStages_length _ _
+    unfold fold0Tab
+    by_cases h1 : r.folds.length = 1
+    · rw [ite_eq_left h1, hql, List.map_map]
+      apply List.map_congr_left
+      intro j hj
+      have hjK := List.mem_range.mp hj
+      have hqj := hqlt _ (by rw [hql]; exact List.mem_map.mpr ⟨j, hj, rfl⟩)
+      have := hfc j hjK hqj
+      simp only [hlen1, h1, Nat.zero_add, ↓reduceIte, decide_true] at this
+      exact this
+    · rw [ite_eq_right h1, hK]
+      apply List.map_congr_left
+      intro j hj
+      have hjK := List.mem_range.mp hj
+      have hqj := hqlt _ (by rw [hql]; exact List.mem_map.mpr ⟨j, hj, rfl⟩)
+      have := hfc j hjK hqj
+      simp only [hlen1, Nat.zero_add, show ¬ (1 = r.folds.length) by omega, h1, ↓reduceIte, decide_false,
+        Bool.false_eq_true] at this
+      have hpf : BitVec.ofNat 64 (hdrWord r (heapStream heap 0#64) 0 7) = hv heap (openingPlan r).arena 0 7 := by
+        unfold hdrWord hv; simp
+      unfold tabVal
+      rw [hpf, this]
+      rfl
   have hsibs : (stageOpening r (heapStream heap 0#64) K k0 0).sibs = (List.range (hv heap (openingPlan r).arena 0 2).toNat).map
       fun i => digestW (heapStream heap 0#64) (2 * ((hv heap (openingPlan r).arena 0 3).toNat + 3 * i)) := by
     simp [stageOpening, hdrWord, hv]
@@ -283,7 +398,7 @@ theorem opening_root0 (steps : List Step) (calls : List (Nat × Bool)) (op : Ope
     have hI := hchain j (Or.inr hjK)
     unfold ItemOk at hI
     simp only [List.getD_cons_zero, List.getD_cons_succ] at hI
-    obtain ⟨hI0, hId⟩ := hI
+    obtain ⟨hI0, hId, -⟩ := hI
     have hj64 : j < 2 ^ 64 := by omega
     have hq4 : BitVec.ofNat 64 j <<< 2 = BitVec.ofNat 64 (4 * j) := by
       rw [shl2_ofNat, BitVec.toNat_ofNat, Nat.mod_eq_of_lt hj64]
@@ -317,6 +432,6 @@ theorem opening_root0 (steps : List Step) (calls : List (Nat × Bool)) (op : Ope
     obtain ⟨⟨q, f⟩, hm, rfl⟩ := List.mem_map.mp hx
     exact hqlt q (List.of_mem_zip hm).1
 
-#assert_std_axioms openingPlan_isBound opening_root0
+#assert_std_axioms openingPlan_isBound opening_stage0
 
 end PanZk.Zkvm.TransparentOpeningStage0
