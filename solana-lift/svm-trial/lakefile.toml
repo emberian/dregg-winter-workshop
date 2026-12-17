@@ -1,0 +1,14 @@
+name = "svmTrial"
+version = "0.1.0"
+defaultTargets = ["SvmTrial"]
+
+# Trial: does asymmetric-research/lean-svm (the Solana runtime specification, through the fork
+# emberian/ar-lean-svm at upstream 23b1d07, toolchain nightly-2026-11-17) build under this repository's Lean?
+# solana-lift/lean takes the dependency once this is green.
+[[lean_lib]]
+name = "SvmTrial"
+
+[[require]]
+name = "svm"
+git = "https://github.com/emberian/ar-lean-svm"
+rev = "23b1d07a9cd711a4a6f90e971d9ef19cdd4f9dd4"

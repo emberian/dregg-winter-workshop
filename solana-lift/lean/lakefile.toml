@@ -30,4 +30,12 @@ path = "../../dsig-v2/lean"
 [[require]]
 name = "trjitt"
 git = "https://github.com/emberian/trjitt.git"
-rev = "004e4e418f93f16aaae92b74cd2da0bb7d710b82"
+rev = "e4a1f9003384de8102abcfc6b11c193468cbaa6a"
+
+# The Solana runtime specification (asymmetric-research/lean-svm) through the
+# fork emberian/ar-lean-svm, at upstream 23b1d07. SolanaLift.Refine relates
+# trjitt's sBPF machine to its `Svm.step` and `Svm.run`.
+[[require]]
+name = "svm"
+git = "https://github.com/emberian/ar-lean-svm"
+rev = "23b1d07a9cd711a4a6f90e971d9ef19cdd4f9dd4"
