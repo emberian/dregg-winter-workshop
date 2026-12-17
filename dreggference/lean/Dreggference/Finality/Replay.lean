@@ -33,7 +33,7 @@ def historical (fixture binary trace : System.FilePath) : IO Unit := do
   let j ← document fixture
   let plan ← Mainnet.authenticate LiveHead.mainnetAnchor j binary
   let .cross first _ last := plan.route | throw (IO.userError "expected mainnet handoff")
-  let expected ← IO.ofExcept (Mainnet.word
+  let expected ← IO.ofExcept (LightJson.word
     (.str "0x86df9345961b5da27d7f75a1db0d95f1d04e2c28d6aaaf9d6d6c34da695054b3"))
   let _ ← publish (trace / "mainnet.head") LiveHead.mainnetAnchor plan expected.toList
   IO.println s!"Fulu handoff {first.vote.finalized} → {last.vote.finalized} with {first.vote.count}/{last.vote.count} selected positions and two verified BLS aggregates"
