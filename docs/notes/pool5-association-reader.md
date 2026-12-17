@@ -1,0 +1,69 @@
+# D12 association proofs at a fresh native receiver
+
+16 December 2026 · local CPU relay check · synthetic post-claim state
+
+A separate Rust process verified **the same direct D12 JoinSplit and
+both depth-six Qrom128 association proofs** from the browser's JSON
+and DRGJSB01 binary requests. The first run on the [paired supplier
+fixture](pool5-association-wire.md) used 3,924,944 and 2,944,306 bytes.
+One warm-artifact sample took 332 ms and 287 ms inside the daemon
+verification function. Those timings exclude request decoding, account
+lookup, settlement and the independent memo checks. The binary case ran
+second, so the difference does not establish a speedup.
+
+The [offline receiver](../../scripts/check-pool5-association-reader)
+compiles the current Rust binary decoder and extracts the daemon's
+`parse_joinsplit_request` and `verify_joinsplit_request` verbatim. It
+links the actual D12 wire verifier and PanZK association verifier. Its
+fixture accepts hex addresses only and independently validates both
+ordered v3 envelopes and the memo hash using the wire library. It checks
+equality of the raw proof payloads across both encodings. No browser keys,
+link salts or witness paths enter this process. Swapping the association
+proofs, reusing the first for the second slot, selecting a different
+profile or changing either policy root caused verification to refuse.
+
+## Which verifier runs
+
+1. The [web send flow](../../dreggference/web/src/main.ts) selects a
+   tree, proves the payment and uses fresh bus salts to bind each input
+   to a separate policy proof. On direct L1, the public recipient is the
+   relayer when the withdrawal is zero. The private destination remains
+   inside the note. A standalone proof with a zero public recipient
+   cannot be substituted for this request.
+2. The [relay](../../dreggference/crates/dreggference-node/src/bin/dreggfi-devnetd.rs)
+   derives terms from the selected scope, relayer, fees, recipient and
+   memo. It checks the Flat segmented-key D12 proof with
+   `verify_pool5_joinsplit_sbf`. For each input it matches the ordered
+   link, scope, bus schema, association depth, roots and Both mode.
+   It calls `verify_poi_micro_voleith` for each Qrom128 proof.
+   The convenient PanZK `Pool5JoinSplitWithPoiBundle` uses a different
+   depth-two JoinSplit and cannot stand in for this check.
+3. The running daemon additionally obtains live policy and capacity
+   from `joinsplit_context`, releases the lock during verification,
+   then checks policy freshness and unspent status under the lock in
+   `recheck_joinsplit`. The [program](../../dreggference/crates/dreggference-program/src/coreceipt_flash.rs)
+   consumes a JoinSplit receipt, checks the pool and applies live
+   effects. The relay's association proofs are host admission evidence.
+   The on-chain instruction carries their link commitments.
+
+This test uses a synthetic scope derived from the fixture's program,
+genesis and pool. It fixes the relayer independently, freezes the first
+JSON statement's association roots as the shared fixture policy and
+requires both encodings to match them. This cannot attest that an
+authority endorsed those roots or that a note remains unspent. It does
+not run the HTTP server, actual ledger, SBF or a transaction.
+
+## Reproduce
+
+Use the workshop's warm native Rust dependencies under
+`target/debug/deps`, the existing Solana wire tables and the release
+directory containing the compatible flate2 library. Set
+`POOL5_RELEASE_DEPS` to that path to override the workshop's warm
+`dww-eth-abi` location. The checker invokes rustc in a temporary
+directory and never runs Cargo.
+
+```sh
+work=$(mktemp -d)
+DSIG_THREADS=2 scripts/check-pool5-association-wire --fixture "$work"
+DSIG_THREADS=2 scripts/check-pool5-association-reader "$work"
+```
