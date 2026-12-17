@@ -249,9 +249,30 @@ exes_for() { # cargo json log, key: the test executables of the key's target sel
     }' "$1" "$2" | sort -u
 }
 
+# Workspace packages that depend (any dependency kind, transitively) on a library the workspace
+# check could not compile: "<package>\t<library>" lines. Their gates are blocked, not built.
+lib_blocked() { # loop log
+  grep -oE "could not compile \`[^\`]+\` \(lib\)" "$1" | cut -d'`' -f2 | sort -u > "$ST/libs-red"
+  [ -s "$ST/libs-red" ] || { : > "$ST/libs-blocked"; return; }
+  node -e '
+    const fs = require("fs"); const [metaF, redF] = process.argv.slice(1);
+    const meta = JSON.parse(fs.readFileSync(metaF, "utf8"));
+    const red = new Set(fs.readFileSync(redF, "utf8").split("\n").filter(Boolean));
+    const name = new Map(meta.packages.map(p => [p.id, p.name]));
+    const rev = new Map();
+    for (const n of meta.resolve.nodes) for (const d of n.deps) { if (!rev.has(d.pkg)) rev.set(d.pkg, []); rev.get(d.pkg).push(n.id); }
+    const cause = new Map();
+    for (const p of meta.packages) if (red.has(p.name)) {
+      const stack = [p.id];
+      while (stack.length) { const x = stack.pop(); for (const r of rev.get(x) || []) if (!cause.has(r)) { cause.set(r, p.name); stack.push(r); } }
+    }
+    for (const [id, c] of cause) if (!red.has(name.get(id))) console.log(name.get(id) + "\t" + c);' "$ST/metadata.json" "$ST/libs-red" > "$ST/libs-blocked"
+}
+
 select_gates() { # cycle loop-id: mark stale gates, write run.<cyc> (blocked ones are not run)
-  local cyc=$1 lid=$2 lane crate target features filters class env args line gid cname tn pat
+  local cyc=$1 lid=$2 lane crate target features filters class env args line gid cname tn pat dep
   : > "$ST/run.$cyc"
+  lib_blocked "$ST/logs/$lid.log"
   while IFS=$'\t' read -r lane crate target features filters class env args; do
     line="$lane	$crate	$target	$features	$filters	$class	$env	$args"; gid=$(gate_id "$line")
     gset "$gid" line "$line"
@@ -265,6 +286,10 @@ select_gates() { # cycle loop-id: mark stale gates, write run.<cyc> (blocked one
     if grep -qE "could not compile \`$cname\` \(($pat)\)" "$ST/logs/$lid.log"; then
       gset "$gid" status blocked; gset "$gid" cycle "$cyc"
       gset "$gid" note "$(grep -E "could not compile \`$cname\` \(($pat)\)" "$ST/logs/$lid.log" | head -1)"; continue
+    fi
+    dep=$(awk -F'\t' -v c="$cname" '$1==c{print $2; exit}' "$ST/libs-blocked")
+    if [ -n "$dep" ]; then
+      gset "$gid" status blocked; gset "$gid" cycle "$cyc"; gset "$gid" note "dependency $dep (lib) does not compile"; continue
     fi
     echo "$gid" >> "$ST/run.$cyc"
   done < <(gate_lines)
@@ -452,6 +477,7 @@ converge() {
     sync_to hbox "$(hroot hbox)/wt" > "$ST/changed.$cyc" &
     sync_to persvati "$(hroot persvati)/wt" > /dev/null &
     wait
+    touch "$ST/last-sync"
     cat "$ST/changed.$cyc" >> "$ST/changed.pending"; rm -f "$ST/changed.$cyc"
     if [ ! -s "$ST/changed.pending" ] && [ -f "$ST/cycle-done" ] && ! grep -qx 1 "$GS"/*/stale 2>/dev/null; then
       touch "$ST/cycle-idle"; progress "$cyc" "idle (tree unchanged, no stale gate)"; sleep 20; continue
@@ -566,6 +592,10 @@ case "${1:-}" in
   status)
     echo "service pid $(cat "$ST/serve.pid" 2>/dev/null) $(kill -0 "$(cat "$ST/serve.pid" 2>/dev/null)" 2>/dev/null && echo running || echo stopped)"
     cat "$ST/progress.txt" 2>/dev/null; cat "$ST/verdict.txt" 2>/dev/null ;;
-  stop) kill -- -"$(cat "$ST/serve.pid")" ;;
+  stop) # the service, then its unfinished jobs on both boxes (each PID file names timeout's group)
+    kill -- -"$(cat "$ST/serve.pid")"
+    for h in hbox persvati; do
+      hssh "$h" "cd $(hroot "$h")/logs/rust 2>/dev/null || exit 0; for f in *.pid; do i=\${f%.pid}; [ -f \$i.rc ] && continue; p=\$(cat \$f); [ -n \"\$(ps -o pid= -p \$p 2>/dev/null)\" ] || continue; echo \"$h: stopping \$i (\$p): \$(ps -o args= -p \$p | cut -c1-80)\"; kill -- -\$p; done" < /dev/null
+    done ;;
   *) sed -n '2,24p' "$0"; exit 2 ;;
 esac
