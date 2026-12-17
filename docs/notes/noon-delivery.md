@@ -2,6 +2,8 @@
 
 [Forelog](dark-coordination-forelog.md) · [Settlement fixture](../../dreggference/evm/test/NoonSeries.sol) · [Wallet exercise](../../dreggference/web/scripts/noon-wallet.mjs) · [Budget model](NoonDelivery.lean) · [Measurements](noon-delivery.json)
 
+[Follow-up on live and advance consent](noon-together.md) compares the original two payments with a single transfer agreed by the recipients.
+
 The question was whether a worker could spend a future payment *before* the institution knew who would ultimately supply the backing. On local Osaka Anvil, the worker received three units and paid one onward. After that, the issuer changed how the vault would meet the liability. None of the three holders needed to sign the change, replace a note or produce another proof.
 
 Changing the backing did change what one of the holders had to do. Whoever arrived first could be made responsible for collecting a second payment on behalf of everyone. A limit on that holder's resources turned a nominally solvent replacement into a change in the service.

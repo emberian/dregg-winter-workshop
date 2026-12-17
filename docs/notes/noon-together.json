@@ -1,0 +1,115 @@
+{
+  "noon": true,
+  "comparison": {
+    "serial": {
+      "entry": {
+        "calls": 2,
+        "proofMs": 17540,
+        "calldataBytes": 141000,
+        "gas": 22680494
+      },
+      "exit": {
+        "calls": 3,
+        "proofMs": 26485,
+        "calldataBytes": 191628,
+        "gas": 33270933
+      },
+      "test": {
+        "mode": "protected",
+        "locked": 10,
+        "firstGas": [
+          41177,
+          41177,
+          41177
+        ],
+        "limits": [
+          48178,
+          48178,
+          48178
+        ],
+        "capped": 3,
+        "redemptionOrders": 6,
+        "lateExits": 3
+      }
+    },
+    "together": {
+      "entry": {
+        "calls": 1,
+        "proofMs": 8848,
+        "calldataBytes": 70148,
+        "gas": 11354582
+      },
+      "exit": {
+        "calls": 3,
+        "proofMs": 26408,
+        "calldataBytes": 192204,
+        "gas": 33287115
+      },
+      "test": {
+        "mode": "protected",
+        "locked": 10,
+        "firstGas": [
+          41177,
+          41177,
+          41177
+        ],
+        "limits": [
+          48178,
+          48178,
+          48178
+        ],
+        "capped": 3,
+        "redemptionOrders": 6,
+        "lateExits": 3
+      }
+    },
+    "commonPositiveOutputs": 3,
+    "afterOnePublication": {
+      "serial": [
+        7,
+        3,
+        0
+      ],
+      "together": [
+        7,
+        2,
+        1
+      ]
+    },
+    "labMs": {
+      "sourcePreview": 1509,
+      "fourInvoices": 1673,
+      "workerSessionWithControls": 478,
+      "prepareWithControls": 877
+    },
+    "mail": {
+      "entry": {
+        "calls": 1,
+        "proofMs": 8897,
+        "calldataBytes": 70564,
+        "gas": 11365178
+      },
+      "reusedJoinedExits": 3,
+      "test": {
+        "mode": "protected",
+        "locked": 10,
+        "firstGas": [
+          41177,
+          41177,
+          41177
+        ],
+        "limits": [
+          48178,
+          48178,
+          48178
+        ],
+        "capped": 3,
+        "redemptionOrders": 6,
+        "lateExits": 3
+      }
+    },
+    "priorExitsRefused": 3,
+    "alternateSpendsRefused": 4,
+    "conditionalSignaturesPerDirectRoute": 2
+  }
+}

@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 
 // Executed inside exactly one holder's page. No previous note openings are
 // passed in. The first note uses the public series purchase salt.
-async function spend({vault:address, router, assetId, salt, next, send, destination, pin}) {
+async function spend({vault:address, router, assetId, salt, next, send, destination, pin, invoices, preview, approved}) {
   const {readEvmSnapshot} = await import("/src/evm-snapshot.ts");
   const {discoverUnspentEvmPayments,evmMemoHash} = await import("/src/evm-discovery.ts");
   const {bytesToHex,hexToBytes,randomBytes} = await import("/src/encoding.ts");
@@ -28,7 +28,20 @@ async function spend({vault:address, router, assetId, salt, next, send, destinat
   if(s.state!=="verified" || s.hash!==pin) throw Error("Unexpected settlement checkpoint");
   const empty = () => ({ownerRoot:new Uint8Array(32),amount:0n,salt:new Uint8Array(24)});
   let outputs, memo;
-  if (next) {
+  if (invoices) {
+    // A wallet assembles independently sealed standard DRGUMEM1 slots.
+    // It cannot check decryption for a peer. Each peer checked its own.
+    const self = await vault.descriptor();
+    outputs = invoices.map(i=>({ownerRoot:hexToBytes(i.owner,32),amount:i.amount,salt:hexToBytes(i.salt,24)}));
+    while (outputs.length<3) outputs.push({ownerRoot,amount:0n,salt:randomBytes(24)});
+    const blanks = Array.from({length:3},()=>({ownerRoot,amount:0n,salt:randomBytes(24)}));
+    memo = await vault.sealEvmMemo(s.poolScope,asset,blanks,[self,self,self]);
+    for (const [i,invoice] of invoices.entries()) {
+      if(bytesToHex(await vault.evmCommitment(asset,outputs[i]))!==invoice.commitment)
+        throw Error("Payment opening differs from invoice");
+      memo.set(hexToBytes(invoice.envelope,2126),8+2126*i);
+    }
+  } else if (next) {
     const self = await vault.descriptor();
     const recipients = [await vault.validateDescriptor(hexToBytes(next,1728)),self,self];
     if (send<=0n || send>=note.amount) throw Error("Expected a split");
@@ -40,13 +53,27 @@ async function spend({vault:address, router, assetId, salt, next, send, destinat
     memo = new Uint8Array();
   }
   const started = performance.now();
-  const result = await vault.proveEvmDirect({
+  // A fresh salt even on the dummy input changes the signed statement.
+  // Keep the proposed input inside Alice's live wallet during negotiation.
+  const input = approved ? window.fixture.proposal : {
     asset,poolScope:s.poolScope,root:s.root,
     inputs:[{index:s.indices[0],path:s.paths[0],note},
       {index:0,path:s.paths[1],note:{ownerRoot,amount:0n,salt:randomBytes(24)},dummy:true}],
-    outputs,withdrawal:next?0n:note.amount,
-    recipient:next?new Uint8Array(20):hexToBytes(destination,20),memoHash:evmMemoHash(memo),
-  });
+    outputs,withdrawal:destination?note.amount:0n,
+    recipient:destination?hexToBytes(destination,20):new Uint8Array(20),memoHash:evmMemoHash(memo),
+  };
+  if (preview) {
+    const statement = bytesToHex(await vault.previewEvm(input));
+    window.fixture.proposal = input;
+    return {statement,memo:bytesToHex(memo)};
+  }
+  if (approved) {
+    delete window.fixture.proposal;
+    if (!input || bytesToHex(await vault.previewEvm(input))!==approved ||
+        bytesToHex(input.memoHash)!==bytesToHex(evmMemoHash(memo)) || bytesToHex(s.root)!==bytesToHex(input.root))
+      throw Error("Payment proposal changed");
+  }
+  const result = await vault.proveEvmDirect(input);
   return {statement:bytesToHex(result.statement),proof:bytesToHex(result.proofBytes),
     memo:bytesToHex(memo),proofMs:Math.round(performance.now()-started)};
 }
@@ -133,39 +160,36 @@ export async function runNoon({rpc,transact,rows,reopen,vault,sig,word}) {
   await refuse(alice,series,buy);
   const packets = {};
   const proofStats = [];
-  const prove = async (name,i,details) => {
+  const prove = async (name,i,details,livePage) => {
     const pin = (await block()).hash;
-    const p = await wallet(users[i],page=>page.evaluate(spend,
-      {vault,router,assetId:word(series),pin,...details}));
+    const run = page=>page.evaluate(spend,{vault,router,assetId:word(series),pin,...details});
+    const p = livePage ? await run(livePage) : await wallet(users[i],run);
+    if (details.preview) return p;
     assert.equal(Buffer.from(p.proof.slice(0,16),"hex").toString(),"DWWP3S03");
     const data = rows.encode("spendDelivered(bytes,bytes,bytes)",p.statement,p.memo,p.proof);
     const asset = p.statement.slice(448,512);
     const amount = BigInt("0x"+p.statement.slice(512,576));
-    assert.equal(amount,details.next?0n:amounts[i]);
-    assert.equal(asset,details.next?word(0):word(series));
+    assert.equal(amount,details.destination?amounts[i]:0n);
+    assert.equal(asset,details.destination?word(series):word(0));
     const stat = {name,proofMs:p.proofMs,bytes:(data.length-2)/2,
       asset:asset===word(series)?"series":asset===word(0)?"zero":"other",withdrawn:Number(amount)};
     console.log(JSON.stringify(stat));
     proofStats.push(stat);
     packets[name] = data;
+    return p;
   };
   const sendSplit = async name => {
-    record(name,await tx(relay,router,packets[name]));
+    const accepted = record(name,await tx(relay,router,packets[name]));
     await refuse(relay,router,packets[name]);
     record(name+"Publish",await tx(name==="first"?worker:stranger,vault,sig("commitRoot()")));
     assert.equal(await bal(series,vault),10n);
+    return accepted;
   };
-  const afterSale = await snapshot();
-  const salePin = (await block()).hash;
-  await prove("first",0,{salt,next:await descriptor(users[1]),send:3n});
-  await sendSplit("first");
-  await prove("second",1,{next:await descriptor(users[2]),send:1n});
-  await sendSplit("second");
-  const current = (await block()).hash;
-  await assert.rejects(()=>wallet(users[1],page=>page.evaluate(spend,
-    {vault,router,assetId:word(series),pin:salePin,destination:worker})),/Unexpected settlement checkpoint/);
-  assert.equal((await block()).hash,current);
-  for(let i=0;i<3;i++) await prove("exit"+i,i,{destination:holders[i]});
+  async function exits() {
+    const out = [];
+    for(let i=0;i<3;i++) out.push(await prove("exit"+i,i,{destination:holders[i]}));
+    return out;
+  }
 
   // Reuse the very same five proof packets on controlled forks
   // of the same ledger. No fork reuses an authorization on a live network.
@@ -336,6 +360,31 @@ export async function runNoon({rpc,transact,rows,reopen,vault,sig,word}) {
     results.push(result);
     console.log(JSON.stringify(result));
   };
+  if(process.env.NOON_TOGETHER==="1") {
+    await restore(beforeSale);
+    record("protectedBuy",await tx(alice,series,protectedBuy));
+    assert.equal(await call(series,"requireDirect()"),1n);
+    const {compare} = await import("./noon-together.mjs");
+    const comparison = await compare({
+      scope:word(await call(vault,"poolScope()")),vault,router,series,due,salt,users,wallet,alice,
+      prove,sendSplit,snapshot,restore,costs,proofStats,exits,
+      exercise:async()=>{ await test("protected"); return results.at(-1); },
+      rejected:name=>refuse(relay,router,packets[name]),
+    });
+    console.log(JSON.stringify({noon:true,comparison}));
+    return;
+  }
+  const afterSale = await snapshot();
+  const salePin = (await block()).hash;
+  await prove("first",0,{salt,next:await descriptor(users[1]),send:3n});
+  await sendSplit("first");
+  await prove("second",1,{next:await descriptor(users[2]),send:1n});
+  await sendSplit("second");
+  const current = (await block()).hash;
+  await assert.rejects(()=>wallet(users[1],page=>page.evaluate(spend,
+    {vault,router,assetId:word(series),pin:salePin,destination:worker})),/Unexpected settlement checkpoint/);
+  assert.equal((await block()).hash,current);
+  await exits();
   for(const mode of ["absent","withheld","separate","assignedAfter","extended"]) {
     const base = await snapshot();
     await test(mode);
