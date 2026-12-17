@@ -89,6 +89,17 @@ def VOp.wf (n : Nat) : VOp → Bool
 carried inputs of the lane. -/
 def wellFormed (ncarry : Nat) (prog : List VOp) : Bool := prog.all (VOp.wf (2 + ncarry))
 
+/-- Every word the step reads from stream `s` is below word `n`. -/
+def VOp.readsBelow (s n : Nat) : VOp → Bool
+  | .input s' off => s' != s || decide (off + 5 ≤ n)
+  | .word s' off _ => s' != s || decide (off < n)
+  | _ => true
+
+/-- Every word `prog` reads from stream `s` is below word `n`. The emitter
+checks it for stream 1 against the call table's drawn words, so a step reads
+no drawn word the replay chain leaves unconstrained. -/
+def readsBelow (s n : Nat) (prog : List VOp) : Bool := prog.all (VOp.readsBelow s n)
+
 /-- Word values a step's compiled operations append. -/
 def VOp.words : VOp → Nat
   | .input .. => 12
