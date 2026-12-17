@@ -277,6 +277,40 @@ mod tests {
         assert_eq!(cases, 28);
     }
 
+    /// The words of one small system: two flat rows and a block of two instances with an affine
+    /// and an index reference, over the shifts `Id`, `Sll(3)`, `Srl(4)` and `Rotr64(7)`.
+    /// `Dsig.Verifier.WordRowsCWordsValue` holds the same literal and checks that `decode` reads it
+    /// back as this system and that the compiled `wordsOk` accepts it: a check of one value.
+    #[test]
+    fn words_of_a_small_system_are_the_literal() {
+        let lin = |terms: &[(usize, ShiftOp)], constant: u64| WordLin { terms: terms.to_vec(), constant };
+        let mut sys = WordSystem::new(4);
+        let mut blk = UniformWordBlock::new(2, 9, vec![WordBlockRef::Affine { off: 1, stride: 2 }, WordBlockRef::Index]);
+        blk.push_lin(&lin(&[(0, ShiftOp::Srl(4))], 0), &lin(&[(1, ShiftOp::Id)], 0), &lin(&[], 1));
+        sys.push_block(blk);
+        sys.push_lin(&lin(&[(1, ShiftOp::Id)], 5), &lin(&[(2, ShiftOp::Sll(3))], 0), &lin(&[], 0));
+        sys.push_lin(&lin(&[(0, ShiftOp::Rotr64(7))], 0), &lin(&[], 255), &lin(&[(3, ShiftOp::Id)], 0));
+        sys.validate().expect("a valid system");
+        #[rustfmt::skip]
+        let lit: [u64; 62] = [
+            4, 4, 2, 1, 7, 11, 36,
+            0, 769, 1026, 1797,
+            2, 15, 21, 28,
+            5, 0, 0, 0, 255, 0,
+            0, 1, 2, 2, 3, 3, 4,
+            1, 0, 2, 1, 0, 3, 3, 0,
+            2, 9, 2, 41, 47,
+            0, 1, 2, 1, 0, 0,
+            1, 51, 54, 58,
+            0, 0, 1,
+            0, 1, 2, 2,
+            0, 2, 1, 0,
+        ];
+        assert_eq!(words(&sys), lit);
+        let ev = WordRowsEval::new(&sys).expect("placed");
+        assert_eq!((ev.row_vars(), ev.word_vars()), (2, 2));
+    }
+
     /// The bank step's word system (`SOLANA_STEP_DIR`): the compiled weights against their sums
     /// over every placed row at random points, the operations the compiled code called, and the
     /// fastest of five passes of each (run with `DSIG_THREADS=1`).
