@@ -2,6 +2,7 @@
 // public site; with no argument it serves this tree with Vite. The expected
 // tab labels are those of the default devnet network description.
 import {createRequire} from "node:module";
+import {existsSync,readFileSync} from "node:fs";
 import assert from "node:assert/strict";
 import {createServer} from "vite";
 const {chromium}=createRequire(import.meta.url)("playwright");
@@ -30,6 +31,18 @@ try {
     return route.abort();
   });
   page.setDefaultTimeout(14000);
+  // The CPU · SIMD walkthrough sits inside the recorded inference purchase. A build
+  // whose deployment has none opens it to a line saying so (data-unrecorded).
+  // Served from this tree, the captures manifest says which to expect.
+  const manifest=new URL("../public/captures/devnet/captures.json",import.meta.url);
+  const inferenceRecorded=server?existsSync(manifest)&&!!JSON.parse(readFileSync(manifest,"utf8")).captures?.inference:undefined;
+  const simd=async()=>{
+    const shown=page.locator(".ct, [data-unrecorded]").first();
+    await shown.waitFor();
+    const unrecorded=await shown.getAttribute("data-unrecorded");
+    if (unrecorded!==null) assert.equal(unrecorded,"inference");
+    if (inferenceRecorded!==undefined) assert.equal(unrecorded===null,inferenceRecorded,"SIMD walkthrough against the captures manifest");
+  };
   const nav=page.locator(".df-nav"), tabs=page.locator(".df-tabs");
   const views=["home","names","grants","agent","interchain","proofs","account","ethereum-wallet","compute",
     "receipt","finality","pool","explorer","image","ethereum","lab","protocol"];
@@ -197,7 +210,7 @@ try {
   await page.keyboard.press("Control+k");
   await finder.fill("SIMD");
   await finder.press("Enter");
-  await page.locator(".ct").waitFor();
+  await simd();
   at=await where();
   assert.deepEqual([at.section,at.tab,at.view],["Inference","Walkthrough",["image"]]);
 
@@ -207,7 +220,7 @@ try {
   await page.locator(".exchange").waitFor();
   assert.deepEqual([at.section,at.tab],["Wallet","Experiments"]);
   await page.goForward();
-  await page.locator(".ct").waitFor();
+  await simd();
   assert.deepEqual([(await where()).section,(await where()).tab],["Inference","Walkthrough"]);
   const grantRun=runs.find(r=>r.startsWith("#protocol/authority/"));
   await visit(grantRun,grantRun,"protocol");

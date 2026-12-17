@@ -143,7 +143,7 @@ function Calls({p,data,compact}:View){
       <b>Payment sequencer</b>
       <button onClick={()=>p.select(frameId+"/book")} aria-label="Payment book">Book ↗</button>
     </div>
-    <div>{fees} transfers · {received} units paid</div>
+    <div>{fees} transfers, {received} units paid</div>
     <div class="hr-pair">
       <div class="hr-bank">
         <div class="hr-legend"><span>Issuer</span><span>First</span><span>Second transfer</span></div>
@@ -201,14 +201,14 @@ function Calls({p,data,compact}:View){
         </div>
         <button class="hr-swap" aria-label="Compare call order" aria-pressed={compare()}
           onClick={()=>p.select(compare()?frameId:frameId+"/order")}>Exchange calls 1 and 2</button>
-        <p>{compare()?"Same balances, different tip. The proof covers the original order.":"One fee per transfer. Exchange the first two calls to compare final endpoints."}</p>
+        <p>{compare()?"Same balances, different tip. The proof covers the original order.":"One fee per transfer."}</p>
         <code>Original · {short(tip)}<br/>Swapped · {short(data.swapped.tip)}</code>
       </div>
     </div>
   </section>;
   return <>
     <Rail y={0} name="01 / SemVM" title="Payment sequencer" topic="paymentBook" on={p.progress<callEnd}/>
-    <text x="415" y="28" class="hr-print">{fees} transfers · {received} units paid</text>
+    <text x="415" y="28" class="hr-print">{fees} transfers, {received} units paid</text>
     <g {...target("Payment book",()=>p.select(frameId+"/book"))}>
       <text x="818" y="28" text-anchor="end" class="hr-key">payment.sembook ↗</text>
     </g>
@@ -244,9 +244,6 @@ function Calls({p,data,compact}:View){
     }}</For>
     <path d="M22 226h15" stroke="#1694bb" stroke-width="6"/><path d="M160 226h15" stroke="#ee8549" stroke-width="6"/>
     <text x="46" y="231" class="hr-print">First transfer</text><text x="184" y="231" class="hr-print">Second transfer</text>
-    <text x="937" y="231" text-anchor="end" class="hr-print">{compare()?
-      "Exchanged replay below. The proof covers the original order.":
-      "Select a call to see the debit or an issuer’s proof size to inspect its frontier."}</text>
     <Screen y={245} height={158}/>
     <g class="hr-board">
       <Wire path="M200 307 C240 307 200 280 251 280" ink={cyan} time={tick()*2}/>
@@ -288,7 +285,7 @@ function Calls({p,data,compact}:View){
       <circle cx={compare()?57:32} cy="429.5" r="10" fill="url(#hr-brass)"/>
       <circle cx={compare()?57:32} cy="429.5" r="7" fill={compare()?"url(#hr-live)":"url(#hr-blue)"}/>
       <text x="82" y="434" class="hr-key">Exchange calls 1 and 2</text>
-      <text x="291" y="434" class="hr-print">{compare()?"Final balances match. The tip changes.":"Compare the two final endpoints"}</text>
+      <Show when={compare()}><text x="291" y="434" class="hr-print">Final balances match. The tip changes; the proof covers the original order.</text></Show>
       <text x="935" y="434" text-anchor="end">
         <tspan fill={compare()?"var(--muted)":"var(--positive)"}>{short(tip)}</tspan> → <tspan fill={compare()?"var(--tangerine)":"var(--muted)"}>{short(data.swapped.tip)}</tspan>
       </text>
@@ -522,7 +519,7 @@ function Permutation({ p, data, compact }:View) {
           <svg class="hr-grid" viewBox={`${x0-4} ${y0-4} ${width*columns+8} ${height*rows+8}`} preserveAspectRatio="none">
             {matrix()}
           </svg>
-          <small>First byte by brightness · @{fieldAt(n())}</small>
+          <small>Brightness is the first byte. Offset {fieldAt(n())}</small>
           <code>{bytesToHex(data.frame.subarray(fieldAt(n()),fieldAt(n()+1)))}</code>
         </div>
         <FineTune label="field" index={n()} count={total} inspect={()=>inspect(n())} move={preview}/>
@@ -556,7 +553,7 @@ function Permutation({ p, data, compact }:View) {
         <text x="304" y="364" fill={cyan}>{bytesToHex(data.frame.subarray(fieldAt(n()),fieldAt(n()+1)))}</text>
       </g>
     </g>
-    <text x="21" y="411" class="hr-print">Brightness encodes the first byte of each 40-byte field. Select a cell or use the arrow keys to inspect it.</text>
+    <text x="21" y="411" class="hr-print">Brightness is the first byte of each 40-byte field.</text>
   </g>;
 }
 
@@ -679,7 +676,7 @@ export function Recursion(props:Props) {
         <path d="M480 59V311" stroke="#7090ab"/>
         <Canopy p={view} data={data} tree={0}/>
         <Canopy p={view} data={data} tree={1}/>
-        <text x="21" y="352" class="hr-print">Each parent hashes two 48-byte children, tree number, level and position. Pick a node, then follow the gold contacts.</text>
+        <text x="21" y="352" class="hr-print">Each parent hashes two 48-byte children, tree number, level and position.</text>
         <path class="hr-divider" d="M0 368H960"/>
         <text x="21" y="393" class="hr-print">Browser checks the frame fingerprint, endpoints and both roots. Native Sheetpan verified the recorded proof in 20 ms after setup.</text>
       </g>
@@ -695,7 +692,7 @@ export function Recursion(props:Props) {
         <section>
           <CompactRail name="04 / Opening" topic="recurrence" on={view.progress>=treeStart}/>
           <b>Recompute both Merkle roots</b>
-          <p>Each tree folds 256 digests through eight levels. Pick a node, then follow the gold contacts.</p>
+          <p>Each tree folds 256 digests through eight levels.</p>
           <div class="hr-pair">
             <Canopy p={view} data={data()} tree={0} compact/>
             <Canopy p={view} data={data()} tree={1} compact/>

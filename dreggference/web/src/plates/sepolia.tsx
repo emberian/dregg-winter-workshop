@@ -153,7 +153,7 @@ export default function Sepolia(props:Plate){
     return "0x"+bytesToHex(evmSpendDigest(delivery));
   });
   return <div class="eth-image eth-rack" id="im-scene-0">
-    <div class="im-heading"><span>Ethereum Sepolia / Pool5</span><Sources topic="sepolia"/></div>
+    <div class="im-heading"><span>Pool5 calls</span><Sources topic="sepolia"/></div>
     <div class="eth-story">
       <div class="eth-board"><PoolCircuit {...props} active={active()}/></div>
       <div class="eth-console">
@@ -176,9 +176,8 @@ export default function Sepolia(props:Plate){
         </div>
       </div>
     </div>
-    <p class="eth-note"><strong>Wallet test · 200 = 150 + 50 + 0 wei.</strong> Bob received 150, Alice kept 50 and one note was empty.
-      The transfer shows two spent nullifiers, three commitments and zero public payout. No slot of the statement carries an amount. The proof bytes are checked and measured for hiding them, not proved to.
-      Both exits use the published root. The same address paid all five fees and received both payouts.</p>
+    <p class="eth-note"><strong>200 = 150 + 50 + 0 wei.</strong> Bob received 150, Alice kept 50 and one note was empty.
+      The same address paid all five fees and received both payouts.</p>
     <div class="im-switch">
       <strong>{journey[active()]}</strong>
       <a href={steps[active()]!.receiptUrl} target="_blank" rel="noopener">Receipt</a>
@@ -188,7 +187,7 @@ export default function Sepolia(props:Plate){
       <button onClick={()=>props.select("sepolia/router")}>Router</button>
     </div>
     <div class="im-heading">
-      <span>{journey[spend()]} / Public statement</span>
+      <span>{journey[spend()]}: public statement</span>
       <a href={packet().statement!.url} download="">352 B ↓</a><Sources topic="ethStatement"/>
     </div>
     <div class="eth-fields">
@@ -201,7 +200,7 @@ export default function Sepolia(props:Plate){
       {spend()===1?<button class="eth-memo" onClick={()=>props.select(id()+"/memo",8)}>Ciphertext<span>3 × 2,126 B</span></button>:null}
     </div>
     <div class="eth-words">
-      <div><strong>{statementFields[field()]}</strong> · 32 bytes → 4 little-endian words</div>
+      <div><strong>{statementFields[field()]}</strong>: 32 bytes → 4 little-endian words</div>
       <div class="eth-lanes">
         <For each={words()}>{(w,i)=>
           <button aria-pressed={props.selected===statement()&&props.offset>=w.at&&props.offset<w.at+8}
@@ -211,20 +210,20 @@ export default function Sepolia(props:Plate){
         }</For>
       </div>
       <div class="eth-digest">
-        <button onClick={()=>props.select(statement(),0)}>11 fields · 352 B</button>
+        <button onClick={()=>props.select(statement(),0)}>11 fields, 352 B</button>
         {spend()!==1?<><i>→</i><button onClick={()=>props.select(statement(),128)}>Zero outputs 1–3</button></>:null}
-        <i>→</i><span>Tag + packed fields · 21 + 324 B</span><i>→</i><span>Keccak-256</span><i>→</i>
-        <button title={digest()} onClick={()=>props.select(id())}>Delivery · {short(digest())}
+        <i>→</i><span>Tag + packed fields, 21 + 324 B</span><i>→</i><span>Keccak-256</span><i>→</i>
+        <button title={digest()} onClick={()=>props.select(id())}>Delivery {short(digest())}
           {digest()===packet().deliveryDigest?" ✓":" mismatch"}</button>
       </div>
     </div>
-    <p class="eth-note">The circuit reads 44 words.
-      {spend()===1?" The memo hash binds three encrypted envelopes, one per output.":
-        " The router checks three empty notes, then clears their slots for the event. It appends no new leaves."}
+    <p class="eth-note">
+      {spend()===1?"No field carries an amount. The memo hash binds three encrypted envelopes, one per output.":
+        "The router checks three empty notes, then clears their slots for the event. It appends no new leaves."}
       {" "}For Delivery, strip 16 padding bytes from the amount and 12 from the address.
       Hash <code>DRGPOOL5/EVM/SPEND/v1</code> followed by those packed fields.</p>
     <div class="im-heading">
-      <span>{journey[spend()]} / Direct S03</span>
+      <span>{journey[spend()]}: Direct S03 proof</span>
       <a href={packet().proof!.url} download="">{format(packet().proof!.bytes)} B ↓</a><Sources topic="ethProof"/>
     </div>
     <div class="eth-sum">
@@ -255,7 +254,7 @@ export default function Sepolia(props:Plate){
           onClick={()=>props.select(proof(),part.start)}>{part.label}<span>{format(part.end-part.start)} B</span></button>
       }</For></div>
     </div>
-    <p class="eth-note">Each spend carries one salted proof. The verifier reduces gate and wiring claims to one opening.
-      The panel checks archived packet and event digests. It relies on the capture for inclusion and does not rerun the proof verifier. Proof privacy remains experimental.</p>
+    <p class="eth-note">Each proof is salted; its hiding is measured, not proved.
+      This page checks the archived packet and event digests. It does not rerun the verifier, and inclusion rests on the capture.</p>
   </div>;
 }
