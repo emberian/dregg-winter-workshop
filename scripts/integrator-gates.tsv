@@ -330,3 +330,5 @@ lv-wordrows	dsig-slab	lib	-	word_ops::tests::sublinear_uniform_block_evaluators_
 solcost-meter	dsig-solana-wire	lib	std	counted_cranks_verify_at_every_budget meter::tests slbc_freeze_refuses_a_row_over_the_crank_step_budget	light	-	-
 solcost-meter	dsig-solana-wire	test:lean_sol_meter	-	the_meter_prices_are_leans	light	-	-
 solcost-meter	dreggference-node	bin:dreggfi-devnetd	-	window_width_follows_the_work_left_in_a_row_phase	light	-	-
+solcost	dsig-solana-wire	lib	std	affine_folds_of_a_codeword_are_the_code_of_the_folded_polynomial slbc_mixed_v2_proves_and_cranks_single_and_batched slbc_tampered_witness_and_proof_are_rejected window_twiddles_match_disjoint_domains	light	-	-
+solcost	dsig-solana-wire	test:lean_sol_open	-	everyday80_shapes_are_the_lean_rows	light	-	-
