@@ -77,9 +77,23 @@ theorem quota_band {x left right : Nat} (hx : x ≤ M) (hl : x ≤ left)
     (hr : M - x ≤ right) (cap : left + right ≤ M + S) :
     x ≤ left ∧ left ≤ x + S := by omega
 
-theorem reserve_band {x z cash stock : Nat} (buy : x ≤ z + cash)
-    (sell : z ≤ x + stock) :
-    x ≤ z + cash ∧ z + cash ≤ x + (cash + stock) := by omega
+/-- One price, m funded one-unit buyers and s eligible one-unit sellers,
+all of whom sell. The house buys `a ≤ A` of the sold lots and supplies
+`d ≤ D` lots from inventory. X buyers receive a lot. -/
+def Fill (m s A D X : Nat) : Prop :=
+  ∃ a d, a ≤ A ∧ d ≤ D ∧ a ≤ s ∧ X + a = s + d ∧ X ≤ m
+
+/-- The fills the house can produce are exactly the band s-A ≤ X ≤ s+D,
+capped by the number of buyers. -/
+theorem reserve_band {m s A D X : Nat} :
+    Fill m s A D X ↔ s ≤ X + A ∧ X ≤ s + D ∧ X ≤ m := by
+  constructor
+  · rintro ⟨a, d, ha, hd, _, flow, hm⟩
+    omega
+  · rintro ⟨lo, hi, hm⟩
+    by_cases h : X ≤ s
+    · exact ⟨s - X, 0, by omega, by omega, by omega, by omega, hm⟩
+    · exact ⟨0, X - s, by omega, by omega, by omega, by omega, hm⟩
 
 theorem bridge (q d N : Nat) (high low : Nat → Nat) (k l : Nat)
     (sum : high k + low k = N) (left : high 0 = 0) (right : low (k+l) = 0)
@@ -145,6 +159,21 @@ theorem privacy_floor {N q d k l : Nat} (worlds : k+l ≤ M) (span : k+l = S+1)
     rfl
   · exact fun i hi => (dp (fun x => decide (S < x)) i (by omega)).1
   · exact fun i hi => (dp (fun x => decide (x ≤ S)) i (by omega)).2
+
+/-- The reserve bound. If in each world s ≤ M (the number of eligible
+sellers) the house's fill is one the band permits, and the buyers' view of
+the fill satisfies the finite privacy inequalities between neighbouring
+worlds, then the exceptional mass d out of N equally likely seeds satisfies
+N ≤ (H(k)+H(l))·d whenever k+l = A+D+1. -/
+theorem reserve_floor {N q d k l m A D : Nat} (worlds : k+l ≤ M) (span : k+l = A+D+1)
+    (fill : Nat → Fin N → Nat) (feasible : ∀ s, s ≤ M → ∀ w, Fill m s A D (fill s w))
+    (dp : ∀ test : Nat → Bool, ∀ i, i < M →
+      let count := fun j => ((List.finRange N).filter fun w => test (fill j w)).length
+      count (i+1) ≤ q * count i + d ∧ count i ≤ q * count (i+1) + d) :
+    N ≤ (geom q k + geom q l) * d :=
+  privacy_floor (S := A+D) worlds span (fun j w => fill j w + A)
+    (fun i hi w => by have := reserve_band.mp (feasible i hi w); omega)
+    (fun test i hi => dp (fun x => test (x + A)) i hi)
 
 #guard 1000 / (0+1) + 1 = 1001
 #guard 1000 / (37+1) + 1 = 27
