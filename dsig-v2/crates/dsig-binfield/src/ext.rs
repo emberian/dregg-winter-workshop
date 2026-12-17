@@ -550,9 +550,7 @@ unsafe fn fold_fibers_with<K: Backend>(plan: &FiberFold, first: usize, code: &[B
 /// The entry points of one backend: every kernel instantiated under its `#[target_feature]`.
 macro_rules! kernels {
     ($m:ident, $backend:ty $(, $feature:literal)?) => {
-        mod $m {
-            use super::*;
-
+        kernels!(@module $m, $backend $(, $feature)?; {
             $(#[target_feature(enable = $feature)])?
             pub(super) unsafe fn mul(a: &BinExt, b: &BinExt) -> BinExt {
                 unsafe { mul_with::<$backend>(a, b) }
@@ -565,6 +563,19 @@ macro_rules! kernels {
             pub(super) unsafe fn square(a: &BinExt) -> BinExt {
                 unsafe { square_with::<$backend>(a) }
             }
+        });
+    };
+    // The slice kernels of `$backend`, the single-element ones of module `$singles`.
+    ($m:ident, $backend:ty, $feature:literal, singles $singles:ident) => {
+        kernels!(@module $m, $backend, $feature; {
+            pub(super) use super::$singles::{mul, mul_gf64, square};
+        });
+    };
+    (@module $m:ident, $backend:ty $(, $feature:literal)?; { $($singles:tt)* }) => {
+        mod $m {
+            use super::*;
+
+            $($singles)*
             $(#[target_feature(enable = $feature)])?
             pub(super) unsafe fn dot(a: &[BinExt], b: &[BinExt]) -> BinExt {
                 unsafe { dot_with::<$backend>(a, b) }
@@ -1537,64 +1548,6 @@ mod x86_simd {
         (GF2_64(_mm256_extract_epi64::<0>(red) as u64), GF2_64(_mm256_extract_epi64::<2>(red) as u64))
     }
 
-    #[inline]
-    #[target_feature(enable = "vpclmulqdq,avx2")]
-    fn mul_unreduced_ymm(a: &[GF2_64; 5], b: &[GF2_64; 5]) -> (__m256i, __m256i, __m128i) {
-        let (a0, a1, a2, a3, a4) = (a[0].0 as i64, a[1].0 as i64, a[2].0 as i64, a[3].0 as i64, a[4].0 as i64);
-        let (b0, b1, b2, b3, b4) = (b[0].0 as i64, b[1].0 as i64, b[2].0 as i64, b[3].0 as i64, b[4].0 as i64);
-
-        let d01 = _mm256_clmulepi64_epi128::<0x00>(_mm256_set_epi64x(0, a1, 0, a0), _mm256_set_epi64x(0, b1, 0, b0));
-        let d23 = _mm256_clmulepi64_epi128::<0x00>(_mm256_set_epi64x(0, a3, 0, a2), _mm256_set_epi64x(0, b3, 0, b2));
-        let d4_p01 = _mm256_clmulepi64_epi128::<0x00>(
-            _mm256_set_epi64x(0, a0 ^ a1, 0, a4),
-            _mm256_set_epi64x(0, b0 ^ b1, 0, b4),
-        );
-        let p02_03 = _mm256_clmulepi64_epi128::<0x00>(
-            _mm256_set_epi64x(0, a0 ^ a3, 0, a0 ^ a2),
-            _mm256_set_epi64x(0, b0 ^ b3, 0, b0 ^ b2),
-        );
-        let p04_12 = _mm256_clmulepi64_epi128::<0x00>(
-            _mm256_set_epi64x(0, a1 ^ a2, 0, a0 ^ a4),
-            _mm256_set_epi64x(0, b1 ^ b2, 0, b0 ^ b4),
-        );
-        let p13_14 = _mm256_clmulepi64_epi128::<0x00>(
-            _mm256_set_epi64x(0, a1 ^ a4, 0, a1 ^ a3),
-            _mm256_set_epi64x(0, b1 ^ b4, 0, b1 ^ b3),
-        );
-        let p23_24 = _mm256_clmulepi64_epi128::<0x00>(
-            _mm256_set_epi64x(0, a2 ^ a4, 0, a2 ^ a3),
-            _mm256_set_epi64x(0, b2 ^ b4, 0, b2 ^ b3),
-        );
-        let p34 = _mm_clmulepi64_si128::<0x00>(_mm_set_epi64x(0, a3 ^ a4), _mm_set_epi64x(0, b3 ^ b4));
-
-        let d0 = _mm256_castsi256_si128(d01);
-        let d1 = _mm256_extracti128_si256::<1>(d01);
-        let d2 = _mm256_castsi256_si128(d23);
-        let d3 = _mm256_extracti128_si256::<1>(d23);
-        let d4 = _mm256_castsi256_si128(d4_p01);
-        let k01 = _mm_xor_si128(_mm256_extracti128_si256::<1>(d4_p01), _mm_xor_si128(d0, d1));
-        let k02 = _mm_xor_si128(_mm256_castsi256_si128(p02_03), _mm_xor_si128(d0, d2));
-        let k03 = _mm_xor_si128(_mm256_extracti128_si256::<1>(p02_03), _mm_xor_si128(d0, d3));
-        let k04 = _mm_xor_si128(_mm256_castsi256_si128(p04_12), _mm_xor_si128(d0, d4));
-        let k12 = _mm_xor_si128(_mm256_extracti128_si256::<1>(p04_12), _mm_xor_si128(d1, d2));
-        let k13 = _mm_xor_si128(_mm256_castsi256_si128(p13_14), _mm_xor_si128(d1, d3));
-        let k14 = _mm_xor_si128(_mm256_extracti128_si256::<1>(p13_14), _mm_xor_si128(d1, d4));
-        let k23 = _mm_xor_si128(_mm256_castsi256_si128(p23_24), _mm_xor_si128(d2, d3));
-        let k24 = _mm_xor_si128(_mm256_extracti128_si256::<1>(p23_24), _mm_xor_si128(d2, d4));
-        let k34 = _mm_xor_si128(p34, _mm_xor_si128(d3, d4));
-
-        let c5 = _mm_xor_si128(k14, k23);
-        let c6 = _mm_xor_si128(k24, d3);
-        let c58 = _mm_xor_si128(c5, d4);
-
-        let u0 = _mm_xor_si128(d0, c58);
-        let u1 = _mm_xor_si128(k01, c6);
-        let u2 = _mm_xor_si128(_mm_xor_si128(_mm_xor_si128(k02, d1), c58), k34);
-        let u3 = _mm_xor_si128(_mm_xor_si128(_mm_xor_si128(k03, k12), c6), d4);
-        let u4 = _mm_xor_si128(_mm_xor_si128(_mm_xor_si128(k04, k13), d2), k34);
-        (_mm256_set_m128i(u1, u0), _mm256_set_m128i(u3, u2), u4)
-    }
-
     /// `VPCLMULQDQ` on 256-bit registers: coefficients `(0, 1)` and `(2, 3)` paired, 4 alone.
     pub(super) struct Vpclmul;
 
@@ -1610,7 +1563,10 @@ mod x86_simd {
         }
         #[inline(always)]
         unsafe fn mul(a: &BinExt, b: &BinExt) -> Self::Acc {
-            unsafe { mul_unreduced_ymm(&a.0, &b.0) }
+            unsafe {
+                let u = mul_unreduced_xmm_body!(&a.0, &b.0);
+                (_mm256_set_m128i(u[1], u[0]), _mm256_set_m128i(u[3], u[2]), u[4])
+            }
         }
         #[inline(always)]
         unsafe fn mul_gf64(a: &BinExt, s: u64) -> Self::Acc {
@@ -1660,8 +1616,9 @@ mod x86_simd {
 kernels!(pclmul, x86_simd::Pclmul, "pclmulqdq");
 #[cfg(target_arch = "x86_64")]
 kernels!(pclmul_avx2, x86_simd::PclmulAvx2, "pclmulqdq,avx2");
+// One element on its own is cheaper on 128-bit registers (see `avx512_vpclmul`'s single entries).
 #[cfg(target_arch = "x86_64")]
-kernels!(vpclmul, x86_simd::Vpclmul, "vpclmulqdq,avx2");
+kernels!(vpclmul, x86_simd::Vpclmul, "vpclmulqdq,avx2", singles pclmul_avx2);
 
 /// Four-wide SoA `AVX-512F + AVX-512VL + VPCLMULQDQ` kernels over `GF(2^320)`:
 /// packs 4 `BinExt` elements into three `__m512i` registers `(v01, v23, v44)` so each
