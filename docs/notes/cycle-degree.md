@@ -10,8 +10,16 @@ These are the values of `Form::degree` in `transition/prefix/cycle.rs`,
 and 81 is what `PanZk.Zkvm.CycleSound.budget` charges every round. This is
 an algebraic bound on the lifted evaluator on arbitrary lines over
 $E=\mathrm{GF}(2^{320})$. It also applies when neither endpoint could
-have been produced by a transcript. It is argued here by hand: no Lean
-theorem establishes `Bounded 81` for the registered maps.
+have been produced by a transcript. Two of its three parts are Lean
+theorems in `panzk/lean/PanZk/Zkvm/CycleDegree.lean`: the selectors add
+exactly two degrees to the keys' own maps (`blend_bounded`,
+`maps_bounded`), and every row of the table below is at most 79 inside the
+registration envelope (`row_le`, `tableMax_le`), so `tree_degree` gives
+`CycleSound.adaptive` its `Bounded 81`/`Bounded 80` premises from
+`KeyDegree` of the four keys. `KeyDegree`, that one key's
+`Query::evaluate_at` along a line stays within its rows, is the part still
+argued here by hand ("Why these degrees hold off the fresh locus"): no
+Lean model of the lifted evaluator exists.
 
 The implementation paths below are relative to
 [`dsig-sheetpan/src`](../../dsig-v2/crates/dsig-sheetpan/src).
