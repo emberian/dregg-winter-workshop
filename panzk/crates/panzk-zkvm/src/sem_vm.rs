@@ -199,7 +199,8 @@ impl SemZkSchedule {
                 continue;
             }
             let bank_words = 5 * (cop_slots + 2 * row.bit_vars);
-            let placed = layout.place_with_reserved(row.bit_vars, &plan.reserved_blocks(), bank_words, 1usize << plan.pad_bits);
+            // Pieces start on a fresh row after the bank, as in `dsig_slab::zk`.
+            let placed = layout.place_with_reserved(row.bit_vars, &plan.reserved_blocks(), bank_words, 1usize << plan.row_bits());
             if let Ok(reserved) = placed
                 && reserved.bank_index_mask().count_ones() <= WORD_CLAIM_INDEX_BITS
             {

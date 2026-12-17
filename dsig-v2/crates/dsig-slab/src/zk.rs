@@ -243,7 +243,11 @@ fn select_uniform_plan(
     let place = |plan: UniformPlan| {
         let bv = plan.params.bit_vars;
         let bank_words = cop_slots.checked_add(2 * bv)?.checked_mul(5)?;
-        let reserved = layout.place_with_reserved(bv, &plan.reserved_blocks(), bank_words, 1usize << plan.pad_bits).ok()?;
+        // The pieces start on a fresh row after the bank: a claim batch's pads then meet claim
+        // weight only in the rounds of the row variables, where the rows' uniform words meet it
+        // too. Pieces in the bank's last row would put pads and claim weight in one block below
+        // the row, whose rounds no uniform word reaches (the two-witness view test at 21 vars).
+        let reserved = layout.place_with_reserved(bv, &plan.reserved_blocks(), bank_words, 1usize << plan.row_bits()).ok()?;
         (reserved.bank_index_mask().count_ones() <= WORD_CLAIM_INDEX_BITS).then_some((plan, reserved))
     };
     if let Some(params) = pinned {
