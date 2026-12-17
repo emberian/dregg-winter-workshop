@@ -21,6 +21,19 @@ needs that child opened, because folding changes the child's own encoding.
 
 Storage and state keys all have 64 nibbles, so branches never carry a value (`enc` writes the
 seventeenth item empty).
+
+Proved here, standard axioms only:
+* `put_get`, `del_get`: on a trie without stubs whose keys have `n` nibbles (`Shaped n`), a
+  write or a removal succeeds, keeps the trie shaped, and changes what exactly one key reads.
+* `refines_enc`, `refines_put`, `refines_del`: a trie with some subtrees left as stubs
+  (`Refines P T`) has the root of the whole trie, and a write or removal that succeeds on it is
+  the same write or removal on the whole trie, up to stubs.
+* `storage_transition`: writes in order on an opened path give the root of the whole storage
+  after those writes, and that storage reads as before updated by the writes (`readAfter`).
+
+Not yet here: canonical shape and its uniqueness (so that the trie of equal contents has one
+root), and deriving `Refines P T` from equal roots (RLP injectivity, with a Keccak-256
+collision among the opened nodes as the only exception).
 -/
 
 namespace Dreggference.Evm.StateTrie
@@ -743,6 +756,381 @@ theorem del_get {n : Nat} {t : Node} (ht : Shaped n t) :
           · simp [hjj, Ne.symm hjj]
 
 #assert_std_axioms del_get
+
+/-! ## Opened paths
+
+A proof of a write opens the nodes on the written key's path and leaves the rest as stubs.
+`Refines P T`: `P` is `T` with some nonempty subtrees replaced by stubs holding their
+references. Then `P` and `T` have the same root (`refines_enc`), and a write or removal on `P`
+that succeeds is the same write or removal on `T`, again up to stubs (`refines_put`,
+`refines_del`), so `store_root`: the root computed from the opened path after a write is the
+root of the whole trie after that write. -/
+
+inductive Refines : Node → Node → Prop
+  | stub {r : Raw} {t : Node} : t.isEmpty = false → (∀ r', t ≠ .stub r') →
+      childRef t t.enc = r → Refines (.stub r) t
+  | empty : Refines .empty .empty
+  | leaf (p : List Nat) (v : Raw) : Refines (.leaf p v) (.leaf p v)
+  | ext (p : List Nat) {c c' : Node} : Refines c c' → Refines (.ext p c) (.ext p c')
+  | branch {cs cs' : List Node} : cs.length = cs'.length →
+      (∀ i, Refines (cs.getD i .empty) (cs'.getD i .empty)) → Refines (.branch cs) (.branch cs')
+
+def Node.isStub : Node → Bool
+  | .stub _ => true
+  | _ => false
+
+theorem encKids_map : ∀ cs : List Node, Node.encKids cs = cs.map fun c => childRef c c.enc
+  | [] => by simp [Node.encKids]
+  | c :: cs => by simp [Node.encKids, encKids_map cs]
+
+theorem refines_enc {P T : Node} (h : Refines P T) :
+    childRef P P.enc = childRef T T.enc ∧ (P.isStub = false → P.enc = T.enc) := by
+  induction h with
+  | stub hne hns href => exact ⟨href.symm, fun h => by cases h⟩
+  | empty => exact ⟨rfl, fun _ => rfl⟩
+  | leaf => exact ⟨rfl, fun _ => rfl⟩
+  | @ext p c c' _ ih =>
+    have he : (Node.ext p c).enc = (Node.ext p c').enc := by simp only [Node.enc, ih.1]
+    exact ⟨by simp only [childRef, he], fun _ => he⟩
+  | @branch cs cs' hl _ ih =>
+    have hk : Node.encKids cs = Node.encKids cs' := by
+      rw [encKids_map, encKids_map]
+      apply List.ext_getElem (by simp [hl])
+      intro i h1 h2
+      have := (ih i).1
+      simp only [List.getD_eq_getElem?_getD, List.getElem?_eq_getElem (by simpa using h1),
+        List.getElem?_eq_getElem (by simpa [hl] using h1), Option.getD_some] at this
+      simpa using this
+    have he : (Node.branch cs).enc = (Node.branch cs').enc := by simp only [Node.enc, hk]
+    exact ⟨by simp only [childRef, he], fun _ => he⟩
+
+theorem refines_isEmpty {P T : Node} (h : Refines P T) : P.isEmpty = T.isEmpty := by
+  cases h with
+  | stub hne => rw [hne]; rfl
+  | _ => rfl
+
+theorem refines_getD {cs cs' : List Node} (hl : cs.length = cs'.length)
+    (h : ∀ i, Refines (cs.getD i .empty) (cs'.getD i .empty)) {j : Nat} {c' : Node} {t' : Node}
+    (hc : Refines c' t') :
+    ∀ i, Refines ((cs.set j c').getD i .empty) ((cs'.set j t').getD i .empty) := by
+  intro i
+  simp only [List.getD_eq_getElem?_getD, List.getElem?_set, ← hl]
+  by_cases hji : j = i
+  · subst hji
+    by_cases hj : j < cs.length
+    · simpa [hj] using hc
+    · have h1 : cs[j]? = none := List.getElem?_eq_none (by omega)
+      have h2 : cs'[j]? = none := List.getElem?_eq_none (by omega)
+      simp only [hj, h1, h2, if_false, ite_true, Option.getD_none]
+      exact .empty
+  · simpa [hji, List.getD_eq_getElem?_getD] using h i
+
+theorem refines_wrap {X X' : Node} (c : List Nat) (h : Refines X X') : Refines (wrap c X) (wrap c X') := by
+  unfold wrap; split
+  · exact h
+  · exact .ext c h
+
+theorem refines_branch2 {x x' y y' : Node} (a b : Nat) (hx : Refines x x') (hy : Refines y y') :
+    Refines (branch2 a x b y) (branch2 a x' b y') := by
+  refine .branch (by simp) ?_
+  have h0 : ∀ i, Refines (emptyKids.getD i .empty) (emptyKids.getD i .empty) := by
+    intro i; rw [List.getD_eq_getElem?_getD, emptyKids_getD]; exact .empty
+  exact refines_getD (by simp) (refines_getD rfl h0 hx) hy
+
+theorem refines_put {P T : Node} (h : Refines P T) :
+    ∀ (k : List Nat) (v : Raw) (P' : Node), P.put k v = some P' →
+      ∃ T', T.put k v = some T' ∧ Refines P' T' := by
+  induction h with
+  | stub => intro k v P' hp; simp [Node.put] at hp
+  | empty =>
+    intro k v P' hp
+    simp [Node.put] at hp; subst hp
+    exact ⟨_, by simp [Node.put], .leaf k v⟩
+  | leaf p w =>
+    intro k v P' hp
+    refine ⟨P', hp, ?_⟩
+    simp only [Node.put] at hp
+    split at hp
+    · cases hp; exact .leaf _ _
+    · split at hp
+      · cases hp; exact refines_wrap _ (refines_branch2 _ _ (.leaf _ _) (.leaf _ _))
+      · cases hp
+  | @ext p c c' hc ih =>
+    intro k v P' hp
+    simp only [Node.put] at hp ⊢
+    split at hp
+    · next K hs =>
+      obtain ⟨c'', hc'', hpc⟩ := Option.map_eq_some_iff.mp hp
+      obtain ⟨t'', ht'', hr⟩ := ih K v c'' hc''
+      subst hpc
+      exact ⟨_, by rw [ht'']; rfl, .ext p hr⟩
+    · next cc a p' b k' hs =>
+      cases hp
+      exact ⟨_, rfl, refines_wrap _ (refines_branch2 _ _ (refines_wrap _ hc) (.leaf _ _))⟩
+    · cases hp
+  | @branch cs cs' hl hcs ih =>
+    intro k v P' hp
+    cases k with
+    | nil => simp [Node.put] at hp
+    | cons j r =>
+      simp only [Node.put] at hp ⊢
+      by_cases hj : j < cs.length
+      · rw [putKids_eq cs j r v hj] at hp
+        obtain ⟨cs2, hcs2, rfl⟩ := Option.map_eq_some_iff.mp hp
+        obtain ⟨c'', hc'', rfl⟩ := Option.map_eq_some_iff.mp hcs2
+        obtain ⟨t'', ht'', hr⟩ := ih j r v c'' hc''
+        rw [putKids_eq cs' j r v (by omega), ht'']
+        exact ⟨_, rfl, .branch (by simp [hl]) (refines_getD hl hcs hr)⟩
+      · exfalso
+        have : Node.putKids cs j r v = none := by
+          clear hp ih hcs hl
+          induction cs generalizing j with
+          | nil => simp [Node.putKids]
+          | cons c cs ihc =>
+            cases j with
+            | zero => simp at hj
+            | succ j => simp [Node.putKids, ihc j (by simpa using hj)]
+        rw [this] at hp; cases hp
+
+#assert_std_axioms refines_enc refines_put
+
+theorem sole_congr {cs cs' : List Node} (hl : cs.length = cs'.length)
+    (h : ∀ i, (cs.getD i .empty).isEmpty = (cs'.getD i .empty).isEmpty) : sole cs = sole cs' := by
+  unfold sole
+  rw [hl, List.filter_congr (fun i _ => by rw [h i])]
+
+theorem refines_lift {c c' : Node} (i : Nat) (h : Refines c c') {L : Node} (hl : lift i c = some L) :
+    ∃ L', lift i c' = some L' ∧ Refines L L' := by
+  cases h with
+  | stub => simp [lift] at hl
+  | empty => simp [lift] at hl
+  | leaf p v => simp [lift] at hl; subst hl; exact ⟨_, rfl, .leaf _ _⟩
+  | ext p hc => simp [lift] at hl; subst hl; exact ⟨_, rfl, .ext _ hc⟩
+  | branch hlen hcs => simp [lift] at hl; subst hl; exact ⟨_, rfl, .ext _ (.branch hlen hcs)⟩
+
+theorem refines_join {c c' : Node} (p : List Nat) (h : Refines c c') {J : Node} (hj : join p c = some J) :
+    ∃ J', join p c' = some J' ∧ Refines J J' := by
+  cases h with
+  | stub => simp [join] at hj
+  | empty => simp [join] at hj; subst hj; exact ⟨_, rfl, .empty⟩
+  | leaf q v => simp [join] at hj; subst hj; exact ⟨_, rfl, .leaf _ _⟩
+  | ext q hc => simp [join] at hj; subst hj; exact ⟨_, rfl, .ext _ hc⟩
+  | branch hlen hcs => simp [join] at hj; subst hj; exact ⟨_, rfl, .ext _ (.branch hlen hcs)⟩
+
+theorem refines_settle {cs cs' : List Node} (hl : cs.length = cs'.length)
+    (h : ∀ i, Refines (cs.getD i .empty) (cs'.getD i .empty)) {S : Node} (hs : settle cs = some S) :
+    ∃ S', settle cs' = some S' ∧ Refines S S' := by
+  unfold settle at hs ⊢
+  rw [← sole_congr hl (fun i => refines_isEmpty (h i))]
+  split at hs
+  · exact refines_lift _ (h _) hs
+  · cases hs; exact ⟨_, rfl, .branch hl h⟩
+
+theorem kids_none {α : Type} (f : List Node → Nat → Option α)
+    (hnil : ∀ j, f [] j = none) (hcons : ∀ c cs j, f cs j = none → f (c :: cs) (j + 1) = none) :
+    ∀ (cs : List Node) (j : Nat), cs.length ≤ j → f cs j = none
+  | [], j, _ => hnil j
+  | c :: cs, 0, h => by simp at h
+  | c :: cs, j + 1, h => hcons c cs j (kids_none f hnil hcons cs j (by simpa using h))
+
+theorem refines_del {P T : Node} (h : Refines P T) :
+    ∀ (k : List Nat) (P' : Node), P.del k = some P' →
+      ∃ T', T.del k = some T' ∧ Refines P' T' := by
+  induction h with
+  | stub => intro k P' hp; simp [Node.del] at hp
+  | empty =>
+    intro k P' hp
+    simp [Node.del] at hp; subst hp
+    exact ⟨_, by simp [Node.del], .empty⟩
+  | leaf p w =>
+    intro k P' hp
+    refine ⟨P', hp, ?_⟩
+    simp only [Node.del] at hp
+    cases hp; split
+    · exact .empty
+    · exact .leaf _ _
+  | @ext p c c' hc ih =>
+    intro k P' hp
+    simp only [Node.del] at hp ⊢
+    split at hp
+    · next hpre =>
+      rw [if_pos hpre]
+      obtain ⟨c'', hc'', hj⟩ := Option.bind_eq_some_iff.mp hp
+      obtain ⟨t'', ht'', hr⟩ := ih _ c'' hc''
+      obtain ⟨J', hJ', hrJ⟩ := refines_join p hr hj
+      exact ⟨J', by rw [ht'']; exact hJ', hrJ⟩
+    · next hpre =>
+      rw [if_neg hpre]; cases hp
+      exact ⟨_, rfl, .ext p hc⟩
+  | @branch cs cs' hl hcs ih =>
+    intro k P' hp
+    cases k with
+    | nil =>
+      simp only [Node.del] at hp ⊢; cases hp
+      exact ⟨_, rfl, .branch hl hcs⟩
+    | cons j r =>
+      simp only [Node.del] at hp ⊢
+      by_cases hj : j < cs.length
+      · rw [delKids_eq cs j r hj] at hp
+        obtain ⟨cs2, hcs2, hset⟩ := Option.bind_eq_some_iff.mp hp
+        obtain ⟨c'', hc'', rfl⟩ := Option.map_eq_some_iff.mp hcs2
+        obtain ⟨t'', ht'', hr⟩ := ih j r c'' hc''
+        obtain ⟨S', hS', hrS⟩ := refines_settle (by simp [hl]) (refines_getD hl hcs hr) hset
+        rw [delKids_eq cs' j r (by omega), ht'']
+        exact ⟨S', hS', hrS⟩
+      · exfalso
+        rw [kids_none (fun cs j => Node.delKids cs j r) (fun _ => by simp [Node.delKids])
+          (fun _ _ _ h => by simp [Node.delKids, h]) cs j (by omega)] at hp
+        cases hp
+
+#assert_std_axioms refines_del
+
+/-- Writes in order: each slot key with its new value, zero removing the slot. -/
+def Node.storeAll : Node → List (List Nat × Nat) → Option Node
+  | t, [] => some t
+  | t, (k, v) :: ws => (t.store k v).bind (·.storeAll ws)
+
+/-- What a key reads after writes in order. -/
+def readAfter (ws : List (List Nat × Nat)) (g : List Nat → Option (Option Raw)) : List Nat → Option (Option Raw) :=
+  ws.foldl (fun g (k, v) => fun k' =>
+    if k' = k then (if v = 0 then some none else some (some (rlpBytes (beBytes v)))) else g k') g
+
+theorem refines_store {P T : Node} (h : Refines P T) {k : List Nat} {v : Nat} {P' : Node}
+    (hs : P.store k v = some P') : ∃ T', T.store k v = some T' ∧ Refines P' T' := by
+  unfold Node.store at hs ⊢
+  split at hs
+  · rw [if_pos ‹_›]; exact refines_del h k P' hs
+  · rw [if_neg ‹_›]; exact refines_put h k _ P' hs
+
+theorem refines_storeAll : ∀ (ws : List (List Nat × Nat)) {P T P' : Node}, Refines P T →
+    P.storeAll ws = some P' → ∃ T', T.storeAll ws = some T' ∧ Refines P' T'
+  | [], _, _, _, h, hs => by cases hs; exact ⟨_, rfl, h⟩
+  | (k, v) :: ws, P, T, P', h, hs => by
+    obtain ⟨Q, hQ, hQs⟩ := Option.bind_eq_some_iff.mp hs
+    obtain ⟨U, hU, hr⟩ := refines_store h hQ
+    obtain ⟨T', hT', hr'⟩ := refines_storeAll ws hr hQs
+    exact ⟨T', by simp [Node.storeAll, hU, hT'], hr'⟩
+
+theorem store_shaped {n : Nat} {T : Node} (hT : Shaped n T) {k : List Nat} (hk : k.length = n)
+    (hkn : Nibs k) (v : Nat) :
+    ∃ T', T.store k v = some T' ∧ Shaped n T' ∧ ∀ k', k'.length = n →
+      T'.get k' = if k' = k then (if v = 0 then some none else some (some (rlpBytes (beBytes v))))
+        else T.get k' := by
+  unfold Node.store
+  by_cases hv : v = 0
+  · obtain ⟨T', h1, h2, h3⟩ := del_get hT k hk hkn
+    exact ⟨T', by simp [hv, h1], h2, fun k' hk' => by simp [h3 k' hk', hv]⟩
+  · obtain ⟨T', h1, h2, h3⟩ := put_get hT k (rlpBytes (beBytes v)) hk hkn
+    exact ⟨T', by simp [hv, h1], h2, fun k' hk' => by simp [h3 k' hk', hv]⟩
+
+theorem storeAll_shaped {n : Nat} : ∀ (ws : List (List Nat × Nat)) {T : Node}, Shaped n T →
+    (∀ w ∈ ws, w.1.length = n ∧ Nibs w.1) →
+    ∃ T', T.storeAll ws = some T' ∧ Shaped n T' ∧
+      ∀ k', k'.length = n → T'.get k' = readAfter ws T.get k'
+  | [], T, hT, _ => ⟨T, rfl, hT, fun _ _ => rfl⟩
+  | (k, v) :: ws, T, hT, hws => by
+    obtain ⟨hk, hkn⟩ := hws (k, v) (List.mem_cons_self ..)
+    obtain ⟨U, hU, hUs, hUg⟩ := store_shaped hT hk hkn v
+    obtain ⟨T', hT', hT's, hT'g⟩ := storeAll_shaped ws hUs (fun w hw => hws w (List.mem_cons_of_mem _ hw))
+    refine ⟨T', by simp [Node.storeAll, hU, hT'], hT's, fun k' hk' => ?_⟩
+    rw [hT'g k' hk']
+    simp only [readAfter, List.foldl_cons]
+    -- the remaining writes read the same through `U.get` and through the one-step update of `T.get`
+    have : ∀ (ws : List (List Nat × Nat)) (f g : List Nat → Option (Option Raw)),
+        (∀ q, q.length = n → f q = g q) → ∀ q, q.length = n →
+          ws.foldl (fun g (k, v) => fun k' =>
+            if k' = k then (if v = 0 then some none else some (some (rlpBytes (beBytes v)))) else g k') f q =
+          ws.foldl (fun g (k, v) => fun k' =>
+            if k' = k then (if v = 0 then some none else some (some (rlpBytes (beBytes v)))) else g k') g q := by
+      intro ws
+      induction ws with
+      | nil => intro f g h q hq; exact h q hq
+      | cons w ws ih =>
+        intro f g h q hq
+        simp only [List.foldl_cons]
+        refine ih _ _ ?_ q hq
+        intro q' hq'
+        split
+        · rfl
+        · exact h q' hq'
+    exact this ws _ _ (fun q hq => hUg q hq) k' hk'
+
+theorem store_not_stub {t t' : Node} {k : List Nat} {v : Nat} (h : t.store k v = some t') :
+    t'.isStub = false := by
+  unfold Node.store at h
+  split at h
+  · cases t with
+    | stub => simp [Node.del] at h
+    | empty => simp [Node.del] at h; subst h; rfl
+    | leaf => simp [Node.del] at h; subst h; split <;> rfl
+    | ext p c =>
+      simp only [Node.del] at h
+      split at h
+      · obtain ⟨c', _, hj⟩ := Option.bind_eq_some_iff.mp h
+        cases c' <;> simp [join] at hj <;> subst hj <;> rfl
+      · cases h; rfl
+    | branch cs =>
+      cases k with
+      | nil => simp [Node.del] at h; subst h; rfl
+      | cons j r =>
+        simp only [Node.del] at h
+        obtain ⟨cs', _, hs⟩ := Option.bind_eq_some_iff.mp h
+        unfold settle at hs
+        split at hs
+        · rename_i i _
+          generalize cs'.getD i .empty = c at hs
+          cases c <;> simp [lift] at hs <;> subst hs <;> rfl
+        · cases hs; rfl
+  · cases t with
+    | stub => simp [Node.put] at h
+    | empty => simp [Node.put] at h; subst h; rfl
+    | leaf p w =>
+      simp only [Node.put] at h
+      split at h
+      · cases h; rfl
+      · split at h
+        · cases h; unfold wrap; split <;> rfl
+        · cases h
+    | ext p c =>
+      simp only [Node.put] at h
+      split at h
+      · obtain ⟨_, _, rfl⟩ := Option.map_eq_some_iff.mp h; rfl
+      · cases h; unfold wrap; split <;> rfl
+      · cases h
+    | branch cs =>
+      cases k with
+      | nil => simp [Node.put] at h
+      | cons j r =>
+        simp only [Node.put] at h
+        obtain ⟨_, _, rfl⟩ := Option.map_eq_some_iff.mp h; rfl
+
+theorem storeAll_not_stub : ∀ (ws : List (List Nat × Nat)) {t t' : Node}, t.isStub = false →
+    t.storeAll ws = some t' → t'.isStub = false
+  | [], _, _, h, hs => by cases hs; exact h
+  | (k, v) :: ws, t, t', _, hs => by
+    obtain ⟨u, hu, hus⟩ := Option.bind_eq_some_iff.mp hs
+    exact storeAll_not_stub ws (store_not_stub hu) hus
+
+/-- **A storage transition from an opened path.** Let `T` be a shaped trie (the account's
+whole storage) and `P` the same trie with some subtrees left as stubs, its root opened. If the
+writes `ws` succeed on `P`, giving `P'`, then they succeed on `T`, giving `T'`; `P` has the root
+of `T`, `P'` has the root of `T'`, `T'` is shaped, and every key reads in `T'` what it read in
+`T` updated by the writes in order. Who discharges `Refines P T`: the opened nodes hash to the
+root of `T` (`refines_enc` gives the converse); deriving it from equal roots needs RLP
+injectivity and the absence of a Keccak-256 collision among the opened nodes, which is the
+next step of this module. -/
+theorem storage_transition {n : Nat} {P T : Node} (hT : Shaped n T) (h : Refines P T)
+    (hP : P.isStub = false) {ws : List (List Nat × Nat)} (hws : ∀ w ∈ ws, w.1.length = n ∧ Nibs w.1)
+    {P' : Node} (hs : P.storeAll ws = some P') :
+    rootOf P = rootOf T ∧ ∃ T', T.storeAll ws = some T' ∧ rootOf P' = rootOf T' ∧ Shaped n T' ∧
+      ∀ k', k'.length = n → T'.get k' = readAfter ws T.get k' := by
+  refine ⟨by unfold rootOf; rw [(refines_enc h).2 hP], ?_⟩
+  obtain ⟨T', hT', hr⟩ := refines_storeAll ws h hs
+  obtain ⟨T'', hT'', hsh, hget⟩ := storeAll_shaped ws hT hws
+  rw [hT'] at hT''; cases hT''
+  exact ⟨T', hT', by unfold rootOf; rw [(refines_enc hr).2 (storeAll_not_stub ws hP hs)], hsh, hget⟩
+
+#assert_std_axioms storage_transition
 
 /-! ## A recorded storage trie
 
