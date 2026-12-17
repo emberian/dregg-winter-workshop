@@ -417,44 +417,139 @@ pub(crate) struct Ladders<'a> {
 /// So the steps it made while recording ([`Arena`] with `rec` set) are the steps it makes at
 /// every point, and replaying them at a point gives the values the compiled code computes
 /// there. [`Code::new`] checks this at registration against the compiled code run directly.
+///
+/// Each step writes a register; a register is reused once the value in it has had its last
+/// read, so an evaluation touches a few thousand registers instead of one per value made.
 struct Tape {
-    ins: Vec<Ins>,
+    steps: Vec<Step>,
     consts: Vec<E>,
     /// The coordinates: the query coordinates and the three ladders.
     coords: usize,
+    /// Registers: the coordinates, zero, one, then the reused ones and the tables.
+    regs: usize,
     /// The registers of the correction and the weight.
-    out: [usize; 2],
+    out: [u32; 2],
+}
+
+/// A step of a [`Tape`]: its destination register first.
+#[derive(Clone, Copy)]
+enum Step {
+    Const(u32, u32),
+    Mul(u32, u32, u32),
+    Add(u32, u32, u32),
+    /// The `2^n` registers from the first hold the table of `eq(x[b .. b + n], ·)`.
+    EqTable(u32, u32, u8),
+    /// The `2^n` registers from the first hold the ladder monomials over `x[b .. b + n]`.
+    MonoTable(u32, u32, u8),
 }
 
 impl Tape {
-    /// `[correction, weight]` at `point`, in the registers `regs`.
-    fn replay(&self, regs: &mut Vec<E>, point: &[E]) -> [E; 2] {
-        regs.clear();
-        regs.extend_from_slice(point);
-        regs.extend([E::ZERO, E::ONE]);
-        let coords = self.coords;
-        for &ins in &self.ins {
-            match ins {
-                Ins::Const(c) => regs.push(self.consts[c as usize]),
-                Ins::Mul(a, b) => {
-                    let v = regs[a as usize] * regs[b as usize];
-                    regs.push(v);
+    /// The recorded steps `ins` (each making the next handles from `coords + 2`, a table `2^n`
+    /// of them) with registers assigned: a step's operands are read before its destination is
+    /// written, and a value's register is free after its last read; tables keep theirs.
+    fn new(ins: Vec<Ins>, consts: Vec<E>, coords: usize, out: [u64; 2]) -> Result<Self, String> {
+        let base = coords + 2;
+        let size = |i: &Ins| match *i {
+            Ins::EqTable(_, n) | Ins::MonoTable(_, n) => 1usize << n,
+            _ => 1,
+        };
+        let mut start = Vec::with_capacity(ins.len());
+        let mut owner = vec![];
+        for (j, i) in ins.iter().enumerate() {
+            start.push(base + owner.len());
+            owner.extend(core::iter::repeat_n(j as u32, size(i)));
+        }
+        if base + owner.len() > u32::MAX as usize {
+            return Err("the key's evaluation is too large to record".into());
+        }
+        let own = |h: u64| (h as usize >= base).then(|| owner[h as usize - base] as usize);
+        let operands = |i: &Ins| match *i {
+            Ins::Mul(a, b) | Ins::Add(a, b) => [Some(a as u64), Some(b as u64)],
+            _ => [None, None],
+        };
+        // The last step reading each step's value; the outputs are read after every step.
+        let mut last: Vec<usize> = (0..ins.len()).collect();
+        for (j, i) in ins.iter().enumerate() {
+            for o in operands(i).into_iter().flatten().filter_map(own) {
+                last[o] = j;
+            }
+        }
+        for o in out.into_iter().filter_map(own) {
+            last[o] = usize::MAX;
+        }
+        // Registers relative to the reused area (singles) or the table area.
+        let mut place = vec![(false, 0u32); ins.len()];
+        let (mut free, mut singles, mut tables) = (vec![], 0u32, 0u32);
+        for (j, i) in ins.iter().enumerate() {
+            let mut ops = operands(i).into_iter().flatten().filter_map(own).collect::<Vec<_>>();
+            ops.dedup();
+            for o in ops {
+                if last[o] == j && !place[o].0 {
+                    free.push(place[o].1);
                 }
-                Ins::Add(a, b) => {
-                    let v = regs[a as usize] ^ regs[b as usize];
-                    regs.push(v);
-                }
-                Ins::EqTable(b, n) => {
-                    let t = eq_block(|u| if (u as usize) < coords { regs[u as usize] } else { E::ZERO }, b as u64, n as u64);
-                    regs.extend(t);
-                }
-                Ins::MonoTable(b, n) => {
-                    let t = mono_block(|u| if (u as usize) < coords { regs[u as usize] } else { E::ZERO }, b as u64, n as u64);
-                    regs.extend(t);
+            }
+            if size(i) > 1 {
+                place[j] = (true, tables);
+                tables += size(i) as u32;
+            } else {
+                place[j] = (false, free.pop().unwrap_or_else(|| {
+                    singles += 1;
+                    singles - 1
+                }));
+                if last[j] == j {
+                    free.push(place[j].1);
                 }
             }
         }
-        [regs[self.out[0]], regs[self.out[1]]]
+        let reg = |h: u64| -> u32 {
+            match own(h) {
+                None => h as u32,
+                Some(o) => {
+                    let (table, at) = place[o];
+                    if table { (base as u32 + singles + at) + (h as usize - start[o]) as u32 } else { base as u32 + at }
+                }
+            }
+        };
+        let steps = ins
+            .iter()
+            .enumerate()
+            .map(|(j, &i)| {
+                let d = reg(start[j] as u64);
+                match i {
+                    Ins::Const(c) => Step::Const(d, c),
+                    Ins::Mul(a, b) => Step::Mul(d, reg(a as u64), reg(b as u64)),
+                    Ins::Add(a, b) => Step::Add(d, reg(a as u64), reg(b as u64)),
+                    Ins::EqTable(b, n) => Step::EqTable(d, b, n),
+                    Ins::MonoTable(b, n) => Step::MonoTable(d, b, n),
+                }
+            })
+            .collect();
+        Ok(Self { steps, consts, coords, regs: base + (singles + tables) as usize, out: out.map(reg) })
+    }
+
+    /// `[correction, weight]` at `point`, in the registers `regs`.
+    fn replay(&self, regs: &mut Vec<E>, point: &[E]) -> [E; 2] {
+        regs.resize(self.regs, E::ZERO);
+        let coords = self.coords;
+        regs[..coords].copy_from_slice(point);
+        regs[coords] = E::ZERO;
+        regs[coords + 1] = E::ONE;
+        for &step in &self.steps {
+            match step {
+                Step::Const(d, c) => regs[d as usize] = self.consts[c as usize],
+                Step::Mul(d, a, b) => regs[d as usize] = regs[a as usize] * regs[b as usize],
+                Step::Add(d, a, b) => regs[d as usize] = regs[a as usize] ^ regs[b as usize],
+                Step::EqTable(d, b, n) => {
+                    let t = eq_block(|u| if (u as usize) < coords { regs[u as usize] } else { E::ZERO }, b as u64, n as u64);
+                    regs[d as usize..d as usize + t.len()].copy_from_slice(&t);
+                }
+                Step::MonoTable(d, b, n) => {
+                    let t = mono_block(|u| if (u as usize) < coords { regs[u as usize] } else { E::ZERO }, b as u64, n as u64);
+                    regs[d as usize..d as usize + t.len()].copy_from_slice(&t);
+                }
+            }
+        }
+        self.out.map(|r| regs[r as usize])
     }
 }
 
@@ -511,10 +606,7 @@ impl Code {
         let Some((ins, consts)) = arena.rec.take() else {
             return Err("recording ended early".into());
         };
-        if arena.made > u32::MAX as usize {
-            return Err("the key's evaluation is too large to record".into());
-        }
-        let tape = Tape { ins, consts, coords, out: out.map(|h| h as usize) };
+        let tape = Tape::new(ins, consts, coords, out)?;
         let mut rng = dsig_field::rng::SplitMix64::new(words.iter().fold(0x6b77, |h, &w| (h ^ w).wrapping_mul(0x9e37_79b9_7f4a_7c15)));
         let point: Vec<E> = (0..coords).map(|_| E(core::array::from_fn(|_| GF2_64(rng.next_u64())))).collect();
         arena.reset(&point, coords, false);
